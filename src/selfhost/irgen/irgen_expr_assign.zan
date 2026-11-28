@@ -365,7 +365,36 @@ partial class Irgen {
         StoreTo(e.a, nv);
         return nv;
     }
+    void StoreTupleTo(Node lhs, ExprVal v) {
+        if (v == null || v.op == "null") { return; }
+        List<Node> ekids = (v.ty != null && v.ty.kids != null) ? v.ty.kids : new List<Node>();
+        string p = NT();
+        L("  " + p + " = bitcast i8* " + v.op + " to i64*");
+        int i = 0;
+        while (i < lhs.kids.Count) {
+            Node tgt = lhs.kids[i];
+            if (tgt == null || (tgt.kind == AK.Ident() && (tgt.sval == null || tgt.sval == "" || tgt.sval == "_"))) {
+                i = i + 1;
+                continue;
+            }
+            Node srcTy = i < ekids.Count ? ekids[i] : null;
+            if (srcTy == null || IsErasedType(srcTy)) { srcTy = SlotTypeOf(tgt); }
+            if (srcTy == null) { srcTy = MkType("int"); }
+            string slot = NT();
+            L("  " + slot + " = getelementptr i64, i64* " + p + ", i64 " + i);
+            string raw = NT();
+            L("  " + raw + " = load i64, i64* " + slot);
+            ExprVal ev = FromSlot(raw, srcTy);
+            StoreTo(tgt, ev);
+            i = i + 1;
+        }
+    }
+
     void StoreTo(Node lhs, ExprVal v) {
+        if (lhs.kind == AK.TupleExpr()) {
+            StoreTupleTo(lhs, v);
+            return;
+        }
         if (lhs.kind == AK.Ident()) {
             int li = LocalIdx(lhs.sval);
             if (li >= 0) {
@@ -409,16 +438,17 @@ partial class Irgen {
                     }
                     return;
                 }
+                string vol = curFnHasTry ? "volatile " : "";
                 if (ArcManaged(lty) || (lty != null && lty.ival >= 1)) {
                     string old = NT();
-                    L("  " + old + " = load " + lt + ", " + lt + "* " + locReg[li]);
+                    L("  " + old + " = load " + vol + lt + ", " + lt + "* " + locReg[li]);
                     string sv = Coerce(v, lt);
-                    L("  store " + lt + " " + sv + ", " + lt + "* " + locReg[li]);
+                    L("  store " + vol + lt + " " + sv + ", " + lt + "* " + locReg[li]);
                     EmitArcRetain(sv, lty);
                     EmitArcRelease(old, lty);
                 } else {
                     string sv = Coerce(v, lt);
-                    L("  store " + lt + " " + sv + ", " + lt + "* " + locReg[li]);
+                    L("  store " + vol + lt + " " + sv + ", " + lt + "* " + locReg[li]);
                     EmitArcRetainStore(sv, lty, v.ty);
                 }
                 return;
@@ -426,7 +456,7 @@ partial class Irgen {
             if (curHasThis) {
                 Node cls = binder.FindType(curClass);
                 if (cls != null && FieldIndex(cls, lhs.sval) >= 0) {
-                    StoreField("%this", curClass, lhs.sval, v);
+                    StoreField("%this", curClass, lhs.sval, v, CurThisTy());
                     return;
                 }
                 if (cls != null && EmitPropSet("%this", CurThisTy(), lhs.sval, v)) { return; }
@@ -543,13 +573,13 @@ partial class Irgen {
                         L("  br i1 " + rn + ", label %L" + lskip + ", label %L" + ldo);
                     }
                     Label(ldo);
-                    StoreField(obj.op, cn, lhs.sval, v);
+                    StoreField(obj.op, cn, lhs.sval, v, obj.ty);
                     L("  br label %L" + lskip);
                     Label(lskip);
                     return;
                 }
             }
-            StoreField(obj.op, cn, lhs.sval, v);
+            StoreField(obj.op, cn, lhs.sval, v, obj.ty);
             return;
         }
         if (lhs.kind == AK.Index()) {
@@ -887,7 +917,7 @@ partial class Irgen {
         return true;
     }
 
-    void StoreField(string objOp, string clsName, string field, ExprVal v) {
+    void StoreField(string objOp, string clsName, string field, ExprVal v, Node recvTy = null) {
         // hardware vectors are first-class values with no memory layout:
         // their getter bodies' V0..V3 field writes fold into the constant
         // (zeroinitializer / all-ones) and must not touch memory
@@ -898,22 +928,58 @@ partial class Irgen {
         string p = EmitFieldPtr(cls, clsName, objOp, field, ft);
         // erased field: pack the value into an i64 slot
         if (IsErasedType(fty)) {
-            // a struct value is copied: the field holds its own instance
-            if (NeedsStructCopy(fty, v)) { v = StructCopyTemp(v, fty); }
             // The field owns the reference it holds. In the erased body the
             // value's type is a type parameter (nothing to retain/release); in
             // a SPECIALIZED clone or concrete field write the concrete type is
             // known -- retain the new value and release any overwritten value.
-            Node concreteFty = v.ty;
-            Node ownSf = clsName == curClass ? SubstFieldTy(CurThisTy(), field) : null;
-            if (ownSf != null && !IsErasedType(ownSf)) {
-                concreteFty = ownSf;
-            } else if (curInstCls == clsName && curInstArgs != null && curInstArgs.Count > 0 && cls != null) {
-                List<string> ftps = TParams(cls);
-                if (ftps.Count == curInstArgs.Count) {
-                    concreteFty = SubstTP(fty, ftps, curInstArgs);
+            Node concreteFty = null;
+            if (recvTy != null) {
+                Node rsf = SubstFieldTy(recvTy, field);
+                if (rsf != null && !IsErasedType(rsf)) { concreteFty = rsf; }
+            }
+            if (concreteFty == null) {
+                Node ownSf = clsName == curClass ? SubstFieldTy(CurThisTy(), field) : null;
+                if (ownSf != null && !IsErasedType(ownSf)) {
+                    concreteFty = ownSf;
+                } else if (curInstCls == clsName && curInstArgs != null && curInstArgs.Count > 0 && cls != null) {
+                    List<string> ftps = TParams(cls);
+                    if (ftps.Count == curInstArgs.Count) {
+                        Node st = SubstTP(fty, ftps, curInstArgs);
+                        if (st != null && !IsErasedType(st)) { concreteFty = st; }
+                    }
                 }
             }
+            if (concreteFty == null) { concreteFty = v.ty; }
+            if (concreteFty != null && IsNullableValue(concreteFty) && !WeakTy(fty)) {
+                string old64 = NT();
+                L("  " + old64 + " = load i64, i64* " + p);
+                string boxed = BoxFor(v, concreteFty);
+                EmitArcRetain(boxed, concreteFty);
+                string svN = "0";
+                if (boxed != "null" && boxed != "0") {
+                    svN = NT();
+                    L("  " + svN + " = ptrtoint i8* " + boxed + " to i64");
+                }
+                L("  store i64 " + svN + ", i64* " + p);
+                string oldVal = FromI64(old64, "i8*");
+                EmitArcRelease(oldVal, concreteFty);
+                return;
+            }
+            if (concreteFty != null && IsDecimal(concreteFty) && !WeakTy(fty)) {
+                string old64 = NT();
+                L("  " + old64 + " = load i64, i64* " + p);
+                string svD = DecimalBoxSlot(v);
+                string dp = NT();
+                L("  " + dp + " = inttoptr i64 " + svD + " to i8*");
+                L("  call void @zretain(i8* " + dp + ")");
+                L("  store i64 " + svD + ", i64* " + p);
+                string oldDp = NT();
+                L("  " + oldDp + " = inttoptr i64 " + old64 + " to i8*");
+                L("  call void @zrelease(i8* " + oldDp + ")");
+                return;
+            }
+            // a struct value is copied: the field holds its own instance
+            if (NeedsStructCopy(fty, v)) { v = StructCopyTemp(v, fty); }
             bool releaseOld = concreteFty != null && (ArcManaged(concreteFty) || concreteFty.ival >= 1) && !WeakTy(fty);
             string old64 = "";
             if (releaseOld) {
@@ -924,7 +990,8 @@ partial class Irgen {
                 v = NarrowToDeclared(v, concreteFty);
             }
             if ((ArcManaged(v.ty) || v.ty.ival >= 1) && !WeakTy(fty)) { EmitArcRetain(v.op, v.ty); }
-            string sv = ToSlot(v, v.ty);
+            Node slotTy = (concreteFty != null && !IsErasedType(concreteFty)) ? concreteFty : v.ty;
+            string sv = ToSlot(v, slotTy);
             if (WeakTy(fty)) {
                 // a weak slot: the registry keeps it, the value is NOT owned
                 string slotp = NT();
@@ -1420,7 +1487,8 @@ partial class Irgen {
                 L("  store " + lt + " " + sv + ", " + lt + "* " + ptr);
             } else {
                 EA(reg, lt);
-                L("  store " + lt + " " + sv + ", " + lt + "* " + reg);
+                string vol = curFnHasTry ? "volatile " : "";
+                L("  store " + vol + lt + " " + sv + ", " + lt + "* " + reg);
             }
             i = i + 1;
         }
