@@ -111,6 +111,9 @@ internal static class GameGpuRenderer {
         if (prog.UPbrParams >= 0) { gl.Uniform4f(prog.UPbrParams, (float)GameGpuState.PbrOn, GameGpuState.PbrExposure, GameGpuState.PbrTonemap, GameGpuState.PbrEnv); }
         SetVec3(gl, prog.USkyHorizonCol, GameGpuState.SkyHorR, GameGpuState.SkyHorG, GameGpuState.SkyHorB);
         if (prog.UShadowTexel >= 0 && gl.HasUniform1f) { gl.Uniform1f(prog.UShadowTexel, GameGpuState.ShadowTexel); }
+        bool skyOcc = GameGpuState.SkyOccReady && GameGpuState.SkyOccTex != 0u && GameGpuState.SkyOccVpBuf != 0;
+        if (prog.USkyOccParams >= 0) { gl.Uniform4f(prog.USkyOccParams, skyOcc ? 1.0f : 0.0f, GameGpuState.SkyOccStrength, GameGpuState.SkyOccTexel, 0.0f); }
+        if (skyOcc && prog.USkyOccVP >= 0) { gl.UniformMatrix4fv(prog.USkyOccVP, 1, 0, GameGpuState.SkyOccVpBuf); }
         if (prog.UFogColor >= 0) { gl.Uniform3fv(prog.UFogColor, 1, fb + GameGpuState.OffFogColor); }
         if (prog.UFogParams >= 0) { gl.Uniform3fv(prog.UFogParams, 1, fb + GameGpuState.OffFogParams); }
         if (prog.UHeightFogParams >= 0) {
@@ -190,6 +193,9 @@ internal static class GameGpuRenderer {
         }
         if (prog.UShadowMap >= 0) {
             GameGpuResources.BindTexUnit(gl, 1, useShadow != 0 ? GameGpuState.ShadowTex : 0u);
+        }
+        if (prog.USkyOccMap >= 0) {
+            GameGpuResources.BindTexUnit(gl, 5, GameGpuState.SkyOccReady ? GameGpuState.SkyOccTex : 0u);
         }
         if (prog.MatVersion != GameGpuState.MatVersion) {
             if (prog.UMaterial >= 0) { gl.Uniform2f(prog.UMaterial, GameGpuState.MatMetallic, GameGpuState.MatRoughness); }
@@ -739,6 +745,51 @@ internal static class GameGpuRenderer {
         if (owns) { GlBridge.GpuEnd(surfaceId); }
         GameGpuState.InvalidateGlCache();
         return 1;
+    }
+
+    // ---- 天空遮挡（俯视深度图）：借用阴影通道画，画完把目标换回阳光阴影 ----
+    private static uint skySaveFbo; private static uint skySaveTex; private static int skySaveSize;
+    private static bool skySaveReady; private static float skySaveTexel; private static nint skySaveVp;
+
+    public static int SkyOcclusionBegin(int surfaceId, int mapSize, nint downVp) {
+        GameGpuState.EnsureInit();
+        if (GameGpuState.SkyOccPass || GameGpuState.ShadowSurface != -1 || downVp == 0) { return 0; }
+        if (skySaveVp == 0) { skySaveVp = NativeMemory.Alloc(64); }
+        if (GameGpuState.SkyOccVpBuf == 0) { GameGpuState.SkyOccVpBuf = NativeMemory.Alloc(64); }
+        skySaveFbo = GameGpuState.ShadowFbo; skySaveTex = GameGpuState.ShadowTex; skySaveSize = GameGpuState.ShadowSize;
+        skySaveReady = GameGpuState.ShadowReady; skySaveTexel = GameGpuState.ShadowTexel;
+        NativeMemory.Copy(skySaveVp, GameGpuState.FloatBuf + GameGpuState.OffShadowLightVp, 64);
+        GameGpuState.ShadowFbo = GameGpuState.SkyOccFbo; GameGpuState.ShadowTex = GameGpuState.SkyOccTex; GameGpuState.ShadowSize = GameGpuState.SkyOccSize;
+        GameGpuState.SkyOccPass = true;
+        int r = ShadowBegin(surfaceId, mapSize, downVp);
+        if (r == 0) { SkyRestore(false); }
+        return r;
+    }
+
+    public static int SkyOcclusionEnd(int surfaceId) {
+        if (!GameGpuState.SkyOccPass) { return 0; }
+        int r = ShadowEnd(surfaceId);
+        SkyRestore(r != 0);
+        return r;
+    }
+
+    private static void SkyRestore(bool ok) {
+        GameGpuState.SkyOccFbo = GameGpuState.ShadowFbo; GameGpuState.SkyOccTex = GameGpuState.ShadowTex; GameGpuState.SkyOccSize = GameGpuState.ShadowSize;
+        if (ok) {
+            NativeMemory.Copy(GameGpuState.SkyOccVpBuf, GameGpuState.FloatBuf + GameGpuState.OffShadowLightVp, 64);
+            GameGpuState.SkyOccTexel = GameGpuState.SkyOccSize > 0 ? 1.0f / (float)GameGpuState.SkyOccSize : GameGpuState.SkyOccTexel;
+            GameGpuState.SkyOccReady = true;
+        }
+        GameGpuState.ShadowFbo = skySaveFbo; GameGpuState.ShadowTex = skySaveTex; GameGpuState.ShadowSize = skySaveSize;
+        GameGpuState.ShadowReady = skySaveReady; GameGpuState.ShadowTexel = skySaveTexel;
+        NativeMemory.Copy(GameGpuState.FloatBuf + GameGpuState.OffShadowLightVp, skySaveVp, 64);
+        GameGpuState.SkyOccPass = false;
+        GameGpuState.ShadowVersion = GameGpuState.ShadowVersion + 1u;
+        GameGpuState.LightVersion = GameGpuState.LightVersion + 1u;
+    }
+
+    public static void SkyOcclusionClear() {
+        if (GameGpuState.SkyOccReady) { GameGpuState.SkyOccReady = false; GameGpuState.LightVersion = GameGpuState.LightVersion + 1u; }
     }
 
     public static void ShadowClear() {
