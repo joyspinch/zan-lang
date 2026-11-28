@@ -60,7 +60,7 @@ LAYER_LEVELS = {
     "Core": 4, "Diagnostics": 4,
     "Binding": 5, "Animation": 5,
     "Widget": 6,
-    "Component": 7, "Theme": 7, "Http": 7,
+    "Component": 7, "Theme": 7, "Http": 7, "Barcode": 7,
     "Markup": 8,
     "Forms": 9,
     "Navigation": 10,

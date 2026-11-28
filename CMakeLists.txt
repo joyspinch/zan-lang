@@ -7460,12 +7460,23 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
 
   file(GLOB_RECURSE _designer_menu_test_sources
     "${CMAKE_SOURCE_DIR}/packages/Zan.Gui.Designer/src/Gui/Designer/*.zan")
+  set(_gui_match3_hud_sources
+    templates/game/match3/src/Match3Fx.zan
+    templates/game/match3/src/Match3Game.zan
+    templates/game/match3/src/Match3Hud.zan
+    templates/game/match3/src/Match3Levels.zan
+    templates/game/match3/src/Match3Painter.zan
+    templates/game/match3/src/Match3Scenes.zan
+    templates/game/match3/src/Match3Sim.zan
+    templates/game/match3/src/Match3Skin.zan
+    tests/gui/models/Match3PreparationProbe.zan)
+  list(TRANSFORM _gui_match3_hud_sources PREPEND "${CMAKE_SOURCE_DIR}/")
   add_test(NAME conformance_gui_match3_retained_hud
     COMMAND ${CMAKE_COMMAND}
       -DZANC=$<TARGET_FILE:zanc>
       -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/match3_retained_hud_test.zan
       -DSTDLIB_STAMP=${_stdlib_stamp}
-      "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/templates/game/match3/src/Match3Game.zan;${CMAKE_SOURCE_DIR}/templates/game/match3/src/Match3Hud.zan;${CMAKE_SOURCE_DIR}/tests/gui/models/Match3PreparationProbe.zan;--auto-stdlib;--subsystem;console;-g;--check-leaks;--arc-guard;--strict-runtime${_gui_driver_tail}"
+      "-DZANC_ARGS=${_gui_match3_hud_sources};--auto-stdlib;--package-project;${CMAKE_SOURCE_DIR};--subsystem;console;-g;--check-leaks;--arc-guard;--strict-runtime${_gui_driver_tail}"
       -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/match3_retained_hud_test.out
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_match3_retained_hud${_exe_ext}
       -DWORKDIR=${CMAKE_SOURCE_DIR}
@@ -7661,12 +7672,31 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
     endif()
   endforeach()
 
+  set(_gui_remaining_hud_sources
+    templates/game/survivor/src/SurvivorCards.zan
+    templates/game/survivor/src/SurvivorCombat.zan
+    templates/game/survivor/src/SurvivorData.zan
+    templates/game/survivor/src/SurvivorGame.zan
+    templates/game/survivor/src/SurvivorHud.zan
+    templates/game/survivor/src/SurvivorIcons.zan
+    templates/game/survivor/src/SurvivorMenu.zan
+    templates/game/survivor/src/SurvivorRender.zan
+    templates/game/survivor/src/SurvivorSim.zan
+    templates/game/fps-3d/src/FpsGame.zan
+    templates/game/fps-3d/src/FpsHud.zan
+    templates/game/fps-3d/src/FpsMenu.zan
+    templates/game/fps-3d/src/FpsScene.zan
+    templates/game/fps-3d/src/FpsSim.zan
+    templates/game/fps-3d/src/FpsSkin.zan
+    templates/game/fps-3d/src/FpsStages.zan
+    templates/game/fps-3d/src/FpsWidgets.zan)
+  list(TRANSFORM _gui_remaining_hud_sources PREPEND "${CMAKE_SOURCE_DIR}/")
   add_test(NAME conformance_gui_remaining_game_retained_hud
     COMMAND ${CMAKE_COMMAND}
       -DZANC=$<TARGET_FILE:zanc>
       -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/remaining_game_retained_hud_test.zan
       -DSTDLIB_STAMP=${_stdlib_stamp}
-      "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/templates/game/survivor/src/SurvivorGame.zan;${CMAKE_SOURCE_DIR}/templates/game/survivor/src/SurvivorHud.zan;${CMAKE_SOURCE_DIR}/templates/game/fps-3d/src/FpsGame.zan;${CMAKE_SOURCE_DIR}/templates/game/fps-3d/src/FpsHud.zan;${CMAKE_SOURCE_DIR}/templates/game/fps-3d/src/FpsCrosshair.zan;--auto-stdlib;--package-project;${CMAKE_SOURCE_DIR};--subsystem;console;-g;--check-leaks;--arc-guard;--strict-runtime${_gui_driver_tail}"
+      "-DZANC_ARGS=${_gui_remaining_hud_sources};--auto-stdlib;--package-project;${CMAKE_SOURCE_DIR};--subsystem;console;-g;--check-leaks;--arc-guard;--strict-runtime${_gui_driver_tail}"
       -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/remaining_game_retained_hud_test.out
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_remaining_game_retained_hud${_exe_ext}
       -DWORKDIR=${CMAKE_SOURCE_DIR}
@@ -7675,28 +7705,41 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
     TIMEOUT 360 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} ENVIRONMENT "ZAN_RT_HARD=1")
 
   set(_gui_casual_hud_sources
-    templates/game/snake/src/SnGame.zan
-    templates/game/snake/src/SnHud.zan
-    templates/game/snake/src/SnHudRoot.zan
-    templates/game/snake/src/SnMinimap.zan
+    templates/game/snake/src/Entities/FeedItem.zan
     templates/game/snake/src/Entities/Orb.zan
     templates/game/snake/src/Entities/Particle.zan
     templates/game/snake/src/Entities/Popup.zan
     templates/game/snake/src/Entities/Profile.zan
+    templates/game/snake/src/Entities/Ring.zan
     templates/game/snake/src/Entities/SegmentPoint.zan
     templates/game/snake/src/Entities/TrailPoint.zan
     templates/game/snake/src/Entities/Worm.zan
     templates/game/snake/src/Scenes/SnMenuScene.zan
-    templates/game/snake/src/Scenes/SnPlayScene.zan
     templates/game/snake/src/Scenes/SnOverScene.zan
-    templates/game/pin-circle/src/PinWorld.zan
-    templates/game/pin-circle/src/PinView.zan
-    templates/game/pin-circle/src/PinHud.zan
+    templates/game/snake/src/Scenes/SnPauseScene.zan
+    templates/game/snake/src/Scenes/SnPlayScene.zan
+    templates/game/snake/src/SnAi.zan
+    templates/game/snake/src/SnArt.zan
+    templates/game/snake/src/SnGame.zan
+    templates/game/snake/src/SnHud.zan
+    templates/game/snake/src/SnHudRoot.zan
+    templates/game/snake/src/SnMinimap.zan
+    templates/game/snake/src/SnShell.zan
+    templates/game/snake/src/SnSkins.zan
+    templates/game/snake/src/SnakeSim.zan
     templates/game/pin-circle/src/Entities/Pin.zan
     templates/game/pin-circle/src/Entities/RoundState.zan
+    templates/game/pin-circle/src/PinFx.zan
+    templates/game/pin-circle/src/PinHud.zan
+    templates/game/pin-circle/src/PinLevels.zan
+    templates/game/pin-circle/src/PinShell.zan
+    templates/game/pin-circle/src/PinSim.zan
+    templates/game/pin-circle/src/PinView.zan
+    templates/game/pin-circle/src/PinWorld.zan
     templates/game/pin-circle/src/Scenes/PinMenuScene.zan
+    templates/game/pin-circle/src/Scenes/PinOverScene.zan
     templates/game/pin-circle/src/Scenes/PinPlayScene.zan
-    templates/game/pin-circle/src/Scenes/PinOverScene.zan)
+    templates/game/pin-circle/src/Scenes/PinSelectScene.zan)
   list(TRANSFORM _gui_casual_hud_sources PREPEND "${CMAKE_SOURCE_DIR}/")
   add_test(NAME conformance_gui_casual_game_retained_hud
     COMMAND ${CMAKE_COMMAND}

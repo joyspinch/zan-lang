@@ -1,25 +1,44 @@
 using System;
+using System.Collections.Generic;
 using System.Data;
 using System.Json;
 using System.Web;
 using Zan.Web;
+using Zan.Web.AdminUi;
 using Zan.Web.Model.Lic;
 
 namespace Zan.Web.Admin;
 
-/* /admin 仪表盘：授权业务当前状态——产品数、可用激活码、活跃账号授权与在线终端。 */
+/* /admin 仪表盘（纯 JSON AdminUI SPA 协议）：授权业务当前状态——产品数、可用激活码、活跃账号授权与在线终端。 */
 [Route("admin/[controller]/[action]")]
 [Custom(Authorization = CustomAuthorization.Login)]
 [Description("仪表盘")]
 public class Dashboard : LicAdminController {
-    /* 侧边栏条目即此属性——见 AdminController.Layout，向 MenuBuilder 询问该账号可到达的项。 */
     [HttpGet]
     [Route("/admin")]
     [Custom(IsMenu = true, Icon = "mdi:gauge")]
     [Description("仪表盘")]
     public async void Index() {
-        ViewData d = await this.Layout("仪表盘");
+        await this.Summary();
+    }
 
+    [HttpPut]
+    [Description("仪表盘页面配置")]
+    public void Conf() {
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("PageType", "dashboard");
+        w.WriteProperty("mode", "overview");
+        w.WriteProperty("title", "仪表盘");
+        w.WriteProperty("subtitle", "授权业务运行概览与近期激活终端");
+        w.WriteProperty("dataUrl", "/admin/dashboard/summary");
+        w.WriteEndObject();
+        AdminUiProtocol.Ok(this, w.ToString());
+    }
+
+    [HttpGet]
+    [Description("仪表盘汇总数据")]
+    public async void Summary() {
         long reqCount = 0;
         long reqErrors = 0;
         long reqAvgUs = 0;
@@ -41,17 +60,23 @@ public class Dashboard : LicAdminController {
             } catch (Exception) { }
         }
 
-        d.Set("requests", reqCount.ToString());
-        d.Set("errors", reqErrors.ToString());
-        d.Set("avg", Fmt.Dur(reqAvgUs));
-        d.Set("uptime", Fmt.Uptime(uptimeMs));
+        string rate = "0.0%";
+        if (reqCount > 0) {
+            long permille = reqErrors * 1000 / reqCount;
+            rate = Convert.ToString(permille / 10) + "."
+                + Convert.ToString(permille % 10) + "%";
+        }
 
-        d.Set("products", "—");
-        d.Set("codes", "—");
-        d.Set("grants", "—");
-        d.Set("online", "—");
-        d.Set("devices", "—");
+        string productsText = "—";
+        string codesText = "—";
+        string grantsText = "—";
+        string onlineText = "—";
+        string devicesText = "—";
+        bool dbDown = true;
+        List<Zan.Web.Model.Lic.LicenseDevice> recent = new List<Zan.Web.Model.Lic.LicenseDevice>();
+
         if (this.DbReady()) {
+            dbDown = false;
             long now = WebApp.NowSeconds();
             int products = await this.Product.CountAsync();
             int codes = await this.LicenseCode
@@ -61,31 +86,63 @@ public class Dashboard : LicAdminController {
             int online = await this.LicenseSession
                 .Where(a => a.lastSeen > now - 300).CountAsync();
             int devices = await this.LicenseDevice.CountAsync();
-            d.Set("products", products.ToString());
-            d.Set("codes", codes.ToString());
-            d.Set("grants", grants.ToString());
-            d.Set("online", online.ToString());
-            d.Set("devices", devices.ToString());
+            productsText = products.ToString();
+            codesText = codes.ToString();
+            grantsText = grants.ToString();
+            onlineText = online.ToString();
+            devicesText = devices.ToString();
 
-            /* 最近激活的终端：运维第一眼看到的"谁在用"。 */
-            List<Zan.Web.Model.Lic.LicenseDevice> recent = await this.LicenseDevice
+            recent = await this.LicenseDevice
                 .OrderByDescending(a => a.id).Take(8).ToListAsync();
-            List<StrMap> rows = d.AddList("recent");
-            for (int i = 0; i < recent.Count; i = i + 1) {
-                Zan.Web.Model.Lic.LicenseDevice dev = recent[i];
-                StrMap row = new StrMap();
-                row.Set("id", dev.id.ToString());
-                row.Set("subject", Fmt.Dash(dev.subject));
-                row.Set("deviceFp", Fmt.Dash(dev.deviceFp));
-                row.Set("modeText", Dashboard.ModeText(dev.mode));
-                row.Set("createdAt", Fmt.Stamp(dev.createdAt));
-                rows.Add(row);
-            }
-            if (recent.Count == 0) { d.Set("noRecent", "1"); }
-        } else {
-            d.Set("dbDown", "1");
         }
-        this.Page(d);
+
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("requests", reqCount);
+        w.WriteProperty("errors", reqErrors);
+        w.WriteProperty("errorRate", rate);
+        w.WriteProperty("avg", Fmt.Dur(reqAvgUs));
+        w.WriteProperty("avgUs", reqAvgUs);
+        w.WriteProperty("uptime", Fmt.Uptime(uptimeMs));
+        w.WriteProperty("uptimeMs", uptimeMs);
+        w.WriteProperty("dbDown", dbDown);
+        w.WriteProperty("products", productsText);
+        w.WriteProperty("codes", codesText);
+        w.WriteProperty("grants", grantsText);
+        w.WriteProperty("online", onlineText);
+        w.WriteProperty("devices", devicesText);
+
+        w.WritePropertyName("stats");
+        w.WriteStartArray();
+        Dashboard.WriteStat(w, "产品数", productsText);
+        Dashboard.WriteStat(w, "可用激活码", codesText);
+        Dashboard.WriteStat(w, "有效授权", grantsText);
+        Dashboard.WriteStat(w, "在线终端", onlineText);
+        Dashboard.WriteStat(w, "已绑定设备", devicesText);
+        w.WriteEndArray();
+
+        w.WritePropertyName("recent");
+        w.WriteStartArray();
+        for (int i = 0; i < recent.Count; i = i + 1) {
+            Zan.Web.Model.Lic.LicenseDevice dev = recent[i];
+            w.WriteStartObject();
+            w.WriteProperty("id", dev.id);
+            w.WriteProperty("subject", Fmt.Dash(dev.subject));
+            w.WriteProperty("deviceFp", Fmt.Dash(dev.deviceFp));
+            w.WriteProperty("modeText", Dashboard.ModeText(dev.mode));
+            w.WriteProperty("createdAt", Fmt.Stamp(dev.createdAt));
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        w.WriteEndObject();
+        AdminUiProtocol.Ok(this, w.ToString());
+    }
+
+    static void WriteStat(JsonWriter w, string label, string value) {
+        w.WriteStartObject();
+        w.WriteProperty("label", label);
+        w.WriteProperty("value", value);
+        w.WriteEndObject();
     }
 
     static string ModeText(string mode) {

@@ -1,97 +1,143 @@
 using System;
+using System.Collections.Generic;
 using System.Data;
 using System.Data.Orm;
+using System.Json;
+using System.Text;
 using System.Web;
 using Zan.Web;
 using Zan.Web.Admin;
+using Zan.Web.AdminUi;
 using Zan.Web.Model.Lic;
 using Zan.Web.Model;
 
 namespace Zan.Web.Admin.Lic;
 
-/* /admin/lic/devices 设备与会话：lic_device 绑定表（解绑按钮调
- * LicenseFlow.UnbindDevice）+ lic_session 在线座位一览（只读，随心跳自清）。*/
+/* /admin/lic/devices 设备与会话（纯 JSON AdminUI SPA 协议）：
+ * lic_device 绑定表（解绑调 LicenseFlow.UnbindDevice）+ lic_session 在线座位一览。*/
 [Route("admin/lic/devices/[action]")]
 [Custom(Authorization = CustomAuthorization.Grant)]
 [Description("设备与会话")]
 public class Devices : LicAdminController {
+    static ListPage ScreenDef(string productOpts) {
+        return ListPage.Of()
+            .Text("设备指纹 / 主体", "kw", "deviceFp|subject", "按设备指纹或账号搜索")
+            .Select("产品", "product", "productId", productOpts)
+            .Col("id", "ID", "num", "75")
+            .Col("productName", "产品", "text", "150")
+            .Col("subject", "账号/主体", "text", "150")
+            .Col("deviceFp", "设备指纹", "text", "240")
+            .Col("modeText", "激活方式", "text", "100")
+            .Col("createdAt", "绑定时间", "time", "160")
+            .Ops("解绑", "/admin/lic/devices/unbind", "确认解绑该设备吗？用户可在新机器上重新激活。", "id={id}", "u");
+    }
+
     [HttpGet]
     [Route("/admin/lic/devices")]
     [Custom(IsMenu = true, Icon = "mdi:laptop", Perm = PermBit.View)]
     [Description("设备与会话")]
     async void Index() {
-        ViewData d = await this.Layout("设备与会话");
-        if (!this.DbReady()) { d.Set("dbDown", "1"); this.Page(d); return; }
+        await this.Conf();
+    }
 
-        ListQuery q = this.Paged("id", 20);
+    [HttpPut]
+    [Custom(Perm = PermBit.View)]
+    [Description("设备表格配置")]
+    public async void Conf() {
+        string opts = "";
+        if (this.DbReady()) {
+            List<Zan.Web.Model.Lic.Product> products = await this.Product
+                .OrderBy(a => a.id).ToListAsync();
+            opts = Devices.ProductOptions(products);
+        }
+        CrudOps.Conf(this, Devices.ScreenDef(opts));
+    }
+
+    [HttpPost]
+    [Custom(Perm = PermBit.View)]
+    [Description("设备绑定列表数据")]
+    public async void List() {
+        if (!this.DataReady()) { return; }
+        ListQuery q = this.PagedAny("id", 20);
         string kw = q.Kw();
-        int productId = this.InInt("product", 0);
+        int productId = this.InAnyInt("product", 0);
         List<Zan.Web.Model.Lic.Product> products = await this.Product
             .OrderBy(a => a.id).ToListAsync();
-        List<StrMap> popts = d.AddList("products");
-        for (int i = 0; i < products.Count; i = i + 1) {
-            StrMap o = new StrMap();
-            o.Set("id", Convert.ToString(products[i].id));
-            o.Set("name", products[i].name);
-            if (products[i].id == productId) { o.Set("selected", "selected"); }
-            popts.Add(o);
-        }
-        d.Set("product", Convert.ToString(productId));
 
-        long now = WebApp.NowSeconds();
         int total = await this.LicenseDevice
-            .WhereIf(kw.Length > 0, a => a.deviceFp.Contains(kw))
-            .WhereIf(kw.Length > 0, a => a.subject.Contains(kw))
+            .WhereIf(kw.Length > 0, a => a.deviceFp.Contains(kw) || a.subject.Contains(kw))
             .WhereIf(productId > 0, a => a.productId == productId)
             .CountAsync();
         List<Zan.Web.Model.Lic.LicenseDevice> rows = await this.LicenseDevice
-            .WhereIf(kw.Length > 0, a => a.deviceFp.Contains(kw))
-            .WhereIf(kw.Length > 0, a => a.subject.Contains(kw))
+            .WhereIf(kw.Length > 0, a => a.deviceFp.Contains(kw) || a.subject.Contains(kw))
             .WhereIf(productId > 0, a => a.productId == productId)
             .OrderByDescending(a => a.id)
             .Skip(q.Skip()).Take(q.Limit()).ToListAsync();
 
+        JsonWriter w = new JsonWriter();
+        w.WriteStartArray();
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            Zan.Web.Model.Lic.LicenseDevice dev = rows[i];
+            w.WriteStartObject();
+            w.WriteProperty("id", dev.id);
+            w.WriteProperty("productId", dev.productId);
+            w.WriteProperty("productName", Devices.ProductName(products, dev.productId));
+            w.WriteProperty("subject", Fmt.Dash(dev.subject));
+            w.WriteProperty("deviceFp", dev.deviceFp);
+            w.WriteProperty("modeText", Devices.ModeText(dev.mode));
+            w.WriteProperty("createdAt", Fmt.Stamp(dev.createdAt));
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        AdminUiProtocol.WriteListData(this, total, w.ToString());
+    }
+
+    [HttpGet]
+    [Custom(Perm = PermBit.View)]
+    [Description("在线座位会话")]
+    public async void Seats() {
+        if (!this.DataReady()) { return; }
+        long now = WebApp.NowSeconds();
         List<LicenseSession> live = await this.LicenseSession
             .Where(a => a.lastSeen > now - 300)
             .OrderByDescending(a => a.lastSeen).ToListAsync();
-        List<StrMap> seats = d.AddList("seats");
+
+        JsonWriter w = new JsonWriter();
+        w.WriteStartArray();
         for (int i = 0; i < live.Count; i = i + 1) {
             LicenseSession s = live[i];
-            StrMap row = new StrMap();
-            row.Set("subject", Fmt.Dash(s.subject));
-            row.Set("deviceFp", s.deviceFp);
-            row.Set("lastSeen", Fmt.Stamp(s.lastSeen));
-            row.Set("ago", Devices.Ago(now - s.lastSeen));
-            seats.Add(row);
+            w.WriteStartObject();
+            w.WriteProperty("subject", Fmt.Dash(s.subject));
+            w.WriteProperty("deviceFp", s.deviceFp);
+            w.WriteProperty("lastSeen", Fmt.Stamp(s.lastSeen));
+            w.WriteProperty("ago", Devices.Ago(now - s.lastSeen));
+            w.WriteEndObject();
         }
-        if (live.Count == 0) { d.Set("noSeats", "1"); }
-
-        List<StrMap> items = d.AddList("rows");
-        for (int i = 0; i < rows.Count; i = i + 1) {
-            Zan.Web.Model.Lic.LicenseDevice dev = rows[i];
-            StrMap row = new StrMap();
-            row.Set("id", Convert.ToString(dev.id));
-            row.Set("productName", Devices.ProductName(products, dev.productId));
-            row.Set("subject", Fmt.Dash(dev.subject));
-            row.Set("deviceFp", dev.deviceFp);
-            row.Set("modeText", Devices.ModeText(dev.mode));
-            row.Set("createdAt", Fmt.Stamp(dev.createdAt));
-            items.Add(row);
-        }
-        this.Pager(d, q, total);
-        this.Page(d);
+        w.WriteEndArray();
+        AdminUiProtocol.WriteListData(this, live.Count, w.ToString());
     }
 
     [HttpPost]
     [Custom(Perm = PermBit.Update)]
     [Description("解绑设备")]
     async void Unbind() {
-        if (!this.DbReady()) { this.Fail(503, "2001", "数据库不可用"); }
-        int id = this.InInt("id", 0);
+        if (!this.DataReady()) { return; }
+        int id = this.InAnyInt("id", 0);
         bool ok = await LicenseFlow.UnbindDevice(this.Held(), id);
         await this.Note("解绑设备", "#" + Convert.ToString(id), ok, "");
-        if (!ok) { this.Fail(404, "0404", "设备不存在"); }
+        if (!ok) { this.Fail(404, "0404", "设备不存在"); return; }
         this.Saved("设备已解绑，用户可在新机器上重新激活");
+    }
+
+    static string ProductOptions(List<Zan.Web.Model.Lic.Product> products) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < products.Count; i = i + 1) {
+            if (i > 0) { sb.Append(","); }
+            sb.Append(Convert.ToString(products[i].id));
+            sb.Append("=");
+            sb.Append(products[i].name);
+        }
+        return sb.ToString();
     }
 
     private static string ProductName(List<Zan.Web.Model.Lic.Product> products,
