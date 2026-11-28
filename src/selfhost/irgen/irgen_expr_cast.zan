@@ -450,6 +450,16 @@ partial class Irgen {
         if (k == AK.Conditional()) {
             return MergeArmTypes(ArmStaticTy(e.b), ArmStaticTy(e.c));
         }
+        if (k == AK.SwitchExpr()) {
+            if (e.type != null) { return e.type; }
+            Node m = null;
+            int si = 0;
+            while (si < e.kids.Count) {
+                m = MergeArmTypes(m, ArmStaticTy(e.kids[si].b));
+                si = si + 1;
+            }
+            return m;
+        }
         return null;
     }
 
@@ -461,6 +471,7 @@ partial class Irgen {
     // the then arm -- the host's "return lt" fallback.
     Node MergeArmTypes(Node a, Node b) {
         if (a == null || b == null) { return a != null ? a : b; }
+        if (a.op == 1 || b.op == 1) { return a.op == 1 ? a : b; }
         if (a.sval == b.sval && a.ival == b.ival) { return a; }
         string an = a.sval; string bn = b.sval;
         if (an == "decimal") { return (bn == "float" || bn == "double") ? a : MkType("decimal"); }
@@ -471,6 +482,12 @@ partial class Irgen {
         if (an == "long" || bn == "long") { return MkType("long"); }
         if (an == "nint" || bn == "nint") { return MkType("nint"); }
         return a;
+    }
+
+    string CoerceArmVal(ExprVal v, Node targetTy, string targetLL) {
+        if (IsNullableValue(targetTy)) { return BoxFor(v, targetTy); }
+        if (NeedsStructCopy(targetTy, v)) { v = StructCopyTemp(v, targetTy); }
+        return Coerce(v, targetLL);
     }
 
     ExprVal GenConditional(Node e) {
@@ -492,28 +509,38 @@ partial class Irgen {
         // Resolve promotion before either branch emits its value: decimal
         // arms carry the same 128-bit aggregate as ordinary decimal locals.
         Node mty = MergeArmTypes(ArmStaticTy(e.b), ArmStaticTy(e.c));
+        bool thenNull = e.b != null && e.b.kind == AK.NullLit();
         int lt = NL(); int lf = NL(); int lend = NL();
         L("  br i1 " + ci + ", label %L" + lt + ", label %L" + lf);
         Label(lt);
         BranchTempScope btsT = EnterBranchTempScope();
         ExprVal tv = GenExpr(e.b);
         Node rty = tv.ty;
-        if (mty != null && tv.ty != null && mty.sval != tv.ty.sval) {
+        if (thenNull && mty != null) {
+            rty = mty;
+        } else if (mty != null && IsNullableValue(mty)) {
+            rty = mty;
+        } else if (mty != null && tv.ty != null && mty.sval != tv.ty.sval) {
             string ml = MapType(mty); string tl = MapType(tv.ty);
             if ((ml == "i64" || ml == "double" || ml == DecimalLL()) && (tl == "i64" || tl == "double" || tl == DecimalLL())) {
                 rty = mty;
             }
         }
         string rll = MapType(rty);
-        string tvo = Coerce(tv, rll);
-        EmitArcRetain(tvo, rty);
+        string tvo = (thenNull && mty == null) ? "null" : CoerceArmVal(tv, rty, rll);
+        if (!(thenNull && mty == null)) { EmitArcRetain(tvo, rty); }
         LeaveBranchTempScope(btsT);
         string tlbl = curLbl;
         L("  br label %L" + lend);
         Label(lf);
         BranchTempScope btsF = EnterBranchTempScope();
         ExprVal fv = GenExpr(e.c);
-        string fvo = Coerce(fv, rll);
+        if (thenNull && mty == null && e.c != null && e.c.kind != AK.NullLit() && fv.ty != null) {
+            rty = fv.ty;
+            rll = MapType(rty);
+            tvo = IsPtrLL(rll) ? "null" : ZeroConst(rll);
+        }
+        string fvo = CoerceArmVal(fv, rty, rll);
         EmitArcRetain(fvo, rty);
         LeaveBranchTempScope(btsF);
         string flbl = curLbl;
@@ -951,14 +978,36 @@ partial class Irgen {
         brkTarget = sBrk; loopScopeBase = sLoop;
     }
 
+    Node ResolveSwitchExprType(Node e) {
+        Node mty = null;
+        int k = 0;
+        while (k < e.kids.Count) {
+            mty = MergeArmTypes(mty, ArmStaticTy(e.kids[k].b));
+            k = k + 1;
+        }
+        Node et = e.type;
+        if (et != null && curInstCls != "" && curInstArgs != null && curInstArgs.Count > 0) {
+            Node ic = binder.FindType(curInstCls);
+            if (ic != null) { et = SubstTP(et, TParams(ic), curInstArgs); }
+        }
+        if (et != null && et.sval != "void") {
+            if (mty == null || IsNullableValue(et) || IsDecimal(et) || IsDbl(et) || IsPtrType(et)) {
+                return et;
+            }
+        }
+        return mty;
+    }
+
     ExprVal GenSwitchExpr(Node e) {
         BranchTempScope outerBts = EnterBranchTempScope();
         ExprVal subj = GenExpr(e.a);
         int nend = NL();
         List<string> vals = new List<string>();
         List<string> labs = new List<string>();
-        string resLL = "i64";
-        Node resTy = MkType("int");
+        Node fixedTy = ResolveSwitchExprType(e);
+        Node resTy = fixedTy != null ? fixedTy : MkType("int");
+        string resLL = MapType(resTy);
+        bool haveResTy = fixedTy != null;
         int i = 0;
         while (i < e.kids.Count) {
             Node arm = e.kids[i];
@@ -1053,10 +1102,21 @@ partial class Irgen {
             Label(bodyL);
             BranchTempScope armBts = EnterBranchTempScope();
             ExprVal rv = GenExpr(arm.b);
-            resLL = MapType(rv.ty);
-            resTy = rv.ty;
-            string result = Coerce(rv, resLL);
-            EmitArcRetain(result, resTy);
+            bool armNull = arm.b != null && arm.b.kind == AK.NullLit();
+            string result = "null";
+            if (!haveResTy && !armNull && rv.ty != null) {
+                resTy = rv.ty;
+                resLL = MapType(resTy);
+                haveResTy = true;
+            }
+            if (haveResTy || !armNull) {
+                if (!haveResTy) {
+                    resTy = rv.ty != null ? rv.ty : MkType("object");
+                    resLL = MapType(resTy);
+                }
+                result = CoerceArmVal(rv, resTy, resLL);
+                EmitArcRetain(result, resTy);
+            }
             LeaveBranchTempScope(armBts);
             vals.Add(result);
             labs.Add(curLbl);
@@ -1066,6 +1126,10 @@ partial class Irgen {
             Label(nextL);
             i = i + 1;
         }
+        if (!haveResTy && vals.Count > 0) {
+            resTy = MkType("object");
+            resLL = "i8*";
+        }
         L("  br label %L" + nend);
         string fbLbl = curLbl;
         Label(nend);
@@ -1074,8 +1138,10 @@ partial class Irgen {
         string phi = t + " = phi " + resLL;
         int j = 0;
         while (j < vals.Count) {
+            string vj = vals[j];
+            if (vj == "null" && !IsPtrLL(resLL)) { vj = zero; }
             if (j > 0) { phi = phi + ","; }
-            phi = phi + " [ " + vals[j] + ", %" + labs[j] + " ]";
+            phi = phi + " [ " + vj + ", %" + labs[j] + " ]";
             j = j + 1;
         }
         if (vals.Count > 0) { phi = phi + ", [ " + zero + ", %" + fbLbl + " ]"; }

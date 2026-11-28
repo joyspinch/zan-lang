@@ -40,7 +40,10 @@ partial class Irgen {
         Node ownerType = FindInterfaceInstance(recv.ty, MkType(owner), 0);
         Node retTy = binder.SubstOwner(method.type, ownerType);
         string rt = IsAsync(method) ? "i8*" : MapType(retTy);
-        List<Node> actuals = OrderArgs(method, call);
+        Node ownerDecl = binder.FindType(owner);
+        List<string> itps = ownerType != null && ownerDecl != null ? TParams(ownerDecl) : null;
+        List<Node> iargs = ownerType != null ? ownerType.kids : null;
+        List<Node> actuals = OrderArgs(method, call, itps, iargs);
         List<string> types = new List<string>();
         string args = "i8* " + Coerce(recv, "i8*");
         int i = 0;
@@ -215,6 +218,16 @@ partial class Irgen {
                 if (method != null) { QueueInterfaceTarget(cls, instance, method, DeclOwnerOf(cls, method)); }
                 j = j + 1;
             }
+            j = 0;
+            while (j < specDtorSyms.Count) {
+                Node scls = specDtorCls[j];
+                Node sinst = specDtorArgs[j];
+                if (scls != null && scls.kind == AK.StructDecl()) {
+                    Node smethod = InterfaceImplementation(dispatch, scls, sinst);
+                    if (smethod != null) { QueueInterfaceTarget(scls, sinst, smethod, DeclOwnerOf(scls, smethod)); }
+                }
+                j = j + 1;
+            }
             i = i + 1;
         }
     }
@@ -223,8 +236,50 @@ partial class Irgen {
     // pointer representation, after source-level conversions at the call site.
     string InterfaceOperand(string value, string from, string to) {
         if (from == to) { return value; }
-        if (from == "i64") { return FromI64(value, to); }
-        if (to == "i64") { return ToI64(value, from); }
+        if (from == "i64") {
+            if (to == DecimalLL()) {
+                string dp = NT();
+                L("  " + dp + " = inttoptr i64 " + value + " to " + DecimalLL() + "*");
+                string isNull = NT();
+                L("  " + isNull + " = icmp eq " + DecimalLL() + "* " + dp + ", null");
+                int lload = NL(); int ldone = NL();
+                string slot = NT();
+                L("  " + slot + " = alloca " + DecimalLL());
+                L("  store " + DecimalLL() + " zeroinitializer, " + DecimalLL() + "* " + slot);
+                L("  br i1 " + isNull + ", label %L" + ldone + ", label %L" + lload);
+                Label(lload);
+                string dv = NT();
+                L("  " + dv + " = load " + DecimalLL() + ", " + DecimalLL() + "* " + dp);
+                L("  store " + DecimalLL() + " " + dv + ", " + DecimalLL() + "* " + slot);
+                L("  br label %L" + ldone);
+                Label(ldone);
+                string res = NT();
+                L("  " + res + " = load " + DecimalLL() + ", " + DecimalLL() + "* " + slot);
+                return res;
+            }
+            if (to == "float") {
+                string i32v = NT();
+                L("  " + i32v + " = trunc i64 " + value + " to i32");
+                string fv = NT();
+                L("  " + fv + " = bitcast i32 " + i32v + " to float");
+                return fv;
+            }
+            return FromI64(value, to);
+        }
+        if (to == "i64") {
+            if (from == DecimalLL()) {
+                string boxed = BoxVal(new ExprVal(value, MkType("decimal")), MkType("decimal"));
+                return ToI64(boxed, "i8*");
+            }
+            if (from == "float") {
+                string i32v = NT();
+                L("  " + i32v + " = bitcast float " + value + " to i32");
+                string i64v = NT();
+                L("  " + i64v + " = zext i32 " + i32v + " to i64");
+                return i64v;
+            }
+            return ToI64(value, from);
+        }
         string converted = NT();
         L("  " + converted + " = bitcast " + from + " " + value + " to " + to);
         return converted;
@@ -254,14 +309,28 @@ partial class Irgen {
         string cmp = NT();
         if (cls.kind == AK.StructDecl()) {
             // Boxed structs carry no vtable word (slot 0 is the first field):
-            // match on the allocation header's type id at [-24].
+            // match on the allocation header's type id at [-24], and for
+            // concrete generic instantiations also match the per-instantiation
+            // destructor symbol at [-8].
             string hp = NT();
             L("  " + hp + " = bitcast i8* %receiver to i64*");
             string cp = NT();
             L("  " + cp + " = getelementptr i64, i64* " + hp + ", i64 -3");
             string cv = NT();
             L("  " + cv + " = load i64, i64* " + cp);
-            L("  " + cmp + " = icmp eq i64 " + cv + ", ptrtoint (i8** @__tid_" + cls.sval + " to i64)");
+            if (table != "") {
+                string tidOk = NT();
+                L("  " + tidOk + " = icmp eq i64 " + cv + ", ptrtoint (i8** @__tid_" + cls.sval + " to i64)");
+                string dp = NT();
+                L("  " + dp + " = getelementptr i64, i64* " + hp + ", i64 -1");
+                string dv = NT();
+                L("  " + dv + " = load i64, i64* " + dp);
+                string dtorOk = NT();
+                L("  " + dtorOk + " = icmp eq i64 " + dv + ", ptrtoint (void (i8*)* @" + table + " to i64)");
+                L("  " + cmp + " = and i1 " + tidOk + ", " + dtorOk);
+            } else {
+                L("  " + cmp + " = icmp eq i64 " + cv + ", ptrtoint (i8** @__tid_" + cls.sval + " to i64)");
+            }
         } else {
             List<Node> slots = new List<Node>();
             CollectVSlotNodes(cls, slots);
@@ -338,6 +407,13 @@ partial class Irgen {
                 Label(lstructs);
                 // Check boxed struct implementors via allocation header [-24] first so
                 // small/empty structs never load a non-existent vtable word at offset 0.
+                j = 0;
+                while (j < specDtorSyms.Count) {
+                    if (specDtorCls[j] != null && specDtorCls[j].kind == AK.StructDecl()) {
+                        EmitInterfaceTarget(dispatch, specDtorCls[j], specDtorArgs[j], specDtorSyms[j]);
+                    }
+                    j = j + 1;
+                }
                 j = 0;
                 while (j < binder.types.Count) {
                     Node cls = binder.types[j];
