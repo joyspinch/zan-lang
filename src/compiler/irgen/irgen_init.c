@@ -1172,6 +1172,15 @@ void zan_irgen_destroy(zan_irgen_t *g) {
   g->site_coll = NULL;
   free(g->site_coll_elem);
   g->site_coll_elem = NULL;
+  free(g->refl_site_roots);
+  g->refl_site_roots = NULL;
+  g->refl_site_root_count = g->refl_site_root_cap = 0;
+  free(g->refl_field_tis);
+  g->refl_field_tis = NULL;
+  g->refl_field_ti_count = g->refl_field_ti_cap = 0;
+  free(g->refl_invoke_unknown_roots);
+  g->refl_invoke_unknown_roots = NULL;
+  g->refl_invoke_unknown_root_count = g->refl_invoke_unknown_root_cap = 0;
   free(g->site_clo);
   g->site_clo = NULL;
   g->site_clo_cap = 0;

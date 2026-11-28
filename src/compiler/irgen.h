@@ -704,14 +704,27 @@ struct zan_irgen {
   int refl_invoke_name_cap;
   bool refl_invoke_unknown; /* computed Invoke name preserves all callable hooks
                              */
+  bool refl_invoke_unknown_all; /* computed instance Invoke on object/untyped receiver */
+  struct zan_refl_invoke_root {
+    zan_symbol_t *sym;
+    uint64_t arities;
+  } *refl_invoke_unknown_roots;
+  int refl_invoke_unknown_root_count;
+  int refl_invoke_unknown_root_cap;
   uint64_t refl_invoke_unknown_arities;  /* bit k = unknown-name instance Invoke
                                             called with k args (or ~0ULL) */
   uint64_t refl_sinvoke_unknown_arities; /* bit k = unknown-name static Invoke
                                             called with k args (or ~0ULL) */
+  uint64_t refl_docwire_invoke_arities;  /* bit k = DocWireRelay HTML/handler
+                                            Invoke with k args */
   /* Sorted identifier-shaped string literals of the whole compilation unit:
    * the names a computed Invoke can plausibly produce (closed world only). */
   zan_istr_t *refl_literal_names;
   int refl_literal_name_count;
+  /* Sorted identifier-shaped string literals and inline HTML @event names
+   * from user (non-stdlib, non-package) declarations for DocWireRelay. */
+  zan_istr_t *refl_user_literal_names;
+  int refl_user_literal_name_count;
   LLVMTypeRef
       refl_field_type; /* { i8* name, i8* typeName, i64 kind, i64 off } */
   LLVMValueRef refl_empty_str;

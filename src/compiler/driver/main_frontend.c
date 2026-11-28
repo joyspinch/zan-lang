@@ -786,8 +786,9 @@ if (zan_inputs_use_design_doc(input_files, input_count)) {
       dir_count++;
     }
   }
-  irgen.html_handler_count = zan_embed_collect_html_handlers_ex(
-      handler_root, dir_list, dir_count, &irgen.html_handlers);
+  irgen.html_handler_count = zan_embed_collect_html_handlers_with_embeds(
+      handler_root, dir_list, dir_count, (const char *const *)embed_specs,
+      embed_spec_count, &irgen.html_handlers);
   if (publish_mode)
     fprintf(stderr, "note: retained %d html event handler name(s) from %s/src\n",
             irgen.html_handler_count, handler_root);

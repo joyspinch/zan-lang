@@ -553,8 +553,15 @@ done:;
     const int site_roots_before = g->refl_site_root_count;
     const bool site_all_before = g->refl_site_all;
     const bool invoke_unknown_before = g->refl_invoke_unknown;
+    const bool invoke_unknown_all_before = g->refl_invoke_unknown_all;
+    uint64_t invoke_roots_sig_before = (uint64_t)g->refl_invoke_unknown_root_count;
+    for (int ri = 0; ri < g->refl_invoke_unknown_root_count; ri++)
+      invoke_roots_sig_before =
+          invoke_roots_sig_before * 1315423911ULL ^
+          (g->refl_invoke_unknown_roots[ri].arities + (uint64_t)ri + 1ULL);
     const uint64_t invoke_arities_before = g->refl_invoke_unknown_arities;
     const uint64_t sinvoke_arities_before = g->refl_sinvoke_unknown_arities;
+    const uint64_t docwire_arities_before = g->refl_docwire_invoke_arities;
     const int invoke_names_before = g->refl_invoke_name_count;
     const unsigned query_used_before = g->refl_query_used;
     const int vslots_before = g->vslot_demand_count;
@@ -689,6 +696,11 @@ done:;
     /* Specializations can emit CreateInstance, enable dynamic object
      * reflection or discover metadata after the prewarm, even if no ordinary
      * body became live. Reach the fixed point before freezing dead stubs. */
+    uint64_t invoke_roots_sig_after = (uint64_t)g->refl_invoke_unknown_root_count;
+    for (int ri = 0; ri < g->refl_invoke_unknown_root_count; ri++)
+      invoke_roots_sig_after =
+          invoke_roots_sig_after * 1315423911ULL ^
+          (g->refl_invoke_unknown_roots[ri].arities + (uint64_t)ri + 1ULL);
     if (ctor_used_before != g->refl_ctor_used ||
         sfield_used_before != g->refl_sfield_used ||
         field_rw_before != g->refl_field_rw_used ||
@@ -696,8 +708,11 @@ done:;
         site_roots_before != g->refl_site_root_count ||
         site_all_before != g->refl_site_all ||
         invoke_unknown_before != g->refl_invoke_unknown ||
+        invoke_unknown_all_before != g->refl_invoke_unknown_all ||
+        invoke_roots_sig_before != invoke_roots_sig_after ||
         invoke_arities_before != g->refl_invoke_unknown_arities ||
         sinvoke_arities_before != g->refl_sinvoke_unknown_arities ||
+        docwire_arities_before != g->refl_docwire_invoke_arities ||
         invoke_names_before != g->refl_invoke_name_count ||
         query_used_before != g->refl_query_used ||
         vslots_before != g->vslot_demand_count ||

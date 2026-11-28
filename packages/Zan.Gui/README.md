@@ -70,6 +70,7 @@ CefBrowser); `App` has no build-time dependency on it.
 Optional services are installed by the application before `Run` or `App.Show`:
 
 ```zan
+using Gui.Theme;
 App app = form.GetApp();
 ThemeSettings.Enable(app);                // caption button and retained settings drawer
 Gui.Backend.UiDriver.Enable(app);          // ZAN_UI_SCRIPT, started after Show settles client metrics
@@ -77,17 +78,16 @@ GuiFrameProfiler.EnableFromEnvironment(app); // ZAN_FRAME_PROF=1 frame log
 ```
 
 Skin selection through `EnableSkins` / `ApplySkinName` works independently of
-the settings drawer. `ThemeSettings.Show(app)` opens that drawer directly;
-explicit legacy `ToggleThemeMenu` / `ShowThemeDrawer` calls remain available.
+the settings drawer. `ThemeSettings.Show(app)` and `ThemeSettings.Toggle(app)`
+open/toggle that drawer directly (`using Gui.Theme;`).
 Setting `ZAN_UI_SCRIPT` or `ZAN_FRAME_PROF` alone no longer installs an optional
 service into every window. `UiDriver.Begin(app)` remains the explicit start
 entry for automation clients whose window is already shown. Enabling UiDriver
 also opts into the frame profiler when `ZAN_FRAME_PROF=1` is set.
 
-For remote images in an application that uses the scoped HTML or code-built
-entry points, call `ImageHttp.Install()` before creating the view. Local and
-embedded images work without this setup. The compatibility HTML entry points
-install the remote image service automatically.
+For remote images (`http://` / `https://`), explicitly import `Gui.Http` and
+call `ImageHttp.Install()` before creating the view. Local and embedded images
+work without this setup.
 
 Use `Html.LoadWith` or `Html.ParseWith` when the application owns the set of
 controls that a document can use. The factory receives the normalized kind

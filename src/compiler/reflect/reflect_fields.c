@@ -926,6 +926,11 @@ typedef struct {
     zan_istr_t *items;
     int count;
     int cap;
+    zan_istr_t *user_items;
+    int user_count;
+    int user_cap;
+    zan_arena_t *arena;
+    bool in_user;
 } refl_literal_pool_t;
 
 static bool refl_is_identifier_text(const char *s, size_t n) {
@@ -939,19 +944,87 @@ static bool refl_is_identifier_text(const char *s, size_t n) {
     return true;
 }
 
+static bool refl_pool_push(zan_istr_t **items, int *count, int *cap,
+                           zan_istr_t text) {
+    if (*count == *cap) {
+        int ncap = *cap ? *cap * 2 : 256;
+        zan_istr_t *nitems =
+            (zan_istr_t *)realloc(*items, (size_t)ncap * sizeof(*nitems));
+        if (!nitems) return false;
+        *items = nitems;
+        *cap = ncap;
+    }
+    (*items)[(*count)++] = text;
+    return true;
+}
+
+static bool refl_inline_attr_is_event(const char *s, size_t n) {
+    if (n > 1 && s[0] == '@') return true;
+    if (n > 5 && (memcmp(s, "v-on:", 5) == 0 || memcmp(s, "z-on:", 5) == 0))
+        return true;
+    if (n > 8 && memcmp(s, "data-on-", 8) == 0) return true;
+    if (n > 2 && s[0] == 'o' && s[1] == 'n') {
+        for (size_t i = 2; i < n; i++)
+            if (s[i] < 'a' || s[i] > 'z') return false;
+        return true;
+    }
+    return false;
+}
+
+static bool refl_collect_inline_html_handlers(refl_literal_pool_t *pool,
+                                              const char *t, size_t len) {
+    if (!t || len < 5 || !memchr(t, '=', len)) return true;
+    for (size_t i = 1; i + 1 < len; i++) {
+        if (t[i] != '=' || (t[i + 1] != '"' && t[i + 1] != '\'')) continue;
+        size_t a = i;
+        while (a > 0) {
+            char c = t[a - 1];
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '-' || c == '_' || c == ':' ||
+                c == '@')
+                a--;
+            else
+                break;
+        }
+        if (!refl_inline_attr_is_event(t + a, i - a)) continue;
+        size_t v = i + 2, e = v;
+        while (e < len) {
+            char c = t[e];
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' ||
+                (e > v && c >= '0' && c <= '9'))
+                e++;
+            else
+                break;
+        }
+        if (e > v && e < len && (t[e] == t[i + 1] || t[e] == '(')) {
+            char *dup = zan_arena_strdup(pool->arena, t + v, (uint32_t)(e - v));
+            if (!dup) return false;
+            zan_istr_t h = {dup, (uint32_t)(e - v)};
+            if (!refl_pool_push(&pool->user_items, &pool->user_count,
+                                &pool->user_cap, h))
+                return false;
+        }
+    }
+    return true;
+}
+
 static zan_walk_action_t refl_collect_literal(zan_ast_node_t *node, void *user) {
     refl_literal_pool_t *pool = (refl_literal_pool_t *)user;
     if (node->kind != AST_STRING_LITERAL) return ZAN_WALK_CONTINUE;
     zan_istr_t text = node->str_val;
-    if (!text.str || !refl_is_identifier_text(text.str, text.len)) return ZAN_WALK_CONTINUE;
-    if (pool->count == pool->cap) {
-        int cap = pool->cap ? pool->cap * 2 : 256;
-        zan_istr_t *items = (zan_istr_t *)realloc(pool->items, (size_t)cap * sizeof(*items));
-        if (!items) return ZAN_WALK_ABORT;
-        pool->items = items;
-        pool->cap = cap;
+    if (!text.str) return ZAN_WALK_CONTINUE;
+    if (refl_is_identifier_text(text.str, text.len)) {
+        if (!refl_pool_push(&pool->items, &pool->count, &pool->cap, text))
+            return ZAN_WALK_ABORT;
+        if (pool->in_user &&
+            !refl_pool_push(&pool->user_items, &pool->user_count,
+                            &pool->user_cap, text))
+            return ZAN_WALK_ABORT;
+        return ZAN_WALK_CONTINUE;
     }
-    pool->items[pool->count++] = text;
+    if (pool->in_user &&
+        !refl_collect_inline_html_handlers(pool, text.str, text.len))
+        return ZAN_WALK_ABORT;
     return ZAN_WALK_CONTINUE;
 }
 
@@ -963,6 +1036,43 @@ static int refl_istr_cmp(const void *a, const void *b) {
     return x->len < y->len ? -1 : x->len > y->len ? 1 : 0;
 }
 
+static bool refl_finalize_literal_pool(zan_arena_t *arena, zan_istr_t *src,
+                                       int count, zan_istr_t **out_items,
+                                       int *out_count) {
+    if (count)
+        qsort(src, (size_t)count, sizeof(*src), refl_istr_cmp);
+    int n = 0;
+    for (int i = 0; i < count; i++) {
+        if (n && refl_istr_cmp(&src[n - 1], &src[i]) == 0) continue;
+        src[n++] = src[i];
+    }
+    zan_istr_t *kept =
+        n ? zan_arena_alloc(arena, (size_t)n * sizeof(*kept)) : NULL;
+    if (n && !kept) return false;
+    if (n) memcpy(kept, src, (size_t)n * sizeof(*kept));
+    *out_items = kept;
+    *out_count = n;
+    return true;
+}
+
+static bool refl_collect_decl_list(zan_ast_list_t *list,
+                                   refl_literal_pool_t *pool) {
+    if (!list) return true;
+    for (int i = 0; i < list->count; i++) {
+        zan_ast_node_t *d = list->items[i];
+        if (!d) continue;
+        if (d->kind == AST_NAMESPACE_DECL) {
+            if (!refl_collect_decl_list(&d->namespace_decl.members, pool))
+                return false;
+            continue;
+        }
+        pool->in_user = !d->from_stdlib && !d->from_package;
+        if (!zan_ast_walk(d, refl_collect_literal, NULL, pool))
+            return false;
+    }
+    return true;
+}
+
 /* A computed Invoke name is a runtime string; in a closed-world build it can
  * only name a method if that name appears as a string literal somewhere in
  * the program (or in a design file, or is a framework hook -- handled by the
@@ -972,27 +1082,53 @@ static int refl_istr_cmp(const void *a, const void *b) {
 void refl_collect_literal_names(zan_irgen_t *g, zan_ast_node_t *unit) {
     g->refl_literal_names = NULL;
     g->refl_literal_name_count = -1;
+    g->refl_user_literal_names = NULL;
+    g->refl_user_literal_name_count = -1;
     if (!g->closed_world || !unit) return;
-    refl_literal_pool_t pool = {NULL, 0, 0};
-    if (!zan_ast_walk(unit, refl_collect_literal, NULL, &pool)) {
+    refl_literal_pool_t pool = {NULL, 0, 0, NULL, 0, 0, g->arena, false};
+    bool ok = true;
+    if (unit->kind == AST_COMPILATION_UNIT) {
+        if (unit->comp_unit.ns &&
+            unit->comp_unit.ns->kind == AST_NAMESPACE_DECL) {
+            ok = refl_collect_decl_list(
+                &unit->comp_unit.ns->namespace_decl.members, &pool);
+        }
+        if (ok)
+            ok = refl_collect_decl_list(&unit->comp_unit.decls, &pool);
+    } else {
+        pool.in_user = true;
+        ok = zan_ast_walk(unit, refl_collect_literal, NULL, &pool);
+    }
+    if (!ok) {
         free(pool.items);
+        free(pool.user_items);
         return;
     }
-    if (pool.count) qsort(pool.items, (size_t)pool.count, sizeof(*pool.items), refl_istr_cmp);
-    int n = 0;
-    for (int i = 0; i < pool.count; i++) {
-        if (n && refl_istr_cmp(&pool.items[n - 1], &pool.items[i]) == 0) continue;
-        pool.items[n++] = pool.items[i];
+    if (!refl_finalize_literal_pool(g->arena, pool.items, pool.count,
+                                    &g->refl_literal_names,
+                                    &g->refl_literal_name_count)) {
+        g->refl_literal_names = NULL;
+        g->refl_literal_name_count = -1;
     }
-    zan_istr_t *kept = n ? zan_arena_alloc(g->arena, (size_t)n * sizeof(*kept)) : NULL;
-    if (n && !kept) {
-        free(pool.items);
-        return;
+    if (!refl_finalize_literal_pool(g->arena, pool.user_items, pool.user_count,
+                                    &g->refl_user_literal_names,
+                                    &g->refl_user_literal_name_count)) {
+        g->refl_user_literal_names = NULL;
+        g->refl_user_literal_name_count = -1;
     }
-    if (n) memcpy(kept, pool.items, (size_t)n * sizeof(*kept));
     free(pool.items);
-    g->refl_literal_names = kept;
-    g->refl_literal_name_count = n;
+    free(pool.user_items);
+}
+
+static bool refl_user_invoke_name_demanded(zan_irgen_t *g, zan_istr_t name) {
+  if (refl_is_framework_hook_name(name.str, name.len))
+    return true;
+  if (g->refl_user_literal_name_count < 0)
+    return true;
+  return g->refl_user_literal_name_count > 0 &&
+         bsearch(&name, g->refl_user_literal_names,
+                 (size_t)g->refl_user_literal_name_count, sizeof(zan_istr_t),
+                 refl_istr_cmp) != NULL;
 }
 
 static bool refl_invoke_name_demanded(zan_irgen_t *g, zan_istr_t name) {
@@ -1028,13 +1164,45 @@ static bool refl_is_lib_export_owner(zan_irgen_t *g, zan_symbol_t *owner) {
          !is_user_generic_sym(owner);
 }
 
-static bool refl_method_matches_unknown_arity(zan_irgen_t *g,
-                                              zan_ast_node_t *decl) {
-  if (!g->refl_invoke_unknown)
+static bool refl_iface_matches(zan_symbol_t *iface_sym, zan_symbol_t *root,
+                               int depth) {
+  if (!iface_sym || depth > 32)
     return false;
-  bool is_static = (decl->method_decl.modifiers & MOD_STATIC) != 0;
-  uint64_t mask = is_static ? g->refl_sinvoke_unknown_arities
-                            : g->refl_invoke_unknown_arities;
+  if (iface_sym == root)
+    return true;
+  if (!iface_sym->type)
+    return false;
+  if (iface_sym->type->base_type && iface_sym->type->base_type->sym &&
+      refl_iface_matches(iface_sym->type->base_type->sym, root, depth + 1))
+    return true;
+  for (int i = 0; i < iface_sym->type->interface_count; i++) {
+    zan_type_t *it = iface_sym->type->interfaces[i];
+    if (it && it->sym && refl_iface_matches(it->sym, root, depth + 1))
+      return true;
+  }
+  return false;
+}
+
+static bool refl_sym_matches_root(zan_symbol_t *sym, zan_symbol_t *root) {
+  int depth = 0;
+  for (zan_symbol_t *cur = sym; cur && depth < 64; depth++) {
+    if (cur == root)
+      return true;
+    if (cur->type) {
+      for (int i = 0; i < cur->type->interface_count; i++) {
+        zan_type_t *it = cur->type->interfaces[i];
+        if (it && it->sym && refl_iface_matches(it->sym, root, 0))
+          return true;
+      }
+      cur = cur->type->base_type ? cur->type->base_type->sym : NULL;
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
+static bool refl_decl_arity_matches_mask(zan_ast_node_t *decl, uint64_t mask) {
   if (mask == 0)
     return false;
   if (mask == ~0ULL)
@@ -1061,6 +1229,28 @@ static bool refl_method_matches_unknown_arity(zan_irgen_t *g,
       return true;
   }
   return false;
+}
+
+static bool refl_method_matches_unknown_arity(zan_irgen_t *g,
+                                              zan_symbol_t *owner,
+                                              zan_ast_node_t *decl) {
+  if (!g->refl_invoke_unknown)
+    return false;
+  bool is_static = (decl->method_decl.modifiers & MOD_STATIC) != 0;
+  uint64_t mask = 0;
+  if (is_static) {
+    mask = g->refl_sinvoke_unknown_arities;
+  } else if (g->refl_invoke_unknown_all) {
+    mask = g->refl_invoke_unknown_arities;
+  } else if (owner) {
+    for (int i = 0; i < g->refl_invoke_unknown_root_count; i++) {
+      zan_symbol_t *root = g->refl_invoke_unknown_roots[i].sym;
+      if (refl_sym_matches_root(owner, root) ||
+          refl_sym_matches_root(root, owner))
+        mask |= g->refl_invoke_unknown_roots[i].arities;
+    }
+  }
+  return refl_decl_arity_matches_mask(decl, mask);
 }
 
 bool refl_method_needs_thunk(zan_irgen_t *g, zan_symbol_t *owner,
@@ -1091,16 +1281,19 @@ bool refl_method_needs_thunk(zan_irgen_t *g, zan_symbol_t *owner,
   if (refl_invoke_literal_demanded(g, decl->method_decl.name)) {
     return true;
   }
-  if (!refl_method_matches_unknown_arity(g, decl)) {
-    return false;
+  if (refl_method_matches_unknown_arity(g, owner, decl) &&
+      refl_invoke_name_demanded(g, decl->method_decl.name)) {
+    return true;
   }
-  /* Any other method (framework hooks included) is callable exactly when an
-   * emitted Invoke may select it: its literal name was invoked, or some
-   * Invoke takes a computed name and this name occurs as a string literal.
-   * Without this, `obj.InvokeInt("Add", ..)` on a plain public method
-   * silently returned 0 under --publish.
-   * HasMethod and member enumeration still retain the unchanged signatures. */
-  return refl_invoke_name_demanded(g, decl->method_decl.name);
+  /* DocWireRelay invokes HTML/ViewModel event handler names only: match
+   * against framework hooks and user-code literals/inline HTML, never package
+   * UI event names such as Control.Events.zan's "Show". */
+  if (!(decl->method_decl.modifiers & MOD_STATIC) &&
+      refl_decl_arity_matches_mask(decl, g->refl_docwire_invoke_arities) &&
+      refl_user_invoke_name_demanded(g, decl->method_decl.name)) {
+    return true;
+  }
+  return false;
 }
 
 static bool refl_method_should_export(zan_irgen_t *g, zan_symbol_t *sym,

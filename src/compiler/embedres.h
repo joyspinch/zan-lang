@@ -50,4 +50,12 @@ int zan_embed_collect_html_handlers_ex(const char *project_root,
                                        const char *const *extra_dirs,
                                        int extra_count, char ***out_names);
 
+/* 同上，额外扫描显式 --embed 传入的 *.html/*.htm 文件（兼容 "src=alias" 形式）。 */
+int zan_embed_collect_html_handlers_with_embeds(const char *project_root,
+                                                const char *const *extra_dirs,
+                                                int extra_count,
+                                                const char *const *embed_specs,
+                                                int embed_spec_count,
+                                                char ***out_names);
+
 #endif /* ZAN_EMBEDRES_H */

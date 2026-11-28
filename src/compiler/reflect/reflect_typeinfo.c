@@ -23,44 +23,6 @@ static void refl_note_site_receiver(zan_irgen_t *g, zan_type_t *st) {
   g->refl_site_roots[g->refl_site_root_count++] = sym;
 }
 
-static bool refl_iface_matches(zan_symbol_t *iface_sym, zan_symbol_t *root,
-                               int depth) {
-  if (!iface_sym || depth > 32)
-    return false;
-  if (iface_sym == root)
-    return true;
-  if (!iface_sym->type)
-    return false;
-  if (iface_sym->type->base_type && iface_sym->type->base_type->sym &&
-      refl_iface_matches(iface_sym->type->base_type->sym, root, depth + 1))
-    return true;
-  for (int i = 0; i < iface_sym->type->interface_count; i++) {
-    zan_type_t *it = iface_sym->type->interfaces[i];
-    if (it && it->sym && refl_iface_matches(it->sym, root, depth + 1))
-      return true;
-  }
-  return false;
-}
-
-static bool refl_sym_matches_root(zan_symbol_t *sym, zan_symbol_t *root) {
-  int depth = 0;
-  for (zan_symbol_t *cur = sym; cur && depth < 64; depth++) {
-    if (cur == root)
-      return true;
-    if (cur->type) {
-      for (int i = 0; i < cur->type->interface_count; i++) {
-        zan_type_t *it = cur->type->interfaces[i];
-        if (it && it->sym && refl_iface_matches(it->sym, root, 0))
-          return true;
-      }
-      cur = cur->type->base_type ? cur->type->base_type->sym : NULL;
-    } else {
-      break;
-    }
-  }
-  return false;
-}
-
 static LLVMValueRef refl_emit_get_type(zan_irgen_t *g, zan_type_t *st,
                                        LLVMValueRef obj) {
   LLVMTypeRef i8ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
@@ -351,6 +313,69 @@ void refl_note_invoke_literal(zan_irgen_t *g, zan_ast_node_t *name) {
   g->refl_invoke_names[g->refl_invoke_name_count++] = text;
 }
 
+static void refl_note_invoke_unknown_arity(zan_irgen_t *g, int arity,
+                                           bool is_static,
+                                           zan_type_t *receiver_type) {
+  g->refl_invoke_unknown = true;
+  uint64_t bit = (arity < 0 || arity >= 63) ? ~0ULL : (1ULL << arity);
+  if (is_static) {
+    g->refl_sinvoke_unknown_arities |= bit;
+    return;
+  }
+  g->refl_invoke_unknown_arities |= bit;
+  if (!receiver_type || receiver_type->kind == TYPE_OBJECT ||
+      !receiver_type->sym || receiver_type->kind != TYPE_CLASS) {
+    g->refl_invoke_unknown_all = true;
+    return;
+  }
+  zan_symbol_t *sym = receiver_type->sym;
+  for (int i = 0; i < g->refl_invoke_unknown_root_count; i++) {
+    if (g->refl_invoke_unknown_roots[i].sym == sym) {
+      g->refl_invoke_unknown_roots[i].arities |= bit;
+      return;
+    }
+  }
+  if (g->refl_invoke_unknown_root_count == g->refl_invoke_unknown_root_cap) {
+    int ncap = g->refl_invoke_unknown_root_cap
+                   ? g->refl_invoke_unknown_root_cap * 2
+                   : 16;
+    struct zan_refl_invoke_root *nr = (struct zan_refl_invoke_root *)realloc(
+        g->refl_invoke_unknown_roots, (size_t)ncap * sizeof(*nr));
+    if (!nr) {
+      g->refl_invoke_unknown_all = true;
+      return;
+    }
+    g->refl_invoke_unknown_roots = nr;
+    g->refl_invoke_unknown_root_cap = ncap;
+  }
+  g->refl_invoke_unknown_roots[g->refl_invoke_unknown_root_count].sym = sym;
+  g->refl_invoke_unknown_roots[g->refl_invoke_unknown_root_count].arities = bit;
+  g->refl_invoke_unknown_root_count++;
+}
+
+static void refl_note_invoke_name(zan_irgen_t *g, zan_ast_node_t *name,
+                                  int arity, bool is_static,
+                                  zan_type_t *receiver_type) {
+  if (name && (name->kind != AST_STRING_LITERAL ||
+               memchr(name->str_val.str, '\0', name->str_val.len))) {
+    refl_note_invoke_unknown_arity(g, arity, is_static, receiver_type);
+    return;
+  }
+  refl_note_invoke_literal(g, name);
+}
+
+static void refl_note_propspec_arg(zan_irgen_t *g, zan_ast_node_t *arg,
+                                   int arity) {
+  if (!arg)
+    return;
+  if (arg->kind == AST_STRING_LITERAL &&
+      !memchr(arg->str_val.str, '\0', arg->str_val.len)) {
+    refl_note_invoke_literal(g, arg);
+    return;
+  }
+  refl_note_invoke_unknown_arity(g, arity, false, NULL);
+}
+
 void refl_note_propspec_accessors(zan_irgen_t *g, zan_symbol_t *method_sym,
                                   zan_ast_node_t *call) {
   if (!g || !method_sym || !method_sym->parent || !call)
@@ -361,35 +386,24 @@ void refl_note_propspec_accessors(zan_irgen_t *g, zan_symbol_t *method_sym,
   if (method_sym->name.len == 8 &&
       memcmp(method_sym->name.str, "Accessor", 8) == 0) {
     if (call->call.args.count >= 1)
-      refl_note_invoke_literal(g, call->call.args.items[0]);
+      refl_note_propspec_arg(g, call->call.args.items[0], 0);
     if (call->call.args.count >= 2)
-      refl_note_invoke_literal(g, call->call.args.items[1]);
+      refl_note_propspec_arg(g, call->call.args.items[1], 1);
   } else if (method_sym->name.len == 6 &&
              memcmp(method_sym->name.str, "Setter", 6) == 0) {
     if (call->call.args.count >= 1)
-      refl_note_invoke_literal(g, call->call.args.items[0]);
+      refl_note_propspec_arg(g, call->call.args.items[0], 1);
   }
 }
 
-static void refl_note_invoke_unknown_arity(zan_irgen_t *g, int arity,
-                                           bool is_static) {
-  g->refl_invoke_unknown = true;
-  uint64_t *mask = is_static ? &g->refl_sinvoke_unknown_arities
-                             : &g->refl_invoke_unknown_arities;
-  if (arity < 0 || arity >= 63)
-    *mask = ~0ULL;
-  else
-    *mask |= (1ULL << arity);
+static bool refl_in_closed_propspec_dispatch(const zan_irgen_t *g) {
+  return g && g->current_type_sym && g->current_type_sym->name.len == 8 &&
+         memcmp(g->current_type_sym->name.str, "PropSpec", 8) == 0;
 }
 
-static void refl_note_invoke_name(zan_irgen_t *g, zan_ast_node_t *name,
-                                  int arity, bool is_static) {
-  if (name && (name->kind != AST_STRING_LITERAL ||
-               memchr(name->str_val.str, '\0', name->str_val.len))) {
-    refl_note_invoke_unknown_arity(g, arity, is_static);
-    return;
-  }
-  refl_note_invoke_literal(g, name);
+static bool refl_in_docwire_dispatch(const zan_irgen_t *g) {
+  return g && g->current_type_sym && g->current_type_sym->name.len == 12 &&
+         memcmp(g->current_type_sym->name.str, "DocWireRelay", 12) == 0;
 }
 
 /* thunk 把返回引用的所有权放进 ret 槽；不接管所有权的消费臂丢弃前必须
@@ -820,7 +834,7 @@ bool refl_emit_typeinfo_member(zan_irgen_t *g, LLVMValueRef ti, zan_istr_t name,
   case ZAN_REFL_M_SIOBJECT:
   case ZAN_REFL_M_SITASK: {
     LLVMValueRef nm = refl_arg_str(g, arg0, locals);
-    refl_note_invoke_name(g, arg0, argc > 1 ? (argc - 1) : 0, true);
+    refl_note_invoke_name(g, arg0, argc > 1 ? (argc - 1) : 0, true, NULL);
     LLVMValueRef idx = refl_mfind(g, ti, nm, ZAN_REFL_MF_STATIC);
     if (arg0)
       emit_release_owned_call_temp(g, arg0, nm, locals);
@@ -1053,7 +1067,7 @@ static bool refl_emit_instance_call_1(zan_irgen_t *g, zan_type_t *rt,
     int invoke_arity = argc > 1 ? (argc - 1) : 0;
     LLVMValueRef idx = NULL;
     if (is_invoke_at) {
-      refl_note_invoke_unknown_arity(g, invoke_arity, false);
+      refl_note_invoke_unknown_arity(g, invoke_arity, false, rt);
       idx = refl_arg_index(g, arg0, locals);
     } else {
       LLVMValueRef nm =
@@ -1061,7 +1075,13 @@ static bool refl_emit_instance_call_1(zan_irgen_t *g, zan_type_t *rt,
       if (arg0)
         *nm_tmp = nm;
       nm = LLVMBuildBitCast(g->builder, nm, i8ptr, "refl.nm");
-      refl_note_invoke_name(g, arg0, invoke_arity, false);
+      if (refl_in_docwire_dispatch(g)) {
+        uint64_t bit =
+            (invoke_arity < 0 || invoke_arity >= 63) ? ~0ULL : (1ULL << invoke_arity);
+        g->refl_docwire_invoke_arities |= bit;
+      } else if (!refl_in_closed_propspec_dispatch(g)) {
+        refl_note_invoke_name(g, arg0, invoke_arity, false, rt);
+      }
       idx = refl_mfind(g, ti, nm, 0);
     }
     refl_arg_temps_t temps;

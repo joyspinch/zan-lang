@@ -436,13 +436,39 @@ static void handler_scan_text(const char *t, size_t len, char ***names,
     }
 }
 
+static void handler_scan_file(const char *path, char ***names, int *count,
+                              int *cap) {
+    if (!path || !*path) return;
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *buf = sz > 0 ? (char *)malloc((size_t)sz) : NULL;
+    if (buf && fread(buf, 1, (size_t)sz, f) == (size_t)sz)
+        handler_scan_text(buf, (size_t)sz, names, count, cap);
+    free(buf);
+    fclose(f);
+}
+
 int zan_embed_collect_html_handlers(const char *project_root, char ***out_names) {
-    return zan_embed_collect_html_handlers_ex(project_root, NULL, 0, out_names);
+    return zan_embed_collect_html_handlers_with_embeds(project_root, NULL, 0,
+                                                       NULL, 0, out_names);
 }
 
 int zan_embed_collect_html_handlers_ex(const char *project_root,
                                        const char *const *extra_dirs,
                                        int extra_count, char ***out_names) {
+    return zan_embed_collect_html_handlers_with_embeds(
+        project_root, extra_dirs, extra_count, NULL, 0, out_names);
+}
+
+int zan_embed_collect_html_handlers_with_embeds(const char *project_root,
+                                                const char *const *extra_dirs,
+                                                int extra_count,
+                                                const char *const *embed_specs,
+                                                int embed_spec_count,
+                                                char ***out_names) {
     static char specs[256][1300];
     int nd = 0;
     if (project_root) {
@@ -466,17 +492,22 @@ int zan_embed_collect_html_handlers_ex(const char *project_root,
         char *eq = strrchr(specs[i], '=');
         if (!eq) continue;
         *eq = 0;
-        FILE *f = fopen(specs[i], "rb");
+        handler_scan_file(specs[i], &names, &count, &cap);
         *eq = '=';
-        if (!f) continue;
-        fseek(f, 0, SEEK_END);
-        long sz = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        char *buf = sz > 0 ? (char *)malloc((size_t)sz) : NULL;
-        if (buf && fread(buf, 1, (size_t)sz, f) == (size_t)sz)
-            handler_scan_text(buf, (size_t)sz, &names, &count, &cap);
-        free(buf);
-        fclose(f);
+    }
+    /* 显式 --embed 传入的 .html/.htm（含 "path=alias"）一并纳入事件名保留集。 */
+    for (int i = 0; i < embed_spec_count; i++) {
+        const char *sp = embed_specs ? embed_specs[i] : NULL;
+        if (!sp || !*sp) continue;
+        const char *eq = strrchr(sp, '=');
+        size_t plen = eq ? (size_t)(eq - sp) : strlen(sp);
+        if (plen == 0 || plen >= 1024) continue;
+        char path[1024];
+        memcpy(path, sp, plen);
+        path[plen] = 0;
+        if (embed_tail_eq_ci(path, ".html") || embed_tail_eq_ci(path, ".htm")) {
+            handler_scan_file(path, &names, &count, &cap);
+        }
     }
     *out_names = names;
     return count;
