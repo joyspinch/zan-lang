@@ -1,3 +1,14 @@
+/* LLVM 23 splits the br opcode into LLVMUncondBr / LLVMCondBr; older
+ * releases have one LLVMBr for both. ZAN_OP_IS_BR matches either form
+ * (same definition as optimizer.c). */
+#ifndef ZAN_OP_IS_BR
+#if ZAN_LLVM_MAJOR >= 23
+#define ZAN_OP_IS_BR(op) ((op) == LLVMUncondBr || (op) == LLVMCondBr)
+#else
+#define ZAN_OP_IS_BR(op) ((op) == LLVMBr)
+#endif
+#endif
+
 bool expr_is_ulong(zan_irgen_t *g, zan_ast_node_t *e, local_scope_t *locals) {
   zan_type_t *t = infer_expr_type(g, e, locals);
   return t && t->kind == TYPE_ULONG;
@@ -158,7 +169,7 @@ static bool bb_is_exit_only(LLVMBasicBlockRef bb) {
     LLVMOpcode op = LLVMGetInstructionOpcode(t);
     if (op == LLVMRet || op == LLVMUnreachable || op == LLVMResume)
       return true;
-    if (op == LLVMBr && LLVMGetNumSuccessors(t) == 1) {
+    if (ZAN_OP_IS_BR(op) && LLVMGetNumSuccessors(t) == 1) {
       bb = LLVMGetSuccessor(t, 0);
       continue;
     }
@@ -188,7 +199,7 @@ static bool bb_unconditionally_goes_to(LLVMBasicBlockRef src,
   if (!t)
     return false;
   LLVMOpcode op = LLVMGetInstructionOpcode(t);
-  if (op == LLVMBr) {
+  if (ZAN_OP_IS_BR(op)) {
     unsigned ns = LLVMGetNumSuccessors(t);
     if (ns == 1)
       return LLVMGetSuccessor(t, 0) == dst;
@@ -237,7 +248,7 @@ static bool bb_postdominates_entry_so_far(LLVMBasicBlockRef target,
       if (n1 == 1 && p1[0] == preds[0] &&
           bb_unconditionally_goes_to(preds[1], bb)) {
         LLVMValueRef pt = LLVMGetBasicBlockTerminator(preds[0]);
-        if (pt && LLVMGetInstructionOpcode(pt) == LLVMBr &&
+        if (pt && ZAN_OP_IS_BR(LLVMGetInstructionOpcode(pt)) &&
             LLVMGetNumSuccessors(pt) == 2) {
           bb = preds[0];
           continue;
@@ -246,7 +257,7 @@ static bool bb_postdominates_entry_so_far(LLVMBasicBlockRef target,
       if (n0 == 1 && p0[0] == preds[1] &&
           bb_unconditionally_goes_to(preds[0], bb)) {
         LLVMValueRef pt = LLVMGetBasicBlockTerminator(preds[1]);
-        if (pt && LLVMGetInstructionOpcode(pt) == LLVMBr &&
+        if (pt && ZAN_OP_IS_BR(LLVMGetInstructionOpcode(pt)) &&
             LLVMGetNumSuccessors(pt) == 2) {
           bb = preds[1];
           continue;
@@ -256,7 +267,7 @@ static bool bb_postdominates_entry_so_far(LLVMBasicBlockRef target,
           bb_unconditionally_goes_to(preds[0], bb) &&
           bb_unconditionally_goes_to(preds[1], bb)) {
         LLVMValueRef pt = LLVMGetBasicBlockTerminator(p0[0]);
-        if (pt && LLVMGetInstructionOpcode(pt) == LLVMBr &&
+        if (pt && ZAN_OP_IS_BR(LLVMGetInstructionOpcode(pt)) &&
             LLVMGetNumSuccessors(pt) == 2) {
           bb = p0[0];
           continue;
