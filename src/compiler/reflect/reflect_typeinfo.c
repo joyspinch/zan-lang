@@ -313,6 +313,42 @@ void refl_note_invoke_literal(zan_irgen_t *g, zan_ast_node_t *name) {
   g->refl_invoke_names[g->refl_invoke_name_count++] = text;
 }
 
+static void refl_note_method_lookup_name(zan_irgen_t *g, zan_ast_node_t *name) {
+  if (!name || name->kind != AST_STRING_LITERAL ||
+      memchr(name->str_val.str, '\0', name->str_val.len)) {
+    g->refl_query_used |= ZAN_REFL_QUERY_METHOD_ENUM;
+    return;
+  }
+  zan_istr_t text = name->str_val;
+  if (!text.len)
+    return;
+  for (int i = 0; i < g->refl_method_lookup_name_count; i++) {
+    zan_istr_t known = g->refl_method_lookup_names[i];
+    if (known.len == text.len && memcmp(known.str, text.str, text.len) == 0)
+      return;
+  }
+  if (g->refl_method_lookup_name_count == g->refl_method_lookup_name_cap) {
+    int cap = g->refl_method_lookup_name_cap ? g->refl_method_lookup_name_cap * 2
+                                             : 8;
+    zan_istr_t *names = zan_arena_alloc(g->arena, (size_t)cap * sizeof(*names));
+    if (!names) {
+      g->refl_query_used |= ZAN_REFL_QUERY_METHOD_ENUM;
+      return;
+    }
+    if (g->refl_method_lookup_name_count)
+      memcpy(names, g->refl_method_lookup_names,
+             (size_t)g->refl_method_lookup_name_count * sizeof(*names));
+    g->refl_method_lookup_names = names;
+    g->refl_method_lookup_name_cap = cap;
+  }
+  text.str = zan_arena_strdup(g->arena, text.str, text.len);
+  if (!text.str) {
+    g->refl_query_used |= ZAN_REFL_QUERY_METHOD_ENUM;
+    return;
+  }
+  g->refl_method_lookup_names[g->refl_method_lookup_name_count++] = text;
+}
+
 static void refl_note_invoke_unknown_arity(zan_irgen_t *g, int arity,
                                            bool is_static,
                                            zan_type_t *receiver_type) {
@@ -528,17 +564,47 @@ bool refl_emit_typeinfo_member(zan_irgen_t *g, LLVMValueRef ti, zan_istr_t name,
   if (!zan_refl_typeinfo_member(name, &code))
     return false;
   switch (code) {
+  case ZAN_REFL_M_MCOUNT:
+  case ZAN_REFL_M_MNAME:
+  case ZAN_REFL_M_MPCOUNT:
+  case ZAN_REFL_M_MSTATIC:
+    g->refl_query_used |= ZAN_REFL_QUERY_METHODS | ZAN_REFL_QUERY_METHOD_ENUM;
+    break;
+  case ZAN_REFL_M_MHAS:
+  case ZAN_REFL_M_MFIND:
+  case ZAN_REFL_M_SIVOID:
+  case ZAN_REFL_M_SIINT:
+  case ZAN_REFL_M_SILONG:
+  case ZAN_REFL_M_SIDOUBLE:
+  case ZAN_REFL_M_SISTRING:
+  case ZAN_REFL_M_SIOBJECT:
+  case ZAN_REFL_M_SITASK:
+    g->refl_query_used |= ZAN_REFL_QUERY_METHODS;
+    break;
   case ZAN_REFL_M_MRET:
-    g->refl_query_used |= ZAN_REFL_QUERY_METHOD_RETURN;
+    g->refl_query_used |= ZAN_REFL_QUERY_METHODS | ZAN_REFL_QUERY_METHOD_ENUM |
+                          ZAN_REFL_QUERY_METHOD_RETURN;
     break;
   case ZAN_REFL_M_MPTYPE:
-    g->refl_query_used |= ZAN_REFL_QUERY_METHOD_PARAMS;
+    g->refl_query_used |= ZAN_REFL_QUERY_METHODS | ZAN_REFL_QUERY_METHOD_ENUM |
+                          ZAN_REFL_QUERY_METHOD_PARAMS;
     break;
   case ZAN_REFL_M_MATTRS:
-    g->refl_query_used |= ZAN_REFL_QUERY_METHOD_ATTRS;
+    g->refl_query_used |= ZAN_REFL_QUERY_METHODS | ZAN_REFL_QUERY_METHOD_ENUM |
+                          ZAN_REFL_QUERY_METHOD_ATTRS;
     break;
   case ZAN_REFL_M_MDECLATTRS:
-    g->refl_query_used |= ZAN_REFL_QUERY_METHOD_DECLATTRS;
+    g->refl_query_used |= ZAN_REFL_QUERY_METHODS | ZAN_REFL_QUERY_METHOD_ENUM |
+                          ZAN_REFL_QUERY_METHOD_DECLATTRS;
+    break;
+  case ZAN_REFL_M_FULLNAME:
+    g->refl_query_used |= ZAN_REFL_QUERY_FULLNAME;
+    break;
+  case ZAN_REFL_M_TATTRS:
+    g->refl_query_used |= ZAN_REFL_QUERY_TYPE_ATTRS;
+    break;
+  case ZAN_REFL_M_DECLATTRS:
+    g->refl_query_used |= ZAN_REFL_QUERY_TYPE_DECLATTRS;
     break;
   case ZAN_REFL_M_CCOUNT:
   case ZAN_REFL_M_CPCOUNT:
@@ -547,17 +613,25 @@ bool refl_emit_typeinfo_member(zan_irgen_t *g, LLVMValueRef ti, zan_istr_t name,
   case ZAN_REFL_M_CPTYPE:
     g->refl_query_used |= ZAN_REFL_QUERY_CTORS | ZAN_REFL_QUERY_CTOR_PARAMS;
     break;
+  case ZAN_REFL_M_FCOUNT:
+  case ZAN_REFL_M_FNAME:
+  case ZAN_REFL_M_HAS:
+  case ZAN_REFL_M_FFIND:
+  case ZAN_REFL_M_MVALUE:
+    g->refl_query_used |= ZAN_REFL_QUERY_FIELDS;
+    break;
   case ZAN_REFL_M_FTYPE:
-    g->refl_query_used |= ZAN_REFL_QUERY_FIELD_TYPE;
+    g->refl_query_used |= ZAN_REFL_QUERY_FIELDS | ZAN_REFL_QUERY_FIELD_TYPE;
     break;
   case ZAN_REFL_M_FDECLATTRS:
-    g->refl_query_used |= ZAN_REFL_QUERY_FIELD_DECLATTRS;
+    g->refl_query_used |=
+        ZAN_REFL_QUERY_FIELDS | ZAN_REFL_QUERY_FIELD_DECLATTRS;
     break;
   case ZAN_REFL_M_FTYPEINFO:
-    g->refl_query_used |= ZAN_REFL_QUERY_FIELD_TYPEINFO;
+    g->refl_query_used |= ZAN_REFL_QUERY_FIELDS | ZAN_REFL_QUERY_FIELD_TYPEINFO;
     break;
   case ZAN_REFL_M_FATTRS:
-    g->refl_query_used |= ZAN_REFL_QUERY_FIELD_ATTRS;
+    g->refl_query_used |= ZAN_REFL_QUERY_FIELDS | ZAN_REFL_QUERY_FIELD_ATTRS;
     break;
   default:
     break;
@@ -618,6 +692,7 @@ bool refl_emit_typeinfo_member(zan_irgen_t *g, LLVMValueRef ti, zan_istr_t name,
     return true;
   }
   case ZAN_REFL_M_MHAS: { /* HasMethod(name) */
+    refl_note_method_lookup_name(g, arg0);
     LLVMValueRef nm = refl_arg_str(g, arg0, locals);
     *out = LLVMBuildICmp(g->builder, LLVMIntSGE, refl_mfind(g, ti, nm, 0),
                          LLVMConstInt(i64, 0, 0), "refl.mhas");
@@ -819,6 +894,8 @@ bool refl_emit_typeinfo_member(zan_irgen_t *g, LLVMValueRef ti, zan_istr_t name,
     return true;
   }
   case ZAN_REFL_M_MFIND: { /* FindMethod(name) -> int */
+    g->refl_mfind_used = true;
+    refl_note_method_lookup_name(g, arg0);
     LLVMValueRef nm = refl_arg_str(g, arg0, locals);
     LLVMValueRef found = refl_mfind(g, ti, nm, 0);
     if (arg0)
@@ -1064,9 +1141,13 @@ static bool refl_emit_instance_call_1(zan_irgen_t *g, zan_type_t *rt,
                     code == ZAN_REFL_M_ISTRING || code == ZAN_REFL_M_IOBJECT ||
                     code == ZAN_REFL_M_ITASK);
   if (is_invoke) {
+    g->refl_query_used |= ZAN_REFL_QUERY_METHODS;
     int invoke_arity = argc > 1 ? (argc - 1) : 0;
     LLVMValueRef idx = NULL;
     if (is_invoke_at) {
+      g->refl_invoke_at_used = true;
+      if (!arg0 || arg0->kind == AST_INT_LITERAL)
+        g->refl_query_used |= ZAN_REFL_QUERY_METHOD_ENUM;
       refl_note_invoke_unknown_arity(g, invoke_arity, false, rt);
       idx = refl_arg_index(g, arg0, locals);
     } else {
@@ -1132,6 +1213,8 @@ static bool refl_emit_instance_call_1(zan_irgen_t *g, zan_type_t *rt,
     return true;
   }
   if (code == ZAN_REFL_M_OMHAS) { /* HasMethod(name) */
+    g->refl_query_used |= ZAN_REFL_QUERY_METHODS;
+    refl_note_method_lookup_name(g, arg0);
     *out = LLVMBuildICmp(g->builder, LLVMIntSGE, refl_mfind(g, ti, nm, 0),
                          LLVMConstInt(i64, 0, 0), "refl.omhas");
     return true;
@@ -1146,6 +1229,7 @@ static bool refl_emit_instance_call_1(zan_irgen_t *g, zan_type_t *rt,
     return true;
   }
   if (code == ZAN_REFL_M_OHAS) {
+    g->refl_query_used |= ZAN_REFL_QUERY_FIELDS;
     LLVMValueRef found = zan_call2(
         g->builder, LLVMFunctionType(i64, (LLVMTypeRef[]){i8ptr, i8ptr}, 2, 0),
         refl_find_fn(g), (LLVMValueRef[]){ti, nm}, 2, "refl.f");

@@ -107,7 +107,13 @@ enum {
   ZAN_REFL_QUERY_FIELD_DECLATTRS = 1u << 6,
   ZAN_REFL_QUERY_FIELD_TYPEINFO = 1u << 8,
   ZAN_REFL_QUERY_FIELD_ATTRS = 1u << 9,
-  ZAN_REFL_QUERY_METHOD_DECLATTRS = 1u << 10
+  ZAN_REFL_QUERY_METHOD_DECLATTRS = 1u << 10,
+  ZAN_REFL_QUERY_METHODS = 1u << 11,
+  ZAN_REFL_QUERY_FULLNAME = 1u << 12,
+  ZAN_REFL_QUERY_TYPE_ATTRS = 1u << 13,
+  ZAN_REFL_QUERY_TYPE_DECLATTRS = 1u << 14,
+  ZAN_REFL_QUERY_FIELDS = 1u << 15,
+  ZAN_REFL_QUERY_METHOD_ENUM = 1u << 16
 };
 
 typedef struct zan_irgen_pending_scope {
@@ -702,6 +708,12 @@ struct zan_irgen {
                                     belongs to arena */
   int refl_invoke_name_count;
   int refl_invoke_name_cap;
+  zan_istr_t *refl_method_lookup_names; /* emitted literal HasMethod/FindMethod
+                                           names; storage belongs to arena */
+  int refl_method_lookup_name_count;
+  int refl_method_lookup_name_cap;
+  bool refl_mfind_used; /* live emitted TypeInfo.FindMethod */
+  bool refl_invoke_at_used; /* live emitted obj.Invoke*At */
   bool refl_invoke_unknown; /* computed Invoke name preserves all callable hooks
                              */
   bool refl_invoke_unknown_all; /* computed instance Invoke on object/untyped receiver */

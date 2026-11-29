@@ -676,6 +676,125 @@ static void refl_project_member_table(zan_irgen_t *g, LLVMValueRef table,
   free(rows);
 }
 
+static bool refl_row_name_matches_lookup(zan_irgen_t *g, LLVMValueRef row) {
+  if (!g->refl_method_lookup_name_count)
+    return false;
+  LLVMValueRef v = LLVMGetAggregateElement(row, 0);
+  if (!v || LLVMIsNull(v))
+    return false;
+  while (LLVMIsAConstantExpr(v)) {
+    LLVMOpcode op = LLVMGetConstOpcode(v);
+    if (op != LLVMBitCast && op != LLVMAddrSpaceCast &&
+        op != LLVMGetElementPtr)
+      return true;
+    v = LLVMGetOperand(v, 0);
+  }
+  if (!LLVMIsAGlobalVariable(v))
+    return true;
+  LLVMValueRef init = LLVMGetInitializer(v);
+  LLVMTypeRef ty = LLVMGlobalGetValueType(v);
+  if (!init || LLVMGetTypeKind(ty) != LLVMStructTypeKind ||
+      LLVMCountStructElementTypes(ty) != 3)
+    return true;
+  LLVMValueRef arr = LLVMGetAggregateElement(init, 2);
+  if (!arr || !LLVMIsConstantString(arr))
+    return true;
+  size_t alen = 0;
+  const char *s = LLVMGetAsString(arr, &alen);
+  if (!s)
+    return true;
+  if (alen > 0 && s[alen - 1] == '\0')
+    alen--;
+  for (int i = 0; i < g->refl_method_lookup_name_count; i++) {
+    zan_istr_t nm = g->refl_method_lookup_names[i];
+    if (nm.len == alen && memcmp(nm.str, s, alen) == 0)
+      return true;
+  }
+  return false;
+}
+
+static void refl_filter_demanded_methods(zan_irgen_t *g,
+                                         LLVMValueRef *slot_methods,
+                                         LLVMValueRef *slot_mcount,
+                                         LLVMValueRef *slot_msort,
+                                         LLVMTypeRef row_type,
+                                         unsigned omitted_columns,
+                                         bool prop_accessors_only) {
+  LLVMValueRef table = *slot_methods;
+  if (!table || LLVMIsNull(table)) {
+    *slot_msort = LLVMConstNull(LLVMTypeOf(*slot_msort));
+    return;
+  }
+  while (LLVMIsAConstantExpr(table)) {
+    LLVMOpcode op = LLVMGetConstOpcode(table);
+    if (op != LLVMBitCast && op != LLVMAddrSpaceCast)
+      return;
+    table = LLVMGetOperand(table, 0);
+  }
+  if (!LLVMIsAGlobalVariable(table))
+    return;
+  LLVMValueRef init = LLVMGetInitializer(table);
+  LLVMTypeRef type = LLVMGlobalGetValueType(table);
+  if (!init || LLVMGetTypeKind(type) != LLVMArrayTypeKind)
+    return;
+  unsigned n = LLVMGetArrayLength(type);
+  LLVMValueRef *kept = (LLVMValueRef *)calloc(n ? n : 1, sizeof(*kept));
+  if (!kept)
+    return;
+  unsigned kn = 0;
+  for (unsigned i = 0; i < n; i++) {
+    LLVMValueRef row = LLVMGetAggregateElement(init, i);
+    if (!row || LLVMIsNull(row))
+      continue;
+    bool keep = false;
+    if (prop_accessors_only) {
+      LLVMValueRef flv = LLVMGetAggregateElement(row, 6);
+      if (flv && LLVMIsAConstantInt(flv)) {
+        unsigned long long fl = LLVMConstIntGetZExtValue(flv);
+        if (fl & (ZAN_REFL_MF_PROPGET | ZAN_REFL_MF_PROPSET)) {
+          bool is_static = (fl & ZAN_REFL_MF_STATIC) != 0;
+          keep = is_static ? g->refl_sfield_used : g->refl_field_rw_used;
+        }
+      }
+    } else {
+      LLVMValueRef thunk = LLVMGetAggregateElement(row, 5);
+      if ((thunk && !LLVMIsNull(thunk)) ||
+          refl_row_name_matches_lookup(g, row))
+        keep = true;
+    }
+    if (!keep)
+      continue;
+    LLVMValueRef vals[9];
+    for (unsigned j = 0; j < 9; j++) {
+      LLVMValueRef v = LLVMGetAggregateElement(row, j);
+      vals[j] =
+          (omitted_columns & (1u << j)) ? LLVMConstNull(LLVMTypeOf(v)) : v;
+    }
+    kept[kn++] = LLVMConstNamedStruct(row_type, vals, 9);
+  }
+  if (kn == 0) {
+    *slot_msort = LLVMConstNull(LLVMTypeOf(*slot_msort));
+    *slot_methods = LLVMConstNull(LLVMTypeOf(*slot_methods));
+    *slot_mcount = LLVMConstNull(LLVMTypeOf(*slot_mcount));
+  } else if (kn < n) {
+    LLVMTypeRef arr_ty = LLVMArrayType(row_type, kn);
+    char nm[64];
+    snprintf(nm, sizeof(nm), "__zan.refl.pmtab.%d", g->refl_str_count++);
+    LLVMValueRef ngv = LLVMAddGlobal(g->mod, arr_ty, nm);
+    LLVMSetInitializer(ngv, LLVMConstArray(row_type, kept, kn));
+    LLVMSetLinkage(ngv, LLVMPrivateLinkage);
+    LLVMSetGlobalConstant(ngv, 1);
+    LLVMSetAlignment(ngv, 8);
+    *slot_msort = LLVMConstNull(LLVMTypeOf(*slot_msort));
+    *slot_methods = LLVMConstBitCast(ngv, LLVMTypeOf(*slot_methods));
+    *slot_mcount =
+        LLVMConstInt(LLVMTypeOf(*slot_mcount), (unsigned long long)kn, 0);
+  } else {
+    refl_project_member_table(g, *slot_methods, row_type, 9, omitted_columns);
+  }
+  free(kept);
+}
+
 static void refl_project_member_metadata(zan_irgen_t *g) {
   if (!g->publish_reflect_demand || g->emit_lib)
     return;
@@ -701,6 +820,20 @@ static void refl_project_member_metadata(zan_irgen_t *g) {
     methods |= 1u << 8;
   if (!(queries & ZAN_REFL_QUERY_CTOR_PARAMS))
     ctors |= 1u << 4;
+  bool fields_demanded =
+      (queries & ZAN_REFL_QUERY_FIELDS) != 0 || g->refl_field_rw_used;
+  bool methods_demanded = (queries & ZAN_REFL_QUERY_METHODS) != 0 ||
+                          g->refl_invoke_unknown ||
+                          g->refl_invoke_unknown_all ||
+                          g->refl_invoke_unknown_root_count > 0 ||
+                          g->refl_invoke_name_count > 0 ||
+                          g->refl_invoke_unknown_arities != 0 ||
+                          g->refl_sinvoke_unknown_arities != 0 ||
+                          g->refl_docwire_invoke_arities != 0;
+  bool method_enum_demanded =
+      (queries & ZAN_REFL_QUERY_METHOD_ENUM) != 0 ||
+      (g->refl_invoke_at_used && !g->refl_mfind_used);
+  bool keep_prop_accessors = g->refl_field_rw_used || g->refl_sfield_used;
   for (int i = 0; i < g->refl_meta_count; i++) {
     LLVMValueRef gv = g->refl_metas[i].gv;
     LLVMValueRef init = LLVMGetInitializer(gv);
@@ -716,8 +849,32 @@ static void refl_project_member_metadata(zan_irgen_t *g) {
       refl_project_member_table(g, values[0], refl_field_type(g), 9,
                                 fields & ~(1u << 6));
     }
-    refl_project_member_table(g, values[13], refl_field_type(g), 9, fields);
-    refl_project_member_table(g, values[7], refl_method_type(g), 9, methods);
+    if (!(queries & ZAN_REFL_QUERY_FULLNAME))
+      values[4] = LLVMConstNull(LLVMTypeOf(values[4]));
+    if (!(queries & ZAN_REFL_QUERY_TYPE_ATTRS))
+      values[5] = LLVMConstNull(LLVMTypeOf(values[5]));
+    if (!(queries & ZAN_REFL_QUERY_TYPE_DECLATTRS))
+      values[6] = LLVMConstNull(LLVMTypeOf(values[6]));
+    if (!fields_demanded) {
+      values[2] = LLVMConstNull(LLVMTypeOf(values[2]));
+      values[13] = LLVMConstNull(LLVMTypeOf(values[13]));
+      values[14] = LLVMConstNull(LLVMTypeOf(values[14]));
+    } else {
+      refl_project_member_table(g, values[13], refl_field_type(g), 9, fields);
+    }
+    if (method_enum_demanded) {
+      refl_project_member_table(g, values[7], refl_method_type(g), 9, methods);
+    } else if (methods_demanded) {
+      refl_filter_demanded_methods(g, &values[7], &values[8], &values[3],
+                                   refl_method_type(g), methods, false);
+    } else if (!keep_prop_accessors) {
+      values[3] = LLVMConstNull(LLVMTypeOf(values[3]));
+      values[7] = LLVMConstNull(LLVMTypeOf(values[7]));
+      values[8] = LLVMConstNull(LLVMTypeOf(values[8]));
+    } else {
+      refl_filter_demanded_methods(g, &values[7], &values[8], &values[3],
+                                   refl_method_type(g), methods, true);
+    }
     if (!g->refl_ctor_used && !(queries & ZAN_REFL_QUERY_CTORS)) {
       values[9] = LLVMConstNull(LLVMTypeOf(values[9]));
       values[10] = LLVMConstNull(LLVMTypeOf(values[10]));

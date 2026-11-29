@@ -1253,6 +1253,30 @@ static bool refl_method_matches_unknown_arity(zan_irgen_t *g,
   return refl_decl_arity_matches_mask(decl, mask);
 }
 
+static bool refl_is_compiler_attr_name(zan_istr_t name) {
+  return (name.len == 9 && memcmp(name.str, "DllImport", 9) == 0) ||
+         (name.len == 18 && memcmp(name.str, "DllImportAttribute", 18) == 0) ||
+         (name.len == 10 && memcmp(name.str, "MethodImpl", 10) == 0) ||
+         (name.len == 19 && memcmp(name.str, "MethodImplAttribute", 19) == 0) ||
+         (name.len == 6 && memcmp(name.str, "Export", 6) == 0) ||
+         (name.len == 20 && memcmp(name.str, "UnmanagedCallersOnly", 20) == 0);
+}
+
+static bool refl_method_has_user_attrs(const zan_ast_node_t *decl) {
+  const zan_ast_list_t *attrs = zan_ast_attributes_const(decl);
+  if (!attrs || attrs->count <= 0)
+    return false;
+  for (int i = 0; i < attrs->count; i++) {
+    const zan_ast_node_t *attr = attrs->items[i];
+    if (!attr || attr->kind != AST_ATTRIBUTE || !attr->attribute.name ||
+        attr->attribute.name->kind != AST_IDENTIFIER)
+      continue;
+    if (!refl_is_compiler_attr_name(attr->attribute.name->ident.name))
+      return true;
+  }
+  return false;
+}
+
 bool refl_method_needs_thunk(zan_irgen_t *g, zan_symbol_t *owner,
                              zan_ast_node_t *decl) {
   if (!decl || decl->kind != AST_METHOD_DECL) {
@@ -1261,17 +1285,16 @@ bool refl_method_needs_thunk(zan_irgen_t *g, zan_symbol_t *owner,
   if (!g->publish_reflect_demand || refl_is_lib_export_owner(g, owner)) {
     return true;
   }
-  if (!(decl->method_decl.modifiers & MOD_STATIC) &&
-      !refl_owner_can_have_instance(g, owner))
+  bool is_static = (decl->method_decl.modifiers & MOD_STATIC) != 0;
+  if (!is_static && !refl_owner_can_have_instance(g, owner))
     return false;
   /* Inherited accessors are collected from their declaring base, while this
    * owner is the reflected receiver; its flattened properties retain names. */
-  if (g->refl_field_rw_used &&
+  if ((is_static ? g->refl_sfield_used : g->refl_field_rw_used) &&
       refl_accessor_flag(owner, decl->method_decl.name) != 0) {
     return true;
   }
-  zan_ast_list_t *attrs = zan_ast_attributes(decl);
-  if (attrs && attrs->count > 0) {
+  if (refl_method_has_user_attrs(decl)) {
     return true;
   }
   if (refl_is_exact_html_handler_name(g, decl->method_decl.name.str,
@@ -1288,7 +1311,7 @@ bool refl_method_needs_thunk(zan_irgen_t *g, zan_symbol_t *owner,
   /* DocWireRelay invokes HTML/ViewModel event handler names only: match
    * against framework hooks and user-code literals/inline HTML, never package
    * UI event names such as Control.Events.zan's "Show". */
-  if (!(decl->method_decl.modifiers & MOD_STATIC) &&
+  if (!is_static &&
       refl_decl_arity_matches_mask(decl, g->refl_docwire_invoke_arities) &&
       refl_user_invoke_name_demanded(g, decl->method_decl.name)) {
     return true;
@@ -1308,13 +1331,12 @@ static bool refl_method_should_export(zan_irgen_t *g, zan_symbol_t *sym,
     return true;
   /* closed_world（发布与普通构建）下：
    * 1. 属性访问器（get_/set_）必须保留，支持运行期动态数据绑定
-   * 2. 带有显式特性注解（attributes）的方法保留
-   * 3. 必须是公开方法；私有/内部方法在发布期绝对不暴露反射
+   * 2. 带有显式用户特性注解（非 DllImport/MethodImpl/Export 等编译器指令）的方法保留
+   * 3. 必须是公开方法；私有/内部方法（含 private static extern [DllImport]）绝不暴露反射
    */
   if (refl_accessor_flag(sym, m->name) != 0)
     return true;
-  zan_ast_list_t *attrs = zan_ast_attributes(m->decl);
-  if (attrs && attrs->count > 0)
+  if (refl_method_has_user_attrs(m->decl))
     return true;
   uint32_t mods = m->modifiers | m->decl->method_decl.modifiers;
   /* An override takes the overridden member's accessibility: dropping a
