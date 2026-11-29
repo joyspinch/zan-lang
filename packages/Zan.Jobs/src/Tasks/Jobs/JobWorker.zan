@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 
 namespace Tasks.Jobs;
 
@@ -21,6 +22,8 @@ public class JobWorker {
     int pollMs;
     bool running;
     int loopGeneration;
+    Semaphore stopWake;
+    bool stopSignaled;
 
     public JobWorker(JobStorage storage, JobRegistry registry, RetryPolicy policy) {
         if (registry == null) {
@@ -34,6 +37,8 @@ public class JobWorker {
         this.pollMs = 200;
         this.running = false;
         this.loopGeneration = 0;
+        this.stopWake = null;
+        this.stopSignaled = false;
     }
 
     private static long AddSaturating(long baseTs, long delta) {
@@ -73,44 +78,86 @@ public class JobWorker {
         }
     }
 
-    // 起后台线程执行任务。已经在跑返回 false（`AlreadyRunning`）。
+    // 起后台线程执行任务。已经在跑或线程启动失败返回 false。
     public bool Start() {
         int myGen = 0;
+        Semaphore wake = new Semaphore(0, 1);
+        bool alreadyRunning = false;
         lock (this) {
-            if (this.running) { return false; }
-            this.running = true;
-            this.loopGeneration = this.loopGeneration + 1;
-            myGen = this.loopGeneration;
+            if (this.running) {
+                alreadyRunning = true;
+            } else {
+                this.running = true;
+                this.loopGeneration = this.loopGeneration + 1;
+                myGen = this.loopGeneration;
+                this.stopWake = wake;
+                this.stopSignaled = false;
+            }
         }
-        System.Threading.Thread.Start(() => {
-            this.Loop(myGen);
+        if (alreadyRunning) {
+            wake.Dispose();
+            return false;
+        }
+        bool started = Thread.Start(() => {
+            this.Loop(myGen, wake);
         });
+        if (!started) {
+            lock (this) {
+                if (this.loopGeneration == myGen) {
+                    this.running = false;
+                }
+                if (this.stopWake == wake) {
+                    this.stopWake = null;
+                    this.stopSignaled = false;
+                }
+            }
+            wake.Dispose();
+            return false;
+        }
         return true;
     }
 
-    // 请求停止（当前这一轮做完就退出；推进代际避免 Stop+Start 双线程并发）。
+    // 请求停止（通过信号量立即唤醒休眠中的后台线程，推进代际避免 Stop+Start 双线程并发）。
     public void Stop() {
         lock (this) {
             this.running = false;
             this.loopGeneration = this.loopGeneration + 1;
+            if (this.stopWake != null && !this.stopSignaled) {
+                this.stopSignaled = true;
+                this.stopWake.Release();
+            }
         }
     }
 
     // 后台循环。
-    void Loop(int myGen) {
-        while (true) {
-            int sleepMs = 200;
+    void Loop(int myGen, Semaphore wake) {
+        try {
+            while (true) {
+                int sleepMs = 200;
+                lock (this) {
+                    if (!this.running || this.loopGeneration != myGen) { break; }
+                    sleepMs = this.pollMs;
+                }
+                try {
+                    this.ProcessOnce();
+                } catch (Exception e) {
+                    // 单轮失败不能让 worker 死掉：记一笔，继续下一轮。
+                    // 这里刻意不写存储（写存储也可能失败），只保证线程活着。
+                }
+                lock (this) {
+                    if (!this.running || this.loopGeneration != myGen) { break; }
+                    sleepMs = this.pollMs;
+                }
+                wake.WaitOne(sleepMs);
+            }
+        } finally {
             lock (this) {
-                if (!this.running || this.loopGeneration != myGen) { break; }
-                sleepMs = this.pollMs;
+                if (this.stopWake == wake) {
+                    this.stopWake = null;
+                    this.stopSignaled = false;
+                }
             }
-            try {
-                this.ProcessOnce();
-            } catch (Exception e) {
-                // 单轮失败不能让 worker 死掉：记一笔，继续下一轮。
-                // 这里刻意不写存储（写存储也可能失败），只保证线程活着。
-            }
-            System.Threading.Thread.Sleep(sleepMs);
+            wake.Dispose();
         }
     }
 

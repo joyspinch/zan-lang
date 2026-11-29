@@ -29,6 +29,7 @@ public class AmqpConnection : IDisposable {
     private Dictionary<int, AmqpChannel> channels;
     private Gate connGate;
     private int connGateWaiters;
+    private Gate hbGate;
     private int ioUsers;
     private bool closed;
     private bool openOkReceived;
@@ -58,6 +59,7 @@ public class AmqpConnection : IDisposable {
         this.channels = new Dictionary<int, AmqpChannel>();
         this.connGate = new Gate();
         this.connGateWaiters = 0;
+        this.hbGate = null;
         this.ioUsers = 0;
         this.closed = false;
         this.openOkReceived = false;
@@ -547,6 +549,7 @@ public class AmqpConnection : IDisposable {
             lock (this) {
                 this.connected = false;
                 cg = this.connGate;
+                if (this.hbGate != null) { this.hbGate.SignalAll(); }
             }
             if (cg != null) { cg.SignalAll(); }
         } else if (cls == AmqpConstants.CLASS_CONNECTION && mtd == AmqpConstants.METHOD_CONNECTION_CLOSE_OK) {
@@ -554,24 +557,42 @@ public class AmqpConnection : IDisposable {
             lock (this) {
                 this.connected = false;
                 cg = this.connGate;
+                if (this.hbGate != null) { this.hbGate.SignalAll(); }
             }
             if (cg != null) { cg.SignalAll(); }
         }
     }
 
-    // 后台心跳保活循环
+    // 后台心跳保活循环（事件驱动等待，断开时由 hbGate 立即唤醒退出，无 50ms 轮询）
     private async void RunHeartbeatLoopAsync() {
         int intervalMs = (this.heartbeatSec / 2) * 1000;
         if (intervalMs < 1000) { intervalMs = 1000; }
-        while (this.connected) {
-            int slept = 0;
-            while (slept < intervalMs && this.connected) {
-                await Task.Delay(50);
-                slept = slept + 50;
+        Gate hb = new Gate();
+        bool registered = false;
+        lock (this) {
+            if (this.connected && !this.closed) {
+                this.hbGate = hb;
+                registered = true;
             }
-            if (!this.connected) { break; }
-            byte[] hb = AmqpFrame.BuildHeartbeat();
-            await this.SendRawAsync(hb, hb.Length);
+        }
+        if (!registered) {
+            hb.Close();
+            return;
+        }
+        try {
+            while (this.connected) {
+                await hb.Wait(intervalMs);
+                if (!this.connected) { break; }
+                byte[] hbPkt = AmqpFrame.BuildHeartbeat();
+                await this.SendRawAsync(hbPkt, hbPkt.Length);
+            }
+        } finally {
+            lock (this) {
+                if (this.hbGate == hb) {
+                    this.hbGate = null;
+                }
+            }
+            hb.Close();
         }
     }
 
@@ -649,6 +670,9 @@ public class AmqpConnection : IDisposable {
             if (this.connGate != null && this.connGateWaiters == 0) {
                 closeCg = this.connGate;
                 this.connGate = null;
+            }
+            if (this.hbGate != null) {
+                this.hbGate.SignalAll();
             }
             if (this.channels != null) {
                 toDispose = new List<AmqpChannel>();
