@@ -78,7 +78,10 @@ static zan_type_t *irgen_promote_pair(zan_irgen_t *g, zan_type_t *a,
 static zan_type_t *infer_from_resolved(zan_irgen_t *g, zan_ast_node_t *e) {
     if (!e || !e->resolved_type || e->resolved_type->kind == TYPE_ERROR)
         return NULL;
-    return concretize(g, e->resolved_type);
+    zan_type_t *t = e->resolved_type;
+    if (g->cur_mtps)
+        t = subst_method_tp(g, t, g->cur_mtps, g->cur_mbind);
+    return concretize(g, t);
 }
 
 static zan_type_t *infer_expr_type_raw(zan_irgen_t *g, zan_ast_node_t *e,
@@ -163,6 +166,8 @@ static zan_type_t *infer_expr_type_raw(zan_irgen_t *g, zan_ast_node_t *e,
         }
         return NULL;
     case AST_QUERY_EXPR: {
+        zan_type_t *cr = infer_from_resolved(g, e);
+        if (cr) return cr;
         zan_type_t *src_ty = infer_expr_type(g, e->query.source, locals);
         zan_type_t *elem = container_elem_type(src_ty);
         if (!elem) elem = g->binder->type_int;
@@ -269,56 +274,6 @@ static zan_type_t *infer_expr_type_raw(zan_irgen_t *g, zan_ast_node_t *e,
                 }
             }
         }
-        if (e->member.object->kind == AST_IDENTIFIER &&
-            !local_find(locals, e->member.object->ident.name)) {
-            zan_istr_t on = e->member.object->ident.name;
-            zan_istr_t mn = e->member.name;
-            bool is_scalar = (on.len == 3 && memcmp(on.str, "int", 3) == 0) ||
-                (on.len == 4 && (memcmp(on.str, "uint", 4) == 0 ||
-                                 memcmp(on.str, "long", 4) == 0 ||
-                                 memcmp(on.str, "byte", 4) == 0 ||
-                                 memcmp(on.str, "char", 4) == 0)) ||
-                (on.len == 5 && (memcmp(on.str, "ulong", 5) == 0 ||
-                                 memcmp(on.str, "short", 5) == 0 ||
-                                 memcmp(on.str, "sbyte", 5) == 0 ||
-                                 memcmp(on.str, "float", 5) == 0)) ||
-                (on.len == 6 && (memcmp(on.str, "ushort", 6) == 0 ||
-                                 memcmp(on.str, "double", 6) == 0));
-            if (is_scalar) {
-                bool is_const = (mn.len == 8 &&
-                                 (memcmp(mn.str, "MaxValue", 8) == 0 ||
-                                  memcmp(mn.str, "MinValue", 8) == 0)) ||
-                    (mn.len == 3 && memcmp(mn.str, "NaN", 3) == 0) ||
-                    (mn.len == 16 &&
-                     (memcmp(mn.str, "PositiveInfinity", 16) == 0 ||
-                      memcmp(mn.str, "NegativeInfinity", 16) == 0)) ||
-                    (mn.len == 7 && memcmp(mn.str, "Epsilon", 7) == 0);
-                if (is_const) {
-                    if (on.len == 3 && memcmp(on.str, "int", 3) == 0)
-                        return g->binder->type_int;
-                    if (on.len == 4 && memcmp(on.str, "uint", 4) == 0)
-                        return g->binder->type_uint;
-                    if (on.len == 4 && memcmp(on.str, "long", 4) == 0)
-                        return g->binder->type_long;
-                    if (on.len == 5 && memcmp(on.str, "ulong", 5) == 0)
-                        return g->binder->type_ulong;
-                    if (on.len == 5 && memcmp(on.str, "short", 5) == 0)
-                        return g->binder->type_short;
-                    if (on.len == 6 && memcmp(on.str, "ushort", 6) == 0)
-                        return g->binder->type_ushort;
-                    if (on.len == 4 && memcmp(on.str, "byte", 4) == 0)
-                        return g->binder->type_byte;
-                    if (on.len == 5 && memcmp(on.str, "sbyte", 5) == 0)
-                        return g->binder->type_sbyte;
-                    if (on.len == 4 && memcmp(on.str, "char", 4) == 0)
-                        return g->binder->type_char;
-                    if (on.len == 5 && memcmp(on.str, "float", 5) == 0)
-                        return g->binder->type_float;
-                    if (on.len == 6 && memcmp(on.str, "double", 6) == 0)
-                        return g->binder->type_double;
-                }
-            }
-        }
         zan_type_t *ot = infer_expr_type(g, e->member.object, locals);
         /* Dict */
         if (ot && type_named(ot, "Dict", 4)) {
@@ -378,7 +333,8 @@ static zan_type_t *infer_expr_type_raw(zan_irgen_t *g, zan_ast_node_t *e,
                 memcmp(e->member.name.str, "Count", 5) == 0)
                 return g->binder->type_int;
         }
-        return NULL;
+        /* 兜底复用 checker 落盘类型（含 int.MaxValue 等标量常量与属性访问） */
+        return infer_from_resolved(g, e);
     }
     case AST_INDEX: {
         zan_type_t *ot = infer_expr_type(g, e->index.object, locals);
@@ -404,6 +360,13 @@ static zan_type_t *infer_expr_type_raw(zan_irgen_t *g, zan_ast_node_t *e,
     case AST_CALL: {
         zan_ast_node_t *callee = e->call.callee;
         if (!callee) return NULL;
+        /* 非泛型语境下直接消费 checker 落盘的权威调用返回类型（O(1) 跳过内置名
+         * 字符串硬编码链与重载重查）；泛型语境或合成节点走下方实例化推导，
+         * 末尾仍用 infer_from_resolved 承接 NativeMemory/Atomic/Volatile/Hint 等内建。 */
+        if (!g->cur_inst && !g->cur_mtps) {
+            zan_type_t *cr = infer_from_resolved(g, e);
+            if (cr) return cr;
+        }
         /* EnumType */
         if (callee->kind == AST_MEMBER_ACCESS &&
             callee->member.object->kind == AST_IDENTIFIER &&
@@ -423,134 +386,6 @@ static zan_type_t *infer_expr_type_raw(zan_irgen_t *g, zan_ast_node_t *e,
                 zan_type_t *mt = zan_refl_member_type(g->binder, rt,
                                                       callee->member.name);
                 if (mt) return mt;
-            }
-        }
-        if (callee->kind == AST_IDENTIFIER &&
-            callee->ident.name.len == 8 &&
-            memcmp(callee->ident.name.str, "comptime", 8) == 0 &&
-            e->call.args.count == 1 &&
-            !local_find(locals, callee->ident.name)) {
-            return infer_expr_type(g, e->call.args.items[0], locals);
-        }
-        if (e->call.args.count == 1) {
-            if (callee->kind == AST_IDENTIFIER &&
-                callee->ident.name.len == 13 &&
-                memcmp(callee->ident.name.str, "static_assert", 13) == 0 &&
-                !local_find(locals, callee->ident.name))
-                return g->binder->type_void;
-            if (callee->kind == AST_IDENTIFIER &&
-                ((callee->ident.name.len == 6 &&
-                  memcmp(callee->ident.name.str, "likely", 6) == 0) ||
-                 (callee->ident.name.len == 8 &&
-                  memcmp(callee->ident.name.str, "unlikely", 8) == 0)) &&
-                !local_find(locals, callee->ident.name))
-                return g->binder->type_bool;
-            if (callee->kind == AST_MEMBER_ACCESS &&
-                callee->member.object &&
-                callee->member.object->kind == AST_IDENTIFIER &&
-                callee->member.object->ident.name.len == 4 &&
-                memcmp(callee->member.object->ident.name.str, "Hint", 4) == 0 &&
-                ((callee->member.name.len == 6 &&
-                  memcmp(callee->member.name.str, "Likely", 6) == 0) ||
-                 (callee->member.name.len == 8 &&
-                  memcmp(callee->member.name.str, "Unlikely", 8) == 0)) &&
-                !local_find(locals, callee->member.object->ident.name))
-                return g->binder->type_bool;
-        }
-        if (callee->kind == AST_MEMBER_ACCESS && callee->member.object &&
-            callee->member.object->kind == AST_IDENTIFIER &&
-            !local_find(locals, callee->member.object->ident.name)) {
-            zan_istr_t on = callee->member.object->ident.name;
-            zan_istr_t mn = callee->member.name;
-            if (on.len == 4 && memcmp(on.str, "Hint", 4) == 0) {
-                if ((mn.len == 6 && memcmp(mn.str, "Assume", 6) == 0) ||
-                    (mn.len == 11 && memcmp(mn.str, "Unreachable", 11) == 0) ||
-                    (mn.len == 4 && memcmp(mn.str, "Trap", 4) == 0))
-                    return g->binder->type_void;
-                if (mn.len == 8 && memcmp(mn.str, "BlackBox", 8) == 0) {
-                    if (e->call.type_args.count == 1)
-                        return resolve_type_ctx(g, e->call.type_args.items[0]);
-                    if (e->call.args.count == 1)
-                        return infer_expr_type(g, e->call.args.items[0], locals);
-                }
-            }
-            if (on.len == 9 && memcmp(on.str, "InlineAsm", 9) == 0 &&
-                ((mn.len == 4 && memcmp(mn.str, "Emit", 4) == 0) ||
-                 (mn.len == 9 && memcmp(mn.str, "EmitIntel", 9) == 0))) {
-                if (e->call.type_args.count == 1)
-                    return resolve_type_ctx(g, e->call.type_args.items[0]);
-                return g->binder->type_void;
-            }
-            if (on.len == 12 && memcmp(on.str, "NativeMemory", 12) == 0) {
-                if ((mn.len == 7 && memcmp(mn.str, "Realloc", 7) == 0) ||
-                    (mn.len == 12 && memcmp(mn.str, "AlignedAlloc", 12) == 0) ||
-                    (mn.len == 9 && memcmp(mn.str, "AddressOf", 9) == 0) ||
-                    (mn.len == 15 && memcmp(mn.str, "FunctionPointer", 15) == 0) ||
-                    (mn.len == 13 && memcmp(mn.str, "ReturnAddress", 13) == 0) ||
-                    (mn.len == 12 && memcmp(mn.str, "FrameAddress", 12) == 0) ||
-                    (mn.len == 3 && memcmp(mn.str, "Add", 3) == 0))
-                    return g->binder->type_nint;
-                if (mn.len == 10 && memcmp(mn.str, "ByteOffset", 10) == 0)
-                    return g->binder->type_long;
-                if (mn.len == 12 && memcmp(mn.str, "IncludeBytes", 12) == 0)
-                    return zan_binder_make_span_type(g->binder, g->binder->type_byte);
-                if ((mn.len == 11 && memcmp(mn.str, "AlignedFree", 11) == 0) ||
-                    (mn.len == 10 && memcmp(mn.str, "InvokeVoid", 10) == 0) ||
-                    (mn.len == 16 && memcmp(mn.str, "InvokeVoidWithCC", 16) == 0) ||
-                    (mn.len == 18 && memcmp(mn.str, "InvokeVariadicVoid", 18) == 0) ||
-                    (mn.len == 8 && memcmp(mn.str, "ZeroInit", 8) == 0) ||
-                    (mn.len == 5 && memcmp(mn.str, "Write", 5) == 0) ||
-                    (mn.len == 14 && memcmp(mn.str, "WriteUnaligned", 14) == 0) ||
-                    (mn.len == 11 && memcmp(mn.str, "StreamStore", 11) == 0))
-                    return g->binder->type_void;
-                if (e->call.type_args.count == 2 &&
-                    mn.len == 7 && memcmp(mn.str, "BitCast", 7) == 0)
-                    return resolve_type_ctx(g, e->call.type_args.items[1]);
-                if (e->call.type_args.count == 1) {
-                    zan_type_t *et = resolve_type_ctx(g, e->call.type_args.items[0]);
-                    if ((mn.len == 4 && memcmp(mn.str, "Read", 4) == 0) ||
-                        (mn.len == 13 && memcmp(mn.str, "ReadUnaligned", 13) == 0) ||
-                        (mn.len == 10 && memcmp(mn.str, "StreamLoad", 10) == 0) ||
-                        (mn.len == 5 && memcmp(mn.str, "AsRef", 5) == 0) ||
-                        (mn.len == 2 && memcmp(mn.str, "At", 2) == 0) ||
-                        (mn.len == 6 && memcmp(mn.str, "Invoke", 6) == 0) ||
-                        (mn.len == 12 && memcmp(mn.str, "InvokeWithCC", 12) == 0) ||
-                        (mn.len == 14 && memcmp(mn.str, "InvokeVariadic", 14) == 0))
-                        return et;
-                    if (mn.len == 6 && memcmp(mn.str, "AsSpan", 6) == 0 && et)
-                        return zan_binder_make_span_type(g->binder, et);
-                }
-            }
-            bool is_vol = (on.len == 8 && memcmp(on.str, "Volatile", 8) == 0);
-            bool is_atm = (on.len == 6 && memcmp(on.str, "Atomic", 6) == 0);
-            if (is_vol || is_atm) {
-                if (is_vol &&
-                    ((mn.len == 9 && memcmp(mn.str, "CopyBlock", 9) == 0) ||
-                     (mn.len == 9 && memcmp(mn.str, "InitBlock", 9) == 0)))
-                    return g->binder->type_void;
-                if (is_atm && mn.len == 20 &&
-                    memcmp(mn.str, "CompareExchange128At", 20) == 0)
-                    return g->binder->type_bool;
-                bool is_at = (mn.len > 2 && memcmp(mn.str + mn.len - 2, "At", 2) == 0);
-                zan_istr_t base_mn = mn;
-                if (is_at) base_mn.len -= 2;
-                if (is_atm && base_mn.len == 19 &&
-                    memcmp(base_mn.str, "CompareExchangeBool", 19) == 0)
-                    return g->binder->type_bool;
-                if ((is_vol && base_mn.len == 5 && memcmp(base_mn.str, "Write", 5) == 0) ||
-                    (is_atm && ((base_mn.len == 5 && memcmp(base_mn.str, "Store", 5) == 0) ||
-                                (base_mn.len == 5 && memcmp(base_mn.str, "Fence", 5) == 0) ||
-                                (base_mn.len == 5 && memcmp(base_mn.str, "Pause", 5) == 0) ||
-                                (base_mn.len == 13 && memcmp(base_mn.str, "CompilerFence", 13) == 0))))
-                    return g->binder->type_void;
-                if (is_at && e->call.type_args.count == 1)
-                    return resolve_type_ctx(g, e->call.type_args.items[0]);
-                if (e->call.args.count >= 1 && e->call.args.items[0] &&
-                    e->call.args.items[0]->kind == AST_REF_ARG &&
-                    e->call.args.items[0]->ref_arg.expr) {
-                    zan_type_t *lt = infer_expr_type(g, e->call.args.items[0]->ref_arg.expr, locals);
-                    if (lt) return lt;
-                }
             }
         }
         {
@@ -892,9 +727,13 @@ static zan_type_t *infer_expr_type_raw(zan_irgen_t *g, zan_ast_node_t *e,
                 memcmp(callee->member.name.str, "ToString", 8) == 0)
                 return g->binder->type_string;
         }
-        return NULL;
+        /* 泛型语境下的 NativeMemory/Atomic/Volatile/Hint/InlineAsm/comptime 等内建由
+         * checker 落盘的 resolved_type 经 subst_method_tp + concretize 统一承接。 */
+        return infer_from_resolved(g, e);
     }
-    case AST_NEW_EXPR:
+    case AST_NEW_EXPR: {
+        zan_type_t *cr = infer_from_resolved(g, e);
+        if (cr) return cr;
         if (e->new_expr.is_array) {
             if (!e->new_expr.type) return NULL;
             zan_type_t *at = resolve_type_ctx(g, e->new_expr.type);
@@ -905,19 +744,26 @@ static zan_type_t *infer_expr_type_raw(zan_irgen_t *g, zan_ast_node_t *e,
         if (!e->new_expr.type && e->new_expr.call_init)
             return infer_expr_type(g, e->new_expr.call_init, locals);
         return resolve_type_ctx(g, e->new_expr.type);
+    }
     case AST_COLL_INIT:
         return NULL;
-    case AST_UNARY:
+    case AST_UNARY: {
+        zan_type_t *cr = infer_from_resolved(g, e);
+        if (cr) return cr;
         if (e->unary.op == TK_BANG)
             return g->binder ? g->binder->type_bool : NULL;
         return infer_expr_type(g, e->unary.operand, locals);
-    case AST_POSTFIX_UNARY:
+    }
+    case AST_POSTFIX_UNARY: {
+        zan_type_t *cr = infer_from_resolved(g, e);
+        if (cr) return cr;
         if (e->unary.op == TK_QUESTION) {
             zan_type_t *ot = concretize(g, infer_expr_type(g, e->unary.operand, locals));
             if (ot && ot->type_arg_count >= 1)
                 return ot->type_args[0];
         }
         return infer_expr_type(g, e->unary.operand, locals);
+    }
     case AST_BINARY:
         if (e->binary.op == TK_PLUS && is_string_expr(g, e, locals))
             return g->binder->type_string;
@@ -965,6 +811,10 @@ static zan_type_t *infer_expr_type_raw(zan_irgen_t *g, zan_ast_node_t *e,
                     if (op) return op->type;
                 }
             }
+        }
+        if (!g->cur_inst && !g->cur_mtps) {
+            zan_type_t *cr = infer_from_resolved(g, e);
+            if (cr) return cr;
         }
         switch (e->binary.op) {
         case TK_PLUS: case TK_MINUS: case TK_STAR: case TK_SLASH:
@@ -1119,8 +969,10 @@ static zan_type_t *infer_expr_type_raw(zan_irgen_t *g, zan_ast_node_t *e,
         locals->count = mark;
         return result;
     }
-    case AST_WITH_EXPR:
-        return infer_expr_type(g, e->with_expr.expr, locals);
+    case AST_WITH_EXPR: {
+        zan_type_t *cr = infer_from_resolved(g, e);
+        return cr ? cr : infer_expr_type(g, e->with_expr.expr, locals);
+    }
     default:
         return NULL;
     }
