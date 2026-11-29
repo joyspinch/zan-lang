@@ -294,6 +294,7 @@ LLVMValueRef get_collection_release_decl(zan_irgen_t *g, int site) {
       LLVMFunctionType(LLVMVoidTypeInContext(g->ctx), &i8ptr, 1, 0);
   LLVMValueRef fn = LLVMAddFunction(g->mod, name, ft);
   LLVMSetLinkage(fn, LLVMInternalLinkage);
+  LLVMSetUnnamedAddress(fn, LLVMGlobalUnnamedAddr);
   zan_mark_nounwind(g, fn);
   build_collection_release_body(g, ck, ce, fn);
   return fn;
@@ -915,6 +916,7 @@ void emit_desc_table(zan_irgen_t *g) {
     LLVMValueRef newg = LLVMAddGlobal(g->mod, at, "__zan_desc_tbl.final");
     LLVMSetLinkage(newg, LLVMInternalLinkage);
     LLVMSetGlobalConstant(newg, 1);
+    LLVMSetUnnamedAddress(newg, LLVMGlobalUnnamedAddr);
     LLVMSetInitializer(newg, LLVMConstArray(i8p, elems, n));
     free(elems);
     LLVMReplaceAllUsesWith(g->g_desc_tbl, newg);
@@ -924,6 +926,7 @@ void emit_desc_table(zan_irgen_t *g) {
     LLVMValueRef newn = LLVMAddGlobal(g->mod, i64t, "__zan_desc_n");
     LLVMSetLinkage(newn, LLVMInternalLinkage);
     LLVMSetGlobalConstant(newn, 1);
+    LLVMSetUnnamedAddress(newn, LLVMGlobalUnnamedAddr);
     LLVMSetInitializer(newn, LLVMConstInt(i64t, n, 0));
     LLVMReplaceAllUsesWith(g->g_desc_n, newn);
     LLVMDeleteGlobal(g->g_desc_n);

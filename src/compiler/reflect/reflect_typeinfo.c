@@ -1330,6 +1330,12 @@ void zan_irgen_emit_arc_desc_init(zan_irgen_t *g, bool need_field_graph) {
   LLVMTypeRef i64 = LLVMInt64TypeInContext(g->ctx);
   zan_tynames_cache_ent_t *tn_cache = NULL;
   int tn_cnt = 0, tn_cap = 0;
+  typedef struct {
+    LLVMValueRef f[4];
+    LLVMValueRef gv;
+  } zan_desc_cache_ent_t;
+  zan_desc_cache_ent_t *dc_cache = NULL;
+  int dc_cnt = 0, dc_cap = 0;
   for (int i = 0; i < g->leak_site_count; i++) {
     LLVMValueRef dg = g->desc_gv[i];
     if (!dg)
@@ -1406,8 +1412,38 @@ void zan_irgen_emit_arc_desc_init(zan_irgen_t *g, bool need_field_graph) {
     LLVMValueRef fg =
         need_field_graph ? build_site_field_graph(g, i) : LLVMConstNull(i8ptr);
     LLVMValueRef fields[4] = {dtor, tynames, meta, fg};
+    LLVMValueRef canon = NULL;
+    for (int d = 0; d < dc_cnt; d++) {
+      if (dc_cache[d].f[0] == fields[0] && dc_cache[d].f[1] == fields[1] &&
+          dc_cache[d].f[2] == fields[2] && dc_cache[d].f[3] == fields[3]) {
+        canon = dc_cache[d].gv;
+        break;
+      }
+    }
+    if (canon) {
+      LLVMReplaceAllUsesWith(dg, canon);
+      LLVMDeleteGlobal(dg);
+      g->desc_gv[i] = canon;
+      continue;
+    }
+    LLVMSetUnnamedAddress(dg, LLVMGlobalUnnamedAddr);
     LLVMSetInitializer(dg, LLVMConstNamedStruct(dt, fields, 4));
+    if (dc_cnt >= dc_cap) {
+      int ncap = dc_cap ? (dc_cap * 2) : 64;
+      zan_desc_cache_ent_t *nb =
+          (zan_desc_cache_ent_t *)realloc(dc_cache, (size_t)ncap * sizeof(*nb));
+      if (nb) {
+        dc_cache = nb;
+        dc_cap = ncap;
+      }
+    }
+    if (dc_cnt < dc_cap) {
+      memcpy(dc_cache[dc_cnt].f, fields, sizeof(fields));
+      dc_cache[dc_cnt].gv = dg;
+      dc_cnt++;
+    }
   }
+  free(dc_cache);
   for (int c = 0; c < tn_cnt; c++)
     free(tn_cache[c].ptrs);
   free(tn_cache);

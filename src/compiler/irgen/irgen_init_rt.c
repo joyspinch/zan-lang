@@ -105,6 +105,11 @@ LLVMTypeRef retain_type =
     LLVMFunctionType(LLVMVoidTypeInContext(g->ctx), retain_args, 1, 0);
 g->rt_retain = LLVMAddFunction(g->mod, "zan_rt_retain", retain_type);
 zan_mark_nounwind(g, g->rt_retain);
+if (!g->arc_guard && !arc_trace_ev && !g->target_is_wasm &&
+    !g->emit_obj && !g->emit_lib) {
+  LLVMSetFunctionCallConv(g->rt_retain, LLVMPreserveMostCallConv);
+  LLVMSetUnnamedAddress(g->rt_retain, LLVMGlobalUnnamedAddr);
+}
 
 {
   LLVMBasicBlockRef bb =

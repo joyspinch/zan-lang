@@ -1013,6 +1013,42 @@ static void emit_arc_fault_report(zan_irgen_t *g, LLVMValueRef obj,
 /* Defined in irgen_arc */
 LLVMValueRef get_arc_free_decl(zan_irgen_t *g);
 
+static LLVMValueRef get_arc_net_note_pm_fn(zan_irgen_t *g, bool two_args) {
+  const char *wname =
+      two_args ? "__zan_arc_net_note2_pm" : "__zan_arc_net_note_pm";
+  LLVMValueRef existing = LLVMGetNamedFunction(g->mod, wname);
+  if (existing)
+    return existing;
+  LLVMTypeRef i8p = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
+  LLVMTypeRef params[2] = {i8p, i8p};
+  unsigned n = two_args ? 2u : 1u;
+  LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(g->ctx), params, n, 0);
+  LLVMValueRef wfn = LLVMAddFunction(g->mod, wname, fty);
+  LLVMSetLinkage(wfn, LLVMInternalLinkage);
+  LLVMSetUnnamedAddress(wfn, LLVMGlobalUnnamedAddr);
+  LLVMSetFunctionCallConv(wfn, LLVMPreserveMostCallConv);
+  zan_mark_nounwind(g, wfn);
+  unsigned nk = LLVMGetEnumAttributeKindForName("noinline", 8);
+  unsigned ck = LLVMGetEnumAttributeKindForName("cold", 4);
+  LLVMAddAttributeAtIndex(wfn, LLVMAttributeFunctionIndex,
+                          LLVMCreateEnumAttribute(g->ctx, nk, 0));
+  LLVMAddAttributeAtIndex(wfn, LLVMAttributeFunctionIndex,
+                          LLVMCreateEnumAttribute(g->ctx, ck, 0));
+  const char *cname = two_args ? "zan_rt_soft_note2" : "zan_rt_soft_note";
+  LLVMValueRef cfn = LLVMGetNamedFunction(g->mod, cname);
+  if (!cfn)
+    cfn = LLVMAddFunction(g->mod, cname, fty);
+  zan_builder_point_t pt = zan_builder_save(g);
+  LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(g->ctx, wfn, "entry");
+  LLVMPositionBuilderAtEnd(g->builder, entry);
+  LLVMValueRef args[2] = {LLVMGetParam(wfn, 0),
+                          two_args ? LLVMGetParam(wfn, 1) : NULL};
+  zan_call2(g->builder, fty, cfn, args, n, "");
+  LLVMBuildRetVoid(g->builder);
+  zan_builder_restore(g, pt);
+  return wfn;
+}
+
 static void emit_arc_underflow_check(zan_irgen_t *g, LLVMValueRef fn,
                                      LLVMValueRef rc_old, LLVMValueRef obj,
                                      LLVMValueRef site, unsigned code,
@@ -1042,13 +1078,16 @@ static void emit_arc_underflow_check(zan_irgen_t *g, LLVMValueRef fn,
       LLVMAppendBasicBlockInContext(g->ctx, fn, "arcnet.bad");
   LLVMBasicBlockRef ok_bb =
       LLVMAppendBasicBlockInContext(g->ctx, fn, "arcnet.ok");
-  LLVMBuildCondBr(g->builder, dead, bad_bb, ok_bb);
+  zan_set_branch_weights(g, LLVMBuildCondBr(g->builder, dead, bad_bb, ok_bb),
+                         1, 2000);
   LLVMPositionBuilderAtEnd(g->builder, bad_bb);
+  bool use_pm = fn && LLVMGetFunctionCallConv(fn) == LLVMPreserveMostCallConv;
   if (g->rt_guard_split) {
     LLVMTypeRef i8p = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
     LLVMTypeRef note_ty = LLVMFunctionType(LLVMVoidTypeInContext(g->ctx),
                                            (LLVMTypeRef[]){i8p, i8p}, 2, 0);
-    LLVMValueRef note_fn = LLVMGetNamedFunction(g->mod, "zan_rt_soft_note2");
+    LLVMValueRef note_fn = use_pm ? get_arc_net_note_pm_fn(g, true)
+                                  : LLVMGetNamedFunction(g->mod, "zan_rt_soft_note2");
     if (!note_fn)
       note_fn = LLVMAddFunction(g->mod, "zan_rt_soft_note2", note_ty);
     LLVMValueRef prefix = zan_irgen_intern_string(g, what);
@@ -1066,7 +1105,8 @@ static void emit_arc_underflow_check(zan_irgen_t *g, LLVMValueRef fn,
     LLVMTypeRef i8p = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
     LLVMTypeRef note_ty = LLVMFunctionType(LLVMVoidTypeInContext(g->ctx),
                                            (LLVMTypeRef[]){i8p}, 1, 0);
-    LLVMValueRef note_fn = LLVMGetNamedFunction(g->mod, "zan_rt_soft_note");
+    LLVMValueRef note_fn = use_pm ? get_arc_net_note_pm_fn(g, false)
+                                  : LLVMGetNamedFunction(g->mod, "zan_rt_soft_note");
     if (!note_fn)
       note_fn = LLVMAddFunction(g->mod, "zan_rt_soft_note", note_ty);
     zan_call2(g->builder, note_ty, note_fn, &text, 1, "");

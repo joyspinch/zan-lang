@@ -165,6 +165,13 @@ LLVMValueRef emit_delegate_equals(zan_irgen_t *g, LLVMValueRef a,
   LLVMAddIncoming(phi, vals, blks, 2);
   return phi;
 }
+static unsigned arc_retain_helper_cc(zan_irgen_t *g) {
+  if (g && g->rt_retain &&
+      LLVMGetFunctionCallConv(g->rt_retain) == LLVMPreserveMostCallConv)
+    return LLVMPreserveMostCallConv;
+  return LLVMFastCallConv;
+}
+
 static LLVMValueRef get_clo_retain_helper(zan_irgen_t *g) {
   LLVMValueRef fn = LLVMGetNamedFunction(g->mod, "__zan_retain_clo");
   if (fn)
@@ -174,7 +181,8 @@ static LLVMValueRef get_clo_retain_helper(zan_irgen_t *g) {
   LLVMTypeRef fty = LLVMFunctionType(void_ty, &i8ptr, 1, 0);
   fn = LLVMAddFunction(g->mod, "__zan_retain_clo", fty);
   LLVMSetLinkage(fn, LLVMInternalLinkage);
-  LLVMSetFunctionCallConv(fn, LLVMFastCallConv);
+  LLVMSetUnnamedAddress(fn, LLVMGlobalUnnamedAddr);
+  LLVMSetFunctionCallConv(fn, arc_retain_helper_cc(g));
   zan_mark_nounwind(g, fn);
   zan_builder_point_t pt = zan_builder_save(g);
   LLVMValueRef saved_fn = g->current_fn;
@@ -205,6 +213,7 @@ static LLVMValueRef get_clo_release_helper(zan_irgen_t *g) {
   LLVMTypeRef fty = LLVMFunctionType(void_ty, &i8ptr, 1, 0);
   fn = LLVMAddFunction(g->mod, "__zan_release_clo", fty);
   LLVMSetLinkage(fn, LLVMInternalLinkage);
+  LLVMSetUnnamedAddress(fn, LLVMGlobalUnnamedAddr);
   LLVMSetFunctionCallConv(fn, LLVMFastCallConv);
   zan_mark_nounwind(g, fn);
   zan_builder_point_t pt = zan_builder_save(g);
@@ -238,7 +247,7 @@ void emit_closure_retain(zan_irgen_t *g, LLVMValueRef v) {
   LLVMValueRef helper = get_clo_retain_helper(g);
   LLVMValueRef call =
       zan_call2(g->builder, LLVMGlobalGetValueType(helper), helper, &v, 1, "");
-  LLVMSetInstructionCallConv(call, LLVMFastCallConv);
+  LLVMSetInstructionCallConv(call, LLVMGetFunctionCallConv(helper));
   zan_mark_nounwind(g, call);
 }
 void emit_closure_record_release(zan_irgen_t *g, LLVMValueRef rec) {
@@ -343,7 +352,8 @@ static LLVMValueRef get_obj_retain_helper(zan_irgen_t *g) {
   LLVMTypeRef fty = LLVMFunctionType(void_ty, &i8ptr, 1, 0);
   fn = LLVMAddFunction(g->mod, "__zan_retain_obj", fty);
   LLVMSetLinkage(fn, LLVMInternalLinkage);
-  LLVMSetFunctionCallConv(fn, LLVMFastCallConv);
+  LLVMSetUnnamedAddress(fn, LLVMGlobalUnnamedAddr);
+  LLVMSetFunctionCallConv(fn, arc_retain_helper_cc(g));
   zan_mark_nounwind(g, fn);
   zan_builder_point_t pt = zan_builder_save(g);
   LLVMValueRef saved_fn = g->current_fn;
@@ -380,7 +390,7 @@ void emit_retain_obj_value(zan_irgen_t *g, LLVMValueRef v) {
   LLVMValueRef helper = get_obj_retain_helper(g);
   LLVMValueRef call =
       zan_call2(g->builder, LLVMGlobalGetValueType(helper), helper, &v, 1, "");
-  LLVMSetInstructionCallConv(call, LLVMFastCallConv);
+  LLVMSetInstructionCallConv(call, LLVMGetFunctionCallConv(helper));
   zan_mark_nounwind(g, call);
 }
 
@@ -1238,6 +1248,7 @@ LLVMValueRef get_array_release_decl(zan_irgen_t *g, zan_type_t *elem_type,
   LLVMValueRef fn = LLVMAddFunction(
       g->mod, name, LLVMFunctionType(LLVMVoidTypeInContext(c), &i8ptr, 1, 0));
   LLVMSetLinkage(fn, LLVMInternalLinkage);
+  LLVMSetUnnamedAddress(fn, LLVMGlobalUnnamedAddr);
   zan_mark_nounwind(g, fn);
 
   zan_builder_point_t pt = zan_builder_save(g);
@@ -1318,6 +1329,7 @@ LLVMValueRef get_array_desc(zan_irgen_t *g, zan_type_t *elem_type) {
   LLVMValueRef dg = LLVMAddGlobal(g->mod, dt, name);
   LLVMSetLinkage(dg, LLVMInternalLinkage);
   LLVMSetGlobalConstant(dg, 1);
+  LLVMSetUnnamedAddress(dg, LLVMGlobalUnnamedAddr);
   LLVMValueRef z = LLVMConstNull(i8p);
   LLVMValueRef dtor_c = LLVMConstBitCast(dtor, i8p);
   LLVMSetInitializer(
@@ -1369,6 +1381,7 @@ static LLVMValueRef build_arc_free_decl(zan_irgen_t *g, int mode) {
   LLVMTypeRef ft = LLVMFunctionType(LLVMVoidTypeInContext(c), &i8ptr, 1, 0);
   LLVMValueRef fn = LLVMAddFunction(g->mod, fname, ft);
   LLVMSetLinkage(fn, LLVMInternalLinkage);
+  LLVMSetUnnamedAddress(fn, LLVMGlobalUnnamedAddr);
   zan_mark_nounwind(g, fn);
   LLVMBasicBlockRef saved_bb = LLVMGetInsertBlock(b);
   LLVMValueRef saved_fn = g->current_fn;
