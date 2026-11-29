@@ -803,6 +803,8 @@ LLVMValueRef coerce_struct_value(zan_irgen_t *g, LLVMValueRef v,
     return v;
   if (LLVMGetTypeKind(LLVMTypeOf(v)) != LLVMPointerTypeKind)
     return v;
+  if (LLVMIsNull(v))
+    return LLVMConstNull(st);
   return LLVMBuildLoad2(g->builder, st, v, "struct.sval");
 }
 void emit_collection_slot_store(zan_irgen_t *g, zan_type_t *elem_type,
