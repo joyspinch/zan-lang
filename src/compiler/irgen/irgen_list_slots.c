@@ -393,9 +393,109 @@ LLVMValueRef get_list_reserve_fn(zan_irgen_t *g) {
     return fn;
 }
 
+/* 非循环直线路径 List.Add 槽位分配外提：避免千余处初始化/构树代码把
+ * lw.fix + list.grow + phi 整套内联进函数体；循环内 Add 仍保持全内联。 */
+LLVMValueRef get_list_push_slot_fn(zan_irgen_t *g, bool may_narrow, unsigned esz_const) {
+    const char *name = may_narrow ? "__zan_list_push_slot_n"
+                     : (esz_const == 8 ? "__zan_list_push_slot8"
+                                       : "__zan_list_push_slot_w");
+    LLVMValueRef fn = LLVMGetNamedFunction(g->mod, name);
+    if (fn) return fn;
+    LLVMContextRef c = g->ctx;
+    LLVMTypeRef i8 = LLVMInt8TypeInContext(c);
+    LLVMTypeRef i64 = LLVMInt64TypeInContext(c);
+    LLVMTypeRef i8ptr = LLVMPointerType(i8, 0);
+    LLVMTypeRef list_pt = LLVMPointerType(g->list_struct_type, 0);
+    LLVMTypeRef params[3] = { list_pt, i64, i64 };
+    unsigned nparams = may_narrow ? 3u : (esz_const == 8 ? 1u : 2u);
+    LLVMTypeRef fty = LLVMFunctionType(i8ptr, params, nparams, 0);
+    fn = LLVMAddFunction(g->mod, name, fty);
+    LLVMSetLinkage(fn, LLVMInternalLinkage);
+    {
+        static const char *const attrs[] = { "noinline", "nounwind" };
+        for (size_t i = 0; i < 2; i++) {
+            unsigned k = LLVMGetEnumAttributeKindForName(attrs[i], strlen(attrs[i]));
+            if (k) LLVMAddAttributeAtIndex(fn, (LLVMAttributeIndex)LLVMAttributeFunctionIndex,
+                                           LLVMCreateEnumAttribute(c, k, 0));
+        }
+        unsigned nc = LLVMGetEnumAttributeKindForName("nocapture", 9);
+        if (nc) LLVMAddAttributeAtIndex(fn, 1, LLVMCreateEnumAttribute(c, nc, 0));
+    }
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(c);
+    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(c, fn, "entry");
+    LLVMPositionBuilderAtEnd(b, entry);
+    LLVMValueRef lp = LLVMGetParam(fn, 0);
+    LLVMValueRef esz = may_narrow ? LLVMGetParam(fn, 2)
+                     : (esz_const == 8 ? LLVMConstInt(i64, 8, 0) : LLVMGetParam(fn, 1));
+    if (may_narrow) {
+        LLVMValueRef want = LLVMGetParam(fn, 1);
+        LLVMValueRef eszp = LLVMBuildStructGEP2(b, g->list_struct_type, lp, 3, "eszp");
+        LLVMValueRef cur = LLVMBuildLoad2(b, i64, eszp, "cur");
+        zan_tbaa_tag_meta(g, cur);
+        LLVMBasicBlockRef fix = LLVMAppendBasicBlockInContext(c, fn, "fix");
+        LLVMBasicBlockRef ok_w = LLVMAppendBasicBlockInContext(c, fn, "ok.w");
+        LLVMValueRef br_w = LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntEQ, cur, want, "same"), ok_w, fix);
+        zan_set_branch_weights(g, br_w, 2000, 1);
+        LLVMPositionBuilderAtEnd(b, fix);
+        LLVMValueRef rfn = list_repack_fn(g);
+        LLVMBuildCall2(b, LLVMGlobalGetValueType(rfn), rfn,
+            (LLVMValueRef[]){ LLVMBuildBitCast(b, lp, i8ptr, "lp8"), want }, 2, "");
+        LLVMBuildBr(b, ok_w);
+        LLVMPositionBuilderAtEnd(b, ok_w);
+    }
+    LLVMValueRef cntp = LLVMBuildStructGEP2(b, g->list_struct_type, lp, 0, "cntp");
+    LLVMValueRef cnt = LLVMBuildLoad2(b, i64, cntp, "cnt");
+    zan_tbaa_tag_cnt(g, cnt);
+    LLVMValueRef capp = LLVMBuildStructGEP2(b, g->list_struct_type, lp, 1, "capp");
+    LLVMValueRef cap = LLVMBuildLoad2(b, i64, capp, "cap");
+    zan_tbaa_tag_meta(g, cap);
+    LLVMBasicBlockRef grow_bb = LLVMAppendBasicBlockInContext(c, fn, "grow");
+    LLVMBasicBlockRef ok_bb = LLVMAppendBasicBlockInContext(c, fn, "ok");
+    LLVMValueRef br_g = LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntUGE, cnt, cap, "need"), grow_bb, ok_bb);
+    zan_set_branch_weights(g, br_g, 1, 2000);
+    LLVMPositionBuilderAtEnd(b, grow_bb);
+    LLVMValueRef gfn = get_list_grow_fn(g);
+    LLVMBuildCall2(b, LLVMGlobalGetValueType(gfn), gfn, (LLVMValueRef[]){ lp, esz }, 2, "");
+    LLVMBuildBr(b, ok_bb);
+    LLVMPositionBuilderAtEnd(b, ok_bb);
+    LLVMValueRef df = LLVMBuildStructGEP2(b, g->list_struct_type, lp, 2, "df");
+    LLVMValueRef data = LLVMBuildLoad2(b, i8ptr, df, "data");
+    zan_tbaa_tag_meta(g, data);
+    zan_tbaa_tag_cnt(g, LLVMBuildStore(b, LLVMBuildAdd(b, cnt, LLVMConstInt(i64, 1, 0), "nc"), cntp));
+    LLVMValueRef off = (!may_narrow && esz_const == 8)
+        ? LLVMBuildShl(b, cnt, LLVMConstInt(i64, 3, 0), "off")
+        : LLVMBuildMul(b, cnt, esz, "off");
+    LLVMValueRef ep = LLVMBuildInBoundsGEP2(b, i8, data, &off, 1, "ep");
+    LLVMBuildRet(b, ep);
+    LLVMDisposeBuilder(b);
+    return fn;
+}
+
+/* 判断 List<et> 在运行时是否可能带有与静态 list_elem_tag(et) 不同的 esz。
+ * 只有 8 种窄原生类型以及未知/擦除/泛化槽类型（NULL、is_canon、TYPE_TYPE_PARAM、
+ * TYPE_OBJECT、TYPE_VOID、TYPE_ERROR、TYPE_CONST_INT）才可能落在擦除/特化交界；
+ * 具体宽类型（string/class/struct/double/long/char/interface/enum/array/delegate 等）
+ * 恒为宽槽（esz == 0），无需发射 lw.esz 检查与 __zan_list_repack 冷块。 */
+bool list_type_may_be_narrow(zan_irgen_t *g, zan_type_t *et) {
+    if (!et || et->is_canon) return true;
+    if (list_elem_tag(g, et) != 0) return true;
+    switch (et->kind) {
+    case TYPE_TYPE_PARAM:
+    case TYPE_OBJECT:
+    case TYPE_VOID:
+    case TYPE_ERROR:
+    case TYPE_CONST_INT:
+        return true;
+    default:
+        return false;
+    }
+}
+
 /* 取 List 的数据指针，先保证槽宽是本访问点要的宽度。 */
 LLVMValueRef list_data_for(zan_irgen_t *g, LLVMValueRef list_ptr,
                            zan_type_t *et, const char *nm) {
+    if (!list_type_may_be_narrow(g, et))
+        return list_data_direct(g, list_ptr, nm);
     LLVMTypeRef i64 = LLVMInt64TypeInContext(g->ctx);
     LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
     LLVMValueRef lp = LLVMBuildBitCast(g->builder, list_ptr,

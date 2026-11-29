@@ -17,6 +17,30 @@
                     /* 先求值实参再检查容量/取数据指针：符合求值顺序且杜绝实参重入
                      * 改动列表导致的二次 count/list_data_for 加载；扩容外提至冷助手。 */
                     LLVMValueRef val = emit_expr(g, expr->call.args.items[0], locals);
+                    if (!g->continue_target) {
+                        extern bool list_type_may_be_narrow(zan_irgen_t *g, zan_type_t *et);
+                        extern LLVMValueRef get_list_push_slot_fn(zan_irgen_t *g, bool may_narrow, unsigned esz_const);
+                        bool may_n = list_type_may_be_narrow(g, add_et);
+                        unsigned ebytes = list_elem_bytes(g, add_et);
+                        LLVMValueRef pfn = get_list_push_slot_fn(g, may_n, ebytes);
+                        LLVMValueRef pargs[3];
+                        unsigned np = 0;
+                        pargs[np++] = list_ptr;
+                        if (may_n) {
+                            pargs[np++] = LLVMConstInt(i64, (unsigned long long)list_elem_tag(g, add_et), 0);
+                            pargs[np++] = LLVMConstInt(i64, (unsigned long long)ebytes, 0);
+                        } else if (ebytes != 8) {
+                            pargs[np++] = LLVMConstInt(i64, (unsigned long long)ebytes, 0);
+                        }
+                        LLVMValueRef ep_raw = LLVMBuildCall2(g->builder, LLVMGlobalGetValueType(pfn),
+                            pfn, pargs, np, "ep.raw");
+                        LLVMValueRef elem_ptr = LLVMBuildBitCast(g->builder, ep_raw,
+                            LLVMPointerType(list_slot_type(g, add_et), 0), "ep");
+                        emit_collection_slot_store(g, add_et, list_slot_type(g, add_et), elem_ptr,
+                            val, expr->call.args.items[0], locals, 0);
+                        emit_intrinsic_drop_recv(g, lobj, raw_ptr, locals, recv_own);
+                        return LLVMConstInt(LLVMInt32TypeInContext(g->ctx), 0, 0);
+                    }
                     LLVMValueRef data0 = list_data_for(g, list_ptr, add_et, "d0");
                     LLVMValueRef count_ptr = LLVMBuildStructGEP2(g->builder, g->list_struct_type, list_ptr, 0, "cntp");
                     LLVMValueRef count = LLVMBuildLoad2(g->builder, i64, count_ptr, "cnt");
