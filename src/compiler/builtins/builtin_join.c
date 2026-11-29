@@ -549,6 +549,12 @@ LLVMValueRef emit_null_cond(zan_irgen_t *g, zan_ast_node_t *expr,
     return v;
   }
   zan_type_t *oty = infer_expr_type(g, qmem->member.object, locals);
+  /* 消费方按原表达式判定所有权：`call()?.objField` 会被
+   * expr_member_of_owned_temp 认作 owned（普通 `call().objField` 的降级先
+   * retain 字段再释放临时量）。下面改写成经局部 __qdotN 读字段是借用读，
+   * 两边对不上就会少一次 retain——临时量释放后消费方再释放字段即过度释放
+   * （联机测试里表现为另一局的格子被提前释放、内存复用后互相踩）。 */
+  int want_owned = expr_yields_owned_rc_value(g, expr, locals);
   char nm[32];
   snprintf(nm, sizeof(nm), "__qdot%d", g->qdot_counter++);
   zan_istr_t iname = {zan_arena_strdup(g->arena, nm, strlen(nm)),
@@ -576,6 +582,12 @@ LLVMValueRef emit_null_cond(zan_irgen_t *g, zan_ast_node_t *expr,
   LLVMPositionBuilderAtEnd(g->builder, then_bb);
   LLVMValueRef v = emit_expr(g, expr, locals);
   LLVMTypeRef rt = LLVMTypeOf(v);
+  if (want_owned && LLVMGetTypeKind(rt) == LLVMPointerTypeKind &&
+      !expr_yields_owned_rc_value(g, expr, locals)) {
+    zan_type_t *vty = infer_expr_type(g, expr, locals);
+    if (vty && is_rc_managed_type(vty))
+      emit_rc_retain_for_type(g, vty, v);
+  }
   if (LLVMGetTypeKind(rt) != LLVMVoidTypeKind &&
       LLVMGetTypeKind(rt) != LLVMPointerTypeKind && !llvm_is_nullable(rt)) {
     LLVMValueRef some = nullable_some(g, nullable_type_of(g, rt), v);
