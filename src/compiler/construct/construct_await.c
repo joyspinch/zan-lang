@@ -239,10 +239,22 @@ LLVMValueRef emit_expr_with_expr(zan_irgen_t *g, zan_ast_node_t *expr,
   zan_istr_t hname = {(char *)kWr, 3};
   LLVMTypeRef rtll = map_type(g, rty);
   LLVMValueRef recv = emit_expr(g, expr->with_expr.expr, locals);
+  bool recv_owned =
+      !expr_is_local_ident(expr->with_expr.expr, locals) &&
+      expr_yields_owned_rc_value(g, expr->with_expr.expr, locals) != 0;
+  int recv_eh = 0;
   LLVMValueRef rslot = emit_entry_alloca(g, rtll, "with.recv");
   zan_store_fit(g, recv, rslot);
   int mark = locals->count;
   local_add(locals, hname, rslot, rty);
+  if (recv_owned) {
+    if (rty->kind == TYPE_STRUCT && type_contains_collection_rc(g, rty, 0)) {
+      locals->vars[mark].struct_rc = 1;
+      lpad_register_local(g, &locals->vars[mark]);
+    } else if (!g->current_fn_no_runtime) {
+      recv_eh = emit_call_arg_eh_push(g, expr->with_expr.expr, recv, locals);
+    }
+  }
 
   zan_ast_node_t *recv_id = zan_ast_new(g->arena, AST_IDENTIFIER, expr->loc);
   recv_id->ident.name = hname;
@@ -280,10 +292,16 @@ LLVMValueRef emit_expr_with_expr(zan_irgen_t *g, zan_ast_node_t *expr,
 
   LLVMValueRef result = emit_expr(g, call, locals);
   /* 接收者所有权转移与生命周期管理 */
-  LLVMValueRef recv_now =
-      LLVMBuildLoad2(g->builder, rtll, rslot, "with.recv.load");
-  emit_release_owned_call_temp(g, expr->with_expr.expr, recv_now, locals);
-  locals->count = mark;
+  if (recv_eh)
+    emit_eh_tmp_pop(g);
+  if (locals->vars[mark].struct_rc) {
+    emit_release_owned_locals_from(g, locals, mark);
+  } else {
+    LLVMValueRef recv_now =
+        LLVMBuildLoad2(g->builder, rtll, rslot, "with.recv.load");
+    emit_release_owned_call_temp(g, expr->with_expr.expr, recv_now, locals);
+    locals->count = mark;
+  }
   return result;
 }
 

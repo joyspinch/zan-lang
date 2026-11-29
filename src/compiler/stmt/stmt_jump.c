@@ -18,14 +18,40 @@ case AST_LOCK_STMT: {
   if (!exit_fn)
     exit_fn = LLVMAddFunction(g->mod, "zan_monitor_exit", mon_ty);
 
-  LLVMValueRef obj = emit_expr(g, stmt->lock_stmt.expr, locals);
+  int lock_locals_base = locals->count;
+  zan_type_t *lock_ty =
+      concretize(g, infer_expr_type(g, stmt->lock_stmt.expr, locals));
+  LLVMValueRef obj_raw = emit_expr(g, stmt->lock_stmt.expr, locals);
+  LLVMValueRef obj = obj_raw;
   LLVMTypeRef ot = LLVMTypeOf(obj);
+  bool lock_owns =
+      lock_ty &&
+      (is_rc_managed_type(lock_ty) || lock_ty->kind == TYPE_OBJECT ||
+       lock_ty->kind == TYPE_INTERFACE) &&
+      LLVMGetTypeKind(ot) == LLVMPointerTypeKind &&
+      !expr_is_local_ident(stmt->lock_stmt.expr, locals) &&
+      expr_yields_owned_rc_value(g, stmt->lock_stmt.expr, locals);
   if (LLVMGetTypeKind(ot) == LLVMIntegerTypeKind)
     obj = LLVMBuildIntToPtr(g->builder, obj, i8ptr, "lockp");
   else if (LLVMGetTypeKind(ot) == LLVMPointerTypeKind && ot != i8ptr)
     obj = LLVMBuildBitCast(g->builder, obj, i8ptr, "lockp");
   LLVMValueRef obj_slot = emit_entry_alloca(g, i8ptr, "lock.slot");
   zan_store_fit(g, obj, obj_slot);
+  if (lock_owns) {
+    /* 独立所有权槽：monitor_exit 始终先于 ARC 释放执行（正常退出/早返回/异常展开） */
+    LLVMValueRef own_slot = emit_entry_alloca(g, i8ptr, "lock.own");
+    zan_store_fit(g, obj, own_slot);
+    static const char kLockOwn[] = {1, 'l', 'k', 'o'};
+    int lidx = locals->count;
+    local_add(locals, (zan_istr_t){(char *)kLockOwn, 4}, own_slot, lock_ty);
+    locals->vars[lidx].arc_owned = 1;
+    if (!g->current_async_frame) {
+      lpad_register_local(g, &locals->vars[lidx]);
+    } else if (!g->current_fn_no_runtime &&
+               emit_call_arg_eh_push(g, stmt->lock_stmt.expr, obj_raw, locals)) {
+      locals->vars[lidx].eh_slot = 1;
+    }
+  }
   zan_call2(g->builder, mon_ty, enter_fn, &obj, 1, "");
   int lock_fin = -1;
   if (ZAN_TAB_ENSURE(g->finallys, g->finally_count, g->finally_cap, 16)) {
@@ -51,6 +77,9 @@ case AST_LOCK_STMT: {
   if (!LLVMGetBasicBlockTerminator(LLVMGetInsertBlock(g->builder))) {
     (void)exit_fn;
     emit_monitor_exit(g, obj_slot);
+    emit_release_owned_locals_from(g, locals, lock_locals_base);
+  } else {
+    emit_release_owned_locals_from(g, locals, lock_locals_base);
   }
   break;
 }

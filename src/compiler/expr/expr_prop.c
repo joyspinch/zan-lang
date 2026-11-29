@@ -54,12 +54,16 @@ LLVMValueRef emit_property_getter_call(zan_irgen_t *g,
             unsigned argc = 0;
             if (!is_static) args[argc++] = rval;
             const char *cn = "pget";
+            /* 接收者强引用临时变量在 getter 抛异常时由 EH 临时栈兜底释放 */
+            int recv_eh = (!is_static && !g->current_fn_no_runtime)
+                ? emit_call_arg_eh_push(g, obj_ast, recv, locals) : 0;
             /* base.Prop 属性读取：绑定至基类属性 getter 实现 */
             LLVMValueRef result = emit_dispatch_call_gctx(g,
                 (is_static || !recv_type ||
                  (obj_ast && obj_ast->kind == AST_BASE_EXPR))
                     ? NULL : recv_type->sym, getter,
                 mfn, mft, args, (int)argc, gctx_arg, cn);
+            if (recv_eh) emit_eh_tmp_pop(g);
             result = coerce_generic_result(g, result, getter, recv_type);
             /* 接收者强引用临时变量生命周期延长契约 */
             emit_release_owned_call_temp(g, obj_ast, recv, locals);
@@ -132,11 +136,17 @@ void emit_property_setter_call(zan_irgen_t *g, zan_symbol_t *setter,
             unsigned argc = 0;
             if (!is_static) args[argc++] = rval;
             args[argc++] = v;
-            /* 裸属性名赋值 Prop = v 降解处理 */
+            /* 裸属性名赋值 Prop = v 降解处理；抛异常时由 EH 临时栈兜底释放 */
+            int recv_eh = (!is_static && !g->current_fn_no_runtime)
+                ? emit_call_arg_eh_push(g, obj_ast, recv, locals) : 0;
+            int rhs_eh = (!g->current_fn_no_runtime)
+                ? emit_call_arg_eh_push(g, rhs_ast, value, locals) : 0;
             emit_dispatch_call_gctx(g, (is_static || !recv_type ||
                 (obj_ast && obj_ast->kind == AST_BASE_EXPR))
                     ? NULL : recv_type->sym, setter, mfn, mft, args,
                 (int)argc, gctx_arg, "");
+            if (rhs_eh) emit_eh_tmp_pop(g);
+            if (recv_eh) emit_eh_tmp_pop(g);
             emit_release_owned_call_temp(g, obj_ast, recv, locals);
             emit_release_owned_call_temp(g, rhs_ast, value, locals);
             return;

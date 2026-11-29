@@ -785,6 +785,34 @@ case AST_SWITCH_STMT: {
       has_patterns = true;
   }
   if (has_patterns) {
+    /* 若被匹配的 scrutinee 是调用方拥有的临时 RC 引用，挂载隐藏拥有槽并在
+     * case 退出/异常展开时释放；case 内局部从 case_locals_base 起算。 */
+    bool sw_owns_ptr =
+        sw_type &&
+        (is_rc_managed_type(sw_type) || sw_type->kind == TYPE_OBJECT ||
+         sw_type->kind == TYPE_INTERFACE) &&
+        LLVMGetTypeKind(LLVMTypeOf(switch_val)) == LLVMPointerTypeKind &&
+        !expr_is_local_ident(stmt->switch_stmt.expr, locals) &&
+        expr_yields_owned_rc_value(g, stmt->switch_stmt.expr, locals);
+    if (sw_owns_ptr) {
+      LLVMValueRef sw_slot =
+          emit_entry_alloca(g, LLVMTypeOf(switch_val), "sw.tmp");
+      zan_store_fit(g, switch_val, sw_slot);
+      static const char kSwTmp[] = {1, 's', 'w', 't'};
+      int tidx = locals->count;
+      local_add(locals, (zan_istr_t){(char *)kSwTmp, 4}, sw_slot, sw_type);
+      locals->vars[tidx].arc_owned = 1;
+      if (!g->current_async_frame) {
+        lpad_register_local(g, &locals->vars[tidx]);
+      } else if (!g->current_fn_no_runtime &&
+                 emit_call_arg_eh_push(g, stmt->switch_stmt.expr, switch_val,
+                                       locals)) {
+        locals->vars[tidx].eh_slot = 1;
+      }
+    }
+    int case_locals_base = locals->count;
+    g->break_locals_base = case_locals_base;
+
     LLVMTypeRef i8ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
     (void)LLVMInt64TypeInContext(g->ctx);
     LLVMTypeRef i32 = LLVMInt32TypeInContext(g->ctx);
@@ -839,6 +867,8 @@ case AST_SWITCH_STMT: {
         LLVMValueRef cmp =
             zan_call2(g->builder, strcmp_ty, strcmp_fn,
                       (LLVMValueRef[]){switch_val, case_val}, 2, "swcmp");
+        emit_release_owned_call_temp(g, sc->switch_case.pattern, case_val,
+                                     locals);
         cond = zan_icmp(g->builder, LLVMIntEQ, cmp, LLVMConstInt(i32, 0, 0),
                         "sweq");
       } else {
@@ -861,6 +891,7 @@ case AST_SWITCH_STMT: {
       }
       LLVMPositionBuilderAtEnd(g->builder, fail_bb);
       emit_switch_pattern_fail_release(g, locals, sc);
+      locals->count = case_locals_base;
       pmatch[ci] = match_bb;
       psrc[ci] = i;
       ci++;
@@ -897,10 +928,10 @@ case AST_SWITCH_STMT: {
       emit_switch_pattern_bind(g, locals, sc, switch_val);
       emit_stmt(g, sc->switch_case.body, locals);
       if (!LLVMGetBasicBlockTerminator(LLVMGetInsertBlock(g->builder))) {
-        emit_release_owned_locals_from(g, locals, switch_start);
+        emit_release_owned_locals_from(g, locals, case_locals_base);
         LLVMBuildBr(g->builder, end_bb);
       } else {
-        emit_release_owned_locals_from(g, locals, switch_start);
+        emit_release_owned_locals_from(g, locals, case_locals_base);
       }
     }
     free(pmatch);
@@ -910,23 +941,30 @@ case AST_SWITCH_STMT: {
       LLVMPositionBuilderAtEnd(g->builder, default_bb);
       emit_stmt(g, default_case->switch_case.body, locals);
       if (!LLVMGetBasicBlockTerminator(LLVMGetInsertBlock(g->builder))) {
-        emit_release_owned_locals_from(g, locals, switch_start);
+        emit_release_owned_locals_from(g, locals, case_locals_base);
         LLVMBuildBr(g->builder, end_bb);
       } else {
-        emit_release_owned_locals_from(g, locals, switch_start);
+        emit_release_owned_locals_from(g, locals, case_locals_base);
       }
     }
 
+    LLVMPositionBuilderAtEnd(g->builder, end_bb);
+    emit_release_owned_locals_from(g, locals, switch_start);
+    locals->count = switch_start;
     g->pending.break_scope = sw_saved_pending_break;
     g->break_target = sw_saved_break;
     g->break_locals_base = sw_saved_break_base;
-    LLVMPositionBuilderAtEnd(g->builder, end_bb);
     break;
   }
 
   if (is_string_expr(g, stmt->switch_stmt.expr, locals)) {
     LLVMTypeRef i8ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
     LLVMTypeRef i32 = LLVMInt32TypeInContext(g->ctx);
+    bool sw_owns_str =
+        !expr_is_local_ident(stmt->switch_stmt.expr, locals) &&
+        expr_yields_owned_rc_value(g, stmt->switch_stmt.expr, locals) != 0;
+    if (sw_owns_str && !g->current_fn_no_runtime)
+      emit_eh_tmp_push_slot(g, switch_val, ZAN_EH_SLOT_STR);
     LLVMValueRef strcmp_fn = LLVMGetNamedFunction(g->mod, "strcmp");
     LLVMTypeRef strcmp_ty =
         LLVMFunctionType(i32, (LLVMTypeRef[]){i8ptr, i8ptr}, 2, 0);
@@ -950,6 +988,8 @@ case AST_SWITCH_STMT: {
       LLVMValueRef cmp =
           zan_call2(g->builder, strcmp_ty, strcmp_fn,
                     (LLVMValueRef[]){switch_val, case_val}, 2, "swcmp");
+      emit_release_owned_call_temp(g, sc->switch_case.pattern, case_val,
+                                   locals);
       LLVMValueRef eq =
           zan_icmp(g->builder, LLVMIntEQ, cmp, LLVMConstInt(i32, 0, 0), "sweq");
       LLVMBuildCondBr(g->builder, eq, case_bb, next_bb);
@@ -958,7 +998,13 @@ case AST_SWITCH_STMT: {
       case_src[ci] = i;
       ci++;
     }
-    LLVMBuildBr(g->builder, default_bb);
+    /* 无 default 时若持有临时字符串，经专用 nomatch 块精确释放一次后再进 end_bb */
+    LLVMBasicBlockRef fall_default_bb = default_bb;
+    if (sw_owns_str && !default_case) {
+      fall_default_bb =
+          LLVMAppendBasicBlockInContext(g->ctx, g->current_fn, "sw.nomatch");
+    }
+    LLVMBuildBr(g->builder, fall_default_bb);
 
     for (int k = 0; k < ci; k++) {
       int i = case_src[k];
@@ -977,9 +1023,14 @@ case AST_SWITCH_STMT: {
           }
         }
         if (!fall_bb)
-          fall_bb = default_bb;
+          fall_bb = fall_default_bb;
         LLVMBuildBr(g->builder, fall_bb);
         continue;
+      }
+      if (sw_owns_str) {
+        if (!g->current_fn_no_runtime)
+          emit_eh_tmp_pop(g);
+        emit_string_release(g, switch_val);
       }
       emit_stmt(g, sc->switch_case.body, locals);
       if (!LLVMGetBasicBlockTerminator(LLVMGetInsertBlock(g->builder))) {
@@ -994,6 +1045,11 @@ case AST_SWITCH_STMT: {
 
     if (default_case) {
       LLVMPositionBuilderAtEnd(g->builder, default_bb);
+      if (sw_owns_str) {
+        if (!g->current_fn_no_runtime)
+          emit_eh_tmp_pop(g);
+        emit_string_release(g, switch_val);
+      }
       emit_stmt(g, default_case->switch_case.body, locals);
       if (!LLVMGetBasicBlockTerminator(LLVMGetInsertBlock(g->builder))) {
         emit_release_owned_locals_from(g, locals, switch_start);
@@ -1001,6 +1057,12 @@ case AST_SWITCH_STMT: {
       } else {
         emit_release_owned_locals_from(g, locals, switch_start);
       }
+    } else if (sw_owns_str) {
+      LLVMPositionBuilderAtEnd(g->builder, fall_default_bb);
+      if (!g->current_fn_no_runtime)
+        emit_eh_tmp_pop(g);
+      emit_string_release(g, switch_val);
+      LLVMBuildBr(g->builder, end_bb);
     }
 
     g->pending.break_scope = sw_saved_pending_break;
