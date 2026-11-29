@@ -1305,16 +1305,41 @@ static bool type_satisfies_constraint(zan_type_t *arg, zan_type_t *cons) {
   return type_satisfies_constraint_depth(arg, cons, 0);
 }
 
+typedef struct {
+  zan_type_t *inline_items[32];
+  zan_type_t **items;
+  int count;
+  int cap;
+} tp_iface_list_t;
+
+static void tp_iface_list_init(tp_iface_list_t *list) {
+  list->items = list->inline_items;
+  list->count = 0;
+  list->cap = (int)(sizeof(list->inline_items) / sizeof(list->inline_items[0]));
+}
+
+static void tp_iface_list_push(zan_checker_t *c, tp_iface_list_t *list,
+                               zan_type_t *iface) {
+  if (list->count >= list->cap) {
+    int ncap = list->cap * 2;
+    zan_type_t **grown = (zan_type_t **)zan_arena_alloc(
+        c->binder->arena, (size_t)ncap * sizeof(zan_type_t *));
+    memcpy(grown, list->items, (size_t)list->count * sizeof(zan_type_t *));
+    list->items = grown;
+    list->cap = ncap;
+  }
+  list->items[list->count++] = iface;
+}
+
 static void collect_iface_hierarchy(zan_checker_t *c, zan_type_t *iface,
-                                    zan_type_t **out, int *cnt, int max,
-                                    int depth) {
-  if (!iface || !iface->sym || depth > 8 || *cnt >= max)
+                                    tp_iface_list_t *out, int depth) {
+  if (!iface || !iface->sym || depth > 64)
     return;
-  for (int i = 0; i < *cnt; i++) {
-    if (out[i] == iface)
+  for (int i = 0; i < out->count; i++) {
+    if (out->items[i] == iface)
       return;
   }
-  out[(*cnt)++] = iface;
+  tp_iface_list_push(c, out, iface);
   zan_type_t *base_src = iface->sym->type;
   if (base_src) {
     for (int i = 0; i < base_src->interface_count; i++) {
@@ -1325,16 +1350,15 @@ static void collect_iface_hierarchy(zan_checker_t *c, zan_type_t *iface,
                                     &iface->sym->decl->type_decl.type_params,
                                     iface->type_args);
       }
-      collect_iface_hierarchy(c, bi, out, cnt, max, depth + 1);
+      collect_iface_hierarchy(c, bi, out, depth + 1);
     }
   }
 }
 
 static int checker_collect_tp_constraints(zan_checker_t *c, zan_type_t *tp,
-                                          zan_type_t **out, int max) {
+                                          tp_iface_list_t *out) {
   if (!tp || tp->kind != TYPE_TYPE_PARAM || tp->element_type)
     return 0;
-  int cnt = 0;
   zan_istr_t name = tp->name;
   zan_ast_list_t *lists[2] = {NULL, NULL};
   if (c->current_method_decl)
@@ -1357,11 +1381,11 @@ static int checker_collect_tp_constraints(zan_checker_t *c, zan_type_t *tp,
         zan_type_t *ct =
             zan_binder_resolve_type(c->binder, wc->where_clause.constraints.items[k]);
         if (ct && ct->kind != TYPE_ERROR)
-          collect_iface_hierarchy(c, ct, out, &cnt, max, 0);
+          collect_iface_hierarchy(c, ct, out, 0);
       }
     }
   }
-  return cnt;
+  return out->count;
 }
 
 static zan_type_t *checker_subst_iface_member_type(zan_checker_t *c,
@@ -1408,10 +1432,11 @@ static bool checker_tp_find_constrained_member(zan_checker_t *c, zan_type_t *tp,
                                              bool want_method, int arg_count,
                                              zan_type_t **out_type,
                                              zan_symbol_t **out_sym) {
-  zan_type_t *ifaces[32];
-  int nif = checker_collect_tp_constraints(c, tp, ifaces, 32);
+  tp_iface_list_t ifaces;
+  tp_iface_list_init(&ifaces);
+  int nif = checker_collect_tp_constraints(c, tp, &ifaces);
   for (int i = 0; i < nif; i++) {
-    zan_type_t *ifc = ifaces[i];
+    zan_type_t *ifc = ifaces.items[i];
     if (!ifc || !ifc->sym)
       continue;
     for (int j = 0; j < ifc->sym->member_count; j++) {

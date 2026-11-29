@@ -147,8 +147,10 @@ typedef struct {
   int tp_base_count[16];
   zan_istr_t shadow_names[16];
   int shadow_count;
-  canon_chk_var_t vars[128];
+  canon_chk_var_t inline_vars[128];
+  canon_chk_var_t *vars;
   int var_count;
+  int var_cap;
   int scope_depth;
   bool ok;
 } canon_chk_ctx_t;
@@ -251,12 +253,38 @@ static bool canon_chk_typeref_is_string(zan_ast_node_t *tref) {
           istr_eq_cstr(tref->type_ref.name, "String"));
 }
 
+static canon_chk_var_t *canon_chk_vars(canon_chk_ctx_t *ctx) {
+  return ctx->vars ? ctx->vars : ctx->inline_vars;
+}
+
+static const canon_chk_var_t *canon_chk_vars_const(const canon_chk_ctx_t *ctx) {
+  return ctx->vars ? ctx->vars : ctx->inline_vars;
+}
+
 static void canon_chk_push_var(canon_chk_ctx_t *ctx, zan_istr_t name,
                                int tp_idx, zan_symbol_t *cls_sym,
                                bool is_string) {
-  if (ctx->var_count >= 128)
-    return;
-  canon_chk_var_t *v = &ctx->vars[ctx->var_count++];
+  int cap = ctx->var_cap ? ctx->var_cap
+                         : (int)(sizeof(ctx->inline_vars) /
+                                 sizeof(ctx->inline_vars[0]));
+  if (ctx->var_count >= cap) {
+    int ncap = cap * 2;
+    canon_chk_var_t *grown =
+        ctx->vars
+            ? (canon_chk_var_t *)realloc(ctx->vars,
+                                         (size_t)ncap * sizeof(canon_chk_var_t))
+            : (canon_chk_var_t *)malloc((size_t)ncap * sizeof(canon_chk_var_t));
+    if (!grown) {
+      ctx->ok = false;
+      return;
+    }
+    if (!ctx->vars)
+      memcpy(grown, ctx->inline_vars,
+             (size_t)ctx->var_count * sizeof(canon_chk_var_t));
+    ctx->vars = grown;
+    ctx->var_cap = ncap;
+  }
+  canon_chk_var_t *v = &canon_chk_vars(ctx)[ctx->var_count++];
   v->name = name;
   v->tp_idx = tp_idx;
   v->cls_sym = cls_sym;
@@ -265,15 +293,17 @@ static void canon_chk_push_var(canon_chk_ctx_t *ctx, zan_istr_t name,
 }
 
 static void canon_chk_pop_scope(canon_chk_ctx_t *ctx, int depth) {
-  while (ctx->var_count > 0 && ctx->vars[ctx->var_count - 1].scope_depth >= depth)
+  canon_chk_var_t *vars = canon_chk_vars(ctx);
+  while (ctx->var_count > 0 && vars[ctx->var_count - 1].scope_depth >= depth)
     ctx->var_count--;
 }
 
 static const canon_chk_var_t *canon_chk_find_var(const canon_chk_ctx_t *ctx,
                                                  zan_istr_t name) {
+  const canon_chk_var_t *vars = canon_chk_vars_const(ctx);
   for (int i = ctx->var_count - 1; i >= 0; i--) {
-    if (istr_eq(ctx->vars[i].name, name))
-      return &ctx->vars[i];
+    if (istr_eq(vars[i].name, name))
+      return &vars[i];
   }
   return NULL;
 }
@@ -1050,6 +1080,7 @@ bool sym_supports_canon(zan_irgen_t *g, zan_symbol_t *sym) {
     }
   }
 
+  free(ctx.vars);
   sym->canon_check_visiting = 0;
   sym->canon_eligible_cache = ctx.ok ? 1 : -1;
   return ctx.ok;
