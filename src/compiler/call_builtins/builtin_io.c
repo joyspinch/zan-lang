@@ -196,6 +196,14 @@ if (expr->call.callee && expr->call.callee->kind == AST_MEMBER_ACCESS &&
         if (LLVMGetTypeKind(LLVMTypeOf(vf)) == LLVMFloatTypeKind)
           arg = LLVMBuildFPExt(g->builder, vf, LLVMDoubleTypeInContext(g->ctx),
                                "tos.f64");
+        else if (LLVMGetTypeKind(LLVMTypeOf(vf)) == LLVMIntegerTypeKind) {
+          /* 整数接收者 + 浮点说明符（G3 等）：按值转 double，ulong 走无符号转换 */
+          LLVMValueRef w = emit_widen_i64_for_print(g, vf);
+          arg = is_ul ? LLVMBuildUIToFP(g->builder, w, LLVMDoubleTypeInContext(g->ctx), "tos.u2d")
+                      : LLVMBuildSIToFP(g->builder, w, LLVMDoubleTypeInContext(g->ctx), "tos.i2d");
+        }
+      } else if (is_f) {
+        arg = emit_round_to_i64(g, vf);   /* 浮点 + "0"/"00" 整数形状：先取整 */
       } else {
         arg = emit_widen_i64_for_print(g, vf);
       }

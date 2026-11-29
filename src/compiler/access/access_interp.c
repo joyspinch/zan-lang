@@ -1,5 +1,19 @@
 /* 转换字符串插值格式化说明符（如冒号后的格式标记）。插值与标量
  * ToString("F2") 调用两条路共用（irgen.h 声明，irgen_call.c 也用）。 */
+/* 浮点按整数形状格式化（"0" / "00" …）时先取整：printf 的 %lld 会把 double
+ * 的位模式当整数读出（输出 4623… 之类的垃圾）。C# 自定义格式取整是"远离零"，
+ * 正好对应 llvm.round。 */
+LLVMValueRef emit_round_to_i64(zan_irgen_t *g, LLVMValueRef v) {
+    LLVMTypeRef dbl = LLVMDoubleTypeInContext(g->ctx);
+    if (LLVMGetTypeKind(LLVMTypeOf(v)) == LLVMFloatTypeKind)
+        v = LLVMBuildFPExt(g->builder, v, dbl, "rnd.f2d");
+    LLVMTypeRef rt = LLVMFunctionType(dbl, (LLVMTypeRef[]){dbl}, 1, 0);
+    LLVMValueRef fn = LLVMGetNamedFunction(g->mod, "llvm.round.f64");
+    if (!fn) fn = LLVMAddFunction(g->mod, "llvm.round.f64", rt);
+    LLVMValueRef r = zan_call2(g->builder, rt, fn, &v, 1, "rnd");
+    return LLVMBuildFPToSI(g->builder, r, LLVMInt64TypeInContext(g->ctx), "rnd.i64");
+}
+
 int interp_format_to_printf(const zan_istr_t *spec, bool is_float,
                             bool is_ulong, bool *want_float,
                             char *out, size_t outcap) {
@@ -49,8 +63,10 @@ int interp_format_to_printf(const zan_istr_t *spec, bool is_float,
         if (want_float) *want_float = true;
         return snprintf(out, outcap, "%%.%dE", digits);
     case 'G': case 'g': 
-        if (digits > 0)
+        if (digits > 0) {
+            if (want_float) *want_float = true;   /* %g 要 double：整数由调用方转换 */
             return snprintf(out, outcap, "%%.%dg", digits);
+        }
         return 0;
     case '0': case '#': {
         int ipad = 0, frac = 0;
@@ -235,6 +251,7 @@ LLVMValueRef emit_expr_string_interp(zan_irgen_t *g, zan_ast_node_t *expr,
                             : emit_string_length(g, buf, expr->loc);
                         owns[i] = on_stack ? 0 : 1;
                     } else {
+                        if (!want_f) fval = emit_round_to_i64(g, fval);
                         emit_interp_snprintf_part(g, snprintf_type, fbuf, fval,
                             !g->current_async_frame,
                             interp_spec_stack_cap(&spec, true),
