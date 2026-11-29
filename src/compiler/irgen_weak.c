@@ -340,26 +340,50 @@ static void emit_weak_count_check(zan_irgen_t *g, LLVMValueRef fn,
   LLVMBuildCondBr(b, empty, empty_bb, lock_bb);
 }
 
+static void weak_add_attr(zan_irgen_t *g, LLVMValueRef fn, const char *name) {
+  unsigned k = LLVMGetEnumAttributeKindForName(name, strlen(name));
+  if (k)
+    LLVMAddAttributeAtIndex(fn, (LLVMAttributeIndex)LLVMAttributeFunctionIndex,
+                            LLVMCreateEnumAttribute(g->ctx, k, 0));
+}
+
 static void emit_weak_nil_all_body(zan_irgen_t *g, LLVMValueRef weak_calloc) {
   LLVMBuilderRef b = g->builder;
-  LLVMValueRef obj = LLVMGetParam(g->rt_weak_nil_all, 0);
+  LLVMTypeRef i8ptr = weak_i8ptr(g);
+  LLVMTypeRef slow_ty =
+      LLVMFunctionType(LLVMVoidTypeInContext(g->ctx), &i8ptr, 1, 0);
+  LLVMValueRef slow_fn =
+      LLVMAddFunction(g->mod, "__zan_weak_nil_all_slow", slow_ty);
+  LLVMSetLinkage(slow_fn, LLVMInternalLinkage);
+  weak_add_attr(g, slow_fn, "noinline");
+  weak_add_attr(g, slow_fn, "cold");
 
+  LLVMBasicBlockRef slow_entry =
+      LLVMAppendBasicBlockInContext(g->ctx, slow_fn, "entry");
+  LLVMBasicBlockRef slow_done =
+      LLVMAppendBasicBlockInContext(g->ctx, slow_fn, "weak.nil.done");
+  LLVMPositionBuilderAtEnd(b, slow_entry);
+  emit_weak_lock(g, slow_fn);
+  emit_weak_nil_scan(g, slow_fn, weak_calloc, LLVMGetParam(slow_fn, 0),
+                     slow_done);
+  LLVMPositionBuilderAtEnd(b, slow_done);
+  emit_weak_unlock(g);
+  LLVMBuildRetVoid(b);
+
+  LLVMBasicBlockRef fast_entry =
+      LLVMAppendBasicBlockInContext(g->ctx, g->rt_weak_nil_all, "entry");
+  LLVMPositionBuilderAtEnd(b, fast_entry);
+  LLVMValueRef obj = LLVMGetParam(g->rt_weak_nil_all, 0);
   LLVMBasicBlockRef ret_bb = LLVMAppendBasicBlockInContext(
       g->ctx, g->rt_weak_nil_all, "weak.nil.empty");
-  LLVMBasicBlockRef lock_bb = LLVMAppendBasicBlockInContext(
-      g->ctx, g->rt_weak_nil_all, "weak.nil.lock");
-  LLVMBasicBlockRef done_bb = LLVMAppendBasicBlockInContext(
-      g->ctx, g->rt_weak_nil_all, "weak.nil.done");
-  emit_weak_count_check(g, g->rt_weak_nil_all, ret_bb, lock_bb);
+  LLVMBasicBlockRef slow_bb = LLVMAppendBasicBlockInContext(
+      g->ctx, g->rt_weak_nil_all, "weak.nil.slow");
+  emit_weak_count_check(g, g->rt_weak_nil_all, ret_bb, slow_bb);
   LLVMPositionBuilderAtEnd(b, ret_bb);
   LLVMBuildRetVoid(b);
 
-  LLVMPositionBuilderAtEnd(b, lock_bb);
-  emit_weak_lock(g, g->rt_weak_nil_all);
-  emit_weak_nil_scan(g, g->rt_weak_nil_all, weak_calloc, obj, done_bb);
-
-  LLVMPositionBuilderAtEnd(b, done_bb);
-  emit_weak_unlock(g);
+  LLVMPositionBuilderAtEnd(b, slow_bb);
+  zan_call2(b, slow_ty, slow_fn, &obj, 1, "");
   LLVMBuildRetVoid(b);
 }
 
@@ -367,26 +391,27 @@ static void emit_weak_destroy_begin_body(zan_irgen_t *g,
                                          LLVMValueRef weak_calloc) {
   LLVMBuilderRef b = g->builder;
   LLVMTypeRef i1 = LLVMInt1TypeInContext(g->ctx);
-  LLVMValueRef obj = LLVMGetParam(g->rt_weak_destroy_begin, 0);
+  LLVMTypeRef i8ptr = weak_i8ptr(g);
+  LLVMTypeRef slow_ty = LLVMFunctionType(i1, &i8ptr, 1, 0);
+  LLVMValueRef slow_fn =
+      LLVMAddFunction(g->mod, "__zan_weak_destroy_begin_slow", slow_ty);
+  LLVMSetLinkage(slow_fn, LLVMInternalLinkage);
+  weak_add_attr(g, slow_fn, "noinline");
+  weak_add_attr(g, slow_fn, "cold");
 
-  LLVMBasicBlockRef true_bb = LLVMAppendBasicBlockInContext(
-      g->ctx, g->rt_weak_destroy_begin, "weak.begin.empty");
-  LLVMBasicBlockRef lock_bb = LLVMAppendBasicBlockInContext(
-      g->ctx, g->rt_weak_destroy_begin, "weak.begin.lock");
-  LLVMBasicBlockRef scan_bb = LLVMAppendBasicBlockInContext(
-      g->ctx, g->rt_weak_destroy_begin, "weak.begin.scan");
-  LLVMBasicBlockRef abort_bb = LLVMAppendBasicBlockInContext(
-      g->ctx, g->rt_weak_destroy_begin, "weak.begin.abort");
-  LLVMBasicBlockRef done_bb = LLVMAppendBasicBlockInContext(
-      g->ctx, g->rt_weak_destroy_begin, "weak.begin.done");
-  emit_weak_count_check(g, g->rt_weak_destroy_begin, true_bb, lock_bb);
-  LLVMPositionBuilderAtEnd(b, true_bb);
-  LLVMBuildRet(b, LLVMConstInt(i1, 1, 0));
-
-  LLVMPositionBuilderAtEnd(b, lock_bb);
-  emit_weak_lock(g, g->rt_weak_destroy_begin);
+  LLVMBasicBlockRef slow_entry =
+      LLVMAppendBasicBlockInContext(g->ctx, slow_fn, "entry");
+  LLVMBasicBlockRef scan_bb =
+      LLVMAppendBasicBlockInContext(g->ctx, slow_fn, "weak.begin.scan");
+  LLVMBasicBlockRef abort_bb =
+      LLVMAppendBasicBlockInContext(g->ctx, slow_fn, "weak.begin.abort");
+  LLVMBasicBlockRef done_bb =
+      LLVMAppendBasicBlockInContext(g->ctx, slow_fn, "weak.begin.done");
+  LLVMPositionBuilderAtEnd(b, slow_entry);
+  LLVMValueRef slow_obj = LLVMGetParam(slow_fn, 0);
+  emit_weak_lock(g, slow_fn);
   LLVMTypeRef rc_ty = LLVMInt32TypeInContext(g->ctx);
-  LLVMValueRef rcip = zan_rc_ptr(g, b, obj, "weak.begin.rcp");
+  LLVMValueRef rcip = zan_rc_ptr(g, b, slow_obj, "weak.begin.rcp");
   LLVMValueRef rc = LLVMBuildLoad2(b, rc_ty, rcip, "weak.begin.rc");
   LLVMSetAlignment(rc, 4);
   LLVMSetOrdering(rc, LLVMAtomicOrderingAcquire);
@@ -395,7 +420,7 @@ static void emit_weak_destroy_begin_body(zan_irgen_t *g,
   LLVMBuildCondBr(b, is_dead, scan_bb, abort_bb);
 
   LLVMPositionBuilderAtEnd(b, scan_bb);
-  emit_weak_nil_scan(g, g->rt_weak_destroy_begin, weak_calloc, obj, done_bb);
+  emit_weak_nil_scan(g, slow_fn, weak_calloc, slow_obj, done_bb);
 
   LLVMPositionBuilderAtEnd(b, done_bb);
   emit_weak_unlock(g);
@@ -404,6 +429,22 @@ static void emit_weak_destroy_begin_body(zan_irgen_t *g,
   LLVMPositionBuilderAtEnd(b, abort_bb);
   emit_weak_unlock(g);
   LLVMBuildRet(b, LLVMConstInt(i1, 0, 0));
+
+  LLVMBasicBlockRef fast_entry =
+      LLVMAppendBasicBlockInContext(g->ctx, g->rt_weak_destroy_begin, "entry");
+  LLVMPositionBuilderAtEnd(b, fast_entry);
+  LLVMValueRef obj = LLVMGetParam(g->rt_weak_destroy_begin, 0);
+  LLVMBasicBlockRef true_bb = LLVMAppendBasicBlockInContext(
+      g->ctx, g->rt_weak_destroy_begin, "weak.begin.empty");
+  LLVMBasicBlockRef slow_bb = LLVMAppendBasicBlockInContext(
+      g->ctx, g->rt_weak_destroy_begin, "weak.begin.slow");
+  emit_weak_count_check(g, g->rt_weak_destroy_begin, true_bb, slow_bb);
+  LLVMPositionBuilderAtEnd(b, true_bb);
+  LLVMBuildRet(b, LLVMConstInt(i1, 1, 0));
+
+  LLVMPositionBuilderAtEnd(b, slow_bb);
+  LLVMValueRef res = zan_call2(b, slow_ty, slow_fn, &obj, 1, "weak.begin.r");
+  LLVMBuildRet(b, res);
 }
 
 static void emit_weak_load_retain_body(zan_irgen_t *g) {
@@ -498,6 +539,7 @@ void emit_weak_runtime(zan_irgen_t *g) {
   LLVMTypeRef store_type =
       LLVMFunctionType(LLVMVoidTypeInContext(g->ctx), store_args, 2, 0);
   g->rt_weak_store = LLVMAddFunction(g->mod, "zan_rt_weak_store", store_type);
+  weak_add_attr(g, g->rt_weak_store, "noinline");
   LLVMTypeRef nil_args[] = {i8ptr};
   LLVMTypeRef nil_type =
       LLVMFunctionType(LLVMVoidTypeInContext(g->ctx), nil_args, 1, 0);
@@ -506,6 +548,7 @@ void emit_weak_runtime(zan_irgen_t *g) {
   LLVMTypeRef load_type = LLVMFunctionType(i8ptr, load_args, 1, 0);
   g->rt_weak_load_retain =
       LLVMAddFunction(g->mod, "zan_rt_weak_load_retain", load_type);
+  weak_add_attr(g, g->rt_weak_load_retain, "noinline");
   LLVMTypeRef begin_args[] = {i8ptr};
   LLVMTypeRef begin_type =
       LLVMFunctionType(LLVMInt1TypeInContext(g->ctx), begin_args, 1, 0);
@@ -517,9 +560,6 @@ void emit_weak_runtime(zan_irgen_t *g) {
   LLVMPositionBuilderAtEnd(g->builder, store_entry);
   emit_weak_store_body(g, weak_calloc);
 
-  LLVMBasicBlockRef nil_entry =
-      LLVMAppendBasicBlockInContext(g->ctx, g->rt_weak_nil_all, "entry");
-  LLVMPositionBuilderAtEnd(g->builder, nil_entry);
   emit_weak_nil_all_body(g, weak_calloc);
 
   LLVMBasicBlockRef load_entry =
@@ -527,9 +567,6 @@ void emit_weak_runtime(zan_irgen_t *g) {
   LLVMPositionBuilderAtEnd(g->builder, load_entry);
   emit_weak_load_retain_body(g);
 
-  LLVMBasicBlockRef begin_entry =
-      LLVMAppendBasicBlockInContext(g->ctx, g->rt_weak_destroy_begin, "entry");
-  LLVMPositionBuilderAtEnd(g->builder, begin_entry);
   emit_weak_destroy_begin_body(g, weak_calloc);
 
   emit_live_registry_fallback(g);

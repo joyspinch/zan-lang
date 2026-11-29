@@ -1,6 +1,7 @@
 
 #define ZAN_RT_FAULT_MESSAGE 0xE0A2C010u
-void emit_fatal_report(zan_irgen_t *g, LLVMValueRef text, int exit_code) {
+static void emit_fatal_report_inline(zan_irgen_t *g, LLVMValueRef text,
+                                     LLVMValueRef exit_code_val) {
   LLVMTypeRef i32t = LLVMInt32TypeInContext(g->ctx);
   LLVMTypeRef i64t = LLVMInt64TypeInContext(g->ctx);
   LLVMTypeRef i8p = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
@@ -26,7 +27,7 @@ void emit_fatal_report(zan_irgen_t *g, LLVMValueRef text, int exit_code) {
         g->builder, i64t, LLVMConstInt(i32t, 2, 0), "fatalargs");
     LLVMValueRef vals[2] = {
         LLVMBuildPtrToInt(g->builder, text, i64t, "fatalmsg"),
-        LLVMConstInt(i64t, (unsigned long long)exit_code, 0)};
+        LLVMBuildZExt(g->builder, exit_code_val, i64t, "fatalcode")};
     for (int i = 0; i < 2; i++) {
       LLVMValueRef idx = LLVMConstInt(i32t, (unsigned long long)i, 0);
       LLVMValueRef slot =
@@ -38,52 +39,52 @@ void emit_fatal_report(zan_irgen_t *g, LLVMValueRef text, int exit_code) {
                             slots};
     zan_call2(g->builder, re_ty, re, cargs, 4, "");
   }
+  zan_call2(g->builder, g->exit_type, g->fn_exit, &exit_code_val, 1, "");
+  LLVMBuildUnreachable(g->builder);
+}
+
+static LLVMValueRef get_fatal_report_fn(zan_irgen_t *g) {
+  LLVMValueRef fn = LLVMGetNamedFunction(g->mod, "__zan_fatal_report");
+  if (fn)
+    return fn;
+  LLVMTypeRef i32t = LLVMInt32TypeInContext(g->ctx);
+  LLVMTypeRef i8p = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
+  LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(g->ctx),
+                                     (LLVMTypeRef[]){i8p, i32t}, 2, 0);
+  fn = LLVMAddFunction(g->mod, "__zan_fatal_report", fty);
+  LLVMSetLinkage(fn, LLVMInternalLinkage);
+  const char *attrs[] = {"noinline", "cold", "noreturn"};
+  for (size_t i = 0; i < sizeof(attrs) / sizeof(attrs[0]); i++) {
+    unsigned k = LLVMGetEnumAttributeKindForName(attrs[i], strlen(attrs[i]));
+    if (k)
+      LLVMAddAttributeAtIndex(fn, (LLVMAttributeIndex)LLVMAttributeFunctionIndex,
+                              LLVMCreateEnumAttribute(g->ctx, k, 0));
+  }
+
+  zan_builder_point_t saved = zan_builder_save(g);
+  if (g->emit_debug)
+    LLVMSetCurrentDebugLocation2(g->builder, NULL);
+  g->current_fn = fn;
+  LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(g->ctx, fn, "entry");
+  LLVMPositionBuilderAtEnd(g->builder, entry);
+  emit_fatal_report_inline(g, LLVMGetParam(fn, 0), LLVMGetParam(fn, 1));
+  zan_builder_restore(g, saved);
+  return fn;
+}
+
+void emit_fatal_report(zan_irgen_t *g, LLVMValueRef text, int exit_code) {
+  LLVMTypeRef i32t = LLVMInt32TypeInContext(g->ctx);
+  LLVMTypeRef i8p = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
+  LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(g->ctx),
+                                     (LLVMTypeRef[]){i8p, i32t}, 2, 0);
   LLVMValueRef code = LLVMConstInt(i32t, (unsigned long long)exit_code, 0);
-  zan_call2(g->builder, g->exit_type, g->fn_exit, &code, 1, "");
+  zan_call2(g->builder, fty, get_fatal_report_fn(g),
+            (LLVMValueRef[]){text, code}, 2, "");
   LLVMBuildUnreachable(g->builder);
 }
 
 static void emit_guard_hard(zan_irgen_t *g, LLVMValueRef text, int exit_code) {
-  LLVMTypeRef i32t = LLVMInt32TypeInContext(g->ctx);
-  LLVMTypeRef i64t = LLVMInt64TypeInContext(g->ctx);
-  LLVMTypeRef i8p = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
-  LLVMValueRef fmt = zan_irgen_intern_string(g, "%s");
-  LLVMValueRef pargs[] = {fmt, text};
-  zan_call2(g->builder, g->printf_type, g->fn_printf, pargs, 2, "");
-
-  if (g->target_is_windows) {
-    LLVMTypeRef fl_ty = LLVMFunctionType(i32t, &i8p, 1, 0);
-    LLVMValueRef fl = LLVMGetNamedFunction(g->mod, "fflush");
-    if (!fl)
-      fl = LLVMAddFunction(g->mod, "fflush", fl_ty);
-    LLVMValueRef nullp = LLVMConstPointerNull(i8p);
-    zan_call2(g->builder, fl_ty, fl, &nullp, 1, "");
-
-    LLVMTypeRef re_args[] = {i32t, i32t, i32t, LLVMPointerType(i64t, 0)};
-    LLVMTypeRef re_ty =
-        LLVMFunctionType(LLVMVoidTypeInContext(g->ctx), re_args, 4, 0);
-    LLVMValueRef re = LLVMGetNamedFunction(g->mod, "RaiseException");
-    if (!re)
-      re = LLVMAddFunction(g->mod, "RaiseException", re_ty);
-    LLVMValueRef slots = LLVMBuildArrayAlloca(
-        g->builder, i64t, LLVMConstInt(i32t, 2, 0), "fatalargs");
-    LLVMValueRef vals[2] = {
-        LLVMBuildPtrToInt(g->builder, text, i64t, "fatalmsg"),
-        LLVMConstInt(i64t, (unsigned long long)exit_code, 0)};
-    for (int i = 0; i < 2; i++) {
-      LLVMValueRef idx = LLVMConstInt(i32t, (unsigned long long)i, 0);
-      LLVMValueRef slot =
-          LLVMBuildGEP2(g->builder, i64t, slots, &idx, 1, "fatalslot");
-      LLVMBuildStore(g->builder, vals[i], slot);
-    }
-    LLVMValueRef cargs[] = {LLVMConstInt(i32t, ZAN_RT_FAULT_MESSAGE, 0),
-                            LLVMConstInt(i32t, 0, 0), LLVMConstInt(i32t, 2, 0),
-                            slots};
-    zan_call2(g->builder, re_ty, re, cargs, 4, "");
-  }
-  LLVMValueRef code = LLVMConstInt(i32t, (unsigned long long)exit_code, 0);
-  zan_call2(g->builder, g->exit_type, g->fn_exit, &code, 1, "");
-  LLVMBuildUnreachable(g->builder);
+  emit_fatal_report(g, text, exit_code);
 }
 void emit_guard_report3(zan_irgen_t *g, LLVMValueRef file_gv, unsigned line,
                         unsigned col, LLVMValueRef msg_gv);
@@ -258,8 +259,8 @@ static zan_symbol_t *infer_guard_exception_sym(zan_irgen_t *g,
   return sym;
 }
 
-static LLVMValueRef get_throw_guard_fn(zan_irgen_t *g) {
-  LLVMValueRef fn = LLVMGetNamedFunction(g->mod, "__zan_throw_guard");
+static LLVMValueRef get_guard_prep_exc_fn(zan_irgen_t *g) {
+  LLVMValueRef fn = LLVMGetNamedFunction(g->mod, "__zan_guard_prep_exc");
   if (fn)
     return fn;
   LLVMTypeRef i64 = LLVMInt64TypeInContext(g->ctx);
@@ -267,14 +268,14 @@ static LLVMValueRef get_throw_guard_fn(zan_irgen_t *g) {
   LLVMTypeRef i8ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
   LLVMTypeRef fnty = LLVMFunctionType(
       LLVMVoidTypeInContext(g->ctx), (LLVMTypeRef[]){i8ptr, i8ptr, i8ptr}, 3, 0);
-  fn = LLVMAddFunction(g->mod, "__zan_throw_guard", fnty);
+  fn = LLVMAddFunction(g->mod, "__zan_guard_prep_exc", fnty);
   LLVMSetLinkage(fn, LLVMInternalLinkage);
   guard_add_attr(g, fn, "noinline");
   guard_add_attr(g, fn, "cold");
-  guard_add_attr(g, fn, "noreturn");
 
-  LLVMBasicBlockRef saved_bb = LLVMGetInsertBlock(g->builder);
-  LLVMValueRef saved_fn = g->current_fn;
+  zan_builder_point_t saved = zan_builder_save(g);
+  if (g->emit_debug)
+    LLVMSetCurrentDebugLocation2(g->builder, NULL);
   LLVMValueRef saved_owner = g->eh_state_owner;
   LLVMValueRef saved_cached = g->eh_state_cached;
   LLVMValueRef saved_fields[sizeof(g->eh_state_fields) /
@@ -293,7 +294,6 @@ static LLVMValueRef get_throw_guard_fn(zan_irgen_t *g) {
   LLVMValueRef msg_str = LLVMGetParam(fn, 1);
   LLVMValueRef tid_ptr = LLVMGetParam(fn, 2);
 
-  /* Allocate 24-byte Exception object (vtable, Message, InnerException) */
   LLVMTypeRef alloc_ty =
       LLVMFunctionType(i8ptr, (LLVMTypeRef[]){i64, i64, i8ptr}, 3, 0);
   LLVMValueRef site_val = LLVMConstInt(i64, 0, 0);
@@ -329,15 +329,99 @@ static LLVMValueRef get_throw_guard_fn(zan_irgen_t *g) {
   zan_store_fit(g, LLVMConstInt(i32t, 1, 0), owned_g);
   zan_store_fit(g, tid_ptr, tid_g);
   (void)top_g;
+  LLVMBuildRetVoid(g->builder);
 
-  emit_raise_exception(g);
-
-  g->current_fn = saved_fn;
   g->eh_state_owner = saved_owner;
   g->eh_state_cached = saved_cached;
   memcpy(g->eh_state_fields, saved_fields, sizeof(saved_fields));
-  if (saved_bb)
-    LLVMPositionBuilderAtEnd(g->builder, saved_bb);
+  zan_builder_restore(g, saved);
+  return fn;
+}
+
+static LLVMValueRef get_throw_guard_fn(zan_irgen_t *g) {
+  LLVMValueRef fn = LLVMGetNamedFunction(g->mod, "__zan_throw_guard");
+  if (fn)
+    return fn;
+  LLVMTypeRef i64 = LLVMInt64TypeInContext(g->ctx);
+  LLVMTypeRef i32t = LLVMInt32TypeInContext(g->ctx);
+  LLVMTypeRef i8ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
+  LLVMTypeRef fnty = LLVMFunctionType(
+      LLVMVoidTypeInContext(g->ctx), (LLVMTypeRef[]){i8ptr, i8ptr, i8ptr}, 3, 0);
+  fn = LLVMAddFunction(g->mod, "__zan_throw_guard", fnty);
+  LLVMSetLinkage(fn, LLVMInternalLinkage);
+  guard_add_attr(g, fn, "noinline");
+  guard_add_attr(g, fn, "cold");
+  guard_add_attr(g, fn, "noreturn");
+
+  zan_builder_point_t saved = zan_builder_save(g);
+  if (g->emit_debug)
+    LLVMSetCurrentDebugLocation2(g->builder, NULL);
+  LLVMValueRef saved_owner = g->eh_state_owner;
+  LLVMValueRef saved_cached = g->eh_state_cached;
+  LLVMValueRef saved_fields[sizeof(g->eh_state_fields) /
+                            sizeof(g->eh_state_fields[0])];
+  memcpy(saved_fields, g->eh_state_fields, sizeof(saved_fields));
+
+  g->current_fn = fn;
+  g->eh_state_owner = NULL;
+  g->eh_state_cached = NULL;
+  memset(g->eh_state_fields, 0, sizeof(g->eh_state_fields));
+
+  LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(g->ctx, fn, "entry");
+  LLVMPositionBuilderAtEnd(g->builder, entry);
+
+  LLVMValueRef vtg_ptr = LLVMGetParam(fn, 0);
+  LLVMValueRef msg_str = LLVMGetParam(fn, 1);
+  LLVMValueRef tid_ptr = LLVMGetParam(fn, 2);
+
+  if (g->publish_mode) {
+    zan_call2(g->builder, fnty, get_guard_prep_exc_fn(g),
+              (LLVMValueRef[]){vtg_ptr, msg_str, tid_ptr}, 3, "");
+  } else {
+    /* Allocate 24-byte Exception object (vtable, Message, InnerException) */
+    LLVMTypeRef alloc_ty =
+        LLVMFunctionType(i8ptr, (LLVMTypeRef[]){i64, i64, i8ptr}, 3, 0);
+    LLVMValueRef site_val = LLVMConstInt(i64, 0, 0);
+    LLVMValueRef site_name = zan_irgen_intern_string(g, "runtime_exception");
+    LLVMValueRef raw = zan_call2(
+        g->builder, alloc_ty, g->rt_alloc,
+        (LLVMValueRef[]){LLVMConstInt(i64, 24, 0), site_val, site_name}, 3,
+        "rt.exc");
+    LLVMValueRef obj_arr = LLVMBuildBitCast(
+        g->builder, raw, LLVMPointerType(i8ptr, 0), "rt.fields");
+
+    LLVMValueRef f0 =
+        LLVMBuildGEP2(g->builder, i8ptr, obj_arr,
+                      (LLVMValueRef[]){LLVMConstInt(i64, 0, 0)}, 1, "f0");
+    LLVMBuildStore(g->builder, vtg_ptr, f0);
+
+    LLVMValueRef f1 =
+        LLVMBuildGEP2(g->builder, i8ptr, obj_arr,
+                      (LLVMValueRef[]){LLVMConstInt(i64, 1, 0)}, 1, "f1");
+    LLVMBuildStore(g->builder, msg_str, f1);
+
+    LLVMValueRef f2 =
+        LLVMBuildGEP2(g->builder, i8ptr, obj_arr,
+                      (LLVMValueRef[]){LLVMConstInt(i64, 2, 0)}, 1, "f2");
+    LLVMBuildStore(g->builder, LLVMConstNull(i8ptr), f2);
+
+    LLVMValueRef top_g, bufs_g, exc_g;
+    get_eh_globals(g, &top_g, &bufs_g, &exc_g);
+    LLVMValueRef owned_g = get_eh_exc_owned_global(g);
+    LLVMValueRef tid_g = get_eh_exc_tid_global(g);
+
+    zan_store_fit(g, raw, exc_g);
+    zan_store_fit(g, LLVMConstInt(i32t, 1, 0), owned_g);
+    zan_store_fit(g, tid_ptr, tid_g);
+    (void)top_g;
+  }
+
+  emit_raise_exception(g);
+
+  g->eh_state_owner = saved_owner;
+  g->eh_state_cached = saved_cached;
+  memcpy(g->eh_state_fields, saved_fields, sizeof(saved_fields));
+  zan_builder_restore(g, saved);
   return fn;
 }
 
@@ -371,42 +455,51 @@ static void emit_throw_guard_exception(zan_irgen_t *g, zan_symbol_t *sym,
     return;
   }
 
-  LLVMTypeRef i64 = LLVMInt64TypeInContext(g->ctx);
-  LLVMTypeRef i32t = LLVMInt32TypeInContext(g->ctx);
-  LLVMTypeRef alloc_ty =
-      LLVMFunctionType(i8ptr, (LLVMTypeRef[]){i64, i64, i8ptr}, 3, 0);
-  LLVMValueRef site_val = LLVMConstInt(i64, 0, 0);
-  LLVMValueRef site_name = zan_irgen_intern_string(g, "runtime_exception");
-  LLVMValueRef raw =
-      zan_call2(g->builder, alloc_ty, g->rt_alloc,
-                (LLVMValueRef[]){LLVMConstInt(i64, 24, 0), site_val, site_name},
-                3, "rt.exc");
-  LLVMValueRef obj_arr =
-      LLVMBuildBitCast(g->builder, raw, LLVMPointerType(i8ptr, 0), "rt.fields");
+  if (g->publish_mode) {
+    LLVMTypeRef prep_ty = LLVMFunctionType(
+        LLVMVoidTypeInContext(g->ctx),
+        (LLVMTypeRef[]){i8ptr, i8ptr, i8ptr}, 3, 0);
+    zan_call2(g->builder, prep_ty, get_guard_prep_exc_fn(g),
+              (LLVMValueRef[]){vtg_ptr, msg_str, tid_ptr}, 3, "");
+  } else {
+    LLVMTypeRef i64 = LLVMInt64TypeInContext(g->ctx);
+    LLVMTypeRef i32t = LLVMInt32TypeInContext(g->ctx);
+    LLVMTypeRef alloc_ty =
+        LLVMFunctionType(i8ptr, (LLVMTypeRef[]){i64, i64, i8ptr}, 3, 0);
+    LLVMValueRef site_val = LLVMConstInt(i64, 0, 0);
+    LLVMValueRef site_name = zan_irgen_intern_string(g, "runtime_exception");
+    LLVMValueRef raw = zan_call2(
+        g->builder, alloc_ty, g->rt_alloc,
+        (LLVMValueRef[]){LLVMConstInt(i64, 24, 0), site_val, site_name}, 3,
+        "rt.exc");
+    LLVMValueRef obj_arr = LLVMBuildBitCast(
+        g->builder, raw, LLVMPointerType(i8ptr, 0), "rt.fields");
 
-  LLVMValueRef f0 =
-      LLVMBuildGEP2(g->builder, i8ptr, obj_arr,
-                    (LLVMValueRef[]){LLVMConstInt(i64, 0, 0)}, 1, "f0");
-  LLVMBuildStore(g->builder, vtg_ptr, f0);
+    LLVMValueRef f0 =
+        LLVMBuildGEP2(g->builder, i8ptr, obj_arr,
+                      (LLVMValueRef[]){LLVMConstInt(i64, 0, 0)}, 1, "f0");
+    LLVMBuildStore(g->builder, vtg_ptr, f0);
 
-  LLVMValueRef f1 =
-      LLVMBuildGEP2(g->builder, i8ptr, obj_arr,
-                    (LLVMValueRef[]){LLVMConstInt(i64, 1, 0)}, 1, "f1");
-  LLVMBuildStore(g->builder, msg_str, f1);
+    LLVMValueRef f1 =
+        LLVMBuildGEP2(g->builder, i8ptr, obj_arr,
+                      (LLVMValueRef[]){LLVMConstInt(i64, 1, 0)}, 1, "f1");
+    LLVMBuildStore(g->builder, msg_str, f1);
 
-  LLVMValueRef f2 =
-      LLVMBuildGEP2(g->builder, i8ptr, obj_arr,
-                    (LLVMValueRef[]){LLVMConstInt(i64, 2, 0)}, 1, "f2");
-  LLVMBuildStore(g->builder, LLVMConstNull(i8ptr), f2);
+    LLVMValueRef f2 =
+        LLVMBuildGEP2(g->builder, i8ptr, obj_arr,
+                      (LLVMValueRef[]){LLVMConstInt(i64, 2, 0)}, 1, "f2");
+    LLVMBuildStore(g->builder, LLVMConstNull(i8ptr), f2);
 
-  LLVMValueRef top_g, bufs_g, exc_g;
-  get_eh_globals(g, &top_g, &bufs_g, &exc_g);
-  LLVMValueRef owned_g = get_eh_exc_owned_global(g);
-  LLVMValueRef tid_g = get_eh_exc_tid_global(g);
+    LLVMValueRef top_g, bufs_g, exc_g;
+    get_eh_globals(g, &top_g, &bufs_g, &exc_g);
+    LLVMValueRef owned_g = get_eh_exc_owned_global(g);
+    LLVMValueRef tid_g = get_eh_exc_tid_global(g);
 
-  zan_store_fit(g, raw, exc_g);
-  zan_store_fit(g, LLVMConstInt(i32t, 1, 0), owned_g);
-  zan_store_fit(g, tid_ptr, tid_g);
+    zan_store_fit(g, raw, exc_g);
+    zan_store_fit(g, LLVMConstInt(i32t, 1, 0), owned_g);
+    zan_store_fit(g, tid_ptr, tid_g);
+    (void)top_g;
+  }
 
   if (g->finally_count > 0 && g->current_locals) {
     emit_finallys_left_by_throw(g, (local_scope_t *)g->current_locals);
@@ -414,7 +507,6 @@ static void emit_throw_guard_exception(zan_irgen_t *g, zan_symbol_t *sym,
       return;
   }
 
-  (void)top_g;
   emit_raise_exception(g);
 }
 void emit_runtime_check(zan_irgen_t *g, LLVMValueRef is_error, zan_loc_t loc,
@@ -1289,11 +1381,10 @@ void emit_string_len_invalidate(zan_irgen_t *g, LLVMValueRef payload) {
 
   LLVMPositionBuilderAtEnd(g->builder, done_bb);
 }
-void emit_string_len_set(zan_irgen_t *g, LLVMValueRef payload,
-                                LLVMValueRef len) {
+static void emit_string_len_set_inline(zan_irgen_t *g, LLVMValueRef payload,
+                                       LLVMValueRef len) {
     LLVMTypeRef i8 = LLVMInt8TypeInContext(g->ctx);
     LLVMTypeRef i64 = LLVMInt64TypeInContext(g->ctx);
-    LLVMTypeRef i64p = LLVMPointerType(i64, 0);
     LLVMValueRef fits = zan_and(g->builder,
         zan_icmp(g->builder, LLVMIntULE, len,
                  LLVMConstInt(i64, ZAN_STR_LEN_MASK, 0), "strset.fits32"),
@@ -1310,7 +1401,47 @@ void emit_string_len_set(zan_irgen_t *g, LLVMValueRef payload,
         g->builder, i8, payload, &(LLVMValueRef){LLVMConstInt(i64, (uint64_t)ZAN_OBJ_TW_OFF, 1)}, 1,
         "strset.tagp");
     LLVMBuildStore(g->builder, LLVMConstInt(i32, ZAN_STRING_TAG, 0), tag_ptr);
-    (void)i64p;
+}
+
+static LLVMValueRef get_str_set_hdr_fn(zan_irgen_t *g) {
+    LLVMValueRef fn = LLVMGetNamedFunction(g->mod, "__zan_str_set_hdr");
+    if (fn) return fn;
+    LLVMTypeRef i8ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
+    LLVMTypeRef i64 = LLVMInt64TypeInContext(g->ctx);
+    LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(g->ctx),
+                                       (LLVMTypeRef[]){i8ptr, i64}, 2, 0);
+    fn = LLVMAddFunction(g->mod, "__zan_str_set_hdr", fty);
+    LLVMSetLinkage(fn, LLVMInternalLinkage);
+    LLVMSetFunctionCallConv(fn, LLVMFastCallConv);
+    guard_add_attr(g, fn, "noinline");
+    guard_add_attr(g, fn, "nounwind");
+    guard_add_attr(g, fn, "willreturn");
+
+    zan_builder_point_t saved = zan_builder_save(g);
+    if (g->emit_debug)
+        LLVMSetCurrentDebugLocation2(g->builder, NULL);
+    g->current_fn = fn;
+    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(g->ctx, fn, "entry");
+    LLVMPositionBuilderAtEnd(g->builder, entry);
+    emit_string_len_set_inline(g, LLVMGetParam(fn, 0), LLVMGetParam(fn, 1));
+    LLVMBuildRetVoid(g->builder);
+    zan_builder_restore(g, saved);
+    return fn;
+}
+
+void emit_string_len_set(zan_irgen_t *g, LLVMValueRef payload,
+                                LLVMValueRef len) {
+    if (g->publish_mode && !LLVMIsConstant(len)) {
+        LLVMTypeRef i8ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
+        LLVMTypeRef i64 = LLVMInt64TypeInContext(g->ctx);
+        LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(g->ctx),
+                                           (LLVMTypeRef[]){i8ptr, i64}, 2, 0);
+        LLVMValueRef call = zan_call2(g->builder, fty, get_str_set_hdr_fn(g),
+                                      (LLVMValueRef[]){payload, len}, 2, "");
+        LLVMSetInstructionCallConv(call, LLVMFastCallConv);
+        return;
+    }
+    emit_string_len_set_inline(g, payload, len);
 }
 bool sym_declares_extern(zan_symbol_t *sym) {
   if (!sym || !sym->decl || sym->decl->kind != AST_METHOD_DECL)

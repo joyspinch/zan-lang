@@ -1533,12 +1533,60 @@ bool eh_lpad_reraises_native(zan_irgen_t *g, LLVMValueRef fn, bool has_catch) {
   return true;
 }
 
+static LLVMValueRef get_eh_native_delete_fn(zan_irgen_t *g) {
+  LLVMValueRef fn = LLVMGetNamedFunction(g->mod, "__zan_eh_delete_native");
+  if (fn)
+    return fn;
+  LLVMTypeRef i8ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
+  LLVMTypeRef fty =
+      LLVMFunctionType(LLVMVoidTypeInContext(g->ctx), &i8ptr, 1, 0);
+  fn = LLVMAddFunction(g->mod, "__zan_eh_delete_native", fty);
+  LLVMSetLinkage(fn, LLVMInternalLinkage);
+  unsigned noinline_k = LLVMGetEnumAttributeKindForName("noinline", 8);
+  if (noinline_k)
+    LLVMAddAttributeAtIndex(fn, (LLVMAttributeIndex)LLVMAttributeFunctionIndex,
+                            LLVMCreateEnumAttribute(g->ctx, noinline_k, 0));
+  unsigned cold_k = LLVMGetEnumAttributeKindForName("cold", 4);
+  if (cold_k)
+    LLVMAddAttributeAtIndex(fn, (LLVMAttributeIndex)LLVMAttributeFunctionIndex,
+                            LLVMCreateEnumAttribute(g->ctx, cold_k, 0));
+  unsigned nounwind_k = LLVMGetEnumAttributeKindForName("nounwind", 8);
+  if (nounwind_k)
+    LLVMAddAttributeAtIndex(fn, (LLVMAttributeIndex)LLVMAttributeFunctionIndex,
+                            LLVMCreateEnumAttribute(g->ctx, nounwind_k, 0));
+
+  zan_builder_point_t saved = zan_builder_save(g);
+  if (g->emit_debug)
+    LLVMSetCurrentDebugLocation2(g->builder, NULL);
+  g->current_fn = fn;
+  LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(g->ctx, fn, "entry");
+  LLVMPositionBuilderAtEnd(g->builder, entry);
+  LLVMValueRef native_exc = LLVMGetParam(fn, 0);
+  LLVMTypeRef begin_ty = LLVMFunctionType(i8ptr, &i8ptr, 1, 0);
+  zan_call2(g->builder, begin_ty, get_libc_fn(g, "__cxa_begin_catch", begin_ty),
+            &native_exc, 1, "");
+  LLVMTypeRef end_ty =
+      LLVMFunctionType(LLVMVoidTypeInContext(g->ctx), NULL, 0, 0);
+  zan_call2(g->builder, end_ty, get_libc_fn(g, "__cxa_end_catch", end_ty), NULL,
+            0, "");
+  LLVMBuildRetVoid(g->builder);
+  zan_builder_restore(g, saved);
+  return fn;
+}
+
 void emit_eh_native_delete(zan_irgen_t *g, LLVMValueRef lp_val) {
   if (g->target_is_wasm)
     return;
   LLVMTypeRef i8ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
   LLVMValueRef native_exc =
       LLVMBuildExtractValue(g->builder, lp_val, 0, "lp.native");
+  if (g->publish_mode) {
+    LLVMTypeRef del_ty =
+        LLVMFunctionType(LLVMVoidTypeInContext(g->ctx), &i8ptr, 1, 0);
+    zan_call2(g->builder, del_ty, get_eh_native_delete_fn(g), &native_exc, 1,
+              "");
+    return;
+  }
   LLVMTypeRef begin_ty = LLVMFunctionType(i8ptr, &i8ptr, 1, 0);
   zan_call2(g->builder, begin_ty, get_libc_fn(g, "__cxa_begin_catch", begin_ty),
             &native_exc, 1, "");

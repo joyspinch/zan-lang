@@ -146,6 +146,9 @@ static unsigned interp_spec_stack_cap(const zan_istr_t *spec, bool is_float_arg)
     return 0u;
 }
 
+LLVMValueRef emit_str_concat_parts_publish(zan_irgen_t *g, LLVMValueRef *vals,
+                                           LLVMValueRef *lens, int n);
+
 LLVMValueRef emit_expr_string_interp(zan_irgen_t *g, zan_ast_node_t *expr,
         local_scope_t *locals) {
         /* 字符串插值：将各子表达式格式化为字符串后统一拼接 */
@@ -154,6 +157,8 @@ LLVMValueRef emit_expr_string_interp(zan_irgen_t *g, zan_ast_node_t *expr,
 
         int n = expr->string_interp.parts.count;
         if (n == 0) return emit_string_literal_rc(g, (zan_istr_t){ "", 0 });
+        bool use_outlined =
+            g->publish_mode && n >= 2 && (n <= 4 || !g->current_async_frame);
 
         LLVMValueRef *strs = (LLVMValueRef *)calloc((size_t)n, sizeof(LLVMValueRef));
         LLVMValueRef *lens = (LLVMValueRef *)calloc((size_t)n, sizeof(LLVMValueRef));
@@ -199,9 +204,14 @@ LLVMValueRef emit_expr_string_interp(zan_irgen_t *g, zan_ast_node_t *expr,
                         "blen");
                     owns[i] = 0;
                 } else if (vtk == LLVMPointerTypeKind) {
-                    strs[i] = emit_str_nonnull(g, val);
-                    lens[i] = emit_string_length(g, strs[i], expr->loc);
                     owns[i] = expr_yields_owned_rc_value(g, part, locals) ? 1 : 0;
+                    if (use_outlined) {
+                        strs[i] = owns[i] ? emit_str_nonnull(g, val) : val;
+                        lens[i] = LLVMConstInt(i64, (uint64_t)-1, 1);
+                    } else {
+                        strs[i] = emit_str_nonnull(g, val);
+                        lens[i] = emit_string_length(g, strs[i], expr->loc);
+                    }
                 } else if (vtk == LLVMDoubleTypeKind || vtk == LLVMFloatTypeKind) {
                     /* 两段式 snprintf：首轮预计算格式化长度，次轮写入缓冲区 */
                     char fbuf[32];
@@ -327,38 +337,48 @@ LLVMValueRef emit_expr_string_interp(zan_irgen_t *g, zan_ast_node_t *expr,
             }
         }
 
-        LLVMValueRef total_len = LLVMConstInt(i64, 0, 0);
-        for (int i = 0; i < n; i++) {
-            total_len = zan_add(g->builder, total_len, lens[i], "tlen");
-        }
-        LLVMValueRef alloc_size = zan_add(g->builder, total_len, LLVMConstInt(i64, 1, 0), "asz");
-
-        LLVMValueRef result = emit_string_alloc_rc(g, alloc_size);
-
-        /* 按托管长度 memcpy 各片段拼接字符串，避免 NUL 字符截断 */
-        LLVMTypeRef i8 = LLVMInt8TypeInContext(g->ctx);
-        LLVMTypeRef memcpy_type = LLVMFunctionType(i8ptr,
-            (LLVMTypeRef[]){ i8ptr, i8ptr, i64 }, 3, 0);
-        LLVMValueRef memcpy_fn = LLVMGetNamedFunction(g->mod, "memcpy");
-        if (!memcpy_fn) memcpy_fn = LLVMAddFunction(g->mod, "memcpy", memcpy_type);
-        LLVMValueRef off = LLVMConstInt(i64, 0, 0);
-        for (int i = 0; i < n; i++) {
-            LLVMValueRef dst = LLVMBuildGEP2(g->builder, i8, result, &off, 1,
-                                             "ip.dst");
-            zan_call2(g->builder, memcpy_type, memcpy_fn,
-                (LLVMValueRef[]){ dst, strs[i], lens[i] }, 3, "");
-            off = zan_add(g->builder, off, lens[i], "ip.off");
-        }
-        LLVMValueRef endp = LLVMBuildGEP2(g->builder, i8, result, &off, 1,
-                                          "ip.end");
-        LLVMBuildStore(g->builder, LLVMConstInt(i8, 0, 0), endp);
-
-        if (owns) {
-            for (int i = 0; i < n; i++) {
-                if (owns[i]) emit_string_release(g, strs[i]);
+        LLVMValueRef result;
+        if (use_outlined) {
+            result = emit_str_concat_parts_publish(g, strs, lens, n);
+            if (owns) {
+                for (int i = 0; i < n; i++) {
+                    if (owns[i]) emit_string_release(g, strs[i]);
+                }
             }
+        } else {
+            LLVMValueRef total_len = LLVMConstInt(i64, 0, 0);
+            for (int i = 0; i < n; i++) {
+                total_len = zan_add(g->builder, total_len, lens[i], "tlen");
+            }
+            LLVMValueRef alloc_size = zan_add(g->builder, total_len, LLVMConstInt(i64, 1, 0), "asz");
+
+            result = emit_string_alloc_rc(g, alloc_size);
+
+            /* 按托管长度 memcpy 各片段拼接字符串，避免 NUL 字符截断 */
+            LLVMTypeRef i8 = LLVMInt8TypeInContext(g->ctx);
+            LLVMTypeRef memcpy_type = LLVMFunctionType(i8ptr,
+                (LLVMTypeRef[]){ i8ptr, i8ptr, i64 }, 3, 0);
+            LLVMValueRef memcpy_fn = LLVMGetNamedFunction(g->mod, "memcpy");
+            if (!memcpy_fn) memcpy_fn = LLVMAddFunction(g->mod, "memcpy", memcpy_type);
+            LLVMValueRef off = LLVMConstInt(i64, 0, 0);
+            for (int i = 0; i < n; i++) {
+                LLVMValueRef dst = LLVMBuildGEP2(g->builder, i8, result, &off, 1,
+                                                 "ip.dst");
+                zan_call2(g->builder, memcpy_type, memcpy_fn,
+                    (LLVMValueRef[]){ dst, strs[i], lens[i] }, 3, "");
+                off = zan_add(g->builder, off, lens[i], "ip.off");
+            }
+            LLVMValueRef endp = LLVMBuildGEP2(g->builder, i8, result, &off, 1,
+                                              "ip.end");
+            LLVMBuildStore(g->builder, LLVMConstInt(i8, 0, 0), endp);
+
+            if (owns) {
+                for (int i = 0; i < n; i++) {
+                    if (owns[i]) emit_string_release(g, strs[i]);
+                }
+            }
+            emit_string_len_set(g, result, total_len);
         }
-        emit_string_len_set(g, result, total_len);
         free(strs);
         free(lens);
         free(owns);

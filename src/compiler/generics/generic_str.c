@@ -1317,9 +1317,275 @@ LLVMValueRef emit_cstr_len_of(zan_irgen_t *g, LLVMValueRef s,
         return LLVMConstInt(i64, (uint64_t)ast->str_val.len, 0);
     return emit_string_length(g, s, ast ? ast->loc : (zan_loc_t){0});
 }
+static void str_add_fn_attr(zan_irgen_t *g, LLVMValueRef fn, const char *name) {
+    unsigned k = LLVMGetEnumAttributeKindForName(name, strlen(name));
+    if (k)
+        LLVMAddAttributeAtIndex(fn, (LLVMAttributeIndex)LLVMAttributeFunctionIndex,
+                                LLVMCreateEnumAttribute(g->ctx, k, 0));
+}
+
+static LLVMValueRef get_str_concat_k_fn(zan_irgen_t *g, int k) {
+    char name[32];
+    snprintf(name, sizeof(name), "__zan_str_concat%d", k);
+    LLVMValueRef fn = LLVMGetNamedFunction(g->mod, name);
+    if (fn) return fn;
+
+    LLVMTypeRef i8t = LLVMInt8TypeInContext(g->ctx);
+    LLVMTypeRef i8ptr = LLVMPointerType(i8t, 0);
+    LLVMTypeRef i64t = LLVMInt64TypeInContext(g->ctx);
+    LLVMTypeRef params[8];
+    for (int i = 0; i < k; i++) {
+        params[2 * i] = i8ptr;
+        params[2 * i + 1] = i64t;
+    }
+    LLVMTypeRef fty = LLVMFunctionType(i8ptr, params, (unsigned)(2 * k), 0);
+    fn = LLVMAddFunction(g->mod, name, fty);
+    LLVMSetLinkage(fn, LLVMInternalLinkage);
+    LLVMSetFunctionCallConv(fn, LLVMFastCallConv);
+    str_add_fn_attr(g, fn, "noinline");
+
+    zan_builder_point_t saved = zan_builder_save(g);
+    if (g->emit_debug)
+        LLVMSetCurrentDebugLocation2(g->builder, NULL);
+    int saved_split = g->rt_guard_split;
+    g->current_fn = fn;
+    g->rt_guard_split = 0;
+
+    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(g->ctx, fn, "entry");
+    LLVMPositionBuilderAtEnd(g->builder, entry);
+
+    LLVMValueRef ps[4], ls[4];
+    LLVMValueRef total = LLVMConstInt(i64t, 1, 0);
+    for (int i = 0; i < k; i++) {
+        LLVMValueRef p_raw = LLVMGetParam(fn, (unsigned)(2 * i));
+        LLVMValueRef l_raw = LLVMGetParam(fn, (unsigned)(2 * i + 1));
+        LLVMBasicBlockRef cur_bb = LLVMGetInsertBlock(g->builder);
+        LLVMBasicBlockRef dyn_bb =
+            LLVMAppendBasicBlockInContext(g->ctx, fn, "dyn");
+        LLVMBasicBlockRef merge_bb =
+            LLVMAppendBasicBlockInContext(g->ctx, fn, "merge");
+        LLVMValueRef is_dyn = zan_icmp(g->builder, LLVMIntSLT, l_raw,
+                                       LLVMConstInt(i64t, 0, 0), "isdyn");
+        LLVMBuildCondBr(g->builder, is_dyn, dyn_bb, merge_bb);
+
+        LLVMPositionBuilderAtEnd(g->builder, dyn_bb);
+        LLVMValueRef p_nn = emit_str_nonnull(g, p_raw);
+        LLVMValueRef l_dyn = emit_string_length(g, p_nn, (zan_loc_t){0});
+        LLVMBasicBlockRef dyn_end_bb = LLVMGetInsertBlock(g->builder);
+        LLVMBuildBr(g->builder, merge_bb);
+
+        LLVMPositionBuilderAtEnd(g->builder, merge_bb);
+        LLVMValueRef p_phi = LLVMBuildPhi(g->builder, i8ptr, "p");
+        LLVMValueRef p_in_vals[2] = { p_raw, p_nn };
+        LLVMBasicBlockRef p_in_bbs[2] = { cur_bb, dyn_end_bb };
+        LLVMAddIncoming(p_phi, p_in_vals, p_in_bbs, 2);
+
+        LLVMValueRef l_phi = LLVMBuildPhi(g->builder, i64t, "l");
+        LLVMValueRef l_in_vals[2] = { l_raw, l_dyn };
+        LLVMAddIncoming(l_phi, l_in_vals, p_in_bbs, 2);
+
+        ps[i] = p_phi;
+        ls[i] = l_phi;
+        total = zan_add(g->builder, total, l_phi, "tot");
+    }
+
+    LLVMValueRef buf = emit_string_alloc_rc(g, total);
+    LLVMTypeRef memcpy_type = LLVMFunctionType(i8ptr, (LLVMTypeRef[]){ i8ptr, i8ptr, i64t }, 3, 0);
+    LLVMValueRef memcpy_fn = LLVMGetNamedFunction(g->mod, "memcpy");
+    if (!memcpy_fn) memcpy_fn = LLVMAddFunction(g->mod, "memcpy", memcpy_type);
+    LLVMValueRef off = LLVMConstInt(i64t, 0, 0);
+    for (int i = 0; i < k; i++) {
+        LLVMValueRef dst = LLVMBuildGEP2(g->builder, i8t, buf, &off, 1, "dst");
+        zan_call2(g->builder, memcpy_type, memcpy_fn,
+                  (LLVMValueRef[]){ dst, ps[i], ls[i] }, 3, "");
+        off = zan_add(g->builder, off, ls[i], "off");
+    }
+    LLVMValueRef endp = LLVMBuildGEP2(g->builder, i8t, buf, &off, 1, "end");
+    LLVMBuildStore(g->builder, LLVMConstInt(i8t, 0, 0), endp);
+    emit_string_len_set(g, buf, off);
+    LLVMBuildRet(g->builder, buf);
+
+    g->rt_guard_split = saved_split;
+    zan_builder_restore(g, saved);
+    return fn;
+}
+
+static LLVMValueRef get_str_concat_n_fn(zan_irgen_t *g) {
+    LLVMValueRef fn = LLVMGetNamedFunction(g->mod, "__zan_str_concat_n");
+    if (fn) return fn;
+
+    LLVMTypeRef i8t = LLVMInt8TypeInContext(g->ctx);
+    LLVMTypeRef i8ptr = LLVMPointerType(i8t, 0);
+    LLVMTypeRef i64t = LLVMInt64TypeInContext(g->ctx);
+    LLVMTypeRef ptr_arr_ptr = LLVMPointerType(i8ptr, 0);
+    LLVMTypeRef i64_arr_ptr = LLVMPointerType(i64t, 0);
+    LLVMTypeRef fty = LLVMFunctionType(
+        i8ptr, (LLVMTypeRef[]){ ptr_arr_ptr, i64_arr_ptr, i64t }, 3, 0);
+    fn = LLVMAddFunction(g->mod, "__zan_str_concat_n", fty);
+    LLVMSetLinkage(fn, LLVMInternalLinkage);
+    LLVMSetFunctionCallConv(fn, LLVMFastCallConv);
+    str_add_fn_attr(g, fn, "noinline");
+
+    zan_builder_point_t saved = zan_builder_save(g);
+    if (g->emit_debug)
+        LLVMSetCurrentDebugLocation2(g->builder, NULL);
+    int saved_split = g->rt_guard_split;
+    g->current_fn = fn;
+    g->rt_guard_split = 0;
+
+    LLVMValueRef ptrs = LLVMGetParam(fn, 0);
+    LLVMValueRef lens = LLVMGetParam(fn, 1);
+    LLVMValueRef count = LLVMGetParam(fn, 2);
+
+    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(g->ctx, fn, "entry");
+    LLVMBasicBlockRef len_hdr = LLVMAppendBasicBlockInContext(g->ctx, fn, "len.hdr");
+    LLVMBasicBlockRef len_body = LLVMAppendBasicBlockInContext(g->ctx, fn, "len.body");
+    LLVMBasicBlockRef len_dyn = LLVMAppendBasicBlockInContext(g->ctx, fn, "len.dyn");
+    LLVMBasicBlockRef len_latch = LLVMAppendBasicBlockInContext(g->ctx, fn, "len.latch");
+    LLVMBasicBlockRef alloc_bb = LLVMAppendBasicBlockInContext(g->ctx, fn, "alloc");
+    LLVMBasicBlockRef cpy_hdr = LLVMAppendBasicBlockInContext(g->ctx, fn, "cpy.hdr");
+    LLVMBasicBlockRef cpy_body = LLVMAppendBasicBlockInContext(g->ctx, fn, "cpy.body");
+    LLVMBasicBlockRef done_bb = LLVMAppendBasicBlockInContext(g->ctx, fn, "done");
+
+    LLVMPositionBuilderAtEnd(g->builder, entry);
+    LLVMBuildBr(g->builder, len_hdr);
+
+    LLVMPositionBuilderAtEnd(g->builder, len_hdr);
+    LLVMValueRef idx = LLVMBuildPhi(g->builder, i64t, "i");
+    LLVMValueRef tot = LLVMBuildPhi(g->builder, i64t, "tot");
+    LLVMBuildCondBr(g->builder,
+                    zan_icmp(g->builder, LLVMIntSLT, idx, count, "lcmp"),
+                    len_body, alloc_bb);
+
+    LLVMPositionBuilderAtEnd(g->builder, len_body);
+    LLVMValueRef lp = LLVMBuildInBoundsGEP2(g->builder, i64t, lens, &idx, 1, "lp");
+    LLVMValueRef l0 = LLVMBuildLoad2(g->builder, i64t, lp, "l0");
+    LLVMBuildCondBr(g->builder,
+                    zan_icmp(g->builder, LLVMIntSLT, l0, LLVMConstInt(i64t, 0, 0), "isdyn"),
+                    len_dyn, len_latch);
+
+    LLVMPositionBuilderAtEnd(g->builder, len_dyn);
+    LLVMValueRef pp = LLVMBuildInBoundsGEP2(g->builder, i8ptr, ptrs, &idx, 1, "pp");
+    LLVMValueRef p0 = LLVMBuildLoad2(g->builder, i8ptr, pp, "p0");
+    LLVMValueRef p1 = emit_str_nonnull(g, p0);
+    LLVMBuildStore(g->builder, p1, pp);
+    LLVMValueRef l1 = emit_string_length(g, p1, (zan_loc_t){0});
+    LLVMBuildStore(g->builder, l1, lp);
+    LLVMBasicBlockRef dyn_end_bb = LLVMGetInsertBlock(g->builder);
+    LLVMBuildBr(g->builder, len_latch);
+
+    LLVMPositionBuilderAtEnd(g->builder, len_latch);
+    LLVMValueRef l_cur = LLVMBuildPhi(g->builder, i64t, "l");
+    LLVMAddIncoming(l_cur, (LLVMValueRef[]){ l0, l1 },
+                    (LLVMBasicBlockRef[]){ len_body, dyn_end_bb }, 2);
+    LLVMValueRef tot_next = zan_add(g->builder, tot, l_cur, "tot.n");
+    LLVMValueRef idx_next = zan_add(g->builder, idx, LLVMConstInt(i64t, 1, 0), "i.n");
+    LLVMBuildBr(g->builder, len_hdr);
+    LLVMAddIncoming(idx, (LLVMValueRef[]){ LLVMConstInt(i64t, 0, 0), idx_next },
+                    (LLVMBasicBlockRef[]){ entry, len_latch }, 2);
+    LLVMAddIncoming(tot, (LLVMValueRef[]){ LLVMConstInt(i64t, 1, 0), tot_next },
+                    (LLVMBasicBlockRef[]){ entry, len_latch }, 2);
+
+    LLVMPositionBuilderAtEnd(g->builder, alloc_bb);
+    LLVMValueRef buf = emit_string_alloc_rc(g, tot);
+    LLVMBasicBlockRef alloc_end_bb = LLVMGetInsertBlock(g->builder);
+    LLVMBuildBr(g->builder, cpy_hdr);
+
+    LLVMPositionBuilderAtEnd(g->builder, cpy_hdr);
+    LLVMValueRef j = LLVMBuildPhi(g->builder, i64t, "j");
+    LLVMValueRef off = LLVMBuildPhi(g->builder, i64t, "off");
+    LLVMBuildCondBr(g->builder,
+                    zan_icmp(g->builder, LLVMIntSLT, j, count, "ccmp"),
+                    cpy_body, done_bb);
+
+    LLVMPositionBuilderAtEnd(g->builder, cpy_body);
+    LLVMValueRef pp2 = LLVMBuildInBoundsGEP2(g->builder, i8ptr, ptrs, &j, 1, "pp2");
+    LLVMValueRef src = LLVMBuildLoad2(g->builder, i8ptr, pp2, "src");
+    LLVMValueRef lp2 = LLVMBuildInBoundsGEP2(g->builder, i64t, lens, &j, 1, "lp2");
+    LLVMValueRef clen = LLVMBuildLoad2(g->builder, i64t, lp2, "clen");
+    LLVMValueRef dst = LLVMBuildGEP2(g->builder, i8t, buf, &off, 1, "dst");
+    LLVMTypeRef memcpy_type = LLVMFunctionType(i8ptr, (LLVMTypeRef[]){ i8ptr, i8ptr, i64t }, 3, 0);
+    LLVMValueRef memcpy_fn = LLVMGetNamedFunction(g->mod, "memcpy");
+    if (!memcpy_fn) memcpy_fn = LLVMAddFunction(g->mod, "memcpy", memcpy_type);
+    zan_call2(g->builder, memcpy_type, memcpy_fn,
+              (LLVMValueRef[]){ dst, src, clen }, 3, "");
+    LLVMValueRef off_next = zan_add(g->builder, off, clen, "off.n");
+    LLVMValueRef j_next = zan_add(g->builder, j, LLVMConstInt(i64t, 1, 0), "j.n");
+    LLVMBuildBr(g->builder, cpy_hdr);
+    LLVMAddIncoming(j, (LLVMValueRef[]){ LLVMConstInt(i64t, 0, 0), j_next },
+                    (LLVMBasicBlockRef[]){ alloc_end_bb, cpy_body }, 2);
+    LLVMAddIncoming(off, (LLVMValueRef[]){ LLVMConstInt(i64t, 0, 0), off_next },
+                    (LLVMBasicBlockRef[]){ alloc_end_bb, cpy_body }, 2);
+
+    LLVMPositionBuilderAtEnd(g->builder, done_bb);
+    LLVMValueRef endp = LLVMBuildGEP2(g->builder, i8t, buf, &off, 1, "end");
+    LLVMBuildStore(g->builder, LLVMConstInt(i8t, 0, 0), endp);
+    emit_string_len_set(g, buf, off);
+    LLVMBuildRet(g->builder, buf);
+
+    g->rt_guard_split = saved_split;
+    zan_builder_restore(g, saved);
+    return fn;
+}
+
+LLVMValueRef emit_str_concat_parts_publish(zan_irgen_t *g, LLVMValueRef *vals,
+                                           LLVMValueRef *lens, int n) {
+    LLVMTypeRef i8t = LLVMInt8TypeInContext(g->ctx);
+    LLVMTypeRef i8ptr = LLVMPointerType(i8t, 0);
+    LLVMTypeRef i64t = LLVMInt64TypeInContext(g->ctx);
+    if (n >= 2 && n <= 4) {
+        LLVMTypeRef params[8];
+        LLVMValueRef args[8];
+        for (int i = 0; i < n; i++) {
+            params[2 * i] = i8ptr;
+            params[2 * i + 1] = i64t;
+            args[2 * i] = vals[i];
+            args[2 * i + 1] = lens[i];
+        }
+        LLVMTypeRef fty = LLVMFunctionType(i8ptr, params, (unsigned)(2 * n), 0);
+        LLVMValueRef call = zan_call2(g->builder, fty, get_str_concat_k_fn(g, n),
+                                      args, (unsigned)(2 * n), "ct.out");
+        LLVMSetInstructionCallConv(call, LLVMFastCallConv);
+        return call;
+    }
+    LLVMTypeRef ptr_arr_ty = LLVMArrayType(i8ptr, (unsigned)n);
+    LLVMTypeRef len_arr_ty = LLVMArrayType(i64t, (unsigned)n);
+    LLVMValueRef ptr_slot = emit_entry_alloca(g, ptr_arr_ty, "ct.ptrs");
+    LLVMValueRef len_slot = emit_entry_alloca(g, len_arr_ty, "ct.lens");
+    LLVMValueRef z0 = LLVMConstInt(i64t, 0, 0);
+    for (int i = 0; i < n; i++) {
+        LLVMValueRef idx = LLVMConstInt(i64t, (uint64_t)i, 0);
+        LLVMValueRef pp = LLVMBuildInBoundsGEP2(
+            g->builder, ptr_arr_ty, ptr_slot, (LLVMValueRef[]){ z0, idx }, 2, "");
+        LLVMBuildStore(g->builder, vals[i], pp);
+        LLVMValueRef lp = LLVMBuildInBoundsGEP2(
+            g->builder, len_arr_ty, len_slot, (LLVMValueRef[]){ z0, idx }, 2, "");
+        LLVMBuildStore(g->builder, lens[i], lp);
+    }
+    LLVMValueRef ptr_base = LLVMBuildInBoundsGEP2(
+        g->builder, ptr_arr_ty, ptr_slot, (LLVMValueRef[]){ z0, z0 }, 2, "");
+    LLVMValueRef len_base = LLVMBuildInBoundsGEP2(
+        g->builder, len_arr_ty, len_slot, (LLVMValueRef[]){ z0, z0 }, 2, "");
+    LLVMTypeRef fty = LLVMFunctionType(
+        i8ptr, (LLVMTypeRef[]){ LLVMPointerType(i8ptr, 0), LLVMPointerType(i64t, 0), i64t },
+        3, 0);
+    LLVMValueRef call = zan_call2(
+        g->builder, fty, get_str_concat_n_fn(g),
+        (LLVMValueRef[]){ ptr_base, len_base, LLVMConstInt(i64t, (uint64_t)n, 0) },
+        3, "ct.out");
+    LLVMSetInstructionCallConv(call, LLVMFastCallConv);
+    return call;
+}
+
 LLVMValueRef emit_str_concat(zan_irgen_t *g, LLVMValueRef a, LLVMValueRef b) {
     LLVMTypeRef i64t = LLVMInt64TypeInContext(g->ctx);
     LLVMTypeRef i8ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
+    if (g->publish_mode) {
+        LLVMValueRef vals[2] = { a, b };
+        LLVMValueRef neg1 = LLVMConstInt(i64t, (uint64_t)-1, 1);
+        LLVMValueRef lens[2] = { neg1, neg1 };
+        return emit_str_concat_parts_publish(g, vals, lens, 2);
+    }
     a = emit_str_nonnull(g, a);
     b = emit_str_nonnull(g, b);
     LLVMValueRef la = emit_string_length(g, a, (zan_loc_t){0});
@@ -1378,12 +1644,14 @@ LLVMValueRef emit_str_concat_n(zan_irgen_t *g, zan_ast_node_t *expr,
     LLVMValueRef total = LLVMConstInt(i64t, 1, 0); /* NUL */
     LLVMTypeRef strlen_type = LLVMFunctionType(i64t, (LLVMTypeRef[]){ i8ptr }, 1, 0);
     bool allow_stack = !g->current_async_frame;
+    bool use_outlined = g->publish_mode && n >= 2 && (n <= 4 || allow_stack);
     for (int i = 0; i < n; i++) {
         if (ops[i]->kind == AST_STRING_LITERAL) {
             vals[i] = emit_string_literal_rc(g, ops[i]->str_val);
             lens[i] = LLVMConstInt(i64t, (uint64_t)ops[i]->str_val.len, 0);
             owned[i] = false;
-            total = zan_add(g->builder, total, lens[i], "ct");
+            if (!use_outlined)
+                total = zan_add(g->builder, total, lens[i], "ct");
             continue;
         }
         LLVMValueRef v = emit_expr(g, ops[i], locals);
@@ -1397,7 +1665,8 @@ LLVMValueRef emit_str_concat_n(zan_irgen_t *g, zan_ast_node_t *expr,
                 lens[i] = LLVMBuildSelect(g->builder, bc,
                     LLVMConstInt(i64t, 4, 0), LLVMConstInt(i64t, 5, 0), "ct.blen");
                 owned[i] = false;
-                total = zan_add(g->builder, total, lens[i], "ct");
+                if (!use_outlined)
+                    total = zan_add(g->builder, total, lens[i], "ct");
                 continue;
             }
             if (vtk == LLVMIntegerTypeKind && expr_is_char(g, ops[i], locals)) {
@@ -1405,7 +1674,8 @@ LLVMValueRef emit_str_concat_n(zan_irgen_t *g, zan_ast_node_t *expr,
                 vals[i] = sbuf;
                 lens[i] = emit_char_to_stack(g, v, sbuf);
                 owned[i] = false;
-                total = zan_add(g->builder, total, lens[i], "ct");
+                if (!use_outlined)
+                    total = zan_add(g->builder, total, lens[i], "ct");
                 continue;
             }
             if (vtk == LLVMIntegerTypeKind && LLVMGetIntTypeWidth(vt) == 1) {
@@ -1413,7 +1683,8 @@ LLVMValueRef emit_str_concat_n(zan_irgen_t *g, zan_ast_node_t *expr,
                 lens[i] = LLVMBuildSelect(g->builder, v,
                     LLVMConstInt(i64t, 4, 0), LLVMConstInt(i64t, 5, 0), "ct.blen");
                 owned[i] = false;
-                total = zan_add(g->builder, total, lens[i], "ct");
+                if (!use_outlined)
+                    total = zan_add(g->builder, total, lens[i], "ct");
                 continue;
             }
             if (vtk == LLVMIntegerTypeKind) {
@@ -1425,7 +1696,8 @@ LLVMValueRef emit_str_concat_n(zan_irgen_t *g, zan_ast_node_t *expr,
                         emit_widen_i64_for_print(g, v),
                         (st && st->kind == TYPE_ULONG) ? 1 : 0);
                     owned[i] = false;
-                    total = zan_add(g->builder, total, lens[i], "ct");
+                    if (!use_outlined)
+                        total = zan_add(g->builder, total, lens[i], "ct");
                     continue;
                 }
             }
@@ -1436,15 +1708,25 @@ LLVMValueRef emit_str_concat_n(zan_irgen_t *g, zan_ast_node_t *expr,
                 lens[i] = zan_call2(g->builder, strlen_type, g->fn_strlen,
                                     &sbuf, 1, "ct.dlen");
                 owned[i] = false;
-                total = zan_add(g->builder, total, lens[i], "ct");
+                if (!use_outlined)
+                    total = zan_add(g->builder, total, lens[i], "ct");
                 continue;
             }
         }
         LLVMValueRef s = emit_to_cstr_of(g, v, ops[i], locals);
-        s = emit_str_nonnull(g, s);
-        vals[i] = s;
         owned[i] = !is_string_expr(g, ops[i], locals) ||
                    expr_yields_owned_rc_value(g, ops[i], locals);
+        if (use_outlined) {
+            if (owned[i]) {
+                s = emit_str_nonnull(g, s);
+                emit_eh_tmp_push_slot(g, s, ZAN_EH_SLOT_STR);
+            }
+            vals[i] = s;
+            lens[i] = LLVMConstInt(i64t, (uint64_t)-1, 1);
+            continue;
+        }
+        s = emit_str_nonnull(g, s);
+        vals[i] = s;
         if (owned[i]) {
             /* s 永远是托管字符串的数据指针（整数/字符操作数已由
              * emit_to_cstr_of 转成 itoa 缓冲），所以 EH 槽位种类必须是
@@ -1456,17 +1738,22 @@ LLVMValueRef emit_str_concat_n(zan_irgen_t *g, zan_ast_node_t *expr,
         lens[i] = emit_cstr_len_of(g, s, ops[i]);
         total = zan_add(g->builder, total, lens[i], "ct");
     }
-    LLVMValueRef buf = emit_string_alloc_rc(g, total);
-    LLVMValueRef off = LLVMConstInt(i64t, 0, 0);
-    for (int i = 0; i < n; i++) {
-        LLVMValueRef dst = LLVMBuildGEP2(g->builder, i8t, buf, &off, 1, "dst");
-        zan_call2(g->builder, memcpy_type, memcpy_fn,
-            (LLVMValueRef[]){ dst, vals[i], lens[i] }, 3, "");
-        off = zan_add(g->builder, off, lens[i], "off");
+    LLVMValueRef buf;
+    if (use_outlined) {
+        buf = emit_str_concat_parts_publish(g, vals, lens, n);
+    } else {
+        buf = emit_string_alloc_rc(g, total);
+        LLVMValueRef off = LLVMConstInt(i64t, 0, 0);
+        for (int i = 0; i < n; i++) {
+            LLVMValueRef dst = LLVMBuildGEP2(g->builder, i8t, buf, &off, 1, "dst");
+            zan_call2(g->builder, memcpy_type, memcpy_fn,
+                (LLVMValueRef[]){ dst, vals[i], lens[i] }, 3, "");
+            off = zan_add(g->builder, off, lens[i], "off");
+        }
+        LLVMValueRef endp = LLVMBuildGEP2(g->builder, i8t, buf, &off, 1, "end");
+        LLVMBuildStore(g->builder, LLVMConstInt(i8t, 0, 0), endp);
+        emit_string_len_set(g, buf, off);
     }
-    LLVMValueRef endp = LLVMBuildGEP2(g->builder, i8t, buf, &off, 1, "end");
-    LLVMBuildStore(g->builder, LLVMConstInt(i8t, 0, 0), endp);
-    emit_string_len_set(g, buf, off);
     for (int i = 0; i < n; i++) {
         if (owned[i]) {
             emit_eh_tmp_pop(g);

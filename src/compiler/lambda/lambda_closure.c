@@ -527,6 +527,53 @@ static void record_closure_layout(zan_irgen_t *g, int site_idx, LLVMTypeRef rec_
     zan_set_closure_site_layout(g, site_idx, rec_ty, fields, names, n);
 }
 
+static LLVMValueRef get_clo_new_fn(zan_irgen_t *g) {
+    LLVMValueRef fn = LLVMGetNamedFunction(g->mod, "__zan_clo_new");
+    if (fn) return fn;
+    LLVMTypeRef i64 = LLVMInt64TypeInContext(g->ctx);
+    LLVMTypeRef i8ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
+    LLVMTypeRef fty = LLVMFunctionType(
+        i8ptr, (LLVMTypeRef[]){ i64, i64, i8ptr, i8ptr, i8ptr }, 5, 0);
+    fn = LLVMAddFunction(g->mod, "__zan_clo_new", fty);
+    LLVMSetLinkage(fn, LLVMInternalLinkage);
+    LLVMSetFunctionCallConv(fn, LLVMFastCallConv);
+    unsigned noinline_k = LLVMGetEnumAttributeKindForName("noinline", 8);
+    if (noinline_k)
+        LLVMAddAttributeAtIndex(fn, (LLVMAttributeIndex)LLVMAttributeFunctionIndex,
+                                LLVMCreateEnumAttribute(g->ctx, noinline_k, 0));
+
+    zan_builder_point_t saved = zan_builder_save(g);
+    if (g->emit_debug)
+        LLVMSetCurrentDebugLocation2(g->builder, NULL);
+    g->current_fn = fn;
+    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(g->ctx, fn, "entry");
+    LLVMPositionBuilderAtEnd(g->builder, entry);
+
+    LLVMValueRef sz = LLVMGetParam(fn, 0);
+    LLVMValueRef site = LLVMGetParam(fn, 1);
+    LLVMValueRef fn_p = LLVMGetParam(fn, 2);
+    LLVMValueRef dt_p = LLVMGetParam(fn, 3);
+    LLVMValueRef tg_p = LLVMGetParam(fn, 4);
+
+    LLVMTypeRef alloc_ty =
+        LLVMFunctionType(i8ptr, (LLVMTypeRef[]){ i64, i64, i8ptr }, 3, 0);
+    LLVMValueRef rec = zan_call2(
+        g->builder, alloc_ty, g->rt_alloc,
+        (LLVMValueRef[]){ sz, site, LLVMConstNull(i8ptr) }, 3, "clo");
+    LLVMTypeRef hdr_ty = LLVMStructTypeInContext(
+        g->ctx, (LLVMTypeRef[]){ i8ptr, i8ptr, i8ptr }, 3, 0);
+    LLVMBuildStore(g->builder, fn_p,
+        LLVMBuildStructGEP2(g->builder, hdr_ty, rec, 0, "clo.fnp"));
+    LLVMBuildStore(g->builder, dt_p,
+        LLVMBuildStructGEP2(g->builder, hdr_ty, rec, 1, "clo.dtp"));
+    LLVMBuildStore(g->builder, tg_p,
+        LLVMBuildStructGEP2(g->builder, hdr_ty, rec, 2, "clo.tgp"));
+    LLVMBuildRet(g->builder, rec);
+
+    zan_builder_restore(g, saved);
+    return fn;
+}
+
 static LLVMValueRef emit_closure_record_gctx(
     zan_irgen_t *g, zan_loc_t loc, const char *lname, LLVMTypeRef rec_ty,
     LLVMValueRef fn_ptr, LLVMValueRef target, lambda_capture_t *caps,
@@ -539,32 +586,52 @@ static LLVMValueRef emit_closure_record_gctx(
     int site_idx = reserve_closure_site(g);
     record_closure_layout(g, site_idx, rec_ty, target != NULL && retain_target,
                           caps, capc, has_this);
-    LLVMValueRef site_name = LLVMConstNull(i8ptr);
-    if (g->check_leaks) {
-        char site_buf[600];
-        snprintf(site_buf, sizeof(site_buf), "%s:%u:%u [closure]",
-                 loc_site_file(g, loc), loc.line, loc.col);
-        site_name = zan_irgen_intern_string(g, site_buf);
+    LLVMValueRef rec;
+    if (g->publish_mode && !g->check_leaks) {
+        if (target) {
+            if (LLVMTypeOf(target) != i8ptr)
+                target = LLVMBuildBitCast(g->builder, target, i8ptr, "clo.tg8");
+            if (retain_target) emit_arc_retain(g, target);
+        }
+        LLVMTypeRef clo_ty = LLVMFunctionType(
+            i8ptr, (LLVMTypeRef[]){ i64, i64, i8ptr, i8ptr, i8ptr }, 5, 0);
+        LLVMValueRef clo_args[5] = {
+            LLVMBuildPtrToInt(g->builder, LLVMSizeOf(rec_ty), i64, "clo.size"),
+            arc_site_arg(g, site_idx),
+            LLVMBuildBitCast(g->builder, fn_ptr, i8ptr, "clo.fn"),
+            LLVMBuildBitCast(g->builder, dtor, i8ptr, "clo.dt"),
+            target ? target : LLVMConstNull(i8ptr)
+        };
+        rec = zan_call2(g->builder, clo_ty, get_clo_new_fn(g), clo_args, 5, "clo");
+        LLVMSetInstructionCallConv(rec, LLVMFastCallConv);
+    } else {
+        LLVMValueRef site_name = LLVMConstNull(i8ptr);
+        if (g->check_leaks) {
+            char site_buf[600];
+            snprintf(site_buf, sizeof(site_buf), "%s:%u:%u [closure]",
+                     loc_site_file(g, loc), loc.line, loc.col);
+            site_name = zan_irgen_intern_string(g, site_buf);
+        }
+        LLVMValueRef alloc_args[3] = {
+            LLVMBuildPtrToInt(g->builder, LLVMSizeOf(rec_ty), i64, "clo.size"),
+            arc_site_arg(g, site_idx), site_name };
+        rec = zan_call2(g->builder,
+            LLVMFunctionType(i8ptr, (LLVMTypeRef[]){ i64, i64, i8ptr }, 3, 0),
+            g->rt_alloc, alloc_args, 3, "clo");
+        LLVMBuildStore(g->builder,
+            LLVMBuildBitCast(g->builder, fn_ptr, i8ptr, "clo.fn"),
+            LLVMBuildStructGEP2(g->builder, rec_ty, rec, 0, "clo.fnp"));
+        LLVMBuildStore(g->builder,
+            LLVMBuildBitCast(g->builder, dtor, i8ptr, "clo.dt"),
+            LLVMBuildStructGEP2(g->builder, rec_ty, rec, 1, "clo.dtp"));
+        if (target) {
+            if (LLVMTypeOf(target) != i8ptr)
+                target = LLVMBuildBitCast(g->builder, target, i8ptr, "clo.tg8");
+            if (retain_target) emit_arc_retain(g, target);
+        }
+        LLVMBuildStore(g->builder, target ? target : LLVMConstNull(i8ptr),
+            LLVMBuildStructGEP2(g->builder, rec_ty, rec, 2, "clo.tgp"));
     }
-    LLVMValueRef alloc_args[3] = {
-        LLVMBuildPtrToInt(g->builder, LLVMSizeOf(rec_ty), i64, "clo.size"),
-        arc_site_arg(g, site_idx), site_name };
-    LLVMValueRef rec = zan_call2(g->builder,
-        LLVMFunctionType(i8ptr, (LLVMTypeRef[]){ i64, i64, i8ptr }, 3, 0),
-        g->rt_alloc, alloc_args, 3, "clo");
-    LLVMBuildStore(g->builder,
-        LLVMBuildBitCast(g->builder, fn_ptr, i8ptr, "clo.fn"),
-        LLVMBuildStructGEP2(g->builder, rec_ty, rec, 0, "clo.fnp"));
-    LLVMBuildStore(g->builder,
-        LLVMBuildBitCast(g->builder, dtor, i8ptr, "clo.dt"),
-        LLVMBuildStructGEP2(g->builder, rec_ty, rec, 1, "clo.dtp"));
-    if (target) {
-        if (LLVMTypeOf(target) != i8ptr)
-            target = LLVMBuildBitCast(g->builder, target, i8ptr, "clo.tg8");
-        if (retain_target) emit_arc_retain(g, target);
-    }
-    LLVMBuildStore(g->builder, target ? target : LLVMConstNull(i8ptr),
-        LLVMBuildStructGEP2(g->builder, rec_ty, rec, 2, "clo.tgp"));
     for (int i = 0; i < capc; i++) {
         if (caps[i].boxed) {
             LLVMValueRef cell = caps[i].slot;

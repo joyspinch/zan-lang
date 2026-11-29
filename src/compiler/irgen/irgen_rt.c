@@ -458,6 +458,54 @@ void ensure_function_personality(zan_irgen_t *g, LLVMValueRef fn) {
   }
 }
 
+static LLVMValueRef get_eh_raise_native_fn(zan_irgen_t *g) {
+  LLVMValueRef fn = LLVMGetNamedFunction(g->mod, "__zan_eh_raise_native");
+  if (fn)
+    return fn;
+  LLVMTypeRef i8ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
+  LLVMTypeRef i64t = LLVMInt64TypeInContext(g->ctx);
+  LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(g->ctx), NULL, 0, 0);
+  fn = LLVMAddFunction(g->mod, "__zan_eh_raise_native", fty);
+  LLVMSetLinkage(fn, LLVMInternalLinkage);
+  unsigned noinline_k = LLVMGetEnumAttributeKindForName("noinline", 8);
+  if (noinline_k)
+    LLVMAddAttributeAtIndex(fn, (LLVMAttributeIndex)LLVMAttributeFunctionIndex,
+                            LLVMCreateEnumAttribute(g->ctx, noinline_k, 0));
+  unsigned cold_k = LLVMGetEnumAttributeKindForName("cold", 4);
+  if (cold_k)
+    LLVMAddAttributeAtIndex(fn, (LLVMAttributeIndex)LLVMAttributeFunctionIndex,
+                            LLVMCreateEnumAttribute(g->ctx, cold_k, 0));
+  unsigned noreturn_k = LLVMGetEnumAttributeKindForName("noreturn", 8);
+  if (noreturn_k)
+    LLVMAddAttributeAtIndex(fn, (LLVMAttributeIndex)LLVMAttributeFunctionIndex,
+                            LLVMCreateEnumAttribute(g->ctx, noreturn_k, 0));
+
+  zan_builder_point_t saved = zan_builder_save(g);
+  if (g->emit_debug)
+    LLVMSetCurrentDebugLocation2(g->builder, NULL);
+  g->current_fn = fn;
+  LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(g->ctx, fn, "entry");
+  LLVMPositionBuilderAtEnd(g->builder, entry);
+  LLVMTypeRef alloc_ty = LLVMFunctionType(i8ptr, &i64t, 1, 0);
+  if (!g->fn_cxa_allocate_exception) {
+    g->fn_cxa_allocate_exception =
+        get_libc_fn(g, "__cxa_allocate_exception", alloc_ty);
+  }
+  LLVMValueRef exc_mem =
+      zan_call2(g->builder, alloc_ty, g->fn_cxa_allocate_exception,
+                (LLVMValueRef[]){LLVMConstInt(i64t, 8, 0)}, 1, "exc.mem");
+  LLVMTypeRef throw_params[] = {i8ptr, i8ptr, i8ptr};
+  LLVMTypeRef throw_ty =
+      LLVMFunctionType(LLVMVoidTypeInContext(g->ctx), throw_params, 3, 0);
+  zan_call2(
+      g->builder, throw_ty, g->fn_cxa_throw,
+      (LLVMValueRef[]){exc_mem, LLVMConstNull(i8ptr), LLVMConstNull(i8ptr)}, 3,
+      "");
+  LLVMBuildUnreachable(g->builder);
+  zan_builder_restore(g, saved);
+  return fn;
+}
+
 static void emit_raise_exception_impl(zan_irgen_t *g, bool include_cleanups) {
   LLVMTypeRef i8ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
   LLVMTypeRef i64t = LLVMInt64TypeInContext(g->ctx);
@@ -469,6 +517,36 @@ static void emit_raise_exception_impl(zan_irgen_t *g, bool include_cleanups) {
     if (!g->fn_cxa_throw) {
       g->fn_cxa_throw = LLVMAddFunction(g->mod, "__cxa_throw", throw_ty);
     }
+  }
+
+  LLVMBasicBlockRef cur_bb = LLVMGetInsertBlock(g->builder);
+  LLVMValueRef cur_fn = cur_bb ? LLVMGetBasicBlockParent(cur_bb) : NULL;
+
+  if (g->publish_mode && !g->target_is_wasm) {
+    LLVMTypeRef raise_ty =
+        LLVMFunctionType(LLVMVoidTypeInContext(g->ctx), NULL, 0, 0);
+    LLVMValueRef raise_fn = get_eh_raise_native_fn(g);
+    if (g->lpad_depth > 0) {
+      for (int i = g->lpad_depth - 1; i >= 0; i--) {
+        zan_lpad_entry_t *top = &g->lpad_stack[i];
+        if (top->fn != cur_fn)
+          break;
+        if (top->lpad_bb && (include_cleanups || top->catch_bb)) {
+          if (cur_fn)
+            ensure_function_personality(g, cur_fn);
+          LLVMBasicBlockRef unreach_bb =
+              LLVMAppendBasicBlockInContext(g->ctx, cur_fn, "throw.unreach");
+          LLVMBuildInvoke2(g->builder, raise_ty, raise_fn, NULL, 0, unreach_bb,
+                           active_lpad(g, top), "");
+          LLVMPositionBuilderAtEnd(g->builder, unreach_bb);
+          LLVMBuildUnreachable(g->builder);
+          return;
+        }
+      }
+    }
+    zan_call2(g->builder, raise_ty, raise_fn, NULL, 0, "");
+    LLVMBuildUnreachable(g->builder);
+    return;
   }
 
   LLVMValueRef exc_mem = LLVMConstNull(i8ptr);
@@ -491,8 +569,6 @@ static void emit_raise_exception_impl(zan_irgen_t *g, bool include_cleanups) {
   LLVMTypeRef throw_ty =
       LLVMFunctionType(LLVMVoidTypeInContext(g->ctx), throw_params, 3, 0);
 
-  LLVMBasicBlockRef cur_bb = LLVMGetInsertBlock(g->builder);
-  LLVMValueRef cur_fn = cur_bb ? LLVMGetBasicBlockParent(cur_bb) : NULL;
   if (cur_fn)
     ensure_function_personality(g, cur_fn);
 
