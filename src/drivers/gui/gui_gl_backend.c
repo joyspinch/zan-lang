@@ -751,6 +751,7 @@ static void zgl_rect_quad(zan_surface_t *s, int x, int y, int w, int h,
 
 typedef struct {
     uint32_t id, rev;
+    int sx, sy;          /* origin of this piece inside the source tile */
     int x, y, w, h;
     int bpp;
 } zgl_tile_slot;
@@ -807,45 +808,95 @@ static zgl_icon_slot *zgl_icon_atlas_upload(const zan_bitmap *img) {
     return slot;
 }
 
-static zgl_tile_slot *zgl_tile_upload(const zan_glyph_tile *tile) {
+/* Uploads the (sx, sy, sw, sh) piece of a glyph tile into the shelf atlas.
+ * Whole-string runs (ZAN_TILE_RUN / ZAN_TILE_HOST_RUN) are rasterized as one tile and
+ * can be wider than the atlas, so gl_glyph_run splits them into pieces of at most
+ * ZGL_ATLAS_DIM and each piece gets its own cache slot keyed by (id, sx, sy). */
+static zgl_tile_slot *zgl_tile_upload(const zan_glyph_tile *tile,
+                                      int sx, int sy, int sw, int sh) {
     if (!tile || tile->w <= 0 || tile->h <= 0 || !tile->cov) return NULL;
-    if (tile->w > ZGL_ATLAS_DIM || tile->h > ZGL_ATLAS_DIM) return NULL;
-    zgl_tile_slot *slot = &g_zgl_tiles[tile->id & ZGL_TILES_MASK];
+    if (sw <= 0 || sh <= 0 || sw > ZGL_ATLAS_DIM || sh > ZGL_ATLAS_DIM) return NULL;
+    uint32_t key = tile->id ^ ((uint32_t)sx * 0x9E3779B1u) ^ ((uint32_t)sy * 0x85EBCA77u);
+    zgl_tile_slot *slot = &g_zgl_tiles[key & ZGL_TILES_MASK];
     if (slot->id == tile->id && slot->rev == tile->rev &&
-        slot->w == tile->w && slot->h == tile->h) {
+        slot->sx == sx && slot->sy == sy &&
+        slot->w == sw && slot->h == sh) {
         return slot;
     }
 
     int shelf = (tile->bpp == 4) ? 1 : 0;
-    if (g_zgl_shelf[shelf].x + tile->w > ZGL_ATLAS_DIM) {
+    if (g_zgl_shelf[shelf].x + sw > ZGL_ATLAS_DIM) {
         g_zgl_shelf[shelf].x = 0;
         g_zgl_shelf[shelf].y += g_zgl_shelf[shelf].row_h;
         g_zgl_shelf[shelf].row_h = 0;
     }
-    if (g_zgl_shelf[shelf].y + tile->h > ZGL_ATLAS_DIM) {
+    if (g_zgl_shelf[shelf].y + sh > ZGL_ATLAS_DIM) {
         zgl_flush();
         zgl_atlas_reset();
     }
     slot->id = tile->id;
     slot->rev = tile->rev;
+    slot->sx = sx;
+    slot->sy = sy;
     slot->x = g_zgl_shelf[shelf].x;
     slot->y = g_zgl_shelf[shelf].y;
-    slot->w = tile->w;
-    slot->h = tile->h;
+    slot->w = sw;
+    slot->h = sh;
     slot->bpp = tile->bpp;
-    g_zgl_shelf[shelf].x += tile->w;
-    if (tile->h > g_zgl_shelf[shelf].row_h) g_zgl_shelf[shelf].row_h = tile->h;
+    g_zgl_shelf[shelf].x += sw;
+    if (sh > g_zgl_shelf[shelf].row_h) g_zgl_shelf[shelf].row_h = sh;
 
     /* Shelf allocation is strictly monotonic until zgl_atlas_reset() (which already
      * flushes), so this TexSubImage2D writes into disjoint unused texels and does not
      * need to break the active unified draw batch. */
+    int split = (sw != tile->w || sh != tile->h);
+    const unsigned char *src = (const unsigned char *)tile->cov
+        + ((size_t)sy * (size_t)tile->w + (size_t)sx) * (size_t)tile->bpp;
     gl.ActiveTexture(shelf ? ZGL_TEXTURE4 : ZGL_TEXTURE3);
     gl.BindTexture(ZGL_TEXTURE_2D, shelf ? g_zgl.atlas4 : g_zgl.atlas1);
+    if (split) gl.PixelStorei(ZGL_UNPACK_ROW_LENGTH, tile->w);
     gl.TexSubImage2D(ZGL_TEXTURE_2D, 0, slot->x, slot->y, slot->w, slot->h,
                      shelf ? (g_zgl.is_gles ? ZGL_RGBA : ZGL_BGRA) : ZGL_RED,
-                     ZGL_UNSIGNED_BYTE, tile->cov);
+                     ZGL_UNSIGNED_BYTE, src);
+    if (split) gl.PixelStorei(ZGL_UNPACK_ROW_LENGTH, 0);
     gl.ActiveTexture(ZGL_TEXTURE0);
     return slot;
+}
+
+static void zgl_glyph_quad(zan_surface_t *s, const zgl_tile_slot *slot, int kind,
+                           float bx0, float by0, const float col0[4]) {
+    const float inv_dim = 1.0f / (float)ZGL_ATLAS_DIM;
+    float fw = (float)slot->w, fh = (float)slot->h;
+    float x0 = bx0, y0 = by0, x1 = bx0 + fw, y1 = by0 + fh;
+    float cx0, cy0, cx1, cy1;
+    float *v = zgl_alloc_quad(s, kind, &x0, &y0, &x1, &y1, &cx0, &cy0, &cx1, &cy1);
+    if (!v) return;
+    float u0 = (float)slot->x * inv_dim;
+    float v0 = (float)slot->y * inv_dim;
+    float u1 = (float)(slot->x + slot->w) * inv_dim;
+    float v1 = (float)(slot->y + slot->h) * inv_dim;
+    v[0] = x0; v[1] = y0; v[2] = x1; v[3] = y1;
+    if (x0 == bx0 && y0 == by0 && x1 == bx0 + fw && y1 == by0 + fh) {
+        v[4] = u0; v[5] = v0; v[6] = u1; v[7] = v1;
+    } else {
+        float inv_w = fw > 0.0f ? (1.0f / fw) : 0.0f;
+        float inv_h = fh > 0.0f ? (1.0f / fh) : 0.0f;
+        float du = u1 - u0, dv = v1 - v0;
+        v[4] = u0 + du * ((x0 - bx0) * inv_w);
+        v[5] = v0 + dv * ((y0 - by0) * inv_h);
+        v[6] = u0 + du * ((x1 - bx0) * inv_w);
+        v[7] = v0 + dv * ((y1 - by0) * inv_h);
+    }
+    v[8] = bx0 + fw * 0.5f; v[9] = by0 + fh * 0.5f;
+    v[10] = fw * 0.5f; v[11] = fh * 0.5f;
+    v[12] = 0.0f; v[13] = 0.0f;
+    v[14] = (float)kind; v[15] = 0.0f;
+    v[16] = 0.0f; v[17] = 0.0f;
+    v[18] = col0[0]; v[19] = col0[1]; v[20] = col0[2]; v[21] = col0[3];
+    v[22] = 0.0f; v[23] = 0.0f; v[24] = 0.0f; v[25] = 0.0f;
+    v[26] = 0.0f; v[27] = 0.0f; v[28] = 0.0f; v[29] = 0.0f;
+    v[30] = cx0; v[31] = cy0; v[32] = cx1; v[33] = cy1;
+    v[34] = 0.0f; v[35] = 0.0f; v[36] = 0.0f; v[37] = 0.0f;
 }
 
 static void gl_glyph_run(zan_surface_t *s, const zan_glyph_run *run) {
@@ -855,45 +906,21 @@ static void gl_glyph_run(zan_surface_t *s, const zan_glyph_run *run) {
     if (((color >> 24) & 0xFF) == 0) color |= 0xFF000000u;
     float col0[4];
     zgl_color(col0, color, 0);
-    const float inv_dim = 1.0f / (float)ZGL_ATLAS_DIM;
     for (int i = 0; i < run->count; i++) {
         const zan_glyph_tile *tile = run->items[i].tile;
-        zgl_tile_slot *slot = zgl_tile_upload(tile);
-        if (!slot) continue;
+        if (!tile || tile->w <= 0 || tile->h <= 0 || !tile->cov) continue;
         int kind = (tile->flags & ZAN_TILE_RGBA) ? ZGL_K_TEXTRGBA
                  : (tile->bpp == 4) ? ZGL_K_TEXT4 : ZGL_K_TEXT1;
-        float bx0 = (float)run->items[i].x, by0 = (float)run->items[i].y;
-        float fw = (float)tile->w, fh = (float)tile->h;
-        float x0 = bx0, y0 = by0, x1 = bx0 + fw, y1 = by0 + fh;
-        float cx0, cy0, cx1, cy1;
-        float *v = zgl_alloc_quad(s, kind, &x0, &y0, &x1, &y1, &cx0, &cy0, &cx1, &cy1);
-        if (!v) continue;
-        float u0 = (float)slot->x * inv_dim;
-        float v0 = (float)slot->y * inv_dim;
-        float u1 = (float)(slot->x + slot->w) * inv_dim;
-        float v1 = (float)(slot->y + slot->h) * inv_dim;
-        v[0] = x0; v[1] = y0; v[2] = x1; v[3] = y1;
-        if (x0 == bx0 && y0 == by0 && x1 == bx0 + fw && y1 == by0 + fh) {
-            v[4] = u0; v[5] = v0; v[6] = u1; v[7] = v1;
-        } else {
-            float inv_w = fw > 0.0f ? (1.0f / fw) : 0.0f;
-            float inv_h = fh > 0.0f ? (1.0f / fh) : 0.0f;
-            float du = u1 - u0, dv = v1 - v0;
-            v[4] = u0 + du * ((x0 - bx0) * inv_w);
-            v[5] = v0 + dv * ((y0 - by0) * inv_h);
-            v[6] = u0 + du * ((x1 - bx0) * inv_w);
-            v[7] = v0 + dv * ((y1 - by0) * inv_h);
+        int bx = run->items[i].x, by = run->items[i].y;
+        for (int sy = 0; sy < tile->h; sy += ZGL_ATLAS_DIM) {
+            int sh = tile->h - sy < ZGL_ATLAS_DIM ? tile->h - sy : ZGL_ATLAS_DIM;
+            for (int sx = 0; sx < tile->w; sx += ZGL_ATLAS_DIM) {
+                int sw = tile->w - sx < ZGL_ATLAS_DIM ? tile->w - sx : ZGL_ATLAS_DIM;
+                zgl_tile_slot *slot = zgl_tile_upload(tile, sx, sy, sw, sh);
+                if (!slot) continue;
+                zgl_glyph_quad(s, slot, kind, (float)(bx + sx), (float)(by + sy), col0);
+            }
         }
-        v[8] = bx0 + fw * 0.5f; v[9] = by0 + fh * 0.5f;
-        v[10] = fw * 0.5f; v[11] = fh * 0.5f;
-        v[12] = 0.0f; v[13] = 0.0f;
-        v[14] = (float)kind; v[15] = 0.0f;
-        v[16] = 0.0f; v[17] = 0.0f;
-        v[18] = col0[0]; v[19] = col0[1]; v[20] = col0[2]; v[21] = col0[3];
-        v[22] = 0.0f; v[23] = 0.0f; v[24] = 0.0f; v[25] = 0.0f;
-        v[26] = 0.0f; v[27] = 0.0f; v[28] = 0.0f; v[29] = 0.0f;
-        v[30] = cx0; v[31] = cy0; v[32] = cx1; v[33] = cy1;
-        v[34] = 0.0f; v[35] = 0.0f; v[36] = 0.0f; v[37] = 0.0f;
     }
 }
 
