@@ -43,8 +43,11 @@ static const zan_builtin_member_t members_dict[] = {
     {"Keys", 'P', "List<K> Keys"},
     {"Values", 'P', "List<V> Values"},
     {"Add", 'M', "void Add(K key, V value)"},
+    {"TryAdd", 'M', "bool TryAdd(K key, V value)"},
     {"Remove", 'M', "bool Remove(K key)"},
     {"Clear", 'M', "void Clear()"},
+    {"Compact", 'M', "void Compact()"},
+    {"KeyAt", 'M', "K KeyAt(int index)"},
     {"ContainsKey", 'M', "bool ContainsKey(K key)"},
     {"TryGetValue", 'M', "bool TryGetValue(K key, out V value)"},
 };

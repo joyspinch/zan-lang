@@ -904,6 +904,85 @@
                         return LLVMConstInt(i32t, 0, 0);
                     }
 
+                    if (mname.len == 6 && memcmp(mname.str, "TryAdd", 6) == 0 && expr->call.args.count == 2) {
+                        zan_type_t *key_type = dict_key_type(g, dict_type);
+                        zan_type_t *value_type = dict_value_type(dict_type);
+                        LLVMValueRef key_val = coerce_dict_key(g,
+                            emit_expr(g, expr->call.args.items[0], locals), key_type);
+                        LLVMValueRef val_v = emit_expr(g, expr->call.args.items[1], locals);
+                        LLVMValueRef existing = emit_dict_find(g, dict_type, raw, key_val);
+                        LLVMValueRef was_hit = zan_icmp(g->builder, LLVMIntSGE, existing,
+                            LLVMConstInt(i64, 0, 0), "dta.hit");
+                        LLVMBasicBlockRef hit_bb = LLVMAppendBasicBlockInContext(g->ctx, g->current_fn, "dta.hitbb");
+                        LLVMBasicBlockRef add_bb = LLVMAppendBasicBlockInContext(g->ctx, g->current_fn, "dta.addbb");
+                        LLVMBasicBlockRef done_bb = LLVMAppendBasicBlockInContext(g->ctx, g->current_fn, "dta.done");
+                        LLVMBuildCondBr(g->builder, was_hit, hit_bb, add_bb);
+                        LLVMPositionBuilderAtEnd(g->builder, hit_bb);
+                        emit_release_owned_call_temp(g, expr->call.args.items[0], key_val, locals);
+                        emit_release_owned_call_temp(g, expr->call.args.items[1], val_v, locals);
+                        LLVMBasicBlockRef hit_end = LLVMGetInsertBlock(g->builder);
+                        LLVMBuildBr(g->builder, done_bb);
+                        LLVMPositionBuilderAtEnd(g->builder, add_bb);
+                        LLVMValueRef app_fn = get_dict_append_fn(g);
+                        LLVMValueRef new_idx = zan_call2(g->builder, LLVMGlobalGetValueType(app_fn),
+                            app_fn, (LLVMValueRef[]){ raw, key_val }, 2, "dta.ix");
+                        LLVMValueRef vp = LLVMBuildStructGEP2(g->builder, g->dict_struct_type, dp, 3, "dta.vp");
+                        LLVMValueRef app_values = LLVMBuildLoad2(g->builder, LLVMPointerType(i64, 0), vp, "dta.vals");
+                        zan_tbaa_tag_meta(g, app_values);
+                        bool dta_vw1 = (value_type && !type_mentions_canon(value_type) &&
+                                        elem_slot_words(g, value_type) == 1);
+                        LLVMValueRef app_word = dta_vw1
+                            ? new_idx
+                            : zan_mul(g->builder, new_idx, load_dict_value_words(g, raw), "dta.word");
+                        LLVMValueRef app_slot = LLVMBuildInBoundsGEP2(g->builder, i64, app_values,
+                            &app_word, 1, "dta.slot");
+                        if (key_type && is_rc_managed_type(key_type) &&
+                            !expr_yields_owned_rc_value(g, expr->call.args.items[0], locals))
+                            emit_rc_retain_for_type(g, key_type, key_val);
+                        emit_collection_slot_store(g, value_type, i64, app_slot, val_v,
+                            expr->call.args.items[1], locals, 0);
+                        LLVMBasicBlockRef add_end = LLVMGetInsertBlock(g->builder);
+                        LLVMBuildBr(g->builder, done_bb);
+                        LLVMPositionBuilderAtEnd(g->builder, done_bb);
+                        LLVMValueRef res = LLVMBuildPhi(g->builder, i32t, "dta.res");
+                        LLVMAddIncoming(res,
+                            (LLVMValueRef[]){ LLVMConstInt(i32t, 0, 0), LLVMConstInt(i32t, 1, 0) },
+                            (LLVMBasicBlockRef[]){ hit_end, add_end }, 2);
+                        emit_release_owned_call_temp(g, callee_d->member.object, raw, locals);
+                        return res;
+                    }
+
+                    if (mname.len == 7 && memcmp(mname.str, "Compact", 7) == 0 && expr->call.args.count == 0) {
+                        emit_dict_compact_if_holes(g, raw);
+                        emit_release_owned_call_temp(g, callee_d->member.object, raw, locals);
+                        return LLVMConstInt(i32t, 0, 0);
+                    }
+
+                    if (mname.len == 5 && memcmp(mname.str, "KeyAt", 5) == 0 && expr->call.args.count == 1) {
+                        zan_type_t *key_type = dict_key_type(g, dict_type);
+                        LLVMValueRef idx_v = emit_expr(g, expr->call.args.items[0], locals);
+                        LLVMValueRef idx64 = LLVMTypeOf(idx_v) == i64
+                            ? idx_v : LLVMBuildSExt(g->builder, idx_v, i64, "dka.i64");
+                        emit_dict_compact_if_holes(g, raw);
+                        LLVMValueRef cntp = LLVMBuildStructGEP2(g->builder, g->dict_struct_type, dp, 0, "dka.cntp");
+                        LLVMValueRef cnt = LLVMBuildLoad2(g->builder, i64, cntp, "dka.cnt");
+                        LLVMValueRef oob = zan_or(g->builder,
+                            zan_icmp(g->builder, LLVMIntSLT, idx64, LLVMConstInt(i64, 0, 0), "dka.neg"),
+                            zan_icmp(g->builder, LLVMIntSGE, idx64, cnt, "dka.ge"), "dka.oob");
+                        emit_runtime_check(g, oob, expr->loc, "Dict.KeyAt index out of range");
+                        LLVMValueRef safe_idx = LLVMBuildSelect(g->builder, oob,
+                            LLVMConstInt(i64, 0, 0), idx64, "dka.sidx");
+                        LLVMValueRef kp = LLVMBuildStructGEP2(g->builder, g->dict_struct_type, dp, 2, "dka.kp");
+                        LLVMValueRef ks = LLVMBuildLoad2(g->builder, LLVMPointerType(i8ptr, 0), kp, "dka.ks");
+                        LLVMValueRef ks64 = LLVMBuildBitCast(g->builder, ks, LLVMPointerType(i64, 0), "dka.ks64");
+                        LLVMValueRef kslot = LLVMBuildInBoundsGEP2(g->builder, i64, ks64, &safe_idx, 1, "dka.slot");
+                        LLVMValueRef kval = load_collection_slot_value(g, key_type, kslot);
+                        if (key_type && is_rc_managed_type(key_type))
+                            emit_rc_retain_for_type(g, key_type, kval);
+                        emit_release_owned_call_temp(g, callee_d->member.object, raw, locals);
+                        return kval;
+                    }
+
                     if (mname.len == 11 && memcmp(mname.str, "ContainsKey", 11) == 0 && expr->call.args.count == 1) {
                         LLVMValueRef search = coerce_dict_key(g, emit_expr(g, expr->call.args.items[0], locals), dict_key_type(g, dict_type));
                         LLVMValueRef found = emit_dict_find(g, dict_type, raw, search);

@@ -215,6 +215,10 @@ static zan_type_t *builtin_call_result_type(zan_checker_t *c, zan_type_t *recv,
     return c->binder->type_nint;
   if (strcmp(res, "List<string>") == 0)
     return zan_binder_make_list_type(c->binder, c->binder->type_string);
+  if (strcmp(res, "K") == 0 && recv->type_arg_count >= 1)
+    return recv->type_args[0];
+  if (strcmp(res, "V") == 0 && recv->type_arg_count >= 2)
+    return recv->type_args[1];
   if (strcmp(res, "T[]") == 0) {
     zan_type_t *elem = recv->type_arg_count > 0 ? recv->type_args[0] : NULL;
     if (!elem)

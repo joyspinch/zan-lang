@@ -1010,6 +1010,11 @@ static zan_type_t *builtin_member_result_type(zan_irgen_t *g, zan_type_t *rt,
     if (strcmp(res, "bool") == 0) return g->binder->type_bool;
     /* the element type comes from the receiver: List<T>.ToArray -> T[],
      * Dictionary<K,V>.Keys -> List<K> */
+    if (strcmp(res, "void") == 0) return g->binder->type_void;
+    if (strcmp(res, "K") == 0 && rt->type_arg_count >= 1)
+        return rt->type_args[0];
+    if (strcmp(res, "V") == 0 && rt->type_arg_count >= 2)
+        return rt->type_args[1];
     if (strcmp(res, "T[]") == 0 && rt->type_arg_count == 1)
         return zan_binder_make_array_type(g->binder, rt->type_args[0]);
     if (strcmp(res, "List<K>") == 0 && rt->type_arg_count == 2)
