@@ -669,12 +669,24 @@ LLVMValueRef emit_mdarray_elem_ptr(zan_irgen_t *g, LLVMValueRef arr_ptr,
 /* 复合赋值：目标操作数仅求值一次，防止副作用重复触发 */
 static int ca_synth_counter = 0;
 
+typedef struct {
+  zan_ast_node_t **slots[16];
+  zan_ast_node_t *origs[16];
+  LLVMValueRef vals[16];
+  zan_type_t *types[16];
+  int owned[16];
+  int count;
+  int eh_pushed;
+  int local_base;
+} ca_hoist_ctx_t;
+
 static void ca_hoist_spine(zan_irgen_t *g, zan_ast_node_t **slot,
-                           local_scope_t *locals, int is_root);
+                           local_scope_t *locals, int is_root,
+                           ca_hoist_ctx_t *ctx);
 
 /* 将目标表达式求值入隐藏临时变量，并在原地替换为读取引用 */
 static void ca_replace_with_temp(zan_irgen_t *g, zan_ast_node_t **slot,
-                                 local_scope_t *locals) {
+                                 local_scope_t *locals, ca_hoist_ctx_t *ctx) {
   zan_ast_node_t *node = *slot;
   if (!node)
     return;
@@ -690,35 +702,72 @@ static void ca_replace_with_temp(zan_irgen_t *g, zan_ast_node_t **slot,
   LLVMValueRef alloca = emit_entry_alloca(g, map_type(g, type), nbuf);
   LLVMValueRef val = emit_expr(g, node, locals);
   zan_store_fit(g, val, alloca);
-  local_add(locals, name, alloca, type);
-  locals->vars[locals->count - 1].arc_owned =
+  int is_owned =
       (is_rc_managed_type(type) && expr_yields_owned_rc_value(g, node, locals))
           ? 1
           : 0;
+  local_add(locals, name, alloca, type);
+  if (ctx && ctx->count < 16) {
+    /* 由复合赋值收口路径统一 EH 保护与释放，避免 sync/async 抛异常泄漏 */
+    locals->vars[locals->count - 1].arc_owned = 0;
+    if (is_owned && !g->current_fn_no_runtime &&
+        emit_call_arg_eh_push(g, node, val, locals)) {
+      ctx->eh_pushed++;
+    }
+    int idx = ctx->count++;
+    ctx->slots[idx] = slot;
+    ctx->origs[idx] = node;
+    ctx->vals[idx] = val;
+    ctx->types[idx] = type;
+    ctx->owned[idx] = is_owned;
+  } else {
+    locals->vars[locals->count - 1].arc_owned = is_owned;
+  }
   zan_ast_node_t *id = zan_ast_new(g->arena, AST_IDENTIFIER, node->loc);
   id->ident.name = name;
   *slot = id;
 }
 
+static void ca_hoist_cleanup(zan_irgen_t *g, ca_hoist_ctx_t *ctx,
+                             local_scope_t *locals) {
+  if (!ctx)
+    return;
+  LLVMBasicBlockRef cur_bb = LLVMGetInsertBlock(g->builder);
+  bool live = cur_bb && !LLVMGetBasicBlockTerminator(cur_bb);
+  if (live) {
+    for (int i = 0; i < ctx->eh_pushed; i++)
+      emit_eh_tmp_pop(g);
+    for (int i = ctx->count - 1; i >= 0; i--) {
+      if (ctx->owned[i])
+        emit_rc_release_for_type(g, ctx->types[i], ctx->vals[i]);
+    }
+  }
+  for (int i = ctx->count - 1; i >= 0; i--)
+    *ctx->slots[i] = ctx->origs[i];
+  if (locals && locals->count > ctx->local_base)
+    locals->count = ctx->local_base;
+}
+
 static void ca_hoist_spine(zan_irgen_t *g, zan_ast_node_t **slot,
-                           local_scope_t *locals, int is_root) {
+                           local_scope_t *locals, int is_root,
+                           ca_hoist_ctx_t *ctx) {
   zan_ast_node_t *node = *slot;
   if (!node)
     return;
   switch (node->kind) {
   case AST_INDEX:
     if (is_root) {
-      ca_hoist_spine(g, &node->index.object, locals, 0);
-      ca_hoist_spine(g, &node->index.index, locals, 0);
+      ca_hoist_spine(g, &node->index.object, locals, 0, ctx);
+      ca_hoist_spine(g, &node->index.index, locals, 0, ctx);
     } else {
-      ca_replace_with_temp(g, slot, locals);
+      ca_replace_with_temp(g, slot, locals, ctx);
     }
     return;
   case AST_MEMBER_ACCESS:
     if (is_root) {
-      ca_hoist_spine(g, &node->member.object, locals, 0);
+      ca_hoist_spine(g, &node->member.object, locals, 0, ctx);
     } else {
-      ca_replace_with_temp(g, slot, locals);
+      ca_replace_with_temp(g, slot, locals, ctx);
     }
     return;
   case AST_CALL:
@@ -737,13 +786,21 @@ static void ca_hoist_spine(zan_irgen_t *g, zan_ast_node_t **slot,
         zan_istr_t name = {nm, (uint32_t)len};
         local_add(locals, name, ptr, cty);
         locals->vars[locals->count - 1].byref_slot = 1;
+        if (ctx && ctx->count < 16) {
+          int idx = ctx->count++;
+          ctx->slots[idx] = slot;
+          ctx->origs[idx] = node;
+          ctx->vals[idx] = NULL;
+          ctx->types[idx] = NULL;
+          ctx->owned[idx] = 0;
+        }
         zan_ast_node_t *id = zan_ast_new(g->arena, AST_IDENTIFIER, node->loc);
         id->ident.name = name;
         *slot = id;
         return;
       }
     }
-    ca_replace_with_temp(g, slot, locals);
+    ca_replace_with_temp(g, slot, locals, ctx);
     return;
   case AST_IDENTIFIER:
   case AST_THIS_EXPR:
@@ -755,7 +812,7 @@ static void ca_hoist_spine(zan_irgen_t *g, zan_ast_node_t **slot,
   case AST_NULL_LITERAL:
     return;
   default:
-    ca_replace_with_temp(g, slot, locals);
+    ca_replace_with_temp(g, slot, locals, ctx);
     return;
   }
 }

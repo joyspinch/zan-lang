@@ -1,26 +1,6 @@
-LLVMValueRef emit_expr_assignment(zan_irgen_t *g, zan_ast_node_t *expr,
-            local_scope_t *locals) {
+static LLVMValueRef emit_expr_assignment_body(zan_irgen_t *g,
+            zan_ast_node_t *expr, local_scope_t *locals) {
             LLVMValueRef right;
-            /* 元组解构赋值降解处理 */
-            if (expr->binary.left && expr->binary.left->kind == AST_TUPLE_EXPR) {
-                zan_diag_emit_code(g->diag, DIAG_ERROR, expr->loc, 3007,
-                    "tuple assignment is not supported; use `var (a, b) = rhs` "
-                    "to declare the names");
-                return LLVMConstInt(LLVMInt64TypeInContext(g->ctx), 0, 0);
-            }
-            check_readonly_store(g, expr->binary.left, locals);
-            /* S12：`发布者.事件 += lambda` 且发布者以 this 为根——lambda 弱捕获
-             * this，订阅随订阅者释放自动失效。须在左值提升（ca_hoist_spine 把
-             * 左值换成临时量）之前判定。 */
-            if (expr->binary.compound_base == TK_PLUS && g->current_this &&
-                expr->binary.right && expr->binary.right->kind == AST_BINARY &&
-                expr->binary.right->binary.right &&
-                expr->binary.right->binary.right->kind == AST_LAMBDA &&
-                zan_subscription_rooted_at_this(g, expr->binary.left, locals))
-                g->weak_this_lambda = expr->binary.right->binary.right;
-            /* 复合赋值左值子树单次求值防护 */
-            if (expr->binary.compound_base != TK_EOF)
-                ca_hoist_spine(g, &expr->binary.left, locals, 1);
         {
             zan_type_t *lt = assign_lhs_type(g, expr->binary.left, locals);
             check_implicit_narrowing(g, lt,
@@ -234,6 +214,9 @@ binding_lowered:
         } else if (expr->binary.left->kind == AST_INDEX) {
             /* arr[i] = value */
             zan_ast_node_t *arr_expr = expr->binary.left->index.object;
+            int right_eh = (!g->current_fn_no_runtime)
+                ? emit_call_arg_eh_push(g, expr->binary.right, right, locals)
+                : 0;
             /* 索引赋值 obj[i] = v 降解为实例的索引器 setter 调用 */
             {
                 zan_type_t *oist = infer_expr_type(g, arr_expr, locals);
@@ -262,17 +245,17 @@ binding_lowered:
                                     LLVMBuildStore(g->builder, recv_val, rslot);
                                     call_args[0] = rslot;
                                 }
-                                int recv_eh_pushed = 0;
-                                if (oist->kind == TYPE_CLASS &&
-                                    !expr_is_local_ident(arr_expr, locals) &&
-                                    expr_yields_owned_rc_value(g, arr_expr, locals) &&
-                                    LLVMGetTypeKind(LLVMTypeOf(recv_val)) == LLVMPointerTypeKind) {
-                                    emit_eh_tmp_push(g, recv_val);
-                                    recv_eh_pushed = 1;
-                                }
+                                int recv_eh_pushed = (!g->current_fn_no_runtime &&
+                                    oist->kind == TYPE_CLASS)
+                                    ? emit_call_arg_eh_push(g, arr_expr, recv_val, locals)
+                                    : 0;
                                 call_args[1] = emit_arg_typed(g, expr->binary.left->index.index,
                                     method_param_type_at(g, op_sym,
                                         op_index_param_offset(op_sym), NULL, arr_expr, locals), locals);
+                                int idx_eh_pushed = (!g->current_fn_no_runtime)
+                                    ? emit_call_arg_eh_push(g, expr->binary.left->index.index,
+                                                            call_args[1], locals)
+                                    : 0;
                                 zan_type_t *vt = method_param_type_at(g, op_sym,
                                     op_index_param_offset(op_sym) + 1, NULL, arr_expr, locals);
                                 LLVMValueRef varg = right;
@@ -292,7 +275,9 @@ binding_lowered:
                                     oist->sym, op_sym, mfn, mft, call_args, 3,
                                     gctx_arg, cn);
                                 result = coerce_generic_result(g, result, op_sym, oist);
+                                if (idx_eh_pushed) emit_eh_tmp_pop(g);
                                 if (recv_eh_pushed) emit_eh_tmp_pop(g);
+                                if (right_eh) emit_eh_tmp_pop(g);
                                 emit_release_owned_call_temp(g, arr_expr, recv_val, locals);
                                 emit_release_owned_call_temp(g, expr->binary.left->index.index, call_args[1], locals);
                                 emit_release_owned_call_temp(g, expr->binary.right, call_args[2], locals);
@@ -347,6 +332,7 @@ binding_lowered:
                         zan_attach_noalias_md(g, st, na_scope);
                     if (!bce_ok)
                         emit_oob_store_finish(g, sp_do, sp_end);
+                    if (right_eh) emit_eh_tmp_pop(g);
                     return right;
                 }
                 if (is_inline_array_type(sot)) {
@@ -395,6 +381,7 @@ binding_lowered:
                         LLVMSetAlignment(st, zan_span_elem_align(g, elem_llvm));
                         if (!safe)
                             emit_oob_store_finish(g, ia_do, ia_end);
+                        if (right_eh) emit_eh_tmp_pop(g);
                         return right;
                     }
                 }
@@ -425,6 +412,7 @@ binding_lowered:
                         }
                         LLVMValueRef upd = LLVMBuildInsertElement(g->builder, cur, sv, idx, "vecs.ins");
                         LLVMBuildStore(g->builder, upd, ptr);
+                        if (right_eh) emit_eh_tmp_pop(g);
                         return right;
                     }
                 }
@@ -452,6 +440,7 @@ binding_lowered:
                     emit_dict_value_set(g, local->type, raw, key, right,
                         expr->binary.left->index.index, expr->binary.right,
                         locals);
+                    if (right_eh) emit_eh_tmp_pop(g);
                     return right;
                 } else if (local && local->type && type_named(local->type, "List", 4)) {
                     LLVMTypeRef i8ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
@@ -647,6 +636,7 @@ binding_lowered:
                             }
                             emit_dict_value_set(g, fsym->type, arr_ptr, key, right,
                                 expr->binary.left->index.index, expr->binary.right, locals);
+                            if (right_eh) emit_eh_tmp_pop(g);
                             return right;
                         } else if (fsym->type && fsym->type->kind == TYPE_STRING) {
                             LLVMTypeRef i8 = LLVMInt8TypeInContext(g->ctx);
@@ -728,6 +718,10 @@ binding_lowered:
                 zan_type_t *at = member_access_field_type(g, locals, arr_expr);
                 if (at) {
                     LLVMValueRef arr_ptr = emit_expr(g, arr_expr, locals);
+                    LLVMValueRef arr_orig = arr_ptr;
+                    int arr_eh = (!g->current_fn_no_runtime)
+                        ? emit_call_arg_eh_push(g, arr_expr, arr_orig, locals)
+                        : 0;
                     LLVMValueRef idx = (at->kind == TYPE_ARRAY && at->array_rank > 1)
                         ? NULL : emit_expr(g, expr->binary.left->index.index, locals);
                     if (type_named(at, "List", 4)) {
@@ -845,12 +839,17 @@ binding_lowered:
                         }
                         emit_oob_store_finish(g, ar_do, ar_end);
                     }
+                    if (arr_eh) emit_eh_tmp_pop(g);
+                    emit_release_owned_call_temp(g, arr_expr, arr_orig, locals);
                 }
             } else {
                 zan_type_t *at = infer_expr_type(g, arr_expr, locals);
                 if (at && type_named(at, "Dict", 4)) {
                     LLVMTypeRef i8ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
                     LLVMValueRef arr_ptr = emit_expr(g, arr_expr, locals);
+                    int arr_eh = (!g->current_fn_no_runtime)
+                        ? emit_call_arg_eh_push(g, arr_expr, arr_ptr, locals)
+                        : 0;
                     LLVMValueRef idx = emit_expr(g, expr->binary.left->index.index, locals);
                     zan_type_t *kt = dict_key_type(g, at);
                     LLVMValueRef key = idx;
@@ -867,12 +866,17 @@ binding_lowered:
                     }
                     emit_dict_value_set(g, at, arr_ptr, key, right,
                         expr->binary.left->index.index, expr->binary.right, locals);
+                    if (arr_eh) emit_eh_tmp_pop(g);
+                    if (right_eh) emit_eh_tmp_pop(g);
                     emit_release_owned_call_temp(g, arr_expr, arr_ptr, locals);
                     return right;
                 } else if (at && type_named(at, "List", 4)) {
                     /* 多层级联索引写入：基表达式读取与深层寻址 */
                     LLVMTypeRef i64t = LLVMInt64TypeInContext(g->ctx);
                     LLVMValueRef arr_ptr = emit_expr(g, arr_expr, locals);
+                    int arr_eh = (!g->current_fn_no_runtime)
+                        ? emit_call_arg_eh_push(g, arr_expr, arr_ptr, locals)
+                        : 0;
                     LLVMValueRef list_ptr = LLVMBuildBitCast(g->builder, arr_ptr,
                         LLVMPointerType(g->list_struct_type, 0), "lptr");
                     LLVMValueRef count = LLVMBuildLoad2(g->builder, i64t,
@@ -892,12 +896,17 @@ binding_lowered:
                     emit_collection_slot_store(g, container_elem_type(at), list_slot_type(g, container_elem_type(at)), slot_ptr,
                         right, expr->binary.right, locals, 1);
                     emit_oob_store_finish(g, le_do, le_end);
+                    if (arr_eh) emit_eh_tmp_pop(g);
                     emit_release_owned_call_temp(g, arr_expr, arr_ptr, locals);
                 } else if (at && at->kind == TYPE_ARRAY) {
                     LLVMTypeRef elem_llvm = at->element_type
                         ? map_type(g, at->element_type)
                         : LLVMInt64TypeInContext(g->ctx);
                     LLVMValueRef arr_ptr = emit_expr(g, arr_expr, locals);
+                    LLVMValueRef arr_orig = arr_ptr;
+                    int arr_eh = (!g->current_fn_no_runtime)
+                        ? emit_call_arg_eh_push(g, arr_expr, arr_orig, locals)
+                        : 0;
                     LLVMValueRef elem_ptr = NULL;
                     LLVMValueRef idx_1d = NULL;
                     LLVMValueRef ar_oob = LLVMConstInt(LLVMInt1TypeInContext(g->ctx), 0, 0);
@@ -945,16 +954,21 @@ binding_lowered:
                         zan_store_fit(g, stored, elem_ptr);
                     }
                     emit_oob_store_finish(g, ar_do, ar_end);
-                    emit_release_owned_call_temp(g, arr_expr, arr_ptr, locals);
+                    if (arr_eh) emit_eh_tmp_pop(g);
+                    emit_release_owned_call_temp(g, arr_expr, arr_orig, locals);
                 } else {
                     zan_diag_emit_code(g->diag, DIAG_ERROR, expr->binary.left->loc, 3008,
                         "cannot assign through this indexed expression");
                 }
             }
+            if (right_eh) emit_eh_tmp_pop(g);
         } else if (expr->binary.left->kind == AST_MEMBER_ACCESS) {
             /* obj.Field = value */
             zan_ast_node_t *obj_expr = expr->binary.left->member.object;
             bool stored = false;
+            int right_eh = (!g->current_fn_no_runtime)
+                ? emit_call_arg_eh_push(g, expr->binary.right, right, locals)
+                : 0;
             if (obj_expr->kind == AST_IDENTIFIER &&
                 obj_expr->ident.name.len == 7 &&
                 memcmp(obj_expr->ident.name.str, "Console", 7) == 0 &&
@@ -962,14 +976,17 @@ binding_lowered:
                 zan_istr_t mn = expr->binary.left->member.name;
                 if (mn.len == 15 && memcmp(mn.str, "ForegroundColor", 15) == 0) {
                     emit_console_color(g, right, 0);
+                    if (right_eh) emit_eh_tmp_pop(g);
                     return right;
                 }
                 if (mn.len == 15 && memcmp(mn.str, "BackgroundColor", 15) == 0) {
                     emit_console_color(g, right, 1);
+                    if (right_eh) emit_eh_tmp_pop(g);
                     return right;
                 }
                 if (mn.len == 5 && memcmp(mn.str, "Title", 5) == 0) {
                     emit_console_title(g, right);
+                    if (right_eh) emit_eh_tmp_pop(g);
                     emit_release_owned_call_temp(g, expr->binary.right, right, locals);
                     return right;
                 }
@@ -981,6 +998,7 @@ binding_lowered:
                     zan_type_t *sinst = static_access_inst(g, obj_expr);
                     zan_symbol_t *setter = property_setter_sym(g, fs);
                     if (setter) {
+                        if (right_eh) { emit_eh_tmp_pop(g); right_eh = 0; }
                         emit_property_setter_call(g, setter,
                             sinst ? sinst : cs->type, NULL,
                             right, obj_expr, expr->binary.right, locals);
@@ -1020,6 +1038,7 @@ binding_lowered:
                         zan_symbol_t *setter = property_setter_sym(g, psym);
                         if (setter && st) {
                             LLVMValueRef struct_ptr = struct_base_ptr(g, local, st);
+                            if (right_eh) { emit_eh_tmp_pop(g); right_eh = 0; }
                             emit_property_setter_call(g, setter, local->type,
                                 struct_ptr, right, obj_expr,
                                 expr->binary.right, locals);
@@ -1074,6 +1093,7 @@ binding_lowered:
                                 LLVMValueRef sptr = LLVMBuildBitCast(g->builder, ep,
                                     LLVMPointerType(st, 0), "ep.s");
                                 if (setter) {
+                                    if (right_eh) { emit_eh_tmp_pop(g); right_eh = 0; }
                                     emit_property_setter_call(g, setter, et, sptr,
                                         right, obj_expr, expr->binary.right, locals);
                                 } else {
@@ -1108,6 +1128,7 @@ binding_lowered:
                             LLVMValueRef rval = emit_guarded_member_object(
                                 g, expr->binary.left, locals);
                             /* The setter helper consumes the owned receiver temporary. */
+                            if (right_eh) { emit_eh_tmp_pop(g); right_eh = 0; }
                             emit_property_setter_call(g, setter, rct, rval,
                                 right, obj_expr, expr->binary.right, locals);
                             stored = true;
@@ -1188,10 +1209,15 @@ binding_lowered:
                         (int)obj_expr->ident.name.len, obj_expr->ident.name.str);
                 }
             }
+            if (right_eh) emit_eh_tmp_pop(g);
         } else if (expr->binary.left->kind == AST_CALL &&
                    call_returns_ref(g, expr->binary.left, locals)) {
             zan_type_t *lt = infer_expr_type(g, expr->binary.left, locals);
+            int right_eh = (!g->current_fn_no_runtime)
+                ? emit_call_arg_eh_push(g, expr->binary.right, right, locals)
+                : 0;
             LLVMValueRef ref_ptr = emit_ref_lvalue_ptr(g, expr->binary.left, locals);
+            if (right_eh) emit_eh_tmp_pop(g);
             if (ref_ptr && lt) {
                 LLVMTypeRef elem_llvm = map_type(g, lt);
                 if (LLVMTypeOf(ref_ptr) != LLVMPointerType(elem_llvm, 0))
@@ -1228,6 +1254,36 @@ binding_lowered:
         }
         return right;
     return LLVMConstInt(LLVMInt32TypeInContext(g->ctx), 0, 0);
+}
+
+LLVMValueRef emit_expr_assignment(zan_irgen_t *g, zan_ast_node_t *expr,
+            local_scope_t *locals) {
+    /* 元组解构赋值降解处理 */
+    if (expr->binary.left && expr->binary.left->kind == AST_TUPLE_EXPR) {
+        zan_diag_emit_code(g->diag, DIAG_ERROR, expr->loc, 3007,
+            "tuple assignment is not supported; use `var (a, b) = rhs` "
+            "to declare the names");
+        return LLVMConstInt(LLVMInt64TypeInContext(g->ctx), 0, 0);
+    }
+    check_readonly_store(g, expr->binary.left, locals);
+    /* S12：`发布者.事件 += lambda` 且发布者以 this 为根——lambda 弱捕获
+     * this，订阅随订阅者释放自动失效。须在左值提升（ca_hoist_spine 把
+     * 左值换成临时量）之前判定。 */
+    if (expr->binary.compound_base == TK_PLUS && g->current_this &&
+        expr->binary.right && expr->binary.right->kind == AST_BINARY &&
+        expr->binary.right->binary.right &&
+        expr->binary.right->binary.right->kind == AST_LAMBDA &&
+        zan_subscription_rooted_at_this(g, expr->binary.left, locals))
+        g->weak_this_lambda = expr->binary.right->binary.right;
+    ca_hoist_ctx_t ca_ctx;
+    memset(&ca_ctx, 0, sizeof(ca_ctx));
+    ca_ctx.local_base = locals ? locals->count : 0;
+    /* 复合赋值左值子树单次求值防护 */
+    if (expr->binary.compound_base != TK_EOF)
+        ca_hoist_spine(g, &expr->binary.left, locals, 1, &ca_ctx);
+    LLVMValueRef res = emit_expr_assignment_body(g, expr, locals);
+    ca_hoist_cleanup(g, &ca_ctx, locals);
+    return res;
 }
 LLVMValueRef emit_expr_call(zan_irgen_t *g, zan_ast_node_t *expr,
         local_scope_t *locals);

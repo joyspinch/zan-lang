@@ -611,12 +611,17 @@ static void emit_user_method_bodies(zan_irgen_t *g, method_body_work_t *work,
                     LLVMValueRef *cargs = (LLVMValueRef *)malloc(
                         sizeof(LLVMValueRef) * (size_t)(argc + (need_gctx ? 1 : 0)));
                     cargs[0] = thisv;
+                    int eh_pushed = 0;
                     for (int ai = 0; ai < init_args->count; ai++) {
                         zan_ast_node_t *param =
                             target->decl->method_decl.params.items[ai];
                         zan_type_t *pt = resolve_type_ctx(g, param->param.type);
                         cargs[ai + 1] = emit_arg_typed(
                             g, init_args->items[ai], pt, locals);
+                        if (!g->current_fn_no_runtime &&
+                            emit_call_arg_eh_push(g, init_args->items[ai],
+                                                  cargs[ai + 1], locals))
+                            eh_pushed++;
                     }
                     if (need_gctx) {
                         LLVMValueRef gctx_arg = NULL;
@@ -635,6 +640,8 @@ static void emit_user_method_bodies(zan_irgen_t *g, method_body_work_t *work,
                     coerce_args_to_params(g, target_fn_type, cargs, argc);
                     zan_call2(g->builder, target_fn_type, target_fn,
                               cargs, (unsigned)argc, "");
+                    for (int ei = 0; ei < eh_pushed; ei++)
+                        emit_eh_tmp_pop(g);
                     initializer_target_called = true;
                     for (int ai = 0; ai < init_args->count; ai++)
                         emit_release_owned_call_temp(

@@ -19,7 +19,14 @@ LLVMValueRef emit_user_conversion(zan_irgen_t *g, zan_type_t *from_type,
     if (LLVMTypeOf(arg) != p0t)
       arg = coerce_int_to(g, arg, p0t);
   }
-  return zan_call_with_gctx(g, mft, mfn, &arg, 1, gctx_arg, "uc");
+  int arg_eh = (!g->current_fn_no_runtime)
+                   ? emit_call_arg_eh_push(g, val_expr, val, locals)
+                   : 0;
+  LLVMValueRef res = zan_call_with_gctx(g, mft, mfn, &arg, 1, gctx_arg, "uc");
+  if (arg_eh)
+    emit_eh_tmp_pop(g);
+  emit_release_owned_call_temp(g, val_expr, val, locals);
+  return res;
 }
 
 /* (nint)SomeMethod 原生回调函数指针转换 */
@@ -294,6 +301,7 @@ LLVMValueRef emit_expr_cast_expr(zan_irgen_t *g, zan_ast_node_t *expr,
          * "强转失败静默给默认值"缺陷本体。null 或类型匹配均
          * 保留同一个 val，合流无需 phi。 */
         LLVMPositionBuilderAtEnd(g->builder, cast_bad);
+        emit_release_owned_call_temp(g, expr->cast.expr, val, locals);
         emit_cast_throw(g, expr->loc,
                         "InvalidCastException: object is not an instance of "
                         "the target type");
