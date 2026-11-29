@@ -596,22 +596,42 @@ static bool class_has_static_property(zan_binder_t *b, zan_symbol_t *cls,
 static void validate_interface_contract(zan_binder_t *b, zan_symbol_t *cls,
                                         zan_ast_node_t *iface, zan_type_t *inst,
                                         int depth) {
+  if (!iface || depth > 64)
+    return;
   zan_ast_list_t *bind_tps = NULL;
   zan_type_t **bind_args = NULL;
   zan_ast_list_t combined_tps;
   zan_ast_list_init(&combined_tps);
-  zan_type_t *combined_args[32];
+  zan_type_t *combined_args_inline[32];
+  zan_type_t **combined_args = combined_args_inline;
+  int combined_cap = 32;
   int combined_n = 0;
   if (inst && inst->type_arg_count > 0 &&
       inst->type_arg_count == iface->type_decl.type_params.count) {
-    for (int k = 0; k < inst->type_arg_count && combined_n < 32; k++) {
+    for (int k = 0; k < inst->type_arg_count; k++) {
+      if (combined_n >= combined_cap) {
+        int ncap = combined_cap * 2;
+        zan_type_t **na;
+        if (combined_args == combined_args_inline) {
+          na = (zan_type_t **)malloc((size_t)ncap * sizeof(zan_type_t *));
+          if (!na)
+            zan_host_oom();
+          memcpy(na, combined_args_inline,
+                 (size_t)combined_n * sizeof(zan_type_t *));
+        } else {
+          na = (zan_type_t **)realloc(combined_args,
+                                      (size_t)ncap * sizeof(zan_type_t *));
+          if (!na)
+            zan_host_oom();
+        }
+        combined_args = na;
+        combined_cap = ncap;
+      }
       zan_ast_list_push(&combined_tps, iface->type_decl.type_params.items[k],
                         b->arena);
       combined_args[combined_n++] = inst->type_args[k];
     }
   }
-  if (!iface || depth > 64)
-    return;
   zan_scope_t *saved = b->current_scope;
   int tp_count = iface->type_decl.type_params.count;
   b->current_scope = scope_new(b->arena, saved);
@@ -638,7 +658,25 @@ static void validate_interface_contract(zan_binder_t *b, zan_symbol_t *cls,
             "interface '%.*s'",
             (int)cls->name.len, cls->name.str, (int)aname.len, aname.str,
             (int)iface->type_decl.name.len, iface->type_decl.name.str);
-      } else if (combined_n < 32) {
+      } else {
+        if (combined_n >= combined_cap) {
+          int ncap = combined_cap * 2;
+          zan_type_t **na;
+          if (combined_args == combined_args_inline) {
+            na = (zan_type_t **)malloc((size_t)ncap * sizeof(zan_type_t *));
+            if (!na)
+              zan_host_oom();
+            memcpy(na, combined_args_inline,
+                   (size_t)combined_n * sizeof(zan_type_t *));
+          } else {
+            na = (zan_type_t **)realloc(combined_args,
+                                        (size_t)ncap * sizeof(zan_type_t *));
+            if (!na)
+              zan_host_oom();
+          }
+          combined_args = na;
+          combined_cap = ncap;
+        }
         zan_ast_node_t *id = zan_ast_new(b->arena, AST_IDENTIFIER, im->loc);
         id->ident.name = aname;
         zan_ast_list_push(&combined_tps, id, b->arena);
@@ -718,6 +756,8 @@ static void validate_interface_contract(zan_binder_t *b, zan_symbol_t *cls,
       validate_interface_contract(b, cls, base->decl, base_inst, depth + 1);
     }
   }
+  if (combined_args != combined_args_inline)
+    free(combined_args);
   b->current_scope = saved;
 }
 

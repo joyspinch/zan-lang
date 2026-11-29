@@ -684,8 +684,11 @@ void emit_raii_drop_value_at(zan_irgen_t *g, zan_type_t *type,
   }
 
   /* 2. Drop nested RAII struct fields in reverse declaration order. */
-  int fidxs[128];
-  zan_type_t *ftypes[128];
+  int fidxs_inline[64];
+  zan_type_t *ftypes_inline[64];
+  int *fidxs = fidxs_inline;
+  zan_type_t **ftypes = ftypes_inline;
+  int fcap = 64;
   int fcount = 0;
   int fi = 0;
   for (int i = 0; i < sym->member_count; i++) {
@@ -693,7 +696,28 @@ void emit_raii_drop_value_at(zan_irgen_t *g, zan_type_t *type,
     if (!m || m->kind != SYM_FIELD || field_member_is_static(m))
       continue;
     zan_type_t *ft = subst_type_param_deep(g, m->type, type);
-    if (fcount < 128 && struct_needs_raii_drop(g, ft, 0)) {
+    if (struct_needs_raii_drop(g, ft, 0)) {
+      if (fcount >= fcap) {
+        int ncap = fcap * 2;
+        int *ni;
+        zan_type_t **nt;
+        if (fidxs == fidxs_inline) {
+          ni = (int *)malloc((size_t)ncap * sizeof(int));
+          nt = (zan_type_t **)malloc((size_t)ncap * sizeof(zan_type_t *));
+          if (!ni || !nt)
+            abort();
+          memcpy(ni, fidxs_inline, (size_t)fcount * sizeof(int));
+          memcpy(nt, ftypes_inline, (size_t)fcount * sizeof(zan_type_t *));
+        } else {
+          ni = (int *)realloc(fidxs, (size_t)ncap * sizeof(int));
+          nt = (zan_type_t **)realloc(ftypes, (size_t)ncap * sizeof(zan_type_t *));
+          if (!ni || !nt)
+            abort();
+        }
+        fidxs = ni;
+        ftypes = nt;
+        fcap = ncap;
+      }
       fidxs[fcount] = fi;
       ftypes[fcount] = ft;
       fcount++;
@@ -704,6 +728,10 @@ void emit_raii_drop_value_at(zan_irgen_t *g, zan_type_t *type,
     LLVMValueRef fptr =
         emit_field_ptr(g, sym, st, typed_slot, fidxs[i], "drop.fld");
     emit_raii_drop_value_at(g, ftypes[i], fptr, is_volatile);
+  }
+  if (fidxs != fidxs_inline) {
+    free(fidxs);
+    free(ftypes);
   }
 
   /* 3. Release any ARC-managed fields inside this struct (and zero them). */

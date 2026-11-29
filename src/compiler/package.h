@@ -105,6 +105,7 @@ typedef struct {
   char *lock_file; /* zan.lock */
   zan_package_t **resolved;
   int resolved_count;
+  int resolved_cap;
 } zan_pkg_registry_t;
 
 void zan_pkg_init(zan_pkg_registry_t *reg, const char *project_dir);

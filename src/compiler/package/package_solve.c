@@ -121,9 +121,62 @@ typedef struct {
 } zan_solver_entry_t;
 
 typedef struct {
-  zan_solver_entry_t entries[256];
+  zan_solver_entry_t *entries;
   int entry_count;
+  int entry_cap;
 } zan_diamond_solver_t;
+
+typedef struct {
+  char (*names)[128];
+  int count;
+  int cap;
+} zan_seen_pkgs_t;
+
+static void pkg_registry_ensure_resolved(zan_pkg_registry_t *reg) {
+  if (!reg->resolved) {
+    reg->resolved_cap = 32;
+    reg->resolved = (zan_package_t **)calloc((size_t)reg->resolved_cap,
+                                             sizeof(zan_package_t *));
+    if (!reg->resolved)
+      zan_host_oom();
+    reg->resolved_count = 0;
+    return;
+  }
+  if (reg->resolved_cap <= 0)
+    reg->resolved_cap = reg->resolved_count > 32 ? reg->resolved_count : 32;
+  if (reg->resolved_count >= reg->resolved_cap) {
+    int ncap = reg->resolved_cap * 2;
+    zan_package_t **nr = (zan_package_t **)realloc(
+        reg->resolved, (size_t)ncap * sizeof(zan_package_t *));
+    if (!nr)
+      zan_host_oom();
+    memset(nr + reg->resolved_cap, 0,
+           (size_t)(ncap - reg->resolved_cap) * sizeof(zan_package_t *));
+    reg->resolved = nr;
+    reg->resolved_cap = ncap;
+  }
+}
+
+static bool seen_pkgs_contains(const zan_seen_pkgs_t *seen, const char *name) {
+  for (int i = 0; i < seen->count; i++) {
+    if (strcmp(seen->names[i], name) == 0)
+      return true;
+  }
+  return false;
+}
+
+static void seen_pkgs_add(zan_seen_pkgs_t *seen, const char *name) {
+  if (seen->count >= seen->cap) {
+    int ncap = seen->cap ? seen->cap * 2 : 32;
+    char (*nn)[128] = (char (*)[128])realloc(seen->names, (size_t)ncap * 128);
+    if (!nn)
+      zan_host_oom();
+    seen->names = nn;
+    seen->cap = ncap;
+  }
+  snprintf(seen->names[seen->count], 128, "%s", name);
+  seen->count++;
+}
 
 static zan_solver_entry_t *solver_find_entry(zan_diamond_solver_t *solver,
                                              const char *name) {
@@ -142,8 +195,15 @@ solver_get_or_create_entry(zan_diamond_solver_t *solver, const char *name) {
   zan_solver_entry_t *e = solver_find_entry(solver, name);
   if (e)
     return e;
-  if (solver->entry_count >= 256)
-    return NULL;
+  if (solver->entry_count >= solver->entry_cap) {
+    int ncap = solver->entry_cap ? solver->entry_cap * 2 : 32;
+    zan_solver_entry_t *ne = (zan_solver_entry_t *)realloc(
+        solver->entries, (size_t)ncap * sizeof(zan_solver_entry_t));
+    if (!ne)
+      zan_host_oom();
+    solver->entries = ne;
+    solver->entry_cap = ncap;
+  }
   e = &solver->entries[solver->entry_count++];
   memset(e, 0, sizeof(*e));
   strncpy(e->name, name, sizeof(e->name) - 1);
@@ -201,7 +261,7 @@ static bool solver_add_constraint(zan_diamond_solver_t *solver,
 }
 
 static bool zan_pkg_resolve_seen(zan_pkg_registry_t *reg, zan_package_t *root,
-                                 char (*seen)[128], int *seen_count,
+                                 zan_seen_pkgs_t *seen,
                                  zan_diamond_solver_t *solver) {
   bool all_ok = true;
   for (int i = 0; i < root->dep_count; i++) {
@@ -255,7 +315,8 @@ static bool zan_pkg_resolve_seen(zan_pkg_registry_t *reg, zan_package_t *root,
         strncpy(entry->checksum, computed_hash, sizeof(entry->checksum) - 1);
       }
 
-      if (reg->resolved && reg->resolved_count < 256) {
+      if (reg) {
+        pkg_registry_ensure_resolved(reg);
         bool already_resolved = false;
         for (int r = 0; r < reg->resolved_count; r++) {
           if (reg->resolved[r] &&
@@ -282,6 +343,8 @@ static bool zan_pkg_resolve_seen(zan_pkg_registry_t *reg, zan_package_t *root,
         }
         if (!already_resolved) {
           zan_package_t *rp = (zan_package_t *)calloc(1, sizeof(zan_package_t));
+          if (!rp)
+            zan_host_oom();
           strncpy(rp->name, fetched_pkg.name, sizeof(rp->name) - 1);
           if (dep->source[0])
             strncpy(rp->source, dep->source, sizeof(rp->source) - 1);
@@ -296,27 +359,15 @@ static bool zan_pkg_resolve_seen(zan_pkg_registry_t *reg, zan_package_t *root,
 
       /* 5. 递归遍历子依赖树 */
       if (fetched_pkg.dep_count > 0) {
-        bool seen_before = false;
-        for (int s = 0; s < *seen_count; s++) {
-          if (strcmp(seen[s], fetched_pkg.name) == 0) {
-            seen_before = true;
-            break;
-          }
-        }
-        if (seen_before) {
+        if (seen_pkgs_contains(seen, fetched_pkg.name)) {
           fprintf(stderr,
                   "note: '%s' is already resolved (shared dependency "
                   "or dependency cycle); skipping its subtree\n",
                   fetched_pkg.name);
-        } else if (*seen_count < 256) {
-          snprintf(seen[*seen_count], 128, "%s", fetched_pkg.name);
-          (*seen_count)++;
-          if (!zan_pkg_resolve_seen(reg, &fetched_pkg, seen, seen_count,
-                                    solver))
-            all_ok = false;
         } else {
-          fprintf(stderr, "error: dependency chain deeper than 256 packages\n");
-          all_ok = false;
+          seen_pkgs_add(seen, fetched_pkg.name);
+          if (!zan_pkg_resolve_seen(reg, &fetched_pkg, seen, solver))
+            all_ok = false;
         }
       }
       zan_pkg_destroy(&fetched_pkg);
@@ -330,14 +381,15 @@ static bool zan_pkg_resolve_seen(zan_pkg_registry_t *reg, zan_package_t *root,
 }
 
 bool zan_pkg_resolve(zan_pkg_registry_t *reg, zan_package_t *root) {
-  char seen[256][128];
-  int seen_count = 0;
+  zan_seen_pkgs_t seen = {NULL, 0, 0};
   if (root->name[0]) {
-    snprintf(seen[seen_count++], 128, "%s", root->name);
+    seen_pkgs_add(&seen, root->name);
   }
-  zan_diamond_solver_t solver;
-  memset(&solver, 0, sizeof(solver));
-  return zan_pkg_resolve_seen(reg, root, seen, &seen_count, &solver);
+  zan_diamond_solver_t solver = {NULL, 0, 0};
+  bool ok = zan_pkg_resolve_seen(reg, root, &seen, &solver);
+  free(seen.names);
+  free(solver.entries);
+  return ok;
 }
 
 char **zan_pkg_get_sources(zan_pkg_registry_t *reg, int *out_count) {
@@ -391,21 +443,12 @@ static bool add_locked_pkg(zan_pkg_registry_t *reg, const char *name,
             ver_str, name);
     return false;
   }
-  if (!reg->resolved) {
-    reg->resolved = (zan_package_t **)calloc(256, sizeof(zan_package_t *));
-    if (!reg->resolved)
-      zan_host_oom();
-    reg->resolved_count = 0;
-  }
+  pkg_registry_ensure_resolved(reg);
   for (int i = 0; i < reg->resolved_count; i++) {
     if (reg->resolved[i] && strcmp(reg->resolved[i]->name, name) == 0) {
       fprintf(stderr, "error: duplicate package '%s' in lock file\n", name);
       return false;
     }
-  }
-  if (reg->resolved_count >= 256) {
-    fprintf(stderr, "error: lock file contains too many packages (>256)\n");
-    return false;
   }
   zan_package_t *pkg = (zan_package_t *)calloc(1, sizeof(zan_package_t));
   if (!pkg)

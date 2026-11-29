@@ -757,7 +757,9 @@ static void pkg_registry_init(zan_pkg_registry_t *reg,
   size_t dlen = strlen(project_dir);
   reg->cache_dir = (char *)malloc(dlen + 32);
   reg->lock_file = (char *)malloc(dlen + 16);
-  reg->resolved = (zan_package_t **)calloc(256, sizeof(zan_package_t *));
+  reg->resolved_cap = 32;
+  reg->resolved =
+      (zan_package_t **)calloc((size_t)reg->resolved_cap, sizeof(zan_package_t *));
   if (!reg->cache_dir || !reg->lock_file || !reg->resolved)
     zan_host_oom();
   snprintf(reg->cache_dir, dlen + 32, "%s" PATH_SEP ".zan-packages",

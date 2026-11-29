@@ -124,11 +124,16 @@ case AST_NEW_EXPR: {
       (!factory_init && !expr->new_expr.is_array && type && type->sym)
           ? ctor_arg_count(c, expr, type->sym)
           : 0;
-  zan_type_t *ctor_arg_types[256];
-  if (ctor_argc > 256)
-    ctor_argc = 256;
-  for (int k = 0; k < ctor_argc; k++)
-    ctor_arg_types[k] = NULL;
+  zan_type_t *ctor_arg_types_inline[64];
+  zan_type_t **ctor_arg_types = ctor_arg_types_inline;
+  if (ctor_argc > 64) {
+    ctor_arg_types = (zan_type_t **)zan_arena_alloc(
+        c->binder->arena, (size_t)ctor_argc * sizeof(zan_type_t *));
+    memset(ctor_arg_types, 0, (size_t)ctor_argc * sizeof(zan_type_t *));
+  } else {
+    for (int k = 0; k < ctor_argc; k++)
+      ctor_arg_types[k] = NULL;
+  }
 
   zan_ast_list_t *init_lists[2] = {&expr->new_expr.args,
                                    &expr->new_expr.arg_inits};
