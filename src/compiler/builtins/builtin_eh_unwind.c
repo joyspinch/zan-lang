@@ -362,11 +362,21 @@ LLVMValueRef get_eh_tid_name_fn(zan_irgen_t *g) {
   return fn;
 }
 
+static void emit_eh_tmp_push_body(zan_irgen_t *g, LLVMValueRef val) {
+  LLVMTypeRef i32t = LLVMInt32TypeInContext(g->ctx);
+  LLVMValueRef top_g = get_eh_tmp_top_global(g);
+  LLVMValueRef top = LLVMBuildLoad2(g->builder, i32t, top_g, "top");
+  LLVMBuildStore(g->builder, val, emit_eh_tmp_slot_ptr(g, top));
+  LLVMBuildStore(g->builder,
+                 zan_add(g->builder, top, LLVMConstInt(i32t, 1, 0), "ntop"),
+                 top_g);
+  LLVMBuildRetVoid(g->builder);
+}
+
 static LLVMValueRef get_eh_tmp_push_fn(zan_irgen_t *g) {
   LLVMValueRef fn = LLVMGetNamedFunction(g->mod, "__zan_eh_tmp_push");
   if (fn)
     return fn;
-  LLVMTypeRef i32t = LLVMInt32TypeInContext(g->ctx);
   LLVMTypeRef i8ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
   LLVMTypeRef fnty =
       LLVMFunctionType(LLVMVoidTypeInContext(g->ctx), &i8ptr, 1, 0);
@@ -379,13 +389,7 @@ static LLVMValueRef get_eh_tmp_push_fn(zan_irgen_t *g) {
   LLVMBasicBlockRef saved = LLVMGetInsertBlock(g->builder);
   LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(g->ctx, fn, "entry");
   LLVMPositionBuilderAtEnd(g->builder, entry);
-  LLVMValueRef top_g = get_eh_tmp_top_global(g);
-  LLVMValueRef top = LLVMBuildLoad2(g->builder, i32t, top_g, "top");
-  LLVMBuildStore(g->builder, LLVMGetParam(fn, 0), emit_eh_tmp_slot_ptr(g, top));
-  LLVMBuildStore(g->builder,
-                 zan_add(g->builder, top, LLVMConstInt(i32t, 1, 0), "ntop"),
-                 top_g);
-  LLVMBuildRetVoid(g->builder);
+  emit_eh_tmp_push_body(g, LLVMGetParam(fn, 0));
   if (saved)
     LLVMPositionBuilderAtEnd(g->builder, saved);
   return fn;
@@ -689,10 +693,9 @@ static LLVMValueRef get_eh_tmp_push_obj_fn(zan_irgen_t *g) {
       i8ptr, "eh.dlg.slot");
   LLVMValueRef pushed =
       LLVMBuildSelect(g->builder, is_dlg, dlg_tagged, value, "eh.push.sel");
-  LLVMValueRef call =
-      zan_call2(g->builder, fnty, get_eh_tmp_push_fn(g), &pushed, 1, "");
-  LLVMSetTailCall(call, 1);
-  LLVMBuildRetVoid(g->builder);
+  /* 直接写 EH 临时栈而非调 __zan_eh_tmp_push：避免 nounwind 下的
+   * late_drop_dead_tmp 把包装函数内的 push 调用误判为死临时操作而删空。 */
+  emit_eh_tmp_push_body(g, pushed);
   if (saved)
     LLVMPositionBuilderAtEnd(g->builder, saved);
   return fn;

@@ -108,16 +108,6 @@
                     LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0), "fe.colp"),
                 col_slot);
 
-        LLVMTypeRef fe_enum_ll = fe_enum_ty ? map_type(g, fe_enum_ty) : NULL;
-        if (fe_enum_ty) {
-            if (!enum_slot) enum_alloc = emit_entry_alloca(g, fe_enum_ll, "fe.enum");
-            LLVMValueRef ev0 = (col_type0->kind == TYPE_INTERFACE)
-                ? emit_iface_call0(g, col_type0, "GetEnumerator", collection,
-                                   locals, stmt->loc)
-                : emit_foreach_call0(g, col_type0, fe_get_m, collection);
-            zan_store_fit(g, ev0, enum_slot ? enum_slot : enum_alloc);
-        }
-
         int fe_scope = locals->count;
         bool fe_coll_registered = false;
         {
@@ -142,14 +132,23 @@
                 arc_own_local(g, locals);
                 fe_coll_registered = true;
             }
-            if (fe_enum_ty) {
-                char enm2[32];
-                snprintf(enm2, sizeof(enm2), "$fe.enum");
-                zan_istr_t eni = { enm2, (uint32_t)strlen(enm2) };
-                local_add(locals, eni, enum_slot ? enum_slot : enum_alloc,
-                          fe_enum_ty);
-                arc_own_local(g, locals);
-            }
+        }
+
+        /* GetEnumerator() 必须在 $fe.coll 注册之后调用，确保抛异常时临时集合被释放 */
+        LLVMTypeRef fe_enum_ll = fe_enum_ty ? map_type(g, fe_enum_ty) : NULL;
+        if (fe_enum_ty) {
+            if (!enum_slot) enum_alloc = emit_entry_alloca(g, fe_enum_ll, "fe.enum");
+            LLVMValueRef ev0 = (col_type0->kind == TYPE_INTERFACE)
+                ? emit_iface_call0(g, col_type0, "GetEnumerator", collection,
+                                   locals, stmt->loc)
+                : emit_foreach_call0(g, col_type0, fe_get_m, collection);
+            zan_store_fit(g, ev0, enum_slot ? enum_slot : enum_alloc);
+            char enm2[32];
+            snprintf(enm2, sizeof(enm2), "$fe.enum");
+            zan_istr_t eni = { enm2, (uint32_t)strlen(enm2) };
+            local_add(locals, eni, enum_slot ? enum_slot : enum_alloc,
+                      fe_enum_ty);
+            arc_own_local(g, locals);
         }
 
         int fe_start = locals->count;
@@ -399,7 +398,7 @@
             g->finally_loop_base = fe_saved_loop_fbase;
             g->eh_armed_loop_base = fe_saved_loop_ehbase;
             LLVMPositionBuilderAtEnd(g->builder, end_bb);
-            emit_release_owned_locals_from(g, locals, fe_start);
+            emit_release_owned_locals_from(g, locals, fe_scope);
             if (!fe_coll_registered) {
                 LLVMValueRef col_end = col_slot
                     ? LLVMBuildBitCast(g->builder,
@@ -476,7 +475,7 @@
         g->eh_armed_loop_base = fe_saved_loop_ehbase;
 
         LLVMPositionBuilderAtEnd(g->builder, end_bb);
-        emit_release_owned_locals_from(g, locals, fe_start);
+        emit_release_owned_locals_from(g, locals, fe_scope);
         if (!fe_coll_registered) {
             LLVMValueRef col_end = col_slot
                 ? LLVMBuildBitCast(g->builder,

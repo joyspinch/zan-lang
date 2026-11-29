@@ -1,5 +1,7 @@
-static LLVMValueRef emit_unary_op_overload(zan_irgen_t *g, zan_ast_node_t *expr,
-                                            local_scope_t *locals) {
+static LLVMValueRef emit_unary_op_overload_val(zan_irgen_t *g,
+                                               zan_ast_node_t *expr,
+                                               LLVMValueRef arg_override,
+                                               local_scope_t *locals) {
     zan_type_t *ot = infer_expr_type(g, expr->unary.operand, locals);
     if (!ot || !ot->sym ||
         (ot->kind != TYPE_CLASS && ot->kind != TYPE_STRUCT))
@@ -42,7 +44,8 @@ static LLVMValueRef emit_unary_op_overload(zan_irgen_t *g, zan_ast_node_t *expr,
     /* 泛型方法的类型实参绑定要看到实参 → 探针补上操作数 */
     zan_ast_list_push(&probe->call.args, expr->unary.operand, g->arena);
 
-    LLVMValueRef arg = emit_expr(g, expr->unary.operand, locals);
+    LLVMValueRef arg = arg_override ? arg_override : emit_expr(g, expr->unary.operand, locals);
+    LLVMValueRef orig_arg = arg;
     LLVMTypeRef recv_t = map_type(g, ot);
     /* 接收者既可能是"值"，也可能是"槽位指针"（new 表达式返回的是槽位地址）：
      * 按值传参会把指针塞进调用里，LLVM 校验直接失败。 */
@@ -75,9 +78,17 @@ static LLVMValueRef emit_unary_op_overload(zan_irgen_t *g, zan_ast_node_t *expr,
         if (LLVMTypeOf(arg) != p1t)
             arg = coerce_int_to(g, arg, p1t);
     }
+    int arg_eh = (!arg_override && !g->current_fn_no_runtime)
+        ? emit_call_arg_eh_push(g, expr->unary.operand, orig_arg, locals) : 0;
     LLVMValueRef res = zan_call_with_gctx(g, mft, mfn, &arg, 1, gctx_arg, "opcall");
-    emit_release_owned_call_temp(g, expr->unary.operand, arg, locals);
+    if (arg_eh) emit_eh_tmp_pop(g);
+    if (!arg_override)
+        emit_release_owned_call_temp(g, expr->unary.operand, orig_arg, locals);
     return res;
+}
+static LLVMValueRef emit_unary_op_overload(zan_irgen_t *g, zan_ast_node_t *expr,
+                                            local_scope_t *locals) {
+    return emit_unary_op_overload_val(g, expr, NULL, locals);
 }
 static LLVMValueRef emit_decimal_neg_value(zan_irgen_t *g, LLVMValueRef operand) {
     LLVMTypeRef t = get_decimal_type(g);

@@ -55,7 +55,10 @@ LLVMValueRef emit_expr_binary(zan_irgen_t *g, zan_ast_node_t *expr,
         }
 
         LLVMValueRef left = emit_expr(g, expr->binary.left, locals);
+        int left_eval_eh = (!g->current_fn_no_runtime)
+            ? emit_call_arg_eh_push(g, expr->binary.left, left, locals) : 0;
         LLVMValueRef right = emit_expr(g, expr->binary.right, locals);
+        if (left_eval_eh) emit_eh_tmp_pop(g);
 
         /* Portable SIMD Vec<N, T> native <N x T> arithmetic & bitwise lowering */
         if (LLVMGetTypeKind(LLVMTypeOf(left)) == LLVMVectorTypeKind) {
@@ -203,8 +206,14 @@ LLVMValueRef emit_expr_binary(zan_irgen_t *g, zan_ast_node_t *expr,
                                         cargs[1] = coerce_int_to(g, cargs[1], p1t);
                                 }
                                 const char *cn = (LLVMGetTypeKind(LLVMGetReturnType(mft)) == LLVMVoidTypeKind) ? "" : "opcall";
+                                int op_l_eh = (!g->current_fn_no_runtime)
+                                    ? emit_call_arg_eh_push(g, expr->binary.left, left, locals) : 0;
+                                int op_r_eh = (!g->current_fn_no_runtime)
+                                    ? emit_call_arg_eh_push(g, expr->binary.right, right, locals) : 0;
                                 LLVMValueRef opres = zan_call_with_gctx(g,
                                     mft, mfn, cargs, 2, gctx_arg, cn);
+                                if (op_r_eh) emit_eh_tmp_pop(g);
+                                if (op_l_eh) emit_eh_tmp_pop(g);
                                 /* 原地委托组合赋值 (E += obj.OnX)：包装为委托实例后执行组合操作 */
                                 /* 运算符重载实参入栈发射 */
                                 if (expr_yields_delegate_value(g, expr->binary.right, locals))

@@ -30,6 +30,8 @@ LLVMValueRef emit_incdec_expr(zan_irgen_t *g, zan_ast_node_t *expr,
     zan_symbol_t *prop_setter = NULL;
     zan_type_t *prop_recv_type = NULL;
     LLVMValueRef prop_recv = NULL;
+    LLVMValueRef slot_owner_obj = NULL;
+    zan_ast_node_t *slot_owner_ast = NULL;
 
     if (operand->kind == AST_IDENTIFIER) {
         local_var_t *lv = local_find(locals, operand->ident.name);
@@ -136,11 +138,15 @@ LLVMValueRef emit_incdec_expr(zan_irgen_t *g, zan_ast_node_t *expr,
                         prop_setter = property_setter_sym(g, fsym);
                         prop_recv_type = infer_expr_type(g, obj_expr, locals);
                         prop_recv = emit_expr(g, obj_expr, locals);
+                        slot_owner_obj = prop_recv;
+                        slot_owner_ast = obj_expr;
                     } else {
                     LLVMValueRef obj_val = emit_expr(g, obj_expr, locals);
                     if (LLVMGetTypeKind(LLVMTypeOf(obj_val)) == LLVMPointerTypeKind) {
                         slot_ptr = emit_field_ptr(g, cls, st, obj_val, fi, "gfld");
                         slot_ty = fsym && fsym->type ? map_type(g, fsym->type) : i64;
+                        slot_owner_obj = obj_val;
+                        slot_owner_ast = obj_expr;
                     }
                     }
                 }
@@ -153,6 +159,8 @@ LLVMValueRef emit_incdec_expr(zan_irgen_t *g, zan_ast_node_t *expr,
             LLVMTypeRef elem_llvm = at->element_type
                 ? map_type(g, at->element_type) : i64;
             LLVMValueRef arr_ptr = emit_expr(g, arr_expr, locals);
+            slot_owner_obj = arr_ptr;
+            slot_owner_ast = arr_expr;
             arr_ptr =
                 emit_array_null_guard(g, arr_ptr, operand->loc,
                                       "null reference where an array is required (element store)");
@@ -201,12 +209,16 @@ LLVMValueRef emit_incdec_expr(zan_irgen_t *g, zan_ast_node_t *expr,
         bool decimal_value = incdec_is_decimal(g, pty);
         if (!decimal_value && pk != LLVMIntegerTypeKind && pk != LLVMFloatTypeKind &&
             pk != LLVMDoubleTypeKind) {
+            emit_release_owned_call_temp(g, slot_owner_ast, slot_owner_obj, locals);
             zan_diag_emit_code(g->diag, DIAG_ERROR, operand->loc, 3010,
                 "++/-- requires a numeric operand");
             return LLVMConstInt(i64, 0, 0);
         }
+        /* 属性接收者跨 getter + 溢出检查 + setter 存活，统一由外层 EH 护航并单次释放 */
+        int prop_eh = (slot_owner_obj && !g->current_fn_no_runtime)
+            ? emit_call_arg_eh_push(g, slot_owner_ast, slot_owner_obj, locals) : 0;
         LLVMValueRef old_val = emit_property_getter_call(g, prop_getter,
-            prop_recv_type, prop_recv, operand, locals);
+            prop_recv_type, prop_recv, NULL, locals);
         LLVMValueRef new_val;
         if (decimal_value) {
             new_val = emit_decimal_incdec_value(g, expr, old_val, locals);
@@ -233,10 +245,13 @@ LLVMValueRef emit_incdec_expr(zan_irgen_t *g, zan_ast_node_t *expr,
             }
         }
         emit_property_setter_call(g, prop_setter, prop_recv_type, prop_recv,
-            new_val, operand, expr->unary.operand, locals);
+            new_val, NULL, NULL, locals);
+        if (prop_eh) emit_eh_tmp_pop(g);
+        emit_release_owned_call_temp(g, slot_owner_ast, slot_owner_obj, locals);
         return is_prefix ? new_val : old_val;
     }
     if (!slot_ptr || !slot_ty) {
+        emit_release_owned_call_temp(g, slot_owner_ast, slot_owner_obj, locals);
         zan_diag_emit_code(g->diag, DIAG_ERROR, operand->loc, 3011,
             "cannot apply ++/-- to this expression");
         return LLVMConstInt(i64, 0, 0);
@@ -246,27 +261,47 @@ LLVMValueRef emit_incdec_expr(zan_irgen_t *g, zan_ast_node_t *expr,
     if (!decimal_value && k != LLVMIntegerTypeKind && k != LLVMFloatTypeKind &&
         k != LLVMDoubleTypeKind) {
         /* A525 一件：非数值槽位先试用户 operator ++/--（parser 命名
-         * op_inc/op_dec；emit_unary_op_overload 自带 struct 槽位解引用）。
-         * C# 口径：前缀后缀都调同一算符，后缀返回旧值。无重载才维持
-         * 原拒绝。属性路径（prop_getter）暂不走用户算符。 */
+         * op_inc/op_dec）。直接复用槽位加载出的 old_v，禁止二次求值 operand
+         * （避免 MakeHolder(5).C++ 重复求值并泄漏接收者）；前缀保留新值并释放旧值，
+         * 后缀由槽位接管新值、调用方接管旧值 +1（与 expr_yields_owned_rc_value 对齐）。 */
         if (expr->unary.op == TK_PLUS_PLUS || expr->unary.op == TK_MINUS_MINUS) {
-            LLVMValueRef uov = emit_unary_op_overload(g, expr, locals);
+            LLVMValueRef old_v = LLVMBuildLoad2(g->builder, slot_ty,
+                                                slot_ptr, "inc.old");
+            int owner_eh = (slot_owner_obj && !g->current_fn_no_runtime)
+                ? emit_call_arg_eh_push(g, slot_owner_ast, slot_owner_obj, locals) : 0;
+            LLVMValueRef uov = emit_unary_op_overload_val(g, expr, old_v, locals);
+            if (owner_eh) emit_eh_tmp_pop(g);
             if (uov) {
-                LLVMValueRef old_v = LLVMBuildLoad2(g->builder, slot_ty,
-                                                    slot_ptr, "inc.old");
+                zan_type_t *ot = concretize(g, infer_expr_type(g, operand, locals));
+                bool is_ptr_rc = ot && is_rc_managed_type(ot) &&
+                    LLVMGetTypeKind(slot_ty) == LLVMPointerTypeKind;
+                bool is_struct_rc = ot && ot->kind == TYPE_STRUCT &&
+                    type_contains_collection_rc(g, ot, 0);
+                if (is_prefix) {
+                    if (is_ptr_rc) emit_rc_retain_for_type(g, ot, uov);
+                    else if (is_struct_rc) emit_collection_value_retain(g, ot, uov, 0);
+                }
                 LLVMBasicBlockRef inc_do = NULL, inc_end = NULL;
                 if (slot_oob) emit_oob_store_split(g, slot_oob, &inc_do, &inc_end);
                 zan_store_fit(g, uov, slot_ptr);
                 if (slot_oob) emit_oob_store_finish(g, inc_do, inc_end);
+                if (is_prefix) {
+                    if (is_ptr_rc) emit_rc_release_for_type(g, ot, old_v);
+                    else if (is_struct_rc) emit_collection_value_release(g, ot, old_v, 0);
+                }
                 if (slot_str_base)
                     emit_string_len_invalidate(g, slot_str_base);
+                emit_release_owned_call_temp(g, slot_owner_ast, slot_owner_obj, locals);
                 return is_prefix ? uov : old_v;
             }
         }
+        emit_release_owned_call_temp(g, slot_owner_ast, slot_owner_obj, locals);
         zan_diag_emit_code(g->diag, DIAG_ERROR, operand->loc, 3010,
             "++/-- requires a numeric operand");
         return LLVMConstInt(i64, 0, 0);
     }
+    int num_owner_eh = (slot_owner_obj && !g->current_fn_no_runtime)
+        ? emit_call_arg_eh_push(g, slot_owner_ast, slot_owner_obj, locals) : 0;
     LLVMValueRef old_val = LLVMBuildLoad2(g->builder, slot_ty, slot_ptr, "inc.old");
     LLVMValueRef new_val;
     if (decimal_value) {
@@ -299,5 +334,7 @@ LLVMValueRef emit_incdec_expr(zan_irgen_t *g, zan_ast_node_t *expr,
     zan_store_fit(g, new_val, slot_ptr);
     if (slot_oob) emit_oob_store_finish(g, inc_do, inc_end);
     if (slot_str_base) emit_string_len_invalidate(g, slot_str_base);
+    if (num_owner_eh) emit_eh_tmp_pop(g);
+    emit_release_owned_call_temp(g, slot_owner_ast, slot_owner_obj, locals);
     return is_prefix ? new_val : old_val;
 }

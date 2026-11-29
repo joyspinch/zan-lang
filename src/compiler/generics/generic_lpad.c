@@ -257,6 +257,16 @@ int expr_yields_owned_rc_value(zan_irgen_t *g, zan_ast_node_t *e,
     if (ot && type_named(ot, "Dict", 4))
       return 1;
   }
+  if ((e->kind == AST_UNARY || e->kind == AST_POSTFIX_UNARY) &&
+      (e->unary.op == TK_PLUS_PLUS || e->unary.op == TK_MINUS_MINUS)) {
+    zan_type_t *ut = infer_expr_type(g, e->unary.operand, locals);
+    if (ut && (ut->kind == TYPE_CLASS || ut->kind == TYPE_STRUCT) && ut->sym) {
+      const char *opn = (e->unary.op == TK_PLUS_PLUS) ? "op_inc" : "op_dec";
+      zan_istr_t op_istr = {(char *)opn, (int)strlen(opn)};
+      if (get_method_sym(ut->sym, op_istr))
+        return 1;
+    }
+  }
   if (e->kind == AST_UNARY &&
       (e->unary.op == TK_MINUS || e->unary.op == TK_PLUS)) {
     /* 一元运算符重载的结果同样是"拥有型临时值"：调用方（如赋值）要按
@@ -559,13 +569,19 @@ LLVMValueRef emit_delegate_call(zan_irgen_t *g, zan_type_t *delegate_type,
   int argc = call->call.args.count;
   LLVMValueRef *call_args = (LLVMValueRef *)calloc(
       (size_t)(argc > 0 ? argc : 1), sizeof(LLVMValueRef));
-  /* The callee is borrowed from its local/field slot. Argument evaluation
-   * or the callback may overwrite that last owner, so keep the selected
-   * delegate alive until the invocation and argument cleanup finish. */
-  bool stable = delegate_callee_is_stable_local(g, call->call.callee, locals);
+  /* The callee is either an owned temporary (+1 already held by caller) or
+   * borrowed from a local/field slot. Owned temps skip the extra retain and
+   * simply transfer their +1 into EH protection + post-call release; borrowed
+   * unstable callees retain to guard against overwrite during arg eval/call. */
+  bool callee_owned = !expr_is_local_ident(call->call.callee, locals) &&
+                      expr_yields_owned_rc_value(g, call->call.callee, locals);
+  bool stable =
+      !callee_owned && delegate_callee_is_stable_local(g, call->call.callee, locals);
+  bool need_release = callee_owned || !stable;
   int eh_pushed = 0;
-  if (!stable) {
-    emit_closure_retain(g, fn_ptr);
+  if (need_release) {
+    if (!callee_owned)
+      emit_closure_retain(g, fn_ptr);
     if (!g->current_fn_no_runtime) {
       emit_eh_tmp_push_slot(g, fn_ptr, ZAN_EH_SLOT_DLG);
       eh_pushed = 1;
@@ -597,7 +613,7 @@ LLVMValueRef emit_delegate_call(zan_irgen_t *g, zan_type_t *delegate_type,
   }
   if (eh_pushed)
     emit_eh_tmp_pop(g);
-  if (!stable)
+  if (need_release)
     emit_closure_release(g, fn_ptr);
   free(call_args);
   free(param_types);
