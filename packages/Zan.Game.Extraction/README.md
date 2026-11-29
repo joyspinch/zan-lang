@@ -55,8 +55,18 @@
 - `TakeKitForRaid()` 进局交出配装；`SettleRaid(kit, survived, kills)`：撤离整套带回，阵亡/失踪只留安全箱。
 - 商人在同一个 JSON 的 `traders` 里：`{"key","name","desc","sell":玩家买价倍率,"buy":玩家卖价倍率,"cats":[收购类别],"stock":[出售物品 id]}`。
   `Traders.Buy/Sell/PriceToBuy/PriceToSell`；装着东西的容器不收，弹药按整组出售。
+  进阶货架 `"tiers":[{"rep":声望,"level":玩家等级,"stock":[ids]}]`，`Traders.Unlocked(t, profile, id)` 判断能否购买。
+- 档案另存经验 `Xp`、各商人声望（`RepOf/AddRep`）与任务进度 `Quests`；旧存档没有这些字段照常读入。
+
+## 任务与成长
+
+- `Progression`：等级曲线（第 n 级累计 500·n·(n+1) 经验）、`RaidXp(record)` 一局经验（撤离、按击杀标签、带出价值）。
+- `RaidRecord`：游戏在结算时填写——是否撤离、撤离点名、击杀标签列表、到过的区域、带出价值。
+- `QuestBook.Load(json)` 读 `"quests":[{id,trader,title,desc,level,requires:[],obj:[{type,target,item,count,survive,text}],reward:{money,xp,rep,items:[[id,n]]}}]`。
+  目标类型：`kill`（按标签计数）、`extract`（指定撤离点）、`visit`（到过区域）、`hand`（交付物品，按仓库现有数量算进度）；`survive:true` 只算活着出来的那局。
+- `Status / Accept / ApplyRaid / ProgressOf / Complete`：交任务时扣交付物、发钱/经验/声望/物品；奖励放不下则整单撤回，交付物放回原位。
 
 ## 测试
 
 `tests/conformance/extraction_inventory.zan`（目录加载、放置/旋转/堆叠、槽位规则、
-取弹、背包操作、固定种子掉落、护甲、撤离读条）、`extraction_profile.zan`（存档往返、结算、商人）、`game_extraction_tycoon.zan`。
+取弹、背包操作、固定种子掉落、护甲、撤离读条）、`extraction_profile.zan`（存档往返、结算、商人）、`extraction_quests.zan`（任务解锁/推进/奖励/撤回、等级、声望货架）、`game_extraction_tycoon.zan`。
