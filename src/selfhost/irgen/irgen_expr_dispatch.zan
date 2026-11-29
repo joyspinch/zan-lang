@@ -127,7 +127,7 @@ partial class Irgen {
     string SpecQueueTy(string owner, Node m, List<string> tns, List<Node> trs, string tag, Node thisTy) {
         string sname = m.sval + "__SP" + tag;
         string sym = owner + "_" + sname;
-        if (IndexOfStr(specSyms, sym) < 0) {
+        if (LookupSpecSym(sym) < 0) {
             specSyms.Add(sym);
             Node clone = CloneSubst(m, tns, trs);
             if (clone == null) { throw new Exception("clone failed for " + m.sval); }
@@ -431,6 +431,7 @@ partial class Irgen {
         while (i < aargs.Count) {
             Node pty = MkType("int"); if (m != null) { pty = ParamTypeNode(m, i); }
             if (spec) { pty = SubstTP(pty, stns, strs); }
+            Node epty = (!spec && stns.Count > 0) ? SubstTP(pty, stns, strs) : pty;
             if (m != null && IsRefParam(m, i) && aargs[i] != null
             && aargs[i].kind == AK.OutArg()) {
                 // the receiver is always the first argument, so the
@@ -443,11 +444,14 @@ partial class Irgen {
                 i = i + 1;
                 continue;
             }
-            ExprVal av = GenArgExpr(aargs[i], pty);
+            ExprVal av = GenArgExpr(aargs[i], epty);
             if (args != "") { args = args + ", "; }
             // an extern (DllImport) callee is C code: it gets the raw buffer
             bool rawArg = m != null && HasMod(m, MOD.Extern());
-            args = args + MapTypeDecl(pty, owner) + " " + CallArg(av, pty, rawArg);
+            string argVal = (!spec && m != null && IsErasedTypeDecl(pty, owner))
+                ? ErasedCallArg(av, epty, rawArg)
+                : CallArg(av, pty, rawArg);
+            args = args + MapTypeDecl(pty, owner) + " " + argVal;
             i = i + 1;
         }
         if (rt == "void") {
@@ -462,8 +466,8 @@ partial class Irgen {
         // the erased type parameter)
         if (isAsyncCall) {
             Node tt = MkType("__task");
-            tt.a = m.type;
-            if (spec) { tt.a = SubstTP(m.type, stns, strs); }
+            tt.a = spec ? SubstTP(m.type, stns, strs)
+                : (stns.Count > 0 ? SubstTP(m.type, stns, strs) : ConcreteRetTy(m, recv.ty));
             return AsyncFrame(t, tt);
         }
         if (spec) {
@@ -471,7 +475,7 @@ partial class Irgen {
             AddTemp(t, srt);
             return new ExprVal(t, srt);
         }
-        if (m != null && IsErasedTypeDecl(m.type, owner)) { return FromSlot(t, ConcreteRetTy(m, recv.ty)); }
+        if (m != null && IsErasedTypeDecl(m.type, owner)) { return UnpackErasedCallRet(t, ConcreteRetTy(m, recv.ty)); }
         Node retTy = MkType("int");
         if (m != null) {
             retTy = stns.Count > 0 ? SubstTP(m.type, stns, strs) : m.type;
@@ -497,10 +501,11 @@ partial class Irgen {
             thisOp = bc;
         }
         Node bty = MkType(bcls.sval);
-        if (curInstCls == curClass && curInstArgs != null && curInstArgs.Count > 0) {
-            List<Node> bargs = TypeArgsForAncestor(cls, bcls.sval, curInstArgs);
-            List<string> btps = TParams(bcls);
-            if (bargs != null && btps.Count > 0 && bargs.Count == btps.Count) {
+        List<string> btps = TParams(bcls);
+        if (btps.Count > 0) {
+            List<Node> seedArgs = (curInstCls == curClass && curInstArgs != null) ? curInstArgs : new List<Node>();
+            List<Node> bargs = TypeArgsForAncestor(cls, bcls.sval, seedArgs);
+            if (bargs != null && bargs.Count == btps.Count) {
                 bty = InstType(bcls.sval, bargs);
             }
         }
@@ -565,7 +570,10 @@ partial class Irgen {
             ExprVal av = GenArgExpr(aargs[i], epty);
             // an extern (DllImport) callee is C code: it gets the raw buffer
             bool rawArg = m != null && HasMod(m, MOD.Extern());
-            args = args + ", " + declLL + " " + CallArg(av, cty, rawArg);
+            string argVal = IsErasedTypeDecl(pty, declCls)
+                ? ErasedCallArg(av, epty, rawArg)
+                : CallArg(av, cty, rawArg);
+            args = args + ", " + declLL + " " + argVal;
             i = i + 1;
         }
         string demand = StaticDispatchMarker(cls, m, "");
@@ -608,16 +616,11 @@ partial class Irgen {
             string t = NT();
             L("  " + t + " = load " + rt + ", " + rt + "* " + resSlot);
             if (isAsyncCall) {
-                Node tt = MkType("__task"); tt.a = m.type;
+                Node tt = MkType("__task"); tt.a = ConcreteRetTy(m, recv.ty);
                 return AsyncFrame(t, tt);
             }
             if (IsErasedTypeDecl(m.type, declCls) || (rt == "i64" && MentionsTypeParam(m.type))) {
-                Node crt = ConcreteRetTy(m, recv.ty);
-                ExprVal ev = FromSlot(t, crt);
-                if (crt != null && !IsErasedType(crt) && (ArcManaged(crt) || crt.ival >= 1)) {
-                    AddTemp(ev.op, crt);
-                }
-                return ev;
+                return UnpackErasedCallRet(t, ConcreteRetTy(m, recv.ty));
             }
             Node crt2 = ConcreteRetTy(m, recv.ty);
             AddTemp(t, crt2);
@@ -642,20 +645,31 @@ partial class Irgen {
         // is a frame -- without the marker it refuses the call ("this operand
         // is not lowered as a coroutine frame").
         if (isAsyncCall) {
-            Node tt = MkType("__task"); tt.a = m.type;
+            Node tt = MkType("__task"); tt.a = ConcreteRetTy(m, recv.ty);
             return AsyncFrame(t, tt);
         }
         if (IsErasedTypeDecl(m.type, declCls) || (rt == "i64" && MentionsTypeParam(m.type))) {
-            Node crt = ConcreteRetTy(m, recv.ty);
-            ExprVal ev = FromSlot(t, crt);
-            if (crt != null && !IsErasedType(crt) && (ArcManaged(crt) || crt.ival >= 1)) {
-                AddTemp(ev.op, crt);
-            }
-            return ev;
+            return UnpackErasedCallRet(t, ConcreteRetTy(m, recv.ty));
         }
         Node crt2 = ConcreteRetTy(m, recv.ty);
         AddTemp(t, crt2);
         return new ExprVal(t, crt2);
+    }
+
+    string ErasedCallArg(ExprVal av, Node epty, bool rawArg) {
+        if (epty == null || IsErasedType(epty)) { return CallArg(av, epty, rawArg); }
+        string concreteVal = CallArg(av, epty, rawArg);
+        return ToSlot(new ExprVal(concreteVal, epty), epty);
+    }
+
+    ExprVal UnpackErasedCallRet(string t, Node crt) {
+        ExprVal ev = FromSlot(t, crt);
+        if (crt != null && !IsErasedType(crt) && (ArcManaged(crt) || crt.ival >= 1)) {
+            AddTemp(ev.op, crt);
+        } else if (IsDecimal(crt) && t != "0") {
+            AddTemp(FromI64(t, "i8*"), MkType("object"));
+        }
+        return ev;
     }
 
     // The declared return of a generic class's method carries the class's

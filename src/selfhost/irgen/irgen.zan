@@ -273,6 +273,34 @@ partial class Irgen {
     public List<Node> stmtTempTypes;
     public int loopScopeBase;
     public List<string> externDecls; // extern C symbols already `declare`d
+    Dictionary<string, bool> externDeclSet;
+    int externDeclSynced;
+    Dictionary<string, int> specSymIdx;
+    int specSymSynced;
+    Dictionary<string, int> sinitSymIdx;
+    int sinitSymSynced;
+    Dictionary<string, bool> declaredStaticGlobalSet;
+    int declaredStaticGlobalSynced;
+    Dictionary<string, bool> instKeySet;
+    int instKeySynced;
+    bool demandActive;
+    Dictionary<string, int> demandHead;
+    List<int> demandKinds;
+    List<Node> demandOwners;
+    List<Node> demandMembers;
+    List<string> demandSyms;
+    List<int> demandPrev;
+    List<int> demandState;
+    List<int> demandQueue;
+    StringBuilder deferredOut;
+    int demandPos;
+    int demandSp;
+    int demandCp;
+    int demandFp;
+    int demandVp;
+    int demandDp;
+    int demandSi;
+    int demandReflPos;
     public bool collectNativeImports;
     Dictionary<string, Node> nativeExterns;
     public List<NativeImport> liveNativeExterns;
@@ -468,6 +496,34 @@ partial class Irgen {
         stmtTempTypes = new List<Node>();
         loopScopeBase = 0;
         externDecls = new List<string>();
+        externDeclSet = new Dictionary<string, bool>();
+        externDeclSynced = 0;
+        specSymIdx = new Dictionary<string, int>();
+        specSymSynced = 0;
+        sinitSymIdx = new Dictionary<string, int>();
+        sinitSymSynced = 0;
+        declaredStaticGlobalSet = new Dictionary<string, bool>();
+        declaredStaticGlobalSynced = 0;
+        instKeySet = new Dictionary<string, bool>();
+        instKeySynced = 0;
+        demandActive = false;
+        demandHead = new Dictionary<string, int>();
+        demandKinds = new List<int>();
+        demandOwners = new List<Node>();
+        demandMembers = new List<Node>();
+        demandSyms = new List<string>();
+        demandPrev = new List<int>();
+        demandState = new List<int>();
+        demandQueue = new List<int>();
+        deferredOut = new StringBuilder();
+        demandPos = 0;
+        demandSp = 0;
+        demandCp = 0;
+        demandFp = 0;
+        demandVp = 0;
+        demandDp = 0;
+        demandSi = 0;
+        demandReflPos = 0;
         nativeExterns = new Dictionary<string, Node>();
         liveNativeExterns = new List<NativeImport>();
         liveNativeDefinitions = new List<string>();
@@ -503,12 +559,43 @@ partial class Irgen {
     }
 
     bool ExternSeen(string name) {
-        int i = 0;
-        while (i < externDecls.Count) {
-            if (externDecls[i] == name) { return true; }
-            i = i + 1;
+        while (externDeclSynced < externDecls.Count) {
+            externDeclSet[externDecls[externDeclSynced]] = true;
+            externDeclSynced = externDeclSynced + 1;
         }
-        return false;
+        return externDeclSet.ContainsKey(name);
+    }
+
+    int LookupSpecSym(string sym) {
+        while (specSymSynced < specSyms.Count) {
+            specSymIdx[specSyms[specSymSynced]] = specSymSynced;
+            specSymSynced = specSymSynced + 1;
+        }
+        return specSymIdx.ContainsKey(sym) ? specSymIdx[sym] : -1;
+    }
+
+    int LookupSinitSym(string sym) {
+        while (sinitSymSynced < sinitSyms.Count) {
+            sinitSymIdx[sinitSyms[sinitSymSynced]] = sinitSymSynced;
+            sinitSymSynced = sinitSymSynced + 1;
+        }
+        return sinitSymIdx.ContainsKey(sym) ? sinitSymIdx[sym] : -1;
+    }
+
+    bool HasDeclaredStaticGlobal(string g) {
+        while (declaredStaticGlobalSynced < declaredStaticGlobals.Count) {
+            declaredStaticGlobalSet[declaredStaticGlobals[declaredStaticGlobalSynced]] = true;
+            declaredStaticGlobalSynced = declaredStaticGlobalSynced + 1;
+        }
+        return declaredStaticGlobalSet.ContainsKey(g);
+    }
+
+    bool HasInstKey(string key) {
+        while (instKeySynced < instKeys.Count) {
+            instKeySet[instKeys[instKeySynced]] = true;
+            instKeySynced = instKeySynced + 1;
+        }
+        return instKeySet.ContainsKey(key);
     }
 
     // Emit `declare <ret> @<sym>(<params>)` for a [DllImport] extern method,
@@ -578,6 +665,7 @@ partial class Irgen {
             body.Append(s);
         }
         body.Append("\n");
+        if (demandActive) { ScanDemandText(s); }
     }
     // Emit an alloca into the function's entry block when a hoist buffer is
     // active, so locals declared inside loop bodies reuse one stack slot per
@@ -587,7 +675,11 @@ partial class Irgen {
         else { L("  " + reg + " = alloca " + lt); }
         ArmMaterializedLocal(reg, lt);
     }
-    void H(string s) { head.Append(s); head.Append("\n"); }
+    void H(string s) {
+        head.Append(s);
+        head.Append("\n");
+        if (demandActive) { ScanDemandText(s); }
+    }
     void Label(int n) {
         if (hasPendingCallArm) { FlushPendingCallArms(); }
         body.Append("L" + n + ":\n"); term = false; curLbl = "L" + n;
@@ -949,11 +1041,15 @@ partial class Irgen {
             }
             i = i + 1;
         }
+        RegisterDemandDecls(unit);
+        demandActive = !libOut;
         // vtables for polymorphic classes
         i = 0;
         while (i < unit.kids.Count) {
             Node d = unit.kids[i];
-            if ((d.kind == AK.ClassDecl() || d.kind == AK.StructDecl()) && IsPolyClass(d) && !HasMod(d, MOD.Abstract())) { EmitVtable(d); }
+            if ((d.kind == AK.ClassDecl() || d.kind == AK.StructDecl()) && IsPolyClass(d) && !HasMod(d, MOD.Abstract())) {
+                if (libOut || !d.fromLib) { EmitVtable(d); }
+            }
             i = i + 1;
         }
         // per-class destructors (release ARC-managed fields)
@@ -961,7 +1057,10 @@ partial class Irgen {
         while (i < unit.kids.Count) {
             Node d = unit.kids[i];
             if ((d.kind == AK.ClassDecl() || d.kind == AK.StructDecl())
-            && d.sval != "Vector128" && d.sval != "Vector256") { EmitClassDtor(d); GcProbeNoteClass(d); }
+            && d.sval != "Vector128" && d.sval != "Vector256") {
+                if (libOut || !d.fromLib) { EmitClassDtor(d); }
+                GcProbeNoteClass(d);
+            }
             i = i + 1;
         }
         // per-struct default-instance constructor and array fill: a struct
@@ -972,8 +1071,10 @@ partial class Irgen {
             Node d = unit.kids[i];
             if (d.kind == AK.StructDecl()
             && d.sval != "Vector128" && d.sval != "Vector256") {
-                EmitStructNewObj(d);
-                EmitStructArrInit(d);
+                if (libOut || !d.fromLib) {
+                    EmitStructNewObj(d);
+                    EmitStructArrInit(d);
+                }
             }
             i = i + 1;
         }
@@ -987,99 +1088,10 @@ partial class Irgen {
         }
         GenMainWrapper(unit);
         phaseStart = Program.ReportPhase(reportTime, "IR method bodies", phaseStart);
-        // emit queued generic-method specializations (a specialized body may
-        // queue further specializations, so drain until the list stops growing)
-        int sp = 0;
-        int cp = 0;
-        int fp = 0;
-        int vp = 0;
-        int dp = 0;
-        int si = 0;
-        bool pendingInterfaceDispatch = closedInterfaceDispatches.Count > 0;
-        while (sp < specMs.Count || cp < specCtors.Count || fp < specFinitSyms.Count
-        || vp < specVtSyms.Count || dp < specDtorSyms.Count || si < sinitTypes.Count || pendingInterfaceDispatch) {
-            while (si < sinitTypes.Count) {
-                GenStaticInit(sinitTypes[si], sinitSyms[si]);
-                si = si + 1;
-            }
-            while (sp < specMs.Count) {
-                // the clone's receiver carries the concrete type arguments of the
-                // class it specializes (`Pool<string>`), so a field read inside it
-                // resolves the real value type
-                Node pthis = curThisTy;
-                List<Node> pargs = curInstArgs; string pcls = curInstCls;
-                curThisTy = specThis[sp];
-                // the clone's class instantiation: its static storage is the one
-                // of that instantiation (`Stat<int>.s` is not `Stat<double>.s`)
-                curInstArgs = new List<Node>(); curInstCls = "";
-                if (curThisTy != null && curThisTy.kids.Count > 0) {
-                    curInstArgs = curThisTy.kids;
-                    curInstCls = curThisTy.sval;
-                }
-                GenMethod(specClss[sp], specMs[sp], false);
-                curThisTy = pthis;
-                curInstArgs = pargs; curInstCls = pcls;
-                sp = sp + 1;
-            }
-            // the specialized constructors of the generic classes: same shape as
-            // the method clones -- the receiver carries the concrete type
-            // arguments, so the collections the constructor creates know their
-            // element type
-            while (cp < specCtors.Count) {
-                Node pthis = curThisTy;
-                List<Node> pargs = curInstArgs; string pcls = curInstCls;
-                string psym = curCtorSym;
-                curThisTy = specCtorThis[cp];
-                curInstArgs = new List<Node>(); curInstCls = "";
-                if (curThisTy != null && curThisTy.kids.Count > 0) {
-                    curInstArgs = curThisTy.kids;
-                    curInstCls = curThisTy.sval;
-                }
-                curCtorSym = specCtorSyms[cp];
-                GenCtor(specCtorCls[cp], specCtors[cp]);
-                curCtorSym = psym;
-                curThisTy = pthis;
-                curInstArgs = pargs; curInstCls = pcls;
-                cp = cp + 1;
-            }
-            // the specialized field-initializer helpers of the generic classes
-            // (B-ID216): emitted with the instantiation bound, so `new T[n]` in a
-            // field initializer builds the array descriptor for the real element
-            // type. The shared helper erases it: the accept predicate generated
-            // for the open parameter rejects every reference-element store.
-            while (fp < specFinitSyms.Count) {
-                Node pthis = curThisTy;
-                List<Node> pargs = curInstArgs; string pcls = curInstCls;
-                curThisTy = specFinitThis[fp];
-                curInstArgs = new List<Node>(); curInstCls = "";
-                if (curThisTy != null && curThisTy.kids.Count > 0) {
-                    curInstArgs = curThisTy.kids;
-                    curInstCls = specFinitCls[fp].sval;
-                }
-                GenFieldInitsFnAs(specFinits[fp], specFinitSyms[fp]);
-                curThisTy = pthis;
-                curInstArgs = pargs; curInstCls = pcls;
-                fp = fp + 1;
-            }
-            // B-ID218: the per-instantiation vtables queued by SpecVtableSym. A
-            // slot whose implementing body mentions the class's type parameters
-            // queues its specialized clone here, so the sp loop above picks it
-            // up in the same pass -- the table can safely reference it.
-            while (vp < specVtSyms.Count) {
-                EmitVtableAs(specVtCls[vp], specVtArgs[vp], specVtSyms[vp]);
-                vp = vp + 1;
-            }
-            while (dp < specDtorSyms.Count) {
-                EmitClassDtorAs(specDtorCls[dp], specDtorArgs[dp], specDtorSyms[dp]);
-                dp = dp + 1;
-            }
-            // Interface targets can queue more concrete bodies, and those
-            // bodies can allocate further implementors. Close both queues
-            // before emitting the final dispatch helpers.
-            QueueClosedInterfaceTargets();
-            pendingInterfaceDispatch = false;
-        }
+        DrainDemandAndSpecs(true);
         EmitClosedInterfaceDispatches();
+        DrainDemandAndSpecs(false);
+        demandActive = false;
         phaseStart = Program.ReportPhase(reportTime, "IR specializations", phaseStart);
         // The coroutine runtime is emitted unconditionally, not only when the
         // program awaits something: the C runtime object the program links
@@ -1098,6 +1110,7 @@ partial class Irgen {
         EmitGcProbeRuntime();
         head.Append(rawStringGlobals.ToString());
         head.Append(body.ToString());
+        head.Append(deferredOut.ToString());
         head.Append(deferred.ToString());
         // G8 round 2: whole-module dead-code pruning -- the stdlib
         // demand-pull ships whole files of never-called user code; walk the
@@ -1151,6 +1164,266 @@ partial class Irgen {
         H(s);
     }
 
+    bool IsBuiltinLoweredExtern(Node cls, Node m) {
+        if (MatchBuiltinClass(cls.sval, "Vector128") || MatchBuiltinClass(cls.sval, "Vector256") || MatchBuiltinClass(cls.sval, "BitOperations")
+        || MatchBuiltinClass(cls.sval, "Sse2") || MatchBuiltinClass(cls.sval, "Sse42") || MatchBuiltinClass(cls.sval, "Aes")) {
+            return true;
+        }
+        if (MatchBuiltinClass(cls.sval, "NativeMemory")) {
+            string nm = ExternName(m);
+            if (nm == "Alloc" || nm == "Free" || nm == "Copy" || nm == "Copy2D" || nm == "Fill"
+            || nm == "Compare" || nm == "GetString" || nm == "PutString" || nm == "Find") {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    int RegisterDemandItem(int kind, Node owner, Node member, string sym) {
+        int idx = demandKinds.Count;
+        int prev = demandHead.ContainsKey(sym) ? demandHead[sym] : -1;
+        demandHead[sym] = idx;
+        demandKinds.Add(kind);
+        demandOwners.Add(owner);
+        demandMembers.Add(member);
+        demandSyms.Add(sym);
+        demandPrev.Add(prev);
+        demandState.Add(0);
+        return idx;
+    }
+
+    void AliasDemandSymbol(string sym, int idx) {
+        if (!demandHead.ContainsKey(sym)) { demandHead[sym] = idx; }
+    }
+
+    void DemandSymbol(string sym) {
+        if (libOut || sym == null || sym == "" || !demandHead.ContainsKey(sym)) { return; }
+        int idx = demandHead[sym];
+        while (idx >= 0) {
+            if (demandState[idx] == 0) {
+                demandState[idx] = 1;
+                demandQueue.Add(idx);
+            }
+            idx = demandPrev[idx];
+        }
+    }
+
+    bool IsDemandTypeLive(Node cls, bool isClass) {
+        if (libOut || cls == null || !cls.fromLib) { return true; }
+        string sym = isClass ? (cls.sval + "_vtable") : (cls.sval + "_dtor");
+        if (!demandHead.ContainsKey(sym)) { return false; }
+        int idx = demandHead[sym];
+        return idx >= 0 && demandState[idx] != 0;
+    }
+
+    void ScanDemandText(string text) {
+        if (!demandActive || text == null || text.IndexOf("@") < 0) { return; }
+        int i = 0;
+        while (i < text.Length) {
+            if ((int)text[i] == 64) {
+                int j = i + 1;
+                while (j < text.Length) {
+                    int c = (int)text[j];
+                    bool ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 46 || c == 36;
+                    if (!ok) { break; }
+                    j = j + 1;
+                }
+                if (j > i + 1) { DemandSymbol(text.Substring(i + 1, j - i - 1)); }
+                i = j;
+            } else {
+                i = i + 1;
+            }
+        }
+    }
+
+    void FlushDeferredDemand() {
+        if (!demandActive || deferred.Length == 0) { return; }
+        string chunk = deferred.ToString();
+        deferred = new StringBuilder();
+        deferredOut.Append(chunk);
+        ScanDemandText(chunk);
+    }
+
+    void RegisterDemandDecls(Node unit) {
+        if (libOut) { return; }
+        int i = 0;
+        while (i < unit.kids.Count) {
+            Node d = unit.kids[i];
+            if (d.kind == AK.ClassDecl() || d.kind == AK.StructDecl()) {
+                if (d.fromLib) {
+                    if (IsPolyClass(d) && !HasMod(d, MOD.Abstract())) {
+                        RegisterDemandItem(1, d, null, d.sval + "_vtable");
+                    }
+                    if (d.sval != "Vector128" && d.sval != "Vector256") {
+                        RegisterDemandItem(2, d, null, d.sval + "_dtor");
+                    }
+                    if (d.kind == AK.StructDecl() && d.sval != "Vector128" && d.sval != "Vector256") {
+                        RegisterDemandItem(3, d, null, d.sval + "_newobj");
+                        RegisterDemandItem(4, d, null, d.sval + "_initarr");
+                    }
+                    if (HasChainFieldInits(d)) {
+                        RegisterDemandItem(7, d, null, FieldInitsSym(d));
+                    }
+                }
+                int mi = 0;
+                while (mi < d.kids.Count) {
+                    Node m = d.kids[mi];
+                    if (m.kind == AK.MethodDecl() && !HasMod(m, MOD.Extern()) && !IsAbstract(m) && m.fromLib) {
+                        string msym = MethodSym(d.sval, m);
+                        int midx = RegisterDemandItem(5, d, m, msym);
+                        if (IsAsync(m)) { AliasDemandSymbol(msym + "$resume", midx); }
+                        if (HasModuleInitializerAttr(m)) { DemandSymbol(msym); }
+                    } else if (m.kind == AK.CtorDecl() && !IsStatic(m) && m.fromLib) {
+                        RegisterDemandItem(6, d, m, CtorSym(d.sval, m));
+                    }
+                    mi = mi + 1;
+                }
+            }
+            i = i + 1;
+        }
+        int si = 0;
+        while (si < sinitTypes.Count) {
+            Node scls = binder.FindType(sinitTypes[si].sval);
+            RegisterDemandItem(8, sinitTypes[si], null, sinitSyms[si]);
+            if (scls == null || !scls.fromLib) { DemandSymbol(sinitSyms[si]); }
+            si = si + 1;
+        }
+        demandSi = sinitTypes.Count;
+    }
+
+    void EmitDemandItem(int idx) {
+        if (demandState[idx] == 2) { return; }
+        demandState[idx] = 2;
+        int kind = demandKinds[idx];
+        Node owner = demandOwners[idx];
+        Node member = demandMembers[idx];
+        string savedCls = curClass;
+        Node savedThis = curThisTy;
+        List<Node> savedArgs = curInstArgs;
+        string savedInstCls = curInstCls;
+        curThisTy = null;
+        curInstArgs = new List<Node>();
+        curInstCls = "";
+        if (kind == 1) {
+            curClass = owner.sval;
+            EmitVtable(owner);
+        } else if (kind == 2) {
+            curClass = owner.sval;
+            EmitClassDtor(owner);
+        } else if (kind == 3) {
+            curClass = owner.sval;
+            EmitStructNewObj(owner);
+        } else if (kind == 4) {
+            curClass = owner.sval;
+            EmitStructArrInit(owner);
+        } else if (kind == 5) {
+            curClass = owner.sval;
+            GenMethod(owner, member, false);
+        } else if (kind == 6) {
+            curClass = owner.sval;
+            GenCtor(owner, member);
+        } else if (kind == 7) {
+            curClass = owner.sval;
+            GenFieldInitsFn(owner);
+        } else if (kind == 8) {
+            GenStaticInit(owner, demandSyms[idx]);
+        }
+        curClass = savedCls;
+        curThisTy = savedThis;
+        curInstArgs = savedArgs;
+        curInstCls = savedInstCls;
+    }
+
+    void DrainDemandAndSpecs(bool closeInterfaces) {
+        FlushDeferredDemand();
+        bool pendingIfc = closeInterfaces && closedInterfaceDispatches.Count > 0;
+        while (demandPos < demandQueue.Count || demandSp < specMs.Count || demandCp < specCtors.Count
+        || demandFp < specFinitSyms.Count || demandVp < specVtSyms.Count || demandDp < specDtorSyms.Count
+        || demandSi < sinitTypes.Count || demandReflPos < sinitReflectTypes.Count || pendingIfc) {
+            while (demandReflPos < sinitReflectTypes.Count) {
+                Node rty = sinitReflectTypes[demandReflPos];
+                demandReflPos = demandReflPos + 1;
+                if (rty != null && rty.ival == 0) {
+                    int rat = StaticInitType(rty.sval, rty.kids);
+                    if (rat >= 0) { DemandSymbol(sinitSyms[rat]); }
+                }
+            }
+            while (demandPos < demandQueue.Count) {
+                int didx = demandQueue[demandPos];
+                demandPos = demandPos + 1;
+                EmitDemandItem(didx);
+                FlushDeferredDemand();
+            }
+            while (demandSi < sinitTypes.Count) {
+                GenStaticInit(sinitTypes[demandSi], sinitSyms[demandSi]);
+                demandSi = demandSi + 1;
+                FlushDeferredDemand();
+            }
+            while (demandSp < specMs.Count) {
+                Node pthis = curThisTy;
+                List<Node> pargs = curInstArgs; string pcls = curInstCls;
+                curThisTy = specThis[demandSp];
+                curInstArgs = new List<Node>(); curInstCls = "";
+                if (curThisTy != null && curThisTy.kids.Count > 0) {
+                    curInstArgs = curThisTy.kids;
+                    curInstCls = curThisTy.sval;
+                }
+                GenMethod(specClss[demandSp], specMs[demandSp], false);
+                curThisTy = pthis;
+                curInstArgs = pargs; curInstCls = pcls;
+                demandSp = demandSp + 1;
+                FlushDeferredDemand();
+            }
+            while (demandCp < specCtors.Count) {
+                Node pthis = curThisTy;
+                List<Node> pargs = curInstArgs; string pcls = curInstCls;
+                string psym = curCtorSym;
+                curThisTy = specCtorThis[demandCp];
+                curInstArgs = new List<Node>(); curInstCls = "";
+                if (curThisTy != null && curThisTy.kids.Count > 0) {
+                    curInstArgs = curThisTy.kids;
+                    curInstCls = curThisTy.sval;
+                }
+                curCtorSym = specCtorSyms[demandCp];
+                GenCtor(specCtorCls[demandCp], specCtors[demandCp]);
+                curCtorSym = psym;
+                curThisTy = pthis;
+                curInstArgs = pargs; curInstCls = pcls;
+                demandCp = demandCp + 1;
+                FlushDeferredDemand();
+            }
+            while (demandFp < specFinitSyms.Count) {
+                Node pthis = curThisTy;
+                List<Node> pargs = curInstArgs; string pcls = curInstCls;
+                curThisTy = specFinitThis[demandFp];
+                curInstArgs = new List<Node>(); curInstCls = "";
+                if (curThisTy != null && curThisTy.kids.Count > 0) {
+                    curInstArgs = curThisTy.kids;
+                    curInstCls = specFinitCls[demandFp].sval;
+                }
+                GenFieldInitsFnAs(specFinits[demandFp], specFinitSyms[demandFp]);
+                curThisTy = pthis;
+                curInstArgs = pargs; curInstCls = pcls;
+                demandFp = demandFp + 1;
+                FlushDeferredDemand();
+            }
+            while (demandVp < specVtSyms.Count) {
+                EmitVtableAs(specVtCls[demandVp], specVtArgs[demandVp], specVtSyms[demandVp]);
+                demandVp = demandVp + 1;
+                FlushDeferredDemand();
+            }
+            while (demandDp < specDtorSyms.Count) {
+                EmitClassDtorAs(specDtorCls[demandDp], specDtorArgs[demandDp], specDtorSyms[demandDp]);
+                demandDp = demandDp + 1;
+                FlushDeferredDemand();
+            }
+            if (closeInterfaces && closedInterfaceDispatches.Count > 0) {
+                QueueClosedInterfaceTargets();
+            }
+            pendingIfc = false;
+        }
+    }
+
     void GenClass(Node cls) {
         curClass = cls.sval;
         int i = 0;
@@ -1159,30 +1432,14 @@ partial class Irgen {
             if (m.kind == AK.MethodDecl()) {
                 // abstract/interface methods have no body: no function is emitted
                 if (HasMod(m, MOD.Extern())) {
-                    // builtin-lowered externs (Vector128/256 hardware SIMD,
-                    // BitOperations bit twiddling) get no declaration: their
-                    // call sites are lowered inline and nothing references
-                    // the raw symbol. NativeMemory declares ordinary externs
-                    // using their explicit entry points.
-                    bool lowered = false;
-                    if (MatchBuiltinClass(cls.sval, "Vector128") || MatchBuiltinClass(cls.sval, "Vector256") || MatchBuiltinClass(cls.sval, "BitOperations")
-                    || MatchBuiltinClass(cls.sval, "Sse2") || MatchBuiltinClass(cls.sval, "Sse42") || MatchBuiltinClass(cls.sval, "Aes")) {
-                        lowered = true;
-                    } else if (MatchBuiltinClass(cls.sval, "NativeMemory")) {
-                        string nm = ExternName(m);
-                        if (nm == "Alloc" || nm == "Free" || nm == "Copy" || nm == "Copy2D" || nm == "Fill"
-                        || nm == "Compare" || nm == "GetString" || nm == "PutString" || nm == "Find") {
-                            lowered = true;
-                        }
-                    }
-                    if (!lowered) { DeclareExtern(cls, m); }
+                    if (!IsBuiltinLoweredExtern(cls, m)) { DeclareExtern(cls, m); }
                 }
-                else if (!IsAbstract(m)) { GenMethod(cls, m, false); }
+                else if (!IsAbstract(m) && (libOut || !m.fromLib)) { GenMethod(cls, m, false); }
             }
             else if (m.kind == AK.CtorDecl()) {
                 // a static constructor is not an instance constructor: it has
                 // no receiver and runs once at program entry
-                if (!IsStatic(m)) { GenCtor(cls, m); }
+                if (!IsStatic(m) && (libOut || !m.fromLib)) { GenCtor(cls, m); }
             }
             i = i + 1;
         }
@@ -1191,7 +1448,7 @@ partial class Irgen {
         // allocation site when no constructor matches, and from a derived
         // constructor when the base constructor was not called (the base
         // constructor would have run them itself).
-        if (HasChainFieldInits(cls)) { GenFieldInitsFn(cls); }
+        if ((libOut || !cls.fromLib) && HasChainFieldInits(cls)) { GenFieldInitsFn(cls); }
     }
 
     // True when `cls` or one of its base classes declares an instance field

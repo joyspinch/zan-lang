@@ -30,11 +30,18 @@ partial class Irgen {
     }
 
     string EmitVSlotAdapter(Node receiver, Node slot, Node impl, string owner, int index) {
+        return EmitVSlotAdapterSym(receiver, slot, impl, owner, receiver.sval + "_vslot_" + index, MethodSym(owner, impl));
+    }
+
+    string EmitVSlotAdapterSym(Node receiver, Node slot, Node impl, string owner, string symbol, string targetSym) {
         string slotOwner = DeclOwnerOf(receiver, slot);
-        string symbol = receiver.sval + "_vslot_" + index;
         string rt = IsAsync(slot) ? "i8*" : MapTypeDecl(slot.type, slotOwner);
-        StringBuilder saved = body; int savedTmp = tmp; bool savedEntry = eaActive;
-        body = new StringBuilder(); tmp = 0; eaActive = false;
+        StringBuilder saved = body; int savedTmp = tmp; int savedLbl = lbl; bool savedEntry = eaActive;
+        List<string> savedTemps = stmtTemps; List<Node> savedTempTypes = stmtTempTypes;
+        List<string> savedTempValues = stmtTempValues; List<string> savedTempOwners = stmtTempOwners;
+        body = new StringBuilder(); tmp = 0; lbl = 0; eaActive = false;
+        stmtTemps = new List<string>(); stmtTempTypes = new List<Node>();
+        stmtTempValues = new List<string>(); stmtTempOwners = new List<string>();
         string sig = "define " + rt + " @" + symbol + "(%" + slotOwner + "* %receiver";
         int i = 0;
         while (i < MethodParamCount(slot)) {
@@ -52,27 +59,66 @@ partial class Irgen {
         i = 0;
         while (i < MethodParamCount(slot)) {
             Node st = ParamTypeNode(slot, i); Node it = ParamTypeNode(impl, i);
+            string implPt = MapTypeDecl(it, owner);
             if (IsRefParam(slot, i)) {
-                args = args + ", " + MapTypeDecl(it, owner) + "* %p" + i;
+                string slotPt = MapTypeDecl(st, slotOwner) + "*";
+                string refOp = "%p" + i;
+                if (slotPt != implPt + "*") {
+                    refOp = NT();
+                    L("  " + refOp + " = bitcast " + slotPt + " %p" + i + " to " + implPt + "*");
+                }
+                args = args + ", " + implPt + "* " + refOp;
             } else {
                 ExprVal value = new ExprVal("%p" + i, st);
                 if (IsErasedTypeDecl(st, slotOwner)) { value = FromSlot(value.op, it); }
-                args = args + ", " + MapTypeDecl(it, owner) + " " + CallArg(value, it, false);
+                args = args + ", " + implPt + " " + Coerce(value, implPt);
             }
             i = i + 1;
         }
         string implRt = IsAsync(impl) ? "i8*" : MapTypeDecl(impl.type, owner);
-        if (implRt == "void") { L("  call void @" + MethodSym(owner, impl) + "(" + args + ")"); L("  ret void"); }
-        else {
-            string value = NT(); L("  " + value + " = call " + implRt + " @" + MethodSym(owner, impl) + "(" + args + ")");
+        if (implRt == "void") {
+            L("  call void @" + targetSym + "(" + args + ")");
+            EmitTempReleases();
+            L("  ret void");
+        } else {
+            string value = NT();
+            L("  " + value + " = call " + implRt + " @" + targetSym + "(" + args + ")");
             ExprVal result = new ExprVal(value, impl.type);
             string op = value;
-            if (!IsAsync(slot)) { op = IsErasedTypeDecl(slot.type, slotOwner) ? ToSlot(result, impl.type) : Coerce(result, rt); }
+            if (!IsAsync(slot)) {
+                if (IsErasedTypeDecl(slot.type, slotOwner)) {
+                    if (IsDecimal(impl.type)) {
+                        string boxed = BoxVal(result, MkType("decimal"));
+                        op = ToI64(boxed, "i8*");
+                    } else {
+                        op = ToSlot(result, impl.type);
+                    }
+                } else {
+                    op = Coerce(result, rt);
+                }
+            }
+            EmitTempReleases();
             L("  ret " + rt + " " + op);
         }
         L("}"); deferred.Append(body.ToString());
-        body = saved; tmp = savedTmp; eaActive = savedEntry;
+        body = saved; tmp = savedTmp; lbl = savedLbl; eaActive = savedEntry;
+        stmtTemps = savedTemps; stmtTempTypes = savedTempTypes;
+        stmtTempValues = savedTempValues; stmtTempOwners = savedTempOwners;
         return "i8* bitcast (" + MethodFnTypeThis(slot, slotOwner) + " @" + symbol + " to i8*)";
+    }
+
+    bool SpecSlotNeedsAdapter(Node sm, string slotOwner, Node specIm, string impl) {
+        if (!IsAsync(sm) && MapTypeDecl(sm.type, slotOwner) != MapTypeDecl(specIm.type, impl)) {
+            return true;
+        }
+        int pi = 0;
+        while (pi < MethodParamCount(sm)) {
+            if (MapTypeDecl(ParamTypeNode(sm, pi), slotOwner) != MapTypeDecl(ParamTypeNode(specIm, pi), impl)) {
+                return true;
+            }
+            pi = pi + 1;
+        }
+        return false;
     }
 
     void EmitVtable(Node cls) {
@@ -123,14 +169,29 @@ partial class Irgen {
                     }
                 }
             }
-            if (csym != "") { s = s + "i8* bitcast (" + MethodFnTypeThis(im, impl) + " @" + csym + " to i8*)"; }
-            else if (unsupportedRef) {
+            string target = "";
+            if (csym != "") {
+                int specIdx = LookupSpecSym(csym);
+                Node specIm = specIdx < 0 ? im : specMs[specIdx];
+                if (SpecSlotNeedsAdapter(sm, slotOwner, specIm, impl)) {
+                    string asym = cls.sval + "_vtable_vslot_" + i;
+                    s = s + EmitVSlotAdapterSym(cls, sm, specIm, impl, asym, csym);
+                    target = asym;
+                } else {
+                    s = s + "i8* bitcast (" + MethodFnTypeThis(specIm, impl) + " @" + csym + " to i8*)";
+                    target = csym;
+                }
+            } else if (unsupportedRef) {
                 diags.Error("generic virtual override requires unsupported ref/out ABI adaptation", sm.line, sm.col);
                 s = s + "i8* null";
-            } else if (adapt) { s = s + EmitVSlotAdapter(cls, sm, im, impl, i); }
-            else { s = s + "i8* bitcast (" + MethodFnTypeThis(im, impl) + " @" + MethodSym(impl, im) + " to i8*)"; }
-            if (!unsupportedRef) {
-                string target = csym != "" ? csym : (adapt ? cls.sval + "_vslot_" + i : MethodSym(impl, im));
+            } else if (adapt) {
+                s = s + EmitVSlotAdapter(cls, sm, im, impl, i);
+                target = cls.sval + "_vslot_" + i;
+            } else {
+                s = s + "i8* bitcast (" + MethodFnTypeThis(im, impl) + " @" + MethodSym(impl, im) + " to i8*)";
+                target = MethodSym(impl, im);
+            }
+            if (!unsupportedRef && target != "") {
                 NoteStaticVtable(cls.sval + "_vtable", i, target);
             }
             i = i + 1;
@@ -204,12 +265,29 @@ partial class Irgen {
                     }
                 }
             }
-            if (csym != "") { s = s + "i8* bitcast (" + MethodFnTypeThis(im, impl) + " @" + csym + " to i8*)"; }
-            else if (unsupportedRef) { s = s + "i8* null"; }
-            else if (adapt) { s = s + "i8* bitcast (" + MethodFnTypeThis(sm, slotOwner) + " @" + cls.sval + "_vslot_" + i + " to i8*)"; }
-            else { s = s + "i8* bitcast (" + MethodFnTypeThis(im, impl) + " @" + MethodSym(impl, im) + " to i8*)"; }
-            if (!unsupportedRef) {
-                string target = csym != "" ? csym : (adapt ? cls.sval + "_vslot_" + i : MethodSym(impl, im));
+            string target = "";
+            if (csym != "") {
+                int specIdx = LookupSpecSym(csym);
+                Node specIm = specIdx < 0 ? im : specMs[specIdx];
+                if (SpecSlotNeedsAdapter(sm, slotOwner, specIm, impl)) {
+                    string asym = sym + "_vslot_" + i;
+                    s = s + EmitVSlotAdapterSym(cls, sm, specIm, impl, asym, csym);
+                    target = asym;
+                } else {
+                    s = s + "i8* bitcast (" + MethodFnTypeThis(specIm, impl) + " @" + csym + " to i8*)";
+                    target = csym;
+                }
+            } else if (unsupportedRef) {
+                s = s + "i8* null";
+            } else if (adapt) {
+                string asym = sym + "_vslot_" + i;
+                s = s + EmitVSlotAdapterSym(cls, sm, im, impl, asym, MethodSym(impl, im));
+                target = asym;
+            } else {
+                s = s + "i8* bitcast (" + MethodFnTypeThis(im, impl) + " @" + MethodSym(impl, im) + " to i8*)";
+                target = MethodSym(impl, im);
+            }
+            if (!unsupportedRef && target != "") {
                 NoteStaticVtable(sym, i, target);
             }
             i = i + 1;
@@ -316,47 +394,13 @@ partial class Irgen {
     }
 
     Node FindExternMethod(string name) {
-        if (binder == null || binder.types == null) { return null; }
-        int i = 0;
-        while (i < binder.types.Count) {
-            Node d = binder.types[i];
-            if (d.kind == AK.ClassDecl() || d.kind == AK.StructDecl()) {
-                int mi = 0;
-                while (mi < d.kids.Count) {
-                    Node m = d.kids[mi];
-                    if (m.kind == AK.MethodDecl() && HasMod(m, MOD.Extern())) {
-                        if (ExternName(m) == name || m.sval == name) {
-                            return m;
-                        }
-                    }
-                    mi = mi + 1;
-                }
-            }
-            i = i + 1;
-        }
-        return null;
+        if (binder == null) { return null; }
+        return binder.FindExternMethodIndexed(name);
     }
 
     string FindExternOwner(string name) {
-        if (binder == null || binder.types == null) { return ""; }
-        int i = 0;
-        while (i < binder.types.Count) {
-            Node d = binder.types[i];
-            if (d.kind == AK.ClassDecl() || d.kind == AK.StructDecl()) {
-                int mi = 0;
-                while (mi < d.kids.Count) {
-                    Node m = d.kids[mi];
-                    if (m.kind == AK.MethodDecl() && HasMod(m, MOD.Extern())) {
-                        if (ExternName(m) == name || m.sval == name) {
-                            return d.sval;
-                        }
-                    }
-                    mi = mi + 1;
-                }
-            }
-            i = i + 1;
-        }
-        return "";
+        if (binder == null) { return ""; }
+        return binder.FindExternOwnerIndexed(name);
     }
 
     // The class that declares the method `m` (walking the chain from `cls`).

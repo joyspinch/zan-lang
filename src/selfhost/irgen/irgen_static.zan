@@ -147,7 +147,7 @@ partial class Irgen {
             i = i + 1;
         }
         string key = clsName + "|" + InstTag(args);
-        if (IndexOfStr(instKeys, key) >= 0) { return; }
+        if (HasInstKey(key)) { return; }
         instKeys.Add(key);
         instClasses.Add(clsName);
         Node cont = new Node(AK.TypeRef());
@@ -168,7 +168,7 @@ partial class Irgen {
 
     void EnsureStaticGlobal(string owner, string name, List<Node> args, string lt) {
         string g = StaticGlobal(owner, name, args);
-        if (IndexOfStr(declaredStaticGlobals, g) >= 0) { return; }
+        if (HasDeclaredStaticGlobal(g)) { return; }
         declaredStaticGlobals.Add(g);
         H(g + " = internal global " + lt + " zeroinitializer");
     }
@@ -221,12 +221,24 @@ partial class Irgen {
         string g = StaticGlobal(owner, name, args);
         if (erased) {
             typeScopeCls = savedScope;
+            if (NeedsStructCopy(vty, v)) { v = StructCopyTemp(v, vty); }
+            else if (!IsDecimal(vty) && !IsNullableValue(vty) && MapType(vty) == "i8*") {
+                v = new ExprVal(Coerce(v, "i8*"), vty);
+            }
             string sv = ToSlot(v, vty);
-            if (ArcManaged(vty) || (vty != null && vty.ival >= 1)) {
+            if (IsDecimal(vty)) {
                 string old = NT();
                 L("  " + old + " = load i64, i64* " + g);
-                string newVal = Coerce(v, MapType(vty));
-                EmitArcRetain(newVal, vty);
+                string newPtr = FromI64(sv, "i8*");
+                EmitArcRetainObject(newPtr);
+                L("  store i64 " + sv + ", i64* " + g);
+                string oldPtr = FromI64(old, "i8*");
+                EmitArcRelease(oldPtr, MkType("object"));
+            } else if (ArcManaged(vty) || (vty != null && vty.ival >= 1)) {
+                string old = NT();
+                L("  " + old + " = load i64, i64* " + g);
+                ExprVal newUnpacked = FromSlot(sv, vty);
+                EmitArcRetain(newUnpacked.op, vty);
                 L("  store i64 " + sv + ", i64* " + g);
                 ExprVal oldUnpacked = FromSlot(old, vty);
                 EmitArcRelease(oldUnpacked.op, vty);
@@ -268,7 +280,7 @@ partial class Irgen {
                 string lt = MapType(m.type);
                 typeScopeCls = savedScope;
                 string baseG = "@__zan_sf_" + cls.sval + "_" + m.sval;
-                if (IndexOfStr(declaredStaticGlobals, baseG) < 0) {
+                if (!HasDeclaredStaticGlobal(baseG)) {
                     declaredStaticGlobals.Add(baseG);
                     H(baseG + " = internal global " + lt + " zeroinitializer");
                 }
@@ -312,7 +324,7 @@ partial class Irgen {
         string sym = "__zan_sinit_" + owner;
         string tag = InstTag(args);
         if (tag != "") { sym = sym + "__SPI_" + tag; }
-        int at = IndexOfStr(sinitSyms, sym);
+        int at = LookupSinitSym(sym);
         if (at >= 0) { return at; }
         sinitSyms.Add(sym);
         sinitTypes.Add(InstType(owner, args));
@@ -519,14 +531,38 @@ partial class Irgen {
         int i = cls.kids.Count - 1;
         while (i >= 0) {
             Node field = cls.kids[i];
-            if (field.kind == AK.FieldDecl() && IsStatic(field)
-                && (ArcManaged(field.type) || field.type.ival >= 1)) {
-                string ty = MapType(field.type);
-                string global = StaticGlobal(cls.sval, field.sval, inst.kids);
-                string value = NT();
-                L("  " + value + " = load " + ty + ", " + ty + "* " + global);
-                L("  store " + ty + " null, " + ty + "* " + global);
-                EmitArcRelease(value, field.type);
+            if (field.kind == AK.FieldDecl() && IsStatic(field)) {
+                Node vty = SubstStaticFieldType(cls.sval, field.type, inst.kids);
+                bool erased = IsErasedTypeDecl(field.type, cls.sval);
+                if (erased) {
+                    if (IsDecimal(vty)) {
+                        string global = StaticGlobal(cls.sval, field.sval, inst.kids);
+                        string raw = NT();
+                        L("  " + raw + " = load i64, i64* " + global);
+                        L("  store i64 0, i64* " + global);
+                        typeScopeCls = scope;
+                        EmitArcRelease(FromI64(raw, "i8*"), MkType("object"));
+                        typeScopeCls = cls.sval;
+                    } else if (ArcManaged(vty) || (vty != null && vty.ival >= 1)) {
+                        string global = StaticGlobal(cls.sval, field.sval, inst.kids);
+                        string raw = NT();
+                        L("  " + raw + " = load i64, i64* " + global);
+                        L("  store i64 0, i64* " + global);
+                        typeScopeCls = scope;
+                        ExprVal unpacked = FromSlot(raw, vty);
+                        EmitArcRelease(unpacked.op, vty);
+                        typeScopeCls = cls.sval;
+                    }
+                } else if (ArcManaged(vty) || (vty != null && vty.ival >= 1)) {
+                    string ty = MapType(field.type);
+                    string global = StaticGlobal(cls.sval, field.sval, inst.kids);
+                    string value = NT();
+                    L("  " + value + " = load " + ty + ", " + ty + "* " + global);
+                    L("  store " + ty + " null, " + ty + "* " + global);
+                    typeScopeCls = scope;
+                    EmitArcRelease(value, vty);
+                    typeScopeCls = cls.sval;
+                }
             }
             i = i - 1;
         }
@@ -939,20 +975,27 @@ partial class Irgen {
                 BranchTempScope sfiBts = EnterBranchTempScope();
                 ExprVal iv = GenExpr(m.b);
                 Node fty = m.type;
+                Node vty = SubstStaticFieldType(d.sval, fty, args);
+                if (IsErasedTypeDecl(fty, d.sval)) {
+                    StoreStaticField(binder.FindType(d.sval), m.sval, iv, args);
+                    LeaveBranchTempScope(sfiBts);
+                    j = j + 1;
+                    continue;
+                }
                 string savedScope = typeScopeCls;
                 typeScopeCls = d.sval;
                 string lt = MapType(fty);
                 typeScopeCls = savedScope;
-                iv = ApplyUserConv(fty, iv, false);
-                if (!convApplied) { iv = StrSlotConv(fty, iv); }
+                iv = ApplyUserConv(vty, iv, false);
+                if (!convApplied) { iv = StrSlotConv(vty, iv); }
                 string g = StaticGlobal(d.sval, m.sval, args);
-                if (IsNullableValue(fty)) {
-                    StoreNullable(g, iv, fty, false);
+                if (IsNullableValue(vty)) {
+                    StoreNullable(g, iv, vty, false);
                 } else {
-                    iv = NarrowToDeclared(iv, fty);
+                    iv = NarrowToDeclared(iv, vty);
                     string sv = Coerce(iv, lt);
                     L("  store " + lt + " " + sv + ", " + lt + "* " + g);
-                    EmitArcRetainStore(sv, fty, iv.ty);
+                    EmitArcRetainStore(sv, vty, iv.ty);
                 }
                 LeaveBranchTempScope(sfiBts);
             }
@@ -961,18 +1004,24 @@ partial class Irgen {
                 // struct field a default instance, here a struct instance is
                 // a heap object, so the cell needs one of its own
                 Node fty = m.type;
+                Node vty = SubstStaticFieldType(d.sval, fty, args);
                 string savedScope = typeScopeCls;
                 typeScopeCls = d.sval;
                 string lt = MapType(fty);
                 typeScopeCls = savedScope;
-                if (IsStructTy(fty)) {
+                if (IsStructTy(vty)) {
                     string g = StaticGlobal(d.sval, m.sval, args);
-                    string newSym = SpecStructNewObjSym(binder.FindType(fty.sval), fty);
+                    string newSym = SpecStructNewObjSym(binder.FindType(vty.sval), vty);
                     string o = NT();
                     L("  " + o + " = call i8* " + newSym + "()");
-                    string op = NT();
-                    L("  " + op + " = bitcast i8* " + o + " to " + lt);
-                    L("  store " + lt + " " + op + ", " + lt + "* " + g);
+                    if (IsErasedTypeDecl(fty, d.sval)) {
+                        string op = ToI64(o, "i8*");
+                        L("  store i64 " + op + ", i64* " + g);
+                    } else {
+                        string op = NT();
+                        L("  " + op + " = bitcast i8* " + o + " to " + lt);
+                        L("  store " + lt + " " + op + ", " + lt + "* " + g);
+                    }
                 }
             }
             j = j + 1;
