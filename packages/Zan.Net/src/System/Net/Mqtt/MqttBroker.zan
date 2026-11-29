@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Net.Http;
 using System.Text;
 using System.Json;
+using System.Threading;
 
 namespace System.Net.Mqtt;
 
@@ -23,6 +24,7 @@ public class MqttBroker : IDisposable {
     public MqttAuthHandler authHandler;
     public MqttMessageHook messageHook;
     private bool keepAliveRunning;
+    private Gate keepAliveGate;
     private MqttSharedBus sharedBus;
     private Dictionary<string, MqttTopicStat> topicMap;
     private Dictionary<string, MqttRetainedMessage> retainedMap;
@@ -47,6 +49,7 @@ public class MqttBroker : IDisposable {
         this.authHandler = null;
         this.messageHook = null;
         this.keepAliveRunning = false;
+        this.keepAliveGate = null;
         this.nextId = 0;
         this.startedAt = MqttBroker.Now();
         this.totalConnections = 0;
@@ -169,7 +172,12 @@ public class MqttBroker : IDisposable {
     // 停总线轮询、断开并清空全部会话/统计/保留消息。可随后
     // TeardownGlobal 一并解除静态实例。
     public void Shutdown() {
-        this.keepAliveRunning = false;
+        lock (this) {
+            this.keepAliveRunning = false;
+            if (this.keepAliveGate != null) {
+                this.keepAliveGate.SignalAll();
+            }
+        }
         if (this.sharedBus != null) {
             this.sharedBus.Stop();
             this.sharedBus = null;
@@ -652,28 +660,35 @@ public class MqttBroker : IDisposable {
     // 主动调用 Socket.ShutdownBoth 唤醒并终止挂起的读取协程，
     // 触发会话自动清理与 LWT 遗嘱广播。
     public async void EnsureKeepAliveInspector() {
-        if (this.keepAliveRunning) { return; }
-        this.keepAliveRunning = true;
-        // 100ms 观察步长 ×10 计满才扫表：扫表周期仍是 1s，但停机
-        // 置标志后帧最迟 100ms 就能看到并退出，测试的泵等待
-        // （200ms）来得及让它完成——1s 的 Delay 会让帧在退出时
-        // 仍停靠在 Delay 上导致 broker 被帧钉住。
-        int tick = 0;
-        while (this.keepAliveRunning) {
-            await Task.Delay(100);
-            tick = tick + 1;
-            if (tick < 10) { continue; }
-            tick = 0;
-            int now = MqttBroker.Now();
-            for (int i = 0; i < this.sessions.Count; i = i + 1) {
-                MqttSession s = this.sessions[i];
-                if (s.alive && s.connected && s.keepAlive > 0) {
-                    if (now - s.lastSeen > s.keepAlive + s.keepAlive / 2) {
-                        s.alive = false;
-                        Socket.ShutdownBoth(s.sock);
+        Gate gate = null;
+        lock (this) {
+            if (this.keepAliveRunning) { return; }
+            this.keepAliveRunning = true;
+            gate = new Gate();
+            this.keepAliveGate = gate;
+        }
+        try {
+            while (this.keepAliveRunning) {
+                await gate.Wait(1000);
+                if (!this.keepAliveRunning) { break; }
+                int now = MqttBroker.Now();
+                for (int i = 0; i < this.sessions.Count; i = i + 1) {
+                    MqttSession s = this.sessions[i];
+                    if (s.alive && s.connected && s.keepAlive > 0) {
+                        if (now - s.lastSeen > s.keepAlive + s.keepAlive / 2) {
+                            s.alive = false;
+                            Socket.ShutdownBoth(s.sock);
+                        }
                     }
                 }
             }
+        } finally {
+            lock (this) {
+                if (this.keepAliveGate == gate) {
+                    this.keepAliveGate = null;
+                }
+            }
+            gate.Close();
         }
     }
 
