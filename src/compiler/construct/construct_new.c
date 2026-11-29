@@ -51,6 +51,7 @@ static void emit_new_object_inits(zan_irgen_t *g, zan_ast_node_t *expr,
       if (!mtype)
         mtype = msym->type;
       int getter_owned = 0;
+      int getter_eh_pushed = 0;
       zan_ast_node_t *recv =
           zan_ast_new(g->arena, AST_IDENTIFIER, arg->loc);
       recv->ident.name = cname;
@@ -66,6 +67,11 @@ static void emit_new_object_inits(zan_irgen_t *g, zan_ast_node_t *expr,
         zan_store_fit(g, v, cslot);
         /* getter 返回值持有 +1 引用处理 */
         getter_owned = 1;
+        if (mtype && is_rc_managed_type(mtype) &&
+            LLVMGetTypeKind(LLVMTypeOf(v)) == LLVMPointerTypeKind) {
+          emit_eh_tmp_push_slot(g, v, eh_slot_kind_of(mtype));
+          getter_eh_pushed = 1;
+        }
       } else if (cfi >= 0) {
         LLVMValueRef cptr =
             emit_field_ptr(g, sym, st, alloca, cfi, "cinit.ptr");
@@ -106,6 +112,8 @@ static void emit_new_object_inits(zan_irgen_t *g, zan_ast_node_t *expr,
           break;
         }
       }
+      if (getter_eh_pushed)
+        emit_eh_tmp_pop(g);
       if (getter_owned) {
         LLVMValueRef cv =
             LLVMBuildLoad2(g->builder, coll_lt, cslot, "cinit.done");
@@ -125,7 +133,7 @@ static void emit_new_object_inits(zan_irgen_t *g, zan_ast_node_t *expr,
                 ? emit_arg_typed(g, arg->binary.right, field_type, locals)
                 : emit_expr(g, arg->binary.right, locals);
         emit_property_setter_call(g, setter, new_inst ? new_inst : sym->type,
-                                  alloca, value, arg->binary.left,
+                                  alloca, value, NULL,
                                   arg->binary.right, locals);
         continue;
       }
@@ -281,6 +289,14 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
     LLVMTypeRef st = get_struct_llvm_type(g, sym);
     if (!st)
       return obj;
+    int obj_eh_pushed = 0;
+    if (expr->new_expr.arg_inits.count > 0 && is_rc_managed_type(otype) &&
+        expr_yields_owned_rc_value(g, expr->new_expr.call_init, locals) &&
+        !expr_is_local_ident(expr->new_expr.call_init, locals) &&
+        LLVMGetTypeKind(LLVMTypeOf(obj)) == LLVMPointerTypeKind) {
+      emit_eh_tmp_push_slot(g, obj, eh_slot_kind_of(otype));
+      obj_eh_pushed = 1;
+    }
     for (int i = 0; i < expr->new_expr.arg_inits.count; i++) {
       zan_ast_node_t *arg = expr->new_expr.arg_inits.items[i];
       if (arg->kind != AST_COLL_INIT && arg->kind != AST_ASSIGNMENT)
@@ -293,6 +309,7 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
         continue;
       if (arg->kind == AST_COLL_INIT) {
         int getter_owned = 0;
+        int getter_eh_pushed = 0;
         zan_ast_node_t *recv = zan_ast_new(g->arena, AST_IDENTIFIER, arg->loc);
         recv->ident.name = mname;
         LLVMTypeRef coll_lt = map_type(g, msym->type);
@@ -304,6 +321,11 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
               emit_property_getter_call(g, getter, otype, obj, arg, locals);
           zan_store_fit(g, v, cslot);
           getter_owned = 1;
+          if (msym->type && is_rc_managed_type(msym->type) &&
+              LLVMGetTypeKind(LLVMTypeOf(v)) == LLVMPointerTypeKind) {
+            emit_eh_tmp_push_slot(g, v, eh_slot_kind_of(msym->type));
+            getter_eh_pushed = 1;
+          }
         } else {
           int cfi = get_field_index(sym, mname);
           if (cfi < 0)
@@ -351,6 +373,8 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
             break;
           }
         }
+        if (getter_eh_pushed)
+          emit_eh_tmp_pop(g);
         if (getter_owned) {
           LLVMValueRef cv =
               LLVMBuildLoad2(g->builder, coll_lt, cslot, "cinit.done");
@@ -389,6 +413,8 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
         }
       }
     }
+    if (obj_eh_pushed)
+      emit_eh_tmp_pop(g);
     return obj;
   }
   /* 匿名对象字面量 new { ... } 降解：
@@ -463,6 +489,21 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
       LLVMValueRef typed_ptr = LLVMBuildBitCast(
           g->builder, list_ptr, LLVMPointerType(g->list_struct_type, 0), "lptr");
       list_header_init_esz(g, list_ptr, lelem);
+      /* 先清零表头再入 EH 栈，避免参数或初始化项抛异常时析构器读未初始化脏内存 */
+      int list_eh_pushed =
+          (expr->new_expr.args.count > 0 || expr->new_expr.arg_inits.count > 0);
+      if (list_eh_pushed) {
+        zan_store_fit(g, LLVMConstInt(i64, 0, 0),
+                      LLVMBuildStructGEP2(g->builder, g->list_struct_type,
+                                          typed_ptr, 0, "cnt0"));
+        zan_store_fit(g, LLVMConstInt(i64, 0, 0),
+                      LLVMBuildStructGEP2(g->builder, g->list_struct_type,
+                                          typed_ptr, 1, "cap0"));
+        zan_store_fit(g, LLVMConstNull(LLVMPointerType(i64, 0)),
+                      LLVMBuildStructGEP2(g->builder, g->list_struct_type,
+                                          typed_ptr, 2, "df0"));
+        emit_eh_tmp_push(g, list_ptr);
+      }
       /* new List<T>(src) 拷贝构造函数降解（兼容后接 { extra... }） */
       if (expr->new_expr.list_copy && expr->new_expr.args.count >= 1) {
         LLVMValueRef src_raw =
@@ -539,6 +580,8 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
         LLVMBuildStore(g->builder, nxt, ip);
         LLVMBuildBr(g->builder, cond_bb);
         LLVMPositionBuilderAtEnd(g->builder, end_bb);
+        emit_release_owned_call_temp(g, expr->new_expr.args.items[0], src_raw,
+                                     locals);
         for (int bi = 0; bi < nb; bi++) {
           zan_ast_node_t *item =
               (bi + 1) < expr->new_expr.args.count
@@ -553,6 +596,8 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
           emit_collection_slot_store(g, lelem, list_slot_type(g, lelem), dslot,
                                      ival, item, locals, 0);
         }
+        if (list_eh_pushed)
+          emit_eh_tmp_pop(g);
         return LLVMBuildBitCast(g->builder, typed_ptr, i8ptr, "listv");
       }
       /* new List<T>(capacity) 容量预分配构造（兼容后接 { a, b, ... }） */
@@ -629,6 +674,8 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
           zan_store_fit(g, dp_phi,
                         LLVMBuildStructGEP2(g->builder, g->list_struct_type,
                                             typed_ptr, 2, "df"));
+          if (list_eh_pushed)
+            emit_eh_tmp_pop(g);
           return LLVMBuildBitCast(g->builder, typed_ptr, i8ptr, "listv");
         }
         long long mincap = nb > 8 ? (long long)nb : 8;
@@ -672,6 +719,8 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
           emit_collection_slot_store(g, lelem, list_slot_type(g, lelem), slot,
                                      ival, item, locals, 0);
         }
+        if (list_eh_pushed)
+          emit_eh_tmp_pop(g);
         return LLVMBuildBitCast(g->builder, typed_ptr, i8ptr, "listv");
       }
       /* new List<T>(array) 数组拷贝构造：数组不是 List，落进下面
@@ -768,6 +817,9 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
           LLVMBuildStore(g->builder, anx, aip);
           LLVMBuildBr(g->builder, acond);
           LLVMPositionBuilderAtEnd(g->builder, aend);
+          emit_release_owned_call_temp(g, asrc, arr, locals);
+          if (list_eh_pushed)
+            emit_eh_tmp_pop(g);
           return LLVMBuildBitCast(g->builder, typed_ptr, i8ptr, "listv");
         }
       }
@@ -783,6 +835,8 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
         LLVMValueRef data_field = LLVMBuildStructGEP2(
             g->builder, g->list_struct_type, typed_ptr, 2, "df");
         zan_store_fit(g, LLVMConstNull(LLVMPointerType(i64, 0)), data_field);
+        if (list_eh_pushed)
+          emit_eh_tmp_pop(g);
         return LLVMBuildBitCast(g->builder, typed_ptr, i8ptr, "listv");
       }
       long long initcap = ninit > 8 ? (long long)ninit : 8;
@@ -819,6 +873,8 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
         emit_collection_slot_store(g, lelem, list_slot_type(g, lelem), slot,
                                    ival, item, locals, 0);
       }
+      if (list_eh_pushed)
+        emit_eh_tmp_pop(g);
       return LLVMBuildBitCast(g->builder, typed_ptr, i8ptr, "listv");
     }
   }
@@ -941,7 +997,7 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
                                             typed_ptr, 3, "vf");
       zan_store_fit(g, vals_typed, vf);
       if (ninit >= 2) {
-        zan_type_t *kt = dict_key_type(g, dict_type);
+        emit_eh_tmp_push(g, dict_raw);
         for (int ii = 0; ii + 1 < ninit; ii += 2) {
           zan_ast_node_t *kexpr = dict_inits.items[ii];
           zan_ast_node_t *vexpr = dict_inits.items[ii + 1];
@@ -953,10 +1009,14 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
           } else if (LLVMTypeOf(key) != i8ptr) {
             key = LLVMBuildBitCast(g->builder, key, i8ptr, "k.bc");
           }
+          int key_eh_pushed = emit_call_arg_eh_push(g, kexpr, key, locals);
           LLVMValueRef val = emit_expr(g, vexpr, locals);
+          if (key_eh_pushed)
+            emit_eh_tmp_pop(g);
           emit_dict_value_set(g, dict_type, dict_raw, key, val, kexpr, vexpr,
                               locals);
         }
+        emit_eh_tmp_pop(g);
       }
       return LLVMBuildBitCast(g->builder, typed_ptr, i8ptr, "dictv");
     }
@@ -978,6 +1038,8 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
                 LLVMSizeOf(elem_llvm), "total");
     LLVMValueRef arr = zan_array_alloc_typed(
         g, total, LLVMConstInt(i64t, (unsigned long long)n, 0), elem_type);
+    if (n > 0)
+      emit_eh_tmp_push_slot(g, arr, ZAN_EH_SLOT_ARR);
     for (int k = 0; k < n; k++) {
       LLVMValueRef v =
           emit_arg_typed(g, expr->new_expr.args.items[k], elem_type, locals);
@@ -996,6 +1058,8 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
           LLVMBuildGEP2(g->builder, elem_llvm, arr, &idx, 1, "aep");
       LLVMBuildStore(g->builder, emit_boundary_coerce(g, v, elem_llvm), slot);
     }
+    if (n > 0)
+      emit_eh_tmp_pop(g);
     return arr;
   }
 
@@ -1033,6 +1097,8 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
     }
     int ninit = expr->new_expr.args.count - ndims;
     if (ninit > 0) {
+      emit_eh_tmp_push_slot(g, arr, ZAN_EH_SLOT_ARR);
+      int md_elem_eh_pushed = 0;
       LLVMValueRef data = arr;
       if (rank > 1) {
         LLVMValueRef data_off =
@@ -1058,7 +1124,18 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
         LLVMValueRef slot =
             LLVMBuildGEP2(g->builder, elem_llvm, typed, &idx, 1, "aep");
         LLVMBuildStore(g->builder, emit_boundary_coerce(g, v, elem_llvm), slot);
+        /* 多维数组头 -8 槽存 rank 而非元素析构描述符，ZAN_EH_SLOT_ARR 展开只释放
+         * 外层数组缓冲；已写入的 RC 元素单独入 EH 临时栈，防止后续元素抛异常泄漏。 */
+        if (rank > 1 && k + 1 < ninit && elem_type &&
+            is_rc_managed_type(elem_type) &&
+            LLVMGetTypeKind(LLVMTypeOf(v)) == LLVMPointerTypeKind) {
+          emit_eh_tmp_push_slot(g, v, eh_slot_kind_of(elem_type));
+          md_elem_eh_pushed++;
+        }
       }
+      for (int p = 0; p < md_elem_eh_pushed; p++)
+        emit_eh_tmp_pop(g);
+      emit_eh_tmp_pop(g);
     }
     return arr;
   }
@@ -1122,8 +1199,10 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
       if (st) {
         LLVMValueRef typed =
             LLVMBuildBitCast(g->builder, obj, LLVMPointerType(st, 0), "objp");
+        emit_eh_tmp_push(g, obj);
         emit_new_object_inits(g, expr, actual_t->sym, st, actual_t, typed, 0,
                               locals);
+        emit_eh_tmp_pop(g);
       }
     }
     return obj;
@@ -1346,8 +1425,17 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
             emit_eh_tmp_pop(g);
         }
 
+        int init_eh_pushed = 0;
+        if (sym->type->kind == TYPE_CLASS &&
+            (init_start < expr->new_expr.args.count ||
+             expr->new_expr.arg_inits.count > 0)) {
+          emit_eh_tmp_push(g, alloca);
+          init_eh_pushed = 1;
+        }
         emit_new_object_inits(g, expr, sym, st, new_inst, alloca, init_start,
                               locals);
+        if (init_eh_pushed)
+          emit_eh_tmp_pop(g);
         return alloca;
       }
     }

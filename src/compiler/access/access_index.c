@@ -16,6 +16,20 @@ static LLVMValueRef finish_index_of_temp(zan_irgen_t *g, zan_ast_node_t *expr,
   emit_rc_release_for_type(g, container_type, container);
   return elem;
 }
+/* 索引求值/越界/缺键抛异常前保护临时容器 */
+static int emit_index_container_eh_push(zan_irgen_t *g, zan_ast_node_t *expr,
+                                        local_scope_t *locals,
+                                        zan_type_t *container_type,
+                                        LLVMValueRef container) {
+  if (!container || !container_type ||
+      !expr_yields_owned_rc_value(g, expr->index.object, locals) ||
+      expr_is_local_ident(expr->index.object, locals) ||
+      !is_rc_managed_type(container_type) ||
+      LLVMGetTypeKind(LLVMTypeOf(container)) != LLVMPointerTypeKind)
+    return 0;
+  emit_eh_tmp_push_slot(g, container, eh_slot_kind_of(container_type));
+  return 1;
+}
 LLVMValueRef emit_expr_index(zan_irgen_t *g, zan_ast_node_t *expr,
                              local_scope_t *locals) {
   /* 实例索引器 obj[i] 降解为 op_index 方法调用 */
@@ -57,6 +71,8 @@ LLVMValueRef emit_expr_index(zan_irgen_t *g, zan_ast_node_t *expr,
                 method_param_type_at(g, op_sym, op_index_param_offset(op_sym),
                                      NULL, expr->index.object, locals),
                 locals);
+            int idx_eh_pushed = emit_call_arg_eh_push(
+                g, expr->index.index, call_args[1], locals);
             LLVMTypeRef mft = g->functions[fi].fn_type;
             LLVMValueRef mfn = route_generic_method(
                 g, oit, op_sym, g->functions[fi].fn, mft, &mft);
@@ -68,6 +84,8 @@ LLVMValueRef emit_expr_index(zan_irgen_t *g, zan_ast_node_t *expr,
             LLVMValueRef result = emit_dispatch_call_gctx(
                 g, oit->sym, op_sym, mfn, mft, call_args, 2, gctx_arg, cn);
             result = coerce_generic_result(g, result, op_sym, oit);
+            if (idx_eh_pushed)
+              emit_eh_tmp_pop(g);
             if (recv_eh_pushed)
               emit_eh_tmp_pop(g);
             emit_release_owned_call_temp(g, expr->index.object, recv_val,
@@ -228,6 +246,8 @@ LLVMValueRef emit_expr_index(zan_irgen_t *g, zan_ast_node_t *expr,
   arr_type = concretize(g, arr_type);
   if (arr_ptr && is_list) {
     LLVMTypeRef i64 = LLVMInt64TypeInContext(g->ctx);
+    int arr_eh_pushed =
+        emit_index_container_eh_push(g, expr, locals, arr_type, arr_ptr);
     LLVMValueRef list_ptr = LLVMBuildBitCast(
         g->builder, arr_ptr, LLVMPointerType(g->list_struct_type, 0), "lptr");
     zan_type_t *et = container_elem_type(arr_type);
@@ -287,6 +307,8 @@ LLVMValueRef emit_expr_index(zan_irgen_t *g, zan_ast_node_t *expr,
                           ? load_struct_from_slot(g, elem_ptr, em)
                           : list_slot_load_word(g, elem_ptr, et, "elem");
     }
+    if (arr_eh_pushed)
+      emit_eh_tmp_pop(g);
     if (is_struct_elem)
       return finish_index_of_temp(g, expr, locals, arr_type, et, arr_ptr,
                                   raw_or_struct);
@@ -311,6 +333,8 @@ LLVMValueRef emit_expr_index(zan_irgen_t *g, zan_ast_node_t *expr,
   /* Dict 索引读取：哈希探测查找条目并提取值字段 */
   if (arr_ptr && arr_type && type_named(arr_type, "Dict", 4)) {
     LLVMTypeRef i64 = LLVMInt64TypeInContext(g->ctx);
+    int arr_eh_pushed =
+        emit_index_container_eh_push(g, expr, locals, arr_type, arr_ptr);
     LLVMValueRef dp = LLVMBuildBitCast(
         g->builder, arr_ptr, LLVMPointerType(g->dict_struct_type, 0), "dp");
     LLVMValueRef vp =
@@ -319,6 +343,8 @@ LLVMValueRef emit_expr_index(zan_irgen_t *g, zan_ast_node_t *expr,
         LLVMBuildLoad2(g->builder, LLVMPointerType(i64, 0), vp, "vs");
     LLVMValueRef search = coerce_dict_key(
         g, emit_expr(g, expr->index.index, locals), dict_key_type(g, arr_type));
+    int key_eh_pushed =
+        emit_call_arg_eh_push(g, expr->index.index, search, locals);
     zan_type_t *dvt = dict_value_type(arr_type);
     LLVMTypeRef value_llvm = dvt ? map_type(g, dvt) : i64;
     LLVMValueRef res = emit_entry_alloca(g, value_llvm, "dres");
@@ -347,12 +373,19 @@ LLVMValueRef emit_expr_index(zan_irgen_t *g, zan_ast_node_t *expr,
     zan_store_fit(g, load_collection_slot_value(g, dvt, vslot), res);
     LLVMBuildBr(g->builder, done_bb);
     LLVMPositionBuilderAtEnd(g->builder, done_bb);
+    if (key_eh_pushed)
+      emit_eh_tmp_pop(g);
     emit_release_owned_call_temp(g, expr->index.index, search, locals);
+    if (arr_eh_pushed)
+      emit_eh_tmp_pop(g);
     LLVMValueRef dout = LLVMBuildLoad2(g->builder, value_llvm, res, "dval");
     return finish_index_of_temp(g, expr, locals, arr_type, dvt, arr_ptr, dout);
   }
   /* 字符串索引访问：读取单字节 (i8) 并零扩展为字符码 */
   if (arr_ptr && arr_type && arr_type->kind == TYPE_STRING) {
+    LLVMValueRef arr_orig = arr_ptr;
+    int arr_eh_pushed =
+        emit_index_container_eh_push(g, expr, locals, arr_type, arr_orig);
     LLVMValueRef idx = emit_expr(g, expr->index.index, locals);
     if (expr_has_reliable_string_bounds(expr->index.object, locals)) {
       arr_ptr = emit_string_base_guard(g, arr_ptr, expr->loc);
@@ -372,7 +405,9 @@ LLVMValueRef emit_expr_index(zan_irgen_t *g, zan_ast_node_t *expr,
     LLVMValueRef ch = LLVMBuildLoad2(g->builder, i8t, ch_ptr, "ch");
     LLVMValueRef chz =
         LLVMBuildZExt(g->builder, ch, LLVMInt64TypeInContext(g->ctx), "chz");
-    return finish_index_of_temp(g, expr, locals, arr_type, NULL, arr_ptr, chz);
+    if (arr_eh_pushed)
+      emit_eh_tmp_pop(g);
+    return finish_index_of_temp(g, expr, locals, arr_type, NULL, arr_orig, chz);
   }
   if (arr_ptr && arr_type) {
     LLVMTypeRef elem_llvm = LLVMInt64TypeInContext(g->ctx);
@@ -382,6 +417,8 @@ LLVMValueRef emit_expr_index(zan_irgen_t *g, zan_ast_node_t *expr,
     /* The null guards below may swap arr_ptr for a scratch page; a
      * temporary container is released through the original value. */
     LLVMValueRef arr_orig = arr_ptr;
+    int arr_eh_pushed =
+        emit_index_container_eh_push(g, expr, locals, arr_type, arr_orig);
     /* new T[n][i] / F()[i]: the array temporary is released once the element
      * is read. A struct element is a by-value copy whose reference fields stay
      * borrowed from the array (F()[i].s.Length reads them after this point),
@@ -417,6 +454,8 @@ LLVMValueRef emit_expr_index(zan_irgen_t *g, zan_ast_node_t *expr,
       LLVMValueRef fast = promote_loaded(
           g, LLVMBuildLoad2(g->builder, elem_llvm, elem_ptr, "elem"),
           arr_type->element_type);
+      if (arr_eh_pushed)
+        emit_eh_tmp_pop(g);
       if (!release_temp)
         return fast;
       return finish_index_of_temp(g, expr, locals, arr_type,
@@ -448,6 +487,8 @@ LLVMValueRef emit_expr_index(zan_irgen_t *g, zan_ast_node_t *expr,
     LLVMBasicBlockRef blocks[] = {fail_bb, load_bb};
     LLVMAddIncoming(result, values, blocks, 2);
     LLVMValueRef loaded = promote_loaded(g, result, arr_type->element_type);
+    if (arr_eh_pushed)
+      emit_eh_tmp_pop(g);
     if (!release_temp)
       return loaded;
     return finish_index_of_temp(g, expr, locals, arr_type,

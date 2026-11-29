@@ -684,11 +684,24 @@ LLVMValueRef emit_ref_arg(zan_irgen_t *g, zan_ast_node_t *arg,
   zan_ast_node_t *tgt = arg->ref_arg.expr;
   if (arg->ref_arg.decl_type && tgt && tgt->kind == AST_IDENTIFIER) {
     zan_type_t *dt = resolve_type_ctx(g, arg->ref_arg.decl_type);
+    dt = concretize(g, dt);
     LLVMTypeRef lt = map_type(g, dt);
     LLVMValueRef a = emit_entry_alloca(g, lt, "out");
     zan_store_fit(g, LLVMConstNull(lt), a);
     local_add(locals, tgt->ident.name, a, dt);
     locals->vars[locals->count - 1].binding_decl = arg;
+    if (dt && is_rc_managed_type(dt) &&
+        LLVMGetTypeKind(lt) == LLVMPointerTypeKind) {
+      arc_own_local(g, locals);
+    } else if (dt && dt->kind == TYPE_STRUCT &&
+               LLVMGetTypeKind(lt) == LLVMStructTypeKind) {
+      if (struct_needs_raii_drop(g, dt, 0)) {
+        emit_arm_drop_flag(g, locals, locals->count - 1, true);
+      } else if (type_contains_collection_rc(g, dt, 0)) {
+        locals->vars[locals->count - 1].struct_rc = 1;
+        lpad_register_local(g, &locals->vars[locals->count - 1]);
+      }
+    }
     return a;
   }
   if (tgt && tgt->kind == AST_IDENTIFIER) {

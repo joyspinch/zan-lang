@@ -956,6 +956,64 @@ LLVMValueRef emit_expr_query_expr(zan_irgen_t *g, zan_ast_node_t *expr,
     return result;
 }
 
+/* 递归将元组中已写入的 RC 字段压入 EH 临时栈，返回压栈槽数（静态可配对弹出） */
+static int emit_tuple_eh_push_value(zan_irgen_t *g, zan_type_t *type,
+                                    LLVMValueRef val, unsigned depth) {
+    if (!type || !val || depth > 16) return 0;
+    type = concretize(g, type);
+    if (!type) return 0;
+    if (is_rc_managed_type(type)) {
+        if (LLVMGetTypeKind(LLVMTypeOf(val)) == LLVMPointerTypeKind) {
+            emit_eh_tmp_push_slot(g, val, eh_slot_kind_of(type));
+            return 1;
+        }
+        return 0;
+    }
+    if (type->kind == TYPE_NULLABLE && type->element_type &&
+        llvm_is_nullable(LLVMTypeOf(val))) {
+        zan_type_t *et = concretize(g, type->element_type);
+        if (et && is_rc_managed_type(et)) {
+            LLVMValueRef payload = nullable_get_payload(g, val);
+            if (LLVMGetTypeKind(LLVMTypeOf(payload)) == LLVMPointerTypeKind) {
+                LLVMValueRef cond = nullable_has_value(g, val);
+                LLVMValueRef safe = LLVMBuildSelect(
+                    g->builder, cond, payload,
+                    LLVMConstNull(LLVMTypeOf(payload)), "tup.eh.nv");
+                emit_eh_tmp_push_slot(g, safe, eh_slot_kind_of(et));
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (type->kind == TYPE_STRUCT && type->sym &&
+        type_contains_collection_rc(g, type, 0)) {
+        LLVMValueRef sv = val;
+        if (LLVMGetTypeKind(LLVMTypeOf(sv)) == LLVMPointerTypeKind) {
+            LLVMTypeRef st = get_struct_llvm_type(g, type->sym);
+            if (!st) st = map_type(g, type);
+            if (!st || LLVMGetTypeKind(st) != LLVMStructTypeKind) return 0;
+            sv = LLVMBuildLoad2(g->builder, st, sv, "tup.eh.ld");
+        }
+        if (LLVMGetTypeKind(LLVMTypeOf(sv)) != LLVMStructTypeKind) return 0;
+        int pushed = 0;
+        unsigned fi = (unsigned)class_vptr_offset(type->sym);
+        for (int i = 0; i < type->sym->member_count; i++) {
+            zan_symbol_t *m = type->sym->members[i];
+            if ((m->kind != SYM_FIELD && m->kind != SYM_PROPERTY) ||
+                field_member_is_static(m))
+                continue;
+            LLVMValueRef field =
+                LLVMBuildExtractValue(g->builder, sv, fi++, "tup.eh.f");
+            if (m->modifiers & MOD_WEAK)
+                continue;
+            zan_type_t *ft = subst_type_param_deep(g, m->type, type);
+            pushed += emit_tuple_eh_push_value(g, ft, field, depth + 1);
+        }
+        return pushed;
+    }
+    return 0;
+}
+
 /* 元组字面量 (a, b, ...)：分配并填充合成的匿名元组结构体值 */
 LLVMValueRef emit_expr_tuple(zan_irgen_t *g, zan_ast_node_t *expr,
                                     local_scope_t *locals) {
@@ -970,6 +1028,7 @@ LLVMValueRef emit_expr_tuple(zan_irgen_t *g, zan_ast_node_t *expr,
     LLVMValueRef alloca = emit_entry_alloca(g, st, "tup");
     zan_store_fit(g, LLVMConstNull(st), alloca);
     int n = expr->tuple_expr.items.count;
+    int eh_pushed = 0;
     for (int i = 0; i < n; i++) {
         zan_ast_node_t *item = expr->tuple_expr.items.items[i];
         char fname[16];
@@ -997,7 +1056,12 @@ LLVMValueRef emit_expr_tuple(zan_irgen_t *g, zan_ast_node_t *expr,
             emit_collection_value_retain(g, fsym->type, fval, 0);
         }
         zan_store_fit(g, fval, fptr);
+        if (i + 1 < n && fsym->type) {
+            eh_pushed += emit_tuple_eh_push_value(g, fsym->type, fval, 0);
+        }
     }
+    for (int p = 0; p < eh_pushed; p++)
+        emit_eh_tmp_pop(g);
     return alloca;
 }
 
