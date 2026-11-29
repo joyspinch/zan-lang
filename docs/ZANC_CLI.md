@@ -20,10 +20,7 @@ build/zanc <入口和源文件...> [options] [-o <输出>]
 - **输入是"文件集合"而不是"工程"**：zanc 只编译命令行上列出的 .zan（加上
   按需拉入的 stdlib/包命名空间）。多文件项目要把 `src/**/*.zan` 全部列上——
   或者**直接给目录**（`zanc src -o app.exe`），编译器自己递归展开 `*.zan`。
-- 参数分五组（与 `zanc --help` 分组一致）：**常用**（输入/输出/优化/目标/标准库/
-  原生链接）、**发布**（--publish/--strip-symbols/字符串混淆）、**调试**
-  （-g/泄漏与运行时守卫/诊断输出）、**打包**（--emit-apk/--emit-ipa 及其身份参数）、
-  **内部（未稳定）**（-ferror-limit/包市场安装通道）。
+- 参数面围绕**两套开箱即用默认构建模式**收敛（与 `zanc --help` 一致）：**调试档**（`-g/--debug`：`-O0` + DWARF + 泄漏检查 + ARC 检疫 + 运行时守卫）与 **发布档**（`--publish`：`-Os` 分级 `minsize` + `unnamed_addr`/ICF + 闭世界裁剪 + strip + over-release 网 + 运行时守卫），配合常用输出/目标/打包选项；细粒度优化/运行期覆写/检视/二分旗标统一收归 `zanc --help-internal`（全部旧旗标 100% 向后兼容）。
 
 ## 1. 标准配方（复制即用）
 
@@ -42,7 +39,7 @@ build/zanc src -o _scratch/app.exe
 # 多文件项目：显式列出全部源（Git Bash）
 build/zanc $(find src -name '*.zan' | sort | tr '\n' ' ') -o _scratch/app.exe
 
-# Release 发布档（strip + 优化，默认 -O2；要体积给 -Os）
+# Release 发布档（开箱即用：默认 -Os 分级 minsize + ICF + strip + over-release 网；追求极致吞吐可显式给 -O2/-O3）
 build/zanc src/main.zan --publish -o app.exe
 ```
 
@@ -418,7 +415,7 @@ GUI 或常驻进程用 `--no-run` 只做编译诊断，或用 `--timeout` 给出
 |---|---|---|
 | `-o <file>` | — | 输出文件。**后缀决定产物类型**：`.dll/.so/.dylib`=共享库，`.a/.lib`=静态库，其余=可执行 |
 | `--emit-lib` | 关 | 强制库输出（无 CRT/入口点）；与 `-o` 后缀推断并存时后缀仍决定 shared/static |
-| `-O0..-O3/-Os/-Oz` | 默认 `-O2` | 优化档；`--publish` 同样默认 `-O2`（保障发布程序运行时吞吐；要体积显式给 `-Os`，`-Oz` 极限体积用于边缘/嵌入式）。显式 `-O` 覆盖默认，但 `-g` 总是强制 `-O0` |
+| `-O0..-O3/-Os/-Oz` | 默认 `-O2`（`--publish` 默认 `-Os`） | 优化档；未指定模式默认 `-O2`，`--publish` 默认 `-Os`（分级 `minsize` + 内部函数 `unnamed_addr` + `mergefunc` + ICF，兼顾发布体积与热循环吞吐），极限体积可用 `-Oz`，极致吞吐可显式 `-O2`/`-O3`。显式 `-O` 覆盖默认，但 `-g` 总是强制 `-O0` |
 | `-fno-opt-<pass>` | 关 | 跳过单个自定义优化 pass（二分定位用）：`early/escape/arc/devirt/constfold/dce/inline/shrink`；未知 pass 名报用法错误 |
 | `--early-passes=<list>` | — | 覆盖早期 LLVM pass 管线（如 `sroa,early-cse`），`none` 跳过整个早期阶段 |
 | `--opt-pipeline=<text>` | — | 覆盖主 LLVM pass 管线文本，`none` 跳过 LLVM 管线 |
@@ -451,12 +448,12 @@ GUI 或常驻进程用 `--no-run` 只做编译诊断，或用 `--timeout` 给出
 | （位置参数，文件/目录） | — | `.zan` 文件，或**目录**（递归展开 `*.zan`，按路径排序）。目录输入跳过 `.` 前缀与 `.git/build/publish/bin/obj/node_modules/_scratch/dist/out/vendor/.zan-packages` 等目录；目录里没有 `.zan` 报 "no .zan source files under '...'"。**只收 `.zan`**：显式给 `.html`/`.htm` 会被 "the compile-time HTML channel has been removed" 拒绝——界面用 Gui 组件搭骨架、运行期 `Gui.App.LoadHtml` 装载标记（内嵌资源走 `--embed`） |
 | （无旗标，按目标自动） | — | Windows/Linux/macOS 的 x64/arm64 目标自动链入多 worker 协程调度器（`zanrt_io_mt`）；worker 数解析顺序：`System.Threading.AsyncRuntime.SetWorkers`（Main 内设置）→ `ZAN_CO_WORKERS` 环境变量 → 逻辑核数。IO 分片与同步完成快路径同理由 `AsyncRuntime` 优先于 `ZAN_IO_SHARDS`/`ZAN_IO_SYNCFAST` |
 | （默认，native） | — | Windows/Linux 原生默认链入小对象分配器（`rt_mem.c`：≤2048B 尺寸分级无锁缓存、跨线程 free 分 8 条带，`ld --wrap` 全图接管 malloc/free/calloc/realloc）。Apple 原生与交叉（bundle 有对象时）经发射期改名 `zan_mem_*` 链入（ld64 无 `--wrap`）；Apple 链接一律 `-dead_strip`，未用到异步的程序不再调 `zan_co_sched_init`、不带 M:N 调度器；Android 交叉永不链（bionic TLS bootstrap 崩溃）；linux-musl 交叉 sysroot 有对象即自动链。Windows 链接自动改走捆绑 GNU ld（lld 的 PE `--wrap` 改写导入槽，程序加载即死 exit 127）。实测 win-x64：spawn k=1 -26%~-31%，k=32 分片后不劣。调试：`ZAN_LINK_ECHO=1` 回显链接命令 |
-| `--version, -v` / `--help, -h` | — | 版本 / 帮助；`--version` 输出 `zanc X.Y.Z (gen0)`——代次标记（B-ID189）由自举差分门盖进报告指纹；自举驱动（gen1）同旗标输出 `(gen1)`，字面量由 `bump_version.ps1` 与 VERSION 同步，漂移即门失败 |
+| `--version, -v` / `--help, -h` / `--help-internal` | — | 版本 / 帮助；`-h/--help` 收敛展示两套默认构建模式（`-g/--debug` 调试档与 `--publish` 发布档）及常用项；细粒度优化/运行期覆写/检视/二分旗标收归 `--help-internal`（所有原有参数 100% 保持兼容）。`--version` 输出 `zanc X.Y.Z (gen0)`——代次标记（B-ID189）由自举差分门盖进报告指纹；自举驱动（gen1）同旗标输出 `(gen1)`，字面量由 `bump_version.ps1` 与 VERSION 同步，漂移即门失败 |
 
 ### 2.2 发布（Publish）
 | 参数 | 取值 / 默认 | 说明 |
 |---|---|---|
-| `--publish` | 关 | 发布档：默认 `-O2` + 后端 codegen `-O3`、整模块优化（跨文件内联与普通构建相同；优化前分片默认关闭，`ZAN_SHARD=1` 显式开启并启用 shard 模块优化）、闭世界去虚化/nothrow 折叠、链接期 strip（同 `--strip-symbols`）（需控极限体积可配 `-Os`/`-Oz`）；`--check-leaks`/`--arc-guard` 默认关（显式传入仍生效）；**over-release 网默认开**（未显式给 `--arc-guard`/`--no-arc-guard` 时）；内建图标默认不嵌（`--default-icon` 可显式开启） |
+| `--publish` | 关 | 发布档（开箱即用）：默认 `-Os`（分级 `minsize`：冷路径/析构/反射/守卫/初始化与大型函数打 `minsize`，紧凑热循环保留 `optsize`；非导出内部函数打 `unnamed_addr` 激活 `mergefunc` 零跳板折叠与链接器 `--icf=safe`；List 槽宽外提照常开启；需极致吞吐可显式 `-O2`/`-O3`，极致体积可 `-Oz`）+ 后端 codegen `-O3`、整模块优化（优化前分片默认关闭，`ZAN_SHARD=1` 显式开启并启用 shard 模块优化）、闭世界去虚化/nothrow 折叠、链接期 strip（同 `--strip-symbols`）；`--check-leaks`/`--arc-guard` 默认关（显式传入仍生效）；**over-release 网默认开**（未显式给 `--arc-guard`/`--no-arc-guard` 时）；内建图标默认不嵌（`--default-icon` 可显式开启） |
 | `--strip-symbols` | 关 | 链接期 `-s` + ICF + 链接优化；`--publish` 已隐含；单独使用时只加 strip、不改优化档 |
 | `--link-mode <shared\|static>` | shared | 发布时原生驱动链接方式：shared 拷驱动到 exe 旁，static 链进 exe |
 | `--obfuscate-strings` | 关 | XOR 混淆用户字符串字面量（非 `-g` 时顺带裁剪 stdlib 函数体）；CLI 优先于环境变量 `ZAN_OBF=1`（内部/未稳定） |

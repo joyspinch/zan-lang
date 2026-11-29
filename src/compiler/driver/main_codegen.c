@@ -182,16 +182,9 @@ if (irgen.cpu_profile && strcmp(irgen.cpu_profile, "baseline") == 0) {
       zan_opt_validate_cpu(&irgen, irgen.mod) != ZAN_OK)
     goto codegen_failed;
 }
-zan_opt_level_t effective_opt = ZAN_OPT_NONE;
-if (opt_level >= 0) {
-  effective_opt = (zan_opt_level_t)opt_level;
-} else if (!debug_info) {
-  /* 发布模式与非调试默认均采用 -O2 以保障运行时吞吐；需极限体积时显式传 -Os/-Oz。 */
-  effective_opt = ZAN_OPT_FULL;
-}
-if (debug_info && effective_opt > ZAN_OPT_NONE) {
+zan_opt_level_t effective_opt = opts.profile.opt_level;
+if (opts.profile.debug_forced_o0) {
   fprintf(stderr, "note: -g forces -O0 (debug info is emitted unoptimized)\n");
-  effective_opt = ZAN_OPT_NONE;
 }
 irgen.opt_level = (int)effective_opt;
 char final_link_path[1024];

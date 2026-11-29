@@ -22,6 +22,40 @@ void zan_options_init(zan_options_t *opts) {
   opts->shard_opt = false;
 }
 
+void zan_options_resolve_profile(zan_options_t *opts) {
+  zan_build_profile_t *p = &opts->profile;
+  memset(p, 0, sizeof(*p));
+
+  if (opts->opt_level >= 0) {
+    p->opt_level = (zan_opt_level_t)opts->opt_level;
+  } else if (opts->debug_info) {
+    p->opt_level = ZAN_OPT_NONE;
+  } else if (opts->publish_mode) {
+    p->opt_level = ZAN_OPT_SIZE;
+  } else {
+    p->opt_level = ZAN_OPT_FULL;
+  }
+  if (opts->debug_info && p->opt_level > ZAN_OPT_NONE) {
+    p->debug_forced_o0 = true;
+    p->opt_level = ZAN_OPT_NONE;
+  }
+
+  p->check_leaks = opts->check_leaks_opt >= 0
+                       ? (opts->check_leaks_opt != 0)
+                       : (opts->debug_info && !opts->publish_mode);
+  p->arc_guard = opts->arc_guard_opt >= 0
+                     ? (opts->arc_guard_opt != 0)
+                     : (opts->debug_info && !opts->publish_mode);
+  p->arc_net = opts->publish_mode && opts->arc_guard_opt != 1 &&
+               opts->arc_guard_opt != 0;
+  p->runtime_checks =
+      opts->runtime_checks_opt >= 0 ? opts->runtime_checks : true;
+  p->strip_symbols = opts->strip_symbols || opts->publish_mode;
+  p->fast_alloc = opts->fast_alloc_opt > 0 ||
+                  (opts->fast_alloc_opt == 0 &&
+                   p->opt_level != ZAN_OPT_SIZE_MIN);
+}
+
 static bool parse_source_coordinate(const char *text, uint32_t *value) {
   if (!*text || text[strspn(text, "0123456789")])
     return false;
@@ -46,6 +80,11 @@ zan_options_status_t zan_options_parse(int argc, char **argv,
     }
     if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
       print_usage();
+      opts->exit_code = 0;
+      return ZAN_OPTIONS_EXIT;
+    }
+    if (strcmp(argv[i], "--help-internal") == 0) {
+      print_usage_internal();
       opts->exit_code = 0;
       return ZAN_OPTIONS_EXIT;
     }
@@ -744,6 +783,7 @@ zan_options_status_t zan_options_parse(int argc, char **argv,
   opts->extra_lib_path_count = extra_lib_path_count;
   memcpy(opts->resolved_stdlib_root, resolved_stdlib_root,
          sizeof(opts->resolved_stdlib_root));
+  zan_options_resolve_profile(opts);
   opts->exit_code = 0;
   return ZAN_OPTIONS_OK;
 }

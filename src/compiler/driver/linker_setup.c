@@ -124,7 +124,7 @@ if (!cross_compiling && !rt_timer_archive) {
 const char *rt_crash_obj = NULL;
 const char *rt_crash_archive = NULL;
 #ifdef ZAN_RT_CRASH_ARCHIVE
-if (!cross_compiling && opt_level == ZAN_OPT_SIZE_MIN) {
+if (!cross_compiling && opts.profile.opt_level == ZAN_OPT_SIZE_MIN) {
   snprintf(rt_crash_ar_buf, sizeof(rt_crash_ar_buf), "%s/%s", link_exe_dir,
            zan_path_basename(ZAN_RT_CRASH_ARCHIVE));
   if (zan_file_exists(rt_crash_ar_buf))
@@ -154,10 +154,8 @@ if (!cross_compiling) {
     rt_crypto_archive = rt_crypto_buf;
 }
 #endif
-/* 小对象内存分配器管理池（-Oz 默认跳过，与 main_frontend.c 同判） */
-bool fast_alloc =
-    fast_alloc_opt > 0 ||
-    (fast_alloc_opt == 0 && opt_level != ZAN_OPT_SIZE_MIN);
+/* 小对象内存分配器管理池（由 zan_options_resolve_profile 统一推导） */
+bool fast_alloc = opts.profile.fast_alloc;
 const char *rt_mem_obj = NULL;
 #ifdef ZAN_RT_MEM_OBJ
 /* Apple 没有 --wrap：只在发射期已把分配调用改指 zan_mem_* 时才链

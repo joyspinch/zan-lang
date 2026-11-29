@@ -689,17 +689,10 @@ if (ipa_path) {
     return 1;
   }
 }
-bool check_leaks =
-    check_leaks_opt >= 0 ? check_leaks_opt != 0 : (debug_info && !publish_mode);
-bool arc_guard =
-    arc_guard_opt >= 0 ? arc_guard_opt != 0 : (debug_info && !publish_mode);
-/* 生产级安全基线：无论 debug 还是 publish 模式，
-   默认均保留 runtime_checks（数组/切片越界防线、除零保护等）。
-   仅当用户显式传递 --no-runtime-checks 时才予以禁用。 */
-if (runtime_checks_opt < 0) {
-  runtime_checks = true;
-}
-bool arc_net = publish_mode && arc_guard_opt != 1 && arc_guard_opt != 0;
+bool check_leaks = opts.profile.check_leaks;
+bool arc_guard = opts.profile.arc_guard;
+runtime_checks = opts.profile.runtime_checks;
+bool arc_net = opts.profile.arc_net;
 zan_arena_t *ir_arena = zan_arena_new();
 if (!ir_arena) {
   fprintf(stderr, "error: failed to allocate code-generation arena\n");
@@ -712,10 +705,7 @@ if (!ir_arena) {
  * 12 字节头串页（zan_mem_str_malloc），也决定 Apple 的分配调用改指 */
 bool have_rt_mem = false, apple_route_fast_alloc = false;
 #ifdef ZAN_RT_MEM_OBJ
-/* -Oz 默认跳过自研 slab 分配器（--fast-alloc 可显式强制开启），与 linker_setup.c 同判。 */
-bool want_fast_alloc =
-    fast_alloc_opt > 0 ||
-    (fast_alloc_opt == 0 && opt_level != ZAN_OPT_SIZE_MIN);
+bool want_fast_alloc = opts.profile.fast_alloc;
 if (want_fast_alloc && !emit_lib) {
   char fa_obj[1200];
   if (target.os == ZAN_OS_MACOS || target.os == ZAN_OS_IOS) {

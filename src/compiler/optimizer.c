@@ -1698,24 +1698,80 @@ zan_inline_stats_t zan_opt_inline(zan_irgen_t *g, zan_opt_level_t level) {
   return stats;
 }
 
-/* 为模块内所有定义函数打上 optsize（-Oz 再加 minsize）属性：
- * 与 clang -Os/-Oz 一致，既让 LLVM 23+ 的 O2 管线按体积优化，也让 LLVM <23
- * 的后端指令选择/对齐/尾复制/内联成本模型真正按体积模式生成代码。 */
-static void zan_opt_mark_size(LLVMModuleRef mod, bool min_size) {
-  LLVMContextRef ctx = LLVMGetModuleContext(mod);
-  LLVMAttributeRef opt = LLVMCreateEnumAttribute(
-      ctx, LLVMGetEnumAttributeKindForName("optsize", 7), 0);
-  LLVMAttributeRef mins =
-      min_size ? LLVMCreateEnumAttribute(
-                     ctx, LLVMGetEnumAttributeKindForName("minsize", 7), 0)
-               : NULL;
+static bool zan_fn_wants_tiered_minsize(LLVMValueRef fn, const char *name) {
+  if (name) {
+    if (strncmp(name, "__zan_release_", 14) == 0 ||
+        strncmp(name, "__zan_refl_", 11) == 0 ||
+        strncmp(name, "__zan_guard_", 12) == 0 ||
+        strncmp(name, "__zan_sinit_", 12) == 0 ||
+        strncmp(name, "__zan_eh_", 9) == 0 ||
+        strncmp(name, "__zan_wrap_", 11) == 0 ||
+        strstr(name, "unlikely") != NULL ||
+        strstr(name, "_ctor") != NULL ||
+        strstr(name, ".ctor") != NULL ||
+        strcmp(name, "Main") == 0) {
+      return true;
+    }
+  }
+  /* Large functions (>160 IR instructions) are typically UI layout/paint,
+   * startup wiring, or switch dispatchers; minsize stops inlining bloat
+   * while compact hot loops stay at optsize. */
+  long insns = 0;
+  for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(fn); bb && insns <= 160;
+       bb = LLVMGetNextBasicBlock(bb)) {
+    for (LLVMValueRef in = LLVMGetFirstInstruction(bb); in;
+         in = LLVMGetNextInstruction(in)) {
+      if (++insns > 160)
+        return true;
+    }
+  }
+  return false;
+}
+
+/* Zan 闭包 ABI 不变量：堆闭包用指针最低位 bit 0 == 1 标记，裸函数指针必须
+ * 始终为偶数地址（bit 0 == 0）。LLVM 在 x86-64 的 optsize/minsize 下默认允许
+ * 函数 1 字节对齐，若裸函数恰好落到奇数地址，退出作用域时的 __zan_release_clo
+ * 或闭包分发会误将其当作堆闭包解引用而触发 Access Violation。
+ * 给所有已定义函数强制至少 2 字节对齐（平均每函数 0.5 字节，几乎零膨胀），
+ * 永久消除 -Os/-Oz 下的奇数函数指针崩溃，同时让 LLVM ValueTracking 已知 bit0=0。 */
+static void zan_opt_enforce_closure_fn_align(LLVMModuleRef mod) {
   for (LLVMValueRef fn = LLVMGetFirstFunction(mod); fn;
        fn = LLVMGetNextFunction(fn)) {
     if (LLVMIsDeclaration(fn))
       continue;
+    if (LLVMGetAlignment(fn) < 2)
+      LLVMSetAlignment(fn, 2);
+  }
+}
+
+/* 为模块内所有定义函数打上 optsize（-Oz 全量 minsize；-Os 分级 minsize）：
+ * 1. 非导出内部/私有函数标 unnamed_addr，激活 mergefunc 零跳板折叠与链接器
+ *    --icf=safe（配合 EmitAddrsig）跨单元/跨分片合并等价函数；
+ * 2. -Os 下对冷路径/析构/反射/守卫/构造/初始化及大型函数标 minsize，抑制
+ *    内联膨胀同时让中小型循环函数保留 optsize 吞吐。 */
+static void zan_opt_mark_size(LLVMModuleRef mod, bool min_size) {
+  LLVMContextRef ctx = LLVMGetModuleContext(mod);
+  LLVMAttributeRef opt = LLVMCreateEnumAttribute(
+      ctx, LLVMGetEnumAttributeKindForName("optsize", 7), 0);
+  LLVMAttributeRef mins = LLVMCreateEnumAttribute(
+      ctx, LLVMGetEnumAttributeKindForName("minsize", 7), 0);
+  bool tiered = !min_size && !getenv("ZAN_NO_TIERED_MINSIZE");
+  for (LLVMValueRef fn = LLVMGetFirstFunction(mod); fn;
+       fn = LLVMGetNextFunction(fn)) {
+    if (LLVMIsDeclaration(fn))
+      continue;
+    if (LLVMGetAlignment(fn) < 2)
+      LLVMSetAlignment(fn, 2);
+    LLVMLinkage lk = LLVMGetLinkage(fn);
+    if ((lk == LLVMInternalLinkage || lk == LLVMPrivateLinkage) &&
+        LLVMGetDLLStorageClass(fn) != LLVMDLLExportStorageClass) {
+      LLVMSetUnnamedAddress(fn, LLVMGlobalUnnamedAddr);
+    }
     LLVMAddAttributeAtIndex(fn, (LLVMAttributeIndex)(-1), opt);
-    if (mins)
+    if (min_size ||
+        (tiered && zan_fn_wants_tiered_minsize(fn, LLVMGetValueName(fn)))) {
       LLVMAddAttributeAtIndex(fn, (LLVMAttributeIndex)(-1), mins);
+    }
   }
 }
 
@@ -5215,7 +5271,8 @@ static bool zan_opt_shrink_nonnull_strlen(LLVMModuleRef mod,
 
 /* ZAN_NO_LIST_HOIST=1 关断 List 槽宽检查外提（红绿对照用）。 */
 static bool list_hoist_wanted(zan_opt_level_t level, bool custom_pipe) {
-  return (level == ZAN_OPT_FULL || level == ZAN_OPT_AGGRESSIVE) &&
+  return (level == ZAN_OPT_FULL || level == ZAN_OPT_AGGRESSIVE ||
+          level == ZAN_OPT_SIZE) &&
          !getenv("ZAN_NO_LIST_HOIST") && !custom_pipe;
 }
 
@@ -5426,6 +5483,7 @@ static zan_status_t zan_opt_run_passes_ex(LLVMModuleRef mod,
   if (zan_verify_ir_strict() &&
       zan_opt_verify_module(mod, "before optimization") != ZAN_OK)
     return ZAN_ERROR;
+  zan_opt_enforce_closure_fn_align(mod);
   if (level == ZAN_OPT_NONE)
     return ZAN_OK;
 
@@ -5518,6 +5576,7 @@ static zan_status_t zan_opt_run_passes_ex(LLVMModuleRef mod,
     if (cleanup && run_checked_passes(mod, tm, cleanup) != ZAN_OK)
       return ZAN_ERROR;
   }
+  zan_opt_enforce_closure_fn_align(mod);
 
   if (zan_verify_ir_strict() &&
       zan_opt_verify_module(mod, "after pass pipeline") != ZAN_OK)
@@ -5545,6 +5604,7 @@ static zan_status_t zan_opt_configure_llvm_passes_ex(
   static const zan_opt_knobs_t default_knobs;
   if (!knobs)
     knobs = &default_knobs;
+  zan_opt_enforce_closure_fn_align(g->mod);
   if (level == ZAN_OPT_NONE)
     return ZAN_OK;
 

@@ -21,6 +21,23 @@ typedef enum {
       2 /* Option error occurred, error message already printed */
 } zan_options_status_t;
 
+/* Single source of truth for the two user-facing build profiles:
+ *   Debug   (-g / --debug): -O0, DWARF, leak checks + ARC guard, runtime checks
+ *   Publish (--publish):    -Os tiered size opt, closed-world prune, strip,
+ *                           lightweight ARC over-release net, runtime checks
+ * Plain builds (neither -g nor --publish) keep -O2 + runtime checks.
+ * Explicit CLI flags override individual fields in zan_options_resolve_profile. */
+typedef struct zan_build_profile {
+  zan_opt_level_t opt_level;
+  bool check_leaks;
+  bool arc_guard;
+  bool arc_net;
+  bool runtime_checks;
+  bool strip_symbols;
+  bool fast_alloc;
+  bool debug_forced_o0;
+} zan_build_profile_t;
+
 typedef struct zan_options {
   const char *input_file;
   const char **input_files;
@@ -116,11 +133,15 @@ typedef struct zan_options {
   int extra_lib_path_count;
   char resolved_stdlib_root[1024];
 
+  /* Resolved Debug / Publish / Default profile (populated by zan_options_parse). */
+  zan_build_profile_t profile;
+
   /* Exit code when status != ZAN_OPTIONS_OK */
   int exit_code;
 } zan_options_t;
 
 void zan_options_init(zan_options_t *opts);
+void zan_options_resolve_profile(zan_options_t *opts);
 zan_options_status_t zan_options_parse(int argc, char **argv,
                                        zan_options_t *opts);
 
@@ -132,6 +153,7 @@ double now_ms(void);
 
 /* Shared helpers defined in main.c and main_options.c */
 void print_usage(void);
+void print_usage_internal(void);
 bool zan_link_path_is_safe(const char *v);
 void input_files_push(const char ***files, int *count, int *cap,
                       const char *path);
