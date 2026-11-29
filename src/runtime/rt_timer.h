@@ -57,6 +57,7 @@ long long zan_timer_pending(void);
 long long zan_timer_tick(long long interval, zan_timer_callback_t callback);
 long long zan_timer_after(long long delay, zan_timer_callback_t callback);
 long long zan_timer_after_ctx(long long delay, zan_timer_ctx_callback_t callback, void *arg);
+int zan_timer_cancel_ctx(long long id);
 int zan_timer_clear(long long id);
 long long zan_timer_clear_all(void);
 int zan_timer_info(long long id, long long *exec_msec, long long *exec_count,

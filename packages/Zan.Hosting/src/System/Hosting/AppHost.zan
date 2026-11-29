@@ -136,27 +136,79 @@ public class AppHost : IDisposable {
         return s;
     }
 
-    // 单个服务的带超时停止：Task.Spawn 出句柄后轮询 IsDone，超时就放弃
-    // 等待（进程退出前不会为它再等下去）。
+    private static async void RunStopOne(IHostedService s, CancellationToken ct, Gate doneGate, int[] state) {
+        try {
+            await s.StopAsync(ct);
+        } catch (Exception _e) {
+            // 忽略：调用方以完成/超时为准
+        } catch {
+            // 忽略非 Exception 异常抛出
+        } finally {
+            bool shouldClose = false;
+            lock (doneGate) {
+                state[1] = 1;
+                doneGate.SignalAll();
+                state[0] = state[0] - 1;
+                shouldClose = state[0] == 0;
+            }
+            if (shouldClose) {
+                doneGate.Close();
+            }
+        }
+    }
+
+    // 单个服务的带超时停止：事件驱动 Gate + 单调时钟截止，超时就放弃等待
+    //（进程退出前不会为它再等下去）；state[0] 双引用计数保证 Gate 只在双方退出后关闭。
     private async bool StopOne(IHostedService s) {
-        long h = 0;
         CancellationTokenSource cts = null;
         lock (this) { cts = this.shutdown; }
         CancellationToken ct = cts != null ? cts.Token : CancellationToken.None;
+        Gate doneGate = new Gate();
+        int[] state = new int[2];
+        state[0] = 2;
+        state[1] = 0;
+        long h = 0;
         try {
-            h = Task.Spawn(s.StopAsync(ct));
+            h = Task.Spawn(AppHost.RunStopOne(s, ct, doneGate, state));
         } catch (Exception _e) {
+            doneGate.Close();
             return false;
         } catch {
             // 捕获非 Exception 异常抛出
+            doneGate.Close();
             return false;
         }
-        long waited = 0;
-        while (Task.IsDone(h) == 0 && waited < this.stopTimeoutMs) {
-            await Task.Delay(10);
-            waited = waited + 10;
+        long deadline = Stopwatch.GetMilliseconds() + this.stopTimeoutMs;
+        bool finished = false;
+        try {
+            while (true) {
+                lock (doneGate) {
+                    if (state[1] != 0) {
+                        finished = true;
+                        break;
+                    }
+                }
+                if (Task.IsDone(h) != 0) {
+                    finished = true;
+                    break;
+                }
+                long rem = deadline - Stopwatch.GetMilliseconds();
+                if (rem <= 0L) { break; }
+                int chunk = rem > 60000L ? 60000 : (int)rem;
+                await doneGate.Wait(chunk);
+            }
+        } finally {
+            bool shouldClose = false;
+            lock (doneGate) {
+                if (state[1] != 0) { finished = true; }
+                state[0] = state[0] - 1;
+                shouldClose = state[0] == 0;
+            }
+            if (shouldClose) {
+                doneGate.Close();
+            }
         }
-        return Task.IsDone(h) != 0;
+        return finished || Task.IsDone(h) != 0;
     }
 
     public void Dispose() {

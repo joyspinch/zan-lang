@@ -5,7 +5,10 @@
 namespace Zan.Runtime.Io;
 
 static class IoGate {
-    // GateWaiter layout (56 bytes)
+    [DllImport("crt", EntryPoint = "zan_timer_cancel_ctx")]
+    static extern int TimerCancelCtx(long id);
+
+    // GateWaiter layout (64 bytes)
     const long W_NEXT = 0L;
     const long W_GATE = 8L;
     const long W_FRAME = 16L;
@@ -15,7 +18,8 @@ static class IoGate {
     const long W_COMPLETED = 44L;
     const long W_TIMER_DONE = 48L;
     const long W_DISPATCHING = 52L;
-    const ulong W_SIZE = 56UL;
+    const long W_TIMER_ID = 56L;
+    const ulong W_SIZE = 64UL;
 
     // Gate layout (96 bytes: G_LOCK 64B covers Win64 CRITICAL_SECTION=40, Linux x64=40 / arm64=48, macOS=64)
     const long G_HEAD = 0L;
@@ -105,10 +109,25 @@ static class IoGate {
             ready = NativeMemory.AsRef<nint>((w) + (nint)(W_NEXT));
             nint frame = NativeMemory.AsRef<nint>((w) + (nint)(W_FRAME));
             nint step = NativeMemory.AsRef<nint>((w) + (nint)(W_STEP));
+            long cancelId = 0L;
             Lock(g);
+            if (NativeMemory.AsRef<int>((w) + (nint)(W_TIMER_DONE)) == 0) {
+                long tid = NativeMemory.AsRef<long>((w) + (nint)(W_TIMER_ID));
+                if (tid != 0L) {
+                    cancelId = tid;
+                    NativeMemory.AsRef<long>((w) + (nint)(W_TIMER_ID)) = 0L;
+                }
+            }
             NativeMemory.AsRef<int>((w) + (nint)(W_DISPATCHING)) = 0;
-            Retire(g, w);
+            if (cancelId == 0L) Retire(g, w);
             Unlock(g);
+            if (cancelId != 0L) {
+                int cancelled = TimerCancelCtx(cancelId);
+                Lock(g);
+                if (cancelled != 0) NativeMemory.AsRef<int>((w) + (nint)(W_TIMER_DONE)) = 1;
+                Retire(g, w);
+                Unlock(g);
+            }
             IoPlat.WakeCo(frame, step);
         }
     }
@@ -173,12 +192,35 @@ static class IoGate {
         long ticket = PrepareInternal(handle, 1);
         if (ticket == 0L) return 0L;
         nint w = (nint)ticket;
-        if (IoPlat.TimerAfterCtx(ms, NativeMemory.FunctionPointer(TimeoutFired), w) == 0UL) {
-            nint g = NativeMemory.AsRef<nint>((w) + (nint)(W_GATE));
+        nint g = NativeMemory.AsRef<nint>((w) + (nint)(W_GATE));
+        Lock(g);
+        bool alreadyDone = NativeMemory.AsRef<int>((w) + (nint)(W_TIMER_DONE)) != 0 ||
+                           NativeMemory.AsRef<int>((w) + (nint)(W_COMPLETED)) != 0;
+        if (alreadyDone) NativeMemory.AsRef<int>((w) + (nint)(W_TIMER_DONE)) = 1;
+        Unlock(g);
+        if (alreadyDone) return ticket;
+        long tid = (long)IoPlat.TimerAfterCtx(ms, NativeMemory.FunctionPointer(TimeoutFired), w);
+        if (tid == 0L) {
             Lock(g);
             NativeMemory.AsRef<int>((w) + (nint)(W_TIMER_DONE)) = 1;
             Retire(g, w);
             Unlock(g);
+        } else {
+            bool cancelNow = false;
+            Lock(g);
+            if (NativeMemory.AsRef<int>((w) + (nint)(W_COMPLETED)) != 0 &&
+                NativeMemory.AsRef<int>((w) + (nint)(W_TIMER_DONE)) == 0) {
+                cancelNow = true;
+            } else if (NativeMemory.AsRef<int>((w) + (nint)(W_TIMER_DONE)) == 0) {
+                NativeMemory.AsRef<long>((w) + (nint)(W_TIMER_ID)) = tid;
+            }
+            Unlock(g);
+            if (cancelNow && TimerCancelCtx(tid) != 0) {
+                Lock(g);
+                NativeMemory.AsRef<int>((w) + (nint)(W_TIMER_DONE)) = 1;
+                Retire(g, w);
+                Unlock(g);
+            }
         }
         return ticket;
     }
@@ -190,6 +232,7 @@ static class IoGate {
             if (step != (nint)0) IoPlat.WakeCo(frame, step);
             return;
         }
+        long cancelId = 0L;
         Lock(g);
         nint w = Record(g, ticket);
         if (w == (nint)0 || NativeMemory.AsRef<int>((w) + (nint)(W_PARKED)) != 0) {
@@ -201,9 +244,24 @@ static class IoGate {
         NativeMemory.AsRef<nint>((w) + (nint)(W_STEP)) = step;
         NativeMemory.AsRef<int>((w) + (nint)(W_PARKED)) = 1;
         int completed = NativeMemory.AsRef<int>((w) + (nint)(W_COMPLETED));
-        if (completed != 0) Retire(g, w);
+        if (completed != 0 && NativeMemory.AsRef<int>((w) + (nint)(W_TIMER_DONE)) == 0) {
+            long tid = NativeMemory.AsRef<long>((w) + (nint)(W_TIMER_ID));
+            if (tid != 0L) {
+                cancelId = tid;
+                NativeMemory.AsRef<long>((w) + (nint)(W_TIMER_ID)) = 0L;
+            }
+        }
+        if (completed != 0 && cancelId == 0L) Retire(g, w);
         bool destroy = NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) == 0;
         Unlock(g);
+        if (cancelId != 0L) {
+            int cancelled = TimerCancelCtx(cancelId);
+            Lock(g);
+            if (cancelled != 0) NativeMemory.AsRef<int>((w) + (nint)(W_TIMER_DONE)) = 1;
+            Retire(g, w);
+            destroy = NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) == 0;
+            Unlock(g);
+        }
         if (destroy) Destroy(g);
         if (completed != 0) IoPlat.WakeCo(frame, step);
     }

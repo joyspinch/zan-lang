@@ -21,6 +21,7 @@ typedef struct zan_gate_waiter {
   void *frame;
   zan_co_step_t step;
   long long ticket;
+  long long timer_id;
   int parked;
   int completed;
   int timer_done;
@@ -130,10 +131,24 @@ static void gate_dispatch(zan_gate *g, zan_gate_waiter *ready) {
     ready = w->next;
     void *frame = w->frame;
     zan_co_step_t step = w->step;
+    long long cancel_id = 0;
     zan_gate_lock(g);
+    if (!w->timer_done && w->timer_id != 0) {
+      cancel_id = w->timer_id;
+      w->timer_id = 0;
+    }
     w->dispatching = 0;
-    gate_retire(g, w);
+    if (cancel_id == 0)
+      gate_retire(g, w);
     zan_gate_unlock(g);
+    if (cancel_id != 0) {
+      int cancelled = zan_timer_cancel_ctx(cancel_id);
+      zan_gate_lock(g);
+      if (cancelled)
+        w->timer_done = 1;
+      gate_retire(g, w);
+      zan_gate_unlock(g);
+    }
     zan_co_ready(frame, step);
   }
 }
@@ -192,7 +207,8 @@ static void gate_timeout_fired(void *arg) {
 
 /* Timed registration whose watchdog is a runtime timer callback rather than a
  * spawned coroutine (one frame + task + Delay per wait before). Paired with
- * park_ticket only; the timer performs the ticket_signal_and_release. */
+ * park_ticket only; early signal/close cancels the timer immediately via
+ * zan_timer_cancel_ctx so long timeouts never pin process exit or waiter memory. */
 long long zan_gate_arm_ms(long long handle, long long ms) {
   if (ms <= 0)
     return gate_prepare(handle, 0);
@@ -200,13 +216,36 @@ long long zan_gate_arm_ms(long long handle, long long ms) {
   if (!ticket)
     return 0;
   zan_gate_waiter *w = (zan_gate_waiter *)(intptr_t)ticket;
-  if (zan_timer_after_ctx(ms, gate_timeout_fired, w) == 0) {
+  zan_gate *g = w->gate;
+  zan_gate_lock(g);
+  int already_done = w->timer_done || w->completed;
+  if (already_done)
+    w->timer_done = 1;
+  zan_gate_unlock(g);
+  if (already_done)
+    return ticket;
+  long long tid = zan_timer_after_ctx(ms, gate_timeout_fired, w);
+  if (tid == 0) {
     /* No timer: behave as an untimed wait (signals still complete it). */
-    zan_gate *g = w->gate;
     zan_gate_lock(g);
     w->timer_done = 1;
     gate_retire(g, w);
     zan_gate_unlock(g);
+  } else {
+    int cancel_now = 0;
+    zan_gate_lock(g);
+    if (w->completed && !w->timer_done) {
+      cancel_now = 1;
+    } else if (!w->timer_done) {
+      w->timer_id = tid;
+    }
+    zan_gate_unlock(g);
+    if (cancel_now && zan_timer_cancel_ctx(tid)) {
+      zan_gate_lock(g);
+      w->timer_done = 1;
+      gate_retire(g, w);
+      zan_gate_unlock(g);
+    }
   }
   return ticket;
 }
@@ -219,6 +258,7 @@ void zan_gate_park_ticket(long long handle, long long ticket, void *frame,
       zan_co_ready(frame, step);
     return;
   }
+  long long cancel_id = 0;
   zan_gate_lock(g);
   zan_gate_waiter *w = gate_record(g, ticket);
   if (!w || w->parked) {
@@ -230,10 +270,23 @@ void zan_gate_park_ticket(long long handle, long long ticket, void *frame,
   w->step = step;
   w->parked = 1;
   int completed = w->completed;
-  if (completed)
+  if (completed && !w->timer_done && w->timer_id != 0) {
+    cancel_id = w->timer_id;
+    w->timer_id = 0;
+  }
+  if (completed && cancel_id == 0)
     gate_retire(g, w);
   int destroy = g->ref_count == 0;
   zan_gate_unlock(g);
+  if (cancel_id != 0) {
+    int cancelled = zan_timer_cancel_ctx(cancel_id);
+    zan_gate_lock(g);
+    if (cancelled)
+      w->timer_done = 1;
+    gate_retire(g, w);
+    destroy = g->ref_count == 0;
+    zan_gate_unlock(g);
+  }
   if (destroy)
     gate_destroy(g);
   if (completed)

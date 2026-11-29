@@ -10,6 +10,7 @@ public class ServiceProvider : IServiceProvider, IServiceScopeFactory, IDisposab
     public Dictionary<string, bool> building;
     private Dictionary<string, long> buildingThreads;
     private Dictionary<long, string> waitingOn;
+    private Dictionary<string, List<Semaphore>> buildWaiters;
     private Dictionary<long, List<string>> transientStacks;
     public ServiceProvider rootProvider;
     public nint syncLock;
@@ -24,6 +25,7 @@ public class ServiceProvider : IServiceProvider, IServiceScopeFactory, IDisposab
         this.building = null;
         this.buildingThreads = null;
         this.waitingOn = null;
+        this.buildWaiters = null;
         this.transientStacks = null;
 
         if (descriptors == null && root != null) {
@@ -151,11 +153,25 @@ public class ServiceProvider : IServiceProvider, IServiceScopeFactory, IDisposab
         return false;
     }
 
+    private static void NotifyBuildWaitersLocked(ServiceProvider owner, string serviceType) {
+        if (owner.buildWaiters == null) { return; }
+        List<Semaphore> waiters = null;
+        if (owner.buildWaiters.TryGetValue(serviceType, out waiters)) {
+            owner.buildWaiters.Remove(serviceType);
+            if (waiters != null) {
+                for (int i = 0; i < waiters.Count; i = i + 1) {
+                    waiters[i].Release();
+                }
+            }
+        }
+    }
+
     private object ResolveCached(ServiceProvider owner, Dictionary<string, object> cache,
                                  string serviceType, ServiceDescriptor d) {
         long tid = Thread.CurrentId();
         if (tid == 0) { tid = 1; }
         bool waiting = false;
+        Semaphore waitSem = null;
         try {
             while (true) {
                 bool mustWait = false;
@@ -190,6 +206,18 @@ public class ServiceProvider : IServiceProvider, IServiceScopeFactory, IDisposab
                                     owner.waitingOn = new Dictionary<long, string>();
                                 }
                                 owner.waitingOn[tid] = serviceType;
+                                if (waitSem == null) {
+                                    waitSem = new Semaphore(0, 1);
+                                }
+                                if (owner.buildWaiters == null) {
+                                    owner.buildWaiters = new Dictionary<string, List<Semaphore>>();
+                                }
+                                List<Semaphore> waiters = null;
+                                if (!owner.buildWaiters.TryGetValue(serviceType, out waiters) || waiters == null) {
+                                    waiters = new List<Semaphore>();
+                                    owner.buildWaiters[serviceType] = waiters;
+                                }
+                                waiters.Add(waitSem);
                                 waiting = true;
                                 mustWait = true;
                             }
@@ -210,17 +238,34 @@ public class ServiceProvider : IServiceProvider, IServiceScopeFactory, IDisposab
                         "A circular dependency was detected for the service of type '" + serviceType + "'.");
                 }
                 if (mustWait) {
-                    Thread.Sleep(1);
+                    waitSem.WaitOne();
                     continue;
                 }
                 break;
             }
         } finally {
-            if (waiting) {
+            if (waiting || waitSem != null) {
                 lock (owner.gate) {
-                    if (owner.waitingOn != null) {
+                    if (waiting && owner.waitingOn != null) {
                         owner.waitingOn.Remove(tid);
                     }
+                    if (waitSem != null && owner.buildWaiters != null) {
+                        List<Semaphore> ws = null;
+                        if (owner.buildWaiters.TryGetValue(serviceType, out ws) && ws != null) {
+                            for (int i = ws.Count - 1; i >= 0; i = i - 1) {
+                                if (ws[i] == waitSem) {
+                                    ws.RemoveAt(i);
+                                    break;
+                                }
+                            }
+                            if (ws.Count == 0) {
+                                owner.buildWaiters.Remove(serviceType);
+                            }
+                        }
+                    }
+                }
+                if (waitSem != null) {
+                    waitSem.Dispose();
                 }
             }
         }
@@ -243,6 +288,7 @@ public class ServiceProvider : IServiceProvider, IServiceScopeFactory, IDisposab
                         disposedWhileBuilding = true;
                     }
                 }
+                ServiceProvider.NotifyBuildWaitersLocked(owner, serviceType);
             }
         }
         if (disposedWhileBuilding) {
@@ -299,6 +345,18 @@ public class ServiceProvider : IServiceProvider, IServiceScopeFactory, IDisposab
         lock (this.gate) {
             if (this.isDisposed) { return; }
             this.isDisposed = true;
+            if (this.buildWaiters != null && this.buildWaiters.Count > 0) {
+                List<List<Semaphore>> allLists = this.buildWaiters.Values;
+                this.buildWaiters.Clear();
+                for (int i = 0; i < allLists.Count; i = i + 1) {
+                    List<Semaphore> ws = allLists[i];
+                    if (ws != null) {
+                        for (int j = 0; j < ws.Count; j = j + 1) {
+                            ws[j].Release();
+                        }
+                    }
+                }
+            }
         }
 
         Exception firstError = null;

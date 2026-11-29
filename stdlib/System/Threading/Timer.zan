@@ -57,6 +57,7 @@ public class Timer : IDisposable {
                         }
                     }
                 }
+                Timer.NotifyDrainWaitersLocked();
                 Mutex.Unlock(Timer.lockHandle);
                 return false;
             }
@@ -99,7 +100,31 @@ public class Timer : IDisposable {
     // StopAsync 完成前重启同一个定时器。
     public async void StopAsync() {
         this.Stop();
-        while (!this.IsDrained()) { await Task.Delay(1); }
+        if (this.IsDrained()) { return; }
+        Gate g = new Gate();
+        Mutex.Lock(Timer.lockHandle);
+        if (Timer.drainWaiters == null) { Timer.drainWaiters = new List<Gate>(); }
+        Timer.drainWaiters.Add(g);
+        Mutex.Unlock(Timer.lockHandle);
+        try {
+            while (!this.IsDrained()) {
+                // 使用有界超时注册运行时定时器保活（避免仅剩等待 OS 泵线程的协程时调度器误判空闲提前退出），
+                // 正常路径仍由 NotifyDrainWaitersLocked -> SignalAll() 事件驱动即时唤醒。
+                await g.Wait(60000);
+            }
+        } finally {
+            Mutex.Lock(Timer.lockHandle);
+            if (Timer.drainWaiters != null) {
+                for (int i = Timer.drainWaiters.Count - 1; i >= 0; i = i - 1) {
+                    if (Timer.drainWaiters[i] == g) {
+                        Timer.drainWaiters.RemoveAt(i);
+                        break;
+                    }
+                }
+            }
+            Mutex.Unlock(Timer.lockHandle);
+            g.Close();
+        }
     }
 
     private bool IsDrained() {
@@ -133,6 +158,15 @@ public class Timer : IDisposable {
         return r;
     }
 
+    // 在持有 lockHandle 时唤醒所有等待 StopAsync 排空的协程。
+    private static void NotifyDrainWaitersLocked() {
+        if (Timer.drainWaiters != null) {
+            for (int i = 0; i < Timer.drainWaiters.Count; i = i + 1) {
+                Timer.drainWaiters[i].SignalAll();
+            }
+        }
+    }
+
     // 在持有 lockHandle 时唤醒共享泵，确保二元信号量语义（最多挂起 1 个许可）。
     private static void WakePumpLocked() {
         if (!Timer.wakePending && Timer.wakeSem != 0) {
@@ -153,6 +187,7 @@ public class Timer : IDisposable {
                 Timer.wakePending = false;
             }
             Timer.pumpRunning = false;
+            Timer.NotifyDrainWaitersLocked();
             Mutex.Unlock(Timer.lockHandle);
             return -1;
         }
@@ -196,6 +231,7 @@ public class Timer : IDisposable {
                 due.RemoveAt(j);
                 Mutex.Lock(Timer.lockHandle);
                 t.pendingTicks = t.pendingTicks - 1;
+                if (t.pendingTicks == 0) { Timer.NotifyDrainWaitersLocked(); }
                 Mutex.Unlock(Timer.lockHandle);
             }
             j = j - 1;
@@ -229,6 +265,7 @@ public class Timer : IDisposable {
     }
 
     static List<Timer> timers = new List<Timer>();
+    static List<Gate> drainWaiters = null;
     static bool pumpRunning = false;
     static bool wakePending = false;
     static nint lockHandle;

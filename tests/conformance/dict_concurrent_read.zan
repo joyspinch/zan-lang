@@ -1,0 +1,98 @@
+using System;
+using System.Collections.Generic;
+using System.DependencyInjection;
+using System.Threading;
+
+// 只读共享 Dictionary 首次多核并发查找（懒建索引原子发布 + 冷路径锁保护）
+// 以及 ServiceProvider 多线程争抢同一单例（事件驱动 Semaphore 唤醒）契约用例。
+class DictConcurrentReadTest {
+    static Dictionary<string, string> sharedDict;
+    static ServiceProvider sharedSp;
+    static Semaphore doneSem;
+    static int dictHits = 0;
+    static int factoryCalls = 0;
+    static object r1 = null;
+    static object r2 = null;
+    static object hitLock = new object();
+
+    static void DictReader() {
+        string v = null;
+        bool ok = DictConcurrentReadTest.sharedDict.TryGetValue("k0", out v) && v == "v0";
+        if (ok) {
+            lock (DictConcurrentReadTest.hitLock) {
+                DictConcurrentReadTest.dictHits = DictConcurrentReadTest.dictHits + 1;
+            }
+        }
+        DictConcurrentReadTest.doneSem.Release();
+    }
+
+    static void DiWorker1() {
+        DictConcurrentReadTest.r1 = DictConcurrentReadTest.sharedSp.GetService("svc");
+        DictConcurrentReadTest.doneSem.Release();
+    }
+
+    static void DiWorker2() {
+        DictConcurrentReadTest.r2 = DictConcurrentReadTest.sharedSp.GetService("svc");
+        DictConcurrentReadTest.doneSem.Release();
+    }
+
+    static void Main() {
+        int dictOk = 1;
+        for (int round = 0; round < 20; round = round + 1) {
+            Dictionary<string, string> d = new Dictionary<string, string>();
+            d["k0"] = "v0";
+            if (round % 2 == 1) {
+                d["k1"] = "v1";
+                d["k2"] = "v2";
+            }
+            DictConcurrentReadTest.sharedDict = d;
+            DictConcurrentReadTest.dictHits = 0;
+            DictConcurrentReadTest.doneSem = new Semaphore(0, 4);
+            Thread.Start(DictConcurrentReadTest.DictReader);
+            Thread.Start(DictConcurrentReadTest.DictReader);
+            Thread.Start(DictConcurrentReadTest.DictReader);
+            Thread.Start(DictConcurrentReadTest.DictReader);
+            for (int w = 0; w < 4; w = w + 1) {
+                DictConcurrentReadTest.doneSem.WaitOne();
+            }
+            DictConcurrentReadTest.doneSem.Dispose();
+            DictConcurrentReadTest.doneSem = null;
+            if (DictConcurrentReadTest.dictHits != 4) {
+                dictOk = 0;
+            }
+        }
+        DictConcurrentReadTest.sharedDict = null;
+        Console.WriteLine("dict-concurrent-read: " + Convert.ToString(dictOk));
+
+        int diOk = 1;
+        for (int round = 0; round < 10; round = round + 1) {
+            DictConcurrentReadTest.factoryCalls = 0;
+            DictConcurrentReadTest.r1 = null;
+            DictConcurrentReadTest.r2 = null;
+            ServiceCollection sc = new ServiceCollection();
+            sc.AddSingleton("svc", (p) => {
+                DictConcurrentReadTest.factoryCalls = DictConcurrentReadTest.factoryCalls + 1;
+                Thread.Sleep(5);
+                return new object();
+            });
+            DictConcurrentReadTest.sharedSp = sc.BuildServiceProvider();
+            DictConcurrentReadTest.doneSem = new Semaphore(0, 2);
+            Thread.Start(DictConcurrentReadTest.DiWorker1);
+            Thread.Start(DictConcurrentReadTest.DiWorker2);
+            DictConcurrentReadTest.doneSem.WaitOne();
+            DictConcurrentReadTest.doneSem.WaitOne();
+            DictConcurrentReadTest.doneSem.Dispose();
+            DictConcurrentReadTest.doneSem = null;
+            if (DictConcurrentReadTest.factoryCalls != 1 ||
+                DictConcurrentReadTest.r1 == null ||
+                DictConcurrentReadTest.r1 != DictConcurrentReadTest.r2) {
+                diOk = 0;
+            }
+            DictConcurrentReadTest.r1 = null;
+            DictConcurrentReadTest.r2 = null;
+            DictConcurrentReadTest.sharedSp.Dispose();
+            DictConcurrentReadTest.sharedSp = null;
+        }
+        Console.WriteLine("di-concurrent-singleton: " + Convert.ToString(diOk));
+    }
+}

@@ -514,12 +514,20 @@ static LLVMValueRef get_dict_rebuild_fn(zan_irgen_t *g) {
     LLVMValueRef memset_fn = get_libc_fn(g, "memset", memset_ty);
     LLVMTypeRef ixfree_ty = LLVMFunctionType(LLVMVoidTypeInContext(c), (LLVMTypeRef[]){ i8ptr }, 1, 0);
     LLVMValueRef ixfree_fn = get_libc_fn(g, "free", ixfree_ty);
+    LLVMTypeRef mon_ty = LLVMFunctionType(LLVMVoidTypeInContext(c), (LLVMTypeRef[]){ i8ptr }, 1, 0);
+    LLVMValueRef mon_enter = LLVMGetNamedFunction(g->mod, "zan_monitor_enter");
+    if (!mon_enter) mon_enter = LLVMAddFunction(g->mod, "zan_monitor_enter", mon_ty);
+    LLVMValueRef mon_exit = LLVMGetNamedFunction(g->mod, "zan_monitor_exit");
+    if (!mon_exit) mon_exit = LLVMAddFunction(g->mod, "zan_monitor_exit", mon_ty);
 
     LLVMBasicBlockRef saved = LLVMGetInsertBlock(b);
     LLVMValueRef saved_fn = g->current_fn;
     g->current_fn = fn;
 
     LLVMBasicBlockRef entry    = LLVMAppendBasicBlockInContext(c, fn, "entry");
+    LLVMBasicBlockRef chk_need = LLVMAppendBasicBlockInContext(c, fn, "rb.chkneed");
+    LLVMBasicBlockRef do_work  = LLVMAppendBasicBlockInContext(c, fn, "rb.work");
+    LLVMBasicBlockRef ready_bb = LLVMAppendBasicBlockInContext(c, fn, "rb.ready");
     LLVMBasicBlockRef fail_bb  = LLVMAppendBasicBlockInContext(c, fn, "rb.fail");
     LLVMBasicBlockRef ok_bb    = LLVMAppendBasicBlockInContext(c, fn, "rb.ok");
     LLVMBasicBlockRef needc2   = LLVMAppendBasicBlockInContext(c, fn, "rb.need2");
@@ -557,6 +565,10 @@ static LLVMValueRef get_dict_rebuild_fn(zan_irgen_t *g) {
     LLVMValueRef mmask_a = LLVMBuildAlloca(b, i32, "mmask");
     LLVMValueRef fh2_a = LLVMBuildAlloca(b, i8, "fh2");
 
+    /* 仅在冷路径（首次/写入后懒建索引）加字典监视锁，保证只读共享 Dictionary
+     * 跨线程并发查找时不会竞态重建或读到未填完的空控制表；热路径零加锁开销。 */
+    zan_call2(b, mon_ty, mon_enter, &draw, 1, "");
+
     LLVMValueRef dp = LLVMBuildBitCast(b, draw, LLVMPointerType(dty, 0), "dp");
     LLVMValueRef cntp = LLVMBuildStructGEP2(b, dty, dp, 0, "cntp");
     LLVMValueRef cnt = LLVMBuildLoad2(b, i64, cntp, "cnt");
@@ -566,19 +578,37 @@ static LLVMValueRef get_dict_rebuild_fn(zan_irgen_t *g) {
     LLVMValueRef icapp = LLVMBuildStructGEP2(b, dty, dp, 5, "icapp");
     LLVMValueRef icntp = LLVMBuildStructGEP2(b, dty, dp, 6, "icntp");
     LLVMValueRef hp = LLVMBuildStructGEP2(b, dty, dp, 8, "hp");
+    LLVMValueRef empty_rb = zan_icmp(b, LLVMIntSLE, cnt, LLVMConstInt(i64, 0, 0), "rb.empty");
+    LLVMBuildCondBr(b, empty_rb, fail_bb, chk_need);
+
+    LLVMPositionBuilderAtEnd(b, chk_need);
     LLVMValueRef ix = LLVMBuildLoad2(b, i8ptr, ixp, "ix");
     LLVMValueRef icap = LLVMBuildLoad2(b, i64, icapp, "icap");
     LLVMValueRef icnt = LLVMBuildLoad2(b, i64, icntp, "icnt");
     LLVMValueRef noidx = zan_icmp(b, LLVMIntEQ, ix, LLVMConstNull(i8ptr), "noidx");
     LLVMValueRef nocap = zan_icmp(b, LLVMIntSLE, icap, LLVMConstInt(i64, 0, 0), "nocap");
+    LLVMValueRef stale_rb = zan_icmp(b, LLVMIntNE, icnt, cnt, "rb.stale");
+    LLVMValueRef still_need = zan_or(b, zan_or(b, noidx, nocap, "rb.noix0"), stale_rb, "rb.need");
+    LLVMBuildCondBr(b, still_need, do_work, ready_bb);
 
+    LLVMPositionBuilderAtEnd(b, do_work);
     /* 增量追加：已有索引、只多出尾部新条目、且（存活 + 墓碑）仍在 87.5% 负载内 */
     LLVMBuildCondBr(b, zan_or(b, noidx, nocap, "noix"), capc, needc2);
 
+    LLVMPositionBuilderAtEnd(b, ready_bb);
+    zan_call2(b, mon_ty, mon_exit, &draw, 1, "");
+    LLVMBuildRet(b, LLVMConstInt(i1, 1, 0));
+
     LLVMPositionBuilderAtEnd(b, fail_bb);
+    zan_call2(b, mon_ty, mon_exit, &draw, 1, "");
     LLVMBuildRet(b, LLVMConstInt(i1, 0, 0));
 
     LLVMPositionBuilderAtEnd(b, ok_bb);
+    /* 所有槽位与控制字节填充完毕后再 release 发布 icnt，与热路径 acquire 读配对。 */
+    LLVMValueRef icnt_fin = LLVMBuildStore(b, LLVMBuildLoad2(b, i64, cnt_a, "cnt.pub"), icntp);
+    LLVMSetOrdering(icnt_fin, LLVMAtomicOrderingRelease);
+    LLVMSetAlignment(icnt_fin, 8);
+    zan_call2(b, mon_ty, mon_exit, &draw, 1, "");
     LLVMBuildRet(b, LLVMConstInt(i1, 1, 0));
 
     LLVMPositionBuilderAtEnd(b, needc2);
@@ -597,7 +627,6 @@ static LLVMValueRef get_dict_rebuild_fn(zan_irgen_t *g) {
     LLVMBuildCondBr(b, append, append_bb, capc);
 
     LLVMPositionBuilderAtEnd(b, append_bb);
-    LLVMBuildStore(b, cnt, icntp);
     LLVMBuildStore(b, icnt, i_a);
     LLVMBuildBr(b, fcond);
 
@@ -652,7 +681,6 @@ static LLVMValueRef get_dict_rebuild_fn(zan_irgen_t *g) {
         (LLVMValueRef[]){ ix, LLVMConstInt(i32, ZAN_DICT_CTRL_EMPTY, 0), r_ctrl_sz }, 3, "");
     LLVMBuildStore(b, LLVMConstInt(i64, 0, 0), emit_dict_tomb_ptr(g, ix, icap));
     LLVMBuildStore(b, init_plim, emit_dict_plim_ptr(g, ix, icap));
-    LLVMBuildStore(b, LLVMBuildLoad2(b, i64, cnt_a, "cnt.ru"), icntp);
     LLVMBuildStore(b, LLVMConstInt(i64, 0, 0), i_a);
     LLVMBuildBr(b, fcond);
 
@@ -666,6 +694,7 @@ static LLVMValueRef get_dict_rebuild_fn(zan_irgen_t *g) {
     LLVMValueRef nix_null = zan_icmp(b, LLVMIntEQ, nix, LLVMConstNull(i8ptr), "nix_null");
     LLVMBuildStore(b, LLVMConstNull(i8ptr), ixp);
     LLVMBuildStore(b, LLVMConstInt(i64, 0, 0), icapp);
+    LLVMBuildStore(b, LLVMConstInt(i64, 0, 0), icntp);
     LLVMBuildCondBr(b, nix_null, fail_bb, alloc_ok);
     LLVMPositionBuilderAtEnd(b, alloc_ok);
     /* Initialize control bytes: memset(nix, EMPTY, ncap + 16) */
@@ -676,7 +705,6 @@ static LLVMValueRef get_dict_rebuild_fn(zan_irgen_t *g) {
     LLVMBuildStore(b, init_plim, emit_dict_plim_ptr(g, nix, ncap));
     LLVMBuildStore(b, nix, ixp);
     LLVMBuildStore(b, ncap, icapp);
-    LLVMBuildStore(b, LLVMBuildLoad2(b, i64, cnt_a, "cnt.al"), icntp);
     LLVMBuildStore(b, LLVMConstInt(i64, 0, 0), i_a);
     LLVMBuildBr(b, fcond);
 
@@ -887,9 +915,13 @@ static LLVMValueRef get_dict_find_spec_fn(zan_irgen_t *g, int key_kind) {
     LLVMValueRef icapp = LLVMBuildStructGEP2(b, dty, dp, 5, "icapp");
     LLVMValueRef icntp = LLVMBuildStructGEP2(b, dty, dp, 6, "icntp");
     LLVMValueRef empty = zan_icmp(b, LLVMIntSLE, cnt, LLVMConstInt(i64, 0, 0), "empty");
+    /* acquire 读 icnt 与 __zan_dict_rebuild 尾部 release 写配对，确保后续读 ix/icap
+     * 及控制表对多核并发只读线程立即可见。 */
+    LLVMValueRef icnt = LLVMBuildLoad2(b, i64, icntp, "icnt");
+    LLVMSetOrdering(icnt, LLVMAtomicOrderingAcquire);
+    LLVMSetAlignment(icnt, 8);
     LLVMValueRef ix = LLVMBuildLoad2(b, i8ptr, ixp, "ix");
     LLVMValueRef icap = LLVMBuildLoad2(b, i64, icapp, "icap");
-    LLVMValueRef icnt = LLVMBuildLoad2(b, i64, icntp, "icnt");
     LLVMValueRef noidx = zan_icmp(b, LLVMIntEQ, ix, LLVMConstNull(i8ptr), "noidx");
     LLVMValueRef nocap = zan_icmp(b, LLVMIntSLE, icap, LLVMConstInt(i64, 0, 0), "nocap");
     LLVMValueRef stale = zan_icmp(b, LLVMIntNE, icnt, cnt, "stale");

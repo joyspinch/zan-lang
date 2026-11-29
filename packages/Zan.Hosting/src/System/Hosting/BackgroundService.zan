@@ -27,6 +27,7 @@ public class BackgroundService : IHostedService, IDisposable {
     public long lastTickUs = 0;
     public CancellationTokenSource cts = null;
     private Gate sleepGate = null;
+    private List<Gate> joinWaiters = null;
     private bool loopRunning = false;
 
     public BackgroundService() { }
@@ -109,16 +110,53 @@ public class BackgroundService : IHostedService, IDisposable {
         if (toClose != null) { toClose.Close(); }
     }
 
-    // 有界等待循环退出。Task 侧没有带超时的 WhenAll，用 IsDone 轮询实现，
+    // 有界等待循环退出（事件驱动 Gate + 单调时钟截止，零固定轮询）。
     // 返回是否真的退出了（false = 超时，循环体里可能有长任务不响应取消）。
     public async bool Join(long timeoutMs) {
         if (timeoutMs < 0L) { timeoutMs = 0L; }
-        long waited = 0;
-        while (this.handle != 0 && Task.IsDone(this.handle) == 0 && waited < timeoutMs) {
-            await Task.Delay(10);
-            waited = waited + 10;
+        if (this.handle == 0) { return false; }
+        if (Task.IsDone(this.handle) != 0) { return true; }
+        if (timeoutMs == 0L) { return false; }
+
+        long deadline = Stopwatch.GetMilliseconds() + timeoutMs;
+        Gate waitGate = null;
+        lock (this) {
+            if (this.loopRunning) {
+                waitGate = new Gate();
+                if (this.joinWaiters == null) { this.joinWaiters = new List<Gate>(); }
+                this.joinWaiters.Add(waitGate);
+            }
         }
-        return this.handle != 0 && Task.IsDone(this.handle) != 0;
+        if (waitGate != null) {
+            try {
+                while (true) {
+                    bool stillRunning = false;
+                    lock (this) { stillRunning = this.loopRunning; }
+                    if (!stillRunning || Task.IsDone(this.handle) != 0) { break; }
+                    long rem = deadline - Stopwatch.GetMilliseconds();
+                    if (rem <= 0L) { break; }
+                    int chunk = rem > 60000L ? 60000 : (int)rem;
+                    await waitGate.Wait(chunk);
+                }
+            } finally {
+                lock (this) {
+                    if (this.joinWaiters != null) {
+                        for (int i = this.joinWaiters.Count - 1; i >= 0; i = i - 1) {
+                            if (this.joinWaiters[i] == waitGate) {
+                                this.joinWaiters.RemoveAt(i);
+                                break;
+                            }
+                        }
+                    }
+                }
+                waitGate.Close();
+            }
+        }
+        // RunLoopWith 已在 finally 置 loopRunning = false；仅剩协程尾声返回并置 Task.IsDone。
+        while (Task.IsDone(this.handle) == 0 && Stopwatch.GetMilliseconds() < deadline) {
+            await Task.Yield();
+        }
+        return Task.IsDone(this.handle) != 0;
     }
 
     public async void RunLoop() {
@@ -173,6 +211,11 @@ public class BackgroundService : IHostedService, IDisposable {
             lock (this) {
                 this.loopRunning = false;
                 this.stopped = true;
+                if (this.joinWaiters != null) {
+                    for (int i = 0; i < this.joinWaiters.Count; i = i + 1) {
+                        this.joinWaiters[i].SignalAll();
+                    }
+                }
                 if (this.cts == null && localCts != null) {
                     deferredDispose = localCts;
                 }

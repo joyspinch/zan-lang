@@ -16,16 +16,31 @@ static void zan_co_ready(void *frame, zan_co_step_t step) { step(frame); }
 /* zan_gate_arm_ms registers its timeout here; tests fire it by hand. */
 static void (*pending_cb)(void *);
 static void *pending_ctx;
+static long long pending_id;
+static long long next_timer_id = 1;
 static int timer_fail;
+static int cancel_reject;
 static long long zan_timer_after_ctx(long long ms, void (*cb)(void *), void *ctx) {
     (void)ms;
     if (timer_fail) return 0;
-    pending_cb = cb; pending_ctx = ctx; return 1;
+    pending_cb = cb;
+    pending_ctx = ctx;
+    pending_id = next_timer_id++;
+    return pending_id;
+}
+static int zan_timer_cancel_ctx(long long id) {
+    if (cancel_reject || id <= 0 || id != pending_id || !pending_cb) return 0;
+    pending_cb = NULL;
+    pending_ctx = NULL;
+    pending_id = 0;
+    return 1;
 }
 static void fire_pending(void) {
     void (*cb)(void *) = pending_cb;
     void *ctx = pending_ctx;
-    pending_cb = NULL; pending_ctx = NULL;
+    pending_cb = NULL;
+    pending_ctx = NULL;
+    pending_id = 0;
     if (cb) cb(ctx);
 }
 static atomic_int live_allocations;
@@ -256,9 +271,18 @@ static void armed_timer_paths(void) {
     long long ta = zan_gate_arm_ms(h, 250);
     park_timed(h, ta, &a);
     zan_gate_signal(h);
-    check(a == 1, "arm_ms waiter woken by signal");
+    check(a == 1 && pending_cb == NULL,
+          "arm_ms waiter woken by signal cancels pending timer immediately");
+    /* Simulate timer already popped into dispatch when signal arrives */
+    int a2 = 0;
+    cancel_reject = 1;
+    long long ta2 = zan_gate_arm_ms(h, 250);
+    park_timed(h, ta2, &a2);
+    zan_gate_signal(h);
+    cancel_reject = 0;
+    check(a2 == 1 && pending_cb != NULL, "arm_ms signal wakes when cancel loses race");
     fire_pending();
-    check(a == 1, "late arm_ms timer does not wake twice");
+    check(a2 == 1, "late arm_ms timer does not wake twice");
     long long tb = zan_gate_arm_ms(h, 250);
     park_timed(h, tb, &b);
     fire_pending();

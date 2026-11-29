@@ -633,6 +633,26 @@ long long zan_timer_pending(void) {
   return __atomic_load_n(&g_live, __ATOMIC_RELAXED);
 }
 
+/* 仅取消仍在堆中尚未弹出的 ctx 定时器：返回 1 保证回调绝不会执行；
+ * 若已弹出进入派发（g_dispatching）或已触发则返回 0，避免调用方提前释放 arg。 */
+int zan_timer_cancel_ctx(long long id) {
+  if (id <= 0)
+    return 0;
+  int found = 0;
+  timer_lock();
+  for (size_t i = 0; i < g_heap_len; i++) {
+    zan_timer_entry *entry = g_heap[i];
+    if (entry->kind == ZAN_TIMER_PUBLIC && entry->id == id && !entry->removed) {
+      entry->removed = 1;
+      __atomic_fetch_sub(&g_live, 1, __ATOMIC_RELAXED);
+      found = 1;
+      break;
+    }
+  }
+  timer_unlock();
+  return found;
+}
+
 int zan_timer_clear(long long id) {
   int found = 0;
   timer_lock();
