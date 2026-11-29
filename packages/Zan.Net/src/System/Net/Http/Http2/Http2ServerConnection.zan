@@ -45,6 +45,7 @@ public class Http2ServerConnection : IDisposable {
     private AsyncGate sendGate;
     private bool connected;
     private List<Http2ServerStream> pendingStreams;
+    private List<Gate> windowWaiters;
     private int lastStreamId;
     private int outboundConnWindow = 65535;
     private int initialStreamWindow = 65535;
@@ -122,9 +123,17 @@ public class Http2ServerConnection : IDisposable {
             return 400;
         } finally { HttpDeadline.Disarm(watch); this.Dispose(); }
     }
+    private void NotifyWindowWaitersLocked() {
+        if (this.windowWaiters == null) { return; }
+        for (int i = 0; i < this.windowWaiters.Count; i = i + 1) {
+            this.windowWaiters[i].Signal();
+        }
+    }
+
     private async Task FailAsync(int error) {
         if (!this.connected) { return; }
         this.connected = false;
+        lock (this.pendingStreams) { this.NotifyWindowWaitersLocked(); }
         byte[] packet = Http2Frame.BuildGoAway(this.lastStreamId, error);
         await this.SendRawAsync(packet, packet.Length);
     }
@@ -155,6 +164,7 @@ public class Http2ServerConnection : IDisposable {
                             this.pendingStreams[i].outboundStreamWindow = (int)next;
                         }
                         this.initialStreamWindow = (int)value;
+                        if (delta > 0) { this.NotifyWindowWaitersLocked(); }
                     }
                 }
             }
@@ -250,6 +260,7 @@ public class Http2ServerConnection : IDisposable {
                     }
                     if (frame.streamId > this.lastStreamId) { throw new IOException("HTTP2 window update on idle stream"); }
                 }
+                this.NotifyWindowWaitersLocked();
             }
         } else if (frame.type == Http2FrameType.RST_STREAM) {
             if (frame.length != 4 || payload == null || payload.Length < 4) {
@@ -257,7 +268,15 @@ public class Http2ServerConnection : IDisposable {
             }
             if (frame.streamId > this.lastStreamId) { throw new IOException("HTTP2 reset on idle stream"); }
             Http2ServerStream stream = this.FindPendingStream(frame.streamId);
-            if (stream != null) { stream.reset = true; if (!stream.complete) { this.RemovePendingStream(stream.streamId); } }
+            if (stream != null) {
+                bool needRemove = false;
+                lock (this.pendingStreams) {
+                    stream.reset = true;
+                    needRemove = !stream.complete;
+                    this.NotifyWindowWaitersLocked();
+                }
+                if (needRemove) { this.RemovePendingStream(stream.streamId); }
+            }
         } else if (frame.type == Http2FrameType.PRIORITY) {
             if (frame.length != 5 || payload == null || payload.Length < 5) {
                 await this.FailAsync(Http2Error.FRAME_SIZE_ERROR); return;
@@ -270,6 +289,7 @@ public class Http2ServerConnection : IDisposable {
                 await this.FailAsync(Http2Error.FRAME_SIZE_ERROR); return;
             }
             this.connected = false;
+            lock (this.pendingStreams) { this.NotifyWindowWaitersLocked(); }
         }
     }
     private Http2ServerStream FindPendingStream(int id) {
@@ -424,30 +444,50 @@ public class Http2ServerConnection : IDisposable {
         } finally { this.sendGate.Signal(); }
         if (noBody) { return true; }
         long deadline = Stopwatch.GetMilliseconds() + this.timeoutMs;
-        while (sent < length && this.connected && !stream.reset) {
-            int chunk = 0;
-            await this.sendGate.Wait();
-            try {
-                if (!this.connected || stream.reset) { return false; }
-                if (Stopwatch.GetMilliseconds() >= deadline) { throw new IOException("HTTP2 response flow-control timeout"); }
-                lock (this.pendingStreams) {
-                    chunk = length - sent;
-                    if (chunk > 16384) { chunk = 16384; }
-                    if (chunk > this.outboundConnWindow) { chunk = this.outboundConnWindow; }
-                    if (chunk > stream.outboundStreamWindow) { chunk = stream.outboundStreamWindow; }
-                    if (chunk > 0) {
-                        this.outboundConnWindow = this.outboundConnWindow - chunk;
-                        stream.outboundStreamWindow = stream.outboundStreamWindow - chunk;
+        Gate windowWait = null;
+        try {
+            while (sent < length && this.connected && !stream.reset) {
+                int chunk = 0;
+                await this.sendGate.Wait();
+                try {
+                    if (!this.connected || stream.reset) { return false; }
+                    if (Stopwatch.GetMilliseconds() >= deadline) { throw new IOException("HTTP2 response flow-control timeout"); }
+                    lock (this.pendingStreams) {
+                        if (!this.connected || stream.reset) { return false; }
+                        chunk = length - sent;
+                        if (chunk > 16384) { chunk = 16384; }
+                        if (chunk > this.outboundConnWindow) { chunk = this.outboundConnWindow; }
+                        if (chunk > stream.outboundStreamWindow) { chunk = stream.outboundStreamWindow; }
+                        if (chunk > 0) {
+                            this.outboundConnWindow = this.outboundConnWindow - chunk;
+                            stream.outboundStreamWindow = stream.outboundStreamWindow - chunk;
+                        } else if (windowWait == null) {
+                            windowWait = new Gate();
+                            if (this.windowWaiters == null) { this.windowWaiters = new List<Gate>(); }
+                            this.windowWaiters.Add(windowWait);
+                        }
                     }
+                    if (chunk > 0) {
+                        byte[] packet = this.Packet(Http2FrameType.DATA, sent + chunk == length ? Http2Flags.END_STREAM : 0,
+                            stream.streamId, body, sent, chunk);
+                        await this.SendUnlockedAsync(packet);
+                        sent = sent + chunk;
+                    }
+                } finally { this.sendGate.Signal(); }
+                if (chunk <= 0) {
+                    if (!this.connected || stream.reset) { return false; }
+                    long left = deadline - Stopwatch.GetMilliseconds();
+                    if (left <= 0) { throw new IOException("HTTP2 response flow-control timeout"); }
+                    bool _ww = await windowWait.Wait((int)left);
                 }
-                if (chunk > 0) {
-                    byte[] packet = this.Packet(Http2FrameType.DATA, sent + chunk == length ? Http2Flags.END_STREAM : 0,
-                        stream.streamId, body, sent, chunk);
-                    await this.SendUnlockedAsync(packet);
-                    sent = sent + chunk;
+            }
+        } finally {
+            if (windowWait != null) {
+                lock (this.pendingStreams) {
+                    if (this.windowWaiters != null) { this.windowWaiters.Remove(windowWait); }
                 }
-            } finally { this.sendGate.Signal(); }
-            if (chunk <= 0) { await Task.Delay(2); }
+                windowWait.Close();
+            }
         }
         return sent == length;
     }
@@ -511,6 +551,7 @@ public class Http2ServerConnection : IDisposable {
             for (int i = 0; i < this.pendingStreams.Count; i = i + 1) { this.pendingStreams[i].reset = true; this.pendingStreams[i].Dispose(); }
             this.pendingStreams.Clear();
             this.bufferedBytes = 0;
+            this.NotifyWindowWaitersLocked();
         }
         AsyncGate gate = this.sendGate;
         if (gate != null) {

@@ -4,8 +4,52 @@ using System.Json;
 using System.Net.Http.Client;
 using System.Net.Sse;
 using System.Text;
+using System.Threading;
 
 namespace Ai;
+
+// 事件驱动的 SSE 生产者托管：在生产协程结束时通过 Gate 唤醒释放方，消除轮询等待。
+internal class AiSseProducer {
+    private Gate doneGate;
+    private bool done;
+
+    public AiSseProducer() {
+        this.doneGate = new Gate();
+        this.done = false;
+    }
+
+    public static AiSseProducer Start(HttpClient http, string path, string body, SseSink sink) {
+        AiSseProducer p = new AiSseProducer();
+        long _t = Task.Spawn(p.RunAsync(http, path, body, sink));
+        return p;
+    }
+
+    private async void RunAsync(HttpClient http, string path, string body, SseSink sink) {
+        try {
+            int _r = await http.PostSseToSinkAsync(path, body, sink);
+        } finally {
+            lock (this.doneGate) {
+                this.done = true;
+                this.doneGate.SignalAll();
+            }
+        }
+    }
+
+    // 仅在 producer 退出后释放 sink，避免写入悬空互斥量。
+    public async void ReleaseSink(SseSink sink) {
+        if (sink == null) { return; }
+        bool finished = false;
+        lock (this.doneGate) { finished = this.done; }
+        if (!finished) { sink.Abort(); }
+        while (true) {
+            lock (this.doneGate) { finished = this.done; }
+            if (finished) { break; }
+            bool _w = await this.doneGate.Wait(60000);
+        }
+        this.doneGate.Close();
+        sink.Dispose();
+    }
+}
 
 // 流式回调：返回 false 表示调用方主动停止（stopped=true，error 为空）。
 public delegate bool AiStreamFn(AiStreamEvent e);
@@ -37,7 +81,7 @@ public class AiStream {
         string reqPath = path == null ? "" : path;
         string reqBody = body == null ? "" : body;
         SseSink sink = SseSink.ToMemory();
-        long producer = 0;
+        AiSseProducer producer = null;
 
         StringBuilder text = new StringBuilder();
         List<AiToolSlot> slots = new List<AiToolSlot>();
@@ -45,7 +89,7 @@ public class AiStream {
         bool stopped = false;
         bool failed = false;
         try {
-            producer = Task.Spawn(http.PostSseToSinkAsync(reqPath, reqBody, sink));
+            producer = AiSseProducer.Start(http, reqPath, reqBody, sink);
             while (true) {
                 SseDelivery d = await sink.TakeCo();
                 if (d.data.Length > 0) {
@@ -98,29 +142,13 @@ public class AiStream {
                     AiClient.EstimateTokens(res.text), true);
             }
         } finally {
-            await AiStream.ReleaseSink(producer, sink);
+            if (producer != null) {
+                await producer.ReleaseSink(sink);
+            } else if (sink != null) {
+                sink.Dispose();
+            }
         }
         return res;
-    }
-
-    // 仅在 producer 退出后释放 sink，避免写入悬空互斥量。
-    internal static async void ReleaseSink(long producer, SseSink sink) {
-        if (sink == null) { return; }
-        if (producer != 0) {
-            if (Task.IsDone(producer) == 0) {
-                sink.Abort();
-            }
-            int fast = 50;
-            while (Task.IsDone(producer) == 0) {
-                if (fast > 0) {
-                    await Task.Delay(4);
-                    fast = fast - 1;
-                } else {
-                    await Task.Delay(16);
-                }
-            }
-        }
-        sink.Dispose();
     }
 
     static int HandleLine(string line, StringBuilder text, List<AiToolSlot> slots,

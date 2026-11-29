@@ -41,6 +41,14 @@ public class Http2ClientConnection : IDisposable {
     private HpackContext inboundHpack;
     private HpackContext outboundHpack;
     private List<Http2Stream> activeStreams;
+    private List<Gate> windowWaiters;
+
+    private void NotifyWindowWaitersLocked() {
+        if (this.windowWaiters == null) { return; }
+        for (int i = 0; i < this.windowWaiters.Count; i = i + 1) {
+            this.windowWaiters[i].Signal();
+        }
+    }
 
     public bool IsConnected() {
         return this.connected;
@@ -220,6 +228,7 @@ public class Http2ClientConnection : IDisposable {
                             this.activeStreams[i].outboundWindow = (int)next;
                         }
                         this.initialStreamWindow = (int)value;
+                        if (delta > 0) { this.NotifyWindowWaitersLocked(); }
                     }
                 }
             }
@@ -293,6 +302,7 @@ public class Http2ClientConnection : IDisposable {
                         }
                     }
                 }
+                this.NotifyWindowWaitersLocked();
             }
         } else if (frame.type == Http2FrameType.RST_STREAM) {
             if (frame.length != 4 || payload == null || payload.Length < 4) {
@@ -300,7 +310,10 @@ public class Http2ClientConnection : IDisposable {
             }
             if (frame.streamId >= this.nextStreamId) { throw new IOException("HTTP2 reset on idle stream"); }
             Http2Stream stream = this.FindStream(frame.streamId);
-            if (stream != null) { stream.Reset(Http2Error.CANCEL); }
+            if (stream != null) {
+                stream.Reset(Http2Error.CANCEL);
+                lock (this.activeStreams) { this.NotifyWindowWaitersLocked(); }
+            }
         } else if (frame.type == Http2FrameType.PUSH_PROMISE) { throw new IOException("HTTP2 push unsupported"); }
         else if (frame.type == Http2FrameType.PRIORITY) {
             if (frame.length != 5 || payload == null || payload.Length < 5) {
@@ -385,20 +398,44 @@ public class Http2ClientConnection : IDisposable {
             if (bodyLength > 0) {
                 byte[] bodyBytes = body.ToBytes();
                 int offset = 0;
-                while (offset < bodyLength && this.connected && !stream.completed) {
-                    int size = 0;
-                    lock (this.activeStreams) {
-                        size = bodyLength - offset;
-                        if (size > 16384) { size = 16384; }
-                        if (size > this.outboundConnWindow) { size = this.outboundConnWindow; }
-                        if (size > stream.outboundWindow) { size = stream.outboundWindow; }
-                        if (size > 0) { this.outboundConnWindow = this.outboundConnWindow - size; stream.outboundWindow = stream.outboundWindow - size; }
+                Gate windowWait = null;
+                try {
+                    while (offset < bodyLength && this.connected && !stream.completed) {
+                        int size = 0;
+                        lock (this.activeStreams) {
+                            if (!this.connected || stream.completed) { break; }
+                            size = bodyLength - offset;
+                            if (size > 16384) { size = 16384; }
+                            if (size > this.outboundConnWindow) { size = this.outboundConnWindow; }
+                            if (size > stream.outboundWindow) { size = stream.outboundWindow; }
+                            if (size > 0) {
+                                this.outboundConnWindow = this.outboundConnWindow - size;
+                                stream.outboundWindow = stream.outboundWindow - size;
+                            } else if (windowWait == null) {
+                                windowWait = new Gate();
+                                if (this.windowWaiters == null) { this.windowWaiters = new List<Gate>(); }
+                                this.windowWaiters.Add(windowWait);
+                            }
+                        }
+                        if (size <= 0) {
+                            if (!this.connected || stream.completed) { break; }
+                            long left = deadline - Stopwatch.GetMilliseconds();
+                            if (left <= 0) { this.Close(); return null; }
+                            bool _ww = await windowWait.Wait((int)left);
+                            continue;
+                        }
+                        if (Stopwatch.GetMilliseconds() >= deadline) { this.Close(); return null; }
+                        byte[] packet = this.Packet(Http2FrameType.DATA, offset + size == bodyLength ? Http2Flags.END_STREAM : 0, sid, bodyBytes, offset, size);
+                        await this.SendRawAsync(packet, packet.Length);
+                        offset = offset + size;
                     }
-                    if (Stopwatch.GetMilliseconds() >= deadline) { this.Close(); return null; }
-                    if (size <= 0) { await Task.Delay(2); continue; }
-                    byte[] packet = this.Packet(Http2FrameType.DATA, offset + size == bodyLength ? Http2Flags.END_STREAM : 0, sid, bodyBytes, offset, size);
-                    await this.SendRawAsync(packet, packet.Length);
-                    offset = offset + size;
+                } finally {
+                    if (windowWait != null) {
+                        lock (this.activeStreams) {
+                            if (this.windowWaiters != null) { this.windowWaiters.Remove(windowWait); }
+                        }
+                        windowWait.Close();
+                    }
                 }
             }
             // 等流完成：读循环的 Complete/Reset（含连接关闭时的全体 Reset）
@@ -504,6 +541,7 @@ public class Http2ClientConnection : IDisposable {
         if (this.sock >= 0) { Socket.ShutdownBoth(this.sock); }
         lock (this.activeStreams) {
             for (int i = 0; i < this.activeStreams.Count; i = i + 1) { this.activeStreams[i].Reset(Http2Error.CONNECT_ERROR); }
+            this.NotifyWindowWaitersLocked();
         }
     }
 

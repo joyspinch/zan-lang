@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
@@ -19,6 +20,7 @@ public class TcpListener : IDisposable {
     private bool stopped;
     private int activeAccepts;
     private CancellationTokenSource acceptCancellation;
+    private List<Gate> stopWaiters;
 
     public TcpListener(string host, int port) {
         Socket.Initialize();
@@ -32,6 +34,7 @@ public class TcpListener : IDisposable {
         this.stopped = false;
         this.activeAccepts = 0;
         this.acceptCancellation = null;
+        this.stopWaiters = null;
     }
 
     // 创建并启动一个带自定义 backlog 的监听器。
@@ -106,10 +109,20 @@ public class TcpListener : IDisposable {
         }
     }
 
+    private void NotifyStopWaitersLocked() {
+        if (this.stopWaiters == null) { return; }
+        for (int i = 0; i < this.stopWaiters.Count; i = i + 1) {
+            this.stopWaiters[i].Signal();
+        }
+    }
+
     private void EndAccept() {
         lock (this.sync) {
             this.activeAccepts = this.activeAccepts - 1;
-            if (this.stopped && this.activeAccepts == 0) { this.FinishStopOwned(); }
+            if (this.activeAccepts == 0) {
+                if (this.stopped) { this.FinishStopOwned(); }
+                this.NotifyStopWaitersLocked();
+            }
         }
     }
 
@@ -200,7 +213,27 @@ public class TcpListener : IDisposable {
     // 请求停止并等挂起的 accept 清理完成、fd 已释放。
     public async void StopAsync() {
         this.Stop();
-        while (this.PendingAccepts() > 0) { await Task.Delay(1); }
+        Gate waitGate = null;
+        try {
+            while (true) {
+                lock (this.sync) {
+                    if (this.activeAccepts == 0) { break; }
+                    if (waitGate == null) {
+                        waitGate = new Gate();
+                        if (this.stopWaiters == null) { this.stopWaiters = new List<Gate>(); }
+                        this.stopWaiters.Add(waitGate);
+                    }
+                }
+                bool _w = await waitGate.Wait(60000);
+            }
+        } finally {
+            if (waitGate != null) {
+                lock (this.sync) {
+                    if (this.stopWaiters != null) { this.stopWaiters.Remove(waitGate); }
+                }
+                waitGate.Close();
+            }
+        }
     }
 
     // 返回监听器是否仍允许新 accept。
