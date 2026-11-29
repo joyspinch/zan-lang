@@ -613,3 +613,26 @@ bool zan_field_receiver_needs_no_pin(zan_irgen_t *g, zan_ast_node_t *object, zan
         if (!caller_simple_expr(g, call->call.args.items[i], locals)) return false;
     return call_targets_are_leaf(g, object, call, argc, locals);
 }
+
+/* `v.M(args)` where `v` is a borrowed local/parameter/foreach variable (or a
+ * reassigned local) with simple arguments and a leaf callee: nothing in the
+ * call window can mutate any reference slot or release the receiver, so
+ * pinning (`__zan_retain_obj` + EH temp stack + `__zan_release_obj`) is
+ * redundant. Mirrors the elem/field leaf-callee rules. */
+bool zan_borrowed_local_receiver_needs_no_pin(zan_irgen_t *g,
+                                              zan_ast_node_t *object,
+                                              zan_ast_node_t *call,
+                                              local_scope_t *locals) {
+    if (g->emit_lib || !object || object->kind != AST_IDENTIFIER || !locals ||
+        !call || call->kind != AST_CALL || !call->call.callee ||
+        call->call.callee->kind != AST_MEMBER_ACCESS ||
+        call->call.callee->member.object != object ||
+        call->call.callee->member.null_cond || call->call.type_args.count > 0)
+        return false;
+    local_var_t *v = local_find(locals, object->ident.name);
+    if (!v || v->byref_slot || v->box_cell) return false;
+    int argc = call->call.args.count;
+    for (int i = 0; i < argc; i++)
+        if (!caller_simple_expr(g, call->call.args.items[i], locals)) return false;
+    return call_targets_are_leaf(g, object, call, argc, locals);
+}

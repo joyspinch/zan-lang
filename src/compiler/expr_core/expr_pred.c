@@ -170,6 +170,12 @@ LLVMValueRef emit_hold_call_receiver(zan_irgen_t *g, zan_ast_node_t *object,
                                  local_scope_t *);
   if (zan_receiver_needs_no_pin(g, object, locals))
     return NULL;
+  bool zan_borrowed_local_receiver_needs_no_pin(zan_irgen_t *, zan_ast_node_t *,
+                                                zan_ast_node_t *,
+                                                local_scope_t *);
+  if (zan_borrowed_local_receiver_needs_no_pin(g, object, g->hold_call_expr,
+                                               locals))
+    return NULL;
   /* arr[i].M(...) where nothing in the call can write an array slot */
   bool zan_elem_receiver_needs_no_pin(zan_irgen_t *, zan_ast_node_t *,
                                       zan_ast_node_t *, local_scope_t *);
