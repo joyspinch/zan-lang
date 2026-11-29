@@ -69,7 +69,7 @@ description: Zan GUI（Zan.Gui 包）审美与排版规范——统一尺寸阶�
 ## 三、颜色、材质与线程铁律
 
 - **颜色零硬编码**：控件代码禁直读主题色/字号字段与裸 `0xAARRGGBB`，一律走 `StyleBox` 与 `var(--*)`；层级靠 `--text-primary/secondary/tertiary/disabled` 中性色阶，不靠彩色/加粗冒充层级。
-- **皮肤两阶段级联红线**：`skin.css` 优先用 `:root` 令牌覆写（如 `--btn-bg-end`、`--shadow-soft`、`--border-primary`），禁写后代/兄弟等关系选择器（保证 `Skin.Load(name).sheet.Lint() == 0`），并避免高特异性 `button:not(...)` 污染状态栏/禁用态/图标钮；明暗极性差异（如暗色 Switch 轨道/滑块防反相）统一在 `Style.Defaults.zan` 按 `IsLightBg()` 派生语义令牌、由 `base.css` 消费，不向多份暗色皮肤复制粘贴规则。
+- **皮肤两阶段级联红线**：`skin.css` 优先用 `:root` 令牌覆写（如 `--btn-bg-end`、`--shadow-soft`、`--border-primary`），禁写后代/兄弟等关系选择器（保证 `Skin.Load(name).sheet.Lint() == 0`），并避免高特异性 `button`/`input:not(...)` 污染状态栏/禁用态/图标钮/紧凑通道框；明暗极性差异（如暗色 Switch 轨道/滑块防反相）统一在 `Style.Defaults.zan` 按 `IsLightBg()` 派生语义令牌、由 `base.css` 消费，不向多份暗色皮肤复制粘贴规则。
 - **UI 线程异步解耦**：UI 线程仅负责输入分发与渲染，单次回调耗时 **< 2ms**；严禁在 UI 线程同步执行网络、文件 IO、SQL、重度计算或 `Thread.Sleep/WaitForExit`。统一走「UI 立即反馈 → `Task.Run`/Worker 隔离计算 → `app.Post` 安全回填」并配取消标记。
 - **游戏素材硬判据**：图片必须人眼验收（防绿幕抠图畸形）；HTML/CSS 不支持 `url()` 背景图，美术底图走画布层 `CDraw.BlitImageSrc` + 半透明 HTML 叠层；共享资源拷进项目 `assets/`，禁引用仓库外部路径。
 
