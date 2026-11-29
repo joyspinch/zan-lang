@@ -1264,7 +1264,7 @@ static zan_ast_node_t *parse_postfix(zan_parser_t *p) {
         zan_lexer_mark(p->lex, &mk, p->arena);
         int depth = 0;
         int nested_q = 0;
-        for (int scan = 0; scan < 256; scan++) {
+        for (int scan = 0; scan < 1024; scan++) {
           zan_token_t tk = zan_lexer_next(p->lex);
           if (tk.kind == TK_EOF)
             break;
@@ -1277,7 +1277,7 @@ static zan_ast_node_t *parse_postfix(zan_parser_t *p) {
               break;
             depth--;
           } else if (depth == 0) {
-            if (tk.kind == TK_SEMICOLON || tk.kind == TK_ARROW) {
+            if (tk.kind == TK_SEMICOLON || tk.kind == TK_COMMA) {
               break;
             } else if (tk.kind == TK_QUESTION) {
               zan_token_kind_t aft = zan_lexer_peek(p->lex).kind;
