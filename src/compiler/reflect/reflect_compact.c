@@ -18,25 +18,248 @@ static LLVMTypeRef refl_compact_row_type(zan_irgen_t *g, bool method) {
   return LLVMStructTypeInContext(g->ctx, elems, method ? 8 : 9, 0);
 }
 
-static LLVMTypeRef refl_compact_table_type(zan_irgen_t *g, unsigned n) {
+/* CompactTable binary header (self-describing across --emit-lib boundaries):
+ *   0: ptr  record_pool   (__zan.refl.compact.fields / .methods)
+ *   1: ptr  payload_pool  (__zan.refl.compact.values)
+ *   2: ptr  parent        (NULL for flat root tables)
+ *   3: i32  split         (mode 1: parent_len; mode 2: own_len; mode 0: 0)
+ *   4: i32  flags         (bits 0..1 = mode [0=flat, 1=prefix, 2=subseq],
+ *                          bit 2 = u16 elements, bits 8..15 = nskip for mode 2)
+ *   5: [M x i16/i32]      (mode 2 stores skips[0..nskip-1] then own[0..split-1])
+ */
+#define ZAN_REFL_CT_MODE_MASK 3u
+#define ZAN_REFL_CT_MODE_FLAT 0u
+#define ZAN_REFL_CT_MODE_PREFIX 1u
+#define ZAN_REFL_CT_MODE_SUBSEQ 2u
+#define ZAN_REFL_CT_FLAG_U16 4u
+#define ZAN_REFL_CT_NSKIP_SHIFT 8u
+#define ZAN_REFL_CT_MAX_SKIPS 64u
+
+static LLVMTypeRef refl_compact_table_type_ex(zan_irgen_t *g, LLVMTypeRef elem,
+                                              unsigned n) {
   LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
+  LLVMTypeRef i32 = LLVMInt32TypeInContext(g->ctx);
   return LLVMStructTypeInContext(
       g->ctx,
-      (LLVMTypeRef[]){ptr, ptr,
-                      LLVMArrayType(LLVMInt32TypeInContext(g->ctx), n)},
-      3, 0);
+      (LLVMTypeRef[]){ptr, ptr, ptr, i32, i32, LLVMArrayType(elem, n)}, 6, 0);
+}
+
+static LLVMTypeRef refl_compact_header_type(zan_irgen_t *g) {
+  return refl_compact_table_type_ex(g, LLVMInt8TypeInContext(g->ctx), 0);
+}
+
+static LLVMValueRef refl_table_id_fn(zan_irgen_t *g) {
+  const char *name = "__zan_refl_tid";
+  LLVMValueRef fn = LLVMGetNamedFunction(g->mod, name);
+  if (fn)
+    return fn;
+  LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
+  LLVMTypeRef i16 = LLVMInt16TypeInContext(g->ctx);
+  LLVMTypeRef i32 = LLVMInt32TypeInContext(g->ctx);
+  LLVMTypeRef i64 = LLVMInt64TypeInContext(g->ctx);
+  LLVMTypeRef fty = LLVMFunctionType(i32, (LLVMTypeRef[]){ptr, i64}, 2, 0);
+  fn = LLVMAddFunction(g->mod, name, fty);
+  LLVMSetLinkage(fn, LLVMInternalLinkage);
+
+  refl_list_point_t saved = refl_list_save(g);
+  LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(g->ctx, fn, "entry");
+  LLVMBasicBlockRef loop = LLVMAppendBasicBlockInContext(g->ctx, fn, "loop");
+  LLVMBasicBlockRef flat = LLVMAppendBasicBlockInContext(g->ctx, fn, "flat");
+  LLVMBasicBlockRef pfx = LLVMAppendBasicBlockInContext(g->ctx, fn, "pfx");
+  LLVMBasicBlockRef pfx_up =
+      LLVMAppendBasicBlockInContext(g->ctx, fn, "pfx.up");
+  LLVMBasicBlockRef pfx_own =
+      LLVMAppendBasicBlockInContext(g->ctx, fn, "pfx.own");
+  LLVMBasicBlockRef sub = LLVMAppendBasicBlockInContext(g->ctx, fn, "sub");
+  LLVMBasicBlockRef sub_own =
+      LLVMAppendBasicBlockInContext(g->ctx, fn, "sub.own");
+  LLVMBasicBlockRef sub_init =
+      LLVMAppendBasicBlockInContext(g->ctx, fn, "sub.init");
+  LLVMBasicBlockRef sk_head =
+      LLVMAppendBasicBlockInContext(g->ctx, fn, "sk.head");
+  LLVMBasicBlockRef sk_body =
+      LLVMAppendBasicBlockInContext(g->ctx, fn, "sk.body");
+  LLVMBasicBlockRef sk_u16 =
+      LLVMAppendBasicBlockInContext(g->ctx, fn, "sk.u16");
+  LLVMBasicBlockRef sk_u32 =
+      LLVMAppendBasicBlockInContext(g->ctx, fn, "sk.u32");
+  LLVMBasicBlockRef sk_cmp =
+      LLVMAppendBasicBlockInContext(g->ctx, fn, "sk.cmp");
+  LLVMBasicBlockRef sk_bump =
+      LLVMAppendBasicBlockInContext(g->ctx, fn, "sk.bump");
+  LLVMBasicBlockRef sub_up =
+      LLVMAppendBasicBlockInContext(g->ctx, fn, "sub.up");
+  LLVMBasicBlockRef rd = LLVMAppendBasicBlockInContext(g->ctx, fn, "rd");
+  LLVMBasicBlockRef rd_u16 =
+      LLVMAppendBasicBlockInContext(g->ctx, fn, "rd.u16");
+  LLVMBasicBlockRef rd_u32 =
+      LLVMAppendBasicBlockInContext(g->ctx, fn, "rd.u32");
+
+  LLVMTypeRef hdr = refl_compact_header_type(g);
+  LLVMValueRef p_tbl = LLVMGetParam(fn, 0);
+  LLVMValueRef p_idx = LLVMGetParam(fn, 1);
+
+  LLVMPositionBuilderAtEnd(g->builder, entry);
+  LLVMBuildBr(g->builder, loop);
+
+  LLVMPositionBuilderAtEnd(g->builder, loop);
+  LLVMValueRef t_phi = LLVMBuildPhi(g->builder, ptr, "t");
+  LLVMValueRef idx_phi = LLVMBuildPhi(g->builder, i64, "idx");
+  LLVMValueRef split32 = LLVMBuildLoad2(
+      g->builder, i32,
+      LLVMBuildStructGEP2(g->builder, hdr, t_phi, 3, "splitp"), "split32");
+  LLVMValueRef split = LLVMBuildZExt(g->builder, split32, i64, "split");
+  LLVMValueRef flags = LLVMBuildLoad2(
+      g->builder, i32,
+      LLVMBuildStructGEP2(g->builder, hdr, t_phi, 4, "flagsp"), "flags");
+  LLVMValueRef mode = LLVMBuildAnd(
+      g->builder, flags, LLVMConstInt(i32, ZAN_REFL_CT_MODE_MASK, 0), "mode");
+  LLVMValueRef is_u16 = LLVMBuildICmp(
+      g->builder, LLVMIntNE,
+      LLVMBuildAnd(g->builder, flags,
+                   LLVMConstInt(i32, ZAN_REFL_CT_FLAG_U16, 0), "u16b"),
+      LLVMConstInt(i32, 0, 0), "is.u16");
+  LLVMValueRef data = LLVMBuildStructGEP2(g->builder, hdr, t_phi, 5, "data");
+  LLVMValueRef sw = LLVMBuildSwitch(g->builder, mode, flat, 2);
+  LLVMAddCase(sw, LLVMConstInt(i32, ZAN_REFL_CT_MODE_PREFIX, 0), pfx);
+  LLVMAddCase(sw, LLVMConstInt(i32, ZAN_REFL_CT_MODE_SUBSEQ, 0), sub);
+
+  LLVMPositionBuilderAtEnd(g->builder, pfx);
+  LLVMBuildCondBr(g->builder,
+                  LLVMBuildICmp(g->builder, LLVMIntULT, idx_phi, split, "inp"),
+                  pfx_up, pfx_own);
+
+  LLVMPositionBuilderAtEnd(g->builder, pfx_up);
+  LLVMValueRef pfx_parent = LLVMBuildLoad2(
+      g->builder, ptr, LLVMBuildStructGEP2(g->builder, hdr, t_phi, 2, "pp"),
+      "parent");
+  LLVMBuildBr(g->builder, loop);
+
+  LLVMPositionBuilderAtEnd(g->builder, pfx_own);
+  LLVMValueRef oidx = LLVMBuildSub(g->builder, idx_phi, split, "oidx");
+  LLVMBuildBr(g->builder, rd);
+
+  LLVMPositionBuilderAtEnd(g->builder, sub);
+  LLVMValueRef nskip32 = LLVMBuildAnd(
+      g->builder,
+      LLVMBuildLShr(g->builder, flags,
+                    LLVMConstInt(i32, ZAN_REFL_CT_NSKIP_SHIFT, 0), "nsr"),
+      LLVMConstInt(i32, 0xFFu, 0), "nskip32");
+  LLVMValueRef nskip = LLVMBuildZExt(g->builder, nskip32, i64, "nskip");
+  LLVMBuildCondBr(g->builder,
+                  LLVMBuildICmp(g->builder, LLVMIntULT, idx_phi, split, "ino"),
+                  sub_own, sub_init);
+
+  LLVMPositionBuilderAtEnd(g->builder, sub_own);
+  LLVMValueRef soidx = LLVMBuildAdd(g->builder, nskip, idx_phi, "soidx");
+  LLVMBuildBr(g->builder, rd);
+
+  LLVMPositionBuilderAtEnd(g->builder, sub_init);
+  LLVMValueRef bidx0 = LLVMBuildSub(g->builder, idx_phi, split, "bidx0");
+  LLVMBuildBr(g->builder, sk_head);
+
+  LLVMPositionBuilderAtEnd(g->builder, sk_head);
+  LLVMValueRef k_phi = LLVMBuildPhi(g->builder, i64, "k");
+  LLVMValueRef bidx_phi = LLVMBuildPhi(g->builder, i64, "bidx");
+  LLVMBuildCondBr(
+      g->builder,
+      LLVMBuildICmp(g->builder, LLVMIntULT, k_phi, nskip, "skmore"), sk_body,
+      sub_up);
+
+  LLVMPositionBuilderAtEnd(g->builder, sk_body);
+  LLVMBuildCondBr(g->builder, is_u16, sk_u16, sk_u32);
+
+  LLVMPositionBuilderAtEnd(g->builder, sk_u16);
+  LLVMValueRef sk16 = LLVMBuildZExt(
+      g->builder,
+      LLVMBuildLoad2(g->builder, i16,
+                     LLVMBuildGEP2(g->builder, i16, data, &k_phi, 1, "sk16p"),
+                     "sk16"),
+      i64, "sk16.64");
+  LLVMBuildBr(g->builder, sk_cmp);
+
+  LLVMPositionBuilderAtEnd(g->builder, sk_u32);
+  LLVMValueRef sk32 = LLVMBuildZExt(
+      g->builder,
+      LLVMBuildLoad2(g->builder, i32,
+                     LLVMBuildGEP2(g->builder, i32, data, &k_phi, 1, "sk32p"),
+                     "sk32"),
+      i64, "sk32.64");
+  LLVMBuildBr(g->builder, sk_cmp);
+
+  LLVMPositionBuilderAtEnd(g->builder, sk_cmp);
+  LLVMValueRef sk_val = LLVMBuildPhi(g->builder, i64, "sk");
+  LLVMAddIncoming(sk_val, (LLVMValueRef[]){sk16, sk32},
+                  (LLVMBasicBlockRef[]){sk_u16, sk_u32}, 2);
+  LLVMBuildCondBr(
+      g->builder,
+      LLVMBuildICmp(g->builder, LLVMIntUGE, bidx_phi, sk_val, "skge"), sk_bump,
+      sub_up);
+
+  LLVMPositionBuilderAtEnd(g->builder, sk_bump);
+  LLVMValueRef bidx1 =
+      LLVMBuildAdd(g->builder, bidx_phi, LLVMConstInt(i64, 1, 0), "bidx1");
+  LLVMValueRef k1 =
+      LLVMBuildAdd(g->builder, k_phi, LLVMConstInt(i64, 1, 0), "k1");
+  LLVMBuildBr(g->builder, sk_head);
+
+  LLVMAddIncoming(k_phi, (LLVMValueRef[]){LLVMConstInt(i64, 0, 0), k1},
+                  (LLVMBasicBlockRef[]){sub_init, sk_bump}, 2);
+  LLVMAddIncoming(bidx_phi, (LLVMValueRef[]){bidx0, bidx1},
+                  (LLVMBasicBlockRef[]){sub_init, sk_bump}, 2);
+
+  LLVMPositionBuilderAtEnd(g->builder, sub_up);
+  LLVMValueRef bidx_fin = LLVMBuildPhi(g->builder, i64, "bidx.fin");
+  LLVMAddIncoming(bidx_fin, (LLVMValueRef[]){bidx_phi, bidx_phi},
+                  (LLVMBasicBlockRef[]){sk_head, sk_cmp}, 2);
+  LLVMValueRef sub_parent = LLVMBuildLoad2(
+      g->builder, ptr, LLVMBuildStructGEP2(g->builder, hdr, t_phi, 2, "spp"),
+      "sparent");
+  LLVMBuildBr(g->builder, loop);
+
+  LLVMAddIncoming(t_phi, (LLVMValueRef[]){p_tbl, pfx_parent, sub_parent},
+                  (LLVMBasicBlockRef[]){entry, pfx_up, sub_up}, 3);
+  LLVMAddIncoming(idx_phi, (LLVMValueRef[]){p_idx, idx_phi, bidx_fin},
+                  (LLVMBasicBlockRef[]){entry, pfx_up, sub_up}, 3);
+
+  LLVMPositionBuilderAtEnd(g->builder, flat);
+  LLVMBuildBr(g->builder, rd);
+
+  LLVMPositionBuilderAtEnd(g->builder, rd);
+  LLVMValueRef ridx = LLVMBuildPhi(g->builder, i64, "ridx");
+  LLVMAddIncoming(ridx, (LLVMValueRef[]){idx_phi, oidx, soidx},
+                  (LLVMBasicBlockRef[]){flat, pfx_own, sub_own}, 3);
+  LLVMBuildCondBr(g->builder, is_u16, rd_u16, rd_u32);
+
+  LLVMPositionBuilderAtEnd(g->builder, rd_u16);
+  LLVMValueRef v16 = LLVMBuildZExt(
+      g->builder,
+      LLVMBuildLoad2(g->builder, i16,
+                     LLVMBuildGEP2(g->builder, i16, data, &ridx, 1, "id16p"),
+                     "id16"),
+      i32, "id16.32");
+  LLVMBuildRet(g->builder, v16);
+
+  LLVMPositionBuilderAtEnd(g->builder, rd_u32);
+  LLVMValueRef v32 = LLVMBuildLoad2(
+      g->builder, i32, LLVMBuildGEP2(g->builder, i32, data, &ridx, 1, "id32p"),
+      "id32");
+  LLVMBuildRet(g->builder, v32);
+
+  refl_list_restore(g, saved);
+  return fn;
 }
 
 /* After the row IDs, method tables may carry one attribute payload ID per row.
  * Only rows with ZAN_REFL_MF_DECLATTRS can read that optional column. */
 static LLVMValueRef refl_table_id(zan_irgen_t *g, LLVMValueRef table,
                                   LLVMValueRef idx) {
+  LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
   LLVMTypeRef i32 = LLVMInt32TypeInContext(g->ctx);
-  LLVMTypeRef header = refl_compact_table_type(g, 0);
-  LLVMValueRef ids =
-      LLVMBuildStructGEP2(g->builder, header, table, 2, "refl.ids");
-  LLVMValueRef ip = LLVMBuildGEP2(g->builder, i32, ids, &idx, 1, "refl.idp");
-  return LLVMBuildLoad2(g->builder, i32, ip, "refl.id");
+  LLVMTypeRef i64 = LLVMInt64TypeInContext(g->ctx);
+  LLVMTypeRef fty = LLVMFunctionType(i32, (LLVMTypeRef[]){ptr, i64}, 2, 0);
+  return zan_call2(g->builder, fty, refl_table_id_fn(g),
+                   (LLVMValueRef[]){table, idx}, 2, "refl.id");
 }
 
 /* The caller checks index bounds/table presence before emitting this load. */
@@ -63,7 +286,7 @@ static LLVMValueRef refl_member_u32(zan_irgen_t *g, LLVMValueRef row,
 static LLVMValueRef refl_payload_ptr(zan_irgen_t *g, LLVMValueRef table,
                                      LLVMValueRef id) {
   LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
-  LLVMTypeRef header = refl_compact_table_type(g, 0);
+  LLVMTypeRef header = refl_compact_header_type(g);
   LLVMValueRef pp =
       LLVMBuildStructGEP2(g->builder, header, table, 1, "refl.vpp");
   LLVMValueRef pool = LLVMBuildLoad2(g->builder, ptr, pp, "refl.values");
@@ -332,12 +555,21 @@ static LLVMValueRef refl_compact_offset(zan_irgen_t *g, LLVMValueRef value) {
                       LLVMOffsetOfElement(layout, st, (unsigned)index), 0);
 }
 
-static bool refl_compact_table(zan_irgen_t *g, LLVMValueRef source, bool method,
-                               refl_compact_pool_t *rows,
-                               refl_compact_pool_t *payloads,
-                               refl_compact_pool_t *params,
-                               refl_compact_pool_t *param_globals,
-                               LLVMValueRef *result) {
+typedef struct {
+  LLVMValueRef source;
+  LLVMValueRef target;
+  uint32_t *ids;
+  unsigned id_count;
+  bool method;
+  bool has_declattrs;
+} refl_pending_table_t;
+
+static bool refl_compact_collect_table(zan_irgen_t *g, LLVMValueRef source,
+                                       bool method, refl_compact_pool_t *rows,
+                                       refl_compact_pool_t *payloads,
+                                       refl_compact_pool_t *params,
+                                       refl_compact_pool_t *param_globals,
+                                       refl_pending_table_t *out) {
   LLVMValueRef init = LLVMGetInitializer(source);
   LLVMTypeRef type = LLVMGlobalGetValueType(source);
   if (!init || LLVMGetTypeKind(type) != LLVMArrayTypeKind ||
@@ -347,7 +579,7 @@ static bool refl_compact_table(zan_irgen_t *g, LLVMValueRef source, bool method,
     return false;
   }
   unsigned n = LLVMGetArrayLength(type);
-  LLVMValueRef *ids = (LLVMValueRef *)calloc(
+  uint32_t *ids = (uint32_t *)calloc(
       n ? (size_t)n * (method ? 2 : 1) : 1, sizeof(*ids));
   if (!ids)
     return false;
@@ -394,7 +626,7 @@ static bool refl_compact_table(zan_irgen_t *g, LLVMValueRef source, bool method,
         flags |= ZAN_REFL_MF_DECLATTRS;
         has_declattrs = true;
       }
-      ids[n + i] = LLVMConstInt(i32, attr_id, 0);
+      ids[n + i] = attr_id;
       values[7] = LLVMConstInt(i32, flags, 0);
     } else {
       values[6] = refl_compact_offset(g, LLVMGetAggregateElement(row, 3));
@@ -405,26 +637,197 @@ static bool refl_compact_table(zan_irgen_t *g, LLVMValueRef source, bool method,
     if (!refl_compact_intern(
             rows, LLVMConstNamedStruct(physical, values, method ? 8 : 9), &id))
       goto fail;
-    ids[i] = LLVMConstInt(i32, id, 0);
+    ids[i] = id;
   }
-  unsigned id_count = has_declattrs ? n * 2 : n;
-  LLVMTypeRef table_type = refl_compact_table_type(g, id_count);
-  LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
-  LLVMValueRef pool = method ? g->refl_method_pool : g->refl_field_pool;
-  *result = refl_compact_global(
-      g, table_type,
-      LLVMConstNamedStruct(
-          table_type,
-          (LLVMValueRef[]){LLVMConstBitCast(pool, ptr),
-                           LLVMConstBitCast(g->refl_value_pool, ptr),
-                           LLVMConstArray(i32, ids, id_count)},
-          3),
-      "__zan.refl.compact.table");
-  free(ids);
+  out->source = source;
+  out->target = NULL;
+  out->ids = ids;
+  out->id_count = has_declattrs ? n * 2 : n;
+  out->method = method;
+  out->has_declattrs = has_declattrs;
   return true;
 fail:
   free(ids);
   return false;
+}
+
+static bool refl_compact_emit_tables(zan_irgen_t *g,
+                                     refl_pending_table_t *ptabs,
+                                     unsigned count) {
+  if (!count)
+    return true;
+  unsigned *order = (unsigned *)malloc((size_t)count * sizeof(*order));
+  if (!order)
+    return false;
+  for (unsigned i = 0; i < count; i++)
+    order[i] = i;
+  /* Sort by (id_count, original_index) ascending so parent tables are always
+   * emitted before children and chains remain strictly acyclic. */
+  for (unsigned gap = count / 2; gap > 0; gap /= 2) {
+    for (unsigned i = gap; i < count; i++) {
+      unsigned tmp = order[i];
+      unsigned j = i;
+      while (j >= gap) {
+        unsigned a = order[j - gap];
+        if (ptabs[a].id_count < ptabs[tmp].id_count ||
+            (ptabs[a].id_count == ptabs[tmp].id_count && a < tmp))
+          break;
+        order[j] = a;
+        j -= gap;
+      }
+      order[j] = tmp;
+    }
+  }
+
+  LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
+  LLVMTypeRef i16 = LLVMInt16TypeInContext(g->ctx);
+  LLVMTypeRef i32 = LLVMInt32TypeInContext(g->ctx);
+
+  for (unsigned pos = 0; pos < count; pos++) {
+    refl_pending_table_t *cur = &ptabs[order[pos]];
+    uint32_t flat_max = 0;
+    for (unsigned k = 0; k < cur->id_count; k++)
+      if (cur->ids[k] > flat_max)
+        flat_max = cur->ids[k];
+    bool best_u16 = flat_max <= 65535u;
+    unsigned best_mode = ZAN_REFL_CT_MODE_FLAT;
+    int best_parent = -1;
+    unsigned best_split = 0;
+    unsigned best_nskip = 0;
+    uint32_t best_skips[ZAN_REFL_CT_MAX_SKIPS];
+    size_t best_bytes = (size_t)cur->id_count * (best_u16 ? 2u : 4u);
+
+    if (!cur->has_declattrs) {
+      for (unsigned ppos = 0; ppos < pos; ppos++) {
+        unsigned pj = order[ppos];
+        refl_pending_table_t *par = &ptabs[pj];
+        if (par->method != cur->method || par->has_declattrs ||
+            par->id_count < 4u)
+          continue;
+        /* Mode 1: exact base prefix (typical for class field inheritance). */
+        if (par->id_count <= cur->id_count &&
+            memcmp(cur->ids, par->ids, (size_t)par->id_count * sizeof(uint32_t)) ==
+                0) {
+          unsigned own_len = cur->id_count - par->id_count;
+          uint32_t max_own = 0;
+          for (unsigned k = par->id_count; k < cur->id_count; k++)
+            if (cur->ids[k] > max_own)
+              max_own = cur->ids[k];
+          bool u16 = max_own <= 65535u;
+          size_t bytes = (size_t)own_len * (u16 ? 2u : 4u);
+          if (bytes < best_bytes) {
+            best_bytes = bytes;
+            best_mode = ZAN_REFL_CT_MODE_PREFIX;
+            best_parent = (int)pj;
+            best_split = par->id_count;
+            best_u16 = u16;
+            best_nskip = 0;
+          }
+        }
+        /* Mode 2: own prefix + base subsequence with sorted skips (typical
+         * for class method inheritance where derived overrides appear first). */
+        if (par->id_count >= 16u) {
+          int bi = (int)par->id_count - 1;
+          int ii = (int)cur->id_count - 1;
+          unsigned ns = 0;
+          unsigned matched = 0;
+          uint32_t tmp_skips[ZAN_REFL_CT_MAX_SKIPS];
+          while (bi >= 0 && ii >= 0) {
+            if (par->ids[bi] == cur->ids[ii]) {
+              matched++;
+              bi--;
+              ii--;
+            } else {
+              if (ns >= ZAN_REFL_CT_MAX_SKIPS) {
+                ns = ZAN_REFL_CT_MAX_SKIPS + 1u;
+                break;
+              }
+              tmp_skips[ns++] = (uint32_t)bi;
+              bi--;
+            }
+          }
+          while (bi >= 0 && ns <= ZAN_REFL_CT_MAX_SKIPS) {
+            if (ns >= ZAN_REFL_CT_MAX_SKIPS) {
+              ns = ZAN_REFL_CT_MAX_SKIPS + 1u;
+              break;
+            }
+            tmp_skips[ns++] = (uint32_t)bi;
+            bi--;
+          }
+          if (ns <= ZAN_REFL_CT_MAX_SKIPS && matched >= 16u) {
+            unsigned own_len = (unsigned)(ii + 1);
+            uint32_t max_v = par->id_count - 1u;
+            for (unsigned k = 0; k < own_len; k++)
+              if (cur->ids[k] > max_v)
+                max_v = cur->ids[k];
+            bool u16 = max_v <= 65535u;
+            size_t bytes = (size_t)(ns + own_len) * (u16 ? 2u : 4u);
+            if (bytes < best_bytes) {
+              best_bytes = bytes;
+              best_mode = ZAN_REFL_CT_MODE_SUBSEQ;
+              best_parent = (int)pj;
+              best_split = own_len;
+              best_u16 = u16;
+              best_nskip = ns;
+              for (unsigned k = 0; k < ns; k++)
+                best_skips[k] = tmp_skips[ns - 1u - k];
+            }
+          }
+        }
+      }
+    }
+
+    unsigned payload_len = 0;
+    if (best_mode == ZAN_REFL_CT_MODE_FLAT)
+      payload_len = cur->id_count;
+    else if (best_mode == ZAN_REFL_CT_MODE_PREFIX)
+      payload_len = cur->id_count - best_split;
+    else
+      payload_len = best_nskip + best_split;
+
+    LLVMTypeRef elem_ty = best_u16 ? i16 : i32;
+    LLVMValueRef *elems =
+        (LLVMValueRef *)calloc(payload_len ? payload_len : 1u, sizeof(*elems));
+    if (!elems) {
+      free(order);
+      return false;
+    }
+    if (best_mode == ZAN_REFL_CT_MODE_FLAT) {
+      for (unsigned k = 0; k < cur->id_count; k++)
+        elems[k] = LLVMConstInt(elem_ty, cur->ids[k], 0);
+    } else if (best_mode == ZAN_REFL_CT_MODE_PREFIX) {
+      for (unsigned k = 0; k < payload_len; k++)
+        elems[k] = LLVMConstInt(elem_ty, cur->ids[best_split + k], 0);
+    } else {
+      for (unsigned k = 0; k < best_nskip; k++)
+        elems[k] = LLVMConstInt(elem_ty, best_skips[k], 0);
+      for (unsigned k = 0; k < best_split; k++)
+        elems[best_nskip + k] = LLVMConstInt(elem_ty, cur->ids[k], 0);
+    }
+
+    unsigned flags = best_mode | (best_u16 ? ZAN_REFL_CT_FLAG_U16 : 0u) |
+                     ((best_nskip & 0xFFu) << ZAN_REFL_CT_NSKIP_SHIFT);
+    LLVMValueRef parent_val =
+        best_parent >= 0
+            ? LLVMConstBitCast(ptabs[best_parent].target, ptr)
+            : LLVMConstNull(ptr);
+    LLVMTypeRef table_type = refl_compact_table_type_ex(g, elem_ty, payload_len);
+    LLVMValueRef pool = cur->method ? g->refl_method_pool : g->refl_field_pool;
+    cur->target = refl_compact_global(
+        g, table_type,
+        LLVMConstNamedStruct(
+            table_type,
+            (LLVMValueRef[]){LLVMConstBitCast(pool, ptr),
+                             LLVMConstBitCast(g->refl_value_pool, ptr),
+                             parent_val, LLVMConstInt(i32, best_split, 0),
+                             LLVMConstInt(i32, flags, 0),
+                             LLVMConstArray(elem_ty, elems, payload_len)},
+            6),
+        "__zan.refl.compact.table");
+    free(elems);
+  }
+  free(order);
+  return true;
 }
 
 static bool refl_compact_contains(const refl_compact_pool_t *pool,
@@ -518,9 +921,10 @@ void refl_compact_member_tables(zan_irgen_t *g) {
   g->refl_value_pool =
       LLVMAddGlobal(g->mod, ptr, "__zan.refl.compact.values.pending");
   refl_compact_pool_t fields = {0}, methods = {0}, payloads = {0};
-  refl_compact_pool_t params = {0}, param_globals = {0}, sources = {0},
-                      targets = {0};
+  refl_compact_pool_t params = {0}, param_globals = {0}, sources = {0};
   refl_compact_pool_t live = {0};
+  refl_pending_table_t *ptabs = NULL;
+  unsigned ptab_count = 0, ptab_cap = 0;
   unsigned ignored;
   bool ok = refl_compact_live_values(g, &live) &&
             refl_compact_intern(&payloads, LLVMConstNull(ptr), &ignored);
@@ -535,22 +939,37 @@ void refl_compact_member_tables(zan_irgen_t *g) {
       LLVMValueRef value = LLVMGetAggregateElement(init, slots[k]);
       if (LLVMIsNull(value))
         continue;
-      LLVMValueRef source = refl_compact_source(value), target;
+      LLVMValueRef source = refl_compact_source(value);
       if (!source) {
         ok = false;
         break;
       }
       unsigned id;
       ok = refl_compact_intern(&sources, source, &id);
-      if (!ok || id < targets.count)
+      if (!ok || id < ptab_count)
         continue;
+      if (ptab_count == ptab_cap) {
+        unsigned ncap = ptab_cap ? ptab_cap * 2u : 32u;
+        refl_pending_table_t *np = (refl_pending_table_t *)realloc(
+            ptabs, (size_t)ncap * sizeof(*np));
+        if (!np) {
+          ok = false;
+          break;
+        }
+        ptabs = np;
+        ptab_cap = ncap;
+      }
       bool method = k >= 2;
-      ok = refl_compact_table(g, source, method, method ? &methods : &fields,
-                              &payloads, &params, &param_globals, &target);
+      ok = refl_compact_collect_table(g, source, method,
+                                      method ? &methods : &fields, &payloads,
+                                      &params, &param_globals,
+                                      &ptabs[ptab_count]);
       if (ok)
-        ok = refl_compact_intern(&targets, target, &ignored);
+        ptab_count++;
     }
   }
+  if (ok)
+    ok = refl_compact_emit_tables(g, ptabs, ptab_count);
   if (ok) {
     /* Sever only proven-unrooted metadata. Keep the string-shaped blob so
      * compiler-side caches never retain a deleted TypeInfo LLVM handle. */
@@ -577,17 +996,17 @@ void refl_compact_member_tables(zan_irgen_t *g) {
       LLVMDeleteGlobal(*globals[i]);
       *globals[i] = gv;
     }
-    for (unsigned i = 0; i < sources.count; i++) {
+    for (unsigned i = 0; i < ptab_count; i++) {
       LLVMReplaceAllUsesWith(
-          sources.values[i],
-          LLVMConstBitCast(targets.values[i], LLVMTypeOf(sources.values[i])));
-      LLVMDeleteGlobal(sources.values[i]);
+          ptabs[i].source,
+          LLVMConstBitCast(ptabs[i].target, LLVMTypeOf(ptabs[i].source)));
+      LLVMDeleteGlobal(ptabs[i].source);
     }
     for (int i = 0; i < g->refl_mtab_count; i++) {
       LLVMValueRef old = g->refl_mtabs[i].gv;
-      for (unsigned j = 0; j < sources.count; j++)
-        if (old == sources.values[j]) {
-          g->refl_mtabs[i].gv = targets.values[j];
+      for (unsigned j = 0; j < ptab_count; j++)
+        if (old == ptabs[j].source) {
+          g->refl_mtabs[i].gv = ptabs[j].target;
           break;
         }
     }
@@ -617,8 +1036,11 @@ void refl_compact_member_tables(zan_irgen_t *g) {
   } else {
     refl_compact_fail(g, "out of memory or invalid member table");
   }
+  for (unsigned i = 0; i < ptab_count; i++)
+    free(ptabs[i].ids);
+  free(ptabs);
   refl_compact_pool_t *all[] = {&fields,        &methods, &payloads, &params,
-                                &param_globals, &sources, &targets,  &live};
+                                &param_globals, &sources, &live};
   for (unsigned i = 0; i < sizeof(all) / sizeof(all[0]); i++)
     refl_compact_dispose(all[i]);
 }

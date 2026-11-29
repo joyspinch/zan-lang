@@ -218,7 +218,9 @@ static LLVMValueRef refl_emit_sorted_index(zan_irgen_t *g,
                                            const zan_istr_t *names, int count,
                                            const char *tag) {
   LLVMTypeRef i8ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
-  if (count < 4 || !names)
+  /* Small tables (< 12) are faster via linear scan and skip .rdata overhead;
+   * > 65535 entries also fall back to linear scan to keep 16-bit indices. */
+  if (count < 12 || count > 65535 || !names)
     return LLVMConstNull(i8ptr);
   refl_sort_ent_t *ents =
       (refl_sort_ent_t *)calloc((size_t)count, sizeof(refl_sort_ent_t));
@@ -230,21 +232,22 @@ static LLVMValueRef refl_emit_sorted_index(zan_irgen_t *g,
     ents[i].idx = i;
   }
   qsort(ents, (size_t)count, sizeof(refl_sort_ent_t), refl_sort_ent_cmp);
-  LLVMTypeRef i32 = LLVMInt32TypeInContext(g->ctx);
+  LLVMTypeRef i16 = LLVMInt16TypeInContext(g->ctx);
   LLVMValueRef *vals = (LLVMValueRef *)calloc((size_t)count, sizeof(LLVMValueRef));
   if (!vals) {
     free(ents);
     return LLVMConstNull(i8ptr);
   }
   for (int i = 0; i < count; i++)
-    vals[i] = LLVMConstInt(i32, (unsigned long long)(unsigned)ents[i].idx, 0);
-  LLVMTypeRef arr_ty = LLVMArrayType(i32, (unsigned)count);
+    vals[i] = LLVMConstInt(i16, (unsigned long long)(unsigned)ents[i].idx, 0);
+  LLVMTypeRef arr_ty = LLVMArrayType(i16, (unsigned)count);
   char nm[64];
   snprintf(nm, sizeof(nm), "__zan.refl.%s.%d", tag, g->refl_meta_count);
   LLVMValueRef gv = LLVMAddGlobal(g->mod, arr_ty, nm);
-  LLVMSetInitializer(gv, LLVMConstArray(i32, vals, (unsigned)count));
+  LLVMSetInitializer(gv, LLVMConstArray(i16, vals, (unsigned)count));
   LLVMSetLinkage(gv, LLVMPrivateLinkage);
   LLVMSetGlobalConstant(gv, 1);
+  LLVMSetAlignment(gv, 2);
   LLVMSetUnnamedAddr(gv, LLVMGlobalUnnamedAddr);
   free(vals);
   free(ents);

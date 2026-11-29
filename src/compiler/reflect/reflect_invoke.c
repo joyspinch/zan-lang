@@ -3,8 +3,9 @@ static LLVMValueRef refl_mfind_fn(zan_irgen_t *g) {
     return g->fn_refl_mfind;
   LLVMTypeRef i8 = LLVMInt8TypeInContext(g->ctx);
   LLVMTypeRef i8ptr = LLVMPointerType(i8, 0);
+  LLVMTypeRef i16 = LLVMInt16TypeInContext(g->ctx);
+  LLVMTypeRef i16ptr = LLVMPointerType(i16, 0);
   LLVMTypeRef i32 = LLVMInt32TypeInContext(g->ctx);
-  LLVMTypeRef i32ptr = LLVMPointerType(i32, 0);
   LLVMTypeRef i64 = LLVMInt64TypeInContext(g->ctx);
   LLVMTypeRef fn_ty =
       LLVMFunctionType(i64, (LLVMTypeRef[]){i8ptr, i8ptr, i64}, 3, 0);
@@ -54,8 +55,8 @@ static LLVMValueRef refl_mfind_fn(zan_irgen_t *g) {
 
   LLVMPositionBuilderAtEnd(g->builder, dispatch);
   LLVMValueRef msort = refl_hdr_ptr(g, ti, ZAN_REFL_MSORT_OFF, "refl.msort");
-  LLVMValueRef msort32 =
-      LLVMBuildBitCast(g->builder, msort, i32ptr, "refl.ms32");
+  LLVMValueRef msort16 =
+      LLVMBuildBitCast(g->builder, msort, i16ptr, "refl.ms16");
   LLVMValueRef acc = LLVMBuildICmp(
       g->builder, LLVMIntNE,
       LLVMBuildAnd(g->builder, flags,
@@ -92,9 +93,9 @@ static LLVMValueRef refl_mfind_fn(zan_irgen_t *g) {
       LLVMBuildLShr(g->builder, bdiff, LLVMConstInt(i64, 1, 0), "refl.bhalf");
   LLVMValueRef bmid = LLVMBuildAdd(g->builder, blo, bhalf, "refl.bmid");
   LLVMValueRef bsp =
-      LLVMBuildGEP2(g->builder, i32, msort32, &bmid, 1, "refl.bsp");
+      LLVMBuildGEP2(g->builder, i16, msort16, &bmid, 1, "refl.bsp");
   LLVMValueRef lidx = LLVMBuildZExt(
-      g->builder, LLVMBuildLoad2(g->builder, i32, bsp, "refl.bsi"), i64,
+      g->builder, LLVMBuildLoad2(g->builder, i16, bsp, "refl.bsi"), i64,
       "refl.lidx");
   LLVMValueRef brec = refl_member_row(g, methods, lidx, true);
   LLVMValueRef bmname = refl_method_ptr(g, methods, brec, ZAN_REFL_MO_NAME);

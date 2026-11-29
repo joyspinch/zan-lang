@@ -5,8 +5,8 @@
 
 #define ZAN_REFL_SFIELDS_OFF (-144) /* compact static field/property table */
 #define ZAN_REFL_SCOUNT_OFF (-136)  /* i64 static field/property count */
-#define ZAN_REFL_FSORT_OFF (-128) /* i32* sorted field index permutation */
-#define ZAN_REFL_MSORT_OFF (-120) /* i32* sorted method index permutation */
+#define ZAN_REFL_FSORT_OFF (-128) /* i16* sorted field index permutation */
+#define ZAN_REFL_MSORT_OFF (-120) /* i16* sorted method index permutation */
 #define ZAN_REFL_FULLNAME_OFF                                                  \
   (-112) /* B-ID107：头部 i8ptr，尾部倒数 OFF 不变 */
 #define ZAN_REFL_ATTRS_OFF (-104)
