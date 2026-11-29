@@ -754,16 +754,43 @@ static void handle_select_thread(dap_t *d, json_value *request) {
 
 static dap_t *g_dap;
 
-#define DAP_PARK_MAX 64
-static char *g_parked[DAP_PARK_MAX];
-static int   g_parked_head;
-static int   g_parked_tail;
+static char **g_parked;
+static int    g_parked_head;
+static int    g_parked_tail;
+static int    g_parked_cap;
+
+static bool push_parked(char *body) {
+    if (g_parked_tail == g_parked_cap) {
+        if (g_parked_head > 0) {
+            int rem = g_parked_tail - g_parked_head;
+            if (rem > 0)
+                memmove(g_parked, g_parked + g_parked_head, (size_t)rem * sizeof(*g_parked));
+            g_parked_head = 0;
+            g_parked_tail = rem;
+        } else {
+            int ncap = g_parked_cap ? g_parked_cap * 2 : 64;
+            char **np = (char **)realloc(g_parked, (size_t)ncap * sizeof(*np));
+            if (!np) return false;
+            g_parked = np;
+            g_parked_cap = ncap;
+        }
+    }
+    g_parked[g_parked_tail++] = body;
+    return true;
+}
 
 static char *take_parked(void) {
     if (g_parked_head == g_parked_tail) return NULL;
     char *body = g_parked[g_parked_head++];
     if (g_parked_head == g_parked_tail) g_parked_head = g_parked_tail = 0;
     return body;
+}
+
+static void free_parked(void) {
+    for (int i = g_parked_head; i < g_parked_tail; i++) free(g_parked[i]);
+    free(g_parked);
+    g_parked = NULL;
+    g_parked_head = g_parked_tail = g_parked_cap = 0;
 }
 
 #ifdef _WIN32
@@ -822,8 +849,7 @@ static void dap_wait_hook(void *user) {
         json_free(msg);
         free(body);
         dbg_interrupt(&d->dbg);
-    } else if (g_parked_tail < DAP_PARK_MAX) {
-        g_parked[g_parked_tail++] = body;
+    } else if (push_parked(body)) {
         json_free(msg);
     } else {
         json_free(msg);
@@ -945,6 +971,7 @@ int main(int argc, char **argv) {
     }
 
     dbg_stop(&d.dbg);
+    free_parked();
 #ifdef _WIN32
     if (d.use_sock) { closesocket(d.sock); WSACleanup(); }
 #else

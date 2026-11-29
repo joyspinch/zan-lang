@@ -99,9 +99,11 @@ typedef struct {
   bool diag_stop;
 #ifdef _WIN32
   CRITICAL_SECTION q_lock;
+  CONDITION_VARIABLE q_cond;
   HANDLE worker_thread;
 #else
   pthread_mutex_t q_lock;
+  pthread_cond_t q_cond;
   pthread_t worker_thread;
   bool worker_thread_valid;
 #endif
@@ -274,10 +276,12 @@ static void lsp_locks_init(lsp_server_t *s) {
   InitializeCriticalSection(&s->doc_lock);
   InitializeCriticalSection(&s->write_lock);
   InitializeCriticalSection(&s->q_lock);
+  InitializeConditionVariable(&s->q_cond);
 #else
   pthread_mutex_init(&s->doc_lock, NULL);
   pthread_mutex_init(&s->write_lock, NULL);
   pthread_mutex_init(&s->q_lock, NULL);
+  pthread_cond_init(&s->q_cond, NULL);
 #endif
 }
 
@@ -290,6 +294,7 @@ static void lsp_locks_free(lsp_server_t *s) {
   pthread_mutex_destroy(&s->doc_lock);
   pthread_mutex_destroy(&s->write_lock);
   pthread_mutex_destroy(&s->q_lock);
+  pthread_cond_destroy(&s->q_cond);
 #endif
 }
 
@@ -5120,6 +5125,7 @@ static void handle_code_action(lsp_server_t *s, json_value *id,
     json_arr_add(actions, action);
   }
 
+  intel_using_analysis_free(&analysis);
   if (is != g_project_intel) {
     intel_free(is);
     free(is);
@@ -5659,6 +5665,11 @@ static bool q_push(lsp_server_t *s, json_value *msg) {
       s->q_head = n;
     s->q_tail = n;
     s->q_len++;
+#ifdef _WIN32
+    WakeConditionVariable(&s->q_cond);
+#else
+    pthread_cond_signal(&s->q_cond);
+#endif
   }
   lsp_q_unlock(s);
   if (!ok)
@@ -5667,21 +5678,21 @@ static bool q_push(lsp_server_t *s, json_value *msg) {
 }
 
 static lsp_msg_t *q_pop(lsp_server_t *s) {
-  for (;;) {
-    lsp_msg_t *n = NULL;
-    lsp_q_lock(s);
-    if (s->q_head) {
-      n = s->q_head;
-      s->q_head = n->next;
-      if (!s->q_head)
-        s->q_tail = NULL;
-      s->q_len--;
-    }
-    lsp_q_unlock(s);
-    if (n)
-      return n;
-    lsp_sleep_ms(2);
+  lsp_q_lock(s);
+  while (!s->q_head) {
+#ifdef _WIN32
+    SleepConditionVariableCS(&s->q_cond, &s->q_lock, INFINITE);
+#else
+    pthread_cond_wait(&s->q_cond, &s->q_lock);
+#endif
   }
+  lsp_msg_t *n = s->q_head;
+  s->q_head = n->next;
+  if (!s->q_head)
+    s->q_tail = NULL;
+  s->q_len--;
+  lsp_q_unlock(s);
+  return n;
 }
 
 static bool cancel_matches_locked(lsp_server_t *s);

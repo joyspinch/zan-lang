@@ -289,8 +289,6 @@ void intel_index_project_ex(intellisense_t *is, const char *project_root,
 void intel_index_files(intellisense_t *is, const char **filepaths, int count);
 
 
-#define INTEL_MAX_USINGS 64
-
 typedef struct {
     char namespace_name[128];
     int  line;
@@ -298,15 +296,19 @@ typedef struct {
 } using_entry_t;
 
 typedef struct {
-    using_entry_t usings[INTEL_MAX_USINGS];
-    int           using_count;
-    char          missing_usings[INTEL_MAX_USINGS][128];
-    int           missing_count;
-    int           unused_indices[INTEL_MAX_USINGS];
-    int           unused_count;
+    using_entry_t *usings;
+    int            using_count;
+    int            using_cap;
+    char         (*missing_usings)[128];
+    int            missing_count;
+    int            missing_cap;
+    int           *unused_indices;
+    int            unused_count;
+    int            unused_cap;
 } using_analysis_t;
 
 using_analysis_t intel_analyze_usings(intellisense_t *is, const char *content, size_t len);
+void intel_using_analysis_free(using_analysis_t *analysis);
 
 void intel_format_using(const char *namespace_name, char *out, size_t out_cap);
 

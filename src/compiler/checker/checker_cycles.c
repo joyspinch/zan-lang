@@ -22,8 +22,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CYC_MAX_EDGES_PER_FIELD 8
-
 typedef struct {
     int             to;          /* 目标节点 */
     int             coll;        /* 1 = 经集合/数组 */

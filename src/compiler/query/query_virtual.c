@@ -10,8 +10,6 @@
  *    `this.OnClick`）时，按当前类型及其基类里的同名方法连 deferred 边——和 lambda
  *    一样，委托被调用时才执行：算能力，不算本方法会抛的异常。 */
 
-#define QV_MAX_ANCESTORS 64
-
 static zan_ast_node_t *qv_decl_of_ref(q_prog_t *P, zan_ast_node_t *tref) {
     if (!tref || tref->kind != AST_TYPE_REF) return NULL;
     zan_symbol_t *s = zan_binder_lookup(P->binder, tref->type_ref.name);
@@ -21,24 +19,48 @@ static zan_ast_node_t *qv_decl_of_ref(q_prog_t *P, zan_ast_node_t *tref) {
            ? s->decl : NULL;
 }
 
+static bool qv_vec_push(zan_ast_node_t ***items, int *count, int *cap, zan_ast_node_t *node) {
+    if (*count == *cap) {
+        int ncap = *cap ? *cap * 2 : 16;
+        zan_ast_node_t **ni = (zan_ast_node_t **)realloc(*items, (size_t)ncap * sizeof(*ni));
+        if (!ni) return false;
+        *items = ni;
+        *cap = ncap;
+    }
+    (*items)[(*count)++] = node;
+    return true;
+}
+
 /* owner 的全部祖先类型（基类链 + 实现/继承的接口），广度优先、去重 */
-static int qv_ancestors(q_prog_t *P, zan_ast_node_t *owner, zan_ast_node_t **out, int max) {
-    int n = 0, head = 0;
-    zan_ast_node_t *queue[QV_MAX_ANCESTORS];
-    int qt = 0;
-    queue[qt++] = owner;
-    while (head < qt && n < max) {
+static int qv_ancestors_alloc(q_prog_t *P, zan_ast_node_t *owner, zan_ast_node_t ***out_items) {
+    *out_items = NULL;
+    zan_ast_node_t **out = NULL;
+    int n = 0, out_cap = 0;
+    zan_ast_node_t **queue = NULL;
+    int head = 0, qt = 0, qcap = 0;
+    if (!qv_vec_push(&queue, &qt, &qcap, owner)) return 0;
+    while (head < qt) {
         zan_ast_node_t *t = queue[head++];
-        for (int i = 0; i < t->type_decl.bases.count && n < max; i++) {
+        for (int i = 0; i < t->type_decl.bases.count; i++) {
             zan_ast_node_t *b = qv_decl_of_ref(P, t->type_decl.bases.items[i]);
             if (!b || b == owner) continue;
             bool seen = false;
             for (int k = 0; k < n; k++) if (out[k] == b) { seen = true; break; }
             if (seen) continue;
-            out[n++] = b;
-            if (qt < QV_MAX_ANCESTORS) queue[qt++] = b;
+            if (!qv_vec_push(&out, &n, &out_cap, b)) {
+                free(queue);
+                *out_items = out;
+                return n;
+            }
+            if (!qv_vec_push(&queue, &qt, &qcap, b)) {
+                free(queue);
+                *out_items = out;
+                return n;
+            }
         }
     }
+    free(queue);
+    *out_items = out;
     return n;
 }
 
@@ -61,13 +83,13 @@ static void qv_add_overrider(q_method_t *m, int who) {
 }
 
 static void qv_build_overrides(q_prog_t *P) {
-    zan_ast_node_t *anc[QV_MAX_ANCESTORS];
     for (int i = 0; i < P->count; i++) {
         zan_ast_node_t *d = P->m[i].decl, *owner = P->m[i].owner;
         if (d->kind != AST_METHOD_DECL || owner->kind == AST_INTERFACE_DECL) continue;
         if (d->method_decl.modifiers & MOD_STATIC) continue;
         bool is_override = (d->method_decl.modifiers & MOD_OVERRIDE) != 0;
-        int na = qv_ancestors(P, owner, anc, QV_MAX_ANCESTORS);
+        zan_ast_node_t **anc = NULL;
+        int na = qv_ancestors_alloc(P, owner, &anc);
         for (int a = 0; a < na; a++) {
             bool iface = anc[a]->kind == AST_INTERFACE_DECL;
             if (!iface && !is_override) continue;
@@ -81,18 +103,19 @@ static void qv_build_overrides(q_prog_t *P) {
                 if (bi >= 0) qv_add_overrider(&P->m[bi], i);
             }
         }
+        free(anc);
     }
 }
 
 /* 当前类型（含基类）里叫 name 的方法连 deferred 边（方法组当值用） */
 static void qv_method_group(q_prog_t *P, int mi, zan_istr_t name, int filt) {
     zan_ast_node_t *owner = P->m[mi].owner;
-    zan_ast_node_t *chain[QV_MAX_ANCESTORS + 1];
-    chain[0] = owner;
-    int n = 1 + qv_ancestors(P, owner, chain + 1, QV_MAX_ANCESTORS);
-    for (int t = 0; t < n; t++) {
-        for (int j = 0; j < chain[t]->type_decl.members.count; j++) {
-            zan_ast_node_t *m = chain[t]->type_decl.members.items[j];
+    zan_ast_node_t **anc = NULL;
+    int na = qv_ancestors_alloc(P, owner, &anc);
+    for (int t = 0; t <= na; t++) {
+        zan_ast_node_t *cur = (t == 0) ? owner : anc[t - 1];
+        for (int j = 0; j < cur->type_decl.members.count; j++) {
+            zan_ast_node_t *m = cur->type_decl.members.items[j];
             if (!m || m->kind != AST_METHOD_DECL || m->method_decl.name.len != name.len ||
                 memcmp(m->method_decl.name.str, name.str, name.len) != 0)
                 continue;
@@ -100,4 +123,5 @@ static void qv_method_group(q_prog_t *P, int mi, zan_istr_t name, int filt) {
             if (to >= 0 && to != mi) q_add_site(&P->m[mi], to, filt, true);
         }
     }
+    free(anc);
 }

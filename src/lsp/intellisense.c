@@ -3336,6 +3336,49 @@ int intel_complete_usings(intellisense_t *is, intellisense_t *project,
     return is->completion_count;
 }
 
+void intel_using_analysis_free(using_analysis_t *analysis) {
+    if (!analysis) return;
+    free(analysis->usings);
+    free(analysis->missing_usings);
+    free(analysis->unused_indices);
+    memset(analysis, 0, sizeof(*analysis));
+}
+
+static using_entry_t *using_analysis_push_using(using_analysis_t *r) {
+    if (r->using_count == r->using_cap) {
+        int ncap = r->using_cap ? r->using_cap * 2 : 16;
+        using_entry_t *nu = (using_entry_t *)realloc(r->usings, (size_t)ncap * sizeof(*nu));
+        if (!nu) return NULL;
+        r->usings = nu;
+        r->using_cap = ncap;
+    }
+    return &r->usings[r->using_count++];
+}
+
+static void using_analysis_push_missing(using_analysis_t *r, const char *ns) {
+    if (r->missing_count == r->missing_cap) {
+        int ncap = r->missing_cap ? r->missing_cap * 2 : 16;
+        char (*nm)[128] = (char (*)[128])realloc(r->missing_usings, (size_t)ncap * sizeof(*nm));
+        if (!nm) return;
+        r->missing_usings = nm;
+        r->missing_cap = ncap;
+    }
+    strncpy(r->missing_usings[r->missing_count], ns, 127);
+    r->missing_usings[r->missing_count][127] = '\0';
+    r->missing_count++;
+}
+
+static void using_analysis_push_unused(using_analysis_t *r, int idx) {
+    if (r->unused_count == r->unused_cap) {
+        int ncap = r->unused_cap ? r->unused_cap * 2 : 16;
+        int *ni = (int *)realloc(r->unused_indices, (size_t)ncap * sizeof(*ni));
+        if (!ni) return;
+        r->unused_indices = ni;
+        r->unused_cap = ncap;
+    }
+    r->unused_indices[r->unused_count++] = idx;
+}
+
 using_analysis_t intel_analyze_usings(intellisense_t *is, const char *content, size_t len) {
     using_analysis_t result;
     memset(&result, 0, sizeof(result));
@@ -3367,12 +3410,14 @@ using_analysis_t intel_analyze_usings(intellisense_t *is, const char *content, s
             int ns_len = (int)(p - ns_start);
             while (ns_len > 0 && (ns_start[ns_len-1] == ' ' || ns_start[ns_len-1] == '\t' || ns_start[ns_len-1] == ';'))
                 ns_len--;
-            if (ns_len > 0 && ns_len < 127 && result.using_count < INTEL_MAX_USINGS) {
-                using_entry_t *u = &result.usings[result.using_count++];
-                memcpy(u->namespace_name, ns_start, (size_t)ns_len);
-                u->namespace_name[ns_len] = '\0';
-                u->line = line_num;
-                u->is_used = false;
+            if (ns_len > 0 && ns_len < 127) {
+                using_entry_t *u = using_analysis_push_using(&result);
+                if (u) {
+                    memcpy(u->namespace_name, ns_start, (size_t)ns_len);
+                    u->namespace_name[ns_len] = '\0';
+                    u->line = line_num;
+                    u->is_used = false;
+                }
             }
             if (p < end && *p == ';') p++;
         } else if (p + 9 < end && memcmp(p, "namespace", 9) == 0) {
@@ -3428,8 +3473,8 @@ using_analysis_t intel_analyze_usings(intellisense_t *is, const char *content, s
                     break;
                 }
             }
-            if (!already_missing && result.missing_count < INTEL_MAX_USINGS) {
-                strncpy(result.missing_usings[result.missing_count++], ns, 127);
+            if (!already_missing) {
+                using_analysis_push_missing(&result, ns);
             }
         }
     }
@@ -3444,8 +3489,8 @@ using_analysis_t intel_analyze_usings(intellisense_t *is, const char *content, s
                     break;
                 }
             }
-            if (!used_by_symbol && result.unused_count < INTEL_MAX_USINGS) {
-                result.unused_indices[result.unused_count++] = i;
+            if (!used_by_symbol) {
+                using_analysis_push_unused(&result, i);
             }
         }
     }
@@ -3473,7 +3518,15 @@ char *intel_organize_usings(intellisense_t *is, const char *content, size_t len,
 
     using_analysis_t analysis = intel_analyze_usings(is, content, len);
 
-    using_entry_t new_usings[INTEL_MAX_USINGS * 2];
+    int max_new = analysis.using_count + analysis.missing_count;
+    using_entry_t *new_usings = max_new > 0
+        ? (using_entry_t *)malloc((size_t)max_new * sizeof(*new_usings))
+        : NULL;
+    if (max_new > 0 && !new_usings) {
+        intel_using_analysis_free(&analysis);
+        *out_len = 0;
+        return NULL;
+    }
     int new_count = 0;
 
     for (int i = 0; i < analysis.using_count; i++) {
@@ -3494,7 +3547,9 @@ char *intel_organize_usings(intellisense_t *is, const char *content, size_t len,
         u->is_used = true;
     }
 
-    qsort(new_usings, (size_t)new_count, sizeof(using_entry_t), using_sort_cmp);
+    if (new_count > 1) {
+        qsort(new_usings, (size_t)new_count, sizeof(using_entry_t), using_sort_cmp);
+    }
 
 
     int first_using_line = -1, last_using_line = -1;
@@ -3533,7 +3588,12 @@ char *intel_organize_usings(intellisense_t *is, const char *content, size_t len,
 
     size_t buf_cap = len + (size_t)new_count * 140 + 64;
     char *buf = (char *)malloc(buf_cap);
-    if (!buf) { *out_len = 0; return NULL; }
+    if (!buf) {
+        free(new_usings);
+        intel_using_analysis_free(&analysis);
+        *out_len = 0;
+        return NULL;
+    }
     size_t buf_len = 0;
 
     memcpy(buf, content, using_start_off);
@@ -3557,6 +3617,8 @@ char *intel_organize_usings(intellisense_t *is, const char *content, size_t len,
     }
     buf[buf_len] = '\0';
 
+    free(new_usings);
+    intel_using_analysis_free(&analysis);
     *out_len = buf_len;
     return buf;
 }

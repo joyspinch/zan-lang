@@ -192,16 +192,59 @@ bool zan_receiver_needs_no_pin(zan_irgen_t *g, zan_ast_node_t *object,
  *     于原始数值/布尔/字符/枚举；成员只读写 this 的字段（属性 getter 是用户代码）。
  * 任一判不出即保守钉住。另一线程无同步地并发写同一槽本就是数据竞争（读槽与
  * retain 之间同样不原子），不在钉住的保障范围内。 */
-#define LEAF_MAX_LOCALS 32
+#define LEAF_INLINE_LOCALS 32
 typedef struct {
     zan_irgen_t *g;
     zan_symbol_t *cls;
     zan_ast_node_t *decl;
-    zan_istr_t lname[LEAF_MAX_LOCALS];
-    zan_type_t *ltype[LEAF_MAX_LOCALS];
+    zan_istr_t inline_lname[LEAF_INLINE_LOCALS];
+    zan_type_t *inline_ltype[LEAF_INLINE_LOCALS];
+    zan_istr_t *lname;
+    zan_type_t **ltype;
     int nl;
+    int lcap;
     bool ok;
 } leaf_scan_t;
+
+static void leaf_scan_init(leaf_scan_t *L, zan_irgen_t *g, zan_symbol_t *cls, zan_ast_node_t *decl) {
+    memset(L, 0, sizeof *L);
+    L->g = g;
+    L->cls = cls;
+    L->decl = decl;
+    L->lname = L->inline_lname;
+    L->ltype = L->inline_ltype;
+    L->lcap = LEAF_INLINE_LOCALS;
+    L->ok = true;
+}
+
+static void leaf_scan_free(leaf_scan_t *L) {
+    if (L->lname && L->lname != L->inline_lname) free(L->lname);
+    if (L->ltype && L->ltype != L->inline_ltype) free(L->ltype);
+}
+
+static bool leaf_scan_push_local(leaf_scan_t *L, zan_istr_t name, zan_type_t *t) {
+    if (L->nl == L->lcap) {
+        int ncap = L->lcap ? L->lcap * 2 : LEAF_INLINE_LOCALS;
+        zan_istr_t *nn = (zan_istr_t *)malloc((size_t)ncap * sizeof(*nn));
+        zan_type_t **nt = (zan_type_t **)malloc((size_t)ncap * sizeof(*nt));
+        if (!nn || !nt) {
+            free(nn);
+            free(nt);
+            return false;
+        }
+        memcpy(nn, L->lname, (size_t)L->nl * sizeof(*nn));
+        memcpy(nt, L->ltype, (size_t)L->nl * sizeof(*nt));
+        if (L->lname != L->inline_lname) free(L->lname);
+        if (L->ltype != L->inline_ltype) free(L->ltype);
+        L->lname = nn;
+        L->ltype = nt;
+        L->lcap = ncap;
+    }
+    L->lname[L->nl] = name;
+    L->ltype[L->nl] = t;
+    L->nl++;
+    return true;
+}
 
 static bool leaf_prim(const zan_type_t *t) {
     if (!t) return false;
@@ -390,10 +433,7 @@ static void leaf_stmt(leaf_scan_t *L, zan_ast_node_t *n) {
             if (!t) t = it;
             if (!leaf_prim(it)) L->ok = false;
         }
-        if (!leaf_prim(t) || L->nl >= LEAF_MAX_LOCALS) { L->ok = false; return; }
-        L->lname[L->nl] = n->var_decl.name;
-        L->ltype[L->nl] = t;
-        L->nl++;
+        if (!leaf_prim(t) || !leaf_scan_push_local(L, n->var_decl.name, t)) { L->ok = false; return; }
         return;
     }
     case AST_IF_STMT:
@@ -426,8 +466,9 @@ static void leaf_stmt(leaf_scan_t *L, zan_ast_node_t *n) {
 }
 
 typedef struct { zan_symbol_t *m; bool ok; } leaf_cache_t;
-static leaf_cache_t g_leaf_cache[128];
+static leaf_cache_t *g_leaf_cache;
 static int g_leaf_cache_n;
+static int g_leaf_cache_cap;
 
 static bool method_is_leaf(zan_irgen_t *g, zan_symbol_t *m) {
     if (!m || m->kind != SYM_METHOD || !m->decl ||
@@ -441,17 +482,22 @@ static bool method_is_leaf(zan_irgen_t *g, zan_symbol_t *m) {
               !d->method_decl.ext;
     if (ok) {
         leaf_scan_t L;
-        memset(&L, 0, sizeof L);
-        L.g = g;
-        L.cls = m->parent;
-        L.decl = d;
-        L.ok = true;
+        leaf_scan_init(&L, g, m->parent, d);
         zan_ast_node_t *body = d->method_decl.body;
         if (body->kind == AST_BLOCK) leaf_stmt(&L, body);
         else leaf_expr(&L, body);      /* expression-bodied member */
         ok = L.ok;
+        leaf_scan_free(&L);
     }
-    if (g_leaf_cache_n < 128) {
+    if (g_leaf_cache_n == g_leaf_cache_cap) {
+        int ncap = g_leaf_cache_cap ? g_leaf_cache_cap * 2 : 128;
+        leaf_cache_t *nc = (leaf_cache_t *)realloc(g_leaf_cache, (size_t)ncap * sizeof(*nc));
+        if (nc) {
+            g_leaf_cache = nc;
+            g_leaf_cache_cap = ncap;
+        }
+    }
+    if (g_leaf_cache_n < g_leaf_cache_cap) {
         g_leaf_cache[g_leaf_cache_n].m = m;
         g_leaf_cache[g_leaf_cache_n].ok = ok;
         g_leaf_cache_n++;
