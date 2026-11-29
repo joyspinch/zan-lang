@@ -1030,6 +1030,56 @@ LLVMBasicBlockRef active_lpad(zan_irgen_t *g, zan_lpad_entry_t *entry) {
   return v->landing.lpad_bb;
 }
 
+static void emit_lpad_cleanup_one(zan_irgen_t *g, local_var_t *cl,
+                                  LLVMTypeRef i8ptr, bool cold_mem);
+
+typedef struct {
+  local_var_t item;
+  int parent;
+  int first_child;
+  int next_sibling;
+  int child_count;
+  int variant_refs;
+  bool is_join;
+  LLVMBasicBlockRef body_bb;
+  LLVMValueRef lp_phi;
+} lpad_trie_node_t;
+
+typedef struct {
+  lpad_trie_node_t *nodes;
+  int count;
+  int cap;
+  int root_first;
+} lpad_trie_t;
+
+static int lpad_trie_find_or_add(lpad_trie_t *t, int parent,
+                                 const local_var_t *item) {
+  int first = parent < 0 ? t->root_first : t->nodes[parent].first_child;
+  for (int c = first; c >= 0; c = t->nodes[c].next_sibling) {
+    if (same_cleanup(&t->nodes[c].item, item))
+      return c;
+  }
+  if (t->count >= t->cap) {
+    int ncap = t->cap ? t->cap * 2 : 32;
+    t->nodes = realloc(t->nodes, (size_t)ncap * sizeof(*t->nodes));
+    t->cap = ncap;
+  }
+  int idx = t->count++;
+  lpad_trie_node_t *n = &t->nodes[idx];
+  memset(n, 0, sizeof(*n));
+  n->item = *item;
+  n->parent = parent;
+  n->first_child = -1;
+  n->next_sibling = first;
+  if (parent < 0) {
+    t->root_first = idx;
+  } else {
+    t->nodes[parent].first_child = idx;
+    t->nodes[parent].child_count++;
+  }
+  return idx;
+}
+
 void finish_fn_lpad(zan_irgen_t *g, zan_lpad_entry_t *entry) {
   struct zan_fn_cleanup_state *state = entry->fn_cleanup;
   zan_builder_point_t pt = zan_builder_save(g);
@@ -1078,30 +1128,108 @@ void finish_fn_lpad(zan_irgen_t *g, zan_lpad_entry_t *entry) {
         LLVMBuildLoad2(g->builder, i32t, top_p, "fn.tmp.top0");
     zan_store_fit(g, top0, state->tmp_mark);
   }
+  int n_vars = 0;
+  int max_cleanups = 0;
   for (fn_cleanup_variant_t *v = state->variants; v; v = v->next) {
-    LLVMPositionBuilderAtEnd(g->builder, v->landing.lpad_bb);
-    LLVMValueRef lp = NULL;
-    if (g->target_is_wasm) {
-      LLVMBasicBlockRef cleanup =
-          LLVMAppendBasicBlockInContext(g->ctx, entry->fn, "fn.cleanup");
-      emit_eh_landing_to(g, cleanup, NULL, NULL, false);
-      LLVMPositionBuilderAtEnd(g->builder, cleanup);
-    } else {
-      ensure_function_personality(g, entry->fn);
-      lp = LLVMBuildLandingPad(g->builder, lp_type, get_eh_personality_fn(g), 0,
-                               "fn.lp");
-      LLVMSetCleanup(lp, 1);
+    n_vars++;
+    if (v->landing.cleanup_count > max_cleanups)
+      max_cleanups = v->landing.cleanup_count;
+  }
+  if (n_vars > 0) {
+    /* Chain cleanup variants through a compressed prefix trie so a function
+     * with N live ARC locals emits O(N) cleanup steps instead of O(N^2),
+     * while preserving exact LIFO release order (tmp_unwind first, then
+     * locals from innermost to outermost). */
+    bool cold_mem = max_cleanups > 8;
+    fn_cleanup_variant_t **vars = malloc((size_t)n_vars * sizeof(*vars));
+    int *var_nodes = malloc((size_t)n_vars * sizeof(*var_nodes));
+    lpad_trie_t trie = {NULL, 0, 0, -1};
+    int k = 0;
+    for (fn_cleanup_variant_t *v = state->variants; v; v = v->next, k++) {
+      vars[k] = v;
+      int cur = -1;
+      for (int j = 0; j < v->landing.cleanup_count; j++) {
+        cur = lpad_trie_find_or_add(&trie, cur, &v->landing.cleanups[j]);
+      }
+      var_nodes[k] = cur;
+      if (cur >= 0)
+        trie.nodes[cur].variant_refs++;
     }
-    if (keep_mark && state->tmp_mark) {
-      LLVMValueRef mark =
-          LLVMBuildLoad2(g->builder, i32t, state->tmp_mark, "fn.tmp.mark.val");
-      emit_eh_tmp_unwind_to(g, mark);
+    for (int u = 0; u < trie.count; u++) {
+      lpad_trie_node_t *n = &trie.nodes[u];
+      if (n->child_count >= 2 || (n->variant_refs > 0 && n->child_count >= 1)) {
+        n->is_join = true;
+        n->body_bb =
+            LLVMAppendBasicBlockInContext(g->ctx, entry->fn, "fn.lpad.chain");
+        if (!g->target_is_wasm) {
+          LLVMPositionBuilderAtEnd(g->builder, n->body_bb);
+          n->lp_phi = LLVMBuildPhi(g->builder, lp_type, "fn.lp.phi");
+        }
+      }
     }
-    emit_lpad_cleanups(g, &v->landing);
-    if (g->target_is_wasm)
-      emit_raise_exception(g);
-    else
-      LLVMBuildResume(g->builder, lp);
+    for (int u = 0; u < trie.count; u++) {
+      lpad_trie_node_t *n = &trie.nodes[u];
+      if (!n->is_join)
+        continue;
+      LLVMPositionBuilderAtEnd(g->builder, n->body_bb);
+      int cur = u;
+      do {
+        emit_lpad_cleanup_one(g, &trie.nodes[cur].item, i8ptr, cold_mem);
+        cur = trie.nodes[cur].parent;
+      } while (cur >= 0 && !trie.nodes[cur].is_join);
+      if (cur >= 0) {
+        LLVMBasicBlockRef pred = LLVMGetInsertBlock(g->builder);
+        LLVMBuildBr(g->builder, trie.nodes[cur].body_bb);
+        if (!g->target_is_wasm) {
+          LLVMValueRef val = n->lp_phi;
+          LLVMAddIncoming(trie.nodes[cur].lp_phi, &val, &pred, 1);
+        }
+      } else if (g->target_is_wasm) {
+        emit_raise_exception(g);
+      } else {
+        LLVMBuildResume(g->builder, n->lp_phi);
+      }
+    }
+    for (int i = 0; i < n_vars; i++) {
+      fn_cleanup_variant_t *v = vars[i];
+      LLVMPositionBuilderAtEnd(g->builder, v->landing.lpad_bb);
+      LLVMValueRef lp = NULL;
+      if (g->target_is_wasm) {
+        LLVMBasicBlockRef cleanup =
+            LLVMAppendBasicBlockInContext(g->ctx, entry->fn, "fn.cleanup");
+        emit_eh_landing_to(g, cleanup, NULL, NULL, false);
+        LLVMPositionBuilderAtEnd(g->builder, cleanup);
+      } else {
+        ensure_function_personality(g, entry->fn);
+        lp = LLVMBuildLandingPad(g->builder, lp_type, get_eh_personality_fn(g),
+                                 0, "fn.lp");
+        LLVMSetCleanup(lp, 1);
+      }
+      if (keep_mark && state->tmp_mark) {
+        LLVMValueRef mark =
+            LLVMBuildLoad2(g->builder, i32t, state->tmp_mark, "fn.tmp.mark.val");
+        emit_eh_tmp_unwind_to(g, mark);
+      }
+      int cur = var_nodes[i];
+      while (cur >= 0 && !trie.nodes[cur].is_join) {
+        emit_lpad_cleanup_one(g, &trie.nodes[cur].item, i8ptr, cold_mem);
+        cur = trie.nodes[cur].parent;
+      }
+      if (cur >= 0) {
+        LLVMBasicBlockRef pred = LLVMGetInsertBlock(g->builder);
+        LLVMBuildBr(g->builder, trie.nodes[cur].body_bb);
+        if (!g->target_is_wasm) {
+          LLVMAddIncoming(trie.nodes[cur].lp_phi, &lp, &pred, 1);
+        }
+      } else if (g->target_is_wasm) {
+        emit_raise_exception(g);
+      } else {
+        LLVMBuildResume(g->builder, lp);
+      }
+    }
+    free(trie.nodes);
+    free(vars);
+    free(var_nodes);
   }
   LLVMDeleteBasicBlock(entry->lpad_bb);
   zan_builder_restore(g, pt);
@@ -1115,6 +1243,32 @@ void finish_fn_lpad(zan_irgen_t *g, zan_lpad_entry_t *entry) {
 static void emit_release_obj_local_ex(zan_irgen_t *g, local_var_t *v,
                                       bool is_volatile);
 
+static void emit_lpad_cleanup_one(zan_irgen_t *g, local_var_t *cl,
+                                  LLVMTypeRef i8ptr, bool cold_mem) {
+  if (cl->obj_rc_flag) {
+    emit_release_obj_local_ex(g, cl, cold_mem);
+  } else if (cl->box_cell) {
+    release_boxed_local_ex(g, cl, cold_mem);
+  } else if (cl->drop_flag) {
+    emit_raii_drop_local_ex(g, cl, cold_mem);
+  } else if (cl->struct_rc) {
+    emit_struct_local_release_ex(g, cl->type, cl->alloca, cold_mem);
+  } else if (local_owns_arc(cl)) {
+    LLVMValueRef cur =
+        LLVMBuildLoad2(g->builder, i8ptr, cl->alloca, "arc.rel");
+    if (cold_mem)
+      LLVMSetVolatile(cur, 1);
+    emit_rc_release_for_type(g, cl->type, cur);
+    LLVMTypeRef alloc_ty = LLVMIsAAllocaInst(cl->alloca)
+                               ? LLVMGetAllocatedType(cl->alloca)
+                               : i8ptr;
+    LLVMValueRef clr =
+        LLVMBuildStore(g->builder, LLVMConstNull(alloc_ty), cl->alloca);
+    if (cold_mem)
+      LLVMSetVolatile(clr, 1);
+  }
+}
+
 void emit_lpad_cleanups(zan_irgen_t *g, zan_lpad_entry_t *entry) {
   if (!g || !entry || !entry->cleanups)
     return;
@@ -1125,29 +1279,7 @@ void emit_lpad_cleanups(zan_irgen_t *g, zan_lpad_entry_t *entry) {
   bool cold_mem = entry->cleanup_count > 8;
   LLVMTypeRef i8ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
   for (int i = entry->cleanup_count - 1; i >= 0; i--) {
-    local_var_t *cl = &entry->cleanups[i];
-    if (cl->obj_rc_flag) {
-      emit_release_obj_local_ex(g, cl, cold_mem);
-    } else if (cl->box_cell) {
-      release_boxed_local_ex(g, cl, cold_mem);
-    } else if (cl->drop_flag) {
-      emit_raii_drop_local_ex(g, cl, cold_mem);
-    } else if (cl->struct_rc) {
-      emit_struct_local_release_ex(g, cl->type, cl->alloca, cold_mem);
-    } else if (local_owns_arc(cl)) {
-      LLVMValueRef cur =
-          LLVMBuildLoad2(g->builder, i8ptr, cl->alloca, "arc.rel");
-      if (cold_mem)
-        LLVMSetVolatile(cur, 1);
-      emit_rc_release_for_type(g, cl->type, cur);
-      LLVMTypeRef alloc_ty = LLVMIsAAllocaInst(cl->alloca)
-                                 ? LLVMGetAllocatedType(cl->alloca)
-                                 : i8ptr;
-      LLVMValueRef clr =
-          LLVMBuildStore(g->builder, LLVMConstNull(alloc_ty), cl->alloca);
-      if (cold_mem)
-        LLVMSetVolatile(clr, 1);
-    }
+    emit_lpad_cleanup_one(g, &entry->cleanups[i], i8ptr, cold_mem);
   }
 }
 
