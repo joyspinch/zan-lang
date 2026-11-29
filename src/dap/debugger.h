@@ -7,11 +7,6 @@
 extern "C" {
 #endif
 
-#define DBG_MAX_BREAKPOINTS  128
-#define DBG_MAX_WATCHES      32
-#define DBG_MAX_LOCALS       256
-#define DBG_MAX_CALLSTACK    64
-#define DBG_MAX_THREADS      64
 #define DBG_MAX_OUTPUT       8192
 
 typedef enum {
@@ -68,9 +63,9 @@ typedef struct {
     int       expand_ref;
 } dbg_var_t;
 
-#define DBG_VARREF_DYN      4000
-#define DBG_MAX_VAR_REFS    128
-#define DBG_VAR_NAME_CAP    64
+#define DBG_VARREF_LOCAL_BASE 3000
+#define DBG_VARREF_DYN        1000000
+#define DBG_VAR_NAME_CAP      64
 
 typedef struct {
     int       id;
@@ -95,28 +90,34 @@ typedef struct {
     dbg_state_t     state;
 
     /* breakpoints */
-    dbg_breakpoint_t breakpoints[DBG_MAX_BREAKPOINTS];
-    int              bp_count;
-    int              bp_next_id;
+    dbg_breakpoint_t *breakpoints;
+    int               bp_count;
+    int               bp_cap;
+    int               bp_next_id;
 
-    dbg_watch_t     watches[DBG_MAX_WATCHES];
-    int             watch_count;
+    dbg_watch_t      *watches;
+    int               watch_count;
+    int               watch_cap;
 
-    dbg_local_t     locals[DBG_MAX_LOCALS];
-    int             local_count;
+    dbg_local_t      *locals;
+    bool             *var_created;
+    int               local_count;
+    int               local_cap;
 
-    bool            var_created[DBG_MAX_LOCALS];
-    long            var_gen;
-    char            var_refs[DBG_MAX_VAR_REFS][DBG_VAR_NAME_CAP];
-    int             var_ref_count;
+    long              var_gen;
+    char            (*var_refs)[DBG_VAR_NAME_CAP];
+    int               var_ref_count;
+    int               var_ref_cap;
 
-    dbg_thread_t    threads[DBG_MAX_THREADS];
-    int             thread_count;
-    int             current_thread;
+    dbg_thread_t     *threads;
+    int               thread_count;
+    int               thread_cap;
+    int               current_thread;
 
-    dbg_frame_t     callstack[DBG_MAX_CALLSTACK];
-    int             callstack_depth;
-    int             active_frame;
+    dbg_frame_t      *callstack;
+    int               callstack_depth;
+    int               callstack_cap;
+    int               active_frame;
 
     char            output[DBG_MAX_OUTPUT];
     int             output_len;
@@ -170,6 +171,7 @@ typedef struct {
 void dbg_set_gdb_path(debugger_t *dbg, const char *path);
 
 void dbg_init(debugger_t *dbg);
+void dbg_destroy(debugger_t *dbg);
 
 bool dbg_start(debugger_t *dbg, const char *program, const char *args);
 

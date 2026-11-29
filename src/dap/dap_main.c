@@ -470,22 +470,11 @@ static void handle_variables(dap_t *d, json_value *request) {
             json_obj_set(var, "value", json_new_str(v->value));
             json_obj_set(var, "type", json_new_str(v->type));
             json_obj_set(var, "variablesReference",
-                        json_new_num(v->has_children ? (i + 3000) : 0));
+                        json_new_num(v->has_children ? (i + DBG_VARREF_LOCAL_BASE) : 0));
             json_arr_add(vars, var);
         }
-    } else if (ref >= 3000 && ref < 3000 + DBG_MAX_LOCALS) {
-        dbg_var_t kids[64];
-        int n = dbg_expand_variables(&d->dbg, ref, kids, 64);
-        for (int i = 0; i < n; i++) {
-            json_value *var = json_new_obj();
-            json_obj_set(var, "name", json_new_str(kids[i].name));
-            json_obj_set(var, "value", json_new_str(kids[i].value));
-            json_obj_set(var, "type", json_new_str(kids[i].type));
-            json_obj_set(var, "variablesReference",
-                        json_new_num(kids[i].expand_ref));
-            json_arr_add(vars, var);
-        }
-    } else if (ref >= DBG_VARREF_DYN) {
+    } else if ((ref >= DBG_VARREF_LOCAL_BASE && ref < DBG_VARREF_LOCAL_BASE + d->dbg.local_count) ||
+               ref >= DBG_VARREF_DYN) {
         dbg_var_t kids[64];
         int n = dbg_expand_variables(&d->dbg, ref, kids, 64);
         for (int i = 0; i < n; i++) {
@@ -603,7 +592,7 @@ static void handle_heap_snapshot(dap_t *d, json_value *request) {
 
         if (loc->has_children) {
             dbg_var_t kids[64];
-            int n = dbg_expand_variables(&d->dbg, i + 3000, kids, 64);
+            int n = dbg_expand_variables(&d->dbg, i + DBG_VARREF_LOCAL_BASE, kids, 64);
             for (int k = 0; k < n; k++) {
                 int child_id = next_node_id++;
                 json_value *cnode = json_new_obj();
@@ -970,7 +959,7 @@ int main(int argc, char **argv) {
         if (is_disconnect) break;
     }
 
-    dbg_stop(&d.dbg);
+    dbg_destroy(&d.dbg);
     free_parked();
 #ifdef _WIN32
     if (d.use_sock) { closesocket(d.sock); WSACleanup(); }

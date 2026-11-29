@@ -557,15 +557,104 @@ void dbg_init(debugger_t *dbg) {
 }
 
 
-int dbg_add_breakpoint(debugger_t *dbg, const char *file, int line) {
-    if (dbg->bp_count >= DBG_MAX_BREAKPOINTS) return -1;
+static bool dbg_ensure_bps(debugger_t *dbg, int need) {
+    if (need <= dbg->bp_cap) return true;
+    int ncap = dbg->bp_cap ? dbg->bp_cap * 2 : 32;
+    while (ncap < need) ncap *= 2;
+    dbg_breakpoint_t *nb = (dbg_breakpoint_t *)realloc(dbg->breakpoints, (size_t)ncap * sizeof(*nb));
+    if (!nb) return false;
+    dbg->breakpoints = nb;
+    dbg->bp_cap = ncap;
+    return true;
+}
 
+static bool dbg_ensure_watches(debugger_t *dbg, int need) {
+    if (need <= dbg->watch_cap) return true;
+    int ncap = dbg->watch_cap ? dbg->watch_cap * 2 : 16;
+    while (ncap < need) ncap *= 2;
+    dbg_watch_t *nw = (dbg_watch_t *)realloc(dbg->watches, (size_t)ncap * sizeof(*nw));
+    if (!nw) return false;
+    dbg->watches = nw;
+    dbg->watch_cap = ncap;
+    return true;
+}
+
+static bool dbg_ensure_locals(debugger_t *dbg, int need) {
+    if (need <= dbg->local_cap) return true;
+    int ncap = dbg->local_cap ? dbg->local_cap * 2 : 64;
+    while (ncap < need) ncap *= 2;
+    dbg_local_t *nl = (dbg_local_t *)realloc(dbg->locals, (size_t)ncap * sizeof(*nl));
+    if (!nl) return false;
+    dbg->locals = nl;
+    bool *nc = (bool *)realloc(dbg->var_created, (size_t)ncap * sizeof(*nc));
+    if (!nc) return false;
+    memset(nc + dbg->local_cap, 0, (size_t)(ncap - dbg->local_cap) * sizeof(*nc));
+    dbg->var_created = nc;
+    dbg->local_cap = ncap;
+    return true;
+}
+
+static bool dbg_ensure_var_refs(debugger_t *dbg, int need) {
+    if (need <= dbg->var_ref_cap) return true;
+    int ncap = dbg->var_ref_cap ? dbg->var_ref_cap * 2 : 64;
+    while (ncap < need) ncap *= 2;
+    char (*nr)[DBG_VAR_NAME_CAP] = (char (*)[DBG_VAR_NAME_CAP])realloc(
+        dbg->var_refs, (size_t)ncap * sizeof(*nr));
+    if (!nr) return false;
+    dbg->var_refs = nr;
+    dbg->var_ref_cap = ncap;
+    return true;
+}
+
+static bool dbg_ensure_threads(debugger_t *dbg, int need) {
+    if (need <= dbg->thread_cap) return true;
+    int ncap = dbg->thread_cap ? dbg->thread_cap * 2 : 16;
+    while (ncap < need) ncap *= 2;
+    dbg_thread_t *nt = (dbg_thread_t *)realloc(dbg->threads, (size_t)ncap * sizeof(*nt));
+    if (!nt) return false;
+    dbg->threads = nt;
+    dbg->thread_cap = ncap;
+    return true;
+}
+
+static bool dbg_ensure_callstack(debugger_t *dbg, int need) {
+    if (need <= dbg->callstack_cap) return true;
+    int ncap = dbg->callstack_cap ? dbg->callstack_cap * 2 : 32;
+    while (ncap < need) ncap *= 2;
+    dbg_frame_t *nf = (dbg_frame_t *)realloc(dbg->callstack, (size_t)ncap * sizeof(*nf));
+    if (!nf) return false;
+    dbg->callstack = nf;
+    dbg->callstack_cap = ncap;
+    return true;
+}
+
+void dbg_destroy(debugger_t *dbg) {
+    if (!dbg) return;
+    dbg_stop(dbg);
+    free(dbg->breakpoints);
+    free(dbg->watches);
+    free(dbg->locals);
+    free(dbg->var_created);
+    free(dbg->var_refs);
+    free(dbg->threads);
+    free(dbg->callstack);
+    dbg->breakpoints = NULL; dbg->bp_count = dbg->bp_cap = 0;
+    dbg->watches = NULL; dbg->watch_count = dbg->watch_cap = 0;
+    dbg->locals = NULL; dbg->var_created = NULL; dbg->local_count = dbg->local_cap = 0;
+    dbg->var_refs = NULL; dbg->var_ref_count = dbg->var_ref_cap = 0;
+    dbg->threads = NULL; dbg->thread_count = dbg->thread_cap = 0;
+    dbg->callstack = NULL; dbg->callstack_depth = dbg->callstack_cap = 0;
+}
+
+int dbg_add_breakpoint(debugger_t *dbg, const char *file, int line) {
     for (int i = 0; i < dbg->bp_count; i++) {
         if (dbg->breakpoints[i].line == line &&
             strcmp(dbg->breakpoints[i].file, file) == 0) {
             return dbg->breakpoints[i].id;
         }
     }
+
+    if (!dbg_ensure_bps(dbg, dbg->bp_count + 1)) return -1;
 
     dbg_breakpoint_t *bp = &dbg->breakpoints[dbg->bp_count++];
     memset(bp, 0, sizeof(dbg_breakpoint_t));
@@ -725,7 +814,7 @@ dbg_breakpoint_t *dbg_get_breakpoint_at(debugger_t *dbg, const char *file, int l
 
 
 int dbg_add_watch(debugger_t *dbg, const char *expression) {
-    if (dbg->watch_count >= DBG_MAX_WATCHES) return -1;
+    if (!dbg_ensure_watches(dbg, dbg->watch_count + 1)) return -1;
 
     dbg_watch_t *w = &dbg->watches[dbg->watch_count];
     memset(w, 0, sizeof(dbg_watch_t));
@@ -1045,6 +1134,7 @@ void dbg_refresh_threads(debugger_t *dbg) {
         memcpy(block, p, (size_t)bl);
         block[bl] = '\0';
 
+        if (!dbg_ensure_threads(dbg, dbg->thread_count + 1)) break;
         dbg_thread_t *t = &dbg->threads[dbg->thread_count];
         memset(t, 0, sizeof(*t));
         char id[16] = "", name[128] = "", target[128] = "", st[32] = "";
@@ -1058,7 +1148,6 @@ void dbg_refresh_threads(debugger_t *dbg) {
         else snprintf(t->name, sizeof(t->name), "Thread %d", t->id);
         t->running = strcmp(st, "running") == 0;
         if (t->id > 0) dbg->thread_count++;
-        if (dbg->thread_count >= DBG_MAX_THREADS) break;
         p = end;
     }
 }
@@ -1134,6 +1223,7 @@ void dbg_refresh_callstack(debugger_t *dbg) {
         memcpy(block, p, (size_t)bl);
         block[bl] = '\0';
 
+        if (!dbg_ensure_callstack(dbg, dbg->callstack_depth + 1)) break;
         dbg_frame_t *f = &dbg->callstack[dbg->callstack_depth];
         memset(f, 0, sizeof(*f));
         char lvl[16] = "", func[128] = "", file[512] = "", ln[16] = "";
@@ -1148,7 +1238,6 @@ void dbg_refresh_callstack(debugger_t *dbg) {
         f->line = atoi(ln);
         f->col = 1;
         dbg->callstack_depth++;
-        if (dbg->callstack_depth >= DBG_MAX_CALLSTACK) break;
         p = end;
     }
 }
@@ -1156,7 +1245,8 @@ void dbg_refresh_callstack(debugger_t *dbg) {
 void dbg_refresh_locals(debugger_t *dbg) {
     dbg->local_count = 0;
     dbg->var_gen++;
-    memset(dbg->var_created, 0, sizeof(dbg->var_created));
+    if (dbg->var_created && dbg->local_cap > 0)
+        memset(dbg->var_created, 0, (size_t)dbg->local_cap * sizeof(bool));
     dbg->var_ref_count = 0;
     if (!mi_active(dbg) || dbg->state != DBG_PAUSED) return;
 
@@ -1179,6 +1269,7 @@ void dbg_refresh_locals(debugger_t *dbg) {
         memcpy(block, p, (size_t)bl);
         block[bl] = '\0';
 
+        if (!dbg_ensure_locals(dbg, dbg->local_count + 1)) break;
         dbg_local_t *v = &dbg->locals[dbg->local_count];
         memset(v, 0, sizeof(*v));
         char nm[128] = "", ty[64] = "", val[256] = "";
@@ -1192,7 +1283,6 @@ void dbg_refresh_locals(debugger_t *dbg) {
         v->scope = 0;
         v->has_children = dbg_type_expandable(ty);
         dbg->local_count++;
-        if (dbg->local_count >= DBG_MAX_LOCALS) break;
         p = end;
     }
 }
@@ -1324,8 +1414,8 @@ int dbg_expand_variables(debugger_t *dbg, int ref, dbg_var_t *out, int cap) {
     if (!mi_active(dbg) || dbg->state != DBG_PAUSED || cap <= 0) return 0;
     char node[DBG_VAR_NAME_CAP] = "";
 
-    if (ref >= 3000 && ref < 3000 + DBG_MAX_LOCALS) {
-        if (!dbg_local_varobj(dbg, ref - 3000, node, (int)sizeof(node)))
+    if (ref >= DBG_VARREF_LOCAL_BASE && ref < DBG_VARREF_LOCAL_BASE + dbg->local_count) {
+        if (!dbg_local_varobj(dbg, ref - DBG_VARREF_LOCAL_BASE, node, (int)sizeof(node)))
             return 0;
     } else if (ref >= DBG_VARREF_DYN &&
                ref < DBG_VARREF_DYN + dbg->var_ref_count) {
@@ -1342,7 +1432,7 @@ int dbg_expand_variables(debugger_t *dbg, int ref, dbg_var_t *out, int cap) {
     for (int i = 0; i < n; i++) {
         out[i].expand_ref = 0;
         if (!dbg_type_expandable(out[i].type)) continue;
-        if (dbg->var_ref_count >= DBG_MAX_VAR_REFS) continue;
+        if (!dbg_ensure_var_refs(dbg, dbg->var_ref_count + 1)) continue;
         char cni[160];
         snprintf(cni, sizeof(cni), "%s.%s", node, out[i].name);
         int idx = dbg->var_ref_count++;
