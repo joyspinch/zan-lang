@@ -43,6 +43,12 @@
 - `lootTables` 每项 `[物品 id, 权重]`；`Fill(grid, 容器key, rng, tierBoost)` 中
   `tierBoost` 按稀有度放大权重（高价值区用）。新掉落物 `Found = false`，需要搜索。
 
+## 武器配件
+
+- 配件物品 `"cat":"mod"` + `"mod":{"slot":"sight|muzzle|grip|mag|stock","recoil","spread","ads","zoom","noise","move","mag"}`（倍率 1 = 不变，`mag` 为弹匣加量）。
+- 武器 `"mods":["sight","muzzle",...]` 声明可装槽位；`ItemStack.Mods[ModSlot]` 存已装配件，`ModTotals()` 合计属性。
+- `InventoryOps.AttachMod / DetachMod`（同槽旧配件自动换下）；配件随武器存档、计入价值。
+
 ## 局外（存档 / 结算 / 商人）
 
 - `PlayerProfile`：钱、仓库网格、当前配装、战绩；`ToJson()` / `FromJson(cat, text)` 往返（胸挂/背包内部格子递归保存，目录删掉的物品读档时丢弃，格子尺寸变化时自动重新摆放）。
