@@ -1,17 +1,22 @@
 /* definite.c: 确定性赋值（Definite-Assignment）静态数据流分析 */
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "definite.h"
 #include "diag.h"
 #include "token.h"
 
-#define DA_MAX_LOCALS 16384
-#define DA_WORDS ((DA_MAX_LOCALS + 63) / 64)
+/* 256 个局部变量内联位图（32 B），99.9% 函数零堆分配；超出后自动 2x 堆扩容，无硬上限。 */
+#define DA_INLINE_WORDS 4
+#define DA_INLINE_VARS  64
 
 typedef struct {
-    uint64_t words[DA_WORDS];
+    uint64_t  inline_words[DA_INLINE_WORDS];
+    uint64_t *heap_words;
+    int       word_cap;   /* >= DA_INLINE_WORDS */
+    int       word_count; /* 当前有效词数 */
 } da_state_t;
 
 struct da_var {
@@ -28,17 +33,77 @@ struct da_exit {
 
 struct da_ctx {
     zan_diag_t *diag;
-    struct da_var v[DA_MAX_LOCALS];
-    da_state_t assigned;
-    int count;
-    bool reachable;
-    bool bail;
-    bool emit;
+    struct da_var  v_inline[DA_INLINE_VARS];
+    struct da_var *v;
+    int            cap;
+    da_state_t     assigned;
+    int            count;
+    bool           reachable;
+    bool           bail;
+    bool           emit;
     struct da_exit *exits;
 };
 
 static void da_stmt(struct da_ctx *c, zan_ast_node_t *n);
 static void da_expr(struct da_ctx *c, zan_ast_node_t *n);
+
+static inline uint64_t *da_words_mut(da_state_t *s) {
+    return s->heap_words ? s->heap_words : s->inline_words;
+}
+
+static inline const uint64_t *da_words_const(const da_state_t *s) {
+    return s->heap_words ? s->heap_words : s->inline_words;
+}
+
+static void da_state_init(da_state_t *s) {
+    memset(s->inline_words, 0, sizeof(s->inline_words));
+    s->heap_words = NULL;
+    s->word_cap = DA_INLINE_WORDS;
+    s->word_count = 0;
+}
+
+static void da_state_free(da_state_t *s) {
+    free(s->heap_words);
+    s->heap_words = NULL;
+    s->word_cap = DA_INLINE_WORDS;
+    s->word_count = 0;
+}
+
+static bool da_state_reserve(da_state_t *s, int need_words) {
+    if (need_words <= s->word_cap) return true;
+    int ncap = s->word_cap ? s->word_cap : DA_INLINE_WORDS;
+    while (ncap < need_words) {
+        if (ncap > 0x3fffffff / 2) return false;
+        ncap *= 2;
+    }
+    uint64_t *nw = (uint64_t *)calloc((size_t)ncap, sizeof(uint64_t));
+    if (!nw) return false;
+    if (s->word_count > 0) {
+        memcpy(nw, da_words_const(s), (size_t)s->word_count * sizeof(uint64_t));
+    }
+    free(s->heap_words);
+    s->heap_words = nw;
+    s->word_cap = ncap;
+    return true;
+}
+
+static bool da_ensure_vars(struct da_ctx *c, int need) {
+    if (need <= c->cap) return true;
+    int ncap = c->cap ? c->cap : DA_INLINE_VARS;
+    while (ncap < need) {
+        if (ncap > 0x3fffffff / 2) return false;
+        ncap *= 2;
+    }
+    struct da_var *nv = (struct da_var *)malloc((size_t)ncap * sizeof(struct da_var));
+    if (!nv) return false;
+    if (c->count > 0) {
+        memcpy(nv, c->v, (size_t)c->count * sizeof(struct da_var));
+    }
+    if (c->v != c->v_inline) free(c->v);
+    c->v = nv;
+    c->cap = ncap;
+    return true;
+}
 
 static bool da_name_eq(zan_istr_t a, zan_istr_t b) {
     return a.len == b.len && a.str && b.str &&
@@ -56,48 +121,100 @@ static int da_find(struct da_ctx *c, zan_istr_t name) {
 static void da_declare(struct da_ctx *c, zan_istr_t name, bool assigned,
                        bool is_out) {
     if (!name.str || name.len == 0) return;
-    if (c->count >= DA_MAX_LOCALS) { c->bail = true; return; }
-    int idx = c->count++;
+    int idx = c->count;
+    int need_words = (idx / 64) + 1;
+    if (!da_ensure_vars(c, idx + 1) || !da_state_reserve(&c->assigned, need_words)) {
+        c->bail = true;
+        return;
+    }
+    if (need_words > c->assigned.word_count) {
+        uint64_t *w = da_words_mut(&c->assigned);
+        for (int k = c->assigned.word_count; k < need_words; k++) w[k] = 0;
+        c->assigned.word_count = need_words;
+    }
+    c->count = idx + 1;
     struct da_var *v = &c->v[idx];
     v->name = name;
     v->is_out = is_out ? 1 : 0;
     v->reported = 0;
+    uint64_t *w = da_words_mut(&c->assigned);
     if (assigned) {
-        c->assigned.words[idx / 64] |= ((uint64_t)1 << (idx % 64));
+        w[idx / 64] |= ((uint64_t)1 << (idx % 64));
     } else {
-        c->assigned.words[idx / 64] &= ~((uint64_t)1 << (idx % 64));
+        w[idx / 64] &= ~((uint64_t)1 << (idx % 64));
     }
 }
 
 static void da_save(struct da_ctx *c, da_state_t *buf) {
-    *buf = c->assigned;
+    int active = (c->count + 63) / 64;
+    if (active > c->assigned.word_count) active = c->assigned.word_count;
+    if (!da_state_reserve(buf, active)) {
+        c->bail = true;
+        return;
+    }
+    if (active > 0) {
+        memcpy(da_words_mut(buf), da_words_const(&c->assigned),
+               (size_t)active * sizeof(uint64_t));
+    }
+    buf->word_count = active;
 }
 
 static void da_restore(struct da_ctx *c, const da_state_t *buf) {
-    c->assigned = *buf;
+    int n = buf->word_count;
+    if (!da_state_reserve(&c->assigned, n)) {
+        c->bail = true;
+        return;
+    }
+    uint64_t *dw = da_words_mut(&c->assigned);
+    if (n > 0) {
+        memcpy(dw, da_words_const(buf), (size_t)n * sizeof(uint64_t));
+    }
+    for (int i = n; i < c->assigned.word_count; i++) dw[i] = 0;
+    if (n > c->assigned.word_count) c->assigned.word_count = n;
 }
 
-static void da_merge(struct da_ctx *c, const da_state_t *buf) {
-    for (int i = 0; i < DA_WORDS; i++) {
-        c->assigned.words[i] &= buf->words[i];
+static void da_merge_into(da_state_t *dst, const da_state_t *src) {
+    int common = dst->word_count < src->word_count ? dst->word_count : src->word_count;
+    uint64_t *dw = da_words_mut(dst);
+    const uint64_t *sw = da_words_const(src);
+    for (int i = 0; i < common; i++) {
+        dw[i] &= sw[i];
+    }
+    for (int i = common; i < dst->word_count; i++) {
+        dw[i] = 0;
     }
 }
 
+static void da_merge(struct da_ctx *c, const da_state_t *buf) {
+    da_merge_into(&c->assigned, buf);
+}
+
 static void da_assign_all(struct da_ctx *c) {
-    memset(c->assigned.words, 0xFF, sizeof(c->assigned.words));
+    int active = (c->count + 63) / 64;
+    if (active <= 0) return;
+    if (!da_state_reserve(&c->assigned, active)) {
+        c->bail = true;
+        return;
+    }
+    memset(da_words_mut(&c->assigned), 0xFF, (size_t)active * sizeof(uint64_t));
+    if (active > c->assigned.word_count) c->assigned.word_count = active;
 }
 
 static void da_mark(struct da_ctx *c, zan_ast_node_t *n) {
     if (!n || n->kind != AST_IDENTIFIER) return;
     int i = da_find(c, n->ident.name);
-    if (i >= 0) c->assigned.words[i / 64] |= ((uint64_t)1 << (i % 64));
+    if (i >= 0 && (i / 64) < c->assigned.word_count) {
+        da_words_mut(&c->assigned)[i / 64] |= ((uint64_t)1 << (i % 64));
+    }
 }
 
 static void da_use(struct da_ctx *c, zan_ast_node_t *n) {
     if (!n || n->kind != AST_IDENTIFIER) return;
     int i = da_find(c, n->ident.name);
     if (i < 0) return;
-    bool assigned = (c->assigned.words[i / 64] & ((uint64_t)1 << (i % 64))) != 0;
+    int wi = i / 64;
+    bool assigned = (wi < c->assigned.word_count) &&
+                    ((da_words_const(&c->assigned)[wi] & ((uint64_t)1 << (i % 64))) != 0);
     if (assigned || c->v[i].reported) return;
     c->v[i].reported = 1;
     if (!c->emit) return;
@@ -108,8 +225,11 @@ static void da_use(struct da_ctx *c, zan_ast_node_t *n) {
 
 /* 校验方法退出路径上所有 out 参数是否均已赋值 */
 static void da_check_out_params(struct da_ctx *c, zan_loc_t loc) {
+    const uint64_t *w = da_words_const(&c->assigned);
     for (int i = 0; i < c->count; i++) {
-        bool assigned = (c->assigned.words[i / 64] & ((uint64_t)1 << (i % 64))) != 0;
+        int wi = i / 64;
+        bool assigned = (wi < c->assigned.word_count) &&
+                        ((w[wi] & ((uint64_t)1 << (i % 64))) != 0);
         if (!c->v[i].is_out || assigned || c->v[i].reported) continue;
         c->v[i].reported = 1;
         if (!c->emit) continue;
@@ -128,9 +248,7 @@ static void da_record_exit(struct da_ctx *c) {
         e->seen = 1;
         return;
     }
-    for (int i = 0; i < DA_WORDS; i++) {
-        e->state.words[i] &= c->assigned.words[i];
-    }
+    da_merge_into(&e->state, &c->assigned);
 }
 
 static bool da_is_true_literal(zan_ast_node_t *n) {
@@ -167,14 +285,18 @@ static void da_call_args(struct da_ctx *c, zan_ast_list_t *args) {
 /* 条件执行操作数：检查读取合法性，回滚写入状态（因可能未实际执行） */
 static void da_maybe(struct da_ctx *c, zan_ast_node_t *n) {
     da_state_t snap;
+    da_state_init(&snap);
     da_save(c, &snap);
     da_expr(c, n);
     da_restore(c, &snap);
+    da_state_free(&snap);
 }
 
 static void da_ternary(struct da_ctx *c, zan_ast_node_t *n) {
     da_state_t snap;
     da_state_t branch;
+    da_state_init(&snap);
+    da_state_init(&branch);
     da_expr(c, n->conditional.cond);
     da_save(c, &snap);
     da_expr(c, n->conditional.then_expr);
@@ -182,10 +304,13 @@ static void da_ternary(struct da_ctx *c, zan_ast_node_t *n) {
     da_restore(c, &snap);
     da_expr(c, n->conditional.else_expr);
     da_merge(c, &branch);
+    da_state_free(&branch);
+    da_state_free(&snap);
 }
 
 static void da_switch_expr(struct da_ctx *c, zan_ast_node_t *n) {
     da_state_t snap;
+    da_state_init(&snap);
     da_expr(c, n->switch_expr.expr);
     da_save(c, &snap);
     for (int i = 0; i < n->switch_expr.arms.count; i++) {
@@ -201,6 +326,7 @@ static void da_switch_expr(struct da_ctx *c, zan_ast_node_t *n) {
         c->count = mark;
     }
     da_restore(c, &snap);
+    da_state_free(&snap);
 }
 
 static void da_expr(struct da_ctx *c, zan_ast_node_t *n) {
@@ -343,6 +469,8 @@ static void da_block(struct da_ctx *c, zan_ast_node_t *n) {
 static void da_if(struct da_ctx *c, zan_ast_node_t *n) {
     da_state_t entry;
     da_state_t then_state;
+    da_state_init(&entry);
+    da_state_init(&then_state);
     da_expr(c, n->if_stmt.cond);
     da_save(c, &entry);
 
@@ -369,17 +497,21 @@ static void da_if(struct da_ctx *c, zan_ast_node_t *n) {
     } else {
         c->reachable = false;
     }
+    da_state_free(&then_state);
+    da_state_free(&entry);
 }
 
 /* 循环体可能执行 0 次：仅循环入口状态与所有 break 路径的交集在循环后有效 */
 static void da_loop(struct da_ctx *c, zan_ast_node_t *body,
                     zan_ast_node_t *step, bool endless) {
     da_state_t entry;
+    da_state_init(&entry);
     da_save(c, &entry);
 
     struct da_exit exit;
     exit.outer = c->exits;
     exit.seen = 0;
+    da_state_init(&exit.state);
     c->exits = &exit;
 
     c->reachable = true;
@@ -397,16 +529,20 @@ static void da_loop(struct da_ctx *c, zan_ast_node_t *body,
             da_restore(c, &entry);
             c->reachable = false;
         }
-        return;
+    } else {
+        da_restore(c, &entry);
+        if (exit.seen) da_merge(c, &exit.state);
+        c->reachable = true;
     }
-    da_restore(c, &entry);
-    if (exit.seen) da_merge(c, &exit.state);
-    c->reachable = true;
+    da_state_free(&exit.state);
+    da_state_free(&entry);
 }
 
 static void da_try(struct da_ctx *c, zan_ast_node_t *n) {
     da_state_t entry;
     da_state_t merged;
+    da_state_init(&entry);
+    da_state_init(&merged);
     da_save(c, &entry);
 
     da_stmt(c, n->try_stmt.try_body);
@@ -430,9 +566,7 @@ static void da_try(struct da_ctx *c, zan_ast_node_t *n) {
             da_save(c, &merged);
             any = true;
         } else {
-            for (int k = 0; k < DA_WORDS; k++) {
-                merged.words[k] &= c->assigned.words[k];
-            }
+            da_merge_into(&merged, &c->assigned);
         }
     }
 
@@ -450,16 +584,20 @@ static void da_try(struct da_ctx *c, zan_ast_node_t *n) {
         da_stmt(c, n->try_stmt.finally_body);
         c->reachable = saved && c->reachable;
     }
+    da_state_free(&merged);
+    da_state_free(&entry);
 }
 
 static void da_switch(struct da_ctx *c, zan_ast_node_t *n) {
     da_state_t entry;
+    da_state_init(&entry);
     da_expr(c, n->switch_stmt.expr);
     da_save(c, &entry);
 
     struct da_exit exit;
     exit.outer = c->exits;
     exit.seen = 0;
+    da_state_init(&exit.state);
     c->exits = &exit;
 
     bool has_default = false;
@@ -488,6 +626,8 @@ static void da_switch(struct da_ctx *c, zan_ast_node_t *n) {
         da_merge(c, &exit.state);
     }
     c->reachable = true;
+    da_state_free(&exit.state);
+    da_state_free(&entry);
 }
 
 static void da_stmt(struct da_ctx *c, zan_ast_node_t *n) {
@@ -555,6 +695,7 @@ static void da_stmt(struct da_ctx *c, zan_ast_node_t *n) {
         struct da_exit exit;
         exit.outer = c->exits;
         exit.seen = 0;
+        da_state_init(&exit.state);
         c->exits = &exit;
         da_stmt(c, n->while_stmt.body);
         bool fell = c->reachable;
@@ -569,6 +710,7 @@ static void da_stmt(struct da_ctx *c, zan_ast_node_t *n) {
             }
         }
         c->reachable = true;
+        da_state_free(&exit.state);
         return;
     }
 
@@ -621,7 +763,11 @@ static void da_stmt(struct da_ctx *c, zan_ast_node_t *n) {
 
 static void da_run(struct da_ctx *c, zan_ast_node_t *method, bool emit) {
     c->count = 0;
-    memset(c->assigned.words, 0, sizeof(c->assigned.words));
+    if (c->assigned.word_count > 0) {
+        memset(da_words_mut(&c->assigned), 0,
+               (size_t)c->assigned.word_count * sizeof(uint64_t));
+    }
+    c->assigned.word_count = 0;
     c->reachable = true;
     c->bail = false;
     c->emit = emit;
@@ -645,10 +791,18 @@ void zan_definite_check(zan_diag_t *diag, zan_ast_node_t *method) {
         return;
     }
 
-    static struct da_ctx ctx;
+    struct da_ctx ctx;
     ctx.diag = diag;
+    ctx.v = ctx.v_inline;
+    ctx.cap = DA_INLINE_VARS;
+    ctx.count = 0;
+    da_state_init(&ctx.assigned);
 
     da_run(&ctx, method, false);
-    if (ctx.bail) return;
-    da_run(&ctx, method, true);
+    if (!ctx.bail) {
+        da_run(&ctx, method, true);
+    }
+
+    if (ctx.v != ctx.v_inline) free(ctx.v);
+    da_state_free(&ctx.assigned);
 }
