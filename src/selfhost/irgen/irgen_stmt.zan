@@ -75,7 +75,7 @@ partial class Irgen {
                     string rv = BoxFor(v, curRetTy);
                     if (retArm) { LeaveCallArm(); }
                     ExprVal result = new ExprVal(rv, curRetTy);
-                    EmitArcRetain(rv, curRetTy);
+                    if (!TransferTempOwner(result)) { EmitArcRetain(rv, curRetTy); }
                     string pending = ArmSyncPendingReturn(result);
                     EmitTempReleases();
                     EmitSyncReturnFins(pending);
@@ -98,14 +98,14 @@ partial class Irgen {
                     // integer constant) owns nothing, so no retain either.
                     if (!IsConstOperand(src.op)) {
                         if (ArcManaged(src.ty) || (src.ty != null && src.ty.ival >= 1)) {
-                            EmitArcRetain(src.op, src.ty);
+                            if (!TransferTempOwner(src)) { EmitArcRetain(src.op, src.ty); }
                         } else if ((curRet == "i8*" || (src.ty != null && src.ty.sval == "object"))
                             && (src.ty == null || MapType(src.ty) == "i8*")
                             && (curRetTy == null || curRetTy.sval != "Task" || binder.FindType("Task") != null)) {
                             // Task is a generation token, not an ARC frame pointer,
                             // and a non-pointer primitive coerced to an erased i8*
                             // return slot (e.g. int -> inttoptr) owns nothing.
-                            EmitArcRetainObject(src.op);
+                            if (!TransferTempOwner(src)) { EmitArcRetainObject(src.op); }
                         }
                     }
                     string pending = ArmSyncPendingReturn(src);
@@ -422,6 +422,137 @@ partial class Irgen {
         return obj;
     }
 
+    bool IsStrConcatInit(Node initExpr) {
+        if (initExpr == null || initExpr.kind != AK.Binary() || initExpr.op != TK.Plus()) {
+            return false;
+        }
+        if (!IsStrChain(initExpr)) { return false; }
+        List<Node> parts = new List<Node>();
+        CollectConcat(initExpr, parts);
+        return parts.Count >= 2 && parts.Count <= 5;
+    }
+
+    bool IsReadOnlyStrMethod(string mname) {
+        return mname == "StartsWith" || mname == "EndsWith" || mname == "Contains"
+            || mname == "IndexOf" || mname == "LastIndexOf" || mname == "Equals";
+    }
+
+    bool IsSafeStrBorrowCallArg(Node callNode, string name, int argIdx) {
+        if (callNode == null || callNode.a == null || callNode.a.kind != AK.MemberAccess()) {
+            return false;
+        }
+        Node recv = callNode.a.a;
+        string mn = callNode.a.sval;
+        if (recv != null && recv.kind == AK.Ident()) {
+            if (recv.sval == name) { return false; }
+            if (recv.sval == "Console" && (mn == "Write" || mn == "WriteLine") && argIdx == 0) {
+                return true;
+            }
+            if ((recv.sval == "int" || recv.sval == "long" || recv.sval == "double")
+                && mn == "Parse" && argIdx == 0) {
+                return true;
+            }
+            if (mn == "ContainsKey" && argIdx == 0) {
+                return true;
+            }
+            if (IsReadOnlyStrMethod(mn) && argIdx == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool AllUsesStrStackSafe(Node n, string name) {
+        if (n == null) { return true; }
+        if (n.kind == AK.Ident() && n.sval == name) { return false; }
+        if (n.kind == AK.VarDecl() && n.sval == name) {
+            if (AstMentionsIdent(n.b, name)) { return false; }
+            if (n.kids != null) {
+                int vi = 0;
+                while (vi < n.kids.Count) {
+                    if (!AllUsesStrStackSafe(n.kids[vi], name)) { return false; }
+                    vi = vi + 1;
+                }
+            }
+            return true;
+        }
+        if (n.kind == AK.MemberAccess() && n.sval == "Length"
+            && n.a != null && n.a.kind == AK.Ident() && n.a.sval == name) {
+            return true;
+        }
+        if (n.kind == AK.Index() && n.a != null && n.a.kind == AK.Ident() && n.a.sval == name) {
+            if (!AllUsesStrStackSafe(n.b, name)) { return false; }
+            if (n.kids != null) {
+                int ki = 0;
+                while (ki < n.kids.Count) {
+                    if (!AllUsesStrStackSafe(n.kids[ki], name)) { return false; }
+                    ki = ki + 1;
+                }
+            }
+            return true;
+        }
+        if (n.kind == AK.Binary() && (n.op == TK.EqEq() || n.op == TK.BangEq())) {
+            bool la = n.a != null && n.a.kind == AK.Ident() && n.a.sval == name;
+            bool rb = n.b != null && n.b.kind == AK.Ident() && n.b.sval == name;
+            if (la && rb) { return true; }
+            if (la) { return AllUsesStrStackSafe(n.b, name); }
+            if (rb) { return AllUsesStrStackSafe(n.a, name); }
+        }
+        if (n.kind == AK.Call()) {
+            bool recvSafe = false;
+            if (n.a != null && n.a.kind == AK.MemberAccess()
+                && n.a.a != null && n.a.a.kind == AK.Ident() && n.a.a.sval == name) {
+                if (!IsReadOnlyStrMethod(n.a.sval)) { return false; }
+                recvSafe = true;
+            }
+            if (!recvSafe && !AllUsesStrStackSafe(n.a, name)) { return false; }
+            if (n.kids != null) {
+                int ai = 0;
+                while (ai < n.kids.Count) {
+                    Node arg = n.kids[ai];
+                    if (arg != null && arg.kind == AK.Ident() && arg.sval == name) {
+                        if (!IsSafeStrBorrowCallArg(n, name, ai)) { return false; }
+                    } else if (!AllUsesStrStackSafe(arg, name)) {
+                        return false;
+                    }
+                    ai = ai + 1;
+                }
+            }
+            return true;
+        }
+        if (!AllUsesStrStackSafe(n.a, name) || !AllUsesStrStackSafe(n.b, name)
+            || !AllUsesStrStackSafe(n.c, name) || !AllUsesStrStackSafe(n.d, name)) {
+            return false;
+        }
+        if (n.kids != null) {
+            int i = 0;
+            while (i < n.kids.Count) {
+                if (!AllUsesStrStackSafe(n.kids[i], name)) { return false; }
+                i = i + 1;
+            }
+        }
+        return true;
+    }
+
+    bool CanStackStrLocal(string name, Node ty, Node initExpr) {
+        if (curAsync || !eaActive || curFnHasTry || name == null || name == "" || !IsStr(ty)) {
+            return false;
+        }
+        if (!IsStrConcatInit(initExpr)) { return false; }
+        if (curMethodNode == null || curMethodNode.d == null) { return false; }
+        if (ShouldBox(name) || AstHasLambda(curMethodNode.d)) { return false; }
+        if (curMethodNode.kids != null) {
+            int pi = 0;
+            while (pi < curMethodNode.kids.Count) {
+                Node pk = curMethodNode.kids[pi];
+                if (pk.kind == AK.Param() && pk.sval == name) { return false; }
+                pi = pi + 1;
+            }
+        }
+        if (CountVarDecls(curMethodNode.d, name) != 1) { return false; }
+        return AllUsesStrStackSafe(curMethodNode.d, name);
+    }
+
     void GenVarDecl(Node s) {
         if (curAsync) {
             int slot = (int)s.ival;
@@ -503,6 +634,25 @@ partial class Irgen {
         if (hasInit && s.b.kind == AK.Lambda() && ty != null && IsDelegate(ty)) {
             AnnotateLambda(s.b, ty);
         }
+        Node candTy = ty != null ? ty : (hasInit && s.b != null ? s.b.type : null);
+        bool podStk = CanStackPodStructLocal(s.sval, candTy);
+        string podStkObj = "";
+        if (podStk) {
+            ty = candTy;
+            podStkObj = EmitPodStackObject(ty);
+            if (hasInit && s.b.kind == AK.NewExpr() && !AstMentionsIdent(s.b, s.sval)) {
+                podConstructTarget = podStkObj;
+            }
+        }
+        bool strStk = !podStk && hasInit && CanStackStrLocal(s.sval, candTy != null ? candTy : MkType("string"), s.b);
+        string prevStrStkBuf = curStackStrBuf;
+        if (strStk) {
+            string sbuf = NT();
+            EA(sbuf, "[32 x i64]");
+            string sbptr = NT();
+            L("  " + sbptr + " = getelementptr inbounds [32 x i64], [32 x i64]* " + sbuf + ", i64 0, i64 0");
+            curStackStrBuf = sbptr;
+        }
         bool initArm = hasInit && eaActive;
         if (initArm) { EnterCallArm(); }
         if (hasInit) {
@@ -516,47 +666,72 @@ partial class Irgen {
                 init = GenExpr(s.b);
             }
         } else { init = new ExprVal("0", MkType("int")); }
+        curStackStrBuf = prevStrStkBuf;
         if (ty == null) { ty = init.ty; }
         string lt = MapType(ty);
         string reg = AddLocal(s.sval, ty);
-        if (IsStr(ty) && s.b != null && CallTargetsExtern(s.b)) {
-            locOpaque[locName.Count - 1] = true;
-        }
-        if (ShouldBox(s.sval)) {
-            // a closure in this function may capture the variable: it has to
-            // live in a cell the closure can keep
-            reg = BoxLocal(locName.Count - 1);
-        } else {
+        if (podStk) {
+            locRef[locName.Count - 1] = true;
+            podStackSlots.Add(reg);
             EA(reg, lt);
-        }
-        if (hasInit) {
-            if (IsNullableValue(ty)) {
-                StoreNullable(reg, init, ty, false);
+            string vol0 = curFnHasTry ? "volatile " : "";
+            L("  store " + vol0 + lt + " " + podStkObj + ", " + lt + "* " + reg);
+            if (hasInit) {
+                ExprVal src0 = ApplyUserConv(ty, init, false);
+                if (!convApplied) { src0 = StrSlotConv(ty, init); }
+                if (src0.op != podStkObj && src0.op != "null") {
+                    Node sd0 = binder.FindType(ty.sval);
+                    CopyStructInto(podStkObj, src0.op, sd0, ty);
+                }
+                if (initArm) { LeaveCallArm(); }
             } else {
-                ExprVal src = ApplyUserConv(ty, init, false);
-                if (!convApplied) { src = StrSlotConv(ty, init); }
-                // a struct is a value: the new variable gets its own copy
-                if (NeedsStructCopy(ty, src)) { src = StructCopyTemp(src, ty); }
-                src = NarrowToDeclared(src, ty);
-                string sv = Coerce(src, lt);
-                string vol = curFnHasTry ? "volatile " : "";
-                L("  store " + vol + lt + " " + sv + ", " + lt + "* " + reg);
-                EmitArcRetainStore(sv, ty, src.ty);
+                L("  store %" + ty.sval + " zeroinitializer, %" + ty.sval + "* " + podStkObj);
             }
-            if (initArm) { LeaveCallArm(); }
         } else {
-            string vol = curFnHasTry ? "volatile " : "";
-            if (IsDecimal(ty)) {
-                L("  store " + vol + lt + " zeroinitializer, " + lt + "* " + reg);
+            if (IsStr(ty) && s.b != null && CallTargetsExtern(s.b)) {
+                locOpaque[locName.Count - 1] = true;
             }
-            Node sd = binder.FindType(ty.sval);
-            if (sd != null && sd.kind == AK.StructDecl() && ty.ival == 0 && !IsNullable(ty)) {
-                // value struct default-initialised: allocate zeroed storage so
-                // field accesses operate on real memory (calloc zeroes fields).
-                string obj = AllocZeroStruct(ty, sd);
-                L("  store " + vol + lt + " " + obj + ", " + lt + "* " + reg);
-            } else if (ArcManaged(ty) || (ty != null && ty.ival >= 1)) {
-                L("  store " + vol + lt + " null, " + lt + "* " + reg);
+            if (ShouldBox(s.sval)) {
+                // a closure in this function may capture the variable: it has to
+                // live in a cell the closure can keep
+                reg = BoxLocal(locName.Count - 1);
+            } else {
+                EA(reg, lt);
+            }
+            if (hasInit) {
+                if (IsNullableValue(ty)) {
+                    StoreNullable(reg, init, ty, false);
+                } else {
+                    ExprVal src = ApplyUserConv(ty, init, false);
+                    bool hadUserConv = convApplied;
+                    if (!hadUserConv) { src = StrSlotConv(ty, init); }
+                    bool freshNew = !hadUserConv && s.b != null && s.b.kind == AK.NewExpr();
+                    // a struct is a value: the new variable gets its own copy unless freshly constructed
+                    if (!freshNew && NeedsStructCopy(ty, src)) { src = StructCopyTemp(src, ty); }
+                    src = NarrowToDeclared(src, ty);
+                    string sv = Coerce(src, lt);
+                    string vol = curFnHasTry ? "volatile " : "";
+                    L("  store " + vol + lt + " " + sv + ", " + lt + "* " + reg);
+                    if (!TransferTempOwner(src)) {
+                        EmitArcRetainStore(sv, ty, src.ty);
+                    }
+                    RecordImmutableLocalFacts(s, ty, hadUserConv);
+                }
+                if (initArm) { LeaveCallArm(); }
+            } else {
+                string vol = curFnHasTry ? "volatile " : "";
+                if (IsDecimal(ty)) {
+                    L("  store " + vol + lt + " zeroinitializer, " + lt + "* " + reg);
+                }
+                Node sd = binder.FindType(ty.sval);
+                if (sd != null && sd.kind == AK.StructDecl() && ty.ival == 0 && !IsNullable(ty)) {
+                    // value struct default-initialised: allocate zeroed storage so
+                    // field accesses operate on real memory (calloc zeroes fields).
+                    string obj = AllocZeroStruct(ty, sd);
+                    L("  store " + vol + lt + " " + obj + ", " + lt + "* " + reg);
+                } else if (ArcManaged(ty) || (ty != null && ty.ival >= 1)) {
+                    L("  store " + vol + lt + " null, " + lt + "* " + reg);
+                }
             }
         }
         if (InDebugFunction()) { DebugVariable(s, s.sval, ty, lt, reg, 0, true); }
@@ -752,10 +927,150 @@ partial class Irgen {
         loopScopeBase = sls;
     }
 
+    bool IsForPlusOneStep(Node rawStep, string ivName) {
+        Node step = (rawStep != null && rawStep.kind == AK.ExprStmt()) ? rawStep.a : rawStep;
+        if (step == null || step.chk) { return false; }
+        if ((step.kind == AK.PostfixUnary() || step.kind == AK.Unary())
+            && step.op == TK.PlusPlus() && step.a != null
+            && step.a.kind == AK.Ident() && step.a.sval == ivName) {
+            return true;
+        }
+        if (step.kind == AK.Assignment() && step.a != null
+            && step.a.kind == AK.Ident() && step.a.sval == ivName) {
+            if (step.op == TK.PlusEq() && step.b != null
+                && step.b.kind == AK.IntLit() && step.b.ival == 1) {
+                return true;
+            }
+            if (step.op == TK.Eq() && step.b != null && !step.b.chk
+                && step.b.kind == AK.Binary() && step.b.op == TK.Plus()
+                && step.b.a != null && step.b.a.kind == AK.Ident() && step.b.a.sval == ivName
+                && step.b.b != null && step.b.b.kind == AK.IntLit() && step.b.b.ival == 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool MutatesOrLabelsForIv(Node n, string ivName) {
+        if (n == null) { return false; }
+        int k = n.kind;
+        if (k == AK.LabelStmt() || k == AK.Lambda()) { return true; }
+        if ((k == AK.VarDecl() || k == AK.ForeachStmt()) && n.sval == ivName) { return true; }
+        if ((k == AK.Assignment() || k == AK.OutArg()) && n.a != null
+            && n.a.kind == AK.Ident() && n.a.sval == ivName) {
+            return true;
+        }
+        if ((k == AK.PostfixUnary() || k == AK.Unary())
+            && (n.op == TK.PlusPlus() || n.op == TK.MinusMinus())
+            && n.a != null && n.a.kind == AK.Ident() && n.a.sval == ivName) {
+            return true;
+        }
+        if (MutatesOrLabelsForIv(n.a, ivName) || MutatesOrLabelsForIv(n.b, ivName)
+            || MutatesOrLabelsForIv(n.c, ivName) || MutatesOrLabelsForIv(n.d, ivName)) {
+            return true;
+        }
+        if (n.kids != null) {
+            int i = 0;
+            while (i < n.kids.Count) {
+                if (MutatesOrLabelsForIv(n.kids[i], ivName)) { return true; }
+                i = i + 1;
+            }
+        }
+        return false;
+    }
+
+    bool BodyCanShrinkList(Node n, string listName) {
+        if (n == null) { return false; }
+        int k = n.kind;
+        if (k == AK.Lambda() || k == AK.AwaitExpr() || k == AK.YieldStmt()) { return true; }
+        if ((k == AK.VarDecl() || k == AK.ForeachStmt()) && n.sval == listName) { return true; }
+        if ((k == AK.Assignment() || k == AK.OutArg()) && n.a != null
+            && n.a.kind == AK.Ident() && n.a.sval == listName) {
+            return true;
+        }
+        if (k == AK.Call()) {
+            bool safeAddOrMath = false;
+            if (n.a != null && n.a.kind == AK.MemberAccess() && n.a.a != null
+                && n.a.a.kind == AK.Ident()) {
+                string rname = n.a.a.sval;
+                string mname = n.a.sval;
+                if (rname != listName && mname == "Add") { safeAddOrMath = true; }
+                else if (rname == "Math") { safeAddOrMath = true; }
+            }
+            if (!safeAddOrMath) { return true; }
+        }
+        if (BodyCanShrinkList(n.a, listName) || BodyCanShrinkList(n.b, listName)
+            || BodyCanShrinkList(n.c, listName) || BodyCanShrinkList(n.d, listName)) {
+            return true;
+        }
+        if (n.kids != null) {
+            int i = 0;
+            while (i < n.kids.Count) {
+                if (BodyCanShrinkList(n.kids[i], listName)) { return true; }
+                i = i + 1;
+            }
+        }
+        return false;
+    }
+
+    bool IsGuaranteedInt32Bound(Node b) {
+        if (b == null) { return false; }
+        if (b.kind == AK.IntLit()) {
+            return b.ival >= 0 && b.ival <= 2147483647;
+        }
+        if (b.kind == AK.Ident()) {
+            int li = LocalIdx(b.sval);
+            if (li >= 0 && !locBox[li] && locType[li] != null
+                && locType[li].ival == 0 && locType[li].sval == "int") {
+                return true;
+            }
+            return false;
+        }
+        if (b.kind == AK.MemberAccess() && b.a != null && b.a.kind == AK.Ident()) {
+            int li = LocalIdx(b.a.sval);
+            if (li >= 0 && !locBox[li] && locType[li] != null) {
+                Node lty = locType[li];
+                if (b.sval == "Count" && IsListType(lty)) { return true; }
+                if (b.sval == "Length" && (lty.ival >= 1 || IsStr(lty))) { return true; }
+            }
+        }
+        return false;
+    }
+
     void GenFor(Node s) {
         int forScope = locName.Count;
         syncFlow.localScopes.Add(s); syncFlow.localScopeStarts.Add(forScope);
         if (s.a != null) { GenStmt(s.a); }
+        string ivName = "";
+        string ivReg = "";
+        bool fastIvStep = false;
+        string provenList = "";
+        if (!curAsync && !curFnHasTry && s.a != null && s.a.kind == AK.VarDecl()
+            && (s.a.kids == null || s.a.kids.Count == 0)
+            && s.a.type != null && s.a.type.ival == 0 && s.a.type.sval == "int"
+            && s.a.b != null && s.a.b.kind == AK.IntLit()
+            && s.a.b.ival >= 0 && s.a.b.ival <= 2147483646
+            && s.b != null && s.b.kind == AK.Binary() && s.b.op == TK.Less()
+            && s.b.a != null && s.b.a.kind == AK.Ident() && s.b.a.sval == s.a.sval) {
+            int ivIdx = LocalIdx(s.a.sval);
+            if (ivIdx >= forScope && !locBox[ivIdx] && IsForPlusOneStep(s.c, s.a.sval)
+                && IsGuaranteedInt32Bound(s.b.b)
+                && !MutatesOrLabelsForIv(s.b, s.a.sval)
+                && !MutatesOrLabelsForIv(s.d, s.a.sval)) {
+                ivName = s.a.sval;
+                ivReg = locReg[ivIdx];
+                fastIvStep = true;
+                if (s.b.b != null && s.b.b.kind == AK.MemberAccess() && s.b.b.sval == "Count"
+                    && s.b.b.a != null && s.b.b.a.kind == AK.Ident() && s.b.b.a.sval != ivName) {
+                    int lidx = LocalIdx(s.b.b.a.sval);
+                    if (lidx >= 0 && !locBox[lidx] && IsListType(locType[lidx])
+                        && (curMethodNode == null || !AstHasLambda(curMethodNode.d))
+                        && !BodyCanShrinkList(s.d, s.b.b.a.sval)) {
+                        provenList = s.b.b.a.sval;
+                    }
+                }
+            }
+        }
         // A519: a for-statement's header variable is ONE variable shared by
         // the whole loop (C# semantics): every closure made in the body
         // captures that single variable and sees the final value. Only the
@@ -779,11 +1094,25 @@ partial class Irgen {
             L("  br label %L" + lb);
         }
         Label(lb);
+        string prevProvenList = curProvenListVar;
+        string prevProvenIv = curProvenListIv;
+        if (provenList != "") {
+            curProvenListVar = provenList;
+            curProvenListIv = ivName;
+        }
         GenStmt(s.d);
+        curProvenListVar = prevProvenList;
+        curProvenListIv = prevProvenIv;
         if (!term) { L("  br label %L" + linc); }
         Label(linc);
         ReleaseCondLocals(condScope);
-        if (s.c != null) {
+        if (fastIvStep) {
+            string curIv = NT();
+            L("  " + curIv + " = load i64, i64* " + ivReg);
+            string nxtIv = NT();
+            L("  " + nxtIv + " = add nsw nuw i64 " + curIv + ", 1");
+            L("  store i64 " + nxtIv + ", i64* " + ivReg);
+        } else if (s.c != null) {
             if (s.c.kind == AK.Block() || s.c.kind == AK.ExprStmt()) {
                 GenStmt(s.c);
             } else {
@@ -858,7 +1187,7 @@ partial class Irgen {
         Node resElem = QueryElem(e.b, e.sval, srcElem);
         Node resListTy = MkType("List");
         resListTy.a = resElem; resListTy.Add(resElem);
-        string ow = "" + ListSlotOwnership(resElem);
+        string ow = "" + (IsPackedIntElem(resElem) ? -4 : ListSlotOwnership(resElem));
         string list = NT();
         L("  " + list + " = call i8* @zlist_new(i64 " + ow + ")");
         if (!IsListType(coll.ty)) {
@@ -889,7 +1218,11 @@ partial class Irgen {
         L("  br i1 " + c + ", label %L" + lb + ", label %L" + lend);
         Label(lb);
         string slot = NT();
-        L("  " + slot + " = call i64 @zlist_get(i8* " + coll.op + ", i64 " + iv + ")");
+        if (IsPackedIntElem(srcElem)) {
+            L("  " + slot + " = call i64 @zlist_get_i32(i8* " + coll.op + ", i64 " + iv + ")");
+        } else {
+            L("  " + slot + " = call i64 @zlist_get(i8* " + coll.op + ", i64 " + iv + ")");
+        }
         ExprVal ev = FromSlot(slot, srcElem);
         if (ArcManaged(srcElem) || srcElem.ival >= 1) {
             string old = NT();
@@ -917,7 +1250,7 @@ partial class Irgen {
         if (sArm) { EnterCallArm(); }
         ExprVal sel = GenExpr(e.b);
         string sv = StructElemSlot(sel, resElem);
-        L("  call void @zlist_add(i8* " + list + ", i64 " + sv + ")");
+        EmitListAddSlot(list, resElem, sv);
         if (sArm) { LeaveCallArm(); }
         EmitTempReleases();
         L("  br label %L" + linc);
@@ -1164,7 +1497,11 @@ partial class Irgen {
             Node listElTy = ListElem(coll.ty);
             if (listElTy == null || IsErasedType(listElTy)) { listElTy = elemTy; }
             string slot = NT();
-            L("  " + slot + " = call i64 @zlist_get(i8* " + cv + ", i64 " + iv + ")");
+            if (IsPackedIntElem(listElTy)) {
+                L("  " + slot + " = call i64 @zlist_get_i32(i8* " + cv + ", i64 " + iv + ")");
+            } else {
+                L("  " + slot + " = call i64 @zlist_get(i8* " + cv + ", i64 " + iv + ")");
+            }
             ev = FromSlot(slot, listElTy);
         } else if (feArr) {
             Node arrElTy = MkType(coll.ty.sval);

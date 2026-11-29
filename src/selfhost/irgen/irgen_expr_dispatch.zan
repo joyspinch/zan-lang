@@ -285,12 +285,56 @@ partial class Irgen {
         return EmitInstanceCallAs(recv, clsName, name, e, false);
     }
 
+    bool ExprMayMutateLocal(Node n, string name) {
+        if (n == null) { return false; }
+        int k = n.kind;
+        if (k == AK.Assignment() || k == AK.PostfixUnary() || k == AK.OutArg()
+            || k == AK.AwaitExpr() || k == AK.Lambda()) {
+            return true;
+        }
+        if (k == AK.Unary() && (n.sval == "++" || n.sval == "--" || n.sval == "ref" || n.sval == "out")) {
+            return true;
+        }
+        if (ExprMayMutateLocal(n.a, name) || ExprMayMutateLocal(n.b, name) || ExprMayMutateLocal(n.c, name)) {
+            return true;
+        }
+        if (n.kids != null) {
+            int i = 0;
+            while (i < n.kids.Count) {
+                if (ExprMayMutateLocal(n.kids[i], name)) { return true; }
+                i = i + 1;
+            }
+        }
+        return false;
+    }
+
+    bool CanBorrowCallReceiver(ExprVal recv, Node e) {
+        if (curAsync || recv == null || (recv.ownerTemp != null && recv.ownerTemp != "")) { return false; }
+        if (e == null || e.a == null || e.a.kind != AK.MemberAccess()) { return false; }
+        Node obj = e.a.a;
+        if (obj == null || obj.kind != AK.Ident() || obj.sval == null || obj.sval == "") { return false; }
+        int li = locName.Count - 1;
+        while (li >= 0) {
+            if (locName[li] == obj.sval) { break; }
+            li = li - 1;
+        }
+        if (li < 0 || locBox[li] || locIter[li] || locRef[li]) { return false; }
+        if (e.kids != null) {
+            int i = 0;
+            while (i < e.kids.Count) {
+                if (ExprMayMutateLocal(e.kids[i], obj.sval)) { return false; }
+                i = i + 1;
+            }
+        }
+        return true;
+    }
+
     // `direct` bypasses the virtual dispatch: the C host's `base.M()` calls
     // the base class' own body, not the override (src/compiler/irgen_call.c:
     // base_recv -> emit_dispatch_call with a NULL class).
     ExprVal EmitInstanceCallAs(ExprVal recv, string clsName, string name, Node e, bool direct) {
         // Save the actual owner before a null guard can substitute scratch.
-        string owner = HoldCallReceiver(recv);
+        string owner = CanBorrowCallReceiver(recv, e) ? "" : HoldCallReceiver(recv);
         ExprVal target = GuardCallReceiver(recv, name, e, direct);
         ExprVal result = EmitInstanceCallCore(target, clsName, name, e, direct);
         DropCallReceiver(owner, recv.ty);
@@ -298,10 +342,12 @@ partial class Irgen {
     }
 
     ExprVal GuardCallReceiver(ExprVal recv, string name, Node e, bool direct) {
-        if (direct || e.a == null || e.a.kind != AK.MemberAccess()
-        || !IsPtrLL(MapType(recv.ty))) { return recv; }
-        string rt = MapType(recv.ty);
+        if (direct || recv.nonNull || e.a == null || e.a.kind != AK.MemberAccess()
+        || !IsPtrLL(MapType(recv.ty))
+        || (recv.ty != null && !IsNullableValue(recv.ty) && IsStructTy(recv.ty))) { return recv; }
         Node obj = e.a.a;
+        if (IsProvablyNonNullRecv(obj, recv.op)) { return recv; }
+        string rt = MapType(recv.ty);
         string receiverName = obj != null && obj.kind == AK.Ident() && obj.sval != ""
         ? obj.sval : name;
         string selected = EmitGuardNullObj(e, recv.op, rt, "null reference: receiver '" + receiverName + "' is null");
@@ -309,6 +355,25 @@ partial class Irgen {
     }
 
     ExprVal EmitInstanceCallCore(ExprVal recv, string clsName, string name, Node e, bool direct) {
+        if (!direct && !curAsync && e != null && e.a != null && e.a.kind == AK.MemberAccess()
+            && e.a.a != null && e.a.a.kind == AK.Ident() && e.a.a.sval != ""
+            && exactLocalTypes != null && exactLocalTypes.ContainsKey(e.a.a.sval)
+            && HasActiveLocalNamed(e.a.a.sval)) {
+            Node exactTy = exactLocalTypes[e.a.a.sval];
+            Node exactCls = ClassOf(exactTy);
+            if (exactCls != null && exactCls.kind == AK.ClassDecl() && !HasMod(exactCls, MOD.Iface())) {
+                Node em = ResolveMethodUp(exactCls, name, e, false, exactTy);
+                string emOwner = em != null ? DeclOwnerOf(exactCls, em) : "";
+                Node emOwnerCls = emOwner != "" ? binder.FindType(emOwner) : null;
+                if (em != null && emOwnerCls != null && !HasMod(emOwnerCls, MOD.Iface())) {
+                    string ert = MapType(exactTy);
+                    string cop = Coerce(recv, ert);
+                    ExprVal cval = new ExprVal(cop, exactTy);
+                    cval.nonNull = true;
+                    return EmitInstanceCallCore(cval, exactTy.sval, name, e, true);
+                }
+            }
+        }
         Node cls = binder.FindType(clsName);
         // the receiver's instantiated type (Query<Entity>) is what binds the
         // declaration's type parameters while overload scoring looks at the
@@ -448,9 +513,10 @@ partial class Irgen {
             if (args != "") { args = args + ", "; }
             // an extern (DllImport) callee is C code: it gets the raw buffer
             bool rawArg = m != null && HasMod(m, MOD.Extern());
+            bool borrowPod = !rawArg && BorrowedPodStructParam(m, i);
             string argVal = (!spec && m != null && IsErasedTypeDecl(pty, owner))
                 ? ErasedCallArg(av, epty, rawArg)
-                : CallArg(av, pty, rawArg);
+                : CallArg(av, pty, rawArg, borrowPod);
             args = args + MapTypeDecl(pty, owner) + " " + argVal;
             i = i + 1;
         }

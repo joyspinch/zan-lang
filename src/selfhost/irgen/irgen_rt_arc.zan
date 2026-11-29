@@ -26,7 +26,8 @@ partial class Irgen {
         // the tid of every class that derives from the tested type, so an
         H("declare void @zan_rt_alloc_add(i64)");
         // `object` slot can be asked "which class is this?" at runtime.
-        H("define i8* @zalloc(i64 %n, i8* %dtor, i8* %cid) {");
+        string zallocRetAttr = (!gcProbeUsed && !arcGuard) ? "noalias nonnull" : "nonnull";
+        H("define " + zallocRetAttr + " i8* @zalloc(i64 %n, i8* %dtor, i8* %cid) {");
         H("  %tot = add i64 %n, 24");
         H("  %raw = call i8* @calloc(i64 1, i64 %tot)");
         // 分配记账（与 C 宿主 emit_rt_alloc_add 对齐）：GC.GetAllocatedBytes*
@@ -41,7 +42,7 @@ partial class Irgen {
         H("  %ds0 = getelementptr i8, i8* %raw, i64 16");
         H("  %ds = bitcast i8* %ds0 to i8**");
         H("  store i8* %dtor, i8** %ds");
-        H("  %obj = getelementptr i8, i8* %raw, i64 24");
+        H("  %obj = getelementptr inbounds i8, i8* %raw, i64 24");
         // B-ID211: live-registry tracking for the GC probe; the hook (and
         // the runtime it calls) exist only when the program probes.
         if (gcProbeUsed) { H("  call void @zan_gc_live_add(i8* %obj, i64 %tot, i8* %cid)"); }
@@ -115,10 +116,23 @@ partial class Irgen {
         H("go:");
         H("  %hdr = getelementptr i8, i8* %p, i64 -16");
         H("  %rc = bitcast i8* %hdr to i64*");
-        H("  %rc_now = load atomic i64, i64* %rc monotonic, align 8");
+        H("  %rc_now = load atomic i64, i64* %rc acquire, align 8");
         EmitArcFreedCheck("%rc_now", "%p", 2, "object", "release of");
         H("  %isimm = icmp eq i64 %rc_now, -1");
-        H("  br i1 %isimm, label %done, label %dosub");
+        if (!arcGuard && !arcNet) {
+            H("  br i1 %isimm, label %done, label %chkone");
+            H("chkone:");
+            H("  %isone = icmp eq i64 %rc_now, 1");
+            H("  %wkc = load atomic i64, i64* @zan_weak_count monotonic, align 8");
+            H("  %nowk = icmp eq i64 %wkc, 0");
+            H("  %fast = and i1 %isone, %nowk");
+            H("  br i1 %fast, label %fast1, label %dosub");
+            H("fast1:");
+            H("  store i64 0, i64* %rc");
+            H("  br label %dofree");
+        } else {
+            H("  br i1 %isimm, label %done, label %dosub");
+        }
         H("dosub:");
         H("  %c = atomicrmw sub i64* %rc, i64 1 acq_rel");
         EmitArcUnderflowCheck("%c", "%p", 2, "object", "release of");
@@ -160,6 +174,44 @@ partial class Irgen {
         H("done:");
         H("  ret void");
         H("}");
+        if (PodFastPathEnabled()) {
+            H("define internal nonnull i8* @zpod_alloc(i64 %n, i8* %cid) alwaysinline {");
+            H("entry:");
+            H("  %tot = add i64 %n, 24");
+            H("  %raw = call i8* @calloc(i64 1, i64 %tot)");
+            H("  call void @zan_rt_alloc_add(i64 %tot)");
+            H("  %cs = bitcast i8* %raw to i8**");
+            H("  store i8* %cid, i8** %cs");
+            H("  %rp = getelementptr inbounds i8, i8* %raw, i64 8");
+            H("  %rc = bitcast i8* %rp to i64*");
+            H("  store i64 1, i64* %rc");
+            H("  %obj = getelementptr inbounds i8, i8* %raw, i64 24");
+            H("  ret i8* %obj");
+            H("}");
+            H("define internal void @zpod_release(i8* %p) alwaysinline {");
+            H("entry:");
+            H("  %isnull = icmp eq i8* %p, null");
+            H("  br i1 %isnull, label %done, label %chk");
+            H("chk:");
+            H("  %hdr = getelementptr inbounds i8, i8* %p, i64 -16");
+            H("  %rc = bitcast i8* %hdr to i64*");
+            H("  %rc_now = load i64, i64* %rc");
+            H("  %isimm = icmp slt i64 %rc_now, 0");
+            H("  br i1 %isimm, label %done, label %chkone");
+            H("chkone:");
+            H("  %isone = icmp eq i64 %rc_now, 1");
+            H("  br i1 %isone, label %fastfree, label %slow");
+            H("fastfree:");
+            H("  %base = getelementptr inbounds i8, i8* %p, i64 -24");
+            H("  call void @free(i8* %base)");
+            H("  br label %done");
+            H("slow:");
+            H("  call void @zrelease(i8* %p)");
+            H("  br label %done");
+            H("done:");
+            H("  ret void");
+            H("}");
+        }
         // The runtime class identity: the class id stored in the object
         // header. Null-safe -- a null object has no class.
         H("define i8* @__zan_class_id(i8* %obj) {");
@@ -473,13 +525,14 @@ partial class Irgen {
             return;
         }
         if (!ArcManaged(ty)) { return; }
+        string relFn = IsPodStruct(ty) ? "@zpod_release" : "@zrelease";
         string lt = MapType(ty);
         if (lt == "i8*") {
-            L("  call void @zrelease(i8* " + val + ")");
+            L("  call void " + relFn + "(i8* " + val + ")");
         } else {
             string t = NT();
             L("  " + t + " = bitcast " + lt + " " + val + " to i8*");
-            L("  call void @zrelease(i8* " + t + ")");
+            L("  call void " + relFn + "(i8* " + t + ")");
         }
     }
 
@@ -1506,7 +1559,7 @@ partial class Irgen {
         H("done:");
         H("  ret void");
         H("}");
-        H("define void @zstr_release(i8* %p) {");
+        H("define void @zstr_release(i8* %p)" + (!arcGuard && !arcNet ? " inlinehint" : "") + " {");
         H("entry:");
         H("  %nil = icmp eq i8* %p, null");
         H("  br i1 %nil, label %done, label %read");
@@ -1519,10 +1572,20 @@ partial class Irgen {
         H("counted:");
         H("  %raw = getelementptr i8, i8* %p, i64 -32");
         H("  %rc = bitcast i8* %raw to i64*");
-        H("  %count = load atomic i64, i64* %rc monotonic, align 8");
+        H("  %count = load atomic i64, i64* %rc acquire, align 8");
         EmitArcFreedCheck("%count", "%p", 4, "string", "release of");
         H("  %imm = icmp eq i64 %count, -1");
-        H("  br i1 %imm, label %done, label %sub");
+        if (!arcGuard && !arcNet) {
+            H("  br i1 %imm, label %done, label %chk1");
+            H("chk1:");
+            H("  %isone = icmp eq i64 %count, 1");
+            H("  br i1 %isone, label %fastfree, label %sub");
+            H("fastfree:");
+            H("  store i64 0, i64* %rc");
+            H("  br label %free");
+        } else {
+            H("  br i1 %imm, label %done, label %sub");
+        }
         H("sub:");
         H("  %old = atomicrmw sub i64* %rc, i64 1 acq_rel");
         EmitArcUnderflowCheck("%old", "%p", 4, "string", "release of");
@@ -1634,8 +1697,10 @@ partial class Irgen {
         H("  br i1 %full, label %grow, label %st");
         H("grow:");
         H("  %nc0 = mul i64 %cap, 2");
-        H("  %small = icmp slt i64 %nc0, %need");
-        H("  %nc = select i1 %small, i64 %need, i64 %nc0");
+        H("  %min64 = icmp slt i64 %nc0, 64");
+        H("  %nc1 = select i1 %min64, i64 64, i64 %nc0");
+        H("  %small = icmp slt i64 %nc1, %need");
+        H("  %nc = select i1 %small, i64 %need, i64 %nc1");
         H("  %dptr = getelementptr %zsb, %zsb* %b, i32 0, i32 2");
         H("  %olddata = load i8*, i8** %dptr");
         H("  %newdata = call i8* @realloc(i8* %olddata, i64 %nc)");
@@ -1663,8 +1728,10 @@ partial class Irgen {
         H("  br i1 %full, label %grow, label %st");
         H("grow:");
         H("  %nc0 = mul i64 %cap, 2");
-        H("  %small = icmp slt i64 %nc0, %need");
-        H("  %nc = select i1 %small, i64 %need, i64 %nc0");
+        H("  %min64 = icmp slt i64 %nc0, 64");
+        H("  %nc1 = select i1 %min64, i64 64, i64 %nc0");
+        H("  %small = icmp slt i64 %nc1, %need");
+        H("  %nc = select i1 %small, i64 %need, i64 %nc1");
         H("  %dptr = getelementptr %zsb, %zsb* %b, i32 0, i32 2");
         H("  %olddata = load i8*, i8** %dptr");
         H("  %newdata = call i8* @realloc(i8* %olddata, i64 %nc)");

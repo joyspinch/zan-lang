@@ -356,6 +356,8 @@ public partial class Program {
         if (exeDir != null && exeDir != "") {
             if (!hasExe && File.Exists(exeDir + "/" + tool + ".exe")) { return exeDir + "/" + tool + ".exe"; }
             if (File.Exists(exeDir + "/" + tool)) { return exeDir + "/" + tool; }
+            if (!hasExe && File.Exists(exeDir + "/../" + tool + ".exe")) { return exeDir + "/../" + tool + ".exe"; }
+            if (File.Exists(exeDir + "/../" + tool)) { return exeDir + "/../" + tool; }
         }
         if (pkgDir != null && pkgDir != "") {
             if (!hasExe && File.Exists(pkgDir + "/" + tool + ".exe")) { return pkgDir + "/" + tool + ".exe"; }
@@ -363,6 +365,7 @@ public partial class Program {
         }
         #else
         if (exeDir != null && exeDir != "" && File.Exists(exeDir + "/" + tool)) { return exeDir + "/" + tool; }
+        if (exeDir != null && exeDir != "" && File.Exists(exeDir + "/../" + tool)) { return exeDir + "/../" + tool; }
         if (pkgDir != null && pkgDir != "" && File.Exists(pkgDir + "/" + tool)) { return pkgDir + "/" + tool; }
         #endif
         return tool;
@@ -487,48 +490,106 @@ public partial class Program {
 
     static string BundledToolchain() {
         #if WINDOWS
-        string dir = Environment.ExeDir();
-        if (RuntimeInformation.RuntimeIdentifier == "win-x64"
-            && File.Exists(dir + "/mingw/lib/crt2.o")) {
-            if (!File.Exists(dir + "/opt.exe") || !File.Exists(dir + "/llc.exe")
-                || !File.Exists(dir + "/ld.lld.exe")) {
-                throw "zanc: incomplete bundled LLVM toolchain at '" + dir + "' (requires opt.exe, llc.exe and ld.lld.exe)";
+        if (RuntimeInformation.RuntimeIdentifier == "win-x64") {
+            string dir = Environment.ExeDir();
+            string probe = dir;
+            int depth = 0;
+            while (depth < 3 && !File.Exists(dir + "/mingw/lib/crt2.o")) {
+                probe = probe + "/..";
+                if (File.Exists(probe + "/mingw/lib/crt2.o") && File.Exists(probe + "/opt.exe")) {
+                    dir = probe;
+                } else if (File.Exists(probe + "/build/mingw/lib/crt2.o") && File.Exists(probe + "/build/opt.exe")) {
+                    dir = probe + "/build";
+                }
+                depth = depth + 1;
             }
-            return dir;
+            if (File.Exists(dir + "/mingw/lib/crt2.o")) {
+                if (!File.Exists(dir + "/opt.exe") || !File.Exists(dir + "/llc.exe")
+                    || !File.Exists(dir + "/ld.lld.exe")) {
+                    throw "zanc: incomplete bundled LLVM toolchain at '" + dir + "' (requires opt.exe, llc.exe and ld.lld.exe)";
+                }
+                return dir;
+            }
         }
         #endif
         return "";
+    }
+
+    static string BuildExeApiFile(string llPath) {
+        string workDir = Path.GetDirectoryName(llPath);
+        string defPath = workDir + "/exports.def";
+        string apiFile = llPath + ".api";
+        StringBuilder sb = new StringBuilder();
+        sb.Append("main\n");
+        if (File.Exists(defPath)) {
+            string defText = File.ReadAllText(defPath);
+            List<string> defLines = defText.Split("\n");
+            for (int i = 0; i < defLines.Count; i = i + 1) {
+                string ln = defLines[i].Trim();
+                if (ln != "" && ln != "EXPORTS") { sb.Append(ln); sb.Append("\n"); }
+            }
+        }
+        if (File.Exists(llPath)) {
+            string irText = File.ReadAllText(llPath);
+            if (irText.Contains("@zan_co_") || irText.Contains("@zan_io_")) {
+                sb.Append("__zan_async_unwind\n__zan_co_frame_free\n__zan_co_reap\n__zan_eh_release\n");
+                sb.Append("zan_co_ready\nzan_co_ready_batch\nzan_co_sched_init\n");
+                sb.Append("zan_co_sched_run\nzan_co_sched_run_until\nzan_co_delay\n");
+                sb.Append("zan_io_pump\nzan_io_pump_timeout\n");
+            }
+            if (irText.Contains("@zan_backend_delegate_") || irText.Contains("@zarr_owner")) {
+                sb.Append("zan_backend_delegate_retain\nzan_backend_delegate_release\n");
+                sb.Append("zan_backend_delegate_invoke\nzarr_owner\n");
+            }
+            if (irText.Contains("define i32 @pthread_once(")) {
+                sb.Append("pthread_mutex_init\npthread_mutex_destroy\n");
+                sb.Append("pthread_mutex_lock\npthread_mutex_unlock\n");
+                sb.Append("pthread_key_create\npthread_key_delete\n");
+                sb.Append("pthread_getspecific\npthread_setspecific\npthread_once\n");
+            }
+        }
+        File.WriteAllText(apiFile, sb.ToString());
+        return apiFile;
     }
 
     static void CompileBundledObject(string dir, string llPath, string bitcodePath,
                                      string objPath, string optLevel, string archiveExports) {
         string target = "-mtriple=x86_64-w64-windows-gnu";
         List<string> optimize = new List<string>() { target, "-relocation-model=pic" };
-        string passSuffix = (optLevel == "-Os" || optLevel == "-Oz") ? ",mergefunc,globaldce" : "";
-        if (archiveExports == "") {
-            if (optLevel == "-O0") {
-                optimize.Add("-passes=verify");
-            } else if (passSuffix != "") {
-                optimize.Add("-passes=default<" + optLevel.Substring(1) + ">" + passSuffix);
-            } else {
-                optimize.Add(optLevel);
-            }
-        } else {
-            optimize.Add("--internalize-public-api-file=" + archiveExports);
-            optimize.Add(optLevel == "-O0" ? "-passes=internalize,globaldce,verify"
-                : "-passes=internalize,default<" + optLevel.Substring(1) + ">" + passSuffix);
+        string passSuffix = (optLevel == "-Os" || optLevel == "-Oz") ? ",mergefunc,globaldce" : ",globaldce";
+        if (optLevel == "-Oz") { File.WriteAllText(llPath + ".oz", "1"); }
+        string tempApi = "";
+        string effApi = archiveExports;
+        if (effApi == "" && optLevel != "-O0") {
+            tempApi = BuildExeApiFile(llPath);
+            effApi = tempApi;
         }
-        optimize.Add(llPath); optimize.Add("-o"); optimize.Add(bitcodePath);
-        int rc = Process.RunWithStandardStreams(dir + "/opt.exe", optimize);
-        if (rc != 0) { throw "zanc: LLVM optimization failed with exit code " + rc; }
+        try {
+            if (effApi == "") {
+                if (optLevel == "-O0") {
+                    optimize.Add("-passes=verify");
+                } else {
+                    optimize.Add("-passes=default<" + optLevel.Substring(1) + ">" + passSuffix);
+                }
+            } else {
+                optimize.Add("--internalize-public-api-file=" + effApi);
+                optimize.Add(optLevel == "-O0" ? "-passes=internalize,globaldce,verify"
+                    : "-passes=internalize,default<" + optLevel.Substring(1) + ">" + passSuffix);
+            }
+            optimize.Add(llPath); optimize.Add("-o"); optimize.Add(bitcodePath);
+            int rc = Process.RunWithStandardStreams(dir + "/opt.exe", optimize);
+            if (rc != 0) { throw "zanc: LLVM optimization failed with exit code " + rc; }
+        } finally {
+            if (tempApi != "") { File.Delete(tempApi); }
+        }
 
         string codegen = optLevel == "-Os" || optLevel == "-Oz" ? "-O2" : optLevel;
         List<string> emit = new List<string>() {
             target, "-relocation-model=pic", "-filetype=obj",
             "-function-sections", "-data-sections", codegen, bitcodePath, "-o", objPath
         };
-        rc = Process.RunWithStandardStreams(dir + "/llc.exe", emit);
-        if (rc != 0) { throw "zanc: LLVM object emission failed with exit code " + rc; }
+        int lrc = Process.RunWithStandardStreams(dir + "/llc.exe", emit);
+        if (lrc != 0) { throw "zanc: LLVM object emission failed with exit code " + lrc; }
     }
 
     static void LinkBundledImage(string dir, string outPath, string objPath, string subsystem,
@@ -536,50 +597,93 @@ public partial class Program {
                                  string importPath, string exportsPath) {
         string lib = dir + "/mingw/lib";
         bool dll = importPath != "";
-        List<string> args = new List<string>();
-        args.Add("-m"); args.Add("i386pep");
-        args.Add("-Bdynamic");
-        if (dll) {
-            args.Add("-shared");
-            args.Add("-e"); args.Add("DllMainCRTStartup");
-            args.Add("--out-implib"); args.Add(importPath);
-            args.Add("--exclude-all-symbols");
-            args.Add(exportsPath);
-        } else {
-            args.Add("--stack"); args.Add("268435456");
-            if (subsystem != "") { args.Add("--subsystem"); args.Add(subsystem); }
+        string workDir = Path.GetDirectoryName(objPath);
+        string llPath = workDir + "/module.ll";
+        bool isOz = File.Exists(llPath + ".oz");
+        if (isOz) { File.Delete(llPath + ".oz"); }
+        bool needsAsyncIo = true;
+        bool hasPthreadShim = false;
+        if (File.Exists(llPath)) {
+            string modIr = File.ReadAllText(llPath);
+            needsAsyncIo = modIr.Contains("@zan_co_sched_") || modIr.Contains("@zan_co_live_")
+                || modIr.Contains("@zan_io_") || modIr.Contains("@zan_net_")
+                || modIr.Contains("@zan_http_") || modIr.Contains("@zan_ws_");
+            hasPthreadShim = !dll && modIr.Contains("define i32 @pthread_once(");
         }
-        args.Add("--gc-sections");
-        if (stripSymbols) {
-            args.Add("-s");
-            args.Add("--icf=safe");
-            args.Add("-O2");
+        bool hasTimerArchive = File.Exists(dir + "/libzantimer.a");
+        bool hasCrashArchive = File.Exists(dir + "/libzancrash.a");
+        string optArchive = "";
+        List<string> optObjs = new List<string>();
+        if (File.Exists(dir + "/zanrt_file.obj")) { optObjs.Add(dir + "/zanrt_file.obj"); }
+        if (!needsAsyncIo && File.Exists(dir + "/zanrt_io.obj")) { optObjs.Add(dir + "/zanrt_io.obj"); }
+        if (!hasTimerArchive && File.Exists(dir + "/zanrt_timer.obj")) { optObjs.Add(dir + "/zanrt_timer.obj"); }
+        if (File.Exists(dir + "/zanrt_sync.obj")) { optObjs.Add(dir + "/zanrt_sync.obj"); }
+        if (File.Exists(dir + "/zanrt_decimal.obj")) { optObjs.Add(dir + "/zanrt_decimal.obj"); }
+        if (File.Exists(dir + "/zan_embed_api.obj")) { optObjs.Add(dir + "/zan_embed_api.obj"); }
+        if (isOz && !hasCrashArchive && File.Exists(dir + "/zanrt_crash.obj")) { optObjs.Add(dir + "/zanrt_crash.obj"); }
+        if (File.Exists(dir + "/zan_inflate.obj")) { optObjs.Add(dir + "/zan_inflate.obj"); }
+        if (optObjs.Count > 0) {
+            string ar = dir + "/llvm-ar.exe";
+            if (!File.Exists(ar)) { throw "zanc: missing bundled archive tool '" + ar + "'"; }
+            optArchive = workDir + "/zanrt_opt.a";
+            List<string> arArgs = new List<string>() { "--format=gnu", "rcsD", optArchive };
+            for (int oi = 0; oi < optObjs.Count; oi = oi + 1) { arArgs.Add(optObjs[oi]); }
+            int arc = Process.RunWithStandardStreams(ar, arArgs);
+            if (arc != 0) {
+                File.Delete(optArchive);
+                throw "zanc: runtime archive creation failed with exit code " + arc;
+            }
         }
-        args.Add("-o"); args.Add(outPath);
-        args.Add("-L" + lib);
-        args.Add(lib + (dll ? "/dllcrt2.o" : "/crt2.o"));
-        args.Add(lib + "/crtbegin.o");
-        args.Add(objPath);
-        args.Add(dir + "/zanrt_file.obj");
-        args.Add(dir + "/zanrt_io.obj");
-        args.Add(dir + "/zanrt_timer.obj");
-        args.Add(dir + "/zanrt_sync.obj");
-        args.Add(dir + "/zanrt_decimal.obj");
-        args.Add(dir + "/zan_embed_api.obj");
-        args.Add(dir + "/zanrt_crash.obj");
-        args.Add(dir + "/zan_inflate.obj");
-        args.Add(dir + "/libzancrypto.a");
-        args.Add("--start-group");
-        for (int i = 0; i < linkInputs.Count; i = i + 1) { args.Add(linkInputs[i]); }
-        args.Add("-lmingw32"); args.Add("-lgcc"); args.Add("-lgcc_eh");
-        args.Add("-lsupc++"); args.Add("-lmoldname"); args.Add("-lmingwex");
-        args.Add("-lmsvcrt"); args.Add("-lkernel32"); args.Add("-lshell32");
-        args.Add("-luser32"); args.Add("-ladvapi32"); args.Add("-lversion");
-        args.Add("-lws2_32"); args.Add("-lbcrypt"); args.Add("-l:libwinpthread.a");
-        args.Add("--end-group");
-        args.Add(lib + "/crtend.o");
-        int rc = Process.RunWithStandardStreams(dir + "/ld.lld.exe", args);
-        if (rc != 0) { throw "zanc: linking failed with exit code " + rc; }
+        try {
+            List<string> args = new List<string>();
+            args.Add("-m"); args.Add("i386pep");
+            args.Add("-Bdynamic");
+            args.Add("--dynamicbase");
+            args.Add("--nxcompat");
+            args.Add("--high-entropy-va");
+            args.Add("--no-insert-timestamp");
+            if (dll) {
+                args.Add("-shared");
+                args.Add("-e"); args.Add("DllMainCRTStartup");
+                args.Add("--out-implib"); args.Add(importPath);
+                args.Add("--exclude-all-symbols");
+                args.Add(exportsPath);
+            } else {
+                args.Add("--stack"); args.Add("268435456");
+                if (subsystem != "") { args.Add("--subsystem"); args.Add(subsystem); }
+            }
+            args.Add("--gc-sections");
+            if (stripSymbols) {
+                args.Add("-s");
+                args.Add("--icf=safe");
+                args.Add("-O2");
+            }
+            args.Add("-o"); args.Add(outPath);
+            args.Add("-L" + lib);
+            args.Add(lib + (dll ? "/dllcrt2.o" : "/crt2.o"));
+            args.Add(lib + "/crtbegin.o");
+            args.Add(objPath);
+            if (needsAsyncIo && File.Exists(dir + "/zanrt_io.obj")) { args.Add(dir + "/zanrt_io.obj"); }
+            if (!isOz && File.Exists(dir + "/zanrt_crash.obj")) { args.Add(dir + "/zanrt_crash.obj"); }
+            if (File.Exists(dir + "/libzancrypto.a")) { args.Add(dir + "/libzancrypto.a"); }
+            args.Add("--start-group");
+            for (int i = 0; i < linkInputs.Count; i = i + 1) { args.Add(linkInputs[i]); }
+            if (hasTimerArchive) { args.Add(dir + "/libzantimer.a"); }
+            if (isOz && hasCrashArchive) { args.Add(dir + "/libzancrash.a"); }
+            if (optArchive != "") { args.Add(optArchive); }
+            args.Add("-lmingw32"); args.Add("-lgcc"); args.Add("-lgcc_eh");
+            args.Add("-lmoldname"); args.Add("-lmingwex");
+            args.Add("-lmsvcrt"); args.Add("-lkernel32"); args.Add("-lshell32");
+            args.Add("-luser32"); args.Add("-ladvapi32"); args.Add("-lversion");
+            args.Add("-lws2_32"); args.Add("-lbcrypt");
+            if (!hasPthreadShim) { args.Add("-l:libwinpthread.a"); }
+            args.Add("--end-group");
+            args.Add(lib + "/crtend.o");
+            int rc = Process.RunWithStandardStreams(dir + "/ld.lld.exe", args);
+            if (rc != 0) { throw "zanc: linking failed with exit code " + rc; }
+        } finally {
+            if (optArchive != "") { File.Delete(optArchive); }
+        }
     }
 
     static void PublishDll(string source, string destination, string importSource, string importDestination,
@@ -615,25 +719,42 @@ public partial class Program {
     }
 
     static void LinkExe(string clang, string outPath, string llPath, string optLevel, string subsystem,
-                        List<string> linkInputs, bool stripSymbols, bool debug) {
+                        List<string> linkInputs, bool stripSymbols, bool debug, bool needsAsyncIo) {
         string exe = Environment.ExeDir();
         string rtDir = exe;
-        if (!File.Exists(rtDir + "/zanrt_sh_rt_file.obj")) {
-            if (File.Exists(exe + "/../zanrt_sh_rt_file.obj")) {
-                rtDir = exe + "/..";
-            } else if (File.Exists(exe + "/../build/zanrt_sh_rt_file.obj")) {
-                rtDir = exe + "/../build";
+        string probeDir = exe;
+        int depth = 0;
+        while (depth < 4 && !File.Exists(rtDir + "/zanrt_sh_rt_file.obj") && !File.Exists(rtDir + "/zanrt_file.obj")) {
+            probeDir = probeDir + "/..";
+            if (File.Exists(probeDir + "/zanrt_sh_rt_file.obj") || File.Exists(probeDir + "/zanrt_file.obj")) {
+                rtDir = probeDir;
+            } else if (File.Exists(probeDir + "/build/zanrt_sh_rt_file.obj") || File.Exists(probeDir + "/build/zanrt_file.obj")) {
+                rtDir = probeDir + "/build";
             }
+            depth = depth + 1;
         }
+        string effOpt = optLevel != null && optLevel.Length > 0 ? optLevel : "-O2";
+        bool isOz = effOpt == "-Oz";
+        string clangDir = Path.GetDirectoryName(clang);
         List<string> args = new List<string>();
-        args.Add(optLevel != null && optLevel.Length > 0 ? optLevel : "-O2");
+        args.Add(effOpt);
         args.Add("-Wno-override-module");
         ProcessResult target = Process.CaptureSafe(clang, new List<string>() { "-print-target-triple" }, 10000);
         if (!target.Ok()) { throw "zanc: cannot determine Clang's Windows target"; }
         List<string> lines = target.Lines();
         if (lines.Count == 0) { throw "zanc: Clang returned no Windows target"; }
         if (lines[0].Contains("-msvc")) {
+            if (clangDir != "" && File.Exists(clangDir + "/lld-link.exe")) {
+                args.Add("-fuse-ld=lld");
+            }
+            if (!debug) { args.Add("-Wl,/BREPRO"); }
             if (stripSymbols) {
+                args.Add("-fms-runtime-lib=dll");
+                args.Add("-Wl,/NODEFAULTLIB:libcmt");
+                args.Add("-Wl,/NODEFAULTLIB:vcruntime");
+                args.Add("-Wl,/DEFAULTLIB:msvcrt.lib");
+                args.Add("-Wl,/DEFAULTLIB:libvcruntime.lib");
+                args.Add("-Wl,/DEFAULTLIB:ucrt.lib");
                 args.Add("-Wl,/OPT:REF");
                 args.Add("-Wl,/OPT:ICF");
             }
@@ -645,6 +766,9 @@ public partial class Program {
             if (stripSymbols) { args.Add("-Wl,-S"); }
             if (debug) { args.Add("-g"); }
         } else {
+            if (clangDir != "" && (File.Exists(clangDir + "/ld.lld.exe") || File.Exists(clangDir + "/ld.lld"))) {
+                args.Add("-fuse-ld=lld");
+            }
             args.Add("-ffunction-sections");
             args.Add("-fdata-sections");
             args.Add("-Wl,--gc-sections");
@@ -653,40 +777,70 @@ public partial class Program {
             if (subsystem != "") { args.Add(subsystem == "windows" ? "-mwindows" : "-mconsole"); }
         }
         args.Add(llPath);
+        List<string> eagerRt = new List<string>();
+        List<string> lazyRt = new List<string>();
+        string cryptoArchive = "";
         if (File.Exists(rtDir + "/zanrt_sh_rt_file.obj")) {
-            args.Add(rtDir + "/zanrt_sh_rt_file.obj");
-            args.Add(rtDir + "/zanrt_sh_rt_io.obj");
-            args.Add(rtDir + "/zanrt_sh_rt_timer.obj");
-            args.Add(rtDir + "/zanrt_sh_rt_decimal.obj");
-            args.Add(rtDir + "/zanrt_sh_rt_sync.obj");
-            args.Add(rtDir + "/zanrt_sh_zan_embed_api.obj");
-            if (File.Exists(rtDir + "/zanrt_sh_rt_crash.obj")) {
-                args.Add(rtDir + "/zanrt_sh_rt_crash.obj");
-            } else if (File.Exists(rtDir + "/zanrt_sh_rt_crash.o")) {
-                args.Add(rtDir + "/zanrt_sh_rt_crash.o");
+            lazyRt.Add(rtDir + "/zanrt_sh_rt_file.obj");
+            if (needsAsyncIo) { eagerRt.Add(rtDir + "/zanrt_sh_rt_io.obj"); }
+            else { lazyRt.Add(rtDir + "/zanrt_sh_rt_io.obj"); }
+            lazyRt.Add(rtDir + "/zanrt_sh_rt_timer.obj");
+            lazyRt.Add(rtDir + "/zanrt_sh_rt_decimal.obj");
+            lazyRt.Add(rtDir + "/zanrt_sh_rt_sync.obj");
+            lazyRt.Add(rtDir + "/zanrt_sh_zan_embed_api.obj");
+            string crashObj = File.Exists(rtDir + "/zanrt_sh_rt_crash.obj")
+                ? rtDir + "/zanrt_sh_rt_crash.obj"
+                : (File.Exists(rtDir + "/zanrt_sh_rt_crash.o") ? rtDir + "/zanrt_sh_rt_crash.o" : "");
+            if (crashObj != "") {
+                if (isOz) { lazyRt.Add(crashObj); }
+                else { eagerRt.Add(crashObj); }
             }
-            args.Add(rtDir + "/libzancrypto_sh.a");
+            cryptoArchive = rtDir + "/libzancrypto_sh.a";
         } else if (File.Exists(rtDir + "/zanrt_file.obj")) {
-            // The host links the M:N worker-pool reactor (zanrt_io_mt) into
-            // every desktop program; the single-thread zanrt_io is the fallback.
             string ioObj = File.Exists(rtDir + "/zanrt_io_mt.obj") ? "zanrt_io_mt.obj" : "zanrt_io.obj";
-            args.Add(rtDir + "/zanrt_file.obj");
-            args.Add(rtDir + "/" + ioObj);
-            args.Add(rtDir + "/zanrt_timer.obj");
-            args.Add(rtDir + "/zanrt_sync.obj");
-            args.Add(rtDir + "/zanrt_decimal.obj");
+            lazyRt.Add(rtDir + "/zanrt_file.obj");
+            if (needsAsyncIo) { eagerRt.Add(rtDir + "/" + ioObj); }
+            else { lazyRt.Add(rtDir + "/" + ioObj); }
+            lazyRt.Add(rtDir + "/zanrt_timer.obj");
+            lazyRt.Add(rtDir + "/zanrt_sync.obj");
+            lazyRt.Add(rtDir + "/zanrt_decimal.obj");
             if (File.Exists(rtDir + "/zan_embed_api.obj")) {
-                args.Add(rtDir + "/zan_embed_api.obj");
+                lazyRt.Add(rtDir + "/zan_embed_api.obj");
             }
-            if (File.Exists(rtDir + "/zanrt_crash.obj")) {
-                args.Add(rtDir + "/zanrt_crash.obj");
-            } else if (File.Exists(rtDir + "/zanrt_crash.o")) {
-                args.Add(rtDir + "/zanrt_crash.o");
+            string crashObj = File.Exists(rtDir + "/zanrt_crash.obj")
+                ? rtDir + "/zanrt_crash.obj"
+                : (File.Exists(rtDir + "/zanrt_crash.o") ? rtDir + "/zanrt_crash.o" : "");
+            if (crashObj != "") {
+                if (isOz) { lazyRt.Add(crashObj); }
+                else { eagerRt.Add(crashObj); }
             }
             if (File.Exists(rtDir + "/libzancrypto.a")) {
-                args.Add(rtDir + "/libzancrypto.a");
+                cryptoArchive = rtDir + "/libzancrypto.a";
             }
         }
+        for (int ei = 0; ei < eagerRt.Count; ei = ei + 1) { args.Add(eagerRt[ei]); }
+        string arBin = "";
+        if (clangDir != "") {
+            if (File.Exists(clangDir + "/llvm-ar.exe")) { arBin = clangDir + "/llvm-ar.exe"; }
+            else if (File.Exists(clangDir + "/llvm-ar")) { arBin = clangDir + "/llvm-ar"; }
+        }
+        string rtLib = "";
+        bool packedRt = false;
+        if (arBin != "" && lazyRt.Count > 0) {
+            rtLib = Path.GetDirectoryName(llPath) + "/zanrt_lazy.lib";
+            List<string> arArgs = new List<string>();
+            arArgs.Add("rcs");
+            arArgs.Add(rtLib);
+            for (int li = 0; li < lazyRt.Count; li = li + 1) { arArgs.Add(lazyRt[li]); }
+            if (Process.RunWithStandardStreams(arBin, arArgs) == 0 && File.Exists(rtLib)) {
+                args.Add(rtLib);
+                packedRt = true;
+            }
+        }
+        if (!packedRt) {
+            for (int li = 0; li < lazyRt.Count; li = li + 1) { args.Add(lazyRt[li]); }
+        }
+        if (cryptoArchive != "") { args.Add(cryptoArchive); }
         int i = 0;
         while (i < linkInputs.Count) {
             args.Add(linkInputs[i]);
@@ -701,7 +855,12 @@ public partial class Program {
         args.Add("-lbcrypt");
         args.Add("-o");
         args.Add(outPath);
-        int rc = Process.RunWithStandardStreams(clang, args);
+        int rc = 0;
+        try {
+            rc = Process.RunWithStandardStreams(clang, args);
+        } finally {
+            if (rtLib != "") { File.Delete(rtLib); }
+        }
         if (rc != 0) {
             throw "zanc: linking failed with exit code " + rc;
         }
@@ -772,6 +931,7 @@ public partial class Program {
         string outPath = "";
         bool hasDashO = false;
         bool emitLib = false;
+        bool emitIr = false;
         bool denyWarnings = false;
         bool diagnosticsJsonl = false;
         bool reportTime = false;
@@ -951,6 +1111,11 @@ public partial class Program {
                 i = i + 1;
                 continue;
             }
+            if (a == "--emit-ir") {
+                emitIr = true;
+                i = i + 1;
+                continue;
+            }
             if (a == "--deny-warnings") {
                 denyWarnings = true;
                 i = i + 1;
@@ -1005,7 +1170,7 @@ public partial class Program {
         int userFileCount = inclPaths.Count;
 
         if (inclPaths.Count == 0) { throw "zanc: no input files"; }
-        bool defaultOutput = !declarationOutput && !hasDashO && !legacyOutput;
+        bool defaultOutput = !declarationOutput && !emitIr && !hasDashO && !legacyOutput;
         if (defaultOutput) {
             if (emitLib) { throw "zanc: --emit-lib requires an output path"; }
             #if WINDOWS
@@ -1015,10 +1180,10 @@ public partial class Program {
             throw "zanc: native output inference is only supported on Windows; specify an IR output with -o";
             #endif
         }
-        string outputExtension = Path.GetExtension(outPath).ToLower();
-        bool isExe = outputExtension == ".exe" && !emitLib;
-        bool isDll = outputExtension == ".dll" && !exportMetadata;
-        bool isArchive = (outputExtension == ".lib" || outputExtension == ".a") && !exportMetadata;
+        string outputExtension = outPath != "" ? Path.GetExtension(outPath).ToLower() : "";
+        bool isExe = !emitIr && outputExtension == ".exe" && !emitLib;
+        bool isDll = !emitIr && outputExtension == ".dll" && !exportMetadata;
+        bool isArchive = !emitIr && (outputExtension == ".lib" || outputExtension == ".a") && !exportMetadata;
         bool linkImage = isExe || isDll;
         bool nativeLibrary = isDll || isArchive;
         if ((linkInputs.Count > 0 || libraryOptions.Count > 0) && !linkImage && !exportMetadata) {
@@ -1182,16 +1347,26 @@ public partial class Program {
                 throw "zanc: compilation failed";
             }
 
+            string preClang = Environment.GetEnvironmentVariable("ZAN_CLANG");
+            string preToolchain = (linkImage || isArchive)
+                ? (!nativeLibrary && preClang != null && File.Exists(preClang) ? "" : BundledToolchain())
+                : "";
             Irgen ig = new Irgen(b, d);
             ig.libOut = emitLib || nativeLibrary;
+            ig.closedWorld = (linkImage && !isDll) || (emitIr && publishing && !emitLib);
+            ig.useWinPthreadShim = preToolchain != "" && linkImage && !isDll
+                && linkInputs.Count == 0 && libraryOptions.Count == 0;
+            ig.runtimeChecks = runtimeChecks;
+            ig.strictRuntime = strictRuntime;
             if (nativeLibrary) {
                 ig.nativeLibraryDependencyLine = explicitSourceCount < fileStarts.Count
                     ? fileStarts[explicitSourceCount] : nextLine;
             }
             #if WINDOWS
             ig.collectNativeImports = linkImage;
-            ig.runtimeChecks = runtimeChecks;
-            ig.strictRuntime = strictRuntime;
+            if (linkImage || isArchive) {
+                ig.targetDataLayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
+            }
             #endif
             ig.arcGuard = arcGuard < 0 ? debug && !publishing : arcGuard == 1;
             ig.arcNet = arcGuard < 0 && publishing;
@@ -1208,11 +1383,15 @@ public partial class Program {
                 if (!d.HasErrors()) { throw "zanc: compilation failed: warnings denied by --deny-warnings"; }
                 throw "zanc: compilation failed";
             }
+            if (emitIr && outPath == "") {
+                Console.Write(ir);
+                return;
+            }
             if (linkImage || isArchive) {
                 string finalPath = Path.GetFullPath(outPath);
                 string outputDir = Path.GetDirectoryName(finalPath);
-                string clang = Environment.GetEnvironmentVariable("ZAN_CLANG");
-                string toolchain = !nativeLibrary && clang != null && File.Exists(clang) ? "" : BundledToolchain();
+                string clang = preClang;
+                string toolchain = preToolchain;
                 string nm = toolchain + "/llvm-nm.exe";
                 if (toolchain == "") {
                     clang = FindClang();
@@ -1246,7 +1425,7 @@ public partial class Program {
                     }
                     File.WriteAllText(llPath, ir);
                     if (toolchain == "") {
-                        LinkExe(clang, imagePath, llPath, optLevel, subsystem, linkInputs, stripSymbols, debug && !stripSymbols);
+                        LinkExe(clang, imagePath, llPath, optLevel, subsystem, linkInputs, stripSymbols, debug && !stripSymbols, ig.usesAsync);
                     } else {
                         if (nativeLibrary) {
                             StringBuilder exports = new StringBuilder();

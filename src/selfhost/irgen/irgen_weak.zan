@@ -29,38 +29,66 @@ partial class Irgen {
     // The weak runtime.  Emitted once per module.
     void EmitWeakRuntime() {
         H("%zan.weak.node = type { i8*, i64, i64* }");
-        H("@zan_weak_head = internal global i8* null");
+        H("@zan_weak_buckets = internal global i8* null");
         H("@zan_weak_lock = internal global i32 0");
         H("@zan_weak_count = internal global i64 0");
-        // ---- the spin lock ----
+        // ---- TTAS acquire/release spin lock ----
         H("define void @zan_weak_acquire() {");
         H("entry:");
         H("  br label %try");
         H("try:");
-        H("  %old = atomicrmw xchg i32* @zan_weak_lock, i32 1 seq_cst");
+        H("  %old = atomicrmw xchg i32* @zan_weak_lock, i32 1 acquire");
         H("  %held = icmp ne i32 %old, 0");
         H("  br i1 %held, label %spin, label %got");
         H("spin:");
-        H("  br label %try");
+        H("  %cur = load atomic i32, i32* @zan_weak_lock monotonic, align 4");
+        H("  %busy = icmp ne i32 %cur, 0");
+        H("  br i1 %busy, label %spin, label %try");
         H("got:");
         H("  ret void");
         H("}");
         H("define void @zan_weak_release() {");
-        H("  %old = atomicrmw xchg i32* @zan_weak_lock, i32 0 seq_cst");
+        H("  store atomic i32 0, i32* @zan_weak_lock release, align 4");
         H("  ret void");
         H("}");
+        // ---- 8192-bucket pointer hash (matches C host irgen_weak.c) ----
+        H("define internal i8** @zan_weak_bucket(i8* %buckets, i64 %addr) alwaysinline {");
+        H("  %sh = lshr i64 %addr, 4");
+        H("  %mx = mul i64 %sh, -7046029254386353131");
+        H("  %ix0 = lshr i64 %mx, 51");
+        H("  %ix = and i64 %ix0, 8191");
+        H("  %arr = bitcast i8* %buckets to [8192 x i8*]*");
+        H("  %bp = getelementptr [8192 x i8*], [8192 x i8*]* %arr, i64 0, i64 %ix");
+        H("  ret i8** %bp");
+        H("}");
         // ---- weak_store(slot, val) ----
-        // The slot leaves the old registration (a slot holds one target at a
-        // time), then takes the new one.
+        // Unregisters old target from its hash bucket (if any) and registers new target.
         H("define void @zan_rt_weak_store(i64* %slot, i64 %val) {");
         H("entry:");
+        H("  %b0 = load atomic i8*, i8** @zan_weak_buckets acquire, align 8");
+        H("  %nob = icmp eq i8* %b0, null");
+        H("  %v0 = icmp eq i64 %val, 0");
+        H("  %noop0 = and i1 %nob, %v0");
+        H("  br i1 %noop0, label %fastz, label %acq");
+        H("fastz:");
+        H("  store i64 0, i64* %slot");
+        H("  ret void");
+        H("acq:");
         H("  call void @zan_weak_acquire()");
-        H("  %headp = bitcast i8** @zan_weak_head to i8**");
+        H("  %old = load i64, i64* %slot");
+        H("  %unch = icmp eq i64 %old, %val");
+        H("  br i1 %unch, label %done, label %chgold");
+        H("chgold:");
+        H("  %hasold = icmp ne i64 %old, 0");
+        H("  br i1 %hasold, label %rmold, label %set");
+        H("rmold:");
+        H("  %b1 = load i8*, i8** @zan_weak_buckets");
+        H("  %obp = call i8** @zan_weak_bucket(i8* %b1, i64 %old)");
         H("  %prevp = alloca i8**");
-        H("  %currp = alloca i8**");
-        H("  store i8** %headp, i8** %prevp");
-        H("  %head = load i8*, i8** @zan_weak_head");
-        H("  store i8* %head, i8** %currp");
+        H("  %currp = alloca i8*");
+        H("  store i8** %obp, i8*** %prevp");
+        H("  %ohead = load i8*, i8** %obp");
+        H("  store i8* %ohead, i8** %currp");
         H("  br label %loop");
         H("loop:");
         H("  %c = load i8*, i8** %currp");
@@ -75,49 +103,57 @@ partial class Irgen {
         H("adv:");
         H("  %nxp = getelementptr %zan.weak.node, %zan.weak.node* %nn, i32 0, i32 0");
         H("  %nx = load i8*, i8** %nxp");
-        H("  store i8** %nxp, i8** %prevp");
+        H("  store i8** %nxp, i8*** %prevp");
         H("  store i8* %nx, i8** %currp");
         H("  br label %loop");
         H("drop:");
         H("  %nxp2 = getelementptr %zan.weak.node, %zan.weak.node* %nn, i32 0, i32 0");
         H("  %nx2 = load i8*, i8** %nxp2");
-        H("  %pp2 = load i8**, i8** %prevp");
+        H("  %pp2 = load i8**, i8*** %prevp");
         H("  store i8* %nx2, i8** %pp2");
         H("  call void @free(i8* %c)");
-        H("  %cnt = atomicrmw sub i64* @zan_weak_count, i64 1 seq_cst");
-        H("  store i8* %nx2, i8** %currp");
-        H("  br label %loop");
+        H("  %cnt = atomicrmw sub i64* @zan_weak_count, i64 1 monotonic");
+        H("  br label %set");
         H("set:");
         H("  store i64 %val, i64* %slot");
         H("  %vnull = icmp eq i64 %val, 0");
-        H("  br i1 %vnull, label %done, label %add");
+        H("  br i1 %vnull, label %done, label %ens");
+        H("ens:");
+        H("  %b2 = load i8*, i8** @zan_weak_buckets");
+        H("  %b2n = icmp eq i8* %b2, null");
+        H("  br i1 %b2n, label %allocb, label %add");
+        H("allocb:");
+        H("  %nb = call i8* @calloc(i64 8192, i64 8)");
+        H("  store atomic i8* %nb, i8** @zan_weak_buckets release, align 8");
+        H("  br label %add");
         H("add:");
+        H("  %b3 = load i8*, i8** @zan_weak_buckets");
+        H("  %nbp = call i8** @zan_weak_bucket(i8* %b3, i64 %val)");
         H("  %node = call i8* @malloc(i64 24)");
         H("  %nn2 = bitcast i8* %node to %zan.weak.node*");
         H("  %f0 = getelementptr %zan.weak.node, %zan.weak.node* %nn2, i32 0, i32 0");
         H("  %f1 = getelementptr %zan.weak.node, %zan.weak.node* %nn2, i32 0, i32 1");
         H("  %f2 = getelementptr %zan.weak.node, %zan.weak.node* %nn2, i32 0, i32 2");
-        H("  %h2 = load i8*, i8** @zan_weak_head");
+        H("  %h2 = load i8*, i8** %nbp");
         H("  store i8* %h2, i8** %f0");
-        H("  store i64 %val, i64** %f1");
+        H("  store i64 %val, i64* %f1");
         H("  store i64* %slot, i64** %f2");
-        H("  store i8* %node, i8** @zan_weak_head");
-        H("  %cnt2 = atomicrmw add i64* @zan_weak_count, i64 1 seq_cst");
+        H("  store atomic i8* %node, i8** %nbp release, align 8");
+        H("  %cnt2 = atomicrmw add i64* @zan_weak_count, i64 1 monotonic");
         H("  br label %done");
         H("done:");
         H("  call void @zan_weak_release()");
         H("  ret void");
         H("}");
-        // ---- nil_all_locked(target) ----
-        // Clear every slot that points at the target and drop those nodes.
-        // The caller holds the lock.
-        H("define void @zan_weak_nil_all_locked(i64 %target) {");
+        // ---- nil_bucket_locked(buckets, target) ----
+        // Clear every slot in target's bucket that points at target and drop those nodes.
+        H("define internal void @zan_weak_nil_all_locked(i8* %buckets, i64 %target) {");
         H("entry:");
-        H("  %headp = bitcast i8** @zan_weak_head to i8**");
+        H("  %bp = call i8** @zan_weak_bucket(i8* %buckets, i64 %target)");
         H("  %prevp = alloca i8**");
-        H("  %currp = alloca i8**");
-        H("  store i8** %headp, i8** %prevp");
-        H("  %head = load i8*, i8** @zan_weak_head");
+        H("  %currp = alloca i8*");
+        H("  store i8** %bp, i8*** %prevp");
+        H("  %head = load i8*, i8** %bp");
         H("  store i8* %head, i8** %currp");
         H("  br label %loop");
         H("loop:");
@@ -127,13 +163,13 @@ partial class Irgen {
         H("check:");
         H("  %nn = bitcast i8* %c to %zan.weak.node*");
         H("  %tp = getelementptr %zan.weak.node, %zan.weak.node* %nn, i32 0, i32 1");
-        H("  %t = load i64, i64** %tp");
+        H("  %t = load i64, i64* %tp");
         H("  %same = icmp eq i64 %t, %target");
         H("  br i1 %same, label %drop, label %adv");
         H("adv:");
         H("  %nxp = getelementptr %zan.weak.node, %zan.weak.node* %nn, i32 0, i32 0");
         H("  %nx = load i8*, i8** %nxp");
-        H("  store i8** %nxp, i8** %prevp");
+        H("  store i8** %nxp, i8*** %prevp");
         H("  store i8* %nx, i8** %currp");
         H("  br label %loop");
         H("drop:");
@@ -142,33 +178,54 @@ partial class Irgen {
         H("  store i64 0, i64* %s");
         H("  %nxp2 = getelementptr %zan.weak.node, %zan.weak.node* %nn, i32 0, i32 0");
         H("  %nx2 = load i8*, i8** %nxp2");
-        H("  %pp2 = load i8**, i8** %prevp");
+        H("  %pp2 = load i8**, i8*** %prevp");
         H("  store i8* %nx2, i8** %pp2");
         H("  call void @free(i8* %c)");
-        H("  %cnt = atomicrmw sub i64* @zan_weak_count, i64 1 seq_cst");
+        H("  %cnt = atomicrmw sub i64* @zan_weak_count, i64 1 monotonic");
         H("  store i8* %nx2, i8** %currp");
         H("  br label %loop");
         H("ret:");
         H("  ret void");
         H("}");
-        // ---- destroy_begin(target) ----
-        // The last strong reference is gone: clear the weak slots that point
-        // at the object and tell the caller whether the object may die.  The
-        // count is 0 when nobody registered a weak slot -- nothing to clear.
-        H("define i1 @zan_rt_weak_destroy_begin(i64 %target) {");
+        // ---- destroy_slow(target) ----
+        H("define internal i1 @zan_weak_destroy_slow(i64 %target) noinline {");
         H("entry:");
-        H("  %cnt = load i64, i64* @zan_weak_count");
-        H("  %empty = icmp eq i64 %cnt, 0");
-        H("  br i1 %empty, label %yes, label %lock");
-        H("lock:");
         H("  call void @zan_weak_acquire()");
-        H("  call void @zan_weak_nil_all_locked(i64 %target)");
         H("  %obj = inttoptr i64 %target to i8*");
         H("  %hdr = getelementptr i8, i8* %obj, i64 -16");
         H("  %rcp = bitcast i8* %hdr to i64*");
-        H("  %rc = load i64, i64* %rcp");
+        H("  %rc = load atomic i64, i64* %rcp acquire, align 8");
         H("  %ok = icmp eq i64 %rc, 0");
+        H("  br i1 %ok, label %clr, label %out");
+        H("clr:");
+        H("  %b = load i8*, i8** @zan_weak_buckets");
+        H("  %hb = icmp ne i8* %b, null");
+        H("  br i1 %hb, label %scan, label %out");
+        H("scan:");
+        H("  call void @zan_weak_nil_all_locked(i8* %b, i64 %target)");
+        H("  br label %out");
+        H("out:");
         H("  call void @zan_weak_release()");
+        H("  ret i1 %ok");
+        H("}");
+        // ---- destroy_begin(target) ----
+        // Fast-path: no weak refs alive OR target's hash bucket is empty -> immediate true.
+        H("define i1 @zan_rt_weak_destroy_begin(i64 %target) {");
+        H("entry:");
+        H("  %cnt = load atomic i64, i64* @zan_weak_count monotonic, align 8");
+        H("  %empty = icmp eq i64 %cnt, 0");
+        H("  br i1 %empty, label %yes, label %chkb");
+        H("chkb:");
+        H("  %b = load atomic i8*, i8** @zan_weak_buckets acquire, align 8");
+        H("  %bn = icmp eq i8* %b, null");
+        H("  br i1 %bn, label %yes, label %prb");
+        H("prb:");
+        H("  %bp = call i8** @zan_weak_bucket(i8* %b, i64 %target)");
+        H("  %hd = load atomic i8*, i8** %bp acquire, align 8");
+        H("  %hn = icmp eq i8* %hd, null");
+        H("  br i1 %hn, label %yes, label %slow");
+        H("slow:");
+        H("  %ok = call i1 @zan_weak_destroy_slow(i64 %target)");
         H("  ret i1 %ok");
         H("yes:");
         H("  ret i1 true");
@@ -187,7 +244,7 @@ partial class Irgen {
         H("  %hdr = getelementptr i8, i8* %p, i64 -16");
         H("  %rcp = bitcast i8* %hdr to i64*");
         H("  %rc = load atomic i64, i64* %rcp monotonic, align 8");
-        H("  %deadrc = icmp eq i64 %rc, 0");
+        H("  %deadrc = icmp sle i64 %rc, 0");
         H("  br i1 %deadrc, label %dead, label %keep");
         H("keep:");
         H("  call void @zretain(i8* %p)");

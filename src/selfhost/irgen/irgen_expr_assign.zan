@@ -197,8 +197,17 @@ partial class Irgen {
                 ExprVal bv = GenBindingValue(e.b, slotTy);
                 if (bv != null) { StoreTo(e.a, bv); return bv; }
             }
+            if (e.a != null && e.a.kind == AK.Ident() && e.b != null && e.b.kind == AK.NewExpr()) {
+                int pli = LocalIdx(e.a.sval);
+                if (pli >= 0 && IsPodStackSlot(locReg[pli]) && !AstMentionsIdent(e.b, e.a.sval)) {
+                    string plt = MapType(locType[pli]);
+                    string dstObj = NT();
+                    L("  " + dstObj + " = load " + plt + ", " + plt + "* " + locReg[pli]);
+                    podConstructTarget = dstObj;
+                }
+            }
             rhs = GenExpr(e.b);
-            StoreTo(e.a, rhs);
+            StoreTo(e.a, rhs, e.b);
             return rhs;
         }
         // S12: check before HoistCompoundSpine rewrites `e.a` to a hoisted temp.
@@ -390,7 +399,7 @@ partial class Irgen {
         }
     }
 
-    void StoreTo(Node lhs, ExprVal v) {
+    void StoreTo(Node lhs, ExprVal v, Node rhsAst = null) {
         if (lhs.kind == AK.TupleExpr()) {
             StoreTupleTo(lhs, v);
             return;
@@ -399,6 +408,17 @@ partial class Irgen {
             int li = LocalIdx(lhs.sval);
             if (li >= 0) {
                 Node lty = locType[li];
+                if (IsPodStackSlot(locReg[li])) {
+                    v = ApplyUserConv(lty, v, false);
+                    string plt = MapType(lty);
+                    string dstObj = NT();
+                    L("  " + dstObj + " = load " + plt + ", " + plt + "* " + locReg[li]);
+                    if (v.op != dstObj && v.op != "null") {
+                        Node sdecl = binder.FindType(lty.sval);
+                        CopyStructInto(dstObj, v.op, sdecl, lty);
+                    }
+                    return;
+                }
                 if (IsNullableValue(lty)) {
                     string place = locReg[li];
                     if ((curAsync || locCell[li] == "") && locBox[li]) {
@@ -411,13 +431,15 @@ partial class Irgen {
                     return;
                 }
                 v = ApplyUserConv(lty, v, false);
-                if (!convApplied) { v = StrSlotConv(lty, v); }
+                bool hadUserConv = convApplied;
+                if (!hadUserConv) { v = StrSlotConv(lty, v); }
                 if (IsStorageRef(locReg[li]) && RefStorage(lty) != MapType(lty)) {
                     StoreStorageRef(locReg[li], lty, v);
                     return;
                 }
-                // a struct is a value: the variable gets its own copy
-                if (NeedsStructCopy(lty, v)) { v = StructCopyTemp(v, lty); }
+                bool freshNew = !hadUserConv && rhsAst != null && rhsAst.kind == AK.NewExpr();
+                // a struct is a value: the variable gets its own copy unless freshly constructed
+                if (!freshNew && NeedsStructCopy(lty, v)) { v = StructCopyTemp(v, lty); }
                 v = NarrowToDeclared(v, lty);
                 string lt = MapType(lty);
                 if ((curAsync || locCell[li] == "") && locBox[li]) {
@@ -431,7 +453,7 @@ partial class Irgen {
                         string old = NT();
                         L("  " + old + " = load " + lt + ", " + lt + "* " + p);
                         L("  store " + lt + " " + sv + ", " + lt + "* " + p);
-                        EmitArcRetain(sv, lty);
+                        if (!TransferTempOwner(v)) { EmitArcRetain(sv, lty); }
                         EmitArcRelease(old, lty);
                     } else {
                         L("  store " + lt + " " + sv + ", " + lt + "* " + p);
@@ -444,12 +466,12 @@ partial class Irgen {
                     L("  " + old + " = load " + vol + lt + ", " + lt + "* " + locReg[li]);
                     string sv = Coerce(v, lt);
                     L("  store " + vol + lt + " " + sv + ", " + lt + "* " + locReg[li]);
-                    EmitArcRetain(sv, lty);
+                    if (!TransferTempOwner(v)) { EmitArcRetain(sv, lty); }
                     EmitArcRelease(old, lty);
                 } else {
                     string sv = Coerce(v, lt);
                     L("  store " + vol + lt + " " + sv + ", " + lt + "* " + locReg[li]);
-                    EmitArcRetainStore(sv, lty, v.ty);
+                    if (!TransferTempOwner(v)) { EmitArcRetainStore(sv, lty, v.ty); }
                 }
                 return;
             }
@@ -553,7 +575,7 @@ partial class Irgen {
             }
             if (ocls != null && ocls.kind == AK.ClassDecl()) {
                 string rt0 = MapType(obj.ty);
-                if (IsPtrLL(rt0)) {
+                if (IsPtrLL(rt0) && !obj.nonNull && !IsProvablyNonNullRecv(lhs.a, obj.op)) {
                     string rn = NT();
                     L("  " + rn + " = icmp eq " + rt0 + " " + obj.op + ", null");
                     int ldo = NL(); int lskip = NL();
@@ -589,12 +611,21 @@ partial class Irgen {
                 // A507② 自举半边（List）：zlist_set 曾无界——OOB 直接写穿
                 // 数据区。调用点守卫（这里才知道行:列）：软诊断 + 跳过调用
                 // （ARC 平衡保持：不进入 zlist_set 就不 retain/release）。
-                string sv0 = StructElemSlot(v, ListElem(obj.ty));
+                Node setEl = ListElem(obj.ty);
+                bool packedSetI32 = IsPackedIntElem(setEl);
+                string sv0 = StructElemSlot(v, setEl);
                 if (runtimeChecks) {
-                    EnsureListSetChkHelper();
                     int ln2 = (lhs != null && lhs.line > 0) ? lhs.line : 0;
                     int cl2 = (lhs != null && lhs.col > 0) ? lhs.col : 0;
-                    L("  call void @zlist_set_chk(i8* " + obj.op + ", i64 " + idx.op + ", i64 " + sv0 + ", i32 " + ln2 + ", i32 " + cl2 + ")");
+                    if (packedSetI32) {
+                        EnsureListSetI32ChkHelper();
+                        L("  call void @zlist_set_i32_chk(i8* " + obj.op + ", i64 " + idx.op + ", i64 " + sv0 + ", i32 " + ln2 + ", i32 " + cl2 + ")");
+                    } else {
+                        EnsureListSetChkHelper();
+                        L("  call void @zlist_set_chk(i8* " + obj.op + ", i64 " + idx.op + ", i64 " + sv0 + ", i32 " + ln2 + ", i32 " + cl2 + ")");
+                    }
+                } else if (packedSetI32) {
+                    L("  call void @zlist_set_i32(i8* " + obj.op + ", i64 " + idx.op + ", i64 " + sv0 + ")");
                 } else {
                     L("  call void @zlist_set(i8* " + obj.op + ", i64 " + idx.op + ", i64 " + sv0 + ")");
                 }

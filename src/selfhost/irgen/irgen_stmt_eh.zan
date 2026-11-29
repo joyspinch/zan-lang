@@ -16,18 +16,18 @@ partial class Irgen {
         if (!ExternSeen("free")) { externDecls.Add("free"); H("declare void @free(i8*)"); }
         if (!ExternSeen("memcpy")) { externDecls.Add("memcpy"); H("declare i8* @memcpy(i8*, i8*, i64)"); }
         // Small-buffer optimization (B-ID199 round4 + zero-leak TLS fast path):
-        // The first 64 handler frames live in inline thread_local storage so
-        // ordinary threads and M:N async workers never heap-allocate (avoiding
-        // a permanent 17.4 KB/thread leak when threads exit and keeping
-        // allocation balance exact). Only nesting deeper than 64 promotes to
-        // heap arrays, freeing previous heap buffers on further growth.
-        H("@__exc_bufs_inline = internal thread_local global [64 x [32 x i64]] zeroinitializer, align 32");
-        H("@zpending_marks_inline = internal thread_local global [64 x i8*] zeroinitializer");
-        H("@zexc_marks_inline = internal thread_local global [64 x i8*] zeroinitializer");
+        // The first 8 handler frames live in inline thread_local storage (2 KB
+        // instead of 17.5 KB in PE/COFF .tls) so ordinary threads and M:N async
+        // workers never heap-allocate and allocation balance stays exact.
+        // Nesting deeper than 8 promotes to heap arrays (floor 64), freeing
+        // previous heap buffers on further growth.
+        H("@__exc_bufs_inline = internal thread_local global [8 x [32 x i64]] zeroinitializer, align 32");
+        H("@zpending_marks_inline = internal thread_local global [8 x i8*] zeroinitializer");
+        H("@zexc_marks_inline = internal thread_local global [8 x i8*] zeroinitializer");
         H("@__exc_bufs_raw = thread_local global i8* null");
         // Grow the handler frame store so slot index need-1 exists: no-op
-        // once @__exc_cap >= need. For initial cap==0 and need<=64, bind the
-        // inline 64-slot TLS buffers with zero mallocs. Otherwise double
+        // once @__exc_cap >= need. For initial cap==0 and need<=8, bind the
+        // inline 8-slot TLS buffers with zero mallocs. Otherwise double
         // (floor 64) on the heap, copy the live prefix, and free old buffers
         // only when they came from the heap (@__exc_bufs_raw != null).
         H("define internal void @__exc_grow(i64 %need) {");
@@ -37,18 +37,18 @@ partial class Irgen {
         H("  br i1 %enough, label %ret, label %check_inline");
         H("check_inline:");
         H("  %uninit = icmp eq i64 %cap, 0");
-        H("  %fits = icmp sle i64 %need, 64");
+        H("  %fits = icmp sle i64 %need, 8");
         H("  %use_inline = and i1 %uninit, %fits");
         H("  br i1 %use_inline, label %init_inline, label %grow");
         H("init_inline:");
-        H("  %ibufs = bitcast [64 x [32 x i64]]* @__exc_bufs_inline to i8*");
-        H("  %ipm = bitcast [64 x i8*]* @zpending_marks_inline to i8*");
-        H("  %ixm = bitcast [64 x i8*]* @zexc_marks_inline to i8*");
+        H("  %ibufs = bitcast [8 x [32 x i64]]* @__exc_bufs_inline to i8*");
+        H("  %ipm = bitcast [8 x i8*]* @zpending_marks_inline to i8*");
+        H("  %ixm = bitcast [8 x i8*]* @zexc_marks_inline to i8*");
         H("  store i8* %ibufs, i8** @__exc_bufs");
         H("  store i8* null, i8** @__exc_bufs_raw");
         H("  store i8* %ipm, i8** @zpending_marks");
         H("  store i8* %ixm, i8** @zexc_marks");
-        H("  store i64 64, i64* @__exc_cap");
+        H("  store i64 8, i64* @__exc_cap");
         H("  ret void");
         H("grow:");
         H("  %dbl = mul i64 %cap, 2");
@@ -787,8 +787,174 @@ partial class Irgen {
         EmitRaise();
     }
 
+    bool IsPrimScalarTy(Node ty) {
+        if (ty == null || ty.ival != 0 || IsNullable(ty) || ty.kids.Count > 0) { return false; }
+        string s = ty.sval;
+        return s == "int" || s == "long" || s == "uint" || s == "ulong"
+            || s == "short" || s == "ushort" || s == "byte" || s == "sbyte"
+            || s == "float" || s == "double" || s == "bool" || s == "char" || s == "nint";
+    }
+
+    bool IsPrimOperand(Node e, List<string> safeLocals) {
+        if (e == null) { return false; }
+        int k = e.kind;
+        if (k == AK.IntLit() || k == AK.FloatLit() || k == AK.BoolLit() || k == AK.CharLit()) {
+            return true;
+        }
+        if (k == AK.Ident()) {
+            return safeLocals != null && Contains(safeLocals, e.sval)
+                && (e.type == null || IsPrimScalarTy(e.type));
+        }
+        return e.type == null || IsPrimScalarTy(e.type);
+    }
+
+    bool ExprMayThrow(Node e, List<string> safeLocals) {
+        if (e == null) { return false; }
+        int k = e.kind;
+        if (k == AK.IntLit() || k == AK.FloatLit() || k == AK.BoolLit()
+            || k == AK.CharLit() || k == AK.StringLit() || k == AK.NullLit()
+            || k == AK.ThisExpr()) {
+            return false;
+        }
+        if (k == AK.Ident()) {
+            return safeLocals == null || !Contains(safeLocals, e.sval);
+        }
+        if (k == AK.Unary()) {
+            if (!IsPrimOperand(e.a, safeLocals)) { return true; }
+            if (e.op == TK.PlusPlus() || e.op == TK.MinusMinus()) {
+                if (e.a == null || e.a.kind != AK.Ident() || safeLocals == null || !Contains(safeLocals, e.a.sval)) {
+                    return true;
+                }
+            }
+            return ExprMayThrow(e.a, safeLocals);
+        }
+        if (k == AK.PostfixUnary()) {
+            if (e.a == null || e.a.kind != AK.Ident() || safeLocals == null || !Contains(safeLocals, e.a.sval)
+                || !IsPrimOperand(e.a, safeLocals)) {
+                return true;
+            }
+            return false;
+        }
+        if (k == AK.Binary()) {
+            if (!IsPrimOperand(e.a, safeLocals) || !IsPrimOperand(e.b, safeLocals)) { return true; }
+            if (e.op == TK.Slash() || e.op == TK.Percent()) {
+                bool isFlt = (e.type != null && (e.type.sval == "float" || e.type.sval == "double"))
+                    || (e.a != null && e.a.type != null && (e.a.type.sval == "float" || e.a.type.sval == "double"));
+                if (!isFlt && (e.b == null || e.b.kind != AK.IntLit() || e.b.ival <= 0)) {
+                    return true;
+                }
+            }
+            return ExprMayThrow(e.a, safeLocals) || ExprMayThrow(e.b, safeLocals);
+        }
+        if (k == AK.Assignment()) {
+            if (e.a == null || e.a.kind != AK.Ident() || safeLocals == null || !Contains(safeLocals, e.a.sval)) {
+                return true;
+            }
+            if (!IsPrimOperand(e.a, safeLocals) || !IsPrimOperand(e.b, safeLocals)) { return true; }
+            if (e.op == TK.SlashEq() || e.op == TK.PercentEq() || e.op == TK.QQEq()) { return true; }
+            return ExprMayThrow(e.b, safeLocals);
+        }
+        if (k == AK.Conditional()) {
+            return ExprMayThrow(e.a, safeLocals) || ExprMayThrow(e.b, safeLocals) || ExprMayThrow(e.c, safeLocals);
+        }
+        if (k == AK.CastExpr()) {
+            if (!IsPrimScalarTy(e.type) || !IsPrimOperand(e.a, safeLocals)) { return true; }
+            return ExprMayThrow(e.a, safeLocals);
+        }
+        return true;
+    }
+
+    void AddSafeScalarDecls(Node s, List<string> safeLocals) {
+        if (s == null || safeLocals == null || s.kind != AK.VarDecl()) { return; }
+        Node ty = s.type != null ? s.type : (s.b != null ? s.b.type : null);
+        if (s.sval != "" && !IsBindingTy(ty) && (ty == null && s.b != null && IsPrimOperand(s.b, safeLocals) || IsPrimScalarTy(ty))) {
+            if (!Contains(safeLocals, s.sval)) { safeLocals.Add(s.sval); }
+        }
+        int i = 0;
+        while (i < s.kids.Count) {
+            AddSafeScalarDecls(s.kids[i], safeLocals);
+            i = i + 1;
+        }
+    }
+
+    bool StmtMayThrow(Node s, List<string> safeLocals) {
+        if (s == null) { return false; }
+        int k = s.kind;
+        if (k == AK.Block()) {
+            int mark = safeLocals != null ? safeLocals.Count : 0;
+            int i = 0;
+            while (i < s.kids.Count) {
+                if (StmtMayThrow(s.kids[i], safeLocals)) {
+                    while (safeLocals != null && safeLocals.Count > mark) { safeLocals.RemoveAt(safeLocals.Count - 1); }
+                    return true;
+                }
+                i = i + 1;
+            }
+            while (safeLocals != null && safeLocals.Count > mark) { safeLocals.RemoveAt(safeLocals.Count - 1); }
+            return false;
+        }
+        if (k == AK.VarDecl()) {
+            Node ty = s.type != null ? s.type : (s.b != null ? s.b.type : null);
+            if (IsBindingTy(ty)) { return true; }
+            if (ty != null && !IsPrimScalarTy(ty)) { return true; }
+            if (s.b != null && ExprMayThrow(s.b, safeLocals)) { return true; }
+            if (safeLocals != null && s.sval != "" && !Contains(safeLocals, s.sval)) {
+                safeLocals.Add(s.sval);
+            }
+            int i = 0;
+            while (i < s.kids.Count) {
+                if (StmtMayThrow(s.kids[i], safeLocals)) { return true; }
+                i = i + 1;
+            }
+            return false;
+        }
+        if (k == AK.ExprStmt()) { return ExprMayThrow(s.a, safeLocals); }
+        if (k == AK.IfStmt()) {
+            return ExprMayThrow(s.a, safeLocals) || StmtMayThrow(s.b, safeLocals) || StmtMayThrow(s.c, safeLocals);
+        }
+        if (k == AK.WhileStmt() || k == AK.DoWhileStmt()) {
+            return ExprMayThrow(s.a, safeLocals) || StmtMayThrow(s.b, safeLocals);
+        }
+        if (k == AK.ForStmt()) {
+            int mark = safeLocals != null ? safeLocals.Count : 0;
+            bool bad = StmtMayThrow(s.a, safeLocals) || ExprMayThrow(s.b, safeLocals)
+                || (s.c != null && (s.c.kind == AK.ExprStmt() || s.c.kind == AK.Block()
+                    ? StmtMayThrow(s.c, safeLocals) : ExprMayThrow(s.c, safeLocals)))
+                || StmtMayThrow(s.d, safeLocals);
+            while (safeLocals != null && safeLocals.Count > mark) { safeLocals.RemoveAt(safeLocals.Count - 1); }
+            return bad;
+        }
+        if (k == AK.BreakStmt() || k == AK.ContinueStmt()) { return false; }
+        return true;
+    }
+
+    List<string> BuildCurSafeScalarLocals() {
+        List<string> res = new List<string>();
+        int i = locName.Count - 1;
+        List<string> shadowed = new List<string>();
+        while (i >= 0) {
+            string nm = locName[i];
+            if (nm != "" && !Contains(res, nm) && !Contains(shadowed, nm)) {
+                if (!locBox[i] && !locRef[i] && IsPrimScalarTy(locType[i])) {
+                    res.Add(nm);
+                } else {
+                    shadowed.Add(nm);
+                }
+            }
+            i = i - 1;
+        }
+        return res;
+    }
+
     // try { } catch (T e) { } finally { } — setjmp/longjmp based
     void GenTry(Node s) {
+        if (!curAsync && s.c == null) {
+            List<string> safeLocals = BuildCurSafeScalarLocals();
+            if (!StmtMayThrow(s.a, safeLocals)) {
+                GenStmt(s.a);
+                return;
+            }
+        }
         string buf = EmitExcPush();
         if (curAsync) {
             EmitAsyncHcAdd(1);

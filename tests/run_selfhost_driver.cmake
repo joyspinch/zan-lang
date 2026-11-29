@@ -44,14 +44,18 @@ reject_cli(target_flag_value "option '--target' requires a value" --target --aut
 reject_cli(target_cross "target 'wasm32-wasi' is not supported" --target wasm32-wasi)
 reject_cli(target_invalid "target 'batch4-invalid' is not supported" --target batch4-invalid)
 reject_cli(embed_missing "option '--embed' requires a value" --embed)
-foreach(flag IN ITEMS -c -S --emit-ir)
+foreach(flag IN ITEMS -c -S)
   string(MAKE_C_IDENTIFIER "${flag}" name)
-  if(flag STREQUAL "--emit-ir")
-    reject_cli("reject_${name}" "unknown option '${flag}'" "${flag}")
-  else()
-    reject_cli("reject_${name}" "option '${flag}' is not supported" "${flag}")
-  endif()
+  reject_cli("reject_${name}" "option '${flag}' is not supported" "${flag}")
 endforeach()
+
+execute_process(COMMAND "${GEN1}" "${_clean}" --auto-stdlib --emit-ir
+  WORKING_DIRECTORY "${_root}" RESULT_VARIABLE emit_ir_rc
+  OUTPUT_VARIABLE emit_ir_stdout ERROR_VARIABLE emit_ir_stderr TIMEOUT 45)
+string(FIND "${emit_ir_stdout}" "define " emit_ir_found)
+if(NOT "${emit_ir_rc}" STREQUAL "0" OR emit_ir_found EQUAL -1)
+  message(FATAL_ERROR "emit_ir: expected LLVM IR on stdout, rc=${emit_ir_rc}\n${emit_ir_stderr}")
+endif()
 
 foreach(mode IN ITEMS host warning deny clean_deny initializer_clean_deny)
   set(_out "${OUTDIR}/${mode}.ll")

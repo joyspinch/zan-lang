@@ -51,6 +51,7 @@ partial class Irgen {
         // its define line through its closing '}' at column 0)
         List<int> defStart = new List<int>();
         List<int> defEnd = new List<int>();
+        List<string> defNames = new List<string>();
         MethIndex defs = new MethIndex();
         List<int> reached = new List<int>();
         int i = 0;
@@ -67,11 +68,22 @@ partial class Irgen {
                 defs.Add(nm, defStart.Count);
                 defStart.Add(st);
                 defEnd.Add(i);
+                defNames.Add(nm);
                 reached.Add(0);
             }
             i = i + 1;
         }
         if (defStart.Count == 0) { return modText; }
+
+        bool pruneVslots = closedWorld && !libOut;
+        Dictionary<int, string> vtLineMap = pruneVslots ? new Dictionary<int, string>() : null;
+        Dictionary<string, string> slotTargets = pruneVslots ? BuildPruneSlotTargets() : null;
+        Dictionary<string, bool> liveVtSeen = pruneVslots ? new Dictionary<string, bool>() : null;
+        List<string> liveVtList = pruneVslots ? new List<string>() : null;
+        Dictionary<string, bool> liveDispSeen = pruneVslots ? new Dictionary<string, bool>() : null;
+        List<string> liveDispCls = pruneVslots ? new List<string>() : null;
+        List<int> liveDispSlots = pruneVslots ? new List<int>() : null;
+        Dictionary<string, bool> keptSlots = pruneVslots ? new Dictionary<string, bool>() : null;
 
         // Collect roots from outside the function bodies, then add the
         // entry and the hooks referenced by the linked runtime.
@@ -87,8 +99,17 @@ partial class Irgen {
             }
             int ls = lineStart[i];
             int ll = lineLen[i];
+            if (pruneVslots) {
+                string vtSym = TopVtableSym(modText, ls, ll);
+                if (vtSym != "") {
+                    vtLineMap[i] = vtSym;
+                    i = i + 1;
+                    continue;
+                }
+            }
             if (!(ll >= 8 && (int)modText[ls] == 100 && modText.Substring(ls, 8) == "declare ")) {
                 CollectHeadRefs(modText.Substring(ls, ll), names);
+                if (pruneVslots) { ScanPruneVtables(names, liveVtSeen, liveVtList); }
                 QueueDefinitions(names, defs, reached, pending);
             }
             i = i + 1;
@@ -107,13 +128,30 @@ partial class Irgen {
         QueueDefinitions(names, defs, reached, pending);
 
         int wi = 0;
-        while (wi < pending.Count) {
-            int bi = pending[wi];
-            wi = wi + 1;
-            int from = lineStart[defStart[bi]];
-            int to = lineStart[defEnd[bi]] + lineLen[defEnd[bi]];
-            CollectHeadRefs(modText.Substring(from, to - from), names);
-            QueueDefinitions(names, defs, reached, pending);
+        int vtCursor = 0;
+        int dispCursor = 0;
+        while (wi < pending.Count || (pruneVslots && (vtCursor < liveVtList.Count || dispCursor < liveDispCls.Count))) {
+            while (wi < pending.Count) {
+                int bi = pending[wi];
+                wi = wi + 1;
+                if (pruneVslots) {
+                    RecordFnVirtDispatches(defNames[bi], liveDispSeen, liveDispCls, liveDispSlots);
+                }
+                int from = lineStart[defStart[bi]];
+                int to = lineStart[defEnd[bi]] + lineLen[defEnd[bi]];
+                CollectHeadRefs(modText.Substring(from, to - from), names);
+                if (pruneVslots) { ScanPruneVtables(names, liveVtSeen, liveVtList); }
+                QueueDefinitions(names, defs, reached, pending);
+            }
+            if (pruneVslots && (vtCursor < liveVtList.Count || dispCursor < liveDispCls.Count)) {
+                ActivateVtableSlots(liveVtList, vtCursor, liveDispCls, liveDispSlots, dispCursor,
+                    slotTargets, keptSlots, names);
+                vtCursor = liveVtList.Count;
+                dispCursor = liveDispCls.Count;
+                if (names.Count > 0) {
+                    QueueDefinitions(names, defs, reached, pending);
+                }
+            }
         }
 
         // rebuild the module: append contiguous kept byte ranges instead of
@@ -146,6 +184,16 @@ partial class Irgen {
                 defIdx = defIdx + 1;
                 continue;
             }
+            if (pruneVslots && vtLineMap.ContainsKey(i)) {
+                if (keepFrom >= 0) {
+                    result.Append(modText.Substring(keepFrom, keepTo - keepFrom));
+                    keepFrom = -1;
+                }
+                result.Append(RewritePrunedVtableLine(modText.Substring(lineStart[i], lineLen[i]), vtLineMap[i], keptSlots));
+                result.Append("\n");
+                i = i + 1;
+                continue;
+            }
             int segStart2 = lineStart[i];
             int segEnd2 = segStart2 + lineLen[i];
             if (segEnd2 < modLen && (int)modText[segEnd2] == 10) { segEnd2 = segEnd2 + 1; }
@@ -157,6 +205,139 @@ partial class Irgen {
             result.Append(modText.Substring(keepFrom, keepTo - keepFrom));
         }
         return result.ToString();
+    }
+
+    Dictionary<string, string> BuildPruneSlotTargets() {
+        Dictionary<string, string> map = new Dictionary<string, string>();
+        int i = 0;
+        while (i < sinitDispatchTables.Count) {
+            string key = sinitDispatchTables[i] + "|" + sinitDispatchSlots[i];
+            if (!map.ContainsKey(key)) { map[key] = sinitVtableTargets[i]; }
+            i = i + 1;
+        }
+        return map;
+    }
+
+    string TopVtableSym(string modText, int ls, int ll) {
+        if (ll < 14 || (int)modText[ls] != 64) { return ""; }
+        string line = modText.Substring(ls, ll);
+        int eqAt = line.IndexOf(" = global [");
+        if (eqAt <= 1) { return ""; }
+        string sym = line.Substring(1, eqAt - 1);
+        return vtableOwnerCls.ContainsKey(sym) ? sym : "";
+    }
+
+    void ScanPruneVtables(List<string> names, Dictionary<string, bool> seen, List<string> outList) {
+        int i = 0;
+        while (i < names.Count) {
+            string nm = names[i];
+            if (vtableOwnerCls.ContainsKey(nm) && !seen.ContainsKey(nm)) {
+                seen[nm] = true;
+                outList.Add(nm);
+            }
+            i = i + 1;
+        }
+    }
+
+    void RecordFnVirtDispatches(string fnName, Dictionary<string, bool> seen,
+    List<string> outCls, List<int> outSlots) {
+        if (!fnVirtDispatches.ContainsKey(fnName)) { return; }
+        List<int> dlist = fnVirtDispatches[fnName];
+        int i = 0;
+        while (i < dlist.Count) {
+            int dc = dlist[i];
+            i = i + 1;
+            if (dc < 0 || dc >= sinitDispatchTargets.Count || sinitDispatchTargets[dc] != "") { continue; }
+            Node rty = sinitDispatchTypes[dc];
+            Node rcls = rty != null ? binder.FindType(rty.sval) : null;
+            int slot = rcls != null ? VSlotIndexM(rcls, sinitDispatchMethods[dc]) : -1;
+            if (slot < 0) { continue; }
+            string key = rcls.sval + "|" + slot;
+            if (!seen.ContainsKey(key)) {
+                seen[key] = true;
+                outCls.Add(rcls.sval);
+                outSlots.Add(slot);
+            }
+        }
+    }
+
+    void ActivateVtableSlots(List<string> vtList, int vtFrom, List<string> dispCls, List<int> dispSlots,
+    int dispFrom, Dictionary<string, string> slotTargets, Dictionary<string, bool> keptSlots, List<string> names) {
+        int vi = 0;
+        while (vi < vtList.Count) {
+            string vtSym = vtList[vi];
+            string vtCls = vtableOwnerCls[vtSym];
+            int di = vi < vtFrom ? dispFrom : 0;
+            while (di < dispCls.Count) {
+                string rcls = dispCls[di];
+                int slot = dispSlots[di];
+                if (vtCls == rcls || binder.IsAssignableFrom(rcls, vtCls)) {
+                    string skey = vtSym + "|" + slot;
+                    if (!keptSlots.ContainsKey(skey)) {
+                        keptSlots[skey] = true;
+                        if (slotTargets.ContainsKey(skey)) {
+                            names.Add(slotTargets[skey]);
+                        }
+                    }
+                }
+                di = di + 1;
+            }
+            vi = vi + 1;
+        }
+    }
+
+    string RewritePrunedVtableLine(string line, string vtSym, Dictionary<string, bool> keptSlots) {
+        int eqAt = line.IndexOf(" = global [");
+        if (eqAt < 0) { return line; }
+        int arrEnd = line.IndexOf("] [", eqAt);
+        if (arrEnd < 0) { return line; }
+        string arrTy = line.Substring(eqAt + 10, arrEnd - (eqAt + 10) + 1);
+        int elemStart = arrEnd + 3;
+        int elemEnd = line.Length - 1;
+        if (elemEnd <= elemStart) {
+            return "@" + vtSym + " = internal global " + arrTy + " zeroinitializer";
+        }
+        List<string> elems = new List<string>();
+        int depth = 0;
+        int start = elemStart;
+        int p = elemStart;
+        while (p < elemEnd) {
+            int ch = (int)line[p];
+            if (ch == 40) { depth = depth + 1; }
+            else if (ch == 41) { depth = depth - 1; }
+            else if (ch == 44 && depth == 0) {
+                elems.Add(line.Substring(start, p - start));
+                p = p + 1;
+                if (p < elemEnd && (int)line[p] == 32) { p = p + 1; }
+                start = p;
+                continue;
+            }
+            p = p + 1;
+        }
+        elems.Add(line.Substring(start, elemEnd - start));
+        bool anyKept = false;
+        int si = 0;
+        while (si < elems.Count) {
+            if (keptSlots.ContainsKey(vtSym + "|" + si) && elems[si] != "i8* null") {
+                anyKept = true;
+                break;
+            }
+            si = si + 1;
+        }
+        if (!anyKept) {
+            return "@" + vtSym + " = internal global " + arrTy + " zeroinitializer";
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.Append("@"); sb.Append(vtSym); sb.Append(" = internal global "); sb.Append(arrTy); sb.Append(" [");
+        si = 0;
+        while (si < elems.Count) {
+            if (si > 0) { sb.Append(", "); }
+            if (keptSlots.ContainsKey(vtSym + "|" + si)) { sb.Append(elems[si]); }
+            else { sb.Append("i8* null"); }
+            si = si + 1;
+        }
+        sb.Append("]");
+        return sb.ToString();
     }
 
     void QueueDefinitions(List<string> names, MethIndex defs, List<int> reached, List<int> pending) {

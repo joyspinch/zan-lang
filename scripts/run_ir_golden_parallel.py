@@ -179,6 +179,15 @@ def _diff_summary(expected_text, actual_text):
     return added, removed, changed
 
 
+def _case_helpers(case_dir, case):
+    extras = []
+    for suffix in (".zan", "_item.zan"):
+        helper = Path(case_dir) / "helpers" / (case + suffix)
+        if helper.is_file():
+            extras.append(str(helper))
+    return extras
+
+
 def _run_case(case, args, normalizer):
     src = Path(args.case_dir) / (case + ".zan")
     if not src.is_file():
@@ -187,7 +196,7 @@ def _run_case(case, args, normalizer):
     ll_path = Path(args.outdir) / (case + ".ll")
     if ll_path.exists():
         ll_path.unlink()
-    cmd = [args.gen1, str(ll_path), str(src)]
+    cmd = [args.gen1, str(ll_path), str(src)] + _case_helpers(args.case_dir, case)
     try:
         proc = subprocess.run(
             cmd, cwd=args.workdir, stdout=subprocess.PIPE,

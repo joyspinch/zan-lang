@@ -233,103 +233,7 @@ public partial class Checker {
             return;
         }
         if (k == AK.CallInit()) { CheckCallInitItems(n); return; }
-        if (k == AK.NewExpr()) {
-            // anonymous new has no type node: it only appears inside query
-            // expression lambdas, which the Linq expression model captures
-            // before this walk; member collection initializer bundles
-            // (e.g. `member = { ... }`, ival == 2) also carry no type node.
-            if (n.type == null) {
-                if (n.ival == 2) {
-                    int j = 0;
-                    while (j < n.kids.Count) {
-                        Node it = n.kids[j];
-                        if (it.kind == AK.Assignment()) {
-                            CheckExpr(it.b);
-                        } else {
-                            CheckExpr(it);
-                        }
-                        j = j + 1;
-                    }
-                    return;
-                }
-                diags.Error("anonymous types are only supported in database query lambdas", n.line, n.col);
-                return;
-            }
-            // 类型参数不能实例化（**标量**形态）：类型参数没有构造器，
-            // 只能造出一个 null 引用——运行期第一次成员访问就崩进程。
-            // 数组形态 `new T[n]` 不在此列（ival == 1）：元素类型在实例化
-            // 时被替换，是合法的。
-            if (n.ival == 0 && binder.IsTypeParam(n.type.sval)
-                && (TypeParamInScope(n.type.sval) || binder.FindType(n.type.sval) == null)) {
-                if (!TypeParamHasNew(n.type.sval)) {
-                    diags.Error("[E2057] cannot instantiate a type parameter '" + n.type.sval + "'", n.line, n.col);
-                    return;
-                }
-            }
-            CheckType(n.type);
-            if (n.ival == 1) { CheckErasedArrayOperation(n.type, n.line, n.col); }
-            CheckExpr(n.b);
-            Node ctor = null;
-            bool isDel = false;
-            if (n.type != null) {
-                if (binder.IsDelegateName(n.type.sval)) {
-                    isDel = true;
-                } else {
-                    Node cls = ClassOf(n.type);
-                    if (cls != null) {
-                        Node ctorNode = n;
-                        if (n.ival == 2 && n.op > 0) {
-                            ctorNode = new Node(AK.NewExpr());
-                            ctorNode.type = n.type; ctorNode.line = n.line; ctorNode.col = n.col;
-                            int ci = 0;
-                            while (ci < n.op && ci < n.kids.Count) { ctorNode.Add(n.kids[ci]); ci = ci + 1; }
-                        }
-                        ctor = MethodGroupCtor(cls, ctorNode);
-                        if (ctor == null) { ctor = binder.FindCtor(cls); }
-                    }
-                }
-            }
-            int prevInCall = inCallArgs;
-            inCallArgs = inCallArgs + 1;
-            int i = 0;
-            while (i < n.kids.Count) {
-                Node it = n.kids[i];
-                // object initializer `Field = v`: the lhs names a field of the
-                // new type, not a local, so only the value is checked here.
-                if (n.ival == 2 && i >= n.op && it.kind == AK.Assignment()) {
-                    Node saved = curTargetType;
-                    Node memTy = it.a != null ? binder.MemberType(n.type, it.a.sval) : null;
-                    curTargetType = memTy;
-                    CheckExpr(it.b);
-                    if (memTy != null && it.b != null) {
-                        Node valTy = InferType(it.b);
-                        CheckNarrowing(memTy, it.b, valTy, "object initializer", it.line, it.col);
-                        CheckAssignable(memTy, valTy, it.b.kind == AK.NullLit(),
-                            "object initializer", it.line, it.col);
-                    }
-                    curTargetType = saved;
-                } else {
-                    Node prevArgTarget = curTargetType;
-                    if (isDel) {
-                        curTargetType = n.type;
-                    } else if (ctor != null) {
-                        curTargetType = CallParamType(ctor, n, i, n.type);
-                    }
-                    if (curTargetType != null && binder.DelegateIsAsync(curTargetType.sval) && it != null && it.kind == AK.Lambda()) {
-                        diags.Error("[E3104] cannot convert a lambda to async delegate '" + curTargetType.sval
-                            + "': a lambda is not a coroutine; assign an async method group instead", it.line, it.col);
-                    }
-                    CheckExpr(it);
-                    if (!isDel && ctor != null && n.ival == 0) {
-                        CheckNullValueTypeArg(curTargetType, it, n.type, n.type.sval, i, true);
-                    }
-                    curTargetType = prevArgTarget;
-                }
-                i = i + 1;
-            }
-            inCallArgs = prevInCall;
-            return;
-        }
+        if (k == AK.NewExpr()) { CheckNewExpr(n); return; }
         if (k == AK.CastExpr()) {
             CheckType(n.type);
             Node prevCastTarget = curTargetType;
@@ -465,6 +369,239 @@ public partial class Checker {
             while (i < n.kids.Count) { CheckExpr(n.kids[i]); i = i + 1; }
             return;
         }
+    }
+
+    void CheckInitElem(Node targetTy, Node expr, string what) {
+        Node saved = curTargetType;
+        curTargetType = targetTy;
+        CheckExpr(expr);
+        if (targetTy != null && expr != null) {
+            Node valTy = InferType(expr);
+            CheckNarrowing(targetTy, expr, valTy, what, expr.line, expr.col);
+            CheckAssignable(targetTy, valTy, expr.kind == AK.NullLit(), what, expr.line, expr.col);
+        }
+        curTargetType = saved;
+    }
+
+    void CheckArrayDimExpr(Node dim) {
+        if (dim == null) { return; }
+        Node saved = curTargetType;
+        curTargetType = null;
+        CheckExpr(dim);
+        curTargetType = saved;
+        Node dt = InferType(dim);
+        if (dt != null && dt.sval != "" && dt.sval != "var" && !binder.IsTypeParam(dt.sval)) {
+            if (dt.ival != 0 || dt.op == 1 || !IsIntegralTypeName(dt.sval)) {
+                diags.Error("[E2024] cannot convert '" + TyDisplay(dt)
+                    + "' to 'int' in array size: no implicit conversion", dim.line, dim.col);
+            }
+        }
+    }
+
+    void CheckBuiltinListNew(Node n) {
+        Node lelem = n.type.kids[0];
+        int prevInCall = inCallArgs;
+        inCallArgs = inCallArgs + 1;
+        int i = 0;
+        while (i < n.kids.Count) {
+            Node it = n.kids[i];
+            if (i < n.op) {
+                if (n.op == 1) {
+                    Node saved = curTargetType;
+                    curTargetType = (it != null && it.kind == AK.Lambda()) ? lelem : null;
+                    CheckExpr(it);
+                    curTargetType = saved;
+                    Node argTy = InferType(it);
+                    if (argTy != null && argTy.ival == 0
+                        && (argTy.sval == "List" || argTy.sval == "System.Collections.Generic.List")
+                        && argTy.kids.Count == 1) {
+                        CheckAssignable(lelem, argTy.kids[0], false, "list copy constructor", it.line, it.col);
+                    } else if (argTy != null && argTy.ival >= 1 && Node.ArrRankAt(argTy.arrRanks, 0) == 1) {
+                        Node ael = MkType(argTy.sval); ael.kids = argTy.kids;
+                        ael.ival = argTy.ival - 1;
+                        ael.op = ael.ival == 0 ? (argTy.elemNullable ? 1 : 0) : 0;
+                        ael.elemNullable = argTy.elemNullable;
+                        ael.arrRanks = Node.ArrRankDrop(argTy.arrRanks);
+                        CheckAssignable(lelem, ael, false, "list array constructor", it.line, it.col);
+                    } else if (argTy != null && argTy.ival == 0 && argTy.op == 0 && IsIntegralTypeName(argTy.sval)) {
+                        // Valid integer capacity constructor: new List<T>(capacity)
+                    } else if (n.ival == 0) {
+                        CheckNarrowing(lelem, it, argTy, "list initializer", it.line, it.col);
+                        CheckAssignable(lelem, argTy, it != null && it.kind == AK.NullLit(),
+                            "list initializer", it.line, it.col);
+                    } else if (argTy != null && argTy.sval != "" && argTy.sval != "var" && !binder.IsTypeParam(argTy.sval)) {
+                        diags.Error("[E2063] List<T> constructor expects an integer capacity, List<T>, or T[] argument, got '"
+                            + TyDisplay(argTy) + "'", it.line, it.col);
+                    }
+                } else if (n.ival == 2) {
+                    Node saved = curTargetType;
+                    curTargetType = null;
+                    CheckExpr(it);
+                    curTargetType = saved;
+                    if (i == 0) {
+                        diags.Error("[E2063] List<T> constructor takes at most 1 argument before '{...}'", it.line, it.col);
+                    }
+                } else {
+                    CheckInitElem(lelem, it, "list initializer");
+                }
+            } else {
+                CheckInitElem(lelem, it, "list initializer");
+            }
+            i = i + 1;
+        }
+        inCallArgs = prevInCall;
+    }
+
+    void CheckBuiltinDictNew(Node n) {
+        Node kTy = n.type.kids[0];
+        Node vTy = n.type.kids[1];
+        int prevInCall = inCallArgs;
+        inCallArgs = inCallArgs + 1;
+        int i = 0;
+        while (i < n.kids.Count) {
+            Node it = n.kids[i];
+            if (i < n.op) {
+                Node saved = curTargetType;
+                curTargetType = null;
+                CheckExpr(it);
+                curTargetType = saved;
+                if (n.op == 1) {
+                    Node argTy = InferType(it);
+                    if (argTy != null && argTy.sval != "" && argTy.sval != "var" && !binder.IsTypeParam(argTy.sval)) {
+                        bool isCap = argTy.ival == 0 && argTy.op == 0 && IsIntegralTypeName(argTy.sval);
+                        bool isDict = argTy.ival == 0 && (argTy.sval == "Dictionary" || argTy.sval == "System.Collections.Generic.Dictionary");
+                        if (isDict) {
+                            CheckAssignable(n.type, argTy, false, "dictionary constructor", it.line, it.col);
+                        } else if (!isCap) {
+                            diags.Error("[E2063] Dictionary<K, V> constructor expects an integer capacity, got '"
+                                + TyDisplay(argTy) + "'", it.line, it.col);
+                        }
+                    }
+                } else if (i == 0) {
+                    diags.Error("[E2063] Dictionary<K, V> constructor takes at most 1 argument", it.line, it.col);
+                }
+            } else if (it != null && it.kind == AK.TupleExpr() && it.op == 1 && it.kids.Count == 2) {
+                CheckInitElem(kTy, it.kids[0], "dictionary initializer");
+                CheckInitElem(vTy, it.kids[1], "dictionary initializer");
+            } else {
+                CheckExpr(it);
+                diags.Error("[E2063] Dictionary<K, V> collection initializer expects '{ key, value }' pairs",
+                    it != null ? it.line : n.line, it != null ? it.col : n.col);
+            }
+            i = i + 1;
+        }
+        inCallArgs = prevInCall;
+    }
+
+    void CheckNewExpr(Node n) {
+        if (n.type == null) {
+            if (n.ival == 2) {
+                int j = 0;
+                while (j < n.kids.Count) {
+                    Node it = n.kids[j];
+                    if (it.kind == AK.Assignment()) { CheckExpr(it.b); }
+                    else { CheckExpr(it); }
+                    j = j + 1;
+                }
+                return;
+            }
+            diags.Error("anonymous types are only supported in database query lambdas", n.line, n.col);
+            return;
+        }
+        if (n.ival == 0 && binder.IsTypeParam(n.type.sval)
+            && (TypeParamInScope(n.type.sval) || binder.FindType(n.type.sval) == null)) {
+            if (!TypeParamHasNew(n.type.sval)) {
+                diags.Error("[E2057] cannot instantiate a type parameter '" + n.type.sval + "'", n.line, n.col);
+                return;
+            }
+        }
+        CheckType(n.type);
+        if (n.ival == 1) {
+            CheckErasedArrayOperation(n.type, n.line, n.col);
+            CheckArrayDimExpr(n.b);
+            string rkl = n.arrRanks != null ? n.arrRanks : "";
+            int rk = Node.ArrRankAt(rkl, 0);
+            int ndimkids = rk > 1 ? rk - 1 : 0;
+            Node ot = InferType(n);
+            Node arrElemTy = null;
+            if (ot != null && ot.ival >= 1) {
+                arrElemTy = MkType(ot.sval); arrElemTy.kids = ot.kids;
+                arrElemTy.ival = ot.ival - 1;
+                arrElemTy.op = arrElemTy.ival == 0 ? (ot.elemNullable ? 1 : 0) : 0;
+                arrElemTy.elemNullable = ot.elemNullable;
+                arrElemTy.arrRanks = Node.ArrRankDrop(ot.arrRanks);
+            }
+            int ai = 0;
+            while (ai < n.kids.Count) {
+                if (ai < ndimkids) { CheckArrayDimExpr(n.kids[ai]); }
+                else { CheckInitElem(arrElemTy, n.kids[ai], "array initializer"); }
+                ai = ai + 1;
+            }
+            return;
+        }
+        CheckExpr(n.b);
+        if (n.type.ival == 0 && (n.type.sval == "List" || n.type.sval == "System.Collections.Generic.List")
+            && n.type.kids.Count == 1) {
+            CheckBuiltinListNew(n);
+            return;
+        }
+        if (n.type.ival == 0 && (n.type.sval == "Dictionary" || n.type.sval == "System.Collections.Generic.Dictionary")
+            && n.type.kids.Count == 2) {
+            CheckBuiltinDictNew(n);
+            return;
+        }
+        Node ctor = null;
+        bool isDel = false;
+        if (binder.IsDelegateName(n.type.sval)) {
+            isDel = true;
+        } else {
+            Node cls = ClassOf(n.type);
+            if (cls != null) {
+                Node ctorNode = n;
+                if (n.ival == 2 && n.op > 0) {
+                    ctorNode = new Node(AK.NewExpr());
+                    ctorNode.type = n.type; ctorNode.line = n.line; ctorNode.col = n.col;
+                    int ci = 0;
+                    while (ci < n.op && ci < n.kids.Count) { ctorNode.Add(n.kids[ci]); ci = ci + 1; }
+                }
+                ctor = MethodGroupCtor(cls, ctorNode);
+                if (ctor == null) { ctor = binder.FindCtor(cls); }
+            }
+        }
+        int prevInCall = inCallArgs;
+        inCallArgs = inCallArgs + 1;
+        int i = 0;
+        while (i < n.kids.Count) {
+            Node it = n.kids[i];
+            if (n.ival == 2 && i >= n.op && it.kind == AK.Assignment()) {
+                Node saved = curTargetType;
+                Node memTy = it.a != null ? binder.MemberType(n.type, it.a.sval) : null;
+                curTargetType = memTy;
+                CheckExpr(it.b);
+                if (memTy != null && it.b != null) {
+                    Node valTy = InferType(it.b);
+                    CheckNarrowing(memTy, it.b, valTy, "object initializer", it.line, it.col);
+                    CheckAssignable(memTy, valTy, it.b.kind == AK.NullLit(),
+                        "object initializer", it.line, it.col);
+                }
+                curTargetType = saved;
+            } else {
+                Node prevArgTarget = curTargetType;
+                if (isDel) { curTargetType = n.type; }
+                else if (ctor != null) { curTargetType = CallParamType(ctor, n, i, n.type); }
+                if (curTargetType != null && binder.DelegateIsAsync(curTargetType.sval) && it != null && it.kind == AK.Lambda()) {
+                    diags.Error("[E3104] cannot convert a lambda to async delegate '" + curTargetType.sval
+                        + "': a lambda is not a coroutine; assign an async method group instead", it.line, it.col);
+                }
+                CheckExpr(it);
+                if (!isDel && ctor != null && n.ival == 0) {
+                    CheckNullValueTypeArg(curTargetType, it, n.type, n.type.sval, i, true);
+                }
+                curTargetType = prevArgTarget;
+            }
+            i = i + 1;
+        }
+        inCallArgs = prevInCall;
     }
 
     void CheckSwitchExpr(Node n) {

@@ -299,11 +299,25 @@ partial class Irgen {
         if (!ExternSeen("strncmp")) { externDecls.Add("strncmp"); H("declare i32 @strncmp(i8*, i8*, i64)"); }
     }
 
+    string curProvenListVar;
+    string curProvenListIv;
+
+    void EmitListAddSlot(string listOp, Node elemTy, string sv) {
+        if (IsPackedIntElem(elemTy)) {
+            L("  call void @zlist_add_i32(i8* " + listOp + ", i64 " + sv + ")");
+        } else if (ListSlotOwnership(elemTy) == 0) {
+            L("  call void @zlist_add_val(i8* " + listOp + ", i64 " + sv + ")");
+        } else {
+            L("  call void @zlist_add(i8* " + listOp + ", i64 " + sv + ")");
+        }
+    }
+
     ExprVal EmitListMethod(ExprVal recv, string name, Node e) {
         if (name == "Add") {
             ExprVal v = GenExpr(e.kids[0]);
-            string sv = StructElemSlot(v, ListElem(recv.ty));
-            L("  call void @zlist_add(i8* " + recv.op + ", i64 " + sv + ")");
+            Node addElem = ListElem(recv.ty);
+            string sv = StructElemSlot(v, addElem);
+            EmitListAddSlot(recv.op, addElem, sv);
             return new ExprVal("0", MkType("void"));
         }
         if (name == "get_Count" || name == "Count") {
@@ -366,7 +380,11 @@ partial class Irgen {
             L("  br i1 " + c + ", label %L" + lend + ", label %L" + lb);
             Label(lb);
             string slot = NT();
-            L("  " + slot + " = call i64 @zlist_get(i8* " + recv.op + ", i64 " + ci + ")");
+            if (IsPackedIntElem(elemTy)) {
+                L("  " + slot + " = call i64 @zlist_get_i32(i8* " + recv.op + ", i64 " + ci + ")");
+            } else {
+                L("  " + slot + " = call i64 @zlist_get(i8* " + recv.op + ", i64 " + ci + ")");
+            }
             string place = ArrayPlace(arr, ci, storage);
             if (storage != "i64") {
                 StoreInlineArrayElement(place, elemTy, storage, FromSlot(slot, elemTy));
@@ -418,7 +436,7 @@ partial class Irgen {
                 string place = ArrayPlace(other.op, ci, storage);
                 ExprVal elemVal = LoadArrayElement(place, elemTy, storage);
                 string sv = StructElemSlot(elemVal, listElemTy);
-                L("  call void @zlist_add(i8* " + recv.op + ", i64 " + sv + ")");
+                EmitListAddSlot(recv.op, listElemTy, sv);
                 string ni = NT();
                 L("  " + ni + " = add i64 " + ci + ", 1");
                 L("  store i64 " + ni + ", i64* " + idx);
@@ -828,11 +846,15 @@ partial class Irgen {
                 }
             }
             ExprVal nl = GenStr("\n");
-            L("  call void @zsb_append(i8* " + recv.op + ", i8* " + nl.op + ")");
+            L("  call void @zsb_append_bytes(i8* " + recv.op + ", i8* " + nl.op + ", i64 1)");
             return recv;
         }
         if (name == "Append") {
-            ExprVal a = GenExpr(e.kids[0]);
+            Node argExpr = e.kids[0];
+            if (TryEmitFastSbAppend(recv.op, argExpr)) {
+                return recv;
+            }
+            ExprVal a = GenExpr(argExpr);
             if (a.ty != null && a.ty.sval == "StringView") {
                 string pp = NT();
                 L("  " + pp + " = getelementptr %StringView, %StringView* " + a.op + ", i32 0, i32 0");
@@ -883,6 +905,132 @@ partial class Irgen {
         // receiver itself": the program would silently get wrong answers.
         diags.Error("string builder method '" + name + "' is not supported by the self-hosted compiler yet", e.line, e.col);
         return recv;
+    }
+
+    bool sbAppendI64Emitted;
+    bool sbAppendU64Emitted;
+
+    void EnsureSbAppendI64Helper() {
+        if (sbAppendI64Emitted) { return; }
+        sbAppendI64Emitted = true;
+        EnsureStrFmtI64StkHelper();
+        StringBuilder sb = new StringBuilder();
+        sb.Append("define internal void @zsb_append_i64(i8* %p, i64 %v) {\n");
+        sb.Append("entry:\n");
+        sb.Append("  %stk = alloca [8 x i64], align 8\n");
+        sb.Append("  %sp = getelementptr inbounds [8 x i64], [8 x i64]* %stk, i64 0, i64 0\n");
+        sb.Append("  %s = call i8* @zstr_fmt_i64_stk(i64* %sp, i64 %v)\n");
+        sb.Append("  %lp = getelementptr i8, i8* %s, i64 -16\n");
+        sb.Append("  %lp64 = bitcast i8* %lp to i64*\n");
+        sb.Append("  %slen = load i64, i64* %lp64\n");
+        sb.Append("  call void @zsb_append_bytes(i8* %p, i8* %s, i64 %slen)\n");
+        sb.Append("  ret void\n");
+        sb.Append("}\n");
+        deferred.Append(sb.ToString());
+    }
+
+    void EnsureSbAppendU64Helper() {
+        if (sbAppendU64Emitted) { return; }
+        sbAppendU64Emitted = true;
+        EnsureStrFmtU64StkHelper();
+        StringBuilder sb = new StringBuilder();
+        sb.Append("define internal void @zsb_append_u64(i8* %p, i64 %v) {\n");
+        sb.Append("entry:\n");
+        sb.Append("  %stk = alloca [8 x i64], align 8\n");
+        sb.Append("  %sp = getelementptr inbounds [8 x i64], [8 x i64]* %stk, i64 0, i64 0\n");
+        sb.Append("  %s = call i8* @zstr_fmt_u64_stk(i64* %sp, i64 %v)\n");
+        sb.Append("  %lp = getelementptr i8, i8* %s, i64 -16\n");
+        sb.Append("  %lp64 = bitcast i8* %lp to i64*\n");
+        sb.Append("  %slen = load i64, i64* %lp64\n");
+        sb.Append("  call void @zsb_append_bytes(i8* %p, i8* %s, i64 %slen)\n");
+        sb.Append("  ret void\n");
+        sb.Append("}\n");
+        deferred.Append(sb.ToString());
+    }
+
+    bool IsSignedIntSbTy(Node ty) {
+        if (ty == null || ty.ival != 0 || IsNullable(ty) || ty.kids.Count > 0) { return false; }
+        string s = ty.sval;
+        return s == "int" || s == "long" || s == "short" || s == "sbyte" || s == "nint";
+    }
+
+    bool IsUnsignedIntSbTy(Node ty) {
+        if (ty == null || ty.ival != 0 || IsNullable(ty) || ty.kids.Count > 0) { return false; }
+        string s = ty.sval;
+        return s == "uint" || s == "ulong" || s == "ushort" || s == "byte";
+    }
+
+    Node ResolveSbArgTy(Node e) {
+        if (e == null) { return null; }
+        if (e.type != null) { return e.type; }
+        if (e.kind == AK.IntLit()) { return MkType("long"); }
+        if (e.kind == AK.Ident() && e.sval != "") {
+            int li = LocalIdx(e.sval);
+            if (li >= 0) { return locType[li]; }
+        }
+        if (e.kind == AK.MemberAccess() && (e.sval == "Count" || e.sval == "Length")) {
+            return MkType("int");
+        }
+        return null;
+    }
+
+    bool TryEmitFastSbAppend(string sbOp, Node argExpr) {
+        if (argExpr == null) { return false; }
+        if (argExpr.kind == AK.StringLit()) {
+            List<int> bytes = DecodeStr(argExpr.sval);
+            if (bytes.Count == 0) { return true; }
+            ExprVal sl = GenStr(argExpr.sval);
+            L("  call void @zsb_append_bytes(i8* " + sbOp + ", i8* " + sl.op + ", i64 " + bytes.Count + ")");
+            return true;
+        }
+        if (argExpr.kind == AK.Call() && argExpr.kids.Count == 0
+            && argExpr.a != null && argExpr.a.kind == AK.MemberAccess()
+            && argExpr.a.sval == "ToString" && argExpr.a.a != null) {
+            Node inner = argExpr.a.a;
+            Node ity = ResolveSbArgTy(inner);
+            if (IsSignedIntSbTy(ity)) {
+                EnsureSbAppendI64Helper();
+                ExprVal iv = GenExpr(inner);
+                L("  call void @zsb_append_i64(i8* " + sbOp + ", i64 " + iv.op + ")");
+                return true;
+            }
+            if (IsUnsignedIntSbTy(ity)) {
+                EnsureSbAppendU64Helper();
+                ExprVal uv = GenExpr(inner);
+                string uop = uv.op;
+                if (ity.sval != "ulong") {
+                    string masked = NT();
+                    if (ity.sval == "uint") { L("  " + masked + " = and i64 " + uop + ", 4294967295"); }
+                    else if (ity.sval == "ushort") { L("  " + masked + " = and i64 " + uop + ", 65535"); }
+                    else { L("  " + masked + " = and i64 " + uop + ", 255"); }
+                    uop = masked;
+                }
+                L("  call void @zsb_append_u64(i8* " + sbOp + ", i64 " + uop + ")");
+                return true;
+            }
+        }
+        Node aty = ResolveSbArgTy(argExpr);
+        if (IsSignedIntSbTy(aty)) {
+            EnsureSbAppendI64Helper();
+            ExprVal iv = GenExpr(argExpr);
+            L("  call void @zsb_append_i64(i8* " + sbOp + ", i64 " + iv.op + ")");
+            return true;
+        }
+        if (IsUnsignedIntSbTy(aty)) {
+            EnsureSbAppendU64Helper();
+            ExprVal uv = GenExpr(argExpr);
+            string uop = uv.op;
+            if (aty.sval != "ulong") {
+                string masked = NT();
+                if (aty.sval == "uint") { L("  " + masked + " = and i64 " + uop + ", 4294967295"); }
+                else if (aty.sval == "ushort") { L("  " + masked + " = and i64 " + uop + ", 65535"); }
+                else { L("  " + masked + " = and i64 " + uop + ", 255"); }
+                uop = masked;
+            }
+            L("  call void @zsb_append_u64(i8* " + sbOp + ", i64 " + uop + ")");
+            return true;
+        }
+        return false;
     }
 
 }

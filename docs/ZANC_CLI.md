@@ -480,7 +480,7 @@ GUI 或常驻进程用 `--no-run` 只做编译诊断，或用 `--timeout` 给出
 | `--diag <text\|json>` | `text` | 编译期诊断输出格式。`json` 为 JSON Lines（字段契约见 §1.8），供 AI/工具直接消费；非法值报错退出 2。钉：`diag_json_fixit` |
 | `--dump-tokens` | — | 词法 token 后退出 |
 | `--dump-ast` | — | 打印语法树后继续编译 |
-| `--emit-ir` | — | IR 到 stdout 后退出，不链接 |
+| `--emit-ir` | — | IR 到 stdout 后退出，不链接（C 宿主与自举编译器均支持） |
 | `zanc --compile-ir <input.ll> -o <object>` | `-O2` | 将 LLVM IR 优化并编译为对象文件。可用 `--target <LLVM triple>` 指定目标，以及 `-O0` 至 `-O3`、`-Os`、`-Oz` 选择优化等级 |
 | `--emit-symbols <f>` / `--gen-meta <f>` | — | 输出索引/元数据后退出（IDE/LSP 用） |
 | `--gen-meta-bodies` | 关 | 配合 `--gen-meta` 输出类型来源标记 `from_stdlib`、`from_package`，以及方法体中的调用和 `typeof` 表达式 `body_expressions`。元数据在名字解析后、类型检查前导出 |

@@ -80,6 +80,10 @@ partial class Irgen {
     bool strFromU64Emitted;
     bool strFmtI64Emitted;
     bool strFmtF64Emitted;
+    bool strFmtI64StkEmitted;
+    bool strFmtU64StkEmitted;
+    List<string> podStackSlots;
+    string podConstructTarget;
     bool hasTaskProfile;
     bool hasPendingCallArm;
     public int tmp;
@@ -243,6 +247,8 @@ partial class Irgen {
     public List<string> sinitDispatchTables;
     public List<int> sinitDispatchSlots;
     public List<string> sinitVtableTargets;
+    public Dictionary<string, string> vtableOwnerCls;
+    public Dictionary<string, List<int>> fnVirtDispatches;
     public List<Node> sinitReflectTypes;
     public List<string> sinitReflectTargets;
     public List<string> sinitExportRoots;
@@ -302,6 +308,9 @@ partial class Irgen {
     int demandSi;
     int demandReflPos;
     public bool collectNativeImports;
+    public bool closedWorld;
+    public bool useWinPthreadShim;
+    public string targetDataLayout;
     Dictionary<string, Node> nativeExterns;
     public List<NativeImport> liveNativeExterns;
     public List<string> liveNativeDefinitions;
@@ -410,6 +419,10 @@ partial class Irgen {
         strFromU64Emitted = false;
         strFmtI64Emitted = false;
         strFmtF64Emitted = false;
+        strFmtI64StkEmitted = false;
+        strFmtU64StkEmitted = false;
+        podStackSlots = new List<string>();
+        podConstructTarget = "";
         hasTaskProfile = false;
         hasPendingCallArm = false;
         deferred = new StringBuilder(); lamCount = 0;
@@ -471,6 +484,8 @@ partial class Irgen {
         sinitDispatchTables = new List<string>();
         sinitDispatchSlots = new List<int>();
         sinitVtableTargets = new List<string>();
+        vtableOwnerCls = new Dictionary<string, string>();
+        fnVirtDispatches = new Dictionary<string, List<int>>();
         sinitReflectTypes = new List<Node>();
         sinitReflectTargets = new List<string>();
         sinitExportRoots = new List<string>();
@@ -899,11 +914,14 @@ partial class Irgen {
         hasTaskProfile = HasExternSymbol(unit, "zan_task_profile_begin");
         string exeDir = Environment.ExeDir();
         hostWin = exeDir.Length >= 2 && exeDir.Substring(1, 1) == ":";
+        if (targetDataLayout != null && targetDataLayout != "") {
+            H("target datalayout = \"" + targetDataLayout + "\"");
+        }
         if (debug) { StartDebugModule(); }
         CollectTParams(unit);
         H("declare i32 @printf(i8*, ...)");
-        H("declare i8* @malloc(i64)");
-        H("declare i8* @calloc(i64, i64)");
+        H("declare noalias i8* @malloc(i64)");
+        H("declare noalias i8* @calloc(i64, i64)");
         H("declare i8* @realloc(i8*, i64)");
         H("declare void @free(i8*)");
         H("declare i64 @strlen(i8*)");
@@ -933,9 +951,9 @@ partial class Irgen {
             H("declare i64 @_setmode(i64, i64)");
             H("declare i32 @zan_utf8_argv(i32*, i8***)");
         }
-        H("declare void @longjmp(i8*, i32)");
+        H("declare void @longjmp(i8*, i32) noreturn");
         H("declare i8* @llvm.frameaddress.p0(i32)");
-        H("declare void @exit(i32)");
+        H("declare void @exit(i32) noreturn");
         H("declare i64 @atoi(i8*)");
         SeedExternBuiltins();
         // B-ID211: decide once, before any emission, whether the GC probe
@@ -1120,8 +1138,10 @@ partial class Irgen {
         phaseStart = Program.ReportPhase(reportTime, "IR static initialization", phaseStart);
         if (!libOut || collectNativeImports) {
             moduleText = PruneDeadCode(moduleText);
-            Program.ReportPhase(reportTime, "IR pruning", phaseStart);
+            phaseStart = Program.ReportPhase(reportTime, "IR pruning", phaseStart);
         }
+        moduleText = OptimizeModuleIR(moduleText);
+        Program.ReportPhase(reportTime, "IR middle-end opt", phaseStart);
         if (debug) { moduleText = moduleText + debugMetadata.ToString(); }
         return moduleText;
     }
@@ -1522,9 +1542,18 @@ partial class Irgen {
 
     bool IsStatic(Node m) { return (m.mods / MOD.Static()) - ((m.mods / MOD.Static()) / 2) * 2 == 1; }
 
+    bool curFnHasGoto;
+    Dictionary<string, bool> nonNullLocals;
+    Dictionary<string, Node> exactLocalTypes;
+    List<string> curSafeLocals;
+
     void StartFn() {
         tmp = 0; lbl = 0; term = false;
         curFnHasTry = false;
+        curFnHasGoto = false;
+        nonNullLocals = new Dictionary<string, bool>();
+        exactLocalTypes = new Dictionary<string, Node>();
+        curSafeLocals = new List<string>();
         syncPendingReturn = "";
         syncFlow = new SyncFlowContext();
         catchExcOwner = new List<string>();
@@ -1538,6 +1567,8 @@ partial class Irgen {
         locCell = new List<string>();
         locRef = new List<bool>();
         locOpaque = new List<bool>();
+        podStackSlots = new List<string>();
+        podConstructTarget = "";
         capNames = new List<string>();
         locSeq = 0;
         stmtTemps = new List<string>();
@@ -1554,8 +1585,20 @@ partial class Irgen {
     }
 
     void ScanFlowLabels(Node body) {
+        curSafeLocals = new List<string>();
+        if (curMethodNode != null && curMethodNode.kids != null) {
+            int pi = 0;
+            while (pi < curMethodNode.kids.Count) {
+                Node pk = curMethodNode.kids[pi];
+                if (pk.kind == AK.Param() && pk.ival == 0 && pk.sval != "" && IsPrimScalarTy(pk.type)) {
+                    curSafeLocals.Add(pk.sval);
+                }
+                pi = pi + 1;
+            }
+        }
         List<Node> jumps = new List<Node>();
         CollectFlowLabels(body, null, null, jumps);
+        curFnHasGoto = jumps.Count > 0;
         int i = 0;
         while (i < jumps.Count) {
             Node jump = jumps[i];
@@ -1572,6 +1615,11 @@ partial class Irgen {
 
     void CollectFlowLabels(Node s, Node region, Node owner, List<Node> jumps) {
         if (s == null || s.kind == AK.Lambda()) { return; }
+        int savedSafe = curSafeLocals != null ? curSafeLocals.Count : 0;
+        bool restoreScope = s.kind == AK.Block() || s.kind == AK.ForStmt() || s.kind == AK.ForeachStmt();
+        if (s.kind == AK.VarDecl() && curSafeLocals != null) {
+            AddSafeScalarDecls(s, curSafeLocals);
+        }
         if (s.kind == AK.LabelStmt()) {
             syncFlow.labels.Add(s);
             syncFlow.labelRegions.Add(region);
@@ -1579,14 +1627,29 @@ partial class Irgen {
         } else if (s.kind == AK.GotoStmt()) {
             jumps.Add(s);
         } else if (s.kind == AK.TryStmt()) {
-            curFnHasTry = true;
+            int tryMark = curSafeLocals != null ? curSafeLocals.Count : 0;
+            if (s.c != null || StmtMayThrow(s.a, curSafeLocals)) {
+                curFnHasTry = true;
+            }
+            while (curSafeLocals != null && curSafeLocals.Count > tryMark) {
+                curSafeLocals.RemoveAt(curSafeLocals.Count - 1);
+            }
             CollectFlowLabels(s.a, s.a, owner, jumps);
+            while (curSafeLocals != null && curSafeLocals.Count > tryMark) {
+                curSafeLocals.RemoveAt(curSafeLocals.Count - 1);
+            }
             Node clause = s.b;
             while (clause != null) {
                 CollectFlowLabels(clause.a, clause.a, owner, jumps);
+                while (curSafeLocals != null && curSafeLocals.Count > tryMark) {
+                    curSafeLocals.RemoveAt(curSafeLocals.Count - 1);
+                }
                 clause = clause.b;
             }
             CollectFlowLabels(s.c, s.c, s.c, jumps);
+            while (curSafeLocals != null && curSafeLocals.Count > tryMark) {
+                curSafeLocals.RemoveAt(curSafeLocals.Count - 1);
+            }
             return;
         } else if (s.kind == AK.LockStmt()) {
             CollectFlowLabels(s.b, s.b, owner, jumps);
@@ -1601,6 +1664,11 @@ partial class Irgen {
         CollectFlowLabels(s.b, region, owner, jumps);
         CollectFlowLabels(s.c, region, owner, jumps);
         CollectFlowLabels(s.d, region, owner, jumps);
+        if (restoreScope && curSafeLocals != null) {
+            while (curSafeLocals.Count > savedSafe) {
+                curSafeLocals.RemoveAt(curSafeLocals.Count - 1);
+            }
+        }
     }
 
     int FlowLabelIndex(Node site) {
