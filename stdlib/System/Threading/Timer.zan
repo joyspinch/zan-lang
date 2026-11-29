@@ -2,7 +2,7 @@ using System;
 
 namespace System.Threading;
 
-// 周期定时器：Start 注册到共享定时器线程（约每 10ms 轮询触发到期回调），Stop 注销。
+// 周期定时器：Start 注册到共享定时器线程（按最近到期时间事件驱动等待，零固定轮询），Stop 注销。
 // 回调在共享线程上执行，应保持简短或转交其他线程。
 public class Timer : IDisposable {
     int intervalMs;
@@ -40,6 +40,8 @@ public class Timer : IDisposable {
         bool startPump = !Timer.pumpRunning;
         if (startPump) {
             Timer.pumpRunning = true;
+        } else {
+            Timer.WakePumpLocked();
         }
         Mutex.Unlock(Timer.lockHandle);
         if (startPump) {
@@ -80,6 +82,9 @@ public class Timer : IDisposable {
                 }
                 i = i + 1;
             }
+        }
+        if (Timer.pumpRunning && (Timer.timers == null || Timer.timers.Count == 0)) {
+            Timer.WakePumpLocked();
         }
         Mutex.Unlock(Timer.lockHandle);
     }
@@ -128,29 +133,54 @@ public class Timer : IDisposable {
         return r;
     }
 
-    // 共享泵的一个同步批次。临时列表和回调引用在方法返回时释放，
-    // 不留到 Sleep/空注册表退出路径，避免 Stop 后仍由后台线程保活。
-    private static bool PumpBatch() {
+    // 在持有 lockHandle 时唤醒共享泵，确保二元信号量语义（最多挂起 1 个许可）。
+    private static void WakePumpLocked() {
+        if (!Timer.wakePending && Timer.wakeSem != 0) {
+            Timer.wakePending = true;
+            Semaphore.Release(Timer.wakeSem);
+        }
+    }
+
+    // 共享泵的一个同步批次：
+    //   返回 < 0 表示注册表已空、泵线程退出；
+    //   返回 == 0 表示本轮执行了回调，立即复核下一到期时间（不引入人工延迟）；
+    //   返回 > 0 表示距最近到期定时器的精确等待毫秒数（无到期时不分配 due 列表）。
+    private static int PumpBatch() {
         Mutex.Lock(Timer.lockHandle);
         if (Timer.timers == null || Timer.timers.Count == 0) {
+            if (Timer.wakePending && Timer.wakeSem != 0) {
+                Semaphore.WaitFor(Timer.wakeSem, 0);
+                Timer.wakePending = false;
+            }
             Timer.pumpRunning = false;
             Mutex.Unlock(Timer.lockHandle);
-            return false;
+            return -1;
         }
         long now = Timer.Now();
-        List<Timer> due = new List<Timer>();
+        List<Timer> due = null;
+        long minWait = 60000L;
         int i = Timer.timers.Count - 1;
         while (i >= 0) {
             Timer t = Timer.timers[i];
-            if (t.running && now >= t.nextDue) {
-                t.nextDue = now + t.intervalMs;
-                t.tickCount = t.tickCount + 1;
-                t.pendingTicks = t.pendingTicks + 1;
-                due.Add(t);
+            if (t.running) {
+                if (now >= t.nextDue) {
+                    t.nextDue = now + t.intervalMs;
+                    t.tickCount = t.tickCount + 1;
+                    t.pendingTicks = t.pendingTicks + 1;
+                    if (due == null) { due = new List<Timer>(); }
+                    due.Add(t);
+                } else {
+                    long rem = t.nextDue - now;
+                    if (rem < minWait) { minWait = rem; }
+                }
             }
             i = i - 1;
         }
         Mutex.Unlock(Timer.lockHandle);
+        if (due == null) {
+            if (minWait < 1L) { minWait = 1L; }
+            return (int)minWait;
+        }
         int j = due.Count - 1;
         while (j >= 0) {
             Timer t = due[j];
@@ -170,12 +200,27 @@ public class Timer : IDisposable {
             }
             j = j - 1;
         }
-        return true;
+        return 0;
     }
 
-    // 共享泵线程体：批次不跨 sleep；最后一个 StopAsync 等其退出。
+    // 共享泵线程体：按最近到期时间事件驱动阻塞，Start/Stop 立即唤醒；最后一个 StopAsync 等其退出。
     private static void Pump() {
-        while (Timer.PumpBatch()) { Thread.Sleep(10); }
+        while (true) {
+            int waitMs = Timer.PumpBatch();
+            if (waitMs < 0) { break; }
+            if (waitMs > 0) {
+                if (Timer.wakeSem != 0) {
+                    bool signaled = Semaphore.WaitFor(Timer.wakeSem, waitMs);
+                    if (signaled) {
+                        Mutex.Lock(Timer.lockHandle);
+                        Timer.wakePending = false;
+                        Mutex.Unlock(Timer.lockHandle);
+                    }
+                } else {
+                    Thread.Sleep(waitMs);
+                }
+            }
+        }
     }
 
     // 获取当前单调时间戳（毫秒）。使用根命名空间的 Stopwatch，避免引入多余依赖。
@@ -185,10 +230,13 @@ public class Timer : IDisposable {
 
     static List<Timer> timers = new List<Timer>();
     static bool pumpRunning = false;
+    static bool wakePending = false;
     static nint lockHandle;
+    static nint wakeSem;
 
-    // 静态初始化：创建注册表互斥锁。
+    // 静态初始化：创建注册表互斥锁与泵唤醒信号量。
     static Timer() {
         Timer.lockHandle = Mutex.Create();
+        Timer.wakeSem = Semaphore.Create(0, 1);
     }
 }
