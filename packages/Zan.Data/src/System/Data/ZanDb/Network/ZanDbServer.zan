@@ -27,6 +27,7 @@ public class ZanDbServer {
     private bool stopping;
     private bool accepting;
     private bool closed;
+    private List<Gate> acceptWaiters;
 
     // 以同步持久化方式打开存储；对外暴露监听并支持执行离线操作。
     public ZanDbServer(ZanDbServerOptions options) {
@@ -53,6 +54,7 @@ public class ZanDbServer {
         this.stopping = false;
         this.accepting = false;
         this.closed = false;
+        this.acceptWaiters = null;
         this.db = ZanDatabase.Open(options.path, ZanStore.DUR_SYNC);
         if (!this.db.IsOpen()) {
             string reason = this.db.GetError();
@@ -117,6 +119,11 @@ public class ZanDbServer {
             lock (this.lifecycleGate) {
                 this.listener.Stop();
                 this.accepting = false;
+                if (this.acceptWaiters != null) {
+                    for (int i = 0; i < this.acceptWaiters.Count; i = i + 1) {
+                        this.acceptWaiters[i].Signal();
+                    }
+                }
             }
             this.RequestStop();
         }
@@ -214,7 +221,27 @@ public class ZanDbServer {
         TcpListener activeListener = null;
         lock (this.lifecycleGate) { activeListener = this.listener; }
         if (activeListener != null) { await activeListener.StopAsync(); }
-        while (this.IsAccepting()) { await Task.Delay(1); }
+        while (true) {
+            Gate wait = null;
+            lock (this.lifecycleGate) {
+                if (!this.accepting) { break; }
+                wait = new Gate();
+                if (this.acceptWaiters == null) { this.acceptWaiters = new List<Gate>(); }
+                this.acceptWaiters.Add(wait);
+            }
+            try {
+                await wait.Wait(5000);
+            } finally {
+                lock (this.lifecycleGate) {
+                    if (this.acceptWaiters != null) {
+                        for (int i = this.acceptWaiters.Count - 1; i >= 0; i = i - 1) {
+                            if (this.acceptWaiters[i] == wait) { this.acceptWaiters.RemoveAt(i); break; }
+                        }
+                    }
+                }
+                wait.Close();
+            }
+        }
         List<long> handles = this.DrainSnapshot();
         if (handles.Count > 0) { await Task.WhenAll(handles); }
         lock (this.ownerGate) {

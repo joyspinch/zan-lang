@@ -16,6 +16,7 @@ public class ZanDbClient : IDisposable {
     private long readId;
     private int pending;
     private bool closed;
+    private List<Gate> closeWaiters;
 
     public ZanDbClient(string host, int port, string token, string clientId) {
         this.host = host;
@@ -28,6 +29,7 @@ public class ZanDbClient : IDisposable {
         this.readId = 0;
         this.pending = 0;
         this.closed = false;
+        this.closeWaiters = null;
         if (host == null || host.Length == 0 || port < 1 || port > 65535) { throw new ArgumentException("Configure a host and port in 1..65535."); }
         if (token == null || token.Length < 16 || token.Length > 512) { throw new ArgumentException("Configure a token of 16..512 UTF-8 bytes."); }
         if (!ZanDbProtocol.SafeId(clientId, ZanDbProtocol.MAX_CLIENT)) { throw new ArgumentException("Invalid client id."); }
@@ -87,6 +89,11 @@ public class ZanDbClient : IDisposable {
                 client.Close();
             }
             this.pending = this.pending - 1;
+            if (this.pending <= 0 && this.closeWaiters != null) {
+                for (int i = 0; i < this.closeWaiters.Count; i = i + 1) {
+                    this.closeWaiters[i].Signal();
+                }
+            }
         }
     }
 
@@ -328,7 +335,27 @@ public class ZanDbClient : IDisposable {
 
     public async void CloseAsync() {
         this.Close();
-        while (this.Pending() > 0) { await Task.Delay(1); }
+        while (true) {
+            Gate wait = null;
+            lock (this.sync) {
+                if (this.pending <= 0) { return; }
+                wait = new Gate();
+                if (this.closeWaiters == null) { this.closeWaiters = new List<Gate>(); }
+                this.closeWaiters.Add(wait);
+            }
+            try {
+                await wait.Wait(5000);
+            } finally {
+                lock (this.sync) {
+                    if (this.closeWaiters != null) {
+                        for (int i = this.closeWaiters.Count - 1; i >= 0; i = i - 1) {
+                            if (this.closeWaiters[i] == wait) { this.closeWaiters.RemoveAt(i); break; }
+                        }
+                    }
+                }
+                wait.Close();
+            }
+        }
     }
 
     public void Dispose() { this.Close(); }

@@ -1,8 +1,57 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using Gui;
 
 namespace Gui.Component.CodeEditor;
+
+// 独立于 CodeEditor 持有的分析任务排空状态：worker 只捕获本对象，不形成 ARC 环。
+internal class CeAnalysisDrainState {
+    private object gateLock = new object();
+    private int activeCount;
+    private List<Gate> waiters;
+
+    public void Enter() {
+        lock (gateLock) {
+            activeCount = activeCount + 1;
+        }
+    }
+
+    public void Leave() {
+        lock (gateLock) {
+            if (activeCount > 0) { activeCount = activeCount - 1; }
+            if (activeCount == 0 && waiters != null) {
+                for (int i = 0; i < waiters.Count; i = i + 1) {
+                    waiters[i].Signal();
+                }
+            }
+        }
+    }
+
+    public async void DrainAsync() {
+        while (true) {
+            Gate wait = null;
+            lock (gateLock) {
+                if (activeCount == 0) { return; }
+                wait = new Gate();
+                if (waiters == null) { waiters = new List<Gate>(); }
+                waiters.Add(wait);
+            }
+            try {
+                await wait.Wait(5000);
+            } finally {
+                lock (gateLock) {
+                    if (waiters != null) {
+                        for (int i = waiters.Count - 1; i >= 0; i = i - 1) {
+                            if (waiters[i] == wait) { waiters.RemoveAt(i); break; }
+                        }
+                    }
+                }
+                wait.Close();
+            }
+        }
+    }
+}
 
 partial class CodeEditor {
     weak App analysisApp;
@@ -10,7 +59,7 @@ partial class CodeEditor {
     CeAnalysisLease analysisLease;
     CeAnalysisSnapshot analysisRunning;
     CeAnalysisSnapshot analysisApplied;
-    AtomicInt analysisWorkers = new AtomicInt(0);
+    CeAnalysisDrainState analysisDrain = new CeAnalysisDrainState();
     bool analysisDetached;
     bool analysisQueued;
     bool analysisWanted;
@@ -85,8 +134,7 @@ partial class CodeEditor {
 
     // Detach 后等待全部旧 lease 的 CPU 任务结束；不等待 UI Post 回填。
     async void DrainAnalysisAsync() {
-        AtomicInt workers = analysisWorkers;
-        while (workers.Load() != 0) { await Task.Delay(1); }
+        await analysisDrain.DrainAsync();
     }
 
     CodeEditorTextLoad BeginTextLoad(string path, int language) {
@@ -187,8 +235,8 @@ partial class CodeEditor {
         analysisRunning = snapshot;
         CeAnalysisLease lease = snapshot.lease;
         // Worker 只访问 snapshot/独立分析器。owner 方法仅在 Post 内运行。
-        AtomicInt workers = analysisWorkers;
-        workers.Increment();
+        CeAnalysisDrainState drain = analysisDrain;
+        drain.Enter();
         bool started = Thread.Start(() => {
             try {
                 CeAnalysisResult result = CodeEditor.ComputeAnalysis(snapshot);
@@ -220,11 +268,11 @@ partial class CodeEditor {
                 snapshot.projectSources = null;
                 snapshot.projectTypes = null;
                 snapshot.symbolTypes = null;
-                workers.Decrement();
+                drain.Leave();
             }
         });
         if (!started) {
-            workers.Decrement();
+            drain.Leave();
             CompleteAnalysis(snapshot, null, "Unable to start editor analysis worker");
         }
     }
