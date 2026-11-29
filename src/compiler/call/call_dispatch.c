@@ -21,6 +21,17 @@
           LLVMValueRef *call_args =
               (LLVMValueRef *)calloc((size_t)argc, sizeof(LLVMValueRef));
           LLVMValueRef recv_val = emit_expr(g, expr->call.callee, locals);
+          if (oc_ty->kind == TYPE_CLASS &&
+              LLVMGetTypeKind(LLVMTypeOf(recv_val)) == LLVMPointerTypeKind) {
+            LLVMValueRef isnull = zan_icmp(
+                g->builder, LLVMIntEQ, recv_val,
+                LLVMConstNull(LLVMTypeOf(recv_val)), "recv.null");
+            emit_runtime_check(
+                g, isnull, expr->call.callee->loc,
+                "null reference where an object is required (op_call)");
+            recv_val = emit_soft_base_select(g, recv_val, isnull,
+                                             expr->call.callee->loc);
+          }
           call_args[0] = recv_val;
           if (LLVMGetTypeKind(LLVMTypeOf(recv_val)) == LLVMStructTypeKind) {
             LLVMValueRef rslot =

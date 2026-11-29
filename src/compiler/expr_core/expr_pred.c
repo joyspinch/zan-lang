@@ -66,9 +66,25 @@ static zan_symbol_t *weak_field_read_sym(zan_irgen_t *g, zan_ast_node_t *e,
   }
   return field && (field->modifiers & MOD_WEAK) ? field : NULL;
 }
+static bool expr_is_definitely_nonnull_obj(zan_ast_node_t *e) {
+  if (!e)
+    return false;
+  switch (e->kind) {
+  case AST_THIS_EXPR:
+  case AST_BASE_EXPR:
+  case AST_NEW_EXPR:
+  case AST_STRING_LITERAL:
+  case AST_STRING_INTERP:
+    return true;
+  default:
+    return false;
+  }
+}
 void emit_weak_read_guard(zan_irgen_t *g, zan_ast_node_t *read_expr,
                           LLVMValueRef value, zan_loc_t loc,
                           local_scope_t *locals) {
+  if (expr_is_definitely_nonnull_obj(read_expr))
+    return;
   zan_type_t *rt = infer_expr_type(g, read_expr, locals);
   bool reflike = rt && (rt->kind == TYPE_OBJECT || rt->kind == TYPE_CLASS ||
                         rt->kind == TYPE_INTERFACE ||
@@ -108,6 +124,7 @@ static LLVMValueRef guard_member_object_value(zan_irgen_t *g,
     emit_weak_read_guard(g, member->member.object, value,
                          member->member.object->loc, locals);
   if (member && value &&
+      !expr_is_definitely_nonnull_obj(member->member.object) &&
       LLVMGetTypeKind(LLVMTypeOf(value)) == LLVMPointerTypeKind) {
     zan_type_t *rt = infer_expr_type(g, member->member.object, locals);
     bool reflike =

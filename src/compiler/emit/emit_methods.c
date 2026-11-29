@@ -367,6 +367,11 @@ static void emit_user_method_bodies(zan_irgen_t *g, method_body_work_t *work,
         zan_fn_reset_alias_scopes(g);
 
         if (!is_static) {
+            if (LLVMGetTypeKind(param_types[0]) == LLVMPointerTypeKind) {
+                unsigned nnk = LLVMGetEnumAttributeKindForName("nonnull", 7);
+                if (nnk)
+                    LLVMAddAttributeAtIndex(fn, 1, LLVMCreateEnumAttribute(g->ctx, nnk, 0));
+            }
             this_alloca = LLVMBuildAlloca(g->builder, param_types[0], "this");
             LLVMBuildStore(g->builder, LLVMGetParam(fn, 0), this_alloca);
         }
@@ -1326,6 +1331,11 @@ static void emit_method_spec_body(zan_irgen_t *g, int idx) {
     LLVMGetParamTypes(sp.fn_type, param_types);
     LLVMValueRef spec_this = NULL;
     if (this_off) {
+        if (LLVMGetTypeKind(param_types[0]) == LLVMPointerTypeKind) {
+            unsigned nnk = LLVMGetEnumAttributeKindForName("nonnull", 7);
+            if (nnk)
+                LLVMAddAttributeAtIndex(sp.fn, 1, LLVMCreateEnumAttribute(g->ctx, nnk, 0));
+        }
         spec_this = LLVMBuildAlloca(g->builder, param_types[0], "this");
         LLVMBuildStore(g->builder, LLVMGetParam(sp.fn, 0), spec_this);
     }
