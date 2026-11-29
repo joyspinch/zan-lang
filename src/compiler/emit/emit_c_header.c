@@ -278,9 +278,11 @@ zan_status_t zan_irgen_write_c_header(zan_irgen_t *g, zan_ast_node_t *unit,
       int64_t req_align = 0;
       bool has_req_align = zan_ast_attr_int(sym->decl, "Align", &req_align) &&
                            req_align >= 1 && (req_align & (req_align - 1)) == 0;
-      c_hdr_field_t fields[256];
+      c_hdr_field_t fields_inline[64];
+      c_hdr_field_t *fields = fields_inline;
+      int fcap = 64;
       int fcount = 0;
-      for (int m = 0; m < sym->decl->type_decl.members.count && fcount < 256; m++) {
+      for (int m = 0; m < sym->decl->type_decl.members.count; m++) {
         zan_ast_node_t *fd = sym->decl->type_decl.members.items[m];
         if (!fd || (fd->kind != AST_FIELD_DECL && fd->kind != AST_PROPERTY_DECL))
           continue;
@@ -289,6 +291,18 @@ zan_status_t zan_irgen_write_c_header(zan_irgen_t *g, zan_ast_node_t *unit,
         if (fd->kind == AST_PROPERTY_DECL &&
             (fd->field_decl.getter_body || fd->field_decl.setter_body))
           continue;
+        if (fcount == fcap) {
+          int ncap = fcap * 2;
+          c_hdr_field_t *nf =
+              (c_hdr_field_t *)malloc((size_t)ncap * sizeof(c_hdr_field_t));
+          if (!nf)
+            break;
+          memcpy(nf, fields, (size_t)fcount * sizeof(c_hdr_field_t));
+          if (fields != fields_inline)
+            free(fields);
+          fields = nf;
+          fcap = ncap;
+        }
         zan_type_t *ft = zan_binder_resolve_type(g->binder, fd->field_decl.type);
         int64_t foff = (is_explicit && se && se->field_offsets && fcount < se->field_count)
                            ? (int64_t)se->field_offsets[fcount]
@@ -427,6 +441,8 @@ zan_status_t zan_irgen_write_c_header(zan_irgen_t *g, zan_ast_node_t *unit,
           fprintf(fp, "#pragma pack(pop)\n");
         fprintf(fp, "\n");
       }
+      if (fields != fields_inline)
+        free(fields);
     }
   }
 

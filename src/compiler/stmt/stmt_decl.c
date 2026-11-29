@@ -766,16 +766,28 @@
                 zan_store_fit(g, tvv, tmp);
             }
         }
-        bool de_consumed[64];
         int de_fields = 0;
-        while (de_fields < 64) {
+        for (;;) {
             char dfn[16];
             snprintf(dfn, sizeof dfn, "Item%d", de_fields + 1);
             zan_istr_t di = { dfn, (uint32_t)strlen(dfn) };
             if (!get_field_sym(ttype->sym, di)) break;
             de_fields++;
         }
-        for (int i = 0; i < 64; i++) de_consumed[i] = false;
+        int de_cap = de_fields;
+        if (stmt->tuple_decon.names.count > de_cap)
+            de_cap = stmt->tuple_decon.names.count;
+        bool de_consumed_inline[64];
+        bool *de_consumed = de_consumed_inline;
+        if (de_cap > 64) {
+            de_consumed = (bool *)calloc((size_t)de_cap, sizeof(bool));
+            if (!de_consumed) {
+                de_consumed = de_consumed_inline;
+                de_cap = 64;
+            }
+        } else {
+            memset(de_consumed_inline, 0, sizeof(de_consumed_inline));
+        }
         bool de_src_owns = expr_yields_owned_rc_value(g, init, locals);
         for (int i = 0; i < stmt->tuple_decon.names.count; i++) {
             zan_ast_node_t *nm = stmt->tuple_decon.names.items[i];
@@ -821,11 +833,11 @@
                 locals->vars[locals->count - 1].struct_rc = 1;
                 lpad_register_local(g, &locals->vars[locals->count - 1]);
             }
-            if (fi >= 0 && fi < 64) de_consumed[fi] = true;
+            if (fi >= 0 && fi < de_cap) de_consumed[fi] = true;
         }
         if (de_src_owns) {
             for (int i = 0; i < de_fields; i++) {
-                if (de_consumed[i]) continue;
+                if (i < de_cap && de_consumed[i]) continue;
                 char fname[16];
                 snprintf(fname, sizeof fname, "Item%d", i + 1);
                 zan_istr_t f_istr = { fname, (uint32_t)strlen(fname) };
@@ -848,6 +860,7 @@
                     emit_collection_value_release(g, fsym->type, fval, 0);
             }
         }
+        if (de_consumed != de_consumed_inline) free(de_consumed);
         break;
     }
 

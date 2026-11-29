@@ -87,19 +87,64 @@ static zan_istr_t macro_arena_istr(zan_arena_t *arena, const char *s,
   return r;
 }
 
-static void macro_buf_append(char *buf, int cap, int *off, const char *fmt,
-                             ...) {
-  if (*off >= cap)
+typedef struct {
+  char *data;
+  size_t len;
+  size_t cap;
+  bool oom;
+} macro_strbuf_t;
+
+static void macro_sb_init(macro_strbuf_t *sb, size_t init_cap) {
+  sb->cap = init_cap ? init_cap : 4096;
+  sb->data = (char *)malloc(sb->cap);
+  sb->len = 0;
+  sb->oom = (sb->data == NULL);
+  if (sb->data)
+    sb->data[0] = '\0';
+}
+
+static void macro_sb_free(macro_strbuf_t *sb) {
+  free(sb->data);
+  sb->data = NULL;
+  sb->len = 0;
+  sb->cap = 0;
+}
+
+static void macro_sb_appendf(macro_strbuf_t *sb, const char *fmt, ...) {
+  if (sb->oom)
     return;
-  va_list ap;
+  va_list ap, ap2;
   va_start(ap, fmt);
-  int w = vsnprintf(buf + *off, (size_t)(cap - *off), fmt, ap);
+  va_copy(ap2, ap);
+  size_t avail = sb->cap - sb->len;
+  int w = vsnprintf(sb->data + sb->len, avail, fmt, ap);
   va_end(ap);
-  if (w > 0) {
-    *off += w;
-    if (*off > cap)
-      *off = cap;
+  if (w < 0) {
+    va_end(ap2);
+    return;
   }
+  if ((size_t)w >= avail) {
+    size_t need = sb->len + (size_t)w + 1;
+    size_t ncap = sb->cap;
+    while (ncap < need) {
+      if (ncap > ((size_t)-1) / 2) {
+        ncap = need;
+        break;
+      }
+      ncap *= 2;
+    }
+    char *nb = (char *)realloc(sb->data, ncap);
+    if (!nb) {
+      sb->oom = true;
+      va_end(ap2);
+      return;
+    }
+    sb->data = nb;
+    sb->cap = ncap;
+    vsnprintf(sb->data + sb->len, sb->cap - sb->len, fmt, ap2);
+  }
+  va_end(ap2);
+  sb->len += (size_t)w;
 }
 
 /* ---- Part 1: [Derive(Debug, Equatable, Clone, Hash, Default)] ---- */
@@ -217,13 +262,30 @@ static void macro_expand_derives_on_decl(macro_ctx_t *ctx,
   if (!want_debug && !want_eq && !want_clone && !want_hash && !want_default)
     return;
 
-  /* Collect instance fields */
-  zan_ast_node_t *fields[128];
+  /* Collect all instance fields dynamically (no 128-field silent truncation). */
+  zan_ast_node_t *fields_inline[64];
+  zan_ast_node_t **fields = fields_inline;
+  int fcap = 64;
   int fcount = 0;
-  for (int i = 0; i < decl->type_decl.members.count && fcount < 128; i++) {
+  for (int i = 0; i < decl->type_decl.members.count; i++) {
     zan_ast_node_t *m = decl->type_decl.members.items[i];
     if (m && m->kind == AST_FIELD_DECL &&
         !(m->field_decl.modifiers & MOD_STATIC)) {
+      if (fcount == fcap) {
+        int ncap = fcap * 2;
+        zan_ast_node_t **nf = (zan_ast_node_t **)malloc(
+            (size_t)ncap * sizeof(zan_ast_node_t *));
+        if (!nf) {
+          if (fields != fields_inline)
+            free(fields);
+          return;
+        }
+        memcpy(nf, fields, (size_t)fcount * sizeof(zan_ast_node_t *));
+        if (fields != fields_inline)
+          free(fields);
+        fields = nf;
+        fcap = ncap;
+      }
       fields[fcount++] = m;
     }
   }
@@ -232,169 +294,176 @@ static void macro_expand_derives_on_decl(macro_ctx_t *ctx,
   const char *tname = decl->type_decl.name.str;
   int tlen = (int)decl->type_decl.name.len;
 
-  const int cap = 65536;
-  char *buf = (char *)malloc((size_t)cap);
-  if (!buf)
+  macro_strbuf_t sb;
+  macro_sb_init(&sb, 4096);
+  if (sb.oom) {
+    if (fields != fields_inline)
+      free(fields);
     return;
-  int off = 0;
+  }
 
-  macro_buf_append(buf, cap, &off, "%s %.*s {\n", is_class ? "class" : "struct",
-                   tlen, tname);
+  macro_sb_appendf(&sb, "%s %.*s {\n", is_class ? "class" : "struct", tlen,
+                   tname);
 
   if (want_debug && !macro_type_has_member(decl, "ToString")) {
-    macro_buf_append(buf, cap, &off, "  public %sstring ToString() {\n",
+    macro_sb_appendf(&sb, "  public %sstring ToString() {\n",
                      is_class ? "override " : "");
     if (fcount == 0) {
-      macro_buf_append(buf, cap, &off, "    return \"%.*s { }\";\n", tlen,
-                       tname);
+      macro_sb_appendf(&sb, "    return \"%.*s { }\";\n", tlen, tname);
     } else {
-      macro_buf_append(buf, cap, &off, "    return $\"%.*s {{ ", tlen, tname);
+      macro_sb_appendf(&sb, "    return $\"%.*s {{ ", tlen, tname);
       for (int i = 0; i < fcount; i++) {
         zan_istr_t fn = fields[i]->field_decl.name;
         if (i > 0)
-          macro_buf_append(buf, cap, &off, ", ");
+          macro_sb_appendf(&sb, ", ");
         if (macro_type_is_primitive_or_string(fields[i]->field_decl.type)) {
-          macro_buf_append(buf, cap, &off, "%.*s = {this.%.*s}", (int)fn.len,
-                           fn.str, (int)fn.len, fn.str);
+          macro_sb_appendf(&sb, "%.*s = {this.%.*s}", (int)fn.len, fn.str,
+                           (int)fn.len, fn.str);
         } else {
-          macro_buf_append(buf, cap, &off, "%.*s = {this.%.*s.ToString()}",
-                           (int)fn.len, fn.str, (int)fn.len, fn.str);
+          macro_sb_appendf(&sb, "%.*s = {this.%.*s.ToString()}", (int)fn.len,
+                           fn.str, (int)fn.len, fn.str);
         }
       }
-      macro_buf_append(buf, cap, &off, " }}\";\n");
+      macro_sb_appendf(&sb, " }}\";\n");
     }
-    macro_buf_append(buf, cap, &off, "  }\n");
+    macro_sb_appendf(&sb, "  }\n");
   }
 
   if (want_eq && !macro_type_has_member(decl, "Equals")) {
-    macro_buf_append(buf, cap, &off, "  public bool Equals(%.*s other) {\n",
-                     tlen, tname);
+    macro_sb_appendf(&sb, "  public bool Equals(%.*s other) {\n", tlen, tname);
     if (is_class)
-      macro_buf_append(buf, cap, &off,
-                       "    if (other == null) return false;\n");
+      macro_sb_appendf(&sb, "    if (other == null) return false;\n");
     if (fcount == 0) {
-      macro_buf_append(buf, cap, &off, "    return true;\n");
+      macro_sb_appendf(&sb, "    return true;\n");
     } else {
-      macro_buf_append(buf, cap, &off, "    return ");
+      macro_sb_appendf(&sb, "    return ");
       for (int i = 0; i < fcount; i++) {
         zan_istr_t fn = fields[i]->field_decl.name;
         if (i > 0)
-          macro_buf_append(buf, cap, &off, " && ");
+          macro_sb_appendf(&sb, " && ");
         if (macro_type_is_primitive_or_string(fields[i]->field_decl.type)) {
-          macro_buf_append(buf, cap, &off, "(this.%.*s == other.%.*s)",
-                           (int)fn.len, fn.str, (int)fn.len, fn.str);
+          macro_sb_appendf(&sb, "(this.%.*s == other.%.*s)", (int)fn.len,
+                           fn.str, (int)fn.len, fn.str);
         } else {
-          macro_buf_append(buf, cap, &off, "this.%.*s.Equals(other.%.*s)",
-                           (int)fn.len, fn.str, (int)fn.len, fn.str);
+          macro_sb_appendf(&sb, "this.%.*s.Equals(other.%.*s)", (int)fn.len,
+                           fn.str, (int)fn.len, fn.str);
         }
       }
-      macro_buf_append(buf, cap, &off, ";\n");
+      macro_sb_appendf(&sb, ";\n");
     }
-    macro_buf_append(buf, cap, &off, "  }\n");
+    macro_sb_appendf(&sb, "  }\n");
     if (!macro_type_has_member(decl, "op_eq")) {
       if (is_class) {
-        macro_buf_append(
-            buf, cap, &off,
+        macro_sb_appendf(
+            &sb,
             "  public static bool operator ==(%.*s a, %.*s b) {\n"
             "    if ((object)a == null) return (object)b == null;\n"
             "    return a.Equals(b);\n"
             "  }\n",
             tlen, tname, tlen, tname);
       } else {
-        macro_buf_append(
-            buf, cap, &off,
+        macro_sb_appendf(
+            &sb,
             "  public static bool operator ==(%.*s a, %.*s b) => a.Equals(b);\n",
             tlen, tname, tlen, tname);
       }
     }
     if (!macro_type_has_member(decl, "op_neq")) {
-      macro_buf_append(
-          buf, cap, &off,
+      macro_sb_appendf(
+          &sb,
           "  public static bool operator !=(%.*s a, %.*s b) => !(a == b);\n",
           tlen, tname, tlen, tname);
     }
   }
 
   if (want_clone && !macro_type_has_member(decl, "Clone")) {
-    macro_buf_append(buf, cap, &off, "  public %.*s Clone() {\n", tlen, tname);
+    macro_sb_appendf(&sb, "  public %.*s Clone() {\n", tlen, tname);
     if (!is_class || macro_type_has_default_ctor(decl)) {
-      macro_buf_append(buf, cap, &off, "    %.*s __c = new %.*s();\n", tlen,
-                       tname, tlen, tname);
+      macro_sb_appendf(&sb, "    %.*s __c = new %.*s();\n", tlen, tname, tlen,
+                       tname);
       for (int i = 0; i < fcount; i++) {
         zan_istr_t fn = fields[i]->field_decl.name;
-        macro_buf_append(buf, cap, &off, "    __c.%.*s = this.%.*s;\n",
-                         (int)fn.len, fn.str, (int)fn.len, fn.str);
+        macro_sb_appendf(&sb, "    __c.%.*s = this.%.*s;\n", (int)fn.len,
+                         fn.str, (int)fn.len, fn.str);
       }
-      macro_buf_append(buf, cap, &off, "    return __c;\n");
+      macro_sb_appendf(&sb, "    return __c;\n");
     } else {
-      macro_buf_append(buf, cap, &off, "    return new %.*s(", tlen, tname);
+      macro_sb_appendf(&sb, "    return new %.*s(", tlen, tname);
       for (int i = 0; i < fcount; i++) {
         zan_istr_t fn = fields[i]->field_decl.name;
         if (i > 0)
-          macro_buf_append(buf, cap, &off, ", ");
-        macro_buf_append(buf, cap, &off, "this.%.*s", (int)fn.len, fn.str);
+          macro_sb_appendf(&sb, ", ");
+        macro_sb_appendf(&sb, "this.%.*s", (int)fn.len, fn.str);
       }
-      macro_buf_append(buf, cap, &off, ");\n");
+      macro_sb_appendf(&sb, ");\n");
     }
-    macro_buf_append(buf, cap, &off, "  }\n");
+    macro_sb_appendf(&sb, "  }\n");
   }
 
   if (want_hash && !macro_type_has_member(decl, "GetHashCode")) {
-    macro_buf_append(buf, cap, &off, "  public %sint GetHashCode() {\n",
+    macro_sb_appendf(&sb, "  public %sint GetHashCode() {\n",
                      is_class ? "override " : "");
-    macro_buf_append(buf, cap, &off, "    int __h = 17;\n");
+    macro_sb_appendf(&sb, "    int __h = 17;\n");
     for (int i = 0; i < fcount; i++) {
       zan_istr_t fn = fields[i]->field_decl.name;
       zan_ast_node_t *ft = fields[i]->field_decl.type;
       if (macro_type_is_int_like(ft)) {
-        macro_buf_append(buf, cap, &off,
-                         "    __h = __h * 31 + (int)this.%.*s;\n", (int)fn.len,
-                         fn.str);
+        macro_sb_appendf(&sb, "    __h = __h * 31 + (int)this.%.*s;\n",
+                         (int)fn.len, fn.str);
       } else if (macro_type_is_long_like(ft)) {
-        macro_buf_append(buf, cap, &off,
-                         "    __h = __h * 31 + (int)(this.%.*s ^ (this.%.*s >> 32));\n",
-                         (int)fn.len, fn.str, (int)fn.len, fn.str);
+        macro_sb_appendf(
+            &sb, "    __h = __h * 31 + (int)(this.%.*s ^ (this.%.*s >> 32));\n",
+            (int)fn.len, fn.str, (int)fn.len, fn.str);
       } else if (ft && ft->kind == AST_TYPE_REF &&
                  macro_istr_eq(ft->type_ref.name, "bool")) {
-        macro_buf_append(buf, cap, &off,
+        macro_sb_appendf(&sb,
                          "    __h = __h * 31 + (this.%.*s ? 1231 : 1237);\n",
                          (int)fn.len, fn.str);
       } else if (ft && ft->kind == AST_TYPE_REF &&
                  (macro_istr_eq(ft->type_ref.name, "float") ||
                   macro_istr_eq(ft->type_ref.name, "double"))) {
-        macro_buf_append(buf, cap, &off,
+        macro_sb_appendf(&sb,
                          "    __h = __h * 31 + (int)(this.%.*s * 1000.0);\n",
                          (int)fn.len, fn.str);
       } else if (ft && ft->kind == AST_TYPE_REF &&
                  macro_istr_eq(ft->type_ref.name, "string")) {
-        macro_buf_append(buf, cap, &off,
-                         "    __h = __h * 31 + (this.%.*s != null ? this.%.*s.Length : 0);\n",
-                         (int)fn.len, fn.str, (int)fn.len, fn.str);
+        macro_sb_appendf(
+            &sb,
+            "    __h = __h * 31 + (this.%.*s != null ? this.%.*s.Length : 0);\n",
+            (int)fn.len, fn.str, (int)fn.len, fn.str);
       } else {
-        macro_buf_append(buf, cap, &off,
+        macro_sb_appendf(&sb,
                          "    __h = __h * 31 + this.%.*s.GetHashCode();\n",
                          (int)fn.len, fn.str);
       }
     }
-    macro_buf_append(buf, cap, &off, "    return __h;\n  }\n");
+    macro_sb_appendf(&sb, "    return __h;\n  }\n");
   }
 
   if (want_default && !macro_type_has_member(decl, "Default")) {
-    macro_buf_append(buf, cap, &off,
+    macro_sb_appendf(&sb,
                      "  public static %.*s Default() => new %.*s();\n", tlen,
                      tname, tlen, tname);
   }
 
-  macro_buf_append(buf, cap, &off, "}\n");
+  macro_sb_appendf(&sb, "}\n");
+
+  if (fields != fields_inline)
+    free(fields);
+  if (sb.oom) {
+    macro_sb_free(&sb);
+    return;
+  }
 
   /* Copy source into arena so parsed zan_istr_t slices outlive this function */
-  char *arena_src = (char *)zan_arena_alloc(ctx->arena, (size_t)off + 1);
-  memcpy(arena_src, buf, (size_t)off);
+  size_t off = sb.len;
+  char *arena_src = (char *)zan_arena_alloc(ctx->arena, off + 1);
+  memcpy(arena_src, sb.data, off);
   arena_src[off] = '\0';
-  free(buf);
+  macro_sb_free(&sb);
 
   zan_lexer_t lex;
-  zan_lexer_init(&lex, arena_src, (size_t)off, decl->loc.file_id, ctx->arena,
+  zan_lexer_init(&lex, arena_src, off, decl->loc.file_id, ctx->arena,
                  ctx->diag);
   zan_parser_t par;
   zan_parser_init(&par, &lex, ctx->arena, ctx->diag);
@@ -612,41 +681,37 @@ static zan_ast_node_t *macro_clone_node(macro_ctx_t *ctx, zan_ast_node_t *node,
 }
 
 /* Pretty-print an AST expression for `stringify!(expr)` */
-static void macro_stringify_expr(zan_ast_node_t *e, char *buf, int cap,
-                                 int *off) {
+static void macro_stringify_expr(zan_ast_node_t *e, macro_strbuf_t *sb) {
   if (!e)
     return;
   switch (e->kind) {
   case AST_INT_LITERAL:
-    macro_buf_append(buf, cap, off, "%lld", (long long)e->int_val);
+    macro_sb_appendf(sb, "%lld", (long long)e->int_val);
     return;
   case AST_FLOAT_LITERAL:
-    macro_buf_append(buf, cap, off, "%g", e->float_val);
+    macro_sb_appendf(sb, "%g", e->float_val);
     return;
   case AST_BOOL_LITERAL:
-    macro_buf_append(buf, cap, off, "%s", e->bool_val ? "true" : "false");
+    macro_sb_appendf(sb, "%s", e->bool_val ? "true" : "false");
     return;
   case AST_STRING_LITERAL:
-    macro_buf_append(buf, cap, off, "\"%.*s\"", (int)e->str_val.len,
-                     e->str_val.str);
+    macro_sb_appendf(sb, "\"%.*s\"", (int)e->str_val.len, e->str_val.str);
     return;
   case AST_NULL_LITERAL:
-    macro_buf_append(buf, cap, off, "null");
+    macro_sb_appendf(sb, "null");
     return;
   case AST_IDENTIFIER:
-    macro_buf_append(buf, cap, off, "%.*s", (int)e->ident.name.len,
-                     e->ident.name.str);
+    macro_sb_appendf(sb, "%.*s", (int)e->ident.name.len, e->ident.name.str);
     return;
   case AST_MEMBER_ACCESS:
-    macro_stringify_expr(e->member.object, buf, cap, off);
-    macro_buf_append(buf, cap, off, ".%.*s", (int)e->member.name.len,
-                     e->member.name.str);
+    macro_stringify_expr(e->member.object, sb);
+    macro_sb_appendf(sb, ".%.*s", (int)e->member.name.len, e->member.name.str);
     return;
   case AST_INDEX:
-    macro_stringify_expr(e->index.object, buf, cap, off);
-    macro_buf_append(buf, cap, off, "[");
-    macro_stringify_expr(e->index.index, buf, cap, off);
-    macro_buf_append(buf, cap, off, "]");
+    macro_stringify_expr(e->index.object, sb);
+    macro_sb_appendf(sb, "[");
+    macro_stringify_expr(e->index.index, sb);
+    macro_sb_appendf(sb, "]");
     return;
   case AST_BINARY: {
     const char *op = "?";
@@ -671,9 +736,9 @@ static void macro_stringify_expr(zan_ast_node_t *e, char *buf, int cap,
     case TK_GREATER_GREATER: op = ">>"; break;
     default: break;
     }
-    macro_stringify_expr(e->binary.left, buf, cap, off);
-    macro_buf_append(buf, cap, off, " %s ", op);
-    macro_stringify_expr(e->binary.right, buf, cap, off);
+    macro_stringify_expr(e->binary.left, sb);
+    macro_sb_appendf(sb, " %s ", op);
+    macro_stringify_expr(e->binary.right, sb);
     return;
   }
   case AST_UNARY: {
@@ -681,29 +746,29 @@ static void macro_stringify_expr(zan_ast_node_t *e, char *buf, int cap,
                      : e->unary.op == TK_BANG  ? "!"
                      : e->unary.op == TK_TILDE ? "~"
                                                : "+";
-    macro_buf_append(buf, cap, off, "%s", op);
-    macro_stringify_expr(e->unary.operand, buf, cap, off);
+    macro_sb_appendf(sb, "%s", op);
+    macro_stringify_expr(e->unary.operand, sb);
     return;
   }
   case AST_CALL:
-    macro_stringify_expr(e->call.callee, buf, cap, off);
-    macro_buf_append(buf, cap, off, "(");
+    macro_stringify_expr(e->call.callee, sb);
+    macro_sb_appendf(sb, "(");
     for (int i = 0; i < e->call.args.count; i++) {
       if (i > 0)
-        macro_buf_append(buf, cap, off, ", ");
-      macro_stringify_expr(e->call.args.items[i], buf, cap, off);
+        macro_sb_appendf(sb, ", ");
+      macro_stringify_expr(e->call.args.items[i], sb);
     }
-    macro_buf_append(buf, cap, off, ")");
+    macro_sb_appendf(sb, ")");
     return;
   case AST_CONDITIONAL:
-    macro_stringify_expr(e->conditional.cond, buf, cap, off);
-    macro_buf_append(buf, cap, off, " ? ");
-    macro_stringify_expr(e->conditional.then_expr, buf, cap, off);
-    macro_buf_append(buf, cap, off, " : ");
-    macro_stringify_expr(e->conditional.else_expr, buf, cap, off);
+    macro_stringify_expr(e->conditional.cond, sb);
+    macro_sb_appendf(sb, " ? ");
+    macro_stringify_expr(e->conditional.then_expr, sb);
+    macro_sb_appendf(sb, " : ");
+    macro_stringify_expr(e->conditional.else_expr, sb);
     return;
   default:
-    macro_buf_append(buf, cap, off, "<expr>");
+    macro_sb_appendf(sb, "<expr>");
     return;
   }
 }
@@ -874,41 +939,37 @@ static zan_ast_node_t *macro_expand_builtin(macro_ctx_t *ctx,
       lit->str_val = macro_arena_istr(ctx->arena, "", 0);
       return lit;
     }
-    char sbuf[512];
-    int soff = 0;
-    sbuf[0] = '\0';
-    macro_stringify_expr(call->call.args.items[0], sbuf, (int)sizeof(sbuf),
-                         &soff);
+    macro_strbuf_t sb;
+    macro_sb_init(&sb, 256);
+    macro_stringify_expr(call->call.args.items[0], &sb);
     zan_ast_node_t *lit =
         zan_ast_new(ctx->arena, AST_STRING_LITERAL, call->loc);
-    lit->str_val = macro_arena_istr(ctx->arena, sbuf, (size_t)soff);
+    lit->str_val = macro_arena_istr(ctx->arena, sb.data ? sb.data : "", sb.len);
+    macro_sb_free(&sb);
     return lit;
   }
 
   if (macro_istr_eq(name, "concat")) {
-    char sbuf[1024];
-    int soff = 0;
-    sbuf[0] = '\0';
+    macro_strbuf_t sb;
+    macro_sb_init(&sb, 512);
     for (int i = 0; i < call->call.args.count; i++) {
       zan_ast_node_t *a =
           macro_expand_node(ctx, call->call.args.items[i], false, depth + 1);
       if (!a)
         continue;
       if (a->kind == AST_STRING_LITERAL)
-        macro_buf_append(sbuf, (int)sizeof(sbuf), &soff, "%.*s",
-                         (int)a->str_val.len, a->str_val.str);
+        macro_sb_appendf(&sb, "%.*s", (int)a->str_val.len, a->str_val.str);
       else if (a->kind == AST_INT_LITERAL)
-        macro_buf_append(sbuf, (int)sizeof(sbuf), &soff, "%lld",
-                         (long long)a->int_val);
+        macro_sb_appendf(&sb, "%lld", (long long)a->int_val);
       else if (a->kind == AST_BOOL_LITERAL)
-        macro_buf_append(sbuf, (int)sizeof(sbuf), &soff, "%s",
-                         a->bool_val ? "true" : "false");
+        macro_sb_appendf(&sb, "%s", a->bool_val ? "true" : "false");
       else
-        macro_stringify_expr(a, sbuf, (int)sizeof(sbuf), &soff);
+        macro_stringify_expr(a, &sb);
     }
     zan_ast_node_t *lit =
         zan_ast_new(ctx->arena, AST_STRING_LITERAL, call->loc);
-    lit->str_val = macro_arena_istr(ctx->arena, sbuf, (size_t)soff);
+    lit->str_val = macro_arena_istr(ctx->arena, sb.data ? sb.data : "", sb.len);
+    macro_sb_free(&sb);
     return lit;
   }
 
