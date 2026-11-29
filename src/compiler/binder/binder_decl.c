@@ -141,7 +141,7 @@ static void bind_type_decls(zan_binder_t *b, zan_ast_list_t *decls) {
     if (node->kind != AST_CLASS_DECL && node->kind != AST_STRUCT_DECL &&
         node->kind != AST_INTERFACE_DECL && node->kind != AST_ENUM_DECL)
       continue;
-    zan_ast_node_t *host = node->type_decl.nested_host;
+    zan_ast_node_t *host = node->meta ? node->meta->nested_host : NULL;
     if (!host)
       continue;
     zan_symbol_t *sym = syms[i];

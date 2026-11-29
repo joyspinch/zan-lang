@@ -47,6 +47,7 @@ zan_ast_node_t *zan_ast_new(zan_arena_t *arena, zan_ast_kind_t kind,
   node->name_len = 0;
   node->lit_suffix = 0;
   node->meta = NULL;
+  node->resolved_type = NULL;
   if (kind == AST_ASSIGNMENT || kind == AST_BINARY) {
     node->binary.compound_base = TK_EOF;
   }

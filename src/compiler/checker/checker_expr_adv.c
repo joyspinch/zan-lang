@@ -323,15 +323,21 @@ case AST_CONDITIONAL: {
       zan_checker_check_expr(c, expr->conditional.then_expr);
   zan_type_t *else_type =
       zan_checker_check_expr(c, expr->conditional.else_expr);
-  zan_type_t *merged = merge_conditional_types(c, then_type, else_type);
-  if (!merged) {
-    /* 三元条件表达式中引用类型与 null 字面量类型推导 */
-    if (expr_is_null_literal(expr->conditional.else_expr) &&
-        checker_type_is_ref(then_type))
-      merged = then_type;
-    else if (expr_is_null_literal(expr->conditional.then_expr) &&
-             checker_type_is_ref(else_type))
-      merged = else_type;
+  zan_type_t *merged = NULL;
+  /* 三元条件表达式中引用/可空/泛型类型与 null 字面量优先保留非 null 臂类型 */
+  if (expr_is_null_literal(expr->conditional.else_expr) &&
+      !expr_is_null_literal(expr->conditional.then_expr) &&
+      (checker_type_is_ref(then_type) || then_type->kind == TYPE_NULLABLE ||
+       then_type->kind == TYPE_TYPE_PARAM)) {
+    merged = then_type;
+  } else if (expr_is_null_literal(expr->conditional.then_expr) &&
+             !expr_is_null_literal(expr->conditional.else_expr) &&
+             (checker_type_is_ref(else_type) ||
+              else_type->kind == TYPE_NULLABLE ||
+              else_type->kind == TYPE_TYPE_PARAM)) {
+    merged = else_type;
+  } else {
+    merged = merge_conditional_types(c, then_type, else_type);
   }
   if (!merged) {
     zan_diag_emit_code(
@@ -492,6 +498,7 @@ case AST_SWITCH_EXPR: {
   }
   zan_type_t *merged = NULL;
   bool has_result = false;
+  bool saw_null = false;
   bool seen_wildcard = false;
 
   for (int i = 0; i < expr->switch_expr.arms.count; i++) {
@@ -559,7 +566,9 @@ case AST_SWITCH_EXPR: {
     zan_type_t *rt = zan_checker_check_expr(c, arm->switch_arm.result);
     c->locals = saved_locals;
     if (rt && rt->kind != TYPE_ERROR) {
-      if (!has_result) {
+      if (expr_is_null_literal(arm->switch_arm.result)) {
+        saw_null = true;
+      } else if (!has_result) {
         merged = rt;
         has_result = true;
       } else {
@@ -622,7 +631,9 @@ case AST_SWITCH_EXPR: {
       }
     }
   }
-  return has_result ? merged : c->binder->type_error;
+  return has_result ? merged
+                    : (saw_null ? c->binder->type_object
+                                : c->binder->type_error);
 }
 
 case AST_SIZEOF_EXPR: {
@@ -848,4 +859,13 @@ default: {
   return c->binder->type_error;
 }
 }
+}
+
+zan_type_t *zan_checker_check_expr(zan_checker_t *c, zan_ast_node_t *expr) {
+  if (!expr)
+    return c->binder->type_error;
+  zan_type_t *t = checker_check_expr_body(c, expr);
+  if (t && t->kind != TYPE_ERROR)
+    expr->resolved_type = t;
+  return t;
 }

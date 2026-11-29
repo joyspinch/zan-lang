@@ -286,9 +286,7 @@ static void decl_set_name(zan_ast_node_t *d, zan_istr_t name) {
 }
 
 static zan_ast_node_t *decl_owner(const zan_ast_node_t *decl) {
-  if (decl->kind == AST_DELEGATE_DECL)
-    return decl->meta ? decl->meta->delegate_host : NULL;
-  return decl->type_decl.nested_host;
+  return decl->meta ? decl->meta->nested_host : NULL;
 }
 
 static zan_istr_t decl_source_name(zan_ast_node_t *decl) {

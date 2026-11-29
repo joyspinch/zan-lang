@@ -75,6 +75,12 @@ static zan_type_t *irgen_promote_pair(zan_irgen_t *g, zan_type_t *a,
     return a;
 }
 
+static zan_type_t *infer_from_resolved(zan_irgen_t *g, zan_ast_node_t *e) {
+    if (!e || !e->resolved_type || e->resolved_type->kind == TYPE_ERROR)
+        return NULL;
+    return concretize(g, e->resolved_type);
+}
+
 static zan_type_t *infer_expr_type_raw(zan_irgen_t *g, zan_ast_node_t *e,
                                        local_scope_t *locals) {
     if (!e) return NULL;
@@ -82,38 +88,43 @@ static zan_type_t *infer_expr_type_raw(zan_irgen_t *g, zan_ast_node_t *e,
     if (method_group_target) return concretize(g, method_group_target);
     switch (e->kind) {
     case AST_STRING_LITERAL:
-        return g->binder ? g->binder->type_string : NULL;
     case AST_INT_LITERAL:
-        if (!g->binder) return NULL;
-        switch (e->lit_suffix) {
-        case 1:
-            return g->binder->type_long;
-        case 2:
-            if (e->int_val < 0 || e->int_val > 4294967295LL)
-                return g->binder->type_ulong;
-            return g->binder->type_uint;
-        case 3:
-            return g->binder->type_ulong;
-        default:
-            if ((e->lit_radix == 2 || e->lit_radix == 8
-                 || e->lit_radix == 16)
-                && e->int_val >= 0 && e->int_val <= 4294967295LL) {
-                return g->binder->type_int;
-            }
-            if (e->int_val < -2147483648LL || e->int_val > 2147483647LL)
-                return g->binder->type_long;
-            return g->binder->type_int;
-        }
     case AST_FLOAT_LITERAL:
-        /* 与 checker 一致:f 后缀字面量推断为 float */
-        if (g->binder && e->lit_suffix) { return g->binder->type_float; }
-        return g->binder ? g->binder->type_double : NULL;
     case AST_DECIMAL_LITERAL:
-        return g->binder ? g->binder->type_decimal : NULL;
     case AST_CHAR_LITERAL:
-        return g->binder ? g->binder->type_char : NULL;
     case AST_BOOL_LITERAL:
-        return g->binder ? g->binder->type_bool : NULL;
+    case AST_IS_EXPR:
+    case AST_TYPEOF_EXPR:
+    case AST_STRING_INTERP: {
+        zan_type_t *rt = infer_from_resolved(g, e);
+        if (rt) return rt;
+        /* 回退：仅用于 irgen 内部合成、未经 checker 检查的 AST 字面量/节点 */
+        if (!g->binder) return NULL;
+        switch (e->kind) {
+        case AST_STRING_LITERAL:
+        case AST_STRING_INTERP:  return g->binder->type_string;
+        case AST_DECIMAL_LITERAL:return g->binder->type_decimal;
+        case AST_CHAR_LITERAL:   return g->binder->type_char;
+        case AST_BOOL_LITERAL:
+        case AST_IS_EXPR:        return g->binder->type_bool;
+        case AST_TYPEOF_EXPR:    return g->binder->type_typeinfo;
+        case AST_FLOAT_LITERAL:  return e->lit_suffix ? g->binder->type_float : g->binder->type_double;
+        case AST_INT_LITERAL:
+            switch (e->lit_suffix) {
+            case 1: return g->binder->type_long;
+            case 2: return (e->int_val < 0 || e->int_val > 4294967295LL)
+                        ? g->binder->type_ulong : g->binder->type_uint;
+            case 3: return g->binder->type_ulong;
+            default:
+                if ((e->lit_radix == 2 || e->lit_radix == 8 || e->lit_radix == 16)
+                    && e->int_val >= 0 && e->int_val <= 4294967295LL)
+                    return g->binder->type_int;
+                return (e->int_val < -2147483648LL || e->int_val > 2147483647LL)
+                    ? g->binder->type_long : g->binder->type_int;
+            }
+        default: return NULL;
+        }
+    }
     case AST_IDENTIFIER: {
         if (e->ident.inst_type_ref)
             return resolve_type_ctx(g, e->ident.inst_type_ref);
@@ -132,11 +143,6 @@ static zan_type_t *infer_expr_type_raw(zan_irgen_t *g, zan_ast_node_t *e,
         }
         return NULL;
     }
-    case AST_IS_EXPR:
-        /* `o is T` 是 bool（checker 同口径）：缺这一支时推断落到默认，
-         * Console.WriteLine(o is T) 按整数打印 1/0，而存进 bool 变量
-         * 再打印是 true/false——同一个值两种输出。 */
-        return g->binder->type_bool;
     case AST_THIS_EXPR:
         return g->current_type_sym ? g->current_type_sym->type : NULL;
     case AST_BASE_EXPR:
@@ -1016,19 +1022,21 @@ static zan_type_t *infer_expr_type_raw(zan_irgen_t *g, zan_ast_node_t *e,
         default:
             return NULL;
         }
-    case AST_TYPEOF_EXPR:
-        return g->binder->type_typeinfo;
-    case AST_STRING_INTERP:
-        return g->binder->type_string;
-    case AST_CAST_EXPR:
-        return resolve_type_ctx(g, e->cast.type);
+    case AST_CAST_EXPR: {
+        zan_type_t *rt = infer_from_resolved(g, e);
+        return rt ? rt : resolve_type_ctx(g, e->cast.type);
+    }
     case AST_STACKALLOC_EXPR: {
+        zan_type_t *rt = infer_from_resolved(g, e);
+        if (rt) return rt;
         zan_type_t *et = resolve_type_ctx(g, e->cast.type);
         return et ? zan_binder_make_span_type(g->binder, et) : NULL;
     }
     case AST_CONDITIONAL: {
-        /* 两支提升合一定型（C# ?: 取公共提升型），不是 then 臂——
-         * infer 与家族合并（expr_family）同口径，TASKS.md A514。 */
+        /* 优先消费 checker 落盘的权威合并类型（含继承链共同基类、null 臂与
+         * 泛型 T 合并），仅在合成节点无 resolved_type 时回退本地提升。 */
+        zan_type_t *cr = infer_from_resolved(g, e);
+        if (cr) return cr;
         zan_type_t *lt = infer_expr_type(g, e->conditional.then_expr, locals);
         zan_type_t *rt = infer_expr_type(g, e->conditional.else_expr, locals);
         if (!lt) return rt;
@@ -1036,10 +1044,11 @@ static zan_type_t *infer_expr_type_raw(zan_irgen_t *g, zan_ast_node_t *e,
         if (lt == rt) return lt;
         zan_type_t *m = irgen_promote_pair(g, lt, rt);
         if (m) return m;
-        return lt; /* 非数值混合维持旧行为（then 臂） */
+        return lt;
     }
     case AST_TUPLE_EXPR: {
-        /* (a, b, */
+        zan_type_t *cr = infer_from_resolved(g, e);
+        if (cr) return cr;
         if (!g->binder) return NULL;
         int n = e->tuple_expr.items.count;
         zan_type_t **elems = (zan_type_t **)zan_arena_alloc(
@@ -1051,6 +1060,10 @@ static zan_type_t *infer_expr_type_raw(zan_irgen_t *g, zan_ast_node_t *e,
         return zan_binder_make_tuple_type(g->binder, elems, n);
     }
     case AST_SWITCH_EXPR: {
+        /* 优先消费 checker 对所有 arm 合并后的权威 resolved_type，修复仅看
+         * 第 0 分支时（如 arm0 为 int/null、arm1 为 double/string）推导漂移。 */
+        zan_type_t *cr = infer_from_resolved(g, e);
+        if (cr) return cr;
         if (e->switch_expr.arms.count == 0) return NULL;
         zan_ast_node_t *arm = e->switch_expr.arms.items[0];
         local_scope_t empty;

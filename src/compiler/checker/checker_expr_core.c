@@ -41,7 +41,8 @@ static void checker_reject_byref_capture(zan_checker_t *c, zan_istr_t name) {
   }
 }
 
-zan_type_t *zan_checker_check_expr(zan_checker_t *c, zan_ast_node_t *expr) {
+static zan_type_t *checker_check_expr_body(zan_checker_t *c,
+                                           zan_ast_node_t *expr) {
   if (!expr)
     return c->binder->type_error;
 

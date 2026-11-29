@@ -1357,7 +1357,6 @@ static void iter_desugar_method(zan_parser_t *p, zan_ast_node_t *enc,
   cls->type_decl.is_c_layout = false;
   cls->type_decl.is_explicit_layout = false;
   cls->type_decl.where_clauses = NULL;
-  cls->type_decl.nested_host = NULL;
   c.cls = cls;
 
   zan_ast_node_t *ibase = iter_type_ref(p, "IEnumerator", m->loc);

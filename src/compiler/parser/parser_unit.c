@@ -382,12 +382,15 @@ static void gen_record_class(zan_ast_node_t *unit, zan_istr_t rname,
                       arena);
 }
 
+static bool is_hoistable_nested_decl(const zan_ast_node_t *d) {
+  return d && (d->kind == AST_DELEGATE_DECL || d->kind == AST_CLASS_DECL ||
+               d->kind == AST_STRUCT_DECL || d->kind == AST_INTERFACE_DECL ||
+               d->kind == AST_ENUM_DECL);
+}
+
 static zan_ast_node_t **nested_owner_slot(zan_ast_node_t *d) {
-  if (d->kind == AST_DELEGATE_DECL)
-    return d->meta ? &d->meta->delegate_host : NULL;
-  if (d->kind == AST_CLASS_DECL || d->kind == AST_STRUCT_DECL ||
-      d->kind == AST_INTERFACE_DECL || d->kind == AST_ENUM_DECL)
-    return &d->type_decl.nested_host;
+  if (is_hoistable_nested_decl(d))
+    return d->meta ? &d->meta->nested_host : NULL;
   return NULL;
 }
 
@@ -408,7 +411,8 @@ void zan_parser_merge_partials(zan_ast_node_t *unit, zan_arena_t *arena,
         zan_istr_t e_ns = zan_ast_ns_name(e);
         zan_istr_t d_ns = zan_ast_ns_name(d);
         if (e->kind == d->kind &&
-            e->type_decl.nested_host == d->type_decl.nested_host &&
+            (e->meta ? e->meta->nested_host : NULL) ==
+                (d->meta ? d->meta->nested_host : NULL) &&
             (e->type_decl.modifiers & MOD_PARTIAL) && e_ns.len == d_ns.len &&
             (!e_ns.len || memcmp(e_ns.str, d_ns.str, e_ns.len) == 0) &&
             e->type_decl.name.len == d->type_decl.name.len &&
@@ -481,7 +485,7 @@ static int hoist_nested_types(zan_ast_node_t *unit, zan_ast_node_t *type_node,
   int mi = 0;
   while (mi < m) {
     zan_ast_node_t *mem = members->items[mi];
-    if (mem->kind == AST_DELEGATE_DECL)
+    if (is_hoistable_nested_decl(mem))
       zan_ast_ensure_decl_meta(mem, arena);
     zan_ast_node_t **owner = nested_owner_slot(mem);
     if (owner) {

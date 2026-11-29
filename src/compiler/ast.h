@@ -147,7 +147,7 @@ typedef struct {
   zan_istr_t ns_name;
   zan_istr_t orig_name;
   zan_ast_list_t *ns_usings;
-  zan_ast_node_t *delegate_host; /* enclosing type of a hoisted delegate */
+  zan_ast_node_t *nested_host; /* enclosing type of a hoisted nested type or delegate */
   zan_ast_list_t
       partial_decls; /* absorbed declarations, for source provenance */
   zan_adt_info_t *adt_info; /* non-NULL for Tagged Union ADT enum */
@@ -169,6 +169,7 @@ struct zan_ast_node {
   uint8_t in_infer;
 
   zan_decl_meta_t *meta;
+  struct zan_type *resolved_type; /* checker 落盘的权威表达式类型 */
 
   union {
     /* literals */
@@ -419,7 +420,6 @@ struct zan_ast_node {
       bool is_explicit_layout;
       uint8_t pack_align; /* 0 = natural, or 1/2/4/8 from [StructLayout(..., Pack = N)] */
       zan_ast_list_t *where_clauses;
-      zan_ast_node_t *nested_host;
     } type_decl;
 
     /* method / constructor */
@@ -430,12 +430,11 @@ struct zan_ast_node {
       zan_ast_list_t type_params;
       zan_ast_node_t *body;
       uint32_t modifiers;
-      bool is_variadic;
-      /* [DllImport( */
-      bool has_base_init;
-      bool has_this_init;
-      bool is_task_return;
-      bool is_ref_return;
+      unsigned is_variadic : 1;
+      unsigned has_base_init : 1;
+      unsigned has_this_init : 1;
+      unsigned is_task_return : 1;
+      unsigned is_ref_return : 1;
       zan_method_ext_t *ext;
     } method_decl;
 
@@ -537,8 +536,8 @@ struct zan_ast_node {
       bool is_nullable;
       bool is_array;
       bool is_const_int;
-      int64_t const_int_val;
       int array_rank;
+      int64_t const_int_val;
       zan_ast_node_t *array_element;
       void *rt_type;
       /* With rt_type set: NULL pins the declaration's lexical binding

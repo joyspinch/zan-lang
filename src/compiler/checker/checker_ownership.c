@@ -303,6 +303,10 @@ static zan_type_t *own_lookup_member_type(own_ctx_t *ctx, zan_symbol_t *tsym,
 static zan_type_t *own_infer_expr_type(own_ctx_t *ctx, zan_ast_node_t *expr) {
   if (!expr)
     return NULL;
+  /* 优先复用主类型检查器落盘的权威 resolved_type，消除所有权分析与
+   * checker 的类型推导漂移；仅对未经过主检查器的合成节点走轻量回退。 */
+  if (expr->resolved_type && expr->resolved_type->kind != TYPE_ERROR)
+    return expr->resolved_type;
   switch (expr->kind) {
   case AST_IDENTIFIER: {
     int idx = own_find_slot(ctx, expr->ident.name);
