@@ -18,6 +18,8 @@ public class HumanoidBones {
     public string RightUpLeg = "RightUpLeg"; public string RightLeg = "RightLeg"; public string RightFoot = "RightFoot";
     public string LeftArm = "LeftArm"; public string LeftForeArm = "LeftForeArm"; public string LeftHand = "LeftHand";
     public string RightArm = "RightArm"; public string RightForeArm = "RightForeArm"; public string RightHand = "RightHand";
+    // 模型没有手指骨骼时：>0 则把手骨方向（局部 +y）上超过手长该比例的顶点拆到新建的手指骨，持枪时可弯曲握拳
+    public float FingerSplit = 0.0f;
 }
 
 // 一次蒙皮绘制（主 Pass 与阴影 Pass 共用同一组骨骼矩阵）。
@@ -49,6 +51,11 @@ public class CharacterRig {
     private int iLArm; private int iLFore; private int iLHand; private int iRArm; private int iRFore; private int iRHand;
     // IK 手位（相对上胸椎，米）
     public float RightHandFwd = 0.26f; public float RightHandSide = -0.14f; public float RightHandUp = 0.12f;
+    public float FingerCurlR = 1.2f; public float FingerCurlL = 1.0f;   // 持枪时手指弯曲（弧度，绕手骨局部 x）
+    public int FingersR = -1; public int FingersL = -1;               // 拆出的手指骨（没有为 -1）
+    // PoseArms 的手腕朝向（模型空间）：手指方向（手骨局部 +y）与掌心方向（手骨局部 PalmLocal）；方向为零则保留 IK 结果
+    public Vector3 RightFingerDir; public Vector3 RightPalmDir; public Vector3 LeftFingerDir; public Vector3 LeftPalmDir;
+    public Vector3 PalmLocal = new Vector3(0.0f, 0.0f, 1.0f);
     public float LeftHandFwd = 0.52f; public float LeftHandSide = 0.02f; public float LeftHandUp = 0.14f;
 
     // 从 GLB 加载（lodPath 可为空）；失败 Ok = false。
@@ -63,6 +70,12 @@ public class CharacterRig {
         this.model = m;
         GltfPrimitive pr = CharacterRig.FirstSkinned(m);
         if (pr == null) { return false; }
+        HumanoidBones nb = names == null ? new HumanoidBones() : names;
+        if (nb.FingerSplit > 0.0f && m.Skeleton != null) {
+            GltfPrimitive lpr = lod == null ? null : CharacterRig.FirstSkinned(lod);
+            this.FingersR = CharacterRig.SplitHand(m.Skeleton, m.Skeleton.IndexOf(nb.RightHand), "RightFingers", nb.FingerSplit, pr.SkinnedMesh, lpr == null ? null : lpr.SkinnedMesh);
+            this.FingersL = CharacterRig.SplitHand(m.Skeleton, m.Skeleton.IndexOf(nb.LeftHand), "LeftFingers", nb.FingerSplit, pr.SkinnedMesh, lpr == null ? null : lpr.SkinnedMesh);
+        }
         this.Mesh = c != null ? c.MeshUploadSkinned(pr.SkinnedMesh) : 0;
         this.MeshLod = this.Mesh;
         if (lod != null && c != null) {
@@ -92,6 +105,54 @@ public class CharacterRig {
         this.iRArm = s.IndexOf(n.RightArm); this.iRFore = s.IndexOf(n.RightForeArm); this.iRHand = s.IndexOf(n.RightHand);
         this.Ok = (c == null || this.Mesh > 0) && s.IndexOf(n.Hips) >= 0;
         return this.Ok;
+    }
+
+    // 在 hand 下新建手指骨（绑定在手长 split 比例处），把更远端的顶点改挂过去；返回新骨索引或 -1。
+    private static int SplitHand(Skeleton s, int hand, string name, float split, SkinnedMesh3D mesh, SkinnedMesh3D lod) {
+        if (hand < 0 || mesh == null || s.Count() >= 64 || s.IndexOf(name) >= 0) { return -1; }
+        Transform3D inv = s.BindInverse(hand);
+        float len = mesh.MaxLocalAlong(hand, inv, 1);
+        if (len <= 0.0f) { return -1; }
+        float cut = len * split;
+        Transform3D local = new Transform3D(new Vector3(0.0f, cut, 0.0f), Quaternion.Identity, new Vector3(1.0f, 1.0f, 1.0f));
+        int id = s.Count();
+        s.AddBone(name, hand, local);
+        s.SetBindInverse(id, Transform3D.Compose(s.BindWorldPose(hand), local).Inverse());
+        mesh.ReassignJoint(hand, id, inv, 1, cut);
+        if (lod != null) { lod.ReassignJoint(hand, id, inv, 1, cut); }
+        return id;
+    }
+
+    // 手骨朝向：局部 +y 指向 finger，局部 PalmLocal 指向 palm（先对 finger 正交化）。
+    private void AimHand(int hand, Vector3 finger, Vector3 palm) {
+        if (hand < 0 || finger.LengthSquared() < 1e-8f || palm.LengthSquared() < 1e-8f) { return; }
+        Vector3 f = Vector3.Normalize(finger);
+        Vector3 p = Vector3.Subtract(palm, Vector3.Multiply(f, Vector3.Dot(palm, f)));
+        if (p.LengthSquared() < 1e-8f) { return; }
+        Vector3 up = new Vector3(0.0f, 1.0f, 0.0f);
+        Vector3 pl = Vector3.Subtract(this.PalmLocal, Vector3.Multiply(up, Vector3.Dot(this.PalmLocal, up)));
+        if (pl.LengthSquared() < 1e-8f) { return; }
+        Quaternion target = Quaternion.LookRotation(Vector3.Normalize(p), f);
+        Quaternion local = Quaternion.LookRotation(Vector3.Normalize(pl), up);
+        Skeleton s = this.Skeleton;
+        Transform3D w = s.WorldPose(hand);
+        w.Rotation = Quaternion.Normalize(Quaternion.Multiply(target, Quaternion.Inverse(local)));
+        s.SetWorldPose(hand, w);
+        s.ComputeWorldPoses();
+    }
+
+    private void Curl() {
+        Vector3 ax = new Vector3(1.0f, 0.0f, 0.0f);
+        Skeleton s = this.Skeleton;
+        if (this.FingersR >= 0) {
+            Transform3D t = s.LocalPose(this.FingersR);
+            t.Rotation = Quaternion.FromAxisAngle(ax, this.FingerCurlR); s.SetLocalPose(this.FingersR, t);
+        }
+        if (this.FingersL >= 0) {
+            Transform3D t = s.LocalPose(this.FingersL);
+            t.Rotation = Quaternion.FromAxisAngle(ax, this.FingerCurlL); s.SetLocalPose(this.FingersL, t);
+        }
+        s.ComputeWorldPoses();
     }
 
     private static GltfPrimitive FirstSkinned(GltfModel m) {
@@ -158,12 +219,60 @@ public class CharacterRig {
             TwoBoneIk.Solve(s, this.iRArm, this.iRFore, this.iRHand, rh, Vector3.Add(rh, Vector3.Add(Vector3.Multiply(side, -0.6f), Vector3.Multiply(down, 0.8f))));
             TwoBoneIk.Solve(s, this.iLArm, this.iLFore, this.iLHand, lh, Vector3.Add(lh, Vector3.Add(Vector3.Multiply(side, 0.6f), Vector3.Multiply(down, 0.8f))));
             s.ComputeWorldPoses();
+            this.Curl();
         }
         if (this.iRHand >= 0) {
             Vector3 hw = s.WorldPosition(this.iRHand);
             this.HandX = hw.X; this.HandY = hw.Y; this.HandZ = hw.Z;
         }
         return SkinnedMesh3D.BuildBoneMatrices(s);
+    }
+
+    // 第一人称手臂：待机姿态上把右手（left 为真时连同左手）IK 到模型空间目标；手臂链以外的骨骼
+    // （头、躯干、腿，left 为假时含左臂）塌缩到模型空间点 collapseTo，近处镜头里只剩手臂。返回骨骼矩阵。
+    public float[] PoseArms(Vector3 rightTarget, Vector3 rightPole, Vector3 leftTarget, Vector3 leftPole, bool left, Vector3 collapseTo) {
+        Skeleton s = this.Skeleton;
+        s.ResetToBindPose();
+        if (this.Walk != null) { this.Walk.ApplyTo(s, this.Walk.Duration * 0.02f, this.pose); }
+        s.ComputeWorldPoses();
+        if (this.iRArm >= 0 && this.iRFore >= 0 && this.iRHand >= 0) {
+            TwoBoneIk.Solve(s, this.iRArm, this.iRFore, this.iRHand, rightTarget, rightPole);
+            s.ComputeWorldPoses();
+        }
+        if (left && this.iLArm >= 0 && this.iLFore >= 0 && this.iLHand >= 0) {
+            TwoBoneIk.Solve(s, this.iLArm, this.iLFore, this.iLHand, leftTarget, leftPole);
+            s.ComputeWorldPoses();
+        }
+        this.AimHand(this.iRHand, this.RightFingerDir, this.RightPalmDir);
+        if (left) { this.AimHand(this.iLHand, this.LeftFingerDir, this.LeftPalmDir); }
+        this.Curl();
+        if (this.iRHand >= 0) {
+            Vector3 hw = s.WorldPosition(this.iRHand);
+            this.HandX = hw.X; this.HandY = hw.Y; this.HandZ = hw.Z;
+        }
+        float[] mats = SkinnedMesh3D.BuildBoneMatrices(s);
+        int count = mats.Length / 16;
+        for (int i = 0; i < count; i = i + 1) {
+            bool k = CharacterRig.Under(s, i, this.iRArm) || (left && CharacterRig.Under(s, i, this.iLArm));
+            if (k) { continue; }
+            int o = i * 16;
+            for (int j = 0; j < 16; j = j + 1) { mats[o + j] = 0.0f; }
+            mats[o + 12] = collapseTo.X; mats[o + 13] = collapseTo.Y; mats[o + 14] = collapseTo.Z; mats[o + 15] = 1.0f;
+        }
+        return mats;
+    }
+
+    // bone 是否为 ancestor 本身或其子孙。
+    private static bool Under(Skeleton s, int bone, int ancestor) {
+        if (ancestor < 0) { return false; }
+        int b = bone;
+        while (b >= 0) {
+            if (b == ancestor) { return true; }
+            Bone n = s.At(b);
+            if (n == null) { return false; }
+            b = n.ParentIndex;
+        }
+        return false;
     }
 
     // 便捷：生成一次绘制记录（distance 超过 lodDistance 用低模）。
