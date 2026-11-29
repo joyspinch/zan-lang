@@ -908,6 +908,449 @@ static int zan_run_pkg_generator(const char *tool, const char *meta_path,
 #endif
 }
 
+static bool zan_mod_uses_eh(LLVMModuleRef mod) {
+  if (!mod)
+    return false;
+  LLVMValueRef eh_term = LLVMGetNamedFunction(mod, "__zan_eh_terminate");
+  for (LLVMValueRef fn = LLVMGetFirstFunction(mod); fn;
+       fn = LLVMGetNextFunction(fn)) {
+    if (fn == eh_term)
+      continue;
+    if (LLVMHasPersonalityFn(fn))
+      return true;
+  }
+  static const char *const eh_syms[] = {
+      "__cxa_throw",
+      "__cxa_rethrow",
+      "__cxa_allocate_exception",
+      "__cxa_begin_catch",
+      "__cxa_end_catch",
+      "__gxx_personality_v0",
+      "__gxx_personality_seh0",
+      "__gxx_personality_sj0",
+      "_Unwind_Resume",
+      "_ZSt9terminatev",
+      NULL};
+  for (int i = 0; eh_syms[i]; i++) {
+    LLVMValueRef fn = LLVMGetNamedFunction(mod, eh_syms[i]);
+    if (!fn)
+      continue;
+    for (LLVMUseRef u = LLVMGetFirstUse(fn); u; u = LLVMGetNextUse(u)) {
+      LLVMValueRef user = LLVMGetUser(u);
+      if (LLVMIsAInstruction(user)) {
+        LLVMBasicBlockRef bb = LLVMGetInstructionParent(user);
+        if (bb && LLVMGetBasicBlockParent(bb) == eh_term)
+          continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool zan_postopt_prune_unused_eh(zan_irgen_t *g) {
+  if (!g || !g->mod || zan_mod_uses_eh(g->mod))
+    return false;
+  bool changed = false;
+  LLVMValueRef set_term =
+      LLVMGetNamedFunction(g->mod, "_ZSt13set_terminatePFvvE");
+  if (set_term) {
+    LLVMUseRef u = LLVMGetFirstUse(set_term);
+    while (u) {
+      LLVMUseRef next = LLVMGetNextUse(u);
+      LLVMValueRef user = LLVMGetUser(u);
+      if (LLVMIsACallInst(user) && !LLVMGetFirstUse(user)) {
+        LLVMInstructionEraseFromParent(user);
+        changed = true;
+      }
+      u = next;
+    }
+    if (!LLVMGetFirstUse(set_term)) {
+      LLVMDeleteFunction(set_term);
+      changed = true;
+    }
+  }
+  LLVMValueRef eh_term = LLVMGetNamedFunction(g->mod, "__zan_eh_terminate");
+  if (eh_term && !LLVMGetFirstUse(eh_term)) {
+    LLVMDeleteFunction(eh_term);
+    changed = true;
+  }
+  LLVMValueRef verb_term = LLVMGetNamedFunction(
+      g->mod, "_ZN9__gnu_cxx27__verbose_terminate_handlerEv");
+  if (verb_term && !LLVMGetFirstUse(verb_term)) {
+    LLVMDeleteFunction(verb_term);
+    changed = true;
+  }
+  if (changed)
+    zan_opt_strip_unused(g);
+  return true;
+}
+
+static bool zan_win_driver_pthread_free(const char *name, int len) {
+  static const char *const clean_drivers[] = {
+      "sqlite3", "zan_audio", "zan_image", "zan_game",
+      "zan_gui", "zan_video", NULL};
+  for (int i = 0; clean_drivers[i]; i++) {
+    if ((int)strlen(clean_drivers[i]) == len &&
+        memcmp(clean_drivers[i], name, (size_t)len) == 0)
+      return true;
+  }
+  return false;
+}
+
+static bool zan_shim_type_compat(LLVMTypeRef actual, LLVMTypeRef want) {
+  if (actual == want)
+    return true;
+  LLVMTypeKind ak = LLVMGetTypeKind(actual);
+  LLVMTypeKind wk = LLVMGetTypeKind(want);
+  if ((ak == LLVMPointerTypeKind && wk == LLVMIntegerTypeKind &&
+       LLVMGetIntTypeWidth(want) == 64) ||
+      (wk == LLVMPointerTypeKind && ak == LLVMIntegerTypeKind &&
+       LLVMGetIntTypeWidth(actual) == 64))
+    return true;
+  return false;
+}
+
+static LLVMValueRef zan_shim_get_or_decl(LLVMModuleRef mod, const char *name,
+                                         LLVMTypeRef fn_ty) {
+  LLVMValueRef existing = LLVMGetNamedFunction(mod, name);
+  if (existing) {
+    LLVMTypeRef ety = LLVMGlobalGetValueType(existing);
+    if (LLVMGetTypeKind(ety) != LLVMFunctionTypeKind ||
+        LLVMIsFunctionVarArg(ety) != LLVMIsFunctionVarArg(fn_ty))
+      return NULL;
+    unsigned np = LLVMCountParamTypes(fn_ty);
+    if (LLVMCountParamTypes(ety) != np ||
+        !zan_shim_type_compat(LLVMGetReturnType(ety), LLVMGetReturnType(fn_ty)))
+      return NULL;
+    LLVMTypeRef ep[4], wp[4];
+    if (np > 4)
+      return NULL;
+    LLVMGetParamTypes(ety, ep);
+    LLVMGetParamTypes(fn_ty, wp);
+    for (unsigned i = 0; i < np; i++) {
+      if (!zan_shim_type_compat(ep[i], wp[i]))
+        return NULL;
+    }
+    return existing;
+  }
+  LLVMValueRef fn = LLVMAddFunction(mod, name, fn_ty);
+  LLVMSetLinkage(fn, LLVMExternalLinkage);
+  return fn;
+}
+
+static LLVMValueRef zan_shim_call(LLVMBuilderRef b, LLVMValueRef fn,
+                                  LLVMValueRef *args, unsigned nargs,
+                                  LLVMTypeRef want_ret) {
+  LLVMTypeRef fty = LLVMGlobalGetValueType(fn);
+  LLVMTypeRef ptys[4];
+  LLVMValueRef conv[4];
+  LLVMGetParamTypes(fty, ptys);
+  for (unsigned i = 0; i < nargs; i++) {
+    LLVMValueRef a = args[i];
+    LLVMTypeRef aty = LLVMTypeOf(a);
+    if (aty != ptys[i]) {
+      if (LLVMGetTypeKind(aty) == LLVMPointerTypeKind &&
+          LLVMGetTypeKind(ptys[i]) == LLVMIntegerTypeKind)
+        a = LLVMBuildPtrToInt(b, a, ptys[i], "");
+      else if (LLVMGetTypeKind(aty) == LLVMIntegerTypeKind &&
+               LLVMGetTypeKind(ptys[i]) == LLVMPointerTypeKind)
+        a = LLVMBuildIntToPtr(b, a, ptys[i], "");
+    }
+    conv[i] = a;
+  }
+  LLVMValueRef res = LLVMBuildCall2(b, fty, fn, conv, nargs, "");
+  LLVMTypeRef rty = LLVMGetReturnType(fty);
+  if (want_ret && rty != want_ret) {
+    if (LLVMGetTypeKind(rty) == LLVMPointerTypeKind &&
+        LLVMGetTypeKind(want_ret) == LLVMIntegerTypeKind)
+      res = LLVMBuildPtrToInt(b, res, want_ret, "");
+    else if (LLVMGetTypeKind(rty) == LLVMIntegerTypeKind &&
+             LLVMGetTypeKind(want_ret) == LLVMPointerTypeKind)
+      res = LLVMBuildIntToPtr(b, res, want_ret, "");
+  }
+  return res;
+}
+
+static void zan_shim_mark_fn_attrs(LLVMContextRef ctx, LLVMValueRef fn) {
+  unsigned nw = LLVMGetEnumAttributeKindForName("nounwind", 8);
+  if (nw)
+    LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex,
+                            LLVMCreateEnumAttribute(ctx, nw, 0));
+  unsigned os = LLVMGetEnumAttributeKindForName("optsize", 7);
+  if (os)
+    LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex,
+                            LLVMCreateEnumAttribute(ctx, os, 0));
+}
+
+/* Native Win32 pthread-lite shim for MinGW libsupc++/libgcc EH in Windows
+ * --publish builds: maps pthread_mutex_* -> SRWLOCK (8 bytes, normalizing
+ * winpthreads static initializers -1..-3 to SRWLOCK_INIT=0), pthread_key_*
+ * -> FlsAlloc/FlsFree/FlsGetValue/FlsSetValue (32-bit key + native thread-exit
+ * dtor), and pthread_once -> atomic state machine (0=init, 1=done, 2=running).
+ * Avoids pulling 43+ KB of libwinpthread.a into every Windows executable. */
+static bool zan_emit_win_eh_pthread_shim(LLVMModuleRef mod) {
+  if (!mod)
+    return false;
+  for (LLVMValueRef fn = LLVMGetFirstFunction(mod); fn;
+       fn = LLVMGetNextFunction(fn)) {
+    size_t nlen = 0;
+    const char *nm = LLVMGetValueName2(fn, &nlen);
+    if (nm && nlen >= 8 && memcmp(nm, "pthread_", 8) == 0)
+      return false;
+  }
+  LLVMContextRef ctx = LLVMGetModuleContext(mod);
+  LLVMTypeRef void_ty = LLVMVoidTypeInContext(ctx);
+  LLVMTypeRef i32_ty = LLVMInt32TypeInContext(ctx);
+  LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx);
+  LLVMTypeRef ptr_ty = LLVMPointerTypeInContext(ctx, 0);
+
+  LLVMTypeRef fls_alloc_ty = LLVMFunctionType(i32_ty, &ptr_ty, 1, 0);
+  LLVMTypeRef fls_free_ty = LLVMFunctionType(i32_ty, &i32_ty, 1, 0);
+  LLVMTypeRef fls_get_ty = LLVMFunctionType(ptr_ty, &i32_ty, 1, 0);
+  LLVMTypeRef fls_set_params[2] = {i32_ty, ptr_ty};
+  LLVMTypeRef fls_set_ty = LLVMFunctionType(i32_ty, fls_set_params, 2, 0);
+  LLVMTypeRef srw_ty = LLVMFunctionType(void_ty, &ptr_ty, 1, 0);
+  LLVMTypeRef sleep_ty = LLVMFunctionType(void_ty, &i32_ty, 1, 0);
+
+  LLVMValueRef fn_fls_alloc = zan_shim_get_or_decl(mod, "FlsAlloc", fls_alloc_ty);
+  LLVMValueRef fn_fls_free = zan_shim_get_or_decl(mod, "FlsFree", fls_free_ty);
+  LLVMValueRef fn_fls_get = zan_shim_get_or_decl(mod, "FlsGetValue", fls_get_ty);
+  LLVMValueRef fn_fls_set = zan_shim_get_or_decl(mod, "FlsSetValue", fls_set_ty);
+  LLVMValueRef fn_srw_acq =
+      zan_shim_get_or_decl(mod, "AcquireSRWLockExclusive", srw_ty);
+  LLVMValueRef fn_srw_rel =
+      zan_shim_get_or_decl(mod, "ReleaseSRWLockExclusive", srw_ty);
+  LLVMValueRef fn_sleep = zan_shim_get_or_decl(mod, "Sleep", sleep_ty);
+  if (!fn_fls_alloc || !fn_fls_free || !fn_fls_get || !fn_fls_set ||
+      !fn_srw_acq || !fn_srw_rel || !fn_sleep)
+    return false;
+
+  LLVMBuilderRef b = LLVMCreateBuilderInContext(ctx);
+  LLVMValueRef i32_0 = LLVMConstInt(i32_ty, 0, 0);
+  LLVMValueRef i32_1 = LLVMConstInt(i32_ty, 1, 0);
+  LLVMValueRef i32_2 = LLVMConstInt(i32_ty, 2, 0);
+  LLVMValueRef i32_11 = LLVMConstInt(i32_ty, 11, 0);
+  LLVMValueRef i32_22 = LLVMConstInt(i32_ty, 22, 0);
+  LLVMValueRef i32_inv = LLVMConstInt(i32_ty, 0xFFFFFFFFULL, 0);
+  LLVMValueRef i64_0 = LLVMConstInt(i64_ty, 0, 0);
+  LLVMValueRef i64_m3 = LLVMConstInt(i64_ty, (unsigned long long)-3LL, 0);
+  LLVMValueRef ptr_null = LLVMConstNull(ptr_ty);
+
+  LLVMTypeRef p2_i32_params[2] = {ptr_ty, ptr_ty};
+  LLVMTypeRef p2_i32_ty = LLVMFunctionType(i32_ty, p2_i32_params, 2, 0);
+  LLVMTypeRef p1_i32_ty = LLVMFunctionType(i32_ty, &ptr_ty, 1, 0);
+  LLVMTypeRef init_cb_ty = LLVMFunctionType(void_ty, NULL, 0, 0);
+
+  /* pthread_mutex_init(m, attr) */
+  {
+    LLVMValueRef fn = LLVMAddFunction(mod, "pthread_mutex_init", p2_i32_ty);
+    LLVMSetLinkage(fn, LLVMExternalLinkage);
+    zan_shim_mark_fn_attrs(ctx, fn);
+    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(ctx, fn, "entry");
+    LLVMBasicBlockRef bad = LLVMAppendBasicBlockInContext(ctx, fn, "bad");
+    LLVMBasicBlockRef ok = LLVMAppendBasicBlockInContext(ctx, fn, "ok");
+    LLVMPositionBuilderAtEnd(b, entry);
+    LLVMValueRef m = LLVMGetParam(fn, 0);
+    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntEQ, m, ptr_null, ""), bad, ok);
+    LLVMPositionBuilderAtEnd(b, bad);
+    LLVMBuildRet(b, i32_22);
+    LLVMPositionBuilderAtEnd(b, ok);
+    LLVMValueRef st = LLVMBuildStore(b, i64_0, m);
+    LLVMSetOrdering(st, LLVMAtomicOrderingRelease);
+    LLVMSetAlignment(st, 8);
+    LLVMBuildRet(b, i32_0);
+  }
+
+  /* pthread_mutex_destroy(m) */
+  {
+    LLVMValueRef fn = LLVMAddFunction(mod, "pthread_mutex_destroy", p1_i32_ty);
+    LLVMSetLinkage(fn, LLVMExternalLinkage);
+    zan_shim_mark_fn_attrs(ctx, fn);
+    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(ctx, fn, "entry");
+    LLVMBasicBlockRef bad = LLVMAppendBasicBlockInContext(ctx, fn, "bad");
+    LLVMBasicBlockRef ok = LLVMAppendBasicBlockInContext(ctx, fn, "ok");
+    LLVMPositionBuilderAtEnd(b, entry);
+    LLVMValueRef m = LLVMGetParam(fn, 0);
+    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntEQ, m, ptr_null, ""), bad, ok);
+    LLVMPositionBuilderAtEnd(b, bad);
+    LLVMBuildRet(b, i32_22);
+    LLVMPositionBuilderAtEnd(b, ok);
+    LLVMValueRef st = LLVMBuildStore(b, i64_0, m);
+    LLVMSetOrdering(st, LLVMAtomicOrderingRelease);
+    LLVMSetAlignment(st, 8);
+    LLVMBuildRet(b, i32_0);
+  }
+
+  /* pthread_mutex_lock(m) */
+  {
+    LLVMValueRef fn = LLVMAddFunction(mod, "pthread_mutex_lock", p1_i32_ty);
+    LLVMSetLinkage(fn, LLVMExternalLinkage);
+    zan_shim_mark_fn_attrs(ctx, fn);
+    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(ctx, fn, "entry");
+    LLVMBasicBlockRef bad = LLVMAppendBasicBlockInContext(ctx, fn, "bad");
+    LLVMBasicBlockRef chk = LLVMAppendBasicBlockInContext(ctx, fn, "chk");
+    LLVMBasicBlockRef norm = LLVMAppendBasicBlockInContext(ctx, fn, "norm");
+    LLVMBasicBlockRef acq = LLVMAppendBasicBlockInContext(ctx, fn, "acq");
+    LLVMPositionBuilderAtEnd(b, entry);
+    LLVMValueRef m = LLVMGetParam(fn, 0);
+    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntEQ, m, ptr_null, ""), bad, chk);
+    LLVMPositionBuilderAtEnd(b, bad);
+    LLVMBuildRet(b, i32_22);
+    LLVMPositionBuilderAtEnd(b, chk);
+    LLVMValueRef cur = LLVMBuildLoad2(b, i64_ty, m, "");
+    LLVMSetOrdering(cur, LLVMAtomicOrderingAcquire);
+    LLVMSetAlignment(cur, 8);
+    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntUGE, cur, i64_m3, ""), norm, acq);
+    LLVMPositionBuilderAtEnd(b, norm);
+    LLVMBuildAtomicCmpXchg(b, m, cur, i64_0, LLVMAtomicOrderingAcquireRelease,
+                           LLVMAtomicOrderingAcquire, 0);
+    LLVMBuildBr(b, acq);
+    LLVMPositionBuilderAtEnd(b, acq);
+    zan_shim_call(b, fn_srw_acq, &m, 1, NULL);
+    LLVMBuildRet(b, i32_0);
+  }
+
+  /* pthread_mutex_unlock(m) */
+  {
+    LLVMValueRef fn = LLVMAddFunction(mod, "pthread_mutex_unlock", p1_i32_ty);
+    LLVMSetLinkage(fn, LLVMExternalLinkage);
+    zan_shim_mark_fn_attrs(ctx, fn);
+    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(ctx, fn, "entry");
+    LLVMBasicBlockRef bad = LLVMAppendBasicBlockInContext(ctx, fn, "bad");
+    LLVMBasicBlockRef ok = LLVMAppendBasicBlockInContext(ctx, fn, "ok");
+    LLVMPositionBuilderAtEnd(b, entry);
+    LLVMValueRef m = LLVMGetParam(fn, 0);
+    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntEQ, m, ptr_null, ""), bad, ok);
+    LLVMPositionBuilderAtEnd(b, bad);
+    LLVMBuildRet(b, i32_22);
+    LLVMPositionBuilderAtEnd(b, ok);
+    zan_shim_call(b, fn_srw_rel, &m, 1, NULL);
+    LLVMBuildRet(b, i32_0);
+  }
+
+  /* pthread_key_create(key_out, dtor) */
+  {
+    LLVMValueRef fn = LLVMAddFunction(mod, "pthread_key_create", p2_i32_ty);
+    LLVMSetLinkage(fn, LLVMExternalLinkage);
+    zan_shim_mark_fn_attrs(ctx, fn);
+    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(ctx, fn, "entry");
+    LLVMBasicBlockRef bad = LLVMAppendBasicBlockInContext(ctx, fn, "bad");
+    LLVMBasicBlockRef alloc_bb = LLVMAppendBasicBlockInContext(ctx, fn, "alloc");
+    LLVMBasicBlockRef fail = LLVMAppendBasicBlockInContext(ctx, fn, "fail");
+    LLVMBasicBlockRef ok = LLVMAppendBasicBlockInContext(ctx, fn, "ok");
+    LLVMPositionBuilderAtEnd(b, entry);
+    LLVMValueRef key_out = LLVMGetParam(fn, 0);
+    LLVMValueRef dtor = LLVMGetParam(fn, 1);
+    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntEQ, key_out, ptr_null, ""), bad,
+                    alloc_bb);
+    LLVMPositionBuilderAtEnd(b, bad);
+    LLVMBuildRet(b, i32_22);
+    LLVMPositionBuilderAtEnd(b, alloc_bb);
+    LLVMValueRef k = zan_shim_call(b, fn_fls_alloc, &dtor, 1, i32_ty);
+    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntEQ, k, i32_inv, ""), fail, ok);
+    LLVMPositionBuilderAtEnd(b, fail);
+    LLVMBuildRet(b, i32_11);
+    LLVMPositionBuilderAtEnd(b, ok);
+    LLVMValueRef st = LLVMBuildStore(b, k, key_out);
+    LLVMSetAlignment(st, 4);
+    LLVMBuildRet(b, i32_0);
+  }
+
+  /* pthread_key_delete(key) */
+  {
+    LLVMValueRef fn = LLVMAddFunction(mod, "pthread_key_delete", fls_free_ty);
+    LLVMSetLinkage(fn, LLVMExternalLinkage);
+    zan_shim_mark_fn_attrs(ctx, fn);
+    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(ctx, fn, "entry");
+    LLVMPositionBuilderAtEnd(b, entry);
+    LLVMValueRef key = LLVMGetParam(fn, 0);
+    LLVMValueRef ok = zan_shim_call(b, fn_fls_free, &key, 1, i32_ty);
+    LLVMValueRef nz = LLVMBuildICmp(b, LLVMIntNE, ok, i32_0, "");
+    LLVMBuildRet(b, LLVMBuildSelect(b, nz, i32_0, i32_22, ""));
+  }
+
+  /* pthread_getspecific(key) */
+  {
+    LLVMValueRef fn = LLVMAddFunction(mod, "pthread_getspecific", fls_get_ty);
+    LLVMSetLinkage(fn, LLVMExternalLinkage);
+    zan_shim_mark_fn_attrs(ctx, fn);
+    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(ctx, fn, "entry");
+    LLVMPositionBuilderAtEnd(b, entry);
+    LLVMValueRef key = LLVMGetParam(fn, 0);
+    LLVMBuildRet(b, zan_shim_call(b, fn_fls_get, &key, 1, ptr_ty));
+  }
+
+  /* pthread_setspecific(key, val) */
+  {
+    LLVMValueRef fn = LLVMAddFunction(mod, "pthread_setspecific", fls_set_ty);
+    LLVMSetLinkage(fn, LLVMExternalLinkage);
+    zan_shim_mark_fn_attrs(ctx, fn);
+    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(ctx, fn, "entry");
+    LLVMPositionBuilderAtEnd(b, entry);
+    LLVMValueRef args[2] = {LLVMGetParam(fn, 0), LLVMGetParam(fn, 1)};
+    LLVMValueRef ok = zan_shim_call(b, fn_fls_set, args, 2, i32_ty);
+    LLVMValueRef nz = LLVMBuildICmp(b, LLVMIntNE, ok, i32_0, "");
+    LLVMBuildRet(b, LLVMBuildSelect(b, nz, i32_0, i32_22, ""));
+  }
+
+  /* pthread_once(once, init_fn): MinGW winpthreads uses 0=init, 1=done */
+  {
+    LLVMValueRef fn = LLVMAddFunction(mod, "pthread_once", p2_i32_ty);
+    LLVMSetLinkage(fn, LLVMExternalLinkage);
+    zan_shim_mark_fn_attrs(ctx, fn);
+    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(ctx, fn, "entry");
+    LLVMBasicBlockRef bad = LLVMAppendBasicBlockInContext(ctx, fn, "bad");
+    LLVMBasicBlockRef chk = LLVMAppendBasicBlockInContext(ctx, fn, "chk");
+    LLVMBasicBlockRef done = LLVMAppendBasicBlockInContext(ctx, fn, "done");
+    LLVMBasicBlockRef try_bb = LLVMAppendBasicBlockInContext(ctx, fn, "try");
+    LLVMBasicBlockRef run_bb = LLVMAppendBasicBlockInContext(ctx, fn, "run");
+    LLVMBasicBlockRef wait_bb = LLVMAppendBasicBlockInContext(ctx, fn, "wait");
+    LLVMBasicBlockRef yield_bb = LLVMAppendBasicBlockInContext(ctx, fn, "yield");
+    LLVMPositionBuilderAtEnd(b, entry);
+    LLVMValueRef once = LLVMGetParam(fn, 0);
+    LLVMValueRef init_fn = LLVMGetParam(fn, 1);
+    LLVMValueRef bad_p = LLVMBuildOr(
+        b, LLVMBuildICmp(b, LLVMIntEQ, once, ptr_null, ""),
+        LLVMBuildICmp(b, LLVMIntEQ, init_fn, ptr_null, ""), "");
+    LLVMBuildCondBr(b, bad_p, bad, chk);
+    LLVMPositionBuilderAtEnd(b, bad);
+    LLVMBuildRet(b, i32_22);
+    LLVMPositionBuilderAtEnd(b, chk);
+    LLVMValueRef st = LLVMBuildLoad2(b, i32_ty, once, "");
+    LLVMSetOrdering(st, LLVMAtomicOrderingAcquire);
+    LLVMSetAlignment(st, 4);
+    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntEQ, st, i32_1, ""), done,
+                    try_bb);
+    LLVMPositionBuilderAtEnd(b, done);
+    LLVMBuildRet(b, i32_0);
+    LLVMPositionBuilderAtEnd(b, try_bb);
+    LLVMValueRef cx = LLVMBuildAtomicCmpXchg(
+        b, once, i32_0, i32_2, LLVMAtomicOrderingAcquireRelease,
+        LLVMAtomicOrderingAcquire, 0);
+    LLVMValueRef won = LLVMBuildExtractValue(b, cx, 1, "");
+    LLVMBuildCondBr(b, won, run_bb, wait_bb);
+    LLVMPositionBuilderAtEnd(b, run_bb);
+    LLVMBuildCall2(b, init_cb_ty, init_fn, NULL, 0, "");
+    LLVMValueRef st_done = LLVMBuildStore(b, i32_1, once);
+    LLVMSetOrdering(st_done, LLVMAtomicOrderingRelease);
+    LLVMSetAlignment(st_done, 4);
+    LLVMBuildRet(b, i32_0);
+    LLVMPositionBuilderAtEnd(b, wait_bb);
+    LLVMValueRef cur = LLVMBuildLoad2(b, i32_ty, once, "");
+    LLVMSetOrdering(cur, LLVMAtomicOrderingAcquire);
+    LLVMSetAlignment(cur, 4);
+    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntEQ, cur, i32_1, ""), done,
+                    yield_bb);
+    LLVMPositionBuilderAtEnd(b, yield_bb);
+    zan_shim_call(b, fn_sleep, &i32_0, 1, NULL);
+    LLVMBuildBr(b, wait_bb);
+  }
+
+  LLVMDisposeBuilder(b);
+  return true;
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
   char **utf8_argv = zan_utf8_command_line_argv(&argc);

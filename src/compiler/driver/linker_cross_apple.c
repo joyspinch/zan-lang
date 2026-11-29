@@ -425,7 +425,8 @@ else {
     argv[a++] = "-lshell32";
     argv[a++] = "-luser32";
     argv[a++] = "-lversion";
-    argv[a++] = "-l:libwinpthread.a";
+    if (!win_pthread_shim_emitted)
+      argv[a++] = "-l:libwinpthread.a";
     if (rt_io_obj)
       argv[a++] = "-lws2_32";
     char libbufs[ZAN_LINK_MAX_LIBS][128];
@@ -518,7 +519,7 @@ else {
     for (int ei = 0; ei < extra_link_lib_count; ei++) {
       cmd_appendf(link_cmd, sizeof(link_cmd), " -l%s", extra_link_libs[ei]);
     }
-    {
+    if (!win_pthread_shim_emitted) {
       cmd_appendf(link_cmd, sizeof(link_cmd), " -l:libwinpthread.a");
     }
     for (int li = 0; li < import_lib_count; li++) {

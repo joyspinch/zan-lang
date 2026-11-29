@@ -447,6 +447,15 @@ if (part_ok) {
 if (shard_n == 0)
   zan_strip_unused_co_sched_init(&irgen);
 
+/* 优化后再判 EH 终止处理器：逃逸分析/DCE 消掉全部 throw/landingpad 后，
+ * main() 仍残留 _ZSt13set_terminatePFvvE(@__zan_eh_terminate) 会整块锚定
+ * libsupc++ + libwinpthread.a（Windows 发布体积多出 ~67 KB）。 */
+bool eh_pruned_postopt = false;
+if (shard_n == 0 && !part_ok && !emit_lib && !irgen.target_is_wasm &&
+    effective_opt > ZAN_OPT_NONE) {
+  eh_pruned_postopt = zan_postopt_prune_unused_eh(&irgen);
+}
+
 if (!do_emit_ir && target.os == ZAN_OS_WASI &&
     !zan_wasi_capabilities_supported(&irgen))
   goto codegen_failed;
@@ -1089,6 +1098,31 @@ else {
       return 0;
     }
   }
+
+  bool win_pthread_shim_emitted = false;
+  if (publish_mode && target.os == ZAN_OS_WINDOWS && !cross_compiling &&
+      !emit_lib && !opts.emit_obj && !opts.freestanding &&
+      (target.arch == ZAN_ARCH_X86_64 || target.arch == ZAN_ARCH_AARCH64) &&
+      extra_link_input_count == 0 && extra_link_lib_count == 0 &&
+      !eh_pruned_postopt && (shard_n > 0 || zan_mod_uses_eh(irgen.mod))) {
+    bool all_libs_pthread_free = true;
+    for (int d = 0; d < used_driver_count && all_libs_pthread_free; d++) {
+      if (!zan_win_driver_pthread_free(used_drivers[d], used_driver_len[d]))
+        all_libs_pthread_free = false;
+    }
+    for (int li = 0; li < irgen.extern_lib_count && all_libs_pthread_free;
+         li++) {
+      int nlen = 0;
+      const char *nm = zan_dllimport_lname(
+          irgen.extern_libs[li].str, (int)irgen.extern_libs[li].len, &nlen);
+      if (nm && !zan_win_system_lib(nm, nlen) &&
+          !zan_win_driver_pthread_free(nm, nlen))
+        all_libs_pthread_free = false;
+    }
+    if (all_libs_pthread_free)
+      win_pthread_shim_emitted = zan_emit_win_eh_pthread_shim(irgen.mod);
+  }
+
   if (zan_irgen_write_obj(&irgen, obj_tmp) != ZAN_OK) {
     generated_object_vec_remove(&generated_objects, obj_tmp);
     fprintf(stderr, "error: failed to emit object file\n");
