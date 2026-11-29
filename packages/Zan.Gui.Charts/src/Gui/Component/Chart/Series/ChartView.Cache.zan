@@ -52,7 +52,10 @@ public partial class ChartView {
         if (entry == null || !entry.prepared || entry.view == null || entry.view.disposed) { return false; }
         ChartView view = entry.view;
         if (view.sourceOption != o || view.bx != x || view.by != y || view.bw != w || view.bh != h) { return false; }
-        int fingerprint = entry.preparedFingerprint;
+        int fingerprint = view.resolved != null
+            ? ChartView.CacheFingerprint(app, view.sourceOption, view.resolved, x, y, w, h)
+            : entry.preparedFingerprint;
+        entry.preparedFingerprint = fingerprint;
         if (app.StateGet(Chart.CacheKey(slot), 0) == fingerprint && canvas.RestoreRect(x, y, w, h, slot)) { return true; }
         view.RenderFrame(app, x, y, w, h);
         if (view.disposed || ChartView.FindCachedEntry(canvas, entry.key) != entry || entry.view != view) { return false; }
@@ -121,13 +124,18 @@ public partial class ChartView {
     int x, int y, int w, int h) {
         int zoomLo = 0;
         int zoomHi = 0;
-        if (o.zoom) {
+        int tbZoom = app.StateGet(Chart.TbZoomKey(resolved.wid), 0);
+        if (o.zoom || tbZoom != 0) {
             zoomLo = app.StateGet(Chart.ZoomLoKey(resolved.stateWid), o.zoomStart * 10);
             zoomHi = app.StateGet(Chart.ZoomHiKey(resolved.stateWid), o.zoomEnd * 10);
         }
-        int fp = ChartView.FingerprintCore(
-        app.ThemeMenuIndex() * 7919 + app.bgThemeGen + ChartSkin.generation * 31,
-        zoomLo, zoomHi, o, resolved);
+        int themeSeed = ChartView.FoldStr(
+            app.ThemeMenuIndex() * 7919 + app.bgThemeGen + ChartSkin.generation * 31,
+            app.ChartThemeName(), 71);
+        int fp = ChartView.FingerprintCore(themeSeed, zoomLo, zoomHi, o, resolved);
+        if (!o.zoom && tbZoom != 0) {
+            fp = (fp * 31 + zoomLo * 3 + zoomHi * 5) % 2000000000;
+        }
         // dataRange 交互态（滑条 q + 分段隐藏位）会改快照像素
         // （条本体也在快照里），故折入缓存指纹。
         if (o.dataRangeShow && resolved.stateWid != 0) {
@@ -139,9 +147,29 @@ public partial class ChartView {
                 + 3) % 2000000000;
             }
         }
-        // Toolbox state changes the frame projection without changing the source.
+        // Toolbox / DataView / Map / Tree / Pie-Funnel 交互态会改变帧像素。
         fp = (fp * 31 + app.StateGet(Chart.TbMagicKey(resolved.wid), 0) * 7
-        + app.StateGet(Chart.TbZoomKey(resolved.wid), 0) * 13) % 2000000000;
+        + tbZoom * 13
+        + app.StateGet(Chart.TbViewKey(resolved.wid), 0) * 19
+        + app.StateGet(Chart.TbCopyKey(resolved.wid), 0) * 23) % 2000000000;
+        if (resolved.stateWid != 0) {
+            fp = (fp * 31 + app.StateGet(Chart.MapZoomKey(resolved.stateWid), 1000)
+            + app.StateGet(Chart.MapPanXKey(resolved.stateWid), 0) * 3
+            + app.StateGet(Chart.MapPanYKey(resolved.stateWid), 0) * 5
+            + app.StateGet(Chart.MapSelKey(resolved.stateWid), -1) * 7) % 2000000000;
+            fp = (fp * 31 + app.StateGet(Chart.TreeZoomKey(resolved.stateWid), 1000)
+            + app.StateGet(Chart.TreePanXKey(resolved.stateWid), 0) * 3
+            + app.StateGet(Chart.TreePanYKey(resolved.stateWid), 0) * 5) % 2000000000;
+            for (int si = 0; si < o.series.Count; si = si + 1) {
+                ChartSeries cs = o.series[si];
+                if ((cs.type == ChartType.Pie || cs.type == ChartType.Funnel) && cs.data.Count > 1) {
+                    for (int di = 0; di < cs.data.Count; di = di + 1) {
+                        fp = (fp * 31 + app.StateGet(Chart.LegendSliceKey(resolved.stateWid, si, di), 0) * 3
+                        + app.StateGet(Chart.PieSelKey(resolved.stateWid, si, di), cs.data[di].selected ? 1 : 0) * 5) % 2000000000;
+                    }
+                }
+            }
+        }
         // 视口：快照槽位绑定像素矩形；控件移动 / 缩放而
         // 复用旧快照会画出错位像素，因此矩形进入指纹。
         fp = (fp * 31 + x * 7 + y * 13 + w * 17 + h * 19) % 2000000000;
@@ -270,6 +298,8 @@ public partial class ChartView {
             // axisLine 三态/颜色 + 轴级 position（T3b：决定轴线画不
             // 画/骑到哪，进指纹防配置变化吃旧缓存）。
             h = (h * 31 + ax.axisLineShow + ax.onZero + ax.axisLineColor) % 2000000000;
+            if (!ChartOption.IsAutoD(ax.minD)) { h = (h * 31 + (int)(ax.minD * 1000.0)) % 2000000000; }
+            if (!ChartOption.IsAutoD(ax.maxD)) { h = (h * 31 + (int)(ax.maxD * 1000.0)) % 2000000000; }
             h = ChartView.FoldStr(h, ax.position, 29);
             for (int cj = 0; cj < ax.categories.Count; cj = cj + 1) {
                 h = ChartView.FoldStr(h, ax.categories[cj], cj * 31);
@@ -280,10 +310,16 @@ public partial class ChartView {
             h = (h * 31 + ay.type + ay.min + ay.max + ay.ticks) % 2000000000;
             h = (h * 31 + (ay.reversed ? 1 : 0) + (ay.showGrid ? 1 : 0)) % 2000000000;
             h = ChartView.FoldStr(h, ay.title, 4);
+            h = (h * 31 + ay.labelRotate + ay.labelInterval) % 2000000000;
             h = ChartView.FoldStr(h, ay.nameLocation, 24);
-            h = (h * 31 + ay.nameGap + (ay.position == "right" ? 1 : 0)) % 2000000000;
+            h = (h * 31 + ay.nameGap + ay.labelMargin + (ay.position == "right" ? 1 : 0)) % 2000000000;
             h = (h * 31 + ay.axisLineShow + ay.onZero + ay.axisLineColor) % 2000000000;
+            if (!ChartOption.IsAutoD(ay.minD)) { h = (h * 31 + (int)(ay.minD * 1000.0)) % 2000000000; }
+            if (!ChartOption.IsAutoD(ay.maxD)) { h = (h * 31 + (int)(ay.maxD * 1000.0)) % 2000000000; }
             h = ChartView.FoldStr(h, ay.position, 30);
+            for (int cj = 0; cj < ay.categories.Count; cj = cj + 1) {
+                h = ChartView.FoldStr(h, ay.categories[cj], cj * 37);
+            }
         }
         h = (h * 31 + o.series.Count) % 2000000000;
         for (int s = 0; s < resolved.series.Count; s = s + 1) {
