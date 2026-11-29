@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading;
 
 namespace System.Input;
@@ -71,6 +73,110 @@ public class Hook {
     static MouseHookCallback mouseCb;
     #endif
 
+    #if WINDOWS || LINUX || MACOS
+    // 事件驱动状态握手锁（静态 .rodata 字符串避免 --check-leaks 常驻堆对象）与惰性等待队列。
+    static string stateLock = "System.Input.Hook.stateLock";
+    static List<Semaphore> syncWaiters;
+    static List<Gate> asyncWaiters;
+
+    private static bool IsStateReadyLocked(int kind) {
+        #if WINDOWS
+        if (kind == 1) { return Hook.hookHandle != 0 || Hook.threadFailed != 0; }
+        if (kind == 2) { return Hook.hookHandle == 0; }
+        #elif LINUX || MACOS
+        if (kind == 3) { return Hook.posixPumpStop != 0; }
+        #endif
+        return true;
+    }
+
+    private static void NotifyStateLocked() {
+        if (Hook.syncWaiters != null) {
+            for (int i = 0; i < Hook.syncWaiters.Count; i = i + 1) {
+                Hook.syncWaiters[i].Release();
+            }
+            Hook.syncWaiters.Clear();
+            Hook.syncWaiters = null;
+        }
+        if (Hook.asyncWaiters != null) {
+            for (int i = 0; i < Hook.asyncWaiters.Count; i = i + 1) {
+                Hook.asyncWaiters[i].Signal();
+            }
+            Hook.asyncWaiters.Clear();
+            Hook.asyncWaiters = null;
+        }
+    }
+
+    private static void WaitStateSync(int kind, int timeoutMs) {
+        long deadline = Stopwatch.GetMilliseconds() + (long)timeoutMs;
+        while (true) {
+            Semaphore waiter = null;
+            lock (Hook.stateLock) {
+                if (Hook.IsStateReadyLocked(kind)) { return; }
+                long rem = deadline - Stopwatch.GetMilliseconds();
+                if (rem <= 0) { return; }
+                waiter = new Semaphore(0, 1);
+                if (Hook.syncWaiters == null) { Hook.syncWaiters = new List<Semaphore>(); }
+                Hook.syncWaiters.Add(waiter);
+            }
+            try {
+                long rem = deadline - Stopwatch.GetMilliseconds();
+                if (rem > 0) {
+                    int ms = rem > 2147483647L ? 2147483647 : (int)rem;
+                    waiter.WaitOne(ms);
+                }
+            } finally {
+                lock (Hook.stateLock) {
+                    if (Hook.syncWaiters != null) {
+                        for (int i = Hook.syncWaiters.Count - 1; i >= 0; i = i - 1) {
+                            if (Hook.syncWaiters[i] == waiter) {
+                                Hook.syncWaiters.RemoveAt(i);
+                                break;
+                            }
+                        }
+                        if (Hook.syncWaiters.Count == 0) { Hook.syncWaiters = null; }
+                    }
+                }
+                waiter.Dispose();
+            }
+        }
+    }
+
+    private static async Task WaitStateAsync(int kind, int timeoutMs) {
+        long deadline = Stopwatch.GetMilliseconds() + (long)timeoutMs;
+        while (true) {
+            Gate waiter = null;
+            lock (Hook.stateLock) {
+                if (Hook.IsStateReadyLocked(kind)) { return; }
+                long rem = deadline - Stopwatch.GetMilliseconds();
+                if (rem <= 0) { return; }
+                waiter = new Gate();
+                if (Hook.asyncWaiters == null) { Hook.asyncWaiters = new List<Gate>(); }
+                Hook.asyncWaiters.Add(waiter);
+            }
+            try {
+                long rem = deadline - Stopwatch.GetMilliseconds();
+                if (rem > 0) {
+                    int ms = rem > 2147483647L ? 2147483647 : (int)rem;
+                    await waiter.Wait(ms);
+                }
+            } finally {
+                lock (Hook.stateLock) {
+                    if (Hook.asyncWaiters != null) {
+                        for (int i = Hook.asyncWaiters.Count - 1; i >= 0; i = i - 1) {
+                            if (Hook.asyncWaiters[i] == waiter) {
+                                Hook.asyncWaiters.RemoveAt(i);
+                                break;
+                            }
+                        }
+                        if (Hook.asyncWaiters.Count == 0) { Hook.asyncWaiters = null; }
+                    }
+                }
+                waiter.Close();
+            }
+        }
+    }
+    #endif
+
     #if LINUX || MACOS
     [DllImport("zan_gui", EntryPoint = "zan_hook_install")]
     private static extern int NativeHookInstall(int kind);
@@ -126,7 +232,10 @@ public class Hook {
             }
         } finally {
             NativeMemory.Free(buf);
-            Hook.posixPumpStop = 1;
+            lock (Hook.stateLock) {
+                Hook.posixPumpStop = 1;
+                Hook.NotifyStateLocked();
+            }
         }
     }
     #endif
@@ -181,18 +290,14 @@ public class Hook {
         Hook.wantUnhook = 1;
         // 唤醒 GetMessage 循环；线程自行卸载钩子并退出。
         Hook.PostThreadMessageW(Hook.hookThreadId, 0x0012 /*WM_QUIT*/, 0, 0);
-        for (int waited = 0; Hook.hookHandle != 0 && waited < 500; waited = waited + 1) {
-            Thread.Sleep(1);
-        }
+        Hook.WaitStateSync(2, 500);
         Hook.wantUnhook = 0;
         Hook.keyboardCb = null;
         Hook.mouseCb = null;
         #elif LINUX || MACOS
         if (Hook.posixLive == 0) { return; }
         Hook.NativeHookUninstall();
-        for (int waited = 0; Hook.posixPumpStop == 0 && waited < 500; waited = waited + 1) {
-            Thread.Sleep(1);
-        }
+        Hook.WaitStateSync(3, 500);
         Hook.posixLive = 0;
         Hook.posixKeyboardCb = null;
         Hook.posixMouseCb = null;
@@ -205,22 +310,14 @@ public class Hook {
         if (Hook.hookHandle == 0) { return; }
         Hook.wantUnhook = 1;
         Hook.PostThreadMessageW(Hook.hookThreadId, 0x0012 /*WM_QUIT*/, 0, 0);
-        int waited = 0;
-        while (Hook.hookHandle != 0 && waited < 2000) {
-            await Task.Delay(10);
-            waited = waited + 10;
-        }
+        await Hook.WaitStateAsync(2, 2000);
         Hook.wantUnhook = 0;
         Hook.keyboardCb = null;
         Hook.mouseCb = null;
         #elif LINUX || MACOS
         if (Hook.posixLive == 0) { return; }
         Hook.NativeHookUninstall();
-        int waited = 0;
-        while (Hook.posixPumpStop == 0 && waited < 2000) {
-            await Task.Delay(10);
-            waited = waited + 10;
-        }
+        await Hook.WaitStateAsync(3, 2000);
         Hook.posixLive = 0;
         Hook.posixKeyboardCb = null;
         Hook.posixMouseCb = null;
@@ -235,13 +332,13 @@ public class Hook {
         Hook.mouseCb = mcb;
         Hook.hookKind = kind;
         Hook.wantUnhook = 0;
-        Hook.threadFailed = 0;
-        Thread.Start(Hook.HookThreadEntry);
-        int waited = 0;
-        while (Hook.hookHandle == 0 && Hook.threadFailed == 0 && waited < 2000) {
-            await Task.Delay(10);
-            waited = waited + 10;
+        lock (Hook.stateLock) { Hook.threadFailed = 0; }
+        if (!Thread.Start(Hook.HookThreadEntry)) {
+            Hook.keyboardCb = null;
+            Hook.mouseCb = null;
+            return false;
         }
+        await Hook.WaitStateAsync(1, 2000);
         if (Hook.hookHandle == 0) {
             Hook.keyboardCb = null;
             Hook.mouseCb = null;
@@ -258,12 +355,14 @@ public class Hook {
         Hook.mouseCb = mcb;
         Hook.hookKind = kind;
         Hook.wantUnhook = 0;
-        Hook.threadFailed = 0;
-        Thread.Start(Hook.HookThreadEntry);
-        // 等待钩子生效（或线程安装失败）。
-        for (int waited = 0; Hook.hookHandle == 0 && Hook.threadFailed == 0 && waited < 500; waited = waited + 1) {
-            Thread.Sleep(1);
+        lock (Hook.stateLock) { Hook.threadFailed = 0; }
+        if (!Thread.Start(Hook.HookThreadEntry)) {
+            Hook.keyboardCb = null;
+            Hook.mouseCb = null;
+            return false;
         }
+        // 事件驱动等待钩子生效（或线程安装失败）。
+        Hook.WaitStateSync(1, 500);
         if (Hook.hookHandle == 0) {
             Hook.keyboardCb = null;
             Hook.mouseCb = null;
@@ -284,26 +383,41 @@ public class Hook {
             Hook.msHookProc = Hook.MsHookProcImpl;
             h1 = Hook.SetWindowsHookExW(13, Hook.kbHookProc, 0, 0);
             if (h1 == 0) {
-                Hook.threadFailed = 1;
+                lock (Hook.stateLock) {
+                    Hook.threadFailed = 1;
+                    Hook.NotifyStateLocked();
+                }
                 return;
             }
             h2 = Hook.SetWindowsHookExW(14, Hook.msHookProc, 0, 0);
             if (h2 == 0) {
                 Hook.UnhookWindowsHookEx(h1);
-                Hook.threadFailed = 1;
+                lock (Hook.stateLock) {
+                    Hook.threadFailed = 1;
+                    Hook.NotifyStateLocked();
+                }
                 return;
             }
-            Hook.secondHookHandle = h2;
-            Hook.hookHandle = h1;
+            lock (Hook.stateLock) {
+                Hook.secondHookHandle = h2;
+                Hook.hookHandle = h1;
+                Hook.NotifyStateLocked();
+            }
         } else {
             Hook.hookProc = Hook.HookProcImpl;
             h1 = Hook.SetWindowsHookExW(kind, Hook.hookProc, 0, 0);
             if (h1 == 0) {
-                Hook.threadFailed = 1;
+                lock (Hook.stateLock) {
+                    Hook.threadFailed = 1;
+                    Hook.NotifyStateLocked();
+                }
                 return;
             }
-            Hook.secondHookHandle = 0;
-            Hook.hookHandle = h1;
+            lock (Hook.stateLock) {
+                Hook.secondHookHandle = 0;
+                Hook.hookHandle = h1;
+                Hook.NotifyStateLocked();
+            }
         }
         nint msg = NativeMemory.Alloc(64);
         try {
@@ -315,8 +429,11 @@ public class Hook {
             NativeMemory.Free(msg);
             if (h2 != 0) { Hook.UnhookWindowsHookEx(h2); }
             Hook.UnhookWindowsHookEx(h1);
-            Hook.secondHookHandle = 0;
-            Hook.hookHandle = 0;
+            lock (Hook.stateLock) {
+                Hook.secondHookHandle = 0;
+                Hook.hookHandle = 0;
+                Hook.NotifyStateLocked();
+            }
         }
     }
 

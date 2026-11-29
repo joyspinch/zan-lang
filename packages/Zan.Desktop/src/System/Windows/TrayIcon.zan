@@ -180,6 +180,110 @@ public class TrayIcon {
     static int posixPumpStop;
     #endif
 
+    #if WINDOWS || LINUX || MACOS
+    // 事件驱动状态握手锁与惰性等待队列（静态 .rodata 锁避免常驻堆对象）。
+    static string stateLock = "System.Windows.TrayIcon.stateLock";
+    static List<Semaphore> syncWaiters;
+    static List<Gate> asyncWaiters;
+
+    private static bool IsStateReadyLocked(int kind) {
+        #if WINDOWS
+        if (kind == 1) { return TrayIcon.trayHwnd != 0 || TrayIcon.threadFailed != 0; }
+        if (kind == 2) { return TrayIcon.trayHwnd == 0; }
+        #elif LINUX || MACOS
+        if (kind == 3) { return TrayIcon.posixPumpStop != 0; }
+        #endif
+        return true;
+    }
+
+    private static void NotifyStateLocked() {
+        if (TrayIcon.syncWaiters != null) {
+            for (int i = 0; i < TrayIcon.syncWaiters.Count; i = i + 1) {
+                TrayIcon.syncWaiters[i].Release();
+            }
+            TrayIcon.syncWaiters.Clear();
+            TrayIcon.syncWaiters = null;
+        }
+        if (TrayIcon.asyncWaiters != null) {
+            for (int i = 0; i < TrayIcon.asyncWaiters.Count; i = i + 1) {
+                TrayIcon.asyncWaiters[i].Signal();
+            }
+            TrayIcon.asyncWaiters.Clear();
+            TrayIcon.asyncWaiters = null;
+        }
+    }
+
+    private static void WaitStateSync(int kind, int timeoutMs) {
+        long deadline = Stopwatch.GetMilliseconds() + (long)timeoutMs;
+        while (true) {
+            Semaphore waiter = null;
+            lock (TrayIcon.stateLock) {
+                if (TrayIcon.IsStateReadyLocked(kind)) { return; }
+                long rem = deadline - Stopwatch.GetMilliseconds();
+                if (rem <= 0) { return; }
+                waiter = new Semaphore(0, 1);
+                if (TrayIcon.syncWaiters == null) { TrayIcon.syncWaiters = new List<Semaphore>(); }
+                TrayIcon.syncWaiters.Add(waiter);
+            }
+            try {
+                long rem = deadline - Stopwatch.GetMilliseconds();
+                if (rem > 0) {
+                    int ms = rem > 2147483647L ? 2147483647 : (int)rem;
+                    waiter.WaitOne(ms);
+                }
+            } finally {
+                lock (TrayIcon.stateLock) {
+                    if (TrayIcon.syncWaiters != null) {
+                        for (int i = TrayIcon.syncWaiters.Count - 1; i >= 0; i = i - 1) {
+                            if (TrayIcon.syncWaiters[i] == waiter) {
+                                TrayIcon.syncWaiters.RemoveAt(i);
+                                break;
+                            }
+                        }
+                        if (TrayIcon.syncWaiters.Count == 0) { TrayIcon.syncWaiters = null; }
+                    }
+                }
+                waiter.Dispose();
+            }
+        }
+    }
+
+    private static async Task WaitStateAsync(int kind, int timeoutMs) {
+        long deadline = Stopwatch.GetMilliseconds() + (long)timeoutMs;
+        while (true) {
+            Gate waiter = null;
+            lock (TrayIcon.stateLock) {
+                if (TrayIcon.IsStateReadyLocked(kind)) { return; }
+                long rem = deadline - Stopwatch.GetMilliseconds();
+                if (rem <= 0) { return; }
+                waiter = new Gate();
+                if (TrayIcon.asyncWaiters == null) { TrayIcon.asyncWaiters = new List<Gate>(); }
+                TrayIcon.asyncWaiters.Add(waiter);
+            }
+            try {
+                long rem = deadline - Stopwatch.GetMilliseconds();
+                if (rem > 0) {
+                    int ms = rem > 2147483647L ? 2147483647 : (int)rem;
+                    await waiter.Wait(ms);
+                }
+            } finally {
+                lock (TrayIcon.stateLock) {
+                    if (TrayIcon.asyncWaiters != null) {
+                        for (int i = TrayIcon.asyncWaiters.Count - 1; i >= 0; i = i - 1) {
+                            if (TrayIcon.asyncWaiters[i] == waiter) {
+                                TrayIcon.asyncWaiters.RemoveAt(i);
+                                break;
+                            }
+                        }
+                        if (TrayIcon.asyncWaiters.Count == 0) { TrayIcon.asyncWaiters = null; }
+                    }
+                }
+                waiter.Close();
+            }
+        }
+    }
+    #endif
+
     // 异步添加托盘图标（协程驱动，非阻塞等待，不卡死 UI 线程）。
     public static async Task<bool> AddAsync(string iconPath, string tooltip, TrayIconCallback cb) {
         #if WINDOWS
@@ -188,16 +292,16 @@ public class TrayIcon {
         TrayIcon.trayIconPath = iconPath != null ? iconPath : "";
         TrayIcon.trayTooltip = tooltip != null ? tooltip : "";
         TrayIcon.trayIconSource = "";
-        TrayIcon.threadFailed = 0;
+        lock (TrayIcon.stateLock) { TrayIcon.threadFailed = 0; }
         // 图标在调用线程上装好：HICON 不绑定线程，但这样 Add() 返回时
         // 图标与来源都已经就绪（托盘线程里的加载只是兜底）。
         TrayIcon.LoadIcon();
-        Thread.Start(TrayIcon.TrayThreadEntry);
-        int waited = 0;
-        while (TrayIcon.trayHwnd == 0 && TrayIcon.threadFailed == 0 && waited < 2000) {
-            await Task.Delay(10);
-            waited = waited + 10;
+        if (!Thread.Start(TrayIcon.TrayThreadEntry)) {
+            TrayIcon.DestroyIcons();
+            TrayIcon.userCb = null;
+            return false;
         }
+        await TrayIcon.WaitStateAsync(1, 2000);
         if (TrayIcon.trayHwnd == 0) {
             TrayIcon.userCb = null;
             return false;
@@ -220,13 +324,15 @@ public class TrayIcon {
         TrayIcon.trayIconPath = iconPath != null ? iconPath : "";
         TrayIcon.trayTooltip = tooltip != null ? tooltip : "";
         TrayIcon.trayIconSource = "";
-        TrayIcon.threadFailed = 0;
+        lock (TrayIcon.stateLock) { TrayIcon.threadFailed = 0; }
         // 图标在调用线程上装好（理由同 AddAsync）。
         TrayIcon.LoadIcon();
-        Thread.Start(TrayIcon.TrayThreadEntry);
-        for (int waited = 0; TrayIcon.trayHwnd == 0 && TrayIcon.threadFailed == 0 && waited < 500; waited = waited + 1) {
-            Thread.Sleep(1);
+        if (!Thread.Start(TrayIcon.TrayThreadEntry)) {
+            TrayIcon.DestroyIcons();
+            TrayIcon.userCb = null;
+            return false;
         }
+        TrayIcon.WaitStateSync(1, 500);
         if (TrayIcon.trayHwnd == 0) {
             TrayIcon.userCb = null;
             return false;
@@ -247,7 +353,7 @@ public class TrayIcon {
             return false;
         }
         TrayIcon.posixLive = 1;
-        TrayIcon.posixPumpStop = 0;
+        lock (TrayIcon.stateLock) { TrayIcon.posixPumpStop = 0; }
         Thread.Start(TrayIcon.PosixPumpEntry);
         return true;
         #else
@@ -263,9 +369,7 @@ public class TrayIcon {
         if (TrayIcon.trayHwnd == 0) { return; }
         TrayIcon.Notify(2 /* NIM_DELETE */);
         TrayIcon.WinPostThreadMessageW(TrayIcon.trayThreadId, 0x0012 /* WM_QUIT */, 0, 0);
-        for (int waited = 0; TrayIcon.trayHwnd != 0 && waited < 500; waited = waited + 1) {
-            Thread.Sleep(1);
-        }
+        TrayIcon.WaitStateSync(2, 500);
         TrayIcon.userCb = null;
         TrayIcon.menuItems = null;
         TrayIcon.menuCb = null;
@@ -273,9 +377,7 @@ public class TrayIcon {
         if (TrayIcon.posixLive == 0) { return; }
         TrayIcon.NativeStop();
         // 后端退出时会排一个 -1 事件，泵线程看到就自行结束。
-        for (int waited = 0; TrayIcon.posixPumpStop == 0 && waited < 500; waited = waited + 1) {
-            Thread.Sleep(1);
-        }
+        TrayIcon.WaitStateSync(3, 500);
         TrayIcon.posixLive = 0;
         TrayIcon.userCb = null;
         TrayIcon.menuItems = null;
@@ -479,7 +581,10 @@ public class TrayIcon {
                 }
             }
         } finally {
-            TrayIcon.posixPumpStop = 1;
+            lock (TrayIcon.stateLock) {
+                TrayIcon.posixPumpStop = 1;
+                TrayIcon.NotifyStateLocked();
+            }
         }
     }
     #endif
@@ -563,18 +668,27 @@ public class TrayIcon {
             NativeMemory.Free(wc);
         }
         if (hwnd == 0) {
-            TrayIcon.threadFailed = 1;
+            lock (TrayIcon.stateLock) {
+                TrayIcon.threadFailed = 1;
+                TrayIcon.NotifyStateLocked();
+            }
             return;
         }
         TrayIcon.LoadIcon();
         if (!TrayIcon.NotifyHwnd(hwnd, 0 /* NIM_ADD */)) {
             TrayIcon.WinDestroyWindow(hwnd);
-            TrayIcon.threadFailed = 1;
+            lock (TrayIcon.stateLock) {
+                TrayIcon.threadFailed = 1;
+                TrayIcon.NotifyStateLocked();
+            }
             return;
         }
         // 请求 Vista 及以上的行为（气泡回调等），并在图标就绪后再对外发布 trayHwnd。
         TrayIcon.SetVersionHwnd(hwnd);
-        TrayIcon.trayHwnd = hwnd;
+        lock (TrayIcon.stateLock) {
+            TrayIcon.trayHwnd = hwnd;
+            TrayIcon.NotifyStateLocked();
+        }
 
         nint msg = NativeMemory.Alloc(64);
         try {
@@ -589,7 +703,10 @@ public class TrayIcon {
             TrayIcon.Notify(2 /* NIM_DELETE */);
             TrayIcon.DestroyIcons();
             TrayIcon.WinDestroyWindow(hwnd);
-            TrayIcon.trayHwnd = 0;
+            lock (TrayIcon.stateLock) {
+                TrayIcon.trayHwnd = 0;
+                TrayIcon.NotifyStateLocked();
+            }
         }
     }
 
