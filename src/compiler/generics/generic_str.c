@@ -370,6 +370,15 @@ LLVMValueRef struct_base_ptr(zan_irgen_t *g, local_var_t *local, LLVMTypeRef st)
  * local fails softly like a read instead of writing near address 0. */
 LLVMValueRef struct_recv_ptr_guarded(zan_irgen_t *g, local_var_t *local, LLVMTypeRef st,
                                      zan_ast_node_t *obj_expr) {
+    if (local && local->type && local->type->kind == TYPE_CLASS) {
+        extern LLVMValueRef zan_local_guard_lookup(zan_irgen_t *g,
+                                                   local_var_t *lv,
+                                                   LLVMTypeRef want_ty);
+        LLVMValueRef cached_safe =
+            zan_local_guard_lookup(g, local, LLVMPointerType(st, 0));
+        if (cached_safe)
+            return cached_safe;
+    }
     LLVMValueRef struct_ptr = struct_base_ptr(g, local, st);
     if (!local->type || local->type->kind != TYPE_CLASS ||
         LLVMGetTypeKind(LLVMTypeOf(struct_ptr)) != LLVMPointerTypeKind)
@@ -382,7 +391,11 @@ LLVMValueRef struct_recv_ptr_guarded(zan_irgen_t *g, local_var_t *local, LLVMTyp
                  (int)obj_expr->ident.name.len, obj_expr->ident.name.str);
     else snprintf(recv_msg, sizeof(recv_msg), "null reference: receiver is null");
     emit_runtime_check(g, isnull, obj_expr->loc, recv_msg);
-    return emit_soft_base_select(g, struct_ptr, isnull, obj_expr->loc);
+    LLVMValueRef safe = emit_soft_base_select(g, struct_ptr, isnull, obj_expr->loc);
+    extern void zan_local_guard_record(zan_irgen_t *g, local_var_t *lv,
+                                       LLVMValueRef safe_val);
+    zan_local_guard_record(g, local, safe);
+    return safe;
 }
 void coerce_int_pair(zan_irgen_t *g, LLVMValueRef *a, LLVMValueRef *b) {
     LLVMTypeRef ta = LLVMTypeOf(*a), tb = LLVMTypeOf(*b);

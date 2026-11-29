@@ -148,39 +148,57 @@ if (expr->call.callee && expr->call.callee->kind == AST_MEMBER_ACCESS) {
                      rty->kind == TYPE_INTERFACE ||
                      rty->kind == TYPE_TYPE_PARAM || rty->kind == TYPE_ERROR);
                 if (reflike) {
-                  LLVMValueRef isnull = zan_icmp(
-                      g->builder, LLVMIntEQ, call_args[0],
-                      LLVMConstNull(LLVMTypeOf(call_args[0])), "recv.null");
-                  char nm[256];
-                  snprintf(nm, sizeof(nm),
-                           "null reference: receiver '%.*s' is null",
-                           (int)callee->member.object->ident.name.len,
-                           callee->member.object->ident.name.str);
-                  emit_runtime_check(g, isnull, callee->member.object->loc, nm);
-                  /* A550：async 被调者 + null 接收者
-                   * 不能"报告后继续"——软基址会把
-                   * scratch 当协程帧调度，协程序言
-                   * 虚表派发读哨兵字节。走到这里 =
-                   * 不在 try（在 try 的已 longjmp
-                   * 转 NRE），无有效续延，响亮中止。 */
-                  if (call_is_async_callee(g, expr, locals)) {
-                    LLVMValueRef gfn =
-                        LLVMGetBasicBlockParent(LLVMGetInsertBlock(g->builder));
-                    LLVMBasicBlockRef live_bb =
-                        LLVMAppendBasicBlockInContext(g->ctx, gfn, "recv.live");
-                    LLVMBasicBlockRef dead_bb =
-                        LLVMAppendBasicBlockInContext(g->ctx, gfn, "recv.dead");
-                    LLVMBuildCondBr(g->builder, isnull, dead_bb, live_bb);
-                    LLVMPositionBuilderAtEnd(g->builder, dead_bb);
-                    LLVMTypeRef abty = LLVMFunctionType(
-                        LLVMVoidTypeInContext(g->ctx), NULL, 0, 0);
-                    zan_call2(g->builder, abty, get_libc_fn(g, "abort", abty),
-                              NULL, 0, "");
-                    LLVMBuildUnreachable(g->builder);
-                    LLVMPositionBuilderAtEnd(g->builder, live_bb);
+                  extern LLVMValueRef zan_local_guard_lookup(
+                      zan_irgen_t *g, local_var_t *lv, LLVMTypeRef want_ty);
+                  extern void zan_local_guard_record(
+                      zan_irgen_t *g, local_var_t *lv, LLVMValueRef safe_val);
+                  bool is_async = call_is_async_callee(g, expr, locals);
+                  LLVMValueRef cached_safe =
+                      is_async ? NULL
+                               : zan_local_guard_lookup(
+                                     g, local, LLVMTypeOf(call_args[0]));
+                  if (cached_safe) {
+                    call_args[0] = cached_safe;
+                  } else {
+                    LLVMValueRef isnull = zan_icmp(
+                        g->builder, LLVMIntEQ, call_args[0],
+                        LLVMConstNull(LLVMTypeOf(call_args[0])), "recv.null");
+                    char nm[256];
+                    snprintf(nm, sizeof(nm),
+                             "null reference: receiver '%.*s' is null",
+                             (int)callee->member.object->ident.name.len,
+                             callee->member.object->ident.name.str);
+                    emit_runtime_check(g, isnull, callee->member.object->loc,
+                                       nm);
+                    /* A550：async 被调者 + null 接收者
+                     * 不能"报告后继续"——软基址会把
+                     * scratch 当协程帧调度，协程序言
+                     * 虚表派发读哨兵字节。走到这里 =
+                     * 不在 try（在 try 的已 longjmp
+                     * 转 NRE），无有效续延，响亮中止。 */
+                    if (is_async) {
+                      LLVMValueRef gfn = LLVMGetBasicBlockParent(
+                          LLVMGetInsertBlock(g->builder));
+                      LLVMBasicBlockRef live_bb =
+                          LLVMAppendBasicBlockInContext(g->ctx, gfn,
+                                                        "recv.live");
+                      LLVMBasicBlockRef dead_bb =
+                          LLVMAppendBasicBlockInContext(g->ctx, gfn,
+                                                        "recv.dead");
+                      LLVMBuildCondBr(g->builder, isnull, dead_bb, live_bb);
+                      LLVMPositionBuilderAtEnd(g->builder, dead_bb);
+                      LLVMTypeRef abty = LLVMFunctionType(
+                          LLVMVoidTypeInContext(g->ctx), NULL, 0, 0);
+                      zan_call2(g->builder, abty,
+                                get_libc_fn(g, "abort", abty), NULL, 0, "");
+                      LLVMBuildUnreachable(g->builder);
+                      LLVMPositionBuilderAtEnd(g->builder, live_bb);
+                    }
+                    call_args[0] = emit_soft_base_select(
+                        g, call_args[0], isnull, callee->member.object->loc);
+                    if (!is_async)
+                      zan_local_guard_record(g, local, call_args[0]);
                   }
-                  call_args[0] = emit_soft_base_select(
-                      g, call_args[0], isnull, callee->member.object->loc);
                 }
               }
             }

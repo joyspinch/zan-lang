@@ -80,6 +80,333 @@ static bool expr_is_definitely_nonnull_obj(zan_ast_node_t *e) {
     return false;
   }
 }
+
+/* 直线/线性支配域内同局部非空守卫复用缓存（仅复用首次 emit_soft_base_select
+ * 得到的非空 safe_val，绝不覆写 lv->alloca，因此后续 `if (x == null)` 仍读原值，
+ * 跨 try/catch/finally/循环/任意重新赋值或地址逃逸均自动失效）。 */
+#define ZAN_LOCAL_GUARD_CACHE_SIZE 16
+typedef struct {
+  zan_irgen_t *g;
+  LLVMValueRef fn;
+  local_var_t *lv;
+  LLVMValueRef alloca_val;
+  LLVMValueRef safe_val;
+  LLVMBasicBlockRef guard_bb;
+  LLVMBasicBlockRef continue_target;
+  LLVMBasicBlockRef break_target;
+  int eh_armed_count;
+  int catch_cleanup_count;
+  int finally_count;
+  int store_count;
+  bool entry_immutable_dom;
+} zan_local_guard_entry_t;
+
+static zan_local_guard_entry_t s_lg_cache[ZAN_LOCAL_GUARD_CACHE_SIZE];
+static unsigned s_lg_clock = 0;
+
+/* 统计 alloca 的直接 store 次数；若存在任意非 Load/非目标 Store 的逃逸使用返回 -1。 */
+static int alloca_safe_store_count(LLVMValueRef alloca_val) {
+  if (!alloca_val || !LLVMIsAAllocaInst(alloca_val))
+    return -1;
+  int stores = 0;
+  for (LLVMUseRef u = LLVMGetFirstUse(alloca_val); u; u = LLVMGetNextUse(u)) {
+    LLVMValueRef user = LLVMGetUser(u);
+    if (!user)
+      return -1;
+    LLVMOpcode op = LLVMGetInstructionOpcode(user);
+    if (op == LLVMLoad)
+      continue;
+    if (op == LLVMStore && LLVMGetOperand(user, 1) == alloca_val &&
+        LLVMGetOperand(user, 0) != alloca_val) {
+      stores++;
+      continue;
+    }
+    return -1;
+  }
+  return stores;
+}
+
+static int bb_get_preds(LLVMBasicBlockRef bb, LLVMBasicBlockRef out[3]) {
+  int n = 0;
+  for (LLVMUseRef u = LLVMGetFirstUse(LLVMBasicBlockAsValue(bb)); u;
+       u = LLVMGetNextUse(u)) {
+    LLVMValueRef user = LLVMGetUser(u);
+    if (!user || !LLVMIsATerminatorInst(user))
+      return 99;
+    LLVMBasicBlockRef p = LLVMGetInstructionParent(user);
+    int dup = 0;
+    for (int i = 0; i < n; i++) {
+      if (out[i] == p) {
+        dup = 1;
+        break;
+      }
+    }
+    if (dup)
+      continue;
+    if (n >= 3)
+      return 99;
+    out[n++] = p;
+  }
+  return n;
+}
+
+static bool bb_is_exit_only(LLVMBasicBlockRef bb) {
+  for (int steps = 0; steps < 32 && bb; steps++) {
+    LLVMValueRef t = LLVMGetBasicBlockTerminator(bb);
+    if (!t)
+      return false;
+    LLVMOpcode op = LLVMGetInstructionOpcode(t);
+    if (op == LLVMRet || op == LLVMUnreachable || op == LLVMResume)
+      return true;
+    if (op == LLVMBr && LLVMGetNumSuccessors(t) == 1) {
+      bb = LLVMGetSuccessor(t, 0);
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
+static bool bb_is_unwind_exit_only(LLVMBasicBlockRef bb) {
+  if (!bb)
+    return false;
+  LLVMValueRef t = LLVMGetBasicBlockTerminator(bb);
+  if (!t) {
+    /* 函数级 ARC cleanup landingpad（fn.lpad.active）在函数尾才补 resume，
+     * 函数体发射期间尚无终结指令；try.lpad 总在离开 try 前已闭合为 br try.catch。 */
+    LLVMValueRef first = LLVMGetFirstInstruction(bb);
+    return !first || LLVMGetInstructionOpcode(first) == LLVMLandingPad;
+  }
+  return bb_is_exit_only(bb);
+}
+
+static bool bb_unconditionally_goes_to(LLVMBasicBlockRef src,
+                                       LLVMBasicBlockRef dst) {
+  if (!src || !dst)
+    return false;
+  LLVMValueRef t = LLVMGetBasicBlockTerminator(src);
+  if (!t)
+    return false;
+  LLVMOpcode op = LLVMGetInstructionOpcode(t);
+  if (op == LLVMBr) {
+    unsigned ns = LLVMGetNumSuccessors(t);
+    if (ns == 1)
+      return LLVMGetSuccessor(t, 0) == dst;
+    if (ns == 2) {
+      LLVMBasicBlockRef s0 = LLVMGetSuccessor(t, 0);
+      LLVMBasicBlockRef s1 = LLVMGetSuccessor(t, 1);
+      if (s0 == dst && bb_is_exit_only(s1))
+        return true;
+      if (s1 == dst && bb_is_exit_only(s0))
+        return true;
+    }
+    return false;
+  }
+  if (op == LLVMInvoke) {
+    return LLVMGetSuccessor(t, 0) == dst &&
+           bb_is_unwind_exit_only(LLVMGetSuccessor(t, 1));
+  }
+  return false;
+}
+
+/* 保守判定 target 是否位于“从 entry 出发至今所有非早退路径必经主干”上：
+ * 若成立，则 target 支配此后在本函数内发射的所有正常基本块（跨后续 if/else/
+ * switch/循环均成立）。任何尚未闭合的 if.else/if.end 旁路都会立即返回 false。 */
+static bool bb_postdominates_entry_so_far(LLVMBasicBlockRef target,
+                                          LLVMBasicBlockRef entry) {
+  LLVMBasicBlockRef bb = target;
+  for (int steps = 0; steps < 128 && bb; steps++) {
+    if (bb == entry)
+      return true;
+    LLVMValueRef first = LLVMGetFirstInstruction(bb);
+    if (first && LLVMGetInstructionOpcode(first) == LLVMLandingPad)
+      return false;
+    LLVMBasicBlockRef preds[3];
+    int np = bb_get_preds(bb, preds);
+    if (np == 1) {
+      if (bb_unconditionally_goes_to(preds[0], bb)) {
+        bb = preds[0];
+        continue;
+      }
+      return false;
+    }
+    if (np == 2) {
+      LLVMBasicBlockRef p0[3], p1[3];
+      int n0 = bb_get_preds(preds[0], p0);
+      int n1 = bb_get_preds(preds[1], p1);
+      if (n1 == 1 && p1[0] == preds[0] &&
+          bb_unconditionally_goes_to(preds[1], bb)) {
+        LLVMValueRef pt = LLVMGetBasicBlockTerminator(preds[0]);
+        if (pt && LLVMGetInstructionOpcode(pt) == LLVMBr &&
+            LLVMGetNumSuccessors(pt) == 2) {
+          bb = preds[0];
+          continue;
+        }
+      }
+      if (n0 == 1 && p0[0] == preds[1] &&
+          bb_unconditionally_goes_to(preds[0], bb)) {
+        LLVMValueRef pt = LLVMGetBasicBlockTerminator(preds[1]);
+        if (pt && LLVMGetInstructionOpcode(pt) == LLVMBr &&
+            LLVMGetNumSuccessors(pt) == 2) {
+          bb = preds[1];
+          continue;
+        }
+      }
+      if (n0 == 1 && n1 == 1 && p0[0] == p1[0] &&
+          bb_unconditionally_goes_to(preds[0], bb) &&
+          bb_unconditionally_goes_to(preds[1], bb)) {
+        LLVMValueRef pt = LLVMGetBasicBlockTerminator(p0[0]);
+        if (pt && LLVMGetInstructionOpcode(pt) == LLVMBr &&
+            LLVMGetNumSuccessors(pt) == 2) {
+          bb = p0[0];
+          continue;
+        }
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
+/* 保守判定 target 是否线性支配 cur：仅沿单前驱边或简单两前驱菱形回溯，
+ * 遇到 landingpad 或复杂汇合点即停止。 */
+static bool bb_linearly_dominated_by(LLVMBasicBlockRef cur,
+                                     LLVMBasicBlockRef target) {
+  LLVMBasicBlockRef bb = cur;
+  for (int steps = 0; steps < 128 && bb; steps++) {
+    if (bb == target)
+      return true;
+    LLVMValueRef first = LLVMGetFirstInstruction(bb);
+    if (first && LLVMGetInstructionOpcode(first) == LLVMLandingPad)
+      return false;
+    LLVMBasicBlockRef preds[3];
+    int np = bb_get_preds(bb, preds);
+    if (np == 1) {
+      bb = preds[0];
+      continue;
+    }
+    if (np == 2) {
+      LLVMBasicBlockRef p0[3], p1[3];
+      int n0 = bb_get_preds(preds[0], p0);
+      int n1 = bb_get_preds(preds[1], p1);
+      if (n1 == 1 && p1[0] == preds[0]) {
+        bb = preds[0];
+        continue;
+      }
+      if (n0 == 1 && p0[0] == preds[1]) {
+        bb = preds[1];
+        continue;
+      }
+      if (n0 == 1 && n1 == 1 && p0[0] == p1[0]) {
+        bb = p0[0];
+        continue;
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
+static bool fn_has_goto_label(zan_irgen_t *g) {
+  for (int i = 0; i < g->goto_label_count; i++) {
+    if (g->goto_labels[i].fn == g->current_fn)
+      return true;
+  }
+  return false;
+}
+
+static bool local_guard_cache_eligible(zan_irgen_t *g, local_var_t *lv) {
+  if (!g || !g->runtime_checks || !g->current_fn || g->current_async_frame ||
+      fn_has_goto_label(g) || !lv)
+    return false;
+  if (lv->byref_slot || lv->box_cell || lv->async_decl)
+    return false;
+  return lv->alloca && LLVMIsAAllocaInst(lv->alloca);
+}
+
+LLVMValueRef zan_local_guard_lookup(zan_irgen_t *g, local_var_t *lv,
+                                    LLVMTypeRef want_ty) {
+  if (!local_guard_cache_eligible(g, lv))
+    return NULL;
+  LLVMBasicBlockRef cur_bb = LLVMGetInsertBlock(g->builder);
+  if (!cur_bb)
+    return NULL;
+  for (int i = 0; i < ZAN_LOCAL_GUARD_CACHE_SIZE; i++) {
+    zan_local_guard_entry_t *e = &s_lg_cache[i];
+    if (e->g != g || e->fn != g->current_fn || e->lv != lv ||
+        e->alloca_val != lv->alloca)
+      continue;
+    if (e->eh_armed_count != g->eh_armed_count ||
+        e->catch_cleanup_count != g->catch_cleanup_count ||
+        e->finally_count != g->finally_count)
+      continue;
+    if (!e->safe_val || (want_ty && LLVMTypeOf(e->safe_val) != want_ty))
+      continue;
+    int sc = alloca_safe_store_count(lv->alloca);
+    if (sc < 0 || sc != e->store_count)
+      continue;
+    if (e->entry_immutable_dom) {
+      LLVMValueRef first = LLVMGetFirstInstruction(cur_bb);
+      if (!(first && LLVMGetInstructionOpcode(first) == LLVMLandingPad) &&
+          (cur_bb == e->guard_bb ||
+           cur_bb != LLVMGetEntryBasicBlock(g->current_fn)))
+        return e->safe_val;
+    }
+    if (e->continue_target != g->continue_target ||
+        e->break_target != g->break_target)
+      continue;
+    if (bb_linearly_dominated_by(cur_bb, e->guard_bb))
+      return e->safe_val;
+  }
+  return NULL;
+}
+
+void zan_local_guard_record(zan_irgen_t *g, local_var_t *lv,
+                            LLVMValueRef safe_val) {
+  if (!safe_val || !local_guard_cache_eligible(g, lv))
+    return;
+  LLVMBasicBlockRef cur_bb = LLVMGetInsertBlock(g->builder);
+  if (!cur_bb)
+    return;
+  int sc = alloca_safe_store_count(lv->alloca);
+  if (sc < 0)
+    return;
+  bool zan_local_never_reassigned(zan_irgen_t *, zan_istr_t);
+  bool entry_imm =
+      g->eh_armed_count == 0 && g->catch_cleanup_count == 0 &&
+      g->finally_count == 0 && g->continue_target == NULL &&
+      g->break_target == NULL &&
+      bb_postdominates_entry_so_far(cur_bb,
+                                    LLVMGetEntryBasicBlock(g->current_fn)) &&
+      zan_local_never_reassigned(g, lv->name);
+  int slot = -1;
+  for (int i = 0; i < ZAN_LOCAL_GUARD_CACHE_SIZE; i++) {
+    if (s_lg_cache[i].g == g && s_lg_cache[i].fn == g->current_fn &&
+        s_lg_cache[i].lv == lv) {
+      if (s_lg_cache[i].entry_immutable_dom && !entry_imm)
+        return; /* 保留更强的全函数主干支配记录，不被内层分支覆盖 */
+      slot = i;
+      break;
+    }
+  }
+  if (slot < 0)
+    slot = (int)(s_lg_clock++ % ZAN_LOCAL_GUARD_CACHE_SIZE);
+  s_lg_cache[slot] = (zan_local_guard_entry_t){
+      .g = g,
+      .fn = g->current_fn,
+      .lv = lv,
+      .alloca_val = lv->alloca,
+      .safe_val = safe_val,
+      .guard_bb = cur_bb,
+      .continue_target = g->continue_target,
+      .break_target = g->break_target,
+      .eh_armed_count = g->eh_armed_count,
+      .catch_cleanup_count = g->catch_cleanup_count,
+      .finally_count = g->finally_count,
+      .store_count = sc,
+      .entry_immutable_dom = entry_imm,
+  };
+}
 void emit_weak_read_guard(zan_irgen_t *g, zan_ast_node_t *read_expr,
                           LLVMValueRef value, zan_loc_t loc,
                           local_scope_t *locals) {
@@ -120,6 +447,26 @@ static LLVMValueRef guard_member_object_value(zan_irgen_t *g,
                                               local_scope_t *locals,
                                               bool async_gate,
                                               LLVMValueRef value) {
+  local_var_t *cache_lv = NULL;
+  if (member && !member->member.null_cond && !async_gate && value &&
+      LLVMGetTypeKind(LLVMTypeOf(value)) == LLVMPointerTypeKind &&
+      member->member.object && member->member.object->kind == AST_IDENTIFIER &&
+      !weak_field_read_sym(g, member->member.object, locals)) {
+    zan_type_t *rt0 = infer_expr_type(g, member->member.object, locals);
+    bool reflike0 =
+        rt0 && (rt0->kind == TYPE_OBJECT || rt0->kind == TYPE_CLASS ||
+                rt0->kind == TYPE_INTERFACE || rt0->kind == TYPE_TYPE_PARAM ||
+                rt0->kind == TYPE_ERROR);
+    if (reflike0) {
+      cache_lv = local_find(locals, member->member.object->ident.name);
+      if (cache_lv) {
+        LLVMValueRef hit =
+            zan_local_guard_lookup(g, cache_lv, LLVMTypeOf(value));
+        if (hit)
+          return hit;
+      }
+    }
+  }
   if (member && !member->member.null_cond)
     emit_weak_read_guard(g, member->member.object, value,
                          member->member.object->loc, locals);
@@ -158,6 +505,8 @@ static LLVMValueRef guard_member_object_value(zan_irgen_t *g,
       }
       value =
           emit_soft_base_select(g, value, isnull, member->member.object->loc);
+      if (cache_lv)
+        zan_local_guard_record(g, cache_lv, value);
     }
   }
   return value;
