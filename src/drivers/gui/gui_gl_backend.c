@@ -1879,7 +1879,16 @@ EXPORT i32 zan_gui_gpu_begin(i32 surface_id, zan_gpu_frame *frame) {
     return 1;
 }
 
-EXPORT void zan_gui_gpu_end(i32 surface_id) {
+/* After external GL drawing the driver cannot know what the pixels hold, so it
+ * marks the target non-opaque. Every translucent 2D draw onto a non-opaque
+ * target then takes the shader-over path with a flush per quad (~70 us each), which made
+ * a 3D game's HUD cost 30+ ms per frame. A caller that knows it left the
+ * whole surface opaque (a 3D frame with a sky or full clear) ends with
+ * zan_gui_gpu_end_opaque so 2D drawing on top batches normally. */
+static void zgl_gpu_end_impl(i32 surface_id, int opaque);
+EXPORT void zan_gui_gpu_end(i32 surface_id) { zgl_gpu_end_impl(surface_id, 0); }
+EXPORT void zan_gui_gpu_end_opaque(i32 surface_id) { zgl_gpu_end_impl(surface_id, 1); }
+static void zgl_gpu_end_impl(i32 surface_id, int opaque) {
     if (surface_id < 0 || surface_id >= g_surface_count) return;
     zan_surface_t *s = g_surfaces[surface_id];
     if (!s || s->be != &zan_gl_backend || g_gl_state <= 0) return;
@@ -1893,7 +1902,7 @@ EXPORT void zan_gui_gpu_end(i32 surface_id) {
     gl.BindVertexArray(0);
     gl.BindFramebuffer(ZGL_FRAMEBUFFER, t->fbo);
     zgl_invalidate_state();
-    t->opaque_dst = 0;
+    t->opaque_dst = opaque ? 1 : 0;
     t->gpu_ahead = 1;
     s->painted = 1;
 }

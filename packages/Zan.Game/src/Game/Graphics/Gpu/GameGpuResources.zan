@@ -351,6 +351,7 @@ internal static class GameGpuResources {
             depths[i].AttachedFbo = 0u;
         }
         GameGpuState.TexCacheGen = GameGpuState.TexCacheGen + 1u;
+        ownTex = null; prepared3D = null;   // 上下文重建：旧纹理名全部作废
         GameGpuState.TexCacheNext = 0;
         GameGpuState.WhiteTex = 0u;
         InstanceVbo = 0u;
@@ -885,25 +886,26 @@ internal static class GameGpuResources {
         return GameGpuState.WhiteTex;
     }
 
+    // 3D 材质纹理由这里自己持有（不走 2D 图片缓存）：2D 缓存按 LRU + 槽位上限（256）淘汰，
+    // 一帧要用的材质贴图一多（写实场景常见 200+ 张），循环访问正好是 LRU 的最坏情况——
+    // 每帧把刚用过的贴图挤掉、再重新上传和生成 mip，帧时间暴涨几十毫秒。
+    // 键 = 图片键；位图序号变了（图片被替换）才重建。上下文丢失时由 ResetResources 清空。
+    private static Dictionary<string, OwnTex3D> ownTex;
+
     public static uint ResolveTex(string texture, bool fallbackWhite) {
         EnsureResInit();
         if (texture == null || texture.Length == 0) {
             if (!fallbackWhite) { return 0u; }
             return WhiteTexLive();
         }
-        for (int i = 0; i < GameGpuState.TexCacheCap; i = i + 1) {
-            TexCacheEntry e = GameGpuState.TexCache[i];
-            if (e.Gen == GameGpuState.TexCacheGen && e.Tex != 0u && e.Key == texture && e.BitmapPtr != 0) {
-                BitmapView bv;
-                if (GlBridge.ReadBitmap(e.BitmapPtr, out bv) && bv.Serial == e.Serial) {
-                    // 驱动侧位图纹理按 LRU + 显存预算淘汰：缓存的 GL 名可能已被删、又被别的纹理复用。
-                    // 每次都经驱动取活的名字（同时刷新 LRU），被淘汰过就重新上传并重做 3D 预处理。
-                    uint live = GlBridge.GpuTexture(e.BitmapPtr);
-                    if (live == 0u) { return e.Tex; }
-                    if (live != e.Tex) { e.Tex = live; Prepare3DTexture(live, bv); }
-                    return live;
-                }
-            }
+        if (ownTex == null) { ownTex = new Dictionary<string, OwnTex3D>(); }
+        if (ownTex.ContainsKey(texture)) {
+            OwnTex3D e = ownTex[texture];
+            BitmapView ev = new BitmapView();
+            bool alive = e.Tex != 0u && GlBridge.ReadBitmap(e.BitmapPtr, out ev);
+            if (alive && ev.Serial == e.Serial) { return e.Tex; }
+            if (e.Tex != 0u && GameGpuState.Gl != null) { GlBridge.DeleteOne(GameGpuState.Gl.DeleteTextures, e.Tex); }
+            ownTex.Remove(texture);
         }
         nint bmpPtr = GlBridge.ImageGet(texture);
         BitmapView view;
@@ -911,22 +913,48 @@ internal static class GameGpuResources {
             if (!fallbackWhite) { return 0u; }
             return WhiteTexLive();
         }
-        uint tex = GlBridge.GpuTexture(bmpPtr);
-        if (tex != 0u) { Prepare3DTexture(tex, view); }
-        if (tex == 0u && fallbackWhite) {
+        uint tex = Upload3DTexture(view);
+        if (tex == 0u) {
+            if (!fallbackWhite) { return 0u; }
             return WhiteTexLive();
         }
-        if (tex != 0u && texture.Length < 256) {
-            TexCacheEntry dst = GameGpuState.TexCache[GameGpuState.TexCacheNext];
-            GameGpuState.TexCacheNext = (GameGpuState.TexCacheNext + 1) % GameGpuState.TexCacheCap;
-            dst.Key = texture;
-            dst.BitmapPtr = bmpPtr;
-            dst.Serial = view.Serial;
-            dst.Tex = tex;
-            dst.Gen = GameGpuState.TexCacheGen;
-        }
+        OwnTex3D ne = new OwnTex3D(); ne.Tex = tex; ne.BitmapPtr = bmpPtr; ne.Serial = view.Serial;
+        ownTex[texture] = ne;
         return tex;
     }
+
+    // 建一张自有的 3D 纹理：第 0 级按驱动同样的格式上传（桌面 BGRA；ES 读成 RGBA 再交换红蓝），再按画质补 mip
+    static uint Upload3DTexture(BitmapView view) {
+        GlApi gl = GameGpuState.Gl;
+        if (gl == null || view.Pixels == 0 || view.Width <= 0 || view.Height <= 0) { return 0u; }
+        uint tex = GlBridge.GenOne(gl.GenTextures);
+        if (tex == 0u) { return 0u; }
+        bool gles = GlBridge.IsGlesVersion(gl);
+        uint fmt = gles ? GlBridge.RGBA : BGRA;
+        int w = view.Width; int h = view.Height;
+        nint tight = NativeMemory.Alloc(w * h * 4);
+        Span<uint> d = new Span<uint>(tight, w * h);
+        Span<uint> sp = new Span<uint>(view.Pixels, view.Stride * h);
+        for (int y = 0; y < h; y = y + 1) { int ro = y * view.Stride; int wo = y * w; for (int x = 0; x < w; x = x + 1) { d[wo + x] = sp[ro + x]; } }
+        gl.ActiveTexture(GlBridge.TEXTURE0);
+        gl.BindTexture(GlBridge.TEXTURE_2D, tex);
+        GameGpuState.CurTex[0] = tex;
+        if (gles) {
+            gl.TexParameteri(GlBridge.TEXTURE_2D, SWIZZLE_R, (int)SW_BLUE);
+            gl.TexParameteri(GlBridge.TEXTURE_2D, SWIZZLE_B, (int)SW_RED);
+        }
+        gl.TexImage2D(GlBridge.TEXTURE_2D, 0, (int)GlBridge.RGBA8, w, h, 0, fmt, GlBridge.UNSIGNED_BYTE, tight);
+        NativeMemory.Free(tight);
+        gl.TexParameteri(GlBridge.TEXTURE_2D, GlBridge.TEXTURE_MIN_FILTER, (int)GlBridge.LINEAR);
+        gl.TexParameteri(GlBridge.TEXTURE_2D, GlBridge.TEXTURE_MAG_FILTER, (int)GlBridge.LINEAR);
+        gl.TexParameteri(GlBridge.TEXTURE_2D, GlBridge.TEXTURE_WRAP_S, Texture3DQuality > 0 ? (int)REPEAT : (int)CLAMP_EDGE);
+        gl.TexParameteri(GlBridge.TEXTURE_2D, GlBridge.TEXTURE_WRAP_T, Texture3DQuality > 0 ? (int)REPEAT : (int)CLAMP_EDGE);
+        Prepare3DTexture(tex, view);
+        return tex;
+    }
+
+    // 2D 缓存里的白纹理不会自己失效（每次经驱动取活的名字）
+    public static void ResetOwnTextures() { ownTex = null; prepared3D = null; }
 
     // ---- 3D 材质纹理：REPEAT 平铺 + CPU 生成 mip 链 + 三线性 + 各向异性 ----
     // GUI 驱动按 2D 贴图规则建纹理（CLAMP、无 mip）。3D 世界材质需要平铺与远处不闪烁：
@@ -991,6 +1019,9 @@ internal static class GameGpuResources {
         if (MaxAnisotropy > 1) { gl.TexParameteri(GlBridge.TEXTURE_2D, TEXTURE_MAX_ANISOTROPY, MaxAnisotropy); }
     }
     private const uint REPEAT = 0x2901u;
+    private const uint CLAMP_EDGE = 0x812Fu;
+    private const uint SWIZZLE_R = 0x8E42u; private const uint SWIZZLE_B = 0x8E44u;
+    private const uint SW_RED = 0x1903u; private const uint SW_BLUE = 0x1905u;
     private const uint BGRA = 0x80E1u;
     private const uint LINEAR_MIPMAP_LINEAR = 0x2703u;
     private const uint TEXTURE_MAX_LEVEL = 0x813Du;
@@ -1242,4 +1273,10 @@ internal static class GameGpuResources {
         }
         return true;
     }
+}
+
+internal sealed class OwnTex3D {
+    public uint Tex;
+    public nint BitmapPtr;
+    public ulong Serial;
 }
