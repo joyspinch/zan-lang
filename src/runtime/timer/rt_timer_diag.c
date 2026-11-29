@@ -190,6 +190,7 @@ static size_t soft_map_len(size_t page) {
 #define ZAN_SOFT_POOL_MAX 256
 static unsigned char *g_soft_pool[ZAN_SOFT_POOL_MAX];
 static int g_soft_pool_n;
+static int g_soft_mapped_total;
 
 static int soft_wipe(unsigned char *scratch) {
   size_t page = soft_page();
@@ -213,20 +214,34 @@ static void soft_release(unsigned char *scratch) {
   if (!scratch)
     return;
   if (!soft_wipe(scratch))
-    return; /* keep it mapped; never hand it out again */
+    return; /* keep it mapped; never hand it out again (stays counted in cap) */
   timer_lock();
   if (g_soft_pool_n < ZAN_SOFT_POOL_MAX)
     g_soft_pool[g_soft_pool_n++] = scratch;
   timer_unlock();
 }
 
-static unsigned char *soft_pool_take(void) {
+static unsigned char *soft_pool_take_or_reserve(int *reserved_new) {
   unsigned char *s = NULL;
+  *reserved_new = 0;
   timer_lock();
-  if (g_soft_pool_n > 0)
+  if (g_soft_pool_n > 0) {
     s = g_soft_pool[--g_soft_pool_n];
+  } else if (g_soft_mapped_total < ZAN_SOFT_POOL_MAX) {
+    /* 严格限制总映射 VMA 上限 <= ZAN_SOFT_POOL_MAX，保证线程退出归还时
+     * 绝不溢出池容量而永久泄漏 1 MiB+ VMA；超出并发上限的线程降级至共享缓冲。 */
+    g_soft_mapped_total++;
+    *reserved_new = 1;
+  }
   timer_unlock();
   return s;
+}
+
+static void soft_unreserve_failed_map(void) {
+  timer_lock();
+  if (g_soft_mapped_total > 0)
+    g_soft_mapped_total--;
+  timer_unlock();
 }
 
 static unsigned char *soft_map(void) {
@@ -309,9 +324,13 @@ unsigned char *zan_rt_soft_scratch(void) {
     __atomic_store_n(&shared_only, so, __ATOMIC_RELAXED);
   }
   if (!so && soft_key_ready()) {
-    mine = soft_pool_take();
-    if (!mine)
+    int reserved_new = 0;
+    mine = soft_pool_take_or_reserve(&reserved_new);
+    if (!mine && reserved_new) {
       mine = soft_map();
+      if (!mine)
+        soft_unreserve_failed_map();
+    }
     if (mine) {
 #if defined(_WIN32)
       if (!FlsSetValue(g_soft_fls, mine)) {
@@ -362,10 +381,36 @@ static int zan_soft_seen3(const char *file, unsigned line, unsigned col) {
   return 0;
 }
 
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+
+static int zan_get_self_exe(char *buf, size_t cap) {
+  if (!buf || cap < 2)
+    return 0;
+#if defined(_WIN32)
+  DWORD n = GetModuleFileNameA(NULL, buf, (DWORD)cap);
+  return (n > 0 && n < (DWORD)cap);
+#elif defined(__APPLE__)
+  uint32_t sz = (uint32_t)cap;
+  if (_NSGetExecutablePath(buf, &sz) == 0) {
+    buf[cap - 1] = '\0';
+    return 1;
+  }
+  return 0;
+#else
+  ssize_t n = readlink("/proc/self/exe", buf, cap - 1);
+  if (n > 0 && (size_t)n < cap) {
+    buf[n] = '\0';
+    return 1;
+  }
+  return 0;
+#endif
+}
+
 #if defined(_WIN32)
 static void zan_soft_log_path(char *path, size_t cap) {
-  DWORD n = GetModuleFileNameA(NULL, path, (DWORD)cap);
-  if (n == 0 || n >= cap) {
+  if (!zan_get_self_exe(path, cap)) {
     snprintf(path, cap, "zan_soft.log");
     return;
   }
@@ -387,19 +432,14 @@ static void zan_soft_init_logdir(void) {
     return;
   }
   memcpy(g_soft_logdir, "logs", 5);
-  ssize_t n =
-      readlink("/proc/self/exe", g_soft_logdir, sizeof(g_soft_logdir) - 6);
-  if (n <= 0)
+  char exe[4096];
+  if (!zan_get_self_exe(exe, sizeof(exe) - 6))
     return;
-  g_soft_logdir[n] = '\0';
-  char *slash = strrchr(g_soft_logdir, '/');
-  if (!slash) {
-    memcpy(g_soft_logdir, "logs", 5);
+  char *slash = strrchr(exe, '/');
+  if (!slash)
     return;
-  }
   slash[1] = '\0';
-  strncat(g_soft_logdir, "logs",
-          sizeof(g_soft_logdir) - strlen(g_soft_logdir) - 1);
+  snprintf(g_soft_logdir, sizeof(g_soft_logdir), "%slogs", exe);
 }
 
 /* <logdir>/<YYYYMM>/<DD> */
@@ -451,21 +491,10 @@ static void zan_soft_append(const char *text) {
   fseek(f, 0, SEEK_END);
   long size = ftell(f);
   if (size == 0) {
-#if defined(_WIN32)
-    char exe[MAX_PATH];
-    DWORD en = GetModuleFileNameA(NULL, exe, sizeof exe);
-    if (en == 0 || en >= sizeof exe)
-      snprintf(exe, sizeof exe, "<unknown>");
-    fprintf(f, "==== ZAN RUNTIME (soft) ====\nexe=%s\n", exe);
-#else
     char exe[4096];
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    if (n > 0)
-      exe[n] = '\0';
-    else
+    if (!zan_get_self_exe(exe, sizeof exe))
       snprintf(exe, sizeof exe, "<unknown>");
     fprintf(f, "==== ZAN RUNTIME (soft) ====\nexe=%s\n", exe);
-#endif
   }
 #if defined(_WIN32)
   SYSTEMTIME st;

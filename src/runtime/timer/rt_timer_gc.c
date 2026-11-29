@@ -169,7 +169,11 @@ static void zan_live_ensure_init(void) {
     if (__atomic_load_n(&g_live_stripes_inited, __ATOMIC_ACQUIRE)) return;
     static volatile long init_lock = 0;
     while (__sync_lock_test_and_set(&init_lock, 1)) {
-        /* spin */
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        __asm__ volatile("yield");
+#endif
     }
     if (!g_live_stripes_inited) {
         for (int i = 0; i < ZAN_LIVE_STRIPES; i++) {

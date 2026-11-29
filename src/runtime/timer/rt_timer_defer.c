@@ -6,34 +6,31 @@
  * wasm/bare 不编入，仍走 IR 弱兜底。节点用普通 malloc/free：--wrap 下导向
  * 小对象分配器，分配器不回调释放路径，不会重入。 */
 
-/* ---------- B-ID78 深树级联析构防护：延迟释放队列 ----------
+/* ---------- B-ID78 深树级联析构防护：线程局部延迟释放栈 ----------
  * 对象树深链（数千层链表/树）经 release 函数递归下钻会耗尽线程栈。
- * 编译器在 zan_rt_release_dyn 里对类释放深度计数，超过阈值把
+ * 编译器在 zan_rt_release_dyn 里对类释放深度按线程计数，超过阈值把
  * (释放函数, 对象) 交到本队列，最外层出口或进程退出时迭代排空。
- * 对象此刻 rc 已为 0（死对象无人再持），仅延后析构体执行；drain
- * 中再触深的分支会重新入队，循环天然迭代化。队列全局共享 + 锁
- * 保护，释放函数在锁外执行（防 dtor 内再 push 自锁死）。多线程
- * 对 IR 侧深度计数的竞写最坏导致 drain 晚触发——atexit 安全网
- * 兜底排空，不丢释放。 */
+ * 队列完全线程局部（与 IR 侧 @zan.arc.defer.head 一致）：
+ *   - 零全局锁竞争、零跨线程偷排空；
+ *   - 内联 64 槽位快路径零 malloc/free，深树溢出按 64 槽整块分配（分配次数降 64 倍）；
+ *   - 排空循环天然迭代化，dtor 内再触发深链 push 安全重入。 */
 
-typedef struct zan_defer_node {
-    struct zan_defer_node *next;
+#define ZAN_DEFER_CHUNK_CAP 64
+
+typedef struct zan_defer_item {
     void (*fn)(void *);
     void *obj;
-} zan_defer_node;
+} zan_defer_item;
 
-#if defined(_WIN32)
-static SRWLOCK g_defer_lock = SRWLOCK_INIT;
-#define ZAN_DEFER_LOCK_W()   AcquireSRWLockExclusive(&g_defer_lock)
-#define ZAN_DEFER_UNLOCK()   ReleaseSRWLockExclusive(&g_defer_lock)
-#else
-static pthread_mutex_t g_defer_lock = PTHREAD_MUTEX_INITIALIZER;
-#define ZAN_DEFER_LOCK_W()   pthread_mutex_lock(&g_defer_lock)
-#define ZAN_DEFER_UNLOCK()   pthread_mutex_unlock(&g_defer_lock)
-#endif
+typedef struct zan_defer_chunk {
+    struct zan_defer_chunk *prev;
+    size_t count;
+    zan_defer_item items[ZAN_DEFER_CHUNK_CAP];
+} zan_defer_chunk;
 
-static zan_defer_node *g_defer_head;
-static int g_defer_count;
+static _Thread_local zan_defer_chunk t_defer_inline;
+static _Thread_local zan_defer_chunk *t_defer_top;
+static _Thread_local size_t t_defer_total;
 static int g_defer_exit_hooked;
 
 void zan_rt_defer_drain(void);
@@ -43,54 +40,60 @@ static void zan_rt_defer_at_exit(void) {
 }
 
 void zan_rt_defer_push(void *fn, void *obj) {
-    zan_defer_node *n = (zan_defer_node *)malloc(sizeof(*n));
-    if (!n) {
-        /* 队列节点分配失败：退回同步释放（与旧行为一致，深树极端
-         * 场景叠加 OOM 时宁可冒栈深风险也不丢释放） */
-        ((void (*)(void *))fn)(obj);
-        return;
+    if (!t_defer_top) {
+        t_defer_inline.prev = NULL;
+        t_defer_inline.count = 0;
+        t_defer_top = &t_defer_inline;
     }
-    n->next = NULL;
-    n->fn = (void (*)(void *))fn;
-    n->obj = obj;
-    ZAN_DEFER_LOCK_W();
-    if (!g_defer_exit_hooked) {
-        g_defer_exit_hooked = 1;
-        atexit(zan_rt_defer_at_exit);
+    if (t_defer_top->count == ZAN_DEFER_CHUNK_CAP) {
+        zan_defer_chunk *chunk = (zan_defer_chunk *)malloc(sizeof(*chunk));
+        if (!chunk) {
+            /* 块分配失败：退回同步释放，宁可冒栈深风险也不丢释放 */
+            ((void (*)(void *))fn)(obj);
+            return;
+        }
+        chunk->prev = t_defer_top;
+        chunk->count = 0;
+        t_defer_top = chunk;
     }
-    n->next = g_defer_head;
-    g_defer_head = n;
-    __atomic_add_fetch(&g_defer_count, 1, __ATOMIC_RELEASE);
-    ZAN_DEFER_UNLOCK();
+    if (!__atomic_load_n(&g_defer_exit_hooked, __ATOMIC_RELAXED)) {
+        if (__atomic_exchange_n(&g_defer_exit_hooked, 1, __ATOMIC_ACQ_REL) == 0) {
+            atexit(zan_rt_defer_at_exit);
+        }
+    }
+    zan_defer_item *slot = &t_defer_top->items[t_defer_top->count++];
+    slot->fn = (void (*)(void *))fn;
+    slot->obj = obj;
+    t_defer_total++;
 }
 
-/* 编译器在 release 最外层出口逐次调用；绝大多数时候队列为空。曾每次都拿
- * 全局 g_defer_lock 只为读计数——Web 压测下多 worker 在这把锁上排队
- * （psynch_mutexwait 归因 ~3900/16000 采样）。计数由写方在锁内原子增减，
- * 这里无锁 acquire 读。读到旧值只会让排空晚一个出口发生（上文已述：最坏
- * drain 晚触发，atexit 兜底），不丢释放。 */
 int zan_rt_defer_pending(void) {
-    return __atomic_load_n(&g_defer_count, __ATOMIC_ACQUIRE) > 0;
+    return t_defer_total > 0;
 }
 
 void zan_rt_defer_drain(void) {
-    for (;;) {
-        void (*fn)(void *);
-        void *obj;
-        ZAN_DEFER_LOCK_W();
-        zan_defer_node *n = g_defer_head;
-        if (!n) {
-            ZAN_DEFER_UNLOCK();
+    while (t_defer_total > 0) {
+        zan_defer_chunk *top = t_defer_top;
+        while (top && top->count == 0) {
+            zan_defer_chunk *prev = top->prev;
+            if (top != &t_defer_inline) {
+                free(top);
+            }
+            top = prev;
+        }
+        t_defer_top = top;
+        if (!top) {
+            t_defer_total = 0;
             return;
         }
-        g_defer_head = n->next;
-        __atomic_sub_fetch(&g_defer_count, 1, __ATOMIC_RELEASE);
-        ZAN_DEFER_UNLOCK();
-        fn = n->fn;
-        obj = n->obj;
-        free(n);
-        /* 锁外执行：dtor 内再 push（深树再触阈值）不自锁死 */
-        fn(obj);
+        zan_defer_item item = top->items[--top->count];
+        t_defer_total--;
+        if (top->count == 0 && top != &t_defer_inline) {
+            t_defer_top = top->prev;
+            free(top);
+        }
+        /* dtor 内再 push 只写当前线程的 t_defer_top，天然无锁安全重入 */
+        item.fn(item.obj);
     }
 }
 
