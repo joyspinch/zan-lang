@@ -595,6 +595,7 @@ static zan_ast_node_t *parse_primary(zan_parser_t *p) {
           break;
       }
       parser_expect(p, TK_RPAREN);
+      n->new_expr.paren_arg_count = n->new_expr.args.count;
     }
     if (parser_check(p, TK_LBRACE) && type->kind == AST_TYPE_REF &&
         type->type_ref.is_array && !n->new_expr.is_array) {
@@ -603,6 +604,7 @@ static zan_ast_node_t *parse_primary(zan_parser_t *p) {
       n->new_expr.array_init = true;
     }
     if (parser_match(p, TK_LBRACE)) {
+      n->new_expr.has_brace_init = true;
       while (!parser_check(p, TK_RBRACE) && !parser_check(p, TK_EOF)) {
         if (parser_match(p, TK_LBRACE)) {
           while (!parser_check(p, TK_RBRACE) && !parser_check(p, TK_EOF)) {

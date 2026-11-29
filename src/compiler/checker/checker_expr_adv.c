@@ -87,14 +87,13 @@ case AST_NEW_EXPR: {
     }
     check_ctor_available(c, type, expr);
   }
-  /* new List<T>(src) 单参数拷贝构造函数类型推导 */
-  bool list_copy_candidate =
+  /* new List<T>(...) / new List<T> { ... } 构造与初始化式检查 */
+  bool is_builtin_list_new =
       !expr->new_expr.is_array && type && type->kind == TYPE_CLASS &&
       type->type_arg_count == 1 && type->name.len == 4 &&
-      memcmp(type->name.str, "List", 4) == 0 &&
-      expr->new_expr.args.count == 1 && expr->new_expr.args.items[0] &&
-      expr->new_expr.args.items[0]->kind != AST_ASSIGNMENT;
+      memcmp(type->name.str, "List", 4) == 0;
   expr->new_expr.list_copy = false;
+  expr->new_expr.list_cap = false;
   if (expr->new_expr.is_array && !expr->new_expr.array_init &&
       expr->new_expr.args.count > 0) {
     int rank = expr->new_expr.array_rank > 0 ? expr->new_expr.array_rank : 1;
@@ -254,10 +253,61 @@ case AST_NEW_EXPR: {
       if (li == 0 && i < ctor_argc) {
         ctor_arg_types[i] = arg_type;
       }
-      if (list_copy_candidate && arg_type && arg_type->kind == TYPE_CLASS &&
-          arg_type->type_arg_count == 1 && arg_type->name.len == 4 &&
-          memcmp(arg_type->name.str, "List", 4) == 0) {
-        expr->new_expr.list_copy = true;
+      if (is_builtin_list_new && arg_type) {
+        zan_type_t *lelem = type->type_args[0];
+        int pargc = expr->new_expr.paren_arg_count;
+        if (li == 0 && i < pargc) {
+          if (pargc == 1) {
+            if (arg_type->kind == TYPE_CLASS && arg_type->type_arg_count == 1 &&
+                arg_type->name.len == 4 &&
+                memcmp(arg_type->name.str, "List", 4) == 0) {
+              expr->new_expr.list_copy = true;
+              if (lelem && arg_type->type_args[0]) {
+                checker_check_assignable(c, lelem, arg_type->type_args[0], arg,
+                                         arg->loc, "list copy constructor");
+              }
+            } else if (arg_type->kind == TYPE_ARRAY &&
+                       arg_type->array_rank == 1 && arg_type->element_type) {
+              if (lelem) {
+                checker_check_assignable(c, lelem, arg_type->element_type, arg,
+                                         arg->loc, "list array constructor");
+              }
+            } else if (arg_type->kind == TYPE_BYTE ||
+                       arg_type->kind == TYPE_SBYTE ||
+                       arg_type->kind == TYPE_SHORT ||
+                       arg_type->kind == TYPE_USHORT ||
+                       arg_type->kind == TYPE_INT ||
+                       arg_type->kind == TYPE_UINT ||
+                       arg_type->kind == TYPE_LONG ||
+                       arg_type->kind == TYPE_ULONG ||
+                       arg_type->kind == TYPE_NINT) {
+              expr->new_expr.list_cap = true;
+            } else if (!expr->new_expr.has_brace_init) {
+              if (lelem) {
+                checker_check_assignable(c, lelem, arg_type, arg, arg->loc,
+                                         "list initializer");
+              }
+            } else {
+              zan_diag_emit_code(
+                  c->diag, DIAG_ERROR, arg->loc, 2063,
+                  "List<T> constructor expects an integer capacity, List<T>, "
+                  "or T[] argument, got '%s'",
+                  type_name(arg_type));
+            }
+          } else if (expr->new_expr.has_brace_init) {
+            if (i == 0) {
+              zan_diag_emit_code(
+                  c->diag, DIAG_ERROR, arg->loc, 2063,
+                  "List<T> constructor takes at most 1 argument before '{...}'");
+            }
+          } else if (lelem) {
+            checker_check_assignable(c, lelem, arg_type, arg, arg->loc,
+                                     "list initializer");
+          }
+        } else if (lelem) {
+          checker_check_assignable(c, lelem, arg_type, arg, arg->loc,
+                                   "list initializer");
+        }
       }
     }
   }

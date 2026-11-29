@@ -244,7 +244,10 @@ struct zan_ast_node {
       bool is_array;
       bool array_init;
       int array_rank;
+      int paren_arg_count;
+      bool has_brace_init;
       bool list_copy;
+      bool list_cap;
     } new_expr;
 
     /* cast: (Type)expr; also reused by sizeof/alignof/offsetof/stackalloc */

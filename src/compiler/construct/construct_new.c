@@ -463,8 +463,8 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
       LLVMValueRef typed_ptr = LLVMBuildBitCast(
           g->builder, list_ptr, LLVMPointerType(g->list_struct_type, 0), "lptr");
       list_header_init_esz(g, list_ptr, lelem);
-      /* new List<T>(src) 拷贝构造函数降解 */
-      if (expr->new_expr.list_copy && expr->new_expr.args.count == 1) {
+      /* new List<T>(src) 拷贝构造函数降解（兼容后接 { extra... }） */
+      if (expr->new_expr.list_copy && expr->new_expr.args.count >= 1) {
         LLVMValueRef src_raw =
             emit_expr(g, expr->new_expr.args.items[0], locals);
         if (LLVMGetTypeKind(LLVMTypeOf(src_raw)) != LLVMPointerTypeKind) {
@@ -480,25 +480,29 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
                            "src.n");
         LLVMValueRef src_data = list_data_for(g, src_ptr, lelem, "src.d");
 
+        int nb = (expr->new_expr.args.count - 1) + expr->new_expr.arg_inits.count;
+        LLVMValueRef total_cnt =
+            nb > 0 ? LLVMBuildAdd(g->builder, src_cnt,
+                                  LLVMConstInt(i64, (unsigned long long)nb, 0),
+                                  "cpy.tot")
+                   : src_cnt;
         LLVMValueRef eight = LLVMConstInt(i64, 8, 0);
         LLVMValueRef cap = LLVMBuildSelect(
             g->builder,
-            zan_icmp(g->builder, LLVMIntSGT, src_cnt, eight, "cpy.gt8"),
-            src_cnt, eight, "cpy.cap");
-        zan_store_fit(g, src_cnt,
+            zan_icmp(g->builder, LLVMIntSGT, total_cnt, eight, "cpy.gt8"),
+            total_cnt, eight, "cpy.cap");
+        zan_store_fit(g, total_cnt,
                       LLVMBuildStructGEP2(g->builder, g->list_struct_type,
                                           typed_ptr, 0, "cnt"));
         zan_store_fit(g, cap,
                       LLVMBuildStructGEP2(g->builder, g->list_struct_type,
                                           typed_ptr, 1, "cap"));
-        LLVMValueRef bytes = LLVMBuildMul(
-            g->builder, cap,
-            LLVMConstInt(i64, (unsigned long long)list_elem_bytes(g, lelem), 0),
-            "cpy.bytes");
         LLVMValueRef data_ptr = zan_call2(
             g->builder, LLVMFunctionType(i8ptr, (LLVMTypeRef[]){i64, i64}, 2, 0),
             get_calloc_fn(g),
-            (LLVMValueRef[]){LLVMConstInt(i64, 1, 0), bytes}, 2, "cpy.data");
+            (LLVMValueRef[]){
+                cap, LLVMConstInt(i64, (unsigned long long)list_elem_bytes(g, lelem), 0)},
+            2, "cpy.data");
         zan_irgen_emit_oom_check(g, g->current_fn, data_ptr);
         LLVMValueRef dst_data = LLVMBuildBitCast(
             g->builder, data_ptr, LLVMPointerType(i64, 0), "cpy.dp");
@@ -535,6 +539,139 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
         LLVMBuildStore(g->builder, nxt, ip);
         LLVMBuildBr(g->builder, cond_bb);
         LLVMPositionBuilderAtEnd(g->builder, end_bb);
+        for (int bi = 0; bi < nb; bi++) {
+          zan_ast_node_t *item =
+              (bi + 1) < expr->new_expr.args.count
+                  ? expr->new_expr.args.items[bi + 1]
+                  : expr->new_expr.arg_inits
+                        .items[(bi + 1) - expr->new_expr.args.count];
+          LLVMValueRef ival = emit_expr(g, item, locals);
+          LLVMValueRef idx = LLVMBuildAdd(
+              g->builder, src_cnt,
+              LLVMConstInt(i64, (unsigned long long)bi, 0), "cpy.bi");
+          LLVMValueRef dslot = list_elem_ptr(g, dst_data, idx, lelem, "cpy.bs");
+          emit_collection_slot_store(g, lelem, list_slot_type(g, lelem), dslot,
+                                     ival, item, locals, 0);
+        }
+        return LLVMBuildBitCast(g->builder, typed_ptr, i8ptr, "listv");
+      }
+      /* new List<T>(capacity) 容量预分配构造（兼容后接 { a, b, ... }） */
+      if (expr->new_expr.list_cap && expr->new_expr.args.count >= 1) {
+        zan_ast_node_t *cap_node = expr->new_expr.args.items[0];
+        zan_type_t *cap_t = cap_node ? infer_expr_type(g, cap_node, locals) : NULL;
+        LLVMValueRef cap_v = emit_expr(g, cap_node, locals);
+        LLVMTypeRef cap_lt = LLVMTypeOf(cap_v);
+        if (LLVMGetTypeKind(cap_lt) == LLVMIntegerTypeKind) {
+          unsigned cw = LLVMGetIntTypeWidth(cap_lt);
+          if (cw < 64) {
+            bool is_u = cap_t &&
+                        (cap_t->kind == TYPE_BYTE ||
+                         cap_t->kind == TYPE_USHORT ||
+                         cap_t->kind == TYPE_UINT ||
+                         cap_t->kind == TYPE_ULONG);
+            cap_v = is_u ? LLVMBuildZExt(g->builder, cap_v, i64, "lcap.zx")
+                         : LLVMBuildSExt(g->builder, cap_v, i64, "lcap.sx");
+          } else if (cw > 64) {
+            cap_v = LLVMBuildTrunc(g->builder, cap_v, i64, "lcap.tr");
+          }
+        } else {
+          cap_v = LLVMConstInt(i64, 0, 0);
+        }
+        LLVMValueRef zero = LLVMConstInt(i64, 0, 0);
+        cap_v = LLVMBuildSelect(
+            g->builder,
+            zan_icmp(g->builder, LLVMIntSGT, cap_v, zero, "lcap.pos"), cap_v,
+            zero, "lcap.cl");
+        int nb = (expr->new_expr.args.count - 1) + expr->new_expr.arg_inits.count;
+        if (nb == 0) {
+          zan_store_fit(g, zero,
+                        LLVMBuildStructGEP2(g->builder, g->list_struct_type,
+                                            typed_ptr, 0, "cnt"));
+          zan_store_fit(g, cap_v,
+                        LLVMBuildStructGEP2(g->builder, g->list_struct_type,
+                                            typed_ptr, 1, "cap"));
+          LLVMValueRef cfn =
+              LLVMGetBasicBlockParent(LLVMGetInsertBlock(g->builder));
+          LLVMBasicBlockRef alloc_bb =
+              LLVMAppendBasicBlockInContext(g->ctx, cfn, "lcap.alloc");
+          LLVMBasicBlockRef null_bb =
+              LLVMAppendBasicBlockInContext(g->ctx, cfn, "lcap.null");
+          LLVMBasicBlockRef done_bb =
+              LLVMAppendBasicBlockInContext(g->ctx, cfn, "lcap.done");
+          LLVMBuildCondBr(
+              g->builder,
+              zan_icmp(g->builder, LLVMIntSGT, cap_v, zero, "lcap.nz"),
+              alloc_bb, null_bb);
+          LLVMPositionBuilderAtEnd(g->builder, alloc_bb);
+          LLVMValueRef data_ptr = zan_call2(
+              g->builder,
+              LLVMFunctionType(i8ptr, (LLVMTypeRef[]){i64, i64}, 2, 0),
+              get_calloc_fn(g),
+              (LLVMValueRef[]){
+                  cap_v,
+                  LLVMConstInt(i64, (unsigned long long)list_elem_bytes(g, lelem),
+                               0)},
+              2, "lcap.data");
+          zan_irgen_emit_oom_check(g, g->current_fn, data_ptr);
+          LLVMValueRef dp_alloc = LLVMBuildBitCast(
+              g->builder, data_ptr, LLVMPointerType(i64, 0), "lcap.dp");
+          LLVMBasicBlockRef alloc_end_bb = LLVMGetInsertBlock(g->builder);
+          LLVMBuildBr(g->builder, done_bb);
+          LLVMPositionBuilderAtEnd(g->builder, null_bb);
+          LLVMValueRef dp_null = LLVMConstNull(LLVMPointerType(i64, 0));
+          LLVMBuildBr(g->builder, done_bb);
+          LLVMPositionBuilderAtEnd(g->builder, done_bb);
+          LLVMValueRef dp_phi =
+              LLVMBuildPhi(g->builder, LLVMPointerType(i64, 0), "lcap.phi");
+          LLVMValueRef pvals[2] = {dp_alloc, dp_null};
+          LLVMBasicBlockRef pbbs[2] = {alloc_end_bb, null_bb};
+          LLVMAddIncoming(dp_phi, pvals, pbbs, 2);
+          zan_store_fit(g, dp_phi,
+                        LLVMBuildStructGEP2(g->builder, g->list_struct_type,
+                                            typed_ptr, 2, "df"));
+          return LLVMBuildBitCast(g->builder, typed_ptr, i8ptr, "listv");
+        }
+        long long mincap = nb > 8 ? (long long)nb : 8;
+        LLVMValueRef mincap_v =
+            LLVMConstInt(i64, (unsigned long long)mincap, 0);
+        LLVMValueRef fin_cap = LLVMBuildSelect(
+            g->builder,
+            zan_icmp(g->builder, LLVMIntSGT, cap_v, mincap_v, "lcap.gt"),
+            cap_v, mincap_v, "lcap.fin");
+        zan_store_fit(g, LLVMConstInt(i64, (unsigned long long)nb, 0),
+                      LLVMBuildStructGEP2(g->builder, g->list_struct_type,
+                                          typed_ptr, 0, "cnt"));
+        zan_store_fit(g, fin_cap,
+                      LLVMBuildStructGEP2(g->builder, g->list_struct_type,
+                                          typed_ptr, 1, "cap"));
+        LLVMValueRef data_ptr = zan_call2(
+            g->builder,
+            LLVMFunctionType(i8ptr, (LLVMTypeRef[]){i64, i64}, 2, 0),
+            get_calloc_fn(g),
+            (LLVMValueRef[]){
+                fin_cap,
+                LLVMConstInt(i64, (unsigned long long)list_elem_bytes(g, lelem),
+                             0)},
+            2, "lcap.idata");
+        zan_irgen_emit_oom_check(g, g->current_fn, data_ptr);
+        LLVMValueRef data_typed = LLVMBuildBitCast(
+            g->builder, data_ptr, LLVMPointerType(i64, 0), "lcap.idp");
+        zan_store_fit(g, data_typed,
+                      LLVMBuildStructGEP2(g->builder, g->list_struct_type,
+                                          typed_ptr, 2, "df"));
+        for (int bi = 0; bi < nb; bi++) {
+          zan_ast_node_t *item =
+              (bi + 1) < expr->new_expr.args.count
+                  ? expr->new_expr.args.items[bi + 1]
+                  : expr->new_expr.arg_inits
+                        .items[(bi + 1) - expr->new_expr.args.count];
+          LLVMValueRef ival = emit_expr(g, item, locals);
+          LLVMValueRef slot = list_elem_ptr(
+              g, data_typed, LLVMConstInt(i64, (unsigned long long)bi, 0),
+              lelem, "lcap.is");
+          emit_collection_slot_store(g, lelem, list_slot_type(g, lelem), slot,
+                                     ival, item, locals, 0);
+        }
         return LLVMBuildBitCast(g->builder, typed_ptr, i8ptr, "listv");
       }
       /* new List<T>(array) 数组拷贝构造：数组不是 List，落进下面
@@ -543,7 +680,8 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
        * 全程静默——Process 参数列表全是垃圾，实测踩过）。这里
        * 按数组布局（长度在 ptr-16，元素从 ptr+0 紧凑排布）逐
        * 元素拷进 List 的字槽。 */
-      if (!expr->new_expr.list_copy && expr->new_expr.args.count == 1 &&
+      if (!expr->new_expr.list_copy && !expr->new_expr.list_cap &&
+          expr->new_expr.args.count == 1 &&
           expr->new_expr.arg_inits.count == 0) {
         zan_ast_node_t *asrc = expr->new_expr.args.items[0];
         zan_type_t *at = asrc ? infer_expr_type(g, asrc, locals) : NULL;
