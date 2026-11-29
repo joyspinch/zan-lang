@@ -388,21 +388,59 @@ public partial class ChartView {
                     // (16.8) 版本使曲线轮廓按真实几何采样，填充插值
                     // 整数路径（FillUnder 已按 1/256 工作）。
                     int r0 = 0;
+                    bool visStroke = ChartView.VisualStrokeOn(o, si, s);
+                    bool needIntPath = (area && geoMode != 2) || dashed;
+                    bool needFxPath = !s.itemStyle.normal.lineStyle.transparent && !stepped && !dashed;
                     while (r0 < pxs.Count) {
                         if (gaps[r0]) { r0 = r0 + 1; continue; }
                         int r1 = r0;
                         while (r1 + 1 < pxs.Count && !gaps[r1 + 1]) { r1 = r1 + 1; }
                         List<int> rxs = ChartView.scratchRxs; rxs.Clear();
                         List<int> rys = ChartView.scratchRys; rys.Clear();
-                        for (int rm = r0; rm <= r1; rm = rm + 1) {
-                            rxs.Add(pxs[rm]); rys.Add(pys[rm]);
+                        int segLen = r1 - r0 + 1;
+                        if (geoMode != 2 && !smooth && !stepped && !visStroke
+                        && f.plotW > 8 && segLen > f.plotW * 2) {
+                            // O(W) 像素列 [first, min, max, last] 抽稀（对标 TradingView / ChartBig）：
+                            // 单像素列内保留首点、极小值、极大值、末点，视觉包络零失真且渲染恒定 O(W)。
+                            int curX = pxs[r0];
+                            int firstY = pys[r0];
+                            int minY = firstY;
+                            int maxY = firstY;
+                            int lastY = firstY;
+                            for (int rm = r0 + 1; rm <= r1; rm = rm + 1) {
+                                int cx = pxs[rm];
+                                int cy = pys[rm];
+                                if (cx == curX) {
+                                    if (cy < minY) { minY = cy; }
+                                    if (cy > maxY) { maxY = cy; }
+                                    lastY = cy;
+                                } else {
+                                    rxs.Add(curX); rys.Add(firstY);
+                                    if (minY != firstY && minY != lastY) { rxs.Add(curX); rys.Add(minY); }
+                                    if (maxY != firstY && maxY != lastY && maxY != minY) { rxs.Add(curX); rys.Add(maxY); }
+                                    if (lastY != firstY) { rxs.Add(curX); rys.Add(lastY); }
+                                    curX = cx; firstY = cy; minY = cy; maxY = cy; lastY = cy;
+                                }
+                            }
+                            rxs.Add(curX); rys.Add(firstY);
+                            if (minY != firstY && minY != lastY) { rxs.Add(curX); rys.Add(minY); }
+                            if (maxY != firstY && maxY != lastY && maxY != minY) { rxs.Add(curX); rys.Add(maxY); }
+                            if (lastY != firstY) { rxs.Add(curX); rys.Add(lastY); }
+                        } else {
+                            for (int rm = r0; rm <= r1; rm = rm + 1) {
+                                rxs.Add(pxs[rm]); rys.Add(pys[rm]);
+                            }
                         }
                         List<int> pathX = ChartView.scratchPathX; pathX.Clear();
                         List<int> pathY = ChartView.scratchPathY; pathY.Clear();
-                        ChartView.BuildPath(rxs, rys, smooth, pathX, pathY);
+                        if (needIntPath) {
+                            ChartView.BuildPath(rxs, rys, smooth, pathX, pathY);
+                        }
                         List<int> fxX = ChartView.scratchFxX; fxX.Clear();
                         List<int> fxY = ChartView.scratchFxY; fxY.Clear();
-                        ChartView.BuildPathFx(rxs, rys, smooth, fxX, fxY);
+                        if (needFxPath) {
+                            ChartView.BuildPathFx(rxs, rys, smooth, fxX, fxY);
+                        }
 
                         if (area && geoMode != 2) {
                             // ECharts 6.1 LineView.ts：面积多边形缺省
@@ -664,6 +702,32 @@ public partial class ChartView {
         for (int spi = 0; spi < symX.Count; spi = spi + 1) {
             Chart.DrawSymbol(c, symX[spi], symY[spi], symR[spi], symShape[spi],
             symCol[spi], symBorderCol[spi], symBorderW[spi]);
+        }
+        // 商业级折线悬停活跃点光晕（对标 ECharts 6 / TradingView）：
+        // 悬停某类目时在各可见折线当前点绘制柔和光圈 + 放大环点，立显数据焦点。
+        if (!ChartView.HoverBlocked(app) && ChartView.activeEventView != null
+        && ChartView.activeEventView.axisHoverIndex >= 0
+        && ChartView.activeEventView.axisHoverIndex < n) {
+            int hIdx = ChartView.activeEventView.axisHoverIndex;
+            int hAbs = i0 + hIdx;
+            int surfBg = Chart.PanelSurfaceBg();
+            int haloR = app.Scale(8);
+            int dotR = app.Scale(4);
+            int ringW = app.Scale(2);
+            for (int hsi = 0; hsi < series.Count; hsi = hsi + 1) {
+                ChartSeries hs = series[hsi];
+                if (hs.hidden || !ChartView.IsLineFamily(hs.type) || hs.points.Count > 0) { continue; }
+                if (hAbs < 0 || hAbs >= hs.Count()) { continue; }
+                if (hAbs < hs.data.Count && hs.data[hAbs].gap) { continue; }
+                int hx = f.CatX(hIdx, n);
+                double dvH = hs.Number(hAbs);
+                long vFH = (long)(dvH * 1000.0 + (dvH >= 0 ? 0.5 : 0 - 0.5));
+                int hy = f.YOfFL(vFH * (long)g / 1000L, hs.axisIndex);
+                if (hx < f.plotX || hx > f.plotX + f.plotW || hy < f.plotY || hy > f.plotY + f.plotH) { continue; }
+                int hcol = ChartColor.FadeFocusColor(hsi, ChartColor.SeriesPaintColor(hs, app.theme, hsi));
+                c.FillCircle(hx, hy, haloR, ChartColor.WithAlpha(hcol, 56));
+                Chart.DrawSymbol(c, hx, hy, dotR, "circle", surfBg, hcol, ringW);
+            }
         }
         // ECharts line.endLabel 补画（绘图区 clip 外）。
         if (endLabels.Count > 0) {

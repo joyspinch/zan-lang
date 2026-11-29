@@ -307,12 +307,17 @@ public partial class ChartView {
     string status, string message) {
         if (status == "ready") { return; }
         Theme t = app.theme;
+        Canvas c = app.canvas;
         StyleBox panel = Style.Full(app, "chart", "", "", Style.SNormal());
         int bg = panel.BgOr(0);
         int fg = panel.FgOr(0);
-        if (status == "loading") { bg = ChartColor.WithAlpha(bg, 204); }
-        if (status == "error") { fg = Style.Full(app, "chart", "error", "", Style.SNormal()).FgOr(0); }
-        app.canvas.SurfaceRoundRect(x, y, w, h, t.borderRadiusMedium, bg,
+        int accent = Style.Part(app, "chart", "accent", "", "", "", Style.SNormal()).BgOr(fg);
+        if (status == "loading") { bg = ChartColor.WithAlpha(bg, 212); }
+        if (status == "error") {
+            fg = Style.Full(app, "chart", "error", "", Style.SNormal()).FgOr(fg);
+            accent = fg;
+        }
+        c.SurfaceRoundRect(x, y, w, h, t.borderRadiusMedium, bg,
         panel.BorderOr(0), 1);
         string msg = message;
         if (msg.Length == 0) {
@@ -323,8 +328,33 @@ public partial class ChartView {
         }
         int fs = Style.FontFallback(app, "small");
         int mw = Canvas.MeasureText(msg, fs);
-        app.canvas.DrawText(x + w / 2 - mw / 2,
-        Canvas.CenterTextYAt(y + h / 2, fs), msg, fg, fs);
+        int fh = Canvas.FontHeight(fs);
+        int pillPadX = app.Scale(14);
+        int pillPadY = app.Scale(8);
+        int dotR = app.Scale(4);
+        int dotGap = app.Scale(8);
+        int pillW = mw + pillPadX * 2 + dotR * 2 + dotGap;
+        int pillH = fh + pillPadY * 2;
+        if (pillW <= w - app.Scale(12) && pillH <= h - app.Scale(12)) {
+            int px = x + (w - pillW) / 2;
+            int py = y + (h - pillH) / 2;
+            int pillBg = ChartColor.WithAlpha(accent, app.HostIsDark() ? 32 : 18);
+            int pillBd = ChartColor.WithAlpha(accent, app.HostIsDark() ? 88 : 56);
+            c.SurfaceRoundRect(px, py, pillW, pillH, pillH / 2, pillBg, pillBd, app.Scale(1));
+            int dcx = px + pillPadX + dotR;
+            int dcy = py + pillH / 2;
+            if (status == "loading") {
+                c.DrawCircle(dcx, dcy, dotR, accent, app.Scale(2));
+            } else if (status == "error") {
+                c.FillCircle(dcx, dcy, dotR, accent);
+            } else {
+                c.FillCircle(dcx, dcy, dotR, ChartColor.WithAlpha(fg, 110));
+            }
+            c.DrawText(dcx + dotR + dotGap, Canvas.CenterTextYAt(dcy, fs), msg, fg, fs);
+        } else {
+            c.DrawText(x + w / 2 - mw / 2,
+            Canvas.CenterTextYAt(y + h / 2, fs), msg, fg, fs);
+        }
     }
 
     // 任一序列为面积线时返回 true（对应 ECharts line.areaStyle.show）。
@@ -385,35 +415,70 @@ public partial class ChartView {
         }
     }
 
+    static List<double> stackScratch;
+
+    static bool StackStrategyMatch(int strategy, double sum, double val) {
+        if (strategy == 1) { return true; }
+        if (strategy == 2) { return val > 0.0; }
+        if (strategy == 3) { return val < 0.0; }
+        return (sum >= 0.0 && val > 0.0) || (sum <= 0.0 && val < 0.0);
+    }
+
     // 整幅系列在**某一点**的堆叠顶端值（按 series 序，未堆叠系列即自身
-    // 值）。分组口径与各渲染器一致：同 `stackName` 成一组（空 stackName
-    // 也自成一组，与既有累加器行为一致）。逐系列沿组内前驱跑一次
-    // StackResults，取末项。系列数很小（典型 2..10），每点 O(n²) 可接受。
+    // 值）。单趟前向扫描复用 into 中已算出的同组前驱结果，零堆分配。
     // 调用方拿 `top[si] − 自身值` 即该段基线。
     public static void StackTopAll(List<ChartSeries> series, int oi,
     List<double> into) {
         int ns = series.Count;
         for (int si = 0; si < ns; si = si + 1) {
-            into.Add(ChartView.StackTopAt(series, si, oi));
+            ChartSeries sc = series[si];
+            if (!ChartView.IsStackedSeries(sc)) {
+                into.Add(sc.Number(oi));
+                continue;
+            }
+            if (sc.hidden) {
+                into.Add(0.0);
+                continue;
+            }
+            double sum = sc.Number(oi);
+            int strategy = sc.stackStrategy;
+            for (int j = si - 1; j >= 0; j = j - 1) {
+                ChartSeries sj = series[j];
+                if (sj.hidden || !ChartView.IsStackedSeries(sj)) { continue; }
+                if (sj.stackName != sc.stackName) { continue; }
+                double val = into[j];
+                if (ChartView.StackStrategyMatch(strategy, sum, val)) {
+                    sum = sum + val;
+                    break;
+                }
+            }
+            into.Add(sum);
         }
     }
 
     // 同组内到 si 为止的堆叠链结果（= 该系列的堆叠顶端值）。
-    // 未堆叠系列（无合格前驱）即自身值。
+    // 复用静态 scratch 缓冲，零堆分配，语义与 ECharts dataStack.ts 逐条一致。
     public static double StackTopAt(List<ChartSeries> series, int si, int oi) {
         ChartSeries sc = series[si];
         if (!ChartView.IsStackedSeries(sc)) { return sc.Number(oi); }
-        List<double> raw = new List<double>();
-        List<int> sts = new List<int>();
+        if (ChartView.stackScratch == null) { ChartView.stackScratch = new List<double>(); }
+        List<double> res = ChartView.stackScratch;
+        res.Clear();
         for (int j = 0; j <= si; j = j + 1) {
             ChartSeries sj = series[j];
             if (sj.hidden || !ChartView.IsStackedSeries(sj)) { continue; }
             if (sj.stackName != sc.stackName) { continue; }
-            raw.Add(sj.Number(oi));
-            sts.Add(sj.stackStrategy);
+            double sum = sj.Number(oi);
+            int strategy = sj.stackStrategy;
+            for (int k = res.Count - 1; k >= 0; k = k - 1) {
+                double val = res[k];
+                if (ChartView.StackStrategyMatch(strategy, sum, val)) {
+                    sum = sum + val;
+                    break;
+                }
+            }
+            res.Add(sum);
         }
-        List<double> res = new List<double>();
-        ChartView.StackResults(raw, sts, res);
         if (res.Count < 1) { return sc.Number(oi); }
         return res[res.Count - 1];
     }
