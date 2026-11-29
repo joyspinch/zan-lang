@@ -775,6 +775,7 @@ void emit_eh_unwind_to_handler(zan_irgen_t *g, LLVMValueRef top);
 void emit_eh_tmp_unwind_to(zan_irgen_t *g, LLVMValueRef mark);
 void emit_invalidate_freed_string(zan_irgen_t *g, zan_ast_node_t *arg,
                                   local_scope_t *locals);
+LLVMValueRef emit_round_to_i64(zan_irgen_t *g, LLVMValueRef v);
 LLVMValueRef emit_null_cond(zan_irgen_t *g, zan_ast_node_t *expr,
                             zan_ast_node_t *qmem, local_scope_t *locals);
 void fill_default_args(zan_irgen_t *g, zan_ast_node_t *call,
