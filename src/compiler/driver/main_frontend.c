@@ -226,10 +226,9 @@ if (!zan_diag_has_errors(diag)) {
   bool pkg_gen_added = false;
   if (!no_pkg_gen && !packages_disabled && !emit_symbols_path &&
       !gen_meta_path && !zan_diag_has_errors(diag) && package_project_root[0]) {
-    int mcap = 64;
-    char(*mdirs)[1024] = (char(*)[1024])malloc((size_t)mcap * sizeof(*mdirs));
+    char (*mdirs)[1024] = NULL;
+    int mcnt = zan_pkg_all_manifest_dirs_alloc(package_project_root, &mdirs);
     if (mdirs) {
-      int mcnt = zan_pkg_all_manifest_dirs(package_project_root, mdirs, mcap);
       char (*gen_tools)[128] =
           (char(*)[128])calloc((size_t)(mcnt > 0 ? mcnt : 1), sizeof(*gen_tools));
       char (*gen_pkg_dirs)[1024] =

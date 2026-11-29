@@ -979,16 +979,56 @@ static void resolve_user_resource_root(const char *input, char *root,
 static char proj_android_package[256];
 static char proj_android_label[256];
 static bool proj_android_keys_ok = true;
-static char proj_android_perms[128][128];
+static char (*proj_android_perms)[128] = NULL;
 static int proj_android_perm_count = 0;
+static int proj_android_perm_cap = 0;
 
 typedef struct {
   char key[64];
   char val[512];
 } zan_proj_kv_t;
 
-static zan_proj_kv_t proj_kvs[128];
+static zan_proj_kv_t *proj_kvs = NULL;
 static int proj_kv_count = 0;
+static int proj_kv_cap = 0;
+
+static void proj_kv_push(const char *key, const char *val) {
+  if (!key || !key[0])
+    return;
+  if (proj_kv_count >= proj_kv_cap) {
+    int ncap = proj_kv_cap > 0 ? proj_kv_cap * 2 : 64;
+    zan_proj_kv_t *nkvs =
+        (zan_proj_kv_t *)realloc(proj_kvs, (size_t)ncap * sizeof(*nkvs));
+    if (!nkvs)
+      return;
+    proj_kvs = nkvs;
+    proj_kv_cap = ncap;
+  }
+  snprintf(proj_kvs[proj_kv_count].key, sizeof(proj_kvs[0].key), "%s", key);
+  snprintf(proj_kvs[proj_kv_count].val, sizeof(proj_kvs[0].val), "%s",
+           val ? val : "");
+  proj_kv_count++;
+}
+
+static bool proj_android_perm_push(const char *p) {
+  if (proj_android_perm_count >= proj_android_perm_cap) {
+    int ncap = proj_android_perm_cap > 0 ? proj_android_perm_cap * 2 : 32;
+    char (*nperms)[128] = (char (*)[128])realloc(
+        proj_android_perms, (size_t)ncap * sizeof(*nperms));
+    if (!nperms)
+      return false;
+    proj_android_perms = nperms;
+    proj_android_perm_cap = ncap;
+  }
+  char *dst = proj_android_perms[proj_android_perm_count];
+  int wn = strncmp(p, "android.permission.", 19) == 0
+               ? snprintf(dst, 128, "%s", p)
+               : snprintf(dst, 128, "android.permission.%s", p);
+  if (wn < 0 || wn >= 128)
+    return false;
+  proj_android_perm_count++;
+  return true;
+}
 
 static const char *zan_proj_get(const char *key) {
   if (!key || !key[0])
@@ -1031,11 +1071,8 @@ static void load_proj_android_keys(void) {
     *eq = 0;
     char *key = proj_trim(line);
     char *val = proj_trim(eq + 1);
-    if (proj_kv_count < 128 && key[0]) {
-      strncpy(proj_kvs[proj_kv_count].key, key, sizeof(proj_kvs[0].key) - 1);
-      strncpy(proj_kvs[proj_kv_count].val, val, sizeof(proj_kvs[0].val) - 1);
-      proj_kv_count++;
-    }
+    if (key[0])
+      proj_kv_push(key, val);
     if (strcmp(key, "type") == 0) {
       snprintf(proj_app_type, sizeof(proj_app_type), "%s", val);
     } else if (strcmp(key, "entry") == 0) {
@@ -1066,24 +1103,20 @@ static void load_proj_android_keys(void) {
       while (tok) {
         char *p = proj_trim(tok);
         if (*p) {
-          if (proj_android_perm_count >= 128) {
-            fprintf(stderr, "error: zan.proj androidPermissions: "
-                            "more than 128 entries\n");
-            proj_android_keys_ok = false;
-            break;
-          }
-          char *dst = proj_android_perms[proj_android_perm_count];
-          int wn = strncmp(p, "android.permission.", 19) == 0
-                       ? snprintf(dst, 128, "%s", p)
-                       : snprintf(dst, 128, "android.permission.%s", p);
-          if (wn >= 128) {
+          size_t plen = strncmp(p, "android.permission.", 19) == 0
+                            ? strlen(p)
+                            : 19 + strlen(p);
+          if (plen >= 128) {
             fprintf(stderr,
                     "error: zan.proj androidPermissions: "
                     "'%s' exceeds 127 bytes\n",
                     p);
             proj_android_keys_ok = false;
-          } else {
-            proj_android_perm_count++;
+          } else if (!proj_android_perm_push(p)) {
+            fprintf(stderr,
+                    "error: zan.proj androidPermissions: out of memory\n");
+            proj_android_keys_ok = false;
+            break;
           }
         }
         tok = strtok_r(NULL, ",", &save);

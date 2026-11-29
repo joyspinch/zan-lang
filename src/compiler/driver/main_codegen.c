@@ -661,10 +661,9 @@ else {
   }
 
   if (target.os == ZAN_OS_WINDOWS && link_subsystem == NULL) {
-    int mcap = 64;
-    char(*mdirs)[1024] = (char(*)[1024])malloc((size_t)mcap * sizeof(*mdirs));
+    char (*mdirs)[1024] = NULL;
+    int mcnt = zan_pkg_all_manifest_dirs_alloc(package_project_root, &mdirs);
     if (mdirs) {
-      int mcnt = zan_pkg_all_manifest_dirs(package_project_root, mdirs, mcap);
       for (int m = 0; m < mcnt && link_subsystem == NULL; m++) {
         char mpath[1200];
         snprintf(mpath, sizeof(mpath), "%s/zan.pkg", mdirs[m]);
@@ -743,10 +742,9 @@ else {
   }
 
   /* 包清单 [embed] 声明式资源扫描：解耦所有包内嵌资源 */
-  int mcap = 64;
-  char(*mdirs)[1024] = (char(*)[1024])malloc((size_t)mcap * sizeof(*mdirs));
+  char (*mdirs)[1024] = NULL;
+  int mcnt = zan_pkg_all_manifest_dirs_alloc(package_project_root, &mdirs);
   if (mdirs) {
-    int mcnt = zan_pkg_all_manifest_dirs(package_project_root, mdirs, mcap);
     for (int m = 0; m < mcnt; m++) {
       char mpath[1200];
       snprintf(mpath, sizeof(mpath), "%s/zan.pkg", mdirs[m]);
@@ -871,19 +869,14 @@ else {
     free(mdirs);
   }
 
+  char **design_specs = NULL;
+  int design_spec_count = 0;
   if (publish_mode && zan_inputs_use_design_doc(input_files, input_count)) {
     char design_root[1024];
     zan_design_root_for(input_files[0], design_root, sizeof(design_root));
-    static char design_specs[256][1300];
-    int nd = zan_embed_collect_design_html(design_root, design_specs, 256);
-    if (nd < 0) {
-      fprintf(stderr,
-              "warning: more than 256 design html files under '%s/src'; "
-              "some were not auto-embedded\n",
-              design_root);
-      nd = 256;
-    }
-    for (int di = 0; di < nd; di++) {
+    design_spec_count =
+        zan_embed_collect_design_html_alloc(design_root, &design_specs);
+    for (int di = 0; di < design_spec_count; di++) {
       if (embed_spec_count < ZAN_MAX_EMBED_SPECS) {
         embed_specs[embed_spec_count++] = design_specs[di];
       } else {
@@ -894,9 +887,9 @@ else {
         break;
       }
     }
-    if (nd > 0) {
+    if (design_spec_count > 0) {
       fprintf(stderr, "note: auto-embedded %d design html file(s) from %s/src\n",
-              nd, design_root);
+              design_spec_count, design_root);
     }
   }
 
@@ -949,6 +942,9 @@ else {
                                                      embed_spec_count)
                           : -1;
     free(spec_items);
+    zan_embed_free_design_html(design_specs, design_spec_count);
+    design_specs = NULL;
+    design_spec_count = 0;
     for (int es = 0; es < embed_spec_count; es++) {
       if (spec_subdirs[es]) {
         for (int k = 0; k < spec_subdir_counts[es]; k++)

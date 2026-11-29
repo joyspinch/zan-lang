@@ -876,14 +876,34 @@ int zan_pkg_all_source_roots(const char *project_dir, char (*out_roots)[1024],
   return count;
 }
 
-static int pkg_store_manifest_dirs(const char *store, char (*out_dirs)[1024],
-                                   int count, int max_dirs) {
+typedef struct {
+  char (*items)[1024];
+  int count;
+  int cap;
+} pkg_dir_vec_t;
+
+static void pkg_dir_vec_push(pkg_dir_vec_t *vec, const char *cand) {
+  if (!cand || !cand[0] || pkg_dir_in_list(vec->items, vec->count, cand))
+    return;
+  if (vec->count >= vec->cap) {
+    int ncap = vec->cap > 0 ? vec->cap * 2 : 64;
+    char (*nitems)[1024] =
+        (char (*)[1024])realloc(vec->items, (size_t)ncap * sizeof(*nitems));
+    if (!nitems)
+      return;
+    vec->items = nitems;
+    vec->cap = ncap;
+  }
+  snprintf(vec->items[vec->count++], 1024, "%s", cand);
+}
+
+static void pkg_store_manifest_dirs_vec(const char *store, pkg_dir_vec_t *vec) {
   if (!pkg_is_dir(store))
-    return count;
+    return;
   int n = 0;
   char **names = pkg_dir_names_sorted(store, &n);
   if (!names)
-    return count;
+    return;
   for (int i = 0; i < n; i++) {
     const char *name = names[i];
     if (!pkg_safe_component(name))
@@ -905,35 +925,42 @@ static int pkg_store_manifest_dirs(const char *store, char (*out_dirs)[1024],
 #endif
     char cand[1024];
     pkg_store_canonical(pkg_dir, cand, sizeof(cand));
-    if (count >= max_dirs || pkg_dir_in_list(out_dirs, count, cand))
-      continue;
-    snprintf(out_dirs[count++], 1024, "%s", cand);
+    pkg_dir_vec_push(vec, cand);
   }
   pkg_dir_names_free(names, n);
-  return count;
 }
 
-int zan_pkg_all_manifest_dirs(const char *project_dir, char (*out_dirs)[1024],
-                              int max_dirs) {
-  if (!project_dir || !project_dir[0] || !out_dirs || max_dirs <= 0)
+int zan_pkg_all_manifest_dirs_alloc(const char *project_dir,
+                                    char (**out_dirs)[1024]) {
+  if (out_dirs)
+    *out_dirs = NULL;
+  if (!project_dir || !project_dir[0] || !out_dirs)
     return 0;
+  pkg_dir_vec_t vec = {0};
   const zan_pkg_registry_t *lock = pkg_project_lock(project_dir);
-  if (lock)
-    return pkg_locked_roots(lock, out_dirs, max_dirs, false);
+  if (lock) {
+    for (int i = 0; i < lock->resolved_count; i++) {
+      char dir[1024];
+      if (!pkg_locked_dir(lock, lock->resolved[i], dir, sizeof(dir)))
+        continue;
+      pkg_dir_vec_push(&vec, dir);
+    }
+    *out_dirs = vec.items;
+    return vec.count;
+  }
   char store[1024];
   char canon[6][1024];
   int canon_count = 0;
-  int count = 0;
   if (project_dir && project_dir[0]) {
     snprintf(store, sizeof(store), "%s/packages", project_dir);
     if (!pkg_canon_dup(canon, canon_count, store)) {
       canon_count++;
-      count = pkg_store_manifest_dirs(store, out_dirs, count, max_dirs);
+      pkg_store_manifest_dirs_vec(store, &vec);
     }
     snprintf(store, sizeof(store), "%s/.zan-packages", project_dir);
     if (!pkg_canon_dup(canon, canon_count, store)) {
       canon_count++;
-      count = pkg_store_manifest_dirs(store, out_dirs, count, max_dirs);
+      pkg_store_manifest_dirs_vec(store, &vec);
     }
   }
   char exe_dir[1024] = {0};
@@ -945,12 +972,12 @@ int zan_pkg_all_manifest_dirs(const char *project_dir, char (*out_dirs)[1024],
     snprintf(store, sizeof(store), "%s\\..\\packages", exe_dir);
     if (!pkg_canon_dup(canon, canon_count, store)) {
       canon_count++;
-      count = pkg_store_manifest_dirs(store, out_dirs, count, max_dirs);
+      pkg_store_manifest_dirs_vec(store, &vec);
     }
     snprintf(store, sizeof(store), "%s\\packages", exe_dir);
     if (!pkg_canon_dup(canon, canon_count, store)) {
       canon_count++;
-      count = pkg_store_manifest_dirs(store, out_dirs, count, max_dirs);
+      pkg_store_manifest_dirs_vec(store, &vec);
     }
   }
 #elif defined(__APPLE__)
@@ -962,7 +989,7 @@ int zan_pkg_all_manifest_dirs(const char *project_dir, char (*out_dirs)[1024],
     snprintf(store, sizeof(store), "%s/../packages", exe_dir);
     if (!pkg_canon_dup(canon, canon_count, store)) {
       canon_count++;
-      count = pkg_store_manifest_dirs(store, out_dirs, count, max_dirs);
+      pkg_store_manifest_dirs_vec(store, &vec);
     }
   }
 #else
@@ -975,15 +1002,29 @@ int zan_pkg_all_manifest_dirs(const char *project_dir, char (*out_dirs)[1024],
     snprintf(store, sizeof(store), "%s/../packages", exe_dir);
     if (!pkg_canon_dup(canon, canon_count, store)) {
       canon_count++;
-      count = pkg_store_manifest_dirs(store, out_dirs, count, max_dirs);
+      pkg_store_manifest_dirs_vec(store, &vec);
     }
   }
 #endif
   if (zan_pkg_global_store(store, sizeof(store)) &&
       !pkg_canon_dup(canon, canon_count, store)) {
     canon_count++;
-    count = pkg_store_manifest_dirs(store, out_dirs, count, max_dirs);
+    pkg_store_manifest_dirs_vec(store, &vec);
   }
+  *out_dirs = vec.items;
+  return vec.count;
+}
+
+int zan_pkg_all_manifest_dirs(const char *project_dir, char (*out_dirs)[1024],
+                              int max_dirs) {
+  if (!project_dir || !project_dir[0] || !out_dirs || max_dirs <= 0)
+    return 0;
+  char (*dirs)[1024] = NULL;
+  int total = zan_pkg_all_manifest_dirs_alloc(project_dir, &dirs);
+  int count = total < max_dirs ? total : max_dirs;
+  for (int i = 0; i < count; i++)
+    snprintf(out_dirs[i], 1024, "%s", dirs[i]);
+  free(dirs);
   return count;
 }
 
@@ -1335,8 +1376,9 @@ typedef struct {
   char plugin_id[64];
 } zan_usage_seen_t;
 
-static zan_usage_seen_t zan_usage_seen[1024];
+static zan_usage_seen_t *zan_usage_seen;
 static int zan_usage_seen_count;
+static int zan_usage_seen_cap;
 
 void zan_pkg_note_usage(const char *store, const char *package_name) {
   if (!store || !package_name || !*package_name)
@@ -1344,9 +1386,6 @@ void zan_pkg_note_usage(const char *store, const char *package_name) {
   for (int i = 0; i < zan_usage_seen_count; i++)
     if (strcmp(zan_usage_seen[i].pkg, package_name) == 0)
       return;
-  if (zan_usage_seen_count >=
-      (int)(sizeof(zan_usage_seen) / sizeof(zan_usage_seen[0])))
-    return;
   char manifest_path[1200];
   snprintf(manifest_path, sizeof(manifest_path),
            "%s" PATH_SEP "%s" PATH_SEP "zan.pkg", store, package_name);
@@ -1355,11 +1394,22 @@ void zan_pkg_note_usage(const char *store, const char *package_name) {
   if (!zan_pkg_load(&pkg, manifest_path))
     return;
   if (pkg.plugin_id[0]) {
-    strncpy(zan_usage_seen[zan_usage_seen_count].pkg, package_name,
-            sizeof(zan_usage_seen[0].pkg) - 1);
-    strncpy(zan_usage_seen[zan_usage_seen_count].plugin_id, pkg.plugin_id,
-            sizeof(zan_usage_seen[0].plugin_id) - 1);
-    zan_usage_seen_count++;
+    if (zan_usage_seen_count >= zan_usage_seen_cap) {
+      int ncap = zan_usage_seen_cap > 0 ? zan_usage_seen_cap * 2 : 64;
+      zan_usage_seen_t *nseen = (zan_usage_seen_t *)realloc(
+          zan_usage_seen, (size_t)ncap * sizeof(*nseen));
+      if (nseen) {
+        zan_usage_seen = nseen;
+        zan_usage_seen_cap = ncap;
+      }
+    }
+    if (zan_usage_seen_count < zan_usage_seen_cap) {
+      snprintf(zan_usage_seen[zan_usage_seen_count].pkg,
+               sizeof(zan_usage_seen[0].pkg), "%s", package_name);
+      snprintf(zan_usage_seen[zan_usage_seen_count].plugin_id,
+               sizeof(zan_usage_seen[0].plugin_id), "%s", pkg.plugin_id);
+      zan_usage_seen_count++;
+    }
     fprintf(stderr, "ZANPKG_USAGE plugin_id=%s package=%s action=build\n",
             pkg.plugin_id, package_name);
   }

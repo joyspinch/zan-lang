@@ -292,12 +292,46 @@ static int embed_tail_eq_ci(const char *leaf, const char *tail) {
 }
 
 typedef struct {
-    char (*specs)[1300];
-    int max_specs;
+    char **specs;
     int count;
+    int cap;
+    int max_specs;  /* 0 = 动态扩容无上限；>0 = 上限截断 */
     int truncated;
     int max_depth;  /* 0 = 默认 24 层；1 = 只扫给定目录本层 */
 } design_scan_t;
+
+static void design_scan_push(design_scan_t *s, const char *path,
+                             const char *sub) {
+    if (s->max_specs > 0 && s->count >= s->max_specs) {
+        s->truncated = 1;
+        return;
+    }
+    if (s->count >= s->cap) {
+        int ncap = s->cap > 0 ? s->cap * 2 : 64;
+        char **ns = (char **)realloc(s->specs, (size_t)ncap * sizeof(char *));
+        if (!ns) {
+            s->truncated = 1;
+            return;
+        }
+        s->specs = ns;
+        s->cap = ncap;
+    }
+    size_t len = strlen(path) + 5 + strlen(sub) + 1;
+    char *item = (char *)malloc(len);
+    if (!item) {
+        s->truncated = 1;
+        return;
+    }
+    snprintf(item, len, "%s=src/%s", path, sub);
+    s->specs[s->count++] = item;
+}
+
+void zan_embed_free_design_html(char **specs, int count) {
+    if (!specs) return;
+    for (int i = 0; i < count; i++)
+        free(specs[i]);
+    free(specs);
+}
 
 static void design_scan_impl(design_scan_t *s, const char *dir,
                              const char *rel, int depth) {
@@ -331,9 +365,8 @@ static void design_scan_impl(design_scan_t *s, const char *dir,
                 design_scan_impl(s, path, sub, depth + 1);
         } else if (embed_tail_eq_ci(sub, ".html") ||
                    embed_tail_eq_ci(sub, ".htm")) {
-            if (s->count >= s->max_specs) { s->truncated = 1; free(sub); break; }
-            snprintf(s->specs[s->count], 1300, "%s=src/%s", path, sub);
-            s->count++;
+            design_scan_push(s, path, sub);
+            if (s->truncated) { free(sub); break; }
         }
         free(sub);
     } while (FindNextFileW(h, &fd));
@@ -360,9 +393,8 @@ static void design_scan_impl(design_scan_t *s, const char *dir,
         } else if (S_ISREG(st.st_mode) &&
                    (embed_tail_eq_ci(sub, ".html") ||
                     embed_tail_eq_ci(sub, ".htm"))) {
-            if (s->count >= s->max_specs) { s->truncated = 1; free(sub); break; }
-            snprintf(s->specs[s->count], 1300, "%s=src/%s", path, sub);
-            s->count++;
+            design_scan_push(s, path, sub);
+            if (s->truncated) { free(sub); break; }
         }
         free(sub);
     }
@@ -370,16 +402,33 @@ static void design_scan_impl(design_scan_t *s, const char *dir,
 #endif
 }
 
-int zan_embed_collect_design_html(const char *project_root,
-                                  char (*specs)[1300], int max_specs) {
+int zan_embed_collect_design_html_alloc(const char *project_root,
+                                        char ***out_specs) {
+    if (out_specs) *out_specs = NULL;
+    if (!project_root || !*project_root || !out_specs) return 0;
     char src_dir[1024];
     snprintf(src_dir, sizeof(src_dir), "%s/src", project_root);
     design_scan_t s;
     memset(&s, 0, sizeof(s));
-    s.specs = specs;
+    design_scan_impl(&s, src_dir, "", 1);
+    *out_specs = s.specs;
+    return s.count;
+}
+
+int zan_embed_collect_design_html(const char *project_root,
+                                  char (*specs)[1300], int max_specs) {
+    if (!project_root || !*project_root || !specs || max_specs <= 0) return 0;
+    char src_dir[1024];
+    snprintf(src_dir, sizeof(src_dir), "%s/src", project_root);
+    design_scan_t s;
+    memset(&s, 0, sizeof(s));
     s.max_specs = max_specs;
     design_scan_impl(&s, src_dir, "", 1);
-    return s.truncated ? -1 : s.count;
+    for (int i = 0; i < s.count; i++)
+        snprintf(specs[i], 1300, "%s", s.specs[i]);
+    int ret = s.truncated ? -1 : s.count;
+    zan_embed_free_design_html(s.specs, s.count);
+    return ret;
 }
 
 static int handler_attr_is_event(const char *s, size_t n) {
@@ -469,32 +518,29 @@ int zan_embed_collect_html_handlers_with_embeds(const char *project_root,
                                                 const char *const *embed_specs,
                                                 int embed_spec_count,
                                                 char ***out_names) {
-    static char specs[256][1300];
-    int nd = 0;
-    if (project_root) {
-        nd = zan_embed_collect_design_html(project_root, specs, 256);
-        if (nd < 0) nd = 256;
+    design_scan_t s;
+    memset(&s, 0, sizeof(s));
+    if (project_root && *project_root) {
+        char src_dir[1024];
+        snprintf(src_dir, sizeof(src_dir), "%s/src", project_root);
+        design_scan_impl(&s, src_dir, "", 1);
     }
     /* 运行期 HtmlDocs.Find 也认工作目录/源文件旁的裸名标记：输入所在目录本层 */
-    for (int k = 0; k < extra_count && nd < 256; k++) {
+    s.max_depth = 1;
+    for (int k = 0; k < extra_count; k++) {
         if (!extra_dirs[k]) continue;
-        design_scan_t s;
-        memset(&s, 0, sizeof(s));
-        s.specs = specs + nd;
-        s.max_specs = 256 - nd;
-        s.max_depth = 1;
         design_scan_impl(&s, extra_dirs[k], "", 1);
-        nd += s.count;
     }
     char **names = NULL;
     int count = 0, cap = 0;
-    for (int i = 0; i < nd; i++) {
-        char *eq = strrchr(specs[i], '=');
+    for (int i = 0; i < s.count; i++) {
+        char *eq = strrchr(s.specs[i], '=');
         if (!eq) continue;
         *eq = 0;
-        handler_scan_file(specs[i], &names, &count, &cap);
+        handler_scan_file(s.specs[i], &names, &count, &cap);
         *eq = '=';
     }
+    zan_embed_free_design_html(s.specs, s.count);
     /* 显式 --embed 传入的 .html/.htm（含 "path=alias"）一并纳入事件名保留集。 */
     for (int i = 0; i < embed_spec_count; i++) {
         const char *sp = embed_specs ? embed_specs[i] : NULL;

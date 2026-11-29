@@ -641,16 +641,37 @@ static int pi_realpath(const char *in, char *out, size_t cap) {
  * 应用 using 其命名空间显式选用——与手工注册梯子时代的拉入面一致。 */
 /* 目录项 = (声明包的根目录, 命名空间)：只认声明包自己的文件——同一命名空间
  * 下兄弟包的文件（如 Zan.Gui.Workplace 也写 Gui.Widget）不随目录整体拉入。 */
-static char pi_catalog_ns[64][256];
-static char pi_catalog_pkg[64][1024];
+typedef struct {
+    char ns[256];
+    char pkg[1024];
+} pi_catalog_entry_t;
+
+static pi_catalog_entry_t *pi_catalog_entries = NULL;
 static int pi_catalog_count = -1;
+static int pi_catalog_cap = 0;
+
+static void pi_catalog_push(const char *ns, const char *pkg_real) {
+    if (pi_catalog_count >= pi_catalog_cap) {
+        int ncap = pi_catalog_cap > 0 ? pi_catalog_cap * 2 : 64;
+        pi_catalog_entry_t *ne = (pi_catalog_entry_t *)realloc(
+            pi_catalog_entries, (size_t)ncap * sizeof(*ne));
+        if (!ne) return;
+        pi_catalog_entries = ne;
+        pi_catalog_cap = ncap;
+    }
+    snprintf(pi_catalog_entries[pi_catalog_count].ns,
+             sizeof(pi_catalog_entries[0].ns), "%s", ns);
+    snprintf(pi_catalog_entries[pi_catalog_count].pkg,
+             sizeof(pi_catalog_entries[0].pkg), "%s", pkg_real);
+    pi_catalog_count++;
+}
 
 static void pi_catalog_load(void) {
     if (pi_catalog_count >= 0) return;
     pi_catalog_count = 0;
     if (!package_project_root[0]) return;
-    static char dirs[256][1024];
-    int n = zan_pkg_all_manifest_dirs(package_project_root, dirs, 256);
+    char (*dirs)[1024] = NULL;
+    int n = zan_pkg_all_manifest_dirs_alloc(package_project_root, &dirs);
     for (int i = 0; i < n; i++) {
         char manifest[1100];
         snprintf(manifest, sizeof(manifest), "%s/zan.pkg", dirs[i]);
@@ -662,27 +683,27 @@ static void pi_catalog_load(void) {
             continue;
         }
         const char *c = pkg.catalog;
-        while (*c && pi_catalog_count < 64) {
+        while (*c) {
             while (*c == ' ' || *c == '\t') c++;
             int len = 0;
             while (c[len] && c[len] != ' ' && c[len] != '\t') len++;
             if (len > 0 && len < 255) {
-                char *dst = pi_catalog_ns[pi_catalog_count];
-                for (int k = 0; k < len; k++) dst[k] = c[k] == '.' ? '/' : c[k];
-                dst[len] = 0;
-                snprintf(pi_catalog_pkg[pi_catalog_count], sizeof(pi_catalog_pkg[0]), "%s", pkg_real);
-                pi_catalog_count++;
+                char ns_buf[256];
+                for (int k = 0; k < len; k++) ns_buf[k] = c[k] == '.' ? '/' : c[k];
+                ns_buf[len] = 0;
+                pi_catalog_push(ns_buf, pkg_real);
             }
             c += len;
         }
         zan_pkg_destroy(&pkg);
     }
+    free(dirs);
 }
 
 static int pi_dir_is_catalog(const char *subdir) {
     pi_catalog_load();
     for (int i = 0; i < pi_catalog_count; i++)
-        if (strcmp(pi_catalog_ns[i], subdir) == 0) return 1;
+        if (strcmp(pi_catalog_entries[i].ns, subdir) == 0) return 1;
     return 0;
 }
 
@@ -692,9 +713,9 @@ static int pi_file_is_catalog(const char *subdir, const char *path) {
     if (!pi_realpath(path, real, sizeof(real))) return 0;
     int owned = 0;
     for (int i = 0; i < pi_catalog_count && !owned; i++) {
-        if (strcmp(pi_catalog_ns[i], subdir) != 0) continue;
-        size_t pl = strlen(pi_catalog_pkg[i]);
-        if (strncmp(real, pi_catalog_pkg[i], pl) == 0 && (real[pl] == '/' || real[pl] == '\\'))
+        if (strcmp(pi_catalog_entries[i].ns, subdir) != 0) continue;
+        size_t pl = strlen(pi_catalog_entries[i].pkg);
+        if (strncmp(real, pi_catalog_entries[i].pkg, pl) == 0 && (real[pl] == '/' || real[pl] == '\\'))
             owned = 1;
     }
     if (!owned) return 0;
@@ -705,13 +726,22 @@ static int pi_file_is_catalog(const char *subdir, const char *path) {
 
 /* 被已编译文件（含入口单元）以 using 导入的命名空间。目录「已到达」只说明
  * 有文件被扫描过时提到它，不说明程序在用——目录整体拉入只认这里。 */
-static char pi_live_ns[512][256];
+static char (*pi_live_ns)[256] = NULL;
 static int pi_live_ns_count = 0;
+static int pi_live_ns_cap = 0;
 
 static void pi_ns_live_add(const char *subdir) {
     for (int i = 0; i < pi_live_ns_count; i++)
         if (strcmp(pi_live_ns[i], subdir) == 0) return;
-    if (pi_live_ns_count >= 512 || strlen(subdir) >= sizeof(pi_live_ns[0])) return;
+    if (strlen(subdir) >= sizeof(pi_live_ns[0])) return;
+    if (pi_live_ns_count >= pi_live_ns_cap) {
+        int ncap = pi_live_ns_cap > 0 ? pi_live_ns_cap * 2 : 128;
+        char (*nns)[256] = (char (*)[256])realloc(
+            pi_live_ns, (size_t)ncap * sizeof(*nns));
+        if (!nns) return;
+        pi_live_ns = nns;
+        pi_live_ns_cap = ncap;
+    }
     snprintf(pi_live_ns[pi_live_ns_count++], sizeof(pi_live_ns[0]), "%s", subdir);
 }
 
@@ -831,8 +861,9 @@ static int pi_close_once(const char *stdlib_root) {
 
 static int pi_repair_done = 0;
 
-static pi_name_t *pi_unsatisfied_set[256];
+static pi_name_t **pi_unsatisfied_set = NULL;
 static int pi_unsatisfied_count = 0;
+static int pi_unsatisfied_cap = 0;
 
 static int pi_name_declared_by_scanned(pi_name_t *n) {
   for (pi_dir_t *d = pi_dirs_head; d; d = d->next)
@@ -849,9 +880,15 @@ static int pi_unsatisfied_live_name(void) {
     for (pi_name_t *p = pi_table[b]; p; p = p->next) {
       if (!p->flagged_stdlib || pi_name_declared_by_scanned(p))
         continue;
-      if (pi_unsatisfied_count >=
-          (int)(sizeof(pi_unsatisfied_set) / sizeof(pi_unsatisfied_set[0])))
-        return 1;
+      if (pi_unsatisfied_count >= pi_unsatisfied_cap) {
+        int ncap = pi_unsatisfied_cap > 0 ? pi_unsatisfied_cap * 2 : 256;
+        pi_name_t **nset = (pi_name_t **)realloc(
+            pi_unsatisfied_set, (size_t)ncap * sizeof(*nset));
+        if (!nset)
+          return 1;
+        pi_unsatisfied_set = nset;
+        pi_unsatisfied_cap = ncap;
+      }
       pi_unsatisfied_set[pi_unsatisfied_count++] = p;
     }
   return pi_unsatisfied_count > 0;

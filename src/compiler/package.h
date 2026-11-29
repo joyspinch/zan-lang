@@ -162,6 +162,10 @@ int zan_pkg_all_source_roots(const char *project_dir, char (*out_roots)[1024],
 int zan_pkg_all_manifest_dirs(const char *project_dir, char (*out_dirs)[1024],
                               int max_dirs);
 
+/* 同上，但按需动态扩容返回全部包根目录；调用方负责 free(*out_dirs)。 */
+int zan_pkg_all_manifest_dirs_alloc(const char *project_dir,
+                                    char (**out_dirs)[1024]);
+
 /* 按声明的命名空间访问已安装包文件（忽略物理目录结构） */
 typedef void (*zan_pkg_source_visitor_t)(const char *path, void *context);
 typedef int (*zan_pkg_namespace_probe_t)(const char *path, char *out_ns,
