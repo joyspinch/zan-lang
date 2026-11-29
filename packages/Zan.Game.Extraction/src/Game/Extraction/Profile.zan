@@ -1,0 +1,231 @@
+using System;
+using System.Collections.Generic;
+using System.Json;
+
+namespace Game.Extraction;
+
+// 局外存档：物品 / 网格 / 配装的 JSON 序列化（递归保存胸挂、背包的内部格子）。
+// 读档时按物品 id 从目录重建定义并分配新 uid；目录里已删除的物品会被丢弃。
+public static class ItemCodec {
+    public static JsonValue Item(ItemStack it) {
+        JsonValue o = JsonValue.NewObject();
+        o.PutInt("id", it.Def.Id);
+        if (it.Count != 1) { o.PutInt("n", it.Count); }
+        if (it.Def.Durability > 0) { o.PutDouble("dur", it.Dur); }
+        if (it.Def.Category == ItemCategory.Weapon) { o.PutInt("ld", it.Loaded); o.PutInt("at", it.AmmoTier); }
+        if (it.Def.Uses > 1) { o.PutInt("u", it.UsesLeft); }
+        o.PutInt("x", it.X); o.PutInt("y", it.Y);
+        if (it.Rot) { o.PutBool("r", true); }
+        if (it.Inner != null && it.Inner.Items.Count > 0) { o.Put("in", ItemCodec.Grid(it.Inner)); }
+        return o;
+    }
+
+    public static ItemStack ReadItem(ItemCatalog cat, JsonValue o) {
+        if (o == null || !o.IsObject()) { return null; }
+        int id = o.Int("id", 0);
+        if (!cat.Has(id)) { return null; }
+        ItemStack it = cat.Make(id, o.Int("n", 1));
+        it.Count = o.Int("n", 1);
+        if (it.Def.Durability > 0) { it.Dur = (float)o.Double("dur", it.Dur); }
+        if (it.Def.Category == ItemCategory.Weapon) { it.Loaded = o.Int("ld", it.Loaded); it.AmmoTier = o.Int("at", 0); }
+        if (it.Def.Uses > 1) { it.UsesLeft = o.Int("u", it.UsesLeft); }
+        it.X = o.Int("x", 0); it.Y = o.Int("y", 0); it.Rot = o.Bool("r", false);
+        it.Found = true;
+        JsonValue inner = o.Get("in");
+        if (inner != null && it.Inner != null) { ItemCodec.ReadGridInto(cat, inner, it.Inner); }
+        return it;
+    }
+
+    public static JsonValue Grid(GridInventory g) {
+        JsonValue a = JsonValue.NewArray();
+        for (int i = 0; i < g.Items.Count; i = i + 1) { a.Append(ItemCodec.Item(g.Items[i])); }
+        return a;
+    }
+
+    // 按存档位置摆回；位置失效（格子尺寸变了）时自动找空位，再放不下就丢弃。返回丢弃件数。
+    public static int ReadGridInto(ItemCatalog cat, JsonValue arr, GridInventory g) {
+        int lost = 0;
+        if (arr == null || !arr.IsArray()) { return 0; }
+        for (int i = 0; i < arr.Count(); i = i + 1) {
+            ItemStack it = ItemCodec.ReadItem(cat, arr.At(i));
+            if (it == null) { lost = lost + 1; continue; }
+            if (!g.PlaceAt(it, it.X, it.Y, it.Rot) && !g.Insert(it)) { lost = lost + 1; }
+        }
+        return lost;
+    }
+
+    public static JsonValue LoadoutJson(Loadout v) {
+        JsonValue o = JsonValue.NewObject();
+        JsonValue eq = JsonValue.NewArray();
+        for (int s = 0; s < EquipSlot.Count; s = s + 1) {
+            if (v.Equip[s] == null) { eq.Append(JsonValue.NullVal); } else { eq.Append(ItemCodec.Item(v.Equip[s])); }
+        }
+        o.Put("equip", eq);
+        o.Put("pockets", ItemCodec.Grid(v.Pockets));
+        o.Put("pouch", ItemCodec.Grid(v.Pouch));
+        return o;
+    }
+
+    public static void ReadLoadoutInto(ItemCatalog cat, JsonValue o, Loadout v) {
+        if (o == null || !o.IsObject()) { return; }
+        JsonValue eq = o.Get("equip");
+        if (eq != null && eq.IsArray()) {
+            for (int s = 0; s < EquipSlot.Count && s < eq.Count(); s = s + 1) {
+                ItemStack it = ItemCodec.ReadItem(cat, eq.At(s));
+                v.Equip[s] = (it != null && Loadout.Accepts(s, it.Def)) ? it : null;
+            }
+        }
+        ItemCodec.ReadGridInto(cat, o.Get("pockets"), v.Pockets);
+        ItemCodec.ReadGridInto(cat, o.Get("pouch"), v.Pouch);
+    }
+}
+
+// 玩家档案：钱、仓库、当前配装、战绩。
+public class PlayerProfile {
+    public int Money;
+    public GridInventory Stash;
+    public Loadout Kit;
+    public int Raids;
+    public int Extracts;
+    public int Deaths;
+    public int Kills;
+    public long Earned;       // 累计带出价值
+    public int PocketW; public int PocketH; public int PouchW; public int PouchH;
+
+    public PlayerProfile(int stashW, int stashH, int pocketW, int pocketH, int pouchW, int pouchH) {
+        this.Stash = new GridInventory(stashW, stashH);
+        this.PocketW = pocketW; this.PocketH = pocketH; this.PouchW = pouchW; this.PouchH = pouchH;
+        this.Kit = this.EmptyKit();
+    }
+
+    public Loadout EmptyKit() { return new Loadout(this.PocketW, this.PocketH, this.PouchW, this.PouchH); }
+
+    public string ToJson() {
+        JsonValue o = JsonValue.NewObject();
+        o.PutInt("v", 1);
+        o.PutInt("money", this.Money);
+        o.PutInt("stashW", this.Stash.W); o.PutInt("stashH", this.Stash.H);
+        o.Put("stash", ItemCodec.Grid(this.Stash));
+        o.Put("kit", ItemCodec.LoadoutJson(this.Kit));
+        o.PutInt("raids", this.Raids); o.PutInt("extracts", this.Extracts);
+        o.PutInt("deaths", this.Deaths); o.PutInt("kills", this.Kills);
+        o.PutInt("earned", this.Earned);
+        return o.ToJson();
+    }
+
+    // 读档；格式坏了返回 false（调用方用新档）。
+    public bool FromJson(ItemCatalog cat, string text) {
+        JsonValue o = JsonValue.Parse(text);
+        if (o == null || !o.IsObject()) { return false; }
+        this.Money = o.Int("money", 0);
+        int sw = o.Int("stashW", this.Stash.W); int sh = o.Int("stashH", this.Stash.H);
+        this.Stash = new GridInventory(Math.Max(sw, this.Stash.W), Math.Max(sh, this.Stash.H));
+        ItemCodec.ReadGridInto(cat, o.Get("stash"), this.Stash);
+        this.Kit = this.EmptyKit();
+        ItemCodec.ReadLoadoutInto(cat, o.Get("kit"), this.Kit);
+        this.Raids = o.Int("raids", 0); this.Extracts = o.Int("extracts", 0);
+        this.Deaths = o.Int("deaths", 0); this.Kills = o.Int("kills", 0);
+        this.Earned = (long)o.Double("earned", 0.0);
+        return true;
+    }
+
+    // 进局：交出当前配装（局内直接修改这一份）。
+    public Loadout TakeKitForRaid() {
+        this.Raids = this.Raids + 1;
+        return this.Kit;
+    }
+
+    // 结算：撤离成功整套带回；阵亡/失踪只保留安全箱。返回带回的价值。
+    public int SettleRaid(Loadout raidKit, bool survived, int kills) {
+        this.Kills = this.Kills + kills;
+        int back;
+        if (survived) {
+            this.Kit = raidKit;
+            this.Extracts = this.Extracts + 1;
+            back = raidKit.Value();
+        } else {
+            Loadout k = this.EmptyKit();
+            for (int i = 0; i < raidKit.Pouch.Items.Count; i = i + 1) { k.Pouch.Insert(raidKit.Pouch.Items[i]); }
+            this.Kit = k;
+            this.Deaths = this.Deaths + 1;
+            back = k.Pouch.Value();
+        }
+        this.Earned = this.Earned + back;
+        return back;
+    }
+}
+
+// 商人：按物品价值打折买卖；只收自己经营的类别；货架上的物品无限供应。
+public class TraderDef {
+    public string Key;
+    public string Name;
+    public string Desc;
+    public float SellMul;            // 玩家买入价 = 价值 × SellMul
+    public float BuyMul;             // 玩家卖出价 = 价值 × BuyMul（耐久折算）
+    public List<int> Categories;     // 收购的物品类别（空 = 全收）
+    public List<int> Stock;          // 出售的物品 id
+    public TraderDef() { this.Key = ""; this.Name = ""; this.Desc = ""; this.SellMul = 1.2f; this.BuyMul = 0.5f; this.Categories = new List<int>(); this.Stock = new List<int>(); }
+
+    public bool Accepts(ItemDef d) {
+        if (this.Categories.Count == 0) { return true; }
+        return this.Categories.Contains(d.Category);
+    }
+}
+
+public static class Traders {
+    // 从与物品目录同一个 JSON 读 "traders": [{key,name,desc,sell,buy,cats:["weapon",..],stock:[ids]}]
+    public static List<TraderDef> Load(string json) {
+        List<TraderDef> list = new List<TraderDef>();
+        JsonValue root = JsonValue.Parse(json);
+        if (root == null || !root.IsObject()) { return list; }
+        JsonValue arr = root.Get("traders");
+        if (arr == null || !arr.IsArray()) { return list; }
+        for (int i = 0; i < arr.Count(); i = i + 1) {
+            JsonValue o = arr.At(i);
+            TraderDef t = new TraderDef();
+            t.Key = o.Str("key", ""); t.Name = o.Str("name", t.Key); t.Desc = o.Str("desc", "");
+            t.SellMul = (float)o.Double("sell", 1.2); t.BuyMul = (float)o.Double("buy", 0.5);
+            JsonValue cats = o.Get("cats");
+            if (cats != null && cats.IsArray()) { for (int k = 0; k < cats.Count(); k = k + 1) { t.Categories.Add(ItemCategory.Parse(cats.At(k).AsString(""))); } }
+            JsonValue st = o.Get("stock");
+            if (st != null && st.IsArray()) { for (int k = 0; k < st.Count(); k = k + 1) { t.Stock.Add((int)st.At(k).AsDouble(0.0)); } }
+            list.Add(t);
+        }
+        return list;
+    }
+
+    public static int PriceToBuy(TraderDef t, ItemDef d, int count) {
+        int c = count < 1 ? 1 : count;
+        return (int)MathF.Ceiling(d.Value * c * t.SellMul);
+    }
+
+    // 卖出价：自身价值（耐久折算）× 收购倍率；装着东西的容器不收（先清空）。
+    public static int PriceToSell(TraderDef t, ItemStack it) {
+        if (!t.Accepts(it.Def)) { return 0; }
+        if (it.Inner != null && it.Inner.Items.Count > 0) { return 0; }
+        return (int)(it.SelfValue() * t.BuyMul);
+    }
+
+    // 买：钱够且仓库放得下才成交，返回买到的物品（失败 null）。弹药按一整组（Stack）卖。
+    public static ItemStack Buy(PlayerProfile p, ItemCatalog cat, TraderDef t, int itemId) {
+        if (!t.Stock.Contains(itemId) || !cat.Has(itemId)) { return null; }
+        ItemDef d = cat.Get(itemId);
+        int n = d.Stack > 1 ? d.Stack : 1;
+        int price = Traders.PriceToBuy(t, d, n);
+        if (p.Money < price) { return null; }
+        ItemStack it = cat.Make(itemId, n);
+        if (!p.Stash.Insert(it)) { return null; }
+        p.Money = p.Money - price;
+        return it;
+    }
+
+    // 卖：物品可以在仓库或配装里任意位置；成交返回所得（0 = 不收）。
+    public static int Sell(PlayerProfile p, TraderDef t, ItemStack it) {
+        int price = Traders.PriceToSell(t, it);
+        if (price <= 0) { return 0; }
+        if (p.Stash.Contains(it)) { p.Stash.Remove(it); }
+        else if (!p.Kit.Remove(it)) { return 0; }
+        p.Money = p.Money + price;
+        return price;
+    }
+}

@@ -43,7 +43,14 @@
 - `lootTables` 每项 `[物品 id, 权重]`；`Fill(grid, 容器key, rng, tierBoost)` 中
   `tierBoost` 按稀有度放大权重（高价值区用）。新掉落物 `Found = false`，需要搜索。
 
+## 局外（存档 / 结算 / 商人）
+
+- `PlayerProfile`：钱、仓库网格、当前配装、战绩；`ToJson()` / `FromJson(cat, text)` 往返（胸挂/背包内部格子递归保存，目录删掉的物品读档时丢弃，格子尺寸变化时自动重新摆放）。
+- `TakeKitForRaid()` 进局交出配装；`SettleRaid(kit, survived, kills)`：撤离整套带回，阵亡/失踪只留安全箱。
+- 商人在同一个 JSON 的 `traders` 里：`{"key","name","desc","sell":玩家买价倍率,"buy":玩家卖价倍率,"cats":[收购类别],"stock":[出售物品 id]}`。
+  `Traders.Buy/Sell/PriceToBuy/PriceToSell`；装着东西的容器不收，弹药按整组出售。
+
 ## 测试
 
 `tests/conformance/extraction_inventory.zan`（目录加载、放置/旋转/堆叠、槽位规则、
-取弹、背包操作、固定种子掉落、护甲、撤离读条）、`game_extraction_tycoon.zan`。
+取弹、背包操作、固定种子掉落、护甲、撤离读条）、`extraction_profile.zan`（存档往返、结算、商人）、`game_extraction_tycoon.zan`。
