@@ -324,6 +324,8 @@ typedef struct {
 
 int intel_collect_inlay_hints(intellisense_t *is, const char *content, size_t len,
                              intel_inlay_hint_t *hints, int max_hints);
+int intel_collect_inlay_hints_all(intellisense_t *is, const char *content, size_t len,
+                                 intel_inlay_hint_t **out_hints);
 
 #ifdef __cplusplus
 }

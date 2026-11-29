@@ -2929,9 +2929,45 @@ static void handle_definition(lsp_server_t *s, json_value *id,
   send_response(s, id, loc);
 }
 
+typedef struct {
+  size_t inline_buf[512];
+  size_t *data;
+  int count;
+  int cap;
+} lsp_off_vec_t;
+
+static void lsp_off_vec_init(lsp_off_vec_t *v) {
+  v->data = v->inline_buf;
+  v->count = 0;
+  v->cap = (int)(sizeof(v->inline_buf) / sizeof(v->inline_buf[0]));
+}
+
+static void lsp_off_vec_push(lsp_off_vec_t *v, size_t off) {
+  if (v->count >= v->cap) {
+    int ncap = v->cap * 2;
+    size_t *grown = (v->data == v->inline_buf)
+                        ? (size_t *)malloc((size_t)ncap * sizeof(size_t))
+                        : (size_t *)realloc(v->data, (size_t)ncap * sizeof(size_t));
+    if (!grown)
+      return;
+    if (v->data == v->inline_buf)
+      memcpy(grown, v->inline_buf, (size_t)v->count * sizeof(size_t));
+    v->data = grown;
+    v->cap = ncap;
+  }
+  v->data[v->count++] = off;
+}
+
+static void lsp_off_vec_free(lsp_off_vec_t *v) {
+  if (v->data && v->data != v->inline_buf)
+    free(v->data);
+  v->data = NULL;
+  v->count = 0;
+  v->cap = 0;
+}
+
 static void scan_string_refs(const char *text, size_t *ip, const char *word,
-                             size_t wlen, size_t *offsets, int *count, int max,
-                             int depth) {
+                             size_t wlen, lsp_off_vec_t *out, int depth) {
   size_t i = *ip;
   char q = text[i];
   bool interp = false;
@@ -2982,7 +3018,7 @@ static void scan_string_refs(const char *text, size_t *ip, const char *word,
       continue;
     }
     if (d == '"' || d == '\'') {
-      scan_string_refs(text, &i, word, wlen, offsets, count, max, depth + 1);
+      scan_string_refs(text, &i, word, wlen, out, depth + 1);
       continue;
     }
     if (!fmt && (d == ':' || d == ',')) {
@@ -2994,8 +3030,8 @@ static void scan_string_refs(const char *text, size_t *ip, const char *word,
       size_t j = i;
       while (text[j] && is_ident_char(text[j]))
         j++;
-      if ((j - i) == wlen && strncmp(text + i, word, wlen) == 0 && *count < max)
-        offsets[(*count)++] = i;
+      if ((j - i) == wlen && strncmp(text + i, word, wlen) == 0)
+        lsp_off_vec_push(out, i);
       i = j;
       continue;
     }
@@ -3006,14 +3042,13 @@ static void scan_string_refs(const char *text, size_t *ip, const char *word,
   *ip = i;
 }
 
-static int find_text_references(const char *text, const char *word,
-                                size_t *offsets, int max) {
-  int count = 0;
+static int find_text_references_vec(const char *text, const char *word,
+                                    lsp_off_vec_t *out) {
   size_t wlen = strlen(word);
   if (wlen == 0)
     return 0;
   size_t i = 0;
-  while (text[i] && count < max) {
+  while (text[i]) {
     char c = text[i];
     if (c == '/' && text[i + 1] == '/') {
       i += 2;
@@ -3030,7 +3065,7 @@ static int find_text_references(const char *text, const char *word,
       continue;
     }
     if (c == '"' || c == '\'') {
-      scan_string_refs(text, &i, word, wlen, offsets, &count, max, 0);
+      scan_string_refs(text, &i, word, wlen, out, 0);
       continue;
     }
     if (is_ident_char(c) && (i == 0 || !is_ident_char(text[i - 1]))) {
@@ -3038,13 +3073,13 @@ static int find_text_references(const char *text, const char *word,
       while (text[j] && is_ident_char(text[j]))
         j++;
       if ((j - i) == wlen && strncmp(text + i, word, wlen) == 0)
-        offsets[count++] = i;
+        lsp_off_vec_push(out, i);
       i = j;
       continue;
     }
     i++;
   }
-  return count;
+  return out->count;
 }
 
 static char *read_file_all(const char *path) {
@@ -3119,11 +3154,12 @@ static bool uri_is_open(lsp_server_t *s, const char *uri) {
 
 static int add_locations(json_value *arr, const char *uri, const char *text,
                          const char *word, int lo, int hi) {
-  size_t offsets[512];
-  int n = find_text_references(text, word, offsets, 512);
+  lsp_off_vec_t offsets;
+  lsp_off_vec_init(&offsets);
+  int n = find_text_references_vec(text, word, &offsets);
   for (int i = 0; i < n; i++) {
     int rl, rc;
-    offset_to_linecol(text, (int)offsets[i], &rl, &rc);
+    offset_to_linecol(text, (int)offsets.data[i], &rl, &rc);
     if (lo >= 0 && (rl < lo || rl > hi))
       continue;
     json_value *loc = json_new_obj();
@@ -3140,6 +3176,7 @@ static int add_locations(json_value *arr, const char *uri, const char *text,
     json_obj_set(loc, "range", range);
     json_arr_add(arr, loc);
   }
+  lsp_off_vec_free(&offsets);
   return n;
 }
 
@@ -3396,13 +3433,14 @@ static int add_scoped_locations(json_value *arr, const char *doc_uri,
                                 const char *text, intellisense_t *de,
                                 intellisense_t *project, const sym_target_t *t,
                                 bool include_decl) {
-  size_t offsets[512];
-  int n = find_text_references(text, t->word, offsets, 512);
+  lsp_off_vec_t offsets;
+  lsp_off_vec_init(&offsets);
+  int n = find_text_references_vec(text, t->word, &offsets);
   int added = 0;
   for (int i = 0; i < n; i++) {
     int rl, rc;
-    offset_to_linecol(text, (int)offsets[i], &rl, &rc);
-    if (!occurrence_matches(t, text, de, project, doc_uri, offsets[i], rl, rc))
+    offset_to_linecol(text, (int)offsets.data[i], &rl, &rc);
+    if (!occurrence_matches(t, text, de, project, doc_uri, offsets.data[i], rl, rc))
       continue;
     if (!include_decl && sym_target_is_decl(t, doc_uri, rl, rc))
       continue;
@@ -3421,6 +3459,7 @@ static int add_scoped_locations(json_value *arr, const char *doc_uri,
     json_arr_add(arr, loc);
     added++;
   }
+  lsp_off_vec_free(&offsets);
   return added;
 }
 
@@ -4241,14 +4280,17 @@ static void handle_document_symbol(lsp_server_t *s, json_value *id,
 
 static json_value *rename_edits_for(const char *text, const char *word,
                                     const char *new_name, int lo, int hi) {
-  size_t offsets[512];
-  int n = find_text_references(text, word, offsets, 512);
-  if (n == 0)
+  lsp_off_vec_t offsets;
+  lsp_off_vec_init(&offsets);
+  int n = find_text_references_vec(text, word, &offsets);
+  if (n == 0) {
+    lsp_off_vec_free(&offsets);
     return NULL;
+  }
   json_value *edits = json_new_arr();
   for (int i = 0; i < n; i++) {
     int rl, rc;
-    offset_to_linecol(text, (int)offsets[i], &rl, &rc);
+    offset_to_linecol(text, (int)offsets.data[i], &rl, &rc);
     if (lo >= 0 && (rl < lo || rl > hi))
       continue;
     json_value *edit = json_new_obj();
@@ -4265,6 +4307,7 @@ static json_value *rename_edits_for(const char *text, const char *word,
     json_obj_set(edit, "newText", json_new_str(new_name));
     json_arr_add(edits, edit);
   }
+  lsp_off_vec_free(&offsets);
   return edits;
 }
 
@@ -4273,14 +4316,15 @@ static json_value *scoped_rename_edits(const char *doc_uri, const char *text,
                                        intellisense_t *project,
                                        const sym_target_t *t,
                                        const char *new_name) {
-  size_t offsets[512];
-  int n = find_text_references(text, t->word, offsets, 512);
+  lsp_off_vec_t offsets;
+  lsp_off_vec_init(&offsets);
+  int n = find_text_references_vec(text, t->word, &offsets);
   json_value *edits = NULL;
   for (int i = 0; i < n; i++) {
     int rl, rc;
-    offset_to_linecol(text, (int)offsets[i], &rl, &rc);
+    offset_to_linecol(text, (int)offsets.data[i], &rl, &rc);
     bool keep =
-        occurrence_matches(t, text, de, project, doc_uri, offsets[i], rl, rc);
+        occurrence_matches(t, text, de, project, doc_uri, offsets.data[i], rl, rc);
     if (!keep)
       continue;
     if (!edits)
@@ -4299,6 +4343,7 @@ static json_value *scoped_rename_edits(const char *doc_uri, const char *text,
     json_obj_set(edit, "newText", json_new_str(new_name));
     json_arr_add(edits, edit);
   }
+  lsp_off_vec_free(&offsets);
   return edits;
 }
 
@@ -4691,11 +4736,12 @@ static void handle_document_highlight(lsp_server_t *s, json_value *id,
           lo = ms < dl ? ms : dl;
           hi = me;
         }
-        size_t offs[512];
-        int n = find_text_references(doc->text, word, offs, 512);
+        lsp_off_vec_t offs;
+        lsp_off_vec_init(&offs);
+        int n = find_text_references_vec(doc->text, word, &offs);
         for (int i = 0; i < n; i++) {
           int rl, rc;
-          offset_to_linecol(doc->text, (int)offs[i], &rl, &rc);
+          offset_to_linecol(doc->text, (int)offs.data[i], &rl, &rc);
           if (lo >= 0 && (rl < lo || rl > hi))
             continue;
           json_value *hl = json_new_obj();
@@ -4712,6 +4758,7 @@ static void handle_document_highlight(lsp_server_t *s, json_value *id,
           json_obj_set(hl, "kind", json_new_num(1)); /* Text */
           json_arr_add(result, hl);
         }
+        lsp_off_vec_free(&offs);
       }
     }
   }
@@ -5149,9 +5196,9 @@ static void handle_inlay_hint(lsp_server_t *s, json_value *id,
   }
 
   intellisense_t *is = doc_intel_for(s, uri);
-  intel_inlay_hint_t hints[256];
+  intel_inlay_hint_t *hints = NULL;
   int count =
-      intel_collect_inlay_hints(is, doc->text, strlen(doc->text), hints, 256);
+      intel_collect_inlay_hints_all(is, doc->text, strlen(doc->text), &hints);
 
   json_value *arr = json_new_arr();
   for (int i = 0; i < count; i++) {
@@ -5169,6 +5216,7 @@ static void handle_inlay_hint(lsp_server_t *s, json_value *id,
     }
     json_arr_add(arr, item);
   }
+  free(hints);
   send_response(s, id, arr);
 }
 

@@ -3623,13 +3623,39 @@ char *intel_organize_usings(intellisense_t *is, const char *content, size_t len,
     return buf;
 }
 
-int intel_collect_inlay_hints(intellisense_t *is, const char *content, size_t len,
-                             intel_inlay_hint_t *hints, int max_hints) {
-    if (!content || len == 0 || !hints || max_hints <= 0) return 0;
-    int count = 0;
+typedef struct {
+    intel_inlay_hint_t *items;
+    int count;
+    int cap;
+    int max_limit; /* > 0: caller-provided fixed buffer; <= 0: dynamic heap */
+} inlay_hint_sink_t;
+
+static intel_inlay_hint_t *inlay_sink_push(inlay_hint_sink_t *s) {
+    if (s->max_limit > 0) {
+        if (s->count >= s->max_limit) return NULL;
+        return &s->items[s->count++];
+    }
+    if (s->count >= s->cap) {
+        int next = s->cap ? s->cap * 2 : 64;
+        intel_inlay_hint_t *grown = (intel_inlay_hint_t *)realloc(
+            s->items, (size_t)next * sizeof(intel_inlay_hint_t));
+        if (!grown) return NULL;
+        s->items = grown;
+        s->cap = next;
+    }
+    return &s->items[s->count++];
+}
+
+static bool inlay_sink_full(const inlay_hint_sink_t *s) {
+    return s->max_limit > 0 && s->count >= s->max_limit;
+}
+
+static int intel_collect_inlay_hints_impl(intellisense_t *is, const char *content, size_t len,
+                                         inlay_hint_sink_t *sink) {
+    if (!content || len == 0 || !sink) return 0;
 
     if (is) {
-        for (int i = 0; i < is->symbol_count && count < max_hints; i++) {
+        for (int i = 0; i < is->symbol_count && !inlay_sink_full(sink); i++) {
             isym_t *sym = &is->symbols[i];
             if (sym->kind == ISYM_VARIABLE && sym->type_name[0] &&
                 strcmp(sym->type_name, "var") != 0 && strcmp(sym->type_name, "void") != 0) {
@@ -3648,7 +3674,8 @@ int intel_collect_inlay_hints(intellisense_t *is, const char *content, size_t le
                         const char *name_pos = strstr(var_pos + 4, sym->name);
                         if (name_pos && name_pos < le) {
                             int col = (int)(name_pos - p) + (int)strlen(sym->name);
-                            intel_inlay_hint_t *h = &hints[count++];
+                            intel_inlay_hint_t *h = inlay_sink_push(sink);
+                            if (!h) break;
                             h->line = sym->line;
                             h->col = col;
                             h->kind = 1;
@@ -3660,13 +3687,13 @@ int intel_collect_inlay_hints(intellisense_t *is, const char *content, size_t le
         }
     }
 
-    if (is && count < max_hints) {
+    if (is && !inlay_sink_full(sink)) {
         const char *p = content;
         const char *end = content + len;
         int line_num = 0;
         const char *line_start = p;
 
-        while (p < end && count < max_hints) {
+        while (p < end && !inlay_sink_full(sink)) {
             if (*p == '\n') {
                 line_num++;
                 p++;
@@ -3724,10 +3751,12 @@ int intel_collect_inlay_hints(intellisense_t *is, const char *content, size_t le
                         const char *sig_paren = strchr(method_sym->signature, '(');
                         if (sig_paren) {
                             sig_paren++;
-                            char pnames[8][64];
+                            char pnames_inline[16][64];
+                            char (*pnames)[64] = pnames_inline;
+                            int pcap = 16;
                             int pcount = 0;
                             const char *sp = sig_paren;
-                            while (*sp && *sp != ')' && pcount < 8) {
+                            while (*sp && *sp != ')') {
                                 while (*sp == ' ' || *sp == '\t') sp++;
                                 if (!*sp || *sp == ')') break;
                                 while (*sp && *sp != ' ' && *sp != ')' && *sp != ',') sp++;
@@ -3736,6 +3765,17 @@ int intel_collect_inlay_hints(intellisense_t *is, const char *content, size_t le
                                 while (*sp && *sp != ',' && *sp != ')' && *sp != ' ') sp++;
                                 int pnl = (int)(sp - pn_s);
                                 if (pnl > 0 && pnl < 63) {
+                                    if (pcount >= pcap) {
+                                        int ncap = pcap * 2;
+                                        char (*grown)[64] = (pnames == pnames_inline)
+                                            ? (char (*)[64])malloc((size_t)ncap * sizeof(*pnames))
+                                            : (char (*)[64])realloc(pnames, (size_t)ncap * sizeof(*pnames));
+                                        if (!grown) break;
+                                        if (pnames == pnames_inline)
+                                            memcpy(grown, pnames_inline, (size_t)pcount * sizeof(*pnames));
+                                        pnames = grown;
+                                        pcap = ncap;
+                                    }
                                     memcpy(pnames[pcount], pn_s, (size_t)pnl);
                                     pnames[pcount][pnl] = '\0';
                                     pcount++;
@@ -3747,12 +3787,13 @@ int intel_collect_inlay_hints(intellisense_t *is, const char *content, size_t le
                             const char *arg_p = peek + 1;
                             int arg_idx = 0;
                             int paren_lvl = 1;
-                            while (arg_p < end && paren_lvl > 0 && arg_idx < pcount && count < max_hints) {
+                            while (arg_p < end && paren_lvl > 0 && arg_idx < pcount && !inlay_sink_full(sink)) {
                                 while (arg_p < end && (*arg_p == ' ' || *arg_p == '\t')) arg_p++;
                                 if (arg_p >= end || *arg_p == ')') break;
 
                                 int arg_col = (int)(arg_p - line_start);
-                                intel_inlay_hint_t *h = &hints[count++];
+                                intel_inlay_hint_t *h = inlay_sink_push(sink);
+                                if (!h) break;
                                 h->line = line_num;
                                 h->col = arg_col;
                                 h->kind = 2;
@@ -3774,6 +3815,7 @@ int intel_collect_inlay_hints(intellisense_t *is, const char *content, size_t le
                                     arg_p++;
                                 }
                             }
+                            if (pnames != pnames_inline) free(pnames);
                             p = arg_p;
                             continue;
                         }
@@ -3784,6 +3826,23 @@ int intel_collect_inlay_hints(intellisense_t *is, const char *content, size_t le
         }
     }
 
-    return count;
+    return sink->count;
+}
+
+int intel_collect_inlay_hints(intellisense_t *is, const char *content, size_t len,
+                             intel_inlay_hint_t *hints, int max_hints) {
+    if (!hints || max_hints <= 0) return 0;
+    inlay_hint_sink_t sink = {hints, 0, max_hints, max_hints};
+    return intel_collect_inlay_hints_impl(is, content, len, &sink);
+}
+
+int intel_collect_inlay_hints_all(intellisense_t *is, const char *content, size_t len,
+                                 intel_inlay_hint_t **out_hints) {
+    if (!out_hints) return 0;
+    *out_hints = NULL;
+    inlay_hint_sink_t sink = {NULL, 0, 0, 0};
+    int n = intel_collect_inlay_hints_impl(is, content, len, &sink);
+    *out_hints = sink.items;
+    return n;
 }
 
