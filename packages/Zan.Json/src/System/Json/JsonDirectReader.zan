@@ -1,0 +1,363 @@
+using System;
+
+namespace System.Json;
+
+// Zero-tape single-pass streaming reader for flat typed JSON objects.
+// Operates directly on the UTF-8 source string without renting JsonScratch,
+// copying the payload, allocating JsonDoc, or constructing JsonSlot/JsonPair tapes.
+// Returns null on any complex construct (nested containers, string escapes, duplicate keys,
+// type coercions, or malformed syntax) so the caller falls back cleanly to JsonDoc.
+internal class JsonDirectReader {
+    private static int SkipWs(string json, int pos, int len) {
+        while (pos < len) {
+            int c = json[pos] & 255;
+            if (c != 32 && c != 9 && c != 10 && c != 13) { return pos; }
+            pos = pos + 1;
+        }
+        return pos;
+    }
+
+    // Scan a plain JSON string starting AFTER the opening quote.
+    // Returns index of closing quote, or -1 if escape/control/EOF is encountered.
+    private static int ScanPlainString(string json, int pos, int len) {
+        while (pos < len) {
+            int b = json[pos] & 255;
+            if (b == 34) { return pos; }
+            if (b < 32 || b == 92) { return -1; }
+            pos = pos + 1;
+        }
+        return -1;
+    }
+
+    // Parse strict RFC 8259 integer (up to 18 digits, no frac/exp).
+    // Returns new pos (> start), or -1 on float/overflow/syntax error.
+    private static int TryParseInt64(string json, int pos, int len, out long value) {
+        value = 0L;
+        if (pos >= len) { return -1; }
+        bool neg = false;
+        if ((json[pos] & 255) == 45) {
+            neg = true;
+            pos = pos + 1;
+            if (pos >= len) { return -1; }
+        }
+        int first = (json[pos] & 255) - 48;
+        if (first < 0 || first > 9) { return -1; }
+        pos = pos + 1;
+        long acc = (long)first;
+        if (first == 0) {
+            if (pos < len) {
+                int next = json[pos] & 255;
+                if ((next >= 48 && next <= 57) || next == 46 || next == 101 || next == 69) {
+                    return -1;
+                }
+            }
+            return pos;
+        }
+        int digits = 1;
+        while (pos < len) {
+            int b = json[pos] & 255;
+            int d = b - 48;
+            if (d < 0 || d > 9) {
+                if (b == 46 || b == 101 || b == 69) { return -1; }
+                break;
+            }
+            if (digits >= 18) { return -1; }
+            acc = acc * 10L + (long)d;
+            digits = digits + 1;
+            pos = pos + 1;
+        }
+        value = neg ? (0L - acc) : acc;
+        return pos;
+    }
+
+    // Parse strict RFC 8259 number to double (bit-identical to JsonDoc.DoubleInRange).
+    // Returns new pos (> start), or -1 on invalid syntax.
+    private static int TryParseDouble(string json, int pos, int len, out double value) {
+        value = 0.0;
+        if (pos >= len) { return -1; }
+        bool neg = false;
+        if ((json[pos] & 255) == 45) {
+            neg = true;
+            pos = pos + 1;
+            if (pos >= len) { return -1; }
+        }
+        int first = (json[pos] & 255) - 48;
+        if (first < 0 || first > 9) { return -1; }
+        pos = pos + 1;
+        long mant = (long)first;
+        int exp10 = 0;
+        bool roundUp = false;
+        if (first == 0) {
+            if (pos < len) {
+                int nx = json[pos] & 255;
+                if (nx >= 48 && nx <= 57) { return -1; }
+            }
+        } else {
+            while (pos < len) {
+                int d = (json[pos] & 255) - 48;
+                if (d < 0 || d > 9) { break; }
+                if (mant < 100000000000000000L) {
+                    mant = mant * 10L + (long)d;
+                } else {
+                    if (!roundUp && d >= 5) { roundUp = true; }
+                    exp10 = exp10 + 1;
+                }
+                pos = pos + 1;
+            }
+        }
+        if (pos < len && (json[pos] & 255) == 46) {
+            pos = pos + 1;
+            if (pos >= len) { return -1; }
+            int fd = (json[pos] & 255) - 48;
+            if (fd < 0 || fd > 9) { return -1; }
+            while (pos < len) {
+                int d = (json[pos] & 255) - 48;
+                if (d < 0 || d > 9) { break; }
+                if (mant < 100000000000000000L) {
+                    mant = mant * 10L + (long)d;
+                    exp10 = exp10 - 1;
+                } else {
+                    if (!roundUp && d >= 5) { roundUp = true; }
+                }
+                pos = pos + 1;
+            }
+        }
+        if (pos < len) {
+            int ec = json[pos] & 255;
+            if (ec == 101 || ec == 69) {
+                pos = pos + 1;
+                bool eneg = false;
+                if (pos < len) {
+                    int sc = json[pos] & 255;
+                    if (sc == 45) { eneg = true; pos = pos + 1; }
+                    else if (sc == 43) { pos = pos + 1; }
+                }
+                if (pos >= len) { return -1; }
+                int ed = (json[pos] & 255) - 48;
+                if (ed < 0 || ed > 9) { return -1; }
+                int ex = 0;
+                while (pos < len) {
+                    int d = (json[pos] & 255) - 48;
+                    if (d < 0 || d > 9) { break; }
+                    if (ex < 100000000) { ex = ex * 10 + d; }
+                    pos = pos + 1;
+                }
+                if (eneg) { exp10 = exp10 - ex; } else { exp10 = exp10 + ex; }
+            }
+        }
+        if (roundUp) { mant = mant + 1L; }
+        double v = (double)mant;
+        if (exp10 != 0) {
+            int e = exp10;
+            if (e > 350) { e = 350; }
+            else if (e < -350) { e = -350; }
+            while (e > 22) { v = v * 1e22; e = e - 22; }
+            while (e < -22) { v = v / 1e22; e = e + 22; }
+            if (e >= 0) {
+                v = v * JsonValue.Pow10Tab[e];
+            } else {
+                v = v / JsonValue.Pow10Tab[0 - e];
+            }
+        }
+        if (neg) {
+            value = v == 0.0 ? -0.0 : (0.0 - v);
+        } else {
+            value = v;
+        }
+        return pos;
+    }
+
+    // Skip an unmapped scalar value (plain string, bool, null, strict number).
+    private static int TrySkipScalar(string json, int pos, int len) {
+        if (pos >= len) { return -1; }
+        int c = json[pos] & 255;
+        if (c == 34) {
+            int end = JsonDirectReader.ScanPlainString(json, pos + 1, len);
+            return end < 0 ? -1 : end + 1;
+        }
+        if (c == 116) {
+            if (pos + 4 <= len && (json[pos + 1] & 255) == 114 && (json[pos + 2] & 255) == 117 && (json[pos + 3] & 255) == 101) {
+                return pos + 4;
+            }
+            return -1;
+        }
+        if (c == 102) {
+            if (pos + 5 <= len && (json[pos + 1] & 255) == 97 && (json[pos + 2] & 255) == 108 && (json[pos + 3] & 255) == 115 && (json[pos + 4] & 255) == 101) {
+                return pos + 5;
+            }
+            return -1;
+        }
+        if (c == 110) {
+            if (pos + 4 <= len && (json[pos + 1] & 255) == 117 && (json[pos + 2] & 255) == 108 && (json[pos + 3] & 255) == 108) {
+                return pos + 4;
+            }
+            return -1;
+        }
+        if (c == 45 || (c >= 48 && c <= 57)) {
+            double ignored = 0.0;
+            return JsonDirectReader.TryParseDouble(json, pos, len, out ignored);
+        }
+        return -1;
+    }
+
+    internal static object TryDeserializeObject(string json, TypeInfo ti, JsonTypeMapping mapping) {
+        nint ptr = (nint)json;
+        int len = json.Length;
+        int pos = 0;
+        if (pos < len && (json[pos] & 255) != 123) {
+            pos = JsonDirectReader.SkipWs(json, pos, len);
+        }
+        if (pos >= len || (json[pos] & 255) != 123) { return null; }
+        pos = pos + 1;
+        if (pos < len) {
+            int c0 = json[pos] & 255;
+            if (c0 == 32 || c0 == 9 || c0 == 10 || c0 == 13) {
+                pos = JsonDirectReader.SkipWs(json, pos, len);
+            }
+        }
+        if (pos >= len) { return null; }
+
+        object obj = ti.CreateInstance();
+        JsonMemberMapping[] fields = mapping.FieldArray;
+        int fieldCount = fields.Length;
+        long seenMask = 0L;
+        int hint = 0;
+
+        if ((json[pos] & 255) == 125) {
+            pos = pos + 1;
+        } else {
+            while (true) {
+                if (pos >= len || (json[pos] & 255) != 34) { return null; }
+                int kStart = pos + 1;
+                int kEnd = JsonDirectReader.ScanPlainString(json, kStart, len);
+                if (kEnd < 0) { return null; }
+                int kLen = kEnd - kStart;
+                pos = kEnd + 1;
+                if (pos < len && (json[pos] & 255) != 58) {
+                    pos = JsonDirectReader.SkipWs(json, pos, len);
+                }
+                if (pos >= len || (json[pos] & 255) != 58) { return null; }
+                pos = pos + 1;
+                if (pos < len) {
+                    int cw = json[pos] & 255;
+                    if (cw == 32 || cw == 9 || cw == 10 || cw == 13) {
+                        pos = JsonDirectReader.SkipWs(json, pos, len);
+                    }
+                }
+                if (pos >= len) { return null; }
+
+                int matchIdx = -1;
+                if (hint < fieldCount) {
+                    string hName = fields[hint].JsonName;
+                    if (hName.Length == kLen && (kLen == 0 || NativeMemory.SequenceEqual(ptr + (nint)kStart, (nint)hName, kLen))) {
+                        matchIdx = hint;
+                        hint = hint + 1;
+                    }
+                }
+                if (matchIdx < 0) {
+                    matchIdx = mapping.FindField(ptr, json, kStart, kLen);
+                    if (matchIdx >= 0) { hint = matchIdx + 1; }
+                }
+
+                if (matchIdx < 0) {
+                    pos = JsonDirectReader.TrySkipScalar(json, pos, len);
+                    if (pos < 0) { return null; }
+                } else {
+                    long bit = 1L << matchIdx;
+                    if ((seenMask & bit) != 0L) { return null; }
+                    seenMask = seenMask | bit;
+
+                    JsonMemberMapping field = fields[matchIdx];
+                    int vc = json[pos] & 255;
+                    if (vc == 110) {
+                        if (pos + 4 <= len && (json[pos + 1] & 255) == 117 && (json[pos + 2] & 255) == 108 && (json[pos + 3] & 255) == 108) {
+                            pos = pos + 4;
+                        } else {
+                            return null;
+                        }
+                    } else {
+                        JsonMemberKind kind = field.Kind;
+                        int fidx = field.FieldIndex;
+                        if (kind == JsonMemberKind.String) {
+                            if (vc != 34) { return null; }
+                            int vStart = pos + 1;
+                            int vEnd = JsonDirectReader.ScanPlainString(json, vStart, len);
+                            if (vEnd < 0) { return null; }
+                            string sv = vEnd == vStart ? "" : json.Substring(vStart, vEnd - vStart);
+                            obj.SetFieldStringAt(fidx, sv);
+                            pos = vEnd + 1;
+                        } else if (kind == JsonMemberKind.Int || kind == JsonMemberKind.UnsignedInt) {
+                            long iv = 0L;
+                            pos = JsonDirectReader.TryParseInt64(json, pos, len, out iv);
+                            if (pos < 0) { return null; }
+                            obj.SetFieldIntAt(fidx, (int)iv);
+                        } else if (kind == JsonMemberKind.Long || kind == JsonMemberKind.UnsignedLong) {
+                            long lv = 0L;
+                            pos = JsonDirectReader.TryParseInt64(json, pos, len, out lv);
+                            if (pos < 0) { return null; }
+                            obj.SetFieldLongAt(fidx, lv);
+                        } else if (kind == JsonMemberKind.Double) {
+                            double dv = 0.0;
+                            pos = JsonDirectReader.TryParseDouble(json, pos, len, out dv);
+                            if (pos < 0) { return null; }
+                            obj.SetFieldDoubleAt(fidx, dv);
+                        } else if (kind == JsonMemberKind.Bool) {
+                            if (vc == 116 && pos + 4 <= len && (json[pos + 1] & 255) == 114 && (json[pos + 2] & 255) == 117 && (json[pos + 3] & 255) == 101) {
+                                obj.SetFieldBoolAt(fidx, true);
+                                pos = pos + 4;
+                            } else if (vc == 102 && pos + 5 <= len && (json[pos + 1] & 255) == 97 && (json[pos + 2] & 255) == 108 && (json[pos + 3] & 255) == 115 && (json[pos + 4] & 255) == 101) {
+                                obj.SetFieldBoolAt(fidx, false);
+                                pos = pos + 5;
+                            } else {
+                                return null;
+                            }
+                        } else {
+                            return null;
+                        }
+                    }
+                }
+
+                if (pos < len) {
+                    int s0 = json[pos] & 255;
+                    if (s0 != 44 && s0 != 125) {
+                        pos = JsonDirectReader.SkipWs(json, pos, len);
+                    }
+                }
+                if (pos >= len) { return null; }
+                int sep = json[pos] & 255;
+                if (sep == 44) {
+                    pos = pos + 1;
+                    if (pos < len && (json[pos] & 255) != 34) {
+                        pos = JsonDirectReader.SkipWs(json, pos, len);
+                    }
+                    continue;
+                }
+                if (sep == 125) {
+                    pos = pos + 1;
+                    break;
+                }
+                return null;
+            }
+        }
+
+        if (pos < len) {
+            pos = JsonDirectReader.SkipWs(json, pos, len);
+            if (pos != len) { return null; }
+        }
+
+        if ((mapping.HasRequired || mapping.HasDefaults) && seenMask != mapping.AllFieldsMask) {
+            for (int i = 0; i < fieldCount; i = i + 1) {
+                if ((seenMask & (1L << i)) == 0L) {
+                    JsonMemberMapping field = fields[i];
+                    if (field.Required) {
+                        throw new Exception("Missing required JSON property: " + field.JsonName);
+                    }
+                    if (field.DefaultValue.Length > 0) {
+                        Json.SetDefaultAt(obj, field.FieldIndex, field.Kind, field.DefaultValue);
+                    }
+                }
+            }
+        }
+        return obj;
+    }
+}
