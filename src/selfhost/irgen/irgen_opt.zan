@@ -20,9 +20,7 @@ partial class Irgen {
         if (ty == null || ty.ival != 0 || IsNullable(ty) || IsErasedType(ty)) { return false; }
         if (ty.kids != null && ty.kids.Count > 0) { return false; }
         string cn = ty.sval;
-        if (cn == null || cn == "" || cn == "Vector128" || cn == "Vector256"
-            || cn == "Decimal" || cn == "decimal" || cn == "Span"
-            || cn == "ReadOnlySpan" || cn == "StringView") { return false; }
+        if (cn == null || cn == "" || IsDecimal(ty) || MapType(ty) != "%" + cn + "*") { return false; }
         Node decl = binder.FindType(cn);
         if (decl == null || decl.kind != AK.StructDecl() || decl.layoutExplicit) { return false; }
         if (TParams(decl).Count > 0) { return false; }
@@ -423,42 +421,35 @@ partial class Irgen {
             || nm == "zlocal_dtor_obj";
     }
 
-    bool IsKnownNounwindExtern(string nm) {
-        if (nm.Length >= 5 && nm.Substring(0, 5) == "llvm.") { return true; }
-        if (nm == "malloc" || nm == "calloc" || nm == "realloc" || nm == "free"
-            || nm == "memcpy" || nm == "memmove" || nm == "memset" || nm == "memcmp"
-            || nm == "strlen" || nm == "strcmp" || nm == "strncmp" || nm == "strchr"
-            || nm == "strstr" || nm == "strcasecmp" || nm == "_stricmp"
-            || nm == "snprintf" || nm == "printf" || nm == "fprintf"
-            || nm == "puts" || nm == "putchar" || nm == "fflush") { return true; }
-        if (nm == "sin" || nm == "cos" || nm == "tan" || nm == "asin" || nm == "acos"
-            || nm == "atan" || nm == "atan2" || nm == "sqrt" || nm == "pow"
-            || nm == "exp" || nm == "log" || nm == "log10" || nm == "log2"
-            || nm == "fabs" || nm == "floor" || nm == "ceil" || nm == "round"
-            || nm == "trunc" || nm == "fmod") { return true; }
-        if (nm == "zan_rt_alloc_add" || nm == "zan_task_profile_alloc_add"
-            || nm == "zan_rt_weak_destroy_begin"
-            || nm == "zan_rt_weak_nil_all" || nm == "zan_rt_weak_load" || nm == "zan_rt_weak_store"
-            || nm == "zan_rt_defer_push" || nm == "zan_rt_defer_pending"
-            || nm == "zan_rt_defer_drain" || nm == "zan_rt_soft_scratch"
-            || nm == "zan_rt_soft_note" || nm == "zan_rt_guard_fail3"
-            || nm == "zan_rt_hdr_readable" || nm == "zan_rt_eprint_line"
-            || nm == "zan_utf8_argv" || nm == "__acrt_iob_func" || nm == "_setmode"
-            || nm == "SetConsoleOutputCP" || nm == "SetConsoleCP"
-            || nm == "GetStdHandle" || nm == "GetFileType" || nm == "setvbuf"
-            || nm == "Sleep" || nm == "GetTickCount64"
-            || nm == "QueryPerformanceCounter" || nm == "QueryPerformanceFrequency"
-            || nm == "FlsAlloc" || nm == "FlsFree" || nm == "FlsGetValue" || nm == "FlsSetValue"
-            || nm == "AcquireSRWLockExclusive" || nm == "ReleaseSRWLockExclusive"
-            || nm == "fopen" || nm == "fread" || nm == "fwrite" || nm == "fclose"
-            || nm == "fseek" || nm == "ftell" || nm == "remove"
-            || nm == "exit" || nm == "abort" || nm == "zan_cpu_count"
-            || nm == "zan_monotonic_ns" || nm == "zan_wall_ms"
-            || nm == "zan_stopwatch_ticks" || nm == "zan_stopwatch_frequency") { return true; }
-        if (nm.Length >= 6 && nm.Substring(0, 6) == "zlist_") { return true; }
-        if (nm.Length >= 6 && nm.Substring(0, 6) == "zdict_") { return true; }
-        if (nm.Length >= 4 && nm.Substring(0, 4) == "zsb_") { return true; }
-        return false;
+    void RecordDeclareLine(string line, Dictionary<string, bool> declaredNounwind, Dictionary<string, string> declaredParamSigs) {
+        string nm = HeadSymbol(line);
+        if (nm == "") { return; }
+        int at = line.IndexOf("@" + nm + "(");
+        if (at < 0) { return; }
+        int pStart = at + nm.Length + 1;
+        int depth = 0;
+        int p = pStart;
+        int pEnd = -1;
+        while (p < line.Length) {
+            int ch = (int)line[p];
+            if (ch == 40) { depth = depth + 1; }
+            else if (ch == 41) {
+                depth = depth - 1;
+                if (depth == 0) { pEnd = p; break; }
+            }
+            p = p + 1;
+        }
+        if (pEnd < pStart) { return; }
+        declaredParamSigs[nm] = line.Substring(pStart, pEnd - pStart + 1);
+        if (line.Substring(pEnd + 1).Contains("nounwind")) {
+            declaredNounwind[nm] = true;
+        }
+    }
+
+    void AddPublicApiRoot(string sym) {
+        if (sym == null || sym == "") { return; }
+        if (publicApiRoots == null) { publicApiRoots = new List<string>(); }
+        if (!Contains(publicApiRoots, sym)) { publicApiRoots.Add(sym); }
     }
 
     string ExtractShadowSlotArg(string s, int ls, int ll, string prefix) {
@@ -502,7 +493,7 @@ partial class Irgen {
     }
 
     Dictionary<int, bool> FindDeadBlockShadowLines(string modText, List<int> lineStart, List<int> lineLen,
-        int st, int en, MethIndex defs, List<bool> mayThrow) {
+        int st, int en, MethIndex defs, List<bool> mayThrow, Dictionary<string, bool> declaredNounwind) {
         Dictionary<int, bool> dead = null;
         Dictionary<string, string> bcOrigin = new Dictionary<string, string>();
         List<string> pendSlots = new List<string>();
@@ -578,7 +569,7 @@ partial class Irgen {
                                         int tidx = defs.First(callee);
                                         if (tidx >= 0) {
                                             throwsHere = mayThrow[tidx];
-                                        } else if (!IsKnownNounwindExtern(callee)) {
+                                        } else if (!callee.StartsWith("llvm.") && !declaredNounwind.ContainsKey(callee)) {
                                             throwsHere = true;
                                         }
                                     }
@@ -798,22 +789,26 @@ partial class Irgen {
             || LineStartsWithAt(s, ls, ll, "@__zan_co_depth =");
     }
 
-    void EmitWinPthreadShim(StringBuilder outSb, string modText) {
-        if (!modText.Contains("@FlsAlloc(")) { outSb.Append("\ndeclare i32 @FlsAlloc(i8*)\n"); }
-        if (!modText.Contains("@FlsFree(")) { outSb.Append("declare i32 @FlsFree(i32)\n"); }
-        if (!modText.Contains("@FlsGetValue(")) { outSb.Append("declare i8* @FlsGetValue(i32)\n"); }
-        if (!modText.Contains("@FlsSetValue(")) { outSb.Append("declare i32 @FlsSetValue(i32, i8*)\n"); }
-        bool srwAcqPtr = modText.Contains("@AcquireSRWLockExclusive(i8*)");
-        if (!srwAcqPtr && !modText.Contains("@AcquireSRWLockExclusive(")) {
-            outSb.Append("declare void @AcquireSRWLockExclusive(i64)\n");
+    void EmitWinPthreadShim(StringBuilder outSb, Dictionary<string, string> declaredParamSigs) {
+        emittedWinPthreadShim = true;
+        if (!declaredParamSigs.ContainsKey("FlsAlloc")) { outSb.Append("\ndeclare i32 @FlsAlloc(i8*) nounwind\n"); }
+        if (!declaredParamSigs.ContainsKey("FlsFree")) { outSb.Append("declare i32 @FlsFree(i32) nounwind\n"); }
+        if (!declaredParamSigs.ContainsKey("FlsGetValue")) { outSb.Append("declare i8* @FlsGetValue(i32) nounwind\n"); }
+        if (!declaredParamSigs.ContainsKey("FlsSetValue")) { outSb.Append("declare i32 @FlsSetValue(i32, i8*) nounwind\n"); }
+        bool hasSrwAcq = declaredParamSigs.ContainsKey("AcquireSRWLockExclusive");
+        bool srwAcqPtr = hasSrwAcq && declaredParamSigs["AcquireSRWLockExclusive"] == "(i8*)";
+        if (!hasSrwAcq) {
+            outSb.Append("declare void @AcquireSRWLockExclusive(i64) nounwind\n");
         }
-        bool srwRelPtr = modText.Contains("@ReleaseSRWLockExclusive(i8*)");
-        if (!srwRelPtr && !modText.Contains("@ReleaseSRWLockExclusive(")) {
-            outSb.Append("declare void @ReleaseSRWLockExclusive(i64)\n");
+        bool hasSrwRel = declaredParamSigs.ContainsKey("ReleaseSRWLockExclusive");
+        bool srwRelPtr = hasSrwRel && declaredParamSigs["ReleaseSRWLockExclusive"] == "(i8*)";
+        if (!hasSrwRel) {
+            outSb.Append("declare void @ReleaseSRWLockExclusive(i64) nounwind\n");
         }
-        bool sleepI64 = modText.Contains("@Sleep(i64)");
-        if (!sleepI64 && !modText.Contains("@Sleep(i32)")) {
-            outSb.Append("declare void @Sleep(i32)\n");
+        bool hasSleep = declaredParamSigs.ContainsKey("Sleep");
+        bool sleepI64 = hasSleep && declaredParamSigs["Sleep"] == "(i64)";
+        if (!hasSleep) {
+            outSb.Append("declare void @Sleep(i32) nounwind\n");
         }
         outSb.Append("define i32 @pthread_mutex_init(i8* %m, i8* %attr) nounwind optsize {\nentry:\n");
         outSb.Append("  %badp = icmp eq i8* %m, null\n  br i1 %badp, label %bad, label %ok\nbad:\n  ret i32 22\nok:\n");
@@ -1040,6 +1035,9 @@ partial class Irgen {
         List<int> defEnd = new List<int>();
         List<string> defNames = new List<string>();
         MethIndex defs = new MethIndex();
+        Dictionary<string, bool> declaredNounwind = new Dictionary<string, bool>();
+        Dictionary<string, string> declaredParamSigs = new Dictionary<string, string>();
+        bool hasPthreadSym = false;
         int i = 0;
         while (i < lnCount) {
             int ls = lineStart[i];
@@ -1047,6 +1045,7 @@ partial class Irgen {
             if (LineStartsWithAt(modText, ls, ll, "define ")) {
                 int st = i;
                 string nm = HeadSymbol(modText.Substring(ls, ll));
+                if (nm.StartsWith("pthread_")) { hasPthreadSym = true; }
                 while (i < lnCount) {
                     if (lineLen[i] == 1 && (int)modText[lineStart[i]] == 125) { break; }
                     i = i + 1;
@@ -1055,6 +1054,10 @@ partial class Irgen {
                 defStart.Add(st);
                 defEnd.Add(i);
                 defNames.Add(nm);
+            } else if (LineStartsWithAt(modText, ls, ll, "declare ")) {
+                string dline = modText.Substring(ls, ll);
+                RecordDeclareLine(dline, declaredNounwind, declaredParamSigs);
+                if (HeadSymbol(dline).StartsWith("pthread_")) { hasPthreadSym = true; }
             }
             i = i + 1;
         }
@@ -1145,7 +1148,7 @@ partial class Irgen {
                             } else if (callee == "longjmp" || callee == "_longjmp") {
                                 canLongjmp[d] = true;
                                 if (hasUserExcFrame) { mayThrow[d] = true; }
-                            } else if (!IsKnownNounwindExtern(callee)) {
+                            } else if (!callee.StartsWith("llvm.") && !declaredNounwind.ContainsKey(callee)) {
                                 canLongjmp[d] = true;
                             }
                         }
@@ -1235,7 +1238,7 @@ partial class Irgen {
                 bool stripShadow = (!mayThrow[curDef] && !hasTryFrame[curDef]
                     && !IsLocalShadowHelper(fnm) && !isMain) || (isMain && dropMainEh);
                 Dictionary<int, bool> deadBlockShadow = (!stripShadow && !IsLocalShadowHelper(fnm) && !isMain)
-                    ? FindDeadBlockShadowLines(modText, lineStart, lineLen, st, en, defs, mayThrow)
+                    ? FindDeadBlockShadowLines(modText, lineStart, lineLen, st, en, defs, mayThrow, declaredNounwind)
                     : null;
                 bool addNounwind = (!canLongjmp[curDef] && !hasTryFrame[curDef]
                     && !IsLocalShadowHelper(fnm) && !isMain) || (isMain && dropMainEh);
@@ -1341,7 +1344,7 @@ partial class Irgen {
                     || LineStartsWithAt(modText, ols, oll, "@__zan_argv =")));
             if (!skipTop) {
                 if (rewriteTaskAllocAdd && LineStartsWithAt(modText, ols, oll, "declare void @zan_rt_alloc_add(")) {
-                    outSb.Append("declare void @zan_task_profile_alloc_add(i64)");
+                    outSb.Append("declare void @zan_task_profile_alloc_add(i64) nounwind");
                     if (i < lnCount - 1) { outSb.Append("\n"); }
                     i = i + 1;
                     continue;
@@ -1366,8 +1369,45 @@ partial class Irgen {
         if (dropAsyncRt) {
             outSb.Append("\ndefine weak void @zan_co_ready(i8* %f, void (i8*)* %r) nounwind optsize {\n  ret void\n}\n");
         }
-        if (closedWorld && !libOut && useWinPthreadShim && !modText.Contains("@pthread_")) {
-            EmitWinPthreadShim(outSb, modText);
+        if (closedWorld && !libOut && useWinPthreadShim && !hasPthreadSym) {
+            EmitWinPthreadShim(outSb, declaredParamSigs);
+        }
+        needsAsyncIoRuntime = !dropAsyncRt && defs.First("zan_co_sched_init") >= 0;
+        AddPublicApiRoot("main");
+        if (needsAsyncIoRuntime) {
+            AddPublicApiRoot("__zan_async_unwind");
+            AddPublicApiRoot("__zan_co_frame_alloc");
+            AddPublicApiRoot("__zan_co_frame_free");
+            AddPublicApiRoot("zan_co_delay");
+            AddPublicApiRoot("zan_co_poll");
+            AddPublicApiRoot("zan_co_ready");
+            AddPublicApiRoot("zan_co_ready_batch");
+            AddPublicApiRoot("zan_co_sched_init");
+            AddPublicApiRoot("zan_io_pump");
+        } else if (dropAsyncRt) {
+            AddPublicApiRoot("zan_co_ready");
+        }
+        if (defs.First("zan_backend_delegate_invoke") >= 0) { AddPublicApiRoot("zan_backend_delegate_invoke"); }
+        if (defs.First("zan_backend_delegate_retain") >= 0) { AddPublicApiRoot("zan_backend_delegate_retain"); }
+        if (defs.First("zan_backend_delegate_release") >= 0) { AddPublicApiRoot("zan_backend_delegate_release"); }
+        if (defs.First("zarr_owner") >= 0) { AddPublicApiRoot("zarr_owner"); }
+        if (emittedWinPthreadShim) {
+            AddPublicApiRoot("pthread_mutex_init");
+            AddPublicApiRoot("pthread_mutex_destroy");
+            AddPublicApiRoot("pthread_mutex_lock");
+            AddPublicApiRoot("pthread_mutex_unlock");
+            AddPublicApiRoot("pthread_key_create");
+            AddPublicApiRoot("pthread_key_delete");
+            AddPublicApiRoot("pthread_getspecific");
+            AddPublicApiRoot("pthread_setspecific");
+            AddPublicApiRoot("pthread_once");
+        }
+        if (sinitExportRoots != null) {
+            int ei = 0;
+            while (ei < sinitExportRoots.Count) {
+                AddPublicApiRoot(sinitExportRoots[ei]);
+                ei = ei + 1;
+            }
         }
         return outSb.ToString();
     }

@@ -310,6 +310,9 @@ partial class Irgen {
     public bool collectNativeImports;
     public bool closedWorld;
     public bool useWinPthreadShim;
+    public bool needsAsyncIoRuntime;
+    public bool emittedWinPthreadShim;
+    public List<string> publicApiRoots;
     public string targetDataLayout;
     Dictionary<string, Node> nativeExterns;
     public List<NativeImport> liveNativeExterns;
@@ -542,6 +545,9 @@ partial class Irgen {
         nativeExterns = new Dictionary<string, Node>();
         liveNativeExterns = new List<NativeImport>();
         liveNativeDefinitions = new List<string>();
+        needsAsyncIoRuntime = false;
+        emittedWinPthreadShim = false;
+        publicApiRoots = new List<string>();
         crc32cEmitted = false;
         tidNames = new List<string>();
         asyncLocalRegs = new List<string>();
@@ -621,6 +627,38 @@ partial class Irgen {
         return variadic ? MapFieldType(p.type) : MapType(p.type);
     }
 
+    bool ExternIsLeafNounwind(Node m, string sym) {
+        if (sym == "RaiseException" || sym == "longjmp" || sym == "_setjmp" || sym == "setjmp"
+            || sym == "qsort" || sym == "bsearch") {
+            return false;
+        }
+        int pi = 0;
+        while (pi < m.kids.Count) {
+            Node p = m.kids[pi];
+            if (p.kind == AK.Param() && p.type != null) {
+                Node pcls = binder.FindType(p.type.sval);
+                if (pcls != null && pcls.kind == AK.DelegateDecl()) { return false; }
+            }
+            pi = pi + 1;
+        }
+        if (m.attrDeclaredData == null || m.attrDeclaredData == "") { return false; }
+        bool hasNoAlloc = false;
+        string dllLib = "";
+        AttributeReader attrs = new AttributeReader("!1;" + m.attrDeclaredData);
+        while (attrs.MoveNext()) {
+            if (attrs.Name == "NoAlloc") { hasNoAlloc = true; }
+            else if (attrs.Name == "DllImport" && attrs.MoveNextArgument()
+                && attrs.ArgumentName == "" && attrs.ArgumentKind == 'S') {
+                dllLib = attrs.ArgumentValue.ToLower();
+                if (dllLib.EndsWith(".dll")) { dllLib = dllLib.Substring(0, dllLib.Length - 4); }
+            }
+        }
+        if (hasNoAlloc) { return true; }
+        return dllLib == "crt" || dllLib == "libc" || dllLib == "kernel32"
+            || dllLib == "advapi32" || dllLib == "bcrypt" || dllLib == "ws2_32"
+            || dllLib == "version";
+    }
+
     void DeclareExtern(Node cls, Node m) {
         string sym = MethodSym(cls.sval, m);
         if (sym.StartsWith("__zan_decimal_")) { DeclareDecimalExtern(sym, m); return; }
@@ -645,6 +683,7 @@ partial class Irgen {
             sig = sig + "...";
         }
         sig = sig + ")";
+        if (ExternIsLeafNounwind(m, sym)) { sig = sig + " nounwind"; }
         H(sig);
     }
 
@@ -919,26 +958,26 @@ partial class Irgen {
         }
         if (debug) { StartDebugModule(); }
         CollectTParams(unit);
-        H("declare i32 @printf(i8*, ...)");
-        H("declare noalias i8* @malloc(i64)");
-        H("declare noalias i8* @calloc(i64, i64)");
-        H("declare i8* @realloc(i8*, i64)");
-        H("declare void @free(i8*)");
-        H("declare i64 @strlen(i8*)");
-        H("declare i32 @strcmp(i8*, i8*)");
-        H("declare i8* @strcpy(i8*, i8*)");
-        H("declare i8* @strcat(i8*, i8*)");
-        H("declare i8* @memcpy(i8*, i8*, i64)");
-        H("declare i8* @memmove(i8*, i8*, i64)");
-        H("declare i8* @memset(i8*, i32, i64)");
-        H("declare i32 @memcmp(i8*, i8*, i64)");
-        H("declare i32 @snprintf(i8*, i64, i8*, ...)");
-        H("declare i8* @fopen(i8*, i8*)");
-        H("declare i32 @fseek(i8*, i64, i32)");
-        H("declare i64 @ftell(i8*)");
-        H("declare i64 @fread(i8*, i64, i64, i8*)");
-        H("declare i64 @fwrite(i8*, i64, i64, i8*)");
-        H("declare i32 @fclose(i8*)");
+        H("declare i32 @printf(i8*, ...) nounwind");
+        H("declare noalias i8* @malloc(i64) nounwind");
+        H("declare noalias i8* @calloc(i64, i64) nounwind");
+        H("declare i8* @realloc(i8*, i64) nounwind");
+        H("declare void @free(i8*) nounwind");
+        H("declare i64 @strlen(i8*) nounwind");
+        H("declare i32 @strcmp(i8*, i8*) nounwind");
+        H("declare i8* @strcpy(i8*, i8*) nounwind");
+        H("declare i8* @strcat(i8*, i8*) nounwind");
+        H("declare i8* @memcpy(i8*, i8*, i64) nounwind");
+        H("declare i8* @memmove(i8*, i8*, i64) nounwind");
+        H("declare i8* @memset(i8*, i32, i64) nounwind");
+        H("declare i32 @memcmp(i8*, i8*, i64) nounwind");
+        H("declare i32 @snprintf(i8*, i64, i8*, ...) nounwind");
+        H("declare i8* @fopen(i8*, i8*) nounwind");
+        H("declare i32 @fseek(i8*, i64, i32) nounwind");
+        H("declare i64 @ftell(i8*) nounwind");
+        H("declare i64 @fread(i8*, i64, i64, i8*) nounwind");
+        H("declare i64 @fwrite(i8*, i64, i64, i8*) nounwind");
+        H("declare i32 @fclose(i8*) nounwind");
         H("declare i32 @_setjmp(i8*, i8*) #0");
         // returns_twice: a longjmp comes back into the setjmp call, so the
         // values that live across it have to be spilled -- without the
@@ -946,15 +985,15 @@ partial class Irgen {
         // catch path reads whatever the longjmp left there.
         H("attributes #0 = { returns_twice }");
         if (hostWin) {
-            H("declare i32 @SetConsoleOutputCP(i32)");
-            H("declare i32 @SetConsoleCP(i32)");
-            H("declare i64 @_setmode(i64, i64)");
-            H("declare i32 @zan_utf8_argv(i32*, i8***)");
+            H("declare i32 @SetConsoleOutputCP(i32) nounwind");
+            H("declare i32 @SetConsoleCP(i32) nounwind");
+            H("declare i64 @_setmode(i64, i64) nounwind");
+            H("declare i32 @zan_utf8_argv(i32*, i8***) nounwind");
         }
         H("declare void @longjmp(i8*, i32) noreturn");
-        H("declare i8* @llvm.frameaddress.p0(i32)");
-        H("declare void @exit(i32) noreturn");
-        H("declare i64 @atoi(i8*)");
+        H("declare i8* @llvm.frameaddress.p0(i32) nounwind");
+        H("declare void @exit(i32) noreturn nounwind");
+        H("declare i64 @atoi(i8*) nounwind");
         SeedExternBuiltins();
         // B-ID211: decide once, before any emission, whether the GC probe
         // runtime (and the allocation-tracking hooks in zalloc/zrelease and
@@ -1140,6 +1179,7 @@ partial class Irgen {
             moduleText = PruneDeadCode(moduleText);
             phaseStart = Program.ReportPhase(reportTime, "IR pruning", phaseStart);
         }
+        moduleText = InjectEmbedResources(moduleText);
         moduleText = OptimizeModuleIR(moduleText);
         Program.ReportPhase(reportTime, "IR middle-end opt", phaseStart);
         if (debug) { moduleText = moduleText + debugMetadata.ToString(); }

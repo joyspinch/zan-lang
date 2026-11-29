@@ -27,6 +27,8 @@ public class PiFile {
     public string ns;            // declared namespace (probe for subdir pull)
     public int hasExt;           // hosts an extension method
     public int hasTest;          // hosts a test declaration
+    public int hasModuleInit;    // hosts a [ModuleInitializer] declaration
+    public int hasController;    // hosts a [Controller] / [ApiController] declaration
     public int included;         // joins the parse
     public int parsed;           // already appended to the input list
     public PiFile(string p) {
@@ -35,7 +37,7 @@ public class PiFile {
         idents = new List<PiName>();
         usings = new List<string>();
         ns = null;
-        hasExt = 0; hasTest = 0; included = 0; parsed = 0;
+        hasExt = 0; hasTest = 0; hasModuleInit = 0; hasController = 0; included = 0; parsed = 0;
     }
 }
 
@@ -137,7 +139,13 @@ public partial class Program {
                         PiGlobDir(d, root + "/src/" + d.subdir);
                         PiGlobDir(d, root + "/stdlib/" + d.subdir);
                         PiGlobDir(d, root + "/" + d.subdir);
-                        if (d.files.Count > before) { PiNotePackageUsage(root); }
+                        if (d.files.Count > before) {
+                            string normRoot = NormalizePath(root);
+                            for (int fi = before; fi < d.files.Count; fi = fi + 1) {
+                                d.files[fi].packageRoot = normRoot;
+                            }
+                            PiNotePackageUsage(root);
+                        }
                     }
                 }
                 ecur = "";
@@ -304,7 +312,12 @@ public partial class Program {
                 if (hit) {
                     matched = matched + 1;
                     PiNotePackageUsage(f.packageRoot);
-                    if (!PiDirHasFile(d, f.path)) { d.files.Add(new PiFile(f.path)); }
+                    if (!PiDirHasFile(d, f.path)) {
+                        PiFile pf = new PiFile(f.path);
+                        pf.packageRoot = NormalizePath(f.packageRoot);
+                        pf.ns = f.ns;
+                        d.files.Add(pf);
+                    }
                 }
             }
             i = i + 1;
@@ -328,6 +341,7 @@ public partial class Program {
     // Both pull-in paths must pick the same copy when a package is installed
     // in several stores. The first store in the search order owns the package.
     static Dictionary<string, string> pkgRoots;
+    static List<string> pkgRootOrder;
     static List<string> pkgDriverManifests;
     static List<string> pkgSourceRoots;
     static Dictionary<string, bool> piKnownNsDirs;
@@ -377,6 +391,7 @@ public partial class Program {
         pkgPendingDirs = new List<PiPkgPendingDir>();
         pkgAllExpanded = false;
         pkgRoots = new Dictionary<string, string>();
+        pkgRootOrder = new List<string>();
         pkgUsageSeen = new Dictionary<string, bool>();
         pkgUsedRoots = new List<string>();
         pkgDriverManifests = new List<string>();
@@ -405,6 +420,7 @@ public partial class Program {
             if (nm != "" && nm.Substring(0, 1) != "." && !pkgRoots.ContainsKey(nm)) {
                 string root = store + "/" + nm;
                 pkgRoots[nm] = root;
+                pkgRootOrder.Add(root);
                 bool hasSrc = Directory.Exists(root + "/src");
                 bool hasStdlib = Directory.Exists(root + "/stdlib");
                 if (hasSrc) { PiPkgIdxAddRoot(root + "/src", root); }
@@ -425,7 +441,75 @@ public partial class Program {
     static List<PiName> piTable;   // hash buckets, null-filled
     static PiDir piDirs;
     static PiDir piDirsTail;
-    static bool piDb;              // pull-in trace: marker file /tmp/zan_pullin_debug
+    static bool piDb;              // pull-in trace: ZAN_PULLIN_DEBUG=1
+    static Dictionary<string, List<string>> piCatalogBySubdir;
+
+    static void PiLoadCatalogs() {
+        if (piCatalogBySubdir != null) { return; }
+        piCatalogBySubdir = new Dictionary<string, List<string>>();
+        if (packagesDisabled) { return; }
+        PiPkgIdxEnsure();
+        List<string> roots = CollectManifestDirs();
+        for (int i = 0; i < roots.Count; i = i + 1) {
+            string root = NormalizePath(roots[i]);
+            PackageStoreManifest manifest = PackageStore.LoadManifest(root);
+            if (manifest != null && manifest.Catalog != "") {
+                string cat = manifest.Catalog;
+                int p = 0;
+                while (p < cat.Length) {
+                    while (p < cat.Length && (cat[p] == ' ' || cat[p] == '\t')) { p = p + 1; }
+                    int s = p;
+                    while (p < cat.Length && cat[p] != ' ' && cat[p] != '\t') { p = p + 1; }
+                    if (p > s) {
+                        string sub = cat.Substring(s, p - s).Replace(".", "/");
+                        if (!piCatalogBySubdir.ContainsKey(sub)) {
+                            piCatalogBySubdir[sub] = new List<string>();
+                        }
+                        piCatalogBySubdir[sub].Add(root);
+                    }
+                }
+            }
+        }
+    }
+
+    static List<string> CollectManifestDirs() {
+        List<string> dirs = new List<string>();
+        Dictionary<string, bool> seen = new Dictionary<string, bool>();
+        if (pkgProjectRoot != null && pkgProjectRoot != "" && File.Exists(pkgProjectRoot + "/zan.pkg")) {
+            string pr = NormalizePath(pkgProjectRoot);
+            seen[pr] = true;
+            dirs.Add(pr);
+        }
+        if (pkgRootOrder != null) {
+            for (int i = 0; i < pkgRootOrder.Count; i = i + 1) {
+                string r = NormalizePath(pkgRootOrder[i]);
+                if (r != "" && !seen.ContainsKey(r) && File.Exists(r + "/zan.pkg")) {
+                    seen[r] = true;
+                    dirs.Add(r);
+                }
+            }
+        }
+        return dirs;
+    }
+
+    static bool PiDirIsCatalog(string subdir) {
+        PiLoadCatalogs();
+        return piCatalogBySubdir.ContainsKey(subdir);
+    }
+
+    static bool PiFileIsCatalog(string subdir, PiFile f) {
+        if (f.packageRoot == "") { return false; }
+        if (f.ns == null || f.ns == "") { f.ns = PiProbeNs(f.path) ?? ""; }
+        if (f.ns != subdir) { return false; }
+        PiLoadCatalogs();
+        if (!piCatalogBySubdir.ContainsKey(subdir)) { return false; }
+        string froot = NormalizePath(f.packageRoot);
+        List<string> owners = piCatalogBySubdir[subdir];
+        for (int i = 0; i < owners.Count; i = i + 1) {
+            if (owners[i] == froot) { return true; }
+        }
+        return false;
+    }
 
     // Dotted-name reader results (shared by seed + metadata scan).
     static string piDotName;       // 'A/B/C' form
@@ -657,6 +741,10 @@ public partial class Program {
                 string aname = toks[i + 1].text;
                 if (aname == "Test") {
                     f.hasTest = 1;
+                } else if (aname == "ModuleInitializer") {
+                    f.hasModuleInit = 1;
+                } else if (aname == "Controller" || aname == "ApiController") {
+                    f.hasController = 1;
                 }
                 // a [Table] entity's synthesized recv.<Entity> accessor
                 // lowers to new BaseRepository<E>(ZanSql.FromConnection(c))
@@ -1084,15 +1172,23 @@ public partial class Program {
     // appended to the chain as we walk, so the walk covers them in-round.
     static int PiCloseOnce(bool allSources) {
         int changed = 0;
+        bool catalogLive = !packagesDisabled && PiIntern("ControlFactory").flagged == 1;
         PiDir d = piDirs;
         while (d != null) {
             if (d.reached == 0) { PiProcessDir(d); }
+            bool catalogDir = catalogLive && d.imported && PiDirIsCatalog(d.subdir);
             int i = 0;
             while (i < d.files.Count) {
                 PiFile f = d.files[i];
                 if (f.included == 0) {
-                    int hit = allSources || f.hasExt == 1 || f.hasTest == 1 ? 1 : 0;
-                    string why = allSources ? "unfiltered" : (f.hasExt == 1 ? "ext" : (f.hasTest == 1 ? "test" : ""));
+                    bool isCatalog = catalogDir && PiFileIsCatalog(d.subdir, f);
+                    int hit = (allSources || f.hasExt == 1 || f.hasTest == 1 || f.hasModuleInit == 1 || f.hasController == 1 || isCatalog) ? 1 : 0;
+                    string why = allSources ? "unfiltered"
+                        : (f.hasExt == 1 ? "ext"
+                        : (f.hasTest == 1 ? "test"
+                        : (f.hasModuleInit == 1 ? "module_init"
+                        : (f.hasController == 1 ? "controller"
+                        : (isCatalog ? "catalog" : "")))));
                     int kk = 0;
                     while (hit == 0 && kk < f.top.Count) {
                         if (f.top[kk].flagged == 1) { hit = 1; why = f.top[kk].str; break; }

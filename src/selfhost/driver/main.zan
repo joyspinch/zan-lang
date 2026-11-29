@@ -488,6 +488,122 @@ public partial class Program {
         }
     }
 
+    static string ReadProjectSetting(string key) {
+        if (key == null || key == "" || pkgProjectRoot == null || pkgProjectRoot == "") { return ""; }
+        string projFile = pkgProjectRoot + "/zan.proj";
+        if (File.Exists(projFile)) {
+            string text = File.ReadAllText(projFile);
+            List<string> lines = text.Split("\n");
+            for (int i = 0; i < lines.Count; i = i + 1) {
+                string ln = lines[i].Trim();
+                if (ln != "" && !ln.StartsWith("#") && !ln.StartsWith("[")) {
+                    int eq = ln.IndexOf("=");
+                    if (eq > 0 && ln.Substring(0, eq).Trim() == key) {
+                        string v = ln.Substring(eq + 1).Trim();
+                        if (v.Length >= 2 && v[0] == '"' && v[v.Length - 1] == '"') {
+                            v = v.Substring(1, v.Length - 2);
+                        }
+                        return v;
+                    }
+                }
+            }
+        }
+        return PackageStore.ProjectProperty(pkgProjectRoot, key);
+    }
+
+    static string ResolvePackageResource(string pkgDir, string relPath) {
+        if (pkgDir != "" && (File.Exists(pkgDir + "/" + relPath) || Directory.Exists(pkgDir + "/" + relPath))) {
+            return pkgDir + "/" + relPath;
+        }
+        if (stdlibRoot != "" && (File.Exists(stdlibRoot + "/" + relPath) || Directory.Exists(stdlibRoot + "/" + relPath))) {
+            return stdlibRoot + "/" + relPath;
+        }
+        if (pkgSourceRoots != null) {
+            for (int i = 0; i < pkgSourceRoots.Count; i = i + 1) {
+                string cand = pkgSourceRoots[i] + "/" + relPath;
+                if (File.Exists(cand) || Directory.Exists(cand)) { return cand; }
+            }
+        }
+        return "";
+    }
+
+    static void AddUniqueCsvTokens(List<string> keep, string csv, bool skipDash) {
+        if (csv == null || csv == "") { return; }
+        List<string> parts = csv.Split(",");
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            string tok = parts[i].Trim();
+            if (tok == "" || (skipDash && tok == "-")) { continue; }
+            bool dup = false;
+            for (int j = 0; j < keep.Count; j = j + 1) {
+                if (keep[j] == tok) { dup = true; break; }
+            }
+            if (!dup) { keep.Add(tok); }
+        }
+    }
+
+    static List<PackageEmbedCandidate> BuildPackageEmbedCandidates(List<string> explicitSpecs) {
+        List<PackageEmbedCandidate> list = new List<PackageEmbedCandidate>();
+        if (packagesDisabled) { return list; }
+        PiPkgIdxEnsure();
+        List<string> dirs = CollectManifestDirs();
+        for (int m = 0; m < dirs.Count; m = m + 1) {
+            PackageStoreManifest manifest = PackageStore.LoadManifest(dirs[m]);
+            if (manifest == null || manifest.Embeds.Count == 0) { continue; }
+            for (int e = 0; e < manifest.Embeds.Count; e = e + 1) {
+                PackageEmbedSpec emb = manifest.Embeds[e];
+                bool staged = false;
+                for (int es = 0; es < explicitSpecs.Count; es = es + 1) {
+                    int seq = explicitSpecs[es].LastIndexOf("=");
+                    if (seq >= 0 && explicitSpecs[es].Substring(seq + 1) == emb.Mount) { staged = true; break; }
+                }
+                for (int cs = 0; !staged && cs < list.Count; cs = cs + 1) {
+                    if (list[cs].Mount == emb.Mount) { staged = true; }
+                }
+                if (staged) { continue; }
+                string resPath = ResolvePackageResource(dirs[m], emb.RelPath);
+                if (resPath == "") { continue; }
+                PackageEmbedCandidate cand = new PackageEmbedCandidate();
+                cand.Mount = emb.Mount;
+                cand.ResolvedPath = resPath;
+                cand.SymPrefix = emb.SymPrefix;
+                if (emb.GateKey != "" || emb.FilterKey != "" || emb.Baseline != "") {
+                    bool gateEnabled = emb.GateKey == "" || ReadProjectSetting(emb.GateKey) == "1";
+                    List<string> keep = new List<string>();
+                    AddUniqueCsvTokens(keep, emb.Baseline, false);
+                    if (gateEnabled && emb.FilterKey != "") {
+                        AddUniqueCsvTokens(keep, ReadProjectSetting(emb.FilterKey), true);
+                    }
+                    if (keep.Count > 0) { cand.KeepSubdirs = keep; }
+                }
+                list.Add(cand);
+            }
+        }
+        return list;
+    }
+
+    static string InferPackageSubsystem(Irgen ig, List<string> activeDrivers) {
+        if (packagesDisabled) { return ""; }
+        PiPkgIdxEnsure();
+        List<string> dirs = CollectManifestDirs();
+        for (int m = 0; m < dirs.Count; m = m + 1) {
+            PackageStoreManifest manifest = PackageStore.LoadManifest(dirs[m]);
+            if (manifest == null || manifest.Subsystem == "") { continue; }
+            bool match = false;
+            if (manifest.SubsystemDriver != "" && activeDrivers != null) {
+                for (int d = 0; d < activeDrivers.Count; d = d + 1) {
+                    if (activeDrivers[d] == manifest.SubsystemDriver) { match = true; break; }
+                }
+            }
+            if (!match && manifest.SubsystemSym != "" && ig != null && ig.HasLiveDefinitionPrefix(manifest.SubsystemSym)) {
+                match = true;
+            }
+            if (match && (manifest.Subsystem == "windows" || manifest.Subsystem == "console")) {
+                return manifest.Subsystem;
+            }
+        }
+        return "";
+    }
+
     static string BundledToolchain() {
         #if WINDOWS
         if (RuntimeInformation.RuntimeIdentifier == "win-x64") {
@@ -515,37 +631,20 @@ public partial class Program {
         return "";
     }
 
-    static string BuildExeApiFile(string llPath) {
-        string workDir = Path.GetDirectoryName(llPath);
-        string defPath = workDir + "/exports.def";
+    static string BuildExeApiFile(string llPath, Irgen ig) {
         string apiFile = llPath + ".api";
         StringBuilder sb = new StringBuilder();
         sb.Append("main\n");
-        if (File.Exists(defPath)) {
-            string defText = File.ReadAllText(defPath);
-            List<string> defLines = defText.Split("\n");
-            for (int i = 0; i < defLines.Count; i = i + 1) {
-                string ln = defLines[i].Trim();
-                if (ln != "" && ln != "EXPORTS") { sb.Append(ln); sb.Append("\n"); }
+        if (ig != null) {
+            if (ig.sinitExportRoots != null) {
+                for (int i = 0; i < ig.sinitExportRoots.Count; i = i + 1) {
+                    sb.Append(ig.sinitExportRoots[i]); sb.Append("\n");
+                }
             }
-        }
-        if (File.Exists(llPath)) {
-            string irText = File.ReadAllText(llPath);
-            if (irText.Contains("@zan_co_") || irText.Contains("@zan_io_")) {
-                sb.Append("__zan_async_unwind\n__zan_co_frame_free\n__zan_co_reap\n__zan_eh_release\n");
-                sb.Append("zan_co_ready\nzan_co_ready_batch\nzan_co_sched_init\n");
-                sb.Append("zan_co_sched_run\nzan_co_sched_run_until\nzan_co_delay\n");
-                sb.Append("zan_io_pump\nzan_io_pump_timeout\n");
-            }
-            if (irText.Contains("@zan_backend_delegate_") || irText.Contains("@zarr_owner")) {
-                sb.Append("zan_backend_delegate_retain\nzan_backend_delegate_release\n");
-                sb.Append("zan_backend_delegate_invoke\nzarr_owner\n");
-            }
-            if (irText.Contains("define i32 @pthread_once(")) {
-                sb.Append("pthread_mutex_init\npthread_mutex_destroy\n");
-                sb.Append("pthread_mutex_lock\npthread_mutex_unlock\n");
-                sb.Append("pthread_key_create\npthread_key_delete\n");
-                sb.Append("pthread_getspecific\npthread_setspecific\npthread_once\n");
+            if (ig.publicApiRoots != null) {
+                for (int i = 0; i < ig.publicApiRoots.Count; i = i + 1) {
+                    sb.Append(ig.publicApiRoots[i]); sb.Append("\n");
+                }
             }
         }
         File.WriteAllText(apiFile, sb.ToString());
@@ -553,15 +652,14 @@ public partial class Program {
     }
 
     static void CompileBundledObject(string dir, string llPath, string bitcodePath,
-                                     string objPath, string optLevel, string archiveExports) {
+                                     string objPath, string optLevel, string archiveExports, Irgen ig) {
         string target = "-mtriple=x86_64-w64-windows-gnu";
         List<string> optimize = new List<string>() { target, "-relocation-model=pic" };
         string passSuffix = (optLevel == "-Os" || optLevel == "-Oz") ? ",mergefunc,globaldce" : ",globaldce";
-        if (optLevel == "-Oz") { File.WriteAllText(llPath + ".oz", "1"); }
         string tempApi = "";
         string effApi = archiveExports;
         if (effApi == "" && optLevel != "-O0") {
-            tempApi = BuildExeApiFile(llPath);
+            tempApi = BuildExeApiFile(llPath, ig);
             effApi = tempApi;
         }
         try {
@@ -594,22 +692,12 @@ public partial class Program {
 
     static void LinkBundledImage(string dir, string outPath, string objPath, string subsystem,
                                  List<string> linkInputs, bool stripSymbols,
-                                 string importPath, string exportsPath) {
+                                 string importPath, string exportsPath, bool isOz, Irgen ig) {
         string lib = dir + "/mingw/lib";
         bool dll = importPath != "";
         string workDir = Path.GetDirectoryName(objPath);
-        string llPath = workDir + "/module.ll";
-        bool isOz = File.Exists(llPath + ".oz");
-        if (isOz) { File.Delete(llPath + ".oz"); }
-        bool needsAsyncIo = true;
-        bool hasPthreadShim = false;
-        if (File.Exists(llPath)) {
-            string modIr = File.ReadAllText(llPath);
-            needsAsyncIo = modIr.Contains("@zan_co_sched_") || modIr.Contains("@zan_co_live_")
-                || modIr.Contains("@zan_io_") || modIr.Contains("@zan_net_")
-                || modIr.Contains("@zan_http_") || modIr.Contains("@zan_ws_");
-            hasPthreadShim = !dll && modIr.Contains("define i32 @pthread_once(");
-        }
+        bool needsAsyncIo = ig == null ? true : ig.needsAsyncIoRuntime;
+        bool hasPthreadShim = !dll && ig != null && ig.emittedWinPthreadShim;
         bool hasTimerArchive = File.Exists(dir + "/libzantimer.a");
         bool hasCrashArchive = File.Exists(dir + "/libzancrash.a");
         string optArchive = "";
@@ -1219,7 +1307,7 @@ public partial class Program {
         int explicitSourceCount = inclPaths.Count;
         stdlibRoot = FindStdlibRoot(explicitStdlib);
         PiInitPkg(inclPaths[0]);
-            piDb = File.Exists("/tmp/zan_pullin_debug");
+            piDb = Environment.GetEnvironmentVariable("ZAN_PULLIN_DEBUG") == "1";
             PiInit();
             int pi = 0;
             while (pi < inclSrcs.Count) {
@@ -1372,6 +1460,9 @@ public partial class Program {
             ig.arcNet = arcGuard < 0 && publishing;
             ig.checkLeaks = checkLeaks < 0 ? debug && !publishing : checkLeaks == 1;
             ig.PrepareEmbedResources(embedSpecs);
+            if (!packagesDisabled) {
+                ig.PreparePackageEmbeds(BuildPackageEmbedCandidates(embedSpecs));
+            }
             string ir = ig.Gen(unit, reportTime, debug);
             phaseStart = ReportPhase(reportTime, "IR generation", phaseStart);
             // The checker phase already reported its own diagnostics; the
@@ -1401,7 +1492,13 @@ public partial class Program {
                 }
                 List<string> bundleFiles = new List<string>();
                 List<string> libraries = new List<string>();
-                if (ig.collectNativeImports) { ResolveNativeImports(ig, nm, driverDir, linkInputs, bundleFiles, libraries, staticDrivers); }
+                List<string> activeDrivers = new List<string>();
+                if (ig.collectNativeImports) { ResolveNativeImports(ig, nm, driverDir, linkInputs, bundleFiles, libraries, activeDrivers, staticDrivers); }
+                #if WINDOWS
+                if (subsystem == "" && !isDll && !isArchive) {
+                    subsystem = InferPackageSubsystem(ig, activeDrivers);
+                }
+                #endif
                 for (int i = 0; i < libraryOptions.Count; i++) { linkInputs.Add(libraryOptions[i]); }
                 for (int i = 0; i < libraries.Count; i++) { linkInputs.Add(libraries[i]); }
                 string suffix = Guid.New();
@@ -1436,7 +1533,7 @@ public partial class Program {
                             File.WriteAllText(exportsPath, exports.ToString());
                         }
                         CompileBundledObject(toolchain, llPath, bitcodePath, objPath, optLevel,
-                            isArchive ? exportsPath : "");
+                            isArchive ? exportsPath : "", ig);
                         if (isArchive) {
                             string ar = toolchain + "/llvm-ar.exe";
                             if (!File.Exists(ar)) { throw "zanc: missing bundled archive tool '" + ar + "'"; }
@@ -1448,7 +1545,7 @@ public partial class Program {
                                 throw "zanc: cannot create DLL staging directory";
                             }
                             LinkBundledImage(toolchain, imagePath, objPath, subsystem, linkInputs, stripSymbols,
-                                importPath, exportsPath);
+                                importPath, exportsPath, optLevel == "-Oz", ig);
                         }
                     }
                     StageNativeFiles(bundleFiles, workDir, outputDir, imageName);

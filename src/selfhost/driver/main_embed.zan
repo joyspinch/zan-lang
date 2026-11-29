@@ -5,6 +5,13 @@ using System.Platform;
 
 namespace Zan;
 
+public class PackageEmbedCandidate {
+    public string Mount = "";
+    public string ResolvedPath = "";
+    public string SymPrefix = "";
+    public List<string> KeepSubdirs = null;
+}
+
 class EmbedResource {
     public string name;
     public byte[] data;
@@ -17,7 +24,11 @@ class EmbedResource {
 
 partial class Irgen {
     List<EmbedResource> embedResources;
-    string embedRegistration;
+    List<PackageEmbedCandidate> packageEmbedCandidates;
+
+    public void PreparePackageEmbeds(List<PackageEmbedCandidate> candidates) {
+        packageEmbedCandidates = candidates;
+    }
 
     // Called on a fresh Irgen before Gen. The returned count includes empty files.
     public int PrepareEmbedResources(List<string> specs) {
@@ -43,7 +54,7 @@ partial class Irgen {
             #endif
             int before = resources.Count;
             if (Directory.ExistsOnDisk(path)) {
-                CollectEmbedDirectory(resources, path, name, 1);
+                CollectEmbedDirectory(resources, path, name, 1, null);
             } else {
                 CollectEmbedFile(resources, path, name);
             }
@@ -55,7 +66,7 @@ partial class Irgen {
         return resources.Count;
     }
 
-    void CollectEmbedDirectory(List<EmbedResource> resources, string dir, string name, int depth) {
+    void CollectEmbedDirectory(List<EmbedResource> resources, string dir, string name, int depth, List<string> keepSubdirs) {
         if (depth > 128) { return; }
         string prefix = name == "" ? "" : name + "/";
         // Compiler inputs come from disk, including hidden entries.
@@ -74,9 +85,16 @@ partial class Irgen {
         List<PlatformFileEntry> dirs = Pal.FileSystem.EnumerateEntries(dir, true, true);
         for (int i = 0; i < dirs.Count; i = i + 1) {
             string leaf = dirs[i].name;
+            if (depth == 1 && keepSubdirs != null && keepSubdirs.Count > 0) {
+                bool keep = false;
+                for (int ki = 0; ki < keepSubdirs.Count; ki = ki + 1) {
+                    if (keepSubdirs[ki] == leaf) { keep = true; break; }
+                }
+                if (!keep) { continue; }
+            }
             string path = Path.Combine(dir, leaf);
             if (!File.IsReparsePoint(path)) {
-                CollectEmbedDirectory(resources, path, prefix + leaf, depth + 1);
+                CollectEmbedDirectory(resources, path, prefix + leaf, depth + 1, null);
             }
         }
     }
@@ -101,47 +119,96 @@ partial class Irgen {
         }
     }
 
-    string EmitEmbedBytes(string symbol, byte[] bytes, string[] escapes) {
+    string AppendEmbedBytesTo(StringBuilder outGlobals, string symbol, byte[] bytes, string[] escapes) {
         string arrayType = "[" + ((long)bytes.Length + 1) + " x i8]";
-        StringBuilder literal = new StringBuilder();
-        literal.Append(symbol + " = private unnamed_addr constant " + arrayType + " c\"");
+        outGlobals.Append(symbol + " = private unnamed_addr constant " + arrayType + " c\"");
         for (int i = 0; i < bytes.Length; i = i + 1) {
-            literal.Append(escapes[bytes[i] & 255]);
+            outGlobals.Append(escapes[bytes[i] & 255]);
         }
         // The terminator gives an empty payload a stable, non-null byte pointer.
-        literal.Append("\\00\"");
-        H(literal.ToString());
+        outGlobals.Append("\\00\"\n");
         return "getelementptr inbounds (" + arrayType + ", " + arrayType + "* " + symbol + ", i64 0, i64 0)";
     }
 
-    void EmitEmbedResources() {
-        List<EmbedResource> resources = embedResources;
+    public bool HasLiveDefinitionPrefix(string prefix) {
+        if (prefix == null || prefix == "") { return false; }
+        if (liveNativeDefinitions != null) {
+            for (int i = 0; i < liveNativeDefinitions.Count; i = i + 1) {
+                if (liveNativeDefinitions[i].StartsWith(prefix)) { return true; }
+            }
+        }
+        return false;
+    }
+
+    bool ModuleDefinesPrefix(string modText, string prefix) {
+        if (HasLiveDefinitionPrefix(prefix)) { return true; }
+        if (liveNativeDefinitions != null && liveNativeDefinitions.Count > 0) { return false; }
+        int pos = 0;
+        while (pos < modText.Length) {
+            int nl = modText.IndexOf("\n", pos);
+            if (nl < 0) { nl = modText.Length; }
+            int ll = nl - pos;
+            if (ll >= 7 && (int)modText[pos] == 100 && modText.Substring(pos, 7) == "define ") {
+                string sym = HeadSymbol(modText.Substring(pos, ll));
+                if (sym.StartsWith(prefix)) { return true; }
+            }
+            pos = nl + 1;
+        }
+        return false;
+    }
+
+    string InjectEmbedResources(string modText) {
+        List<EmbedResource> resources = embedResources != null ? embedResources : new List<EmbedResource>();
         embedResources = null;
-        if (resources == null || resources.Count == 0) { return; }
+        if (packageEmbedCandidates != null && packageEmbedCandidates.Count > 0) {
+            for (int ci = 0; ci < packageEmbedCandidates.Count; ci = ci + 1) {
+                PackageEmbedCandidate cand = packageEmbedCandidates[ci];
+                if (cand.SymPrefix != "" && !ModuleDefinesPrefix(modText, cand.SymPrefix)) { continue; }
+                string path = cand.ResolvedPath;
+                #if WINDOWS
+                path = path.Replace("/", "\\");
+                #endif
+                if (Directory.ExistsOnDisk(path)) {
+                    CollectEmbedDirectory(resources, path, cand.Mount, 1, cand.KeepSubdirs);
+                } else if (File.Exists(path)) {
+                    CollectEmbedFile(resources, path, cand.Mount);
+                }
+            }
+            packageEmbedCandidates = null;
+        }
+        if (resources.Count == 0) { return modText; }
+        int sinitEntry = modText.IndexOf("define internal void @__zan_static_init() {\nentry:\n");
+        if (sinitEntry < 0) { return modText; }
+        int insertAt = sinitEntry + "define internal void @__zan_static_init() {\nentry:\n".Length;
+
         string[] escapes = new string[256];
         for (int i = 0; i < escapes.Length; i = i + 1) { escapes[i] = "\\" + Hex2(i); }
         string entryType = "{ i8*, i8*, i64 }";
         string tableType = "[" + resources.Count + " x " + entryType + "]";
+        StringBuilder globals = new StringBuilder();
         StringBuilder table = new StringBuilder();
         table.Append("@zan.embed.tbl = private constant " + tableType + " [\n");
         for (int i = 0; i < resources.Count; i = i + 1) {
             EmbedResource resource = resources[i];
-            string name = EmitEmbedBytes("@zan.embed.n" + i, resource.name.ToBytes(), escapes);
-            string data = EmitEmbedBytes("@zan.embed.d" + i, resource.data, escapes);
+            string name = AppendEmbedBytesTo(globals, "@zan.embed.n" + i, resource.name.ToBytes(), escapes);
+            string data = AppendEmbedBytesTo(globals, "@zan.embed.d" + i, resource.data, escapes);
             if (i > 0) { table.Append(",\n"); }
             table.Append("  " + entryType + " { i8* " + name + ", i8* " + data + ", i64 " + resource.data.Length + " }");
         }
-        table.Append("\n]");
-        H(table.ToString());
+        table.Append("\n]\n");
+        globals.Append(table.ToString());
         if (!ExternSeen("zan_embed_register")) {
-            H("declare void @zan_embed_register(i8*, i64)");
+            globals.Append("declare void @zan_embed_register(i8*, i64) nounwind\n");
             externDecls.Add("zan_embed_register");
         }
-        embedRegistration = "  call void @zan_embed_register(i8* bitcast (" + tableType
+        string regCall = "  call void @zan_embed_register(i8* bitcast (" + tableType
             + "* @zan.embed.tbl to i8*), i64 " + resources.Count + ")\n";
-    }
-
-    void AppendEmbedRegistration(StringBuilder result) {
-        if (embedRegistration != null) { result.Append(embedRegistration); }
+        StringBuilder outMod = new StringBuilder();
+        outMod.Append(modText.Substring(0, sinitEntry));
+        outMod.Append(globals.ToString());
+        outMod.Append("define internal void @__zan_static_init() {\nentry:\n");
+        outMod.Append(regCall);
+        outMod.Append(modText.Substring(insertAt));
+        return outMod.ToString();
     }
 }

@@ -19,11 +19,26 @@ public class PackageInstallResult {
     }
 }
 
-class PackageStoreManifest {
+public class PackageEmbedSpec {
+    public string Mount = "";
+    public string RelPath = "";
+    public string SymPrefix = "";
+    public string FilterKey = "";
+    public string GateKey = "";
+    public string Baseline = "";
+}
+
+public class PackageStoreManifest {
     public string Name = "";
     public string Version = "";
     public string PluginId = "";
     public string Generator = "";
+    public string Catalog = "";
+    public string Subsystem = "";
+    public string SubsystemSym = "";
+    public string SubsystemDriver = "";
+    public List<PackageEmbedSpec> Embeds = new List<PackageEmbedSpec>();
+    public Dictionary<string, string> Properties = new Dictionary<string, string>();
 }
 
 #if WINDOWS
@@ -67,6 +82,20 @@ public static class PackageStore {
         if (!File.Exists(path)) { return ""; }
         PackageStoreManifest manifest = ReadManifest(path);
         return manifest == null ? "" : manifest.Name;
+    }
+
+    public static PackageStoreManifest LoadManifest(string root) {
+        if (root == null || root == "") { return null; }
+        string path = Path.Combine(root, "zan.pkg");
+        if (!File.Exists(path)) { return null; }
+        return ReadManifest(path);
+    }
+
+    public static string ProjectProperty(string root, string key) {
+        if (root == null || root == "" || key == null || key == "") { return ""; }
+        PackageStoreManifest manifest = LoadManifest(root);
+        if (manifest == null || !manifest.Properties.ContainsKey(key)) { return ""; }
+        return manifest.Properties[key];
     }
 
     // Status is the value of the C driver's status field. The caller writes the CLI output.
@@ -498,6 +527,10 @@ public static class PackageStore {
                 manifest.Version = JsonString(root, "version");
                 manifest.PluginId = JsonString(root, "plugin_id");
                 manifest.Generator = JsonString(root, "generator");
+                manifest.Catalog = JsonString(root, "catalog");
+                manifest.Subsystem = JsonString(root, "subsystem");
+                manifest.SubsystemSym = JsonString(root, "subsystem_sym");
+                manifest.SubsystemDriver = JsonString(root, "subsystem_driver");
             } else {
                 ReadIni(text, manifest);
             }
@@ -521,6 +554,7 @@ public static class PackageStore {
 
     private static void ReadIni(string text, PackageStoreManifest manifest) {
         bool metadata = true;
+        bool inEmbed = false;
         bool dependencyArray = false;
         int start = 0;
         while (start < text.Length) {
@@ -530,11 +564,13 @@ public static class PackageStore {
             start = end + 1;
             if (line != "" && !line.StartsWith("#")) {
                 if (line.StartsWith("[")) {
-                    metadata = !line.StartsWith("[deps]") && !line.StartsWith("[dependencies]")
-                        && !line.StartsWith("[embed]") && !line.StartsWith("[embeds]");
+                    inEmbed = line.StartsWith("[embed]") || line.StartsWith("[embeds]");
+                    metadata = !inEmbed && !line.StartsWith("[deps]") && !line.StartsWith("[dependencies]");
                     dependencyArray = false;
                 } else if (dependencyArray) {
                     dependencyArray = !ClosesArray(line);
+                } else if (inEmbed) {
+                    ParseEmbedIniLine(line, manifest);
                 } else if (metadata) {
                     int keyEnd = 0;
                     while (keyEnd < line.Length && line[keyEnd] != '=' && !IsSpace(line[keyEnd] & 255)) { keyEnd++; }
@@ -543,17 +579,92 @@ public static class PackageStore {
                     if (valueAt < line.Length && line[valueAt] == '=') { valueAt = SkipSpace(line, valueAt + 1); }
                     if ((key == "deps" || key == "dependencies") && valueAt < line.Length && line[valueAt] == '[') {
                         dependencyArray = !ClosesArray(line.Substring(valueAt + 1));
-                    } else if (key == "name" || key == "version" || key == "plugin_id" || key == "generator") {
-                        string value = IniValue(line, valueAt);
+                    } else if (key != "") {
+                        int afterVal = 0;
+                        string value = IniValueEnd(line, valueAt, out afterVal);
+                        manifest.Properties[key] = value;
                         if (key == "name") { manifest.Name = value; }
                         else if (key == "version") { manifest.Version = value; }
                         else if (key == "plugin_id") { manifest.PluginId = value; }
-                        else { manifest.Generator = value; }
+                        else if (key == "generator") { manifest.Generator = value; }
+                        else if (key == "catalog") { manifest.Catalog = value; }
+                        else if (key == "subsystem") {
+                            manifest.Subsystem = value;
+                            ParseSubsystemClauses(line, afterVal, manifest);
+                        }
                     }
                 }
             }
             if (end < text.Length && (text[end] & 255) == 0) { return; }
         }
+    }
+
+    private static void ParseSubsystemClauses(string line, int pos, PackageStoreManifest manifest) {
+        while (pos < line.Length) {
+            pos = SkipSpace(line, pos);
+            if (pos >= line.Length) { return; }
+            if (pos + 2 < line.Length && line[pos] == 'i' && line[pos + 1] == 'f' && IsSpace(line[pos + 2] & 255)) {
+                pos = SkipSpace(line, pos + 2);
+                int stop = ReadTokenEnd(line, pos);
+                manifest.SubsystemSym = line.Substring(pos, stop - pos);
+                pos = stop;
+            } else if (pos + 7 <= line.Length && line.Substring(pos, 7) == "driver=") {
+                pos = pos + 7;
+                int stop = ReadTokenEnd(line, pos);
+                manifest.SubsystemDriver = line.Substring(pos, stop - pos);
+                pos = stop;
+            } else {
+                pos = ReadTokenEnd(line, pos + 1);
+            }
+        }
+    }
+
+    private static void ParseEmbedIniLine(string line, PackageStoreManifest manifest) {
+        int keyEnd = 0;
+        while (keyEnd < line.Length && line[keyEnd] != '=' && !IsSpace(line[keyEnd] & 255)) { keyEnd++; }
+        string key = line.Substring(0, keyEnd);
+        int valueAt = SkipSpace(line, keyEnd);
+        if (valueAt < line.Length && line[valueAt] == '=') { valueAt = SkipSpace(line, valueAt + 1); }
+        int pos = 0;
+        string relPath = IniValueEnd(line, valueAt, out pos);
+        if (key == "" || relPath == "") { return; }
+        PackageEmbedSpec spec = new PackageEmbedSpec();
+        spec.Mount = key;
+        spec.RelPath = relPath;
+        while (pos < line.Length) {
+            pos = SkipSpace(line, pos);
+            if (pos >= line.Length) { break; }
+            if (pos + 2 < line.Length && line[pos] == 'i' && line[pos + 1] == 'f' && IsSpace(line[pos + 2] & 255)) {
+                pos = SkipSpace(line, pos + 2);
+                int stop = ReadTokenEnd(line, pos);
+                spec.SymPrefix = line.Substring(pos, stop - pos);
+                pos = stop;
+            } else if (pos + 7 <= line.Length && line.Substring(pos, 7) == "filter=") {
+                pos = pos + 7;
+                int stop = ReadTokenEnd(line, pos);
+                spec.FilterKey = line.Substring(pos, stop - pos);
+                pos = stop;
+            } else if (pos + 5 <= line.Length && line.Substring(pos, 5) == "gate=") {
+                pos = pos + 5;
+                int stop = ReadTokenEnd(line, pos);
+                spec.GateKey = line.Substring(pos, stop - pos);
+                pos = stop;
+            } else if (pos + 9 <= line.Length && line.Substring(pos, 9) == "baseline=") {
+                pos = pos + 9;
+                int stop = ReadTokenEnd(line, pos);
+                spec.Baseline = line.Substring(pos, stop - pos);
+                pos = stop;
+            } else {
+                pos = ReadTokenEnd(line, pos + 1);
+            }
+        }
+        manifest.Embeds.Add(spec);
+    }
+
+    private static int ReadTokenEnd(string line, int start) {
+        int stop = start;
+        while (stop < line.Length && !IsSpace(line[stop] & 255)) { stop++; }
+        return stop;
     }
 
     private static bool ClosesArray(string line) {
@@ -565,15 +676,20 @@ public static class PackageStore {
         return false;
     }
 
-    private static string IniValue(string line, int start) {
-        if (start == line.Length) { return ""; }
+    private static string IniValueEnd(string line, int start, out int nextPos) {
+        if (start >= line.Length) { nextPos = line.Length; return ""; }
         if (line[start] == '"') {
             int quote = line.IndexOf("\"", start + 1);
-            int end = quote < 0 ? line.Length : quote;
-            return line.Substring(start + 1, end - start - 1);
+            if (quote < 0) {
+                nextPos = line.Length;
+                return line.Substring(start + 1, line.Length - start - 1);
+            }
+            nextPos = quote + 1;
+            return line.Substring(start + 1, quote - start - 1);
         }
         int stop = start;
         while (stop < line.Length && !IsSpace(line[stop] & 255)) { stop++; }
+        nextPos = stop;
         return line.Substring(start, stop - start);
     }
 
