@@ -334,6 +334,12 @@ static LLVMValueRef emit_expr_impl(zan_irgen_t *g, zan_ast_node_t *expr, local_s
             zan_builder_restore(g, pattern_point);
             bool pattern_rc = is_rc_managed_type(bt) &&
                 LLVMGetTypeKind(btll) == LLVMPointerTypeKind;
+            bool pattern_struct_unbox =
+                bt && bt->kind == TYPE_STRUCT &&
+                LLVMGetTypeKind(btll) == LLVMStructTypeKind &&
+                LLVMGetTypeKind(LLVMTypeOf(v)) == LLVMPointerTypeKind;
+            bool pattern_struct_rc =
+                pattern_struct_unbox && type_contains_collection_rc(g, bt, 0);
             bool source_owned = expr_yields_owned_rc_value(g,
                 expr->type_test.expr, locals) != 0;
             LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(g->builder));
@@ -343,13 +349,27 @@ static LLVMValueRef emit_expr_impl(zan_irgen_t *g, zan_ast_node_t *expr, local_s
             LLVMBuildCondBr(g->builder, matched, hit, miss);
             LLVMPositionBuilderAtEnd(g->builder, hit);
             LLVMValueRef castv = v;
-            if (LLVMTypeOf(castv) != btll &&
-                LLVMGetTypeKind(btll) == LLVMPointerTypeKind &&
-                LLVMGetTypeKind(LLVMTypeOf(castv)) == LLVMPointerTypeKind)
-                castv = LLVMBuildBitCast(g->builder, castv, btll, "pat.cast");
-            if (pattern_rc && !source_owned)
-                emit_rc_retain_for_type(g, bt, castv);
-            zan_store_fit(g, castv, slot);
+            if (pattern_struct_unbox) {
+                /* A556-2：装箱结构体首字为 vtable tag，载荷在 +8 */
+                LLVMValueRef p8 = LLVMBuildGEP2(
+                    g->builder, LLVMInt8TypeInContext(g->ctx), v,
+                    (LLVMValueRef[]){LLVMConstInt(LLVMInt64TypeInContext(g->ctx), 8, 0)},
+                    1, "pat.box.p8");
+                LLVMValueRef pl = LLVMBuildBitCast(
+                    g->builder, p8, LLVMPointerType(btll, 0), "pat.box.p");
+                castv = LLVMBuildLoad2(g->builder, btll, pl, "pat.unbox");
+                if (pattern_struct_rc)
+                    emit_collection_value_retain(g, bt, castv, 0);
+                LLVMBuildStore(g->builder, castv, slot);
+            } else {
+                if (LLVMTypeOf(castv) != btll &&
+                    LLVMGetTypeKind(btll) == LLVMPointerTypeKind &&
+                    LLVMGetTypeKind(LLVMTypeOf(castv)) == LLVMPointerTypeKind)
+                    castv = LLVMBuildBitCast(g->builder, castv, btll, "pat.cast");
+                if (pattern_rc && !source_owned)
+                    emit_rc_retain_for_type(g, bt, castv);
+                zan_store_fit(g, castv, slot);
+            }
             if (!pattern_rc)
                 emit_release_owned_call_temp(g, expr->type_test.expr, v, locals);
             LLVMBuildBr(g->builder, done);
@@ -359,7 +379,12 @@ static LLVMValueRef emit_expr_impl(zan_irgen_t *g, zan_ast_node_t *expr, local_s
             LLVMBuildBr(g->builder, done);
             LLVMPositionBuilderAtEnd(g->builder, done);
             local_add(locals, expr->type_test.var_name, slot, bt);
-            if (pattern_rc) arc_own_local(g, locals);
+            if (pattern_rc) {
+                arc_own_local(g, locals);
+            } else if (pattern_struct_rc) {
+                locals->vars[locals->count - 1].struct_rc = 1;
+                lpad_register_local(g, &locals->vars[locals->count - 1]);
+            }
         } else {
             emit_release_owned_call_temp(g, expr->type_test.expr, v, locals);
         }

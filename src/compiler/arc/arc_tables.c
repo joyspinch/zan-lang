@@ -310,16 +310,553 @@ void emit_arc_release_typed(zan_irgen_t *g, zan_type_t *type, LLVMValueRef v) {
             g->rt_release_dyn, &v, 1, "");
 }
 
-/* 构建已注册释放声明的类释放函数体（仅限实际引用/分配的类） */
+enum {
+  ZAN_RL_TAG_END = 0,
+  ZAN_RL_TAG_STR = 1,
+  ZAN_RL_TAG_DYN = 2,
+  ZAN_RL_TAG_CLO = 3,
+  ZAN_RL_TAG_OBJ = 4,
+  ZAN_RL_TAG_ARR_POD = 5,
+};
+
+static void mark_noinline_attr(zan_irgen_t *g, LLVMValueRef fn) {
+  unsigned nk = LLVMGetEnumAttributeKindForName("noinline", 8);
+  LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex,
+                          LLVMCreateEnumAttribute(g->ctx, nk, 0));
+}
+
+/* 共享 RC 递减头：返回 relf 基本块，供 POD 共享析构与表驱动解释器复用。 */
+static LLVMBasicBlockRef emit_class_rc_prologue(zan_irgen_t *g,
+                                                LLVMValueRef fn,
+                                                LLVMValueRef obj,
+                                                LLVMBasicBlockRef *out_dorel,
+                                                LLVMBasicBlockRef *out_ret) {
+  LLVMContextRef c = g->ctx;
+  LLVMBuilderRef b = g->builder;
+  LLVMTypeRef i8ptr = LLVMPointerType(LLVMInt8TypeInContext(c), 0);
+  LLVMTypeRef rc_ty = LLVMInt32TypeInContext(c);
+  LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(c, fn, "entry");
+  LLVMBasicBlockRef cont = LLVMAppendBasicBlockInContext(c, fn, "cont");
+  LLVMBasicBlockRef relf = LLVMAppendBasicBlockInContext(c, fn, "relf");
+  LLVMBasicBlockRef dorel = LLVMAppendBasicBlockInContext(c, fn, "dorel");
+  LLVMBasicBlockRef ret = LLVMAppendBasicBlockInContext(c, fn, "ret");
+  LLVMPositionBuilderAtEnd(b, entry);
+  LLVMValueRef isnull =
+      zan_icmp(b, LLVMIntEQ, obj, LLVMConstNull(i8ptr), "isnull");
+  zan_set_branch_weights(g, LLVMBuildCondBr(b, isnull, ret, cont), 1, 2000);
+  LLVMPositionBuilderAtEnd(b, cont);
+  LLVMValueRef rcip = zan_rc_ptr(g, b, obj, "rcp");
+  LLVMValueRef zan_emit_weak_any(zan_irgen_t *);
+  if (!g->arc_guard) {
+    LLVMValueRef rc_now = LLVMBuildLoad2(b, rc_ty, rcip, "rcnow");
+    LLVMSetOrdering(rc_now, LLVMAtomicOrderingMonotonic);
+    LLVMSetAlignment(rc_now, 4);
+    LLVMBasicBlockRef uniq_chk =
+        LLVMAppendBasicBlockInContext(c, fn, "uniq.chk");
+    LLVMBasicBlockRef uniq_go = LLVMAppendBasicBlockInContext(c, fn, "uniq.go");
+    LLVMBasicBlockRef atomic_bb =
+        LLVMAppendBasicBlockInContext(c, fn, "sub.atomic");
+    LLVMValueRef is_uniq =
+        zan_icmp(b, LLVMIntEQ, rc_now, LLVMConstInt(rc_ty, 1, 0), "isuniq");
+    zan_set_branch_weights(g, LLVMBuildCondBr(b, is_uniq, uniq_chk, atomic_bb),
+                           2000, 1);
+    LLVMPositionBuilderAtEnd(b, uniq_chk);
+    zan_set_branch_weights(
+        g, LLVMBuildCondBr(b, zan_emit_weak_any(g), atomic_bb, uniq_go), 1,
+        2000);
+    LLVMPositionBuilderAtEnd(b, uniq_go);
+    LLVMValueRef st0 = LLVMBuildStore(b, LLVMConstInt(rc_ty, 0, 0), rcip);
+    LLVMSetOrdering(st0, LLVMAtomicOrderingMonotonic);
+    LLVMSetAlignment(st0, 4);
+    LLVMBuildFence(b, LLVMAtomicOrderingAcquire, 0, "");
+    LLVMBuildBr(b, relf);
+    LLVMPositionBuilderAtEnd(b, atomic_bb);
+  }
+  LLVMValueRef rc_old = LLVMBuildAtomicRMW(b, LLVMAtomicRMWBinOpSub, rcip,
+                                           LLVMConstInt(rc_ty, 1, 0),
+                                           LLVMAtomicOrderingRelease, 0);
+  LLVMValueRef is1 =
+      zan_icmp(b, LLVMIntEQ, rc_old, LLVMConstInt(rc_ty, 1, 0), "is1");
+  LLVMValueRef over =
+      zan_icmp(b, LLVMIntSLE, rc_old, LLVMConstInt(rc_ty, 0, 0), "over");
+  LLVMBasicBlockRef last_bb = LLVMAppendBasicBlockInContext(c, fn, "last");
+  zan_set_branch_weights(g, LLVMBuildCondBr(b, over, dorel, last_bb), 1, 2000);
+  LLVMPositionBuilderAtEnd(b, last_bb);
+  LLVMBasicBlockRef begin_bb = LLVMAppendBasicBlockInContext(c, fn, "begin");
+  LLVMBuildCondBr(b, is1, begin_bb, ret);
+  LLVMPositionBuilderAtEnd(b, begin_bb);
+  LLVMBuildFence(b, LLVMAtomicOrderingAcquire, 0, "");
+  LLVMBasicBlockRef wcall_bb =
+      LLVMAppendBasicBlockInContext(c, fn, "weak.begin.call");
+  zan_set_branch_weights(
+      g, LLVMBuildCondBr(b, zan_emit_weak_any(g), wcall_bb, relf), 1, 2000);
+  LLVMPositionBuilderAtEnd(b, wcall_bb);
+  LLVMValueRef weak_ok =
+      zan_call2(b, LLVMGlobalGetValueType(g->rt_weak_destroy_begin),
+                g->rt_weak_destroy_begin, &obj, 1, "weak.begin");
+  LLVMBuildCondBr(b, weak_ok, relf, ret);
+  *out_dorel = dorel;
+  *out_ret = ret;
+  return relf;
+}
+
+static LLVMValueRef get_pod_release_fn(zan_irgen_t *g, bool pad16) {
+  const char *fname = pad16 ? "__zan_release_pod16" : "__zan_release_pod";
+  LLVMValueRef existing = LLVMGetNamedFunction(g->mod, fname);
+  if (existing)
+    return existing;
+  LLVMContextRef c = g->ctx;
+  LLVMBuilderRef b = g->builder;
+  LLVMTypeRef i8ptr = LLVMPointerType(LLVMInt8TypeInContext(c), 0);
+  LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(c), &i8ptr, 1, 0);
+  LLVMValueRef fn = LLVMAddFunction(g->mod, fname, fty);
+  LLVMSetLinkage(fn, LLVMInternalLinkage);
+  LLVMSetUnnamedAddress(fn, LLVMGlobalUnnamedAddr);
+  zan_mark_nounwind(g, fn);
+  mark_noinline_attr(g, fn);
+
+  zan_builder_point_t pt = zan_builder_save(g);
+  LLVMValueRef saved_fn = g->current_fn;
+  bool saved_no_rt = g->current_fn_no_runtime;
+  g->current_fn = fn;
+  g->current_fn_no_runtime = false;
+  di_clear(g);
+
+  LLVMValueRef obj = LLVMGetParam(fn, 0);
+  LLVMBasicBlockRef dorel = NULL, ret = NULL;
+  LLVMBasicBlockRef relf = emit_class_rc_prologue(g, fn, obj, &dorel, &ret);
+  LLVMPositionBuilderAtEnd(b, relf);
+  LLVMValueRef freefn =
+      pad16 ? get_arc_free_obj16_decl(g) : get_arc_free_obj_decl(g);
+  zan_call2(b, LLVMGlobalGetValueType(freefn), freefn, &obj, 1, "");
+  LLVMBuildBr(b, ret);
+  LLVMPositionBuilderAtEnd(b, dorel);
+  zan_call2(b, fty, g->rt_release, &obj, 1, "");
+  LLVMBuildBr(b, ret);
+  LLVMPositionBuilderAtEnd(b, ret);
+  LLVMBuildRetVoid(b);
+
+  g->current_fn = saved_fn;
+  g->current_fn_no_runtime = saved_no_rt;
+  zan_builder_restore(g, pt);
+  return fn;
+}
+
+static LLVMValueRef build_layout_release_fn(zan_irgen_t *g,
+                                            unsigned used_tags,
+                                            bool any_pad16) {
+  LLVMValueRef existing = LLVMGetNamedFunction(g->mod, "__zan_layout_release");
+  if (existing)
+    return existing;
+  LLVMContextRef c = g->ctx;
+  LLVMBuilderRef b = g->builder;
+  LLVMTypeRef i8 = LLVMInt8TypeInContext(c);
+  LLVMTypeRef i16 = LLVMInt16TypeInContext(c);
+  LLVMTypeRef i64 = LLVMInt64TypeInContext(c);
+  LLVMTypeRef i8ptr = LLVMPointerType(i8, 0);
+  LLVMTypeRef i16ptr = LLVMPointerType(i16, 0);
+  LLVMTypeRef i8pp = LLVMPointerType(i8ptr, 0);
+  LLVMTypeRef params[2] = {i8ptr, i16ptr};
+  LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(c), params, 2, 0);
+  LLVMValueRef fn = LLVMAddFunction(g->mod, "__zan_layout_release", fty);
+  LLVMSetLinkage(fn, LLVMInternalLinkage);
+  LLVMSetUnnamedAddress(fn, LLVMGlobalUnnamedAddr);
+  zan_mark_nounwind(g, fn);
+  mark_noinline_attr(g, fn);
+
+  zan_builder_point_t pt = zan_builder_save(g);
+  LLVMValueRef saved_fn = g->current_fn;
+  bool saved_no_rt = g->current_fn_no_runtime;
+  g->current_fn = fn;
+  g->current_fn_no_runtime = false;
+  di_clear(g);
+
+  LLVMValueRef obj = LLVMGetParam(fn, 0);
+  LLVMValueRef tbl = LLVMGetParam(fn, 1);
+  LLVMBasicBlockRef dorel = NULL, ret = NULL;
+  LLVMBasicBlockRef relf = emit_class_rc_prologue(g, fn, obj, &dorel, &ret);
+
+  LLVMBasicBlockRef loop_hdr = LLVMAppendBasicBlockInContext(c, fn, "rl.hdr");
+  LLVMBasicBlockRef loop_body = LLVMAppendBasicBlockInContext(c, fn, "rl.body");
+  LLVMBasicBlockRef dispatch = LLVMAppendBasicBlockInContext(c, fn, "rl.disp");
+  LLVMBasicBlockRef loop_latch =
+      LLVMAppendBasicBlockInContext(c, fn, "rl.latch");
+  LLVMBasicBlockRef freebb = LLVMAppendBasicBlockInContext(c, fn, "freebb");
+
+  LLVMPositionBuilderAtEnd(b, relf);
+  LLVMBuildBr(b, loop_hdr);
+
+  LLVMPositionBuilderAtEnd(b, loop_hdr);
+  LLVMValueRef idx = LLVMBuildPhi(b, i64, "rl.i");
+  LLVMValueRef slotp = LLVMBuildGEP2(b, i16, tbl, &idx, 1, "rl.ep");
+  LLVMValueRef word = LLVMBuildLoad2(b, i16, slotp, "rl.w");
+  LLVMValueRef is_end =
+      zan_icmp(b, LLVMIntEQ, word, LLVMConstInt(i16, ZAN_RL_TAG_END, 0),
+               "rl.end");
+  LLVMBuildCondBr(b, is_end, freebb, loop_body);
+
+  LLVMPositionBuilderAtEnd(b, loop_body);
+  LLVMValueRef off_q =
+      LLVMBuildLShr(b, word, LLVMConstInt(i16, 3, 0), "rl.offq");
+  LLVMValueRef off64 = LLVMBuildShl(b, LLVMBuildZExt(b, off_q, i64, "rl.offz"),
+                                    LLVMConstInt(i64, 2, 0), "rl.off");
+  LLVMValueRef fp = LLVMBuildGEP2(b, i8, obj, &off64, 1, "rl.fp");
+  LLVMValueRef fpp = LLVMBuildBitCast(b, fp, i8pp, "rl.fpp");
+  LLVMValueRef fval = LLVMBuildLoad2(b, i8ptr, fpp, "rl.fv");
+  LLVMValueRef fv_null =
+      zan_icmp(b, LLVMIntEQ, fval, LLVMConstNull(i8ptr), "rl.fvnull");
+  LLVMBuildCondBr(b, fv_null, loop_latch, dispatch);
+
+  LLVMPositionBuilderAtEnd(b, dispatch);
+  LLVMValueRef tag =
+      zan_and(b, word, LLVMConstInt(i16, 7, 0), "rl.tag");
+  unsigned ncases = 0;
+  for (int t = 1; t <= 5; t++)
+    if (used_tags & (1u << t))
+      ncases++;
+  LLVMValueRef sw = LLVMBuildSwitch(b, tag, loop_latch, ncases);
+  if (used_tags & (1u << ZAN_RL_TAG_STR)) {
+    LLVMBasicBlockRef bb = LLVMAppendBasicBlockInContext(c, fn, "rl.str");
+    LLVMAddCase(sw, LLVMConstInt(i16, ZAN_RL_TAG_STR, 0), bb);
+    LLVMPositionBuilderAtEnd(b, bb);
+    emit_string_release(g, fval);
+    LLVMBuildBr(b, loop_latch);
+  }
+  if (used_tags & (1u << ZAN_RL_TAG_DYN)) {
+    LLVMBasicBlockRef bb = LLVMAppendBasicBlockInContext(c, fn, "rl.dyn");
+    LLVMAddCase(sw, LLVMConstInt(i16, ZAN_RL_TAG_DYN, 0), bb);
+    LLVMPositionBuilderAtEnd(b, bb);
+    emit_arc_release_typed(g, NULL, fval);
+    LLVMBuildBr(b, loop_latch);
+  }
+  if (used_tags & (1u << ZAN_RL_TAG_CLO)) {
+    LLVMBasicBlockRef bb = LLVMAppendBasicBlockInContext(c, fn, "rl.clo");
+    LLVMAddCase(sw, LLVMConstInt(i16, ZAN_RL_TAG_CLO, 0), bb);
+    LLVMPositionBuilderAtEnd(b, bb);
+    emit_closure_release(g, fval);
+    LLVMBuildBr(b, loop_latch);
+  }
+  if (used_tags & (1u << ZAN_RL_TAG_OBJ)) {
+    LLVMBasicBlockRef bb = LLVMAppendBasicBlockInContext(c, fn, "rl.obj");
+    LLVMAddCase(sw, LLVMConstInt(i16, ZAN_RL_TAG_OBJ, 0), bb);
+    LLVMPositionBuilderAtEnd(b, bb);
+    emit_release_obj_value(g, fval);
+    LLVMBuildBr(b, loop_latch);
+  }
+  if (used_tags & (1u << ZAN_RL_TAG_ARR_POD)) {
+    LLVMBasicBlockRef bb = LLVMAppendBasicBlockInContext(c, fn, "rl.arr");
+    LLVMAddCase(sw, LLVMConstInt(i16, ZAN_RL_TAG_ARR_POD, 0), bb);
+    LLVMPositionBuilderAtEnd(b, bb);
+    zan_call2(b, LLVMFunctionType(LLVMVoidTypeInContext(c), &i8ptr, 1, 0),
+              g->rt_arr_release, &fval, 1, "");
+    LLVMBuildBr(b, loop_latch);
+  }
+
+  LLVMPositionBuilderAtEnd(b, loop_latch);
+  LLVMValueRef next_idx =
+      LLVMBuildAdd(b, idx, LLVMConstInt(i64, 1, 0), "rl.next");
+  LLVMBuildBr(b, loop_hdr);
+
+  LLVMValueRef phi_vals[2] = {LLVMConstInt(i64, 1, 0), next_idx};
+  LLVMBasicBlockRef phi_bbs[2] = {relf, loop_latch};
+  LLVMAddIncoming(idx, phi_vals, phi_bbs, 2);
+
+  LLVMPositionBuilderAtEnd(b, freebb);
+  if (any_pad16) {
+    LLVMValueRef flags = LLVMBuildLoad2(b, i16, tbl, "rl.flags");
+    LLVMValueRef is_p16 = zan_icmp(
+        b, LLVMIntNE, zan_and(b, flags, LLVMConstInt(i16, 1, 0), "rl.p16b"),
+        LLVMConstInt(i16, 0, 0), "rl.isp16");
+    LLVMBasicBlockRef f8 = LLVMAppendBasicBlockInContext(c, fn, "rl.free8");
+    LLVMBasicBlockRef f16 = LLVMAppendBasicBlockInContext(c, fn, "rl.free16");
+    zan_set_branch_weights(g, LLVMBuildCondBr(b, is_p16, f16, f8), 1, 2000);
+    LLVMPositionBuilderAtEnd(b, f8);
+    LLVMValueRef free8 = get_arc_free_obj_decl(g);
+    zan_call2(b, LLVMGlobalGetValueType(free8), free8, &obj, 1, "");
+    LLVMBuildBr(b, ret);
+    LLVMPositionBuilderAtEnd(b, f16);
+    LLVMValueRef free16 = get_arc_free_obj16_decl(g);
+    zan_call2(b, LLVMGlobalGetValueType(free16), free16, &obj, 1, "");
+    LLVMBuildBr(b, ret);
+  } else {
+    LLVMValueRef free8 = get_arc_free_obj_decl(g);
+    zan_call2(b, LLVMGlobalGetValueType(free8), free8, &obj, 1, "");
+    LLVMBuildBr(b, ret);
+  }
+
+  LLVMPositionBuilderAtEnd(b, dorel);
+  zan_call2(b, LLVMFunctionType(LLVMVoidTypeInContext(c), &i8ptr, 1, 0),
+            g->rt_release, &obj, 1, "");
+  LLVMBuildBr(b, ret);
+  LLVMPositionBuilderAtEnd(b, ret);
+  LLVMBuildRetVoid(b);
+
+  g->current_fn = saved_fn;
+  g->current_fn_no_runtime = saved_no_rt;
+  zan_builder_restore(g, pt);
+  return fn;
+}
+
+static bool collect_class_release_layout(zan_irgen_t *g, zan_symbol_t *sym,
+                                         zan_type_t *inst, uint16_t **out_words,
+                                         int *out_len, bool *out_pad16,
+                                         unsigned *out_tags) {
+  *out_words = NULL;
+  *out_len = 0;
+  *out_pad16 = false;
+  *out_tags = 0;
+  LLVMTargetDataRef td = LLVMGetModuleDataLayout(g->mod);
+  if (!td)
+    return false;
+  LLVMTypeRef structT = get_struct_llvm_type(g, sym);
+  if (!structT || LLVMGetTypeKind(structT) != LLVMStructTypeKind ||
+      LLVMIsOpaqueStruct(structT))
+    return false;
+  unsigned nstruct_elems = LLVMCountStructElementTypes(structT);
+  bool pad16 = (sym->kind == SYM_CLASS && zan_class_needs_pad16(structT));
+  *out_pad16 = pad16;
+  uint64_t base_off = (sym->kind == SYM_STRUCT) ? 8 : 0;
+
+  uint16_t stack_buf[32];
+  uint16_t *buf = stack_buf;
+  int cap = 32;
+  int count = 0;
+  unsigned tags = 0;
+
+  int fi = class_vptr_offset(sym);
+  for (int i = 0; i < sym->member_count; i++) {
+    zan_symbol_t *m = sym->members[i];
+    if (m->kind != SYM_FIELD && m->kind != SYM_PROPERTY)
+      continue;
+    if (field_member_is_static(m))
+      continue;
+    int idx = fi++;
+    zan_type_t *ft = m->type;
+    if (!ft)
+      continue;
+    if (inst)
+      ft = subst_type_param_deep(g, ft, inst);
+    if (!ft || ft->kind == TYPE_TYPE_PARAM)
+      continue;
+    if (type_is_binding(inst ? inst : sym->type) && m->name.len == 6 &&
+        memcmp(m->name.str, "target", 6) == 0)
+      continue;
+    if ((m->modifiers & MOD_WEAK) &&
+        (is_arc_managed_type(ft) || ft->is_canon) &&
+        (ft->kind == TYPE_INTERFACE || ft->is_canon ||
+         (ft->kind == TYPE_CLASS && ft->sym != NULL))) {
+      if (LLVMGetTypeKind(map_type(g, ft)) == LLVMPointerTypeKind) {
+        if (buf != stack_buf)
+          free(buf);
+        return false;
+      }
+      continue;
+    }
+    unsigned tag = ZAN_RL_TAG_END;
+    if (ft->kind == TYPE_STRING) {
+      if (LLVMGetTypeKind(map_type(g, ft)) == LLVMPointerTypeKind)
+        tag = ZAN_RL_TAG_STR;
+    } else if (ft->kind == TYPE_DELEGATE) {
+      if (LLVMGetTypeKind(map_type(g, ft)) == LLVMPointerTypeKind)
+        tag = ZAN_RL_TAG_CLO;
+    } else if (ft->kind == TYPE_ARRAY) {
+      zan_type_t *et = ft->element_type;
+      if (et && is_rc_managed_type(et)) {
+        if (buf != stack_buf)
+          free(buf);
+        return false;
+      }
+      if (LLVMGetTypeKind(map_type(g, ft)) == LLVMPointerTypeKind)
+        tag = ZAN_RL_TAG_ARR_POD;
+    } else if (is_arc_managed_type(ft)) {
+      if (LLVMGetTypeKind(map_type(g, ft)) == LLVMPointerTypeKind)
+        tag = ZAN_RL_TAG_DYN;
+    } else if (ft->kind == TYPE_STRUCT) {
+      if (type_contains_collection_rc(g, ft, 0)) {
+        if (buf != stack_buf)
+          free(buf);
+        return false;
+      }
+    } else if (ft->kind == TYPE_OBJECT) {
+      tag = ZAN_RL_TAG_OBJ;
+    }
+    if (tag == ZAN_RL_TAG_END)
+      continue;
+
+    if ((unsigned)idx >= nstruct_elems) {
+      if (buf != stack_buf)
+        free(buf);
+      return false;
+    }
+    uint64_t off = base_off + LLVMOffsetOfElement(td, structT, (unsigned)idx);
+    if ((off & 3u) != 0 || off > 32764u) {
+      if (buf != stack_buf)
+        free(buf);
+      return false;
+    }
+    if (count >= cap) {
+      int ncap = cap * 2;
+      uint16_t *nb = (uint16_t *)malloc((size_t)ncap * sizeof(uint16_t));
+      memcpy(nb, buf, (size_t)count * sizeof(uint16_t));
+      if (buf != stack_buf)
+        free(buf);
+      buf = nb;
+      cap = ncap;
+    }
+    buf[count++] = (uint16_t)(((off >> 2) << 3) | tag);
+    tags |= (1u << tag);
+  }
+
+  *out_tags = tags;
+  if (count == 0) {
+    if (buf != stack_buf)
+      free(buf);
+    return true;
+  }
+  int total = count + 2;
+  uint16_t *seq = (uint16_t *)malloc((size_t)total * sizeof(uint16_t));
+  seq[0] = pad16 ? 1u : 0u;
+  memcpy(seq + 1, buf, (size_t)count * sizeof(uint16_t));
+  seq[count + 1] = ZAN_RL_TAG_END;
+  if (buf != stack_buf)
+    free(buf);
+  *out_words = seq;
+  *out_len = total;
+  return true;
+}
+
+/* 构建已注册释放声明的类释放函数体（仅限实际引用/分配的类）：
+ * 0 托管字段 → 共享 @__zan_release_pod / @__zan_release_pod16（保留逃逸分析自释放语义）；
+ * 常规托管字段 → 按紧凑 uint16 布局表去重，发射 2 指令尾调跳板至共享 @__zan_layout_release；
+ * 特殊类（weak / RC 元素数组 / 含托管字段嵌套结构体 / 超大偏移）→ 回退定制函数体。 */
 void emit_all_class_releases(zan_irgen_t *g) {
-  for (int i = 0; i < g->class_release_count; i++) {
+  int n = g->class_release_count;
+  if (n <= 0)
+    return;
+  typedef struct {
+    int mode; /* 0=skip, 1=fallback, 2=pod, 3=layout */
+    bool pad16;
+    uint16_t *words;
+    int len;
+  } rl_plan_t;
+  typedef struct {
+    uint16_t *words;
+    int len;
+    LLVMValueRef thunk;
+  } rl_uniq_t;
+
+  rl_plan_t *plans = (rl_plan_t *)calloc((size_t)n, sizeof(rl_plan_t));
+  unsigned used_tags = 0;
+  bool any_layout = false;
+  bool any_pad16 = false;
+  for (int i = 0; i < n; i++) {
     zan_symbol_t *sym = g->class_release[i].sym;
     zan_type_t *inst = g->class_release[i].inst;
     LLVMValueRef fn = g->class_release[i].fn;
     if (!sym || !fn || LLVMCountBasicBlocks(fn) > 0)
       continue;
-    build_class_release_body(g, sym, inst, fn);
+    unsigned tags = 0;
+    if (!collect_class_release_layout(g, sym, inst, &plans[i].words,
+                                      &plans[i].len, &plans[i].pad16, &tags)) {
+      plans[i].mode = 1;
+    } else if (plans[i].len == 0) {
+      plans[i].mode = 2;
+    } else {
+      plans[i].mode = 3;
+      used_tags |= tags;
+      any_layout = true;
+      if (plans[i].pad16)
+        any_pad16 = true;
+    }
   }
+
+  LLVMValueRef layout_fn =
+      any_layout ? build_layout_release_fn(g, used_tags, any_pad16) : NULL;
+  LLVMTypeRef layout_fty =
+      layout_fn ? LLVMGlobalGetValueType(layout_fn) : NULL;
+  LLVMTypeRef i16 = LLVMInt16TypeInContext(g->ctx);
+  LLVMTypeRef i64 = LLVMInt64TypeInContext(g->ctx);
+  LLVMValueRef zero64 = LLVMConstInt(i64, 0, 0);
+
+  rl_uniq_t *uniqs = NULL;
+  int uniq_cnt = 0;
+  int uniq_cap = 0;
+
+  for (int i = 0; i < n; i++) {
+    if (plans[i].mode == 0)
+      continue;
+    zan_symbol_t *sym = g->class_release[i].sym;
+    zan_type_t *inst = g->class_release[i].inst;
+    LLVMValueRef fn = g->class_release[i].fn;
+    if (plans[i].mode == 1) {
+      build_class_release_body(g, sym, inst, fn);
+      continue;
+    }
+    if (plans[i].mode == 2) {
+      LLVMValueRef pod = get_pod_release_fn(g, plans[i].pad16);
+      LLVMReplaceAllUsesWith(fn, pod);
+      LLVMDeleteFunction(fn);
+      g->class_release[i].fn = pod;
+      continue;
+    }
+    LLVMValueRef match_thunk = NULL;
+    for (int u = 0; u < uniq_cnt; u++) {
+      if (uniqs[u].len == plans[i].len &&
+          memcmp(uniqs[u].words, plans[i].words,
+                 (size_t)plans[i].len * sizeof(uint16_t)) == 0) {
+        match_thunk = uniqs[u].thunk;
+        break;
+      }
+    }
+    if (match_thunk) {
+      LLVMReplaceAllUsesWith(fn, match_thunk);
+      LLVMDeleteFunction(fn);
+      g->class_release[i].fn = match_thunk;
+      continue;
+    }
+    int len = plans[i].len;
+    LLVMValueRef *elems =
+        (LLVMValueRef *)malloc((size_t)len * sizeof(LLVMValueRef));
+    for (int k = 0; k < len; k++)
+      elems[k] = LLVMConstInt(i16, plans[i].words[k], 0);
+    LLVMTypeRef arr_ty = LLVMArrayType(i16, (unsigned)len);
+    char gname[48];
+    snprintf(gname, sizeof(gname), "__zan_rl_tbl_%d", uniq_cnt);
+    LLVMValueRef tbl_gv = LLVMAddGlobal(g->mod, arr_ty, gname);
+    LLVMSetLinkage(tbl_gv, LLVMInternalLinkage);
+    LLVMSetGlobalConstant(tbl_gv, 1);
+    LLVMSetUnnamedAddress(tbl_gv, LLVMGlobalUnnamedAddr);
+    LLVMSetInitializer(tbl_gv, LLVMConstArray(i16, elems, (unsigned)len));
+    free(elems);
+
+    LLVMSetUnnamedAddress(fn, LLVMGlobalUnnamedAddr);
+    di_clear(g);
+    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(g->ctx, fn, "entry");
+    LLVMPositionBuilderAtEnd(g->builder, entry);
+    LLVMValueRef idxs[2] = {zero64, zero64};
+    LLVMValueRef tbl_p =
+        LLVMConstInBoundsGEP2(arr_ty, tbl_gv, idxs, 2);
+    LLVMValueRef args[2] = {LLVMGetParam(fn, 0), tbl_p};
+    LLVMValueRef call =
+        zan_call2(g->builder, layout_fty, layout_fn, args, 2, "");
+    LLVMSetTailCall(call, 1);
+    zan_mark_nounwind(g, call);
+    LLVMBuildRetVoid(g->builder);
+
+    if (uniq_cnt >= uniq_cap) {
+      uniq_cap = uniq_cap ? uniq_cap * 2 : 32;
+      uniqs = (rl_uniq_t *)realloc(uniqs, (size_t)uniq_cap * sizeof(rl_uniq_t));
+    }
+    uniqs[uniq_cnt].words = plans[i].words;
+    uniqs[uniq_cnt].len = len;
+    uniqs[uniq_cnt].thunk = fn;
+    uniq_cnt++;
+  }
+
+  free(uniqs);
+  for (int i = 0; i < n; i++)
+    free(plans[i].words);
+  free(plans);
 }
 /* ---- 站点号 → 描述符表（默认模式）-------------------------------------
  * 对象头字的高 32 位是 tw = 对象标记 | 站点号（docs/OBJECT_LAYOUT.md）。
