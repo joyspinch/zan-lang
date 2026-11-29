@@ -217,9 +217,10 @@ struct zan_ctor_entry *find_ctor(zan_irgen_t *g, zan_symbol_t *type_sym,
     return find_ctor_inst(g, type_sym, NULL, args, locals, exclude);
 }
 
-struct zan_ctor_entry *find_ctor_inst(zan_irgen_t *g, zan_symbol_t *type_sym,
-        zan_type_t *owner, zan_ast_list_t *args, local_scope_t *locals,
-        zan_ast_node_t *exclude) {
+static struct zan_ctor_entry *find_ctor_inst_ex(zan_irgen_t *g,
+        zan_symbol_t *type_sym, zan_type_t *owner, zan_ast_list_t *args,
+        local_scope_t *locals, zan_ast_node_t *exclude,
+        bool allow_implicit_ctor) {
     struct zan_ctor_entry *best = NULL;
     int best_score = -1;
     int argc = args ? args->count : 0;
@@ -349,7 +350,8 @@ struct zan_ctor_entry *find_ctor_inst(zan_irgen_t *g, zan_symbol_t *type_sym,
                     score += 2;
                     continue;
                 }
-                if (implicit_ctor_for_arg(g, pt, at, args->items[j], locals)) {
+                if (allow_implicit_ctor &&
+                    implicit_ctor_for_arg(g, pt, at, args->items[j], locals)) {
                     score += 1;
                     continue;
                 }
@@ -367,6 +369,12 @@ struct zan_ctor_entry *find_ctor_inst(zan_irgen_t *g, zan_symbol_t *type_sym,
         }
     }
     return best;
+}
+
+struct zan_ctor_entry *find_ctor_inst(zan_irgen_t *g, zan_symbol_t *type_sym,
+        zan_type_t *owner, zan_ast_list_t *args, local_scope_t *locals,
+        zan_ast_node_t *exclude) {
+    return find_ctor_inst_ex(g, type_sym, owner, args, locals, exclude, true);
 }
 bool is_implicit_ctor_source(zan_type_t *t) {
     if (!t) return false;
@@ -391,7 +399,7 @@ bool implicit_ctor_for_arg(zan_irgen_t *g, zan_type_t *target,
     one.items = items;
     one.count = 1;
     one.capacity = 1;
-    return find_ctor(g, target->sym, &one, locals, NULL) != NULL;
+    return find_ctor_inst_ex(g, target->sym, NULL, &one, locals, NULL, false) != NULL;
 }
 bool fill_ctor_default_args(zan_irgen_t *g, zan_symbol_t *type_sym,
                                    const zan_ast_list_t *args,

@@ -1,0 +1,185 @@
+using System;
+using Gui;
+using Gui.Component.Chart;
+
+namespace Conf;
+
+// Zan.Gui.Charts 历史问题审计修复综合回归：
+// 1. 皮肤/主题自适应：暗色/亮色皮肤自动切换 echarts6-dark / echarts6，
+//    显式主题（macarons）不被换肤覆写，"default" 恢复自动跟随；
+//    PanelSurfaceBg / TitleColor / ChartColor.Palette 跟随宿主皮肤与 CSS。
+// 2. GUI 组件兼容：ChartHost Kind/PaintWithinBounds/Arrange/Dispose；
+//    ChartView 空闲时自动卸载 PresentTail；ChartLayoutRect.Shrink 窄容器不越界。
+// 3. 渲染正确性：暗色皮肤下暗底+亮字无白块刺眼；HBar 隐藏系列不漏画；
+//    全负值 StackedArea 正常出图；Gauge 指针抗锯齿出图。
+class Program {
+    static int fails;
+
+    static void Check(string what, bool ok) {
+        if (ok) { return; }
+        fails = fails + 1;
+        Console.WriteLine("FAIL " + what);
+    }
+
+    static int Luma(int argb) {
+        int r = (argb >> 16) & 255;
+        int g = (argb >> 8) & 255;
+        int b = argb & 255;
+        return (r * 299 + g * 587 + b * 114) / 1000;
+    }
+
+    static int CountRgb(Canvas c, int w, int h, int rgb) {
+        int n = 0;
+        for (int y = 0; y < h; y = y + 1) {
+            for (int x = 0; x < w; x = x + 1) {
+                if ((c.GetPixel(x, y) & 0x00FFFFFF) == rgb) { n = n + 1; }
+            }
+        }
+        return n;
+    }
+
+    static void Main() {
+        fails = 0;
+
+        // ---- 1. 皮肤与主题级联 ----
+        App app = new App("chart-audit", 420, 280);
+        app.BeginFrame();
+
+        // 暗色皮肤（obsidian）-> EnsureDefault 自动装 echarts6-dark
+        Check("use dark skin", app.UseSkin("obsidian"));
+        ChartTheme.EnsureDefault(app);
+        Check("dark auto installs echarts6-dark", app.ChartThemeName() == "echarts6-dark");
+        Check("dark auto flag true", app.ChartThemeAuto());
+
+        Chart.BeginFrame();
+        Chart.ActiveApp = app;
+        int darkSurf = Chart.PanelSurfaceBg();
+        int darkTitle = Chart.TitleColor();
+        int darkPal0 = ChartColor.Palette(app.theme, 0);
+        Chart.EndFrame();
+        Check("dark surface is dark", Luma(darkSurf) < 80);
+        Check("dark title is light", Luma(darkTitle) > 160);
+        Check("dark palette-0 matches echarts6-dark", darkPal0 == ChartColor.Rgb(0x6C, 0x8E, 0xFF));
+
+        // 切回亮色皮肤（porcelain）-> 自动切回 echarts6
+        Check("use light skin", app.UseSkin("porcelain"));
+        ChartTheme.EnsureDefault(app);
+        Check("light auto installs echarts6", app.ChartThemeName() == "echarts6");
+        Chart.BeginFrame();
+        Chart.ActiveApp = app;
+        int lightSurf = Chart.PanelSurfaceBg();
+        int lightTitle = Chart.TitleColor();
+        Chart.EndFrame();
+        Check("light surface is light", Luma(lightSurf) > 180);
+        Check("light title is dark", Luma(lightTitle) < 120);
+
+        // 显式主题不被换肤覆写；"default" 恢复自动跟随
+        Check("use macarons", ChartTheme.Use(app, "macarons"));
+        Check("explicit theme clears auto", !app.ChartThemeAuto());
+        app.UseSkin("obsidian");
+        ChartTheme.EnsureDefault(app);
+        Check("explicit theme preserved on dark switch", app.ChartThemeName() == "macarons");
+        Check("use default restores auto", ChartTheme.Use(app, "default"));
+        Check("default on dark installs echarts6-dark", app.ChartThemeName() == "echarts6-dark");
+        Check("default sets auto true", app.ChartThemeAuto());
+
+        // ChartSkin.SetCurrent 推进 generation
+        int gen0 = ChartSkin.generation;
+        ChartSkin.SetCurrent("shine");
+        Check("ChartSkin.SetCurrent bumps generation", ChartSkin.generation > gen0);
+        ChartSkin.SetCurrent("default");
+
+        // ---- 2. GUI 组件兼容 & 几何防御 ----
+        ChartOption hostOpt = ChartOption.Bar("Dark Title", new List<string>{ "A", "B", "C" });
+        hostOpt.Add("Val", new List<int>{ 30, 60, 45 });
+        hostOpt.animate = false;
+        ChartHost host = new ChartHost(hostOpt);
+        Check("ChartHost Kind", host.Kind() == "Chart");
+        Check("ChartHost PaintWithinBounds", host.PaintWithinBounds());
+        host.MeasureTree(app, 400);
+        host.Arrange(10, 10, 400, 260);
+        host.RenderTree(app);
+        // 暗色模式下背景角落应为暗像素，非刺眼白块
+        Check("dark ChartHost bg is dark", Luma(app.canvas.GetPixel(15, 15)) < 80);
+        host.Dispose();
+        Check("ChartHost Dispose disposes view", host.View.IsDisposed());
+
+        // ChartLayoutRect.Shrink 极端窄容器不越界、无负尺寸
+        ChartLayoutRect narrow = new ChartLayoutRect();
+        narrow.x = 10.0; narrow.y = 20.0; narrow.width = 30.0; narrow.height = 12.0;
+        narrow.Shrink(20.0, 40.0, 20.0, 40.0, 4.0, 4.0);
+        Check("Shrink non-negative", narrow.width >= 0.0 && narrow.height >= 0.0);
+        Check("Shrink inside container X", narrow.x >= 10.0 && narrow.x + narrow.width <= 40.0);
+        Check("Shrink inside container Y", narrow.y >= 20.0 && narrow.y + narrow.height <= 32.0);
+
+        // ---- 3. 渲染 Bug 回归 ----
+        // 3a. HBar 隐藏系列不漏画
+        App appH = new App("hbar-hide", 360, 240);
+        appH.BeginFrame();
+        ChartOption ho = ChartOption.Of("", new List<string>{ "X", "Y" },
+            new List<ChartSeries>{
+                ChartSeries.HBar("Hidden", new List<int>{ 80, 90 }),
+                ChartSeries.HBar("Shown", new List<int>{ 50, 70 })
+            });
+        ho.animate = false;
+        ho.showLegend = false;
+        ho.series[0].color = ChartColor.Rgb(255, 0, 128);
+        ho.series[0].hidden = true;
+        ho.series[1].color = ChartColor.Rgb(0, 180, 90);
+        ChartView hv = ChartView.KeyedStatic(ho, 8101);
+        hv.MeasureTree(appH, 360);
+        hv.Arrange(0, 0, 360, 240);
+        hv.RenderTree(appH);
+        Check("HBar hidden series 0 pixels", CountRgb(appH.canvas, 360, 240, 0xFF0080) == 0);
+        Check("HBar visible series rendered", CountRgb(appH.canvas, 360, 240, 0x00B45A) > 50);
+        hv.Dispose();
+
+        // 3b. 全负值 StackedArea 必须渲染，不得提前 return
+        App appA = new App("neg-area", 360, 240);
+        appA.BeginFrame();
+        ChartOption ao = ChartOption.Of("", new List<string>{ "M", "T", "W", "T2" },
+            new List<ChartSeries>{
+                ChartSeries.StackedArea("Neg", new List<int>{ -40, -90, -60, -80 })
+            });
+        ao.animate = false;
+        ao.showLegend = false;
+        ao.series[0].color = ChartColor.Rgb(220, 40, 40);
+        ChartView av = ChartView.KeyedStatic(ao, 8102);
+        av.MeasureTree(appA, 360);
+        av.Arrange(0, 0, 360, 240);
+        av.RenderTree(appA);
+        int redInk = 0;
+        for (int y = 0; y < 240; y = y + 1) {
+            for (int x = 0; x < 360; x = x + 1) {
+                int p = appA.canvas.GetPixel(x, y);
+                int r = (p >> 16) & 255; int g = (p >> 8) & 255; int b = p & 255;
+                if (r > g + 30 && r > b + 30) { redInk = redInk + 1; }
+            }
+        }
+        Check("negative StackedArea renders ink", redInk > 200);
+        av.Dispose();
+
+        // 3c. Gauge 在暗色皮肤下正常渲染指针与轨道
+        App appG = new App("dark-gauge", 300, 260);
+        appG.BeginFrame();
+        appG.UseSkin("obsidian");
+        ChartOption go = ChartOption.Of("Load", new List<string>{},
+            new List<ChartSeries>{ ChartSeries.Gauge("Load", 72) });
+        go.animate = false;
+        ChartView gv = ChartView.KeyedStatic(go, 8103);
+        gv.MeasureTree(appG, 300);
+        gv.Arrange(0, 0, 300, 260);
+        gv.RenderTree(appG);
+        int nonBg = 0;
+        int bgP = appG.canvas.GetPixel(4, 4) & 0x00FFFFFF;
+        for (int y = 20; y < 240; y = y + 2) {
+            for (int x = 20; x < 280; x = x + 2) {
+                if ((appG.canvas.GetPixel(x, y) & 0x00FFFFFF) != bgP) { nonBg = nonBg + 1; }
+            }
+        }
+        Check("dark Gauge renders dial and needle", nonBg > 300);
+        gv.Dispose();
+
+        Console.WriteLine("chart-audit:" + (fails == 0 ? "1" : "0"));
+    }
+}

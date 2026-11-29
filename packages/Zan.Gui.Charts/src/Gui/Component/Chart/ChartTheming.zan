@@ -55,6 +55,18 @@ public class ChartColor {
         return (packed & 0x00FFFFFF) | (a << 24);
     }
 
+    // 将带透明度的前景 fg 合成到不透明底色 baseBg 上，返回不透明 ARGB。
+    public static int BlendOver(int baseBg, int fg) {
+        int a = (fg >> 24) & 255;
+        if (a >= 255) { return fg; }
+        if (a <= 0) { return ChartColor.WithAlpha(baseBg, 255); }
+        int inv = 255 - a;
+        int r = (((fg >> 16) & 255) * a + ((baseBg >> 16) & 255) * inv) / 255;
+        int g = (((fg >> 8) & 255) * a + ((baseBg >> 8) & 255) * inv) / 255;
+        int b = ((fg & 255) * a + (baseBg & 255) * inv) / 255;
+        return ChartColor.Rgb(r, g, b);
+    }
+
     // ECharts 'transparent'：alpha 1/255 的白色——合成后每通道
     // 偏移 <=1，视觉不可见；取非 0 值是为了不与"0 = 继承系列色"
     // 的图表着色语义冲突（瀑布图透明占位柱）。
@@ -107,15 +119,23 @@ public class ChartColor {
         return ChartColor.Rgb(r, g, bl);
     }
 
-    // 定性调色板第 i 档：图表皮肤（ChartSkin）优先——图表配色是
-    // 独立板块，不占全局皮肤主题的 token；当前皮肤 8 档齐全，
-    // 命中即返回。皮肤之后依次是主题的 --chart-1 .. --chart-8
-    // token（Theme.chart1..8，0 = 该槽位未定义）与 ECharts 6.1
-    // 默认主题调色板（src/visual/tokens.ts，9 档）兜底。
+    // 定性调色板第 i 档：
+    // 1. 显式 ChartSkin.SetCurrent(...) 覆写（非 null）优先；
+    // 2. 当前活跃 App 的 CSS 图表主题包 chart::series-1..8 通道（统一 14+ CSS 主题与全部系列渲染器）；
+    // 3. Theme.chart1..8 token；
+    // 4. ECharts 6.1 默认 9 档调色板兜底。
     public static int Palette(Theme t, int i) {
-        int skc = ChartSkin.ColorAt(ChartSkin.Current(), i);
-        if (skc != 0) { return skc; }
+        if (ChartSkin.current != null) {
+            int skc = ChartSkin.ColorAt(ChartSkin.current, i);
+            if (skc != 0) { return skc; }
+        }
         int m = ((i % 8) + 8) % 8;
+        App active = Chart.ActiveApp;
+        if (active != null) {
+            int cssc = Style.PartRef(active, "chart",
+                "series-" + Convert.ToString(m + 1), "", "", "", Style.SNormal()).BgOr(0);
+            if (cssc != 0) { return cssc; }
+        }
         if (t != null) {
             if (m == 0 && t.chart1 != 0) { return t.chart1; }
             if (m == 1 && t.chart2 != 0) { return t.chart2; }
@@ -158,8 +178,10 @@ public class ChartColor {
 // 在主题 chart token 未定义时回落到当前皮肤，换肤一次即生效于
 // 全部图型（折/柱/饼/漏斗……）。未知名一律按 default 处理。
 public static class ChartSkin {
-    // 当前全局图表皮肤名。null = "default"。
+    // 当前全局图表皮肤名。null = 未覆盖（交由 CSS 图表主题 / Theme.chart1..8 / 默认色板）。
     public static string current;
+    // 皮肤切换代数（纳入 ChartView 缓存指纹，确保切换后立即重绘）。
+    public static int generation = 0;
 
     // 当前皮肤名（规范化：null / 未知名都归 default）。
     public static string Current() {
@@ -168,13 +190,16 @@ public static class ChartSkin {
         return ChartSkin.Name(0);
     }
 
-    // 切换当前图表皮肤；未知名回退 default。
+    // 切换当前图表皮肤；"default" 或未知名清除全局覆写（释放 CSS 主题与皮肤色板）。
     public static void SetCurrent(string name) {
-        if (ChartSkin.IndexOf(name) >= 0) {
-            ChartSkin.current = name;
-            return;
+        string next = null;
+        if (name != null && name != "" && name != "default" && ChartSkin.IndexOf(name) >= 0) {
+            next = name;
         }
-        ChartSkin.current = null;
+        if (ChartSkin.current != next) {
+            ChartSkin.current = next;
+            ChartSkin.generation = ChartSkin.generation + 1;
+        }
     }
 
     // 内置皮肤数量；选择器按 Name(i)/Label(i) 枚举。
@@ -296,22 +321,43 @@ public class ChartTheme {
     // 完全卸载（图表跟随 Gui 皮肤 token 回落）。找不到主题包时
     // 保持现状并返回 false。
     public static bool Use(App app, string name) {
+        if (name == "default") {
+            string autoKey = (app != null && app.HostIsDark()) ? "echarts6-dark" : "echarts6";
+            string autoCss = ChartTheme.Css(autoKey);
+            if (autoCss == "") { return false; }
+            app.SetChartSheetAuto(StyleSheet.FromCss(autoCss), autoKey);
+            return true;
+        }
         string css = ChartTheme.Css(name);
         if (name != "" && css == "") { return false; }
-        // 记解析后的实际包名："default" 的载体是 echarts6.css。
         app.SetChartSheet(css == "" ? null : StyleSheet.FromCss(css),
-            css == "" ? "" : (name == "default" ? "echarts6" : name));
+            css == "" ? "" : name);
         return true;
     }
 
-    // 基线主题懒装载：每个 App 首次进到图表布局/绘制时补装一次
-    // echarts6（行为对齐旧版"构造即装载"，但只在真用图表的程序
-    // 里发生）。宿主已显式 Use 过（含卸载）就不再覆盖。
+    // 基线主题懒装载与明暗皮肤自适应同步：
+    // - 首次进入图表布局/绘制时，按宿主明暗状态装载 echarts6（浅色）或 echarts6-dark（暗色，
+    //   仅提供暗底高可读调色板，壳层与轴线/网格自动走 base.css var(--*) 跟随全部 16 套皮肤）。
+    // - 后续宿主切换浅/暗色皮肤时，若仍处于自动模式（未显式 ChartTheme.Use 指定固定包），
+    //   自动在 echarts6 与 echarts6-dark 之间切换，避免暗色皮肤下被浅色基线覆盖。
     public static void EnsureDefault(App app) {
-        if (app == null || app.ChartThemeInited()) { return; }
-        app.MarkChartThemeInited();
-        if (app.ChartThemeName() != "") { return; }
-        ChartTheme.Use(app, "echarts6");
+        if (app == null) { return; }
+        string want = app.HostIsDark() ? "echarts6-dark" : "echarts6";
+        if (!app.ChartThemeInited()) {
+            app.MarkChartThemeInited();
+            if (app.ChartThemeName() != "") { return; }
+            string css = ChartTheme.Css(want);
+            if (css != "") {
+                app.SetChartSheetAuto(StyleSheet.FromCss(css), want);
+            }
+            return;
+        }
+        if (app.ChartThemeAuto() && app.ChartThemeName() != want) {
+            string css = ChartTheme.Css(want);
+            if (css != "") {
+                app.SetChartSheetAuto(StyleSheet.FromCss(css), want);
+            }
+        }
     }
 
     // 可发现的主题包名（各搜索根下 `*.css` 的文件名 + exe 内嵌

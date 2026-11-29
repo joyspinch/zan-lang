@@ -93,8 +93,6 @@ public partial class ChartView : Control {
         }
     }
 
-    static bool tailHooked;  // App 呈现尾段在准备阶段注册一次。
-
     void InitWithOption(ChartOption o, int key, bool isStatic) {
         if (o == null) { o = ChartOption.Create(); }
         this.InitLifecycle();
@@ -121,6 +119,8 @@ public partial class ChartView : Control {
         this.staticFrame = false;
         this.wid = key;
     }
+
+    ChartView(bool uninitialized) { }
 
     public ChartView() {
         this.InitWithOption(null, WidgetId.Next(), false);
@@ -165,7 +165,7 @@ public partial class ChartView : Control {
 
     // 绑定一个选项及调用方所有的稳定动画键。
     public static ChartView Keyed(ChartOption o, int key) {
-        ChartView v = new ChartView();
+        ChartView v = new ChartView(true);
         v.InitWithOption(o, key, false);
         return v;
     }
@@ -175,21 +175,21 @@ public partial class ChartView : Control {
     // 虚拟化单元格与滚动路径上的图表用它，避免卡片滚入视口时
     // 入场动画触发数百毫秒的连续重绘突发。
     public static ChartView KeyedStatic(ChartOption o, int key) {
-        ChartView v = new ChartView();
+        ChartView v = new ChartView(true);
         v.InitWithOption(o, key, true);
         return v;
     }
 
     // 将 ChartView 绑定到可变 controller。Render 时读取 controller 的当前 option。
     public static ChartView Bind(ChartController controller) {
-        ChartView v = new ChartView();
+        ChartView v = new ChartView(true);
         v.InitWithController(controller, WidgetId.Next());
         return v;
     }
 
     // 带稳定交互键的 controller 绑定，适合列表和虚拟化单元格。
     public static ChartView BindKeyed(ChartController controller, int key) {
-        ChartView v = new ChartView();
+        ChartView v = new ChartView(true);
         v.InitWithController(controller, key);
         return v;
     }
@@ -272,10 +272,11 @@ public partial class ChartView : Control {
         return e;
     }
 
-    // Retained pointer ownership fences all body feedback, including tooltips.
+    // Retained pointer ownership + modal/overlay eligibility fence all body feedback, including tooltips.
     public static bool HoverBlocked(App app) {
         return app == null || ChartView.activeEventView == null
-        || !ChartView.activeEventView.pointerInside || !ChartView.activeEventView.pointerBody;
+        || !ChartView.activeEventView.pointerInside || !ChartView.activeEventView.pointerBody
+        || !app.IsPointerEligible(ChartView.activeEventView);
     }
 
     // 构造数据点命中：数据项名取 s.data[dataIndex].name（无则用
@@ -514,12 +515,23 @@ public partial class ChartView : Control {
     // controller 的生命周期由创建它的调用方拥有，view 不会替其 Dispose。
     public void Dispose() {
         if (this.disposed) { return; }
+        if (preparationRegistration != null) {
+            preparationRegistration.Invalidate();
+            preparationRegistration = null;
+        }
+        if (actionControls != null) {
+            for (int i = actionControls.Count - 1; i >= 0; i = i - 1) {
+                this.Remove(actionControls[i]);
+            }
+            actionControls.Clear();
+        }
         if (preparedPanel != null) { preparedPanel.Release(this.App); preparedPanel = null; }
         this.disposed = true;
         this.directStatus = "disposed"; this.directStatusMessage = "";
         this.currentHit = null;
         this.lastHoverHit = null;
         this.lastHoverOver = false;
+        if (ChartView.tipOwner == this) { ChartView.tipRows = null; ChartView.tipOwner = null; }
         if (this.Disposed.Count() > 0) { this.Disposed.Raise(); }
         this.Resized.Clear(); this.Updated.Clear();
         if (ChartView.activeEventView == this) { ChartView.activeEventView = null; }
@@ -531,12 +543,25 @@ public partial class ChartView : Control {
     // 图表可以共存；将图表嵌入会滚走的单元格的调用方
     // 应 ReleaseCached(slot) 归还像素缓冲区。
     static int cacheSeq = 16;
-    // 分配下一个快照槽位（16..511 循环复用，不做占用检查）。
+    // 分配下一个未占用的快照槽位（16..511 扫描复用，跳过仍被 cachedEntries 持有的槽位）。
     public static int AllocCacheSlot() {
-        int s = ChartView.cacheSeq;
+        for (int attempt = 0; attempt < 496; attempt = attempt + 1) {
+            int s = ChartView.cacheSeq;
+            ChartView.cacheSeq = ChartView.cacheSeq + 1;
+            if (ChartView.cacheSeq >= 512) { ChartView.cacheSeq = 16; }
+            int candKey = IdHash.HashInt(s, 300);
+            bool inUse = false;
+            if (ChartView.cachedEntries != null) {
+                for (int i = 0; i < ChartView.cachedEntries.Count; i = i + 1) {
+                    if (ChartView.cachedEntries[i].key == candKey) { inUse = true; break; }
+                }
+            }
+            if (!inUse) { return s; }
+        }
+        int fallback = ChartView.cacheSeq;
         ChartView.cacheSeq = ChartView.cacheSeq + 1;
-        if (s >= 512) { ChartView.cacheSeq = 16; s = 16; }
-        return s;
+        if (ChartView.cacheSeq >= 512) { ChartView.cacheSeq = 16; }
+        return fallback;
     }
 
     // ---- 快照缓存与指纹计算解耦至 ChartView.Cache.zan ----
