@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Threading;
 
@@ -17,6 +19,11 @@ public class DirectoryWatcher {
     static bool running = false;
     // 代数序号，避免超时残留线程在退出时误清新一代状态。
     static long generation = 0L;
+    // 事件驱动停止唤醒信号量（仅在监听运行期间存活，Poll 退出时释放置 null）。
+    static Semaphore stopWake = null;
+    static bool stopSignaled = false;
+    // 惰性退出等待队列（仅在 Stop 等待期间分配，清空后置 null，保持零常驻堆对象）。
+    static List<Semaphore> exitWaiters = null;
 
     // 开始监听 `path`。以下情况返回 false：
     // 参数非法、目录不存在或已有监听器在运行。
@@ -25,47 +32,86 @@ public class DirectoryWatcher {
         lock (DirectoryWatcher.gate) {
             if (watching || running) { return false; }
             if (!Directory.Exists(path)) { return false; }
+            Semaphore wake = new Semaphore(0, 1);
             DirectoryWatcher.dir = path;
             DirectoryWatcher.cb = callback;
             DirectoryWatcher.lastSnapshot = DirectoryWatcher.Snapshot(path);
             DirectoryWatcher.generation = DirectoryWatcher.generation + 1L;
+            DirectoryWatcher.stopWake = wake;
+            DirectoryWatcher.stopSignaled = false;
             watching = true;
             running = true;
             if (!Thread.Start(DirectoryWatcher.Poll)) {
                 watching = false;
                 running = false;
+                DirectoryWatcher.stopWake = null;
+                wake.Dispose();
                 return false;
             }
             return true;
         }
     }
 
-    // 停止监听并等待轮询线程退出，确保返回后不再投递回调且可安全重新 Watch。
+    // 停止监听并事件驱动等待轮询线程退出，确保返回后不再投递回调且可安全重新 Watch。
     public static void Stop() {
+        long deadline = Stopwatch.GetMilliseconds() + 2000L;
         lock (DirectoryWatcher.gate) {
             watching = false;
+            if (!DirectoryWatcher.stopSignaled && DirectoryWatcher.stopWake != null) {
+                DirectoryWatcher.stopSignaled = true;
+                DirectoryWatcher.stopWake.Release();
+            }
         }
-        int waited = 0;
-        while (waited < 2000) {
-            bool stillRunning = false;
-            lock (DirectoryWatcher.gate) { stillRunning = running; }
-            if (!stillRunning) { break; }
-            Thread.Sleep(10);
-            waited = waited + 10;
+        while (true) {
+            Semaphore waiter = null;
+            lock (DirectoryWatcher.gate) {
+                if (!running) { return; }
+                long rem = deadline - Stopwatch.GetMilliseconds();
+                if (rem <= 0) { return; }
+                waiter = new Semaphore(0, 1);
+                if (DirectoryWatcher.exitWaiters == null) {
+                    DirectoryWatcher.exitWaiters = new List<Semaphore>();
+                }
+                DirectoryWatcher.exitWaiters.Add(waiter);
+            }
+            try {
+                long rem = deadline - Stopwatch.GetMilliseconds();
+                if (rem > 0) {
+                    int ms = rem > 2147483647L ? 2147483647 : (int)rem;
+                    waiter.WaitOne(ms);
+                }
+            } finally {
+                lock (DirectoryWatcher.gate) {
+                    if (DirectoryWatcher.exitWaiters != null) {
+                        for (int i = DirectoryWatcher.exitWaiters.Count - 1; i >= 0; i = i - 1) {
+                            if (DirectoryWatcher.exitWaiters[i] == waiter) {
+                                DirectoryWatcher.exitWaiters.RemoveAt(i);
+                                break;
+                            }
+                        }
+                        if (DirectoryWatcher.exitWaiters.Count == 0) {
+                            DirectoryWatcher.exitWaiters = null;
+                        }
+                    }
+                }
+                waiter.Dispose();
+            }
         }
     }
 
-    // 轮询线程主体：每 250 ms（分片睡眠以快速响应 Stop）拍一次快照并与上一份合并比较。
+    // 轮询线程主体：每 250 ms（通过 stopWake 信号量等待，Stop 即刻唤醒）拍一次快照并与上一份合并比较。
     private static void Poll() {
         long myGen = 0L;
         string watchDir = "";
         FileChangeFn callback = null;
         List<FileSnapshot> prevSnap = null;
+        Semaphore wake = null;
         lock (DirectoryWatcher.gate) {
             myGen = DirectoryWatcher.generation;
             watchDir = DirectoryWatcher.dir;
             callback = DirectoryWatcher.cb;
             prevSnap = DirectoryWatcher.lastSnapshot;
+            wake = DirectoryWatcher.stopWake;
         }
         try {
             while (true) {
@@ -74,12 +120,13 @@ public class DirectoryWatcher {
                     active = DirectoryWatcher.watching && DirectoryWatcher.generation == myGen;
                 }
                 if (!active) { break; }
-                for (int s = 0; s < 10; s = s + 1) {
-                    lock (DirectoryWatcher.gate) {
-                        active = DirectoryWatcher.watching && DirectoryWatcher.generation == myGen;
-                    }
-                    if (!active) { break; }
-                    Thread.Sleep(25);
+                if (wake != null) {
+                    wake.WaitOne(250);
+                } else {
+                    Thread.Sleep(250);
+                }
+                lock (DirectoryWatcher.gate) {
+                    active = DirectoryWatcher.watching && DirectoryWatcher.generation == myGen;
                 }
                 if (!active) { break; }
                 List<FileSnapshot> snapshot = DirectoryWatcher.Snapshot(watchDir);
@@ -99,7 +146,21 @@ public class DirectoryWatcher {
             lock (DirectoryWatcher.gate) {
                 if (DirectoryWatcher.generation == myGen) {
                     DirectoryWatcher.running = false;
+                    if (DirectoryWatcher.stopWake == wake) {
+                        DirectoryWatcher.stopWake = null;
+                    }
+                    DirectoryWatcher.stopSignaled = false;
+                    if (DirectoryWatcher.exitWaiters != null) {
+                        for (int i = 0; i < DirectoryWatcher.exitWaiters.Count; i = i + 1) {
+                            DirectoryWatcher.exitWaiters[i].Release();
+                        }
+                        DirectoryWatcher.exitWaiters.Clear();
+                        DirectoryWatcher.exitWaiters = null;
+                    }
                 }
+            }
+            if (wake != null) {
+                wake.Dispose();
             }
         }
     }

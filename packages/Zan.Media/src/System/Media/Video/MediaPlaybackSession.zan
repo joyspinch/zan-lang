@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Threading;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -37,6 +38,9 @@ public class MediaPlaybackSession : IDisposable {
     private nint seekDecoding = 0;       // 1 = 后台线程正在执行 Seek 与预览帧解码
     private nint positionMs = 0;
     private nint frameVersion = 0;
+    private nint wakePending = 0;
+    private Semaphore wakeSem = null;
+    private Semaphore doneSem = null;
 
     private double volume = 1.0;
     private double speed = 1.0;
@@ -53,6 +57,17 @@ public class MediaPlaybackSession : IDisposable {
         this.seekDecoding = AtomicInt.NativeCreate(0);
         this.positionMs = AtomicInt.NativeCreate(0);
         this.frameVersion = AtomicInt.NativeCreate(0);
+        this.wakePending = AtomicInt.NativeCreate(0);
+        this.wakeSem = new Semaphore(0, 1);
+        this.doneSem = new Semaphore(0, 1);
+    }
+
+    private void SignalWake() {
+        if (this.wakeSem != null && this.wakePending != 0) {
+            if (AtomicInt.NativeCompareExchange(this.wakePending, 0, 1) == 0) {
+                this.wakeSem.Release();
+            }
+        }
     }
 
     public PlaybackState State {
@@ -221,10 +236,15 @@ public class MediaPlaybackSession : IDisposable {
             }
             if (AtomicInt.NativeCompareExchange(this.workerRunning, 0, 1) == 0) {
                 AtomicInt.NativeStore(this.stopFlag, 0);
+                if (this.doneSem != null) { while (this.doneSem.WaitOne(0)) { } }
+                if (this.wakeSem != null) { while (this.wakeSem.WaitOne(0)) { } }
+                if (this.wakePending != 0) { AtomicInt.NativeStore(this.wakePending, 0); }
                 bool started = Thread.Start(() => { this.DecodeLoop(); });
                 if (!started) {
                     AtomicInt.NativeStore(this.workerRunning, 0);
                 }
+            } else {
+                this.SignalWake();
             }
         }
     }
@@ -301,6 +321,7 @@ public class MediaPlaybackSession : IDisposable {
             if ((int)AtomicInt.NativeLoad(this.stateAtomic) == (int)PlaybackState.Ended) {
                 AtomicInt.NativeStore(this.stateAtomic, (long)PlaybackState.Playing);
             }
+            this.SignalWake();
         }
     }
 
@@ -366,7 +387,16 @@ public class MediaPlaybackSession : IDisposable {
                 int st = (int)AtomicInt.NativeLoad(this.stateAtomic);
                 if (st != (int)PlaybackState.Playing) {
                     clockInitialized = false;
-                    Thread.Sleep(8);
+                    if (this.wakeSem != null && this.wakePending != 0) {
+                        AtomicInt.NativeStore(this.wakePending, 0);
+                        if (AtomicInt.NativeLoad(this.stopFlag) == 0
+                            && AtomicInt.NativeLoad(this.seekPending) < 0
+                            && (int)AtomicInt.NativeLoad(this.stateAtomic) != (int)PlaybackState.Playing) {
+                            this.wakeSem.WaitOne(200);
+                        }
+                    } else {
+                        Thread.Sleep(8);
+                    }
                     continue;
                 }
 
@@ -444,6 +474,9 @@ public class MediaPlaybackSession : IDisposable {
         } finally {
             AtomicInt.NativeStore(this.seekDecoding, 0);
             AtomicInt.NativeStore(this.workerRunning, 0);
+            if (this.doneSem != null) {
+                this.doneSem.Release();
+            }
         }
     }
 
@@ -455,10 +488,17 @@ public class MediaPlaybackSession : IDisposable {
             this.audioStream.Pause();
             this.audioStream.Flush();
         }
-        int wait = 0;
-        while (this.workerRunning != 0 && AtomicInt.NativeLoad(this.workerRunning) != 0 && wait < 1250) {
-            Thread.Sleep(4);
-            wait = wait + 1;
+        this.SignalWake();
+        long deadline = Stopwatch.GetMilliseconds() + 5000L;
+        while (this.workerRunning != 0 && AtomicInt.NativeLoad(this.workerRunning) != 0) {
+            long rem = deadline - Stopwatch.GetMilliseconds();
+            if (rem <= 0) break;
+            if (this.doneSem != null) {
+                int ms = rem > 2147483647L ? 2147483647 : (int)rem;
+                this.doneSem.WaitOne(ms);
+            } else {
+                Thread.Sleep(4);
+            }
         }
     }
 
@@ -523,6 +563,9 @@ public class MediaPlaybackSession : IDisposable {
             if (this.seekDecoding != 0) { AtomicInt.NativeDestroy(this.seekDecoding); this.seekDecoding = 0; }
             if (this.positionMs != 0) { AtomicInt.NativeDestroy(this.positionMs); this.positionMs = 0; }
             if (this.frameVersion != 0) { AtomicInt.NativeDestroy(this.frameVersion); this.frameVersion = 0; }
+            if (this.wakePending != 0) { AtomicInt.NativeDestroy(this.wakePending); this.wakePending = 0; }
+            if (this.wakeSem != null) { this.wakeSem.Dispose(); this.wakeSem = null; }
+            if (this.doneSem != null) { this.doneSem.Dispose(); this.doneSem = null; }
             if (this.frameLock != null) { this.frameLock.Dispose(); this.frameLock = null; }
         }
     }
