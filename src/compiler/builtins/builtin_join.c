@@ -6,7 +6,6 @@ LLVMValueRef get_str_join_fn(zan_irgen_t *g) {
   LLVMBuilderRef b = g->builder;
   LLVMTypeRef i8 = LLVMInt8TypeInContext(c);
   LLVMTypeRef i8ptr = LLVMPointerType(i8, 0);
-  LLVMTypeRef i1 = LLVMInt1TypeInContext(c);
   LLVMTypeRef i64 = LLVMInt64TypeInContext(c);
   LLVMTypeRef i64ptr = LLVMPointerType(i64, 0);
   LLVMTypeRef fnty =
@@ -19,7 +18,6 @@ LLVMValueRef get_str_join_fn(zan_irgen_t *g) {
       LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex,
                               LLVMCreateEnumAttribute(c, nw, 0));
   }
-  LLVMTypeRef strlen_ty = LLVMFunctionType(i64, (LLVMTypeRef[]){i8ptr}, 1, 0);
   LLVMTypeRef memcpy_ty =
       LLVMFunctionType(i8ptr, (LLVMTypeRef[]){i8ptr, i8ptr, i64}, 3, 0);
   LLVMValueRef memcpy_fn = get_libc_fn(g, "memcpy", memcpy_ty);
@@ -31,10 +29,7 @@ LLVMValueRef get_str_join_fn(zan_irgen_t *g) {
   LLVMBasicBlockRef empty_bb = LLVMAppendBasicBlockInContext(c, fn, "empty");
   LLVMBasicBlockRef chk1_bb = LLVMAppendBasicBlockInContext(c, fn, "chk1");
   LLVMBasicBlockRef one_bb = LLVMAppendBasicBlockInContext(c, fn, "one");
-  LLVMBasicBlockRef one_nonnull =
-      LLVMAppendBasicBlockInContext(c, fn, "one.nn");
   LLVMBasicBlockRef one_ret = LLVMAppendBasicBlockInContext(c, fn, "one.ret");
-  LLVMBasicBlockRef one_copy = LLVMAppendBasicBlockInContext(c, fn, "one.cp");
   LLVMBasicBlockRef multi_bb = LLVMAppendBasicBlockInContext(c, fn, "multi");
   LLVMBasicBlockRef m_cond = LLVMAppendBasicBlockInContext(c, fn, "m.cond");
   LLVMBasicBlockRef m_body = LLVMAppendBasicBlockInContext(c, fn, "m.body");
@@ -45,8 +40,6 @@ LLVMValueRef get_str_join_fn(zan_irgen_t *g) {
   LLVMBasicBlockRef c_body = LLVMAppendBasicBlockInContext(c, fn, "c.body");
   LLVMBasicBlockRef c_len_fast =
       LLVMAppendBasicBlockInContext(c, fn, "c.lfast");
-  LLVMBasicBlockRef c_len_slow =
-      LLVMAppendBasicBlockInContext(c, fn, "c.lslow");
   LLVMBasicBlockRef c_copy = LLVMAppendBasicBlockInContext(c, fn, "c.copy");
   LLVMBasicBlockRef c_sep = LLVMAppendBasicBlockInContext(c, fn, "c.sep");
   LLVMBasicBlockRef c_next = LLVMAppendBasicBlockInContext(c, fn, "c.next");
@@ -71,7 +64,7 @@ LLVMValueRef get_str_join_fn(zan_irgen_t *g) {
   LLVMPositionBuilderAtEnd(b, empty_bb);
   LLVMBuildRet(b, emit_string_literal_rc(g, (zan_istr_t){"", 0}));
 
-  /* n == 1：零分隔符遍历；非空且无内嵌 NUL 直接 retain 返回 */
+  /* n == 1：零分隔符遍历；非空直接 retain 返回（保留内嵌 NUL 精确长度） */
   LLVMPositionBuilderAtEnd(b, chk1_bb);
   LLVMValueRef is_one = zan_icmp(b, LLVMIntEQ, n, one64, "is1");
   LLVMBuildCondBr(b, is_one, one_bb, multi_bb);
@@ -81,39 +74,24 @@ LLVMValueRef get_str_join_fn(zan_irgen_t *g) {
       b, LLVMBuildLoad2(b, i64, data, "raw0i"), i8ptr, "raw0");
   LLVMValueRef raw0_null =
       zan_icmp(b, LLVMIntEQ, raw0, LLVMConstNull(i8ptr), "r0nul");
-  LLVMBuildCondBr(b, raw0_null, empty_bb, one_nonnull);
-
-  LLVMPositionBuilderAtEnd(b, one_nonnull);
-  LLVMValueRef l0 = zan_call2(b, strlen_ty, g->fn_strlen, &raw0, 1, "l0");
-  LLVMValueRef hl0 = emit_string_length(g, raw0, (zan_loc_t){0});
-  LLVMValueRef same0 = zan_icmp(b, LLVMIntEQ, l0, hl0, "same0");
-  LLVMBuildCondBr(b, same0, one_ret, one_copy);
+  LLVMBuildCondBr(b, raw0_null, empty_bb, one_ret);
 
   LLVMPositionBuilderAtEnd(b, one_ret);
   emit_string_retain(g, raw0);
   LLVMBuildRet(b, raw0);
 
-  LLVMPositionBuilderAtEnd(b, one_copy);
-  LLVMValueRef b1 = emit_string_alloc_rc(g, zan_add(b, l0, one64, "l0p1"));
-  zan_call2(b, memcpy_ty, memcpy_fn, (LLVMValueRef[]){b1, raw0, l0}, 3, "");
-  LLVMBuildStore(b, LLVMConstInt(i8, 0, 0),
-                 LLVMBuildInBoundsGEP2(b, i8, b1, &l0, 1, "b1end"));
-  emit_string_len_set(g, b1, l0);
-  LLVMBuildRet(b, b1);
-
-  /* n >= 2：首遍量长同时检查是否含内嵌 NUL/null 槽；无内嵌 NUL 时第二遍直接
-   * O(1) 读字符串头部长度，彻底消除第二次 strlen 遍历。 */
+  /* n >= 2：两遍全部走 O(1) 12B 头部长度（消除全部 strlen 扫描并保留内嵌 NUL）。 */
   LLVMPositionBuilderAtEnd(b, multi_bb);
-  LLVMValueRef seplen = zan_call2(b, strlen_ty, g->fn_strlen, &sep, 1, "seplen");
+  LLVMValueRef seplen = emit_string_length(g, sep, (zan_loc_t){0});
   LLVMValueRef nm1 = zan_sub(b, n, one64, "nm1");
   LLVMValueRef sepsum = zan_mul(b, seplen, nm1, "sepsum");
   LLVMValueRef has_sep = zan_icmp(b, LLVMIntNE, seplen, zero64, "hassep");
+  LLVMBasicBlockRef multi_end = LLVMGetInsertBlock(b);
   LLVMBuildBr(b, m_cond);
 
   LLVMPositionBuilderAtEnd(b, m_cond);
   LLVMValueRef mi = LLVMBuildPhi(b, i64, "mi");
   LLVMValueRef tot = LLVMBuildPhi(b, i64, "tot");
-  LLVMValueRef any_nul = LLVMBuildPhi(b, i1, "anynul");
   LLVMBuildCondBr(b, zan_icmp(b, LLVMIntSLT, mi, n, "mlt"), m_body, c_pre);
 
   LLVMPositionBuilderAtEnd(b, m_body);
@@ -125,9 +103,7 @@ LLVMValueRef get_str_join_fn(zan_irgen_t *g) {
   LLVMBuildCondBr(b, sv_is_null, m_step, m_nonnull);
 
   LLVMPositionBuilderAtEnd(b, m_nonnull);
-  LLVMValueRef sl = zan_call2(b, strlen_ty, g->fn_strlen, &sv_raw, 1, "sl");
-  LLVMValueRef hsl = emit_string_length(g, sv_raw, (zan_loc_t){0});
-  LLVMValueRef nul_here = zan_icmp(b, LLVMIntNE, sl, hsl, "nulh");
+  LLVMValueRef sl = emit_string_length(g, sv_raw, (zan_loc_t){0});
   LLVMBasicBlockRef m_nn_end = LLVMGetInsertBlock(b);
   LLVMBuildBr(b, m_step);
 
@@ -135,19 +111,13 @@ LLVMValueRef get_str_join_fn(zan_irgen_t *g) {
   LLVMValueRef sl_m = LLVMBuildPhi(b, i64, "slm");
   LLVMAddIncoming(sl_m, (LLVMValueRef[]){zero64, sl},
                   (LLVMBasicBlockRef[]){m_body, m_nn_end}, 2);
-  LLVMValueRef nul_m = LLVMBuildPhi(b, i1, "nulm");
-  LLVMAddIncoming(nul_m, (LLVMValueRef[]){LLVMConstInt(i1, 0, 0), nul_here},
-                  (LLVMBasicBlockRef[]){m_body, m_nn_end}, 2);
   LLVMValueRef tot_next = zan_add(b, tot, sl_m, "totn");
-  LLVMValueRef any_nul_next = zan_or(b, any_nul, nul_m, "anynuln");
   LLVMValueRef mi_next = zan_add(b, mi, one64, "min");
   LLVMBuildBr(b, m_cond);
   LLVMAddIncoming(mi, (LLVMValueRef[]){zero64, mi_next},
-                  (LLVMBasicBlockRef[]){multi_bb, m_step}, 2);
+                  (LLVMBasicBlockRef[]){multi_end, m_step}, 2);
   LLVMAddIncoming(tot, (LLVMValueRef[]){sepsum, tot_next},
-                  (LLVMBasicBlockRef[]){multi_bb, m_step}, 2);
-  LLVMAddIncoming(any_nul, (LLVMValueRef[]){LLVMConstInt(i1, 0, 0), any_nul_next},
-                  (LLVMBasicBlockRef[]){multi_bb, m_step}, 2);
+                  (LLVMBasicBlockRef[]){multi_end, m_step}, 2);
 
   LLVMPositionBuilderAtEnd(b, c_pre);
   LLVMValueRef is_tot_zero = zan_icmp(b, LLVMIntEQ, tot, zero64, "totz");
@@ -170,27 +140,17 @@ LLVMValueRef get_str_join_fn(zan_irgen_t *g) {
       b, LLVMBuildLoad2(b, i64, slot2, "svi2"), i8ptr, "sv2raw");
   LLVMValueRef sv2_null =
       zan_icmp(b, LLVMIntEQ, sv2_raw, LLVMConstNull(i8ptr), "sv2nul");
-  LLVMBasicBlockRef c_len_chk = LLVMAppendBasicBlockInContext(c, fn, "c.lchk");
-  LLVMBuildCondBr(b, sv2_null, c_copy, c_len_chk);
-
-  LLVMPositionBuilderAtEnd(b, c_len_chk);
-  zan_set_branch_weights(g, LLVMBuildCondBr(b, any_nul, c_len_slow, c_len_fast),
-                         1, 2000);
+  LLVMBuildCondBr(b, sv2_null, c_copy, c_len_fast);
 
   LLVMPositionBuilderAtEnd(b, c_len_fast);
   LLVMValueRef sl2_fast = emit_string_length(g, sv2_raw, (zan_loc_t){0});
   LLVMBasicBlockRef c_lf_end = LLVMGetInsertBlock(b);
   LLVMBuildBr(b, c_copy);
 
-  LLVMPositionBuilderAtEnd(b, c_len_slow);
-  LLVMValueRef sl2_slow =
-      zan_call2(b, strlen_ty, g->fn_strlen, &sv2_raw, 1, "sl2");
-  LLVMBuildBr(b, c_copy);
-
   LLVMPositionBuilderAtEnd(b, c_copy);
   LLVMValueRef sl2 = LLVMBuildPhi(b, i64, "sl2m");
-  LLVMAddIncoming(sl2, (LLVMValueRef[]){zero64, sl2_fast, sl2_slow},
-                  (LLVMBasicBlockRef[]){c_body, c_lf_end, c_len_slow}, 3);
+  LLVMAddIncoming(sl2, (LLVMValueRef[]){zero64, sl2_fast},
+                  (LLVMBasicBlockRef[]){c_body, c_lf_end}, 2);
   LLVMValueRef dst = LLVMBuildInBoundsGEP2(b, i8, buf, &pos, 1, "dst");
   LLVMBasicBlockRef c_do_cp = LLVMAppendBasicBlockInContext(c, fn, "c.docp");
   LLVMBasicBlockRef c_after_cp =

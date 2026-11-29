@@ -947,27 +947,66 @@
                         LLVMAddIncoming(res, (LLVMValueRef[]){ eq, LLVMConstInt(i1, 0, 0) },
                                         (LLVMBasicBlockRef[]){ cmp_bb, fail_bb }, 2);
                     } else {
-                        /* 按 C 可见长度计算尾部（保留内嵌 NUL 截断语义）；ls < lp 短路跳过比较 */
-                        LLVMValueRef ls = zan_call2(g->builder, strlen_ty, g->fn_strlen, &s, 1, "ls");
-                        LLVMValueRef fits = zan_icmp(g->builder, LLVMIntUGE, ls, lp, "ew.fits");
-                        LLVMBuildCondBr(g->builder, fits, cmp_bb, fail_bb);
+                        /* 先走 O(1) 12B 头长度预判（hlen < lp 直接短路 false，避免 strlen）；
+                         * 非内嵌 NUL 字符串字面量直接常量折叠 ls；其余保留 C 可见长度契约。 */
+                        int64_t const_ls = -1;
+                        if (sc->member.object->kind == AST_STRING_LITERAL) {
+                            if (sc->member.object->str_val.len == 0 ||
+                                (sc->member.object->str_val.str &&
+                                 memchr(sc->member.object->str_val.str, 0,
+                                        (size_t)sc->member.object->str_val.len) == NULL)) {
+                                const_ls = (int64_t)sc->member.object->str_val.len;
+                            }
+                        }
+                        if (const_ls >= 0) {
+                            LLVMValueRef ls = LLVMConstInt(i64, (uint64_t)const_ls, 0);
+                            LLVMValueRef fits = zan_icmp(g->builder, LLVMIntUGE, ls, lp, "ew.fits");
+                            LLVMBuildCondBr(g->builder, fits, cmp_bb, fail_bb);
 
-                        LLVMPositionBuilderAtEnd(g->builder, cmp_bb);
-                        LLVMValueRef off = zan_sub(g->builder, ls, lp, "ew.off");
-                        LLVMValueRef tail = LLVMBuildInBoundsGEP2(g->builder, i8, s, &off, 1, "ew.tail");
-                        LLVMValueRef cmp = zan_call2(g->builder, memcmp_ty, memcmp_fn,
-                            (LLVMValueRef[]){ tail, p, lp }, 3, "ewcmp");
-                        LLVMValueRef eq = zan_icmp(g->builder, LLVMIntEQ, cmp,
-                            LLVMConstInt(i32, 0, 0), "ew.eq");
-                        LLVMBuildBr(g->builder, m_bb);
+                            LLVMPositionBuilderAtEnd(g->builder, cmp_bb);
+                            LLVMValueRef off = zan_sub(g->builder, ls, lp, "ew.off");
+                            LLVMValueRef tail = LLVMBuildInBoundsGEP2(g->builder, i8, s, &off, 1, "ew.tail");
+                            LLVMValueRef cmp = zan_call2(g->builder, memcmp_ty, memcmp_fn,
+                                (LLVMValueRef[]){ tail, p, lp }, 3, "ewcmp");
+                            LLVMValueRef eq = zan_icmp(g->builder, LLVMIntEQ, cmp,
+                                LLVMConstInt(i32, 0, 0), "ew.eq");
+                            LLVMBuildBr(g->builder, m_bb);
+                            LLVMPositionBuilderAtEnd(g->builder, fail_bb);
+                            LLVMBuildBr(g->builder, m_bb);
+                            LLVMPositionBuilderAtEnd(g->builder, m_bb);
+                            res = LLVMBuildPhi(g->builder, i1, "ew");
+                            LLVMAddIncoming(res, (LLVMValueRef[]){ eq, LLVMConstInt(i1, 0, 0) },
+                                            (LLVMBasicBlockRef[]){ cmp_bb, fail_bb }, 2);
+                        } else {
+                            LLVMValueRef hlen = emit_string_length(g, s, expr->loc);
+                            LLVMBasicBlockRef len_bb =
+                                LLVMAppendBasicBlockInContext(g->ctx, cfn, "ew.len");
+                            LLVMBuildCondBr(g->builder,
+                                zan_icmp(g->builder, LLVMIntUGE, hlen, lp, "ew.hfits"),
+                                len_bb, fail_bb);
 
-                        LLVMPositionBuilderAtEnd(g->builder, fail_bb);
-                        LLVMBuildBr(g->builder, m_bb);
+                            LLVMPositionBuilderAtEnd(g->builder, len_bb);
+                            LLVMValueRef ls = zan_call2(g->builder, strlen_ty, g->fn_strlen, &s, 1, "ls");
+                            LLVMValueRef fits = zan_icmp(g->builder, LLVMIntUGE, ls, lp, "ew.fits");
+                            LLVMBuildCondBr(g->builder, fits, cmp_bb, fail_bb);
 
-                        LLVMPositionBuilderAtEnd(g->builder, m_bb);
-                        res = LLVMBuildPhi(g->builder, i1, "ew");
-                        LLVMAddIncoming(res, (LLVMValueRef[]){ eq, LLVMConstInt(i1, 0, 0) },
-                                        (LLVMBasicBlockRef[]){ cmp_bb, fail_bb }, 2);
+                            LLVMPositionBuilderAtEnd(g->builder, cmp_bb);
+                            LLVMValueRef off = zan_sub(g->builder, ls, lp, "ew.off");
+                            LLVMValueRef tail = LLVMBuildInBoundsGEP2(g->builder, i8, s, &off, 1, "ew.tail");
+                            LLVMValueRef cmp = zan_call2(g->builder, memcmp_ty, memcmp_fn,
+                                (LLVMValueRef[]){ tail, p, lp }, 3, "ewcmp");
+                            LLVMValueRef eq = zan_icmp(g->builder, LLVMIntEQ, cmp,
+                                LLVMConstInt(i32, 0, 0), "ew.eq");
+                            LLVMBuildBr(g->builder, m_bb);
+
+                            LLVMPositionBuilderAtEnd(g->builder, fail_bb);
+                            LLVMBuildBr(g->builder, m_bb);
+
+                            LLVMPositionBuilderAtEnd(g->builder, m_bb);
+                            res = LLVMBuildPhi(g->builder, i1, "ew");
+                            LLVMAddIncoming(res, (LLVMValueRef[]){ eq, LLVMConstInt(i1, 0, 0) },
+                                            (LLVMBasicBlockRef[]){ cmp_bb, fail_bb }, 2);
+                        }
                     }
                 }
                 emit_release_owned_call_temp(g, sc->member.object, s, locals);
