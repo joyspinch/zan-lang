@@ -14,6 +14,8 @@
  *   E2160: cannot return a Span / ref struct derived from local stack storage
  */
 
+#include <stdlib.h>
+
 static bool checker_type_is_ref_struct(const zan_type_t *t) {
   if (!t || t->kind != TYPE_STRUCT)
     return false;
@@ -181,7 +183,7 @@ static void checker_check_type_ownership_decls(zan_checker_t *c,
 
 /* ---- Method-level control-flow ownership & stack-escape analysis ---- */
 
-#define OWN_MAX_SLOTS 128
+#define OWN_INLINE_WORDS 4 /* 256 slots inline: zero malloc for typical methods */
 
 typedef struct {
   zan_istr_t name;
@@ -196,14 +198,16 @@ typedef struct {
 } own_slot_t;
 
 typedef struct {
-  uint64_t lo;
-  uint64_t hi;
+  uint64_t inline_words[OWN_INLINE_WORDS];
+  uint64_t *heap_words;
+  int word_count; /* > OWN_INLINE_WORDS iff heap_words != NULL */
 } own_bits_t;
 
 typedef struct {
   zan_checker_t *c;
-  own_slot_t slots[OWN_MAX_SLOTS];
+  own_slot_t *slots;
   int slot_count;
+  int slot_cap;
   own_bits_t moved;
   own_bits_t stack_derived;
   own_bits_t crossed_await;
@@ -213,35 +217,121 @@ typedef struct {
   bool is_ref_return;
 } own_ctx_t;
 
-static bool own_bit_get(own_bits_t b, int i) {
-  if (i < 0 || i >= OWN_MAX_SLOTS)
+static int own_bits_words(const own_bits_t *b) {
+  return b->heap_words ? b->word_count : OWN_INLINE_WORDS;
+}
+
+static const uint64_t *own_bits_data_c(const own_bits_t *b) {
+  return b->heap_words ? b->heap_words : b->inline_words;
+}
+
+static uint64_t *own_bits_data(own_bits_t *b) {
+  return b->heap_words ? b->heap_words : b->inline_words;
+}
+
+static void own_bits_free(own_bits_t *b) {
+  free(b->heap_words);
+  memset(b, 0, sizeof(*b));
+}
+
+static bool own_bits_ensure(own_bits_t *b, int need_words) {
+  int cur = own_bits_words(b);
+  if (need_words <= cur)
+    return true;
+  int ncap = cur;
+  while (ncap < need_words)
+    ncap *= 2;
+  uint64_t *nw = (uint64_t *)calloc((size_t)ncap, sizeof(uint64_t));
+  if (!nw)
     return false;
-  return i < 64 ? ((b.lo >> i) & 1ULL) != 0 : ((b.hi >> (i - 64)) & 1ULL) != 0;
+  memcpy(nw, own_bits_data_c(b), (size_t)cur * sizeof(uint64_t));
+  free(b->heap_words);
+  b->heap_words = nw;
+  b->word_count = ncap;
+  return true;
+}
+
+static own_bits_t own_bits_clone(const own_bits_t *src) {
+  own_bits_t dst;
+  memset(&dst, 0, sizeof(dst));
+  if (!src->heap_words) {
+    memcpy(dst.inline_words, src->inline_words, sizeof(dst.inline_words));
+    return dst;
+  }
+  dst.heap_words = (uint64_t *)malloc((size_t)src->word_count * sizeof(uint64_t));
+  if (dst.heap_words) {
+    memcpy(dst.heap_words, src->heap_words,
+           (size_t)src->word_count * sizeof(uint64_t));
+    dst.word_count = src->word_count;
+  }
+  return dst;
+}
+
+static void own_bits_assign(own_bits_t *dst, const own_bits_t *src) {
+  int sw = own_bits_words(src);
+  if (!src->heap_words && !dst->heap_words) {
+    memcpy(dst->inline_words, src->inline_words, sizeof(dst->inline_words));
+    return;
+  }
+  if (!own_bits_ensure(dst, sw))
+    return;
+  uint64_t *dw = own_bits_data(dst);
+  int dcnt = own_bits_words(dst);
+  memcpy(dw, own_bits_data_c(src), (size_t)sw * sizeof(uint64_t));
+  if (dcnt > sw)
+    memset(dw + sw, 0, (size_t)(dcnt - sw) * sizeof(uint64_t));
+}
+
+static void own_bits_or_into(own_bits_t *dst, const own_bits_t *src) {
+  int sw = own_bits_words(src);
+  if (!own_bits_ensure(dst, sw))
+    return;
+  uint64_t *dw = own_bits_data(dst);
+  const uint64_t *sp = own_bits_data_c(src);
+  for (int i = 0; i < sw; i++)
+    dw[i] |= sp[i];
+}
+
+static bool own_bits_eq(const own_bits_t *a, const own_bits_t *b) {
+  int aw = own_bits_words(a);
+  int bw = own_bits_words(b);
+  int maxw = aw > bw ? aw : bw;
+  const uint64_t *ap = own_bits_data_c(a);
+  const uint64_t *bp = own_bits_data_c(b);
+  for (int i = 0; i < maxw; i++) {
+    uint64_t av = i < aw ? ap[i] : 0ULL;
+    uint64_t bv = i < bw ? bp[i] : 0ULL;
+    if (av != bv)
+      return false;
+  }
+  return true;
+}
+
+static bool own_bit_get(const own_bits_t *b, int i) {
+  if (i < 0)
+    return false;
+  int w = i / 64;
+  if (w >= own_bits_words(b))
+    return false;
+  return ((own_bits_data_c(b)[w] >> (i % 64)) & 1ULL) != 0;
 }
 
 static void own_bit_set(own_bits_t *b, int i) {
-  if (i < 0 || i >= OWN_MAX_SLOTS)
+  if (i < 0)
     return;
-  if (i < 64)
-    b->lo |= (1ULL << i);
-  else
-    b->hi |= (1ULL << (i - 64));
+  int w = i / 64;
+  if (!own_bits_ensure(b, w + 1))
+    return;
+  own_bits_data(b)[w] |= (1ULL << (i % 64));
 }
 
 static void own_bit_clear(own_bits_t *b, int i) {
-  if (i < 0 || i >= OWN_MAX_SLOTS)
+  if (i < 0)
     return;
-  if (i < 64)
-    b->lo &= ~(1ULL << i);
-  else
-    b->hi &= ~(1ULL << (i - 64));
-}
-
-static own_bits_t own_bits_or(own_bits_t a, own_bits_t b) {
-  own_bits_t r;
-  r.lo = a.lo | b.lo;
-  r.hi = a.hi | b.hi;
-  return r;
+  int w = i / 64;
+  if (w >= own_bits_words(b))
+    return;
+  own_bits_data(b)[w] &= ~(1ULL << (i % 64));
 }
 
 static int own_find_slot(own_ctx_t *ctx, zan_istr_t name) {
@@ -255,8 +345,15 @@ static int own_find_slot(own_ctx_t *ctx, zan_istr_t name) {
 
 static int own_add_slot(own_ctx_t *ctx, zan_istr_t name, zan_type_t *type,
                         bool is_local_inline_array, bool is_stack_derived) {
-  if (ctx->slot_count >= OWN_MAX_SLOTS)
-    return -1;
+  if (ctx->slot_count >= ctx->slot_cap) {
+    int ncap = ctx->slot_cap > 0 ? ctx->slot_cap * 2 : 64;
+    own_slot_t *ns =
+        (own_slot_t *)realloc(ctx->slots, (size_t)ncap * sizeof(*ns));
+    if (!ns)
+      return -1;
+    ctx->slots = ns;
+    ctx->slot_cap = ncap;
+  }
   int idx = ctx->slot_count++;
   own_slot_t *s = &ctx->slots[idx];
   s->name = name;
@@ -419,7 +516,7 @@ static bool own_expr_is_stack_derived(own_ctx_t *ctx, zan_ast_node_t *expr) {
     int idx = own_find_slot(ctx, expr->ident.name);
     if (idx < 0)
       return false;
-    return own_bit_get(ctx->stack_derived, idx) ||
+    return own_bit_get(&ctx->stack_derived, idx) ||
            ctx->slots[idx].is_local_inline_array;
   }
   case AST_CALL: {
@@ -467,7 +564,7 @@ static bool own_ref_expr_is_stack_local(own_ctx_t *ctx, zan_ast_node_t *expr) {
     if (idx >= 0) {
       own_slot_t *s = &ctx->slots[idx];
       if (s->is_ref_local)
-        return own_bit_get(ctx->stack_derived, idx);
+        return own_bit_get(&ctx->stack_derived, idx);
       if (s->is_byref_param)
         return s->is_scoped_param;
       return true;
@@ -538,7 +635,7 @@ static void own_check_expr(own_ctx_t *ctx, zan_ast_node_t *expr,
     if (idx < 0)
       return;
     if (ctx->is_async && ctx->slots[idx].is_ref_struct &&
-        own_bit_get(ctx->crossed_await, idx)) {
+        own_bit_get(&ctx->crossed_await, idx)) {
       zan_diag_emit_code(
           ctx->c->diag, DIAG_ERROR, expr->loc, 2158,
           "stack-only type '%s' ('%.*s') cannot be preserved across an "
@@ -550,7 +647,7 @@ static void own_check_expr(own_ctx_t *ctx, zan_ast_node_t *expr,
     }
     if (!ctx->slots[idx].is_noncopy || ctx->await_repass)
       return;
-    if (own_bit_get(ctx->moved, idx)) {
+    if (own_bit_get(&ctx->moved, idx)) {
       zan_diag_emit_code(
           ctx->c->diag, DIAG_ERROR, expr->loc, 2152,
           "use of moved non-copyable (~Copyable) value '%.*s'",
@@ -673,20 +770,26 @@ static void own_check_expr(own_ctx_t *ctx, zan_ast_node_t *expr,
     return;
   case AST_CONDITIONAL: {
     own_check_expr(ctx, expr->conditional.cond, false);
-    own_bits_t base_moved = ctx->moved;
-    own_bits_t base_stack = ctx->stack_derived;
-    own_bits_t base_await = ctx->crossed_await;
+    own_bits_t base_moved = own_bits_clone(&ctx->moved);
+    own_bits_t base_stack = own_bits_clone(&ctx->stack_derived);
+    own_bits_t base_await = own_bits_clone(&ctx->crossed_await);
     own_check_expr(ctx, expr->conditional.then_expr, consume_value);
-    own_bits_t then_moved = ctx->moved;
-    own_bits_t then_stack = ctx->stack_derived;
-    own_bits_t then_await = ctx->crossed_await;
-    ctx->moved = base_moved;
-    ctx->stack_derived = base_stack;
-    ctx->crossed_await = base_await;
+    own_bits_t then_moved = own_bits_clone(&ctx->moved);
+    own_bits_t then_stack = own_bits_clone(&ctx->stack_derived);
+    own_bits_t then_await = own_bits_clone(&ctx->crossed_await);
+    own_bits_assign(&ctx->moved, &base_moved);
+    own_bits_assign(&ctx->stack_derived, &base_stack);
+    own_bits_assign(&ctx->crossed_await, &base_await);
     own_check_expr(ctx, expr->conditional.else_expr, consume_value);
-    ctx->moved = own_bits_or(then_moved, ctx->moved);
-    ctx->stack_derived = own_bits_or(then_stack, ctx->stack_derived);
-    ctx->crossed_await = own_bits_or(then_await, ctx->crossed_await);
+    own_bits_or_into(&ctx->moved, &then_moved);
+    own_bits_or_into(&ctx->stack_derived, &then_stack);
+    own_bits_or_into(&ctx->crossed_await, &then_await);
+    own_bits_free(&base_moved);
+    own_bits_free(&base_stack);
+    own_bits_free(&base_await);
+    own_bits_free(&then_moved);
+    own_bits_free(&then_stack);
+    own_bits_free(&then_await);
     return;
   }
   case AST_LAMBDA: {
@@ -795,42 +898,52 @@ static void own_check_stmt(own_ctx_t *ctx, zan_ast_node_t *stmt) {
     return;
   case AST_IF_STMT: {
     own_check_expr(ctx, stmt->if_stmt.cond, false);
-    own_bits_t base_moved = ctx->moved;
-    own_bits_t base_stack = ctx->stack_derived;
-    own_bits_t base_await = ctx->crossed_await;
+    own_bits_t base_moved = own_bits_clone(&ctx->moved);
+    own_bits_t base_stack = own_bits_clone(&ctx->stack_derived);
+    own_bits_t base_await = own_bits_clone(&ctx->crossed_await);
     own_check_stmt(ctx, stmt->if_stmt.then_body);
-    own_bits_t then_moved = ctx->moved;
-    own_bits_t then_stack = ctx->stack_derived;
-    own_bits_t then_await = ctx->crossed_await;
+    own_bits_t then_moved = own_bits_clone(&ctx->moved);
+    own_bits_t then_stack = own_bits_clone(&ctx->stack_derived);
+    own_bits_t then_await = own_bits_clone(&ctx->crossed_await);
     if (stmt->if_stmt.else_body) {
-      ctx->moved = base_moved;
-      ctx->stack_derived = base_stack;
-      ctx->crossed_await = base_await;
+      own_bits_assign(&ctx->moved, &base_moved);
+      own_bits_assign(&ctx->stack_derived, &base_stack);
+      own_bits_assign(&ctx->crossed_await, &base_await);
       own_check_stmt(ctx, stmt->if_stmt.else_body);
-      ctx->moved = own_bits_or(then_moved, ctx->moved);
-      ctx->stack_derived = own_bits_or(then_stack, ctx->stack_derived);
-      ctx->crossed_await = own_bits_or(then_await, ctx->crossed_await);
+      own_bits_or_into(&ctx->moved, &then_moved);
+      own_bits_or_into(&ctx->stack_derived, &then_stack);
+      own_bits_or_into(&ctx->crossed_await, &then_await);
     } else {
-      ctx->moved = own_bits_or(base_moved, then_moved);
-      ctx->stack_derived = own_bits_or(base_stack, then_stack);
-      ctx->crossed_await = own_bits_or(base_await, then_await);
+      own_bits_assign(&ctx->moved, &base_moved);
+      own_bits_assign(&ctx->stack_derived, &base_stack);
+      own_bits_assign(&ctx->crossed_await, &base_await);
+      own_bits_or_into(&ctx->moved, &then_moved);
+      own_bits_or_into(&ctx->stack_derived, &then_stack);
+      own_bits_or_into(&ctx->crossed_await, &then_await);
     }
+    own_bits_free(&base_moved);
+    own_bits_free(&base_stack);
+    own_bits_free(&base_await);
+    own_bits_free(&then_moved);
+    own_bits_free(&then_stack);
+    own_bits_free(&then_await);
     return;
   }
   case AST_WHILE_STMT:
   case AST_DO_WHILE_STMT: {
-    own_bits_t before_await = ctx->crossed_await;
+    own_bits_t before_await = own_bits_clone(&ctx->crossed_await);
     ctx->loop_depth++;
     own_check_expr(ctx, stmt->while_stmt.cond, false);
     own_check_stmt(ctx, stmt->while_stmt.body);
     if (ctx->is_async && !ctx->await_repass &&
-        memcmp(&before_await, &ctx->crossed_await, sizeof(before_await)) != 0) {
+        !own_bits_eq(&before_await, &ctx->crossed_await)) {
       bool prev_repass = ctx->await_repass;
       ctx->await_repass = true;
       own_check_expr(ctx, stmt->while_stmt.cond, false);
       own_check_stmt(ctx, stmt->while_stmt.body);
       ctx->await_repass = prev_repass;
     }
+    own_bits_free(&before_await);
     ctx->loop_depth--;
     return;
   }
@@ -842,13 +955,13 @@ static void own_check_stmt(own_ctx_t *ctx, zan_ast_node_t *stmt) {
       else
         own_check_expr(ctx, stmt->for_stmt.init, false);
     }
-    own_bits_t before_await = ctx->crossed_await;
+    own_bits_t before_await = own_bits_clone(&ctx->crossed_await);
     ctx->loop_depth++;
     own_check_expr(ctx, stmt->for_stmt.cond, false);
     own_check_stmt(ctx, stmt->for_stmt.body);
     own_check_expr(ctx, stmt->for_stmt.step, false);
     if (ctx->is_async && !ctx->await_repass &&
-        memcmp(&before_await, &ctx->crossed_await, sizeof(before_await)) != 0) {
+        !own_bits_eq(&before_await, &ctx->crossed_await)) {
       bool prev_repass = ctx->await_repass;
       ctx->await_repass = true;
       own_check_expr(ctx, stmt->for_stmt.cond, false);
@@ -856,6 +969,7 @@ static void own_check_stmt(own_ctx_t *ctx, zan_ast_node_t *stmt) {
       own_check_expr(ctx, stmt->for_stmt.step, false);
       ctx->await_repass = prev_repass;
     }
+    own_bits_free(&before_await);
     ctx->loop_depth--;
     ctx->slot_count = saved_count;
     return;
@@ -869,42 +983,49 @@ static void own_check_stmt(own_ctx_t *ctx, zan_ast_node_t *stmt) {
                                                    stmt->foreach_stmt.var_type)
                          : NULL;
     own_add_slot(ctx, stmt->foreach_stmt.var_name, vt, false, false);
-    own_bits_t before_await = ctx->crossed_await;
+    own_bits_t before_await = own_bits_clone(&ctx->crossed_await);
     own_check_stmt(ctx, stmt->foreach_stmt.body);
     if (ctx->is_async && !ctx->await_repass &&
-        memcmp(&before_await, &ctx->crossed_await, sizeof(before_await)) != 0) {
+        !own_bits_eq(&before_await, &ctx->crossed_await)) {
       bool prev_repass = ctx->await_repass;
       ctx->await_repass = true;
       own_check_stmt(ctx, stmt->foreach_stmt.body);
       ctx->await_repass = prev_repass;
     }
+    own_bits_free(&before_await);
     ctx->loop_depth--;
     ctx->slot_count = saved_count;
     return;
   }
   case AST_SWITCH_STMT: {
     own_check_expr(ctx, stmt->switch_stmt.expr, false);
-    own_bits_t base_moved = ctx->moved;
-    own_bits_t base_stack = ctx->stack_derived;
-    own_bits_t base_await = ctx->crossed_await;
-    own_bits_t merged_moved = base_moved;
-    own_bits_t merged_stack = base_stack;
-    own_bits_t merged_await = base_await;
+    own_bits_t base_moved = own_bits_clone(&ctx->moved);
+    own_bits_t base_stack = own_bits_clone(&ctx->stack_derived);
+    own_bits_t base_await = own_bits_clone(&ctx->crossed_await);
+    own_bits_t merged_moved = own_bits_clone(&base_moved);
+    own_bits_t merged_stack = own_bits_clone(&base_stack);
+    own_bits_t merged_await = own_bits_clone(&base_await);
     for (int i = 0; i < stmt->switch_stmt.cases.count; i++) {
       zan_ast_node_t *sc = stmt->switch_stmt.cases.items[i];
       if (!sc)
         continue;
-      ctx->moved = base_moved;
-      ctx->stack_derived = base_stack;
-      ctx->crossed_await = base_await;
+      own_bits_assign(&ctx->moved, &base_moved);
+      own_bits_assign(&ctx->stack_derived, &base_stack);
+      own_bits_assign(&ctx->crossed_await, &base_await);
       own_check_stmt(ctx, sc->switch_case.body);
-      merged_moved = own_bits_or(merged_moved, ctx->moved);
-      merged_stack = own_bits_or(merged_stack, ctx->stack_derived);
-      merged_await = own_bits_or(merged_await, ctx->crossed_await);
+      own_bits_or_into(&merged_moved, &ctx->moved);
+      own_bits_or_into(&merged_stack, &ctx->stack_derived);
+      own_bits_or_into(&merged_await, &ctx->crossed_await);
     }
-    ctx->moved = merged_moved;
-    ctx->stack_derived = merged_stack;
-    ctx->crossed_await = merged_await;
+    own_bits_assign(&ctx->moved, &merged_moved);
+    own_bits_assign(&ctx->stack_derived, &merged_stack);
+    own_bits_assign(&ctx->crossed_await, &merged_await);
+    own_bits_free(&base_moved);
+    own_bits_free(&base_stack);
+    own_bits_free(&base_await);
+    own_bits_free(&merged_moved);
+    own_bits_free(&merged_stack);
+    own_bits_free(&merged_await);
     return;
   }
   case AST_TRY_STMT: {
@@ -969,4 +1090,8 @@ static void checker_check_method_ownership(zan_checker_t *c,
 
   if (method->method_decl.body)
     own_check_stmt(&ctx, method->method_decl.body);
+  free(ctx.slots);
+  own_bits_free(&ctx.moved);
+  own_bits_free(&ctx.stack_derived);
+  own_bits_free(&ctx.crossed_await);
 }

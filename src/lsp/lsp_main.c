@@ -50,8 +50,6 @@ typedef int lsp_sock_t;
 
 #include "../common/host_oom.h"
 
-#define LSP_MAX_DOCS 256
-
 #define LSP_DIAG_QUIET_MS 200
 #define LSP_MANIFEST_POLL_MS 1000
 
@@ -77,8 +75,9 @@ typedef struct lsp_project_directory {
 } lsp_project_directory_t;
 
 typedef struct {
-  lsp_doc_t docs[LSP_MAX_DOCS];
+  lsp_doc_t *docs;
   int doc_count;
+  int doc_cap;
   uint64_t next_revision;
   bool shutdown_requested;
   bool project_indexed;
@@ -334,8 +333,15 @@ static lsp_doc_t *lsp_set_doc(lsp_server_t *s, const char *uri,
   if (d) {
     free(d->text);
   } else {
-    if (s->doc_count >= LSP_MAX_DOCS)
-      return NULL;
+    if (s->doc_count >= s->doc_cap) {
+      int ncap = s->doc_cap > 0 ? s->doc_cap * 2 : 64;
+      lsp_doc_t *ndocs =
+          (lsp_doc_t *)realloc(s->docs, (size_t)ncap * sizeof(*ndocs));
+      if (!ndocs)
+        return NULL;
+      s->docs = ndocs;
+      s->doc_cap = ncap;
+    }
     d = &s->docs[s->doc_count++];
     *d = (lsp_doc_t){0};
     d->uri = dup_str(uri);
@@ -1413,8 +1419,61 @@ static bool lsp_stdlib_root(char *out, size_t cap) {
  * 逐命名空间解析出包源目录，只索引闭包
  * （Zan.Sdk.* 的特判随之自然消失：没人 using 就不索引）。 */
 
-static void scan_text_usings(const char *text, size_t len, char (*out_ns)[128],
-                             int *ns_count, int max_ns) {
+typedef struct {
+  char (*items)[128];
+  int count;
+  int cap;
+} lsp_ns_vec_t;
+
+typedef struct {
+  char (*items)[1024];
+  int count;
+  int cap;
+} lsp_path_vec_t;
+
+static void lsp_ns_vec_add(lsp_ns_vec_t *v, const char *ns) {
+  if (!ns || !ns[0])
+    return;
+  for (int i = 0; i < v->count; i++) {
+    if (strcmp(v->items[i], ns) == 0)
+      return;
+  }
+  if (v->count >= v->cap) {
+    int ncap = v->cap > 0 ? v->cap * 2 : 128;
+    char (*nitems)[128] =
+        (char (*)[128])realloc(v->items, (size_t)ncap * sizeof(*nitems));
+    if (!nitems)
+      return;
+    v->items = nitems;
+    v->cap = ncap;
+  }
+  snprintf(v->items[v->count++], sizeof(v->items[0]), "%s", ns);
+}
+
+static bool lsp_path_vec_contains(const lsp_path_vec_t *v, const char *path) {
+  for (int i = 0; i < v->count; i++) {
+    if (strcmp(v->items[i], path) == 0)
+      return true;
+  }
+  return false;
+}
+
+static void lsp_path_vec_add(lsp_path_vec_t *v, const char *path) {
+  if (!path || !path[0] || lsp_path_vec_contains(v, path))
+    return;
+  if (v->count >= v->cap) {
+    int ncap = v->cap > 0 ? v->cap * 2 : 64;
+    char (*nitems)[1024] =
+        (char (*)[1024])realloc(v->items, (size_t)ncap * sizeof(*nitems));
+    if (!nitems)
+      return;
+    v->items = nitems;
+    v->cap = ncap;
+  }
+  snprintf(v->items[v->count++], sizeof(v->items[0]), "%s", path);
+}
+
+static void scan_text_usings(const char *text, size_t len, lsp_ns_vec_t *out) {
   (void)len;
   bool line_start = true;
   for (const char *p = text; *p; p++) {
@@ -1442,29 +1501,18 @@ static void scan_text_usings(const char *text, size_t len, char (*out_ns)[128],
     while (*semi == ' ' || *semi == '\t')
       semi++;
     size_t n = (size_t)(e - s);
-    if (*semi == ';' && n > 0 && n < sizeof(out_ns[0])) {
+    if (*semi == ';' && n > 0 && n < 128) {
       char ns[128];
       memcpy(ns, s, n);
       ns[n] = '\0';
-      bool dup = false;
-      for (int i = 0; i < *ns_count; i++) {
-        if (strcmp(out_ns[i], ns) == 0) {
-          dup = true;
-          break;
-        }
-      }
-      if (!dup && *ns_count < max_ns) {
-        memcpy(out_ns[*ns_count], ns, n + 1);
-        (*ns_count)++;
-      }
+      lsp_ns_vec_add(out, ns);
     }
     line_start = false;
   }
 }
 
 /* 扫一个目录树下 .zan 文件的 using 子句（不动 intel 符号表）。 */
-static void scan_dir_usings(const char *dir_path, char (*out_ns)[128],
-                            int *ns_count, int max_ns) {
+static void scan_dir_usings(const char *dir_path, lsp_ns_vec_t *out) {
   if (!dir_path || !dir_path[0] || intel_cancel_flag)
     return;
 #ifdef _WIN32
@@ -1491,7 +1539,7 @@ static void scan_dir_usings(const char *dir_path, char (*out_ns)[128],
     if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
       if (strcmp(name_utf8, "bin") != 0 && strcmp(name_utf8, "obj") != 0 &&
           strcmp(name_utf8, "drivers") != 0)
-        scan_dir_usings(full_path, out_ns, ns_count, max_ns);
+        scan_dir_usings(full_path, out);
     } else {
       size_t nl = strlen(name_utf8);
       if (nl > 4 && strcmp(name_utf8 + nl - 4, ".zan") == 0) {
@@ -1507,7 +1555,7 @@ static void scan_dir_usings(const char *dir_path, char (*out_ns)[128],
                 DWORD got = 0;
                 ReadFile(hFile, content, size, &got, NULL);
                 content[got] = '\0';
-                scan_text_usings(content, got, out_ns, ns_count, max_ns);
+                scan_text_usings(content, got, out);
                 free(content);
               }
             }
@@ -1534,7 +1582,7 @@ static void scan_dir_usings(const char *dir_path, char (*out_ns)[128],
     if (S_ISDIR(st.st_mode)) {
       if (strcmp(ent->d_name, "bin") != 0 && strcmp(ent->d_name, "obj") != 0 &&
           strcmp(ent->d_name, "drivers") != 0)
-        scan_dir_usings(full_path, out_ns, ns_count, max_ns);
+        scan_dir_usings(full_path, out);
     } else {
       size_t nl = strlen(ent->d_name);
       if (nl > 4 && strcmp(ent->d_name + nl - 4, ".zan") == 0 &&
@@ -1545,7 +1593,7 @@ static void scan_dir_usings(const char *dir_path, char (*out_ns)[128],
           if (content) {
             size_t got = fread(content, 1, (size_t)st.st_size, f);
             content[got] = '\0';
-            scan_text_usings(content, got, out_ns, ns_count, max_ns);
+            scan_text_usings(content, got, out);
             free(content);
           }
           fclose(f);
@@ -1650,25 +1698,15 @@ static int lsp_probe_file_namespace(const char *path, char *out_ns,
   return 0;
 }
 
-typedef struct {
-  char roots[64][1024];
-  int n;
-} pkg_root_set_t;
-
 static void pkg_root_visitor(const char *path, void *context) {
-  pkg_root_set_t *rs = (pkg_root_set_t *)context;
-  if (!rs || rs->n >= 64)
+  lsp_path_vec_t *rs = (lsp_path_vec_t *)context;
+  if (!rs)
     return;
   char root[1024];
   pkg_root_from_file(path, root, sizeof(root));
   if (!root[0])
     return;
-  for (int i = 0; i < rs->n; i++) {
-    if (strcmp(rs->roots[i], root) == 0)
-      return;
-  }
-  memcpy(rs->roots[rs->n], root, strlen(root) + 1);
-  rs->n++;
+  lsp_path_vec_add(rs, root);
 }
 
 /* 索引工程 using 闭包覆盖到的包源目录（不动点传导，上限 4 轮）。命名空间
@@ -1678,46 +1716,40 @@ static void pkg_root_visitor(const char *path, void *context) {
 static void index_needed_packages(lsp_server_t *s) {
   if (!s->workspace_root[0])
     return;
-  static char used[256][128];
-  static char done[64][1024];
-  int used_n = 0;
-  int done_n = 0;
-  scan_dir_usings(s->workspace_root, used, &used_n, 256);
-  if (used_n == 0)
+  lsp_ns_vec_t used = {0};
+  lsp_path_vec_t done = {0};
+  scan_dir_usings(s->workspace_root, &used);
+  if (used.count == 0) {
+    free(used.items);
     return;
+  }
   zan_pkg_source_index_t *idx =
       zan_pkg_source_index_create(s->workspace_root, lsp_probe_file_namespace);
-  if (!idx)
+  if (!idx) {
+    free(used.items);
     return;
+  }
   for (int round = 0; round < 4; round++) {
-    int before = used_n;
-    for (int i = 0; i < used_n && !intel_cancel_flag; i++) {
-      pkg_root_set_t rs;
-      rs.n = 0;
-      zan_pkg_source_index_visit(idx, used[i], pkg_root_visitor, &rs, 0);
-      for (int k = 0; k < rs.n; k++) {
-        bool seen = false;
-        for (int d = 0; d < done_n; d++) {
-          if (strcmp(done[d], rs.roots[k]) == 0) {
-            seen = true;
-            break;
-          }
-        }
-        if (seen)
+    int before = used.count;
+    for (int i = 0; i < used.count && !intel_cancel_flag; i++) {
+      lsp_path_vec_t rs = {0};
+      zan_pkg_source_index_visit(idx, used.items[i], pkg_root_visitor, &rs, 0);
+      for (int k = 0; k < rs.count; k++) {
+        if (lsp_path_vec_contains(&done, rs.items[k]))
           continue;
-        if (done_n < 64) {
-          memcpy(done[done_n], rs.roots[k], strlen(rs.roots[k]) + 1);
-          done_n++;
-        }
-        intel_index_project(g_project_intel, rs.roots[k]);
+        lsp_path_vec_add(&done, rs.items[k]);
+        intel_index_project(g_project_intel, rs.items[k]);
         /* 包自己的 using 也要能解析（传导依赖） */
-        scan_dir_usings(rs.roots[k], used, &used_n, 256);
+        scan_dir_usings(rs.items[k], &used);
       }
+      free(rs.items);
     }
-    if (used_n == before)
+    if (used.count == before)
       break;
   }
   zan_pkg_source_index_destroy(idx);
+  free(done.items);
+  free(used.items);
 }
 
 static void ensure_stdlib_indexed(lsp_server_t *s) {
@@ -5879,6 +5911,7 @@ int main(int argc, char **argv) {
     free(server.docs[i].uri);
     free(server.docs[i].text);
   }
+  free(server.docs);
 #ifdef _WIN32
   if (server.use_sock) {
     closesocket(server.sock);

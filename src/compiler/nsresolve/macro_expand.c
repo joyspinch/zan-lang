@@ -14,13 +14,12 @@
 #include "parser.h"
 #include <stdarg.h>
 
-#define MACRO_MAX_DEFS 256
-#define MACRO_MAX_HYGIENE 64
 #define MACRO_MAX_DEPTH 32
 
 typedef struct {
-  zan_ast_node_t *defs[MACRO_MAX_DEFS];
+  zan_ast_node_t **defs;
   int def_count;
+  int def_cap;
   zan_arena_t *arena;
   zan_diag_t *diag;
   int hygiene_seq;
@@ -34,10 +33,40 @@ typedef struct {
 typedef struct {
   zan_ast_node_t *macro_decl;
   zan_ast_list_t *args;
-  macro_hyg_entry_t hyg[MACRO_MAX_HYGIENE];
+  macro_hyg_entry_t *hyg;
   int hyg_count;
+  int hyg_cap;
   zan_loc_t call_loc;
 } macro_subst_t;
+
+static void macro_ctx_add_def(macro_ctx_t *ctx, zan_ast_node_t *def) {
+  if (ctx->def_count >= ctx->def_cap) {
+    int ncap = ctx->def_cap > 0 ? ctx->def_cap * 2 : 64;
+    zan_ast_node_t **ndefs =
+        (zan_ast_node_t **)realloc(ctx->defs, (size_t)ncap * sizeof(*ndefs));
+    if (!ndefs)
+      return;
+    ctx->defs = ndefs;
+    ctx->def_cap = ncap;
+  }
+  ctx->defs[ctx->def_count++] = def;
+}
+
+static void macro_subst_add_hyg(macro_subst_t *sub, zan_istr_t orig,
+                                zan_istr_t renamed) {
+  if (sub->hyg_count >= sub->hyg_cap) {
+    int ncap = sub->hyg_cap > 0 ? sub->hyg_cap * 2 : 32;
+    macro_hyg_entry_t *nhyg =
+        (macro_hyg_entry_t *)realloc(sub->hyg, (size_t)ncap * sizeof(*nhyg));
+    if (!nhyg)
+      return;
+    sub->hyg = nhyg;
+    sub->hyg_cap = ncap;
+  }
+  sub->hyg[sub->hyg_count].orig = orig;
+  sub->hyg[sub->hyg_count].renamed = renamed;
+  sub->hyg_count++;
+}
 
 static bool macro_istr_eq(zan_istr_t a, const char *lit) {
   size_t n = strlen(lit);
@@ -431,7 +460,7 @@ static void macro_collect_hygiene_locals(zan_ast_node_t *node, macro_ctx_t *ctx,
     decl_name = node->var_decl.name;
   else if (node->kind == AST_FOREACH_STMT)
     decl_name = node->foreach_stmt.var_name;
-  if (decl_name.len > 0 && sub->hyg_count < MACRO_MAX_HYGIENE) {
+  if (decl_name.len > 0) {
     /* Don't rename if it matches a macro parameter */
     bool is_param = false;
     for (int i = 0; i < sub->macro_decl->method_decl.params.count; i++) {
@@ -452,10 +481,8 @@ static void macro_collect_hygiene_locals(zan_ast_node_t *node, macro_ctx_t *ctx,
       char rbuf[160];
       int rlen = snprintf(rbuf, sizeof(rbuf), "%.*s__m%d", (int)decl_name.len,
                           decl_name.str, inv_id);
-      sub->hyg[sub->hyg_count].orig = decl_name;
-      sub->hyg[sub->hyg_count].renamed =
-          macro_arena_istr(ctx->arena, rbuf, (size_t)rlen);
-      sub->hyg_count++;
+      macro_subst_add_hyg(sub, decl_name,
+                          macro_arena_istr(ctx->arena, rbuf, (size_t)rlen));
     }
   }
   int n = zan_ast_child_count(node);
@@ -949,6 +976,7 @@ static zan_ast_node_t *macro_expand_invocation(macro_ctx_t *ctx,
   macro_collect_hygiene_locals(def->method_decl.body, ctx, &sub, inv_id);
 
   zan_ast_node_t *expanded = macro_clone_node(ctx, def->method_decl.body, &sub);
+  free(sub.hyg);
   return macro_expand_node(ctx, expanded, stmt_context, depth + 1);
 }
 
@@ -1011,14 +1039,12 @@ static void zan_macro_expand_unit(zan_ast_node_t *unit, zan_arena_t *arena,
     if (!d)
       continue;
     if (d->kind == AST_MACRO_DECL) {
-      if (ctx.def_count < MACRO_MAX_DEFS)
-        ctx.defs[ctx.def_count++] = d;
+      macro_ctx_add_def(&ctx, d);
     } else if (d->kind == AST_CLASS_DECL || d->kind == AST_STRUCT_DECL) {
       for (int m = 0; m < d->type_decl.members.count; m++) {
         zan_ast_node_t *mem = d->type_decl.members.items[m];
-        if (mem && mem->kind == AST_MACRO_DECL &&
-            ctx.def_count < MACRO_MAX_DEFS) {
-          ctx.defs[ctx.def_count++] = mem;
+        if (mem && mem->kind == AST_MACRO_DECL) {
+          macro_ctx_add_def(&ctx, mem);
         }
       }
     }
@@ -1065,4 +1091,5 @@ static void zan_macro_expand_unit(zan_ast_node_t *unit, zan_arena_t *arena,
     decls->items[out_d++] = d;
   }
   decls->count = out_d;
+  free(ctx.defs);
 }
