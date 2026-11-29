@@ -82,6 +82,10 @@ public class StaticMeshBvh3D {
     private float[] hotTriBounds;  // 每槽位 6 float: minX,minY,minZ, maxX,maxY,maxZ
     private int[] hotMaterials;    // 每槽位 1 int
     private int[] origTriIds;      // 槽位 -> 原始三角形 ID 映射
+    // 运行时开关三角形（可开的门、可破坏掩体）：关掉的槽位把热数据挪到远处并退化，查询自然跳过；备份用于重新打开
+    private bool[] slotOff;
+    private int[] rawToSlot;
+    private float[] offBackup;     // 每槽位 15 float：9 热三角 + 6 包围盒
 
     // 4-Wide SIMD QBVH 扁平数组
     // qBounds 每节点 24 float（SoA）：minX[4], minY[4], minZ[4], maxX[4], maxY[4], maxZ[4]
@@ -132,6 +136,38 @@ public class StaticMeshBvh3D {
     public int TriangleCount() { return this.triCount; }
     public int NodeCount() { return this.qNodeCount > 0 ? this.qNodeCount : this.binaryNodeCount; }
     public bool IsBuilt() { return this.built; }
+
+    // 开 / 关一段按添加顺序编号的三角形（AddTriangle 返回的 ID；AddSolidBox 一次加 12 个）。
+    // 关掉后射线、胶囊扫掠、穿透追踪都不再命中；不重建 BVH，代价是 O(count)。
+    public void SetTrianglesEnabled(int firstRawId, int count, bool enabled) {
+        if (!this.built) { this.Build(); }
+        int n = this.triCount;
+        if (n <= 0 || this.origTriIds == null) { return; }
+        if (this.slotOff == null) {
+            this.slotOff = new bool[n];
+            this.offBackup = new float[n * 15];
+            this.rawToSlot = new int[n];
+            for (int slot = 0; slot < n; slot = slot + 1) { this.rawToSlot[this.origTriIds[slot]] = slot; }
+        }
+        for (int r = Math.Max(0, firstRawId); r < Math.Min(n, firstRawId + count); r = r + 1) {
+            int sl = this.rawToSlot[r];
+            if (enabled != this.slotOff[sl]) { continue; }
+            int t9 = sl * 9; int b6 = sl * 6; int k15 = sl * 15;
+            if (!enabled) {
+                for (int i = 0; i < 9; i = i + 1) { this.offBackup[k15 + i] = this.hotTris[t9 + i]; }
+                for (int i = 0; i < 6; i = i + 1) { this.offBackup[k15 + 9 + i] = this.hotTriBounds[b6 + i]; }
+                this.hotTris[t9 + 0] = 1.0e9f; this.hotTris[t9 + 1] = 1.0e9f; this.hotTris[t9 + 2] = 1.0e9f;
+                for (int i = 3; i < 9; i = i + 1) { this.hotTris[t9 + i] = 0.0f; }
+                this.hotTriBounds[b6 + 0] = 1.0e9f; this.hotTriBounds[b6 + 1] = 1.0e9f; this.hotTriBounds[b6 + 2] = 1.0e9f;
+                this.hotTriBounds[b6 + 3] = -1.0e9f; this.hotTriBounds[b6 + 4] = -1.0e9f; this.hotTriBounds[b6 + 5] = -1.0e9f;
+                this.slotOff[sl] = true;
+            } else {
+                for (int i = 0; i < 9; i = i + 1) { this.hotTris[t9 + i] = this.offBackup[k15 + i]; }
+                for (int i = 0; i < 6; i = i + 1) { this.hotTriBounds[b6 + i] = this.offBackup[k15 + 9 + i]; }
+                this.slotOff[sl] = false;
+            }
+        }
+    }
 
     // 获取该 BLAS 局部空间紧致轴对齐包围盒（供 TLAS 实例 Arvo 旋转包围盒 O(1) 计算）。
     public bool GetLocalBounds(out Vector3 minCorner, out Vector3 maxCorner) {
@@ -390,6 +426,7 @@ public class StaticMeshBvh3D {
         this.hotTris = ht;
         this.hotNormals = hn;
         this.hotTriBounds = hb;
+        this.slotOff = null; this.rawToSlot = null; this.offBackup = null;
         this.hotMaterials = hm;
         this.origTriIds = oid;
 
