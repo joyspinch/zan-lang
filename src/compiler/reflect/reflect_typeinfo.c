@@ -1449,10 +1449,24 @@ void zan_irgen_emit_arc_desc_init(zan_irgen_t *g, bool need_field_graph) {
           get_class_release_decl(g, sym, g->site_inst ? g->site_inst[i] : NULL);
       if (fn)
         dtor = LLVMConstBitCast(fn, i8ptr);
-      const char *names[64];
+      const char *names_inline[64];
+      const char **names = names_inline;
+      int names_cap = 64;
       int k = 0;
       zan_symbol_t *cur = sym;
-      while (cur && k < 63) {
+      while (cur) {
+        if (k >= names_cap) {
+          int ncap = names_cap * 2;
+          const char **nn = (names == names_inline)
+                                ? (const char **)malloc((size_t)ncap * sizeof(const char *))
+                                : (const char **)realloc(names, (size_t)ncap * sizeof(const char *));
+          if (!nn)
+            abort();
+          if (names == names_inline)
+            memcpy(nn, names_inline, (size_t)k * sizeof(const char *));
+          names = nn;
+          names_cap = ncap;
+        }
         char buf[320];
         int len = (int)cur->name.len;
         if (len > 319)
@@ -1461,9 +1475,21 @@ void zan_irgen_emit_arc_desc_init(zan_irgen_t *g, bool need_field_graph) {
         buf[len] = 0;
         names[k++] = zan_arena_strdup(g->arena, buf, (size_t)len);
         if (cur->type) {
-          for (int ifi = 0; ifi < cur->type->interface_count && k < 63; ifi++) {
+          for (int ifi = 0; ifi < cur->type->interface_count; ifi++) {
             zan_type_t *iface = cur->type->interfaces[ifi];
             if (iface && iface->sym) {
+              if (k >= names_cap) {
+                int ncap = names_cap * 2;
+                const char **nn = (names == names_inline)
+                                      ? (const char **)malloc((size_t)ncap * sizeof(const char *))
+                                      : (const char **)realloc(names, (size_t)ncap * sizeof(const char *));
+                if (!nn)
+                  abort();
+                if (names == names_inline)
+                  memcpy(nn, names_inline, (size_t)k * sizeof(const char *));
+                names = nn;
+                names_cap = ncap;
+              }
               int ilen = (int)iface->sym->name.len;
               if (ilen > 319)
                 ilen = 319;
@@ -1487,6 +1513,8 @@ void zan_irgen_emit_arc_desc_init(zan_irgen_t *g, bool need_field_graph) {
                                           &tn_cnt, &tn_cap);
         free(nptr);
       }
+      if (names != names_inline)
+        free(names);
       if (refl_needs_site_meta_for_sym(g, sym) && sym->type) {
         zan_type_t *t =
             (g->site_inst && g->site_inst[i]) ? g->site_inst[i] : sym->type;

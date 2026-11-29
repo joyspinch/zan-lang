@@ -1003,7 +1003,9 @@ void emit_site_tyname_table(zan_irgen_t *g) {
   int tn_cnt = 0, tn_cap = 0;
   for (int i = 0; i < n; i++) {
     elems[i] = LLVMConstNull(i8ptr);
-    const char *names[64];
+    const char *names_inline[64];
+    const char **names = names_inline;
+    int names_cap = 64;
     int k = 0;
     if (g->site_coll && g->site_coll[i]) {
       int ck = g->site_coll[i];
@@ -1011,7 +1013,19 @@ void emit_site_tyname_table(zan_irgen_t *g) {
           g, ck, g->site_coll_elem ? g->site_coll_elem[i] : NULL);
     } else if (g->site_syms[i]) {
       zan_symbol_t *cur = g->site_syms[i];
-      while (cur && k < 63) {
+      while (cur) {
+        if (k >= names_cap) {
+          int ncap = names_cap * 2;
+          const char **nn = (names == names_inline)
+                                ? (const char **)malloc((size_t)ncap * sizeof(const char *))
+                                : (const char **)realloc(names, (size_t)ncap * sizeof(const char *));
+          if (!nn)
+            abort();
+          if (names == names_inline)
+            memcpy(nn, names_inline, (size_t)k * sizeof(const char *));
+          names = nn;
+          names_cap = ncap;
+        }
         char buf[320];
         int len = (int)cur->name.len;
         if (len > 319)
@@ -1020,9 +1034,21 @@ void emit_site_tyname_table(zan_irgen_t *g) {
         buf[len] = 0;
         names[k++] = zan_arena_strdup(g->arena, buf, (size_t)len);
         if (cur->type) {
-          for (int ifi = 0; ifi < cur->type->interface_count && k < 63; ifi++) {
+          for (int ifi = 0; ifi < cur->type->interface_count; ifi++) {
             zan_type_t *iface = cur->type->interfaces[ifi];
             if (iface && iface->sym) {
+              if (k >= names_cap) {
+                int ncap = names_cap * 2;
+                const char **nn = (names == names_inline)
+                                      ? (const char **)malloc((size_t)ncap * sizeof(const char *))
+                                      : (const char **)realloc(names, (size_t)ncap * sizeof(const char *));
+                if (!nn)
+                  abort();
+                if (names == names_inline)
+                  memcpy(nn, names_inline, (size_t)k * sizeof(const char *));
+                names = nn;
+                names_cap = ncap;
+              }
               int ilen = (int)iface->sym->name.len;
               if (ilen > 319)
                 ilen = 319;
@@ -1037,12 +1063,17 @@ void emit_site_tyname_table(zan_irgen_t *g) {
                                                   : NULL;
       }
     }
-    if (k == 0)
+    if (k == 0) {
+      if (names != names_inline)
+        free(names);
       continue;
+    }
     LLVMValueRef *nptr =
         (LLVMValueRef *)calloc((size_t)k + 1, sizeof(LLVMValueRef));
     for (int j = 0; j < k; j++)
       nptr[j] = zan_irgen_intern_type_name(g, names[j]);
+    if (names != names_inline)
+      free(names);
     nptr[k] = LLVMConstNull(i8ptr);
     int hit = -1;
     for (int c = 0; c < tn_cnt; c++) {
@@ -1114,8 +1145,10 @@ LLVMValueRef build_site_field_graph(zan_irgen_t *g, int site_idx) {
   uint32_t kind = 3;
   uint32_t ref_count = 0;
   uint32_t instance_size = 0;
-  uint32_t offsets[256];
-  memset(offsets, 0, sizeof(offsets));
+  uint32_t offsets_inline[64];
+  uint32_t *offsets = offsets_inline;
+  uint32_t offsets_cap = 64;
+  memset(offsets_inline, 0, sizeof(offsets_inline));
 
   if (g->site_coll && g->site_coll[site_idx]) {
     int ck = g->site_coll[site_idx];
@@ -1173,7 +1206,19 @@ LLVMValueRef build_site_field_graph(zan_irgen_t *g, int site_idx) {
           bool is_rc = (ft->kind == TYPE_STRING || ft->kind == TYPE_DELEGATE ||
                         ft->kind == TYPE_ARRAY || is_arc_managed_type(ft) ||
                         ft->kind == TYPE_OBJECT);
-          if (is_rc && ref_count < 256) {
+          if (is_rc) {
+            if (ref_count >= offsets_cap) {
+              uint32_t ncap = offsets_cap * 2;
+              uint32_t *no = (offsets == offsets_inline)
+                                 ? (uint32_t *)malloc((size_t)ncap * sizeof(uint32_t))
+                                 : (uint32_t *)realloc(offsets, (size_t)ncap * sizeof(uint32_t));
+              if (!no)
+                abort();
+              if (offsets == offsets_inline)
+                memcpy(no, offsets_inline, (size_t)ref_count * sizeof(uint32_t));
+              offsets = no;
+              offsets_cap = ncap;
+            }
             offsets[ref_count++] = (uint32_t)off;
           }
         }
@@ -1187,6 +1232,16 @@ LLVMValueRef build_site_field_graph(zan_irgen_t *g, int site_idx) {
     zan_clo_layout_t *cl = g->site_clo[site_idx];
     kind = cl->n > 0 ? 0 : 3;
     ref_count = (uint32_t)cl->n;
+    if (ref_count > offsets_cap) {
+      uint32_t ncap = ref_count;
+      uint32_t *no = (uint32_t *)malloc((size_t)ncap * sizeof(uint32_t));
+      if (!no)
+        abort();
+      if (offsets != offsets_inline)
+        free(offsets);
+      offsets = no;
+      offsets_cap = ncap;
+    }
     for (int k = 0; k < cl->n; k++)
       offsets[k] = cl->offsets[k];
     instance_size = 24;
@@ -1217,6 +1272,8 @@ LLVMValueRef build_site_field_graph(zan_irgen_t *g, int site_idx) {
       ref_elems[k] = LLVMConstStructInContext(g->ctx, rvals, 2, 0);
     }
   }
+  if (offsets != offsets_inline)
+    free(offsets);
   LLVMValueRef refs_val =
       LLVMConstArray(ref_ty, ref_elems, (unsigned)ref_count);
   if (ref_elems)
@@ -1256,9 +1313,11 @@ static LLVMValueRef build_site_field_names(zan_irgen_t *g, int site_idx) {
     zan_type_t *inst = g->site_inst ? g->site_inst[site_idx] : NULL;
     struct zan_struct_type_entry *e = get_struct_entry(g, sym);
     if (!e || !e->field_llvm) return LLVMConstNull(i8p);
-    LLVMValueRef names[256];
+    LLVMValueRef names_inline[64];
+    LLVMValueRef *names = names_inline;
+    unsigned ncap = 64;
     unsigned n = 0;
-    for (int i = 0; i < sym->member_count && n < 256; i++) {
+    for (int i = 0; i < sym->member_count; i++) {
         zan_symbol_t *m = sym->members[i];
         if ((m->kind != SYM_FIELD && m->kind != SYM_PROPERTY) || field_member_is_static(m))
             continue;
@@ -1269,13 +1328,27 @@ static LLVMValueRef build_site_field_names(zan_irgen_t *g, int site_idx) {
               ft->kind == TYPE_ARRAY || is_arc_managed_type(ft) ||
               ft->kind == TYPE_OBJECT))
             continue;
+        if (n >= ncap) {
+            unsigned next_cap = ncap * 2;
+            LLVMValueRef *nn = (names == names_inline)
+                ? (LLVMValueRef *)malloc((size_t)next_cap * sizeof(LLVMValueRef))
+                : (LLVMValueRef *)realloc(names, (size_t)next_cap * sizeof(LLVMValueRef));
+            if (!nn) abort();
+            if (names == names_inline)
+                memcpy(nn, names_inline, (size_t)n * sizeof(LLVMValueRef));
+            names = nn;
+            ncap = next_cap;
+        }
         char buf[128];
         size_t len = m->name.len < sizeof(buf) - 1 ? m->name.len : sizeof(buf) - 1;
         memcpy(buf, m->name.str, len);
         buf[len] = '\0';
         names[n++] = zan_irgen_intern_string(g, buf);
     }
-    if (n == 0) return LLVMConstNull(i8p);
+    if (n == 0) {
+        if (names != names_inline) free(names);
+        return LLVMConstNull(i8p);
+    }
     char gname[64];
     snprintf(gname, sizeof(gname), "__zan_fnames_%d", site_idx);
     LLVMTypeRef at = LLVMArrayType(i8p, n);
@@ -1283,6 +1356,7 @@ static LLVMValueRef build_site_field_names(zan_irgen_t *g, int site_idx) {
     LLVMSetLinkage(gv, LLVMInternalLinkage);
     LLVMSetGlobalConstant(gv, 1);
     LLVMSetInitializer(gv, LLVMConstArray(i8p, names, n));
+    if (names != names_inline) free(names);
     return LLVMConstBitCast(gv, i8p);
 }
 

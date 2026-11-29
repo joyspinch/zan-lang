@@ -244,8 +244,14 @@ static zan_symbol_t *checker_find_method_typed(
   /* null 实参把候选判死的现场：留一份用于报错（见函数末尾）。 */
   zan_type_t *null_bad_type = NULL;
   int null_bad_index = -1;
-  zan_type_t *mg_delegate_candidates[16] = {0};
   int argc = call->call.args.count;
+  zan_type_t *mg_delegate_candidates_inline[16] = {0};
+  zan_type_t **mg_delegate_candidates = mg_delegate_candidates_inline;
+  if (argc > 16) {
+    mg_delegate_candidates = (zan_type_t **)zan_arena_alloc(
+        c->binder->arena, (size_t)argc * sizeof(zan_type_t *));
+    memset(mg_delegate_candidates, 0, (size_t)argc * sizeof(zan_type_t *));
+  }
   int type_arg_count = call->call.type_args.count;
   for (zan_symbol_t *s = type_sym; s;
        s = (s->type && s->type->base_type) ? s->type->base_type->sym : NULL) {
@@ -437,7 +443,7 @@ static zan_symbol_t *checker_find_method_typed(
             continue;
           }
           if (pt->kind == TYPE_DELEGATE) {
-            if (j < 16 && !mg_delegate_candidates[j])
+            if (j < argc && !mg_delegate_candidates[j])
               mg_delegate_candidates[j] = pt;
             zan_symbol_t *method =
                 checker_method_group_candidate(c, mg_probe, pt, false);
@@ -537,7 +543,7 @@ static zan_symbol_t *checker_find_method_typed(
          * Convert.ToString(sw.ElapsedMilliseconds)）， 报
          * E2039。绝不能退回"第一个同名方法"把裸函数指针当值传下去（B-ID151）。
          */
-        zan_type_t *dlg = (j < 16) ? mg_delegate_candidates[j] : NULL;
+        zan_type_t *dlg = (j < argc) ? mg_delegate_candidates[j] : NULL;
         if (dlg) {
           zan_diag_emit_code(
               c->diag, DIAG_ERROR, vg->loc, 2098,
