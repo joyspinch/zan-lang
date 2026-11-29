@@ -54,6 +54,10 @@ typedef struct zan_gpu_frame {
 ZAN_GUI_GRAPHICS_API int32_t zan_gui_gpu_begin(int32_t surface_id,
     zan_gpu_frame *frame);
 ZAN_GUI_GRAPHICS_API void zan_gui_gpu_end(int32_t surface_id);
+/* Like zan_gui_gpu_end, but the caller guarantees the whole surface is opaque
+ * afterwards, so later translucent 2D drawing can batch instead of flushing
+ * per quad. */
+ZAN_GUI_GRAPHICS_API void zan_gui_gpu_end_opaque(int32_t surface_id);
 ZAN_GUI_GRAPHICS_API uint32_t zan_gui_gpu_program(const char *vertex,
     const char *fragment);
 ZAN_GUI_GRAPHICS_API uint32_t zan_gui_gpu_texture(const zan_bitmap *bitmap);
