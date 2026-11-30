@@ -18,6 +18,21 @@ public class Http2HeaderBlock {
     public Http2HeaderBlock(int limit) { this.limit = limit > 0 ? limit : 0; }
 
     public byte[] Accept(Http2Frame frame, byte[] payload) {
+        int off;
+        int len;
+        byte[] buf = this.AcceptSlice(frame, payload, out off, out len);
+        if (buf == null) { return null; }
+        if (off == 0 && len == buf.Length) { return buf; }
+        byte[] copy = new byte[len];
+        if (len > 0) { NativeMemory.Copy((nint)copy, (nint)buf + off, len); }
+        return copy;
+    }
+
+    // 零分配切片接收：单帧 HEADERS 完结时直接返回 (payload, outOffset, outLength)，免去临时数组分配与拷贝；
+    // 多帧 CONTINUATION 完结时返回内部聚合缓冲。未完结或非头帧返回 null。
+    public byte[] AcceptSlice(Http2Frame frame, byte[] payload, out int outOffset, out int outLength) {
+        outOffset = 0;
+        outLength = 0;
         if (frame == null) { throw new IOException("Null HTTP2 frame"); }
         if (frame.length < 0 || (frame.length > 0 && (payload == null || frame.length > payload.Length))) {
             throw new IOException("Invalid HTTP2 frame payload");
@@ -46,16 +61,16 @@ public class Http2HeaderBlock {
                 size = size - 5;
             }
             if (size > this.limit) { throw new IOException("HTTP2 header block limit"); }
-            // 单帧完结快路径：直接按实际片段长度分配一次并拷贝，免去 64 KiB 暂存缓冲与二次拷贝。
+            // 单帧完结快路径：零分配直接返回原 payload 切片区间
             if ((frame.flags & Http2Flags.END_HEADERS) != 0) {
-                byte[] single = new byte[size];
-                if (size > 0) { NativeMemory.Copy((nint)single, (nint)payload + start, size); }
                 this.endStream = (frame.flags & Http2Flags.END_STREAM) != 0;
                 this.count = size;
                 this.fragments = 1;
                 this.bytes = null;
                 this.streamId = 0;
-                return single;
+                outOffset = start;
+                outLength = size;
+                return payload;
             }
             this.streamId = frame.streamId;
             this.endStream = (frame.flags & Http2Flags.END_STREAM) != 0;
@@ -86,8 +101,9 @@ public class Http2HeaderBlock {
         if (size > 0) { NativeMemory.Copy((nint)this.bytes + this.count, (nint)payload + start, size); }
         this.count = need;
         if ((frame.flags & Http2Flags.END_HEADERS) == 0) { return null; }
-        byte[] result = new byte[this.count];
-        if (this.count > 0) { NativeMemory.Copy((nint)result, (nint)this.bytes, this.count); }
+        byte[] result = this.bytes;
+        outOffset = 0;
+        outLength = this.count;
         this.bytes = null;
         this.streamId = 0;
         return result;
@@ -161,7 +177,6 @@ public class Http2HeaderBlock {
         bool status = false;
         bool hasHost = false;
         int length = -1;
-        List<string> pseudos = new List<string>();
         string host = "";
         string auth = "";
         for (int i = 0; i < headers.Count; i = i + 1) {
@@ -173,25 +188,29 @@ public class Http2HeaderBlock {
             }
             if (h.value.Length > 0 && ((h.value[0] & 255) <= 32 || (h.value[h.value.Length - 1] & 255) <= 32)) { throw new IOException("HTTP2 header whitespace"); }
             if (h.name.StartsWith(":")) {
-                if (regular || pseudos.Contains(h.name)) { throw new IOException("Invalid HTTP2 pseudo-header order"); }
-                pseudos.Add(h.name);
+                if (regular) { throw new IOException("Invalid HTTP2 pseudo-header order"); }
                 if (request && h.name == ":method") {
+                    if (method) { throw new IOException("Invalid HTTP2 pseudo-header order"); }
                     if (!Http2HeaderBlock.Token(h.value) || h.value == "CONNECT") { throw new IOException("Unsupported HTTP2 method"); }
                     method = true;
                 } else if (request && h.name == ":path") {
+                    if (path) { throw new IOException("Invalid HTTP2 pseudo-header order"); }
                     if (!(h.value.StartsWith("/") || h.value == "*")) { throw new IOException("Invalid HTTP2 path"); }
                     for (int j = 0; j < h.value.Length; j = j + 1) {
                         if ((h.value[j] & 255) <= 32 || (h.value[j] & 255) == 127 || (h.value[j] & 255) == 35) { throw new IOException("Invalid HTTP2 path"); }
                     }
                     path = true;
                 } else if (request && h.name == ":scheme") {
+                    if (scheme) { throw new IOException("Invalid HTTP2 pseudo-header order"); }
                     if (h.value != "http" && h.value != "https") { throw new IOException("Invalid HTTP2 scheme"); }
                     scheme = true;
                 } else if (request && h.name == ":authority") {
+                    if (authority) { throw new IOException("Invalid HTTP2 pseudo-header order"); }
                     if (!Http2HeaderBlock.IsValidAuthority(h.value)) { throw new IOException("Invalid HTTP2 authority"); }
                     authority = true;
                     auth = h.value;
                 } else if (!request && h.name == ":status") {
+                    if (status) { throw new IOException("Invalid HTTP2 pseudo-header order"); }
                     int code = Http2HeaderBlock.ContentLength(h.value);
                     if (h.value.Length != 3 || code < 200 || code > 599) { throw new IOException("Unsupported HTTP2 status"); }
                     status = true;

@@ -10,6 +10,8 @@ namespace System.Net.Http;
 // TLS 全家（连带 Base64/Sha256 与 ssl/crypto 驱动拷贝）拉进一切
 // HTTP 程序。
 public async delegate int FramerRecvFn(string buf, int cap);
+public async delegate int FramerRecvPtrFn(nint dstPtr, int cap);
+public delegate int FramerRecvSyncFn(nint dstPtr, int cap);
 
 // 一条 HTTP/1.1 连接上的请求拆包器：把字节流切成请求，
 // 全程按显式字节数处理。
@@ -33,6 +35,8 @@ public class HttpFramer : IDisposable {
     // TLS 字节源槽（明文为空，直接从 sock 读）。核心不拼 TlsStream
     // 类型名——分片经 FramerRecvFn 注入实例方法组（HttpFramerTls.Create）。
     public FramerRecvFn recv;
+    public FramerRecvPtrFn recvPtr;
+    public FramerRecvSyncFn recvSync;
     // 接收暂存区：从连接池借来的 64KB 复用缓冲区（每条连接构建一块
     // 的代价在短连接负载下比处理请求本身还贵）。
     public string buf;
@@ -54,6 +58,8 @@ public class HttpFramer : IDisposable {
     public HttpFramer() {
         this.sock = -1;
         this.recv = null;
+        this.recvPtr = null;
+        this.recvSync = null;
         this.buf = null;
         this.bufCap = 65536;
         this.pend = null;
@@ -94,6 +100,16 @@ public class HttpFramer : IDisposable {
     // 返回收到的字节数，0 表示对端关闭。
     public async int Fill() {
         int n = 0;
+        if (this.recvPtr != null) {
+            this.pend.EnsureRoom(this.bufCap);
+            n = await this.recvPtr(this.pend.data + (nint)this.pend.length, this.bufCap);
+            if (n <= 0) {
+                this.closed = true;
+                return 0;
+            }
+            this.pend.SetLength(this.pend.length + n);
+            return n;
+        }
         if (this.recv != null) {
             if (this.buf == null) { this.buf = TcpClient.RentRecvBuffer(this.bufCap); }
             n = await this.recv(this.buf, this.bufCap);
@@ -122,6 +138,14 @@ public class HttpFramer : IDisposable {
         int want = this.bufCap;
         if (want > room) { want = room; }
         int n = 0;
+        if (this.recvPtr != null) {
+            this.pend.EnsureRoom(want);
+            n = await this.recvPtr(this.pend.data + (nint)this.pend.length, want);
+            if (n <= 0) { this.closed = true; return 0; }
+            if (n > room) { return -1; }
+            this.pend.SetLength(this.pend.length + n);
+            return n;
+        }
         if (this.recv != null) {
             if (this.buf == null) { this.buf = TcpClient.RentRecvBuffer(this.bufCap); }
             n = await this.recv(this.buf, want);
@@ -173,6 +197,18 @@ public class HttpFramer : IDisposable {
         int want = this.bufCap;
         if (want > room) { want = room; }
         int n = 0;
+        if (this.recvPtr != null) {
+            this.pend.EnsureRoom(want);
+            n = await this.recvPtr(this.pend.data + (nint)this.pend.length, want);
+            if (n <= 0) {
+                this.closed = true;
+                return 0;
+            }
+            if (n > room) { return -431; }
+            this.pend.SetLength(this.pend.length + n);
+            if (this.pend.Length() > maxHeaderBytes) { return -431; }
+            return n;
+        }
         if (this.recv != null) {
             if (this.buf == null) { this.buf = TcpClient.RentRecvBuffer(this.bufCap); }
             n = await this.recv(this.buf, want);
@@ -215,12 +251,60 @@ public class HttpFramer : IDisposable {
     // 同步非阻塞头部读取快路径：如果待处理缓冲或内核读缓冲已有完整头部，
     // 直接零协程帧返回 true；仅当遇到 EAGAIN/WSAEWOULDBLOCK（或 TLS 路径）时
     // 返回 false，由调用方 await ReadHeadContinue 挂起等待 reactor。
+    public bool TryFillSync(int maxPending) {
+        int room = maxPending - this.pend.Length();
+        if (room <= 0) { return false; }
+        int want = this.bufCap;
+        if (want > room) { want = room; }
+        if (this.recvSync != null) {
+            this.pend.EnsureRoom(want);
+            int n = this.recvSync(this.pend.data + (nint)this.pend.length, want);
+            if (n > 0) {
+                this.pend.SetLength(this.pend.length + n);
+                return true;
+            }
+            if (n == 0 || n <= -2) {
+                this.closed = true;
+            }
+            return false;
+        }
+        if (this.recv != null || this.sock < 0) {
+            return false;
+        }
+        if (!this.nonBlocking) {
+            Socket.SetNonBlocking(this.sock);
+            this.nonBlocking = true;
+        }
+        this.pend.EnsureRoom(want);
+        long raw = Socket.ReactorRecvPtr(this.sock, this.pend.data + (nint)this.pend.length, (long)want, 0);
+        if (raw > 0) {
+            this.pend.SetLength(this.pend.length + (int)raw);
+            return true;
+        }
+        if (raw == 0 || raw < -1) {
+            this.closed = true;
+        }
+        return false;
+    }
+
     public bool TryReadHeadSync(int maxHeaderBytes, bool measure, out int headerEnd) {
         if (maxHeaderBytes <= 0) {
             headerEnd = -431;
             return true;
         }
-        if (this.recv != null || this.sock < 0) {
+        if (this.recv != null || this.recvPtr != null) {
+            if (measure) {
+                this.HeadStartUs = this.pend.Length() > 0 ? Stopwatch.GetMicroseconds() : 0;
+            }
+            int pendHe = this.HeaderEnd();
+            if (pendHe >= 0) {
+                headerEnd = pendHe > maxHeaderBytes ? -431 : pendHe;
+                return true;
+            }
+            headerEnd = 0;
+            return false;
+        }
+        if (this.sock < 0) {
             if (measure) { this.HeadStartUs = 0; }
             headerEnd = 0;
             return false;
@@ -289,7 +373,16 @@ public class HttpFramer : IDisposable {
             int want = this.bufCap;
             if (want > room) { want = room; }
             int n = 0;
-            if (this.recv != null) {
+            if (this.recvPtr != null) {
+                this.pend.EnsureRoom(want);
+                n = await this.recvPtr(this.pend.data + (nint)this.pend.length, want);
+                if (n <= 0) {
+                    this.closed = true;
+                    return 0;
+                }
+                if (n > room) { return -431; }
+                this.pend.SetLength(this.pend.length + n);
+            } else if (this.recv != null) {
                 if (this.buf == null) { this.buf = TcpClient.RentRecvBuffer(this.bufCap); }
                 n = await this.recv(this.buf, want);
                 if (n <= 0) {
@@ -407,6 +500,36 @@ public class HttpFramer : IDisposable {
         req.bodyLength = total;
         this.wireBytes = he + total;
         return 0;
+    }
+
+    // 同步读取响应体快路径：若非分块且所需字节已完整在 pend 缓冲中，直接零协程完成。
+    public bool TryReadResponseBodySync(HttpResponse response, int headerLen,
+            int maxBodyBytes, out int bodyStatus) {
+        if (response.framingChunked) {
+            bodyStatus = 0;
+            return false;
+        }
+        int total = response.framingLength;
+        if (total <= 0) {
+            response.body = "";
+            response.bodyBytesLen = 0;
+            this.wireBytes = headerLen;
+            bodyStatus = 0;
+            return true;
+        }
+        if (total > maxBodyBytes) {
+            bodyStatus = 413;
+            return true;
+        }
+        if (this.pend.Length() - headerLen >= total) {
+            response.body = this.pend.Str(headerLen, total);
+            response.bodyBytesLen = total;
+            this.wireBytes = headerLen + total;
+            bodyStatus = 0;
+            return true;
+        }
+        bodyStatus = 0;
+        return false;
     }
 
     // 响应体定界使用响应解析器，不能把状态行交给要求

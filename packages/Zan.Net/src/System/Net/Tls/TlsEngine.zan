@@ -472,24 +472,25 @@ public partial class TlsEngine {
             return -1;
         }
 
-        // 3. 加密记录解密 (readCipher != null) - 零切片分配，直接传入底层滑动窗口指针与偏移
+        // 3. 加密记录解密 (readCipher != null) - 零切片、零临时数组分配直落 decBuf
         if (this.readCipher != null) {
             this.recType[0] = 0;
-            byte[] pt = this.readCipher.Decrypt(header, inBuf, pOffset, pLen, this.recType);
-            if (pt == null) {
+            int plainLen = this.readCipher.DecryptIntoDecBuf(header, inBuf, pOffset, pLen, this.recType);
+            if (plainLen < 0) {
                 this.Fail("TLS 记录 AEAD 解密或 MAC 校验失败");
                 return -1;
             }
+            byte[] dec = this.readCipher.decBuf;
 
             int innerType = this.recType[0];
             if (innerType == TlsRecord.ContentTypeAlert) {
                 // 与明文告警同口径：恰 2 字节，否则按畸形断开——3 字节的
                 // [1,0,0] 曾被当成 close_notify 处理。
-                if (pt.Length != 2) {
+                if (plainLen != 2) {
                     this.Fail("TLS 加密告警长度非法");
                     return -1;
                 }
-                if ((pt[1] & 255) == TlsRecord.AlertCloseNotify) {
+                if ((dec[1] & 255) == TlsRecord.AlertCloseNotify) {
                     this.state = StateClosed;
                     return 0;
                 }
@@ -500,10 +501,12 @@ public partial class TlsEngine {
                     this.Fail("TLS 应用数据早于对端身份认证");
                     return -1;
                 }
-                this.appReadBuf.WriteBytes(pt);
+                if (plainLen > 0) {
+                    this.appReadBuf.WriteBytes(dec, 0, plainLen);
+                }
                 return 0;
             } else if (innerType == TlsRecord.ContentTypeHandshake) {
-                return this.ProcessHandshakePayload(pt);
+                return this.ProcessHandshakePayloadSlice(dec, 0, plainLen);
             }
             this.Fail("TLS 加密记录类型非法");
             return -1;
@@ -511,11 +514,7 @@ public partial class TlsEngine {
 
         // 4. 明文 Handshake 记录
         if (ctype == TlsRecord.ContentTypeHandshake) {
-            byte[] payload = new byte[pLen];
-            if (pLen > 0) {
-                NativeMemory.Copy(payload, (nint)inBuf + (nint)pOffset, pLen);
-            }
-            return this.ProcessHandshakePayload(payload);
+            return this.ProcessHandshakePayloadSlice(inBuf, pOffset, pLen);
         }
 
         return 0;
@@ -523,14 +522,19 @@ public partial class TlsEngine {
 
     public int ProcessHandshakePayload(byte[] data) {
         if (data == null || data.Length == 0) { return 0; }
+        return this.ProcessHandshakePayloadSlice(data, 0, data.Length);
+    }
+
+    public int ProcessHandshakePayloadSlice(byte[] data, int offset, int len) {
+        if (data == null || len <= 0 || offset < 0 || offset > data.Length || len > data.Length - offset) { return 0; }
         if (this.state != StateConnected) {
-            if (this.preAuthHandshakeBytes > MaxPreAuthHandshakeBytes - data.Length) {
+            if (this.preAuthHandshakeBytes > MaxPreAuthHandshakeBytes - len) {
                 this.Fail("TLS 认证前握手消息超出大小上限");
                 return -1;
             }
-            this.preAuthHandshakeBytes = this.preAuthHandshakeBytes + data.Length;
+            this.preAuthHandshakeBytes = this.preAuthHandshakeBytes + len;
         }
-        this.handshakeBuf.WriteBytes(data);
+        this.handshakeBuf.WriteBytes(data, offset, len);
         while (this.handshakeBuf.Length() >= 4) {
             int msgLen = this.handshakeBuf.PeekU8(1) * 65536
                 + this.handshakeBuf.PeekU8(2) * 256
@@ -761,6 +765,19 @@ public partial class TlsEngine {
         if (toRead > maxAllowed) { toRead = maxAllowed; }
         if (toRead > 0) {
             NativeMemory.Copy((nint)outBuf + (nint)offset, (nint)this.appReadBuf.Buffer() + (nint)this.appReadBuf.Head(), toRead);
+            this.appReadBuf.RemovePrefix(toRead);
+        }
+        return toRead;
+    }
+
+    // 从已解密的应用缓冲区直接提取明文数据到目标裸指针（零中间拷贝）。
+    public int RecvAppDataPtr(nint dstPtr, int maxLen) {
+        if (dstPtr == (nint)0 || maxLen <= 0) { return 0; }
+        int avail = this.appReadBuf.Length();
+        if (avail <= 0) { return 0; }
+        int toRead = avail > maxLen ? maxLen : avail;
+        if (toRead > 0) {
+            NativeMemory.Copy(dstPtr, (nint)this.appReadBuf.Buffer() + (nint)this.appReadBuf.Head(), toRead);
             this.appReadBuf.RemovePrefix(toRead);
         }
         return toRead;

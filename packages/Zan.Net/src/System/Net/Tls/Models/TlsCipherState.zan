@@ -61,13 +61,24 @@ public class TlsCipherState {
 
     // 解密 TLS 记录密文负载，剥离认证标签与填充，产出原始明文与真实 ContentType。
     public byte[] Decrypt(byte[] header, byte[] payload, int pOffset, int pLen, List<int> outContentType) {
+        int plainLen = this.DecryptIntoDecBuf(header, payload, pOffset, pLen, outContentType);
+        if (plainLen < 0) { return null; }
+        byte[] pt = new byte[plainLen];
+        if (plainLen > 0) {
+            NativeMemory.Copy(pt, this.decBuf, plainLen);
+        }
+        return pt;
+    }
+
+    // 零分配解密 TLS 记录密文负载至内部复用缓冲 this.decBuf[0..plainLen)，返回明文字节数，失败返回 -1。
+    public int DecryptIntoDecBuf(byte[] header, byte[] payload, int pOffset, int pLen, List<int> outContentType) {
         if (header == null || header.Length < 5 || payload == null || pOffset < 0 || pLen < 0 || pOffset + pLen > payload.Length) {
-            return null;
+            return -1;
         }
         if (this.version == TlsRecord.VersionTls13) {
-            return this.DecryptTls13(header, payload, pOffset, pLen, outContentType);
+            return this.DecryptTls13IntoDecBuf(header, payload, pOffset, pLen, outContentType);
         } else {
-            return this.DecryptTls12(header, payload, pOffset, pLen, outContentType);
+            return this.DecryptTls12IntoDecBuf(header, payload, pOffset, pLen, outContentType);
         }
     }
 
@@ -127,8 +138,16 @@ public class TlsCipherState {
     }
 
     public byte[] DecryptTls12(byte[] header, byte[] payload, int pOffset, int pLen, List<int> outContentType) {
+        int plainLen = this.DecryptTls12IntoDecBuf(header, payload, pOffset, pLen, outContentType);
+        if (plainLen < 0) { return null; }
+        byte[] pt = new byte[plainLen];
+        if (plainLen > 0) { NativeMemory.Copy(pt, this.decBuf, plainLen); }
+        return pt;
+    }
+
+    public int DecryptTls12IntoDecBuf(byte[] header, byte[] payload, int pOffset, int pLen, List<int> outContentType) {
         // 负载结构: explicitNonce(8) || ct(ctLen) || tag(16)
-        if (pLen < 24) { return null; }
+        if (pLen < 24) { return -1; }
         int ctLen = pLen - 24;
 
         // 1. 提取 8 字节 explicit_nonce 并构造 12 字节 Nonce
@@ -146,7 +165,11 @@ public class TlsCipherState {
         nint ctPtr = (nint)payload + (nint)pOffset + 8;
         nint tagPtr = ctPtr + (nint)ctLen;
 
-        byte[] pt = new byte[ctLen];
+        byte[] pt = this.decBuf;
+        if (pt == null || pt.Length < ctLen) {
+            pt = new byte[ctLen + 1024];
+            this.decBuf = pt;
+        }
         long hwRes = -1;
         if (this.hasCtx) {
             hwRes = NativeMemory.AesGcmDecryptCtx(this.gcmCtx, this.nonceBuf, this.aadBuf, 13, ctPtr, (long)ctLen, tagPtr, pt);
@@ -154,19 +177,20 @@ public class TlsCipherState {
             hwRes = NativeMemory.AesGcmDecrypt(this.key, 128, this.nonceBuf, this.aadBuf, 13, ctPtr, (long)ctLen, tagPtr, pt);
         }
         if (hwRes < 0) {
-            if (hwRes == -2) { return null; }
+            if (hwRes == -2) { return -1; }
             byte[] ct = new byte[ctLen];
             if (ctLen > 0) { NativeMemory.Copy(ct, ctPtr, ctLen); }
             byte[] tag = new byte[16];
             NativeMemory.Copy(tag, tagPtr, 16);
             List<int> ok = new List<int>(); ok.Add(0);
-            pt = AesGcm.Decrypt(this.key, 16, this.nonceBuf, this.aadBuf, 13, ct, ctLen, tag, ok);
-            if (pt == null || ok[0] != -1) { return null; }
+            byte[] decSoftware = AesGcm.Decrypt(this.key, 16, this.nonceBuf, this.aadBuf, 13, ct, ctLen, tag, ok);
+            if (decSoftware == null || ok[0] != -1) { return -1; }
+            if (ctLen > 0) { NativeMemory.Copy(pt, decSoftware, ctLen); }
         }
 
         outContentType[0] = header[0] & 255;
         this.seq = this.seq + 1;
-        return pt;
+        return ctLen;
     }
 
     /* ---- TLS 1.3 记录层加解密 (RFC 8446 §5.2 / §5.3) ---- */
@@ -224,8 +248,18 @@ public class TlsCipherState {
     }
 
     public byte[] DecryptTls13(byte[] header, byte[] payload, int pOffset, int pLen, List<int> outContentType) {
+        int plainLen = this.DecryptTls13IntoDecBuf(header, payload, pOffset, pLen, outContentType);
+        if (plainLen < 0) { return null; }
+        byte[] pt = new byte[plainLen];
+        if (plainLen > 0) {
+            NativeMemory.Copy(pt, this.decBuf, plainLen);
+        }
+        return pt;
+    }
+
+    public int DecryptTls13IntoDecBuf(byte[] header, byte[] payload, int pOffset, int pLen, List<int> outContentType) {
         // 负载结构: ct(ctLen) || tag(16)
-        if (pLen < 17) { return null; }
+        if (pLen < 17) { return -1; }
         int ctLen = pLen - 16;
 
         // 1. 构造 12 字节 Nonce
@@ -251,14 +285,14 @@ public class TlsCipherState {
             hwRes = NativeMemory.AesGcmDecrypt(this.key, 128, this.nonceBuf, header, 5, ctPtr, (long)ctLen, tagPtr, inner);
         }
         if (hwRes < 0) {
-            if (hwRes == -2) { return null; }
+            if (hwRes == -2) { return -1; }
             byte[] ct = new byte[ctLen];
             if (ctLen > 0) { NativeMemory.Copy(ct, ctPtr, ctLen); }
             byte[] tag = new byte[16];
             NativeMemory.Copy(tag, tagPtr, 16);
             List<int> ok = new List<int>(); ok.Add(0);
             byte[] decSoftware = AesGcm.Decrypt(this.key, 16, this.nonceBuf, header, 5, ct, ctLen, tag, ok);
-            if (decSoftware == null || ok[0] != -1) { return null; }
+            if (decSoftware == null || ok[0] != -1) { return -1; }
             if (ctLen > 0) { NativeMemory.Copy(inner, decSoftware, ctLen); }
         }
 
@@ -267,17 +301,12 @@ public class TlsCipherState {
         while (realTypeIdx >= 0 && (inner[realTypeIdx] & 255) == 0) {
             realTypeIdx = realTypeIdx - 1;
         }
-        if (realTypeIdx < 0) { return null; }  // 全是 0x00，无真实 ContentType
+        if (realTypeIdx < 0) { return -1; }  // 全是 0x00，无真实 ContentType
 
         int realType = inner[realTypeIdx] & 255;
         outContentType[0] = realType;
 
-        byte[] pt = new byte[realTypeIdx];
-        if (realTypeIdx > 0) {
-            NativeMemory.Copy(pt, inner, realTypeIdx);
-        }
-
         this.seq = this.seq + 1;
-        return pt;
+        return realTypeIdx;
     }
 }
