@@ -21,10 +21,62 @@ namespace Zan.Web.Admin.System;
 public class SettingsController : AdminController {
     private static bool IsTenantIdentityKey(string name) {
         if (name == null) { return false; }
-        if (name.StartsWith("site.") && name != SettingKeys.SiteTimezone && name != SettingKeys.SiteLanguage) {
+        if ((name.StartsWith("site.") && name != SettingKeys.SiteTimezone && name != SettingKeys.SiteLanguage)
+            || name.StartsWith("storage.")) {
             return true;
         }
         return Boot.IsTenantIdentitySetting(name);
+    }
+
+    private static bool IsSafeStorageLabel(string s) {
+        if (s == null || s.Length == 0 || s.Length > 128) { return false; }
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            bool ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90)
+                || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95;
+            if (!ok) { return false; }
+        }
+        return true;
+    }
+
+    private static bool IsAllowedStorageDriver(string d, bool allowLocal) {
+        if (d == "" || d == "inherit" || d == "s3" || d == "s3_compatible" || d == "minio"
+            || d == "aliyun_oss" || d == "aliyun" || d == "oss"
+            || d == "tencent_cos" || d == "cos") {
+            return true;
+        }
+        return allowLocal && d == "local";
+    }
+
+    private static void WriteStoragePreset(JsonWriter w, string label, string driver,
+                                           string endpoint, string region, bool pathStyle) {
+        w.WriteStartObject();
+        w.WriteProperty("label", label);
+        w.WritePropertyName("values");
+        w.WriteStartObject();
+        w.WriteProperty(SettingKeys.StorageDriver, driver);
+        w.WriteProperty(SettingKeys.StorageEndpoint, endpoint);
+        w.WriteProperty(SettingKeys.StorageRegion, region);
+        w.WriteProperty(SettingKeys.StoragePathStyle, pathStyle);
+        w.WriteEndObject();
+        w.WriteEndObject();
+    }
+
+    private static void WriteStorageResetPreset(JsonWriter w, string label, string driver) {
+        w.WriteStartObject();
+        w.WriteProperty("label", label);
+        w.WritePropertyName("values");
+        w.WriteStartObject();
+        w.WriteProperty(SettingKeys.StorageDriver, driver);
+        w.WriteProperty(SettingKeys.StorageEndpoint, "");
+        w.WriteProperty(SettingKeys.StorageBucket, "");
+        w.WriteProperty(SettingKeys.StorageRegion, "");
+        w.WriteProperty(SettingKeys.StorageAccessKey, "");
+        w.WriteProperty(SettingKeys.StorageSecretKey, "-");
+        w.WriteProperty(SettingKeys.StoragePrefix, "");
+        w.WriteProperty(SettingKeys.StoragePathStyle, true);
+        w.WriteEndObject();
+        w.WriteEndObject();
     }
 
     private static bool LooksLikeEmail(string raw) {
@@ -94,7 +146,21 @@ public class SettingsController : AdminController {
         bool aiReady = await Ai.ReadyFor(tenantId);
         string mailHost = await Settings.GetFor(tenantId, SettingKeys.MailHost, "");
         string storageDrv = Cfg.Storage.driver != null ? Cfg.Storage.driver.Trim().ToLower() : "local";
-        bool s3Mode = storageDrv == "s3";
+        bool s3Mode = storageDrv == "s3" || storageDrv == "minio" || storageDrv == "s3_compatible"
+            || storageDrv == "aliyun_oss" || storageDrv == "aliyun" || storageDrv == "oss"
+            || storageDrv == "tencent_cos" || storageDrv == "cos";
+        string storageLabel = "";
+        if (MvcHooks.HasStorageProbeHooks()) {
+            storageLabel = await MvcHooks.RunStorageProbeHooks(this.Held(), tenantId, false);
+        }
+        if (storageLabel.Length == 0) {
+            if (tenantId > 0) {
+                storageLabel = "继承平台默认";
+            } else {
+                storageLabel = s3Mode ? (storageDrv.ToUpper() + " (" + Cfg.Storage.bucket + ")") : "本地磁盘";
+            }
+        }
+        bool storageCloudActive = storageLabel != "本地磁盘" && storageLabel != "继承平台默认";
         List<AiVendor> vendors = Ai.Vendors();
 
         List<string> groups = new List<string>();
@@ -129,13 +195,11 @@ public class SettingsController : AdminController {
         w.WriteProperty("value", mailHost.Length > 0 ? "已配置" : "未配置");
         w.WriteProperty("tone", mailHost.Length > 0 ? "success" : "default");
         w.WriteEndObject();
-        if (tenantId <= 0) {
-            w.WriteStartObject();
-            w.WriteProperty("label", "对象存储");
-            w.WriteProperty("value", s3Mode ? ("S3 (" + Cfg.Storage.bucket + ")") : "本地磁盘");
-            w.WriteProperty("tone", s3Mode ? "success" : "default");
-            w.WriteEndObject();
-        }
+        w.WriteStartObject();
+        w.WriteProperty("label", "对象存储");
+        w.WriteProperty("value", storageLabel);
+        w.WriteProperty("tone", storageCloudActive ? "success" : "default");
+        w.WriteEndObject();
         if (MvcHooks.HasSettingsSummaryHooks()) {
             await MvcHooks.RunSettingsSummaryHooks(this.Held(), tenantId, w);
         }
@@ -147,11 +211,13 @@ public class SettingsController : AdminController {
             string g = groups[gi];
             bool hasAi = false;
             bool hasMail = false;
+            bool hasStorage = false;
             for (int i = 0; i < rows.Count; i = i + 1) {
                 string rg = rows[i].groupName != null && rows[i].groupName.Length > 0 ? rows[i].groupName : "基本设置";
                 if (rg != g) { continue; }
                 if (rows[i].name == SettingKeys.AiBaseUrl || rows[i].name.StartsWith("ai.")) { hasAi = true; }
                 if (rows[i].name == SettingKeys.MailHost || rows[i].name.StartsWith("mail.")) { hasMail = true; }
+                if (rows[i].name == SettingKeys.StorageDriver || rows[i].name.StartsWith("storage.")) { hasStorage = true; }
             }
 
             w.WriteStartObject();
@@ -175,9 +241,22 @@ public class SettingsController : AdminController {
                     w.WriteEndObject();
                 }
                 w.WriteEndArray();
+            } else if (hasStorage) {
+                w.WritePropertyName("presets");
+                w.WriteStartArray();
+                WriteStoragePreset(w, "阿里云 OSS", "aliyun_oss", "https://oss-cn-hangzhou.aliyuncs.com", "oss-cn-hangzhou", false);
+                WriteStoragePreset(w, "腾讯云 COS", "tencent_cos", "", "ap-guangzhou", false);
+                WriteStoragePreset(w, "AWS S3", "s3", "https://s3.us-east-1.amazonaws.com", "us-east-1", false);
+                WriteStoragePreset(w, "MinIO (S3 兼容)", "minio", "", "us-east-1", true);
+                if (tenantId > 0) {
+                    WriteStorageResetPreset(w, "恢复继承平台默认", "");
+                } else {
+                    WriteStorageResetPreset(w, "本地磁盘存储", "local");
+                }
+                w.WriteEndArray();
             }
 
-            if (hasMail || MvcHooks.HasSettingsTabActionHooks()) {
+            if (hasMail || hasStorage || MvcHooks.HasSettingsTabActionHooks()) {
                 w.WritePropertyName("actions");
                 w.WriteStartArray();
                 if (hasMail) {
@@ -188,6 +267,13 @@ public class SettingsController : AdminController {
                     w.WriteProperty("promptField", "to");
                     w.WriteProperty("promptLabel", "收件邮箱地址");
                     w.WriteProperty("promptPlaceholder", "name@example.com");
+                    w.WriteEndObject();
+                }
+                if (hasStorage) {
+                    w.WriteStartObject();
+                    w.WriteProperty("label", "检测存储连接");
+                    w.WriteProperty("url", "storagetest");
+                    w.WriteProperty("type", "info");
                     w.WriteEndObject();
                 }
                 if (MvcHooks.HasSettingsTabActionHooks()) {
@@ -296,6 +382,36 @@ public class SettingsController : AdminController {
                         this.Fail(400, "0004", "SMTP 端口仅支持 25 / 465 / 587 / 2525");
                         return;
                     }
+                }
+            } else if (s.name == SettingKeys.StorageDriver) {
+                string drv = rawVal.ToLower();
+                if (!IsAllowedStorageDriver(drv, tenantId <= 0)) {
+                    this.Fail(400, "0004", tenantId > 0
+                        ? "存储驱动不支持该值（企业租户可留空继承平台或选 aliyun_oss / tencent_cos / s3 / minio）"
+                        : "存储驱动不支持该值（可选 local / aliyun_oss / tencent_cos / s3 / minio）");
+                    return;
+                }
+            } else if (s.name == SettingKeys.StorageEndpoint) {
+                if (rawVal.Length > 0) {
+                    ExternalTarget et = ExternalTarget.Parse(rawVal);
+                    bool allowLocalEp = Environment.GetEnvironmentVariable("ZAN_STORAGE_ALLOW_LOCAL") == "1"
+                        && et != null && ExternalTargetPolicy.IsLocalTarget(et, true);
+                    bool allowPrivEp = tenantId <= 0 && Cfg.Storage.allowPrivateEndpoint;
+                    if (et == null || (!allowPrivEp && !allowLocalEp && !ExternalTargetPolicy.IsAllowedTarget(et, false, false))) {
+                        this.Fail(400, "0004", "对象存储 Endpoint 仅支持公网 https:// 地址（禁止内网、元数据与回环地址）");
+                        return;
+                    }
+                }
+            } else if (s.name == SettingKeys.StorageBucket || s.name == SettingKeys.StorageRegion) {
+                if (rawVal.Length > 0 && !IsSafeStorageLabel(rawVal)) {
+                    this.Fail(400, "0004", s.label + "仅支持字母、数字、点、短横线与下划线");
+                    return;
+                }
+            } else if (s.name == SettingKeys.StoragePrefix) {
+                if (rawVal.Length > 0 && (rawVal.Contains("..") || rawVal.Contains("\\")
+                    || rawVal.Contains("?") || rawVal.Contains("#") || rawVal.Contains("\r") || rawVal.Contains("\n"))) {
+                    this.Fail(400, "0004", "对象键前缀格式非法");
+                    return;
                 }
             }
             if (MvcHooks.HasSettingsValidateHooks()) {
@@ -421,36 +537,60 @@ public class SettingsController : AdminController {
         this.Ok("测试邮件已发送");
     }
 
-    /* 检测当前对象存储驱动（本地磁盘 / S3 兼容存储）与扩展模块配置就绪情况。 */
+    /* 检测当前对象存储驱动（本地磁盘 / 阿里云 OSS / 腾讯云 COS / S3 兼容存储）与扩展模块配置就绪情况。 */
     [HttpPost]
     [Custom(Perm = PermBit.Update)]
     [Description("检测对象存储与系统配置状态")]
     public async void StorageTest() {
         int tenantId = this.TenantId();
-        if (tenantId > 0) {
-            this.Fail(403, "0403", "仅平台全域管理员可执行底层基础设施自检");
-            return;
-        }
-        string drv = Cfg.Storage.driver != null ? Cfg.Storage.driver.Trim().ToLower() : "local";
+        string drv = "local";
         string storageSummary = "本地磁盘 (wwwroot/uploads)";
-        if (drv == "s3") {
-            string ep = Cfg.Storage.endpoint != null ? Cfg.Storage.endpoint.Trim() : "";
-            string bucket = Cfg.Storage.bucket != null ? Cfg.Storage.bucket.Trim() : "";
-            string ak = Cfg.Storage.accessKey != null ? Cfg.Storage.accessKey.Trim() : "";
-            string sk = Cfg.Storage.secretKey != null ? Cfg.Storage.secretKey.Trim() : "";
-            if (ep.Length == 0 || bucket.Length == 0 || ak.Length == 0 || sk.Length == 0) {
-                this.Fail(400, "0004", "S3 存储驱动已启用但缺少 endpoint / bucket / accessKey / secretKey");
+        if (MvcHooks.HasStorageProbeHooks()) {
+            string probe = await MvcHooks.RunStorageProbeHooks(this.Held(), tenantId, true);
+            if (probe.StartsWith("ERR:")) {
+                string errMsg = probe.Substring(4);
+                await this.Note("存储与系统配置自检", "storage", false, errMsg);
+                this.Fail(502, "0502", errMsg);
                 return;
             }
-            ExternalTarget et = ExternalTarget.Parse(ep);
-            if (et == null || (!Cfg.Storage.allowPrivateEndpoint && !ExternalTargetPolicy.IsAllowedTarget(et, false, false))) {
-                this.Fail(400, "0004", "S3 存储 endpoint 格式非法或违反内网安全策略");
-                return;
+            if (probe.StartsWith("OK:")) {
+                string rest = probe.Substring(3);
+                int bar = rest.IndexOf("|");
+                if (bar >= 0) {
+                    drv = rest.Substring(0, bar);
+                    storageSummary = rest.Substring(bar + 1);
+                } else {
+                    storageSummary = rest;
+                }
             }
-            storageSummary = "S3 兼容存储 (" + bucket + " @ " + ep + ")";
+        } else if (tenantId > 0) {
+            drv = "inherit";
+            storageSummary = "继承平台默认存储";
+        } else {
+            drv = Cfg.Storage.driver != null ? Cfg.Storage.driver.Trim().ToLower() : "local";
+            if (drv == "s3" || drv == "minio" || drv == "s3_compatible"
+                || drv == "aliyun_oss" || drv == "aliyun" || drv == "oss"
+                || drv == "tencent_cos" || drv == "cos") {
+                string ep = Cfg.Storage.endpoint != null ? Cfg.Storage.endpoint.Trim() : "";
+                string bucket = Cfg.Storage.bucket != null ? Cfg.Storage.bucket.Trim() : "";
+                string ak = Cfg.Storage.accessKey != null ? Cfg.Storage.accessKey.Trim() : "";
+                string sk = Cfg.Storage.secretKey != null ? Cfg.Storage.secretKey.Trim() : "";
+                if ((ep.Length == 0 && drv != "tencent_cos" && drv != "cos") || bucket.Length == 0 || ak.Length == 0 || sk.Length == 0) {
+                    this.Fail(400, "0004", "对象存储驱动已启用但缺少 endpoint / bucket / accessKey / secretKey");
+                    return;
+                }
+                if (ep.Length > 0) {
+                    ExternalTarget et = ExternalTarget.Parse(ep);
+                    if (et == null || (!Cfg.Storage.allowPrivateEndpoint && !ExternalTargetPolicy.IsAllowedTarget(et, false, false))) {
+                        this.Fail(400, "0004", "对象存储 endpoint 格式非法或违反内网安全策略");
+                        return;
+                    }
+                }
+                storageSummary = drv.ToUpper() + " (" + bucket + (ep.Length > 0 ? (" @ " + ep) : "") + ")";
+            }
         }
 
-        string extraSummary = MvcHooks.HasStorageTestHooks()
+        string extraSummary = (tenantId <= 0 && MvcHooks.HasStorageTestHooks())
             ? await MvcHooks.RunStorageTestHooks(this.Held())
             : "";
         string msg = extraSummary.Length > 0
