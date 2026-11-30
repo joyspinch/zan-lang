@@ -100,6 +100,7 @@ int zan_gl_api_load(zan_gl_api *api, void *(*getproc)(const char *name)) {
         E(GetIntegerv, "glGetIntegerv"),
         E(Uniform1f, "glUniform1f"),
         E(Uniform4fv, "glUniform4fv"),
+        E(InvalidateFramebuffer, "glInvalidateFramebuffer"),
 #undef E
     };
     for (size_t i = 0; i < sizeof(opt_table) / sizeof(opt_table[0]); i++) {
@@ -994,6 +995,11 @@ static int zan_gl_ctx_present_begin(void *host, int w, int h) {
             return 0;
         }
         g_eglctx.cur_surf = p->surf;
+#ifdef __ANDROID__
+        /* Android uses AChoreographer for display pacing; disable blocking EGL VSync
+         * so a slightly late swap does not drop straight to half/quarter refresh rate. */
+        eglSwapInterval(g_eglctx.dpy, 0);
+#endif
     }
     return 1;
 }

@@ -205,6 +205,7 @@ typedef struct zan_gl_api_s {
     void      (*GetIntegerv)(zgl_enum, zgl_int *);
     void      (*Uniform1f)(zgl_int, zgl_float);
     void      (*Uniform4fv)(zgl_int, zgl_sizei, const zgl_float *);
+    void      (*InvalidateFramebuffer)(zgl_enum, zgl_sizei, const zgl_enum *);
 } zan_gl_api;
 
 int zan_gl_api_load(zan_gl_api *api, void *(*getproc)(const char *name));
