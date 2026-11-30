@@ -550,6 +550,7 @@ partial class Irgen {
 
     ExprVal GenPostfix(Node e) {
         if (e.op == TK.Bang()) { return GenPostfixCore(e); }
+        if (e.op == TK.Question()) { return GenPostfixTry(e); }
         bool arm = eaActive;
         if (arm) { EnterCallArm(); }
         int hoistBase = locName.Count;
@@ -557,6 +558,91 @@ partial class Irgen {
         DropHoistedLocals(hoistBase);
         if (arm) { LeaveCallArm(); }
         return res;
+    }
+
+    ExprVal GenPostfixTry(Node e) {
+        ExprVal rv = GenExpr(e.a);
+        if (rv == null || rv.ty == null || rv.ty.sval != "Result" || rv.ty.kids.Count < 2) {
+            return rv;
+        }
+        Node adtDecl = AdtDeclOfTy(rv.ty);
+        if (adtDecl == null) { return rv; }
+        string tag32 = LoadAdtTag32(rv, adtDecl);
+        string isOk = NT();
+        L("  " + isOk + " = icmp eq i32 " + tag32 + ", 0");
+        int okBb = NL();
+        int errBb = NL();
+        L("  br i1 " + isOk + ", label %L" + okBb + ", label %L" + errBb);
+        Label(errBb);
+        List<string> svTemps = new List<string>();
+        List<string> svVals = new List<string>();
+        List<string> svOwn = new List<string>();
+        List<Node> svTys = new List<Node>();
+        int ti = 0;
+        while (ti < stmtTemps.Count) {
+            svTemps.Add(stmtTemps[ti]);
+            svVals.Add(stmtTempValues[ti]);
+            svOwn.Add(stmtTempOwners[ti]);
+            svTys.Add(stmtTempTypes[ti]);
+            ti = ti + 1;
+        }
+        bool svTerm = term;
+        ExprVal errVal = LoadField(rv.op, rv.ty, "__adt_v1_0");
+        Node retResTy = curAsync ? curAsyncRetElem : curRetTy;
+        if (retResTy == null || retResTy.sval != "Result" || retResTy.kids.Count < 2) { retResTy = rv.ty; }
+        string errPtr = AllocStructObj("Result", retResTy);
+        StoreField(errPtr, "Result", "__adt_tag", new ExprVal("1", MkType("int")), retResTy);
+        StoreField(errPtr, "Result", "__adt_v1_0", errVal, retResTy);
+        ExprVal errRes = new ExprVal(errPtr, retResTy);
+        if (curAsync) {
+            bool pending = finBodies.Count > 0 && asyncPendingBase != 0;
+            string bits = "0";
+            if (pending) {
+                List<Node> types = new List<Node>(); types.Add(retResTy);
+                List<bool> cells = new List<bool>(); cells.Add(false);
+                string dtor = OwnedPayloadDtor(types, cells, false);
+                string slot = AsyncPendingPayload(true, dtor);
+                L("  store i64 " + ToI64(errRes.op, MapType(retResTy)) + ", i64* " + slot);
+            } else {
+                bits = ToI64(errRes.op, MapType(retResTy));
+            }
+            EmitTempReleases();
+            EmitExitFins(0, pending);
+            if (!term) {
+                if (pending) {
+                    string slot = AsyncPendingPayload(false);
+                    bits = NT();
+                    L("  " + bits + " = load i64, i64* " + slot);
+                }
+                EmitAsyncEpilogue();
+                EmitAsyncComplete(bits);
+            }
+        } else {
+            string pending = ArmSyncPendingReturn(errRes);
+            EmitTempReleases();
+            EmitSyncReturnFins(pending);
+            if (!term) {
+                ReleaseLocalsFrom(0);
+                CommitSyncPendingReturn(pending);
+                L("  ret " + curRet + " " + Coerce(errRes, curRet));
+            }
+        }
+        stmtTemps = svTemps;
+        stmtTempValues = svVals;
+        stmtTempOwners = svOwn;
+        stmtTempTypes = svTys;
+        term = svTerm;
+        Label(okBb);
+        ExprVal okVal = LoadField(rv.op, rv.ty, "__adt_v0_0");
+        if (okVal != null && okVal.ty != null) {
+            if (IsStructTy(okVal.ty)) {
+                okVal = StructCopyTemp(okVal, okVal.ty);
+            } else if ((ArcManaged(okVal.ty) || okVal.ty.ival >= 1) && !IsConstOperand(okVal.op)) {
+                EmitArcRetain(okVal.op, okVal.ty);
+                AddTemp(okVal.op, okVal.ty);
+            }
+        }
+        return okVal;
     }
 
     ExprVal GenPostfixCore(Node e) {
@@ -913,6 +999,11 @@ partial class Irgen {
         }
         if (IsDbl(a.ty)) { return a.op; }
         if (ConvertIsIntegral(a)) {
+            string r = NT();
+            L("  " + r + " = sitofp i64 " + a.op + " to double");
+            return r;
+        }
+        if (IsErasedType(a.ty) && MapType(a.ty) == "i64") {
             string r = NT();
             L("  " + r + " = sitofp i64 " + a.op + " to double");
             return r;

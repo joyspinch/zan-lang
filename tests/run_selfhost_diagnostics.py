@@ -107,13 +107,22 @@ def check(gen1, work):
     assert records(result) == [diagnostic("error", metadata_source, 1, 51, "E0017",
                                          "invalid escape sequence '\\q'")], result
 
-    # Selfhost has diagnostics that carry no numeric code.
-    uncoded_source = Path(__file__).resolve().parent / "selfhost" / "driver_warning.zan"
-    result = run(gen1, str(uncoded_source), "--stdlib-path", str(stdlib), "-o", str(output), JSONL)
+    # driver_warning.zan matches the C host's coded W2009 ARC cycle warning.
+    warning_driver = Path(__file__).resolve().parent / "selfhost" / "driver_warning.zan"
+    result = run(gen1, str(warning_driver), "--stdlib-path", str(stdlib), "-o", str(output), JSONL)
     assert result.returncode == 0 and output.is_file(), result
+    w2009, = records(result)
+    assert w2009["severity"] == "warning" and w2009["code"] == "W2009", w2009
+    assert "potential strong reference cycle" in w2009["message"], w2009
+
+    # Selfhost still has uncoded diagnostics; verify JSONL serializes code as null.
+    uncoded_source = work / "Uncoded.zan"
+    uncoded_source.write_bytes(b"class Bad : MissingBase {}\nclass Program { static void Main() {} }\n")
+    result = run(gen1, str(uncoded_source), "--stdlib-path", str(stdlib), "-o", str(output), JSONL)
+    assert result.returncode == 1, result
     uncoded, = records(result)
-    assert uncoded["severity"] == "warning" and uncoded["code"] is None, uncoded
-    assert "potential strong reference cycle" in uncoded["message"], uncoded
+    assert uncoded["severity"] == "error" and uncoded["code"] is None, uncoded
+    assert "undefined base type 'MissingBase'" in uncoded["message"], uncoded
 
 
 if __name__ == "__main__":

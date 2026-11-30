@@ -46,7 +46,7 @@ public partial class Checker {
             diags.Error("[E2098] method '" + e.sval + "' cannot be converted to delegate type '"
                 + TyDisplay(curTargetType) + "': signature is not compatible", e.line, e.col);
         } else {
-            CheckSelectedInternalAccess(binder.FindType(selected.ownerType.sval), selected.method, e);
+            CheckModuleInternalOnly(binder.FindType(selected.ownerType.sval), selected.method, e);
         }
         return true;
     }
@@ -72,9 +72,9 @@ public partial class Checker {
         if (k == AK.Ident()) {
             CheckByRefCapture(n.sval);
             if (!KnownValue(n.sval)) {
-                diags.Error("undefined identifier '" + n.sval + "'", n.line, n.col);
+                diags.Error("[E2082] undefined identifier '" + n.sval + "'", n.line, n.col);
             } else if (!ScopeHas(n.sval)) {
-                if (lspMode && curClass != null) {
+                if (curClass != null) {
                     CheckInternalAccess(curClass, n.sval, n);
                 }
                 if (curStatic) {
@@ -94,36 +94,37 @@ public partial class Checker {
         if (k == AK.Call()) { CheckCall(n); return; }
         if (k == AK.OutArg()) {
             // `ref x` place form: check the referenced expression
-            if (n.a != null) { CheckExpr(n.a); return; }
+            if (n.a != null) {
+                CheckExpr(n.a);
+                CheckImmutableWriteTarget(n.a, n.line, n.col, false);
+                return;
+            }
             // `out T name` declares a new local visible after the call
             if (n.type == null) { CheckByRefCapture(n.sval); }
             if (n.type != null) { ScopeAdd(n.sval, n.type); }
             else if (!KnownValue(n.sval)) {
-                diags.Error("undefined identifier '" + n.sval + "'", n.line, n.col);
+                diags.Error("[E2082] undefined identifier '" + n.sval + "'", n.line, n.col);
+            } else {
+                Node tmpId = new Node(AK.Ident());
+                tmpId.sval = n.sval; tmpId.line = n.line; tmpId.col = n.col;
+                CheckImmutableWriteTarget(tmpId, n.line, n.col, false);
             }
             return;
         }
         if (k == AK.Binary() || k == AK.Assignment()) {
-            if (k == AK.Assignment() && n.op == TK.Eq()
-                && n.a != null && n.a.kind == AK.Ident() && !KnownValue(n.a.sval)) {
-                // `x = v` where x names nothing: the C host resolves the
-                // target against locals / instance fields / static fields,
-                // finds none, and drops the store silently (no diagnostic).
-                // Only a *read* of an undeclared identifier is an error
-                // there, so a plain `=` must not be flagged here.
-                // (Zan.Gui's Control.zan relies on it: `paneMin = 0;`
-                // assigns a field it never declares.)
+            if (k == AK.Assignment() && n.a != null && n.a.kind == AK.TupleExpr()) {
+                CheckTupleAssignTarget(n.a);
                 CheckExpr(n.b);
                 return;
             }
             if (k == AK.Assignment() && n.op == TK.Eq()
-                && n.a != null && n.a.kind == AK.TupleExpr()) {
-                CheckTupleAssignTarget(n.a);
+                && n.a != null && n.a.kind == AK.Ident() && !KnownValue(n.a.sval)) {
                 CheckExpr(n.b);
                 return;
             }
             if (k == AK.Assignment()) {
                 CheckExpr(n.a);
+                CheckImmutableWriteTarget(n.a, n.line, n.col, false);
                 Node prevAsgTarget = curTargetType;
                 curTargetType = InferType(n.a);
                 if (curTargetType != null && binder.DelegateIsAsync(curTargetType.sval) && n.b != null && n.b.kind == AK.Lambda()) {
@@ -181,6 +182,7 @@ public partial class Checker {
                     }
                 }
             }
+            if (k == AK.Binary()) { CheckBinaryOperators(n); }
             if (k == AK.Binary() && n.op == TK.QQ()) { InferType(n); }
             if (k == AK.Assignment()) {
                 CheckClosureCycleWarning(n.a, n.b, n.line, n.col);
@@ -223,13 +225,43 @@ public partial class Checker {
             }
             return;
         }
-        if (k == AK.Unary()) { CheckExpr(n.a); CheckUnaryOperand(n); return; }
-        if (k == AK.PostfixUnary()) { CheckExpr(n.a); return; }
+        if (k == AK.Unary()) {
+            CheckExpr(n.a);
+            if (n.op == TK.PlusPlus() || n.op == TK.MinusMinus()) {
+                CheckImmutableWriteTarget(n.a, n.line, n.col, false);
+            } else {
+                CheckUnaryOperand(n);
+            }
+            return;
+        }
+        if (k == AK.PostfixUnary()) {
+            CheckExpr(n.a);
+            if (n.op == TK.Question()) {
+                Node ot = InferType(n.a);
+                if (ot != null) {
+                    bool isRes = ot.sval == "Result" && ot.kids.Count == 2;
+                    if (!isRes) {
+                        diags.Error("[E2166] operator '?' requires a 'Result<T, E>' operand, got '" + TyDisplay(ot) + "'", n.line, n.col);
+                    } else {
+                        Node retT = curRet;
+                        bool retIsRes = retT != null && retT.sval == "Result" && retT.kids.Count == 2;
+                        if (!retIsRes || !SameTypeShape(retT.kids[1], ot.kids[1])) {
+                            diags.Error("[E2167] operator '?' can only be used in a method returning 'Result<_, "
+                                + TyDisplay(ot.kids[1]) + ">' (current return type is '" + (retT != null ? TyDisplay(retT) : "void") + "')",
+                                n.line, n.col);
+                        }
+                    }
+                }
+            } else if (n.op == TK.PlusPlus() || n.op == TK.MinusMinus()) {
+                CheckImmutableWriteTarget(n.a, n.line, n.col, false);
+            }
+            return;
+        }
         if (k == AK.Index()) {
             CheckExpr(n.a); CheckExpr(n.b);
-            // the extra subscripts of a rectangular access (`a[i, j]`)
             int ki = 0;
             while (ki < n.kids.Count) { CheckExpr(n.kids[ki]); ki = ki + 1; }
+            CheckIndexKeyType(n);
             return;
         }
         if (k == AK.CallInit()) { CheckCallInitItems(n); return; }
@@ -239,8 +271,10 @@ public partial class Checker {
             Node prevCastTarget = curTargetType;
             curTargetType = n.type;
             CheckExpr(n.b);
-            CheckErasedArrayConversion(n.type, InferType(n.b),
+            Node srcCastTy = InferType(n.b);
+            CheckErasedArrayConversion(n.type, srcCastTy,
                 n.b != null && n.b.kind == AK.NullLit(), n.line, n.col);
+            CheckCastValid(n.type, n.b, srcCastTy, n.line, n.col);
             curTargetType = prevCastTarget;
             return;
         }
@@ -260,7 +294,9 @@ public partial class Checker {
         if (k == AK.Conditional()) {
             Node target = curTargetType; curTargetType = null;
             CheckExpr(n.a); curTargetType = target;
-            CheckExpr(n.b); CheckExpr(n.c); return;
+            CheckExpr(n.b); CheckExpr(n.c);
+            CheckConditionalArms(n);
+            return;
         }
         if (k == AK.WithExpr()) {
             CheckExpr(n.a);
@@ -286,23 +322,31 @@ public partial class Checker {
             return;
         }
         if (k == AK.Lambda()) {
+            NoRuntimeReject("a lambda", n.line, n.col);
             if (inCallArgs > 0 && IsTreeLambda(n)) {
                 n.type = n.kids[0].type;
                 return;
+            }
+            if (curTargetType != null && (binder.IsDelegateName(curTargetType.sval)
+                || curTargetType.sval == "Func" || curTargetType.sval == "Action"
+                || curTargetType.sval == "Predicate" || curTargetType.sval == "ExprNode"
+                || curTargetType.sval == "Expr")) {
+                n.methodGroupTarget = binder.CopyType(curTargetType);
             }
             int mark = ScopeMark();
             lambdaDepth = lambdaDepth + 1;
             Node retTy = null;
             List<Node> expectedParamTypes = new List<Node>();
             if (curTargetType != null) {
-                if (binder.IsDelegateName(curTargetType.sval)) {
+                if (binder.IsDelegateName(curTargetType.sval)
+                    && curTargetType.sval != "Func" && curTargetType.sval != "Action") {
                     Node d = binder.FindDelegate(curTargetType.sval);
                     if (d != null) {
-                        retTy = d.type;
+                        retTy = SubstTypeParams(d.type, d, curTargetType);
                         int pi = 0;
                         while (pi < d.kids.Count) {
                             if (d.kids[pi].kind == AK.Param()) {
-                                expectedParamTypes.Add(d.kids[pi].type);
+                                expectedParamTypes.Add(SubstTypeParams(d.kids[pi].type, d, curTargetType));
                             }
                             pi = pi + 1;
                         }
@@ -321,6 +365,9 @@ public partial class Checker {
                         expectedParamTypes.Add(curTargetType.kids[pi]);
                         pi = pi + 1;
                     }
+                } else if (curTargetType.sval == "Predicate" && curTargetType.kids.Count == 1) {
+                    retTy = MkType("bool");
+                    expectedParamTypes.Add(curTargetType.kids[0]);
                 }
             }
             int i = 0;
@@ -339,9 +386,16 @@ public partial class Checker {
             Node saveRet = curRet;
             curRet = retTy;
             if (n.a != null) {
+                Node saveTgt = curTargetType;
+                curTargetType = (retTy != null && retTy.sval != "void") ? retTy : null;
                 CheckExpr(n.a);
+                curTargetType = saveTgt;
+                Node bodyTy = InferType(n.a);
                 if (retTy == null) {
-                    retTy = InferType(n.a);
+                    retTy = bodyTy;
+                } else if (retTy.sval != "void") {
+                    CheckNarrowing(retTy, n.a, bodyTy, "lambda return", n.a.line, n.a.col);
+                    CheckAssignable(retTy, bodyTy, n.a.kind == AK.NullLit(), "lambda return", n.a.line, n.a.col);
                 }
             }
             CheckStmt(n.d);
@@ -516,7 +570,15 @@ public partial class Checker {
             }
         }
         CheckType(n.type);
+        if (n.ival == 0 && n.type.ival == 0 && n.type.op == 0 && IsScalarNoCtorType(n.type.sval)) {
+            CheckExpr(n.b);
+            for (int si = 0; si < n.kids.Count; si = si + 1) { CheckExpr(n.kids[si]); }
+            diags.Error("[E2016] the builtin type '" + n.type.sval
+                + "' has no constructor -- use literals, casts or the conversion functions", n.line, n.col);
+            return;
+        }
         if (n.ival == 1) {
+            NoRuntimeReject("'new[]'", n.line, n.col);
             CheckErasedArrayOperation(n.type, n.line, n.col);
             CheckArrayDimExpr(n.b);
             string rkl = n.arrRanks != null ? n.arrRanks : "";
@@ -537,28 +599,60 @@ public partial class Checker {
                 else { CheckInitElem(arrElemTy, n.kids[ai], "array initializer"); }
                 ai = ai + 1;
             }
+            if (n.b != null && n.kids.Count > ndimkids) {
+                int ninit = n.kids.Count - ndimkids;
+                bool constDims = IsConstIntExpr(n.b);
+                long prod = constDims ? ConstIntExpr(n.b) : 1;
+                int di = 0;
+                while (di < ndimkids && constDims) {
+                    if (!IsConstIntExpr(n.kids[di])) { constDims = false; }
+                    else { prod = prod * ConstIntExpr(n.kids[di]); }
+                    di = di + 1;
+                }
+                if (!constDims) {
+                    diags.Error("[E2059] an array creation with an initializer requires constant dimensions",
+                        n.line, n.col);
+                } else if (prod != ninit) {
+                    diags.Error("[E2060] array initializer has " + ninit + " element"
+                        + (ninit == 1 ? "" : "s") + " but the dimensions describe " + prod,
+                        n.line, n.col);
+                }
+            }
             return;
         }
         CheckExpr(n.b);
         if (n.type.ival == 0 && (n.type.sval == "List" || n.type.sval == "System.Collections.Generic.List")
             && n.type.kids.Count == 1) {
+            NoRuntimeReject("'new'", n.line, n.col);
             CheckBuiltinListNew(n);
             return;
         }
         if (n.type.ival == 0 && (n.type.sval == "Dictionary" || n.type.sval == "System.Collections.Generic.Dictionary")
             && n.type.kids.Count == 2) {
+            NoRuntimeReject("'new'", n.line, n.col);
             CheckBuiltinDictNew(n);
             return;
         }
         Node ctor = null;
+        Node cls = null;
         bool isDel = false;
         if (binder.IsDelegateName(n.type.sval)) {
+            NoRuntimeReject("'new'", n.line, n.col);
             isDel = true;
         } else {
-            Node cls = ClassOf(n.type);
+            cls = ClassOf(n.type);
+            if (cls != null && cls.kind == AK.ClassDecl()) {
+                NoRuntimeReject("'new'", n.line, n.col);
+                if ((cls.mods & MOD.Iface()) == 0 && HasMod(cls, MOD.Abstract())) {
+                    diags.Error("[E2058] cannot instantiate abstract class '" + TyDisplay(n.type) + "'",
+                        n.line, n.col);
+                }
+            } else if (n.type.sval == "StringBuilder" || n.type.sval == "System.Text.StringBuilder") {
+                NoRuntimeReject("'new'", n.line, n.col);
+            }
             if (cls != null) {
                 Node ctorNode = n;
-                if (n.ival == 2 && n.op > 0) {
+                if (n.ival == 2) {
                     ctorNode = new Node(AK.NewExpr());
                     ctorNode.type = n.type; ctorNode.line = n.line; ctorNode.col = n.col;
                     int ci = 0;
@@ -566,6 +660,9 @@ public partial class Checker {
                 }
                 ctor = MethodGroupCtor(cls, ctorNode);
                 if (ctor == null) { ctor = binder.FindCtor(cls); }
+                CheckCtorAvailability(cls, n);
+                if (ctor != null) { CheckSelectedInternalAccess(cls, ctor, n); }
+                CheckGenericFieldInitializers(cls, n.type);
             }
         }
         int prevInCall = inCallArgs;
@@ -576,6 +673,11 @@ public partial class Checker {
             if (n.ival == 2 && i >= n.op && it.kind == AK.Assignment()) {
                 Node saved = curTargetType;
                 Node memTy = it.a != null ? binder.MemberType(n.type, it.a.sval) : null;
+                if (cls != null && it.a != null) {
+                    bool isCollInit = it.b != null && it.b.kind == AK.NewExpr()
+                        && it.b.type == null && it.b.ival == 2;
+                    CheckObjInitMember(cls, n.type, it.a.sval, isCollInit, it.line, it.col);
+                }
                 curTargetType = memTy;
                 CheckExpr(it.b);
                 if (memTy != null && it.b != null) {
@@ -594,8 +696,9 @@ public partial class Checker {
                         + "': a lambda is not a coroutine; assign an async method group instead", it.line, it.col);
                 }
                 CheckExpr(it);
-                if (!isDel && ctor != null && n.ival == 0) {
+                if (!isDel && ctor != null && (n.ival == 0 || (n.ival == 2 && i < n.op))) {
                     CheckNullValueTypeArg(curTargetType, it, n.type, n.type.sval, i, true);
+                    CheckCtorArgConversion(ctor, curTargetType, it, n.type, i);
                 }
                 curTargetType = prevArgTarget;
             }
@@ -604,30 +707,126 @@ public partial class Checker {
         inCallArgs = prevInCall;
     }
 
+    Node AdtDeclOf(Node ty) {
+        if (ty == null || ty.sval == null || ty.sval == "") { return null; }
+        Node cls = binder.FindType(ty.sval);
+        if (cls != null && cls.kind == AK.StructDecl() && cls.adtVariants != null) { return cls; }
+        return null;
+    }
+
+    Node FindAdtVariant(Node adtDecl, string vname) {
+        if (adtDecl == null || adtDecl.adtVariants == null || vname == null || vname == "") { return null; }
+        int i = 0;
+        while (i < adtDecl.adtVariants.Count) {
+            if (adtDecl.adtVariants[i].sval == vname) { return adtDecl.adtVariants[i]; }
+            i = i + 1;
+        }
+        return null;
+    }
+
+    int CheckAdtPatternCase(Node discTy, Node adtDecl, Node cse) {
+        string vname = "";
+        List<Node> binds = null;
+        if (cse.ival == 2) {
+            vname = cse.sval;
+            binds = cse.kids;
+        } else if (cse.a != null) {
+            if (cse.a.kind == AK.Call()) {
+                if (cse.a.a != null && (cse.a.a.kind == AK.MemberAccess() || cse.a.a.kind == AK.Ident())) {
+                    vname = cse.a.a.sval;
+                }
+                binds = cse.a.kids;
+            } else if (cse.a.kind == AK.MemberAccess() || cse.a.kind == AK.Ident()) {
+                vname = cse.a.sval;
+            }
+        }
+        if (vname == null || vname == "") { return -1; }
+        Node av = FindAdtVariant(adtDecl, vname);
+        if (av == null) {
+            diags.Error("[E2148] ADT '" + adtDecl.sval + "' has no variant named '" + vname + "'",
+                cse.line, cse.col);
+            return -1;
+        }
+        int bc = binds != null ? binds.Count : 0;
+        int expected = av.kids.Count;
+        if (bc != expected) {
+            diags.Error("[E2147] ADT variant '" + adtDecl.sval + "." + vname + "' expects "
+                + expected + " payload binding(s), got " + bc, cse.line, cse.col);
+            return (int)av.ival;
+        }
+        int bi = 0;
+        while (bi < bc) {
+            Node bn = binds[bi];
+            if (bn != null && bn.kind == AK.Ident() && bn.sval != "_" && bn.sval != "") {
+                Node ft = binder.SubstOwner(av.kids[bi].type, discTy);
+                ScopeAdd(bn.sval, ft);
+            }
+            bi = bi + 1;
+        }
+        return (int)av.ival;
+    }
+
     void CheckSwitchExpr(Node n) {
         Node target = curTargetType;
         curTargetType = null;
         CheckExpr(n.a);
+        Node discTy = InferType(n.a);
+        Node adtDecl = AdtDeclOf(discTy);
+        bool[] adtCovered = null;
+        if (adtDecl != null && adtDecl.adtVariants != null && adtDecl.adtVariants.Count > 0) {
+            adtCovered = new bool[adtDecl.adtVariants.Count];
+        }
+        bool seenWildcard = false;
+        Node merged = null;
         int i = 0;
         while (i < n.kids.Count) {
             Node arm = n.kids[i];
             int m = ScopeMark();
             curTargetType = null;
-            if (arm.ival == 1) {
+            bool isDefault = (arm.ival == 0 && arm.a == null);
+            if (adtDecl != null && (arm.ival == 2 || (arm.ival == 0 && arm.a != null))) {
+                int tag = CheckAdtPatternCase(discTy, adtDecl, arm);
+                if (adtCovered != null && tag >= 0 && tag < adtCovered.Length && arm.c == null) {
+                    if (adtCovered[tag]) {
+                        diags.Error("[E2065] duplicate pattern in switch expression", arm.line, arm.col);
+                    }
+                    adtCovered[tag] = true;
+                }
+                CheckExpr(arm.c);
+            } else if (arm.ival == 1) {
                 if (arm.type != null) { CheckType(arm.type); }
                 if (arm.sval != null && arm.sval != "") { ScopeAdd(arm.sval, arm.type); }
                 CheckExpr(arm.c);
             } else {
+                if (isDefault) { seenWildcard = true; }
                 CheckExpr(arm.a);
+                CheckExpr(arm.c);
             }
             curTargetType = target;
             CheckExpr(arm.b);
+            Node rt = InferType(arm.b);
+            if (rt != null) {
+                merged = merged == null ? rt : MergeConditionalTypes(merged, rt);
+            }
             ScopeTrim(m);
             i = i + 1;
         }
+        if (adtDecl != null && adtCovered != null && !seenWildcard) {
+            int vi = 0;
+            while (vi < adtDecl.adtVariants.Count) {
+                if (!adtCovered[vi]) {
+                    diags.Error("[E2146] non-exhaustive switch expression on ADT '"
+                        + adtDecl.sval + "': missing variant '"
+                        + adtDecl.adtVariants[vi].sval
+                        + "'; handle all variants or add '_' discard arm",
+                        n.line, n.col);
+                }
+                vi = vi + 1;
+            }
+        }
         curTargetType = target;
         if (n.type == null) {
-            n.type = target != null ? target : InferType(n);
+            n.type = target != null ? target : (merged != null ? merged : InferType(n));
         }
     }
 
@@ -661,8 +860,8 @@ public partial class Checker {
             if (ot != null && ot.op == 1 && (n.sval == "HasValue" || n.sval == "Value")) {
                 return;
             }
-            if (!IsReflInstName(n.sval)) {
-                diags.Error("type '" + cls.sval + "' has no member '" + n.sval + "'", n.line, n.col);
+            if (!IsReflInstName(n.sval) && !IsBuiltinClassName(cls.sval)) {
+                EmitNoMemberError(cls, n.sval, false, n.line, n.col);
             }
         } else if (cls != null && FieldUp(cls, n.sval) == null && MethodUp(cls, "get_" + n.sval) == null && MethodUp(cls, n.sval) != null) {
             // 方法组当值拦截（B-ID151）：非属性方法未调用且未作为委托使用时报错
@@ -693,12 +892,25 @@ public partial class Checker {
         }
     }
 
+    bool IsBuiltinClassNode(Node cls) {
+        if (cls == null) { return false; }
+        if ((cls.mods & MOD.Intrinsic()) != 0) { return true; }
+        if (IsBuiltinClassName(cls.sval)) { return true; }
+        if (cls.fromLib && cls.nsName != null && (cls.nsName == "System" || cls.nsName.StartsWith("System."))) {
+            string pfx = cls.nsName.Replace(".", "_") + "_";
+            if (cls.sval.StartsWith(pfx) && IsBuiltinClassName(cls.sval.Substring(pfx.Length))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool IsBuiltinClassName(string name) {
-        if (name == "Console" || name == "Convert" || name == "Math") { return true; }
+        if (name == "Console" || name == "Convert" || name == "Math" || name == "MathF") { return true; }
         if (name == "Task" || name == "Gate" || name == "Socket") { return true; }
         if (name == "Environment" || name == "File" || name == "Directory") { return true; }
         if (name == "NativeMemory" || name == "BitOperations") { return true; }
-        if (name == "Vector128" || name == "Vector256" || name == "Sse2" || name == "Aes" || name == "Sse42") { return true; }
+        if (name == "Vector128" || name == "Vector256" || name == "Vec" || name == "InlineArray" || name == "Sse2" || name == "Aes" || name == "Sse42") { return true; }
         if (name == "string" || name == "String") { return true; }
         if (name == "int" || name == "long" || name == "double" || name == "float") { return true; }
         if (name == "Int32" || name == "Int64" || name == "Double" || name == "Single") { return true; }
@@ -806,10 +1018,18 @@ public partial class Checker {
         return ty;
     }
 
+    bool IsExtSyntaxCall(Node cand, Node call) {
+        if (cand == null || cand.ival != 1 || call == null || call.a == null) { return false; }
+        if (call.a.kind != AK.MemberAccess() || call.a.a == null) { return false; }
+        return StaticRecv(call.a.a) == null;
+    }
+
     Node CallParamType(Node cand, Node call, int index, Node receiver) {
         if (cand == null) { return null; }
         int position = index;
-        if (call.kids[index].argName != "") {
+        bool hasArgName = false;
+        if (index < call.kids.Count && call.kids[index] != null && call.kids[index].argName != "") {
+            hasArgName = true;
             position = 0; int i = 0;
             while (i < cand.kids.Count) {
                 Node p = cand.kids[i];
@@ -820,17 +1040,22 @@ public partial class Checker {
                 i = i + 1;
             }
         }
-        Node pt = NthParamType(cand, position);
+        if (!hasArgName && IsExtSyntaxCall(cand, call)) {
+            position = position + 1;
+        }
+        Node paramNode = ParamAtNode(cand, position);
+        Node pt = paramNode != null ? paramNode.type : null;
+        Node declCls = null;
         Node owner = receiver; int depth = 0;
         while (owner != null && depth < 64) {
             Node cls = binder.FindType(owner.sval);
             if (cls == null) { break; }
             int i = 0; bool found = false;
-            while (i < cls.kids.Count) { if (cls.kids[i] == cand) { found = true; break; } i = i + 1; }
-            if (found) { pt = binder.SubstOwner(pt, owner); break; }
+            while (i < cls.kids.Count) { if (cls.kids[i] == cand) { found = true; declCls = cls; break; } i = i + 1; }
+            if (found) { break; }
             owner = binder.BaseType(owner); depth = depth + 1;
         }
-        return SubstMethodTypeParams(pt, cand, call);
+        return SubstCallType(pt, declCls, owner, cand, call, false);
     }
 
     bool MethodGroupArgsFit(Node cand, Node call, Node receiver) {
@@ -853,7 +1078,7 @@ public partial class Checker {
             Node m = cls.kids[i];
             if (m.kind == AK.CtorDecl() && !HasMod(m, MOD.Static()) && AcceptsArgcOf(m, call.kids.Count)
                 && MethodGroupArgsFit(m, call, call.type)) {
-                int score = CallScore(m, call, null);
+                int score = CallScore(m, call, call.type);
                 if (score > best) { pick = m; best = score; }
             }
             i = i + 1;
@@ -906,8 +1131,32 @@ public partial class Checker {
             arg.line, arg.col);
     }
 
+    Node BuiltinCallParamType(Node callee, int argIdx) {
+        if (callee == null || callee.kind != AK.MemberAccess() || callee.a == null) { return null; }
+        Node ot = InferType(callee.a);
+        if (ot == null || ot.ival != 0) { return null; }
+        if ((ot.sval == "List" || ot.sval == "System.Collections.Generic.List") && ot.kids.Count == 1) {
+            if ((callee.sval == "Add" || callee.sval == "Contains" || callee.sval == "Remove"
+                || callee.sval == "IndexOf" || callee.sval == "LastIndexOf") && argIdx == 0) {
+                return ot.kids[0];
+            }
+            if (callee.sval == "Insert" && argIdx == 1) { return ot.kids[0]; }
+        }
+        if ((ot.sval == "Dictionary" || ot.sval == "System.Collections.Generic.Dictionary" || ot.sval == "Dict")
+            && ot.kids.Count == 2 && callee.sval == "Add") {
+            if (argIdx == 0) { return ot.kids[0]; }
+            if (argIdx == 1) { return ot.kids[1]; }
+        }
+        return null;
+    }
+
     void CheckCall(Node n) {
         Node callee = n.a;
+        if (callee != null && callee.kind == AK.Ident() && callee.sval == "sizeof"
+            && n.kids.Count == 1 && n.kids[0] != null && n.kids[0].kind == AK.TypeRef()) {
+            CheckSizeofType(n.kids[0].type, n.line, n.col);
+            return;
+        }
         // This callee marker is the builtin Task routing decision consumed by
         // irgen. Reset it on every check; the call's own intrinsic flag has
         // its ordinary resolved-method meaning.
@@ -917,11 +1166,16 @@ public partial class Checker {
         Node prevHintTy = recvHintTy;
         Node callTargetMethod = null;
         Node receiver = null;
+        bool overloadMismatch = false;
         if (callee != null) {
             if (callee.kind == AK.Ident()) {
                 CheckByRefCapture(callee.sval);
                 receiver = CallReceiverType(n, curClass, null);
                 callTargetMethod = MethodUpCall(curClass, callee.sval, n, receiver);
+                overloadMismatch = lastOverloadMismatch;
+                if (callTargetMethod == null && !ScopeHas(callee.sval)) {
+                    callTargetMethod = FindUnitExternMethod(callee.sval, n.kids.Count);
+                }
             } else if (callee.kind == AK.MemberAccess()) {
                 Node ot = InferType(callee.a);
                 Node cls = ClassOf(ot);
@@ -931,6 +1185,17 @@ public partial class Checker {
                 if (cls != null) {
                     receiver = CallReceiverType(n, cls, ot);
                     callTargetMethod = MethodUpCall(cls, callee.sval, n, receiver);
+                    overloadMismatch = lastOverloadMismatch;
+                    bool isConvertCall = (cls.sval == "Convert"
+                        || (cls.fromLib && cls.nsName == "System"
+                            && (cls.sval == "System_Convert" || cls.sval.StartsWith("Convert_"))))
+                        && callee.sval == "ToString";
+                    if (isConvertCall) {
+                        overloadMismatch = false;
+                        if (callTargetMethod != null && CallScore(callTargetMethod, n, receiver) < 4) {
+                            callTargetMethod = null;
+                        }
+                    }
                 }
             }
         }
@@ -938,34 +1203,39 @@ public partial class Checker {
         inCallArgs = inCallArgs + 1;
         int i = 0;
         while (i < n.kids.Count) {
-            if (n.kids[i].argName != "") { hasNamed = true; }
+            Node argItem = n.kids[i];
+            if (argItem != null && argItem.argName != "") { hasNamed = true; }
             Node prevArgTarget = curTargetType;
             if (callTargetMethod != null) {
                 curTargetType = CallParamType(callTargetMethod, n, i, receiver);
             } else {
-                curTargetType = null;
+                curTargetType = BuiltinCallParamType(callee, i);
             }
-            if (curTargetType != null && binder.DelegateIsAsync(curTargetType.sval) && n.kids[i] != null && n.kids[i].kind == AK.Lambda()) {
+            if (curTargetType != null && binder.DelegateIsAsync(curTargetType.sval) && argItem != null && argItem.kind == AK.Lambda()) {
                 diags.Error("[E3104] cannot convert a lambda to async delegate '" + curTargetType.sval
-                    + "': a lambda is not a coroutine; assign an async method group instead", n.kids[i].line, n.kids[i].col);
+                    + "': a lambda is not a coroutine; assign an async method group instead", argItem.line, argItem.col);
             }
             bool taskMethod = false;
             if (i == 0 && callee != null && callee.isIntrinsic) {
-                taskMethod = CheckTaskActionMethod(n.kids[i]);
-                if (taskMethod || n.kids[i].kind == AK.Lambda()) { curTargetType = MkType("Action"); }
+                taskMethod = CheckTaskActionMethod(argItem);
+                if (taskMethod || (argItem != null && argItem.kind == AK.Lambda())) { curTargetType = MkType("Action"); }
             }
             if (!taskMethod) {
                 Node prevAsyncOk = asyncCallOk;
-                if (ArgIsSpawnCallee(n)) { asyncCallOk = n.kids[i]; }
-                CheckExpr(n.kids[i]);
+                if (ArgIsSpawnCallee(n)) { asyncCallOk = argItem; }
+                CheckExpr(argItem);
                 asyncCallOk = prevAsyncOk;
             }
             if (callTargetMethod != null) {
-                CheckErasedArrayConversion(curTargetType, InferType(n.kids[i]),
-                    n.kids[i] != null && n.kids[i].kind == AK.NullLit(), n.kids[i].line, n.kids[i].col);
-                CheckNullValueTypeArg(curTargetType, n.kids[i], receiver, callTargetMethod.sval, i, false);
-                if (n.kids[i] == null || n.kids[i].argName == "") {
+                int argLn = argItem != null ? argItem.line : n.line;
+                int argCl = argItem != null ? argItem.col : n.col;
+                CheckErasedArrayConversion(curTargetType, InferType(argItem),
+                    argItem != null && argItem.kind == AK.NullLit(), argLn, argCl);
+                CheckNullValueTypeArg(curTargetType, argItem, receiver, callTargetMethod.sval, i, false);
+                if (argItem == null || argItem.argName == "") {
+                    int paramSlot = IsExtSyntaxCall(callTargetMethod, n) ? i + 1 : i;
                     CheckRefArgWidth(callTargetMethod, n, i, curTargetType);
+                    CheckCallArgConversion(callTargetMethod, curTargetType, argItem, receiver, i, paramSlot);
                 }
             }
             curTargetType = prevArgTarget;
@@ -978,25 +1248,30 @@ public partial class Checker {
         if (callee != null && callee.kind == AK.Ident()) {
             // bare call: resolve against the enclosing type's methods
             Node cands = callTargetMethod;
-            if (lspMode && curClass != null) {
+            if (curClass != null) {
                 if (cands != null) {
-                    CheckSelectedInternalAccess(OwnerOfMember(curClass, cands), cands, n);
+                    CheckModuleInternalOnly(OwnerOfMember(curClass, cands), cands, n);
                 } else if (!ScopeHas(callee.sval)) {
-                    CheckInternalAccess(curClass, callee.sval, n);
+                    CheckInternalOnlyByName(curClass, callee.sval, n);
                 }
             }
             if (cands != null) {
                 n.resolvedSym = cands;
                 n.isIntrinsic = (cands.mods & MOD.Intrinsic()) != 0 ||
                                 (curClass != null && (curClass.mods & MOD.Intrinsic()) != 0);
+            } else if (overloadMismatch && curClass != null) {
+                diags.Error("[E2103] no overload of '" + curClass.sval + "." + callee.sval + "' matches argument type(s)",
+                    n.line, n.col);
             } else if (curClass != null && !KnownValue(callee.sval)
                 && callee.sval != "sizeof" && callee.sval != "nameof" && callee.sval != "typeof"
                 && callee.sval != "ReferenceEquals" && !IsReflInstName(callee.sval)
-                && !IsOpenGenericScope() && !HasExt(curClass.sval, callee.sval)) {
+                && !IsOpenGenericScope() && !HasExt(curClass.sval, callee.sval)
+                && !HasUnitExternMethod(callee.sval)) {
                 diags.Error("[E3009] '" + curClass.sval + "' has no member '" + callee.sval + "'",
                     n.line, n.col);
             }
-            if (cands != null && !hasNamed && !AcceptsArgc(curClass, callee.sval, argc)) {
+            if (cands != null && !hasNamed && !HasMod(cands, MOD.Extern())
+                && !AcceptsArgc(curClass, callee.sval, argc)) {
                 diags.Error("no overload of '" + callee.sval + "' takes " + argc + " argument(s)", n.line, n.col);
             }
             if (!hasNamed) { CheckTaskArgs(cands, n); }
@@ -1006,6 +1281,8 @@ public partial class Checker {
         }
         if (callee != null && callee.kind == AK.MemberAccess()) {
             CheckObj(callee.a);
+            CheckBuiltinParseCall(callee, n);
+            if (CheckBuiltinContainerOrStringCall(callee, n)) { return; }
             Node ot = InferType(callee.a);
             Node cls = ClassOf(ot);
             Node sc = null;
@@ -1020,6 +1297,27 @@ public partial class Checker {
                     CheckInternalAccess(targetCls, callee.sval, n);
                 }
             }
+            if (cls == null && sc != null) {
+                if (mm != null && !HasMod(mm, MOD.Static())) {
+                    diags.Error("[E3062] cannot call instance method '" + sc.sval + "." + callee.sval
+                        + "' via the type name: call it on an instance", n.line, n.col);
+                    return;
+                }
+                if (mm == null && !overloadMismatch && MethodUp(sc, callee.sval) != null
+                    && !HasStaticMethodNamed(sc, callee.sval)) {
+                    diags.Error("[E3062] cannot call instance method '" + sc.sval + "." + callee.sval
+                        + "' via the type name: call it on an instance", n.line, n.col);
+                    return;
+                }
+            }
+            if (targetCls != null && mm == null && overloadMismatch) {
+                diags.Error("[E2103] no overload of '" + targetCls.sval + "." + callee.sval + "' matches argument type(s)",
+                    n.line, n.col);
+                return;
+            }
+            if (targetCls != null && CheckPropertyCalledAsMethod(targetCls, callee.sval, n)) {
+                return;
+            }
             if (cls != null) {
                 if (ot != null && ot.op == 1 && callee.sval == "GetValueOrDefault") {
                     if (argc > 1) {
@@ -1028,8 +1326,9 @@ public partial class Checker {
                     return;
                 }
                 if (!HasMember(cls, callee.sval) && !HasExt(cls.sval, callee.sval)) {
-                    if (!IsReflInstName(callee.sval) && !IsOpenGenericScope()) {
-                        diags.Error("type '" + cls.sval + "' has no member '" + callee.sval + "'", n.line, n.col);
+                    if (!IsReflInstName(callee.sval) && !IsBuiltinClassNode(cls)
+                        && !IsRuntimeDispatchedGenericCall(n)) {
+                        EmitNoMemberError(cls, callee.sval, true, n.line, n.col);
                     }
                 } else if (mm != null && !hasNamed && !AcceptsArgc(cls, callee.sval, argc) && !AcceptsExtArgc(cls.sval, callee.sval, argc)) {
                     diags.Error("no overload of '" + callee.sval + "' takes " + argc + " argument(s)", n.line, n.col);
@@ -1037,8 +1336,10 @@ public partial class Checker {
                 if (!hasNamed) { CheckTaskArgs(mm, n); }
                 CheckMethodConstraints(mm, n);
                 CheckSharedTableWidthArg(cls, callee.sval, n);
-            } else if (workspaceDiagnostics && sc != null && !HasMember(sc, callee.sval)) {
-                diags.Error("type '" + sc.sval + "' has no method '" + callee.sval + "'", n.line, n.col);
+            } else if (sc != null && !IsBuiltinClassNode(sc) && !HasMember(sc, callee.sval)
+                && !HasExt(sc.sval, callee.sval) && !IsOpenGenericScope()) {
+                diags.Error("[E3065] unresolved call '" + sc.sval + "." + callee.sval
+                    + "': type '" + sc.sval + "' has no method '" + callee.sval + "'", n.line, n.col);
             }
             if (mm != null) {
                 n.resolvedSym = mm;
@@ -1239,12 +1540,35 @@ public partial class Checker {
     // （lhs 是返回对象的成员名，不是局部量）。
     void CheckCallInitItems(Node n) {
         CheckExpr(n.a);
+        Node retTy = InferType(n.a);
+        Node retCls = ClassOf(retTy);
         int prevInCall = inCallArgs;
         inCallArgs = inCallArgs + 1;
         int i = 0;
         while (i < n.kids.Count) {
             Node it = n.kids[i];
-            if (it.kind == AK.Assignment()) { CheckExpr(it.b); } else { CheckExpr(it); }
+            if (it.kind == AK.Assignment()) {
+                Node saved = curTargetType;
+                Node memTy = (retTy != null && it.a != null) ? binder.MemberType(retTy, it.a.sval) : null;
+                if (retCls != null && it.a != null) {
+                    int ln = it.a.line > 0 ? it.a.line : it.line;
+                    int cl = it.a.col > 0 ? it.a.col : it.col;
+                    bool isCollInit = it.b != null && it.b.kind == AK.NewExpr()
+                        && it.b.type == null && it.b.ival == 2;
+                    CheckObjInitMember(retCls, retTy, it.a.sval, isCollInit, ln, cl);
+                }
+                curTargetType = memTy;
+                CheckExpr(it.b);
+                if (memTy != null && it.b != null) {
+                    Node valTy = InferType(it.b);
+                    CheckNarrowing(memTy, it.b, valTy, "object initializer", it.line, it.col);
+                    CheckAssignable(memTy, valTy, it.b.kind == AK.NullLit(),
+                        "object initializer", it.line, it.col);
+                }
+                curTargetType = saved;
+            } else {
+                CheckExpr(it);
+            }
             i = i + 1;
         }
         inCallArgs = prevInCall;
@@ -1381,7 +1705,841 @@ public partial class Checker {
     void CheckClosureCycleWarning(Node lhs, Node rhs, int line, int col) {
         if (lhs == null || rhs == null || !InClassContext()) { return; }
         if (TargetsThis(lhs) && HasClosureCapturingThis(rhs)) {
-            diags.Warning("closure captures 'this' while assigned to a member of 'this'; this creates a potential strong reference cycle under ARC", line, col);
+            diags.Warning("[W2009] closure captures 'this' while assigned to a member of 'this'; this creates a potential strong reference cycle under ARC", line, col);
+        }
+    }
+
+    bool TypeRefsTypeParam(Node t, int depth) {
+        if (t == null || depth > 16) { return false; }
+        if (binder.IsTypeParam(t.sval)) { return true; }
+        for (int i = 0; i < t.kids.Count; i = i + 1) {
+            if (TypeRefsTypeParam(t.kids[i], depth + 1)) { return true; }
+        }
+        return false;
+    }
+
+    bool IsKnownConcreteType(Node t) {
+        if (t == null || t.sval == "" || t.sval == "var" || t.sval == "void") { return false; }
+        if (TypeRefsTypeParam(t, 0)) { return false; }
+        if (t.ival >= 1) { return true; }
+        if (PrimCat(t.sval) != 0 || t.sval == "object" || t.sval == "nint" || t.sval == "nuint") { return true; }
+        if (IsBuiltinClassName(t.sval) || t.sval == "List" || t.sval == "Dictionary"
+            || t.sval == "HashSet" || t.sval == "Queue" || t.sval == "Stack"
+            || t.sval == "Span" || t.sval == "ReadOnlySpan" || t.sval == "InlineArray" || t.sval == "Vec" || t.sval == "StringBuilder"
+            || t.sval == "Func" || t.sval == "Action" || t.sval == "Predicate"
+            || t.sval == "Binding" || binder.IsDelegateName(t.sval)) { return true; }
+        return binder.FindType(t.sval) != null;
+    }
+
+    void CheckSizeofType(Node st, int line, int col) {
+        CheckType(st);
+        if (st == null || st.sval == "" || st.sval == "var" || binder.IsTypeParam(st.sval)) { return; }
+        bool bad = st.ival >= 1 || st.sval == "void" || st.sval == "string" || st.sval == "object"
+            || IsTaskTy(st) || binder.IsDelegateName(st.sval)
+            || st.sval == "List" || st.sval == "Dictionary" || st.sval == "StringBuilder";
+        if (!bad) {
+            Node d = binder.FindType(st.sval);
+            if (d != null && d.kind == AK.ClassDecl()) { bad = true; }
+        }
+        if (bad) {
+            diags.Error("[E4002] sizeof: type '" + TyDisplay(st)
+                + "' has no fixed unmanaged layout -- only value types (structs, primitives, enums) are supported",
+                line, col);
+        }
+    }
+
+    void CheckImmutableWriteTarget(Node lhs, int line, int col, bool inObjInit) {
+        if (lhs == null) { return; }
+        if (lhs.kind == AK.Index()) {
+            Node objTy = InferType(lhs.a);
+            if (objTy != null && objTy.ival == 0 && objTy.sval == "ReadOnlySpan") {
+                diags.Error("[E2005] cannot assign to indexing expression of ReadOnlySpan", line, col);
+            }
+            return;
+        }
+        Node owner = null;
+        string name = "";
+        if (lhs.kind == AK.Ident()) {
+            if (ScopeHas(lhs.sval)) { return; }
+            owner = curClass;
+            name = lhs.sval;
+        } else if (lhs.kind == AK.MemberAccess()) {
+            name = lhs.sval;
+            if (lhs.a != null && lhs.a.kind == AK.ThisExpr()) { owner = curClass; }
+            else {
+                owner = StaticRecv(lhs.a);
+                if (owner == null) { owner = ClassOf(InferType(lhs.a)); }
+            }
+        } else {
+            return;
+        }
+        if (owner == null || name == "") { return; }
+        Node f = FieldUp(owner, name);
+        if (f == null) {
+            if (MethodUp(owner, "get_" + name) != null && MethodUp(owner, "set_" + name) == null) {
+                diags.Error("[E2006] property '" + name + "' has no setter and cannot be assigned", line, col);
+            }
+            return;
+        }
+        Node declOwner = OwnerOfMember(owner, f);
+        if (HasMod(f, MOD.InitOnly())) {
+            if (inObjInit || (inCtor && declOwner == curClass)) { return; }
+            diags.Error("[E2007] property '" + f.sval
+                + "' has an init accessor and can only be assigned in an object initializer or a constructor of '"
+                + (declOwner != null ? declOwner.sval : owner.sval) + "'", line, col);
+            return;
+        }
+        if (f.autoNoSet) {
+            if (inCtor && !inObjInit && declOwner == curClass) { return; }
+            diags.Error("[E2006] property '" + f.sval + "' has no setter and cannot be assigned", line, col);
+            return;
+        }
+        if (HasMod(f, MOD.Const())) {
+            diags.Error("[E2008] cannot assign to const field '" + f.sval + "'", line, col);
+            return;
+        }
+        if (HasMod(f, MOD.Readonly())) {
+            if (!inObjInit && inCtor && declOwner == curClass) { return; }
+            diags.Error("[E2008] cannot assign to readonly field '" + f.sval
+                + "' outside a constructor of '" + (declOwner != null ? declOwner.sval : owner.sval) + "'",
+                line, col);
+            return;
+        }
+        if (f.op != 0 && declOwner != null) {
+            if ((f.op & MOD.Private()) != 0 && curClass != declOwner && !IsNestedInsideType(curClass, declOwner)) {
+                diags.Error("[E2002] '" + declOwner.sval + "." + f.sval + "' setter is inaccessible due to its protection level",
+                    line, col);
+            } else if ((f.op & MOD.Protected()) != 0 && (curClass == null || !DerivesFromName(curClass.sval, declOwner.sval))) {
+                diags.Error("[E2003] '" + declOwner.sval + "." + f.sval + "' setter is inaccessible due to its protection level",
+                    line, col);
+            } else if ((f.op & MOD.Internal()) != 0 && declOwner.fromLib && curClass != null && !curClass.fromLib) {
+                diags.Error("[E2004] '" + declOwner.sval + "." + f.sval + "' setter is internal to its package",
+                    line, col);
+            }
+        }
+    }
+
+    void CheckObjInitMember(Node cls, Node targetTy, string mname, bool isCollInit, int line, int col) {
+        if (cls == null || mname == "") { return; }
+        Node f = FieldUp(cls, mname);
+        Node getter = MethodUp(cls, "get_" + mname);
+        Node setter = MethodUp(cls, "set_" + mname);
+        if (f == null && getter == null && setter == null) {
+            diags.Error("[E2061] '" + TyDisplay(targetTy) + "' has no member '" + mname + "'", line, col);
+            return;
+        }
+        if (isCollInit) { return; }
+        if (f != null && f.autoNoSet && !HasMod(f, MOD.InitOnly())) {
+            diags.Error("[E2006] property '" + mname + "' has no setter and cannot be assigned", line, col);
+        } else if (f == null && getter != null && setter == null) {
+            diags.Error("[E2006] property '" + mname + "' has no setter and cannot be assigned", line, col);
+        } else if (f != null && HasMod(f, MOD.Readonly()) && !HasMod(f, MOD.InitOnly())) {
+            Node declOwner = OwnerOfMember(cls, f);
+            diags.Error("[E2008] cannot assign to readonly field '" + mname
+                + "' outside a constructor of '" + (declOwner != null ? declOwner.sval : cls.sval) + "'",
+                line, col);
+        }
+    }
+
+    bool InitializerCoversAllMembers(Node cls, Node n, int initStart) {
+        int covered = 0;
+        int members = 0;
+        Node cur = cls;
+        int depth = 0;
+        while (cur != null && depth < 64) {
+            for (int i = 0; i < cur.kids.Count; i = i + 1) {
+                Node m = cur.kids[i];
+                if (m == null || m.kind != AK.FieldDecl() || HasMod(m, MOD.Static())) { continue; }
+                members = members + 1;
+                for (int a = initStart; a < n.kids.Count; a = a + 1) {
+                    Node it = n.kids[a];
+                    if (it != null && it.kind == AK.Assignment() && it.a != null && it.a.sval == m.sval) {
+                        covered = covered + 1;
+                        break;
+                    }
+                }
+            }
+            cur = binder.FindType(cur.sval2);
+            depth = depth + 1;
+        }
+        return members > 0 && covered == members;
+    }
+
+    void CheckCtorAvailability(Node cls, Node n) {
+        if (cls == null || cls.kind != AK.ClassDecl() || (cls.mods & MOD.Iface()) != 0) { return; }
+        int argc = n.ival == 2 ? n.op : n.kids.Count;
+        if (argc == 0 && n.ival == 2 && n.kids.Count > 0 && InitializerCoversAllMembers(cls, n, 0)) {
+            return;
+        }
+        int declared = 0;
+        int fits = 0;
+        for (int i = 0; i < cls.kids.Count; i = i + 1) {
+            Node m = cls.kids[i];
+            if (m.kind == AK.CtorDecl() && !HasMod(m, MOD.Static())) {
+                declared = declared + 1;
+                if (AcceptsArgcOf(m, argc)) { fits = fits + 1; }
+            }
+        }
+        if (declared == 0) {
+            if (argc > 0) {
+                diags.Error("[E2017] no constructor of '" + cls.sval + "' accepts " + argc
+                    + " arguments", n.line, n.col);
+            }
+            return;
+        }
+        if (fits == 0) {
+            if (argc == 0) {
+                diags.Error("[E2018] no constructor of '" + cls.sval
+                    + "' takes 0 argument(s); a class that declares constructors has no implicit parameterless one",
+                    n.line, n.col);
+            } else {
+                diags.Error("[E2017] no constructor of '" + cls.sval + "' accepts " + argc
+                    + " arguments", n.line, n.col);
+            }
+        }
+    }
+
+    bool IsTypeAssignableSilent(Node dst, Node src, bool isNullLit) {
+        int dbefore = diags.items.Count;
+        CheckAssignable(dst, src, isNullLit, "argument", 0, 0);
+        bool ok = true;
+        int k = dbefore;
+        while (k < diags.items.Count) {
+            if (!diags.items[k].warn) { ok = false; }
+            k = k + 1;
+        }
+        while (diags.items.Count > dbefore) {
+            diags.items.RemoveAt(diags.items.Count - 1);
+        }
+        return ok;
+    }
+
+    Node EffectiveCallParamType(Node cand, Node pt, int index) {
+        if (cand == null || pt == null) { return pt; }
+        int seen = 0;
+        Node lastParam = null;
+        for (int i = 0; i < cand.kids.Count; i = i + 1) {
+            Node p = cand.kids[i];
+            if (p.kind == AK.Param()) {
+                lastParam = p;
+                if (seen == index) {
+                    if (p.op == 1 && pt.ival >= 1) {
+                        Node elem = MkType(pt.sval);
+                        elem.kids = pt.kids;
+                        elem.ival = pt.ival - 1;
+                        return elem;
+                    }
+                    return pt;
+                }
+                seen = seen + 1;
+            }
+        }
+        if (lastParam != null && lastParam.op == 1 && lastParam.type != null && lastParam.type.ival >= 1) {
+            Node elem = MkType(lastParam.type.sval);
+            elem.kids = lastParam.type.kids;
+            elem.ival = lastParam.type.ival - 1;
+            return elem;
+        }
+        return null;
+    }
+
+    bool HasImplicitSingleArgCtor(Node dst, Node src) {
+        if (dst == null || src == null || dst.ival != 0 || src.ival != 0) { return false; }
+        Node d = binder.FindType(dst.sval);
+        if (d == null || d.kind != AK.ClassDecl()) { return false; }
+        int pc = PrimCat(src.sval);
+        if (pc != 1 && pc != 3 && pc != 5 && pc != 6) { return false; }
+        for (int i = 0; i < d.kids.Count; i = i + 1) {
+            Node m = d.kids[i];
+            if (m.kind == AK.CtorDecl() && !HasMod(m, MOD.Static()) && AcceptsArgcOf(m, 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void CheckCtorArgConversion(Node ctor, Node rawPt, Node arg, Node ownerTy, int index) {
+        if (ctor == null || arg == null || arg.kind == AK.OutArg() || arg.kind == AK.NullLit()) { return; }
+        if (arg.kind == AK.Lambda() || IsMethodGroup(arg)) { return; }
+        Node pt = EffectiveCallParamType(ctor, rawPt, index);
+        if (pt == null && rawPt != null && rawPt.ival >= 1 && binder.SameType(rawPt, InferType(arg))) { return; }
+        if (!IsKnownConcreteType(pt)) { return; }
+        Node at = InferType(arg);
+        if (at != null && at.ival == 0 && at.sval == "void") {
+            diags.Error("[E2036] cannot use a 'void' value in argument " + (index + 1)
+                + " of '" + TyDisplay(ownerTy) + "' constructor: a void call has no result",
+                arg.line, arg.col);
+            return;
+        }
+        if (!IsKnownConcreteType(at)) { return; }
+        if ((pt.ival == 0 && (pt.sval == "nint" || pt.sval == "nuint")
+             && (at.ival >= 1 || at.sval == "string" || at.sval == "Span" || at.sval == "ReadOnlySpan"))
+            || (at.ival == 0 && (at.sval == "nint" || at.sval == "nuint")
+                && pt.ival == 0 && (pt.sval == "string" || pt.sval == "System.String"))) {
+            return;
+        }
+        if (rawPt != null && rawPt.ival >= 1 && IsTypeAssignableSilent(rawPt, at, false)) { return; }
+        if (HasImplicitSingleArgCtor(pt, at)) { return; }
+        CheckNarrowing(pt, arg, at, "argument", arg.line, arg.col);
+        if (!IsTypeAssignableSilent(pt, at, false)) {
+            diags.Error("[E2037] cannot convert '" + TyDisplay(at) + "' to '" + TyDisplay(pt)
+                + "' in argument " + (index + 1) + " of '" + TyDisplay(ownerTy)
+                + "' constructor: no implicit conversion", arg.line, arg.col);
+        }
+    }
+
+    void CheckCallArgConversion(Node cand, Node rawPt, Node arg, Node receiver, int index, int paramSlot) {
+        if (cand == null || arg == null || arg.kind == AK.OutArg() || arg.kind == AK.NullLit()) { return; }
+        if (arg.kind == AK.Lambda() || IsMethodGroup(arg)) { return; }
+        Node pt = EffectiveCallParamType(cand, rawPt, paramSlot);
+        if (!IsKnownConcreteType(pt)) { return; }
+        Node at = InferType(arg);
+        if (at != null && at.ival == 0 && at.sval == "void") {
+            if (!binder.IsDelegateName(pt.sval)) {
+                diags.Error("[E2034] cannot use a 'void' value in argument " + (index + 1)
+                    + " of '" + cand.sval + "': a void call has no result", arg.line, arg.col);
+            }
+            return;
+        }
+        if (!IsKnownConcreteType(at)) { return; }
+        if (pt.ival == 0 && (pt.sval == "nint" || pt.sval == "nuint"
+            || ((HasMod(cand, MOD.Extern()) || HasMod(cand, MOD.Intrinsic())) && (pt.sval == "ulong" || pt.sval == "long")))
+            && (at.ival >= 1 || at.sval == "string" || at.sval == "Span" || at.sval == "ReadOnlySpan")) {
+            return;
+        }
+        if (at.ival == 0 && (at.sval == "nint" || at.sval == "nuint")
+            && pt.ival == 0 && (pt.sval == "string" || pt.sval == "System.String")) {
+            return;
+        }
+        if (receiver != null && (receiver.sval == "NativeMemory" || receiver.sval == "System.NativeMemory")
+            && pt.ival == 0 && pt.sval == "int"
+            && at.ival == 0 && (at.sval == "nint" || at.sval == "nuint" || at.sval == "long")) {
+            return;
+        }
+        if (rawPt != null && rawPt.ival >= 1 && IsTypeAssignableSilent(rawPt, at, false)) { return; }
+        if (HasImplicitSingleArgCtor(pt, at)) { return; }
+        CheckNarrowing(pt, arg, at, "argument", arg.line, arg.col);
+        if (!IsTypeAssignableSilent(pt, at, false)) {
+            if (receiver != null && receiver.kids.Count > 0) {
+                diags.Error("[E2033] cannot convert '" + TyDisplay(at) + "' to '" + TyDisplay(pt)
+                    + "' in argument " + (index + 1) + " of '" + TyDisplay(receiver) + "." + cand.sval
+                    + "': no implicit conversion", arg.line, arg.col);
+            } else {
+                diags.Error("[E2035] cannot convert '" + TyDisplay(at) + "' to '" + TyDisplay(pt)
+                    + "' in argument " + (index + 1) + " of '" + cand.sval
+                    + "': no implicit conversion", arg.line, arg.col);
+            }
+        }
+    }
+
+    bool HasStaticMethodNamed(Node cls, string name) {
+        Node c = cls;
+        int depth = 0;
+        while (c != null && depth < 64) {
+            for (int i = 0; i < c.kids.Count; i = i + 1) {
+                Node m = c.kids[i];
+                if (m.kind == AK.MethodDecl() && m.sval == name && HasMod(m, MOD.Static())) { return true; }
+            }
+            c = binder.FindType(c.sval2);
+            depth = depth + 1;
+        }
+        return false;
+    }
+
+    bool CheckPropertyCalledAsMethod(Node cls, string name, Node call) {
+        if (MethodUp(cls, name) != null || HasExt(cls.sval, name)) { return false; }
+        Node f = FieldUp(cls, name);
+        Node getter = MethodUp(cls, "get_" + name);
+        if (f == null && getter == null) { return false; }
+        Node mt = f != null ? f.type : getter.type;
+        if (mt == null || binder.IsTypeParam(mt.sval)) { return false; }
+        if (binder.IsDelegateName(mt.sval) || mt.sval == "Func" || mt.sval == "Action" || mt.sval == "Predicate") {
+            return false;
+        }
+        Node md = binder.FindType(mt.sval);
+        if (md != null && MethodUp(md, "op_call") != null) { return false; }
+        if (f != null && (f.autoNoSet || HasMod(f, MOD.InitOnly()) || MethodUp(cls, "set_" + name) != null)) {
+            diags.Error("[E3067] '" + cls.sval + "." + name + "' is a property, not a method: drop the '()'",
+                call.line, call.col);
+            return true;
+        }
+        if (getter != null) {
+            diags.Error("[E3067] '" + cls.sval + "." + name + "' is a property, not a method: drop the '()'",
+                call.line, call.col);
+            return true;
+        }
+        return false;
+    }
+
+    bool IsPrimitiveParseOwner(string s) {
+        return s == "int" || s == "long" || s == "double" || s == "float" || s == "bool"
+            || s == "byte" || s == "sbyte" || s == "short" || s == "ushort"
+            || s == "uint" || s == "ulong" || s == "decimal"
+            || s == "Int32" || s == "Int64" || s == "Double" || s == "Single" || s == "Boolean";
+    }
+
+    void CheckBuiltinParseCall(Node callee, Node call) {
+        if (callee == null || callee.a == null || callee.a.kind != AK.Ident()) { return; }
+        string own = callee.a.sval;
+        if (ScopeHas(own) || (curClass != null && FieldUp(curClass, own) != null)) { return; }
+        if (!IsPrimitiveParseOwner(own)) { return; }
+        if (callee.sval != "Parse" && callee.sval != "TryParse") { return; }
+        if (call.kids.Count < 1) { return; }
+        Node a0 = call.kids[0];
+        if (a0 == null) { return; }
+        Node t0 = InferType(a0);
+        if (!IsKnownConcreteType(t0)) { return; }
+        if (t0.ival == 0 && (t0.sval == "string" || t0.sval == "ReadOnlySpan" || t0.sval == "Span")) { return; }
+        if (callee.sval == "Parse") {
+            diags.Error("[E3057] " + own + ".Parse requires a string argument", a0.line, a0.col);
+        } else {
+            diags.Error("[E3058] " + own + ".TryParse requires a string argument", a0.line, a0.col);
+        }
+    }
+
+    bool CastIsScalar(Node t) {
+        if (t == null || t.ival != 0 || t.op != 0) { return false; }
+        int pc = PrimCat(t.sval);
+        return pc == 1 || pc == 2 || pc == 5 || pc == 6 || pc == 8 || t.sval == "nint" || t.sval == "nuint";
+    }
+
+    bool IsCastValidCore(Node dst, Node src, bool isNullLit) {
+        if (!IsKnownConcreteType(dst) || !IsKnownConcreteType(src)) { return true; }
+        if (isNullLit) {
+            return dst.op == 1 || dst.ival >= 1 || !IsValueType(dst);
+        }
+        if (dst.ival == 0 && dst.op == 0 && dst.sval == "object") {
+            Node sbase = src;
+            if (src.op == 1 && src.ival == 0) {
+                sbase = MkType(src.sval); sbase.kids = src.kids;
+            }
+            if (sbase.ival == 0 && sbase.sval == "object") { return true; }
+            if (IsBoxableStruct(sbase, 0)) { return true; }
+            return !IsValueType(sbase);
+        }
+        if (src.ival == 0 && src.sval == "object") { return true; }
+        if ((dst.ival == 0 && (dst.sval == "nint" || dst.sval == "nuint"))
+            || (src.ival == 0 && (src.sval == "nint" || src.sval == "nuint"))) { return true; }
+        if ((dst.ival == 0 && (binder.IsDelegateName(dst.sval) || dst.sval == "Func" || dst.sval == "Action" || dst.sval == "Predicate"))
+            || (src.ival == 0 && (binder.IsDelegateName(src.sval) || src.sval == "Func" || src.sval == "Action" || src.sval == "Predicate"))) {
+            return true;
+        }
+        if (binder.SameType(dst, src)) { return true; }
+        if (dst.op == 1 || src.op == 1) {
+            Node db = binder.CopyType(dst); db.op = 0;
+            Node sb = binder.CopyType(src); sb.op = 0;
+            return IsCastValidCore(db, sb, false);
+        }
+        if (CastIsScalar(dst) && CastIsScalar(src)) { return true; }
+        if (!IsValueType(dst) && !IsValueType(src)) { return true; }
+        if (dst.ival == 0 && HasExplicitConv(src, dst.sval)) { return true; }
+        return IsTypeAssignableSilent(dst, src, isNullLit);
+    }
+
+    bool IsInterfaceType(Node t) {
+        if (t == null || t.ival != 0) { return false; }
+        Node d = binder.FindType(t.sval);
+        return d != null && (d.mods & MOD.Iface()) != 0;
+    }
+
+    void CheckCastValid(Node dst, Node srcExpr, Node src, int line, int col) {
+        if (dst == null || srcExpr == null) { return; }
+        if (srcExpr.kind == AK.NullLit()) {
+            if (IsKnownConcreteType(dst) && dst.op == 0 && dst.ival == 0 && IsValueType(dst)) {
+                diags.Error("[E2071] cannot convert 'null' to '" + TyDisplay(dst) + "': no such conversion",
+                    line, col);
+            }
+            return;
+        }
+        if (!IsKnownConcreteType(dst) || !IsKnownConcreteType(src)) { return; }
+        if (dst.ival == 0 && (dst.sval == "object" || IsInterfaceType(dst))) {
+            if (src.ival == 0 && (src.sval == "Span" || src.sval == "ReadOnlySpan")) {
+                diags.Error("[E2156] stack-only ref struct '" + TyDisplay(src)
+                    + "' cannot be boxed or converted to '" + TyDisplay(dst) + "'", line, col);
+                return;
+            }
+        }
+        if (!IsCastValidCore(dst, src, false)) {
+            if (dst.ival == 0 && dst.op == 0 && dst.sval == "object" && IsValueType(src)) {
+                diags.Error("[E2070] cannot convert '" + TyDisplay(src)
+                    + "' to 'object': value types cannot be boxed (Zan has no boxing facility)",
+                    line, col);
+            } else {
+                diags.Error("[E2071] cannot convert '" + TyDisplay(src) + "' to '" + TyDisplay(dst)
+                    + "': no such conversion", line, col);
+            }
+        }
+    }
+
+    bool CheckMixedSignCompare(Node n, Node lt, Node rt) {
+        if (lt.ival != 0 || rt.ival != 0 || lt.op != 0 || rt.op != 0) { return false; }
+        bool lu = lt.sval == "ulong";
+        bool ru = rt.sval == "ulong";
+        if (!lu && !ru) { return false; }
+        Node st = lu ? rt : lt;
+        if (st.sval != "long" && st.sval != "int" && st.sval != "short" && st.sval != "sbyte" && st.sval != "nint") {
+            return false;
+        }
+        Node se = lu ? n.b : n.a;
+        if (IsConstIntExpr(se) && ConstIntExpr(se) >= 0) { return false; }
+        diags.Error("[E2020] operator cannot be applied to operands of type '" + TyDisplay(lt)
+            + "' and '" + TyDisplay(rt) + "': mixed signed/unsigned comparison needs an explicit cast (C# rules)",
+            n.line, n.col);
+        return true;
+    }
+
+    bool IsNumericOrCharOrEnum(Node t) {
+        if (t == null || t.ival != 0 || t.op != 0) { return false; }
+        int pc = PrimCat(t.sval);
+        return pc == 1 || pc == 2 || pc == 5 || pc == 6 || pc == 8 || t.sval == "nint" || t.sval == "nuint";
+    }
+
+    bool HasBinaryOverloadOn(Node t, string opName) {
+        if (t == null || t.ival != 0) { return false; }
+        Node d = binder.FindType(t.sval);
+        return d != null && MethodUp(d, opName) != null;
+    }
+
+    void CheckBinaryOperators(Node n) {
+        int op = n.op;
+        Node lt = InferType(n.a);
+        Node rt = InferType(n.b);
+        if (op == TK.Plus()) {
+            if ((lt != null && IsStr(lt)) || (rt != null && IsStr(rt))) {
+                NoRuntimeReject("string concatenation", n.line, n.col);
+            }
+            return;
+        }
+        bool aNull = n.a != null && n.a.kind == AK.NullLit();
+        bool bNull = n.b != null && n.b.kind == AK.NullLit();
+        if (op == TK.EqEq() || op == TK.BangEq()) {
+            if (n.line == 0) { return; }
+            if ((n.a != null && n.a.kind == AK.MemberAccess() && n.a.a != null && n.a.a.kind == AK.Index())
+                || (n.b != null && n.b.kind == AK.MemberAccess() && n.b.a != null && n.b.a.kind == AK.Index())) {
+                Node ia = (n.a != null && n.a.kind == AK.MemberAccess() && n.a.a != null && n.a.a.kind == AK.Index()) ? InferType(n.a.a.a) : null;
+                Node ib = (n.b != null && n.b.kind == AK.MemberAccess() && n.b.a != null && n.b.a.kind == AK.Index()) ? InferType(n.b.a.a) : null;
+                if ((ia != null && ia.ival == 0 && ia.sval == "List") || (ib != null && ib.ival == 0 && ib.sval == "List")) { return; }
+            }
+            if (aNull || bNull) {
+                Node other = aNull ? rt : lt;
+                if (IsKnownConcreteType(other) && other.op == 0 && other.ival == 0 && IsValueType(other)
+                    && !HasBinaryOverloadOn(other, op == TK.EqEq() ? "op_eq" : "op_ne")) {
+                    diags.Error("[E2045] cannot compare '" + (aNull ? "null" : TyDisplay(lt))
+                        + "' and '" + (bNull ? "null" : TyDisplay(rt)) + "'", n.line, n.col);
+                }
+                return;
+            }
+            if (!IsKnownConcreteType(lt) || !IsKnownConcreteType(rt)) { return; }
+            bool lbnd = lt.ival == 0 && (lt.sval == "Binding" || lt.sval == "Gui.Binding");
+            bool rbnd = rt.ival == 0 && (rt.sval == "Binding" || rt.sval == "Gui.Binding");
+            if ((lbnd != rbnd) && lt.sval != "object" && rt.sval != "object") {
+                diags.Error("[E2044] cannot compare '" + TyDisplay(lt) + "' and '" + TyDisplay(rt)
+                    + "' -- call .Get() on the binding to compare the bound value", n.line, n.col);
+                return;
+            }
+            if (HasBinaryOverloadOn(lt, op == TK.EqEq() ? "op_eq" : "op_ne")
+                || HasBinaryOverloadOn(rt, op == TK.EqEq() ? "op_eq" : "op_ne")) { return; }
+            Node lbase = binder.CopyType(lt); lbase.op = 0;
+            Node rbase = binder.CopyType(rt); rbase.op = 0;
+            if (IsNumericOrCharOrEnum(lbase) && IsNumericOrCharOrEnum(rbase)) {
+                if (lt.op == 0 && rt.op == 0) { CheckMixedSignCompare(n, lt, rt); }
+                return;
+            }
+            if (lbase.ival == 0 && rbase.ival == 0 && lbase.sval == "bool" && rbase.sval == "bool") { return; }
+            if ((IsStr(lbase) || (lbase.ival == 1 && lbase.sval == "byte"))
+                && (IsStr(rbase) || (rbase.ival == 1 && rbase.sval == "byte"))) { return; }
+            if (binder.SameType(lbase, rbase)) {
+                Node sd = binder.FindType(lbase.sval);
+                if (sd != null && sd.kind == AK.StructDecl()) { return; }
+            }
+            if (!IsValueType(lt) && !IsValueType(rt)) {
+                if (lt.sval == "object" || rt.sval == "object"
+                    || IsInterfaceType(lt) || IsInterfaceType(rt)
+                    || IsTypeAssignableSilent(lt, rt, false) || IsTypeAssignableSilent(rt, lt, false)) {
+                    return;
+                }
+            }
+            if (IsTypeAssignableSilent(lt, rt, false) || IsTypeAssignableSilent(rt, lt, false)) { return; }
+            diags.Error("[E2045] cannot compare '" + TyDisplay(lt) + "' and '" + TyDisplay(rt) + "'",
+                n.line, n.col);
+            return;
+        }
+        if (op == TK.Less() || op == TK.Greater() || op == TK.LessEq() || op == TK.GreaterEq()) {
+            if (!IsKnownConcreteType(lt) || !IsKnownConcreteType(rt)) { return; }
+            Node lbase = binder.CopyType(lt); lbase.op = 0;
+            Node rbase = binder.CopyType(rt); rbase.op = 0;
+            if (IsNumericOrCharOrEnum(lbase) && IsNumericOrCharOrEnum(rbase)) {
+                if (lt.op == 0 && rt.op == 0) { CheckMixedSignCompare(n, lt, rt); }
+                return;
+            }
+            if (IsStr(lt) && IsStr(rt) && lt.ival == 0 && rt.ival == 0) { return; }
+            string relName = op == TK.Less() ? "op_lt" : (op == TK.Greater() ? "op_gt" : (op == TK.LessEq() ? "op_le" : "op_ge"));
+            if (HasBinaryOverloadOn(lt, relName) || HasBinaryOverloadOn(rt, relName)) { return; }
+            diags.Error("[E2046] cannot compare '" + TyDisplay(lt) + "' and '" + TyDisplay(rt)
+                + "' with a relational operator: no implicit numeric conversion", n.line, n.col);
+            return;
+        }
+        if (op == TK.AmpAmp() || op == TK.PipePipe()) {
+            if (!IsKnownConcreteType(lt) || !IsKnownConcreteType(rt)) { return; }
+            if (lt.ival != 0 || lt.op != 0 || lt.sval != "bool" || rt.ival != 0 || rt.op != 0 || rt.sval != "bool") {
+                diags.Error("[E2047] cannot apply logical operator to '" + TyDisplay(lt)
+                    + "' and '" + TyDisplay(rt) + "': both operands must be bool", n.line, n.col);
+            }
+        }
+    }
+
+    void CheckIndexKeyType(Node n) {
+        if (n == null || n.a == null || n.b == null) { return; }
+        Node ot = InferType(n.a);
+        Node kt = InferType(n.b);
+        if (!IsKnownConcreteType(ot) || !IsKnownConcreteType(kt)) { return; }
+        if (ot.ival >= 1 || (ot.ival == 0 && (ot.sval == "List" || ot.sval == "System.Collections.Generic.List"
+            || ot.sval == "string" || ot.sval == "Span" || ot.sval == "ReadOnlySpan" || ot.sval == "StringBuilder"))) {
+            if (kt.ival != 0 || kt.op != 0 || (!IsIntegralType(kt.sval) && kt.sval != "Range" && kt.sval != "Index")) {
+                string ownName = ot.ival >= 1 ? TyDisplay(ot) : ot.sval;
+                diags.Error("[E2054] no '" + ownName + "' indexer takes an index of type '" + TyDisplay(kt) + "'",
+                    n.line, n.col);
+            }
+            return;
+        }
+        if (ot.ival == 0 && (ot.sval == "Dictionary" || ot.sval == "System.Collections.Generic.Dictionary")
+            && ot.kids.Count == 2) {
+            Node expectedKey = ot.kids[0];
+            if (IsKnownConcreteType(expectedKey) && !IsTypeAssignableSilent(expectedKey, kt, n.b.kind == AK.NullLit())) {
+                diags.Error("[E2054] no 'Dictionary' indexer takes an index of type '" + TyDisplay(kt) + "'",
+                    n.line, n.col);
+            }
+            return;
+        }
+        Node cls = ClassOf(ot);
+        if (cls != null) {
+            int count = 0;
+            Node opIdx = null;
+            Node c = cls;
+            int depth = 0;
+            while (c != null && depth < 64) {
+                for (int i = 0; i < c.kids.Count; i = i + 1) {
+                    Node m = c.kids[i];
+                    if (m.kind == AK.MethodDecl() && (m.sval == "op_index" || m.sval == "get_Item")) {
+                        count = count + 1;
+                        if (opIdx == null) { opIdx = m; }
+                    }
+                }
+                c = binder.FindType(c.sval2);
+                depth = depth + 1;
+            }
+            if (count == 1 && opIdx != null) {
+                int selfOff = HasMod(opIdx, MOD.Static()) ? 1 : 0;
+                Node p0 = ParamAtNode(opIdx, selfOff);
+                if (p0 != null && p0.type != null) {
+                    Node pt0 = binder.SubstOwner(p0.type, ot);
+                    if (IsKnownConcreteType(pt0) && !IsTypeAssignableSilent(pt0, kt, n.b.kind == AK.NullLit())) {
+                        diags.Error("[E2054] no '" + cls.sval + "' indexer takes an index of type '" + TyDisplay(kt) + "'",
+                            n.line, n.col);
+                    }
+                }
+            }
+        }
+    }
+
+    bool IsScalarNoCtorType(string s) {
+        int pc = PrimCat(s);
+        return s == "string" || s == "nint" || s == "nuint"
+            || pc == 1 || pc == 2 || pc == 3 || pc == 5 || pc == 8;
+    }
+
+    void EmitNoMemberError(Node cls, string mname, bool isMethod, int line, int col) {
+        string what = isMethod ? "has no method" : "has no member";
+        if (cls.nsName != null && cls.nsName != "") {
+            diags.Error("[E2084] type '" + cls.nsName + "." + cls.sval + "' " + what + " '" + mname + "'", line, col);
+        } else {
+            diags.Error("[E2085] '" + cls.sval + "' " + what + " '" + mname + "'", line, col);
+        }
+    }
+
+    bool IsRuntimeDispatchedGenericCall(Node call) {
+        if (curClass == null || call == null || call.d == null) { return false; }
+        if (call.d.kind != AK.TypeRef() || call.d.sval != "__typeargs" || call.d.kids.Count == 0) { return false; }
+        bool clsGen = false;
+        for (int i = 0; i < curClass.kids.Count; i = i + 1) {
+            if (curClass.kids[i].kind == AK.TypeParam()) { clsGen = true; break; }
+        }
+        if (!clsGen) { return false; }
+        for (int j = 0; j < call.d.kids.Count; j = j + 1) {
+            if (TypeRefsTypeParam(call.d.kids[j], 0)) { return true; }
+        }
+        return false;
+    }
+
+    bool DeclTypeRefsClassParam(Node cls, Node t, int depth) {
+        if (cls == null || t == null || depth > 16) { return false; }
+        for (int i = 0; i < cls.kids.Count; i = i + 1) {
+            if (cls.kids[i].kind == AK.TypeParam() && cls.kids[i].sval == t.sval) { return true; }
+        }
+        for (int j = 0; j < t.kids.Count; j = j + 1) {
+            if (DeclTypeRefsClassParam(cls, t.kids[j], depth + 1)) { return true; }
+        }
+        return false;
+    }
+
+    void CheckGenericFieldInitializers(Node cls, Node instType) {
+        if (cls == null || cls.fromLib || instType == null || instType.kids.Count == 0) { return; }
+        string key = TyDisplay(instType);
+        if (checkedGenericFieldInits != null) {
+            for (int k = 0; k < checkedGenericFieldInits.Count; k = k + 1) {
+                if (checkedGenericFieldInits[k] == key) { return; }
+            }
+            checkedGenericFieldInits.Add(key);
+        }
+        for (int i = 0; i < cls.kids.Count; i = i + 1) {
+            Node f = cls.kids[i];
+            if (f.kind == AK.FieldDecl() && !HasMod(f, MOD.Static()) && f.b != null && f.type != null
+                && DeclTypeRefsClassParam(cls, f.type, 0)) {
+                Node ft = binder.SubstOwner(f.type, instType);
+                Node vt = binder.SubstOwner(InferType(f.b), instType);
+                int ln = f.b.line > 0 ? f.b.line : f.line;
+                int cl = f.b.col > 0 ? f.b.col : f.col;
+                CheckNarrowing(ft, f.b, vt, "field initializer", ln, cl);
+                CheckAssignable(ft, vt, f.b.kind == AK.NullLit(), "field initializer", ln, cl);
+            }
+        }
+    }
+
+    void CheckBuiltinArgConv(Node expected, Node arg, string ownerDisp, string mname, int argPos) {
+        if (expected == null || arg == null || !IsKnownConcreteType(expected)) { return; }
+        if (arg.kind == AK.NullLit()) {
+            CheckNullValueTypeArg(expected, arg, MkType(ownerDisp), mname, argPos - 1, false);
+            return;
+        }
+        if ((arg.kind == AK.Lambda() || IsMethodGroup(arg))
+            && expected.ival == 0
+            && (binder.IsDelegateName(expected.sval) || expected.sval == "Func"
+                || expected.sval == "Action" || expected.sval == "Predicate")) {
+            return;
+        }
+        Node at = InferType(arg);
+        if (!IsKnownConcreteType(at)) { return; }
+        CheckNarrowing(expected, arg, at, "argument", arg.line, arg.col);
+        if (!IsTypeAssignableSilent(expected, at, false)) {
+            diags.Error("[E2033] cannot convert '" + TyDisplay(at) + "' to '" + TyDisplay(expected)
+                + "' in argument " + argPos + " of '" + ownerDisp + "." + mname
+                + "': no implicit conversion", arg.line, arg.col);
+        }
+    }
+
+    bool CheckBuiltinContainerOrStringCall(Node callee, Node call) {
+        if (callee == null || callee.a == null || call == null) { return false; }
+        if (callee.a.kind == AK.Ident()) {
+            string own = callee.a.sval;
+            if ((own == "string" || own == "String") && callee.sval == "Join" && call.kids.Count == 2
+                && !ScopeHas(own) && (curClass == null || FieldUp(curClass, own) == null)) {
+                Node strTy = MkType("string");
+                Node listStrTy = MkType("List");
+                listStrTy.Add(MkType("string"));
+                Node a0 = call.kids[0];
+                Node a1 = call.kids[1];
+                if (a0 != null && a0.kind != AK.NullLit()) {
+                    Node t0 = InferType(a0);
+                    if (IsKnownConcreteType(t0) && !IsStr(t0)) {
+                        diags.Error("[E2033] cannot convert '" + TyDisplay(t0) + "' to 'string' in argument 1 of '"
+                            + own + ".Join': no implicit conversion", a0.line, a0.col);
+                    }
+                }
+                if (a1 != null) {
+                    Node t1 = InferType(a1);
+                    bool ok1 = t1 != null && t1.ival == 0
+                        && (t1.sval == "List" || t1.sval == "System.Collections.Generic.List")
+                        && t1.kids.Count == 1 && IsStr(t1.kids[0]);
+                    if (a1.kind == AK.NullLit()) {
+                        diags.Error("[E2033] cannot convert 'null' to 'List<string>' in argument 2 of '"
+                            + own + ".Join': no implicit conversion", a1.line, a1.col);
+                    } else if (IsKnownConcreteType(t1) && !ok1) {
+                        diags.Error("[E2033] cannot convert '" + TyDisplay(t1) + "' to 'List<string>' in argument 2 of '"
+                            + own + ".Join': no implicit conversion", a1.line, a1.col);
+                    }
+                }
+                return true;
+            }
+        }
+        Node ot = InferType(callee.a);
+        if (ot == null) { return false; }
+        if (ot.ival >= 1 && callee.sval == "Length" && call.kids.Count == 0) {
+            diags.Error("[E3067] '" + TyDisplay(ot) + ".Length' is a property, not a method: drop the '()'",
+                call.line, call.col);
+            return true;
+        }
+        if (ot.ival != 0) { return false; }
+        if ((ot.sval == "List" || ot.sval == "System.Collections.Generic.List") && ot.kids.Count == 1) {
+            Node elemTy = ot.kids[0];
+            string disp = "List<" + TyDisplay(elemTy) + ">";
+            if ((callee.sval == "Count" || callee.sval == "Capacity") && call.kids.Count == 0) {
+                diags.Error("[E3067] '" + disp + "." + callee.sval + "' is a property, not a method: drop the '()'",
+                    call.line, call.col);
+                return true;
+            }
+            if ((callee.sval == "Add" || callee.sval == "Contains" || callee.sval == "Remove"
+                || callee.sval == "IndexOf" || callee.sval == "LastIndexOf") && call.kids.Count == 1) {
+                CheckBuiltinArgConv(elemTy, call.kids[0], disp, callee.sval, 1);
+                return true;
+            }
+            if (callee.sval == "Insert" && call.kids.Count == 2) {
+                CheckBuiltinArgConv(MkType("int"), call.kids[0], disp, "Insert", 1);
+                CheckBuiltinArgConv(elemTy, call.kids[1], disp, "Insert", 2);
+                return true;
+            }
+            return false;
+        }
+        if ((ot.sval == "Dictionary" || ot.sval == "System.Collections.Generic.Dictionary" || ot.sval == "Dict")
+            && ot.kids.Count == 2) {
+            Node kTy = ot.kids[0];
+            Node vTy = ot.kids[1];
+            string disp = "Dict<" + TyDisplay(kTy) + "," + TyDisplay(vTy) + ">";
+            if (callee.sval == "Count" && call.kids.Count == 0) {
+                diags.Error("[E3067] '" + disp + ".Count' is a property, not a method: drop the '()'",
+                    call.line, call.col);
+                return true;
+            }
+            if (callee.sval == "Add" && call.kids.Count == 2) {
+                CheckBuiltinArgConv(kTy, call.kids[0], disp, "Add", 1);
+                CheckBuiltinArgConv(vTy, call.kids[1], disp, "Add", 2);
+                return true;
+            }
+            if ((callee.sval == "ContainsKey" || callee.sval == "Remove") && call.kids.Count == 1) {
+                CheckBuiltinArgConv(kTy, call.kids[0], disp, callee.sval, 1);
+                return true;
+            }
+            return false;
+        }
+        if ((ot.sval == "string" || ot.sval == "StringBuilder" || ot.sval == "System.Text.StringBuilder")
+            && callee.sval == "Length" && call.kids.Count == 0) {
+            diags.Error("[E3067] '" + ot.sval + ".Length' is a property, not a method: drop the '()'",
+                call.line, call.col);
+            return true;
+        }
+        return false;
+    }
+
+    void CheckConditionalArms(Node n) {
+        if (n == null) { return; }
+        Node ct = InferType(n.a);
+        if (ct != null && ct.ival == 0 && ct.sval == "void") {
+            diags.Error("condition of '?:' cannot be void", n.a.line, n.a.col);
+        }
+        if (n.b == null || n.c == null || n.b.kind == AK.NullLit() || n.c.kind == AK.NullLit()) { return; }
+        Node bt = InferType(n.b);
+        Node ct2 = InferType(n.c);
+        if (!IsKnownConcreteType(bt) || !IsKnownConcreteType(ct2)) { return; }
+        if (curTargetType != null && IsKnownConcreteType(curTargetType)
+            && IsTypeAssignableSilent(curTargetType, bt, false)
+            && IsTypeAssignableSilent(curTargetType, ct2, false)) {
+            return;
+        }
+        if (MergeConditionalTypes(bt, ct2) == null
+            && !IsTypeAssignableSilent(bt, ct2, false)
+            && !IsTypeAssignableSilent(ct2, bt, false)) {
+            diags.Error("[E2063] cannot apply '?:' operator to operands of type '" + TyDisplay(bt)
+                + "' and '" + TyDisplay(ct2) + "': neither converts to the other and they share no common type",
+                n.line, n.col);
         }
     }
 }

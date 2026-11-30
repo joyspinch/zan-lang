@@ -27,6 +27,7 @@ public partial class Checker {
     public Binder binder;
     public Diags diags;
 
+    Node curUnit;
     Node curClass;              // type declaration whose body is being checked
     Node curMethodNode;
     Node curRet;                // return type of the current method (null=void)
@@ -47,11 +48,15 @@ public partial class Checker {
                                 // is only valid inside a catch block)
     List<string> scopeName;     // value names currently in scope
     List<Node> scopeType;       // parallel declared/inferred types (may be null)
+    List<string> checkedGenericFieldInits;
     List<Node> scopeByRef;      // ref/out parameter declaration, null for other bindings
     List<int> scopeLambdaDepth; // lambda nesting where each binding was declared
     int lambdaDepth;
                                 // (InferType re-runs on one node many times)
     public int inCallArgs;
+    bool inCtor;
+    bool inNoRuntime;
+    bool lastOverloadMismatch;
     bool workspaceDiagnostics;
     bool lspMode;
 
@@ -63,8 +68,16 @@ public partial class Checker {
         scopeByRef = new List<Node>(); scopeLambdaDepth = new List<int>();
         lambdaDepth = 0;
         inCallArgs = 0;
+        inCtor = false;
+        inNoRuntime = false;
+        lastOverloadMismatch = false;
         workspaceDiagnostics = false;
         lspMode = false;
+    }
+
+    void NoRuntimeReject(string what, int ln, int cl) {
+        if (!inNoRuntime) { return; }
+        diags.Error("[E2000] " + what + " is not allowed in a [NoRuntime] method", ln, cl);
     }
 
     public bool IsTreeLambda(Node n) {
@@ -156,34 +169,66 @@ public partial class Checker {
         if (m == null) { m = binder.FindMethod(owner, "set_" + name); }
         CheckSelectedInternalAccess(owner, m, at);
     }
+    bool IsNestedInsideType(Node inner, Node outer) {
+        if (inner == null || outer == null) { return false; }
+        if (SameDeclaringType(inner, outer)) { return true; }
+        if (outer.sval == "") { return false; }
+        return inner.sval.StartsWith(outer.sval + ".") || inner.sval.StartsWith(outer.sval + "_");
+    }
     // Overload resolution must check the selected declaration, never a second
     // name-only lookup which can choose a different overload's visibility.
     void CheckSelectedInternalAccess(Node owner, Node m, Node at) {
-        if (owner == null || curClass == null || SameDeclaringType(owner, curClass)) { return; }
+        if (owner == null || curClass == null || IsNestedInsideType(curClass, owner)) { return; }
         if (m == null) { return; }
-        if (lspMode) {
-            if (HasMod(m, MOD.Private())) {
-                diags.Error("'" + owner.sval + "." + VisibilityMemberName(m)
-                    + "' is private and cannot be accessed from '" + curClass.sval + "'",
+        if (at != null && at.kind == AK.MemberAccess() && at.a != null && at.a.kind == AK.Index()) {
+            Node idxObjTy = InferType(at.a.a);
+            if (idxObjTy != null && idxObjTy.ival == 0 && idxObjTy.sval == "List") { return; }
+        }
+        if (HasMod(m, MOD.Private())) {
+            string mname = m.kind == AK.CtorDecl() ? owner.sval : VisibilityMemberName(m);
+            diags.Error("[E2002] '" + owner.sval + "." + mname
+                + "' is private and cannot be accessed from '" + curClass.sval + "'",
+                at.line, at.col);
+            return;
+        }
+        if (HasMod(m, MOD.Protected()) && !HasMod(m, MOD.Internal())) {
+            if (!DerivesFromName(curClass.sval, owner.sval)) {
+                string mname = m.kind == AK.CtorDecl() ? owner.sval : VisibilityMemberName(m);
+                diags.Error("[E2003] '" + owner.sval + "." + mname
+                    + "' is protected and cannot be accessed from '" + curClass.sval + "'",
                     at.line, at.col);
-                return;
             }
-            if (HasMod(m, MOD.Protected())) {
-                if (!DerivesFromName(curClass.sval, owner.sval)) {
-                    diags.Error("'" + owner.sval + "." + VisibilityMemberName(m)
-                        + "' is protected and cannot be accessed from '" + curClass.sval + "'",
-                        at.line, at.col);
-                }
-                return;
-            }
+            return;
         }
         if (!HasMod(m, MOD.Internal())) { return; }
-        string name = m.sval;
+        if (HasMod(m, MOD.Protected()) && DerivesFromName(curClass.sval, owner.sval)) { return; }
+        string name = VisibilityMemberName(m);
         string ons = owner.nsName != null ? owner.nsName : "";
         string cns = curClass.nsName != null ? curClass.nsName : "";
         if (ModuleOf(ons) == ModuleOf(cns)) { return; }
         string from = cns != "" ? cns : curClass.sval;
-        diags.Error("'" + owner.sval + "." + name + "' is internal to '" + ons + "' and cannot be accessed from '" + from + "'", at.line, at.col);
+        diags.Error("[E2004] '" + owner.sval + "." + name + "' is internal to '" + ons + "' and cannot be accessed from '" + from + "'", at.line, at.col);
+    }
+    void CheckModuleInternalOnly(Node owner, Node m, Node at) {
+        if (owner == null || curClass == null || m == null || IsNestedInsideType(curClass, owner)) { return; }
+        if (!HasMod(m, MOD.Internal())) { return; }
+        if (HasMod(m, MOD.Protected()) && DerivesFromName(curClass.sval, owner.sval)) { return; }
+        string name = VisibilityMemberName(m);
+        string ons = owner.nsName != null ? owner.nsName : "";
+        string cns = curClass.nsName != null ? curClass.nsName : "";
+        if (ModuleOf(ons) == ModuleOf(cns)) { return; }
+        string from = cns != "" ? cns : curClass.sval;
+        diags.Error("[E2004] '" + owner.sval + "." + name + "' is internal to '" + ons + "' and cannot be accessed from '" + from + "'", at.line, at.col);
+    }
+    void CheckInternalOnlyByName(Node cls, string name, Node at) {
+        if (cls == null || curClass == null) { return; }
+        Node owner = OwnerUp(cls, name);
+        if (owner == null || SameDeclaringType(owner, curClass)) { return; }
+        Node m = binder.FindField(owner, name);
+        if (m == null) { m = binder.FindMethod(owner, name); }
+        if (m == null) { m = binder.FindMethod(owner, "get_" + name); }
+        if (m == null) { m = binder.FindMethod(owner, "set_" + name); }
+        CheckModuleInternalOnly(owner, m, at);
     }
     // Receiver written as a bare type name (`Core.Tag()` / `Core.count`): the
     // checker cannot infer it as a value, so resolve it as a type for the
@@ -386,6 +431,7 @@ public partial class Checker {
         // the element's members are not the array's members (`pts.Length` is
         // the array's own, `pts.Foo` is not `Point`'s either)
         if (t.ival >= 1) { return null; }
+        if (TypeParamInScope(t.sval)) { return null; }
         Node d = binder.FindType(t.sval);
         if (d != null && (d.kind == AK.ClassDecl() || d.kind == AK.StructDecl())) { return d; }
         if (t.sval == "Exception" || t.sval == "InvalidCastException"
@@ -528,6 +574,7 @@ public partial class Checker {
     // and it cannot tell `OnMessage(MessageHandler)` from
     // `OnMessage(string)` either -- only the argument type can.
     Node MethodUpCall(Node cls, string name, Node call, Node receiver) {
+        lastOverloadMismatch = false;
         if (cls == null) { return null; }
         List<Node> cands = new List<Node>();
         Node c = cls;
@@ -553,11 +600,15 @@ public partial class Checker {
         Node recvTy = null;
         int i = 0;
         while (i < cands.Count) {
-            if (AcceptsArgcOf(cands[i], argc) && MethodGroupArgsFit(cands[i], call, receiver)) { fit.Add(cands[i]); }
+            if (AcceptsArgcOfMode(cands[i], argc, false) && MethodGroupArgsFit(cands[i], call, receiver)) { fit.Add(cands[i]); }
             i = i + 1;
         }
         if (fit.Count > 0) {
-            if (fit.Count == 1) { return fit[0]; }
+            bool isConvertToString = (cls.sval == "Convert"
+                || (cls.fromLib && cls.nsName == "System"
+                    && (cls.sval == "System_Convert" || cls.sval.StartsWith("Convert_"))))
+                && name == "ToString";
+            if (fit.Count == 1 && !isConvertToString) { return fit[0]; }
             Node pick = fit[0];
             int best = CallScore(fit[0], call, receiver);
             i = 1;
@@ -565,6 +616,13 @@ public partial class Checker {
                 int s = CallScore(fit[i], call, receiver);
                 if (s > best) { best = s; pick = fit[i]; }
                 i = i + 1;
+            }
+            if (isConvertToString) {
+                return best >= 4 ? pick : null;
+            }
+            if (best <= -1000000) {
+                lastOverloadMismatch = true;
+                return null;
             }
             return pick;
         }
@@ -577,7 +635,7 @@ public partial class Checker {
                 Node iface = binder.FindType(baseIf);
                 if (iface != null) {
                     Node im = MethodUpCall(iface, name, call, receiver);
-                    if (im != null && AcceptsArgcOf(im, argc)) { return im; }
+                    if (im != null && AcceptsArgcOfMode(im, argc, false)) { return im; }
                 }
                 ii = ii + 1;
             }
@@ -605,19 +663,118 @@ public partial class Checker {
         if (cands.Count > 0) { return cands[0]; }
         return null;
     }
+    bool ScalarConvIncompatible(Node pty, Node aty) {
+        if (pty == null || aty == null) { return false; }
+        if (pty.ival != 0 || aty.ival != 0 || pty.op != 0 || aty.op != 0) { return false; }
+        if (pty.sval == "" || aty.sval == "" || pty.sval == "var" || aty.sval == "var") { return false; }
+        if (binder.IsTypeParam(pty.sval) || binder.IsTypeParam(aty.sval)) { return false; }
+        int pc = PrimCat(pty.sval);
+        int ac = PrimCat(aty.sval);
+        if (pc == 0 || pc == 7 || ac == 0 || ac == 7) { return false; }
+        if ((pc == 4) != (ac == 4)) { return true; }
+        if ((pc == 3) != (ac == 3)) { return true; }
+        if ((pc == 8 && ac == 2) || (pc == 2 && ac == 8)) { return true; }
+        return false;
+    }
+
+    Node InferLambdaBodyWithParam(Node lam, Node paramTy) {
+        if (lam == null || lam.a == null) { return null; }
+        Node lp = null;
+        int lcnt = 0;
+        for (int i = 0; i < lam.kids.Count; i = i + 1) {
+            if (lam.kids[i].kind == AK.Param()) {
+                lp = lam.kids[i];
+                lcnt = lcnt + 1;
+            }
+        }
+        Node bindTy = paramTy;
+        if (lp != null && lp.type != null && lp.type.sval != "" && lp.type.sval != "var") {
+            bindTy = lp.type;
+        }
+        if (lcnt != 1 || lp == null || bindTy == null || binder.IsTypeParam(bindTy.sval)) {
+            return InferType(lam.a);
+        }
+        int mark = ScopeMark();
+        ScopeAdd(lp.sval, bindTy);
+        Node res = InferType(lam.a);
+        ScopeTrim(mark);
+        return res;
+    }
+
     // How well the candidate's parameter types match the call's arguments:
+    bool ScoreTypeRefsTypeParam(Node t, int depth) {
+        if (t == null || depth > 4) { return false; }
+        if (binder.IsTypeParam(t.sval)) { return true; }
+        int i = 0;
+        while (i < t.kids.Count) {
+            if (ScoreTypeRefsTypeParam(t.kids[i], depth + 1)) { return true; }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    Node ScoreDelegateFirstParam(Node pty) {
+        if (pty == null) { return null; }
+        if (pty.sval == "Func") { return pty.kids.Count >= 2 ? pty.kids[0] : null; }
+        if (pty.sval == "Action" || pty.sval == "Predicate") { return pty.kids.Count >= 1 ? pty.kids[0] : null; }
+        Node delDecl = binder.FindDelegate(pty.sval);
+        if (delDecl == null) { return null; }
+        Node p0 = ParamAtNode(delDecl, 0);
+        return p0 != null ? binder.SubstOwner(p0.type, pty) : null;
+    }
+
+    Node ScoreDelegateReturnType(Node pty) {
+        if (pty == null) { return null; }
+        if (pty.sval == "Func" && pty.kids.Count > 0) { return pty.kids[pty.kids.Count - 1]; }
+        if (pty.sval == "Predicate") { return MkType("bool"); }
+        if (pty.sval == "Action") { return MkType("void"); }
+        Node delDecl = binder.FindDelegate(pty.sval);
+        if (delDecl == null || delDecl.type == null) { return null; }
+        return binder.SubstOwner(delDecl.type, pty);
+    }
+
     // +4 for an exact type match, -1 for a known mismatch (an implicit
     // conversion may still apply, so a mismatch only ranks the candidate
     // lower). Unknown types are neutral.
     int CallScore(Node cand, Node call, Node receiver) {
         if (cand == null || call == null) { return 0; }
+        int paramCount = 0;
+        Node lastParam = null;
+        for (int pi = 0; pi < cand.kids.Count; pi = pi + 1) {
+            if (cand.kids[pi].kind == AK.Param()) {
+                lastParam = cand.kids[pi];
+                paramCount = paramCount + 1;
+            }
+        }
+        bool hasParams = lastParam != null && lastParam.op == 1;
         int score = 0;
         int a = 0;
         while (a < call.kids.Count) {
-            Node p = ParamAtNode(cand, a);
+            Node p = (hasParams && a >= paramCount - 1) ? lastParam : ParamAtNode(cand, a);
             if (p == null) { break; }
-            Node pty = p.type;
+            int pIdx = (hasParams && a >= paramCount - 1) ? (paramCount - 1) : a;
+            Node pty = CallParamType(cand, call, pIdx, receiver);
+            if (pty == null) { pty = p.type; }
             Node arg = call.kids[a];
+            if (hasParams && a >= paramCount - 1 && pty != null && pty.ival >= 1) {
+                bool passArrayDirect = false;
+                if (a == paramCount - 1 && call.kids.Count == paramCount && arg != null) {
+                    if (arg.kind == AK.NullLit()) { passArrayDirect = true; }
+                    else {
+                        Node preAty = InferType(arg);
+                        if (preAty != null && preAty.ival == pty.ival && IsTypeAssignableSilent(pty, preAty, false)) {
+                            passArrayDirect = true;
+                        }
+                    }
+                }
+                if (!passArrayDirect) {
+                    Node elemPty = MkType(pty.sval);
+                    elemPty.ival = pty.ival - 1;
+                    elemPty.op = pty.elemNullable ? 1 : 0;
+                    elemPty.kids = pty.kids;
+                    pty = elemPty;
+                }
+            }
             if (arg != null && arg.kind == AK.Lambda()) {
                 if (IsTreeLambda(arg)) {
                     if (pty != null && (pty.sval == "ExprNode" || pty.sval == "System.Linq.ExprNode"
@@ -633,15 +790,23 @@ public partial class Checker {
                 if (pty != null && (pty.sval.StartsWith("Func") || pty.sval.StartsWith("Action")
                     || pty.sval.StartsWith("Predicate") || binder.IsDelegateName(pty.sval))) {
                     score = score + 8;
-                    if (pty.sval == "Func" && pty.kids.Count > 0 && arg.a != null) {
-                        Node retType = pty.kids[pty.kids.Count - 1];
-                        Node lrt = InferType(arg.a);
-                        if (lrt != null && lrt.sval == retType.sval) { score = score + 4; }
+                    Node retType = ScoreDelegateReturnType(pty);
+                    if (retType != null && retType.sval != "void" && arg.a != null) {
+                        Node inTy = ScoreDelegateFirstParam(pty);
+                        Node lrt = InferLambdaBodyWithParam(arg, inTy);
+                        if (lrt != null && lrt.sval != "" && retType.sval != "") {
+                            if (lrt.sval == retType.sval && lrt.ival == retType.ival && lrt.op == retType.op) {
+                                score = score + 4;
+                            } else if (!ScoreTypeRefsTypeParam(retType, 0) && !ScoreTypeRefsTypeParam(lrt, 0)
+                                       && !IsTypeAssignableSilent(retType, lrt, false)) {
+                                return -1000000;
+                            }
+                        }
                     }
                 } else if (pty != null && (pty.sval == "ExprNode" || pty.sval.StartsWith("Expr"))) {
                     score = score + 2;
                 } else if (pty != null && (pty.sval == "string" || PrimCat(pty.sval) != 0)) {
-                    score = score - 10;
+                    return -1000000;
                 }
             } else if (arg != null && arg.kind == AK.NullLit()) {
                 if (pty != null) {
@@ -657,20 +822,38 @@ public partial class Checker {
                 score = score + 4;
             } else {
                 Node aty = InferType(arg);
-                if (pty != null && aty != null && pty.sval != "" && aty.sval != "") {
-                    if (pty.sval == aty.sval) { score = score + 4; }
-                    else {
-                        int pc2 = PrimCat(pty.sval);
-                        int ac2 = PrimCat(aty.sval);
-                        if (pc2 != 0 && ac2 != 0 && pc2 != ac2) { score = score - 1; }
-                        // A scalar reaching a class parameter needs the
-                        // implicit-constructor conversion (`new P(arg)`): rank
-                        // it below any numeric widening, so `F(Big)` /
-                        // `F(long)` called with an int picks `long` like the
-                        // C host (web3_foundation_suite: BalanceOf(.., 42)).
-                        if (pc2 == 0 && (ac2 == 1 || ac2 == 3 || ac2 == 5 || ac2 == 6)) {
-                            Node pcls = binder.FindType(pty.sval);
-                            if (pcls != null && pcls.kind == AK.ClassDecl()) { score = score - 3; }
+                if (pty != null && aty != null && pty.sval != "" && aty.sval != ""
+                    && pty.sval != "var" && aty.sval != "var") {
+                    if (binder.IsTypeParam(pty.sval) || binder.IsTypeParam(aty.sval)) {
+                        a = a + 1;
+                        continue;
+                    }
+                    if (pty.sval == aty.sval && pty.ival == aty.ival && pty.op == aty.op) {
+                        if (pty.kids.Count > 0 && aty.kids.Count == pty.kids.Count) {
+                            if (binder.SameType(pty, aty)) { score = score + 8; }
+                            else if (InvariantTypeArgMismatch(pty, aty)) { return -1000000; }
+                            else { score = score + 6; }
+                        } else {
+                            score = score + 4;
+                        }
+                    } else if (pty.op == 1 && aty.op == 0 && pty.ival == 0 && aty.ival == 0 && pty.sval == aty.sval) {
+                        score = score + 2;
+                    } else if ((pty.sval == "nint" && pty.ival == 0 && (aty.sval == "string" || aty.ival >= 1))
+                               || (aty.sval == "nint" && aty.ival == 0 && pty.sval == "string" && pty.ival == 0)) {
+                        score = score + 0;
+                    } else if (ScalarConvIncompatible(pty, aty)) {
+                        return -1000000;
+                    } else {
+                        int pc2 = pty.ival == 0 && pty.op == 0 ? PrimCat(pty.sval) : 0;
+                        int ac2 = aty.ival == 0 && aty.op == 0 ? PrimCat(aty.sval) : 0;
+                        if (pc2 != 0 && pc2 != 7 && ac2 != 0 && ac2 != 7) {
+                            if (pc2 != ac2) { score = score - 1; }
+                        } else if (IsTypeAssignableSilent(pty, aty, false)) {
+                            score = score + 2;
+                        } else if (HasImplicitSingleArgCtor(pty, aty)) {
+                            score = score - 3;
+                        } else if (!ScoreTypeRefsTypeParam(pty, 0) && !ScoreTypeRefsTypeParam(aty, 0)) {
+                            return -1000000;
                         }
                     }
                 }
@@ -694,7 +877,7 @@ public partial class Checker {
     }
     // Does this one method take `argc` positional arguments? A `params` tail
     // takes the arguments the fixed parameters do not.
-    bool AcceptsArgcOf(Node m, int argc) {
+    bool AcceptsArgcOfMode(Node m, int argc, bool asExt) {
         int tot = 0; int req = 0; int j = 0;
         Node lastP = null;
         while (j < m.kids.Count) {
@@ -705,7 +888,7 @@ public partial class Checker {
             }
             j = j + 1;
         }
-        if (m.ival == 1) {
+        if (asExt && m.ival == 1) {
             tot = tot - 1;
             req = req - 1;
             if (req < 0) { req = 0; }
@@ -714,6 +897,10 @@ public partial class Checker {
         if (lastP != null && lastP.op == 1 && argc >= req - 1) { return true; }
         if ((m.mods & MOD.Variadic()) != 0 && argc >= req) { return true; }
         return false;
+    }
+
+    bool AcceptsArgcOf(Node m, int argc) {
+        return AcceptsArgcOfMode(m, argc, m != null && m.ival == 1);
     }
     // True if some method named `name` (up the base chain) can accept `argc`
     // positional arguments, or if any candidate is an extension method (whose
@@ -770,7 +957,7 @@ public partial class Checker {
         string n = t.sval;
         int pc = PrimCat(n);
         if ((pc >= 1 && pc <= 3) || pc == 5 || pc == 6 || pc == 8) { return true; }
-        if (n == "Span" || n == "ReadOnlySpan") { return true; }
+        if (n == "Span" || n == "ReadOnlySpan" || n == "InlineArray" || (n == "Vec" && t.kids.Count >= 2)) { return true; }
         Node d = binder.FindType(n);
         return d != null && (d.kind == AK.StructDecl() || d.kind == AK.EnumDecl());
     }
@@ -790,6 +977,8 @@ public partial class Checker {
     }
 
     public void CheckLsp(Node unit, bool workspace) {
+        curUnit = unit;
+        checkedGenericFieldInits = new List<string>();
         ResolvePartialBases(unit);
         ResolveLspInheritance(unit);
         workspaceDiagnostics = workspace;
@@ -800,8 +989,168 @@ public partial class Checker {
     }
 
     public void Check(Node unit) {
+        curUnit = unit;
+        checkedGenericFieldInits = new List<string>();
         ResolvePartialBases(unit);
+        ResolveLspInheritance(unit);
+        CheckUnitDeclCollisions(unit);
+        CheckStructCycles(unit);
+        CheckClassStrongCycles(unit);
         CheckClasses(unit);
+    }
+
+    bool IsHardcodedBuiltinTypeName(string s) {
+        return binder.IsPrimitive(s) || s == "void" || s == "object" || s == "string"
+            || s == "decimal" || s == "nint" || s == "List" || s == "Dict" || s == "Dictionary"
+            || s == "StringBuilder" || s == "Span" || s == "ReadOnlySpan" || s == "TypeInfo"
+            || s == "Task" || s == "Func" || s == "Action";
+    }
+
+    bool HasUnitExternMethod(string name) {
+        if (curUnit == null || name == "") { return false; }
+        for (int i = 0; i < curUnit.kids.Count; i = i + 1) {
+            Node d = curUnit.kids[i];
+            if (d == null || (d.kind != AK.ClassDecl() && d.kind != AK.StructDecl())) { continue; }
+            for (int j = 0; j < d.kids.Count; j = j + 1) {
+                Node m = d.kids[j];
+                if (m.kind == AK.MethodDecl() && m.sval == name && HasMod(m, MOD.Extern())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    Node FindUnitExternMethod(string name, int argc) {
+        if (curUnit == null || name == "") { return null; }
+        for (int i = 0; i < curUnit.kids.Count; i = i + 1) {
+            Node d = curUnit.kids[i];
+            if (d == null || (d.kind != AK.ClassDecl() && d.kind != AK.StructDecl())) { continue; }
+            for (int j = 0; j < d.kids.Count; j = j + 1) {
+                Node m = d.kids[j];
+                if (m.kind == AK.MethodDecl() && m.sval == name && HasMod(m, MOD.Extern())
+                    && AcceptsArgcOfMode(m, argc, false)) {
+                    return m;
+                }
+            }
+        }
+        return null;
+    }
+
+    void CheckUnitDeclCollisions(Node unit) {
+        for (int i = 0; i < unit.kids.Count; i = i + 1) {
+            Node d = unit.kids[i];
+            if (d == null || d.fromLib || d.sval == "") { continue; }
+            int k = d.kind;
+            if (k != AK.ClassDecl() && k != AK.StructDecl() && k != AK.EnumDecl() && k != AK.DelegateDecl()) {
+                continue;
+            }
+            string bare = d.sval;
+            int dot = bare.LastIndexOf(".");
+            if (dot >= 0 && dot + 1 < bare.Length) { bare = bare.Substring(dot + 1, bare.Length - dot - 1); }
+            if (k == AK.DelegateDecl() && (bare == "Func" || bare == "Action")) { continue; }
+            if (IsHardcodedBuiltinTypeName(bare)) {
+                diags.Error("[E1009] type declaration '" + bare + "' collides with a built-in type name",
+                    d.line, d.col);
+            }
+        }
+    }
+
+    bool SameSigParamTypes(Node a, Node b) {
+        int ai = 0; int bi = 0;
+        while (true) {
+            while (ai < a.kids.Count && a.kids[ai].kind != AK.Param()) { ai = ai + 1; }
+            while (bi < b.kids.Count && b.kids[bi].kind != AK.Param()) { bi = bi + 1; }
+            if (ai >= a.kids.Count && bi >= b.kids.Count) { return true; }
+            if (ai >= a.kids.Count || bi >= b.kids.Count) { return false; }
+            Node pa = a.kids[ai]; Node pb = b.kids[bi];
+            if (pa.ival != pb.ival || !binder.SameType(pa.type, pb.type)) { return false; }
+            ai = ai + 1; bi = bi + 1;
+        }
+    }
+
+    int CountTypeParamsOn(Node d) {
+        if (d == null) { return 0; }
+        int n = 0;
+        for (int i = 0; i < d.kids.Count; i = i + 1) {
+            if (d.kids[i].kind == AK.TypeParam()) { n = n + 1; }
+        }
+        return n;
+    }
+
+    void CheckTypeParamConstraintsOn(Node d) {
+        if (d == null) { return; }
+        for (int i = 0; i < d.kids.Count; i = i + 1) {
+            Node tp = d.kids[i];
+            if (tp.kind != AK.TypeParam()) { continue; }
+            for (int k = 0; k < tp.kids.Count; k = k + 1) {
+                CheckType(tp.kids[k]);
+            }
+        }
+    }
+
+    void CheckClassMemberContracts(Node cls) {
+        if (cls.fromLib) { return; }
+        bool clsHasTp = CountTypeParamsOn(cls) > 0;
+        for (int i = 0; i < cls.kids.Count; i = i + 1) {
+            Node m = cls.kids[i];
+            if (m == null) { continue; }
+            if (HasMod(m, MOD.ModuleInit())) {
+                if (m.kind != AK.MethodDecl()) {
+                    diags.Error("[E2151] [ModuleInitializer] can only be applied to static parameterless void methods",
+                        m.line, m.col);
+                } else {
+                    bool bad = !HasMod(m, MOD.Static()) || HasMod(m, MOD.Async())
+                        || HasMod(m, MOD.Abstract()) || HasMod(m, MOD.Extern())
+                        || ParamCountOf(m) > 0 || (m.type != null && m.type.sval != "void")
+                        || CountTypeParamsOn(m) > 0 || clsHasTp;
+                    if (bad) {
+                        diags.Error("[E2151] module initializer '" + m.sval
+                            + "' must be a non-generic, non-async, non-abstract, non-extern static parameterless void method on a non-generic type",
+                            m.line, m.col);
+                    }
+                }
+            }
+            if (m.kind == AK.MethodDecl() && HasMod(m, MOD.Extern()) && !HasMod(m, MOD.Static())) {
+                diags.Error("[E2013] extern method '" + m.sval
+                    + "' must be static; a native function has no receiver, so drop 'extern' or mark it 'static'",
+                    m.line, m.col);
+            }
+            if (m.sval == "" || m.sval.StartsWith("get_") || m.sval.StartsWith("set_") || m.sval.StartsWith("op_")) {
+                if (m.kind != AK.CtorDecl()) { continue; }
+            }
+            for (int j = 0; j < i; j = j + 1) {
+                Node prev = cls.kids[j];
+                if (prev == null) { continue; }
+                if (m.kind == AK.CtorDecl() && prev.kind == AK.CtorDecl()) {
+                    if (HasMod(m, MOD.Static()) == HasMod(prev, MOD.Static()) && SameSigParamTypes(m, prev)) {
+                        diags.Error("[E1004] duplicate constructor in '" + cls.sval
+                            + "': a constructor with the same parameter types is already declared",
+                            m.line, m.col);
+                        break;
+                    }
+                    continue;
+                }
+                if (prev.sval == "" || prev.sval != m.sval) { continue; }
+                if (prev.sval.StartsWith("get_") || prev.sval.StartsWith("set_") || prev.sval.StartsWith("op_")) { continue; }
+                bool mCode = m.kind == AK.MethodDecl();
+                bool pCode = prev.kind == AK.MethodDecl();
+                bool mData = m.kind == AK.FieldDecl();
+                bool pData = prev.kind == AK.FieldDecl();
+                if ((mCode && pData) || (mData && pCode)) {
+                    diags.Error("[E1000] '" + m.sval + "' is declared both as a field and as a method in '"
+                        + cls.sval + "'; give one of them a different name", m.line, m.col);
+                    break;
+                }
+                if (mCode && pCode && CountTypeParamsOn(m) == CountTypeParamsOn(prev) && SameSigParamTypes(m, prev)) {
+                    if ((HasMod(m, MOD.Partial()) && (m.d == null || prev.d == null))) { continue; }
+                    diags.Error("[E1003] duplicate method '" + m.sval + "' in '" + cls.sval
+                        + "': a method with the same parameter types is already declared",
+                        m.line, m.col);
+                    break;
+                }
+            }
+        }
     }
 
     void CheckClasses(Node unit) {
@@ -830,6 +1179,8 @@ public partial class Checker {
                 ii = ii + 1;
             }
         }
+        CheckTypeParamConstraintsOn(cls);
+        CheckClassMemberContracts(cls);
         CheckInheritanceContracts(cls);
         int i = 0;
         while (i < cls.kids.Count) {
@@ -851,15 +1202,21 @@ public partial class Checker {
                     curMethodNode = savedMethod; curRet = savedRet; lambdaDepth = savedLambdaDepth;
                     scopeName = savedNames; scopeType = savedTypes;
                     scopeByRef = savedRefs; scopeLambdaDepth = savedDepths;
-                } else if (m.b != null && m.type != null && m.type.kids.Count > 0) {
+                } else if (m.b != null && m.type != null) {
                     List<string> savedNames = scopeName; List<Node> savedTypes = scopeType;
                     List<Node> savedRefs = scopeByRef; List<int> savedDepths = scopeLambdaDepth;
+                    Node savedTarget = curTargetType; bool savedStatic = curStatic;
                     scopeName = new List<string>(); scopeType = new List<Node>();
                     scopeByRef = new List<Node>(); scopeLambdaDepth = new List<int>();
+                    curTargetType = m.type; curStatic = HasMod(m, MOD.Static());
+                    CheckExpr(m.b);
                     Node ft = InferType(m.b);
+                    curTargetType = savedTarget; curStatic = savedStatic;
                     scopeName = savedNames; scopeType = savedTypes;
                     scopeByRef = savedRefs; scopeLambdaDepth = savedDepths;
-                    if (ft != null && ft.sval == m.type.sval && ft.kids.Count == m.type.kids.Count
+                    CheckNarrowing(m.type, m.b, ft, "field initializer", m.b.line, m.b.col);
+                    bool emittedInvariance = false;
+                    if (m.type.kids.Count > 0 && ft != null && ft.sval == m.type.sval && ft.kids.Count == m.type.kids.Count
                         && m.type.sval != "Func" && m.type.sval != "Action" && m.type.sval != "Predicate"
                         && m.type.sval != "Task" && m.type.sval != "ValueTask" && m.type.sval != "IEnumerable") {
                         int gi = 0;
@@ -876,10 +1233,14 @@ public partial class Checker {
                                 diags.Error("[E2108] cannot convert '" + TyDisplay(ft) + "' to '"
                                     + TyDisplay(m.type) + "' in field initializer: generic type arguments are invariant and must match exactly",
                                     m.b.line, m.b.col);
+                                emittedInvariance = true;
                                 break;
                             }
                             gi = gi + 1;
                         }
+                    }
+                    if (!emittedInvariance) {
+                        CheckAssignable(m.type, ft, m.b.kind == AK.NullLit(), "field initializer", m.b.line, m.b.col);
                     }
                 }
             }
@@ -890,8 +1251,33 @@ public partial class Checker {
         curClass = null;
     }
 
+    Node ResolveCtorInitTarget(Node targetClass, Node init) {
+        if (targetClass == null || init == null) { return null; }
+        int argc = init.kids.Count;
+        Node best = null;
+        int bestScore = -2000000;
+        Node fallback = null;
+        int i = 0;
+        while (i < targetClass.kids.Count) {
+            Node c = targetClass.kids[i];
+            if (c != null && c.kind == AK.CtorDecl() && !HasMod(c, MOD.Static())
+                && AcceptsArgcOfMode(c, argc, false)) {
+                if (fallback == null) { fallback = c; }
+                int sc = CallScore(c, init, null);
+                if (sc > bestScore) { bestScore = sc; best = c; }
+            }
+            i = i + 1;
+        }
+        return best != null ? best : fallback;
+    }
+
     void CheckMethod(Node m, bool ctor) {
         curMethodNode = m;
+        bool prevCtor = inCtor;
+        bool prevNoRt = inNoRuntime;
+        inCtor = ctor;
+        inNoRuntime = HasMod(m, MOD.NoRuntime());
+        CheckTypeParamConstraintsOn(m);
         if (m.type != null) { CheckSignatureType(m.type); }
         scopeName = new List<string>(); scopeType = new List<Node>();
         scopeByRef = new List<Node>(); scopeLambdaDepth = new List<int>();
@@ -908,9 +1294,22 @@ public partial class Checker {
         }
         curRet = bodyRet;
         curStatic = !ctor && HasMod(m, MOD.Static());
+        if (curClass != null) {
+            int ci = 0;
+            while (ci < curClass.kids.Count) {
+                Node ctp = curClass.kids[ci];
+                if (ctp.kind == AK.TypeParam() && (ctp.mods & 8) != 0 && !ScopeHas(ctp.sval)) {
+                    ScopeAdd(ctp.sval, MkType("int"));
+                }
+                ci = ci + 1;
+            }
+        }
         int i = 0;
         while (i < m.kids.Count) {
             Node p = m.kids[i];
+            if (p.kind == AK.TypeParam() && (p.mods & 8) != 0 && !ScopeHas(p.sval)) {
+                ScopeAdd(p.sval, MkType("int"));
+            }
             if (p.kind == AK.Param()) {
                 CheckSignatureType(p.type);
                 if (ScopeHas(p.sval)) {
@@ -924,25 +1323,56 @@ public partial class Checker {
             Node init = m.c != null ? m.c : m.b;
             if (init != null) {
                 Node targetClass = m.c != null ? curClass : binder.FindType(curClass.sval2);
-                Node target = binder.FindCtorArity(targetClass, init.kids.Count);
-                if (target == null) { target = binder.FindCtor(targetClass); }
                 int savedInCall = inCallArgs;
                 inCallArgs = inCallArgs + 1;
+                int preAi = 0;
+                while (preAi < init.kids.Count) {
+                    if (init.kids[preAi] != null && init.kids[preAi].kind != AK.Lambda()) {
+                        CheckExpr(init.kids[preAi]);
+                    }
+                    preAi = preAi + 1;
+                }
+                Node target = ResolveCtorInitTarget(targetClass, init);
+                if (targetClass != null && target == null) {
+                    bool implicitDefault = init.kids.Count == 0 && binder.FindCtor(targetClass) == null;
+                    if (!implicitDefault) {
+                        int ln = init.line > 0 ? init.line : m.line;
+                        int cl = init.col > 0 ? init.col : m.col;
+                        diags.Error("[E2018] no constructor of '" + targetClass.sval + "' takes "
+                            + init.kids.Count + " argument(s); a class that declares constructors has no implicit parameterless one",
+                            ln, cl);
+                    }
+                }
+                if (target != null) { CheckSelectedInternalAccess(targetClass, target, init); }
                 int ai = 0;
                 // Only arguments: base/this is a constructor initializer,
                 // not an ordinary method callee. The body is checked below.
                 while (ai < init.kids.Count) {
                     Node savedTarget = curTargetType;
-                    curTargetType = target != null ? NthParamType(target, ai) : null;
-                    CheckExpr(init.kids[ai]);
-                    curTargetType = savedTarget;
+                    Node pt = target != null ? NthParamType(target, ai) : null;
+                    if (init.kids[ai] != null && init.kids[ai].kind == AK.Lambda()) {
+                        curTargetType = pt;
+                        CheckExpr(init.kids[ai]);
+                        curTargetType = savedTarget;
+                    }
+                    if (pt != null && init.kids[ai] != null) {
+                        Node aty = InferType(init.kids[ai]);
+                        CheckNarrowing(pt, init.kids[ai], aty, "argument " + (ai + 1) + " of '" + targetClass.sval + "' constructor",
+                            init.kids[ai].line, init.kids[ai].col);
+                        CheckAssignable(pt, aty, init.kids[ai].kind == AK.NullLit(),
+                            "argument " + (ai + 1) + " of '" + targetClass.sval + "' constructor",
+                            init.kids[ai].line, init.kids[ai].col);
+                    }
                     ai = ai + 1;
                 }
                 inCallArgs = savedInCall;
             }
         }
         CheckStmt(m.d);
+        if (curClass == null || !curClass.fromLib) { CheckDefiniteAssignment(m); }
         CheckAwaits(m);
+        inCtor = prevCtor;
+        inNoRuntime = prevNoRt;
         curMethodNode = null;
         // The C host has no "not all code paths return a value" diagnostic:
         // a method whose body falls through is legal there (the body may end
@@ -1090,6 +1520,7 @@ public partial class Checker {
             return;
         }
         if (k == AK.LockStmt()) {
+            NoRuntimeReject("`lock`", n.line, n.col);
             CheckExpr(n.a);
             int mark = ScopeMark();
             CheckStmt(n.b);
@@ -1130,6 +1561,7 @@ public partial class Checker {
             return;
         }
         if (k == AK.ThrowStmt()) {
+            NoRuntimeReject("`throw`", n.line, n.col);
             if (n.a == null) {
                 // a bare `throw;` re-raises the exception the enclosing catch
                 // clause caught -- outside a catch block it is an error (the
@@ -1190,6 +1622,7 @@ public partial class Checker {
             return;
         }
         if (k == AK.ForeachStmt()) {
+            NoRuntimeReject("`foreach`", n.line, n.col);
             int mark = ScopeMark();
             CheckType(n.type);
             CheckExpr(n.b);
@@ -1213,29 +1646,61 @@ public partial class Checker {
         }
         if (k == AK.SwitchStmt()) {
             CheckExpr(n.a);
+            Node swTy = InferType(n.a);
+            Node adtDecl = AdtDeclOf(swTy);
+            bool[] adtCovered = null;
+            if (adtDecl != null && adtDecl.adtVariants != null && adtDecl.adtVariants.Count > 0) {
+                adtCovered = new bool[adtDecl.adtVariants.Count];
+            }
+            bool seenWildcard = false;
             loopDepth = loopDepth + 1;
             int i = 0;
             while (i < n.kids.Count) {
                 Node c = n.kids[i];
-                // A pattern case (`case T x [when g]:`, `case null:`) binds x in
-                // the case's own scope: the guard and the body both see it.
-                // A constant case carries its label in `a`.
+                // A pattern case (`case T x [when g]:`, `case null:`, `case Variant(var x):`)
+                // binds in the case's own scope: the guard and the body both see it.
                 int m = ScopeMark();
-                if (c.ival == 1) {
+                bool isDefault = (c.ival == 0 && c.a == null);
+                if (adtDecl != null && (c.ival == 2 || (c.ival == 0 && c.a != null))) {
+                    int tag = CheckAdtPatternCase(swTy, adtDecl, c);
+                    if (adtCovered != null && tag >= 0 && tag < adtCovered.Length && c.c == null) {
+                        if (adtCovered[tag]) {
+                            diags.Error("[E2077] duplicate case label in switch statement", c.line, c.col);
+                        }
+                        adtCovered[tag] = true;
+                    }
+                    CheckExpr(c.c);
+                } else if (c.ival == 1) {
                     if (c.type != null) { CheckType(c.type); }
                     if (c.sval != null && c.sval != "") { ScopeAdd(c.sval, c.type); }
                     CheckExpr(c.c);
                 } else {
+                    if (isDefault) { seenWildcard = true; }
                     CheckExpr(c.a);
+                    CheckExpr(c.c);
                 }
                 CheckStmt(c.b);
                 ScopeTrim(m);
                 i = i + 1;
             }
+            if (adtDecl != null && adtCovered != null && !seenWildcard) {
+                int vi = 0;
+                while (vi < adtDecl.adtVariants.Count) {
+                    if (!adtCovered[vi]) {
+                        diags.Error("[E2146] non-exhaustive switch statement on ADT '"
+                            + adtDecl.sval + "': missing variant '"
+                            + adtDecl.adtVariants[vi].sval
+                            + "'; handle all variants or add default label",
+                            n.line, n.col);
+                    }
+                    vi = vi + 1;
+                }
+            }
             loopDepth = loopDepth - 1;
             return;
         }
         if (k == AK.TryStmt()) {
+            NoRuntimeReject("`try`", n.line, n.col);
             int m1 = ScopeMark(); CheckStmt(n.a); ScopeTrim(m1);
             Node cc = n.b;
             while (cc != null) {
@@ -1293,7 +1758,7 @@ public partial class Checker {
             int i = 0;
             while (i < curMethodNode.kids.Count) {
                 Node k = curMethodNode.kids[i];
-                if (k.kind == AK.TypeParam() && k.sval == name && k.ival == 1) { return true; }
+                if (k.kind == AK.TypeParam() && k.sval == name && (k.mods & 1) != 0) { return true; }
                 i = i + 1;
             }
         }
@@ -1301,7 +1766,7 @@ public partial class Checker {
             int i = 0;
             while (i < curClass.kids.Count) {
                 Node k = curClass.kids[i];
-                if (k.kind == AK.TypeParam() && k.sval == name && k.ival == 1) { return true; }
+                if (k.kind == AK.TypeParam() && k.sval == name && (k.mods & 1) != 0) { return true; }
                 i = i + 1;
             }
         }

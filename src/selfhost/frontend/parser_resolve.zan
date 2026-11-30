@@ -79,10 +79,12 @@ public partial class Parser {
             }
             ci = ci + 1;
         }
-        // 3b. rename conflicting declarations
+        // 3b. rename conflicting declarations and index final names
+        qFinalIx = new MethIndex();
         ci = 0;
         while (ci < qDcls.Count) {
             if (qFinals[ci] != qDcls[ci].sval) { qDcls[ci].sval = qFinals[ci]; }
+            qFinalIx.Add(qFinals[ci], ci);
             ci = ci + 1;
         }
         // 4. rewrite references against each declaration's own context
@@ -161,9 +163,9 @@ public partial class Parser {
     }
 
     // a reference carrying type arguments can only bind to a declaration
-    // with the same type-parameter count; argument-less refs bind to anything
+    // with the same type-parameter count
     bool ArityMatches(Node tr, Node d) {
-        if (tr.kids.Count == 0) { return true; }
+        if (tr == null) { return true; }
         int tp = 0;
         int i = 0;
         while (i < d.kids.Count) {
@@ -414,17 +416,82 @@ public partial class Parser {
     // member (fields, params, locals, foreach/catch vars, lambda params)
     // shadow: there the identifier means the value, not the type.
 
-    void NsWalkDecl(Node d) {
-        // class/struct fields shadow inside every member body
-        List<string> flds = new List<string>();
-        if (d.kind == AK.ClassDecl() || d.kind == AK.StructDecl()) {
-            int i = 0;
-            while (i < d.kids.Count) {
-                Node m = d.kids[i];
-                if (m.kind == AK.FieldDecl() && m.sval != null && m.sval != "") { flds.Add(m.sval); }
-                i = i + 1;
+    Node FindBaseDeclForWalk(Node cur) {
+        if (cur == null) { return null; }
+        string bname = (cur.type != null && cur.type.sval != null && cur.type.sval != "") ? cur.type.sval : cur.sval2;
+        if (bname == null || bname == "") { return null; }
+        int lt = bname.IndexOf("<");
+        if (lt > 0) { bname = bname.Substring(0, lt); }
+        string ns = cur.nsName != null ? cur.nsName : "";
+        List<string> us = cur.nsUsings;
+        int hit = -1;
+        if (bname.IndexOf(".") > 0) {
+            hit = FindFullExact(bname);
+            if (hit < 0 && us != null) {
+                int u = 0;
+                while (u < us.Count && hit < 0) {
+                    string up = us[u];
+                    if (up != null && up != "") { hit = FindFullExact(up + "." + bname); }
+                    u = u + 1;
+                }
             }
+        } else {
+            hit = FindFullExact(ns == "" ? bname : ns + "." + bname);
+            if (hit < 0 && ns != "") {
+                string anc = ns;
+                int dot = anc.LastIndexOf(".");
+                while (dot > 0 && hit < 0) {
+                    anc = anc.Substring(0, dot);
+                    hit = FindFullExact(anc + "." + bname);
+                    dot = anc.LastIndexOf(".");
+                }
+            }
+            if (hit < 0 && us != null) {
+                int u = 0;
+                while (u < us.Count && hit < 0) {
+                    string up = us[u];
+                    if (up != null && up != "") { hit = FindFullExact(up + "." + bname); }
+                    u = u + 1;
+                }
+            }
+            if (hit < 0) { hit = FindFullExact(bname); }
         }
+        if (hit < 0 && qFinalIx != null) { hit = qFinalIx.First(bname); }
+        return hit >= 0 ? qDcls[hit] : null;
+    }
+
+    void CollectDeclShadows(Node d, List<string> flds, List<string> staticFlds) {
+        Node cur = d;
+        int depth = 0;
+        while (cur != null && depth < 32) {
+            if (cur.kind == AK.ClassDecl() || cur.kind == AK.StructDecl()) {
+                int i = 0;
+                while (i < cur.kids.Count) {
+                    Node m = cur.kids[i];
+                    bool isStat = (m.mods & MOD.Static()) != 0 || (m.mods & MOD.Const()) != 0;
+                    if (m.kind == AK.FieldDecl() && m.sval != null && m.sval != "") {
+                        flds.Add(m.sval);
+                        if (isStat) { staticFlds.Add(m.sval); }
+                    } else if (m.kind == AK.MethodDecl() && m.sval != null && m.sval.StartsWith("get_") && m.sval.Length > 4) {
+                        string pname = m.sval.Substring(4);
+                        flds.Add(pname);
+                        if (isStat) { staticFlds.Add(pname); }
+                    }
+                    i = i + 1;
+                }
+            }
+            cur = FindBaseDeclForWalk(cur);
+            depth = depth + 1;
+        }
+    }
+
+    void NsWalkDecl(Node d) {
+        // class/struct fields (including inherited) shadow inside every member body;
+        // static members only see static/const fields and properties
+        List<string> flds = new List<string>();
+        List<string> sflds = new List<string>();
+        CollectDeclShadows(d, flds, sflds);
+        qStaticFlds = sflds;
         curEncl = "";
         int qi = 0;
         while (qi < qDcls.Count) {
@@ -432,6 +499,7 @@ public partial class Parser {
             qi = qi + 1;
         }
         NsWalk(d, d.nsName != null ? d.nsName : "", d.nsUsings, flds);
+        qStaticFlds = null;
         curEncl = "";
     }
 
@@ -451,8 +519,12 @@ public partial class Parser {
         } else if (n.kind == AK.MethodDecl() || n.kind == AK.CtorDecl()
                 || n.kind == AK.DelegateDecl()) {
             // one flat shadow set per member, collected before the walk so
-            // every name binds member-wide (nsresolve has no scopes either)
-            List<string> sh2 = CopyShadows(sh);
+            // every name binds member-wide (nsresolve has no scopes either);
+            // static methods only see static/const fields (instance fields
+            // on base classes like Control.App must not shadow type App).
+            List<string> baseSh = ((n.kind == AK.MethodDecl() || n.kind == AK.CtorDecl())
+                && (n.mods & MOD.Static()) != 0 && qStaticFlds != null) ? qStaticFlds : sh;
+            List<string> sh2 = CopyShadows(baseSh);
             int pi = 0;
             while (pi < n.kids.Count) {
                 Node p = n.kids[pi];
@@ -473,6 +545,8 @@ public partial class Parser {
             }
             NsWalk(n.d, ns, us, sh2);
             return;
+        } else if (n.kind == AK.FieldDecl() && (n.mods & MOD.Static()) != 0 && qStaticFlds != null) {
+            sh = qStaticFlds;
         } else if (n.kind == AK.Lambda()) {
             List<string> sh2 = CopyShadows(sh);
             int pi = 0;
@@ -568,6 +642,10 @@ public partial class Parser {
         int i = 0;
         while (i < group.Count) {
             int idx = group[i];
+            if (qWorkspaceOwner != null && qWorkspaceOwner.fromLib && !qDcls[idx].fromLib) {
+                i = i + 1;
+                continue;
+            }
             if (DeclHasMember(qDcls[idx], member)) {
                 if (hit < 0) { hit = idx; }
                 hits = hits + 1;
@@ -593,7 +671,9 @@ public partial class Parser {
                 u = u + 1;
             }
         }
-        if (hit < 0) { hit = FindFullExact(r); }   // global-namespace decl
+        if (hit < 0 && (qWorkspaceOwner == null || !qWorkspaceOwner.fromLib)) {
+            hit = FindFullExact(r);   // global-namespace decl
+        }
         if (hit >= 0) { return qFinals[hit]; }
         if (!workspaceNames && member != null && member != "") {
             return PickByMember(r, member);

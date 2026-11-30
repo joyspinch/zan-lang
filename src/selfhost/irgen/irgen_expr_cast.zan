@@ -67,6 +67,21 @@ partial class Irgen {
             result.ownerTemp = v.ownerTemp;
             return result;
         }
+        if (tgt != null && tgt.ival == 0 && tgt.sval == "object" && v != null && v.ty != null
+            && v.ty.ival == 0 && !IsNullableValue(v.ty) && !binder.IsTypeParam(v.ty.sval)) {
+            string vn = v.ty.sval;
+            Node vd = binder.FindType(vn);
+            bool nonBoxableVal = IsDbl(v.ty) || IsDecimal(v.ty) || MapType(v.ty) == "i64"
+                || (vd != null && vd.kind == AK.EnumDecl())
+                || vn == "Span" || vn == "ReadOnlySpan"
+                || (vd != null && vd.kind == AK.StructDecl() && vd.layoutExplicit);
+            if (nonBoxableVal) {
+                diags.Error("[E3040] cannot convert '" + vn
+                    + "' to 'object': value types cannot be boxed (Zan has no boxing facility)",
+                    e.line, e.col);
+                return new ExprVal("null", tgt);
+            }
+        }
         // a user-defined conversion operator wins over the built-in cast
         ExprVal uc = ApplyUserConv(tgt, v, true);
         if (convApplied) { return uc; }
@@ -772,17 +787,56 @@ partial class Irgen {
         return z;
     }
 
-    // bind a pattern variable to the scrutinee value (the value type's slot
-    // layout is the same as the scrutinee's; ARC-managed types are retained)
-    void EmitPatternBind(Node cse, ExprVal subj) {
-        if (cse.sval == null || cse.sval == "") { return; }
-        Node pty = cse.type;
-        if (pty == null) { return; }
+    Node AdtDeclOfTy(Node ty) {
+        if (ty == null || ty.sval == null || ty.sval == "") { return null; }
+        Node cls = binder.FindType(ty.sval);
+        if (cls != null && cls.kind == AK.StructDecl() && cls.adtVariants != null) { return cls; }
+        return null;
+    }
+
+    Node FindAdtVariantIr(Node adtDecl, string vname) {
+        if (adtDecl == null || adtDecl.adtVariants == null || vname == null || vname == "") { return null; }
+        int i = 0;
+        while (i < adtDecl.adtVariants.Count) {
+            if (adtDecl.adtVariants[i].sval == vname) { return adtDecl.adtVariants[i]; }
+            i = i + 1;
+        }
+        return null;
+    }
+
+    Node ResolveAdtVariantCase(Node adtDecl, Node cse, List<Node> outBinds) {
+        string vname = "";
+        List<Node> binds = null;
+        if (cse.ival == 2) {
+            vname = cse.sval;
+            binds = cse.kids;
+        } else if (cse.a != null) {
+            if (cse.a.kind == AK.Call()) {
+                if (cse.a.a != null && (cse.a.a.kind == AK.MemberAccess() || cse.a.a.kind == AK.Ident())) {
+                    vname = cse.a.a.sval;
+                }
+                binds = cse.a.kids;
+            } else if (cse.a.kind == AK.MemberAccess() || cse.a.kind == AK.Ident()) {
+                vname = cse.a.sval;
+            }
+        }
+        if (binds != null && outBinds != null) {
+            int bi = 0;
+            while (bi < binds.Count) {
+                outBinds.Add(binds[bi]);
+                bi = bi + 1;
+            }
+        }
+        return FindAdtVariantIr(adtDecl, vname);
+    }
+
+    void EmitPatternBindVal(string bname, ExprVal subj, Node pty, Node slotNode) {
+        if (bname == null || bname == "" || bname == "_" || pty == null) { return; }
         string plt = MapType(pty);
-        string reg = AddLocal(cse.sval, pty);
+        string reg = AddLocal(bname, pty);
         int li = locName.Count - 1;
-        bool isBx = ShouldBox(cse.sval);
-        int pslot = curAsync ? AsyncPatternSlot(cse) : -1;
+        bool isBx = ShouldBox(bname);
+        int pslot = curAsync ? AsyncPatternSlot(slotNode) : -1;
         if (pslot >= 0) {
             if (isBx) {
                 MaterializeAsyncLoopLocal(reg, "i8*", pslot);
@@ -794,9 +848,10 @@ partial class Irgen {
                 if (IsNullableValue(pty)) {
                     StoreNullable(dst, subj, pty, false);
                 } else {
-                    string sv = Coerce(subj, plt);
+                    ExprVal pv = NeedsStructCopy(pty, subj) ? StructCopyTemp(subj, pty) : subj;
+                    string sv = Coerce(pv, plt);
                     L("  store " + plt + " " + sv + ", " + plt + "* " + dst);
-                    EmitArcRetain(sv, pty);
+                    if (!NeedsStructCopy(pty, subj)) { EmitArcRetain(sv, pty); }
                 }
                 L("  store i8* " + cell + ", i8** " + reg);
                 ArmAsyncLocal(reg, pty, true);
@@ -809,9 +864,10 @@ partial class Irgen {
                 StoreNullable(dst, subj, pty, false);
                 return;
             }
-            string sv = Coerce(subj, plt);
+            ExprVal pv = NeedsStructCopy(pty, subj) ? StructCopyTemp(subj, pty) : subj;
+            string sv = Coerce(pv, plt);
             L("  store " + plt + " " + sv + ", " + plt + "* " + dst);
-            EmitArcRetain(sv, pty);
+            if (!NeedsStructCopy(pty, subj)) { EmitArcRetain(sv, pty); }
             return;
         } else {
             EA(reg, plt);
@@ -821,10 +877,40 @@ partial class Irgen {
             if (pslot >= 0) { ArmAsyncLocal(reg, pty, false); }
             return;
         }
-        string sv = Coerce(subj, plt);
-        L("  store " + plt + " " + sv + ", " + plt + "* " + reg);
-        EmitArcRetain(sv, pty);
+        ExprVal pv2 = NeedsStructCopy(pty, subj) ? StructCopyTemp(subj, pty) : subj;
+        string sv2 = Coerce(pv2, plt);
+        L("  store " + plt + " " + sv2 + ", " + plt + "* " + reg);
+        if (!NeedsStructCopy(pty, subj)) { EmitArcRetain(sv2, pty); }
         if (pslot >= 0) { ArmAsyncLocal(reg, pty, false); }
+    }
+
+    // bind a pattern variable to the scrutinee value (the value type's slot
+    // layout is the same as the scrutinee's; ARC-managed types are retained)
+    void EmitPatternBind(Node cse, ExprVal subj) {
+        if (cse.sval == null || cse.sval == "") { return; }
+        EmitPatternBindVal(cse.sval, subj, cse.type, cse);
+    }
+
+    void EmitAdtPatternBind(ExprVal subj, Node adtDecl, Node av, List<Node> binds) {
+        if (adtDecl == null || av == null || binds == null) { return; }
+        int bi = 0;
+        while (bi < binds.Count && bi < av.kids.Count) {
+            Node bn = binds[bi];
+            if (bn != null && bn.kind == AK.Ident() && bn.sval != null && bn.sval != "" && bn.sval != "_") {
+                string fname = "__adt_v" + av.ival + "_" + bi;
+                ExprVal fv = LoadField(subj.op, subj.ty, fname);
+                EmitPatternBindVal(bn.sval, fv, fv.ty, bn);
+            }
+            bi = bi + 1;
+        }
+    }
+
+    string LoadAdtTag32(ExprVal subj, Node adtDecl) {
+        if (subj.op == "null" || subj.op == "0") { return "-1"; }
+        string tagPtr = EmitFieldPtr(adtDecl, adtDecl.sval, subj.op, "__adt_tag", "i32");
+        string tag32 = NT();
+        L("  " + tag32 + " = load i32, i32* " + tagPtr);
+        return tag32;
     }
 
     void GenSwitchStmt(Node s) {
@@ -845,6 +931,8 @@ partial class Irgen {
             if (curAsync) { ArmAsyncLocal(subjReg, subj.ty, false); }
         }
         LeaveBranchTempScope(swSubjBts);
+        Node adtDecl = AdtDeclOfTy(subj.ty);
+        string adtTag32 = adtDecl != null ? LoadAdtTag32(subj, adtDecl) : "";
         int lend = NL();
         Node savedBreakScope = syncFlow.breakScope;
         syncFlow.breakScope = s;
@@ -862,7 +950,7 @@ partial class Irgen {
         i = 0;
         while (i < nc) {
             Node cse = s.kids[i];
-            if (cse.ival != 1 && cse.a == null) { defIdx = i; }
+            if (cse.ival == 0 && cse.a == null) { defIdx = i; }
             i = i + 1;
         }
         // an empty section falls through into the next section that has a body
@@ -875,8 +963,8 @@ partial class Irgen {
             if (i != defIdx && SwitchCaseHasBody(cse)) { nxt = i; }
             i = i - 1;
         }
-        // the entry label of a section: a pattern section binds its variable
-        // before the body, a constant section goes straight to the body
+        // the entry label of a section: a type-pattern section binds its variable
+        // before the body; constant / ADT fallthrough jumps directly to the body
         int[] entryL = new int[nc];
         i = 0;
         while (i < nc) {
@@ -891,7 +979,18 @@ partial class Irgen {
             int scopeStart = locName.Count;
             syncFlow.localScopes.Add(cse.b); syncFlow.localScopeStarts.Add(scopeStart);
             string c = NT();
-            if (cse.ival == 1) {
+            bool isAdtCase = adtDecl != null && (cse.ival == 2 || (cse.ival == 0 && cse.a != null));
+            Node adtAv = null;
+            List<Node> adtBinds = null;
+            if (isAdtCase) {
+                adtBinds = new List<Node>();
+                adtAv = ResolveAdtVariantCase(adtDecl, cse, adtBinds);
+                if (adtAv == null) {
+                    c = Bool1("0");
+                } else {
+                    L("  " + c + " = icmp eq i32 " + adtTag32 + ", " + adtAv.ival);
+                }
+            } else if (cse.ival == 1) {
                 // pattern section: `case T x [when g]:` or `case null:`
                 if (cse.type == null) {
                     if (!IsPtrType(subj.ty)) {
@@ -919,7 +1018,8 @@ partial class Irgen {
                 // a `when` guard: the pattern must match and the guard must hold
                 L("  br i1 " + c + ", label %L" + matchL[i] + ", label %L" + nextL[i]);
                 Label(matchL[i]);
-                EmitPatternBind(cse, subj);
+                if (isAdtCase) { EmitAdtPatternBind(subj, adtDecl, adtAv, adtBinds); }
+                else { EmitPatternBind(cse, subj); }
                 L("  br label %L" + guardL[i]);
                 Label(guardL[i]);
                 BranchTempScope guardBts = EnterBranchTempScope();
@@ -935,7 +1035,8 @@ partial class Irgen {
             } else {
                 L("  br i1 " + c + ", label %L" + matchL[i] + ", label %L" + nextL[i]);
                 Label(matchL[i]);
-                EmitPatternBind(cse, subj);
+                if (isAdtCase) { EmitAdtPatternBind(subj, adtDecl, adtAv, adtBinds); }
+                else { EmitPatternBind(cse, subj); }
                 L("  br label %L" + bodyL[i]);
             }
             Label(bodyL[i]);
@@ -1001,6 +1102,8 @@ partial class Irgen {
     ExprVal GenSwitchExpr(Node e) {
         BranchTempScope outerBts = EnterBranchTempScope();
         ExprVal subj = GenExpr(e.a);
+        Node adtDecl = AdtDeclOfTy(subj.ty);
+        string adtTag32 = adtDecl != null ? LoadAdtTag32(subj, adtDecl) : "";
         int nend = NL();
         List<string> vals = new List<string>();
         List<string> labs = new List<string>();
@@ -1018,7 +1121,38 @@ partial class Irgen {
             int armScope = locName.Count;
             int bodyL = NL();
             int nextL = NL();
-            if (arm.ival == 1) {
+            bool isAdtArm = adtDecl != null && (arm.ival == 2 || (arm.ival == 0 && arm.a != null));
+            if (isAdtArm) {
+                List<Node> adtBinds = new List<Node>();
+                Node adtAv = ResolveAdtVariantCase(adtDecl, arm, adtBinds);
+                string c = NT();
+                if (adtAv == null) {
+                    c = Bool1("0");
+                } else {
+                    L("  " + c + " = icmp eq i32 " + adtTag32 + ", " + adtAv.ival);
+                }
+                int pMatch = NL();
+                int pGuard = NL();
+                L("  br i1 " + c + ", label %L" + pMatch + ", label %L" + nextL);
+                Label(pMatch);
+                EmitAdtPatternBind(subj, adtDecl, adtAv, adtBinds);
+                if (arm.c != null) {
+                    L("  br label %L" + pGuard);
+                    Label(pGuard);
+                    BranchTempScope guardBts = EnterBranchTempScope();
+                    ExprVal gv = GenExpr(arm.c);
+                    string gi = NT();
+                    L("  " + gi + " = icmp ne i64 " + gv.op + ", 0");
+                    LeaveBranchTempScope(guardBts);
+                    int rejected = NL();
+                    L("  br i1 " + gi + ", label %L" + bodyL + ", label %L" + rejected);
+                    Label(rejected);
+                    ReleaseLocalsFrom(armScope);
+                    L("  br label %L" + nextL);
+                } else {
+                    L("  br label %L" + bodyL);
+                }
+            } else if (arm.ival == 1) {
                 // pattern arm: `T x when g => v`
                 string c = NT();
                 if (arm.type == null) {

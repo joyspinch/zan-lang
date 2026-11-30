@@ -110,6 +110,9 @@ public partial class Parser {
         attrAtomicLoad = false;
         attrAtomicStore = false;
         attrStaticAddr = "";
+        attrExportSym = "";
+        attrNoRuntime = false;
+        attrModuleInit = false;
         attrLayoutExplicit = false;
         attrFieldOffset = -1;
         attrBlob = "";
@@ -147,6 +150,8 @@ public partial class Parser {
                 else if (aname == "AtomicCas") { attrAtomicCas = true; }
                 else if (aname == "AtomicLoad") { attrAtomicLoad = true; }
                 else if (aname == "AtomicStore") { attrAtomicStore = true; }
+                else if (aShort == "NoRuntime") { attrNoRuntime = true; }
+                else if (aShort == "ModuleInitializer") { attrModuleInit = true; }
 
 
                 if (Eat(TK.LParen())) {
@@ -162,12 +167,15 @@ public partial class Parser {
                             if (aname == "DllImport") {
                                 if (k == "EntryPoint") { attrEntry = v; }
                                 else if (k == "Variadic" && v == "true") { attrVariadic = true; }
+                            } else if (aShort == "UnmanagedCallersOnly" && k == "EntryPoint") {
+                                attrExportSym = v;
                             }
                         } else {
                             string v;
                             attrDeclaredData = attrDeclaredData + ParseAttributeArgument("", out v, attribute);
                             attrBlob = attrBlob + aShort + "=" + v + ";";
                             if (aname == "StaticAddr") { attrStaticAddr = v; }
+                            else if (aShort == "Export") { attrExportSym = v; }
                             else if (aname == "StructLayout" && v == "LayoutKind.Explicit") { attrLayoutExplicit = true; }
                             else if (aname == "FieldOffset") {
                                 attrFieldOffset = Convert.ToInt32(v);
@@ -332,7 +340,8 @@ public partial class Parser {
     }
 
     bool CanStartType(int k) {
-        return IsTypeKeyword(k) || k == TK.Ident() || k == TK.LParen();
+        return IsTypeKeyword(k) || k == TK.Ident() || k == TK.LParen()
+            || (k == TK.LBracket() && K1() == TK.IntLit() && K2() == TK.RBracket());
     }
 
     bool IsTopTypeKeyword(int k) {
@@ -515,6 +524,24 @@ public partial class Parser {
                 return t;
             }
         }
+        else if (k == TK.IntLit()) {
+            t.sval = Next().text;
+            return t;
+        }
+        else if (k == TK.LBracket() && K1() == TK.IntLit() && K2() == TK.RBracket()) {
+            Next();
+            Token nt = Next();
+            Next();
+            Node cn = new Node(AK.TypeRef());
+            cn.line = nt.line; cn.col = nt.col;
+            cn.sval = nt.text;
+            Node elem = ParseType();
+            t.sval = "InlineArray";
+            t.a = cn;
+            t.Add(cn);
+            t.Add(elem);
+            return t;
+        }
         else if (IsTypeKeyword(k)) { t.sval = TypeKeywordName(k); Next(); }
         else if (k == TK.Ident()) { t.sval = Next().text; }
         else {
@@ -567,6 +594,9 @@ public partial class Parser {
             // the type so the shape survives past the binder (the C host
             // keeps the same information as a nested type with a per-level
             // array_rank).
+            if (commas + 1 > 16 || t.ival > 16) {
+                diags.Error("[E0038] array rank specifier is too deep (max 16)", t.line, t.col);
+            }
             string rk = Convert.ToString(commas + 1);
             t.arrRanks = (t.arrRanks == null || t.arrRanks == "") ? rk : t.arrRanks + "," + rk;
             // sval2 keeps its old meaning: the comma count of the rank
@@ -590,6 +620,10 @@ public partial class Parser {
                 else if (At(TK.RParen())) { pd = pd - 1; }
                 Next();
             }
+        } else if (At(TK.LBracket()) && K1() == TK.IntLit() && K2() == TK.RBracket()) {
+            Next(); Next(); Next();
+            SkipType();
+            return;
         } else if (IsTypeKeyword(K())) { Next(); }
         else if (At(TK.Ident())) { Next(); }
         else { return; }
@@ -634,6 +668,13 @@ public partial class Parser {
     bool IsDeclStart() {
         int k = K();
         if (k == TK.Var()) { return true; }
+        if (k == TK.LBracket() && K1() == TK.IntLit() && K2() == TK.RBracket()) {
+            int save = pos;
+            SkipType();
+            bool ok = (K() == TK.Ident());
+            pos = save;
+            return ok;
+        }
         if (k == TK.LParen()) {
             // `(int, int) pt` / `(int x, ...) =`: a tuple-typed declaration
             int save = pos;
@@ -669,21 +710,22 @@ public partial class Parser {
         int m = 0;
         while (true) {
             int k = K();
-            if (k == TK.Public()) { m = m + MOD.Public(); Next(); }
-            else if (k == TK.Private()) { m = m + MOD.Private(); Next(); }
-            else if (k == TK.Protected()) { m = m + MOD.Protected(); Next(); }
-            else if (k == TK.Static()) { m = m + MOD.Static(); Next(); }
-            else if (k == TK.Virtual()) { m = m + MOD.Virtual(); Next(); }
-            else if (k == TK.Override()) { m = m + MOD.Override(); Next(); }
-            else if (k == TK.Abstract()) { m = m + MOD.Abstract(); Next(); }
-            else if (k == TK.Readonly()) { m = m + MOD.Readonly(); Next(); }
-            else if (k == TK.Async()) { m = m + MOD.Async(); Next(); }
-            else if (k == TK.Ident() && Cur().text == "extern") { m = m + MOD.Extern(); Next(); }
-            else if (k == TK.Ident() && Cur().text == "internal") { m = m + MOD.Internal(); Next(); } // B-ID83
-            else if (k == TK.Ident() && Cur().text == "weak") { m = m + MOD.Weak(); Next(); }
-            else if (k == TK.Ident() && Cur().text == "partial") { m = m + MOD.Partial(); Next(); }
+            if (k == TK.Public()) { m = m | MOD.Public(); Next(); }
+            else if (k == TK.Private()) { m = m | MOD.Private(); Next(); }
+            else if (k == TK.Protected()) { m = m | MOD.Protected(); Next(); }
+            else if (k == TK.Static()) { m = m | MOD.Static(); Next(); }
+            else if (k == TK.Virtual()) { m = m | MOD.Virtual(); Next(); }
+            else if (k == TK.Override()) { m = m | MOD.Override(); Next(); }
+            else if (k == TK.Abstract()) { m = m | MOD.Abstract(); Next(); }
+            else if (k == TK.Readonly()) { m = m | MOD.Readonly(); Next(); }
+            else if (k == TK.Async()) { m = m | MOD.Async(); Next(); }
+            else if (k == TK.Ident() && Cur().text == "extern") { m = m | MOD.Extern(); Next(); }
+            else if (k == TK.Ident() && Cur().text == "internal") { m = m | MOD.Internal(); Next(); } // B-ID83
+            else if (k == TK.Ident() && Cur().text == "weak") { m = m | MOD.Weak(); Next(); }
+            else if (k == TK.Ident() && Cur().text == "partial") { m = m | MOD.Partial(); Next(); }
             else if (k == TK.Sealed()) { m = m | MOD.Sealed(); Next(); }
-            else if (k == TK.Const()) { Next(); m = m | MOD.Static(); } // const aliases static; `static const` must not double the bit (16+16==32==Virtual)
+            else if (k == TK.Const()) { Next(); m = m | MOD.Static() | MOD.Const() | MOD.Readonly(); }
+            else if (k == TK.New() && K1() != TK.LParen() && K1() != TK.LBrace()) { Next(); m = m | MOD.NewMod(); }
             else if (k == TK.Ref() && (K1() == TK.Struct() || K1() == TK.Readonly()
                 || (K1() == TK.Ident() && pos + 1 < toks.Count && toks[pos + 1].text == "partial"))) { Next(); }
             else { return m; }

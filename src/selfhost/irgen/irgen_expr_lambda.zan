@@ -62,6 +62,20 @@ partial class Irgen {
         if (n.kind == AK.IsExpr() && n.sval != null && n.sval.Length > 0) {
             if (!Contains(outv, n.sval)) { outv.Add(n.sval); }
         }
+        if (n.kind == AK.SwitchCase()) {
+            if (n.ival == 1 && n.sval != null && n.sval.Length > 0) {
+                if (!Contains(outv, n.sval)) { outv.Add(n.sval); }
+            } else if (n.ival == 2) {
+                int bi = 0;
+                while (bi < n.kids.Count) {
+                    Node bn = n.kids[bi];
+                    if (bn != null && bn.sval != null && bn.sval.Length > 0 && bn.sval != "_") {
+                        if (!Contains(outv, bn.sval)) { outv.Add(bn.sval); }
+                    }
+                    bi = bi + 1;
+                }
+            }
+        }
         CollectDeclared(n.a, outv); CollectDeclared(n.b, outv);
         CollectDeclared(n.c, outv); CollectDeclared(n.d, outv);
         int i = 0;
@@ -1369,11 +1383,11 @@ partial class Irgen {
     // lowers only some of their members: a call to a member it does not
     // know is a capability gap, not a typo, and is reported as such.
     bool IsBuiltinClassName(string name) {
-        if (name == "Console" || name == "Convert" || name == "Math") { return true; }
+        if (name == "Console" || name == "Convert" || name == "Math" || name == "MathF") { return true; }
         if (name == "Task" || name == "Gate" || name == "Socket") { return true; }
         if (name == "Environment" || name == "File" || name == "Directory") { return true; }
         if (name == "NativeMemory" || name == "BitOperations") { return true; }
-        if (name == "Vector128" || name == "Vector256" || name == "Sse2" || name == "Aes") { return true; }
+        if (name == "Vector128" || name == "Vector256" || name == "Vec" || name == "InlineArray" || name == "Sse2" || name == "Aes") { return true; }
         if (name == "string" || name == "String") { return true; }
         if (name == "int" || name == "long" || name == "double" || name == "float") { return true; }
         if (name == "Int32" || name == "Int64" || name == "Double" || name == "Single") { return true; }
@@ -1459,7 +1473,7 @@ partial class Irgen {
         // it here (`Math.Sqrt(2.5m)` -- decimal is a struct there).
         string bad = MathNumBadType(v.ty);
         if (bad != "") {
-            diags.Error("Math." + fname + " requires an int or floating-point argument",
+            diags.Error("[E3051] Math." + fname + " requires an int or floating-point argument",
                 at.line, at.col);
             return "0.0";
         }
@@ -1487,6 +1501,10 @@ partial class Irgen {
         else if (name == "Asin") { f1 = "asin"; }
         else if (name == "Acos") { f1 = "acos"; }
         else if (name == "Sqrt") { f1 = "sqrt"; }
+        else if (name == "Log2") { f1 = "log2"; }
+        else if (name == "Log10") { f1 = "log10"; }
+        else if (name == "Cbrt") { f1 = "cbrt"; }
+        else if (name == "Truncate") { f1 = "trunc"; }
         if (f1 != "" && argc == 1) {
             ExprVal a = GenExpr(e.kids[0]);
             string av = ToDbl(a, name, e);
@@ -1523,7 +1541,7 @@ partial class Irgen {
             // pointer) would make that invalid IR. Refuse it the way the C
             // host does (irgen_call.c math_require_numeric).
             if (MathNumBadType(a.ty) != "") {
-                diags.Error("Math.Abs requires an int or floating-point argument",
+                diags.Error("[E3051] Math.Abs requires an int or floating-point argument",
                     e.line, e.col);
                 return new ExprVal("0", MkType("int"));
             }
@@ -1531,7 +1549,7 @@ partial class Irgen {
                 if (!ExternSeen("fabs")) { externDecls.Add("fabs"); H("declare double @fabs(double) nounwind"); }
                 string r = NT();
                 L("  " + r + " = call double @fabs(double " + a.op + ")");
-                return new ExprVal(r, MkType("double"));
+                return new ExprVal(r, MkType(a.ty != null && a.ty.sval == "float" ? "float" : "double"));
             }
             // integer abs: (x ^ (x >> 63)) - (x >> 63)
             string sh = NT();
@@ -1585,7 +1603,8 @@ partial class Irgen {
                 L("  " + fb + " = select i1 " + bn + ", double " + bv + ", double " + picked);
                 string r = NT();
                 L("  " + r + " = select i1 " + an + ", double " + av + ", double " + fb);
-                return new ExprVal(r, MkType("double"));
+                if (resultTy.sval == "float") { r = F32Round(r); }
+                return new ExprVal(r, resultTy);
             }
             string c = NT();
             bool uns = resultTy.sval == "uint" || resultTy.sval == "ulong";
@@ -1599,6 +1618,80 @@ partial class Irgen {
             string r = NT();
             L("  " + r + " = select i1 " + c + ", i64 " + a.op + ", i64 " + b.op);
             return new ExprVal(r, resultTy);
+        }
+        if (name == "Clamp" && argc == 3) {
+            ExprVal val = GenExpr(e.kids[0]);
+            ExprVal lo = GenExpr(e.kids[1]);
+            ExprVal hi = GenExpr(e.kids[2]);
+            if (IsDbl(val.ty) || IsDbl(lo.ty) || IsDbl(hi.ty)) {
+                bool isF32 = val.ty != null && lo.ty != null && hi.ty != null
+                    && val.ty.sval == "float" && lo.ty.sval == "float" && hi.ty.sval == "float";
+                string vd = ToDbl(val, name, e);
+                string ld = ToDbl(lo, name, e);
+                string hd = ToDbl(hi, name, e);
+                string clt = NT();
+                L("  " + clt + " = fcmp olt double " + vd + ", " + ld);
+                string m0 = NT();
+                L("  " + m0 + " = select i1 " + clt + ", double " + ld + ", double " + vd);
+                string cgt = NT();
+                L("  " + cgt + " = fcmp ogt double " + m0 + ", " + hd);
+                string m1 = NT();
+                L("  " + m1 + " = select i1 " + cgt + ", double " + hd + ", double " + m0);
+                if (isF32) { m1 = F32Round(m1); return new ExprVal(m1, MkType("float")); }
+                return new ExprVal(m1, MkType("double"));
+            }
+            bool unsCl = val.ty != null && (val.ty.sval == "uint" || val.ty.sval == "ulong");
+            string ltP = unsCl ? "ult" : "slt";
+            string gtP = unsCl ? "ugt" : "sgt";
+            string c0 = NT();
+            L("  " + c0 + " = icmp " + ltP + " i64 " + val.op + ", " + lo.op);
+            string s0 = NT();
+            L("  " + s0 + " = select i1 " + c0 + ", i64 " + lo.op + ", i64 " + val.op);
+            string c1 = NT();
+            L("  " + c1 + " = icmp " + gtP + " i64 " + s0 + ", " + hi.op);
+            string s1 = NT();
+            L("  " + s1 + " = select i1 " + c1 + ", i64 " + hi.op + ", i64 " + s0);
+            return new ExprVal(s1, val.ty != null ? val.ty : MkType("int"));
+        }
+        if (name == "FusedMultiplyAdd" && argc == 3) {
+            ExprVal a = GenExpr(e.kids[0]);
+            ExprVal b = GenExpr(e.kids[1]);
+            ExprVal c = GenExpr(e.kids[2]);
+            bool isF32 = a.ty != null && b.ty != null && c.ty != null
+                && a.ty.sval == "float" && b.ty.sval == "float" && c.ty.sval == "float";
+            if (isF32) {
+                EnsureIntrinsic("llvm.fma.f32", "float", "float, float, float");
+                string af = ToF32Carrier(a);
+                string bf = ToF32Carrier(b);
+                string cf = ToF32Carrier(c);
+                string rf = NT();
+                L("  " + rf + " = call float @llvm.fma.f32(float " + af + ", float " + bf + ", float " + cf + ")");
+                return FromF32Carrier(rf);
+            }
+            EnsureIntrinsic("llvm.fma.f64", "double", "double, double, double");
+            string ad = ToDbl(a, name, e);
+            string bd = ToDbl(b, name, e);
+            string cd = ToDbl(c, name, e);
+            string rd = NT();
+            L("  " + rd + " = call double @llvm.fma.f64(double " + ad + ", double " + bd + ", double " + cd + ")");
+            return new ExprVal(rd, MkType("double"));
+        }
+        if (name == "Sign" && argc == 1) {
+            ExprVal a = GenExpr(e.kids[0]);
+            if (IsDbl(a.ty)) {
+                string gt = NT(); L("  " + gt + " = fcmp ogt double " + a.op + ", 0.0");
+                string lt = NT(); L("  " + lt + " = fcmp olt double " + a.op + ", 0.0");
+                string g64 = NT(); L("  " + g64 + " = zext i1 " + gt + " to i64");
+                string l64 = NT(); L("  " + l64 + " = zext i1 " + lt + " to i64");
+                string res = NT(); L("  " + res + " = sub i64 " + g64 + ", " + l64);
+                return new ExprVal(res, MkType("int"));
+            }
+            string gt = NT(); L("  " + gt + " = icmp sgt i64 " + a.op + ", 0");
+            string lt = NT(); L("  " + lt + " = icmp slt i64 " + a.op + ", 0");
+            string g64 = NT(); L("  " + g64 + " = zext i1 " + gt + " to i64");
+            string l64 = NT(); L("  " + l64 + " = zext i1 " + lt + " to i64");
+            string res = NT(); L("  " + res + " = sub i64 " + g64 + ", " + l64);
+            return new ExprVal(res, MkType("int"));
         }
         return null;
     }

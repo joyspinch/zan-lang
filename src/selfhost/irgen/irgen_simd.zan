@@ -1186,4 +1186,520 @@ partial class Irgen {
         return new ExprVal(r2, MkType("int"));
     }
 
+    // ---- Vec<N, T> portable hardware SIMD & MathF single-precision lowering ----
+    string ScalarToVecLane(ExprVal v, Node el, string ity) {
+        if (ity == "float") {
+            if (v.ty != null && IsDbl(v.ty)) {
+                string f = NT();
+                L("  " + f + " = fptrunc double " + v.op + " to float");
+                return f;
+            }
+            string conv = VecLaneUnsigned(v.ty) ? "uitofp" : "sitofp";
+            string f2 = NT();
+            L("  " + f2 + " = " + conv + " i64 " + v.op + " to float");
+            return f2;
+        }
+        if (ity == "double") {
+            if (v.ty != null && IsDbl(v.ty)) { return v.op; }
+            string conv = VecLaneUnsigned(v.ty) ? "uitofp" : "sitofp";
+            string d = NT();
+            L("  " + d + " = " + conv + " i64 " + v.op + " to double");
+            return d;
+        }
+        if (ity == "i64") { return v.op; }
+        string tr = NT();
+        L("  " + tr + " = trunc i64 " + v.op + " to " + ity);
+        return tr;
+    }
+
+    ExprVal VecLaneToScalar(string v0, Node el, string ity) {
+        if (ity == "float") {
+            string w = NT();
+            L("  " + w + " = fpext float " + v0 + " to double");
+            return new ExprVal(w, el);
+        }
+        if (ity == "double" || ity == "i64") {
+            return new ExprVal(v0, el);
+        }
+        string ext = VecLaneUnsigned(el) ? "zext" : "sext";
+        string wi = NT();
+        L("  " + wi + " = " + ext + " " + ity + " " + v0 + " to i64");
+        return new ExprVal(wi, el);
+    }
+
+    string EmitVecSplatLane(string laneVal, int lanes, string ity) {
+        string vecTy = "<" + lanes + " x " + ity + ">";
+        string ins = NT();
+        L("  " + ins + " = insertelement " + vecTy + " undef, " + ity + " " + laneVal + ", i32 0");
+        string sh = NT();
+        L("  " + sh + " = shufflevector " + vecTy + " " + ins + ", " + vecTy + " undef, <" + lanes + " x i32> zeroinitializer");
+        return sh;
+    }
+
+    ExprVal EmitVecIndexGet(ExprVal obj, ExprVal idx, Node e) {
+        int lanes = ConstIntTypeArg(obj.ty);
+        Node el = VecElem(obj.ty);
+        string ity = VecLaneIty(el);
+        string vecTy = VecLL(obj.ty);
+        string oob = NT();
+        L("  " + oob + " = icmp uge i64 " + idx.op + ", " + lanes);
+        EmitRuntimeCheckIf(e, oob, "vector lane index out of bounds");
+        string safeIdx64 = NT();
+        L("  " + safeIdx64 + " = select i1 " + oob + ", i64 0, i64 " + idx.op);
+        string idx32 = NT();
+        L("  " + idx32 + " = trunc i64 " + safeIdx64 + " to i32");
+        string lane = NT();
+        L("  " + lane + " = extractelement " + vecTy + " " + obj.op + ", i32 " + idx32);
+        return VecLaneToScalar(lane, el, ity);
+    }
+
+    void EmitVecIndexSet(Node lhs, ExprVal obj, ExprVal idx, ExprVal v) {
+        int lanes = ConstIntTypeArg(obj.ty);
+        Node el = VecElem(obj.ty);
+        string ity = VecLaneIty(el);
+        string vecTy = VecLL(obj.ty);
+        string oob = NT();
+        L("  " + oob + " = icmp uge i64 " + idx.op + ", " + lanes);
+        EmitRuntimeCheckIf(lhs, oob, "index out of bounds: vector lane store");
+        int ldo = NL(); int lskip = NL();
+        L("  br i1 " + oob + ", label %L" + lskip + ", label %L" + ldo);
+        Label(ldo);
+        string idx32 = NT();
+        L("  " + idx32 + " = trunc i64 " + idx.op + " to i32");
+        string laneVal = ScalarToVecLane(v, el, ity);
+        string updated = NT();
+        L("  " + updated + " = insertelement " + vecTy + " " + obj.op + ", " + ity + " " + laneVal + ", i32 " + idx32);
+        StoreTo(lhs.a, new ExprVal(updated, obj.ty));
+        L("  br label %L" + lskip);
+        Label(lskip);
+    }
+
+    string EmitVecMinMax(string vecTy, int lanes, string ity, bool uns, string aOp, string bOp, bool isMax) {
+        string maskTy = "<" + lanes + " x i1>";
+        string cmp = NT();
+        if (ity == "float" || ity == "double") {
+            string pred = isMax ? "ogt" : "olt";
+            L("  " + cmp + " = fcmp " + pred + " " + vecTy + " " + aOp + ", " + bOp);
+        } else {
+            string pred = isMax ? (uns ? "ugt" : "sgt") : (uns ? "ult" : "slt");
+            L("  " + cmp + " = icmp " + pred + " " + vecTy + " " + aOp + ", " + bOp);
+        }
+        string sel = NT();
+        L("  " + sel + " = select " + maskTy + " " + cmp + ", " + vecTy + " " + aOp + ", " + vecTy + " " + bOp);
+        return sel;
+    }
+
+    ExprVal EmitVecBinary(int op, ExprVal a, ExprVal b, Node e) {
+        int lanes = ConstIntTypeArg(a.ty);
+        Node el = VecElem(a.ty);
+        string ity = VecLaneIty(el);
+        bool uns = VecLaneUnsigned(el);
+        string vecTy = VecLL(a.ty);
+        string bOp = b.op;
+        if (b.ty == null || !IsVecType(b.ty)) {
+            string blane = ScalarToVecLane(b, el, ity);
+            bOp = EmitVecSplatLane(blane, lanes, ity);
+        }
+        bool isF = ity == "float" || ity == "double";
+        string llop = "";
+        if (op == TK.Plus()) { llop = isF ? "fadd" : "add"; }
+        else if (op == TK.Minus()) { llop = isF ? "fsub" : "sub"; }
+        else if (op == TK.Star()) { llop = isF ? "fmul" : "mul"; }
+        else if (op == TK.Slash()) { llop = isF ? "fdiv" : (uns ? "udiv" : "sdiv"); }
+        else if (op == TK.Percent()) { llop = isF ? "frem" : (uns ? "urem" : "srem"); }
+        else if (op == TK.Amp()) { llop = "and"; }
+        else if (op == TK.Pipe()) { llop = "or"; }
+        else if (op == TK.Caret()) { llop = "xor"; }
+        else if (op == TK.LessLess()) { llop = "shl"; }
+        else if (op == TK.GreaterGreater()) { llop = uns ? "lshr" : "ashr"; }
+        else if (op == TK.GreaterGreaterGreater()) { llop = "lshr"; }
+        if (llop == "") {
+            diags.Error("unsupported operator on Vec<" + lanes + ", " + el.sval + ">", e.line, e.col);
+            return new ExprVal("zeroinitializer", a.ty);
+        }
+        string r = NT();
+        L("  " + r + " = " + llop + " " + vecTy + " " + a.op + ", " + bOp);
+        return new ExprVal(r, a.ty);
+    }
+
+    ExprVal GenVecStaticCall(Node callee, Node e) {
+        Node vecType = MkType("Vec");
+        vecType.kids = callee.d.kids;
+        int lanes = ConstIntTypeArg(vecType);
+        Node el = VecElem(vecType);
+        string ity = VecLaneIty(el);
+        bool uns = VecLaneUnsigned(el);
+        string vecTy = VecLL(vecType);
+        string m = callee.sval;
+        int argc = e.kids.Count;
+        if (m == "Zero" && argc == 0) {
+            return new ExprVal("zeroinitializer", vecType);
+        }
+        if (m == "Splat" && argc == 1) {
+            ExprVal v = GenExpr(e.kids[0]);
+            string lv = ScalarToVecLane(v, el, ity);
+            return new ExprVal(EmitVecSplatLane(lv, lanes, ity), vecType);
+        }
+        if (m == "Load" && (argc == 1 || argc == 2)) {
+            ExprVal src = GenExpr(e.kids[0]);
+            string offOp = argc == 2 ? GenExpr(e.kids[1]).op : "0";
+            if (IsSpanType(src.ty)) {
+                string slen = NT();
+                L("  " + slen + " = extractvalue { i8*, i64 } " + src.op + ", 1");
+                string neg = NT();
+                L("  " + neg + " = icmp slt i64 " + offOp + ", 0");
+                string end = NT();
+                L("  " + end + " = add i64 " + offOp + ", " + lanes);
+                string gt = NT();
+                L("  " + gt + " = icmp sgt i64 " + end + ", " + slen);
+                string oob = NT();
+                L("  " + oob + " = or i1 " + neg + ", " + gt);
+                EmitRuntimeCheckIf(e, oob, "span index out of bounds");
+                int ldo = NL(); int lbad = NL(); int ldone = NL();
+                L("  br i1 " + oob + ", label %L" + lbad + ", label %L" + ldo);
+                Label(ldo);
+                string ep = SpanElemPtr(src.op, offOp, ity);
+                string vp = NT();
+                L("  " + vp + " = bitcast " + ity + "* " + ep + " to " + vecTy + "*");
+                string ld = NT();
+                L("  " + ld + " = load " + vecTy + ", " + vecTy + "* " + vp + ", align 1");
+                string doLbl = curLbl;
+                L("  br label %L" + ldone);
+                Label(lbad);
+                string badLbl = curLbl;
+                L("  br label %L" + ldone);
+                Label(ldone);
+                string res = NT();
+                L("  " + res + " = phi " + vecTy + " [ " + ld + ", %" + doLbl + " ], [ zeroinitializer, %" + badLbl + " ]");
+                return new ExprVal(res, vecType);
+            }
+            if (src.ty != null && src.ty.ival >= 1) {
+                string alen = NT();
+                L("  " + alen + " = call i64 @zarr_len(i64* " + src.op + ")");
+                string neg = NT();
+                L("  " + neg + " = icmp slt i64 " + offOp + ", 0");
+                string end = NT();
+                L("  " + end + " = add i64 " + offOp + ", " + lanes);
+                string gt = NT();
+                L("  " + gt + " = icmp sgt i64 " + end + ", " + alen);
+                string oob = NT();
+                L("  " + oob + " = or i1 " + neg + ", " + gt);
+                EmitRuntimeCheckIf(e, oob, "array index out of bounds");
+                int ldo = NL(); int lbad = NL(); int ldone = NL();
+                L("  br i1 " + oob + ", label %L" + lbad + ", label %L" + ldo);
+                Label(ldo);
+                string bp = src.op;
+                if (ity != "i64") { bp = NT(); L("  " + bp + " = bitcast i64* " + src.op + " to " + ity + "*"); }
+                string ep = NT();
+                L("  " + ep + " = getelementptr " + ity + ", " + ity + "* " + bp + ", i64 " + offOp);
+                string vp = NT();
+                L("  " + vp + " = bitcast " + ity + "* " + ep + " to " + vecTy + "*");
+                string ld = NT();
+                L("  " + ld + " = load " + vecTy + ", " + vecTy + "* " + vp + ", align 1");
+                string doLbl = curLbl;
+                L("  br label %L" + ldone);
+                Label(lbad);
+                string badLbl = curLbl;
+                L("  br label %L" + ldone);
+                Label(ldone);
+                string res = NT();
+                L("  " + res + " = phi " + vecTy + " [ " + ld + ", %" + doLbl + " ], [ zeroinitializer, %" + badLbl + " ]");
+                return new ExprVal(res, vecType);
+            }
+            string rawPtr = NmAddr(src, "0");
+            string bp0 = NT();
+            L("  " + bp0 + " = bitcast i8* " + rawPtr + " to " + ity + "*");
+            string ep0 = NT();
+            L("  " + ep0 + " = getelementptr " + ity + ", " + ity + "* " + bp0 + ", i64 " + offOp);
+            string vp0 = NT();
+            L("  " + vp0 + " = bitcast " + ity + "* " + ep0 + " to " + vecTy + "*");
+            string ld0 = NT();
+            L("  " + ld0 + " = load " + vecTy + ", " + vecTy + "* " + vp0 + ", align 1");
+            return new ExprVal(ld0, vecType);
+        }
+        if ((m == "Min" || m == "Max") && argc == 2) {
+            ExprVal a = GenExpr(e.kids[0]);
+            ExprVal b = GenExpr(e.kids[1]);
+            return new ExprVal(EmitVecMinMax(vecTy, lanes, ity, uns, a.op, b.op, m == "Max"), vecType);
+        }
+        if (m == "Clamp" && argc == 3) {
+            ExprVal v = GenExpr(e.kids[0]);
+            ExprVal lo = GenExpr(e.kids[1]);
+            ExprVal hi = GenExpr(e.kids[2]);
+            string m0 = EmitVecMinMax(vecTy, lanes, ity, uns, v.op, lo.op, true);
+            string m1 = EmitVecMinMax(vecTy, lanes, ity, uns, m0, hi.op, false);
+            return new ExprVal(m1, vecType);
+        }
+        if (m == "Fma" && argc == 3) {
+            ExprVal a = GenExpr(e.kids[0]);
+            ExprVal b = GenExpr(e.kids[1]);
+            ExprVal c = GenExpr(e.kids[2]);
+            if (ity == "float" || ity == "double") {
+                string fsuf = ity == "float" ? "f32" : "f64";
+                string intr = "llvm.fma.v" + lanes + fsuf;
+                EnsureIntrinsic(intr, vecTy, vecTy + ", " + vecTy + ", " + vecTy);
+                string r = NT();
+                L("  " + r + " = call " + vecTy + " @" + intr + "(" + vecTy + " " + a.op + ", " + vecTy + " " + b.op + ", " + vecTy + " " + c.op + ")");
+                return new ExprVal(r, vecType);
+            }
+            string p = NT();
+            L("  " + p + " = mul " + vecTy + " " + a.op + ", " + b.op);
+            string s = NT();
+            L("  " + s + " = add " + vecTy + " " + p + ", " + c.op);
+            return new ExprVal(s, vecType);
+        }
+        if (m == "Sqrt" && argc == 1) {
+            ExprVal a = GenExpr(e.kids[0]);
+            string fsuf = ity == "float" ? "f32" : "f64";
+            string intr = "llvm.sqrt.v" + lanes + fsuf;
+            EnsureIntrinsic(intr, vecTy, vecTy);
+            string r = NT();
+            L("  " + r + " = call " + vecTy + " @" + intr + "(" + vecTy + " " + a.op + ")");
+            return new ExprVal(r, vecType);
+        }
+        return null;
+    }
+
+    ExprVal EmitVecReduce(string vecOp, Node vecType, string kind) {
+        int lanes = ConstIntTypeArg(vecType);
+        Node el = VecElem(vecType);
+        string ity = VecLaneIty(el);
+        bool uns = VecLaneUnsigned(el);
+        string vecTy = VecLL(vecType);
+        bool isF = ity == "float" || ity == "double";
+        string acc = NT();
+        L("  " + acc + " = extractelement " + vecTy + " " + vecOp + ", i32 0");
+        int i = 1;
+        while (i < lanes) {
+            string lv = NT();
+            L("  " + lv + " = extractelement " + vecTy + " " + vecOp + ", i32 " + i);
+            string nx = NT();
+            if (kind == "Sum") {
+                L("  " + nx + " = " + (isF ? "fadd " : "add ") + ity + " " + acc + ", " + lv);
+            } else {
+                bool isMax = kind == "HMax";
+                string cmp = NT();
+                if (isF) {
+                    L("  " + cmp + " = fcmp " + (isMax ? "ogt " : "olt ") + ity + " " + acc + ", " + lv);
+                } else {
+                    string pred = isMax ? (uns ? "ugt" : "sgt") : (uns ? "ult" : "slt");
+                    L("  " + cmp + " = icmp " + pred + " " + ity + " " + acc + ", " + lv);
+                }
+                L("  " + nx + " = select i1 " + cmp + ", " + ity + " " + acc + ", " + ity + " " + lv);
+            }
+            acc = nx;
+            i = i + 1;
+        }
+        return VecLaneToScalar(acc, el, ity);
+    }
+
+    ExprVal GenVecInstanceCall(ExprVal recv, string m, Node e) {
+        int lanes = ConstIntTypeArg(recv.ty);
+        Node el = VecElem(recv.ty);
+        string ity = VecLaneIty(el);
+        string vecTy = VecLL(recv.ty);
+        int argc = e.kids.Count;
+        if (m == "WithLane" && argc == 2) {
+            ExprVal idx = GenExpr(e.kids[0]);
+            ExprVal val = GenExpr(e.kids[1]);
+            string idx32 = NT();
+            L("  " + idx32 + " = trunc i64 " + idx.op + " to i32");
+            string lv = ScalarToVecLane(val, el, ity);
+            string r = NT();
+            L("  " + r + " = insertelement " + vecTy + " " + recv.op + ", " + ity + " " + lv + ", i32 " + idx32);
+            return new ExprVal(r, recv.ty);
+        }
+        if ((m == "Sum" || m == "HMin" || m == "HMax") && argc == 0) {
+            return EmitVecReduce(recv.op, recv.ty, m);
+        }
+        if (m == "Dot" && argc == 1) {
+            ExprVal other = GenExpr(e.kids[0]);
+            bool isF = ity == "float" || ity == "double";
+            string prod = NT();
+            L("  " + prod + " = " + (isF ? "fmul " : "mul ") + vecTy + " " + recv.op + ", " + other.op);
+            return EmitVecReduce(prod, recv.ty, "Sum");
+        }
+        if (m == "Store" && (argc == 1 || argc == 2)) {
+            ExprVal dst = GenExpr(e.kids[0]);
+            string offOp = argc == 2 ? GenExpr(e.kids[1]).op : "0";
+            if (IsSpanType(dst.ty)) {
+                string slen = NT();
+                L("  " + slen + " = extractvalue { i8*, i64 } " + dst.op + ", 1");
+                string neg = NT();
+                L("  " + neg + " = icmp slt i64 " + offOp + ", 0");
+                string end = NT();
+                L("  " + end + " = add i64 " + offOp + ", " + lanes);
+                string gt = NT();
+                L("  " + gt + " = icmp sgt i64 " + end + ", " + slen);
+                string oob = NT();
+                L("  " + oob + " = or i1 " + neg + ", " + gt);
+                EmitRuntimeCheckIf(e, oob, "index out of bounds: span store");
+                int ldo = NL(); int lskip = NL();
+                L("  br i1 " + oob + ", label %L" + lskip + ", label %L" + ldo);
+                Label(ldo);
+                string ep = SpanElemPtr(dst.op, offOp, ity);
+                string vp = NT();
+                L("  " + vp + " = bitcast " + ity + "* " + ep + " to " + vecTy + "*");
+                L("  store " + vecTy + " " + recv.op + ", " + vecTy + "* " + vp + ", align 1");
+                L("  br label %L" + lskip);
+                Label(lskip);
+                return new ExprVal("0", MkType("void"));
+            }
+            if (dst.ty != null && dst.ty.ival >= 1) {
+                string alen = NT();
+                L("  " + alen + " = call i64 @zarr_len(i64* " + dst.op + ")");
+                string neg = NT();
+                L("  " + neg + " = icmp slt i64 " + offOp + ", 0");
+                string end = NT();
+                L("  " + end + " = add i64 " + offOp + ", " + lanes);
+                string gt = NT();
+                L("  " + gt + " = icmp sgt i64 " + end + ", " + alen);
+                string oob = NT();
+                L("  " + oob + " = or i1 " + neg + ", " + gt);
+                EmitRuntimeCheckIf(e, oob, "index out of bounds: array store");
+                int ldo = NL(); int lskip = NL();
+                L("  br i1 " + oob + ", label %L" + lskip + ", label %L" + ldo);
+                Label(ldo);
+                string bp = dst.op;
+                if (ity != "i64") { bp = NT(); L("  " + bp + " = bitcast i64* " + dst.op + " to " + ity + "*"); }
+                string ep = NT();
+                L("  " + ep + " = getelementptr " + ity + ", " + ity + "* " + bp + ", i64 " + offOp);
+                string vp = NT();
+                L("  " + vp + " = bitcast " + ity + "* " + ep + " to " + vecTy + "*");
+                L("  store " + vecTy + " " + recv.op + ", " + vecTy + "* " + vp + ", align 1");
+                L("  br label %L" + lskip);
+                Label(lskip);
+                return new ExprVal("0", MkType("void"));
+            }
+            string rawPtr = NmAddr(dst, "0");
+            string bp0 = NT();
+            L("  " + bp0 + " = bitcast i8* " + rawPtr + " to " + ity + "*");
+            string ep0 = NT();
+            L("  " + ep0 + " = getelementptr " + ity + ", " + ity + "* " + bp0 + ", i64 " + offOp);
+            string vp0 = NT();
+            L("  " + vp0 + " = bitcast " + ity + "* " + ep0 + " to " + vecTy + "*");
+            L("  store " + vecTy + " " + recv.op + ", " + vecTy + "* " + vp0 + ", align 1");
+            return new ExprVal("0", MkType("void"));
+        }
+        return null;
+    }
+
+    string ToF32Carrier(ExprVal v) {
+        if (v.ty != null && IsDbl(v.ty)) {
+            string f = NT();
+            L("  " + f + " = fptrunc double " + v.op + " to float");
+            return f;
+        }
+        string conv = VecLaneUnsigned(v.ty) ? "uitofp" : "sitofp";
+        string f2 = NT();
+        L("  " + f2 + " = " + conv + " i64 " + v.op + " to float");
+        return f2;
+    }
+
+    ExprVal FromF32Carrier(string fop) {
+        string d = NT();
+        L("  " + d + " = fpext float " + fop + " to double");
+        return new ExprVal(d, MkType("float"));
+    }
+
+    ExprVal GenMathFCall(string name, Node e) {
+        int argc = e.kids.Count;
+        string intr1 = "";
+        if (name == "Sqrt") { intr1 = "llvm.sqrt.f32"; }
+        else if (name == "Floor") { intr1 = "llvm.floor.f32"; }
+        else if (name == "Ceiling") { intr1 = "llvm.ceil.f32"; }
+        else if (name == "Round") { intr1 = "llvm.rint.f32"; }
+        else if (name == "Truncate") { intr1 = "llvm.trunc.f32"; }
+        else if (name == "Abs") { intr1 = "llvm.fabs.f32"; }
+        if (intr1 != "" && argc == 1) {
+            ExprVal a = GenExpr(e.kids[0]);
+            EnsureIntrinsic(intr1, "float", "float");
+            string af = ToF32Carrier(a);
+            string rf = NT();
+            L("  " + rf + " = call float @" + intr1 + "(float " + af + ")");
+            return FromF32Carrier(rf);
+        }
+        string fn1 = "";
+        if (name == "Sin") { fn1 = "sinf"; }
+        else if (name == "Cos") { fn1 = "cosf"; }
+        else if (name == "Tan") { fn1 = "tanf"; }
+        else if (name == "Asin") { fn1 = "asinf"; }
+        else if (name == "Acos") { fn1 = "acosf"; }
+        else if (name == "Atan") { fn1 = "atanf"; }
+        else if (name == "Exp") { fn1 = "expf"; }
+        else if (name == "Log") { fn1 = "logf"; }
+        else if (name == "Log2") { fn1 = "log2f"; }
+        else if (name == "Log10") { fn1 = "log10f"; }
+        else if (name == "Cbrt") { fn1 = "cbrtf"; }
+        if (fn1 != "" && argc == 1) {
+            ExprVal a = GenExpr(e.kids[0]);
+            if (!ExternSeen(fn1)) { externDecls.Add(fn1); H("declare float @" + fn1 + "(float) nounwind"); }
+            string af = ToF32Carrier(a);
+            string rf = NT();
+            L("  " + rf + " = call float @" + fn1 + "(float " + af + ")");
+            return FromF32Carrier(rf);
+        }
+        if ((name == "Pow" || name == "Atan2") && argc == 2) {
+            string fn2 = name == "Pow" ? "powf" : "atan2f";
+            ExprVal a = GenExpr(e.kids[0]);
+            ExprVal b = GenExpr(e.kids[1]);
+            if (!ExternSeen(fn2)) { externDecls.Add(fn2); H("declare float @" + fn2 + "(float, float) nounwind"); }
+            string af = ToF32Carrier(a);
+            string bf = ToF32Carrier(b);
+            string rf = NT();
+            L("  " + rf + " = call float @" + fn2 + "(float " + af + ", float " + bf + ")");
+            return FromF32Carrier(rf);
+        }
+        if ((name == "Min" || name == "Max") && argc == 2) {
+            ExprVal a = GenExpr(e.kids[0]);
+            ExprVal b = GenExpr(e.kids[1]);
+            string af = ToF32Carrier(a);
+            string bf = ToF32Carrier(b);
+            string an = NT(); L("  " + an + " = fcmp uno float " + af + ", " + af);
+            string bn = NT(); L("  " + bn + " = fcmp uno float " + bf + ", " + bf);
+            string c = NT();
+            L("  " + c + " = fcmp " + (name == "Max" ? "ogt" : "olt") + " float " + af + ", " + bf);
+            string pk = NT(); L("  " + pk + " = select i1 " + c + ", float " + af + ", float " + bf);
+            string fb = NT(); L("  " + fb + " = select i1 " + bn + ", float " + bf + ", float " + pk);
+            string rf = NT(); L("  " + rf + " = select i1 " + an + ", float " + af + ", float " + fb);
+            return FromF32Carrier(rf);
+        }
+        if (name == "Clamp" && argc == 3) {
+            ExprVal v = GenExpr(e.kids[0]);
+            ExprVal lo = GenExpr(e.kids[1]);
+            ExprVal hi = GenExpr(e.kids[2]);
+            string vf = ToF32Carrier(v);
+            string lf = ToF32Carrier(lo);
+            string hf = ToF32Carrier(hi);
+            string clt = NT(); L("  " + clt + " = fcmp olt float " + vf + ", " + lf);
+            string m0 = NT(); L("  " + m0 + " = select i1 " + clt + ", float " + lf + ", float " + vf);
+            string cgt = NT(); L("  " + cgt + " = fcmp ogt float " + m0 + ", " + hf);
+            string m1 = NT(); L("  " + m1 + " = select i1 " + cgt + ", float " + hf + ", float " + m0);
+            return FromF32Carrier(m1);
+        }
+        if (name == "FusedMultiplyAdd" && argc == 3) {
+            ExprVal a = GenExpr(e.kids[0]);
+            ExprVal b = GenExpr(e.kids[1]);
+            ExprVal c = GenExpr(e.kids[2]);
+            EnsureIntrinsic("llvm.fma.f32", "float", "float, float, float");
+            string af = ToF32Carrier(a);
+            string bf = ToF32Carrier(b);
+            string cf = ToF32Carrier(c);
+            string rf = NT();
+            L("  " + rf + " = call float @llvm.fma.f32(float " + af + ", float " + bf + ", float " + cf + ")");
+            return FromF32Carrier(rf);
+        }
+        if (name == "Sign" && argc == 1) {
+            ExprVal a = GenExpr(e.kids[0]);
+            string af = ToF32Carrier(a);
+            string gt = NT(); L("  " + gt + " = fcmp ogt float " + af + ", 0.0");
+            string lt = NT(); L("  " + lt + " = fcmp olt float " + af + ", 0.0");
+            string g64 = NT(); L("  " + g64 + " = zext i1 " + gt + " to i64");
+            string l64 = NT(); L("  " + l64 + " = zext i1 " + lt + " to i64");
+            string res = NT(); L("  " + res + " = sub i64 " + g64 + ", " + l64);
+            return new ExprVal(res, MkType("int"));
+        }
+        return null;
+    }
+
 }

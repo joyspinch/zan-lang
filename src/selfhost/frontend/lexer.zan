@@ -30,6 +30,7 @@ public class Lexer {
     // nested #if/#else conditional stack. Only the target-platform macros the
     // stdlib tests are predefined.
     public List<string> ppName;
+    public List<string> ppVal;
     public List<int> ppActive;   // this frame emits tokens (accounts for ancestors)
     public List<int> ppParent;   // enclosing region was active when frame pushed
     public List<int> ppTaken;    // some branch of this frame has been taken
@@ -49,6 +50,7 @@ public class Lexer {
         escMsgLine = new List<int>();
         escMsgCol = new List<int>();
         ppName = new List<string>();
+        ppVal = new List<string>();
         ppActive = new List<int>();
         ppParent = new List<int>();
         ppTaken = new List<int>();
@@ -66,41 +68,31 @@ public class Lexer {
         // instead of the Darwin ones. ARM64 stays: the target is arm64.
         // Presence-based like the whole table; any other env value (or
         // none) keeps the host table exactly as before.
-        ppName.Add("ZAN");
+        PpDefine("ZAN");
         if (publishing) {
-            ppName.Add("PUBLISH");
-            ppName.Add("RELEASE");
+            PpDefine("PUBLISH");
+            PpDefine("RELEASE");
         } else {
-            ppName.Add("DEBUG");
+            PpDefine("DEBUG");
         }
         long tgtEnv = ElfTargetEnv.GetEnvPtr("ZAN_TARGET");
         if (tgtEnv != 0 && ElfTargetEnv.Cmp(tgtEnv, "aarch64-linux") == 0) {
-            ppName.Add("LINUX"); ppName.Add("ARM64");
+            PpDefine("LINUX"); PpDefine("ARM64");
         } else if (tgtEnv != 0 && ElfTargetEnv.Cmp(tgtEnv, "x86_64-linux") == 0) {
-            // 批 46:x86_64 Linux 目标此前落进 host 表(MACOS/APPLE/
-            // ARM64),runtime_core 的 #if MACOS 臂(darwin exe_path/
-            // threadid 胶水)被烘进自包含容器,musl 永远供不了这两个
-            // 符号——vehicle 首启实证。与 aarch64-linux 同源:LINUX 换
-            // MACOS/APPLE,#if 臂编 POSIX/dirent/proc 面;X86_64 换
-            // ARM64(stdlib 的结构布局按字长挑选)。
-            ppName.Add("LINUX"); ppName.Add("X86_64");
+            PpDefine("LINUX"); PpDefine("X86_64");
         } else if (tgtEnv != 0 && ElfTargetEnv.Cmp(tgtEnv, "x86_64-macos") == 0) {
-            // x86_64 macOS target: Darwin stdlib arms (the MACOS/APPLE
-            // contract is about the OS, not the chip), X86_64 replaces ARM64
-            ppName.Add("MACOS"); ppName.Add("APPLE"); ppName.Add("X86_64");
+            PpDefine("MACOS"); PpDefine("APPLE"); PpDefine("X86_64");
         } else {
-            // No ZAN_TARGET: retarget to the host the compiler itself was
-            // built on. gen0 stamps the host platform macros while compiling
-            // this file, so the static arms below bake the matching table
-            // into gen1 per build host (mirrors zan_target_host + the
-            // zan_apply_lex_defines switch). The default arm stays the
-            // historical macOS/ARM64 table.
             #if WINDOWS
-            ppName.Add("WINDOWS"); ppName.Add("WIN32"); ppName.Add("X86_64");
+            PpDefine("WINDOWS"); PpDefine("WIN32"); PpDefine("X86_64");
             #else
-            ppName.Add("MACOS"); ppName.Add("APPLE"); ppName.Add("ARM64");
+            PpDefine("MACOS"); PpDefine("APPLE"); PpDefine("ARM64");
             #endif
         }
+    }
+
+    public void Define(string name, string val) {
+        PpDefineVal(name, val != null && val != "" ? val : "1");
     }
 
     bool PpIsDef(string name) {
@@ -108,15 +100,36 @@ public class Lexer {
         while (i < ppName.Count) { if (ppName[i] == name) { return true; } i = i + 1; }
         return false;
     }
-    void PpDefine(string name) { if (!PpIsDef(name)) { ppName.Add(name); } }
+    string PpGetVal(string name) {
+        int i = 0;
+        while (i < ppName.Count) {
+            if (ppName[i] == name) { return i < ppVal.Count ? ppVal[i] : "1"; }
+            i = i + 1;
+        }
+        return "";
+    }
+    void PpDefine(string name) { PpDefineVal(name, "1"); }
+    void PpDefineVal(string name, string val) {
+        int i = 0;
+        while (i < ppName.Count) {
+            if (ppName[i] == name) { ppVal[i] = val; return; }
+            i = i + 1;
+        }
+        ppName.Add(name);
+        ppVal.Add(val);
+    }
     void PpUndef(string name) {
         int i = 0;
         while (i < ppName.Count) {
-            if (ppName[i] == name) { ppName[i] = ""; return; }  // tombstone (no RemoveAt)
+            if (ppName[i] == name) { ppName[i] = ""; ppVal[i] = ""; return; }  // tombstone (no RemoveAt)
             i = i + 1;
         }
     }
-    void PpPush(int pa, int c, int t) {
+    void PpPush(int pa, int c, int t, int dl, int dc) {
+        if (ppTop >= 64) {
+            EscErr("[E0001] preprocessor conditional nesting depth exceeds 64", dl, dc);
+            return;
+        }
         if (ppTop < ppActive.Count) { ppActive[ppTop] = c; ppParent[ppTop] = pa; ppTaken[ppTop] = t; }
         else { ppActive.Add(c); ppParent.Add(pa); ppTaken.Add(t); }
         ppTop = ppTop + 1;
@@ -149,23 +162,68 @@ public class Lexer {
         return v;
     }
     int PeEq() {
+        int v = PeRel();
+        while (true) {
+            if (PeEat2(61, 61)) { int r = PeRel(); if (v == r) { v = 1; } else { v = 0; } }
+            else if (PeEat2(33, 61)) { int r = PeRel(); if (v != r) { v = 1; } else { v = 0; } }
+            else { return v; }
+        }
+    }
+    int PeRel() {
         int v = PeUnary();
         while (true) {
-            if (PeEat2(61, 61)) { int r = PeUnary(); if (v == r) { v = 1; } else { v = 0; } }
-            else if (PeEat2(33, 61)) { int r = PeUnary(); if (v != r) { v = 1; } else { v = 0; } }
+            PeWs();
+            if (PeEat2(60, 61)) { int r = PeUnary(); v = v <= r ? 1 : 0; }
+            else if (PeEat2(62, 61)) { int r = PeUnary(); v = v >= r ? 1 : 0; }
+            else if (PeCh() == 60 && PeCh1() != 60) { pePos = pePos + 1; int r = PeUnary(); v = v < r ? 1 : 0; }
+            else if (PeCh() == 62 && PeCh1() != 62) { pePos = pePos + 1; int r = PeUnary(); v = v > r ? 1 : 0; }
             else { return v; }
         }
     }
     int PeUnary() {
         PeWs();
         if (PeCh() == 33 && PeCh1() != 61) { pePos = pePos + 1; int v = PeUnary(); if (v == 0) { return 1; } return 0; }
+        if (PeCh() == 45) { pePos = pePos + 1; return -PeUnary(); }
         return PePrimary();
+    }
+    int PpEvalMacroVal(string val) {
+        if (val == "" || val == "true") { return 1; }
+        if (val == "false") { return 0; }
+        int p = 0;
+        bool neg = false;
+        if (p < val.Length && val[p] == '-') { neg = true; p = p + 1; }
+        if (p >= val.Length) { return 1; }
+        int acc = 0;
+        if (p + 2 <= val.Length && val[p] == '0' && (val[p + 1] == 'x' || val[p + 1] == 'X')) {
+            p = p + 2;
+            if (p >= val.Length) { return 1; }
+            while (p < val.Length) {
+                int ch = (int)val[p];
+                if (!IsHex(ch)) { return 1; }
+                acc = acc * 16 + HexDigitVal(ch);
+                p = p + 1;
+            }
+            return neg ? -acc : acc;
+        }
+        while (p < val.Length) {
+            int ch = (int)val[p];
+            if (!IsDigit(ch)) { return 1; }
+            acc = acc * 10 + (ch - 48);
+            p = p + 1;
+        }
+        return neg ? -acc : acc;
     }
     int PePrimary() {
         PeWs();
         int c = PeCh();
         if (c == 40) { pePos = pePos + 1; int v = PeOr(); PeWs(); if (PeCh() == 41) { pePos = pePos + 1; } return v; }
         if (c >= 48 && c <= 57) {
+            if (c == 48 && (PeCh1() == 120 || PeCh1() == 88)) {
+                pePos = pePos + 2;
+                int hv = 0;
+                while (pePos < peN && IsHex(PeCh())) { hv = hv * 16 + HexDigitVal(PeCh()); pePos = pePos + 1; }
+                return hv;
+            }
             int v = 0;
             while (pePos < peN && PeCh() >= 48 && PeCh() <= 57) { v = v * 10 + (PeCh() - 48); pePos = pePos + 1; }
             return v;
@@ -175,6 +233,8 @@ public class Lexer {
         while (pePos < peN && (IsAlnum(PeCh()))) { pePos = pePos + 1; }
         if (pePos == start) { return 0; }
         string id = peSrc.Substring(start, pePos - start);
+        if (id == "true") { return 1; }
+        if (id == "false") { return 0; }
         if (id == "defined") {
             PeWs();
             bool paren = false;
@@ -186,7 +246,7 @@ public class Lexer {
             if (PpIsDef(nm)) { return 1; }
             return 0;
         }
-        if (PpIsDef(id)) { return 1; }
+        if (PpIsDef(id)) { return PpEvalMacroVal(PpGetVal(id)); }
         return 0;
     }
 
@@ -212,9 +272,39 @@ public class Lexer {
         return s;
     }
 
+    string PpStripComments(string s) {
+        int i = 0;
+        int len = s.Length;
+        StringBuilder sb = null;
+        int last = 0;
+        while (i < len) {
+            if (i + 1 < len && s[i] == '/' && s[i + 1] == '/') {
+                if (sb == null) { return s.Substring(0, i); }
+                sb.Append(s.Substring(last, i - last));
+                return sb.ToString();
+            }
+            if (i + 1 < len && s[i] == '/' && s[i + 1] == '*') {
+                if (sb == null) { sb = new StringBuilder(); }
+                sb.Append(s.Substring(last, i - last));
+                sb.Append(" ");
+                i = i + 2;
+                while (i + 1 < len && !(s[i] == '*' && s[i + 1] == '/')) { i = i + 1; }
+                if (i + 1 < len) { i = i + 2; } else { i = len; }
+                last = i;
+                continue;
+            }
+            i = i + 1;
+        }
+        if (sb == null) { return s; }
+        sb.Append(s.Substring(last, len - last));
+        return sb.ToString();
+    }
+
     // Consume a `#...` directive line (the leading '#' is already consumed) and
     // update the define table / conditional stack.
     void Directive() {
+        int dirLine = line;
+        int dirCol = col > 1 ? col - 1 : 1;
         // directive keyword
         while (pos < n && (Peek() == 32 || Peek() == 9)) { Adv(); }
         int ds = pos;
@@ -226,21 +316,21 @@ public class Lexer {
         while (pos < n && Peek() != 10) { Adv(); }
         string rest = src.Substring(rs, pos - rs);
         if (dir == "if") {
-            string cond = TruncAtInnerDirective(rest, rs);
+            string cond = PpStripComments(TruncAtInnerDirective(rest, rs));
             int pa = 0; if (PpActiveNow()) { pa = 1; }
             int c = 0; if (pa == 1 && PeEval(cond) != 0) { c = 1; }
-            PpPush(pa, c, c);
+            PpPush(pa, c, c, dirLine, dirCol);
         } else if (dir == "ifdef" || dir == "ifndef") {
             int pa = 0; if (PpActiveNow()) { pa = 1; }
-            string nm = PpTrim(rest);
+            string nm = PpFirstWord(PpStripComments(rest));
             bool def = PpIsDef(nm);
             if (dir == "ifndef") { def = !def; }
             int c = 0; if (pa == 1 && def) { c = 1; }
-            PpPush(pa, c, c);
+            PpPush(pa, c, c, dirLine, dirCol);
         } else if (dir == "elif") {
             int top = ppTop - 1;
             if (top >= 0) {
-                string cond = TruncAtInnerDirective(rest, rs);
+                string cond = PpStripComments(TruncAtInnerDirective(rest, rs));
                 if (ppTaken[top] == 0 && ppParent[top] == 1 && PeEval(cond) != 0) { ppActive[top] = 1; ppTaken[top] = 1; }
                 else { ppActive[top] = 0; }
             }
@@ -254,11 +344,24 @@ public class Lexer {
             PpPop();
         } else if (dir == "define") {
             if (PpActiveNow()) {
-                string nm = PpFirstWord(rest);
-                if (nm != "") { PpDefine(nm); }
+                string clean = PpTrim(PpStripComments(rest));
+                string nm = PpFirstWord(clean);
+                if (nm != "") {
+                    string val = clean.Length > nm.Length ? PpTrim(clean.Substring(nm.Length)) : "1";
+                    if (val == "") { val = "1"; }
+                    PpDefineVal(nm, val);
+                }
             }
         } else if (dir == "undef") {
-            if (PpActiveNow()) { string nm = PpFirstWord(rest); if (nm != "") { PpUndef(nm); } }
+            if (PpActiveNow()) { string nm = PpFirstWord(PpStripComments(rest)); if (nm != "") { PpUndef(nm); } }
+        } else if (dir == "error") {
+            if (PpActiveNow()) {
+                EscErr("[E0002] #error " + PpTrim(PpStripComments(rest)), dirLine, dirCol);
+            }
+        } else if (dir == "warning") {
+            if (PpActiveNow()) {
+                EscErr("[W0003] #warning " + PpTrim(PpStripComments(rest)), dirLine, dirCol);
+            }
         }
     }
 
@@ -408,6 +511,7 @@ public class Lexer {
         bool isHex = false;
         bool isBin = false;
         numVal = 0; numBig = false; numDigits = 0;
+        int rawDigits = 0;
         if (Peek() == 48 && (Peek2() == 120 || Peek2() == 88)) {
             // hex
             isHex = true;
@@ -420,8 +524,13 @@ public class Lexer {
                     else if (c >= 97 && c <= 102) { d = c - 97 + 10; }
                     else { d = c - 65 + 10; }
                     NumDigit(d, 16);
+                    rawDigits = rawDigits + 1;
                 }
                 Adv();
+            }
+            if (rawDigits == 0) {
+                EscErr("[E0007] hexadecimal literal requires at least one hex digit after '0x'", startLine, startCol);
+                return new Token(TK.Invalid(), "hexadecimal literal requires at least one hex digit after '0x'", 0, startLine, startCol);
             }
         }
         if (Peek() == 48 && (Peek2() == 98 || Peek2() == 66)) {
@@ -430,8 +539,12 @@ public class Lexer {
             Adv(); Adv();
             while (pos < n && (Peek() == 48 || Peek() == 49 || Peek() == 95)) {
                 int c = Peek();
-                if (c != 95) { NumDigit(c - 48, 2); }
+                if (c != 95) { NumDigit(c - 48, 2); rawDigits = rawDigits + 1; }
                 Adv();
+            }
+            if (rawDigits == 0) {
+                EscErr("[E0007] binary literal requires at least one binary digit after '0b'", startLine, startCol);
+                return new Token(TK.Invalid(), "binary literal requires at least one binary digit after '0b'", 0, startLine, startCol);
             }
         }
         bool isOct = false;
@@ -442,8 +555,12 @@ public class Lexer {
             Adv(); Adv();
             while (pos < n && ((Peek() >= 48 && Peek() <= 55) || Peek() == 95)) {
                 int c = Peek();
-                if (c != 95) { NumDigit(c - 48, 8); }
+                if (c != 95) { NumDigit(c - 48, 8); rawDigits = rawDigits + 1; }
                 Adv();
+            }
+            if (rawDigits == 0) {
+                EscErr("[E0007] octal literal requires at least one octal digit after '0o'", startLine, startCol);
+                return new Token(TK.Invalid(), "octal literal requires at least one octal digit after '0o'", 0, startLine, startCol);
             }
         }
         if (!isHex && !isBin && !isOct) {

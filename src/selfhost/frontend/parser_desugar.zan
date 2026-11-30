@@ -22,7 +22,9 @@ public partial class Parser {
                 while (mi < d.kids.Count) {
                     Node m = d.kids[mi];
                     if (m.kind == AK.MethodDecl() && m.d != null && StmtHasYield(m.d)) {
-                        if (m.type != null && m.type.sval == "IEnumerable" && m.type.kids.Count == 1
+                        if (m.type != null && m.type.sval == "IAsyncEnumerable" && m.type.kids.Count == 1) {
+                            DesugarAsyncIterator(unit, d, m);
+                        } else if (m.type != null && m.type.sval == "IEnumerable" && m.type.kids.Count == 1
                                 && HasModBit(m.mods, MOD.Static())) {
                             DesugarLazyIterator(unit, d, m);
                         } else {
@@ -451,6 +453,296 @@ public partial class Parser {
             int i = 0;
             while (i < s.kids.Count) { Node c = s.kids[i]; c.b = RewriteYieldOne(c.b); i = i + 1; }
         }
+    }
+
+    Node AsyncIterRewriteOne(Node s) {
+        if (s == null) { return null; }
+        if (s.kind == AK.YieldStmt()) {
+            int ln = s.line; int cl = s.col;
+            if (s.a == null) {
+                Node r = new Node(AK.ReturnStmt());
+                r.line = ln; r.col = cl;
+                return r;
+            }
+            Node th = new Node(AK.ThisExpr()); th.line = ln; th.col = cl;
+            Node ch = IterMember(th, "__ch", ln, cl);
+            Node wm = IterMember(ch, "Write", ln, cl);
+            Node wcall = new Node(AK.Call());
+            wcall.a = wm; wcall.line = ln; wcall.col = cl;
+            wcall.Add(s.a);
+            Node aw = new Node(AK.AwaitExpr());
+            aw.a = wcall; aw.line = ln; aw.col = cl;
+            Node neg = new Node(AK.Unary());
+            neg.op = TK.Bang(); neg.a = aw; neg.line = ln; neg.col = cl;
+            Node ret = new Node(AK.ReturnStmt());
+            ret.line = ln; ret.col = cl;
+            Node ifs = new Node(AK.IfStmt());
+            ifs.a = neg; ifs.b = ret; ifs.c = null;
+            ifs.line = ln; ifs.col = cl;
+            return ifs;
+        }
+        AsyncIterRewriteYields(s);
+        return s;
+    }
+
+    void AsyncIterRewriteYields(Node s) {
+        if (s == null) { return; }
+        int k = s.kind;
+        if (k == AK.Block()) {
+            int i = 0;
+            while (i < s.kids.Count) { s.kids[i] = AsyncIterRewriteOne(s.kids[i]); i = i + 1; }
+        } else if (k == AK.IfStmt()) {
+            s.b = AsyncIterRewriteOne(s.b);
+            s.c = AsyncIterRewriteOne(s.c);
+        } else if (k == AK.WhileStmt()) {
+            s.b = AsyncIterRewriteOne(s.b);
+        } else if (k == AK.DoWhileStmt()) {
+            s.b = AsyncIterRewriteOne(s.b);
+        } else if (k == AK.ForStmt()) {
+            s.d = AsyncIterRewriteOne(s.d);
+        } else if (k == AK.ForeachStmt()) {
+            s.c = AsyncIterRewriteOne(s.c);
+        } else if (k == AK.TryStmt()) {
+            s.a = AsyncIterRewriteOne(s.a);
+            Node cc = s.b;
+            while (cc != null) { cc.a = AsyncIterRewriteOne(cc.a); cc = cc.b; }
+            s.c = AsyncIterRewriteOne(s.c);
+        } else if (k == AK.SwitchStmt()) {
+            int i = 0;
+            while (i < s.kids.Count) { Node c = s.kids[i]; c.b = AsyncIterRewriteOne(c.b); i = i + 1; }
+        }
+    }
+
+    void DesugarAsyncIterator(Node unit, Node enc, Node m) {
+        Node rt = m.type;
+        if (rt == null || rt.kids.Count != 1) { return; }
+        Node elemTy = rt.kids[0];
+        int ln = m.line; int cl = m.col;
+
+        string clsName = "__AsyncIter_" + m.sval + "_" + iterSynthCounter;
+        iterSynthCounter = iterSynthCounter + 1;
+
+        Node cls = new Node(AK.ClassDecl());
+        cls.sval = clsName;
+        cls.mods = 0;
+        cls.line = ln; cls.col = cl;
+        cls.nsName = enc.nsName;
+        cls.nsUsings = new List<string>();
+        if (enc.nsUsings != null) {
+            int ui = 0;
+            while (ui < enc.nsUsings.Count) { cls.nsUsings.Add(enc.nsUsings[ui]); ui = ui + 1; }
+        }
+        if (!ContainsStr(cls.nsUsings, "System")) { cls.nsUsings.Add("System"); }
+        if (!ContainsStr(cls.nsUsings, "System.Collections.Generic")) { cls.nsUsings.Add("System.Collections.Generic"); }
+        if (!ContainsStr(cls.nsUsings, "System.Threading")) { cls.nsUsings.Add("System.Threading"); }
+
+        Node ibase = IterTypeRef("IAsyncEnumerator", ln, cl);
+        ibase.Add(elemTy); ibase.a = elemTy;
+        cls.sval2 = "IAsyncEnumerator";
+        cls.type = ibase;
+
+        Node ebase = IterTypeRef("IAsyncEnumerable", ln, cl);
+        ebase.Add(elemTy); ebase.a = elemTy;
+        cls.interfaces.Add("IAsyncEnumerable");
+        cls.interfaceRefs = new List<Node>();
+        cls.interfaceRefs.Add(ebase);
+
+        Node chTy = IterTypeRef("Channel", ln, cl);
+        chTy.Add(elemTy); chTy.a = elemTy;
+        IterAddField(cls, "__ch", chTy, ln, cl);
+        IterAddField(cls, "__cur", elemTy, ln, cl);
+        IterAddField(cls, "__started", IterTypeRef("bool", ln, cl), ln, cl);
+
+        Node ctor = new Node(AK.CtorDecl());
+        ctor.sval = clsName;
+        ctor.mods = MOD.Public();
+        ctor.line = ln; ctor.col = cl;
+        Node cbody = new Node(AK.Block()); cbody.line = ln; cbody.col = cl;
+        ctor.d = cbody;
+
+        // this.__ch = new Channel<T>(1);
+        Node nwCh = new Node(AK.NewExpr());
+        nwCh.type = chTy; nwCh.line = ln; nwCh.col = cl;
+        nwCh.Add(IterInt(1, ln, cl));
+        Node th0 = new Node(AK.ThisExpr()); th0.line = ln; th0.col = cl;
+        Node asCh = new Node(AK.ExprStmt()); asCh.line = ln; asCh.col = cl;
+        asCh.a = IterAssign(IterMember(th0, "__ch", ln, cl), nwCh, ln, cl);
+        cbody.Add(asCh);
+
+        // this.__started = false;
+        Node th1 = new Node(AK.ThisExpr()); th1.line = ln; th1.col = cl;
+        Node asSt = new Node(AK.ExprStmt()); asSt.line = ln; asSt.col = cl;
+        asSt.a = IterAssign(IterMember(th1, "__started", ln, cl), IterBool(false, ln, cl), ln, cl);
+        cbody.Add(asSt);
+
+        Node nw = new Node(AK.NewExpr());
+        nw.type = IterTypeRef(clsName, ln, cl);
+        nw.line = ln; nw.col = cl;
+
+        int pi = 0;
+        int paramCount = 0;
+        while (pi < m.kids.Count) {
+            Node pm = m.kids[pi];
+            if (pm.kind == AK.Param()) {
+                string fbuf = "__arg" + paramCount;
+                paramCount = paramCount + 1;
+                IterAddField(cls, fbuf, pm.type, ln, cl);
+                Node np = new Node(AK.Param());
+                np.sval = pm.sval; np.type = pm.type; np.line = ln; np.col = cl;
+                ctor.Add(np);
+                Node thp = new Node(AK.ThisExpr()); thp.line = ln; thp.col = cl;
+                Node asp = new Node(AK.ExprStmt()); asp.line = ln; asp.col = cl;
+                asp.a = IterAssign(IterMember(thp, fbuf, ln, cl), IterIdent(pm.sval, ln, cl), ln, cl);
+                cbody.Add(asp);
+                nw.Add(IterIdent(pm.sval, ln, cl));
+            }
+            pi = pi + 1;
+        }
+        cls.Add(ctor);
+
+        // private async void __Produce(original params) { try { body } finally { this.__ch.Complete(); } }
+        AsyncIterRewriteYields(m.d);
+        Node prod = new Node(AK.MethodDecl());
+        prod.sval = "__Produce";
+        prod.type = IterTypeRef("void", ln, cl);
+        prod.mods = MOD.Private() + MOD.Async();
+        prod.line = ln; prod.col = cl;
+        pi = 0;
+        while (pi < m.kids.Count) {
+            Node pm = m.kids[pi];
+            if (pm.kind == AK.Param()) {
+                Node np2 = new Node(AK.Param());
+                np2.sval = pm.sval; np2.type = pm.type; np2.line = ln; np2.col = cl;
+                prod.Add(np2);
+            }
+            pi = pi + 1;
+        }
+        Node thFin = new Node(AK.ThisExpr()); thFin.line = ln; thFin.col = cl;
+        Node finCall = new Node(AK.Call());
+        finCall.a = IterMember(IterMember(thFin, "__ch", ln, cl), "Complete", ln, cl);
+        finCall.line = ln; finCall.col = cl;
+        Node finStmt = new Node(AK.ExprStmt()); finStmt.a = finCall; finStmt.line = ln; finStmt.col = cl;
+        Node finBlk = new Node(AK.Block()); finBlk.line = ln; finBlk.col = cl;
+        finBlk.Add(finStmt);
+        Node prodTry = new Node(AK.TryStmt());
+        prodTry.a = m.d; prodTry.b = null; prodTry.c = finBlk; prodTry.line = ln; prodTry.col = cl;
+        Node prodBody = new Node(AK.Block()); prodBody.line = ln; prodBody.col = cl;
+        prodBody.Add(prodTry);
+        prod.d = prodBody;
+        cls.Add(prod);
+
+        // public async Task<bool> MoveNextAsync()
+        Node mn = new Node(AK.MethodDecl());
+        mn.sval = "MoveNextAsync";
+        Node mnRet = IterTypeRef("Task", ln, cl);
+        Node bty = IterTypeRef("bool", ln, cl);
+        mnRet.Add(bty); mnRet.a = bty;
+        mn.type = mnRet;
+        mn.mods = MOD.Public() + MOD.Async();
+        mn.line = ln; mn.col = cl;
+        Node mb = new Node(AK.Block()); mb.line = ln; mb.col = cl;
+
+        Node thS1 = new Node(AK.ThisExpr()); thS1.line = ln; thS1.col = cl;
+        Node notSt = new Node(AK.Unary());
+        notSt.op = TK.Bang(); notSt.a = IterMember(thS1, "__started", ln, cl); notSt.line = ln; notSt.col = cl;
+        Node thS2 = new Node(AK.ThisExpr()); thS2.line = ln; thS2.col = cl;
+        Node setSt = new Node(AK.ExprStmt()); setSt.line = ln; setSt.col = cl;
+        setSt.a = IterAssign(IterMember(thS2, "__started", ln, cl), IterBool(true, ln, cl), ln, cl);
+
+        Node thP = new Node(AK.ThisExpr()); thP.line = ln; thP.col = cl;
+        Node pcall = new Node(AK.Call());
+        pcall.a = IterMember(thP, "__Produce", ln, cl);
+        pcall.line = ln; pcall.col = cl;
+        int ai = 0;
+        while (ai < paramCount) {
+            Node thA = new Node(AK.ThisExpr()); thA.line = ln; thA.col = cl;
+            pcall.Add(IterMember(thA, "__arg" + ai, ln, cl));
+            ai = ai + 1;
+        }
+        Node spCall = new Node(AK.Call());
+        spCall.a = IterMember(IterIdent("Task", ln, cl), "Spawn", ln, cl);
+        spCall.Add(pcall); spCall.line = ln; spCall.col = cl;
+        Node spStmt = new Node(AK.ExprStmt()); spStmt.a = spCall; spStmt.line = ln; spStmt.col = cl;
+        Node ifBlk = new Node(AK.Block()); ifBlk.line = ln; ifBlk.col = cl;
+        ifBlk.Add(setSt); ifBlk.Add(spStmt);
+        Node ifSt = new Node(AK.IfStmt()); ifSt.a = notSt; ifSt.b = ifBlk; ifSt.c = null; ifSt.line = ln; ifSt.col = cl;
+        mb.Add(ifSt);
+
+        Node vdecl = new Node(AK.VarDecl());
+        vdecl.sval = "__v"; vdecl.type = elemTy; vdecl.b = null; vdecl.line = ln; vdecl.col = cl;
+        mb.Add(vdecl);
+
+        Node outV = new Node(AK.OutArg());
+        outV.ival = 1; outV.mods = 1; outV.a = IterIdent("__v", ln, cl); outV.line = ln; outV.col = cl;
+        Node thR = new Node(AK.ThisExpr()); thR.line = ln; thR.col = cl;
+        Node rcall = new Node(AK.Call());
+        rcall.a = IterMember(IterMember(thR, "__ch", ln, cl), "Read", ln, cl);
+        rcall.Add(outV); rcall.line = ln; rcall.col = cl;
+        Node raw = new Node(AK.AwaitExpr()); raw.a = rcall; raw.line = ln; raw.col = cl;
+        Node okDecl = new Node(AK.VarDecl());
+        okDecl.sval = "__ok"; okDecl.type = IterTypeRef("bool", ln, cl); okDecl.b = raw; okDecl.line = ln; okDecl.col = cl;
+        mb.Add(okDecl);
+
+        Node thC1 = new Node(AK.ThisExpr()); thC1.line = ln; thC1.col = cl;
+        Node setCur = new Node(AK.ExprStmt()); setCur.line = ln; setCur.col = cl;
+        setCur.a = IterAssign(IterMember(thC1, "__cur", ln, cl), IterIdent("__v", ln, cl), ln, cl);
+        Node retT = new Node(AK.ReturnStmt()); retT.a = IterBool(true, ln, cl); retT.line = ln; retT.col = cl;
+        Node okBlk = new Node(AK.Block()); okBlk.line = ln; okBlk.col = cl;
+        okBlk.Add(setCur); okBlk.Add(retT);
+        Node ifOk = new Node(AK.IfStmt());
+        ifOk.a = IterIdent("__ok", ln, cl); ifOk.b = okBlk; ifOk.c = null; ifOk.line = ln; ifOk.col = cl;
+        mb.Add(ifOk);
+
+        Node retF = new Node(AK.ReturnStmt()); retF.a = IterBool(false, ln, cl); retF.line = ln; retF.col = cl;
+        mb.Add(retF);
+        mn.d = mb;
+        cls.Add(mn);
+
+        // public T Current() { return this.__cur; }
+        Node curM = new Node(AK.MethodDecl());
+        curM.sval = "Current"; curM.type = elemTy; curM.mods = MOD.Public(); curM.line = ln; curM.col = cl;
+        Node curBlk = new Node(AK.Block()); curBlk.line = ln; curBlk.col = cl;
+        Node curRet = new Node(AK.ReturnStmt());
+        Node thCur = new Node(AK.ThisExpr()); thCur.line = ln; thCur.col = cl;
+        curRet.a = IterMember(thCur, "__cur", ln, cl); curRet.line = ln; curRet.col = cl;
+        curBlk.Add(curRet); curM.d = curBlk;
+        cls.Add(curM);
+
+        // public IAsyncEnumerator<T> GetAsyncEnumerator() { return this; }
+        Node geM = new Node(AK.MethodDecl());
+        geM.sval = "GetAsyncEnumerator"; geM.type = ibase; geM.mods = MOD.Public(); geM.line = ln; geM.col = cl;
+        Node geBlk = new Node(AK.Block()); geBlk.line = ln; geBlk.col = cl;
+        Node geRet = new Node(AK.ReturnStmt());
+        Node thGe = new Node(AK.ThisExpr()); thGe.line = ln; thGe.col = cl;
+        geRet.a = thGe; geRet.line = ln; geRet.col = cl;
+        geBlk.Add(geRet); geM.d = geBlk;
+        cls.Add(geM);
+
+        // public void Dispose() { if (this.__ch != null) { this.__ch.Complete(); } }
+        Node dpM = new Node(AK.MethodDecl());
+        dpM.sval = "Dispose"; dpM.type = IterTypeRef("void", ln, cl); dpM.mods = MOD.Public(); dpM.line = ln; dpM.col = cl;
+        Node dpBlk = new Node(AK.Block()); dpBlk.line = ln; dpBlk.col = cl;
+        Node thD1 = new Node(AK.ThisExpr()); thD1.line = ln; thD1.col = cl;
+        Node chCmp = new Node(AK.Binary());
+        chCmp.op = TK.BangEq(); chCmp.a = IterMember(thD1, "__ch", ln, cl);
+        Node nlLit = new Node(AK.NullLit()); nlLit.line = ln; nlLit.col = cl;
+        chCmp.b = nlLit; chCmp.line = ln; chCmp.col = cl;
+        Node thD2 = new Node(AK.ThisExpr()); thD2.line = ln; thD2.col = cl;
+        Node dpCall = new Node(AK.Call());
+        dpCall.a = IterMember(IterMember(thD2, "__ch", ln, cl), "Complete", ln, cl); dpCall.line = ln; dpCall.col = cl;
+        Node dpStmt = new Node(AK.ExprStmt()); dpStmt.a = dpCall; dpStmt.line = ln; dpStmt.col = cl;
+        Node dpThen = new Node(AK.Block()); dpThen.line = ln; dpThen.col = cl; dpThen.Add(dpStmt);
+        Node dpIf = new Node(AK.IfStmt()); dpIf.a = chCmp; dpIf.b = dpThen; dpIf.c = null; dpIf.line = ln; dpIf.col = cl;
+        dpBlk.Add(dpIf); dpM.d = dpBlk;
+        cls.Add(dpM);
+
+        if (HasModBit(m.mods, MOD.Async())) { m.mods = m.mods - MOD.Async(); }
+        Node nb = new Node(AK.Block()); nb.line = ln; nb.col = cl;
+        Node nret = new Node(AK.ReturnStmt()); nret.a = nw; nret.line = ln; nret.col = cl;
+        nb.Add(nret);
+        m.d = nb;
+
+        unit.Add(cls);
     }
 
     void DesugarYieldMethod(Node m) {

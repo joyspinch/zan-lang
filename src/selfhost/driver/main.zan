@@ -591,7 +591,11 @@ public partial class Program {
             bool match = false;
             if (manifest.SubsystemDriver != "" && activeDrivers != null) {
                 for (int d = 0; d < activeDrivers.Count; d = d + 1) {
-                    if (activeDrivers[d] == manifest.SubsystemDriver) { match = true; break; }
+                    if (activeDrivers[d] == manifest.SubsystemDriver
+                        || activeDrivers[d].StartsWith(manifest.SubsystemDriver)) {
+                        match = true;
+                        break;
+                    }
                 }
             }
             if (!match && manifest.SubsystemSym != "" && ig != null && ig.HasLiveDefinitionPrefix(manifest.SubsystemSym)) {
@@ -688,6 +692,73 @@ public partial class Program {
         };
         int lrc = Process.RunWithStandardStreams(dir + "/llc.exe", emit);
         if (lrc != 0) { throw "zanc: LLVM object emission failed with exit code " + lrc; }
+    }
+
+    static List<string> cliDefineNames;
+    static List<string> cliDefineVals;
+
+    static void ParseCliDefine(string spec) {
+        if (spec == null || spec == "") { throw "zanc: option '-D' requires a macro name"; }
+        int eq = spec.IndexOf("=");
+        string name = eq < 0 ? spec : spec.Substring(0, eq);
+        string val = eq < 0 ? "1" : spec.Substring(eq + 1);
+        if (name == "") { throw "zanc: option '-D' requires a macro name"; }
+        cliDefineNames.Add(name);
+        cliDefineVals.Add(val);
+    }
+
+    static void ApplyCliDefines(Lexer lx) {
+        if (cliDefineNames == null) { return; }
+        for (int i = 0; i < cliDefineNames.Count; i = i + 1) {
+            lx.Define(cliDefineNames[i], cliDefineVals[i]);
+        }
+    }
+
+    static void ConfigurePublishAutoEmbeds(Irgen ig, int userFileCount, string stdlibPath, List<string> explicitSpecs) {
+        if (inclPaths.Count == 0) { return; }
+        string firstDir = Path.GetDirectoryName(Path.GetFullPath(inclPaths[0]));
+        string projRoot = firstDir;
+        string probe = firstDir;
+        while (probe != "") {
+            if (File.Exists(probe + "/zan.proj")) {
+                projRoot = probe;
+                break;
+            }
+            if (Directory.ExistsOnDisk(probe + "/packages")) {
+                break;
+            }
+            string parent = Path.GetDirectoryName(probe);
+            if (parent == "" || parent == probe) { break; }
+            probe = parent;
+        }
+        if (publishing) {
+            bool hasGuiForm = false;
+            for (int i = 0; i < userFileCount && i < inclSrcs.Count; i = i + 1) {
+                if (inclPaths[i].EndsWith(".zcomp.zan")) { continue; }
+                string s = inclSrcs[i];
+                if (s.IndexOf(" : Form") >= 0 || s.IndexOf(" : ChildWindow") >= 0) {
+                    hasGuiForm = true;
+                    break;
+                }
+            }
+            if (hasGuiForm && Directory.ExistsOnDisk(projRoot + "/src")) {
+                ig.AddAutoEmbedDir(projRoot + "/src", "src", ".html", false);
+            }
+        }
+        if (stdlibPath != "" && Directory.ExistsOnDisk(projRoot + "/assets")) {
+            bool staged = false;
+            if (explicitSpecs != null) {
+                for (int es = 0; es < explicitSpecs.Count; es = es + 1) {
+                    string sp = explicitSpecs[es];
+                    int eq = sp.LastIndexOf("=");
+                    if (eq >= 0 && sp.Substring(eq + 1) == "assets") { staged = true; break; }
+                    if (eq < 0 && Path.GetFileName(sp) == "assets") { staged = true; break; }
+                }
+            }
+            if (!staged) {
+                ig.AddAutoEmbedDir(projRoot + "/assets", "assets", "", true);
+            }
+        }
     }
 
     static void LinkBundledImage(string dir, string outPath, string objPath, string subsystem,
@@ -934,6 +1005,7 @@ public partial class Program {
             args.Add(linkInputs[i]);
             i = i + 1;
         }
+        #if WINDOWS
         args.Add("-lkernel32");
         args.Add("-lshell32");
         args.Add("-luser32");
@@ -941,6 +1013,14 @@ public partial class Program {
         args.Add("-lversion");
         args.Add("-lws2_32");
         args.Add("-lbcrypt");
+        #elif MACOS
+        args.Add("-lpthread");
+        args.Add("-lm");
+        #else
+        args.Add("-lpthread");
+        args.Add("-ldl");
+        args.Add("-lm");
+        #endif
         args.Add("-o");
         args.Add(outPath);
         int rc = 0;
@@ -1008,7 +1088,7 @@ public partial class Program {
             ExpandArgument(arg, args, 0);
         }
         int argc = args.Count;
-        if (argc >= 1 && args[0] == "--version") {
+        if (argc >= 1 && (args[0] == "--version" || args[0] == "-v")) {
             Console.WriteLine("zanc " + SelfhostVersion() + " (gen1)");
             return;
         }
@@ -1020,6 +1100,7 @@ public partial class Program {
         bool hasDashO = false;
         bool emitLib = false;
         bool emitIr = false;
+        bool autoStdlib = true;
         bool denyWarnings = false;
         bool diagnosticsJsonl = false;
         bool reportTime = false;
@@ -1052,6 +1133,8 @@ public partial class Program {
         List<string> rawInputs = new List<string>();
         List<string> linkInputs = new List<string>();
         List<string> libraryOptions = new List<string>();
+        cliDefineNames = new List<string>();
+        cliDefineVals = new List<string>();
         int firstInputIndex = -1;
         int i = 0;
         while (i < argc) {
@@ -1101,6 +1184,19 @@ public partial class Program {
             if (a == "-g" || a == "--debug") { debug = true; i++; continue; }
             if (a == "-c" || a == "-S") {
                 throw "zanc: option '" + a + "' is not supported by the self-hosted driver";
+            }
+            if (a == "-D") {
+                if (i + 1 >= argc || args[i + 1] == "" || args[i + 1].StartsWith("-")) {
+                    throw "zanc: option '-D' requires a value";
+                }
+                ParseCliDefine(args[i + 1]);
+                i = i + 2;
+                continue;
+            }
+            if (a.StartsWith("-D") && a.Length > 2) {
+                ParseCliDefine(a.Substring(2));
+                i = i + 1;
+                continue;
             }
             if (a == "--link-input") {
                 // An absolute path cannot be interpreted as a clang flag or @response file.
@@ -1210,6 +1306,12 @@ public partial class Program {
                 continue;
             }
             if (a == "--auto-stdlib") {
+                autoStdlib = true;
+                i = i + 1;
+                continue;
+            }
+            if (a == "--no-stdlib") {
+                autoStdlib = false;
                 i = i + 1;
                 continue;
             }
@@ -1261,16 +1363,30 @@ public partial class Program {
         bool defaultOutput = !declarationOutput && !emitIr && !hasDashO && !legacyOutput;
         if (defaultOutput) {
             if (emitLib) { throw "zanc: --emit-lib requires an output path"; }
-            #if WINDOWS
             string input = firstFromResponse ? inclPaths[0] : Path.GetFullPath(first);
-            outPath = input.EndsWith(".zan") ? input.Substring(0, input.Length - 4) + ".exe" : input + ".exe";
+            string stem = input.EndsWith(".zan") ? input.Substring(0, input.Length - 4) : input;
+            #if WINDOWS
+            outPath = stem + ".exe";
             #else
-            throw "zanc: native output inference is only supported on Windows; specify an IR output with -o";
+            outPath = stem;
             #endif
         }
         string outputExtension = outPath != "" ? Path.GetExtension(outPath).ToLower() : "";
+        bool isPosixShared = !emitIr
+            && (outputExtension == ".so" || outputExtension == ".dylib") && !exportMetadata;
+        #if WINDOWS
+        if (isPosixShared) {
+            throw "zanc: POSIX shared library output ('" + outputExtension + "') requires a POSIX target";
+        }
         bool isExe = !emitIr && outputExtension == ".exe" && !emitLib;
         bool isDll = !emitIr && outputExtension == ".dll" && !exportMetadata;
+        #else
+        bool isExe = !emitIr && !emitLib && !isPosixShared
+            && outputExtension != ".ll" && outputExtension != ".a" && outputExtension != ".lib"
+            && outputExtension != ".o" && outputExtension != ".obj" && outputExtension != ".s"
+            && !declarationOutput;
+        bool isDll = isPosixShared;
+        #endif
         bool isArchive = !emitIr && (outputExtension == ".lib" || outputExtension == ".a") && !exportMetadata;
         bool linkImage = isExe || isDll;
         bool nativeLibrary = isDll || isArchive;
@@ -1305,7 +1421,7 @@ public partial class Program {
         // live name or an extension-method host requires them, to a
         // fixpoint, before anything parses.
         int explicitSourceCount = inclPaths.Count;
-        stdlibRoot = FindStdlibRoot(explicitStdlib);
+        stdlibRoot = (autoStdlib || explicitStdlib != "") ? FindStdlibRoot(explicitStdlib) : "";
         PiInitPkg(inclPaths[0]);
             piDb = Environment.GetEnvironmentVariable("ZAN_PULLIN_DEBUG") == "1";
             PiInit();
@@ -1349,6 +1465,7 @@ public partial class Program {
             string src = srcSb.ToString();
 
             Lexer lx = new Lexer(src, publishing);
+            ApplyCliDefines(lx);
             List<Token> toks = lx.Run();
             phaseStart = ReportPhase(reportTime, "lex", phaseStart);
 
@@ -1358,7 +1475,11 @@ public partial class Program {
             // (B-ID219): same host wording, reported at the literal's loc
             int emi = 0;
             while (emi < lx.escMsgs.Count) {
-                d.Error(lx.escMsgs[emi], lx.escMsgLine[emi], lx.escMsgCol[emi]);
+                if (lx.escMsgs[emi].StartsWith("[W")) {
+                    d.Warning(lx.escMsgs[emi], lx.escMsgLine[emi], lx.escMsgCol[emi]);
+                } else {
+                    d.Error(lx.escMsgs[emi], lx.escMsgLine[emi], lx.escMsgCol[emi]);
+                }
                 emi = emi + 1;
             }
             Parser ps = new Parser(toks, d);
@@ -1404,12 +1525,17 @@ public partial class Program {
                     }
                     src = srcSb.ToString();
                     lx = new Lexer(src, publishing);
+                    ApplyCliDefines(lx);
                     toks = lx.Run();
                     d = new Diags();
                     d.SetFiles(inclPaths, fileStarts);
                     emi = 0;
                     while (emi < lx.escMsgs.Count) {
-                        d.Error(lx.escMsgs[emi], lx.escMsgLine[emi], lx.escMsgCol[emi]);
+                        if (lx.escMsgs[emi].StartsWith("[W")) {
+                            d.Warning(lx.escMsgs[emi], lx.escMsgLine[emi], lx.escMsgCol[emi]);
+                        } else {
+                            d.Error(lx.escMsgs[emi], lx.escMsgLine[emi], lx.escMsgCol[emi]);
+                        }
                         emi = emi + 1;
                     }
                     ps = new Parser(toks, d);
@@ -1460,6 +1586,9 @@ public partial class Program {
             ig.arcNet = arcGuard < 0 && publishing;
             ig.checkLeaks = checkLeaks < 0 ? debug && !publishing : checkLeaks == 1;
             ig.PrepareEmbedResources(embedSpecs);
+            if (!emitIr && (outPath == "" || !outPath.EndsWith(".ll"))) {
+                ConfigurePublishAutoEmbeds(ig, userFileCount, stdlibRoot, embedSpecs);
+            }
             if (!packagesDisabled) {
                 ig.PreparePackageEmbeds(BuildPackageEmbedCandidates(embedSpecs));
             }
