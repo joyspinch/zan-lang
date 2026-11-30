@@ -984,6 +984,8 @@ static bool checker_struct_method_mutates_this(zan_symbol_t *msym,
   if (!msym || !struct_sym || msym->kind != SYM_METHOD ||
       (msym->modifiers & MOD_STATIC))
     return false;
+  if ((msym->modifiers & MOD_READONLY) != 0)
+    return false;
   if (depth >= 8)
     return true;
   if (!msym->decl || msym->decl->kind != AST_METHOD_DECL ||
@@ -1003,9 +1005,9 @@ static bool checker_struct_method_mutates_this(zan_symbol_t *msym,
   return s.mutates;
 }
 
-static zan_ast_node_t *checker_in_param_decl(zan_checker_t *c,
-                                           zan_ast_node_t *expr,
-                                           bool check_struct_member) {
+static const zan_ast_node_t *checker_in_param_decl(zan_checker_t *c,
+                                                 zan_ast_node_t *expr,
+                                                 bool check_struct_member) {
   if (!c || !expr)
     return NULL;
   zan_ast_node_t *cur = expr;
@@ -1039,15 +1041,192 @@ static zan_ast_node_t *checker_in_param_decl(zan_checker_t *c,
   return NULL;
 }
 
+static bool checker_in_readonly_struct_method(zan_checker_t *c) {
+  return c && c->current_method_decl &&
+         c->current_method_decl->kind == AST_METHOD_DECL &&
+         (c->current_method_decl->method_decl.modifiers & MOD_READONLY) != 0 &&
+         (c->current_method_decl->method_decl.modifiers & MOD_STATIC) == 0 &&
+         c->current_type_sym && c->current_type_sym->decl &&
+         c->current_type_sym->decl->kind == AST_STRUCT_DECL;
+}
+
+static const zan_ast_node_t *checker_call_ref_readonly_decl(zan_checker_t *c,
+                                                            zan_ast_node_t *expr) {
+  (void)c;
+  if (!expr || expr->kind != AST_CALL || !expr->call.resolved_sym)
+    return NULL;
+  const zan_ast_node_t *d = expr->call.resolved_sym->decl;
+  if (d && d->kind == AST_METHOD_DECL && d->method_decl.is_ref_return &&
+      d->method_decl.is_ref_readonly)
+    return d;
+  return NULL;
+}
+
+static bool checker_expr_is_this_member(zan_checker_t *c, zan_ast_node_t *expr) {
+  if (!c || !expr)
+    return false;
+  zan_ast_node_t *cur = expr;
+  while (cur) {
+    if (cur->kind == AST_THIS_EXPR)
+      return true;
+    if (cur->kind == AST_IDENTIFIER) {
+      if (checker_find_local(c, cur->ident.name))
+        return false;
+      if (!c->current_type_sym)
+        return false;
+      zan_symbol_t *f = checker_field_visible(c, c->current_type_sym, cur->loc,
+                                              cur->ident.name);
+      return f && !(f->modifiers & MOD_STATIC);
+    }
+    if (cur->kind == AST_MEMBER_ACCESS && cur->member.object) {
+      zan_type_t *ot = cur->member.object->resolved_type;
+      if (ot && ot->kind != TYPE_STRUCT &&
+          cur->member.object->kind != AST_THIS_EXPR)
+        return false;
+      cur = cur->member.object;
+      continue;
+    }
+    if (cur->kind == AST_INDEX && cur->index.object) {
+      zan_type_t *ot = cur->index.object->resolved_type;
+      if (ot && ot->kind != TYPE_STRUCT)
+        return false;
+      cur = cur->index.object;
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
+static bool checker_expr_is_readonly_place(zan_checker_t *c,
+                                           zan_ast_node_t *expr,
+                                           const char **out_kind,
+                                           zan_istr_t *out_name) {
+  if (!c || !expr)
+    return false;
+  if (out_kind)
+    *out_kind = NULL;
+  if (out_name)
+    *out_name = (zan_istr_t){NULL, 0};
+  zan_ast_node_t *cur = expr;
+  while (cur) {
+    if (cur->kind == AST_IDENTIFIER) {
+      struct checker_local *slot = checker_find_local_slot(c, cur->ident.name);
+      if (slot && slot->decl) {
+        if (slot->decl->kind == AST_PARAM && slot->decl->param.by_ref == 3) {
+          if (out_kind)
+            *out_kind = "in";
+          if (out_name)
+            *out_name = slot->decl->param.name;
+          return true;
+        }
+        if (slot->decl->kind == AST_VAR_DECL && slot->decl->var_decl.is_ref &&
+            slot->decl->var_decl.is_ref_readonly) {
+          if (out_kind)
+            *out_kind = "ref_local";
+          if (out_name)
+            *out_name = slot->decl->var_decl.name;
+          return true;
+        }
+      }
+      if (checker_in_readonly_struct_method(c) &&
+          checker_expr_is_this_member(c, expr)) {
+        if (out_kind)
+          *out_kind = "readonly_method";
+        if (out_name)
+          *out_name = cur->ident.name;
+        return true;
+      }
+      return false;
+    }
+    if (cur->kind == AST_THIS_EXPR) {
+      if (checker_in_readonly_struct_method(c)) {
+        if (out_kind)
+          *out_kind = "readonly_method";
+        return true;
+      }
+      return false;
+    }
+    if (cur->kind == AST_CALL) {
+      const zan_ast_node_t *cd = checker_call_ref_readonly_decl(c, cur);
+      if (cd) {
+        if (out_kind)
+          *out_kind = "ref_call";
+        if (out_name)
+          *out_name = cd->method_decl.name;
+        return true;
+      }
+      return false;
+    }
+    if (cur->kind == AST_MEMBER_ACCESS && cur->member.object) {
+      zan_type_t *ot = cur->member.object->resolved_type;
+      if (ot && ot->kind != TYPE_STRUCT &&
+          cur->member.object->kind != AST_THIS_EXPR)
+        return false;
+      cur = cur->member.object;
+      continue;
+    }
+    if (cur->kind == AST_INDEX && cur->index.object) {
+      zan_type_t *ot = cur->index.object->resolved_type;
+      if (ot && ot->kind != TYPE_STRUCT)
+        return false;
+      cur = cur->index.object;
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
+static bool checker_expr_is_readonly_field(zan_checker_t *c,
+                                           zan_ast_node_t *expr,
+                                           zan_symbol_t **out_field) {
+  if (!c || !expr)
+    return false;
+  zan_symbol_t *owner = NULL;
+  zan_symbol_t *f = assign_target_field(c, expr, &owner);
+  if (!field_is_readonly(f))
+    return false;
+  if (c->in_ctor && f->parent == c->current_type_sym)
+    return false;
+  if (out_field)
+    *out_field = f;
+  return true;
+}
+
+static void emit_readonly_place_diag(zan_checker_t *c, zan_loc_t loc,
+                                     const char *verb, const char *kind,
+                                     zan_istr_t name) {
+  if (kind && strcmp(kind, "in") == 0) {
+    zan_diag_emit_code(
+        c->diag, DIAG_ERROR, loc, 2008,
+        "cannot %s readonly 'in' parameter '%.*s' or its members", verb,
+        (int)name.len, name.str);
+  } else if (kind && strcmp(kind, "ref_local") == 0) {
+    zan_diag_emit_code(
+        c->diag, DIAG_ERROR, loc, 2008,
+        "cannot %s 'ref readonly' local '%.*s' or its members", verb,
+        (int)name.len, name.str);
+  } else if (kind && strcmp(kind, "ref_call") == 0) {
+    zan_diag_emit_code(
+        c->diag, DIAG_ERROR, loc, 2008,
+        "cannot %s 'ref readonly' return value of '%.*s'", verb,
+        (int)name.len, name.str);
+  } else {
+    zan_diag_emit_code(
+        c->diag, DIAG_ERROR, loc, 2008,
+        "cannot %s 'this' or instance members in a 'readonly' struct method",
+        verb);
+  }
+}
+
 static void check_readonly_assignment(zan_checker_t *c, zan_ast_node_t *expr) {
   if (expr && expr->binary.left) {
-    zan_ast_node_t *in_p =
-        checker_in_param_decl(c, expr->binary.left, true);
-    if (in_p) {
-      zan_diag_emit_code(
-          c->diag, DIAG_ERROR, expr->loc, 2008,
-          "cannot assign to readonly 'in' parameter '%.*s' or its members",
-          (int)in_p->param.name.len, in_p->param.name.str);
+    const char *ro_kind = NULL;
+    zan_istr_t ro_name = {NULL, 0};
+    if (checker_expr_is_readonly_place(c, expr->binary.left, &ro_kind,
+                                       &ro_name)) {
+      emit_readonly_place_diag(c, expr->loc, "assign to", ro_kind, ro_name);
       return;
     }
   }
@@ -1102,12 +1281,11 @@ static void check_readonly_assignment(zan_checker_t *c, zan_ast_node_t *expr) {
 static void check_readonly_incdec(zan_checker_t *c, zan_ast_node_t *expr) {
   if (!expr || !expr->unary.operand)
     return;
-  zan_ast_node_t *in_p = checker_in_param_decl(c, expr->unary.operand, true);
-  if (in_p) {
-    zan_diag_emit_code(
-        c->diag, DIAG_ERROR, expr->loc, 2008,
-        "cannot modify readonly 'in' parameter '%.*s' or its members",
-        (int)in_p->param.name.len, in_p->param.name.str);
+  const char *ro_kind = NULL;
+  zan_istr_t ro_name = {NULL, 0};
+  if (checker_expr_is_readonly_place(c, expr->unary.operand, &ro_kind,
+                                     &ro_name)) {
+    emit_readonly_place_diag(c, expr->loc, "modify", ro_kind, ro_name);
     return;
   }
   zan_ast_node_t *operand = expr->unary.operand;
@@ -1131,6 +1309,18 @@ static void check_readonly_incdec(zan_checker_t *c, zan_ast_node_t *expr) {
     if (!ts)
       return;
     field = checker_field_visible(c, ts, expr->loc, operand->member.name);
+  }
+  if (field_is_readonly(field)) {
+    if (c->in_ctor && field->parent == c->current_type_sym)
+      return;
+    zan_symbol_t *decl_owner = field->parent ? field->parent : c->current_type_sym;
+    zan_diag_emit_code(c->diag, DIAG_ERROR, expr->loc, 2008,
+                       "cannot assign to readonly field '%.*s' outside a "
+                       "constructor of '%.*s'",
+                       (int)field->name.len, field->name.str,
+                       (int)(decl_owner ? decl_owner->name.len : 0),
+                       decl_owner ? decl_owner->name.str : "");
+    return;
   }
   if (!property_is_readonly(field))
     return;

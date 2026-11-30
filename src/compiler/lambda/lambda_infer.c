@@ -607,7 +607,8 @@ static LLVMValueRef emit_in_lvalue_ptr(zan_irgen_t *g, zan_ast_node_t *tgt,
     return NULL;
   }
   if (tgt->kind == AST_THIS_EXPR || tgt->kind == AST_MEMBER_ACCESS ||
-      tgt->kind == AST_INDEX) {
+      tgt->kind == AST_INDEX ||
+      (tgt->kind == AST_CALL && call_returns_ref(g, tgt, locals))) {
     return emit_ref_lvalue_ptr(g, tgt, locals);
   }
   return NULL;

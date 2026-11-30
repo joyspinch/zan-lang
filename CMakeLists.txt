@@ -8434,6 +8434,16 @@ add_test(NAME diag_borrow_in_call
 set_tests_properties(diag_borrow_in_call PROPERTIES
   WILL_FAIL TRUE TIMEOUT 60)
 
+# Readonly struct instance methods and `ref readonly` returns/locals must
+# enforce non-mutation, readonly receiver calls, no mutable ref escape, and
+# no ~Copyable move or lambda capture.
+add_test(NAME diag_borrow_readonly_method_ref
+  COMMAND zanc ${CMAKE_SOURCE_DIR}/tests/diag/borrow_readonly_method_ref_diag.zan
+    --auto-stdlib
+    -o ${CMAKE_BINARY_DIR}/cases/diag_borrow_readonly_method_ref${_exe_ext})
+set_tests_properties(diag_borrow_readonly_method_ref PROPERTIES
+  WILL_FAIL TRUE TIMEOUT 60)
+
 # List<T> 槽宽标签检查须被提出循环（src/compiler/list_width_hoist.cpp）。
 add_test(NAME codegen_list_width_hoist
   COMMAND ${CMAKE_COMMAND}

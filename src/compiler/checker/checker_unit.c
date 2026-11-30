@@ -695,6 +695,27 @@ static void check_unit(zan_checker_t *c, zan_ast_node_t *unit,
       check_weak_member(c, decl, member);
       check_extern_static(c, member);
       check_module_initializer(c, decl, member);
+      if (member->kind == AST_METHOD_DECL &&
+          (member->method_decl.modifiers & MOD_READONLY)) {
+        if (decl->kind != AST_STRUCT_DECL ||
+            (member->method_decl.modifiers & MOD_STATIC)) {
+          zan_diag_emit_code(
+              c->diag, DIAG_ERROR, member->loc, 2008,
+              "'readonly' modifier on method '%.*s' is only valid on struct instance methods",
+              (int)member->method_decl.name.len, member->method_decl.name.str);
+        }
+      }
+      if (member->kind == AST_CONSTRUCTOR_DECL &&
+          (member->method_decl.modifiers & MOD_READONLY)) {
+        zan_diag_emit_code(
+            c->diag, DIAG_ERROR, member->loc, 2008,
+            "'readonly' modifier is not valid on constructors");
+      }
+      if (member->kind == AST_CONSTRUCTOR_DECL &&
+          member->method_decl.is_ref_return) {
+        zan_diag_emit_code(c->diag, DIAG_ERROR, member->loc, 2008,
+                           "constructor cannot declare a 'ref' return type");
+      }
       if (zan_ast_has_attr(member, "Section")) {
         char sec_chk[128];
         bool ok_target = (member->kind == AST_METHOD_DECL) ||

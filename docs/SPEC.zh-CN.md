@@ -177,7 +177,7 @@ Zan 采用与 Swift 类似的确定性 **自动引用计数 (ARC)** 机制，不
 3. **确定性作用域释放**：配合 `using` 语句或局部变量离开作用域，保证系统资源即时回收。
 
 #### 6.1 形式化 ARC 所有权与运行期语义 (S30)
-- **`[rule:SPEC-ARC-01]` 参数所有权（借用与被调方持有）**：实参按借用传入，被调方将 ARC 托管值参 `retain` 入局部槽并在离开作用域时 `release`（只读不逃逸借用参数可消除）；`ref`/`out` 参数直接别名调用方存储，不额外增减计数。*(锚定用例：`tests/conformance/arc_local_alias_borrow.zan`、`tests/conformance/arc_lookup_owned_arg.zan`)*
+- **`[rule:SPEC-ARC-01]` 参数所有权（借用与被调方持有）**：实参按借用传入，被调方将 ARC 托管值参 `retain` 入局部槽并在离开作用域时 `release`（只读不逃逸借用参数可消除）；`ref`/`out`/`in` 参数及 `ref`/`ref readonly` 返回与局部变量直接别名底层存储，不额外增减计数（`in`、`ref readonly` 与 `readonly` 结构体实例方法强制只读访问——禁止修改、移出 `~Copyable` 所有权、可变 `ref` 重绑定/`return ref` 逃逸或闭包捕获按引用槽；`in` 对右值与隐式拓宽实参在调用点栈槽物化并在返回或异常展开时确定性释放）。*(锚定用例：`tests/conformance/arc_local_alias_borrow.zan`、`tests/conformance/arc_lookup_owned_arg.zan`、`tests/conformance/borrow_in_param.zan`、`tests/conformance/borrow_readonly_method_ref.zan`)*
 - **`[rule:SPEC-ARC-02]` 返回值与临时量所有权**：返回 ARC 托管对象的函数向调用方移交 `+1` 持有引用；丢弃的返回值与表达式临时量在所属语句边界确定性释放。*(锚定用例：`tests/conformance/arc_chained_temp.zan`)*
 - **`[rule:SPEC-ARC-03]` 闭包捕获所有权**：lambda 强捕获引用对象并将可变捕获局部变量装箱为 ARC 堆单元；目标以 `this` 为根的 `+=` 事件订阅弱捕获 `this`（S12），避免订阅成环。*(锚定用例：`tests/conformance/event_weak_this.zan`)*
 - **`[rule:SPEC-ARC-04]` 引用计数原子性与不朽哨兵**：`retain` 先以原子 `monotonic` 读判定 `ZAN_RC_IMMORTAL` 哨兵（静态字面量跳过计数写），再执行 `atomicrmw add monotonic`；`release` 执行 `atomicrmw sub release`，计数 `1 -> 0` 时插入 `acquire` 栅栏再析构（非调试守卫且全局弱引用表为空时，`rc == 1` 走独占快路径直接析构）。*(锚定用例：`tests/conformance/arc_immortal_object_slot.zan`)*

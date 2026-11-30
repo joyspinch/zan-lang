@@ -147,6 +147,23 @@ void zan_checker_check_stmt(zan_checker_t *c, zan_ast_node_t *stmt) {
       c->in_assignable_ctx = 1;
       iv = zan_checker_check_expr(c, stmt->var_decl.initializer);
       c->in_assignable_ctx = prev_assign;
+      if (stmt->var_decl.is_ref && !stmt->var_decl.is_ref_readonly) {
+        const char *ro_kind = NULL;
+        zan_istr_t ro_name = {NULL, 0};
+        zan_symbol_t *ro_field = NULL;
+        if (checker_expr_is_readonly_place(c, stmt->var_decl.initializer,
+                                           &ro_kind, &ro_name)) {
+          emit_readonly_place_diag(c, stmt->loc, "bind mutable 'ref' local to",
+                                   ro_kind, ro_name);
+        } else if (checker_expr_is_readonly_field(c, stmt->var_decl.initializer,
+                                                  &ro_field)) {
+          zan_diag_emit_code(
+              c->diag, DIAG_ERROR, stmt->loc, 2008,
+              "cannot bind mutable 'ref' local '%.*s' to readonly field '%.*s'",
+              (int)stmt->var_decl.name.len, stmt->var_decl.name.str,
+              (int)ro_field->name.len, ro_field->name.str);
+        }
+      }
     }
     if (dt) {
       check_generic_constraints(c, dt, stmt->loc);
@@ -155,6 +172,8 @@ void zan_checker_check_stmt(zan_checker_t *c, zan_ast_node_t *stmt) {
                                  stmt->loc, "initializer");
       }
       checker_add_local(c, stmt->var_decl.name, dt, stmt);
+      if (stmt->var_decl.is_ref)
+        checker_bind_byref_var(c, stmt);
       checker_mark_local_null_src(c, stmt);
     } else {
       if (stmt->var_decl.initializer) {
@@ -164,6 +183,8 @@ void zan_checker_check_stmt(zan_checker_t *c, zan_ast_node_t *stmt) {
         }
       }
       checker_add_local(c, stmt->var_decl.name, iv, stmt);
+      if (stmt->var_decl.is_ref)
+        checker_bind_byref_var(c, stmt);
       checker_mark_local_null_src(c, stmt);
     }
     break;
@@ -225,12 +246,32 @@ void zan_checker_check_stmt(zan_checker_t *c, zan_ast_node_t *stmt) {
       zan_type_t *rv = zan_checker_check_expr(c, stmt->ret.value);
       c->in_assignable_ctx = prev_assign;
       if (stmt->ret.is_ref && stmt->ret.value) {
-        zan_ast_node_t *in_p = checker_in_param_decl(c, stmt->ret.value, true);
+        bool fn_ref_ro =
+            c->current_method_decl &&
+            c->current_method_decl->kind == AST_METHOD_DECL &&
+            c->current_method_decl->method_decl.is_ref_readonly;
+        const zan_ast_node_t *in_p =
+            checker_in_param_decl(c, stmt->ret.value, true);
         if (in_p) {
           zan_diag_emit_code(
               c->diag, DIAG_ERROR, stmt->loc, 2161,
               "cannot return readonly 'in' parameter '%.*s' by 'ref'",
               (int)in_p->param.name.len, in_p->param.name.str);
+        } else if (!fn_ref_ro) {
+          const char *ro_kind = NULL;
+          zan_istr_t ro_name = {NULL, 0};
+          zan_symbol_t *ro_field = NULL;
+          if (checker_expr_is_readonly_place(c, stmt->ret.value, &ro_kind,
+                                             &ro_name)) {
+            emit_readonly_place_diag(c, stmt->loc, "return mutable 'ref' to",
+                                     ro_kind, ro_name);
+          } else if (checker_expr_is_readonly_field(c, stmt->ret.value,
+                                                    &ro_field)) {
+            zan_diag_emit_code(
+                c->diag, DIAG_ERROR, stmt->loc, 2008,
+                "cannot return mutable 'ref' to readonly field '%.*s'",
+                (int)ro_field->name.len, ro_field->name.str);
+          }
         }
       }
       if (c->current_return_type && c->current_return_type->kind != TYPE_VOID)

@@ -653,7 +653,9 @@ static zan_ast_node_t *parse_member_decl_inner(zan_parser_t *p,
   }
 ordinary_member:;
   bool is_ref_return = ((mods & MOD_REF) != 0) || parser_match(p, TK_REF);
-  mods &= ~MOD_REF;
+  bool is_ref_readonly = ((mods & MOD_REF_READONLY) != 0) ||
+                         (is_ref_return && parser_match(p, TK_READONLY));
+  mods &= ~(MOD_REF | MOD_REF_READONLY);
   zan_ast_node_t *type = parse_type_ref(p);
 
   /* constructor: ClassName(params) [: base(args)] { } */
@@ -1009,6 +1011,7 @@ ordinary_member:;
     n->method_decl.modifiers = mods;
     n->method_decl.is_variadic = dll_variadic;
     n->method_decl.is_ref_return = is_ref_return;
+    n->method_decl.is_ref_readonly = is_ref_readonly;
     if (dll_import_lib.str || dll_entry_point.str || wheres.count > 0) {
       zan_method_ext_t *ext = zan_ast_ensure_method_ext(n, p->arena);
       ext->extern_lib = dll_import_lib;

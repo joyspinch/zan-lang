@@ -614,6 +614,11 @@ static uint32_t parse_modifiers(zan_parser_t *p) {
     case TK_REF:
       parser_advance(p);
       mods |= MOD_REF;
+      if (parser_check(p, TK_READONLY) &&
+          zan_lexer_peek(p->lex).kind != TK_STRUCT) {
+        parser_advance(p);
+        mods |= MOD_REF_READONLY;
+      }
       break;
     default:
       return mods;

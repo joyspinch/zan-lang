@@ -531,6 +531,7 @@ static zan_ast_node_t *parse_var_decl(zan_parser_t *p) {
   bool is_const = parser_match(p, TK_CONST);
   bool is_let = parser_match(p, TK_LET);
   bool is_ref = parser_match(p, TK_REF);
+  bool is_ref_readonly = is_ref && parser_match(p, TK_READONLY);
 
   zan_ast_node_t *type = NULL;
   if (!is_let || parser_check(p, TK_IDENT)) {
@@ -570,6 +571,7 @@ static zan_ast_node_t *parse_var_decl(zan_parser_t *p) {
   decl->var_decl.is_const = is_const;
   decl->var_decl.is_let = is_let;
   decl->var_decl.is_ref = is_ref;
+  decl->var_decl.is_ref_readonly = is_ref_readonly;
 
   zan_ast_list_init(&p->pending_stmts);
   while (parser_match(p, TK_COMMA)) {

@@ -193,6 +193,7 @@ typedef struct {
   bool is_ref_struct;
   bool is_local_inline_array;
   bool is_ref_local;
+  bool is_readonly_ref_local;
   bool is_byref_param;
   bool is_in_param;
   bool is_scoped_param;
@@ -364,6 +365,7 @@ static int own_add_slot(own_ctx_t *ctx, zan_istr_t name, zan_type_t *type,
   s->is_ref_struct = checker_type_is_ref_struct(type);
   s->is_local_inline_array = is_local_inline_array;
   s->is_ref_local = false;
+  s->is_readonly_ref_local = false;
   s->is_byref_param = false;
   s->is_in_param = false;
   s->is_scoped_param = false;
@@ -567,6 +569,8 @@ static bool own_ref_expr_is_stack_local(own_ctx_t *ctx, zan_ast_node_t *expr) {
       own_slot_t *s = &ctx->slots[idx];
       if (s->is_ref_local)
         return own_bit_get(&ctx->stack_derived, idx);
+      if (s->is_in_param)
+        return true;
       if (s->is_byref_param)
         return s->is_scoped_param;
       return true;
@@ -657,10 +661,12 @@ static void own_check_expr(own_ctx_t *ctx, zan_ast_node_t *expr,
       return;
     }
     if (consume_value) {
-      if (ctx->slots[idx].is_in_param) {
+      if (ctx->slots[idx].is_in_param || ctx->slots[idx].is_readonly_ref_local) {
         zan_diag_emit_code(
             ctx->c->diag, DIAG_ERROR, expr->loc, 2152,
-            "cannot move non-copyable (~Copyable) value out of borrowed 'in' parameter '%.*s'",
+            ctx->slots[idx].is_readonly_ref_local
+                ? "cannot move non-copyable (~Copyable) value out of 'ref readonly' local '%.*s'"
+                : "cannot move non-copyable (~Copyable) value out of borrowed 'in' parameter '%.*s'",
             (int)expr->ident.name.len, expr->ident.name.str);
         return;
       }
@@ -705,10 +711,22 @@ static void own_check_expr(own_ctx_t *ctx, zan_ast_node_t *expr,
   case AST_NAMED_ARG:
     own_check_expr(ctx, expr->named_arg.expr, consume_value);
     return;
-  case AST_MEMBER_ACCESS:
+  case AST_MEMBER_ACCESS: {
     /* Reading a field or calling a method on `x` borrows `x` (does not move) */
     own_check_expr(ctx, expr->member.object, false);
+    if (consume_value && !ctx->await_repass &&
+        checker_type_is_noncopyable(expr->resolved_type)) {
+      const char *ro_kind = NULL;
+      zan_istr_t ro_name = {NULL, 0};
+      if (checker_expr_is_readonly_place(ctx->c, expr, &ro_kind, &ro_name)) {
+        zan_diag_emit_code(
+            ctx->c->diag, DIAG_ERROR, expr->loc, 2152,
+            "cannot move non-copyable (~Copyable) member out of readonly '%.*s'",
+            (int)ro_name.len, ro_name.str ? ro_name.str : "this");
+      }
+    }
     return;
+  }
   case AST_INDEX:
     own_check_expr(ctx, expr->index.object, false);
     own_check_expr(ctx, expr->index.index, true);
@@ -731,6 +749,17 @@ static void own_check_expr(own_ctx_t *ctx, zan_ast_node_t *expr,
         own_check_expr(ctx, arg, false);
       else
         own_check_expr(ctx, arg, true);
+    }
+    if (consume_value && !ctx->await_repass &&
+        checker_type_is_noncopyable(expr->resolved_type)) {
+      const char *ro_kind = NULL;
+      zan_istr_t ro_name = {NULL, 0};
+      if (checker_expr_is_readonly_place(ctx->c, expr, &ro_kind, &ro_name)) {
+        zan_diag_emit_code(
+            ctx->c->diag, DIAG_ERROR, expr->loc, 2152,
+            "cannot move non-copyable (~Copyable) value out of 'ref readonly' return value of '%.*s'",
+            (int)ro_name.len, ro_name.str ? ro_name.str : "");
+      }
     }
     return;
   }
@@ -918,6 +947,7 @@ static void own_check_stmt(own_ctx_t *ctx, zan_ast_node_t *stmt) {
                             stack_src);
     if (sidx >= 0 && stmt->var_decl.is_ref) {
       ctx->slots[sidx].is_ref_local = true;
+      ctx->slots[sidx].is_readonly_ref_local = stmt->var_decl.is_ref_readonly;
       ctx->slots[sidx].is_ref_struct = true;
     }
     return;

@@ -272,9 +272,10 @@ struct zan_ast_node {
       zan_istr_t name;
       zan_ast_node_t *type;        /* NULL if var (inferred) */
       zan_ast_node_t *initializer; /* NULL if none */
-      bool is_const;               /* const */
-      bool is_let;                 /* let (immutable) */
-      bool is_ref;                 /* ref T x = ref expr */
+      unsigned is_const : 1;       /* const */
+      unsigned is_let : 1;         /* let (immutable) */
+      unsigned is_ref : 1;         /* ref T x = ref expr */
+      unsigned is_ref_readonly : 1;/* ref readonly T x = ref expr */
       zan_loc_t name_loc;          /* zero line for synthesized declarations */
     } var_decl;
 
@@ -435,6 +436,7 @@ struct zan_ast_node {
       unsigned has_this_init : 1;
       unsigned is_task_return : 1;
       unsigned is_ref_return : 1;
+      unsigned is_ref_readonly : 1;
       zan_method_ext_t *ext;
     } method_decl;
 
@@ -599,6 +601,7 @@ struct zan_ast_node {
 #define MOD_INTRINSIC 0x20000
 #define MOD_CONST 0x40000
 #define MOD_NONCOPYABLE 0x80000
+#define MOD_REF_READONLY 0x100000
 
 zan_ast_node_t *zan_ast_new(zan_arena_t *arena, zan_ast_kind_t kind,
                             zan_loc_t loc);

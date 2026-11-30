@@ -23,6 +23,23 @@ static void checker_bind_byref_parameter(zan_checker_t *c,
   c->byref_parameters = binding;
 }
 
+static void checker_bind_byref_var(zan_checker_t *c,
+                                    zan_ast_node_t *decl) {
+  if (!decl || decl->kind != AST_VAR_DECL || !decl->var_decl.is_ref)
+    return;
+  struct checker_local *slot = checker_find_local_slot(c, decl->var_decl.name);
+  if (!slot)
+    return;
+  struct checker_byref_parameter *binding =
+      zan_arena_alloc(c->arena, sizeof(*binding));
+  binding->slot = slot;
+  binding->param = decl;
+  binding->lambda_depth = c->lambda_depth;
+  binding->reported = false;
+  binding->next = c->byref_parameters;
+  c->byref_parameters = binding;
+}
+
 static void checker_reject_byref_capture(zan_checker_t *c, zan_istr_t name) {
   if (!c->byref_parameters || !c->lambda_depth)
     return;
@@ -33,12 +50,20 @@ static void checker_reject_byref_capture(zan_checker_t *c, zan_istr_t name) {
     if (p->slot != slot || p->lambda_depth >= c->lambda_depth)
       continue;
     if (!p->reported) {
-      bool is_in = p->param && p->param->kind == AST_PARAM &&
-                   p->param->param.by_ref == 3;
-      zan_diag_emit_code(
-          c->diag, DIAG_ERROR, p->param->loc, 3043,
-          is_in ? "cannot capture a readonly 'in' parameter in a lambda"
-                : "cannot capture a ref or out parameter in a lambda");
+      if (p->param && p->param->kind == AST_VAR_DECL) {
+        zan_diag_emit_code(
+            c->diag, DIAG_ERROR, p->param->loc, 3043,
+            p->param->var_decl.is_ref_readonly
+                ? "cannot capture a 'ref readonly' local in a lambda"
+                : "cannot capture a 'ref' local in a lambda");
+      } else {
+        bool is_in = p->param && p->param->kind == AST_PARAM &&
+                     p->param->param.by_ref == 3;
+        zan_diag_emit_code(
+            c->diag, DIAG_ERROR, p->param->loc, 3043,
+            is_in ? "cannot capture a readonly 'in' parameter in a lambda"
+                  : "cannot capture a ref or out parameter in a lambda");
+      }
       p->reported = true;
     }
     return;
@@ -103,12 +128,18 @@ static zan_type_t *checker_check_expr_body(zan_checker_t *c,
     } else {
       expr->ref_arg.place_type = zan_checker_check_expr(c, place);
       if (expr->ref_arg.is_out != 2) {
-        zan_ast_node_t *in_p = checker_in_param_decl(c, place, true);
-        if (in_p) {
+        const char *ro_kind = NULL;
+        zan_istr_t ro_name = {NULL, 0};
+        zan_symbol_t *ro_field = NULL;
+        if (checker_expr_is_readonly_place(c, place, &ro_kind, &ro_name)) {
+          emit_readonly_place_diag(c, expr->loc,
+                                   "pass as a 'ref' or 'out' argument",
+                                   ro_kind, ro_name);
+        } else if (checker_expr_is_readonly_field(c, place, &ro_field)) {
           zan_diag_emit_code(
               c->diag, DIAG_ERROR, expr->loc, 2008,
-              "cannot pass readonly 'in' parameter '%.*s' as a 'ref' or 'out' argument",
-              (int)in_p->param.name.len, in_p->param.name.str);
+              "cannot pass readonly field '%.*s' as a 'ref' or 'out' argument",
+              (int)ro_field->name.len, ro_field->name.str);
         }
       }
     }
@@ -1692,18 +1723,30 @@ static zan_type_t *checker_check_expr_body(zan_checker_t *c,
     }
     if (expr->call.callee && expr->call.callee->kind == AST_MEMBER_ACCESS &&
         expr->call.callee->member.object) {
-      zan_ast_node_t *in_p =
-          checker_in_param_decl(c, expr->call.callee->member.object, true);
-      if (in_p) {
+      const char *ro_kind = NULL;
+      zan_istr_t ro_name = {NULL, 0};
+      bool ro_recv = checker_expr_is_readonly_place(
+          c, expr->call.callee->member.object, &ro_kind, &ro_name);
+      if (ro_recv) {
+        bool in_ro_method_this =
+            checker_in_readonly_struct_method(c) &&
+            checker_expr_is_this_member(c, expr->call.callee->member.object);
         if (called_sym && called_sym->kind == SYM_METHOD &&
             !(called_sym->modifiers & MOD_STATIC) && recv &&
-            recv->kind == TYPE_STRUCT && recv->sym &&
-            checker_struct_method_mutates_this(called_sym, recv->sym, 0)) {
-          zan_diag_emit_code(
-              c->diag, DIAG_ERROR, expr->loc, 2008,
-              "cannot call mutating method '%.*s' on readonly 'in' parameter '%.*s'",
-              (int)called_sym->name.len, called_sym->name.str,
-              (int)in_p->param.name.len, in_p->param.name.str);
+            recv->kind == TYPE_STRUCT && recv->sym) {
+          if (in_ro_method_this && !(called_sym->modifiers & MOD_READONLY)) {
+            zan_diag_emit_code(
+                c->diag, DIAG_ERROR, expr->loc, 2008,
+                "cannot call non-readonly method '%.*s' from a 'readonly' struct method",
+                (int)called_sym->name.len, called_sym->name.str);
+          } else if (!(called_sym->modifiers & MOD_READONLY) &&
+                     checker_struct_method_mutates_this(called_sym, recv->sym,
+                                                        0)) {
+            zan_diag_emit_code(
+                c->diag, DIAG_ERROR, expr->loc, 2008,
+                "cannot call mutating method '%.*s' on readonly target",
+                (int)called_sym->name.len, called_sym->name.str);
+          }
         } else if (!called_sym && recv) {
           zan_istr_t mn = expr->call.callee->member.name;
           for (int ei = 0; ei < c->binder->ext_method_count; ei++) {
@@ -1723,15 +1766,24 @@ static zan_type_t *checker_check_expr_body(zan_checker_t *c,
             zan_ast_node_t *p0 = em->decl->method_decl.params.items[0];
             if (p0 && p0->kind == AST_PARAM && p0->param.is_this &&
                 (p0->param.by_ref == 1 || p0->param.by_ref == 2)) {
-              zan_diag_emit_code(
-                  c->diag, DIAG_ERROR, expr->loc, 2008,
-                  "cannot pass readonly 'in' parameter '%.*s' as a 'ref' or 'out' argument",
-                  (int)in_p->param.name.len, in_p->param.name.str);
+              emit_readonly_place_diag(
+                  c, expr->loc, "pass as a 'ref' or 'out' argument", ro_kind,
+                  ro_name);
               break;
             }
           }
         }
       }
+    } else if (expr->call.callee && expr->call.callee->kind == AST_IDENTIFIER &&
+               checker_in_readonly_struct_method(c) && called_sym &&
+               called_sym->kind == SYM_METHOD &&
+               !(called_sym->modifiers & MOD_STATIC) &&
+               called_sym->parent == c->current_type_sym &&
+               !(called_sym->modifiers & MOD_READONLY)) {
+      zan_diag_emit_code(
+          c->diag, DIAG_ERROR, expr->loc, 2008,
+          "cannot call non-readonly method '%.*s' from a 'readonly' struct method",
+          (int)called_sym->name.len, called_sym->name.str);
     }
     checker_bind_call_intrinsic(c, expr, called_sym, recv);
     check_builtin_string_join_args(c, expr, arg_types);

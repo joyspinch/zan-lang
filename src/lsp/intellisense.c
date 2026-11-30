@@ -1065,8 +1065,16 @@ static void intel_ast_callable(intel_ast_ctx_t *c, const zan_ast_node_t *n,
     bool ctor = n->kind == AST_CONSTRUCTOR_DECL;
     if (ctor) snprintf(type, sizeof(type), "%s", parent);
     uint32_t mods = n->method_decl.modifiers;
-    snprintf(sig, sizeof(sig), "%s%s%s%s%s%s(", mods & MOD_STATIC ? "static " : "",
-             mods & MOD_ASYNC ? "async " : "", ctor ? "" : type, ctor ? "" : " ",
+    const char *ret_ref = (!ctor && n->method_decl.is_ref_return)
+                              ? (n->method_decl.is_ref_readonly ? "ref readonly "
+                                                                : "ref ")
+                              : "";
+    snprintf(sig, sizeof(sig), "%s%s%s%s%s%s%s%s(",
+             mods & MOD_STATIC ? "static " : "",
+             mods & MOD_READONLY ? "readonly " : "",
+             mods & MOD_ASYNC ? "async " : "",
+             ret_ref,
+             ctor ? "" : type, ctor ? "" : " ",
              parent && parent[0] ? parent : "", parent && parent[0] ? "." : "");
     size_t sl = strlen(sig);
     if (sl) sig[sl - 1] = '\0';
@@ -1077,7 +1085,7 @@ static void intel_ast_callable(intel_ast_ctx_t *c, const zan_ast_node_t *n,
         intel_ast_type(p->param.type, ptype, sizeof(ptype));
         intel_ast_text(pname, sizeof(pname), p->param.name);
         if (i) intel_ast_append(sig, sizeof(sig), ", ");
-        intel_ast_append(sig, sizeof(sig), p->param.by_ref == 1 ? "ref " : p->param.by_ref == 2 ? "out " : p->param.is_params ? "params " : "");
+        intel_ast_append(sig, sizeof(sig), p->param.by_ref == 1 ? "ref " : p->param.by_ref == 2 ? "out " : p->param.by_ref == 3 ? "in " : p->param.is_params ? "params " : "");
         /* A443 族：扩展方法的 `this T` 接收者要进签名——否则悬停/签名帮助
          * 与 --emit-symbols 的口径（`bool Remove(this List<T> src, T item)`）
          * 对不上，补全侧也认不出这是个扩展方法。 */
