@@ -15,6 +15,8 @@ typedef struct {
     int tune_loops; /* apply the four loop/SLP flags below */
     int loop_interleaving, loop_vectorization, slp_vectorization, loop_unrolling;
     int guard_version; /* add the versioning pass at the optimizer-early EP */
+    void (*pre_gv)(void *ctx, LLVMModuleRef mod);
+    void *pre_gv_ctx;
 } zan_pipeline_opts_t;
 
 /* Drop-in for LLVMRunPasses(mod, passes, tm, opts) with VerifyEach and

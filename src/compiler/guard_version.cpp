@@ -698,6 +698,16 @@ bool function_has_guards(Function &F, unsigned *size) {
     return any;
 }
 
+struct PreGVCallbackPass : PassInfoMixin<PreGVCallbackPass> {
+    void (*cb)(void *, LLVMModuleRef);
+    void *ctx;
+    PreGVCallbackPass(void (*c)(void *, LLVMModuleRef), void *x) : cb(c), ctx(x) {}
+    PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+        if (cb) cb(ctx, wrap(&M));
+        return PreservedAnalyses::none();
+    }
+};
+
 struct GuardVersionPass : PassInfoMixin<GuardVersionPass> {
     PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM) {
         if (!module_has_guards(M)) return PreservedAnalyses::all();
@@ -771,14 +781,20 @@ extern "C" LLVMErrorRef zan_run_passes_guarded(LLVMModuleRef mod, const char *pa
     }
     PipelineEnv env(*M, reinterpret_cast<TargetMachine *>(tm), pto);
     if (o && o->guard_version && guard_version_enabled()) {
+        auto pre_cb = o->pre_gv;
+        void *pre_ctx = o->pre_gv_ctx;
 #if LLVM_VERSION_MAJOR >= 20
         env.pb.registerOptimizerEarlyEPCallback(
-            [](ModulePassManager &mpm, OptimizationLevel, ThinOrFullLTOPhase) {
+            [pre_cb, pre_ctx](ModulePassManager &mpm, OptimizationLevel, ThinOrFullLTOPhase) {
+                if (pre_cb) mpm.addPass(PreGVCallbackPass(pre_cb, pre_ctx));
                 mpm.addPass(GuardVersionPass());
             });
 #else
         env.pb.registerOptimizerEarlyEPCallback(
-            [](ModulePassManager &mpm, OptimizationLevel) { mpm.addPass(GuardVersionPass()); });
+            [pre_cb, pre_ctx](ModulePassManager &mpm, OptimizationLevel) {
+                if (pre_cb) mpm.addPass(PreGVCallbackPass(pre_cb, pre_ctx));
+                mpm.addPass(GuardVersionPass());
+            });
 #endif
     }
     env.init();

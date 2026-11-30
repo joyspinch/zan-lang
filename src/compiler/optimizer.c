@@ -99,6 +99,43 @@ static LLVMValueRef strip_pointer_casts(LLVMValueRef v) {
   return v;
 }
 
+static bool is_noop_closure_arc_call(LLVMValueRef inst) {
+  if (!inst || LLVMGetInstructionOpcode(inst) != LLVMCall ||
+      LLVMGetNumArgOperands(inst) != 1)
+    return false;
+  LLVMValueRef callee = LLVMGetCalledValue(inst);
+  const char *cn =
+      (callee && LLVMIsAFunction(callee)) ? LLVMGetValueName(callee) : NULL;
+  if (!cn || (strcmp(cn, "__zan_retain_clo") != 0 &&
+              strcmp(cn, "__zan_release_clo") != 0))
+    return false;
+  LLVMValueRef v = strip_pointer_casts(LLVMGetOperand(inst, 0));
+  return v && (LLVMIsAConstantPointerNull(v) || LLVMIsAFunction(v));
+}
+
+static int drop_noop_closure_arc_mod(LLVMModuleRef mod) {
+  if (!mod)
+    return 0;
+  int removed = 0;
+  for (LLVMValueRef fn = LLVMGetFirstFunction(mod); fn;
+       fn = LLVMGetNextFunction(fn)) {
+    if (LLVMIsDeclaration(fn))
+      continue;
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(fn); bb;
+         bb = LLVMGetNextBasicBlock(bb)) {
+      for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst;) {
+        LLVMValueRef next = LLVMGetNextInstruction(inst);
+        if (is_noop_closure_arc_call(inst)) {
+          LLVMInstructionEraseFromParent(inst);
+          removed++;
+        }
+        inst = next;
+      }
+    }
+  }
+  return removed;
+}
+
 static bool gep_const_byte_offset(LLVMModuleRef mod, LLVMValueRef v,
                                   LLVMValueRef *out_base, uint64_t *out_off) {
   uint64_t total_off = 0;
@@ -396,7 +433,8 @@ static bool is_safe_arc_intermediate(LLVMValueRef inst,
     if (callee) {
       const char *fn_name = LLVMGetValueName(callee);
       if (fn_name) {
-        if (is_safe_pure_function(fn_name)) {
+        if (is_safe_pure_function(fn_name) ||
+            strncmp(fn_name, "__zan_list_repack", 17) == 0) {
           return true;
         }
         /* 内存拷贝内联：若目标地址不是 target_obj 且不是 target_obj
@@ -1051,6 +1089,14 @@ static zan_arc_opt_stats_t zan_opt_arc_mod(LLVMModuleRef mod,
           LLVMValueRef next = LLVMGetNextInstruction(inst);
           zan_arc_call_kind_t k1 = get_arc_call_kind(inst);
 
+          if (is_noop_closure_arc_call(inst)) {
+            LLVMInstructionEraseFromParent(inst);
+            stats.pairs_elided++;
+            fn_changed = true;
+            inst = next;
+            continue;
+          }
+
           if (k1 != ARC_NONE) {
             LLVMValueRef op = get_arc_operand(inst);
             if (!op || is_immortal_arc_value(mod, op, NULL, 0, 0)) {
@@ -1366,15 +1412,15 @@ static LLVMValueRef find_single_live_vcall_impl(zan_irgen_t *g,
   return single_fn;
 }
 
-static void find_unique_closure_slot_store(LLVMModuleRef mod, LLVMValueRef val,
-                                           LLVMValueRef base, uint64_t cur_off,
-                                           uint64_t target_off,
-                                           LLVMBasicBlockRef alloc_bb,
-                                           LLVMValueRef *out_fn, bool *bad,
-                                           LLVMValueRef *out_store,
-                                           int *store_cnt,
-                                           LLVMBasicBlockRef *out_hdr_bb,
-                                           int *hdr_cnt, int depth) {
+static bool eh_tmp_bb_dominates(LLVMBasicBlockRef entry_bb,
+                                LLVMBasicBlockRef a, LLVMBasicBlockRef b);
+
+static void find_unique_closure_slot_store(
+    LLVMModuleRef mod, LLVMValueRef val, LLVMValueRef base, uint64_t cur_off,
+    uint64_t target_off, LLVMBasicBlockRef alloc_bb, bool is_stk_raw,
+    LLVMValueRef *out_fn, bool *bad, LLVMValueRef *out_store, int *store_cnt,
+    LLVMBasicBlockRef *out_hdr_bb, int *hdr_cnt, LLVMValueRef *out_memset,
+    int depth) {
   if (*bad || !val || depth > 6) {
     *bad = true;
     return;
@@ -1385,9 +1431,10 @@ static void find_unique_closure_slot_store(LLVMModuleRef mod, LLVMValueRef val,
       continue;
     LLVMOpcode op = LLVMGetInstructionOpcode(user);
     if (op == LLVMBitCast || op == LLVMAddrSpaceCast) {
-      find_unique_closure_slot_store(mod, user, base, cur_off, target_off,
-                                     alloc_bb, out_fn, bad, out_store,
-                                     store_cnt, out_hdr_bb, hdr_cnt, depth + 1);
+      find_unique_closure_slot_store(
+          mod, user, base, cur_off, target_off, alloc_bb, is_stk_raw, out_fn,
+          bad, out_store, store_cnt, out_hdr_bb, hdr_cnt, out_memset,
+          depth + 1);
     } else if (op == LLVMGetElementPtr) {
       LLVMValueRef gbase = NULL;
       uint64_t goff = 0;
@@ -1396,10 +1443,39 @@ static void find_unique_closure_slot_store(LLVMModuleRef mod, LLVMValueRef val,
         *bad = true;
         return;
       }
-      find_unique_closure_slot_store(mod, user, base, cur_off + goff,
-                                     target_off, alloc_bb, out_fn, bad,
-                                     out_store, store_cnt, out_hdr_bb, hdr_cnt,
-                                     depth + 1);
+      find_unique_closure_slot_store(
+          mod, user, base, cur_off + goff, target_off, alloc_bb, is_stk_raw,
+          out_fn, bad, out_store, store_cnt, out_hdr_bb, hdr_cnt, out_memset,
+          depth + 1);
+    } else if (op == LLVMPHI || op == LLVMSelect) {
+      *bad = true;
+      return;
+    } else if (op == LLVMCall || op == LLVMInvoke) {
+      if (is_stk_raw) {
+        LLVMValueRef cal = LLVMGetCalledValue(user);
+        const char *cn =
+            (cal && LLVMIsAFunction(cal)) ? LLVMGetValueName(cal) : NULL;
+        if (!cn) {
+          *bad = true;
+          return;
+        }
+        if (strncmp(cn, "llvm.memset", 11) == 0) {
+          if (out_memset && *out_memset == NULL) {
+            *out_memset = user;
+          } else {
+            *bad = true;
+            return;
+          }
+        } else if (strncmp(cn, "llvm.lifetime.", 14) == 0 ||
+                   strncmp(cn, "llvm.dbg.", 9) == 0 ||
+                   strcmp(cn, "__zan_eh_tmp_push") == 0 ||
+                   strcmp(cn, "__zan_eh_tmp_push_obj") == 0) {
+          /* 只读或 EH 登记指针，不修改对象槽位 */
+        } else {
+          *bad = true;
+          return;
+        }
+      }
     } else if (op == LLVMStore) {
       if (LLVMGetOperand(user, 1) == val) {
         if (out_hdr_bb && cur_off == 8) {
@@ -1424,7 +1500,8 @@ static void find_unique_closure_slot_store(LLVMModuleRef mod, LLVMValueRef val,
           *out_store = user;
           (*store_cnt)++;
         }
-      } else if (strip_pointer_casts(LLVMGetOperand(user, 0)) != base) {
+      } else if (is_stk_raw ||
+                 strip_pointer_casts(LLVMGetOperand(user, 0)) != base) {
         *bad = true;
         return;
       }
@@ -1433,7 +1510,10 @@ static void find_unique_closure_slot_store(LLVMModuleRef mod, LLVMValueRef val,
 }
 
 static LLVMValueRef resolve_closure_slot_fn(LLVMModuleRef mod, LLVMValueRef ptr,
-                                            LLVMValueRef load_inst) {
+                                            LLVMValueRef load_inst,
+                                            bool *out_is_stk_raw) {
+  if (out_is_stk_raw)
+    *out_is_stk_raw = false;
   if (!mod || !ptr || !load_inst)
     return NULL;
   LLVMValueRef base = NULL;
@@ -1449,8 +1529,7 @@ static LLVMValueRef resolve_closure_slot_fn(LLVMModuleRef mod, LLVMValueRef ptr,
   LLVMBasicBlockRef alloc_bb = NULL;
   if (LLVMIsAAllocaInst(base)) {
     const char *nm = LLVMGetValueName(base);
-    if (!nm || strncmp(nm, "stk.raw", 7) != 0 ||
-        (byte_off != 16 && byte_off != 24))
+    if (!nm || strncmp(nm, "stk.raw", 7) != 0 || byte_off < 16)
       return NULL;
     is_stk_raw = true;
   } else if (LLVMIsACallInst(base)) {
@@ -1476,18 +1555,62 @@ static LLVMValueRef resolve_closure_slot_fn(LLVMModuleRef mod, LLVMValueRef ptr,
 
   LLVMValueRef found_fn = NULL;
   LLVMValueRef store_inst = NULL;
+  LLVMValueRef memset_inst = NULL;
   LLVMBasicBlockRef hdr_bb = NULL;
   bool bad = false;
   int store_cnt = 0;
   int hdr_cnt = 0;
   find_unique_closure_slot_store(
-      mod, base, base, 0, byte_off, alloc_bb, &found_fn, &bad, &store_inst,
-      &store_cnt, is_stk_raw ? &hdr_bb : NULL, &hdr_cnt, 0);
+      mod, base, base, 0, byte_off, alloc_bb, is_stk_raw, &found_fn, &bad,
+      &store_inst, &store_cnt, is_stk_raw ? &hdr_bb : NULL, &hdr_cnt,
+      is_stk_raw ? &memset_inst : NULL, 0);
   if (bad || !found_fn || !store_inst || store_cnt != 1)
     return NULL;
 
   LLVMBasicBlockRef store_bb = LLVMGetInstructionParent(store_inst);
   LLVMBasicBlockRef load_bb = LLVMGetInstructionParent(load_inst);
+  if (is_stk_raw) {
+    LLVMValueRef fn = LLVMGetBasicBlockParent(load_bb);
+    if (!fn || hdr_cnt != 1 || !hdr_bb)
+      return NULL;
+    LLVMBasicBlockRef entry_bb = LLVMGetEntryBasicBlock(fn);
+    if (memset_inst) {
+      LLVMBasicBlockRef m_bb = LLVMGetInstructionParent(memset_inst);
+      if (m_bb != hdr_bb)
+        return NULL;
+      if (store_bb == m_bb) {
+        bool seen_m = false;
+        for (LLVMValueRef cur = LLVMGetNextInstruction(memset_inst); cur;
+             cur = LLVMGetNextInstruction(cur)) {
+          if (cur == store_inst) {
+            seen_m = true;
+            break;
+          }
+        }
+        if (!seen_m)
+          return NULL;
+      }
+    }
+    if (hdr_bb != store_bb && !eh_tmp_bb_dominates(entry_bb, hdr_bb, store_bb))
+      return NULL;
+    if (load_bb == store_bb) {
+      bool seen_s = false;
+      for (LLVMValueRef cur = LLVMGetNextInstruction(store_inst); cur;
+           cur = LLVMGetNextInstruction(cur)) {
+        if (cur == load_inst) {
+          seen_s = true;
+          break;
+        }
+      }
+      if (!seen_s)
+        return NULL;
+    } else if (!eh_tmp_bb_dominates(entry_bb, store_bb, load_bb)) {
+      return NULL;
+    }
+    if (out_is_stk_raw)
+      *out_is_stk_raw = true;
+    return found_fn;
+  }
   if (load_bb == store_bb) {
     for (LLVMValueRef cur = LLVMGetNextInstruction(store_inst); cur;
          cur = LLVMGetNextInstruction(cur)) {
@@ -1495,12 +1618,6 @@ static LLVMValueRef resolve_closure_slot_fn(LLVMModuleRef mod, LLVMValueRef ptr,
         return found_fn;
     }
     return NULL;
-  }
-  if (is_stk_raw) {
-    LLVMValueRef fn = LLVMGetBasicBlockParent(load_bb);
-    if (fn && store_bb == LLVMGetEntryBasicBlock(fn))
-      return found_fn;
-    return (hdr_cnt == 1 && hdr_bb == store_bb) ? found_fn : NULL;
   }
   return found_fn;
 }
@@ -1591,11 +1708,18 @@ static zan_devirt_stats_t zan_opt_devirt_mod(LLVMModuleRef mod, zan_irgen_t *g) 
               LLVMValueRef ptr = LLVMGetOperand(cstripped, 0);
               resolved = resolve_vtable_ptr_slot(mod, ptr, NULL, 0);
               if (!resolved) {
-                LLVMValueRef cfn = resolve_closure_slot_fn(mod, ptr, cstripped);
+                bool is_stk = false;
+                LLVMValueRef cfn =
+                    resolve_closure_slot_fn(mod, ptr, cstripped, &is_stk);
                 if (cfn &&
                     LLVMGetFunctionCallConv(cfn) ==
-                        LLVMGetInstructionCallConv(inst))
+                        LLVMGetInstructionCallConv(inst)) {
                   resolved = cfn;
+                  if (is_stk &&
+                      LLVMTypeOf(cstripped) == LLVMTypeOf(cfn)) {
+                    LLVMReplaceAllUsesWith(cstripped, cfn);
+                  }
+                }
               }
             }
             if (!resolved && closed_world) {
@@ -1612,7 +1736,9 @@ static zan_devirt_stats_t zan_opt_devirt_mod(LLVMModuleRef mod, zan_irgen_t *g) 
               }
             }
             if (resolved) {
-              replace_callee_operand(b, inst, callee, resolved);
+              LLVMValueRef cur_callee = LLVMGetCalledValue(inst);
+              if (cur_callee != resolved)
+                replace_callee_operand(b, inst, cur_callee, resolved);
               if (LLVMGetMetadata(inst, vcall_md))
                 LLVMSetMetadata(inst, vcall_md, NULL);
               stats.calls_devirtualized++;
@@ -3371,6 +3497,380 @@ static void erase_stack_obj_arc_calls(LLVMValueRef val, bool is_str,
   }
 }
 
+static LLVMValueRef desc_layout_release_table(LLVMModuleRef mod,
+                                              LLVMValueRef site_val) {
+  if (!mod || !site_val)
+    return NULL;
+  LLVMValueRef desc_g = NULL;
+  if (LLVMIsAConstantInt(site_val)) {
+    uint64_t site_idx =
+        LLVMConstIntGetZExtValue(site_val) & (uint64_t)ZAN_OBJ_TW_SITE_MASK;
+    if (site_idx == 0)
+      return NULL;
+    LLVMValueRef tbl = LLVMGetNamedGlobal(mod, "__zan_desc_tbl");
+    if (!tbl || !LLVMIsGlobalConstant(tbl))
+      return NULL;
+    LLVMValueRef tinit = LLVMGetInitializer(tbl);
+    if (!tinit || LLVMIsNull(tinit) ||
+        LLVMGetTypeKind(LLVMTypeOf(tinit)) != LLVMArrayTypeKind ||
+        site_idx >= (uint64_t)LLVMGetArrayLength(LLVMTypeOf(tinit)))
+      return NULL;
+    desc_g = strip_pointer_casts(
+        LLVMGetAggregateElement(tinit, (unsigned)site_idx));
+  } else if (LLVMIsAConstantExpr(site_val) &&
+             LLVMGetConstOpcode(site_val) == LLVMPtrToInt) {
+    desc_g = strip_pointer_casts(LLVMGetOperand(site_val, 0));
+  }
+  if (!desc_g || !LLVMIsAGlobalVariable(desc_g) || !LLVMIsGlobalConstant(desc_g))
+    return NULL;
+  LLVMValueRef dinit = LLVMGetInitializer(desc_g);
+  if (!dinit || LLVMGetTypeKind(LLVMTypeOf(dinit)) != LLVMStructTypeKind ||
+      LLVMGetNumOperands(dinit) < 1)
+    return NULL;
+  LLVMValueRef dtor = strip_pointer_casts(LLVMGetOperand(dinit, 0));
+  if (!dtor || !LLVMIsAFunction(dtor) || LLVMIsDeclaration(dtor) ||
+      LLVMCountParams(dtor) != 1 || LLVMCountBasicBlocks(dtor) != 1)
+    return NULL;
+  LLVMBasicBlockRef bb = LLVMGetEntryBasicBlock(dtor);
+  LLVMValueRef call_inst = NULL;
+  for (LLVMValueRef it = LLVMGetFirstInstruction(bb); it;
+       it = LLVMGetNextInstruction(it)) {
+    LLVMOpcode op = LLVMGetInstructionOpcode(it);
+    if (op == LLVMRet) {
+      if (LLVMGetNumOperands(it) != 0)
+        return NULL;
+      break;
+    }
+    if (op == LLVMCall && !call_inst) {
+      LLVMValueRef cal = LLVMGetCalledValue(it);
+      const char *cn =
+          (cal && LLVMIsAFunction(cal)) ? LLVMGetValueName(cal) : NULL;
+      if (cn && strcmp(cn, "__zan_layout_release") == 0 &&
+          LLVMGetNumArgOperands(it) == 2 &&
+          strip_pointer_casts(LLVMGetOperand(it, 0)) == LLVMGetParam(dtor, 0)) {
+        call_inst = it;
+        continue;
+      }
+    }
+    return NULL;
+  }
+  if (!call_inst)
+    return NULL;
+  LLVMValueRef rl_tbl = strip_pointer_casts(LLVMGetOperand(call_inst, 1));
+  if (rl_tbl && LLVMIsAConstantExpr(rl_tbl) &&
+      LLVMGetConstOpcode(rl_tbl) == LLVMGetElementPtr)
+    rl_tbl = strip_pointer_casts(LLVMGetOperand(rl_tbl, 0));
+  if (!rl_tbl || !LLVMIsAGlobalVariable(rl_tbl) || !LLVMIsGlobalConstant(rl_tbl))
+    return NULL;
+  LLVMValueRef rl_init = LLVMGetInitializer(rl_tbl);
+  if (!rl_init || LLVMGetTypeKind(LLVMTypeOf(rl_init)) != LLVMArrayTypeKind ||
+      LLVMGetArrayLength(LLVMTypeOf(rl_init)) < 2)
+    return NULL;
+  return rl_init;
+}
+
+static LLVMValueRef rl_tag_helper(LLVMModuleRef mod, unsigned tag) {
+  if (tag == 1)
+    return LLVMGetNamedFunction(mod, "zan_rt_str_release");
+  if (tag == 2) {
+    LLVMValueRef f = LLVMGetNamedFunction(mod, "zan_rt_release_dyn");
+    return f ? f : LLVMGetNamedFunction(mod, "zan_rt_release");
+  }
+  if (tag == 3)
+    return LLVMGetNamedFunction(mod, "__zan_release_clo");
+  if (tag == 4)
+    return LLVMGetNamedFunction(mod, "__zan_release_obj");
+  if (tag == 5)
+    return LLVMGetNamedFunction(mod, "zan_rt_arr_release");
+  return NULL;
+}
+
+static bool rl_table_helpers_available(LLVMModuleRef mod, LLVMValueRef rl_init,
+                                       int *out_entries) {
+  unsigned n = LLVMGetArrayLength(LLVMTypeOf(rl_init));
+  int cnt = 0;
+  for (unsigned i = 1; i < n; i++) {
+    LLVMValueRef elem = LLVMGetAggregateElement(rl_init, i);
+    if (!elem || !LLVMIsAConstantInt(elem))
+      return false;
+    uint64_t w = LLVMConstIntGetZExtValue(elem);
+    if (w == 0) {
+      if (out_entries)
+        *out_entries = cnt;
+      return cnt > 0;
+    }
+    unsigned tag = (unsigned)(w & 7u);
+    if (tag < 1 || tag > 5 || !rl_tag_helper(mod, tag))
+      return false;
+    cnt++;
+  }
+  return false;
+}
+
+static bool collect_stack_obj_releases(LLVMValueRef val, LLVMValueRef *out_rels,
+                                       int *rel_cnt, int max_rels, int depth) {
+  if (!val || depth > 8)
+    return false;
+  LLVMValueRef base_val = strip_pointer_casts(val);
+  for (LLVMUseRef u = LLVMGetFirstUse(val); u; u = LLVMGetNextUse(u)) {
+    LLVMValueRef user = LLVMGetUser(u);
+    if (!user || !LLVMIsAInstruction(user))
+      return false;
+    LLVMOpcode op = LLVMGetInstructionOpcode(user);
+    if (op == LLVMBitCast || op == LLVMAddrSpaceCast) {
+      if (!collect_stack_obj_releases(user, out_rels, rel_cnt, max_rels,
+                                      depth + 1))
+        return false;
+    } else if (op == LLVMPHI || op == LLVMSelect) {
+      return false;
+    } else if (op == LLVMStore) {
+      LLVMValueRef store_val = strip_pointer_casts(LLVMGetOperand(user, 0));
+      LLVMValueRef store_dst = strip_pointer_casts(LLVMGetOperand(user, 1));
+      if (store_dst != base_val && store_val == base_val &&
+          LLVMIsAAllocaInst(store_dst)) {
+        int store_n = 0;
+        LLVMBasicBlockRef sbb = LLVMGetInstructionParent(user);
+        for (LLVMUseRef au = LLVMGetFirstUse(store_dst); au;
+             au = LLVMGetNextUse(au)) {
+          LLVMValueRef auser = LLVMGetUser(au);
+          if (!auser || !LLVMIsAInstruction(auser))
+            return false;
+          LLVMOpcode aop = LLVMGetInstructionOpcode(auser);
+          if (aop == LLVMStore) {
+            if (strip_pointer_casts(LLVMGetOperand(auser, 1)) != store_dst)
+              return false;
+            store_n++;
+            if (store_n > 1)
+              return false;
+          } else if (aop == LLVMLoad) {
+            if (LLVMGetInstructionParent(auser) != sbb ||
+                !collect_stack_obj_releases(auser, out_rels, rel_cnt, max_rels,
+                                            depth + 1))
+              return false;
+          } else {
+            return false;
+          }
+        }
+      }
+    } else if (op == LLVMCall) {
+      if (LLVMGetTailCallKind(user) == LLVMTailCallKindMustTail)
+        return false;
+      LLVMValueRef callee = LLVMGetCalledValue(user);
+      const char *cn =
+          (callee && LLVMIsAFunction(callee)) ? LLVMGetValueName(callee) : NULL;
+      if (!cn)
+        return false;
+      if (strcmp(cn, "zan_rt_retain") == 0 ||
+          strcmp(cn, "zan_retain") == 0 ||
+          strcmp(cn, "__zan_retain_obj") == 0 ||
+          strcmp(cn, "zan_rt_arr_retain") == 0 ||
+          strcmp(cn, "zan_rt_str_retain") == 0) {
+        return false;
+      }
+      if (strcmp(cn, "zan_rt_release_dyn") == 0 ||
+          strcmp(cn, "zan_rt_release") == 0 ||
+          strcmp(cn, "zan_release") == 0 ||
+          strcmp(cn, "__zan_release_obj") == 0) {
+        if (LLVMGetFirstUse(user) != NULL || *rel_cnt >= max_rels)
+          return false;
+        out_rels[(*rel_cnt)++] = user;
+      }
+    } else if (op == LLVMInvoke) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static void rewrite_succ_phi_bb(LLVMBasicBlockRef succ,
+                                LLVMBasicBlockRef old_bb,
+                                LLVMBasicBlockRef new_bb,
+                                LLVMBuilderRef b_tmp) {
+  if (!succ || old_bb == new_bb)
+    return;
+  LLVMValueRef phi = LLVMGetFirstInstruction(succ);
+  while (phi && LLVMIsAPHINode(phi)) {
+    LLVMValueRef phi_next = LLVMGetNextInstruction(phi);
+    unsigned n = LLVMCountIncoming(phi);
+    bool has_old = false;
+    for (unsigned i = 0; i < n; i++) {
+      if (LLVMGetIncomingBlock(phi, i) == old_bb) {
+        has_old = true;
+        break;
+      }
+    }
+    if (has_old && n > 0) {
+      LLVMValueRef *vals =
+          (LLVMValueRef *)malloc(sizeof(LLVMValueRef) * n);
+      LLVMBasicBlockRef *blks =
+          (LLVMBasicBlockRef *)malloc(sizeof(LLVMBasicBlockRef) * n);
+      if (vals && blks) {
+        for (unsigned i = 0; i < n; i++) {
+          vals[i] = LLVMGetIncomingValue(phi, i);
+          LLVMBasicBlockRef ib = LLVMGetIncomingBlock(phi, i);
+          blks[i] = (ib == old_bb) ? new_bb : ib;
+        }
+        LLVMPositionBuilderBefore(b_tmp, phi);
+        LLVMValueRef np = LLVMBuildPhi(b_tmp, LLVMTypeOf(phi), "");
+        LLVMAddIncoming(np, vals, blks, n);
+        LLVMReplaceAllUsesWith(phi, np);
+        LLVMInstructionEraseFromParent(phi);
+      }
+      free(vals);
+      free(blks);
+    }
+    phi = phi_next;
+  }
+}
+
+static void unroll_one_stack_obj_release(LLVMModuleRef mod, LLVMValueRef rel_call,
+                                         LLVMValueRef stk_usr,
+                                         LLVMValueRef rl_init, int n_entries) {
+  LLVMContextRef ctx = LLVMGetModuleContext(mod);
+  LLVMTypeRef i8 = LLVMInt8TypeInContext(ctx);
+  LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx);
+  LLVMTypeRef i8ptr = LLVMPointerType(i8, 0);
+  LLVMTypeRef i8pp = LLVMPointerType(i8ptr, 0);
+  unsigned total_ops = LLVMGetArrayLength(LLVMTypeOf(rl_init));
+  unsigned nn_kind = LLVMGetEnumAttributeKindForName("nonnull", 7);
+
+  bool need_split = false;
+  if (nn_kind != 0) {
+    for (unsigned i = 1; i < total_ops; i++) {
+      uint64_t w =
+          LLVMConstIntGetZExtValue(LLVMGetAggregateElement(rl_init, i));
+      if (w == 0)
+        break;
+      LLVMValueRef helper = rl_tag_helper(mod, (unsigned)(w & 7u));
+      if (helper && LLVMGetEnumAttributeAtIndex(
+                        helper, (LLVMAttributeIndex)1, nn_kind)) {
+        need_split = true;
+        break;
+      }
+    }
+  }
+
+  LLVMBuilderRef b = LLVMCreateBuilderInContext(ctx);
+  if (!need_split) {
+    LLVMPositionBuilderBefore(b, rel_call);
+    LLVMValueRef obj_i8 =
+        (LLVMTypeOf(stk_usr) == i8ptr)
+            ? stk_usr
+            : LLVMBuildBitCast(b, stk_usr, i8ptr, "unroll.obj");
+    for (unsigned i = 1; i < total_ops; i++) {
+      uint64_t w =
+          LLVMConstIntGetZExtValue(LLVMGetAggregateElement(rl_init, i));
+      if (w == 0)
+        break;
+      uint64_t off = ((uint64_t)(w >> 3)) << 2;
+      unsigned tag = (unsigned)(w & 7u);
+      LLVMValueRef helper = rl_tag_helper(mod, tag);
+      LLVMValueRef off_v = LLVMConstInt(i64, off, 0);
+      LLVMValueRef fp = LLVMBuildGEP2(b, i8, obj_i8, &off_v, 1, "unroll.fp");
+      LLVMValueRef fpp = LLVMBuildBitCast(b, fp, i8pp, "unroll.fpp");
+      LLVMValueRef fval = LLVMBuildLoad2(b, i8ptr, fpp, "unroll.fv");
+      LLVMValueRef call = LLVMBuildCall2(b, LLVMGlobalGetValueType(helper),
+                                         helper, &fval, 1, "");
+      LLVMSetInstructionCallConv(call, LLVMGetFunctionCallConv(helper));
+    }
+    LLVMInstructionEraseFromParent(rel_call);
+    LLVMDisposeBuilder(b);
+    return;
+  }
+
+  LLVMBasicBlockRef cur_bb = LLVMGetInstructionParent(rel_call);
+  LLVMValueRef fn = LLVMGetBasicBlockParent(cur_bb);
+  LLVMBasicBlockRef after_cur = LLVMGetNextBasicBlock(cur_bb);
+  LLVMBasicBlockRef cont_bb =
+      after_cur ? LLVMInsertBasicBlockInContext(ctx, after_cur, "unroll.cont")
+                : LLVMAppendBasicBlockInContext(ctx, fn, "unroll.cont");
+
+  LLVMPositionBuilderAtEnd(b, cont_bb);
+  for (LLVMValueRef mv = LLVMGetNextInstruction(rel_call); mv;) {
+    LLVMValueRef mv_next = LLVMGetNextInstruction(mv);
+    LLVMInstructionRemoveFromParent(mv);
+    LLVMInsertIntoBuilder(b, mv);
+    mv = mv_next;
+  }
+
+  LLVMValueRef term = LLVMGetBasicBlockTerminator(cont_bb);
+  if (term) {
+    unsigned ns = LLVMGetNumSuccessors(term);
+    LLVMBasicBlockRef seen_s[16];
+    unsigned n_seen = 0;
+    for (unsigned i = 0; i < ns; i++) {
+      LLVMBasicBlockRef sb = LLVMGetSuccessor(term, i);
+      bool dup = false;
+      for (unsigned k = 0; k < n_seen; k++) {
+        if (seen_s[k] == sb) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) {
+        if (n_seen < 16)
+          seen_s[n_seen++] = sb;
+        rewrite_succ_phi_bb(sb, cur_bb, cont_bb, b);
+      }
+    }
+  }
+
+  LLVMValueRef obj_i8 =
+      (LLVMTypeOf(stk_usr) == i8ptr)
+          ? stk_usr
+          : LLVMBuildBitCast(b, stk_usr, i8ptr, "unroll.obj");
+  LLVMInstructionEraseFromParent(rel_call);
+  LLVMPositionBuilderAtEnd(b, cur_bb);
+  if (LLVMTypeOf(stk_usr) != i8ptr) {
+    LLVMInstructionRemoveFromParent(obj_i8);
+    LLVMInsertIntoBuilder(b, obj_i8);
+  }
+
+  int emitted = 0;
+  for (unsigned i = 1; i < total_ops; i++) {
+    uint64_t w = LLVMConstIntGetZExtValue(LLVMGetAggregateElement(rl_init, i));
+    if (w == 0)
+      break;
+    emitted++;
+    bool is_last = (emitted == n_entries);
+    uint64_t off = ((uint64_t)(w >> 3)) << 2;
+    unsigned tag = (unsigned)(w & 7u);
+    LLVMValueRef helper = rl_tag_helper(mod, tag);
+    LLVMValueRef off_v = LLVMConstInt(i64, off, 0);
+    LLVMValueRef fp = LLVMBuildGEP2(b, i8, obj_i8, &off_v, 1, "unroll.fp");
+    LLVMValueRef fpp = LLVMBuildBitCast(b, fp, i8pp, "unroll.fpp");
+    LLVMValueRef fval = LLVMBuildLoad2(b, i8ptr, fpp, "unroll.fv");
+
+    if (!LLVMGetEnumAttributeAtIndex(helper, (LLVMAttributeIndex)1, nn_kind)) {
+      LLVMValueRef call = LLVMBuildCall2(b, LLVMGlobalGetValueType(helper),
+                                         helper, &fval, 1, "");
+      LLVMSetInstructionCallConv(call, LLVMGetFunctionCallConv(helper));
+      if (is_last)
+        LLVMBuildBr(b, cont_bb);
+    } else {
+      LLVMBasicBlockRef rel_bb =
+          LLVMInsertBasicBlockInContext(ctx, cont_bb, "unroll.rel");
+      LLVMBasicBlockRef next_cur =
+          is_last ? cont_bb
+                  : LLVMInsertBasicBlockInContext(ctx, cont_bb, "unroll.step");
+      LLVMValueRef is_nn = LLVMBuildICmp(
+          b, LLVMIntNE, fval, LLVMConstNull(i8ptr), "unroll.nn");
+      LLVMBuildCondBr(b, is_nn, rel_bb, next_cur);
+
+      LLVMPositionBuilderAtEnd(b, rel_bb);
+      LLVMValueRef call = LLVMBuildCall2(b, LLVMGlobalGetValueType(helper),
+                                         helper, &fval, 1, "");
+      LLVMSetInstructionCallConv(call, LLVMGetFunctionCallConv(helper));
+      LLVMBuildBr(b, next_cur);
+
+      cur_bb = next_cur;
+      if (!is_last)
+        LLVMPositionBuilderAtEnd(b, cur_bb);
+    }
+  }
+  LLVMDisposeBuilder(b);
+}
+
 static void replace_known_str_len_calls(LLVMValueRef val, LLVMValueRef known_len,
                                         int depth) {
   if (!val || !known_len || depth > 8)
@@ -3564,15 +4064,49 @@ static bool eh_tmp_bb_can_reach(LLVMBasicBlockRef src, LLVMBasicBlockRef dst,
   return reach || overflow;
 }
 
-static bool eh_tmp_arg_is_safe_top0(LLVMValueRef top_arg, LLVMValueRef push_call,
-                                    LLVMBasicBlockRef push_bb,
-                                    LLVMBasicBlockRef entry_bb) {
-  if (!top_arg)
+static bool eh_tmp_arg_is_safe_top0_rec(LLVMValueRef top_arg,
+                                        LLVMValueRef push_call,
+                                        LLVMBasicBlockRef push_bb,
+                                        LLVMBasicBlockRef entry_bb,
+                                        LLVMBasicBlockRef cur_bb,
+                                        LLVMBasicBlockRef prev_bb, int depth) {
+  if (!top_arg || depth > 8)
     return false;
   if (LLVMIsAConstantInt(top_arg))
     return LLVMConstIntGetZExtValue(top_arg) == 0;
-  if (!LLVMIsAInstruction(top_arg) ||
-      LLVMGetInstructionOpcode(top_arg) != LLVMLoad)
+  if (!LLVMIsAInstruction(top_arg))
+    return false;
+  LLVMOpcode op = LLVMGetInstructionOpcode(top_arg);
+  if (op == LLVMPHI) {
+    unsigned n = LLVMCountIncoming(top_arg);
+    if (n == 0)
+      return false;
+    LLVMBasicBlockRef phi_bb = LLVMGetInstructionParent(top_arg);
+    if (phi_bb == cur_bb && prev_bb != NULL) {
+      for (unsigned i = 0; i < n; i++) {
+        if (LLVMGetIncomingBlock(top_arg, i) == prev_bb) {
+          LLVMValueRef iv = LLVMGetIncomingValue(top_arg, i);
+          return iv != top_arg &&
+                 eh_tmp_arg_is_safe_top0_rec(iv, push_call, push_bb, entry_bb,
+                                             prev_bb, NULL, depth + 1);
+        }
+      }
+      return false;
+    }
+    bool any = false;
+    for (unsigned i = 0; i < n; i++) {
+      LLVMValueRef iv = LLVMGetIncomingValue(top_arg, i);
+      LLVMBasicBlockRef ib = LLVMGetIncomingBlock(top_arg, i);
+      if (iv == top_arg)
+        continue;
+      any = true;
+      if (!eh_tmp_arg_is_safe_top0_rec(iv, push_call, push_bb, entry_bb, ib,
+                                       NULL, depth + 1))
+        return false;
+    }
+    return any;
+  }
+  if (op != LLVMLoad)
     return false;
   LLVMBasicBlockRef def_bb = LLVMGetInstructionParent(top_arg);
   if (def_bb == push_bb) {
@@ -3695,13 +4229,14 @@ static bool eh_tmp_push_is_frame_local(LLVMValueRef push_call,
 
   typedef struct {
     LLVMBasicBlockRef bb;
+    LLVMBasicBlockRef prev_bb;
     int depth;
     bool unwound;
   } eh_st_t;
   eh_st_t stk[64];
   eh_st_t *q = stk;
   int cap = 64, head = 0, tail = 0;
-  q[tail++] = (eh_st_t){push_bb, 0, false};
+  q[tail++] = (eh_st_t){push_bb, NULL, 0, false};
   bool ok = true;
 
   while (head < tail && ok) {
@@ -3728,8 +4263,9 @@ static bool eh_tmp_push_is_frame_local(LLVMValueRef push_call,
           d--;
         } else if (cn && strcmp(cn, "__zan_eh_tmp_unwind") == 0) {
           if (LLVMGetNumArgOperands(it) >= 1 &&
-              eh_tmp_arg_is_safe_top0(LLVMGetOperand(it, 0), push_call,
-                                      push_bb, entry_bb)) {
+              eh_tmp_arg_is_safe_top0_rec(LLVMGetOperand(it, 0), push_call,
+                                          push_bb, entry_bb, st.bb,
+                                          st.prev_bb, 0)) {
             cleared = true;
             break;
           }
@@ -3769,9 +4305,12 @@ static bool eh_tmp_push_is_frame_local(LLVMValueRef push_call,
           ok = false;
           break;
         }
+        LLVMValueRef fi = LLVMGetFirstInstruction(sb);
+        LLVMBasicBlockRef next_prev = (fi && LLVMIsAPHINode(fi)) ? st.bb : NULL;
         bool seen = false;
         for (int k = 0; k < tail; k++) {
-          if (q[k].bb == sb && q[k].depth == d && q[k].unwound == succ_unw[si]) {
+          if (q[k].bb == sb && q[k].prev_bb == next_prev && q[k].depth == d &&
+              q[k].unwound == succ_unw[si]) {
             seen = true;
             break;
           }
@@ -3794,7 +4333,7 @@ static bool eh_tmp_push_is_frame_local(LLVMValueRef push_call,
             q = nq;
             cap = ncap;
           }
-          q[tail++] = (eh_st_t){sb, d, succ_unw[si]};
+          q[tail++] = (eh_st_t){sb, next_prev, d, succ_unw[si]};
         }
       }
     } else {
@@ -3805,9 +4344,12 @@ static bool eh_tmp_push_is_frame_local(LLVMValueRef push_call,
           ok = false;
           break;
         }
+        LLVMValueRef fi = LLVMGetFirstInstruction(sb);
+        LLVMBasicBlockRef next_prev = (fi && LLVMIsAPHINode(fi)) ? st.bb : NULL;
         bool seen = false;
         for (int k = 0; k < tail; k++) {
-          if (q[k].bb == sb && q[k].depth == d && q[k].unwound == st.unwound) {
+          if (q[k].bb == sb && q[k].prev_bb == next_prev && q[k].depth == d &&
+              q[k].unwound == st.unwound) {
             seen = true;
             break;
           }
@@ -3830,7 +4372,7 @@ static bool eh_tmp_push_is_frame_local(LLVMValueRef push_call,
             q = nq;
             cap = ncap;
           }
-          q[tail++] = (eh_st_t){sb, d, st.unwound};
+          q[tail++] = (eh_st_t){sb, next_prev, d, st.unwound};
         }
       }
     }
@@ -4046,6 +4588,480 @@ static void clear_escape_user_tail_calls(LLVMValueRef val, int depth) {
   }
 }
 
+typedef struct {
+  LLVMValueRef inst;
+  uint64_t off;
+  uint64_t size;
+  bool is_memset_zero;
+} stk_eh_write_t;
+
+static bool stk_eh_ptr_offset(LLVMModuleRef mod, LLVMValueRef ptr,
+                              LLVMValueRef stk_usr, uint64_t *out_off) {
+  ptr = strip_pointer_casts(ptr);
+  if (ptr == stk_usr) {
+    *out_off = 0;
+    return true;
+  }
+  LLVMValueRef base = NULL;
+  uint64_t off = 0;
+  if (gep_const_byte_offset(mod, ptr, &base, &off) &&
+      strip_pointer_casts(base) == stk_usr) {
+    *out_off = off;
+    return true;
+  }
+  return false;
+}
+
+static bool stk_eh_collect_uses(LLVMModuleRef mod, LLVMTargetDataRef td,
+                                LLVMValueRef val, LLVMValueRef base_ptr,
+                                uint64_t user_base_off, LLVMValueRef *visited,
+                                int *n_vis, stk_eh_write_t *writes,
+                                int *n_writes, LLVMValueRef *out_push,
+                                LLVMValueRef *out_stk_usr, int depth) {
+  if (!val || depth > 8)
+    return false;
+  for (int i = 0; i < *n_vis; i++) {
+    if (visited[i] == val)
+      return true;
+  }
+  if (*n_vis >= 64)
+    return false;
+  visited[(*n_vis)++] = val;
+
+  for (LLVMUseRef u = LLVMGetFirstUse(val); u; u = LLVMGetNextUse(u)) {
+    LLVMValueRef user = LLVMGetUser(u);
+    if (!user || !LLVMIsAInstruction(user))
+      return false;
+    LLVMOpcode op = LLVMGetInstructionOpcode(user);
+    if (op == LLVMBitCast || op == LLVMAddrSpaceCast ||
+        op == LLVMGetElementPtr) {
+      if (!stk_eh_collect_uses(mod, td, user, base_ptr, user_base_off, visited,
+                               n_vis, writes, n_writes, out_push, out_stk_usr,
+                               depth + 1))
+        return false;
+      continue;
+    }
+    if (op == LLVMLoad) {
+      continue;
+    }
+    if (op == LLVMStore) {
+      if (strip_pointer_casts(LLVMGetOperand(user, 0)) == val)
+        return false;
+      uint64_t off = 0;
+      if (!stk_eh_ptr_offset(mod, LLVMGetOperand(user, 1), base_ptr, &off))
+        return false;
+      uint64_t sz = LLVMABISizeOfType(td, LLVMTypeOf(LLVMGetOperand(user, 0)));
+      if (sz == 0 || *n_writes >= 64)
+        return false;
+      if (off + sz <= user_base_off)
+        continue;
+      if (off < user_base_off)
+        return false;
+      writes[(*n_writes)++] =
+          (stk_eh_write_t){user, off - user_base_off, sz, false};
+      continue;
+    }
+    if (op == LLVMCall) {
+      LLVMValueRef cal = LLVMGetCalledValue(user);
+      const char *cn =
+          (cal && LLVMIsAFunction(cal)) ? LLVMGetValueName(cal) : NULL;
+      if (!cn)
+        return false;
+      if (strncmp(cn, "llvm.lifetime.", 14) == 0)
+        continue;
+      if (strncmp(cn, "llvm.memset.", 12) == 0 &&
+          LLVMGetNumArgOperands(user) >= 3) {
+        uint64_t off = 0;
+        if (!stk_eh_ptr_offset(mod, LLVMGetOperand(user, 0), base_ptr, &off))
+          return false;
+        LLVMValueRef fill_v = LLVMGetOperand(user, 1);
+        LLVMValueRef len_v = LLVMGetOperand(user, 2);
+        if (!LLVMIsAConstantInt(fill_v) ||
+            LLVMConstIntGetZExtValue(fill_v) != 0 ||
+            !LLVMIsAConstantInt(len_v) || *n_writes >= 64)
+          return false;
+        uint64_t sz = LLVMConstIntGetZExtValue(len_v);
+        if (off + sz <= user_base_off)
+          continue;
+        if (off < user_base_off) {
+          uint64_t adj = user_base_off - off;
+          writes[(*n_writes)++] =
+              (stk_eh_write_t){user, 0, sz - adj, true};
+        } else {
+          writes[(*n_writes)++] =
+              (stk_eh_write_t){user, off - user_base_off, sz, true};
+        }
+        continue;
+      }
+      if (is_eh_tmp_push_name(cn) && LLVMGetNumArgOperands(user) >= 1) {
+        uint64_t poff = 0;
+        LLVMValueRef arg0 = LLVMGetOperand(user, 0);
+        if (stk_eh_ptr_offset(mod, arg0, base_ptr, &poff) &&
+            poff == user_base_off) {
+          if (*out_push && *out_push != user)
+            return false;
+          *out_push = user;
+          if (out_stk_usr)
+            *out_stk_usr = arg0;
+          continue;
+        }
+      }
+      return false;
+    }
+    return false;
+  }
+  return true;
+}
+
+static bool stk_eh_comes_before(LLVMValueRef a, LLVMValueRef b) {
+  if (!a || !b || LLVMGetInstructionParent(a) != LLVMGetInstructionParent(b))
+    return false;
+  for (LLVMValueRef c = LLVMGetNextInstruction(a); c;
+       c = LLVMGetNextInstruction(c)) {
+    if (c == b)
+      return true;
+  }
+  return false;
+}
+
+static bool stk_eh_push_window_avoids_bb(LLVMValueRef push_call,
+                                         LLVMBasicBlockRef push_bb,
+                                         LLVMBasicBlockRef entry_bb) {
+  unsigned nounwind_kind = LLVMGetEnumAttributeKindForName("nounwind", 8);
+  typedef struct {
+    LLVMBasicBlockRef bb;
+    LLVMBasicBlockRef prev_bb;
+    int depth;
+    bool unwound;
+  } st_t;
+  st_t q[128];
+  int head = 0, tail = 0;
+  q[tail++] = (st_t){push_bb, NULL, 0, false};
+
+  while (head < tail) {
+    st_t st = q[head++];
+    LLVMValueRef it = (head == 1) ? LLVMGetNextInstruction(push_call)
+                                  : LLVMGetFirstInstruction(st.bb);
+    int d = st.depth;
+    bool cleared = false;
+    while (it && !LLVMIsATerminatorInst(it)) {
+      if (LLVMGetInstructionOpcode(it) == LLVMCall) {
+        LLVMValueRef cal = LLVMGetCalledValue(it);
+        const char *cn =
+            (cal && LLVMIsAFunction(cal)) ? LLVMGetValueName(cal) : NULL;
+        if (!st.unwound && is_eh_tmp_push_name(cn)) {
+          if (++d > 16)
+            return false;
+        } else if (cn && strcmp(cn, "__zan_eh_tmp_pop") == 0) {
+          if (d == 0) {
+            cleared = true;
+            break;
+          }
+          d--;
+        } else if (cn && strcmp(cn, "__zan_eh_tmp_unwind") == 0) {
+          if (LLVMGetNumArgOperands(it) >= 1 &&
+              eh_tmp_arg_is_safe_top0_rec(LLVMGetOperand(it, 0), push_call,
+                                          push_bb, entry_bb, st.bb,
+                                          st.prev_bb, 0)) {
+            cleared = true;
+            break;
+          }
+        } else if (!eh_tmp_call_is_nothrow(it, nounwind_kind)) {
+          return false;
+        }
+      }
+      it = LLVMGetNextInstruction(it);
+    }
+    if (cleared)
+      continue;
+    LLVMValueRef term = LLVMGetBasicBlockTerminator(st.bb);
+    if (!term)
+      return false;
+    LLVMOpcode top = LLVMGetInstructionOpcode(term);
+    if (top == LLVMUnreachable)
+      continue;
+    if (top == LLVMRet || top == LLVMResume)
+      return false;
+    unsigned ns = LLVMGetNumSuccessors(term);
+    for (unsigned si = 0; si < ns; si++) {
+      LLVMBasicBlockRef sb = LLVMGetSuccessor(term, si);
+      if (!sb || sb == push_bb)
+        return false;
+      bool next_unw = st.unwound || (top == LLVMInvoke && si == 1);
+      LLVMValueRef fi = LLVMGetFirstInstruction(sb);
+      LLVMBasicBlockRef next_prev = (fi && LLVMIsAPHINode(fi)) ? st.bb : NULL;
+      bool seen = false;
+      for (int k = 0; k < tail; k++) {
+        if (q[k].bb == sb && q[k].prev_bb == next_prev && q[k].depth == d &&
+            q[k].unwound == next_unw) {
+          seen = true;
+          break;
+        }
+      }
+      if (!seen) {
+        if (tail >= 128)
+          return false;
+        q[tail++] = (st_t){sb, next_prev, d, next_unw};
+      }
+    }
+  }
+  return true;
+}
+
+static bool scalarize_stack_obj_eh_tmp_push(LLVMModuleRef mod,
+                                            LLVMValueRef base_ptr,
+                                            uint64_t user_base_off,
+                                            LLVMValueRef rl_init,
+                                            LLVMBasicBlockRef entry_bb) {
+  LLVMTargetDataRef td = LLVMGetModuleDataLayout(mod);
+  if (!td || !base_ptr || !rl_init)
+    return false;
+  unsigned total_ops = LLVMGetArrayLength(LLVMTypeOf(rl_init));
+  uint64_t foffs[32];
+  unsigned ftags[32];
+  int nf = 0;
+  for (unsigned i = 1; i < total_ops; i++) {
+    uint64_t w = LLVMConstIntGetZExtValue(LLVMGetAggregateElement(rl_init, i));
+    if (w == 0)
+      break;
+    if (nf >= 32)
+      return false;
+    foffs[nf] = ((uint64_t)(w >> 3)) << 2;
+    ftags[nf] = (unsigned)(w & 7u);
+    nf++;
+  }
+  if (nf == 0)
+    return false;
+
+  LLVMValueRef visited[64];
+  int n_vis = 0;
+  stk_eh_write_t writes[64];
+  int n_writes = 0;
+  LLVMValueRef push_call = NULL;
+  LLVMValueRef stk_usr = NULL;
+  if (!stk_eh_collect_uses(mod, td, base_ptr, base_ptr, user_base_off, visited,
+                           &n_vis, writes, &n_writes, &push_call, &stk_usr,
+                           0) ||
+      !push_call || !stk_usr)
+    return false;
+
+  LLVMBasicBlockRef push_bb = LLVMGetInstructionParent(push_call);
+  for (int wi = 0; wi < n_writes; wi++) {
+    for (int fi = 0; fi < nf; fi++) {
+      if (writes[wi].off < foffs[fi] + 8 &&
+          foffs[fi] < writes[wi].off + writes[wi].size) {
+        if (!stk_eh_comes_before(writes[wi].inst, push_call))
+          return false;
+        break;
+      }
+    }
+  }
+  if (!stk_eh_push_window_avoids_bb(push_call, push_bb, entry_bb))
+    return false;
+
+  int active_cnt = 0;
+  int active_idx = -1;
+  for (int fi = 0; fi < nf; fi++) {
+    uint64_t foff = foffs[fi];
+    unsigned ftag = ftags[fi];
+    bool is_noop = false;
+    bool found_write = false;
+    for (LLVMValueRef c = LLVMGetPreviousInstruction(push_call); c;
+         c = LLVMGetPreviousInstruction(c)) {
+      for (int wi = 0; wi < n_writes; wi++) {
+        if (writes[wi].inst != c)
+          continue;
+        if (writes[wi].off < foff + 8 &&
+            foff < writes[wi].off + writes[wi].size) {
+          found_write = true;
+          if (writes[wi].is_memset_zero && writes[wi].off <= foff &&
+              foff + 8 <= writes[wi].off + writes[wi].size) {
+            is_noop = true;
+          } else if (!writes[wi].is_memset_zero && writes[wi].off == foff &&
+                     writes[wi].size == 8) {
+            LLVMValueRef sv =
+                strip_pointer_casts(LLVMGetOperand(writes[wi].inst, 0));
+            if (sv && (LLVMIsAConstantPointerNull(sv) ||
+                       (ftag == 3 && LLVMIsAFunction(sv))))
+              is_noop = true;
+          }
+          break;
+        }
+      }
+      if (found_write)
+        break;
+    }
+    if (!found_write)
+      return false;
+    if (!is_noop) {
+      active_cnt++;
+      active_idx = fi;
+      if (active_cnt > 1)
+        return false;
+    }
+  }
+
+  LLVMContextRef ctx = LLVMGetModuleContext(mod);
+  LLVMTypeRef i8 = LLVMInt8TypeInContext(ctx);
+  LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx);
+  LLVMTypeRef i8ptr = LLVMPointerType(i8, 0);
+  LLVMValueRef push_fn = LLVMGetNamedFunction(mod, "__zan_eh_tmp_push");
+  LLVMValueRef push_obj_fn = LLVMGetNamedFunction(mod, "__zan_eh_tmp_push_obj");
+
+  LLVMBuilderRef b = LLVMCreateBuilderInContext(ctx);
+  LLVMPositionBuilderBefore(b, push_call);
+  if (active_cnt == 0) {
+    LLVMValueRef target_fn = push_fn ? push_fn : push_obj_fn;
+    if (!target_fn) {
+      LLVMDisposeBuilder(b);
+      return false;
+    }
+    LLVMValueRef null_arg = LLVMConstNull(i8ptr);
+    LLVMValueRef nc = LLVMBuildCall2(b, LLVMGlobalGetValueType(target_fn),
+                                     target_fn, &null_arg, 1, "");
+    LLVMSetInstructionCallConv(nc, LLVMGetFunctionCallConv(target_fn));
+  } else {
+    uint64_t foff = foffs[active_idx];
+    unsigned ftag = ftags[active_idx];
+    LLVMValueRef target_fn = NULL;
+    int eh_slot_kind = -1;
+    if (ftag == 2 || ftag == 4) {
+      target_fn = push_fn ? push_fn : push_obj_fn;
+    } else if (ftag == 3) {
+      target_fn = push_obj_fn;
+    } else if (ftag == 1 || ftag == 5) {
+      target_fn = push_fn;
+      eh_slot_kind = (ftag == 1) ? ZAN_EH_SLOT_STR : ZAN_EH_SLOT_ARR;
+    }
+    if (!target_fn) {
+      LLVMDisposeBuilder(b);
+      return false;
+    }
+    LLVMValueRef obj_i8 =
+        (LLVMTypeOf(stk_usr) == i8ptr)
+            ? stk_usr
+            : LLVMBuildBitCast(b, stk_usr, i8ptr, "eh.obj");
+    LLVMValueRef off_v = LLVMConstInt(i64, foff, 0);
+    LLVMValueRef fp = LLVMBuildGEP2(b, i8, obj_i8, &off_v, 1, "eh.fp");
+    LLVMValueRef fpp =
+        LLVMBuildBitCast(b, fp, LLVMPointerType(i8ptr, 0), "eh.fpp");
+    LLVMValueRef arg = LLVMBuildLoad2(b, i8ptr, fpp, "eh.fval");
+    if (eh_slot_kind >= 0) {
+      uint64_t slot_tag = 1u | ((uint64_t)eh_slot_kind << 1);
+      LLVMValueRef iv = LLVMBuildPtrToInt(b, arg, i64, "eh.slot.i");
+      LLVMValueRef tv =
+          LLVMBuildOr(b, iv, LLVMConstInt(i64, slot_tag, 0), "eh.slot.t");
+      arg = LLVMBuildIntToPtr(b, tv, i8ptr, "eh.slot");
+    }
+    LLVMValueRef nc = LLVMBuildCall2(b, LLVMGlobalGetValueType(target_fn),
+                                     target_fn, &arg, 1, "");
+    LLVMSetInstructionCallConv(nc, LLVMGetFunctionCallConv(target_fn));
+  }
+  LLVMDisposeBuilder(b);
+  LLVMInstructionEraseFromParent(push_call);
+  return true;
+}
+
+static bool stk_eh_find_stack_hdr_site(LLVMModuleRef mod, LLVMTargetDataRef td,
+                                       LLVMValueRef val, LLVMValueRef raw_base,
+                                       uint64_t *out_site, bool *found,
+                                       int depth) {
+  if (!val || depth > 8)
+    return false;
+  for (LLVMUseRef u = LLVMGetFirstUse(val); u; u = LLVMGetNextUse(u)) {
+    LLVMValueRef user = LLVMGetUser(u);
+    if (!user || !LLVMIsAInstruction(user))
+      continue;
+    LLVMOpcode op = LLVMGetInstructionOpcode(user);
+    if (op == LLVMBitCast || op == LLVMAddrSpaceCast ||
+        op == LLVMGetElementPtr) {
+      if (!stk_eh_find_stack_hdr_site(mod, td, user, raw_base, out_site, found,
+                                      depth + 1))
+        return false;
+    } else if (op == LLVMStore &&
+               strip_pointer_casts(LLVMGetOperand(user, 0)) != val) {
+      uint64_t off = 0;
+      if (!stk_eh_ptr_offset(mod, LLVMGetOperand(user, 1), raw_base, &off))
+        continue;
+      uint64_t sz = LLVMABISizeOfType(td, LLVMTypeOf(LLVMGetOperand(user, 0)));
+      if (off == 8 && sz == 8) {
+        LLVMValueRef sv = LLVMGetOperand(user, 0);
+        if (!LLVMIsAConstantInt(sv))
+          return false;
+        uint64_t hv = LLVMConstIntGetZExtValue(sv);
+        if (!(hv & (uint64_t)ZAN_OBJ_STACK_FLAG) ||
+            !((hv >> 32) & (uint64_t)ZAN_OBJ_TW_MARK))
+          return false;
+        uint64_t site = (hv >> 32) & (uint64_t)ZAN_OBJ_TW_SITE_MASK;
+        if (*found && site != *out_site)
+          return false;
+        *out_site = site;
+        *found = true;
+      }
+    }
+  }
+  return true;
+}
+
+static int scalarize_all_stack_obj_eh_tmp_pushes(LLVMModuleRef mod) {
+  if (!mod)
+    return 0;
+  LLVMValueRef push_obj_fn = LLVMGetNamedFunction(mod, "__zan_eh_tmp_push_obj");
+  if (!push_obj_fn)
+    return 0;
+  LLVMTargetDataRef td = LLVMGetModuleDataLayout(mod);
+  if (!td)
+    return 0;
+  LLVMContextRef ctx = LLVMGetModuleContext(mod);
+  LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx);
+  int rewritten = 0;
+
+  for (LLVMValueRef fn = LLVMGetFirstFunction(mod); fn;
+       fn = LLVMGetNextFunction(fn)) {
+    if (LLVMIsDeclaration(fn))
+      continue;
+    LLVMValueRef cands[64];
+    int n_cands = 0;
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(fn); bb;
+         bb = LLVMGetNextBasicBlock(bb)) {
+      for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst;
+           inst = LLVMGetNextInstruction(inst)) {
+        if (LLVMGetInstructionOpcode(inst) == LLVMCall &&
+            LLVMGetCalledValue(inst) == push_obj_fn &&
+            LLVMGetNumArgOperands(inst) >= 1 && n_cands < 64) {
+          cands[n_cands++] = inst;
+        }
+      }
+    }
+    if (n_cands == 0)
+      continue;
+    LLVMBasicBlockRef entry_bb = LLVMGetEntryBasicBlock(fn);
+    for (int ci = 0; ci < n_cands; ci++) {
+      LLVMValueRef push_call = cands[ci];
+      LLVMValueRef arg0 = strip_pointer_casts(LLVMGetOperand(push_call, 0));
+      LLVMValueRef raw_base = NULL;
+      uint64_t off = 0;
+      if (!gep_const_byte_offset(mod, arg0, &raw_base, &off) || off != 16)
+        continue;
+      raw_base = strip_pointer_casts(raw_base);
+      if (!raw_base || !LLVMIsAAllocaInst(raw_base))
+        continue;
+      uint64_t site_u64 = 0;
+      bool found = false;
+      if (!stk_eh_find_stack_hdr_site(mod, td, raw_base, raw_base, &site_u64,
+                                      &found, 0) ||
+          !found || site_u64 == 0)
+        continue;
+      LLVMValueRef site_val = LLVMConstInt(i64, site_u64, 0);
+      LLVMValueRef rl_init = desc_layout_release_table(mod, site_val);
+      if (rl_init &&
+          scalarize_stack_obj_eh_tmp_push(mod, raw_base, 16, rl_init, entry_bb))
+        rewritten++;
+    }
+  }
+  return rewritten;
+}
+
 static zan_escape_stats_t zan_opt_escape_mod(LLVMModuleRef mod) {
   zan_escape_stats_t stats = {0, 0};
   if (!mod)
@@ -4121,10 +5137,34 @@ static zan_escape_stats_t zan_opt_escape_mod(LLVMModuleRef mod) {
                   LLVMDisposeBuilder(b_inst);
 
                   clear_escape_user_tail_calls(inst, 0);
-                  if (desc_dtor_is_self_only(mod, site_val))
+                  LLVMValueRef rl_init_eh = NULL;
+                  if (desc_dtor_is_self_only(mod, site_val)) {
                     erase_stack_obj_arc_calls(inst, false, 0);
+                  } else {
+                    LLVMValueRef rl_init =
+                        desc_layout_release_table(mod, site_val);
+                    int n_entries = 0;
+                    LLVMValueRef rel_calls[32];
+                    int n_rels = 0;
+                    if (rl_init &&
+                        rl_table_helpers_available(mod, rl_init, &n_entries) &&
+                        collect_stack_obj_releases(inst, rel_calls, &n_rels, 32,
+                                                   0) &&
+                        n_rels > 0) {
+                      for (int ri = 0; ri < n_rels; ri++) {
+                        unroll_one_stack_obj_release(mod, rel_calls[ri],
+                                                     stk_user_ptr, rl_init,
+                                                     n_entries);
+                      }
+                      rl_init_eh = rl_init;
+                    }
+                  }
                   LLVMReplaceAllUsesWith(inst, stk_user_ptr);
                   LLVMInstructionEraseFromParent(inst);
+                  if (rl_init_eh)
+                    scalarize_stack_obj_eh_tmp_push(mod, stk_user_ptr, 0,
+                                                    rl_init_eh, entry_bb);
+                  next = LLVMGetNextInstruction(stk_user_ptr);
 
                   stats.stack_promoted++;
                 }
@@ -4475,7 +5515,10 @@ static int late_drop_null_arc(LLVMValueRef fn) {
     LLVMValueRef inst = LLVMGetFirstInstruction(bb);
     while (inst) {
       LLVMValueRef next = LLVMGetNextInstruction(inst);
-      if (get_arc_call_kind(inst) != ARC_NONE) {
+      if (is_noop_closure_arc_call(inst)) {
+        LLVMInstructionEraseFromParent(inst);
+        dropped++;
+      } else if (get_arc_call_kind(inst) != ARC_NONE) {
         LLVMValueRef v = get_arc_operand(inst);
         if (v && LLVMIsAConstantPointerNull(v)) {
           LLVMInstructionEraseFromParent(inst);
@@ -4587,6 +5630,7 @@ static int late_drop_dead_tmp(LLVMValueRef fn) {
 static LLVMValueRef late_fresh_root(LLVMValueRef p, long long *off) {
   long long o = 0;
   for (int d = 0; d < 8 && p; d++) {
+    p = strip_pointer_casts(p);
     if (LLVMIsAGetElementPtrInst(p) && LLVMGetNumOperands(p) == 2 &&
         LLVMGetGEPSourceElementType(p) ==
             LLVMInt8TypeInContext(LLVMGetTypeContext(LLVMTypeOf(p)))) {
@@ -4596,6 +5640,10 @@ static LLVMValueRef late_fresh_root(LLVMValueRef p, long long *off) {
       o += LLVMConstIntGetSExtValue(idx);
       p = LLVMGetOperand(p, 0);
       continue;
+    }
+    if (LLVMIsAAllocaInst(p)) {
+      *off = o;
+      return p;
     }
     if (LLVMIsACallInst(p)) {
       const char *n = late_callee_name(p);
@@ -4683,7 +5731,8 @@ static int late_fold_fresh_loads(LLVMValueRef fn) {
           }
           zan_arc_call_kind_t k = get_arc_call_kind(c);
           if ((k == ARC_RETAIN_OBJ || k == ARC_RETAIN_STR) &&
-              late_value_predates(get_arc_operand(c), root))
+              ((LLVMIsAAllocaInst(root) && loff >= 16) ||
+               late_value_predates(get_arc_operand(c), root)))
             continue;
           if (n && strncmp(n, "llvm.lifetime.", 14) == 0)
             continue;
@@ -6140,10 +7189,15 @@ static bool zan_opt_shrink_nonnull_strlen(LLVMModuleRef mod,
 /* 外提后清掉死 repack 块、把循环里重读的 Count/数据指针提出去。 */
 /* loop-rotate: a foreach loop whose check was lifted from an unrotated
  * header-exits-first shape must be rotated before the second pipeline half,
- * or the vectorizer skips it (foreach over List<int> 0.17 s -> vectorised). */
+ * or the vectorizer skips it (foreach over List<int> 0.17 s -> vectorised).
+ * Running simplifycfg + instcombine + loop(indvars) + simplifycfg a second
+ * time after the first indvars ensures i32 loop counters (whose nsw/nuw flags
+ * are inferred by the first indvars + simplified CFG) get widened to i64 so
+ * in-loop bounds checks against List.Count are proved dead before vectorize. */
 #define LIST_HOIST_CLEANUP                                                     \
-  "function(simplifycfg,instcombine<no-verify-fixpoint>,loop(loop-rotate),"    \
-  "loop-mssa(licm),gvn,simplifycfg)"
+  "function(instcombine<no-verify-fixpoint>,loop(loop-rotate),"                \
+  "loop-mssa(licm),gvn,loop(indvars),simplifycfg,"                             \
+  "instcombine<no-verify-fixpoint>,loop(indvars),simplifycfg)"
 
 /* ZAN_NO_LIST_HOIST=1 关断 List 槽宽检查外提（红绿对照用）。 */
 static bool list_hoist_wanted(zan_opt_level_t level, bool custom_pipe) {
@@ -6319,6 +7373,145 @@ static bool zan_opt_run_post_inline_passes(LLVMModuleRef mod,
   return post_changed;
 }
 
+typedef struct {
+  LLVMTargetMachineRef tm;
+  zan_opt_level_t level;
+  const zan_opt_knobs_t *knobs;
+  zan_irgen_t *g_opt;
+  zan_opt_report_t *report_out;
+  bool shrink;
+  zan_status_t status;
+} zan_pre_gv_ctx_t;
+
+/* GuardVersionPass 之前先跑一次去虚化/unwind 收缩/eh_tmp 消除/逃逸栈提升，
+ * 并用受 defer 保护（运行库仍带 noinline）的 SROA+inline 把栈提升迭代器与
+ * 闭包内联展开、再清第二轮暴露的 eh_tmp，避免 .gv 循环克隆把分配和并成 PHI。 */
+static zan_status_t zan_opt_run_pre_gv_passes(
+    LLVMModuleRef mod, LLVMTargetMachineRef tm, zan_opt_level_t level,
+    const zan_opt_knobs_t *knobs, zan_irgen_t *g_opt,
+    zan_opt_report_t *report_out, bool shrink) {
+  if (level == ZAN_OPT_BASIC)
+    return ZAN_OK;
+  bool any = false;
+  if (!zan_opt_knob_off(knobs->no_devirt, "ZAN_NO_OPT_DEVIRT")) {
+    zan_devirt_stats_t ds = zan_opt_devirt_mod(mod, g_opt);
+    if (ds.calls_devirtualized > 0) {
+      any = true;
+      if (report_out)
+        report_out->devirt.calls_devirtualized += ds.calls_devirtualized;
+    }
+  }
+  if (shrink && !zan_opt_knob_off(knobs->no_shrink, "ZAN_NO_UNWIND_SHRINK")) {
+    if (zan_shrink_collapse_invokes_impl(mod, false) > 0)
+      any = true;
+  }
+  if (zan_opt_eh_tmp_mod(mod) > 0)
+    any = true;
+  if (!zan_opt_knob_off(knobs->no_escape, "ZAN_NO_OPT_ESCAPE")) {
+    zan_escape_stats_t es = zan_opt_escape_mod(mod);
+    if (es.stack_promoted > 0)
+      any = true;
+    if (report_out) {
+      report_out->escape.objects_analyzed += es.objects_analyzed;
+      report_out->escape.stack_promoted += es.stack_promoted;
+    }
+  }
+  if (!any)
+    return ZAN_OK;
+
+  bool full_inline =
+      (level == ZAN_OPT_FULL || level == ZAN_OPT_AGGRESSIVE);
+  const char *mid_pipe =
+      full_inline
+          ? "function(sroa,early-cse<memssa>,instcombine<no-verify-fixpoint>),"
+            "cgscc(inline),"
+            "function(sroa,early-cse<memssa>,instcombine<no-verify-fixpoint>,"
+            "simplifycfg,dse)"
+          : "function(sroa,early-cse<memssa>,instcombine<no-verify-fixpoint>,"
+            "simplifycfg,dse)";
+  if (tm && run_checked_passes(mod, tm, mid_pipe) != ZAN_OK)
+    return ZAN_ERROR;
+
+  bool any2 = false;
+  bool need_inline2 = false;
+  if (!zan_opt_knob_off(knobs->no_devirt, "ZAN_NO_OPT_DEVIRT")) {
+    zan_devirt_stats_t ds2 = zan_opt_devirt_mod(mod, g_opt);
+    if (ds2.calls_devirtualized > 0) {
+      any2 = true;
+      need_inline2 = true;
+      if (report_out)
+        report_out->devirt.calls_devirtualized += ds2.calls_devirtualized;
+    }
+  }
+  if (shrink && !zan_opt_knob_off(knobs->no_shrink, "ZAN_NO_UNWIND_SHRINK")) {
+    if (zan_shrink_collapse_invokes_impl(mod, false) > 0)
+      any2 = true;
+  }
+  if (zan_opt_eh_tmp_mod(mod) > 0)
+    any2 = true;
+  if (!zan_opt_knob_off(knobs->no_escape, "ZAN_NO_OPT_ESCAPE")) {
+    zan_escape_stats_t es2 = zan_opt_escape_mod(mod);
+    if (es2.stack_promoted > 0) {
+      any2 = true;
+      need_inline2 = true;
+    }
+    if (report_out) {
+      report_out->escape.objects_analyzed += es2.objects_analyzed;
+      report_out->escape.stack_promoted += es2.stack_promoted;
+    }
+  }
+  if (any2 && tm) {
+    const char *tail_pipe =
+        (need_inline2 && full_inline)
+            ? mid_pipe
+            : "function(sroa,early-cse<memssa>,instcombine<no-verify-fixpoint>,"
+              "simplifycfg,dse)";
+    if (run_checked_passes(mod, tm, tail_pipe) != ZAN_OK)
+      return ZAN_ERROR;
+    if (need_inline2 && full_inline) {
+      if (!zan_opt_knob_off(knobs->no_devirt, "ZAN_NO_OPT_DEVIRT")) {
+        zan_devirt_stats_t ds3 = zan_opt_devirt_mod(mod, g_opt);
+        if (ds3.calls_devirtualized > 0) {
+          if (report_out)
+            report_out->devirt.calls_devirtualized += ds3.calls_devirtualized;
+          if (run_checked_passes(mod, tm, mid_pipe) != ZAN_OK)
+            return ZAN_ERROR;
+        }
+      }
+    }
+  }
+  if (tm) {
+    bool post_eh = false;
+    if (!zan_opt_knob_off(knobs->no_arc, "ZAN_NO_OPT_ARC") &&
+        drop_noop_closure_arc_mod(mod) > 0)
+      post_eh = true;
+    if (scalarize_all_stack_obj_eh_tmp_pushes(mod) > 0)
+      post_eh = true;
+    if (shrink && !zan_opt_knob_off(knobs->no_shrink, "ZAN_NO_UNWIND_SHRINK")) {
+      if (zan_shrink_collapse_invokes_impl(mod, false) > 0)
+        post_eh = true;
+    }
+    if (zan_opt_eh_tmp_mod(mod) > 0)
+      post_eh = true;
+    if (post_eh) {
+      if (run_checked_passes(
+              mod, tm,
+              "function(sroa,early-cse<memssa>,instcombine<no-verify-fixpoint>,"
+              "simplifycfg,dse)") != ZAN_OK)
+        return ZAN_ERROR;
+    }
+  }
+  return ZAN_OK;
+}
+
+static void zan_pre_gv_trampoline(void *raw_ctx, LLVMModuleRef mod) {
+  zan_pre_gv_ctx_t *c = (zan_pre_gv_ctx_t *)raw_ctx;
+  if (!c || c->status != ZAN_OK)
+    return;
+  c->status = zan_opt_run_pre_gv_passes(mod, c->tm, c->level, c->knobs,
+                                        c->g_opt, c->report_out, c->shrink);
+}
+
 static const char *zan_opt_post_cleanup_pipeline(zan_opt_level_t level,
                                                  bool rt_unmarked,
                                                  bool post_changed) {
@@ -6405,14 +7598,19 @@ static zan_status_t zan_opt_run_passes_ex(LLVMModuleRef mod,
   /* -O2/-O3 add soft-guard region versioning (guard_version.cpp)
    * at the optimizer-early extension point; same pipeline otherwise. */
   LLVMErrorRef err;
+  zan_pre_gv_ctx_t pre_ctx = {tm, level, knobs, g_opt, report_out, shrink, ZAN_OK};
   if (guard_version_wanted(level, custom_pipe)) {
-    zan_pipeline_opts_t po = {vec, vec, vec, vec, vec, 1};
+    zan_pipeline_opts_t po = {vec, vec, vec, vec, vec, 1, zan_pre_gv_trampoline, &pre_ctx};
     err = zan_run_passes_guarded(mod, passes, tm, &po);
   } else {
     err = LLVMRunPasses(mod, passes, tm, opts);
   }
   LLVMDisposePassBuilderOptions(opts);
   rt_defer_restore_guard(mod, &defer);
+  if (!err && pre_ctx.status != ZAN_OK) {
+    rt_defer_restore_attrs(mod, &defer, false, ZAN_OPT_FULL);
+    return pre_ctx.status;
+  }
   if (err) {
     rt_defer_restore_attrs(mod, &defer, false, ZAN_OPT_FULL);
     char *msg = LLVMGetErrorMessage(err);
@@ -6526,9 +7724,13 @@ static zan_status_t zan_opt_configure_llvm_passes_ex(
     /* Soft-guard region versioning sits at default<ON>'s
      * optimizer-early point, i.e. between the halves (guard_version.cpp). */
     if (status == ZAN_OK && guard_version_wanted(level, false)) {
-      zan_guard_version_module(g->mod, tm);
-      if (zan_verify_ir_strict())
-        status = zan_opt_verify_module(g->mod, "after guard versioning");
+      status = zan_opt_run_pre_gv_passes(g->mod, tm, level, knobs, g,
+                                         report_out, true);
+      if (status == ZAN_OK) {
+        zan_guard_version_module(g->mod, tm);
+        if (zan_verify_ir_strict())
+          status = zan_opt_verify_module(g->mod, "after guard versioning");
+      }
     }
     if (status == ZAN_OK) {
       bool post_changed = zan_opt_run_post_inline_passes(

@@ -94,7 +94,8 @@ bool is_inert_runtime(llvm::StringRef n) {
     /* String helpers: strings have no finaliser, so even their release runs
      * no user code; prints and soft notes only write the runtime's buffers. */
     return n.starts_with("zan_rt_str_") || n.starts_with("zan_rt_print_") ||
-           n.starts_with("zan_rt_soft_note") || n.starts_with("zan_mem_");
+           n.starts_with("zan_rt_soft_note") || n.starts_with("zan_mem_") ||
+           n.starts_with("__zan_guard_stub");
 }
 
 struct Check {
@@ -188,6 +189,27 @@ bool invariant_operand(llvm::Loop *loop, llvm::Value *v) {
     return loop->makeLoopInvariant(v, changed);
 }
 
+/* Does `b` unconditionally load from `list` before its terminator? */
+bool block_reads_list(llvm::BasicBlock *b, const llvm::Value *list,
+                      const llvm::DataLayout &dl) {
+    for (llvm::Instruction &inst : *b) {
+        auto *ld = llvm::dyn_cast<llvm::LoadInst>(&inst);
+        if (!ld || ld->isVolatile()) continue;
+        int64_t o = 0;
+        if (strip(ld->getPointerOperand(), dl, o) == list) return true;
+    }
+    return false;
+}
+
+bool avail_before_term(llvm::Value *v, llvm::Instruction *term,
+                       const llvm::DominatorTree &dt) {
+    auto *inst = llvm::dyn_cast<llvm::Instruction>(v);
+    if (!inst) return true;
+    llvm::BasicBlock *bb = term->getParent();
+    if (inst->getParent() == bb) return inst->comesBefore(term);
+    return dt.dominates(inst->getParent(), bb);
+}
+
 /* Does `ph` (or a block on its single-predecessor chain) load from the
  * list that check `c` repacks? */
 bool list_read_before(llvm::BasicBlock *ph, const Check &c, const llvm::DataLayout &dl) {
@@ -195,11 +217,31 @@ bool list_read_before(llvm::BasicBlock *ph, const Check &c, const llvm::DataLayo
     const llvm::Value *list = strip(c.repack->getArgOperand(0), dl, off);
     llvm::BasicBlock *b = ph;
     for (int depth = 0; b && depth < 4; depth++, b = b->getSinglePredecessor()) {
-        for (llvm::Instruction &inst : *b) {
-            auto *ld = llvm::dyn_cast<llvm::LoadInst>(&inst);
-            if (!ld || ld->isVolatile()) continue;
-            int64_t o = 0;
-            if (strip(ld->getPointerOperand(), dl, o) == list) return true;
+        if (block_reads_list(b, list, dl)) return true;
+    }
+    return false;
+}
+
+/* If the loop header itself unconditionally loads from `list` before any
+ * side-effecting call or branch (e.g. unrotated `for.cond` loading `Count`),
+ * `list` is already guaranteed valid in the preheader even on a 0-trip entry. */
+bool list_read_in_header(llvm::Loop *loop, const Check &c, const llvm::DataLayout &dl) {
+    int64_t off = 0;
+    const llvm::Value *list = strip(c.repack->getArgOperand(0), dl, off);
+    llvm::BasicBlock *hdr = loop->getHeader();
+    if (!hdr) return false;
+    for (llvm::Instruction &inst : *hdr) {
+        if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+            if (!ld->isVolatile()) {
+                int64_t o = 0;
+                if (strip(ld->getPointerOperand(), dl, o) == list) return true;
+            }
+            continue;
+        }
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+            if (call->onlyReadsMemory() || llvm::isa<llvm::IntrinsicInst>(call))
+                continue;
+            return false;
         }
     }
     return false;
@@ -220,6 +262,7 @@ bool hoist_one(llvm::Function &fn, const llvm::DataLayout &dl) {
         llvm::Loop *loop = li.getLoopFor(c.x);
         if (!loop || li.getLoopFor(call->getParent()) != loop) continue;
         llvm::BasicBlock *ph = loop->getLoopPreheader();
+        llvm::BasicBlock *pred = ph ? ph : loop->getLoopPredecessor();
         /* The first iteration must run the check: then lp is valid in the
          * preheader exactly as it is at the check. */
         llvm::SmallVector<llvm::BasicBlock *, 4> exits, latches;
@@ -241,7 +284,10 @@ bool hoist_one(llvm::Function &fn, const llvm::DataLayout &dl) {
          * sound when the list is already dereferenced on the way into the
          * loop (foreach loads Count from it in the preheader): lp is valid
          * there, and repacking early only changes the slot width. */
-        if (!dominated && !(ph && list_read_before(ph, c, dl))) continue;
+        if (!dominated && !(pred && list_read_before(pred, c, dl)) &&
+            !list_read_in_header(loop, c, dl)) {
+            continue;
+        }
         if (!loop_keeps_width(loop, c.want, dl)) continue;
         if (!ph) ph = llvm::InsertPreheaderForLoop(loop, &dt, &li, nullptr, false);
         if (!ph) continue;
@@ -250,8 +296,24 @@ bool hoist_one(llvm::Function &fn, const llvm::DataLayout &dl) {
         for (llvm::Value *arg : call->args()) args_ok &= invariant_operand(loop, arg);
         if (!args_ok) continue;
 
-        /* preheader: if (esz != want) repack(lp, want) */
+        /* preheader: if (esz != want) repack(lp, want)
+         * If ph's single predecessor p ends in the loop's zero-trip guard
+         * (e.g. cnt == 0) and already dereferences `list`, place the check
+         * before p's branch so ph keeps its single-predecessor edge for SCEV. */
         llvm::Instruction *term = ph->getTerminator();
+        if (llvm::BasicBlock *p = ph->getSinglePredecessor()) {
+            llvm::Instruction *pterm = p->getTerminator();
+            int64_t off_l = 0;
+            const llvm::Value *list = strip(call->getArgOperand(0), dl, off_l);
+            if (pterm && is_br(pterm, 2) &&
+                li.getLoopFor(p) == loop->getParentLoop() &&
+                block_reads_list(p, list, dl)) {
+                bool ok_p = avail_before_term(c.load->getPointerOperand(), pterm, dt);
+                for (llvm::Value *arg : call->args())
+                    ok_p &= avail_before_term(arg, pterm, dt);
+                if (ok_p) term = pterm;
+            }
+        }
         llvm::IRBuilder<> b(term);
         llvm::LoadInst *esz =
             b.CreateLoad(c.load->getType(), c.load->getPointerOperand(), "lw.esz.hoist");
@@ -266,6 +328,7 @@ bool hoist_one(llvm::Function &fn, const llvm::DataLayout &dl) {
         llvm::IRBuilder<>(c.br).CreateBr(c.ok);
         fix_bb->removePredecessor(c.x);
         c.br->eraseFromParent();
+        llvm::EliminateUnreachableBlocks(fn);
         return true;
     }
     return false;
