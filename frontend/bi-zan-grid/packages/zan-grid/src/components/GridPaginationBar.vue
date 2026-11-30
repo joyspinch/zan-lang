@@ -69,25 +69,93 @@ defineEmits<{
 .zan-grid-pagination {
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 10px;
-  padding: 8px;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 6px 10px;
   border-top: 1px solid var(--zan-grid-header-divider, #e5e7eb);
   background: var(--zan-grid-toolbar-bg);
+  font-size: 12px;
+  color: var(--zan-grid-secondary-text-color, #475569);
+}
+
+.zan-grid-page-total {
+  white-space: nowrap;
+}
+
+.zan-grid-page-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.zan-grid-page-list {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.zan-grid-page-ellipsis {
+  padding: 0 4px;
+  color: var(--zan-grid-secondary-text-color, #64748b);
+}
+
+.zan-grid-page-current,
+.zan-grid-page-size {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.zan-grid-page-input,
+.zan-grid-page-size select {
+  height: 24px;
+  border: 1px solid var(--zan-grid-control-border, #d1d5db);
+  background: var(--zan-grid-control-bg, #ffffff);
+  color: var(--zan-grid-control-text, #111827);
+  border-radius: 4px;
+  padding: 0 6px;
+  font-size: 12px;
+  line-height: 22px;
+  box-sizing: border-box;
+}
+
+.zan-grid-page-input {
+  width: 48px;
+  text-align: center;
 }
 
 .zan-grid-pagination button {
-  border: 1px solid var(--zan-grid-control-border);
-  background: var(--zan-grid-control-bg);
+  height: 24px;
+  min-width: 26px;
+  border: 1px solid var(--zan-grid-control-border, #d1d5db);
+  background: var(--zan-grid-control-bg, #ffffff);
   border-radius: 4px;
-  padding: 4px 8px;
+  padding: 0 8px;
   font-size: 12px;
+  line-height: 22px;
   cursor: pointer;
-  color: var(--zan-grid-control-text);
+  color: var(--zan-grid-control-text, #111827);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.zan-grid-pagination button.zan-grid-page-number {
+  padding: 0 6px;
+}
+
+.zan-grid-pagination button.zan-grid-page-number.is-active {
+  border-color: var(--zan-grid-accent-color, #2563eb);
+  background: var(--zan-grid-accent-color, #2563eb);
+  color: #ffffff;
+  font-weight: 600;
 }
 
 .zan-grid-pagination button:disabled {
-  opacity: 0.5;
+  opacity: 0.45;
   cursor: not-allowed;
 }
 </style>

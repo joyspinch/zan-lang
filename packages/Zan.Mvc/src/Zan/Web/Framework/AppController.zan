@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Data;
 using System.Data.Orm;
+using System.Text;
 using System.Web;
 using System.Json;
 using Zan.Web.Core;
@@ -32,8 +33,10 @@ public abstract class AppController : Controller {
     bool inTx;
     bool commitFailed;
     bool readOnlyIntent;
+    bool doneDispatched;
     Dictionary<string, string> tokenClaims;
     bool tokenClaimsLoaded;
+    TenantScope tenantScope;
 
     override public void UseReadOnly() { this.readOnlyIntent = true; }
 
@@ -137,14 +140,60 @@ public abstract class AppController : Controller {
     }
 
     /* 动作运行前不再预借连接：不碰库的动作（缓存命中、纯模板页、健康
-       探针）不占池位，碰库的动作在首条语句借出、动作返回归还。 */
+       探针）不占池位，碰库的动作在首条语句借出、动作返回归还；安装
+       租户钩子时走 OnBeforeAsync 解析租户并执行门卫。 */
     override public bool TryBeforeSync(out bool proceed) {
+        if (MvcHooks.HasTenantResolvers() || MvcHooks.HasTenantGuards()) {
+            proceed = false;
+            return false;
+        }
         proceed = this.OnBefore();
         return true;
     }
 
     override public async bool OnBeforeAsync() {
-        return this.OnBefore();
+        IDbConnection db = this.Lease();
+        if (MvcHooks.HasTenantResolvers()) {
+            this.tenantScope = await MvcHooks.RunTenantResolvers(
+                db, this.Ctx(), this.uid, this.Claims());
+            if (this.tenantScope != null && !this.tenantScope.ok) {
+                HttpContext c = this.Ctx();
+                if (c != null && !c.Ended()) {
+                    int st = this.tenantScope.status >= 400 ? this.tenantScope.status : 403;
+                    string msg = this.tenantScope.error != null && this.tenantScope.error.Length > 0
+                        ? this.tenantScope.error : "tenant unavailable";
+                    c.Status(st, st == 404 ? "Not Found" : "Forbidden");
+                    c.Text(msg);
+                }
+                this.CleanupLeases(null);
+                return false;
+            }
+        }
+        if (MvcHooks.HasTenantGuards()) {
+            bool allowed = await MvcHooks.RunTenantGuards(
+                db, this.Ctx(), this.uid, this.Tenant());
+            if (!allowed) {
+                this.CleanupLeases(null);
+                return false;
+            }
+        }
+        if (!this.OnBefore()) {
+            this.CleanupLeases(null);
+            return false;
+        }
+        return true;
+    }
+
+    /* 当前请求作用域的 SaaS 租户上下文。未安装租户解析钩子时默认单租户 0。 */
+    public TenantScope Tenant() {
+        if (this.tenantScope != null) { return this.tenantScope; }
+        return TenantScope.DefaultSingle();
+    }
+
+    /* 当前请求生效的业务租户 ID（即 activeTenantId；单租户默认与平台全域态均为 0）。 */
+    public int TenantId() {
+        if (this.tenantScope != null) { return this.tenantScope.activeTenantId; }
+        return 0;
     }
 
     /* 本次请求是否有可用数据库。已借出 → true；借用失败过 → false；
@@ -278,6 +327,11 @@ public abstract class AppController : Controller {
     /* 任何失败路径回滚；可重复调用、可在提交后调用。 */
     override public async void TxRollback() { await this.Rollback(); }
 
+    /* 长连接/SSE/WS 进入挂起循环前主动归还数据库连接池租约，避免长连接耗尽连接池。 */
+    protected void ReleaseDbBeforeStream() {
+        this.CleanupLeases(null);
+    }
+
     private void CleanupLeases(Exception initialFailure) {
         Exception failure = initialFailure;
         try {
@@ -299,9 +353,12 @@ public abstract class AppController : Controller {
         } finally {
             this.readLease = null;
         }
-        try { this.OnDone(); }
-        catch (Exception doneError) {
-            if (failure == null) { failure = doneError; }
+        if (!this.doneDispatched) {
+            this.doneDispatched = true;
+            try { this.OnDone(); }
+            catch (Exception doneError) {
+                if (failure == null) { failure = doneError; }
+            }
         }
         if (failure != null) {
             if (!this.commitFailed) { throw failure; }

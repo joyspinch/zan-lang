@@ -3,7 +3,6 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
   NAlert,
   NButton,
-  NCard,
   NEmpty,
   NInput,
   NModal,
@@ -72,6 +71,7 @@ const submitting = ref(false);
 const activeTab = ref('');
 const formValues = ref<Record<string, any>>({});
 const formRefMap = reactive<Record<string, any>>({});
+const lastResult = ref<{ type: 'success' | 'error'; title: string; detail?: string } | null>(null);
 
 const promptState = reactive<{
   visible: boolean;
@@ -230,9 +230,10 @@ async function submitTab(tab: FormTabSpec) {
   }
 
   submitting.value = true;
+  lastResult.value = null;
   try {
     const url = resolveCrudActionUrl(props.apiObj, tab.submitUrl || defaultSubmitUrl.value);
-    const { error, response } = await request({
+    const { data, error, response } = await request({
       url,
       method: 'POST',
       data: payload
@@ -240,6 +241,11 @@ async function submitTab(tab: FormTabSpec) {
     if (!error) {
       const msg = (response?.data as any)?.msg || '已保存';
       message.success(msg);
+      let detail = '';
+      if (data && typeof data === 'object' && Object.keys(data as Record<string, any>).length > 0) {
+        detail = JSON.stringify(data, null, 2);
+      }
+      lastResult.value = { type: 'success', title: msg, detail };
       if (tab.resetAfterSubmit) {
         for (const k of fields) {
           formValues.value[k] = '';
@@ -247,6 +253,9 @@ async function submitTab(tab: FormTabSpec) {
       } else {
         await fetchLiveData();
       }
+    } else {
+      const errMsg = (error as any)?.response?.data?.msg || (error as any)?.message || '执行失败';
+      lastResult.value = { type: 'error', title: errMsg };
     }
   } finally {
     submitting.value = false;
@@ -323,9 +332,9 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="rootRef" class="dynamic-form-page h-full overflow-auto p-4">
+  <div ref="rootRef" class="dynamic-form-page h-full w-full overflow-auto">
     <NSpin :show="loading">
-      <div class="mx-auto max-w-5xl flex flex-col gap-4">
+      <div class="w-full flex flex-col gap-16px">
         <div class="form-page-hero flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 class="text-lg font-semibold">{{ title }}</h2>
@@ -345,9 +354,9 @@ onBeforeUnmount(() => {
           </NSpace>
         </div>
 
-        <NCard size="small" :bordered="true" class="rounded-10px">
+        <div class="form-page-body">
           <NEmpty v-if="!tabs.length" description="暂无配置项" />
-          <NTabs v-else v-model:value="activeTab" type="line" animated>
+          <NTabs v-else v-model:value="activeTab" type="line" animated @update:value="lastResult = null">
             <NTabPane v-for="tab in tabs" :key="tab.key" :name="tab.key" :tab="tab.label">
               <div class="flex flex-col gap-4 pt-2">
                 <NAlert v-if="tab.description" type="info" :show-icon="false">
@@ -376,6 +385,16 @@ onBeforeUnmount(() => {
                   :show-actions="false"
                 />
 
+                <NAlert
+                  v-if="lastResult"
+                  :type="lastResult.type"
+                  :title="lastResult.title"
+                  closable
+                  @close="lastResult = null"
+                >
+                  <pre v-if="lastResult.detail" class="mt-1 whitespace-pre-wrap text-xs opacity-85">{{ lastResult.detail }}</pre>
+                </NAlert>
+
                 <div class="flex flex-wrap items-center justify-between gap-2 border-t border-black/8 pt-3 dark:border-white/10">
                   <NSpace>
                     <NButton
@@ -399,7 +418,7 @@ onBeforeUnmount(() => {
               </div>
             </NTabPane>
           </NTabs>
-        </NCard>
+        </div>
       </div>
     </NSpin>
 
@@ -430,5 +449,9 @@ onBeforeUnmount(() => {
   border-radius: 10px;
   border: 1px solid rgba(15, 23, 42, 0.08);
   background: linear-gradient(135deg, rgba(99, 102, 241, 0.06) 0%, rgba(14, 165, 233, 0.03) 100%);
+}
+.form-page-body {
+  width: 100%;
+  padding: 4px 2px 0;
 }
 </style>

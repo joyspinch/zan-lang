@@ -289,4 +289,24 @@ describe('renderChartSvg', () => {
     expect(Number(brushSel?.[2])).toBeLessThanOrEqual(model.plotWidth)
     expect(Number(brushSel?.[1]) + Number(brushSel?.[2])).toBeLessThanOrEqual(model.margins.left + model.plotWidth + 0.01)
   })
+
+  it('thins dense vertical X-axis category labels to avoid overlap', () => {
+    const denseData = Array.from({ length: 60 }, (_, idx) => ({
+      x: `11-${String((idx % 30) + 1).padStart(2, '0')}`,
+      v: idx + 1
+    }))
+    const model = buildChartModel({
+      type: 'bar',
+      width: 520,
+      height: 260,
+      categoryField: 'x',
+      series: [{ field: 'v', label: 'V' }],
+      data: denseData
+    })
+
+    const svg = renderChartSvg(model)
+    const xAxisLabels = svg.match(/<text x="[^"]+" y="[^"]+" text-anchor="middle" fill="[^"]+" font-size="11">/g) || []
+    expect(xAxisLabels.length).toBeGreaterThanOrEqual(2)
+    expect(xAxisLabels.length).toBeLessThan(denseData.length)
+  })
 })

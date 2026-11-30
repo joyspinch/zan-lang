@@ -1,0 +1,69 @@
+using System;
+using System.Data;
+using System.Data.Orm;
+using Zan.Web.Model;
+
+namespace Zan.Web.Dao;
+
+/* SysAiDailyUsage 数据访问网关：纯 ORM 跨库条件原子扣减日配额（SQLite/MySQL/PG/SQL Server 全兼容）。 */
+public class SysAiDailyUsageDao : BaseRepository<SysAiDailyUsage> {
+    public SysAiDailyUsageDao() : base() {}
+    public SysAiDailyUsageDao(IZanSql fsql) : base(fsql) {}
+    public SysAiDailyUsageDao(IDbConnection db) : base(ZanSql.FromConnection(db)) {}
+
+    public InsertQuery<SysAiDailyUsage> Insert(SysAiDailyUsage entity) {
+        return this.GetExecutor().Insert<SysAiDailyUsage>(entity);
+    }
+
+    /* 原子占领 1 次日调用配额：先条件 UPDATE，0 行时查表或跨库 IfExistsDoNothing 建行，并发冲突回退条件原子递增。 */
+    public async bool TryAcquireDaily(IDbConnection db, int tenantId, long dayKey, int limit, long now) {
+        if (db == null || limit <= 0) { return true; }
+        int aff = await db.Update<SysAiDailyUsage>()
+            .SetIncr("usedCount", 1)
+            .Set("updatedAt", now)
+            .WhereEq("tenantId", tenantId)
+            .WhereEq("dayKey", dayKey)
+            .WhereLt("usedCount", limit)
+            .ExecuteAffrowsAsync();
+        if (aff > 0) { return true; }
+
+        SysAiDailyUsage existing = await db.Select<SysAiDailyUsage>()
+            .WhereEq("tenantId", tenantId)
+            .WhereEq("dayKey", dayKey)
+            .FirstAsync();
+        if (existing != null) {
+            if (existing.usedCount >= limit) {
+                return false;
+            }
+        } else {
+            SysAiDailyUsage row = new SysAiDailyUsage();
+            row.tenantId = tenantId;
+            row.dayKey = dayKey;
+            row.usedCount = 1;
+            row.updatedAt = now;
+            try {
+                int inserted = await db.Insert<SysAiDailyUsage>(row)
+                    .OnConflict("tenantId")
+                    .OnConflict("dayKey")
+                    .IfExistsDoNothing()
+                    .ExecuteAffrowsAsync();
+                if (inserted > 0) { return true; }
+            } catch (Exception _e) {
+                /* 并发首建行撞唯一索引时回退条件原子递增。 */
+            }
+        }
+        int retryAff = await db.Update<SysAiDailyUsage>()
+            .SetIncr("usedCount", 1)
+            .Set("updatedAt", now)
+            .WhereEq("tenantId", tenantId)
+            .WhereEq("dayKey", dayKey)
+            .WhereLt("usedCount", limit)
+            .ExecuteAffrowsAsync();
+        return retryAff > 0;
+    }
+
+    public async int GetUsedToday(int tenantId, long dayKey) {
+        SysAiDailyUsage row = await this.Select().WhereEq("tenantId", tenantId).WhereEq("dayKey", dayKey).FirstAsync();
+        return row != null ? row.usedCount : 0;
+    }
+}

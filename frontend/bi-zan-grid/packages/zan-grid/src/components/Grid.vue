@@ -184,7 +184,7 @@
                   :class="{
                     'is-spacer-column': !item.column,
                     'is-condition-filter': !!item.column && isConditionFilterColumn(item.column),
-                    'is-compact-condition-filter': !!item.column && isConditionFilterColumn(item.column) && item.width < 96,
+                    'is-compact-condition-filter': !!item.column && isConditionFilterColumn(item.column) && item.width < 68,
                     'zan-grid-header-filter-cell': true
                   }"
                 >

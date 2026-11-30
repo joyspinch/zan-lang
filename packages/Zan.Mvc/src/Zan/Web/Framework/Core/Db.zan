@@ -2,49 +2,58 @@ using System;
 using System.IO;
 using System.Data;
 using System.Data.MySql;
+using System.Data.Odbc;
 using System.Data.Postgres;
 using System.Data.Redis;
 using System.Data.Sqlite;
+using System.Data.SqlServer;
 using Zan.Web.Services;
 
 namespace Zan.Web.Core;
 
-/* 数据库/Redis 启动引导，由 config/app.json 的 [database] 和 [cache] 段驱动。主进程调用 OpenPool/OpenRedis，注入 DbContext/CacheContext。消费者不自行打开连接。均为连接池而非单连接：worker 为独立进程，请求为协程，共享连接会串行化。数据库/Redis 不可达时仍启动，handler 返回友好错误。*/
+/* 数据库/Redis 启动引导，由 config/app.json 的 [database] 和 [cache] 段驱动。主进程调用 OpenPool/OpenRedis，注入 DbContext/CacheContext。支持 sqlite / mysql / mariadb / postgres / postgresql / kingbase / opengauss / sqlserver / mssql / odbc / oracle / dm 全系 ORM 驱动无缝互换。*/
 public class Db {
+    private static DbPool BuildPool(string driver, string sqlitePath, string host, int port,
+            string name, string user, string password, string dsn, bool tls, int size) {
+        if (size < 1) { size = 1; }
+        string drv = driver != null ? driver.ToLower() : "sqlite";
+        if (drv == "mysql" || drv == "mariadb") {
+            /* 协程驱动：等待空闲连接和等待服务端均挂起协程，单 worker 可同时有 poolSize 个查询在途。*/
+            return MySqlAsyncConnector.Pool(host, port > 0 ? port : 3306, name, user, password, size);
+        }
+        if (drv == "postgres" || drv == "postgresql" || drv == "kingbase" || drv == "opengauss") {
+            return PgConnector.Pool(host, port > 0 ? port : 5432, name, user, password, size);
+        }
+        if (drv == "sqlserver" || drv == "mssql") {
+            int msPort = port > 0 ? port : 1433;
+            if (tls) {
+                return SqlServerConnector.SecurePool(host, msPort, name, user, password, size);
+            }
+            return SqlServerConnector.Pool(host, msPort, name, user, password, size);
+        }
+        if (drv == "odbc" || drv == "oracle" || drv == "dm") {
+            int prov = DbProvider.ODBC;
+            if (drv == "oracle") { prov = DbProvider.Oracle; }
+            else if (drv == "dm") { prov = DbProvider.DM; }
+            return OdbcConnector.Pool(dsn != null ? dsn : "", prov, size);
+        }
+        EnsureFileDir(sqlitePath);
+        return SqliteConnector.Pool(sqlitePath, size);
+    }
+
     /* 按 [database].poolSize 创建的连接池，首次 acquire 时才真正建连。*/
     public static DbPool OpenPool() {
-        string driver = Cfg.Db.driver;
-        int size = Cfg.Db.poolSize;
-        if (size < 1) { size = 1; }
-        if (driver == "mysql" || driver == "mariadb") {
-            /* 协程驱动：等待空闲连接和等待服务端均挂起协程，单 worker 可同时有 poolSize 个查询在途。阻塞驱动每 worker 最多并发 1 个查询。*/
-            return MySqlAsyncConnector.Pool(Cfg.Db.host, Cfg.Db.port,
-                Cfg.Db.name, Cfg.Db.user, Cfg.Db.password, size);
-        }
-        if (driver == "postgres" || driver == "postgresql") {
-            return PgConnector.Pool(Cfg.Db.host, Cfg.Db.port, Cfg.Db.name,
-                Cfg.Db.user, Cfg.Db.password, size);
-        }
-        EnsureFileDir(Cfg.Db.sqlitePath);
-        return SqliteConnector.Pool(Cfg.Db.sqlitePath, size);
+        return BuildPool(Cfg.Db.driver, Cfg.Db.sqlitePath, Cfg.Db.host, Cfg.Db.port,
+            Cfg.Db.name, Cfg.Db.user, Cfg.Db.password, Cfg.Db.dsn, Cfg.Db.tls, Cfg.Db.poolSize);
     }
 
     /* 若配置并启用了 [database.readOnly]，创建只读从库连接池；否则返回 null（上层自动回退复用主库池）。*/
     public static DbPool OpenReadOnlyPool() {
         if (!Cfg.Db.readOnly.enabled) { return null; }
-        string driver = Cfg.Db.readOnly.driver;
-        int size = Cfg.Db.readOnly.poolSize;
-        if (size < 1) { size = 1; }
-        if (driver == "mysql" || driver == "mariadb") {
-            return MySqlAsyncConnector.Pool(Cfg.Db.readOnly.host, Cfg.Db.readOnly.port,
-                Cfg.Db.readOnly.name, Cfg.Db.readOnly.user, Cfg.Db.readOnly.password, size);
-        }
-        if (driver == "postgres" || driver == "postgresql") {
-            return PgConnector.Pool(Cfg.Db.readOnly.host, Cfg.Db.readOnly.port,
-                Cfg.Db.readOnly.name, Cfg.Db.readOnly.user, Cfg.Db.readOnly.password, size);
-        }
-        EnsureFileDir(Cfg.Db.readOnly.sqlitePath);
-        return SqliteConnector.Pool(Cfg.Db.readOnly.sqlitePath, size);
+        return BuildPool(Cfg.Db.readOnly.driver, Cfg.Db.readOnly.sqlitePath,
+            Cfg.Db.readOnly.host, Cfg.Db.readOnly.port, Cfg.Db.readOnly.name,
+            Cfg.Db.readOnly.user, Cfg.Db.readOnly.password, Cfg.Db.readOnly.dsn,
+            Cfg.Db.readOnly.tls, Cfg.Db.readOnly.poolSize);
     }
 
     /* SQLite 文件所在目录不存在则创建（sqlite3_open 不创建目录）。*/

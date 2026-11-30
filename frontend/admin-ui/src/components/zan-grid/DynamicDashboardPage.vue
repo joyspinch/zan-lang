@@ -1377,7 +1377,14 @@ onBeforeUnmount(() => {
   border-radius: 10px;
   border: 1px solid var(--n-border-color, #e5e7eb);
   border-left: 3px solid #6366f1;
-  background: var(--n-color, #fff);
+  background: var(--n-card-color, #ffffff);
+  color: #1f2937;
+}
+
+:global(.dark) .metric-soft-card {
+  background: rgba(24, 24, 28, 0.9);
+  border-color: rgba(255, 255, 255, 0.12);
+  color: #e5e7eb;
 }
 
 .metric-soft-label {
@@ -1424,10 +1431,16 @@ onBeforeUnmount(() => {
   padding: 9px 10px;
   border-radius: 10px;
   border: 1px solid var(--n-border-color, rgba(148, 163, 184, 0.24));
-  background: var(--n-color, #fff);
+  background: var(--n-card-color, #ffffff);
+  color: var(--n-text-color, inherit);
   text-align: left;
   cursor: pointer;
   transition: border-color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+:global(.dark) .quick-item {
+  background: rgba(24, 24, 28, 0.9);
+  border-color: rgba(255, 255, 255, 0.12);
 }
 
 .quick-item:hover {

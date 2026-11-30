@@ -20,10 +20,37 @@ public async delegate bool SeedFn(IZanSql fsql);
    false 或异常终止本轮初始化；异步委托使用具名 async bool 方法组。 */
 public async delegate bool SchemaHookFn(IDbConnection db);
 
+[Table(Name = "sys_lock")]
+public class SysLock {
+    [Column(IsPrimary = true, StringLength = 64)]
+    public string name;
+    [Column(StringLength = 64)]
+    public string holder;
+    public int expires;
+}
+
 public class Schema {
     static SchemaHookFn beforeSchema;
     static SchemaHookFn afterSchema;
     static List<Meta[]> extraModelGroups;
+    static List<string> syncedTables = new List<string>();
+
+    public static List<string> SyncedTables() {
+        List<string> copy = new List<string>();
+        for (int i = 0; i < syncedTables.Count; i = i + 1) {
+            copy.Add(syncedTables[i]);
+        }
+        return copy;
+    }
+
+    private static void TrackModels(Meta[] models) {
+        if (models == null) { return; }
+        for (int i = 0; i < models.Length; i = i + 1) {
+            if (models[i] == null || models[i].Table == null || models[i].Table.Length == 0) { continue; }
+            string t = models[i].Table;
+            if (!syncedTables.Contains(t)) { syncedTables.Add(t); }
+        }
+    }
 
     public static void OnBeforeSchema(SchemaHookFn fn) {
         beforeSchema = fn;
@@ -86,12 +113,16 @@ public class Schema {
     public static async bool Apply(IDbConnection db, Meta[] appModels = null) {
         /* SQLite 启用 WAL（其他引擎无操作）：多 worker 共享文件时避免写者阻塞读者。*/
         await DbSchema.UseWriteAheadLogAsync(db);
-        if (!await db.SyncStructureAllAsync(FrameworkModels())) { return false; }
+        Meta[] fw = FrameworkModels();
+        TrackModels(fw);
+        if (!await db.SyncStructureAllAsync(fw)) { return false; }
         if (extraModelGroups != null) {
             for (int i = 0; i < extraModelGroups.Count; i = i + 1) {
+                TrackModels(extraModelGroups[i]);
                 if (!await db.SyncStructureAllAsync(extraModelGroups[i])) { return false; }
             }
         }
+        TrackModels(appModels);
         if (!await db.SyncStructureAllAsync(appModels)) { return false; }
 
         IZanSql fsql = ZanSql.FromConnection(db);
@@ -102,11 +133,13 @@ public class Schema {
         if (!await SeedSettings(fsql)) { return false; }
         if (!await SeedJobs(fsql)) { return false; }
         if (!await RunSeed(fsql)) { return false; }
+        if (!await SchemaMigrationRunner.RunAllAsync(db)) { return false; }
         return true;
     }
 
     private static Meta[] FrameworkModels() {
         return new Meta[] {
+            Meta.For<SysAiDailyUsage>(),
             Meta.For<SysDepartment>(),
             Meta.For<SysDepartmentRole>(),
             Meta.For<SysDictItem>(),
@@ -119,12 +152,15 @@ public class Schema {
             Meta.For<SysMediaFile>(),
             Meta.For<SysMenu>(),
             Meta.For<SysOperationLog>(),
+            Meta.For<SysRateBucket>(),
             Meta.For<SysRole>(),
             Meta.For<SysRoleGrant>(),
+            Meta.For<SysSchemaMigration>(),
             Meta.For<SysSiteSetting>(),
             Meta.For<SysUser>(),
             Meta.For<SysUserRole>(),
             Meta.For<SysUserScope>(),
+            Meta.For<SysVerifyCode>(),
             Meta.For<SysWikiDoc>(),
             Meta.For<SysWikiRevision>(),
             Meta.For<SysWikiSpace>(),
@@ -137,9 +173,8 @@ public class Schema {
 
     /* ---- 迁移互斥租约：每个 worker 进程启动都会跑一遍 Ensure，
        并发 CodeFirst DDL 与「先查数再插入」的种子没有互斥时会交错
-       （重复 admin、半截表）。sys_lock 用普通 CREATE/INSERT/UPDATE/
-       DELETE 表达租约，不依赖任何引擎专有特性；行带过期时间，竞争
-       者最多等 WaitMs，等到即幂等重跑，等不到如实放弃。 ---- */
+       （重复 admin、半截表）。sys_lock 通过 ORM CodeFirst + Upsert
+       表达租约；行带过期时间，竞争者最多等 WaitMs。 ---- */
 
     /* 持约者标识：进程内一次性 nonce + pid + 端口，保证跨机器跨重启
        都不会撞成同一串（撞了会让释放语句误删别人的租约）。 */
@@ -155,10 +190,8 @@ public class Schema {
     }
 
     private static async void CreateLockTable(IDbConnection db) {
-        /* 三家方言通用的最小 DDL；值全部由框架自产，无用户输入。 */
-        await db.ExecuteAsync("CREATE TABLE IF NOT EXISTS sys_lock ("
-            + "name varchar(64) NOT NULL, holder varchar(64) NOT NULL, "
-            + "expires int NOT NULL, PRIMARY KEY(name))");
+        /* 通过 ORM CodeFirst Sync 建表，自动兼容 SQLite/MySQL/MariaDB/PG/SQL Server/Oracle/Kingbase/OpenGauss/DM。 */
+        await Sync.SyncAsync(db, Meta.For<SysLock>());
     }
 
     private static async bool AcquireLease(IDbConnection db) {
@@ -167,27 +200,27 @@ public class Schema {
         int waited = 0;
         while (true) {
             int now = WebApp.NowSeconds();
-            /* 过期租约先扫掉，再公平竞争（参数化预编译模式）。 */
-            DbParams pDel = new DbParams();
-            pDel.AddInt(now);
-            int _s = await db.ExecuteAsync(
-                "DELETE FROM sys_lock WHERE expires < ?", pDel);
+            /* 过期租约先扫掉，再通过跨库 Upsert(IfExistsDoNothing) 公平竞争，避免 PG 冲突抛异常污染事务。 */
+            int _s = await db.Delete<SysLock>().WhereLt("expires", now).ExecuteAffrowsAsync();
+            SysLock lk = new SysLock();
+            lk.name = "schema";
+            lk.holder = holder;
+            lk.expires = now + LeaseSec;
             try {
-                DbParams pIns = new DbParams();
-                pIns.Add(holder);
-                pIns.AddInt(now + LeaseSec);
-                int _i = await db.ExecuteAsync("INSERT INTO sys_lock"
-                    + "(name, holder, expires) VALUES('schema', ?, ?)", pIns);
-                return true;
+                int inserted = await db.Insert<SysLock>(lk)
+                    .OnConflict("name")
+                    .IfExistsDoNothing()
+                    .ExecuteAffrowsAsync();
+                if (inserted > 0) { return true; }
             } catch (Exception _ex) {
-                /* 主键冲突 = 已有持约者（并发启动或租约未过期）。 */
+                /* 并发抢锁冲突兜底，交由下方条件 UPDATE 接管已过期租约。 */
             }
-            DbParams pUpd = new DbParams();
-            pUpd.Add(holder);
-            pUpd.AddInt(now + LeaseSec);
-            pUpd.AddInt(now);
-            int claimed = await db.ExecuteAsync("UPDATE sys_lock SET holder = ?, "
-                + "expires = ? WHERE name = 'schema' AND expires < ?", pUpd);
+            int claimed = await db.Update<SysLock>()
+                .Set("holder", holder)
+                .Set("expires", now + LeaseSec)
+                .WhereEq("name", "schema")
+                .WhereLt("expires", now)
+                .ExecuteAffrowsAsync();
             if (claimed > 0) { return true; }
             if (waited >= WaitMs) {
                 Log.Error("[db] schema lock busy after "
@@ -202,18 +235,18 @@ public class Schema {
     }
 
     private static async void ReleaseLease(IDbConnection db) {
-        DbParams ps = new DbParams();
-        ps.Add(Holder());
-        int _r = await db.ExecuteAsync("DELETE FROM sys_lock WHERE "
-            + "name = 'schema' AND holder = ?", ps);
+        int _r = await db.Delete<SysLock>()
+            .WhereEq("name", "schema")
+            .WhereEq("holder", Holder())
+            .ExecuteAffrowsAsync();
     }
 
-    /* 空库仅在明确配置强口令时创建引导账号；无配置则拒绝启动。*/
+    /* 空库仅在明确配置强口令时创建引导账号（归属 tenantId=0 平台全域组织）；无配置则拒绝启动。*/
     public static async bool SeedAdmin(IZanSql fsql) {
         SysUserDao dao = new SysUserDao(fsql);
-        SysUser legacy = await dao.ByUsername("admin");
+        SysUser legacy = await dao.ByTenantUsername(0, "admin");
         string password = Cfg.Auth.bootstrapPassword;
-        /* 迁入的业务账号不能替代引导账号；只按用户名判断其是否已存在。 */
+        /* 迁入的业务账号不能替代引导账号；只按 (tenantId=0, username='admin') 判断其是否已存在。 */
         if (legacy != null) {
             /* 旧部署若仍使用公开的初始密码，必须更换后才能继续服务。*/
             if (legacy.isSuper == 1 &&
@@ -231,6 +264,7 @@ public class Schema {
             throw new Exception("empty database requires auth.bootstrapPassword (or ZAN_BOOTSTRAP_ADMIN_PASSWORD), at least 12 characters");
         }
         SysUser admin = new SysUser();
+        admin.tenantId = 0;
         admin.username = "admin";
         admin.passwordHash = AuthUser.NewHash(password);
         admin.nickname = "系统管理员";
@@ -241,21 +275,21 @@ public class Schema {
         /* id 保持未赋值，让数据库身份列在迁入的显式旧 ID 之后分配。 */
         int _id = await fsql.Insert<SysUser>(admin).ExecuteIdentityAsync();
         if (_id <= 0) { return false; }
-        SysUser created = await dao.ByUsername("admin");
+        SysUser created = await dao.ByTenantUsername(0, "admin");
         return created != null && created.id == _id && created.isSuper == 1;
     }
 
     /* 内置角色：admin（全部管理）。bootstrap 账号绕过角色表，防止误操作锁死。具体权限由 SyncRoleGrants 从路由表填充。*/
     private static async bool SeedRoles(IZanSql fsql) {
-        /* 业务迁移可以先创建自己的角色。内置角色按 code 补缺，不更新已有
+        /* 业务迁移可以先创建自己的角色。内置角色按 (tenantId=0, code) 补缺，不更新已有
            角色或任何授权，保留运维修改与自定义角色的权限。 */
         SysRoleDao dao = new SysRoleDao(fsql);
-        SysRole admin = await dao.ByCode("admin");
+        SysRole admin = await dao.ByTenantCode(0, "admin");
         if (admin == null) {
             int id = await AddRole(fsql, "系统管理员", "admin", 1,
                 "除超级管理员外的全部管理权限", DataScope.RoleAll);
             if (id <= 0) { return false; }
-            admin = await dao.ByCode("admin");
+            admin = await dao.ByTenantCode(0, "admin");
             if (admin == null || admin.id != id) { return false; }
         }
         return admin.id > 0;
@@ -264,6 +298,7 @@ public class Schema {
     private static async int AddRole(IZanSql fsql, string name, string code, int rank,
                           string description, int dataScope) {
         SysRole r = new SysRole();
+        r.tenantId = 0;
         r.name = name;
         r.code = code;
         r.rank = rank;
@@ -288,16 +323,17 @@ public class Schema {
     }
 
     private static async bool SeedDepartments(IZanSql fsql) {
-        int have = await fsql.Select<SysDepartment>().CountAsync();
+        int have = await fsql.Select<SysDepartment>().Where(a => a.tenantId == 0).CountAsync();
         if (have > 0) { return true; }
-        int rootId = await AddDept(fsql, 0, "总部", "root", 1);
+        int rootId = await AddDept(fsql, 0, 0, "总部", "root", 1);
         if (rootId <= 0) { return false; }
-        return await AddDept(fsql, rootId, "技术部", "tech", 2) > 0;
+        return await AddDept(fsql, 0, rootId, "技术部", "tech", 2) > 0;
     }
 
-    private static async int AddDept(IZanSql fsql, int parentId, string name,
+    private static async int AddDept(IZanSql fsql, int tenantId, int parentId, string name,
                            string code, int sortOrder) {
         SysDepartment d = new SysDepartment();
+        d.tenantId = tenantId;
         d.parentId = parentId;
         d.name = name;
         d.code = code;
@@ -344,14 +380,14 @@ public class Schema {
     }
 
     private static async bool SeedSettings(IZanSql fsql) {
-        int have = await fsql.Select<SysSiteSetting>().CountAsync();
+        int have = await fsql.Select<SysSiteSetting>().Where(a => a.tenantId == 0).CountAsync();
         if (have > 0) {
             return await SeedFeatureSettings(fsql);
         }
-        if (!await AddSetting(fsql, "基本", "site.title", "站点名称", "ZanWeb 企业平台",
+        if (!await AddSetting(fsql, "基本", "site.title", "站点名称", Boot.DefaultSiteTitle(),
             "text", "浏览器标题、官网主品牌与页脚使用", 1)) { return false; }
         if (!await AddSetting(fsql, "基本", "site.subtitle", "副标题",
-            "安全、敏捷的新一代企业数字化管理底座", "text", "展示在官网主视觉与 SEO 标题", 2)) { return false; }
+            Boot.DefaultSiteSubtitle(), "text", "展示在官网主视觉与 SEO 标题", 2)) { return false; }
         if (!await AddSetting(fsql, "基本", "site.description", "站点描述",
             "集组织权限、实时可观测、低代码扩展与高并发原生部署于一体的商业级管理系统，助力企业快速构建自有品牌数字平台。",
             "textarea", "写入官网主简介与首页 meta description", 3)) { return false; }
@@ -383,7 +419,7 @@ public class Schema {
             "如 https://example.com；RSS、sitemap、robots 用它拼绝对链接，留空则按请求的 Host 推导",
             7)) { return false; }
         if (!await EnsureSetting(fsql, "品牌官网", "site.brandBadge", "品牌角标",
-            "ENTERPRISE PLATFORM", "text",
+            Boot.DefaultBrandBadge(), "text",
             "官网 Hero 顶部短标签（如 Enterprise SaaS / 企业数字化中台）",
             12)) { return false; }
         if (!await EnsureSetting(fsql, "品牌官网", "site.logoUrl", "企业 Logo 地址",
@@ -429,17 +465,49 @@ public class Schema {
             "password", "只保存在服务端，页面不回显", 73)) { return false; }
         if (!await EnsureSetting(fsql, "AI 助手", "ai.model", "模型",
             "deepseek-chat", "text", "", 74)) { return false; }
+        if (!await EnsureSetting(fsql, "AI 助手", "ai.embedModel", "向量模型",
+            "", "text", "留空按服务商默认推断，如 text-embedding-3-small / text-embedding-v3 / nomic-embed-text", 75)) { return false; }
+        if (!await EnsureSetting(fsql, "AI 助手", "ai.imageModel", "生图模型",
+            "", "text", "留空按服务商默认推断，如 gpt-image-1 / cogview-3-flash", 76)) { return false; }
         if (!await EnsureSetting(fsql, "AI 助手", "ai.temperature", "温度", "0.3",
-            "number", "0 更稳定，1 更发散", 75)) { return false; }
+            "number", "0 更稳定，1 更发散", 77)) { return false; }
+        if (!await EnsureSetting(fsql, "AI 助手", "ai.dailyLimit", "每日调用上限", "500",
+            "number", "每租户每日最多 AI 调用次数（-1 表示不限）", 78)) { return false; }
+        if (!await EnsureSetting(fsql, "安全与单点登录", "security.fieldMask.enabled", "启用字段级动态脱敏", "0",
+            "switch", "开启后对未豁免角色自动脱敏列表/回显/导出中的手机号、邮箱、银行卡与薪酬等敏感字段", 91)) { return false; }
+        if (!await EnsureSetting(fsql, "安全与单点登录", "security.fieldMask.exemptExport", "导出/审核角色免脱敏", "1",
+            "switch", "开启后具备当前模块导出或审核权限位的角色可直接查看明文；关闭则仅超管看明文", 92)) { return false; }
+        if (!await EnsureSetting(fsql, "安全与单点登录", "security.fieldMask.fields", "脱敏字段分类", "phone,email,bank,salary,cost",
+            "text", "逗号分隔支持：phone,email,bank,salary,cost", 93)) { return false; }
+        if (!await EnsureSetting(fsql, "安全与单点登录", "oidc.enabled", "启用 OIDC 企业单点登录", "0",
+            "switch", "开启后登录页展示通用 OIDC 单点登录入口（支持 Keycloak / Azure AD / Okta 等标准 IdP）", 94)) { return false; }
+        if (!await EnsureSetting(fsql, "安全与单点登录", "oidc.name", "OIDC 按钮显示名称", "企业单点登录 (OIDC)",
+            "text", "登录页单点登录按钮文案", 95)) { return false; }
+        if (!await EnsureSetting(fsql, "安全与单点登录", "oidc.issuer", "OIDC Issuer 根地址", "",
+            "text", "可选：标准 OIDC Discovery 根地址（如 https://idp.example.com/realms/main），自动推导授权/令牌/UserInfo 端点", 96)) { return false; }
+        if (!await EnsureSetting(fsql, "安全与单点登录", "oidc.authorizeUrl", "OIDC Authorize 端点", "",
+            "text", "可选：手动指定授权端点 URL（优先于 Issuer Discovery）", 97)) { return false; }
+        if (!await EnsureSetting(fsql, "安全与单点登录", "oidc.tokenUrl", "OIDC Token 端点", "",
+            "text", "可选：手动指定换取令牌端点 URL", 98)) { return false; }
+        if (!await EnsureSetting(fsql, "安全与单点登录", "oidc.userInfoUrl", "OIDC UserInfo 端点", "",
+            "text", "可选：手动指定用户信息端点 URL", 99)) { return false; }
+        if (!await EnsureSetting(fsql, "安全与单点登录", "oidc.clientId", "OIDC Client ID", "",
+            "text", "OIDC 应用客户端 ID", 100)) { return false; }
+        if (!await EnsureSetting(fsql, "安全与单点登录", "oidc.clientSecret", "OIDC Client Secret", "",
+            "password", "OIDC 应用密钥（AES-256-GCM 加密存储）", 101)) { return false; }
+        if (!await EnsureSetting(fsql, "安全与单点登录", "oidc.scopes", "OIDC Scope", "openid profile email",
+            "text", "空格分隔 OIDC scope（至少包含 openid）", 102)) { return false; }
+        if (!await EnsureSetting(fsql, "安全与单点登录", "oidc.autoCreate", "首次 OIDC 登录自动建号", "0",
+            "switch", "开启后未匹配到现有邮箱/账号的 OIDC 用户将自动创建只读成员账号，关闭则仅允许已存在或已绑定账号登录", 103)) { return false; }
         return await EnsureSetting(fsql, "开发", "gen.root", "源码目录", "..",
-            "text", "生成代码写入此目录，相对服务进程工作目录解释；需为包含 src 与 views 的应用源码根目录，生产发布建议填绝对路径", 80);
+            "text", "生成代码写入此目录，相对服务进程工作目录解释；需为包含 src 与 views 的应用源码根目录，生产发布建议填绝对路径", 90);
     }
 
     private static async bool EnsureSetting(IZanSql fsql, string groupName, string name,
                                 string label, string value, string kind,
                                 string tip, int sortOrder) {
         int have = await fsql.Select<SysSiteSetting>()
-            .Where(a => a.name == name).CountAsync();
+            .Where(a => a.tenantId == 0 && a.name == name).CountAsync();
         if (have > 0) { return true; }
         return await AddSetting(fsql, groupName, name, label, value, kind, tip, sortOrder);
     }
@@ -448,6 +516,7 @@ public class Schema {
                              string label, string value, string kind,
                              string tip, int sortOrder) {
         SysSiteSetting s = new SysSiteSetting();
+        s.tenantId = 0;
         s.groupName = groupName;
         s.name = name;
         s.label = label;
@@ -486,7 +555,7 @@ public class Schema {
         IZanSql fsql = ZanSql.FromConnection(db);
         try {
             SysRole admin = await fsql.Select<SysRole>()
-                .Where(a => a.code == "admin").FirstAsync();
+                .Where(a => a.tenantId == 0 && a.code == "admin").FirstAsync();
             if (admin == null) { return true; }
 
             List<SysRoleGrant> rows = await fsql.Select<SysRoleGrant>().ToListAsync();

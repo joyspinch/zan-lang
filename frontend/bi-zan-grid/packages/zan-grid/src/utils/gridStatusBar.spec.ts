@@ -192,4 +192,26 @@ describe('grid status bar utils', () => {
       max: 3
     })
   })
+
+  it('formats numeric summary metrics when column.formatter is provided', () => {
+    const formattedColumns: ColumnDef[] = [
+      { field: 'costFen', header: '消耗', type: 'number', formatter: v => `¥${(Number(v) / 100).toFixed(2)}` }
+    ]
+    expect(buildGridStatusNumericSummaries({
+      rowModelType: 'client',
+      selectedMatrices: [],
+      visibleColumns: formattedColumns,
+      processedRows: [{ costFen: 1500 }, { costFen: 2500 }],
+      displayedRowCount: 2,
+      maxScanRows: 10
+    })[0]).toEqual({
+      label: '消耗',
+      field: 'costFen',
+      count: 2,
+      sum: '¥40.00',
+      avg: '¥20.00',
+      min: '¥15.00',
+      max: '¥25.00'
+    })
+  })
 })

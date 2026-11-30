@@ -4,39 +4,109 @@ using System.Data.Orm;
 using System.Data;
 using System.Json;
 using System.Web;
+using Zan.Web.Admin.Monitor;
+using Zan.Web.Admin.System;
 using Zan.Web.AdminUi;
 using Zan.Web.Core;
 using Zan.Web.Dao;
 using Zan.Web.Model;
 using Zan.Web.Security;
+using Zan.Web.Services;
 using Zan.Web;
 
 namespace Zan.Web.Admin;
 
-/* /admin/dashboard 仪表盘：纯 JSON 协议，由 adminUI DynamicDashboardPage 渲染。 */
-[Custom(Authorization = CustomAuthorization.Login)]
+/* /admin/dashboard 仪表盘：纯 JSON 协议，由 adminUI DynamicDashboardPage 渲染；保留多租户隔离与 /admin 入口。 */
+[Custom(Authorization = CustomAuthorization.Login, Group = "数据看板", GroupOrder = 10)]
 [Description("仪表盘")]
 public class DashboardController : AdminController {
+    [HttpGet]
+    [Route("/admin")]
+    [Custom(Authorization = CustomAuthorization.Login)]
+    [Description("管理台入口")]
+    public async void Root() {
+        WebApp cur = WebHost.Current();
+        TenantScope ts = this.Tenant();
+        string land = await MenuService.LandingFor(cur, this.uid, this.Held(), ts);
+        if (land.Length == 0) {
+            land = Routes.PathOf(typeof(ProfileController), "Index", Routes.Profile);
+        }
+        land = OemBrand.WithCompanyQuery(
+            land, OemBrand.LoopbackCompany(ts, this.In("company")));
+        this.Ctx().Redirect(land);
+    }
+
     /* 侧边栏菜单发现锚点。 */
     [HttpGet]
-    [Custom(IsMenu = true, Icon = "mdi:gauge")]
+    [Custom(IsMenu = true, Order = 10, Icon = "mdi:gauge")]
     [Description("仪表盘")]
     public async void Index() {
         await this.Summary();
     }
 
+    private async List<MenuNode> VisibleMenus() {
+        WebApp app = WebHost.Current();
+        if (app == null || this.uid == null || this.uid.Length == 0) { return new List<MenuNode>(); }
+        return await MenuService.ForUser(
+            app, this.uid, "", this.DbReady() ? this.Held() : null, this.Tenant());
+    }
+
+    private static bool ContainsMenuPath(List<MenuNode> nodes, string path) {
+        if (nodes == null || path == null || path.Length == 0) { return false; }
+        for (int i = 0; i < nodes.Count; i = i + 1) {
+            if (nodes[i].Path() == path) { return true; }
+        }
+        return false;
+    }
+
     [HttpPut]
     [Description("仪表盘页面配置")]
-    public void Conf() {
+    public async void Conf() {
+        List<MenuNode> nodes = await this.VisibleMenus();
+        string selfPath = Routes.PathOf(typeof(DashboardController), "Index", "/admin/dashboard");
+        string monitorPath = Routes.PathOf(typeof(MonitorController), "Index", "/admin/monitor/monitor");
+        string docsPath = Routes.PathOf(typeof(DocsController), "Index", "/admin/system/docs");
+        string loginLogPath = Routes.PathOf(typeof(LogsController), "Login", "/admin/system/logs/login");
+        bool canMonitor = ContainsMenuPath(nodes, monitorPath);
+        bool canDocs = ContainsMenuPath(nodes, docsPath);
+        bool canLoginLog = ContainsMenuPath(nodes, loginLogPath);
+
         JsonWriter w = new JsonWriter();
         w.WriteStartObject();
         w.WriteProperty("PageType", "dashboard");
         w.WriteProperty("mode", "overview");
         w.WriteProperty("title", "仪表盘");
-        w.WriteProperty("subtitle", "系统运行概览与近期登录活动");
+        w.WriteProperty("subtitle", canMonitor ? "系统运行概览与近期登录活动" : "工作台业务概览与近期登录活动");
         w.WriteProperty("dataUrl", "summary");
-        w.WriteProperty("streamUrl", "/admin/monitor/monitor/stream");
-        w.WriteProperty("alertsUrl", "/admin/monitor/monitor/alerts");
+        w.WriteProperty("showGlobalMetrics", canMonitor);
+        if (canMonitor) {
+            w.WriteProperty("monitorUrl", monitorPath);
+            w.WriteProperty("seriesUrl", monitorPath + "/series");
+            w.WriteProperty("streamUrl", monitorPath + "/stream");
+            w.WriteProperty("alertsUrl", monitorPath + "/alerts");
+        }
+        if (canDocs) {
+            w.WriteProperty("docsUrl", docsPath);
+        }
+        if (canLoginLog) {
+            w.WriteProperty("loginLogUrl", loginLogPath);
+        }
+        w.WritePropertyName("quickLinks");
+        w.WriteStartArray();
+        int emitted = 0;
+        for (int i = 0; i < nodes.Count && emitted < 6; i = i + 1) {
+            MenuNode n = nodes[i];
+            string p = n.Path();
+            if (p == null || p.Length == 0 || p == selfPath) { continue; }
+            w.WriteStartObject();
+            w.WriteProperty("label", n.Title());
+            w.WriteProperty("desc", n.Group().Length > 0 ? n.Group() : "常用入口");
+            w.WriteProperty("icon", n.Icon().Length > 0 ? n.Icon() : "mdi:view-grid-outline");
+            w.WriteProperty("path", p);
+            w.WriteEndObject();
+            emitted = emitted + 1;
+        }
+        w.WriteEndArray();
         w.WriteEndObject();
         AdminUiProtocol.Ok(this, w.ToString());
     }
@@ -44,20 +114,34 @@ public class DashboardController : AdminController {
     [HttpGet]
     [Description("仪表盘汇总数据")]
     public async void Summary() {
-        JsonDoc m = JsonDoc.Parse(WebHost.Current().MetricsJson());
-        long totalReq = m != null ? m.PathLong("requests.count", 0L) : 0L;
-        long totalErr = m != null ? m.PathLong("requests.errors", 0L) : 0L;
-        long avgUs = m != null ? m.PathLong("requests.avg_us", 0L) : 0L;
-        long uptimeMs = m != null ? m.PathLong("uptime_ms", 0L) : 0L;
+        int tenantId = this.TenantId();
+        List<MenuNode> nodes = await this.VisibleMenus();
+        string monitorPath = Routes.PathOf(typeof(MonitorController), "Index", "/admin/monitor/monitor");
+        string usersPath = Routes.PathOf(typeof(UsersController), "Index", "/admin/system/users");
+        bool showGlobal = ContainsMenuPath(nodes, monitorPath);
+        bool showUsersCard = ContainsMenuPath(nodes, usersPath);
 
+        long totalReq = 0L;
+        long totalErr = 0L;
+        long avgUs = 0L;
+        long uptimeMs = 0L;
         string rate = "0.0%";
-        if (totalReq > 0) {
-            long permille = totalErr * 1000 / totalReq;
-            rate = Convert.ToString(permille / 10) + "."
-                + Convert.ToString(permille % 10) + "%";
+        if (showGlobal) {
+            JsonDoc m = JsonDoc.Parse(WebHost.Current().MetricsJson());
+            totalReq = m != null ? m.PathLong("requests.count", 0L) : 0L;
+            totalErr = m != null ? m.PathLong("requests.errors", 0L) : 0L;
+            avgUs = m != null ? m.PathLong("requests.avg_us", 0L) : 0L;
+            uptimeMs = m != null ? m.PathLong("uptime_ms", 0L) : 0L;
+            if (totalReq > 0) {
+                long permille = totalErr * 1000 / totalReq;
+                rate = Convert.ToString(permille / 10) + "."
+                    + Convert.ToString(permille % 10) + "%";
+            }
         }
 
         string usersText = "—";
+        string scopeMode = "self";
+        string scopeLabel = "仅本人数据";
         bool dbDown = true;
         List<string> extraKeys = new List<string>();
         Dictionary<string, string> extra = new Dictionary<string, string>();
@@ -68,11 +152,22 @@ public class DashboardController : AdminController {
             DataScope sc = await this.Scope();
             List<int> scoped = sc.Depts();
             int mine = sc.UserId();
+            scopeMode = sc.ScopeMode();
+            if (sc.Any()) {
+                scopeLabel = tenantId == 0 ? "平台全域" : "全企业范围";
+            } else {
+                scopeLabel = sc.ScopeLabel();
+            }
 
-            int users = await this.SysUser.CountScoped(sc.ByDept(), scoped, sc.Mine(), mine);
-            usersText = Convert.ToString(users);
+            if (showUsersCard) {
+                int users = await this.SysUser.CountScopedInTenant(tenantId, sc.ByDept(), scoped, sc.Mine(), mine);
+                usersText = Convert.ToString(users);
+            }
 
             if (MvcHooks.HasSummaryHooks()) {
+                if (!sc.HasTag("tenantId")) {
+                    sc.SetTag("tenantId", Convert.ToString(tenantId));
+                }
                 await MvcHooks.RunSummaryHooks(this.Held(), sc, extra);
                 extraKeys = extra.Keys;
             }
@@ -80,6 +175,7 @@ public class DashboardController : AdminController {
             List<string> names = new List<string>();
             if (!sc.Any()) {
                 List<Zan.Web.Model.SysUser> members = await this.SysUser
+                    .Where(a => a.tenantId == tenantId)
                     .WhereIf(sc.ByDept(), a => scoped.Contains(a.departmentId))
                     .WhereIf(sc.Mine(), a => a.id == mine).ToListAsync();
                 for (int k = 0; k < members.Count; k = k + 1) {
@@ -89,6 +185,7 @@ public class DashboardController : AdminController {
             bool byName = !sc.Any() && names.Count > 0;
             bool nothing = !sc.Any() && names.Count == 0;
             logins = await this.SysLoginLog
+                .Where(a => a.tenantId == tenantId)
                 .WhereIf(byName, a => names.Contains(a.username))
                 .WhereIf(nothing, a => a.id < 0)
                 .OrderByDescending(a => a.id).Take(8).ToListAsync();
@@ -96,12 +193,16 @@ public class DashboardController : AdminController {
 
         JsonWriter w = new JsonWriter();
         w.WriteStartObject();
+        w.WriteProperty("showGlobalMetrics", showGlobal);
+        w.WriteProperty("showUsersCard", showUsersCard);
+        w.WriteProperty("scopeMode", scopeMode);
+        w.WriteProperty("scopeLabel", scopeLabel);
         w.WriteProperty("requests", totalReq);
         w.WriteProperty("errors", totalErr);
         w.WriteProperty("errorRate", rate);
-        w.WriteProperty("avg", Fmt.Dur(avgUs));
+        w.WriteProperty("avg", showGlobal ? Fmt.Dur(avgUs) : "—");
         w.WriteProperty("avgUs", avgUs);
-        w.WriteProperty("uptime", Fmt.Uptime(uptimeMs));
+        w.WriteProperty("uptime", showGlobal ? Fmt.Uptime(uptimeMs) : "—");
         w.WriteProperty("uptimeMs", uptimeMs);
         w.WriteProperty("users", usersText);
         w.WriteProperty("dbDown", dbDown);

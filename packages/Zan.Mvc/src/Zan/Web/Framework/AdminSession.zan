@@ -65,15 +65,50 @@ public class AdminSession {
         return this.owner.Claim(key, def);
     }
 
-    /* 当前屏幕对该登录账号的授权掩码，复用请求租约避免二次借连接。 */
+    /* 当前屏幕对该登录账号的授权掩码，复用请求租约避免二次借连接。
+       仅登录态开放（Authorization=Login）的模块暂放开全部动作位，待权限统一收口。 */
     public async int Mask() {
         HttpContext ctx = this.owner.Ctx();
+        string action = ctx.RouteAction();
+        if (Perm.IsLoginOnlyAction(action)) {
+            return Perm.AllBits();
+        }
         return await AuthUser.MaskOf(this.owner.Held(), this.owner.Uid(),
-            Perm.ScreenOf(ctx.RouteAction()));
+            Perm.ScreenOf(action));
     }
 
     public async bool Can(int bit) {
         return (await this.Mask() & bit) != 0;
+    }
+
+    /* 将写操作记入 sys_operation_log 并触发扩展审计钩子（供 Web 管理端与 API 端共用）。 */
+    public static async void WriteNote(IDbConnection db, HttpContext ctx, TenantScope ts,
+                                       int tenantId, int userId, string username,
+                                       string title, string target, bool ok, string message) {
+        if (db == null || ctx == null) { return; }
+        SysOperationLog row = new SysOperationLog();
+        row.tenantId = tenantId;
+        row.actorTenantId = ts != null ? ts.userTenantId : tenantId;
+        row.userId = userId;
+        row.username = username != null ? username : "";
+        row.action = ctx.RouteAction();
+        row.title = title != null ? title : "";
+        row.method = ctx.Method();
+        row.path = ctx.Path();
+        row.target = target != null ? target : "";
+        row.ip = ClientIp.Of(ctx);
+        row.ok = ok ? 1 : 0;
+        string finalMsg = message != null ? message : "";
+        if (ts != null && ts.isImpersonating) {
+            finalMsg = finalMsg.Length > 0 ? "[平台代管] " + finalMsg : "[平台代管]";
+        }
+        row.message = finalMsg;
+        row.createdAt = WebApp.NowSeconds();
+        if (MvcHooks.HasAuditHooks()) {
+            bool keep = await MvcHooks.RunAuditHooks(db, row);
+            if (!keep) { return; }
+        }
+        int _id = await new SysOperationLogDao(db).Insert(row).ExecuteIdentityAsync();
     }
 
     /* 将写操作记入 sys_operation_log 并触发扩展审计钩子。 */
@@ -90,30 +125,17 @@ public class AdminSession {
         }
         HttpContext ctx = this.owner.Ctx();
         string uid = this.owner.Uid();
-        SysOperationLog row = new SysOperationLog();
-        row.userId = 0;
-        row.username = "";
+        int userId = 0;
+        string username = "";
         if (this.who != null) {
-            row.userId = this.who.id;
-            row.username = this.who.username;
+            userId = this.who.id;
+            username = this.who.username;
         } else if (uid.Length > 0) {
-            row.userId = Filter.ToInt(uid, 0);
-            row.username = "uid:" + uid;
+            userId = Filter.ToInt(uid, 0);
+            username = "uid:" + uid;
         }
-        row.action = ctx.RouteAction();
-        row.title = title;
-        row.method = ctx.Method();
-        row.path = ctx.Path();
-        row.target = target;
-        row.ip = ClientIp.Of(ctx);
-        row.ok = ok ? 1 : 0;
-        row.message = message;
-        row.createdAt = WebApp.NowSeconds();
-        if (MvcHooks.HasAuditHooks()) {
-            bool keep = await MvcHooks.RunAuditHooks(db, row);
-            if (!keep) { return; }
-        }
-        int _id = await new SysOperationLogDao(db).Insert(row).ExecuteIdentityAsync();
+        await AdminSession.WriteNote(db, ctx, this.owner.Tenant(),
+            this.owner.TenantId(), userId, username, title, target, ok, message);
     }
 
     /* 批量 id 参数夹紧：收正 id，上限 500。 */

@@ -796,6 +796,16 @@ export const getPinnedBottomAggregateDisplayText = (
     return String(value)
   }
 
+  if (column.aggFunc !== 'count' && typeof column.formatter === 'function') {
+    const rawText = String(value)
+    const approx = rawText.startsWith('~')
+    const numericPart = approx ? Number(rawText.slice(1)) : Number(value)
+    if (Number.isFinite(numericPart)) {
+      const formatted = String(column.formatter(numericPart, {}) ?? numericPart)
+      return approx ? `~${formatted}` : formatted
+    }
+  }
+
   return String(value)
 }
 

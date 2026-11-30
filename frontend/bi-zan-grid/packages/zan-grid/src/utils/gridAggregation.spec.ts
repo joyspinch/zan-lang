@@ -479,6 +479,8 @@ describe('grid aggregation', () => {
     expect(getPinnedBottomAggregateCellValue({ field: 'missing' }, valueMap)).toBe('')
     expect(getPinnedBottomAggregateDisplayText({ field: 'name' }, valueMap)).toBe('总计')
     expect(getPinnedBottomAggregateDisplayText({ field: 'amount', aggFunc: 'sum' }, valueMap)).toBe('30')
+    expect(getPinnedBottomAggregateDisplayText({ field: 'amount', aggFunc: 'sum', formatter: v => `¥${(Number(v) / 100).toFixed(2)}` }, { amount: 367090 })).toBe('¥3670.90')
+    expect(getPinnedBottomAggregateDisplayText({ field: 'amount', aggFunc: 'sum', formatter: v => `¥${(Number(v) / 100).toFixed(2)}` }, { amount: '~367090' })).toBe('~¥3670.90')
     expect(getPinnedBottomAggregateDisplayText({ field: 'missing', aggFunc: 'avg' }, valueMap)).toBe('')
     expect(getPinnedBottomAggregateTooltipText({ field: 'amount', aggFunc: 'sum' }, valueMap)).toBe('计算方式: 求和')
     expect(getPinnedBottomAggregateTooltipText({ field: 'ratio', aggFunc: 'custom', aggFormula: 'amount/count' }, { ratio: 15 })).toBe('计算方式: 自定义 (amount/count)')

@@ -1,4 +1,5 @@
 using System;
+using System.Net.External;
 using System.Net.Sockets;
 using System.Net.Tls;
 using System.Text;
@@ -12,32 +13,84 @@ namespace Zan.Web.Services;
 public class Mailer {
     /* 邮件服务是否已配置发件主机与发件人。 */
     public static async bool Ready() {
-        string host = await Settings.Get(SettingKeys.MailHost, "");
-        string from = await From();
+        return await ReadyFor(0);
+    }
+
+    public static async bool ReadyFor(int tenantId) {
+        string host = await Settings.GetFor(tenantId, SettingKeys.MailHost, "");
+        string from = await FromFor(tenantId);
         return host.Length > 0 && from.Length > 0;
     }
 
     public static async string From() {
-        string from = await Settings.Get(SettingKeys.MailFrom, "");
+        return await FromFor(0);
+    }
+
+    public static async string FromFor(int tenantId) {
+        string from = await Settings.GetFor(tenantId, SettingKeys.MailFrom, "");
         if (from.Length > 0) { return from; }
-        return await Settings.Get(SettingKeys.MailUser, "");
+        return await Settings.GetFor(tenantId, SettingKeys.MailUser, "");
     }
 
     /* 发送纯文本邮件，正文与主题 UTF-8 Base64 编码以保留中文。 */
     public static async MailResult Send(string to, string subject, string body) {
-        string host = await Settings.Get(SettingKeys.MailHost, "");
-        string from = await From();
+        return await SendFor(0, to, subject, body);
+    }
+
+    private static bool HasHeaderCtrl(string s) {
+        if (s == null) { return false; }
+        for (int i = 0; i < s.Length; i = i + 1) {
+            char c = s[i];
+            if (c == '\r' || c == '\n' || c == '\0') { return true; }
+        }
+        return false;
+    }
+
+    private static bool IsSafeAddr(string s) {
+        if (s == null) { return false; }
+        string v = s.Trim();
+        if (v.Length < 3 || v.Length > 254 || v.IndexOf("@") <= 0) { return false; }
+        if (HasHeaderCtrl(v) || v.IndexOf("<") >= 0 || v.IndexOf(">") >= 0 || v.IndexOf(" ") >= 0) {
+            return false;
+        }
+        return true;
+    }
+
+    public static async MailResult SendFor(int tenantId, string to, string subject, string body) {
+        string host = (await Settings.GetFor(tenantId, SettingKeys.MailHost, "")).Trim();
+        string from = (await FromFor(tenantId)).Trim();
         if (host.Length == 0 || from.Length == 0) {
             return MailResult.Fail("邮件服务未配置");
         }
-        int port = Convert.ToInt32(await Settings.Get(SettingKeys.MailPort, "465"));
-        bool secure = await Settings.On(SettingKeys.MailSsl, true);
-        string user = await Settings.Get(SettingKeys.MailUser, "");
-        string pass = await Settings.Get(SettingKeys.MailPass, "");
-        string fromName = await Settings.Get(SettingKeys.MailFromName, "");
+        int port = Filter.ToInt(await Settings.GetFor(tenantId, SettingKeys.MailPort, "465"), 465);
+        bool allowLocalSmtp = Environment.GetEnvironmentVariable("ZAN_MAIL_ALLOW_LOCAL") == "1"
+            && host == "127.0.0.1";
+        if (allowLocalSmtp) {
+            if (port < 1 || port > 65535) {
+                return MailResult.Fail("SMTP 端口不受支持");
+            }
+        } else {
+            ExternalTarget mt = ExternalTarget.Parse("https://" + host);
+            if (mt == null || !ExternalTargetPolicy.IsAllowedTarget(mt, false, false)) {
+                return MailResult.Fail("SMTP 主机不在公网允许列表");
+            }
+            if (port != 25 && port != 465 && port != 587 && port != 2525) {
+                return MailResult.Fail("SMTP 端口不受支持");
+            }
+        }
+        if (!IsSafeAddr(from) || !IsSafeAddr(to)) {
+            return MailResult.Fail("发件或收件邮箱地址格式不合法");
+        }
+        bool secure = await Settings.OnFor(tenantId, SettingKeys.MailSsl, true);
+        string user = await Settings.GetFor(tenantId, SettingKeys.MailUser, "");
+        string pass = await Settings.GetFor(tenantId, SettingKeys.MailPass, "");
+        string fromName = await Settings.GetFor(tenantId, SettingKeys.MailFromName, "");
+        if (HasHeaderCtrl(user) || HasHeaderCtrl(fromName) || HasHeaderCtrl(subject)) {
+            return MailResult.Fail("邮件参数包含非法控制字符");
+        }
 
         TcpClient tcp = await TcpClient.ConnectAsync(host, port, 8000);
-        if (tcp == null) { return MailResult.Fail("无法连接 " + host + ":" + Convert.ToString(port)); }
+        if (tcp == null) { return MailResult.Fail("无法连接邮件服务器"); }
 
         MailSession s = new MailSession();
         s.tcp = tcp;
@@ -62,14 +115,14 @@ public class Mailer {
                                  string to, string subject, string body,
                                  bool startTls) {
         string hello = await s.Read();
-        if (!Is(hello, "220")) { return MailResult.Fail(Why(hello, "服务器未就绪")); }
+        if (!Is(hello, "220")) { return MailResult.Fail("邮件服务器未就绪"); }
 
         string ehlo = await s.Say("EHLO zanweb");
-        if (!Is(ehlo, "250")) { return MailResult.Fail(Why(ehlo, "EHLO 被拒绝")); }
+        if (!Is(ehlo, "250")) { return MailResult.Fail("邮件服务器拒绝 EHLO"); }
 
         if (startTls) {
             string up = await s.Say("STARTTLS");
-            if (!Is(up, "220")) { return MailResult.Fail(Why(up, "STARTTLS 被拒绝")); }
+            if (!Is(up, "220")) { return MailResult.Fail("邮件服务器拒绝 STARTTLS"); }
             TlsContext ctx = TlsContext.CreateClient();
             if (ctx == null) { return MailResult.Fail("TLS 初始化失败"); }
             TlsStream stream = await TlsStream.ConnectAsync(ctx, s.tcp.GetSocket(), host);

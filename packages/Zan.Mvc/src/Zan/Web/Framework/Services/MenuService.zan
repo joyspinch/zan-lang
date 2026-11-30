@@ -134,6 +134,7 @@ public class MenuService {
 
                 bool dirty = cur.title != title || cur.path != path
                     || cur.groupName != groupName || cur.groupOrder != groupOrder
+                    || cur.sortOrder != sortOrder
                     || cur.icon != icon || cur.permAction != permAction;
                 if (dirty) {
                     int _u = await dao.Update()
@@ -141,6 +142,7 @@ public class MenuService {
                         .Set(a => a.path, path)
                         .Set(a => a.groupName, groupName)
                         .Set(a => a.groupOrder, groupOrder)
+                        .Set(a => a.sortOrder, sortOrder)
                         .Set(a => a.icon, icon)
                         .Set(a => a.permAction, permAction)
                         .Set(a => a.updatedAt, now)
@@ -192,8 +194,8 @@ public class MenuService {
         return fresh;
     }
 
-    /* 为当前登录账号构建可见菜单节点（复用请求租约 db），统一执行 MenuHook 与排序。 */
-    public static async List<MenuNode> ForUser(WebApp app, string uid, string activePath, IDbConnection db = null) {
+    /* 为当前登录账号构建可见菜单节点（复用请求租约 db），统一执行 MenuHook、TenantMenuHook 与排序。 */
+    public static async List<MenuNode> ForUser(WebApp app, string uid, string activePath, IDbConnection db = null, TenantScope scope = null) {
         if (app == null) { return new List<MenuNode>(); }
         int qAt = activePath != null ? activePath.IndexOf("?") : -1;
         string matchPath = qAt >= 0 ? activePath.Substring(0, qAt) : (activePath != null ? activePath : "");
@@ -202,7 +204,11 @@ public class MenuService {
             if (MvcHooks.HasMenuHooks()) {
                 await MvcHooks.RunMenuHooks(null, uid, activePath, fallbackNoDb);
             }
+            if (MvcHooks.HasTenantMenuHooks()) {
+                await MvcHooks.RunTenantMenuHooks(null, uid, activePath, scope, fallbackNoDb);
+            }
             MenuBuilder.Sort(fallbackNoDb);
+            MarkLongestActive(fallbackNoDb, activePath);
             return fallbackNoDb;
         }
         List<SysMenu> rows = await CachedMenus(db);
@@ -211,7 +217,11 @@ public class MenuService {
             if (MvcHooks.HasMenuHooks()) {
                 await MvcHooks.RunMenuHooks(db, uid, activePath, fallback);
             }
+            if (MvcHooks.HasTenantMenuHooks()) {
+                await MvcHooks.RunTenantMenuHooks(db, uid, activePath, scope, fallback);
+            }
             MenuBuilder.Sort(fallback);
+            MarkLongestActive(fallback, activePath);
             return fallback;
         }
         List<MenuNode> outp = new List<MenuNode>();
@@ -234,14 +244,297 @@ public class MenuService {
             n.SetGroupOrder(row.groupOrder);
             n.SetOrder(PadSort(row.sortOrder) + "|" + row.path);
             n.SetIcon(row.icon.Length > 0 ? row.icon : "mdi:antenna");
-            n.SetActive(MenuBuilder.Matches(row.path, matchPath));
+            n.SetActive(false);
             outp.Add(n);
         }
         if (MvcHooks.HasMenuHooks()) {
             await MvcHooks.RunMenuHooks(db, uid, activePath, outp);
         }
+        if (MvcHooks.HasTenantMenuHooks()) {
+            await MvcHooks.RunTenantMenuHooks(db, uid, activePath, scope, outp);
+        }
         MenuBuilder.Sort(outp);
+        MarkLongestActive(outp, activePath);
         return outp;
+    }
+
+    /* 最长前缀匹配激活节点：避免 /admin 根路径在子页面被误标为 active。 */
+    public static void MarkLongestActive(List<MenuNode> nodes, string activePath) {
+        if (nodes == null || nodes.Count == 0) { return; }
+        string raw = activePath != null ? activePath : "";
+        int qAt = raw.IndexOf("?");
+        string matchPath = qAt >= 0 ? raw.Substring(0, qAt) : raw;
+        int bestLen = -1;
+        for (int i = 0; i < nodes.Count; i = i + 1) {
+            nodes[i].SetActive(false);
+            string np = nodes[i].Path();
+            if (np == null || np.Length == 0) { continue; }
+            bool hit = np.IndexOf("?") >= 0
+                ? (raw == np)
+                : (np == "/admin" ? (matchPath == "/admin" || matchPath == "/admin/") : MenuBuilder.Matches(np, matchPath));
+            if (hit && np.Length > bestLen) {
+                bestLen = np.Length;
+            }
+        }
+        if (bestLen < 0) { return; }
+        for (int i = 0; i < nodes.Count; i = i + 1) {
+            string np = nodes[i].Path();
+            if (np == null || np.Length != bestLen) { continue; }
+            bool hit = np.IndexOf("?") >= 0
+                ? (raw == np)
+                : (np == "/admin" ? (matchPath == "/admin" || matchPath == "/admin/") : MenuBuilder.Matches(np, matchPath));
+            if (hit) {
+                nodes[i].SetActive(true);
+            }
+        }
+    }
+
+    /* 填充三级导航视图数据：navRails（左栏一级）、navItems（顶栏二级 + section 分组小标题）、
+       navChildren（上下文三级子菜单）。从路由表读取 Section / Parent 元数据，零表结构变更。 */
+    public static void FillNav(WebApp app, ViewData d, List<MenuNode> nodes, string activePath) {
+        if (d == null || nodes == null) { return; }
+        StrMap secMap = new StrMap();
+        StrMap parentMap = new StrMap();
+        StrMap origGroupMap = new StrMap();
+        if (app != null) {
+            List<Route> routes = app.Router().All();
+            for (int i = 0; i < routes.Count; i = i + 1) {
+                Route r = routes[i];
+                if (r.Method() != "GET" || !r.InMenu()) { continue; }
+                string pat = r.Pattern();
+                string sec = r.MetaGet("Section");
+                string par = r.MetaGet("Parent");
+                string og = r.MetaGet("Group");
+                if (sec.Length > 0 && !secMap.Has(pat)) { secMap.Set(pat, sec); }
+                if (par.Length > 0 && !parentMap.Has(pat)) { parentMap.Set(pat, par); }
+                if (og.Length > 0 && !origGroupMap.Has(pat)) { origGroupMap.Set(pat, og); }
+            }
+        }
+        /* 若外层业务钩子已将多个旧分组收敛到一个顶层域，保留原分组名作二级分节小标题，避免扁平堆砌。 */
+        for (int i = 0; i < nodes.Count; i = i + 1) {
+            string p = nodes[i].Path();
+            string curSec = secMap.Get(p);
+            if (curSec.Length == 0) {
+                string og = origGroupMap.Get(p);
+                if (og.Length > 0 && og != nodes[i].Group()) {
+                    secMap.Set(p, og);
+                }
+            }
+        }
+
+        StrMap hasKidsMap = new StrMap();
+        for (int i = 0; i < nodes.Count; i = i + 1) {
+            string p = nodes[i].Path();
+            string par = parentMap.Get(p);
+            if (par.Length > 0) { hasKidsMap.Set(par, "1"); }
+        }
+
+        string activeGroup = "";
+        string activeItemPath = "";
+        string activeParentPath = "";
+        string activeChildPath = "";
+        for (int i = 0; i < nodes.Count; i = i + 1) {
+            MenuNode n = nodes[i];
+            if (!n.Active()) { continue; }
+            activeGroup = n.Group();
+            string p = n.Path();
+            string par = parentMap.Get(p);
+            if (par.Length > 0) {
+                activeChildPath = p;
+                activeParentPath = par;
+                activeItemPath = par;
+            } else {
+                activeItemPath = p;
+                if (hasKidsMap.Has(p)) { activeParentPath = p; }
+            }
+            break;
+        }
+        if (activeGroup.Length == 0 && nodes.Count > 0) {
+            activeGroup = nodes[0].Group();
+        }
+
+        List<StrMap> rails = d.AddList("navRails");
+        StrMap railSeen = new StrMap();
+        StrMap railDefaultPath = new StrMap();
+        StrMap railDefaultTitle = new StrMap();
+        StrMap railFirstIcon = new StrMap();
+        for (int i = 0; i < nodes.Count; i = i + 1) {
+            MenuNode n = nodes[i];
+            string g = n.Group();
+            if (g.Length == 0) { continue; }
+            string p = n.Path();
+            string par = parentMap.Get(p);
+            if (!railFirstIcon.Has(g) && n.Icon().Length > 0) {
+                railFirstIcon.Set(g, n.Icon());
+            }
+            if (!railDefaultPath.Has(g) && par.Length == 0) {
+                railDefaultPath.Set(g, p);
+                railDefaultTitle.Set(g, n.Title());
+            }
+        }
+        for (int i = 0; i < nodes.Count; i = i + 1) {
+            MenuNode n = nodes[i];
+            string g = n.Group();
+            if (g.Length == 0 || railSeen.Has(g)) { continue; }
+            railSeen.Set(g, "1");
+            StrMap rm = new StrMap();
+            rm.Set("group", g);
+            rm.Set("icon", GroupIcon(g, railFirstIcon.Get(g)));
+            string dp = railDefaultPath.Get(g);
+            if (dp.Length == 0) { dp = n.Path(); }
+            string dt = railDefaultTitle.Get(g);
+            if (dt.Length == 0) { dt = n.Title(); }
+            rm.Set("defaultPath", dp);
+            rm.Set("defaultTitle", dt);
+            if (g == activeGroup) { rm.Set("active", "active"); }
+            rails.Add(rm);
+        }
+
+        List<StrMap> items = d.AddList("navItems");
+        List<StrMap> children = d.AddList("navChildren");
+        StrMap lastSecByGroup = new StrMap();
+        bool hasSubnav3 = false;
+        for (int i = 0; i < nodes.Count; i = i + 1) {
+            MenuNode n = nodes[i];
+            string p = n.Path();
+            string g = n.Group();
+            string par = parentMap.Get(p);
+            if (par.Length > 0) {
+                StrMap cm = new StrMap();
+                cm.Set("title", n.Title());
+                cm.Set("path", p);
+                cm.Set("icon", n.Icon());
+                cm.Set("group", g);
+                cm.Set("parent", par);
+                if (par == activeParentPath) {
+                    cm.Set("parentActive", "1");
+                    hasSubnav3 = true;
+                }
+                if (p == activeChildPath || (activeChildPath.Length == 0 && n.Active())) {
+                    cm.Set("active", "active");
+                }
+                children.Add(cm);
+                continue;
+            }
+            StrMap im = new StrMap();
+            im.Set("title", n.Title());
+            im.Set("path", p);
+            im.Set("icon", n.Icon());
+            im.Set("group", g);
+            string sec = secMap.Get(p);
+            string prevSec = lastSecByGroup.Get(g);
+            if (sec.Length > 0 && sec != prevSec) {
+                im.Set("section", sec);
+                lastSecByGroup.Set(g, sec);
+            }
+            if (g == activeGroup) { im.Set("groupActive", "1"); }
+            if (p == activeItemPath || p == activeParentPath) { im.Set("active", "active"); }
+            if (hasKidsMap.Has(p)) { im.Set("hasChildren", "1"); }
+            items.Add(im);
+        }
+
+        d.Set("activeGroup", activeGroup);
+        d.Set("activeParent", activeParentPath);
+        if (hasSubnav3) { d.Set("hasSubnav3", "1"); }
+
+        /* 常规左侧手风琴树形菜单：一级分组 -> 按 Section 无重复聚簇 -> 二级菜单 -> 三级子菜单缩进 */
+        List<StrMap> sideMenu = d.AddList("sideMenu");
+        List<string> groupOrder = new List<string>();
+        for (int i = 0; i < nodes.Count; i = i + 1) {
+            string g = nodes[i].Group();
+            if (g.Length == 0) { continue; }
+            bool gSeen = false;
+            for (int k = 0; k < groupOrder.Count; k = k + 1) {
+                if (groupOrder[k] == g) { gSeen = true; break; }
+            }
+            if (!gSeen) { groupOrder.Add(g); }
+        }
+        for (int gi = 0; gi < groupOrder.Count; gi = gi + 1) {
+            string grp = groupOrder[gi];
+            StrMap head = new StrMap();
+            head.Set("group", grp);
+            head.Set("itemGroup", grp);
+            head.Set("groupIcon", GroupIcon(grp, railFirstIcon.Get(grp)));
+            if (grp == activeGroup) { head.Set("groupActive", "1"); }
+            sideMenu.Add(head);
+
+            List<MenuNode> topInGrp = new List<MenuNode>();
+            List<string> secOrder = new List<string>();
+            for (int i = 0; i < nodes.Count; i = i + 1) {
+                MenuNode n = nodes[i];
+                if (n.Group() != grp) { continue; }
+                string par = parentMap.Get(n.Path());
+                if (par.Length > 0) { continue; }
+                topInGrp.Add(n);
+                string sec = secMap.Get(n.Path());
+                if (sec.Length > 0) {
+                    bool sSeen = false;
+                    for (int k = 0; k < secOrder.Count; k = k + 1) {
+                        if (secOrder[k] == sec) { sSeen = true; break; }
+                    }
+                    if (!sSeen) { secOrder.Add(sec); }
+                }
+            }
+
+            bool showSecLabels = secOrder.Count >= 2;
+            List<string> buckets = new List<string>();
+            for (int si = 0; si < secOrder.Count; si = si + 1) { buckets.Add(secOrder[si]); }
+            buckets.Add("");
+
+            for (int bi = 0; bi < buckets.Count; bi = bi + 1) {
+                string bSec = buckets[bi];
+                bool emittedSec = false;
+                for (int ti = 0; ti < topInGrp.Count; ti = ti + 1) {
+                    MenuNode tn = topInGrp[ti];
+                    string tp = tn.Path();
+                    string tSec = secMap.Get(tp);
+                    if (bSec.Length > 0) {
+                        if (tSec != bSec) { continue; }
+                    } else {
+                        if (tSec.Length > 0) { continue; }
+                    }
+                    if (showSecLabels && bSec.Length > 0 && !emittedSec) {
+                        StrMap sm = new StrMap();
+                        sm.Set("section", bSec);
+                        sm.Set("itemGroup", grp);
+                        sideMenu.Add(sm);
+                        emittedSec = true;
+                    }
+                    StrMap rm = new StrMap();
+                    rm.Set("title", tn.Title());
+                    rm.Set("path", tp);
+                    rm.Set("icon", tn.Icon());
+                    rm.Set("itemGroup", grp);
+                    if (tn.Active() || tp == activeParentPath) { rm.Set("active", "active"); }
+                    sideMenu.Add(rm);
+
+                    for (int ci = 0; ci < nodes.Count; ci = ci + 1) {
+                        MenuNode cn = nodes[ci];
+                        if (cn.Group() != grp) { continue; }
+                        if (parentMap.Get(cn.Path()) != tp) { continue; }
+                        StrMap cm = new StrMap();
+                        cm.Set("title", cn.Title());
+                        cm.Set("path", cn.Path());
+                        cm.Set("icon", cn.Icon());
+                        cm.Set("itemGroup", grp);
+                        cm.Set("isChild", "1");
+                        if (cn.Active()) { cm.Set("active", "active"); }
+                        sideMenu.Add(cm);
+                    }
+                }
+            }
+        }
+    }
+
+    public static string GroupIcon(string groupName, string fallback) {
+        if (groupName == "工作台" || groupName == "数据看板") { return "mdi:gauge"; }
+        if (groupName == "媒体库") { return "mdi:folder-multiple-image"; }
+        if (groupName == "系统集成" || groupName == "系统管理") { return "mdi:cog"; }
+        if (groupName == "组织与权限") { return "mdi:shield-account"; }
+        if (groupName == "配置与集成") { return "mdi:cog"; }
+        if (groupName == "运行与研发" || groupName == "开发工具") { return "mdi:chart-line"; }
+        if (groupName == "SaaS 平台") { return "mdi:domain"; }
+        return fallback != null && fallback.Length > 0 ? fallback : "mdi:antenna";
     }
 
     private static List<MenuNode> DedupNodes(List<MenuNode> nodes) {
@@ -260,8 +553,8 @@ public class MenuService {
     }
 
     /* 登录后默认落地页：该账号可到达的第一个菜单项。 */
-    public static async string LandingFor(WebApp app, string uid, IDbConnection db = null) {
-        List<MenuNode> nodes = await ForUser(app, uid, "", db);
+    public static async string LandingFor(WebApp app, string uid, IDbConnection db = null, TenantScope scope = null) {
+        List<MenuNode> nodes = await ForUser(app, uid, "", db, scope);
         if (nodes.Count == 0) { return ""; }
         return nodes[0].Path();
     }

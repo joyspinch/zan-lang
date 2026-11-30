@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Data;
 using System.Data.Orm;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
 using Zan.Web.Core;
 using Zan.Web.Dao;
 using Zan.Web.Model;
@@ -9,6 +12,7 @@ using Zan.Web.Model;
 namespace Zan.Web.Security;
 
 public class AuthUser {
+    private static const string RecoveryAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     /* 可登录账号的状态值。*/
     public static const int Active = 1;
 
@@ -62,6 +66,10 @@ public class AuthUser {
         return await new SysUserDao().ByUsername(username);
     }
 
+    public static async SysUser ByUsernameInTenant(int tenantId, string username) {
+        return await new SysUserDao().ByTenantUsername(tenantId, username);
+    }
+
     public static async SysUser ById(string uid) {
         int id = ToInt(uid);
         if (id <= 0) { return null; }
@@ -69,20 +77,81 @@ public class AuthUser {
     }
 
     /* 校验密码并发放 Cookie token；"" = 拒绝，调用方不得区分失败原因
-       （限流、无此账号、密码错误同答空串）。爆破限流按账号记失败，
-       达阈值锁到窗口滑出（LoginThrottle）。*/
+       （限流、无此账号、密码错误同答空串）。爆破限流按 (tenantId, username) 记失败。 */
     public static async string Login(string username, string password) {
-        if (!LoginThrottle.Allowed(username)) { return ""; }
-        SysUser row = await ByUsername(username);
-        if (row == null || row.status != Active) {
-            LoginThrottle.Fail(username);
+        return await LoginInTenant(0, username, password);
+    }
+
+    public static async string LoginInTenant(int tenantId, string username, string password) {
+        return await LoginInTenant(tenantId, username, password, "", "");
+    }
+
+    /* 完整登录入口：支持跨 Worker/节点共享限流（账号 + IP 双维）与 TOTP MFA 强校验（含单密码框 Append-Mode 兼容：密码,6位动态码）。 */
+    public static async string LoginInTenant(int tenantId, string username, string password,
+                                             string clientIp, string totpCode) {
+        if (!await LoginThrottle.AllowedInTenantAsync(tenantId, username)) { return ""; }
+        if (clientIp != null && clientIp.Length > 0 && !await LoginThrottle.AllowedIpAsync(clientIp)) { return ""; }
+        SysUser row = await ByUsernameInTenant(tenantId, username);
+        if (row == null || row.status != Active || row.userType != 0) {
+            await LoginThrottle.FailInTenantAsync(tenantId, username);
+            if (clientIp != null && clientIp.Length > 0) { await LoginThrottle.FailIpAsync(clientIp); }
             return "";
         }
-        if (!Verify(password, row.passwordHash)) {
-            LoginThrottle.Fail(username);
+        string effectivePass = password != null ? password : "";
+        string effectiveTotp = totpCode != null ? totpCode.Trim() : "";
+        if (row.mfaEnabled == 1 && effectiveTotp.Length == 0 && effectivePass.Length > 7) {
+            int sepIdx = effectivePass.Length - 7;
+            char sep = effectivePass[sepIdx];
+            if (sep == ',' || sep == ':') {
+                string tail6 = effectivePass.Substring(sepIdx + 1);
+                bool allDigits = tail6.Length == 6;
+                for (int di = 0; di < tail6.Length; di = di + 1) {
+                    char dc = tail6[di];
+                    if (dc < '0' || dc > '9') { allDigits = false; break; }
+                }
+                if (allDigits && !Verify(effectivePass, row.passwordHash)) {
+                    effectivePass = effectivePass.Substring(0, sepIdx);
+                    effectiveTotp = tail6;
+                }
+            }
+            if (effectiveTotp.Length == 0 && effectivePass.Length > 9) {
+                int sepIdx8 = effectivePass.Length - 9;
+                char sep8 = effectivePass[sepIdx8];
+                if (sep8 == ',' || sep8 == ':') {
+                    string tail8 = effectivePass.Substring(sepIdx8 + 1);
+                    bool allAlnum = tail8.Length == 8;
+                    for (int ai = 0; ai < tail8.Length; ai = ai + 1) {
+                        char ac = tail8[ai];
+                        bool okc = (ac >= '0' && ac <= '9') || (ac >= 'A' && ac <= 'Z') || (ac >= 'a' && ac <= 'z');
+                        if (!okc) { allAlnum = false; break; }
+                    }
+                    if (allAlnum && !Verify(effectivePass, row.passwordHash)) {
+                        effectivePass = effectivePass.Substring(0, sepIdx8);
+                        effectiveTotp = tail8;
+                    }
+                }
+            }
+        }
+        if (!Verify(effectivePass, row.passwordHash)) {
+            await LoginThrottle.FailInTenantAsync(tenantId, username);
+            if (clientIp != null && clientIp.Length > 0) { await LoginThrottle.FailIpAsync(clientIp); }
             return "";
+        }
+        if (row.mfaEnabled == 1) {
+            string secret = SettingsCrypto.Decrypt(row.mfaSecretEnc);
+            bool mfaOk = secret.Length > 0 && Totp.Verify(secret, effectiveTotp, WebApp.NowSeconds());
+            if (!mfaOk) {
+                mfaOk = await ConsumeRecoveryCodeAsync(row, effectiveTotp);
+            }
+            if (!mfaOk) {
+                await LoginThrottle.FailInTenantAsync(tenantId, username);
+                if (clientIp != null && clientIp.Length > 0) { await LoginThrottle.FailIpAsync(clientIp); }
+                return "";
+            }
         }
         Dictionary<string, string> claims = new Dictionary<string, string>();
+        claims["cid"] = Convert.ToString(row.tenantId);
+        claims["acid"] = Convert.ToString(row.tenantId);
         if (MvcHooks.HasLoginGuards() || MvcHooks.HasLoginEvents() || MvcHooks.HasTokenClaimHooks()) {
             IDbConnection db = await Lease();
             if (db == null) {
@@ -107,9 +176,97 @@ public class AuthUser {
                 }
             }
         }
-        LoginThrottle.Clear(username);
+        await LoginThrottle.ClearInTenantAsync(tenantId, username);
         return AuthToken.Issue(Convert.ToString(row.id), row.tokenVersion,
             WebApp.NowSeconds(), claims);
+    }
+
+    public static List<string> GenerateRecoveryCodes(int count) {
+        int n = count > 0 ? count : 8;
+        List<string> codes = new List<string>();
+        for (int i = 0; i < n; i = i + 1) {
+            byte[] raw = RandomNumberGenerator.GetBytes(8);
+            StringBuilder sb = new StringBuilder();
+            for (int j = 0; j < 8; j = j + 1) {
+                int idx = (int)raw[j] & 31;
+                sb.Append(RecoveryAlphabet.Substring(idx, 1));
+            }
+            codes.Add(sb.ToString());
+        }
+        return codes;
+    }
+
+    public static string HashRecoveryCode(string code) {
+        if (code == null) { return ""; }
+        string norm = code.Trim().ToUpper().Replace("-", "").Replace(" ", "");
+        if (norm.Length == 0) { return ""; }
+        byte[] digest = Sha256.Hash(norm, norm.Length);
+        if (digest == null || digest.Length < 32) { return ""; }
+        return Hex.Encode(digest, 32).ToLower();
+    }
+
+    public static string HashRecoveryCodesCsv(List<string> codes) {
+        if (codes == null || codes.Count == 0) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < codes.Count; i = i + 1) {
+            string h = HashRecoveryCode(codes[i]);
+            if (h.Length == 64) {
+                if (sb.Length > 0) { sb.Append(","); }
+                sb.Append(h);
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static async bool ConsumeRecoveryCodeAsync(SysUser row, string inputCode) {
+        if (row == null || row.id <= 0 || row.mfaRecoveryHashes == null || row.mfaRecoveryHashes.Length == 0) {
+            return false;
+        }
+        string targetHash = HashRecoveryCode(inputCode);
+        if (targetHash.Length != 64) { return false; }
+
+        string oldCsv = row.mfaRecoveryHashes;
+        List<string> parts = oldCsv.Split(',');
+        bool matched = false;
+        StringBuilder remaining = new StringBuilder();
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            string h = parts[i].Trim().ToLower();
+            if (h.Length == 0) { continue; }
+            if (!matched && AuthToken.Equal(h, targetHash)) {
+                matched = true;
+                continue;
+            }
+            if (remaining.Length > 0) { remaining.Append(","); }
+            remaining.Append(h);
+        }
+        if (!matched) { return false; }
+
+        IDbConnection db = await Lease();
+        if (db == null) { return false; }
+        try {
+            int uid = row.id;
+            string nextCsv = remaining.ToString();
+            int aff = await db.Update<SysUser>()
+                .Set(a => a.mfaRecoveryHashes, nextCsv)
+                .Set(a => a.updatedAt, WebApp.NowSeconds())
+                .Where(a => a.id == uid && a.mfaRecoveryHashes == oldCsv)
+                .ExecuteAffrowsAsync();
+            if (aff == 1) {
+                row.mfaRecoveryHashes = nextCsv;
+                return true;
+            }
+            return false;
+        } finally {
+            Give(db);
+        }
+    }
+
+    /* 判断已核验密码正确的账号是否因尚未提交 TOTP 动态码而需要二阶段 MFA 挑战。 */
+    public static async bool NeedsMfaChallenge(int tenantId, string username, string password) {
+        if (username == null || username.Length == 0 || password == null || password.Length == 0) { return false; }
+        SysUser row = await ByUsernameInTenant(tenantId, username);
+        if (row == null || row.status != Active || row.userType != 0 || row.mfaEnabled != 1) { return false; }
+        return Verify(password, row.passwordHash);
     }
 
     /* 认证以数据库中的持久化版本与状态为准，不使用进程内短 TTL 缓存。 */
@@ -129,7 +286,7 @@ public class AuthUser {
     public static void Forget(string uid) {
         ForgetLocal(uid);
         if (ClusterBus.Enabled()) {
-            ClusterBus.PublishEvictUser(uid);
+            Task.Spawn(ClusterBus.PublishEvictUser(uid));
         }
     }
 
@@ -141,7 +298,7 @@ public class AuthUser {
     public static void ForgetAll() {
         ForgetAllLocal();
         if (ClusterBus.Enabled()) {
-            ClusterBus.PublishEvictAll();
+            Task.Spawn(ClusterBus.PublishEvictAll());
         }
     }
 
@@ -153,7 +310,7 @@ public class AuthUser {
         try {
             await PermTable.LoadRolesWithRetry(ZanSql.FromConnection(db), Orm());
         } finally {
-            if (ClusterBus.Enabled()) { ClusterBus.PublishRolesChanged(); }
+            if (ClusterBus.Enabled()) { Task.Spawn(ClusterBus.PublishRolesChanged()); }
         }
     }
 
@@ -161,7 +318,7 @@ public class AuthUser {
         try {
             await PermTable.LoadRoles(roles, grants);
         } finally {
-            if (ClusterBus.Enabled()) { ClusterBus.PublishRolesChanged(); }
+            if (ClusterBus.Enabled()) { Task.Spawn(ClusterBus.PublishRolesChanged()); }
         }
     }
 
@@ -242,7 +399,7 @@ public class AuthUser {
         }
     }
 
-    /* 账号已启用的角色（自身 + 所在部门），输出 ",3,7,"。*/
+    /* 账号已启用的角色（自身 + 所在启用部门 + 开启 inheritChildren 的启用上级部门），输出 ",3,7,"。*/
     private static async string RoleIds(IDbConnection db, SysUser me) {
         List<int> roleIds = new List<int>();
         List<SysUserRole> mine = await db.Select<SysUserRole>()
@@ -252,20 +409,36 @@ public class AuthUser {
         }
         int dept = me.departmentId;
         if (dept > 0) {
-            SysDepartment d = await db.Select<SysDepartment>().Where(a => a.id == dept).FirstAsync();
-            if (d != null && d.status == 1) {
-                List<SysDepartmentRole> byDept = await db.Select<SysDepartmentRole>()
-                    .Where(a => a.departmentId == dept).ToListAsync();
-                for (int i = 0; i < byDept.Count; i = i + 1) {
-                    AddId(roleIds, byDept[i].roleId);
+            List<SysDepartment> allDepts = await db.Select<SysDepartment>()
+                .Where(a => a.tenantId == me.tenantId && a.status == 1).ToListAsync();
+            List<int> visited = new List<int>();
+            int curId = dept;
+            bool isDirect = true;
+            while (curId > 0 && !HasId(visited, curId)) {
+                visited.Add(curId);
+                SysDepartment cur = null;
+                for (int i = 0; i < allDepts.Count; i = i + 1) {
+                    if (allDepts[i].id == curId) { cur = allDepts[i]; break; }
                 }
+                if (cur == null) { break; }
+                int dId = cur.id;
+                List<SysDepartmentRole> byDept = await db.Select<SysDepartmentRole>()
+                    .Where(a => a.departmentId == dId).ToListAsync();
+                for (int i = 0; i < byDept.Count; i = i + 1) {
+                    if (isDirect || byDept[i].inheritChildren == 1) {
+                        AddId(roleIds, byDept[i].roleId);
+                    }
+                }
+                curId = cur.parentId;
+                isDirect = false;
             }
         }
         if (roleIds.Count == 0) { return ""; }
 
         StringBuilder outp = new StringBuilder();
         outp.Append(",");
-        List<SysRole> roles = await db.Select<SysRole>().ToListAsync();
+        List<SysRole> roles = await db.Select<SysRole>()
+            .Where(a => a.tenantId == me.tenantId).ToListAsync();
         for (int i = 0; i < roles.Count; i = i + 1) {
             SysRole r = roles[i];
             if (r.status != 1 || !HasId(roleIds, r.id)) { continue; }

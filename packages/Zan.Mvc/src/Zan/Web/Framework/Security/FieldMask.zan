@@ -1,0 +1,112 @@
+using System;
+using System.Collections.Generic;
+using System.Data;
+using Zan.Web;
+using Zan.Web.Core;
+using Zan.Web.Model;
+using Zan.Web.Services;
+
+namespace Zan.Web.Security;
+
+/* 字段级动态脱敏策略结果：按当前请求租户策略 + 登录用户角色/权限位即时计算。 */
+public class FieldMaskPolicy {
+    public bool enabled = false;
+    public bool maskPhone = false;
+    public bool maskEmail = false;
+    public bool maskBank = false;
+    public bool maskSalary = false;
+    public bool maskCost = false;
+}
+
+/* 字段级动态脱敏策略引擎（Field-Level Masking & Write-Back Guard）：
+   - 平台/租户超管（isSuper == 1）豁免脱敏；
+   - 配置 security.fieldMask.exemptExport=1 时，拥有当前模块 PermBit.Export 或 PermBit.Audit 权限位者豁免；
+   - KeepIfMasked() 防止前端把脱敏回显值（含 **** / ***）原样回写覆盖库内真实明文。 */
+public class FieldMask {
+    public static async FieldMaskPolicy ResolveForAsync(IDbConnection db, int tenantId, SysUser me, int screenMask) {
+        FieldMaskPolicy p = new FieldMaskPolicy();
+        StrMap cfg = await Settings.AllForConn(db, tenantId);
+        string on = cfg.GetOr(SettingKeys.FieldMaskEnabled, "0").Trim();
+        if (on != "1") { return p; }
+        if (me != null && me.isSuper == 1) { return p; }
+        string exemptExport = cfg.GetOr(SettingKeys.FieldMaskExemptExport, "1").Trim();
+        int privBits = (int)PermBit.Export | (int)PermBit.Audit;
+        if (exemptExport != "0" && (screenMask & privBits) != 0) {
+            return p;
+        }
+        p.enabled = true;
+        string rawFields = cfg.GetOr(SettingKeys.FieldMaskFields, "phone,email,bank,salary,cost").Trim().ToLower();
+        if (rawFields.Length == 0) { rawFields = "phone,email,bank,salary,cost"; }
+        string padded = "," + rawFields.Replace(" ", "") + ",";
+        p.maskPhone = padded.Contains(",phone,") || padded.Contains(",all,");
+        p.maskEmail = padded.Contains(",email,") || padded.Contains(",all,");
+        p.maskBank = padded.Contains(",bank,") || padded.Contains(",all,");
+        p.maskSalary = padded.Contains(",salary,") || padded.Contains(",all,");
+        p.maskCost = padded.Contains(",cost,") || padded.Contains(",all,");
+        return p;
+    }
+
+    public static string Phone(string raw) {
+        if (raw == null) { return ""; }
+        string s = raw.Trim();
+        if (s.Length == 0 || s == "—" || s == "-") { return raw; }
+        if (s.Length >= 7) {
+            return s.Substring(0, 3) + "****" + s.Substring(s.Length - 4);
+        }
+        if (s.Length >= 3) {
+            return s.Substring(0, 1) + "***" + s.Substring(s.Length - 1);
+        }
+        return "***";
+    }
+
+    public static string Email(string raw) {
+        if (raw == null) { return ""; }
+        string s = raw.Trim();
+        if (s.Length == 0 || s == "—" || s == "-") { return raw; }
+        int at = s.IndexOf("@");
+        if (at <= 0) { return Phone(s); }
+        string local = s.Substring(0, at);
+        string domain = s.Substring(at);
+        if (local.Length <= 1) { return "*" + domain; }
+        if (local.Length <= 2) { return local.Substring(0, 1) + "***" + domain; }
+        return local.Substring(0, 2) + "***" + domain;
+    }
+
+    public static string BankCard(string raw) {
+        if (raw == null) { return ""; }
+        string s = raw.Trim();
+        if (s.Length == 0 || s == "—" || s == "-") { return raw; }
+        if (s.Length <= 4) { return "****"; }
+        return "**** **** " + s.Substring(s.Length - 4);
+    }
+
+    public static string ContactMix(string raw) {
+        if (raw == null) { return ""; }
+        string s = raw.Trim();
+        if (s.Length == 0 || s == "—" || s == "-") { return raw; }
+        if (s.Contains("@")) { return Email(s); }
+        if (s.Length >= 7) {
+            return s.Substring(0, s.Length > 8 ? 3 : 1) + "****" + s.Substring(s.Length - 4);
+        }
+        return "***";
+    }
+
+    public static string Amount(string raw) {
+        if (raw == null || raw.Trim().Length == 0 || raw == "—") { return raw; }
+        return "***";
+    }
+
+    public static bool LooksMasked(string val) {
+        if (val == null) { return false; }
+        string s = val.Trim();
+        if (s.Length == 0) { return false; }
+        return s == "***" || s == "****" || s.Contains("****") || s.Contains("***@");
+    }
+
+    public static string KeepIfMasked(string incoming, string existing) {
+        if (LooksMasked(incoming)) {
+            return existing != null ? existing : "";
+        }
+        return incoming != null ? incoming : "";
+    }
+}

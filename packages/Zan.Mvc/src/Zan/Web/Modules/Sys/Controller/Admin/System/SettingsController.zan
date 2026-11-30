@@ -2,6 +2,7 @@ using System;
 using System.Data;
 using System.Data.Orm;
 using System.Json;
+using System.Net.External;
 using System.Web;
 using Zan.Web.AdminUi;
 using Zan.Web.Ai;
@@ -14,10 +15,27 @@ using Zan.Web;
 
 namespace Zan.Web.Admin.System;
 
-/* /admin/system/settings 站点设置：标题、关键词、ICP 备案号等公开站须自报的内容；表单由行自身生成（各带标签、分组、类型、顺序），故增一项即一行，无需改此屏或模板。 */
+/* /admin/system/settings 站点设置：标题、关键词、ICP 备案号等公开站须自报的内容；表单由行自身生成（各带标签、分组、类型、顺序），支持多租户覆写与 Boot/MvcHooks 扩展钩子。 */
 [Custom(Authorization = CustomAuthorization.Grant, Group = "系统管理", GroupOrder = 90)]
 [Description("站点设置")]
 public class SettingsController : AdminController {
+    private static bool IsTenantIdentityKey(string name) {
+        if (name == null) { return false; }
+        if (name.StartsWith("site.") && name != SettingKeys.SiteTimezone && name != SettingKeys.SiteLanguage) {
+            return true;
+        }
+        return Boot.IsTenantIdentitySetting(name);
+    }
+
+    private static bool LooksLikeEmail(string raw) {
+        if (raw == null) { return false; }
+        string s = raw.Trim();
+        if (s.Length == 0 || s.Length > 128) { return false; }
+        if (s.Contains("\r") || s.Contains("\n") || s.Contains(" ")) { return false; }
+        int at = s.IndexOf("@");
+        return at > 0 && s.IndexOf(".", at) > at + 1;
+    }
+
     [HttpGet]
     [Custom(IsMenu = true, Icon = "mdi:cog", Perm = PermBit.View)]
     [Description("站点设置")]
@@ -30,14 +48,53 @@ public class SettingsController : AdminController {
     [Description("站点设置表单配置")]
     public async void Conf() {
         if (!this.DataReady()) { return; }
-        List<SysSiteSetting> all = await this.SysSiteSetting.All();
+        int tenantId = this.TenantId();
+        List<SysSiteSetting> baseRows = await this.SysSiteSetting.AllInTenant(0);
         List<SysSiteSetting> rows = new List<SysSiteSetting>();
-        for (int i = 0; i < all.Count; i = i + 1) {
-            if (all[i].groupName == "adminui") { continue; }
-            rows.Add(all[i]);
+        Dictionary<string, string> overrides = new Dictionary<string, string>();
+        if (tenantId > 0) {
+            List<SysSiteSetting> tenantRows = await this.SysSiteSetting.AllInTenant(tenantId);
+            for (int i = 0; i < tenantRows.Count; i = i + 1) {
+                overrides[tenantRows[i].name] = tenantRows[i].value;
+            }
         }
-        bool aiReady = await Ai.Ready();
-        string mailHost = await Settings.Get(SettingKeys.MailHost, "");
+        for (int i = 0; i < baseRows.Count; i = i + 1) {
+            SysSiteSetting s = baseRows[i];
+            if (s.groupName == "adminui") { continue; }
+            if (tenantId > 0 && (s.name == SettingKeys.GenRoot || s.name == SettingKeys.SiteAnalytics || Boot.ShouldHideTenantSetting(s.name))) { continue; }
+            if (tenantId <= 0 && Boot.ShouldHidePlatformSetting(s.name)) { continue; }
+            SysSiteSetting item = new SysSiteSetting();
+            item.id = s.id;
+            item.tenantId = tenantId;
+            item.name = s.name;
+            item.groupName = s.groupName;
+            item.label = s.label;
+            item.kind = s.kind;
+            item.tip = s.tip;
+            item.sortOrder = s.sortOrder;
+            bool isIdentityKey = IsTenantIdentityKey(s.name);
+            string ov = "";
+            if (tenantId > 0) {
+                string fb = Boot.GetTenantSettingFallback(s.name);
+                if (overrides.TryGetValue(s.name, out ov)) {
+                    item.value = ov;
+                } else if (fb.Length > 0) {
+                    item.value = fb;
+                } else if (s.kind == "password") {
+                    item.value = "";
+                } else {
+                    item.value = isIdentityKey ? "" : s.value;
+                }
+            } else {
+                item.value = s.value;
+            }
+            rows.Add(item);
+        }
+
+        bool aiReady = await Ai.ReadyFor(tenantId);
+        string mailHost = await Settings.GetFor(tenantId, SettingKeys.MailHost, "");
+        string storageDrv = Cfg.Storage.driver != null ? Cfg.Storage.driver.Trim().ToLower() : "local";
+        bool s3Mode = storageDrv == "s3";
         List<AiVendor> vendors = Ai.Vendors();
 
         List<string> groups = new List<string>();
@@ -58,6 +115,7 @@ public class SettingsController : AdminController {
         w.WriteProperty("subtitle", "按分组管理站点、AI 与邮件等系统参数，修改后即时生效");
         w.WriteProperty("submitUrl", "save");
         w.WriteProperty("submitAllTabs", false);
+        w.WriteProperty("isTenantSettings", tenantId > 0);
 
         w.WritePropertyName("summary");
         w.WriteStartArray();
@@ -71,6 +129,16 @@ public class SettingsController : AdminController {
         w.WriteProperty("value", mailHost.Length > 0 ? "已配置" : "未配置");
         w.WriteProperty("tone", mailHost.Length > 0 ? "success" : "default");
         w.WriteEndObject();
+        if (tenantId <= 0) {
+            w.WriteStartObject();
+            w.WriteProperty("label", "对象存储");
+            w.WriteProperty("value", s3Mode ? ("S3 (" + Cfg.Storage.bucket + ")") : "本地磁盘");
+            w.WriteProperty("tone", s3Mode ? "success" : "default");
+            w.WriteEndObject();
+        }
+        if (MvcHooks.HasSettingsSummaryHooks()) {
+            await MvcHooks.RunSettingsSummaryHooks(this.Held(), tenantId, w);
+        }
         w.WriteEndArray();
 
         w.WritePropertyName("tabs");
@@ -109,17 +177,22 @@ public class SettingsController : AdminController {
                 w.WriteEndArray();
             }
 
-            if (hasMail) {
+            if (hasMail || MvcHooks.HasSettingsTabActionHooks()) {
                 w.WritePropertyName("actions");
                 w.WriteStartArray();
-                w.WriteStartObject();
-                w.WriteProperty("label", "发送测试邮件");
-                w.WriteProperty("url", "mailtest");
-                w.WriteProperty("type", "info");
-                w.WriteProperty("promptField", "to");
-                w.WriteProperty("promptLabel", "收件邮箱地址");
-                w.WriteProperty("promptPlaceholder", "name@example.com");
-                w.WriteEndObject();
+                if (hasMail) {
+                    w.WriteStartObject();
+                    w.WriteProperty("label", "发送测试邮件");
+                    w.WriteProperty("url", "mailtest");
+                    w.WriteProperty("type", "info");
+                    w.WriteProperty("promptField", "to");
+                    w.WriteProperty("promptLabel", "收件邮箱地址");
+                    w.WriteProperty("promptPlaceholder", "name@example.com");
+                    w.WriteEndObject();
+                }
+                if (MvcHooks.HasSettingsTabActionHooks()) {
+                    await MvcHooks.RunSettingsTabActionHooks(this.Held(), tenantId, g, w);
+                }
                 w.WriteEndArray();
             }
 
@@ -175,41 +248,155 @@ public class SettingsController : AdminController {
     [Custom(Perm = PermBit.Update)]
     [Description("保存站点设置")]
     public async void Save() {
-        List<SysSiteSetting> rows = await this.SysSiteSetting.All();
-        /* 先校验外呼目标，避免前面的普通设置已写入后才拒绝请求。 */
-        for (int i = 0; i < rows.Count; i = i + 1) {
-            SysSiteSetting s = rows[i];
-            if (s.name != SettingKeys.AiBaseUrl || !this.HasInAny(s.name)) { continue; }
-            string endpoint = this.InAny(s.name);
-            if (endpoint.Length > 0 && !AiEndpointPolicy.IsAllowed(endpoint)) {
-                this.Fail(400, "0004", "AI 接口地址不在允许列表");
+        int tenantId = this.TenantId();
+        List<SysSiteSetting> baseRows = await this.SysSiteSetting.AllInTenant(0);
+        /* 先校验外呼目标与媒体/邮箱格式，避免前面的普通设置已写入后才拒绝请求。 */
+        for (int i = 0; i < baseRows.Count; i = i + 1) {
+            SysSiteSetting s = baseRows[i];
+            if (!this.HasInAny(s.name)) { continue; }
+            string rawVal = this.InAny(s.name).Trim();
+            if (s.name == SettingKeys.AiBaseUrl) {
+                if (rawVal.Length > 0 && !AiEndpointPolicy.IsAllowed(rawVal)) {
+                    this.Fail(400, "0004", "AI 接口地址不在允许列表");
+                    return;
+                }
+            } else if (s.name == SettingKeys.MailFrom) {
+                if (rawVal.Length > 0 && !LooksLikeEmail(rawVal)) {
+                    this.Fail(400, "0004", s.label + "格式不正确");
+                    return;
+                }
+            } else if (s.name == SettingKeys.MailHost) {
+                if (rawVal.Length > 0) {
+                    bool allowLocalMail = Environment.GetEnvironmentVariable("ZAN_MAIL_ALLOW_LOCAL") == "1"
+                        && rawVal == "127.0.0.1";
+                    if (!allowLocalMail) {
+                        ExternalTarget mt = ExternalTarget.Parse("https://" + rawVal);
+                        if (mt == null || !ExternalTargetPolicy.IsAllowedTarget(mt, false, false)) {
+                            this.Fail(400, "0004", "SMTP 主机仅支持公网域名或公网 IP（禁止回环与内网地址）");
+                            return;
+                        }
+                    }
+                }
+            } else if (s.name == SettingKeys.OidcIssuer || s.name == SettingKeys.OidcAuthorizeUrl
+                || s.name == SettingKeys.OidcTokenUrl || s.name == SettingKeys.OidcUserInfoUrl) {
+                if (rawVal.Length > 0 && !OidcService.IsAllowedEndpointUrl(rawVal)) {
+                    this.Fail(400, "0004", s.label + "仅支持公网 https:// 地址（禁止内网与回环地址）");
+                    return;
+                }
+            } else if (s.name == SettingKeys.MailPort) {
+                if (rawVal.Length > 0) {
+                    int mp = Filter.ToInt(rawVal, 0);
+                    bool allowLocalPort = Environment.GetEnvironmentVariable("ZAN_MAIL_ALLOW_LOCAL") == "1";
+                    if (allowLocalPort) {
+                        if (mp < 1 || mp > 65535) {
+                            this.Fail(400, "0004", "SMTP 端口无效");
+                            return;
+                        }
+                    } else if (mp != 25 && mp != 465 && mp != 587 && mp != 2525) {
+                        this.Fail(400, "0004", "SMTP 端口仅支持 25 / 465 / 587 / 2525");
+                        return;
+                    }
+                }
+            }
+            if (MvcHooks.HasSettingsValidateHooks()) {
+                string hookErr = await MvcHooks.RunSettingsValidateHooks(s, rawVal);
+                if (hookErr != null && hookErr.Length > 0) {
+                    this.Fail(400, "0004", hookErr);
+                    return;
+                }
             }
         }
         int changed = 0;
-        for (int i = 0; i < rows.Count; i = i + 1) {
-            SysSiteSetting s = rows[i];
-            if (!this.HasInAny(s.name)) { continue; }
-            string value = this.InAny(s.name);
-            /* 兼容传统表单隐藏伴字段 sw.<name> 与 JSON 布尔 true/false/1/0。 */
-            if (s.kind == "switch") {
-                if (this.HasIn("sw." + s.name)) {
-                    value = this.In("sw." + s.name) == "1" ? "1" : "0";
+        long now = WebApp.NowSeconds();
+        if (tenantId <= 0) {
+            for (int i = 0; i < baseRows.Count; i = i + 1) {
+                SysSiteSetting s = baseRows[i];
+                if (Boot.ShouldHidePlatformSetting(s.name) || !this.HasInAny(s.name)) { continue; }
+                string value = this.InAny(s.name);
+                /* 兼容传统表单隐藏伴字段 sw.<name> 与 JSON 布尔 true/false/1/0。 */
+                if (s.kind == "switch") {
+                    if (this.HasIn("sw." + s.name)) {
+                        value = this.In("sw." + s.name) == "1" ? "1" : "0";
+                    } else {
+                        string low = value.Trim().ToLower();
+                        value = (low == "1" || low == "true") ? "1" : "0";
+                    }
+                }
+                /* 空密钥字段表示保留原值；单字符 "-" 表示清除；非空密钥统一 AES-256-GCM 加密落库。 */
+                string storeValue = value;
+                if (s.kind == "password") {
+                    if (value.Length == 0) { continue; }
+                    if (value == "-") {
+                        value = "";
+                        storeValue = "";
+                    } else {
+                        if (value == SettingsCrypto.Decrypt(s.value) && SettingsCrypto.IsEncrypted(s.value)) { continue; }
+                        storeValue = SettingsCrypto.Encrypt(value);
+                    }
                 } else {
-                    string low = value.Trim().ToLower();
-                    value = (low == "1" || low == "true") ? "1" : "0";
+                    if (value == s.value) { continue; }
+                }
+                int id = s.id;
+                int _n = await this.SysSiteSetting.UpdateValueById(id, storeValue, now);
+                changed = changed + 1;
+            }
+            await Settings.InvalidateAsync(this.Held(), 0);
+        } else {
+            for (int i = 0; i < baseRows.Count; i = i + 1) {
+                SysSiteSetting s = baseRows[i];
+                if (s.groupName == "adminui" || s.name == SettingKeys.GenRoot || s.name == SettingKeys.SiteAnalytics || Boot.ShouldHideTenantSetting(s.name) || !this.HasInAny(s.name)) { continue; }
+                string value = this.InAny(s.name);
+                if (s.kind == "switch") {
+                    if (this.HasIn("sw." + s.name)) {
+                        value = this.In("sw." + s.name) == "1" ? "1" : "0";
+                    } else {
+                        string low = value.Trim().ToLower();
+                        value = (low == "1" || low == "true") ? "1" : "0";
+                    }
+                }
+                string storeValue = value;
+                if (s.kind == "password") {
+                    if (value.Length == 0) { continue; }
+                    if (value == "-") {
+                        value = "";
+                        storeValue = "";
+                    } else {
+                        storeValue = SettingsCrypto.Encrypt(value);
+                    }
+                }
+                SysSiteSetting cur = await this.SysSiteSetting.ByTenantName(tenantId, s.name);
+                if (cur != null) {
+                    if (s.kind == "password") {
+                        if (value == SettingsCrypto.Decrypt(cur.value) && (value.Length == 0 || SettingsCrypto.IsEncrypted(cur.value))) { continue; }
+                    } else if (value == cur.value) {
+                        continue;
+                    }
+                    int _n = await this.SysSiteSetting.UpdateValueById(cur.id, storeValue, now);
+                    changed = changed + 1;
+                } else {
+                    bool isIdentityKey = IsTenantIdentityKey(s.name);
+                    string fb = Boot.GetTenantSettingFallback(s.name);
+                    if (fb.Length > 0) {
+                        if (value == fb) { continue; }
+                    } else if (isIdentityKey ? value.Length == 0 : value == SettingsCrypto.Decrypt(s.value)) {
+                        continue;
+                    }
+                    SysSiteSetting ins = new SysSiteSetting();
+                    ins.tenantId = tenantId;
+                    ins.name = s.name;
+                    ins.value = storeValue;
+                    ins.groupName = s.groupName;
+                    ins.label = s.label;
+                    ins.kind = s.kind;
+                    ins.tip = s.tip;
+                    ins.sortOrder = s.sortOrder;
+                    ins.updatedAt = now;
+                    int _id = await this.SysSiteSetting.Insert(ins).ExecuteIdentityAsync();
+                    changed = changed + 1;
                 }
             }
-            /* 空密钥字段表示保留原值；单字符 "-" 表示清除。 */
-            if (s.kind == "password") {
-                if (value.Length == 0) { continue; }
-                if (value == "-") { value = ""; }
-            }
-            if (value == s.value) { continue; }
-            int id = s.id;
-            int _n = await this.SysSiteSetting.UpdateValueById(id, value, WebApp.NowSeconds());
-            changed = changed + 1;
+            await Settings.InvalidateAsync(this.Held(), tenantId);
         }
-        Settings.Forget();
         await this.Note("保存站点设置", "", true,
             Convert.ToString(changed) + " 项");
         this.Saved("站点设置已保存");
@@ -220,13 +407,64 @@ public class SettingsController : AdminController {
     [Custom(Perm = PermBit.Update)]
     [Description("发送测试邮件")]
     public async void MailTest() {
-        string to = this.InAny("to");
-        if (to.IndexOf("@") <= 0) { this.Fail(400, "0004", "请填写收件邮箱"); }
-        string site = await Settings.Get(SettingKeys.SiteTitle, "ZanWeb");
-        MailResult r = await Mailer.Send(to, site + " 邮件配置测试",
+        string to = this.InAny("to").Trim();
+        if (!LooksLikeEmail(to) || to.IndexOf("\r") >= 0 || to.IndexOf("\n") >= 0
+            || to.IndexOf("<") >= 0 || to.IndexOf(">") >= 0) {
+            this.Fail(400, "0004", "请填写合法的收件邮箱"); return;
+        }
+        int tenantId = this.TenantId();
+        string site = await Settings.GetFor(tenantId, SettingKeys.SiteTitle, Boot.DefaultSiteTitle());
+        MailResult r = await Mailer.SendFor(tenantId, to, site + " 邮件配置测试",
             "这是一封测试邮件，收到它说明 SMTP 配置可用。");
         await this.Note("发送测试邮件", to, r.ok, r.Message());
-        if (!r.ok) { this.Fail(502, "0502", r.Message()); }
+        if (!r.ok) { this.Fail(502, "0502", r.Message()); return; }
         this.Ok("测试邮件已发送");
+    }
+
+    /* 检测当前对象存储驱动（本地磁盘 / S3 兼容存储）与扩展模块配置就绪情况。 */
+    [HttpPost]
+    [Custom(Perm = PermBit.Update)]
+    [Description("检测对象存储与系统配置状态")]
+    public async void StorageTest() {
+        int tenantId = this.TenantId();
+        if (tenantId > 0) {
+            this.Fail(403, "0403", "仅平台全域管理员可执行底层基础设施自检");
+            return;
+        }
+        string drv = Cfg.Storage.driver != null ? Cfg.Storage.driver.Trim().ToLower() : "local";
+        string storageSummary = "本地磁盘 (wwwroot/uploads)";
+        if (drv == "s3") {
+            string ep = Cfg.Storage.endpoint != null ? Cfg.Storage.endpoint.Trim() : "";
+            string bucket = Cfg.Storage.bucket != null ? Cfg.Storage.bucket.Trim() : "";
+            string ak = Cfg.Storage.accessKey != null ? Cfg.Storage.accessKey.Trim() : "";
+            string sk = Cfg.Storage.secretKey != null ? Cfg.Storage.secretKey.Trim() : "";
+            if (ep.Length == 0 || bucket.Length == 0 || ak.Length == 0 || sk.Length == 0) {
+                this.Fail(400, "0004", "S3 存储驱动已启用但缺少 endpoint / bucket / accessKey / secretKey");
+                return;
+            }
+            ExternalTarget et = ExternalTarget.Parse(ep);
+            if (et == null || (!Cfg.Storage.allowPrivateEndpoint && !ExternalTargetPolicy.IsAllowedTarget(et, false, false))) {
+                this.Fail(400, "0004", "S3 存储 endpoint 格式非法或违反内网安全策略");
+                return;
+            }
+            storageSummary = "S3 兼容存储 (" + bucket + " @ " + ep + ")";
+        }
+
+        string extraSummary = MvcHooks.HasStorageTestHooks()
+            ? await MvcHooks.RunStorageTestHooks(this.Held())
+            : "";
+        string msg = extraSummary.Length > 0
+            ? ("自检通过：" + storageSummary + " | " + extraSummary)
+            : ("自检通过：" + storageSummary);
+
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("driver", drv);
+        w.WriteProperty("storage", storageSummary);
+        if (extraSummary.Length > 0) { w.WriteProperty("payment", extraSummary); }
+        w.WriteProperty("message", msg);
+        w.WriteEndObject();
+        await this.Note("存储与系统配置自检", drv, true, extraSummary.Length > 0 ? (storageSummary + " | " + extraSummary) : storageSummary);
+        AdminUiProtocol.Ok(this, w.ToString());
     }
 }

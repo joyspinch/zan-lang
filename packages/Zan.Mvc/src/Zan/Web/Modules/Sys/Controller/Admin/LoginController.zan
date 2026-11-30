@@ -27,11 +27,13 @@ public class LoginController : AdminController {
     [Route("/admin/login")]
     [Description("登录")]
     public void Index() {
+        TenantScope ts = this.Tenant();
+        string comp = OemBrand.LoopbackCompany(ts, this.In("company"));
         if (this.IsLogin()) {
-            this.Ctx().Redirect(Boot.SpaUrl());
+            this.Ctx().Redirect(OemBrand.WithCompanyQuery(Boot.SpaUrl(), comp));
             return;
         }
-        this.Ctx().Redirect(SpaLoginUrl());
+        this.Ctx().Redirect(OemBrand.WithCompanyQuery(SpaLoginUrl(), comp));
     }
 
     [HttpPost]
@@ -39,21 +41,32 @@ public class LoginController : AdminController {
     public async void Submit() {
         string user = this.InAny("user").Trim();
         if (user.Length == 0) { user = this.InAny("username").Trim(); }
+        if (user.Length == 0) { user = this.InAny("userName").Trim(); }
         string pass = this.InAny("pass");
         if (pass.Length == 0) { pass = this.InAny("password"); }
         if (user.Length == 0 || pass.Length == 0) {
             this.Fail(400, "0003", "请输入账号和密码");
             return;
         }
-        if (user.Length > 32 || pass.Length > 64) {
+        if (user.Length > 64 || pass.Length > 128) {
             this.Fail(422, "1003", "账号或密码超出长度限制");
             return;
         }
-        string token = await AuthUser.Login(user, pass);
+
+        TenantScope ts = this.Tenant();
+        int tenantId = ts.hostTenantId;
+        string clientIp = ClientIp.Of(this.Ctx());
+        string totp = this.InAny("totpCode").Trim();
+        string token = await AuthUser.LoginInTenant(tenantId, user, pass, clientIp, totp);
         if (token.Length == 0) {
-            string reason = LoginThrottle.Blocked(user)
-                ? "尝试过于频繁，请稍后再试" : "账号或密码不正确";
-            await RecordLogin(user, false, reason);
+            bool blocked = await LoginThrottle.BlockedInTenantAsync(tenantId, user)
+                || await LoginThrottle.BlockedIpAsync(clientIp);
+            string reason = blocked
+                ? "尝试过于频繁，请稍后再试"
+                : ((totp.Length == 0 && await AuthUser.NeedsMfaChallenge(tenantId, user, pass))
+                    ? "该账号已开启双因素认证，请填写 6 位动态验证码"
+                    : "账号、密码或动态验证码不正确");
+            await RecordLogin(tenantId, user, 0, false, reason);
             if (!AuthToken.Ready()) {
                 this.Fail(503, "1002",
                     "服务端未配置会话密钥：请在 config/app.json 的 [auth].secret（或环境变量 ZAN_AUTH_SECRET）填入至少 32 字符");
@@ -62,20 +75,28 @@ public class LoginController : AdminController {
             this.Fail(401, "1001", reason);
             return;
         }
-        await RecordLogin(user, true, "");
+
+        SysUser me = await AuthUser.ByUsernameInTenant(tenantId, user);
+        int userId = me != null ? me.id : 0;
+        await RecordLogin(tenantId, user, userId, true, "");
         this.Ctx().SetCookie(Cfg.Auth.cookieName, token, Cfg.Auth.ttlSeconds);
+
+        string redirect = OemBrand.WithCompanyQuery(
+            Boot.SpaUrl(), OemBrand.LoopbackCompany(ts, this.In("company")));
         JsonWriter w = new JsonWriter();
         w.WriteStartObject();
         w.WriteProperty("token", token);
-        w.WriteProperty("redirect", Boot.SpaUrl());
+        w.WriteProperty("redirect", redirect);
+        w.WriteProperty("tenantId", tenantId);
         w.WriteEndObject();
         this.Ctx().Api(Codes.Ok, "ok", w.ToString());
     }
 
-    private async void RecordLogin(string user, bool ok, string message) {
-        if (this.Held() == null) { return; }
+    private async Task RecordLogin(int tenantId, string user, int userId, bool ok, string message) {
+        if (!this.DbReady() || this.Held() == null) { return; }
         SysLoginLog row = new SysLoginLog();
-        row.userId = 0;
+        row.tenantId = tenantId;
+        row.userId = userId;
         row.username = user;
         row.ip = ClientIp.Of(this.Ctx());
         row.agent = this.Ctx().Header("User-Agent");
@@ -98,7 +119,7 @@ public class LoginController : AdminController {
            校验下一请求即落库；再让 cookie 过期完成本浏览器登出。 */
         if (this.IsLogin()) {
             int uid = Filter.ToInt(this.uid, 0);
-            if (uid > 0) {
+            if (uid > 0 && this.DbReady()) {
                 try {
                     int _n = await this.SysUser.BumpTokenVersion(uid);
                 } catch (Exception ex) {
@@ -107,8 +128,19 @@ public class LoginController : AdminController {
                 }
                 AuthUser.Forget(this.uid);
             }
+            if (MvcHooks.HasLogoutHooks()) {
+                await MvcHooks.RunLogoutHooks(this.DbReady() ? this.Held() : null, this.uid);
+            }
+        }
+        TenantScope ts = this.Tenant();
+        string loginUrl = SpaLoginUrl();
+        string comp = this.In("company");
+        if (ts != null && ts.userTenantId > 0) {
+            loginUrl = OemBrand.MerchantUrl(ts, loginUrl, comp);
+        } else {
+            loginUrl = OemBrand.WithCompanyQuery(loginUrl, OemBrand.LoopbackCompany(ts, comp));
         }
         this.Ctx().SetCookie(Cfg.Auth.cookieName, "", 0);
-        this.Ctx().Redirect(SpaLoginUrl());
+        this.Ctx().Redirect(loginUrl);
     }
 }

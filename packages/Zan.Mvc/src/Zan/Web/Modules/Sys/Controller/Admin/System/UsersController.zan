@@ -1,9 +1,9 @@
 using System;
 using System.Data;
 using System.Data.Orm;
+using System.Json;
 using System.Security.Cryptography;
 using System.Web;
-using System.Json;
 using Zan.Web.AdminUi;
 using Zan.Web.Core;
 using Zan.Web.Dao;
@@ -175,11 +175,14 @@ public class UsersController : AdminController {
         DataScope sc = await this.Scope();
         List<int> scoped = sc.Depts();
         int mine = sc.UserId();
+        int tenantId = this.TenantId();
 
-        int total = await this.SysUser.CountBy(conds, sc.ByDept(), scoped, sc.Mine(), mine);
-        List<SysUser> rows = await this.SysUser.PagedListBy(conds, sc.ByDept(), scoped, sc.Mine(), mine, q.Skip(), q.Limit());
-        List<SysDepartment> depts = await this.SysDepartment.All();
-        List<SysRole> roles = await this.SysRole.All();
+        int total = await this.SysUser.CountInTenant(
+            tenantId, conds, sc.ByDept(), scoped, sc.Mine(), mine);
+        List<SysUser> rows = await this.SysUser.PagedListInTenant(
+            tenantId, conds, sc.ByDept(), scoped, sc.Mine(), mine, q.Skip(), q.Limit());
+        List<SysDepartment> depts = await this.SysDepartment.AllInTenant(tenantId);
+        List<SysRole> roles = await this.SysRole.AllInTenant(tenantId);
         List<SysUserRole> links = await this.SysUserRole.ToListAsync();
 
         JsonWriter w = new JsonWriter();
@@ -210,6 +213,7 @@ public class UsersController : AdminController {
     public async void Edit() {
         int id = this.InAnyInt("id", 0);
         SysUser u = await this.Reach(id);
+        await this.EnsureManageableUser(u);
         JsonWriter w = new JsonWriter();
         w.WriteStartObject();
         w.WriteProperty("id", u.id);
@@ -228,8 +232,11 @@ public class UsersController : AdminController {
     [Description("账号表单配置")]
     public async void FormConf() {
         int id = this.InAnyInt("id", 0);
+        if (!await this.Can(id > 0 ? (int)PermBit.Update : (int)PermBit.Create)) {
+            this.Fail(403, "0403", "无操作权限"); return;
+        }
         DataScope sc = await this.Scope();
-        List<SysDepartment> depts = await this.SysDepartment.All();
+        List<SysDepartment> depts = await this.SysDepartment.AllInTenant(this.TenantId());
 
         JsonWriter w = new JsonWriter();
         w.WriteStartObject();
@@ -320,7 +327,7 @@ public class UsersController : AdminController {
     [Custom(Perm = PermBit.Update)]
     [Description("分配角色表单配置")]
     public async void RolesConf() {
-        List<SysRole> roles = await this.SysRole.All();
+        List<SysRole> roles = await this.SysRole.AllInTenant(this.TenantId());
         JsonWriter w = new JsonWriter();
         w.WriteStartObject();
         w.WriteProperty("title", "分配角色");
@@ -355,6 +362,7 @@ public class UsersController : AdminController {
     public async void RolesEdit() {
         int id = this.InAnyInt("id", 0);
         SysUser u = await this.Reach(id);
+        await this.EnsureManageableUser(u);
         List<SysUserRole> mine = await this.SysUserRole.Where(a => a.userId == u.id).ToListAsync();
         JsonWriter w = new JsonWriter();
         w.WriteStartObject();
@@ -411,6 +419,7 @@ public class UsersController : AdminController {
     public async void ScopesEdit() {
         int id = this.InAnyInt("id", 0);
         SysUser u = await this.Reach(id);
+        await this.EnsureManageableUser(u);
         List<SysUserScope> mine = await DataGrant.OfUser(this.Held(), u.id);
         List<GrantDomain> domains = DataGrant.All();
         JsonWriter w = new JsonWriter();
@@ -450,13 +459,35 @@ public class UsersController : AdminController {
             }
         }
         SysUser u = await this.Reach(id);
+        await this.EnsureManageableUser(u);
+        string field = this.InAny("field").Trim();
+        string val = this.InAny("value");
+        if (field == "departmentId") {
+            int deptId = Filter.ToInt(val, 0);
+            await this.Reachable(deptId);
+            await this.EnsureDeptRolesManageable(deptId);
+        }
+        if (field == "status" && Filter.ToInt(val, 1) != 1 && u.isSuper == 1) {
+            this.Fail(400, "0004", "超级管理员账号不能禁用");
+            return;
+        }
+        if (field == "status" && Filter.ToInt(val, 1) == 1 && u.status != 1) {
+            string quotaErr = await MvcHooks.RunTenantQuotaHooks(this.Held(), this.TenantId(), "users");
+            if (quotaErr != null && quotaErr.Length > 0) {
+                this.Fail(403, "0403", quotaErr);
+                return;
+            }
+        }
         List<int> allowed = new List<int>();
         allowed.Add(u.id);
-        await CrudOps.Field(this, ScreenDef(), "账号",
-            this.InAny("field").Trim(), this.InAny("value"), allowed);
+        await CrudOps.Field(this, ScreenDef(), "账号", field, val, allowed);
+        if (field == "status" && Filter.ToInt(val, 1) != 1) {
+            await this.Revoke(id);
+        } else if (field == "departmentId" || field == "status") {
+            AuthUser.Forget(Convert.ToString(id));
+        }
     }
 
-    /* 新建/编辑对话框；片段非页，列表不动、对话框覆盖其上。 */
     /* 一份声明：Form 渲染与 Save 校验同源（新增/编辑屏 = 声明 + 两动作）。
        部门选项由调用方查询传入（Save 校验用不到，传空列表即可）。 */
     private static FormPage UserForm(List<StrMap> deptRows) {
@@ -484,7 +515,7 @@ public class UsersController : AdminController {
         FormPage fp = UserForm(new List<StrMap>());
         fp.Id(Convert.ToString(id));
         string invalid = fp.Validate(this);
-        if (invalid.Length > 0) { this.Fail(400, "0004", invalid); }
+        if (invalid.Length > 0) { this.Fail(400, "0004", invalid); return; }
         string username = this.NeedAny("username", "账号");
         string nickname = this.InAny("nickname");
         string email = this.InAny("email");
@@ -492,15 +523,36 @@ public class UsersController : AdminController {
         int departmentId = this.InAnyInt("departmentId", 0);
         int status = this.InAnyInt("status", 1);
         string password = this.InAny("password");
+        if (id <= 0) {
+            string pwErr = PasswordPolicy.Validate(password);
+            if (pwErr.Length > 0) { this.Fail(400, "0004", pwErr); return; }
+        }
         if (status != 1) { status = 0; }
 
-        SysUser clash = await this.SysUser.ByUsername(username);
+        int tenantId = this.TenantId();
+        SysUser clash = await this.SysUser.ByTenantUsername(tenantId, username);
         if (clash != null && clash.id != id) {
             this.Fail(400, "0004", "账号 " + username + " 已存在");
+            return;
         }
         /* 两端皆校验：被编账号在 scope 内、归档到的部门也在——否则操作员可将账号移出自己范围。 */
-        if (id > 0) { SysUser _t = await this.Reach(id); }
+        if (id > 0) {
+            SysUser _t = await this.Reach(id);
+            await this.EnsureManageableUser(_t);
+            if (_t.isSuper == 1 && status == 0) {
+                this.Fail(400, "0004", "超级管理员账号不能禁用");
+                return;
+            }
+            if (status == 1 && _t.status != 1) {
+                string actQuotaErr = await MvcHooks.RunTenantQuotaHooks(this.Held(), tenantId, "users");
+                if (actQuotaErr != null && actQuotaErr.Length > 0) {
+                    this.Fail(403, "0403", actQuotaErr);
+                    return;
+                }
+            }
+        }
         await this.Reachable(departmentId);
+        await this.EnsureDeptRolesManageable(departmentId);
 
         if (id > 0) {
             int n = await this.SysUser.UpdateProfile(id, username, nickname, email, mobile, departmentId, status, WebApp.NowSeconds());
@@ -513,7 +565,15 @@ public class UsersController : AdminController {
             return;
         }
 
+        string quotaKey = status == 1 ? "users" : "users_directory";
+        string quotaErr = await MvcHooks.RunTenantQuotaHooks(this.Held(), tenantId, quotaKey);
+        if (quotaErr != null && quotaErr.Length > 0) {
+            this.Fail(403, "0403", quotaErr);
+            return;
+        }
+
         SysUser u = new SysUser();
+        u.tenantId = tenantId;
         u.username = username;
         u.nickname = nickname;
         u.email = email;
@@ -539,10 +599,13 @@ public class UsersController : AdminController {
         SysUser u = await this.Reach(id);
         if (u.isSuper == 1) {
             this.Fail(400, "0004", "超级管理员账号不能删除");
+            return;
         }
+        await this.EnsureManageableUser(u);
         SysUser me = await this.Admin();
         if (me != null && me.id == id) {
             this.Fail(400, "0004", "不能删除当前登录的账号");
+            return;
         }
         int n = await this.SysUser.Delete().Where(a => a.id == id).ExecuteAffrowsAsync();
         int _r = await this.SysUserRole.Delete().Where(a => a.userId == id).ExecuteAffrowsAsync();
@@ -562,7 +625,9 @@ public class UsersController : AdminController {
         SysUser u = await this.Reach(id);
         if (u.isSuper == 1 && status == 0) {
             this.Fail(400, "0004", "超级管理员账号不能禁用");
+            return;
         }
+        await this.EnsureManageableUser(u);
         int n = await this.SysUser.SetStatus(id, status);
         if (status == 0) { await this.Revoke(id); }
         AuthUser.Forget(Convert.ToString(id));
@@ -573,9 +638,6 @@ public class UsersController : AdminController {
         this.Saved("账号已禁用，其登录状态同时失效");
     }
 
-    /* 批量启禁：工具栏对勾选行一次提交（ids=1,2,3）。越权行零容忍——
-       名单里有超管或（禁用时的）本人即整体拒绝，不做"能做多少做多少"
-       的部分成功，避免操作者误以为全部生效。 */
     /* 批量操作：工具栏对勾选行一次提交（ids=1,2,3），value 空=删除、
        1/0=启禁——与框架网关同一个 batch 端点、同一线缆契约。入口放宽为
        Update|Delete，分支内复核各自的权限位。越权行零容忍——名单里有
@@ -593,8 +655,9 @@ public class UsersController : AdminController {
         if (rows.Count == 0) { this.Fail(400, "0004", "所选账号不存在"); return; }
         DataScope sc = await this.Scope();
         SysUser me = await this.Admin();
+        int tenantId = this.TenantId();
         for (int i = 0; i < rows.Count; i = i + 1) {
-            if (!sc.Covers(rows[i].id, rows[i].departmentId)) {
+            if (rows[i].tenantId != tenantId || !sc.Covers(rows[i].id, rows[i].departmentId)) {
                 this.Fail(404, "0404", "所选账号包含无权操作的记录");
                 return;
             }
@@ -609,6 +672,11 @@ public class UsersController : AdminController {
                 if (me != null && rows[i].id == me.id) {
                     this.Fail(400, "0004", "所选账号包含当前登录账号，不能批量删除");
                     return;
+                }
+            }
+            if (me == null || me.isSuper != 1) {
+                for (int i = 0; i < rows.Count; i = i + 1) {
+                    await this.EnsureManageableUser(rows[i]);
                 }
             }
             await CrudOps.Delete(this, ScreenDef(), ids, "批量删除账号");
@@ -629,6 +697,11 @@ public class UsersController : AdminController {
                 return;
             }
         }
+        if (me == null || me.isSuper != 1) {
+            for (int i = 0; i < rows.Count; i = i + 1) {
+                await this.EnsureManageableUser(rows[i]);
+            }
+        }
         /* 通用批量写动作：白名单（sys_user.status:int）与参数化 SQL 由
            声明供给；禁用会话失效与缓存失效是业务语义，留在屏内。 */
         await CrudOps.Batch(this, ScreenDef(), "status",
@@ -647,6 +720,7 @@ public class UsersController : AdminController {
     public async void Kick() {
         int id = this.InAnyInt("id", 0);
         SysUser u = await this.Reach(id);
+        await this.EnsureManageableUser(u);
         await this.Revoke(id);
         await this.Note("强制下线",
             "#" + Convert.ToString(id) + " " + u.username, true, "");
@@ -659,8 +733,10 @@ public class UsersController : AdminController {
     public async void Password() {
         int id = this.InAnyInt("id", 0);
         string password = this.NeedAny("password", "新密码");
-        if (password.Length < 8) {
-            this.Fail(400, "0004", "密码至少 8 位");
+        string pwErr = PasswordPolicy.Validate(password);
+        if (pwErr.Length > 0) {
+            this.Fail(400, "0004", pwErr);
+            return;
         }
         SysUser u = await this.PasswordTarget(id);
         SysUser me = await this.Admin();
@@ -679,10 +755,34 @@ public class UsersController : AdminController {
     public async void RolesSave() {
         int id = this.InAnyInt("id", 0);
         SysUser u = await this.Reach(id);
+        SysUser me = await this.Admin();
+        int tenantId = this.TenantId();
+        if (u.isSuper == 1 && me.isSuper != 1) {
+            this.Fail(403, "0403", "无权修改超级管理员的角色");
+            return;
+        }
+        await this.EnsureManageableUser(u);
         string picked = this.InAny("roleIds");
-        if (!await this.Begin()) { this.Fail(503, "2001", "数据库不可用"); }
+        List<SysRole> roles = await this.SysRole.AllInTenant(tenantId);
+        List<SysUserRole> current = await this.SysUserRole.Where(a => a.userId == id).ToListAsync();
+        if (me.isSuper != 1) {
+            DataScope callerScope = await this.Scope();
+            for (int i = 0; i < roles.Count; i = i + 1) {
+                SysRole r = roles[i];
+                bool had = false;
+                for (int j = 0; j < current.Count; j = j + 1) {
+                    if (current[j].roleId == r.id) { had = true; break; }
+                }
+                bool want = AuthUser.Holds(picked, Convert.ToString(r.id));
+                if (had == want) { continue; }
+                if (!await RolesController.CanManageRole(this.Held(), tenantId, me, this.uid, callerScope, r)) {
+                    this.Fail(403, "0403", "不可分配或撤销超出自身权限或数据范围的角色");
+                    return;
+                }
+            }
+        }
+        if (!await this.Begin()) { this.Fail(503, "2001", "数据库不可用"); return; }
         int _cleared = await this.SysUserRole.Delete().Where(a => a.userId == id).ExecuteAffrowsAsync();
-        List<SysRole> roles = await this.SysRole.All();
         int granted = 0;
         for (int i = 0; i < roles.Count; i = i + 1) {
             if (!AuthUser.Holds(picked, Convert.ToString(roles[i].id))) { continue; }
@@ -707,6 +807,7 @@ public class UsersController : AdminController {
     public async void ScopesSave() {
         int id = this.InAnyInt("id", 0);
         SysUser u = await this.Reach(id);
+        await this.EnsureManageableUser(u);
         List<GrantDomain> domains = DataGrant.All();
         DataScope callerScope = await this.Scope();
         int callerId = Filter.ToInt(this.uid, 0);
@@ -760,12 +861,12 @@ public class UsersController : AdminController {
         return r;
     }
 
-    /* 请求有权操作的账号；超调用方数据 scope 的答与不存在的行同 404。 */
+    /* 请求有权操作的账号；跨租户或超调用方数据 scope 的答与不存在的行同 404。 */
     private async SysUser Reach(int id) {
         SysUser u = await this.SysUser.ById(id);
-        if (u == null) { this.Fail(404, "0404", "账号不存在"); }
+        if (u == null || u.tenantId != this.TenantId()) { this.Fail(404, "0404", "账号不存在"); return u; }
         DataScope sc = await this.Scope();
-        if (!sc.Covers(u.id, u.departmentId)) { this.Fail(404, "0404", "账号不存在"); }
+        if (!sc.Covers(u.id, u.departmentId)) { this.Fail(404, "0404", "账号不存在"); return u; }
         return u;
     }
 
@@ -775,17 +876,83 @@ public class UsersController : AdminController {
             SysUser me = await this.Admin();
             if (me.isSuper != 1 || me.id != target.id) {
                 this.Fail(403, "0403", "超级管理员只能重置本人的密码");
+                return target;
             }
         }
+        await this.EnsureManageableUser(target);
         return target;
     }
 
-    /* 拒绝不可写入的部门，使账号无法被建入或移至操作员不可见的部门。 */
+    private async void EnsureManageableUser(SysUser target) {
+        if (target == null) { return; }
+        SysUser me = await this.Admin();
+        if (me != null && me.isSuper == 1) { return; }
+        if (target.isSuper == 1) {
+            this.Fail(403, "0403", "无权操作超级管理员账号");
+            return;
+        }
+        int tenantId = this.TenantId();
+        DataScope callerScope = await this.Scope();
+        List<int> heldRoleIds = new List<int>();
+        List<SysUserRole> userRoles = await this.SysUserRole.Where(a => a.userId == target.id).ToListAsync();
+        for (int i = 0; i < userRoles.Count; i = i + 1) {
+            if (!heldRoleIds.Contains(userRoles[i].roleId)) { heldRoleIds.Add(userRoles[i].roleId); }
+        }
+        if (target.departmentId > 0) {
+            List<SysDepartmentRole> deptRoles = await this.SysDepartmentRole
+                .Where(a => a.departmentId == target.departmentId).ToListAsync();
+            for (int i = 0; i < deptRoles.Count; i = i + 1) {
+                if (!heldRoleIds.Contains(deptRoles[i].roleId)) { heldRoleIds.Add(deptRoles[i].roleId); }
+            }
+        }
+        if (heldRoleIds.Count == 0) { return; }
+        List<SysRole> roles = await this.SysRole.AllInTenant(tenantId);
+        for (int i = 0; i < roles.Count; i = i + 1) {
+            SysRole r = roles[i];
+            if (!heldRoleIds.Contains(r.id)) { continue; }
+            if (!await RolesController.CanManageRole(this.Held(), tenantId, me, this.uid, callerScope, r)) {
+                this.Fail(403, "0403", "无权操作持有超出自身权限或数据范围角色的账号");
+                return;
+            }
+        }
+    }
+
+    private async void EnsureDeptRolesManageable(int departmentId) {
+        if (departmentId <= 0) { return; }
+        SysUser me = await this.Admin();
+        if (me != null && me.isSuper == 1) { return; }
+        List<SysDepartmentRole> deptRoles = await this.SysDepartmentRole
+            .Where(a => a.departmentId == departmentId).ToListAsync();
+        if (deptRoles.Count == 0) { return; }
+        List<int> deptRoleIds = new List<int>();
+        for (int i = 0; i < deptRoles.Count; i = i + 1) {
+            if (!deptRoleIds.Contains(deptRoles[i].roleId)) { deptRoleIds.Add(deptRoles[i].roleId); }
+        }
+        int tenantId = this.TenantId();
+        DataScope callerScope = await this.Scope();
+        List<SysRole> roles = await this.SysRole.AllInTenant(tenantId);
+        for (int i = 0; i < roles.Count; i = i + 1) {
+            SysRole r = roles[i];
+            if (!deptRoleIds.Contains(r.id)) { continue; }
+            if (!await RolesController.CanManageRole(this.Held(), tenantId, me, this.uid, callerScope, r)) {
+                this.Fail(403, "0403", "目标部门包含超出自身权限或数据范围的继承角色");
+                return;
+            }
+        }
+    }
+
+    /* 拒绝跨租户或不可写入的部门，使账号无法被建入或移至操作员不可见的部门。 */
     private async void Reachable(int departmentId) {
         DataScope sc = await this.Scope();
         if (departmentId <= 0) {
             if (sc.Any()) { return; }
             this.Fail(403, "0403", "数据权限不允许选择未分配部门");
+            return;
+        }
+        SysDepartment dept = await this.SysDepartment.ById(departmentId);
+        if (dept == null || dept.tenantId != this.TenantId()) {
+            this.Fail(403, "0403", "所选部门不存在或不属于当前企业");
+            return;
         }
         if (sc.Covers(0, departmentId)) { return; }
         this.Fail(403, "0403", "数据权限不允许操作该部门的账号");

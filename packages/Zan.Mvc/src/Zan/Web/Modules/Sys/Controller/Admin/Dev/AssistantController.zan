@@ -3,6 +3,7 @@ using System.Json;
 using System.Web;
 using Zan.Web.Ai;
 using Zan.Web.Core;
+using Zan.Web.Model;
 using Zan.Web.Model.Dev;
 using Zan.Web.Security;
 using Zan.Web.Services;
@@ -18,9 +19,9 @@ public class AssistantController : AdminController {
     [Custom(Perm = PermBit.View)]
     [Description("助手状态")]
     public async void State() {
-        if (await this.Admin() == null) { this.Fail(401, "1001", "未登录"); }
+        if (await this.Admin() == null) { this.Fail(401, "1001", "未登录"); return; }
         AiStateDoc doc = new AiStateDoc();
-        doc.ready = await Ai.Ready();
+        doc.ready = await Ai.ReadyFor(this.TenantId());
         doc.agents = new List<AiAgentDoc>();
         List<AiAgent> agents = Ai.Agents();
         for (int i = 0; i < agents.Count; i = i + 1) {
@@ -40,14 +41,16 @@ public class AssistantController : AdminController {
     [Custom(Perm = PermBit.View)]
     [Description("与助手对话")]
     public async void Chat() {
-        if (await this.Admin() == null) { this.Fail(401, "1001", "未登录"); }
+        if (await this.Admin() == null) { this.Fail(401, "1001", "未登录"); return; }
+        int tid = this.TenantId();
         string question = this.NeedAny("q", "内容");
         string agent = this.InAny("agent");
         /* 浏览器保持对话上下文回发，使助手了解整段会话而非仅最后一行。 */
         string history = this.InAny("history");
         if (history.Length == 0) { history = "[]"; }
-        AiReply r = await Ai.AskConv(agent, history, question);
-        if (!r.ok) { this.Fail(400, "0005", r.text); }
+        this.ReleaseDbBeforeStream();
+        AiReply r = await Ai.AskConvFor(tid, agent, history, question);
+        if (!r.ok) { this.Fail(400, "0005", r.text); return; }
         this.Ok(TextDoc(r.text));
     }
 
@@ -56,15 +59,17 @@ public class AssistantController : AdminController {
     [Custom(Perm = PermBit.View)]
     [Description("与助手对话（流式）")]
     public async void Stream() {
-        if (await this.Admin() == null) { this.Fail(401, "1001", "未登录"); }
+        if (await this.Admin() == null) { this.Fail(401, "1001", "未登录"); return; }
+        int tid = this.TenantId();
         string question = this.NeedAny("q", "内容");
         string agent = this.InAny("agent");
         string history = this.InAny("history");
         if (history.Length == 0) { history = "[]"; }
+        this.ReleaseDbBeforeStream();
 
         HttpContext ctx = this.Ctx();
         if (!await ctx.SseOpen()) { return; }
-        AiReply r = await Ai.StreamConv(ctx, agent, history, question);
+        AiReply r = await Ai.StreamConvFor(ctx, tid, agent, history, question);
         if (!r.ok) {
             bool _e = await ctx.SseSend("error", TextDoc(r.text));
             return;
@@ -72,37 +77,60 @@ public class AssistantController : AdminController {
         bool _d = await ctx.SseSend("done", TextDoc(r.text));
     }
 
-    /* provider 提供的模型，供操作员挑选而非手输 id；base URL 与 key 取自设置表单（key 回退到存储值），key 仅用于此次服务端调用，永不返回。 */
+    /* provider 提供的模型，供操作员挑选而非手输 id；仅允许有更新权限者调用，且绝不把已存密钥发往与当前配置不一致的目标地址。 */
     [HttpPost]
-    [Custom(Perm = PermBit.View)]
+    [Custom(Perm = PermBit.Update)]
     [Description("获取模型列表")]
     public async void Models() {
-        string baseUrl = this.InAny("baseUrl");
-        if (baseUrl.Length == 0) { baseUrl = await Settings.Get(SettingKeys.AiBaseUrl, ""); }
-        string key = this.InAny("apiKey");
-        if (key.Length == 0 || key == "-") { key = await Settings.Get(SettingKeys.AiApiKey, ""); }
-        if (baseUrl.Length == 0) { this.Fail(400, "0004", "请先填写接口地址"); }
+        int tid = this.TenantId();
+        string reqBaseUrl = this.InAny("baseUrl").Trim();
+        string savedBaseUrl = await Settings.GetFor(tid, SettingKeys.AiBaseUrl, "");
+        string baseUrl = reqBaseUrl.Length > 0 ? reqBaseUrl : savedBaseUrl;
+        if (baseUrl.Length == 0) {
+            this.Fail(400, "0004", "请先填写接口地址");
+            return;
+        }
         if (!AiEndpointPolicy.IsAllowed(baseUrl)) {
             this.Fail(400, "0004", "接口地址不在允许列表");
+            return;
+        }
+        string key = this.InAny("apiKey").Trim();
+        if (key.Length == 0 || key == "-") {
+            key = "";
+            if (reqBaseUrl.Length == 0 || reqBaseUrl == savedBaseUrl) {
+                if (tid > 0) {
+                    StrMap own = await Settings.OwnAllFor(tid);
+                    key = own.Get(SettingKeys.AiApiKey);
+                } else {
+                    key = await Settings.GetFor(0, SettingKeys.AiApiKey, "");
+                }
+            }
         }
         AiModelsDoc doc = new AiModelsDoc();
         doc.models = await Ai.Models(baseUrl, key);
         this.Ok(Json.Serialize<AiModelsDoc>(doc));
     }
 
-    /* 执行助手提出的 CREATE TABLE；仅带建表权限且操作员确认后抵达，Ai.ApplySchema 仍拒绝非单条 CREATE 的内容。 */
+    /* 执行助手提出的 CREATE TABLE；仅平台超管且操作员确认后抵达，Ai.ApplySchema 仍拒绝非单条纯建表语句。 */
     [HttpPost]
     [Custom(Perm = PermBit.Update)]
     [Description("确认执行建表")]
     public async void Apply() {
+        SysUser me = await this.Admin();
+        if (me == null) { this.Fail(401, "1001", "未登录"); return; }
+        if (me.isSuper != 1 || this.TenantId() != 0) {
+            this.Fail(403, "0403", "仅平台超级管理员可执行建表语句");
+            return;
+        }
         string sql = this.NeedAny("sql", "建表语句");
         string conf = this.InAny("confirm");
         if (conf != "1" && conf != "true") {
             this.Fail(400, "0004", "需要确认后才能执行");
+            return;
         }
         AiReply r = await Ai.ApplySchema(sql);
         await this.Note("AI 建表", "", r.ok, r.text);
-        if (!r.ok) { this.Fail(400, "0005", r.text); }
+        if (!r.ok) { this.Fail(400, "0005", r.text); return; }
         this.Ok(TextDoc(r.text));
     }
 

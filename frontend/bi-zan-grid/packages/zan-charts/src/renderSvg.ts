@@ -280,10 +280,24 @@ const renderVerticalAxes = (model: ChartModel) => {
     }).join('')
     : ''
 
-  const categoryLabels = model.categories.map((label, idx) => {
-    const x = getCategoryCenter(model, idx)
+  const formattedCategoryLabels = model.categories.map((label, idx) => {
     const absoluteIndex = model.visibleStartIndex + idx
-    const display = model.xAxisFormatter ? model.xAxisFormatter(label, absoluteIndex) : label
+    return model.xAxisFormatter ? model.xAxisFormatter(label, absoluteIndex) : label
+  })
+  const nonEmptyLabels = formattedCategoryLabels.filter(text => String(text || '').trim().length > 0)
+  const callerAlreadyThinned = Boolean(model.xAxisFormatter) && nonEmptyLabels.length > 0 && nonEmptyLabels.length < formattedCategoryLabels.length
+  const maxLabelChars = nonEmptyLabels.reduce((maxLen, text) => Math.max(maxLen, String(text || '').length), 0)
+  const minSlotPx = Math.max(44, Math.min(104, maxLabelChars * 6.8 + 12))
+  const maxVisibleLabels = Math.max(2, Math.floor(model.plotWidth / minSlotPx))
+  const labelStep = callerAlreadyThinned && nonEmptyLabels.length <= maxVisibleLabels
+    ? 1
+    : Math.max(1, Math.ceil(formattedCategoryLabels.length / maxVisibleLabels))
+
+  const categoryLabels = formattedCategoryLabels.map((display, idx) => {
+    if (!display || idx % labelStep !== 0) {
+      return ''
+    }
+    const x = getCategoryCenter(model, idx)
     return `<text x="${round(x)}" y="${round(bottom + 18)}" text-anchor="middle" fill="${axisColor}" font-size="11">${esc(display)}</text>`
   }).join('')
 

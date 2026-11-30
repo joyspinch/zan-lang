@@ -89,16 +89,28 @@ public class MetricsStore {
         return 64;
     }
 
-    /* 初始化 metrics.db，创建表并启动后台刷新；失败时继续运行但不记历史。 */
+    /* 初始化监控存储（支持独立 sqlite 或 primary 主库 PG/MySQL/SQLite 复用），创建表并启动后台刷新；失败时继续运行但不记历史。 */
     public static async bool Start() {
         if (!Cfg.Metrics.enabled) { return false; }
-        Db.EnsureFileDir(Cfg.Metrics.path);
-        pool = SqliteConnector.Pool(Cfg.Metrics.path, 1);
+        string drv = Cfg.Metrics.driver != null ? Cfg.Metrics.driver.Trim().ToLower() : "sqlite";
+        if (drv == "primary") {
+            AppServices sv = AppServices.Current();
+            if (sv != null && sv.Db() != null && sv.Db().Pool() != null) {
+                pool = sv.Db().Pool();
+            } else {
+                pool = Db.OpenPool();
+            }
+        } else {
+            Db.EnsureFileDir(Cfg.Metrics.path);
+            pool = SqliteConnector.Pool(Cfg.Metrics.path, 1);
+        }
         IDbConnection db = await Lease();
         if (db == null) { return false; }
         try {
-            /* WAL 模式：刷新写入时历史界面仍可读取。 */
-            await DbSchema.UseWriteAheadLogAsync(db);
+            if (db.GetProvider() == DbProvider.SQLite) {
+                /* WAL 模式：刷新写入时历史界面仍可读取。 */
+                await DbSchema.UseWriteAheadLogAsync(db);
+            }
             /* CodeFirst 建表/加列/建索引；SQL 统计按天聚合，分钟仅用于刷新时机。
              * 直调 SyncAsync：泛型扩展包装（SyncStructureAsync<T>）在特化后
              * Meta.For<T>() 静默失真（B-ID58），这里必须绕开。 */
@@ -106,9 +118,15 @@ public class MetricsStore {
             await Sync.SyncAsync(db, Meta.For<MetricError>());
             await Sync.SyncAsync(db, Meta.For<MetricSql>());
             await Sync.SyncAsync(db, Meta.For<MetricLive>());
-            await EnsureRouteTable(db, Meta.For<MetricRouteDiagnostic>());
-            await EnsureRouteTable(db, Meta.For<MetricRouteStage>());
-            await EnsureRouteTable(db, Meta.For<MetricRouteResource>());
+            if (db.GetProvider() == DbProvider.SQLite) {
+                await EnsureRouteTable(db, Meta.For<MetricRouteDiagnostic>());
+                await EnsureRouteTable(db, Meta.For<MetricRouteStage>());
+                await EnsureRouteTable(db, Meta.For<MetricRouteResource>());
+            } else {
+                await Sync.SyncAsync(db, Meta.For<MetricRouteDiagnostic>());
+                await Sync.SyncAsync(db, Meta.For<MetricRouteStage>());
+                await Sync.SyncAsync(db, Meta.For<MetricRouteResource>());
+            }
         } finally {
             Give(db);
         }

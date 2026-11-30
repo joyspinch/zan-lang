@@ -1,19 +1,21 @@
 using System;
 using System.Collections.Generic;
+using System.Data;
 using System.Json;
 using System.Threading;
 using System.Web;
 using Zan.Web.AdminUi;
 using Zan.Web.Core;
 using Zan.Web.Model;
+using Zan.Web.Security;
 using Zan.Web.Services;
 using Zan.Web;
 
 namespace Zan.Web.Api;
 
 /* 通用前端壳元数据、动态菜单路由与全局字典控制器（规范前缀 /api/shell/...）：
-     GET /api/shell/meta         : 协议版本与能力发现（公开，供前端壳自适配）
-     GET /api/shell/menu         : 动态 MenuRoute[] 树（自动区分 view.vlist 与 view.iframe-page）
+     GET /api/shell/meta         : 协议版本、租户视角与能力发现（公开，供前端壳自适配）
+     GET /api/shell/menu         : 动态 MenuRoute[] 树（支持顶级单路由与自动发现隐藏下钻页）
      GET /api/shell/dict         : 全局字典映射
      GET /api/shell/route-exists : 路由存在性校验 */
 [Custom(Authorization = CustomAuthorization.Login)]
@@ -23,13 +25,45 @@ public class AdminUiConfController : Zan.Web.AdminApiController {
     [Route("/api/shell/meta")]
     [Custom(Authorization = CustomAuthorization.None)]
     [Description("前端壳能力自描述")]
-    public void ShellMeta() {
+    public async void ShellMeta() {
+        TenantScope ts = this.Tenant();
+        string brand = OemBrand.BrandName(ts, Cfg.Server.name);
+        if (brand == null || brand == "{{NAME}}") { brand = ""; }
+        string switcherJson = "";
+        if (this.uid != null && this.uid.Length > 0 && MvcHooks.HasTenantSwitcherHooks()) {
+            switcherJson = await MvcHooks.RunTenantSwitcherHooks(
+                this.DbReady() ? this.Held() : null, this.uid, ts);
+        }
+        string profilePath = Routes.PathOf(typeof(Zan.Web.Admin.ProfileController), "Index", Routes.Profile);
+        bool inEnterprise = (ts.activeTenantId > 0 || !ts.isPlatformHost)
+            && ts.companyName != null && ts.companyName.Length > 0;
+        string footerText = inEnterprise ? ts.companyName : brand;
         JsonWriter w = new JsonWriter();
         w.WriteStartObject();
         w.WriteProperty("protocolVersion", AdminUiProtocol.Version);
         w.WriteProperty("backend", "zan-mvc");
+        w.WriteProperty("siteTitle", brand);
+        w.WriteProperty("footerText", footerText);
+        w.WriteProperty("profilePath", profilePath);
         w.WriteProperty("spaUrl", Cfg.Server.spaUrl != null ? Cfg.Server.spaUrl : "/ui");
         w.WriteProperty("spaMounted", Cfg.Server.spaDir != null && Cfg.Server.spaDir.Trim().Length > 0);
+        w.WriteProperty("tenantId", ts.activeTenantId);
+        w.WriteProperty("companyCode", ts.companyCode != null ? ts.companyCode : "");
+        w.WriteProperty("companyName", ts.companyName != null ? ts.companyName : "");
+        w.WriteProperty("isPlatformHost", ts.isPlatformHost);
+        w.WriteProperty("isImpersonating", ts.isImpersonating);
+        w.WriteProperty("impersonationExitUrl", ts.impersonationExitUrl != null ? ts.impersonationExitUrl : "");
+        w.WriteProperty("allowCompanyOverride", Cfg.Saas.allowLoopbackOverride);
+        OidcConfig oidcCfg = await OidcService.LoadConfigAsync(this.DbReady() ? this.Held() : null, ts.hostTenantId);
+        w.WritePropertyName("oidc");
+        w.WriteStartObject();
+        w.WriteProperty("enabled", oidcCfg.IsConfigured());
+        w.WriteProperty("name", oidcCfg.name);
+        w.WriteProperty("startUrl", "/api/auth/oidc/start");
+        w.WriteEndObject();
+        if (switcherJson != null && switcherJson.Length > 0) {
+            w.WriteRawProperty("tenantSwitcher", switcherJson);
+        }
         w.WritePropertyName("capabilities");
         w.WriteStartObject();
         w.WriteProperty("vlist", true);
@@ -47,7 +81,27 @@ public class AdminUiConfController : Zan.Web.AdminApiController {
         w.WriteProperty("iframeFallback", false);
         w.WriteProperty("dict", true);
         w.WriteProperty("userPrefs", true);
+        w.WriteProperty("multiTenant", true);
         w.WriteEndObject();
+        if (MvcHooks.HasShellMetaWriterHooks()) {
+            await MvcHooks.RunShellMetaWriterHooks(this.DbReady() ? this.Held() : null, this.uid, ts, w);
+        }
+        if (MvcHooks.HasShellMetaHooks()) {
+            Dictionary<string, string> extra = new Dictionary<string, string>();
+            await MvcHooks.RunShellMetaHooks(this.Ctx(), this.DbReady() ? this.Held() : null, extra);
+            List<string> keys = extra.Keys;
+            for (int i = 0; i < keys.Count; i = i + 1) {
+                string k = keys[i];
+                if (k == null || k.Length == 0 || k == "protocolVersion" || k == "backend" || k == "capabilities") {
+                    continue;
+                }
+                string v = "";
+                extra.TryGetValue(k, out v);
+                if (v != null && v.Length > 0) {
+                    w.WriteRawProperty(k, v);
+                }
+            }
+        }
         w.WriteEndObject();
         AdminUiProtocol.Ok(this, w.ToString());
     }
@@ -72,19 +126,29 @@ public class AdminUiConfController : Zan.Web.AdminApiController {
 
     private async Task HandleMenu() {
         WebApp app = WebHost.Current();
+        IDbConnection db = this.DbReady() ? this.Held() : null;
+        TenantScope scope = this.Tenant();
         List<MenuNode> nodes = await MenuService.ForUser(
-            app, this.uid, "", this.DbReady() ? this.Held() : null);
+            app, this.uid, "", db, scope);
 
+        List<MenuNode> topSingles = new List<MenuNode>();
         List<string> groupNames = new List<string>();
         List<string> groupIcons = new List<string>();
         List<List<MenuNode>> groupItems = new List<List<MenuNode>>();
         StrMap groupIdx = new StrMap();
+        StrMap visiblePaths = new StrMap();
 
         for (int i = 0; i < nodes.Count; i = i + 1) {
             MenuNode n = nodes[i];
             string p = n.Path();
             if (p == null || p.Length == 0) { continue; }
+            visiblePaths.Set(p.ToLower(), "1");
             string g = n.Group();
+            string comp = n.Component();
+            if ((g == null || g.Length == 0) && comp != null && comp.Length > 0) {
+                topSingles.Add(n);
+                continue;
+            }
             if (g == null || g.Length == 0) { g = "工作台"; }
             int idx = -1;
             if (groupIdx.Has(g)) {
@@ -94,7 +158,7 @@ public class AdminUiConfController : Zan.Web.AdminApiController {
                 idx = groupNames.Count;
                 groupIdx.Set(g, Convert.ToString(idx));
                 groupNames.Add(g);
-                groupIcons.Add(n.Icon().Length > 0 ? n.Icon() : "mdi:folder-outline");
+                groupIcons.Add(MenuService.GroupIcon(g, n.Icon()));
                 groupItems.Add(new List<MenuNode>());
             }
             groupItems[idx].Add(n);
@@ -102,6 +166,27 @@ public class AdminUiConfController : Zan.Web.AdminApiController {
 
         JsonWriter w = new JsonWriter();
         w.WriteStartArray();
+        int topOrder = 1;
+        for (int si = 0; si < topSingles.Count; si = si + 1) {
+            MenuNode sn = topSingles[si];
+            string sp = sn.Path();
+            string sc = sn.Component();
+            string fullComp = sc.Contains("$") ? sc : ("layout.base$" + sc);
+            string sName = SingleRouteNameFor(sp, si);
+            w.WriteStartObject();
+            w.WriteProperty("name", sName);
+            w.WriteProperty("path", sp);
+            w.WriteProperty("component", fullComp);
+            w.WritePropertyName("meta");
+            w.WriteStartObject();
+            w.WriteProperty("title", sn.Title());
+            w.WriteProperty("icon", sn.Icon().Length > 0 ? sn.Icon() : "mdi:monitor-dashboard");
+            w.WriteProperty("order", topOrder);
+            w.WriteProperty("keepAlive", true);
+            w.WriteEndObject();
+            w.WriteEndObject();
+            topOrder = topOrder + 1;
+        }
         for (int gi = 0; gi < groupNames.Count; gi = gi + 1) {
             List<MenuNode> items = groupItems[gi];
             if (items.Count == 0) { continue; }
@@ -115,8 +200,9 @@ public class AdminUiConfController : Zan.Web.AdminApiController {
             w.WriteStartObject();
             w.WriteProperty("title", groupNames[gi]);
             w.WriteProperty("icon", groupIcons[gi]);
-            w.WriteProperty("order", gi + 1);
+            w.WriteProperty("order", topOrder);
             w.WriteEndObject();
+            topOrder = topOrder + 1;
 
             w.WritePropertyName("children");
             w.WriteStartArray();
@@ -124,10 +210,12 @@ public class AdminUiConfController : Zan.Web.AdminApiController {
                 MenuNode item = items[ci];
                 string itemPath = item.Path();
                 string routeName = RouteNameFor(gSlug, itemPath, ci);
+                string comp = item.Component();
+                if (comp == null || comp.Length == 0) { comp = "view.vlist"; }
                 w.WriteStartObject();
                 w.WriteProperty("name", routeName);
                 w.WriteProperty("path", itemPath);
-                w.WriteProperty("component", "view.vlist");
+                w.WriteProperty("component", comp);
                 w.WritePropertyName("meta");
                 w.WriteStartObject();
                 w.WriteProperty("title", item.Title());
@@ -140,47 +228,99 @@ public class AdminUiConfController : Zan.Web.AdminApiController {
             w.WriteEndArray();
             w.WriteEndObject();
         }
-        w.WriteStartObject();
-        w.WriteProperty("name", "shell-hidden");
-        w.WriteProperty("path", "/shell-hidden");
-        w.WriteProperty("component", "layout.base");
-        w.WritePropertyName("meta");
-        w.WriteStartObject();
-        w.WriteProperty("title", "系统内置");
-        w.WriteProperty("hideInMenu", true);
-        w.WriteProperty("order", 999);
-        w.WriteEndObject();
-        w.WritePropertyName("children");
-        w.WriteStartArray();
-        w.WriteStartObject();
-        w.WriteProperty("name", "shell-hidden_admin-profile");
-        w.WriteProperty("path", "/admin/profile");
-        w.WriteProperty("component", "view.vlist");
-        w.WritePropertyName("meta");
-        w.WriteStartObject();
-        w.WriteProperty("title", "个人资料");
-        w.WriteProperty("icon", "mdi:account-circle");
-        w.WriteProperty("hideInMenu", true);
-        w.WriteProperty("keepAlive", true);
-        w.WriteEndObject();
-        w.WriteEndObject();
-        w.WriteStartObject();
-        w.WriteProperty("name", "shell-hidden_admin-system-jobs-logs");
-        w.WriteProperty("path", "/admin/system/jobs/logs");
-        w.WriteProperty("component", "view.vlist");
-        w.WritePropertyName("meta");
-        w.WriteStartObject();
-        w.WriteProperty("title", "任务运行历史");
-        w.WriteProperty("icon", "mdi:history");
-        w.WriteProperty("hideInMenu", true);
-        w.WriteProperty("keepAlive", true);
-        w.WriteEndObject();
-        w.WriteEndObject();
-        w.WriteEndArray();
-        w.WriteEndObject();
+        List<MenuNode> hiddenNodes = await HiddenNodesForUser(app, db, scope, visiblePaths);
+        if (hiddenNodes.Count > 0) {
+            w.WriteStartObject();
+            w.WriteProperty("name", "shell-hidden");
+            w.WriteProperty("path", "/shell-hidden");
+            w.WriteProperty("component", "layout.base");
+            w.WritePropertyName("meta");
+            w.WriteStartObject();
+            w.WriteProperty("title", "系统内置");
+            w.WriteProperty("hideInMenu", true);
+            w.WriteProperty("order", 999);
+            w.WriteEndObject();
+            w.WritePropertyName("children");
+            w.WriteStartArray();
+            for (int hi = 0; hi < hiddenNodes.Count; hi = hi + 1) {
+                MenuNode hn = hiddenNodes[hi];
+                string hPath = hn.Path();
+                w.WriteStartObject();
+                w.WriteProperty("name", RouteNameFor("shell-hidden", hPath, hi));
+                w.WriteProperty("path", hPath);
+                w.WriteProperty("component", "view.vlist");
+                w.WritePropertyName("meta");
+                w.WriteStartObject();
+                w.WriteProperty("title", hn.Title());
+                w.WriteProperty("icon", hn.Icon().Length > 0 ? hn.Icon() : "mdi:file-outline");
+                w.WriteProperty("hideInMenu", true);
+                w.WriteProperty("keepAlive", true);
+                w.WriteEndObject();
+                w.WriteEndObject();
+            }
+            w.WriteEndArray();
+            w.WriteEndObject();
+        }
 
         w.WriteEndArray();
         AdminUiProtocol.Ok(this, w.ToString());
+    }
+
+    /* 基于路由元数据 [Custom(IsMenu = true, Hidden = true)] 与 PUT /admin/.../conf 自动发现所有隐藏/下钻路由，
+       并统一经由 RBAC 与多租户菜单钩子裁剪，避免前端 SPA 跳转下钻子页出现 404，零路径硬编码。 */
+    private async List<MenuNode> HiddenNodesForUser(WebApp app, IDbConnection db, TenantScope scope, StrMap visiblePaths) {
+        List<MenuNode> outp = new List<MenuNode>();
+        if (app == null) { return outp; }
+        List<Route> routes = app.Router().All();
+        StrMap seen = new StrMap();
+        for (int i = 0; i < routes.Count; i = i + 1) {
+            Route r = routes[i];
+            if (!r.InMenu() || r.MetaGet("Hidden") != "true" || r.Method() != "GET") { continue; }
+            if ((r.NeedsLogin() || r.NeedsAuth()) && this.uid.Length == 0) { continue; }
+            if (r.NeedsAuth() && !await AuthUser.Allow(db, this.uid, r.Action())) { continue; }
+            string pt = r.Pattern();
+            if (pt == null || pt.Length == 0) { continue; }
+            string ptKey = pt.ToLower();
+            if (seen.Has(ptKey) || (visiblePaths != null && visiblePaths.Has(ptKey))) { continue; }
+            seen.Set(ptKey, "1");
+            MenuNode n = new MenuNode();
+            string title = r.GetTitle();
+            if (title.Length == 0) { title = r.Action(); }
+            n.SetTitle(title);
+            n.SetPath(pt);
+            string icon = r.MetaGet("Icon");
+            n.SetIcon(icon.Length > 0 ? icon : "mdi:file-outline");
+            outp.Add(n);
+        }
+        /* 自动补全所有未出现在可见菜单中的 AdminUI 页面配置路由（PUT /admin/.../conf），确保 navigate 下钻不 404。 */
+        for (int i = 0; i < routes.Count; i = i + 1) {
+            Route r = routes[i];
+            if (r.Method() != "PUT") { continue; }
+            string pt = r.Pattern();
+            if (pt == null || pt.Length <= 12) { continue; }
+            string ptLow = pt.ToLower();
+            if (!ptLow.StartsWith("/admin/") || !ptLow.EndsWith("/conf")) { continue; }
+            string basePath = pt.Substring(0, pt.Length - 5);
+            string baseKey = basePath.ToLower();
+            if (basePath.Length <= 7 || seen.Has(baseKey) || (visiblePaths != null && visiblePaths.Has(baseKey))) { continue; }
+            if ((r.NeedsLogin() || r.NeedsAuth()) && this.uid.Length == 0) { continue; }
+            if (r.NeedsAuth() && !await AuthUser.Allow(db, this.uid, r.Action())) { continue; }
+            seen.Set(baseKey, "1");
+            MenuNode n = new MenuNode();
+            string title = r.GetTitle();
+            if (title.Length == 0) { title = basePath; }
+            n.SetTitle(title);
+            n.SetPath(basePath);
+            n.SetIcon("mdi:file-outline");
+            outp.Add(n);
+        }
+        if (outp.Count > 0 && MvcHooks.HasMenuHooks()) {
+            await MvcHooks.RunMenuHooks(db, this.uid, "", outp);
+        }
+        if (outp.Count > 0 && MvcHooks.HasTenantMenuHooks()) {
+            await MvcHooks.RunTenantMenuHooks(db, this.uid, "", scope, outp);
+        }
+        return outp;
     }
 
     private async Task HandleDict() {
@@ -231,17 +371,31 @@ public class AdminUiConfController : Zan.Web.AdminApiController {
     private async Task HandleIsRouteExist() {
         string target = this.InAny("routeName").Trim();
         bool found = target == "home" || target == "login" || target == "403" || target == "404" || target == "500"
-            || target == "shell-hidden" || target == "shell-hidden_admin-profile"
-            || target == "shell-hidden_admin-system-jobs-logs";
+            || target == "shell-hidden";
         if (!found && target.Length > 0) {
             WebApp app = WebHost.Current();
-            List<MenuNode> nodes = await MenuService.ForUser(
-                app, this.uid, "", this.DbReady() ? this.Held() : null);
+            IDbConnection db = this.DbReady() ? this.Held() : null;
+            TenantScope scope = this.Tenant();
+            List<MenuNode> nodes = await MenuService.ForUser(app, this.uid, "", db, scope);
+            StrMap visiblePaths = new StrMap();
             StrMap groupIdx = new StrMap();
             List<int> groupCounts = new List<int>();
+            int singleIdx = 0;
             for (int i = 0; i < nodes.Count; i = i + 1) {
                 MenuNode n = nodes[i];
+                string np = n.Path();
+                if (np == null || np.Length == 0) { continue; }
+                visiblePaths.Set(np.ToLower(), "1");
                 string g = n.Group();
+                string comp = n.Component();
+                if ((g == null || g.Length == 0) && comp != null && comp.Length > 0) {
+                    if (target == SingleRouteNameFor(np, singleIdx)) {
+                        found = true;
+                        break;
+                    }
+                    singleIdx = singleIdx + 1;
+                    continue;
+                }
                 if (g == null || g.Length == 0) { g = "工作台"; }
                 int gi = -1;
                 if (groupIdx.Has(g)) { gi = Filter.ToInt(groupIdx.Get(g), -1); }
@@ -253,16 +407,24 @@ public class AdminUiConfController : Zan.Web.AdminApiController {
                 string gSlug = "grp" + Convert.ToString(gi);
                 int ci = groupCounts[gi];
                 groupCounts[gi] = ci + 1;
-                if (target == gSlug || target == RouteNameFor(gSlug, n.Path(), ci)) {
+                if (!found && (target == gSlug || target == RouteNameFor(gSlug, np, ci))) {
                     found = true;
-                    break;
+                }
+            }
+            if (!found) {
+                List<MenuNode> hiddenNodes = await HiddenNodesForUser(app, db, scope, visiblePaths);
+                for (int hi = 0; hi < hiddenNodes.Count; hi = hi + 1) {
+                    if (target == RouteNameFor("shell-hidden", hiddenNodes[hi].Path(), hi)) {
+                        found = true;
+                        break;
+                    }
                 }
             }
         }
         AdminUiProtocol.Ok(this, found ? "true" : "false");
     }
 
-    private static string RouteNameFor(string gSlug, string path, int index) {
+    private static string SlugifyPath(string path, int index) {
         string clean = "";
         if (path != null) {
             for (int i = 0; i < path.Length; i = i + 1) {
@@ -276,6 +438,14 @@ public class AdminUiConfController : Zan.Web.AdminApiController {
             clean = clean.Substring(0, clean.Length - 1);
         }
         if (clean.Length == 0) { clean = "item" + Convert.ToString(index); }
-        return gSlug + "_" + clean;
+        return clean;
+    }
+
+    private static string SingleRouteNameFor(string path, int index) {
+        return SlugifyPath(path, index);
+    }
+
+    private static string RouteNameFor(string gSlug, string path, int index) {
+        return gSlug + "_" + SlugifyPath(path, index);
     }
 }

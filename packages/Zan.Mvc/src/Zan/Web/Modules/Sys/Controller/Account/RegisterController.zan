@@ -28,20 +28,43 @@ public class RegisterController : AppController {
     [HttpGet]
     [Description("注册")]
     public async void Index() {
-        if (!await Settings.On(SettingKeys.RegisterEnabled, false)) {
-            this.Ctx().Redirect(Routes.PathOf(typeof(LoginController), "Index", Routes.SignIn));
+        TenantScope ts = this.Tenant();
+        int tenantId = ts.hostTenantId;
+        string companyParam = this.In("company").Trim();
+        if (MvcHooks.HasRegisterRedirectHooks()) {
+            string invite = this.In("inviteCode").Trim();
+            if (invite.Length == 0) { invite = this.In("invite").Trim(); }
+            string redir = await MvcHooks.RunRegisterRedirectHooks(
+                this.DbReady() ? this.Held() : null, ts, companyParam, invite);
+            if (redir.Length > 0) {
+                this.Ctx().Redirect(redir);
+                return;
+            }
+        }
+        if (!await Settings.OnFor(tenantId, SettingKeys.RegisterEnabled, false)) {
+            this.Ctx().Redirect(OemBrand.MerchantUrl(ts, Routes.PathOf(typeof(LoginController), "Index", Routes.SignIn), companyParam));
             return;
         }
-        this.ViewOf(RegTpl, await Page("注册", "", "", this.In("user"), this.In("email")));
+        this.ViewOf(RegTpl, await PageScope(ts, "注册", "", "", this.In("user"), this.In("email"), companyParam));
     }
 
     [HttpPost]
     [Description("提交注册")]
     public async void Submit() {
-        string signInPath = Routes.PathOf(typeof(LoginController), "Index", Routes.SignIn);
-        if (!await Settings.On(SettingKeys.RegisterEnabled, false)) {
+        TenantScope ts = this.Tenant();
+        int tenantId = ts.hostTenantId;
+        string signInPath = OemBrand.MerchantUrl(ts, Routes.PathOf(typeof(LoginController), "Index", Routes.SignIn), this.In("company"));
+        if (!await Settings.OnFor(tenantId, SettingKeys.RegisterEnabled, false)) {
             this.Ctx().Redirect(signInPath);
             return;
+        }
+        string ip = ClientIp.Of(this.Ctx());
+        if (ip.Length > 0 && DistributedStateStore.CanUseDb() && this.DbReady()) {
+            if (!await DistributedStateStore.TryAcquireWindowOnDbAsync(this.Held(), "register:submit:ip:" + ip, 1L, 20L, 60)) {
+                this.Ctx().Status(429, "Too Many Requests");
+                await this.Back("操作过于频繁，请稍后再试", this.In("user"), this.In("email"));
+                return;
+            }
         }
         string user = this.In("user");
         string email = this.In("email");
@@ -56,12 +79,14 @@ public class RegisterController : AppController {
             await this.Back("请填写正确的邮箱地址", user, email);
             return;
         }
-        if (pass.Length < 8) {
-            await this.Back("密码至少 8 位", user, email);
+        string pwErr = PasswordPolicy.Validate(pass);
+        if (pwErr.Length > 0) {
+            await this.Back(pwErr, user, email);
             return;
         }
-        if (await Settings.On(SettingKeys.RegisterVerify, true)) {
-            if (!await VerifyCode.Accept("register", email, code)) {
+        string purpose = tenantId > 0 ? ("register:" + Convert.ToString(tenantId)) : "register";
+        if (await Settings.OnFor(tenantId, SettingKeys.RegisterVerify, true)) {
+            if (!await VerifyCode.Accept(purpose, email, code)) {
                 await this.Back("验证码不正确或已过期", user, email);
                 return;
             }
@@ -70,12 +95,22 @@ public class RegisterController : AppController {
         if (!this.DbReady()) {
             await this.Back("数据库不可用，请稍后再试", user, email); return;
         }
-        int clash = await this.SysUser.CountByUsername(user);
+        if (tenantId <= 0 && MvcHooks.HasTenantResolvers()) {
+            await this.Back("平台管理域不支持自助注册，请通过租户域名注册", user, email);
+            return;
+        }
+        string quotaErr = await MvcHooks.RunTenantQuotaHooks(this.Held(), tenantId, "users");
+        if (quotaErr.Length > 0) {
+            await this.Back(quotaErr, user, email);
+            return;
+        }
+        int clash = await this.SysUser.CountByTenantUsername(tenantId, user);
         if (clash > 0) { await this.Back("账号已被使用", user, email); return; }
-        int mailClash = await this.SysUser.CountByEmail(email);
+        int mailClash = await this.SysUser.CountByTenantEmail(tenantId, email);
         if (mailClash > 0) { await this.Back("该邮箱已注册", user, email); return; }
 
         SysUser u = new SysUser();
+        u.tenantId = tenantId;
         u.username = user;
         u.nickname = user;
         u.email = email;
@@ -87,12 +122,16 @@ public class RegisterController : AppController {
         u.tokenVersion = 1;
         u.createdAt = WebApp.NowSeconds();
         u.updatedAt = u.createdAt;
-        int _id = await this.SysUser.Insert(u).ExecuteIdentityAsync();
+        int newId = await this.SysUser.Insert(u).ExecuteIdentityAsync();
+        await AdminSession.WriteNote(this.Held(), this.Ctx(), ts, tenantId,
+            newId > 0 ? newId : 0, user, "自助注册账号",
+            "#" + Convert.ToString(newId) + " " + user, newId > 0, email);
 
-        string token = await AuthUser.Login(user, pass);
+        string token = await AuthUser.LoginInTenant(tenantId, user, pass);
         if (token.Length > 0) {
             this.Ctx().SetCookie(Cfg.Auth.cookieName, token, Cfg.Auth.ttlSeconds);
-            this.Ctx().Redirect(Routes.PathOf(typeof(Zan.Web.Index.IndexController), "Index", Routes.Home));
+            string homePath = Routes.PathOf(typeof(Zan.Web.Index.IndexController), "Index", Routes.Home);
+            this.Ctx().Redirect(OemBrand.MerchantUrl(ts, homePath, this.In("company")));
             return;
         }
         this.Ctx().Redirect(signInPath);
@@ -101,19 +140,25 @@ public class RegisterController : AppController {
     [HttpPost]
     [Description("发送注册验证码")]
     public async void Code() {
-        if (!await Settings.On(SettingKeys.RegisterEnabled, false)) {
+        int tenantId = this.Tenant().hostTenantId;
+        if (!await Settings.OnFor(tenantId, SettingKeys.RegisterEnabled, false)) {
             this.Fail(403, "0403", "注册未开放");
+            return;
         }
-        await SendCode(this, "register", this.In("email"), "注册验证码");
+        string purpose = tenantId > 0 ? ("register:" + Convert.ToString(tenantId)) : "register";
+        await SendCode(this, purpose, this.In("email"), "注册验证码");
     }
 
     /* 为两种目的发验证码；该邮箱是否属于某账号绝不透露——答法两者相同，故表单无法用于枚举已注册邮箱。static 供注册与找回密码两屏共用。 */
     public static async void SendCode(AppController c, string purpose, string email, string subject) {
         if (!LooksLikeMail(email)) {
             c.Fail(400, "0004", "请填写正确的邮箱地址");
+            return;
         }
-        if (!await Mailer.Ready()) {
+        int tenantId = c.Tenant().hostTenantId;
+        if (!await Mailer.ReadyFor(tenantId)) {
             c.Fail(400, "0004", "站点尚未配置邮件服务");
+            return;
         }
         string ip = ClientIp.Of(c.Ctx());
         VerifyCodeIssue issued = await VerifyCode.IssueForIp(purpose, email, ip);
@@ -126,17 +171,19 @@ public class RegisterController : AppController {
             return;
         }
         string code = issued.code;
-        string site = await Settings.Get(SettingKeys.SiteTitle, "ZanWeb");
-        MailResult r = await Mailer.Send(email, site + " " + subject,
+        string rawSite = await Settings.GetFor(tenantId, SettingKeys.SiteTitle, Boot.DefaultSiteTitle());
+        string site = OemBrand.BrandName(c.Tenant(), rawSite);
+        MailResult r = await Mailer.SendFor(tenantId, email, site + " " + subject,
             "你的验证码是 " + code + "，10 分钟内有效。\n\n如果这不是你本人的操作，忽略这封邮件即可。");
         if (!r.ok) {
             c.Fail(502, "0502", r.Message());
+            return;
         }
         c.Ok("验证码已发送");
     }
 
     public async void Back(string error, string user, string email) {
-        this.ViewOf(RegTpl, await Page("注册", error, "", user, email));
+        this.ViewOf(RegTpl, await PageScope(this.Tenant(), "注册", error, "", user, email, this.In("company")));
     }
 
     private static bool LooksLikeMail(string s) {
@@ -146,27 +193,46 @@ public class RegisterController : AppController {
 
     public static async ViewData Page(string what, string error, string done,
                                string user, string email) {
-        string site = await Settings.Get(SettingKeys.SiteTitle, "ZanWeb 企业平台");
+        return await PageFor(0, what, error, done, user, email);
+    }
+
+    public static async ViewData PageFor(int tenantId, string what, string error, string done,
+                               string user, string email) {
+        TenantScope ts = TenantScope.DefaultSingle();
+        ts.hostTenantId = tenantId;
+        ts.activeTenantId = tenantId;
+        ts.userTenantId = tenantId;
+        return await PageScope(ts, what, error, done, user, email, "");
+    }
+
+    public static async ViewData PageScope(TenantScope ts, string what, string error, string done,
+                               string user, string email, string companyParam = "") {
+        int tenantId = ts != null ? ts.hostTenantId : 0;
+        string site = await Settings.GetFor(tenantId, SettingKeys.SiteTitle, Boot.DefaultSiteTitle());
         ViewData d = new ViewData();
-        d.Set("title", what + " · " + site);
-        d.Set("brand", site);
-        d.Set("brandInitial", Fmt.FirstChar(site));
-        string logo = Settings.SafeBrandAssetUrl(await Settings.Get(SettingKeys.SiteLogoUrl, ""), true);
+        OemBrand.Apply(ts, d, site, companyParam);
+        string brand = OemBrand.BrandName(ts, site);
+        d.Set("brandInitial", Fmt.FirstChar(brand));
+        string logo = Settings.SafeBrandAssetUrl(await Settings.GetFor(tenantId, SettingKeys.SiteLogoUrl, ""), true);
         if (logo.Length > 0) { d.Set("brandLogoUrl", logo); }
-        string sub = await Settings.Get(SettingKeys.SiteSubtitle, "");
-        if (sub.Length == 0) { sub = "安全、敏捷的新一代企业数字化管理底座"; }
+        string sub = await Settings.GetFor(tenantId, SettingKeys.SiteSubtitle, "");
+        if (sub.Length == 0) { sub = Boot.DefaultSiteSubtitle(); }
         d.Set("siteSubtitle", sub);
-        string badge = await Settings.Get(SettingKeys.SiteBrandBadge, "");
-        if (badge.Length == 0) { badge = "ENTERPRISE PLATFORM"; }
+        string badge = await Settings.GetFor(tenantId, SettingKeys.SiteBrandBadge, "");
+        if (badge.Length == 0) { badge = Boot.DefaultBrandBadge(); }
         d.Set("brandBadge", badge);
-        d.Set("siteCopyright", await Settings.Get(SettingKeys.SiteCopyright, ""));
+        d.Set("siteCopyright", await Settings.GetFor(tenantId, SettingKeys.SiteCopyright, ""));
+        d.Set("title", what + " · " + brand);
         d.Set("error", error);
         d.Set("done", done);
         d.Set("user", user);
         d.Set("email", email);
-        if (await Settings.On(SettingKeys.RegisterVerify, true)) { d.Set("needCode", "1"); }
-        if (await Settings.On(SettingKeys.RegisterEnabled, false)) { d.Set("canRegister", "1"); }
-        if (await Settings.On(SettingKeys.ResetEnabled, true)) { d.Set("canReset", "1"); }
+        d.Set("action", OemBrand.MerchantUrl(ts, "/register/submit", companyParam));
+        d.Set("sendCodeUrl", OemBrand.MerchantUrl(ts, "/register/code", companyParam));
+        d.Set("loginUrl", OemBrand.MerchantUrl(ts, Routes.PathOf(typeof(LoginController), "Index", Routes.SignIn), companyParam));
+        if (await Settings.OnFor(tenantId, SettingKeys.RegisterVerify, true)) { d.Set("needCode", "1"); }
+        if (await Settings.OnFor(tenantId, SettingKeys.RegisterEnabled, false)) { d.Set("canRegister", "1"); }
+        if (await Settings.OnFor(tenantId, SettingKeys.ResetEnabled, true)) { d.Set("canReset", "1"); }
         return d;
     }
 }

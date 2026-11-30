@@ -1,5 +1,7 @@
 using System;
+using System.Data;
 using System.Data.Orm;
+using System.Text;
 using System.Web;
 using Zan.Web.Admin;
 using Zan.Web.Core;
@@ -19,85 +21,119 @@ namespace Zan.Web.Account;
 public class LoginController : AppController {
     public static const string Tpl = "Account.LoginController.Index";
 
-    /* 前台登录：同一机制与卡片，自有外壳与目的地——普通成员回站点首页（/），而非一个可能无权进入的管理后台。GET /login 由默认动作 Index 承接；POST /login/submit 由 Submit 承接。 */
+    /* 前台登录：同一机制与卡片。登录后若账号拥有工作台菜单权限则直达工作台，无后台权限则回站点首页（/）。GET /login 由默认动作 Index 承接；POST /login/submit 由 Submit 承接。 */
     [HttpGet]
     [Description("登录")]
     public async void Index() {
+        TenantScope ts = this.Tenant();
+        string comp = this.In("company");
         if (this.IsLogin()) {
-            this.Ctx().Redirect(Routes.PathOf(typeof(Zan.Web.Index.IndexController), "Index", Routes.Home));
+            WebApp cur = WebHost.Current();
+            string land = await MenuService.LandingFor(cur, this.uid, this.Held(), ts);
+            if (land.Length > 0) {
+                this.Ctx().Redirect(OemBrand.WithCompanyQuery(land, OemBrand.LoopbackCompany(ts, comp)));
+                return;
+            }
+            string homePath = Routes.PathOf(typeof(Zan.Web.Index.IndexController), "Index", Routes.Home);
+            this.Ctx().Redirect(OemBrand.MerchantUrl(ts, homePath, comp));
             return;
         }
-        string site = await Settings.Get(SettingKeys.SiteTitle, "ZanWeb");
+        int tenantId = ts.hostTenantId;
+        string site = await Settings.GetFor(tenantId, SettingKeys.SiteTitle, Boot.DefaultSiteTitle());
         string submitPath = Routes.PathOf(typeof(LoginController), "Submit", "/login/submit");
-        this.ViewOf(Tpl, await Form(site, "", this.In("user"),
-            submitPath, "登录", false, true));
+        if (comp.Length > 0) {
+            submitPath = submitPath + "?company=" + Encoding.UrlEncode(comp);
+        }
+        this.ViewOf(Tpl, await FormScope(ts, site, "", this.In("user"),
+            submitPath, "登录", false, true, comp, this.DbReady() ? this.Held() : null));
     }
 
     [HttpPost]
     [Description("登录提交")]
     public async void Submit() {
         string submitPath = Routes.PathOf(typeof(LoginController), "Submit", "/login/submit");
-        string homePath = Routes.PathOf(typeof(Zan.Web.Index.IndexController), "Index", Routes.Home);
+        string comp = this.In("company");
+        if (comp.Length > 0) {
+            submitPath = submitPath + "?company=" + Encoding.UrlEncode(comp);
+        }
+        string homePath = OemBrand.MerchantUrl(
+            this.Tenant(),
+            Routes.PathOf(typeof(Zan.Web.Index.IndexController), "Index", Routes.Home),
+            comp);
         await Attempt(this, submitPath, "登录", false, true, homePath);
     }
 
     /* 两张卡片共用一条登录路径：action/heading/demo/home 只塑造重渲的表单，redirectTo 是成功后的去向；失败重渲同卡片，理由留在用户正看的页面上。static 供 Admin/LoginController.zan 薄壳转发（/admin/login 的声明区在 Admin 区）。 */
     public static async void Attempt(AppController c, string action, string heading,
                               bool demo, bool home, string redirectTo) {
-        string site = await Settings.Get(SettingKeys.SiteTitle, "ZanWeb");
+        TenantScope ts = c.Tenant();
+        int tenantId = ts.hostTenantId;
+        string comp = c.In("company");
+        string site = await Settings.GetFor(tenantId, SettingKeys.SiteTitle, Boot.DefaultSiteTitle());
         string user = c.In("user");
         string pass = c.In("pass");
+        string totp = c.In("totpCode").Trim();
+        IDbConnection db = c.DbReady() ? c.Held() : null;
         if (user.Length == 0 || pass.Length == 0) {
-            c.ViewOf(Tpl, await Form(site, "请输入账号和密码",
-                user, action, heading, demo, home));
+            c.ViewOf(Tpl, await FormScope(ts, site, "请输入账号和密码",
+                user, action, heading, demo, home, comp, db));
             return;
         }
-        if (user.Length > 32 || pass.Length > 64) {
-            c.ViewOf(Tpl, await Form(site, "账号或密码超出长度限制",
-                "", action, heading, demo, home));
+        if (user.Length > 32 || pass.Length > 72) {
+            c.ViewOf(Tpl, await FormScope(ts, site, "账号或密码超出长度限制",
+                "", action, heading, demo, home, comp, db));
             return;
         }
+        string clientIp = ClientIp.Of(c.Ctx());
         /* 空字符串同时覆盖"被限流""无此账号"与"密码错误"，令牌路径不得
            向攻击者区分；页面上限流单独提示（锁状态本就来自攻击者自己
            的失败次数，不构成新信息），日志分开记便于发现爆破。 */
-        string token = await AuthUser.Login(user, pass);
+        string token = await AuthUser.LoginInTenant(tenantId, user, pass, clientIp, totp);
         if (token.Length == 0) {
-            string reason = LoginThrottle.Blocked(user)
-                ? "尝试过于频繁，请稍后再试" : "账号或密码不正确";
+            bool blocked = await LoginThrottle.BlockedInTenantAsync(tenantId, user)
+                || await LoginThrottle.BlockedIpAsync(clientIp);
+            string reason = blocked
+                ? "尝试过于频繁，请稍后再试"
+                : ((totp.Length == 0 && await AuthUser.NeedsMfaChallenge(tenantId, user, pass))
+                    ? "该账号已开启双因素认证，请填写 6 位动态验证码"
+                    : "账号、密码或动态验证码不正确");
             await Record(c, c.Ctx(), user, false, reason);
             if (!AuthToken.Ready()) {
-                c.ViewOf(Tpl, await Form(site,
+                c.ViewOf(Tpl, await FormScope(ts, site,
                     "服务端未配置会话密钥：请在 config/app.json 的 [auth].secret（或环境变量 ZAN_AUTH_SECRET）填入至少 32 字符",
-                    user, action, heading, demo, home));
+                    user, action, heading, demo, home, comp, db));
                 return;
             }
-            c.ViewOf(Tpl, await Form(site, reason,
-                user, action, heading, demo, home));
+            c.ViewOf(Tpl, await FormScope(ts, site, reason,
+                user, action, heading, demo, home, comp, db));
             return;
         }
         await Record(c, c.Ctx(), user, true, "");
         c.Ctx().SetCookie(Cfg.Auth.cookieName, token, Cfg.Auth.ttlSeconds);
-        /* redirectTo 为空 = 管理台壳：落地页交给"该账号可到达的第一个
-           菜单项"（与侧边栏同源同序，看到什么第一项就落到哪里）；
-           一项不可达（新号未授权）落到个人资料页——那里能改密码、能退出，
-           不落 404。非空（前台壳传 /）照旧。 */
-        string target = redirectTo;
+        /* 优先按账号可达工作台菜单跳转；无任何后台菜单权限时再按 redirectTo 回退（前台回首页，后台回个人资料页）。 */
+        WebApp cur = WebHost.Current();
+        string uid2 = await AuthToken.Resolve(token);
+        string target = await MenuService.LandingFor(cur, uid2, c.Held(), ts);
+        if (target.Length > 0) {
+            target = OemBrand.WithCompanyQuery(target, OemBrand.LoopbackCompany(ts, comp));
+        } else {
+            target = redirectTo;
+        }
         if (target.Length == 0) {
-            WebApp cur = WebHost.Current();
-            string uid2 = await AuthToken.Resolve(token);
-            target = await MenuService.LandingFor(cur, uid2, c.Held());
-            if (target.Length == 0) {
-                target = Routes.PathOf(typeof(Zan.Web.Admin.ProfileController), "Index", Routes.Profile);
-            }
+            target = OemBrand.WithCompanyQuery(
+                Routes.PathOf(typeof(Zan.Web.Admin.ProfileController), "Index", Routes.Profile),
+                OemBrand.LoopbackCompany(ts, comp));
         }
         c.Ctx().Redirect(target);
     }
 
-    /* 每次尝试都入 sys_login_log，失败也记：猜测密码的记录只在失败留存时才可追溯。static 供两壳复用。 */
-    static async void Record(AppController c, HttpContext ctx, string user,
+    /* 每次尝试都入 sys_login_log，失败也记：猜测密码的记录只在失败留存时才可追溯。public static 供网页登录与 /api/auth/login 复用。 */
+    public static async void Record(AppController c, HttpContext ctx, string user,
                              bool ok, string message) {
         if (c.Held() == null) { return; }
+        int tenantId = c.Tenant().hostTenantId;
         SysLoginLog row = new SysLoginLog();
+        row.tenantId = tenantId;
         row.userId = 0;
         row.username = user;
         row.ip = ClientIp.Of(ctx);
@@ -109,6 +145,10 @@ public class LoginController : AppController {
         /* 请求连接是惰性的：库不可达在首条语句才暴露为 503 ApiError。
            登录记账不可用时照旧静默跳过，不把登录结果页变成 503。 */
         try {
+            if (user != null && user.Length > 0) {
+                SysUser matched = await c.SysUser.ByTenantUsername(tenantId, user);
+                if (matched != null) { row.userId = matched.id; }
+            }
             int _id = await c.SysLoginLog.Insert(row).ExecuteIdentityAsync();
         } catch (ApiError dbDown) {
             if (dbDown.Status() != 503) { throw; }
@@ -127,18 +167,22 @@ public class LoginController : AppController {
 
     /* 按站点设置补上注册/找回链接与企业品牌徽标；关闭的流程不给出会重定向回此处的页。 */
     public static async ViewData PageWithLinks(string site, string error, string user) {
+        return await PageWithLinksFor(0, site, error, user);
+    }
+
+    public static async ViewData PageWithLinksFor(int tenantId, string site, string error, string user) {
         ViewData d = Page(site, error, user);
-        string logo = Settings.SafeBrandAssetUrl(await Settings.Get(SettingKeys.SiteLogoUrl, ""), true);
+        string logo = Settings.SafeBrandAssetUrl(await Settings.GetFor(tenantId, SettingKeys.SiteLogoUrl, ""), true);
         if (logo.Length > 0) { d.Set("brandLogoUrl", logo); }
-        string sub = await Settings.Get(SettingKeys.SiteSubtitle, "");
-        if (sub.Length == 0) { sub = "安全、敏捷的新一代企业数字化管理底座"; }
+        string sub = await Settings.GetFor(tenantId, SettingKeys.SiteSubtitle, "");
+        if (sub.Length == 0) { sub = Boot.DefaultSiteSubtitle(); }
         d.Set("siteSubtitle", sub);
-        string badge = await Settings.Get(SettingKeys.SiteBrandBadge, "");
-        if (badge.Length == 0) { badge = "ENTERPRISE PLATFORM"; }
+        string badge = await Settings.GetFor(tenantId, SettingKeys.SiteBrandBadge, "");
+        if (badge.Length == 0) { badge = Boot.DefaultBrandBadge(); }
         d.Set("brandBadge", badge);
-        d.Set("siteCopyright", await Settings.Get(SettingKeys.SiteCopyright, ""));
-        bool reg = await Settings.On(SettingKeys.RegisterEnabled, false);
-        bool reset = await Settings.On(SettingKeys.ResetEnabled, true);
+        d.Set("siteCopyright", await Settings.GetFor(tenantId, SettingKeys.SiteCopyright, ""));
+        bool reg = await Settings.OnFor(tenantId, SettingKeys.RegisterEnabled, false);
+        bool reset = await Settings.OnFor(tenantId, SettingKeys.ResetEnabled, true);
         if (reg) { d.Set("canRegister", "1"); }
         if (reset) { d.Set("canReset", "1"); }
         if (reg || reset) { d.Set("authLinks", "1"); }
@@ -149,9 +193,45 @@ public class LoginController : AppController {
     public static async ViewData Form(string site, string error, string user,
                                string action, string heading, bool demo,
                                bool home) {
-        ViewData d = await PageWithLinks(site, error, user);
+        return await FormFor(0, site, error, user, action, heading, demo, home);
+    }
+
+    public static async ViewData FormFor(int tenantId, string site, string error, string user,
+                               string action, string heading, bool demo,
+                               bool home) {
+        TenantScope ts = TenantScope.DefaultSingle();
+        ts.hostTenantId = tenantId;
+        ts.activeTenantId = tenantId;
+        ts.userTenantId = tenantId;
+        return await FormScope(ts, site, error, user, action, heading, demo, home, "", null);
+    }
+
+    public static async ViewData FormScope(TenantScope ts, string site, string error, string user,
+                               string action, string heading, bool demo,
+                               bool home, string companyParam = "", IDbConnection db = null) {
+        int tenantId = ts != null ? ts.hostTenantId : 0;
+        ViewData d = await PageWithLinksFor(tenantId, site, error, user);
+        OemBrand.Apply(ts, d, site, companyParam);
+        string brand = OemBrand.BrandName(ts, site);
+        string cardTitle = (ts != null && ts.oemActive && ts.oemLoginTitle != null && ts.oemLoginTitle.Length > 0)
+            ? ts.oemLoginTitle
+            : (brand + " " + heading);
+        d.Set("brandInitial", Fmt.FirstChar(brand));
+        d.Set("title", heading + " · " + brand);
+        d.Set("cardTitle", cardTitle);
         d.Set("action", action);
         d.Set("heading", heading);
+        d.Set("registerUrl", OemBrand.MerchantUrl(ts, Routes.PathOf(typeof(RegisterController), "Index", Routes.SignUp), companyParam));
+        d.Set("forgotUrl", OemBrand.MerchantUrl(ts, "/forgot", companyParam));
+        OidcConfig oidc = await OidcService.LoadConfigAsync(db, tenantId);
+        if (oidc.IsConfigured()) {
+            d.Set("oidcEnabled", "1");
+            d.Set("oidcLabel", oidc.name);
+            d.Set("oidcLoginUrl", OemBrand.MerchantUrl(ts, "/api/auth/oidc/start?redirect=/admin", companyParam));
+        }
+        if (MvcHooks.HasLoginViewHooks()) {
+            await MvcHooks.RunLoginViewHooks(db, ts, d, companyParam);
+        }
         if (demo) { d.Set("demo", "1"); }
         if (home) { d.Set("home", "1"); }
         return d;

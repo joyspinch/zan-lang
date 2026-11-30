@@ -2,6 +2,7 @@ using System;
 using System.Data;
 using System.Data.Orm;
 using System.Json;
+using System.Text;
 using System.Web;
 using Zan.Web.AdminUi;
 using Zan.Web.Core;
@@ -12,7 +13,7 @@ using Zan.Web;
 
 namespace Zan.Web.Admin.System;
 
-/* /admin/system/roles 角色管理，以及决定每个角色可做什么的屏幕；角色是权利的唯一载体：账号得角色、角色得路由动作、调度器每请求问这张图。故授权对话框为带勾的路由表——可授即存在的动作，新屏幕一编译即可授权，删掉的自动消失。 */
+/* /admin/system/roles 角色管理，以及决定每个角色可做什么的屏幕；角色是权利的唯一载体：账号得角色、角色得路由动作、调度器每请求问这张图。支持多租户隔离、平台专有屏过滤与防越权提权约束。 */
 [Custom(Authorization = CustomAuthorization.Grant, Group = "系统管理", GroupOrder = 90)]
 [Description("角色管理")]
 public class RolesController : AdminController {
@@ -115,9 +116,12 @@ public class RolesController : AdminController {
         if (!this.DataReady()) { return; }
         ListQuery q = this.PagedAny("rank", 20);
         string kw = q.Kw();
+        int tenantId = this.TenantId();
         int total = await this.SysRole
+            .Where(a => a.tenantId == tenantId)
             .WhereIf(kw.Length > 0, a => a.name.Contains(kw)).CountAsync();
         List<SysRole> rows = await this.SysRole
+            .Where(a => a.tenantId == tenantId)
             .WhereIf(kw.Length > 0, a => a.name.Contains(kw))
             .OrderBy(a => a.rank).Skip(q.Skip()).Take(q.Limit()).ToListAsync();
 
@@ -164,7 +168,7 @@ public class RolesController : AdminController {
         int scope = r.dataScope;
         if (scope < DataScope.RoleAll || scope > DataScope.RoleCustom) { scope = DataScope.RoleSelf; }
         string picked = Fmt.Text(r.scopeDepts, "");
-        List<SysDepartment> depts = await this.SysDepartment.OrderBy(a => a.sortOrder).ToListAsync();
+        List<SysDepartment> depts = await this.SysDepartment.AllInTenant(this.TenantId());
 
         JsonWriter w = new JsonWriter();
         w.WriteStartObject();
@@ -191,7 +195,7 @@ public class RolesController : AdminController {
     [Description("角色表单配置")]
     public async void FormConf() {
         int id = this.InAnyInt("id", 0);
-        List<SysDepartment> depts = await this.SysDepartment.OrderBy(a => a.sortOrder).ToListAsync();
+        List<SysDepartment> depts = await this.SysDepartment.AllInTenant(this.TenantId());
 
         JsonWriter w = new JsonWriter();
         w.WriteStartObject();
@@ -283,6 +287,7 @@ public class RolesController : AdminController {
     [Custom(Perm = PermBit.Update)]
     [Description("角色授权矩阵配置")]
     public void GrantConf() {
+        int tenantId = this.TenantId();
         List<string> screens = Perm.Screens();
         List<int> order = Perm.Order();
         List<string> gaps = Perm.Unmarked();
@@ -311,6 +316,7 @@ public class RolesController : AdminController {
         w.WriteStartArray();
         for (int i = 0; i < screens.Count; i = i + 1) {
             string screen = screens[i];
+            if (tenantId > 0 && IsPlatformOnlyScreen(screen)) { continue; }
             int exists = Perm.MaskOf(screen);
             w.WriteStartObject();
             w.WriteProperty("screen", screen);
@@ -343,6 +349,7 @@ public class RolesController : AdminController {
     [Description("角色授权回显")]
     public async void GrantEdit() {
         int id = this.InAnyInt("id", 0);
+        int tenantId = this.TenantId();
         SysRole r = await this.Find(id);
         List<SysRoleGrant> held = await this.SysRoleGrant
             .Where(a => a.roleId == r.id).ToListAsync();
@@ -351,6 +358,7 @@ public class RolesController : AdminController {
         StringBuilder picked = new StringBuilder();
         for (int i = 0; i < screens.Count; i = i + 1) {
             string screen = screens[i];
+            if (tenantId > 0 && IsPlatformOnlyScreen(screen)) { continue; }
             int exists = Perm.MaskOf(screen);
             int mine = 0;
             for (int j = 0; j < held.Count; j = j + 1) {
@@ -403,20 +411,43 @@ public class RolesController : AdminController {
             this.Fail(400, Codes.BadInput, "请选择有效的数据权限范围");
             return;
         }
+        int tenantId = this.TenantId();
+        SysUser me = await this.Admin();
+        DataScope callerScope = await this.Scope();
+        if (me.isSuper != 1 && !callerScope.Any()) {
+            if (dataScope == DataScope.RoleAll) {
+                this.Fail(403, "0403", "无权设置全部数据范围的角色");
+                return;
+            }
+            if (callerScope.Mine() && dataScope != DataScope.RoleSelf) {
+                this.Fail(403, "0403", "仅本人数据范围的管理员不可创建部门范围角色");
+                return;
+            }
+        }
         /* 仅自定义保留部门列表，切离不会留下后续重用的旧集。 */
         string scopeDepts = "";
         if (dataScope == DataScope.RoleCustom) {
-            scopeDepts = await this.ScopeDepts(this.InAny("scopeDepts"));
+            scopeDepts = await this.ScopeDepts(tenantId, this.InAny("scopeDepts"));
             if (scopeDepts.Length == 0) {
                 this.Fail(400, Codes.BadInput, "自定义数据权限至少要选一个部门");
+                return;
+            }
+            if (me.isSuper != 1 && !callerScope.Any() && !DeptsWithinScope(callerScope, scopeDepts)) {
+                this.Fail(403, "0403", "自定义数据权限包含无权管理的部门");
+                return;
             }
         }
 
-        SysRole clash = await this.SysRole.Where(a => a.code == code).FirstAsync();
+        SysRole clash = await this.SysRole.ByTenantCode(tenantId, code);
         if (clash != null && clash.id != id) {
             this.Fail(400, Codes.Conflict, "角色标识 " + code + " 已存在");
+            return;
         }
         SysRole r = id > 0 ? await this.Find(id) : new SysRole();
+        if (id > 0 && me.isSuper != 1) {
+            await this.EnsureManageable(me, callerScope, r);
+        }
+        if (id == 0) { r.tenantId = tenantId; }
         r.name = name;
         r.code = code;
         r.rank = rank;
@@ -448,15 +479,24 @@ public class RolesController : AdminController {
             List<int> ids = this.Ids("ids");
             if (ids.Count > 0) { id = ids[0]; }
         }
+        int tenantId = this.TenantId();
         SysRole r = await this.Find(id);
+        SysUser me = await this.Admin();
+        if (me.isSuper != 1) {
+            DataScope callerScope = await this.Scope();
+            await this.EnsureManageable(me, callerScope, r);
+        }
         int held = await this.SysUserRole.Where(a => a.roleId == id).CountAsync();
         if (held > 0) {
             this.Fail(400, Codes.Conflict, "还有 " + Convert.ToString(held)
                 + " 个账号在使用该角色，请先解除分配");
+            return;
         }
-        if (!await this.Begin()) { this.Fail(503, "2001", "数据库不可用"); }
-        int n = await this.SysRole.Delete().Where(a => a.id == id).ExecuteAffrowsAsync();
+        if (!await this.Begin()) { this.Fail(503, "2001", "数据库不可用"); return; }
+        int n = await this.SysRole.Delete().Where(a => a.id == id && a.tenantId == tenantId).ExecuteAffrowsAsync();
         int _g = await this.SysRoleGrant.Delete().Where(a => a.roleId == id)
+            .ExecuteAffrowsAsync();
+        int _d = await this.SysDepartmentRole.Delete().Where(a => a.roleId == id)
             .ExecuteAffrowsAsync();
         await this.Commit();
         await this.RefreshRoles();
@@ -470,25 +510,33 @@ public class RolesController : AdminController {
     public async void GrantSave() {
         int id = this.InAnyInt("id", 0);
         SysRole r = await this.Find(id);
+        SysUser me = await this.Admin();
+        if (me.isSuper != 1) {
+            DataScope callerScope = await this.Scope();
+            await this.EnsureManageable(me, callerScope, r);
+        }
         string picked = this.InAny("permIds");
-        if (!await this.Begin()) { this.Fail(503, "2001", "数据库不可用"); }
-        int _cleared = await this.SysRoleGrant.Delete()
-            .Where(a => a.roleId == id).ExecuteAffrowsAsync();
-
-        /* 仅存在的位可授权：表单提交"screen:bit"对，路由表没有的（未注册屏幕、无动作按钮）为伪造字段，丢弃而非入库。 */
+        /* 仅存在的位可授权，且非超管不能授出自身未持有的权限位（防越权提权）。 */
         long now = WebApp.NowSeconds();
+        int tenantId = this.TenantId();
         List<string> screens = Perm.Screens();
         List<int> order = Perm.Order();
-        int granted = 0;
+        List<SysRoleGrant> pending = new List<SysRoleGrant>();
         for (int i = 0; i < screens.Count; i = i + 1) {
             string screen = screens[i];
+            if (tenantId > 0 && IsPlatformOnlyScreen(screen)) { continue; }
             int exists = Perm.MaskOf(screen);
+            int callerMask = me.isSuper == 1 ? exists : await AuthUser.MaskOf(this.Held(), this.uid, screen);
             int mask = 0;
             for (int b = 0; b < order.Count; b = b + 1) {
                 int bit = order[b];
                 if ((exists & bit) == 0) { continue; }
                 if (!AuthUser.Holds(picked, screen + ":" + Convert.ToString(bit))) {
                     continue;
+                }
+                if (me.isSuper != 1 && (callerMask & bit) == 0) {
+                    this.Fail(403, "0403", "不可授予超出自身权限范围的动作位");
+                    return;
                 }
                 mask = mask | bit;
             }
@@ -498,15 +546,32 @@ public class RolesController : AdminController {
             g.action = screen;
             g.mask = mask;
             g.createdAt = now;
-            int inserted = await this.SysRoleGrant.Insert(g).ExecuteAffrowsAsync();
+            pending.Add(g);
+        }
+        if (!await this.Begin()) { this.Fail(503, "2001", "数据库不可用"); return; }
+        int _cleared = await this.SysRoleGrant.Delete()
+            .Where(a => a.roleId == id).ExecuteAffrowsAsync();
+        for (int i = 0; i < pending.Count; i = i + 1) {
+            int inserted = await this.SysRoleGrant.Insert(pending[i]).ExecuteAffrowsAsync();
             if (inserted != 1) { throw new Exception("role grant was not saved"); }
-            granted = granted + 1;
         }
         await this.Commit();
         await this.RefreshRoles();
         await this.Note("角色授权", r.code, true,
-            Convert.ToString(granted) + " 项权限");
+            Convert.ToString(pending.Count) + " 项权限");
         this.Saved("授权已保存");
+    }
+
+    private static bool IsPlatformOnlyScreen(string screen) {
+        if (screen == null || screen.Length == 0) { return false; }
+        string s = screen.StartsWith("Zan.Web.") ? screen.Substring(8) : screen;
+        if (Boot.IsPlatformOnlyAppScreen(s) || Boot.IsPlatformOnlyAppScreen(screen)) { return true; }
+        return s.StartsWith("Admin.Monitor.")
+            || s.StartsWith("Admin.Dev.")
+            || s == "Admin.System.DictsController"
+            || s == "Admin.System.DocsController"
+            || s == "Admin.System.JobsController"
+            || s == "Admin.System.MenusController";
     }
 
     private async void RefreshRoles() {
@@ -514,14 +579,14 @@ public class RolesController : AdminController {
     }
 
     private async SysRole Find(int id) {
-        SysRole r = await this.SysRole.Where(a => a.id == id).FirstAsync();
+        SysRole r = await this.SysRole.Where(a => a.id == id && a.tenantId == this.TenantId()).FirstAsync();
         if (r == null) { this.Fail(404, Codes.NotFound, "角色不存在"); }
         return r;
     }
 
-    /* 提交的部门存作 ",3,7,"；只保留存在的——防止伪造部门 id 写进 scope。 */
-    private async string ScopeDepts(string picked) {
-        List<SysDepartment> all = await this.SysDepartment.All();
+    /* 提交的部门存作 ",3,7,"；只保留当前租户内存在的——防止跨租户或伪造部门 id 写进 scope。 */
+    private async string ScopeDepts(int tenantId, string picked) {
+        List<SysDepartment> all = await this.SysDepartment.AllInTenant(tenantId);
         StringBuilder outp = new StringBuilder();
         outp.Append(",");
         int kept = 0;
@@ -536,4 +601,44 @@ public class RolesController : AdminController {
         return outp.ToString();
     }
 
+    private async void EnsureManageable(SysUser me, DataScope callerScope, SysRole r) {
+        if (!await RolesController.CanManageRole(this.Held(), this.TenantId(), me, this.uid, callerScope, r)) {
+            this.Fail(403, "0403", "无权操作超出自身权限或数据范围的角色");
+        }
+    }
+
+    public static bool DeptsWithinScope(DataScope callerScope, string scopeDepts) {
+        if (callerScope == null) { return false; }
+        if (callerScope.Any()) { return true; }
+        if (scopeDepts == null || scopeDepts.Length == 0) { return true; }
+        List<string> parts = scopeDepts.Split(",");
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            int deptId = Filter.ToInt(parts[i], 0);
+            if (deptId > 0 && !callerScope.Covers(0, deptId)) { return false; }
+        }
+        return true;
+    }
+
+    /* 仅超管可管理全权限/全范围角色；普通管理员只能操作不高于自身数据范围与权限掩码的角色。 */
+    public static async bool CanManageRole(IDbConnection db, int tenantId, SysUser me, string uid,
+                                           DataScope callerScope, SysRole r) {
+        if (db == null || me == null || r == null) { return false; }
+        if (me.isSuper == 1) { return true; }
+        if (r.tenantId != tenantId) { return false; }
+        if (callerScope != null && !callerScope.Any()) {
+            if (r.dataScope == DataScope.RoleAll) { return false; }
+            if (callerScope.Mine() && r.dataScope != DataScope.RoleSelf) { return false; }
+            if (r.dataScope == DataScope.RoleCustom && !RolesController.DeptsWithinScope(callerScope, r.scopeDepts)) {
+                return false;
+            }
+        }
+        List<SysRoleGrant> grants = await new SysRoleGrantDao(db).ByRoleId(r.id);
+        for (int i = 0; i < grants.Count; i = i + 1) {
+            SysRoleGrant g = grants[i];
+            if (tenantId > 0 && RolesController.IsPlatformOnlyScreen(g.action)) { return false; }
+            int callerMask = await AuthUser.MaskOf(db, uid, g.action);
+            if ((callerMask & g.mask) != g.mask) { return false; }
+        }
+        return true;
+    }
 }

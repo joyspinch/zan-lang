@@ -1,4 +1,5 @@
 using System;
+using Zan.Web.Account;
 using Zan.Web.Core;
 using Zan.Web.Security;
 using Zan.Web;
@@ -6,7 +7,7 @@ using System.Web;
 
 namespace Zan.Web.Api;
 
-/* 认证端点；路由 /api/auth/login、/api/auth/me。 */
+/* 认证端点；路由 /api/auth/login、/api/auth/me、/api/auth/logout。 */
 [Custom(Authorization = CustomAuthorization.None)]
 [Description("认证")]
 public class AuthController : ApiController {
@@ -16,21 +17,39 @@ public class AuthController : ApiController {
         /* 必填用 Need：缺参数即以 {"code":"0003"} 结束，并让 /api/docs 标此两参数为必填；Validator 留给"存在但不合法"的规则（长度、格式）。 */
         string user = this.Need("user", "user");
         string pass = this.Need("pass", "pass");
+        string totp = this.In("totpCode").Trim();
+        if (totp.Length == 0) { totp = this.In("mfaCode").Trim(); }
         Validator v = new Validator();
         v.MaxLen(user, 32, "user");
-        v.MaxLen(pass, 64, "pass");
+        v.MaxLen(pass, 72, "pass");
         if (!v.Ok()) {
             this.ctx.Status(422, "Unprocessable Entity");
             this.ctx.Api("1003", "validation failed", v.ErrorsJson());
             return;
         }
-        string token = await AuthUser.Login(user, pass);
+        int tenantId = this.Tenant().hostTenantId;
+        string clientIp = ClientIp.Of(this.Ctx());
+        string token = await AuthUser.LoginInTenant(tenantId, user, pass, clientIp, totp);
         if (token.Length == 0) {
+            bool blocked = await LoginThrottle.BlockedInTenantAsync(tenantId, user)
+                || await LoginThrottle.BlockedIpAsync(clientIp);
+            if (!blocked && totp.Length == 0 && await AuthUser.NeedsMfaChallenge(tenantId, user, pass)) {
+                await LoginController.Record(this, this.Ctx(), user, false, "mfa required");
+                this.Fail(401, "1004", "mfa_required: 该账号已开启双因素认证，请输入 6 位动态验证码");
+                return;
+            }
+            string reason = !AuthToken.Ready()
+                ? "auth.secret not ready"
+                : (blocked ? "throttled" : "bad credentials");
+            await LoginController.Record(this, this.Ctx(), user, false, reason);
             if (!AuthToken.Ready()) {
                 this.Fail(503, "1002", "set [auth].secret in config/app.json (or ZAN_AUTH_SECRET) to at least 32 characters");
+                return;
             }
-            this.Fail(401, "1001", "bad credentials");
+            this.Fail(401, "1001", blocked ? "登录尝试过多，请稍后再试" : "账号、密码或动态验证码错误");
+            return;
         }
+        await LoginController.Record(this, this.Ctx(), user, true, "");
         this.ctx.SetCookie(Cfg.Auth.cookieName, token, Cfg.Auth.ttlSeconds);
         JsonWriter w = new JsonWriter();
         w.WriteStartObject();
@@ -43,10 +62,35 @@ public class AuthController : ApiController {
     [Custom(Authorization = CustomAuthorization.Login)]
     [Description("当前用户")]
     public void Me() {
+        TenantScope ts = this.Tenant();
         JsonWriter w = new JsonWriter();
         w.WriteStartObject();
         w.WriteProperty("uid", this.uid);
+        w.WriteProperty("tenantId", ts.userTenantId);
+        w.WriteProperty("activeTenantId", ts.activeTenantId);
+        w.WriteProperty("isImpersonating", ts.isImpersonating);
         w.WriteEndObject();
         this.Ok(w.ToString());
+    }
+
+    [HttpPost]
+    [Custom(Authorization = CustomAuthorization.Login)]
+    [Description("退出登录")]
+    public async void Logout() {
+        if (this.uid != null && this.uid.Length > 0) {
+            int uidInt = Filter.ToInt(this.uid, 0);
+            if (uidInt > 0 && this.DbReady()) {
+                try {
+                    int _n = await this.SysUser.BumpTokenVersion(uidInt);
+                } catch (Exception) {
+                }
+                AuthUser.Forget(this.uid);
+            }
+            if (MvcHooks.HasLogoutHooks() && this.DbReady()) {
+                await MvcHooks.RunLogoutHooks(this.Held(), this.uid);
+            }
+        }
+        this.Ctx().SetCookie(Cfg.Auth.cookieName, "", 0);
+        this.Ok("{\"logout\":true}");
     }
 }

@@ -11,10 +11,10 @@ export interface GridStatusNumericSummary {
   label: string
   field: string
   count: number
-  sum: number
-  avg: number
-  min: number
-  max: number
+  sum: number | string
+  avg: number | string
+  min: number | string
+  max: number | string
 }
 
 export interface GridSortStatusInput {
@@ -234,14 +234,22 @@ export const buildGridStatusNumericSummaries = (
         }
       }
 
+      const fmt = (val: number): number | string => {
+        const rounded = Number(val.toFixed(2))
+        if (typeof column.formatter === 'function') {
+          return String(column.formatter(rounded, {}) ?? rounded)
+        }
+        return rounded
+      }
+
       return {
         label: column.header || column.field,
         field: column.field,
         count,
-        sum: Number(sum.toFixed(2)),
-        avg: Number((sum / count).toFixed(2)),
-        min: Number(min.toFixed(2)),
-        max: Number(max.toFixed(2))
+        sum: fmt(sum),
+        avg: fmt(sum / count),
+        min: fmt(min),
+        max: fmt(max)
       }
     })
     .slice(0, maxSummaryItems)

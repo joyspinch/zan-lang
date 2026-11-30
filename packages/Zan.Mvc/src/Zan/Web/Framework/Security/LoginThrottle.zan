@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Zan.Web.Core;
+using Zan.Web.Services;
 
 namespace Zan.Web.Security;
 
@@ -30,6 +31,7 @@ public class LoginThrottle {
     /* 窗口内第 MaxFails 次失败即锁到窗口滑出。默认 10 次 / 15 分钟：
  十轮爆破 900 秒只试 10 个口令，人工输错也够余量。 */
     public static const int MaxFails = 10;
+    public static const int MaxIpFails = 30;
     public static const int WindowSec = 900;
     /* 键内存上限：Dictionary O(1) 索引，超限先清过期再淘汰最旧窗口。 */
     public static const int MaxKeys = 4096;
@@ -43,9 +45,22 @@ public class LoginThrottle {
         return s;
     }
 
+    public static string KeyFor(int tenantId, string user) {
+        string n = Norm(user);
+        if (n.Length == 0) { return ""; }
+        return Convert.ToString(tenantId) + ":" + n;
+    }
+
     /* 该账号当前是否还允许尝试。 */
     public static bool Allowed(string user) {
-        string key = Norm(user);
+        return AllowedKey(Norm(user), MaxFails);
+    }
+
+    public static bool AllowedInTenant(int tenantId, string user) {
+        return AllowedKey(KeyFor(tenantId, user), MaxFails);
+    }
+
+    private static bool AllowedKey(string key, int limit) {
         if (key.Length == 0) { return true; }
         Dictionary<string, LoginThrottleEntry> map = LoginThrottle.entries;
         if (map == null) { return true; }
@@ -57,13 +72,20 @@ public class LoginThrottle {
                 map.Remove(key);
                 return true;
             }
-            return e.count < MaxFails;
+            return e.count < limit;
         }
     }
 
     /* 记一次失败；新键占用若触顶先清过期项再淘汰最旧。 */
     public static void Fail(string user) {
-        string key = Norm(user);
+        FailKey(Norm(user));
+    }
+
+    public static void FailInTenant(int tenantId, string user) {
+        FailKey(KeyFor(tenantId, user));
+    }
+
+    private static void FailKey(string key) {
         if (key.Length == 0) { return; }
         Dictionary<string, LoginThrottleEntry> map = LoginThrottle.entries;
         if (map == null) { return; }
@@ -105,7 +127,14 @@ public class LoginThrottle {
 
     /* 成功登录清零该账号。 */
     public static void Clear(string user) {
-        string key = Norm(user);
+        ClearKey(Norm(user));
+    }
+
+    public static void ClearInTenant(int tenantId, string user) {
+        ClearKey(KeyFor(tenantId, user));
+    }
+
+    private static void ClearKey(string key) {
         if (key.Length == 0) { return; }
         Dictionary<string, LoginThrottleEntry> map = LoginThrottle.entries;
         if (map == null) { return; }
@@ -117,5 +146,104 @@ public class LoginThrottle {
     /* 被限流即 true——仅供界面文案，不改变 Login 的应答语义。 */
     public static bool Blocked(string user) {
         return !Allowed(user);
+    }
+
+    public static bool BlockedInTenant(int tenantId, string user) {
+        return !AllowedInTenant(tenantId, user);
+    }
+
+    /* 跨 Worker / 跨节点共享限流（配置 Redis 时走共享缓存，未配置或启用主库兜底时走 DistributedStateStore）：
+       支持 (tenantId, username) 账号维度与 clientIp 来源 IP 双维度。 */
+    private static string RedisKey(string bucket, string key) {
+        return "zan:login_throttle:" + bucket + ":" + key;
+    }
+
+    public static async bool AllowedInTenantAsync(int tenantId, string user) {
+        string key = KeyFor(tenantId, user);
+        if (key.Length == 0) { return true; }
+        AppServices sv = AppServices.Current();
+        if (sv != null && sv.Cache() != null && sv.Cache().Shared()) {
+            string raw = await Cache.GetAsync(RedisKey("u", key));
+            int n = Filter.ToInt(raw, 0);
+            return n < MaxFails;
+        }
+        if (Cfg.Cache.driver != "redis" && DistributedStateStore.CanUseDb()) {
+            long cnt = await DistributedStateStore.GetWindowCountAsync(RedisKey("u", key));
+            return cnt < (long)MaxFails;
+        }
+        return AllowedKey(key, MaxFails);
+    }
+
+    public static async void FailInTenantAsync(int tenantId, string user) {
+        string key = KeyFor(tenantId, user);
+        if (key.Length == 0) { return; }
+        AppServices sv = AppServices.Current();
+        if (sv != null && sv.Cache() != null && sv.Cache().Shared()) {
+            string rk = RedisKey("u", key);
+            int cur = Filter.ToInt(await Cache.GetAsync(rk), 0);
+            await Cache.SetTtlAsync(rk, Convert.ToString(cur + 1), WindowSec);
+            return;
+        }
+        if (Cfg.Cache.driver != "redis" && DistributedStateStore.CanUseDb()) {
+            await DistributedStateStore.IncrementWindowAsync(RedisKey("u", key), 1L, WindowSec);
+            return;
+        }
+        FailKey(key);
+    }
+
+    public static async void ClearInTenantAsync(int tenantId, string user) {
+        string key = KeyFor(tenantId, user);
+        if (key.Length == 0) { return; }
+        AppServices sv = AppServices.Current();
+        if (sv != null && sv.Cache() != null && sv.Cache().Shared()) {
+            await Cache.DelAsync(RedisKey("u", key));
+            return;
+        }
+        if (Cfg.Cache.driver != "redis" && DistributedStateStore.CanUseDb()) {
+            await DistributedStateStore.DeleteBucketAsync(RedisKey("u", key));
+        }
+        ClearKey(key);
+    }
+
+    public static async bool BlockedInTenantAsync(int tenantId, string user) {
+        return !await AllowedInTenantAsync(tenantId, user);
+    }
+
+    public static async bool AllowedIpAsync(string clientIp) {
+        if (clientIp == null || clientIp.Length == 0) { return true; }
+        string ip = ClientIp.Canonical(clientIp);
+        if (ip.Length == 0) { ip = clientIp.Trim(); }
+        AppServices sv = AppServices.Current();
+        if (sv != null && sv.Cache() != null && sv.Cache().Shared()) {
+            int n = Filter.ToInt(await Cache.GetAsync(RedisKey("ip", ip)), 0);
+            return n < MaxIpFails;
+        }
+        if (Cfg.Cache.driver != "redis" && DistributedStateStore.CanUseDb()) {
+            long cnt = await DistributedStateStore.GetWindowCountAsync(RedisKey("ip", ip));
+            return cnt < (long)MaxIpFails;
+        }
+        return AllowedKey("ip:" + ip, MaxIpFails);
+    }
+
+    public static async void FailIpAsync(string clientIp) {
+        if (clientIp == null || clientIp.Length == 0) { return; }
+        string ip = ClientIp.Canonical(clientIp);
+        if (ip.Length == 0) { ip = clientIp.Trim(); }
+        AppServices sv = AppServices.Current();
+        if (sv != null && sv.Cache() != null && sv.Cache().Shared()) {
+            string rk = RedisKey("ip", ip);
+            int cur = Filter.ToInt(await Cache.GetAsync(rk), 0);
+            await Cache.SetTtlAsync(rk, Convert.ToString(cur + 1), WindowSec);
+            return;
+        }
+        if (Cfg.Cache.driver != "redis" && DistributedStateStore.CanUseDb()) {
+            await DistributedStateStore.IncrementWindowAsync(RedisKey("ip", ip), 1L, WindowSec);
+            return;
+        }
+        FailKey("ip:" + ip);
+    }
+
+    public static async bool BlockedIpAsync(string clientIp) {
+        return !await AllowedIpAsync(clientIp);
     }
 }

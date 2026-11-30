@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Data;
+using System.Json;
 using System.Web;
 using Zan.Web.Model;
 using Zan.Web.Security;
@@ -19,10 +20,13 @@ public async delegate void ScopeResolveFn(IDbConnection db, SysUser user, DataSc
 /* 菜单扩展点：菜单树收集完成、排序输出前执行，可用于动态过滤、改写或追加菜单项。 */
 public async delegate void MenuHookFn(IDbConnection db, string uid, string activePath, List<MenuNode> nodes);
 
+/* 多租户菜单扩展点：带 TenantScope 上下文的菜单裁剪/改写钩子（例如平台模式 vs 租户套餐模块裁剪）。 */
+public async delegate void TenantMenuHookFn(IDbConnection db, string uid, string activePath, TenantScope scope, List<MenuNode> nodes);
+
 /* 操作审计扩展点：操作日志入库前执行。返回 false 可拦截默认入库（例如改由异步总线投递）。 */
 public async delegate bool AuditHookFn(IDbConnection db, SysOperationLog entry);
 
-/* 登录令牌声明扩展点：密码校验通过、签发加密 Cookie/Bearer 令牌前执行，可注入 activeCompanyId / tenantId 等签名声明。 */
+/* 登录令牌声明扩展点：密码校验通过、签发加密 Cookie/Bearer 令牌前执行，可注入 tenantId / acid 等签名声明。 */
 public async delegate void TokenClaimsFn(IDbConnection db, SysUser user, Dictionary<string, string> claims);
 
 /* 资源数据域解析扩展点：在基础 sys_user_scope 解析完成后执行，可用于按当前租户/公司动态收窄或计算 RowScope。 */
@@ -31,16 +35,89 @@ public async delegate void GrantResolveFn(IDbConnection db, int userId, string k
 /* 仪表盘摘要扩展点：向 /api/admin/summary 与后台仪表盘注入业务自定义 KPI 指标。 */
 public async delegate void SummaryHookFn(IDbConnection db, DataScope scope, Dictionary<string, string> metrics);
 
+/* 自定义主体令牌版本号校验扩展点：用于非 SysUser 主体（如店铺/租户会话令牌）的版本号校验；返回 < 0 时回退默认 AuthUser 校验。 */
+public async delegate int TokenVersionHookFn(string uid);
+
+/* 前端壳元数据扩展点：向 /api/shell/meta 追加应用级配置（如 siteTitle、contextSwitcher、blockingCodes、taskStream、headerBadges 等 Raw JSON 值）。 */
+public async delegate void ShellMetaHookFn(HttpContext ctx, IDbConnection db, Dictionary<string, string> extraRawJson);
+
+/* 前端壳元数据流式扩展点：允许应用使用 JsonWriter 向 /api/shell/meta 写入协议扩展字段。 */
+public async delegate void ShellMetaWriterHookFn(IDbConnection db, string uid, TenantScope scope, JsonWriter writer);
+
+/* 前端壳用户信息扩展点：为 /api/shell/me 提供自定义主体（或追加扩展字段）的 Raw JSON 字段；返回 true 表示已完整接管用户资料输出。 */
+public async delegate bool ShellUserHookFn(HttpContext ctx, IDbConnection db, string uid, Dictionary<string, string> userRawJson);
+
+/* 自定义主体登出扩展点：在 /api/shell/logout 时触发，用于吊销非 SysUser 主体（如 shop:<id>）的令牌版本。 */
+public async delegate void LogoutHookFn(IDbConnection db, string uid);
+
+/* 多租户解析扩展点：在请求租约借出后、控制器动作运行前解析当前请求的 TenantScope（域名 -> tenantId、令牌 cid/acid）。 */
+public async delegate TenantScope TenantResolveFn(IDbConnection db, HttpContext ctx, string uid, Dictionary<string, string> claims);
+
+/* 多租户守卫扩展点：在 TenantScope 解析完成后校验模块开通、套餐、启停与跨租户访问，返回 false 即拦截请求。 */
+public async delegate bool TenantGuardFn(IDbConnection db, HttpContext ctx, string uid, TenantScope scope);
+
+/* 租户配额校验扩展点：新建受配额约束资源（如 "users"）前触发，返回非空错误文案表示超出上限并拒绝。 */
+public async delegate string TenantQuotaHookFn(IDbConnection db, int tenantId, string resource);
+
+/* 权限索引与基础授权同步完成后的扩展点：此时 Perm.Screens() 已就绪，可为租户幂等补齐默认角色与授权。 */
+public async delegate void PermissionsReadyHookFn(IDbConnection db);
+
+/* 通用壳视角切换器扩展点：按当前用户权限返回顶栏视角切换协议 JSON（空串表示无切换权或不展示）。 */
+public async delegate string TenantSwitcherHookFn(IDbConnection db, string uid, TenantScope scope);
+
+/* 登录页视图扩展点：允许业务应用向登录模板 ViewData 注入第三方登录入口（如飞书扫码链接等）。 */
+public async delegate void LoginViewHookFn(IDbConnection db, TenantScope scope, ViewData viewData, string companyParam);
+
+/* 注册页跳转扩展点：允许业务应用在多租户/自助入驻场景下重定向 /register（如跳转到 /onboarding）。 */
+public async delegate string RegisterRedirectHookFn(IDbConnection db, TenantScope scope, string companyParam, string inviteCode);
+
+/* 系统设置校验扩展点：允许业务应用校验扩展设置项；返回非空文本表示校验失败原因。 */
+public async delegate string SettingsValidateHookFn(SysSiteSetting setting, string rawValue);
+
+/* 系统设置摘要卡片扩展点：向系统设置页摘要条注入扩展状态项。 */
+public async delegate void SettingsSummaryHookFn(IDbConnection db, int tenantId, JsonWriter writer);
+
+/* 系统设置分组动作扩展点：向系统设置分组头部注入扩展操作按钮。 */
+public async delegate void SettingsTabActionsHookFn(IDbConnection db, int tenantId, string groupName, JsonWriter writer);
+
+/* 存储与外部网关就绪探测扩展点：在系统设置检测动作中附加业务级就绪摘要。 */
+public async delegate string StorageTestHookFn(IDbConnection db);
+
+/* AI 预付算力余额拦截扩展点：调用上游大模型前执行，返回非空错误文案表示余额不足或策略拦截。 */
+public async delegate string AiBillingPreCheckFn(IDbConnection db, int tenantId, string modelCode, bool isPerRequest);
+
+/* AI 算力消费结算扩展点：调用上游大模型成功后执行，按响应 usage JSON 或字符估算扣减算力并写入账本。 */
+public async delegate void AiBillingSettleFn(IDbConnection db, int tenantId, string endpoint, string modelCode, string rawResponseJson, int promptChars, int completionChars, bool isPerRequest);
+
 /* Zan.Mvc 可扩展钩子注册中心：让多租户、SaaS 策略、自定义认证与菜单扩展留在应用/扩展层，保持核心框架精炼。 */
 public class MvcHooks {
     private static List<LoginGuardFn> loginGuards = new List<LoginGuardFn>();
     private static List<LoginEventFn> loginEvents = new List<LoginEventFn>();
     private static List<ScopeResolveFn> scopeResolvers = new List<ScopeResolveFn>();
     private static List<MenuHookFn> menuHooks = new List<MenuHookFn>();
+    private static List<TenantMenuHookFn> tenantMenuHooks = new List<TenantMenuHookFn>();
     private static List<AuditHookFn> auditHooks = new List<AuditHookFn>();
     private static List<TokenClaimsFn> tokenClaimHooks = new List<TokenClaimsFn>();
     private static List<GrantResolveFn> grantResolvers = new List<GrantResolveFn>();
     private static List<SummaryHookFn> summaryHooks = new List<SummaryHookFn>();
+    private static List<TokenVersionHookFn> tokenVersionHooks = new List<TokenVersionHookFn>();
+    private static List<ShellMetaHookFn> shellMetaHooks = new List<ShellMetaHookFn>();
+    private static List<ShellMetaWriterHookFn> shellMetaWriterHooks = new List<ShellMetaWriterHookFn>();
+    private static List<ShellUserHookFn> shellUserHooks = new List<ShellUserHookFn>();
+    private static List<LogoutHookFn> logoutHooks = new List<LogoutHookFn>();
+    private static List<TenantResolveFn> tenantResolvers = new List<TenantResolveFn>();
+    private static List<TenantGuardFn> tenantGuards = new List<TenantGuardFn>();
+    private static List<TenantQuotaHookFn> tenantQuotaHooks = new List<TenantQuotaHookFn>();
+    private static List<PermissionsReadyHookFn> permissionsReadyHooks = new List<PermissionsReadyHookFn>();
+    private static List<TenantSwitcherHookFn> tenantSwitcherHooks = new List<TenantSwitcherHookFn>();
+    private static List<LoginViewHookFn> loginViewHooks = new List<LoginViewHookFn>();
+    private static List<RegisterRedirectHookFn> registerRedirectHooks = new List<RegisterRedirectHookFn>();
+    private static List<SettingsValidateHookFn> settingsValidateHooks = new List<SettingsValidateHookFn>();
+    private static List<SettingsSummaryHookFn> settingsSummaryHooks = new List<SettingsSummaryHookFn>();
+    private static List<SettingsTabActionsHookFn> settingsTabActionHooks = new List<SettingsTabActionsHookFn>();
+    private static List<StorageTestHookFn> storageTestHooks = new List<StorageTestHookFn>();
+    private static List<AiBillingPreCheckFn> aiBillingPreChecks = new List<AiBillingPreCheckFn>();
+    private static List<AiBillingSettleFn> aiBillingSettles = new List<AiBillingSettleFn>();
 
     public static void OnLoginCheck(LoginGuardFn fn) {
         if (fn != null) { loginGuards.Add(fn); }
@@ -56,6 +133,10 @@ public class MvcHooks {
 
     public static void OnMenu(MenuHookFn fn) {
         if (fn != null) { menuHooks.Add(fn); }
+    }
+
+    public static void OnTenantMenu(TenantMenuHookFn fn) {
+        if (fn != null) { tenantMenuHooks.Add(fn); }
     }
 
     public static void OnAudit(AuditHookFn fn) {
@@ -74,25 +155,135 @@ public class MvcHooks {
         if (fn != null) { summaryHooks.Add(fn); }
     }
 
+    public static void OnTokenVersion(TokenVersionHookFn fn) {
+        if (fn != null) { tokenVersionHooks.Add(fn); }
+    }
+
+    public static void OnShellMeta(ShellMetaHookFn fn) {
+        if (fn != null) { shellMetaHooks.Add(fn); }
+    }
+
+    public static void OnShellMetaWriter(ShellMetaWriterHookFn fn) {
+        if (fn != null) { shellMetaWriterHooks.Add(fn); }
+    }
+
+    public static void OnShellUser(ShellUserHookFn fn) {
+        if (fn != null) { shellUserHooks.Add(fn); }
+    }
+
+    public static void OnLogout(LogoutHookFn fn) {
+        if (fn != null) { logoutHooks.Add(fn); }
+    }
+
+    public static void OnTenantResolve(TenantResolveFn fn) {
+        if (fn != null) { tenantResolvers.Add(fn); }
+    }
+
+    public static void OnTenantGuard(TenantGuardFn fn) {
+        if (fn != null) { tenantGuards.Add(fn); }
+    }
+
+    public static void OnTenantQuota(TenantQuotaHookFn fn) {
+        if (fn != null) { tenantQuotaHooks.Add(fn); }
+    }
+
+    public static void OnPermissionsReady(PermissionsReadyHookFn fn) {
+        if (fn != null) { permissionsReadyHooks.Add(fn); }
+    }
+
+    public static void OnTenantSwitcher(TenantSwitcherHookFn fn) {
+        if (fn != null) { tenantSwitcherHooks.Add(fn); }
+    }
+
+    public static void OnLoginView(LoginViewHookFn fn) {
+        if (fn != null) { loginViewHooks.Add(fn); }
+    }
+
+    public static void OnRegisterRedirect(RegisterRedirectHookFn fn) {
+        if (fn != null) { registerRedirectHooks.Add(fn); }
+    }
+
+    public static void OnSettingsValidate(SettingsValidateHookFn fn) {
+        if (fn != null) { settingsValidateHooks.Add(fn); }
+    }
+
+    public static void OnSettingsSummary(SettingsSummaryHookFn fn) {
+        if (fn != null) { settingsSummaryHooks.Add(fn); }
+    }
+
+    public static void OnSettingsTabActions(SettingsTabActionsHookFn fn) {
+        if (fn != null) { settingsTabActionHooks.Add(fn); }
+    }
+
+    public static void OnStorageTest(StorageTestHookFn fn) {
+        if (fn != null) { storageTestHooks.Add(fn); }
+    }
+
+    public static void OnAiBillingPreCheck(AiBillingPreCheckFn fn) {
+        if (fn != null) { aiBillingPreChecks.Add(fn); }
+    }
+
+    public static void OnAiBillingSettle(AiBillingSettleFn fn) {
+        if (fn != null) { aiBillingSettles.Add(fn); }
+    }
+
     public static void Clear() {
         loginGuards.Clear();
         loginEvents.Clear();
         scopeResolvers.Clear();
         menuHooks.Clear();
+        tenantMenuHooks.Clear();
         auditHooks.Clear();
         tokenClaimHooks.Clear();
         grantResolvers.Clear();
         summaryHooks.Clear();
+        tokenVersionHooks.Clear();
+        shellMetaHooks.Clear();
+        shellMetaWriterHooks.Clear();
+        shellUserHooks.Clear();
+        logoutHooks.Clear();
+        tenantResolvers.Clear();
+        tenantGuards.Clear();
+        tenantQuotaHooks.Clear();
+        permissionsReadyHooks.Clear();
+        tenantSwitcherHooks.Clear();
+        loginViewHooks.Clear();
+        registerRedirectHooks.Clear();
+        settingsValidateHooks.Clear();
+        settingsSummaryHooks.Clear();
+        settingsTabActionHooks.Clear();
+        storageTestHooks.Clear();
+        aiBillingPreChecks.Clear();
+        aiBillingSettles.Clear();
     }
 
     public static bool HasLoginGuards() { return loginGuards.Count > 0; }
     public static bool HasLoginEvents() { return loginEvents.Count > 0; }
     public static bool HasScopeResolvers() { return scopeResolvers.Count > 0; }
     public static bool HasMenuHooks() { return menuHooks.Count > 0; }
+    public static bool HasTenantMenuHooks() { return tenantMenuHooks.Count > 0; }
     public static bool HasAuditHooks() { return auditHooks.Count > 0; }
     public static bool HasTokenClaimHooks() { return tokenClaimHooks.Count > 0; }
     public static bool HasGrantResolvers() { return grantResolvers.Count > 0; }
     public static bool HasSummaryHooks() { return summaryHooks.Count > 0; }
+    public static bool HasTokenVersionHooks() { return tokenVersionHooks.Count > 0; }
+    public static bool HasShellMetaHooks() { return shellMetaHooks.Count > 0; }
+    public static bool HasShellMetaWriterHooks() { return shellMetaWriterHooks.Count > 0; }
+    public static bool HasShellUserHooks() { return shellUserHooks.Count > 0; }
+    public static bool HasLogoutHooks() { return logoutHooks.Count > 0; }
+    public static bool HasTenantResolvers() { return tenantResolvers.Count > 0; }
+    public static bool HasTenantGuards() { return tenantGuards.Count > 0; }
+    public static bool HasTenantQuotaHooks() { return tenantQuotaHooks.Count > 0; }
+    public static bool HasPermissionsReadyHooks() { return permissionsReadyHooks.Count > 0; }
+    public static bool HasTenantSwitcherHooks() { return tenantSwitcherHooks.Count > 0; }
+    public static bool HasLoginViewHooks() { return loginViewHooks.Count > 0; }
+    public static bool HasRegisterRedirectHooks() { return registerRedirectHooks.Count > 0; }
+    public static bool HasSettingsValidateHooks() { return settingsValidateHooks.Count > 0; }
+    public static bool HasSettingsSummaryHooks() { return settingsSummaryHooks.Count > 0; }
+    public static bool HasSettingsTabActionHooks() { return settingsTabActionHooks.Count > 0; }
+    public static bool HasStorageTestHooks() { return storageTestHooks.Count > 0; }
+    public static bool HasAiBillingPreChecks() { return aiBillingPreChecks.Count > 0; }
+    public static bool HasAiBillingSettles() { return aiBillingSettles.Count > 0; }
 
     public static async string RunLoginGuards(IDbConnection db, SysUser user) {
         for (int i = 0; i < loginGuards.Count; i = i + 1) {
@@ -119,6 +310,13 @@ public class MvcHooks {
         if (nodes == null) { return; }
         for (int i = 0; i < menuHooks.Count; i = i + 1) {
             await menuHooks[i](db, uid, activePath, nodes);
+        }
+    }
+
+    public static async void RunTenantMenuHooks(IDbConnection db, string uid, string activePath, TenantScope scope, List<MenuNode> nodes) {
+        if (nodes == null) { return; }
+        for (int i = 0; i < tenantMenuHooks.Count; i = i + 1) {
+            await tenantMenuHooks[i](db, uid, activePath, scope, nodes);
         }
     }
 
@@ -149,6 +347,149 @@ public class MvcHooks {
         if (metrics == null) { return; }
         for (int i = 0; i < summaryHooks.Count; i = i + 1) {
             await summaryHooks[i](db, scope, metrics);
+        }
+    }
+
+    public static async int RunTokenVersionHooks(string uid) {
+        if (uid == null || uid.Length == 0) { return -1; }
+        for (int i = 0; i < tokenVersionHooks.Count; i = i + 1) {
+            int ver = await tokenVersionHooks[i](uid);
+            if (ver >= 0) { return ver; }
+        }
+        return -1;
+    }
+
+    public static async void RunShellMetaHooks(HttpContext ctx, IDbConnection db, Dictionary<string, string> extraRawJson) {
+        if (extraRawJson == null) { return; }
+        for (int i = 0; i < shellMetaHooks.Count; i = i + 1) {
+            await shellMetaHooks[i](ctx, db, extraRawJson);
+        }
+    }
+
+    public static async void RunShellMetaWriterHooks(IDbConnection db, string uid, TenantScope scope, JsonWriter writer) {
+        if (writer == null) { return; }
+        for (int i = 0; i < shellMetaWriterHooks.Count; i = i + 1) {
+            await shellMetaWriterHooks[i](db, uid, scope, writer);
+        }
+    }
+
+    public static async bool RunShellUserHooks(HttpContext ctx, IDbConnection db, string uid, Dictionary<string, string> userRawJson) {
+        if (userRawJson == null) { return false; }
+        for (int i = 0; i < shellUserHooks.Count; i = i + 1) {
+            bool handled = await shellUserHooks[i](ctx, db, uid, userRawJson);
+            if (handled) { return true; }
+        }
+        return false;
+    }
+
+    public static async void RunLogoutHooks(IDbConnection db, string uid) {
+        if (uid == null || uid.Length == 0) { return; }
+        for (int i = 0; i < logoutHooks.Count; i = i + 1) {
+            await logoutHooks[i](db, uid);
+        }
+    }
+
+    public static async TenantScope RunTenantResolvers(IDbConnection db, HttpContext ctx, string uid, Dictionary<string, string> claims) {
+        TenantScope last = null;
+        for (int i = 0; i < tenantResolvers.Count; i = i + 1) {
+            TenantScope s = await tenantResolvers[i](db, ctx, uid, claims);
+            if (s != null) {
+                last = s;
+                if (!s.ok) { return s; }
+            }
+        }
+        return last;
+    }
+
+    public static async bool RunTenantGuards(IDbConnection db, HttpContext ctx, string uid, TenantScope scope) {
+        for (int i = 0; i < tenantGuards.Count; i = i + 1) {
+            bool ok = await tenantGuards[i](db, ctx, uid, scope);
+            if (!ok) { return false; }
+        }
+        return true;
+    }
+
+    public static async string RunTenantQuotaHooks(IDbConnection db, int tenantId, string resource) {
+        for (int i = 0; i < tenantQuotaHooks.Count; i = i + 1) {
+            string msg = await tenantQuotaHooks[i](db, tenantId, resource);
+            if (msg != null && msg.Length > 0) { return msg; }
+        }
+        return "";
+    }
+
+    public static async string RunTenantSwitcherHooks(IDbConnection db, string uid, TenantScope scope) {
+        for (int i = 0; i < tenantSwitcherHooks.Count; i = i + 1) {
+            string json = await tenantSwitcherHooks[i](db, uid, scope);
+            if (json != null && json.Length > 0) { return json; }
+        }
+        return "";
+    }
+
+    public static async void RunPermissionsReadyHooks(IDbConnection db) {
+        for (int i = 0; i < permissionsReadyHooks.Count; i = i + 1) {
+            await permissionsReadyHooks[i](db);
+        }
+    }
+
+    public static async void RunLoginViewHooks(IDbConnection db, TenantScope scope, ViewData viewData, string companyParam) {
+        if (viewData == null) { return; }
+        for (int i = 0; i < loginViewHooks.Count; i = i + 1) {
+            await loginViewHooks[i](db, scope, viewData, companyParam);
+        }
+    }
+
+    public static async string RunRegisterRedirectHooks(IDbConnection db, TenantScope scope, string companyParam, string inviteCode) {
+        for (int i = 0; i < registerRedirectHooks.Count; i = i + 1) {
+            string target = await registerRedirectHooks[i](db, scope, companyParam, inviteCode);
+            if (target != null && target.Length > 0) { return target; }
+        }
+        return "";
+    }
+
+    public static async string RunSettingsValidateHooks(SysSiteSetting setting, string rawValue) {
+        for (int i = 0; i < settingsValidateHooks.Count; i = i + 1) {
+            string err = await settingsValidateHooks[i](setting, rawValue);
+            if (err != null && err.Length > 0) { return err; }
+        }
+        return "";
+    }
+
+    public static async void RunSettingsSummaryHooks(IDbConnection db, int tenantId, JsonWriter writer) {
+        if (writer == null) { return; }
+        for (int i = 0; i < settingsSummaryHooks.Count; i = i + 1) {
+            await settingsSummaryHooks[i](db, tenantId, writer);
+        }
+    }
+
+    public static async void RunSettingsTabActionHooks(IDbConnection db, int tenantId, string groupName, JsonWriter writer) {
+        if (writer == null) { return; }
+        for (int i = 0; i < settingsTabActionHooks.Count; i = i + 1) {
+            await settingsTabActionHooks[i](db, tenantId, groupName, writer);
+        }
+    }
+
+    public static async string RunStorageTestHooks(IDbConnection db) {
+        string joined = "";
+        for (int i = 0; i < storageTestHooks.Count; i = i + 1) {
+            string part = await storageTestHooks[i](db);
+            if (part != null && part.Length > 0) {
+                joined = joined.Length > 0 ? (joined + "; " + part) : part;
+            }
+        }
+        return joined;
+    }
+
+    public static async string RunAiBillingPreChecks(IDbConnection db, int tenantId, string modelCode, bool isPerRequest) {
+        for (int i = 0; i < aiBillingPreChecks.Count; i = i + 1) {
+            string msg = await aiBillingPreChecks[i](db, tenantId, modelCode, isPerRequest);
+            if (msg != null && msg.Length > 0) { return msg; }
+        }
+        return "";
+    }
+
+    public static async void RunAiBillingSettles(IDbConnection db, int tenantId, string endpoint, string modelCode, string rawResponseJson, int promptChars, int completionChars, bool isPerRequest) {
+        for (int i = 0; i < aiBillingSettles.Count; i = i + 1) {
+            await aiBillingSettles[i](db, tenantId, endpoint, modelCode, rawResponseJson, promptChars, completionChars, isPerRequest);
         }
     }
 }

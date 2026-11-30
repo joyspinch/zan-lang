@@ -8,6 +8,8 @@ using System.Net.Sse;
 using System.Text;
 using System.Threading;
 using System.Web;
+using Zan.Web.Core;
+using Zan.Web.Dao;
 using Zan.Web.Security;
 using Zan.Web.Services;
 
@@ -128,12 +130,89 @@ public class Ai {
         return all[0];
     }
 
+    /* 租户每日 AI 调用限额与预付算力余额检查（默认每租户每日 500 次，可通过 ai.dailyLimit 覆盖；-1 不限；持久化于 sys_ai_daily_usage 并支持配额与预付算力钩子）。 */
+    private static async string CheckTenantQuota(int tenantId) {
+        return await CheckTenantQuotaForModel(tenantId, "", false);
+    }
+
+    private static async string CheckTenantQuotaForModel(int tenantId, string modelCode, bool isPerRequest) {
+        if (tenantId < 0) { tenantId = 0; }
+        string rawLim = await Settings.GetFor(tenantId, SettingKeys.AiDailyLimit, "500");
+        int limit = Filter.ToInt(rawLim, 500);
+        if (limit == 0) { limit = 500; }
+        bool usesPlatformPool = true;
+        if (tenantId > 0) {
+            StrMap ownSettings = await Settings.OwnAllFor(tenantId);
+            string ownKey = ownSettings.Get(SettingKeys.AiApiKey);
+            if (ownKey != null && ownKey.Trim().Length > 0) {
+                usesPlatformPool = false;
+            } else {
+                string platLimRaw = await Settings.GetFor(0, SettingKeys.AiDailyLimit, "500");
+                int platLim = Filter.ToInt(platLimRaw, 500);
+                if (platLim == 0) { platLim = 500; }
+                if (platLim > 0 && (limit < 0 || limit > platLim)) {
+                    limit = platLim;
+                }
+            }
+        }
+
+        bool needBilling = tenantId > 0 && usesPlatformPool && MvcHooks.HasAiBillingPreChecks();
+        bool needHook = tenantId > 0 && MvcHooks.HasTenantQuotaHooks();
+        bool needDaily = limit > 0;
+        if (!needBilling && !needHook && !needDaily) { return ""; }
+
+        IDbConnection db = await AuthUser.Lease();
+        if (db == null) {
+            return (needDaily || needBilling) ? "配额服务暂不可用，请稍后再试" : "";
+        }
+        try {
+            if (needBilling) {
+                string billErr = await MvcHooks.RunAiBillingPreChecks(db, tenantId, modelCode != null ? modelCode : "", isPerRequest);
+                if (billErr.Length > 0) { return billErr; }
+            }
+            if (needHook) {
+                string denied = await MvcHooks.RunTenantQuotaHooks(db, tenantId, "ai:1");
+                if (denied.Length > 0) { return denied; }
+            }
+            if (needDaily) {
+                long now = (long)WebApp.NowSeconds();
+                long day = now / 86400L;
+                bool ok = await new SysAiDailyUsageDao(db).TryAcquireDaily(db, tenantId, day, limit, now);
+                if (!ok) {
+                    return "今日 AI 调用次数已达上限（" + Convert.ToString(limit) + " 次/日），请明日再试";
+                }
+            }
+        } finally {
+            AuthUser.Give(db);
+        }
+        return "";
+    }
+
+    private static async void SettleTenantBilling(int tenantId, string endpoint, string modelCode, string rawResponseJson, int promptChars, int completionChars, bool isPerRequest) {
+        if (tenantId <= 0 || !MvcHooks.HasAiBillingSettles()) { return; }
+        IDbConnection db = await AuthUser.Lease();
+        if (db == null) { return; }
+        try {
+            StrMap ownSettings = await Settings.OwnAllForConn(db, tenantId);
+            string ownKey = ownSettings.Get(SettingKeys.AiApiKey);
+            if (ownKey != null && ownKey.Trim().Length > 0) { return; }
+            await MvcHooks.RunAiBillingSettles(db, tenantId, endpoint, modelCode != null ? modelCode : "", rawResponseJson != null ? rawResponseJson : "", promptChars, completionChars, isPerRequest);
+        } finally {
+            AuthUser.Give(db);
+        }
+    }
+
     /* AI 服务已配置可用（启用、URL、模型、Key 齐全，本地可免 Key）。 */
     public static async bool Ready() {
-        if (!await Settings.On(SettingKeys.AiEnabled, false)) { return false; }
-        string url = await Settings.Get(SettingKeys.AiBaseUrl, "");
-        string key = await Settings.Get(SettingKeys.AiApiKey, "");
-        string model = await Settings.Get(SettingKeys.AiModel, "");
+        return await ReadyFor(0);
+    }
+
+    public static async bool ReadyFor(int tenantId) {
+        if (tenantId < 0) { tenantId = 0; }
+        if (!await Settings.OnFor(tenantId, SettingKeys.AiEnabled, false)) { return false; }
+        string url = await Settings.GetFor(tenantId, SettingKeys.AiBaseUrl, "");
+        string key = await Settings.GetFor(tenantId, SettingKeys.AiApiKey, "");
+        string model = await Settings.GetFor(tenantId, SettingKeys.AiModel, "");
         if (url.Length == 0 || model.Length == 0) { return false; }
         /* URL 必须是预设的完整地址，不能把设置值当作任意外呼目标。 */
         if (!AiEndpointPolicy.IsAllowed(url)) { return false; }
@@ -144,19 +223,30 @@ public class Ai {
 
     /* 单轮对话。 */
     public static async AiReply Ask(string agentCode, string question) {
-        return await AskConv(agentCode, "[]", question);
+        return await AskConvFor(0, agentCode, "[]", question);
+    }
+
+    public static async AiReply AskFor(int tenantId, string agentCode, string question) {
+        return await AskConvFor(tenantId, agentCode, "[]", question);
     }
 
     /* 多轮对话，historyJson 仅当文本处理，角色取 user/assistant，最多保留 20 轮。 */
     public static async AiReply AskConv(string agentCode, string historyJson, string question) {
-        if (!await Ready()) { return AiReply.Bad("尚未配置 AI 服务"); }
-        string baseUrl = await Settings.Get(SettingKeys.AiBaseUrl, "");
-        string key = await Settings.Get(SettingKeys.AiApiKey, "");
-        string model = await Settings.Get(SettingKeys.AiModel, "");
-        string temp = await Settings.Get(SettingKeys.AiTemperature, "0.3");
+        return await AskConvFor(0, agentCode, historyJson, question);
+    }
+
+    public static async AiReply AskConvFor(int tenantId, string agentCode, string historyJson, string question) {
+        if (tenantId < 0) { tenantId = 0; }
+        if (!await ReadyFor(tenantId)) { return AiReply.Bad("尚未配置 AI 服务"); }
+        string baseUrl = await Settings.GetFor(tenantId, SettingKeys.AiBaseUrl, "");
+        string key = await Settings.GetFor(tenantId, SettingKeys.AiApiKey, "");
+        string model = await Settings.GetFor(tenantId, SettingKeys.AiModel, "");
+        string temp = await Settings.GetFor(tenantId, SettingKeys.AiTemperature, "0.3");
         AiEndpoint ep = AiEndpoint.Parse(baseUrl);
         if (ep == null) { return AiReply.Bad("服务地址不合法"); }
-        return await Complete(ep, key, model, temp,
+        string quotaErr = await CheckTenantQuotaForModel(tenantId, model, false);
+        if (quotaErr.Length > 0) { return AiReply.Bad(quotaErr); }
+        return await CompleteForTenant(tenantId, "/chat/completions", ep, key, model, temp,
         Messages(AgentOf(agentCode), historyJson, question));
     }
 
@@ -164,13 +254,20 @@ public class Ai {
     答语原样返回，解析与验证归调用方——表设计器等需要严格 JSON 契约的
     场景用这个，不走聊天历史。 */
     public static async AiReply CompleteRaw(string systemPrompt, string question) {
-        if (!await Ready()) { return AiReply.Bad("尚未配置 AI 服务"); }
-        string baseUrl = await Settings.Get(SettingKeys.AiBaseUrl, "");
-        string key = await Settings.Get(SettingKeys.AiApiKey, "");
-        string model = await Settings.Get(SettingKeys.AiModel, "");
-        string temp = await Settings.Get(SettingKeys.AiTemperature, "0.3");
+        return await CompleteRawFor(0, systemPrompt, question);
+    }
+
+    public static async AiReply CompleteRawFor(int tenantId, string systemPrompt, string question) {
+        if (tenantId < 0) { tenantId = 0; }
+        if (!await ReadyFor(tenantId)) { return AiReply.Bad("尚未配置 AI 服务"); }
+        string baseUrl = await Settings.GetFor(tenantId, SettingKeys.AiBaseUrl, "");
+        string key = await Settings.GetFor(tenantId, SettingKeys.AiApiKey, "");
+        string model = await Settings.GetFor(tenantId, SettingKeys.AiModel, "");
+        string temp = await Settings.GetFor(tenantId, SettingKeys.AiTemperature, "0.3");
         AiEndpoint ep = AiEndpoint.Parse(baseUrl);
         if (ep == null) { return AiReply.Bad("服务地址不合法"); }
+        string quotaErr = await CheckTenantQuotaForModel(tenantId, model, false);
+        if (quotaErr.Length > 0) { return AiReply.Bad(quotaErr); }
         JsonWriter w = new JsonWriter();
         w.WriteStartArray();
         w.WriteStartObject();
@@ -182,7 +279,229 @@ public class Ai {
         w.WriteProperty("content", question);
         w.WriteEndObject();
         w.WriteEndArray();
-        return await Complete(ep, key, model, temp, w.ToString());
+        return await CompleteForTenant(tenantId, "/chat/completions", ep, key, model, temp, w.ToString());
+    }
+
+    /* 多模态 VLM 识图调用：imageUrl 须为公网 HTTPS 或 data:image URI；失败不自动重试。 */
+    public static async AiReply CompleteVisionFor(int tenantId, string systemPrompt, string userPrompt, string imageUrl) {
+        if (tenantId < 0) { tenantId = 0; }
+        if (!await ReadyFor(tenantId)) { return AiReply.Bad("尚未配置 AI 服务"); }
+        string safeImg = imageUrl != null ? imageUrl.Trim() : "";
+        if (safeImg.Length == 0) {
+            return await CompleteRawFor(tenantId, systemPrompt, userPrompt);
+        }
+        bool isDataUri = safeImg.StartsWith("data:image/");
+        if (!isDataUri) {
+            ExternalTarget imgTarget = ExternalTarget.Parse(safeImg);
+            if (imgTarget == null || !ExternalTargetPolicy.IsAllowedTarget(imgTarget, false, false)) {
+                return AiReply.Bad("图片地址须为公网 HTTPS 或 data:image/*");
+            }
+        }
+        string baseUrl = await Settings.GetFor(tenantId, SettingKeys.AiBaseUrl, "");
+        string key = await Settings.GetFor(tenantId, SettingKeys.AiApiKey, "");
+        string model = await Settings.GetFor(tenantId, SettingKeys.AiModel, "");
+        string temp = await Settings.GetFor(tenantId, SettingKeys.AiTemperature, "0.3");
+        AiEndpoint ep = AiEndpoint.Parse(baseUrl);
+        if (ep == null) { return AiReply.Bad("服务地址不合法"); }
+        string quotaErr = await CheckTenantQuotaForModel(tenantId, model, false);
+        if (quotaErr.Length > 0) { return AiReply.Bad(quotaErr); }
+
+        JsonWriter w = new JsonWriter();
+        w.WriteStartArray();
+        w.WriteStartObject();
+        w.WriteProperty("role", "system");
+        w.WriteProperty("content", systemPrompt);
+        w.WriteEndObject();
+        w.WriteStartObject();
+        w.WriteProperty("role", "user");
+        w.WritePropertyName("content");
+        w.WriteStartArray();
+        w.WriteStartObject();
+        w.WriteProperty("type", "text");
+        w.WriteProperty("text", userPrompt);
+        w.WriteEndObject();
+        w.WriteStartObject();
+        w.WriteProperty("type", "image_url");
+        w.WritePropertyName("image_url");
+        w.WriteStartObject();
+        w.WriteProperty("url", safeImg);
+        w.WriteEndObject();
+        w.WriteEndObject();
+        w.WriteEndArray();
+        w.WriteEndObject();
+        w.WriteEndArray();
+        return await CompleteForTenant(tenantId, "/chat/completions/vision", ep, key, model, temp, w.ToString());
+    }
+
+    private static string InferImageModel(string baseUrl, string configured) {
+        if (configured != null && configured.Trim().Length > 0) { return configured.Trim(); }
+        if (baseUrl == null) { return ""; }
+        if (baseUrl.StartsWith("https://api.openai.com")) { return "gpt-image-1"; }
+        if (baseUrl.StartsWith("https://open.bigmodel.cn")) { return "cogview-3-flash"; }
+        return "";
+    }
+
+    /* OpenAI 兼容生图调用（/images/generations，零重试防重复扣费）。 */
+    public static async AiImageReply GenerateImageFor(int tenantId, string prompt, string size) {
+        if (tenantId < 0) { tenantId = 0; }
+        if (!await ReadyFor(tenantId)) { return AiImageReply.Bad("尚未配置 AI 服务"); }
+        string baseUrl = await Settings.GetFor(tenantId, SettingKeys.AiBaseUrl, "");
+        string key = await Settings.GetFor(tenantId, SettingKeys.AiApiKey, "");
+        string customImgModel = await Settings.GetFor(tenantId, SettingKeys.AiImageModel, "");
+        string imgModel = InferImageModel(baseUrl, customImgModel);
+        if (imgModel.Length == 0) {
+            return AiImageReply.Bad("当前 AI 供应商未配置生图模型（ai.imageModel）");
+        }
+        AiEndpoint ep = AiEndpoint.Parse(baseUrl);
+        if (ep == null) { return AiImageReply.Bad("服务地址不合法"); }
+        string quotaErr = await CheckTenantQuotaForModel(tenantId, imgModel, true);
+        if (quotaErr.Length > 0) { return AiImageReply.Bad(quotaErr); }
+
+        string useSize = (size != null && size.Length > 0) ? size : "1024x1024";
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("model", imgModel);
+        w.WriteProperty("prompt", prompt != null ? prompt : "");
+        w.WriteProperty("n", 1);
+        w.WriteProperty("size", useSize);
+        if (baseUrl.StartsWith("https://api.openai.com")) {
+            w.WriteProperty("response_format", "b64_json");
+        }
+        w.WriteEndObject();
+
+        HttpClient http = new HttpClient(ep.Host(), ep.Port());
+        if (ep.Tls()) { http = HttpClient.CreateHttps(ep.Host(), ep.Port()); }
+        http.SetCallPolicy(CallPolicy(ep, false));
+        http.SetHeader("Content-Type", "application/json");
+        http.SetHeader("Accept", "application/json");
+        if (key.Length > 0) { http.SetHeader("Authorization", "Bearer " + key); }
+
+        string raw = "";
+        try {
+            HttpResponse resp = await http.SendAsync("POST", ep.Path() + "/images/generations", w.ToString());
+            raw = resp.body;
+            if (resp.statusCode >= 500) {
+                return AiImageReply.Bad("生图服务返回 " + Convert.ToString(resp.statusCode));
+            }
+        } catch (Exception e) {
+            return AiImageReply.Bad("请求生图服务失败：" + e.Message);
+        } finally {
+            http.Close();
+        }
+        if (raw == null || raw.Length == 0) { return AiImageReply.Bad("生图服务没有返回内容"); }
+
+        JsonDoc doc = null;
+        try {
+            doc = JsonDoc.Parse(raw);
+        } catch (Exception) {
+            return AiImageReply.Bad("生图服务返回的内容无法解析");
+        }
+        if (doc == null) { return AiImageReply.Bad("生图服务返回的内容无法解析"); }
+        int err = doc.Get("error");
+        if (err >= 0 && doc.KindAt(err) == 5) {
+            return AiImageReply.Bad(doc.PathStr("error.message", "生图服务返回错误"));
+        }
+        string b64 = doc.PathStr("data[0].b64_json", "");
+        string url = doc.PathStr("data[0].url", "");
+        string rev = doc.PathStr("data[0].revised_prompt", "");
+        if (b64.Length == 0 && url.Length == 0) {
+            return AiImageReply.Bad("生图服务未返回图片数据");
+        }
+        await SettleTenantBilling(tenantId, "/images/generations", imgModel, raw, prompt != null ? prompt.Length : 0, 0, true);
+        return AiImageReply.Good(b64, url, rev);
+    }
+
+    private static string InferEmbedModel(string baseUrl, string configured) {
+        if (configured != null && configured.Trim().Length > 0) { return configured.Trim(); }
+        if (baseUrl == null) { return ""; }
+        if (baseUrl.StartsWith("https://api.openai.com")) { return "text-embedding-3-small"; }
+        if (baseUrl.StartsWith("https://dashscope.aliyuncs.com")) { return "text-embedding-v3"; }
+        if (baseUrl.StartsWith("https://open.bigmodel.cn")) { return "embedding-3"; }
+        if (baseUrl.StartsWith("http://127.0.0.1:11434")) { return "nomic-embed-text"; }
+        return "";
+    }
+
+    /* OpenAI 兼容文本向量化调用（/embeddings），统一走白名单与租户每日 AI 配额校验。 */
+    public static async AiEmbedReply EmbedFor(int tenantId, string text, string embedModelOverride) {
+        if (tenantId < 0) { tenantId = 0; }
+        if (text == null || text.Trim().Length == 0) {
+            return AiEmbedReply.Bad("向量化文本不能为空");
+        }
+        if (!await ReadyFor(tenantId)) { return AiEmbedReply.Bad("尚未配置 AI 服务"); }
+        string baseUrl = await Settings.GetFor(tenantId, SettingKeys.AiBaseUrl, "");
+        string key = await Settings.GetFor(tenantId, SettingKeys.AiApiKey, "");
+        string customEmbed = (embedModelOverride != null && embedModelOverride.Trim().Length > 0)
+            ? embedModelOverride.Trim()
+            : await Settings.GetFor(tenantId, SettingKeys.AiEmbedModel, "");
+        string embedModel = InferEmbedModel(baseUrl, customEmbed);
+        if (embedModel.Length == 0) {
+            return AiEmbedReply.Bad("当前 AI 供应商未配置向量模型（ai.embedModel）");
+        }
+        AiEndpoint ep = AiEndpoint.Parse(baseUrl);
+        if (ep == null) { return AiEmbedReply.Bad("服务地址不合法"); }
+        string quotaErr = await CheckTenantQuotaForModel(tenantId, embedModel, false);
+        if (quotaErr.Length > 0) { return AiEmbedReply.Bad(quotaErr); }
+
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("model", embedModel);
+        w.WritePropertyName("input");
+        w.WriteStartArray();
+        w.WriteString(text);
+        w.WriteEndArray();
+        w.WriteEndObject();
+
+        HttpClient http = new HttpClient(ep.Host(), ep.Port());
+        if (ep.Tls()) { http = HttpClient.CreateHttps(ep.Host(), ep.Port()); }
+        http.SetCallPolicy(CallPolicy(ep, false));
+        http.SetHeader("Content-Type", "application/json");
+        http.SetHeader("Accept", "application/json");
+        if (key.Length > 0) { http.SetHeader("Authorization", "Bearer " + key); }
+
+        string raw = "";
+        try {
+            HttpResponse resp = await http.SendAsync("POST", ep.Path() + "/embeddings", w.ToString());
+            if (resp.statusCode < 200 || resp.statusCode >= 300) {
+                return AiEmbedReply.Bad("向量服务返回 " + Convert.ToString(resp.statusCode));
+            }
+            raw = resp.body;
+        } catch (Exception e) {
+            return AiEmbedReply.Bad("请求向量服务失败：" + e.Message);
+        } finally {
+            http.Close();
+        }
+        if (raw == null || raw.Length == 0) { return AiEmbedReply.Bad("向量服务没有返回内容"); }
+
+        JsonDoc doc = null;
+        try {
+            doc = JsonDoc.Parse(raw);
+        } catch (Exception) {
+            return AiEmbedReply.Bad("向量服务返回的内容无法解析");
+        }
+        if (doc == null || doc.root < 0) { return AiEmbedReply.Bad("向量服务返回的内容无法解析"); }
+        int vecNode = doc.Path(doc.root, "data[0].embedding");
+        if (vecNode < 0 || doc.KindAt(vecNode) != 4 || doc.Count(vecNode) == 0) {
+            return AiEmbedReply.Bad("向量服务未返回有效向量");
+        }
+
+        int n = doc.Count(vecNode);
+        List<double> vec = new List<double>();
+        vec.Reserve(n);
+        int cur = doc.FirstChild(vecNode);
+        double norm = 0.0;
+        for (int i = 0; i < n && cur >= 0; i = i + 1) {
+            double v = doc.DoubleAt(cur, 0.0);
+            vec.Add(v);
+            norm = norm + v * v;
+            cur = doc.NextSibling(cur);
+        }
+        if (vec.Count == 0) { return AiEmbedReply.Bad("向量结果为空"); }
+        if (norm > 0.0) {
+            double inv = 1.0 / Math.Sqrt(norm);
+            for (int i = 0; i < vec.Count; i = i + 1) { vec[i] = vec[i] * inv; }
+        }
+        await SettleTenantBilling(tenantId, "/embeddings", embedModel, raw, text.Length, 0, false);
+        return AiEmbedReply.Good(vec);
     }
 
     /* 构造 messages 数组：系统提示词 + 历史（最多 20 轮）+ 当前问题。
@@ -268,6 +587,11 @@ public class Ai {
     /* 非流式调用：发送 messages，返回文本或失败原因。 */
     static async AiReply Complete(AiEndpoint ep, string key, string model,
     string temp, string messages) {
+        return await CompleteForTenant(0, "/chat/completions", ep, key, model, temp, messages);
+    }
+
+    static async AiReply CompleteForTenant(int tenantId, string endpoint, AiEndpoint ep, string key, string model,
+    string temp, string messages) {
         JsonWriter w = new JsonWriter();
         w.WriteStartObject();
         w.WriteProperty("model", model);
@@ -322,26 +646,36 @@ public class Ai {
                 return AiReply.Bad("AI 服务没有返回回答");
             }
         }
+        await SettleTenantBilling(tenantId, endpoint, model, raw, messages != null ? messages.Length : 0, content.Length, false);
         return AiReply.Good(content);
     }
 
     /* 流式调用：delta 逐块推到浏览器。 */
     public static async AiReply StreamConv(HttpContext ctx, string agentCode,
     string historyJson, string question) {
-        if (!await Ready()) { return AiReply.Bad("尚未配置 AI 服务"); }
-        string baseUrl = await Settings.Get(SettingKeys.AiBaseUrl, "");
-        string key = await Settings.Get(SettingKeys.AiApiKey, "");
-        string model = await Settings.Get(SettingKeys.AiModel, "");
-        string temp = await Settings.Get(SettingKeys.AiTemperature, "0.3");
+        return await StreamConvFor(ctx, 0, agentCode, historyJson, question);
+    }
+
+    public static async AiReply StreamConvFor(HttpContext ctx, int tenantId, string agentCode,
+    string historyJson, string question) {
+        if (tenantId < 0) { tenantId = 0; }
+        if (!await ReadyFor(tenantId)) { return AiReply.Bad("尚未配置 AI 服务"); }
+        string baseUrl = await Settings.GetFor(tenantId, SettingKeys.AiBaseUrl, "");
+        string key = await Settings.GetFor(tenantId, SettingKeys.AiApiKey, "");
+        string model = await Settings.GetFor(tenantId, SettingKeys.AiModel, "");
+        string temp = await Settings.GetFor(tenantId, SettingKeys.AiTemperature, "0.3");
         AiEndpoint ep = AiEndpoint.Parse(baseUrl);
         if (ep == null) { return AiReply.Bad("服务地址不合法"); }
+        string quotaErr = await CheckTenantQuotaForModel(tenantId, model, false);
+        if (quotaErr.Length > 0) { return AiReply.Bad(quotaErr); }
 
+        string msgs = Messages(AgentOf(agentCode), historyJson, question);
         JsonWriter w = new JsonWriter();
         w.WriteStartObject();
         w.WriteProperty("model", model);
         w.WriteRawProperty("temperature", Number(temp));
         w.WriteProperty("stream", true);
-        w.WriteRawProperty("messages", Messages(AgentOf(agentCode), historyJson, question));
+        w.WriteRawProperty("messages", msgs);
         w.WriteEndObject();
 
         HttpClient http = new HttpClient(ep.Host(), ep.Port());
@@ -449,7 +783,11 @@ public class Ai {
         sink.Dispose();
         /* 关掉连接池里的 keep-alive 连接（流式结束后上游已读完）。 */
         http.Close();
-        return Ai.StreamReply(outcome, streamError, text);
+        AiReply streamRes = Ai.StreamReply(outcome, streamError, text);
+        if (streamRes.ok) {
+            await SettleTenantBilling(tenantId, "/chat/completions/stream", model, "", msgs.Length, text.Length, false);
+        }
+        return streamRes;
     }
 
     public static AiReply StreamReply(string outcome, string streamError, string text) {
@@ -534,18 +872,24 @@ public class Ai {
         return ids;
     }
 
-    /* 执行助手提议的建表语句：仅允许单条 CREATE TABLE，含注释或第二条语句均拒绝。 */
+    /* 执行助手提议的建表语句：仅允许单条纯列定义 CREATE TABLE，禁止注释、CTAS/子查询、ATTACH/PRAGMA 及多语句。 */
     public static async AiReply ApplySchema(string sql) {
         string s = sql.Trim();
         while (s.EndsWith(";")) { s = s.Substring(0, s.Length - 1).Trim(); }
         if (s.Length == 0) { return AiReply.Bad("没有可执行的建表语句"); }
         if (s.Contains(";")) { return AiReply.Bad("一次只能执行一条建表语句"); }
         string low = s.ToLower();
-        if (!low.StartsWith("create table ")) {
-            return AiReply.Bad("只允许执行 CREATE TABLE 语句");
-        }
         if (low.Contains("--") || low.Contains("/*")) {
             return AiReply.Bad("语句包含注释，已拒绝");
+        }
+        string norm = low.Replace("\r", " ").Replace("\n", " ").Replace("\t", " ");
+        while (norm.Contains("  ")) { norm = norm.Replace("  ", " "); }
+        if (!norm.StartsWith("create table ")) {
+            return AiReply.Bad("只允许执行 CREATE TABLE 语句");
+        }
+        if (!norm.Contains("(") || norm.Contains(" as ") || norm.Contains(" select ")
+            || norm.Contains("(select ") || norm.Contains(" attach ") || norm.Contains(" pragma ")) {
+            return AiReply.Bad("仅允许纯列定义 CREATE TABLE，禁止 AS SELECT / 子查询 / ATTACH / PRAGMA");
         }
         IDbConnection db = await AuthUser.Lease();
         if (db == null) { return AiReply.Bad("数据库不可用"); }

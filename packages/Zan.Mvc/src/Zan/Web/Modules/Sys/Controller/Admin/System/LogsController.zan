@@ -2,6 +2,7 @@ using System;
 using System.Data;
 using System.Data.Orm;
 using System.Json;
+using System.Text;
 using System.Web;
 using Zan.Web.AdminUi;
 using Zan.Web.Core;
@@ -48,6 +49,7 @@ public class LogsController : AdminController {
         w.WriteStartArray();
         WriteLogCol(w, "ID", "id", "number", 75, "");
         WriteLogCol(w, "操作人", "username", "text", 110, "");
+        WriteLogCol(w, "操作归属", "origin", "text", 100, "");
         WriteLogCol(w, "操作", "title", "text", 140, "");
         WriteLogCol(w, "目标", "target", "text", 150, "");
         WriteLogCol(w, "方法", "method", "text", 80, "");
@@ -79,7 +81,9 @@ public class LogsController : AdminController {
 
         w.WritePropertyName("Tools");
         w.WriteStartArray();
-        AdminUiProtocol.WriteConfirmAction(w, "清空操作日志", "Custom", "danger", "clear", "清空后不可恢复，确认清空全部操作日志吗？", false, false, "{\"kind\":\"op\"}", "");
+        if (this.Tenant().userTenantId == 0) {
+            AdminUiProtocol.WriteConfirmAction(w, "清空操作日志", "Custom", "danger", "clear", "清空后不可恢复，确认清空全部操作日志吗？", false, false, "{\"kind\":\"op\"}", "");
+        }
         w.WriteEndArray();
 
         w.WritePropertyName("MenuItems");
@@ -109,15 +113,21 @@ public class LogsController : AdminController {
         bool byActor = !sc.Any();
         List<int> actors = await this.Actors(sc);
 
-        int total = await this.SysOperationLog.CountBy(conds, byActor, actors);
-        List<SysOperationLog> rows = await this.SysOperationLog.PagedListBy(conds, byActor, actors, q.Skip(), q.Limit());
+        int tenantId = this.TenantId();
+        int total = await this.SysOperationLog.CountByInTenant(tenantId, conds, byActor, actors);
+        List<SysOperationLog> rows = await this.SysOperationLog.PagedListByInTenant(tenantId, conds, byActor, actors, q.Skip(), q.Limit());
         JsonWriter w = new JsonWriter();
         w.WriteStartArray();
         for (int i = 0; i < rows.Count; i = i + 1) {
             SysOperationLog row = rows[i];
+            string origin = "";
+            if (row.actorTenantId != row.tenantId) {
+                origin = row.actorTenantId == 0 ? "平台#0" : ("租户#" + Convert.ToString(row.actorTenantId));
+            }
             w.WriteStartObject();
             w.WriteProperty("id", row.id);
             w.WriteProperty("username", Fmt.Dash(row.username));
+            w.WriteProperty("origin", origin);
             w.WriteProperty("title", row.title);
             w.WriteProperty("action", Fmt.Dash(row.action));
             w.WriteProperty("target", Fmt.Dash(row.target));
@@ -182,7 +192,9 @@ public class LogsController : AdminController {
 
         w.WritePropertyName("Tools");
         w.WriteStartArray();
-        AdminUiProtocol.WriteConfirmAction(w, "清空登录日志", "Custom", "danger", "/admin/system/logs/clear", "清空后不可恢复，确认清空全部登录日志吗？", false, false, "{\"kind\":\"login\"}", "");
+        if (this.Tenant().userTenantId == 0) {
+            AdminUiProtocol.WriteConfirmAction(w, "清空登录日志", "Custom", "danger", "/admin/system/logs/clear", "清空后不可恢复，确认清空全部登录日志吗？", false, false, "{\"kind\":\"login\"}", "");
+        }
         w.WriteEndArray();
 
         w.WritePropertyName("MenuItems");
@@ -209,10 +221,12 @@ public class LogsController : AdminController {
         DataScope sc = await this.Scope();
         List<string> actors = await this.Names(sc);
         bool byActor = !sc.Any() && actors.Count > 0;
+        /* 无账号的 scope 看不到任何登录；空 IN () 非过滤，故直接言明。 */
         bool nothing = !sc.Any() && actors.Count == 0;
 
-        int total = await this.SysLoginLog.CountScoped(kw, byActor, actors, nothing);
-        List<SysLoginLog> rows = await this.SysLoginLog.PagedScoped(kw, byActor, actors, nothing, q.Skip(), q.Limit());
+        int tenantId = this.TenantId();
+        int total = await this.SysLoginLog.CountScopedInTenant(tenantId, kw, byActor, actors, nothing);
+        List<SysLoginLog> rows = await this.SysLoginLog.PagedScopedInTenant(tenantId, kw, byActor, actors, nothing, q.Skip(), q.Limit());
         JsonWriter w = new JsonWriter();
         w.WriteStartArray();
         for (int i = 0; i < rows.Count; i = i + 1) {
@@ -255,36 +269,141 @@ public class LogsController : AdminController {
     [Custom(Perm = PermBit.Delete)]
     [Description("清空日志")]
     public async void Clear() {
+        /* 商用多租户合规审计防篡改（WORM）：企业租户（userTenantId > 0）严禁自行擦除登录与操作日志，仅平台安全超管可归档清理。 */
+        if (this.Tenant().userTenantId != 0) {
+            this.Fail(403, "0403", "企业安全合规策略禁止租户自行清空审计日志，仅平台安全超管可执行归档清理");
+            return;
+        }
         string kind = this.InAny("kind");
         /* 清空为全有或全无，仅全部数据角色可执行；按部门限定的操作员清空整条轨迹等于删不可读的列。 */
         DataScope sc = await this.Scope();
         if (!sc.Any()) {
             this.Fail(403, "0403", "数据权限不允许清空全部日志");
+            return;
         }
         if (kind == "login") {
-            int n = await this.SysLoginLog.ClearAll();
+            int n = await this.SysLoginLog.ClearTenant(this.TenantId());
             await this.Note("清空登录日志", "", true,
                 Convert.ToString(n) + " 条");
             this.Saved("登录日志已清空");
             return;
         }
-        int n = await this.SysOperationLog.ClearAll();
+        int n = await this.SysOperationLog.ClearTenant(this.TenantId());
         await this.Note("清空操作日志", "", true,
             Convert.ToString(n) + " 条");
         this.Saved("操作日志已清空");
     }
 
+    [HttpGet]
+    [Custom(Perm = PermBit.Export)]
+    [Description("导出操作日志")]
+    public async void Export() {
+        if (!this.DataReady()) { return; }
+        ListPage lp = ListPage.Of()
+            .Text("操作人 / 标题", "kw", "t.username|t.title", "搜索操作人 / 标题")
+            .Time("时间", "createdAt", "t.createdAt");
+        List<OrmCond> conds = lp.Collect(this);
+
+        DataScope sc = await this.Scope();
+        bool byActor = !sc.Any();
+        List<int> actors = await this.Actors(sc);
+
+        int tenantId = this.TenantId();
+        List<SysOperationLog> rows = await this.SysOperationLog.PagedListByInTenant(tenantId, conds, byActor, actors, 0, 5000);
+        StringBuilder sb = new StringBuilder();
+        sb.Append("ID,操作人,操作,路由,目标,详情,IP,时间,结果\r\n");
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            SysOperationLog row = rows[i];
+            sb.Append(CsvCell(Convert.ToString(row.id))
+                + "," + CsvCell(Fmt.Text(row.username, ""))
+                + "," + CsvCell(Fmt.Text(row.title, ""))
+                + "," + CsvCell(Fmt.Text(row.action, ""))
+                + "," + CsvCell(Fmt.Text(row.target, ""))
+                + "," + CsvCell(Fmt.Text(row.message, ""))
+                + "," + CsvCell(Fmt.Text(row.ip, ""))
+                + "," + CsvCell(Fmt.Stamp(row.createdAt))
+                + "," + CsvCell(Fmt.OkText(row.ok))
+                + "\r\n");
+        }
+        await this.Note("导出操作日志", "operation-logs.csv", true, Convert.ToString(rows.Count) + " 条");
+        SendCsv(this.Ctx(), "operation-logs.csv", sb.ToString());
+    }
+
+    [HttpGet]
+    [Custom(Perm = PermBit.Export)]
+    [Description("导出登录日志")]
+    public async void LoginExport() {
+        if (!this.DataReady()) { return; }
+        string kw = this.InAny("kw").Trim();
+        DataScope sc = await this.Scope();
+        List<string> actors = await this.Names(sc);
+        bool byActor = !sc.Any() && actors.Count > 0;
+        bool nothing = !sc.Any() && actors.Count == 0;
+
+        int tenantId = this.TenantId();
+        List<SysLoginLog> rows = await this.SysLoginLog.PagedScopedInTenant(tenantId, kw, byActor, actors, nothing, 0, 5000);
+        StringBuilder sb = new StringBuilder();
+        sb.Append("ID,账号,IP,客户端,时间,说明,结果\r\n");
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            SysLoginLog row = rows[i];
+            sb.Append(CsvCell(Convert.ToString(row.id))
+                + "," + CsvCell(Fmt.Text(row.username, ""))
+                + "," + CsvCell(Fmt.Text(row.ip, ""))
+                + "," + CsvCell(Fmt.Text(row.agent, ""))
+                + "," + CsvCell(Fmt.Stamp(row.createdAt))
+                + "," + CsvCell(Fmt.Text(row.message, ""))
+                + "," + CsvCell(Fmt.LoginText(row.ok))
+                + "\r\n");
+        }
+        await this.Note("导出登录日志", "login-logs.csv", true, Convert.ToString(rows.Count) + " 条");
+        SendCsv(this.Ctx(), "login-logs.csv", sb.ToString());
+    }
+
+    private static string CsvCell(string raw) {
+        if (raw == null || raw.Length == 0) { return ""; }
+        string s = raw;
+        char c0 = s[0];
+        if (c0 == '=' || c0 == '+' || c0 == '@' || c0 == '\t' || c0 == '\r') {
+            s = "'" + s;
+        } else if (c0 == '-' && s.Length > 1) {
+            char c1 = s[1];
+            if (c1 < '0' || c1 > '9') { s = "'" + s; }
+        }
+        bool quote = false;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            char ch = s[i];
+            if (ch == ',' || ch == '"' || ch == '\r' || ch == '\n') { quote = true; break; }
+        }
+        if (!quote) { return s; }
+        return "\"" + s.Replace("\"", "\"\"") + "\"";
+    }
+
+    private static void SendCsv(HttpContext ctx, string fileName, string text) {
+        byte[] raw = text.ToBytes();
+        byte[] body = new byte[raw.Length + 3];
+        body[0] = (byte)239;
+        body[1] = (byte)187;
+        body[2] = (byte)191;
+        for (int i = 0; i < raw.Length; i = i + 1) {
+            body[i + 3] = raw[i];
+        }
+        ctx.SetHeader("X-Content-Type-Options", "nosniff");
+        ctx.SetHeader("Content-Disposition", "attachment; filename=\"" + fileName + "\"");
+        ctx.Binary("text/csv; charset=utf-8", body, body.Length);
+    }
+
     /* scope 内账号；日志行记账号而非部门，故部门 scope 每屏转一次——唯一处花费一次查询，否则每次列表都要 join。 */
     private async List<SysUser> Members(DataScope sc) {
+        int tenantId = this.TenantId();
         if (sc.Mine()) {
             int mine = sc.UserId();
-            SysUser u = await this.SysUser.ById(mine);
+            SysUser u = await this.SysUser.Where(a => a.id == mine && a.tenantId == tenantId).FirstAsync();
             List<SysUser> res = new List<SysUser>();
             if (u != null) { res.Add(u); }
             return res;
         }
         List<int> depts = sc.Depts();
-        return await this.SysUser.ByDeptIds(depts);
+        return await this.SysUser.ByDeptIdsInTenant(tenantId, depts);
     }
 
     /* 请求可读的操作归属者；空返回 [-1] 使过滤无匹配；被删账号（或系统 userId=0）留下的行仅全部数据角色可见。 */

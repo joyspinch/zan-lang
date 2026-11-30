@@ -16,20 +16,31 @@ using Zan.Web;
 namespace Zan.Web.Admin.Media;
 
 /* 上传体先由 [Upload] 写入暂存文件。展示名经 SafeFileName 处理，
-   公开路径单独分配。/static/media/ 同时服务既有路径和新生成的路径。
+   多租户模式落 data/media/t{tid}/ 并通过 /admin/media/file 鉴权输出；
+   单租户默认模式保持 wwwroot/media 与 /static/media/ 公开挂载兼容。
    白名单默认拒绝 SVG 等可携带同源脚本的类型。 */
 [Custom(Authorization = CustomAuthorization.Grant, Group = "媒体库", GroupOrder = 60)]
 [Description("媒体库")]
 public class MediaController : AdminController {
     SysMediaFileDao SysMediaFile { get { return new SysMediaFileDao(this.Held()); } }
     private static const string MediaDir = "wwwroot/media";
+    private static const string PrivateRoot = "data/media";
     private static const string MediaUrl = "/static/media/";
     // StaticFiles rejects dot-prefixed segments. Keep staging on the media volume.
     private static const string DeleteDir = "wwwroot/media/.media-delete";
+    private static const string PrivateDeleteDir = "data/media/.media-delete";
     /* 上传白名单：图片/文档/压缩包/音视频。 */
     static string Allowed = "png,jpg,jpeg,gif,webp,ico,bmp,"
         + "pdf,txt,md,csv,doc,docx,xls,xlsx,ppt,pptx,"
         + "zip,gz,tar,mp3,wav,mp4,webm,json";
+
+    private static bool UsePrivateMediaStorage() {
+        return MvcHooks.HasTenantResolvers();
+    }
+
+    private static string ActiveDeleteDir() {
+        return UsePrivateMediaStorage() ? PrivateDeleteDir : DeleteDir;
+    }
 
     [HttpGet]
     [Custom(IsMenu = true, Icon = "mdi:image-area", Perm = PermBit.View)]
@@ -60,8 +71,12 @@ public class MediaController : AdminController {
     [Description("媒体文件列表数据")]
     public async void List() {
         if (!this.DataReady()) { return; }
-        List<SysMediaFile> rows = await this.SysMediaFile.OrderByDescending(a => a.id)
+        int tid = this.TenantId();
+        List<SysMediaFile> rows = await this.SysMediaFile
+            .Where(a => a.tenantId == tid)
+            .OrderByDescending(a => a.id)
             .Take(200).ToListAsync();
+        bool priv = UsePrivateMediaStorage();
         JsonWriter w = new JsonWriter();
         w.WriteStartArray();
         for (int i = 0; i < rows.Count; i = i + 1) {
@@ -73,7 +88,7 @@ public class MediaController : AdminController {
             w.WriteProperty("id", m.id);
             w.WriteProperty("name", m.name);
             w.WriteProperty("path", m.path);
-            w.WriteProperty("url", MediaUrl + m.path);
+            w.WriteProperty("url", priv ? ("/admin/media/file?id=" + Convert.ToString(m.id)) : (MediaUrl + m.path));
             w.WriteProperty("ext", ext);
             w.WriteProperty("size", m.size);
             w.WriteProperty("sizeText", Fmt.Bytes(m.size));
@@ -86,41 +101,102 @@ public class MediaController : AdminController {
         AdminUiProtocol.WriteListData(this, rows.Count, w.ToString());
     }
 
+    [HttpGet]
+    [Route("/admin/media/file")]
+    [Custom(Perm = PermBit.View)]
+    [Description("读取私有媒体文件")]
+    public async void FileData() {
+        if (!this.DbReady()) { this.Fail(503, "2001", "数据库不可用"); return; }
+        int id = this.InInt("id", 0);
+        int tid = this.TenantId();
+        SysMediaFile m = await this.SysMediaFile
+            .Where(a => a.id == id && a.tenantId == tid)
+            .FirstAsync();
+        if (m == null) { this.Fail(404, "0404", "文件不存在"); return; }
+        string storedPath = m.path;
+        if (storedPath.Length == 0 || storedPath != Validator.SafeFileName(storedPath)) {
+            this.Fail(404, "0404", "文件路径无效"); return;
+        }
+        string disk = ResolveExistingDiskPath(m);
+        if (disk.Length == 0 || !File.Exists(disk) || Directory.Exists(disk) || File.IsReparsePoint(disk)) {
+            this.Fail(404, "0404", "文件不存在或已清理"); return;
+        }
+        byte[] bytes = File.ReadAllBytes(disk);
+        string mime = MimeOf(m.ext);
+        this.Ctx().SetHeader("X-Content-Type-Options", "nosniff");
+        this.Ctx().SetHeader("Cache-Control", "private, max-age=300");
+        this.Ctx().SetHeader("Content-Disposition", "inline; filename=\"" + Validator.SafeFileName(m.name) + "\"");
+        this.Ctx().Binary(mime, bytes, bytes.Length);
+    }
+
     [HttpPost]
     [Custom(Perm = PermBit.Create, Upload = true)]
     [Description("上传媒体")]
     public async void Upload() {
+        SysUser me = await this.Admin();
         long size = this.ctx.UploadSize();
-        string safe = Validator.SafeFileName(this.In("name"));
+        string rawName = this.In("name");
+        if (rawName.Length == 0) { rawName = this.InAny("name"); }
+        string safe = Validator.SafeFileName(rawName);
         string spool = this.ctx.TakeUpload();
-        if (spool.Length == 0) { this.Fail(400, "0004", "没有上传内容"); }
+        if (spool.Length == 0) { this.Fail(400, "0004", "没有上传内容"); return; }
         string dest = "";
         bool published = false;
         bool committing = false;
+        int tid = this.TenantId();
+        bool priv = UsePrivateMediaStorage();
+        bool quotaReserved = false;
         try {
-            if (size <= 0) { this.Fail(400, "0004", "上传内容为空"); }
-            if (safe.Length > 255) { this.Fail(400, "0004", "文件名过长"); }
+            if (size <= 0) { this.Fail(400, "0004", "上传内容为空"); return; }
+            if (safe.Length > 255) { this.Fail(400, "0004", "文件名过长"); return; }
             string ext = ExtOf(safe);
             if (!Validator.ExtAllowed(safe.ToLower(), Allowed)) {
-                if (ext.Length > 0) { this.Fail(400, "0004", "不支持的文件类型 ." + ext); }
+                if (ext.Length > 0) { this.Fail(400, "0004", "不支持的文件类型 ." + ext); return; }
                 this.Fail(400, "0004", "文件缺少扩展名");
+                return;
+            }
+            if (!this.DbReady()) { this.Fail(503, "2001", "数据库不可用"); return; }
+            if (tid > 0 && MvcHooks.HasTenantQuotaHooks()) {
+                string quotaErr = await MvcHooks.RunTenantQuotaHooks(
+                    this.Held(), tid, "media_reserve:" + Convert.ToString(size));
+                if (quotaErr != null && quotaErr.Length > 0) {
+                    this.Fail(403, "0403", quotaErr);
+                    return;
+                }
+                quotaReserved = true;
             }
             byte[] random = RandomNumberGenerator.GetBytes(16);
             if (random == null) { throw new IOException("无法分配媒体文件名"); }
             SysMediaFile m = new SysMediaFile();
+            m.tenantId = tid;
             m.name = safe;
             m.path = Hex.Encode(random, 16) + "." + ext;
             m.ext = ext;
             m.size = size;
-            m.uploadedBy = this.who != null ? this.who.username : "";
+            m.uploadedBy = me != null ? me.username : "";
             m.createdAt = WebApp.NowSeconds();
             string storedPath = m.path;
-            dest = Path.Combine(MediaDir, storedPath);
-            if (size > StaticFiles.MaxFileBytes && this.UsesBuiltInMediaMount(storedPath, dest)) {
-                this.Fail(413, "0004", "媒体文件超过静态资源服务的 4 MiB 上限");
+            if (priv) {
+                string tenantDir = Path.Combine(PrivateRoot, "t" + Convert.ToString(tid));
+                Directory.CreateDirectoryRecursive(tenantDir);
+                dest = Path.Combine(tenantDir, storedPath);
+            } else {
+                Directory.CreateDirectoryRecursive(MediaDir);
+                dest = Path.Combine(MediaDir, storedPath);
+                if (size > StaticFiles.MaxFileBytes && this.UsesBuiltInMediaMount(storedPath, dest)) {
+                    this.Fail(413, "0004", "媒体文件超过静态资源服务的 4 MiB 上限");
+                    return;
+                }
             }
-            if (!await this.Begin()) { this.Fail(503, "2001", "数据库不可用"); }
-            if (await this.SysMediaFile.Where(a => a.path == storedPath).AnyAsync()) {
+            if (!await this.Begin()) {
+                if (quotaReserved) {
+                    string _rel = await MvcHooks.RunTenantQuotaHooks(this.Held(), tid, "media_unreserve:" + Convert.ToString(size));
+                    quotaReserved = false;
+                }
+                this.Fail(503, "2001", "数据库不可用");
+                return;
+            }
+            if (await this.SysMediaFile.Where(a => a.tenantId == tid && a.path == storedPath).AnyAsync()) {
                 throw new IOException("媒体路径已分配 " + dest);
             }
             long gate = this.LockMedia();
@@ -134,8 +210,16 @@ public class MediaController : AdminController {
             if (inserted != 1) { throw new Exception("媒体记录未写入"); }
             committing = true;
             await this.Commit();
+            if (quotaReserved) {
+                string _relOk = await MvcHooks.RunTenantQuotaHooks(this.Held(), tid, "media_unreserve:" + Convert.ToString(size));
+                quotaReserved = false;
+            }
         } catch (Exception ex) {
             await this.RollbackMedia();
+            if (quotaReserved) {
+                string _relErr = await MvcHooks.RunTenantQuotaHooks(this.Held(), tid, "media_unreserve:" + Convert.ToString(size));
+                quotaReserved = false;
+            }
             if (published) {
                 if (committing) { ReportMediaIssue("upload commit unconfirmed, retained " + dest); }
                 else { RemoveFile(dest); }
@@ -153,35 +237,39 @@ public class MediaController : AdminController {
     [Description("删除媒体")]
     public async void Delete() {
         int id = this.InAnyInt("id", 0);
-        if (!this.DbReady()) { this.Fail(503, "2001", "数据库不可用"); }
+        if (!this.DbReady()) { this.Fail(503, "2001", "数据库不可用"); return; }
         long gate = LockMedia();
         string name = "";
         string disk = "";
         string staged = "";
         string foldedPath = "";
         bool committing = false;
+        int tid = this.TenantId();
         try {
-            SysMediaFile m = await this.SysMediaFile.ById(id);
-            if (m == null) { this.Fail(404, "0404", "文件不存在"); }
+            SysMediaFile m = await this.SysMediaFile
+                .Where(a => a.id == id && a.tenantId == tid)
+                .FirstAsync();
+            if (m == null) { this.Fail(404, "0404", "文件不存在"); return; }
             name = m.name;
             string storedPath = m.path;
             if (storedPath.Length == 0 || storedPath != Validator.SafeFileName(storedPath)) {
                 throw new IOException("媒体记录的文件名无效");
             }
-            disk = Path.Combine(MediaDir, storedPath);
-            if (Directory.Exists(disk) || File.IsReparsePoint(disk)) {
+            disk = ResolveExistingDiskPath(m);
+            if (disk.Length > 0 && (Directory.Exists(disk) || File.IsReparsePoint(disk))) {
                 throw new IOException("媒体记录未指向普通文件");
             }
             // 旧记录可能共用原文件名。最后一条引用删除时才移动文件。
             foldedPath = storedPath.ToLower();
-            bool shared = await this.SysMediaFile.Where(a => a.id != id)
+            bool shared = await this.SysMediaFile.Where(a => a.id != id && a.tenantId == tid)
                 .Where(a => a.path.ToLower() == foldedPath).AnyAsync();
-            if (!await this.Begin()) { this.Fail(503, "2001", "数据库不可用"); }
-            int deleted = await this.SysMediaFile.Delete().Where(a => a.id == id)
+            if (!await this.Begin()) { this.Fail(503, "2001", "数据库不可用"); return; }
+            int deleted = await this.SysMediaFile.Delete()
+                .Where(a => a.id == id && a.tenantId == tid)
                 .Where(a => a.path == storedPath).ExecuteAffrowsAsync();
-            if (deleted == 0) { this.Fail(409, "1005", "媒体记录已变更，请刷新后重试"); }
+            if (deleted == 0) { await this.Rollback(); this.Fail(409, "1005", "媒体记录已变更，请刷新后重试"); return; }
             if (deleted != 1) { throw new Exception("媒体记录未删除"); }
-            if (!shared) { staged = StageDeletedFile(id, storedPath, disk); }
+            if (!shared && disk.Length > 0) { staged = StageDeletedFile(id, storedPath, disk); }
             committing = true;
             await this.Commit();
             if (staged.Length > 0) { RemoveFile(staged); }
@@ -191,7 +279,7 @@ public class MediaController : AdminController {
                 if (!committing) {
                     RestoreFile(disk, staged);
                 } else if (rolledBack) {
-                    await this.ReconcileDelete(foldedPath, disk, staged);
+                    await this.ReconcileDelete(tid, foldedPath, disk, staged);
                 } else {
                     ReportMediaIssue("delete commit unconfirmed, retained " + staged);
                 }
@@ -202,6 +290,43 @@ public class MediaController : AdminController {
         }
         await this.AuditMedia("删除媒体", name);
         this.Saved("文件已删除");
+    }
+
+    private static string ResolveExistingDiskPath(SysMediaFile m) {
+        if (m == null || m.path == null || m.path.Length == 0) { return ""; }
+        if (UsePrivateMediaStorage()) {
+            string priv = Path.Combine(Path.Combine(PrivateRoot, "t" + Convert.ToString(m.tenantId)), m.path);
+            if (File.Exists(priv)) { return priv; }
+            if (m.tenantId == 0) {
+                string pub = Path.Combine(MediaDir, m.path);
+                if (File.Exists(pub)) { return pub; }
+            }
+            return priv;
+        }
+        string pubPath = Path.Combine(MediaDir, m.path);
+        if (File.Exists(pubPath)) { return pubPath; }
+        string privFallback = Path.Combine(Path.Combine(PrivateRoot, "t" + Convert.ToString(m.tenantId)), m.path);
+        if (File.Exists(privFallback)) { return privFallback; }
+        return pubPath;
+    }
+
+    private static string MimeOf(string ext) {
+        string e = ext == null ? "" : ext.ToLower();
+        if (e == "png") { return "image/png"; }
+        if (e == "jpg" || e == "jpeg") { return "image/jpeg"; }
+        if (e == "gif") { return "image/gif"; }
+        if (e == "webp") { return "image/webp"; }
+        if (e == "bmp") { return "image/bmp"; }
+        if (e == "ico") { return "image/x-icon"; }
+        if (e == "pdf") { return "application/pdf"; }
+        if (e == "txt" || e == "md" || e == "csv") { return "text/plain; charset=utf-8"; }
+        if (e == "json") { return "application/json; charset=utf-8"; }
+        if (e == "mp3") { return "audio/mpeg"; }
+        if (e == "wav") { return "audio/wav"; }
+        if (e == "mp4") { return "video/mp4"; }
+        if (e == "webm") { return "video/webm"; }
+        if (e == "zip") { return "application/zip"; }
+        return "application/octet-stream";
     }
 
     private bool UsesBuiltInMediaMount(string storedPath, string disk) {
@@ -225,7 +350,7 @@ public class MediaController : AdminController {
         return false;
     }
 
-    private async void ReconcileDelete(string foldedPath, string disk, string staged) {
+    private async void ReconcileDelete(int tid, string foldedPath, string disk, string staged) {
         try {
             // ROLLBACK acknowledgement ends the old transaction but can also follow
             // a successful COMMIT. Discard that session before reading the primary.
@@ -235,7 +360,7 @@ public class MediaController : AdminController {
                 ReportMediaIssue("delete verification unavailable, retained " + staged);
                 return;
             }
-            bool referenced = await this.SysMediaFile.Where(a => a.path.ToLower() == foldedPath).AnyAsync();
+            bool referenced = await this.SysMediaFile.Where(a => a.tenantId == tid && a.path.ToLower() == foldedPath).AnyAsync();
             if (referenced) { RestoreFile(disk, staged); }
             else { RemoveFile(staged); }
         } catch (Exception ex) {
@@ -244,9 +369,10 @@ public class MediaController : AdminController {
     }
 
     private long LockMedia() {
-        Directory.CreateDirectoryRecursive(DeleteDir);
+        string delDir = ActiveDeleteDir();
+        Directory.CreateDirectoryRecursive(delDir);
         // 多个 worker 共用媒体目录，串行处理文件发布、旧引用和补偿。
-        long gate = File.TryLock(Path.Combine(DeleteDir, ".lock"));
+        long gate = File.TryLock(Path.Combine(delDir, ".lock"));
         if (gate == 0) { this.Fail(409, "1005", "媒体文件正在处理，请稍后重试"); }
         return gate;
     }
@@ -260,7 +386,7 @@ public class MediaController : AdminController {
     }
 
     private static string StageDeletedFile(int id, string path, string disk) {
-        string staged = Path.Combine(DeleteDir, Convert.ToString(id) + "-" + Hex.Encode(Sha256.Hash(path), 32));
+        string staged = Path.Combine(ActiveDeleteDir(), Convert.ToString(id) + "-" + Hex.Encode(Sha256.Hash(path), 32));
         if (Directory.Exists(staged) || File.IsReparsePoint(staged)) {
             throw new IOException("媒体删除暂存路径无效");
         }

@@ -833,7 +833,21 @@ const buildColumns = computed<ColumnDef[]>(() => {
   const hasExplicitActionCol = dynamicColumns.some(col => col.cellRenderer === ActionButtonsCell);
   if (!hasExplicitActionCol && autoRowActions.value.length > 0) {
     const actionList = autoRowActions.value;
-    const actionColWidth = actionList.length === 1 ? 92 : actionList.length === 2 ? 136 : 182;
+    const primaryButtons = actionList.slice(0, 2);
+    const estimateLabelPx = (label: string) => {
+      let px = 8;
+      for (const ch of label) {
+        px += /[\u4e00-\u9fa5]/.test(ch) ? 12.5 : 7.2;
+      }
+      return px;
+    };
+    const primaryWidth = primaryButtons.reduce(
+      (sum, btn) => sum + estimateLabelPx(String(btn?.Name || btn?.name || btn?.Action || '操作')),
+      0
+    );
+    const overflowWidth = actionList.length > 2 ? 52 : 0;
+    const gapsWidth = Math.max(0, primaryButtons.length + (actionList.length > 2 ? 1 : 0) - 1) * 8;
+    const actionColWidth = Math.max(92, Math.min(280, Math.ceil(primaryWidth + overflowWidth + gapsWidth + 28)));
     dynamicColumns.push({
       field: '__zan_inline_actions',
       header: '操作',
