@@ -4,10 +4,45 @@ partial class Irgen {
     public bool arcGuard;
     public bool arcNet;
     public bool checkLeaks;
+    List<string> leakSiteNames;
+    List<string> leakSiteTags;
+    Dictionary<string, int> leakSiteMap;
+
+    int RegisterLeakSite(Node e, string tag = "") {
+        if (leakSiteNames == null) {
+            leakSiteNames = new List<string>();
+            leakSiteNames.Add("");
+            leakSiteTags = new List<string>();
+            leakSiteTags.Add("");
+            leakSiteMap = new Dictionary<string, int>();
+        }
+        if (e == null || e.line <= 0) { return 0; }
+        string f = diags != null ? diags.FileOfLine(e.line) : "";
+        int ln = diags != null ? diags.LineInFile(e.line) : e.line;
+        int cl = e.col > 0 ? e.col : 0;
+        string loc = (f != null && f != "" ? f : "<unknown>") + ":" + ln + ":" + cl;
+        string key = tag != "" ? (loc + " [" + tag + "]") : loc;
+        if (leakSiteMap.ContainsKey(key)) { return leakSiteMap[key]; }
+        int id = leakSiteNames.Count;
+        leakSiteNames.Add(loc);
+        leakSiteTags.Add(tag);
+        leakSiteMap[key] = id;
+        return id;
+    }
+
+    void EmitLeakSiteHint(Node e) {
+        EmitLeakSiteHintTagged(e, "");
+    }
+
+    void EmitLeakSiteHintTagged(Node e, string tag) {
+        if (!checkLeaks) { return; }
+        int id = RegisterLeakSite(e, tag);
+        if (id > 0) { L("  store i64 " + id + ", i64* @zarc.cur_site"); }
+    }
 
     void EmitArcDiagnostics() {
         if (arcGuard || arcNet) { EmitArcFaultRuntime(); }
-        if (checkLeaks) { EmitLeakReporter(); }
+        if (checkLeaks) { EmitLeakDecls(); }
     }
 
     void EmitArcFaultRuntime() {
@@ -82,7 +117,7 @@ partial class Irgen {
         if (checkLeaks) { H("  atomicrmw add i64* @zarc.live, i64 1 monotonic"); }
     }
 
-    void EmitLeakReporter() {
+    void EmitLeakDecls() {
         if (!ExternSeen("atexit")) {
             externDecls.Add("atexit");
             H("declare i32 @atexit(void ()*)");
@@ -91,22 +126,175 @@ partial class Irgen {
             externDecls.Add("fprintf");
             H("declare i32 @fprintf(i8*, i8*, ...) nounwind");
         }
-        string message = RawCString("zan: memory leak detected: %lld object(s) still reachable at exit\n", true);
-        string path = RawCString("zan_leaks.log", true);
-        string mode = RawCString("ab", true);
+        if (!ExternSeen("getenv")) {
+            externDecls.Add("getenv");
+            H("declare i8* @getenv(i8*) nounwind");
+        }
         H("@zarc.live = internal global i64 0, align 8");
+        H("@zarc.main_done = internal global i64 0, align 8");
+        H("@zarc.cur_site = internal thread_local global i64 0, align 8");
+        H("@zan.gc.in_boot = internal thread_local global i64 0, align 8");
+    }
+
+    void EmitLeakReporterBody() {
+        if (!checkLeaks) { return; }
+        if (leakSiteNames == null) {
+            leakSiteNames = new List<string>();
+            leakSiteNames.Add("");
+            leakSiteTags = new List<string>();
+            leakSiteTags.Add("");
+        }
+        int sc = leakSiteNames.Count;
+        H("@zarc.site_live = internal global [" + sc + " x i64] zeroinitializer, align 8");
+        StringBuilder tbl = new StringBuilder();
+        tbl.Append("@zarc.site_names = internal constant [" + sc + " x i8*] [ ");
+        StringBuilder ttbl = new StringBuilder();
+        ttbl.Append("@zarc.site_tags = internal constant [" + sc + " x i8*] [ ");
+        int si = 0;
+        while (si < sc) {
+            if (si > 0) { tbl.Append(", "); ttbl.Append(", "); }
+            if (si == 0 || leakSiteNames[si] == "") {
+                tbl.Append("i8* null");
+            } else {
+                tbl.Append("i8* " + RawCString(leakSiteNames[si], true));
+            }
+            string stag = (leakSiteTags != null && si < leakSiteTags.Count) ? leakSiteTags[si] : "";
+            if (si == 0 || stag == "") {
+                ttbl.Append("i8* null");
+            } else {
+                ttbl.Append("i8* " + RawCString(stag, true));
+            }
+            si = si + 1;
+        }
+        tbl.Append(" ]");
+        ttbl.Append(" ]");
+        H(tbl.ToString());
+        H(ttbl.ToString());
+        H("define internal i8* @zarc_site_name(i64 %site) {");
+        H("entry:");
+        H("  %pos = icmp sgt i64 %site, 0");
+        H("  %lt = icmp slt i64 %site, " + sc);
+        H("  %ok = and i1 %pos, %lt");
+        H("  br i1 %ok, label %hit, label %miss");
+        H("hit:");
+        H("  %p = getelementptr [" + sc + " x i8*], [" + sc + " x i8*]* @zarc.site_names, i64 0, i64 %site");
+        H("  %v = load i8*, i8** %p");
+        H("  ret i8* %v");
+        H("miss:");
+        H("  ret i8* null");
+        H("}");
+        H("define internal i8* @zarc_site_tag(i64 %site) {");
+        H("entry:");
+        H("  %pos = icmp sgt i64 %site, 0");
+        H("  %lt = icmp slt i64 %site, " + sc);
+        H("  %ok = and i1 %pos, %lt");
+        H("  br i1 %ok, label %hit, label %miss");
+        H("hit:");
+        H("  %p = getelementptr [" + sc + " x i8*], [" + sc + " x i8*]* @zarc.site_tags, i64 0, i64 %site");
+        H("  %v = load i8*, i8** %p");
+        H("  ret i8* %v");
+        H("miss:");
+        H("  ret i8* null");
+        H("}");
+        H("define internal void @zarc_site_bump(i64 %site, i64 %delta) {");
+        H("entry:");
+        H("  %pos = icmp sgt i64 %site, 0");
+        H("  %lt = icmp slt i64 %site, " + sc);
+        H("  %ok = and i1 %pos, %lt");
+        H("  br i1 %ok, label %hit, label %done");
+        H("hit:");
+        H("  %p = getelementptr [" + sc + " x i64], [" + sc + " x i64]* @zarc.site_live, i64 0, i64 %site");
+        H("  atomicrmw add i64* %p, i64 %delta monotonic");
+        H("  br label %done");
+        H("done:");
+        H("  ret void");
+        H("}");
+        string message = RawCString("zan: memory leak detected: %lld object(s) still reachable at exit\n", true);
+        string earlyMsg = RawCString("zan: memory leak detected: %lld object(s) in unreachable cycles at exit (process exited before Main returned; objects held by live frames or statics are not counted)\n", true);
+        string siteMsg = RawCString("  %lld object(s) leaked, allocated at %s\n", true);
+        string siteTagMsg = RawCString("  %lld object(s) leaked, allocated at %s [%s]\n", true);
+        string envKey = RawCString("ZAN_LEAK_LOG", true);
+        string defPath = RawCString("zan_leaks.log", true);
+        string mode = RawCString("ab", true);
         H("define internal void @zarc_report_leaks() {");
         H("entry:");
+        H("  %md = load i64, i64* @zarc.main_done");
+        H("  %returned = icmp ne i64 %md, 0");
+        H("  br i1 %returned, label %strict, label %early_exit");
+        H("early_exit:");
+        H("  %orphans = call i64 @zan_leak_report_cycles(i8* null, i64 0)");
+        H("  %hasOrph = icmp sgt i64 %orphans, 0");
+        H("  br i1 %hasOrph, label %early_leak, label %done");
+        H("early_leak:");
+        H("  call i32 (i8*, ...) @printf(i8* " + earlyMsg + ", i64 %orphans)");
+        H("  %eenvp = call i8* @getenv(i8* " + envKey + ")");
+        H("  %enoenv = icmp eq i8* %eenvp, null");
+        H("  %elogp = select i1 %enoenv, i8* " + defPath + ", i8* %eenvp");
+        H("  %efile = call i8* @fopen(i8* %elogp, i8* " + mode + ")");
+        H("  %eopened = icmp ne i8* %efile, null");
+        H("  br i1 %eopened, label %early_log, label %early_cyc");
+        H("early_log:");
+        H("  call i32 (i8*, i8*, ...) @fprintf(i8* %efile, i8* " + earlyMsg + ", i64 %orphans)");
+        H("  br label %early_cyc");
+        H("early_cyc:");
+        H("  call i64 @zan_leak_report_cycles(i8* %efile, i64 1)");
+        H("  br i1 %eopened, label %early_close, label %done");
+        H("early_close:");
+        H("  call i32 @fclose(i8* %efile)");
+        H("  br label %done");
+        H("strict:");
         H("  %count = load atomic i64, i64* @zarc.live monotonic, align 8");
         H("  %leaked = icmp sgt i64 %count, 0");
         H("  br i1 %leaked, label %report, label %done");
         H("report:");
         H("  call i32 (i8*, ...) @printf(i8* " + message + ", i64 %count)");
-        H("  %file = call i8* @fopen(i8* " + path + ", i8* " + mode + ")");
+        H("  %envp = call i8* @getenv(i8* " + envKey + ")");
+        H("  %noenv = icmp eq i8* %envp, null");
+        H("  %logp = select i1 %noenv, i8* " + defPath + ", i8* %envp");
+        H("  %file = call i8* @fopen(i8* %logp, i8* " + mode + ")");
         H("  %opened = icmp ne i8* %file, null");
-        H("  br i1 %opened, label %log, label %done");
-        H("log:");
+        H("  br i1 %opened, label %logsum, label %sites_h");
+        H("logsum:");
         H("  call i32 (i8*, i8*, ...) @fprintf(i8* %file, i8* " + message + ", i64 %count)");
+        H("  br label %sites_h");
+        H("sites_h:");
+        H("  %idx = phi i64 [ 1, %report ], [ 1, %logsum ], [ %idx1, %sites_n ]");
+        H("  %inrng = icmp slt i64 %idx, " + sc);
+        H("  br i1 %inrng, label %sites_b, label %cycles");
+        H("sites_b:");
+        H("  %slp = getelementptr [" + sc + " x i64], [" + sc + " x i64]* @zarc.site_live, i64 0, i64 %idx");
+        H("  %slv = load atomic i64, i64* %slp monotonic, align 8");
+        H("  %has = icmp sgt i64 %slv, 0");
+        H("  br i1 %has, label %sites_p, label %sites_n");
+        H("sites_p:");
+        H("  %snp = getelementptr [" + sc + " x i8*], [" + sc + " x i8*]* @zarc.site_names, i64 0, i64 %idx");
+        H("  %snv = load i8*, i8** %snp");
+        H("  %snok = icmp ne i8* %snv, null");
+        H("  br i1 %snok, label %sites_emit, label %sites_n");
+        H("sites_emit:");
+        H("  %stp = getelementptr [" + sc + " x i8*], [" + sc + " x i8*]* @zarc.site_tags, i64 0, i64 %idx");
+        H("  %stv = load i8*, i8** %stp");
+        H("  %hasTag = icmp ne i8* %stv, null");
+        H("  br i1 %hasTag, label %sites_emit_tag, label %sites_emit_plain");
+        H("sites_emit_tag:");
+        H("  call i32 (i8*, ...) @printf(i8* " + siteTagMsg + ", i64 %slv, i8* %snv, i8* %stv)");
+        H("  br i1 %opened, label %sites_log_tag, label %sites_n");
+        H("sites_log_tag:");
+        H("  call i32 (i8*, i8*, ...) @fprintf(i8* %file, i8* " + siteTagMsg + ", i64 %slv, i8* %snv, i8* %stv)");
+        H("  br label %sites_n");
+        H("sites_emit_plain:");
+        H("  call i32 (i8*, ...) @printf(i8* " + siteMsg + ", i64 %slv, i8* %snv)");
+        H("  br i1 %opened, label %sites_log, label %sites_n");
+        H("sites_log:");
+        H("  call i32 (i8*, i8*, ...) @fprintf(i8* %file, i8* " + siteMsg + ", i64 %slv, i8* %snv)");
+        H("  br label %sites_n");
+        H("sites_n:");
+        H("  %idx1 = add i64 %idx, 1");
+        H("  br label %sites_h");
+        H("cycles:");
+        H("  call i64 @zan_leak_report_cycles(i8* %file, i64 1)");
+        H("  br i1 %opened, label %close, label %done");
+        H("close:");
         H("  call i32 @fclose(i8* %file)");
         H("  br label %done");
         H("done:");

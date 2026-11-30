@@ -1006,6 +1006,355 @@ partial class Irgen {
         return mask;
     }
 
+    bool IsKnownNoReleaseExtern(string callee) {
+        if (callee.StartsWith("llvm.")) { return true; }
+        return callee == "malloc" || callee == "calloc" || callee == "realloc" || callee == "free"
+            || callee == "strlen" || callee == "strcmp" || callee == "strcpy" || callee == "strcat"
+            || callee == "memcpy" || callee == "memmove" || callee == "memset" || callee == "memcmp"
+            || callee == "printf" || callee == "snprintf" || callee == "atoi" || callee == "exit"
+            || callee == "zalloc" || callee == "zstr_new" || callee == "zstr_len"
+            || callee == "zretain" || callee == "zstr_retain" || callee == "zarr_retain";
+    }
+
+    bool IsArcRuntimeHelper(string fnm) {
+        return fnm == "zretain" || fnm == "zrelease" || fnm == "zrelease_destroy"
+            || fnm == "zstr_retain" || fnm == "zstr_release"
+            || fnm == "zarr_retain" || fnm == "zarr_release"
+            || fnm == "zweak_clear" || IsLocalShadowHelper(fnm)
+            || fnm.StartsWith("zan_gc_") || fnm.StartsWith("zarc_");
+    }
+
+    void ValidateBaselineCpuIntrinsics(string modText, List<int> lineStart, List<int> lineLen,
+                                       List<int> defStart, List<int> defEnd, List<string> defNames) {
+        if (cpuProfile != "baseline") { return; }
+        int d = 0;
+        while (d < defStart.Count) {
+            int k = defStart[d] + 1;
+            int en = defEnd[d];
+            while (k < en) {
+                string callee = ExtractCallTarget(modText, lineStart[k], lineLen[k]);
+                if (callee.StartsWith("llvm.x86.")
+                    && !callee.StartsWith("llvm.x86.sse.")
+                    && !callee.StartsWith("llvm.x86.sse2.")) {
+                    Console.ErrorWriteLine("error: --cpu-profile baseline does not support hardware intrinsic '"
+                        + callee + "' used by '" + defNames[d] + "'; use --cpu-profile avx2");
+                    Environment.Exit(1);
+                    return;
+                }
+                k = k + 1;
+            }
+            d = d + 1;
+        }
+    }
+
+    bool HasImmortalStrLiteralRef(string line) {
+        int p = 0;
+        while (p + 4 < line.Length) {
+            if ((int)line[p] == 64 && (int)line[p + 1] == 46 && (int)line[p + 2] == 115) {
+                int c = (int)line[p + 3];
+                if (c >= 48 && c <= 57) { return true; }
+            }
+            p = p + 1;
+        }
+        return false;
+    }
+
+    string ResolveRegAlias(string arg, Dictionary<string, string> bcAlias) {
+        if (arg != "" && bcAlias.ContainsKey(arg)) { return bcAlias[arg]; }
+        return arg;
+    }
+
+    bool IsImmortalOrNullArg(string arg, Dictionary<string, bool> immortal) {
+        if (arg == "null") { return true; }
+        if (arg.StartsWith("getelementptr ") && HasImmortalStrLiteralRef(arg)) { return true; }
+        return arg != "" && immortal.ContainsKey(arg);
+    }
+
+    int ExtractArcCallInfo(string line, out int kind, out bool isRetain, out string arg) {
+        kind = 0; isRetain = false; arg = "";
+        string pfx = "";
+        if (line.StartsWith("  call void @zretain(i8* ")) { kind = 1; isRetain = true; pfx = "  call void @zretain(i8* "; }
+        else if (line.StartsWith("  call void @zrelease(i8* ")) { kind = 1; isRetain = false; pfx = "  call void @zrelease(i8* "; }
+        else if (line.StartsWith("  call void @zstr_retain(i8* ")) { kind = 2; isRetain = true; pfx = "  call void @zstr_retain(i8* "; }
+        else if (line.StartsWith("  call void @zstr_release(i8* ")) { kind = 2; isRetain = false; pfx = "  call void @zstr_release(i8* "; }
+        else if (line.StartsWith("  call void @zarr_retain(i64* ")) { kind = 3; isRetain = true; pfx = "  call void @zarr_retain(i64* "; }
+        else if (line.StartsWith("  call void @zarr_release(i64* ")) { kind = 3; isRetain = false; pfx = "  call void @zarr_release(i64* "; }
+        if (kind == 0 || !line.EndsWith(")")) { return 0; }
+        arg = line.Substring(pfx.Length, line.Length - pfx.Length - 1).Trim();
+        return kind;
+    }
+
+    void TrackImmortalLine(string line, Dictionary<string, bool> immortal,
+                           Dictionary<string, string> bcAlias, Dictionary<string, bool> localAlloca) {
+        if (!line.StartsWith("  %")) { return; }
+        int eq = line.IndexOf(" = ");
+        if (eq < 0) { return; }
+        string dst = line.Substring(2, eq - 2);
+        string rhs = line.Substring(eq + 3);
+        if (rhs.StartsWith("alloca ")) {
+            localAlloca[dst] = true;
+            return;
+        }
+        if (rhs.StartsWith("getelementptr ") && HasImmortalStrLiteralRef(rhs)) {
+            immortal[dst] = true;
+            return;
+        }
+        if (rhs.StartsWith("bitcast ")) {
+            int toPos = rhs.LastIndexOf(" to ");
+            if (toPos > 8) {
+                string beforeTo = rhs.Substring(8, toPos - 8);
+                int sp = beforeTo.LastIndexOf(" ");
+                string src = sp >= 0 ? beforeTo.Substring(sp + 1) : beforeTo;
+                if (IsImmortalOrNullArg(src, immortal)) { immortal[dst] = true; }
+                string destTy = rhs.Substring(toPos + 4);
+                if (destTy == "i8*" || destTy == "i64*") {
+                    bcAlias[dst] = ResolveRegAlias(src, bcAlias);
+                }
+            }
+            return;
+        }
+        if (rhs.StartsWith("select i1 ")) {
+            int c1 = rhs.IndexOf(", ");
+            if (c1 > 0) {
+                int c2 = rhs.IndexOf(", ", c1 + 2);
+                if (c2 > 0) {
+                    string a1 = rhs.Substring(c1 + 2, c2 - c1 - 2);
+                    string a2 = rhs.Substring(c2 + 2);
+                    int sp1 = a1.LastIndexOf(" ");
+                    int sp2 = a2.LastIndexOf(" ");
+                    string v1 = sp1 >= 0 ? a1.Substring(sp1 + 1) : a1;
+                    string v2 = sp2 >= 0 ? a2.Substring(sp2 + 1) : a2;
+                    if (IsImmortalOrNullArg(v1, immortal) && IsImmortalOrNullArg(v2, immortal)) {
+                        immortal[dst] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    string StoreDestReg(string line) {
+        if (!line.StartsWith("  store ")) { return ""; }
+        int cpos = line.IndexOf(", ");
+        if (cpos < 0) { return ""; }
+        string tail = line.Substring(cpos + 2);
+        int sp = tail.IndexOf("* ");
+        if (sp < 0) { return ""; }
+        string ptr = tail.Substring(sp + 2);
+        int c2 = ptr.IndexOf(",");
+        if (c2 >= 0) { ptr = ptr.Substring(0, c2); }
+        return ptr.Trim();
+    }
+
+    void ElideArcInFunctionLines(string fnm, List<string> lines, MethIndex defs,
+                                 List<bool> mayThrow, List<bool> mayRelease, Dictionary<string, bool> declaredNounwind) {
+        if (IsArcRuntimeHelper(fnm)) { return; }
+        Dictionary<string, bool> immortal = new Dictionary<string, bool>();
+        Dictionary<string, string> bcAlias = new Dictionary<string, string>();
+        Dictionary<string, bool> localAlloca = new Dictionary<string, bool>();
+        int k = 1;
+        while (k < lines.Count - 1) {
+            string ln = lines[k];
+            if (ln != "" && (int)ln[0] != 59) {
+                TrackImmortalLine(ln, immortal, bcAlias, localAlloca);
+                int ak; bool ret; string arg;
+                if (ExtractArcCallInfo(ln, out ak, out ret, out arg) != 0 && IsImmortalOrNullArg(arg, immortal)) {
+                    lines[k] = "";
+                }
+            }
+            k = k + 1;
+        }
+        List<int> pendKind = new List<int>();
+        List<string> pendReg = new List<string>();
+        List<int> pendLine = new List<int>();
+        bcAlias = new Dictionary<string, string>();
+        k = 1;
+        while (k < lines.Count - 1) {
+            string ln = lines[k];
+            if (ln == "" || (int)ln[0] == 59) { k = k + 1; continue; }
+            if (!ln.StartsWith("  ") || ln.StartsWith("  br ") || ln.StartsWith("  ret ")
+                || ln.StartsWith("  switch ") || ln.StartsWith("  unreachable") || ln.StartsWith("  resume ")) {
+                pendKind.Clear(); pendReg.Clear(); pendLine.Clear();
+                if (bcAlias.Count > 0) { bcAlias = new Dictionary<string, string>(); }
+                k = k + 1;
+                continue;
+            }
+            if (ln.StartsWith("  store ")) {
+                string dst = StoreDestReg(ln);
+                if (dst == "" || !localAlloca.ContainsKey(dst)) {
+                    pendKind.Clear(); pendReg.Clear(); pendLine.Clear();
+                }
+                k = k + 1;
+                continue;
+            }
+            if (ln.Contains(" cmpxchg ") || ln.Contains(" atomicrmw ") || ln.StartsWith("  fence ")) {
+                pendKind.Clear(); pendReg.Clear(); pendLine.Clear();
+                k = k + 1;
+                continue;
+            }
+            if (ln.Contains(" = bitcast ")) {
+                Dictionary<string, bool> dummyImm = new Dictionary<string, bool>();
+                Dictionary<string, bool> dummyAlloca = new Dictionary<string, bool>();
+                TrackImmortalLine(ln, dummyImm, bcAlias, dummyAlloca);
+            }
+            int ak2; bool isRet2; string arg2;
+            if (ExtractArcCallInfo(ln, out ak2, out isRet2, out arg2) != 0) {
+                string norm = ResolveRegAlias(arg2, bcAlias);
+                if (norm.StartsWith("%")) {
+                    if (isRet2) {
+                        pendKind.Add(ak2); pendReg.Add(norm); pendLine.Add(k);
+                    } else {
+                        bool matched = false;
+                        int pi = pendReg.Count - 1;
+                        while (pi >= 0) {
+                            if (pendKind[pi] == ak2 && pendReg[pi] == norm) {
+                                lines[pendLine[pi]] = "";
+                                lines[k] = "";
+                                pendKind.RemoveAt(pi);
+                                pendReg.RemoveAt(pi);
+                                pendLine.RemoveAt(pi);
+                                matched = true;
+                                break;
+                            }
+                            pi = pi - 1;
+                        }
+                        if (!matched) { pendKind.Clear(); pendReg.Clear(); pendLine.Clear(); }
+                    }
+                } else {
+                    pendKind.Clear(); pendReg.Clear(); pendLine.Clear();
+                }
+                k = k + 1;
+                continue;
+            }
+            string callee = ExtractCallTarget(ln, 0, ln.Length);
+            if (callee != "") {
+                bool barrier = false;
+                if (callee == "%" || IsLocalShadowHelper(callee) || callee.StartsWith("zan_gc_")
+                    || callee == "_setjmp" || callee == "setjmp" || callee == "longjmp" || callee == "_longjmp") {
+                    barrier = true;
+                } else {
+                    int tidx = defs.First(callee);
+                    if (tidx >= 0) {
+                        if (mayThrow[tidx] || mayRelease[tidx]) { barrier = true; }
+                    } else if (!IsKnownNoReleaseExtern(callee) || (!callee.StartsWith("llvm.") && !declaredNounwind.ContainsKey(callee))) {
+                        barrier = true;
+                    }
+                }
+                if (barrier) { pendKind.Clear(); pendReg.Clear(); pendLine.Clear(); }
+            }
+            k = k + 1;
+        }
+    }
+
+    bool ParseFloatBinOp(string ln, string opName, out string dst, out string ty, out string op1, out string op2) {
+        dst = ""; ty = ""; op1 = ""; op2 = "";
+        if (!ln.StartsWith("  %")) { return false; }
+        int eq = ln.IndexOf(" = " + opName + " ");
+        if (eq < 0) { return false; }
+        dst = ln.Substring(2, eq - 2);
+        string rhs = ln.Substring(eq + 4 + opName.Length);
+        if (rhs.StartsWith("float ")) { ty = "float"; rhs = rhs.Substring(6); }
+        else if (rhs.StartsWith("double ")) { ty = "double"; rhs = rhs.Substring(7); }
+        else { return false; }
+        int cm = rhs.IndexOf(", ");
+        if (cm < 0) { return false; }
+        op1 = rhs.Substring(0, cm).Trim();
+        op2 = rhs.Substring(cm + 2).Trim();
+        return op1 != "" && op2 != "";
+    }
+
+    int CountRegUsesInLines(List<string> lines, int defIdx, string reg) {
+        int uses = 0;
+        int rl = reg.Length;
+        for (int i = 1; i < lines.Count - 1; i = i + 1) {
+            if (i == defIdx) { continue; }
+            string ln = lines[i];
+            if (ln == "" || (int)ln[0] == 59) { continue; }
+            int p = 0;
+            while (p + rl <= ln.Length) {
+                int hit = ln.IndexOf(reg, p);
+                if (hit < 0) { break; }
+                bool prevOk = hit == 0 || (int)ln[hit - 1] == ' ' || (int)ln[hit - 1] == '(' || (int)ln[hit - 1] == ',';
+                int end = hit + rl;
+                bool nextOk = end >= ln.Length || (int)ln[end] == ' ' || (int)ln[end] == ',' || (int)ln[end] == ')';
+                if (prevOk && nextOk) { uses = uses + 1; }
+                p = hit + rl;
+            }
+        }
+        return uses;
+    }
+
+    bool SameBasicBlockLines(List<string> lines, int i1, int i2) {
+        if (i1 < 1 || i1 >= i2) { return false; }
+        for (int k = i1 + 1; k < i2; k = k + 1) {
+            string ln = lines[k];
+            if (ln == "" || (int)ln[0] == 59) { continue; }
+            if (!ln.StartsWith("  ") || ln.StartsWith("  br ") || ln.StartsWith("  ret ")
+                || ln.StartsWith("  switch ") || ln.StartsWith("  unreachable") || ln.StartsWith("  resume ")) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void ApplyFpContractToLines(List<string> lines, ref bool needFmaF32, ref bool needFmaF64) {
+        if (!fpContract) { return; }
+        int seq = 0;
+        int i = 1;
+        while (i < lines.Count - 1) {
+            string ln = lines[i];
+            string sDst; string sTy; string lOp; string rOp;
+            bool isAdd = ParseFloatBinOp(ln, "fadd", out sDst, out sTy, out lOp, out rOp);
+            bool isSub = !isAdd && ParseFloatBinOp(ln, "fsub", out sDst, out sTy, out lOp, out rOp);
+            if (!isAdd && !isSub) { i = i + 1; continue; }
+            int mIdx = -1;
+            bool mulLeft = false;
+            string mX = ""; string mY = "";
+            if (lOp.StartsWith("%")) {
+                for (int j = i - 1; j >= 1; j = j - 1) {
+                    string mDst; string mTy; string x; string y;
+                    if (ParseFloatBinOp(lines[j], "fmul", out mDst, out mTy, out x, out y)
+                        && mDst == lOp && mTy == sTy && SameBasicBlockLines(lines, j, i)
+                        && CountRegUsesInLines(lines, j, lOp) == 1) {
+                        mIdx = j; mulLeft = true; mX = x; mY = y; break;
+                    }
+                }
+            }
+            if (mIdx < 0 && rOp.StartsWith("%")) {
+                for (int j = i - 1; j >= 1; j = j - 1) {
+                    string mDst; string mTy; string x; string y;
+                    if (ParseFloatBinOp(lines[j], "fmul", out mDst, out mTy, out x, out y)
+                        && mDst == rOp && mTy == sTy && SameBasicBlockLines(lines, j, i)
+                        && CountRegUsesInLines(lines, j, rOp) == 1) {
+                        mIdx = j; mulLeft = false; mX = x; mY = y; break;
+                    }
+                }
+            }
+            if (mIdx >= 0) {
+                string other = mulLeft ? rOp : lOp;
+                string fmaSym = sTy == "float" ? "llvm.fmuladd.f32" : "llvm.fmuladd.f64";
+                if (sTy == "float") { needFmaF32 = true; } else { needFmaF64 = true; }
+                lines[mIdx] = "";
+                if (isAdd) {
+                    lines[i] = "  " + sDst + " = call " + sTy + " @" + fmaSym + "(" + sTy + " " + mX
+                        + ", " + sTy + " " + mY + ", " + sTy + " " + other + ")";
+                } else {
+                    seq = seq + 1;
+                    string negReg = "%fpc.neg." + seq;
+                    string negSrc = mulLeft ? other : mX;
+                    string negLine = "  " + negReg + " = fneg " + sTy + " " + negSrc;
+                    string callLine = "  " + sDst + " = call " + sTy + " @" + fmaSym + "(" + sTy + " "
+                        + (mulLeft ? mX : negReg) + ", " + sTy + " " + mY + ", " + sTy + " "
+                        + (mulLeft ? negReg : other) + ")";
+                    lines[i] = negLine;
+                    lines.Insert(i + 1, callLine);
+                    i = i + 2;
+                    continue;
+                }
+            }
+            i = i + 1;
+        }
+    }
+
     string OptimizeModuleIR(string modText) {
         bool noGcAllocBytes = !libOut
             && !modText.Contains("@zan_rt_alloc_bytes_thread")
@@ -1063,6 +1412,7 @@ partial class Irgen {
         }
         int defCount = defStart.Count;
         if (defCount == 0) { return modText; }
+        ValidateBaselineCpuIntrinsics(modText, lineStart, lineLen, defStart, defEnd, defNames);
 
         // Check whether any function other than @main and @zexc_raise writes @__exc_sp.
         // When false (and !libOut), @__exc_sp never exceeds 1 so @zrt_check_fail never longjmps.
@@ -1094,6 +1444,7 @@ partial class Irgen {
 
         List<bool> mayThrow = new List<bool>();
         List<bool> canLongjmp = new List<bool>();
+        List<bool> mayRelease = new List<bool>();
         List<bool> hasTryFrame = new List<bool>();
         List<bool> usesObjDrop = new List<bool>();
         List<List<int>> callersOf = new List<List<int>>();
@@ -1101,6 +1452,7 @@ partial class Irgen {
         while (d < defCount) {
             mayThrow.Add(false);
             canLongjmp.Add(false);
+            mayRelease.Add(false);
             hasTryFrame.Add(false);
             usesObjDrop.Add(false);
             callersOf.Add(new List<int>());
@@ -1109,9 +1461,14 @@ partial class Irgen {
 
         List<int> bfsQueue = new List<int>();
         List<int> ljQueue = new List<int>();
+        List<int> relQueue = new List<int>();
         d = 0;
         while (d < defCount) {
             string fnm = defNames[d];
+            if (fnm == "zrelease" || fnm == "zrelease_destroy" || fnm == "zstr_release"
+                || fnm == "zarr_release" || fnm == "zweak_clear" || IsLocalShadowHelper(fnm)) {
+                mayRelease[d] = true;
+            }
             if (fnm == "zexc_raise" || fnm == "__exc_raise"
                 || fnm == "zexc_throw_msg" || fnm == "__exc_throw_msg") {
                 mayThrow[d] = true;
@@ -1135,21 +1492,28 @@ partial class Irgen {
                     string callee = ExtractCallTarget(modText, ls, ll);
                     if (callee != "") {
                         if (callee == "%") {
+                            mayRelease[d] = true;
                             if (fnm != "zrelease_destroy" && !fnm.StartsWith("zarr_release")) {
                                 mayThrow[d] = true;
                                 canLongjmp[d] = true;
                             }
                         } else if (callee == "zlocal_drop_obj" || callee == "zlocal_dtor_obj") {
                             usesObjDrop[d] = true;
-                        } else if (!IsLocalShadowHelper(callee)) {
+                            mayRelease[d] = true;
+                        } else if (IsLocalShadowHelper(callee)) {
+                            mayRelease[d] = true;
+                        } else {
                             int targetIdx = defs.First(callee);
                             if (targetIdx >= 0) {
                                 callersOf[targetIdx].Add(d);
-                            } else if (callee == "longjmp" || callee == "_longjmp") {
-                                canLongjmp[d] = true;
-                                if (hasUserExcFrame) { mayThrow[d] = true; }
-                            } else if (!callee.StartsWith("llvm.") && !declaredNounwind.ContainsKey(callee)) {
-                                canLongjmp[d] = true;
+                            } else {
+                                if (!IsKnownNoReleaseExtern(callee)) { mayRelease[d] = true; }
+                                if (callee == "longjmp" || callee == "_longjmp") {
+                                    canLongjmp[d] = true;
+                                    if (hasUserExcFrame) { mayThrow[d] = true; }
+                                } else if (!callee.StartsWith("llvm.") && !declaredNounwind.ContainsKey(callee)) {
+                                    canLongjmp[d] = true;
+                                }
                             }
                         }
                     }
@@ -1158,11 +1522,13 @@ partial class Irgen {
             }
             if (mayThrow[d]) { bfsQueue.Add(d); }
             if (canLongjmp[d]) { ljQueue.Add(d); }
+            if (mayRelease[d]) { relQueue.Add(d); }
             d = d + 1;
         }
 
         PropagateThrowBfs(mayThrow, callersOf, bfsQueue);
         PropagateThrowBfs(canLongjmp, callersOf, ljQueue);
+        PropagateThrowBfs(mayRelease, callersOf, relQueue);
 
         bool anyDtorThrows = libOut;
         bool anyDtorLj = libOut;
@@ -1219,6 +1585,9 @@ partial class Irgen {
         Dictionary<string, bool> liveTids = (closedWorld && !libOut)
             ? CollectLiveTidSymbols(modText, lineStart, lineLen, defStart, defEnd, defNames, dropAsyncRt)
             : null;
+        bool needFmaF32 = false;
+        bool needFmaF64 = false;
+        bool addTargetAttr = cpuProfile != null && cpuProfile != "";
 
         StringBuilder outSb = new StringBuilder();
         int curDef = 0;
@@ -1243,13 +1612,19 @@ partial class Irgen {
                 bool addNounwind = (!canLongjmp[curDef] && !hasTryFrame[curDef]
                     && !IsLocalShadowHelper(fnm) && !isMain) || (isMain && dropMainEh);
                 bool internalizeDef = closedWorld && !libOut && !IsClosedWorldRoot(fnm);
+                List<string> fnLines = new List<string>();
                 int k = st;
                 while (k <= en) {
                     int ls = lineStart[k];
                     int ll = lineLen[k];
-                    if (k == st && (internalizeDef || addNounwind)) {
-                        AppendDefineHeader(outSb, modText, ls, ll, internalizeDef, addNounwind);
-                        if (k < lnCount - 1) { outSb.Append("\n"); }
+                    if (k == st) {
+                        StringBuilder hdr = new StringBuilder();
+                        AppendDefineHeader(hdr, modText, ls, ll, internalizeDef, addNounwind);
+                        string hline = hdr.ToString();
+                        if (addTargetAttr && hline.EndsWith(" {")) {
+                            hline = hline.Substring(0, hline.Length - 2) + " #1 {";
+                        }
+                        fnLines.Add(hline);
                         k = k + 1;
                         continue;
                     }
@@ -1271,9 +1646,7 @@ partial class Irgen {
                             int sjLl = lineLen[sjLine];
                             int eqp = sjLs;
                             while (eqp < sjLs + sjLl && (int)modText[eqp] != 61) { eqp = eqp + 1; }
-                            outSb.Append(modText.Substring(sjLs, eqp - sjLs));
-                            outSb.Append("= add i32 0, 0");
-                            if (sjLine < lnCount - 1) { outSb.Append("\n"); }
+                            fnLines.Add(modText.Substring(sjLs, eqp - sjLs) + "= add i32 0, 0");
                             k = sjLine + 1;
                             continue;
                         }
@@ -1281,8 +1654,7 @@ partial class Irgen {
                     if (isTidNameFn && liveTids != null) {
                         string foldedTid = RewriteDeadTidCheck(modText, ls, ll, liveTids);
                         if (foldedTid != "") {
-                            outSb.Append(foldedTid);
-                            if (k < lnCount - 1) { outSb.Append("\n"); }
+                            fnLines.Add(foldedTid);
                             k = k + 1;
                             continue;
                         }
@@ -1290,10 +1662,12 @@ partial class Irgen {
                     bool skip = false;
                     if (elideAllocAdd && LineStartsWithAt(modText, ls, ll, "  call void @zan_rt_alloc_add(")) {
                         skip = true;
+                    } else if (rewriteTaskAllocAdd && LineStartsWithAt(modText, ls, ll, "  call void @zan_task_profile_alloc_add(")) {
+                        fnLines.Add(modText.Substring(ls, ll));
+                        k = k + 1;
+                        continue;
                     } else if (rewriteTaskAllocAdd && LineStartsWithAt(modText, ls, ll, "  call void @zan_rt_alloc_add(")) {
-                        outSb.Append("  call void @zan_task_profile_alloc_add(");
-                        outSb.Append(modText.Substring(ls + 30, ll - 30));
-                        if (k < lnCount - 1) { outSb.Append("\n"); }
+                        fnLines.Add("  call void @zan_task_profile_alloc_add(" + modText.Substring(ls + 30, ll - 30));
                         k = k + 1;
                         continue;
                     } else if (isMain && dropAsyncRt && LineStartsWithAt(modText, ls, ll, "  call void @zan_co_sched_init()")) {
@@ -1312,24 +1686,27 @@ partial class Irgen {
                             || LineStartsWithAt(modText, ls, ll, "  call void @zlocal_retire(")) {
                             skip = true;
                         } else if (LineStartsWithAt(modText, ls, ll, "  call void @zlocal_drop_str(")) {
-                            outSb.Append("  call void @zlocal_dtor_str_slot(");
-                            outSb.Append(modText.Substring(ls + 29, ll - 29));
-                            if (k < lnCount - 1) { outSb.Append("\n"); }
+                            fnLines.Add("  call void @zlocal_dtor_str_slot(" + modText.Substring(ls + 29, ll - 29));
                             k = k + 1;
                             continue;
                         } else if (LineStartsWithAt(modText, ls, ll, "  call void @zlocal_drop_obj(")) {
-                            outSb.Append("  call void @zlocal_dtor_obj(");
-                            outSb.Append(modText.Substring(ls + 29, ll - 29));
-                            if (k < lnCount - 1) { outSb.Append("\n"); }
+                            fnLines.Add("  call void @zlocal_dtor_obj(" + modText.Substring(ls + 29, ll - 29));
                             k = k + 1;
                             continue;
                         }
                     }
-                    if (!skip) {
-                        outSb.Append(modText.Substring(ls, ll));
-                        if (k < lnCount - 1) { outSb.Append("\n"); }
-                    }
+                    if (!skip) { fnLines.Add(modText.Substring(ls, ll)); }
                     k = k + 1;
+                }
+                ElideArcInFunctionLines(fnm, fnLines, defs, mayThrow, mayRelease, declaredNounwind);
+                if (fpContract) { ApplyFpContractToLines(fnLines, ref needFmaF32, ref needFmaF64); }
+                int fli = 0;
+                while (fli < fnLines.Count) {
+                    if (fnLines[fli] != "" || fli == 0 || fli == fnLines.Count - 1) {
+                        outSb.Append(fnLines[fli]);
+                        if (fli < fnLines.Count - 1 || en < lnCount - 1) { outSb.Append("\n"); }
+                    }
+                    fli = fli + 1;
                 }
                 i = en + 1;
                 curDef = curDef + 1;
@@ -1365,6 +1742,15 @@ partial class Irgen {
                 if (i < lnCount - 1) { outSb.Append("\n"); }
             }
             i = i + 1;
+        }
+        if (needFmaF32 && !declaredParamSigs.ContainsKey("llvm.fmuladd.f32")) {
+            outSb.Append("\ndeclare float @llvm.fmuladd.f32(float, float, float) nounwind\n");
+        }
+        if (needFmaF64 && !declaredParamSigs.ContainsKey("llvm.fmuladd.f64")) {
+            outSb.Append("\ndeclare double @llvm.fmuladd.f64(double, double, double) nounwind\n");
+        }
+        if (addTargetAttr) {
+            outSb.Append("\nattributes #1 = { \"target-cpu\"=\"x86-64\" \"target-features\"=\"" + TargetFeaturesString() + "\" }\n");
         }
         if (dropAsyncRt) {
             outSb.Append("\ndefine weak void @zan_co_ready(i8* %f, void (i8*)* %r) nounwind optsize {\n  ret void\n}\n");

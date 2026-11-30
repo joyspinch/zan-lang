@@ -10,7 +10,88 @@ public class Diag {
     public int line;
     public int col;
     public bool warn;
-    public Diag(string m, int ln, int c, bool w) { msg = m; line = ln; col = c; warn = w; }
+    public bool isNote;
+    public int fixLine;
+    public int fixCol;
+    public int fixLen;
+    public string fixText;
+    public Diag(string m, int ln, int c, bool w) {
+        msg = m; line = ln; col = c; warn = w; isNote = false;
+        fixLine = 0; fixCol = 0; fixLen = 0; fixText = null;
+    }
+    public void SetFixit(int fl, int fc, int flen, string ft) {
+        fixLine = fl; fixCol = fc; fixLen = flen; fixText = ft;
+    }
+}
+
+public class SuggestHelper {
+    string typo;
+    int cap;
+    string best;
+    int bestDist;
+    bool tie;
+
+    public SuggestHelper(string t) {
+        typo = t != null ? t : "";
+        cap = typo.Length <= 4 ? 1 : 2;
+        best = "";
+        bestDist = cap + 1;
+        tie = false;
+    }
+
+    static int LowerCh(int c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
+
+    static int Distance(string a, string b, int limit) {
+        int al = a.Length;
+        int bl = b.Length;
+        if (al > 64 || bl > 64) { return limit + 1; }
+        int diff = al > bl ? al - bl : bl - al;
+        if (diff > limit) { return limit + 1; }
+        int cols = bl + 1;
+        List<int> d = new List<int>();
+        for (int idx = 0; idx < (al + 1) * cols; idx = idx + 1) { d.Add(0); }
+        for (int i = 0; i <= al; i = i + 1) { d[i * cols] = i; }
+        for (int j = 0; j <= bl; j = j + 1) { d[j] = j; }
+        for (int i = 1; i <= al; i = i + 1) {
+            int rowMin = limit + 1;
+            for (int j = 1; j <= bl; j = j + 1) {
+                int cost = LowerCh((int)a[i - 1]) == LowerCh((int)b[j - 1]) ? 0 : 1;
+                int v = d[(i - 1) * cols + j] + 1;
+                int ins = d[i * cols + (j - 1)] + 1;
+                if (ins < v) { v = ins; }
+                int sub = d[(i - 1) * cols + (j - 1)] + cost;
+                if (sub < v) { v = sub; }
+                if (i > 1 && j > 1 && (int)a[i - 1] == (int)b[j - 2] && (int)a[i - 2] == (int)b[j - 1]) {
+                    int tr = d[(i - 2) * cols + (j - 2)] + 1;
+                    if (tr < v) { v = tr; }
+                }
+                d[i * cols + j] = v;
+                if (v < rowMin) { rowMin = v; }
+            }
+            if (rowMin > limit) { return limit + 1; }
+        }
+        return d[al * cols + bl];
+    }
+
+    public void Offer(string name) {
+        if (name == null || name == "" || typo == "") { return; }
+        if (name == typo) { return; }
+        if (name.StartsWith("get_") || name.StartsWith("set_") || name.StartsWith("op_") || name.StartsWith("__")) { return; }
+        int dist = Distance(typo, name, cap);
+        if (dist > cap) { return; }
+        if (dist < bestDist) {
+            best = name;
+            bestDist = dist;
+            tie = false;
+        } else if (dist == bestDist && best != "" && best != name) {
+            tie = true;
+        }
+    }
+
+    public string Result() {
+        if (best == "" || tie) { return ""; }
+        return best;
+    }
 }
 
 // Diagnostic sink shared across compiler phases.
@@ -18,23 +99,196 @@ public class Diags {
     public List<Diag> items;
     List<string> files;
     List<int> fileStarts;
-    public Diags() { items = new List<Diag>(); files = null; fileStarts = null; }
-    public void Error(string m, int line, int col) { items.Add(new Diag(m, line, col, false)); }
-    public void Warning(string m, int line, int col) { items.Add(new Diag(m, line, col, true)); }
+    public bool quiet;
+    public int warnLevel;
+    public int maxErrors;
+    public bool denyWarnings;
+    public bool jsonLines;
+    public bool jsonl;
+    public int suppressedErrors;
+    public int silentDepth;
+    public List<int> suppressCodes;
+    List<int> pragmaCode;
+    List<int> pragmaFile;
+    List<int> pragmaFrom;
+    List<int> pragmaTo;
+    int errorCount;
+    bool limitNoticeShown;
+    int dupFileId;
+    int dupLine;
+    int dupLineErrors;
+    bool dupLineNoticeShown;
+    public Diags() {
+        items = new List<Diag>(); files = null; fileStarts = null;
+        quiet = false; warnLevel = 1; maxErrors = 100; denyWarnings = false;
+        jsonLines = false; jsonl = false; suppressedErrors = 0; silentDepth = 0;
+        suppressCodes = new List<int>();
+        pragmaCode = new List<int>();
+        pragmaFile = new List<int>();
+        pragmaFrom = new List<int>();
+        pragmaTo = new List<int>();
+        errorCount = 0; limitNoticeShown = false;
+        dupFileId = -1; dupLine = 0; dupLineErrors = 0; dupLineNoticeShown = false;
+    }
+    public void SuppressCode(int code) {
+        if (code > 0) { suppressCodes.Add(code); }
+    }
+    public void ApplyPragma(int globalLine, bool disable, string codeList) {
+        int fid = FileIndexOfLine(globalLine);
+        List<int> codes = new List<int>();
+        int p = 0;
+        while (p < codeList.Length) {
+            int cur = 0;
+            bool seen = false;
+            while (p < codeList.Length) {
+                int c = (int)codeList[p];
+                if (c >= '0' && c <= '9') { cur = cur * 10 + (c - '0'); seen = true; p = p + 1; }
+                else if (c == 'E' || c == 'e' || c == 'W' || c == 'w') { p = p + 1; }
+                else { break; }
+            }
+            if (seen && cur > 0) { codes.Add(cur); }
+            while (p < codeList.Length && ((int)codeList[p] == ',' || (int)codeList[p] == ' ' || (int)codeList[p] == '\t')) {
+                p = p + 1;
+            }
+            if (p < codeList.Length && !((int)codeList[p] >= '0' && (int)codeList[p] <= '9')
+                && (int)codeList[p] != 'E' && (int)codeList[p] != 'e'
+                && (int)codeList[p] != 'W' && (int)codeList[p] != 'w') { break; }
+        }
+        if (disable) {
+            if (codes.Count == 0) {
+                pragmaCode.Add(0); pragmaFile.Add(fid); pragmaFrom.Add(globalLine); pragmaTo.Add(2147483647);
+            } else {
+                for (int i = 0; i < codes.Count; i = i + 1) {
+                    pragmaCode.Add(codes[i]); pragmaFile.Add(fid); pragmaFrom.Add(globalLine); pragmaTo.Add(2147483647);
+                }
+            }
+            return;
+        }
+        for (int i = 0; i < pragmaCode.Count; i = i + 1) {
+            if (pragmaTo[i] != 2147483647 || pragmaFile[i] != fid) { continue; }
+            if (codes.Count > 0 && pragmaCode[i] != 0 && !codes.Contains(pragmaCode[i])) { continue; }
+            pragmaTo[i] = globalLine;
+        }
+    }
+    bool IsPragmaSuppressed(int code, int line) {
+        if (line <= 0 || pragmaCode.Count == 0) { return false; }
+        int fid = FileIndexOfLine(line);
+        for (int i = 0; i < pragmaCode.Count; i = i + 1) {
+            if (pragmaFile[i] != fid) { continue; }
+            if (line < pragmaFrom[i] || line >= pragmaTo[i]) { continue; }
+            if (pragmaCode[i] == 0 || pragmaCode[i] == code) { return true; }
+        }
+        return false;
+    }
+    static int ParseCodeNumber(string m) {
+        int plen = CodePrefixLength(m);
+        if (plen < 7) { return 0; }
+        int code = 0;
+        int i = 2;
+        while (i < plen - 2) {
+            int ch = m[i];
+            if (ch < '0' || ch > '9') { return 0; }
+            code = code * 10 + (ch - '0');
+            i = i + 1;
+        }
+        return code;
+    }
+    bool IsWarningSuppressed(string m, int line) {
+        if (warnLevel == 0) { return true; }
+        int code = ParseCodeNumber(m);
+        if (code > 0 && suppressCodes != null) {
+            int i = 0;
+            while (i < suppressCodes.Count) {
+                if (suppressCodes[i] == code) { return true; }
+                i = i + 1;
+            }
+        }
+        if (code > 0 && IsPragmaSuppressed(code, line)) { return true; }
+        return false;
+    }
+    bool IsDuplicate(string m, int line, int col, bool warn) {
+        string f = line > 0 ? FileOfLine(line) : "";
+        int i = 0;
+        while (i < items.Count) {
+            Diag d = items[i];
+            if (!d.isNote && d.warn == warn && d.line == line && d.col == col && d.msg == m) {
+                string df = d.line > 0 ? FileOfLine(d.line) : "";
+                if (df == f) { return true; }
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+    void AppendDiag(Diag d) {
+        if (silentDepth > 0) {
+            items.Add(d);
+            return;
+        }
+        bool effErr = !d.warn || denyWarnings;
+        if (!effErr && IsWarningSuppressed(d.msg, d.line)) { return; }
+        if (IsDuplicate(d.msg, d.line, d.col, d.warn)) { return; }
+        if (effErr) {
+            errorCount = errorCount + 1;
+            if (maxErrors > 0 && errorCount > maxErrors) {
+                suppressedErrors = suppressedErrors + 1;
+                if (!limitNoticeShown && !jsonLines && !quiet) {
+                    limitNoticeShown = true;
+                    Diag nt = new Diag("too many errors, stopping after " + maxErrors
+                        + " (further errors are suppressed; use -ferror-limit=0 for all)", 0, 0, false);
+                    nt.isNote = true;
+                    items.Add(nt);
+                }
+                return;
+            }
+            int fid = d.line > 0 ? FileIndexOfLine(d.line) : -1;
+            if (dupLine != d.line || dupFileId != fid) {
+                dupFileId = fid;
+                dupLine = d.line;
+                dupLineErrors = 0;
+                dupLineNoticeShown = false;
+            }
+            dupLineErrors = dupLineErrors + 1;
+            if (dupLineErrors > 8) {
+                suppressedErrors = suppressedErrors + 1;
+                if (!dupLineNoticeShown && !jsonLines && !quiet) {
+                    dupLineNoticeShown = true;
+                    int lnShown = d.line > 0 ? LineInFile(d.line) : 0;
+                    Diag nt = new Diag("line " + lnShown + ": more than 8 errors, rest of the line suppressed",
+                        d.line, 0, false);
+                    nt.isNote = true;
+                    items.Add(nt);
+                }
+                return;
+            }
+        }
+        items.Add(d);
+    }
+    public void Error(string m, int line, int col) { AppendDiag(new Diag(m, line, col, false)); }
+    public void Warning(string m, int line, int col) { AppendDiag(new Diag(m, line, col, true)); }
+    public void ErrorWithFixit(string m, int line, int col, int fl, int fc, int flen, string ft) {
+        Diag d = new Diag(m, line, col, false);
+        d.SetFixit(fl, fc, flen, ft);
+        AppendDiag(d);
+    }
+    public void WarningWithFixit(string m, int line, int col, int fl, int fc, int flen, string ft) {
+        Diag d = new Diag(m, line, col, true);
+        d.SetFixit(fl, fc, flen, ft);
+        AppendDiag(d);
+    }
     public void ErrorCode(int code, string m, int line, int col) {
-        items.Add(new Diag(DiagCodes.FormatError(code, m), line, col, false));
+        Error(DiagCodes.FormatError(code, m), line, col);
     }
     public void WarningCode(int code, string m, int line, int col) {
-        items.Add(new Diag(DiagCodes.FormatWarning(code, m), line, col, true));
+        Warning(DiagCodes.FormatWarning(code, m), line, col);
     }
     // Adopt a diagnostic that was built elsewhere (the checker collects the
     // type-resolution diagnostics before deciding how often to report them).
-    public void Add(Diag d) { items.Add(d); }
+    public void Add(Diag d) { AppendDiag(d); }
     public int Count() { return items.Count; }
     public bool HasWarnings() {
         int i = 0;
         while (i < items.Count) {
-            if (items[i].warn) { return true; }
+            if (!items[i].isNote && items[i].warn) { return true; }
             i = i + 1;
         }
         return false;
@@ -42,7 +296,7 @@ public class Diags {
     public bool HasErrors() {
         int i = 0;
         while (i < items.Count) {
-            if (!items[i].warn) { return true; }
+            if (!items[i].isNote && !items[i].warn) { return true; }
             i = i + 1;
         }
         return false;
@@ -131,10 +385,10 @@ public class Diags {
         string file = entry.line > 0 ? FileOfLine(entry.line) : "";
         int line = entry.line > 0 ? LineInFile(entry.line) : 0;
         int col = entry.col > 0 ? entry.col : 0;
-        int prefix = CodePrefixLength(entry.msg);
+        int prefix = entry.isNote ? 0 : CodePrefixLength(entry.msg);
         StringBuilder json = new StringBuilder();
         json.Append("{\"format\":\"zan-diagnostic-v1\",\"severity\":\"");
-        json.Append(entry.warn && !denyWarnings ? "warning" : "error");
+        json.Append(entry.isNote ? "note" : (entry.warn && !denyWarnings ? "warning" : "error"));
         json.Append("\",\"file\":");
         AppendJsonString(json, file == "" ? null : file);
         json.Append(",\"line\":" + line + ",\"col\":" + col + ",\"code\":");
@@ -145,12 +399,161 @@ public class Diags {
         Console.ErrorWriteLine(json.ToString());
     }
 
+    int FileIndexOfLine(int line) {
+        if (files == null || fileStarts == null || fileStarts.Count == 0) { return -1; }
+        int fi = 0;
+        int k = 1;
+        while (k < fileStarts.Count) {
+            if (fileStarts[k] <= line) { fi = k; }
+            k = k + 1;
+        }
+        return fi;
+    }
+
+    int OffsetInFile(string src, int globalLine, int col) {
+        if (src == null || globalLine <= 0) { return 0; }
+        if (lineOffs == null || lineSrc != src) { BuildLineOffs(src); }
+        int fi = FileIndexOfLine(globalLine);
+        int baseLine = fi >= 0 ? fileStarts[fi] : 1;
+        int baseOff = baseLine >= 1 && baseLine <= lineOffs.Count ? lineOffs[baseLine - 1] : 0;
+        int lnOff = globalLine <= lineOffs.Count ? lineOffs[globalLine - 1] : lineOffs[lineOffs.Count - 1];
+        int rel = (lnOff - baseOff) + (col > 0 ? col - 1 : 0);
+        return rel >= 0 ? rel : 0;
+    }
+
+    int GlobalOffset(string src, int globalLine, int col) {
+        if (src == null || globalLine <= 0) { return -1; }
+        if (lineOffs == null || lineSrc != src) { BuildLineOffs(src); }
+        int lnOff = globalLine <= lineOffs.Count ? lineOffs[globalLine - 1] : lineOffs[lineOffs.Count - 1];
+        int off = lnOff + (col > 0 ? col - 1 : 0);
+        return off >= 0 && off < src.Length ? off : -1;
+    }
+
+    static bool IsTokenIdentChar(int ch) {
+        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9') || ch == '_' || ch >= 128;
+    }
+
+    int MeasureTokenLen(string src, int off) {
+        if (src == null || off < 0 || off >= src.Length) { return 0; }
+        int n = src.Length;
+        int rest = n - off;
+        int c0 = src[off] & 255;
+        if (c0 == 10 || c0 == 13) { return 0; }
+        int len = 0;
+        if (IsTokenIdentChar(c0) && !(c0 >= '0' && c0 <= '9')) {
+            while (len < rest && IsTokenIdentChar(src[off + len] & 255)) { len = len + 1; }
+        } else if (c0 >= '0' && c0 <= '9') {
+            while (len < rest) {
+                int ch = src[off + len] & 255;
+                if (!IsTokenIdentChar(ch) && ch != '.') { break; }
+                len = len + 1;
+            }
+        } else if (c0 == '"' || c0 == '\'' || ((c0 == '$' || c0 == '@') && rest > 1 && (src[off + 1] & 255) == '"')) {
+            int q = (c0 == '"' || c0 == '\'') ? 0 : 1;
+            int quote = src[off + q] & 255;
+            len = q + 1;
+            while (len < rest) {
+                int ch = src[off + len] & 255;
+                if (ch == quote || ch == 10) { break; }
+                if (ch == '\\' && c0 != '@' && len + 1 < rest) { len = len + 1; }
+                len = len + 1;
+            }
+            if (len >= rest || (src[off + len] & 255) != quote) { return 0; }
+            len = len + 1;
+        } else {
+            len = 1;
+            if (rest >= 2) {
+                string two = src.Substring(off, 2);
+                if (two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "&&"
+                    || two == "||" || two == "++" || two == "--" || two == "+=" || two == "-="
+                    || two == "*=" || two == "/=" || two == "%=" || two == "=>" || two == "??"
+                    || two == "?." || two == "::" || two == "<<" || two == ">>" || two == "&="
+                    || two == "|=" || two == "^=" || two == "->") {
+                    len = 2;
+                }
+            }
+        }
+        if ((len == 1 && c0 == '.') || (len == 2 && c0 == '?' && (src[off + 1] & 255) == '.')) {
+            int k = len;
+            while (k < rest && ((src[off + k] & 255) == ' ' || (src[off + k] & 255) == '\t')) { k = k + 1; }
+            if (k < rest && IsTokenIdentChar(src[off + k] & 255) && !((src[off + k] & 255) >= '0' && (src[off + k] & 255) <= '9')) {
+                while (k < rest && IsTokenIdentChar(src[off + k] & 255)) { k = k + 1; }
+                len = k;
+            }
+        }
+        return len;
+    }
+
+    void ReportS1Json(string src, Diag entry, bool denyW) {
+        string file = entry.line > 0 ? FileOfLine(entry.line) : "";
+        if (file == "") { file = "<unknown>"; }
+        int line = entry.line > 0 ? LineInFile(entry.line) : 0;
+        int col = entry.col > 0 ? entry.col : 0;
+        int off = OffsetInFile(src, entry.line, entry.col);
+        int prefix = CodePrefixLength(entry.msg);
+        StringBuilder json = new StringBuilder();
+        json.Append("{\"kind\":\"diagnostic\",\"severity\":\"");
+        json.Append(entry.warn && !denyW ? "warning" : "error");
+        json.Append("\",\"code\":");
+        AppendJsonString(json, prefix == 0 ? null : entry.msg.Substring(1, prefix - 3));
+        json.Append(",\"message\":");
+        AppendJsonString(json, prefix == 0 ? entry.msg : entry.msg.Substring(prefix));
+        json.Append(",\"file\":");
+        AppendJsonString(json, file);
+        json.Append(",\"line\":" + line + ",\"col\":" + col + ",\"offset\":" + off);
+        int gOff = GlobalOffset(src, entry.line, entry.col);
+        int tokLen = MeasureTokenLen(src, gOff);
+        if (tokLen > 0) {
+            json.Append(",\"end\":{\"line\":" + line + ",\"col\":" + (col + tokLen)
+                + ",\"offset\":" + (off + tokLen) + "}");
+        }
+        json.Append(",\"fixits\":[");
+        if (entry.fixText != null) {
+            string ffile = entry.fixLine > 0 ? FileOfLine(entry.fixLine) : file;
+            if (ffile == "") { ffile = "<unknown>"; }
+            int fline = entry.fixLine > 0 ? LineInFile(entry.fixLine) : 0;
+            int fcol = entry.fixCol > 0 ? entry.fixCol : 0;
+            int foff = OffsetInFile(src, entry.fixLine, entry.fixCol);
+            json.Append("{\"file\":");
+            AppendJsonString(json, ffile);
+            json.Append(",\"line\":" + fline + ",\"col\":" + fcol + ",\"offset\":" + foff
+                + ",\"length\":" + entry.fixLen + ",\"text\":");
+            AppendJsonString(json, entry.fixText);
+            json.Append("}");
+        }
+        json.Append("]}");
+        Console.ErrorWriteLine(json.ToString());
+    }
+
+    public void EmitS1JsonSummary(bool denyW) {
+        if (!jsonLines) { return; }
+        int errs = 0;
+        int warns = 0;
+        int i = 0;
+        while (i < items.Count) {
+            if (!items[i].isNote) {
+                if (items[i].warn && !denyW) { warns = warns + 1; } else { errs = errs + 1; }
+            }
+            i = i + 1;
+        }
+        Console.ErrorWriteLine("{\"kind\":\"summary\",\"errors\":" + errs
+            + ",\"warnings\":" + warns + ",\"suppressed\":" + suppressedErrors + "}");
+    }
+
     // Print entries at index >= start so each phase can flush its own.
-    public void Report(string src, int start, bool jsonl, bool denyWarnings) {
-        if (jsonl) {
-            for (int i = start; i < items.Count; i = i + 1) { ReportJson(items[i], denyWarnings); }
+    public void Report(string src, int start, bool useJsonl, bool denyW) {
+        if (jsonLines) {
+            for (int i = start; i < items.Count; i = i + 1) {
+                if (!items[i].isNote) { ReportS1Json(src, items[i], denyW); }
+            }
             return;
         }
+        if (useJsonl || jsonl) {
+            for (int i = start; i < items.Count; i = i + 1) { ReportJson(items[i], denyW); }
+            return;
+        }
+        if (quiet) { return; }
         // Text reports keep the colored severity, source gutter and caret.
         string red = Esc() + "[31m";
         string yel = Esc() + "[33m";
@@ -158,6 +561,11 @@ public class Diags {
         int j = start;
         while (j < items.Count) {
             Diag e = items[j];
+            if (e.isNote) {
+                Console.WriteLine(yel + "note" + rst + ": " + e.msg);
+                j = j + 1;
+                continue;
+            }
             int shown = e.line;
             string loc = "";
             if (files != null && fileStarts != null && fileStarts.Count > 0) {
@@ -170,7 +578,7 @@ public class Diags {
                 shown = e.line - fileStarts[fi] + 1;
                 loc = files[fi] + ":";
             }
-            if (e.warn) {
+            if (e.warn && !denyW) {
                 Console.WriteLine(loc + shown + ":" + e.col + ": " + yel + "warning" + rst + ": " + e.msg);
             } else {
                 Console.WriteLine(loc + shown + ":" + e.col + ": " + red + "error" + rst + ": " + e.msg);
@@ -181,7 +589,7 @@ public class Diags {
                 string car = "";
                 int k2 = 1;
                 while (k2 < e.col) { car = car + " "; k2 = k2 + 1; }
-                Console.WriteLine("      | " + car + (e.warn ? yel : red) + "^" + rst);
+                Console.WriteLine("      | " + car + ((e.warn && !denyW) ? yel : red) + "^" + rst);
             }
             j = j + 1;
         }
@@ -189,15 +597,29 @@ public class Diags {
 
     // Prints the closing "N error(s), M warning(s)" summary line.
     public void Summary() {
+        if (quiet || jsonLines) { return; }
         int errs = 0;
         int warns = 0;
         int i = 0;
         while (i < items.Count) {
-            if (items[i].warn) { warns = warns + 1; } else { errs = errs + 1; }
+            if (!items[i].isNote) {
+                if (items[i].warn && !denyWarnings) { warns = warns + 1; } else { errs = errs + 1; }
+            }
             i = i + 1;
         }
-        Console.WriteLine("");
-        Console.WriteLine("" + errs + " error(s), " + warns + " warning(s)");
+        if (jsonl) {
+            Console.ErrorWriteLine("");
+            Console.ErrorWriteLine("" + errs + " error(s), " + warns + " warning(s)");
+            if (suppressedErrors > 0) {
+                Console.ErrorWriteLine("" + suppressedErrors + " further error(s) were suppressed");
+            }
+        } else {
+            Console.WriteLine("");
+            Console.WriteLine("" + errs + " error(s), " + warns + " warning(s)");
+            if (suppressedErrors > 0) {
+                Console.WriteLine("" + suppressedErrors + " further error(s) were suppressed");
+            }
+        }
     }
 
     // Extract the 1-based source line (without its trailing newline / CR).

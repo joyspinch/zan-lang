@@ -42,6 +42,7 @@ namespace Zan;
 // they are not heap objects.
 partial class Irgen {
     bool gcProbeUsed;
+    int gcCloSeq;
     List<string> gcTyCids;   // "bitcast (i8** @__tid_X to i8*)" per tracked class
     List<string> gcTyNames;  // class name per tracked class
     List<string> gcTyWalks;  // walk fn name, "" when the class owns no managed ref field
@@ -78,7 +79,7 @@ partial class Irgen {
     // walker reuses the destructor's field iteration, so the layout it reads
     // is the layout the module actually emits.
     void GcProbeNoteClass(Node cls) {
-        if (!gcProbeUsed) { return; }
+        if (!gcProbeUsed && !checkLeaks) { return; }
         string cn = cls.sval;
         List<string> names = new List<string>();
         List<Node> types = new List<Node>();
@@ -87,6 +88,7 @@ partial class Irgen {
         int borrowed = BorrowedBindingFieldSlot(cls);
         List<int> idxs = new List<int>();
         List<string> lts = new List<string>();
+        List<string> fnames = new List<string>();
         int i = 0;
         while (i < names.Count) {
             Node t = types[i];
@@ -95,6 +97,7 @@ partial class Irgen {
                 && (lt.EndsWith("*") || lt == "i64")) {
                 idxs.Add(fb + i);
                 lts.Add(lt);
+                fnames.Add(names[i]);
             }
             i = i + 1;
         }
@@ -122,7 +125,7 @@ partial class Irgen {
                 H("  " + nz + " = icmp ne i64 " + v + ", 0");
                 H("  br i1 " + nz + ", label %call" + seq + ", label %nx" + seq);
                 H("call" + seq + ":");
-                H("  call void %cb(i64* " + slot + ", i8* %ctx)");
+                H("  call void %cb(i64* " + slot + ", i8* " + RawCString("." + fnames[k], true) + ")");
                 H("  br label %nx" + seq);
                 H("nx" + seq + ":");
                 seq = seq + 1;
@@ -148,7 +151,7 @@ partial class Irgen {
         int i = 0;
         while (i < k) {
             string nm = gcTyNames[i];
-            H("@.gcn." + nm + " = private unnamed_addr constant [" + (nm.Length + 1)
+            H("@.gcn." + i + " = private unnamed_addr constant [" + (nm.Length + 1)
                 + " x i8] c\"" + nm + "\\00\"");
             i = i + 1;
         }
@@ -162,12 +165,69 @@ partial class Irgen {
             }
             string row = " %zan.gc.ty { i8* " + gcTyCids[i] + "," + walkRef
                 + " i8* getelementptr inbounds ([" + (gcTyNames[i].Length + 1)
-                + " x i8], [" + (gcTyNames[i].Length + 1) + " x i8]* @.gcn." + gcTyNames[i] + ", i64 0, i64 0) }";
+                + " x i8], [" + (gcTyNames[i].Length + 1) + " x i8]* @.gcn." + i + ", i64 0, i64 0) }";
             if (i > 0) { init = init + ","; }
             init = init + row;
             i = i + 1;
         }
         H("@zan.gc.tys = internal global [" + k + " x %zan.gc.ty] [" + init + " ]");
+    }
+
+    string GcNoteClosure(List<string> capNames, List<Node> capTy, List<bool> capBox, int weakSlotIdx) {
+        if (!gcProbeUsed && !checkLeaks) { return "null"; }
+        int cidId = gcCloSeq;
+        gcCloSeq = gcCloSeq + 1;
+        string tidSym = "@__tid_clo_" + cidId;
+        H(tidSym + " = internal global i8* null");
+        List<int> idxs = new List<int>();
+        List<string> fnames = new List<string>();
+        int i = 0;
+        while (i < capTy.Count) {
+            if (i != weakSlotIdx) {
+                Node t = capTy[i];
+                bool isBox = i < capBox.Count && capBox[i];
+                bool isStrong = isBox || IsDecimal(t)
+                    || ((ArcManaged(t) || (t != null && t.ival >= 1))
+                        && (MapType(t).EndsWith("*") || MapType(t) == "i64"));
+                if (isStrong) {
+                    idxs.Add(i);
+                    string nm = (capNames != null && i < capNames.Count && capNames[i] != "") ? capNames[i] : ("cap" + i);
+                    fnames.Add(nm);
+                }
+            }
+            i = i + 1;
+        }
+        gcTyCids.Add("bitcast (i8** " + tidSym + " to i8*)");
+        gcTyNames.Add("closure");
+        if (idxs.Count > 0) {
+            string fn = "zan_gc_walk_clo_" + cidId;
+            H("define void @" + fn + "(i8* %obj, void (i64*, i8*)* %cb, i8* %ctx) {");
+            H("entry:");
+            int seq = 0;
+            while (seq < idxs.Count) {
+                int byteOff = 16 + idxs[seq] * 8;
+                string raw = "%r" + seq;
+                string slot = "%s" + seq;
+                string v = "%v" + seq;
+                string nz = "%nz" + seq;
+                H("  " + raw + " = getelementptr i8, i8* %obj, i64 " + byteOff);
+                H("  " + slot + " = bitcast i8* " + raw + " to i64*");
+                H("  " + v + " = load i64, i64* " + slot);
+                H("  " + nz + " = icmp ne i64 " + v + ", 0");
+                H("  br i1 " + nz + ", label %call" + seq + ", label %nx" + seq);
+                H("call" + seq + ":");
+                H("  call void %cb(i64* " + slot + ", i8* " + RawCString("." + fnames[seq], true) + ")");
+                H("  br label %nx" + seq);
+                H("nx" + seq + ":");
+                seq = seq + 1;
+            }
+            H("  ret void");
+            H("}");
+            gcTyWalks.Add(fn);
+        } else {
+            gcTyWalks.Add("");
+        }
+        return "bitcast (i8** " + tidSym + " to i8*)";
     }
 
     // The tracker: globals, boot, lock, add/remove. The dict stores slot+1
@@ -179,6 +239,7 @@ partial class Irgen {
         H("@zan.gc.objs = internal global i8* null");
         H("@zan.gc.sizes = internal global i8* null");
         H("@zan.gc.cids = internal global i8* null");
+        H("@zan.gc.sites = internal global i8* null");
         H("@zan.gc.freelist = internal global i8* null");
         H("@zan.gc.dict = internal global i8* null");
         H("@zan.gc.nodes = internal global i64* null");
@@ -204,6 +265,7 @@ partial class Irgen {
         EmitGcMutatorGate();
         H("define internal void @zan_gc_boot_locked() {");
         H("entry:");
+        if (checkLeaks) { H("  store i64 1, i64* @zan.gc.in_boot"); }
         H("  store i64 1, i64* @zan.gc.booted");
         H("  %o = call i8* @zlist_new(i64 0)");
         H("  store i8* %o, i8** @zan.gc.objs");
@@ -211,10 +273,13 @@ partial class Irgen {
         H("  store i8* %s, i8** @zan.gc.sizes");
         H("  %c = call i8* @zlist_new(i64 0)");
         H("  store i8* %c, i8** @zan.gc.cids");
+        H("  %st = call i8* @zlist_new(i64 0)");
+        H("  store i8* %st, i8** @zan.gc.sites");
         H("  %f = call i8* @zlist_new(i64 0)");
         H("  store i8* %f, i8** @zan.gc.freelist");
         H("  %d = call i8* @zdict_new(i64 0)");
         H("  store i8* %d, i8** @zan.gc.dict");
+        if (checkLeaks) { H("  store i64 0, i64* @zan.gc.in_boot"); }
         H("  ret void");
         H("}");
         H("define internal void @zan_gc_boot_once() {");
@@ -230,7 +295,7 @@ partial class Irgen {
         H("  call void @zan_gc_release()");
         H("  ret void");
         H("}");
-        H("define void @zan_gc_live_add(i8* %obj, i64 %size, i8* %cid) {");
+        H("define void @zan_gc_live_add(i8* %obj, i64 %size, i8* %cid, i64 %site) {");
         H("entry:");
         H("  %b = load i64, i64* @zan.gc.booted");
         H("  %nb = icmp eq i64 %b, 0");
@@ -292,14 +357,26 @@ partial class Irgen {
         H("addC:");
         H("  %cv = ptrtoint i8* %cid to i64");
         H("  call void @zlist_add(i8* %cids, i64 %cv)");
-        H("  br label %key");
+        H("  br label %placeSite");
         H("setC:");
         H("  %cv2 = ptrtoint i8* %cid to i64");
         H("  call void @zlist_set(i8* %cids, i64 %slot, i64 %cv2)");
+        H("  br label %placeSite");
+        H("placeSite:");
+        H("  %sites = load i8*, i8** @zan.gc.sites");
+        H("  %stc = call i64 @zlist_count(i8* %sites)");
+        H("  %growSt = icmp eq i64 %slot, %stc");
+        H("  br i1 %growSt, label %addSt, label %setSt");
+        H("addSt:");
+        H("  call void @zlist_add(i8* %sites, i64 %site)");
+        H("  br label %key");
+        H("setSt:");
+        H("  call void @zlist_set(i8* %sites, i64 %slot, i64 %site)");
         H("  br label %key");
         H("key:");
         H("  %sp1 = add i64 %slot, 1");
         H("  call void @zdict_set(i8* %d, i8* %obj, i64 %sp1, i64 0)");
+        if (checkLeaks) { H("  call void @zarc_site_bump(i64 %site, i64 1)"); }
         H("  call void @zan_gc_release()");
         H("  br label %done");
         H("done:");
@@ -318,6 +395,12 @@ partial class Irgen {
         H("  br i1 %hit, label %kill, label %rel");
         H("kill:");
         H("  %slot = sub i64 %v, 1");
+        if (checkLeaks) {
+            H("  %sites = load i8*, i8** @zan.gc.sites");
+            H("  %oldsite = call i64 @zlist_get(i8* %sites, i64 %slot)");
+            H("  call void @zarc_site_bump(i64 %oldsite, i64 -1)");
+            H("  call void @zlist_set(i8* %sites, i64 %slot, i64 0)");
+        }
         H("  call void @zdict_remove(i8* %d, i8* %obj, i64 0)");
         H("  %objs = load i8*, i8** @zan.gc.objs");
         H("  call void @zlist_set(i8* %objs, i64 %slot, i64 0)");
@@ -376,19 +459,33 @@ partial class Irgen {
     void EmitGcHelpers() {
         int k = gcTyCids.Count;
         string listCid = IsContainerType("List") ? "bitcast (i8** @__tid_List to i8*)" : "";
+        string dictCid = IsContainerType("Dict") ? "bitcast (i8** @__tid_Dict to i8*)" : "";
+        if (listCid != "") {
+            StringBuilder lidxTbl = new StringBuilder();
+            lidxTbl.Append("@.gc.list.idxs = internal constant [16 x i8*] [ ");
+            int li = 0;
+            while (li < 16) {
+                if (li > 0) { lidxTbl.Append(", "); }
+                lidxTbl.Append("i8* " + RawCString("[" + li + "]", true));
+                li = li + 1;
+            }
+            lidxTbl.Append(" ]");
+            H(lidxTbl.ToString());
+        }
         H("define internal void @zan_gc_walk_edges(i8* %obj, void (i64*, i8*)* %cb) {");
         H("entry:");
         H("  %cidp = getelementptr i8, i8* %obj, i64 -24");
         H("  %cids = bitcast i8* %cidp to i8**");
         H("  %cid = load i8*, i8** %cids");
+        string nextLabel = dictCid != "" ? "check_dict" : "scan_cls";
         if (listCid != "") {
             H("  %islist = icmp eq i8* %cid, " + listCid);
-            H("  br i1 %islist, label %list_walk, label %scan_cls");
+            H("  br i1 %islist, label %list_walk, label %" + nextLabel);
             H("list_walk:");
             H("  %zl = bitcast i8* %obj to %zlist*");
             H("  %zop = getelementptr %zlist, %zlist* %zl, i32 0, i32 3");
             H("  %zowns = load i64, i64* %zop");
-            H("  %zhas = icmp ne i64 %zowns, 0");
+            H("  %zhas = icmp sgt i64 %zowns, 0");
             H("  br i1 %zhas, label %list_loop_init, label %out");
             H("list_loop_init:");
             H("  %zcp = getelementptr %zlist, %zlist* %zl, i32 0, i32 0");
@@ -406,13 +503,56 @@ partial class Irgen {
             H("  %znz = icmp ne i64 %zv, 0");
             H("  br i1 %znz, label %list_cb, label %list_next");
             H("list_cb:");
-            H("  call void %cb(i64* %zslot, i8* null)");
+            H("  %zsmall = icmp slt i64 %zi, 16");
+            H("  br i1 %zsmall, label %list_cb_idx, label %list_cb_many");
+            H("list_cb_idx:");
+            H("  %zlblp = getelementptr [16 x i8*], [16 x i8*]* @.gc.list.idxs, i64 0, i64 %zi");
+            H("  %zlbl = load i8*, i8** %zlblp");
+            H("  call void %cb(i64* %zslot, i8* %zlbl)");
+            H("  br label %list_next");
+            H("list_cb_many:");
+            H("  call void %cb(i64* %zslot, i8* " + RawCString("[...]", true) + ")");
             H("  br label %list_next");
             H("list_next:");
             H("  %zin = add i64 %zi, 1");
             H("  br label %list_cond");
+        }
+        if (dictCid != "") {
+            H("check_dict:");
+            H("  %isdict = icmp eq i8* %cid, " + dictCid);
+            H("  br i1 %isdict, label %dict_walk, label %scan_cls");
+            H("dict_walk:");
+            H("  %zd = bitcast i8* %obj to %zdict*");
+            H("  %zdop = getelementptr %zdict, %zdict* %zd, i32 0, i32 4");
+            H("  %zdowns = load i64, i64* %zdop");
+            H("  %zdhas = icmp ne i64 %zdowns, 0");
+            H("  br i1 %zdhas, label %dict_loop_init, label %out");
+            H("dict_loop_init:");
+            H("  %zdcp = getelementptr %zdict, %zdict* %zd, i32 0, i32 0");
+            H("  %zdcnt = load i64, i64* %zdcp");
+            H("  %zdvp = getelementptr %zdict, %zdict* %zd, i32 0, i32 3");
+            H("  %zdvals = load i64*, i64** %zdvp");
+            H("  br label %dict_cond");
+            H("dict_cond:");
+            H("  %zdi = phi i64 [ 0, %dict_loop_init ], [ %zdin, %dict_next ]");
+            H("  %zddone = icmp sge i64 %zdi, %zdcnt");
+            H("  br i1 %zddone, label %out, label %dict_body");
+            H("dict_body:");
+            H("  %zdslot = getelementptr i64, i64* %zdvals, i64 %zdi");
+            H("  %zdv = load i64, i64* %zdslot");
+            H("  %zdnz = icmp ne i64 %zdv, 0");
+            H("  br i1 %zdnz, label %dict_cb, label %dict_next");
+            H("dict_cb:");
+            H("  call void %cb(i64* %zdslot, i8* " + RawCString("[value]", true) + ")");
+            H("  br label %dict_next");
+            H("dict_next:");
+            H("  %zdin = add i64 %zdi, 1");
+            H("  br label %dict_cond");
+        }
+        if (listCid != "" || dictCid != "") {
             H("scan_cls:");
         }
+        string scanEntry = (listCid != "" || dictCid != "") ? "scan_cls" : "entry";
         if (k == 0) {
             H("  br label %out");
             H("out:");
@@ -420,13 +560,46 @@ partial class Irgen {
             H("}");
             H("define internal i8* @zan_gc_name_of(i8* %obj) {");
             H("entry:");
+            H("  %mp = getelementptr i8, i8* %obj, i64 -8");
+            H("  %ms = bitcast i8* %mp to i64*");
+            H("  %magic = load i64, i64* %ms");
+            H("  %isstr = icmp eq i64 %magic, 1515082580");
+            H("  br i1 %isstr, label %str, label %scan");
+            H("str:");
+            H("  ret i8* getelementptr inbounds ([7 x i8], [7 x i8]* @.gc.sstring, i64 0, i64 0)");
+            H("scan:");
+            if (listCid != "") {
+                H("  %cp_l = getelementptr i8, i8* %obj, i64 -24");
+                H("  %cs_l = bitcast i8* %cp_l to i8**");
+                H("  %cid_l = load i8*, i8** %cs_l");
+                H("  %isl_n = icmp eq i8* %cid_l, " + listCid);
+                H("  br i1 %isl_n, label %ret_list_nm, label %scan_dict_nm");
+                H("ret_list_nm:");
+                H("  ret i8* " + RawCString("List", true));
+                H("scan_dict_nm:");
+            } else {
+                H("  br label %scan_dict_nm");
+                H("scan_dict_nm:");
+            }
+            if (dictCid != "") {
+                H("  %cp_d = getelementptr i8, i8* %obj, i64 -24");
+                H("  %cs_d = bitcast i8* %cp_d to i8**");
+                H("  %cid_d = load i8*, i8** %cs_d");
+                H("  %isd_n = icmp eq i8* %cid_d, " + dictCid);
+                H("  br i1 %isd_n, label %ret_dict_nm, label %out");
+                H("ret_dict_nm:");
+                H("  ret i8* " + RawCString("Dictionary", true));
+            } else {
+                H("  br label %out");
+            }
+            H("out:");
             H("  ret i8* getelementptr inbounds ([2 x i8], [2 x i8]* @.gc.sunk, i64 0, i64 0)");
             H("}");
             return;
         }
         H("  br label %cond");
         H("cond:");
-        H("  %j = phi i64 [ 0, %" + (listCid != "" ? "scan_cls" : "entry") + " ], [ %jn, %next ]");
+        H("  %j = phi i64 [ 0, %" + scanEntry + " ], [ %jn, %next ]");
         H("  %done = icmp sge i64 %j, " + k);
         H("  br i1 %done, label %out, label %body");
         H("body:");
@@ -460,12 +633,38 @@ partial class Irgen {
         H("str:");
         H("  ret i8* getelementptr inbounds ([7 x i8], [7 x i8]* @.gc.sstring, i64 0, i64 0)");
         H("scan:");
+        if (listCid != "") {
+            H("  %cp_l = getelementptr i8, i8* %obj, i64 -24");
+            H("  %cs_l = bitcast i8* %cp_l to i8**");
+            H("  %cid_l = load i8*, i8** %cs_l");
+            H("  %isl_n = icmp eq i8* %cid_l, " + listCid);
+            H("  br i1 %isl_n, label %ret_list_nm, label %scan_dict_nm");
+            H("ret_list_nm:");
+            H("  ret i8* " + RawCString("List", true));
+            H("scan_dict_nm:");
+        } else {
+            H("  br label %scan_dict_nm");
+            H("scan_dict_nm:");
+        }
+        if (dictCid != "") {
+            H("  %cp_d = getelementptr i8, i8* %obj, i64 -24");
+            H("  %cs_d = bitcast i8* %cp_d to i8**");
+            H("  %cid_d = load i8*, i8** %cs_d");
+            H("  %isd_n = icmp eq i8* %cid_d, " + dictCid);
+            H("  br i1 %isd_n, label %ret_dict_nm, label %scan_cls_nm");
+            H("ret_dict_nm:");
+            H("  ret i8* " + RawCString("Dictionary", true));
+            H("scan_cls_nm:");
+        } else {
+            H("  br label %scan_cls_nm");
+            H("scan_cls_nm:");
+        }
         H("  %cp = getelementptr i8, i8* %obj, i64 -24");
         H("  %cs = bitcast i8* %cp to i8**");
         H("  %cid = load i8*, i8** %cs");
         H("  br label %cond2");
         H("cond2:");
-        H("  %j2 = phi i64 [ 0, %scan ], [ %j2n, %next2 ]");
+        H("  %j2 = phi i64 [ 0, %scan_cls_nm ], [ %j2n, %next2 ]");
         H("  %done2 = icmp sge i64 %j2, " + k);
         H("  br i1 %done2, label %out, label %body2");
         H("body2:");
@@ -496,7 +695,8 @@ partial class Irgen {
         H("  %v = load i64, i64* %slotp");
         H("  %d = load i8*, i8** @zan.gc.dict");
         H("  %np = load i64*, i64** @zan.gc.nodes");
-        H("  %vp = inttoptr i64 %v to i8*");
+        H("  %vu = and i64 %v, -2");
+        H("  %vp = inttoptr i64 %vu to i8*");
         H("  %s = call i64 @zdict_get(i8* %d, i8* %vp, i64 0)");
         H("  %hit = icmp ne i64 %s, 0");
         H("  br i1 %hit, label %chk, label %out");
@@ -522,7 +722,8 @@ partial class Irgen {
         H("  %v = load i64, i64* %slotp");
         H("  %d = load i8*, i8** @zan.gc.dict");
         H("  %np = load i64*, i64** @zan.gc.nodes");
-        H("  %vp = inttoptr i64 %v to i8*");
+        H("  %vu = and i64 %v, -2");
+        H("  %vp = inttoptr i64 %vu to i8*");
         H("  %s = call i64 @zdict_get(i8* %d, i8* %vp, i64 0)");
         H("  %hit = icmp ne i64 %s, 0");
         H("  br i1 %hit, label %chk, label %out");
@@ -556,7 +757,8 @@ partial class Irgen {
         H("  %v = load i64, i64* %slotp");
         H("  %d = load i8*, i8** @zan.gc.dict");
         H("  %np = load i64*, i64** @zan.gc.nodes");
-        H("  %vp = inttoptr i64 %v to i8*");
+        H("  %vu = and i64 %v, -2");
+        H("  %vp = inttoptr i64 %vu to i8*");
         H("  %s = call i64 @zdict_get(i8* %d, i8* %vp, i64 0)");
         H("  %hit = icmp ne i64 %s, 0");
         H("  br i1 %hit, label %chk, label %out");
@@ -1445,17 +1647,590 @@ partial class Irgen {
         H("}");
     }
 
+    void EmitLeakCycleEmitHelpers() {
+        H("@zan.leak.eto = internal global i64* null");
+        H("@zan.leak.elbl = internal global i64* null");
+        H("@zan.leak.ecnt = internal global i64 0");
+        H("@zan.leak.ecap = internal global i64 0");
+        H("define internal void @zan_leak_emit2(i8* %fh, i8* %fmt, i8* %a, i8* %b) {");
+        H("entry:");
+        H("  call i32 (i8*, ...) @printf(i8* %fmt, i8* %a, i8* %b)");
+        H("  %hasfh = icmp ne i8* %fh, null");
+        H("  br i1 %hasfh, label %log, label %done");
+        H("log:");
+        H("  call i32 (i8*, i8*, ...) @fprintf(i8* %fh, i8* %fmt, i8* %a, i8* %b)");
+        H("  br label %done");
+        H("done:");
+        H("  ret void");
+        H("}");
+        string fmtAt = RawCString("%s@%s", true);
+        string fmtBare = RawCString("%s%s", true);
+        string emptyStr = RawCString("", true);
+        H("define internal void @zan_leak_emit_node(i8* %fh, i8* %obj, i64 %site) {");
+        H("entry:");
+        H("  %tag = call i8* @zarc_site_tag(i64 %site)");
+        H("  %hastag = icmp ne i8* %tag, null");
+        H("  br i1 %hastag, label %use_tag, label %use_cname");
+        H("use_tag:");
+        H("  br label %got_ty");
+        H("use_cname:");
+        H("  %cty = call i8* @zan_gc_name_of(i8* %obj)");
+        H("  br label %got_ty");
+        H("got_ty:");
+        H("  %ty = phi i8* [ %tag, %use_tag ], [ %cty, %use_cname ]");
+        H("  %where = call i8* @zarc_site_name(i64 %site)");
+        H("  %hasw = icmp ne i8* %where, null");
+        H("  br i1 %hasw, label %withloc, label %bare");
+        H("withloc:");
+        H("  call void @zan_leak_emit2(i8* %fh, i8* " + fmtAt + ", i8* %ty, i8* %where)");
+        H("  ret void");
+        H("bare:");
+        H("  call void @zan_leak_emit2(i8* %fh, i8* " + fmtBare + ", i8* %ty, i8* " + emptyStr + ")");
+        H("  ret void");
+        H("}");
+        H("define internal void @zan_leak_cb_edge(i64* %slotp, i8* %lbl) {");
+        H("entry:");
+        H("  %v = load i64, i64* %slotp");
+        H("  %d = load i8*, i8** @zan.gc.dict");
+        H("  %np = load i64*, i64** @zan.gc.nodes");
+        H("  %vu = and i64 %v, -2");
+        H("  %vp = inttoptr i64 %vu to i8*");
+        H("  %s = call i64 @zdict_get(i8* %d, i8* %vp, i64 0)");
+        H("  %hit = icmp ne i64 %s, 0");
+        H("  br i1 %hit, label %chk, label %out");
+        H("chk:");
+        H("  %slot = sub i64 %s, 1");
+        H("  %m5 = mul i64 %slot, 5");
+        H("  %eop = getelementptr i64, i64* %np, i64 %m5");
+        H("  %eo = load i64, i64* %eop");
+        H("  %dead = icmp eq i64 %eo, 0");
+        H("  br i1 %dead, label %out, label %chkmark");
+        H("chkmark:");
+        H("  %m53 = add i64 %m5, 3");
+        H("  %mkp = getelementptr i64, i64* %np, i64 %m53");
+        H("  %mk = load i64, i64* %mkp");
+        H("  %marked = icmp ne i64 %mk, 0");
+        H("  br i1 %marked, label %out, label %push");
+        H("push:");
+        H("  %cnt = load i64, i64* @zan.leak.ecnt");
+        H("  %cap = load i64, i64* @zan.leak.ecap");
+        H("  %full = icmp sge i64 %cnt, %cap");
+        H("  br i1 %full, label %grow, label %store");
+        H("grow:");
+        H("  %zcap = icmp eq i64 %cap, 0");
+        H("  %dbl = mul i64 %cap, 2");
+        H("  %ncap = select i1 %zcap, i64 64, i64 %dbl");
+        H("  %bytes = mul i64 %ncap, 8");
+        H("  %oldto = load i64*, i64** @zan.leak.eto");
+        H("  %oldtoi = bitcast i64* %oldto to i8*");
+        H("  %newtoi = call i8* @realloc(i8* %oldtoi, i64 %bytes)");
+        H("  %newto = bitcast i8* %newtoi to i64*");
+        H("  %oldlb = load i64*, i64** @zan.leak.elbl");
+        H("  %oldlbi = bitcast i64* %oldlb to i8*");
+        H("  %newlbi = call i8* @realloc(i8* %oldlbi, i64 %bytes)");
+        H("  %newlb = bitcast i8* %newlbi to i64*");
+        H("  %ok1 = icmp ne i8* %newtoi, null");
+        H("  %ok2 = icmp ne i8* %newlbi, null");
+        H("  %both = and i1 %ok1, %ok2");
+        H("  br i1 %both, label %upd, label %out");
+        H("upd:");
+        H("  store i64* %newto, i64** @zan.leak.eto");
+        H("  store i64* %newlb, i64** @zan.leak.elbl");
+        H("  store i64 %ncap, i64* @zan.leak.ecap");
+        H("  br label %store");
+        H("store:");
+        H("  %eto = load i64*, i64** @zan.leak.eto");
+        H("  %elbl = load i64*, i64** @zan.leak.elbl");
+        H("  %top = getelementptr i64, i64* %eto, i64 %cnt");
+        H("  store i64 %slot, i64* %top");
+        H("  %lblp = getelementptr i64, i64* %elbl, i64 %cnt");
+        H("  %lbli = ptrtoint i8* %lbl to i64");
+        H("  store i64 %lbli, i64* %lblp");
+        H("  %cnt1 = add i64 %cnt, 1");
+        H("  store i64 %cnt1, i64* @zan.leak.ecnt");
+        H("  br label %out");
+        H("out:");
+        H("  ret void");
+        H("}");
+    }
+
+    void EmitLeakPrintCyclesFn() {
+        string fmtPrefix = RawCString("  cycle: %s%s", true);
+        string fmtEdge = RawCString(" %s -> %s", true);
+        string fmtDots = RawCString("... %s%s-> ", true);
+        string fmtEnd = RawCString("%s%s\n", true);
+        string selfTag = RawCString(" (self)", true);
+        string emptyStr = RawCString("", true);
+        H("define internal i64 @zan_leak_print_cycles(i8* %fh, i64* %nodes, i64 %n, i64* %first, i64* %eto, i64* %elbl) {");
+        H("entry:");
+        H("  %st8 = call i8* @calloc(i64 %n, i64 8)");
+        H("  %state = bitcast i8* %st8 to i64*");
+        H("  %n8 = mul i64 %n, 8");
+        H("  %stk8 = call i8* @malloc(i64 %n8)");
+        H("  %stack = bitcast i8* %stk8 to i64*");
+        H("  %cur8 = call i8* @malloc(i64 %n8)");
+        H("  %cursor = bitcast i8* %cur8 to i64*");
+        H("  %via8 = call i8* @malloc(i64 %n8)");
+        H("  %via = bitcast i8* %via8 to i64*");
+        H("  %rep8 = call i8* @calloc(i64 %n, i64 8)");
+        H("  %reported = bitcast i8* %rep8 to i64*");
+        H("  br label %rh");
+        H("rh:");
+        H("  %root = phi i64 [ 0, %entry ], [ %rootn, %rnext ]");
+        H("  %printed = phi i64 [ 0, %entry ], [ %printed_r, %rnext ]");
+        H("  %rl = icmp slt i64 %root, %n");
+        H("  %pl = icmp slt i64 %printed, 8");
+        H("  %go = and i1 %rl, %pl");
+        H("  br i1 %go, label %rb, label %done");
+        H("rb:");
+        H("  %rm5 = mul i64 %root, 5");
+        H("  %ropp = getelementptr i64, i64* %nodes, i64 %rm5");
+        H("  %ro = load i64, i64* %ropp");
+        H("  %rdead = icmp eq i64 %ro, 0");
+        H("  br i1 %rdead, label %rskip, label %rb1");
+        H("rb1:");
+        H("  %rm53 = add i64 %rm5, 3");
+        H("  %rmkp = getelementptr i64, i64* %nodes, i64 %rm53");
+        H("  %rmk = load i64, i64* %rmkp");
+        H("  %rmarked = icmp ne i64 %rmk, 0");
+        H("  br i1 %rmarked, label %rskip, label %rb2");
+        H("rb2:");
+        H("  %rstp = getelementptr i64, i64* %state, i64 %root");
+        H("  %rst = load i64, i64* %rstp");
+        H("  %rseen = icmp ne i64 %rst, 0");
+        H("  br i1 %rseen, label %rskip, label %dfs_init");
+        H("rskip:");
+        H("  br label %rnext");
+        H("dfs_init:");
+        H("  store i64 %root, i64* %stack");
+        H("  store i64 1, i64* %rstp");
+        H("  %frootp = getelementptr i64, i64* %first, i64 %root");
+        H("  %froot = load i64, i64* %frootp");
+        H("  %crootp = getelementptr i64, i64* %cursor, i64 %root");
+        H("  store i64 %froot, i64* %crootp");
+        H("  %vrootp = getelementptr i64, i64* %via, i64 %root");
+        H("  store i64 -1, i64* %vrootp");
+        H("  br label %wh");
+        H("wh:");
+        H("  %sp = phi i64 [ 1, %dfs_init ], [ %sp_next, %wnext ]");
+        H("  %wprinted = phi i64 [ %printed, %dfs_init ], [ %wprinted_next, %wnext ]");
+        H("  %sppos = icmp sgt i64 %sp, 0");
+        H("  %wpl = icmp slt i64 %wprinted, 8");
+        H("  %wgo = and i1 %sppos, %wpl");
+        H("  br i1 %wgo, label %wb, label %rnext");
+        H("wb:");
+        H("  %spm1 = sub i64 %sp, 1");
+        H("  %ustkp = getelementptr i64, i64* %stack, i64 %spm1");
+        H("  %u = load i64, i64* %ustkp");
+        H("  %ucurp = getelementptr i64, i64* %cursor, i64 %u");
+        H("  %ei = load i64, i64* %ucurp");
+        H("  %up1 = add i64 %u, 1");
+        H("  %ufendp = getelementptr i64, i64* %first, i64 %up1");
+        H("  %ufend = load i64, i64* %ufendp");
+        H("  %udone = icmp sge i64 %ei, %ufend");
+        H("  br i1 %udone, label %popu, label %step");
+        H("popu:");
+        H("  %ustp = getelementptr i64, i64* %state, i64 %u");
+        H("  store i64 2, i64* %ustp");
+        H("  br label %wnext");
+        H("step:");
+        H("  %ei1 = add i64 %ei, 1");
+        H("  store i64 %ei1, i64* %ucurp");
+        H("  %etop = getelementptr i64, i64* %eto, i64 %ei");
+        H("  %v = load i64, i64* %etop");
+        H("  %vstp = getelementptr i64, i64* %state, i64 %v");
+        H("  %vst = load i64, i64* %vstp");
+        H("  %vis0 = icmp eq i64 %vst, 0");
+        H("  br i1 %vis0, label %pushv, label %chkback");
+        H("pushv:");
+        H("  store i64 1, i64* %vstp");
+        H("  %fvp = getelementptr i64, i64* %first, i64 %v");
+        H("  %fv = load i64, i64* %fvp");
+        H("  %cvp = getelementptr i64, i64* %cursor, i64 %v");
+        H("  store i64 %fv, i64* %cvp");
+        H("  %vvp = getelementptr i64, i64* %via, i64 %v");
+        H("  store i64 %ei, i64* %vvp");
+        H("  %spstkp = getelementptr i64, i64* %stack, i64 %sp");
+        H("  store i64 %v, i64* %spstkp");
+        H("  %sp1 = add i64 %sp, 1");
+        H("  br label %wnext");
+        H("chkback:");
+        H("  %vis1 = icmp eq i64 %vst, 1");
+        H("  %vrepp = getelementptr i64, i64* %reported, i64 %v");
+        H("  %vrep = load i64, i64* %vrepp");
+        H("  %vunrep = icmp eq i64 %vrep, 0");
+        H("  %hitcyc = and i1 %vis1, %vunrep");
+        H("  br i1 %hitcyc, label %findstart, label %wnext_same");
+        H("wnext_same:");
+        H("  br label %wnext");
+        H("findstart:");
+        H("  %si = phi i64 [ %spm1, %chkback ], [ %sim1, %fsloop ]");
+        H("  %sistkp = getelementptr i64, i64* %stack, i64 %si");
+        H("  %siv = load i64, i64* %sistkp");
+        H("  %found = icmp eq i64 %siv, %v");
+        H("  br i1 %found, label %emitcyc, label %fsloop");
+        H("fsloop:");
+        H("  %sim1 = sub i64 %si, 1");
+        H("  %okfs = icmp sge i64 %sim1, 0");
+        H("  br i1 %okfs, label %findstart, label %emitcyc");
+        H("emitcyc:");
+        H("  %start = phi i64 [ %si, %findstart ], [ 0, %fsloop ]");
+        H("  %clen = sub i64 %sp, %start");
+        H("  call void @zan_leak_emit2(i8* %fh, i8* " + fmtPrefix + ", i8* " + emptyStr + ", i8* " + emptyStr + ")");
+        H("  br label %cloop");
+        H("cloop:");
+        H("  %ck = phi i64 [ %start, %emitcyc ], [ %ck1, %cnext ]");
+        H("  %cgo = icmp slt i64 %ck, %sp");
+        H("  br i1 %cgo, label %cbody, label %cend");
+        H("cbody:");
+        H("  %off = sub i64 %ck, %start");
+        H("  %toolong = icmp eq i64 %off, 12");
+        H("  br i1 %toolong, label %cdots, label %cnode_blk");
+        H("cdots:");
+        H("  call void @zan_leak_emit2(i8* %fh, i8* " + fmtDots + ", i8* " + emptyStr + ", i8* " + emptyStr + ")");
+        H("  br label %cend");
+        H("cnode_blk:");
+        H("  %cnstkp = getelementptr i64, i64* %stack, i64 %ck");
+        H("  %cnode = load i64, i64* %cnstkp");
+        H("  %crepp = getelementptr i64, i64* %reported, i64 %cnode");
+        H("  store i64 1, i64* %crepp");
+        H("  %cm5 = mul i64 %cnode, 5");
+        H("  %copp = getelementptr i64, i64* %nodes, i64 %cm5");
+        H("  %coi = load i64, i64* %copp");
+        H("  %cop = inttoptr i64 %coi to i8*");
+        H("  %cm54 = add i64 %cm5, 4");
+        H("  %csitep = getelementptr i64, i64* %nodes, i64 %cm54");
+        H("  %csite = load i64, i64* %csitep");
+        H("  call void @zan_leak_emit_node(i8* %fh, i8* %cop, i64 %csite)");
+        H("  %ck1 = add i64 %ck, 1");
+        H("  %hasnx = icmp slt i64 %ck1, %sp");
+        H("  br i1 %hasnx, label %edge_next, label %edge_back");
+        H("edge_next:");
+        H("  %nxstkp = getelementptr i64, i64* %stack, i64 %ck1");
+        H("  %nxnode = load i64, i64* %nxstkp");
+        H("  %nxviap = getelementptr i64, i64* %via, i64 %nxnode");
+        H("  %nxei = load i64, i64* %nxviap");
+        H("  br label %edge_print");
+        H("edge_back:");
+        H("  br label %edge_print");
+        H("edge_print:");
+        H("  %eidx = phi i64 [ %nxei, %edge_next ], [ %ei, %edge_back ]");
+        H("  %elblp = getelementptr i64, i64* %elbl, i64 %eidx");
+        H("  %elbli = load i64, i64* %elblp");
+        H("  %elblptr = inttoptr i64 %elbli to i8*");
+        H("  %lblok = icmp ne i8* %elblptr, null");
+        H("  %lbluse = select i1 %lblok, i8* %elblptr, i8* " + emptyStr);
+        H("  call void @zan_leak_emit2(i8* %fh, i8* " + fmtEdge + ", i8* %lbluse, i8* " + emptyStr + ")");
+        H("  br label %cnext");
+        H("cnext:");
+        H("  br label %cloop");
+        H("cend:");
+        H("  %vm5 = mul i64 %v, 5");
+        H("  %vopp = getelementptr i64, i64* %nodes, i64 %vm5");
+        H("  %voi = load i64, i64* %vopp");
+        H("  %vop = inttoptr i64 %voi to i8*");
+        H("  %vm54 = add i64 %vm5, 4");
+        H("  %vsitep = getelementptr i64, i64* %nodes, i64 %vm54");
+        H("  %vsite = load i64, i64* %vsitep");
+        H("  call void @zan_leak_emit_node(i8* %fh, i8* %vop, i64 %vsite)");
+        H("  %isself = icmp eq i64 %clen, 1");
+        H("  %tail = select i1 %isself, i8* " + selfTag + ", i8* " + emptyStr);
+        H("  call void @zan_leak_emit2(i8* %fh, i8* " + fmtEnd + ", i8* %tail, i8* " + emptyStr + ")");
+        H("  %wp1 = add i64 %wprinted, 1");
+        H("  br label %wnext");
+        H("wnext:");
+        H("  %sp_next = phi i64 [ %spm1, %popu ], [ %sp1, %pushv ], [ %sp, %wnext_same ], [ %sp, %cend ]");
+        H("  %wprinted_next = phi i64 [ %wprinted, %popu ], [ %wprinted, %pushv ], [ %wprinted, %wnext_same ], [ %wp1, %cend ]");
+        H("  br label %wh");
+        H("rnext:");
+        H("  %printed_r = phi i64 [ %printed, %rskip ], [ %wprinted, %wh ]");
+        H("  %rootn = add i64 %root, 1");
+        H("  br label %rh");
+        H("done:");
+        H("  call void @free(i8* %st8)");
+        H("  call void @free(i8* %stk8)");
+        H("  call void @free(i8* %cur8)");
+        H("  call void @free(i8* %via8)");
+        H("  call void @free(i8* %rep8)");
+        H("  ret i64 %printed");
+        H("}");
+    }
+
+    void EmitLeakCycleReporter() {
+        EmitLeakCycleEmitHelpers();
+        EmitLeakPrintCyclesFn();
+        string hdrFmt = RawCString("  %s object(s) form unreachable reference cycles%s:\n", true);
+        string numFmt = RawCString("%lld", true);
+        string hintMsg = RawCString("  break each cycle: mark one field on it 'weak', unsubscribe the handler, or Dispose%s%s\n", true);
+        string emptyStr = RawCString("", true);
+        H("define internal i64 @zan_leak_report_cycles(i8* %fh, i64 %print) {");
+        H("entry:");
+        H("  call void @zan_gc_acquire()");
+        H("  %d0 = load i8*, i8** @zan.gc.dict");
+        H("  %nd = icmp eq i8* %d0, null");
+        H("  br i1 %nd, label %rzero, label %chk");
+        H("rzero:");
+        H("  call void @zan_gc_release()");
+        H("  ret i64 0");
+        H("chk:");
+        H("  %objs = load i8*, i8** @zan.gc.objs");
+        H("  %sites = load i8*, i8** @zan.gc.sites");
+        H("  %n = call i64 @zlist_count(i8* %objs)");
+        H("  %zn = icmp sle i64 %n, 0");
+        H("  br i1 %zn, label %rzero, label %alloc");
+        H("alloc:");
+        H("  %n40 = mul i64 %n, 40");
+        H("  %raw = call i8* @calloc(i64 1, i64 %n40)");
+        H("  %oom = icmp eq i8* %raw, null");
+        H("  br i1 %oom, label %rzero, label %init");
+        H("init:");
+        H("  %nodes = bitcast i8* %raw to i64*");
+        H("  store i64* %nodes, i64** @zan.gc.nodes");
+        H("  br label %p1h");
+        H("p1h:");
+        H("  %i1 = phi i64 [ 0, %init ], [ %i1n, %p1t ]");
+        H("  %c1 = icmp sge i64 %i1, %n");
+        H("  br i1 %c1, label %p2h, label %p1b");
+        H("p1b:");
+        H("  %obj = call i64 @zlist_get(i8* %objs, i64 %i1)");
+        H("  %dead = icmp eq i64 %obj, 0");
+        H("  br i1 %dead, label %p1t, label %p1live");
+        H("p1live:");
+        H("  %op = inttoptr i64 %obj to i8*");
+        H("  %mp = getelementptr i8, i8* %op, i64 -8");
+        H("  %ms = bitcast i8* %mp to i64*");
+        H("  %magic = load i64, i64* %ms");
+        H("  %isstr = icmp eq i64 %magic, 1515082580");
+        H("  br i1 %isstr, label %p1s, label %p1c");
+        H("p1s:");
+        H("  %idp = getelementptr i8, i8* %op, i64 -24");
+        H("  %ids = bitcast i8* %idp to i64*");
+        H("  %idv = load i64, i64* %ids");
+        H("  %imms = icmp ne i64 %idv, 0");
+        H("  br i1 %imms, label %p1imm, label %p1sd");
+        H("p1imm:");
+        H("  br label %p1rc");
+        H("p1sd:");
+        H("  %rcsp = getelementptr i8, i8* %op, i64 -32");
+        H("  %rcss = bitcast i8* %rcsp to i64*");
+        H("  %rcs = load i64, i64* %rcss");
+        H("  br label %p1rc");
+        H("p1c:");
+        H("  %rccp = getelementptr i8, i8* %op, i64 -16");
+        H("  %rccs = bitcast i8* %rccp to i64*");
+        H("  %rcc = load i64, i64* %rccs");
+        H("  br label %p1rc");
+        H("p1rc:");
+        H("  %rc = phi i64 [ -1, %p1imm ], [ %rcs, %p1sd ], [ %rcc, %p1c ]");
+        H("  %site = call i64 @zlist_get(i8* %sites, i64 %i1)");
+        H("  %m51 = mul i64 %i1, 5");
+        H("  %ea = getelementptr i64, i64* %nodes, i64 %m51");
+        H("  store i64 %obj, i64* %ea");
+        H("  %m51a = add i64 %m51, 1");
+        H("  %eb = getelementptr i64, i64* %nodes, i64 %m51a");
+        H("  store i64 %rc, i64* %eb");
+        H("  %m51d = add i64 %m51, 4");
+        H("  %ee = getelementptr i64, i64* %nodes, i64 %m51d");
+        H("  store i64 %site, i64* %ee");
+        H("  br label %p1t");
+        H("p1t:");
+        H("  %i1n = add i64 %i1, 1");
+        H("  br label %p1h");
+        H("p2h:");
+        H("  %i2 = phi i64 [ 0, %p1h ], [ %i2n, %p2t ]");
+        H("  %c2 = icmp sge i64 %i2, %n");
+        H("  br i1 %c2, label %p3init, label %p2b");
+        H("p2b:");
+        H("  %m52 = mul i64 %i2, 5");
+        H("  %ep2 = getelementptr i64, i64* %nodes, i64 %m52");
+        H("  %eo2 = load i64, i64* %ep2");
+        H("  %dead2 = icmp eq i64 %eo2, 0");
+        H("  br i1 %dead2, label %p2t, label %p2w");
+        H("p2w:");
+        H("  %op2 = inttoptr i64 %eo2 to i8*");
+        H("  call void @zan_gc_walk_edges(i8* %op2, void (i64*, i8*)* @zan_gc_cb_irc)");
+        H("  br label %p2t");
+        H("p2t:");
+        H("  %i2n = add i64 %i2, 1");
+        H("  br label %p2h");
+        H("p3init:");
+        H("  %nb8 = mul i64 %n, 8");
+        H("  %wraw = call i8* @malloc(i64 %nb8)");
+        H("  %wl = bitcast i8* %wraw to i64*");
+        H("  store i64* %wl, i64** @zan.gc.wl");
+        H("  store i64 0, i64* @zan.gc.wtail");
+        H("  br label %p3h");
+        H("p3h:");
+        H("  %i3 = phi i64 [ 0, %p3init ], [ %i3n, %p3t ]");
+        H("  %c3 = icmp sge i64 %i3, %n");
+        H("  br i1 %c3, label %bfsh, label %p3b");
+        H("p3b:");
+        H("  %m53 = mul i64 %i3, 5");
+        H("  %ep3 = getelementptr i64, i64* %nodes, i64 %m53");
+        H("  %eo3 = load i64, i64* %ep3");
+        H("  %dead3 = icmp eq i64 %eo3, 0");
+        H("  br i1 %dead3, label %p3t, label %p3c");
+        H("p3c:");
+        H("  %m53a = add i64 %m53, 1");
+        H("  %rp3 = getelementptr i64, i64* %nodes, i64 %m53a");
+        H("  %rc3 = load i64, i64* %rp3");
+        H("  %m53b = add i64 %m53, 2");
+        H("  %ip3 = getelementptr i64, i64* %nodes, i64 %m53b");
+        H("  %irc3 = load i64, i64* %ip3");
+        H("  %neg = icmp slt i64 %rc3, 0");
+        H("  %ext = icmp sgt i64 %rc3, %irc3");
+        H("  %isroot = or i1 %neg, %ext");
+        H("  br i1 %isroot, label %p3root, label %p3t");
+        H("p3root:");
+        H("  %m53c = add i64 %m53, 3");
+        H("  %mkp = getelementptr i64, i64* %nodes, i64 %m53c");
+        H("  store i64 1, i64* %mkp");
+        H("  %t = load i64, i64* @zan.gc.wtail");
+        H("  %wlp = load i64*, i64** @zan.gc.wl");
+        H("  %wp = getelementptr i64, i64* %wlp, i64 %t");
+        H("  store i64 %i3, i64* %wp");
+        H("  %t1 = add i64 %t, 1");
+        H("  store i64 %t1, i64* @zan.gc.wtail");
+        H("  br label %p3t");
+        H("p3t:");
+        H("  %i3n = add i64 %i3, 1");
+        H("  br label %p3h");
+        H("bfsh:");
+        H("  %h = phi i64 [ 0, %p3h ], [ %hn, %bfst ]");
+        H("  %wt = load i64, i64* @zan.gc.wtail");
+        H("  %more = icmp slt i64 %h, %wt");
+        H("  br i1 %more, label %bfsb, label %p4h");
+        H("bfsb:");
+        H("  %wlp2 = load i64*, i64** @zan.gc.wl");
+        H("  %wp2 = getelementptr i64, i64* %wlp2, i64 %h");
+        H("  %s = load i64, i64* %wp2");
+        H("  %m5s = mul i64 %s, 5");
+        H("  %eps = getelementptr i64, i64* %nodes, i64 %m5s");
+        H("  %os = load i64, i64* %eps");
+        H("  %ops = inttoptr i64 %os to i8*");
+        H("  call void @zan_gc_walk_edges(i8* %ops, void (i64*, i8*)* @zan_gc_cb_mark)");
+        H("  br label %bfst");
+        H("bfst:");
+        H("  %hn = add i64 %h, 1");
+        H("  br label %bfsh");
+        H("p4h:");
+        H("  %i4 = phi i64 [ 0, %bfsh ], [ %i4n, %p4t ]");
+        H("  %oc = phi i64 [ 0, %bfsh ], [ %ocn, %p4t ]");
+        H("  %c4 = icmp sge i64 %i4, %n");
+        H("  br i1 %c4, label %p4done, label %p4b");
+        H("p4b:");
+        H("  %m54 = mul i64 %i4, 5");
+        H("  %ep4 = getelementptr i64, i64* %nodes, i64 %m54");
+        H("  %eo4 = load i64, i64* %ep4");
+        H("  %dead4 = icmp eq i64 %eo4, 0");
+        H("  br i1 %dead4, label %p4t, label %p4c");
+        H("p4c:");
+        H("  %m54c = add i64 %m54, 3");
+        H("  %mkp4 = getelementptr i64, i64* %nodes, i64 %m54c");
+        H("  %mk4 = load i64, i64* %mkp4");
+        H("  %hit4 = icmp ne i64 %mk4, 0");
+        H("  br i1 %hit4, label %p4t, label %p4o");
+        H("p4o:");
+        H("  %oc1 = add i64 %oc, 1");
+        H("  br label %p4t");
+        H("p4t:");
+        H("  %ocn = phi i64 [ %oc, %p4b ], [ %oc, %p4c ], [ %oc1, %p4o ]");
+        H("  %i4n = add i64 %i4, 1");
+        H("  br label %p4h");
+        H("p4done:");
+        H("  %has = icmp sgt i64 %oc, 0");
+        H("  %doprint = icmp ne i64 %print, 0");
+        H("  %dorep = and i1 %has, %doprint");
+        H("  br i1 %dorep, label %rep, label %clean");
+        H("rep:");
+        H("  %nbuf = alloca [32 x i8], align 1");
+        H("  %nbufp = getelementptr [32 x i8], [32 x i8]* %nbuf, i64 0, i64 0");
+        H("  call i32 (i8*, i64, i8*, ...) @snprintf(i8* %nbufp, i64 32, i8* " + numFmt + ", i64 %oc)");
+        H("  call void @zan_leak_emit2(i8* %fh, i8* " + hdrFmt + ", i8* %nbufp, i8* " + emptyStr + ")");
+        H("  store i64* null, i64** @zan.leak.eto");
+        H("  store i64* null, i64** @zan.leak.elbl");
+        H("  store i64 0, i64* @zan.leak.ecnt");
+        H("  store i64 0, i64* @zan.leak.ecap");
+        H("  %np1 = add i64 %n, 1");
+        H("  %f8 = call i8* @calloc(i64 %np1, i64 8)");
+        H("  %first = bitcast i8* %f8 to i64*");
+        H("  br label %eh");
+        H("eh:");
+        H("  %ie = phi i64 [ 0, %rep ], [ %ien, %et ]");
+        H("  %ce = icmp sge i64 %ie, %n");
+        H("  br i1 %ce, label %edone, label %eb_blk");
+        H("eb_blk:");
+        H("  %ec0 = load i64, i64* @zan.leak.ecnt");
+        H("  %fp = getelementptr i64, i64* %first, i64 %ie");
+        H("  store i64 %ec0, i64* %fp");
+        H("  %em5 = mul i64 %ie, 5");
+        H("  %eop_e = getelementptr i64, i64* %nodes, i64 %em5");
+        H("  %eo_e = load i64, i64* %eop_e");
+        H("  %edead = icmp eq i64 %eo_e, 0");
+        H("  br i1 %edead, label %et, label %ec");
+        H("ec:");
+        H("  %em53 = add i64 %em5, 3");
+        H("  %emkp = getelementptr i64, i64* %nodes, i64 %em53");
+        H("  %emk = load i64, i64* %emkp");
+        H("  %elive = icmp eq i64 %emk, 0");
+        H("  br i1 %elive, label %ew, label %et");
+        H("ew:");
+        H("  %eobj = inttoptr i64 %eo_e to i8*");
+        H("  call void @zan_gc_walk_edges(i8* %eobj, void (i64*, i8*)* @zan_leak_cb_edge)");
+        H("  br label %et");
+        H("et:");
+        H("  %ien = add i64 %ie, 1");
+        H("  br label %eh");
+        H("edone:");
+        H("  %ecf = load i64, i64* @zan.leak.ecnt");
+        H("  %fnp = getelementptr i64, i64* %first, i64 %n");
+        H("  store i64 %ecf, i64* %fnp");
+        H("  %eto_f = load i64*, i64** @zan.leak.eto");
+        H("  %elbl_f = load i64*, i64** @zan.leak.elbl");
+        H("  %cyc_n = call i64 @zan_leak_print_cycles(i8* %fh, i64* %nodes, i64 %n, i64* %first, i64* %eto_f, i64* %elbl_f)");
+        H("  %hascyc = icmp sgt i64 %cyc_n, 0");
+        H("  br i1 %hascyc, label %hint, label %freecsr");
+        H("hint:");
+        H("  call void @zan_leak_emit2(i8* %fh, i8* " + hintMsg + ", i8* " + emptyStr + ", i8* " + emptyStr + ")");
+        H("  br label %freecsr");
+        H("freecsr:");
+        H("  call void @free(i8* %f8)");
+        H("  %etoi = bitcast i64* %eto_f to i8*");
+        H("  call void @free(i8* %etoi)");
+        H("  %elbli = bitcast i64* %elbl_f to i8*");
+        H("  call void @free(i8* %elbli)");
+        H("  store i64* null, i64** @zan.leak.eto");
+        H("  store i64* null, i64** @zan.leak.elbl");
+        H("  store i64 0, i64* @zan.leak.ecnt");
+        H("  store i64 0, i64* @zan.leak.ecap");
+        H("  br label %clean");
+        H("clean:");
+        H("  call void @free(i8* %raw)");
+        H("  call void @free(i8* %wraw)");
+        H("  store i64* null, i64** @zan.gc.nodes");
+        H("  store i64* null, i64** @zan.gc.wl");
+        H("  store i64 0, i64* @zan.gc.wtail");
+        H("  call void @zan_gc_release()");
+        H("  ret i64 %oc");
+        H("}");
+    }
+
     // Finalize hook (called from Gen before head/body assembly): the probe
-    // runtime is only emitted for programs that call it.
+    // runtime is emitted when the program probes GC or enables --check-leaks.
     void EmitGcProbeRuntime() {
-        if (!gcProbeUsed) { return; }
+        if (!gcProbeUsed && !checkLeaks) { return; }
         EmitGcTyTable();
         EmitGcConstants();
         EmitGcRegistry();
         EmitGcHelpers();
         EmitGcCallbacks();
-        EmitGcDetect();
-        EmitGcCollect();
-        EmitGcSnapshot();
+        if (gcProbeUsed) {
+            EmitGcDetect();
+            EmitGcCollect();
+            EmitGcSnapshot();
+        }
+        if (checkLeaks) {
+            EmitLeakCycleReporter();
+        }
     }
 }

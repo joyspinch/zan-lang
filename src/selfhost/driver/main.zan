@@ -61,6 +61,8 @@ public partial class Program {
     static string stdlibRoot;
     static string packageProject;
     static bool publishing;
+    static string cpuProfile;
+    static bool quietMode;
     static List<string> inclPaths;
     static List<string> inclSrcs;
 
@@ -688,8 +690,15 @@ public partial class Program {
         string codegen = optLevel == "-Os" || optLevel == "-Oz" ? "-O2" : optLevel;
         List<string> emit = new List<string>() {
             target, "-relocation-model=pic", "-filetype=obj",
-            "-function-sections", "-data-sections", codegen, bitcodePath, "-o", objPath
+            "-function-sections", "-data-sections", codegen
         };
+        if (ig != null && ig.cpuProfile != null && ig.cpuProfile != "") {
+            emit.Add("-mcpu=x86-64");
+            emit.Add("-mattr=" + ig.TargetFeaturesString());
+        }
+        emit.Add(bitcodePath);
+        emit.Add("-o");
+        emit.Add(objPath);
         int lrc = Process.RunWithStandardStreams(dir + "/llc.exe", emit);
         if (lrc != 0) { throw "zanc: LLVM object emission failed with exit code " + lrc; }
     }
@@ -898,6 +907,17 @@ public partial class Program {
         List<string> args = new List<string>();
         args.Add(effOpt);
         args.Add("-Wno-override-module");
+        if (cpuProfile == "baseline") {
+            args.Add("-march=x86-64");
+            args.Add("-mno-sse3"); args.Add("-mno-ssse3");
+            args.Add("-mno-sse4.1"); args.Add("-mno-sse4.2");
+            args.Add("-mno-avx"); args.Add("-mno-avx2");
+            args.Add("-mno-fma"); args.Add("-mno-aes"); args.Add("-mno-popcnt");
+        } else if (cpuProfile == "avx2") {
+            args.Add("-march=x86-64");
+            args.Add("-mavx2"); args.Add("-mfma");
+            args.Add("-maes"); args.Add("-mpopcnt"); args.Add("-mbmi");
+        }
         ProcessResult target = Process.CaptureSafe(clang, new List<string>() { "-print-target-triple" }, 10000);
         if (!target.Ok()) { throw "zanc: cannot determine Clang's Windows target"; }
         List<string> lines = target.Lines();
@@ -1079,6 +1099,105 @@ public partial class Program {
         if (!result.Success) { Environment.Exit(1); }
     }
 
+    static int ParseDecimalStrict(string s, out bool ok) {
+        ok = false;
+        if (s == null || s == "") { return 0; }
+        int val = 0;
+        int i = 0;
+        while (i < s.Length) {
+            int c = (int)s[i];
+            if (c < '0' || c > '9') { return 0; }
+            if (val > 200000000) { return 0; }
+            val = val * 10 + (c - '0');
+            i = i + 1;
+        }
+        ok = true;
+        return val;
+    }
+
+    static void ConfigureDiagnostics(Diags d, string diagFormat, bool diagnosticsJsonl,
+                                     string warnLevelArg, string suppressArg,
+                                     int errorLimit, ref bool denyWarnings) {
+        d.quiet = quietMode;
+        d.jsonl = diagnosticsJsonl;
+        if (diagFormat != "") {
+            if (diagFormat == "json") { d.jsonLines = true; }
+            else if (diagFormat == "text") { d.jsonLines = false; }
+            else {
+                Console.ErrorWriteLine("error: unknown --diag '" + diagFormat + "' (text|json)");
+                Environment.Exit(1);
+                return;
+            }
+        }
+        if (warnLevelArg != "") {
+            if (warnLevelArg == "none") { d.warnLevel = 0; }
+            else if (warnLevelArg == "default") { d.warnLevel = 1; }
+            else if (warnLevelArg == "error") {
+                d.warnLevel = 2;
+                denyWarnings = true;
+            } else {
+                Console.ErrorWriteLine("error: unknown --warn-level '" + warnLevelArg + "' (none|default|error)");
+                Environment.Exit(1);
+                return;
+            }
+        }
+        d.denyWarnings = denyWarnings;
+        if (errorLimit >= 0) { d.maxErrors = errorLimit; }
+        if (suppressArg != "") {
+            int p = 0;
+            while (p < suppressArg.Length) {
+                while (p < suppressArg.Length && ((int)suppressArg[p] == ',' || (int)suppressArg[p] == ' ')) { p = p + 1; }
+                int code = 0;
+                bool seen = false;
+                while (p < suppressArg.Length && (int)suppressArg[p] != ',' && (int)suppressArg[p] != ' ') {
+                    int ch = (int)suppressArg[p];
+                    if (ch >= '0' && ch <= '9') { code = code * 10 + (ch - '0'); seen = true; }
+                    p = p + 1;
+                }
+                if (seen && code > 0) { d.SuppressCode(code); }
+            }
+        }
+    }
+
+    static void ApplyLexerPragmasAndEscapes(Lexer lx, Diags d) {
+        int pi = 0;
+        while (pi < lx.pragmaLines.Count) {
+            d.ApplyPragma(lx.pragmaLines[pi], lx.pragmaDisable[pi], lx.pragmaCodes[pi]);
+            pi = pi + 1;
+        }
+        int emi = 0;
+        while (emi < lx.escMsgs.Count) {
+            if (lx.escMsgs[emi].StartsWith("[W")) {
+                d.Warning(lx.escMsgs[emi], lx.escMsgLine[emi], lx.escMsgCol[emi]);
+            } else {
+                d.Error(lx.escMsgs[emi], lx.escMsgLine[emi], lx.escMsgCol[emi]);
+            }
+            emi = emi + 1;
+        }
+    }
+
+    static void FailWithDiags(Diags d, bool denyWarnings, string fallbackMsg) {
+        d.EmitS1JsonSummary(denyWarnings);
+        d.Summary();
+        if (d.jsonLines) {
+            Environment.Exit(1);
+            return;
+        }
+        throw fallbackMsg;
+    }
+
+    static void EmitSummaryOutput(List<Token> toks, List<int> fileStarts, Node checkedUnit, Binder b,
+                                  string src, int userFileCount) {
+        Diags md = new Diags();
+        md.SetFiles(inclPaths, fileStarts);
+        Parser mps = new Parser(toks, md);
+        mps.SetFileBounds(fileStarts);
+        List<string> originalNames;
+        Node metaUnit = mps.ParseMetadata(out originalNames);
+        int firstPullin = userFileCount < fileStarts.Count ? fileStarts[userFileCount] : 0;
+        SummaryPrinter.Emit(metaUnit, originalNames, checkedUnit, b, src, userFileCount, firstPullin);
+    }
+
     static void Main() {
         List<string> args = new List<string>();
         List<int> directArguments = new List<int>();
@@ -1103,6 +1222,18 @@ public partial class Program {
         bool autoStdlib = true;
         bool denyWarnings = false;
         bool diagnosticsJsonl = false;
+        string diagFormat = "";
+        string warnLevelArg = "";
+        string suppressArg = "";
+        int errorLimit = -1;
+        bool checkedMode = false;
+        bool fpContract = false;
+        bool dumpTokens = false;
+        bool dumpAst = false;
+        bool doSummary = false;
+        string targetName = "";
+        cpuProfile = "";
+        quietMode = false;
         bool reportTime = false;
         string metadataPath = "";
         string symbolsPath = "";
@@ -1153,6 +1284,85 @@ public partial class Program {
                 i = i + 1;
                 continue;
             }
+            if (a.StartsWith("--diag=")) {
+                diagFormat = a.Substring(7);
+                i = i + 1;
+                continue;
+            }
+            if (a == "--diag") {
+                if (i + 1 >= argc || args[i + 1] == "" || args[i + 1].StartsWith("-")) {
+                    Console.ErrorWriteLine("error: --diag requires 'text' or 'json'");
+                    Environment.Exit(1);
+                    return;
+                }
+                diagFormat = args[i + 1];
+                i = i + 2;
+                continue;
+            }
+            if (a == "-q" || a == "--quiet") { quietMode = true; i = i + 1; continue; }
+            if (a.StartsWith("--warn-level=")) { warnLevelArg = a.Substring(13); i = i + 1; continue; }
+            if (a == "--warn-level") {
+                if (i + 1 >= argc || args[i + 1] == "" || args[i + 1].StartsWith("-")) {
+                    Console.ErrorWriteLine("error: --warn-level requires none, default, or error");
+                    Environment.Exit(1);
+                    return;
+                }
+                warnLevelArg = args[i + 1];
+                i = i + 2;
+                continue;
+            }
+            if (a.StartsWith("--suppress=")) {
+                string sv = a.Substring(11);
+                suppressArg = suppressArg == "" ? sv : suppressArg + "," + sv;
+                i = i + 1;
+                continue;
+            }
+            if (a == "--suppress") {
+                if (i + 1 >= argc || args[i + 1] == "" || args[i + 1].StartsWith("-")) {
+                    throw "zanc: option '--suppress' requires a value";
+                }
+                suppressArg = suppressArg == "" ? args[i + 1] : suppressArg + "," + args[i + 1];
+                i = i + 2;
+                continue;
+            }
+            if (a.StartsWith("-ferror-limit=")) {
+                bool limOk;
+                errorLimit = ParseDecimalStrict(a.Substring(14), out limOk);
+                if (!limOk) {
+                    Console.ErrorWriteLine("zanc: invalid value '" + a.Substring(14) + "' in '-ferror-limit='");
+                    Environment.Exit(1);
+                    return;
+                }
+                i = i + 1;
+                continue;
+            }
+            if (a == "--cpu-profile" || a.StartsWith("--cpu-profile=")) {
+                string cp = "";
+                if (a.StartsWith("--cpu-profile=")) {
+                    cp = a.Substring(14);
+                    i = i + 1;
+                } else {
+                    if (i + 1 >= argc || args[i + 1] == "" || args[i + 1].StartsWith("-")) {
+                        Console.ErrorWriteLine("error: --cpu-profile requires baseline or avx2");
+                        Environment.Exit(1);
+                        return;
+                    }
+                    cp = args[i + 1];
+                    i = i + 2;
+                }
+                if (cp != "baseline" && cp != "avx2") {
+                    Console.ErrorWriteLine("error: --cpu-profile requires baseline or avx2");
+                    Environment.Exit(1);
+                    return;
+                }
+                cpuProfile = cp;
+                continue;
+            }
+            if (a == "--checked") { checkedMode = true; i = i + 1; continue; }
+            if (a == "--fp-contract") { fpContract = true; i = i + 1; continue; }
+            if (a == "--dump-tokens") { dumpTokens = true; i = i + 1; continue; }
+            if (a == "--dump-ast") { dumpAst = true; i = i + 1; continue; }
+            if (a == "--summary") { doSummary = true; i = i + 1; continue; }
             if (a == "-o" || a == "--target" || a == "--package-project" || a == "--link-input"
                 || a == "--gen-meta" || a == "--stdlib-path" || a == "--subsystem" || a == "--driver-dir"
                 || a == "--icon" || a == "--embed" || a == "--link-mode" || a == "--link-lib"
@@ -1274,10 +1484,7 @@ public partial class Program {
             if (a == "--no-pkg-gen") { noPkgGen = true; i++; continue; }
             if (a == "--package-list-missing") { listMissingPackages = true; i++; continue; }
             if (a == "--target") {
-                string target = args[i + 1];
-                if (target != "host") {
-                    throw "zanc: target '" + target + "' is not supported by the self-hosted driver; only 'host' is supported";
-                }
+                targetName = args[i + 1];
                 i = i + 2;
                 continue;
             }
@@ -1326,12 +1533,30 @@ public partial class Program {
             InstallLocalPackage(installSource, installName, installScope);
             return;
         }
+        if (cpuProfile != "" && targetName != "" && targetName != "host" && !targetName.StartsWith("x86_64")) {
+            Console.ErrorWriteLine("error: --cpu-profile is supported only for x86-64 targets");
+            Environment.Exit(1);
+            return;
+        }
+        if (targetName != "" && targetName != "host") {
+            throw "zanc: target '" + targetName + "' is not supported by the self-hosted driver; only 'host' is supported";
+        }
         if (packageProject != "" && !Directory.ExistsOnDisk(packageProject)) {
             throw "zanc: package project directory does not exist: '" + packageProject + "'";
         }
         if (rawInputs.Count == 0) {
             Console.WriteLine(Usage());
             throw "zanc: no input files";
+        }
+        if (diagFormat != "" && diagFormat != "text" && diagFormat != "json") {
+            Console.ErrorWriteLine("error: unknown --diag '" + diagFormat + "' (text|json)");
+            Environment.Exit(1);
+            return;
+        }
+        if (warnLevelArg != "" && warnLevelArg != "none" && warnLevelArg != "default" && warnLevelArg != "error") {
+            Console.ErrorWriteLine("error: unknown --warn-level '" + warnLevelArg + "' (none|default|error)");
+            Environment.Exit(1);
+            return;
         }
         if (debug) { optLevel = "-O0"; }
         if (optLevel == "") { optLevel = publishing ? "-Os" : "-O2"; }
@@ -1360,6 +1585,51 @@ public partial class Program {
         int userFileCount = inclPaths.Count;
 
         if (inclPaths.Count == 0) { throw "zanc: no input files"; }
+        if (dumpTokens) {
+            Lexer tlx = new Lexer(inclSrcs[0], publishing);
+            ApplyCliDefines(tlx);
+            TokenDumper.Dump(tlx.Run(), 0);
+            return;
+        }
+        if (dumpAst) {
+            StringBuilder astSb = new StringBuilder();
+            List<int> astFileStarts = new List<int>();
+            int astNextLine = 1;
+            int ai = 0;
+            while (ai < inclSrcs.Count) {
+                astFileStarts.Add(astNextLine);
+                string abody = inclSrcs[ai];
+                int anlc = 0;
+                int aci = 0;
+                while (aci < abody.Length) {
+                    if ((int)abody[aci] == 10) { anlc = anlc + 1; }
+                    aci = aci + 1;
+                }
+                astNextLine = astNextLine + anlc + 1;
+                astSb.Append(abody);
+                astSb.Append("\n");
+                ai = ai + 1;
+            }
+            string astSrc = astSb.ToString();
+            Lexer alx = new Lexer(astSrc, publishing);
+            ApplyCliDefines(alx);
+            List<Token> atoks = alx.Run();
+            Diags ad = new Diags();
+            ad.SetFiles(inclPaths, astFileStarts);
+            ConfigureDiagnostics(ad, diagFormat, diagnosticsJsonl, warnLevelArg, suppressArg, errorLimit, ref denyWarnings);
+            ApplyLexerPragmasAndEscapes(alx, ad);
+            Parser aps = new Parser(atoks, ad);
+            aps.SetFileBounds(astFileStarts);
+            if (checkedMode) { aps.chkMode = 1; }
+            aps.userFiles = userFileCount;
+            Node aunit = aps.ParseUnit();
+            if (!ad.HasErrors()) {
+                AstDumper.Dump(aunit);
+                return;
+            }
+            ad.Report(astSrc, 0, diagnosticsJsonl, denyWarnings);
+            FailWithDiags(ad, denyWarnings, "zanc: compilation failed");
+        }
         bool defaultOutput = !declarationOutput && !emitIr && !hasDashO && !legacyOutput;
         if (defaultOutput) {
             if (emitLib) { throw "zanc: --emit-lib requires an output path"; }
@@ -1471,26 +1741,17 @@ public partial class Program {
 
             Diags d = new Diags();
             d.SetFiles(inclPaths, fileStarts);
-            // invalid escapes in character literals, collected by the lexer
-            // (B-ID219): same host wording, reported at the literal's loc
-            int emi = 0;
-            while (emi < lx.escMsgs.Count) {
-                if (lx.escMsgs[emi].StartsWith("[W")) {
-                    d.Warning(lx.escMsgs[emi], lx.escMsgLine[emi], lx.escMsgCol[emi]);
-                } else {
-                    d.Error(lx.escMsgs[emi], lx.escMsgLine[emi], lx.escMsgCol[emi]);
-                }
-                emi = emi + 1;
-            }
+            ConfigureDiagnostics(d, diagFormat, diagnosticsJsonl, warnLevelArg, suppressArg, errorLimit, ref denyWarnings);
+            ApplyLexerPragmasAndEscapes(lx, d);
             Parser ps = new Parser(toks, d);
             ps.SetFileBounds(fileStarts);
+            if (checkedMode) { ps.chkMode = 1; }
             if (declarationOutput) {
                 List<string> originalNames;
                 Node declarations = ps.ParseMetadata(out originalNames);
                 if (d.HasErrors() || (denyWarnings && d.HasWarnings())) {
                     d.Report(src, 0, diagnosticsJsonl, denyWarnings);
-                    d.Summary();
-                    throw "zanc: metadata export failed";
+                    FailWithDiags(d, denyWarnings, "zanc: metadata export failed");
                 }
                 if (exportSymbols) {
                     WriteMetadata(symbolsPath, SymbolIndex.Export(declarations));
@@ -1529,17 +1790,11 @@ public partial class Program {
                     toks = lx.Run();
                     d = new Diags();
                     d.SetFiles(inclPaths, fileStarts);
-                    emi = 0;
-                    while (emi < lx.escMsgs.Count) {
-                        if (lx.escMsgs[emi].StartsWith("[W")) {
-                            d.Warning(lx.escMsgs[emi], lx.escMsgLine[emi], lx.escMsgCol[emi]);
-                        } else {
-                            d.Error(lx.escMsgs[emi], lx.escMsgLine[emi], lx.escMsgCol[emi]);
-                        }
-                        emi = emi + 1;
-                    }
+                    ConfigureDiagnostics(d, diagFormat, diagnosticsJsonl, warnLevelArg, suppressArg, errorLimit, ref denyWarnings);
+                    ApplyLexerPragmasAndEscapes(lx, d);
                     ps = new Parser(toks, d);
                     ps.SetFileBounds(fileStarts);
+                    if (checkedMode) { ps.chkMode = 1; }
                 }
             }
             ps.userFiles = userFileCount;
@@ -1556,9 +1811,13 @@ public partial class Program {
             d.Report(src, 0, diagnosticsJsonl, denyWarnings);
             int reported = d.Count();
             if (d.HasErrors() || (denyWarnings && d.HasWarnings())) {
-                d.Summary();
-                if (!d.HasErrors()) { throw "zanc: compilation failed: warnings denied by --deny-warnings"; }
-                throw "zanc: compilation failed";
+                FailWithDiags(d, denyWarnings,
+                    !d.HasErrors() ? "zanc: compilation failed: warnings denied by --deny-warnings" : "zanc: compilation failed");
+            }
+            if (doSummary) {
+                if (d.jsonLines) { d.EmitS1JsonSummary(denyWarnings); }
+                EmitSummaryOutput(toks, fileStarts, unit, b, src, userFileCount);
+                return;
             }
 
             string preClang = Environment.GetEnvironmentVariable("ZAN_CLANG");
@@ -1566,6 +1825,8 @@ public partial class Program {
                 ? (!nativeLibrary && preClang != null && File.Exists(preClang) ? "" : BundledToolchain())
                 : "";
             Irgen ig = new Irgen(b, d);
+            ig.cpuProfile = cpuProfile;
+            ig.fpContract = fpContract;
             ig.libOut = emitLib || nativeLibrary;
             ig.closedWorld = (linkImage && !isDll) || (emitIr && publishing && !emitLib);
             ig.useWinPthreadShim = preToolchain != "" && linkImage && !isDll
@@ -1599,10 +1860,10 @@ public partial class Program {
             // every warning prints twice (W2072 probe printed each twice).
             d.Report(src, reported, diagnosticsJsonl, denyWarnings);
             if (d.HasErrors() || (denyWarnings && d.HasWarnings())) {
-                d.Summary();
-                if (!d.HasErrors()) { throw "zanc: compilation failed: warnings denied by --deny-warnings"; }
-                throw "zanc: compilation failed";
+                FailWithDiags(d, denyWarnings,
+                    !d.HasErrors() ? "zanc: compilation failed: warnings denied by --deny-warnings" : "zanc: compilation failed");
             }
+            if (d.jsonLines) { d.EmitS1JsonSummary(denyWarnings); }
             if (emitIr && outPath == "") {
                 Console.Write(ir);
                 return;
@@ -1700,6 +1961,8 @@ public partial class Program {
                 File.WriteAllText(outPath, ir);
             }
             ReportPhase(reportTime, "output", phaseStart);
-            Console.WriteLine("Compiled " + inclPaths.Count + " files -> '" + outPath + "'");
+            if (!quietMode) {
+                Console.WriteLine("Compiled " + inclPaths.Count + " files -> '" + outPath + "'");
+            }
     }
 }
