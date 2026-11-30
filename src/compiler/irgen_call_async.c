@@ -42,26 +42,31 @@ void emit_task_discard_config(zan_irgen_t *g, LLVMValueRef frame,
   LLVMBuildRetVoid(g->builder);
   g->current_fn = saved_fn;
   LLVMPositionBuilderAtEnd(g->builder, saved);
-  LLVMValueRef args[] = {frame, thunk};
-  emit_task_runtime_call(g, "zan_task_discard_config",
-                         LLVMVoidTypeInContext(g->ctx), args, 2);
+  LLVMValueRef frame_hdr = LLVMBuildBitCast(
+      g->builder, frame, LLVMPointerType(g->co_header_type, 0), "hdr.p");
+  LLVMValueRef slot = LLVMBuildStructGEP2(
+      g->builder, g->co_header_type, frame_hdr, ASYNC_FRAME_LNEXT, "discard.p");
+  LLVMBuildStore(g->builder,
+                 LLVMBuildBitCast(g->builder, thunk, i8ptr, "discard.i8"),
+                 slot);
 }
 LLVMValueRef emit_task_token(zan_irgen_t *g, LLVMValueRef frame) {
-  LLVMValueRef done = LLVMBuildStructGEP2(g->builder, g->co_header_type, frame,
-                                          ASYNC_FRAME_DONE, "task.done.p");
-  LLVMValueRef args[] = {frame, done};
-  LLVMValueRef cancel =
-      LLVMBuildStructGEP2(g->builder, g->co_header_type, frame,
-                          ASYNC_FRAME_CANCEL, "task.cancel.p");
-  LLVMValueRef config[] = {frame, done, cancel};
-  emit_task_runtime_call(g, "zan_task_frame_config",
-                         LLVMVoidTypeInContext(g->ctx), config, 3);
-  return emit_task_runtime_call(g, "zan_task_register",
-                                LLVMInt64TypeInContext(g->ctx), args, 2);
+  LLVMValueRef frame_hdr = LLVMBuildBitCast(
+      g->builder, frame, LLVMPointerType(g->co_header_type, 0), "hdr.p");
+  LLVMValueRef done = LLVMBuildStructGEP2(
+      g->builder, g->co_header_type, frame_hdr, ASYNC_FRAME_DONE,
+      "task.done.p");
+  LLVMValueRef cancel = LLVMBuildStructGEP2(
+      g->builder, g->co_header_type, frame_hdr, ASYNC_FRAME_CANCEL,
+      "task.cancel.p");
+  LLVMValueRef args[] = {frame, done, cancel};
+  return emit_task_runtime_call(g, "zan_co_task_register",
+                                LLVMInt64TypeInContext(g->ctx), args, 3);
 }
 
 LLVMValueRef emit_detach_async_call(zan_irgen_t *g, LLVMValueRef sub,
-                                    bool keep_result, bool is_explicit_spawn) {
+                                    bool keep_result, bool is_explicit_spawn,
+                                    bool need_token) {
   if (!sub || LLVMGetTypeKind(LLVMTypeOf(sub)) != LLVMPointerTypeKind)
     return NULL;
 
@@ -116,7 +121,8 @@ LLVMValueRef emit_detach_async_call(zan_irgen_t *g, LLVMValueRef sub,
                    LLVMBuildStructGEP2(g->builder, hdr, sub_i8,
                                        ASYNC_FRAME_AWAITER_STEP, "spawn.aws"));
   }
-  LLVMValueRef token = is_explicit_spawn ? emit_task_token(g, sub_i8) : NULL;
+  LLVMValueRef token =
+      (is_explicit_spawn && need_token) ? emit_task_token(g, sub_i8) : NULL;
   LLVMValueRef track = get_co_track_fn(g);
   zan_call2(g->builder, LLVMGlobalGetValueType(track), track, &sub_i8, 1, "");
   LLVMValueRef sched_args[] = {sub_i8, sub_resume};
@@ -320,7 +326,7 @@ static LLVMValueRef get_task_action_step_fn(zan_irgen_t *g) {
 }
 LLVMValueRef emit_task_action_run(zan_irgen_t *g, LLVMValueRef lv,
                                   zan_ast_node_t *sub_arg,
-                                  local_scope_t *locals) {
+                                  local_scope_t *locals, bool need_token) {
   LLVMTypeRef sp_i64 = LLVMInt64TypeInContext(g->ctx);
   LLVMTypeRef i8ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
   LLVMTypeRef i32 = LLVMInt32TypeInContext(g->ctx);
@@ -334,14 +340,13 @@ LLVMValueRef emit_task_action_run(zan_irgen_t *g, LLVMValueRef lv,
   if (g->rt_co_frame_alloc) {
     raw = zan_call2(g->builder, g->rt_co_frame_alloc_type, g->rt_co_frame_alloc,
                     &fsize, 1, "task.raw");
+    zan_irgen_emit_oom_check(g, g->current_fn, raw);
+    emit_rt_alloc_add(g, fsize);
   } else {
     LLVMTypeRef malloc_ty = LLVMGlobalGetValueType(g->fn_malloc);
     raw = zan_call2(g->builder, malloc_ty, g->fn_malloc, &fsize, 1, "task.raw");
-  }
-  zan_irgen_emit_oom_check(g, g->current_fn, raw);
-  emit_rt_alloc_add(g, fsize);
-
-  {
+    zan_irgen_emit_oom_check(g, g->current_fn, raw);
+    emit_rt_alloc_add(g, fsize);
     LLVMTypeRef memset_ty =
         LLVMFunctionType(i8ptr, (LLVMTypeRef[]){i8ptr, i32, sp_i64}, 3, 0);
     LLVMValueRef memset_fn = LLVMGetNamedFunction(g->mod, "memset");
@@ -377,7 +382,8 @@ LLVMValueRef emit_task_action_run(zan_irgen_t *g, LLVMValueRef lv,
   emit_release_owned_call_temp(g, sub_arg, lv, locals);
 
   emit_task_discard_config(g, raw, NULL);
-  LLVMValueRef token = emit_task_token(g, raw);
+  LLVMValueRef token = need_token ? emit_task_token(g, raw)
+                                  : LLVMConstInt(sp_i64, 0, 0);
   LLVMValueRef track = get_co_track_fn(g);
   zan_call2(g->builder, LLVMGlobalGetValueType(track), track, &raw, 1, "");
   LLVMValueRef sched_args[] = {raw, step_fn};

@@ -866,8 +866,13 @@
 
     case AST_EXPR_STMT: {
         zan_ast_node_t *e = stmt->expr_stmt.expr;
+        bool prev_suppress = g->suppress_task_token;
+        if (e && e->kind == AST_CALL &&
+            (is_call_to(e, "Task", "Spawn") || is_call_to(e, "Task", "Run")))
+            g->suppress_task_token = true;
         LLVMValueRef ev = emit_expr(g, e, locals);
-        if (ev && e->kind == AST_CALL && emit_detach_async_call(g, ev, false, call_is_async_callee(g, e, locals)))
+        g->suppress_task_token = prev_suppress;
+        if (ev && e->kind == AST_CALL && emit_detach_async_call(g, ev, false, call_is_async_callee(g, e, locals), false))
             break;
         if (ev && e->kind != AST_IDENTIFIER && e->kind != AST_ASSIGNMENT) {
             zan_type_t *et = infer_expr_type(g, e, locals);

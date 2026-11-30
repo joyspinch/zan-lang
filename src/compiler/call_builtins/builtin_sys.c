@@ -712,6 +712,8 @@ if (expr->call.callee->kind == AST_MEMBER_ACCESS &&
 
 if ((is_call_to(expr, "Task", "Spawn") || is_call_to(expr, "Task", "Run")) &&
     expr->call.args.count == 1) {
+  bool need_token = !g->suppress_task_token;
+  g->suppress_task_token = false;
   LLVMTypeRef sp_i64 = LLVMInt64TypeInContext(g->ctx);
   LLVMTypeRef sp_i8ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
   zan_ast_node_t *sub_arg = expr->call.args.items[0];
@@ -808,8 +810,8 @@ if ((is_call_to(expr, "Task", "Spawn") || is_call_to(expr, "Task", "Run")) &&
       }
       /* The method-group closure is freshly allocated, not a borrowed
        * delegate expression. Transfer its initial owner explicitly. */
-      LLVMValueRef task =
-          emit_task_action_run(g, lv, is_method ? NULL : sub_arg, locals);
+      LLVMValueRef task = emit_task_action_run(
+          g, lv, is_method ? NULL : sub_arg, locals, need_token);
       if (is_method)
         emit_closure_release(g, lv);
       return task;
@@ -818,7 +820,8 @@ if ((is_call_to(expr, "Task", "Spawn") || is_call_to(expr, "Task", "Run")) &&
     bool keep_result = is_call_to(expr, "Task", "Run") &&
                        !is_call_to(expr, "Task", "Spawn") && sub_ty &&
                        sub_ty->kind != TYPE_VOID;
-    LLVMValueRef sub_i8 = emit_detach_async_call(g, sub, keep_result, true);
+    LLVMValueRef sub_i8 =
+        emit_detach_async_call(g, sub, keep_result, true, need_token);
     /* The async call's value is a coroutine frame, not an ARC object.
      * Detach transfers that frame to the scheduler/registry; treating
      * the AST_CALL temp as owned released it through the object header

@@ -304,12 +304,27 @@ static int co_has_runnable(void) {
 
 static long long co_pump_timers(void);
 
+static void co_retire_dead_frame(void *frame, long long sched_bits) {
+  if (sched_bits & CO_FAST_DEAD) {
+    zan_co_frame_prefix_t *pfx = (zan_co_frame_prefix_t *)frame - 1;
+    if (pfx->magic != ZAN_CO_FRAME_MAGIC)
+      abort();
+    if ((pfx->class_idx & 0x80000000U) == 0U) {
+      co_frame_recycle(frame);
+    } else {
+      zan_task_retire(frame, co_frame_recycle);
+    }
+    return;
+  }
+  zan_task_retire(frame, free);
+}
+
 static void co_run(zan_co_worker_t *w, zan_co_task *t) {
   zan_co_fhdr *h = co_hdr(t->frame);
   long long s = __atomic_load_n(&h->sched, __ATOMIC_ACQUIRE);
   for (;;) {
     if (s & CO_DEAD) {
-      zan_task_retire(t->frame, free);
+      co_retire_dead_frame(t->frame, s);
       co_cnt_add(w, +1, -1);
       return;
     }
@@ -335,7 +350,7 @@ static void co_run(zan_co_worker_t *w, zan_co_task *t) {
   for (;;) {
     s = __atomic_load_n(&h->sched, __ATOMIC_ACQUIRE);
     if (s & CO_DEAD) {
-      zan_task_retire(t->frame, free);
+      co_retire_dead_frame(t->frame, s);
       break;
     }
     if (s & CO_NOTIFIED) {
@@ -1010,6 +1025,13 @@ void zan_co_delay(long long ms, void *frame, zan_co_step_t step) {
 void *__zan_co_frame_alloc(size_t size) { return calloc(1, size ? size : 1); }
 
 void __zan_co_frame_free(void *frame) {
+  if (frame)
+    zan_task_retire(frame, free);
+}
+
+void *__zan_co_frame_alloc_fast(size_t size) { return calloc(1, size ? size : 1); }
+
+void __zan_co_frame_free_fast(void *frame) {
   if (frame)
     zan_task_retire(frame, free);
 }

@@ -30,7 +30,7 @@ static partial class IoReactor {
     const int OP_RECV = 1;
     const int OP_ACCEPT = 2;
 
-    // IoOp layout (96 bytes; OVERLAPPED at offset 0 so CONTAINING_RECORD == lpOverlapped)
+    // IoOp layout (128 bytes; OVERLAPPED at offset 0 so CONTAINING_RECORD == lpOverlapped)
     const long OP_SOCK = 32L;
     const long OP_INTEREST = 40L;
     const long OP_KIND = 44L;
@@ -41,25 +41,23 @@ static partial class IoReactor {
     const long OP_OUTN = 72L;
     const long OP_ACCEPTED = 80L;
     const long OP_ACCEPT_BUF = 88L;
-    const ulong OP_SIZE = 96UL;
+    const long OP_RTO_DUE = 96L;
+    const long OP_RTO_PREV = 104L;
+    const long OP_RTO_NEXT = 112L;
+    const ulong OP_SIZE = 128UL;
 
-    // WinRto layout (56 bytes)
-    const long RTO_NEXT = 0L;
-    const long RTO_SOCK = 8L;
-    const long RTO_FRAME = 16L;
-    const long RTO_STEP = 24L;
-    const long RTO_OV = 32L;
-    const long RTO_OUTN = 40L;
-    const long RTO_DUE = 48L;
-    const ulong RTO_SIZE = 56UL;
+    // Per-shard RTO state (64 bytes): SRWLOCK@0, Head@8, Count@16
+    const long RTO_SHARD_SRW = 0L;
+    const long RTO_SHARD_HEAD = 8L;
+    const long RTO_SHARD_CNT = 16L;
+    const ulong RTO_SHARD_SIZE = 64UL;
 
     const uint ASSOC_CACHE_SIZE = 4096U;
     const uint ASSOC_CACHE_MASK = 4095U;
 
     internal static nint s_iocp = (nint)0;
-    static nint s_rtoHead = (nint)0;
-    static IoBuf48 s_rtoLock;
-    static int s_rtoLockReady = 0;
+    static nint s_rtoShards = (nint)0;
+    static int s_rtoActive = 0;
     static ulong s_initSrw = 0UL;
     static nint s_assocCache = (nint)0;
     static nint s_cachedAcceptEx = (nint)0;
@@ -341,35 +339,61 @@ static partial class IoReactor {
 #endif
     }
 
-    static void RtoLock() { IoPlat.WinEnterCs(NativeMemory.AddressOf(ref s_rtoLock)); }
-    static void RtoUnlock() { IoPlat.WinLeaveCs(NativeMemory.AddressOf(ref s_rtoLock)); }
+    static nint RtoShardAt(int sh) {
+        int idx = (sh >= 0 && sh < IoConst.ZAN_IO_MAXSHARD) ? sh : 0;
+        return s_rtoShards + (nint)((long)idx * (long)RTO_SHARD_SIZE);
+    }
 
-    static bool RtoClaimLocked(nint op) {
-        nint prev = (nint)0;
-        nint cur = s_rtoHead;
-        while (cur != (nint)0) {
-            nint next = NativeMemory.AsRef<nint>((cur) + (nint)(RTO_NEXT));
-            if (NativeMemory.AsRef<nint>((cur) + (nint)(RTO_OV)) == op) {
-                if (prev != (nint)0) NativeMemory.AsRef<nint>((prev) + (nint)(RTO_NEXT)) = next;
-                else s_rtoHead = next;
-                IoPlat.CFree(cur);
-                return true;
-            }
-            prev = cur;
-            cur = next;
+    static void RtoLinkLocked(nint rsh, nint op) {
+        nint head = NativeMemory.AsRef<nint>((rsh) + (nint)(RTO_SHARD_HEAD));
+        NativeMemory.AsRef<nint>((op) + (nint)(OP_RTO_PREV)) = (nint)0;
+        NativeMemory.AsRef<nint>((op) + (nint)(OP_RTO_NEXT)) = head;
+        if (head != (nint)0) {
+            NativeMemory.AsRef<nint>((head) + (nint)(OP_RTO_PREV)) = op;
         }
-        return false;
+        NativeMemory.AsRef<nint>((rsh) + (nint)(RTO_SHARD_HEAD)) = op;
+        int cnt = NativeMemory.AsRef<int>((rsh) + (nint)(RTO_SHARD_CNT)) + 1;
+        Atomic.StoreAt<int>(rsh + (nint)RTO_SHARD_CNT, cnt, MemoryOrder.Release);
+        Atomic.FetchAdd(ref s_rtoActive, 1, MemoryOrder.AcqRel);
+    }
+
+    static void RtoUnlinkLocked(nint rsh, nint op) {
+        nint prev = NativeMemory.AsRef<nint>((op) + (nint)(OP_RTO_PREV));
+        nint next = NativeMemory.AsRef<nint>((op) + (nint)(OP_RTO_NEXT));
+        if (prev != (nint)0) {
+            NativeMemory.AsRef<nint>((prev) + (nint)(OP_RTO_NEXT)) = next;
+        } else {
+            NativeMemory.AsRef<nint>((rsh) + (nint)(RTO_SHARD_HEAD)) = next;
+        }
+        if (next != (nint)0) {
+            NativeMemory.AsRef<nint>((next) + (nint)(OP_RTO_PREV)) = prev;
+        }
+        NativeMemory.AsRef<nint>((op) + (nint)(OP_RTO_PREV)) = (nint)0;
+        NativeMemory.AsRef<nint>((op) + (nint)(OP_RTO_NEXT)) = (nint)0;
+        int cnt = NativeMemory.AsRef<int>((rsh) + (nint)(RTO_SHARD_CNT)) - 1;
+        Atomic.StoreAt<int>(rsh + (nint)RTO_SHARD_CNT, cnt, MemoryOrder.Release);
+        Atomic.FetchAdd(ref s_rtoActive, -1, MemoryOrder.AcqRel);
     }
 
     internal static long RtoWaitMs(long callerMs) {
+        if (Atomic.Load(ref s_rtoActive, MemoryOrder.Acquire) <= 0 || s_rtoShards == (nint)0) {
+            return callerMs;
+        }
         long now = IoPlat.NowMs();
         long nearest = -1L;
-        RtoLock();
-        for (nint e = s_rtoHead; e != (nint)0; e = NativeMemory.AsRef<nint>((e) + (nint)(RTO_NEXT))) {
-            long due = NativeMemory.AsRef<long>((e) + (nint)(RTO_DUE));
-            if (nearest < 0L || due < nearest) nearest = due;
+        int n = ShardCount();
+        for (int i = 0; i < n; i++) {
+            nint rsh = RtoShardAt(i);
+            if (Atomic.LoadAt<int>(rsh + (nint)RTO_SHARD_CNT, MemoryOrder.Acquire) <= 0) continue;
+            IoPlat.WinAcquireSrw(rsh);
+            for (nint op = NativeMemory.AsRef<nint>((rsh) + (nint)(RTO_SHARD_HEAD));
+                 op != (nint)0;
+                 op = NativeMemory.AsRef<nint>((op) + (nint)(OP_RTO_NEXT))) {
+                long due = NativeMemory.AsRef<long>((op) + (nint)(OP_RTO_DUE));
+                if (nearest < 0L || due < nearest) nearest = due;
+            }
+            IoPlat.WinReleaseSrw(rsh);
         }
-        RtoUnlock();
         if (nearest < 0L) return callerMs;
         long wait = nearest - now;
         if (wait < 0L) wait = 0L;
@@ -378,32 +402,27 @@ static partial class IoReactor {
     }
 
     internal static int RtoTimeoutScan() {
+        if (Atomic.Load(ref s_rtoActive, MemoryOrder.Acquire) <= 0 || s_rtoShards == (nint)0) {
+            return 0;
+        }
         long now = IoPlat.NowMs();
-        for (;;) {
-            nint found = (nint)0;
-            RtoLock();
-            nint prev = (nint)0;
-            nint cur = s_rtoHead;
+        int n = ShardCount();
+        for (int i = 0; i < n; i++) {
+            nint rsh = RtoShardAt(i);
+            if (Atomic.LoadAt<int>(rsh + (nint)RTO_SHARD_CNT, MemoryOrder.Acquire) <= 0) continue;
+            IoPlat.WinAcquireSrw(rsh);
+            nint cur = NativeMemory.AsRef<nint>((rsh) + (nint)(RTO_SHARD_HEAD));
             while (cur != (nint)0) {
-                nint next = NativeMemory.AsRef<nint>((cur) + (nint)(RTO_NEXT));
-                if (NativeMemory.AsRef<long>((cur) + (nint)(RTO_DUE)) <= now) {
-                    if (prev != (nint)0) NativeMemory.AsRef<nint>((prev) + (nint)(RTO_NEXT)) = next;
-                    else s_rtoHead = next;
-                    found = cur;
-                    break;
+                nint next = NativeMemory.AsRef<nint>((cur) + (nint)(OP_RTO_NEXT));
+                if (NativeMemory.AsRef<long>((cur) + (nint)(OP_RTO_DUE)) <= now) {
+                    RtoUnlinkLocked(rsh, cur);
+                    Atomic.StoreAt<int>(cur + (nint)OP_RTO, 2, MemoryOrder.Release);
+                    ulong sock = NativeMemory.AsRef<ulong>((cur) + (nint)(OP_SOCK));
+                    IoPlat.WinCancelIoEx((nint)sock, cur);
                 }
-                prev = cur;
                 cur = next;
             }
-            if (found != (nint)0) {
-                nint op = NativeMemory.AsRef<nint>((found) + (nint)(RTO_OV));
-                Atomic.StoreAt<int>(op + (nint)OP_RTO, 2, MemoryOrder.Release);
-                ulong sock = NativeMemory.AsRef<ulong>((found) + (nint)(RTO_SOCK));
-                IoPlat.WinCancelIoEx((nint)sock, op);
-                IoPlat.CFree(found);
-            }
-            RtoUnlock();
-            if (found == (nint)0) break;
+            IoPlat.WinReleaseSrw(rsh);
         }
         return 0;
     }
@@ -430,12 +449,14 @@ static partial class IoReactor {
             return;
         }
         bool timedOut = false;
-        if (Atomic.LoadAt<int>(op + (nint)OP_RTO, MemoryOrder.Acquire) != 0) {
-            RtoLock();
+        if (Atomic.LoadAt<int>(op + (nint)OP_RTO, MemoryOrder.Acquire) != 0 && s_rtoShards != (nint)0) {
+            int sh = (int)NativeMemory.AsRef<short>((op) + (nint)(OP_SHARD));
+            nint rsh = RtoShardAt(sh);
+            IoPlat.WinAcquireSrw(rsh);
             int rv = NativeMemory.AsRef<int>((op) + (nint)(OP_RTO));
             timedOut = rv == 2;
-            if (rv == 1) RtoClaimLocked(op);
-            RtoUnlock();
+            if (rv == 1) RtoUnlinkLocked(rsh, op);
+            IoPlat.WinReleaseSrw(rsh);
         }
         nint outPtr = NativeMemory.AsRef<nint>((op) + (nint)(OP_OUTN));
         if (outPtr != (nint)0) {
@@ -458,10 +479,12 @@ static partial class IoReactor {
         IoPlat.WsaStartup(0x0202, NativeMemory.AddressOf(ref wsa));
         s_iocp = IoPlat.WinCreateIoCompletionPort((nint)(-1L), (nint)0, 0UL, 0U);
         if (s_iocp == (nint)0) s_broken = 1;
-        if (s_rtoLockReady == 0) {
-            IoPlat.WinInitCs(NativeMemory.AddressOf(ref s_rtoLock));
-            s_rtoLockReady = 1;
+        if (s_rtoShards == (nint)0) {
+            s_rtoShards = IoPlat.CCalloc((ulong)IoConst.ZAN_IO_MAXSHARD, RTO_SHARD_SIZE);
+        } else {
+            IoPlat.CMemset(s_rtoShards, 0, (ulong)IoConst.ZAN_IO_MAXSHARD * RTO_SHARD_SIZE);
         }
+        Atomic.Store(ref s_rtoActive, 0, MemoryOrder.Release);
         if (s_assocCache == (nint)0) {
             s_assocCache = IoPlat.CCalloc((ulong)ASSOC_CACHE_SIZE, 8UL);
         }
@@ -497,11 +520,10 @@ static partial class IoReactor {
         }
         Atomic.Store(ref s_ioCount, 0, MemoryOrder.Release);
         IoDns.ShutdownCleanup();
-        while (s_rtoHead != (nint)0) {
-            nint e = s_rtoHead;
-            s_rtoHead = NativeMemory.AsRef<nint>((e) + (nint)(RTO_NEXT));
-            IoPlat.CFree(e);
+        if (s_rtoShards != (nint)0) {
+            IoPlat.CMemset(s_rtoShards, 0, (ulong)IoConst.ZAN_IO_MAXSHARD * RTO_SHARD_SIZE);
         }
+        Atomic.Store(ref s_rtoActive, 0, MemoryOrder.Release);
         IoPlat.WinAcquireSrw(NativeMemory.AddressOf(ref s_opPoolSrw));
         nint op = s_opPoolHead;
         s_opPoolHead = (nint)0;
@@ -682,7 +704,8 @@ static partial class IoReactor {
         NativeMemory.AsRef<ulong>((op) + (nint)(OP_SOCK)) = s;
         NativeMemory.AsRef<int>((op) + (nint)(OP_INTEREST)) = IoConst.ZAN_IO_READ;
         NativeMemory.AsRef<int>((op) + (nint)(OP_KIND)) = OP_RECV;
-        NativeMemory.AsRef<int>((op) + (nint)(OP_RTO)) = 1;
+        NativeMemory.AsRef<int>((op) + (nint)(OP_RTO)) = (s_rtoShards != (nint)0) ? 1 : 0;
+        NativeMemory.AsRef<long>((op) + (nint)(OP_RTO_DUE)) = IoPlat.NowMs() + (timeoutMs > 0L ? timeoutMs : 0L);
         NativeMemory.AsRef<nint>((op) + (nint)(OP_CO)) = frame;
         NativeMemory.AsRef<nint>((op) + (nint)(OP_STEP)) = step;
         NativeMemory.AsRef<nint>((op) + (nint)(OP_OUTN)) = outN;
@@ -694,36 +717,23 @@ static partial class IoReactor {
         NativeMemory.AsRef<short>((op) + (nint)(OP_SHARD)) = (short)sh;
         CntIncShard(sh);
 
-        RtoLock();
-        nint e = IoPlat.CCalloc(1UL, RTO_SIZE);
-        if (e != (nint)0) {
-            NativeMemory.AsRef<ulong>((e) + (nint)(RTO_SOCK)) = s;
-            NativeMemory.AsRef<nint>((e) + (nint)(RTO_FRAME)) = frame;
-            NativeMemory.AsRef<nint>((e) + (nint)(RTO_STEP)) = step;
-            NativeMemory.AsRef<nint>((e) + (nint)(RTO_OV)) = op;
-            NativeMemory.AsRef<nint>((e) + (nint)(RTO_OUTN)) = outN;
-            NativeMemory.AsRef<long>((e) + (nint)(RTO_DUE)) = IoPlat.NowMs() + (timeoutMs > 0L ? timeoutMs : 0L);
-            NativeMemory.AsRef<nint>((e) + (nint)(RTO_NEXT)) = s_rtoHead;
-            s_rtoHead = e;
-        } else {
-            NativeMemory.AsRef<int>((op) + (nint)(OP_RTO)) = 0;
-        }
-
         IoBuf16 wsaBuf = new IoBuf16();
         nint bp = NativeMemory.AddressOf(ref wsaBuf);
         NativeMemory.AsRef<uint>(bp) = (uint)len;
         NativeMemory.AsRef<nint>((bp) + (nint)(8L)) = buf;
         uint flags = 0U;
         uint got = 0U;
+
+        nint rsh = (s_rtoShards != (nint)0) ? RtoShardAt(sh) : (nint)0;
+        if (rsh != (nint)0) IoPlat.WinAcquireSrw(rsh);
         int r = IoPlat.WsaRecv(s, bp, 1U, NativeMemory.AddressOf(ref got),
                                NativeMemory.AddressOf(ref flags), op, (nint)0);
         if (r == 0) {
 #if ZAN_CO_DRIVER
             if (skip != 0) {
-                RtoClaimLocked(op);
+                if (rsh != (nint)0) IoPlat.WinReleaseSrw(rsh);
                 if (outN != (nint)0) NativeMemory.AsRef<long>(outN) = (long)got;
                 OpFree(op);
-                RtoUnlock();
                 Atomic.FetchAdd(ref s_syncInline, 1, MemoryOrder.Relaxed);
                 if (step != (nint)0) IoPlat.WakeCo(frame, step);
                 CntDecShard(sh);
@@ -732,13 +742,21 @@ static partial class IoReactor {
 #else
             _ = skip;
 #endif
-            RtoUnlock();
+            if (rsh != (nint)0) {
+                RtoLinkLocked(rsh, op);
+                IoPlat.WinReleaseSrw(rsh);
+            }
             return;
         }
         if (IoPlat.WsaGetLastError() == IoConst.WSA_IO_PENDING) {
-            RtoUnlock();
+            if (rsh != (nint)0) {
+                RtoLinkLocked(rsh, op);
+                IoPlat.WinReleaseSrw(rsh);
+            }
             return;
         }
+        NativeMemory.AsRef<int>((op) + (nint)(OP_RTO)) = 0;
+        if (rsh != (nint)0) IoPlat.WinReleaseSrw(rsh);
         if (outN != (nint)0) NativeMemory.AsRef<long>(outN) = 0L;
 #if ZAN_CO_DRIVER
         nint port = IoShard(sh);
@@ -746,14 +764,10 @@ static partial class IoReactor {
         nint port = s_iocp;
 #endif
         if (IoPlat.WinPostQueuedCompletionStatus(port, 0U, s, op) == 0) {
-            RtoClaimLocked(op);
             OpFree(op);
-            RtoUnlock();
             if (step != (nint)0) IoPlat.WakeCo(frame, step);
             CntDecShard(sh);
-            return;
         }
-        RtoUnlock();
     }
 
     [Export("zan_io_accept_co")]

@@ -277,14 +277,14 @@ static void emit_async_method_ir(zan_irgen_t *g, method_body_work_t *w) {
   if (g->rt_co_frame_alloc) {
     raw = zan_call2(g->builder, g->rt_co_frame_alloc_type, g->rt_co_frame_alloc,
                     &fsize, 1, "frame.raw");
+    zan_irgen_emit_oom_check(g, ramp_fn, raw);
+    emit_rt_alloc_add(g, fsize);
   } else {
     LLVMTypeRef malloc_ty = LLVMGlobalGetValueType(g->fn_malloc);
     raw =
         zan_call2(g->builder, malloc_ty, g->fn_malloc, &fsize, 1, "frame.raw");
-  }
-  zan_irgen_emit_oom_check(g, ramp_fn, raw);
-  emit_rt_alloc_add(g, fsize);
-  {
+    zan_irgen_emit_oom_check(g, ramp_fn, raw);
+    emit_rt_alloc_add(g, fsize);
     LLVMTypeRef i8ptr0 = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
     LLVMTypeRef memset_ty =
         LLVMFunctionType(i8ptr0,
@@ -623,9 +623,9 @@ static void emit_async_method_ir(zan_irgen_t *g, method_body_work_t *w) {
       g->builder,
       LLVMConstNull(LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0)),
       get_async_child_ptr(g));
-  LLVMValueRef clear_edge_args[] = {get_async_self_i8(g), LLVMConstNull(i8ptr)};
-  emit_task_runtime_call(g, "zan_task_child", LLVMVoidTypeInContext(g->ctx),
-                         clear_edge_args, 2);
+  LLVMValueRef clear_edge_args[] = {get_async_self_i8(g)};
+  emit_task_runtime_call(g, "zan_co_task_clear_child",
+                         LLVMVoidTypeInContext(g->ctx), clear_edge_args, 1);
 
   LLVMValueRef cancel_ptr = get_async_cancel_ptr(g);
   LLVMValueRef cancel_val =

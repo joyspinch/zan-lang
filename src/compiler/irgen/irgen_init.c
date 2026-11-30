@@ -404,12 +404,12 @@ zan_status_t zan_irgen_init(zan_irgen_t *g, zan_arena_t *arena,
   g->rt_co_poll = LLVMAddFunction(g->mod, "zan_co_poll", g->rt_co_poll_type);
   g->rt_co_frame_alloc_type = LLVMFunctionType(
       i8ptr, (LLVMTypeRef[]){LLVMInt64TypeInContext(g->ctx)}, 1, 0);
-  g->rt_co_frame_alloc = LLVMAddFunction(g->mod, "__zan_co_frame_alloc",
+  g->rt_co_frame_alloc = LLVMAddFunction(g->mod, "__zan_co_frame_alloc_fast",
                                          g->rt_co_frame_alloc_type);
   g->rt_co_frame_free_type = LLVMFunctionType(LLVMVoidTypeInContext(g->ctx),
                                               (LLVMTypeRef[]){i8ptr}, 1, 0);
-  g->rt_co_frame_free =
-      LLVMAddFunction(g->mod, "__zan_co_frame_free", g->rt_co_frame_free_type);
+  g->rt_co_frame_free = LLVMAddFunction(g->mod, "__zan_co_frame_free_fast",
+                                        g->rt_co_frame_free_type);
   g->rt_co_sched_init_type =
       LLVMFunctionType(LLVMVoidTypeInContext(g->ctx), NULL, 0, 0);
   g->rt_co_sched_init =
@@ -901,9 +901,38 @@ zan_status_t zan_irgen_init(zan_irgen_t *g, zan_arena_t *arena,
       LLVMBuildRetVoid(g->builder);
     }
     if (!g->target_is_wasm) {
+      LLVMTypeRef release_ty =
+          LLVMFunctionType(voidt, (LLVMTypeRef[]){i8ptr}, 1, 0);
+      LLVMValueRef free_prefixed_fn = LLVMAddFunction(
+          g->mod, "__zan_co_frame_free_prefixed_stub", release_ty);
+      LLVMSetLinkage(free_prefixed_fn, LLVMInternalLinkage);
+      {
+        LLVMBasicBlockRef fbb = LLVMAppendBasicBlockInContext(
+            g->ctx, free_prefixed_fn, "entry");
+        LLVMBasicBlockRef fnon = LLVMAppendBasicBlockInContext(
+            g->ctx, free_prefixed_fn, "nonnull");
+        LLVMBasicBlockRef fret = LLVMAppendBasicBlockInContext(
+            g->ctx, free_prefixed_fn, "ret");
+        LLVMPositionBuilderAtEnd(g->builder, fbb);
+        LLVMValueRef fp = LLVMGetParam(free_prefixed_fn, 0);
+        LLVMValueRef fnull = LLVMBuildIsNull(g->builder, fp, "f.null");
+        LLVMBuildCondBr(g->builder, fnull, fret, fnon);
+        LLVMPositionBuilderAtEnd(g->builder, fnon);
+        LLVMValueRef base = LLVMBuildInBoundsGEP2(
+            g->builder, LLVMInt8TypeInContext(g->ctx), fp,
+            (LLVMValueRef[]){LLVMConstInt(i64t, (uint64_t)-16, 1)}, 1, "base");
+        zan_call2(g->builder, release_ty, g->fn_free, &base, 1, "");
+        LLVMBuildBr(g->builder, fret);
+        LLVMPositionBuilderAtEnd(g->builder, fret);
+        LLVMBuildRetVoid(g->builder);
+      }
       {
         LLVMBasicBlockRef bb = LLVMAppendBasicBlockInContext(
             g->ctx, g->rt_co_frame_alloc, "entry");
+        LLVMBasicBlockRef ok_bb = LLVMAppendBasicBlockInContext(
+            g->ctx, g->rt_co_frame_alloc, "ok");
+        LLVMBasicBlockRef oom_bb = LLVMAppendBasicBlockInContext(
+            g->ctx, g->rt_co_frame_alloc, "oom");
         LLVMPositionBuilderAtEnd(g->builder, bb);
         LLVMValueRef sz = LLVMGetParam(g->rt_co_frame_alloc, 0);
         LLVMValueRef zero = LLVMConstInt(i64t, 0, 0);
@@ -912,23 +941,63 @@ zan_status_t zan_irgen_init(zan_irgen_t *g, zan_arena_t *arena,
             zan_icmp(g->builder, LLVMIntEQ, sz, zero, "sz.zero");
         LLVMValueRef alloc_sz =
             LLVMBuildSelect(g->builder, is_zero, one, sz, "alloc.sz");
+        LLVMValueRef total_sz = LLVMBuildAdd(
+            g->builder, alloc_sz, LLVMConstInt(i64t, 16, 0), "total.sz");
         LLVMTypeRef calloc_ty =
             LLVMFunctionType(i8ptr, (LLVMTypeRef[]){i64t, i64t}, 2, 0);
         LLVMValueRef calloc_fn = LLVMGetNamedFunction(g->mod, "calloc");
         if (!calloc_fn)
           calloc_fn = LLVMAddFunction(g->mod, "calloc", calloc_ty);
-        LLVMValueRef ptr = zan_call2(g->builder, calloc_ty, calloc_fn,
-                                     (LLVMValueRef[]){one, alloc_sz}, 2,
-                                     "frame");
-        LLVMBuildRet(g->builder, ptr);
+        LLVMValueRef raw = zan_call2(g->builder, calloc_ty, calloc_fn,
+                                     (LLVMValueRef[]){one, total_sz}, 2,
+                                     "frame.raw");
+        LLVMValueRef is_null = LLVMBuildIsNull(g->builder, raw, "raw.null");
+        LLVMBuildCondBr(g->builder, is_null, oom_bb, ok_bb);
+        LLVMPositionBuilderAtEnd(g->builder, ok_bb);
+        LLVMTypeRef i32p = LLVMPointerType(i32t, 0);
+        LLVMBuildStore(g->builder, LLVMConstInt(i32t, 0x5A434F46U, 0),
+                       LLVMBuildBitCast(g->builder, raw, i32p, "magic.p"));
+        LLVMValueRef frame = LLVMBuildInBoundsGEP2(
+            g->builder, LLVMInt8TypeInContext(g->ctx), raw,
+            (LLVMValueRef[]){LLVMConstInt(i64t, 16, 0)}, 1, "frame");
+        LLVMBuildRet(g->builder, frame);
+        LLVMPositionBuilderAtEnd(g->builder, oom_bb);
+        LLVMBuildRet(g->builder, LLVMConstNull(i8ptr));
       }
       {
         LLVMBasicBlockRef bb = LLVMAppendBasicBlockInContext(
             g->ctx, g->rt_co_frame_free, "entry");
+        LLVMBasicBlockRef chk_bb = LLVMAppendBasicBlockInContext(
+            g->ctx, g->rt_co_frame_free, "chk");
+        LLVMBasicBlockRef fast_bb = LLVMAppendBasicBlockInContext(
+            g->ctx, g->rt_co_frame_free, "fast");
+        LLVMBasicBlockRef retire_bb = LLVMAppendBasicBlockInContext(
+            g->ctx, g->rt_co_frame_free, "retire");
+        LLVMBasicBlockRef ret_bb = LLVMAppendBasicBlockInContext(
+            g->ctx, g->rt_co_frame_free, "ret");
         LLVMPositionBuilderAtEnd(g->builder, bb);
         LLVMValueRef frame = LLVMGetParam(g->rt_co_frame_free, 0);
-        LLVMTypeRef release_ty =
-            LLVMFunctionType(voidt, (LLVMTypeRef[]){i8ptr}, 1, 0);
+        LLVMValueRef fnull = LLVMBuildIsNull(g->builder, frame, "frame.null");
+        LLVMBuildCondBr(g->builder, fnull, ret_bb, chk_bb);
+        LLVMPositionBuilderAtEnd(g->builder, chk_bb);
+        LLVMValueRef flag_i8 = LLVMBuildInBoundsGEP2(
+            g->builder, LLVMInt8TypeInContext(g->ctx), frame,
+            (LLVMValueRef[]){LLVMConstInt(i64t, (uint64_t)-12, 1)}, 1,
+            "flag.i8");
+        LLVMValueRef flags = LLVMBuildLoad2(
+            g->builder, i32t,
+            LLVMBuildBitCast(g->builder, flag_i8, LLVMPointerType(i32t, 0),
+                             "flag.p"),
+            "flags");
+        LLVMValueRef tracked = LLVMBuildAnd(
+            g->builder, flags, LLVMConstInt(i32t, 0x80000000U, 0), "tracked");
+        LLVMValueRef is_fast = zan_icmp(g->builder, LLVMIntEQ, tracked,
+                                        LLVMConstInt(i32t, 0, 0), "is.fast");
+        LLVMBuildCondBr(g->builder, is_fast, fast_bb, retire_bb);
+        LLVMPositionBuilderAtEnd(g->builder, fast_bb);
+        zan_call2(g->builder, release_ty, free_prefixed_fn, &frame, 1, "");
+        LLVMBuildBr(g->builder, ret_bb);
+        LLVMPositionBuilderAtEnd(g->builder, retire_bb);
         LLVMTypeRef retire_ty = LLVMFunctionType(
             voidt, (LLVMTypeRef[]){i8ptr, LLVMPointerType(release_ty, 0)}, 2,
             0);
@@ -936,7 +1005,9 @@ zan_status_t zan_irgen_init(zan_irgen_t *g, zan_arena_t *arena,
         if (!retire_fn)
           retire_fn = LLVMAddFunction(g->mod, "zan_task_retire", retire_ty);
         zan_call2(g->builder, retire_ty, retire_fn,
-                  (LLVMValueRef[]){frame, g->fn_free}, 2, "");
+                  (LLVMValueRef[]){frame, free_prefixed_fn}, 2, "");
+        LLVMBuildBr(g->builder, ret_bb);
+        LLVMPositionBuilderAtEnd(g->builder, ret_bb);
         LLVMBuildRetVoid(g->builder);
       }
     }

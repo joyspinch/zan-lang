@@ -23,6 +23,8 @@ size_t zan_co_pending(void);
 
 void *__zan_co_frame_alloc(size_t size);
 void __zan_co_frame_free(void *frame);
+void *__zan_co_frame_alloc_fast(size_t size);
+void __zan_co_frame_free_fast(void *frame);
 
 /* Public handles are generations; internal scheduler/child values are frames.
  */
@@ -30,6 +32,12 @@ void zan_task_frame_config(void *frame, const volatile int *done,
                            volatile int *cancel);
 void zan_task_frame_allocator(void *frame, void (*release)(void *));
 void zan_task_child(void *parent, void *child);
+void zan_co_task_inherit(void *parent, void *child);
+void zan_co_task_child(void *parent, void *child);
+void zan_co_task_clear_child(void *parent);
+uint64_t zan_co_task_register(void *frame, const volatile int *done,
+                              volatile int *cancel);
+int zan_task_profile_active(void);
 void zan_task_cancel(uint64_t token);
 void zan_task_frame_cancel(void *frame);
 uint64_t zan_task_register(void *frame, const volatile int *done);

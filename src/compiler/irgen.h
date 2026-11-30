@@ -974,6 +974,7 @@ struct zan_irgen {
   bool target_is_ios;   /* iOS 平台生命周期与 UIKit 代理适配 */
   bool target_is_wasm;  /* WebAssembly 原生异常处理模式标记 */
   bool external_async_executor;
+  bool suppress_task_token; /* 裸 Task.Spawn/Run 语句丢弃句柄时跳过任务注册 */
   bool mf_native; /* 本机宿主平台构建标记 (x64/arm64) */
 
   char prefix_cache[128][64];

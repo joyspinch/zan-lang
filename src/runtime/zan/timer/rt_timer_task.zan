@@ -435,6 +435,11 @@ static class RtTimerTask {
         Atomic.Store(ref s_profileEnabled, 1, MemoryOrder.Relaxed);
     }
 
+    [Export("zan_task_profile_active")]
+    public static int ProfileActive() {
+        return Atomic.Load(ref s_profileEnabled, MemoryOrder.Acquire);
+    }
+
     [Export("zan_task_profile_alloc_add")]
     public static void ProfileAllocAdd(long bytes) {
         if (Atomic.Load(ref s_profileEnabled, MemoryOrder.Relaxed) != 0 && bytes > 0L) {
@@ -524,6 +529,7 @@ static class RtTimerTask {
 
     [Export("zan_task_profile_checkpoint")]
     public static void ProfileCheckpoint(nint frame) {
+        if (Atomic.Load(ref s_profileCount, MemoryOrder.Acquire) == 0UL) return;
         nint slice = GetProfileSlice();
         if (slice == (nint)0 || NativeMemory.Read<nint>(slice + (nint)TaskOff.SL_FRAME) != frame) return;
         nint prof = NativeMemory.Read<nint>(slice + (nint)TaskOff.SL_PROFILE);
@@ -841,6 +847,39 @@ static class RtTimerTask {
         TaskUnlock(sh);
     }
 
+#if WASM32
+    const long CO_HDR_DONE = 20L;
+    const long CO_HDR_CANCEL = 64L;
+    const long CO_HDR_DISCARD = 72L;
+#else
+    const long CO_HDR_DONE = 20L;
+    const long CO_HDR_CANCEL = 92L;
+    const long CO_HDR_DISCARD = 104L;
+#endif
+    const uint ZAN_CO_FRAME_MAGIC = 0x5A434F46U;
+    const uint ZAN_CO_FRAME_TRACKED = 0x80000000U;
+
+    static bool FrameHasPrefix(nint frame) {
+        return frame != (nint)0 && NativeMemory.Read<uint>(frame - (nint)16) == ZAN_CO_FRAME_MAGIC;
+    }
+
+    static bool FrameIsTracked(nint frame) {
+        return FrameHasPrefix(frame) &&
+               (NativeMemory.Read<uint>(frame - (nint)12) & ZAN_CO_FRAME_TRACKED) != 0U;
+    }
+
+    static void FrameEnsureTracked(nint frame, nint done, nint cancel) {
+        if (!FrameHasPrefix(frame)) {
+            FrameConfig(frame, done, cancel);
+            return;
+        }
+        uint cls = NativeMemory.Read<uint>(frame - (nint)12);
+        if ((cls & ZAN_CO_FRAME_TRACKED) == 0U) {
+            NativeMemory.Write<uint>(frame - (nint)12, cls | ZAN_CO_FRAME_TRACKED);
+            FrameConfig(frame, done, cancel);
+        }
+    }
+
     [Export("zan_task_discard")]
     public static void TaskDiscard(nint frame) {
         nint sh = ShardOf(frame);
@@ -848,15 +887,55 @@ static class RtTimerTask {
         nint entry = TaskFrame(sh, frame);
         if (entry == (nint)0 ||
             NativeMemory.Read<ulong>(entry + (nint)TaskOff.E_GEN) != 0UL ||
-            NativeMemory.Read<ulong>(entry + (nint)TaskOff.E_PINS) == 0UL ||
-            NativeMemory.Read<nint>(entry + (nint)TaskOff.E_DISCARD) == (nint)0) {
+            NativeMemory.Read<ulong>(entry + (nint)TaskOff.E_PINS) == 0UL) {
             TaskUnlock(sh);
             RtPlat.CAbort();
         }
         nint discard = NativeMemory.Read<nint>(entry + (nint)TaskOff.E_DISCARD);
-        NativeMemory.Write<nint>(entry + (nint)TaskOff.E_DISCARD, (nint)0);
+        if (discard != (nint)0) {
+            NativeMemory.Write<nint>(entry + (nint)TaskOff.E_DISCARD, (nint)0);
+        } else if (FrameHasPrefix(frame)) {
+            discard = NativeMemory.Read<nint>(frame + (nint)CO_HDR_DISCARD);
+            if (discard != (nint)0) {
+                NativeMemory.Write<nint>(frame + (nint)CO_HDR_DISCARD, (nint)0);
+            }
+        }
+        if (discard == (nint)0) {
+            TaskUnlock(sh);
+            RtPlat.CAbort();
+        }
         TaskUnlock(sh);
         NativeMemory.InvokeVoidWithCC<nint>("c", discard, frame);
+    }
+
+    [Export("zan_co_task_register")]
+    public static ulong CoTaskRegister(nint frame, nint done, nint cancel) {
+        FrameEnsureTracked(frame, done, cancel);
+        return TaskRegister(frame, done);
+    }
+
+    [Export("zan_co_task_inherit")]
+    public static void CoTaskInherit(nint parent, nint child) {
+        if (parent == (nint)0 || child == (nint)0) return;
+        if (FrameHasPrefix(parent) && !FrameIsTracked(parent)) return;
+        FrameEnsureTracked(child, child + (nint)CO_HDR_DONE, child + (nint)CO_HDR_CANCEL);
+    }
+
+    [Export("zan_co_task_child")]
+    public static void CoTaskChild(nint parent, nint child) {
+        if (parent == (nint)0) return;
+        if (FrameHasPrefix(parent) && !FrameIsTracked(parent)) return;
+        if (child != (nint)0) {
+            FrameEnsureTracked(child, child + (nint)CO_HDR_DONE, child + (nint)CO_HDR_CANCEL);
+        }
+        TaskChild(parent, child);
+    }
+
+    [Export("zan_co_task_clear_child")]
+    public static void CoTaskClearChild(nint parent) {
+        if (parent == (nint)0) return;
+        if (FrameHasPrefix(parent) && !FrameIsTracked(parent)) return;
+        TaskChild(parent, (nint)0);
     }
 
     [Export("zan_task_register")]

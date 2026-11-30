@@ -26,6 +26,7 @@ typedef struct {
 #define CO_NOTIFIED 4LL
 #define CO_DEAD 8LL
 #define CO_SELFQ 16LL
+#define CO_FAST_DEAD 32LL
 
 /* zan_co_task_t / zan_co_task 由 rt_co.h 声明 */
 
@@ -737,12 +738,70 @@ static void co_frame_recycle(void *frame) {
   /* Only allocator-registered payloads reach this callback. */
   if (pfx->magic != ZAN_CO_FRAME_MAGIC)
     abort();
-  uint32_t c = pfx->class_idx;
+  uint32_t c = pfx->class_idx & 0xFFU;
   if (c < ZAN_CO_FRAME_CLASSES &&
       t_co_frame_pool[c].count < ZAN_CO_FRAME_POOL_CAP) {
     t_co_frame_pool[c].frames[t_co_frame_pool[c].count++] = pfx;
   } else {
     free(pfx);
+  }
+}
+
+void *__zan_co_frame_alloc_fast(size_t size) {
+  size_t req = size ? size : 1;
+  if (req > SIZE_MAX - sizeof(zan_co_frame_prefix_t))
+    return NULL;
+  uint32_t c = co_frame_size_class(req);
+  size_t alloc_sz = (c < ZAN_CO_FRAME_CLASSES) ? g_co_frame_class_sz[c] : req;
+  size_t total_sz = sizeof(zan_co_frame_prefix_t) + alloc_sz;
+
+  zan_co_frame_prefix_t *pfx = NULL;
+  if (c < ZAN_CO_FRAME_CLASSES && t_co_frame_pool[c].count > 0) {
+    pfx = (zan_co_frame_prefix_t *)t_co_frame_pool[c]
+              .frames[--t_co_frame_pool[c].count];
+  } else {
+    pfx = (zan_co_frame_prefix_t *)malloc(total_sz);
+    if (!pfx)
+      return NULL;
+  }
+  memset(pfx, 0, sizeof(zan_co_frame_prefix_t) + req);
+  pfx->magic = ZAN_CO_FRAME_MAGIC;
+  pfx->class_idx = c;
+  pfx->actual_sz = req;
+  void *frame = (void *)(pfx + 1);
+  if (zan_task_profile_active()) {
+    pfx->class_idx = c | 0x80000000U;
+    zan_task_frame_config(frame, (const volatile int *)((char *)frame + 20),
+                          (volatile int *)((char *)frame + 92));
+  }
+  return frame;
+}
+
+void __zan_co_frame_free_fast(void *frame) {
+  if (!frame)
+    return;
+  zan_co_fhdr *h = co_hdr(frame);
+  for (;;) {
+    long long s = __atomic_load_n(&h->sched, __ATOMIC_ACQUIRE);
+    if (s & CO_DEAD)
+      return;
+    if (s & (CO_QUEUED | CO_RUNNING)) {
+      if (__atomic_compare_exchange_n(&h->sched, &s, s | CO_DEAD | CO_FAST_DEAD,
+                                      0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return;
+      continue;
+    }
+    if (__atomic_compare_exchange_n(&h->sched, &s, CO_DEAD | CO_FAST_DEAD, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      break;
+  }
+  zan_co_frame_prefix_t *pfx = (zan_co_frame_prefix_t *)frame - 1;
+  if (pfx->magic != ZAN_CO_FRAME_MAGIC)
+    abort();
+  if ((pfx->class_idx & 0x80000000U) == 0U) {
+    co_frame_recycle(frame);
+  } else {
+    zan_task_retire(frame, co_frame_recycle);
   }
 }
 

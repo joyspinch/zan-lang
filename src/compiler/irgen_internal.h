@@ -841,10 +841,11 @@ LLVMValueRef emit_expr_call(zan_irgen_t *g, zan_ast_node_t *expr,
 
 /* --- From irgen_call_async.c (2 functions) --- */
 LLVMValueRef emit_detach_async_call(zan_irgen_t *g, LLVMValueRef sub,
-                                    bool keep_result, bool is_explicit_spawn);
+                                    bool keep_result, bool is_explicit_spawn,
+                                    bool need_token);
 LLVMValueRef emit_task_action_run(zan_irgen_t *g, LLVMValueRef lv,
                                   zan_ast_node_t *sub_arg,
-                                  local_scope_t *locals);
+                                  local_scope_t *locals, bool need_token);
 
 /* --- From irgen_call_builtins.c (1 functions) --- */
 LLVMValueRef emit_builtin_call_intercept(zan_irgen_t *g, zan_ast_node_t *expr,

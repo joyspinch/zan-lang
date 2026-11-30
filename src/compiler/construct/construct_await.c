@@ -1534,6 +1534,11 @@ LLVMValueRef emit_expr_await_expr(zan_irgen_t *g, zan_ast_node_t *expr,
        * 交调度器，深的同步完成递归不会吃穿 worker 的原生栈。 */
       LLVMPositionBuilderAtEnd(g->builder, prep_bb);
       di_set_loc(g, expr->loc);
+      {
+        LLVMValueRef inherit_args[] = {get_async_self_i8(g), sub_i8};
+        emit_task_runtime_call(g, "zan_co_task_inherit",
+                               LLVMVoidTypeInContext(g->ctx), inherit_args, 2);
+      }
       LLVMTypeRef hdr_i64 = LLVMInt64TypeInContext(g->ctx);
       LLVMBasicBlockRef inl_bb =
           LLVMAppendBasicBlockInContext(g->ctx, fn, "await.inline");
@@ -1609,7 +1614,14 @@ LLVMValueRef emit_expr_await_expr(zan_irgen_t *g, zan_ast_node_t *expr,
           LLVMBuildAdd(g->builder, depth, LLVMConstInt(i32, 1, 0),
                        "co.depth.in"),
           depth_p);
-      zan_call2(g->builder, g->co_step_type, sub_resume, &sub_i8, 1, "");
+      if (!g->target_is_wasm && g->external_async_executor &&
+          LLVMGetNamedFunction(g->mod, "zan_task_profile_begin")) {
+        LLVMValueRef prof_args[] = {sub_i8, sub_resume};
+        emit_task_runtime_call(g, "zan_task_run_profiled",
+                               LLVMVoidTypeInContext(g->ctx), prof_args, 2);
+      } else {
+        zan_call2(g->builder, g->co_step_type, sub_resume, &sub_i8, 1, "");
+      }
       LLVMBuildStore(g->builder, depth, depth_p);
       LLVMValueRef release = LLVMBuildAtomicCmpXchg(
           g->builder, sched_p, LLVMConstInt(hdr_i64, ZAN_CO_RUNNING_BIT, 0),
@@ -1675,8 +1687,8 @@ LLVMValueRef emit_expr_await_expr(zan_irgen_t *g, zan_ast_node_t *expr,
       zan_store_fit(g, sub_i8, sub_slot);
       zan_store_fit(g, sub_i8, get_async_child_ptr(g));
       LLVMValueRef edge_args[] = {get_async_self_i8(g), sub_i8};
-      emit_task_runtime_call(g, "zan_task_child", LLVMVoidTypeInContext(g->ctx),
-                             edge_args, 2);
+      emit_task_runtime_call(g, "zan_co_task_child",
+                             LLVMVoidTypeInContext(g->ctx), edge_args, 2);
       zan_store_fit(g, LLVMConstInt(i32, (unsigned)k, 0),
                     get_async_state_ptr(g));
       LLVMValueRef self_int = get_async_self_int(g, ptr_int_ty);
@@ -1693,10 +1705,9 @@ LLVMValueRef emit_expr_await_expr(zan_irgen_t *g, zan_ast_node_t *expr,
       di_set_loc(g, expr->loc);
       zan_store_fit(g, LLVMConstNull(i8ptr), get_async_child_ptr(g));
       {
-        LLVMValueRef unedge_args[] = {get_async_self_i8(g),
-                                      LLVMConstNull(i8ptr)};
-        emit_task_runtime_call(g, "zan_task_child",
-                               LLVMVoidTypeInContext(g->ctx), unedge_args, 2);
+        LLVMValueRef unedge_args[] = {get_async_self_i8(g)};
+        emit_task_runtime_call(g, "zan_co_task_clear_child",
+                               LLVMVoidTypeInContext(g->ctx), unedge_args, 1);
       }
       LLVMBuildBr(g->builder, cont_bb);
 

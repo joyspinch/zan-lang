@@ -896,6 +896,34 @@ public partial class HttpClient : IDisposable {
         return stream;
     }
 
+    private bool TryBuildFastRequestView(string method, string path, string body,
+                                         PooledHttpConnection channel, out StringView view) {
+        if ((body == null || body.Length == 0) && this.cachedKeepAliveTail != null
+            && this.defaultHeaders.Count == 0 && this.callPolicy == null
+            && this.jar == null && (this.traceParent == null || this.traceParent.Length == 0)
+            && Activity.Current == null) {
+            bool methodOk = (method == "GET" || method == "POST" || method == "HEAD"
+                || method == "PUT" || method == "DELETE") || HttpClient.IsMethodSafe(method);
+            if (!methodOk || !this.hostSafe || !HttpClient.IsRequestTargetSafe(path)) {
+                throw new HttpRequestException("invalid HTTP method, host or request target");
+            }
+            int ml = method.Length;
+            int pl = path.Length;
+            int tl = this.cachedKeepAliveTail.Length;
+            int total = ml + 1 + pl + tl;
+            byte[] buf = channel.EnsureReqScratch(total);
+            nint dst = (nint)buf;
+            NativeMemory.Copy(dst, (nint)method, ml);
+            buf[ml] = 32;
+            NativeMemory.Copy(dst + (nint)(ml + 1), (nint)path, pl);
+            NativeMemory.Copy(dst + (nint)(ml + 1 + pl), (nint)this.cachedKeepAliveTail, tl);
+            view = new StringView(dst, total);
+            return true;
+        }
+        view = StringView.Empty();
+        return false;
+    }
+
     // 发送请求并返回解析后的响应，使调用者可以看到
     // 状态行和头部，而不只是正文：来自网关的 502
     // 与一个负载古怪的 200 响应本来无法区分。
@@ -915,7 +943,7 @@ public partial class HttpClient : IDisposable {
         bool needContentDecode = false;
         while (true) {
             bool hasPermit = false;
-            PooledHttpConnection channel = requestPool.TryRentOrPermitSync(out hasPermit);
+            PooledHttpConnection channel = requestPool.TryRentOrPermitSync(out hasPermit, retryStale);
             if (channel == null && !hasPermit) {
                 try {
                     channel = await requestPool.RentOrPermitAsync(this.ConnectBudget());
@@ -940,12 +968,16 @@ public partial class HttpClient : IDisposable {
             HttpDeadlineToken watch = null;
             bool keep = false;
             try {
-                string req = this.BuildRequest(method, path, body, false);
+                string reqOwned = null;
+                StringView reqView;
+                if (!this.TryBuildFastRequestView(method, path, body, channel, out reqView)) {
+                    reqOwned = this.BuildRequest(method, path, body, false);
+                    reqView = StringView.FromString(reqOwned);
+                }
                 watch = HttpDeadline.Rearm(channel.deadlineWatch, channel.conn.Sock(),
                     this.WriteBudget(), this.TotalBudget());
                 channel.deadlineWatch = watch;
                 int sent = 0;
-                StringView reqView = StringView.FromString(req);
                 if (channel.tls != null) {
                     long syncRes = channel.tls.TrySendViewSyncRaw(reqView);
                     if (syncRes >= 0L) {
@@ -978,69 +1010,74 @@ public partial class HttpClient : IDisposable {
                     }
                     sent = totalSent;
                 }
-                if (sent != reqView.length) {
+                bool writeOk = sent == reqView.length;
+                if (!writeOk) {
                     if (HttpDeadline.Expired(watch)) { this.FailTimeout(); }
-                    throw new HttpRequestException("request write failed");
+                    if (!reused || !retryStale) {
+                        throw new HttpRequestException("request write failed");
+                    }
                 }
 
-                HttpFramer fr = channel.framer;
-                HttpDeadline.Touch(watch, this.ReadBudget());
-                int he = 0;
-                string head = "";
-                HttpResponse resp = null;
-                while (true) {
-                    if (!fr.TryReadHeadSync(65536, false, out he)) {
-                        he = await fr.ReadHeadContinue(65536);
-                    }
-                    if (he == 0) { resp = null; break; }
-                    if (he < 0) {
-                        throw new HttpRequestException("response header block exceeds 65536 bytes");
-                    }
-                    head = fr.Head(he);
-                    resp = HttpResponse.Parse(head);
-                    if (resp.statusCode < 100) {
-                        throw new HttpRequestException("response framing malformed");
-                    }
-                    if (resp.statusCode >= 200 || resp.statusCode == 101) { break; }
-                    fr.Consume(he);
-                }
-                if (resp == null) {
-                    if (!reused || !retryStale) { this.FailMissingResponse(watch); }
-                } else {
-                    int limit = 67108864;
-                    if (HttpClient.ResponseHasNoBody(resp, method)) {
+                if (writeOk) {
+                    HttpFramer fr = channel.framer;
+                    HttpDeadline.Touch(watch, this.ReadBudget());
+                    int he = 0;
+                    HttpResponse resp = null;
+                    while (true) {
+                        if (!fr.TryReadHeadSync(65536, false, out he)) {
+                            he = await fr.ReadHeadContinue(65536);
+                        }
+                        if (he == 0) { resp = null; break; }
+                        if (he < 0) {
+                            throw new HttpRequestException("response header block exceeds 65536 bytes");
+                        }
+                        resp = HttpResponse.ParseView(fr.HeadView(he));
+                        if (resp.statusCode < 100) {
+                            throw new HttpRequestException("response framing malformed");
+                        }
+                        if (resp.statusCode >= 200 || resp.statusCode == 101) { break; }
                         fr.Consume(he);
-                    } else {
-                        if (resp.framingChunked || resp.framingHasLength) {
-                            int state;
-                            if (!fr.TryReadResponseBodySync(resp, he, limit, out state)) {
-                                state = await fr.ReadResponseBody(resp, he, limit);
-                            }
-                            if (state == -1) {
-                                if (HttpDeadline.Expired(watch)) { this.FailTimeout(); }
-                                throw new HttpRequestException(
-                                    "connection closed in the middle of the response body");
-                            }
-                            if (state == 413) { HttpClient.FailResponseLimit(limit); }
-                            if (state != 0) {
-                                throw new HttpRequestException("malformed chunked response body");
-                            }
-                            fr.Consume(fr.RequestBytes());
-                        } else {
-                            await this.ReadEofBody(fr, he, limit, resp);
-                        }
-                        string ce = resp.GetHeader("Content-Encoding");
-                        if (ce == null || ce.Length == 0) {
-                            resp.bodyBytesLen = 0;
-                        } else {
-                            needContentDecode = true;
-                        }
                     }
-                    if (HttpDeadline.Expired(watch)) { this.FailTimeout(); }
-                    this.AbsorbCookies(path, head);
-                    keep = HttpClient.CanReuseResponse(resp, method) && fr.Pending() == 0;
-                    readyResp = resp;
-                    break;
+                    if (resp == null) {
+                        if (!reused || !retryStale) { this.FailMissingResponse(watch); }
+                    } else {
+                        int limit = 67108864;
+                        if (HttpClient.ResponseHasNoBody(resp, method)) {
+                            fr.Consume(he);
+                        } else {
+                            if (resp.framingChunked || resp.framingHasLength) {
+                                int state;
+                                if (!fr.TryReadResponseBodySync(resp, he, limit, out state)) {
+                                    state = await fr.ReadResponseBody(resp, he, limit);
+                                }
+                                if (state == -1) {
+                                    if (HttpDeadline.Expired(watch)) { this.FailTimeout(); }
+                                    throw new HttpRequestException(
+                                        "connection closed in the middle of the response body");
+                                }
+                                if (state == 413) { HttpClient.FailResponseLimit(limit); }
+                                if (state != 0) {
+                                    throw new HttpRequestException("malformed chunked response body");
+                                }
+                                fr.Consume(fr.RequestBytes());
+                            } else {
+                                await this.ReadEofBody(fr, he, limit, resp);
+                            }
+                            string ce = resp.GetHeader("Content-Encoding");
+                            if (ce == null || ce.Length == 0) {
+                                resp.bodyBytesLen = 0;
+                            } else {
+                                needContentDecode = true;
+                            }
+                        }
+                        if (HttpDeadline.Expired(watch)) { this.FailTimeout(); }
+                        if (this.jar != null) {
+                            this.AbsorbCookies(path, fr.Head(he));
+                        }
+                        keep = HttpClient.CanReuseResponse(resp, method) && fr.Pending() == 0;
+                        readyResp = resp;
+                        break;
+                    }
                 }
             } finally {
                 if (watch != null) {

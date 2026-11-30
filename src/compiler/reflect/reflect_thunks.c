@@ -434,7 +434,7 @@ static LLVMValueRef refl_make_thunk(zan_irgen_t *g, LLVMValueRef fn,
      * Task.IsDone 可轮询的 token。 */
     LLVMValueRef sub_i8 =
         LLVMBuildBitCast(g->builder, res, i8ptr, "refl.taskf");
-    LLVMValueRef tok = emit_detach_async_call(g, sub_i8, false, true);
+    LLVMValueRef tok = emit_detach_async_call(g, sub_i8, false, true, true);
     slot = LLVMBuildPtrToInt(g->builder, tok, i64, "refl.tok");
   }
   LLVMBuildStore(g->builder, slot, LLVMGetParam(th, 2));

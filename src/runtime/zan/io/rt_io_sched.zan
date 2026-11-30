@@ -22,8 +22,13 @@ static partial class IoSched {
     const long CO_NOTIFIED = 4L;
     const long CO_DEAD = 8L;
     const long CO_SELFQ = 16L;
+    const long CO_FAST_DEAD = 32L;
 
     const uint ZAN_CO_FRAME_MAGIC = 0x5A434F46U; // "ZCOF"
+    const uint PFX_TRACKED = 0x80000000U;
+    const uint PFX_CLASS_MASK = 0xFFU;
+    const long CO_HDR_DONE = 20L;
+    const long CO_HDR_CANCEL = 92L;
     const int ZAN_CO_EXT_SLOTS = 8;
     const ulong ZAN_CO_EXT_DONE_SPAN = 64UL;
     const int ZAN_CO_EXT_SPIN = 2048;
@@ -654,7 +659,7 @@ static partial class IoSched {
         if (NativeMemory.AsRef<uint>((pfx) + (nint)(PFX_MAGIC)) != ZAN_CO_FRAME_MAGIC) {
             IoPlat.CAbort();
         }
-        uint c = NativeMemory.AsRef<uint>((pfx) + (nint)(PFX_CLASS));
+        uint c = NativeMemory.AsRef<uint>((pfx) + (nint)(PFX_CLASS)) & PFX_CLASS_MASK;
         nint tls = IoPlat.GetTls(false);
         if (c < (uint)IoConst.ZAN_CO_FRAME_CLASSES && tls != (nint)0) {
             long cntOff = IoConst.TLS_FRM_CNT + (long)c * 8L;
@@ -736,6 +741,72 @@ static partial class IoSched {
                 break;
         }
         IoPlat.TaskRetire(frame, NativeMemory.FunctionPointer(FreeWrapper));
+    }
+
+    [Export("__zan_co_frame_alloc_fast")]
+    public static nint CoFrameAllocFast(ulong size) {
+        ulong req = size != 0UL ? size : 1UL;
+        if (req > 0xFFFFFFFFFFFFFFE0UL) return (nint)0;
+        uint c = FrameSizeClass(req);
+        ulong allocSz = ClassAllocSize(c, req);
+        ulong totalSz = PFX_SIZE + allocSz;
+
+        nint pfx = (nint)0;
+        if (c < (uint)IoConst.ZAN_CO_FRAME_CLASSES) {
+            nint tls = IoPlat.GetTls(true);
+            if (tls != (nint)0) {
+                long cntOff = IoConst.TLS_FRM_CNT + (long)c * 8L;
+                ulong cnt = NativeMemory.AsRef<ulong>((tls) + (nint)(cntOff));
+                if (cnt > 0UL) {
+                    cnt--;
+                    NativeMemory.AsRef<ulong>((tls) + (nint)(cntOff)) = cnt;
+                    long baseOff = IoConst.TLS_FRM_ITEMS + (long)c * (long)IoConst.ZAN_CO_FRAME_POOL_CAP * 8L;
+                    pfx = NativeMemory.AsRef<nint>((tls) + (nint)(baseOff + (long)cnt * 8L));
+                }
+            }
+        }
+        if (pfx == (nint)0) {
+            pfx = IoPlat.CMalloc(totalSz);
+            if (pfx == (nint)0) return (nint)0;
+        }
+        IoPlat.CMemset(pfx, 0, PFX_SIZE + req);
+        NativeMemory.AsRef<uint>((pfx) + (nint)(PFX_MAGIC)) = ZAN_CO_FRAME_MAGIC;
+        NativeMemory.AsRef<uint>((pfx) + (nint)(PFX_CLASS)) = c;
+        NativeMemory.AsRef<ulong>((pfx) + (nint)(PFX_ACTUAL)) = req;
+        nint frame = pfx + (nint)PFX_SIZE;
+        if (IoPlat.TaskProfileActive() != 0) {
+            NativeMemory.AsRef<uint>((pfx) + (nint)(PFX_CLASS)) = c | PFX_TRACKED;
+            IoPlat.TaskFrameConfig(frame, frame + (nint)CO_HDR_DONE, frame + (nint)CO_HDR_CANCEL);
+        }
+        return frame;
+    }
+
+    [Export("__zan_co_frame_free_fast")]
+    public static void CoFrameFreeFast(nint frame) {
+        if (frame == (nint)0) return;
+        for (;;) {
+            long s = Atomic.LoadAt<long>(frame + (nint)FH_SCHED, MemoryOrder.Acquire);
+            if ((s & CO_DEAD) != 0L) return;
+            if ((s & (CO_QUEUED | CO_RUNNING)) != 0L) {
+                if (Atomic.CompareExchangeBoolAt<long>(frame + (nint)FH_SCHED, s, s | CO_DEAD | CO_FAST_DEAD,
+                                                       MemoryOrder.AcqRel, MemoryOrder.Acquire))
+                    return;
+                continue;
+            }
+            if (Atomic.CompareExchangeBoolAt<long>(frame + (nint)FH_SCHED, s, CO_DEAD | CO_FAST_DEAD,
+                                                   MemoryOrder.AcqRel, MemoryOrder.Acquire))
+                break;
+        }
+        nint pfx = frame - (nint)PFX_SIZE;
+        if (NativeMemory.AsRef<uint>((pfx) + (nint)(PFX_MAGIC)) != ZAN_CO_FRAME_MAGIC) {
+            IoPlat.CAbort();
+        }
+        uint cls = NativeMemory.AsRef<uint>((pfx) + (nint)(PFX_CLASS));
+        if ((cls & PFX_TRACKED) == 0U) {
+            FrameRecycle(frame);
+        } else {
+            IoPlat.TaskRetire(frame, NativeMemory.FunctionPointer(FrameRecycle));
+        }
     }
 
     [Export("zan_co_delay")]

@@ -407,6 +407,10 @@ void zan_task_profile_enable(void) {
   __atomic_store_n(&g_profile_enabled, 1, __ATOMIC_RELAXED);
 }
 
+int zan_task_profile_active(void) {
+  return __atomic_load_n(&g_profile_enabled, __ATOMIC_ACQUIRE);
+}
+
 void zan_task_profile_alloc_add(int64_t bytes) {
   if (__atomic_load_n(&g_profile_enabled, __ATOMIC_RELAXED) &&
       g_profile_slice && g_profile_slice->measuring && bytes > 0) {
@@ -478,6 +482,8 @@ static void task_profile_detach_locked(zan_task_entry *entry) {
 
 /* Settle the current resume before publishing DONE or waking its waiter. */
 void zan_task_profile_checkpoint(void *frame) {
+  if (!__atomic_load_n(&g_profile_count, __ATOMIC_ACQUIRE))
+    return;
   zan_task_profile_slice *slice = g_profile_slice;
   if (!slice || slice->frame != frame || !slice->profile)
     return;
@@ -758,20 +764,101 @@ void zan_task_discard_config(void *frame, void (*discard)(void *)) {
   entry->discard = discard;
   task_unlock(s);
 }
+#if defined(__wasm__) || (defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ == 4)
+#define ZAN_CO_HDR_DONE 20
+#define ZAN_CO_HDR_CANCEL 64
+#define ZAN_CO_HDR_DISCARD 72
+#else
+#define ZAN_CO_HDR_DONE 20
+#define ZAN_CO_HDR_CANCEL 92
+#define ZAN_CO_HDR_DISCARD 104
+#endif
+#define ZAN_CO_FRAME_MAGIC_VAL 0x5A434F46U
+#define ZAN_CO_FRAME_TRACKED_BIT 0x80000000U
+
+static inline int co_frame_has_prefix(const void *frame) {
+  return frame &&
+         *(const uint32_t *)((const char *)frame - 16) == ZAN_CO_FRAME_MAGIC_VAL;
+}
+
+static inline int co_frame_is_tracked(const void *frame) {
+  return co_frame_has_prefix(frame) &&
+         (*(const uint32_t *)((const char *)frame - 12) &
+          ZAN_CO_FRAME_TRACKED_BIT) != 0U;
+}
+
+static inline void co_frame_ensure_tracked(void *frame, const volatile int *done,
+                                           volatile int *cancel) {
+  if (!co_frame_has_prefix(frame)) {
+    zan_task_frame_config(frame, done, cancel);
+    return;
+  }
+  uint32_t *clsp = (uint32_t *)((char *)frame - 12);
+  if ((*clsp & ZAN_CO_FRAME_TRACKED_BIT) == 0U) {
+    *clsp |= ZAN_CO_FRAME_TRACKED_BIT;
+    zan_task_frame_config(frame, done, cancel);
+  }
+}
+
 /* The caller owns a consuming pin. Take the callback once, then run arbitrary
  * typed result and exception destructors outside the registry lock. */
 void zan_task_discard(void *frame) {
   task_shard *s = task_shard_of(frame);
   task_lock(s);
   zan_task_entry *entry = task_frame(s, frame);
-  if (!entry || entry->generation || !entry->pins || !entry->discard) {
+  if (!entry || entry->generation || !entry->pins) {
     task_unlock(s);
     abort();
   }
   void (*discard)(void *) = entry->discard;
-  entry->discard = NULL;
+  if (discard) {
+    entry->discard = NULL;
+  } else if (co_frame_has_prefix(frame)) {
+    void (**slot)(void *) = (void (**)(void *))((char *)frame + ZAN_CO_HDR_DISCARD);
+    discard = *slot;
+    *slot = NULL;
+  }
+  if (!discard) {
+    task_unlock(s);
+    abort();
+  }
   task_unlock(s);
   discard(frame);
+}
+
+uint64_t zan_co_task_register(void *frame, const volatile int *done,
+                              volatile int *cancel) {
+  co_frame_ensure_tracked(frame, done, cancel);
+  return zan_task_register(frame, done);
+}
+
+void zan_co_task_inherit(void *parent, void *child) {
+  if (!parent || !child)
+    return;
+  if (co_frame_has_prefix(parent) && !co_frame_is_tracked(parent))
+    return;
+  co_frame_ensure_tracked(child, (const volatile int *)((char *)child + ZAN_CO_HDR_DONE),
+                          (volatile int *)((char *)child + ZAN_CO_HDR_CANCEL));
+}
+
+void zan_co_task_child(void *parent, void *child) {
+  if (!parent)
+    return;
+  if (co_frame_has_prefix(parent) && !co_frame_is_tracked(parent))
+    return;
+  if (child) {
+    co_frame_ensure_tracked(child, (const volatile int *)((char *)child + ZAN_CO_HDR_DONE),
+                            (volatile int *)((char *)child + ZAN_CO_HDR_CANCEL));
+  }
+  zan_task_child(parent, child);
+}
+
+void zan_co_task_clear_child(void *parent) {
+  if (!parent)
+    return;
+  if (co_frame_has_prefix(parent) && !co_frame_is_tracked(parent))
+    return;
+  zan_task_child(parent, NULL);
 }
 uint64_t zan_task_register(void *frame, const volatile int *done) {
   if (!frame || !done)

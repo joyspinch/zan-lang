@@ -3,6 +3,7 @@
 #include "rt_co.h"
 #include "rt_timer.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 
 #include "../common/host_oom.h"
@@ -109,4 +110,33 @@ void *__zan_co_frame_alloc(size_t size) {
 
 void __zan_co_frame_free(void *frame) {
     free(frame);
+}
+
+static void co_frame_free_prefixed(void *frame) {
+    if (frame) free((char *)frame - 16);
+}
+
+void *__zan_co_frame_alloc_fast(size_t size) {
+    size_t req = size ? size : 1;
+    if (req > SIZE_MAX - 16) return NULL;
+    char *raw = (char *)calloc(1, 16 + req);
+    if (!raw) return NULL;
+    *(uint32_t *)raw = 0x5A434F46U;
+    void *frame = raw + 16;
+    if (zan_task_profile_active()) {
+        *(uint32_t *)(raw + 4) = 0x80000000U;
+        zan_task_frame_config(frame, (const volatile int *)(raw + 16 + 20),
+                              (volatile int *)(raw + 16 + 92));
+    }
+    return frame;
+}
+
+void __zan_co_frame_free_fast(void *frame) {
+    if (!frame) return;
+    uint32_t flags = *(const uint32_t *)((const char *)frame - 12);
+    if ((flags & 0x80000000U) == 0U) {
+        co_frame_free_prefixed(frame);
+    } else {
+        zan_task_retire(frame, co_frame_free_prefixed);
+    }
 }

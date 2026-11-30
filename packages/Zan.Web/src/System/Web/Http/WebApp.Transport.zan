@@ -15,7 +15,10 @@ public partial class WebApp {
     private static async void ServeSock(nint clientSock) {
         WebApp app = active;
         if (app == null) { Socket.Close(clientSock); return; }
-        if (await app.RefuseOverCapacity(clientSock)) { return; }
+        if (!app.TryReserveConnection()) {
+            await app.RejectOverCapacity(clientSock);
+            return;
+        }
         if (app.IsHttps()) {
             await app.HandleTlsConnection(clientSock);
         } else {
@@ -270,12 +273,150 @@ public partial class WebApp {
                     ctx.SetClientIp(this.forwardedHeaders.ResolveClientIp(ctx));
                 }
 
+                keepAlive = request.keepAlive;
+                string outcome = "aborted";
                 try {
-                    keepAlive = await this.ServeHttp1Request(framer, writer, request, ctx, trace, watch);
+                    Route route = this.MatchRequest(ctx);
+                    bool admitted;
+                    if (!this.TryPrepareRequestSync(ctx, route, out admitted)) {
+                        admitted = await this.PrepareRequest(ctx, route);
+                    }
+                    if (!admitted) {
+                        Worker.BumpStat();
+                        ctx.BuildResponseDirect(false);
+                        bool _gateIgn;
+                        bool _syncIgn;
+                        if (!this.TryDispatchSync(ctx, route, false, false, true, out _gateIgn, out _syncIgn)) {
+                            await this.Dispatch(ctx, route, false, false, true, _syncIgn);
+                        }
+                        outcome = "rejected";
+                        StringView rejWire = ctx.ResponseWireView();
+                        if (rejWire.length > 0) {
+                            int sent = await this.SendWireProfiled(writer, ctx, rejWire, 0, -1);
+                            if (sent == rejWire.length) { Worker.BumpSent(); }
+                            else { outcome = "send_failed"; }
+                        }
+                        keepAlive = false;
+                    } else {
+                        bool gatePassed = false;
+                        bool okBody = true;
+                        if (route != null && route.StreamUpload() && request.contentLength > 0) {
+                            bool gateOk = this.CanGateSync(ctx, route)
+                                ? this.DispatchGateSync(ctx, route, false)
+                                : await this.DispatchGate(ctx, route, false);
+                            if (!gateOk) {
+                                await this.Dispatch(ctx, route, false, true, true);
+                                outcome = "rejected";
+                                if (!ctx.MetricsExcluded()) {
+                                    StringView deniedWire = ctx.ResponseWireView();
+                                    if (deniedWire.length > 0) {
+                                        int denied = await this.SendWireProfiled(writer, ctx, deniedWire, 0, -1);
+                                        if (denied != deniedWire.length) { outcome = "send_failed"; }
+                                    }
+                                }
+                                okBody = false;
+                            } else {
+                                gatePassed = true;
+                                okBody = await this.ReceiveStreamUpload(framer, writer, request, ctx, trace, watch);
+                                if (!okBody) { outcome = "rejected"; }
+                            }
+                        } else {
+                            int bodyStage = trace != null ? trace.Begin("receive_body") : -1;
+                            int bodyStatus = 0;
+                            if (!framer.TryReadBodySync(request, this.maxBodyBytes, out bodyStatus)) {
+                                bodyStatus = await framer.ReadBody(request, this.maxBodyBytes);
+                            }
+                            if (trace != null) { trace.End(bodyStage); }
+                            if (bodyStatus != 0) {
+                                string reason = bodyStatus == 413 ? "body_limit" : (bodyStatus < 0 ? "incomplete_body" : "invalid_body");
+                                if (trace != null) { trace.Fail(bodyStage, reason); }
+                                int status = bodyStatus < 0 ? 400 : bodyStatus;
+                                string statusText = status == 413 ? "Payload Too Large" : "Bad Request";
+                                string message = status == 413 ? "body exceeds limit"
+                                    : (bodyStatus < 0 ? "incomplete body" : "malformed request body");
+                                ctx.Status(status, statusText);
+                                string _res = await this.SendSimpleProfiled(writer, trace, status, statusText, message);
+                                outcome = "rejected";
+                                okBody = false;
+                            } else {
+                                framer.Consume(framer.RequestBytes());
+                                if (request.bodyLength > 0) {
+                                    int formStage = trace != null ? trace.Begin("parse_form") : -1;
+                                    if (HttpContext.MediaTypeMatches(request.contentType, "multipart/form-data")) {
+                                        HttpContext.ParseMultipartFields(request, ctx);
+                                    } else {
+                                        HttpContext.ParseFormBody(request, ctx);
+                                    }
+                                    if (trace != null) { trace.End(formStage); }
+                                }
+                            }
+                        }
+
+                        if (!okBody) {
+                            keepAlive = false;
+                        } else {
+                            Worker.BumpStat();
+                            bool gateAlreadyPassed;
+                            bool syncHandlerTried;
+                            if (!this.TryDispatchSync(ctx, route, keepAlive, gatePassed, false, out gateAlreadyPassed, out syncHandlerTried)) {
+                                await this.Dispatch(ctx, route, keepAlive, gateAlreadyPassed, false, syncHandlerTried);
+                            }
+                            if (ctx.MetricsExcluded()) {
+                                outcome = "stream_handled";
+                                keepAlive = false;
+                            } else {
+                                StringView wire = ctx.ResponseWireView();
+                                bool sendOk = true;
+                                if (wire.length > 0) {
+                                    int sent;
+                                    if (trace == null) {
+                                        if (!writer.TrySendViewSync(wire, out sent)) {
+                                            int rem = await writer.SendViewAsync(wire.Slice(sent, wire.length - sent));
+                                            sent = sent + rem;
+                                        }
+                                    } else {
+                                        int sendStage = trace.Begin("send");
+                                        if (writer.TrySendViewSync(wire, out sent)) {
+                                            if (sent != wire.length) { trace.Fail(sendStage, "short_send"); }
+                                            trace.End(sendStage);
+                                        } else {
+                                            sent = await this.SendWireProfiled(writer, ctx, wire, sent, sendStage);
+                                        }
+                                    }
+                                    if (sent != wire.length) {
+                                        outcome = "send_failed";
+                                        keepAlive = false;
+                                        sendOk = false;
+                                    }
+                                }
+                                if (sendOk) {
+                                    outcome = "sent";
+                                    Worker.BumpSent();
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception failure) {
+                    outcome = "pipeline_exception";
+                    if (trace != null) { trace.FailOpen(WebApp.RequestFailureCode(failure)); }
+                    throw;
                 } finally {
-                    if (trace != null) {
-                        if (resources) { trace.EndResources(); }
-                        trace.FinishPending();
+                    int cleanupStage = trace != null ? trace.Begin("cleanup") : -1;
+                    try {
+                        ctx.CleanupUpload();
+                        ctx.ReleaseResponseBuf();
+                    } catch (Exception failure) {
+                        outcome = "cleanup_exception";
+                        if (trace != null) { trace.Fail(cleanupStage, WebApp.RequestFailureCode(failure)); }
+                        throw;
+                    } finally {
+                        if (trace != null) {
+                            trace.End(cleanupStage);
+                            int status = (outcome != "pipeline_exception" || ctx.Ended()) ? ctx.GetStatus() : 0;
+                            trace.SetOutcome(status, outcome);
+                            if (resources) { trace.EndResources(); }
+                            trace.FinishPending();
+                        }
                     }
                 }
             }
