@@ -1654,6 +1654,30 @@ static void zan_irgen_route_fast_alloc(zan_irgen_t *g, LLVMModuleRef mod) {
 
 void zan_irgen_prepare_object_sections(zan_irgen_t *g, LLVMModuleRef mod) {
   zan_irgen_route_fast_alloc(g, mod);
+  /* Microsoft x64/ARM64 ABI mandates .pdata/.xdata unwind entries for every
+   * non-leaf function, even nounwind ones; without uwtable, LLVM omits .pdata
+   * on nounwind functions and Windows RtlVirtualUnwind treats them as leaf
+   * frames, breaking SEH / RaiseException / UnhandledExceptionFilter / stack
+   * backtraces. Use mod's own context because split/shard emitters run in
+   * separate LLVMContext instances. */
+  if (g->target_is_windows) {
+    LLVMContextRef mod_ctx = LLVMGetModuleContext(mod);
+    unsigned uw_kind = LLVMGetEnumAttributeKindForName("uwtable", 7);
+    if (uw_kind) {
+      LLVMAttributeRef uw_attr =
+          LLVMCreateEnumAttribute(mod_ctx, uw_kind, 2 /* UWTableKind::Async */);
+      for (LLVMValueRef fn = LLVMGetFirstFunction(mod); fn;
+           fn = LLVMGetNextFunction(fn)) {
+        if (LLVMIsDeclaration(fn))
+          continue;
+        if (!LLVMGetEnumAttributeAtIndex(
+                fn, (LLVMAttributeIndex)LLVMAttributeFunctionIndex, uw_kind)) {
+          LLVMAddAttributeAtIndex(
+              fn, (LLVMAttributeIndex)LLVMAttributeFunctionIndex, uw_attr);
+        }
+      }
+    }
+  }
   /* Main and shard objects need the same GC granularity. COFF '$' suffixes
    * merge into ordinary output sections. Preserve special runtime sections,
    * TLS and weak/ODR groups when making strong definitions discardable. */
@@ -1791,6 +1815,7 @@ static zan_status_t prepare_target_output(zan_irgen_t *g, const char *stage,
                     {"ftell", "ip"},
                     {"ftello", "jp"},
                     {"__zan_co_frame_alloc", "ps"},
+                    {"__zan_co_frame_alloc_fast", "ps"},
                     {"fflush", "ip"},
                     {"remove", "ip"},
                     {"rename", "ipp"},
@@ -1881,6 +1906,15 @@ static zan_status_t prepare_target_output(zan_irgen_t *g, const char *stage,
                     /* NativeMemory */
                     {"memmove", "ppps"},
                     {"memchr", "ppis"},
+                    /* POSIX/WASI 32-bit size_t/ssize_t/long signatures */
+                    {"arc4random_buf", "vps"},
+                    {"write", "sips"},
+                    {"read", "sips"},
+                    {"readlink", "spps"},
+                    {"sysconf", "ii"},
+                    {"mmap", "ppsiiij"},
+                    {"munmap", "ips"},
+                    {"mprotect", "ipsi"},
                     {NULL, NULL}};
     LLVMTypeRef w_i32 = LLVMInt32TypeInContext(g->ctx);
     LLVMTypeRef w_i64 = LLVMInt64TypeInContext(g->ctx);

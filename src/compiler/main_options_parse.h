@@ -120,6 +120,9 @@ typedef struct zan_options {
   const char *apk_path;
   const char *apk_package;
   const char *apk_label;
+  const char *apk_assets_dir;
+  const char *android_permissions[16];
+  int android_permission_count;
   const char *ipa_path;
   const char *ipa_bundle_id;
   const char *ipa_name;

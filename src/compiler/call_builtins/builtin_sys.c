@@ -223,15 +223,23 @@ if (expr->call.callee && expr->call.callee->kind == AST_MEMBER_ACCESS &&
       return LLVMConstInt(LLVMInt32TypeInContext(g->ctx), 0, 0);
     }
     if (is_atm && mn.len == 5 && memcmp(mn.str, "Pause", 5) == 0) {
-      LLVMTypeRef vty = LLVMVoidTypeInContext(g->ctx);
-      LLVMTypeRef fty = LLVMFunctionType(vty, NULL, 0, 0);
       bool is_arm = g->target_triple &&
                     (strstr(g->target_triple, "aarch64") != NULL ||
                      strstr(g->target_triple, "arm64") != NULL);
-      const char *insn = is_arm ? "yield" : "pause";
-      LLVMValueRef asm_fn = LLVMGetInlineAsm(
-          fty, (char *)insn, strlen(insn), "", 0, 1, 0, LLVMInlineAsmDialectATT, 0);
-      LLVMBuildCall2(g->builder, fty, asm_fn, NULL, 0, "");
+      bool is_x86 = !g->target_triple ||
+                    strstr(g->target_triple, "x86_64") != NULL ||
+                    strstr(g->target_triple, "i386") != NULL ||
+                    strstr(g->target_triple, "i686") != NULL;
+      if (is_arm || is_x86) {
+        LLVMTypeRef vty = LLVMVoidTypeInContext(g->ctx);
+        LLVMTypeRef fty = LLVMFunctionType(vty, NULL, 0, 0);
+        const char *insn = is_arm ? "yield" : "pause";
+        LLVMValueRef asm_fn = LLVMGetInlineAsm(
+            fty, (char *)insn, strlen(insn), "", 0, 1, 0, LLVMInlineAsmDialectATT, 0);
+        LLVMBuildCall2(g->builder, fty, asm_fn, NULL, 0, "");
+      } else {
+        LLVMBuildFence(g->builder, LLVMAtomicOrderingAcquireRelease, 1, "");
+      }
       return LLVMConstInt(LLVMInt32TypeInContext(g->ctx), 0, 0);
     }
     if (is_atm && mn.len == 13 && memcmp(mn.str, "CompilerFence", 13) == 0) {

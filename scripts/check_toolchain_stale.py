@@ -229,6 +229,7 @@ ARTIFACTS = [
     ("toolchain/wasm32/zanrt_timer.o", RT_TIMER, "runtime"),
     ("toolchain/wasm32/zanrt_crash.o", RT_CRASH, "runtime"),
     ("toolchain/wasm32/libzancrypto.a", RT_CRYPTO, "runtime"),
+    ("toolchain/wasm32/zan_embed_api.o", EMBED, "runtime"),
     ("toolchain/wasm32/zan_inflate.o", INFLATE, "runtime"),
     ("toolchain/wasm32/zanrt_syncw.o", ["src/runtime/rt_sync_wasm.c"], "runtime"),
     # Built with mozbuild clang -fexceptions -mllvm -wasm-enable-eh (zig's
@@ -525,6 +526,11 @@ def rebuild_cmd(artifact, zig, ndk):
         # zanrt_ehtag.o needs mozbuild clang's wasm EH backend -- no builder.
         if not zig or name == "zanrt_ehtag.o":
             return None
+        if name == "zan_embed_api.o":
+            return [zig, "cc", "-target", "wasm32-wasi", "-g0", "-std=c11",
+                    "-O2", "-ffunction-sections", "-fdata-sections",
+                    "-I", rt, "-I", embed, "-I", "src/common",
+                    "-c", f"{embed}/zan_embed_api.c"]
         if name == "zan_inflate.o":
             return [zig, "cc", "-target", "wasm32-wasi", "-g0", "-std=c11",
                     "-O2", "-ffunction-sections", "-fdata-sections",

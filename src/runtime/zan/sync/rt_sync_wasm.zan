@@ -1,0 +1,632 @@
+// rt_sync_wasm.zan: Single-threaded WASI sync/thread/io/TLS/proc runtime.
+// Replaces src/runtime/rt_sync_wasm.c in 100% pure Zan, zero assembly, zero _tls_index.
+
+using System;
+using System.Runtime.InteropServices;
+
+namespace Zan.Runtime.SyncWasm;
+
+static class RtSyncWasm {
+    [DllImport("crt", EntryPoint = "malloc")]
+    static extern nint CMalloc(ulong sz);
+
+    [DllImport("crt", EntryPoint = "free")]
+    static extern void CFree(nint p);
+
+    [DllImport("crt", EntryPoint = "__wasi_clock_time_get")]
+    static extern ushort WasiClockTimeGet(uint clkId, ulong precision, nint outNs);
+
+    const uint WASI_CLOCKID_MONOTONIC = 1U;
+
+    static byte s_emptyStr = 0;
+
+    // ---- threads & parallel ----
+
+    [Export("zan_thread_start")]
+    public static int ThreadStart(nint body) {
+        if (body == (nint)0) return 0;
+        ulong v = (ulong)body;
+        if ((v & 1UL) != 0UL) {
+            nint rec = (nint)(v & ~1UL);
+            nint fn = NativeMemory.Read<nint>(rec);
+            if (fn == (nint)0) return 0;
+            NativeMemory.InvokeVoidWithCC<nint>("c", fn, rec);
+            return 1;
+        }
+        NativeMemory.InvokeVoidWithCC<nint>("c", body, (nint)0);
+        return 1;
+    }
+
+    [Export("zan_thread_current_id")]
+    public static long ThreadCurrentId() => 1L;
+
+    [Export("zan_parallel_processor_count")]
+    public static int ParallelProcessorCount() => 1;
+
+    [Export("zan_parallel_for")]
+    public static void ParallelFor(int from, int to, nint body) {
+        if (body == (nint)0 || to <= from) return;
+        ulong v = (ulong)body;
+        if ((v & 1UL) != 0UL) {
+            nint rec = (nint)(v & ~1UL);
+            nint fn = NativeMemory.Read<nint>(rec);
+            if (fn == (nint)0) return;
+            for (int i = from; i < to; i++) {
+                NativeMemory.InvokeVoidWithCC<nint, int>("c", fn, rec, i);
+            }
+        } else {
+            for (int i = from; i < to; i++) {
+                NativeMemory.InvokeVoidWithCC<int>("c", body, i);
+            }
+        }
+    }
+
+    [Export("zan_parallel_for_range")]
+    public static void ParallelForRange(int from, int to, nint body) {
+        if (body == (nint)0 || to <= from) return;
+        ulong v = (ulong)body;
+        if ((v & 1UL) != 0UL) {
+            nint rec = (nint)(v & ~1UL);
+            nint fn = NativeMemory.Read<nint>(rec);
+            if (fn != (nint)0) {
+                NativeMemory.InvokeVoidWithCC<nint, int, int>("c", fn, rec, from, to);
+            }
+        } else {
+            NativeMemory.InvokeVoidWithCC<int, int>("c", body, from, to);
+        }
+    }
+
+    // ---- atomic int (single-threaded WASI) ----
+
+    [Export("zan_atomic_int_create")]
+    public static nint AtomicIntCreate(long initialValue) {
+        nint a = CMalloc(8UL);
+        if (a == (nint)0) return (nint)0;
+        NativeMemory.Write<long>(a, initialValue);
+        return a;
+    }
+
+    [Export("zan_atomic_int_destroy")]
+    public static void AtomicIntDestroy(nint handle) {
+        if (handle != (nint)0) CFree(handle);
+    }
+
+    [Export("zan_atomic_int_load")]
+    public static long AtomicIntLoad(nint handle) {
+        if (handle == (nint)0) return 0L;
+        return NativeMemory.Read<long>(handle);
+    }
+
+    [Export("zan_atomic_int_store")]
+    public static void AtomicIntStore(nint handle, long value) {
+        if (handle == (nint)0) return;
+        NativeMemory.Write<long>(handle, value);
+    }
+
+    [Export("zan_atomic_int_exchange")]
+    public static long AtomicIntExchange(nint handle, long value) {
+        if (handle == (nint)0) return 0L;
+        long old = NativeMemory.Read<long>(handle);
+        NativeMemory.Write<long>(handle, value);
+        return old;
+    }
+
+    [Export("zan_atomic_int_compare_exchange")]
+    public static long AtomicIntCompareExchange(nint handle, long expected, long desired) {
+        if (handle == (nint)0) return 0L;
+        long cur = NativeMemory.Read<long>(handle);
+        if (cur == expected) {
+            NativeMemory.Write<long>(handle, desired);
+            return expected;
+        }
+        return cur;
+    }
+
+    [Export("zan_atomic_int_add")]
+    public static long AtomicIntAdd(nint handle, long delta) {
+        if (handle == (nint)0) return 0L;
+        long next = NativeMemory.Read<long>(handle) + delta;
+        NativeMemory.Write<long>(handle, next);
+        return next;
+    }
+
+    // ---- monitor & UI thread ----
+
+    [Export("zan_monitor_enter")]
+    public static void MonitorEnter(nint obj) {}
+
+    [Export("zan_monitor_exit")]
+    public static void MonitorExit(nint obj) {}
+
+    [Export("zan_ui_thread_set")]
+    public static void UiThreadSet() {}
+
+    [Export("zan_ui_thread_check")]
+    public static int UiThreadCheck() => 1;
+
+    [Export("zan_ui_thread_assert")]
+    public static void UiThreadAssert(nint loc) {}
+
+    // ---- monotonic clocks ----
+
+    [Export("zan_monotonic_ns")]
+    public static long MonotonicNs() {
+        ulong ns = 0UL;
+        WasiClockTimeGet(WASI_CLOCKID_MONOTONIC, 1UL, NativeMemory.AddressOf(ref ns));
+        return (long)ns;
+    }
+
+    [Export("zan_monotonic_us")]
+    public static long MonotonicUs() {
+        ulong ns = 0UL;
+        WasiClockTimeGet(WASI_CLOCKID_MONOTONIC, 1UL, NativeMemory.AddressOf(ref ns));
+        return (long)(ns / 1000UL);
+    }
+
+    [Export("zan_stopwatch_ticks")]
+    public static long StopwatchTicks() => MonotonicNs();
+
+    [Export("zan_stopwatch_frequency")]
+    public static long StopwatchFrequency() => 1000000000L;
+
+    [Export("zan_monotonic_ticks")]
+    public static long MonotonicTicks() => MonotonicNs();
+
+    [Export("zan_monotonic_frequency")]
+    public static long MonotonicFrequency() => 1000000000L;
+
+    // ---- mmap stubs ----
+
+    [Export("zan_mmap_create")]
+    public static long MmapCreate(nint name, long size) => 0L;
+
+    [Export("zan_mmap_open")]
+    public static long MmapOpen(nint name, long size) => 0L;
+
+    [Export("zan_mmap_from_file")]
+    public static long MmapFromFile(nint path, long size) => 0L;
+
+    [Export("zan_mmap_map")]
+    public static long MmapMap(long handle, long size) => 0L;
+
+    [Export("zan_mmap_unmap")]
+    public static long MmapUnmap(long ptr, long size) => 0L;
+
+    [Export("zan_mmap_flush")]
+    public static long MmapFlush(long ptr, long size) => 0L;
+
+    [Export("zan_mmap_close")]
+    public static long MmapClose(long handle) => 0L;
+
+    [Export("zan_mmap_unlink")]
+    public static long MmapUnlink(nint name) => 0L;
+
+    // ---- shared table stubs (plus FNV-1a hash) ----
+
+    [Export("zan_shared_table_hash")]
+    public static long SharedTableHash(nint value) {
+        if (value == (nint)0) return 0L;
+        ulong h = 1469598103934665603UL;
+        long i = 0L;
+        while (true) {
+            byte c = NativeMemory.At<byte>(value, i);
+            if (c == (byte)0) break;
+            h ^= (ulong)c;
+            h *= 1099511628211UL;
+            i++;
+        }
+        return (long)(h != 0UL ? h : 1UL);
+    }
+
+    [Export("zan_shared_table_create")]
+    public static nint SharedTableCreate(nint name, int cap, int keySz, nint schema) => (nint)0;
+
+    [Export("zan_shared_table_create_anon")]
+    public static nint SharedTableCreateAnon(int cap, int keySz, nint schema) => (nint)0;
+
+    [Export("zan_shared_table_open")]
+    public static nint SharedTableOpen(nint name) => (nint)0;
+
+    [Export("zan_shared_table_attach")]
+    public static nint SharedTableAttach(long osHandle) => (nint)0;
+
+    [Export("zan_shared_table_handle")]
+    public static long SharedTableHandle(nint handle) => 0L;
+
+    [Export("zan_shared_table_destroy")]
+    public static int SharedTableDestroy(nint handle) => 0;
+
+    [Export("zan_shared_table_close")]
+    public static void SharedTableClose(nint handle) {}
+
+    [Export("zan_shared_table_set_int")]
+    public static int SharedTableSetInt(nint handle, nint key, nint col, long val) => 0;
+
+    [Export("zan_shared_table_get_int")]
+    public static long SharedTableGetInt(nint handle, nint key, nint col) => 0L;
+
+    [Export("zan_shared_table_try_get_int")]
+    public static int SharedTableTryGetInt(nint handle, nint key, nint col, nint outVal) => 0;
+
+    [Export("zan_shared_table_set_float")]
+    public static int SharedTableSetFloat(nint handle, nint key, nint col, double val) => 0;
+
+    [Export("zan_shared_table_get_float")]
+    public static double SharedTableGetFloat(nint handle, nint key, nint col) => 0.0;
+
+    [Export("zan_shared_table_set_string")]
+    public static int SharedTableSetString(nint handle, nint key, nint col, nint val) => 0;
+
+    [Export("zan_shared_table_get_string")]
+    public static nint SharedTableGetString(nint handle, nint key, nint col) => NativeMemory.AddressOf(ref s_emptyStr);
+
+    [Export("zan_shared_table_increment")]
+    public static long SharedTableIncrement(nint handle, nint key, nint col, long delta) => 0L;
+
+    [Export("zan_shared_table_expire")]
+    public static int SharedTableExpire(nint handle, nint key, long ttlMs) => 0;
+
+    [Export("zan_shared_table_expire_at")]
+    public static int SharedTableExpireAt(nint handle, nint key, long unixMs) => 0;
+
+    [Export("zan_shared_table_expires_at")]
+    public static long SharedTableExpiresAt(nint handle, nint key) => 0L;
+
+    [Export("zan_shared_table_purge_expired")]
+    public static long SharedTablePurgeExpired(nint handle, long nowMs) => 0L;
+
+    [Export("zan_shared_table_rate_allow")]
+    public static int SharedTableRateAllow(nint handle, nint key, long nowMs, long winMs, long limit) => 0;
+
+    [Export("zan_shared_table_lock_acquire")]
+    public static int SharedTableLockAcquire(nint handle, nint key, long owner, long nowMs, long leaseMs) => 0;
+
+    [Export("zan_shared_table_lock_release")]
+    public static int SharedTableLockRelease(nint handle, nint key, long owner) => 0;
+
+    [Export("zan_shared_table_delete")]
+    public static int SharedTableDelete(nint handle, nint key) => 0;
+
+    [Export("zan_shared_table_exists")]
+    public static int SharedTableExists(nint handle, nint key) => 0;
+
+    [Export("zan_shared_table_count")]
+    public static long SharedTableCount(nint handle) => 0L;
+
+    [Export("zan_shared_table_clear")]
+    public static void SharedTableClear(nint handle) {}
+
+    [Export("zan_shared_table_stat")]
+    public static long SharedTableStat(nint handle, int what) => 0L;
+
+    [Export("zan_shared_table_set_int_at")]
+    public static int SharedTableSetIntAt(nint handle, long keyHash, nint col, long val) => 0;
+
+    [Export("zan_shared_table_get_int_at")]
+    public static long SharedTableGetIntAt(nint handle, long keyHash, nint col) => 0L;
+
+    [Export("zan_shared_table_try_get_int_at")]
+    public static int SharedTableTryGetIntAt(nint handle, long keyHash, nint col, nint outVal) => 0;
+
+    [Export("zan_shared_table_increment_at")]
+    public static long SharedTableIncrementAt(nint handle, long keyHash, nint col, long delta) => 0L;
+
+    [Export("zan_shared_table_extreme_at")]
+    public static long SharedTableExtremeAt(nint handle, long keyHash, nint col, long val, long keepLarger) => 0L;
+
+    [Export("zan_shared_table_set_string_at")]
+    public static int SharedTableSetStringAt(nint handle, long keyHash, nint col, nint val) => 0;
+
+    [Export("zan_shared_table_get_string_at")]
+    public static nint SharedTableGetStringAt(nint handle, long keyHash, nint col) => NativeMemory.AddressOf(ref s_emptyStr);
+
+    [Export("zan_shared_table_match_at")]
+    public static int SharedTableMatchAt(nint handle, long keyHash, nint col, nint text) => 0;
+
+    [Export("zan_shared_table_exists_at")]
+    public static int SharedTableExistsAt(nint handle, long keyHash) => 0;
+
+    [Export("zan_shared_table_delete_at")]
+    public static int SharedTableDeleteAt(nint handle, long keyHash) => 0;
+
+    // ---- gate stubs (matches Gate.zan and rt_io_gate.c: int64_t handle/ticket) ----
+
+    [Export("zan_gate_new")]
+    public static long GateNew() => 0L;
+
+    [Export("zan_gate_arm")]
+    public static long GateArm(long h) => 0L;
+
+    [Export("zan_gate_prepare")]
+    public static long GatePrepare(long h) => 0L;
+
+    [Export("zan_gate_arm_ms")]
+    public static long GateArmMs(long h, long ms) => 0L;
+
+    [Export("zan_gate_signal")]
+    public static void GateSignal(long h) {}
+
+    [Export("zan_gate_signal_all")]
+    public static void GateSignalAll(long h) {}
+
+    [Export("zan_gate_free")]
+    public static void GateFree(long h) {}
+
+    [Export("zan_gate_ticket_signal_and_release")]
+    public static void GateTicketSignalAndRelease(long h, long ticket) {}
+
+    // ---- socket / DNS / coroutine I/O stubs ----
+
+    [Export("zan_io_socket_send")]
+    public static long IoSocketSend(long sock, nint buf, long len, int flags) => len != 0L ? -1L : 0L;
+
+    [Export("zan_io_socket_recv")]
+    public static long IoSocketRecv(long sock, nint buf, long len, int flags) => len != 0L ? -1L : 0L;
+
+    [Export("zan_io_socket_ready")]
+    public static int IoSocketReady(long sock, int writeReady) => 0;
+
+    [Export("zan_io_socket_alive")]
+    public static int IoSocketAlive(long sock) => 0;
+
+    [Export("zan_io_close_notify")]
+    public static void IoCloseNotify(long sock) {}
+
+    [Export("zan_io_connect_status")]
+    public static int IoConnectStatus(long sock) => -1;
+
+    [Export("zan_io_socket_peer_ip")]
+    public static nint IoSocketPeerIp(long sock) => NativeMemory.AddressOf(ref s_emptyStr);
+
+    [Export("zan_io_socket_peer_ip_into")]
+    public static int IoSocketPeerIpInto(long sock, nint buf, int cap) {
+        if (buf != (nint)0 && cap > 0) NativeMemory.Write<byte>(buf, (byte)0);
+        return -1;
+    }
+
+    [Export("zan_io_socket_cleanup")]
+    public static void IoSocketCleanup() {}
+
+    [Export("zan_io_resolve_ipv4")]
+    public static int IoResolveIpv4(nint hostname) => 0;
+
+    [Export("zan_io_resolve_sa")]
+    public static int IoResolveSa(nint name, int port, nint buf, int cap) => -1;
+
+    [Export("zan_io_resolve_all")]
+    public static int IoResolveAll(nint name, int port, nint buf, int cap) => -1;
+
+    [Export("zan_io_resolve_all_async")]
+    public static long IoResolveAllAsync(long name, int port, long buf, int cap) => -1L;
+
+    [Export("zan_io_connect_sa")]
+    public static long IoConnectSa(long sock, nint sa, int len, int timeoutMs) => -1L;
+
+    [Export("zan_io_sockaddr_family")]
+    public static int IoSockaddrFamily(nint sa, int len) => 0;
+
+    [Export("zan_io_sockaddr_is_safe")]
+    public static int IoSockaddrIsSafe(nint sa, int len, int allowLoopback) => 0;
+
+    [Export("zan_io_sockaddr_is_safe_ex")]
+    public static int IoSockaddrIsSafeEx(nint sa, int len, int allowLoopback, int allowPrivate) => 0;
+
+    [Export("zan_io_sockaddr_ip_str")]
+    public static nint IoSockaddrIpStr(nint sa) => NativeMemory.AddressOf(ref s_emptyStr);
+
+    [Export("zan_io_sockaddr_ip_str_into")]
+    public static int IoSockaddrIpStrInto(int sa, long buf, int cap) {
+        if (buf != 0L && cap > 0) NativeMemory.Write<byte>((nint)buf, (byte)0);
+        return -1;
+    }
+
+    static void CoFail(nint frame, nint step) {
+        if (frame != (nint)0 && step != (nint)0) {
+            NativeMemory.InvokeVoidWithCC<nint>("c", step, frame);
+        }
+    }
+
+    [Export("zan_io_wait_co")]
+    public static void IoWaitCo(long fd, int interest, nint frame, nint step) {
+        CoFail(frame, step);
+    }
+
+    [Export("zan_io_recv_co")]
+    public static void IoRecvCo(long fd, nint buf, int len, nint frame, nint step, nint outN) {
+        if (outN != (nint)0) NativeMemory.Write<long>(outN, -1L);
+        CoFail(frame, step);
+    }
+
+    [Export("zan_io_accept_co")]
+    public static void IoAcceptCo(long fd, nint frame, nint step, nint outSock) {
+        if (outSock != (nint)0) NativeMemory.Write<long>(outSock, -1L);
+        CoFail(frame, step);
+    }
+
+    [Export("zan_io_resolve_co")]
+    public static void IoResolveCo(nint name, int port, nint buf, int cap, nint frame, nint step, nint outN) {
+        if (outN != (nint)0) NativeMemory.Write<int>(outN, -1);
+        CoFail(frame, step);
+    }
+
+    [Export("zan_io_resolve_sa_co")]
+    public static void IoResolveSaCo(nint name, int port, nint buf, int cap, nint frame, nint step, nint outLen) {
+        if (outLen != (nint)0) NativeMemory.Write<int>(outLen, -1);
+        CoFail(frame, step);
+    }
+
+    [Export("zan_rt_blocking_co")]
+    public static void RtBlockingCo(nint fn, int argc, long a0, long a1, long a2, long a3, nint frame, nint step, nint outVal) {
+        if (outVal != (nint)0) NativeMemory.Write<long>(outVal, 0L);
+        CoFail(frame, step);
+    }
+
+    // ---- OpenSSL / TLS stubs (for WASM builds that link stdlib Http/Tls) ----
+
+    [Export("_setjmp")]
+    public static int SetJmpStub(nint env) => 0;
+
+    [Export("TLS_server_method")]
+    public static nint TlsServerMethod() => (nint)0;
+
+    [Export("TLS_client_method")]
+    public static nint TlsClientMethod() => (nint)0;
+
+    [Export("SSL_CTX_new")]
+    public static nint SslCtxNew(nint method) => (nint)0;
+
+    [Export("SSL_CTX_free")]
+    public static void SslCtxFree(nint ctx) {}
+
+    [Export("SSL_CTX_use_certificate_chain_file")]
+    public static int SslCtxUseCertChainFile(nint ctx, nint file) => 0;
+
+    [Export("SSL_CTX_use_PrivateKey_file")]
+    public static int SslCtxUsePrivKeyFile(nint ctx, nint file, int type) => 0;
+
+    [Export("SSL_CTX_check_private_key")]
+    public static int SslCtxCheckPrivKey(nint ctx) => 0;
+
+    [Export("SSL_CTX_set_verify")]
+    public static void SslCtxSetVerify(nint ctx, int mode, nint cb) {}
+
+    [Export("SSL_CTX_set_default_verify_paths")]
+    public static int SslCtxSetDefaultVerifyPaths(nint ctx) => 0;
+
+    [Export("SSL_CTX_load_verify_locations")]
+    public static int SslCtxLoadVerifyLocations(nint ctx, nint cafile, nint capath) => 0;
+
+    [Export("SSL_CTX_get_cert_store")]
+    public static nint SslCtxGetCertStore(nint ctx) => (nint)0;
+
+    [Export("SSL_new")]
+    public static nint SslNew(nint ctx) => (nint)0;
+
+    [Export("SSL_free")]
+    public static void SslFree(nint ssl) {}
+
+    [Export("SSL_set_bio")]
+    public static void SslSetBio(nint ssl, nint rbio, nint wbio) {}
+
+    [Export("SSL_set_accept_state")]
+    public static void SslSetAcceptState(nint ssl) {}
+
+    [Export("SSL_set_connect_state")]
+    public static void SslSetConnectState(nint ssl) {}
+
+    [Export("SSL_do_handshake")]
+    public static int SslDoHandshake(nint ssl) => -1;
+
+    [Export("SSL_read")]
+    public static int SslRead(nint ssl, nint buf, int num) => -1;
+
+    [Export("SSL_write")]
+    public static int SslWrite(nint ssl, nint buf, int num) => -1;
+
+    [Export("SSL_get_error")]
+    public static int SslGetError(nint ssl, int ret) => 1;
+
+    [Export("SSL_set_verify")]
+    public static int SslSetVerify(nint ssl, int mode, nint cb) => 0;
+
+    [Export("SSL_shutdown")]
+    public static int SslShutdown(nint ssl) => 0;
+
+    [Export("SSL_ctrl")]
+    public static nint SslCtrl(nint ssl, int cmd, nint larg, nint parg) => (nint)0;
+
+    [Export("SSL_get0_param")]
+    public static nint SslGet0Param(nint ssl) => (nint)0;
+
+    [Export("SSL_get_verify_result")]
+    public static long SslGetVerifyResult(nint ssl) => 20L;
+
+    [Export("SSL_get1_peer_certificate")]
+    public static nint SslGet1PeerCert(nint ssl) => (nint)0;
+
+    [Export("ERR_get_error")]
+    public static long ErrGetError() => 0L;
+
+    [Export("d2i_X509")]
+    public static nint D2iX509(nint px, nint pp, nint len) => (nint)0;
+
+    [Export("X509_STORE_add_cert")]
+    public static int X509StoreAddCert(nint store, nint x) => 0;
+
+    [Export("X509_free")]
+    public static void X509Free(nint x) {}
+
+    [Export("X509_get_issuer_name")]
+    public static nint X509GetIssuerName(nint x) => NativeMemory.AddressOf(ref s_emptyStr);
+
+    [Export("X509_get_subject_name")]
+    public static nint X509GetSubjectName(nint x) => NativeMemory.AddressOf(ref s_emptyStr);
+
+    [Export("X509_NAME_oneline")]
+    public static int X509NameOneline(nint name, nint buf, int size) {
+        if (buf != (nint)0 && size > 0) NativeMemory.Write<byte>(buf, (byte)0);
+        return 0;
+    }
+
+    [Export("X509_VERIFY_PARAM_set1_host")]
+    public static int X509VerifyParamSet1Host(nint param, nint name, long len) => 0;
+
+    [Export("X509_VERIFY_PARAM_set1_ip_asc")]
+    public static int X509VerifyParamSet1IpAsc(nint param, nint ipasc) => 0;
+
+    [Export("X509_VERIFY_PARAM_set_hostflags")]
+    public static void X509VerifyParamSetHostflags(nint param, long flags) {}
+
+    [Export("X509_VERIFY_PARAM_get0_name")]
+    public static nint X509VerifyParamGet0Name(nint param) => NativeMemory.AddressOf(ref s_emptyStr);
+
+    [Export("BIO_new")]
+    public static nint BioNew(nint method) => (nint)0;
+
+    [Export("BIO_s_mem")]
+    public static nint BioSMem() => (nint)0;
+
+    [Export("BIO_write")]
+    public static int BioWrite(nint bio, nint data, int dlen) => -1;
+
+    [Export("BIO_read")]
+    public static int BioRead(nint bio, nint data, int dlen) => -1;
+
+    [Export("BIO_ctrl_pending")]
+    public static int BioCtrlPending(nint bio) => 0;
+
+    [Export("X509_get_X509_PUBKEY")]
+    public static nint X509GetPubkey(nint x) => (nint)0;
+
+    [Export("i2d_X509_PUBKEY")]
+    public static int I2dX509Pubkey(nint pubkey, nint pp) => 0;
+
+    [Export("CRYPTO_free")]
+    public static void CryptoFree(long p, int file, int line) {
+        if (p != 0L) CFree((nint)p);
+    }
+
+    // ---- process stubs ----
+
+    [Export("system")]
+    public static int SystemStub(nint cmd) => -1;
+
+    [Export("zan_proc_run_safe")]
+    public static int ProcRunSafe(nint exe, nint args, int argc) => -1;
+
+    [Export("zan_proc_start_detached_safe")]
+    public static int ProcStartDetachedSafe(nint exe, nint args, int argc) => -1;
+
+    [Export("zan_proc_capture_safe")]
+    public static int ProcCaptureSafe(nint exe, nint args, int argc, nint outBuf, nint outLen, nint exitCode) {
+        if (outBuf != (nint)0) NativeMemory.Write<nint>(outBuf, (nint)0);
+        if (outLen != (nint)0) NativeMemory.Write<int>(outLen, 0);
+        if (exitCode != (nint)0) NativeMemory.Write<int>(exitCode, -1);
+        return -1;
+    }
+
+    [Export("zan_proc_free_buf")]
+    public static void ProcFreeBuf(nint buf) {
+        if (buf != (nint)0) CFree(buf);
+    }
+}

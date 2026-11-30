@@ -402,21 +402,21 @@ int64_t zan_hw_crc32_update(uint32_t crc, const uint8_t *p, int64_t len) {
          UINT32_MAX;
 }
 
-int64_t zan_hw_ffi_crc32_update(int64_t crc, uint64_t p, int64_t len) {
-  return zan_hw_crc32_update((uint32_t)crc, (const uint8_t *)(uintptr_t)p, len);
+int64_t zan_hw_ffi_crc32_update(int64_t crc, uintptr_t p, int64_t len) {
+  return zan_hw_crc32_update((uint32_t)crc, (const uint8_t *)p, len);
 }
 
-int64_t zan_hw_ffi_crc32c_update(int64_t crc, uint64_t p, int64_t len) {
-  return zan_hw_crc32c_update((uint32_t)crc, (const uint8_t *)(uintptr_t)p,
+int64_t zan_hw_ffi_crc32c_update(int64_t crc, uintptr_t p, int64_t len) {
+  return zan_hw_crc32c_update((uint32_t)crc, (const uint8_t *)p,
                               len);
 }
 
-int64_t zan_hw_ffi_crc32c(uint64_t p, int64_t len) {
+int64_t zan_hw_ffi_crc32c(uintptr_t p, int64_t len) {
   if (len <= 0)
     return 0;
   if (!p)
     return -1;
-  const uint8_t *data = (const uint8_t *)(uintptr_t)p;
+  const uint8_t *data = (const uint8_t *)p;
   int64_t hw = zan_hw_crc32c_update(UINT32_MAX, data, len);
   if (hw >= 0)
     return (uint32_t)hw ^ UINT32_MAX;

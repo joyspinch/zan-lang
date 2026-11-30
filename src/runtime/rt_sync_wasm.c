@@ -65,18 +65,18 @@ typedef struct {
   i64 value;
 } zan_wasm_atomic;
 
-i64 zan_atomic_int_create(i64 initial_value) {
+intptr_t zan_atomic_int_create(i64 initial_value) {
   zan_wasm_atomic *a = (zan_wasm_atomic *)malloc(sizeof(*a));
   if (!a)
     return 0;
   a->value = initial_value;
-  return (i64)(intptr_t)a;
+  return (intptr_t)a;
 }
 
-void zan_atomic_int_destroy(i64 handle) { free((void *)(intptr_t)handle); }
+void zan_atomic_int_destroy(intptr_t handle) { free((void *)handle); }
 
-i64 zan_atomic_int_load(i64 handle) {
-  zan_wasm_atomic *a = (zan_wasm_atomic *)(intptr_t)handle;
+i64 zan_atomic_int_load(intptr_t handle) {
+  zan_wasm_atomic *a = (zan_wasm_atomic *)handle;
   if (!a)
     return 0;
 #if defined(__clang__) || defined(__GNUC__)
@@ -86,8 +86,8 @@ i64 zan_atomic_int_load(i64 handle) {
 #endif
 }
 
-void zan_atomic_int_store(i64 handle, i64 value) {
-  zan_wasm_atomic *a = (zan_wasm_atomic *)(intptr_t)handle;
+void zan_atomic_int_store(intptr_t handle, i64 value) {
+  zan_wasm_atomic *a = (zan_wasm_atomic *)handle;
   if (!a)
     return;
 #if defined(__clang__) || defined(__GNUC__)
@@ -97,8 +97,8 @@ void zan_atomic_int_store(i64 handle, i64 value) {
 #endif
 }
 
-i64 zan_atomic_int_exchange(i64 handle, i64 value) {
-  zan_wasm_atomic *a = (zan_wasm_atomic *)(intptr_t)handle;
+i64 zan_atomic_int_exchange(intptr_t handle, i64 value) {
+  zan_wasm_atomic *a = (zan_wasm_atomic *)handle;
   if (!a)
     return 0;
 #if defined(__clang__) || defined(__GNUC__)
@@ -110,8 +110,8 @@ i64 zan_atomic_int_exchange(i64 handle, i64 value) {
 #endif
 }
 
-i64 zan_atomic_int_compare_exchange(i64 handle, i64 expected, i64 desired) {
-  zan_wasm_atomic *a = (zan_wasm_atomic *)(intptr_t)handle;
+i64 zan_atomic_int_compare_exchange(intptr_t handle, i64 expected, i64 desired) {
+  zan_wasm_atomic *a = (zan_wasm_atomic *)handle;
   if (!a)
     return 0;
 #if defined(__clang__) || defined(__GNUC__)
@@ -127,8 +127,8 @@ i64 zan_atomic_int_compare_exchange(i64 handle, i64 expected, i64 desired) {
 #endif
 }
 
-i64 zan_atomic_int_add(i64 handle, i64 delta) {
-  zan_wasm_atomic *a = (zan_wasm_atomic *)(intptr_t)handle;
+i64 zan_atomic_int_add(intptr_t handle, i64 delta) {
+  zan_wasm_atomic *a = (zan_wasm_atomic *)handle;
   if (!a)
     return 0;
 #if defined(__clang__) || defined(__GNUC__)
@@ -181,8 +181,8 @@ i64 zan_shared_table_hash(const char *value) {
   return (i64)(h ? h : 1);
 }
 
-i64 zan_shared_table_create(const char *name, int32_t capacity,
-                            int32_t key_size, const char *schema) {
+intptr_t zan_shared_table_create(const char *name, int32_t capacity,
+                                 int32_t key_size, const char *schema) {
   (void)name;
   (void)capacity;
   (void)key_size;
@@ -190,40 +190,37 @@ i64 zan_shared_table_create(const char *name, int32_t capacity,
   return 0;
 }
 
-i64 zan_shared_table_create_anon(int32_t capacity, int32_t key_size,
-                                 const char *schema) {
+intptr_t zan_shared_table_create_anon(int32_t capacity, int32_t key_size,
+                                      const char *schema) {
   (void)capacity;
   (void)key_size;
   (void)schema;
   return 0;
 }
 
-i64 zan_shared_table_open(const char *name) {
+intptr_t zan_shared_table_open(const char *name) {
   (void)name;
   return 0;
 }
 
-i64 zan_shared_table_attach(i64 os_handle) {
+intptr_t zan_shared_table_attach(i64 os_handle) {
   (void)os_handle;
   return 0;
 }
 
-i64 zan_shared_table_handle(i64 handle) {
+i64 zan_shared_table_handle(intptr_t handle) {
   (void)handle;
   return 0;
 }
 
-int32_t zan_shared_table_destroy(i64 handle) {
+int32_t zan_shared_table_destroy(intptr_t handle) {
   (void)handle;
   return 0;
 }
 
-int32_t zan_shared_table_close(i64 handle) {
-  (void)handle;
-  return 0;
-}
+void zan_shared_table_close(intptr_t handle) { (void)handle; }
 
-int32_t zan_shared_table_set_int(i64 handle, const char *key,
+int32_t zan_shared_table_set_int(intptr_t handle, const char *key,
                                  const char *column, i64 value) {
   (void)handle;
   (void)key;
@@ -232,14 +229,15 @@ int32_t zan_shared_table_set_int(i64 handle, const char *key,
   return 0;
 }
 
-i64 zan_shared_table_get_int(i64 handle, const char *key, const char *column) {
+i64 zan_shared_table_get_int(intptr_t handle, const char *key,
+                             const char *column) {
   (void)handle;
   (void)key;
   (void)column;
   return 0;
 }
 
-int32_t zan_shared_table_try_get_int(i64 handle, const char *key,
+int32_t zan_shared_table_try_get_int(intptr_t handle, const char *key,
                                      const char *column, i64 *out_value) {
   (void)handle;
   (void)key;
@@ -248,7 +246,7 @@ int32_t zan_shared_table_try_get_int(i64 handle, const char *key,
   return 0;
 }
 
-int32_t zan_shared_table_set_float(i64 handle, const char *key,
+int32_t zan_shared_table_set_float(intptr_t handle, const char *key,
                                    const char *column, double value) {
   (void)handle;
   (void)key;
@@ -257,7 +255,7 @@ int32_t zan_shared_table_set_float(i64 handle, const char *key,
   return 0;
 }
 
-double zan_shared_table_get_float(i64 handle, const char *key,
+double zan_shared_table_get_float(intptr_t handle, const char *key,
                                   const char *column) {
   (void)handle;
   (void)key;
@@ -265,7 +263,7 @@ double zan_shared_table_get_float(i64 handle, const char *key,
   return 0;
 }
 
-int32_t zan_shared_table_set_string(i64 handle, const char *key,
+int32_t zan_shared_table_set_string(intptr_t handle, const char *key,
                                     const char *column, const char *value) {
   (void)handle;
   (void)key;
@@ -274,7 +272,7 @@ int32_t zan_shared_table_set_string(i64 handle, const char *key,
   return 0;
 }
 
-const char *zan_shared_table_get_string(i64 handle, const char *key,
+const char *zan_shared_table_get_string(intptr_t handle, const char *key,
                                         const char *column) {
   (void)handle;
   (void)key;
@@ -283,8 +281,8 @@ const char *zan_shared_table_get_string(i64 handle, const char *key,
   return g_wasm_shared_string;
 }
 
-i64 zan_shared_table_increment(i64 handle, const char *key, const char *column,
-                               i64 delta) {
+i64 zan_shared_table_increment(intptr_t handle, const char *key,
+                               const char *column, i64 delta) {
   (void)handle;
   (void)key;
   (void)column;
@@ -292,34 +290,35 @@ i64 zan_shared_table_increment(i64 handle, const char *key, const char *column,
   return 0;
 }
 
-int32_t zan_shared_table_expire(i64 handle, const char *key, i64 ttl_ms) {
+int32_t zan_shared_table_expire(intptr_t handle, const char *key, i64 ttl_ms) {
   (void)handle;
   (void)key;
   (void)ttl_ms;
   return 0;
 }
 
-int32_t zan_shared_table_expire_at(i64 handle, const char *key, i64 unix_ms) {
+int32_t zan_shared_table_expire_at(intptr_t handle, const char *key,
+                                   i64 unix_ms) {
   (void)handle;
   (void)key;
   (void)unix_ms;
   return 0;
 }
 
-i64 zan_shared_table_expires_at(i64 handle, const char *key) {
+i64 zan_shared_table_expires_at(intptr_t handle, const char *key) {
   (void)handle;
   (void)key;
   return 0;
 }
 
-i64 zan_shared_table_purge_expired(i64 handle, i64 now_ms) {
+i64 zan_shared_table_purge_expired(intptr_t handle, i64 now_ms) {
   (void)handle;
   (void)now_ms;
   return 0;
 }
 
-int32_t zan_shared_table_rate_allow(i64 handle, const char *key, i64 now_ms,
-                                    i64 window_ms, i64 limit) {
+int32_t zan_shared_table_rate_allow(intptr_t handle, const char *key,
+                                    i64 now_ms, i64 window_ms, i64 limit) {
   (void)handle;
   (void)key;
   (void)now_ms;
@@ -328,8 +327,8 @@ int32_t zan_shared_table_rate_allow(i64 handle, const char *key, i64 now_ms,
   return 0;
 }
 
-int32_t zan_shared_table_lock_acquire(i64 handle, const char *key, i64 owner,
-                                      i64 now_ms, i64 lease_ms) {
+int32_t zan_shared_table_lock_acquire(intptr_t handle, const char *key,
+                                      i64 owner, i64 now_ms, i64 lease_ms) {
   (void)handle;
   (void)key;
   (void)owner;
@@ -338,39 +337,40 @@ int32_t zan_shared_table_lock_acquire(i64 handle, const char *key, i64 owner,
   return 0;
 }
 
-int32_t zan_shared_table_lock_release(i64 handle, const char *key, i64 owner) {
+int32_t zan_shared_table_lock_release(intptr_t handle, const char *key,
+                                      i64 owner) {
   (void)handle;
   (void)key;
   (void)owner;
   return 0;
 }
 
-int32_t zan_shared_table_delete(i64 handle, const char *key) {
+int32_t zan_shared_table_delete(intptr_t handle, const char *key) {
   (void)handle;
   (void)key;
   return 0;
 }
 
-int32_t zan_shared_table_exists(i64 handle, const char *key) {
+int32_t zan_shared_table_exists(intptr_t handle, const char *key) {
   (void)handle;
   (void)key;
   return 0;
 }
 
-i64 zan_shared_table_count(i64 handle) {
+i64 zan_shared_table_count(intptr_t handle) {
   (void)handle;
   return 0;
 }
 
-void zan_shared_table_clear(i64 handle) { (void)handle; }
+void zan_shared_table_clear(intptr_t handle) { (void)handle; }
 
-i64 zan_shared_table_stat(i64 handle, int32_t what) {
+i64 zan_shared_table_stat(intptr_t handle, int32_t what) {
   (void)handle;
   (void)what;
   return 0;
 }
 
-int32_t zan_shared_table_set_int_at(i64 handle, i64 key_hash,
+int32_t zan_shared_table_set_int_at(intptr_t handle, i64 key_hash,
                                     const char *column, i64 value) {
   (void)handle;
   (void)key_hash;
@@ -379,14 +379,15 @@ int32_t zan_shared_table_set_int_at(i64 handle, i64 key_hash,
   return 0;
 }
 
-i64 zan_shared_table_get_int_at(i64 handle, i64 key_hash, const char *column) {
+i64 zan_shared_table_get_int_at(intptr_t handle, i64 key_hash,
+                                const char *column) {
   (void)handle;
   (void)key_hash;
   (void)column;
   return 0;
 }
 
-int32_t zan_shared_table_try_get_int_at(i64 handle, i64 key_hash,
+int32_t zan_shared_table_try_get_int_at(intptr_t handle, i64 key_hash,
                                         const char *column, i64 *out_value) {
   (void)handle;
   (void)key_hash;
@@ -395,8 +396,8 @@ int32_t zan_shared_table_try_get_int_at(i64 handle, i64 key_hash,
   return 0;
 }
 
-i64 zan_shared_table_increment_at(i64 handle, i64 key_hash, const char *column,
-                                  i64 delta) {
+i64 zan_shared_table_increment_at(intptr_t handle, i64 key_hash,
+                                  const char *column, i64 delta) {
   (void)handle;
   (void)key_hash;
   (void)column;
@@ -404,8 +405,9 @@ i64 zan_shared_table_increment_at(i64 handle, i64 key_hash, const char *column,
   return 0;
 }
 
-i64 zan_shared_table_extreme_at(i64 handle, i64 key_hash, const char *column,
-                                i64 value, i64 keep_larger) {
+i64 zan_shared_table_extreme_at(intptr_t handle, i64 key_hash,
+                                const char *column, i64 value,
+                                i64 keep_larger) {
   (void)handle;
   (void)key_hash;
   (void)column;
@@ -414,7 +416,7 @@ i64 zan_shared_table_extreme_at(i64 handle, i64 key_hash, const char *column,
   return 0;
 }
 
-int32_t zan_shared_table_set_string_at(i64 handle, i64 key_hash,
+int32_t zan_shared_table_set_string_at(intptr_t handle, i64 key_hash,
                                        const char *column, const char *value) {
   (void)handle;
   (void)key_hash;
@@ -423,7 +425,7 @@ int32_t zan_shared_table_set_string_at(i64 handle, i64 key_hash,
   return 0;
 }
 
-const char *zan_shared_table_get_string_at(i64 handle, i64 key_hash,
+const char *zan_shared_table_get_string_at(intptr_t handle, i64 key_hash,
                                            const char *column) {
   (void)handle;
   (void)key_hash;
@@ -432,8 +434,8 @@ const char *zan_shared_table_get_string_at(i64 handle, i64 key_hash,
   return g_wasm_shared_string;
 }
 
-int32_t zan_shared_table_match_at(i64 handle, i64 key_hash, const char *column,
-                                  const char *text) {
+int32_t zan_shared_table_match_at(intptr_t handle, i64 key_hash,
+                                  const char *column, const char *text) {
   (void)handle;
   (void)key_hash;
   (void)column;
@@ -441,26 +443,26 @@ int32_t zan_shared_table_match_at(i64 handle, i64 key_hash, const char *column,
   return 0;
 }
 
-int32_t zan_shared_table_exists_at(i64 handle, i64 key_hash) {
+int32_t zan_shared_table_exists_at(intptr_t handle, i64 key_hash) {
   (void)handle;
   (void)key_hash;
   return 0;
 }
 
-int32_t zan_shared_table_delete_at(i64 handle, i64 key_hash) {
+int32_t zan_shared_table_delete_at(intptr_t handle, i64 key_hash) {
   (void)handle;
   (void)key_hash;
   return 0;
 }
 
-long zan_gate_new(void) { return 0; }
+i64 zan_gate_new(void) { return 0; }
 
-long zan_gate_arm(long h) {
+i64 zan_gate_arm(i64 h) {
   (void)h;
   return 0;
 }
 
-long zan_gate_prepare(long h) {
+i64 zan_gate_prepare(i64 h) {
   (void)h;
   return 0;
 }
@@ -471,13 +473,13 @@ long long zan_gate_arm_ms(long long h, long long ms) {
   return 0;
 }
 
-void zan_gate_signal(long h) { (void)h; }
+void zan_gate_signal(i64 h) { (void)h; }
 
-void zan_gate_signal_all(long h) { (void)h; }
+void zan_gate_signal_all(i64 h) { (void)h; }
 
-void zan_gate_free(long h) { (void)h; }
+void zan_gate_free(i64 h) { (void)h; }
 
-void zan_gate_ticket_signal_and_release(long h, long ticket) {
+void zan_gate_ticket_signal_and_release(i64 h, i64 ticket) {
   (void)h;
   (void)ticket;
 }

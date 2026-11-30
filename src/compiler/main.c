@@ -1440,6 +1440,10 @@ int main(int argc, char **argv) {
   const char *apk_path = opts.apk_path;
   const char *apk_package = opts.apk_package;
   const char *apk_label = opts.apk_label;
+  const char *apk_assets_dir = opts.apk_assets_dir;
+  for (int pi = 0; pi < opts.android_permission_count; pi++) {
+    proj_android_perm_push(opts.android_permissions[pi]);
+  }
   const char *ipa_path = opts.ipa_path;
   const char *ipa_bundle_id = opts.ipa_bundle_id;
   const char *ipa_name = opts.ipa_name;
@@ -1843,6 +1847,7 @@ int main(int argc, char **argv) {
         .apk_path = apk_path,
         .apk_package = apk_package,
         .apk_label = apk_label,
+        .apk_assets_dir = apk_assets_dir,
         .apk_arm64 = target.arch == ZAN_ARCH_AARCH64,
         .quiet = quiet,
         .driver_count = used_driver_count,

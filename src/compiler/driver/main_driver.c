@@ -1506,7 +1506,8 @@ static bool zan_apple_rt_mem_path(const zan_target_t *t, bool cross,
 
 static void zan_runtime_fallback(zan_irgen_t *g, LLVMValueRef value,
                                  bool use_comdat) {
-  if (!value || LLVMIsDeclaration(value))
+  if (!value || LLVMIsDeclaration(value) ||
+      LLVMGetLinkage(value) == LLVMInternalLinkage)
     return;
   LLVMSetLinkage(value, LLVMLinkOnceAnyLinkage);
   if (use_comdat) {
@@ -1718,7 +1719,7 @@ static void zan_prepare_static_runtime(zan_irgen_t *g,
     LLVMValueRef co_fallbacks[] = {g->rt_co_ready,          g->rt_co_poll,
                                    g->rt_co_frame_alloc,    g->rt_co_frame_free,
                                    g->rt_co_sched_init,     g->rt_co_sched_run,
-                                   g->rt_co_sched_run_until};
+                                   g->rt_co_sched_run_until, g->rt_co_delay};
     for (size_t i = 0; i < sizeof(co_fallbacks) / sizeof(co_fallbacks[0]); i++)
       zan_runtime_fallback(g, co_fallbacks[i], use_comdat);
   }

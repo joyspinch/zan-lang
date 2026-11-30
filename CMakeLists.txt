@@ -590,43 +590,75 @@ set(ZAN_RT_CRYPTO_SOURCES
 function(zan_add_crypto_archive archive compiler)
     set(_crypto_extra_flags ${ARGN})
     get_filename_component(_crypto_archive_stem "${archive}" NAME_WE)
+    set(_crypto_pure_asym FALSE)
+    if(_crypto_archive_stem STREQUAL "libzancrypto" AND
+       ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING)
+        set(_crypto_pure_asym TRUE)
+    endif()
     set(_crypto_objects)
     foreach(_crypto_src IN LISTS ZAN_RT_CRYPTO_TUS)
         get_filename_component(_crypto_stem "${_crypto_src}" NAME_WE)
         set(_crypto_obj "${CMAKE_BINARY_DIR}/${_crypto_archive_stem}_${_crypto_stem}${CMAKE_C_OUTPUT_EXTENSION}")
-        add_custom_command(
-            OUTPUT ${_crypto_obj}
-            COMMAND ${compiler} ${ZAN_RT_OBJ_DEFS} -std=c11
-                    -I ${CMAKE_SOURCE_DIR}/src/accel -I ${CMAKE_SOURCE_DIR}/src/runtime
-                    ${_crypto_extra_flags} -c ${_crypto_src}
-                    -MMD -MF "${_crypto_obj}.d" -MT "${_crypto_obj}" -o ${_crypto_obj}
-            DEPENDS ${_crypto_src} ${ZAN_RT_CRYPTO_HEADERS}
-            DEPFILE "${_crypto_obj}.d"
-            COMMENT "Building ${_crypto_stem} for ${_crypto_archive_stem}"
-            VERBATIM)
+        if(_crypto_pure_asym AND _crypto_stem STREQUAL "rt_hw_asym")
+            add_custom_command(
+                OUTPUT ${_crypto_obj}
+                COMMAND $<TARGET_FILE:zanc> -c -O2 --no-runtime-checks
+                        ${CMAKE_SOURCE_DIR}/src/runtime/zan/rt_hw_asym.zan
+                        -o ${_crypto_obj}
+                DEPENDS zanc ${CMAKE_SOURCE_DIR}/src/runtime/zan/rt_hw_asym.zan
+                COMMENT "Building ${_crypto_stem} in pure Zan for ${_crypto_archive_stem}"
+                VERBATIM)
+        else()
+            add_custom_command(
+                OUTPUT ${_crypto_obj}
+                COMMAND ${compiler} ${ZAN_RT_OBJ_DEFS} -std=c11
+                        -I ${CMAKE_SOURCE_DIR}/src/accel -I ${CMAKE_SOURCE_DIR}/src/runtime
+                        ${_crypto_extra_flags} -c ${_crypto_src}
+                        -MMD -MF "${_crypto_obj}.d" -MT "${_crypto_obj}" -o ${_crypto_obj}
+                DEPENDS ${_crypto_src} ${ZAN_RT_CRYPTO_HEADERS}
+                DEPFILE "${_crypto_obj}.d"
+                COMMENT "Building ${_crypto_stem} for ${_crypto_archive_stem}"
+                VERBATIM)
+        endif()
         list(APPEND _crypto_objects ${_crypto_obj})
     endforeach()
-    add_custom_command(
-        OUTPUT ${archive}
-        COMMAND ${CMAKE_COMMAND} -E rm -f ${archive}
-        COMMAND ${CMAKE_AR} rc ${archive} ${_crypto_objects}
-        COMMAND ${CMAKE_RANLIB} ${archive}
-        DEPENDS ${_crypto_objects}
-        COMMENT "Archiving hardware/SIMD feature members (${_crypto_archive_stem})"
-        VERBATIM)
+    if(_crypto_pure_asym)
+        add_custom_command(
+            OUTPUT ${archive}
+            COMMAND ${CMAKE_COMMAND} -E rm -f ${archive}
+            COMMAND ${CMAKE_AR} rc ${archive} ${_crypto_objects}
+            COMMAND ${CMAKE_RANLIB} ${archive}
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    ${archive}
+                    $<TARGET_FILE_DIR:zanc>/libzancrypto${CMAKE_C_STATIC_LIBRARY_SUFFIX}
+            DEPENDS ${_crypto_objects}
+            COMMENT "Archiving hardware/SIMD + pure-Zan asym members (${_crypto_archive_stem})"
+            VERBATIM)
+    else()
+        add_custom_command(
+            OUTPUT ${archive}
+            COMMAND ${CMAKE_COMMAND} -E rm -f ${archive}
+            COMMAND ${CMAKE_AR} rc ${archive} ${_crypto_objects}
+            COMMAND ${CMAKE_RANLIB} ${archive}
+            DEPENDS ${_crypto_objects}
+            COMMENT "Archiving hardware/SIMD feature members (${_crypto_archive_stem})"
+            VERBATIM)
+    endif()
 endfunction()
 
 set(ZAN_RT_CRYPTO_ARCHIVE "${CMAKE_BINARY_DIR}/libzancrypto.a")
 zan_add_crypto_archive("${ZAN_RT_CRYPTO_ARCHIVE}" "${ZAN_RT_OBJ_CC}"
     ${ZAN_RT_OBJ_FLAGS} ${ZAN_RT_OBJ_OPT} ${ZAN_RT_OBJ_SECTIONS})
 add_custom_target(zanrt_crypto ALL DEPENDS ${ZAN_RT_CRYPTO_ARCHIVE})
-add_dependencies(zanc zanrt_crypto)
 target_compile_definitions(zanc PRIVATE ZAN_RT_CRYPTO_ARCHIVE="${ZAN_RT_CRYPTO_ARCHIVE}")
-add_custom_command(TARGET zanc POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            ${ZAN_RT_CRYPTO_ARCHIVE}
-            $<TARGET_FILE_DIR:zanc>/libzancrypto${CMAKE_C_STATIC_LIBRARY_SUFFIX}
-    VERBATIM)
+if(NOT (ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING))
+    add_dependencies(zanc zanrt_crypto)
+    add_custom_command(TARGET zanc POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${ZAN_RT_CRYPTO_ARCHIVE}
+                $<TARGET_FILE_DIR:zanc>/libzancrypto${CMAKE_C_STATIC_LIBRARY_SUFFIX}
+        VERBATIM)
+endif()
 
 # Generic embedded-resource read API (src/runtime/zan/zan_embed_api.zan). The data
 # table is registered by a generated object (scripts/gen_embed.ps1) when a
@@ -937,6 +969,23 @@ else()
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 ${ZAN_RT_DECIMAL_OBJ} $<TARGET_FILE_DIR:zanc>/zanrt_decimal${CMAKE_C_OUTPUT_EXTENSION}
         VERBATIM)
+endif()
+
+# ---- Stackless coroutine ready-queue driver (src/runtime/zan/rt_co.zan) ----
+# Pure-Zan replacement for src/runtime/rt_co.c used by single-threaded runtime
+# tests (zanrt_io_addr_test, zanrt_sigpipe_test) and standalone coroutine drivers.
+set(ZAN_RT_CO_OBJ "${CMAKE_BINARY_DIR}/zanrt_co${CMAKE_C_OUTPUT_EXTENSION}")
+if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING)
+    add_custom_command(
+        OUTPUT ${ZAN_RT_CO_OBJ}
+        COMMAND $<TARGET_FILE:zanc> -c -O2 --no-runtime-checks
+                ${CMAKE_SOURCE_DIR}/src/runtime/zan/rt_co.zan
+                -o ${ZAN_RT_CO_OBJ}
+        DEPENDS zanc
+                ${CMAKE_SOURCE_DIR}/src/runtime/zan/rt_co.zan
+        COMMENT "Building stackless coroutine driver object in pure Zan (zanrt_co)"
+        VERBATIM)
+    add_custom_target(zanrt_co ALL DEPENDS ${ZAN_RT_CO_OBJ})
 endif()
 
 # ---- Self-contained linking toolchain (Windows) ----
@@ -1463,12 +1512,52 @@ if(_zan_pwsh)
   set_tests_properties(tool_sched_selftest PROPERTIES TIMEOUT 300)
 endif()
 
-add_executable(zanrt_sync_test
-    tests/runtime/rt_sync_test.c
-    src/runtime/rt_sync.c
-    src/runtime/rt_file.c
-    src/runtime/rt_timer.c # zan_rt_fatal: rt_sync's OOM funnel
-)
+# When ZAN_PURE_ZAN_RUNTIME is enabled on a host linker that accepts zanc's
+# emitted objects (Clang+lld-link on Windows, or native Linux/macOS), link the
+# runtime contract/stress CTest executables directly against the pure-Zan
+# zanrt_*.obj artifacts so ctest guards the production pure-Zan runtime rather
+# than legacy src/runtime/rt_*.c. Note: these test targets depend on zanrt_*
+# (which depend on zanc), so they are built as part of ALL rather than added
+# as dependencies of zanc (preventing a zanc -> test -> zanrt_* -> zanc cycle).
+set(ZAN_PURE_ZAN_CTEST_LINK FALSE)
+if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND
+   ((WIN32 AND CMAKE_C_COMPILER_ID MATCHES "Clang") OR
+    CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE))
+    set(ZAN_PURE_ZAN_CTEST_LINK TRUE)
+endif()
+
+function(zan_attach_pure_zan_rt target)
+    cmake_parse_arguments(ARG "" "" "TARGETS;OBJS;WIN_LIBS" ${ARGN})
+    add_dependencies(${target} ${ARG_TARGETS})
+    target_link_libraries(${target} PRIVATE ${ARG_OBJS})
+    if(WIN32)
+        if(_zanc_triple MATCHES "msvc")
+            target_link_options(${target} PRIVATE -fuse-ld=lld-link)
+            if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|aarch64|arm64)$")
+                target_link_options(${target} PRIVATE -Wl,/alternatename:___chkstk_ms=__chkstk)
+            endif()
+        endif()
+        if(ARG_WIN_LIBS)
+            target_link_libraries(${target} PRIVATE ${ARG_WIN_LIBS})
+        endif()
+    endif()
+endfunction()
+
+if(ZAN_PURE_ZAN_CTEST_LINK)
+    add_executable(zanrt_sync_test tests/runtime/rt_sync_test.c)
+    zan_attach_pure_zan_rt(zanrt_sync_test
+        TARGETS zanrt_sync zanrt_file zanrt_timer zanrt_crash
+        OBJS ${ZAN_RT_SYNC_OBJ} ${ZAN_RT_FILE_OBJ} ${ZAN_RT_TIMER_OBJ} ${ZAN_RT_CRASH_OBJ}
+        WIN_LIBS ws2_32 advapi32 shell32)
+else()
+    add_executable(zanrt_sync_test
+        tests/runtime/rt_sync_test.c
+        src/runtime/rt_sync.c
+        src/runtime/rt_file.c
+        src/runtime/rt_timer.c # zan_rt_fatal: rt_sync's OOM funnel
+    )
+    add_dependencies(zanc zanrt_sync_test)
+endif()
 target_include_directories(zanrt_sync_test PRIVATE ${CMAKE_SOURCE_DIR})
 set_target_properties(zanrt_sync_test PROPERTIES
     C_STANDARD 11
@@ -1489,7 +1578,6 @@ else()
     endif()
 endif()
 add_test(NAME runtime_sync COMMAND zanrt_sync_test)
-add_dependencies(zanc zanrt_sync_test)
 
 # Crash-log size cap: zan_crash.log grows a line per process start/exit, so a
 # full gate run writes megabytes into it and buries the real crash record.
@@ -1515,13 +1603,22 @@ add_dependencies(zanc zanrt_crash_log_test)
 
 # DNS all-address resolution + binary CIDR classification for the
 # external-call transport: literals and localhost only, no public net.
-add_executable(zanrt_io_addr_test
-    tests/runtime/rt_io_addr_test.c
-    src/runtime/rt_io.c
-    src/runtime/rt_co.c
-    src/runtime/rt_crash.c
-    src/runtime/rt_timer.c
-)
+if(ZAN_PURE_ZAN_CTEST_LINK)
+    add_executable(zanrt_io_addr_test tests/runtime/rt_io_addr_test.c)
+    zan_attach_pure_zan_rt(zanrt_io_addr_test
+        TARGETS zanrt_io zanrt_co zanrt_crash zanrt_timer
+        OBJS ${ZAN_RT_IO_OBJ} ${ZAN_RT_CO_OBJ} ${ZAN_RT_CRASH_OBJ} ${ZAN_RT_TIMER_OBJ}
+        WIN_LIBS ws2_32 mswsock advapi32 shell32)
+else()
+    add_executable(zanrt_io_addr_test
+        tests/runtime/rt_io_addr_test.c
+        src/runtime/rt_io.c
+        src/runtime/rt_co.c
+        src/runtime/rt_crash.c
+        src/runtime/rt_timer.c
+    )
+    add_dependencies(zanc zanrt_io_addr_test)
+endif()
 target_compile_definitions(zanrt_io_addr_test PRIVATE ZAN_IO_STACKLESS_ONLY)
 target_include_directories(zanrt_io_addr_test PRIVATE ${CMAKE_SOURCE_DIR})
 set_target_properties(zanrt_io_addr_test PROPERTIES
@@ -1542,18 +1639,25 @@ else()
 endif()
 add_test(NAME runtime_io_addr COMMAND zanrt_io_addr_test)
 set_tests_properties(runtime_io_addr PROPERTIES TIMEOUT 30)
-add_dependencies(zanc zanrt_io_addr_test)
 
 # A hung-up peer (a closed SSE tab) must not kill the process with SIGPIPE.
 # POSIX only: Windows has no such signal.
 if(NOT WIN32)
-    add_executable(zanrt_sigpipe_test
-        tests/runtime/rt_sigpipe_test.c
-        src/runtime/rt_io.c
-        src/runtime/rt_co.c
-        src/runtime/rt_crash.c
-        src/runtime/rt_timer.c
-    )
+    if(ZAN_PURE_ZAN_CTEST_LINK)
+        add_executable(zanrt_sigpipe_test tests/runtime/rt_sigpipe_test.c)
+        zan_attach_pure_zan_rt(zanrt_sigpipe_test
+            TARGETS zanrt_io zanrt_co zanrt_crash zanrt_timer
+            OBJS ${ZAN_RT_IO_OBJ} ${ZAN_RT_CO_OBJ} ${ZAN_RT_CRASH_OBJ} ${ZAN_RT_TIMER_OBJ})
+    else()
+        add_executable(zanrt_sigpipe_test
+            tests/runtime/rt_sigpipe_test.c
+            src/runtime/rt_io.c
+            src/runtime/rt_co.c
+            src/runtime/rt_crash.c
+            src/runtime/rt_timer.c
+        )
+        add_dependencies(zanc zanrt_sigpipe_test)
+    endif()
     target_compile_definitions(zanrt_sigpipe_test PRIVATE ZAN_IO_STACKLESS_ONLY)
     target_include_directories(zanrt_sigpipe_test PRIVATE ${CMAKE_SOURCE_DIR})
     set_target_properties(zanrt_sigpipe_test PROPERTIES
@@ -1567,7 +1671,6 @@ if(NOT WIN32)
     target_link_libraries(zanrt_sigpipe_test PRIVATE Threads::Threads)
     add_test(NAME runtime_sigpipe COMMAND zanrt_sigpipe_test)
     set_tests_properties(runtime_sigpipe PROPERTIES TIMEOUT 30)
-    add_dependencies(zanc zanrt_sigpipe_test)
 endif()
 
 # B-ID30: a ready() during a foreground multi-worker run must not start a
@@ -1576,12 +1679,20 @@ endif()
 # The thread-count assertion reads /proc (Linux); elsewhere it degrades to
 # proving the frames still run to completion under the single-pool gate.
 if(NOT WIN32)
-    add_executable(zanrt_fg_pool_test
-        tests/runtime/rt_fg_pool_test.c
-        src/runtime/rt_io.c
-        src/runtime/rt_crash.c
-        src/runtime/rt_timer.c
-    )
+    if(ZAN_PURE_ZAN_CTEST_LINK)
+        add_executable(zanrt_fg_pool_test tests/runtime/rt_fg_pool_test.c)
+        zan_attach_pure_zan_rt(zanrt_fg_pool_test
+            TARGETS zanrt_io_mt zanrt_crash zanrt_timer
+            OBJS ${ZAN_RT_IO_MT_OBJ} ${ZAN_RT_CRASH_OBJ} ${ZAN_RT_TIMER_OBJ})
+    else()
+        add_executable(zanrt_fg_pool_test
+            tests/runtime/rt_fg_pool_test.c
+            src/runtime/rt_io.c
+            src/runtime/rt_crash.c
+            src/runtime/rt_timer.c
+        )
+        add_dependencies(zanc zanrt_fg_pool_test)
+    endif()
     target_compile_definitions(zanrt_fg_pool_test PRIVATE
         ZAN_IO_STACKLESS_ONLY ZAN_CO_DRIVER)
     target_include_directories(zanrt_fg_pool_test PRIVATE ${CMAKE_SOURCE_DIR})
@@ -1598,12 +1709,20 @@ if(NOT WIN32)
     endif()
     add_test(NAME runtime_fg_pool COMMAND zanrt_fg_pool_test)
     set_tests_properties(runtime_fg_pool PROPERTIES TIMEOUT 60)
-    add_dependencies(zanc zanrt_fg_pool_test)
 endif()
 
-add_executable(zanrt_worker_eh_test
-  tests/runtime/rt_worker_eh_test.c src/runtime/rt_io.c
-  src/runtime/rt_crash.c src/runtime/rt_timer.c)
+if(ZAN_PURE_ZAN_CTEST_LINK)
+    add_executable(zanrt_worker_eh_test tests/runtime/rt_worker_eh_test.c)
+    zan_attach_pure_zan_rt(zanrt_worker_eh_test
+        TARGETS zanrt_io_mt zanrt_crash zanrt_timer
+        OBJS ${ZAN_RT_IO_MT_OBJ} ${ZAN_RT_CRASH_OBJ} ${ZAN_RT_TIMER_OBJ}
+        WIN_LIBS ws2_32 mswsock advapi32 shell32)
+else()
+    add_executable(zanrt_worker_eh_test
+      tests/runtime/rt_worker_eh_test.c src/runtime/rt_io.c
+      src/runtime/rt_crash.c src/runtime/rt_timer.c)
+    add_dependencies(zanc zanrt_worker_eh_test)
+endif()
 target_compile_definitions(zanrt_worker_eh_test PRIVATE
   ZAN_IO_STACKLESS_ONLY ZAN_CO_DRIVER _GNU_SOURCE)
 set_target_properties(zanrt_worker_eh_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES)
@@ -1618,16 +1737,22 @@ else()
 endif()
 add_test(NAME runtime_worker_eh COMMAND zanrt_worker_eh_test)
 set_tests_properties(runtime_worker_eh PROPERTIES TIMEOUT 60)
-add_dependencies(zanc zanrt_worker_eh_test)
 
-add_executable(zan_embed_string_abi_test
-  tests/runtime/embed_string_abi.c src/embed/zan_embed_api.c)
+if(ZAN_PURE_ZAN_CTEST_LINK)
+    add_executable(zan_embed_string_abi_test tests/runtime/embed_string_abi.c)
+    zan_attach_pure_zan_rt(zan_embed_string_abi_test
+        TARGETS zan_embed_api
+        OBJS ${ZAN_EMBED_OBJ})
+else()
+    add_executable(zan_embed_string_abi_test
+      tests/runtime/embed_string_abi.c src/embed/zan_embed_api.c)
+    add_dependencies(zanc zan_embed_string_abi_test)
+endif()
 set_target_properties(zan_embed_string_abi_test PROPERTIES
   C_STANDARD 11 C_STANDARD_REQUIRED YES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/cases")
 add_test(NAME runtime_embed_string_abi COMMAND zan_embed_string_abi_test)
 set_tests_properties(runtime_embed_string_abi PROPERTIES TIMEOUT 30)
-add_dependencies(zanc zan_embed_string_abi_test)
 
 add_executable(zanrt_task_handle_registry_test tests/runtime/task_handle_registry.c)
 set_target_properties(zanrt_task_handle_registry_test PROPERTIES
@@ -1643,11 +1768,20 @@ add_dependencies(zanc zanrt_task_handle_registry_test)
 
 # `lock (obj)` monitor: recursion, contention, distinct objects, address reuse,
 # bounded block recycling (TSan recipe in the test's header comment).
-add_executable(zanrt_monitor_lock_test
-  tests/runtime/monitor_lock.c
-  src/runtime/rt_sync.c
-  src/runtime/rt_file.c
-  src/runtime/rt_timer.c)
+if(ZAN_PURE_ZAN_CTEST_LINK)
+    add_executable(zanrt_monitor_lock_test tests/runtime/monitor_lock.c)
+    zan_attach_pure_zan_rt(zanrt_monitor_lock_test
+        TARGETS zanrt_sync zanrt_file zanrt_timer zanrt_crash
+        OBJS ${ZAN_RT_SYNC_OBJ} ${ZAN_RT_FILE_OBJ} ${ZAN_RT_TIMER_OBJ} ${ZAN_RT_CRASH_OBJ}
+        WIN_LIBS ws2_32 advapi32 shell32)
+else()
+    add_executable(zanrt_monitor_lock_test
+      tests/runtime/monitor_lock.c
+      src/runtime/rt_sync.c
+      src/runtime/rt_file.c
+      src/runtime/rt_timer.c)
+    add_dependencies(zanc zanrt_monitor_lock_test)
+endif()
 target_include_directories(zanrt_monitor_lock_test PRIVATE ${CMAKE_SOURCE_DIR}/src/runtime)
 set_target_properties(zanrt_monitor_lock_test PROPERTIES
   C_STANDARD 11 C_STANDARD_REQUIRED YES
@@ -1662,7 +1796,6 @@ if(NOT WIN32)
 endif()
 add_test(NAME runtime_monitor_lock COMMAND zanrt_monitor_lock_test)
 set_tests_properties(runtime_monitor_lock PROPERTIES TIMEOUT 120)
-add_dependencies(zanc zanrt_monitor_lock_test)
 
 add_executable(zanrt_timer_delay_cancel_index_test tests/runtime/timer_delay_cancel_index.c)
 set_target_properties(zanrt_timer_delay_cancel_index_test PROPERTIES
@@ -1675,9 +1808,18 @@ add_test(NAME runtime_timer_delay_cancel_index COMMAND zanrt_timer_delay_cancel_
 set_tests_properties(runtime_timer_delay_cancel_index PROPERTIES TIMEOUT 60)
 add_dependencies(zanc zanrt_timer_delay_cancel_index_test)
 
-add_executable(zanrt_task_frame_allocator_test
-  tests/runtime/task_frame_allocator.c src/runtime/rt_io.c
-  src/runtime/rt_crash.c src/runtime/rt_timer.c)
+if(ZAN_PURE_ZAN_CTEST_LINK)
+    add_executable(zanrt_task_frame_allocator_test tests/runtime/task_frame_allocator.c)
+    zan_attach_pure_zan_rt(zanrt_task_frame_allocator_test
+        TARGETS zanrt_io_mt zanrt_crash zanrt_timer
+        OBJS ${ZAN_RT_IO_MT_OBJ} ${ZAN_RT_CRASH_OBJ} ${ZAN_RT_TIMER_OBJ}
+        WIN_LIBS ws2_32 mswsock advapi32 shell32)
+else()
+    add_executable(zanrt_task_frame_allocator_test
+      tests/runtime/task_frame_allocator.c src/runtime/rt_io.c
+      src/runtime/rt_crash.c src/runtime/rt_timer.c)
+    add_dependencies(zanc zanrt_task_frame_allocator_test)
+endif()
 target_compile_definitions(zanrt_task_frame_allocator_test PRIVATE
   ZAN_IO_STACKLESS_ONLY ZAN_CO_DRIVER _GNU_SOURCE)
 set_target_properties(zanrt_task_frame_allocator_test PROPERTIES
@@ -1694,7 +1836,6 @@ else()
 endif()
 add_test(NAME runtime_task_frame_allocator COMMAND zanrt_task_frame_allocator_test)
 set_tests_properties(runtime_task_frame_allocator PROPERTIES TIMEOUT 60)
-add_dependencies(zanc zanrt_task_frame_allocator_test)
 
 # Source-include/stub scheduler makes timer-before-park races deterministic.
 add_executable(zanrt_gate_timeout_test tests/runtime/rt_gate_timeout_test.c)
@@ -1740,15 +1881,24 @@ if(NOT WIN32)
 endif()
 
 if(WIN32)
-  add_executable(zanrt_iocp_timeout_test
-    tests/runtime/rt_iocp_timeout_test.c src/runtime/rt_crash.c src/runtime/rt_timer.c)
+  if(ZAN_PURE_ZAN_CTEST_LINK)
+    add_executable(zanrt_iocp_timeout_test tests/runtime/rt_iocp_timeout_test.c)
+    zan_attach_pure_zan_rt(zanrt_iocp_timeout_test
+      TARGETS zanrt_crash zanrt_timer
+      OBJS ${ZAN_RT_CRASH_OBJ} ${ZAN_RT_TIMER_OBJ}
+      WIN_LIBS ws2_32 mswsock advapi32 shell32)
+  else()
+    add_executable(zanrt_iocp_timeout_test
+      tests/runtime/rt_iocp_timeout_test.c src/runtime/rt_crash.c src/runtime/rt_timer.c)
+    add_dependencies(zanc zanrt_iocp_timeout_test)
+  endif()
   target_link_libraries(zanrt_iocp_timeout_test PRIVATE ws2_32 mswsock)
   add_test(NAME runtime_iocp_timeout COMMAND zanrt_iocp_timeout_test)
   set_tests_properties(runtime_iocp_timeout PROPERTIES TIMEOUT 60)
   add_executable(zanrt_mem_recommit_test tests/runtime/rt_mem_recommit_test.c)
   add_test(NAME runtime_mem_recommit COMMAND zanrt_mem_recommit_test)
   set_tests_properties(runtime_mem_recommit PROPERTIES TIMEOUT 60)
-  add_dependencies(zanc zanrt_iocp_timeout_test zanrt_mem_recommit_test)
+  add_dependencies(zanc zanrt_mem_recommit_test)
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -1763,17 +1913,31 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_test(NAME runtime_hash_salt COMMAND zanrt_hash_salt_test)
   set_tests_properties(runtime_hash_salt PROPERTIES TIMEOUT 15)
 
-  add_executable(zanrt_io_handoff_test
-    tests/runtime/rt_io_handoff_test.c src/runtime/rt_timer.c src/runtime/rt_crash.c)
+  if(ZAN_PURE_ZAN_CTEST_LINK)
+    add_executable(zanrt_io_handoff_test tests/runtime/rt_io_handoff_test.c)
+    zan_attach_pure_zan_rt(zanrt_io_handoff_test
+      TARGETS zanrt_timer zanrt_crash
+      OBJS ${ZAN_RT_TIMER_OBJ} ${ZAN_RT_CRASH_OBJ})
+  else()
+    add_executable(zanrt_io_handoff_test
+      tests/runtime/rt_io_handoff_test.c src/runtime/rt_timer.c src/runtime/rt_crash.c)
+  endif()
   target_compile_definitions(zanrt_io_handoff_test PRIVATE _GNU_SOURCE)
   target_include_directories(zanrt_io_handoff_test PRIVATE ${CMAKE_SOURCE_DIR}/src/runtime)
   target_link_libraries(zanrt_io_handoff_test PRIVATE Threads::Threads rt)
   add_test(NAME runtime_io_handoff COMMAND zanrt_io_handoff_test)
   set_tests_properties(runtime_io_handoff PROPERTIES TIMEOUT 15)
 
-  add_executable(zanrt_multiworker_soak_test
-    tests/runtime/rt_multiworker_soak_test.c src/runtime/rt_io.c
-    src/runtime/rt_timer.c src/runtime/rt_crash.c)
+  if(ZAN_PURE_ZAN_CTEST_LINK)
+    add_executable(zanrt_multiworker_soak_test tests/runtime/rt_multiworker_soak_test.c)
+    zan_attach_pure_zan_rt(zanrt_multiworker_soak_test
+      TARGETS zanrt_io_mt zanrt_timer zanrt_crash
+      OBJS ${ZAN_RT_IO_MT_OBJ} ${ZAN_RT_TIMER_OBJ} ${ZAN_RT_CRASH_OBJ})
+  else()
+    add_executable(zanrt_multiworker_soak_test
+      tests/runtime/rt_multiworker_soak_test.c src/runtime/rt_io.c
+      src/runtime/rt_timer.c src/runtime/rt_crash.c)
+  endif()
   target_compile_definitions(zanrt_multiworker_soak_test PRIVATE
     _GNU_SOURCE ZAN_IO_STACKLESS_ONLY ZAN_CO_DRIVER)
   target_include_directories(zanrt_multiworker_soak_test PRIVATE
@@ -3528,11 +3692,18 @@ set_tests_properties(runtime_heap_diagnostics PROPERTIES TIMEOUT 30)
 # heap, where the guard never runs), and ld64 has no --wrap, so the Linux CI
 # job is where this runs.
 if(NOT WIN32 AND NOT APPLE)
-  add_executable(zan_rt_mem_dblfree_test
-    tests/runtime/rt_mem_dblfree_test.c
-    src/runtime/rt_mem.c
-    src/runtime/rt_timer.c # zan_rt_fatal: the slab guards funnel through it
-  )
+  if(ZAN_PURE_ZAN_CTEST_LINK)
+    add_executable(zan_rt_mem_dblfree_test tests/runtime/rt_mem_dblfree_test.c)
+    zan_attach_pure_zan_rt(zan_rt_mem_dblfree_test
+      TARGETS zanrt_mem zanrt_timer zanrt_crash
+      OBJS ${ZAN_RT_MEM_OBJ} ${ZAN_RT_TIMER_OBJ} ${ZAN_RT_CRASH_OBJ})
+  else()
+    add_executable(zan_rt_mem_dblfree_test
+      tests/runtime/rt_mem_dblfree_test.c
+      src/runtime/rt_mem.c
+      src/runtime/rt_timer.c # zan_rt_fatal: the slab guards funnel through it
+    )
+  endif()
   target_include_directories(zan_rt_mem_dblfree_test PRIVATE ${CMAKE_SOURCE_DIR})
   set_target_properties(zan_rt_mem_dblfree_test PROPERTIES
     C_STANDARD 11
@@ -3549,11 +3720,18 @@ if(NOT WIN32 AND NOT APPLE)
   # Cross-thread frees: a block freed by a thread that did not allocate it must
   # go back to the owning cache, or a server's allocate-here/free-there traffic
   # drifts every block one way and the allocating thread maps slabs forever.
-  add_executable(zan_rt_mem_remote_test
-    tests/runtime/rt_mem_remote_test.c
-    src/runtime/rt_mem.c
-    src/runtime/rt_timer.c # zan_rt_fatal: the slab guards funnel through it
-  )
+  if(ZAN_PURE_ZAN_CTEST_LINK)
+    add_executable(zan_rt_mem_remote_test tests/runtime/rt_mem_remote_test.c)
+    zan_attach_pure_zan_rt(zan_rt_mem_remote_test
+      TARGETS zanrt_mem zanrt_timer zanrt_crash
+      OBJS ${ZAN_RT_MEM_OBJ} ${ZAN_RT_TIMER_OBJ} ${ZAN_RT_CRASH_OBJ})
+  else()
+    add_executable(zan_rt_mem_remote_test
+      tests/runtime/rt_mem_remote_test.c
+      src/runtime/rt_mem.c
+      src/runtime/rt_timer.c # zan_rt_fatal: the slab guards funnel through it
+    )
+  endif()
   target_include_directories(zan_rt_mem_remote_test PRIVATE ${CMAKE_SOURCE_DIR})
   set_target_properties(zan_rt_mem_remote_test PROPERTIES
     C_STANDARD 11
@@ -3567,9 +3745,16 @@ if(NOT WIN32 AND NOT APPLE)
   add_test(NAME runtime_mem_remote COMMAND zan_rt_mem_remote_test)
   set_tests_properties(runtime_mem_remote PROPERTIES TIMEOUT 60)
 
-  add_executable(zan_rt_mem_musl_calloc_test
-    tests/runtime/rt_mem_musl_calloc_test.c
-    src/runtime/rt_mem.c src/runtime/rt_timer.c src/runtime/rt_crash.c)
+  if(ZAN_PURE_ZAN_CTEST_LINK)
+    add_executable(zan_rt_mem_musl_calloc_test tests/runtime/rt_mem_musl_calloc_test.c)
+    zan_attach_pure_zan_rt(zan_rt_mem_musl_calloc_test
+      TARGETS zanrt_mem zanrt_timer zanrt_crash
+      OBJS ${ZAN_RT_MEM_OBJ} ${ZAN_RT_TIMER_OBJ} ${ZAN_RT_CRASH_OBJ})
+  else()
+    add_executable(zan_rt_mem_musl_calloc_test
+      tests/runtime/rt_mem_musl_calloc_test.c
+      src/runtime/rt_mem.c src/runtime/rt_timer.c src/runtime/rt_crash.c)
+  endif()
   target_include_directories(zan_rt_mem_musl_calloc_test PRIVATE ${CMAKE_SOURCE_DIR})
   set_target_properties(zan_rt_mem_musl_calloc_test PROPERTIES
     C_STANDARD 11 C_STANDARD_REQUIRED YES)
@@ -3584,9 +3769,16 @@ endif()
 # Apple has no --wrap: Zan code calls zan_mem_* by name and a registered
 # malloc zone hands libc free/realloc of Zan blocks back to rt_mem.c.
 if(APPLE)
-  add_executable(zan_rt_mem_apple_zone_test
-    tests/runtime/rt_mem_apple_zone_test.c
-    src/runtime/rt_mem.c src/runtime/rt_timer.c src/runtime/rt_crash.c)
+  if(ZAN_PURE_ZAN_CTEST_LINK)
+    add_executable(zan_rt_mem_apple_zone_test tests/runtime/rt_mem_apple_zone_test.c)
+    zan_attach_pure_zan_rt(zan_rt_mem_apple_zone_test
+      TARGETS zanrt_mem zanrt_timer zanrt_crash
+      OBJS ${ZAN_RT_MEM_OBJ} ${ZAN_RT_TIMER_OBJ} ${ZAN_RT_CRASH_OBJ})
+  else()
+    add_executable(zan_rt_mem_apple_zone_test
+      tests/runtime/rt_mem_apple_zone_test.c
+      src/runtime/rt_mem.c src/runtime/rt_timer.c src/runtime/rt_crash.c)
+  endif()
   target_include_directories(zan_rt_mem_apple_zone_test PRIVATE ${CMAKE_SOURCE_DIR})
   set_target_properties(zan_rt_mem_apple_zone_test PROPERTIES
     C_STANDARD 11 C_STANDARD_REQUIRED YES)
@@ -6713,6 +6905,18 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
         -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
     set_tests_properties(conformance_gui_window_round_restore PROPERTIES
       TIMEOUT 360 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" ENVIRONMENT "ZAN_RT_HARD=1")
+    add_test(NAME conformance_gui_win32_multiwindow_shape_isolation
+      COMMAND ${CMAKE_COMMAND}
+        -DZANC=$<TARGET_FILE:zanc>
+        -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/win32_multiwindow_shape_isolation_test.zan
+        "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+        -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_win32_multiwindow_shape_isolation.out
+        -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_win32_multiwindow_shape_isolation${_exe_ext}
+        -DSTDLIB_STAMP=${_stdlib_stamp}
+        -DWORKDIR=${CMAKE_SOURCE_DIR}
+        -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+    set_tests_properties(conformance_gui_win32_multiwindow_shape_isolation PROPERTIES
+      TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     add_test(NAME conformance_gui_uidriver_client_dev
       COMMAND ${CMAKE_COMMAND}
         -DZANC=$<TARGET_FILE:zanc>

@@ -333,11 +333,16 @@ if (target.os == ZAN_OS_WINDOWS) {
     free(source);
     return 1;
   }
+  char crt_begin_so[1300], crt_end_so[1300];
+  snprintf(crt_begin_so, sizeof(crt_begin_so), "%s/crtbegin_so.o", sys3);
+  snprintf(crt_end_so, sizeof(crt_end_so), "%s/crtend_so.o", sys3);
   snprintf(cmd, sizeof(cmd),
            "ld.lld -shared --no-undefined --eh-frame-hdr --gc-sections%s -o "
-           "\"%s\" \"%s\"",
-           (publish_mode || strip_symbols) ? " -s --icf=all -O2" : "", obj_path,
-           obj_tmp);
+           "\"%s\"",
+           (publish_mode || strip_symbols) ? " -s --icf=all -O2" : "", obj_path);
+  if (zan_file_exists(crt_begin_so))
+    cmd_appendf(cmd, sizeof(cmd), " \"%s\"", crt_begin_so);
+  cmd_appendf(cmd, sizeof(cmd), " \"%s\"", obj_tmp);
   if (needs_activity_glue)
     cmd_appendf(cmd, sizeof(cmd), " \"%s\"", glue3);
   for (int di = 0; di < zan_lib_ndirs; di++) {
@@ -403,6 +408,8 @@ if (target.os == ZAN_OS_WINDOWS) {
               " \"%s/libc++abi.a\" \"%s/libunwind.a\""
               " \"%s/libclang_rt.builtins.a\"",
               sys3, sys3, sys3);
+  if (zan_file_exists(crt_end_so))
+    cmd_appendf(cmd, sizeof(cmd), " \"%s\"", crt_end_so);
   if (getenv("ZAN_VERBOSE_LINK"))
     fprintf(stderr, "[link] %s\n", cmd);
   link_ret = system(cmd);

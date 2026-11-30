@@ -94,6 +94,23 @@ static int compile_ir_object(int argc, char **argv) {
   }
   if (zan_opt_run_passes_on_module(module, machine, level, NULL) != ZAN_OK)
     goto done;
+  if (strstr(triple, "windows") != NULL) {
+    unsigned uw_kind = LLVMGetEnumAttributeKindForName("uwtable", 7);
+    if (uw_kind) {
+      LLVMAttributeRef uw_attr =
+          LLVMCreateEnumAttribute(context, uw_kind, 2 /* UWTableKind::Async */);
+      for (LLVMValueRef fn = LLVMGetFirstFunction(module); fn;
+           fn = LLVMGetNextFunction(fn)) {
+        if (LLVMIsDeclaration(fn))
+          continue;
+        if (!LLVMGetEnumAttributeAtIndex(
+                fn, (LLVMAttributeIndex)LLVMAttributeFunctionIndex, uw_kind)) {
+          LLVMAddAttributeAtIndex(
+              fn, (LLVMAttributeIndex)LLVMAttributeFunctionIndex, uw_attr);
+        }
+      }
+    }
+  }
 
   if (!create_link_work_dir(output)) {
     fprintf(stderr, "error: cannot create a staging directory for '%s'\n",

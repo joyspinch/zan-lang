@@ -237,22 +237,22 @@ long long zan_file_open(const char *path, const char *mode) {
     return handle;
 }
 
-long long zan_file_read(long long handle, long long buf, long long count) {
+long long zan_file_read(long long handle, intptr_t buf, long long count) {
     if (!buf || count <= 0) return 0;
     long idx;
     FILE *f = zan_fh_pin(handle, &idx);
     if (!f) return 0;
-    long long n = (long long)fread((void *)(intptr_t)buf, 1, (size_t)count, f);
+    long long n = (long long)fread((void *)buf, 1, (size_t)count, f);
     zan_fh_unpin(idx);
     return n;
 }
 
-long long zan_file_write(long long handle, long long buf, long long count) {
+long long zan_file_write(long long handle, intptr_t buf, long long count) {
     if (!buf || count <= 0) return 0;
     long idx;
     FILE *f = zan_fh_pin(handle, &idx);
     if (!f) return 0;
-    long long n = (long long)fwrite((const void *)(intptr_t)buf, 1, (size_t)count, f);
+    long long n = (long long)fwrite((const void *)buf, 1, (size_t)count, f);
     zan_fh_unpin(idx);
     return n;
 }

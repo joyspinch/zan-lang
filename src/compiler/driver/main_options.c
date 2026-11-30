@@ -24,13 +24,13 @@ void print_usage(void) {
   fprintf(stderr, "  --embed <p[=n]>  Bake a file/directory into executable "
                   "resources (repeatable)\n");
   fprintf(stderr, "  --icon <f>       Embed application icon (Windows exe / "
-                  "iOS IPA)\n");
+                  "Android APK / iOS IPA)\n");
   fprintf(stderr, "  --emit-lib       Force library output (no CRT/entry point)\n");
   fprintf(stderr, "  -c, --emit-obj   Compile to object file (.o/.obj) only\n");
   fprintf(stderr, "  --emit-header <file.h>  Emit C11/C++ header for [Export] "
                   "symbols\n");
   fprintf(stderr, "  --emit-apk <f>   Build Android APK (--apk-package / "
-                  "--apk-label)\n");
+                  "--apk-label / --apk-assets)\n");
   fprintf(stderr, "  --emit-ipa <f>   Build iOS IPA (--ipa-bundle-id / "
                   "--ipa-name)\n");
   fprintf(stderr, "  --deny-warnings  Treat compiler warnings as errors "

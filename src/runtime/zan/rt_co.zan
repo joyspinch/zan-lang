@@ -1,0 +1,279 @@
+// rt_co.zan: Stackless coroutine FIFO ready queue and M:1 cooperative scheduler
+// driver (pure-Zan replacement for src/runtime/rt_co.c).
+// 100% pure Zan, zero inline assembly, zero [ThreadStatic] / _tls_index,
+// zero ARC heap allocation, portable across all 13 targets (including wasm32).
+
+namespace Zan.Runtime.Co;
+
+static class CoRuntime {
+#if WASM32
+    const ulong PTR_SIZE = 4UL;
+    const ulong SLOT_SIZE = 8UL;
+    const ulong MAX_CAP = 0x1FFFFFFFUL;
+#else
+    const ulong PTR_SIZE = 8UL;
+    const ulong SLOT_SIZE = 16UL;
+    const ulong MAX_CAP = 0x07FFFFFFFFFFFFFFUL;
+#endif
+
+    [DllImport("crt", EntryPoint = "malloc")]
+    static extern nint CMalloc(ulong n);
+
+    [DllImport("crt", EntryPoint = "calloc")]
+    static extern nint CCalloc(ulong count, ulong sz);
+
+    [DllImport("crt", EntryPoint = "free")]
+    static extern void CFree(nint p);
+
+    [DllImport("zanrt", EntryPoint = "zan_task_profile_active")]
+    static extern int TaskProfileActive();
+
+    [DllImport("zanrt", EntryPoint = "zan_task_frame_config")]
+    static extern void TaskFrameConfig(nint frame, nint done, nint cancel);
+
+    [DllImport("zanrt", EntryPoint = "zan_task_retire")]
+    static extern void TaskRetire(nint frame, nint release);
+
+    [Export("__zan_co_free_prefixed_frame")]
+    [Visibility("hidden")]
+    static void FreePrefixedFrame(nint frame) {
+        if (frame != (nint)0) {
+            CFree(frame - (nint)16);
+        }
+    }
+
+#if WINDOWS
+    [DllImport("crt", EntryPoint = "__acrt_iob_func")]
+    static extern nint WinAcrtIobFunc(uint idx);
+
+    [DllImport("crt", EntryPoint = "fwrite")]
+    static extern ulong CFwrite(nint ptr, ulong size, ulong count, nint fh);
+
+    static void WriteStderr(nint msg, ulong len) {
+        nint err = WinAcrtIobFunc(2U);
+        if (err != (nint)0) {
+            CFwrite(msg, 1UL, len, err);
+        }
+    }
+#else
+    [DllImport("crt", EntryPoint = "write")]
+    static extern long PosixWrite(int fd, nint buf, ulong count);
+
+    static void WriteStderr(nint msg, ulong len) {
+        ulong off = 0UL;
+        while (off < len) {
+            long w = PosixWrite(2, msg + (nint)off, len - off);
+            if (w <= 0L) break;
+            off += (ulong)w;
+        }
+    }
+#endif
+
+    // Ring-buffer FIFO ready queue (single-threaded cooperative lock-free model)
+    static nint g_queue = (nint)0;
+    static ulong g_cap = 0UL;
+    static ulong g_len = 0UL;
+    static ulong g_head = 0UL;
+
+    // Optional IO reactor idle bridge callback (int (*)(void)), NULL if none
+    static nint g_idle = (nint)0;
+
+    static nint ReadPtr(nint addr) {
+#if WASM32
+        return (nint)(ulong)NativeMemory.AsRef<uint>(addr);
+#else
+        return NativeMemory.AsRef<nint>(addr);
+#endif
+    }
+
+    static void WritePtr(nint addr, nint val) {
+#if WASM32
+        NativeMemory.AsRef<uint>(addr) = (uint)(ulong)val;
+#else
+        NativeMemory.AsRef<nint>(addr) = val;
+#endif
+    }
+
+    static void QueueGrow() {
+        ulong ncap = g_cap != 0UL ? g_cap * 2UL : 16UL;
+        nint nq = (nint)0;
+        if (ncap <= MAX_CAP && ncap > g_cap) {
+            nq = CMalloc(ncap * SLOT_SIZE);
+        }
+        if (nq == (nint)0) {
+            // B-ID98: fallback from 2x to +16 under fragmented memory
+            ncap = g_cap != 0UL ? g_cap + 16UL : 16UL;
+            if (ncap <= MAX_CAP && ncap > g_cap) {
+                nq = CMalloc(ncap * SLOT_SIZE);
+            }
+        }
+        if (nq == (nint)0) {
+            // Both tiers failed: bail early and preserve existing queue intact
+            WriteStderr((nint)"zan runtime: coroutine ready-queue grow failed (OOM); dropping one resumption\n", 78UL);
+            return;
+        }
+        // Linearize ring buffer into the new backing array
+        for (ulong i = 0UL; i < g_len; i++) {
+            ulong srcIdx = g_head + i;
+            if (srcIdx >= g_cap) srcIdx -= g_cap;
+            nint src = g_queue + (nint)(srcIdx * SLOT_SIZE);
+            nint dst = nq + (nint)(i * SLOT_SIZE);
+            WritePtr(dst, ReadPtr(src));
+            WritePtr(dst + (nint)PTR_SIZE, ReadPtr(src + (nint)PTR_SIZE));
+        }
+        if (g_queue != (nint)0) {
+            CFree(g_queue);
+        }
+        g_queue = nq;
+        g_cap = ncap;
+        g_head = 0UL;
+    }
+
+    [Export("zan_co_sched_init")]
+    public static void CoSchedInit() {
+        if (g_queue != (nint)0) {
+            CFree(g_queue);
+        }
+        g_queue = (nint)0;
+        g_cap = 0UL;
+        g_len = 0UL;
+        g_head = 0UL;
+        g_idle = (nint)0;
+    }
+
+    [Export("zan_co_set_idle")]
+    public static void CoSetIdle(nint fn) {
+        g_idle = fn;
+    }
+
+    [Export("zan_co_ready")]
+    public static void CoReady(nint frame, nint step) {
+        if (step == (nint)0) return;
+        if (g_len == g_cap) QueueGrow();
+        if (g_len == g_cap) return;
+        ulong tail = g_head + g_len;
+        if (tail >= g_cap) tail -= g_cap;
+        nint slot = g_queue + (nint)(tail * SLOT_SIZE);
+        WritePtr(slot, frame);
+        WritePtr(slot + (nint)PTR_SIZE, step);
+        g_len++;
+    }
+
+    static void ReadyBatchImpl(nint tasks, ulong count) {
+        if (tasks == (nint)0 || count == 0UL) return;
+        for (ulong i = 0UL; i < count; i++) {
+            nint entry = tasks + (nint)(i * SLOT_SIZE);
+            nint frame = ReadPtr(entry);
+            nint step = ReadPtr(entry + (nint)PTR_SIZE);
+            CoReady(frame, step);
+        }
+    }
+
+#if WASM32
+    [Export("zan_co_ready_batch")]
+    public static void CoReadyBatch(nint tasks, uint count) {
+        ReadyBatchImpl(tasks, (ulong)count);
+    }
+#else
+    [Export("zan_co_ready_batch")]
+    public static void CoReadyBatch(nint tasks, ulong count) {
+        ReadyBatchImpl(tasks, count);
+    }
+#endif
+
+    [Export("zan_co_sched_run_until")]
+    public static void CoSchedRunUntil(nint done) {
+        while (true) {
+            while (g_len > 0UL) {
+                if (done != (nint)0 && Atomic.LoadAt<int>(done, MemoryOrder.Acquire) != 0) return;
+                nint slot = g_queue + (nint)(g_head * SLOT_SIZE);
+                nint frame = ReadPtr(slot);
+                nint step = ReadPtr(slot + (nint)PTR_SIZE);
+                g_head++;
+                if (g_head == g_cap) g_head = 0UL;
+                g_len--;
+                NativeMemory.InvokeVoidWithCC<nint>("c", step, frame);
+            }
+            if (done != (nint)0 && Atomic.LoadAt<int>(done, MemoryOrder.Acquire) != 0) return;
+            if (g_idle == (nint)0) return;
+            if (NativeMemory.InvokeWithCC<int>("c", g_idle) <= 0) return;
+        }
+    }
+
+    [Export("zan_co_sched_run")]
+    public static void CoSchedRun() {
+        CoSchedRunUntil((nint)0);
+    }
+
+#if WASM32
+    [Export("zan_co_pending")]
+    public static uint CoPending() {
+        return (uint)g_len;
+    }
+
+    [Export("__zan_co_frame_alloc")]
+    public static nint CoFrameAlloc(uint size) {
+        ulong req = size != 0U ? (ulong)size : 1UL;
+        return CCalloc(1UL, req);
+    }
+#else
+    [Export("zan_co_pending")]
+    public static ulong CoPending() {
+        return g_len;
+    }
+
+    [Export("__zan_co_frame_alloc")]
+    public static nint CoFrameAlloc(ulong size) {
+        ulong req = size != 0UL ? size : 1UL;
+        return CCalloc(1UL, req);
+    }
+#endif
+
+    [Export("__zan_co_frame_free")]
+    public static void CoFrameFree(nint frame) {
+        if (frame != (nint)0) {
+            CFree(frame);
+        }
+    }
+
+#if WASM32
+    [Export("__zan_co_frame_alloc_fast")]
+    public static nint CoFrameAllocFast(uint size) {
+        ulong req = size != 0U ? (ulong)size : 1UL;
+        nint raw = CCalloc(1UL, 16UL + req);
+        if (raw == (nint)0) return (nint)0;
+        NativeMemory.Write<uint>(raw, 0x5A434F46U);
+        nint frame = raw + (nint)16;
+        if (TaskProfileActive() != 0) {
+            NativeMemory.Write<uint>(raw + (nint)4, 0x80000000U);
+            TaskFrameConfig(frame, frame + (nint)20, frame + (nint)64);
+        }
+        return frame;
+    }
+#else
+    [Export("__zan_co_frame_alloc_fast")]
+    public static nint CoFrameAllocFast(ulong size) {
+        ulong req = size != 0UL ? size : 1UL;
+        nint raw = CCalloc(1UL, 16UL + req);
+        if (raw == (nint)0) return (nint)0;
+        NativeMemory.Write<uint>(raw, 0x5A434F46U);
+        nint frame = raw + (nint)16;
+        if (TaskProfileActive() != 0) {
+            NativeMemory.Write<uint>(raw + (nint)4, 0x80000000U);
+            TaskFrameConfig(frame, frame + (nint)20, frame + (nint)92);
+        }
+        return frame;
+    }
+#endif
+
+    [Export("__zan_co_frame_free_fast")]
+    public static void CoFrameFreeFast(nint frame) {
+        if (frame == (nint)0) return;
+        uint flags = NativeMemory.Read<uint>(frame - (nint)12);
+        if ((flags & 0x80000000U) == 0U) {
+            CFree(frame - (nint)16);
+        } else {
+            TaskRetire(frame, NativeMemory.FunctionPointer(FreePrefixedFrame));
+        }
+    }
+}

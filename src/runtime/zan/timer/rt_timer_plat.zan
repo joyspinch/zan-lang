@@ -367,7 +367,7 @@ static class RtPlat {
     internal const int CLOCK_REALTIME = 0;
     internal const int PROT_NONE = 0;
     internal const int PROT_READ_WRITE = 3;
-#if MACOS
+#if APPLE
     internal const int CLOCK_MONOTONIC = 6;
     internal const int CLOCK_THREAD_CPUTIME_ID = 16;
     internal const int MAP_PRIVATE_ANON = 0x1002;
@@ -381,7 +381,11 @@ static class RtPlat {
     internal const int CLOCK_THREAD_CPUTIME_ID = 3;
     internal const int MAP_PRIVATE_ANON = 0x22;
     internal const int MAP_PRIVATE_ANON_FIXED = 0x32;
+#if ANDROID
+    internal const int SC_PAGESIZE = 39;
+#else
     internal const int SC_PAGESIZE = 30;
+#endif
 #if ARM64
     internal const long SYS_GETRANDOM = 278L;
 #else
@@ -389,7 +393,7 @@ static class RtPlat {
 #endif
 #endif
 
-#if MACOS
+#if APPLE
     [DllImport("crt", EntryPoint = "os_unfair_lock_lock")]
     internal static extern void MacUnfairLock(nint m);
 
@@ -425,6 +429,18 @@ static class RtPlat {
 
     [DllImport("crt", EntryPoint = "vm_read_overwrite")]
     internal static extern int MacVmReadOverwrite(uint task, ulong addr, ulong size, ulong dst, nint outSize);
+#elif WASM32
+    [DllImport("crt", EntryPoint = "arc4random_buf")]
+    internal static extern void MacArc4RandomBuf(nint buf, ulong len);
+
+    [DllImport("crt", EntryPoint = "__wasi_clock_time_get")]
+    internal static extern ushort WasiClockTimeGet(uint clkId, ulong precision, nint outNs);
+
+    [DllImport("crt", EntryPoint = "readlink")]
+    internal static extern long PosixReadlink(nint path, nint buf, ulong cap);
+
+    [DllImport("crt", EntryPoint = "__errno_location")]
+    internal static extern nint PosixErrnoPtr();
 #else
     [DllImport("crt", EntryPoint = "pthread_mutex_init")]
     internal static extern int PosixMutexInit(nint m, nint attr);
@@ -456,18 +472,36 @@ static class RtPlat {
     [DllImport("crt", EntryPoint = "syscall")]
     internal static extern long PosixSyscall(long num);
 
+#if ANDROID
+    [DllImport("crt", EntryPoint = "__errno")]
+    internal static extern nint PosixErrnoPtr();
+#else
     [DllImport("crt", EntryPoint = "__errno_location")]
     internal static extern nint PosixErrnoPtr();
 #endif
+#endif
 
+#if !WASM32
     [DllImport("crt", EntryPoint = "pthread_self")]
     internal static extern ulong PosixSelf();
+#endif
 
     [DllImport("crt", EntryPoint = "sched_yield")]
     internal static extern int PosixSchedYield();
 
+#if WASM32
+    internal static int PosixClockGettime(int clkId, nint tsPtr) {
+        ulong ns = 0UL;
+        ushort err = WasiClockTimeGet((uint)clkId, 1UL, NativeMemory.AddressOf(ref ns));
+        if (err != (ushort)0) return -1;
+        NativeMemory.Write<long>(tsPtr, (long)(ns / 1000000000UL));
+        NativeMemory.Write<long>(tsPtr + (nint)8, (long)(ns % 1000000000UL));
+        return 0;
+    }
+#else
     [DllImport("crt", EntryPoint = "clock_gettime")]
     internal static extern int PosixClockGettime(int clkId, nint tsPtr);
+#endif
 
     [DllImport("crt", EntryPoint = "time")]
     internal static extern long PosixTime(nint tloc);
@@ -484,8 +518,10 @@ static class RtPlat {
     [DllImport("crt", EntryPoint = "munmap")]
     internal static extern int PosixMunmap(nint addr, ulong len);
 
+#if !WASM32
     [DllImport("crt", EntryPoint = "mprotect")]
     internal static extern int PosixMprotect(nint addr, ulong len, int prot);
+#endif
 
     [DllImport("crt", EntryPoint = "sysconf")]
     internal static extern long PosixSysconf(int name);
@@ -507,13 +543,20 @@ static class RtPlat {
 
     internal static nint ErrnoPtr() => PosixErrnoPtr();
 
-#if MACOS
+#if APPLE
     internal static void MutexInit(nint m) {
         NativeMemory.Write<uint>(m, 0U);
     }
     internal static void MutexLock(nint m) { MacUnfairLock(m); }
     internal static bool MutexTryLock(nint m) => MacUnfairTryLock(m) != (byte)0;
     internal static void MutexUnlock(nint m) { MacUnfairUnlock(m); }
+    internal static ulong TimerSelfTid() { return PosixSelf(); }
+#elif WASM32
+    internal static void MutexInit(nint m) {}
+    internal static void MutexLock(nint m) {}
+    internal static bool MutexTryLock(nint m) => true;
+    internal static void MutexUnlock(nint m) {}
+    internal static ulong TimerSelfTid() => 1UL;
 #else
     internal static void MutexInit(nint m) {
         PosixMutexInit(m, (nint)0);
@@ -521,9 +564,9 @@ static class RtPlat {
     internal static void MutexLock(nint m) { PosixMutexLock(m); }
     internal static bool MutexTryLock(nint m) { return PosixMutexTryLock(m) == 0; }
     internal static void MutexUnlock(nint m) { PosixMutexUnlock(m); }
+    internal static ulong TimerSelfTid() { return PosixSelf(); }
 #endif
 
-    internal static ulong TimerSelfTid() { return PosixSelf(); }
     internal static void TimerYield() { PosixSchedYield(); }
     internal static void OsYield() { PosixSchedYield(); }
 
@@ -564,11 +607,13 @@ static class RtPlat {
         MutexUnlock(NativeMemory.AddressOf(ref s_timerLock));
     }
 
-    // ---- Unified per-thread TLS block (FLS / pthread_key, zero _tls_index) ----
+    // ---- Unified per-thread TLS block (FLS / pthread_key / WASI static slot, zero _tls_index) ----
     static int s_tlsKeyState = 0; // 0=uninit, 1=initing, 2=ready, 3=failed
 #if WINDOWS
     static uint s_tlsFls = 0xFFFFFFFFU;
-#elif MACOS
+#elif WASM32
+    static nint s_wasmTls = (nint)0;
+#elif APPLE
     static ulong s_tlsKey = 0UL;
 #else
     static uint s_tlsKey = 0U;
@@ -589,6 +634,9 @@ static class RtPlat {
     }
 
     static bool TimerTlsKeyReady() {
+#if WASM32
+        return true;
+#else
         int st = Atomic.Load(ref s_tlsKeyState, MemoryOrder.Acquire);
         if (st == 2) return true;
         if (st == 3) return false;
@@ -608,18 +656,29 @@ static class RtPlat {
             Atomic.Pause();
         }
         return st == 2;
+#endif
     }
 
     internal static nint TimerTlsPeek() {
+#if WASM32
+        return s_wasmTls;
+#else
         if (Atomic.Load(ref s_tlsKeyState, MemoryOrder.Acquire) != 2) return (nint)0;
 #if WINDOWS
         return WinFlsGetValue(s_tlsFls);
 #else
         return PosixGetSpecific(s_tlsKey);
 #endif
+#endif
     }
 
     internal static nint TimerTlsGet() {
+#if WASM32
+        if (s_wasmTls == (nint)0) {
+            s_wasmTls = CCalloc(1UL, (ulong)sizeof(TimerTls));
+        }
+        return s_wasmTls;
+#else
         nint p = TimerTlsPeek();
         if (p != (nint)0) return p;
         if (!TimerTlsKeyReady()) return (nint)0;
@@ -643,6 +702,7 @@ static class RtPlat {
         }
 #endif
         return p;
+#endif
     }
 
     // ---- TTAS spinlock helpers (zero inline asm) ----

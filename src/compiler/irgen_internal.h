@@ -116,6 +116,12 @@ static inline bool target_is_wasm32(zan_irgen_t *g) {
   return g->target_triple[0] && strncmp(g->target_triple, "wasm32", 6) == 0;
 }
 
+static inline bool target_is_32bit_ptr(zan_irgen_t *g) {
+  return g->target_triple[0] &&
+         (strncmp(g->target_triple, "wasm32", 6) == 0 ||
+          strncmp(g->target_triple, "riscv32", 7) == 0);
+}
+
 /* ========================================================================= */
 /* Shared Types & Scope Structures                                           */
 /* ========================================================================= */

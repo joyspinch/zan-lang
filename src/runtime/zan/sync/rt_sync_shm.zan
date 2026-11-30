@@ -15,6 +15,36 @@ static class MmapOff {
 }
 
 static class RtSyncShm {
+#if ANDROID || OHOS
+    internal static bool FormatShmPath(nint name, nint outBuf, ulong cap) {
+        if (name == (nint)0 || NativeMemory.Read<byte>(name) == (byte)0) return false;
+        if (SyncPlat.CStrCmp(name, (nint)".") == 0 || SyncPlat.CStrCmp(name, (nint)"..") == 0) return false;
+        ulong nlen = 0UL;
+        while (true) {
+            byte c = NativeMemory.At<byte>(name, (long)nlen);
+            if (c == (byte)0) break;
+            if (c == (byte)47 || c == (byte)92) return false; // '/' or '\\'
+            nlen++;
+        }
+        nint dir = SyncPlat.CGetenv((nint)"ZAN_SHM_DIR");
+        if (dir == (nint)0 || NativeMemory.Read<byte>(dir) == (byte)0) {
+            dir = (nint)"/data/local/tmp";
+        }
+        ulong dlen = SyncPlat.CStrLen(dir);
+        bool hasSlash = dlen > 0UL && NativeMemory.At<byte>(dir, (long)(dlen - 1UL)) == (byte)47;
+        ulong need = dlen + (hasSlash ? 0UL : 1UL) + nlen + 1UL;
+        if (need > cap) return false;
+        SyncPlat.CMemcpy(outBuf, dir, dlen);
+        ulong pos = dlen;
+        if (!hasSlash) {
+            NativeMemory.At<byte>(outBuf, (long)pos) = (byte)47;
+            pos++;
+        }
+        SyncPlat.CMemcpy(outBuf + (nint)pos, name, nlen + 1UL);
+        return true;
+    }
+#endif
+
     [Export("zan_mmap_create")]
     public static long MmapCreate(nint name, long size) {
         if (name == (nint)0 || NativeMemory.Read<byte>(name) == (byte)0 || size <= 0L) return 0L;
@@ -32,6 +62,27 @@ static class RtSyncShm {
             return 0L;
         }
         return (long)named;
+#elif ANDROID || OHOS
+        SyncBuf256 sb = new SyncBuf256();
+        nint sp = NativeMemory.AddressOf(ref sb);
+        if (!FormatShmPath(name, sp, 256UL)) return 0L;
+        int fd = SyncPlat.PosixOpen3(sp, SyncPlat.O_CREAT | SyncPlat.O_EXCL | SyncPlat.O_RDWR | SyncPlat.O_CLOEXEC | SyncPlat.O_NOFOLLOW, 0x180U);
+        if (fd < 0) return 0L;
+        if (SyncPlat.PosixFtruncate(fd, size) != 0) {
+            SyncPlat.PosixUnlink(sp);
+            SyncPlat.PosixClose(fd);
+            return 0L;
+        }
+        nint h = SyncPlat.CCalloc(1UL, MmapOff.POSIX_SIZE);
+        if (h == (nint)0) {
+            SyncPlat.PosixUnlink(sp);
+            SyncPlat.PosixClose(fd);
+            return 0L;
+        }
+        NativeMemory.Write<int>(h + (nint)MmapOff.FD, fd);
+        NativeMemory.Write<int>(h + (nint)MmapOff.OWNER, 1);
+        SyncPlat.CMemcpy(h + (nint)MmapOff.NAME, sp, SyncPlat.CStrLen(sp) + 1UL);
+        return (long)h;
 #else
         SyncBuf256 sb = new SyncBuf256();
         nint sp = NativeMemory.AddressOf(ref sb);
@@ -68,6 +119,28 @@ static class RtSyncShm {
         nint h = SyncPlat.WinOpenFileMappingW(SyncPlat.FILE_MAP_ALL_ACCESS, 0, wname);
         SyncPlat.CFree(wname);
         if (h == (nint)0) return 0L;
+        return (long)h;
+#elif ANDROID || OHOS
+        SyncBuf256 sb = new SyncBuf256();
+        nint sp = NativeMemory.AddressOf(ref sb);
+        if (!FormatShmPath(name, sp, 256UL)) return 0L;
+        int fd = SyncPlat.PosixOpen3(sp, SyncPlat.O_RDWR | SyncPlat.O_CLOEXEC | SyncPlat.O_NOFOLLOW, 0x180U);
+        if (fd < 0) return 0L;
+        if (size > 0L) {
+            SyncBuf160 stBuf = new SyncBuf160();
+            nint st = NativeMemory.AddressOf(ref stBuf);
+            if (SyncPlat.PosixFstat(fd, st) != 0 || NativeMemory.Read<long>(st + (nint)SyncPlat.STAT_SIZE_OFF) != size) {
+                SyncPlat.PosixClose(fd);
+                return 0L;
+            }
+        }
+        nint h = SyncPlat.CCalloc(1UL, MmapOff.POSIX_SIZE);
+        if (h == (nint)0) {
+            SyncPlat.PosixClose(fd);
+            return 0L;
+        }
+        NativeMemory.Write<int>(h + (nint)MmapOff.FD, fd);
+        SyncPlat.CMemcpy(h + (nint)MmapOff.NAME, sp, SyncPlat.CStrLen(sp) + 1UL);
         return (long)h;
 #else
         SyncBuf256 sb = new SyncBuf256();
@@ -180,7 +253,11 @@ static class RtSyncShm {
         SyncPlat.PosixClose(NativeMemory.Read<int>(h + (nint)MmapOff.FD));
         if (NativeMemory.Read<int>(h + (nint)MmapOff.OWNER) != 0 &&
             NativeMemory.Read<byte>(h + (nint)MmapOff.NAME) != (byte)0) {
+#if ANDROID || OHOS
+            SyncPlat.PosixUnlink(h + (nint)MmapOff.NAME);
+#else
             SyncPlat.PosixShmUnlink(h + (nint)MmapOff.NAME);
+#endif
         }
         SyncPlat.CFree(h);
         return 1L;
@@ -192,6 +269,11 @@ static class RtSyncShm {
         if (name == (nint)0 || NativeMemory.Read<byte>(name) == (byte)0) return 0L;
 #if WINDOWS
         return 1L;
+#elif ANDROID || OHOS
+        SyncBuf256 sb = new SyncBuf256();
+        nint sp = NativeMemory.AddressOf(ref sb);
+        if (!FormatShmPath(name, sp, 256UL)) return 0L;
+        return SyncPlat.PosixUnlink(sp) == 0 ? 1L : 0L;
 #else
         SyncBuf256 sb = new SyncBuf256();
         nint sp = NativeMemory.AddressOf(ref sb);
@@ -213,7 +295,7 @@ static class RtSyncShm {
         long n = (long)SyncPlat.WinGetModuleFileNameA((nint)0, bp, 1024U);
         while (n > 0L && NativeMemory.At<byte>(bp, n - 1L) != (byte)92) n--; // '\\'
         if (n > 0L) n--;
-#elif MACOS
+#elif APPLE
         uint mcap = 1023U;
         long n = 0L;
         if (SyncPlat.MacGetExecutablePath(bp, NativeMemory.AddressOf(ref mcap)) == 0) {
@@ -262,8 +344,8 @@ static class RtSyncShm {
         SyncPlat.CMemset(gp, 0, 128UL);
         if (SyncPlat.PosixGlob(pattern, 0, (nint)0, gp) != 0) return 0L;
         ulong pathc = NativeMemory.Read<ulong>(gp);
-#if MACOS
-        // Darwin glob_t: gl_pathc @ 0 (8B), gl_matchc @ 8 (4B), gl_offs @ 16 (8B), gl_flags @ 24 (4B), gl_pathv @ 32 (8B)
+#if APPLE || ANDROID
+        // Darwin / Android bionic glob_t: gl_pathc @ 0 (8B), gl_matchc @ 8, gl_offs @ 16, gl_flags @ 24, gl_pathv @ 32 (8B)
         nint pathv = NativeMemory.Read<nint>(gp + (nint)32);
 #else
         nint pathv = NativeMemory.Read<nint>(gp + (nint)8);

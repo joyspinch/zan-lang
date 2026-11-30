@@ -304,35 +304,12 @@ static void emit_async_method_ir(zan_irgen_t *g, method_body_work_t *w) {
       LLVMBuildBitCast(g->builder, raw, frame_ptr_ty, "frame");
   int this_owned = 0;
   zan_type_t *this_owned_type = NULL;
-  LLVMBuildStore(g->builder, LLVMConstInt(i32, 0, 0),
-                 LLVMBuildStructGEP2(g->builder, frame_type, rframe,
-                                     ASYNC_FRAME_STATE, "st"));
-  LLVMBuildStore(g->builder, LLVMConstInt(i32, 0, 0),
-                 LLVMBuildStructGEP2(g->builder, frame_type, rframe,
-                                     ASYNC_FRAME_DONE, "dn"));
-  LLVMBuildStore(g->builder, LLVMConstNull(i8ptr),
-                 LLVMBuildStructGEP2(g->builder, frame_type, rframe,
-                                     ASYNC_FRAME_AWAITER, "aw"));
-  LLVMBuildStore(g->builder, LLVMConstNull(g->co_step_ptr),
-                 LLVMBuildStructGEP2(g->builder, frame_type, rframe,
-                                     ASYNC_FRAME_AWAITER_STEP, "aws"));
-  LLVMBuildStore(g->builder, LLVMConstInt(i64, 0, 0),
-                 LLVMBuildStructGEP2(g->builder, frame_type, rframe,
-                                     ASYNC_FRAME_RESULT, "rs"));
   LLVMBuildStore(g->builder, cleanup_fn,
                  LLVMBuildStructGEP2(g->builder, frame_type, rframe,
                                      ASYNC_FRAME_CLEANUP, "cl"));
   LLVMBuildStore(g->builder, resume_fn,
                  LLVMBuildStructGEP2(g->builder, frame_type, rframe,
                                      ASYNC_FRAME_SELF_STEP, "selfstep"));
-  LLVMValueRef config_args[] = {
-      raw,
-      LLVMBuildStructGEP2(g->builder, frame_type, rframe, ASYNC_FRAME_DONE,
-                          "registry.done"),
-      LLVMBuildStructGEP2(g->builder, frame_type, rframe, ASYNC_FRAME_CANCEL,
-                          "registry.cancel")};
-  emit_task_runtime_call(g, "zan_task_frame_config",
-                         LLVMVoidTypeInContext(g->ctx), config_args, 3);
   /* Discard the effective result type, matching current_async_ret_type. */
   zan_type_t *ret_type =
       member->method_decl.return_type
@@ -1165,11 +1142,37 @@ static method_body_work_t *declare_user_methods(zan_irgen_t *g,
               g->uses_inflate = true;
             }
           }
+          LLVMTypeRef c_ft = NULL;
+          if (target_is_32bit_ptr(g) && !member->method_decl.is_variadic) {
+            bool has_nint = (rt && rt->kind == TYPE_NINT);
+            for (int k = 0; k < pc && !has_nint; k++) {
+              if (pzt[k] && pzt[k]->kind == TYPE_NINT)
+                has_nint = true;
+            }
+            if (has_nint) {
+              LLVMTypeRef i8p = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
+              LLVMTypeRef *cpt = (LLVMTypeRef *)calloc((size_t)(pc > 0 ? pc : 1),
+                                                       sizeof(LLVMTypeRef));
+              for (int k = 0; k < pc; k++) {
+                cpt[k] = (pzt[k] && pzt[k]->kind == TYPE_NINT) ? i8p : pt[k];
+              }
+              LLVMTypeRef crt = (rt && rt->kind == TYPE_NINT) ? i8p : llvm_rt;
+              c_ft = LLVMFunctionType(crt, cpt, (unsigned)pc, 0);
+              free(cpt);
+            }
+          }
           LLVMValueRef efn = NULL;
           if (!member->method_decl.is_variadic)
             efn = abi_extern_thunk(g, ext_name, ft);
           if (!efn) {
             efn = LLVMGetNamedFunction(g->mod, ext_name);
+            if (!efn && c_ft) {
+              efn = LLVMAddFunction(g->mod, ext_name, c_ft);
+              abi_add_int_ext_attrs(g, efn, rt, pzt, pc);
+              unsigned cc = LLVMCCallConv;
+              if (method_calling_conv(member, &cc, NULL))
+                LLVMSetFunctionCallConv(efn, cc);
+            }
             if (efn && !member->method_decl.is_variadic &&
                 LLVMGlobalGetValueType(efn) != ft) {
               LLVMValueRef adapted =
@@ -1352,10 +1355,58 @@ static method_body_work_t *declare_user_methods(zan_irgen_t *g,
         } else {
           fn_type = LLVMFunctionType(llvm_ret, param_types,
                                      (unsigned)total_params, 0);
+          LLVMTypeRef exp_c_ft = NULL;
+          LLVMTypeRef *exp_c_pt = NULL;
+          LLVMTypeRef exp_c_ret = NULL;
+          if (is_c_export && is_static && !has_gctx && target_is_32bit_ptr(g)) {
+            bool has_nint = (!is_ctor && !is_dtor &&
+                             !member->method_decl.is_ref_return &&
+                             ret_type && ret_type->kind == TYPE_NINT);
+            for (int k = 0; k < param_count && !has_nint; k++) {
+              zan_ast_node_t *param = member->method_decl.params.items[k];
+              if (!param->param.by_ref) {
+                zan_type_t *pt = zan_binder_resolve_type(g->binder, param->param.type);
+                if (body_variant) pt = subst_type_param_deep(g, pt, body_variant);
+                if (pt && pt->kind == TYPE_NINT) has_nint = true;
+              }
+            }
+            if (has_nint) {
+              LLVMTypeRef i8p = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
+              exp_c_pt = (LLVMTypeRef *)calloc((size_t)(total_params > 0 ? total_params : 1),
+                                               sizeof(LLVMTypeRef));
+              for (int k = 0; k < param_count; k++) {
+                zan_ast_node_t *param = member->method_decl.params.items[k];
+                bool is_nint = false;
+                if (!param->param.by_ref) {
+                  zan_type_t *pt = zan_binder_resolve_type(g->binder, param->param.type);
+                  if (body_variant) pt = subst_type_param_deep(g, pt, body_variant);
+                  if (pt && pt->kind == TYPE_NINT) is_nint = true;
+                }
+                exp_c_pt[k] = is_nint ? i8p : param_types[k];
+              }
+              exp_c_ret = (!is_ctor && !is_dtor &&
+                           !member->method_decl.is_ref_return &&
+                           ret_type && ret_type->kind == TYPE_NINT)
+                              ? i8p
+                              : llvm_ret;
+              exp_c_ft = LLVMFunctionType(exp_c_ret, exp_c_pt,
+                                          (unsigned)total_params, 0);
+            }
+          }
           if (is_c_export) {
             LLVMValueRef prev = LLVMGetNamedFunction(g->mod, fn_name);
+            bool prev_is_rt_stub =
+                prev && (prev == g->rt_co_sched_init || prev == g->rt_co_ready ||
+                         prev == g->rt_co_sched_run ||
+                         prev == g->rt_co_sched_run_until ||
+                         prev == g->rt_co_poll || prev == g->rt_co_delay ||
+                         prev == g->rt_co_frame_alloc ||
+                         prev == g->rt_co_frame_free ||
+                         prev == g->rt_io_pump_timeout ||
+                         prev == g->rt_io_has_pending);
             if (prev && (LLVMIsDeclaration(prev) ||
-                         LLVMGetLinkage(prev) == LLVMWeakAnyLinkage)) {
+                         LLVMGetLinkage(prev) == LLVMWeakAnyLinkage ||
+                         prev_is_rt_stub)) {
               char sup_name[560];
               snprintf(sup_name, sizeof(sup_name), "__zan_rt_superseded_%s",
                        fn_name);
@@ -1364,24 +1415,34 @@ static method_body_work_t *declare_user_methods(zan_irgen_t *g,
                 LLVMSetLinkage(prev, LLVMInternalLinkage);
             }
           }
-          fn = LLVMAddFunction(g->mod, fn_name, fn_type);
+          LLVMValueRef pub_fn = NULL;
+          if (exp_c_ft) {
+            pub_fn = LLVMAddFunction(g->mod, fn_name, exp_c_ft);
+            char impl_name[560];
+            snprintf(impl_name, sizeof(impl_name), "__zan_expimpl_%s", fn_name);
+            fn = LLVMAddFunction(g->mod, impl_name, fn_type);
+            LLVMSetLinkage(fn, LLVMInternalLinkage);
+          } else {
+            fn = LLVMAddFunction(g->mod, fn_name, fn_type);
+            pub_fn = fn;
+          }
           bool is_weak_sym = zan_ast_has_attr(member, "Weak");
           bool is_user_export =
               is_c_export ||
               (g->emit_lib && decl && !decl->from_stdlib && !decl->from_package &&
                !cur_variant && (member->method_decl.modifiers & MOD_PUBLIC) != 0);
           if (is_weak_sym) {
-            LLVMSetLinkage(fn, LLVMWeakAnyLinkage);
+            LLVMSetLinkage(pub_fn, LLVMWeakAnyLinkage);
             if (is_c_export) {
-              LLVMSetFunctionCallConv(fn, LLVMCCallConv);
-              LLVMSetUnnamedAddress(fn, LLVMNoUnnamedAddr);
+              LLVMSetFunctionCallConv(pub_fn, LLVMCCallConv);
+              LLVMSetUnnamedAddress(pub_fn, LLVMNoUnnamedAddr);
             }
           } else if (!is_user_export) {
-            zan_set_module_local(fn);
+            zan_set_module_local(pub_fn);
           } else if (is_c_export) {
-            LLVMSetLinkage(fn, LLVMExternalLinkage);
-            LLVMSetFunctionCallConv(fn, LLVMCCallConv);
-            LLVMSetUnnamedAddress(fn, LLVMNoUnnamedAddr);
+            LLVMSetLinkage(pub_fn, LLVMExternalLinkage);
+            LLVMSetFunctionCallConv(pub_fn, LLVMCCallConv);
+            LLVMSetUnnamedAddress(pub_fn, LLVMNoUnnamedAddr);
 #ifdef _WIN32
             bool is_win = !g->target_triple[0] ||
                           strstr(g->target_triple, "windows") != NULL ||
@@ -1395,15 +1456,17 @@ static method_body_work_t *declare_user_methods(zan_irgen_t *g,
 #endif
             if (is_win) {
               if (g->emit_lib && g->emit_shared)
-                LLVMSetDLLStorageClass(fn, LLVMDLLExportStorageClass);
+                LLVMSetDLLStorageClass(pub_fn, LLVMDLLExportStorageClass);
             } else {
-              LLVMSetVisibility(fn, LLVMDefaultVisibility);
+              LLVMSetVisibility(pub_fn, LLVMDefaultVisibility);
             }
           }
           {
             unsigned cc = LLVMCCallConv;
             if (method_calling_conv(member, &cc, NULL)) {
-              LLVMSetFunctionCallConv(fn, cc);
+              LLVMSetFunctionCallConv(pub_fn, cc);
+              if (fn != pub_fn)
+                LLVMSetFunctionCallConv(fn, cc);
               if (cc == LLVMX86INTRCallConv) {
                 unsigned nrz_k = LLVMGetEnumAttributeKindForName("noredzone", 9);
                 if (nrz_k) {
@@ -1433,14 +1496,53 @@ static method_body_work_t *declare_user_methods(zan_irgen_t *g,
               for (char *p = vis_buf; *p; p++)
                 if (*p >= 'A' && *p <= 'Z') *p = (char)(*p - 'A' + 'a');
               if (strcmp(vis_buf, "hidden") == 0) {
-                LLVMSetDLLStorageClass(fn, LLVMDefaultStorageClass);
-                LLVMSetVisibility(fn, LLVMHiddenVisibility);
+                LLVMSetDLLStorageClass(pub_fn, LLVMDefaultStorageClass);
+                LLVMSetVisibility(pub_fn, LLVMHiddenVisibility);
               } else if (strcmp(vis_buf, "protected") == 0) {
-                LLVMSetVisibility(fn, LLVMProtectedVisibility);
+                LLVMSetVisibility(pub_fn, LLVMProtectedVisibility);
               } else if (strcmp(vis_buf, "default") == 0) {
-                LLVMSetVisibility(fn, LLVMDefaultVisibility);
+                LLVMSetVisibility(pub_fn, LLVMDefaultVisibility);
               }
             }
+          }
+          if (exp_c_ft) {
+            LLVMBasicBlockRef saved_bb = LLVMGetInsertBlock(g->builder);
+            LLVMBasicBlockRef eb =
+                LLVMAppendBasicBlockInContext(g->ctx, pub_fn, "entry");
+            LLVMPositionBuilderAtEnd(g->builder, eb);
+            LLVMValueRef *cargs = (LLVMValueRef *)calloc(
+                (size_t)(total_params > 0 ? total_params : 1),
+                sizeof(LLVMValueRef));
+            for (int k = 0; k < total_params; k++) {
+              LLVMValueRef p = LLVMGetParam(pub_fn, (unsigned)k);
+              if (exp_c_pt[k] != param_types[k] &&
+                  LLVMGetTypeKind(exp_c_pt[k]) == LLVMPointerTypeKind &&
+                  LLVMGetTypeKind(param_types[k]) == LLVMIntegerTypeKind) {
+                cargs[k] = LLVMBuildPtrToInt(g->builder, p, param_types[k],
+                                             "exp.p2i");
+              } else {
+                cargs[k] = p;
+              }
+            }
+            LLVMValueRef rv = LLVMBuildCall2(
+                g->builder, fn_type, fn, cargs, (unsigned)total_params,
+                LLVMGetTypeKind(llvm_ret) == LLVMVoidTypeKind ? "" : "exp.rv");
+            LLVMSetInstructionCallConv(rv, LLVMGetFunctionCallConv(fn));
+            if (LLVMGetTypeKind(exp_c_ret) == LLVMVoidTypeKind) {
+              LLVMBuildRetVoid(g->builder);
+            } else if (exp_c_ret != llvm_ret &&
+                       LLVMGetTypeKind(exp_c_ret) == LLVMPointerTypeKind &&
+                       LLVMGetTypeKind(llvm_ret) == LLVMIntegerTypeKind) {
+              LLVMBuildRet(g->builder,
+                           LLVMBuildIntToPtr(g->builder, rv, exp_c_ret,
+                                             "exp.i2p"));
+            } else {
+              LLVMBuildRet(g->builder, rv);
+            }
+            free(cargs);
+            free(exp_c_pt);
+            if (saved_bb)
+              LLVMPositionBuilderAtEnd(g->builder, saved_bb);
           }
         }
 

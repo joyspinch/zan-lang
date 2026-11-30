@@ -466,14 +466,14 @@ int64_t zan_hw_sm3(const uint8_t *data, int64_t len, uint8_t out[32]) {
   return 0;
 }
 
-int64_t zan_hw_ffi_sha512(uint64_t data, int64_t len, uint64_t out) {
-  return zan_hw_sha512((const uint8_t *)(uintptr_t)data, len < 0 ? 0 : len,
-                       (uint8_t *)(uintptr_t)out);
+int64_t zan_hw_ffi_sha512(uintptr_t data, int64_t len, uintptr_t out) {
+  return zan_hw_sha512((const uint8_t *)data, len < 0 ? 0 : len,
+                       (uint8_t *)out);
 }
 
-int64_t zan_hw_ffi_sm3(uint64_t data, int64_t len, uint64_t out) {
-  return zan_hw_sm3((const uint8_t *)(uintptr_t)data, len,
-                    (uint8_t *)(uintptr_t)out);
+int64_t zan_hw_ffi_sm3(uintptr_t data, int64_t len, uintptr_t out) {
+  return zan_hw_sm3((const uint8_t *)data, len,
+                    (uint8_t *)out);
 }
 
 static inline uint32_t zan_rotl32(uint32_t x, int n) {
@@ -1338,16 +1338,16 @@ int64_t zan_hw_sm4_cbc_decrypt(const uint8_t *in, int64_t len,
   return len - pad_val;
 }
 
-int64_t zan_hw_ffi_sm4_cbc_encrypt(uint64_t dst, uint64_t src, int64_t size,
-                                   uint64_t key, uint64_t iv) {
+int64_t zan_hw_ffi_sm4_cbc_encrypt(uintptr_t dst, uintptr_t src, int64_t size,
+                                   uintptr_t key, uintptr_t iv) {
   return zan_hw_sm4_cbc_encrypt(
-      (const uint8_t *)(uintptr_t)src, size, (const uint8_t *)(uintptr_t)key,
-      (const uint8_t *)(uintptr_t)iv, (uint8_t *)(uintptr_t)dst);
+      (const uint8_t *)src, size, (const uint8_t *)key,
+      (const uint8_t *)iv, (uint8_t *)dst);
 }
 
-int64_t zan_hw_ffi_sm4_cbc_decrypt(uint64_t dst, uint64_t src, int64_t size,
-                                   uint64_t key, uint64_t iv) {
+int64_t zan_hw_ffi_sm4_cbc_decrypt(uintptr_t dst, uintptr_t src, int64_t size,
+                                   uintptr_t key, uintptr_t iv) {
   return zan_hw_sm4_cbc_decrypt(
-      (const uint8_t *)(uintptr_t)src, size, (const uint8_t *)(uintptr_t)key,
-      (const uint8_t *)(uintptr_t)iv, (uint8_t *)(uintptr_t)dst);
+      (const uint8_t *)src, size, (const uint8_t *)key,
+      (const uint8_t *)iv, (uint8_t *)dst);
 }

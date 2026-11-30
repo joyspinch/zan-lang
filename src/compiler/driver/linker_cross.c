@@ -611,6 +611,25 @@ else if (cross_compiling && target.os == ZAN_OS_WASI) {
   if (irgen.uses_file_runtime) {
     cmd_appendf(cmd, sizeof(cmd), " \"%s/zanrt_file.o\"", sys);
   }
+  if (irgen.uses_embed_api) {
+    char embedobj[1300];
+    snprintf(embedobj, sizeof(embedobj), "%s/zan_embed_api.o", sys);
+    if (!zan_file_exists(embedobj)) {
+      fprintf(stderr,
+              "error: embedded resources for wasm32 need the "
+              "embed runtime object at '%s'; rebuild it with "
+              "scripts/build_wasm_rt.sh\n",
+              embedobj);
+      generated_object_vec_remove(&generated_objects, obj_tmp);
+      zan_diag_free_buffers(irgen.diag);
+      zan_irgen_destroy(&irgen);
+      zan_arena_free(ir_arena);
+      zan_arena_free(arena);
+      free(source);
+      return 1;
+    }
+    cmd_appendf(cmd, sizeof(cmd), " \"%s\"", embedobj);
+  }
   if (irgen.uses_inflate) {
     char inflateobj[1300];
     snprintf(inflateobj, sizeof(inflateobj), "%s/zan_inflate.o", sys);
@@ -743,6 +762,8 @@ else if (cross_compiling && target.os == ZAN_OS_WASI) {
       if (zan_file_exists(ftlib)) {
         cmd_appendf(cmd, sizeof(cmd), " \"%s\"", ftlib);
       }
+    }
+    if (need_gui || irgen.uses_sync_runtime) {
       char syncwobj[1300];
       snprintf(syncwobj, sizeof(syncwobj), "%s/zanrt_syncw.o", sys);
       if (zan_file_exists(syncwobj)) {

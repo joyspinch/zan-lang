@@ -389,12 +389,12 @@ int64_t zan_hw_ffi_base64_capacity(int64_t len) {
   return groups * 4 + 1;
 }
 
-int64_t zan_hw_ffi_base64_encode(uint64_t src, int64_t len, uint64_t dst) {
-  return zan_hw_base64_encode((const uint8_t *)(uintptr_t)src, len,
-                              (char *)(uintptr_t)dst);
+int64_t zan_hw_ffi_base64_encode(uintptr_t src, int64_t len, uintptr_t dst) {
+  return zan_hw_base64_encode((const uint8_t *)src, len,
+                              (char *)dst);
 }
 
-int64_t zan_hw_ffi_base64_decode(uint64_t dst, uint64_t src, int64_t len) {
-  return zan_hw_base64_decode((const char *)(uintptr_t)src, len,
-                              (uint8_t *)(uintptr_t)dst);
+int64_t zan_hw_ffi_base64_decode(uintptr_t dst, uintptr_t src, int64_t len) {
+  return zan_hw_base64_decode((const char *)src, len,
+                              (uint8_t *)dst);
 }

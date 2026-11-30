@@ -242,12 +242,19 @@ bool emit_native_memory_call(zan_irgen_t *g, zan_ast_node_t *expr,
       else if (strcmp(ccb, "preserve_all") == 0) call_cc = LLVMPreserveAllCallConv;
     }
     LLVMTypeRef ret_lt = LLVMVoidTypeInContext(g->ctx);
+    bool ret_nint_ptr = false;
     if (!is_void && expr->call.type_args.count == 1) {
       zan_type_t *rt = resolve_type_ctx(g, expr->call.type_args.items[0]);
-      if (rt && rt->kind != TYPE_VOID)
-        ret_lt = map_type(g, rt);
-      else
+      if (rt && rt->kind != TYPE_VOID) {
+        if (target_is_32bit_ptr(g) && rt->kind == TYPE_NINT) {
+          ret_lt = i8ptr;
+          ret_nint_ptr = true;
+        } else {
+          ret_lt = map_type(g, rt);
+        }
+      } else {
         is_void = true;
+      }
     }
     LLVMValueRef fn_addr = nm_arg(g, expr, arg_base, locals);
     int nparams = expr->call.args.count - params_start;
@@ -298,6 +305,11 @@ bool emit_native_memory_call(zan_irgen_t *g, zan_ast_node_t *expr,
                        : LLVMBuildSExt(g->builder, v, i32t, "nm.va.s32");
           }
         }
+        if (target_is_32bit_ptr(g) && at && at->kind == TYPE_NINT &&
+            LLVMGetTypeKind(lt) == LLVMIntegerTypeKind) {
+          v = LLVMBuildIntToPtr(g->builder, v, i8ptr, "nm.inv.ptr");
+          lt = i8ptr;
+        }
         pvals[i] = v;
         ptys[i] = lt;
       }
@@ -310,6 +322,9 @@ bool emit_native_memory_call(zan_irgen_t *g, zan_ast_node_t *expr,
     LLVMValueRef call = LLVMBuildCall2(g->builder, fty, fptr, pvals,
                                        (unsigned)nparams, is_void ? "" : "nm.inv");
     LLVMSetInstructionCallConv(call, call_cc);
+    if (!is_void && ret_nint_ptr) {
+      call = LLVMBuildPtrToInt(g->builder, call, i64t, "nm.inv.nint");
+    }
     *out = is_void ? zero64 : call;
     return true;
   }

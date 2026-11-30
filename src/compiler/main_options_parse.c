@@ -166,6 +166,9 @@ zan_options_status_t zan_options_parse(int argc, char **argv,
   const char *apk_path = NULL;
   const char *apk_package = NULL;
   const char *apk_label = NULL;
+  const char *apk_assets_dir = NULL;
+  const char *android_permissions[16];
+  int android_permission_count = 0;
   const char *ipa_path = NULL;
   const char *ipa_bundle_id = NULL;
   const char *ipa_name = NULL;
@@ -524,6 +527,16 @@ zan_options_status_t zan_options_parse(int argc, char **argv,
       apk_package = argv[++i];
     } else if (strcmp(argv[i], "--apk-label") == 0 && i + 1 < argc) {
       apk_label = argv[++i];
+    } else if (strcmp(argv[i], "--apk-assets") == 0 && i + 1 < argc) {
+      apk_assets_dir = argv[++i];
+    } else if (strcmp(argv[i], "--android-permission") == 0 && i + 1 < argc) {
+      if (android_permission_count < 16)
+        android_permissions[android_permission_count++] = argv[++i];
+      else {
+        fprintf(stderr, "error: too many --android-permission (max 16)\n");
+        opts->exit_code = 1;
+        return ZAN_OPTIONS_ERROR;
+      }
     } else if (strcmp(argv[i], "--emit-ipa") == 0 && i + 1 < argc) {
       ipa_path = argv[++i];
     } else if (strcmp(argv[i], "--ipa-bundle-id") == 0 && i + 1 < argc) {
@@ -766,6 +779,10 @@ zan_options_status_t zan_options_parse(int argc, char **argv,
   opts->apk_path = apk_path;
   opts->apk_package = apk_package;
   opts->apk_label = apk_label;
+  opts->apk_assets_dir = apk_assets_dir;
+  for (int k = 0; k < android_permission_count && k < 16; k++)
+    opts->android_permissions[k] = android_permissions[k];
+  opts->android_permission_count = android_permission_count;
   opts->ipa_path = ipa_path;
   opts->ipa_bundle_id = ipa_bundle_id;
   opts->ipa_name = ipa_name;
