@@ -3115,6 +3115,9 @@ static LLVMValueRef dtor_strip_ptr_base(LLVMValueRef ptr) {
 static bool dtor_fn_is_self_only_rec(LLVMValueRef fn, int depth) {
   if (!fn || !LLVMIsAFunction(fn) || LLVMIsDeclaration(fn) || depth > 4)
     return false;
+  const char *fn_name = LLVMGetValueName(fn);
+  if (fn_name && strncmp(fn_name, "__zan_release_coll_", 19) == 0)
+    return false;
   LLVMValueRef self_param = LLVMCountParams(fn) >= 1 ? LLVMGetParam(fn, 0) : NULL;
   for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(fn); bb;
        bb = LLVMGetNextBasicBlock(bb)) {
@@ -3140,7 +3143,9 @@ static bool dtor_fn_is_self_only_rec(LLVMValueRef fn, int depth) {
         const char *cn = LLVMGetValueName(callee);
         if (!cn)
           return false;
-        if (strcmp(cn, "free") == 0 ||
+        if ((strcmp(cn, "free") == 0 &&
+             LLVMGetNumArgOperands(inst) >= 1 && self_param &&
+             dtor_strip_ptr_base(LLVMGetOperand(inst, 0)) == self_param) ||
             strcmp(cn, "__zan_arc_free") == 0 ||
             strcmp(cn, "__zan_arc_free_obj") == 0 ||
             strcmp(cn, "__zan_arc_free_obj16") == 0 ||
@@ -3343,7 +3348,9 @@ static void erase_stack_obj_arc_calls(LLVMValueRef val, bool is_str,
               strcmp(cn, "zan_retain") == 0 ||
               strcmp(cn, "zan_rt_release") == 0 ||
               strcmp(cn, "zan_rt_release_dyn") == 0 ||
-              strcmp(cn, "zan_release") == 0) {
+              strcmp(cn, "zan_release") == 0 ||
+              strcmp(cn, "__zan_retain_obj") == 0 ||
+              strcmp(cn, "__zan_release_obj") == 0) {
             match = true;
           } else if (is_str && (strcmp(cn, "zan_rt_str_retain") == 0 ||
                                 strcmp(cn, "zan_rt_str_release") == 0)) {
@@ -3431,6 +3438,406 @@ static bool check_tagged_int_escapes(LLVMValueRef v, int depth) {
     u = LLVMGetNextUse(u);
   }
   return false;
+}
+
+static bool eh_tmp_bb_dominates(LLVMBasicBlockRef entry_bb,
+                                LLVMBasicBlockRef def_bb,
+                                LLVMBasicBlockRef use_bb) {
+  if (def_bb == use_bb || def_bb == entry_bb)
+    return true;
+  if (use_bb == entry_bb)
+    return false;
+  LLVMBasicBlockRef stk[512];
+  LLVMBasicBlockRef *q = stk;
+  int cap = 512, head = 0, tail = 0;
+  q[tail++] = entry_bb;
+  bool dom = true;
+  while (head < tail) {
+    LLVMBasicBlockRef cur = q[head++];
+    if (cur == use_bb) {
+      dom = false;
+      break;
+    }
+    if (cur == def_bb)
+      continue;
+    LLVMValueRef term = LLVMGetBasicBlockTerminator(cur);
+    unsigned ns = term ? LLVMGetNumSuccessors(term) : 0;
+    for (unsigned i = 0; i < ns; i++) {
+      LLVMBasicBlockRef sb = LLVMGetSuccessor(term, i);
+      if (sb == def_bb)
+        continue;
+      if (sb == use_bb) {
+        dom = false;
+        break;
+      }
+      bool seen = false;
+      for (int k = 0; k < tail; k++) {
+        if (q[k] == sb) {
+          seen = true;
+          break;
+        }
+      }
+      if (!seen) {
+        if (tail >= cap) {
+          if (cap >= 16384) {
+            dom = false;
+            break;
+          }
+          int ncap = cap * 2;
+          LLVMBasicBlockRef *nq =
+              (LLVMBasicBlockRef *)malloc((size_t)ncap * sizeof(*nq));
+          if (!nq) {
+            dom = false;
+            break;
+          }
+          memcpy(nq, q, (size_t)tail * sizeof(*nq));
+          if (q != stk)
+            free(q);
+          q = nq;
+          cap = ncap;
+        }
+        q[tail++] = sb;
+      }
+    }
+    if (!dom)
+      break;
+  }
+  if (q != stk)
+    free(q);
+  return dom;
+}
+
+static bool eh_tmp_bb_can_reach(LLVMBasicBlockRef src, LLVMBasicBlockRef dst,
+                                LLVMBasicBlockRef stop_bb) {
+  if (src == dst)
+    return true;
+  LLVMBasicBlockRef stk[512];
+  LLVMBasicBlockRef *q = stk;
+  int cap = 512, head = 0, tail = 0;
+  q[tail++] = src;
+  bool reach = false;
+  bool overflow = false;
+  while (head < tail && !reach && !overflow) {
+    LLVMBasicBlockRef cur = q[head++];
+    LLVMValueRef term = LLVMGetBasicBlockTerminator(cur);
+    unsigned ns = term ? LLVMGetNumSuccessors(term) : 0;
+    for (unsigned i = 0; i < ns; i++) {
+      LLVMBasicBlockRef sb = LLVMGetSuccessor(term, i);
+      if (sb == dst) {
+        reach = true;
+        break;
+      }
+      if (sb == stop_bb)
+        continue;
+      bool seen = false;
+      for (int k = 0; k < tail; k++) {
+        if (q[k] == sb) {
+          seen = true;
+          break;
+        }
+      }
+      if (!seen) {
+        if (tail >= cap) {
+          if (cap >= 16384) {
+            overflow = true; /* conservative: assume reachable */
+            break;
+          }
+          int ncap = cap * 2;
+          LLVMBasicBlockRef *nq =
+              (LLVMBasicBlockRef *)malloc((size_t)ncap * sizeof(*nq));
+          if (!nq) {
+            overflow = true;
+            break;
+          }
+          memcpy(nq, q, (size_t)tail * sizeof(*nq));
+          if (q != stk)
+            free(q);
+          q = nq;
+          cap = ncap;
+        }
+        q[tail++] = sb;
+      }
+    }
+  }
+  if (q != stk)
+    free(q);
+  return reach || overflow;
+}
+
+static bool eh_tmp_arg_is_safe_top0(LLVMValueRef top_arg, LLVMValueRef push_call,
+                                    LLVMBasicBlockRef push_bb,
+                                    LLVMBasicBlockRef entry_bb) {
+  if (!top_arg)
+    return false;
+  if (LLVMIsAConstantInt(top_arg))
+    return LLVMConstIntGetZExtValue(top_arg) == 0;
+  if (!LLVMIsAInstruction(top_arg) ||
+      LLVMGetInstructionOpcode(top_arg) != LLVMLoad)
+    return false;
+  LLVMBasicBlockRef def_bb = LLVMGetInstructionParent(top_arg);
+  if (def_bb == push_bb) {
+    for (LLVMValueRef it = LLVMGetNextInstruction(top_arg); it;
+         it = LLVMGetNextInstruction(it)) {
+      if (it == push_call)
+        return true;
+      if (LLVMGetInstructionOpcode(it) == LLVMCall) {
+        LLVMValueRef cal = LLVMGetCalledValue(it);
+        const char *cn =
+            (cal && LLVMIsAFunction(cal)) ? LLVMGetValueName(cal) : NULL;
+        if (cn && (strcmp(cn, "__zan_eh_tmp_pop") == 0 ||
+                   strcmp(cn, "__zan_eh_tmp_unwind") == 0))
+          return false;
+      }
+    }
+    return false;
+  }
+  if (!eh_tmp_bb_dominates(entry_bb, def_bb, push_bb))
+    return false;
+
+  /* Verify no path from def_bb to push_call drops EH tmp stack below top_arg. */
+  typedef struct {
+    LLVMBasicBlockRef bb;
+    int depth;
+  } top0_st_t;
+  top0_st_t stk[64];
+  top0_st_t *q = stk;
+  int cap = 64, head = 0, tail = 0;
+  q[tail++] = (top0_st_t){def_bb, 0};
+  bool ok = true;
+  while (head < tail && ok) {
+    top0_st_t st = q[head++];
+    LLVMValueRef it = (st.bb == def_bb) ? LLVMGetNextInstruction(top_arg)
+                                        : LLVMGetFirstInstruction(st.bb);
+    int d = st.depth;
+    bool reached_push = false;
+    while (it) {
+      if (it == push_call) {
+        reached_push = true;
+        break;
+      }
+      if (LLVMGetInstructionOpcode(it) == LLVMCall) {
+        LLVMValueRef cal = LLVMGetCalledValue(it);
+        const char *cn =
+            (cal && LLVMIsAFunction(cal)) ? LLVMGetValueName(cal) : NULL;
+        if (is_eh_tmp_push_name(cn)) {
+          if (++d > 16) {
+            ok = false;
+            break;
+          }
+        } else if (cn && strcmp(cn, "__zan_eh_tmp_pop") == 0) {
+          if (d <= 0) {
+            ok = false;
+            break;
+          }
+          d--;
+        } else if (cn && strcmp(cn, "__zan_eh_tmp_unwind") == 0) {
+          ok = false;
+          break;
+        }
+      }
+      it = LLVMGetNextInstruction(it);
+    }
+    if (!ok)
+      break;
+    if (reached_push)
+      continue;
+    LLVMValueRef term = LLVMGetBasicBlockTerminator(st.bb);
+    unsigned ns = term ? LLVMGetNumSuccessors(term) : 0;
+    for (unsigned i = 0; i < ns; i++) {
+      LLVMBasicBlockRef sb = LLVMGetSuccessor(term, i);
+      if (sb == def_bb)
+        continue;
+      if (!eh_tmp_bb_dominates(entry_bb, def_bb, sb))
+        continue;
+      if (!eh_tmp_bb_can_reach(sb, push_bb, def_bb))
+        continue;
+      bool seen = false;
+      for (int k = 0; k < tail; k++) {
+        if (q[k].bb == sb && q[k].depth == d) {
+          seen = true;
+          break;
+        }
+      }
+      if (!seen) {
+        if (tail >= cap) {
+          if (cap >= 2048) {
+            ok = false;
+            break;
+          }
+          int ncap = cap * 2;
+          top0_st_t *nq = (top0_st_t *)malloc((size_t)ncap * sizeof(*nq));
+          if (!nq) {
+            ok = false;
+            break;
+          }
+          memcpy(nq, q, (size_t)tail * sizeof(*nq));
+          if (q != stk)
+            free(q);
+          q = nq;
+          cap = ncap;
+        }
+        q[tail++] = (top0_st_t){sb, d};
+      }
+    }
+  }
+  if (q != stk)
+    free(q);
+  return ok;
+}
+
+static bool eh_tmp_push_is_frame_local(LLVMValueRef push_call,
+                                       LLVMBasicBlockRef alloc_bb,
+                                       LLVMBasicBlockRef entry_bb) {
+  if (!push_call)
+    return false;
+  LLVMBasicBlockRef push_bb = LLVMGetInstructionParent(push_call);
+  unsigned nounwind_kind = LLVMGetEnumAttributeKindForName("nounwind", 8);
+
+  typedef struct {
+    LLVMBasicBlockRef bb;
+    int depth;
+    bool unwound;
+  } eh_st_t;
+  eh_st_t stk[64];
+  eh_st_t *q = stk;
+  int cap = 64, head = 0, tail = 0;
+  q[tail++] = (eh_st_t){push_bb, 0, false};
+  bool ok = true;
+
+  while (head < tail && ok) {
+    eh_st_t st = q[head++];
+    LLVMValueRef it = (head == 1) ? LLVMGetNextInstruction(push_call)
+                                  : LLVMGetFirstInstruction(st.bb);
+    int d = st.depth;
+    bool cleared = false;
+    while (it && !LLVMIsATerminatorInst(it)) {
+      if (LLVMGetInstructionOpcode(it) == LLVMCall) {
+        LLVMValueRef cal = LLVMGetCalledValue(it);
+        const char *cn =
+            (cal && LLVMIsAFunction(cal)) ? LLVMGetValueName(cal) : NULL;
+        if (!st.unwound && is_eh_tmp_push_name(cn)) {
+          if (++d > 16) {
+            ok = false;
+            break;
+          }
+        } else if (cn && strcmp(cn, "__zan_eh_tmp_pop") == 0) {
+          if (d == 0) {
+            cleared = true;
+            break;
+          }
+          d--;
+        } else if (cn && strcmp(cn, "__zan_eh_tmp_unwind") == 0) {
+          if (LLVMGetNumArgOperands(it) >= 1 &&
+              eh_tmp_arg_is_safe_top0(LLVMGetOperand(it, 0), push_call,
+                                      push_bb, entry_bb)) {
+            cleared = true;
+            break;
+          }
+        } else if (!eh_tmp_call_is_nothrow(it, nounwind_kind)) {
+          ok = false;
+          break;
+        }
+      }
+      it = LLVMGetNextInstruction(it);
+    }
+    if (!ok)
+      break;
+    if (cleared)
+      continue;
+
+    LLVMValueRef term = LLVMGetBasicBlockTerminator(st.bb);
+    if (!term) {
+      ok = false;
+      break;
+    }
+    LLVMOpcode top = LLVMGetInstructionOpcode(term);
+    if (top == LLVMUnreachable)
+      continue;
+    if (top == LLVMRet || top == LLVMResume) {
+      ok = false;
+      break;
+    }
+
+    if (top == LLVMInvoke) {
+      LLVMBasicBlockRef norm_bb = LLVMGetNormalDest(term);
+      LLVMBasicBlockRef unwd_bb = LLVMGetUnwindDest(term);
+      LLVMBasicBlockRef succs[2] = {norm_bb, unwd_bb};
+      bool succ_unw[2] = {st.unwound, true};
+      for (int si = 0; si < 2; si++) {
+        LLVMBasicBlockRef sb = succs[si];
+        if (!sb || (sb == alloc_bb && alloc_bb != entry_bb)) {
+          ok = false;
+          break;
+        }
+        bool seen = false;
+        for (int k = 0; k < tail; k++) {
+          if (q[k].bb == sb && q[k].depth == d && q[k].unwound == succ_unw[si]) {
+            seen = true;
+            break;
+          }
+        }
+        if (!seen) {
+          if (tail >= cap) {
+            if (cap >= 2048) {
+              ok = false;
+              break;
+            }
+            int ncap = cap * 2;
+            eh_st_t *nq = (eh_st_t *)malloc((size_t)ncap * sizeof(*nq));
+            if (!nq) {
+              ok = false;
+              break;
+            }
+            memcpy(nq, q, (size_t)tail * sizeof(*nq));
+            if (q != stk)
+              free(q);
+            q = nq;
+            cap = ncap;
+          }
+          q[tail++] = (eh_st_t){sb, d, succ_unw[si]};
+        }
+      }
+    } else {
+      unsigned ns = LLVMGetNumSuccessors(term);
+      for (unsigned i = 0; i < ns; i++) {
+        LLVMBasicBlockRef sb = LLVMGetSuccessor(term, i);
+        if (!sb || (sb == alloc_bb && alloc_bb != entry_bb)) {
+          ok = false;
+          break;
+        }
+        bool seen = false;
+        for (int k = 0; k < tail; k++) {
+          if (q[k].bb == sb && q[k].depth == d && q[k].unwound == st.unwound) {
+            seen = true;
+            break;
+          }
+        }
+        if (!seen) {
+          if (tail >= cap) {
+            if (cap >= 2048) {
+              ok = false;
+              break;
+            }
+            int ncap = cap * 2;
+            eh_st_t *nq = (eh_st_t *)malloc((size_t)ncap * sizeof(*nq));
+            if (!nq) {
+              ok = false;
+              break;
+            }
+            memcpy(nq, q, (size_t)tail * sizeof(*nq));
+            if (q != stk)
+              free(q);
+            q = nq;
+            cap = ncap;
+          }
+          q[tail++] = (eh_st_t){sb, d, st.unwound};
+        }
+      }
+    }
+  }
+  if (q != stk)
+    free(q);
+  return ok;
 }
 
 static bool check_val_escapes(LLVMValueRef val, LLVMBasicBlockRef alloc_bb,
@@ -3551,11 +3958,15 @@ static bool check_val_escapes(LLVMValueRef val, LLVMBasicBlockRef alloc_bb,
           strncmp(name, "llvm.memcpy", 11) == 0 ||
           strncmp(name, "llvm.memmove", 12) == 0 ||
           strncmp(name, "llvm.lifetime", 13) == 0 ||
+          strcmp(name, "__zan_retain_obj") == 0 ||
+          strcmp(name, "__zan_release_obj") == 0 ||
           strcmp(name, "__zan_retain_clo") == 0 ||
           strcmp(name, "__zan_release_clo") == 0 ||
           strncmp(name, "__zan_clo_dtor_", 15) == 0 ||
-          (strncmp(name, "__zan_release_", 14) == 0 &&
-           dtor_fn_is_self_only(callee))) {
+          strncmp(name, "__zan_release_", 14) == 0 ||
+          strcmp(name, "__zan_layout_release") == 0 ||
+          (is_eh_tmp_push_name(name) &&
+           eh_tmp_push_is_frame_local(user, alloc_bb, entry_bb))) {
         /* 安全内部调用 */
       } else if (LLVMIsAFunction(callee)) {
         unsigned nocap_k = LLVMGetEnumAttributeKindForName("nocapture", 9);
@@ -5913,7 +6324,8 @@ static const char *zan_opt_post_cleanup_pipeline(zan_opt_level_t level,
                                                  bool post_changed) {
   if (level == ZAN_OPT_FULL || level == ZAN_OPT_AGGRESSIVE) {
     if (rt_unmarked || post_changed)
-      return "cgscc(inline),"
+      return "function(sroa,early-cse<memssa>,instcombine<no-verify-fixpoint>),"
+             "cgscc(inline),"
              "function(sroa,early-cse<memssa>,instcombine<no-verify-fixpoint>,"
              "simplifycfg,dse),globaldce";
   } else if (level == ZAN_OPT_SIZE) {

@@ -828,18 +828,7 @@ case AST_SWITCH_STMT: {
     int case_locals_base = locals->count;
     g->break_locals_base = case_locals_base;
 
-    LLVMTypeRef i8ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
-    (void)LLVMInt64TypeInContext(g->ctx);
-    LLVMTypeRef i32 = LLVMInt32TypeInContext(g->ctx);
     bool sw_string = is_string_expr(g, stmt->switch_stmt.expr, locals);
-    LLVMValueRef strcmp_fn = NULL;
-    LLVMTypeRef strcmp_ty = NULL;
-    if (sw_string) {
-      strcmp_fn = LLVMGetNamedFunction(g->mod, "strcmp");
-      strcmp_ty = LLVMFunctionType(i32, (LLVMTypeRef[]){i8ptr, i8ptr}, 2, 0);
-      if (!strcmp_fn)
-        strcmp_fn = LLVMAddFunction(g->mod, "strcmp", strcmp_ty);
-    }
 
     int nc = stmt->switch_stmt.cases.count;
     LLVMBasicBlockRef *pmatch = (LLVMBasicBlockRef *)calloc(
@@ -851,7 +840,25 @@ case AST_SWITCH_STMT: {
         LLVMAppendBasicBlockInContext(g->ctx, g->current_fn, "sw.ptest");
     LLVMBuildBr(g->builder, test_bb);
 
-    for (int i = 0; i < nc; i++) {
+    int start_case = 0;
+    bool fast_all_done = false;
+    if (sw_string) {
+      LLVMBasicBlockRef rem_bb = NULL;
+      int prefix_end = 0;
+      LLVMPositionBuilderAtEnd(g->builder, test_bb);
+      if (emit_fast_string_literal_switch(
+              g, stmt, switch_val, nc, default_case ? default_bb : end_bb,
+              pmatch, psrc, &ci, &prefix_end, &rem_bb)) {
+        start_case = prefix_end;
+        if (rem_bb) {
+          test_bb = rem_bb;
+        } else {
+          fast_all_done = true;
+        }
+      }
+    }
+
+    for (int i = start_case; !fast_all_done && i < nc; i++) {
       zan_ast_node_t *sc = stmt->switch_stmt.cases.items[i];
       if (!sc->switch_case.pattern && !sc->switch_case.type_pattern)
         continue;
@@ -879,13 +886,32 @@ case AST_SWITCH_STMT: {
                         LLVMConstNull(LLVMTypeOf(switch_val)), "sw.null");
       } else if (sw_string) {
         LLVMValueRef case_val = emit_expr(g, sc->switch_case.pattern, locals);
-        LLVMValueRef cmp =
-            zan_call2(g->builder, strcmp_ty, strcmp_fn,
-                      (LLVMValueRef[]){switch_val, case_val}, 2, "swcmp");
+        LLVMValueRef eqfn = get_str_eq_fn(g, sc->loc);
+        LLVMBasicBlockRef sw_cur_bb = LLVMGetInsertBlock(g->builder);
+        LLVMBasicBlockRef sw_cmp_bb =
+            LLVMAppendBasicBlockInContext(g->ctx, g->current_fn, "sw.pstr.cmp");
+        LLVMBasicBlockRef sw_join_bb =
+            LLVMAppendBasicBlockInContext(g->ctx, g->current_fn, "sw.pstr.m");
+        LLVMValueRef sw_nn = zan_icmp(g->builder, LLVMIntNE, switch_val,
+                                      LLVMConstNull(LLVMTypeOf(switch_val)),
+                                      "sw.pstr.nn");
+        LLVMBuildCondBr(g->builder, sw_nn, sw_cmp_bb, sw_join_bb);
+        LLVMPositionBuilderAtEnd(g->builder, sw_cmp_bb);
+        LLVMValueRef eqv = zan_call2(
+            g->builder, LLVMGlobalGetValueType(eqfn), eqfn,
+            (LLVMValueRef[]){switch_val, case_val}, 2, "sw.streq");
+        LLVMBasicBlockRef sw_cmp_end = LLVMGetInsertBlock(g->builder);
+        LLVMBuildBr(g->builder, sw_join_bb);
+        LLVMPositionBuilderAtEnd(g->builder, sw_join_bb);
+        LLVMValueRef eqphi =
+            LLVMBuildPhi(g->builder, LLVMInt1TypeInContext(g->ctx), "sweq");
+        LLVMAddIncoming(eqphi,
+                        (LLVMValueRef[]){LLVMConstInt(LLVMInt1TypeInContext(g->ctx), 0, 0),
+                                         eqv},
+                        (LLVMBasicBlockRef[]){sw_cur_bb, sw_cmp_end}, 2);
         emit_release_owned_call_temp(g, sc->switch_case.pattern, case_val,
                                      locals);
-        cond = zan_icmp(g->builder, LLVMIntEQ, cmp, LLVMConstInt(i32, 0, 0),
-                        "sweq");
+        cond = eqphi;
       } else {
         LLVMValueRef case_val = emit_expr(g, sc->switch_case.pattern, locals);
         cond = zan_icmp(g->builder, LLVMIntEQ, switch_val, case_val, "sw.eq");
@@ -913,11 +939,13 @@ case AST_SWITCH_STMT: {
       test_bb = LLVMGetInsertBlock(g->builder);
     }
 
-    LLVMPositionBuilderAtEnd(g->builder, test_bb);
-    if (default_case)
-      LLVMBuildBr(g->builder, default_bb);
-    else
-      LLVMBuildBr(g->builder, end_bb);
+    if (!fast_all_done) {
+      LLVMPositionBuilderAtEnd(g->builder, test_bb);
+      if (default_case)
+        LLVMBuildBr(g->builder, default_bb);
+      else
+        LLVMBuildBr(g->builder, end_bb);
+    }
 
     for (int k = 0; k < ci; k++) {
       int i = psrc[k];
@@ -973,53 +1001,71 @@ case AST_SWITCH_STMT: {
   }
 
   if (is_string_expr(g, stmt->switch_stmt.expr, locals)) {
-    LLVMTypeRef i8ptr = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
-    LLVMTypeRef i32 = LLVMInt32TypeInContext(g->ctx);
     bool sw_owns_str =
         !expr_is_local_ident(stmt->switch_stmt.expr, locals) &&
         expr_yields_owned_rc_value(g, stmt->switch_stmt.expr, locals) != 0;
     if (sw_owns_str && !g->current_fn_no_runtime)
       emit_eh_tmp_push_slot(g, switch_val, ZAN_EH_SLOT_STR);
-    LLVMValueRef strcmp_fn = LLVMGetNamedFunction(g->mod, "strcmp");
-    LLVMTypeRef strcmp_ty =
-        LLVMFunctionType(i32, (LLVMTypeRef[]){i8ptr, i8ptr}, 2, 0);
-    if (!strcmp_fn)
-      strcmp_fn = LLVMAddFunction(g->mod, "strcmp", strcmp_ty);
 
     LLVMBasicBlockRef *case_bbs = (LLVMBasicBlockRef *)calloc(
         (size_t)(num_cases > 0 ? num_cases : 1), sizeof(LLVMBasicBlockRef));
     int *case_src =
         (int *)calloc((size_t)(num_cases > 0 ? num_cases : 1), sizeof(int));
     int ci = 0;
-    for (int i = 0; i < stmt->switch_stmt.cases.count; i++) {
-      zan_ast_node_t *sc = stmt->switch_stmt.cases.items[i];
-      if (!sc->switch_case.pattern)
-        continue;
-      LLVMValueRef case_val = emit_expr(g, sc->switch_case.pattern, locals);
-      LLVMBasicBlockRef case_bb =
-          LLVMAppendBasicBlockInContext(g->ctx, g->current_fn, "sw.case");
-      LLVMBasicBlockRef next_bb =
-          LLVMAppendBasicBlockInContext(g->ctx, g->current_fn, "sw.next");
-      LLVMValueRef cmp =
-          zan_call2(g->builder, strcmp_ty, strcmp_fn,
-                    (LLVMValueRef[]){switch_val, case_val}, 2, "swcmp");
-      emit_release_owned_call_temp(g, sc->switch_case.pattern, case_val,
-                                   locals);
-      LLVMValueRef eq =
-          zan_icmp(g->builder, LLVMIntEQ, cmp, LLVMConstInt(i32, 0, 0), "sweq");
-      LLVMBuildCondBr(g->builder, eq, case_bb, next_bb);
-      LLVMPositionBuilderAtEnd(g->builder, next_bb);
-      case_bbs[ci] = case_bb;
-      case_src[ci] = i;
-      ci++;
-    }
     /* 无 default 时若持有临时字符串，经专用 nomatch 块精确释放一次后再进 end_bb */
     LLVMBasicBlockRef fall_default_bb = default_bb;
     if (sw_owns_str && !default_case) {
       fall_default_bb =
           LLVMAppendBasicBlockInContext(g->ctx, g->current_fn, "sw.nomatch");
     }
-    LLVMBuildBr(g->builder, fall_default_bb);
+    int prefix_end = 0;
+    LLVMBasicBlockRef rem_bb = NULL;
+    bool fast_ok = emit_fast_string_literal_switch(
+        g, stmt, switch_val, num_cases, fall_default_bb, case_bbs, case_src,
+        &ci, &prefix_end, &rem_bb);
+    if (!fast_ok || rem_bb != NULL) {
+      if (fast_ok && rem_bb)
+        LLVMPositionBuilderAtEnd(g->builder, rem_bb);
+      LLVMTypeRef i1t = LLVMInt1TypeInContext(g->ctx);
+      for (int i = fast_ok ? prefix_end : 0; i < stmt->switch_stmt.cases.count; i++) {
+        zan_ast_node_t *sc = stmt->switch_stmt.cases.items[i];
+        if (!sc->switch_case.pattern)
+          continue;
+        LLVMValueRef case_val = emit_expr(g, sc->switch_case.pattern, locals);
+        LLVMBasicBlockRef case_bb =
+            LLVMAppendBasicBlockInContext(g->ctx, g->current_fn, "sw.case");
+        LLVMBasicBlockRef next_bb =
+            LLVMAppendBasicBlockInContext(g->ctx, g->current_fn, "sw.next");
+        LLVMValueRef eqfn = get_str_eq_fn(g, sc->loc);
+        LLVMBasicBlockRef sw_cur_bb = LLVMGetInsertBlock(g->builder);
+        LLVMBasicBlockRef sw_cmp_bb =
+            LLVMAppendBasicBlockInContext(g->ctx, g->current_fn, "sw.cmp");
+        LLVMBasicBlockRef sw_join_bb =
+            LLVMAppendBasicBlockInContext(g->ctx, g->current_fn, "sw.join");
+        LLVMValueRef sw_nn = zan_icmp(g->builder, LLVMIntNE, switch_val,
+                                      LLVMConstNull(LLVMTypeOf(switch_val)),
+                                      "sw.nn");
+        LLVMBuildCondBr(g->builder, sw_nn, sw_cmp_bb, sw_join_bb);
+        LLVMPositionBuilderAtEnd(g->builder, sw_cmp_bb);
+        LLVMValueRef eqv = zan_call2(
+            g->builder, LLVMGlobalGetValueType(eqfn), eqfn,
+            (LLVMValueRef[]){switch_val, case_val}, 2, "sweq.v");
+        LLVMBasicBlockRef sw_cmp_end = LLVMGetInsertBlock(g->builder);
+        LLVMBuildBr(g->builder, sw_join_bb);
+        LLVMPositionBuilderAtEnd(g->builder, sw_join_bb);
+        LLVMValueRef eq = LLVMBuildPhi(g->builder, i1t, "sweq");
+        LLVMAddIncoming(eq, (LLVMValueRef[]){LLVMConstInt(i1t, 0, 0), eqv},
+                        (LLVMBasicBlockRef[]){sw_cur_bb, sw_cmp_end}, 2);
+        emit_release_owned_call_temp(g, sc->switch_case.pattern, case_val,
+                                     locals);
+        LLVMBuildCondBr(g->builder, eq, case_bb, next_bb);
+        LLVMPositionBuilderAtEnd(g->builder, next_bb);
+        case_bbs[ci] = case_bb;
+        case_src[ci] = i;
+        ci++;
+      }
+      LLVMBuildBr(g->builder, fall_default_bb);
+    }
 
     for (int k = 0; k < ci; k++) {
       int i = case_src[k];

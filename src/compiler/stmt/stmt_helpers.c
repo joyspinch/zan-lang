@@ -1900,3 +1900,265 @@ static LLVMValueRef emit_iface_call0(zan_irgen_t *g, zan_type_t *iface_ty,
   locals->count = saved;
   return r;
 }
+
+typedef struct {
+  int case_idx;
+  const char *str;
+  uint32_t len;
+} zan_sw_str_item_t;
+
+static void emit_str_bucket_dispatch(zan_irgen_t *g, LLVMValueRef switch_val,
+                                     uint32_t len,
+                                     const zan_sw_str_item_t *items, int count,
+                                     int depth, LLVMBasicBlockRef *case_bbs,
+                                     LLVMBasicBlockRef default_bb,
+                                     LLVMTypeRef memcmp_ty,
+                                     LLVMValueRef memcmp_fn) {
+  LLVMTypeRef i8 = LLVMInt8TypeInContext(g->ctx);
+  LLVMTypeRef i32 = LLVMInt32TypeInContext(g->ctx);
+  LLVMTypeRef i64 = LLVMInt64TypeInContext(g->ctx);
+
+  if (count <= 0) {
+    LLVMBuildBr(g->builder, default_bb);
+    return;
+  }
+  if (len == 0) {
+    LLVMBuildBr(g->builder, case_bbs[items[0].case_idx]);
+    return;
+  }
+  if (count >= 3 && depth < 4) {
+    int best_pos = -1;
+    int best_distinct = 1;
+    for (uint32_t pos = 0; pos < len && pos < 64; pos++) {
+      unsigned char seen[256] = {0};
+      int d = 0;
+      for (int i = 0; i < count; i++) {
+        unsigned char ch = (unsigned char)items[i].str[pos];
+        if (!seen[ch]) {
+          seen[ch] = 1;
+          d++;
+        }
+      }
+      if (d > best_distinct) {
+        best_distinct = d;
+        best_pos = (int)pos;
+        if (d == count)
+          break;
+      }
+    }
+    if (best_pos >= 0 && best_distinct >= 2) {
+      LLVMValueRef idx_v = LLVMConstInt(i64, (uint64_t)best_pos, 0);
+      LLVMValueRef cp =
+          LLVMBuildInBoundsGEP2(g->builder, i8, switch_val, &idx_v, 1, "sw.cp");
+      LLVMValueRef chv = LLVMBuildLoad2(g->builder, i8, cp, "sw.ch");
+      LLVMValueRef bsw =
+          LLVMBuildSwitch(g->builder, chv, default_bb, (unsigned)best_distinct);
+      unsigned char done[256] = {0};
+      zan_sw_str_item_t *sub =
+          (zan_sw_str_item_t *)calloc((size_t)count, sizeof(zan_sw_str_item_t));
+      for (int i = 0; i < count; i++) {
+        unsigned char b = (unsigned char)items[i].str[best_pos];
+        if (done[b])
+          continue;
+        done[b] = 1;
+        int sc = 0;
+        for (int j = i; j < count; j++) {
+          if ((unsigned char)items[j].str[best_pos] == b)
+            sub[sc++] = items[j];
+        }
+        LLVMBasicBlockRef sub_bb = LLVMAppendBasicBlockInContext(
+            g->ctx, g->current_fn, "sw.str.sub");
+        LLVMAddCase(bsw, LLVMConstInt(i8, (uint64_t)b, 0), sub_bb);
+        LLVMPositionBuilderAtEnd(g->builder, sub_bb);
+        if (sc == 1 && len == 1) {
+          LLVMBuildBr(g->builder, case_bbs[sub[0].case_idx]);
+        } else {
+          emit_str_bucket_dispatch(g, switch_val, len, sub, sc, depth + 1,
+                                   case_bbs, default_bb, memcmp_ty, memcmp_fn);
+        }
+      }
+      free(sub);
+      return;
+    }
+  }
+
+  for (int i = 0; i < count; i++) {
+    LLVMValueRef lit = emit_string_literal_rc(
+        g, (zan_istr_t){(char *)items[i].str, items[i].len});
+    LLVMValueRef cmp = zan_call2(
+        g->builder, memcmp_ty, memcmp_fn,
+        (LLVMValueRef[]){switch_val, lit, LLVMConstInt(i64, len, 0)}, 3,
+        "sw.mc");
+    LLVMValueRef eq =
+        zan_icmp(g->builder, LLVMIntEQ, cmp, LLVMConstInt(i32, 0, 0), "sw.meq");
+    LLVMBasicBlockRef next_bb =
+        (i + 1 < count)
+            ? LLVMAppendBasicBlockInContext(g->ctx, g->current_fn, "sw.str.nx")
+            : default_bb;
+    LLVMBuildCondBr(g->builder, eq, case_bbs[items[i].case_idx], next_bb);
+    if (i + 1 < count)
+      LLVMPositionBuilderAtEnd(g->builder, next_bb);
+  }
+}
+
+static bool emit_fast_string_literal_switch(
+    zan_irgen_t *g, zan_ast_node_t *stmt, LLVMValueRef switch_val,
+    int num_cases, LLVMBasicBlockRef fall_default_bb,
+    LLVMBasicBlockRef *case_bbs, int *case_src, int *out_ci,
+    int *out_prefix_end, LLVMBasicBlockRef *out_rem_bb) {
+  int prefix_end = 0;
+  bool saw_non_lit = false;
+  for (int i = 0; i < stmt->switch_stmt.cases.count; i++) {
+    zan_ast_node_t *sc = stmt->switch_stmt.cases.items[i];
+    if (!sc->switch_case.pattern && !sc->switch_case.type_pattern)
+      continue;
+    if (sc->switch_case.type_pattern || sc->switch_case.when_cond ||
+        sc->switch_case.var_name.len > 0 ||
+        (sc->switch_case.pattern->kind != AST_STRING_LITERAL &&
+         sc->switch_case.pattern->kind != AST_NULL_LITERAL)) {
+      saw_non_lit = true;
+      break;
+    }
+    prefix_end = i + 1;
+  }
+  if (saw_non_lit) {
+    while (prefix_end > 0) {
+      zan_ast_node_t *prev = stmt->switch_stmt.cases.items[prefix_end - 1];
+      if (!prev->switch_case.pattern && !prev->switch_case.type_pattern) {
+        prefix_end--;
+        continue;
+      }
+      if (prev->switch_case.body &&
+          prev->switch_case.body->block.stmts.count == 0) {
+        prefix_end--;
+        continue;
+      }
+      break;
+    }
+  }
+
+  int total = 0;
+  for (int i = 0; i < prefix_end; i++) {
+    zan_ast_node_t *sc = stmt->switch_stmt.cases.items[i];
+    if (sc->switch_case.pattern &&
+        sc->switch_case.pattern->kind == AST_STRING_LITERAL)
+      total++;
+  }
+  if (total < 2)
+    return false;
+
+  LLVMTypeRef i8 = LLVMInt8TypeInContext(g->ctx);
+  LLVMTypeRef i8ptr = LLVMPointerType(i8, 0);
+  LLVMTypeRef i32 = LLVMInt32TypeInContext(g->ctx);
+  LLVMTypeRef i64 = LLVMInt64TypeInContext(g->ctx);
+  LLVMTypeRef memcmp_ty =
+      LLVMFunctionType(i32, (LLVMTypeRef[]){i8ptr, i8ptr, i64}, 3, 0);
+  LLVMValueRef memcmp_fn = get_libc_fn(g, "memcmp", memcmp_ty);
+
+  zan_sw_str_item_t *uniq =
+      (zan_sw_str_item_t *)calloc((size_t)total, sizeof(zan_sw_str_item_t));
+  int uc = 0;
+  int ci = 0;
+  LLVMBasicBlockRef null_bb = NULL;
+  for (int i = 0; i < prefix_end && ci < num_cases; i++) {
+    zan_ast_node_t *sc = stmt->switch_stmt.cases.items[i];
+    if (!sc->switch_case.pattern)
+      continue;
+    case_bbs[ci] =
+        LLVMAppendBasicBlockInContext(g->ctx, g->current_fn, "sw.case");
+    case_src[ci] = i;
+    if (sc->switch_case.pattern->kind == AST_NULL_LITERAL) {
+      if (!null_bb)
+        null_bb = case_bbs[ci];
+      ci++;
+      continue;
+    }
+    const char *s = sc->switch_case.pattern->str_val.str
+                        ? sc->switch_case.pattern->str_val.str
+                        : "";
+    uint32_t sl = sc->switch_case.pattern->str_val.len;
+    bool dup = false;
+    for (int u = 0; u < uc; u++) {
+      if (uniq[u].len == sl && (sl == 0 || memcmp(uniq[u].str, s, sl) == 0)) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) {
+      uniq[uc].case_idx = ci;
+      uniq[uc].str = s;
+      uniq[uc].len = sl;
+      uc++;
+    }
+    ci++;
+  }
+  *out_ci = ci;
+  if (out_prefix_end)
+    *out_prefix_end = prefix_end;
+
+  bool has_trailing = false;
+  for (int i = prefix_end; i < stmt->switch_stmt.cases.count; i++) {
+    zan_ast_node_t *sc = stmt->switch_stmt.cases.items[i];
+    if (sc->switch_case.pattern || sc->switch_case.type_pattern) {
+      has_trailing = true;
+      break;
+    }
+  }
+  LLVMBasicBlockRef miss_bb =
+      has_trailing
+          ? LLVMAppendBasicBlockInContext(g->ctx, g->current_fn, "sw.str.rem")
+          : fall_default_bb;
+  if (out_rem_bb)
+    *out_rem_bb = has_trailing ? miss_bb : NULL;
+
+  LLVMBasicBlockRef nn_bb =
+      LLVMAppendBasicBlockInContext(g->ctx, g->current_fn, "sw.str.nn");
+  LLVMValueRef is_null = zan_icmp(g->builder, LLVMIntEQ, switch_val,
+                                  LLVMConstNull(LLVMTypeOf(switch_val)),
+                                  "sw.str.null");
+  LLVMBuildCondBr(g->builder, is_null, null_bb ? null_bb : miss_bb, nn_bb);
+
+  LLVMPositionBuilderAtEnd(g->builder, nn_bb);
+  LLVMValueRef sw_len = emit_string_length(g, switch_val, stmt->loc);
+
+  int distinct_lens = 0;
+  for (int i = 0; i < uc; i++) {
+    bool seen_len = false;
+    for (int j = 0; j < i; j++) {
+      if (uniq[j].len == uniq[i].len) {
+        seen_len = true;
+        break;
+      }
+    }
+    if (!seen_len)
+      distinct_lens++;
+  }
+
+  LLVMValueRef lsw =
+      LLVMBuildSwitch(g->builder, sw_len, miss_bb, (unsigned)distinct_lens);
+  zan_sw_str_item_t *bucket =
+      (zan_sw_str_item_t *)calloc((size_t)uc, sizeof(zan_sw_str_item_t));
+  unsigned char *len_done = (unsigned char *)calloc((size_t)uc, 1);
+  for (int i = 0; i < uc; i++) {
+    if (len_done[i])
+      continue;
+    uint32_t target_len = uniq[i].len;
+    int bc = 0;
+    for (int j = i; j < uc; j++) {
+      if (uniq[j].len == target_len) {
+        len_done[j] = 1;
+        bucket[bc++] = uniq[j];
+      }
+    }
+    LLVMBasicBlockRef len_bb =
+        LLVMAppendBasicBlockInContext(g->ctx, g->current_fn, "sw.str.len");
+    LLVMAddCase(lsw, LLVMConstInt(i64, target_len, 0), len_bb);
+    LLVMPositionBuilderAtEnd(g->builder, len_bb);
+    emit_str_bucket_dispatch(g, switch_val, target_len, bucket, bc, 0,
+                             case_bbs, miss_bb, memcmp_ty, memcmp_fn);
+  }
+  free(len_done);
+  free(bucket);
+  free(uniq);
+  return true;
+}
