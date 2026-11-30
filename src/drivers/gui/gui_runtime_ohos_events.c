@@ -26,6 +26,11 @@ static int oq_push_locked(int kind, int x, int y, int button, int code, int mods
         pthread_cond_signal(&g_oq_cond);
         return 1;
     }
+    if (kind == 16 && has_last && g_oq[last].e[0] == 16 && g_oq[last].e[3] == button) {
+        g_oq[last].e[1] = x; g_oq[last].e[2] = y;
+        pthread_cond_signal(&g_oq_cond);
+        return 1;
+    }
     if (kind == 13 && has_last && g_oq[last].e[0] == 13) {
         g_oq[last].e[1] = x; g_oq[last].e[2] = y;
         g_oq[last].e[4] += code;

@@ -28,7 +28,7 @@ static inline void zan_tg_event(zan_tg_emit emit, void *ctx, int kind,
 static inline int zan_tg_coalesce(int last[8], const int event[8]) {
     if (last[0] != event[0] || last[3] != event[3] ||
         last[5] != event[5] || last[6] != event[6] || last[7] != event[7]) return 0;
-    if (event[0] != 1 && event[0] != 13) return 0;
+    if (event[0] != 1 && event[0] != 13 && event[0] != 16) return 0;
     if (event[0] == 1 && event[6] == 2) return 0;
     last[1] = event[1]; last[2] = event[2];
     if (event[0] == 13) last[4] += event[4];

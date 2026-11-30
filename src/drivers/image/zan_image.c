@@ -104,10 +104,29 @@ static size_t g_img_bytes = 0;
 typedef struct {
     char path[512];
     zan_bitmap bitmap;
+    uint64_t hash;
+    uint64_t tick;
+    int in_use;
 } zan_img_t;
+
+#define ZAN_IMG_HASH_CAP  2048u
+#define ZAN_IMG_HASH_MASK (ZAN_IMG_HASH_CAP - 1u)
 static zan_img_t g_imgs[ZAN_IMG_CACHE_CAP];
+static int16_t g_img_hash[ZAN_IMG_HASH_CAP]; /* 0 = empty, slot + 1 */
 static int g_img_n = 0;
+static uint64_t g_img_tick = 0;
 static uint64_t g_img_serial = 0;
+
+static uint64_t zan_img_hash_key(const char *s) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    size_t n = 0;
+    while (*s && n < 511) {
+        h ^= (uint8_t)(*s++);
+        h *= UINT64_C(1099511628211);
+        n++;
+    }
+    return h ? h : 1;
+}
 
 static uint64_t zan_img_next_serial(void) {
     /* 单调递增的序列号生成：防止 GPU 缓存复用已淘汰的旧句柄 */
@@ -121,42 +140,129 @@ static void zan_img_set_pixels(zan_img_t *e, uint32_t *pix, int w, int h) {
     e->bitmap.height = h;
     e->bitmap.stride = w;
     e->bitmap.serial = zan_img_next_serial();
+    e->tick = ++g_img_tick;
+}
+
+static zan_img_t *zan_img_tbl_find(zan_img_t *pool, const int16_t *ht,
+                                   uint32_t mask, const char *key,
+                                   uint64_t hash) {
+    uint32_t h = (uint32_t)hash & mask;
+    for (;;) {
+        int16_t entry = ht[h];
+        if (!entry) return NULL;
+        zan_img_t *e = &pool[entry - 1];
+        if (e->in_use && e->hash == hash && strncmp(e->path, key, 511) == 0) {
+            e->tick = ++g_img_tick;
+            return e;
+        }
+        h = (h + 1u) & mask;
+    }
+}
+
+static void zan_img_tbl_insert(int16_t *ht, uint32_t mask, uint64_t hash,
+                               int slot) {
+    uint32_t h = (uint32_t)hash & mask;
+    while (ht[h]) h = (h + 1u) & mask;
+    ht[h] = (int16_t)(slot + 1);
+}
+
+static void zan_img_tbl_remove(const zan_img_t *pool, int16_t *ht,
+                               uint32_t mask, uint64_t hash, int slot) {
+    uint32_t h = (uint32_t)hash & mask;
+    int16_t target = (int16_t)(slot + 1);
+    while (ht[h]) {
+        if (ht[h] == target) {
+            uint32_t hole = h;
+            for (;;) {
+                h = (h + 1u) & mask;
+                int16_t next = ht[h];
+                if (!next) { ht[hole] = 0; return; }
+                uint32_t ideal = (uint32_t)pool[next - 1].hash & mask;
+                if (((hole - ideal) & mask) < ((h - ideal) & mask)) {
+                    ht[hole] = next;
+                    hole = h;
+                }
+            }
+        }
+        h = (h + 1u) & mask;
+    }
+}
+
+static int zan_img_find_free(const zan_img_t *pool, int cap) {
+    for (int i = 0; i < cap; i++)
+        if (!pool[i].in_use) return i;
+    return -1;
+}
+
+static int zan_img_find_oldest(const zan_img_t *pool, int cap) {
+    int victim = -1;
+    for (int i = 0; i < cap; i++) {
+        if (!pool[i].in_use) continue;
+        if (victim < 0 || pool[i].tick < pool[victim].tick) victim = i;
+    }
+    return victim;
+}
+
+static void zan_img_drop_slot(zan_img_t *pool, int16_t *ht, uint32_t mask,
+                              int slot, int *count, int track_bytes) {
+    zan_img_t *e = &pool[slot];
+    if (!e->in_use) return;
+    zan_img_tbl_remove(pool, ht, mask, e->hash, slot);
+    if (track_bytes) {
+        g_img_bytes -= (size_t)e->bitmap.width
+                     * (size_t)e->bitmap.height * sizeof(uint32_t);
+    }
+    free((void *)e->bitmap.pixels);
+    e->bitmap.pixels = NULL;
+    e->bitmap.width = 0;
+    e->bitmap.height = 0;
+    e->bitmap.stride = 0;
+    e->bitmap.serial = 0;
+    e->hash = 0;
+    e->tick = 0;
+    e->in_use = 0;
+    e->path[0] = '\0';
+    (*count)--;
 }
 
 static zan_img_t *zan_img_find(const char *path) {
-    int i;
-    for (i = 0; i < g_img_n; i++)
-        if (strncmp(g_imgs[i].path, path, 511) == 0) return &g_imgs[i];
-    return NULL;
+    return zan_img_tbl_find(g_imgs, g_img_hash, ZAN_IMG_HASH_MASK,
+                            path, zan_img_hash_key(path));
 }
 
 /* 缓存加载失败路径，避免重复发生磁盘 IO 与解码开销 */
 #define ZAN_IMG_BAD_CAP 256
 static char g_img_bad[ZAN_IMG_BAD_CAP][512];
+static uint64_t g_img_bad_hash[ZAN_IMG_BAD_CAP];
 static int g_img_bad_n = 0;
+static int g_img_bad_next = 0;
 
 static int zan_img_is_bad(const char *path) {
-    int i;
-    for (i = 0; i < g_img_bad_n; i++)
-        if (strncmp(g_img_bad[i], path, 511) == 0) return 1;
+    uint64_t hash = zan_img_hash_key(path);
+    for (int i = 0; i < g_img_bad_n; i++)
+        if (g_img_bad_hash[i] == hash && strncmp(g_img_bad[i], path, 511) == 0)
+            return 1;
     return 0;
 }
 
 static void zan_img_mark_bad(const char *path) {
-    if (zan_img_is_bad(path)) return;
-    if (g_img_bad_n >= ZAN_IMG_BAD_CAP) {
-        memmove(&g_img_bad[0], &g_img_bad[1],
-                sizeof(g_img_bad[0]) * (ZAN_IMG_BAD_CAP - 1));
-        g_img_bad_n = ZAN_IMG_BAD_CAP - 1;
-    }
-    strncpy(g_img_bad[g_img_bad_n], path, 511);
-    g_img_bad[g_img_bad_n][511] = '\0';
-    g_img_bad_n++;
+    uint64_t hash = zan_img_hash_key(path);
+    for (int i = 0; i < g_img_bad_n; i++)
+        if (g_img_bad_hash[i] == hash && strncmp(g_img_bad[i], path, 511) == 0)
+            return;
+    int slot = (g_img_bad_n < ZAN_IMG_BAD_CAP) ? g_img_bad_n++ : g_img_bad_next;
+    g_img_bad_next = (slot + 1) % ZAN_IMG_BAD_CAP;
+    strncpy(g_img_bad[slot], path, 511);
+    g_img_bad[slot][511] = '\0';
+    g_img_bad_hash[slot] = hash;
 }
 
-/* 内存二进制图像缓存键管理：调用方维护自身源数据生命周期 */
-#define ZAN_IMG_MEM_CAP 1024
+/* 内存二进制图像缓存键管理：固定槽池避免淘汰时地址漂移 */
+#define ZAN_IMG_MEM_CAP       2048
+#define ZAN_IMG_MEM_HASH_CAP  4096u
+#define ZAN_IMG_MEM_HASH_MASK (ZAN_IMG_MEM_HASH_CAP - 1u)
 static zan_img_t g_mem_imgs[ZAN_IMG_MEM_CAP];
+static int16_t g_mem_img_hash[ZAN_IMG_MEM_HASH_CAP];
 static int g_mem_img_n = 0;
 
 static int zan_img_is_mem_key(const char *key) {
@@ -164,31 +270,93 @@ static int zan_img_is_mem_key(const char *key) {
 }
 
 static zan_img_t *zan_img_mem_find(const char *key) {
-    int i;
-    for (i = 0; i < g_mem_img_n; i++)
-        if (strncmp(g_mem_imgs[i].path, key, 511) == 0) return &g_mem_imgs[i];
-    return NULL;
+    return zan_img_tbl_find(g_mem_imgs, g_mem_img_hash, ZAN_IMG_MEM_HASH_MASK,
+                            key, zan_img_hash_key(key));
 }
 
 /* 仅管理本模块内分配的内存缓存生命周期 */
 static zan_img_t *zan_img_mem_put(const char *key, uint32_t *pix, int w, int h) {
-    zan_img_t *e = zan_img_mem_find(key);
+    uint64_t hash = zan_img_hash_key(key);
+    zan_img_t *e = zan_img_tbl_find(g_mem_imgs, g_mem_img_hash,
+                                    ZAN_IMG_MEM_HASH_MASK, key, hash);
     if (e) { free(pix); return e; }
-    if (g_mem_img_n >= ZAN_IMG_MEM_CAP) {
-        free((void *)g_mem_imgs[0].bitmap.pixels);
-        memmove(&g_mem_imgs[0], &g_mem_imgs[1],
-                sizeof(zan_img_t) * (ZAN_IMG_MEM_CAP - 1));
-        g_mem_img_n = ZAN_IMG_MEM_CAP - 1;
+    int slot = zan_img_find_free(g_mem_imgs, ZAN_IMG_MEM_CAP);
+    if (slot < 0) {
+        slot = zan_img_find_oldest(g_mem_imgs, ZAN_IMG_MEM_CAP);
+        zan_img_drop_slot(g_mem_imgs, g_mem_img_hash, ZAN_IMG_MEM_HASH_MASK,
+                          slot, &g_mem_img_n, 0);
     }
-    e = &g_mem_imgs[g_mem_img_n++];
+    e = &g_mem_imgs[slot];
     strncpy(e->path, key, 511); e->path[511] = '\0';
+    e->hash = hash;
+    e->in_use = 1;
     zan_img_set_pixels(e, pix, w, h);
+    zan_img_tbl_insert(g_mem_img_hash, ZAN_IMG_MEM_HASH_MASK, hash, slot);
+    g_mem_img_n++;
     return e;
 }
 
 static int zan_img_dimensions_ok(int w, int h) {
     return w > 0 && h > 0 && w <= 32768 && h <= 32768
         && (size_t)w <= SIZE_MAX / sizeof(uint32_t) / (size_t)h;
+}
+
+static int zan_img_env_dim(const char *name) {
+    long v = 0;
+#ifdef _WIN32
+    char buf[32];
+    DWORD r = GetEnvironmentVariableA(name, buf, (DWORD)sizeof(buf));
+    if (r > 0 && r < sizeof(buf)) v = strtol(buf, NULL, 10);
+#endif
+    if (v <= 0) {
+        const char *env = getenv(name);
+        if (env && *env) v = strtol(env, NULL, 10);
+    }
+    return (v >= 64 && v <= 16384) ? (int)v : 0;
+}
+
+static int zan_img_max_dim(void) {
+    return zan_img_env_dim("ZAN_IMG_MAX_DIM");
+}
+
+static int zan_img_mem_max_dim(void) {
+    int v = zan_img_env_dim("ZAN_IMG_MEM_MAX_DIM");
+    return v > 0 ? v : zan_img_max_dim();
+}
+
+static uint32_t *zan_img_clamp_dim(uint32_t *pix, int *w, int *h, int maxd) {
+    if (!pix || maxd <= 0) return pix;
+    while (*w > maxd || *h > maxd) {
+        int nw = (*w > 1) ? (*w / 2) : 1;
+        int nh = (*h > 1) ? (*h / 2) : 1;
+        uint32_t *dst = (uint32_t *)malloc((size_t)nw * (size_t)nh * sizeof(uint32_t));
+        if (!dst) break;
+        int sw = *w, sh = *h;
+        for (int y = 0; y < nh; y++) {
+            int sy0 = y * 2;
+            int sy1 = (sy0 + 1 < sh) ? sy0 + 1 : sy0;
+            const uint32_t *r0 = pix + (size_t)sy0 * (size_t)sw;
+            const uint32_t *r1 = pix + (size_t)sy1 * (size_t)sw;
+            uint32_t *out = dst + (size_t)y * (size_t)nw;
+            for (int x = 0; x < nw; x++) {
+                int sx0 = x * 2;
+                int sx1 = (sx0 + 1 < sw) ? sx0 + 1 : sx0;
+                uint32_t p0 = r0[sx0], p1 = r0[sx1], p2 = r1[sx0], p3 = r1[sx1];
+                uint32_t ag = (((p0 >> 8) & 0x00FF00FFu) + ((p1 >> 8) & 0x00FF00FFu)
+                             + ((p2 >> 8) & 0x00FF00FFu) + ((p3 >> 8) & 0x00FF00FFu)
+                             + 0x00020002u) >> 2;
+                uint32_t rb = ((p0 & 0x00FF00FFu) + (p1 & 0x00FF00FFu)
+                             + (p2 & 0x00FF00FFu) + (p3 & 0x00FF00FFu)
+                             + 0x00020002u) >> 2;
+                out[x] = ((ag & 0x00FF00FFu) << 8) | (rb & 0x00FF00FFu);
+            }
+        }
+        free(pix);
+        pix = dst;
+        *w = nw;
+        *h = nh;
+    }
+    return pix;
 }
 
 static uint32_t *zan_rgba_to_argb(const unsigned char *data, int w, int h) {
@@ -273,14 +441,14 @@ static uint32_t *zan_img_decode(const unsigned char *data, int len,
     return pix;
 }
 
-static zan_img_t *zan_img_load(const char *path) {
+static zan_img_t *zan_img_load_capped(const char *path, int32_t max_dim) {
     zan_img_t *e;
     int w = 0, h = 0;
     uint32_t *pix = NULL;
     if (!path || !path[0]) return NULL;
+    if (zan_img_is_mem_key(path)) return zan_img_mem_find(path);
     e = zan_img_find(path);
     if (e) return e;
-    if (zan_img_is_mem_key(path)) return zan_img_mem_find(path);
     if (zan_img_is_bad(path)) return NULL;
 #ifdef _WIN32
     /* Win32 宽字符 UTF-8 路径读取 */
@@ -333,26 +501,48 @@ static zan_img_t *zan_img_load(const char *path) {
     }
 #endif
     if (!pix) { zan_img_mark_bad(path); return NULL; }
-    g_img_bytes += (size_t)w * (size_t)h * sizeof(uint32_t);
-    while (g_img_n >= ZAN_IMG_CACHE_CAP
-           || (ZAN_IMG_CACHE_BYTES && g_img_bytes > ZAN_IMG_CACHE_BYTES
-               && g_img_n > 1)) {
-        g_img_bytes -= (size_t)g_imgs[0].bitmap.width
-                     * (size_t)g_imgs[0].bitmap.height * sizeof(uint32_t);
-        free((void *)g_imgs[0].bitmap.pixels);
-        memmove(&g_imgs[0], &g_imgs[1],
-                sizeof(zan_img_t) * (size_t)(g_img_n - 1));
-        g_img_n--;
+    {
+        int env_max = zan_img_max_dim();
+        int cap = (max_dim > 0) ? ((env_max > 0 && env_max < max_dim) ? env_max : max_dim) : env_max;
+        pix = zan_img_clamp_dim(pix, &w, &h, cap);
     }
-    e = &g_imgs[g_img_n++];
+    size_t new_bytes = (size_t)w * (size_t)h * sizeof(uint32_t);
+    while (g_img_n >= ZAN_IMG_CACHE_CAP
+           || (ZAN_IMG_CACHE_BYTES && g_img_bytes + new_bytes > ZAN_IMG_CACHE_BYTES
+               && g_img_n > 0)) {
+        int victim = zan_img_find_oldest(g_imgs, ZAN_IMG_CACHE_CAP);
+        if (victim < 0) break;
+        zan_img_drop_slot(g_imgs, g_img_hash, ZAN_IMG_HASH_MASK, victim, &g_img_n, 1);
+    }
+    int slot = zan_img_find_free(g_imgs, ZAN_IMG_CACHE_CAP);
+    if (slot < 0) { free(pix); return NULL; }
+    uint64_t hash = zan_img_hash_key(path);
+    e = &g_imgs[slot];
     strncpy(e->path, path, 511); e->path[511] = '\0';
+    e->hash = hash;
+    e->in_use = 1;
     zan_img_set_pixels(e, pix, w, h);
+    zan_img_tbl_insert(g_img_hash, ZAN_IMG_HASH_MASK, hash, slot);
+    g_img_n++;
+    g_img_bytes += new_bytes;
     return e;
+}
+
+static zan_img_t *zan_img_load(const char *path) {
+    return zan_img_load_capped(path, 0);
 }
 
 ZAN_IMAGE_EXPORT const zan_bitmap *zan_image_get(const char *key) {
     img_lock();
     zan_img_t *e = zan_img_load(key);
+    const zan_bitmap *res = e ? &e->bitmap : NULL;
+    img_unlock();
+    return res;
+}
+
+ZAN_IMAGE_EXPORT const zan_bitmap *zan_image_get_max(const char *key, int32_t max_dim) {
+    img_lock();
+    zan_img_t *e = zan_img_load_capped(key, max_dim);
     const zan_bitmap *res = e ? &e->bitmap : NULL;
     img_unlock();
     return res;
@@ -373,7 +563,8 @@ ZAN_IMAGE_EXPORT const char *zan_image_mem_report(void) {
     size_t mem_bytes = 0;
     int i;
     img_lock();
-    for (i = 0; i < g_mem_img_n; i++) {
+    for (i = 0; i < ZAN_IMG_MEM_CAP; i++) {
+        if (!g_mem_imgs[i].in_use) continue;
         mem_bytes += (size_t)g_mem_imgs[i].bitmap.stride
                    * (size_t)g_mem_imgs[i].bitmap.height * sizeof(uint32_t);
     }
@@ -387,43 +578,40 @@ ZAN_IMAGE_EXPORT const char *zan_image_mem_report(void) {
 ZAN_IMAGE_EXPORT void zan_image_evict(const char *path) {
     int i;
     if (!path) return;
+    uint64_t hash = zan_img_hash_key(path);
     img_lock();
     for (i = 0; i < g_img_bad_n; i++) {
-        if (strncmp(g_img_bad[i], path, 511) == 0) {
-            memmove(&g_img_bad[i], &g_img_bad[i+1],
-                    sizeof(g_img_bad[0]) * (g_img_bad_n - i - 1));
+        if (g_img_bad_hash[i] == hash && strncmp(g_img_bad[i], path, 511) == 0) {
+            if (i < g_img_bad_n - 1) {
+                memcpy(g_img_bad[i], g_img_bad[g_img_bad_n - 1], sizeof(g_img_bad[0]));
+                g_img_bad_hash[i] = g_img_bad_hash[g_img_bad_n - 1];
+            }
             g_img_bad_n--;
+            if (g_img_bad_next >= g_img_bad_n && g_img_bad_n > 0) g_img_bad_next = 0;
             break;
         }
     }
-    for (i = 0; i < g_mem_img_n; i++) {
-        if (strncmp(g_mem_imgs[i].path, path, 511) == 0) {
-            free((void *)g_mem_imgs[i].bitmap.pixels);
-            memmove(&g_mem_imgs[i], &g_mem_imgs[i+1],
-                    sizeof(zan_img_t) * (g_mem_img_n - i - 1));
-            g_mem_img_n--;
-            img_unlock();
-            return;
-        }
+    zan_img_t *me = zan_img_tbl_find(g_mem_imgs, g_mem_img_hash,
+                                     ZAN_IMG_MEM_HASH_MASK, path, hash);
+    if (me) {
+        zan_img_drop_slot(g_mem_imgs, g_mem_img_hash, ZAN_IMG_MEM_HASH_MASK,
+                          (int)(me - g_mem_imgs), &g_mem_img_n, 0);
+        img_unlock();
+        return;
     }
-    for (i = 0; i < g_img_n; i++) {
-        if (strncmp(g_imgs[i].path, path, 511) == 0) {
-            g_img_bytes -= (size_t)g_imgs[i].bitmap.width
-                         * (size_t)g_imgs[i].bitmap.height * sizeof(uint32_t);
-            free((void *)g_imgs[i].bitmap.pixels);
-            memmove(&g_imgs[i], &g_imgs[i+1],
-                    sizeof(zan_img_t) * (g_img_n - i - 1));
-            g_img_n--;
-            img_unlock();
-            return;
-        }
+    zan_img_t *fe = zan_img_tbl_find(g_imgs, g_img_hash, ZAN_IMG_HASH_MASK,
+                                     path, hash);
+    if (fe) {
+        zan_img_drop_slot(g_imgs, g_img_hash, ZAN_IMG_HASH_MASK,
+                          (int)(fe - g_imgs), &g_img_n, 1);
+        img_unlock();
+        return;
     }
     img_unlock();
 }
 
-/* 图像魔数识别：通过 RIFF 头探测 WebP，其他格式派发至 stb_image */
-ZAN_IMAGE_EXPORT int32_t zan_image_load_mem(const char *key, const char *data,
-                                           int32_t len) {
+ZAN_IMAGE_EXPORT int32_t zan_image_load_mem_max(const char *key, const char *data,
+                                               int32_t len, int32_t max_dim) {
     int w = 0, h = 0;
     uint32_t *pix = NULL;
     zan_img_t *e;
@@ -439,11 +627,21 @@ ZAN_IMAGE_EXPORT int32_t zan_image_load_mem(const char *key, const char *data,
 
     pix = zan_img_decode((const unsigned char *)data, (int)len, &w, &h);
     if (!pix) return 0;
+    {
+        int env_max = zan_img_mem_max_dim();
+        int cap = (max_dim > 0) ? ((env_max > 0 && env_max < max_dim) ? env_max : max_dim) : env_max;
+        pix = zan_img_clamp_dim(pix, &w, &h, cap);
+    }
 
     img_lock();
     zan_img_mem_put(key, pix, w, h);
     img_unlock();
     return w;
+}
+
+ZAN_IMAGE_EXPORT int32_t zan_image_load_mem(const char *key, const char *data,
+                                           int32_t len) {
+    return zan_image_load_mem_max(key, data, len, 0);
 }
 
 ZAN_IMAGE_EXPORT int32_t zan_image_load_mem_bytes(const char *key,

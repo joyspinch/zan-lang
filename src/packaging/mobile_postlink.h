@@ -10,6 +10,7 @@ typedef struct {
   const char *apk_path;
   const char *apk_package;
   const char *apk_label;
+  const char *apk_assets_dir;
   bool apk_arm64;
   bool quiet;
   int driver_count;

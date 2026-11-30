@@ -575,6 +575,7 @@ static void zan_ios_input_resign(zan_id_t self, zan_sel_t command, zan_id_t appl
     (void)self; (void)command; (void)application;
     g_ios_input_suspended = 1;
     zan_ios_input_deactivate();
+    zan_ios_touch_cancel_all();
 }
 
 static void zan_ios_input_resume(zan_id_t self, zan_sel_t command, zan_id_t application) {

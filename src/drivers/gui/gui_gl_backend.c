@@ -260,8 +260,9 @@ static zgl_target *zgl_target_of(zan_surface_t *s) {
         gl.TexParameteri(ZGL_TEXTURE_2D, ZGL_TEXTURE_MAG_FILTER, ZGL_NEAREST);
         gl.TexParameteri(ZGL_TEXTURE_2D, ZGL_TEXTURE_WRAP_S, ZGL_CLAMP_TO_EDGE);
         gl.TexParameteri(ZGL_TEXTURE_2D, ZGL_TEXTURE_WRAP_T, ZGL_CLAMP_TO_EDGE);
+        zgl_enum color_fmt = g_zgl.is_gles ? ZGL_RGBA : ZGL_BGRA;
         gl.TexImage2D(ZGL_TEXTURE_2D, 0, ZGL_RGBA8, s->width, s->height, 0,
-                      ZGL_BGRA, ZGL_UNSIGNED_BYTE, NULL);
+                      color_fmt, ZGL_UNSIGNED_BYTE, NULL);
         gl.GenFramebuffers(1, &t->fbo);
         gl.BindFramebuffer(ZGL_FRAMEBUFFER, t->fbo);
         gl.FramebufferTexture2D(ZGL_FRAMEBUFFER, ZGL_COLOR_ATTACHMENT0,
@@ -314,6 +315,13 @@ static int zgl_tile_dirty(zan_surface_t *s, zgl_target *t,
     return 0;
 }
 
+static void zgl_swizzle_rb_copy(u32 *dst, const u32 *src, int n) {
+    for (int i = 0; i < n; i++) {
+        u32 px = src[i];
+        dst[i] = (px & 0xFF00FF00u) | ((px & 0x00FF0000u) >> 16) | ((px & 0x000000FFu) << 16);
+    }
+}
+
 static void zgl_upload(zan_surface_t *s, zgl_target *t) {
     if (!t->cpu_ahead) return;
     if (!t->shadow && s->width > 0 && s->height > 0) {
@@ -323,10 +331,22 @@ static void zgl_upload(zan_surface_t *s, zgl_target *t) {
     gl.BindTexture(ZGL_TEXTURE_2D, t->tex);
     gl.PixelStorei(ZGL_UNPACK_ROW_LENGTH, 0);
     if (!t->shadow) {
-        for (int y = 0; y < s->height; y++) {
-            gl.TexSubImage2D(ZGL_TEXTURE_2D, 0, 0, s->height - 1 - y,
-                             s->width, 1, ZGL_BGRA, ZGL_UNSIGNED_BYTE,
-                             s->pixels + (size_t)y * (size_t)s->stride);
+        if (g_zgl.is_gles) {
+            u32 *rowbuf = (u32 *)malloc((size_t)s->width * sizeof(u32));
+            if (rowbuf) {
+                for (int y = 0; y < s->height; y++) {
+                    zgl_swizzle_rb_copy(rowbuf, s->pixels + (size_t)y * (size_t)s->stride, s->width);
+                    gl.TexSubImage2D(ZGL_TEXTURE_2D, 0, 0, s->height - 1 - y,
+                                     s->width, 1, ZGL_RGBA, ZGL_UNSIGNED_BYTE, rowbuf);
+                }
+                free(rowbuf);
+            }
+        } else {
+            for (int y = 0; y < s->height; y++) {
+                gl.TexSubImage2D(ZGL_TEXTURE_2D, 0, 0, s->height - 1 - y,
+                                 s->width, 1, ZGL_BGRA, ZGL_UNSIGNED_BYTE,
+                                 s->pixels + (size_t)y * (size_t)s->stride);
+            }
         }
         t->cpu_ahead = 0;
         t->opaque_dst = 0;
@@ -334,17 +354,21 @@ static void zgl_upload(zan_surface_t *s, zgl_target *t) {
         return;
     }
     u32 tile[ZGL_TILE * ZGL_TILE];
+    zgl_enum color_fmt = g_zgl.is_gles ? ZGL_RGBA : ZGL_BGRA;
     for (int y = 0; y < s->height; y += ZGL_TILE) {
         int th = s->height - y < ZGL_TILE ? s->height - y : ZGL_TILE;
         for (int x = 0; x < s->width; x += ZGL_TILE) {
             int tw = s->width - x < ZGL_TILE ? s->width - x : ZGL_TILE;
             if (t->shadow_valid && !zgl_tile_dirty(s, t, x, y, tw, th)) continue;
-            for (int row = 0; row < th; row++)
-                memcpy(tile + row * tw,
-                       s->pixels + (size_t)(y + th - 1 - row) * s->stride + x,
-                       (size_t)tw * sizeof(u32));
+            for (int row = 0; row < th; row++) {
+                const u32 *src_row = s->pixels + (size_t)(y + th - 1 - row) * s->stride + x;
+                if (g_zgl.is_gles)
+                    zgl_swizzle_rb_copy(tile + row * tw, src_row, tw);
+                else
+                    memcpy(tile + row * tw, src_row, (size_t)tw * sizeof(u32));
+            }
             gl.TexSubImage2D(ZGL_TEXTURE_2D, 0, x, s->height - y - th, tw, th,
-                             ZGL_BGRA, ZGL_UNSIGNED_BYTE, tile);
+                             color_fmt, ZGL_UNSIGNED_BYTE, tile);
             zgl_shadow_store(s, t, x, y, tw, th);
         }
     }
@@ -370,11 +394,16 @@ static void zgl_readback(zan_surface_t *s, zgl_target *t) {
         g_zgl_rb = ng;
         g_zgl_rb_cap = need;
     }
-    gl.ReadPixels(0, 0, s->width, s->height, ZGL_BGRA, ZGL_UNSIGNED_BYTE,
+    zgl_enum color_fmt = g_zgl.is_gles ? ZGL_RGBA : ZGL_BGRA;
+    gl.ReadPixels(0, 0, s->width, s->height, color_fmt, ZGL_UNSIGNED_BYTE,
                   g_zgl_rb);
     for (int y = 0; y < s->height; y++) {
-        memcpy(s->pixels + (size_t)y * (size_t)s->stride,
-               g_zgl_rb + row * (size_t)(s->height - 1 - y), row);
+        const u32 *src_row = (const u32 *)(g_zgl_rb + row * (size_t)(s->height - 1 - y));
+        u32 *dst_row = s->pixels + (size_t)y * (size_t)s->stride;
+        if (g_zgl.is_gles)
+            zgl_swizzle_rb_copy(dst_row, src_row, s->width);
+        else
+            memcpy(dst_row, src_row, row);
     }
     if (t->shadow) {
         zgl_shadow_store(s, t, 0, 0, s->width, s->height);
@@ -802,7 +831,7 @@ static zgl_icon_slot *zgl_icon_atlas_upload(const zan_bitmap *img) {
     gl.BindTexture(ZGL_TEXTURE_2D, g_zgl.atlas4);
     gl.PixelStorei(ZGL_UNPACK_ROW_LENGTH, img->stride);
     gl.TexSubImage2D(ZGL_TEXTURE_2D, 0, slot->x, slot->y, slot->w, slot->h,
-                     ZGL_BGRA, ZGL_UNSIGNED_BYTE, img->pixels);
+                     g_zgl.is_gles ? ZGL_RGBA : ZGL_BGRA, ZGL_UNSIGNED_BYTE, img->pixels);
     gl.PixelStorei(ZGL_UNPACK_ROW_LENGTH, 0);
     gl.ActiveTexture(ZGL_TEXTURE0);
     return slot;
@@ -968,8 +997,9 @@ static void gl_snapshot(zan_surface_t *s, int x, int y, int w, int h, int slot) 
         gl.TexParameteri(ZGL_TEXTURE_2D, ZGL_TEXTURE_MAG_FILTER, ZGL_NEAREST);
         gl.TexParameteri(ZGL_TEXTURE_2D, ZGL_TEXTURE_WRAP_S, ZGL_CLAMP_TO_EDGE);
         gl.TexParameteri(ZGL_TEXTURE_2D, ZGL_TEXTURE_WRAP_T, ZGL_CLAMP_TO_EDGE);
+        zgl_enum color_fmt = g_zgl.is_gles ? ZGL_RGBA : ZGL_BGRA;
         gl.TexImage2D(ZGL_TEXTURE_2D, 0, ZGL_RGBA8, rw, rh, 0,
-                      ZGL_BGRA, ZGL_UNSIGNED_BYTE, NULL);
+                      color_fmt, ZGL_UNSIGNED_BYTE, NULL);
         gl.GenFramebuffers(1, &c->fbo);
         gl.BindFramebuffer(ZGL_FRAMEBUFFER, c->fbo);
         gl.FramebufferTexture2D(ZGL_FRAMEBUFFER, ZGL_COLOR_ATTACHMENT0,
@@ -1082,6 +1112,7 @@ static int gl_present(zan_surface_t *s, void *native_window) {
     zgl_upload(s, t);
     if (!zan_gl_ctx_present_begin(native_window, t->w, t->h)) return 0;
 
+    gl.Disable(ZGL_SCISSOR_TEST);
     gl.BindFramebuffer(ZGL_READ_FRAMEBUFFER, t->fbo);
     gl.BindFramebuffer(ZGL_DRAW_FRAMEBUFFER, 0);
     gl.BlitFramebuffer(0, 0, t->w, t->h,
@@ -1130,8 +1161,14 @@ static void gl_drop_tex(unsigned int tex) {
     }
 }
 
-#define ZGL_BITMAP_CAP 256
+#define ZGL_BITMAP_CAP 2048
+#define ZGL_BITMAP_HASH 4096
+#define ZGL_BITMAP_HASH_MASK (ZGL_BITMAP_HASH - 1)
+#if defined(__ANDROID__) || defined(__EMSCRIPTEN__)
 #define ZGL_BITMAP_BYTES (64u * 1024u * 1024u)
+#else
+#define ZGL_BITMAP_BYTES (256u * 1024u * 1024u)
+#endif
 
 // The budget of the picture cache.  An application that draws pictures much
 // bigger than the default budget -- a tileset of a high definition game, for
@@ -1168,11 +1205,49 @@ typedef struct {
     size_t bytes;
 } zgl_bitmap_texture;
 static zgl_bitmap_texture g_bitmap_textures[ZGL_BITMAP_CAP];
+static int16_t g_bitmap_hash[ZGL_BITMAP_HASH]; /* 0 = empty, slot + 1 = index */
 static uint64_t g_bitmap_tick;
 static size_t g_bitmap_bytes;
 
+static inline uint32_t zgl_bitmap_serial_hash(uint64_t s) {
+    s ^= s >> 33;
+    s *= UINT64_C(0xff51afd7ed558ccd);
+    s ^= s >> 33;
+    return (uint32_t)s & ZGL_BITMAP_HASH_MASK;
+}
+
+static void zgl_bitmap_hash_insert(uint64_t serial, int slot) {
+    if (!serial) return;
+    uint32_t h = zgl_bitmap_serial_hash(serial);
+    while (g_bitmap_hash[h]) h = (h + 1) & ZGL_BITMAP_HASH_MASK;
+    g_bitmap_hash[h] = (int16_t)(slot + 1);
+}
+
+static void zgl_bitmap_hash_remove(uint64_t serial, int slot) {
+    if (!serial) return;
+    uint32_t h = zgl_bitmap_serial_hash(serial);
+    int16_t target = (int16_t)(slot + 1);
+    while (g_bitmap_hash[h]) {
+        if (g_bitmap_hash[h] == target) {
+            uint32_t hole = h;
+            for (;;) {
+                h = (h + 1) & ZGL_BITMAP_HASH_MASK;
+                int16_t next = g_bitmap_hash[h];
+                if (!next) { g_bitmap_hash[hole] = 0; return; }
+                uint32_t ideal = zgl_bitmap_serial_hash(g_bitmap_textures[next - 1].serial);
+                if (((hole - ideal) & ZGL_BITMAP_HASH_MASK) < ((h - ideal) & ZGL_BITMAP_HASH_MASK)) {
+                    g_bitmap_hash[hole] = next;
+                    hole = h;
+                }
+            }
+        }
+        h = (h + 1) & ZGL_BITMAP_HASH_MASK;
+    }
+}
+
 static void zgl_bitmap_drop(int slot) {
     zgl_bitmap_texture *t = &g_bitmap_textures[slot];
+    if (t->serial) zgl_bitmap_hash_remove(t->serial, slot);
     if (t->tex) gl_drop_tex(t->tex);
     g_bitmap_bytes -= t->bytes;
     memset(t, 0, sizeof(*t));
@@ -1180,16 +1255,25 @@ static void zgl_bitmap_drop(int slot) {
 
 static zgl_uint zgl_bitmap_tex(const zan_bitmap *img) {
     if (!zan_bitmap_valid(img) || g_gl_state <= 0) return 0;
+    if (img->serial) {
+        uint32_t h = zgl_bitmap_serial_hash(img->serial);
+        for (;;) {
+            int16_t entry = g_bitmap_hash[h];
+            if (!entry) break;
+            zgl_bitmap_texture *t = &g_bitmap_textures[entry - 1];
+            if (t->tex && t->serial == img->serial) {
+                t->last_use = ++g_bitmap_tick;
+                return t->tex;
+            }
+            h = (h + 1) & ZGL_BITMAP_HASH_MASK;
+        }
+    }
     int slot = -1, oldest = 0;
     for (int i = 0; i < ZGL_BITMAP_CAP; i++) {
         zgl_bitmap_texture *t = &g_bitmap_textures[i];
-        if (img->serial && t->tex && t->serial == img->serial) {
-            t->last_use = ++g_bitmap_tick;
-            return t->tex;
-        }
-        if (!t->tex && slot < 0) slot = i;
-        if (t->tex && (!g_bitmap_textures[oldest].tex ||
-                       t->last_use < g_bitmap_textures[oldest].last_use)) oldest = i;
+        if (!t->tex) { slot = i; break; }
+        if (!g_bitmap_textures[oldest].tex ||
+            t->last_use < g_bitmap_textures[oldest].last_use) oldest = i;
     }
     if (slot < 0) { slot = oldest; zgl_bitmap_drop(slot); }
     size_t bytes = (size_t)img->width * (size_t)img->height * 4;
@@ -1231,6 +1315,7 @@ static zgl_uint zgl_bitmap_tex(const zan_bitmap *img) {
     g_bitmap_textures[slot].tex = tex;
     g_bitmap_textures[slot].bytes = bytes;
     g_bitmap_bytes += bytes;
+    zgl_bitmap_hash_insert(img->serial, slot);
     return tex;
 }
 

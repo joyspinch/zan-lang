@@ -245,6 +245,11 @@ static void iq_push_locked(int kind, int x, int y, int button, int code, int mod
         pthread_cond_signal(&g_iq_cond);
         return;
     }
+    if (kind == 16 && has_last && g_iq[last].e[0] == 16 && g_iq[last].e[3] == button) {
+        g_iq[last].e[1] = x; g_iq[last].e[2] = y;
+        pthread_cond_signal(&g_iq_cond);
+        return;
+    }
     if (kind == 13 && has_last && g_iq[last].e[0] == 13) {
         g_iq[last].e[1] = x; g_iq[last].e[2] = y;
         g_iq[last].e[4] += code;
@@ -513,24 +518,114 @@ static void zan_ios_touch_action(int action, int x, int y) {
     }
 }
 
+static int g_ios_touch_mode = -1;
+#define ZAN_IOS_MAX_TOUCHES 16
+static zan_id_t g_ios_touch_slots[ZAN_IOS_MAX_TOUCHES];
+
+static int ios_touch_mode_get(void) {
+    if (g_ios_touch_mode < 0) {
+        const char *raw = getenv("ZAN_GUI_RAW_TOUCH");
+        if (raw && strcmp(raw, "1") == 0) {
+            g_ios_touch_mode = 2;
+        } else {
+            const char *tg = getenv("ZAN_GUI_TOUCH_GAME");
+            g_ios_touch_mode = (tg && strcmp(tg, "1") == 0) ? 1 : 0;
+        }
+    }
+    return g_ios_touch_mode;
+}
+
+static int ios_touch_slot_find_or_alloc_locked(zan_id_t touch, int alloc_if_missing) {
+    int free_idx = -1;
+    for (int i = 0; i < ZAN_IOS_MAX_TOUCHES; ++i) {
+        if (g_ios_touch_slots[i] == touch) return i;
+        if (free_idx < 0 && g_ios_touch_slots[i] == NULL) free_idx = i;
+    }
+    if (alloc_if_missing && free_idx >= 0) {
+        g_ios_touch_slots[free_idx] = touch;
+        return free_idx;
+    }
+    return -1;
+}
+
+static void zan_ios_touch_cancel_all(void) {
+    pthread_mutex_lock(&g_iq_lock);
+    ios_fling_cancel_locked();
+    g_ios_touch_down = 0;
+    for (int i = 0; i < ZAN_IOS_MAX_TOUCHES; ++i) g_ios_touch_slots[i] = NULL;
+    if (ios_touch_mode_get() == 2) {
+        iq_push_locked(18, 0, 0, -1, 0, 0, 0);
+    }
+    pthread_mutex_unlock(&g_iq_lock);
+}
+
+EXPORT void zan_gui_set_touch_mode(i32 mode) {
+    int next = mode < 0 ? 0 : (mode > 2 ? 2 : (int)mode);
+    pthread_mutex_lock(&g_iq_lock);
+    int cur = ios_touch_mode_get();
+    if (cur != next) {
+        ios_fling_cancel_locked();
+        g_ios_touch_down = 0;
+        for (int i = 0; i < ZAN_IOS_MAX_TOUCHES; ++i) g_ios_touch_slots[i] = NULL;
+        if (cur == 2) iq_push_locked(18, 0, 0, -1, 0, 0, 0);
+        g_ios_touch_mode = next;
+    }
+    pthread_mutex_unlock(&g_iq_lock);
+}
+
 static void zan_ios_handle_touch(zan_id_t view, zan_id_t touches, int action) {
     if (!touches) return;
-    zan_sel_t sel_any = g_bridge.sel_registerName("anyObject");
-    zan_id_t touch = zan_send0(touches, sel_any);
-    if (!touch) return;
-
-    zan_sel_t sel_loc = g_bridge.sel_registerName("locationInView:");
-    zan_msg_loc_fn fn_loc = (zan_msg_loc_fn)g_bridge.objc_msgSend;
-    zan_cg_point_t pt = fn_loc(touch, sel_loc, view);
-
     zan_sel_t sel_scale = g_bridge.sel_registerName("contentScaleFactor");
     zan_msg_dbl0_fn fn_scale = (zan_msg_dbl0_fn)g_bridge.objc_msgSend;
     double scale = fn_scale(view, sel_scale);
     if (scale < 1.0) scale = 1.0;
 
+    zan_sel_t sel_loc = g_bridge.sel_registerName("locationInView:");
+    zan_msg_loc_fn fn_loc = (zan_msg_loc_fn)g_bridge.objc_msgSend;
+
+    if (ios_touch_mode_get() == 2) {
+        zan_sel_t sel_all = g_bridge.sel_registerName("allObjects");
+        zan_sel_t sel_count = g_bridge.sel_registerName("count");
+        zan_sel_t sel_obj_at = g_bridge.sel_registerName("objectAtIndex:");
+        typedef uintptr_t (*zan_msg_uint0_fn)(zan_id_t, zan_sel_t);
+        typedef zan_id_t (*zan_msg_obj_at_fn)(zan_id_t, zan_sel_t, uintptr_t);
+
+        zan_id_t arr = zan_send0(touches, sel_all);
+        if (!arr) return;
+        uintptr_t n = ((zan_msg_uint0_fn)g_bridge.objc_msgSend)(arr, sel_count);
+        int kind = 16;
+        if (action == 0) kind = 15;
+        else if (action == 1) kind = 16;
+        else if (action == 2) kind = 17;
+        else if (action == 3) kind = 18;
+        else return;
+
+        pthread_mutex_lock(&g_iq_lock);
+        ios_fling_cancel_locked();
+        for (uintptr_t i = 0; i < n; ++i) {
+            zan_id_t touch = ((zan_msg_obj_at_fn)g_bridge.objc_msgSend)(arr, sel_obj_at, i);
+            if (!touch) continue;
+            int pid = ios_touch_slot_find_or_alloc_locked(touch, action == 0 || action == 1);
+            if (pid < 0) continue;
+            zan_cg_point_t pt = fn_loc(touch, sel_loc, view);
+            int x = (int)(pt.x * scale);
+            int y = (int)(pt.y * scale);
+            iq_push_locked(kind, x, y, pid, 0, 0, 0);
+            if (action == 2 || action == 3) {
+                g_ios_touch_slots[pid] = NULL;
+            }
+        }
+        pthread_mutex_unlock(&g_iq_lock);
+        return;
+    }
+
+    zan_sel_t sel_any = g_bridge.sel_registerName("anyObject");
+    zan_id_t touch = zan_send0(touches, sel_any);
+    if (!touch) return;
+    zan_cg_point_t pt = fn_loc(touch, sel_loc, view);
     int x = (int)(pt.x * scale);
     int y = (int)(pt.y * scale);
-    zan_ios_touch_action(action, x, y);
+    zan_ios_touch_action(action == 3 ? 2 : action, x, y);
 }
 
 static void zan_ios_touches_began(zan_id_t self, zan_sel_t _cmd, zan_id_t touches, zan_id_t event) {
@@ -550,7 +645,7 @@ static void zan_ios_touches_ended(zan_id_t self, zan_sel_t _cmd, zan_id_t touche
 
 static void zan_ios_touches_cancelled(zan_id_t self, zan_sel_t _cmd, zan_id_t touches, zan_id_t event) {
     (void)_cmd; (void)event;
-    zan_ios_handle_touch(self, touches, 2);
+    zan_ios_handle_touch(self, touches, 3);
 }
 
 #include "gui_runtime_ios_input.c"

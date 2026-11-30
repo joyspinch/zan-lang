@@ -16,7 +16,11 @@ public class PropAsset {
     public List<PbrMaterial> Materials;
     public float MinX; public float MinY; public float MinZ;
     public float MaxX; public float MaxY; public float MaxZ;
+    public float CenterX; public float CenterY; public float CenterZ;
+    public float BoundRadius;
     public InstanceBuffer Instances;
+    public int MaxAlbedoDim;
+    public int MaxAuxDim;
 
     public PropAsset(string name) {
         this.Name = name;
@@ -51,13 +55,17 @@ public class PropAsset {
 // 地图生成阶段只用 CPU 数据（包围盒/摆放）；有 GPU 画布后首次绘制时上传。
 public class PropLibrary {
     public string Directory;
+    public int DefaultAlbedoDim;
+    public int DefaultAuxDim;
     private Dictionary<string, PropAsset> assets;
     private List<PropAsset> order;
+    private InstanceBuffer cullBuf;
 
     public PropLibrary(string directory) {
         this.Directory = directory == null ? "" : directory;
         this.assets = new Dictionary<string, PropAsset>();
         this.order = new List<PropAsset>();
+        this.cullBuf = new InstanceBuffer(256);
     }
 
     public List<PropAsset> All() { return this.order; }
@@ -99,6 +107,11 @@ public class PropLibrary {
             }
         }
         if (p.MinX > p.MaxX) { p.MinX = 0; p.MaxX = 0; p.MinY = 0; p.MaxY = 0; p.MinZ = 0; p.MaxZ = 0; }
+        p.CenterX = (p.MinX + p.MaxX) * 0.5f;
+        p.CenterY = (p.MinY + p.MaxY) * 0.5f;
+        p.CenterZ = (p.MinZ + p.MaxZ) * 0.5f;
+        float sx = p.MaxX - p.MinX; float sy = p.MaxY - p.MinY; float sz = p.MaxZ - p.MinZ;
+        p.BoundRadius = 0.5f * MathF.Sqrt(sx * sx + sy * sy + sz * sz);
         return p;
     }
 
@@ -174,6 +187,9 @@ public class PropLibrary {
         if (p == null || p.Uploaded) { return; }
         p.Uploaded = true;
         GltfModel m = p.Model;
+        if (m == null) { return; }
+        int albDim = p.MaxAlbedoDim > 0 ? p.MaxAlbedoDim : this.DefaultAlbedoDim;
+        int auxDim = p.MaxAuxDim > 0 ? p.MaxAuxDim : this.DefaultAuxDim;
         for (int i = 0; i < m.Primitives.Count; i = i + 1) {
             GltfPrimitive pr = m.Primitives[i];
             if (pr.Mesh == null) { continue; }
@@ -183,26 +199,31 @@ public class PropLibrary {
             mat.UvSize = 1.0f;
             if (pr.MaterialIndex >= 0 && pr.MaterialIndex < m.Materials.Count) {
                 GltfMaterial gm = m.Materials[pr.MaterialIndex];
-                mat.Albedo = PropLibrary.TextureKey(p, gm.BaseColorTextureIndex);
-                mat.Normal = PropLibrary.TextureKey(p, gm.NormalTextureIndex);
-                mat.Orm = PropLibrary.TextureKey(p, gm.MetallicRoughnessTextureIndex);
+                mat.Albedo = PropLibrary.TextureKey(p, gm.BaseColorTextureIndex, albDim);
+                mat.Normal = PropLibrary.TextureKey(p, gm.NormalTextureIndex, auxDim);
+                mat.Orm = PropLibrary.TextureKey(p, gm.MetallicRoughnessTextureIndex, auxDim);
                 mat.Metallic = gm.MetallicFactor;
                 mat.Roughness = gm.RoughnessFactor;
             }
             p.MeshIds.Add(id);
             p.Materials.Add(mat);
         }
+        p.Model = null;
     }
 
     // glTF 纹理索引 → 已注册的纹理键（首次注册解码）。
     public static string TextureKey(PropAsset p, int texIndex) {
+        return PropLibrary.TextureKey(p, texIndex, 0);
+    }
+
+    public static string TextureKey(PropAsset p, int texIndex, int maxDim) {
         GltfModel m = p.Model;
-        if (texIndex < 0 || texIndex >= m.Textures.Count) { return ""; }
+        if (m == null || texIndex < 0 || texIndex >= m.Textures.Count) { return ""; }
         int img = m.Textures[texIndex].ImageIndex;
         if (img < 0 || img >= m.Images.Count) { return ""; }
         GltfImageData d = m.Images[img];
         if (d.RegisteredKey != "") { return d.RegisteredKey; }
-        return d.RegisterAsTexture("prop_" + p.Name + "_" + img.ToString());
+        return d.RegisterAsTexture("prop_" + p.Name + "_" + img.ToString(), maxDim);
     }
 
     public void DrawShadows(Canvas c) {
@@ -214,16 +235,74 @@ public class PropLibrary {
         }
     }
 
-    // 主 Pass（在 BeginFrame3D..EndFrame3D 内调用）。
-    public void Draw(Canvas c, Mat4 vp) {
+    public void DrawShadowsAround(Canvas c, float cx, float cz, float halfExtent, float minRadius) {
+        if (this.cullBuf == null) { this.cullBuf = new InstanceBuffer(256); }
         for (int i = 0; i < this.order.Count; i = i + 1) {
             PropAsset p = this.order[i];
-            if (p.Instances.Count == 0) { continue; }
+            int cnt = p.Instances.Count;
+            if (cnt == 0) { continue; }
             this.Upload(c, p);
+            this.cullBuf.Clear();
+            float lcx = p.CenterX; float lcy = p.CenterY; float lcz = p.CenterZ; float lr = p.BoundRadius;
+            for (int j = 0; j < cnt; j = j + 1) {
+                Span<float> d = new Span<float>(p.Instances.Ptr + j * 80, 20);
+                float sx2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                float sy2 = d[4] * d[4] + d[5] * d[5] + d[6] * d[6];
+                float sz2 = d[8] * d[8] + d[9] * d[9] + d[10] * d[10];
+                float wr = lr * MathF.Sqrt(MathF.Max(sx2, MathF.Max(sy2, sz2)));
+                if (wr < minRadius) { continue; }
+                float wx = d[0] * lcx + d[4] * lcy + d[8] * lcz + d[12];
+                float wz = d[2] * lcx + d[6] * lcy + d[10] * lcz + d[14];
+                if (wx + wr < cx - halfExtent || wx - wr > cx + halfExtent || wz + wr < cz - halfExtent || wz - wr > cz + halfExtent) { continue; }
+                this.cullBuf.CopyFrom(p.Instances, j);
+            }
+            if (this.cullBuf.Count == 0) { continue; }
+            for (int k = 0; k < p.MeshIds.Count; k = k + 1) { c.ShadowDrawBatch(p.MeshIds[k], this.cullBuf.Ptr, this.cullBuf.Count); }
+        }
+    }
+
+    // 主 Pass（在 BeginFrame3D..EndFrame3D 内调用）。
+    public void Draw(Canvas c, Mat4 vp) {
+        this.DrawCulled(c, vp, 0.0f, 0.0f, 0.0f, false);
+    }
+
+    public void DrawCulled(Canvas c, Mat4 vp, float camX, float camY, float camZ) {
+        this.DrawCulled(c, vp, camX, camY, camZ, true);
+    }
+
+    private void DrawCulled(Canvas c, Mat4 vp, float camX, float camY, float camZ, bool useDist) {
+        if (this.cullBuf == null) { this.cullBuf = new InstanceBuffer(256); }
+        Frustum3D fr = Frustum3D.FromVp(vp);
+        for (int i = 0; i < this.order.Count; i = i + 1) {
+            PropAsset p = this.order[i];
+            int cnt = p.Instances.Count;
+            if (cnt == 0) { continue; }
+            this.Upload(c, p);
+            this.cullBuf.Clear();
+            float lcx = p.CenterX; float lcy = p.CenterY; float lcz = p.CenterZ; float lr = p.BoundRadius;
+            for (int j = 0; j < cnt; j = j + 1) {
+                Span<float> d = new Span<float>(p.Instances.Ptr + j * 80, 20);
+                float sx2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                float sy2 = d[4] * d[4] + d[5] * d[5] + d[6] * d[6];
+                float sz2 = d[8] * d[8] + d[9] * d[9] + d[10] * d[10];
+                float wr = lr * MathF.Sqrt(MathF.Max(sx2, MathF.Max(sy2, sz2)));
+                float wx = d[0] * lcx + d[4] * lcy + d[8] * lcz + d[12];
+                float wy = d[1] * lcx + d[5] * lcy + d[9] * lcz + d[13];
+                float wz = d[2] * lcx + d[6] * lcy + d[10] * lcz + d[14];
+                if (useDist) {
+                    float dx = wx - camX; float dy = wy - camY; float dz = wz - camZ;
+                    float distSq = dx * dx + dy * dy + dz * dz;
+                    if (wr < 0.55f && distSq > 4225.0f) { continue; }
+                    if (wr < 1.20f && distSq > 11025.0f) { continue; }
+                }
+                if (fr != null && !fr.TestSphere(wx, wy, wz, wr)) { continue; }
+                this.cullBuf.CopyFrom(p.Instances, j);
+            }
+            if (this.cullBuf.Count == 0) { continue; }
             for (int k = 0; k < p.MeshIds.Count; k = k + 1) {
                 PbrMaterial mat = p.Materials[k];
                 mat.Bind(c);
-                c.DrawMesh3DBatchLit(p.MeshIds[k], mat.Albedo, vp, p.Instances.Ptr, p.Instances.Count);
+                c.DrawMesh3DBatchLit(p.MeshIds[k], mat.Albedo, vp, this.cullBuf.Ptr, this.cullBuf.Count);
             }
         }
         PbrMaterial.Unbind(c);

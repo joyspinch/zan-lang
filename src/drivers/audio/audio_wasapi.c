@@ -99,6 +99,11 @@ static DWORD WINAPI zan_audio_thread_proc(LPVOID param) {
     CoTaskMemFree(wf);
     wf = NULL;
 
+    /* Must publish ready=1 BEFORE signaling init_evt and entering the loop:
+     * IAudioClient_Start immediately signals fill_evt on an empty ring buffer,
+     * which otherwise wakes WaitForMultipleObjects before the main thread runs
+     * after WaitForSingleObject(init_evt) and kills the audio thread at line 109. */
+    zan_audio_ready = 1;
     SetEvent(zan_audio_init_evt);
     for (;;) {
         DWORD w = WaitForMultipleObjects(2, evs, FALSE, 2000);

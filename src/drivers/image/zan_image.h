@@ -21,11 +21,14 @@ extern ZAN_IMAGE_EXPORT const char *zan_image_mem_report(void);
 extern ZAN_IMAGE_EXPORT int32_t zan_image_load_mem(const char *key, const char *data, int32_t len);
 extern ZAN_IMAGE_EXPORT int32_t zan_image_load_mem_bytes(const char *key, const char *data,
                                        int32_t len);
+extern ZAN_IMAGE_EXPORT int32_t zan_image_load_mem_max(const char *key, const char *data,
+                                       int32_t len, int32_t max_dim);
 extern ZAN_IMAGE_EXPORT int32_t zan_image_load_svg(const char *key, const char *text, int32_t len,
                                  int32_t rasterW, int32_t rasterH);
 
 /* 解码文件或查询已注册内存键图像，返回借用像素描述符（下次缓存变更前有效） */
 extern ZAN_IMAGE_EXPORT const zan_bitmap *zan_image_get(const char *key);
+extern ZAN_IMAGE_EXPORT const zan_bitmap *zan_image_get_max(const char *key, int32_t max_dim);
 
 /* 在 "mem:" 键注册或替换 ARGB32 像素数据，成功返回宽度，非法输入返回 0 */
 extern ZAN_IMAGE_EXPORT int32_t zan_image_register_argb(const char *key, const uint32_t *pixels,

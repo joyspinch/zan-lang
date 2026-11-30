@@ -164,11 +164,65 @@ static void fling_start(float v, int x, int y) {
         g_fling_thr_up = 0;
 }
 
+static int g_ohos_touch_mode = -1;
+
+static int ohos_touch_mode_get(void) {
+    if (g_ohos_touch_mode < 0) {
+        const char *raw = getenv("ZAN_GUI_RAW_TOUCH");
+        if (raw && strcmp(raw, "1") == 0) {
+            g_ohos_touch_mode = 2;
+        } else {
+            const char *tg = getenv("ZAN_GUI_TOUCH_GAME");
+            g_ohos_touch_mode = (tg && strcmp(tg, "1") == 0) ? 1 : 0;
+        }
+    }
+    return g_ohos_touch_mode;
+}
+
+EXPORT void zan_gui_set_touch_mode(i32 mode) {
+    int next = mode < 0 ? 0 : (mode > 2 ? 2 : (int)mode);
+    pthread_mutex_lock(&g_oq_lock);
+    int cur = ohos_touch_mode_get();
+    if (cur != next) {
+        fling_cancel_locked();
+        g_tg_down = 0;
+        if (cur == 2) oq_push_locked(18, 0, 0, -1, 0, 0);
+        g_ohos_touch_mode = next;
+    }
+    pthread_mutex_unlock(&g_oq_lock);
+}
+
+EXPORT void zan_gui_ohos_touch(int action, int x, int y);
+
+EXPORT void zan_gui_ohos_touch_pointer(int action, int pointer_id, int x, int y) {
+    /* action: 0 = down, 1 = move, 2 = up, 3 = cancel. */
+    if (ohos_touch_mode_get() == 2) {
+        int kind = 16;
+        if (action == 0) kind = 15;
+        else if (action == 1) kind = 16;
+        else if (action == 2) kind = 17;
+        else if (action == 3) kind = 18;
+        else return;
+        pthread_mutex_lock(&g_oq_lock);
+        fling_cancel_locked();
+        oq_push_locked(kind, x, y, pointer_id, 0, 0);
+        pthread_mutex_unlock(&g_oq_lock);
+        return;
+    }
+    if (pointer_id == 0) {
+        zan_gui_ohos_touch(action == 3 ? 2 : action, x, y);
+    }
+}
+
 EXPORT void zan_gui_ohos_touch(int action, int x, int y) {
-    /* action: 0 = down, 1 = move, 2 = up. */
+    /* action: 0 = down, 1 = move, 2 = up, 3 = cancel. */
     static int px = 0, py = 0;
     if (x < 0 && y < 0) { x = px; y = py; }
     px = x; py = y;
+    if (ohos_touch_mode_get() == 2) {
+        zan_gui_ohos_touch_pointer(action, 0, x, y);
+        return;
+    }
 
     if (action == 0) {
         pthread_mutex_lock(&g_oq_lock);

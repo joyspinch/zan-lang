@@ -257,6 +257,14 @@ static void test_event_coalescing(void) {
     CHECK(!zan_tg_coalesce(last, move)); 
     last[0] = move[0] = 3;
     CHECK(!zan_tg_coalesce(last, move));
+
+    int tmove0[8] = { 16, 100, 200, 1, 0, 0, 0, 0 };
+    int tmove1[8] = { 16, 120, 210, 1, 0, 0, 0, 0 };
+    int tmove2[8] = { 16, 300, 400, 2, 0, 0, 0, 0 };
+    memcpy(last, tmove0, sizeof(last));
+    CHECK(zan_tg_coalesce(last, tmove1));
+    CHECK(last[1] == 120 && last[2] == 210 && last[3] == 1);
+    CHECK(!zan_tg_coalesce(last, tmove2));
 }
 
 int main(void) {

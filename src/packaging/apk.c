@@ -10,6 +10,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -111,7 +112,7 @@ static size_t deflate_store(const unsigned char *in, size_t n,
 }
 
 typedef struct {
-  char name[128];
+  char name[256];
   size_t offset;
   uint32_t crc, csize, usize;
   uint16_t method; /* 0 stored, 8 deflate */
@@ -803,10 +804,167 @@ static int run_quiet(const char *cmd) {
   return rc == 0 ? 0 : -1;
 }
 
+static int apk_walk_assets(zip_t *z, const char *root_dir, const char *rel_dir,
+                           buf_t *lst, uint64_t *hash, size_t *total_bytes,
+                           size_t *file_count) {
+  char dir_path[1400];
+  if (rel_dir[0]) {
+    if (zan_fmt_checked(dir_path, sizeof(dir_path), "APK assets dir", "%s/%s",
+                        root_dir, rel_dir) != 0)
+      return -1;
+  } else {
+    if (zan_fmt_checked(dir_path, sizeof(dir_path), "APK assets dir", "%s",
+                        root_dir) != 0)
+      return -1;
+  }
+#ifdef _WIN32
+  char pat[1408];
+  if (zan_fmt_checked(pat, sizeof(pat), "APK assets glob", "%s\\*", dir_path) !=
+      0)
+    return -1;
+  WIN32_FIND_DATAA fd;
+  HANDLE h = FindFirstFileA(pat, &fd);
+  if (h == INVALID_HANDLE_VALUE)
+    return 0;
+  do {
+    const char *name = fd.cFileName;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+      continue;
+    char sub_rel[512];
+    if (rel_dir[0]) {
+      if (zan_fmt_checked(sub_rel, sizeof(sub_rel), "APK asset rel", "%s/%s",
+                          rel_dir, name) != 0) {
+        FindClose(h);
+        return -1;
+      }
+    } else {
+      if (zan_fmt_checked(sub_rel, sizeof(sub_rel), "APK asset rel", "%s",
+                          name) != 0) {
+        FindClose(h);
+        return -1;
+      }
+    }
+    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+      if (apk_walk_assets(z, root_dir, sub_rel, lst, hash, total_bytes,
+                          file_count) != 0) {
+        FindClose(h);
+        return -1;
+      }
+    } else {
+      char full[1400], ename[256];
+      if (zan_fmt_checked(full, sizeof(full), "APK asset file", "%s/%s",
+                          root_dir, sub_rel) != 0 ||
+          zan_fmt_checked(ename, sizeof(ename), "APK asset zip name",
+                          "assets/%s", sub_rel) != 0) {
+        FindClose(h);
+        return -1;
+      }
+      size_t flen = 0;
+      unsigned char *fdata = read_all(full, &flen);
+      if (!fdata) {
+        fprintf(stderr, "error: cannot read APK asset '%s'\n", full);
+        FindClose(h);
+        return -1;
+      }
+      if (zip_add(z, ename, fdata, flen, 0, 4) != 0) {
+        free(fdata);
+        FindClose(h);
+        return -1;
+      }
+      uint64_t hval = *hash;
+      for (const char *p = sub_rel; *p; p++) {
+        hval ^= (unsigned char)*p;
+        hval *= 1099511628211ULL;
+      }
+      hval ^= (uint64_t)flen;
+      hval *= 1099511628211ULL;
+      *hash = hval;
+      *total_bytes += flen;
+      (*file_count)++;
+      buf_write(lst, sub_rel, strlen(sub_rel));
+      buf_u8(lst, '\n');
+      free(fdata);
+    }
+  } while (FindNextFileA(h, &fd));
+  FindClose(h);
+#else
+  DIR *d = opendir(dir_path);
+  if (!d)
+    return 0;
+  struct dirent *ent;
+  while ((ent = readdir(d)) != NULL) {
+    const char *name = ent->d_name;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+      continue;
+    char sub_rel[512], full[1400];
+    if (rel_dir[0]) {
+      if (zan_fmt_checked(sub_rel, sizeof(sub_rel), "APK asset rel", "%s/%s",
+                          rel_dir, name) != 0) {
+        closedir(d);
+        return -1;
+      }
+    } else {
+      if (zan_fmt_checked(sub_rel, sizeof(sub_rel), "APK asset rel", "%s",
+                          name) != 0) {
+        closedir(d);
+        return -1;
+      }
+    }
+    if (zan_fmt_checked(full, sizeof(full), "APK asset file", "%s/%s", root_dir,
+                        sub_rel) != 0) {
+      closedir(d);
+      return -1;
+    }
+    if (dir_exists(full)) {
+      if (apk_walk_assets(z, root_dir, sub_rel, lst, hash, total_bytes,
+                          file_count) != 0) {
+        closedir(d);
+        return -1;
+      }
+    } else {
+      char ename[256];
+      if (zan_fmt_checked(ename, sizeof(ename), "APK asset zip name",
+                          "assets/%s", sub_rel) != 0) {
+        closedir(d);
+        return -1;
+      }
+      size_t flen = 0;
+      unsigned char *fdata = read_all(full, &flen);
+      if (!fdata) {
+        fprintf(stderr, "error: cannot read APK asset '%s'\n", full);
+        closedir(d);
+        return -1;
+      }
+      if (zip_add(z, ename, fdata, flen, 0, 4) != 0) {
+        free(fdata);
+        closedir(d);
+        return -1;
+      }
+      uint64_t hval = *hash;
+      for (const char *p = sub_rel; *p; p++) {
+        hval ^= (unsigned char)*p;
+        hval *= 1099511628211ULL;
+      }
+      hval ^= (uint64_t)flen;
+      hval *= 1099511628211ULL;
+      *hash = hval;
+      *total_bytes += flen;
+      (*file_count)++;
+      buf_write(lst, sub_rel, strlen(sub_rel));
+      buf_u8(lst, '\n');
+      free(fdata);
+    }
+  }
+  closedir(d);
+#endif
+  return 0;
+}
+
 int zan_apk_build(const char *apk_path, const char *lib_main, const char *abi,
                   const char *package, const char *label, const char *shell_dir,
                   char **extra_libs, int extra_count, int perm_count,
-                  const char (*perms)[128]) {
+                  const char (*perms)[128], const char *icon_path,
+                  const char *apk_assets_dir) {
   char tmp_apk[1400];
   if (zan_fmt_checked(tmp_apk, sizeof(tmp_apk), "APK temporary path", "%s.tmp",
                       apk_path) != 0)
@@ -868,13 +1026,34 @@ int zan_apk_build(const char *apk_path, const char *lib_main, const char *abi,
   {
     static const char *dpis[] = {"mipmap-mdpi", "mipmap-hdpi", "mipmap-xhdpi",
                                  "mipmap-xxhdpi", "mipmap-xxxhdpi"};
+    int icon_is_dir = (icon_path && icon_path[0]) ? dir_exists(icon_path) : 0;
     for (unsigned di = 0; di < sizeof(dpis) / sizeof(dpis[0]); di++) {
-      if (zan_fmt_checked(path, sizeof(path), "APK icon path",
-                          "%s/res/%s/ic_launcher.png", shell_dir,
-                          dpis[di]) != 0)
-        goto fail_zip;
+      if (icon_path && icon_path[0]) {
+        if (icon_is_dir) {
+          if (zan_fmt_checked(path, sizeof(path), "APK icon path",
+                              "%s/%s/ic_launcher.png", icon_path,
+                              dpis[di]) != 0)
+            goto fail_zip;
+        } else {
+          if (zan_fmt_checked(path, sizeof(path), "APK icon path", "%s",
+                              icon_path) != 0)
+            goto fail_zip;
+        }
+      } else {
+        if (zan_fmt_checked(path, sizeof(path), "APK icon path",
+                            "%s/res/%s/ic_launcher.png", shell_dir,
+                            dpis[di]) != 0)
+          goto fail_zip;
+      }
       size_t ilen = 0;
       unsigned char *idata = read_all(path, &ilen);
+      if (!idata && icon_path && icon_path[0] && icon_is_dir) {
+        if (zan_fmt_checked(path, sizeof(path), "APK icon fallback path",
+                            "%s/res/%s/ic_launcher.png", shell_dir,
+                            dpis[di]) != 0)
+          goto fail_zip;
+        idata = read_all(path, &ilen);
+      }
       if (!idata)
         continue;
       char ename[160];
@@ -920,6 +1099,33 @@ int zan_apk_build(const char *apk_path, const char *lib_main, const char *abi,
       goto fail_zip;
     }
     free(edata);
+  }
+  if (apk_assets_dir && apk_assets_dir[0]) {
+    if (!dir_exists(apk_assets_dir)) {
+      fprintf(stderr, "error: --apk-assets directory not found: '%s'\n",
+              apk_assets_dir);
+      goto fail_zip;
+    }
+    buf_t lst;
+    buf_init(&lst);
+    uint64_t hash = 1469598103934665603ULL;
+    size_t total_bytes = 0, file_count = 0;
+    if (apk_walk_assets(&z, apk_assets_dir, "", &lst, &hash, &total_bytes,
+                        &file_count) != 0) {
+      buf_free(&lst);
+      goto fail_zip;
+    }
+    char stamp[128];
+    snprintf(stamp, sizeof(stamp), "%zu:%zu:%016llx\n", file_count, total_bytes,
+             (unsigned long long)hash);
+    if (zip_add(&z, "assets/.zan_apk_assets.lst",
+                lst.p ? lst.p : (const unsigned char *)"", lst.len, 0, 4) != 0 ||
+        zip_add(&z, "assets/.zan_apk_stamp", (const unsigned char *)stamp,
+                strlen(stamp), 0, 4) != 0) {
+      buf_free(&lst);
+      goto fail_zip;
+    }
+    buf_free(&lst);
   }
   zip_finish(&z);
   int rc = write_all(tmp_apk, z.out.p, z.out.len);

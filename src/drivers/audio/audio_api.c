@@ -28,6 +28,7 @@ ZAN_AUDIO_EXPORT int32_t zan_audio_open(void) {
     zan_audio_thread = th;
     if (WaitForSingleObject(zan_audio_init_evt, 10000) != WAIT_OBJECT_0
         || !zan_audio_client) {
+        zan_audio_ready = 0;
         SetEvent(zan_audio_stop_evt);
         WaitForSingleObject(th, 3000);
         CloseHandle(th);

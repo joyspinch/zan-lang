@@ -778,6 +778,7 @@ static void zan_gl_ctx_present_drop_all(void) { }
 typedef struct {
     EGLDisplay dpy;
     EGLSurface surf;
+    EGLSurface cur_surf;
     EGLContext ctx;
     EGLConfig  cfg;
     int        external;
@@ -785,6 +786,23 @@ typedef struct {
 } zan_egl_ctx_t;
 
 static zan_egl_ctx_t g_eglctx;
+
+typedef struct {
+    void      *host;
+    EGLSurface surf;
+    int        w;
+    int        h;
+} zan_egl_present_win;
+
+static zan_egl_present_win g_eglpres[4];
+
+static zan_egl_present_win *zan_egl_present_find(void *host) {
+    if (!host) return NULL;
+    int n = (int)(sizeof(g_eglpres) / sizeof(g_eglpres[0]));
+    for (int i = 0; i < n; i++)
+        if (g_eglpres[i].host == host) return &g_eglpres[i];
+    return NULL;
+}
 
 static void *zan_gl_ctx_getproc(const char *name) {
     if (!name) return NULL;
@@ -804,10 +822,33 @@ static void *zan_gl_ctx_getproc(const char *name) {
 
 static int zan_gl_ctx_make_current(void) {
     if (!g_eglctx.dpy || !g_eglctx.ctx) return 0;
-    return eglMakeCurrent(g_eglctx.dpy, g_eglctx.surf, g_eglctx.surf, g_eglctx.ctx) == EGL_TRUE;
+    EGLSurface target = (g_eglctx.cur_surf != EGL_NO_SURFACE)
+        ? g_eglctx.cur_surf : g_eglctx.surf;
+    if (target == EGL_NO_SURFACE) return 0;
+    if (eglGetCurrentContext() == g_eglctx.ctx &&
+        eglGetCurrentSurface(EGL_DRAW) == target &&
+        eglGetCurrentSurface(EGL_READ) == target) {
+        g_eglctx.cur_surf = target;
+        return 1;
+    }
+    if (eglMakeCurrent(g_eglctx.dpy, target, target, g_eglctx.ctx) == EGL_TRUE) {
+        g_eglctx.cur_surf = target;
+        return 1;
+    }
+    if (target != g_eglctx.surf && g_eglctx.surf != EGL_NO_SURFACE &&
+        eglMakeCurrent(g_eglctx.dpy, g_eglctx.surf, g_eglctx.surf, g_eglctx.ctx) == EGL_TRUE) {
+        g_eglctx.cur_surf = g_eglctx.surf;
+        return 1;
+    }
+    g_eglctx.cur_surf = EGL_NO_SURFACE;
+    return 0;
 }
 
+static void zan_gl_ctx_present_drop(void *host);
+static void zan_gl_ctx_present_drop_all(void);
+
 static void zan_gl_ctx_destroy(void) {
+    zan_gl_ctx_present_drop_all();
     if (g_eglctx.dpy && !g_eglctx.external) {
         eglMakeCurrent(g_eglctx.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if (g_eglctx.surf != EGL_NO_SURFACE) eglDestroySurface(g_eglctx.dpy, g_eglctx.surf);
@@ -830,11 +871,12 @@ static int zan_gl_ctx_create(void) {
         g_eglctx.dpy = cur_dpy;
         g_eglctx.ctx = cur_ctx;
         g_eglctx.surf = cur_surf;
+        g_eglctx.cur_surf = cur_surf;
         g_eglctx.external = 1;
         return 1;
     }
 
-    /* 2. 独立初始化 EGL 离屏上下文 */
+    /* 2. 独立初始化 EGL 离屏上下文（兼容窗口直显表面） */
     g_eglctx.dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (g_eglctx.dpy == EGL_NO_DISPLAY || !eglInitialize(g_eglctx.dpy, NULL, NULL)) {
         zan_gl_ctx_destroy();
@@ -842,21 +884,29 @@ static int zan_gl_ctx_create(void) {
     }
 
     const EGLint cfg_attrs[] = {
-        EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+        EGL_SURFACE_TYPE, EGL_PBUFFER_BIT | EGL_WINDOW_BIT,
         EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT_KHR,
         EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
         EGL_NONE
     };
     EGLint n = 0;
     if (!eglChooseConfig(g_eglctx.dpy, cfg_attrs, &g_eglctx.cfg, 1, &n) || n < 1) {
-        const EGLint cfg_fallback[] = {
-            EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+        const EGLint cfg_fallback_win[] = {
+            EGL_SURFACE_TYPE, EGL_PBUFFER_BIT | EGL_WINDOW_BIT,
             EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
             EGL_NONE
         };
-        if (!eglChooseConfig(g_eglctx.dpy, cfg_fallback, &g_eglctx.cfg, 1, &n) || n < 1) {
-            zan_gl_ctx_destroy();
-            return 0;
+        if (!eglChooseConfig(g_eglctx.dpy, cfg_fallback_win, &g_eglctx.cfg, 1, &n) || n < 1) {
+            const EGLint cfg_fallback[] = {
+                EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+                EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+                EGL_NONE
+            };
+            if (!eglChooseConfig(g_eglctx.dpy, cfg_fallback, &g_eglctx.cfg, 1, &n) || n < 1) {
+                zan_gl_ctx_destroy();
+                return 0;
+            }
         }
     }
 
@@ -882,6 +932,7 @@ static int zan_gl_ctx_create(void) {
         return 0;
     }
 
+    g_eglctx.cur_surf = g_eglctx.surf;
     if (!zan_gl_ctx_make_current()) {
         zan_gl_ctx_destroy();
         return 0;
@@ -889,20 +940,75 @@ static int zan_gl_ctx_create(void) {
     return 1;
 }
 
+static void zan_gl_ctx_present_drop(void *host) {
+    zan_egl_present_win *p = zan_egl_present_find(host);
+    if (!p) return;
+    if (g_eglctx.cur_surf == p->surf) {
+        g_eglctx.cur_surf = EGL_NO_SURFACE;
+        if (g_eglctx.dpy && g_eglctx.surf != EGL_NO_SURFACE && g_eglctx.ctx != EGL_NO_CONTEXT &&
+            eglMakeCurrent(g_eglctx.dpy, g_eglctx.surf, g_eglctx.surf, g_eglctx.ctx) == EGL_TRUE) {
+            g_eglctx.cur_surf = g_eglctx.surf;
+        } else if (g_eglctx.dpy) {
+            eglMakeCurrent(g_eglctx.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        }
+    }
+    if (g_eglctx.dpy && p->surf != EGL_NO_SURFACE)
+        eglDestroySurface(g_eglctx.dpy, p->surf);
+    memset(p, 0, sizeof(*p));
+}
+
+static void zan_gl_ctx_present_drop_all(void) {
+    int n = (int)(sizeof(g_eglpres) / sizeof(g_eglpres[0]));
+    for (int i = 0; i < n; i++)
+        if (g_eglpres[i].host) zan_gl_ctx_present_drop(g_eglpres[i].host);
+}
+
 static int zan_gl_ctx_present_begin(void *host, int w, int h) {
-    (void)host; (void)w; (void)h;
-    return zan_gl_ctx_make_current();
+    if (!host || !g_eglctx.dpy || !g_eglctx.ctx || w <= 0 || h <= 0) return 0;
+    if (g_eglctx.external) return zan_gl_ctx_make_current();
+
+    zan_egl_present_win *p = zan_egl_present_find(host);
+    if (!p) {
+        int n = (int)(sizeof(g_eglpres) / sizeof(g_eglpres[0]));
+        for (int i = 0; i < n && !p; i++)
+            if (!g_eglpres[i].host) p = &g_eglpres[i];
+        if (!p) return 0;
+        EGLSurface ws = eglCreateWindowSurface(
+            g_eglctx.dpy, g_eglctx.cfg, (EGLNativeWindowType)(intptr_t)host, NULL);
+        if (ws == EGL_NO_SURFACE) return 0;
+        p->host = host;
+        p->surf = ws;
+        p->w = w;
+        p->h = h;
+    } else {
+        p->w = w;
+        p->h = h;
+    }
+
+    if (g_eglctx.cur_surf != p->surf ||
+        eglGetCurrentContext() != g_eglctx.ctx ||
+        eglGetCurrentSurface(EGL_DRAW) != p->surf) {
+        if (eglMakeCurrent(g_eglctx.dpy, p->surf, p->surf, g_eglctx.ctx) != EGL_TRUE) {
+            g_eglctx.cur_surf = EGL_NO_SURFACE;
+            zan_gl_ctx_present_drop(host);
+            return 0;
+        }
+        g_eglctx.cur_surf = p->surf;
+    }
+    return 1;
 }
 
 static void zan_gl_ctx_present_end(void *host) {
-    (void)host;
-    if (g_eglctx.dpy && g_eglctx.surf != EGL_NO_SURFACE) {
-        eglSwapBuffers(g_eglctx.dpy, g_eglctx.surf);
+    if (!g_eglctx.dpy) return;
+    if (g_eglctx.external) {
+        if (g_eglctx.surf != EGL_NO_SURFACE)
+            eglSwapBuffers(g_eglctx.dpy, g_eglctx.surf);
+        return;
     }
+    zan_egl_present_win *p = zan_egl_present_find(host);
+    if (p && p->surf != EGL_NO_SURFACE)
+        eglSwapBuffers(g_eglctx.dpy, p->surf);
 }
-
-static void zan_gl_ctx_present_drop(void *host) { (void)host; }
-static void zan_gl_ctx_present_drop_all(void) { }
 
 #elif defined(__EMSCRIPTEN__) || defined(__wasm__)
 /* WebAssembly / WebGL 2.0 (GLES 3.0 Compatible) */

@@ -31,6 +31,7 @@ static i64 ant_tick_ms(void) {
 #include <GLES3/gl3.h>
 #include <android/native_activity.h>
 #include <android/native_window.h>
+#include <android/asset_manager.h>
 #include <android/input.h>
 #include <android/keycodes.h>
 #include <android/looper.h>
@@ -38,6 +39,8 @@ static i64 ant_tick_ms(void) {
 #include <android/configuration.h>
 #include <android/window.h>
 #include <android/log.h>
+#include <sys/stat.h>
+#include <errno.h>
 
 #include "android_native_app_glue.h"
 #include "gui_touch_game.h"
@@ -355,8 +358,13 @@ static zan_touch_game g_touch_game;
 
 static int ant_touch_game_enabled(void) {
     if (g_touch_game_mode < 0) {
-        const char *value = getenv("ZAN_GUI_TOUCH_GAME");
-        g_touch_game_mode = value && strcmp(value, "1") == 0;
+        const char *raw = getenv("ZAN_GUI_RAW_TOUCH");
+        if (raw && strcmp(raw, "1") == 0) {
+            g_touch_game_mode = 2;
+        } else {
+            const char *value = getenv("ZAN_GUI_TOUCH_GAME");
+            g_touch_game_mode = (value && strcmp(value, "1") == 0) ? 1 : 0;
+        }
     }
     return g_touch_game_mode;
 }
@@ -370,6 +378,65 @@ static void ant_touch_game_cancel_locked(void) {
     if (g_touch_game_mode == 1)
         zan_touch_game_feed(&g_touch_game, ZAN_TG_CANCEL, -1, NULL, 0,
                            ant_touch_game_emit, NULL);
+    else if (g_touch_game_mode == 2)
+        aq_push_locked(18, 0, 0, -1, 0, 0);
+}
+
+EXPORT void zan_gui_set_touch_mode(i32 mode) {
+    int next = mode < 0 ? 0 : (mode > 2 ? 2 : (int)mode);
+    pthread_mutex_lock(&g_aq_lock);
+    int cur = ant_touch_game_enabled();
+    if (cur != next) {
+        fling_cancel_locked();
+        g_tg_down = 0;
+        ant_touch_game_cancel_locked();
+        g_touch_game_mode = next;
+    }
+    pthread_mutex_unlock(&g_aq_lock);
+}
+
+static void ant_touch_raw_input(AInputEvent *ev, int raw_action) {
+    int action = raw_action & AMOTION_EVENT_ACTION_MASK;
+    size_t count = AMotionEvent_getPointerCount(ev);
+    if (count > 32) count = 32;
+    size_t changed = (size_t)((raw_action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK)
+                             >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
+    pthread_mutex_lock(&g_aq_lock);
+    fling_cancel_locked();
+    if (action == AMOTION_EVENT_ACTION_DOWN || action == AMOTION_EVENT_ACTION_POINTER_DOWN) {
+        if (changed < count) {
+            int pid = AMotionEvent_getPointerId(ev, changed);
+            int x = (int)AMotionEvent_getX(ev, changed);
+            int y = (int)AMotionEvent_getY(ev, changed);
+            aq_push_locked(15, x, y, pid, 0, 0);
+        }
+    } else if (action == AMOTION_EVENT_ACTION_UP || action == AMOTION_EVENT_ACTION_POINTER_UP) {
+        if (changed < count) {
+            int pid = AMotionEvent_getPointerId(ev, changed);
+            int x = (int)AMotionEvent_getX(ev, changed);
+            int y = (int)AMotionEvent_getY(ev, changed);
+            aq_push_locked(17, x, y, pid, 0, 0);
+        }
+    } else if (action == AMOTION_EVENT_ACTION_MOVE) {
+        for (size_t i = 0; i < count; ++i) {
+            int pid = AMotionEvent_getPointerId(ev, i);
+            int x = (int)AMotionEvent_getX(ev, i);
+            int y = (int)AMotionEvent_getY(ev, i);
+            aq_push_locked(16, x, y, pid, 0, 0);
+        }
+    } else if (action == AMOTION_EVENT_ACTION_CANCEL) {
+        if (count == 0) {
+            aq_push_locked(18, 0, 0, -1, 0, 0);
+        } else {
+            for (size_t i = 0; i < count; ++i) {
+                int pid = AMotionEvent_getPointerId(ev, i);
+                int x = (int)AMotionEvent_getX(ev, i);
+                int y = (int)AMotionEvent_getY(ev, i);
+                aq_push_locked(18, x, y, pid, 0, 0);
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_aq_lock);
 }
 
 static void ant_touch_game_input(AInputEvent *ev, int raw_action) {
@@ -412,7 +479,12 @@ static int32_t ant_input(struct android_app *app, AInputEvent *ev) {
     (void)app;
     if (AInputEvent_getType(ev) == AINPUT_EVENT_TYPE_MOTION) {
         int raw_action = AMotionEvent_getAction(ev);
-        if (ant_touch_game_enabled()) {
+        int touch_mode = ant_touch_game_enabled();
+        if (touch_mode == 2) {
+            ant_touch_raw_input(ev, raw_action);
+            return 1;
+        }
+        if (touch_mode == 1) {
             ant_touch_game_input(ev, raw_action);
             return 1;
         }
@@ -510,8 +582,9 @@ static void ant_cmd(struct android_app *app, int32_t cmd) {
         anw_attach(app->window);
         break;
     case APP_CMD_TERM_WINDOW:
-        /* Surface 丢失前取消当前进行中的手势，避免状态挂起 */
-        if (g_touch_game_mode == 1) fling_cancel_public();
+        /* Surface 丢失前取消当前进行中的手势，并释放已绑定的 EGL 窗口表面 */
+        if (g_touch_game_mode >= 1) fling_cancel_public();
+        if (g_anw.nw) zan_gui_release_window((void *)g_anw.nw);
         anw_detach();
         break;
     case APP_CMD_WINDOW_RESIZED:
@@ -525,6 +598,7 @@ static void ant_cmd(struct android_app *app, int32_t cmd) {
             aq_push_locked(14, 0, 0, 0, 0, 0);
             pthread_mutex_unlock(&g_aq_lock);
             /* 原地窗口尺寸变更：重新创建 EGL 表面以适配新几何尺寸 */
+            zan_gui_release_window((void *)app->window);
             g_anw.surf_w = 0;
             g_anw.surf_h = 0;
         }
@@ -594,6 +668,76 @@ void android_main(struct android_app *app) {
     if (files && files[0]) {
         snprintf(g_files_dir, sizeof(g_files_dir), "%s", files);
         if (chdir(g_files_dir) != 0) {
+        }
+    }
+
+    if (app->activity && app->activity->assetManager) {
+        AAssetManager *mgr = app->activity->assetManager;
+        AAsset *sa = AAssetManager_open(mgr, ".zan_apk_stamp", AASSET_MODE_BUFFER);
+        if (sa) {
+            off_t slen = AAsset_getLength(sa);
+            char stamp[128] = {0};
+            if (slen > 0 && slen < (off_t)sizeof(stamp)) {
+                AAsset_read(sa, stamp, (size_t)slen);
+            }
+            AAsset_close(sa);
+            char disk_stamp[128] = {0};
+            FILE *sf = fopen("assets/.zan_apk_stamp", "rb");
+            if (sf) {
+                size_t got = fread(disk_stamp, 1, sizeof(disk_stamp) - 1, sf);
+                (void)got;
+                fclose(sf);
+            }
+            if (stamp[0] && strcmp(stamp, disk_stamp) != 0) {
+                AAsset *la = AAssetManager_open(mgr, ".zan_apk_assets.lst", AASSET_MODE_BUFFER);
+                if (la) {
+                    off_t llen = AAsset_getLength(la);
+                    char *list = llen > 0 ? (char *)malloc((size_t)llen + 1) : NULL;
+                    if (list) {
+                        AAsset_read(la, list, (size_t)llen);
+                        list[llen] = '\0';
+                        char *cur = list;
+                        while (*cur) {
+                            char *nl = strchr(cur, '\n');
+                            if (nl) *nl = '\0';
+                            if (*cur) {
+                                char out_path[1024];
+                                snprintf(out_path, sizeof(out_path), "assets/%s", cur);
+                                for (char *p = out_path; *p; p++) {
+                                    if (*p == '/') {
+                                        *p = '\0';
+                                        mkdir(out_path, 0755);
+                                        *p = '/';
+                                    }
+                                }
+                                AAsset *fa = AAssetManager_open(mgr, cur, AASSET_MODE_STREAMING);
+                                if (fa) {
+                                    FILE *of = fopen(out_path, "wb");
+                                    if (of) {
+                                        char buf[65536];
+                                        int nr;
+                                        while ((nr = AAsset_read(fa, buf, sizeof(buf))) > 0) {
+                                            fwrite(buf, 1, (size_t)nr, of);
+                                        }
+                                        fclose(of);
+                                    }
+                                    AAsset_close(fa);
+                                }
+                            }
+                            if (!nl) break;
+                            cur = nl + 1;
+                        }
+                        free(list);
+                        mkdir("assets", 0755);
+                        FILE *wf = fopen("assets/.zan_apk_stamp", "wb");
+                        if (wf) {
+                            fwrite(stamp, 1, strlen(stamp), wf);
+                            fclose(wf);
+                        }
+                    }
+                    AAsset_close(la);
+                }
+            }
         }
     }
 
@@ -845,6 +989,15 @@ EXPORT i32 zan_gui_present(iptr hwnd_val, i32 surface_id) {
         !g_surfaces[surface_id]) return 1;
     if (!g_anw.attached || !g_anw.nw || g_anw.closed) return 1;
     zan_surface_t *s = g_surfaces[surface_id];
+
+    if (zan_gui_present_window(surface_id, (void *)g_anw.nw)) {
+        ant_dirty_reset();
+        return 0;
+    }
+    if (s->be) {
+        if (s->be->flush) s->be->flush(s);
+        if (s->be->read_pixels) s->be->read_pixels(s);
+    }
 
     if (ant_gl_surface(&g_anw) != 0) {
         ant_dirty_reset(); return 1;

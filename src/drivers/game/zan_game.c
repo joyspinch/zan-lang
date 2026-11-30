@@ -27,7 +27,9 @@
 /* 实例记录：mvp/model 16 个 float（列主序）+ tint rgba 4 个 float（线性 0..1）。 */
 #define ZAN_GAME_INSTANCE_FLOATS 20
 #define ZAN_GAME_INSTANCE_CAP 4096
-#define ZAN_GAME_TEX_CACHE_CAP 8
+#define ZAN_GAME_TEX_CACHE_CAP 512
+#define ZAN_GAME_TEX_CACHE_MASK (ZAN_GAME_TEX_CACHE_CAP - 1u)
+#define ZAN_GAME_TEX_CACHE_PROBE 8
 
 typedef struct {
     char key[ZAN_GAME_KEY_CAP];
@@ -326,13 +328,13 @@ typedef struct {
     char key[256];
     const zan_bitmap *bitmap;
     uint64_t serial;
+    uint64_t hash;
+    uint64_t gen;
     zgl_uint tex;
-    uint32_t gen;
 } zan_game_tex_cache_entry;
 
 static zan_game_tex_cache_entry g_game_tex_cache[ZAN_GAME_TEX_CACHE_CAP];
-static uint32_t g_game_tex_cache_gen = 1;
-static int g_game_tex_cache_next = 0;
+static uint64_t g_game_tex_cache_gen = 1;
 static zgl_uint g_game_white_tex = 0;
 
 static zan_game_mesh *g_game_meshes = NULL;
@@ -1845,7 +1847,6 @@ static void zan_game_forget_gpu(void) {
     memset(&g_game_shadow_skin_prog, 0, sizeof(g_game_shadow_skin_prog));
     memset(g_game_tex_cache, 0, sizeof(g_game_tex_cache));
     g_game_tex_cache_gen++;
-    g_game_tex_cache_next = 0;
     g_game_white_tex = 0;
     g_game_instance_vbo = 0;
     g_game_batch_surface = -1;
@@ -2495,18 +2496,35 @@ static zan_game_shadow_program *zan_game_shadow_skin_program_get(void) {
     return &g_game_shadow_skin_prog;
 }
 
+static uint64_t zan_game_tex_hash(const char *s) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    while (*s) {
+        h ^= (uint8_t)(*s++);
+        h *= UINT64_C(1099511628211);
+    }
+    return h ? h : 1;
+}
+
 static zgl_uint zan_game_resolve_tex(const char *texture, int fallback_white) {
     if (!texture || !texture[0]) {
         if (!fallback_white) return 0;
         if (!g_game_white_tex) g_game_white_tex = zan_gui_gpu_texture(&g_game_white);
         return g_game_white_tex;
     }
-    for (int i = 0; i < ZAN_GAME_TEX_CACHE_CAP; ++i) {
-        zan_game_tex_cache_entry *e = &g_game_tex_cache[i];
-        if (e->gen == g_game_tex_cache_gen && e->tex &&
-            strcmp(e->key, texture) == 0 &&
-            e->bitmap && e->bitmap->serial == e->serial) {
-            return e->tex;
+    uint64_t hash = zan_game_tex_hash(texture);
+    uint32_t base = (uint32_t)hash & ZAN_GAME_TEX_CACHE_MASK;
+    int insert_slot = -1;
+    for (uint32_t step = 0; step < ZAN_GAME_TEX_CACHE_PROBE; ++step) {
+        uint32_t idx = (base + step) & ZAN_GAME_TEX_CACHE_MASK;
+        zan_game_tex_cache_entry *e = &g_game_tex_cache[idx];
+        if (e->gen != g_game_tex_cache_gen) {
+            insert_slot = (int)idx;
+            break;
+        }
+        if (e->hash == hash && e->tex && strcmp(e->key, texture) == 0) {
+            if (e->bitmap && e->bitmap->serial == e->serial) return e->tex;
+            insert_slot = (int)idx;
+            break;
         }
     }
     const zan_bitmap *bitmap = zan_image_get(texture);
@@ -2521,11 +2539,11 @@ static zgl_uint zan_game_resolve_tex(const char *texture, int fallback_white) {
         return g_game_white_tex;
     }
     if (tex && strlen(texture) < sizeof(g_game_tex_cache[0].key)) {
-        zan_game_tex_cache_entry *dst = &g_game_tex_cache[g_game_tex_cache_next];
-        g_game_tex_cache_next = (g_game_tex_cache_next + 1) % ZAN_GAME_TEX_CACHE_CAP;
+        zan_game_tex_cache_entry *dst = &g_game_tex_cache[insert_slot >= 0 ? (uint32_t)insert_slot : base];
         snprintf(dst->key, sizeof(dst->key), "%s", texture);
         dst->bitmap = bitmap;
         dst->serial = bitmap->serial;
+        dst->hash = hash;
         dst->tex = tex;
         dst->gen = g_game_tex_cache_gen;
     }

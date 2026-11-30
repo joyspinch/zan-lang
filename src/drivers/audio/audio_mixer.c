@@ -27,7 +27,7 @@ typedef struct ZanVoice {
 static ZanVoice zan_voices[ZAN_VOICE_SLOTS];
 static int zan_voice_gen = 1;
 static float zan_audio_master = 1.0f;
-static int zan_audio_ready;
+static volatile int zan_audio_ready;
 static char zan_audio_err[192];
 
 #ifdef _WIN32
@@ -166,6 +166,9 @@ static void zan_audio_mix(unsigned char *dst, UINT32 frames) {
                 }
                 cur += step;
             }
+        } else {
+            cur += step * (double)frames;
+            if (v->loop && cur >= (double)nf) cur = fmod(cur, (double)nf);
         }
         v->cursor = cur;
         if (!v->loop && cur >= (double)nf) zan_voice_reset(v);
@@ -277,6 +280,9 @@ static void zan_audio_mix_s16(unsigned char *dst, int frames, int devch) {
                 }
                 cur += step;
             }
+        } else {
+            cur += step * (double)frames;
+            if (v->loop && cur >= (double)nf) cur = fmod(cur, (double)nf);
         }
         v->cursor = cur;
         if (!v->loop && cur >= (double)nf) zan_voice_reset(v);
@@ -343,6 +349,9 @@ static void zan_audio_mix_f32(float *dst, int frames, int devch) {
                 }
                 cur += step;
             }
+        } else {
+            cur += step * (double)frames;
+            if (v->loop && cur >= (double)nf) cur = fmod(cur, (double)nf);
         }
         v->cursor = cur;
         if (!v->loop && cur >= (double)nf) zan_voice_reset(v);

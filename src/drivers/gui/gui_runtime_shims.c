@@ -1,5 +1,11 @@
 /* gui_runtime_shims */
 
+#if !defined(ZAN_GUI_OHOS) && !defined(ZAN_GUI_ANDROID_NATIVE) && !defined(ZAN_GUI_IOS)
+EXPORT void zan_gui_set_touch_mode(i32 mode) {
+    (void)mode;
+}
+#endif
+
 #if defined(__APPLE__) && !defined(ZAN_GUI_COCOA)
 EXPORT i32 zan_gui_webview_create(iptr hwnd, const char *profile_id) {
     (void)hwnd; (void)profile_id; return 0;

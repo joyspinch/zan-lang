@@ -133,7 +133,8 @@ static int build_apk(const zan_mobile_postlink_options_t *options) {
   return zan_apk_build(options->staged_path, options->linked_path, abi, package,
                        label, shell_dir, extras, extra_count,
                        options->android_permission_count,
-                       options->android_permissions);
+                       options->android_permissions, options->icon_path,
+                       options->apk_assets_dir);
 }
 
 static bool path_exists(const char *path) {
