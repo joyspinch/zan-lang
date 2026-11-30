@@ -1,0 +1,298 @@
+using System;
+using System.Collections.Generic;
+using System.Data;
+using System.Data.Orm;
+using System.Data.Sqlite;
+using System.Data.SqlServer;
+using System.IO;
+using System.Linq;
+using System.Text;
+
+class MockExec : IDbExecutor {
+    public int prov;
+    public string lastSql;
+    public DbParams lastParams;
+
+    public MockExec(int p) {
+        this.prov = p;
+        this.lastSql = "";
+        this.lastParams = null;
+    }
+
+    public int Execute(string sql) { this.lastSql = sql; this.lastParams = null; return 1; }
+    public int Execute(string sql, DbParams prms) { this.lastSql = sql; this.lastParams = prms; return 1; }
+    public DbResult Query(string sql) { this.lastSql = sql; this.lastParams = null; return new DbResult(); }
+    public DbResult Query(string sql, DbParams prms) {
+        this.lastSql = sql;
+        this.lastParams = prms;
+        DbResult r = new DbResult();
+        r.SetColumnCount(1);
+        r.AddColumnName("id");
+        List<string> row = new List<string>();
+        row.Add("42");
+        r.AddRow(row);
+        return r;
+    }
+    public string ExecuteScalar(string sql) { this.lastSql = sql; return ""; }
+    public string ExecuteScalar(string sql, DbParams prms) { this.lastSql = sql; return ""; }
+    public async int ExecuteAsync(string sql) { this.lastSql = sql; return 1; }
+    public async int ExecuteAsync(string sql, DbParams prms) { this.lastSql = sql; this.lastParams = prms; return 1; }
+    public async DbResult QueryAsync(string sql) { this.lastSql = sql; return new DbResult(); }
+    public async DbResult QueryAsync(string sql, DbParams prms) { this.lastSql = sql; this.lastParams = prms; return new DbResult(); }
+    public async string ExecuteScalarAsync(string sql) { this.lastSql = sql; return ""; }
+    public async string ExecuteScalarAsync(string sql, DbParams prms) { this.lastSql = sql; return ""; }
+    public int GetProvider() { return this.prov; }
+}
+
+[Table("cd_items")]
+class CdItem {
+    [Column(IsPrimary = true, IsIdentity = true)]
+    public int id;
+    public int tenantId;
+    [Column(StringLength = 64)]
+    public string skuCode;
+    [Column(StringLength = 32)]
+    public string order;
+    public int qty;
+    public double unitPrice;
+    public bool active;
+}
+
+class Program {
+    static int fails = 0;
+
+    static void Check(bool cond, string label) {
+        if (!cond) {
+            fails = fails + 1;
+            Console.WriteLine("FAIL: " + label);
+        } else {
+            Console.WriteLine("ok: " + label);
+        }
+    }
+
+    static void TestDialects() {
+        Meta m = Meta.For<CdItem>();
+
+        // 1. PostgreSQL: camelCase & reserved word quoting + bool text binding + ESCAPE '!'
+        MockExec pg = new MockExec(DbProvider.PostgreSQL);
+        Select sPg = Select.Create(pg, m);
+        sPg.WExpr(ExprNode.Binary("&&",
+            ExprNode.Binary("==", ExprNode.Member("tenantId"), ExprNode.Const(7)),
+            ExprNode.Binary("&&",
+                ExprNode.Binary("==", ExprNode.Member("active"), ExprNode.Const(true)),
+                ExprNode.Call("Contains", ExprNode.Member("order"), ExprNode.Const("a%b_c!d\\e")))));
+        sPg.OrderBySafeDesc("tenantId");
+        string pgSql = sPg.BuildSelect();
+        Check(pgSql.Contains("t.\"tenantId\" = ?"), "pg quote camelCase");
+        Check(pgSql.Contains("t.\"active\" = ?"), "pg quote bool col");
+        Check(pgSql.Contains("t.\"order\" LIKE ? ESCAPE '!'"), "pg escape bang");
+        Check(pgSql.Contains("ORDER BY t.\"tenantId\" DESC"), "pg orderby quoted");
+        Check(sPg.Params().KindAt(1) == DbParams.KindText && sPg.Params().TextAt(1) == "true", "pg bool text param");
+        Check(sPg.Params().TextAt(2) == "%a!%b!_c!!d\\e%", "pg escape pattern");
+
+        // 2. MySQL / MariaDB: backticks + ESCAPE '!' (no backslash breakage)
+        MockExec my = new MockExec(DbProvider.MySQL);
+        Select sMy = Select.Create(my, m);
+        sMy.WExpr(ExprNode.Binary("&&",
+            ExprNode.Binary("==", ExprNode.Member("order"), ExprNode.Const("vip")),
+            ExprNode.Call("StartsWith", ExprNode.Member("skuCode"), ExprNode.Const("A_1"))));
+        string mySql = sMy.BuildSelect();
+        Check(mySql.Contains("t.`order` = ?"), "mysql backtick keyword");
+        Check(mySql.Contains("t.`skuCode` LIKE ? ESCAPE '!'"), "mysql escape bang");
+        Check(sMy.Params().TextAt(1) == "A!_1%", "mysql like pattern");
+
+        // 3. SQL Server: brackets + Update SetClampMin0 + unaliased WExpr + AddColDdl + MERGE INTO
+        MockExec ms = new MockExec(DbProvider.SqlServer);
+        Update uMs = Update.Create(ms, m);
+        uMs.SetClampMin0("qty", -5);
+        uMs.WExpr(ExprNode.Binary("==", ExprNode.Member("tenantId"), ExprNode.Const(1)));
+        string uMsSql = uMs.BuildUpdate();
+        Check(uMsSql == "UPDATE [cd_items] SET [qty] = (CASE WHEN (([qty] + ?) >= ?) THEN ([qty] + ?) ELSE ? END) WHERE ([tenantId] = ?)", "sqlserver update SetClampMin0");
+
+        Col cExtra = m.Find("skuCode");
+        Check(Sync.AddColDdl(DbProvider.SqlServer, cExtra, "cd_items") == "ALTER TABLE [cd_items] ADD [skuCode] NVARCHAR(64)", "sqlserver add col no COLUMN kw");
+        Check(Sync.AddColDdl(DbProvider.PostgreSQL, cExtra, "cd_items") == "ALTER TABLE \"cd_items\" ADD COLUMN \"skuCode\" VARCHAR(64)", "pg add col with COLUMN kw");
+        Check(Sync.AddColDdl(DbProvider.Oracle, cExtra, "cd_items") == "ALTER TABLE \"cd_items\" ADD \"skuCode\" VARCHAR(64)", "oracle add col no COLUMN kw");
+
+        Insert iMs = Insert.Create(ms, m);
+        DbValues v1 = new DbValues();
+        v1.Set("tenantId", 1).Set("skuCode", "S1").Set("order", "A").Set("qty", 5).Set("unitPrice", 10.0).Set("active", true);
+        iMs.AddDict(v1);
+        iMs.OC("tenantId");
+        iMs.OC("skuCode");
+        iMs.ACC("qty");
+        iMs.BuildDicts();
+        string mergeSql = iMs.Sql();
+        Check(mergeSql.StartsWith("MERGE INTO [cd_items] AS t USING (VALUES (?, ?, ?, ?, ?, ?)) AS s ("), "sqlserver merge prefix");
+        Check(mergeSql.Contains("ON t.[tenantId] = s.[tenantId] AND t.[skuCode] = s.[skuCode]"), "sqlserver merge on keys");
+        Check(mergeSql.Contains("t.[qty] = t.[qty] + s.[qty]"), "sqlserver merge SetIncr");
+        Check(mergeSql.EndsWith(";"), "sqlserver merge trailing semicolon");
+
+        Insert iMsNop = Insert.Create(ms, m);
+        iMsNop.AddDict(v1);
+        iMsNop.OC("skuCode");
+        iMsNop.NOP();
+        iMsNop.BuildDicts();
+        Check(!iMsNop.Sql().Contains("WHEN MATCHED"), "sqlserver merge IfExistsDoNothing");
+
+        // 4. DbRow.GetBool handles PostgreSQL "t"/"f" text cells
+        DbResult rPg = new DbResult();
+        rPg.SetColumnCount(2);
+        rPg.AddColumnName("b1");
+        rPg.AddColumnName("b2");
+        List<string> rowVals = new List<string>();
+        rowVals.Add("t");
+        rowVals.Add("f");
+        rPg.AddRow(rowVals);
+        Check(rPg.GetBool(0, 0) && !rPg.GetBool(0, 1), "DbRow.GetBool pg t/f");
+
+        // 5. SqlServerConnector.Pool constructs a DbPool with SqlServer provider
+        DbPool msPool = SqlServerConnector.Pool("127.0.0.1", 1433, "master", "sa", "pwd", 4);
+        Check(msPool.GetProvider() == DbProvider.SqlServer, "SqlServerConnector.Pool provider");
+        msPool.Close();
+
+        // 6. Atomic ExecuteIdentity: PG RETURNING "id" & SQL Server OUTPUT INSERTED.[id]
+        Insert iPgId = Insert.Create(pg, m);
+        iPgId.AddDict(v1);
+        int pgNewId = iPgId.ExecuteIdentity();
+        Check(pgNewId == 42 && pg.lastSql.EndsWith(" RETURNING \"id\""), "pg atomic ExecuteIdentity RETURNING");
+
+        Insert iMsId = Insert.Create(ms, m);
+        iMsId.AddDict(v1);
+        int msNewId = iMsId.ExecuteIdentity();
+        Check(msNewId == 42 && ms.lastSql.Contains(" OUTPUT INSERTED.[id] VALUES "), "sqlserver atomic ExecuteIdentity OUTPUT");
+
+        // 7. QueryBuilder MySQL backticks + SQL Server / Oracle pagination fallback ORDER BY
+        QueryBuilder qbMy = QueryBuilder.From("cd_items").Dialect(SqlDialect.FromProvider(DbProvider.MySQL)).WhereEq("order", "vip").Limit(10).Offset(5);
+        Check(qbMy.BuildSelectParams("*") == "SELECT * FROM `cd_items` WHERE `order` = ? LIMIT 10 OFFSET 5", "qb mysql backticks");
+        QueryBuilder qbMs = QueryBuilder.From("cd_items").Dialect(SqlDialect.FromProvider(DbProvider.SqlServer)).Limit(10).Offset(0);
+        Check(qbMs.BuildSelectParams("*") == "SELECT * FROM [cd_items] ORDER BY (SELECT 0) OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY", "qb sqlserver fallback orderby");
+        QueryBuilder qbOra = QueryBuilder.From("cd_items").Dialect(SqlDialect.FromProvider(DbProvider.Oracle)).Limit(10).Offset(0);
+        Check(qbOra.BuildSelectParams("*") == "SELECT * FROM \"cd_items\" ORDER BY (SELECT 0 FROM DUAL) OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY", "qb oracle fallback orderby");
+
+        // 8. Dialect & DbSchema Oracle / SQL Server catalog & DDL
+        MockExec ora = new MockExec(DbProvider.Oracle);
+        Check(Dialect.HasTableSql(ora).Contains("USER_TABLES"), "dialect oracle USER_TABLES");
+        Check(Dialect.HasIndexSql(DbProvider.Oracle).Contains("USER_INDEXES"), "dialect oracle USER_INDEXES");
+        Check(Dialect.Ty(DbProvider.Oracle, 0, true, true, 0) == "NUMBER(10) GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY", "dialect oracle identity");
+        Check(Dialect.Ty(DbProvider.Oracle, 3, false, false, -1) == "CLOB", "dialect oracle CLOB");
+        Check(Dialect.Ty(DbProvider.Oracle, 2, false, false, 0) == "NUMBER(1)", "dialect oracle bool");
+        List<DbColumnDef> dcols = new List<DbColumnDef>();
+        dcols.Add(DbColumnDef.Identity("id"));
+        dcols.Add(DbColumnDef.Of("body", "text"));
+        Check(DbSchema.CreateTableSql("dyn_t", dcols, DbProvider.SqlServer) == "CREATE TABLE [dyn_t] ([id] INT IDENTITY(1,1) PRIMARY KEY, [body] NVARCHAR(MAX))", "dbschema sqlserver ddl");
+        Check(DbSchema.CreateTableSql("dyn_t", dcols, DbProvider.Oracle) == "CREATE TABLE \"dyn_t\" (\"id\" NUMBER(10) GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, \"body\" CLOB)", "dbschema oracle ddl");
+
+        // 9. Select.WExpr BindTreeCols validates columns inside CaseWhen Args
+        Select sCw = Select.Create(pg, m);
+        sCw.WExpr(ExprNode.Binary(">", ExprNode.CaseWhen(ExprNode.Binary("==", ExprNode.Member("active"), ExprNode.Const(true)), ExprNode.Member("qty"), ExprNode.Const(0)), ExprNode.Const(5)));
+        Check(sCw.BuildSelect().Contains("CASE WHEN (t.\"active\" = ?) THEN t.\"qty\" ELSE ? END"), "select WExpr CaseWhen args bound");
+
+        // 10. PG Upsert SetIncr qualifies table name to avoid PG "column reference is ambiguous"
+        Insert iPgUp = Insert.Create(pg, m);
+        iPgUp.AddDict(v1);
+        iPgUp.OC("tenantId");
+        iPgUp.OC("skuCode");
+        iPgUp.ACC("qty");
+        iPgUp.BuildDicts();
+        string pgUpSql = iPgUp.Sql();
+        Check(pgUpSql.Contains("\"qty\" = \"cd_items\".\"qty\" + excluded.\"qty\""), "pg upsert SetIncr table-qualified");
+
+        // 11. Oversized StringLength auto-promotion per engine physical limit
+        Check(Dialect.Ty(DbProvider.MySQL, 3, false, false, 4096) == "VARCHAR(4096)", "dialect mysql 4096 stays varchar");
+        Check(Dialect.Ty(DbProvider.MySQL, 3, false, false, 65535) == "LONGTEXT", "dialect mysql >4096 promotes LONGTEXT");
+        Check(Dialect.Ty(DbProvider.SqlServer, 3, false, false, 4096) == "NVARCHAR(MAX)", "dialect sqlserver >4000 promotes NVARCHAR(MAX)");
+        Check(Dialect.Ty(DbProvider.Oracle, 3, false, false, 4096) == "CLOB", "dialect oracle >4000 promotes CLOB");
+        DbColumnDef myBigCol = DbColumnDef.Of("payload", "string").WithSize(65535).WithDefault("abc");
+        Check(DbSchema.ColumnSql(myBigCol, DbProvider.MySQL) == "`payload` LONGTEXT", "dbschema mysql big string LONGTEXT no default");
+    }
+
+    static async int TestLiveSqlite() {
+        Directory.CreateDirectory("_scratch");
+        string path = "_scratch/orm_cross_dialect.tmp.db";
+        if (File.Exists(path)) { File.Delete(path); }
+        SqliteConnection db = SqliteConnection.Open(path);
+        db.SyncStructure<CdItem>();
+
+        string[] skus = new string[] { "A_1", "A%2", "B!3", "B\\4" };
+        string[] ords = new string[] { "G1", "G1", "G2", "G2" };
+        int[] qtys = new int[] { 10, 20, 5, 3 };
+        double[] prices = new double[] { 2.5, 4.0, 10.0, 1.0 };
+        bool[] acts = new bool[] { true, true, false, true };
+        for (int i = 0; i < 4; i = i + 1) {
+            CdItem it = new CdItem();
+            it.tenantId = 1;
+            it.skuCode = skus[i];
+            it.order = ords[i];
+            it.qty = qtys[i];
+            it.unitPrice = prices[i];
+            it.active = acts[i];
+            db.Insert<CdItem>(it).ExecuteAffrows();
+        }
+
+        // LIKE ESCAPE '!' exact literal match for %, _, !, \
+        Check(db.Select<CdItem>().Where((ExprNode x) => x.skuCode.Contains("_")).Count() == 1, "live like underscore");
+        Check(db.Select<CdItem>().Where((ExprNode x) => x.skuCode.Contains("%")).Count() == 1, "live like percent");
+        Check(db.Select<CdItem>().Where((ExprNode x) => x.skuCode.Contains("!")).Count() == 1, "live like bang");
+
+        // SumLong / SumExprDouble / GroupSumRows
+        long totalQty = db.Select<CdItem>().WhereEq("tenantId", 1).SumLong("qty");
+        Check(totalQty == 38L, "live SumLong");
+
+        ExprNode valExpr = ExprNode.Binary("*", ExprNode.Member("qty"), ExprNode.Member("unitPrice"));
+        double totalVal = db.Select<CdItem>().WhereEq("tenantId", 1).SumExprDouble(valExpr);
+        Check(totalVal > 157.99 && totalVal < 158.01, "live SumExprDouble");
+
+        DbResult grp = db.Select<CdItem>().WhereEq("tenantId", 1).GroupSumRows("order", "qty");
+        Check(grp.RowCount() == 2, "live GroupSumRows count");
+
+        List<string> gCols = new List<string>();
+        gCols.Add("tenantId");
+        gCols.Add("order");
+        List<string> sCols = new List<string>();
+        sCols.Add("qty");
+        sCols.Add("unitPrice");
+        DbResult gcs = db.Select<CdItem>().WhereEq("tenantId", 1).GroupCountSumRows(gCols, sCols);
+        Check(gcs.RowCount() == 2 && gcs.GetLong(0, 2) + gcs.GetLong(1, 2) == 4L
+              && gcs.GetLong(0, 3) + gcs.GetLong(1, 3) == 38L, "live GroupCountSumRows multi-col");
+
+        // SetClampMin0: 5 - 10 -> 0 (not -5); 10 - 3 -> 7
+        db.Update<CdItem>().SetClampMin0("qty", -10).WhereEq("skuCode", "B!3").ExecuteAffrows();
+        db.Update<CdItem>().SetClampMin0("qty", -3).WhereEq("skuCode", "A_1").ExecuteAffrows();
+        CdItem b3 = db.Select<CdItem>().WhereEq("skuCode", "B!3").First();
+        CdItem a1 = db.Select<CdItem>().WhereEq("skuCode", "A_1").First();
+        Check(b3 != null && b3.qty == 0, "live SetClampMin0 floor");
+        Check(a1 != null && a1.qty == 7 && a1.active, "live SetClampMin0 sub + bool");
+
+        // Delete with WhereLt
+        int delN = db.Delete<CdItem>().WhereLt("qty", 1).ExecuteAffrows();
+        Check(delN == 1 && db.Select<CdItem>().Count() == 3, "live Delete WhereLt");
+
+        db.Close();
+
+        // Pooled ZanSql.FromPool ExecuteIdentity pins single connection (no cross-session LastId)
+        DbPool sqPool = SqliteConnector.Pool(path, 2);
+        int _w = await sqPool.WarmupAsync(2);
+        IZanSql pooledOrm = ZanSql.FromPool(sqPool);
+        CdItem p1 = new CdItem();
+        p1.tenantId = 9; p1.skuCode = "POOL1"; p1.order = "P"; p1.qty = 1; p1.unitPrice = 1.0; p1.active = true;
+        CdItem p2 = new CdItem();
+        p2.tenantId = 9; p2.skuCode = "POOL2"; p2.order = "P"; p2.qty = 2; p2.unitPrice = 2.0; p2.active = true;
+        int pid1 = pooledOrm.Insert<CdItem>(p1).ExecuteIdentity();
+        int pid2 = await pooledOrm.Insert<CdItem>(p2).ExecuteIdentityAsync();
+        Check(pid1 == 5 && pid2 == 6, "live pooled ZanSql ExecuteIdentity sync+async");
+        sqPool.Close();
+
+        if (File.Exists(path)) { File.Delete(path); }
+        return 0;
+    }
+
+    static void Main() {
+        TestDialects();
+        int _r = await TestLiveSqlite();
+        if (fails > 0) {
+            throw new Exception("orm_cross_dialect failed: " + Convert.ToString(fails));
+        }
+        Console.WriteLine("all pass");
+    }
+}

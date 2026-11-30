@@ -184,10 +184,60 @@ public class Update {
     // <see cref="SetI"/> 的 string 版本。
     public void SetS(string c, string v) { this.sp.Add(v); this.AppendSetCol(this.Provider(), this.RequireCol(c)); }
 
-    // 布尔值写整型 0/1。
+    // 布尔值写整型 0/1（PG 家族写 "true"/"false"）。
     public void SetB(string c, bool v) {
-        if (v) { this.sp.AddInt(1); } else { this.sp.AddInt(0); }
-        this.AppendSetCol(this.Provider(), this.RequireCol(c));
+        int p = this.Provider();
+        if (p == DbProvider.PostgreSQL || p == DbProvider.OpenGauss || p == DbProvider.Kingbase) {
+            this.sp.Add(v ? "true" : "false");
+        } else {
+            if (v) { this.sp.AddInt(1); } else { this.sp.AddInt(0); }
+        }
+        this.AppendSetCol(p, this.RequireCol(c));
+    }
+
+    // SET col = NULL。
+    public void SetNull(string c) {
+        int p = this.Provider();
+        string col = this.RequireCol(c);
+        if (this.setBuf.Length > 0) { this.setBuf.Append(", "); }
+        Update.AppendQuotedIdent(this.setBuf, p, col);
+        this.setBuf.Append(" = NULL");
+    }
+
+    // 表达式树赋值：SET "col" = (<expr>)，列名经 Meta 校验并按方言转义，参数安全排入 SET 参数区。
+    public void SetExpr(string c, ExprNode expr) {
+        int p = this.Provider();
+        string col = this.RequireCol(c);
+        ExprSql.Validate(expr);
+        this.BindTreeCols(expr);
+        StringBuilder sb = new StringBuilder();
+        ExprSql.Build(expr, sb, this.sp, p, false);
+        if (this.setBuf.Length > 0) { this.setBuf.Append(", "); }
+        Update.AppendQuotedIdent(this.setBuf, p, col);
+        this.setBuf.Append(" = ");
+        this.setBuf.Append(sb.ToString());
+    }
+
+    // 跨库零下限自增/扣减：SET "col" = (CASE WHEN ("col" + ?) >= ? THEN ("col" + ?) ELSE ? END)（替代 SQLite MAX(0, ...)/MySQL GREATEST）。
+    public void SetClampMin0(string c, int delta) {
+        string col = this.RequireCol(c);
+        ExprNode sum = ExprNode.Binary("+", ExprNode.Member(col), ExprNode.Const(delta));
+        ExprNode sum2 = ExprNode.Binary("+", ExprNode.Member(col), ExprNode.Const(delta));
+        this.SetExpr(col, ExprNode.CaseWhen(ExprNode.Binary(">=", sum, ExprNode.Const(0)), sum2, ExprNode.Const(0)));
+    }
+
+    public void SetClampMin0(string c, long delta) {
+        string col = this.RequireCol(c);
+        ExprNode sum = ExprNode.Binary("+", ExprNode.Member(col), ExprNode.Const(delta));
+        ExprNode sum2 = ExprNode.Binary("+", ExprNode.Member(col), ExprNode.Const(delta));
+        this.SetExpr(col, ExprNode.CaseWhen(ExprNode.Binary(">=", sum, ExprNode.Const(0L)), sum2, ExprNode.Const(0L)));
+    }
+
+    public void SetClampMin0(string c, double delta) {
+        string col = this.RequireCol(c);
+        ExprNode sum = ExprNode.Binary("+", ExprNode.Member(col), ExprNode.Const(delta));
+        ExprNode sum2 = ExprNode.Binary("+", ExprNode.Member(col), ExprNode.Const(delta));
+        this.SetExpr(col, ExprNode.CaseWhen(ExprNode.Binary(">=", sum, ExprNode.Const(0.0)), sum2, ExprNode.Const(0.0)));
     }
 
     // 自增片段："col = col + ?"（数据库侧原值累加）。
@@ -238,14 +288,15 @@ public class Update {
         this.whereBuf.Append(u);
     }
 
-    // 表达式树下推到 UPDATE WHERE 条件（编译期降级，零反射零装箱）
+    // 表达式树下推到 UPDATE WHERE 条件（编译期降级，零反射零装箱，跨库方言转义且不带 t. 别名）
     public void WExpr(ExprNode root) {
         if (!this.on) { return; }
         ExprSql.Validate(root);
         this.BindTreeCols(root);
         StringBuilder sb = new StringBuilder();
-        ExprSql.Build(root, sb, this.wp);
-        this.W(sb.ToString());
+        ExprSql.Build(root, sb, this.wp, this.Provider(), false);
+        if (this.whereBuf.Length > 0) { this.whereBuf.Append(" AND "); }
+        this.whereBuf.Append(sb.ToString());
     }
 
     public void BindTreeCols(ExprNode n) {
@@ -311,6 +362,12 @@ public class Update {
         return n;
     }
 
+    private void AppendWhereCmpCol(int p, string col, string op) {
+        if (this.whereBuf.Length > 0) { this.whereBuf.Append(" AND "); }
+        Update.AppendQuotedIdent(this.whereBuf, p, col);
+        this.whereBuf.Append(op);
+    }
+
     // column = 文本值。
     public void WhereEq(string c, string v) {
         if (!this.on) { return; }
@@ -330,6 +387,106 @@ public class Update {
         if (!this.on) { return; }
         this.AppendWhereEqCol(this.Provider(), this.RequireCol(c));
         this.wp.AddLong(v);
+    }
+
+    public void WhereNe(string c, string v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " <> ?");
+        this.wp.Add(v);
+    }
+
+    public void WhereNe(string c, int v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " <> ?");
+        this.wp.AddInt(v);
+    }
+
+    public void WhereNe(string c, long v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " <> ?");
+        this.wp.AddLong(v);
+    }
+
+    public void WhereGe(string c, int v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " >= ?");
+        this.wp.AddInt(v);
+    }
+
+    public void WhereGe(string c, long v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " >= ?");
+        this.wp.AddLong(v);
+    }
+
+    public void WhereGe(string c, double v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " >= ?");
+        this.wp.AddDouble(v);
+    }
+
+    public void WhereLe(string c, int v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " <= ?");
+        this.wp.AddInt(v);
+    }
+
+    public void WhereLe(string c, long v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " <= ?");
+        this.wp.AddLong(v);
+    }
+
+    public void WhereLe(string c, double v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " <= ?");
+        this.wp.AddDouble(v);
+    }
+
+    public void WhereGt(string c, int v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " > ?");
+        this.wp.AddInt(v);
+    }
+
+    public void WhereGt(string c, long v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " > ?");
+        this.wp.AddLong(v);
+    }
+
+    public void WhereGt(string c, double v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " > ?");
+        this.wp.AddDouble(v);
+    }
+
+    public void WhereLt(string c, int v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " < ?");
+        this.wp.AddInt(v);
+    }
+
+    public void WhereLt(string c, long v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " < ?");
+        this.wp.AddLong(v);
+    }
+
+    public void WhereLt(string c, double v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " < ?");
+        this.wp.AddDouble(v);
+    }
+
+    public void WhereIsNull(string c) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " IS NULL");
+    }
+
+    public void WhereIsNotNull(string c) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " IS NOT NULL");
     }
 
     // 直接向 whereBuf 写入 "col IN (?, ?, ...)"：零临时 QuoteIdentifier / StringBuilder / Dialect.Unalias。

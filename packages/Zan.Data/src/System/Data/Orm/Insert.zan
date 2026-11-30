@@ -210,6 +210,7 @@ public class Insert {
         int metaCount = this.meta.Cols.Count;
         int[] modes = new int[metaCount];
         bool isSqlite = p == DbProvider.SQLite;
+        int pgTblPrefixLen = pg ? (Insert.QuotedLen(p, this.tbl, out tmpSimple) + 1) : 0;
         bool hasAcc = this.acc.Count > 0;
         bool hasGmx = this.gmx.Count > 0;
         bool hasGmn = this.gmn.Count > 0;
@@ -232,13 +233,12 @@ public class Insert {
                 // my: qc + " = VALUES(" + qc + ")" -> 2*ql + 11; pg/sq: qc + " = excluded." + qc -> 2*ql + 12
                 bodyLen = bodyLen + ql + ql + (my ? 11 : 12);
             } else if (md == 1) {
-                // my: qc + " = " + qc + " + VALUES(" + qc + ")" -> 3*ql + 14; pg/sq: 3*ql + 15
-                bodyLen = bodyLen + ql * 3 + (my ? 14 : 15);
+                // my: qc + " = " + qc + " + VALUES(" + qc + ")" -> 3*ql + 14; pg: qc + " = " + qtbl + "." + qc + " + excluded." + qc
+                bodyLen = bodyLen + pgTblPrefixLen + ql * 3 + (my ? 14 : 15);
             } else {
                 int fnLen = md == 2 ? (isSqlite ? 3 : 8) : (isSqlite ? 3 : 5);
-                // qc + " = " + fn + "(" + qc + ", " + src + ")"
-                // my: 3*ql + fnLen + 15; pg/sq: 3*ql + fnLen + 16
-                bodyLen = bodyLen + ql * 3 + fnLen + (my ? 15 : 16);
+                // qc + " = " + fn + "(" + [qtbl.]qc + ", " + src + ")"
+                bodyLen = bodyLen + pgTblPrefixLen + ql * 3 + fnLen + (my ? 15 : 16);
             }
             n = n + 1;
         }
@@ -290,6 +290,8 @@ public class Insert {
         }
 
         bool isSqlite = p == DbProvider.SQLite;
+        bool pg = p == DbProvider.PostgreSQL || p == DbProvider.OpenGauss
+                  || p == DbProvider.Kingbase;
         int metaCount = this.meta.Cols.Count;
         int n = 0;
         for (int i = 0; i < metaCount; i = i + 1) {
@@ -316,6 +318,10 @@ public class Insert {
                     pos = pos + qLen;
                 }
             } else if (md == 1) {
+                if (pg) {
+                    pos = Insert.WriteQuoted(buf, bp, pos, p, this.tbl);
+                    buf[pos] = 46; pos = pos + 1;
+                }
                 NativeMemory.Copy(bp + (nint)pos, bp + (nint)qStart, qLen);
                 pos = pos + qLen;
                 if (my) {
@@ -343,6 +349,10 @@ public class Insert {
                     } else {
                         NativeMemory.Copy(bp + (nint)pos, (nint)"LEAST(", 6); pos = pos + 6;
                     }
+                }
+                if (pg) {
+                    pos = Insert.WriteQuoted(buf, bp, pos, p, this.tbl);
+                    buf[pos] = 46; pos = pos + 1;
                 }
                 NativeMemory.Copy(bp + (nint)pos, bp + (nint)qStart, qLen);
                 pos = pos + qLen;
@@ -428,6 +438,85 @@ public class Insert {
         return NativeMemory.GetString(bp, 0, len);
     }
 
+    public string Sql() { return this.sql; }
+
+    // SQL Server / DM 通用 MERGE INTO 语法生成（兼容普通覆盖、IfExistsDoNothing、SetIncr、SetMax、SetMin、多行批量）。
+    private string BuildMergeSql(int p, string[] colNames, int colCount, int rowCount) {
+        List<string> keys = this.conf;
+        if (keys.Count == 0) { keys = this.meta.PkCols(); }
+        if (keys.Count == 0) {
+            throw new Exception(this.meta.Entity + ": OnConflict needs key columns");
+        }
+        StringBuilder sb = new StringBuilder(256);
+        sb.Append("MERGE INTO ");
+        sb.Append(Dialect.QuoteIdentifier(p, this.tbl));
+        sb.Append(" AS t USING (VALUES ");
+        for (int r = 0; r < rowCount; r = r + 1) {
+            if (r > 0) { sb.Append(", "); }
+            sb.Append("(");
+            for (int c = 0; c < colCount; c = c + 1) {
+                if (c > 0) { sb.Append(", "); }
+                sb.Append("?");
+            }
+            sb.Append(")");
+        }
+        sb.Append(") AS s (");
+        for (int c = 0; c < colCount; c = c + 1) {
+            if (c > 0) { sb.Append(", "); }
+            sb.Append(Dialect.QuoteIdentifier(p, colNames[c]));
+        }
+        sb.Append(") ON ");
+        for (int i = 0; i < keys.Count; i = i + 1) {
+            if (i > 0) { sb.Append(" AND "); }
+            string qk = Dialect.QuoteIdentifier(p, keys[i]);
+            sb.Append("t."); sb.Append(qk); sb.Append(" = s."); sb.Append(qk);
+        }
+        if (!this.nop) {
+            bool hasAcc = this.acc.Count > 0;
+            bool hasGmx = this.gmx.Count > 0;
+            bool hasGmn = this.gmn.Count > 0;
+            StringBuilder upd = new StringBuilder(128);
+            int n = 0;
+            for (int c = 0; c < colCount; c = c + 1) {
+                string cn = colNames[c];
+                if (Dialect.Has(keys, cn)) { continue; }
+                string qc = Dialect.QuoteIdentifier(p, cn);
+                if (n > 0) { upd.Append(", "); }
+                if (hasAcc && Dialect.Has(this.acc, cn)) {
+                    upd.Append("t."); upd.Append(qc); upd.Append(" = t."); upd.Append(qc);
+                    upd.Append(" + s."); upd.Append(qc);
+                } else if (hasGmx && Dialect.Has(this.gmx, cn)) {
+                    upd.Append("t."); upd.Append(qc); upd.Append(" = CASE WHEN s."); upd.Append(qc);
+                    upd.Append(" > t."); upd.Append(qc); upd.Append(" THEN s."); upd.Append(qc);
+                    upd.Append(" ELSE t."); upd.Append(qc); upd.Append(" END");
+                } else if (hasGmn && Dialect.Has(this.gmn, cn)) {
+                    upd.Append("t."); upd.Append(qc); upd.Append(" = CASE WHEN s."); upd.Append(qc);
+                    upd.Append(" < t."); upd.Append(qc); upd.Append(" THEN s."); upd.Append(qc);
+                    upd.Append(" ELSE t."); upd.Append(qc); upd.Append(" END");
+                } else {
+                    upd.Append("t."); upd.Append(qc); upd.Append(" = s."); upd.Append(qc);
+                }
+                n = n + 1;
+            }
+            if (n > 0) {
+                sb.Append(" WHEN MATCHED THEN UPDATE SET ");
+                sb.Append(upd.ToString());
+            }
+        }
+        sb.Append(" WHEN NOT MATCHED THEN INSERT (");
+        for (int c = 0; c < colCount; c = c + 1) {
+            if (c > 0) { sb.Append(", "); }
+            sb.Append(Dialect.QuoteIdentifier(p, colNames[c]));
+        }
+        sb.Append(") VALUES (");
+        for (int c = 0; c < colCount; c = c + 1) {
+            if (c > 0) { sb.Append(", "); }
+            sb.Append("s."); sb.Append(Dialect.QuoteIdentifier(p, colNames[c]));
+        }
+        sb.Append(");");
+        return sb.ToString();
+    }
+
     // 动态列写入（指定行范围）：所有行按第一行的列形状对齐，缺的列写
     // NULL，值按列声明类型绑定。
     public int BuildDictsRange(int start, int count) {
@@ -457,34 +546,39 @@ public class Insert {
         }
         if (colCount == 0) { return 0; }
 
-        List<string> confKeys = null;
-        int[] confModes = null;
-        int confUpdates = 0;
-        int confLen = this.MeasureConflict(p, out confKeys, out confModes, out confUpdates);
+        string builtSql;
+        if (this.upsert && (p == DbProvider.SqlServer || p == DbProvider.DM)) {
+            builtSql = this.BuildMergeSql(p, colNames, colCount, count);
+        } else {
+            List<string> confKeys = null;
+            int[] confModes = null;
+            int confUpdates = 0;
+            int confLen = this.MeasureConflict(p, out confKeys, out confModes, out confUpdates);
 
-        int tblLen = Insert.QuotedLen(p, this.tbl, out tmpSimple);
-        long tupleLen64 = (long)colCount * 3L;
-        long tuplesLen64 = tupleLen64 + (long)(count - 1) * (tupleLen64 + 2L);
-        // "INSERT INTO " (12) + tbl + " (" (2) + cols + ") VALUES " (9) + tuples + conflict
-        long totalLen64 = 23L + (long)tblLen + (long)colsSqlLen + tuplesLen64 + (long)confLen;
-        if (totalLen64 > 2147483647L) { throw new ArgumentException("INSERT SQL buffer size overflow"); }
-        int totalLen = (int)totalLen64;
-        byte[] buf = new byte[totalLen];
-        nint bp = (nint)buf;
-        int pos = 0;
-        NativeMemory.Copy(bp, (nint)"INSERT INTO ", 12);
-        pos = 12;
-        pos = Insert.WriteQuoted(buf, bp, pos, p, this.tbl);
-        buf[pos] = 32; buf[pos + 1] = 40; pos = pos + 2;
-        for (int c = 0; c < colCount; c = c + 1) {
-            if (c > 0) { buf[pos] = 44; buf[pos + 1] = 32; pos = pos + 2; }
-            pos = Insert.WriteQuoted(buf, bp, pos, p, colNames[c]);
-        }
-        NativeMemory.Copy(bp + (nint)pos, (nint)") VALUES ", 9);
-        pos = pos + 9;
-        pos = Insert.WriteValueTuples(buf, bp, pos, colCount, count);
-        if (confLen > 0) {
-            pos = this.WriteConflict(buf, bp, pos, p, confKeys, confModes, confUpdates);
+            int tblLen = Insert.QuotedLen(p, this.tbl, out tmpSimple);
+            long tupleLen64 = (long)colCount * 3L;
+            long tuplesLen64 = tupleLen64 + (long)(count - 1) * (tupleLen64 + 2L);
+            long totalLen64 = 23L + (long)tblLen + (long)colsSqlLen + tuplesLen64 + (long)confLen;
+            if (totalLen64 > 2147483647L) { throw new ArgumentException("INSERT SQL buffer size overflow"); }
+            int totalLen = (int)totalLen64;
+            byte[] buf = new byte[totalLen];
+            nint bp = (nint)buf;
+            int pos = 0;
+            NativeMemory.Copy(bp, (nint)"INSERT INTO ", 12);
+            pos = 12;
+            pos = Insert.WriteQuoted(buf, bp, pos, p, this.tbl);
+            buf[pos] = 32; buf[pos + 1] = 40; pos = pos + 2;
+            for (int c = 0; c < colCount; c = c + 1) {
+                if (c > 0) { buf[pos] = 44; buf[pos + 1] = 32; pos = pos + 2; }
+                pos = Insert.WriteQuoted(buf, bp, pos, p, colNames[c]);
+            }
+            NativeMemory.Copy(bp + (nint)pos, (nint)") VALUES ", 9);
+            pos = pos + 9;
+            pos = Insert.WriteValueTuples(buf, bp, pos, colCount, count);
+            if (confLen > 0) {
+                pos = this.WriteConflict(buf, bp, pos, p, confKeys, confModes, confUpdates);
+            }
+            builtSql = NativeMemory.GetString(bp, 0, pos);
         }
 
         DbParams ps = new DbParams();
@@ -513,7 +607,7 @@ public class Insert {
                 }
             }
         }
-        this.sql = NativeMemory.GetString(bp, 0, pos);
+        this.sql = builtSql;
         this.bound = ps;
         return 1;
     }
@@ -530,39 +624,47 @@ public class Insert {
         int colCount = cols.Count;
         if (colCount == 0) { return 0; }
         int p = this.Provider();
-        bool tmpSimple = false;
-        int colsSqlLen = 0;
-        for (int c = 0; c < colCount; c = c + 1) {
-            if (c > 0) { colsSqlLen = colsSqlLen + 2; }
-            colsSqlLen = colsSqlLen + Insert.QuotedLen(p, cols[c].Col, out tmpSimple);
-        }
-        List<string> confKeys = null;
-        int[] confModes = null;
-        int confUpdates = 0;
-        int confLen = this.MeasureConflict(p, out confKeys, out confModes, out confUpdates);
+        string builtSql;
+        if (this.upsert && (p == DbProvider.SqlServer || p == DbProvider.DM)) {
+            string[] colNames = new string[colCount];
+            for (int c = 0; c < colCount; c = c + 1) { colNames[c] = cols[c].Col; }
+            builtSql = this.BuildMergeSql(p, colNames, colCount, count);
+        } else {
+            bool tmpSimple = false;
+            int colsSqlLen = 0;
+            for (int c = 0; c < colCount; c = c + 1) {
+                if (c > 0) { colsSqlLen = colsSqlLen + 2; }
+                colsSqlLen = colsSqlLen + Insert.QuotedLen(p, cols[c].Col, out tmpSimple);
+            }
+            List<string> confKeys = null;
+            int[] confModes = null;
+            int confUpdates = 0;
+            int confLen = this.MeasureConflict(p, out confKeys, out confModes, out confUpdates);
 
-        int tblLen = Insert.QuotedLen(p, this.tbl, out tmpSimple);
-        long tupleLen64 = (long)colCount * 3L;
-        long tuplesLen64 = tupleLen64 + (long)(count - 1) * (tupleLen64 + 2L);
-        long totalLen64 = 23L + (long)tblLen + (long)colsSqlLen + tuplesLen64 + (long)confLen;
-        if (totalLen64 > 2147483647L) { throw new ArgumentException("INSERT SQL buffer size overflow"); }
-        int totalLen = (int)totalLen64;
-        byte[] buf = new byte[totalLen];
-        nint bp = (nint)buf;
-        int pos = 0;
-        NativeMemory.Copy(bp, (nint)"INSERT INTO ", 12);
-        pos = 12;
-        pos = Insert.WriteQuoted(buf, bp, pos, p, this.tbl);
-        buf[pos] = 32; buf[pos + 1] = 40; pos = pos + 2;
-        for (int c = 0; c < colCount; c = c + 1) {
-            if (c > 0) { buf[pos] = 44; buf[pos + 1] = 32; pos = pos + 2; }
-            pos = Insert.WriteQuoted(buf, bp, pos, p, cols[c].Col);
-        }
-        NativeMemory.Copy(bp + (nint)pos, (nint)") VALUES ", 9);
-        pos = pos + 9;
-        pos = Insert.WriteValueTuples(buf, bp, pos, colCount, count);
-        if (confLen > 0) {
-            pos = this.WriteConflict(buf, bp, pos, p, confKeys, confModes, confUpdates);
+            int tblLen = Insert.QuotedLen(p, this.tbl, out tmpSimple);
+            long tupleLen64 = (long)colCount * 3L;
+            long tuplesLen64 = tupleLen64 + (long)(count - 1) * (tupleLen64 + 2L);
+            long totalLen64 = 23L + (long)tblLen + (long)colsSqlLen + tuplesLen64 + (long)confLen;
+            if (totalLen64 > 2147483647L) { throw new ArgumentException("INSERT SQL buffer size overflow"); }
+            int totalLen = (int)totalLen64;
+            byte[] buf = new byte[totalLen];
+            nint bp = (nint)buf;
+            int pos = 0;
+            NativeMemory.Copy(bp, (nint)"INSERT INTO ", 12);
+            pos = 12;
+            pos = Insert.WriteQuoted(buf, bp, pos, p, this.tbl);
+            buf[pos] = 32; buf[pos + 1] = 40; pos = pos + 2;
+            for (int c = 0; c < colCount; c = c + 1) {
+                if (c > 0) { buf[pos] = 44; buf[pos + 1] = 32; pos = pos + 2; }
+                pos = Insert.WriteQuoted(buf, bp, pos, p, cols[c].Col);
+            }
+            NativeMemory.Copy(bp + (nint)pos, (nint)") VALUES ", 9);
+            pos = pos + 9;
+            pos = Insert.WriteValueTuples(buf, bp, pos, colCount, count);
+            if (confLen > 0) {
+                pos = this.WriteConflict(buf, bp, pos, p, confKeys, confModes, confUpdates);
+            }
+            builtSql = NativeMemory.GetString(bp, 0, pos);
         }
 
         DbParams ps = new DbParams();
@@ -572,7 +674,7 @@ public class Insert {
                 this.rows.BindCol(rowIdx, cols[k], ps);
             }
         }
-        this.sql = NativeMemory.GetString(bp, 0, pos);
+        this.sql = builtSql;
         this.bound = ps;
         return 1;
     }
@@ -705,16 +807,103 @@ public class Insert {
         return await this.ExecuteRowsAsync();
     }
 
+    private Col FindIdentityCol() {
+        if (this.meta == null) { return null; }
+        for (int i = 0; i < this.meta.Cols.Count; i = i + 1) {
+            Col c = this.meta.Cols[i];
+            if (c.IsIdent) { return c; }
+        }
+        return null;
+    }
+
+    // PostgreSQL/OpenGauss/Kingbase 使用单语句 INSERT ... RETURNING "id"，
+    // SQL Server 使用单语句 INSERT ... OUTPUT INSERTED.[id] VALUES (...)：
+    // 一次往返原子取回自增主键，彻底规避连接池会话切换导致的错 ID/串 ID。
+    private bool TryBuildAtomicIdentitySql(out string outSql) {
+        outSql = "";
+        if (this.upsert) { return false; }
+        int p = this.Provider();
+        bool pgRet = p == DbProvider.PostgreSQL || p == DbProvider.OpenGauss
+            || p == DbProvider.Kingbase;
+        bool msOut = p == DbProvider.SqlServer;
+        if (!pgRet && !msOut) { return false; }
+        Col idCol = this.FindIdentityCol();
+        if (idCol == null) { return false; }
+        int built = 0;
+        if (this.dicts.Count == 1) {
+            built = this.BuildDicts();
+        } else if (this.dicts.Count == 0 && this.RowCount() == 1) {
+            built = this.BuildRows();
+        } else {
+            return false;
+        }
+        if (built == 0 || this.sql.Length == 0) { return false; }
+        string qid = Dialect.QuoteIdentifier(p, idCol.Col);
+        if (pgRet) {
+            outSql = this.sql + " RETURNING " + qid;
+            return true;
+        }
+        int at = this.sql.IndexOf(") VALUES ");
+        if (at < 0) { return false; }
+        outSql = this.sql.Substring(0, at + 1) + " OUTPUT INSERTED." + qid + this.sql.Substring(at + 1);
+        return true;
+    }
+
     // 插入单行并取自增主键值（0 = 插入失败或无自增列）。
+    // 池化 ZanSql 在走会话级 LastId（MySQL/MariaDB/DM/SQLite）时钉死同一连接执行 INSERT + LastId，
+    // 杜绝连接池归还后落到其他会话导致返回 0 或串读并发请求 ID。
     public int ExecuteIdentity() {
+        IDbExecutor exec = this.RequireDb();
+        string atomicSql = "";
+        if (this.TryBuildAtomicIdentitySql(out atomicSql)) {
+            DbResult r = exec.Query(atomicSql, this.bound);
+            if (r == null || r.RowCount() == 0) { return 0; }
+            return r.GetInt(0, 0);
+        }
+        ZanSql pooled = exec as ZanSql;
+        if (pooled != null && pooled.conn == null && pooled.pool != null) {
+            IDbConnection c = pooled.pool.TryAcquire();
+            if (c == null) { throw new Exception("ZanSql: db pool exhausted"); }
+            IDbExecutor prev = this.db;
+            this.db = c;
+            try {
+                if (this.ExecuteAffrows() == 0) { return 0; }
+                return Dialect.LastId(c);
+            } finally {
+                this.db = prev;
+                pooled.pool.Release(c);
+            }
+        }
         if (this.ExecuteAffrows() == 0) { return 0; }
-        return Dialect.LastId(this.db);
+        return Dialect.LastId(exec);
     }
 
     // 异步插入并取自增主键值。
     public async int ExecuteIdentityAsync() {
-        int n = await this.ExecuteAffrowsAsync();
-        if (n == 0) { return 0; }
-        return await Dialect.LastIdAsync(this.db);
+        IDbExecutor exec = this.RequireDb();
+        string atomicSql = "";
+        if (this.TryBuildAtomicIdentitySql(out atomicSql)) {
+            DbResult r = await exec.QueryAsync(atomicSql, this.bound);
+            if (r == null || r.RowCount() == 0) { return 0; }
+            return r.GetInt(0, 0);
+        }
+        ZanSql pooled = exec as ZanSql;
+        if (pooled != null && pooled.conn == null && pooled.pool != null) {
+            IDbConnection c = await pooled.pool.AcquireAsync();
+            if (c == null) { throw new Exception("ZanSql: db pool exhausted"); }
+            IDbExecutor prev = this.db;
+            this.db = c;
+            try {
+                int n = await this.ExecuteAffrowsAsync();
+                if (n == 0) { return 0; }
+                return await Dialect.LastIdAsync(c);
+            } finally {
+                this.db = prev;
+                pooled.pool.Release(c);
+            }
+        }
+        int aff = await this.ExecuteAffrowsAsync();
+        if (aff == 0) { return 0; }
+        return await Dialect.LastIdAsync(exec);
     }
 }
