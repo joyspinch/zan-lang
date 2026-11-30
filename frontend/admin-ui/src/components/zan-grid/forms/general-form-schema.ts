@@ -1,5 +1,6 @@
 import type { ZanFormData, ZanFormSchema } from 'zan-admin-form/naive';
 import type { FormConfig, FormItem } from '@/typings/form';
+import { matchesConditionRules } from '../protocol-normalizer';
 import {
   SYSTEM_FIELD_NAMES,
   buildZanFormFields,
@@ -323,3 +324,88 @@ export function normalizeFormSubmitData(
 
   return submitData;
 }
+
+export function applyDynamicFieldRules(schema: ZanFormSchema, values: Record<string, any>): ZanFormSchema {
+  const fields = collectAllSchemaFields(schema);
+  const hasDynamicRules = fields.some(
+    (f: any) => (Array.isArray(f?.optionsWhen) && f.optionsWhen.length > 0) || (Array.isArray(f?.propsWhen) && f.propsWhen.length > 0)
+  );
+  if (!hasDynamicRules) return schema;
+
+  const nextSchema = cloneFormValue(schema) || { sections: [] };
+
+  const patchFields = (list?: any[]): any[] => {
+    if (!Array.isArray(list)) return [];
+    return list.map(rawField => {
+      if (!rawField || typeof rawField !== 'object') return rawField;
+      let field = { ...rawField };
+
+      const optionsWhen = Array.isArray(field.optionsWhen) ? field.optionsWhen : [];
+      if (optionsWhen.length > 0) {
+        const matchedOpt = optionsWhen.find((rule: any) => matchesConditionRules(values, rule?.when));
+        if (matchedOpt && Array.isArray(matchedOpt.options)) {
+          field.options = matchedOpt.options.map((opt: any) => ({
+            label: String(opt?.label ?? opt?.Label ?? opt?.name ?? opt?.value ?? ''),
+            value: opt?.value ?? opt?.Value ?? '',
+            disabled: Boolean(opt?.disabled),
+            fields: opt?.fields,
+            sections: opt?.sections
+          }));
+        }
+      }
+
+      const propsWhen = Array.isArray(field.propsWhen) ? field.propsWhen : [];
+      if (propsWhen.length > 0) {
+        propsWhen.forEach((rule: any) => {
+          if (!matchesConditionRules(values, rule?.when)) return;
+          if (rule.props && typeof rule.props === 'object') {
+            field.props = { ...(field.props || {}), ...rule.props };
+          }
+          if (rule.label !== undefined) field.label = String(rule.label);
+          if (rule.placeholder !== undefined) field.placeholder = String(rule.placeholder);
+          if (rule.help !== undefined) field.help = String(rule.help);
+        });
+      }
+
+      if (Array.isArray(field.options)) {
+        field.options = field.options.map((opt: any) => ({
+          ...opt,
+          ...(Array.isArray(opt?.fields) ? { fields: patchFields(opt.fields) } : {}),
+          ...(Array.isArray(opt?.sections)
+            ? { sections: opt.sections.map((sec: any) => ({ ...sec, fields: patchFields(sec.fields) })) }
+            : {})
+        }));
+      }
+      if (Array.isArray(field.children)) {
+        field.children = field.children.map((br: any) => ({
+          ...br,
+          ...(Array.isArray(br?.fields) ? { fields: patchFields(br.fields) } : {}),
+          ...(Array.isArray(br?.sections)
+            ? { sections: br.sections.map((sec: any) => ({ ...sec, fields: patchFields(sec.fields) })) }
+            : {})
+        }));
+      }
+
+      return field;
+    });
+  };
+
+  if (nextSchema.sections?.length) {
+    nextSchema.sections = nextSchema.sections.map(sec => ({
+      ...sec,
+      fields: patchFields(sec.fields)
+    }));
+  }
+  if (nextSchema.tabs?.length) {
+    nextSchema.tabs = nextSchema.tabs.map(tab => ({
+      ...tab,
+      sections: (tab.sections || []).map(sec => ({
+        ...sec,
+        fields: patchFields(sec.fields)
+      }))
+    }));
+  }
+
+  return nextSchema;
+}
+

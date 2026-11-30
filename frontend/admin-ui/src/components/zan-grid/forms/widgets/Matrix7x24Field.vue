@@ -30,19 +30,34 @@ const DAY_LABELS = ['周一', '周二', '周三', '周四', '周五', '周六', 
 const HOURS = Array.from({ length: 24 }, (_, i) => i);
 
 const cfg = computed<Record<string, any>>(() => (props.field?.props || {}) as Record<string, any>);
-const steps = computed<number[]>(() =>
-  Array.isArray(cfg.value.steps) && cfg.value.steps.length > 0 ? cfg.value.steps.map(Number) : [0, 50, 100, 120, 150]
-);
+const binaryOnly = computed(() => Boolean(cfg.value.binaryOnly));
+const maxValue = computed(() => {
+  if (binaryOnly.value) return 100;
+  const mv = Number(cfg.value.maxValue ?? 500);
+  return Number.isFinite(mv) && mv > 0 ? mv : 500;
+});
+const steps = computed<number[]>(() => {
+  if (binaryOnly.value) return [0, 100];
+  return Array.isArray(cfg.value.steps) && cfg.value.steps.length > 0 ? cfg.value.steps.map(Number) : [0, 50, 100, 120, 150];
+});
 const defaultCell = computed(() => Number(cfg.value.defaultValue ?? 100));
 
+function normalizeVal(val: number): number {
+  const n = Number(val);
+  if (binaryOnly.value) return n < 100 ? 0 : 100;
+  if (!Number.isFinite(n)) return defaultCell.value;
+  return Math.max(0, Math.min(maxValue.value, Math.round(n)));
+}
+
 function makeEmptyMatrix(fill = defaultCell.value): number[][] {
-  return Array.from({ length: 7 }, () => Array.from({ length: 24 }, () => fill));
+  const v = normalizeVal(fill);
+  return Array.from({ length: 7 }, () => Array.from({ length: 24 }, () => v));
 }
 
 const matrix = computed<number[][]>(() => {
   const raw = props.modelValue;
   if (Array.isArray(raw) && raw.length === 7 && Array.isArray(raw[0])) {
-    return raw.map(row => Array.from({ length: 24 }, (_, h) => Number(row[h] ?? defaultCell.value)));
+    return raw.map(row => Array.from({ length: 24 }, (_, h) => normalizeVal(Number(row[h] ?? defaultCell.value))));
   }
   return makeEmptyMatrix();
 });
@@ -97,9 +112,10 @@ function applyBatchFill() {
   const s = Math.max(0, Math.min(23, Number(startHour.value || 0)));
   const e = Math.max(s, Math.min(23, Number(endHour.value ?? 23)));
   const next = matrix.value.map(r => [...r]);
+  const v = normalizeVal(Number(fillValue.value ?? 100));
   days.forEach(d => {
     for (let h = s; h <= e; h += 1) {
-      next[d][h] = Number(fillValue.value ?? 100);
+      next[d][h] = v;
     }
   });
   updateMatrix(next);
@@ -107,15 +123,16 @@ function applyBatchFill() {
 
 function applyPreset(preset: MatrixPreset) {
   if (preset.matrix && preset.matrix.length === 7) {
-    updateMatrix(preset.matrix.map(r => [...r]));
+    updateMatrix(preset.matrix.map(r => r.map(normalizeVal)));
     return;
   }
   const next = makeEmptyMatrix();
   (preset.fill || []).forEach(rule => {
+    const v = normalizeVal(rule.value);
     rule.days.forEach(d => {
       if (d < 0 || d > 6) return;
       for (let h = Math.max(0, rule.startHour); h <= Math.min(23, rule.endHour); h += 1) {
-        next[d][h] = rule.value;
+        next[d][h] = v;
       }
     });
   });
@@ -165,7 +182,15 @@ function cellStyle(val: number) {
       <span>至</span>
       <NInputNumber v-model:value="endHour" size="tiny" :min="0" :max="23" style="width: 78px" :disabled="disabled || readonly" />
       <span>时，设为</span>
-      <NInputNumber v-model:value="fillValue" size="tiny" :min="0" :max="500" style="width: 86px" :disabled="disabled || readonly" />
+      <NInputNumber
+        v-model:value="fillValue"
+        size="tiny"
+        :min="0"
+        :max="maxValue"
+        :step="binaryOnly ? 100 : 10"
+        style="width: 86px"
+        :disabled="disabled || readonly"
+      />
       <NButton size="tiny" type="primary" :disabled="disabled || readonly" @click="applyBatchFill">批量填充</NButton>
     </div>
 

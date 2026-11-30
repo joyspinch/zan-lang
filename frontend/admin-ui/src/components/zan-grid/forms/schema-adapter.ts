@@ -22,7 +22,25 @@ export type LegacyFormItem = Omit<FormItem, 'children'> & {
   DisabledWhen?: ZanFormField['disabledWhen'];
   ReadonlyWhen?: ZanFormField['readonlyWhen'];
   RequiredWhen?: ZanFormField['requiredWhen'];
+  OptionsWhen?: Array<{ when: ZanFormField['visibleWhen']; options: SelectOption[] }>;
+  optionsWhen?: Array<{ when: ZanFormField['visibleWhen']; options: SelectOption[] }>;
+  PropsWhen?: Array<{
+    when: ZanFormField['visibleWhen'];
+    props?: Record<string, unknown>;
+    label?: string;
+    placeholder?: string;
+    help?: string;
+  }>;
+  propsWhen?: Array<{
+    when: ZanFormField['visibleWhen'];
+    props?: Record<string, unknown>;
+    label?: string;
+    placeholder?: string;
+    help?: string;
+  }>;
   CustomType?: string;
+  Help?: string;
+  help?: string;
   Children?: ZanFormField['children'];
   children?: ZanFormField['children'] | FormItem[];
 };
@@ -188,6 +206,9 @@ export function normalizeLegacyFormItem(item: LegacyFormItem): FormItem {
     disabledWhen: pickDefined(item.disabledWhen, item.DisabledWhen),
     readonlyWhen: pickDefined(item.readonlyWhen, item.ReadonlyWhen),
     requiredWhen: pickDefined(item.requiredWhen, item.RequiredWhen),
+    optionsWhen: pickDefined(item.optionsWhen, item.OptionsWhen),
+    propsWhen: pickDefined(item.propsWhen, item.PropsWhen),
+    help: pickDefined(item.help, item.Help),
     customType: pickDefined(item.customType, item.CustomType) as string | undefined,
     children: pickDefined(item.children, item.Children) as any
   } as FormItem & { children?: ZanFormField['children'] };
@@ -455,6 +476,7 @@ export function buildZanFormFields(
       span: item.span || 12,
       defaultValue: normalizeFieldValue(item, item.defaultValue) as ZanFormField['defaultValue'],
       placeholder: defaultPlaceholder,
+      help: (item as any).help,
       required,
       disabled: forceDisabled || item.disabled,
       readonly: forceReadonly || item.readonly,
@@ -462,6 +484,8 @@ export function buildZanFormFields(
       disabledWhen: item.disabledWhen,
       readonlyWhen: item.readonlyWhen,
       requiredWhen: item.requiredWhen,
+      optionsWhen: cloneFormValue((item as any).optionsWhen),
+      propsWhen: cloneFormValue((item as any).propsWhen),
       rules: item.rules?.map(rule => ({
         required: rule.required,
         message: rule.message,
@@ -477,6 +501,6 @@ export function buildZanFormFields(
           ? normalizeComponentName(item.component)
           : undefined),
       children: Array.isArray((item as any).children) ? cloneFormValue((item as any).children) : undefined
-    } satisfies ZanFormField;
+    } as ZanFormField;
   });
 }

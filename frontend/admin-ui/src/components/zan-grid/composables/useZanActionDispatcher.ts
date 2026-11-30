@@ -20,7 +20,7 @@ const IframeModal = defineAsyncComponent(() => import('../forms/IframeModal.vue'
 const SubTableModal = defineAsyncComponent(() => import('../forms/SubTableModal.vue'));
 const PickerModal = defineAsyncComponent(() => import('../forms/PickerModal.vue'));
 
-export type ShellActionMode = 'confirm' | 'detail' | 'iframe' | 'navigate' | 'picker' | 'download' | 'form';
+export type ShellActionMode = 'confirm' | 'detail' | 'iframe' | 'navigate' | 'picker' | 'download' | 'switchtab' | 'form';
 
 export interface UseZanActionDispatcherOptions {
   openNaiveLayer: (options: any) => any;
@@ -42,6 +42,7 @@ export interface UseZanActionDispatcherOptions {
   leftPanelSelectedValue: Ref<string | number | null>;
   refreshLeftPanel: () => void;
   refreshTable: () => void;
+  onSwitchTab?: (targetTab: string, nextParams: Record<string, any>) => void;
 }
 
 export function resolveActionMode(action: string, item: any = {}): ShellActionMode {
@@ -53,6 +54,7 @@ export function resolveActionMode(action: string, item: any = {}): ShellActionMo
     explicitMode === 'navigate' ||
     explicitMode === 'picker' ||
     explicitMode === 'download' ||
+    explicitMode === 'switchtab' ||
     explicitMode === 'form'
   ) {
     return explicitMode;
@@ -60,6 +62,7 @@ export function resolveActionMode(action: string, item: any = {}): ShellActionMo
 
   const normalizedAction = String(action || item?.Action || '').trim().toLowerCase();
   if (normalizedAction.startsWith(NAVIGATE_ACTION_PREFIX)) return 'navigate';
+  if (normalizedAction === 'switchtab') return 'switchtab';
   if (
     normalizedAction === 'delete' ||
     normalizedAction === 'deleteform' ||
@@ -103,6 +106,18 @@ export function useZanActionDispatcher(options: UseZanActionDispatcherOptions) {
     }
     if (selectableRule && rawSelectedRows.length > selectedRows.length) {
       window.$message?.info(`已自动过滤 ${rawSelectedRows.length - selectedRows.length} 条不可操作记录`);
+    }
+
+    if (mode === 'switchtab') {
+      const targetTab = String(item.targetTab || item.tab || '').trim();
+      const navParams =
+        item.argsTemplate || item.paramsMap
+          ? buildNavigateParams(item, selectedRows)
+          : {};
+      if (targetTab) {
+        options.onSwitchTab?.(targetTab, { ...(item.payload || {}), ...navParams });
+      }
+      return;
     }
 
     if (mode === 'download') {

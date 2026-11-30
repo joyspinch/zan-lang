@@ -22,6 +22,7 @@ import {
 } from './schema-adapter';
 import {
   type BatchRowsMeta,
+  applyDynamicFieldRules,
   buildFallbackFormConfig as buildFallbackConfig,
   buildLegacySchema as buildLegacyFormSchema,
   collectAllSchemaFields,
@@ -263,7 +264,7 @@ watch(
 );
 
 const formSchema = computed<ZanFormSchema>(() => {
-  const decorated = decorateSchemaLabels(schemaConfig.value);
+  const decorated = applyDynamicFieldRules(decorateSchemaLabels(schemaConfig.value), formModel.value);
   if (props.layerId) {
     return {
       ...decorated,

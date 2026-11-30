@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
-import { NButton, NDescriptions, NDescriptionsItem, NEmpty, NResult, NSpace, NSpin, NTag } from 'naive-ui';
+import { NButton, NDataTable, NDescriptions, NDescriptionsItem, NEmpty, NPopconfirm, NResult, NSpace, NSpin, NTag } from 'naive-ui';
 import { resolveCrudActionUrl } from '@/service/protocol';
 import { request } from '@/service/request';
 import { copyText } from '@/utils/clipboard';
 import { useDictStore } from '@/store/modules/dict';
 import { getDictColor } from '@/utils/dictColor';
+import { normalizeSummaryCards, type SummaryCardItem } from '../protocol-normalizer';
 
 interface DetailItem {
   label: string;
@@ -21,6 +22,23 @@ interface DetailSection {
   items: DetailItem[];
 }
 
+interface DetailTableSpec {
+  title?: string;
+  columns: Array<{ title: string; key: string; width?: number }>;
+  rows: any[];
+  emptyText?: string;
+}
+
+interface DetailActionSpec {
+  label: string;
+  url: string;
+  method?: 'get' | 'post';
+  type?: 'default' | 'primary' | 'info' | 'success' | 'warning' | 'error';
+  confirm?: string;
+  payload?: Record<string, any>;
+  closeOnSuccess?: boolean;
+}
+
 interface Props {
   apiObj: string;
   title?: string;
@@ -28,6 +46,7 @@ interface Props {
   chooseRow?: any[];
   columns?: any[];
   onClose?: () => void;
+  onRefresh?: () => void;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -35,11 +54,13 @@ const props = withDefaults(defineProps<Props>(), {
   data: () => ({}),
   chooseRow: () => [],
   columns: () => [],
-  onClose: () => {}
+  onClose: () => {},
+  onRefresh: () => {}
 });
 
 const dictStore = useDictStore();
 const loading = ref(false);
+const actionBusy = ref('');
 const error = ref('');
 const remoteDetail = ref<any>(null);
 
@@ -175,6 +196,68 @@ const sections = computed<DetailSection[]>(() => {
   return [{ title: '', columns: 2, items }];
 });
 
+const summaryCards = computed<SummaryCardItem[]>(() => {
+  const payload = remoteDetail.value;
+  if (!payload || typeof payload !== 'object') return [];
+  return normalizeSummaryCards(payload.summary ?? payload.Summary);
+});
+
+const detailTables = computed<DetailTableSpec[]>(() => {
+  const payload = remoteDetail.value;
+  if (!payload || typeof payload !== 'object') return [];
+  const raw = Array.isArray(payload.tables) ? payload.tables : payload.table ? [payload.table] : [];
+  return raw
+    .filter((t: any) => t && typeof t === 'object')
+    .map((t: any) => ({
+      title: t.title ? String(t.title) : undefined,
+      columns: Array.isArray(t.columns)
+        ? t.columns.map((c: any) => ({
+            title: String(c.title || c.headerName || c.label || c.key || c.field || ''),
+            key: String(c.key || c.field || c.prop || ''),
+            width: c.width ? Number(c.width) : undefined
+          }))
+        : [],
+      rows: Array.isArray(t.rows) ? t.rows : Array.isArray(t.data) ? t.data : [],
+      emptyText: t.emptyText ? String(t.emptyText) : '暂无数据'
+    }));
+});
+
+const detailActions = computed<DetailActionSpec[]>(() => {
+  const payload = remoteDetail.value;
+  const fromPayload = payload && typeof payload === 'object' && Array.isArray(payload.actions) ? payload.actions : [];
+  const fromConfig = Array.isArray(props.data?.actions) ? props.data.actions : [];
+  return [...fromPayload, ...fromConfig].filter((a: any) => a && a.label && a.url);
+});
+
+async function runDetailAction(act: DetailActionSpec) {
+  if (actionBusy.value) return;
+  actionBusy.value = act.label;
+  try {
+    const row = props.chooseRow?.[0] || {};
+    const url = resolveCrudActionUrl(props.apiObj, act.url);
+    const method = (act.method || 'post').toLowerCase() as 'get' | 'post';
+    const body = { ...(row.id !== undefined ? { id: row.id } : {}), ...(act.payload || {}) };
+    const res =
+      method === 'get'
+        ? await request<any>({ url, method: 'get', params: body })
+        : await request<any>({ url, method: 'post', data: body });
+    if (res?.error) {
+      const msg = (res.error as any)?.response?.data?.msg || res.error.message || `${act.label}失败`;
+      window.$message?.error(msg);
+      return;
+    }
+    window.$message?.success((res?.data as any)?.msg || `${act.label}成功`);
+    props.onRefresh?.();
+    if (act.closeOnSuccess) {
+      props.onClose?.();
+    } else {
+      await loadRemoteDetail();
+    }
+  } finally {
+    actionBusy.value = '';
+  }
+}
+
 async function copyJson() {
   const source = remoteDetail.value ?? props.chooseRow?.[0] ?? {};
   const ok = await copyText(JSON.stringify(source, null, 2));
@@ -224,10 +307,23 @@ onMounted(() => {
     <div v-else-if="error" class="detail-center">
       <NResult status="error" :title="error" />
     </div>
-    <div v-else-if="sections.length === 0" class="detail-center">
+    <div v-else-if="sections.length === 0 && summaryCards.length === 0 && detailTables.length === 0" class="detail-center">
       <NEmpty description="暂无详情数据" />
     </div>
     <div v-else class="detail-body">
+      <div v-if="summaryCards.length > 0" class="grid grid-cols-2 sm:grid-cols-4 gap-8px">
+        <div
+          v-for="(card, cIdx) in summaryCards"
+          :key="cIdx"
+          class="rounded-6px border border-[var(--n-border-color)] px-10px py-8px"
+        >
+          <div class="text-11px opacity-65">{{ card.label }}</div>
+          <div class="text-16px font-600 tabular-nums mt-2px">
+            {{ card.value }}<span v-if="card.suffix" class="text-11px opacity-70 ml-2px">{{ card.suffix }}</span>
+          </div>
+        </div>
+      </div>
+
       <div v-for="(section, sIdx) in sections" :key="sIdx" class="detail-section">
         <div v-if="section.title" class="section-title">{{ section.title }}</div>
         <NDescriptions bordered label-placement="left" :column="section.columns || 2" size="small">
@@ -249,10 +345,40 @@ onMounted(() => {
           </NDescriptionsItem>
         </NDescriptions>
       </div>
+
+      <div v-for="(tbl, tIdx) in detailTables" :key="`tbl_${tIdx}`" class="detail-section">
+        <div v-if="tbl.title" class="section-title">{{ tbl.title }}</div>
+        <NDataTable
+          size="small"
+          :bordered="true"
+          :columns="tbl.columns"
+          :data="tbl.rows"
+          :max-height="260"
+        />
+      </div>
     </div>
 
     <div class="detail-footer">
       <NSpace>
+        <template v-for="(act, aIdx) in detailActions" :key="`dact_${aIdx}`">
+          <NPopconfirm v-if="act.confirm" @positive-click="runDetailAction(act)">
+            <template #trigger>
+              <NButton size="small" :type="act.type || 'primary'" :loading="actionBusy === act.label">
+                {{ act.label }}
+              </NButton>
+            </template>
+            {{ act.confirm }}
+          </NPopconfirm>
+          <NButton
+            v-else
+            size="small"
+            :type="act.type || 'primary'"
+            :loading="actionBusy === act.label"
+            @click="runDetailAction(act)"
+          >
+            {{ act.label }}
+          </NButton>
+        </template>
         <NButton size="small" @click="copyJson">复制 JSON</NButton>
         <NButton type="primary" size="small" @click="onClose?.()">关闭</NButton>
       </NSpace>

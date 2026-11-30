@@ -38,6 +38,8 @@ export interface NormalizedTableConf {
   showPages: boolean;
   pageSize: number;
   pageSizes: string;
+  rowHeight: number;
+  sharedFilterFields: string[];
   TreeData: boolean;
   import: boolean;
   export: boolean;
@@ -137,6 +139,15 @@ export function normalizeHeaderCharts(raw: unknown): HeaderChartSpec[] {
     });
 }
 
+export interface ConditionRule {
+  field: string;
+  equals?: any;
+  notEquals?: any;
+  in?: any[];
+  notIn?: any[];
+  exists?: boolean;
+}
+
 export function matchesRowSelectableRule(row: Record<string, any> | null | undefined, rule?: RowSelectableRule | null): boolean {
   if (!rule || !rule.field) return true;
   if (!row || typeof row !== 'object') return false;
@@ -148,9 +159,33 @@ export function matchesRowSelectableRule(row: Record<string, any> | null | undef
   return true;
 }
 
+export function matchesConditionRules(
+  data: Record<string, any> | null | undefined,
+  rules?: ConditionRule | ConditionRule[] | null
+): boolean {
+  if (!rules) return true;
+  const list = Array.isArray(rules) ? rules : [rules];
+  if (list.length === 0) return true;
+  const record = data && typeof data === 'object' ? data : {};
+  return list.every(rule => {
+    if (!rule || !rule.field) return true;
+    const val = record[rule.field];
+    if (typeof rule.exists === 'boolean') {
+      const exists = val !== undefined && val !== null && val !== '';
+      if (exists !== rule.exists) return false;
+    }
+    if ('equals' in rule && rule.equals !== undefined && String(val) !== String(rule.equals)) return false;
+    if ('notEquals' in rule && rule.notEquals !== undefined && String(val) === String(rule.notEquals)) return false;
+    if (Array.isArray(rule.in) && !rule.in.some(item => String(item) === String(val))) return false;
+    if (Array.isArray(rule.notIn) && rule.notIn.some(item => String(item) === String(val))) return false;
+    return true;
+  });
+}
+
 export function normalizeTableConfResponse(rawData: any): NormalizedTableSchema {
   const data = (rawData && typeof rawData === 'object' ? rawData : {}) as Record<string, any>;
   const confData = data.Conf ?? data.conf;
+  const rawShared = confData?.sharedFilterFields ?? confData?.SharedFilterFields ?? data.sharedFilterFields ?? data.SharedFilterFields;
 
   const conf: NormalizedTableConf | null = confData
     ? {
@@ -159,6 +194,8 @@ export function normalizeTableConfResponse(rawData: any): NormalizedTableSchema 
         pageSizes: Array.isArray(confData.pageSizes)
           ? confData.pageSizes.join(',')
           : String(confData.pageSizes || '10,20,50,100'),
+        rowHeight: Math.max(28, Number(confData.rowHeight ?? confData.RowHeight) || 36),
+        sharedFilterFields: Array.isArray(rawShared) ? rawShared.map((f: any) => String(f)).filter(Boolean) : [],
         TreeData: Boolean(confData.TreeData === 1 || confData.TreeData === true || confData.treeData === true),
         import: Boolean(confData.import),
         export: Boolean(confData.export),

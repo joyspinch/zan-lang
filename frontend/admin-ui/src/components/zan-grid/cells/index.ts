@@ -1,9 +1,10 @@
 import { defineComponent, h, markRaw } from 'vue';
-import { NButton, NDropdown, NPopconfirm, NSpace, NSwitch, NTag } from 'naive-ui';
+import { NButton, NDropdown, NPopconfirm, NProgress, NSpace, NSwitch, NTag } from 'naive-ui';
 import { useDictStore } from '@/store/modules/dict';
 import { getDictColor } from '@/utils/dictColor';
 import SvgIcon from '@/components/custom/svg-icon.vue';
 import { getButtonType } from '../column-helpers';
+import { matchesConditionRules } from '../protocol-normalizer';
 
 export const ActionButtonsCell = markRaw(
   defineComponent({
@@ -28,18 +29,20 @@ export const ActionButtonsCell = markRaw(
           NSpace,
           { size: 4 },
           () =>
-            cellProps.buttons.map((button, index) =>
-              h(
-                NButton,
-                {
-                  key: `${button.Action || button.Name || index}`,
-                  size: 'tiny',
-                  type: getButtonType(button.Type),
-                  onClick: () => cellProps.onAction(button, cellProps.row)
-                },
-                () => button.Name || button.Action || `操作${index + 1}`
+            cellProps.buttons
+              .filter(btn => matchesConditionRules(cellProps.row as Record<string, any>, btn?.visibleWhen ?? btn?.VisibleWhen))
+              .map((button, index) =>
+                h(
+                  NButton,
+                  {
+                    key: `${button.Action || button.Name || index}`,
+                    size: 'tiny',
+                    type: getButtonType(button.Type),
+                    onClick: () => cellProps.onAction(button, cellProps.row)
+                  },
+                  () => button.Name || button.Action || `操作${index + 1}`
+                )
               )
-            )
         );
     }
   })
@@ -191,7 +194,9 @@ export const InlineRowActionsCell = markRaw(
       };
 
       return () => {
-        const list = Array.isArray(cellProps.actions) ? cellProps.actions : [];
+        const list = (Array.isArray(cellProps.actions) ? cellProps.actions : []).filter(btn =>
+          matchesConditionRules(cellProps.row as Record<string, any>, btn?.visibleWhen ?? btn?.VisibleWhen)
+        );
         if (list.length === 0) return null;
 
         const primaryButtons = list.slice(0, 2);
@@ -354,3 +359,86 @@ export const RowLinksCell = markRaw(
     }
   })
 );
+
+export const MediaInfoCell = markRaw(
+  defineComponent({
+    name: 'ZanTableMediaInfoCell',
+    props: {
+      row: { type: Object, required: true },
+      title: { type: String, default: '' },
+      subtitle: { type: String, default: '' },
+      image: { type: String, default: '' },
+      badge: { type: String, default: '' },
+      badgeType: {
+        type: String as () => 'default' | 'primary' | 'info' | 'success' | 'warning' | 'error',
+        default: 'info'
+      }
+    },
+    setup(cellProps) {
+      return () => {
+        const hasImg = Boolean(cellProps.image && String(cellProps.image).trim());
+        return h('div', { class: 'flex items-center gap-8px min-w-0 py-2px' }, [
+          hasImg
+            ? h('img', {
+                src: cellProps.image,
+                alt: cellProps.title || 'media',
+                style: {
+                  width: '36px',
+                  height: '36px',
+                  objectFit: 'cover',
+                  borderRadius: '6px',
+                  flexShrink: '0',
+                  border: '1px solid rgba(128,128,128,0.16)'
+                }
+              })
+            : null,
+          h('div', { class: 'flex flex-col min-w-0 flex-1 leading-tight gap-2px' }, [
+            h('div', { class: 'flex items-center gap-6px min-w-0' }, [
+              h('span', { class: 'text-12px font-500 truncate' }, cellProps.title || '-'),
+              cellProps.badge
+                ? h(
+                    NTag,
+                    { size: 'tiny', type: cellProps.badgeType, bordered: false, class: 'shrink-0' },
+                    () => cellProps.badge
+                  )
+                : null
+            ]),
+            cellProps.subtitle
+              ? h('span', { class: 'text-11px text-gray-500 truncate tabular-nums' }, cellProps.subtitle)
+              : null
+          ])
+        ]);
+      };
+    }
+  })
+);
+
+export const ProgressCell = markRaw(
+  defineComponent({
+    name: 'ZanTableProgressCell',
+    props: {
+      value: { type: [Number, String], default: 0 },
+      status: {
+        type: String as () => 'default' | 'success' | 'warning' | 'error' | 'info',
+        default: 'info'
+      }
+    },
+    setup(cellProps) {
+      return () => {
+        const pct = Math.max(0, Math.min(100, Math.round(Number(cellProps.value) || 0)));
+        return h('div', { class: 'flex items-center gap-8px w-full' }, [
+          h(NProgress, {
+            type: 'line',
+            percentage: pct,
+            status: cellProps.status,
+            showIndicator: false,
+            height: 6,
+            style: { flex: '1' }
+          }),
+          h('span', { class: 'text-11px tabular-nums opacity-75 shrink-0' }, `${pct}%`)
+        ]);
+      };
+    }
+  })
+);
+

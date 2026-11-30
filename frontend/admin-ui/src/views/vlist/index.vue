@@ -6,6 +6,7 @@ import { listConfAsync } from '@/service/api/common';
 import { useShellStore } from '@/store/modules/shell';
 
 const ZanTable = defineAsyncComponent(() => import('@/components/zan-grid/ZanTable.vue'));
+const BiDashboardPage = defineAsyncComponent(() => import('@/components/zan-grid/BiDashboardPage.vue'));
 const DynamicFormPage = defineAsyncComponent(() => import('@/components/zan-grid/DynamicFormPage.vue'));
 const MediaGalleryPage = defineAsyncComponent(() => import('@/components/zan-grid/MediaGalleryPage.vue'));
 const DynamicDashboardPage = defineAsyncComponent(() => import('@/components/zan-grid/DynamicDashboardPage.vue'));
@@ -128,6 +129,11 @@ const handleDataReload = (_tableData: any[]) => {};
         :prefetched-conf="pageConf"
         @data-change="handleDataChange"
         @data-reload="handleDataReload"
+      />
+      <BiDashboardPage
+        v-else-if="pageType === 'bi'"
+        :api-obj="apiObj"
+        :conf="pageConf || {}"
       />
       <DynamicFormPage
         v-else-if="pageType === 'form'"

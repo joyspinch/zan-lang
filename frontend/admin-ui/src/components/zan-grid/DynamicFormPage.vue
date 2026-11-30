@@ -22,6 +22,7 @@ import {
   cloneFormValue,
   normalizeFormConfig
 } from './forms/schema-adapter';
+import { applyDynamicFieldRules } from './forms/general-form-schema';
 import { getFormWidgetRegistry } from './forms/widgets';
 
 interface PresetAction {
@@ -46,6 +47,7 @@ interface FormTabSpec {
   description?: string;
   submitUrl?: string;
   submitLabel?: string;
+  hideSubmit?: boolean;
   resetAfterSubmit?: boolean;
   presets?: PresetAction[];
   actions?: ExtraAction[];
@@ -102,6 +104,7 @@ const tabs = computed<FormTabSpec[]>(() => {
       description: t.description ? String(t.description) : undefined,
       submitUrl: t.submitUrl ? String(t.submitUrl) : undefined,
       submitLabel: t.submitLabel ? String(t.submitLabel) : '保存',
+      hideSubmit: Boolean(t.hideSubmit),
       resetAfterSubmit: Boolean(t.resetAfterSubmit),
       presets: Array.isArray(t.presets) ? t.presets : [],
       actions: Array.isArray(t.actions) ? t.actions : [],
@@ -137,7 +140,7 @@ function buildTabSchema(tab: FormTabSpec): ZanFormSchema {
     showInnerTitle ? tab.label : '',
     false
   );
-  return {
+  const schema: ZanFormSchema = {
     title: showInnerTitle ? tab.label : '',
     layout: {
       labelWidth: 140,
@@ -151,6 +154,7 @@ function buildTabSchema(tab: FormTabSpec): ZanFormSchema {
       }
     ]
   };
+  return applyDynamicFieldRules(schema, formValues.value);
 }
 
 function hydrateInitialValues() {
@@ -408,7 +412,7 @@ onBeforeUnmount(() => {
                       {{ act.label }}
                     </NButton>
                   </NSpace>
-                  <div class="ml-auto flex items-center gap-3">
+                  <div v-if="!tab.hideSubmit" class="ml-auto flex items-center gap-3">
                     <span class="text-11px opacity-50">快捷键 Ctrl+S 保存</span>
                     <NButton type="primary" :loading="submitting" @click="submitTab(tab)">
                       {{ tab.submitLabel || '保存' }}

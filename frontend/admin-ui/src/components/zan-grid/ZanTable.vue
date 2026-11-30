@@ -62,7 +62,10 @@ import {
   IconCell,
   ImageCell,
   InlineRowActionsCell,
-  SwitchCell
+  MediaInfoCell,
+  ProgressCell,
+  SwitchCell,
+  TagCell
 } from './cells';
 import {
   formatCellValue,
@@ -169,6 +172,8 @@ const conf = reactive({
   showPages: true,
   pageSize: 20,
   pageSizes: '10,20,50,100',
+  rowHeight: 36,
+  sharedFilterFields: [] as string[],
   TreeData: false,
   Local: false,
   import: false,
@@ -701,7 +706,17 @@ const { openActionLayer } = useZanActionDispatcher({
   leftPanel,
   leftPanelSelectedValue,
   refreshLeftPanel: () => leftPanelRef.value?.refresh(),
-  refreshTable: () => refresh()
+  refreshTable: () => refresh(),
+  onSwitchTab: (targetTab: string, nextParams: Record<string, any>) => {
+    if (isPageTabs.value) {
+      void switchPageTab(targetTab, nextParams);
+    } else {
+      Object.entries(nextParams || {}).forEach(([k, v]) => {
+        params[k] = v;
+      });
+      handleFilterTabChange(targetTab);
+    }
+  }
 });
 
 const handleToolAction = (button: any, row: any) => {
@@ -762,7 +777,7 @@ const buildColumns = computed<ColumnDef[]>(() => {
         pinned: column.pinned,
         sortable: column.sortable !== false,
         filterable: column.filter !== '' && column.filter !== false,
-        editable: Boolean(column.editable) && !['button', 'image', 'switch', 'boolean', 'bool'].includes(type),
+        editable: Boolean(column.editable) && !['button', 'image', 'media-info', 'media', 'tag', 'tags', 'progress', 'switch', 'boolean', 'bool'].includes(type),
         type: valueType,
         aggFunc,
         aggFormula: resolveColumnAggFormula(column, aggFunc),
@@ -788,6 +803,42 @@ const buildColumns = computed<ColumnDef[]>(() => {
           value,
           dictKey: dictKey || (inlineOptions.length === 0 ? 'Status' : ''),
           options: inlineOptions
+        });
+      } else if (type === 'media-info' || type === 'media') {
+        const imageField = String(column.imageField || column.context?.imageField || 'imageUrl');
+        const subtitleField = String(column.subtitleField || column.context?.subtitleField || '');
+        const badgeField = String(column.badgeField || column.context?.badgeField || '');
+        const badgeTypeField = String(column.badgeTypeField || column.context?.badgeTypeField || '');
+        columnDef.sortable = false;
+        columnDef.cellRenderer = MediaInfoCell;
+        columnDef.cellRendererProps = ({ value, row }: CellRendererParams) => ({
+          row,
+          title: String(value ?? row?.[field] ?? '-'),
+          subtitle: subtitleField ? String(row?.[subtitleField] ?? '') : '',
+          image: imageField ? String(row?.[imageField] ?? '') : '',
+          badge: badgeField ? String(row?.[badgeField] ?? '') : '',
+          badgeType: (badgeTypeField && row?.[badgeTypeField]) || column.badgeType || 'info'
+        });
+      } else if (type === 'tag' || type === 'tags') {
+        const extraField = String(column.extraField || column.context?.extraField || '');
+        const typeField = String(column.typeField || column.context?.typeField || '');
+        const typeMap = (column.typeMap || column.context?.typeMap || {}) as Record<string, any>;
+        columnDef.cellRenderer = TagCell;
+        columnDef.cellRendererProps = ({ value, row }: CellRendererParams) => {
+          const text = value === undefined || value === null ? '-' : String(value);
+          const mappedType = typeField && row?.[typeField] ? row[typeField] : typeMap[text] || column.tagType || 'default';
+          return {
+            text,
+            type: mappedType,
+            extraText: extraField && row?.[extraField] !== undefined ? String(row[extraField]) : ''
+          };
+        };
+      } else if (type === 'progress') {
+        const statusField = String(column.statusField || column.context?.statusField || '');
+        columnDef.cellRenderer = ProgressCell;
+        columnDef.cellRendererProps = ({ value, row }: CellRendererParams) => ({
+          value,
+          status: (statusField && row?.[statusField]) || column.progressStatus || 'info'
         });
       } else if (['switch', 'boolean', 'bool'].includes(type)) {
         const disabledField = String(column.disabledField || column.DisabledField || '').trim();
@@ -1134,18 +1185,27 @@ const handleCustomContextMenuItemClick = async (key: string, context: GridContex
   }
 };
 
-const switchPageTab = async (tabIndex: string) => {
+const switchPageTab = async (tabIndex: string, overrideParams?: Record<string, any>) => {
   if (!tabIndex || isUnmounted) return;
   const currentNav = ++navSeq;
   dataAbortController?.abort();
 
+  const sharedSet = new Set(conf.sharedFilterFields || []);
+  const preserved: Record<string, any> = {};
+  sharedSet.forEach(k => {
+    if (params[k] !== undefined && params[k] !== null && params[k] !== '') {
+      preserved[k] = params[k];
+    }
+  });
   Object.keys(params).forEach(key => {
     params[key] = undefined;
   });
+  Object.assign(params, preserved, overrideParams || {});
+
   currentPage.value = 1;
   activePageTab.value = tabIndex;
   activeApiObj.value = appendApiPath(getCurrentApiRoot(), tabIndex);
-  await loadTableConf(activeApiObj.value, { keepTabs: true });
+  await loadTableConf(activeApiObj.value, { keepTabs: true, confParams: { ...preserved, ...(overrideParams || {}) } });
   if (isUnmounted || currentNav !== navSeq) return;
   await getData();
 };
@@ -1559,7 +1619,7 @@ onBeforeUnmount(() => {
         :columns="buildColumns"
         :rows="rows"
         :height="gridHeight"
-        :row-height="32"
+        :row-height="conf.rowHeight || 36"
         :show-row-numbers="true"
         :row-number-offset="currentPageOffset"
         row-selection="multiple"

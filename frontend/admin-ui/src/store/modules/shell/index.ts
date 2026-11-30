@@ -29,10 +29,32 @@ export interface ShellBlockingCodeRule {
   recheckText?: string;
 }
 
+export interface ShellExternalAuthAgentConfig {
+  enabled: boolean;
+  url: string;
+  title?: string;
+  usernameLabel?: string;
+  usernamePlaceholder?: string;
+  passwordLabel?: string;
+  passwordPlaceholder?: string;
+}
+
+export interface ShellExternalAuthMockConfig {
+  enabled: boolean;
+  url: string;
+  title?: string;
+  nickLabel?: string;
+  defaultNick?: string;
+  autoOnPrimary?: boolean;
+  allowExpiredTest?: boolean;
+  expiredLabel?: string;
+}
+
 export interface ShellExternalAuthConfig {
   enabled: boolean;
   provider?: string;
   modeLabel?: string;
+  primaryButtonText?: string;
   authorizeEndpoint?: string;
   authorizeUrl?: string;
   exchangeUrl?: string;
@@ -41,6 +63,9 @@ export interface ShellExternalAuthConfig {
   containerBridges?: string[];
   qianniuLoginUrl?: string;
   qianniuAppxBridge?: boolean;
+  qianniuHint?: boolean;
+  agentLogin?: ShellExternalAuthAgentConfig;
+  mockQuickLogin?: ShellExternalAuthMockConfig;
 }
 
 export interface ShellTaskStreamConfig {
@@ -254,6 +279,7 @@ export const useShellStore = defineStore('shell', () => {
             enabled: Boolean(meta.externalAuth.enabled),
             provider: String(meta.externalAuth.provider || '').trim() || undefined,
             modeLabel: String(meta.externalAuth.modeLabel || '').trim() || undefined,
+            primaryButtonText: String(meta.externalAuth.primaryButtonText || '').trim() || undefined,
             authorizeEndpoint: String(meta.externalAuth.authorizeEndpoint || '').trim() || undefined,
             authorizeUrl: String(meta.externalAuth.authorizeUrl || '').trim() || undefined,
             exchangeUrl: String(meta.externalAuth.exchangeUrl || '').trim() || undefined,
@@ -263,7 +289,14 @@ export const useShellStore = defineStore('shell', () => {
               ? meta.externalAuth.containerBridges.map((s: any) => String(s).trim()).filter(Boolean)
               : undefined,
             qianniuLoginUrl: String(meta.externalAuth.qianniuLoginUrl || '').trim() || undefined,
-            qianniuAppxBridge: Boolean(meta.externalAuth.qianniuAppxBridge)
+            qianniuAppxBridge: Boolean(meta.externalAuth.qianniuAppxBridge),
+            qianniuHint: Boolean(meta.externalAuth.qianniuHint),
+            agentLogin: meta.externalAuth.agentLogin && typeof meta.externalAuth.agentLogin === 'object'
+              ? meta.externalAuth.agentLogin
+              : undefined,
+            mockQuickLogin: meta.externalAuth.mockQuickLogin && typeof meta.externalAuth.mockQuickLogin === 'object'
+              ? meta.externalAuth.mockQuickLogin
+              : undefined
           };
         } else {
           externalAuth.value = null;

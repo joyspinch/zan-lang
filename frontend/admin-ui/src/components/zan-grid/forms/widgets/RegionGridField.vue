@@ -87,6 +87,13 @@ const selectedValues = computed<string[]>(() => {
   return [];
 });
 
+const remoteCodeSet = computed(() => {
+  if (Array.isArray(cfg.value.remoteCodes)) {
+    return new Set(cfg.value.remoteCodes.map((v: any) => String(v)));
+  }
+  return REMOTE_CODES;
+});
+
 const presets = computed<RegionPreset[]>(() => {
   if (Array.isArray(cfg.value.presets) && cfg.value.presets.length > 0) {
     return cfg.value.presets;
@@ -95,7 +102,7 @@ const presets = computed<RegionPreset[]>(() => {
   return [
     { label: '全选', values: all },
     { label: '江浙沪广京', values: ['32', '33', '31', '44', '11'].filter(v => all.includes(v)) },
-    { label: '剔除偏远', values: all.filter(v => !REMOTE_CODES.has(v)) },
+    { label: '剔除偏远', values: all.filter(v => !remoteCodeSet.value.has(v)) },
     { label: '清空', values: [] }
   ];
 });
