@@ -283,7 +283,7 @@ static zan_symbol_t *checker_find_method_typed(
       }
       for (int j = 0; j < argc && j < ps->count; j++) {
         zan_ast_node_t *arg = call->call.args.items[j];
-        if (!arg || arg->kind == AST_NAMED_ARG || arg->kind == AST_REF_ARG) {
+        if (!arg || arg->kind == AST_NAMED_ARG) {
           checked = false;
           continue;
         }
@@ -292,8 +292,31 @@ static zan_symbol_t *checker_find_method_typed(
           checked = false;
           continue;
         }
-        if (param->param.by_ref)
-          checked = false;
+        if (arg->kind == AST_REF_ARG) {
+          if (arg->ref_arg.is_out == 2 && param->param.by_ref != 3) {
+            compatible = false;
+            break;
+          }
+          if (arg->ref_arg.is_out != 2 &&
+              (param->param.by_ref != 1 && param->param.by_ref != 2)) {
+            compatible = false;
+            break;
+          }
+          if (arg->ref_arg.is_out == 2 && param->param.by_ref == 3) {
+            score += 2;
+          } else {
+            checked = false;
+            continue;
+          }
+        } else {
+          if (param->param.by_ref == 1 || param->param.by_ref == 2) {
+            compatible = false;
+            checked = false;
+            break;
+          }
+          if (param->param.by_ref == 0)
+            score += 1;
+        }
         zan_type_t *pt = zan_binder_resolve_type(c->binder, param->param.type);
         if (observe && mtps &&
             type_mentions_tp_checker(pt, &m->decl->method_decl.type_params)) {
@@ -311,7 +334,11 @@ static zan_symbol_t *checker_find_method_typed(
                                         recv_type->type_args);
           }
         }
-        zan_type_t *at = args[j];
+        zan_type_t *at =
+            (arg->kind == AST_REF_ARG && arg->ref_arg.is_out == 2 &&
+             arg->ref_arg.place_type)
+                ? arg->ref_arg.place_type
+                : args[j];
         /* lambda 实参：lambda 自己没有类型（类型由目标委托形参决定），
          * 所以这里不能拿 at 比——at 是 error，比不出结果，只能按
          * 「形参是不是委托 + 委托的形参个数对不对得上」判。
@@ -471,7 +498,11 @@ static zan_symbol_t *checker_find_method_typed(
           checked = false;
         /* null 字面量：只能绑到接得住 null 的形参（与 irgen 同一条
          * 规则，见 zan_null_arg_score）。 */
-        if (arg->kind == AST_NULL_LITERAL) {
+        zan_ast_node_t *val_arg =
+            (arg->kind == AST_REF_ARG && arg->ref_arg.is_out == 2)
+                ? arg->ref_arg.expr
+                : arg;
+        if (val_arg && val_arg->kind == AST_NULL_LITERAL) {
           int ns = zan_null_arg_score(pt);
           if (ns < 0) {
             if (!null_bad_type) {

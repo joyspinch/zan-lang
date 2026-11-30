@@ -8407,6 +8407,33 @@ add_test(NAME diag_no_runtime_arc COMMAND ${CMAKE_COMMAND}
   -P ${CMAKE_SOURCE_DIR}/tests/run_no_runtime_ir.cmake)
 set_tests_properties(diag_no_runtime_arc PROPERTIES TIMEOUT 60)
 
+# Readonly `in` borrow parameters must forbid mutation, mutating methods,
+# forwarding to `ref`/`out`, and `return ref` escape.
+add_test(NAME diag_borrow_in_readonly_mut
+  COMMAND zanc ${CMAKE_SOURCE_DIR}/tests/diag/borrow_in_readonly_mut.zan
+    --auto-stdlib
+    -o ${CMAKE_BINARY_DIR}/cases/diag_borrow_in_readonly_mut${_exe_ext})
+set_tests_properties(diag_borrow_in_readonly_mut PROPERTIES
+  WILL_FAIL TRUE TIMEOUT 60)
+
+# Readonly `in` borrow parameters must forbid moving ~Copyable out, use-after-move,
+# async methods, and lambda capture.
+add_test(NAME diag_borrow_in_ownership
+  COMMAND zanc ${CMAKE_SOURCE_DIR}/tests/diag/borrow_in_ownership.zan
+    --auto-stdlib
+    -o ${CMAKE_BINARY_DIR}/cases/diag_borrow_in_ownership${_exe_ext})
+set_tests_properties(diag_borrow_in_ownership PROPERTIES
+  WILL_FAIL TRUE TIMEOUT 60)
+
+# Readonly `in` call sites must enforce modifier compatibility, definite
+# assignment, and non-conflicting overloads.
+add_test(NAME diag_borrow_in_call
+  COMMAND zanc ${CMAKE_SOURCE_DIR}/tests/diag/borrow_in_call.zan
+    --auto-stdlib
+    -o ${CMAKE_BINARY_DIR}/cases/diag_borrow_in_call${_exe_ext})
+set_tests_properties(diag_borrow_in_call PROPERTIES
+  WILL_FAIL TRUE TIMEOUT 60)
+
 # List<T> 槽宽标签检查须被提出循环（src/compiler/list_width_hoist.cpp）。
 add_test(NAME codegen_list_width_hoist
   COMMAND ${CMAKE_COMMAND}

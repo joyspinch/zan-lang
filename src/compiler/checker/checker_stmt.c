@@ -224,6 +224,15 @@ void zan_checker_check_stmt(zan_checker_t *c, zan_ast_node_t *stmt) {
       c->in_assignable_ctx = 1;
       zan_type_t *rv = zan_checker_check_expr(c, stmt->ret.value);
       c->in_assignable_ctx = prev_assign;
+      if (stmt->ret.is_ref && stmt->ret.value) {
+        zan_ast_node_t *in_p = checker_in_param_decl(c, stmt->ret.value, true);
+        if (in_p) {
+          zan_diag_emit_code(
+              c->diag, DIAG_ERROR, stmt->loc, 2161,
+              "cannot return readonly 'in' parameter '%.*s' by 'ref'",
+              (int)in_p->param.name.len, in_p->param.name.str);
+        }
+      }
       if (c->current_return_type && c->current_return_type->kind != TYPE_VOID)
         checker_check_assignable(c, c->current_return_type, rv, stmt->ret.value,
                                  stmt->loc, "return statement");

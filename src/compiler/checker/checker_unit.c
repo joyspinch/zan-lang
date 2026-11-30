@@ -828,7 +828,7 @@ static void check_unit(zan_checker_t *c, zan_ast_node_t *unit,
                 zan_type_t *p0t = (p0 && p0->param.type)
                                       ? zan_binder_resolve_type(c->binder, p0->param.type)
                                       : NULL;
-                if (!p0 || !p0->param.by_ref || !p0t ||
+                if (!p0 || p0->param.by_ref != 1 || !p0t ||
                     (p0t->kind != TYPE_STRUCT && p0t->kind != TYPE_ULONG &&
                      p0t->kind != TYPE_LONG && p0t->kind != TYPE_NINT)) {
                   zan_diag_emit_code(c->diag, DIAG_ERROR, p0 ? p0->loc : member->loc, 3105,

@@ -865,6 +865,11 @@ bool class_inst_implements_iface(zan_irgen_t *g, zan_symbol_t *cls,
 void diagnose_unresolved_static_chain(zan_irgen_t *g, zan_ast_node_t *recv);
 int emit_call_arg_eh_push(zan_irgen_t *g, zan_ast_node_t *arg, LLVMValueRef val,
                           local_scope_t *locals);
+int emit_call_arg_eh_push_for_param(zan_irgen_t *g, zan_ast_node_t *mdecl,
+                                    int param_idx, zan_ast_node_t *arg,
+                                    LLVMValueRef val, LLVMValueRef in_tmp,
+                                    zan_type_t *in_tmp_ty,
+                                    local_scope_t *locals);
 void emit_intrinsic_drop_recv(zan_irgen_t *g, zan_ast_node_t *lobj,
                               LLVMValueRef recv, local_scope_t *locals,
                               int pushed);
@@ -1163,6 +1168,16 @@ void check_delegate_async_match(zan_irgen_t *g, zan_ast_node_t *e,
                                 zan_type_t *dt, local_scope_t *locals);
 LLVMValueRef emit_arg_typed(zan_irgen_t *g, zan_ast_node_t *arg,
                             zan_type_t *ptype, local_scope_t *locals);
+bool decl_param_is_in(zan_ast_node_t *mdecl, int param_idx);
+LLVMValueRef emit_arg_for_param(zan_irgen_t *g, zan_ast_node_t *mdecl,
+                                int param_idx, zan_ast_node_t *arg,
+                                zan_type_t *ptype, local_scope_t *locals,
+                                LLVMValueRef *out_in_tmp,
+                                zan_type_t **out_in_tmp_ty);
+void emit_release_call_arg_slot(zan_irgen_t *g, zan_ast_node_t *mdecl,
+                                int param_idx, zan_ast_node_t *arg,
+                                LLVMValueRef val, LLVMValueRef in_tmp,
+                                zan_type_t *in_tmp_ty, local_scope_t *locals);
 LLVMValueRef emit_binding_acc_delegate(zan_irgen_t *g, LLVMValueRef acc,
                                        LLVMTypeRef acc_ty);
 LLVMValueRef emit_box_cell(zan_irgen_t *g, zan_loc_t loc, LLVMTypeRef payload,
@@ -1370,6 +1385,7 @@ void emit_release_owned_locals_range(zan_irgen_t *g, local_scope_t *locals,
 void emit_release_owned_locals_range_ex(zan_irgen_t *g, local_scope_t *locals,
                                         int start, bool release_async_aliases);
 void lpad_register_local(zan_irgen_t *g, local_var_t *v);
+LLVMValueRef lpad_find_drop_flag(zan_irgen_t *g, LLVMValueRef alloca);
 void emit_lpad_cleanups(zan_irgen_t *g, zan_lpad_entry_t *entry);
 void init_fn_lpad(zan_irgen_t *g, zan_lpad_entry_t *entry,
                   local_scope_t *locals, LLVMValueRef tmp_mark);

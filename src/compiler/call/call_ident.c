@@ -19,6 +19,10 @@
                             int n_eh_args = 0;
                             LLVMValueRef *call_args = (LLVMValueRef *)calloc(
                                 (size_t)(argc + extra > 0 ? argc + extra : 1), sizeof(LLVMValueRef));
+                            LLVMValueRef *in_tmps = (LLVMValueRef *)calloc(
+                                (size_t)(argc > 0 ? argc : 1), sizeof(LLVMValueRef));
+                            zan_type_t **in_tmp_tys = (zan_type_t **)calloc(
+                                (size_t)(argc > 0 ? argc : 1), sizeof(zan_type_t *));
                             if (!is_static && g->current_this) {
                                 LLVMTypeRef this_ty = LLVMGetAllocatedType(g->current_this);
                                 LLVMValueRef this_val = LLVMBuildLoad2(g->builder,
@@ -39,14 +43,16 @@
                                 if (ka && ka->kind == AST_LAMBDA &&
                                     method_param_is_noescape(method_sym, k))
                                     ka->lambda.is_noescape = 1;
-                                call_args[k + extra] = emit_arg_typed(g,
-                                    ka,
+                                call_args[k + extra] = emit_arg_for_param(g,
+                                    method_sym->decl, k, ka,
                                     method_param_type_at(g, method_sym, k, expr,
                                                          NULL, locals),
-                                    locals);
-                                n_eh_args += emit_call_arg_eh_push(g,
+                                    locals, &in_tmps[k], &in_tmp_tys[k]);
+                                n_eh_args += emit_call_arg_eh_push_for_param(g,
+                                    method_sym->decl, k,
                                     expr->call.args.items[k],
-                                    call_args[k + extra], locals);
+                                    call_args[k + extra], in_tmps[k],
+                                    in_tmp_tys[k], locals);
                             }
                             LLVMTypeRef mft = g->functions[fi].fn_type;
                             LLVMValueRef mfn = route_generic_method(g, g->cur_inst,
@@ -90,10 +96,15 @@
                                 emit_eh_tmp_pop(g);
                             for (int k = 0; k < argc; k++) {
                                 if (!consumes_free_arg || k != 0) {
-                                    emit_release_owned_call_temp(g, expr->call.args.items[k],
-                                        call_args[k + extra], locals);
+                                    emit_release_call_arg_slot(g,
+                                        method_sym->decl, k,
+                                        expr->call.args.items[k],
+                                        call_args[k + extra], in_tmps[k],
+                                        in_tmp_tys[k], locals);
                                 }
                             }
+                            free(in_tmp_tys);
+                            free(in_tmps);
                             free(call_args);
                             return result;
                         }

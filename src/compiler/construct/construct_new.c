@@ -1287,6 +1287,10 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
           /* 实参槽：构造函数抛异常时由展开器释放实参里的拥有型
            * 临时量（与普通方法调用路径同源判定）。 */
           int *arg_eh_pushed = (int *)calloc((size_t)argc, sizeof(int));
+          LLVMValueRef *in_tmps =
+              (LLVMValueRef *)calloc((size_t)argc, sizeof(LLVMValueRef));
+          zan_type_t **in_tmp_tys =
+              (zan_type_t **)calloc((size_t)argc, sizeof(zan_type_t *));
           for (int k = 0; k < ctor_arg_list.count; k++) {
             zan_ast_node_t *param = ctor->decl->method_decl.params.items[k];
             zan_type_t *pt =
@@ -1294,16 +1298,18 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
             /* 泛型类构造函数签名特化与参数映射 */
             if (new_inst && new_inst->type_arg_count > 0)
               pt = subst_delegate_sig(g, pt, new_inst);
-            call_args[k + 1] =
-                emit_arg_typed(g, ctor_arg_list.items[k], pt, locals);
+            call_args[k + 1] = emit_arg_for_param(
+                g, ctor->decl, k, ctor_arg_list.items[k], pt, locals,
+                &in_tmps[k], &in_tmp_tys[k]);
             /* 实参里的拥有型临时量（new 出来的对象/集合）归
              * 调用方所有：正常返回后由下面的
-             * emit_release_owned_call_temp 释放；构造函数
+             * emit_release_call_arg_slot 释放；构造函数
              * 抛异常时必须先进 EH 临时栈交给展开器，否则
              * 这些临时量没人释放（泄漏）。普通方法调用路径
              * 一直这么做，构造路径此前漏了。 */
-            arg_eh_pushed[k + 1] = emit_call_arg_eh_push(
-                g, ctor_arg_list.items[k], call_args[k + 1], locals);
+            arg_eh_pushed[k + 1] = emit_call_arg_eh_push_for_param(
+                g, ctor->decl, k, ctor_arg_list.items[k], call_args[k + 1],
+                in_tmps[k], in_tmp_tys[k], locals);
           }
           if (sym->type->kind == TYPE_CLASS) {
             alloca = emit_new_storage(g, sym, st, new_inst, site);
@@ -1320,9 +1326,12 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
             if (arg_eh_pushed[k])
               emit_eh_tmp_pop(g);
           for (int k = 0; k < ctor_arg_list.count; k++) {
-            emit_release_owned_call_temp(g, ctor_arg_list.items[k],
-                                         call_args[k + 1], locals);
+            emit_release_call_arg_slot(g, ctor->decl, k, ctor_arg_list.items[k],
+                                       call_args[k + 1], in_tmps[k],
+                                       in_tmp_tys[k], locals);
           }
+          free(in_tmp_tys);
+          free(in_tmps);
           free(arg_eh_pushed);
           free(call_args);
         } else {
@@ -1398,21 +1407,29 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
             int b_argc = actual_bargs->count + 1;
             LLVMValueRef *bcall_args =
                 (LLVMValueRef *)calloc((size_t)b_argc, sizeof(LLVMValueRef));
+            LLVMValueRef *bin_tmps =
+                (LLVMValueRef *)calloc((size_t)b_argc, sizeof(LLVMValueRef));
+            zan_type_t **bin_tmp_tys =
+                (zan_type_t **)calloc((size_t)b_argc, sizeof(zan_type_t *));
             bcall_args[0] = base_this;
             for (int k = 0; k < actual_bargs->count; k++) {
               zan_ast_node_t *param = bctor->decl->method_decl.params.items[k];
               zan_type_t *pt =
                   zan_binder_resolve_type(g->binder, param->param.type);
-              bcall_args[k + 1] =
-                  emit_arg_typed(g, actual_bargs->items[k], pt, locals);
+              bcall_args[k + 1] = emit_arg_for_param(
+                  g, bctor->decl, k, actual_bargs->items[k], pt, locals,
+                  &bin_tmps[k], &bin_tmp_tys[k]);
             }
             coerce_args_to_params(g, bctor->fn_type, bcall_args, b_argc);
             zan_call_or_invoke(g, g->builder, bctor->fn_type, bctor->fn,
                                bcall_args, (unsigned)b_argc, "");
             for (int k = 0; k < actual_bargs->count; k++) {
-              emit_release_owned_call_temp(g, actual_bargs->items[k],
-                                           bcall_args[k + 1], locals);
+              emit_release_call_arg_slot(g, bctor->decl, k, actual_bargs->items[k],
+                                         bcall_args[k + 1], bin_tmps[k],
+                                         bin_tmp_tys[k], locals);
             }
+            free(bin_tmp_tys);
+            free(bin_tmps);
             free(bcall_args);
           } else {
             /* 基类链上无显式声明的构造函数时，兜底递归发射全继承链字段初始化器

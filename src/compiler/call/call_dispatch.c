@@ -48,15 +48,22 @@
             recv_eh_pushed = 1;
           }
           int n_eh_args = 0;
+          LLVMValueRef *in_tmps = (LLVMValueRef *)calloc(
+              (size_t)(expr->call.args.count > 0 ? expr->call.args.count : 1),
+              sizeof(LLVMValueRef));
+          zan_type_t **in_tmp_tys = (zan_type_t **)calloc(
+              (size_t)(expr->call.args.count > 0 ? expr->call.args.count : 1),
+              sizeof(zan_type_t *));
+          int self_off = (op_sym->modifiers & MOD_STATIC) ? 1 : 0;
           for (int k = 0; k < expr->call.args.count; k++) {
-            int self_off = (op_sym->modifiers & MOD_STATIC) ? 1 : 0;
-            call_args[k + 1] = emit_arg_typed(
-                g, expr->call.args.items[k],
+            call_args[k + 1] = emit_arg_for_param(
+                g, op_sym->decl, k + self_off, expr->call.args.items[k],
                 method_param_type_at(g, op_sym, k + self_off, expr,
                                      expr->call.callee, locals),
-                locals);
-            n_eh_args += emit_call_arg_eh_push(g, expr->call.args.items[k],
-                                               call_args[k + 1], locals);
+                locals, &in_tmps[k], &in_tmp_tys[k]);
+            n_eh_args += emit_call_arg_eh_push_for_param(
+                g, op_sym->decl, k + self_off, expr->call.args.items[k],
+                call_args[k + 1], in_tmps[k], in_tmp_tys[k], locals);
           }
           LLVMTypeRef mft = g->functions[fi].fn_type;
           LLVMValueRef mfn = route_generic_method(
@@ -75,9 +82,13 @@
             emit_eh_tmp_pop(g);
           emit_release_owned_call_temp(g, expr->call.callee, recv_val, locals);
           for (int k = 0; k < expr->call.args.count; k++) {
-            emit_release_owned_call_temp(g, expr->call.args.items[k],
-                                         call_args[k + 1], locals);
+            emit_release_call_arg_slot(g, op_sym->decl, k + self_off,
+                                       expr->call.args.items[k],
+                                       call_args[k + 1], in_tmps[k],
+                                       in_tmp_tys[k], locals);
           }
+          free(in_tmp_tys);
+          free(in_tmps);
           free(call_args);
           return result;
         }
@@ -203,14 +214,21 @@ if (expr->call.callee && expr->call.callee->kind == AST_MEMBER_ACCESS) {
               }
             }
             int n_eh_args = 0;
+            LLVMValueRef *in_tmps = (LLVMValueRef *)calloc(
+                (size_t)(expr->call.args.count > 0 ? expr->call.args.count : 1),
+                sizeof(LLVMValueRef));
+            zan_type_t **in_tmp_tys = (zan_type_t **)calloc(
+                (size_t)(expr->call.args.count > 0 ? expr->call.args.count : 1),
+                sizeof(zan_type_t *));
             for (int k = 0; k < expr->call.args.count; k++) {
-              call_args[k + recv_off] = emit_arg_typed(
-                  g, expr->call.args.items[k],
+              call_args[k + recv_off] = emit_arg_for_param(
+                  g, method_sym->decl, k, expr->call.args.items[k],
                   method_param_type_at(g, method_sym, k, expr,
                                        callee->member.object, locals),
-                  locals);
-              n_eh_args += emit_call_arg_eh_push(
-                  g, expr->call.args.items[k], call_args[k + recv_off], locals);
+                  locals, &in_tmps[k], &in_tmp_tys[k]);
+              n_eh_args += emit_call_arg_eh_push_for_param(
+                  g, method_sym->decl, k, expr->call.args.items[k],
+                  call_args[k + recv_off], in_tmps[k], in_tmp_tys[k], locals);
             }
             LLVMTypeRef mft = g->functions[fi].fn_type;
             LLVMValueRef mfn = route_generic_method(
@@ -228,10 +246,14 @@ if (expr->call.callee && expr->call.callee->kind == AST_MEMBER_ACCESS) {
             for (int k = 0; k < n_eh_args; k++)
               emit_eh_tmp_pop(g);
             for (int k = 0; k < expr->call.args.count; k++) {
-              emit_release_owned_call_temp(g, expr->call.args.items[k],
-                                           call_args[k + recv_off], locals);
+              emit_release_call_arg_slot(g, method_sym->decl, k,
+                                         expr->call.args.items[k],
+                                         call_args[k + recv_off], in_tmps[k],
+                                         in_tmp_tys[k], locals);
             }
             emit_drop_call_receiver(g, borrowed_receiver);
+            free(in_tmp_tys);
+            free(in_tmps);
             free(call_args);
             return result;
           }
@@ -281,6 +303,10 @@ if (expr->call.callee && expr->call.callee->kind == AST_MEMBER_ACCESS) {
                 (size_t)(argc > 0 ? argc : 1), sizeof(LLVMValueRef));
             int *arg_eh_pushed =
                 (int *)calloc((size_t)(argc > 0 ? argc : 1), sizeof(int));
+            LLVMValueRef *in_tmps = (LLVMValueRef *)calloc(
+                (size_t)(argc > 0 ? argc : 1), sizeof(LLVMValueRef));
+            zan_type_t **in_tmp_tys = (zan_type_t **)calloc(
+                (size_t)(argc > 0 ? argc : 1), sizeof(zan_type_t *));
             for (int k = 0; k < argc; k++) {
               zan_ast_node_t *arg = expr->call.args.items[k];
               zan_type_t *pt =
@@ -290,9 +316,11 @@ if (expr->call.callee && expr->call.callee->kind == AST_MEMBER_ACCESS) {
               if (arg && arg->kind == AST_LAMBDA &&
                   method_param_is_noescape(method_sym, k))
                 arg->lambda.is_noescape = 1;
-              call_args[k] = emit_arg_typed(g, arg, pt, locals);
-              arg_eh_pushed[k] =
-                  emit_call_arg_eh_push(g, arg, call_args[k], locals);
+              call_args[k] = emit_arg_for_param(g, method_sym->decl, k, arg, pt, locals,
+                                                &in_tmps[k], &in_tmp_tys[k]);
+              arg_eh_pushed[k] = emit_call_arg_eh_push_for_param(
+                  g, method_sym->decl, k, arg, call_args[k], in_tmps[k],
+                  in_tmp_tys[k], locals);
             }
             LLVMTypeRef sft = g->functions[fi].fn_type;
             LLVMValueRef sfn = route_generic_method(
@@ -332,10 +360,14 @@ if (expr->call.callee && expr->call.callee->kind == AST_MEMBER_ACCESS) {
             }
             for (int k = 0; k < argc; k++) {
               if (!consumes_free_arg || k != 0) {
-                emit_release_owned_call_temp(g, expr->call.args.items[k],
-                                             call_args[k], locals);
+                emit_release_call_arg_slot(g, method_sym->decl, k,
+                                           expr->call.args.items[k],
+                                           call_args[k], in_tmps[k],
+                                           in_tmp_tys[k], locals);
               }
             }
+            free(in_tmp_tys);
+            free(in_tmps);
             free(arg_eh_pushed);
             free(call_args);
             return result;
@@ -400,18 +432,25 @@ if (expr->call.callee && expr->call.callee->kind == AST_MEMBER_ACCESS) {
             }
           }
           int n_eh_args = 0;
+          LLVMValueRef *in_tmps = (LLVMValueRef *)calloc(
+              (size_t)(expr->call.args.count > 0 ? expr->call.args.count : 1),
+              sizeof(LLVMValueRef));
+          zan_type_t **in_tmp_tys = (zan_type_t **)calloc(
+              (size_t)(expr->call.args.count > 0 ? expr->call.args.count : 1),
+              sizeof(zan_type_t *));
           for (int k = 0; k < expr->call.args.count; k++) {
             zan_ast_node_t *ka = expr->call.args.items[k];
             if (ka && ka->kind == AST_LAMBDA &&
                 method_param_is_noescape(method_sym, k))
               ka->lambda.is_noescape = 1;
-            call_args[k + recv_off] = emit_arg_typed(
-                g, ka,
+            call_args[k + recv_off] = emit_arg_for_param(
+                g, method_sym->decl, k, ka,
                 method_param_type_at(g, method_sym, k, expr,
                                      callee->member.object, locals),
-                locals);
-            n_eh_args += emit_call_arg_eh_push(g, expr->call.args.items[k],
-                                               call_args[k + recv_off], locals);
+                locals, &in_tmps[k], &in_tmp_tys[k]);
+            n_eh_args += emit_call_arg_eh_push_for_param(
+                g, method_sym->decl, k, expr->call.args.items[k],
+                call_args[k + recv_off], in_tmps[k], in_tmp_tys[k], locals);
           }
           zan_type_t *recv_ty =
               callee_static ? g->cur_inst
@@ -439,10 +478,14 @@ if (expr->call.callee && expr->call.callee->kind == AST_MEMBER_ACCESS) {
                                          locals);
           }
           for (int k = 0; k < expr->call.args.count; k++) {
-            emit_release_owned_call_temp(g, expr->call.args.items[k],
-                                         call_args[k + recv_off], locals);
+            emit_release_call_arg_slot(g, method_sym->decl, k,
+                                       expr->call.args.items[k],
+                                       call_args[k + recv_off], in_tmps[k],
+                                       in_tmp_tys[k], locals);
           }
           emit_drop_call_receiver(g, borrowed_receiver);
+          free(in_tmp_tys);
+          free(in_tmps);
           free(call_args);
           return result;
         }
@@ -573,15 +616,21 @@ if (expr->call.callee && expr->call.callee->kind == AST_MEMBER_ACCESS) {
           emit_intrinsic_own_recv(g, callee->member.object, recv, locals);
       LLVMValueRef *avals = (LLVMValueRef *)calloc(
           (size_t)(uargc > 0 ? uargc : 1), sizeof(LLVMValueRef));
+      LLVMValueRef *in_tmps = (LLVMValueRef *)calloc(
+          (size_t)(uargc > 0 ? uargc : 1), sizeof(LLVMValueRef));
+      zan_type_t **in_tmp_tys = (zan_type_t **)calloc(
+          (size_t)(uargc > 0 ? uargc : 1), sizeof(zan_type_t *));
       for (int k = 0; k < uargc; k++) {
         zan_type_t *pat = method_param_type_at(g, iface_m, k, expr,
                                                callee->member.object, locals);
         if (ifc_generic && pat)
           pat = zan_binder_subst_named(g->binder, pat, ifc_tps,
                                        obj_ty->type_args);
-        avals[k] = emit_arg_typed(g, expr->call.args.items[k], pat, locals);
-        n_eh_args += emit_call_arg_eh_push(g, expr->call.args.items[k],
-                                           avals[k], locals);
+        avals[k] = emit_arg_for_param(g, iface_m->decl, k, expr->call.args.items[k],
+                                      pat, locals, &in_tmps[k], &in_tmp_tys[k]);
+        n_eh_args += emit_call_arg_eh_push_for_param(
+            g, iface_m->decl, k, expr->call.args.items[k], avals[k], in_tmps[k],
+            in_tmp_tys[k], locals);
       }
       typedef struct {
         zan_symbol_t *cls;
@@ -737,12 +786,15 @@ if (expr->call.callee && expr->call.callee->kind == AST_MEMBER_ACCESS) {
         if (recv_eh_pushed)
           emit_eh_tmp_pop(g);
         for (int k = 0; k < uargc; k++)
-          emit_release_owned_call_temp(g, expr->call.args.items[k], avals[k],
-                                       locals);
+          emit_release_call_arg_slot(g, iface_m->decl, k, expr->call.args.items[k],
+                                     avals[k], in_tmps[k], in_tmp_tys[k],
+                                     locals);
         emit_release_owned_call_temp(g, callee->member.object, recv, locals);
         emit_drop_call_receiver(g, borrowed_receiver);
         free(ca);
         free(pts);
+        free(in_tmp_tys);
+        free(in_tmps);
         free(avals);
         free(cands);
         return r;
@@ -838,10 +890,12 @@ if (expr->call.callee && expr->call.callee->kind == AST_MEMBER_ACCESS) {
       if (recv_eh_pushed)
         emit_eh_tmp_pop(g);
       for (int k = 0; k < uargc; k++)
-        emit_release_owned_call_temp(g, expr->call.args.items[k], avals[k],
-                                     locals);
+        emit_release_call_arg_slot(g, iface_m->decl, k, expr->call.args.items[k],
+                                   avals[k], in_tmps[k], in_tmp_tys[k], locals);
       emit_release_owned_call_temp(g, callee->member.object, recv, locals);
       emit_drop_call_receiver(g, borrowed_receiver);
+      free(in_tmp_tys);
+      free(in_tmps);
       free(avals);
       free(phi_vals);
       free(phi_bbs);
@@ -872,14 +926,19 @@ if (expr->call.callee && expr->call.callee->kind == AST_MEMBER_ACCESS &&
             int argc = expr->call.args.count;
             LLVMValueRef *call_args = (LLVMValueRef *)calloc(
                 (size_t)(argc > 0 ? argc : 1), sizeof(LLVMValueRef));
+            LLVMValueRef *in_tmps = (LLVMValueRef *)calloc(
+                (size_t)(argc > 0 ? argc : 1), sizeof(LLVMValueRef));
+            zan_type_t **in_tmp_tys = (zan_type_t **)calloc(
+                (size_t)(argc > 0 ? argc : 1), sizeof(zan_type_t *));
             int n_eh_args = 0;
             for (int k = 0; k < argc; k++) {
-              call_args[k] = emit_arg_typed(
-                  g, expr->call.args.items[k],
+              call_args[k] = emit_arg_for_param(
+                  g, method_sym->decl, k, expr->call.args.items[k],
                   method_param_type_at(g, method_sym, k, expr, NULL, locals),
-                  locals);
-              n_eh_args += emit_call_arg_eh_push(g, expr->call.args.items[k],
-                                                 call_args[k], locals);
+                  locals, &in_tmps[k], &in_tmp_tys[k]);
+              n_eh_args += emit_call_arg_eh_push_for_param(
+                  g, method_sym->decl, k, expr->call.args.items[k], call_args[k],
+                  in_tmps[k], in_tmp_tys[k], locals);
             }
             if (g->runtime_checks && g->current_fn &&
                 sym_declares_extern(method_sym)) {
@@ -931,10 +990,14 @@ if (expr->call.callee && expr->call.callee->kind == AST_MEMBER_ACCESS &&
               emit_eh_tmp_pop(g);
             for (int k = 0; k < argc; k++) {
               if (!consumes_free_arg || k != 0) {
-                emit_release_owned_call_temp(g, expr->call.args.items[k],
-                                             call_args[k], locals);
+                emit_release_call_arg_slot(g, method_sym->decl, k,
+                                           expr->call.args.items[k],
+                                           call_args[k], in_tmps[k],
+                                           in_tmp_tys[k], locals);
               }
             }
+            free(in_tmp_tys);
+            free(in_tmps);
             free(call_args);
             return result;
           }
@@ -961,18 +1024,26 @@ if (expr->call.callee && expr->call.callee->kind == AST_MEMBER_ACCESS) {
         int argc = expr->call.args.count + 1;
         LLVMValueRef *call_args =
             (LLVMValueRef *)calloc((size_t)argc, sizeof(LLVMValueRef));
-        call_args[0] =
-            emit_arg_typed(g, callee->member.object,
-                           method_param_type(g, method_sym, 0), locals);
-        int n_eh_args = 0;
+        LLVMValueRef *in_tmps =
+            (LLVMValueRef *)calloc((size_t)argc, sizeof(LLVMValueRef));
+        zan_type_t **in_tmp_tys =
+            (zan_type_t **)calloc((size_t)argc, sizeof(zan_type_t *));
+        call_args[0] = emit_arg_for_param(
+            g, method_sym->decl, 0, callee->member.object,
+            method_param_type(g, method_sym, 0), locals, &in_tmps[0],
+            &in_tmp_tys[0]);
+        int n_eh_args = emit_call_arg_eh_push_for_param(
+            g, method_sym->decl, 0, callee->member.object, call_args[0], in_tmps[0],
+            in_tmp_tys[0], locals);
         for (int k = 0; k < expr->call.args.count; k++) {
-          call_args[k + 1] = emit_arg_typed(
-              g, expr->call.args.items[k],
+          call_args[k + 1] = emit_arg_for_param(
+              g, method_sym->decl, k + 1, expr->call.args.items[k],
               method_param_type_at(g, method_sym, k + 1, expr,
                                    callee->member.object, locals),
-              locals);
-          n_eh_args += emit_call_arg_eh_push(g, expr->call.args.items[k],
-                                             call_args[k + 1], locals);
+              locals, &in_tmps[k + 1], &in_tmp_tys[k + 1]);
+          n_eh_args += emit_call_arg_eh_push_for_param(
+              g, method_sym->decl, k + 1, expr->call.args.items[k], call_args[k + 1],
+              in_tmps[k + 1], in_tmp_tys[k + 1], locals);
         }
         const char *cn =
             (LLVMGetTypeKind(LLVMGetReturnType(g->functions[fi].fn_type)) ==
@@ -994,12 +1065,16 @@ if (expr->call.callee && expr->call.callee->kind == AST_MEMBER_ACCESS) {
         }
         for (int k = 0; k < n_eh_args; k++)
           emit_eh_tmp_pop(g);
-        emit_release_owned_call_temp(g, callee->member.object, call_args[0],
-                                     locals);
+        emit_release_call_arg_slot(g, method_sym->decl, 0, callee->member.object,
+                                   call_args[0], in_tmps[0], in_tmp_tys[0],
+                                   locals);
         for (int k = 0; k < expr->call.args.count; k++) {
-          emit_release_owned_call_temp(g, expr->call.args.items[k],
-                                       call_args[k + 1], locals);
+          emit_release_call_arg_slot(g, method_sym->decl, k + 1,
+                                     expr->call.args.items[k], call_args[k + 1],
+                                     in_tmps[k + 1], in_tmp_tys[k + 1], locals);
         }
+        free(in_tmp_tys);
+        free(in_tmps);
         free(call_args);
         return result;
       }

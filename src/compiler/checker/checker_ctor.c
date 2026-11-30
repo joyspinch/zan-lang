@@ -123,11 +123,12 @@ static void check_call_arg_type(zan_checker_t *c, zan_symbol_t *sig, int index,
     return;
   zan_ast_node_t *param_node = ps->items[index];
   zan_type_t *pt = zan_binder_resolve_type(c->binder, param_node->param.type);
-  /* ref/out 实参宽度检查（P3）：引用传递不发生转换。泛型形参 T 走
-   * 调用点推断，不在此裁决（判不出不误杀）。声明形式 `out T x` 的
-   * 引用体就是声明的 T，必然一致。 */
-  if (param_node->param.by_ref) {
-    if (!arg || arg->kind != AST_REF_ARG) {
+  /* ref/out/in 实参检查：
+   * - ref(1)/out(2) 必须显式传 ref/out 且引用体类型精确一致
+   * - in(3) 可显式传 `in x`（精确类型匹配）或隐式传值/左值（按常规实参转换检查）
+   * - 非 by_ref(0) 不能传 `in x` */
+  if (param_node->param.by_ref == 1 || param_node->param.by_ref == 2) {
+    if (!arg || arg->kind != AST_REF_ARG || arg->ref_arg.is_out == 2) {
       /* 普通值按 ref 形参收：实参发射期望 AST_REF_ARG 的地址
        * 形态，值形态会静默跑错（实测输出丢失）。 */
       zan_diag_emit_code(
@@ -146,6 +147,35 @@ static void check_call_arg_type(zan_checker_t *c, zan_symbol_t *sig, int index,
           index + 1, (int)sig->name.len, sig->name.str, type_name(pt),
           type_name(place_ty));
     }
+    return;
+  }
+  if (param_node->param.by_ref == 3) {
+    if (arg && arg->kind == AST_REF_ARG) {
+      if (arg->ref_arg.is_out != 2) {
+        zan_diag_emit_code(
+            c->diag, DIAG_ERROR, arg->loc, 3106,
+            "argument %d of '%.*s' is an 'in' parameter and cannot be passed with 'ref'/'out'",
+            index + 1, (int)sig->name.len, sig->name.str);
+        return;
+      }
+      zan_type_t *place_ty = arg->ref_arg.place_type;
+      if (place_ty && place_ty != c->binder->type_error && pt &&
+          pt->kind != TYPE_TYPE_PARAM && place_ty->kind != TYPE_TYPE_PARAM &&
+          !ref_referent_type_exact(pt, place_ty)) {
+        zan_diag_emit_code(
+            c->diag, DIAG_ERROR, arg->loc, 3106,
+            "in argument %d of '%.*s' must be of type '%s', got '%s'",
+            index + 1, (int)sig->name.len, sig->name.str, type_name(pt),
+            type_name(place_ty));
+      }
+      return;
+    }
+    /* Implicit borrow `Foo(x)` falls through to standard type checks. */
+  } else if (arg && arg->kind == AST_REF_ARG && arg->ref_arg.is_out == 2) {
+    zan_diag_emit_code(
+        c->diag, DIAG_ERROR, arg->loc, 3106,
+        "argument %d of '%.*s' cannot be passed with 'in' because the parameter is not declared 'in'",
+        index + 1, (int)sig->name.len, sig->name.str);
     return;
   }
   if (arg_type == c->binder->type_void) {
@@ -258,7 +288,8 @@ static zan_type_t *checker_ctor_arg_type(zan_checker_t *c, zan_type_t *owner,
 static void check_ctor_call_arguments(zan_checker_t *c, zan_type_t *type,
                                       zan_ast_node_t *expr, int argc,
                                       zan_type_t **arg_types) {
-  if (!type || type->kind != TYPE_CLASS || !type->sym || argc <= 0)
+  if (!type || (type->kind != TYPE_CLASS && type->kind != TYPE_STRUCT) ||
+      !type->sym || argc <= 0)
     return;
   zan_symbol_t *sym = type->sym;
   int declared = 0;
@@ -267,6 +298,8 @@ static void check_ctor_call_arguments(zan_checker_t *c, zan_type_t *type,
   zan_type_t *mismatch_target = NULL;
   zan_type_t *mismatch_source = NULL;
   zan_ast_node_t *mismatch_node = NULL;
+  bool mismatch_byref = false;
+  const char *mismatch_byref_msg = NULL;
 
   for (int i = 0; i < sym->member_count; i++) {
     zan_symbol_t *m = sym->members[i];
@@ -287,12 +320,53 @@ static void check_ctor_call_arguments(zan_checker_t *c, zan_type_t *type,
     zan_type_t *cand_bad_tgt = NULL;
     zan_type_t *cand_bad_src = NULL;
     zan_ast_node_t *cand_bad_node = NULL;
+    bool cand_bad_byref = false;
+    const char *cand_bad_byref_msg = NULL;
 
     for (int j = 0; j < argc; j++) {
       zan_ast_node_t *arg_node =
           (j < expr->new_expr.args.count) ? expr->new_expr.args.items[j] : NULL;
       zan_type_t *at = arg_types[j];
       zan_type_t *pt = checker_ctor_arg_type(c, type, ps, arg_node, j);
+      zan_ast_node_t *pnode = (j < ps->count) ? ps->items[j] : NULL;
+      int byref = (pnode && pnode->kind == AST_PARAM) ? pnode->param.by_ref : 0;
+
+      if (byref == 1 || byref == 2) {
+        if (!arg_node || arg_node->kind != AST_REF_ARG ||
+            arg_node->ref_arg.is_out == 2) {
+          match = false;
+          cand_bad_arg = j;
+          cand_bad_tgt = pt;
+          cand_bad_src = at;
+          cand_bad_node = arg_node;
+          cand_bad_byref = true;
+          cand_bad_byref_msg = "constructor argument must be passed with 'ref'/'out'";
+          break;
+        }
+      } else if (byref == 3) {
+        if (arg_node && arg_node->kind == AST_REF_ARG &&
+            arg_node->ref_arg.is_out != 2) {
+          match = false;
+          cand_bad_arg = j;
+          cand_bad_tgt = pt;
+          cand_bad_src = at;
+          cand_bad_node = arg_node;
+          cand_bad_byref = true;
+          cand_bad_byref_msg =
+              "constructor 'in' parameter cannot be passed with 'ref'/'out'";
+          break;
+        }
+      } else if (arg_node && arg_node->kind == AST_REF_ARG) {
+        match = false;
+        cand_bad_arg = j;
+        cand_bad_tgt = pt;
+        cand_bad_src = at;
+        cand_bad_node = arg_node;
+        cand_bad_byref = true;
+        cand_bad_byref_msg =
+            "constructor parameter is not declared 'ref'/'out'/'in'";
+        break;
+      }
 
       if (!pt || !at)
         continue;
@@ -352,6 +426,8 @@ static void check_ctor_call_arguments(zan_checker_t *c, zan_type_t *type,
       mismatch_target = cand_bad_tgt;
       mismatch_source = cand_bad_src;
       mismatch_node = cand_bad_node;
+      mismatch_byref = cand_bad_byref;
+      mismatch_byref_msg = cand_bad_byref_msg;
     }
   }
 
@@ -359,22 +435,28 @@ static void check_ctor_call_arguments(zan_checker_t *c, zan_type_t *type,
     return;
   }
 
-  if (arity_matches == 1 && mismatch_first_arg >= 0 && mismatch_target &&
-      mismatch_source) {
+  if (arity_matches == 1 && mismatch_first_arg >= 0) {
     zan_loc_t eloc = mismatch_node ? mismatch_node->loc : expr->loc;
-    if (mismatch_source == c->binder->type_void) {
-      zan_diag_emit_code(c->diag, DIAG_ERROR, eloc, 2036,
-                         "cannot use a 'void' value in argument %d of '%s' "
-                         "constructor: a void call has no result",
-                         mismatch_first_arg + 1, type_name(type));
-    } else {
-      zan_diag_emit_code(c->diag, DIAG_ERROR, eloc, 2037,
-                         "cannot convert '%s' to '%s' in argument %d of '%s' "
-                         "constructor: no implicit conversion",
-                         type_name(mismatch_source), type_name(mismatch_target),
-                         mismatch_first_arg + 1, type_name(type));
+    if (mismatch_byref && mismatch_byref_msg) {
+      zan_diag_emit_code(c->diag, DIAG_ERROR, eloc, 3106, "%s",
+                         mismatch_byref_msg);
+      return;
     }
-    return;
+    if (mismatch_target && mismatch_source) {
+      if (mismatch_source == c->binder->type_void) {
+        zan_diag_emit_code(c->diag, DIAG_ERROR, eloc, 2036,
+                           "cannot use a 'void' value in argument %d of '%s' "
+                           "constructor: a void call has no result",
+                           mismatch_first_arg + 1, type_name(type));
+      } else {
+        zan_diag_emit_code(c->diag, DIAG_ERROR, eloc, 2037,
+                           "cannot convert '%s' to '%s' in argument %d of '%s' "
+                           "constructor: no implicit conversion",
+                           type_name(mismatch_source), type_name(mismatch_target),
+                           mismatch_first_arg + 1, type_name(type));
+      }
+      return;
+    }
   }
 
   zan_diag_emit_code(

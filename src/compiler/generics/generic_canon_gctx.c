@@ -639,6 +639,12 @@ static LLVMValueRef materialize_gctx_slot_val(zan_irgen_t *g,
             int argc = cargs->count + 1;
             LLVMValueRef *call_args =
                 (LLVMValueRef *)calloc((size_t)argc, sizeof(LLVMValueRef));
+            LLVMValueRef *in_tmps = (LLVMValueRef *)calloc(
+                (size_t)(cargs->count > 0 ? cargs->count : 1),
+                sizeof(LLVMValueRef));
+            zan_type_t **in_tmp_tys = (zan_type_t **)calloc(
+                (size_t)(cargs->count > 0 ? cargs->count : 1),
+                sizeof(zan_type_t *));
             call_args[0] = typed;
             for (int k = 0; k < cargs->count; k++) {
               zan_ast_node_t *param = ctor->decl->method_decl.params.items[k];
@@ -646,13 +652,17 @@ static LLVMValueRef materialize_gctx_slot_val(zan_irgen_t *g,
                   zan_binder_resolve_type(g->binder, param->param.type);
               if (g->cur_inst && g->cur_inst->type_arg_count > 0)
                 pt = subst_delegate_sig(g, pt, g->cur_inst);
-              call_args[k + 1] =
-                  emit_arg_typed(g, cargs->items[k], pt, tmp_locals);
+              call_args[k + 1] = emit_arg_for_param(
+                  g, ctor->decl, k, cargs->items[k], pt, tmp_locals,
+                  &in_tmps[k], &in_tmp_tys[k]);
             }
             zan_call_with_gctx(g, cty_fn, cfn, call_args, argc, cgctx, "");
             for (int k = 0; k < cargs->count; k++)
-              emit_release_owned_call_temp(g, cargs->items[k], call_args[k + 1],
-                                           tmp_locals);
+              emit_release_call_arg_slot(g, ctor->decl, k, cargs->items[k],
+                                         call_args[k + 1], in_tmps[k],
+                                         in_tmp_tys[k], tmp_locals);
+            free(in_tmp_tys);
+            free(in_tmps);
             free(call_args);
           } else {
             /* No explicit 0-arg ctor on class: run implicit field initializers
@@ -698,21 +708,29 @@ static LLVMValueRef materialize_gctx_slot_val(zan_irgen_t *g,
               int bc = bargs->count + 1;
               LLVMValueRef *ba =
                   (LLVMValueRef *)calloc((size_t)bc, sizeof(LLVMValueRef));
+              LLVMValueRef *bin_tmps =
+                  (LLVMValueRef *)calloc((size_t)bc, sizeof(LLVMValueRef));
+              zan_type_t **bin_tmp_tys =
+                  (zan_type_t **)calloc((size_t)bc, sizeof(zan_type_t *));
               ba[0] = bthis;
               for (int k = 0; k < bargs->count; k++) {
                 zan_ast_node_t *param =
                     bctor->decl->method_decl.params.items[k];
                 zan_type_t *pt =
                     zan_binder_resolve_type(g->binder, param->param.type);
-                ba[k + 1] =
-                    emit_arg_typed(g, bargs->items[k], pt, tmp_locals);
+                ba[k + 1] = emit_arg_for_param(
+                    g, bctor->decl, k, bargs->items[k], pt, tmp_locals,
+                    &bin_tmps[k], &bin_tmp_tys[k]);
               }
               coerce_args_to_params(g, bctor->fn_type, ba, bc);
               zan_call_or_invoke(g, g->builder, bctor->fn_type, bctor->fn, ba,
                                  (unsigned)bc, "");
               for (int k = 0; k < bargs->count; k++)
-                emit_release_owned_call_temp(g, bargs->items[k], ba[k + 1],
-                                             tmp_locals);
+                emit_release_call_arg_slot(g, bctor->decl, k, bargs->items[k],
+                                           ba[k + 1], bin_tmps[k],
+                                           bin_tmp_tys[k], tmp_locals);
+              free(bin_tmp_tys);
+              free(bin_tmps);
               free(ba);
             } else {
               emit_implicit_field_initializers(

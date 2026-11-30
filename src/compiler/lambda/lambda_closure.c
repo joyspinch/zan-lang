@@ -1234,7 +1234,9 @@ void box_captured_parameter(zan_irgen_t *g, local_scope_t *locals,
         !local_is_lambda_captured(g, locals, body, param)) return;
     if (param->param.by_ref) {
         zan_diag_emit_code(g->diag, DIAG_ERROR, param->loc, 3043,
-            "cannot capture a ref or out parameter in a lambda");
+            param->param.by_ref == 3
+                ? "cannot capture a readonly 'in' parameter in a lambda"
+                : "cannot capture a ref or out parameter in a lambda");
         return;
     }
     /* object 形参捕获解禁（B-ID117，同 var 口径）：rc 指针走下方既有

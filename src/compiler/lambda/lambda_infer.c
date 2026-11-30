@@ -559,6 +559,151 @@ LLVMValueRef emit_arg_typed(zan_irgen_t *g, zan_ast_node_t *arg,
   return v;
 }
 
+bool decl_param_is_in(zan_ast_node_t *mdecl, int param_idx) {
+  if (!mdecl)
+    return false;
+  if (mdecl->kind != AST_METHOD_DECL && mdecl->kind != AST_CONSTRUCTOR_DECL)
+    return false;
+  zan_ast_list_t *ps = &mdecl->method_decl.params;
+  if (param_idx < 0 || param_idx >= ps->count)
+    return false;
+  zan_ast_node_t *p = ps->items[param_idx];
+  return p && p->kind == AST_PARAM && p->param.by_ref == 3;
+}
+
+static LLVMValueRef emit_in_lvalue_ptr(zan_irgen_t *g, zan_ast_node_t *tgt,
+                                       zan_type_t *ptype,
+                                       local_scope_t *locals) {
+  if (!tgt || !ptype)
+    return NULL;
+  zan_type_t *it = infer_expr_type(g, tgt, locals);
+  if (!it)
+    return NULL;
+  LLVMTypeRef want_ty = map_type(g, ptype);
+  if (map_type(g, it) != want_ty)
+    return NULL;
+  if (ptype->kind == TYPE_STRUCT && it->kind == TYPE_STRUCT &&
+      ptype->sym != it->sym)
+    return NULL;
+  if (tgt->kind == AST_IDENTIFIER) {
+    local_var_t *l = local_find(locals, tgt->ident.name);
+    if (l)
+      return l->alloca;
+    if (g->current_type_sym) {
+      zan_symbol_t *fs = get_field_sym(g->current_type_sym, tgt->ident.name);
+      LLVMValueRef gv =
+          fs ? get_static_field_global(g, g->current_type_sym, fs, NULL) : NULL;
+      if (gv)
+        return gv;
+      int fi = get_field_index(g->current_type_sym, tgt->ident.name);
+      LLVMTypeRef st = get_struct_llvm_type(g, g->current_type_sym);
+      if (fi >= 0 && st && g->current_this) {
+        LLVMValueRef this_ptr = LLVMBuildLoad2(
+            g->builder, LLVMPointerType(st, 0), g->current_this, "this");
+        return emit_field_ptr(g, g->current_type_sym, st, this_ptr, fi,
+                              "in.this");
+      }
+    }
+    return NULL;
+  }
+  if (tgt->kind == AST_THIS_EXPR || tgt->kind == AST_MEMBER_ACCESS ||
+      tgt->kind == AST_INDEX) {
+    return emit_ref_lvalue_ptr(g, tgt, locals);
+  }
+  return NULL;
+}
+
+LLVMValueRef emit_arg_for_param(zan_irgen_t *g, zan_ast_node_t *mdecl,
+                                int param_idx, zan_ast_node_t *arg,
+                                zan_type_t *ptype, local_scope_t *locals,
+                                LLVMValueRef *out_in_tmp,
+                                zan_type_t **out_in_tmp_ty) {
+  if (out_in_tmp)
+    *out_in_tmp = NULL;
+  if (out_in_tmp_ty)
+    *out_in_tmp_ty = NULL;
+  if (!decl_param_is_in(mdecl, param_idx))
+    return emit_arg_typed(g, arg, ptype, locals);
+  zan_ast_node_t *inner = arg;
+  if (inner && inner->kind == AST_REF_ARG && inner->ref_arg.is_out == 2)
+    inner = inner->ref_arg.expr;
+  LLVMTypeRef want_ty = ptype ? map_type(g, ptype) : NULL;
+  LLVMValueRef lval =
+      (ptype && want_ty) ? emit_in_lvalue_ptr(g, inner, ptype, locals) : NULL;
+  if (lval) {
+    LLVMTypeRef want_ptr = LLVMPointerType(want_ty, 0);
+    if (LLVMTypeOf(lval) != want_ptr &&
+        LLVMGetTypeKind(LLVMTypeOf(lval)) == LLVMPointerTypeKind)
+      lval = LLVMBuildBitCast(g->builder, lval, want_ptr, "in.bc");
+    return lval;
+  }
+  if (!ptype)
+    ptype = infer_expr_type(g, inner, locals);
+  LLVMValueRef val = emit_arg_typed(g, inner, ptype, locals);
+  LLVMTypeRef tmp_ty = want_ty ? want_ty : LLVMTypeOf(val);
+  LLVMValueRef tmp = emit_entry_alloca(g, tmp_ty, "in.tmp");
+  zan_store_fit(g, val, tmp);
+  if (ptype && ptype->kind == TYPE_STRUCT && g->lpad_depth > 0 &&
+      (struct_needs_raii_drop(g, ptype, 0) ||
+       (type_contains_collection_rc(g, ptype, 0) &&
+        expr_yields_owned_rc_value(g, inner, locals)))) {
+    LLVMTypeRef i1 = LLVMInt1TypeInContext(g->ctx);
+    zan_builder_point_t pt = zan_builder_save(g);
+    LLVMValueRef fn = pt.bb ? LLVMGetBasicBlockParent(pt.bb) : g->current_fn;
+    LLVMBasicBlockRef entry = LLVMGetEntryBasicBlock(fn);
+    LLVMValueRef term = LLVMGetBasicBlockTerminator(entry);
+    if (term)
+      LLVMPositionBuilderBefore(g->builder, term);
+    else
+      LLVMPositionBuilderAtEnd(g->builder, entry);
+    LLVMValueRef flag = LLVMBuildAlloca(g->builder, i1, "in.drop");
+    LLVMBuildStore(g->builder, LLVMConstInt(i1, 0, 0), flag);
+    zan_builder_restore(g, pt);
+    LLVMBuildStore(g->builder, LLVMConstInt(i1, 1, 0), flag);
+    local_var_t tv;
+    memset(&tv, 0, sizeof(tv));
+    tv.alloca = tmp;
+    tv.type = ptype;
+    tv.drop_flag = flag;
+    lpad_register_local(g, &tv);
+  }
+  if (out_in_tmp)
+    *out_in_tmp = tmp;
+  if (out_in_tmp_ty)
+    *out_in_tmp_ty = ptype;
+  return tmp;
+}
+
+void emit_release_call_arg_slot(zan_irgen_t *g, zan_ast_node_t *mdecl,
+                                int param_idx, zan_ast_node_t *arg,
+                                LLVMValueRef val, LLVMValueRef in_tmp,
+                                zan_type_t *in_tmp_ty, local_scope_t *locals) {
+  if (in_tmp) {
+    zan_ast_node_t *inner = arg;
+    if (inner && inner->kind == AST_REF_ARG && inner->ref_arg.is_out == 2)
+      inner = inner->ref_arg.expr;
+    LLVMValueRef drop_flag = lpad_find_drop_flag(g, in_tmp);
+    if (drop_flag && in_tmp_ty) {
+      local_var_t tv;
+      memset(&tv, 0, sizeof(tv));
+      tv.alloca = in_tmp;
+      tv.type = in_tmp_ty;
+      tv.drop_flag = drop_flag;
+      emit_raii_drop_local(g, &tv);
+    } else if (in_tmp_ty && struct_needs_raii_drop(g, in_tmp_ty, 0)) {
+      emit_raii_drop_value_at(g, in_tmp_ty, in_tmp, false);
+    } else if (in_tmp_ty) {
+      LLVMValueRef lv =
+          LLVMBuildLoad2(g->builder, map_type(g, in_tmp_ty), in_tmp, "in.rel");
+      emit_release_owned_call_temp(g, inner, lv, locals);
+    }
+    return;
+  }
+  if (decl_param_is_in(mdecl, param_idx))
+    return;
+  emit_release_owned_call_temp(g, arg, val, locals);
+}
+
 /* ref / out 实参处理：传递局部变量或存储槽的内存地址 */
 LLVMValueRef emit_ref_lvalue_ptr(zan_irgen_t *g, zan_ast_node_t *tgt,
                                  local_scope_t *locals) {

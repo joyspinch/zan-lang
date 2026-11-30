@@ -113,6 +113,11 @@ static zan_ast_node_t *parse_parameter(zan_parser_t *p) {
       by_ref = 2;
       continue;
     }
+    if (!by_ref && parser_check(p, TK_IN)) {
+      parser_advance(p);
+      by_ref = 3;
+      continue;
+    }
     break;
   }
 

@@ -694,16 +694,17 @@ static zan_ast_node_t *parse_call_arg(zan_parser_t *p) {
       return n;
     }
   }
-  if (!parser_check(p, TK_REF) && !parser_check(p, TK_OUT)) {
+  if (!parser_check(p, TK_REF) && !parser_check(p, TK_OUT) &&
+      !parser_check(p, TK_IN)) {
     return parse_expression(p);
   }
   zan_loc_t loc = p->current.loc;
-  int is_out = parser_check(p, TK_OUT);
+  int is_out = parser_check(p, TK_OUT) ? 1 : (parser_check(p, TK_IN) ? 2 : 0);
   parser_advance(p);
   zan_ast_node_t *n = zan_ast_new(p->arena, AST_REF_ARG, loc);
   n->ref_arg.is_out = is_out;
   n->ref_arg.decl_type = NULL;
-  if (is_out && is_type_kw(p->current.kind)) {
+  if (is_out == 1 && is_type_kw(p->current.kind)) {
     n->ref_arg.decl_type = parse_type_ref(p);
     zan_ast_node_t *id = zan_ast_new(p->arena, AST_IDENTIFIER, p->current.loc);
     id->ident.name = p->current.str_val;
@@ -714,7 +715,7 @@ static zan_ast_node_t *parse_call_arg(zan_parser_t *p) {
     return n;
   }
   zan_ast_node_t *e = parse_expression(p);
-  if (is_out && e->kind == AST_IDENTIFIER && parser_check(p, TK_IDENT)) {
+  if (is_out == 1 && e->kind == AST_IDENTIFIER && parser_check(p, TK_IDENT)) {
     zan_ast_node_t *ty = zan_ast_new(p->arena, AST_TYPE_REF, e->loc);
     zan_ast_inherit_name_span(ty, e);
     ty->type_ref.name = e->ident.name;

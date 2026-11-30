@@ -389,7 +389,8 @@ static void emit_async_method_ir(zan_irgen_t *g, method_body_work_t *w) {
         param->param.by_ref ? LLVMBuildLoad2(g->builder, pty, pa, "p.ref") : pa;
     local_add(locals, param->param.name, binding, pt);
     locals->vars[locals->count - 1].byref_slot = param->param.by_ref;
-    if (param->param.by_ref && is_rc_managed_type(pt))
+    if (param->param.by_ref && param->param.by_ref != 3 &&
+        is_rc_managed_type(pt))
       locals->vars[locals->count - 1].arc_owned = 1;
     if (pt && pt->kind == TYPE_STRING)
       locals->vars[locals->count - 1].opaque_string = 1;

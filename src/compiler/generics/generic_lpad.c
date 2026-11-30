@@ -958,6 +958,19 @@ void lpad_register_local(zan_irgen_t *g, local_var_t *v) {
   }
 }
 
+LLVMValueRef lpad_find_drop_flag(zan_irgen_t *g, LLVMValueRef alloca) {
+  if (!g || !alloca)
+    return NULL;
+  for (int d = g->lpad_depth - 1; d >= 0; d--) {
+    zan_lpad_entry_t *entry = &g->lpad_stack[d];
+    for (int i = entry->cleanup_count - 1; i >= 0; i--) {
+      if (entry->cleanups[i].alloca == alloca && entry->cleanups[i].drop_flag)
+        return entry->cleanups[i].drop_flag;
+    }
+  }
+  return NULL;
+}
+
 typedef struct fn_cleanup_variant {
   struct fn_cleanup_variant *next;
   zan_lpad_entry_t landing;

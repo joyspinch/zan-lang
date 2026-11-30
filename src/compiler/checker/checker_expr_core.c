@@ -33,8 +33,12 @@ static void checker_reject_byref_capture(zan_checker_t *c, zan_istr_t name) {
     if (p->slot != slot || p->lambda_depth >= c->lambda_depth)
       continue;
     if (!p->reported) {
-      zan_diag_emit_code(c->diag, DIAG_ERROR, p->param->loc, 3043,
-                         "cannot capture a ref or out parameter in a lambda");
+      bool is_in = p->param && p->param->kind == AST_PARAM &&
+                   p->param->param.by_ref == 3;
+      zan_diag_emit_code(
+          c->diag, DIAG_ERROR, p->param->loc, 3043,
+          is_in ? "cannot capture a readonly 'in' parameter in a lambda"
+                : "cannot capture a ref or out parameter in a lambda");
       p->reported = true;
     }
     return;
@@ -98,6 +102,15 @@ static zan_type_t *checker_check_expr_body(zan_checker_t *c,
       checker_add_local_permissive(c, place->ident.name, dt, expr);
     } else {
       expr->ref_arg.place_type = zan_checker_check_expr(c, place);
+      if (expr->ref_arg.is_out != 2) {
+        zan_ast_node_t *in_p = checker_in_param_decl(c, place, true);
+        if (in_p) {
+          zan_diag_emit_code(
+              c->diag, DIAG_ERROR, expr->loc, 2008,
+              "cannot pass readonly 'in' parameter '%.*s' as a 'ref' or 'out' argument",
+              (int)in_p->param.name.len, in_p->param.name.str);
+        }
+      }
     }
     return c->binder->type_error;
   }
@@ -1676,6 +1689,49 @@ static zan_type_t *checker_check_expr_body(zan_checker_t *c,
     }
     if (!called_sym && arg_sig) {
       called_sym = arg_sig;
+    }
+    if (expr->call.callee && expr->call.callee->kind == AST_MEMBER_ACCESS &&
+        expr->call.callee->member.object) {
+      zan_ast_node_t *in_p =
+          checker_in_param_decl(c, expr->call.callee->member.object, true);
+      if (in_p) {
+        if (called_sym && called_sym->kind == SYM_METHOD &&
+            !(called_sym->modifiers & MOD_STATIC) && recv &&
+            recv->kind == TYPE_STRUCT && recv->sym &&
+            checker_struct_method_mutates_this(called_sym, recv->sym, 0)) {
+          zan_diag_emit_code(
+              c->diag, DIAG_ERROR, expr->loc, 2008,
+              "cannot call mutating method '%.*s' on readonly 'in' parameter '%.*s'",
+              (int)called_sym->name.len, called_sym->name.str,
+              (int)in_p->param.name.len, in_p->param.name.str);
+        } else if (!called_sym && recv) {
+          zan_istr_t mn = expr->call.callee->member.name;
+          for (int ei = 0; ei < c->binder->ext_method_count; ei++) {
+            zan_symbol_t *em = c->binder->ext_methods[ei].method;
+            zan_type_t *ert = c->binder->ext_methods[ei].recv_type;
+            if (!em || em->kind != SYM_METHOD || !em->decl ||
+                em->decl->kind != AST_METHOD_DECL)
+              continue;
+            if (em->name.len != mn.len ||
+                memcmp(em->name.str, mn.str, (size_t)mn.len) != 0)
+              continue;
+            if (em->decl->method_decl.params.count !=
+                expr->call.args.count + 1)
+              continue;
+            if (ert && !checker_type_assignable(ert, recv))
+              continue;
+            zan_ast_node_t *p0 = em->decl->method_decl.params.items[0];
+            if (p0 && p0->kind == AST_PARAM && p0->param.is_this &&
+                (p0->param.by_ref == 1 || p0->param.by_ref == 2)) {
+              zan_diag_emit_code(
+                  c->diag, DIAG_ERROR, expr->loc, 2008,
+                  "cannot pass readonly 'in' parameter '%.*s' as a 'ref' or 'out' argument",
+                  (int)in_p->param.name.len, in_p->param.name.str);
+              break;
+            }
+          }
+        }
+      }
     }
     checker_bind_call_intrinsic(c, expr, called_sym, recv);
     check_builtin_string_join_args(c, expr, arg_types);

@@ -68,7 +68,8 @@ static zan_walk_action_t borrow_scan_visit(zan_ast_node_t *n, void *u) {
         if (borrow_names(n->unary.operand, s)) s->bad = true;
         break;
     case AST_REF_ARG:
-        if (borrow_names(n->ref_arg.expr, s)) s->bad = true;
+        if (n->ref_arg.is_out != 2 && borrow_names(n->ref_arg.expr, s))
+            s->bad = true;
         break;
     case AST_VAR_DECL:
         borrow_note_decl(s, n->var_decl.name);

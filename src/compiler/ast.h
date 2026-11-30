@@ -503,7 +503,7 @@ struct zan_ast_node {
       zan_ast_node_t *type;
       zan_ast_node_t *default_val;
       int is_params;
-      int by_ref; /* 0 = by value, 1 = `ref`, 2 = `out` */
+      int by_ref; /* 0 = by value, 1 = `ref`, 2 = `out`, 3 = `in` (readonly borrow) */
       int is_this;
       uint8_t is_noalias;  /* contextual `noalias` exclusive borrow hint */
       uint8_t is_scoped;   /* contextual `scoped` non-escaping ref/Span */
@@ -514,8 +514,8 @@ struct zan_ast_node {
     struct {
       zan_ast_node_t *expr;
       zan_ast_node_t *decl_type;
-      int is_out;
-      /* checker 缓存的引用体类型（ref/out 实参精确类型校验用）：
+      int is_out; /* 0 = `ref`, 1 = `out`, 2 = `in` */
+      /* checker 缓存的引用体类型（ref/out/in 实参精确类型校验用）：
        * 位形式 = place 表达式类型；`out T x` 声明形式 = 解析后的 T。 */
       zan_type_t *place_type;
     } ref_arg;

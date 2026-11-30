@@ -292,6 +292,10 @@ LLVMValueRef emit_method_spec_call(zan_irgen_t *g, int idx,
       (size_t)(total > 0 ? total : 1), sizeof(zan_ast_node_t *));
   int *arg_eh_pushed =
       (int *)calloc((size_t)(total > 0 ? total : 1), sizeof(int));
+  LLVMValueRef *in_tmps = (LLVMValueRef *)calloc(
+      (size_t)(total > 0 ? total : 1), sizeof(LLVMValueRef));
+  zan_type_t **in_tmp_tys = (zan_type_t **)calloc(
+      (size_t)(total > 0 ? total : 1), sizeof(zan_type_t *));
   LLVMValueRef borrowed_receiver = NULL;
   if (this_off) {
     LLVMTypeRef this_ty = LLVMTypeOf(LLVMGetParam(sp.fn, 0));
@@ -326,7 +330,7 @@ LLVMValueRef emit_method_spec_call(zan_irgen_t *g, int idx,
     }
   }
   for (int j = 0; j < pcount; j++) {
-    bool is_byref = sp.msym->decl->method_decl.params.items[j]->param.by_ref != 0;
+    int by_ref = sp.msym->decl->method_decl.params.items[j]->param.by_ref;
     aexprs[j + this_off] = (arg_base == 1 && j == 0)
                                ? recv_expr
                                : call->call.args.items[j - arg_base];
@@ -334,7 +338,7 @@ LLVMValueRef emit_method_spec_call(zan_irgen_t *g, int idx,
                                      concrete_bind);
     if (concrete_owner)
       pt = subst_type_param_deep(g, pt, concrete_owner);
-    if (is_byref) {
+    if (by_ref == 1 || by_ref == 2) {
       LLVMValueRef rptr = emit_expr(g, aexprs[j + this_off], locals);
       LLVMTypeRef want_p = LLVMTypeOf(LLVMGetParam(sp.fn, (unsigned)(j + this_off)));
       if (LLVMTypeOf(rptr) != want_p &&
@@ -349,9 +353,13 @@ LLVMValueRef emit_method_spec_call(zan_irgen_t *g, int idx,
           method_param_is_noescape(sp.msym, j))
         arg->lambda.is_noescape = 1;
       call_args[j + this_off] =
-          emit_arg_typed(g, arg, pt, locals);
+          emit_arg_for_param(g, sp.msym->decl, j, arg, pt, locals,
+                             &in_tmps[j + this_off], &in_tmp_tys[j + this_off]);
       arg_eh_pushed[j + this_off] =
-          emit_call_arg_eh_push(g, arg, call_args[j + this_off], locals);
+          emit_call_arg_eh_push_for_param(g, sp.msym->decl, j, arg,
+                                          call_args[j + this_off],
+                                          in_tmps[j + this_off],
+                                          in_tmp_tys[j + this_off], locals);
     }
   }
   LLVMValueRef gctx_arg =
@@ -383,10 +391,17 @@ LLVMValueRef emit_method_spec_call(zan_irgen_t *g, int idx,
   for (int j = total - 1; j >= 0; j--)
     if (arg_eh_pushed[j])
       emit_eh_tmp_pop(g);
-  for (int j = 0; j < total; j++)
-    if (aexprs[j])
-      emit_release_owned_call_temp(g, aexprs[j], call_args[j], locals);
+  if (this_off && aexprs[0])
+    emit_release_owned_call_temp(g, aexprs[0], call_args[0], locals);
+  for (int j = 0; j < pcount; j++)
+    if (aexprs[j + this_off])
+      emit_release_call_arg_slot(g, sp.msym->decl, j, aexprs[j + this_off],
+                                 call_args[j + this_off],
+                                 in_tmps[j + this_off],
+                                 in_tmp_tys[j + this_off], locals);
   emit_drop_call_receiver(g, borrowed_receiver);
+  free(in_tmp_tys);
+  free(in_tmps);
   free(arg_eh_pushed);
   free(aexprs);
   free(call_args);
@@ -546,6 +561,23 @@ int emit_call_arg_eh_push(zan_irgen_t *g, zan_ast_node_t *arg, LLVMValueRef val,
     emit_eh_tmp_push_slot(g, val, ehk);
   }
   return 1;
+}
+
+int emit_call_arg_eh_push_for_param(zan_irgen_t *g, zan_ast_node_t *mdecl,
+                                    int param_idx, zan_ast_node_t *arg,
+                                    LLVMValueRef val, LLVMValueRef in_tmp,
+                                    zan_type_t *in_tmp_ty,
+                                    local_scope_t *locals) {
+  if (!decl_param_is_in(mdecl, param_idx))
+    return emit_call_arg_eh_push(g, arg, val, locals);
+  if (!in_tmp || !in_tmp_ty || !is_rc_managed_type(in_tmp_ty))
+    return 0;
+  zan_ast_node_t *inner = arg;
+  if (inner && inner->kind == AST_REF_ARG && inner->ref_arg.is_out == 2)
+    inner = inner->ref_arg.expr;
+  LLVMValueRef loaded =
+      LLVMBuildLoad2(g->builder, map_type(g, in_tmp_ty), in_tmp, "in.ehv");
+  return emit_call_arg_eh_push(g, inner, loaded, locals);
 }
 
 /* 调用无法解析时的兜底返回值。

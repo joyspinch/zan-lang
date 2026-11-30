@@ -194,6 +194,7 @@ typedef struct {
   bool is_local_inline_array;
   bool is_ref_local;
   bool is_byref_param;
+  bool is_in_param;
   bool is_scoped_param;
 } own_slot_t;
 
@@ -364,6 +365,7 @@ static int own_add_slot(own_ctx_t *ctx, zan_istr_t name, zan_type_t *type,
   s->is_local_inline_array = is_local_inline_array;
   s->is_ref_local = false;
   s->is_byref_param = false;
+  s->is_in_param = false;
   s->is_scoped_param = false;
   own_bit_clear(&ctx->moved, idx);
   own_bit_clear(&ctx->crossed_await, idx);
@@ -655,6 +657,13 @@ static void own_check_expr(own_ctx_t *ctx, zan_ast_node_t *expr,
       return;
     }
     if (consume_value) {
+      if (ctx->slots[idx].is_in_param) {
+        zan_diag_emit_code(
+            ctx->c->diag, DIAG_ERROR, expr->loc, 2152,
+            "cannot move non-copyable (~Copyable) value out of borrowed 'in' parameter '%.*s'",
+            (int)expr->ident.name.len, expr->ident.name.str);
+        return;
+      }
       if (ctx->loop_depth > ctx->slots[idx].loop_depth) {
         zan_diag_emit_code(
             ctx->c->diag, DIAG_ERROR, expr->loc, 2152,
@@ -678,7 +687,7 @@ static void own_check_expr(own_ctx_t *ctx, zan_ast_node_t *expr,
   }
   case AST_REF_ARG: {
     zan_ast_node_t *inner = expr->ref_arg.expr;
-    if (expr->ref_arg.is_out) {
+    if (expr->ref_arg.is_out == 1) {
       if (inner && inner->kind == AST_IDENTIFIER) {
         int idx = own_find_slot(ctx, inner->ident.name);
         if (idx >= 0) {
@@ -704,22 +713,62 @@ static void own_check_expr(own_ctx_t *ctx, zan_ast_node_t *expr,
     own_check_expr(ctx, expr->index.object, false);
     own_check_expr(ctx, expr->index.index, true);
     return;
-  case AST_CALL:
+  case AST_CALL: {
     own_check_expr(ctx, expr->call.callee, false);
+    zan_ast_list_t *callee_ps = NULL;
+    if (expr->call.resolved_sym && expr->call.resolved_sym->decl &&
+        (expr->call.resolved_sym->decl->kind == AST_METHOD_DECL ||
+         expr->call.resolved_sym->decl->kind == AST_CONSTRUCTOR_DECL)) {
+      callee_ps = &expr->call.resolved_sym->decl->method_decl.params;
+    }
     for (int i = 0; i < expr->call.args.count; i++) {
       zan_ast_node_t *arg = expr->call.args.items[i];
-      if (arg && arg->kind == AST_REF_ARG)
+      bool is_in_param =
+          callee_ps && i < callee_ps->count && callee_ps->items[i] &&
+          callee_ps->items[i]->kind == AST_PARAM &&
+          callee_ps->items[i]->param.by_ref == 3;
+      if ((arg && arg->kind == AST_REF_ARG) || is_in_param)
         own_check_expr(ctx, arg, false);
       else
         own_check_expr(ctx, arg, true);
     }
     return;
-  case AST_NEW_EXPR:
+  }
+  case AST_NEW_EXPR: {
     if (expr->new_expr.call_init)
       own_check_expr(ctx, expr->new_expr.call_init, true);
+    zan_ast_list_t *ctor_ps = NULL;
+    if (expr->new_expr.type) {
+      zan_type_t *nt =
+          zan_binder_resolve_type(ctx->c->binder, expr->new_expr.type);
+      if (nt && nt->sym) {
+        int argc = expr->new_expr.args.count;
+        zan_symbol_t *matched = NULL;
+        int match_cnt = 0;
+        for (int mi = 0; mi < nt->sym->member_count; mi++) {
+          zan_symbol_t *m = nt->sym->members[mi];
+          if (!m || m->kind != SYM_CONSTRUCTOR || !m->decl ||
+              m->decl->kind != AST_CONSTRUCTOR_DECL ||
+              (m->modifiers & MOD_STATIC))
+            continue;
+          int lo = 0, hi = 0;
+          ctor_arity(m->decl, &lo, &hi);
+          if (argc >= lo && (hi < 0 || argc <= hi)) {
+            matched = m;
+            match_cnt++;
+          }
+        }
+        if (match_cnt == 1 && matched)
+          ctor_ps = &matched->decl->method_decl.params;
+      }
+    }
     for (int i = 0; i < expr->new_expr.args.count; i++) {
       zan_ast_node_t *arg = expr->new_expr.args.items[i];
-      if (arg && arg->kind == AST_REF_ARG)
+      bool is_in_param =
+          ctor_ps && i < ctor_ps->count && ctor_ps->items[i] &&
+          ctor_ps->items[i]->kind == AST_PARAM &&
+          ctor_ps->items[i]->param.by_ref == 3;
+      if ((arg && arg->kind == AST_REF_ARG) || is_in_param)
         own_check_expr(ctx, arg, false);
       else
         own_check_expr(ctx, arg, true);
@@ -727,6 +776,7 @@ static void own_check_expr(own_ctx_t *ctx, zan_ast_node_t *expr,
     for (int i = 0; i < expr->new_expr.arg_inits.count; i++)
       own_check_expr(ctx, expr->new_expr.arg_inits.items[i], true);
     return;
+  }
   case AST_ASSIGNMENT: {
     /* Evaluate RHS first so `h = Transform(h)` moves old h then re-inits h */
     own_check_expr(ctx, expr->binary.right, true);
@@ -1067,6 +1117,12 @@ static void checker_check_method_ownership(zan_checker_t *c,
       continue;
     zan_type_t *pt =
         p->param.type ? zan_binder_resolve_type(c->binder, p->param.type) : NULL;
+    if (ctx.is_async && p->param.by_ref == 3) {
+      zan_diag_emit_code(
+          c->diag, DIAG_ERROR, p->loc, 2158,
+          "'async' method cannot have 'in' parameter '%.*s'",
+          (int)p->param.name.len, p->param.name.str);
+    }
     if (pt) {
       checker_check_ownership_type_ref(c, pt, p->loc);
       if (ctx.is_async && checker_type_is_ref_struct(pt)) {
@@ -1084,6 +1140,7 @@ static void checker_check_method_ownership(zan_checker_t *c,
         own_add_slot(&ctx, p->param.name, pt, local_arr, p->param.is_scoped != 0);
     if (pidx >= 0) {
       ctx.slots[pidx].is_byref_param = p->param.by_ref != 0;
+      ctx.slots[pidx].is_in_param = p->param.by_ref == 3;
       ctx.slots[pidx].is_scoped_param = p->param.is_scoped != 0;
     }
   }

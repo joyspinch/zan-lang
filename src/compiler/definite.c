@@ -266,7 +266,7 @@ static void da_call_args(struct da_ctx *c, zan_ast_list_t *args) {
         zan_ast_node_t *a = args->items[i];
         if (!a) continue;
         if (a->kind == AST_REF_ARG) {
-            if (a->ref_arg.is_out) {
+            if (a->ref_arg.is_out == 1) {
                 if (a->ref_arg.decl_type && a->ref_arg.expr &&
                     a->ref_arg.expr->kind == AST_IDENTIFIER) {
                     da_declare(c, a->ref_arg.expr->ident.name, true, false);

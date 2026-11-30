@@ -65,7 +65,9 @@ static void method_sig(const zan_ast_node_t *m, char *buf, int cap) {
         n += snprintf(buf + n, (size_t)(cap - n), "%s%s%s%s %.*s",
                       i > 0 ? ", " : "",
                       p->param.is_this ? "this " : "",
-                      p->param.by_ref == 1 ? "ref " : (p->param.by_ref == 2 ? "out " : ""),
+                      p->param.by_ref == 1 ? "ref "
+                          : (p->param.by_ref == 2 ? "out "
+                          : (p->param.by_ref == 3 ? "in " : "")),
                       pt,
                       (int)p->param.name.len, p->param.name.str);
     }

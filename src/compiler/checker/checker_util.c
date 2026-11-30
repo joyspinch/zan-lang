@@ -829,7 +829,228 @@ static zan_symbol_t *assign_target_field(zan_checker_t *c, zan_ast_node_t *lhs,
   return NULL;
 }
 
+typedef struct {
+  zan_symbol_t *struct_sym;
+  zan_ast_node_t *mdecl;
+  int depth;
+  bool mutates;
+  zan_istr_t shadowed[64];
+  int shadowed_count;
+} struct_mut_scan_t;
+
+static bool struct_mut_name_eq(zan_istr_t a, zan_istr_t b) {
+  return a.len == b.len && a.len > 0 && memcmp(a.str, b.str, a.len) == 0;
+}
+
+static bool struct_mut_is_shadowed(const struct_mut_scan_t *s, zan_istr_t name) {
+  for (int i = 0; i < s->shadowed_count; i++) {
+    if (struct_mut_name_eq(s->shadowed[i], name))
+      return true;
+  }
+  return false;
+}
+
+static bool struct_mut_is_field(zan_symbol_t *struct_sym, zan_istr_t name) {
+  if (!struct_sym)
+    return false;
+  for (int i = 0; i < struct_sym->member_count; i++) {
+    zan_symbol_t *m = struct_sym->members[i];
+    if (!m)
+      continue;
+    if ((m->kind == SYM_FIELD || m->kind == SYM_PROPERTY) &&
+        !(m->modifiers & MOD_STATIC) && struct_mut_name_eq(m->name, name))
+      return true;
+  }
+  return false;
+}
+
+static bool struct_mut_targets_this(const struct_mut_scan_t *s,
+                                    zan_ast_node_t *e) {
+  while (e) {
+    if (e->kind == AST_THIS_EXPR)
+      return true;
+    if (e->kind == AST_IDENTIFIER) {
+      return !struct_mut_is_shadowed(s, e->ident.name) &&
+             struct_mut_is_field(s->struct_sym, e->ident.name);
+    }
+    if (e->kind == AST_MEMBER_ACCESS) {
+      e = e->member.object;
+      continue;
+    }
+    if (e->kind == AST_INDEX) {
+      e = e->index.object;
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
+static bool checker_struct_method_mutates_this(zan_symbol_t *msym,
+                                               zan_symbol_t *struct_sym,
+                                               int depth);
+
+static zan_walk_action_t struct_mut_visit(zan_ast_node_t *n, void *u) {
+  struct_mut_scan_t *s = (struct_mut_scan_t *)u;
+  if (!n)
+    return ZAN_WALK_CONTINUE;
+  switch (n->kind) {
+  case AST_LAMBDA:
+    return ZAN_WALK_SKIP_CHILDREN;
+  case AST_VAR_DECL:
+    if (s->shadowed_count < 64)
+      s->shadowed[s->shadowed_count++] = n->var_decl.name;
+    break;
+  case AST_FOREACH_STMT:
+    if (s->shadowed_count < 64)
+      s->shadowed[s->shadowed_count++] = n->foreach_stmt.var_name;
+    break;
+  case AST_ASSIGNMENT:
+    if (struct_mut_targets_this(s, n->binary.left)) {
+      s->mutates = true;
+      return ZAN_WALK_ABORT;
+    }
+    break;
+  case AST_UNARY:
+  case AST_POSTFIX_UNARY:
+    if ((n->unary.op == TK_PLUS_PLUS || n->unary.op == TK_MINUS_MINUS) &&
+        struct_mut_targets_this(s, n->unary.operand)) {
+      s->mutates = true;
+      return ZAN_WALK_ABORT;
+    }
+    break;
+  case AST_REF_ARG:
+    if (n->ref_arg.is_out != 2 &&
+        struct_mut_targets_this(s, n->ref_arg.expr)) {
+      s->mutates = true;
+      return ZAN_WALK_ABORT;
+    }
+    break;
+  case AST_CALL: {
+    zan_ast_node_t *callee = n->call.callee;
+    zan_symbol_t *cs = n->call.resolved_sym;
+    if (cs && cs->kind == SYM_METHOD && !(cs->modifiers & MOD_STATIC) &&
+        cs->parent && cs->parent->kind == SYM_STRUCT) {
+      bool on_this = false;
+      if (callee && callee->kind == AST_IDENTIFIER)
+        on_this = true;
+      else if (callee && callee->kind == AST_MEMBER_ACCESS &&
+               struct_mut_targets_this(s, callee->member.object))
+        on_this = true;
+      if (on_this && cs->decl != s->mdecl &&
+          checker_struct_method_mutates_this(cs, cs->parent, s->depth + 1)) {
+        s->mutates = true;
+        return ZAN_WALK_ABORT;
+      }
+    } else if (!cs && callee) {
+      zan_istr_t mname = {NULL, 0};
+      bool on_this = false;
+      if (callee->kind == AST_IDENTIFIER) {
+        mname = callee->ident.name;
+        on_this = true;
+      } else if (callee->kind == AST_MEMBER_ACCESS &&
+                 callee->member.object &&
+                 callee->member.object->kind == AST_THIS_EXPR) {
+        mname = callee->member.name;
+        on_this = true;
+      }
+      if (on_this && mname.len > 0 && s->struct_sym) {
+        for (int i = 0; i < s->struct_sym->member_count; i++) {
+          zan_symbol_t *m = s->struct_sym->members[i];
+          if (!m || m->kind != SYM_METHOD || (m->modifiers & MOD_STATIC))
+            continue;
+          if (!struct_mut_name_eq(m->name, mname))
+            continue;
+          if (m->decl != s->mdecl &&
+              checker_struct_method_mutates_this(m, s->struct_sym,
+                                                 s->depth + 1)) {
+            s->mutates = true;
+            return ZAN_WALK_ABORT;
+          }
+        }
+      }
+    }
+    break;
+  }
+  default:
+    break;
+  }
+  return ZAN_WALK_CONTINUE;
+}
+
+static bool checker_struct_method_mutates_this(zan_symbol_t *msym,
+                                               zan_symbol_t *struct_sym,
+                                               int depth) {
+  if (!msym || !struct_sym || msym->kind != SYM_METHOD ||
+      (msym->modifiers & MOD_STATIC))
+    return false;
+  if (depth >= 8)
+    return true;
+  if (!msym->decl || msym->decl->kind != AST_METHOD_DECL ||
+      !msym->decl->method_decl.body)
+    return false;
+  struct_mut_scan_t s;
+  memset(&s, 0, sizeof(s));
+  s.struct_sym = struct_sym;
+  s.mdecl = msym->decl;
+  s.depth = depth;
+  for (int i = 0; i < msym->decl->method_decl.params.count; i++) {
+    zan_ast_node_t *p = msym->decl->method_decl.params.items[i];
+    if (p && p->kind == AST_PARAM && s.shadowed_count < 64)
+      s.shadowed[s.shadowed_count++] = p->param.name;
+  }
+  zan_ast_walk(msym->decl->method_decl.body, struct_mut_visit, NULL, &s);
+  return s.mutates;
+}
+
+static zan_ast_node_t *checker_in_param_decl(zan_checker_t *c,
+                                           zan_ast_node_t *expr,
+                                           bool check_struct_member) {
+  if (!c || !expr)
+    return NULL;
+  zan_ast_node_t *cur = expr;
+  while (cur) {
+    if (cur->kind == AST_IDENTIFIER) {
+      struct checker_local *slot = checker_find_local_slot(c, cur->ident.name);
+      if (slot && slot->decl && slot->decl->kind == AST_PARAM &&
+          slot->decl->param.by_ref == 3) {
+        return slot->decl;
+      }
+      return NULL;
+    }
+    if (!check_struct_member)
+      return NULL;
+    if (cur->kind == AST_MEMBER_ACCESS && cur->member.object) {
+      zan_type_t *ot = cur->member.object->resolved_type;
+      if (ot && ot->kind != TYPE_STRUCT)
+        return NULL;
+      cur = cur->member.object;
+      continue;
+    }
+    if (cur->kind == AST_INDEX && cur->index.object) {
+      zan_type_t *ot = cur->index.object->resolved_type;
+      if (ot && ot->kind != TYPE_STRUCT)
+        return NULL;
+      cur = cur->index.object;
+      continue;
+    }
+    return NULL;
+  }
+  return NULL;
+}
+
 static void check_readonly_assignment(zan_checker_t *c, zan_ast_node_t *expr) {
+  if (expr && expr->binary.left) {
+    zan_ast_node_t *in_p =
+        checker_in_param_decl(c, expr->binary.left, true);
+    if (in_p) {
+      zan_diag_emit_code(
+          c->diag, DIAG_ERROR, expr->loc, 2008,
+          "cannot assign to readonly 'in' parameter '%.*s' or its members",
+          (int)in_p->param.name.len, in_p->param.name.str);
+      return;
+    }
+  }
   if (expr && expr->binary.left && expr->binary.left->kind == AST_INDEX) {
     zan_type_t *obj =
         zan_checker_check_expr(c, expr->binary.left->index.object);
@@ -881,6 +1102,14 @@ static void check_readonly_assignment(zan_checker_t *c, zan_ast_node_t *expr) {
 static void check_readonly_incdec(zan_checker_t *c, zan_ast_node_t *expr) {
   if (!expr || !expr->unary.operand)
     return;
+  zan_ast_node_t *in_p = checker_in_param_decl(c, expr->unary.operand, true);
+  if (in_p) {
+    zan_diag_emit_code(
+        c->diag, DIAG_ERROR, expr->loc, 2008,
+        "cannot modify readonly 'in' parameter '%.*s' or its members",
+        (int)in_p->param.name.len, in_p->param.name.str);
+    return;
+  }
   zan_ast_node_t *operand = expr->unary.operand;
   zan_symbol_t *field = NULL;
   if (operand->kind == AST_IDENTIFIER) {

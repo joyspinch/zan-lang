@@ -384,6 +384,12 @@ static void emit_user_method_bodies(zan_irgen_t *g, method_body_work_t *work,
                 local_add(locals, param->param.name,
                           LLVMGetParam(fn, (unsigned)(k + param_offset)), pt);
                 locals->vars[locals->count - 1].is_scoped = param->param.is_scoped;
+                if (param->param.by_ref == 3) {
+                    unsigned rok = LLVMGetEnumAttributeKindForName("readonly", 8);
+                    if (rok)
+                        LLVMAddAttributeAtIndex(fn, (unsigned)(k + param_offset + 1),
+                                                LLVMCreateEnumAttribute(g->ctx, rok, 0));
+                }
                 if (param->param.is_noalias) {
                     unsigned nak = LLVMGetEnumAttributeKindForName("noalias", 7);
                     if (nak)
@@ -392,9 +398,11 @@ static void emit_user_method_bodies(zan_irgen_t *g, method_body_work_t *work,
                 }
                 if (pt && pt->kind == TYPE_STRING)
                     locals->vars[locals->count - 1].opaque_string = 1;
-                if (is_rc_managed_type(pt))
-                    locals->vars[locals->count - 1].byref_slot =
+                if (is_rc_managed_type(pt)) {
+                    locals->vars[locals->count - 1].byref_slot = 1;
+                    if (param->param.by_ref != 3)
                         locals->vars[locals->count - 1].arc_owned = 1;
+                }
                 box_captured_parameter(g, locals, param, pt,
                                        param_types[k + param_offset],
                                        LLVMGetParam(fn, (unsigned)(k + param_offset)),
@@ -610,17 +618,26 @@ static void emit_user_method_bodies(zan_irgen_t *g, method_body_work_t *work,
                         LLVMCountParamTypes(target_fn_type) == (unsigned)(argc + 1);
                     LLVMValueRef *cargs = (LLVMValueRef *)malloc(
                         sizeof(LLVMValueRef) * (size_t)(argc + (need_gctx ? 1 : 0)));
+                    LLVMValueRef *in_tmps = (LLVMValueRef *)calloc(
+                        (size_t)(init_args->count > 0 ? init_args->count : 1),
+                        sizeof(LLVMValueRef));
+                    zan_type_t **in_tmp_tys = (zan_type_t **)calloc(
+                        (size_t)(init_args->count > 0 ? init_args->count : 1),
+                        sizeof(zan_type_t *));
                     cargs[0] = thisv;
                     int eh_pushed = 0;
                     for (int ai = 0; ai < init_args->count; ai++) {
                         zan_ast_node_t *param =
                             target->decl->method_decl.params.items[ai];
                         zan_type_t *pt = resolve_type_ctx(g, param->param.type);
-                        cargs[ai + 1] = emit_arg_typed(
-                            g, init_args->items[ai], pt, locals);
+                        cargs[ai + 1] = emit_arg_for_param(
+                            g, target->decl, ai, init_args->items[ai], pt,
+                            locals, &in_tmps[ai], &in_tmp_tys[ai]);
                         if (!g->current_fn_no_runtime &&
-                            emit_call_arg_eh_push(g, init_args->items[ai],
-                                                  cargs[ai + 1], locals))
+                            emit_call_arg_eh_push_for_param(
+                                g, target->decl, ai, init_args->items[ai],
+                                cargs[ai + 1], in_tmps[ai], in_tmp_tys[ai],
+                                locals))
                             eh_pushed++;
                     }
                     if (need_gctx) {
@@ -644,8 +661,11 @@ static void emit_user_method_bodies(zan_irgen_t *g, method_body_work_t *work,
                         emit_eh_tmp_pop(g);
                     initializer_target_called = true;
                     for (int ai = 0; ai < init_args->count; ai++)
-                        emit_release_owned_call_temp(
-                            g, init_args->items[ai], cargs[ai + 1], locals);
+                        emit_release_call_arg_slot(
+                            g, target->decl, ai, init_args->items[ai],
+                            cargs[ai + 1], in_tmps[ai], in_tmp_tys[ai], locals);
+                    free(in_tmp_tys);
+                    free(in_tmps);
                     free(cargs);
                 }
             }
@@ -1353,6 +1373,12 @@ static void emit_method_spec_body(zan_irgen_t *g, int idx) {
         if (param->param.by_ref) {
             local_add(locals, param->param.name, LLVMGetParam(sp.fn, pi), pt);
             locals->vars[locals->count - 1].is_scoped = param->param.is_scoped;
+            if (param->param.by_ref == 3) {
+                unsigned rok = LLVMGetEnumAttributeKindForName("readonly", 8);
+                if (rok)
+                    LLVMAddAttributeAtIndex(sp.fn, pi + 1,
+                                            LLVMCreateEnumAttribute(g->ctx, rok, 0));
+            }
             if (param->param.is_noalias) {
                 unsigned nak = LLVMGetEnumAttributeKindForName("noalias", 7);
                 if (nak)
@@ -1361,9 +1387,11 @@ static void emit_method_spec_body(zan_irgen_t *g, int idx) {
             }
             if (pt && pt->kind == TYPE_STRING)
                 locals->vars[locals->count - 1].opaque_string = 1;
-            if (is_rc_managed_type(pt))
-                locals->vars[locals->count - 1].byref_slot =
+            if (is_rc_managed_type(pt)) {
+                locals->vars[locals->count - 1].byref_slot = 1;
+                if (param->param.by_ref != 3)
                     locals->vars[locals->count - 1].arc_owned = 1;
+            }
             box_captured_parameter(g, locals, param, pt, param_types[pi],
                                    LLVMGetParam(sp.fn, pi),
                                    member->method_decl.body);
