@@ -158,7 +158,9 @@ void emit_dict_value_set(zan_irgen_t *g, zan_type_t *dict_type,
     LLVMTypeRef i64 = LLVMInt64TypeInContext(g->ctx);
     zan_type_t *key_type = dict_key_type(g, dict_type);
     zan_type_t *value_type = dict_value_type(dict_type);
-    LLVMValueRef value_words = load_dict_value_words(g, raw);
+    bool dset_vw1 = (value_type && !type_mentions_canon(value_type) &&
+                     elem_slot_words(g, value_type) == 1);
+    LLVMValueRef value_words = dset_vw1 ? NULL : load_dict_value_words(g, raw);
     LLVMValueRef existing = emit_dict_find(g, dict_type, raw, key);
     LLVMValueRef was_hit = zan_icmp(g->builder, LLVMIntSGE, existing,
         LLVMConstInt(i64, 0, 0), "dset.hit");
@@ -175,8 +177,9 @@ void emit_dict_value_set(zan_irgen_t *g, zan_type_t *dict_type,
     LLVMValueRef hit_values = LLVMBuildLoad2(g->builder, LLVMPointerType(i64, 0),
         values_ptr, "dset.vals");
     zan_tbaa_tag_meta(g, hit_values);
-    LLVMValueRef hit_word = zan_mul(g->builder, existing, value_words,
-        "dset.word");
+    LLVMValueRef hit_word = dset_vw1
+        ? existing
+        : zan_mul(g->builder, existing, value_words, "dset.word");
     LLVMValueRef hit_slot = LLVMBuildInBoundsGEP2(g->builder, i64, hit_values,
         &hit_word, 1, "dset.slot");
     emit_release_owned_call_temp(g, key_expr, key, locals);
@@ -190,8 +193,9 @@ void emit_dict_value_set(zan_irgen_t *g, zan_type_t *dict_type,
     LLVMValueRef app_values = LLVMBuildLoad2(g->builder, LLVMPointerType(i64, 0),
         values_ptr, "dset.vals.new");
     zan_tbaa_tag_meta(g, app_values);
-    LLVMValueRef app_word = zan_mul(g->builder, new_idx, value_words,
-        "dset.word.new");
+    LLVMValueRef app_word = dset_vw1
+        ? new_idx
+        : zan_mul(g->builder, new_idx, value_words, "dset.word.new");
     LLVMValueRef app_slot = LLVMBuildInBoundsGEP2(g->builder, i64, app_values,
         &app_word, 1, "dset.slot.new");
     if (key_type && is_rc_managed_type(key_type) &&

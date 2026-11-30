@@ -398,6 +398,7 @@ case AST_FOR_STMT: {
   bce_for_plan_t bce_plan;
   bce_plan_for_loop(g, stmt, locals, &bce_plan);
 
+  LLVMValueRef hoisted_limit = NULL;
   if (bce_plan.can_version) {
     /* Fast-path + Slow-path versioned loop: 0 bounds checks + scoped noalias on fast path,
      * 100% identical checked/overlapping semantics on slow path. */
@@ -469,11 +470,25 @@ case AST_FOR_STMT: {
           bce_plan.static_span->noalias_scope_id;
       g->loop_bce_count++;
     }
+    if (bce_plan.static_span && bce_plan.limit_expr && !bce_plan.unsafe_cf &&
+        !g->current_async_frame && stmt->for_stmt.cond &&
+        stmt->for_stmt.cond->kind == AST_BINARY &&
+        stmt->for_stmt.cond->binary.op == TK_LESS) {
+      hoisted_limit = emit_expr(g, bce_plan.limit_expr, locals);
+    }
     LLVMBuildBr(g->builder, cond_bb);
   }
   LLVMPositionBuilderAtEnd(g->builder, cond_bb);
   if (stmt->for_stmt.cond) {
-    LLVMValueRef cond = emit_expr(g, stmt->for_stmt.cond, locals);
+    LLVMValueRef cond;
+    if (hoisted_limit) {
+      LLVMValueRef iv_val =
+          emit_expr(g, stmt->for_stmt.cond->binary.left, locals);
+      cond = emit_binary_op_values(g, stmt->for_stmt.cond, iv_val,
+                                   hoisted_limit, locals);
+    } else {
+      cond = emit_expr(g, stmt->for_stmt.cond, locals);
+    }
     cond = zan_tobool(g->builder, cond, "tobool");
     if (locals->count > for_body_start) {
       LLVMBasicBlockRef false_bb =

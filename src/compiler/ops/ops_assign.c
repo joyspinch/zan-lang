@@ -448,12 +448,17 @@ binding_lowered:
                     LLVMValueRef list_ptr = LLVMBuildBitCast(g->builder, raw,
                         LLVMPointerType(g->list_struct_type, 0), "lptr");
                     LLVMValueRef idx = emit_expr(g, expr->binary.left->index.index, locals);
-                    LLVMValueRef count_field = LLVMBuildStructGEP2(g->builder,
-                        g->list_struct_type, list_ptr, 0, "countf");
-                    LLVMValueRef count = LLVMBuildLoad2(g->builder,
-                        LLVMInt64TypeInContext(g->ctx), count_field, "count");
-                    zan_tbaa_tag_cnt(g, count);
-                    LLVMValueRef ls_oob = emit_index_bounds_check(g, idx, count, expr->loc, "list");
+                    LLVMValueRef ls_oob = NULL;
+                    if (!irgen_bce_check(g, expr->binary.left->index.object,
+                                         expr->binary.left->index.index,
+                                         locals, NULL)) {
+                        LLVMValueRef count_field = LLVMBuildStructGEP2(g->builder,
+                            g->list_struct_type, list_ptr, 0, "countf");
+                        LLVMValueRef count = LLVMBuildLoad2(g->builder,
+                            LLVMInt64TypeInContext(g->ctx), count_field, "count");
+                        zan_tbaa_tag_cnt(g, count);
+                        ls_oob = emit_index_bounds_check(g, idx, count, expr->loc, "list");
+                    }
                     LLVMBasicBlockRef ls_do = NULL, ls_end = NULL;
                     emit_oob_store_split(g, ls_oob, &ls_do, &ls_end);
                     if (LLVMGetTypeKind(LLVMTypeOf(idx)) == LLVMIntegerTypeKind &&
@@ -502,7 +507,14 @@ binding_lowered:
                         LLVMValueRef idx_1d = NULL;
                         LLVMValueRef ar_oob = LLVMConstInt(LLVMInt1TypeInContext(g->ctx), 0, 0);
                         int is_arr_1d = 0;
-                        if (local->type && local->type->kind == TYPE_ARRAY)
+                        bool arr_bce_ok =
+                            local->type && local->type->kind == TYPE_ARRAY &&
+                            local->type->array_rank <= 1 &&
+                            irgen_bce_check(g, expr->binary.left->index.object,
+                                            expr->binary.left->index.index,
+                                            locals, NULL);
+                        if (local->type && local->type->kind == TYPE_ARRAY &&
+                            !arr_bce_ok)
                             arr_ptr = emit_array_null_guard(
                                 g, arr_ptr, expr->loc,
                                 "null reference where an array is required (element store)");
@@ -515,9 +527,15 @@ binding_lowered:
                             idx_1d = emit_expr(g, expr->binary.left->index.index, locals);
                             if (local->type && local->type->kind == TYPE_ARRAY) {
                                 is_arr_1d = 1;
-                                LLVMValueRef arr_len = zan_array_len(g, arr_ptr);
-                                ar_oob = emit_index_bounds_check(g, idx_1d, arr_len,
-                                    expr->loc, "array");
+                                if (!arr_bce_ok) {
+                                    LLVMValueRef arr_len = zan_array_len(g, arr_ptr);
+                                    ar_oob = emit_index_bounds_check(g, idx_1d, arr_len,
+                                        expr->loc, "array");
+                                } else if (LLVMGetTypeKind(LLVMTypeOf(idx_1d)) == LLVMIntegerTypeKind &&
+                                           LLVMGetIntTypeWidth(LLVMTypeOf(idx_1d)) < 64) {
+                                    idx_1d = LLVMBuildSExt(g->builder, idx_1d,
+                                        LLVMInt64TypeInContext(g->ctx), "idxext");
+                                }
                             }
                         }
                         LLVMBasicBlockRef ar_do = NULL, ar_end = NULL;

@@ -935,13 +935,26 @@ static LLVMValueRef get_dict_find_spec_fn(zan_irgen_t *g, int key_kind) {
     LLVMPositionBuilderAtEnd(b, do_rb);
     LLVMValueRef rb_ok = zan_call2(b, rbfn_ty, rbfn,
         (LLVMValueRef[]){ draw, is_str_const }, 2, "rb.ok");
-    LLVMBuildCondBr(b, rb_ok, probe, miss);
+    LLVMBasicBlockRef rb_reload = LLVMAppendBasicBlockInContext(c, fn, "rb.reload");
+    LLVMBuildCondBr(b, rb_ok, rb_reload, miss);
+
+    LLVMPositionBuilderAtEnd(b, rb_reload);
+    LLVMValueRef rb_cnt = LLVMBuildLoad2(b, i64, cntp, "rb.cnt");
+    LLVMValueRef rb_ix = LLVMBuildLoad2(b, i8ptr, ixp, "rb.ix");
+    LLVMValueRef rb_icap = LLVMBuildLoad2(b, i64, icapp, "rb.icap");
+    LLVMBuildBr(b, probe);
 
     /* ---- Hot Path Lookup Probe ---- */
     LLVMPositionBuilderAtEnd(b, probe);
-    LLVMValueRef pcnt = LLVMBuildLoad2(b, i64, cntp, "pcnt");
-    LLVMValueRef pix = LLVMBuildLoad2(b, i8ptr, ixp, "pix");
-    LLVMValueRef pcap = LLVMBuildLoad2(b, i64, icapp, "pcap");
+    LLVMValueRef pcnt = LLVMBuildPhi(b, i64, "pcnt");
+    LLVMAddIncoming(pcnt, (LLVMValueRef[]){ cnt, rb_cnt },
+                    (LLVMBasicBlockRef[]){ live, rb_reload }, 2);
+    LLVMValueRef pix = LLVMBuildPhi(b, i8ptr, "pix");
+    LLVMAddIncoming(pix, (LLVMValueRef[]){ ix, rb_ix },
+                    (LLVMBasicBlockRef[]){ live, rb_reload }, 2);
+    LLVMValueRef pcap = LLVMBuildPhi(b, i64, "pcap");
+    LLVMAddIncoming(pcap, (LLVMValueRef[]){ icap, rb_icap },
+                    (LLVMBasicBlockRef[]){ live, rb_reload }, 2);
     LLVMValueRef pks = LLVMBuildLoad2(b, i8pp, kp, "pks");
     LLVMValueRef pmask = zan_sub(b, pcap, LLVMConstInt(i64, 1, 0), "pmask");
     LLVMValueRef p_slots_off = zan_add(b, pcap, LLVMConstInt(i64, 16, 0), "p_slots_off");

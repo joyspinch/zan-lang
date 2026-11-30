@@ -444,9 +444,9 @@ static LLVMValueRef mask_shift_count(zan_irgen_t *g, zan_ast_node_t *lhs,
                    LLVMConstInt(LLVMTypeOf(count), bits - 1, 0), "sh.mask");
 }
 
-static LLVMValueRef emit_binary_op_values(zan_irgen_t *g, zan_ast_node_t *expr,
-                                          LLVMValueRef left, LLVMValueRef right,
-                                          local_scope_t *locals) {
+LLVMValueRef emit_binary_op_values(zan_irgen_t *g, zan_ast_node_t *expr,
+                                   LLVMValueRef left, LLVMValueRef right,
+                                   local_scope_t *locals) {
         /* Lifted nullable payloads enter here directly, bypassing the outer
          * expression dispatch. Decimal always uses its pointer-based ABI. */
         if (LLVMTypeOf(left) == get_decimal_type(g) ||

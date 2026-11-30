@@ -252,12 +252,17 @@ LLVMValueRef emit_expr_index(zan_irgen_t *g, zan_ast_node_t *expr,
         g->builder, arr_ptr, LLVMPointerType(g->list_struct_type, 0), "lptr");
     zan_type_t *et = container_elem_type(arr_type);
     LLVMValueRef idx = emit_expr(g, expr->index.index, locals);
-    LLVMValueRef count_field = LLVMBuildStructGEP2(
-        g->builder, g->list_struct_type, list_ptr, 0, "countf");
-    LLVMValueRef count = LLVMBuildLoad2(g->builder, i64, count_field, "count");
-    zan_tbaa_tag_cnt(g, count);
-    LLVMValueRef oob =
-        emit_index_bounds_check(g, idx, count, expr->loc, "list");
+    bool bce_ok = irgen_bce_check(g, expr->index.object, expr->index.index,
+                                  locals, NULL);
+    LLVMValueRef oob = NULL;
+    if (!bce_ok) {
+      LLVMValueRef count_field = LLVMBuildStructGEP2(
+          g->builder, g->list_struct_type, list_ptr, 0, "countf");
+      LLVMValueRef count =
+          LLVMBuildLoad2(g->builder, i64, count_field, "count");
+      zan_tbaa_tag_cnt(g, count);
+      oob = emit_index_bounds_check(g, idx, count, expr->loc, "list");
+    }
     if (LLVMGetTypeKind(LLVMTypeOf(idx)) == LLVMIntegerTypeKind &&
         LLVMGetIntTypeWidth(LLVMTypeOf(idx)) < 64) {
       idx = LLVMBuildSExt(g->builder, idx, i64, "ext");
@@ -366,8 +371,12 @@ LLVMValueRef emit_expr_index(zan_irgen_t *g, zan_ast_node_t *expr,
                        expr->loc, "Dict key not found in indexer read");
     LLVMBuildBr(g->builder, done_bb);
     LLVMPositionBuilderAtEnd(g->builder, hit_bb);
-    LLVMValueRef word = zan_mul(g->builder, found,
-                                load_dict_value_words(g, arr_ptr), "di.word");
+    bool di_vw1 = (dvt && !type_mentions_canon(dvt) &&
+                   elem_slot_words(g, dvt) == 1);
+    LLVMValueRef word = di_vw1 ? found
+                               : zan_mul(g->builder, found,
+                                         load_dict_value_words(g, arr_ptr),
+                                         "di.word");
     LLVMValueRef vslot =
         LLVMBuildInBoundsGEP2(g->builder, i64, vs, &word, 1, "vsl");
     zan_store_fit(g, load_collection_slot_value(g, dvt, vslot), res);
@@ -388,9 +397,12 @@ LLVMValueRef emit_expr_index(zan_irgen_t *g, zan_ast_node_t *expr,
         emit_index_container_eh_push(g, expr, locals, arr_type, arr_orig);
     LLVMValueRef idx = emit_expr(g, expr->index.index, locals);
     if (expr_has_reliable_string_bounds(expr->index.object, locals)) {
-      arr_ptr = emit_string_base_guard(g, arr_ptr, expr->loc);
-      LLVMValueRef str_len = emit_string_buffer_len(g, arr_ptr, expr->loc);
-      idx = emit_index_safe_bounds(g, idx, str_len, expr->loc, "string");
+      if (!irgen_bce_check(g, expr->index.object, expr->index.index, locals,
+                           NULL)) {
+        arr_ptr = emit_string_base_guard(g, arr_ptr, expr->loc);
+        LLVMValueRef str_len = emit_string_buffer_len(g, arr_ptr, expr->loc);
+        idx = emit_index_safe_bounds(g, idx, str_len, expr->loc, "string");
+      }
     } else {
       idx = emit_string_elem_guard(g, arr_ptr, idx, expr->loc, &arr_ptr);
     }
@@ -426,6 +438,29 @@ LLVMValueRef emit_expr_index(zan_irgen_t *g, zan_ast_node_t *expr,
     bool release_temp = !(arr_type->element_type &&
                           arr_type->element_type->kind == TYPE_STRUCT &&
                           type_contains_collection_rc(g, arr_type->element_type, 0));
+    bool arr_bce_ok =
+        arr_type->array_rank <= 1 &&
+        irgen_bce_check(g, expr->index.object, expr->index.index, locals, NULL);
+    if (arr_bce_ok) {
+      LLVMValueRef idx_1d = emit_expr(g, expr->index.index, locals);
+      if (LLVMGetTypeKind(LLVMTypeOf(idx_1d)) == LLVMIntegerTypeKind &&
+          LLVMGetIntTypeWidth(LLVMTypeOf(idx_1d)) < 64)
+        idx_1d = LLVMBuildSExt(g->builder, idx_1d,
+                               LLVMInt64TypeInContext(g->ctx), "arr.ix");
+      LLVMValueRef typed_arr = LLVMBuildBitCast(
+          g->builder, arr_ptr, LLVMPointerType(elem_llvm, 0), "arrp");
+      LLVMValueRef elem_ptr =
+          emit_checked_elem_gep(g, elem_llvm, typed_arr, idx_1d, "eidx");
+      LLVMValueRef fast = promote_loaded(
+          g, LLVMBuildLoad2(g->builder, elem_llvm, elem_ptr, "elem"),
+          arr_type->element_type);
+      if (arr_eh_pushed)
+        emit_eh_tmp_pop(g);
+      if (!release_temp)
+        return fast;
+      return finish_index_of_temp(g, expr, locals, arr_type,
+                                  arr_type->element_type, arr_orig, fast);
+    }
     LLVMValueRef isnull = LLVMBuildIsNull(g->builder, arr_ptr, "arridx.null");
     emit_runtime_check(g, isnull, expr->loc,
                        "null reference where a string/byte buffer is required "

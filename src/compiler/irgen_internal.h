@@ -1229,6 +1229,9 @@ LLVMValueRef emit_expr_assignment(zan_irgen_t *g, zan_ast_node_t *expr,
                                   local_scope_t *locals);
 LLVMValueRef emit_expr_binary(zan_irgen_t *g, zan_ast_node_t *expr,
                               local_scope_t *locals);
+LLVMValueRef emit_binary_op_values(zan_irgen_t *g, zan_ast_node_t *expr,
+                                   LLVMValueRef left, LLVMValueRef right,
+                                   local_scope_t *locals);
 LLVMValueRef emit_expr_identifier(zan_irgen_t *g, zan_ast_node_t *expr,
                                   local_scope_t *locals);
 LLVMValueRef emit_expr_unary(zan_irgen_t *g, zan_ast_node_t *expr,

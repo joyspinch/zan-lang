@@ -775,6 +775,11 @@ g->rt_alloc = LLVMAddFunction(g->mod, "zan_rt_alloc", alloc_type);
     LLVMAddAttributeAtIndex(g->rt_alloc, LLVMAttributeReturnIndex,
                             LLVMCreateEnumAttribute(g->ctx, noalias_kind, 0));
   }
+  unsigned align_kind = LLVMGetEnumAttributeKindForName("align", 5);
+  if (align_kind) {
+    LLVMAddAttributeAtIndex(g->rt_alloc, LLVMAttributeReturnIndex,
+                            LLVMCreateEnumAttribute(g->ctx, align_kind, 8));
+  }
 }
 
 {
@@ -814,6 +819,12 @@ g->rt_alloc = LLVMAddFunction(g->mod, "zan_rt_alloc", alloc_type);
           obj_malloc, LLVMAttributeReturnIndex,
           LLVMCreateEnumAttribute(
               g->ctx, LLVMGetEnumAttributeKindForName("noalias", 7), 0));
+      unsigned obj_align_kind = LLVMGetEnumAttributeKindForName("align", 5);
+      if (obj_align_kind) {
+        LLVMAddAttributeAtIndex(
+            obj_malloc, LLVMAttributeReturnIndex,
+            LLVMCreateEnumAttribute(g->ctx, obj_align_kind, 8));
+      }
       zan_mark_nounwind(g, obj_malloc);
     }
   }

@@ -421,7 +421,8 @@ static bool bce_step_is_unit_inc(zan_ast_node_t *step, zan_istr_t iv_name) {
 }
 
 static bool bce_extract_len_bound(zan_ast_node_t *rhs, local_scope_t *locals,
-                                  local_var_t **out_clv, int64_t *out_sub) {
+                                  local_var_t **out_clv, int64_t *out_sub,
+                                  bool *out_is_list) {
   int64_t sub = 0;
   zan_ast_node_t *base = rhs;
   if (rhs && rhs->kind == AST_BINARY && rhs->binary.op == TK_MINUS &&
@@ -431,17 +432,29 @@ static bool bce_extract_len_bound(zan_ast_node_t *rhs, local_scope_t *locals,
     base = rhs->binary.left;
   }
   if (!base || base->kind != AST_MEMBER_ACCESS ||
-      base->member.name.len != 6 ||
-      memcmp(base->member.name.str, "Length", 6) != 0 ||
       !base->member.object || base->member.object->kind != AST_IDENTIFIER)
     return false;
   local_var_t *clv = local_find(locals, base->member.object->ident.name);
-  if (!clv || !clv->type)
+  if (!clv || !clv->type || clv->box_cell || clv->byref_slot || clv->async_decl)
     return false;
-  if (!is_span_type(clv->type) && !is_inline_array_type(clv->type))
+  bool is_len = (base->member.name.len == 6 &&
+                 memcmp(base->member.name.str, "Length", 6) == 0);
+  bool is_cnt = (base->member.name.len == 5 &&
+                 memcmp(base->member.name.str, "Count", 5) == 0);
+  bool is_list = false;
+  if (is_len && (is_span_type(clv->type) || is_inline_array_type(clv->type) ||
+                 (clv->type->kind == TYPE_ARRAY && clv->type->array_rank <= 1) ||
+                 clv->type->kind == TYPE_STRING)) {
+    is_list = false;
+  } else if (is_cnt && type_named(clv->type, "List", 4)) {
+    is_list = true;
+  } else {
     return false;
+  }
   *out_clv = clv;
   *out_sub = sub;
+  if (out_is_list)
+    *out_is_list = is_list;
   return true;
 }
 
@@ -546,6 +559,7 @@ typedef struct {
   local_var_t *static_span;
   int64_t static_max_off;
   bool can_version;
+  bool unsafe_cf;
   zan_ast_node_t *limit_expr;
   local_var_t *ver_spans[8];
   int64_t ver_max_off[8];
@@ -594,14 +608,23 @@ static void bce_plan_for_loop(zan_irgen_t *g, zan_ast_node_t *stmt,
       local_find(locals, cond->binary.left->ident.name) != iv)
     return;
   plan->iv_local = iv;
+  plan->unsafe_cf = unsafe_cf;
   plan->limit_expr = cond->binary.right;
 
-  /* 4. Case A: Static zero-overhead BCE (`i < s.Length` or `i < s.Length - C`) */
+  /* 4. Case A: Static zero-overhead BCE (`i < c.Length` / `c.Count` or `- C`) */
   local_var_t *static_clv = NULL;
   int64_t static_sub = 0;
-  if (bce_extract_len_bound(cond->binary.right, locals, &static_clv, &static_sub) &&
+  bool static_is_list = false;
+  if (bce_extract_len_bound(cond->binary.right, locals, &static_clv,
+                            &static_sub, &static_is_list) &&
+      (static_sub == 0 || iv->type->kind == TYPE_INT ||
+       iv->type->kind == TYPE_LONG) &&
       bce_var_is_invariant(stmt->for_stmt.body, static_clv->name, NULL) &&
-      bce_var_is_invariant(stmt->for_stmt.step, static_clv->name, NULL)) {
+      bce_var_is_invariant(stmt->for_stmt.step, static_clv->name, NULL) &&
+      (!static_is_list ||
+       (ast_loop_preserves_list_width(stmt->for_stmt.cond, static_clv, 0) &&
+        ast_loop_preserves_list_width(stmt->for_stmt.step, static_clv, 0) &&
+        ast_loop_preserves_list_width(stmt->for_stmt.body, static_clv, 0)))) {
     plan->static_span = static_clv;
     plan->static_max_off = static_sub;
   }
