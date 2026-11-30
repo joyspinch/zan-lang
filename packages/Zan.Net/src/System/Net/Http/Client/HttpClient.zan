@@ -66,6 +66,7 @@ public partial class HttpClient : IDisposable {
     private bool useTls;
     private System.Threading.Mutex securityGate;
     private bool securityFrozen;
+    private AtomicInt securityFrozenFlag;
     private bool verifyTls;
     private string clientCertificateFile;
     private string clientPrivateKeyFile;
@@ -101,6 +102,8 @@ public partial class HttpClient : IDisposable {
     private bool keepAliveEnabled;
     private HttpConnectionPool pool;
     private string traceParent;
+    private bool hostSafe;
+    private string cachedKeepAliveTail;
 
     [DllImport("crt")]
     private static extern nint fopen(string path, string mode);
@@ -133,6 +136,7 @@ public partial class HttpClient : IDisposable {
         this.useTls = false;
         this.securityGate = new System.Threading.Mutex();
         this.securityFrozen = false;
+        this.securityFrozenFlag = new AtomicInt(0);
         this.verifyTls = true;
         this.clientCertificateFile = "";
         this.clientPrivateKeyFile = "";
@@ -148,6 +152,8 @@ public partial class HttpClient : IDisposable {
         this.keepAliveEnabled = true;
         this.pool = HttpConnectionPool.CreateDefault();
         this.traceParent = "";
+        this.hostSafe = HttpClient.IsHostSafe(host);
+        this.cachedKeepAliveTail = null;
     }
 
     // 为指定的主机和端口创建 HTTPS 客户端。
@@ -578,16 +584,37 @@ public partial class HttpClient : IDisposable {
     // （method/host/path）在这里抛——调用方与用例可以不建连就核对报文形状。
     public string BuildRequestHead(string method, string path, long bodyLen,
                            bool close) {
-        if (!HttpClient.IsMethodSafe(method) || !HttpClient.IsHostSafe(this.host)
+        if (bodyLen <= 0 && !close && this.cachedKeepAliveTail != null
+            && this.defaultHeaders.Count == 0 && this.callPolicy == null
+            && this.jar == null && (this.traceParent == null || this.traceParent.Length == 0)
+            && Activity.Current == null) {
+            bool methodOk = (method == "GET" || method == "POST" || method == "HEAD"
+                || method == "PUT" || method == "DELETE") || HttpClient.IsMethodSafe(method);
+            if (!methodOk || !this.hostSafe || !HttpClient.IsRequestTargetSafe(path)) {
+                throw new HttpRequestException("invalid HTTP method, host or request target");
+            }
+            int ml = method.Length;
+            int pl = path.Length;
+            int tl = this.cachedKeepAliveTail.Length;
+            byte[] buf = new byte[ml + 1 + pl + tl];
+            nint dst = (nint)buf;
+            NativeMemory.Copy(dst, (nint)method, ml);
+            buf[ml] = 32;
+            NativeMemory.Copy(dst + (nint)(ml + 1), (nint)path, pl);
+            NativeMemory.Copy(dst + (nint)(ml + 1 + pl), (nint)this.cachedKeepAliveTail, tl);
+            return NativeMemory.GetString(dst, 0, ml + 1 + pl + tl);
+        }
+        if (!HttpClient.IsMethodSafe(method) || !this.hostSafe
             || !HttpClient.IsRequestTargetSafe(path)) {
             throw new HttpRequestException("invalid HTTP method, host or request target");
         }
+        bool hasCustom = this.defaultHeaders.Count > 0;
         StringBuilder sb = new StringBuilder();
         sb.Append(method);
         sb.Append(" ");
         sb.Append(path);
         sb.Append(" HTTP/1.1\r\n");
-        if (!this.HasHeaderName("Host")) {
+        if (!hasCustom || !this.HasHeaderName("Host")) {
             sb.Append("Host: ");
             sb.Append(this.host);
             if ((this.useTls && this.port != NetConstants.PortHttps) || (!this.useTls && this.port != NetConstants.PortHttp)) {
@@ -597,16 +624,18 @@ public partial class HttpClient : IDisposable {
             sb.Append("\r\n");
         }
 
-        for (int i = 0; i < this.defaultHeaders.Count; i = i + 1) {
-            sb.Append(this.defaultHeaders[i]);
-            sb.Append("\r\n");
+        if (hasCustom) {
+            for (int i = 0; i < this.defaultHeaders.Count; i = i + 1) {
+                sb.Append(this.defaultHeaders[i]);
+                sb.Append("\r\n");
+            }
         }
 
         // 策略声明了幂等键、而调用方没自己设置该头时，把它发出去。
         // 不发出去的话服务端无从按键去重，"可重试"也就没有幂等前提
         // ——策略里的键只是本地的一个标记。
         if (this.callPolicy != null && this.callPolicy.IsIdempotent()
-            && !this.HasHeaderName("Idempotency-Key")) {
+            && (!hasCustom || !this.HasHeaderName("Idempotency-Key"))) {
             sb.Append("Idempotency-Key: ");
             sb.Append(this.callPolicy.IdempotencyKey());
             sb.Append("\r\n");
@@ -617,12 +646,12 @@ public partial class HttpClient : IDisposable {
             sb.Append(bodyLen);
             sb.Append("\r\n");
             // 仅当调用者尚未设置 Content-Type 时才使用
-            if (!this.HasHeaderName("Content-Type")) {
+            if (!hasCustom || !this.HasHeaderName("Content-Type")) {
                 sb.Append("Content-Type: application/x-www-form-urlencoded\r\n");
             }
         }
 
-        if (this.jar != null && !this.HasHeaderName("Cookie")) {
+        if (this.jar != null && (!hasCustom || !this.HasHeaderName("Cookie"))) {
             string cookies = this.jar.HeaderValue(this.host, path, this.useTls);
             if (cookies.Length > 0) {
                 sb.Append("Cookie: ");
@@ -637,7 +666,7 @@ public partial class HttpClient : IDisposable {
             sb.Append("Connection: keep-alive\r\n");
         }
 
-        if (!this.HasHeaderName("traceparent")) {
+        if (!hasCustom || !this.HasHeaderName("traceparent")) {
             string tp = this.traceParent;
             if (tp == null || tp.Length == 0) {
                 if (Activity.Current != null) {
@@ -871,8 +900,165 @@ public partial class HttpClient : IDisposable {
     // 状态行和头部，而不只是正文：来自网关的 502
     // 与一个负载古怪的 200 响应本来无法区分。
     public async HttpResponse SendAsync(string method, string path, string body) {
-        HttpResponse response = await this.RequestAsync(method, path, body);
-        return this.ApplyContentEncoding(response);
+        if (this.callPolicy != null) {
+            HttpResponse response = await this.RequestAsync(method, path, body);
+            return this.ApplyContentEncoding(response);
+        }
+        this.FreezeSecurity();
+        if (!this.keepAliveEnabled || this.pool == null) {
+            HttpResponse unpooled = await this.RequestUnpooledAsync(method, path, body);
+            return this.ApplyContentEncoding(unpooled);
+        }
+        HttpConnectionPool requestPool = this.pool;
+        bool retryStale = method == "GET" || method == "HEAD";
+        HttpResponse readyResp = null;
+        bool needContentDecode = false;
+        while (true) {
+            bool hasPermit = false;
+            PooledHttpConnection channel = requestPool.TryRentOrPermitSync(out hasPermit);
+            if (channel == null && !hasPermit) {
+                try {
+                    channel = await requestPool.RentOrPermitAsync(this.ConnectBudget());
+                } catch (HttpRequestException e) {
+                    if (requestPool.AllowsOverflow()) {
+                        HttpResponse ov = await this.RequestUnpooledAsync(method, path, body);
+                        return this.ApplyContentEncoding(ov);
+                    }
+                    throw e;
+                }
+            }
+            bool reused = channel != null;
+            if (!reused) {
+                try {
+                    channel = await this.OpenChannel(true);
+                } finally {
+                    if (channel == null) { requestPool.ReleasePermit(); }
+                }
+                if (channel == null) { this.FailConnect(); }
+            }
+
+            HttpDeadlineToken watch = null;
+            bool keep = false;
+            try {
+                string req = this.BuildRequest(method, path, body, false);
+                watch = HttpDeadline.Rearm(channel.deadlineWatch, channel.conn.Sock(),
+                    this.WriteBudget(), this.TotalBudget());
+                channel.deadlineWatch = watch;
+                int sent = 0;
+                StringView reqView = StringView.FromString(req);
+                if (channel.tls != null) {
+                    long syncRes = channel.tls.TrySendViewSyncRaw(reqView);
+                    if (syncRes >= 0L) {
+                        sent = (int)syncRes;
+                    } else if (syncRes == -1L) {
+                        sent = -1;
+                    } else {
+                        int alreadyEnc = (int)((-syncRes) - 2L);
+                        int remSent = await channel.tls.SendPtrAsync(
+                            reqView.ptr + (nint)alreadyEnc, reqView.length - alreadyEnc);
+                        sent = remSent >= 0 ? reqView.length : -1;
+                    }
+                } else {
+                    channel.conn.EnsureNonBlocking();
+                    nint sock = channel.conn.Sock();
+                    int totalSent = 0;
+                    while (totalSent < reqView.length) {
+                        int n = (int)Socket.ReactorSendPtr(sock, reqView.ptr + (nint)totalSent,
+                            (long)(reqView.length - totalSent), 0);
+                        if (n > 0) {
+                            totalSent = totalSent + n;
+                        } else if (n == -1) {
+                            int remSent = await channel.conn.SendPtrAsync(
+                                reqView.ptr + (nint)totalSent, reqView.length - totalSent);
+                            if (remSent >= 0) { totalSent = totalSent + remSent; }
+                            break;
+                        } else {
+                            break;
+                        }
+                    }
+                    sent = totalSent;
+                }
+                if (sent != reqView.length) {
+                    if (HttpDeadline.Expired(watch)) { this.FailTimeout(); }
+                    throw new HttpRequestException("request write failed");
+                }
+
+                HttpFramer fr = channel.framer;
+                HttpDeadline.Touch(watch, this.ReadBudget());
+                int he = 0;
+                string head = "";
+                HttpResponse resp = null;
+                while (true) {
+                    if (!fr.TryReadHeadSync(65536, false, out he)) {
+                        he = await fr.ReadHeadContinue(65536);
+                    }
+                    if (he == 0) { resp = null; break; }
+                    if (he < 0) {
+                        throw new HttpRequestException("response header block exceeds 65536 bytes");
+                    }
+                    head = fr.Head(he);
+                    resp = HttpResponse.Parse(head);
+                    if (resp.statusCode < 100) {
+                        throw new HttpRequestException("response framing malformed");
+                    }
+                    if (resp.statusCode >= 200 || resp.statusCode == 101) { break; }
+                    fr.Consume(he);
+                }
+                if (resp == null) {
+                    if (!reused || !retryStale) { this.FailMissingResponse(watch); }
+                } else {
+                    int limit = 67108864;
+                    if (HttpClient.ResponseHasNoBody(resp, method)) {
+                        fr.Consume(he);
+                    } else {
+                        if (resp.framingChunked || resp.framingHasLength) {
+                            int state;
+                            if (!fr.TryReadResponseBodySync(resp, he, limit, out state)) {
+                                state = await fr.ReadResponseBody(resp, he, limit);
+                            }
+                            if (state == -1) {
+                                if (HttpDeadline.Expired(watch)) { this.FailTimeout(); }
+                                throw new HttpRequestException(
+                                    "connection closed in the middle of the response body");
+                            }
+                            if (state == 413) { HttpClient.FailResponseLimit(limit); }
+                            if (state != 0) {
+                                throw new HttpRequestException("malformed chunked response body");
+                            }
+                            fr.Consume(fr.RequestBytes());
+                        } else {
+                            await this.ReadEofBody(fr, he, limit, resp);
+                        }
+                        string ce = resp.GetHeader("Content-Encoding");
+                        if (ce == null || ce.Length == 0) {
+                            resp.bodyBytesLen = 0;
+                        } else {
+                            needContentDecode = true;
+                        }
+                    }
+                    if (HttpDeadline.Expired(watch)) { this.FailTimeout(); }
+                    this.AbsorbCookies(path, head);
+                    keep = HttpClient.CanReuseResponse(resp, method) && fr.Pending() == 0;
+                    readyResp = resp;
+                    break;
+                }
+            } finally {
+                if (watch != null) {
+                    if (keep) {
+                        HttpDeadline.Pause(watch);
+                    } else {
+                        HttpDeadline.Disarm(watch);
+                        channel.deadlineWatch = null;
+                    }
+                }
+                requestPool.Return(channel, keep);
+            }
+            retryStale = false;
+        }
+        if (needContentDecode) {
+            return this.ApplyContentEncoding(readyResp);
+        }
+        return readyResp;
     }
 
 }

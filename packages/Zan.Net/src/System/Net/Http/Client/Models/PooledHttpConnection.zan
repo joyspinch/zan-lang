@@ -8,6 +8,7 @@ public class PooledHttpConnection {
     public TlsStream tls;
     public TlsContext ctx;
     public HttpFramer framer;
+    public HttpDeadlineToken deadlineWatch;
     public long createdAtUs;
     public long lastUsedAtUs;
     public int totalRequests;
@@ -17,24 +18,27 @@ public class PooledHttpConnection {
         this.tls = tls;
         this.ctx = ctx;
         this.framer = framer;
+        this.deadlineWatch = null;
         this.createdAtUs = Socket.NativeMonotonicUs();
         this.lastUsedAtUs = this.createdAtUs;
         this.totalRequests = 0;
     }
 
     public bool IsExpired(long idleTimeoutUs, long maxLifetimeUs) {
-        long now = Socket.NativeMonotonicUs();
-        if (idleTimeoutUs > 0 && (now - this.lastUsedAtUs) > idleTimeoutUs) {
+        return this.IsExpiredAt(Socket.NativeMonotonicUs(), idleTimeoutUs, maxLifetimeUs);
+    }
+
+    public bool IsExpiredAt(long nowUs, long idleTimeoutUs, long maxLifetimeUs) {
+        if (idleTimeoutUs > 0 && (nowUs - this.lastUsedAtUs) > idleTimeoutUs) {
             return true;
         }
-        if (maxLifetimeUs > 0 && (now - this.createdAtUs) > maxLifetimeUs) {
+        if (maxLifetimeUs > 0 && (nowUs - this.createdAtUs) > maxLifetimeUs) {
             return true;
         }
         return false;
     }
 
-    // 连接健康度探活：杜绝向已被对端静默关闭 (FIN/RST) 的僵尸连接写入数据
-    public bool IsHealthy() {
+    public bool IsHealthyBase() {
         if (this.conn == null || !this.conn.IsConnected()) {
             return false;
         }
@@ -44,10 +48,18 @@ public class PooledHttpConnection {
         if (this.tls != null && !this.tls.IsConnected()) {
             return false;
         }
-        nint sock = this.conn.GetSocket();
-        if (sock < 0) {
+        if (this.conn.GetSocket() < 0) {
             return false;
         }
+        return true;
+    }
+
+    // 连接健康度探活：杜绝向已被对端静默关闭 (FIN/RST) 的僵尸连接写入数据
+    public bool IsHealthy() {
+        if (!this.IsHealthyBase()) {
+            return false;
+        }
+        nint sock = this.conn.GetSocket();
         // 空闲期若套接字变为可读，通常表明收到对端发来的 FIN (EOF) 或异常重置
         if (Socket.IsReadable(sock)) {
             return false;
@@ -56,11 +68,19 @@ public class PooledHttpConnection {
     }
 
     public void Touch() {
-        this.lastUsedAtUs = Socket.NativeMonotonicUs();
+        this.TouchAt(Socket.NativeMonotonicUs());
+    }
+
+    public void TouchAt(long nowUs) {
+        this.lastUsedAtUs = nowUs;
         this.totalRequests = this.totalRequests + 1;
     }
 
     public void Dispose() {
+        if (this.deadlineWatch != null) {
+            HttpDeadline.Disarm(this.deadlineWatch);
+            this.deadlineWatch = null;
+        }
         if (this.framer != null) {
             this.framer.Dispose();
             this.framer = null;

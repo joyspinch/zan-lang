@@ -8,15 +8,18 @@ public partial class HttpClient {
         HttpConnectionPool requestPool = this.pool;
         bool retryStale = method == "GET" || method == "HEAD";
         while (true) {
-            PooledHttpConnection channel = null;
-            try {
-                channel = await requestPool.RentOrPermitAsync(this.ConnectBudget());
-            } catch (HttpRequestException e) {
-                // A pool wait timeout may fall back to a one-shot request.
-                if (requestPool.AllowsOverflow()) {
-                    return await this.RequestUnpooledAsync(method, path, body);
+            bool hasPermit = false;
+            PooledHttpConnection channel = requestPool.TryRentOrPermitSync(out hasPermit);
+            if (channel == null && !hasPermit) {
+                try {
+                    channel = await requestPool.RentOrPermitAsync(this.ConnectBudget());
+                } catch (HttpRequestException e) {
+                    // A pool wait timeout may fall back to a one-shot request.
+                    if (requestPool.AllowsOverflow()) {
+                        return await this.RequestUnpooledAsync(method, path, body);
+                    }
+                    throw e;
                 }
-                throw e;
             }
             bool reused = channel != null;
             if (!reused) {
@@ -32,9 +35,44 @@ public partial class HttpClient {
             bool keep = false;
             try {
                 string req = this.BuildRequest(method, path, body, false);
-                watch = HttpDeadline.Arm(channel.conn.Sock(), this.WriteBudget(), this.TotalBudget());
-                int sent = await this.WriteTextRequest(channel, req);
-                if (sent != req.Length) {
+                watch = HttpDeadline.Rearm(channel.deadlineWatch, channel.conn.Sock(),
+                    this.WriteBudget(), this.TotalBudget());
+                channel.deadlineWatch = watch;
+                int sent = 0;
+                StringView reqView = StringView.FromString(req);
+                if (channel.tls != null) {
+                    long syncRes = channel.tls.TrySendViewSyncRaw(reqView);
+                    if (syncRes >= 0L) {
+                        sent = (int)syncRes;
+                    } else if (syncRes == -1L) {
+                        sent = -1;
+                    } else {
+                        int alreadyEnc = (int)((-syncRes) - 2L);
+                        int remSent = await channel.tls.SendPtrAsync(
+                            reqView.ptr + (nint)alreadyEnc, reqView.length - alreadyEnc);
+                        sent = remSent >= 0 ? reqView.length : -1;
+                    }
+                } else {
+                    channel.conn.EnsureNonBlocking();
+                    nint sock = channel.conn.Sock();
+                    int totalSent = 0;
+                    while (totalSent < reqView.length) {
+                        int n = (int)Socket.ReactorSendPtr(sock, reqView.ptr + (nint)totalSent,
+                            (long)(reqView.length - totalSent), 0);
+                        if (n > 0) {
+                            totalSent = totalSent + n;
+                        } else if (n == -1) {
+                            int remSent = await channel.conn.SendPtrAsync(
+                                reqView.ptr + (nint)totalSent, reqView.length - totalSent);
+                            if (remSent >= 0) { totalSent = totalSent + remSent; }
+                            break;
+                        } else {
+                            break;
+                        }
+                    }
+                    sent = totalSent;
+                }
+                if (sent != reqView.length) {
                     if (HttpDeadline.Expired(watch)) { this.FailTimeout(); }
                     throw new HttpRequestException("request write failed");
                 }
@@ -49,7 +87,14 @@ public partial class HttpClient {
                     return resp;
                 }
             } finally {
-                HttpDeadline.Disarm(watch);
+                if (watch != null) {
+                    if (keep) {
+                        HttpDeadline.Pause(watch);
+                    } else {
+                        HttpDeadline.Disarm(watch);
+                        channel.deadlineWatch = null;
+                    }
+                }
                 requestPool.Return(channel, keep);
             }
             retryStale = false;
@@ -71,12 +116,13 @@ public partial class HttpClient {
         if (!HttpClient.ResponseHasNoBody(resp, method)
             && !resp.framingChunked && !resp.framingHasLength) { return false; }
         // Check every Connection field; any close token ends persistence.
-        for (int i = 0; i < resp.headers.Count; i = i + 1) {
+        int hc = resp.headers.Count;
+        for (int i = 0; i < hc; i = i + 1) {
             string field = resp.headers[i];
-            int colon = field.IndexOf(":");
-            if (colon <= 0 || !HttpClient.EqualsAsciiIgnoreCaseRange(field, 0, colon, "connection")) { continue; }
-            int from = colon + 1;
             int flen = field.Length;
+            if (flen <= 10 || ((field[0] & 255) | 32) != 99 || (field[10] & 255) != 58) { continue; }
+            if (!HttpClient.EqualsAsciiIgnoreCaseRange(field, 0, 10, "connection")) { continue; }
+            int from = 11;
             while (from < flen) {
                 int comma = field.IndexOf(",", from);
                 int stop = comma < 0 ? flen : comma;
