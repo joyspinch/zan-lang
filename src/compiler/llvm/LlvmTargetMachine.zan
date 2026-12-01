@@ -1,0 +1,260 @@
+using System;
+
+namespace Zan.Compiler.Llvm;
+
+// Strongly-typed wrapper over LLVMTargetMachineRef with NewPM LLVMRunPasses and EmitToFile.
+public class LlvmTargetMachine : IDisposable {
+    private nint handle;
+    private string triple;
+
+    private LlvmTargetMachine(nint rawHandle, string targetTriple) {
+        this.handle = rawHandle;
+        this.triple = targetTriple == null ? "" : targetTriple;
+    }
+
+    public nint Handle {
+        get { return this.handle; }
+    }
+
+    public string Triple {
+        get { return this.triple; }
+    }
+
+    public bool IsDisposed {
+        get { return this.handle == 0; }
+    }
+
+    public static string GetDefaultTriple() {
+        return LlvmTarget.GetDefaultTriple();
+    }
+
+    public static LlvmTargetMachine Create(
+        string triple,
+        string cpu,
+        string features,
+        int optLevel,
+        int reloc,
+        int codeModel,
+        out string errMsg) {
+        errMsg = "";
+        if (!LlvmLib.EnsureLoaded(out errMsg)) {
+            return null;
+        }
+        LlvmTarget.InitAllTargets();
+
+        string effTriple = (triple == null || triple == "") ? GetDefaultTriple() : triple;
+        if (effTriple == "") {
+            errMsg = "LLVMGetDefaultTargetTriple returned empty triple";
+            return null;
+        }
+
+        nint triplePtr = LlvmLib.AllocCString(effTriple);
+        nint cpuPtr = LlvmLib.AllocCString(cpu == null ? "" : cpu);
+        nint featPtr = LlvmLib.AllocCString(features == null ? "" : features);
+        try {
+            nint targetRef = 0;
+            nint lookupErrPtr = 0;
+            int res = NativeMemory.Invoke<int>(
+                LlvmLib.FnGetTargetFromTriple,
+                triplePtr,
+                ref targetRef,
+                ref lookupErrPtr);
+            if (res != 0 || targetRef == 0) {
+                string msg = lookupErrPtr != 0
+                    ? LlvmLib.ReadAndDisposeMessage(lookupErrPtr)
+                    : "unknown target lookup error";
+                errMsg = "LLVMGetTargetFromTriple('" + effTriple + "') failed: " + msg;
+                return null;
+            }
+            if (lookupErrPtr != 0) {
+                LlvmLib.ReadAndDisposeMessage(lookupErrPtr);
+            }
+
+            nint tm = NativeMemory.Invoke<nint>(
+                LlvmLib.FnCreateTargetMachine,
+                targetRef,
+                triplePtr,
+                cpuPtr,
+                featPtr,
+                optLevel,
+                reloc,
+                codeModel);
+            if (tm == 0) {
+                errMsg = "LLVMCreateTargetMachine returned null for triple '" + effTriple + "'";
+                return null;
+            }
+            return new LlvmTargetMachine(tm, effTriple);
+        } finally {
+            LlvmLib.FreeCString(featPtr);
+            LlvmLib.FreeCString(cpuPtr);
+            LlvmLib.FreeCString(triplePtr);
+        }
+    }
+
+    public static LlvmTargetMachine Create(
+        string triple,
+        string cpu,
+        string features,
+        int optLevel,
+        int reloc,
+        int codeModel) {
+        string err = "";
+        LlvmTargetMachine tm = Create(triple, cpu, features, optLevel, reloc, codeModel, out err);
+        if (tm == null) {
+            throw new InvalidOperationException(err);
+        }
+        return tm;
+    }
+
+    public void Dispose() {
+        if (this.handle != 0) {
+            NativeMemory.InvokeVoid(LlvmLib.FnDisposeTargetMachine, this.handle);
+            this.handle = 0;
+        }
+    }
+
+    public string GetDataLayoutString() {
+        if (this.handle == 0) {
+            return "";
+        }
+        nint td = NativeMemory.Invoke<nint>(LlvmLib.FnCreateTargetDataLayout, this.handle);
+        if (td == 0) {
+            return "";
+        }
+        try {
+            nint strPtr = NativeMemory.Invoke<nint>(LlvmLib.FnCopyStringRepOfTargetData, td);
+            return LlvmLib.ReadAndDisposeMessage(strPtr);
+        } finally {
+            NativeMemory.InvokeVoid(LlvmLib.FnDisposeTargetData, td);
+        }
+    }
+
+    // Applies this target machine's triple and DataLayout to a module.
+    public void ConfigureModule(LlvmModule mod) {
+        if (mod == null || mod.Handle == 0 || this.handle == 0) {
+            return;
+        }
+        mod.SetTarget(this.triple);
+        nint td = NativeMemory.Invoke<nint>(LlvmLib.FnCreateTargetDataLayout, this.handle);
+        if (td != 0) {
+            try {
+                mod.SetTargetDataLayout(td);
+            } finally {
+                NativeMemory.InvokeVoid(LlvmLib.FnDisposeTargetData, td);
+            }
+        }
+    }
+
+    // Runs an LLVM New Pass Manager pipeline (e.g. "default<O2>") via LLVMRunPasses.
+    public bool RunPasses(LlvmModule mod, string passes, out string errMsg) {
+        return this.RunPasses(mod, passes, false, false, out errMsg);
+    }
+
+    public bool RunPasses(
+        LlvmModule mod,
+        string passes,
+        bool verifyEach,
+        bool debugLogging,
+        out string errMsg) {
+        errMsg = "";
+        if (this.handle == 0) {
+            errMsg = "LlvmTargetMachine is disposed";
+            return false;
+        }
+        if (mod == null || mod.Handle == 0) {
+            errMsg = "LlvmTargetMachine.RunPasses: invalid LlvmModule";
+            return false;
+        }
+        if (passes == null || passes == "") {
+            return true;
+        }
+
+        nint passPtr = LlvmLib.AllocCString(passes);
+        nint pbOpts = NativeMemory.Invoke<nint>(LlvmLib.FnCreatePassBuilderOptions);
+        if (pbOpts == 0) {
+            LlvmLib.FreeCString(passPtr);
+            errMsg = "LLVMCreatePassBuilderOptions returned null";
+            return false;
+        }
+        try {
+            if (LlvmLib.FnPassBuilderOptionsSetVerifyEach != 0) {
+                NativeMemory.InvokeVoid(
+                    LlvmLib.FnPassBuilderOptionsSetVerifyEach,
+                    pbOpts,
+                    verifyEach ? 1 : 0);
+            }
+            if (LlvmLib.FnPassBuilderOptionsSetDebugLogging != 0) {
+                NativeMemory.InvokeVoid(
+                    LlvmLib.FnPassBuilderOptionsSetDebugLogging,
+                    pbOpts,
+                    debugLogging ? 1 : 0);
+            }
+            nint errRef = NativeMemory.Invoke<nint>(
+                LlvmLib.FnRunPasses,
+                mod.Handle,
+                passPtr,
+                this.handle,
+                pbOpts);
+            if (errRef != 0) {
+                errMsg = "LLVMRunPasses('" + passes + "') failed: " + LlvmLib.ReadAndDisposeError(errRef);
+                return false;
+            }
+            return true;
+        } finally {
+            NativeMemory.InvokeVoid(LlvmLib.FnDisposePassBuilderOptions, pbOpts);
+            LlvmLib.FreeCString(passPtr);
+        }
+    }
+
+    public bool RunPasses(LlvmModule mod, string passes) {
+        string err = "";
+        return this.RunPasses(mod, passes, out err);
+    }
+
+    // Emits object file (LlvmCodeGenFileType.ObjectFile) or assembly (AssemblyFile) to disk.
+    public bool EmitToFile(LlvmModule mod, string path, int fileType, out string errMsg) {
+        errMsg = "";
+        if (this.handle == 0) {
+            errMsg = "LlvmTargetMachine is disposed";
+            return false;
+        }
+        if (mod == null || mod.Handle == 0) {
+            errMsg = "LlvmTargetMachine.EmitToFile: invalid LlvmModule";
+            return false;
+        }
+        if (path == null || path == "") {
+            errMsg = "LlvmTargetMachine.EmitToFile: output path is empty";
+            return false;
+        }
+
+        nint pathPtr = LlvmLib.AllocCString(path);
+        try {
+            nint emitErrPtr = 0;
+            int rc = NativeMemory.Invoke<int>(
+                LlvmLib.FnTargetMachineEmitToFile,
+                this.handle,
+                mod.Handle,
+                pathPtr,
+                fileType,
+                ref emitErrPtr);
+            if (rc != 0) {
+                string msg = emitErrPtr != 0
+                    ? LlvmLib.ReadAndDisposeMessage(emitErrPtr)
+                    : "unknown emission error";
+                errMsg = "LLVMTargetMachineEmitToFile('" + path + "') failed: " + msg;
+                return false;
+            }
+            if (emitErrPtr != 0) {
+                LlvmLib.ReadAndDisposeMessage(emitErrPtr);
+            }
+            return true;
+        } finally {
+            LlvmLib.FreeCString(pathPtr);
+        }
+    }
+
+    public bool EmitToFile(LlvmModule mod, string path, int fileType) {
+        string err = "";
+        return this.EmitToFile(mod, path, fileType, out err);
+    }
+}

@@ -1,0 +1,327 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+// Pass 3: ARC optimization pass (Swift SIL style):
+//  - Non-ARC & ConstNull Retain/Release elimination
+//  - Copy(y, x) + Retain(y) + Release(x) [x dead after] -> Move(y, x)
+//  - Intra-block redundant Retain(x) ... Release(x) pair elimination
+public class ArcOptPass {
+    public static MirOptStats Run(MirModule mod) {
+        MirOptStats stats = MirOptStats.Zero();
+        if (mod == null) { return stats; }
+
+        for (int i = 0; i < mod.Funcs.Count; i = i + 1) {
+            MirFunc fn = mod.Funcs[i];
+            if (fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+            MirOptStats fnStats = ArcOptPass.OptimizeFunc(fn);
+            stats = MirOptStats.Add(stats, fnStats);
+        }
+        return stats;
+    }
+
+    private static MirOptStats OptimizeFunc(MirFunc fn) {
+        MirOptStats stats = MirOptStats.Zero();
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        if (nLocals == 0) { return stats; }
+
+        bool[] liveOut = ArcOptPass.ComputeLiveOut(fn, nBlocks, nLocals);
+        int[] defCount = MirCfgUtil.CountDefs(fn);
+
+        // Identify globally single-def ConstNull locals.
+        bool[] singleDefNull = new bool[nLocals];
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.Op == MirOp.ConstNull && inst.DstLocal >= 0 && defCount[inst.DstLocal] == 1) {
+                    singleDefNull[inst.DstLocal] = true;
+                }
+            }
+        }
+
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+
+            // 1. Elide Retain/Release on ConstNull or non-ARC locals.
+            bool[] localNull = new bool[nLocals];
+            for (int l = 0; l < nLocals; l = l + 1) { localNull[l] = singleDefNull[l]; }
+
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.Op == MirOp.ConstNull && inst.DstLocal >= 0) {
+                    localNull[inst.DstLocal] = true;
+                } else if (inst.DstLocal >= 0) {
+                    localNull[inst.DstLocal] = false;
+                }
+
+                if (ArcOptPass.IsArcOp(inst.Op)) {
+                    int x = inst.SrcA;
+                    bool nonArc = x < 0 || x >= nLocals || !fn.Locals[x].NeedsArc;
+                    bool isNull = x >= 0 && x < nLocals && localNull[x];
+                    if (nonArc || isNull) {
+                        blk.Insts[i] = MirInst.MakeNop(inst.Span);
+                        if (inst.Op == MirOp.Retain || inst.Op == MirOp.WeakRetain) {
+                            stats.RetainsElided = stats.RetainsElided + 1;
+                        } else {
+                            stats.ReleasesElided = stats.ReleasesElided + 1;
+                        }
+                    }
+                }
+            }
+
+            // 2. Copy(y, x) + Retain(y) + Release(x) -> Move(y, x) when x is dead after Release(x).
+            int count = blk.Insts.Count;
+            for (int i = 0; i < count; i = i + 1) {
+                MirInst copyInst = blk.Insts[i];
+                if (copyInst.Op != MirOp.Copy) { continue; }
+                int y = copyInst.DstLocal;
+                int x = copyInst.SrcA;
+                if (y < 0 || x < 0 || y == x || !fn.Locals[y].NeedsArc) { continue; }
+
+                int retainIdx = ArcOptPass.FindMatchingRetainAfterCopy(fn, blk, i, y, x);
+                if (retainIdx < 0) { continue; }
+
+                int releaseIdx = ArcOptPass.FindMatchingReleaseAfterRetain(fn, blk, retainIdx, y, x);
+                if (releaseIdx < 0) { continue; }
+
+                if (ArcOptPass.IsLocalDeadAfter(fn, blk, b, releaseIdx, x, liveOut, nLocals)) {
+                    blk.Insts[i] = MirInst.MakeMove(y, copyInst.TypeId, x, copyInst.Span);
+                    blk.Insts[retainIdx] = MirInst.MakeNop(blk.Insts[retainIdx].Span);
+                    blk.Insts[releaseIdx] = MirInst.MakeNop(blk.Insts[releaseIdx].Span);
+                    stats.RetainsElided = stats.RetainsElided + 1;
+                    stats.ReleasesElided = stats.ReleasesElided + 1;
+                }
+            }
+
+            // 2b. Retain(x) + Release(y) + Copy(y, x) + Release(x) -> Release(y) + Move(y, x)
+            // when x != y and x is dead after the final Release(x) (ARC reassignment ownership transfer).
+            for (int i = 0; i < count; i = i + 1) {
+                MirInst rInst = blk.Insts[i];
+                if (rInst.Op != MirOp.Retain) { continue; }
+                int x = rInst.SrcA;
+                if (x < 0 || x >= nLocals || !fn.Locals[x].NeedsArc) { continue; }
+
+                int relYIdx = ArcOptPass.NextNonNop(blk, i + 1);
+                if (relYIdx < 0) { continue; }
+                MirInst relY = blk.Insts[relYIdx];
+                if (relY.Op != MirOp.Release) { continue; }
+                int y = relY.SrcA;
+                if (y < 0 || y >= nLocals || y == x) { continue; }
+
+                int copyIdx = ArcOptPass.NextNonNop(blk, relYIdx + 1);
+                if (copyIdx < 0) { continue; }
+                MirInst cInst = blk.Insts[copyIdx];
+                if (cInst.Op != MirOp.Copy || cInst.DstLocal != y || cInst.SrcA != x) { continue; }
+
+                int relXIdx = ArcOptPass.FindMatchingReleaseAfterRetain(fn, blk, copyIdx, y, x);
+                if (relXIdx < 0) { continue; }
+
+                if (ArcOptPass.IsLocalDeadAfter(fn, blk, b, relXIdx, x, liveOut, nLocals)) {
+                    blk.Insts[i] = MirInst.MakeNop(rInst.Span);
+                    blk.Insts[copyIdx] = MirInst.MakeMove(y, cInst.TypeId, x, cInst.Span);
+                    blk.Insts[relXIdx] = MirInst.MakeNop(blk.Insts[relXIdx].Span);
+                    stats.RetainsElided = stats.RetainsElided + 1;
+                    stats.ReleasesElided = stats.ReleasesElided + 1;
+                }
+            }
+
+            // 3. Redundant intra-block Retain(x) ... Release(x) pair elimination.
+            for (int i = 0; i < count; i = i + 1) {
+                MirInst rInst = blk.Insts[i];
+                if (rInst.Op != MirOp.Retain) { continue; }
+                int x = rInst.SrcA;
+                if (x < 0) { continue; }
+
+                int matchRel = ArcOptPass.FindRedundantRelease(fn, blk, i, x);
+                if (matchRel > i) {
+                    blk.Insts[i] = MirInst.MakeNop(rInst.Span);
+                    blk.Insts[matchRel] = MirInst.MakeNop(blk.Insts[matchRel].Span);
+                    stats.RetainsElided = stats.RetainsElided + 1;
+                    stats.ReleasesElided = stats.ReleasesElided + 1;
+                }
+            }
+
+            // Compact Nops left behind.
+            List<MirInst> compact = new List<MirInst>();
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                if (blk.Insts[i].Op != MirOp.Nop) {
+                    compact.Add(blk.Insts[i]);
+                }
+            }
+            if (compact.Count != blk.Insts.Count) {
+                blk.Insts = compact;
+            }
+        }
+
+        return stats;
+    }
+
+    private static int NextNonNop(MirBlock blk, int startIdx) {
+        for (int j = startIdx; j < blk.Insts.Count; j = j + 1) {
+            if (blk.Insts[j].Op != MirOp.Nop) { return j; }
+        }
+        return -1;
+    }
+
+    private static int FindMatchingRetainAfterCopy(MirFunc fn, MirBlock blk, int copyIdx, int y, int x) {
+        for (int j = copyIdx + 1; j < blk.Insts.Count; j = j + 1) {
+            MirInst inst = blk.Insts[j];
+            if (inst.Op == MirOp.Nop) { continue; }
+            if (inst.Op == MirOp.Retain && inst.SrcA == y) { return j; }
+            if (inst.DstLocal == y || inst.DstLocal == x) { return -1; }
+            if (MirCfgUtil.InstUsesLocal(fn, inst, y) || MirCfgUtil.InstUsesLocal(fn, inst, x)) { return -1; }
+            if (ArcOptPass.IsCallOp(inst.Op)) { return -1; }
+        }
+        return -1;
+    }
+
+    private static int FindMatchingReleaseAfterRetain(MirFunc fn, MirBlock blk, int retainIdx, int y, int x) {
+        for (int k = retainIdx + 1; k < blk.Insts.Count; k = k + 1) {
+            MirInst inst = blk.Insts[k];
+            if (inst.Op == MirOp.Nop) { continue; }
+            if (inst.Op == MirOp.Release && inst.SrcA == x) { return k; }
+            if (inst.DstLocal == x || inst.DstLocal == y) { return -1; }
+            if (MirCfgUtil.InstUsesLocal(fn, inst, x)) { return -1; }
+            if (inst.Op == MirOp.Release && inst.SrcA == y) { return -1; }
+        }
+        return -1;
+    }
+
+    private static int FindRedundantRelease(MirFunc fn, MirBlock blk, int retainIdx, int x) {
+        for (int j = retainIdx + 1; j < blk.Insts.Count; j = j + 1) {
+            MirInst inst = blk.Insts[j];
+            if (inst.Op == MirOp.Nop) { continue; }
+            if (inst.Op == MirOp.Release && inst.SrcA == x) { return j; }
+            // Stop on any barrier that could release/alias/escape/redefine x.
+            if (inst.DstLocal == x) { return -1; }
+            if (ArcOptPass.IsCallOp(inst.Op)) { return -1; }
+            if (inst.Op == MirOp.Release || inst.Op == MirOp.Drop || inst.Op == MirOp.WeakRelease) { return -1; }
+            if (inst.Op == MirOp.SetField && inst.SrcB == x) { return -1; }
+            if (inst.Op == MirOp.SetElem && inst.SrcC == x) { return -1; }
+            if (inst.Op == MirOp.Store && inst.SrcB == x) { return -1; }
+            if (inst.Op == MirOp.AddrOfLocal && inst.SrcA == x) { return -1; }
+            if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move || inst.Op == MirOp.Cast || inst.Op == MirOp.AsInst) && inst.SrcA == x) {
+                return -1;
+            }
+        }
+        return -1;
+    }
+
+    private static bool IsLocalDeadAfter(MirFunc fn, MirBlock blk, int blockId, int afterIdx, int x, bool[] liveOut, int nLocals) {
+        for (int m = afterIdx + 1; m < blk.Insts.Count; m = m + 1) {
+            MirInst inst = blk.Insts[m];
+            if (inst.Op == MirOp.Nop) { continue; }
+            if (MirCfgUtil.InstUsesLocal(fn, inst, x)) { return false; }
+            if (inst.DstLocal == x) { return true; }
+        }
+        if (MirCfgUtil.TermUsesLocal(fn, blk.Term, x)) { return false; }
+        if (blk.Term.Kind == MirTermKind.Invoke && blk.Term.RetLocal == x) { return true; }
+        return !liveOut[blockId * nLocals + x];
+    }
+
+    // Standard backward dataflow liveness returning flat [blockId * nLocals + localId] liveOut matrix.
+    private static bool[] ComputeLiveOut(MirFunc fn, int nBlocks, int nLocals) {
+        int total = nBlocks * nLocals;
+        bool[] useSet = new bool[total];
+        bool[] defSet = new bool[total];
+        bool[] liveIn = new bool[total];
+        bool[] liveOut = new bool[total];
+
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            int row = b * nLocals;
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                ArcOptPass.RecordUse(useSet, defSet, row, inst.SrcA, nLocals);
+                ArcOptPass.RecordUse(useSet, defSet, row, inst.SrcB, nLocals);
+                ArcOptPass.RecordUse(useSet, defSet, row, inst.SrcC, nLocals);
+                if (ArcOptPass.IsCallOp(inst.Op)) {
+                    for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                        ArcOptPass.RecordUse(useSet, defSet, row, fn.ArgPool[inst.ArgStart + a], nLocals);
+                    }
+                }
+                if (inst.DstLocal >= 0 && inst.DstLocal < nLocals) {
+                    defSet[row + inst.DstLocal] = true;
+                }
+            }
+            MirTerm t = blk.Term;
+            if (t.Kind == MirTermKind.Branch || t.Kind == MirTermKind.Switch) {
+                ArcOptPass.RecordUse(useSet, defSet, row, t.CondLocal, nLocals);
+            } else if (t.Kind == MirTermKind.Return || t.Kind == MirTermKind.Throw) {
+                ArcOptPass.RecordUse(useSet, defSet, row, t.RetLocal, nLocals);
+            } else if (t.Kind == MirTermKind.Invoke) {
+                for (int a = 0; a < t.ArgLen; a = a + 1) {
+                    ArcOptPass.RecordUse(useSet, defSet, row, fn.ArgPool[t.ArgStart + a], nLocals);
+                }
+                if (t.RetLocal >= 0 && t.RetLocal < nLocals) {
+                    defSet[row + t.RetLocal] = true;
+                }
+            }
+        }
+
+        bool changed = true;
+        int guard = 0;
+        while (changed && guard < 64) {
+            changed = false;
+            guard = guard + 1;
+            for (int b = nBlocks - 1; b >= 0; b = b - 1) {
+                int row = b * nLocals;
+                MirTerm t = fn.Blocks[b].Term;
+
+                for (int l = 0; l < nLocals; l = l + 1) {
+                    bool outVal = ArcOptPass.SuccLiveIn(fn, t, l, liveIn, nBlocks, nLocals);
+                    bool inVal = useSet[row + l] || (outVal && !defSet[row + l]);
+                    if (outVal != liveOut[row + l] || inVal != liveIn[row + l]) {
+                        liveOut[row + l] = outVal;
+                        liveIn[row + l] = inVal;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        return liveOut;
+    }
+
+    private static void RecordUse(bool[] useSet, bool[] defSet, int row, int localId, int nLocals) {
+        if (localId >= 0 && localId < nLocals && !defSet[row + localId]) {
+            useSet[row + localId] = true;
+        }
+    }
+
+    private static bool SuccLiveIn(MirFunc fn, MirTerm t, int l, bool[] liveIn, int nBlocks, int nLocals) {
+        switch (t.Kind) {
+            case MirTermKind.Goto:
+                return t.TargetA >= 0 && t.TargetA < nBlocks && liveIn[t.TargetA * nLocals + l];
+            case MirTermKind.Branch:
+            case MirTermKind.Invoke:
+                if (t.TargetA >= 0 && t.TargetA < nBlocks && liveIn[t.TargetA * nLocals + l]) { return true; }
+                if (t.TargetB >= 0 && t.TargetB < nBlocks && liveIn[t.TargetB * nLocals + l]) { return true; }
+                return false;
+            case MirTermKind.Switch:
+                if (t.TargetA >= 0 && t.TargetA < nBlocks && liveIn[t.TargetA * nLocals + l]) { return true; }
+                for (int c = 0; c < t.CaseLen; c = c + 1) {
+                    int tgt = fn.SwitchCases[t.CaseStart + c].TargetBlock;
+                    if (tgt >= 0 && tgt < nBlocks && liveIn[tgt * nLocals + l]) { return true; }
+                }
+                return false;
+            default:
+                return false;
+        }
+    }
+
+    private static bool IsArcOp(MirOp op) {
+        return op == MirOp.Retain || op == MirOp.Release ||
+               op == MirOp.WeakRetain || op == MirOp.WeakRelease || op == MirOp.Drop;
+    }
+
+    private static bool IsCallOp(MirOp op) {
+        return op == MirOp.Call || op == MirOp.CallVirtual || op == MirOp.CallIndirect;
+    }
+}

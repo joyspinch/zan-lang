@@ -1,0 +1,388 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+// Pass 2: Constant propagation/folding, constant-branch folding, unreachable-block pruning, and DCE.
+public class ConstFoldAndDcePass {
+    public static MirOptStats Run(MirModule mod) {
+        MirOptStats stats = MirOptStats.Zero();
+        if (mod == null) { return stats; }
+
+        for (int i = 0; i < mod.Funcs.Count; i = i + 1) {
+            MirFunc fn = mod.Funcs[i];
+            if (fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+            stats.ConstsFolded = stats.ConstsFolded + ConstFoldAndDcePass.FoldFunc(fn);
+            stats.BlocksPruned = stats.BlocksPruned + ConstFoldAndDcePass.PruneUnreachableBlocks(fn);
+            stats.DeadInstsRemoved = stats.DeadInstsRemoved + ConstFoldAndDcePass.EliminateDeadInsts(fn);
+        }
+        return stats;
+    }
+
+    private static int FoldFunc(MirFunc fn) {
+        int folded = 0;
+        int nLocals = fn.Locals.Count;
+        int[] defCount = MirCfgUtil.CountDefs(fn);
+
+        // Single-def global constant seed table (kind: 0=none, 1=int, 2=bool, 3=float, 4=null).
+        int[] globalKind = new int[nLocals];
+        long[] globalInt = new long[nLocals];
+        double[] globalFloat = new double[nLocals];
+        bool[] addrTaken = new bool[nLocals];
+
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.Op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                    addrTaken[inst.SrcA] = true;
+                }
+            }
+        }
+
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                int d = inst.DstLocal;
+                if (d < 0 || d >= nLocals || defCount[d] != 1 || addrTaken[d]) { continue; }
+                if (inst.Op == MirOp.ConstInt) { globalKind[d] = 1; globalInt[d] = inst.IntVal; }
+                else if (inst.Op == MirOp.ConstBool) { globalKind[d] = 2; globalInt[d] = inst.IntVal; }
+                else if (inst.Op == MirOp.ConstFloat) { globalKind[d] = 3; globalFloat[d] = inst.FloatVal; }
+                else if (inst.Op == MirOp.ConstNull) { globalKind[d] = 4; }
+            }
+        }
+
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            int[] cKind = new int[nLocals];
+            long[] cInt = new long[nLocals];
+            double[] cFloat = new double[nLocals];
+            for (int l = 0; l < nLocals; l = l + 1) {
+                cKind[l] = globalKind[l];
+                cInt[l] = globalInt[l];
+                cFloat[l] = globalFloat[l];
+            }
+
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                int dst = inst.DstLocal;
+
+                if (inst.Op == MirOp.ConstInt && dst >= 0 && !addrTaken[dst]) {
+                    cKind[dst] = 1; cInt[dst] = inst.IntVal;
+                } else if (inst.Op == MirOp.ConstBool && dst >= 0 && !addrTaken[dst]) {
+                    cKind[dst] = 2; cInt[dst] = inst.IntVal;
+                } else if (inst.Op == MirOp.ConstFloat && dst >= 0 && !addrTaken[dst]) {
+                    cKind[dst] = 3; cFloat[dst] = inst.FloatVal;
+                } else if (inst.Op == MirOp.ConstNull && dst >= 0 && !addrTaken[dst]) {
+                    cKind[dst] = 4;
+                } else if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) && dst >= 0 && inst.SrcA >= 0) {
+                    int sk = cKind[inst.SrcA];
+                    if (sk == 1) {
+                        blk.Insts[i] = MirInst.MakeConstInt(dst, inst.TypeId, cInt[inst.SrcA], inst.Span);
+                        if (!addrTaken[dst]) { cKind[dst] = 1; cInt[dst] = cInt[inst.SrcA]; }
+                        folded = folded + 1;
+                    } else if (sk == 2) {
+                        blk.Insts[i] = MirInst.MakeConstBool(dst, inst.TypeId, cInt[inst.SrcA] != 0L, inst.Span);
+                        if (!addrTaken[dst]) { cKind[dst] = 2; cInt[dst] = cInt[inst.SrcA]; }
+                        folded = folded + 1;
+                    } else if (sk == 3) {
+                        blk.Insts[i] = MirInst.MakeConstFloat(dst, inst.TypeId, cFloat[inst.SrcA], inst.Span);
+                        if (!addrTaken[dst]) { cKind[dst] = 3; cFloat[dst] = cFloat[inst.SrcA]; }
+                        folded = folded + 1;
+                    } else if (sk == 4) {
+                        blk.Insts[i] = MirInst.MakeConstNull(dst, inst.TypeId, inst.Span);
+                        if (!addrTaken[dst]) { cKind[dst] = 4; }
+                        folded = folded + 1;
+                    } else {
+                        cKind[dst] = 0;
+                    }
+                } else if (inst.Op == MirOp.Unary && dst >= 0 && inst.SrcA >= 0) {
+                    if (ConstFoldAndDcePass.TryFoldUnary(blk, i, inst, cKind, cInt, cFloat, addrTaken)) {
+                        folded = folded + 1;
+                    } else {
+                        cKind[dst] = 0;
+                    }
+                } else if (inst.Op == MirOp.Binary && dst >= 0 && inst.SrcA >= 0 && inst.SrcB >= 0) {
+                    if (ConstFoldAndDcePass.TryFoldBinary(blk, i, inst, cKind, cInt, cFloat, addrTaken)) {
+                        folded = folded + 1;
+                    } else {
+                        cKind[dst] = 0;
+                    }
+                } else if (inst.Op == MirOp.Cmp && dst >= 0 && inst.SrcA >= 0 && inst.SrcB >= 0) {
+                    if (ConstFoldAndDcePass.TryFoldCmp(blk, i, inst, cKind, cInt, cFloat, addrTaken)) {
+                        folded = folded + 1;
+                    } else {
+                        cKind[dst] = 0;
+                    }
+                } else if (dst >= 0) {
+                    cKind[dst] = 0;
+                }
+            }
+
+            // Fold constant branch terminator into unconditional Goto.
+            MirTerm term = blk.Term;
+            if (term.Kind == MirTermKind.Branch && term.CondLocal >= 0 && cKind[term.CondLocal] == 2) {
+                int target = cInt[term.CondLocal] != 0L ? term.TargetA : term.TargetB;
+                blk.SetTerm(MirTerm.MakeGoto(target, term.Span));
+                folded = folded + 1;
+            }
+        }
+
+        return folded;
+    }
+
+    private static bool TryFoldUnary(MirBlock blk, int idx, MirInst inst, int[] cKind, long[] cInt, double[] cFloat, bool[] addrTaken) {
+        int dst = inst.DstLocal;
+        int ak = cKind[inst.SrcA];
+        if (ak == 1) {
+            long v = cInt[inst.SrcA];
+            long r = v;
+            if (inst.TokenOp == TokenKind.Minus) { r = -v; }
+            else if (inst.TokenOp == TokenKind.Plus) { r = v; }
+            else if (inst.TokenOp == TokenKind.Tilde) { r = ~v; }
+            else { return false; }
+            blk.Insts[idx] = MirInst.MakeConstInt(dst, inst.TypeId, r, inst.Span);
+            if (!addrTaken[dst]) { cKind[dst] = 1; cInt[dst] = r; }
+            return true;
+        }
+        if (ak == 2 && inst.TokenOp == TokenKind.Bang) {
+            bool r = cInt[inst.SrcA] == 0L;
+            blk.Insts[idx] = MirInst.MakeConstBool(dst, inst.TypeId, r, inst.Span);
+            if (!addrTaken[dst]) { cKind[dst] = 2; cInt[dst] = r ? 1L : 0L; }
+            return true;
+        }
+        if (ak == 3) {
+            double v = cFloat[inst.SrcA];
+            double r = v;
+            if (inst.TokenOp == TokenKind.Minus) { r = -v; }
+            else if (inst.TokenOp == TokenKind.Plus) { r = v; }
+            else { return false; }
+            blk.Insts[idx] = MirInst.MakeConstFloat(dst, inst.TypeId, r, inst.Span);
+            if (!addrTaken[dst]) { cKind[dst] = 3; cFloat[dst] = r; }
+            return true;
+        }
+        return false;
+    }
+
+    private static bool TryFoldBinary(MirBlock blk, int idx, MirInst inst, int[] cKind, long[] cInt, double[] cFloat, bool[] addrTaken) {
+        int dst = inst.DstLocal;
+        int ak = cKind[inst.SrcA];
+        int bk = cKind[inst.SrcB];
+
+        if (ak == 1 && bk == 1) {
+            long a = cInt[inst.SrcA];
+            long b = cInt[inst.SrcB];
+            long r = 0L;
+            switch (inst.TokenOp) {
+                case TokenKind.Plus: r = a + b; break;
+                case TokenKind.Minus: r = a - b; break;
+                case TokenKind.Star: r = a * b; break;
+                case TokenKind.Slash:
+                    if (b == 0L) { return false; }
+                    r = a / b;
+                    break;
+                case TokenKind.Percent:
+                    if (b == 0L) { return false; }
+                    r = a % b;
+                    break;
+                case TokenKind.Amp: r = a & b; break;
+                case TokenKind.Pipe: r = a | b; break;
+                case TokenKind.Caret: r = a ^ b; break;
+                case TokenKind.LessLess: r = a << (int)b; break;
+                case TokenKind.GreaterGreater: r = a >> (int)b; break;
+                default: return false;
+            }
+            blk.Insts[idx] = MirInst.MakeConstInt(dst, inst.TypeId, r, inst.Span);
+            if (!addrTaken[dst]) { cKind[dst] = 1; cInt[dst] = r; }
+            return true;
+        }
+
+        if (ak == 3 && bk == 3) {
+            double a = cFloat[inst.SrcA];
+            double b = cFloat[inst.SrcB];
+            double r = 0.0;
+            switch (inst.TokenOp) {
+                case TokenKind.Plus: r = a + b; break;
+                case TokenKind.Minus: r = a - b; break;
+                case TokenKind.Star: r = a * b; break;
+                case TokenKind.Slash:
+                    if (b == 0.0) { return false; }
+                    r = a / b;
+                    break;
+                default: return false;
+            }
+            blk.Insts[idx] = MirInst.MakeConstFloat(dst, inst.TypeId, r, inst.Span);
+            if (!addrTaken[dst]) { cKind[dst] = 3; cFloat[dst] = r; }
+            return true;
+        }
+
+        if (ak == 2 && bk == 2) {
+            bool a = cInt[inst.SrcA] != 0L;
+            bool b = cInt[inst.SrcB] != 0L;
+            bool r = false;
+            if (inst.TokenOp == TokenKind.Amp) { r = a && b; }
+            else if (inst.TokenOp == TokenKind.Pipe) { r = a || b; }
+            else if (inst.TokenOp == TokenKind.Caret) { r = a != b; }
+            else { return false; }
+            blk.Insts[idx] = MirInst.MakeConstBool(dst, inst.TypeId, r, inst.Span);
+            if (!addrTaken[dst]) { cKind[dst] = 2; cInt[dst] = r ? 1L : 0L; }
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryFoldCmp(MirBlock blk, int idx, MirInst inst, int[] cKind, long[] cInt, double[] cFloat, bool[] addrTaken) {
+        int dst = inst.DstLocal;
+        int ak = cKind[inst.SrcA];
+        int bk = cKind[inst.SrcB];
+        bool res = false;
+
+        if (ak == 1 && bk == 1) {
+            long a = cInt[inst.SrcA];
+            long b = cInt[inst.SrcB];
+            switch (inst.TokenOp) {
+                case TokenKind.EqEq: res = a == b; break;
+                case TokenKind.BangEq: res = a != b; break;
+                case TokenKind.Less: res = a < b; break;
+                case TokenKind.LessEq: res = a <= b; break;
+                case TokenKind.Greater: res = a > b; break;
+                case TokenKind.GreaterEq: res = a >= b; break;
+                default: return false;
+            }
+        } else if (ak == 3 && bk == 3) {
+            double a = cFloat[inst.SrcA];
+            double b = cFloat[inst.SrcB];
+            switch (inst.TokenOp) {
+                case TokenKind.EqEq: res = a == b; break;
+                case TokenKind.BangEq: res = a != b; break;
+                case TokenKind.Less: res = a < b; break;
+                case TokenKind.LessEq: res = a <= b; break;
+                case TokenKind.Greater: res = a > b; break;
+                case TokenKind.GreaterEq: res = a >= b; break;
+                default: return false;
+            }
+        } else if (ak == 2 && bk == 2) {
+            bool a = cInt[inst.SrcA] != 0L;
+            bool b = cInt[inst.SrcB] != 0L;
+            if (inst.TokenOp == TokenKind.EqEq) { res = a == b; }
+            else if (inst.TokenOp == TokenKind.BangEq) { res = a != b; }
+            else { return false; }
+        } else if (ak == 4 && bk == 4) {
+            if (inst.TokenOp == TokenKind.EqEq) { res = true; }
+            else if (inst.TokenOp == TokenKind.BangEq) { res = false; }
+            else { return false; }
+        } else {
+            return false;
+        }
+
+        blk.Insts[idx] = MirInst.MakeConstBool(dst, inst.TypeId, res, inst.Span);
+        if (!addrTaken[dst]) { cKind[dst] = 2; cInt[dst] = res ? 1L : 0L; }
+        return true;
+    }
+
+    private static int PruneUnreachableBlocks(MirFunc fn) {
+        int n = fn.Blocks.Count;
+        bool[] reach = MirCfgUtil.ComputeReachability(fn);
+        int pruned = 0;
+        int[] remap = new int[n];
+        int nextId = 0;
+
+        for (int b = 0; b < n; b = b + 1) {
+            fn.Blocks[b].IsReachable = reach[b];
+            if (reach[b]) {
+                remap[b] = nextId;
+                nextId = nextId + 1;
+            } else {
+                remap[b] = -1;
+                pruned = pruned + 1;
+            }
+        }
+        if (pruned == 0) { return 0; }
+
+        List<MirBlock> kept = new List<MirBlock>();
+        for (int b = 0; b < n; b = b + 1) {
+            if (!reach[b]) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            blk.Id = remap[b];
+            MirTerm t = blk.Term;
+            if (t.TargetA >= 0 && t.TargetA < n) { t.TargetA = remap[t.TargetA]; }
+            if (t.TargetB >= 0 && t.TargetB < n) { t.TargetB = remap[t.TargetB]; }
+            blk.Term = t;
+            kept.Add(blk);
+        }
+        fn.Blocks = kept;
+
+        for (int c = 0; c < fn.SwitchCases.Count; c = c + 1) {
+            MirSwitchCase sc = fn.SwitchCases[c];
+            if (sc.TargetBlock >= 0 && sc.TargetBlock < n) {
+                sc.TargetBlock = remap[sc.TargetBlock];
+                fn.SwitchCases[c] = sc;
+            }
+        }
+
+        return pruned;
+    }
+
+    private static int EliminateDeadInsts(MirFunc fn) {
+        int removedTotal = 0;
+        for (int iter = 0; iter < 8; iter = iter + 1) {
+            int[] uses = MirCfgUtil.CountUses(fn);
+            int removedThisIter = 0;
+
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                MirBlock blk = fn.Blocks[b];
+                List<MirInst> kept = new List<MirInst>();
+                for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                    MirInst inst = blk.Insts[i];
+                    bool isDead = false;
+                    if (inst.Op == MirOp.Nop) {
+                        isDead = true;
+                    } else if (ConstFoldAndDcePass.IsPureDeadCandidate(inst.Op) && inst.DstLocal >= 0 && uses[inst.DstLocal] == 0) {
+                        isDead = true;
+                    }
+                    if (isDead) {
+                        removedThisIter = removedThisIter + 1;
+                    } else {
+                        kept.Add(inst);
+                    }
+                }
+                if (kept.Count != blk.Insts.Count) {
+                    blk.Insts = kept;
+                }
+            }
+
+            removedTotal = removedTotal + removedThisIter;
+            if (removedThisIter == 0) { break; }
+        }
+        return removedTotal;
+    }
+
+    private static bool IsPureDeadCandidate(MirOp op) {
+        switch (op) {
+            case MirOp.ConstInt:
+            case MirOp.ConstFloat:
+            case MirOp.ConstBool:
+            case MirOp.ConstString:
+            case MirOp.ConstNull:
+            case MirOp.Copy:
+            case MirOp.Unary:
+            case MirOp.Binary:
+            case MirOp.Cmp:
+            case MirOp.Cast:
+            case MirOp.SizeOf:
+            case MirOp.AddrOfLocal:
+            case MirOp.FieldAddr:
+            case MirOp.IndexAddr:
+            case MirOp.IsInst:
+            case MirOp.AsInst:
+                return true;
+            default:
+                return false;
+        }
+    }
+}

@@ -1,0 +1,139 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+// Shared CFG & dataflow helpers used across MIR passes.
+public class MirCfgUtil {
+    public static bool[] ComputeReachability(MirFunc fn) {
+        int n = fn.Blocks.Count;
+        bool[] vis = new bool[n];
+        if (n == 0) { return vis; }
+
+        List<int> queue = new List<int>();
+        vis[0] = true;
+        queue.Add(0);
+        int head = 0;
+
+        while (head < queue.Count) {
+            int b = queue[head];
+            head = head + 1;
+            MirTerm t = fn.Blocks[b].Term;
+            switch (t.Kind) {
+                case MirTermKind.Goto:
+                    MirCfgUtil.MarkVisit(t.TargetA, n, vis, queue);
+                    break;
+                case MirTermKind.Branch:
+                case MirTermKind.Invoke:
+                    MirCfgUtil.MarkVisit(t.TargetA, n, vis, queue);
+                    MirCfgUtil.MarkVisit(t.TargetB, n, vis, queue);
+                    break;
+                case MirTermKind.Switch:
+                    MirCfgUtil.MarkVisit(t.TargetA, n, vis, queue);
+                    for (int c = 0; c < t.CaseLen; c = c + 1) {
+                        if (t.CaseStart + c < fn.SwitchCases.Count) {
+                            MirCfgUtil.MarkVisit(fn.SwitchCases[t.CaseStart + c].TargetBlock, n, vis, queue);
+                        }
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+        return vis;
+    }
+
+    private static void MarkVisit(int target, int n, bool[] vis, List<int> queue) {
+        if (target >= 0 && target < n && !vis[target]) {
+            vis[target] = true;
+            queue.Add(target);
+        }
+    }
+
+    public static int[] CountDefs(MirFunc fn) {
+        int nLocals = fn.Locals.Count;
+        int[] defs = new int[nLocals];
+        for (int i = 0; i < nLocals; i = i + 1) {
+            if (fn.Locals[i].IsParam) {
+                defs[i] = 1;
+            }
+        }
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                int d = blk.Insts[i].DstLocal;
+                if (d >= 0 && d < nLocals) {
+                    defs[d] = defs[d] + 1;
+                }
+            }
+            if (blk.Term.Kind == MirTermKind.Invoke && blk.Term.RetLocal >= 0 && blk.Term.RetLocal < nLocals) {
+                defs[blk.Term.RetLocal] = defs[blk.Term.RetLocal] + 1;
+            }
+        }
+        return defs;
+    }
+
+    public static int[] CountUses(MirFunc fn) {
+        int nLocals = fn.Locals.Count;
+        int[] uses = new int[nLocals];
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.SrcA >= 0 && inst.SrcA < nLocals) { uses[inst.SrcA] = uses[inst.SrcA] + 1; }
+                if (inst.SrcB >= 0 && inst.SrcB < nLocals) { uses[inst.SrcB] = uses[inst.SrcB] + 1; }
+                if (inst.SrcC >= 0 && inst.SrcC < nLocals) { uses[inst.SrcC] = uses[inst.SrcC] + 1; }
+                if (inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect) {
+                    for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                        int al = fn.ArgPool[inst.ArgStart + a];
+                        if (al >= 0 && al < nLocals) { uses[al] = uses[al] + 1; }
+                    }
+                }
+            }
+            MirTerm t = blk.Term;
+            if ((t.Kind == MirTermKind.Branch || t.Kind == MirTermKind.Switch) && t.CondLocal >= 0 && t.CondLocal < nLocals) {
+                uses[t.CondLocal] = uses[t.CondLocal] + 1;
+            }
+            if ((t.Kind == MirTermKind.Return || t.Kind == MirTermKind.Throw) && t.RetLocal >= 0 && t.RetLocal < nLocals) {
+                uses[t.RetLocal] = uses[t.RetLocal] + 1;
+            }
+            if (t.Kind == MirTermKind.Invoke) {
+                for (int a = 0; a < t.ArgLen; a = a + 1) {
+                    int al = fn.ArgPool[t.ArgStart + a];
+                    if (al >= 0 && al < nLocals) { uses[al] = uses[al] + 1; }
+                }
+            }
+        }
+        return uses;
+    }
+
+    public static bool InstUsesLocal(MirFunc fn, MirInst inst, int targetLocal) {
+        if (inst.SrcA == targetLocal || inst.SrcB == targetLocal || inst.SrcC == targetLocal) {
+            return true;
+        }
+        if (inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect) {
+            for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                if (fn.ArgPool[inst.ArgStart + a] == targetLocal) { return true; }
+            }
+        }
+        return false;
+    }
+
+    public static bool TermUsesLocal(MirFunc fn, MirTerm t, int targetLocal) {
+        if ((t.Kind == MirTermKind.Branch || t.Kind == MirTermKind.Switch) && t.CondLocal == targetLocal) {
+            return true;
+        }
+        if ((t.Kind == MirTermKind.Return || t.Kind == MirTermKind.Throw) && t.RetLocal == targetLocal) {
+            return true;
+        }
+        if (t.Kind == MirTermKind.Invoke) {
+            for (int a = 0; a < t.ArgLen; a = a + 1) {
+                if (fn.ArgPool[t.ArgStart + a] == targetLocal) { return true; }
+            }
+        }
+        return false;
+    }
+}

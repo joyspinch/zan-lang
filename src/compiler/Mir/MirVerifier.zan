@@ -1,0 +1,148 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+// Structural MIR CFG & local-index verifier.
+public class MirVerifier {
+    public static bool Verify(MirModule mod, DiagEngine diag) {
+        if (mod == null) { return true; }
+        int errors = 0;
+        for (int i = 0; i < mod.Funcs.Count; i = i + 1) {
+            errors = errors + MirVerifier.VerifyFunc(mod.Funcs[i], diag);
+        }
+        return errors == 0;
+    }
+
+    public static int VerifyFunc(MirFunc fn, DiagEngine diag) {
+        if (fn == null || fn.IsExtern || fn.Blocks.Count == 0) { return 0; }
+        int errors = 0;
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        int nArgs = fn.ArgPool.Count;
+        int nCases = fn.SwitchCases.Count;
+
+        bool[] reachable = MirCfgUtil.ComputeReachability(fn);
+
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            blk.IsReachable = reachable[b];
+
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.DstLocal >= nLocals || inst.DstLocal < -1) {
+                    MirVerifier.Report(diag, "M0001", "MIR instruction DstLocal out of bounds in bb" + Convert.ToString(b), inst.Span);
+                    errors = errors + 1;
+                }
+                if (inst.SrcA >= nLocals || inst.SrcA < -1) {
+                    MirVerifier.Report(diag, "M0002", "MIR instruction SrcA out of bounds in bb" + Convert.ToString(b), inst.Span);
+                    errors = errors + 1;
+                }
+                if (inst.SrcB >= nLocals || inst.SrcB < -1) {
+                    MirVerifier.Report(diag, "M0002", "MIR instruction SrcB out of bounds in bb" + Convert.ToString(b), inst.Span);
+                    errors = errors + 1;
+                }
+                if (inst.SrcC >= nLocals || inst.SrcC < -1) {
+                    MirVerifier.Report(diag, "M0002", "MIR instruction SrcC out of bounds in bb" + Convert.ToString(b), inst.Span);
+                    errors = errors + 1;
+                }
+                if (inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect) {
+                    errors = errors + MirVerifier.VerifyArgSlice(fn, inst.ArgStart, inst.ArgLen, nLocals, nArgs, b, inst.Span, diag);
+                }
+            }
+
+            MirTerm t = blk.Term;
+            if (reachable[b] && (!blk.HasTerminator || t.Kind == MirTermKind.Unreachable)) {
+                MirVerifier.Report(diag, "M0003", "reachable basic block bb" + Convert.ToString(b) + " lacks a valid terminator", t.Span);
+                errors = errors + 1;
+            }
+
+            switch (t.Kind) {
+                case MirTermKind.Goto:
+                    if (t.TargetA < 0 || t.TargetA >= nBlocks) {
+                        MirVerifier.Report(diag, "M0004", "Goto target block out of bounds in bb" + Convert.ToString(b), t.Span);
+                        errors = errors + 1;
+                    }
+                    break;
+                case MirTermKind.Branch:
+                    if (t.CondLocal < 0 || t.CondLocal >= nLocals) {
+                        MirVerifier.Report(diag, "M0005", "Branch CondLocal out of bounds in bb" + Convert.ToString(b), t.Span);
+                        errors = errors + 1;
+                    }
+                    if (t.TargetA < 0 || t.TargetA >= nBlocks || t.TargetB < 0 || t.TargetB >= nBlocks) {
+                        MirVerifier.Report(diag, "M0004", "Branch target block out of bounds in bb" + Convert.ToString(b), t.Span);
+                        errors = errors + 1;
+                    }
+                    break;
+                case MirTermKind.Switch:
+                    if (t.CondLocal < 0 || t.CondLocal >= nLocals) {
+                        MirVerifier.Report(diag, "M0005", "Switch CondLocal out of bounds in bb" + Convert.ToString(b), t.Span);
+                        errors = errors + 1;
+                    }
+                    if (t.TargetA < 0 || t.TargetA >= nBlocks) {
+                        MirVerifier.Report(diag, "M0004", "Switch default block out of bounds in bb" + Convert.ToString(b), t.Span);
+                        errors = errors + 1;
+                    }
+                    if (t.CaseStart < 0 || t.CaseLen < 0 || t.CaseStart + t.CaseLen > nCases) {
+                        MirVerifier.Report(diag, "M0006", "Switch case slice out of bounds in bb" + Convert.ToString(b), t.Span);
+                        errors = errors + 1;
+                    } else {
+                        for (int c = 0; c < t.CaseLen; c = c + 1) {
+                            int tgt = fn.SwitchCases[t.CaseStart + c].TargetBlock;
+                            if (tgt < 0 || tgt >= nBlocks) {
+                                MirVerifier.Report(diag, "M0004", "Switch case target out of bounds in bb" + Convert.ToString(b), t.Span);
+                                errors = errors + 1;
+                            }
+                        }
+                    }
+                    break;
+                case MirTermKind.Return:
+                case MirTermKind.Throw:
+                    if (t.RetLocal < -1 || t.RetLocal >= nLocals) {
+                        MirVerifier.Report(diag, "M0005", "Return/Throw local out of bounds in bb" + Convert.ToString(b), t.Span);
+                        errors = errors + 1;
+                    }
+                    break;
+                case MirTermKind.Invoke:
+                    if (t.RetLocal < -1 || t.RetLocal >= nLocals) {
+                        MirVerifier.Report(diag, "M0005", "Invoke RetLocal out of bounds in bb" + Convert.ToString(b), t.Span);
+                        errors = errors + 1;
+                    }
+                    if (t.TargetA < 0 || t.TargetA >= nBlocks || t.TargetB < 0 || t.TargetB >= nBlocks) {
+                        MirVerifier.Report(diag, "M0004", "Invoke normal/unwind target out of bounds in bb" + Convert.ToString(b), t.Span);
+                        errors = errors + 1;
+                    }
+                    errors = errors + MirVerifier.VerifyArgSlice(fn, t.ArgStart, t.ArgLen, nLocals, nArgs, b, t.Span, diag);
+                    break;
+                default:
+                    break;
+            }
+        }
+        return errors;
+    }
+
+    private static int VerifyArgSlice(MirFunc fn, int start, int len, int nLocals, int nArgs, int blockId, SourceSpan span, DiagEngine diag) {
+        if (start < 0 || len < 0 || start + len > nArgs) {
+            MirVerifier.Report(diag, "M0006", "Call ArgPool slice out of bounds in bb" + Convert.ToString(blockId), span);
+            return 1;
+        }
+        int errs = 0;
+        for (int i = 0; i < len; i = i + 1) {
+            int argLocal = fn.ArgPool[start + i];
+            if (argLocal < 0 || argLocal >= nLocals) {
+                MirVerifier.Report(diag, "M0002", "Call argument local out of bounds in bb" + Convert.ToString(blockId), span);
+                errs = errs + 1;
+            }
+        }
+        return errs;
+    }
+
+    private static void Report(DiagEngine diag, string code, string msg, SourceSpan span) {
+        if (diag != null) {
+            diag.Error(code, msg, span);
+        }
+    }
+}

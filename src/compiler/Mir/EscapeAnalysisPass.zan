@@ -1,0 +1,258 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+// Pass 4: Intra-procedural + summary-assisted escape analysis for stack promotion of NewObj locals.
+public class EscapeAnalysisPass {
+    public static MirOptStats Run(MirModule mod) {
+        MirOptStats stats = MirOptStats.Zero();
+        if (mod == null) { return stats; }
+
+        // Build per-function parameter escape summaries so non-escaping constructors
+        // (e.g. `this.X = x; this.Y = y;`) do not spuriously mark allocations as escaping.
+        List<bool[]> paramSummaries = new List<bool[]>();
+        for (int f = 0; f < mod.Funcs.Count; f = f + 1) {
+            paramSummaries.Add(EscapeAnalysisPass.ComputeParamEscapeSummary(mod.Funcs[f]));
+        }
+
+        for (int f = 0; f < mod.Funcs.Count; f = f + 1) {
+            MirFunc fn = mod.Funcs[f];
+            if (fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+            stats.StackPromoted = stats.StackPromoted + EscapeAnalysisPass.AnalyzeFunc(mod, fn, paramSummaries);
+        }
+        return stats;
+    }
+
+    private static bool[] ComputeParamEscapeSummary(MirFunc fn) {
+        int paramCount = 0;
+        for (int i = 0; i < fn.Locals.Count; i = i + 1) {
+            if (fn.Locals[i].IsParam) { paramCount = i + 1; }
+        }
+        bool[] escapes = new bool[paramCount];
+        if (fn.IsExtern || fn.Blocks.Count == 0) {
+            for (int i = 0; i < paramCount; i = i + 1) { escapes[i] = true; }
+            return escapes;
+        }
+
+        for (int p = 0; p < paramCount; p = p + 1) {
+            bool[] alias = EscapeAnalysisPass.ComputeAliasClosure(fn, p);
+            escapes[p] = EscapeAnalysisPass.CheckAliasesEscape(null, fn, alias, null);
+        }
+        return escapes;
+    }
+
+    private static int AnalyzeFunc(MirModule mod, MirFunc fn, List<bool[]> paramSummaries) {
+        int promoted = 0;
+        int nLocals = fn.Locals.Count;
+        int[] defCount = MirCfgUtil.CountDefs(fn);
+        bool[] isNewObjLocal = new bool[nLocals];
+        bool[] hasExternalSource = new bool[nLocals];
+
+        for (int l = 0; l < nLocals; l = l + 1) {
+            if (fn.Locals[l].IsParam) {
+                hasExternalSource[l] = true;
+            }
+        }
+
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.DstLocal < 0 || inst.DstLocal >= nLocals) { continue; }
+                if (inst.Op == MirOp.NewObj) {
+                    isNewObjLocal[inst.DstLocal] = true;
+                } else if (inst.Op != MirOp.Copy && inst.Op != MirOp.Move &&
+                           inst.Op != MirOp.Cast && inst.Op != MirOp.AsInst) {
+                    hasExternalSource[inst.DstLocal] = true;
+                }
+            }
+            if (blk.Term.Kind == MirTermKind.Invoke &&
+                blk.Term.RetLocal >= 0 && blk.Term.RetLocal < nLocals) {
+                hasExternalSource[blk.Term.RetLocal] = true;
+            }
+        }
+
+        bool[] candidate = new bool[nLocals];
+        List<bool[]> aliasSets = new List<bool[]>();
+        for (int l = 0; l < nLocals; l = l + 1) {
+            aliasSets.Add(null);
+            MirLocal loc = fn.Locals[l];
+            if (!isNewObjLocal[l] || loc.IsParam || loc.StackPromoted || !loc.NeedsArc || defCount[l] != 1) {
+                if (isNewObjLocal[l]) { hasExternalSource[l] = true; }
+                continue;
+            }
+            bool[] alias = EscapeAnalysisPass.ComputeAliasClosure(fn, l);
+            if (!EscapeAnalysisPass.CheckAliasesEscape(mod, fn, alias, paramSummaries)) {
+                candidate[l] = true;
+                aliasSets[l] = alias;
+            } else {
+                hasExternalSource[l] = true;
+            }
+        }
+
+        // Fixed-point merge safety: reject any candidate whose alias set mixes with
+        // heap, null, param, or escaping values so stack and heap pointers never share a local.
+        bool changed = true;
+        int guard = 0;
+        while (changed && guard < 16) {
+            changed = false;
+            guard = guard + 1;
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                MirBlock blk = fn.Blocks[b];
+                for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                    MirInst inst = blk.Insts[i];
+                    if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move ||
+                         inst.Op == MirOp.Cast || inst.Op == MirOp.AsInst) &&
+                        inst.SrcA >= 0 && inst.SrcA < nLocals &&
+                        inst.DstLocal >= 0 && inst.DstLocal < nLocals) {
+                        if (hasExternalSource[inst.SrcA] && !hasExternalSource[inst.DstLocal]) {
+                            hasExternalSource[inst.DstLocal] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            for (int l = 0; l < nLocals; l = l + 1) {
+                if (!candidate[l]) { continue; }
+                bool[] alias = aliasSets[l];
+                bool mixed = false;
+                for (int v = 0; v < nLocals; v = v + 1) {
+                    if (alias[v] && hasExternalSource[v]) {
+                        mixed = true;
+                        break;
+                    }
+                }
+                if (mixed) {
+                    candidate[l] = false;
+                    hasExternalSource[l] = true;
+                    changed = true;
+                }
+            }
+        }
+
+        for (int l = 0; l < nLocals; l = l + 1) {
+            if (!candidate[l]) { continue; }
+            MirLocal loc = fn.Locals[l];
+            loc.StackPromoted = true;
+            fn.Locals[l] = loc;
+            promoted = promoted + 1;
+        }
+
+        return promoted;
+    }
+
+    private static bool[] ComputeAliasClosure(MirFunc fn, int seedLocal) {
+        int nLocals = fn.Locals.Count;
+        bool[] alias = new bool[nLocals];
+        if (seedLocal >= 0 && seedLocal < nLocals) {
+            alias[seedLocal] = true;
+        }
+
+        bool changed = true;
+        int guard = 0;
+        while (changed && guard < 16) {
+            changed = false;
+            guard = guard + 1;
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                MirBlock blk = fn.Blocks[b];
+                for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                    MirInst inst = blk.Insts[i];
+                    if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move || inst.Op == MirOp.Cast || inst.Op == MirOp.AsInst) &&
+                        inst.SrcA >= 0 && inst.SrcA < nLocals && inst.DstLocal >= 0 && inst.DstLocal < nLocals) {
+                        if (alias[inst.SrcA] && !alias[inst.DstLocal]) {
+                            alias[inst.DstLocal] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        return alias;
+    }
+
+    private static bool CheckAliasesEscape(MirModule mod, MirFunc fn, bool[] alias, List<bool[]> paramSummaries) {
+        int nLocals = fn.Locals.Count;
+
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+
+                // Storing an alias into a heap field, array element, or pointer escapes it.
+                if (inst.Op == MirOp.SetField && inst.SrcB >= 0 && inst.SrcB < nLocals && alias[inst.SrcB]) {
+                    return true;
+                }
+                if (inst.Op == MirOp.SetElem && inst.SrcC >= 0 && inst.SrcC < nLocals && alias[inst.SrcC]) {
+                    return true;
+                }
+                if (inst.Op == MirOp.Store && inst.SrcB >= 0 && inst.SrcB < nLocals && alias[inst.SrcB]) {
+                    return true;
+                }
+                if (inst.Op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < nLocals && alias[inst.SrcA]) {
+                    return true;
+                }
+                if (inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect) {
+                    if (inst.SrcA >= 0 && inst.SrcA < nLocals && alias[inst.SrcA]) { return true; }
+                    for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                        int al = fn.ArgPool[inst.ArgStart + a];
+                        if (al >= 0 && al < nLocals && alias[al]) { return true; }
+                    }
+                }
+                if (inst.Op == MirOp.Call) {
+                    if (EscapeAnalysisPass.CallEscapesAlias(mod, fn, inst.SymId, inst.ArgStart, inst.ArgLen, alias, paramSummaries)) {
+                        return true;
+                    }
+                }
+            }
+
+            MirTerm t = blk.Term;
+            if ((t.Kind == MirTermKind.Return || t.Kind == MirTermKind.Throw) &&
+                t.RetLocal >= 0 && t.RetLocal < nLocals && alias[t.RetLocal]) {
+                return true;
+            }
+            if (t.Kind == MirTermKind.Invoke) {
+                bool isVirt = (t.Flags & MirInstFlags.VirtualCall()) != 0;
+                if (isVirt) {
+                    for (int a = 0; a < t.ArgLen; a = a + 1) {
+                        int al = fn.ArgPool[t.ArgStart + a];
+                        if (al >= 0 && al < nLocals && alias[al]) { return true; }
+                    }
+                } else if (EscapeAnalysisPass.CallEscapesAlias(mod, fn, t.CallSymId, t.ArgStart, t.ArgLen, alias, paramSummaries)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool CallEscapesAlias(
+        MirModule mod,
+        MirFunc fn,
+        int callSymId,
+        int argStart,
+        int argLen,
+        bool[] alias,
+        List<bool[]> paramSummaries
+    ) {
+        int nLocals = fn.Locals.Count;
+        int calleeFid = mod != null ? mod.LookupFuncBySym(callSymId) : -1;
+        bool[] calleeSummary = (calleeFid >= 0 && paramSummaries != null && calleeFid < paramSummaries.Count)
+            ? paramSummaries[calleeFid]
+            : null;
+
+        for (int a = 0; a < argLen; a = a + 1) {
+            int al = fn.ArgPool[argStart + a];
+            if (al >= 0 && al < nLocals && alias[al]) {
+                if (calleeSummary == null || a >= calleeSummary.Length || calleeSummary[a]) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+}
