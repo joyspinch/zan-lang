@@ -1,0 +1,160 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using Zan.Compiler.Base;
+
+namespace Zan.Compiler.Driver;
+
+// Discovers the native clang/lld toolchain and links emitted object files + core runtime into an executable.
+public class NativeLinker {
+    public static string FindClang(string explicitPath) {
+        if (explicitPath != null && explicitPath.Length > 0) {
+            return explicitPath;
+        }
+
+        string envClang = Environment.GetEnvironmentVariable("ZAN_CLANG");
+        if (envClang != null && envClang.Length > 0 && File.Exists(envClang)) {
+            return envClang;
+        }
+
+        bool isWin = OperatingSystem.IsWindows();
+        bool isMac = OperatingSystem.IsMacOS();
+
+        List<string> candidates = new List<string>();
+        if (isWin) {
+            string userProfile = Environment.GetEnvironmentVariable("USERPROFILE");
+            if (userProfile != null && userProfile.Length > 0) {
+                candidates.Add(userProfile.Replace("\\", "/") + "/.mozbuild/clang/bin/clang.exe");
+            }
+            candidates.Add("C:/Users/QQ/.mozbuild/clang/bin/clang.exe");
+            candidates.Add("C:/Program Files/LLVM/bin/clang.exe");
+        } else if (isMac) {
+            candidates.Add("/opt/homebrew/opt/llvm/bin/clang");
+            candidates.Add("/usr/local/opt/llvm/bin/clang");
+            candidates.Add("/usr/bin/clang");
+        } else {
+            candidates.Add("/usr/bin/clang-20");
+            candidates.Add("/usr/bin/clang");
+            candidates.Add("/usr/local/bin/clang");
+        }
+
+        for (int i = 0; i < candidates.Count; i = i + 1) {
+            if (File.Exists(candidates[i])) {
+                return candidates[i];
+            }
+        }
+
+        return isWin ? "clang.exe" : "clang";
+    }
+
+    public static string FindRuntimeObj(string explicitPath, TargetSpec target) {
+        if (explicitPath != null && explicitPath.Length > 0) {
+            return explicitPath;
+        }
+
+        string envRt = Environment.GetEnvironmentVariable("ZAN_RUNTIME_OBJ");
+        if (envRt != null && envRt.Length > 0 && File.Exists(envRt)) {
+            return envRt;
+        }
+
+        string ext = (target != null && target.IsWindows()) ? ".obj" : ".o";
+        List<string> candidates = new List<string>();
+
+        string procPath = Environment.ProcessPath;
+        if (procPath != null && procPath.Length > 0) {
+            string exeDir = Path.GetDirectoryName(procPath);
+            if (exeDir != null && exeDir.Length > 0) {
+                string ed = exeDir.Replace("\\", "/");
+                candidates.Add(ed + "/zanrt_core" + ext);
+                candidates.Add(ed + "/zanrt_core.obj");
+                candidates.Add(ed + "/zanrt_core.o");
+            }
+        }
+
+        candidates.Add("build/zanrt_core" + ext);
+        candidates.Add("build/zanrt_core.obj");
+        candidates.Add("_scratch/zanrt_core" + ext);
+        candidates.Add("zanrt_core" + ext);
+
+        for (int i = 0; i < candidates.Count; i = i + 1) {
+            if (File.Exists(candidates[i])) {
+                return candidates[i];
+            }
+        }
+
+        return "";
+    }
+
+    public static bool Link(
+        string objPath,
+        string runtimeObjPath,
+        string outputPath,
+        string explicitClang,
+        TargetSpec target,
+        bool verbose,
+        out string error
+    ) {
+        error = "";
+        if (objPath == null || objPath.Length == 0 || !File.Exists(objPath)) {
+            error = "object file not found: " + (objPath != null ? objPath : "<empty>");
+            return false;
+        }
+
+        string driver = NativeLinker.FindClang(explicitClang);
+        string rtObj = NativeLinker.FindRuntimeObj(runtimeObjPath, target);
+        if (runtimeObjPath != null && runtimeObjPath.Length > 0 && !File.Exists(runtimeObjPath)) {
+            error = "specified runtime object not found: " + runtimeObjPath;
+            return false;
+        }
+
+        List<string> args = new List<string>();
+        bool isWin = target != null ? target.IsWindows() : OperatingSystem.IsWindows();
+        bool isApple = target != null ? target.IsApple() : OperatingSystem.IsMacOS();
+
+        if (target != null && target.Triple != null && target.Triple.Length > 0) {
+            args.Add("--target=" + target.Triple);
+        }
+
+        args.Add(objPath);
+        if (rtObj.Length > 0) {
+            args.Add(rtObj);
+        }
+
+        if (isWin) {
+            args.Add("-fuse-ld=lld");
+            args.Add("-Wl,/subsystem:console");
+            args.Add("-lkernel32");
+        } else if (isApple) {
+            args.Add("-lpthread");
+            args.Add("-lm");
+        } else {
+            args.Add("-fuse-ld=lld");
+            args.Add("-lpthread");
+            args.Add("-lm");
+            args.Add("-ldl");
+        }
+
+        args.Add("-o");
+        args.Add(outputPath);
+
+        if (verbose) {
+            StringBuilder cmd = new StringBuilder();
+            cmd.Append("[link] ");
+            cmd.Append(driver);
+            for (int i = 0; i < args.Count; i = i + 1) {
+                cmd.Append(" ");
+                cmd.Append(args[i]);
+            }
+            Console.WriteLine(cmd.ToString());
+        }
+
+        int rc = Process.RunWithStandardStreams(driver, args);
+        if (rc != 0) {
+            error = "native linker exited with code " + Convert.ToString(rc) + " (driver: " + driver + ")";
+            return false;
+        }
+
+        return true;
+    }
+}

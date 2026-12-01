@@ -1,0 +1,378 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Sema;
+using Zan.Compiler.Llvm;
+
+namespace Zan.Compiler.Codegen;
+
+// Maps SemaType entries to LLVM type handles, resolves struct/class field offsets,
+// and emits canonical 8B-header compact static string literal constants (CoreAbi.StrLitTag).
+public class LlvmTypeMapper {
+    // Matches Zan.Runtime.Core.CoreAbi.StrLitTagU32 ("ZANS" | 0x80000000).
+    private const ulong StrLitTag = 0xDA414E53UL;
+
+    private LlvmContext ctx;
+    private LlvmModule mod;
+    private TypeInterner types;
+    private SymbolTable symbols;
+    private StringInterner interner;
+    private int pointerBits;
+
+    private Dictionary<int, nint> typeCache;
+    private Dictionary<string, nint> strGlobalCache;
+    private Dictionary<string, nint> strStructTyCache;
+    private int nextStrId;
+
+    public LlvmTypeMapper(
+        LlvmContext ctx,
+        LlvmModule mod,
+        TypeInterner types,
+        SymbolTable symbols,
+        StringInterner interner,
+        int pointerSizeBytes
+    ) {
+        this.ctx = ctx;
+        this.mod = mod;
+        this.types = types;
+        this.symbols = symbols;
+        this.interner = interner;
+        this.pointerBits = pointerSizeBytes == 4 ? 32 : 64;
+        this.typeCache = new Dictionary<int, nint>();
+        this.strGlobalCache = new Dictionary<string, nint>();
+        this.strStructTyCache = new Dictionary<string, nint>();
+        this.nextStrId = 0;
+    }
+
+    public int PointerSizeBytes() {
+        return this.pointerBits / 8;
+    }
+
+    public nint IntPtrType() {
+        return this.pointerBits == 32 ? this.ctx.Int32Type() : this.ctx.Int64Type();
+    }
+
+    // Maps any Sema TypeId to its canonical LLVM value/memory type.
+    // Note: Bool is represented uniformly as i8 (0/1) in memory/slots/ABI, matching SemaType.SizeBytes = 1.
+    public nint MapType(int typeId) {
+        if (typeId <= 0 || this.types == null) {
+            return this.ctx.PtrType();
+        }
+        nint cached = 0;
+        if (this.typeCache.TryGetValue(typeId, out cached)) {
+            return cached;
+        }
+
+        SemaType ti = this.types.GetType(typeId);
+        nint mapped = 0;
+
+        switch (ti.Kind) {
+            case TypeKind.Void:
+                mapped = this.ctx.VoidType();
+                break;
+            case TypeKind.Bool:
+            case TypeKind.I8:
+            case TypeKind.U8:
+                mapped = this.ctx.Int8Type();
+                break;
+            case TypeKind.Char:
+            case TypeKind.I16:
+            case TypeKind.U16:
+                mapped = this.ctx.Int16Type();
+                break;
+            case TypeKind.I32:
+            case TypeKind.U32:
+                mapped = this.ctx.Int32Type();
+                break;
+            case TypeKind.I64:
+            case TypeKind.U64:
+                mapped = this.ctx.Int64Type();
+                break;
+            case TypeKind.NInt:
+            case TypeKind.NUInt:
+                mapped = this.IntPtrType();
+                break;
+            case TypeKind.F32:
+                mapped = this.ctx.FloatType();
+                break;
+            case TypeKind.F64:
+                mapped = this.ctx.DoubleType();
+                break;
+            case TypeKind.Decimal:
+                mapped = this.ctx.Int128Type();
+                break;
+            case TypeKind.Enum:
+                mapped = this.MapType(ti.ElemTypeId > 0 ? ti.ElemTypeId : this.types.TypeI32);
+                break;
+            case TypeKind.Struct:
+                mapped = this.MapStructType(typeId, ti);
+                break;
+            case TypeKind.Nullable:
+                mapped = this.MapNullableType(typeId, ti);
+                break;
+            case TypeKind.Class:
+            case TypeKind.String:
+            case TypeKind.Array:
+            case TypeKind.Interface:
+            case TypeKind.Object:
+            case TypeKind.Delegate:
+            case TypeKind.Ptr:
+            case TypeKind.Ref:
+            case TypeKind.Null:
+            case TypeKind.Func:
+            case TypeKind.Task:
+            case TypeKind.TypeParam:
+            case TypeKind.GenericInst:
+            default:
+                mapped = this.ctx.PtrType();
+                break;
+        }
+
+        this.typeCache[typeId] = mapped;
+        return mapped;
+    }
+
+    // Maps a value struct type to an exact-size LLVM named struct matching Sema's byte layout.
+    // Field accesses use exact byte offsets (Symbol.SlotIndex) via opaque-pointer GEPs, so
+    // matching SemaType.SizeBytes guarantees 100% layout agreement even with custom padding.
+    private nint MapStructType(int typeId, SemaType ti) {
+        string sName = "zan.struct." + Convert.ToString(typeId);
+        if (ti.SymId > 0 && this.symbols != null && this.interner != null) {
+            Symbol sym = this.symbols.GetSymbol(ti.SymId);
+            if (sym.FullNameId > 0) {
+                sName = "zan.struct." + this.SanitizeSymbol(this.interner.Get(sym.FullNameId));
+            }
+        }
+        nint st = this.ctx.NamedStructType(sName);
+        this.typeCache[typeId] = st;
+
+        // Collect instance fields in declaration order to build a matching LLVM body.
+        List<nint> bodyFields = new List<nint>();
+        int curOffset = 0;
+        if (ti.SymId > 0 && this.symbols != null) {
+            int mCount = this.symbols.GetMemberCount(ti.SymId);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mid = this.symbols.GetMember(ti.SymId, i);
+                Symbol ms = this.symbols.GetSymbol(mid);
+                if (ms.Kind != SymbolKind.Field || ms.IsStatic()) { continue; }
+                int fieldOff = ms.SlotIndex >= 0 ? ms.SlotIndex : curOffset;
+                if (fieldOff > curOffset) {
+                    bodyFields.Add(this.ctx.ArrayType(this.ctx.Int8Type(), (ulong)(fieldOff - curOffset)));
+                    curOffset = fieldOff;
+                }
+                nint fTy = this.MapType(ms.TypeId);
+                bodyFields.Add(fTy);
+                int fSize = this.GetTypeSizeBytes(ms.TypeId);
+                curOffset = curOffset + (fSize > 0 ? fSize : 1);
+            }
+        }
+
+        int totalSize = ti.SizeBytes > 0 ? ti.SizeBytes : 1;
+        if (totalSize > curOffset) {
+            bodyFields.Add(this.ctx.ArrayType(this.ctx.Int8Type(), (ulong)(totalSize - curOffset)));
+        }
+        if (bodyFields.Count == 0) {
+            bodyFields.Add(this.ctx.Int8Type());
+        }
+
+        nint[] arr = new nint[bodyFields.Count];
+        for (int i = 0; i < bodyFields.Count; i = i + 1) {
+            arr[i] = bodyFields[i];
+        }
+        // Packed struct with explicit pad arrays reproduces SemaType offsets byte-for-byte.
+        this.ctx.StructSetBody(st, arr, true);
+        return st;
+    }
+
+    private nint MapNullableType(int typeId, SemaType ti) {
+        if (!this.types.IsValueType(ti.ElemTypeId)) {
+            return this.ctx.PtrType();
+        }
+        nint[] fields = new nint[2];
+        fields[0] = this.ctx.Int8Type();
+        fields[1] = this.MapType(ti.ElemTypeId);
+        return this.ctx.StructType(fields, false);
+    }
+
+    public int GetTypeSizeBytes(int typeId) {
+        if (typeId <= 0 || this.types == null) {
+            return this.PointerSizeBytes();
+        }
+        SemaType ti = this.types.GetType(typeId);
+        if (ti.SizeBytes > 0) {
+            return ti.SizeBytes;
+        }
+        if (ti.Kind == TypeKind.Void) { return 0; }
+        if (ti.Kind == TypeKind.Bool || ti.Kind == TypeKind.I8 || ti.Kind == TypeKind.U8) { return 1; }
+        if (ti.Kind == TypeKind.Char || ti.Kind == TypeKind.I16 || ti.Kind == TypeKind.U16) { return 2; }
+        if (ti.Kind == TypeKind.I32 || ti.Kind == TypeKind.U32 || ti.Kind == TypeKind.F32) { return 4; }
+        if (ti.Kind == TypeKind.I64 || ti.Kind == TypeKind.U64 || ti.Kind == TypeKind.F64) { return 8; }
+        return this.PointerSizeBytes();
+    }
+
+    public int GetClassPayloadSize(int classTypeId, int classSymId) {
+        if (classTypeId > 0 && this.types != null) {
+            SemaType ti = this.types.GetType(classTypeId);
+            if (ti.PayloadSize > 0) {
+                return ti.PayloadSize;
+            }
+        }
+        if (classSymId > 0 && this.symbols != null) {
+            Symbol sym = this.symbols.GetSymbol(classSymId);
+            if (sym.TypeId > 0 && this.types != null) {
+                SemaType ti = this.types.GetType(sym.TypeId);
+                if (ti.PayloadSize > 0) {
+                    return ti.PayloadSize;
+                }
+            }
+        }
+        return 8;
+    }
+
+    public int GetFieldByteOffset(int fieldSymId, int fallbackFieldIdx) {
+        if (fieldSymId > 0 && this.symbols != null) {
+            Symbol fs = this.symbols.GetSymbol(fieldSymId);
+            if (fs.SlotIndex >= 0) {
+                return fs.SlotIndex;
+            }
+        }
+        return fallbackFieldIdx >= 0 ? fallbackFieldIdx : 0;
+    }
+
+    public bool IsFloatType(int typeId) {
+        if (typeId <= 0 || this.types == null) { return false; }
+        TypeKind k = this.types.GetType(typeId).Kind;
+        return k == TypeKind.F32 || k == TypeKind.F64;
+    }
+
+    public bool IsIntLikeType(int typeId) {
+        if (typeId <= 0 || this.types == null) { return false; }
+        TypeKind k = this.types.GetType(typeId).Kind;
+        return k == TypeKind.Bool || k == TypeKind.Char ||
+               k == TypeKind.I8 || k == TypeKind.U8 ||
+               k == TypeKind.I16 || k == TypeKind.U16 ||
+               k == TypeKind.I32 || k == TypeKind.U32 ||
+               k == TypeKind.I64 || k == TypeKind.U64 ||
+               k == TypeKind.NInt || k == TypeKind.NUInt ||
+               k == TypeKind.Enum;
+    }
+
+    public bool IsSignedIntType(int typeId) {
+        if (typeId <= 0 || this.types == null) { return true; }
+        SemaType ti = this.types.GetType(typeId);
+        if (ti.Kind == TypeKind.Enum && ti.ElemTypeId > 0) {
+            return this.IsSignedIntType(ti.ElemTypeId);
+        }
+        return (ti.Flags & TypeFlags.IsSigned()) != 0;
+    }
+
+    public int GetIntBitWidth(int typeId) {
+        if (typeId <= 0 || this.types == null) { return 32; }
+        SemaType ti = this.types.GetType(typeId);
+        switch (ti.Kind) {
+            case TypeKind.Bool:
+            case TypeKind.I8:
+            case TypeKind.U8:
+                return 8;
+            case TypeKind.Char:
+            case TypeKind.I16:
+            case TypeKind.U16:
+                return 16;
+            case TypeKind.I32:
+            case TypeKind.U32:
+                return 32;
+            case TypeKind.I64:
+            case TypeKind.U64:
+                return 64;
+            case TypeKind.NInt:
+            case TypeKind.NUInt:
+                return this.pointerBits;
+            case TypeKind.Enum:
+                return this.GetIntBitWidth(ti.ElemTypeId > 0 ? ti.ElemTypeId : this.types.TypeI32);
+            default:
+                return 32;
+        }
+    }
+
+    public bool IsPointerLikeType(int typeId) {
+        if (typeId <= 0 || this.types == null) { return true; }
+        TypeKind k = this.types.GetType(typeId).Kind;
+        return k == TypeKind.Class || k == TypeKind.String || k == TypeKind.Array ||
+               k == TypeKind.Interface || k == TypeKind.Object || k == TypeKind.Delegate ||
+               k == TypeKind.Ptr || k == TypeKind.Ref || k == TypeKind.Null ||
+               k == TypeKind.Func || k == TypeKind.Task || k == TypeKind.GenericInst;
+    }
+
+    public bool IsStructValueType(int typeId) {
+        if (typeId <= 0 || this.types == null) { return false; }
+        return this.types.GetType(typeId).Kind == TypeKind.Struct;
+    }
+
+    public bool IsRefType(int typeId) {
+        if (typeId <= 0 || this.types == null) { return false; }
+        return this.types.GetType(typeId).Kind == TypeKind.Ref;
+    }
+
+    // Emits a deduplicated compact 8-byte header static string constant matching CoreAbi.zan:
+    //   [-8..-5] u32 len   (UTF-8 byte length)
+    //   [-4..-1] u32 tag   (0xDA414E53 STRLIT_TAG; bit 63=1 -> single-branch zero-cost RC skip)
+    //   [+0..]   utf8 + '\0'
+    // Returns an LLVM pointer pointing directly to [+0] (first UTF-8 byte).
+    public nint EmitStringLiteralPtr(LlvmBuilder builder, string text) {
+        string value = text != null ? text : "";
+        nint glob = 0;
+        nint structTy = 0;
+        if (!this.strGlobalCache.TryGetValue(value, out glob)) {
+            int byteLen = value.Length;
+            nint cLen = this.ctx.ConstInt(this.ctx.Int32Type(), (ulong)byteLen, false);
+            nint cTag = this.ctx.ConstInt(this.ctx.Int32Type(), StrLitTag, false);
+            nint cBytes = this.ctx.ConstString(value, false); // NUL-terminated [byteLen + 1 x i8]
+
+            nint[] fields = new nint[3];
+            fields[0] = cLen;
+            fields[1] = cTag;
+            fields[2] = cBytes;
+            nint initConst = this.ctx.ConstStruct(fields, true);
+            structTy = this.ctx.TypeOf(initConst);
+
+            string gName = "zan_strlit_" + Convert.ToString(this.nextStrId);
+            this.nextStrId = this.nextStrId + 1;
+
+            glob = this.mod.AddGlobal(structTy, gName);
+            this.mod.SetInitializer(glob, initConst);
+            this.mod.SetGlobalConstant(glob, true);
+            this.mod.SetLinkage(glob, LlvmLinkage.Private);
+            this.mod.SetUnnamedAddr(glob, LlvmUnnamedAddr.Global);
+            this.mod.SetAlignment(glob, 8U);
+
+            this.strGlobalCache[value] = glob;
+            this.strStructTyCache[value] = structTy;
+        } else {
+            structTy = this.strStructTyCache[value];
+        }
+
+        // GEP past the 8-byte header to byte 0 of the UTF-8 payload: field 2, index 0.
+        nint[] idx = new nint[3];
+        idx[0] = this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false);
+        idx[1] = this.ctx.ConstInt(this.ctx.Int32Type(), 2UL, false);
+        idx[2] = this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false);
+        return builder.BuildInBoundsGep2(structTy, glob, idx, "str.ptr");
+    }
+
+    public string SanitizeSymbol(string raw) {
+        if (raw == null || raw.Length == 0) {
+            return "anon";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < raw.Length; i = i + 1) {
+            int ch = raw[i] & 255;
+            bool ok = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122);
+            if (ok) {
+                sb.Append(raw.Substring(i, 1));
+            } else {
+                sb.Append("_");
+            }
+        }
+        return sb.ToString();
+    }
+}

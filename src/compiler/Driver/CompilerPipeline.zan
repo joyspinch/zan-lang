@@ -1,0 +1,203 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+using Zan.Compiler.Mir;
+using Zan.Compiler.Codegen;
+
+namespace Zan.Compiler.Driver;
+
+// End-to-end pure-Zan compiler pipeline:
+// SourceMap -> Lexer -> Parser -> TypeChecker -> MirLowerer -> MirPassRunner -> MirCodegen -> NativeLinker.
+public class CompilerPipeline {
+    private const string BuiltinConsolePrelude =
+        "namespace System;\n" +
+        "public static class Console {\n" +
+        "    public static extern void WriteLine();\n" +
+        "    public static extern void WriteLine(string value);\n" +
+        "    public static extern void WriteLine(int value);\n" +
+        "    public static extern void WriteLine(long value);\n" +
+        "    public static extern void WriteLine(double value);\n" +
+        "    public static extern void WriteLine(bool value);\n" +
+        "    public static extern void Write(string value);\n" +
+        "    public static extern void Write(int value);\n" +
+        "    public static extern void Write(long value);\n" +
+        "    public static extern void Write(bool value);\n" +
+        "}\n";
+
+    public static CompileResult Run(CompileOptions opts) {
+        if (opts == null) {
+            Console.ErrorWriteLine("error: compile options are null");
+            return CompileResult.Fail(1, 1);
+        }
+
+        TargetSpec target = (opts.TargetTriple != null && opts.TargetTriple.Length > 0)
+            ? TargetSpec.Parse(opts.TargetTriple)
+            : TargetSpec.Host();
+        if (target == null) {
+            Console.ErrorWriteLine("error: invalid target specification '" + opts.TargetTriple + "'");
+            return CompileResult.Fail(1, 1);
+        }
+
+        SourceMap sourceMap = new SourceMap();
+        StringInterner interner = new StringInterner();
+        DiagEngine diag = new DiagEngine();
+        AstArena arena = new AstArena();
+        Parser parser = new Parser(arena, interner, diag);
+        List<int> unitRoots = new List<int>();
+
+        // 1. Read, lex, and parse all input .zan files.
+        for (int i = 0; i < opts.InputFiles.Count; i = i + 1) {
+            string path = opts.InputFiles[i];
+            if (!File.Exists(path)) {
+                diag.Error("D0001", "input file not found: " + path, SourceSpan.Invalid());
+                continue;
+            }
+            string text = File.ReadAllText(path);
+            int fileId = sourceMap.AddFile(path, text);
+            Lexer lexer = new Lexer(fileId, text, interner, diag, target);
+            List<Token> tokens = lexer.Tokenize();
+            int unitId = parser.ParseUnit(fileId, tokens);
+            unitRoots.Add(unitId);
+        }
+
+        if (diag.HasErrors()) {
+            diag.PrintAll(sourceMap);
+            return CompileResult.Fail(1, diag.ErrorCount());
+        }
+
+        // Inject minimal System.Console extern prelude only when no user/stdlib unit already declares Console.
+        if (!opts.NoPrelude && !CompilerPipeline.HasConsoleDeclaration(arena, interner, unitRoots)) {
+            int preFileId = sourceMap.AddFile("<builtin:console>", BuiltinConsolePrelude);
+            Lexer preLexer = new Lexer(preFileId, BuiltinConsolePrelude, interner, diag, target);
+            List<Token> preTokens = preLexer.Tokenize();
+            int preUnit = parser.ParseUnit(preFileId, preTokens);
+            unitRoots.Add(preUnit);
+        }
+
+        // 2. Semantic analysis (Pass 1 Binder -> Pass 2 Layout/Signatures -> Pass 3 TypeChecker).
+        if (opts.Verbose) {
+            Console.WriteLine("[sema] analyzing " + Convert.ToString(unitRoots.Count) + " compilation unit(s)");
+        }
+        SemaResult sema = TypeChecker.Analyze(arena, interner, diag, target, unitRoots);
+        if (diag.HasErrors()) {
+            diag.PrintAll(sourceMap);
+            return CompileResult.Fail(1, diag.ErrorCount());
+        }
+
+        // 3. MIR lowering and optimization passes (ConstFold+DCE, ArcOpt, EscapeAnalysis+StackPromo).
+        if (opts.Verbose) {
+            Console.WriteLine("[mir] lowering and optimizing");
+        }
+        MirModule mir = MirLowerer.Lower(arena, sema, interner, target);
+        MirOptStats stats = MirPassRunner.RunAll(mir, diag);
+        if (diag.HasErrors()) {
+            diag.PrintAll(sourceMap);
+            return CompileResult.Fail(1, diag.ErrorCount());
+        }
+
+        string mirDump = "";
+        if (opts.EmitMir) {
+            mirDump = mir.Dump(interner);
+            Console.WriteLine(mirDump);
+        }
+
+        // 4. Resolve output paths.
+        string outPath = CompilerPipeline.ResolveOutputPath(opts, target);
+        string objExt = target.IsWindows() ? ".obj" : ".o";
+        string objPath = opts.CompileOnly ? outPath : (outPath + objExt);
+        bool keepObj = opts.CompileOnly;
+
+        // 5. In-process LLVM IR construction, optimization, and object file emission.
+        if (opts.Verbose) {
+            Console.WriteLine("[codegen] emitting object file " + objPath);
+        }
+        CodegenOptions cgOpts = new CodegenOptions();
+        cgOpts.OptLevel = opts.OptLevel;
+        cgOpts.OptimizeForSize = opts.OptimizeForSize;
+        cgOpts.EmitObjPath = objPath;
+        cgOpts.EmitIrPath = opts.EmitIrPath;
+        cgOpts.VerifyModule = true;
+        cgOpts.TargetTriple = target.Triple;
+
+        MirCodegen codegen = new MirCodegen();
+        bool cgOk = codegen.EmitObject(mir, cgOpts, diag);
+        if (!cgOk || diag.HasErrors()) {
+            diag.PrintAll(sourceMap);
+            return CompileResult.Fail(1, diag.ErrorCount() > 0 ? diag.ErrorCount() : 1);
+        }
+
+        if (opts.CompileOnly) {
+            return CompileResult.Ok(outPath, objPath, mirDump, stats);
+        }
+
+        // 6. Native link against Core runtime object.
+        string linkErr = "";
+        bool linkOk = NativeLinker.Link(
+            objPath,
+            opts.RuntimeObjPath,
+            outPath,
+            opts.ClangPath,
+            target,
+            opts.Verbose,
+            out linkErr
+        );
+
+        if (!keepObj && File.Exists(objPath)) {
+            File.Delete(objPath);
+        }
+
+        if (!linkOk) {
+            Console.ErrorWriteLine("error[L0001]: " + linkErr);
+            return CompileResult.Fail(1, 1);
+        }
+
+        if (opts.Verbose) {
+            Console.WriteLine("[done] built " + outPath);
+        }
+        return CompileResult.Ok(outPath, objPath, mirDump, stats);
+    }
+
+    private static string ResolveOutputPath(CompileOptions opts, TargetSpec target) {
+        if (opts.OutputPath != null && opts.OutputPath.Length > 0) {
+            return opts.OutputPath;
+        }
+        string first = opts.InputFiles.Count > 0 ? opts.InputFiles[0] : "a";
+        string stem = first;
+        if (stem.EndsWith(".zan")) {
+            stem = stem.Substring(0, stem.Length - 4);
+        }
+        if (opts.CompileOnly) {
+            return stem + (target.IsWindows() ? ".obj" : ".o");
+        }
+        return target.IsWindows() ? (stem + ".exe") : stem;
+    }
+
+    private static bool HasConsoleDeclaration(AstArena arena, StringInterner interner, List<int> unitRoots) {
+        int symConsole = interner.Intern("Console");
+        for (int u = 0; u < unitRoots.Count; u = u + 1) {
+            if (CompilerPipeline.UnitContainsTypeName(arena, unitRoots[u], symConsole)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool UnitContainsTypeName(AstArena arena, int nodeId, int targetNameId) {
+        if (nodeId < 0) { return false; }
+        AstNode n = arena.GetNode(nodeId);
+        if ((n.Kind == AstKind.ClassDecl || n.Kind == AstKind.StructDecl) && n.NameId == targetNameId) {
+            return true;
+        }
+        if (n.Kind == AstKind.Unit || n.Kind == AstKind.Namespace) {
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                if (CompilerPipeline.UnitContainsTypeName(arena, arena.GetChild(nodeId, i), targetNameId)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+}
