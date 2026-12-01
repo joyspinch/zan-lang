@@ -247,13 +247,19 @@ public partial class MirLowerer {
 
         // By-value struct/nullable parameters containing ARC fields own a copy for the
         // duration of the call so mutating `p.Field = ...` never frees the caller's field.
+        // For async functions, the launcher retains all non-ref ARC parameters into the
+        // heap state frame, and the root scope releases them on completion.
         for (int i = 0; i < fn.Locals.Count; i = i + 1) {
             MirLocal pl = fn.Locals[i];
             if (!pl.IsParam || pl.IsRef || !pl.NeedsArc) { continue; }
-            SemaType pti = this.Sema.Types.GetType(pl.TypeId);
-            if (pti.Kind == TypeKind.Struct || pti.Kind == TypeKind.Nullable) {
-                this.Emit(MirInst.MakeArcOp(MirOp.Retain, i, pl.TypeId, pl.Span));
+            if (fn.IsAsync) {
                 this.scopes[this.scopes.Count - 1].ArcLocals.Add(i);
+            } else {
+                SemaType pti = this.Sema.Types.GetType(pl.TypeId);
+                if (pti.Kind == TypeKind.Struct || pti.Kind == TypeKind.Nullable) {
+                    this.Emit(MirInst.MakeArcOp(MirOp.Retain, i, pl.TypeId, pl.Span));
+                    this.scopes[this.scopes.Count - 1].ArcLocals.Add(i);
+                }
             }
         }
 
@@ -270,6 +276,7 @@ public partial class MirLowerer {
             }
         }
 
+        int bodyRetType = this.EffectiveBodyReturnType(fn);
         if (entry.BodyNodeId >= 0) {
             AstNode body = this.Arena.GetNode(entry.BodyNodeId);
             if (body.Kind == AstKind.Block) {
@@ -277,8 +284,8 @@ public partial class MirLowerer {
             } else {
                 // Expression-bodied method or property accessor.
                 int valLocal = this.LowerExpr(entry.BodyNodeId);
-                if (fn.ReturnTypeId != this.Sema.Types.TypeVoid && valLocal >= 0) {
-                    int retTmp = this.PrepareReturnValue(valLocal, fn.ReturnTypeId, body.Span);
+                if (bodyRetType != this.Sema.Types.TypeVoid && valLocal >= 0) {
+                    int retTmp = this.PrepareReturnValue(valLocal, bodyRetType, body.Span);
                     this.FlushStmtTemps(body.Span);
                     this.EmitCleanupToDepth(0, retTmp, body.Span);
                     this.Terminate(MirTerm.MakeReturn(retTmp, body.Span));
@@ -292,16 +299,28 @@ public partial class MirLowerer {
         if (!this.IsCurTerminated()) {
             this.FlushStmtTemps(declSpan);
             this.EmitCleanupToDepth(0, -1, declSpan);
-            if (fn.ReturnTypeId == this.Sema.Types.TypeVoid) {
+            if (bodyRetType == this.Sema.Types.TypeVoid) {
                 this.Terminate(MirTerm.MakeReturn(-1, declSpan));
             } else {
-                int defVal = this.EmitDefaultValue(fn.ReturnTypeId, declSpan);
+                int defVal = this.EmitDefaultValue(bodyRetType, declSpan);
                 this.Terminate(MirTerm.MakeReturn(defVal, declSpan));
             }
         }
 
         this.PopScopeOnly();
         this.curFunc = null;
+    }
+
+    private int EffectiveBodyReturnType(MirFunc fn) {
+        if (fn == null) { return this.Sema.Types.TypeVoid; }
+        int ret = fn.ReturnTypeId;
+        if (fn.IsAsync && ret > 0) {
+            SemaType rti = this.Sema.Types.GetType(ret);
+            if (rti.Kind == TypeKind.Task) {
+                return rti.ElemTypeId;
+            }
+        }
+        return ret;
     }
 
     private int FindSyntheticSetterValueSym(int propSymId) {
@@ -1003,7 +1022,8 @@ public partial class MirLowerer {
         int retLocal = -1;
         if (n.A >= 0) {
             int valLocal = this.LowerExpr(n.A);
-            int retType = this.curFunc.ReturnTypeId > 0 ? this.curFunc.ReturnTypeId : this.GetNodeTypeSubst(n.A);
+            int effRet = this.EffectiveBodyReturnType(this.curFunc);
+            int retType = effRet > 0 ? effRet : this.GetNodeTypeSubst(n.A);
             retLocal = this.PrepareReturnValue(valLocal, retType, n.Span);
         }
         this.FlushStmtTemps(n.Span);
@@ -1306,6 +1326,8 @@ public partial class MirLowerer {
                 return this.LowerArrayInit(nodeId, exprType);
             case AstKind.LambdaExpr:
                 return this.LowerLambdaExpr(nodeId, exprType);
+            case AstKind.AwaitExpr:
+                return this.LowerAwaitExpr(nodeId, exprType);
             case AstKind.Cast: {
                 int src = this.LowerExpr(n.B);
                 int dst = this.AllocTemp(exprType, n.Span);
@@ -2140,313 +2162,6 @@ public partial class MirLowerer {
         int dst = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
         this.Emit(MirInst.MakeSizeOf(dst, this.Sema.Types.TypeI32, queriedType, (long)bytes, n.Span));
         return dst;
-    }
-
-    private int LowerInterpString(int nodeId) {
-        AstNode n = this.Arena.GetNode(nodeId);
-        if (n.ListLen == 0) {
-            int empty = this.AllocTemp(this.Sema.Types.TypeString, n.Span);
-            this.Emit(MirInst.MakeConstString(empty, this.Sema.Types.TypeString, 0, n.Span));
-            return empty;
-        }
-
-        int acc = -1;
-        for (int i = 0; i < n.ListLen; i = i + 1) {
-            int childId = this.Arena.GetChild(nodeId, i);
-            int partVal = this.LowerExpr(childId);
-            int partStr = this.EnsureStringLocal(partVal, this.GetNodeTypeSubst(childId), n.Span);
-            if (acc < 0) {
-                acc = partStr;
-            } else {
-                int nextAcc = this.AllocTemp(this.Sema.Types.TypeString, n.Span);
-                this.Emit(MirInst.MakeStrConcat(nextAcc, this.Sema.Types.TypeString, acc, partStr, n.Span));
-                this.TrackOwnedTemp(nextAcc);
-                acc = nextAcc;
-            }
-        }
-        return acc;
-    }
-
-    private int EnsureStringLocal(int valLocal, int valType, SourceSpan span) {
-        if (valType == this.Sema.Types.TypeString) { return valLocal; }
-        int dst = this.AllocTemp(this.Sema.Types.TypeString, span);
-        this.Emit(MirInst.MakeCast(dst, this.Sema.Types.TypeString, valLocal, span));
-        this.TrackOwnedTemp(dst);
-        return dst;
-    }
-
-    // ---- Closures, Lambdas & Method Groups ----
-
-    private SavedFuncState SaveFuncContext() {
-        SavedFuncState s = new SavedFuncState();
-        s.Func = this.curFunc;
-        s.BlockId = this.curBlockId;
-        s.ThisLocal = this.curThisLocal;
-        s.OwnerTypeSymId = this.curOwnerTypeSymId;
-        s.OwnerGenericTypeId = this.curOwnerGenericTypeId;
-        s.CatchExLocal = this.curCatchExLocal;
-        s.EnvLocal = this.curEnvLocal;
-        s.ThisCaptureOffset = this.curThisCaptureOffset;
-        s.SymToLocal = this.symToLocal;
-        s.CaptureOffsets = this.curCaptureOffsets;
-        s.CaptureTypes = this.curCaptureTypes;
-        s.Scopes = this.scopes;
-        s.JumpStack = this.jumpStack;
-        s.UnwindStack = this.unwindStack;
-        s.StmtOwnedTemps = this.stmtOwnedTemps;
-        return s;
-    }
-
-    private void RestoreFuncContext(SavedFuncState s) {
-        this.curFunc = s.Func;
-        this.curBlockId = s.BlockId;
-        this.curThisLocal = s.ThisLocal;
-        this.curOwnerTypeSymId = s.OwnerTypeSymId;
-        this.curOwnerGenericTypeId = s.OwnerGenericTypeId;
-        this.curCatchExLocal = s.CatchExLocal;
-        this.curEnvLocal = s.EnvLocal;
-        this.curThisCaptureOffset = s.ThisCaptureOffset;
-        this.symToLocal = s.SymToLocal;
-        this.curCaptureOffsets = s.CaptureOffsets;
-        this.curCaptureTypes = s.CaptureTypes;
-        this.scopes = s.Scopes;
-        this.jumpStack = s.JumpStack;
-        this.unwindStack = s.UnwindStack;
-        this.stmtOwnedTemps = s.StmtOwnedTemps;
-    }
-
-    private int ExtractFuncRetType(int delegateOrFuncTypeId) {
-        return MirLowerHelper.ExtractFuncRetType(this.Sema.Types, delegateOrFuncTypeId, this.curTpSyms, this.curTpArgs);
-    }
-
-    private int LowerLambdaExpr(int nodeId, int exprType) {
-        AstNode n = this.Arena.GetNode(nodeId);
-        MirCaptureAnalyzer analyzer = new MirCaptureAnalyzer(
-            this.Arena, this.Sema, this.symToLocal, this.curCaptureOffsets,
-            this.curThisLocal >= 0 ? this.curThisLocal : (this.curThisCaptureOffset >= 0 ? this.curEnvLocal : -1)
-        );
-        analyzer.AnalyzeLambda(nodeId);
-
-        int ptrSize = this.Target != null ? this.Target.PointerSize() : 8;
-        int retType = this.ExtractFuncRetType(exprType);
-        int wrapperName = this.Interner != null
-            ? this.Interner.Intern("lambda_" + Convert.ToString(this.module.Funcs.Count))
-            : 0;
-
-        MirFunc wrapperFn = new MirFunc(0, 0, wrapperName, this.curOwnerTypeSymId, retType);
-        wrapperFn.IsStatic = true;
-        wrapperFn.IsClosure = true;
-        int wrapperFid = this.module.AddFunc(wrapperFn);
-
-        int siteId = 0x00200000 + this.module.Closures.Count + 1;
-        MirClosureInfo cinfo = new MirClosureInfo(0, wrapperFid, exprType, siteId);
-
-        List<int> captureValLocals = new List<int>();
-        Dictionary<int, int> innerCapOffsets = new Dictionary<int, int>();
-        Dictionary<int, int> innerCapTypes = new Dictionary<int, int>();
-        int envOffset = ptrSize; // [+0..+7] holds wrapperFnPtr
-        int innerThisCapOffset = -1;
-
-        if (analyzer.CapturesThis) {
-            int thisLocalVal = this.GetCurrentThisLocal(this.Sema.Types.TypeObject, n.Span);
-            int thisTy = thisLocalVal >= 0 ? this.curFunc.Locals[thisLocalVal].TypeId : this.Sema.Types.TypeObject;
-            envOffset = TypeInterner.AlignUp(envOffset, ptrSize);
-            innerThisCapOffset = envOffset;
-            cinfo.CaptureOffsets.Add(envOffset);
-            cinfo.CaptureTypes.Add(thisTy);
-            captureValLocals.Add(thisLocalVal);
-            envOffset = envOffset + ptrSize;
-        }
-
-        for (int i = 0; i < analyzer.CapturedSyms.Count; i = i + 1) {
-            int capSym = analyzer.CapturedSyms[i];
-            int outerValLocal = -1;
-            int capTy = this.Sema.Types.TypeI32;
-
-            int outerOff = -1;
-            if (this.symToLocal.TryGetValue(capSym, out outerValLocal)) {
-                MirLocal oloc = this.curFunc.Locals[outerValLocal];
-                if (oloc.IsRef && this.Sema.Types.GetType(oloc.TypeId).Kind == TypeKind.Ref) {
-                    capTy = this.Sema.Types.GetType(oloc.TypeId).ElemTypeId;
-                    int deref = this.AllocTemp(capTy, n.Span);
-                    this.Emit(MirInst.MakeLoad(deref, capTy, outerValLocal, n.Span));
-                    outerValLocal = deref;
-                } else {
-                    capTy = oloc.TypeId;
-                }
-            } else if (this.curEnvLocal >= 0 && this.curCaptureOffsets.TryGetValue(capSym, out outerOff)) {
-                capTy = this.curCaptureTypes[capSym];
-                outerValLocal = this.AllocTemp(capTy, n.Span);
-                this.Emit(MirInst.MakeGetField(outerValLocal, capTy, this.curEnvLocal, 0, outerOff, MirInstFlags.RawByteOffset(), n.Span));
-            } else {
-                continue;
-            }
-
-            int fSize = MirGenericBuilder.ComputeTypeSize(this.module, capTy, ptrSize);
-            int fAlign = MirGenericBuilder.ComputeTypeAlign(this.module, capTy, ptrSize);
-            envOffset = TypeInterner.AlignUp(envOffset, fAlign);
-
-            innerCapOffsets[capSym] = envOffset;
-            innerCapTypes[capSym] = capTy;
-            cinfo.CaptureOffsets.Add(envOffset);
-            cinfo.CaptureTypes.Add(capTy);
-            captureValLocals.Add(outerValLocal);
-            envOffset = envOffset + fSize;
-        }
-
-        cinfo.EnvPayloadSize = TypeInterner.AlignUp(envOffset, ptrSize);
-        int closureId = this.module.AddClosure(cinfo);
-
-        // Save enclosing function context and lower wrapper function body.
-        SavedFuncState saved = this.SaveFuncContext();
-        this.curFunc = wrapperFn;
-        this.curBlockId = wrapperFn.AddBlock();
-        this.curThisLocal = -1;
-        this.curCatchExLocal = -1;
-        this.curThisCaptureOffset = innerThisCapOffset;
-        this.symToLocal = new Dictionary<int, int>();
-        this.curCaptureOffsets = innerCapOffsets;
-        this.curCaptureTypes = innerCapTypes;
-        this.scopes = new List<CleanupScope>();
-        this.jumpStack = new List<JumpTarget>();
-        this.unwindStack = new List<UnwindFrame>();
-        this.stmtOwnedTemps = new List<int>();
-
-        // Param 0: closure environment pointer.
-        int envName = this.Interner != null ? this.Interner.Intern("env") : 0;
-        this.curEnvLocal = wrapperFn.AddLocal(envName, this.Sema.Types.TypeObject, true, false, false, false, false, n.Span);
-
-        // Params 1..N: lambda formal parameters.
-        for (int i = 0; i < n.ListLen; i = i + 1) {
-            int pNodeId = this.Arena.GetChild(nodeId, i);
-            AstNode pn = this.Arena.GetNode(pNodeId);
-            int pSym = this.Sema.GetNodeSymbol(pNodeId);
-            int pType = this.GetNodeTypeSubst(pNodeId);
-            if (pType <= 0 && pSym > 0) {
-                pType = this.SubstType(this.Sema.Symbols.GetSymbol(pSym).TypeId);
-            }
-            if (pType <= 0) { pType = this.Sema.Types.TypeI32; }
-            int pLid = wrapperFn.AddLocal(pn.NameId, pType, true, false, false, true, this.NeedsArcType(pType), pn.Span);
-            if (pSym > 0) {
-                this.symToLocal[pSym] = pLid;
-            }
-        }
-
-        this.PushScope();
-        if (n.A >= 0) {
-            AstNode body = this.Arena.GetNode(n.A);
-            if (body.Kind == AstKind.Block) {
-                this.LowerBlockContents(n.A);
-            } else {
-                int resVal = this.LowerExpr(n.A);
-                if (retType != this.Sema.Types.TypeVoid && resVal >= 0) {
-                    int retTmp = this.PrepareReturnValue(resVal, retType, body.Span);
-                    this.FlushStmtTemps(body.Span);
-                    this.EmitCleanupToDepth(0, retTmp, body.Span);
-                    this.Terminate(MirTerm.MakeReturn(retTmp, body.Span));
-                } else {
-                    this.FlushStmtTemps(body.Span);
-                }
-            }
-        }
-        if (!this.IsCurTerminated()) {
-            this.FlushStmtTemps(n.Span);
-            this.EmitCleanupToDepth(0, -1, n.Span);
-            if (retType == this.Sema.Types.TypeVoid) {
-                this.Terminate(MirTerm.MakeReturn(-1, n.Span));
-            } else {
-                int defVal = this.EmitDefaultValue(retType, n.Span);
-                this.Terminate(MirTerm.MakeReturn(defVal, n.Span));
-            }
-        }
-        this.PopScopeOnly();
-        this.RestoreFuncContext(saved);
-
-        // Emit closure environment allocation in enclosing function.
-        int argStart = this.curFunc.AppendArgs(captureValLocals);
-        int closureDst = this.AllocTemp(exprType, n.Span);
-        this.Emit(MirInst.MakeClosure(closureDst, exprType, closureId, argStart, captureValLocals.Count, n.Span));
-        this.TrackOwnedTemp(closureDst);
-        return closureDst;
-    }
-
-    private int LowerMethodGroup(int methodSymId, int recvLocal, int delegateTypeId, SourceSpan span) {
-        Symbol ms = this.Sema.Symbols.GetSymbol(methodSymId);
-        SemaType fti = this.Sema.Types.GetType(ms.TypeId);
-        int retType = fti.Kind == TypeKind.Func ? this.SubstType(fti.ElemTypeId) : this.Sema.Types.TypeVoid;
-        int ptrSize = this.Target != null ? this.Target.PointerSize() : 8;
-
-        int wrapperName = this.Interner != null
-            ? this.Interner.Intern("mgrp_" + Convert.ToString(this.module.Funcs.Count))
-            : 0;
-        MirFunc wrapperFn = new MirFunc(0, 0, wrapperName, ms.ParentSymId, retType);
-        wrapperFn.IsStatic = true;
-        wrapperFn.IsClosure = true;
-        int wrapperFid = this.module.AddFunc(wrapperFn);
-
-        int siteId = 0x00200000 + this.module.Closures.Count + 1;
-        MirClosureInfo cinfo = new MirClosureInfo(0, wrapperFid, delegateTypeId, siteId);
-        List<int> captureVals = new List<int>();
-
-        bool hasRecv = !ms.IsStatic() && recvLocal >= 0;
-        int recvType = this.Sema.Types.TypeObject;
-        if (hasRecv) {
-            recvType = this.curFunc.Locals[recvLocal].TypeId;
-            cinfo.CaptureOffsets.Add(ptrSize);
-            cinfo.CaptureTypes.Add(recvType);
-            cinfo.EnvPayloadSize = ptrSize * 2;
-            captureVals.Add(recvLocal);
-        } else {
-            cinfo.EnvPayloadSize = ptrSize;
-        }
-        int closureId = this.module.AddClosure(cinfo);
-
-        // Build thin forwarding thunk: (ptr env, p0..pK) -> targetMethod([recv,] p0..pK).
-        SavedFuncState saved = this.SaveFuncContext();
-        this.curFunc = wrapperFn;
-        this.curBlockId = wrapperFn.AddBlock();
-        this.curThisLocal = -1;
-        this.curCatchExLocal = -1;
-        this.curEnvLocal = -1;
-        this.curThisCaptureOffset = -1;
-        this.symToLocal = new Dictionary<int, int>();
-        this.curCaptureOffsets = new Dictionary<int, int>();
-        this.curCaptureTypes = new Dictionary<int, int>();
-        this.scopes = new List<CleanupScope>();
-        this.jumpStack = new List<JumpTarget>();
-        this.unwindStack = new List<UnwindFrame>();
-        this.stmtOwnedTemps = new List<int>();
-
-        int envName = this.Interner != null ? this.Interner.Intern("env") : 0;
-        int envLid = wrapperFn.AddLocal(envName, this.Sema.Types.TypeObject, true, false, false, false, false, span);
-
-        List<int> callArgs = new List<int>();
-        if (hasRecv) {
-            int loadedRecv = this.AllocTemp(recvType, span);
-            this.Emit(MirInst.MakeGetField(loadedRecv, recvType, envLid, 0, ptrSize, MirInstFlags.RawByteOffset(), span));
-            callArgs.Add(loadedRecv);
-        }
-
-        int pCount = this.Sema.Symbols.GetParamCount(methodSymId);
-        for (int i = 0; i < pCount; i = i + 1) {
-            Symbol ps = this.Sema.Symbols.GetSymbol(this.Sema.Symbols.GetParam(methodSymId, i));
-            int pType = this.SubstType(ps.TypeId);
-            int pLid = wrapperFn.AddLocal(ps.NameId, pType, true, false, false, true, false, span);
-            callArgs.Add(pLid);
-        }
-
-        int callDst = retType != this.Sema.Types.TypeVoid ? this.AllocTemp(retType, span) : -1;
-        bool polyFlags = (ms.Flags & (AstFlags.Virtual() | AstFlags.Override() | AstFlags.Abstract())) != 0;
-        bool ownerIsIface = ms.ParentSymId > 0 && this.Sema.Symbols.GetSymbol(ms.ParentSymId).Kind == SymbolKind.Interface;
-        this.EmitCallOrInvoke(callDst, retType, methodSymId, callArgs, hasRecv && (polyFlags || ownerIsIface), ownerIsIface, ms.SlotIndex, span);
-        this.Terminate(MirTerm.MakeReturn(callDst, span));
-        this.RestoreFuncContext(saved);
-
-        int argStart = this.curFunc.AppendArgs(captureVals);
-        int closureDst = this.AllocTemp(delegateTypeId, span);
-        this.Emit(MirInst.MakeClosure(closureDst, delegateTypeId, closureId, argStart, captureVals.Count, span));
-        this.TrackOwnedTemp(closureDst);
-        return closureDst;
     }
 
     private int EmitDefaultValue(int typeId, SourceSpan span) {

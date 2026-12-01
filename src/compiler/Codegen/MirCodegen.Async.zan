@@ -1,0 +1,253 @@
+using System;
+using Zan.Compiler.Base;
+using Zan.Compiler.Llvm;
+using Zan.Compiler.Mir;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Codegen;
+
+// Partial extension of MirCodegen for stackless async MIR ops, Task.* intrinsics,
+// and async Main entry-point synchronization.
+public partial class MirCodegen {
+    private bool IsAsyncTaskIntrinsicName(string full) {
+        return full == "System.Task.Delay" ||
+               full == "System.Task.Yield" ||
+               full == "System.Task.FromResult" ||
+               full == "System.Task.Spawn" ||
+               full == "System.Task.IsDone" ||
+               full == "System.Task.CheckCompleted" ||
+               full == "System.Task.HandleToTask" ||
+               full == "System.Task.Release";
+    }
+
+    private bool TryEmitAsyncTaskIntrinsic(string full, int dstLocal, int retTypeId, int argStart, int argLen) {
+        if (full == "System.Task.Delay" && argLen >= 1) {
+            int msLocal = this.curFunc.ArgPool[argStart];
+            nint msVal = this.CoerceValue(this.LoadLocal(msLocal), this.curFunc.Locals[msLocal].TypeId, this.mir.Types.TypeI32);
+            nint task = this.asyncCg.EmitTaskDelay(this.builder, msVal);
+            if (dstLocal >= 0) {
+                this.StoreLocalRaw(dstLocal, task, this.curFunc.Locals[dstLocal].TypeId);
+            }
+            return true;
+        }
+
+        if (full == "System.Task.Yield") {
+            nint task = this.asyncCg.EmitTaskYield(this.builder);
+            if (dstLocal >= 0) {
+                this.StoreLocalRaw(dstLocal, task, this.curFunc.Locals[dstLocal].TypeId);
+            }
+            return true;
+        }
+
+        if (full == "System.Task.FromResult" && argLen >= 1) {
+            int valLocal = this.curFunc.ArgPool[argStart];
+            int valTid = this.curFunc.Locals[valLocal].TypeId;
+            int ptrSize = this.mir.Target != null ? this.mir.Target.PointerSize() : 8;
+            int valSize = MirGenericBuilder.ComputeTypeSize(this.mir, valTid, ptrSize);
+            this.EmitArcRetain(valLocal);
+            nint rawVal = this.LoadLocal(valLocal);
+            nint task = this.asyncCg.EmitTaskFromResult(this.builder, rawVal, valSize, false);
+            if (dstLocal >= 0) {
+                this.StoreLocalRaw(dstLocal, task, this.curFunc.Locals[dstLocal].TypeId);
+            }
+            return true;
+        }
+
+        if (full == "System.Task.Spawn" && argLen >= 1) {
+            int taskLocal = this.curFunc.ArgPool[argStart];
+            nint taskPtr = this.LoadLocal(taskLocal);
+            nint retTy = 0;
+            nint retFn = this.rt.GetArcRetain(out retTy);
+            nint[] rArgs = new nint[1];
+            rArgs[0] = taskPtr;
+            this.builder.BuildCall2(retTy, retFn, rArgs, "");
+            if (dstLocal >= 0) {
+                nint h64 = this.builder.BuildPtrToInt(taskPtr, this.ctx.Int64Type(), "task.h");
+                this.StoreLocalRaw(dstLocal, h64, this.curFunc.Locals[dstLocal].TypeId);
+            }
+            return true;
+        }
+
+        if (full == "System.Task.IsDone" && argLen >= 1) {
+            int hLocal = this.curFunc.ArgPool[argStart];
+            nint h64 = this.CoerceValue(this.LoadLocal(hLocal), this.curFunc.Locals[hLocal].TypeId, this.mir.Types.TypeI64);
+            nint taskPtr = this.builder.BuildIntToPtr(h64, this.ctx.PtrType(), "task.p");
+            nint doneI8 = this.asyncCg.EmitIsTaskCompletedInFunc(this.builder, this.curLlvmFn, taskPtr);
+            if (dstLocal >= 0) {
+                nint doneI32 = this.builder.BuildZExt(doneI8, this.ctx.Int32Type(), "done.i32");
+                this.StoreLocalRaw(dstLocal, doneI32, this.curFunc.Locals[dstLocal].TypeId);
+            }
+            return true;
+        }
+
+        if (full == "System.Task.CheckCompleted" && argLen >= 1) {
+            int tLocal = this.curFunc.ArgPool[argStart];
+            nint taskPtr = this.LoadLocal(tLocal);
+            nint doneI8 = this.asyncCg.EmitIsTaskCompletedInFunc(this.builder, this.curLlvmFn, taskPtr);
+            if (dstLocal >= 0) {
+                this.StoreLocalRaw(dstLocal, doneI8, this.curFunc.Locals[dstLocal].TypeId);
+            }
+            return true;
+        }
+
+        if (full == "System.Task.HandleToTask" && argLen >= 1) {
+            int hLocal = this.curFunc.ArgPool[argStart];
+            nint h64 = this.CoerceValue(this.LoadLocal(hLocal), this.curFunc.Locals[hLocal].TypeId, this.mir.Types.TypeI64);
+            nint taskPtr = this.builder.BuildIntToPtr(h64, this.ctx.PtrType(), "task.p");
+            nint retTy = 0;
+            nint retFn = this.rt.GetArcRetain(out retTy);
+            nint[] rArgs = new nint[1];
+            rArgs[0] = taskPtr;
+            this.builder.BuildCall2(retTy, retFn, rArgs, "");
+            if (dstLocal >= 0) {
+                this.StoreLocalRaw(dstLocal, taskPtr, this.curFunc.Locals[dstLocal].TypeId);
+            }
+            return true;
+        }
+
+        if (full == "System.Task.Release" && argLen >= 1) {
+            int hLocal = this.curFunc.ArgPool[argStart];
+            nint h64 = this.CoerceValue(this.LoadLocal(hLocal), this.curFunc.Locals[hLocal].TypeId, this.mir.Types.TypeI64);
+            nint taskPtr = this.builder.BuildIntToPtr(h64, this.ctx.PtrType(), "task.p");
+            nint relTy = 0;
+            nint relFn = this.rt.GetArcRelease(out relTy);
+            nint[] rArgs = new nint[1];
+            rArgs[0] = taskPtr;
+            this.builder.BuildCall2(relTy, relFn, rArgs, "");
+            return true;
+        }
+
+        return false;
+    }
+
+    private void EmitAsyncFrameAllocInst(MirInst inst) {
+        nint resumeFnVal = 0;
+        if (inst.SymId >= 0 && inst.SymId < this.funcDecls.Count) {
+            resumeFnVal = this.funcDecls[inst.SymId].FnVal;
+        }
+        nint frame = this.asyncCg.EmitFrameAlloc(this.builder, resumeFnVal, inst.FieldIdx);
+        if (inst.DstLocal >= 0) {
+            this.StoreLocalRaw(inst.DstLocal, frame, this.curFunc.Locals[inst.DstLocal].TypeId);
+        }
+    }
+
+    private void EmitAsyncSuspendInst(MirInst inst) {
+        nint parent = this.LoadLocal(inst.SrcA);
+        nint child = this.LoadLocal(inst.SrcB);
+        this.asyncCg.EmitSuspend(this.builder, parent, child);
+    }
+
+    private void EmitAsyncCompleteInst(MirInst inst) {
+        nint frame = this.LoadLocal(inst.SrcA);
+        int status = inst.FieldIdx;
+        if (status == 1) {
+            if (inst.SrcB >= 0 && inst.TypeId > 0 && inst.TypeId != this.mir.Types.TypeVoid) {
+                nint resVal = this.LoadLocal(inst.SrcB);
+                if (resVal != 0) {
+                    int srcTid = this.curFunc.Locals[inst.SrcB].TypeId;
+                    resVal = this.CoerceValue(resVal, srcTid, inst.TypeId);
+                    nint[] idx = new nint[1];
+                    idx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)AsyncLowerPass.OffResult, false);
+                    nint resPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), frame, idx, "async.res.p");
+                    this.builder.BuildStore(resVal, resPtr);
+                }
+            }
+            this.asyncCg.EmitComplete(this.builder, frame, 1, 0);
+        } else {
+            nint excVal = inst.SrcB >= 0 ? this.LoadLocal(inst.SrcB) : 0;
+            this.asyncCg.EmitComplete(this.builder, frame, 2, excVal);
+        }
+    }
+
+    private void EmitAsyncWaitInst(MirInst inst) {
+        nint taskPtr = this.LoadLocal(inst.SrcA);
+        this.asyncCg.EmitWait(this.builder, taskPtr);
+
+        nint nullPtr = this.ctx.ConstPointerNull(this.ctx.PtrType());
+        nint nonNull = this.builder.BuildICmp(LlvmIntPredicate.Ne, taskPtr, nullPtr, "aw.nn");
+        nint checkBb = this.mod.AppendBasicBlock(this.curLlvmFn, "aw.chk");
+        nint faultBb = this.mod.AppendBasicBlock(this.curLlvmFn, "aw.flt");
+        nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "aw.ok");
+        nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "aw.done");
+
+        this.builder.BuildCondBr(nonNull, checkBb, doneBb);
+
+        this.builder.PositionAtEnd(checkBb);
+        nint st = this.builder.BuildLoad2(this.ctx.Int32Type(), taskPtr, "aw.st");
+        nint isFault = this.builder.BuildICmp(LlvmIntPredicate.Eq, st, this.ctx.ConstInt(this.ctx.Int32Type(), 2UL, false), "aw.isflt");
+        this.builder.BuildCondBr(isFault, faultBb, okBb);
+
+        this.builder.PositionAtEnd(faultBb);
+        nint[] exIdx = new nint[1];
+        exIdx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)AsyncLowerPass.OffException, false);
+        nint exPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), taskPtr, exIdx, "aw.ex.p");
+        nint exc = this.builder.BuildLoad2(this.ctx.PtrType(), exPtr, "aw.ex");
+        this.eh.EmitThrow(this.builder, exc);
+
+        this.builder.PositionAtEnd(okBb);
+        if (inst.DstLocal >= 0 && inst.TypeId > 0 && inst.TypeId != this.mir.Types.TypeVoid) {
+            nint[] resIdx = new nint[1];
+            resIdx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)AsyncLowerPass.OffResult, false);
+            nint resPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), taskPtr, resIdx, "aw.res.p");
+            nint resTy = this.mapper.MapType(inst.TypeId);
+            if (resTy != this.ctx.VoidType()) {
+                nint val = this.builder.BuildLoad2(resTy, resPtr, "aw.val");
+                this.StoreLocalRaw(inst.DstLocal, val, inst.TypeId);
+                this.EmitArcRetain(inst.DstLocal);
+            }
+        }
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(doneBb);
+    }
+
+    private void EmitAsyncEntryFinish(nint mainFn, nint taskPtr, int elemRetTypeId) {
+        this.asyncCg.EmitWait(this.builder, taskPtr);
+
+        nint i32Ty = this.ctx.Int32Type();
+        nint ptrTy = this.ctx.PtrType();
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+        nint nonNull = this.builder.BuildICmp(LlvmIntPredicate.Ne, taskPtr, nullPtr, "m.t.nn");
+        nint chkBb = this.mod.AppendBasicBlock(mainFn, "m.t.chk");
+        nint fltBb = this.mod.AppendBasicBlock(mainFn, "m.t.flt");
+        nint okBb = this.mod.AppendBasicBlock(mainFn, "m.t.ok");
+        nint retZeroBb = this.mod.AppendBasicBlock(mainFn, "m.t.z");
+
+        this.builder.BuildCondBr(nonNull, chkBb, retZeroBb);
+
+        this.builder.PositionAtEnd(chkBb);
+        nint st = this.builder.BuildLoad2(i32Ty, taskPtr, "m.t.st");
+        nint isFault = this.builder.BuildICmp(LlvmIntPredicate.Eq, st, this.ctx.ConstInt(i32Ty, 2UL, false), "m.t.isflt");
+        this.builder.BuildCondBr(isFault, fltBb, okBb);
+
+        this.builder.PositionAtEnd(fltBb);
+        nint[] exIdx = new nint[1];
+        exIdx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)AsyncLowerPass.OffException, false);
+        nint exPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), taskPtr, exIdx, "m.t.ex.p");
+        nint exc = this.builder.BuildLoad2(ptrTy, exPtr, "m.t.ex");
+        nint panicTy = 0;
+        nint panicFn = this.rt.GetEhPanicUnhandled(out panicTy);
+        nint[] pArgs = new nint[1];
+        pArgs[0] = exc;
+        this.builder.BuildCall2(panicTy, panicFn, pArgs, "");
+        this.builder.BuildRet(this.ctx.ConstInt(i32Ty, 1UL, false));
+
+        this.builder.PositionAtEnd(okBb);
+        nint rc32 = this.ctx.ConstInt(i32Ty, 0UL, false);
+        if (elemRetTypeId == this.mir.Types.TypeI32) {
+            nint[] resIdx = new nint[1];
+            resIdx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)AsyncLowerPass.OffResult, false);
+            nint resPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), taskPtr, resIdx, "m.t.rc.p");
+            rc32 = this.builder.BuildLoad2(i32Ty, resPtr, "m.t.rc");
+        }
+        nint relTy = 0;
+        nint relFn = this.rt.GetArcRelease(out relTy);
+        nint[] rArgs = new nint[1];
+        rArgs[0] = taskPtr;
+        this.builder.BuildCall2(relTy, relFn, rArgs, "");
+        this.builder.BuildRet(rc32);
+
+        this.builder.PositionAtEnd(retZeroBb);
+        this.builder.BuildRet(this.ctx.ConstInt(i32Ty, 0UL, false));
+    }
+}

@@ -1,0 +1,882 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+internal struct AsyncAwaitSite {
+    public int AwaitBlock;
+    public int ContBlock;
+    public int StateId;
+    public MirInst AwaitInst;
+
+    public AsyncAwaitSite(int awaitBlock, int contBlock, int stateId, MirInst awaitInst) {
+        this.AwaitBlock = awaitBlock;
+        this.ContBlock = contBlock;
+        this.StateId = stateId;
+        this.AwaitInst = awaitInst;
+    }
+}
+
+internal struct AsyncEhHandlerEntry {
+    public int HandlerId;
+    public int OrigSlot;
+    public int RemappedUnwindBlock;
+
+    public AsyncEhHandlerEntry(int handlerId, int origSlot, int remappedUnwindBlock) {
+        this.HandlerId = handlerId;
+        this.OrigSlot = origSlot;
+        this.RemappedUnwindBlock = remappedUnwindBlock;
+    }
+}
+
+internal class AsyncFrameLayout {
+    public int ElemRetTypeId;
+    public int ActiveHandlerOff;
+    public int[] PrevHandlerOffs;
+    public int[] SlotOffsets;
+    public int TotalFrameSize;
+
+    public AsyncFrameLayout(int elemRetTypeId, int activeHandlerOff, int[] prevHandlerOffs, int[] slotOffsets, int totalFrameSize) {
+        this.ElemRetTypeId = elemRetTypeId;
+        this.ActiveHandlerOff = activeHandlerOff;
+        this.PrevHandlerOffs = prevHandlerOffs;
+        this.SlotOffsets = slotOffsets;
+        this.TotalFrameSize = totalFrameSize;
+    }
+}
+
+// Lowers async MIR functions into stackless Task-is-Frame state machines:
+//   - Launcher allocates the unified ARC Task+Frame object, spills parameters,
+//     drives state 0 synchronously up to the first pending await, and returns Task.
+//   - Resume function (`<fn>$resume(Task frame)`) dispatches on state, reloads live
+//     locals, handles fast-path completion vs true suspend/resume, and routes
+//     exceptions through a single re-arming SJLJ frame with heap-backed handler stack.
+public class AsyncLowerPass {
+    // Unified Task-is-Frame header byte offsets (must match AsyncCodegen.zan).
+    public const int OffStatus = 0;
+    public const int OffState = 4;
+    public const int OffResumeFn = 8;
+    public const int OffWaiterHead = 16;
+    public const int OffWaiterNext = 24;
+    public const int OffAwaitingTask = 32;
+    public const int OffException = 40;
+    public const int OffWakeTimeMs = 48;
+    public const int OffResult = 56;
+
+    public static void Run(MirModule mod) {
+        if (mod == null) { return; }
+        int origCount = mod.Funcs.Count;
+        for (int f = 0; f < origCount; f = f + 1) {
+            MirFunc fn = mod.Funcs[f];
+            if (fn == null || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+            if (fn.IsAsync) {
+                AsyncLowerPass.LowerAsyncFunc(mod, fn);
+            } else {
+                AsyncLowerPass.LowerSyncAwaits(fn);
+            }
+        }
+    }
+
+    private static void LowerSyncAwaits(MirFunc fn) {
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.Op == MirOp.Await) {
+                    blk.Insts[i] = MirInst.MakeAsyncWait(inst.DstLocal, inst.TypeId, inst.SrcA, inst.Span);
+                }
+            }
+        }
+    }
+
+    private static void LowerAsyncFunc(MirModule mod, MirFunc fn) {
+        int ptrSize = mod.Target != null ? mod.Target.PointerSize() : 8;
+        int origEhCount = fn.EhFrameCount;
+
+        // 1. Split blocks so every MirOp.Await sits at the end of its own basic block.
+        List<AsyncAwaitSite> sites = AsyncLowerPass.SplitAwaitBlocks(fn);
+
+        // 2. Compute backward liveness across await boundaries (conservatively preserving
+        //    locals read in catch/finally blocks when EH frames exist).
+        int nLocals = fn.Locals.Count;
+        bool[] liveAcross = AsyncLowerPass.ComputeLiveAcrossAwait(fn, sites, origEhCount > 0);
+        bool[] needsSlot = new bool[nLocals];
+        for (int l = 0; l < nLocals; l = l + 1) {
+            if (fn.Locals[l].IsParam) {
+                needsSlot[l] = true;
+            }
+        }
+        for (int k = 0; k < sites.Count; k = k + 1) {
+            int rowBase = k * nLocals;
+            for (int l = 0; l < nLocals; l = l + 1) {
+                if (liveAcross[rowBase + l]) {
+                    needsSlot[l] = true;
+                }
+            }
+        }
+
+        // 3. Compute unified Task-is-Frame byte layout.
+        AsyncFrameLayout layout = AsyncLowerPass.ComputeFrameLayout(mod, fn, needsSlot, origEhCount, ptrSize);
+
+        // 4. Build the `<fn>$resume(Task frame)` state-machine function.
+        int resumeFuncId = AsyncLowerPass.BuildResumeFunc(mod, fn, sites, liveAcross, layout, origEhCount);
+
+        // 5. Rewrite `fn` into the thin launcher that allocates frame, spills params,
+        //    invokes `<fn>$resume(frame)` for eager fast-path execution, and returns frame.
+        AsyncLowerPass.RewriteAsLauncher(mod, fn, resumeFuncId, layout);
+    }
+
+    private static List<AsyncAwaitSite> SplitAwaitBlocks(MirFunc fn) {
+        List<AsyncAwaitSite> sites = new List<AsyncAwaitSite>();
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            int awaitIdx = -1;
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                if (blk.Insts[i].Op == MirOp.Await) {
+                    awaitIdx = i;
+                    break;
+                }
+            }
+            if (awaitIdx < 0) { continue; }
+
+            MirInst awaitInst = blk.Insts[awaitIdx];
+            int contBb = fn.AddBlock();
+            MirBlock cont = fn.Blocks[contBb];
+            cont.IsUnwind = false;
+
+            for (int j = awaitIdx + 1; j < blk.Insts.Count; j = j + 1) {
+                cont.Insts.Add(blk.Insts[j]);
+            }
+            cont.Term = blk.Term;
+            cont.HasTerminator = blk.HasTerminator;
+
+            while (blk.Insts.Count > awaitIdx + 1) {
+                blk.Insts.RemoveAt(blk.Insts.Count - 1);
+            }
+            blk.Term = MirTerm.MakeGoto(contBb, awaitInst.Span);
+            blk.HasTerminator = true;
+
+            int stateId = sites.Count + 1;
+            sites.Add(new AsyncAwaitSite(b, contBb, stateId, awaitInst));
+        }
+        return sites;
+    }
+
+    private static bool[] ComputeLiveAcrossAwait(MirFunc fn, List<AsyncAwaitSite> sites, bool hasEh) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        int nSites = sites.Count;
+        bool[] liveAcross = new bool[nSites * nLocals];
+        if (nSites == 0 || nLocals == 0) { return liveAcross; }
+
+        bool[] use = new bool[nBlocks * nLocals];
+        bool[] def = new bool[nBlocks * nLocals];
+        bool[] liveIn = new bool[nBlocks * nLocals];
+        bool[] liveOut = new bool[nBlocks * nLocals];
+
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            int row = b * nLocals;
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                AsyncLowerPass.RecordInstUses(fn, inst, use, def, row, nLocals);
+                if (inst.DstLocal >= 0 && inst.DstLocal < nLocals) {
+                    def[row + inst.DstLocal] = true;
+                }
+            }
+            AsyncLowerPass.RecordTermUses(fn, blk.Term, use, def, row, nLocals);
+        }
+
+        bool[] unwindUnion = new bool[nLocals];
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            if (hasEh) {
+                for (int l = 0; l < nLocals; l = l + 1) { unwindUnion[l] = false; }
+                for (int b = 0; b < nBlocks; b = b + 1) {
+                    if (!fn.Blocks[b].IsUnwind) { continue; }
+                    int uRow = b * nLocals;
+                    for (int l = 0; l < nLocals; l = l + 1) {
+                        if (liveIn[uRow + l]) { unwindUnion[l] = true; }
+                    }
+                }
+            }
+
+            for (int b = nBlocks - 1; b >= 0; b = b - 1) {
+                int row = b * nLocals;
+                MirTerm t = fn.Blocks[b].Term;
+                List<int> succs = AsyncLowerPass.GetTermSuccessors(fn, t);
+
+                for (int s = 0; s < succs.Count; s = s + 1) {
+                    int sb = succs[s];
+                    if (sb < 0 || sb >= nBlocks) { continue; }
+                    int sRow = sb * nLocals;
+                    for (int l = 0; l < nLocals; l = l + 1) {
+                        if (liveIn[sRow + l] && !liveOut[row + l]) {
+                            liveOut[row + l] = true;
+                            changed = true;
+                        }
+                    }
+                }
+                if (hasEh) {
+                    for (int l = 0; l < nLocals; l = l + 1) {
+                        if (unwindUnion[l] && !liveOut[row + l]) {
+                            liveOut[row + l] = true;
+                            changed = true;
+                        }
+                    }
+                }
+
+                for (int l = 0; l < nLocals; l = l + 1) {
+                    bool nextIn = use[row + l] || (liveOut[row + l] && !def[row + l]);
+                    if (nextIn && !liveIn[row + l]) {
+                        liveIn[row + l] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        for (int k = 0; k < nSites; k = k + 1) {
+            AsyncAwaitSite site = sites[k];
+            int cRow = site.ContBlock * nLocals;
+            int kRow = k * nLocals;
+            int awaitDst = site.AwaitInst.DstLocal;
+            for (int l = 0; l < nLocals; l = l + 1) {
+                if (l == awaitDst) { continue; }
+                if (liveIn[cRow + l]) {
+                    liveAcross[kRow + l] = true;
+                }
+            }
+        }
+        return liveAcross;
+    }
+
+    private static void RecordUse(bool[] use, bool[] def, int row, int nLocals, int localId) {
+        if (localId >= 0 && localId < nLocals && !def[row + localId]) {
+            use[row + localId] = true;
+        }
+    }
+
+    private static void RecordInstUses(MirFunc fn, MirInst inst, bool[] use, bool[] def, int row, int nLocals) {
+        AsyncLowerPass.RecordUse(use, def, row, nLocals, inst.SrcA);
+        AsyncLowerPass.RecordUse(use, def, row, nLocals, inst.SrcB);
+        AsyncLowerPass.RecordUse(use, def, row, nLocals, inst.SrcC);
+        if (inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect || inst.Op == MirOp.MakeClosure) {
+            for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                int al = fn.ArgPool[inst.ArgStart + a];
+                AsyncLowerPass.RecordUse(use, def, row, nLocals, al);
+            }
+        }
+    }
+
+    private static void RecordTermUses(MirFunc fn, MirTerm t, bool[] use, bool[] def, int row, int nLocals) {
+        AsyncLowerPass.RecordUse(use, def, row, nLocals, t.CondLocal);
+        AsyncLowerPass.RecordUse(use, def, row, nLocals, t.RetLocal);
+        if (t.Kind == MirTermKind.Invoke) {
+            for (int a = 0; a < t.ArgLen; a = a + 1) {
+                int al = fn.ArgPool[t.ArgStart + a];
+                AsyncLowerPass.RecordUse(use, def, row, nLocals, al);
+            }
+        }
+    }
+
+    private static List<int> GetTermSuccessors(MirFunc fn, MirTerm t) {
+        List<int> succs = new List<int>();
+        switch (t.Kind) {
+            case MirTermKind.Goto:
+                if (t.TargetA >= 0) { succs.Add(t.TargetA); }
+                break;
+            case MirTermKind.Branch:
+            case MirTermKind.Invoke:
+            case MirTermKind.TryEnter:
+                if (t.TargetA >= 0) { succs.Add(t.TargetA); }
+                if (t.TargetB >= 0) { succs.Add(t.TargetB); }
+                break;
+            case MirTermKind.Switch:
+                if (t.TargetA >= 0) { succs.Add(t.TargetA); }
+                for (int c = 0; c < t.CaseLen; c = c + 1) {
+                    succs.Add(fn.SwitchCases[t.CaseStart + c].TargetBlock);
+                }
+                break;
+            default:
+                break;
+        }
+        return succs;
+    }
+
+    private static AsyncFrameLayout ComputeFrameLayout(
+        MirModule mod,
+        MirFunc fn,
+        bool[] needsSlot,
+        int origEhCount,
+        int ptrSize
+    ) {
+        int elemRetTypeId = mod.Types.TypeVoid;
+        if (fn.ReturnTypeId > 0) {
+            SemaType rti = mod.Types.GetType(fn.ReturnTypeId);
+            elemRetTypeId = rti.Kind == TypeKind.Task ? rti.ElemTypeId : fn.ReturnTypeId;
+        }
+        int resSize = 0;
+        if (elemRetTypeId > 0 && elemRetTypeId != mod.Types.TypeVoid) {
+            resSize = MirGenericBuilder.ComputeTypeSize(mod, elemRetTypeId, ptrSize);
+        }
+        int curOff = TypeInterner.AlignUp(OffResult + (resSize > 8 ? resSize : 8), 8);
+
+        int activeHandlerOff = -1;
+        int[] prevHandlerOffs = new int[origEhCount];
+        if (origEhCount > 0) {
+            activeHandlerOff = curOff;
+            curOff = curOff + 4;
+            for (int e = 0; e < origEhCount; e = e + 1) {
+                prevHandlerOffs[e] = curOff;
+                curOff = curOff + 4;
+            }
+            curOff = TypeInterner.AlignUp(curOff, 8);
+        }
+
+        int nLocals = fn.Locals.Count;
+        int[] slotOffsets = new int[nLocals];
+        for (int l = 0; l < nLocals; l = l + 1) {
+            if (!needsSlot[l]) {
+                slotOffsets[l] = -1;
+                continue;
+            }
+            int tid = fn.Locals[l].TypeId;
+            int sz = MirGenericBuilder.ComputeTypeSize(mod, tid, ptrSize);
+            int al = MirGenericBuilder.ComputeTypeAlign(mod, tid, ptrSize);
+            if (sz <= 0) { sz = ptrSize; }
+            if (al <= 0) { al = 1; }
+            curOff = TypeInterner.AlignUp(curOff, al);
+            slotOffsets[l] = curOff;
+            curOff = curOff + sz;
+        }
+
+        int totalFrameSize = TypeInterner.AlignUp(curOff, 8);
+        return new AsyncFrameLayout(elemRetTypeId, activeHandlerOff, prevHandlerOffs, slotOffsets, totalFrameSize);
+    }
+
+    private static int BuildResumeFunc(
+        MirModule mod,
+        MirFunc fn,
+        List<AsyncAwaitSite> sites,
+        bool[] liveAcross,
+        AsyncFrameLayout layout,
+        int origEhCount
+    ) {
+        SourceSpan fnSpan = fn.Locals.Count > 0 ? fn.Locals[0].Span : SourceSpan.Invalid();
+        string baseName = (mod.Interner != null && fn.NameId > 0) ? mod.Interner.Get(fn.NameId) : ("fn" + Convert.ToString(fn.FuncId));
+        int resumeNameId = mod.Interner != null
+            ? mod.Interner.Intern(baseName + "_async_resume_" + Convert.ToString(fn.FuncId))
+            : 0;
+
+        int taskVoidType = mod.Types.MakeTask(mod.Types.TypeVoid);
+        int frameType = fn.ReturnTypeId > 0 ? fn.ReturnTypeId : taskVoidType;
+
+        MirFunc resumeFn = new MirFunc(0, 0, resumeNameId, fn.OwnerTypeSymId, mod.Types.TypeVoid);
+        resumeFn.IsStatic = true;
+        resumeFn.EhFrameCount = 1;
+        int resumeFuncId = mod.AddFunc(resumeFn);
+
+        // Local 0 of resumeFn is `frame` param.
+        int frameNameId = mod.Interner != null ? mod.Interner.Intern("frame") : 0;
+        int frameLocal = resumeFn.AddLocal(frameNameId, frameType, true, false, false, false, false, fnSpan);
+
+        // Locals 1..nLocals map 1-to-1 to original locals 0..nLocals-1.
+        int nLocals = fn.Locals.Count;
+        for (int l = 0; l < nLocals; l = l + 1) {
+            MirLocal orig = fn.Locals[l];
+            resumeFn.AddLocal(orig.NameId, orig.TypeId, false, orig.IsTemp, orig.IsRef, orig.IsMut, orig.NeedsArc, orig.Span);
+        }
+
+        // Helper locals for state machine dispatch, await, and EH.
+        int stateLocal = resumeFn.AddTemp(mod.Types.TypeI32, false, fnSpan);
+        int childTaskLocal = resumeFn.AddTemp(taskVoidType, false, fnSpan);
+        int childStatusLocal = resumeFn.AddTemp(mod.Types.TypeI32, false, fnSpan);
+        int childExLocal = resumeFn.AddTemp(mod.Types.TypeObject, false, fnSpan);
+        int condLocal = resumeFn.AddTemp(mod.Types.TypeBool, false, fnSpan);
+        int zeroI32 = resumeFn.AddTemp(mod.Types.TypeI32, false, fnSpan);
+        int twoI32 = resumeFn.AddTemp(mod.Types.TypeI32, false, fnSpan);
+        int nullTask = resumeFn.AddTemp(taskVoidType, false, fnSpan);
+        int tmpI32 = resumeFn.AddTemp(mod.Types.TypeI32, false, fnSpan);
+        int faultExLocal = resumeFn.AddTemp(mod.Types.TypeObject, false, fnSpan);
+
+        // Create scaffold blocks:
+        //   entryBb -> TryEnter(dispatchBb, catchAllBb, slot=0)
+        //   alreadyDoneBb -> EhPop(0); Return
+        //   startBb -> load params -> Goto(bodyBlock[0])
+        int entryBb = resumeFn.AddBlock();
+        int dispatchBb = resumeFn.AddBlock();
+        int alreadyDoneBb = resumeFn.AddBlock();
+        int startBb = resumeFn.AddBlock();
+        int catchAllBb = resumeFn.AddUnwindBlock();
+        int faultTaskBb = resumeFn.AddBlock();
+
+        // Map original blocks 0..origBlockCount-1 into resumeFn.
+        int origBlockCount = fn.Blocks.Count;
+        int[] blockMap = new int[origBlockCount];
+        for (int b = 0; b < origBlockCount; b = b + 1) {
+            blockMap[b] = fn.Blocks[b].IsUnwind ? resumeFn.AddUnwindBlock() : resumeFn.AddBlock();
+        }
+
+        // Index await sites by their AwaitBlock.
+        int[] blockToSiteIdx = new int[origBlockCount];
+        for (int b = 0; b < origBlockCount; b = b + 1) { blockToSiteIdx[b] = -1; }
+        int[] resumeBbs = new int[sites.Count];
+        for (int k = 0; k < sites.Count; k = k + 1) {
+            blockToSiteIdx[sites[k].AwaitBlock] = k;
+            resumeBbs[k] = resumeFn.AddBlock();
+        }
+
+        // Populate entryBb.
+        resumeFn.Blocks[entryBb].Term = MirTerm.MakeTryEnter(dispatchBb, catchAllBb, 0, fnSpan);
+        resumeFn.Blocks[entryBb].HasTerminator = true;
+
+        // Populate dispatchBb switch on state.
+        MirBlock dBlk = resumeFn.Blocks[dispatchBb];
+        dBlk.Insts.Add(MirInst.MakeGetField(stateLocal, mod.Types.TypeI32, frameLocal, 0, OffState, MirInstFlags.RawByteOffset(), fnSpan));
+        List<MirSwitchCase> dispCases = new List<MirSwitchCase>();
+        dispCases.Add(new MirSwitchCase(0L, startBb));
+        for (int k = 0; k < sites.Count; k = k + 1) {
+            dispCases.Add(new MirSwitchCase((long)sites[k].StateId, resumeBbs[k]));
+        }
+        int dispStart = resumeFn.AppendSwitchCases(dispCases);
+        dBlk.Term = MirTerm.MakeSwitch(stateLocal, alreadyDoneBb, dispStart, dispCases.Count, fnSpan);
+        dBlk.HasTerminator = true;
+
+        // Populate alreadyDoneBb.
+        MirBlock doneBlk = resumeFn.Blocks[alreadyDoneBb];
+        doneBlk.Insts.Add(MirInst.MakeEhPop(0, fnSpan));
+        doneBlk.Term = MirTerm.MakeReturn(-1, fnSpan);
+        doneBlk.HasTerminator = true;
+
+        // Populate startBb: load parameters from frame into shifted locals 1..P.
+        MirBlock stBlk = resumeFn.Blocks[startBb];
+        for (int l = 0; l < nLocals; l = l + 1) {
+            MirLocal orig = fn.Locals[l];
+            if (orig.IsParam && layout.SlotOffsets[l] >= 0) {
+                stBlk.Insts.Add(MirInst.MakeGetField(
+                    l + 1, orig.TypeId, frameLocal, 0, layout.SlotOffsets[l], MirInstFlags.RawByteOffset(), orig.Span
+                ));
+            }
+        }
+        stBlk.Term = MirTerm.MakeGoto(blockMap[0], fnSpan);
+        stBlk.HasTerminator = true;
+
+        // Remap all body blocks and collect inner TryEnter handlers.
+        List<AsyncEhHandlerEntry> ehHandlers = new List<AsyncEhHandlerEntry>();
+        for (int b = 0; b < origBlockCount; b = b + 1) {
+            MirBlock src = fn.Blocks[b];
+            MirBlock dst = resumeFn.Blocks[blockMap[b]];
+            int siteIdx = blockToSiteIdx[b];
+            int instEnd = siteIdx >= 0 ? src.Insts.Count - 1 : src.Insts.Count;
+
+            for (int i = 0; i < instEnd; i = i + 1) {
+                MirInst origInst = src.Insts[i];
+                if (origInst.Op == MirOp.EhPop && origEhCount > 0) {
+                    int slot = origInst.FieldIdx;
+                    if (slot >= 0 && slot < layout.PrevHandlerOffs.Length) {
+                        dst.Insts.Add(MirInst.MakeGetField(tmpI32, mod.Types.TypeI32, frameLocal, 0, layout.PrevHandlerOffs[slot], MirInstFlags.RawByteOffset(), origInst.Span));
+                        dst.Insts.Add(MirInst.MakeSetField(frameLocal, tmpI32, mod.Types.TypeI32, 0, layout.ActiveHandlerOff, MirInstFlags.RawByteOffset(), origInst.Span));
+                    }
+                    continue;
+                }
+                dst.Insts.Add(AsyncLowerPass.RemapInst(fn, resumeFn, origInst));
+            }
+
+            if (siteIdx >= 0) {
+                AsyncLowerPass.EmitAwaitSiteLowering(
+                    mod, fn, resumeFn, dst, sites[siteIdx], siteIdx, liveAcross, layout,
+                    frameLocal, resumeBbs[siteIdx], blockMap[sites[siteIdx].ContBlock],
+                    childTaskLocal, childStatusLocal, childExLocal, condLocal, zeroI32, twoI32, nullTask, tmpI32
+                );
+            } else {
+                AsyncLowerPass.RemapTerminator(
+                    mod, fn, resumeFn, dst, src.Term, blockMap, layout,
+                    frameLocal, tmpI32, origEhCount, ehHandlers
+                );
+            }
+        }
+
+        // Populate catchAllBb and faultTaskBb (+ inner EH re-arming dispatch when origEhCount > 0).
+        AsyncLowerPass.EmitCatchAllAndEhDispatch(
+            mod, resumeFn, catchAllBb, faultTaskBb, layout,
+            frameLocal, tmpI32, zeroI32, condLocal, faultExLocal, origEhCount, ehHandlers, fnSpan
+        );
+
+        return resumeFuncId;
+    }
+
+    private static void EmitAwaitSiteLowering(
+        MirModule mod,
+        MirFunc origFn,
+        MirFunc resumeFn,
+        MirBlock awaitBlk,
+        AsyncAwaitSite site,
+        int siteIdx,
+        bool[] liveAcross,
+        AsyncFrameLayout layout,
+        int frameLocal,
+        int resumeBb,
+        int remappedContBb,
+        int childTaskLocal,
+        int childStatusLocal,
+        int childExLocal,
+        int condLocal,
+        int zeroI32,
+        int twoI32,
+        int nullTask,
+        int tmpI32
+    ) {
+        SourceSpan sp = site.AwaitInst.Span;
+        int childL = site.AwaitInst.SrcA + 1;
+        int dstL = site.AwaitInst.DstLocal >= 0 ? (site.AwaitInst.DstLocal + 1) : -1;
+        int resTy = site.AwaitInst.TypeId;
+        int taskVoidType = mod.Types.MakeTask(mod.Types.TypeVoid);
+        bool resNeedsArc = resTy > 0 && resTy != mod.Types.TypeVoid &&
+            (mod.Types.NeedsArc(resTy) || (mod.Types.GetType(resTy).Flags & TypeFlags.NeedsArc()) != 0);
+
+        int checkStatusBb = resumeFn.AddBlock();
+        int fastCompleteBb = resumeFn.AddBlock();
+        int fastFaultBb = resumeFn.AddBlock();
+        int fastOkBb = resumeFn.AddBlock();
+        int suspendBb = resumeFn.AddBlock();
+        int resumeFaultBb = resumeFn.AddBlock();
+        int resumeOkBb = resumeFn.AddBlock();
+
+        // Guard null awaited task -> treat as immediately completed with default value.
+        awaitBlk.Insts.Add(MirInst.MakeConstNull(nullTask, taskVoidType, sp));
+        awaitBlk.Insts.Add(MirInst.MakeCmp(condLocal, mod.Types.TypeBool, TokenKind.BangEq, childL, nullTask, MirInstFlags.None(), sp));
+        awaitBlk.Term = MirTerm.MakeBranch(condLocal, checkStatusBb, remappedContBb, sp);
+        awaitBlk.HasTerminator = true;
+
+        // Check fast-path: child.status != 0 -> already completed/faulted.
+        MirBlock chkBlk = resumeFn.Blocks[checkStatusBb];
+        chkBlk.Insts.Add(MirInst.MakeGetField(childStatusLocal, mod.Types.TypeI32, childL, 0, OffStatus, MirInstFlags.RawByteOffset(), sp));
+        chkBlk.Insts.Add(MirInst.MakeConstInt(zeroI32, mod.Types.TypeI32, 0L, sp));
+        chkBlk.Insts.Add(MirInst.MakeCmp(condLocal, mod.Types.TypeBool, TokenKind.BangEq, childStatusLocal, zeroI32, MirInstFlags.None(), sp));
+        chkBlk.Term = MirTerm.MakeBranch(condLocal, fastCompleteBb, suspendBb, sp);
+        chkBlk.HasTerminator = true;
+
+        // Fast-path completion: rethrow if status == 2, else extract result and jump to contBb.
+        MirBlock fastBlk = resumeFn.Blocks[fastCompleteBb];
+        fastBlk.Insts.Add(MirInst.MakeConstInt(twoI32, mod.Types.TypeI32, 2L, sp));
+        fastBlk.Insts.Add(MirInst.MakeCmp(condLocal, mod.Types.TypeBool, TokenKind.EqEq, childStatusLocal, twoI32, MirInstFlags.None(), sp));
+        fastBlk.Term = MirTerm.MakeBranch(condLocal, fastFaultBb, fastOkBb, sp);
+        fastBlk.HasTerminator = true;
+
+        MirBlock ffBlk = resumeFn.Blocks[fastFaultBb];
+        ffBlk.Insts.Add(MirInst.MakeGetField(childExLocal, mod.Types.TypeObject, childL, 0, OffException, MirInstFlags.RawByteOffset(), sp));
+        ffBlk.Insts.Add(MirInst.MakeArcOp(MirOp.Retain, childExLocal, mod.Types.TypeObject, sp));
+        ffBlk.Term = MirTerm.MakeThrow(childExLocal, sp);
+        ffBlk.HasTerminator = true;
+
+        MirBlock foBlk = resumeFn.Blocks[fastOkBb];
+        if (dstL >= 0) {
+            foBlk.Insts.Add(MirInst.MakeGetField(dstL, resTy, childL, 0, OffResult, MirInstFlags.RawByteOffset(), sp));
+            if (resNeedsArc) {
+                foBlk.Insts.Add(MirInst.MakeArcOp(MirOp.Retain, dstL, resTy, sp));
+            }
+        }
+        foBlk.Term = MirTerm.MakeGoto(remappedContBb, sp);
+        foBlk.HasTerminator = true;
+
+        // Suspend path: spill live locals into frame, write state, register waiter, pop SJLJ, return.
+        MirBlock susBlk = resumeFn.Blocks[suspendBb];
+        int nLocals = origFn.Locals.Count;
+        int rowBase = siteIdx * nLocals;
+        for (int l = 0; l < nLocals; l = l + 1) {
+            if (liveAcross[rowBase + l] && layout.SlotOffsets[l] >= 0) {
+                susBlk.Insts.Add(MirInst.MakeSetField(
+                    frameLocal, l + 1, origFn.Locals[l].TypeId, 0, layout.SlotOffsets[l], MirInstFlags.RawByteOffset(), sp
+                ));
+            }
+        }
+        susBlk.Insts.Add(MirInst.MakeConstInt(tmpI32, mod.Types.TypeI32, (long)site.StateId, sp));
+        susBlk.Insts.Add(MirInst.MakeSetField(frameLocal, tmpI32, mod.Types.TypeI32, 0, OffState, MirInstFlags.RawByteOffset(), sp));
+        susBlk.Insts.Add(MirInst.MakeAsyncSuspend(frameLocal, childL, sp));
+        susBlk.Insts.Add(MirInst.MakeEhPop(0, sp));
+        susBlk.Term = MirTerm.MakeReturn(-1, sp);
+        susBlk.HasTerminator = true;
+
+        // Resume path: reload live locals, grab & clear awaitingTask, check fault or extract result, release child.
+        MirBlock resBlk = resumeFn.Blocks[resumeBb];
+        for (int l = 0; l < nLocals; l = l + 1) {
+            if (liveAcross[rowBase + l] && layout.SlotOffsets[l] >= 0) {
+                resBlk.Insts.Add(MirInst.MakeGetField(
+                    l + 1, origFn.Locals[l].TypeId, frameLocal, 0, layout.SlotOffsets[l], MirInstFlags.RawByteOffset(), sp
+                ));
+            }
+        }
+        resBlk.Insts.Add(MirInst.MakeGetField(childTaskLocal, taskVoidType, frameLocal, 0, OffAwaitingTask, MirInstFlags.RawByteOffset(), sp));
+        resBlk.Insts.Add(MirInst.MakeConstNull(nullTask, taskVoidType, sp));
+        resBlk.Insts.Add(MirInst.MakeSetField(frameLocal, nullTask, taskVoidType, 0, OffAwaitingTask, MirInstFlags.RawByteOffset(), sp));
+        resBlk.Insts.Add(MirInst.MakeGetField(childStatusLocal, mod.Types.TypeI32, childTaskLocal, 0, OffStatus, MirInstFlags.RawByteOffset(), sp));
+        resBlk.Insts.Add(MirInst.MakeConstInt(twoI32, mod.Types.TypeI32, 2L, sp));
+        resBlk.Insts.Add(MirInst.MakeCmp(condLocal, mod.Types.TypeBool, TokenKind.EqEq, childStatusLocal, twoI32, MirInstFlags.None(), sp));
+        resBlk.Term = MirTerm.MakeBranch(condLocal, resumeFaultBb, resumeOkBb, sp);
+        resBlk.HasTerminator = true;
+
+        MirBlock rfBlk = resumeFn.Blocks[resumeFaultBb];
+        rfBlk.Insts.Add(MirInst.MakeGetField(childExLocal, mod.Types.TypeObject, childTaskLocal, 0, OffException, MirInstFlags.RawByteOffset(), sp));
+        rfBlk.Insts.Add(MirInst.MakeArcOp(MirOp.Retain, childExLocal, mod.Types.TypeObject, sp));
+        rfBlk.Insts.Add(MirInst.MakeArcOp(MirOp.Release, childTaskLocal, taskVoidType, sp));
+        rfBlk.Term = MirTerm.MakeThrow(childExLocal, sp);
+        rfBlk.HasTerminator = true;
+
+        MirBlock roBlk = resumeFn.Blocks[resumeOkBb];
+        if (dstL >= 0) {
+            roBlk.Insts.Add(MirInst.MakeGetField(dstL, resTy, childTaskLocal, 0, OffResult, MirInstFlags.RawByteOffset(), sp));
+            if (resNeedsArc) {
+                roBlk.Insts.Add(MirInst.MakeArcOp(MirOp.Retain, dstL, resTy, sp));
+            }
+        }
+        roBlk.Insts.Add(MirInst.MakeArcOp(MirOp.Release, childTaskLocal, taskVoidType, sp));
+        roBlk.Term = MirTerm.MakeGoto(remappedContBb, sp);
+        roBlk.HasTerminator = true;
+    }
+
+    private static void RemapTerminator(
+        MirModule mod,
+        MirFunc origFn,
+        MirFunc resumeFn,
+        MirBlock dstBlk,
+        MirTerm term,
+        int[] blockMap,
+        AsyncFrameLayout layout,
+        int frameLocal,
+        int tmpI32,
+        int origEhCount,
+        List<AsyncEhHandlerEntry> ehHandlers
+    ) {
+        switch (term.Kind) {
+            case MirTermKind.Goto:
+                dstBlk.Term = MirTerm.MakeGoto(blockMap[term.TargetA], term.Span);
+                dstBlk.HasTerminator = true;
+                return;
+
+            case MirTermKind.Branch:
+                dstBlk.Term = MirTerm.MakeBranch(term.CondLocal + 1, blockMap[term.TargetA], blockMap[term.TargetB], term.Span);
+                dstBlk.HasTerminator = true;
+                return;
+
+            case MirTermKind.Switch: {
+                List<MirSwitchCase> cases = new List<MirSwitchCase>();
+                for (int c = 0; c < term.CaseLen; c = c + 1) {
+                    MirSwitchCase sc = origFn.SwitchCases[term.CaseStart + c];
+                    cases.Add(new MirSwitchCase(sc.Value, blockMap[sc.TargetBlock]));
+                }
+                int start = resumeFn.AppendSwitchCases(cases);
+                dstBlk.Term = MirTerm.MakeSwitch(term.CondLocal + 1, blockMap[term.TargetA], start, cases.Count, term.Span);
+                dstBlk.HasTerminator = true;
+                return;
+            }
+
+            case MirTermKind.Return: {
+                int retL = term.RetLocal >= 0 ? (term.RetLocal + 1) : -1;
+                dstBlk.Insts.Add(MirInst.MakeEhPop(0, term.Span));
+                dstBlk.Insts.Add(MirInst.MakeAsyncComplete(frameLocal, 1, retL, layout.ElemRetTypeId, term.Span));
+                dstBlk.Term = MirTerm.MakeReturn(-1, term.Span);
+                dstBlk.HasTerminator = true;
+                return;
+            }
+
+            case MirTermKind.Throw: {
+                int exL = term.RetLocal >= 0 ? (term.RetLocal + 1) : -1;
+                dstBlk.Term = MirTerm.MakeThrow(exL, term.Span);
+                dstBlk.HasTerminator = true;
+                return;
+            }
+
+            case MirTermKind.TryEnter: {
+                int slot = term.CallSymId;
+                int hid = ehHandlers.Count + 1;
+                ehHandlers.Add(new AsyncEhHandlerEntry(hid, slot, blockMap[term.TargetB]));
+                if (origEhCount > 0 && slot >= 0 && slot < layout.PrevHandlerOffs.Length) {
+                    dstBlk.Insts.Add(MirInst.MakeGetField(tmpI32, mod.Types.TypeI32, frameLocal, 0, layout.ActiveHandlerOff, MirInstFlags.RawByteOffset(), term.Span));
+                    dstBlk.Insts.Add(MirInst.MakeSetField(frameLocal, tmpI32, mod.Types.TypeI32, 0, layout.PrevHandlerOffs[slot], MirInstFlags.RawByteOffset(), term.Span));
+                    dstBlk.Insts.Add(MirInst.MakeConstInt(tmpI32, mod.Types.TypeI32, (long)hid, term.Span));
+                    dstBlk.Insts.Add(MirInst.MakeSetField(frameLocal, tmpI32, mod.Types.TypeI32, 0, layout.ActiveHandlerOff, MirInstFlags.RawByteOffset(), term.Span));
+                }
+                dstBlk.Term = MirTerm.MakeGoto(blockMap[term.TargetA], term.Span);
+                dstBlk.HasTerminator = true;
+                return;
+            }
+
+            case MirTermKind.Invoke: {
+                List<int> args = new List<int>();
+                for (int a = 0; a < term.ArgLen; a = a + 1) {
+                    args.Add(origFn.ArgPool[term.ArgStart + a] + 1);
+                }
+                int argStart = resumeFn.AppendArgs(args);
+                int retL = term.RetLocal >= 0 ? (term.RetLocal + 1) : -1;
+                dstBlk.Term = MirTerm.MakeInvoke(retL, term.CallSymId, argStart, args.Count, blockMap[term.TargetA], blockMap[term.TargetB], term.Flags, term.Span);
+                dstBlk.HasTerminator = true;
+                return;
+            }
+
+            default:
+                dstBlk.Term = MirTerm.MakeUnreachable(term.Span);
+                dstBlk.HasTerminator = true;
+                return;
+        }
+    }
+
+    private static void EmitCatchAllAndEhDispatch(
+        MirModule mod,
+        MirFunc resumeFn,
+        int catchAllBb,
+        int faultTaskBb,
+        AsyncFrameLayout layout,
+        int frameLocal,
+        int tmpI32,
+        int zeroI32,
+        int condLocal,
+        int faultExLocal,
+        int origEhCount,
+        List<AsyncEhHandlerEntry> ehHandlers,
+        SourceSpan sp
+    ) {
+        MirBlock caBlk = resumeFn.Blocks[catchAllBb];
+        caBlk.Insts.Add(MirInst.MakeLandingPad(sp));
+
+        if (origEhCount > 0 && ehHandlers.Count > 0) {
+            int rearmBb = resumeFn.AddBlock();
+            int ehDispatchBb = resumeFn.AddBlock();
+
+            caBlk.Insts.Add(MirInst.MakeGetField(tmpI32, mod.Types.TypeI32, frameLocal, 0, layout.ActiveHandlerOff, MirInstFlags.RawByteOffset(), sp));
+            caBlk.Insts.Add(MirInst.MakeConstInt(zeroI32, mod.Types.TypeI32, 0L, sp));
+            caBlk.Insts.Add(MirInst.MakeCmp(condLocal, mod.Types.TypeBool, TokenKind.Greater, tmpI32, zeroI32, MirInstFlags.None(), sp));
+            caBlk.Term = MirTerm.MakeBranch(condLocal, rearmBb, faultTaskBb, sp);
+            caBlk.HasTerminator = true;
+
+            // Re-arm SJLJ frame 0 before jumping into the inner catch/finally handler.
+            resumeFn.Blocks[rearmBb].Term = MirTerm.MakeTryEnter(ehDispatchBb, catchAllBb, 0, sp);
+            resumeFn.Blocks[rearmBb].HasTerminator = true;
+
+            List<MirSwitchCase> ehCases = new List<MirSwitchCase>();
+            for (int h = 0; h < ehHandlers.Count; h = h + 1) {
+                AsyncEhHandlerEntry entry = ehHandlers[h];
+                int popAndJumpBb = resumeFn.AddBlock();
+                MirBlock pjBlk = resumeFn.Blocks[popAndJumpBb];
+                if (entry.OrigSlot >= 0 && entry.OrigSlot < layout.PrevHandlerOffs.Length) {
+                    pjBlk.Insts.Add(MirInst.MakeGetField(tmpI32, mod.Types.TypeI32, frameLocal, 0, layout.PrevHandlerOffs[entry.OrigSlot], MirInstFlags.RawByteOffset(), sp));
+                    pjBlk.Insts.Add(MirInst.MakeSetField(frameLocal, tmpI32, mod.Types.TypeI32, 0, layout.ActiveHandlerOff, MirInstFlags.RawByteOffset(), sp));
+                }
+                pjBlk.Term = MirTerm.MakeGoto(entry.RemappedUnwindBlock, sp);
+                pjBlk.HasTerminator = true;
+                ehCases.Add(new MirSwitchCase((long)entry.HandlerId, popAndJumpBb));
+            }
+
+            int faultPopBb = resumeFn.AddBlock();
+            resumeFn.Blocks[faultPopBb].Insts.Add(MirInst.MakeEhPop(0, sp));
+            resumeFn.Blocks[faultPopBb].Term = MirTerm.MakeGoto(faultTaskBb, sp);
+            resumeFn.Blocks[faultPopBb].HasTerminator = true;
+
+            MirBlock dispBlk = resumeFn.Blocks[ehDispatchBb];
+            dispBlk.Insts.Add(MirInst.MakeGetField(tmpI32, mod.Types.TypeI32, frameLocal, 0, layout.ActiveHandlerOff, MirInstFlags.RawByteOffset(), sp));
+            int cStart = resumeFn.AppendSwitchCases(ehCases);
+            dispBlk.Term = MirTerm.MakeSwitch(tmpI32, faultPopBb, cStart, ehCases.Count, sp);
+            dispBlk.HasTerminator = true;
+        } else {
+            caBlk.Term = MirTerm.MakeGoto(faultTaskBb, sp);
+            caBlk.HasTerminator = true;
+        }
+
+        // Fault task terminal: store exception into task, set status=2, wake waiters, return.
+        MirBlock ftBlk = resumeFn.Blocks[faultTaskBb];
+        ftBlk.Insts.Add(MirInst.MakeGetException(faultExLocal, mod.Types.TypeObject, sp));
+        ftBlk.Insts.Add(MirInst.MakeAsyncComplete(frameLocal, 2, faultExLocal, mod.Types.TypeObject, sp));
+        ftBlk.Term = MirTerm.MakeReturn(-1, sp);
+        ftBlk.HasTerminator = true;
+    }
+
+    private static MirInst RemapInst(MirFunc origFn, MirFunc resumeFn, MirInst src) {
+        MirInst copy = new MirInst(src.Op, src.Span);
+        copy.DstLocal = src.DstLocal >= 0 ? (src.DstLocal + 1) : -1;
+        copy.TypeId = src.TypeId;
+        copy.SrcA = src.SrcA >= 0 ? (src.SrcA + 1) : -1;
+        copy.SrcB = src.SrcB >= 0 ? (src.SrcB + 1) : -1;
+        copy.SrcC = src.SrcC >= 0 ? (src.SrcC + 1) : -1;
+        copy.IntVal = src.IntVal;
+        copy.FloatVal = src.FloatVal;
+        copy.StrId = src.StrId;
+        copy.SymId = src.SymId;
+        copy.FieldIdx = src.FieldIdx;
+        copy.TokenOp = src.TokenOp;
+        copy.Flags = src.Flags;
+
+        if (src.Op == MirOp.Call || src.Op == MirOp.CallVirtual || src.Op == MirOp.CallIndirect || src.Op == MirOp.MakeClosure) {
+            List<int> remappedArgs = new List<int>();
+            for (int a = 0; a < src.ArgLen; a = a + 1) {
+                remappedArgs.Add(origFn.ArgPool[src.ArgStart + a] + 1);
+            }
+            copy.ArgStart = resumeFn.AppendArgs(remappedArgs);
+            copy.ArgLen = remappedArgs.Count;
+        }
+        return copy;
+    }
+
+    private static void RewriteAsLauncher(
+        MirModule mod,
+        MirFunc fn,
+        int resumeFuncId,
+        AsyncFrameLayout layout
+    ) {
+        List<MirLocal> paramLocals = new List<MirLocal>();
+        List<int> paramOffsets = new List<int>();
+        for (int i = 0; i < fn.Locals.Count; i = i + 1) {
+            if (fn.Locals[i].IsParam) {
+                paramLocals.Add(fn.Locals[i]);
+                paramOffsets.Add(layout.SlotOffsets[i]);
+            }
+        }
+
+        SourceSpan sp = paramLocals.Count > 0 ? paramLocals[0].Span : SourceSpan.Invalid();
+        fn.Locals.Clear();
+        fn.Blocks.Clear();
+        fn.ArgPool.Clear();
+        fn.SwitchCases.Clear();
+        fn.EhFrameCount = 0;
+        fn.IsAsync = false;
+
+        for (int i = 0; i < paramLocals.Count; i = i + 1) {
+            MirLocal pl = paramLocals[i];
+            fn.AddLocal(pl.NameId, pl.TypeId, true, false, pl.IsRef, pl.IsMut, pl.NeedsArc, pl.Span);
+        }
+
+        int taskType = fn.ReturnTypeId > 0 ? fn.ReturnTypeId : mod.Types.MakeTask(mod.Types.TypeVoid);
+        int frameLocal = fn.AddTemp(taskType, true, sp);
+        int bb0 = fn.AddBlock();
+        MirBlock blk = fn.Blocks[bb0];
+
+        // 1. Allocate unified Task-is-Frame with resumeFn pointer stored at [+8].
+        blk.Insts.Add(MirInst.MakeAsyncFrameAlloc(frameLocal, taskType, resumeFuncId, layout.TotalFrameSize, sp));
+
+        // 2. Spill parameters into frame (retaining non-ref ARC params for frame ownership).
+        for (int i = 0; i < paramLocals.Count; i = i + 1) {
+            MirLocal pl = paramLocals[i];
+            int off = paramOffsets[i];
+            if (off < 0) { continue; }
+            if (!pl.IsRef && pl.NeedsArc) {
+                blk.Insts.Add(MirInst.MakeArcOp(MirOp.Retain, i, pl.TypeId, pl.Span));
+            }
+            blk.Insts.Add(MirInst.MakeSetField(frameLocal, i, pl.TypeId, 0, off, MirInstFlags.RawByteOffset(), pl.Span));
+        }
+
+        // 3. Drive state 0 eagerly up to the first pending await (or fast completion).
+        List<int> callArgs = new List<int>();
+        callArgs.Add(frameLocal);
+        int argStart = fn.AppendArgs(callArgs);
+        MirInst startCall = MirInst.MakeCall(-1, mod.Types.TypeVoid, resumeFuncId, argStart, 1, sp);
+        startCall.Flags = MirInstFlags.DirectFuncId();
+        blk.Insts.Add(startCall);
+
+        // 4. Return the Task handle to caller.
+        blk.Term = MirTerm.MakeReturn(frameLocal, sp);
+        blk.HasTerminator = true;
+    }
+}

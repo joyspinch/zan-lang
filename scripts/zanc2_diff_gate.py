@@ -21,7 +21,7 @@ from typing import List, Optional, Tuple
 
 
 DEFAULT_CURATED_TESTS: List[str] = [
-    # Core expressions, primitives, numeric conversions & control flow
+    # Core expressions, primitives, numeric conversions & control flow (18)
     "arithmetic.zan",
     "bool_logic.zan",
     "comparison.zan",
@@ -33,40 +33,79 @@ DEFAULT_CURATED_TESTS: List[str] = [
     "recursion.zan",
     "switch_break_in_loop.zan",
     "switch_case_fallthrough.zan",
+    "switch_enum_exhaustiveness.zan",
     "cast_conversions.zan",
     "int_to_double.zan",
     "const_narrowing.zan",
-    "default_parameters.zan",
-    # Enums & structs
+    "ushr_operator.zan",
+    "ternary_width.zan",
+    "var_call_initializer.zan",
+    # Enums & structs (6)
     "enum_switch.zan",
     "enum_negative_compare.zan",
+    "enum_cast_paren_operand.zan",
     "struct_value_copy.zan",
     "struct_arc_lifetime.zan",
-    # Classes, inheritance, virtual/abstract/interface dispatch, properties & statics
+    "nested_struct_place.zan",
+    # Classes, inheritance, virtual/abstract/interface dispatch, properties, indexers, statics & using (17)
     "class_fields_methods.zan",
+    "constructor_chaining.zan",
     "static_methods.zan",
     "static_object_fields.zan",
+    "static_inherited_field.zan",
     "static_property.zan",
     "property_accessors.zan",
+    "bare_name_property.zan",
+    "cs_b09_indexer.zan",
     "base_call.zan",
     "abstract_dispatch.zan",
     "interface_dispatch.zan",
+    "interface_assignability.zan",
     "inherit_interface_layout.zan",
+    "inherited_overload_chain.zan",
     "as_semantics.zan",
-    # Generics
+    "cs_b02_using.zan",
+    # Generics, inference, constraints & variance (9)
     "generic_value_type_field.zan",
     "generic_ref_type_fields.zan",
-    # Closures & lambdas
+    "generic_method_inference.zan",
+    "generic_constraints.zan",
+    "generic_deep_close.zan",
+    "generic_dependent_list.zan",
+    "generic_overload_return.zan",
+    "generic_erased_context_value_field.zan",
+    "cs_b13_variance.zan",
+    # Lambdas, closures, delegates & method groups (8)
     "closure_nested_call.zan",
     "closure_captures_this.zan",
-    # Exceptions & try/catch
+    "closure_arg_throw_release.zan",
+    "delegate_field_call.zan",
+    "delegate_var_overload.zan",
+    "lambda_struct_return.zan",
+    "lambda_param_shadows_field.zan",
+    "tern_delegate_cast_lambda.zan",
+    # Exceptions, try/catch/finally & unwind safety (9)
     "try_catch.zan",
     "exceptions_basic.zan",
     "exceptions_typed_catch.zan",
-    # Ref / out parameters
+    "exception_rethrow.zan",
+    "exception_finally_paths.zan",
+    "exception_finally_managed_owner.zan",
+    "exception_local_string_unwind.zan",
+    "deep_try_finally_nesting.zan",
+    "sync_catch_cleanup_finally.zan",
+    # Parameters: ref / out / params / defaults (4)
+    "default_parameters.zan",
     "out_param_field.zan",
     "ref_out_exact_types.zan",
-    # Strings, arrays, lists, dictionaries & ARC
+    "params_variadic.zan",
+    # Nullable references & null safety (5)
+    "nullable_reference_types.zan",
+    "null_forgiving.zan",
+    "null_guard_chain3.zan",
+    "null_overload_resolution.zan",
+    "null_string_concat.zan",
+    # Strings, interpolation (nested + format), arrays, List<T> & Dictionary<K,V> (19)
     "arrays.zan",
     "array_count.zan",
     "array_init_foreach.zan",
@@ -75,11 +114,54 @@ DEFAULT_CURATED_TESTS: List[str] = [
     "string_ordering.zan",
     "string_escapes.zan",
     "string_concat_long_chain.zan",
+    "string_builtins.zan",
+    "string_indexof_start.zan",
+    "string_compare_ordinal_sign.zan",
+    "interp_nested.zan",
     "list_double.zan",
     "list_field_index.zan",
+    "list_class.zan",
+    "list_capacity_ctor.zan",
+    "list_copy_ctor.zan",
     "dict_field_methods.zan",
+    "dict_lazy_init.zan",
+    # ARC ownership, borrowing & exception cleanup (10)
     "arc_deep_tree_drop.zan",
     "arc_chained_temp.zan",
+    "arc_as_owned_operand.zan",
+    "arc_assign_call_temp_receiver.zan",
+    "arc_borrowed_leaf_nopin.zan",
+    "arc_eh_concat_throw.zan",
+    "arc_eh_concat_int_throw.zan",
+    "arc_interface_receiver_throw.zan",
+    "arc_local_alias_borrow.zan",
+    "arc_throw_owned_arg.zan",
+    # Async / await stackless MIR state machine (25)
+    "async_await.zan",
+    "async_csharp_task.zan",
+    "async_valuetask.zan",
+    "async_sync_fast_path.zan",
+    "async_chain.zan",
+    "async_delay.zan",
+    "async_multi.zan",
+    "async_nested_yield.zan",
+    "async_var_locals_across_await.zan",
+    "async_result_types.zan",
+    "async_struct_return.zan",
+    "async_this_field.zan",
+    "async_static_field.zan",
+    "async_try_catch.zan",
+    "async_throw.zan",
+    "async_await_in_catch.zan",
+    "async_await_exception_finally.zan",
+    "async_catch_rethrow.zan",
+    "async_return_in_awaiting_finally.zan",
+    "async_throw_across_frames.zan",
+    "async_await_in_foreach.zan",
+    "async_await_in_loop_cond.zan",
+    "async_loop_continue.zan",
+    "async_await_in_interpolation.zan",
+    "async_main_spawn.zan",
 ]
 
 
@@ -205,20 +287,20 @@ def run_single_test(
 
 def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
-    parser = argparse.ArgumentParser(description="Differential gate: build/zanc.exe vs zanc2")
-    parser.add_argument("--zanc0", default=str(repo_root / "build" / "zanc.exe"))
-    parser.add_argument("--zanc2", default=str(repo_root / "_scratch" / "p0c1_zanc2.exe"))
-    parser.add_argument("--runtime-obj", default=str(repo_root / "_scratch" / "p0c1_zanrt_core.obj"))
-    parser.add_argument("--work-dir", default=str(repo_root / "_scratch" / "p0c1_diff_gate"))
+    parser = argparse.ArgumentParser(description="Differential gate: build/zanc.exe vs build/zanc2.exe")
+    parser.add_argument("--zanc", "--zanc0", dest="zanc0", default=str(repo_root / "build" / "zanc.exe"))
+    parser.add_argument("--zanc2", default=str(repo_root / "build" / "zanc2.exe"))
+    parser.add_argument("--runtime-obj", default="")
+    parser.add_argument("--work-dir", default=str(repo_root / "_scratch" / "p0c2_diff_gate"))
     parser.add_argument("--opt", default="-O2")
-    parser.add_argument("--tests", default="", help="Comma-separated conformance filenames (default: curated 49-test suite)")
+    parser.add_argument("--tests", default="", help="Comma-separated conformance filenames (default: curated 130-test suite)")
     parser.add_argument("--keep-artifacts", action="store_true")
     args = parser.parse_args()
 
     zanc0 = Path(args.zanc0).resolve()
     zanc2 = Path(args.zanc2).resolve()
-    rt_obj = Path(args.runtime_obj).resolve()
     work_dir = Path(args.work_dir).resolve()
+    rt_obj = Path(args.runtime_obj).resolve() if args.runtime_obj else (work_dir / "zanrt_core.obj")
     conf_dir = repo_root / "tests" / "conformance"
 
     if not zanc0.is_file():
@@ -228,6 +310,9 @@ def main() -> int:
         print(f"ERROR: zanc2 not found: {zanc2}", file=sys.stderr)
         return 2
 
+    if work_dir.exists():
+        shutil.rmtree(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
     ensure_runtime_obj(repo_root, zanc0, rt_obj)
 
     if args.tests.strip():
@@ -244,10 +329,6 @@ def main() -> int:
             print(f"WARNING: conformance test not found, skipping: {p}", file=sys.stderr)
             continue
         test_paths.append(p)
-
-    if work_dir.exists():
-        shutil.rmtree(work_dir)
-    work_dir.mkdir(parents=True, exist_ok=True)
 
     results: List[CaseResult] = []
     print(f"Running differential gate: {len(test_paths)} conformance tests ({args.opt})")

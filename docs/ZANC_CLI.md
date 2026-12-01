@@ -709,8 +709,74 @@ stamp，并发构建会让无关用例成批假红）。
 
 ## 7. 维护
 
-改参数解析（`src/compiler/main_options_parse.c`）或加新参数 → 同提交更新
-本文 §2/§3/§4 与 `zanc --help` 文案（help 在
-`src/compiler/main_options_parse.c` 的 `print_usage()`）。分组顺序固定为
-常用 / 发布 / 调试 / 打包 / 内部（未稳定），两侧条目必须一一对应。本文与
-help 冲突时以代码解析与 `zanc --help` 为准并修本文。
+改参数解析（`src/compiler_c/main_options_parse.h` 或纯 Zan 驱动
+`src/compiler/Driver/Driver.zan`）或加新参数 → 同提交更新本文对应章节与
+`zanc --help` / `zanc2 --help` 文案。本文与 help 冲突时以代码解析与
+`--help` 为准并修本文。
+
+## 8. 纯 Zan 编译器（zanc2）CLI 与自举构建
+
+纯 Zan 正式主干编译器位于 `src/compiler/`（CMake opt-in 目标 `zanc2` 与
+`zanc2_stage2`，默认 `ALL` 不受影响）。
+
+### 8.1 构建与自举命令
+
+```powershell
+# 构建 Stage-1 纯 Zan 编译器（产出 build/zanc2.exe）
+pwsh -File scripts/build.ps1 -Target zanc2
+
+# 用 build/zanc2.exe 自举编译自身（产出 build/zanc2_stage2.exe）
+pwsh -File scripts/build.ps1 -Target zanc2_stage2
+
+# 差分门禁（对比 build/zanc.exe 与 build/zanc2.exe 在真实 conformance 用例上的退出码与 stdout）
+python3 scripts/zanc2_diff_gate.py --zanc build/zanc.exe --zanc2 build/zanc2.exe
+```
+
+### 8.2 zanc2 CLI 选项全表（与 `zanc2 --help` / `--list-targets` 同步）
+
+#### 交叉编译与输出形态
+| 参数 | 取值 / 默认 | 说明 |
+|---|---|---|
+| `-o <path>` | — | 输出文件路径 |
+| `-c` | 关 | 仅生成原生目标文件不链接（等价 `--emit obj`） |
+| `--emit <kind>` | `exe` | 产物类型：`exe` \| `obj` \| `ll` \| `bc` \| `lib` \| `dll` |
+| `--target <alias\|triple>` | 宿主目标 | 交叉编译目标别名或 LLVM triple（如 `win-x64`、`linux-arm64`、`macos-arm64`、`wasm32`） |
+| `--list-targets` | — | 列出全部支持的商用交叉编译目标（`win-x64`/`win-arm64`/`linux-x64`/`linux-x64-musl`/`linux-arm64`/`linux-arm64-musl`/`macos-x64`/`macos-arm64`/`wasm32`/`wasm32-wasi`/`android-arm64`/`ios-arm64`/`ohos-arm64`） |
+| `--cpu <mcpu>` | 目标默认 | 覆盖 LLVM 目标 CPU 型号（如 `generic`、`x86-64-v3`、`apple-m1`） |
+| `--sysroot <dir>` | — | 传递给链接驱动的目标 sysroot 目录 |
+| `--linker <mode>` | `auto` | 链接器驱动模式：`auto` \| `lld` \| `clang` |
+
+#### 优化、调试、资源与链接
+| 参数 | 取值 / 默认 | 说明 |
+|---|---|---|
+| `-O0` \| `-O1` \| `-O2` \| `-O3` \| `-Os` | `-O2` | 优化级别（`--publish` 下默认 `-Os`） |
+| `--publish` | 关 | 发布构建（默认 `-Os` + 链接期死代码裁剪） |
+| `--strip` | 关 | 剥离链接产物调试符号 |
+| `-g`, `--debug` | 关 | 通过 LLVM DIBuilder 发射 DWARF / CodeView 调试信息 |
+| `--embed <path[=alias]>` | 可重复 | 将文件或目录内嵌进可执行文件 |
+| `--subsystem <kind>` | `console` | Windows PE 子系统：`console` \| `windows` |
+| `--no-runtime-checks` | 关 | 关闭可选运行时安全检查 |
+| `--unsafe-no-bounds-check` | 关 | 关闭数组越界检查（unsafe，性能关键路径专用） |
+| `--auto-stdlib` | 关 | 自动发现 `stdlib/` 并按规则 18 精确匹配命名空间加载 |
+| `--search-root <dir>` / `-I <dir>` | 可重复 | 添加精确命名空间搜索根目录 |
+| `-L <dir>` | 可重复 | 同时添加命名空间搜索根目录与原生库搜索目录 |
+| `--link-obj <path>` | 可重复 | 额外链接原生目标文件或归档（`.obj`/`.o`/`.a`/`.lib`） |
+| `-l <lib>` | 可重复 | 链接系统库或原生库 |
+| `--runtime-obj <path>` | 自动探测 | 指定预编译 Zan Core 运行时目标文件（`zanrt_core.obj`） |
+| `--clang <path>` | 自动探测 | 显式指定 clang / 链接器驱动路径 |
+| `--no-prelude` | 关 | 禁用自动注入最小内置 Core Prelude |
+
+#### AI 原生开发体验与诊断工具
+| 参数 | 取值 / 默认 | 说明 |
+|---|---|---|
+| `--diag-format <fmt>` | `text` | 诊断输出格式：`text` \| `json` \| `sarif` |
+| `--check-only` | 关 | 仅运行词法 + 语法 + 语义 + MIR 校验（跳过 LLVM 出码与链接） |
+| `--emit-api-json <path>` | — | 输出确定性 JSON API 与依赖图（`-` 输出到 stdout） |
+| `--strict-ai` | 关 | 开启编译期 AI 代码质量与架构门禁（`A9001`–`A9006`） |
+| `--cache-dir <dir>` | — | 在 `<dir>` 启用基于内容哈希的增量目标文件缓存 |
+| `--emit-mir [path]` | — | 导出可读 MIR 反汇编（默认 stdout 或写入 `<path>`） |
+| `--emit-ll <path>` | — | 写出诊断用 LLVM IR 转储 |
+| `--timings` | 关 | 打印各编译阶段耗时与输出二进制大小 |
+| `--verbose`, `-v` | 关 | 打印编译阶段、加载文件、耗时与完整链接命令行 |
+| `--version` / `--help`, `-h` | — | 打印编译器版本或帮助信息 |
+

@@ -9854,3 +9854,50 @@ foreach(_t ${_all_tests})
     set_property(TEST ${_t} APPEND PROPERTY RESOURCE_LOCK desktop)
   endif()
 endforeach()
+
+# ---- Pure-Zan Stage-2 Compiler (zanc2) & Self-Host Verification ----
+file(GLOB _zanc2_srcs CONFIGURE_DEPENDS
+  "${CMAKE_SOURCE_DIR}/src/compiler/Base/*.zan"
+  "${CMAKE_SOURCE_DIR}/src/compiler/Frontend/*.zan"
+  "${CMAKE_SOURCE_DIR}/src/compiler/Sema/*.zan"
+  "${CMAKE_SOURCE_DIR}/src/compiler/Mir/*.zan"
+  "${CMAKE_SOURCE_DIR}/src/compiler/Llvm/*.zan"
+  "${CMAKE_SOURCE_DIR}/src/compiler/Codegen/*.zan"
+  "${CMAKE_SOURCE_DIR}/src/compiler/Driver/*.zan"
+)
+list(SORT _zanc2_srcs)
+
+set(_zanc2_exe "${CMAKE_BINARY_DIR}/zanc2${CMAKE_EXECUTABLE_SUFFIX}")
+add_custom_command(OUTPUT "${_zanc2_exe}"
+  COMMAND $<TARGET_FILE:zanc>
+          ${_zanc2_srcs}
+          --auto-stdlib -O2 -o "${_zanc2_exe}"
+  DEPENDS zanc ${_zanc2_srcs}
+  COMMENT "Building pure-Zan Stage-2 compiler (zanc2)")
+add_custom_target(zanc2 DEPENDS "${_zanc2_exe}")
+
+file(GLOB _zanc2_rt_core_srcs CONFIGURE_DEPENDS
+  "${CMAKE_SOURCE_DIR}/src/runtime/Core/*.zan"
+)
+list(SORT _zanc2_rt_core_srcs)
+set(_zanc2_rt_core_obj "${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}")
+add_custom_command(OUTPUT "${_zanc2_rt_core_obj}"
+  COMMAND $<TARGET_FILE:zanc>
+          ${_zanc2_rt_core_srcs}
+          -c -O2 -o "${_zanc2_rt_core_obj}"
+  DEPENDS zanc ${_zanc2_rt_core_srcs}
+  COMMENT "Building zanrt_core object for zanc2 self-host")
+
+set(_zanc2_stage2_exe "${CMAKE_BINARY_DIR}/zanc2_stage2${CMAKE_EXECUTABLE_SUFFIX}")
+add_custom_command(OUTPUT "${_zanc2_stage2_exe}"
+  COMMAND "${_zanc2_exe}"
+          ${_zanc2_srcs}
+          --runtime-obj "${_zanc2_rt_core_obj}"
+          -O2 -o "${_zanc2_stage2_exe}"
+  COMMAND "${_zanc2_stage2_exe}"
+          --check-only
+          ${_zanc2_srcs}
+  DEPENDS zanc2 "${_zanc2_exe}" "${_zanc2_rt_core_obj}" ${_zanc2_srcs}
+  COMMENT "Self-hosting zanc2 -> zanc2_stage2 and running Stage-2 --check-only gate")
+add_custom_target(zanc2_stage2 DEPENDS "${_zanc2_stage2_exe}")
+
