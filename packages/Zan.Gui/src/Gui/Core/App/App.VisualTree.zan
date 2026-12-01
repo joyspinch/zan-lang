@@ -453,6 +453,226 @@ public partial class App {
     public bool DispatchVisualTree(int eventKind, int x, int y, int keyCode, int delta) {
         return this.DispatchVisualTree(eventKind, x, y, keyCode, delta, this.currentPointerType);
     }
+    private bool DispatchTouchSlopCheck(int x, int y, int pointerType, int dispatchTicket) {
+        if (this.pointerDownTarget == null || this.touchSlopExceeded) { return false; }
+        int dx = x - this.touchDownX;
+        int dy = y - this.touchDownY;
+        if (dx * dx + dy * dy < TOUCH_SLOP_PX * TOUCH_SLOP_PX) { return false; }
+        this.touchSlopExceeded = true;
+        clickHistorySuppressed = true;
+        this.RetireRetainedLongPress();
+        dispatchTicket = pointerGestureTicket;
+        if (capturedPointerControl == null || !capturedDragGesture) {
+            Control pressed = capturedPointerControl != null ? capturedPointerControl : pointerDownTarget;
+            this.ReleasePointerCapture();
+            pointerDownTarget = null;
+            routedDragSource = null;
+            routedDragStarted = false;
+            if (focus != null) { focus.ClearPress(); }
+            RoutedEventArgs cancelEvt = new RoutedEventArgs("PointerCancel", pressed, x, y, pointerType);
+            Control.RouteEvent(pressed, cancelEvt);
+            if (dispatchTicket != pointerGestureTicket) { return true; }
+        }
+        return false;
+    }
+    private bool DispatchPointerHover(Control target, Control inputRoot, int x, int y, int pointerType, int dispatchTicket) {
+        long hoverSequence = window.EventSeq();
+        int hoverRootGeneration = inputRootGeneration;
+        this.lastPointerControl = target;
+        Control hoverTarget = this.HoverTargetFor(target, inputRoot);
+        if (this.lastHoveredControl != hoverTarget) {
+            Control previousHover = this.lastHoveredControl;
+            Control hoverLca = App.CommonHoverAncestor(previousHover, hoverTarget);
+            if (focus != null) {
+                if (this.ThemeDrawerHover(pointerType)) {
+                    Control prevVisual = lastDrawerHoverValid
+                        ? lastDrawerHoverVisual
+                        : this.DrawerHoverVisualTarget(previousHover, x, y);
+                    Control nextVisual = this.DrawerHoverVisualTarget(hoverTarget, x, y);
+                    bool tipEdge = (previousHover != null && previousHover.Tip != "")
+                        || (hoverTarget != null && hoverTarget.Tip != "");
+                    if (prevVisual != nextVisual || tipEdge) {
+                        this.Damage.NoteHoverDamage(
+                            prevVisual != null ? prevVisual : previousHover,
+                            nextVisual != null ? nextVisual : hoverTarget);
+                    }
+                } else {
+                    this.Damage.NoteHoverDamage(previousHover, hoverTarget);
+                }
+            }
+            this.lastHoveredControl = null;
+            if (previousHover != null && previousHover != hoverLca) {
+                RoutedEventArgs leave = new RoutedEventArgs("PointerLeave", previousHover, x, y, pointerType);
+                Control.RouteEventTo(previousHover, leave, hoverLca);
+            }
+            if (!isRunning || window.EventSeq() != hoverSequence
+            || inputRootGeneration != hoverRootGeneration
+            || dispatchTicket != pointerGestureTicket) { return false; }
+            Control hoverPopup = overlayHost != null ? overlayHost.ActiveRoot() : null;
+            if ((hoverPopup != null ? hoverPopup : rootControl) != inputRoot
+            || this.lastHoveredControl != null) { return false; }
+            hoverTarget = this.HoverTargetFor(target, inputRoot);
+            if (hoverTarget != null) {
+                this.lastHoveredControl = hoverTarget;
+                if (hoverTarget != hoverLca) {
+                    RoutedEventArgs enter = new RoutedEventArgs("PointerEnter", hoverTarget, x, y, pointerType);
+                    Control.RouteEventTo(hoverTarget, enter, hoverLca);
+                }
+            }
+        }
+        if (!isRunning || window.EventSeq() != hoverSequence
+        || inputRootGeneration != hoverRootGeneration
+        || dispatchTicket != pointerGestureTicket) { return false; }
+        Control movePopup = overlayHost != null ? overlayHost.ActiveRoot() : null;
+        if ((movePopup != null ? movePopup : rootControl) != inputRoot) { return false; }
+        Control verifiedHover = this.HoverTargetFor(target, inputRoot);
+        if (this.lastHoveredControl != verifiedHover) {
+            if (this.lastHoveredControl != null) {
+                Control staleHover = this.lastHoveredControl;
+                this.lastHoveredControl = null;
+                RoutedEventArgs leave = new RoutedEventArgs("PointerLeave", staleHover, x, y, pointerType);
+                Control.RouteEvent(staleHover, leave);
+            }
+            return false;
+        }
+        if (target != null && verifiedHover == null) { return false; }
+        return true;
+    }
+    private void AssignFocusOnPointerDown(Control target, Control inputRoot, Control routeStop) {
+        Control node = target;
+        bool assigned = false;
+        while (node != null && node != routeStop) {
+            int id = node.WidgetId();
+            if (node.InputFocusEligible(this, inputRoot)
+                && (node.InputFocusCapabilities() & 1) != 0) {
+                focus.SetFocused(id, node);
+                routedFocusAssigned = true;
+                assigned = true;
+                break;
+            }
+            if (node == inputRoot) { break; }
+            node = node.parent;
+        }
+        if (!assigned && focus != null) { focus.ClearFocus(); }
+    }
+    private bool DispatchRoutedDragMove(Control inputRoot, Control routeStop, RoutedEventArgs e,
+                                        int x, int y, int pointerType, int dispatchTicket) {
+        int dragDx = x - pressStartX;
+        int dragDy = y - pressStartY;
+        if (dragDx * dragDx + dragDy * dragDy < TOUCH_SLOP_PX * TOUCH_SLOP_PX
+                || !this.PointerEndpointCurrent(routedDragSource, inputRoot)) {
+            return false;
+        }
+        if (!routedDragStarted) {
+            routedDragStarted = true;
+            RoutedEventArgs dragStartEvt = new RoutedEventArgs("DragStart", routedDragSource, x, y, pointerType);
+            dragStartEvt.modifiers = e.modifiers;
+            dragStartEvt.gestureApp = this;
+            dragStartEvt.gestureTicket = dispatchTicket;
+            Control.RouteEventTo(routedDragSource, dragStartEvt, routeStop);
+            if (dispatchTicket != pointerGestureTicket) { return true; }
+        }
+        if (routedDragStarted && this.PointerEndpointCurrent(routedDragSource, inputRoot)) {
+            RoutedEventArgs dragEvt = new RoutedEventArgs("Drag", routedDragSource, x, y, pointerType);
+            dragEvt.modifiers = e.modifiers;
+            dragEvt.gestureApp = this;
+            dragEvt.gestureTicket = dispatchTicket;
+            Control.RouteEventTo(routedDragSource, dragEvt, routeStop);
+            if (dispatchTicket != pointerGestureTicket) { return true; }
+        }
+        return false;
+    }
+    private void DispatchPointerUpGestures(Control target, Control captureOwner, Control inputRoot, Control routeStop,
+                                           RoutedEventArgs e, int x, int y, int pointerType, int dispatchTicket) {
+        Control clickTarget = this.ResolvePointerClickTarget(target, captureOwner, inputRoot, x, y, pointerType);
+        if (window.EventButton() == 0) {
+            bool allowClick = !this.HasLongPressFired();
+            if (pointerType == 1 && this.touchSlopExceeded) { allowClick = false; }
+            if (!allowClick || clickTarget == null) { clickHistorySuppressed = true; }
+            if (allowClick && clickTarget != null) {
+                this.NoteClickAt(clickTarget.WidgetId(), x, y);
+                bool primaryDoubleClick = this.IsDoubleClickNow();
+                RoutedEventArgs clickEvt = new RoutedEventArgs("Click", clickTarget, x, y, pointerType);
+                clickEvt.button = 0;
+                clickEvt.modifiers = e.modifiers;
+                clickEvt.isDoubleClick = primaryDoubleClick;
+                clickEvt.gestureApp = this;
+                clickEvt.gestureTicket = dispatchTicket;
+                Control.RouteEventTo(clickTarget, clickEvt, routeStop);
+                if (clickEvt.handled) { e.Handle(); }
+                if (pointerType == 1 && dispatchTicket == pointerGestureTicket
+                        && this.PointerEndpointCurrent(clickTarget, inputRoot)) {
+                    RoutedEventArgs tapEvt = new RoutedEventArgs("Tap", clickTarget, x, y, pointerType);
+                    tapEvt.button = 0;
+                    tapEvt.modifiers = e.modifiers;
+                    tapEvt.gestureApp = this;
+                    tapEvt.gestureTicket = dispatchTicket;
+                    Control.RouteEventTo(clickTarget, tapEvt, routeStop);
+                }
+                if (primaryDoubleClick && dispatchTicket == pointerGestureTicket
+                        && this.PointerEndpointCurrent(clickTarget, inputRoot)) {
+                    RoutedEventArgs dblEvt = new RoutedEventArgs("DoubleClick", clickTarget, x, y, pointerType);
+                    dblEvt.button = 0;
+                    dblEvt.modifiers = e.modifiers;
+                    dblEvt.isDoubleClick = true;
+                    dblEvt.gestureApp = this;
+                    dblEvt.gestureTicket = dispatchTicket;
+                    Control.RouteEventTo(clickTarget, dblEvt, routeStop);
+                }
+            }
+        } else if (window.EventButton() == 1 && clickTarget != null) {
+            this.NoteRightClickAt(clickTarget.WidgetId(), x, y);
+            bool rightDoubleClick = this.IsRightDoubleClickNow();
+            RoutedEventArgs rightEvt = new RoutedEventArgs("RightClick", clickTarget, x, y, pointerType);
+            rightEvt.button = 1;
+            rightEvt.modifiers = e.modifiers;
+            rightEvt.isDoubleClick = rightDoubleClick;
+            rightEvt.gestureApp = this;
+            rightEvt.gestureTicket = dispatchTicket;
+            Control.RouteEventTo(clickTarget, rightEvt, routeStop);
+            if (rightEvt.handled) { e.Handle(); }
+            if (rightDoubleClick && dispatchTicket == pointerGestureTicket
+                    && this.PointerEndpointCurrent(clickTarget, inputRoot)) {
+                RoutedEventArgs rightDblEvt = new RoutedEventArgs("RightDoubleClick", clickTarget, x, y, pointerType);
+                rightDblEvt.button = 1;
+                rightDblEvt.modifiers = e.modifiers;
+                rightDblEvt.isDoubleClick = true;
+                rightDblEvt.gestureApp = this;
+                rightDblEvt.gestureTicket = dispatchTicket;
+                Control.RouteEventTo(clickTarget, rightDblEvt, routeStop);
+                if (rightDblEvt.handled) { e.Handle(); }
+            }
+        }
+        if (routedDragStarted && window.EventButton() != 1
+                && dispatchTicket == pointerGestureTicket) {
+            Control dropTarget = inputRoot != null ? inputRoot.HitTest(x, y, pointerType) : null;
+            if (dropTarget == null) { dropTarget = routedDragSource; }
+            if (dropTarget != null && this.PointerEndpointCurrent(dropTarget, inputRoot)) {
+                RoutedEventArgs dropEvt = new RoutedEventArgs("Drop", dropTarget, x, y, pointerType);
+                dropEvt.modifiers = e.modifiers;
+                dropEvt.gestureApp = this;
+                dropEvt.gestureTicket = dispatchTicket;
+                Control.RouteEventTo(dropTarget, dropEvt, routeStop);
+            }
+        }
+        if (pointerType == 1 && touchSlopExceeded && gestureOriginControl != null
+                && dispatchTicket == pointerGestureTicket) {
+            int sdx = x - touchDownX;
+            int sdy = y - touchDownY;
+            if (sdx * sdx + sdy * sdy >= 30 * 30
+                    && this.PointerEndpointCurrent(gestureOriginControl, inputRoot)) {
+                int absDx = sdx < 0 ? 0 - sdx : sdx;
+                int absDy = sdy < 0 ? 0 - sdy : sdy;
+                int dir = absDx >= absDy ? (sdx > 0 ? 1 : 0 - 1) : (sdy > 0 ? 2 : 0 - 2);
+                RoutedEventArgs swipeEvt = new RoutedEventArgs("Swipe", gestureOriginControl, x, y, pointerType);
+                swipeEvt.modifiers = e.modifiers;
+                swipeEvt.delta = dir;
+                swipeEvt.gestureApp = this;
+                swipeEvt.gestureTicket = dispatchTicket;
+                Control.RouteEventTo(gestureOriginControl, swipeEvt, routeStop);
+            }
+        }
+    }
     public bool DispatchVisualTree(int eventKind, int x, int y, int keyCode, int delta, int pointerType) {
         this.currentPointerType = pointerType;
         if (eventKind == 2) { overlayPressBlocked = false; }
@@ -503,91 +723,11 @@ public partial class App {
         int dispatchTicket = pointerGestureTicket;
         if (eventKind == 1) { // PointerMove
             if (pointerType == 1) {
-                if (this.pointerDownTarget != null && !this.touchSlopExceeded) {
-                    int dx = x - this.touchDownX;
-                    int dy = y - this.touchDownY;
-                    if (dx * dx + dy * dy >= TOUCH_SLOP_PX * TOUCH_SLOP_PX) {
-                        this.touchSlopExceeded = true;
-                        clickHistorySuppressed = true;
-                        this.RetireRetainedLongPress();
-                        dispatchTicket = pointerGestureTicket;
-                        if (capturedPointerControl == null || !capturedDragGesture) {
-                            Control pressed = capturedPointerControl != null ? capturedPointerControl : pointerDownTarget;
-                            this.ReleasePointerCapture();
-                            pointerDownTarget = null;
-                            routedDragSource = null;
-                            routedDragStarted = false;
-                            if (focus != null) { focus.ClearPress(); }
-                            RoutedEventArgs cancelEvt = new RoutedEventArgs("PointerCancel", pressed, x, y, pointerType);
-                            Control.RouteEvent(pressed, cancelEvt);
-                            if (dispatchTicket != pointerGestureTicket) { return true; }
-                        }
-                    }
-                }
+                if (this.DispatchTouchSlopCheck(x, y, pointerType, dispatchTicket)) { return true; }
+                dispatchTicket = pointerGestureTicket;
             } else {
-                long hoverSequence = window.EventSeq();
-                int hoverRootGeneration = inputRootGeneration;
-                this.lastPointerControl = target;
-                Control hoverTarget = this.HoverTargetFor(target, inputRoot);
-                if (this.lastHoveredControl != hoverTarget) {
-                    Control previousHover = this.lastHoveredControl;
-                    Control hoverLca = App.CommonHoverAncestor(previousHover, hoverTarget);
-                    if (focus != null) {
-                        if (this.ThemeDrawerHover(pointerType)) {
-                            Control prevVisual = lastDrawerHoverValid
-                                ? lastDrawerHoverVisual
-                                : this.DrawerHoverVisualTarget(previousHover, x, y);
-                            Control nextVisual = this.DrawerHoverVisualTarget(hoverTarget, x, y);
-                            bool tipEdge = (previousHover != null && previousHover.Tip != "")
-                                || (hoverTarget != null && hoverTarget.Tip != "");
-                            if (prevVisual != nextVisual || tipEdge) {
-                                this.Damage.NoteHoverDamage(
-                                    prevVisual != null ? prevVisual : previousHover,
-                                    nextVisual != null ? nextVisual : hoverTarget);
-                            }
-                        } else {
-                            this.Damage.NoteHoverDamage(previousHover, hoverTarget);
-                        }
-                    }
-                    this.lastHoveredControl = null;
-                    if (previousHover != null && previousHover != hoverLca) {
-                        RoutedEventArgs leave = new RoutedEventArgs("PointerLeave", previousHover, x, y, pointerType);
-                        Control.RouteEventTo(previousHover, leave, hoverLca);
-                    }
-                    if (!isRunning || window.EventSeq() != hoverSequence
-                    || inputRootGeneration != hoverRootGeneration
-                    || dispatchTicket != pointerGestureTicket) { return true; }
-                    Control hoverPopup = overlayHost != null ? overlayHost.ActiveRoot() : null;
-                    if ((hoverPopup != null ? hoverPopup : rootControl) != inputRoot
-                    || this.lastHoveredControl != null) { return true; }
-                    hoverTarget = this.HoverTargetFor(target, inputRoot);
-                    if (hoverTarget != null) {
-                        this.lastHoveredControl = hoverTarget;
-                        if (hoverTarget != hoverLca) {
-                            RoutedEventArgs enter = new RoutedEventArgs("PointerEnter", hoverTarget, x, y, pointerType);
-                            Control.RouteEventTo(hoverTarget, enter, hoverLca);
-                        }
-                    }
-                }
-                if (!isRunning || window.EventSeq() != hoverSequence
-                || inputRootGeneration != hoverRootGeneration
-                || dispatchTicket != pointerGestureTicket) { return true; }
-                Control movePopup = overlayHost != null ? overlayHost.ActiveRoot() : null;
-                if ((movePopup != null ? movePopup : rootControl) != inputRoot) { return true; }
-                Control verifiedHover = this.HoverTargetFor(target, inputRoot);
-                if (this.lastHoveredControl != verifiedHover) {
-                    if (this.lastHoveredControl != null) {
-                        Control staleHover = this.lastHoveredControl;
-                        this.lastHoveredControl = null;
-                        RoutedEventArgs leave = new RoutedEventArgs("PointerLeave", staleHover, x, y, pointerType);
-                        Control.RouteEvent(staleHover, leave);
-                    }
-                    return true;
-                }
-                if (target != null) {
-                    if (verifiedHover == null) { return true; }
-                    dispatchTarget = verifiedHover;
-                }
+                if (!this.DispatchPointerHover(target, inputRoot, x, y, pointerType, dispatchTicket)) { return true; }
+                if (target != null) { dispatchTarget = this.lastHoveredControl; }
             }
         }
         if (target == null) {
@@ -643,21 +783,7 @@ public partial class App {
         }
         Control routeStop = popup != null ? popup.parent : null;
         if (eventKind == 2 && window.EventButton() != 1) {
-            Control node = target;
-            bool assigned = false;
-            while (node != null && node != routeStop) {
-                int id = node.WidgetId();
-                if (node.InputFocusEligible(this, inputRoot)
-                    && (node.InputFocusCapabilities() & 1) != 0) {
-                    focus.SetFocused(id, node);
-                    routedFocusAssigned = true;
-                    assigned = true;
-                    break;
-                }
-                if (node == inputRoot) { break; }
-                node = node.parent;
-            }
-            if (!assigned && focus != null) { focus.ClearFocus(); }
+            this.AssignFocusOnPointerDown(target, inputRoot, routeStop);
         }
         if (dispatchTicket != pointerGestureTicket) { return true; }
         int overlayDepthBefore = overlayHost != null ? overlayHost.Depth() : 0;
@@ -672,118 +798,10 @@ public partial class App {
         if (dispatchTicket != pointerGestureTicket) { return true; }
         if (eventKind == 1 && !e.handled && pointerDown && routedDragSource != null
                 && dispatchTicket == pointerGestureTicket) {
-            int dragDx = x - pressStartX;
-            int dragDy = y - pressStartY;
-            if (dragDx * dragDx + dragDy * dragDy >= TOUCH_SLOP_PX * TOUCH_SLOP_PX
-                    && this.PointerEndpointCurrent(routedDragSource, inputRoot)) {
-                if (!routedDragStarted) {
-                    routedDragStarted = true;
-                    RoutedEventArgs dragStartEvt = new RoutedEventArgs("DragStart", routedDragSource, x, y, pointerType);
-                    dragStartEvt.modifiers = e.modifiers;
-                    dragStartEvt.gestureApp = this;
-                    dragStartEvt.gestureTicket = dispatchTicket;
-                    Control.RouteEventTo(routedDragSource, dragStartEvt, routeStop);
-                    if (dispatchTicket != pointerGestureTicket) { return true; }
-                }
-                if (routedDragStarted && this.PointerEndpointCurrent(routedDragSource, inputRoot)) {
-                    RoutedEventArgs dragEvt = new RoutedEventArgs("Drag", routedDragSource, x, y, pointerType);
-                    dragEvt.modifiers = e.modifiers;
-                    dragEvt.gestureApp = this;
-                    dragEvt.gestureTicket = dispatchTicket;
-                    Control.RouteEventTo(routedDragSource, dragEvt, routeStop);
-                    if (dispatchTicket != pointerGestureTicket) { return true; }
-                }
-            }
+            if (this.DispatchRoutedDragMove(inputRoot, routeStop, e, x, y, pointerType, dispatchTicket)) { return true; }
         }
         if (eventKind == 3 && target != null && !e.handled) {
-            Control clickTarget = this.ResolvePointerClickTarget(target, captureOwner, inputRoot, x, y, pointerType);
-            if (window.EventButton() == 0) {
-                bool allowClick = !this.HasLongPressFired();
-                if (pointerType == 1 && this.touchSlopExceeded) { allowClick = false; }
-                if (!allowClick || clickTarget == null) { clickHistorySuppressed = true; }
-                if (allowClick && clickTarget != null) {
-                    this.NoteClickAt(clickTarget.WidgetId(), x, y);
-                    bool primaryDoubleClick = this.IsDoubleClickNow();
-                    RoutedEventArgs clickEvt = new RoutedEventArgs("Click", clickTarget, x, y, pointerType);
-                    clickEvt.button = 0;
-                    clickEvt.modifiers = e.modifiers;
-                    clickEvt.isDoubleClick = primaryDoubleClick;
-                    clickEvt.gestureApp = this;
-                    clickEvt.gestureTicket = dispatchTicket;
-                    Control.RouteEventTo(clickTarget, clickEvt, routeStop);
-                    if (clickEvt.handled) { e.Handle(); }
-                    if (pointerType == 1 && dispatchTicket == pointerGestureTicket
-                            && this.PointerEndpointCurrent(clickTarget, inputRoot)) {
-                        RoutedEventArgs tapEvt = new RoutedEventArgs("Tap", clickTarget, x, y, pointerType);
-                        tapEvt.button = 0;
-                        tapEvt.modifiers = e.modifiers;
-                        tapEvt.gestureApp = this;
-                        tapEvt.gestureTicket = dispatchTicket;
-                        Control.RouteEventTo(clickTarget, tapEvt, routeStop);
-                    }
-                    if (primaryDoubleClick && dispatchTicket == pointerGestureTicket
-                            && this.PointerEndpointCurrent(clickTarget, inputRoot)) {
-                        RoutedEventArgs dblEvt = new RoutedEventArgs("DoubleClick", clickTarget, x, y, pointerType);
-                        dblEvt.button = 0;
-                        dblEvt.modifiers = e.modifiers;
-                        dblEvt.isDoubleClick = true;
-                        dblEvt.gestureApp = this;
-                        dblEvt.gestureTicket = dispatchTicket;
-                        Control.RouteEventTo(clickTarget, dblEvt, routeStop);
-                    }
-                }
-            } else if (window.EventButton() == 1 && clickTarget != null) {
-                this.NoteRightClickAt(clickTarget.WidgetId(), x, y);
-                bool rightDoubleClick = this.IsRightDoubleClickNow();
-                RoutedEventArgs rightEvt = new RoutedEventArgs("RightClick", clickTarget, x, y, pointerType);
-                rightEvt.button = 1;
-                rightEvt.modifiers = e.modifiers;
-                rightEvt.isDoubleClick = rightDoubleClick;
-                rightEvt.gestureApp = this;
-                rightEvt.gestureTicket = dispatchTicket;
-                Control.RouteEventTo(clickTarget, rightEvt, routeStop);
-                if (rightEvt.handled) { e.Handle(); }
-                if (rightDoubleClick && dispatchTicket == pointerGestureTicket
-                        && this.PointerEndpointCurrent(clickTarget, inputRoot)) {
-                    RoutedEventArgs rightDblEvt = new RoutedEventArgs("RightDoubleClick", clickTarget, x, y, pointerType);
-                    rightDblEvt.button = 1;
-                    rightDblEvt.modifiers = e.modifiers;
-                    rightDblEvt.isDoubleClick = true;
-                    rightDblEvt.gestureApp = this;
-                    rightDblEvt.gestureTicket = dispatchTicket;
-                    Control.RouteEventTo(clickTarget, rightDblEvt, routeStop);
-                    if (rightDblEvt.handled) { e.Handle(); }
-                }
-            }
-            if (routedDragStarted && window.EventButton() != 1
-                    && dispatchTicket == pointerGestureTicket) {
-                Control dropTarget = inputRoot != null ? inputRoot.HitTest(x, y, pointerType) : null;
-                if (dropTarget == null) { dropTarget = routedDragSource; }
-                if (dropTarget != null && this.PointerEndpointCurrent(dropTarget, inputRoot)) {
-                    RoutedEventArgs dropEvt = new RoutedEventArgs("Drop", dropTarget, x, y, pointerType);
-                    dropEvt.modifiers = e.modifiers;
-                    dropEvt.gestureApp = this;
-                    dropEvt.gestureTicket = dispatchTicket;
-                    Control.RouteEventTo(dropTarget, dropEvt, routeStop);
-                }
-            }
-            if (pointerType == 1 && touchSlopExceeded && gestureOriginControl != null
-                    && dispatchTicket == pointerGestureTicket) {
-                int sdx = x - touchDownX;
-                int sdy = y - touchDownY;
-                if (sdx * sdx + sdy * sdy >= 30 * 30
-                        && this.PointerEndpointCurrent(gestureOriginControl, inputRoot)) {
-                    int absDx = sdx < 0 ? 0 - sdx : sdx;
-                    int absDy = sdy < 0 ? 0 - sdy : sdy;
-                    int dir = absDx >= absDy ? (sdx > 0 ? 1 : 0 - 1) : (sdy > 0 ? 2 : 0 - 2);
-                    RoutedEventArgs swipeEvt = new RoutedEventArgs("Swipe", gestureOriginControl, x, y, pointerType);
-                    swipeEvt.modifiers = e.modifiers;
-                    swipeEvt.delta = dir;
-                    swipeEvt.gestureApp = this;
-                    swipeEvt.gestureTicket = dispatchTicket;
-                    Control.RouteEventTo(gestureOriginControl, swipeEvt, routeStop);
-                }
-            }
+            this.DispatchPointerUpGestures(target, captureOwner, inputRoot, routeStop, e, x, y, pointerType, dispatchTicket);
         }
         if (dispatchTicket != pointerGestureTicket) { return true; }
         if (eventKind == 3) {
