@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Zan.Compiler.Base;
 using Zan.Compiler.Sema;
+using Zan.Compiler.Mir;
 using Zan.Compiler.Llvm;
 
 namespace Zan.Compiler.Codegen;
@@ -17,6 +18,7 @@ public class LlvmTypeMapper {
     private TypeInterner types;
     private SymbolTable symbols;
     private StringInterner interner;
+    private MirModule mirMod;
     private int pointerBits;
 
     private Dictionary<int, nint> typeCache;
@@ -37,11 +39,16 @@ public class LlvmTypeMapper {
         this.types = types;
         this.symbols = symbols;
         this.interner = interner;
+        this.mirMod = null;
         this.pointerBits = pointerSizeBytes == 4 ? 32 : 64;
         this.typeCache = new Dictionary<int, nint>();
         this.strGlobalCache = new Dictionary<string, nint>();
         this.strStructTyCache = new Dictionary<string, nint>();
         this.nextStrId = 0;
+    }
+
+    public void SetMirModule(MirModule mirMod) {
+        this.mirMod = mirMod;
     }
 
     public int PointerSizeBytes() {
@@ -110,6 +117,9 @@ public class LlvmTypeMapper {
             case TypeKind.Nullable:
                 mapped = this.MapNullableType(typeId, ti);
                 break;
+            case TypeKind.GenericInst:
+                mapped = this.MapGenericInstType(typeId, ti);
+                break;
             case TypeKind.Class:
             case TypeKind.String:
             case TypeKind.Array:
@@ -122,7 +132,6 @@ public class LlvmTypeMapper {
             case TypeKind.Func:
             case TypeKind.Task:
             case TypeKind.TypeParam:
-            case TypeKind.GenericInst:
             default:
                 mapped = this.ctx.PtrType();
                 break;
@@ -130,6 +139,59 @@ public class LlvmTypeMapper {
 
         this.typeCache[typeId] = mapped;
         return mapped;
+    }
+
+    private nint MapGenericInstType(int typeId, SemaType ti) {
+        if (this.mirMod != null) {
+            MirGenericSpec spec = this.mirMod.FindGenericSpec(typeId);
+            if (spec != null && spec.IsStruct) {
+                return this.MapGenericStructType(typeId, spec);
+            }
+        }
+        return this.ctx.PtrType();
+    }
+
+    private nint MapGenericStructType(int typeId, MirGenericSpec spec) {
+        string sName = "zan.gstruct." + Convert.ToString(spec.SpecId);
+        nint st = this.ctx.NamedStructType(sName);
+        this.typeCache[typeId] = st;
+
+        List<nint> bodyFields = new List<nint>();
+        int curOffset = 0;
+        for (int i = 0; i < spec.FieldOrder.Count; i = i + 1) {
+            int fid = spec.FieldOrder[i];
+            int fieldOff = curOffset;
+            if (!spec.FieldOffsets.TryGetValue(fid, out fieldOff)) {
+                fieldOff = curOffset;
+            }
+            int fieldTid = 0;
+            spec.FieldTypes.TryGetValue(fid, out fieldTid);
+
+            if (fieldOff > curOffset) {
+                bodyFields.Add(this.ctx.ArrayType(this.ctx.Int8Type(), (ulong)(fieldOff - curOffset)));
+                curOffset = fieldOff;
+            }
+            nint fTy = this.MapType(fieldTid);
+            if (fTy == this.ctx.VoidType()) { fTy = this.ctx.Int8Type(); }
+            bodyFields.Add(fTy);
+            int fSize = this.GetTypeSizeBytes(fieldTid);
+            curOffset = curOffset + (fSize > 0 ? fSize : 1);
+        }
+
+        int totalSize = spec.PayloadSize > 0 ? spec.PayloadSize : 1;
+        if (totalSize > curOffset) {
+            bodyFields.Add(this.ctx.ArrayType(this.ctx.Int8Type(), (ulong)(totalSize - curOffset)));
+        }
+        if (bodyFields.Count == 0) {
+            bodyFields.Add(this.ctx.Int8Type());
+        }
+
+        nint[] arr = new nint[bodyFields.Count];
+        for (int i = 0; i < bodyFields.Count; i = i + 1) {
+            arr[i] = bodyFields[i];
+        }
+        this.ctx.StructSetBody(st, arr, true);
+        return st;
     }
 
     // Maps a value struct type to an exact-size LLVM named struct matching Sema's byte layout.
@@ -199,6 +261,13 @@ public class LlvmTypeMapper {
             return this.PointerSizeBytes();
         }
         SemaType ti = this.types.GetType(typeId);
+        if (ti.Kind == TypeKind.GenericInst && this.mirMod != null) {
+            MirGenericSpec spec = this.mirMod.FindGenericSpec(typeId);
+            if (spec != null && spec.IsStruct) {
+                return spec.PayloadSize > 0 ? spec.PayloadSize : 1;
+            }
+            return this.PointerSizeBytes();
+        }
         if (ti.SizeBytes > 0) {
             return ti.SizeBytes;
         }
@@ -211,6 +280,12 @@ public class LlvmTypeMapper {
     }
 
     public int GetClassPayloadSize(int classTypeId, int classSymId) {
+        if (classTypeId > 0 && this.mirMod != null) {
+            MirGenericSpec spec = this.mirMod.FindGenericSpec(classTypeId);
+            if (spec != null && !spec.IsStruct) {
+                return spec.PayloadSize > 0 ? spec.PayloadSize : 8;
+            }
+        }
         if (classTypeId > 0 && this.types != null) {
             SemaType ti = this.types.GetType(classTypeId);
             if (ti.PayloadSize > 0) {
@@ -297,15 +372,29 @@ public class LlvmTypeMapper {
     public bool IsPointerLikeType(int typeId) {
         if (typeId <= 0 || this.types == null) { return true; }
         TypeKind k = this.types.GetType(typeId).Kind;
+        if (k == TypeKind.GenericInst) {
+            return !this.IsStructValueType(typeId);
+        }
         return k == TypeKind.Class || k == TypeKind.String || k == TypeKind.Array ||
                k == TypeKind.Interface || k == TypeKind.Object || k == TypeKind.Delegate ||
                k == TypeKind.Ptr || k == TypeKind.Ref || k == TypeKind.Null ||
-               k == TypeKind.Func || k == TypeKind.Task || k == TypeKind.GenericInst;
+               k == TypeKind.Func || k == TypeKind.Task;
     }
 
     public bool IsStructValueType(int typeId) {
         if (typeId <= 0 || this.types == null) { return false; }
-        return this.types.GetType(typeId).Kind == TypeKind.Struct;
+        SemaType ti = this.types.GetType(typeId);
+        if (ti.Kind == TypeKind.Struct) { return true; }
+        if (ti.Kind == TypeKind.GenericInst) {
+            if (this.mirMod != null) {
+                MirGenericSpec spec = this.mirMod.FindGenericSpec(typeId);
+                if (spec != null) { return spec.IsStruct; }
+            }
+            if (ti.SymId > 0 && this.symbols != null) {
+                return this.symbols.GetSymbol(ti.SymId).Kind == SymbolKind.Struct;
+            }
+        }
+        return false;
     }
 
     public bool IsRefType(int typeId) {

@@ -1,0 +1,157 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+// AST free-variable capture analyzer for lambda expressions.
+public class MirCaptureAnalyzer {
+    public List<int> CapturedSyms;
+    public bool CapturesThis;
+
+    private AstArena arena;
+    private SemaResult sema;
+    private Dictionary<int, int> outerSymToLocal;
+    private Dictionary<int, int> outerCaptureOffsets;
+    private int curThisLocal;
+    private HashSet<int> lambdaDeclaredSyms;
+    private HashSet<int> capturedSet;
+
+    public MirCaptureAnalyzer(
+        AstArena arena,
+        SemaResult sema,
+        Dictionary<int, int> outerSymToLocal,
+        Dictionary<int, int> outerCaptureOffsets,
+        int curThisLocal
+    ) {
+        this.arena = arena;
+        this.sema = sema;
+        this.outerSymToLocal = outerSymToLocal;
+        this.outerCaptureOffsets = outerCaptureOffsets;
+        this.curThisLocal = curThisLocal;
+        this.CapturedSyms = new List<int>();
+        this.CapturesThis = false;
+        this.lambdaDeclaredSyms = new HashSet<int>();
+        this.capturedSet = new HashSet<int>();
+    }
+
+    public void AnalyzeLambda(int lambdaNodeId) {
+        if (lambdaNodeId < 0) { return; }
+        AstNode n = this.arena.GetNode(lambdaNodeId);
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int pNode = this.arena.GetChild(lambdaNodeId, i);
+            int pSym = this.sema.GetNodeSymbol(pNode);
+            if (pSym > 0) {
+                this.lambdaDeclaredSyms.Add(pSym);
+            }
+        }
+        this.WalkNode(n.A);
+    }
+
+    private void WalkNode(int nodeId) {
+        if (nodeId < 0) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+
+        switch (n.Kind) {
+            case AstKind.VarDecl: {
+                int sym = this.sema.GetNodeSymbol(nodeId);
+                if (sym > 0) {
+                    this.lambdaDeclaredSyms.Add(sym);
+                }
+                this.WalkNode(n.B);
+                return;
+            }
+            case AstKind.ForeachStmt: {
+                int sym = this.sema.GetNodeSymbol(nodeId);
+                if (sym > 0) {
+                    this.lambdaDeclaredSyms.Add(sym);
+                }
+                this.WalkNode(n.B);
+                this.WalkNode(n.C);
+                return;
+            }
+            case AstKind.CatchClause: {
+                int sym = this.sema.GetNodeSymbol(nodeId);
+                if (sym > 0) {
+                    this.lambdaDeclaredSyms.Add(sym);
+                }
+                this.WalkNode(n.B);
+                this.WalkNode(n.C);
+                return;
+            }
+            case AstKind.IsExpr: {
+                int sym = this.sema.GetNodeSymbol(nodeId);
+                if (sym > 0) {
+                    this.lambdaDeclaredSyms.Add(sym);
+                }
+                this.WalkNode(n.A);
+                return;
+            }
+            case AstKind.ThisExpr:
+            case AstKind.BaseExpr: {
+                if (this.curThisLocal >= 0) {
+                    this.CapturesThis = true;
+                }
+                return;
+            }
+            case AstKind.Ident: {
+                int sym = this.sema.GetNodeSymbol(nodeId);
+                if (sym <= 0 || this.lambdaDeclaredSyms.Contains(sym)) {
+                    return;
+                }
+                bool isOuterLocal = (this.outerSymToLocal != null && this.outerSymToLocal.ContainsKey(sym)) ||
+                                    (this.outerCaptureOffsets != null && this.outerCaptureOffsets.ContainsKey(sym));
+                if (isOuterLocal) {
+                    if (this.capturedSet.Add(sym)) {
+                        this.CapturedSyms.Add(sym);
+                    }
+                    return;
+                }
+                Symbol s = this.sema.Symbols.GetSymbol(sym);
+                if (s.IsValid() && !s.IsStatic() &&
+                    (s.Kind == SymbolKind.Field || s.Kind == SymbolKind.Property || s.Kind == SymbolKind.Method) &&
+                    this.curThisLocal >= 0) {
+                    this.CapturesThis = true;
+                }
+                return;
+            }
+            case AstKind.Call: {
+                int sym = this.sema.GetNodeSymbol(nodeId);
+                if (sym > 0 && n.A >= 0 && this.arena.GetNode(n.A).Kind == AstKind.Ident) {
+                    Symbol cs = this.sema.Symbols.GetSymbol(sym);
+                    if (cs.IsValid() && !cs.IsStatic() && this.curThisLocal >= 0) {
+                        this.CapturesThis = true;
+                    }
+                }
+                this.WalkNode(n.A);
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    this.WalkNode(this.arena.GetChild(nodeId, i));
+                }
+                return;
+            }
+            case AstKind.LambdaExpr: {
+                // Nested lambda: mark its params as declared in inner scope, then walk its body.
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    int pSym = this.sema.GetNodeSymbol(this.arena.GetChild(nodeId, i));
+                    if (pSym > 0) {
+                        this.lambdaDeclaredSyms.Add(pSym);
+                    }
+                }
+                this.WalkNode(n.A);
+                return;
+            }
+            default: {
+                this.WalkNode(n.A);
+                this.WalkNode(n.B);
+                this.WalkNode(n.C);
+                this.WalkNode(n.D);
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    this.WalkNode(this.arena.GetChild(nodeId, i));
+                }
+                return;
+            }
+        }
+    }
+}

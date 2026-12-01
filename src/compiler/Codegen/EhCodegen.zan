@@ -1,0 +1,171 @@
+using System;
+using Zan.Compiler.Llvm;
+
+namespace Zan.Compiler.Codegen;
+
+// Emits lightweight cross-platform SJLJ exception handling frames, try/catch entry,
+// frame pop, and throw/unwind dispatch backed by CoreEh.zan TLS exception storage.
+public class EhCodegen {
+    // 68 x i64 = 544 bytes:
+    //   [+0..+7]   ptr prev (link to enclosing EhFrame)
+    //   [+8..+15]  i64 reserved alignment pad
+    //   [+16..+527] 512-byte 16-byte-aligned jmp_buf (covers Win64/SysV/ARM64 jmp_buf)
+    private const ulong FrameU64Count = 68UL;
+    private const ulong JmpBufOffset = 16UL;
+
+    private LlvmContext ctx;
+    private LlvmModule mod;
+    private RuntimeDeclTable rt;
+    private bool isWindows;
+
+    private nint topGlobal;
+    private nint throwFnVal;
+    private nint throwFnTy;
+
+    public EhCodegen(LlvmContext ctx, LlvmModule mod, RuntimeDeclTable rt, bool isWindows) {
+        this.ctx = ctx;
+        this.mod = mod;
+        this.rt = rt;
+        this.isWindows = isWindows;
+        this.topGlobal = 0;
+        this.throwFnVal = 0;
+        this.throwFnTy = 0;
+    }
+
+    public void EnsureGlobalsAndHelpers(LlvmBuilder builder) {
+        if (this.topGlobal == 0) {
+            this.topGlobal = this.mod.AddGlobal(this.ctx.PtrType(), "zan_eh_top");
+            this.mod.SetInitializer(this.topGlobal, this.ctx.ConstPointerNull(this.ctx.PtrType()));
+            this.mod.SetLinkage(this.topGlobal, LlvmLinkage.Internal);
+            this.mod.SetAlignment(this.topGlobal, 8U);
+        }
+
+        if (this.throwFnVal == 0) {
+            nint[] parms = new nint[1];
+            parms[0] = this.ctx.PtrType();
+            this.throwFnTy = this.ctx.FunctionType(this.ctx.VoidType(), parms, false);
+            this.throwFnVal = this.mod.AddFunction("zan_rt_eh_throw", this.throwFnTy);
+            this.mod.SetLinkage(this.throwFnVal, LlvmLinkage.Internal);
+            this.EmitThrowHelperBody(builder);
+        }
+    }
+
+    private void EmitThrowHelperBody(LlvmBuilder builder) {
+        nint entryBb = this.mod.AppendBasicBlock(this.throwFnVal, "entry");
+        nint jmpBb = this.mod.AppendBasicBlock(this.throwFnVal, "do.longjmp");
+        nint panicBb = this.mod.AppendBasicBlock(this.throwFnVal, "do.panic");
+
+        builder.PositionAtEnd(entryBb);
+        nint excPtr = this.mod.GetParam(this.throwFnVal, 0U);
+
+        // Save active exception object into CoreEh TLS (retains exc).
+        nint setTy = 0;
+        nint setFn = this.rt.GetEhCurrentSet(out setTy);
+        nint[] setArgs = new nint[1];
+        setArgs[0] = excPtr;
+        builder.BuildCall2(setTy, setFn, setArgs, "");
+
+        // Inspect top of SJLJ handler stack.
+        nint top = builder.BuildLoad2(this.ctx.PtrType(), this.topGlobal, "eh.top");
+        nint hasTop = builder.BuildICmp(
+            LlvmIntPredicate.Ne,
+            top,
+            this.ctx.ConstPointerNull(this.ctx.PtrType()),
+            "eh.has"
+        );
+        builder.BuildCondBr(hasTop, jmpBb, panicBb);
+
+        // Pop top frame and longjmp into its 16-byte-aligned jmp_buf at [+16].
+        builder.PositionAtEnd(jmpBb);
+        nint prev = builder.BuildLoad2(this.ctx.PtrType(), top, "eh.prev");
+        builder.BuildStore(prev, this.topGlobal);
+
+        nint[] jbIdx = new nint[1];
+        jbIdx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), JmpBufOffset, false);
+        nint jmpBuf = builder.BuildInBoundsGep2(this.ctx.Int8Type(), top, jbIdx, "eh.jb");
+
+        nint ljTy = 0;
+        nint ljFn = this.rt.GetLongjmp(out ljTy);
+        nint[] ljArgs = new nint[2];
+        ljArgs[0] = jmpBuf;
+        ljArgs[1] = this.ctx.ConstInt(this.ctx.Int32Type(), 1UL, false);
+        builder.BuildCall2(ljTy, ljFn, ljArgs, "");
+        builder.BuildUnreachable();
+
+        // No active try frame -> report unhandled exception and abort.
+        builder.PositionAtEnd(panicBb);
+        nint panicTy = 0;
+        nint panicFn = this.rt.GetEhPanicUnhandled(out panicTy);
+        nint[] pArgs = new nint[1];
+        pArgs[0] = excPtr;
+        builder.BuildCall2(panicTy, panicFn, pArgs, "");
+        builder.BuildUnreachable();
+    }
+
+    // Allocates one 16-byte-aligned EhFrame in the active function's entry block.
+    public nint EmitAllocFrame(LlvmBuilder builder, int slotIdx) {
+        nint arrTy = this.ctx.ArrayType(this.ctx.Int64Type(), FrameU64Count);
+        string rawName = "eh.raw." + Convert.ToString(slotIdx);
+        nint raw = builder.BuildAlloca(arrTy, rawName);
+        builder.SetAlignment(raw, 16U);
+
+        // Explicitly round up to a 16-byte boundary so Win64 XMM6-XMM15 movaps is always safe.
+        nint i64Ty = this.ctx.Int64Type();
+        nint pInt = builder.BuildPtrToInt(raw, i64Ty, "eh.p");
+        nint pAdd = builder.BuildAdd(pInt, this.ctx.ConstInt(i64Ty, 15UL, false), "eh.a");
+        nint mask = this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFF0UL, false);
+        nint pAligned = builder.BuildAnd(pAdd, mask, "eh.m");
+        return builder.BuildIntToPtr(pAligned, this.ctx.PtrType(), "eh.frame." + Convert.ToString(slotIdx));
+    }
+
+    // Pushes frame onto @zan_eh_top, invokes _setjmp/setjmp, and branches to tryBodyBb (0) or unwindBb (!=0).
+    public void EmitTryEnter(LlvmBuilder builder, nint framePtr, nint tryBodyBb, nint unwindBb) {
+        nint prev = builder.BuildLoad2(this.ctx.PtrType(), this.topGlobal, "eh.prev");
+        nint stPrev = builder.BuildStore(prev, framePtr);
+        builder.SetVolatile(stPrev, true);
+        nint stTop = builder.BuildStore(framePtr, this.topGlobal);
+        builder.SetVolatile(stTop, true);
+
+        nint[] jbIdx = new nint[1];
+        jbIdx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), JmpBufOffset, false);
+        nint jmpBuf = builder.BuildInBoundsGep2(this.ctx.Int8Type(), framePtr, jbIdx, "eh.jb");
+
+        nint sjTy = 0;
+        nint sjFn = this.rt.GetSetjmp(this.isWindows, out sjTy);
+        nint rc = 0;
+        if (this.isWindows) {
+            nint[] sjArgs = new nint[2];
+            sjArgs[0] = jmpBuf;
+            sjArgs[1] = this.ctx.ConstPointerNull(this.ctx.PtrType());
+            rc = builder.BuildCall2(sjTy, sjFn, sjArgs, "eh.sj");
+        } else {
+            nint[] sjArgs = new nint[1];
+            sjArgs[0] = jmpBuf;
+            rc = builder.BuildCall2(sjTy, sjFn, sjArgs, "eh.sj");
+        }
+
+        nint isThrown = builder.BuildICmp(
+            LlvmIntPredicate.Ne,
+            rc,
+            this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false),
+            "eh.thrown"
+        );
+        builder.BuildCondBr(isThrown, unwindBb, tryBodyBb);
+    }
+
+    // Restores @zan_eh_top = frame->prev on normal exit or early return/break/continue from try.
+    public void EmitEhPop(LlvmBuilder builder, nint framePtr) {
+        nint prev = builder.BuildLoad2(this.ctx.PtrType(), framePtr, "eh.pop.prev");
+        builder.SetVolatile(prev, true);
+        nint st = builder.BuildStore(prev, this.topGlobal);
+        builder.SetVolatile(st, true);
+    }
+
+    // Invokes @zan_rt_eh_throw(excPtr) and terminates the current block with unreachable.
+    public void EmitThrow(LlvmBuilder builder, nint excPtr) {
+        nint[] args = new nint[1];
+        args[0] = excPtr != 0 ? excPtr : this.ctx.ConstPointerNull(this.ctx.PtrType());
+        builder.BuildCall2(this.throwFnTy, this.throwFnVal, args, "");
+        builder.BuildUnreachable();
+    }
+}

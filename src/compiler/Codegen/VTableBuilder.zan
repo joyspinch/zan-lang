@@ -1,0 +1,919 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+using Zan.Compiler.Mir;
+using Zan.Compiler.Llvm;
+
+namespace Zan.Compiler.Codegen;
+
+// Builds read-only global VTable & Interface Dispatch Tables and emits O(1) RTTI
+// lookup helpers for virtual dispatch, interface calls, and runtime `is`/`as` checks.
+//
+// Global VTable struct layout (naturally 8-byte aligned):
+//   [+0]   i64 type_id          (SymId for regular classes; 0x00100000 + SpecId for generic specs)
+//   [+8]   ptr base_vtable_ptr  (pointer to parent class VTable global, or null)
+//   [+16]  i64 iface_count      (number of implemented interfaces)
+//   [+24]  ptr iface_table_ptr  (pointer to [iface_count x { i64 iface_id, ptr itable_ptr }])
+//   [+32+] [N x ptr] vmethods   (virtual method function pointers indexed by SlotIndex)
+public class VTableBuilder {
+    private const ulong VMethodTableOffset = 32UL;
+
+    private LlvmContext ctx;
+    private LlvmModule mod;
+    private MirModule mir;
+    private LlvmTypeMapper mapper;
+    private nint[] funcVals;
+
+    private Dictionary<int, nint> classVTables;
+    private Dictionary<int, nint> classVTableTypes;
+    private Dictionary<int, int> classSlotCounts;
+    private Dictionary<int, bool> classHasVptrAtZero;
+    private Dictionary<int, nint> specVTables;
+    private Dictionary<int, nint> specVTableTypes;
+
+    private int directTableLen;
+    private nint directRttiGlobal;
+    private nint directRttiTy;
+    private int genericTableLen;
+    private nint genericRttiGlobal;
+    private nint genericRttiTy;
+
+    private nint fnGetVTable;
+    private nint fnGetVTableTy;
+    private nint fnIsClass;
+    private nint fnIsClassTy;
+    private nint fnIsIface;
+    private nint fnIsIfaceTy;
+    private nint fnIfaceLookup;
+    private nint fnIfaceLookupTy;
+
+    public VTableBuilder(
+        LlvmContext ctx,
+        LlvmModule mod,
+        MirModule mir,
+        LlvmTypeMapper mapper,
+        nint[] funcVals
+    ) {
+        this.ctx = ctx;
+        this.mod = mod;
+        this.mir = mir;
+        this.mapper = mapper;
+        this.funcVals = funcVals != null ? funcVals : new nint[0];
+
+        this.classVTables = new Dictionary<int, nint>();
+        this.classVTableTypes = new Dictionary<int, nint>();
+        this.classSlotCounts = new Dictionary<int, int>();
+        this.classHasVptrAtZero = new Dictionary<int, bool>();
+        this.specVTables = new Dictionary<int, nint>();
+        this.specVTableTypes = new Dictionary<int, nint>();
+
+        this.directTableLen = 0;
+        this.directRttiGlobal = 0;
+        this.directRttiTy = 0;
+        this.genericTableLen = 0;
+        this.genericRttiGlobal = 0;
+        this.genericRttiTy = 0;
+
+        this.fnGetVTable = 0;
+        this.fnGetVTableTy = 0;
+        this.fnIsClass = 0;
+        this.fnIsClassTy = 0;
+        this.fnIsIface = 0;
+        this.fnIsIfaceTy = 0;
+        this.fnIfaceLookup = 0;
+        this.fnIfaceLookupTy = 0;
+    }
+
+    public void BuildAll(LlvmBuilder builder) {
+        if (this.mir == null || this.mir.Symbols == null) {
+            return;
+        }
+
+        // Phase 1: Declare all class & generic-spec VTable globals so base pointers resolve cleanly.
+        int symCount = this.mir.Symbols.SymbolCount();
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            Symbol sym = this.mir.Symbols.GetSymbol(sid);
+            if (sym.Kind != SymbolKind.Class) { continue; }
+            if (MirGenericBuilder.IsGenericTemplate(this.mir.Symbols, sid, 0)) { continue; }
+
+            int slots = this.ComputeTotalVirtualSlots(sid);
+            this.classSlotCounts[sid] = slots;
+            this.classHasVptrAtZero[sid] = this.ComputeHasVptrAtZero(sid);
+
+            nint vtTy = this.MakeVTableStructType(slots);
+            nint glob = this.mod.AddGlobal(vtTy, "zan_vtable_c" + Convert.ToString(sid));
+            this.mod.SetGlobalConstant(glob, true);
+            this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+            this.mod.SetAlignment(glob, 8U);
+            this.classVTables[sid] = glob;
+            this.classVTableTypes[sid] = vtTy;
+        }
+
+        for (int i = 0; i < this.mir.GenericSpecs.Count; i = i + 1) {
+            MirGenericSpec spec = this.mir.GenericSpecs[i];
+            if (spec.IsStruct) { continue; }
+            nint vtTy = this.MakeVTableStructType(0);
+            nint glob = this.mod.AddGlobal(vtTy, "zan_vtable_g" + Convert.ToString(spec.SpecId));
+            this.mod.SetGlobalConstant(glob, true);
+            this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+            this.mod.SetAlignment(glob, 8U);
+            this.specVTables[spec.SpecId] = glob;
+            this.specVTableTypes[spec.SpecId] = vtTy;
+        }
+
+        // Phase 2: Populate VTable initializers (base pointer, interface tables, virtual slots).
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            nint glob = 0;
+            if (!this.classVTables.TryGetValue(sid, out glob)) { continue; }
+            this.PopulateClassVTable(sid, glob);
+        }
+
+        for (int i = 0; i < this.mir.GenericSpecs.Count; i = i + 1) {
+            MirGenericSpec spec = this.mir.GenericSpecs[i];
+            if (spec.IsStruct) { continue; }
+            nint glob = 0;
+            if (!this.specVTables.TryGetValue(spec.SpecId, out glob)) { continue; }
+            this.PopulateSpecVTable(spec, glob);
+        }
+
+        // Phase 3: Emit O(1) direct RTTI lookup tables and runtime dispatch helpers.
+        this.EmitRttiTables(symCount);
+        this.EmitHelperFunctions(builder);
+    }
+
+    public bool HasVptrAtZero(int classSymId) {
+        bool res = false;
+        if (classSymId > 0 && this.classHasVptrAtZero.TryGetValue(classSymId, out res)) {
+            return res;
+        }
+        return false;
+    }
+
+    public nint GetClassVTableGlobal(int classSymId) {
+        nint glob = 0;
+        if (classSymId > 0 && this.classVTables.TryGetValue(classSymId, out glob)) {
+            return glob;
+        }
+        return 0;
+    }
+
+    public nint GetSpecVTableGlobal(int specId) {
+        nint glob = 0;
+        if (specId > 0 && this.specVTables.TryGetValue(specId, out glob)) {
+            return glob;
+        }
+        return 0;
+    }
+
+    // Returns deterministic 0-based method slot index inside an interface declaration.
+    public int GetInterfaceMethodSlot(int ifaceSymId, int methodSymId) {
+        if (ifaceSymId <= 0 || methodSymId <= 0 || this.mir.Symbols == null) {
+            return 0;
+        }
+        List<int> methods = this.CollectInterfaceMethods(ifaceSymId);
+        for (int i = 0; i < methods.Count; i = i + 1) {
+            if (methods[i] == methodSymId) {
+                return i;
+            }
+        }
+        return 0;
+    }
+
+    // Loads virtual method pointer for `vtableSlot` from `objPtr`.
+    // Uses direct [+0] vptr load when static class layout guarantees vptr at offset 0,
+    // otherwise uses O(1) ARC header RTTI lookup so non-polymorphic bases remain safe.
+    public nint EmitLoadVirtualMethodPtr(LlvmBuilder builder, nint objPtr, int receiverTypeId, int vtableSlot) {
+        nint vtPtr = 0;
+        if (receiverTypeId > 0 && this.mir.Types != null) {
+            SemaType rti = this.mir.Types.GetType(receiverTypeId);
+            if (rti.Kind == TypeKind.Class && this.HasVptrAtZero(rti.SymId)) {
+                vtPtr = builder.BuildLoad2(this.ctx.PtrType(), objPtr, "vptr");
+            }
+        }
+        if (vtPtr == 0) {
+            nint[] args = new nint[1];
+            args[0] = objPtr;
+            vtPtr = builder.BuildCall2(this.fnGetVTableTy, this.fnGetVTable, args, "vt.hdr");
+        }
+
+        ulong byteOff = VMethodTableOffset + ((ulong)vtableSlot * 8UL);
+        nint[] idx = new nint[1];
+        idx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), byteOff, false);
+        nint slotPtr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), vtPtr, idx, "vslot.ptr");
+        return builder.BuildLoad2(this.ctx.PtrType(), slotPtr, "vfn");
+    }
+
+    // Loads interface method implementation pointer for (objPtr, ifaceSymId, methodSymId).
+    public nint EmitLoadInterfaceMethodPtr(LlvmBuilder builder, nint objPtr, int ifaceSymId, int methodSymId) {
+        int slot = this.GetInterfaceMethodSlot(ifaceSymId, methodSymId);
+        nint[] args = new nint[3];
+        args[0] = objPtr;
+        args[1] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)ifaceSymId, false);
+        args[2] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)slot, false);
+        return builder.BuildCall2(this.fnIfaceLookupTy, this.fnIfaceLookup, args, "ifn");
+    }
+
+    // Emits runtime `obj is T` returning an i8 boolean (0 or 1).
+    public nint EmitIsInst(LlvmBuilder builder, nint objPtr, int targetTypeId) {
+        if (objPtr == 0) {
+            return this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false);
+        }
+        if (targetTypeId <= 0 || this.mir.Types == null || targetTypeId == this.mir.Types.TypeObject) {
+            nint nn = builder.BuildICmp(
+                LlvmIntPredicate.Ne,
+                objPtr,
+                this.ctx.ConstPointerNull(this.ctx.PtrType()),
+                "is.nn"
+            );
+            return builder.BuildZExt(nn, this.ctx.Int8Type(), "is.b");
+        }
+
+        SemaType ti = this.mir.Types.GetType(targetTypeId);
+        if (ti.Kind == TypeKind.Class && ti.SymId > 0) {
+            nint[] args = new nint[2];
+            args[0] = objPtr;
+            args[1] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)ti.SymId, false);
+            return builder.BuildCall2(this.fnIsClassTy, this.fnIsClass, args, "is.cls");
+        }
+        if (ti.Kind == TypeKind.GenericInst) {
+            MirGenericSpec spec = this.mir.FindGenericSpec(targetTypeId);
+            if (spec != null && !spec.IsStruct) {
+                nint[] args = new nint[2];
+                args[0] = objPtr;
+                args[1] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)spec.SiteId, false);
+                return builder.BuildCall2(this.fnIsClassTy, this.fnIsClass, args, "is.gcls");
+            }
+        }
+        if (ti.Kind == TypeKind.Interface && ti.SymId > 0) {
+            nint[] args = new nint[2];
+            args[0] = objPtr;
+            args[1] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)ti.SymId, false);
+            return builder.BuildCall2(this.fnIsIfaceTy, this.fnIsIface, args, "is.iface");
+        }
+
+        nint nonNull = builder.BuildICmp(
+            LlvmIntPredicate.Ne,
+            objPtr,
+            this.ctx.ConstPointerNull(this.ctx.PtrType()),
+            "is.nn"
+        );
+        return builder.BuildZExt(nonNull, this.ctx.Int8Type(), "is.b");
+    }
+
+    // Emits runtime `obj as T`: returns `objPtr` if compatible, else `null`.
+    public nint EmitAsInst(LlvmBuilder builder, nint objPtr, int targetTypeId) {
+        if (objPtr == 0) {
+            return this.ctx.ConstPointerNull(this.ctx.PtrType());
+        }
+        if (targetTypeId <= 0 || this.mir.Types == null || targetTypeId == this.mir.Types.TypeObject) {
+            return objPtr;
+        }
+        SemaType ti = this.mir.Types.GetType(targetTypeId);
+        bool needsCheck = ti.Kind == TypeKind.Class || ti.Kind == TypeKind.Interface ||
+                          (ti.Kind == TypeKind.GenericInst && !this.mapper.IsStructValueType(targetTypeId));
+        if (!needsCheck) {
+            return objPtr;
+        }
+
+        nint okI8 = this.EmitIsInst(builder, objPtr, targetTypeId);
+        nint okI1 = builder.BuildICmp(
+            LlvmIntPredicate.Ne,
+            okI8,
+            this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false),
+            "as.ok"
+        );
+        return builder.BuildSelect(okI1, objPtr, this.ctx.ConstPointerNull(this.ctx.PtrType()), "as.res");
+    }
+
+    // ---- Internal VTable Construction ----
+
+    private nint MakeVTableStructType(int numSlots) {
+        int fieldCount = numSlots > 0 ? 5 : 4;
+        nint[] fields = new nint[fieldCount];
+        fields[0] = this.ctx.Int64Type();
+        fields[1] = this.ctx.PtrType();
+        fields[2] = this.ctx.Int64Type();
+        fields[3] = this.ctx.PtrType();
+        if (numSlots > 0) {
+            fields[4] = this.ctx.ArrayType(this.ctx.PtrType(), (ulong)numSlots);
+        }
+        return this.ctx.StructType(fields, false);
+    }
+
+    private bool ComputeHasVptrAtZero(int classSymId) {
+        Symbol cls = this.mir.Symbols.GetSymbol(classSymId);
+        if ((cls.ExtraFlags & SymExtraFlags.HasVptr()) == 0) {
+            return false;
+        }
+        int ptrSize = this.mapper.PointerSizeBytes();
+        int payload = this.mapper.GetClassPayloadSize(cls.TypeId, classSymId);
+        if (payload < ptrSize) {
+            return false;
+        }
+
+        // Verify no instance field across the entire inheritance chain occupies bytes [0..ptrSize-1].
+        int cur = classSymId;
+        int guard = 0;
+        while (cur > 0 && guard < 64) {
+            int mCount = this.mir.Symbols.GetMemberCount(cur);
+            for (int i = 0; i < mCount; i = i + 1) {
+                Symbol ms = this.mir.Symbols.GetSymbol(this.mir.Symbols.GetMember(cur, i));
+                if (ms.Kind == SymbolKind.Field && !ms.IsStatic() && ms.SlotIndex >= 0 && ms.SlotIndex < ptrSize) {
+                    return false;
+                }
+            }
+            cur = this.mir.Symbols.GetSymbol(cur).BaseSymId;
+            guard = guard + 1;
+        }
+        return true;
+    }
+
+    private int ComputeTotalVirtualSlots(int classSymId) {
+        int maxSlot = -1;
+        int cur = classSymId;
+        int guard = 0;
+        while (cur > 0 && guard < 64) {
+            int mCount = this.mir.Symbols.GetMemberCount(cur);
+            for (int i = 0; i < mCount; i = i + 1) {
+                Symbol ms = this.mir.Symbols.GetSymbol(this.mir.Symbols.GetMember(cur, i));
+                if (ms.Kind == SymbolKind.Method && ms.SlotIndex > maxSlot) {
+                    maxSlot = ms.SlotIndex;
+                }
+            }
+            cur = this.mir.Symbols.GetSymbol(cur).BaseSymId;
+            guard = guard + 1;
+        }
+        return maxSlot + 1;
+    }
+
+    private void PopulateClassVTable(int classSymId, nint glob) {
+        Symbol cls = this.mir.Symbols.GetSymbol(classSymId);
+        nint baseVt = this.ctx.ConstPointerNull(this.ctx.PtrType());
+        if (cls.BaseSymId > 0) {
+            nint foundBase = 0;
+            if (this.classVTables.TryGetValue(cls.BaseSymId, out foundBase)) {
+                baseVt = foundBase;
+            }
+        }
+
+        // Collect all implemented interfaces transitively (class hierarchy + interface hierarchy).
+        List<int> ifaces = this.CollectAllImplementedInterfaces(classSymId);
+        nint ifaceTablePtr = this.ctx.ConstPointerNull(this.ctx.PtrType());
+        if (ifaces.Count > 0) {
+            ifaceTablePtr = this.EmitInterfaceTableForClass(classSymId, ifaces);
+        }
+
+        int numSlots = 0;
+        this.classSlotCounts.TryGetValue(classSymId, out numSlots);
+
+        int fieldCount = numSlots > 0 ? 5 : 4;
+        nint[] fields = new nint[fieldCount];
+        fields[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)classSymId, false);
+        fields[1] = baseVt;
+        fields[2] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)ifaces.Count, false);
+        fields[3] = ifaceTablePtr;
+
+        if (numSlots > 0) {
+            nint[] slotFns = this.BuildVirtualSlotArray(classSymId, numSlots);
+            fields[4] = this.ctx.ConstArray(this.ctx.PtrType(), slotFns);
+        }
+
+        nint init = this.ctx.ConstStruct(fields, false);
+        this.mod.SetInitializer(glob, init);
+    }
+
+    private void PopulateSpecVTable(MirGenericSpec spec, nint glob) {
+        nint baseVt = this.ctx.ConstPointerNull(this.ctx.PtrType());
+        if (spec.TemplateSymId > 0) {
+            Symbol tmpl = this.mir.Symbols.GetSymbol(spec.TemplateSymId);
+            if (tmpl.BaseSymId > 0) {
+                nint foundBase = 0;
+                if (this.classVTables.TryGetValue(tmpl.BaseSymId, out foundBase)) {
+                    baseVt = foundBase;
+                }
+            }
+        }
+
+        nint[] fields = new nint[4];
+        fields[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)spec.SiteId, false);
+        fields[1] = baseVt;
+        fields[2] = this.ctx.ConstInt(this.ctx.Int64Type(), 0UL, false);
+        fields[3] = this.ctx.ConstPointerNull(this.ctx.PtrType());
+        nint init = this.ctx.ConstStruct(fields, false);
+        this.mod.SetInitializer(glob, init);
+    }
+
+    private nint[] BuildVirtualSlotArray(int classSymId, int numSlots) {
+        nint nullPtr = this.ctx.ConstPointerNull(this.ctx.PtrType());
+        nint[] slotFns = new nint[numSlots];
+        for (int i = 0; i < numSlots; i = i + 1) {
+            slotFns[i] = nullPtr;
+        }
+
+        // Collect inheritance chain from derived up to root, then iterate root -> derived so overrides win.
+        List<int> chain = new List<int>();
+        int cur = classSymId;
+        int guard = 0;
+        while (cur > 0 && guard < 64) {
+            chain.Add(cur);
+            cur = this.mir.Symbols.GetSymbol(cur).BaseSymId;
+            guard = guard + 1;
+        }
+
+        for (int c = chain.Count - 1; c >= 0; c = c - 1) {
+            int cid = chain[c];
+            int mCount = this.mir.Symbols.GetMemberCount(cid);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mid = this.mir.Symbols.GetMember(cid, i);
+                Symbol ms = this.mir.Symbols.GetSymbol(mid);
+                if (ms.Kind != SymbolKind.Method || ms.SlotIndex < 0 || ms.SlotIndex >= numSlots) {
+                    continue;
+                }
+                int fid = this.mir.LookupFuncBySym(mid);
+                if (fid >= 0 && fid < this.funcVals.Length && this.funcVals[fid] != 0) {
+                    slotFns[ms.SlotIndex] = this.funcVals[fid];
+                }
+            }
+        }
+        return slotFns;
+    }
+
+    private List<int> CollectAllImplementedInterfaces(int classSymId) {
+        List<int> result = new List<int>();
+        Dictionary<int, bool> seen = new Dictionary<int, bool>();
+
+        int cur = classSymId;
+        int guard = 0;
+        while (cur > 0 && guard < 64) {
+            int iCount = this.mir.Symbols.GetInterfaceCount(cur);
+            for (int i = 0; i < iCount; i = i + 1) {
+                int iTid = this.mir.Symbols.GetInterface(cur, i);
+                int iSym = iTid > 0 ? this.mir.Types.GetType(iTid).SymId : 0;
+                this.AddInterfaceTransitive(iSym, seen, result);
+            }
+            cur = this.mir.Symbols.GetSymbol(cur).BaseSymId;
+            guard = guard + 1;
+        }
+        return result;
+    }
+
+    private void AddInterfaceTransitive(int ifaceSymId, Dictionary<int, bool> seen, List<int> result) {
+        if (ifaceSymId <= 0 || seen.ContainsKey(ifaceSymId)) {
+            return;
+        }
+        seen[ifaceSymId] = true;
+        result.Add(ifaceSymId);
+
+        int subCount = this.mir.Symbols.GetInterfaceCount(ifaceSymId);
+        for (int i = 0; i < subCount; i = i + 1) {
+            int subTid = this.mir.Symbols.GetInterface(ifaceSymId, i);
+            int subSym = subTid > 0 ? this.mir.Types.GetType(subTid).SymId : 0;
+            this.AddInterfaceTransitive(subSym, seen, result);
+        }
+    }
+
+    private List<int> CollectInterfaceMethods(int ifaceSymId) {
+        List<int> methods = new List<int>();
+        int mCount = this.mir.Symbols.GetMemberCount(ifaceSymId);
+        for (int i = 0; i < mCount; i = i + 1) {
+            int mid = this.mir.Symbols.GetMember(ifaceSymId, i);
+            Symbol ms = this.mir.Symbols.GetSymbol(mid);
+            if (ms.Kind == SymbolKind.Method && !ms.IsStatic()) {
+                methods.Add(mid);
+            }
+        }
+        return methods;
+    }
+
+    private nint EmitInterfaceTableForClass(int classSymId, List<int> ifaces) {
+        nint[] entryFields = new nint[2];
+        entryFields[0] = this.ctx.Int64Type();
+        entryFields[1] = this.ctx.PtrType();
+        nint entryTy = this.ctx.StructType(entryFields, false);
+
+        nint[] entryVals = new nint[ifaces.Count];
+        for (int i = 0; i < ifaces.Count; i = i + 1) {
+            int ifaceSymId = ifaces[i];
+            nint itablePtr = this.EmitSingleITable(classSymId, ifaceSymId);
+            nint[] ev = new nint[2];
+            ev[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)ifaceSymId, false);
+            ev[1] = itablePtr;
+            entryVals[i] = this.ctx.ConstStruct(ev, false);
+        }
+
+        nint tblTy = this.ctx.ArrayType(entryTy, (ulong)ifaces.Count);
+        string tblName = "zan_ifaces_c" + Convert.ToString(classSymId);
+        nint glob = this.mod.AddGlobal(tblTy, tblName);
+        this.mod.SetInitializer(glob, this.ctx.ConstArray(entryTy, entryVals));
+        this.mod.SetGlobalConstant(glob, true);
+        this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+        this.mod.SetAlignment(glob, 8U);
+        return glob;
+    }
+
+    private nint EmitSingleITable(int classSymId, int ifaceSymId) {
+        List<int> imethods = this.CollectInterfaceMethods(ifaceSymId);
+        if (imethods.Count == 0) {
+            return this.ctx.ConstPointerNull(this.ctx.PtrType());
+        }
+
+        nint nullPtr = this.ctx.ConstPointerNull(this.ctx.PtrType());
+        nint[] fnPtrs = new nint[imethods.Count];
+        for (int i = 0; i < imethods.Count; i = i + 1) {
+            int imSymId = imethods[i];
+            int implSym = this.FindInterfaceMethodImpl(classSymId, imSymId);
+            nint fnVal = nullPtr;
+            if (implSym > 0) {
+                int fid = this.mir.LookupFuncBySym(implSym);
+                if (fid >= 0 && fid < this.funcVals.Length && this.funcVals[fid] != 0) {
+                    fnVal = this.funcVals[fid];
+                }
+            }
+            fnPtrs[i] = fnVal;
+        }
+
+        nint arrTy = this.ctx.ArrayType(this.ctx.PtrType(), (ulong)imethods.Count);
+        string name = "zan_itable_c" + Convert.ToString(classSymId) + "_i" + Convert.ToString(ifaceSymId);
+        nint glob = this.mod.AddGlobal(arrTy, name);
+        this.mod.SetInitializer(glob, this.ctx.ConstArray(this.ctx.PtrType(), fnPtrs));
+        this.mod.SetGlobalConstant(glob, true);
+        this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+        this.mod.SetAlignment(glob, 8U);
+        return glob;
+    }
+
+    private int FindInterfaceMethodImpl(int classSymId, int ifaceMethodSymId) {
+        Symbol im = this.mir.Symbols.GetSymbol(ifaceMethodSymId);
+        int expectedParams = this.mir.Symbols.GetParamCount(ifaceMethodSymId);
+
+        // Walk derived -> base so overriding implementations take precedence.
+        int cur = classSymId;
+        int guard = 0;
+        int fallbackSym = 0;
+        while (cur > 0 && guard < 64) {
+            int mCount = this.mir.Symbols.GetMemberCount(cur);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mid = this.mir.Symbols.GetMember(cur, i);
+                Symbol ms = this.mir.Symbols.GetSymbol(mid);
+                if (ms.Kind != SymbolKind.Method || ms.IsStatic()) { continue; }
+                if (ms.NameId != im.NameId) { continue; }
+                int fid = this.mir.LookupFuncBySym(mid);
+                if (fid < 0 || fid >= this.funcVals.Length || this.funcVals[fid] == 0) { continue; }
+
+                if (ms.TypeId == im.TypeId) {
+                    return mid;
+                }
+                if (fallbackSym == 0 && this.mir.Symbols.GetParamCount(mid) == expectedParams) {
+                    fallbackSym = mid;
+                }
+            }
+            cur = this.mir.Symbols.GetSymbol(cur).BaseSymId;
+            guard = guard + 1;
+        }
+        return fallbackSym;
+    }
+
+    // ---- O(1) RTTI Tables & Private Runtime Helpers ----
+
+    private void EmitRttiTables(int symCount) {
+        nint nullPtr = this.ctx.ConstPointerNull(this.ctx.PtrType());
+        this.directTableLen = symCount > 0 ? symCount : 1;
+        nint[] directEntries = new nint[this.directTableLen];
+        for (int i = 0; i < this.directTableLen; i = i + 1) {
+            nint vt = 0;
+            if (this.classVTables.TryGetValue(i, out vt)) {
+                directEntries[i] = vt;
+            } else {
+                directEntries[i] = nullPtr;
+            }
+        }
+
+        this.directRttiTy = this.ctx.ArrayType(this.ctx.PtrType(), (ulong)this.directTableLen);
+        this.directRttiGlobal = this.mod.AddGlobal(this.directRttiTy, "zan_rtti_direct");
+        this.mod.SetInitializer(this.directRttiGlobal, this.ctx.ConstArray(this.ctx.PtrType(), directEntries));
+        this.mod.SetGlobalConstant(this.directRttiGlobal, true);
+        this.mod.SetLinkage(this.directRttiGlobal, LlvmLinkage.Internal);
+        this.mod.SetAlignment(this.directRttiGlobal, 8U);
+
+        this.genericTableLen = this.mir.GenericSpecs.Count;
+        if (this.genericTableLen > 0) {
+            nint[] genEntries = new nint[this.genericTableLen];
+            for (int i = 0; i < this.genericTableLen; i = i + 1) {
+                MirGenericSpec spec = this.mir.GenericSpecs[i];
+                nint vt = 0;
+                if (!spec.IsStruct && this.specVTables.TryGetValue(spec.SpecId, out vt)) {
+                    genEntries[i] = vt;
+                } else {
+                    genEntries[i] = nullPtr;
+                }
+            }
+            this.genericRttiTy = this.ctx.ArrayType(this.ctx.PtrType(), (ulong)this.genericTableLen);
+            this.genericRttiGlobal = this.mod.AddGlobal(this.genericRttiTy, "zan_rtti_generic");
+            this.mod.SetInitializer(this.genericRttiGlobal, this.ctx.ConstArray(this.ctx.PtrType(), genEntries));
+            this.mod.SetGlobalConstant(this.genericRttiGlobal, true);
+            this.mod.SetLinkage(this.genericRttiGlobal, LlvmLinkage.Internal);
+            this.mod.SetAlignment(this.genericRttiGlobal, 8U);
+        }
+    }
+
+    private void EmitHelperFunctions(LlvmBuilder builder) {
+        this.EmitGetVTableHelper(builder);
+        this.EmitIsClassHelper(builder);
+        this.EmitIsIfaceHelper(builder);
+        this.EmitIfaceLookupHelper(builder);
+    }
+
+    private void EmitGetVTableHelper(LlvmBuilder builder) {
+        nint[] parms = new nint[1];
+        parms[0] = this.ctx.PtrType();
+        this.fnGetVTableTy = this.ctx.FunctionType(this.ctx.PtrType(), parms, false);
+        this.fnGetVTable = this.mod.AddFunction("zan_rt_get_vtable", this.fnGetVTableTy);
+        this.mod.SetLinkage(this.fnGetVTable, LlvmLinkage.Internal);
+
+        nint entryBb = this.mod.AppendBasicBlock(this.fnGetVTable, "entry");
+        nint readHdrBb = this.mod.AppendBasicBlock(this.fnGetVTable, "read.hdr");
+        nint directBb = this.mod.AppendBasicBlock(this.fnGetVTable, "direct");
+        nint genCheckBb = this.mod.AppendBasicBlock(this.fnGetVTable, "gen.check");
+        nint genLoadBb = this.mod.AppendBasicBlock(this.fnGetVTable, "gen.load");
+        nint retNullBb = this.mod.AppendBasicBlock(this.fnGetVTable, "ret.null");
+
+        nint nullPtr = this.ctx.ConstPointerNull(this.ctx.PtrType());
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+
+        builder.PositionAtEnd(entryBb);
+        nint obj = this.mod.GetParam(this.fnGetVTable, 0U);
+        nint isNull = builder.BuildICmp(LlvmIntPredicate.Eq, obj, nullPtr, "is.null");
+        builder.BuildCondBr(isNull, retNullBb, readHdrBb);
+
+        // Read u32 tw at obj[-4] and extract 24-bit siteId.
+        builder.PositionAtEnd(readHdrBb);
+        nint[] twIdx = new nint[1];
+        twIdx[0] = this.ctx.ConstInt(i64Ty, (ulong)(-4L), true);
+        nint twPtr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), obj, twIdx, "tw.ptr");
+        nint tw = builder.BuildLoad2(i32Ty, twPtr, "tw");
+        nint siteId = builder.BuildAnd(tw, this.ctx.ConstInt(i32Ty, 0x00FFFFFFUL, false), "site");
+        nint inDirect = builder.BuildICmp(
+            LlvmIntPredicate.Ult,
+            siteId,
+            this.ctx.ConstInt(i32Ty, (ulong)this.directTableLen, false),
+            "in.direct"
+        );
+        builder.BuildCondBr(inDirect, directBb, genCheckBb);
+
+        builder.PositionAtEnd(directBb);
+        nint site64 = builder.BuildZExt(siteId, i64Ty, "site.64");
+        nint[] dIdx = new nint[2];
+        dIdx[0] = this.ctx.ConstInt(i64Ty, 0UL, false);
+        dIdx[1] = site64;
+        nint dPtr = builder.BuildInBoundsGep2(this.directRttiTy, this.directRttiGlobal, dIdx, "d.ptr");
+        nint dVt = builder.BuildLoad2(this.ctx.PtrType(), dPtr, "d.vt");
+        builder.BuildRet(dVt);
+
+        builder.PositionAtEnd(genCheckBb);
+        if (this.genericTableLen > 0) {
+            nint genBase = this.ctx.ConstInt(i32Ty, (ulong)(MirGenericBuilder.GenericSiteIdBase + 1), false);
+            nint gIdx32 = builder.BuildSub(siteId, genBase, "g.idx32");
+            nint inGen = builder.BuildICmp(
+                LlvmIntPredicate.Ult,
+                gIdx32,
+                this.ctx.ConstInt(i32Ty, (ulong)this.genericTableLen, false),
+                "in.gen"
+            );
+            builder.BuildCondBr(inGen, genLoadBb, retNullBb);
+
+            builder.PositionAtEnd(genLoadBb);
+            nint gIdx64 = builder.BuildZExt(gIdx32, i64Ty, "g.idx64");
+            nint[] gIdx = new nint[2];
+            gIdx[0] = this.ctx.ConstInt(i64Ty, 0UL, false);
+            gIdx[1] = gIdx64;
+            nint gPtr = builder.BuildInBoundsGep2(this.genericRttiTy, this.genericRttiGlobal, gIdx, "g.ptr");
+            nint gVt = builder.BuildLoad2(this.ctx.PtrType(), gPtr, "g.vt");
+            builder.BuildRet(gVt);
+        } else {
+            builder.BuildBr(retNullBb);
+            builder.PositionAtEnd(genLoadBb);
+            builder.BuildRet(nullPtr);
+        }
+
+        builder.PositionAtEnd(retNullBb);
+        builder.BuildRet(nullPtr);
+    }
+
+    private void EmitIsClassHelper(LlvmBuilder builder) {
+        nint[] parms = new nint[2];
+        parms[0] = this.ctx.PtrType();
+        parms[1] = this.ctx.Int64Type();
+        this.fnIsClassTy = this.ctx.FunctionType(this.ctx.Int8Type(), parms, false);
+        this.fnIsClass = this.mod.AddFunction("zan_rt_is_class", this.fnIsClassTy);
+        this.mod.SetLinkage(this.fnIsClass, LlvmLinkage.Internal);
+
+        nint entryBb = this.mod.AppendBasicBlock(this.fnIsClass, "entry");
+        nint loopBb = this.mod.AppendBasicBlock(this.fnIsClass, "loop");
+        nint checkBb = this.mod.AppendBasicBlock(this.fnIsClass, "check");
+        nint stepBb = this.mod.AppendBasicBlock(this.fnIsClass, "step");
+        nint retTrueBb = this.mod.AppendBasicBlock(this.fnIsClass, "ret.true");
+        nint retFalseBb = this.mod.AppendBasicBlock(this.fnIsClass, "ret.false");
+
+        nint nullPtr = this.ctx.ConstPointerNull(this.ctx.PtrType());
+        nint i64Ty = this.ctx.Int64Type();
+
+        builder.PositionAtEnd(entryBb);
+        nint obj = this.mod.GetParam(this.fnIsClass, 0U);
+        nint targetId = this.mod.GetParam(this.fnIsClass, 1U);
+        nint[] gArgs = new nint[1];
+        gArgs[0] = obj;
+        nint vt0 = builder.BuildCall2(this.fnGetVTableTy, this.fnGetVTable, gArgs, "vt0");
+        builder.BuildBr(loopBb);
+
+        builder.PositionAtEnd(loopBb);
+        nint curVt = builder.BuildPhi(this.ctx.PtrType(), "cur.vt");
+        nint isEnd = builder.BuildICmp(LlvmIntPredicate.Eq, curVt, nullPtr, "is.end");
+        builder.BuildCondBr(isEnd, retFalseBb, checkBb);
+
+        builder.PositionAtEnd(checkBb);
+        nint tid = builder.BuildLoad2(i64Ty, curVt, "vt.tid");
+        nint eq = builder.BuildICmp(LlvmIntPredicate.Eq, tid, targetId, "tid.eq");
+        builder.BuildCondBr(eq, retTrueBb, stepBb);
+
+        builder.PositionAtEnd(stepBb);
+        nint[] bIdx = new nint[1];
+        bIdx[0] = this.ctx.ConstInt(i64Ty, 8UL, false);
+        nint baseFieldPtr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), curVt, bIdx, "base.fld");
+        nint nextVt = builder.BuildLoad2(this.ctx.PtrType(), baseFieldPtr, "next.vt");
+        builder.BuildBr(loopBb);
+
+        nint[] phiVals = new nint[2];
+        phiVals[0] = vt0;
+        phiVals[1] = nextVt;
+        nint[] phiBbs = new nint[2];
+        phiBbs[0] = entryBb;
+        phiBbs[1] = stepBb;
+        builder.AddIncoming(curVt, phiVals, phiBbs);
+
+        builder.PositionAtEnd(retTrueBb);
+        builder.BuildRet(this.ctx.ConstInt(this.ctx.Int8Type(), 1UL, false));
+
+        builder.PositionAtEnd(retFalseBb);
+        builder.BuildRet(this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false));
+    }
+
+    private void EmitIsIfaceHelper(LlvmBuilder builder) {
+        nint[] parms = new nint[2];
+        parms[0] = this.ctx.PtrType();
+        parms[1] = this.ctx.Int64Type();
+        this.fnIsIfaceTy = this.ctx.FunctionType(this.ctx.Int8Type(), parms, false);
+        this.fnIsIface = this.mod.AddFunction("zan_rt_is_iface", this.fnIsIfaceTy);
+        this.mod.SetLinkage(this.fnIsIface, LlvmLinkage.Internal);
+
+        nint entryBb = this.mod.AppendBasicBlock(this.fnIsIface, "entry");
+        nint hasVtBb = this.mod.AppendBasicBlock(this.fnIsIface, "has.vt");
+        nint loopBb = this.mod.AppendBasicBlock(this.fnIsIface, "loop");
+        nint bodyBb = this.mod.AppendBasicBlock(this.fnIsIface, "body");
+        nint stepBb = this.mod.AppendBasicBlock(this.fnIsIface, "step");
+        nint retTrueBb = this.mod.AppendBasicBlock(this.fnIsIface, "ret.true");
+        nint retFalseBb = this.mod.AppendBasicBlock(this.fnIsIface, "ret.false");
+
+        nint nullPtr = this.ctx.ConstPointerNull(this.ctx.PtrType());
+        nint i64Ty = this.ctx.Int64Type();
+
+        builder.PositionAtEnd(entryBb);
+        nint obj = this.mod.GetParam(this.fnIsIface, 0U);
+        nint targetIface = this.mod.GetParam(this.fnIsIface, 1U);
+        nint[] gArgs = new nint[1];
+        gArgs[0] = obj;
+        nint vt = builder.BuildCall2(this.fnGetVTableTy, this.fnGetVTable, gArgs, "vt");
+        nint vtNull = builder.BuildICmp(LlvmIntPredicate.Eq, vt, nullPtr, "vt.null");
+        builder.BuildCondBr(vtNull, retFalseBb, hasVtBb);
+
+        builder.PositionAtEnd(hasVtBb);
+        nint[] cIdx = new nint[1];
+        cIdx[0] = this.ctx.ConstInt(i64Ty, 16UL, false);
+        nint cntPtr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), vt, cIdx, "cnt.ptr");
+        nint cnt = builder.BuildLoad2(i64Ty, cntPtr, "cnt");
+
+        nint[] tIdx = new nint[1];
+        tIdx[0] = this.ctx.ConstInt(i64Ty, 24UL, false);
+        nint tblPtrAddr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), vt, tIdx, "tbl.addr");
+        nint tbl = builder.BuildLoad2(this.ctx.PtrType(), tblPtrAddr, "tbl");
+        builder.BuildBr(loopBb);
+
+        builder.PositionAtEnd(loopBb);
+        nint idxPhi = builder.BuildPhi(i64Ty, "i");
+        nint lt = builder.BuildICmp(LlvmIntPredicate.Slt, idxPhi, cnt, "i.lt");
+        builder.BuildCondBr(lt, bodyBb, retFalseBb);
+
+        builder.PositionAtEnd(bodyBb);
+        nint byteOff = builder.BuildMul(idxPhi, this.ctx.ConstInt(i64Ty, 16UL, false), "off");
+        nint[] eIdx = new nint[1];
+        eIdx[0] = byteOff;
+        nint entryPtr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), tbl, eIdx, "entry.ptr");
+        nint iid = builder.BuildLoad2(i64Ty, entryPtr, "iid");
+        nint eq = builder.BuildICmp(LlvmIntPredicate.Eq, iid, targetIface, "iid.eq");
+        builder.BuildCondBr(eq, retTrueBb, stepBb);
+
+        builder.PositionAtEnd(stepBb);
+        nint nextI = builder.BuildAdd(idxPhi, this.ctx.ConstInt(i64Ty, 1UL, false), "i.next");
+        builder.BuildBr(loopBb);
+
+        nint[] phiVals = new nint[2];
+        phiVals[0] = this.ctx.ConstInt(i64Ty, 0UL, false);
+        phiVals[1] = nextI;
+        nint[] phiBbs = new nint[2];
+        phiBbs[0] = hasVtBb;
+        phiBbs[1] = stepBb;
+        builder.AddIncoming(idxPhi, phiVals, phiBbs);
+
+        builder.PositionAtEnd(retTrueBb);
+        builder.BuildRet(this.ctx.ConstInt(this.ctx.Int8Type(), 1UL, false));
+
+        builder.PositionAtEnd(retFalseBb);
+        builder.BuildRet(this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false));
+    }
+
+    private void EmitIfaceLookupHelper(LlvmBuilder builder) {
+        nint[] parms = new nint[3];
+        parms[0] = this.ctx.PtrType();
+        parms[1] = this.ctx.Int64Type();
+        parms[2] = this.ctx.Int64Type();
+        this.fnIfaceLookupTy = this.ctx.FunctionType(this.ctx.PtrType(), parms, false);
+        this.fnIfaceLookup = this.mod.AddFunction("zan_rt_iface_lookup", this.fnIfaceLookupTy);
+        this.mod.SetLinkage(this.fnIfaceLookup, LlvmLinkage.Internal);
+
+        nint entryBb = this.mod.AppendBasicBlock(this.fnIfaceLookup, "entry");
+        nint hasVtBb = this.mod.AppendBasicBlock(this.fnIfaceLookup, "has.vt");
+        nint loopBb = this.mod.AppendBasicBlock(this.fnIfaceLookup, "loop");
+        nint bodyBb = this.mod.AppendBasicBlock(this.fnIfaceLookup, "body");
+        nint foundBb = this.mod.AppendBasicBlock(this.fnIfaceLookup, "found");
+        nint stepBb = this.mod.AppendBasicBlock(this.fnIfaceLookup, "step");
+        nint retNullBb = this.mod.AppendBasicBlock(this.fnIfaceLookup, "ret.null");
+
+        nint nullPtr = this.ctx.ConstPointerNull(this.ctx.PtrType());
+        nint i64Ty = this.ctx.Int64Type();
+
+        builder.PositionAtEnd(entryBb);
+        nint obj = this.mod.GetParam(this.fnIfaceLookup, 0U);
+        nint targetIface = this.mod.GetParam(this.fnIfaceLookup, 1U);
+        nint methodSlot = this.mod.GetParam(this.fnIfaceLookup, 2U);
+        nint[] gArgs = new nint[1];
+        gArgs[0] = obj;
+        nint vt = builder.BuildCall2(this.fnGetVTableTy, this.fnGetVTable, gArgs, "vt");
+        nint vtNull = builder.BuildICmp(LlvmIntPredicate.Eq, vt, nullPtr, "vt.null");
+        builder.BuildCondBr(vtNull, retNullBb, hasVtBb);
+
+        builder.PositionAtEnd(hasVtBb);
+        nint[] cIdx = new nint[1];
+        cIdx[0] = this.ctx.ConstInt(i64Ty, 16UL, false);
+        nint cntPtr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), vt, cIdx, "cnt.ptr");
+        nint cnt = builder.BuildLoad2(i64Ty, cntPtr, "cnt");
+
+        nint[] tIdx = new nint[1];
+        tIdx[0] = this.ctx.ConstInt(i64Ty, 24UL, false);
+        nint tblPtrAddr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), vt, tIdx, "tbl.addr");
+        nint tbl = builder.BuildLoad2(this.ctx.PtrType(), tblPtrAddr, "tbl");
+        builder.BuildBr(loopBb);
+
+        builder.PositionAtEnd(loopBb);
+        nint idxPhi = builder.BuildPhi(i64Ty, "i");
+        nint lt = builder.BuildICmp(LlvmIntPredicate.Slt, idxPhi, cnt, "i.lt");
+        builder.BuildCondBr(lt, bodyBb, retNullBb);
+
+        builder.PositionAtEnd(bodyBb);
+        nint byteOff = builder.BuildMul(idxPhi, this.ctx.ConstInt(i64Ty, 16UL, false), "off");
+        nint[] eIdx = new nint[1];
+        eIdx[0] = byteOff;
+        nint entryPtr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), tbl, eIdx, "entry.ptr");
+        nint iid = builder.BuildLoad2(i64Ty, entryPtr, "iid");
+        nint eq = builder.BuildICmp(LlvmIntPredicate.Eq, iid, targetIface, "iid.eq");
+        builder.BuildCondBr(eq, foundBb, stepBb);
+
+        builder.PositionAtEnd(foundBb);
+        nint[] itIdx = new nint[1];
+        itIdx[0] = this.ctx.ConstInt(i64Ty, 8UL, false);
+        nint itAddr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), entryPtr, itIdx, "it.addr");
+        nint itable = builder.BuildLoad2(this.ctx.PtrType(), itAddr, "itable");
+        nint mOff = builder.BuildMul(methodSlot, this.ctx.ConstInt(i64Ty, 8UL, false), "m.off");
+        nint[] mIdx = new nint[1];
+        mIdx[0] = mOff;
+        nint mAddr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), itable, mIdx, "m.addr");
+        nint mFn = builder.BuildLoad2(this.ctx.PtrType(), mAddr, "m.fn");
+        builder.BuildRet(mFn);
+
+        builder.PositionAtEnd(stepBb);
+        nint nextI = builder.BuildAdd(idxPhi, this.ctx.ConstInt(i64Ty, 1UL, false), "i.next");
+        builder.BuildBr(loopBb);
+
+        nint[] phiVals = new nint[2];
+        phiVals[0] = this.ctx.ConstInt(i64Ty, 0UL, false);
+        phiVals[1] = nextI;
+        nint[] phiBbs = new nint[2];
+        phiBbs[0] = hasVtBb;
+        phiBbs[1] = stepBb;
+        builder.AddIncoming(idxPhi, phiVals, phiBbs);
+
+        builder.PositionAtEnd(retNullBb);
+        builder.BuildRet(nullPtr);
+    }
+}

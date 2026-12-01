@@ -1,0 +1,418 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+// Lexical cleanup scope tracking owned ARC locals and deferred statements.
+internal class CleanupScope {
+    public List<int> ArcLocals;
+    public List<int> DeferStmts;
+    public List<int> UsingDisposeTargets;
+
+    public CleanupScope() {
+        this.ArcLocals = new List<int>();
+        this.DeferStmts = new List<int>();
+        this.UsingDisposeTargets = new List<int>();
+    }
+}
+
+// Loop or switch jump target descriptor for break/continue lowering.
+internal class JumpTarget {
+    public int BreakBlock;
+    public int ContinueBlock;
+    public int ScopeDepth;
+    public bool IsLoop;
+
+    public JumpTarget(int breakBlock, int continueBlock, int scopeDepth, bool isLoop) {
+        this.BreakBlock = breakBlock;
+        this.ContinueBlock = continueBlock;
+        this.ScopeDepth = scopeDepth;
+        this.IsLoop = isLoop;
+    }
+}
+
+// Active try/catch/finally unwind frame for SJLJ EH lowering.
+internal class UnwindFrame {
+    public int UnwindBlock;
+    public int ScopeDepth;
+    public int FrameSlotId;
+    public int FinallyNodeId;
+    public bool InTryBody;
+
+    public UnwindFrame(int unwindBlock, int scopeDepth, int frameSlotId, int finallyNodeId, bool inTryBody) {
+        this.UnwindBlock = unwindBlock;
+        this.ScopeDepth = scopeDepth;
+        this.FrameSlotId = frameSlotId;
+        this.FinallyNodeId = finallyNodeId;
+        this.InTryBody = inTryBody;
+    }
+}
+
+// Pending callable entry queued for body lowering after function headers are registered.
+internal struct PendingFuncEntry {
+    public int FuncId;
+    public int SymId;
+    public int BodyNodeId;
+    public int CtorChainNodeId;
+    public int AccessorKind; // 0 = normal callable, 1 = prop getter, 2 = prop setter
+    public int OwnerGenericTypeId;
+    public List<int> TpSyms;
+    public List<int> TpArgs;
+
+    public PendingFuncEntry(int funcId, int symId, int bodyNodeId, int ctorChainNodeId, int accessorKind) {
+        this.FuncId = funcId;
+        this.SymId = symId;
+        this.BodyNodeId = bodyNodeId;
+        this.CtorChainNodeId = ctorChainNodeId;
+        this.AccessorKind = accessorKind;
+        this.OwnerGenericTypeId = 0;
+        this.TpSyms = null;
+        this.TpArgs = null;
+    }
+}
+
+// Saved enclosing function lowering context while lowering an inline lambda wrapper body.
+internal class SavedFuncState {
+    public MirFunc Func;
+    public int BlockId;
+    public int ThisLocal;
+    public int OwnerTypeSymId;
+    public int OwnerGenericTypeId;
+    public int CatchExLocal;
+    public int EnvLocal;
+    public int ThisCaptureOffset;
+    public Dictionary<int, int> SymToLocal;
+    public Dictionary<int, int> CaptureOffsets;
+    public Dictionary<int, int> CaptureTypes;
+    public List<CleanupScope> Scopes;
+    public List<JumpTarget> JumpStack;
+    public List<UnwindFrame> UnwindStack;
+    public List<int> StmtOwnedTemps;
+}
+
+// Stateless helper routines shared by MirLowerer for ARC classification, operator mapping,
+// catch-type resolution, generic method specialization queueing, and default value emission.
+public class MirLowerHelper {
+    internal static void RegisterCallable(
+        MirModule module,
+        AstArena arena,
+        SemaResult sema,
+        int symId,
+        Symbol s,
+        List<PendingFuncEntry> pending
+    ) {
+        int retType = sema.Types.TypeVoid;
+        if (s.Kind == SymbolKind.Method) {
+            SemaType fti = sema.Types.GetType(s.TypeId);
+            if (fti.Kind == TypeKind.Func) {
+                retType = fti.ElemTypeId;
+            }
+        }
+
+        MirFunc fn = new MirFunc(0, symId, s.NameId, s.ParentSymId, retType);
+        fn.IsStatic = s.IsStatic();
+        fn.IsAsync = (s.Flags & AstFlags.Async()) != 0;
+        fn.IsExtern = (s.Flags & AstFlags.Extern()) != 0 || (s.ExtraFlags & SymExtraFlags.DllImport()) != 0;
+        fn.IsEntry = symId == sema.EntryMethodSymId;
+        fn.ExternLibId = s.DllNameId;
+        fn.ExternSymbolId = s.LinkNameId;
+
+        int fid = module.AddFunc(fn);
+
+        int bodyNodeId = -1;
+        int ctorChain = -1;
+        if (s.AstNodeId >= 0) {
+            AstNode decl = arena.GetNode(s.AstNodeId);
+            bodyNodeId = decl.B;
+            if (decl.Kind == AstKind.CtorDecl) {
+                ctorChain = decl.A;
+            }
+        }
+
+        pending.Add(new PendingFuncEntry(fid, symId, bodyNodeId, ctorChain, 0));
+    }
+
+    internal static void RegisterPropertyAccessors(
+        MirModule module,
+        AstArena arena,
+        SemaResult sema,
+        StringInterner interner,
+        int propSymId,
+        Symbol ps,
+        List<PendingFuncEntry> pending
+    ) {
+        if (ps.AstNodeId < 0) { return; }
+        AstNode pn = arena.GetNode(ps.AstNodeId);
+        if (pn.Kind != AstKind.PropertyDecl) { return; }
+
+        if (pn.B >= 0) {
+            AstNode gm = arena.GetNode(pn.B);
+            if (gm.B >= 0) {
+                int getName = ps.NameId;
+                if (interner != null && ps.NameId > 0) {
+                    getName = interner.Intern("get_" + interner.Get(ps.NameId));
+                }
+                MirFunc fn = new MirFunc(0, 0, getName, ps.ParentSymId, ps.TypeId);
+                fn.IsStatic = ps.IsStatic();
+                int fid = module.AddFunc(fn);
+                pending.Add(new PendingFuncEntry(fid, propSymId, gm.B, -1, 1));
+            }
+        }
+
+        if (pn.C >= 0) {
+            AstNode sm = arena.GetNode(pn.C);
+            if (sm.B >= 0) {
+                int setName = ps.NameId;
+                if (interner != null && ps.NameId > 0) {
+                    setName = interner.Intern("set_" + interner.Get(ps.NameId));
+                }
+                MirFunc fn = new MirFunc(0, 0, setName, ps.ParentSymId, sema.Types.TypeVoid);
+                fn.IsStatic = ps.IsStatic();
+                int fid = module.AddFunc(fn);
+                pending.Add(new PendingFuncEntry(fid, propSymId, sm.B, -1, 2));
+            }
+        }
+    }
+
+    public static bool NeedsArcType(SemaResult sema, int typeId) {
+        if (sema == null || typeId <= 0) { return false; }
+        SemaType ti = sema.Types.GetType(typeId);
+        if (ti.Kind == TypeKind.GenericInst) {
+            if (ti.SymId > 0) {
+                Symbol gs = sema.Symbols.GetSymbol(ti.SymId);
+                return gs.Kind == SymbolKind.Class || gs.Kind == SymbolKind.Interface || gs.Kind == SymbolKind.Delegate;
+            }
+            return true;
+        }
+        if (sema.Types.NeedsArc(typeId)) { return true; }
+        switch (ti.Kind) {
+            case TypeKind.Class:
+            case TypeKind.String:
+            case TypeKind.Array:
+            case TypeKind.Interface:
+            case TypeKind.Object:
+            case TypeKind.Delegate:
+            case TypeKind.Func:
+            case TypeKind.Task:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    public static int FindSyntheticSetterValueSym(SymbolTable symbols, int propSymId) {
+        int count = symbols.SymbolCount();
+        for (int sid = 1; sid < count; sid = sid + 1) {
+            Symbol s = symbols.GetSymbol(sid);
+            if (s.Kind == SymbolKind.Param && s.ParentSymId == propSymId && s.AstNodeId < 0) {
+                return sid;
+            }
+        }
+        return 0;
+    }
+
+    public static int ExtractFuncRetType(TypeInterner types, int delegateOrFuncTypeId, List<int> tpSyms, List<int> tpArgs) {
+        if (types == null || delegateOrFuncTypeId <= 0) { return types != null ? types.TypeVoid : 0; }
+        SemaType ti = types.GetType(delegateOrFuncTypeId);
+        if (ti.Kind == TypeKind.Delegate && ti.ElemTypeId > 0) {
+            ti = types.GetType(ti.ElemTypeId);
+        }
+        if (ti.Kind == TypeKind.Func) {
+            return MirGenericBuilder.SubstituteType(types, ti.ElemTypeId, tpSyms, tpArgs);
+        }
+        return types.TypeVoid;
+    }
+
+    public static int ResolveCatchType(
+        AstArena arena,
+        SemaResult sema,
+        StringInterner interner,
+        int ccId,
+        int ccSymId,
+        AstNode cc,
+        int curOwnerTypeSymId,
+        List<int> tpSyms,
+        List<int> tpArgs
+    ) {
+        int ccType = 0;
+        if (ccSymId > 0) {
+            ccType = MirGenericBuilder.SubstituteType(sema.Types, sema.Symbols.GetSymbol(ccSymId).TypeId, tpSyms, tpArgs);
+        }
+        if (ccType <= 0) {
+            ccType = MirGenericBuilder.SubstituteType(sema.Types, sema.GetNodeType(ccId), tpSyms, tpArgs);
+        }
+        if (ccType <= 0 && cc.A >= 0) {
+            ccType = MirGenericBuilder.ResolveTypeAstNode(arena, sema, interner, cc.A, curOwnerTypeSymId, tpSyms, tpArgs);
+        }
+        if (ccType <= 0) {
+            ccType = sema.Types.TypeObject;
+        }
+        return ccType;
+    }
+
+    public static List<int> ResolveCallMethodTypeArgs(
+        AstArena arena,
+        SemaResult sema,
+        StringInterner interner,
+        AstNode callNode,
+        int callSymId,
+        int ownerGenericTypeId,
+        List<int> actualArgTypes,
+        int curOwnerTypeSymId,
+        List<int> curTpSyms,
+        List<int> curTpArgs
+    ) {
+        if (callNode.B >= 0) {
+            AstNode taList = arena.GetNode(callNode.B);
+            List<int> explicitArgs = new List<int>();
+            for (int i = 0; i < taList.ListLen; i = i + 1) {
+                int taNode = arena.GetChild(callNode.B, i);
+                int resolved = MirGenericBuilder.ResolveTypeAstNode(
+                    arena, sema, interner, taNode, curOwnerTypeSymId, curTpSyms, curTpArgs
+                );
+                explicitArgs.Add(resolved > 0 ? resolved : sema.Types.TypeObject);
+            }
+            return explicitArgs;
+        }
+        if (sema.Symbols.GetTypeParamCount(callSymId) > 0) {
+            List<int> oSyms = null;
+            List<int> oArgs = null;
+            if (ownerGenericTypeId > 0) {
+                SemaType ogti = sema.Types.GetType(ownerGenericTypeId);
+                if (ogti.Kind == TypeKind.GenericInst && ogti.SymId > 0) {
+                    oSyms = sema.Symbols.GetTypeParamList(ogti.SymId);
+                    oArgs = sema.Types.GetTypeArgs(ownerGenericTypeId);
+                }
+            }
+            return MirGenericBuilder.InferMethodTypeArgs(sema, callSymId, oSyms, oArgs, actualArgTypes);
+        }
+        return null;
+    }
+
+    internal static int EnsureGenericFuncSpec(
+        MirModule module,
+        AstArena arena,
+        SemaResult sema,
+        Dictionary<string, int> genericFuncCache,
+        List<PendingFuncEntry> pendingFuncs,
+        int symId,
+        int ownerGenericTypeId,
+        List<int> methodTypeArgs
+    ) {
+        string key = MirGenericBuilder.BuildSpecKey(symId, ownerGenericTypeId, methodTypeArgs);
+        int existingFid = -1;
+        if (genericFuncCache.TryGetValue(key, out existingFid)) {
+            return existingFid;
+        }
+
+        Symbol s = sema.Symbols.GetSymbol(symId);
+        List<int> tpSyms = new List<int>();
+        List<int> tpArgs = new List<int>();
+
+        if (ownerGenericTypeId > 0) {
+            MirGenericBuilder.EnsureGenericSpec(module, ownerGenericTypeId);
+            SemaType ogti = sema.Types.GetType(ownerGenericTypeId);
+            if (ogti.Kind == TypeKind.GenericInst && ogti.SymId > 0) {
+                List<int> oSyms = sema.Symbols.GetTypeParamList(ogti.SymId);
+                List<int> oArgs = sema.Types.GetTypeArgs(ownerGenericTypeId);
+                for (int i = 0; i < oSyms.Count && i < oArgs.Count; i = i + 1) {
+                    tpSyms.Add(oSyms[i]);
+                    tpArgs.Add(oArgs[i]);
+                }
+            }
+        }
+
+        if (methodTypeArgs != null && methodTypeArgs.Count > 0) {
+            List<int> mSyms = sema.Symbols.GetTypeParamList(symId);
+            for (int i = 0; i < mSyms.Count && i < methodTypeArgs.Count; i = i + 1) {
+                tpSyms.Add(mSyms[i]);
+                tpArgs.Add(methodTypeArgs[i]);
+            }
+        }
+
+        int retType = sema.Types.TypeVoid;
+        if (s.Kind == SymbolKind.Method) {
+            SemaType fti = sema.Types.GetType(s.TypeId);
+            if (fti.Kind == TypeKind.Func) {
+                retType = MirGenericBuilder.SubstituteType(sema.Types, fti.ElemTypeId, tpSyms, tpArgs);
+            }
+        }
+
+        MirFunc fn = new MirFunc(0, symId, s.NameId, s.ParentSymId, retType);
+        fn.IsStatic = s.IsStatic();
+        fn.IsAsync = (s.Flags & AstFlags.Async()) != 0;
+        fn.IsExtern = (s.Flags & AstFlags.Extern()) != 0 || (s.ExtraFlags & SymExtraFlags.DllImport()) != 0;
+        fn.IsSpecialized = true;
+        fn.SpecTag = "mono_" + Convert.ToString(module.Funcs.Count);
+        fn.ExternLibId = s.DllNameId;
+        fn.ExternSymbolId = s.LinkNameId;
+
+        int fid = module.AddFunc(fn);
+        genericFuncCache[key] = fid;
+
+        int bodyNodeId = -1;
+        int ctorChain = -1;
+        if (s.AstNodeId >= 0) {
+            AstNode decl = arena.GetNode(s.AstNodeId);
+            bodyNodeId = decl.B;
+            if (decl.Kind == AstKind.CtorDecl) {
+                ctorChain = decl.A;
+            }
+        }
+
+        PendingFuncEntry pe = new PendingFuncEntry(fid, symId, bodyNodeId, ctorChain, 0);
+        pe.OwnerGenericTypeId = ownerGenericTypeId;
+        pe.TpSyms = tpSyms;
+        pe.TpArgs = tpArgs;
+        pendingFuncs.Add(pe);
+        return fid;
+    }
+
+    public static MirInst MakeDefaultInitInst(TypeInterner types, int dstLocal, int typeId, SourceSpan span) {
+        SemaType ti = types.GetType(typeId);
+        if (ti.Kind == TypeKind.Bool) {
+            return MirInst.MakeConstBool(dstLocal, typeId, false, span);
+        }
+        if (ti.Kind == TypeKind.F32 || ti.Kind == TypeKind.F64 || ti.Kind == TypeKind.Decimal) {
+            return MirInst.MakeConstFloat(dstLocal, typeId, 0.0, span);
+        }
+        if (types.IsReferenceType(typeId) || ti.Kind == TypeKind.Ptr) {
+            return MirInst.MakeConstNull(dstLocal, typeId, span);
+        }
+        return MirInst.MakeConstInt(dstLocal, typeId, 0L, span);
+    }
+
+    public static bool IsComparisonOp(TokenKind op) {
+        switch (op) {
+            case TokenKind.EqEq:
+            case TokenKind.BangEq:
+            case TokenKind.Less:
+            case TokenKind.LessEq:
+            case TokenKind.Greater:
+            case TokenKind.GreaterEq:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    public static TokenKind CompoundAssignToBinary(TokenKind op) {
+        switch (op) {
+            case TokenKind.PlusEq: return TokenKind.Plus;
+            case TokenKind.MinusEq: return TokenKind.Minus;
+            case TokenKind.StarEq: return TokenKind.Star;
+            case TokenKind.SlashEq: return TokenKind.Slash;
+            case TokenKind.PercentEq: return TokenKind.Percent;
+            case TokenKind.AmpEq: return TokenKind.Amp;
+            case TokenKind.PipeEq: return TokenKind.Pipe;
+            case TokenKind.CaretEq: return TokenKind.Caret;
+            case TokenKind.LessLessEq: return TokenKind.LessLess;
+            case TokenKind.GreaterGreaterEq: return TokenKind.GreaterGreater;
+            case TokenKind.GreaterGreaterGreaterEq: return TokenKind.GreaterGreaterGreater;
+            default: return TokenKind.Plus;
+        }
+    }
+}
