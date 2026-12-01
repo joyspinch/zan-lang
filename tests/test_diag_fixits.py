@@ -15,6 +15,7 @@ CASES = [
     ('fixit_member_typo.zan', [('E2085', 'Increment'), ('E2085', 'Count')]),
     ('fixit_type_typo.zan', [('E1005', 'Counter')]),
     ('fixit_assign_condition.zan', [('E2073', '==')]),
+    ('fixit_missing_await.zan', [('E2116', 'await '), ('E2116', 'await '), ('E2116', 'await ')]),
 ]
 
 

@@ -102,6 +102,46 @@ def main():
         assert len(acts) == 1, resp["result"]
         edit = acts[0]["edit"]["changes"][URI]
         assert edit == [{"range": fr, "newText": "Increment"}], edit
+
+        # Also verify E2116 zero-length insertion fix-it ("await ") at call leftmost token.
+        src_await = """using System;
+public class Worker {
+    public async int StepAsync(int x) {
+        await Task.Delay(0);
+        return x + 1;
+    }
+}
+public class Program {
+    public static void Main() {
+        Worker w = new Worker();
+        int v = w.StepAsync(2);
+    }
+}
+"""
+        uri_await = "file:///tmp/zan_lsp_fixit_await_probe.zan"
+        p.stdin.write(frame({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+            "textDocument": {"uri": uri_await, "languageId": "zan", "version": 1, "text": src_await}}}))
+        p.stdin.flush()
+        note_a = wait_for(q, lambda m: m.get("method") == "textDocument/publishDiagnostics"
+                          and m["params"]["uri"] == uri_await and m["params"]["diagnostics"])
+        da = [x for x in note_a["params"]["diagnostics"] if x.get("code") == "E2116"]
+        assert len(da) == 1, note_a["params"]["diagnostics"]
+        da = da[0]
+        fix_a = da["data"]["fix"]
+        fra = fix_a["range"]
+        assert fix_a["newText"] == "await ", fix_a
+        assert fra["start"] == fra["end"] and fra["start"]["line"] == 10, fra
+        assert src_await.splitlines()[10][fra["start"]["character"]:].startswith("w.StepAsync(2)"), fra
+
+        p.stdin.write(frame({"jsonrpc": "2.0", "id": 3, "method": "textDocument/codeAction",
+                             "params": {"textDocument": {"uri": uri_await}, "range": da["range"],
+                                        "context": {"diagnostics": [da]}}}))
+        p.stdin.flush()
+        resp_a = wait_for(q, lambda m: m.get("id") == 3)
+        acts_a = [x for x in resp_a["result"] if x.get("kind") == "quickfix"
+                  and x["title"] == "Insert 'await '"]
+        assert len(acts_a) == 1, resp_a["result"]
+        assert acts_a[0]["edit"]["changes"][uri_await] == [{"range": fra, "newText": "await "}], acts_a[0]
         print("lsp fix-it: diagnostic data and quickfix edit verified")
     finally:
         p.kill()

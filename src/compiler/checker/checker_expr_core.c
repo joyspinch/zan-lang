@@ -1705,8 +1705,23 @@ static zan_type_t *checker_check_expr_body(zan_checker_t *c,
         c->async_call_ok != expr && called_sym->type &&
         called_sym->type->kind != TYPE_VOID &&
         called_sym->type->kind != TYPE_ERROR) {
-      zan_diag_emit_code(
-          c->diag, DIAG_ERROR, expr->loc, 2116,
+      zan_ast_node_t *left = expr;
+      while (left) {
+        if (left->kind == AST_CALL && left->call.callee) {
+          left = left->call.callee;
+        } else if (left->kind == AST_MEMBER_ACCESS && left->member.object) {
+          left = left->member.object;
+        } else if (left->kind == AST_INDEX && left->index.object) {
+          left = left->index.object;
+        } else {
+          break;
+        }
+      }
+      zan_diag_fixit_t fix = {left ? left->loc : expr->loc, 0, "await "};
+      bool can_fix = fix.loc.file_id == expr->loc.file_id &&
+                     fix.loc.line > 0 && fix.loc.col > 0;
+      zan_diag_emit_fix(
+          c->diag, DIAG_ERROR, expr->loc, 2116, can_fix ? &fix : NULL,
           "async call '%.*s' used as a value without 'await': write "
           "'await %.*s(...)' (allowed in synchronous methods too), or "
           "call it as a statement / pass it to Task.Spawn or Task.Run "
