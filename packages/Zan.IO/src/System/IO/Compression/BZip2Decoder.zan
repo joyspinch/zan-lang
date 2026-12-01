@@ -330,40 +330,37 @@ public class BZip2Decoder {
         return !this.failed;
     }
 
-    // 解码一个压缩块：符号表 → Huffman → MTF/RLE2 → 逆 BWT → RLE1。
-    bool DecodeBlock(int blockSize) {
-        int wantCrc = this.GetInt32();
-        int randomized = this.GetBit();
-        if (randomized != 0) { return false; }  // 0.9.0 之前的随机化块
-        int origPtr = this.GetBits(24);
-        if (this.failed) { return false; }
+    // 读取块头符号映射表、选择器与各组 Huffman 解码表。
+    bool ReadBlockTables(out int nInUse, out int nSelectors) {
+        nInUse = 0;
+        nSelectors = 0;
 
         // --- 使用的字节集合 ---
         int inUse16 = this.GetBits(16);
-        int nInUse = 0;
+        int count = 0;
         for (int i = 0; i < 16; i = i + 1) {
             if ((inUse16 & (1 << (15 - i))) == 0) { continue; }
             int bits = this.GetBits(16);
             for (int j = 0; j < 16; j = j + 1) {
                 if ((bits & (1 << (15 - j))) != 0) {
-                    this.seqToUnseq[nInUse] = (byte)(i * 16 + j);
-                    nInUse = nInUse + 1;
+                    this.seqToUnseq[count] = (byte)(i * 16 + j);
+                    count = count + 1;
                 }
             }
         }
-        if (this.failed || nInUse == 0) { return false; }
-        int alphaSize = nInUse + 2;
+        if (this.failed || count == 0) { return false; }
+        int alphaSize = count + 2;
 
         // --- 组与选择器 ---
         int nGroups = this.GetBits(3);
-        int nSelectors = this.GetBits(15);
+        int selCount = this.GetBits(15);
         if (nGroups < 2 || nGroups > MaxGroups) { return false; }
-        if (nSelectors < 1 || nSelectors > 18002) { return false; }
-        if (this.selector == null || this.selector.Length < nSelectors) {
-            this.selector = new int[nSelectors];
+        if (selCount < 1 || selCount > 18002) { return false; }
+        if (this.selector == null || this.selector.Length < selCount) {
+            this.selector = new int[selCount];
         }
         int[] pos = new int[MaxGroups];
-        for (int i = 0; i < nSelectors; i = i + 1) {
+        for (int i = 0; i < selCount; i = i + 1) {
             int j = 0;
             int bit = this.GetBit();
             while (bit == 1) {
@@ -375,7 +372,7 @@ public class BZip2Decoder {
             this.selector[i] = j;
         }
         for (int i = 0; i < nGroups; i = i + 1) { pos[i] = i; }
-        for (int i = 0; i < nSelectors; i = i + 1) {
+        for (int i = 0; i < selCount; i = i + 1) {
             int v = this.selector[i];
             int tmp = pos[v];
             while (v > 0) {
@@ -409,6 +406,91 @@ public class BZip2Decoder {
         for (int t = 0; t < nGroups; t = t + 1) {
             if (!this.BuildDecodeTables(t, alphaSize)) { return false; }
         }
+        nInUse = count;
+        nSelectors = selCount;
+        return true;
+    }
+
+    // 逆 BWT + RLE1 解码与块 CRC 校验（局部变量化消除每字节方法调用与字段读写）。
+    bool EmitInverseBwtBlock(int[] ttArr, int nblock, int origPtr, int wantCrc) {
+        int[] cf = this.cftab;
+        cf[0] = 0;
+        for (int i = 0; i < 256; i = i + 1) { cf[i + 1] = this.unzftab[i]; }
+        for (int i = 1; i < 257; i = i + 1) { cf[i] = cf[i] + cf[i - 1]; }
+        for (int i = 0; i < nblock; i = i + 1) {
+            int ch = ttArr[i] & 255;
+            int p = cf[ch];
+            ttArr[p] = ttArr[p] | (i << 8);
+            cf[ch] = p + 1;
+        }
+
+        int crc = -1;  // 0xFFFFFFFF
+        int[] crcTab = this.crcTable;
+        byte[] obuf = this.outBuf;
+        int obufLen = obuf.Length;
+        int opos = this.outPos;
+        int tPos = ttArr[origPtr] >> 8;
+        int left = nblock;
+        int prev = -1;
+        int runCount = 0;
+        while (left > 0) {
+            tPos = ttArr[tPos];
+            int ch = tPos & 255;
+            tPos = tPos >> 8;
+            left = left - 1;
+            if (runCount == 4) {
+                // 该字节是额外重复的次数（0..251）。
+                byte pb = (byte)(prev & 255);
+                for (int k = 0; k < ch; k = k + 1) {
+                    crc = (crc << 8) ^ crcTab[((crc >> 24) ^ prev) & 255];
+                    obuf[opos] = pb;
+                    opos = opos + 1;
+                    if (opos == obufLen) {
+                        this.outPos = opos;
+                        this.FlushOut();
+                        opos = 0;
+                    }
+                }
+                runCount = 0;
+                prev = -1;
+                continue;
+            }
+            if (ch == prev) {
+                runCount = runCount + 1;
+            } else {
+                runCount = 1;
+                prev = ch;
+            }
+            crc = (crc << 8) ^ crcTab[((crc >> 24) ^ ch) & 255];
+            obuf[opos] = (byte)ch;
+            opos = opos + 1;
+            if (opos == obufLen) {
+                this.outPos = opos;
+                this.FlushOut();
+                opos = 0;
+            }
+        }
+        this.outPos = opos;
+        this.blockCrc = crc;
+        int got = (crc ^ -1);
+        if (got != wantCrc) { return false; }
+        this.combinedCrc = ((this.combinedCrc << 1) | ((this.combinedCrc >> 31) & 1))
+            ^ got;
+        return !this.failed;
+    }
+
+    // 解码一个压缩块：符号表 → Huffman → MTF/RLE2 → 逆 BWT → RLE1。
+    bool DecodeBlock(int blockSize) {
+        int wantCrc = this.GetInt32();
+        int randomized = this.GetBit();
+        if (randomized != 0) { return false; }  // 0.9.0 之前的随机化块
+        int origPtr = this.GetBits(24);
+        if (this.failed) { return false; }
+
+        int nInUse = 0;
+        int nSelectors = 0;
+        if (!this.ReadBlockTables(out nInUse, out nSelectors)) { return false; }
+        int alphaSize = nInUse + 2;
 
         // --- MTF / RLE2 解码（内联位缓冲、10-bit 前缀直查与内联长码回退，消除逐符号方法调用与字段溢出）---
         int eob = alphaSize - 1;
@@ -624,73 +706,7 @@ public class BZip2Decoder {
             nblock = need;
         }
         if (nblock == 0 || origPtr >= nblock) { return false; }
-
-        // --- 逆 BWT：把后继指针塞进 tt 的高位 ---
-        int[] cf = this.cftab;
-        cf[0] = 0;
-        for (int i = 0; i < 256; i = i + 1) { cf[i + 1] = this.unzftab[i]; }
-        for (int i = 1; i < 257; i = i + 1) { cf[i] = cf[i] + cf[i - 1]; }
-        for (int i = 0; i < nblock; i = i + 1) {
-            int ch = ttArr[i] & 255;
-            int p = cf[ch];
-            ttArr[p] = ttArr[p] | (i << 8);
-            cf[ch] = p + 1;
-        }
-
-        // --- RLE1 解码 + CRC（局部变量化消除每字节方法调用与字段读写）---
-        int crc = -1;  // 0xFFFFFFFF
-        int[] crcTab = this.crcTable;
-        byte[] obuf = this.outBuf;
-        int obufLen = obuf.Length;
-        int opos = this.outPos;
-        int tPos = ttArr[origPtr] >> 8;
-        int left = nblock;
-        int prev = -1;
-        int runCount = 0;
-        while (left > 0) {
-            tPos = ttArr[tPos];
-            int ch = tPos & 255;
-            tPos = tPos >> 8;
-            left = left - 1;
-            if (runCount == 4) {
-                // 该字节是额外重复的次数（0..251）。
-                byte pb = (byte)(prev & 255);
-                for (int k = 0; k < ch; k = k + 1) {
-                    crc = (crc << 8) ^ crcTab[((crc >> 24) ^ prev) & 255];
-                    obuf[opos] = pb;
-                    opos = opos + 1;
-                    if (opos == obufLen) {
-                        this.outPos = opos;
-                        this.FlushOut();
-                        opos = 0;
-                    }
-                }
-                runCount = 0;
-                prev = -1;
-                continue;
-            }
-            if (ch == prev) {
-                runCount = runCount + 1;
-            } else {
-                runCount = 1;
-                prev = ch;
-            }
-            crc = (crc << 8) ^ crcTab[((crc >> 24) ^ ch) & 255];
-            obuf[opos] = (byte)ch;
-            opos = opos + 1;
-            if (opos == obufLen) {
-                this.outPos = opos;
-                this.FlushOut();
-                opos = 0;
-            }
-        }
-        this.outPos = opos;
-        this.blockCrc = crc;
-        int got = (crc ^ -1);
-        if (got != wantCrc) { return false; }
-        this.combinedCrc = ((this.combinedCrc << 1) | ((this.combinedCrc >> 31) & 1))
-            ^ got;
-        return !this.failed;
+        return this.EmitInverseBwtBlock(ttArr, nblock, origPtr, wantCrc);
     }
 
     // 按需扩容 tt 数组（倍增上限为 blockSize）。
