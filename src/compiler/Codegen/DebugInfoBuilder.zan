@@ -1,0 +1,407 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Compiler.Base;
+using Zan.Compiler.Sema;
+using Zan.Compiler.Mir;
+using Zan.Compiler.Llvm;
+
+namespace Zan.Compiler.Codegen;
+
+/// <summary>
+/// Emits LLVM 20 DWARF / CodeView debug metadata via LlvmDiBuilder when compiling with -g.
+/// Creates DICompileUnit, DIFile cache, basic/pointer DITypes, DISubprograms, and per-instruction
+/// DILocation nodes mapped from SourceMap spans.
+/// </summary>
+public class DebugInfoBuilder {
+    private const int FlagBehaviorWarning = 1;
+    private const uint DwarfLangC = 1U;
+    private const uint DwarfEmissionFull = 1U;
+
+    private const uint DwAteBoolean = 2U;
+    private const uint DwAteFloat = 4U;
+    private const uint DwAteSigned = 5U;
+    private const uint DwAteUnsigned = 7U;
+    private const uint DwAteUnsignedChar = 8U;
+
+    private LlvmContext ctx;
+    private LlvmModule mod;
+    private LlvmDiBuilder dib;
+    private MirModule mir;
+    private SourceMap sourceMap;
+    private bool enabled;
+    private bool isOptimized;
+
+    private nint cuMd;
+    private nint primaryFileMd;
+    private Dictionary<int, nint> fileCache;
+
+    private nint diBool;
+    private nint diI8;
+    private nint diU8;
+    private nint diI16;
+    private nint diU16;
+    private nint diI32;
+    private nint diU32;
+    private nint diI64;
+    private nint diU64;
+    private nint diF32;
+    private nint diF64;
+    private nint diPtr;
+
+    private nint curSubprogram;
+    private uint curLine;
+    private uint curCol;
+    private nint curLocMd;
+
+    public DebugInfoBuilder(
+        LlvmContext ctx,
+        LlvmModule mod,
+        MirModule mir,
+        SourceMap sourceMap,
+        string targetTriple,
+        bool emitDebugInfo,
+        bool isOptimized
+    ) {
+        this.ctx = ctx;
+        this.mod = mod;
+        this.dib = null;
+        this.mir = mir;
+        this.sourceMap = sourceMap;
+        this.enabled = false;
+        this.isOptimized = isOptimized;
+        this.cuMd = 0;
+        this.primaryFileMd = 0;
+        this.fileCache = new Dictionary<int, nint>();
+
+        this.diBool = 0;
+        this.diI8 = 0;
+        this.diU8 = 0;
+        this.diI16 = 0;
+        this.diU16 = 0;
+        this.diI32 = 0;
+        this.diU32 = 0;
+        this.diI64 = 0;
+        this.diU64 = 0;
+        this.diF32 = 0;
+        this.diF64 = 0;
+        this.diPtr = 0;
+
+        this.curSubprogram = 0;
+        this.curLine = 0U;
+        this.curCol = 0U;
+        this.curLocMd = 0;
+
+        if (!emitDebugInfo || ctx == null || mod == null || !ctx.SupportsDebugInfo()) {
+            return;
+        }
+
+        this.Initialize(targetTriple);
+    }
+
+    public bool IsEnabled {
+        get { return this.enabled; }
+    }
+
+    private void Initialize(string targetTriple) {
+        nint i32Ty = this.ctx.Int32Type();
+        nint verMd = this.ctx.ValueAsMetadata(this.ctx.ConstInt(i32Ty, 3UL, false));
+        this.mod.AddModuleFlag(FlagBehaviorWarning, "Debug Info Version", verMd);
+
+        if (DebugInfoBuilder.IsMsvcTriple(targetTriple)) {
+            nint cvMd = this.ctx.ValueAsMetadata(this.ctx.ConstInt(i32Ty, 1UL, false));
+            this.mod.AddModuleFlag(FlagBehaviorWarning, "CodeView", cvMd);
+        } else {
+            nint dwMd = this.ctx.ValueAsMetadata(this.ctx.ConstInt(i32Ty, 4UL, false));
+            this.mod.AddModuleFlag(FlagBehaviorWarning, "Dwarf Version", dwMd);
+        }
+
+        this.dib = LlvmDiBuilder.Create(this.ctx, this.mod);
+        if (this.dib == null) {
+            return;
+        }
+
+        this.primaryFileMd = this.CreatePrimaryFile();
+        if (this.primaryFileMd == 0) {
+            this.primaryFileMd = this.dib.CreateFile("main.zan", ".");
+        }
+
+        this.cuMd = this.dib.CreateCompileUnit(
+            DwarfLangC,
+            this.primaryFileMd,
+            "zanc 2.0",
+            this.isOptimized,
+            "",
+            0U,
+            DwarfEmissionFull);
+        if (this.cuMd == 0) {
+            return;
+        }
+
+        this.diBool = this.dib.CreateBasicType("bool", 8UL, DwAteBoolean, 0U);
+        this.diI8 = this.dib.CreateBasicType("sbyte", 8UL, DwAteSigned, 0U);
+        this.diU8 = this.dib.CreateBasicType("byte", 8UL, DwAteUnsignedChar, 0U);
+        this.diI16 = this.dib.CreateBasicType("short", 16UL, DwAteSigned, 0U);
+        this.diU16 = this.dib.CreateBasicType("ushort", 16UL, DwAteUnsigned, 0U);
+        this.diI32 = this.dib.CreateBasicType("int", 32UL, DwAteSigned, 0U);
+        this.diU32 = this.dib.CreateBasicType("uint", 32UL, DwAteUnsigned, 0U);
+        this.diI64 = this.dib.CreateBasicType("long", 64UL, DwAteSigned, 0U);
+        this.diU64 = this.dib.CreateBasicType("ulong", 64UL, DwAteUnsigned, 0U);
+        this.diF32 = this.dib.CreateBasicType("float", 32UL, DwAteFloat, 0U);
+        this.diF64 = this.dib.CreateBasicType("double", 64UL, DwAteFloat, 0U);
+
+        ulong ptrBits = (this.mir != null && this.mir.Target != null) ? ((ulong)this.mir.Target.PointerSize() * 8UL) : 64UL;
+        this.diPtr = this.dib.CreatePointerType(this.diU8, ptrBits, (uint)ptrBits, "ptr");
+
+        this.enabled = true;
+    }
+
+    private nint CreatePrimaryFile() {
+        if (this.sourceMap == null) {
+            return 0;
+        }
+        int count = this.sourceMap.FileCount();
+        for (int i = 0; i < count; i = i + 1) {
+            SourceFile sf = this.sourceMap.GetFile(i);
+            if (sf == null || sf.Path == null || sf.Path.Length == 0) { continue; }
+            if (sf.Path.StartsWith("<")) { continue; }
+            return this.GetOrCreateFile(i);
+        }
+        if (count > 0) {
+            return this.GetOrCreateFile(0);
+        }
+        return 0;
+    }
+
+    private nint GetOrCreateFile(int fileId) {
+        if (!this.enabled && this.dib == null) {
+            return 0;
+        }
+        nint cached = 0;
+        if (this.fileCache.TryGetValue(fileId, out cached)) {
+            return cached;
+        }
+        if (this.sourceMap == null) {
+            return this.primaryFileMd;
+        }
+        SourceFile sf = this.sourceMap.GetFile(fileId);
+        if (sf == null || sf.Path == null || sf.Path.Length == 0) {
+            return this.primaryFileMd;
+        }
+        string norm = sf.Path.Replace("\\", "/");
+        string fileName = Path.GetFileName(norm);
+        string dirName = Path.GetDirectoryName(norm);
+        if (fileName == null || fileName.Length == 0) { fileName = norm; }
+        if (dirName == null || dirName.Length == 0) { dirName = "."; }
+        nint md = this.dib.CreateFile(fileName, dirName);
+        if (md != 0) {
+            this.fileCache[fileId] = md;
+            return md;
+        }
+        return this.primaryFileMd;
+    }
+
+    private nint MapDiType(int typeId) {
+        if (this.mir == null || this.mir.Types == null || typeId <= 0) {
+            return 0;
+        }
+        SemaType ti = this.mir.Types.GetType(typeId);
+        switch (ti.Kind) {
+            case TypeKind.Void: return 0;
+            case TypeKind.Bool: return this.diBool;
+            case TypeKind.I8: return this.diI8;
+            case TypeKind.U8: return this.diU8;
+            case TypeKind.I16: return this.diI16;
+            case TypeKind.U16: return this.diU16;
+            case TypeKind.I32:
+            case TypeKind.Char:
+            case TypeKind.Enum:
+                return this.diI32;
+            case TypeKind.U32: return this.diU32;
+            case TypeKind.I64: return this.diI64;
+            case TypeKind.U64: return this.diU64;
+            case TypeKind.F32: return this.diF32;
+            case TypeKind.F64: return this.diF64;
+            case TypeKind.NInt:
+            case TypeKind.NUInt:
+            case TypeKind.String:
+            case TypeKind.Class:
+            case TypeKind.Interface:
+            case TypeKind.Array:
+            case TypeKind.Ptr:
+            case TypeKind.Delegate:
+            case TypeKind.Task:
+            case TypeKind.Ref:
+                return this.diPtr;
+            default:
+                return this.diPtr;
+        }
+    }
+
+    /// <summary>
+    /// Attaches a DISubprogram to llvmFn and primes the builder with a valid initial DILocation.
+    /// </summary>
+    public void BeginFunction(
+        MirFunc fn,
+        string displayName,
+        string linkageName,
+        nint llvmFn,
+        bool isLocalToUnit,
+        LlvmBuilder builder
+    ) {
+        this.curSubprogram = 0;
+        this.curLine = 0U;
+        this.curCol = 0U;
+        this.curLocMd = 0;
+
+        if (!this.enabled || fn == null || llvmFn == 0 || builder == null) {
+            return;
+        }
+
+        SourceSpan fnSpan = this.ResolveFunctionSpan(fn);
+        nint fileMd = this.primaryFileMd;
+        uint lineNo = 1U;
+        uint colNo = 1U;
+        if (fnSpan.IsValid() && this.sourceMap != null) {
+            fileMd = this.GetOrCreateFile(fnSpan.FileId);
+            SourceLineCol lc = this.sourceMap.ResolveSpan(fnSpan);
+            if (lc.Line > 0) { lineNo = (uint)lc.Line; }
+            if (lc.Column > 0) { colNo = (uint)lc.Column; }
+        }
+
+        int paramCount = 0;
+        for (int i = 0; i < fn.Locals.Count; i = i + 1) {
+            if (fn.Locals[i].IsParam) {
+                paramCount = paramCount + 1;
+            }
+        }
+        nint[] sigTypes = new nint[1 + paramCount];
+        sigTypes[0] = this.MapDiType(fn.ReturnTypeId);
+        int idx = 1;
+        for (int i = 0; i < fn.Locals.Count; i = i + 1) {
+            if (fn.Locals[i].IsParam) {
+                sigTypes[idx] = this.MapDiType(fn.Locals[i].TypeId);
+                idx = idx + 1;
+            }
+        }
+
+        nint subTy = this.dib.CreateSubroutineType(fileMd, sigTypes, 0U);
+        nint sp = this.dib.CreateFunction(
+            fileMd,
+            displayName,
+            linkageName,
+            fileMd,
+            lineNo,
+            subTy,
+            isLocalToUnit,
+            true,
+            lineNo,
+            0U,
+            this.isOptimized);
+        if (sp == 0) {
+            return;
+        }
+
+        this.mod.SetSubprogram(llvmFn, sp);
+        this.curSubprogram = sp;
+        this.SetLineCol(lineNo, colNo, builder);
+    }
+
+    /// <summary>Updates the active instruction debug location from a MIR SourceSpan.</summary>
+    public void SetLocation(SourceSpan span, LlvmBuilder builder) {
+        if (!this.enabled || this.curSubprogram == 0 || builder == null) {
+            return;
+        }
+        if (!span.IsValid() || this.sourceMap == null) {
+            if (this.curLocMd != 0) {
+                builder.SetCurrentDebugLocation(this.curLocMd);
+            }
+            return;
+        }
+        SourceLineCol lc = this.sourceMap.ResolveSpan(span);
+        if (lc.Line <= 0) {
+            if (this.curLocMd != 0) {
+                builder.SetCurrentDebugLocation(this.curLocMd);
+            }
+            return;
+        }
+        uint line = (uint)lc.Line;
+        uint col = lc.Column > 0 ? (uint)lc.Column : 1U;
+        this.SetLineCol(line, col, builder);
+    }
+
+    public void EndFunction(LlvmBuilder builder) {
+        this.curSubprogram = 0;
+        this.curLine = 0U;
+        this.curCol = 0U;
+        this.curLocMd = 0;
+        if (builder != null) {
+            builder.SetCurrentDebugLocation(0);
+        }
+    }
+
+    public void ClearLocation(LlvmBuilder builder) {
+        if (builder != null) {
+            builder.SetCurrentDebugLocation(0);
+        }
+    }
+
+    public void Finalize() {
+        if (this.enabled && this.dib != null) {
+            this.dib.Finalize();
+        }
+    }
+
+    public void Dispose() {
+        if (this.dib != null) {
+            this.dib.Dispose();
+            this.dib = null;
+        }
+        this.enabled = false;
+    }
+
+    private void SetLineCol(uint line, uint col, LlvmBuilder builder) {
+        if (this.curLocMd != 0 && this.curLine == line && this.curCol == col) {
+            builder.SetCurrentDebugLocation(this.curLocMd);
+            return;
+        }
+        nint loc = this.dib.CreateDebugLocation(line, col, this.curSubprogram);
+        if (loc != 0) {
+            this.curLine = line;
+            this.curCol = col;
+            this.curLocMd = loc;
+            builder.SetCurrentDebugLocation(loc);
+        }
+    }
+
+    private SourceSpan ResolveFunctionSpan(MirFunc fn) {
+        for (int i = 0; i < fn.Locals.Count; i = i + 1) {
+            if (fn.Locals[i].Span.IsValid()) {
+                return fn.Locals[i].Span;
+            }
+        }
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                if (blk.Insts[k].Span.IsValid()) {
+                    return blk.Insts[k].Span;
+                }
+            }
+            if (blk.Term.Span.IsValid()) {
+                return blk.Term.Span;
+            }
+        }
+        return SourceSpan.Invalid();
+    }
+
+    private static bool IsMsvcTriple(string triple) {
+        if (triple == null || triple.Length == 0) {
+            return false;
+        }
+        string low = triple.ToLower();
+        if (low.Contains("msvc")) {
+            return true;
+        }
+        return low.Contains("windows") && !low.Contains("mingw") && !low.Contains("gnu");
+    }
+}

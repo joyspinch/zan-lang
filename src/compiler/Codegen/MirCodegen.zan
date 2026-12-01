@@ -47,6 +47,8 @@ public partial class MirCodegen {
     private VTableBuilder vtables;
     private EhCodegen eh;
     private TbaaBuilder tbaa;
+    private DebugInfoBuilder debugInfo;
+    private IntrinsicCodegen intrinsics;
 
     private List<FuncDeclInfo> funcDecls;
     private Dictionary<int, nint> staticGlobals;
@@ -73,6 +75,8 @@ public partial class MirCodegen {
         this.vtables = null;
         this.eh = null;
         this.tbaa = null;
+        this.debugInfo = null;
+        this.intrinsics = null;
         this.funcDecls = new List<FuncDeclInfo>();
         this.staticGlobals = new Dictionary<int, nint>();
         this.structArrRelFns = new Dictionary<int, nint>();
@@ -150,6 +154,15 @@ public partial class MirCodegen {
             this.rt = new RuntimeDeclTable(this.ctx, this.mod);
             this.eh = new EhCodegen(this.ctx, this.mod, this.rt, this.IsWindowsTriple(triple));
             this.tbaa = new TbaaBuilder(this.ctx, this.mir.Types);
+            this.debugInfo = new DebugInfoBuilder(
+                this.ctx,
+                this.mod,
+                this.mir,
+                this.opts.SourceMap,
+                triple,
+                this.opts.EmitDebugInfo,
+                this.opts.OptLevel > 0);
+            this.intrinsics = new IntrinsicCodegen(this.ctx, this.mod, this.builder, this.mapper, this.mir);
 
             this.DeclareStaticGlobals();
             this.DeclareAllFunctions();
@@ -163,8 +176,21 @@ public partial class MirCodegen {
             this.eh.EnsureGlobalsAndHelpers(this.builder);
 
             this.LowerAllFunctions();
+            this.debugInfo.ClearLocation(this.builder);
             this.BuildClassDestructorTable();
             this.EmitEntryWrapper();
+
+            EmbedPacker embedPacker = new EmbedPacker(
+                this.ctx,
+                this.mod,
+                this.builder,
+                this.mapper.IntPtrType(),
+                this.diag);
+            if (!embedPacker.Emit(this.opts.EmbedSpecs)) {
+                return false;
+            }
+
+            this.debugInfo.Finalize();
 
             if (this.opts.VerifyModule) {
                 string verifyErr = "";
@@ -213,6 +239,11 @@ public partial class MirCodegen {
     }
 
     private void DisposeLlvmHandles() {
+        if (this.debugInfo != null) {
+            this.debugInfo.Dispose();
+            this.debugInfo = null;
+        }
+        this.intrinsics = null;
         if (this.builder != null) {
             this.builder.Dispose();
             this.builder = null;
@@ -433,6 +464,9 @@ public partial class MirCodegen {
         if (symId <= 0 || this.mir.Symbols == null || this.mir.Interner == null) {
             return false;
         }
+        if (this.intrinsics != null && this.intrinsics.IsHardwareIntrinsicSym(symId)) {
+            return true;
+        }
         Symbol s = this.mir.Symbols.GetSymbol(symId);
         if (!s.IsValid() || s.Kind != SymbolKind.Method) {
             return false;
@@ -468,6 +502,25 @@ public partial class MirCodegen {
         this.curFunc = fn;
         this.curLlvmFn = decl.FnVal;
         this.curVolatileLocals = fn.EhFrameCount > 0;
+
+        if (this.debugInfo != null && this.debugInfo.IsEnabled) {
+            string dispName = decl.MangledName;
+            bool isLocal = !fn.IsEntry;
+            if (fn.SymId > 0 && this.mir.Symbols != null && this.mir.Interner != null) {
+                Symbol fs = this.mir.Symbols.GetSymbol(fn.SymId);
+                if (fs.IsValid()) {
+                    if (fs.FullNameId > 0) {
+                        dispName = this.mir.Interner.Get(fs.FullNameId);
+                    } else if (fs.NameId > 0) {
+                        dispName = this.mir.Interner.Get(fs.NameId);
+                    }
+                    if ((fs.ExtraFlags & SymExtraFlags.Export()) != 0) {
+                        isLocal = false;
+                    }
+                }
+            }
+            this.debugInfo.BeginFunction(fn, dispName, decl.MangledName, this.curLlvmFn, isLocal, this.builder);
+        }
 
         nint entryBb = this.mod.AppendBasicBlock(this.curLlvmFn, "entry");
         this.curBlockHandles = new nint[fn.Blocks.Count];
@@ -532,13 +585,23 @@ public partial class MirCodegen {
             this.builder.PositionAtEnd(this.curBlockHandles[b]);
 
             for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                if (this.debugInfo != null && this.debugInfo.IsEnabled) {
+                    this.debugInfo.SetLocation(blk.Insts[k].Span, this.builder);
+                }
                 this.EmitInst(blk.Insts[k]);
             }
 
             nint activeBb = this.builder.GetInsertBlock();
             if (activeBb != 0 && this.mod.GetBasicBlockTerminator(activeBb) == 0) {
+                if (this.debugInfo != null && this.debugInfo.IsEnabled) {
+                    this.debugInfo.SetLocation(blk.Term.Span, this.builder);
+                }
                 this.EmitTerm(blk.Term);
             }
+        }
+
+        if (this.debugInfo != null && this.debugInfo.IsEnabled) {
+            this.debugInfo.EndFunction(this.builder);
         }
     }
 
@@ -1583,6 +1646,32 @@ public partial class MirCodegen {
     private void EmitBuiltinIntrinsicCall(int dstLocal, int retTypeId, int symId, int argStart, int argLen) {
         Symbol s = this.mir.Symbols.GetSymbol(symId);
         string full = s.FullNameId > 0 ? this.mir.Interner.Get(s.FullNameId) : "";
+
+        if (this.intrinsics != null && this.intrinsics.IsHardwareIntrinsicSym(symId)) {
+            int fid = this.mir.LookupFuncBySym(symId);
+            FuncDeclInfo decl = (fid >= 0 && fid < this.funcDecls.Count) ? this.funcDecls[fid] : null;
+            int effRetTid = decl != null ? decl.RetTypeId : retTypeId;
+            nint[] argVals = new nint[argLen];
+            int[] argTids = new int[argLen];
+            for (int i = 0; i < argLen; i = i + 1) {
+                int argLocal = this.curFunc.ArgPool[argStart + i];
+                int pTid = (decl != null && i < decl.ParamTypeIds.Count)
+                    ? decl.ParamTypeIds[i]
+                    : this.curFunc.Locals[argLocal].TypeId;
+                argTids[i] = pTid;
+                argVals[i] = this.PrepareCallArg(argLocal, pTid);
+            }
+            nint outVal = 0;
+            int outTid = effRetTid;
+            if (this.intrinsics.TryEmit(full, argVals, argTids, effRetTid, out outVal, out outTid)) {
+                if (outVal != 0 && dstLocal >= 0 && outTid != this.mir.Types.TypeVoid) {
+                    int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+                    nint finalVal = this.CoerceValue(outVal, outTid, dstTid);
+                    this.StoreLocalRaw(dstLocal, finalVal, dstTid);
+                }
+                return;
+            }
+        }
 
         if (full == "System.ZanCoreRt.HashKey" && argLen >= 1) {
             int argLocal = this.curFunc.ArgPool[argStart];

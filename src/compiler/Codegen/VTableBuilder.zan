@@ -48,6 +48,8 @@ public class VTableBuilder {
     private nint fnIsIfaceTy;
     private nint fnIfaceLookup;
     private nint fnIfaceLookupTy;
+    private nint fnIsString;
+    private nint fnIsStringTy;
 
     public VTableBuilder(
         LlvmContext ctx,
@@ -84,6 +86,8 @@ public class VTableBuilder {
         this.fnIsIfaceTy = 0;
         this.fnIfaceLookup = 0;
         this.fnIfaceLookupTy = 0;
+        this.fnIsString = 0;
+        this.fnIsStringTy = 0;
     }
 
     public void BuildAll(LlvmBuilder builder) {
@@ -141,6 +145,40 @@ public class VTableBuilder {
         // Phase 3: Emit O(1) direct RTTI lookup tables and runtime dispatch helpers.
         this.EmitRttiTables(symCount);
         this.EmitHelperFunctions(builder);
+        this.EmitIsStringHelper(builder);
+    }
+
+    private void EmitIsStringHelper(LlvmBuilder builder) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i8Ty = this.ctx.Int8Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint[] p = new nint[1];
+        p[0] = ptrTy;
+        this.fnIsStringTy = this.ctx.FunctionType(i8Ty, p, false);
+        this.fnIsString = this.mod.AddFunction("zan_rtti_is_string", this.fnIsStringTy);
+        this.mod.SetLinkage(this.fnIsString, LlvmLinkage.Internal);
+
+        nint entryBb = this.mod.AppendBasicBlock(this.fnIsString, "entry");
+        nint checkBb = this.mod.AppendBasicBlock(this.fnIsString, "check");
+        nint nullBb = this.mod.AppendBasicBlock(this.fnIsString, "null");
+
+        builder.PositionAtEnd(entryBb);
+        nint obj = this.mod.GetParam(this.fnIsString, 0U);
+        nint isNull = builder.BuildICmp(LlvmIntPredicate.Eq, obj, this.ctx.ConstPointerNull(ptrTy), "isnull");
+        builder.BuildCondBr(isNull, nullBb, checkBb);
+
+        builder.PositionAtEnd(checkBb);
+        nint[] off = new nint[1];
+        off[0] = this.ctx.ConstInt(i64Ty, (ulong)(-4L), true);
+        nint tagPtr = builder.BuildInBoundsGep2(i8Ty, obj, off, "tagp");
+        nint tag = builder.BuildLoad2(i32Ty, tagPtr, "tag");
+        nint masked = builder.BuildAnd(tag, this.ctx.ConstInt(i32Ty, 0x7FFFFFFFUL, false), "mtag");
+        nint isStr = builder.BuildICmp(LlvmIntPredicate.Eq, masked, this.ctx.ConstInt(i32Ty, 0x5A414E53UL, false), "isstr");
+        builder.BuildRet(builder.BuildZExt(isStr, i8Ty, "isstr8"));
+
+        builder.PositionAtEnd(nullBb);
+        builder.BuildRet(this.ctx.ConstInt(i8Ty, 0UL, false));
     }
 
     public bool HasVptrAtZero(int classSymId) {
@@ -252,6 +290,11 @@ public class VTableBuilder {
             args[1] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)ti.SymId, false);
             return builder.BuildCall2(this.fnIsIfaceTy, this.fnIsIface, args, "is.iface");
         }
+        if (ti.Kind == TypeKind.String && this.fnIsString != 0) {
+            nint[] args = new nint[1];
+            args[0] = objPtr;
+            return builder.BuildCall2(this.fnIsStringTy, this.fnIsString, args, "is.str");
+        }
 
         nint nonNull = builder.BuildICmp(
             LlvmIntPredicate.Ne,
@@ -272,6 +315,7 @@ public class VTableBuilder {
         }
         SemaType ti = this.mir.Types.GetType(targetTypeId);
         bool needsCheck = ti.Kind == TypeKind.Class || ti.Kind == TypeKind.Interface ||
+                          ti.Kind == TypeKind.String ||
                           (ti.Kind == TypeKind.GenericInst && !this.mapper.IsStructValueType(targetTypeId));
         if (!needsCheck) {
             return objPtr;

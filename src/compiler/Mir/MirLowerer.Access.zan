@@ -618,4 +618,238 @@ public partial class MirLowerer {
             blk.Insts[lastIdx] = inst;
         }
     }
+
+    private void EmitDefaultCtorChain(int objLocal, int clsSymId, int ownerGenericTypeId, SourceSpan span) {
+        if (objLocal < 0 || clsSymId <= 0) { return; }
+        Symbol clsSym = this.Sema.Symbols.GetSymbol(clsSymId);
+        if (clsSym.Kind == SymbolKind.Class && clsSym.BaseSymId > 0) {
+            int baseCtor = this.Sema.Symbols.ResolveCtorOverload(clsSym.BaseSymId, new List<int>(), this.Sema.Types);
+            if (baseCtor > 0) {
+                List<int> baseArgs = new List<int>();
+                baseArgs.Add(objLocal);
+                this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, baseCtor, baseArgs, false, false, -1, span);
+            } else {
+                this.EmitDefaultCtorChain(objLocal, clsSym.BaseSymId, 0, span);
+            }
+        }
+        this.EmitInstanceFieldInitializersOnTarget(objLocal, clsSymId, ownerGenericTypeId, span, false);
+    }
+
+    private void EmitInstanceFieldInitializersOnTarget(
+        int targetLocal,
+        int ownerTypeSymId,
+        int ownerGenericTypeId,
+        SourceSpan fallbackSpan,
+        bool flushTemps
+    ) {
+        if (targetLocal < 0 || ownerTypeSymId <= 0) { return; }
+        MirGenericSpec spec = ownerGenericTypeId > 0
+            ? MirGenericBuilder.EnsureGenericSpec(this.module, ownerGenericTypeId)
+            : null;
+        List<int> tpSyms = ownerGenericTypeId > 0 ? this.Sema.Symbols.GetTypeParamList(ownerTypeSymId) : null;
+        List<int> tpArgs = ownerGenericTypeId > 0 ? this.Sema.Types.GetTypeArgs(ownerGenericTypeId) : null;
+        int mCount = this.Sema.Symbols.GetMemberCount(ownerTypeSymId);
+        for (int i = 0; i < mCount; i = i + 1) {
+            int mid = this.Sema.Symbols.GetMember(ownerTypeSymId, i);
+            Symbol fs = this.Sema.Symbols.GetSymbol(mid);
+            if (fs.IsStatic() || fs.AstNodeId < 0) { continue; }
+            int initExprId = -1;
+            AstNode declNode = this.Arena.GetNode(fs.AstNodeId);
+            if (fs.Kind == SymbolKind.Field && declNode.Kind == AstKind.FieldDecl) {
+                initExprId = declNode.B;
+            } else if (fs.Kind == SymbolKind.Property && (fs.ExtraFlags & SymExtraFlags.IsIndexer()) == 0 && declNode.Kind == AstKind.PropertyDecl) {
+                initExprId = declNode.D;
+            }
+            if (initExprId < 0) { continue; }
+            int fieldType = fs.TypeId;
+            if (tpSyms != null && tpArgs != null) {
+                fieldType = this.Sema.Types.SubstituteType(fieldType, tpSyms, tpArgs);
+            }
+            fieldType = this.SubstType(fieldType);
+            int initVal = this.LowerExpr(initExprId);
+            if (initVal >= 0) {
+                if (this.NeedsArcType(fieldType)) {
+                    this.Emit(MirInst.MakeArcOp(MirOp.Retain, initVal, fieldType, declNode.Span));
+                }
+                int fieldIdx = fs.SlotIndex;
+                int flags = MirInstFlags.None();
+                if (spec != null) {
+                    int specOff = spec.GetFieldOffset(mid);
+                    if (specOff >= 0) {
+                        fieldIdx = specOff;
+                        flags = MirInstFlags.RawByteOffset();
+                    }
+                }
+                this.Emit(MirInst.MakeSetField(targetLocal, initVal, fieldType, mid, fieldIdx, flags, declNode.Span));
+            }
+            if (flushTemps) {
+                this.FlushStmtTemps(fallbackSpan);
+            }
+        }
+    }
+
+    private void FinalizeCallArgs(
+        int callSymId,
+        int ownerGenericTypeId,
+        List<int> argLocals,
+        List<int> actualArgTypes,
+        bool hasReceiverArg,
+        SourceSpan span
+    ) {
+        if (callSymId <= 0) { return; }
+        int paramCount = this.Sema.Symbols.GetParamCount(callSymId);
+        if (paramCount <= 0) { return; }
+
+        Symbol lastP = this.Sema.Symbols.GetSymbol(this.Sema.Symbols.GetParam(callSymId, paramCount - 1));
+        bool hasParams = (lastP.Flags & AstFlags.Params()) != 0;
+        int fixedCount = hasParams ? paramCount - 1 : paramCount;
+        int offset = hasReceiverArg ? 1 : 0;
+        int explicitArgCount = argLocals.Count - offset;
+
+        // Fill omitted fixed parameters that have default values.
+        while (explicitArgCount < fixedCount) {
+            Symbol ps = this.Sema.Symbols.GetSymbol(this.Sema.Symbols.GetParam(callSymId, explicitArgCount));
+            if ((ps.ExtraFlags & SymExtraFlags.HasDefaultVal()) == 0 || ps.AstNodeId < 0) { break; }
+            AstNode pn = this.Arena.GetNode(ps.AstNodeId);
+            if (pn.B < 0) { break; }
+            int defLoc = this.LowerExpr(pn.B);
+            argLocals.Add(defLoc);
+            int defType = defLoc >= 0 ? this.curFunc.Locals[defLoc].TypeId : this.GetNodeTypeSubst(pn.B);
+            actualArgTypes.Add(defType);
+            explicitArgCount = explicitArgCount + 1;
+        }
+
+        if (!hasParams) { return; }
+
+        int paramsArrType = lastP.TypeId;
+        if (ownerGenericTypeId > 0) {
+            SemaType ownerTi = this.Sema.Types.GetType(ownerGenericTypeId);
+            if (ownerTi.SymId > 0) {
+                List<int> tpSyms = this.Sema.Symbols.GetTypeParamList(ownerTi.SymId);
+                List<int> tpArgs = this.Sema.Types.GetTypeArgs(ownerGenericTypeId);
+                paramsArrType = this.Sema.Types.SubstituteType(paramsArrType, tpSyms, tpArgs);
+            }
+        }
+        paramsArrType = this.SubstType(paramsArrType);
+        SemaType arrTi = this.Sema.Types.GetType(paramsArrType);
+        if (arrTi.Kind != TypeKind.Array) { return; }
+
+        bool alreadyArray = false;
+        if (explicitArgCount == paramCount && actualArgTypes.Count > fixedCount) {
+            int passedType = actualArgTypes[fixedCount];
+            if (passedType == paramsArrType || this.Sema.Types.GetType(passedType).Kind == TypeKind.Null) {
+                alreadyArray = true;
+            }
+        }
+        if (alreadyArray || explicitArgCount < fixedCount) { return; }
+
+        int packCount = explicitArgCount - fixedCount;
+        int elemType = arrTi.ElemTypeId;
+        int lenLocal = this.AllocTemp(this.Sema.Types.TypeI32, span);
+        this.Emit(MirInst.MakeConstInt(lenLocal, this.Sema.Types.TypeI32, (long)packCount, span));
+        int arrLocal = this.AllocTemp(paramsArrType, span);
+        this.Emit(MirInst.MakeNewArray(arrLocal, paramsArrType, elemType, lenLocal, span));
+        this.TrackOwnedTemp(arrLocal);
+
+        for (int j = 0; j < packCount; j = j + 1) {
+            int elVal = argLocals[offset + fixedCount + j];
+            int idxConst = this.AllocTemp(this.Sema.Types.TypeI32, span);
+            this.Emit(MirInst.MakeConstInt(idxConst, this.Sema.Types.TypeI32, (long)j, span));
+            if (this.NeedsArcType(elemType)) {
+                this.Emit(MirInst.MakeArcOp(MirOp.Retain, elVal, elemType, span));
+            }
+            this.Emit(MirInst.MakeSetElem(arrLocal, idxConst, elVal, elemType, span));
+        }
+
+        List<int> keptArgs = new List<int>();
+        for (int i = 0; i < offset + fixedCount; i = i + 1) {
+            keptArgs.Add(argLocals[i]);
+        }
+        keptArgs.Add(arrLocal);
+        argLocals.Clear();
+        for (int i = 0; i < keptArgs.Count; i = i + 1) {
+            argLocals.Add(keptArgs[i]);
+        }
+
+        List<int> keptTypes = new List<int>();
+        for (int i = 0; i < fixedCount && i < actualArgTypes.Count; i = i + 1) {
+            keptTypes.Add(actualArgTypes[i]);
+        }
+        keptTypes.Add(paramsArrType);
+        actualArgTypes.Clear();
+        for (int i = 0; i < keptTypes.Count; i = i + 1) {
+            actualArgTypes.Add(keptTypes[i]);
+        }
+    }
+
+    private void LowerObjectAndCollectionInit(
+        int initNodeId,
+        int objLocal,
+        int exprType,
+        SemaType objTi,
+        MirGenericSpec spec
+    ) {
+        if (initNodeId < 0) { return; }
+        AstNode initList = this.Arena.GetNode(initNodeId);
+        int addNameId = this.Interner.Intern("Add");
+        int ownerGen = objTi.Kind == TypeKind.GenericInst ? exprType : 0;
+        List<int> ownerTpSyms = (objTi.SymId > 0 && ownerGen > 0) ? this.Sema.Symbols.GetTypeParamList(objTi.SymId) : null;
+        List<int> ownerTpArgs = (objTi.SymId > 0 && ownerGen > 0) ? this.Sema.Types.GetTypeArgs(exprType) : null;
+
+        for (int i = 0; i < initList.ListLen; i = i + 1) {
+            int itemId = this.Arena.GetChild(initNodeId, i);
+            AstNode item = this.Arena.GetNode(itemId);
+            if (item.Kind == AstKind.Assign && item.Op == TokenKind.Eq &&
+                item.A >= 0 && item.B >= 0 && this.Arena.GetNode(item.A).Kind == AstKind.Ident) {
+                AstNode lhs = this.Arena.GetNode(item.A);
+                int fieldSym = objTi.SymId > 0 ? this.Sema.Symbols.LookupMember(objTi.SymId, lhs.NameId) : 0;
+                int val = this.LowerExpr(item.B);
+                int fType = fieldSym > 0 ? this.SubstType(this.Sema.Symbols.GetSymbol(fieldSym).TypeId) : this.GetNodeTypeSubst(item.B);
+                if (fieldSym > 0 && this.Sema.Symbols.GetSymbol(fieldSym).Kind == SymbolKind.Property) {
+                    this.LowerPropertyWrite(fieldSym, objLocal, ownerGen, val, fType, item.Span);
+                    continue;
+                }
+                int fSlot = fieldSym > 0 ? this.Sema.Symbols.GetSymbol(fieldSym).SlotIndex : -1;
+                int fFlags = MirInstFlags.None();
+                if (spec != null && fieldSym > 0) {
+                    int specOff = spec.GetFieldOffset(fieldSym);
+                    if (specOff >= 0) {
+                        fSlot = specOff;
+                        fFlags = MirInstFlags.RawByteOffset();
+                    }
+                    int specFt = spec.GetFieldType(fieldSym);
+                    if (specFt > 0) { fType = specFt; }
+                }
+                this.EmitArcFieldStore(objLocal, val, fType, fieldSym, fSlot, fFlags, item.Span);
+            } else if (objTi.SymId > 0) {
+                List<int> addCallArgs = new List<int>();
+                List<int> addArgTypes = new List<int>();
+                addCallArgs.Add(objLocal);
+                if (item.Kind == AstKind.ArrayInit && item.ListLen > 0) {
+                    for (int j = 0; j < item.ListLen; j = j + 1) {
+                        int subId = this.Arena.GetChild(itemId, j);
+                        int subLoc = this.LowerExpr(subId);
+                        addCallArgs.Add(subLoc);
+                        addArgTypes.Add(subLoc >= 0 ? this.curFunc.Locals[subLoc].TypeId : this.GetNodeTypeSubst(subId));
+                    }
+                } else {
+                    int elemLoc = this.LowerExpr(itemId);
+                    addCallArgs.Add(elemLoc);
+                    addArgTypes.Add(elemLoc >= 0 ? this.curFunc.Locals[elemLoc].TypeId : this.GetNodeTypeSubst(itemId));
+                }
+                int addSym = this.Sema.Symbols.ResolveOverloadSubst(
+                    objTi.SymId, addNameId, addArgTypes, ownerTpSyms, ownerTpArgs, this.Sema.Types
+                );
+                if (addSym > 0) {
+                    if (ownerGen > 0) {
+                        int specAddFid = this.EnsureGenericFuncSpec(addSym, exprType, null);
+                        int argStart = this.curFunc.AppendArgs(addCallArgs);
+                        this.Emit(MirInst.MakeCallDirectFunc(-1, this.Sema.Types.TypeVoid, specAddFid, argStart, addCallArgs.Count, item.Span));
+                    } else {
+                        this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, addSym, addCallArgs, false, false, -1, item.Span);
+                    }
+                }
+            }
+        }
+    }
 }

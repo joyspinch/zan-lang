@@ -245,6 +245,18 @@ public partial class MirLowerer {
         this.curBlockId = fn.AddBlock();
         this.PushScope();
 
+        // By-value struct/nullable parameters containing ARC fields own a copy for the
+        // duration of the call so mutating `p.Field = ...` never frees the caller's field.
+        for (int i = 0; i < fn.Locals.Count; i = i + 1) {
+            MirLocal pl = fn.Locals[i];
+            if (!pl.IsParam || pl.IsRef || !pl.NeedsArc) { continue; }
+            SemaType pti = this.Sema.Types.GetType(pl.TypeId);
+            if (pti.Kind == TypeKind.Struct || pti.Kind == TypeKind.Nullable) {
+                this.Emit(MirInst.MakeArcOp(MirOp.Retain, i, pl.TypeId, pl.Span));
+                this.scopes[this.scopes.Count - 1].ArcLocals.Add(i);
+            }
+        }
+
         // Constructor initializer chain and instance field initializers.
         if (sym.Kind == SymbolKind.Ctor) {
             if (entry.CtorChainNodeId >= 0) {
@@ -311,36 +323,7 @@ public partial class MirLowerer {
     }
 
     private void EmitInstanceFieldInitializers(int ownerTypeSymId, SourceSpan fallbackSpan) {
-        if (this.curThisLocal < 0) { return; }
-        MirGenericSpec spec = this.curOwnerGenericTypeId > 0
-            ? MirGenericBuilder.EnsureGenericSpec(this.module, this.curOwnerGenericTypeId)
-            : null;
-        int mCount = this.Sema.Symbols.GetMemberCount(ownerTypeSymId);
-        for (int i = 0; i < mCount; i = i + 1) {
-            int mid = this.Sema.Symbols.GetMember(ownerTypeSymId, i);
-            Symbol fs = this.Sema.Symbols.GetSymbol(mid);
-            if (fs.Kind != SymbolKind.Field || fs.IsStatic() || fs.AstNodeId < 0) { continue; }
-            AstNode fnNode = this.Arena.GetNode(fs.AstNodeId);
-            if (fnNode.B < 0) { continue; }
-            int fieldType = this.SubstType(fs.TypeId);
-            int initVal = this.LowerExpr(fnNode.B);
-            if (initVal >= 0) {
-                if (this.NeedsArcType(fieldType)) {
-                    this.Emit(MirInst.MakeArcOp(MirOp.Retain, initVal, fieldType, fnNode.Span));
-                }
-                int fieldIdx = fs.SlotIndex;
-                int flags = MirInstFlags.None();
-                if (spec != null) {
-                    int specOff = spec.GetFieldOffset(mid);
-                    if (specOff >= 0) {
-                        fieldIdx = specOff;
-                        flags = MirInstFlags.RawByteOffset();
-                    }
-                }
-                this.Emit(MirInst.MakeSetField(this.curThisLocal, initVal, fieldType, mid, fieldIdx, flags, fnNode.Span));
-            }
-            this.FlushStmtTemps(fallbackSpan);
-        }
+        this.EmitInstanceFieldInitializersOnTarget(this.curThisLocal, ownerTypeSymId, this.curOwnerGenericTypeId, fallbackSpan, true);
     }
 
     // ---- Scope, Cleanup & CFG Helpers ----
@@ -720,6 +703,16 @@ public partial class MirLowerer {
             AstNode initN = this.Arena.GetNode(n.A);
             if (initN.Kind == AstKind.VarDecl) {
                 this.LowerVarDecl(n.A);
+            } else if (initN.Kind == AstKind.NodeList) {
+                for (int i = 0; i < initN.ListLen; i = i + 1) {
+                    int childId = this.Arena.GetChild(n.A, i);
+                    if (this.Arena.GetNode(childId).Kind == AstKind.VarDecl) {
+                        this.LowerVarDecl(childId);
+                    } else {
+                        this.LowerExpr(childId);
+                        this.FlushStmtTemps(n.Span);
+                    }
+                }
             } else {
                 this.LowerExpr(n.A);
                 this.FlushStmtTemps(n.Span);
@@ -1822,6 +1815,10 @@ public partial class MirLowerer {
                 } else {
                     argLocals.Add(this.GetCurrentThisLocal(this.Sema.Types.TypeObject, n.Span));
                 }
+            } else if (callee.Kind == AstKind.MemberAccess && n.ListLen == 0 && cs.ParamLen == 1) {
+                // Static bridge invoked via instance syntax (e.g. primitive.ToString() -> Convert.ToString(primitive)).
+                int recvLocal = this.LowerExpr(callee.A);
+                argLocals.Add(recvLocal);
             }
 
             if (!isBaseDispatch && cs.Kind == SymbolKind.Method) {
@@ -1852,6 +1849,8 @@ public partial class MirLowerer {
 
         if (callSymId > 0) {
             Symbol callSym = this.Sema.Symbols.GetSymbol(callSymId);
+            bool hasRecvArg = !callSym.IsStatic();
+            this.FinalizeCallArgs(callSymId, ownerGenericTypeId, argLocals, actualArgTypes, hasRecvArg, n.Span);
             string callFull = callSym.FullNameId > 0 ? this.Interner.Get(callSym.FullNameId) : "";
             bool isVariadicNativeInvoke = callFull == "System.NativeMemory.Invoke" || callFull == "System.NativeMemory.InvokeVoid";
             bool needsMono = !isVariadicNativeInvoke && (ownerGenericTypeId > 0 || this.Sema.Symbols.GetTypeParamCount(callSymId) > 0);
@@ -1993,11 +1992,18 @@ public partial class MirLowerer {
 
         List<int> ctorArgs = new List<int>();
         ctorArgs.Add(objLocal);
+        List<int> ctorArgTypes = new List<int>();
         for (int i = 0; i < n.ListLen; i = i + 1) {
-            ctorArgs.Add(this.LowerExpr(this.Arena.GetChild(nodeId, i)));
+            int argNodeId = this.Arena.GetChild(nodeId, i);
+            int argLoc = this.LowerExpr(argNodeId);
+            ctorArgs.Add(argLoc);
+            int at = argLoc >= 0 ? this.curFunc.Locals[argLoc].TypeId : this.GetNodeTypeSubst(argNodeId);
+            ctorArgTypes.Add(at);
         }
 
         if (ctorSymId > 0) {
+            int ctorOwnerGen = objTi.Kind == TypeKind.GenericInst ? exprType : 0;
+            this.FinalizeCallArgs(ctorSymId, ctorOwnerGen, ctorArgs, ctorArgTypes, true, n.Span);
             if (objTi.Kind == TypeKind.GenericInst) {
                 int specCtorFid = this.EnsureGenericFuncSpec(ctorSymId, exprType, null);
                 int argStart = this.curFunc.AppendArgs(ctorArgs);
@@ -2005,45 +2011,12 @@ public partial class MirLowerer {
             } else {
                 this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, ctorSymId, ctorArgs, false, false, -1, n.Span);
             }
-        } else if (objTi.SymId > 0 && objTi.Kind != TypeKind.GenericInst) {
-            // Class without explicit constructor: invoke inherited base parameterless constructor if present.
-            Symbol clsSym = this.Sema.Symbols.GetSymbol(objTi.SymId);
-            if (clsSym.Kind == SymbolKind.Class && clsSym.BaseSymId > 0) {
-                int baseCtor = this.Sema.Symbols.ResolveCtorOverload(clsSym.BaseSymId, new List<int>(), this.Sema.Types);
-                if (baseCtor > 0) {
-                    List<int> baseArgs = new List<int>();
-                    baseArgs.Add(objLocal);
-                    this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, baseCtor, baseArgs, false, false, -1, n.Span);
-                }
-            }
+        } else if (objTi.SymId > 0) {
+            int genOwner = objTi.Kind == TypeKind.GenericInst ? exprType : 0;
+            this.EmitDefaultCtorChain(objLocal, objTi.SymId, genOwner, n.Span);
         }
 
-        // Optional object initializer `{ Field = val, ... }`.
-        if (n.B >= 0) {
-            AstNode initList = this.Arena.GetNode(n.B);
-            for (int i = 0; i < initList.ListLen; i = i + 1) {
-                int itemId = this.Arena.GetChild(n.B, i);
-                AstNode item = this.Arena.GetNode(itemId);
-                if (item.Kind == AstKind.Assign && item.A >= 0 && item.B >= 0) {
-                    AstNode lhs = this.Arena.GetNode(item.A);
-                    int fieldSym = objTi.SymId > 0 ? this.Sema.Symbols.LookupMember(objTi.SymId, lhs.NameId) : 0;
-                    int val = this.LowerExpr(item.B);
-                    int fType = fieldSym > 0 ? this.SubstType(this.Sema.Symbols.GetSymbol(fieldSym).TypeId) : this.GetNodeTypeSubst(item.B);
-                    int fSlot = fieldSym > 0 ? this.Sema.Symbols.GetSymbol(fieldSym).SlotIndex : -1;
-                    int fFlags = MirInstFlags.None();
-                    if (spec != null && fieldSym > 0) {
-                        int specOff = spec.GetFieldOffset(fieldSym);
-                        if (specOff >= 0) {
-                            fSlot = specOff;
-                            fFlags = MirInstFlags.RawByteOffset();
-                        }
-                        int specFt = spec.GetFieldType(fieldSym);
-                        if (specFt > 0) { fType = specFt; }
-                    }
-                    this.EmitArcFieldStore(objLocal, val, fType, fieldSym, fSlot, fFlags, item.Span);
-                }
-            }
-        }
+        this.LowerObjectAndCollectionInit(n.B, objLocal, exprType, objTi, spec);
 
         return objLocal;
     }

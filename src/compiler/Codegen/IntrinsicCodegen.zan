@@ -1,0 +1,432 @@
+using System;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+using Zan.Compiler.Mir;
+using Zan.Compiler.Llvm;
+
+namespace Zan.Compiler.Codegen;
+
+/// <summary>
+/// Lowers hardware BitOperations, Math (FMA/Sqrt/Abs/Floor/Ceiling/Round), and Simd128
+/// (<4 x i32>, <4 x float>) intrinsic calls directly to LLVM intrinsics and vector IR instructions.
+/// </summary>
+public class IntrinsicCodegen {
+    private LlvmContext ctx;
+    private LlvmModule mod;
+    private LlvmBuilder builder;
+    private LlvmTypeMapper mapper;
+    private MirModule mir;
+
+    public IntrinsicCodegen(
+        LlvmContext ctx,
+        LlvmModule mod,
+        LlvmBuilder builder,
+        LlvmTypeMapper mapper,
+        MirModule mir
+    ) {
+        this.ctx = ctx;
+        this.mod = mod;
+        this.builder = builder;
+        this.mapper = mapper;
+        this.mir = mir;
+    }
+
+    /// <summary>Returns true if symId is an extern BitOperations/Math/Simd128 hardware intrinsic.</summary>
+    public bool IsHardwareIntrinsicSym(int symId) {
+        if (symId <= 0 || this.mir == null || this.mir.Symbols == null || this.mir.Interner == null) {
+            return false;
+        }
+        Symbol s = this.mir.Symbols.GetSymbol(symId);
+        if (!s.IsValid() || s.Kind != SymbolKind.Method) {
+            return false;
+        }
+        bool isExt = (s.Flags & AstFlags.Extern()) != 0 || (s.ExtraFlags & SymExtraFlags.DllImport()) != 0;
+        if (!isExt) {
+            return false;
+        }
+        string full = s.FullNameId > 0 ? this.mir.Interner.Get(s.FullNameId) : "";
+        return IntrinsicCodegen.IsHardwareIntrinsicName(full);
+    }
+
+    public static bool IsHardwareIntrinsicName(string full) {
+        if (full == null || full.Length == 0) {
+            return false;
+        }
+        return full == "System.Numerics.BitOperations.PopCount" ||
+               full == "System.Numerics.BitOperations.LeadingZeroCount" ||
+               full == "System.Numerics.BitOperations.TrailingZeroCount" ||
+               full == "System.Numerics.BitOperations.RotateLeft" ||
+               full == "System.Numerics.BitOperations.RotateRight" ||
+               full == "System.Numerics.BitOperations.ByteSwap" ||
+               full == "System.Numerics.BitOperations.ReverseEndianness" ||
+               full == "System.Numerics.BitOperations.BitReverse" ||
+               full == "System.Numerics.BitOperations.FunnelShiftLeft" ||
+               full == "System.Numerics.BitOperations.FunnelShiftRight" ||
+               full == "System.Math.FusedMultiplyAdd" ||
+               full == "System.Math.Sqrt" ||
+               full == "System.Math.Abs" ||
+               full == "System.Math.Floor" ||
+               full == "System.Math.Ceiling" ||
+               full == "System.Math.Round" ||
+               full == "System.Numerics.Simd128.AddI32" ||
+               full == "System.Numerics.Simd128.XorI32" ||
+               full == "System.Numerics.Simd128.MulI32" ||
+               full == "System.Numerics.Simd128.DotI32" ||
+               full == "System.Numerics.Simd128.AddF32" ||
+               full == "System.Numerics.Simd128.MulF32" ||
+               full == "System.Numerics.Simd128.DotF32" ||
+               full == "System.Numerics.Simd128.Add4I32" ||
+               full == "System.Numerics.Simd128.Xor4I32" ||
+               full == "System.Numerics.Simd128.Mul4I32" ||
+               full == "System.Numerics.Simd128.Dot4I32" ||
+               full == "System.Numerics.Simd128.Add4F32" ||
+               full == "System.Numerics.Simd128.Mul4F32" ||
+               full == "System.Numerics.Simd128.Dot4F32";
+    }
+
+    /// <summary>
+    /// Lowers a hardware intrinsic call. Returns true if handled and writes any non-void result
+    /// into outVal / outTypeId.
+    /// </summary>
+    public bool TryEmit(
+        string fullName,
+        nint[] argVals,
+        int[] argTids,
+        int retTypeId,
+        out nint outVal,
+        out int outTypeId
+    ) {
+        outVal = 0;
+        outTypeId = retTypeId;
+        int argc = argVals != null ? argVals.Length : 0;
+
+        // ---- BitOperations ----
+        if (fullName == "System.Numerics.BitOperations.PopCount" && argc >= 1) {
+            return this.EmitUnaryIntIntrinsic("llvm.ctpop", argVals[0], argTids[0], retTypeId, out outVal, out outTypeId);
+        }
+        if (fullName == "System.Numerics.BitOperations.LeadingZeroCount" && argc >= 1) {
+            return this.EmitZeroCheckIntIntrinsic("llvm.ctlz", argVals[0], argTids[0], retTypeId, out outVal, out outTypeId);
+        }
+        if (fullName == "System.Numerics.BitOperations.TrailingZeroCount" && argc >= 1) {
+            return this.EmitZeroCheckIntIntrinsic("llvm.cttz", argVals[0], argTids[0], retTypeId, out outVal, out outTypeId);
+        }
+        if (fullName == "System.Numerics.BitOperations.RotateLeft" && argc >= 2) {
+            return this.EmitFunnelShift("llvm.fshl", argVals[0], argVals[0], argVals[1], argTids[0], argTids[1], out outVal, out outTypeId);
+        }
+        if (fullName == "System.Numerics.BitOperations.RotateRight" && argc >= 2) {
+            return this.EmitFunnelShift("llvm.fshr", argVals[0], argVals[0], argVals[1], argTids[0], argTids[1], out outVal, out outTypeId);
+        }
+        if ((fullName == "System.Numerics.BitOperations.ByteSwap" ||
+             fullName == "System.Numerics.BitOperations.ReverseEndianness") && argc >= 1) {
+            return this.EmitUnaryIntIntrinsic("llvm.bswap", argVals[0], argTids[0], argTids[0], out outVal, out outTypeId);
+        }
+        if (fullName == "System.Numerics.BitOperations.BitReverse" && argc >= 1) {
+            return this.EmitUnaryIntIntrinsic("llvm.bitreverse", argVals[0], argTids[0], argTids[0], out outVal, out outTypeId);
+        }
+        if (fullName == "System.Numerics.BitOperations.FunnelShiftLeft" && argc >= 3) {
+            return this.EmitFunnelShift("llvm.fshl", argVals[0], argVals[1], argVals[2], argTids[0], argTids[2], out outVal, out outTypeId);
+        }
+        if (fullName == "System.Numerics.BitOperations.FunnelShiftRight" && argc >= 3) {
+            return this.EmitFunnelShift("llvm.fshr", argVals[0], argVals[1], argVals[2], argTids[0], argTids[2], out outVal, out outTypeId);
+        }
+
+        // ---- Math ----
+        if (fullName == "System.Math.FusedMultiplyAdd" && argc >= 3) {
+            return this.EmitFma(argVals[0], argVals[1], argVals[2], argTids[0], out outVal, out outTypeId);
+        }
+        if (fullName == "System.Math.Sqrt" && argc >= 1) {
+            return this.EmitUnaryFpIntrinsic("llvm.sqrt", argVals[0], argTids[0], out outVal, out outTypeId);
+        }
+        if (fullName == "System.Math.Abs" && argc >= 1) {
+            if (this.mapper.IsFloatType(argTids[0])) {
+                return this.EmitUnaryFpIntrinsic("llvm.fabs", argVals[0], argTids[0], out outVal, out outTypeId);
+            }
+            return this.EmitZeroCheckIntIntrinsic("llvm.abs", argVals[0], argTids[0], argTids[0], out outVal, out outTypeId);
+        }
+        if (fullName == "System.Math.Floor" && argc >= 1) {
+            return this.EmitUnaryFpIntrinsic("llvm.floor", argVals[0], argTids[0], out outVal, out outTypeId);
+        }
+        if (fullName == "System.Math.Ceiling" && argc >= 1) {
+            return this.EmitUnaryFpIntrinsic("llvm.ceil", argVals[0], argTids[0], out outVal, out outTypeId);
+        }
+        if (fullName == "System.Math.Round" && argc >= 1) {
+            return this.EmitUnaryFpIntrinsic("llvm.round", argVals[0], argTids[0], out outVal, out outTypeId);
+        }
+
+        // ---- Simd128 ----
+        if ((fullName == "System.Numerics.Simd128.Add4I32" || fullName == "System.Numerics.Simd128.AddI32") && argc >= 3) {
+            nint off = argc >= 4 ? argVals[3] : 0;
+            return this.EmitSimd4I32BinOp(0, argVals[0], argVals[1], argVals[2], off, out outVal, out outTypeId);
+        }
+        if ((fullName == "System.Numerics.Simd128.Xor4I32" || fullName == "System.Numerics.Simd128.XorI32") && argc >= 3) {
+            nint off = argc >= 4 ? argVals[3] : 0;
+            return this.EmitSimd4I32BinOp(1, argVals[0], argVals[1], argVals[2], off, out outVal, out outTypeId);
+        }
+        if ((fullName == "System.Numerics.Simd128.Mul4I32" || fullName == "System.Numerics.Simd128.MulI32") && argc >= 3) {
+            nint off = argc >= 4 ? argVals[3] : 0;
+            return this.EmitSimd4I32BinOp(2, argVals[0], argVals[1], argVals[2], off, out outVal, out outTypeId);
+        }
+        if ((fullName == "System.Numerics.Simd128.Dot4I32" || fullName == "System.Numerics.Simd128.DotI32") && argc >= 2) {
+            nint off = argc >= 3 ? argVals[2] : 0;
+            return this.EmitSimd4I32Dot(argVals[0], argVals[1], off, out outVal, out outTypeId);
+        }
+        if ((fullName == "System.Numerics.Simd128.Add4F32" || fullName == "System.Numerics.Simd128.AddF32") && argc >= 3) {
+            nint off = argc >= 4 ? argVals[3] : 0;
+            return this.EmitSimd4F32BinOp(0, argVals[0], argVals[1], argVals[2], off, out outVal, out outTypeId);
+        }
+        if ((fullName == "System.Numerics.Simd128.Mul4F32" || fullName == "System.Numerics.Simd128.MulF32") && argc >= 3) {
+            nint off = argc >= 4 ? argVals[3] : 0;
+            return this.EmitSimd4F32BinOp(1, argVals[0], argVals[1], argVals[2], off, out outVal, out outTypeId);
+        }
+        if ((fullName == "System.Numerics.Simd128.Dot4F32" || fullName == "System.Numerics.Simd128.DotF32") && argc >= 2) {
+            nint off = argc >= 3 ? argVals[2] : 0;
+            return this.EmitSimd4F32Dot(argVals[0], argVals[1], off, out outVal, out outTypeId);
+        }
+
+        return false;
+    }
+
+    private bool EmitUnaryIntIntrinsic(
+        string intrName,
+        nint val,
+        int valTid,
+        int targetRetTid,
+        out nint outVal,
+        out int outTypeId
+    ) {
+        outVal = 0;
+        outTypeId = targetRetTid;
+        nint intTy = this.mapper.MapType(valTid);
+        nint[] ov = new nint[1];
+        ov[0] = intTy;
+        nint fnTy = 0;
+        nint fn = this.mod.GetIntrinsic(intrName, ov, out fnTy);
+        if (fn == 0 || fnTy == 0) { return false; }
+
+        nint[] args = new nint[1];
+        args[0] = val;
+        nint res = this.builder.BuildCall2(fnTy, fn, args, "bitop");
+        outVal = this.FitIntResult(res, valTid, targetRetTid);
+        outTypeId = targetRetTid;
+        return true;
+    }
+
+    private bool EmitZeroCheckIntIntrinsic(
+        string intrName,
+        nint val,
+        int valTid,
+        int targetRetTid,
+        out nint outVal,
+        out int outTypeId
+    ) {
+        outVal = 0;
+        outTypeId = targetRetTid;
+        nint intTy = this.mapper.MapType(valTid);
+        nint[] ov = new nint[1];
+        ov[0] = intTy;
+        nint fnTy = 0;
+        nint fn = this.mod.GetIntrinsic(intrName, ov, out fnTy);
+        if (fn == 0 || fnTy == 0) { return false; }
+
+        nint[] args = new nint[2];
+        args[0] = val;
+        args[1] = this.ctx.ConstInt(this.ctx.Int1Type(), 0UL, false); // is_zero_undef / is_int_min_poison = false
+        nint res = this.builder.BuildCall2(fnTy, fn, args, "bitop");
+        outVal = this.FitIntResult(res, valTid, targetRetTid);
+        outTypeId = targetRetTid;
+        return true;
+    }
+
+    private bool EmitFunnelShift(
+        string intrName,
+        nint hiVal,
+        nint loVal,
+        nint shiftVal,
+        int valTid,
+        int shiftTid,
+        out nint outVal,
+        out int outTypeId
+    ) {
+        outVal = 0;
+        outTypeId = valTid;
+        nint intTy = this.mapper.MapType(valTid);
+        nint[] ov = new nint[1];
+        ov[0] = intTy;
+        nint fnTy = 0;
+        nint fn = this.mod.GetIntrinsic(intrName, ov, out fnTy);
+        if (fn == 0 || fnTy == 0) { return false; }
+
+        nint coercedShift = this.FitIntResult(shiftVal, shiftTid, valTid);
+        nint[] args = new nint[3];
+        args[0] = hiVal;
+        args[1] = loVal;
+        args[2] = coercedShift;
+        outVal = this.builder.BuildCall2(fnTy, fn, args, "fsh");
+        outTypeId = valTid;
+        return true;
+    }
+
+    private bool EmitUnaryFpIntrinsic(
+        string intrName,
+        nint val,
+        int valTid,
+        out nint outVal,
+        out int outTypeId
+    ) {
+        outVal = 0;
+        outTypeId = valTid;
+        nint fpTy = this.mapper.MapType(valTid);
+        nint[] ov = new nint[1];
+        ov[0] = fpTy;
+        nint fnTy = 0;
+        nint fn = this.mod.GetIntrinsic(intrName, ov, out fnTy);
+        if (fn == 0 || fnTy == 0) { return false; }
+
+        nint[] args = new nint[1];
+        args[0] = val;
+        outVal = this.builder.BuildCall2(fnTy, fn, args, "fpintr");
+        outTypeId = valTid;
+        return true;
+    }
+
+    private bool EmitFma(
+        nint xVal,
+        nint yVal,
+        nint zVal,
+        int valTid,
+        out nint outVal,
+        out int outTypeId
+    ) {
+        outVal = 0;
+        outTypeId = valTid;
+        nint fpTy = this.mapper.MapType(valTid);
+        nint[] ov = new nint[1];
+        ov[0] = fpTy;
+        nint fnTy = 0;
+        nint fn = this.mod.GetIntrinsic("llvm.fma", ov, out fnTy);
+        if (fn == 0 || fnTy == 0) { return false; }
+
+        nint[] args = new nint[3];
+        args[0] = xVal;
+        args[1] = yVal;
+        args[2] = zVal;
+        outVal = this.builder.BuildCall2(fnTy, fn, args, "fma");
+        outTypeId = valTid;
+        return true;
+    }
+
+    private nint OffsetElemPtr(nint basePtr, nint elemTy, nint offsetI32) {
+        if (offsetI32 == 0) {
+            return basePtr;
+        }
+        nint off64 = this.builder.BuildSExt(offsetI32, this.ctx.Int64Type(), "simd.off");
+        nint[] idxs = new nint[1];
+        idxs[0] = off64;
+        return this.builder.BuildInBoundsGep2(elemTy, basePtr, idxs, "simd.ep");
+    }
+
+    private bool EmitSimd4I32BinOp(int opKind, nint aPtr, nint bPtr, nint dstPtr, nint offI32, out nint outVal, out int outTypeId) {
+        outVal = 0;
+        outTypeId = this.mir.Types.TypeVoid;
+        nint i32Ty = this.ctx.Int32Type();
+        nint vecTy = this.ctx.VectorType(i32Ty, 4U);
+        nint ap = this.OffsetElemPtr(aPtr, i32Ty, offI32);
+        nint bp = this.OffsetElemPtr(bPtr, i32Ty, offI32);
+        nint dp = this.OffsetElemPtr(dstPtr, i32Ty, offI32);
+        nint va = this.builder.BuildLoad2(vecTy, ap, "simd.a");
+        this.builder.SetAlignment(va, 4U);
+        nint vb = this.builder.BuildLoad2(vecTy, bp, "simd.b");
+        this.builder.SetAlignment(vb, 4U);
+
+        nint vr = 0;
+        if (opKind == 0) {
+            vr = this.builder.BuildAdd(va, vb, "simd.add");
+        } else if (opKind == 1) {
+            vr = this.builder.BuildXor(va, vb, "simd.xor");
+        } else {
+            vr = this.builder.BuildMul(va, vb, "simd.mul");
+        }
+        nint st = this.builder.BuildStore(vr, dp);
+        this.builder.SetAlignment(st, 4U);
+        return true;
+    }
+
+    private bool EmitSimd4I32Dot(nint aPtr, nint bPtr, nint offI32, out nint outVal, out int outTypeId) {
+        nint i32Ty = this.ctx.Int32Type();
+        nint vecTy = this.ctx.VectorType(i32Ty, 4U);
+        nint ap = this.OffsetElemPtr(aPtr, i32Ty, offI32);
+        nint bp = this.OffsetElemPtr(bPtr, i32Ty, offI32);
+        nint va = this.builder.BuildLoad2(vecTy, ap, "simd.a");
+        this.builder.SetAlignment(va, 4U);
+        nint vb = this.builder.BuildLoad2(vecTy, bp, "simd.b");
+        this.builder.SetAlignment(vb, 4U);
+        nint prod = this.builder.BuildMul(va, vb, "simd.mul");
+
+        nint e0 = this.builder.BuildExtractElement(prod, this.ctx.ConstInt(i32Ty, 0UL, false), "e0");
+        nint e1 = this.builder.BuildExtractElement(prod, this.ctx.ConstInt(i32Ty, 1UL, false), "e1");
+        nint e2 = this.builder.BuildExtractElement(prod, this.ctx.ConstInt(i32Ty, 2UL, false), "e2");
+        nint e3 = this.builder.BuildExtractElement(prod, this.ctx.ConstInt(i32Ty, 3UL, false), "e3");
+        nint s01 = this.builder.BuildAdd(e0, e1, "s01");
+        nint s23 = this.builder.BuildAdd(e2, e3, "s23");
+        outVal = this.builder.BuildAdd(s01, s23, "simd.dot");
+        outTypeId = this.mir.Types.TypeI32;
+        return true;
+    }
+
+    private bool EmitSimd4F32BinOp(int opKind, nint aPtr, nint bPtr, nint dstPtr, nint offI32, out nint outVal, out int outTypeId) {
+        outVal = 0;
+        outTypeId = this.mir.Types.TypeVoid;
+        nint f32Ty = this.ctx.FloatType();
+        nint vecTy = this.ctx.VectorType(f32Ty, 4U);
+        nint ap = this.OffsetElemPtr(aPtr, f32Ty, offI32);
+        nint bp = this.OffsetElemPtr(bPtr, f32Ty, offI32);
+        nint dp = this.OffsetElemPtr(dstPtr, f32Ty, offI32);
+        nint va = this.builder.BuildLoad2(vecTy, ap, "simd.fa");
+        this.builder.SetAlignment(va, 4U);
+        nint vb = this.builder.BuildLoad2(vecTy, bp, "simd.fb");
+        this.builder.SetAlignment(vb, 4U);
+
+        nint vr = opKind == 0
+            ? this.builder.BuildFAdd(va, vb, "simd.fadd")
+            : this.builder.BuildFMul(va, vb, "simd.fmul");
+        nint st = this.builder.BuildStore(vr, dp);
+        this.builder.SetAlignment(st, 4U);
+        return true;
+    }
+
+    private bool EmitSimd4F32Dot(nint aPtr, nint bPtr, nint offI32, out nint outVal, out int outTypeId) {
+        nint i32Ty = this.ctx.Int32Type();
+        nint f32Ty = this.ctx.FloatType();
+        nint vecTy = this.ctx.VectorType(f32Ty, 4U);
+        nint ap = this.OffsetElemPtr(aPtr, f32Ty, offI32);
+        nint bp = this.OffsetElemPtr(bPtr, f32Ty, offI32);
+        nint va = this.builder.BuildLoad2(vecTy, ap, "simd.fa");
+        this.builder.SetAlignment(va, 4U);
+        nint vb = this.builder.BuildLoad2(vecTy, bp, "simd.fb");
+        this.builder.SetAlignment(vb, 4U);
+        nint prod = this.builder.BuildFMul(va, vb, "simd.fmul");
+
+        nint e0 = this.builder.BuildExtractElement(prod, this.ctx.ConstInt(i32Ty, 0UL, false), "fe0");
+        nint e1 = this.builder.BuildExtractElement(prod, this.ctx.ConstInt(i32Ty, 1UL, false), "fe1");
+        nint e2 = this.builder.BuildExtractElement(prod, this.ctx.ConstInt(i32Ty, 2UL, false), "fe2");
+        nint e3 = this.builder.BuildExtractElement(prod, this.ctx.ConstInt(i32Ty, 3UL, false), "fe3");
+        nint s01 = this.builder.BuildFAdd(e0, e1, "fs01");
+        nint s23 = this.builder.BuildFAdd(e2, e3, "fs23");
+        outVal = this.builder.BuildFAdd(s01, s23, "simd.fdot");
+        outTypeId = this.mir.Types.TypeF32;
+        return true;
+    }
+
+    private nint FitIntResult(nint val, int srcTid, int dstTid) {
+        int srcBits = this.mapper.GetIntBitWidth(srcTid);
+        int dstBits = this.mapper.GetIntBitWidth(dstTid);
+        if (srcBits <= 0 || dstBits <= 0 || srcBits == dstBits) {
+            return val;
+        }
+        nint dstTy = this.mapper.MapType(dstTid);
+        if (srcBits > dstBits) {
+            return this.builder.BuildTrunc(val, dstTy, "itrunc");
+        }
+        return this.builder.BuildZExt(val, dstTy, "izext");
+    }
+}
