@@ -1,0 +1,785 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Common;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Lsp;
+
+internal struct CodeActionCandidate {
+    public string Name;
+    public int Distance;
+
+    public CodeActionCandidate(string name, int distance) {
+        this.Name = name != null ? name : "";
+        this.Distance = distance;
+    }
+}
+
+// LSP textDocument/codeAction quick-fix engine.
+// Provides:
+//   1. Exact missing-`using` quick-fixes ("Add 'using <Namespace>;'") across workspace & stdlib types.
+//   2. Levenshtein (<= 2) typo quick-fixes ("Change to '<Candidate>'") for identifiers, types, and members.
+public static class LspCodeActionEngine {
+    public static JsonValue CodeActions(
+        LspAnalyzer analyzer,
+        WorkspaceSnapshot snap,
+        string uri,
+        LspRange requestRange
+    ) {
+        JsonValue actions = JsonValue.Array();
+        if (analyzer == null || snap == null || snap.Diag == null || snap.SourceMap == null) {
+            return actions;
+        }
+        int fileId = snap.GetFileId(uri);
+        if (fileId < 0) { return actions; }
+        SourceFile sf = snap.SourceMap.GetFile(fileId);
+        if (sf == null) { return actions; }
+
+        HashSet<string> existingUsings = new HashSet<string>();
+        HashSet<string> declaredNamespaces = new HashSet<string>();
+        LspRange usingInsertRange = LspCodeActionEngine.AnalyzeUnitHeader(snap, fileId, existingUsings, declaredNamespaces);
+
+        HashSet<string> emittedTitles = new HashSet<string>();
+        int diagCount = snap.Diag.Count();
+        for (int i = 0; i < diagCount; i = i + 1) {
+            Diagnostic d = snap.Diag.Get(i);
+            if (!d.Location.IsValid() || d.Location.FileId != fileId) { continue; }
+
+            LspRange diagRange = snap.SpanToRange(d.Location);
+            if (!LspCodeActionEngine.RangesOverlap(diagRange, requestRange)) { continue; }
+
+            JsonValue diagJson = LspCodeActionEngine.BuildDiagnosticJson(d, diagRange);
+
+            if (d.Code == "S0010") {
+                LspCodeActionEngine.HandleUnknownTypeDiag(
+                    analyzer, snap, fileId, sf, uri, d, diagJson,
+                    existingUsings, declaredNamespaces, usingInsertRange, emittedTitles, actions
+                );
+            } else if (d.Code == "S0101") {
+                LspCodeActionEngine.HandleUndeclaredIdentDiag(
+                    analyzer, snap, fileId, sf, uri, d, diagJson,
+                    existingUsings, declaredNamespaces, usingInsertRange, emittedTitles, actions
+                );
+            } else if (d.Code == "S0108" || d.Code == "S0114") {
+                LspCodeActionEngine.HandleMemberOrCallDiag(
+                    analyzer, snap, fileId, sf, uri, d, diagJson, emittedTitles, actions
+                );
+            }
+        }
+
+        return actions;
+    }
+
+    // ---- S0010: Unknown type / unknown generic type ----
+
+    private static void HandleUnknownTypeDiag(
+        LspAnalyzer analyzer,
+        WorkspaceSnapshot snap,
+        int fileId,
+        SourceFile sf,
+        string uri,
+        Diagnostic d,
+        JsonValue diagJson,
+        HashSet<string> existingUsings,
+        HashSet<string> declaredNamespaces,
+        LspRange usingInsertRange,
+        HashSet<string> emittedTitles,
+        JsonValue actions
+    ) {
+        string missingName = LspCodeActionEngine.ExtractQuotedToken(d.Message, false);
+        if (missingName.Length == 0) { return; }
+
+        // 1. Exact missing-`using` quick-fix if type exists in another indexed namespace.
+        LspCodeActionEngine.EmitMissingUsingFixes(
+            analyzer, snap, uri, missingName, diagJson,
+            existingUsings, declaredNamespaces, usingInsertRange, emittedTitles, actions
+        );
+
+        // 2. Typo fix against visible/indexed types.
+        SourceSpan replaceSpan = LspCodeActionEngine.NarrowTypeNameSpan(sf, d.Location, missingName);
+        LspRange replaceRange = snap.SpanToRange(replaceSpan);
+
+        HashSet<string> pool = new HashSet<string>();
+        LspCodeActionEngine.CollectVisibleTypeNames(snap, existingUsings, declaredNamespaces, pool);
+        if (!d.Message.Contains("generic type")) {
+            LspCodeActionEngine.AddPrimitiveTypeNames(pool);
+        }
+        LspCodeActionEngine.EmitTypoFixes(uri, missingName, replaceRange, diagJson, pool, emittedTitles, actions);
+    }
+
+    // ---- S0101: Undeclared identifier ----
+
+    private static void HandleUndeclaredIdentDiag(
+        LspAnalyzer analyzer,
+        WorkspaceSnapshot snap,
+        int fileId,
+        SourceFile sf,
+        string uri,
+        Diagnostic d,
+        JsonValue diagJson,
+        HashSet<string> existingUsings,
+        HashSet<string> declaredNamespaces,
+        LspRange usingInsertRange,
+        HashSet<string> emittedTitles,
+        JsonValue actions
+    ) {
+        string missingName = LspCodeActionEngine.ExtractQuotedToken(d.Message, false);
+        if (missingName.Length == 0) { return; }
+
+        // 1. Exact missing-`using` quick-fix (e.g. `MathUtil.Add(1, 2)` when `using Demo.Math;` is absent).
+        LspCodeActionEngine.EmitMissingUsingFixes(
+            analyzer, snap, uri, missingName, diagJson,
+            existingUsings, declaredNamespaces, usingInsertRange, emittedTitles, actions
+        );
+
+        // 2. Typo fix against in-scope locals, parameters, enclosing type members, and visible types/namespaces.
+        LspRange replaceRange = snap.SpanToRange(d.Location);
+        HashSet<string> pool = new HashSet<string>();
+        LspCodeActionEngine.CollectInScopeIdentifiers(analyzer, snap, fileId, d.Location.Start, existingUsings, declaredNamespaces, pool);
+        LspCodeActionEngine.EmitTypoFixes(uri, missingName, replaceRange, diagJson, pool, emittedTitles, actions);
+    }
+
+    // ---- S0108 / S0114: Member / method not found ----
+
+    private static void HandleMemberOrCallDiag(
+        LspAnalyzer analyzer,
+        WorkspaceSnapshot snap,
+        int fileId,
+        SourceFile sf,
+        string uri,
+        Diagnostic d,
+        JsonValue diagJson,
+        HashSet<string> emittedTitles,
+        JsonValue actions
+    ) {
+        string missingName = d.Code == "S0108"
+            ? LspCodeActionEngine.ExtractQuotedToken(d.Message, true)
+            : LspCodeActionEngine.ExtractQuotedToken(d.Message, false);
+        if (missingName.Length == 0) { return; }
+
+        int memNodeId = LspCodeActionEngine.FindMemberAccessMatchingSpan(snap, fileId, d.Location);
+        if (memNodeId >= 0) {
+            AstNode mem = snap.Arena.GetNode(memNodeId);
+            SourceSpan memberNameSpan = LspAnalyzer.FindMemberNameSpan(sf, snap.Arena, mem, missingName);
+            if (!memberNameSpan.IsValid()) {
+                memberNameSpan = LspCodeActionEngine.FindLastIdentInSpan(sf, d.Location, missingName);
+            }
+            if (!memberNameSpan.IsValid()) { return; }
+
+            HashSet<string> pool = new HashSet<string>();
+            LspCodeActionEngine.CollectMemberCandidates(analyzer, snap, fileId, sf, mem, pool);
+            LspRange replaceRange = snap.SpanToRange(memberNameSpan);
+            LspCodeActionEngine.EmitTypoFixes(uri, missingName, replaceRange, diagJson, pool, emittedTitles, actions);
+            return;
+        }
+
+        // Unqualified method call typo (e.g. `Ad(1, 2)` inside a class that has `Add`).
+        SourceSpan calleeSpan = LspCodeActionEngine.FindLastIdentInSpan(sf, d.Location, missingName);
+        if (!calleeSpan.IsValid()) { calleeSpan = d.Location; }
+        HashSet<string> unqualPool = new HashSet<string>();
+        int encType = analyzer.FindEnclosingTypeSym(snap, fileId, d.Location.Start);
+        if (encType > 0) {
+            LspCodeActionEngine.CollectTypeMemberNames(snap, encType, 0, unqualPool, 0);
+        }
+        LspCodeActionEngine.EmitTypoFixes(uri, missingName, snap.SpanToRange(calleeSpan), diagJson, unqualPool, emittedTitles, actions);
+    }
+
+    // ---- Quick-Fix Emitters ----
+
+    private static void EmitMissingUsingFixes(
+        LspAnalyzer analyzer,
+        WorkspaceSnapshot snap,
+        string uri,
+        string typeName,
+        JsonValue diagJson,
+        HashSet<string> existingUsings,
+        HashSet<string> declaredNamespaces,
+        LspRange usingInsertRange,
+        HashSet<string> emittedTitles,
+        JsonValue actions
+    ) {
+        List<string> namespaces = new List<string>();
+        HashSet<string> seenNs = new HashSet<string>();
+
+        // 1. Workspace & loaded Sema symbols.
+        if (snap.Sema != null && snap.Sema.Symbols != null) {
+            int total = snap.Sema.Symbols.SymbolCount();
+            for (int sid = 1; sid < total; sid = sid + 1) {
+                Symbol s = snap.Sema.Symbols.GetSymbol(sid);
+                if (!s.IsValid() || !s.IsTypeSymbol() || s.Kind == SymbolKind.TypeParam) { continue; }
+                string sName = snap.Interner.Get(s.NameId);
+                if (sName != typeName) { continue; }
+                string ns = LspCodeActionEngine.ResolveTypeNamespace(snap, s);
+                if (ns.Length == 0) { continue; }
+                if (existingUsings.Contains(ns) || declaredNamespaces.Contains(ns)) { continue; }
+                if (seenNs.Add(ns)) {
+                    namespaces.Add(ns);
+                }
+            }
+        }
+
+        // 2. Indexed stdlib & search-root types (even when Rule 18 pruned them from Sema).
+        List<string> indexedNs = analyzer.LookupIndexedTypeNamespaces(typeName);
+        for (int i = 0; i < indexedNs.Count; i = i + 1) {
+            string ns = indexedNs[i];
+            if (ns.Length == 0) { continue; }
+            if (existingUsings.Contains(ns) || declaredNamespaces.Contains(ns)) { continue; }
+            if (seenNs.Add(ns)) {
+                namespaces.Add(ns);
+            }
+        }
+
+        LspCodeActionEngine.SortStrings(namespaces);
+
+        for (int i = 0; i < namespaces.Count; i = i + 1) {
+            string ns = namespaces[i];
+            string title = "Add 'using " + ns + ";'";
+            if (!emittedTitles.Add(title)) { continue; }
+            string newText = "using " + ns + ";\n";
+            JsonValue act = LspCodeActionEngine.MakeQuickFixAction(
+                title, uri, usingInsertRange, newText, diagJson, i == 0
+            );
+            actions.Add(act);
+        }
+    }
+
+    private static void EmitTypoFixes(
+        string uri,
+        string missingName,
+        LspRange replaceRange,
+        JsonValue diagJson,
+        HashSet<string> candidatePool,
+        HashSet<string> emittedTitles,
+        JsonValue actions
+    ) {
+        if (missingName.Length == 0 || candidatePool == null || candidatePool.Count() == 0) { return; }
+
+        List<CodeActionCandidate> matches = new List<CodeActionCandidate>();
+        string missingLower = missingName.ToLower();
+
+        foreach (string cand in candidatePool) {
+            if (cand == null || cand.Length == 0 || cand == missingName) { continue; }
+            int dist = LspCodeActionEngine.LevenshteinDistance(missingName, cand, 2);
+            if (dist > 2) {
+                if (cand.ToLower() == missingLower) {
+                    dist = 1;
+                } else {
+                    continue;
+                }
+            }
+            if (dist >= 1 && dist <= 2) {
+                matches.Add(new CodeActionCandidate(cand, dist));
+            }
+        }
+
+        if (matches.Count == 0) { return; }
+
+        // Sort by distance ascending, then lexicographically.
+        for (int i = 1; i < matches.Count; i = i + 1) {
+            CodeActionCandidate key = matches[i];
+            int j = i - 1;
+            while (j >= 0 && LspCodeActionEngine.CompareCandidate(matches[j], key) > 0) {
+                matches[j + 1] = matches[j];
+                j = j - 1;
+            }
+            matches[j + 1] = key;
+        }
+
+        int maxEmit = matches.Count < 5 ? matches.Count : 5;
+        for (int i = 0; i < maxEmit; i = i + 1) {
+            string cand = matches[i].Name;
+            string title = "Change to '" + cand + "'";
+            string dedupKey = title + "@" + Convert.ToString(replaceRange.Start.Line) + ":" + Convert.ToString(replaceRange.Start.Character);
+            if (!emittedTitles.Add(dedupKey)) { continue; }
+            JsonValue act = LspCodeActionEngine.MakeQuickFixAction(
+                title, uri, replaceRange, cand, diagJson, i == 0 && matches[i].Distance == 1
+            );
+            actions.Add(act);
+        }
+    }
+
+    private static JsonValue MakeQuickFixAction(
+        string title,
+        string uri,
+        LspRange editRange,
+        string newText,
+        JsonValue diagJson,
+        bool isPreferred
+    ) {
+        JsonValue textEdit = JsonValue.Object();
+        textEdit.Set("range", editRange.ToJson());
+        textEdit.SetString("newText", newText);
+
+        JsonValue editsArr = JsonValue.Array();
+        editsArr.Add(textEdit);
+
+        JsonValue changes = JsonValue.Object();
+        changes.Set(uri, editsArr);
+
+        JsonValue wsEdit = JsonValue.Object();
+        wsEdit.Set("changes", changes);
+
+        JsonValue diagsArr = JsonValue.Array();
+        if (diagJson != null) {
+            diagsArr.Add(diagJson);
+        }
+
+        JsonValue action = JsonValue.Object();
+        action.SetString("title", title);
+        action.SetString("kind", "quickfix");
+        action.Set("diagnostics", diagsArr);
+        if (isPreferred) {
+            action.SetBool("isPreferred", true);
+        }
+        action.Set("edit", wsEdit);
+        return action;
+    }
+
+    // ---- Candidate Pool Collectors ----
+
+    private static void CollectInScopeIdentifiers(
+        LspAnalyzer analyzer,
+        WorkspaceSnapshot snap,
+        int fileId,
+        int offset,
+        HashSet<string> existingUsings,
+        HashSet<string> declaredNamespaces,
+        HashSet<string> pool
+    ) {
+        if (snap.Sema == null || snap.Sema.Symbols == null) { return; }
+
+        // 1. Locals and parameters in the current file declared before offset.
+        int total = snap.Sema.Symbols.SymbolCount();
+        for (int sid = 1; sid < total; sid = sid + 1) {
+            Symbol s = snap.Sema.Symbols.GetSymbol(sid);
+            if (!s.IsValid() || s.NameId <= 0) { continue; }
+            if ((s.Kind == SymbolKind.Local || s.Kind == SymbolKind.Param) && s.AstNodeId >= 0 && s.AstNodeId < snap.Arena.NodeCount()) {
+                AstNode dn = snap.Arena.GetNode(s.AstNodeId);
+                if (dn.Span.IsValid() && dn.Span.FileId == fileId && dn.Span.Start <= offset) {
+                    string n = snap.Interner.Get(s.NameId);
+                    if (n.Length > 0) { pool.Add(n); }
+                }
+            }
+        }
+
+        // 2. Enclosing type members (both instance and static).
+        int encType = analyzer.FindEnclosingTypeSym(snap, fileId, offset);
+        if (encType > 0) {
+            LspCodeActionEngine.CollectTypeMemberNames(snap, encType, 0, pool, 0);
+        }
+
+        // 3. Visible types and namespaces.
+        LspCodeActionEngine.CollectVisibleTypeNames(snap, existingUsings, declaredNamespaces, pool);
+    }
+
+    private static void CollectVisibleTypeNames(
+        WorkspaceSnapshot snap,
+        HashSet<string> existingUsings,
+        HashSet<string> declaredNamespaces,
+        HashSet<string> pool
+    ) {
+        if (snap.Sema == null || snap.Sema.Symbols == null) { return; }
+        int total = snap.Sema.Symbols.SymbolCount();
+        for (int sid = 1; sid < total; sid = sid + 1) {
+            Symbol s = snap.Sema.Symbols.GetSymbol(sid);
+            if (!s.IsValid() || s.NameId <= 0) { continue; }
+            if (!s.IsTypeSymbol() && s.Kind != SymbolKind.Namespace) { continue; }
+            if (s.Kind == SymbolKind.TypeParam) { continue; }
+            string name = snap.Interner.Get(s.NameId);
+            if (name.Length == 0) { continue; }
+
+            if (s.Kind == SymbolKind.Namespace) {
+                pool.Add(name);
+                continue;
+            }
+            string ns = LspCodeActionEngine.ResolveTypeNamespace(snap, s);
+            if (ns.Length == 0 || existingUsings.Contains(ns) || declaredNamespaces.Contains(ns)) {
+                pool.Add(name);
+            }
+        }
+    }
+
+    private static void CollectMemberCandidates(
+        LspAnalyzer analyzer,
+        WorkspaceSnapshot snap,
+        int fileId,
+        SourceFile sf,
+        AstNode mem,
+        HashSet<string> pool
+    ) {
+        int recvTypeId = 0;
+        int recvSymId = 0;
+
+        if (mem.A >= 0 && mem.A < snap.Arena.NodeCount()) {
+            recvTypeId = snap.Sema.GetNodeType(mem.A);
+            recvSymId = snap.Sema.GetNodeSymbol(mem.A);
+            if ((recvTypeId <= 0 || snap.Sema.Types.IsError(recvTypeId)) && recvSymId > 0) {
+                recvTypeId = snap.Sema.Symbols.GetSymbol(recvSymId).TypeId;
+            }
+        }
+
+        if ((recvTypeId <= 0 || snap.Sema.Types.IsError(recvTypeId)) && recvSymId <= 0) {
+            int dotPos = LspCodeActionEngine.FindDotInMemberAccess(sf, snap.Arena, mem);
+            if (dotPos > 0) {
+                analyzer.ResolveReceiverBeforeDot(snap, fileId, sf, dotPos, out recvTypeId, out recvSymId);
+            }
+        }
+
+        // Namespace member typo (`Demo.MathUtl`).
+        if (recvSymId > 0 && snap.Sema.Symbols.GetSymbol(recvSymId).Kind == SymbolKind.Namespace) {
+            Symbol nsSym = snap.Sema.Symbols.GetSymbol(recvSymId);
+            string nsPrefix = snap.Interner.Get(nsSym.FullNameId) + ".";
+            int total = snap.Sema.Symbols.SymbolCount();
+            for (int sid = 1; sid < total; sid = sid + 1) {
+                Symbol s = snap.Sema.Symbols.GetSymbol(sid);
+                if (!s.IsValid() || (!s.IsTypeSymbol() && s.Kind != SymbolKind.Namespace)) { continue; }
+                string full = snap.Interner.Get(s.FullNameId);
+                if (!full.StartsWith(nsPrefix)) { continue; }
+                string rest = full.Substring(nsPrefix.Length);
+                if (rest.Contains(".")) { continue; }
+                string nm = snap.Interner.Get(s.NameId);
+                if (nm.Length > 0) { pool.Add(nm); }
+            }
+            return;
+        }
+
+        int ownerSymId = analyzer.ResolveOwnerTypeSym(snap, recvTypeId);
+        if (ownerSymId <= 0 && recvSymId > 0 && snap.Sema.Symbols.GetSymbol(recvSymId).IsTypeSymbol()) {
+            ownerSymId = recvSymId;
+        }
+        if (ownerSymId <= 0) { return; }
+
+        int staticFilter = 0; // 0 = any, 1 = static only, 2 = instance only
+        if (recvSymId > 0 && snap.Sema.Symbols.GetSymbol(recvSymId).IsTypeSymbol()) {
+            staticFilter = 1;
+        } else if (recvTypeId > 0 && !snap.Sema.Types.IsError(recvTypeId)) {
+            staticFilter = 2;
+        }
+
+        LspCodeActionEngine.CollectTypeMemberNames(snap, ownerSymId, staticFilter, pool, 0);
+        if (pool.Count() == 0 && staticFilter != 0) {
+            LspCodeActionEngine.CollectTypeMemberNames(snap, ownerSymId, 0, pool, 0);
+        }
+    }
+
+    private static void CollectTypeMemberNames(
+        WorkspaceSnapshot snap,
+        int typeSymId,
+        int staticFilter,
+        HashSet<string> pool,
+        int depth
+    ) {
+        if (typeSymId <= 0 || depth >= 32) { return; }
+        Symbol ts = snap.Sema.Symbols.GetSymbol(typeSymId);
+        if (!ts.IsValid()) { return; }
+
+        int mCount = snap.Sema.Symbols.GetMemberCount(typeSymId);
+        for (int i = 0; i < mCount; i = i + 1) {
+            int mid = snap.Sema.Symbols.GetMember(typeSymId, i);
+            Symbol ms = snap.Sema.Symbols.GetSymbol(mid);
+            if (!ms.IsValid() || ms.NameId <= 0) { continue; }
+            if (ms.Kind == SymbolKind.Ctor || ms.Kind == SymbolKind.Dtor) { continue; }
+            if (staticFilter == 1 && !ms.IsStatic() && ms.Kind != SymbolKind.EnumMember && !ms.IsTypeSymbol()) {
+                continue;
+            }
+            if (staticFilter == 2 && ms.IsStatic() && ms.Kind != SymbolKind.EnumMember) {
+                continue;
+            }
+            string name = snap.Interner.Get(ms.NameId);
+            if (name.Length > 0 && name != "this[]" && !name.StartsWith("op_")) {
+                pool.Add(name);
+            }
+        }
+
+        if (ts.BaseSymId > 0) {
+            LspCodeActionEngine.CollectTypeMemberNames(snap, ts.BaseSymId, staticFilter, pool, depth + 1);
+        }
+        if (ts.Kind == SymbolKind.Interface) {
+            int iCount = snap.Sema.Symbols.GetInterfaceCount(typeSymId);
+            for (int i = 0; i < iCount; i = i + 1) {
+                int itId = snap.Sema.Symbols.GetInterface(typeSymId, i);
+                int iSym = snap.Sema.Types.GetType(itId).SymId;
+                if (iSym > 0) {
+                    LspCodeActionEngine.CollectTypeMemberNames(snap, iSym, staticFilter, pool, depth + 1);
+                }
+            }
+        }
+    }
+
+    private static void AddPrimitiveTypeNames(HashSet<string> pool) {
+        string[] prims = new string[] {
+            "void", "bool", "byte", "sbyte", "short", "ushort",
+            "int", "uint", "long", "ulong", "nint", "nuint",
+            "float", "double", "decimal", "char", "string", "object"
+        };
+        for (int i = 0; i < prims.Length; i = i + 1) {
+            pool.Add(prims[i]);
+        }
+    }
+
+    // ---- AST & Text Helpers ----
+
+    private static LspRange AnalyzeUnitHeader(
+        WorkspaceSnapshot snap,
+        int fileId,
+        HashSet<string> existingUsings,
+        HashSet<string> declaredNamespaces
+    ) {
+        int unitId = snap.GetUnitId(fileId);
+        if (unitId < 0 || snap.Arena == null) {
+            return new LspRange(0, 0, 0, 0);
+        }
+
+        AstNode unit = snap.Arena.GetNode(unitId);
+        int lastUsingLine = -1;
+
+        for (int i = 0; i < unit.ListLen; i = i + 1) {
+            int cid = snap.Arena.GetChild(unitId, i);
+            AstNode cn = snap.Arena.GetNode(cid);
+            if (cn.Kind == AstKind.Using && cn.NameId > 0) {
+                string ns = snap.Interner.Get(cn.NameId);
+                if (ns.Length > 0) { existingUsings.Add(ns); }
+                if (cn.Span.IsValid()) {
+                    LspRange ur = snap.SpanToRange(cn.Span);
+                    if (ur.End.Line > lastUsingLine) {
+                        lastUsingLine = ur.End.Line;
+                    }
+                }
+            } else if (cn.Kind == AstKind.Namespace && cn.NameId > 0) {
+                string ns = snap.Interner.Get(cn.NameId);
+                if (ns.Length > 0) { declaredNamespaces.Add(ns); }
+            }
+        }
+
+        int insertLine = lastUsingLine >= 0 ? (lastUsingLine + 1) : 0;
+        return new LspRange(insertLine, 0, insertLine, 0);
+    }
+
+    private static string ResolveTypeNamespace(WorkspaceSnapshot snap, Symbol s) {
+        if (s.ParentSymId > 0) {
+            Symbol p = snap.Sema.Symbols.GetSymbol(s.ParentSymId);
+            if (p.IsValid() && p.Kind == SymbolKind.Namespace && p.FullNameId > 0) {
+                return snap.Interner.Get(p.FullNameId);
+            }
+        }
+        if (s.FullNameId > 0) {
+            string full = snap.Interner.Get(s.FullNameId);
+            int dot = full.LastIndexOf(".");
+            if (dot > 0) {
+                return full.Substring(0, dot);
+            }
+        }
+        return "";
+    }
+
+    private static int FindMemberAccessMatchingSpan(WorkspaceSnapshot snap, int fileId, SourceSpan span) {
+        if (snap.Arena == null || !span.IsValid()) { return -1; }
+        int nodeCount = snap.Arena.NodeCount();
+        int bestId = -1;
+        int bestLen = 2147483647;
+        for (int nid = 0; nid < nodeCount; nid = nid + 1) {
+            AstNode n = snap.Arena.GetNode(nid);
+            if (n.Kind != AstKind.MemberAccess) { continue; }
+            if (!n.Span.IsValid() || n.Span.FileId != fileId) { continue; }
+            if (n.Span.Start == span.Start && n.Span.Length == span.Length) {
+                return nid;
+            }
+            if (n.Span.Start <= span.Start && n.Span.End() >= span.End() && n.Span.Length < bestLen) {
+                bestLen = n.Span.Length;
+                bestId = nid;
+            }
+        }
+        return bestId;
+    }
+
+    private static int FindDotInMemberAccess(SourceFile sf, AstArena arena, AstNode mem) {
+        if (sf == null || !mem.Span.IsValid()) { return -1; }
+        int start = mem.Span.Start;
+        int end = mem.Span.End();
+        if (arena != null && mem.A >= 0 && mem.A < arena.NodeCount()) {
+            AstNode recv = arena.GetNode(mem.A);
+            if (recv.Span.IsValid() && recv.Span.End() >= start && recv.Span.End() <= end) {
+                start = recv.Span.End();
+            }
+        }
+        if (start < 0) { start = 0; }
+        if (end > sf.Text.Length) { end = sf.Text.Length; }
+        for (int i = start; i < end; i = i + 1) {
+            if ((sf.Text[i] & 255) == 46) { return i; }
+        }
+        return -1;
+    }
+
+    private static SourceSpan NarrowTypeNameSpan(SourceFile sf, SourceSpan span, string name) {
+        if (sf == null || !span.IsValid() || name.Length == 0) { return span; }
+        int start = span.Start;
+        int end = span.End();
+        if (start < 0) { start = 0; }
+        if (end > sf.Text.Length) { end = sf.Text.Length; }
+
+        int headEnd = end;
+        for (int i = start; i < end; i = i + 1) {
+            if ((sf.Text[i] & 255) == 60) {
+                headEnd = i;
+                break;
+            }
+        }
+        SourceSpan found = LspCodeActionEngine.FindLastIdentInBounds(sf, span.FileId, start, headEnd, name);
+        return found.IsValid() ? found : span;
+    }
+
+    private static SourceSpan FindLastIdentInSpan(SourceFile sf, SourceSpan span, string name) {
+        if (sf == null || !span.IsValid() || name.Length == 0) { return SourceSpan.Invalid(); }
+        int start = span.Start < 0 ? 0 : span.Start;
+        int end = span.End() > sf.Text.Length ? sf.Text.Length : span.End();
+        return LspCodeActionEngine.FindLastIdentInBounds(sf, span.FileId, start, end, name);
+    }
+
+    private static SourceSpan FindLastIdentInBounds(SourceFile sf, int fileId, int start, int end, string name) {
+        int nLen = name.Length;
+        int matchPos = -1;
+        for (int i = start; i + nLen <= end; i = i + 1) {
+            bool ok = true;
+            for (int k = 0; k < nLen; k = k + 1) {
+                if ((sf.Text[i + k] & 255) != (name[k] & 255)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) { continue; }
+            bool leftOk = (i == start) || !LspAnalyzer.IsIdentChar(sf.Text[i - 1] & 255);
+            bool rightOk = (i + nLen == end) || !LspAnalyzer.IsIdentChar(sf.Text[i + nLen] & 255);
+            if (leftOk && rightOk) {
+                matchPos = i;
+            }
+        }
+        return matchPos >= 0 ? new SourceSpan(fileId, matchPos, nLen) : SourceSpan.Invalid();
+    }
+
+    private static string ExtractQuotedToken(string msg, bool takeLast) {
+        if (msg == null || msg.Length == 0) { return ""; }
+        string result = "";
+        int i = 0;
+        int len = msg.Length;
+        while (i < len) {
+            if ((msg[i] & 255) == 39) { // '\''
+                int j = i + 1;
+                while (j < len && (msg[j] & 255) != 39) {
+                    j = j + 1;
+                }
+                if (j < len && j > i + 1) {
+                    string tok = msg.Substring(i + 1, j - i - 1);
+                    if (!takeLast) { return tok; }
+                    result = tok;
+                }
+                i = j + 1;
+                continue;
+            }
+            i = i + 1;
+        }
+        return result;
+    }
+
+    private static JsonValue BuildDiagnosticJson(Diagnostic d, LspRange range) {
+        int sev = 1;
+        if (d.Severity == DiagSeverity.Warning) { sev = 2; }
+        else if (d.Severity == DiagSeverity.Note) { sev = 3; }
+
+        JsonValue item = JsonValue.Object();
+        item.Set("range", range.ToJson());
+        item.SetInt("severity", sev);
+        if (d.Code != null && d.Code.Length > 0) {
+            item.SetString("code", d.Code);
+        }
+        item.SetString("source", "zan-lsp");
+        item.SetString("message", d.Message);
+        return item;
+    }
+
+    // ---- Levenshtein Distance (bounded) & Comparisons ----
+
+    public static int LevenshteinDistance(string a, string b, int maxDist) {
+        if (a == null) { a = ""; }
+        if (b == null) { b = ""; }
+        int n = a.Length;
+        int m = b.Length;
+        int diff = n - m;
+        if (diff < 0) { diff = -diff; }
+        if (diff > maxDist) { return maxDist + 1; }
+        if (n == 0) { return m; }
+        if (m == 0) { return n; }
+
+        int[] prev = new int[m + 1];
+        int[] curr = new int[m + 1];
+        for (int j = 0; j <= m; j = j + 1) {
+            prev[j] = j;
+        }
+
+        for (int i = 1; i <= n; i = i + 1) {
+            curr[0] = i;
+            int rowMin = curr[0];
+            int ca = a[i - 1] & 255;
+            for (int j = 1; j <= m; j = j + 1) {
+                int cb = b[j - 1] & 255;
+                int cost = ca == cb ? 0 : 1;
+                int del = prev[j] + 1;
+                int ins = curr[j - 1] + 1;
+                int sub = prev[j - 1] + cost;
+                int best = del < ins ? del : ins;
+                if (sub < best) { best = sub; }
+                curr[j] = best;
+                if (best < rowMin) { rowMin = best; }
+            }
+            if (rowMin > maxDist) {
+                return maxDist + 1;
+            }
+            int[] tmp = prev;
+            prev = curr;
+            curr = tmp;
+        }
+        return prev[m];
+    }
+
+    private static bool RangesOverlap(LspRange a, LspRange b) {
+        if (LspCodeActionEngine.ComparePos(a.End, b.Start) < 0) { return false; }
+        if (LspCodeActionEngine.ComparePos(b.End, a.Start) < 0) { return false; }
+        return true;
+    }
+
+    private static int ComparePos(LspPosition a, LspPosition b) {
+        if (a.Line != b.Line) { return a.Line < b.Line ? -1 : 1; }
+        if (a.Character != b.Character) { return a.Character < b.Character ? -1 : 1; }
+        return 0;
+    }
+
+    private static int CompareCandidate(CodeActionCandidate a, CodeActionCandidate b) {
+        if (a.Distance != b.Distance) { return a.Distance < b.Distance ? -1 : 1; }
+        return LspCodeActionEngine.CompareStrings(a.Name, b.Name);
+    }
+
+    private static void SortStrings(List<string> list) {
+        for (int i = 1; i < list.Count; i = i + 1) {
+            string key = list[i];
+            int j = i - 1;
+            while (j >= 0 && LspCodeActionEngine.CompareStrings(list[j], key) > 0) {
+                list[j + 1] = list[j];
+                j = j - 1;
+            }
+            list[j + 1] = key;
+        }
+    }
+
+    private static int CompareStrings(string a, string b) {
+        if (a == b) { return 0; }
+        int len = a.Length < b.Length ? a.Length : b.Length;
+        for (int i = 0; i < len; i = i + 1) {
+            int ca = a[i] & 255;
+            int cb = b[i] & 255;
+            if (ca != cb) { return ca < cb ? -1 : 1; }
+        }
+        return a.Length < b.Length ? -1 : 1;
+    }
+}

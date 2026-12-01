@@ -1,0 +1,527 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Common;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Lsp;
+
+internal struct WorkspaceSymbolEntry {
+    public int Score;
+    public string Name;
+    public int LspKind;
+    public string ContainerName;
+    public string Uri;
+    public LspRange Range;
+
+    public WorkspaceSymbolEntry(int score, string name, int lspKind, string containerName, string uri, LspRange range) {
+        this.Score = score;
+        this.Name = name != null ? name : "";
+        this.LspKind = lspKind;
+        this.ContainerName = containerName != null ? containerName : "";
+        this.Uri = uri != null ? uri : "";
+        this.Range = range;
+    }
+}
+
+// LSP workspace/symbol fuzzy search and textDocument/formatting engine.
+public static class LspWorkspaceSymbolEngine {
+    // ---- workspace/symbol ----
+
+    public static JsonValue WorkspaceSymbols(WorkspaceSnapshot snap, string query) {
+        JsonValue arr = JsonValue.Array();
+        if (snap == null || snap.Sema == null || snap.Arena == null || snap.SourceMap == null) {
+            return arr;
+        }
+
+        string safeQuery = query != null ? query.Trim() : "";
+        List<WorkspaceSymbolEntry> matches = new List<WorkspaceSymbolEntry>();
+        HashSet<string> seen = new HashSet<string>();
+
+        int totalSyms = snap.Sema.Symbols.SymbolCount();
+        for (int sid = 1; sid < totalSyms; sid = sid + 1) {
+            Symbol s = snap.Sema.Symbols.GetSymbol(sid);
+            if (!s.IsValid() || s.NameId <= 0) { continue; }
+
+            int lspKind = LspWorkspaceSymbolEngine.SymbolToLspKind(s.Kind, s.Flags);
+            if (lspKind <= 0) { continue; }
+
+            if (s.AstNodeId < 0 || s.AstNodeId >= snap.Arena.NodeCount()) { continue; }
+            AstNode declNode = snap.Arena.GetNode(s.AstNodeId);
+            if (!declNode.Span.IsValid()) { continue; }
+            if (!snap.IsWorkspaceFile(declNode.Span.FileId)) { continue; }
+
+            string name = snap.Interner.Get(s.NameId);
+            if (name.Length == 0 || name == "this[]" || name.StartsWith("op_")) { continue; }
+
+            int score = LspWorkspaceSymbolEngine.ScoreQueryMatch(name, safeQuery);
+            if (score < 0) { continue; }
+            if (!s.IsTypeSymbol()) {
+                score = score + 2;
+            }
+
+            string containerName = LspWorkspaceSymbolEngine.ResolveContainerName(snap, s);
+            SourceFile sf = snap.SourceMap.GetFile(declNode.Span.FileId);
+            SourceSpan nameSpan = LspAnalyzer.FindNameSpan(sf, declNode.Span, name);
+            string locUri = snap.GetUri(nameSpan.FileId);
+            if (locUri.Length == 0) { continue; }
+
+            LspRange locRange = snap.SpanToRange(nameSpan);
+            string dedupKey = locUri + ":" + Convert.ToString(locRange.Start.Line) + ":" +
+                              Convert.ToString(locRange.Start.Character) + ":" + name + ":" + Convert.ToString(lspKind);
+            if (!seen.Add(dedupKey)) { continue; }
+
+            matches.Add(new WorkspaceSymbolEntry(score, name, lspKind, containerName, locUri, locRange));
+        }
+
+        // Insertion sort by (Score, Name, ContainerName) for deterministic ordering.
+        for (int i = 1; i < matches.Count; i = i + 1) {
+            WorkspaceSymbolEntry key = matches[i];
+            int j = i - 1;
+            while (j >= 0 && LspWorkspaceSymbolEngine.CompareEntry(matches[j], key) > 0) {
+                matches[j + 1] = matches[j];
+                j = j - 1;
+            }
+            matches[j + 1] = key;
+        }
+
+        int limit = matches.Count < 200 ? matches.Count : 200;
+        for (int i = 0; i < limit; i = i + 1) {
+            WorkspaceSymbolEntry e = matches[i];
+            JsonValue loc = JsonValue.Object();
+            loc.SetString("uri", e.Uri);
+            loc.Set("range", e.Range.ToJson());
+
+            JsonValue item = JsonValue.Object();
+            item.SetString("name", e.Name);
+            item.SetInt("kind", e.LspKind);
+            if (e.ContainerName.Length > 0) {
+                item.SetString("containerName", e.ContainerName);
+            }
+            item.Set("location", loc);
+            arr.Add(item);
+        }
+
+        return arr;
+    }
+
+    // Scores a symbol name against a workspace/symbol query.
+    // Supports empty query, exact match, case-insensitive prefix, CamelCase acronym, and substring match.
+    // Returns >= 0 (lower is better) on match, or -1 on no match.
+    public static int ScoreQueryMatch(string name, string query) {
+        if (name == null || name.Length == 0) { return -1; }
+        if (query == null || query.Length == 0) { return 100; }
+        if (query.Length > name.Length) { return -1; }
+
+        if (name == query) { return 0; }
+
+        string nameLower = name.ToLower();
+        string queryLower = query.ToLower();
+
+        if (nameLower == queryLower) { return 1; }
+        if (nameLower.StartsWith(queryLower)) { return 10; }
+
+        int camelScore = LspWorkspaceSymbolEngine.ScoreCamelCaseMatch(name, query);
+        if (camelScore >= 0) { return camelScore; }
+
+        int subIdx = nameLower.IndexOf(queryLower);
+        if (subIdx >= 0) { return 30 + subIdx; }
+
+        return -1;
+    }
+
+    private static int ScoreCamelCaseMatch(string name, string query) {
+        // Extract CamelCase / underscore word-boundary indices in `name`.
+        List<int> humps = new List<int>();
+        for (int i = 0; i < name.Length; i = i + 1) {
+            int b = name[i] & 255;
+            if (i == 0) {
+                humps.Add(i);
+            } else if (b >= 65 && b <= 90) {
+                humps.Add(i);
+            } else if ((name[i - 1] & 255) == 95 && b != 95) {
+                humps.Add(i);
+            }
+        }
+
+        if (humps.Count < 2) { return -1; }
+
+        // Mode 1: Pure acronym match over word boundaries (e.g. "MU" -> "MathUtil", "WSE" -> "WorkspaceSymbolEngine").
+        int qIdx = 0;
+        int firstHumpMatched = -1;
+        for (int h = 0; h < humps.Count && qIdx < query.Length; h = h + 1) {
+            int hc = LspWorkspaceSymbolEngine.ToAsciiLower(name[humps[h]] & 255);
+            int qc = LspWorkspaceSymbolEngine.ToAsciiLower(query[qIdx] & 255);
+            if (hc == qc) {
+                if (firstHumpMatched < 0) { firstHumpMatched = h; }
+                qIdx = qIdx + 1;
+            }
+        }
+        if (qIdx == query.Length) {
+            return firstHumpMatched == 0 ? 20 : (22 + firstHumpMatched);
+        }
+
+        // Mode 2: CamelHump prefix match (e.g. "MaUt" -> "MathUtil", "LspWSE" -> "LspWorkspaceSymbolEngine").
+        int ni = 0;
+        int qi = 0;
+        while (qi < query.Length && ni < name.Length) {
+            int qb = query[qi] & 255;
+            int ql = LspWorkspaceSymbolEngine.ToAsciiLower(qb);
+            bool qUpper = qb >= 65 && qb <= 90;
+
+            if (qi == 0) {
+                if (LspWorkspaceSymbolEngine.ToAsciiLower(name[0] & 255) != ql) {
+                    return -1;
+                }
+                ni = 1;
+                qi = 1;
+                continue;
+            }
+
+            if (!qUpper && LspWorkspaceSymbolEngine.ToAsciiLower(name[ni] & 255) == ql) {
+                ni = ni + 1;
+                qi = qi + 1;
+                continue;
+            }
+
+            // Advance to next hump starting at or after ni.
+            int nextHump = -1;
+            for (int h = 0; h < humps.Count; h = h + 1) {
+                if (humps[h] >= ni && LspWorkspaceSymbolEngine.ToAsciiLower(name[humps[h]] & 255) == ql) {
+                    nextHump = humps[h];
+                    break;
+                }
+            }
+            if (nextHump < 0) { return -1; }
+            ni = nextHump + 1;
+            qi = qi + 1;
+        }
+        return qi == query.Length ? 24 : -1;
+    }
+
+    private static int SymbolToLspKind(SymbolKind kind, int flags) {
+        switch (kind) {
+            case SymbolKind.Class: return 5;
+            case SymbolKind.Method: return 6;
+            case SymbolKind.Property: return 7;
+            case SymbolKind.Field: return (flags & AstFlags.Const()) != 0 ? 14 : 8;
+            case SymbolKind.Ctor: return 9;
+            case SymbolKind.Enum: return 10;
+            case SymbolKind.Interface: return 11;
+            case SymbolKind.Delegate: return 12;
+            case SymbolKind.EnumMember: return 22;
+            case SymbolKind.Struct: return 23;
+            default: return 0;
+        }
+    }
+
+    private static string ResolveContainerName(WorkspaceSnapshot snap, Symbol s) {
+        if (s.ParentSymId <= 0) { return ""; }
+        Symbol p = snap.Sema.Symbols.GetSymbol(s.ParentSymId);
+        if (!p.IsValid()) { return ""; }
+        if (p.Kind == SymbolKind.Namespace && p.FullNameId > 0) {
+            return snap.Interner.Get(p.FullNameId);
+        }
+        if (p.NameId > 0) {
+            return snap.Interner.Get(p.NameId);
+        }
+        return "";
+    }
+
+    private static int CompareEntry(WorkspaceSymbolEntry a, WorkspaceSymbolEntry b) {
+        if (a.Score != b.Score) { return a.Score < b.Score ? -1 : 1; }
+        int cmp = LspWorkspaceSymbolEngine.CompareStrings(a.Name, b.Name);
+        if (cmp != 0) { return cmp; }
+        return LspWorkspaceSymbolEngine.CompareStrings(a.ContainerName, b.ContainerName);
+    }
+
+    private static int CompareStrings(string a, string b) {
+        if (a == b) { return 0; }
+        int len = a.Length < b.Length ? a.Length : b.Length;
+        for (int i = 0; i < len; i = i + 1) {
+            int ca = a[i] & 255;
+            int cb = b[i] & 255;
+            if (ca != cb) { return ca < cb ? -1 : 1; }
+        }
+        return a.Length < b.Length ? -1 : 1;
+    }
+
+    private static int ToAsciiLower(int b) {
+        if (b >= 65 && b <= 90) { return b + 32; }
+        return b;
+    }
+
+    // ---- textDocument/formatting ----
+
+    public static JsonValue FormatDocument(LspDocument doc, int tabSize, bool insertSpaces) {
+        JsonValue edits = JsonValue.Array();
+        if (doc == null || doc.Text == null || doc.Text.Length == 0) {
+            return edits;
+        }
+
+        string formatted = LspWorkspaceSymbolEngine.FormatSourceText(doc.Text, tabSize, insertSpaces);
+        if (formatted == doc.Text) {
+            return edits;
+        }
+
+        LspPosition endPos = DocumentStore.OffsetToPosition(doc, doc.Text.Length);
+        LspRange fullRange = new LspRange(0, 0, endPos.Line, endPos.Character);
+
+        JsonValue edit = JsonValue.Object();
+        edit.Set("range", fullRange.ToJson());
+        edit.SetString("newText", formatted);
+        edits.Add(edit);
+        return edits;
+    }
+
+    public static string FormatSourceText(string text, int tabSize, bool insertSpaces) {
+        if (text == null || text.Length == 0) { return ""; }
+
+        int safeTab = (tabSize > 0 && tabSize <= 16) ? tabSize : 4;
+        StringBuilder unitSb = new StringBuilder();
+        if (insertSpaces) {
+            for (int i = 0; i < safeTab; i = i + 1) { unitSb.Append(" "); }
+        } else {
+            unitSb.Append("\t");
+        }
+        string indentUnit = unitSb.ToString();
+
+        List<string> rawLines = LspWorkspaceSymbolEngine.SplitLinesNormalized(text);
+        List<string> outLines = new List<string>();
+
+        int indentLevel = 0;
+        bool inBlockComment = false;
+        bool inVerbatimString = false;
+
+        for (int idx = 0; idx < rawLines.Count; idx = idx + 1) {
+            string line = rawLines[idx];
+
+            // Inside multi-line verbatim string `@"..."`: preserve exact bytes (whitespace is significant!).
+            if (inVerbatimString) {
+                outLines.Add(line);
+                int braceDeltaDummy = 0;
+                LspWorkspaceSymbolEngine.ScanLineLexicalState(
+                    line, ref inBlockComment, ref inVerbatimString, out braceDeltaDummy
+                );
+                continue;
+            }
+
+            string trimRight = LspWorkspaceSymbolEngine.TrimHorizontalEnd(line);
+            string trimmed = LspWorkspaceSymbolEngine.TrimHorizontalStart(trimRight);
+
+            if (inBlockComment) {
+                if (trimmed.Length == 0) {
+                    outLines.Add("");
+                } else {
+                    StringBuilder cLine = new StringBuilder();
+                    LspWorkspaceSymbolEngine.AppendIndent(cLine, indentUnit, indentLevel);
+                    if ((trimmed[0] & 255) == 42) { // '*' continuation
+                        cLine.Append(" ");
+                    }
+                    cLine.Append(trimmed);
+                    outLines.Add(cLine.ToString());
+                }
+                int braceDeltaAfterComment = 0;
+                LspWorkspaceSymbolEngine.ScanLineLexicalState(
+                    trimmed, ref inBlockComment, ref inVerbatimString, out braceDeltaAfterComment
+                );
+                indentLevel = indentLevel + braceDeltaAfterComment;
+                if (indentLevel < 0) { indentLevel = 0; }
+                continue;
+            }
+
+            if (trimmed.Length == 0) {
+                outLines.Add("");
+                continue;
+            }
+
+            int leadingCloses = LspWorkspaceSymbolEngine.CountLeadingCloseBraces(trimmed);
+            int lineIndent = indentLevel - leadingCloses;
+            if (lineIndent < 0) { lineIndent = 0; }
+
+            StringBuilder fLine = new StringBuilder();
+            LspWorkspaceSymbolEngine.AppendIndent(fLine, indentUnit, lineIndent);
+            fLine.Append(trimmed);
+            outLines.Add(fLine.ToString());
+
+            int netDelta = 0;
+            LspWorkspaceSymbolEngine.ScanLineLexicalState(
+                trimmed, ref inBlockComment, ref inVerbatimString, out netDelta
+            );
+            indentLevel = indentLevel + netDelta;
+            if (indentLevel < 0) { indentLevel = 0; }
+        }
+
+        // Trim trailing empty lines and guarantee a single final newline.
+        while (outLines.Count > 0 && outLines[outLines.Count - 1].Length == 0) {
+            outLines.RemoveAt(outLines.Count - 1);
+        }
+        if (outLines.Count == 0) { return ""; }
+
+        StringBuilder result = new StringBuilder(text.Length + 32);
+        for (int i = 0; i < outLines.Count; i = i + 1) {
+            result.Append(outLines[i]);
+            result.Append("\n");
+        }
+        return result.ToString();
+    }
+
+    // Scans a single line for comments, string literals, verbatim strings, char literals,
+    // and computes net '{' - '}' brace depth delta outside strings and comments.
+    private static void ScanLineLexicalState(
+        string line,
+        ref bool inBlockComment,
+        ref bool inVerbatimString,
+        out int netBraceDelta
+    ) {
+        netBraceDelta = 0;
+        int len = line.Length;
+        int i = 0;
+
+        while (i < len) {
+            if (inVerbatimString) {
+                if ((line[i] & 255) == 34) {
+                    if (i + 1 < len && (line[i + 1] & 255) == 34) {
+                        i = i + 2;
+                        continue;
+                    }
+                    inVerbatimString = false;
+                }
+                i = i + 1;
+                continue;
+            }
+
+            if (inBlockComment) {
+                if ((line[i] & 255) == 42 && i + 1 < len && (line[i + 1] & 255) == 47) {
+                    inBlockComment = false;
+                    i = i + 2;
+                    continue;
+                }
+                i = i + 1;
+                continue;
+            }
+
+            int ch = line[i] & 255;
+
+            // Line comment `// ...`: ignore rest of line.
+            if (ch == 47 && i + 1 < len && (line[i + 1] & 255) == 47) {
+                break;
+            }
+
+            // Block comment `/* ... */`
+            if (ch == 47 && i + 1 < len && (line[i + 1] & 255) == 42) {
+                inBlockComment = true;
+                i = i + 2;
+                continue;
+            }
+
+            // Verbatim string `@"..."` or interpolated verbatim `$@"..."` / `@$"..."`
+            if (ch == 64 && i + 1 < len && (line[i + 1] & 255) == 34) {
+                inVerbatimString = true;
+                i = i + 2;
+                continue;
+            }
+            if (ch == 64 && i + 2 < len && (line[i + 1] & 255) == 36 && (line[i + 2] & 255) == 34) {
+                inVerbatimString = true;
+                i = i + 3;
+                continue;
+            }
+            if (ch == 36 && i + 2 < len && (line[i + 1] & 255) == 64 && (line[i + 2] & 255) == 34) {
+                inVerbatimString = true;
+                i = i + 3;
+                continue;
+            }
+
+            // Regular string or char literal
+            if (ch == 34 || ch == 39) {
+                int quote = ch;
+                i = i + 1;
+                while (i < len) {
+                    int c = line[i] & 255;
+                    if (c == 92) {
+                        i = i + 2;
+                        continue;
+                    }
+                    if (c == quote) {
+                        i = i + 1;
+                        break;
+                    }
+                    i = i + 1;
+                }
+                continue;
+            }
+
+            if (ch == 123) { // '{'
+                netBraceDelta = netBraceDelta + 1;
+            } else if (ch == 125) { // '}'
+                netBraceDelta = netBraceDelta - 1;
+            }
+            i = i + 1;
+        }
+    }
+
+    private static int CountLeadingCloseBraces(string trimmed) {
+        int count = 0;
+        for (int i = 0; i < trimmed.Length; i = i + 1) {
+            int b = trimmed[i] & 255;
+            if (b == 125) { // '}'
+                count = count + 1;
+            } else if (b == 32 || b == 9) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        return count;
+    }
+
+    private static List<string> SplitLinesNormalized(string text) {
+        List<string> lines = new List<string>();
+        int len = text.Length;
+        int start = 0;
+        for (int i = 0; i < len; i = i + 1) {
+            if ((text[i] & 255) == 10) {
+                int end = i;
+                if (end > start && (text[end - 1] & 255) == 13) {
+                    end = end - 1;
+                }
+                lines.Add(text.Substring(start, end - start));
+                start = i + 1;
+            }
+        }
+        if (start <= len) {
+            int end = len;
+            if (end > start && (text[end - 1] & 255) == 13) {
+                end = end - 1;
+            }
+            lines.Add(text.Substring(start, end - start));
+        }
+        return lines;
+    }
+
+    private static string TrimHorizontalStart(string s) {
+        int i = 0;
+        while (i < s.Length) {
+            int b = s[i] & 255;
+            if (b == 32 || b == 9) { i = i + 1; } else { break; }
+        }
+        return i > 0 ? s.Substring(i) : s;
+    }
+
+    private static string TrimHorizontalEnd(string s) {
+        int end = s.Length;
+        while (end > 0) {
+            int b = s[end - 1] & 255;
+            if (b == 32 || b == 9 || b == 13) { end = end - 1; } else { break; }
+        }
+        return end < s.Length ? s.Substring(0, end) : s;
+    }
+
+    private static void AppendIndent(StringBuilder sb, string indentUnit, int count) {
+        for (int i = 0; i < count; i = i + 1) {
+            sb.Append(indentUnit);
+        }
+    }
+}

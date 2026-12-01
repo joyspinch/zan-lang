@@ -1,0 +1,597 @@
+using System;
+using System.Collections.Generic;
+using Zan.Common;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Lsp;
+
+internal struct SemanticTokenItem {
+    public int Line;
+    public int StartChar;
+    public int Length;
+    public int TokenType;
+    public int TokenModifiers;
+
+    public SemanticTokenItem(int line, int startChar, int length, int tokenType, int tokenModifiers) {
+        this.Line = line;
+        this.StartChar = startChar;
+        this.Length = length;
+        this.TokenType = tokenType;
+        this.TokenModifiers = tokenModifiers;
+    }
+}
+
+// LSP textDocument/semanticTokens/full engine.
+// Combines real Zan Lexer tokens, comment trivia, and SemaResult.NodeSymbols into
+// LSP 3.17 delta-encoded [deltaLine, deltaStart, length, tokenType, tokenModifiers] data.
+public static class LspSemanticTokensEngine {
+    // Legend token type indices (must match BuildLegendJson order exactly).
+    private const int TokClass = 0;
+    private const int TokStruct = 1;
+    private const int TokInterface = 2;
+    private const int TokEnum = 3;
+    private const int TokTypeParameter = 4;
+    private const int TokParameter = 5;
+    private const int TokVariable = 6;
+    private const int TokProperty = 7;
+    private const int TokMethod = 8;
+    private const int TokKeyword = 9;
+    private const int TokString = 10;
+    private const int TokNumber = 11;
+    private const int TokComment = 12;
+    private const int TokOperator = 13;
+
+    // Legend token modifier bitmasks (must match BuildLegendJson order exactly).
+    private const int ModDeclaration = 1;
+    private const int ModReadonly = 2;
+    private const int ModStatic = 4;
+
+    public static JsonValue BuildLegendJson() {
+        JsonValue tokenTypes = JsonValue.Array();
+        tokenTypes.AddString("class");
+        tokenTypes.AddString("struct");
+        tokenTypes.AddString("interface");
+        tokenTypes.AddString("enum");
+        tokenTypes.AddString("typeParameter");
+        tokenTypes.AddString("parameter");
+        tokenTypes.AddString("variable");
+        tokenTypes.AddString("property");
+        tokenTypes.AddString("method");
+        tokenTypes.AddString("keyword");
+        tokenTypes.AddString("string");
+        tokenTypes.AddString("number");
+        tokenTypes.AddString("comment");
+        tokenTypes.AddString("operator");
+
+        JsonValue tokenModifiers = JsonValue.Array();
+        tokenModifiers.AddString("declaration");
+        tokenModifiers.AddString("readonly");
+        tokenModifiers.AddString("static");
+
+        JsonValue legend = JsonValue.Object();
+        legend.Set("tokenTypes", tokenTypes);
+        legend.Set("tokenModifiers", tokenModifiers);
+        return legend;
+    }
+
+    public static JsonValue SemanticTokensFull(LspAnalyzer analyzer, WorkspaceSnapshot snap, string uri) {
+        JsonValue result = JsonValue.Object();
+        JsonValue data = JsonValue.Array();
+        result.Set("data", data);
+
+        if (analyzer == null || snap == null || snap.SourceMap == null) {
+            return result;
+        }
+        int fileId = snap.GetFileId(uri);
+        if (fileId < 0) { return result; }
+        SourceFile sf = snap.SourceMap.GetFile(fileId);
+        if (sf == null || sf.Text == null || sf.Text.Length == 0) { return result; }
+
+        // 1. Build O(1) offset -> symbol and declaration-offset maps from AST + SemaResult.
+        Dictionary<int, int> offsetToSym = new Dictionary<int, int>();
+        HashSet<int> declOffsets = new HashSet<int>();
+        Dictionary<int, int> fallbackTypeByOffset = new Dictionary<int, int>();
+        LspSemanticTokensEngine.IndexAstSymbols(analyzer, snap, fileId, sf, offsetToSym, declOffsets, fallbackTypeByOffset);
+
+        // 2. Lex the source with the real compiler Lexer (with doc comments enabled).
+        StringInterner lexInterner = new StringInterner();
+        DiagEngine lexDiag = new DiagEngine(64);
+        Lexer lexer = new Lexer(fileId, sf.Text, lexInterner, lexDiag, TargetSpec.Host());
+        lexer.EmitDocComments = true;
+        List<Token> tokens = lexer.Tokenize();
+
+        List<SemanticTokenItem> lexItems = new List<SemanticTokenItem>();
+        HashSet<int> docCommentStarts = new HashSet<int>();
+
+        for (int i = 0; i < tokens.Count; i = i + 1) {
+            Token tok = tokens[i];
+            if (tok.Kind == TokenKind.Eof || tok.Kind == TokenKind.Invalid || !tok.Location.IsValid()) {
+                continue;
+            }
+            if (tok.Location.Length <= 0) { continue; }
+
+            int semType = -1;
+            int semMods = 0;
+
+            if (tok.Kind == TokenKind.DocComment) {
+                semType = LspSemanticTokensEngine.TokComment;
+                docCommentStarts.Add(tok.Location.Start);
+            } else if (tok.Kind == TokenKind.Ident) {
+                LspSemanticTokensEngine.ClassifyIdentifierToken(
+                    snap, tok.Location.Start, offsetToSym, declOffsets, fallbackTypeByOffset,
+                    out semType, out semMods
+                );
+            } else {
+                semType = LspSemanticTokensEngine.ClassifyLexicalToken(tok.Kind);
+            }
+
+            if (semType < 0) { continue; }
+            LspSemanticTokensEngine.EmitSpanPerLine(
+                sf, tok.Location.Start, tok.Location.End(), semType, semMods, lexItems
+            );
+        }
+
+        // 3. Collect non-doc comments (`// ...` and `/* ... */`) skipped as trivia by Lexer.
+        List<SemanticTokenItem> commentItems = new List<SemanticTokenItem>();
+        LspSemanticTokensEngine.CollectComments(sf, docCommentStarts, commentItems);
+
+        // 4. Merge both sorted streams and delta-encode into LSP 5-tuples.
+        List<SemanticTokenItem> merged = LspSemanticTokensEngine.MergeSorted(lexItems, commentItems);
+        LspSemanticTokensEngine.DeltaEncode(merged, data);
+
+        return result;
+    }
+
+    // ---- O(N) AST & Sema Symbol Indexing ----
+
+    private static void IndexAstSymbols(
+        LspAnalyzer analyzer,
+        WorkspaceSnapshot snap,
+        int fileId,
+        SourceFile sf,
+        Dictionary<int, int> offsetToSym,
+        HashSet<int> declOffsets,
+        Dictionary<int, int> fallbackTypeByOffset
+    ) {
+        if (snap.Arena == null || snap.Sema == null) { return; }
+        int nodeCount = snap.Arena.NodeCount();
+
+        for (int nid = 0; nid < nodeCount; nid = nid + 1) {
+            AstNode n = snap.Arena.GetNode(nid);
+            if (!n.Span.IsValid() || n.Span.FileId != fileId) { continue; }
+
+            int symId = snap.Sema.GetNodeSymbol(nid);
+
+            if (LspSemanticTokensEngine.IsDeclKind(n.Kind)) {
+                string name = n.NameId > 0 ? snap.Interner.Get(n.NameId) : "";
+                if (name.Length > 0) {
+                    SourceSpan nameSpan = LspAnalyzer.FindNameSpan(sf, n.Span, name);
+                    if (nameSpan.IsValid()) {
+                        declOffsets.Add(nameSpan.Start);
+                        if (symId > 0) {
+                            offsetToSym[nameSpan.Start] = symId;
+                        } else {
+                            int fb = LspSemanticTokensEngine.DeclKindToFallbackTokenType(n.Kind);
+                            if (fb >= 0) {
+                                fallbackTypeByOffset[nameSpan.Start] = fb;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if (n.Kind == AstKind.Ident) {
+                if (symId > 0) {
+                    offsetToSym[n.Span.Start] = symId;
+                }
+                continue;
+            }
+
+            if (n.Kind == AstKind.MemberAccess && n.NameId > 0) {
+                if (symId > 0) {
+                    string mName = snap.Interner.Get(n.NameId);
+                    SourceSpan mSpan = LspAnalyzer.FindMemberNameSpan(sf, snap.Arena, n, mName);
+                    if (mSpan.IsValid()) {
+                        offsetToSym[mSpan.Start] = symId;
+                    }
+                }
+                continue;
+            }
+
+            if (n.Kind == AstKind.Call && symId > 0 && n.A >= 0 && n.A < nodeCount) {
+                AstNode callee = snap.Arena.GetNode(n.A);
+                if (callee.Kind == AstKind.Ident && callee.Span.IsValid()) {
+                    offsetToSym[callee.Span.Start] = symId;
+                } else if (callee.Kind == AstKind.MemberAccess && callee.NameId > 0) {
+                    string mName = snap.Interner.Get(callee.NameId);
+                    SourceSpan mSpan = LspAnalyzer.FindMemberNameSpan(sf, snap.Arena, callee, mName);
+                    if (mSpan.IsValid()) {
+                        offsetToSym[mSpan.Start] = symId;
+                    }
+                }
+                continue;
+            }
+
+            if ((n.Kind == AstKind.TypeNamed || n.Kind == AstKind.TypeGeneric) && n.NameId > 0) {
+                int resolved = symId > 0 ? symId : analyzer.ResolveTypeNameFallback(snap, fileId, n.NameId);
+                if (resolved > 0) {
+                    string fullText = snap.Interner.Get(n.NameId);
+                    int lastDot = fullText.LastIndexOf(".");
+                    string simpleName = lastDot >= 0 ? fullText.Substring(lastDot + 1) : fullText;
+                    SourceSpan tSpan = LspAnalyzer.FindTypeNameSpan(sf, n, simpleName);
+                    if (tSpan.IsValid()) {
+                        offsetToSym[tSpan.Start] = resolved;
+                    }
+                }
+                continue;
+            }
+
+            if (n.Kind == AstKind.NewObj && symId > 0 && n.A >= 0 && n.A < nodeCount) {
+                Symbol cs = snap.Sema.Symbols.GetSymbol(symId);
+                int typeSym = cs.Kind == SymbolKind.Ctor ? cs.ParentSymId : symId;
+                if (typeSym > 0) {
+                    Symbol ts = snap.Sema.Symbols.GetSymbol(typeSym);
+                    if (ts.IsValid() && ts.NameId > 0) {
+                        AstNode tn = snap.Arena.GetNode(n.A);
+                        SourceSpan tSpan = LspAnalyzer.FindTypeNameSpan(sf, tn, snap.Interner.Get(ts.NameId));
+                        if (tSpan.IsValid()) {
+                            offsetToSym[tSpan.Start] = typeSym;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Token Classification ----
+
+    private static void ClassifyIdentifierToken(
+        WorkspaceSnapshot snap,
+        int startOffset,
+        Dictionary<int, int> offsetToSym,
+        HashSet<int> declOffsets,
+        Dictionary<int, int> fallbackTypeByOffset,
+        out int semType,
+        out int semMods
+    ) {
+        semType = -1;
+        semMods = 0;
+
+        bool isDecl = declOffsets.Contains(startOffset);
+        int symId = 0;
+        if (offsetToSym.TryGetValue(startOffset, out symId) && symId > 0 && snap.Sema != null) {
+            Symbol s = snap.Sema.Symbols.GetSymbol(symId);
+            if (!s.IsValid()) { return; }
+
+            switch (s.Kind) {
+                case SymbolKind.Class:
+                case SymbolKind.Delegate:
+                    semType = LspSemanticTokensEngine.TokClass;
+                    break;
+                case SymbolKind.Struct:
+                    semType = LspSemanticTokensEngine.TokStruct;
+                    break;
+                case SymbolKind.Interface:
+                    semType = LspSemanticTokensEngine.TokInterface;
+                    break;
+                case SymbolKind.Enum:
+                    semType = LspSemanticTokensEngine.TokEnum;
+                    break;
+                case SymbolKind.TypeParam:
+                    semType = LspSemanticTokensEngine.TokTypeParameter;
+                    break;
+                case SymbolKind.Param:
+                    semType = LspSemanticTokensEngine.TokParameter;
+                    break;
+                case SymbolKind.Local:
+                case SymbolKind.Field:
+                    semType = LspSemanticTokensEngine.TokVariable;
+                    break;
+                case SymbolKind.Property:
+                case SymbolKind.EnumMember:
+                    semType = LspSemanticTokensEngine.TokProperty;
+                    break;
+                case SymbolKind.Method:
+                case SymbolKind.Ctor:
+                case SymbolKind.Dtor:
+                    semType = LspSemanticTokensEngine.TokMethod;
+                    break;
+                default:
+                    return;
+            }
+
+            if (isDecl) {
+                semMods = semMods | LspSemanticTokensEngine.ModDeclaration;
+            }
+            if ((s.Flags & AstFlags.Readonly()) != 0 || (s.Flags & AstFlags.Const()) != 0 || s.Kind == SymbolKind.EnumMember) {
+                semMods = semMods | LspSemanticTokensEngine.ModReadonly;
+            }
+            if ((s.Flags & AstFlags.Static()) != 0 || (s.Flags & AstFlags.Const()) != 0 || s.Kind == SymbolKind.EnumMember) {
+                semMods = semMods | LspSemanticTokensEngine.ModStatic;
+            }
+            return;
+        }
+
+        int fbType = -1;
+        if (fallbackTypeByOffset.TryGetValue(startOffset, out fbType) && fbType >= 0) {
+            semType = fbType;
+            if (isDecl) {
+                semMods = LspSemanticTokensEngine.ModDeclaration;
+            }
+        }
+    }
+
+    private static int ClassifyLexicalToken(TokenKind kind) {
+        switch (kind) {
+            case TokenKind.IntLit:
+            case TokenKind.FloatLit:
+            case TokenKind.DecimalLit:
+                return LspSemanticTokensEngine.TokNumber;
+            case TokenKind.StringLit:
+            case TokenKind.CharLit:
+            case TokenKind.InterpStart:
+            case TokenKind.InterpMid:
+            case TokenKind.InterpEnd:
+            case TokenKind.InterpFmt:
+                return LspSemanticTokensEngine.TokString;
+            case TokenKind.DocComment:
+                return LspSemanticTokensEngine.TokComment;
+            default:
+                break;
+        }
+
+        int code = (int)kind;
+        if (code >= 20 && code <= 102) {
+            return LspSemanticTokensEngine.TokKeyword;
+        }
+        if (code >= 130 && code <= 181) {
+            return LspSemanticTokensEngine.TokOperator;
+        }
+        return -1;
+    }
+
+    private static bool IsDeclKind(AstKind kind) {
+        switch (kind) {
+            case AstKind.ClassDecl:
+            case AstKind.StructDecl:
+            case AstKind.InterfaceDecl:
+            case AstKind.EnumDecl:
+            case AstKind.DelegateDecl:
+            case AstKind.FieldDecl:
+            case AstKind.PropertyDecl:
+            case AstKind.MethodDecl:
+            case AstKind.CtorDecl:
+            case AstKind.DtorDecl:
+            case AstKind.ParamDecl:
+            case AstKind.VarDecl:
+            case AstKind.ForeachStmt:
+            case AstKind.EnumMember:
+            case AstKind.TypeParamDecl:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static int DeclKindToFallbackTokenType(AstKind kind) {
+        switch (kind) {
+            case AstKind.ClassDecl:
+            case AstKind.DelegateDecl:
+                return LspSemanticTokensEngine.TokClass;
+            case AstKind.StructDecl:
+                return LspSemanticTokensEngine.TokStruct;
+            case AstKind.InterfaceDecl:
+                return LspSemanticTokensEngine.TokInterface;
+            case AstKind.EnumDecl:
+                return LspSemanticTokensEngine.TokEnum;
+            case AstKind.TypeParamDecl:
+                return LspSemanticTokensEngine.TokTypeParameter;
+            case AstKind.ParamDecl:
+                return LspSemanticTokensEngine.TokParameter;
+            case AstKind.VarDecl:
+            case AstKind.ForeachStmt:
+            case AstKind.FieldDecl:
+                return LspSemanticTokensEngine.TokVariable;
+            case AstKind.PropertyDecl:
+            case AstKind.EnumMember:
+                return LspSemanticTokensEngine.TokProperty;
+            case AstKind.MethodDecl:
+            case AstKind.CtorDecl:
+            case AstKind.DtorDecl:
+                return LspSemanticTokensEngine.TokMethod;
+            default:
+                return -1;
+        }
+    }
+
+    // ---- Comment Trivia Scanner ----
+
+    private static void CollectComments(
+        SourceFile sf,
+        HashSet<int> docCommentStarts,
+        List<SemanticTokenItem> outItems
+    ) {
+        string text = sf.Text;
+        int len = text.Length;
+        int i = 0;
+
+        while (i < len) {
+            int ch = text[i] & 255;
+
+            // Verbatim string `@"..."`
+            if (ch == 64 && i + 1 < len && (text[i + 1] & 255) == 34) {
+                i = i + 2;
+                while (i < len) {
+                    if ((text[i] & 255) == 34) {
+                        if (i + 1 < len && (text[i + 1] & 255) == 34) {
+                            i = i + 2;
+                            continue;
+                        }
+                        i = i + 1;
+                        break;
+                    }
+                    i = i + 1;
+                }
+                continue;
+            }
+
+            // Regular string or char literal
+            if (ch == 34 || ch == 39) {
+                int quote = ch;
+                i = i + 1;
+                while (i < len) {
+                    int c = text[i] & 255;
+                    if (c == 92) {
+                        i = i + 2;
+                        continue;
+                    }
+                    if (c == quote) {
+                        i = i + 1;
+                        break;
+                    }
+                    if (c == 10) {
+                        i = i + 1;
+                        break;
+                    }
+                    i = i + 1;
+                }
+                continue;
+            }
+
+            // Line comment `// ...`
+            if (ch == 47 && i + 1 < len && (text[i + 1] & 255) == 47) {
+                int start = i;
+                i = i + 2;
+                while (i < len && (text[i] & 255) != 10 && (text[i] & 255) != 13) {
+                    i = i + 1;
+                }
+                if (!docCommentStarts.Contains(start)) {
+                    LspSemanticTokensEngine.EmitSpanPerLine(
+                        sf, start, i, LspSemanticTokensEngine.TokComment, 0, outItems
+                    );
+                }
+                continue;
+            }
+
+            // Block comment `/* ... */`
+            if (ch == 47 && i + 1 < len && (text[i + 1] & 255) == 42) {
+                int start = i;
+                i = i + 2;
+                while (i + 1 < len && !((text[i] & 255) == 42 && (text[i + 1] & 255) == 47)) {
+                    i = i + 1;
+                }
+                if (i + 1 < len) { i = i + 2; } else { i = len; }
+                LspSemanticTokensEngine.EmitSpanPerLine(
+                    sf, start, i, LspSemanticTokensEngine.TokComment, 0, outItems
+                );
+                continue;
+            }
+
+            i = i + 1;
+        }
+    }
+
+    // ---- Line Splitting, Merging & Delta Encoding ----
+
+    private static void EmitSpanPerLine(
+        SourceFile sf,
+        int startOff,
+        int endOff,
+        int tokenType,
+        int tokenModifiers,
+        List<SemanticTokenItem> outItems
+    ) {
+        if (sf == null || startOff < 0 || endOff <= startOff) { return; }
+        int len = sf.Text.Length;
+        if (endOff > len) { endOff = len; }
+
+        int segStart = startOff;
+        while (segStart < endOff) {
+            int segEnd = segStart;
+            while (segEnd < endOff) {
+                int b = sf.Text[segEnd] & 255;
+                if (b == 10 || b == 13) { break; }
+                segEnd = segEnd + 1;
+            }
+
+            if (segEnd > segStart) {
+                LspPosition pStart = DocumentStore.OffsetToPositionInText(sf.Text, sf.LineStarts, segStart);
+                LspPosition pEnd = DocumentStore.OffsetToPositionInText(sf.Text, sf.LineStarts, segEnd);
+                int utf16Len = pEnd.Line == pStart.Line ? (pEnd.Character - pStart.Character) : (segEnd - segStart);
+                if (utf16Len > 0) {
+                    outItems.Add(new SemanticTokenItem(pStart.Line, pStart.Character, utf16Len, tokenType, tokenModifiers));
+                }
+            }
+
+            segStart = segEnd;
+            while (segStart < endOff) {
+                int b = sf.Text[segStart] & 255;
+                if (b == 10 || b == 13) { segStart = segStart + 1; } else { break; }
+            }
+        }
+    }
+
+    private static List<SemanticTokenItem> MergeSorted(
+        List<SemanticTokenItem> a,
+        List<SemanticTokenItem> b
+    ) {
+        List<SemanticTokenItem> result = new List<SemanticTokenItem>();
+        int ia = 0;
+        int ib = 0;
+        while (ia < a.Count && ib < b.Count) {
+            if (LspSemanticTokensEngine.CompareItem(a[ia], b[ib]) <= 0) {
+                result.Add(a[ia]);
+                ia = ia + 1;
+            } else {
+                result.Add(b[ib]);
+                ib = ib + 1;
+            }
+        }
+        while (ia < a.Count) {
+            result.Add(a[ia]);
+            ia = ia + 1;
+        }
+        while (ib < b.Count) {
+            result.Add(b[ib]);
+            ib = ib + 1;
+        }
+        return result;
+    }
+
+    private static int CompareItem(SemanticTokenItem a, SemanticTokenItem b) {
+        if (a.Line != b.Line) { return a.Line < b.Line ? -1 : 1; }
+        if (a.StartChar != b.StartChar) { return a.StartChar < b.StartChar ? -1 : 1; }
+        return 0;
+    }
+
+    private static void DeltaEncode(List<SemanticTokenItem> items, JsonValue data) {
+        int prevLine = 0;
+        int prevStart = 0;
+        bool hasPrev = false;
+
+        for (int i = 0; i < items.Count; i = i + 1) {
+            SemanticTokenItem cur = items[i];
+            if (cur.Length <= 0 || cur.Line < 0 || cur.StartChar < 0) { continue; }
+            if (hasPrev) {
+                if (cur.Line < prevLine) { continue; }
+                if (cur.Line == prevLine && cur.StartChar <= prevStart) { continue; }
+            }
+
+            int deltaLine = cur.Line - prevLine;
+            int deltaStart = deltaLine == 0 ? (cur.StartChar - prevStart) : cur.StartChar;
+
+            data.AddInt(deltaLine);
+            data.AddInt(deltaStart);
+            data.AddInt(cur.Length);
+            data.AddInt(cur.TokenType);
+            data.AddInt(cur.TokenModifiers);
+
+            prevLine = cur.Line;
+            prevStart = cur.StartChar;
+            hasPrev = true;
+        }
+    }
+}
