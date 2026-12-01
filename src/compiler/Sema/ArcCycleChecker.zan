@@ -1,0 +1,604 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Sema;
+
+// Internal directed strong-ownership edge between two nominal class symbols.
+internal struct ArcOwnershipEdge {
+    public int FromClassSymId;
+    public int ToClassSymId;
+    public int FieldSymId;
+    public bool ViaContainer;
+    public string ContainerLabel;
+
+    public ArcOwnershipEdge(int fromSym, int toSym, int fieldSym, bool viaContainer, string containerLabel) {
+        this.FromClassSymId = fromSym;
+        this.ToClassSymId = toSym;
+        this.FieldSymId = fieldSym;
+        this.ViaContainer = viaContainer;
+        this.ContainerLabel = containerLabel != null ? containerLabel : "";
+    }
+}
+
+/// <summary>
+/// Static ARC strong-reference cycle detector using Tarjan's SCC algorithm.
+/// Detects N-node mutual strong-reference cycles (W2111), container-mediated
+/// parent/child strong cycles (W2009), and bidirectional self-cycles while
+/// skipping weak fields and singly-linked parent chains.
+/// </summary>
+public class ArcCycleChecker {
+    private AstArena arena;
+    private SemaResult sema;
+    private StringInterner interner;
+    private DiagEngine diag;
+
+    private List<int> classSyms;
+    private Dictionary<int, int> classToIdx;
+    private List<List<ArcOwnershipEdge>> adj;
+
+    // Tarjan SCC state
+    private int[] disc;
+    private int[] low;
+    private bool[] onStack;
+    private List<int> stack;
+    private int timer;
+    private List<List<int>> sccs;
+
+    private ArcCycleChecker(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag) {
+        this.arena = arena;
+        this.sema = sema;
+        this.interner = interner;
+        this.diag = diag;
+        this.classSyms = new List<int>();
+        this.classToIdx = new Dictionary<int, int>();
+        this.adj = new List<List<ArcOwnershipEdge>>();
+        this.disc = new int[0];
+        this.low = new int[0];
+        this.onStack = new bool[0];
+        this.stack = new List<int>();
+        this.timer = 0;
+        this.sccs = new List<List<int>>();
+    }
+
+    /// <summary>Runs static ARC strong-reference cycle analysis on all user classes in SemaResult.</summary>
+    public static int Check(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag) {
+        if (arena == null || sema == null || sema.Symbols == null || sema.Types == null || diag == null) {
+            return 0;
+        }
+        ArcCycleChecker checker = new ArcCycleChecker(arena, sema, interner, diag);
+        return checker.Run();
+    }
+
+    private int Run() {
+        this.CollectUserClasses();
+        if (this.classSyms.Count == 0) {
+            return 0;
+        }
+
+        this.BuildOwnershipGraph();
+        this.RunTarjan();
+
+        int reported = 0;
+        for (int i = 0; i < this.sccs.Count; i = i + 1) {
+            List<int> scc = this.sccs[i];
+            if (scc.Count >= 2) {
+                if (this.ReportMultiNodeCycle(scc)) {
+                    reported = reported + 1;
+                }
+            } else if (scc.Count == 1) {
+                if (this.ReportSelfCycleIfBidirectional(scc[0])) {
+                    reported = reported + 1;
+                }
+            }
+        }
+        return reported;
+    }
+
+    private bool IsUserClass(Symbol s) {
+        if (!s.IsValid() || s.Kind != SymbolKind.Class) { return false; }
+        if ((s.Flags & AstFlags.Static()) != 0) { return false; }
+        if (s.AstNodeId < 0) { return false; }
+        SourceSpan sp = this.arena.GetNode(s.AstNodeId).Span;
+        if (!sp.IsValid() || sp.FileId < 0) { return false; }
+        string full = s.FullNameId > 0 && this.interner != null ? this.interner.Get(s.FullNameId) : "";
+        if (full.StartsWith("System.")) { return false; }
+        return true;
+    }
+
+    private void CollectUserClasses() {
+        int symCount = this.sema.Symbols.SymbolCount();
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            Symbol s = this.sema.Symbols.GetSymbol(sid);
+            if (!this.IsUserClass(s)) { continue; }
+            int idx = this.classSyms.Count;
+            this.classSyms.Add(sid);
+            this.classToIdx[sid] = idx;
+            this.adj.Add(new List<ArcOwnershipEdge>());
+        }
+    }
+
+    private void BuildOwnershipGraph() {
+        for (int idx = 0; idx < this.classSyms.Count; idx = idx + 1) {
+            int clsSymId = this.classSyms[idx];
+            this.CollectClassFields(idx, clsSymId);
+        }
+    }
+
+    private void CollectClassFields(int ownerIdx, int clsSymId) {
+        // Walk class and inherited base classes (with depth guard).
+        int curSym = clsSymId;
+        int depth = 0;
+        while (curSym > 0 && depth < 16) {
+            depth = depth + 1;
+            Symbol cs = this.sema.Symbols.GetSymbol(curSym);
+            if (!cs.IsValid()) { break; }
+
+            int mCount = this.sema.Symbols.GetMemberCount(curSym);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int memSymId = this.sema.Symbols.GetMember(curSym, i);
+                Symbol ms = this.sema.Symbols.GetSymbol(memSymId);
+                if (!ms.IsValid()) { continue; }
+                if (ms.Kind != SymbolKind.Field && ms.Kind != SymbolKind.Property) { continue; }
+                if (ms.IsStatic()) { continue; }
+                // Weak fields explicitly break strong ownership.
+                if ((ms.Flags & AstFlags.Weak()) != 0) { continue; }
+                // Skip computed properties that have explicit getter bodies (not auto-property backing fields).
+                if (ms.Kind == SymbolKind.Property && ms.AstNodeId >= 0) {
+                    AstNode pn = this.arena.GetNode(ms.AstNodeId);
+                    if (pn.Kind == AstKind.PropertyDecl && pn.B >= 0) {
+                        AstNode gb = this.arena.GetNode(pn.B);
+                        if (gb.A >= 0) { continue; }
+                    }
+                }
+                this.CollectTypeTargets(ownerIdx, clsSymId, memSymId, ms.TypeId, false, "", 0);
+            }
+
+            if (cs.BaseSymId == curSym) { break; }
+            curSym = cs.BaseSymId;
+        }
+    }
+
+    private void CollectTypeTargets(
+        int ownerIdx,
+        int ownerClsSym,
+        int fieldSymId,
+        int typeId,
+        bool viaContainer,
+        string containerLabel,
+        int depth
+    ) {
+        if (typeId <= 0 || depth > 5) { return; }
+        SemaType ti = this.sema.Types.GetType(typeId);
+
+        if (ti.Kind == TypeKind.Nullable || ti.Kind == TypeKind.Ref) {
+            this.CollectTypeTargets(ownerIdx, ownerClsSym, fieldSymId, ti.ElemTypeId, viaContainer, containerLabel, depth + 1);
+            return;
+        }
+
+        if (ti.Kind == TypeKind.Class && ti.SymId > 0) {
+            this.TryAddEdge(ownerIdx, ownerClsSym, ti.SymId, fieldSymId, viaContainer, containerLabel);
+            return;
+        }
+
+        if (ti.Kind == TypeKind.Array) {
+            string lbl = viaContainer && containerLabel.Length > 0 ? containerLabel : "array";
+            this.CollectTypeTargets(ownerIdx, ownerClsSym, fieldSymId, ti.ElemTypeId, true, lbl, depth + 1);
+            return;
+        }
+
+        if (ti.Kind == TypeKind.GenericInst && ti.SymId > 0) {
+            Symbol gs = this.sema.Symbols.GetSymbol(ti.SymId);
+            string gName = gs.NameId > 0 && this.interner != null ? this.interner.Get(gs.NameId) : "";
+            string gFull = gs.FullNameId > 0 && this.interner != null ? this.interner.Get(gs.FullNameId) : "";
+
+            bool isContainer = gName == "List" || gName == "Dictionary" || gName == "HashSet" ||
+                               gName == "Queue" || gName == "Stack" || gFull.StartsWith("System.Collections.");
+            if (isContainer) {
+                string lbl = gName.Length > 0 ? gName : "collection";
+                for (int a = 0; a < ti.ArgLen; a = a + 1) {
+                    int argTid = this.sema.Types.GetTypeArg(typeId, a);
+                    this.CollectTypeTargets(ownerIdx, ownerClsSym, fieldSymId, argTid, true, lbl, depth + 1);
+                }
+                return;
+            }
+
+            if (gs.Kind == SymbolKind.Class) {
+                this.TryAddEdge(ownerIdx, ownerClsSym, ti.SymId, fieldSymId, viaContainer, containerLabel);
+            }
+            for (int a = 0; a < ti.ArgLen; a = a + 1) {
+                int argTid = this.sema.Types.GetTypeArg(typeId, a);
+                this.CollectTypeTargets(ownerIdx, ownerClsSym, fieldSymId, argTid, true, gName, depth + 1);
+            }
+            return;
+        }
+
+        if (ti.Kind == TypeKind.Struct && ti.SymId > 0) {
+            int mCount = this.sema.Symbols.GetMemberCount(ti.SymId);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mSym = this.sema.Symbols.GetMember(ti.SymId, i);
+                Symbol ms = this.sema.Symbols.GetSymbol(mSym);
+                if (!ms.IsValid() || ms.Kind != SymbolKind.Field || ms.IsStatic()) { continue; }
+                if ((ms.Flags & AstFlags.Weak()) != 0) { continue; }
+                this.CollectTypeTargets(ownerIdx, ownerClsSym, fieldSymId, ms.TypeId, viaContainer, containerLabel, depth + 1);
+            }
+        }
+    }
+
+    private void TryAddEdge(
+        int ownerIdx,
+        int ownerClsSym,
+        int targetClsSym,
+        int fieldSymId,
+        bool viaContainer,
+        string containerLabel
+    ) {
+        int dstIdx = -1;
+        if (!this.classToIdx.TryGetValue(targetClsSym, out dstIdx)) {
+            return;
+        }
+        List<ArcOwnershipEdge> list = this.adj[ownerIdx];
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i].ToClassSymId == targetClsSym && list[i].FieldSymId == fieldSymId) {
+                return;
+            }
+        }
+        list.Add(new ArcOwnershipEdge(ownerClsSym, targetClsSym, fieldSymId, viaContainer, containerLabel));
+    }
+
+    private void RunTarjan() {
+        int n = this.classSyms.Count;
+        this.disc = new int[n];
+        this.low = new int[n];
+        this.onStack = new bool[n];
+        this.stack.Clear();
+        this.sccs.Clear();
+        this.timer = 0;
+
+        for (int i = 0; i < n; i = i + 1) {
+            this.disc[i] = -1;
+            this.low[i] = -1;
+        }
+
+        for (int i = 0; i < n; i = i + 1) {
+            if (this.disc[i] == -1) {
+                this.StrongConnect(i);
+            }
+        }
+    }
+
+    private void StrongConnect(int v) {
+        this.disc[v] = this.timer;
+        this.low[v] = this.timer;
+        this.timer = this.timer + 1;
+        this.stack.Add(v);
+        this.onStack[v] = true;
+
+        List<ArcOwnershipEdge> edges = this.adj[v];
+        for (int i = 0; i < edges.Count; i = i + 1) {
+            int w = -1;
+            if (!this.classToIdx.TryGetValue(edges[i].ToClassSymId, out w)) { continue; }
+            if (this.disc[w] == -1) {
+                this.StrongConnect(w);
+                if (this.low[w] < this.low[v]) {
+                    this.low[v] = this.low[w];
+                }
+            } else if (this.onStack[w]) {
+                if (this.disc[w] < this.low[v]) {
+                    this.low[v] = this.disc[w];
+                }
+            }
+        }
+
+        if (this.low[v] == this.disc[v]) {
+            List<int> comp = new List<int>();
+            while (this.stack.Count > 0) {
+                int w = this.stack[this.stack.Count - 1];
+                this.stack.RemoveAt(this.stack.Count - 1);
+                this.onStack[w] = false;
+                comp.Add(w);
+                if (w == v) { break; }
+            }
+            this.sccs.Add(comp);
+        }
+    }
+
+    private bool ReportMultiNodeCycle(List<int> scc) {
+        bool[] inScc = new bool[this.classSyms.Count];
+        int startIdx = scc[0];
+        for (int i = 0; i < scc.Count; i = i + 1) {
+            inScc[scc[i]] = true;
+            if (scc[i] < startIdx) { startIdx = scc[i]; }
+        }
+
+        List<ArcOwnershipEdge> cycleEdges = this.FindSimpleCycleInScc(startIdx, inScc);
+        if (cycleEdges.Count < 2) {
+            return false;
+        }
+
+        bool hasContainer = false;
+        int fixEdgeIdx = cycleEdges.Count - 1;
+        for (int i = 0; i < cycleEdges.Count; i = i + 1) {
+            if (cycleEdges[i].ViaContainer) {
+                hasContainer = true;
+            }
+        }
+        // Prefer placing `weak` on a direct (non-container) back-edge field.
+        if (cycleEdges[fixEdgeIdx].ViaContainer) {
+            for (int i = cycleEdges.Count - 1; i >= 0; i = i - 1) {
+                if (!cycleEdges[i].ViaContainer) {
+                    fixEdgeIdx = i;
+                    break;
+                }
+            }
+        }
+
+        string code = hasContainer ? "W2009" : "W2111";
+        string chainText = this.FormatCycleChain(cycleEdges);
+        ArcOwnershipEdge primaryEdge = cycleEdges[fixEdgeIdx];
+        SourceSpan primarySpan = this.GetFieldSpan(primaryEdge.FieldSymId);
+        string primaryFieldName = this.GetSymName(primaryEdge.FieldSymId);
+        string primaryOwnerName = this.GetSymName(primaryEdge.FromClassSymId);
+
+        string msg = hasContainer
+            ? ("collection strong-reference cycle detected: " + chainText)
+            : ("mutual strong-reference cycle detected: " + chainText);
+        string fixHint = "mark '" + primaryOwnerName + "." + primaryFieldName + "' as 'weak' to break the ARC retain cycle";
+
+        List<DiagRelatedSpan> related = new List<DiagRelatedSpan>();
+        for (int i = 0; i < cycleEdges.Count; i = i + 1) {
+            ArcOwnershipEdge e = cycleEdges[i];
+            SourceSpan sp = this.GetFieldSpan(e.FieldSymId);
+            if (!sp.IsValid()) { continue; }
+            string relMsg = e.ViaContainer
+                ? ("strong container edge '" + this.GetSymName(e.FromClassSymId) + "." + this.GetSymName(e.FieldSymId) + "' (" + this.FormatFieldType(e.FieldSymId) + ") -> " + this.GetSymName(e.ToClassSymId))
+                : ("strong reference edge '" + this.GetSymName(e.FromClassSymId) + "." + this.GetSymName(e.FieldSymId) + "' -> " + this.GetSymName(e.ToClassSymId));
+            related.Add(new DiagRelatedSpan(sp, relMsg));
+        }
+
+        List<DiagFixit> fixits = new List<DiagFixit>();
+        if (!primaryEdge.ViaContainer) {
+            DiagFixit fx = this.BuildWeakFieldFixit(primaryEdge.FieldSymId);
+            if (fx.Replacement.Length > 0) {
+                fixits.Add(fx);
+            }
+        }
+
+        this.diag.ReportRich(
+            DiagSeverity.Warning,
+            code,
+            "arc-safety",
+            msg,
+            primarySpan,
+            fixHint,
+            fixits.Count > 0 ? fixits : null,
+            related.Count > 0 ? related : null
+        );
+        return true;
+    }
+
+    private bool ReportSelfCycleIfBidirectional(int nodeIdx) {
+        int clsSymId = this.classSyms[nodeIdx];
+        List<ArcOwnershipEdge> selfEdges = new List<ArcOwnershipEdge>();
+        List<ArcOwnershipEdge> edges = this.adj[nodeIdx];
+        for (int i = 0; i < edges.Count; i = i + 1) {
+            if (edges[i].ToClassSymId == clsSymId) {
+                selfEdges.Add(edges[i]);
+            }
+        }
+        // Single self-reference field (e.g. Scope.Parent, Node.Next) is a singly-linked chain, not a retain cycle.
+        if (selfEdges.Count < 2) {
+            return false;
+        }
+
+        bool hasContainer = false;
+        int fixIdx = selfEdges.Count - 1;
+        for (int i = 0; i < selfEdges.Count; i = i + 1) {
+            if (selfEdges[i].ViaContainer) {
+                hasContainer = true;
+            }
+        }
+        if (selfEdges[fixIdx].ViaContainer) {
+            for (int i = selfEdges.Count - 1; i >= 0; i = i - 1) {
+                if (!selfEdges[i].ViaContainer) {
+                    fixIdx = i;
+                    break;
+                }
+            }
+        }
+
+        string code = hasContainer ? "W2009" : "W2111";
+        string clsName = this.GetSymName(clsSymId);
+        ArcOwnershipEdge primary = selfEdges[fixIdx];
+        SourceSpan primarySpan = this.GetFieldSpan(primary.FieldSymId);
+        string fName = this.GetSymName(primary.FieldSymId);
+
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < selfEdges.Count; i = i + 1) {
+            if (i > 0) { sb.Append(" <-> "); }
+            sb.Append(clsName);
+            sb.Append(".");
+            sb.Append(this.GetSymName(selfEdges[i].FieldSymId));
+            if (selfEdges[i].ViaContainer) {
+                sb.Append(" (");
+                sb.Append(this.FormatFieldType(selfEdges[i].FieldSymId));
+                sb.Append(")");
+            }
+        }
+
+        string msg = hasContainer
+            ? ("self-referential collection strong-reference cycle detected: " + sb.ToString())
+            : ("bidirectional self-referential strong-reference cycle detected: " + sb.ToString());
+        string fixHint = "mark '" + clsName + "." + fName + "' as 'weak' to break the ARC retain cycle";
+
+        List<DiagRelatedSpan> related = new List<DiagRelatedSpan>();
+        for (int i = 0; i < selfEdges.Count; i = i + 1) {
+            SourceSpan sp = this.GetFieldSpan(selfEdges[i].FieldSymId);
+            if (sp.IsValid()) {
+                related.Add(new DiagRelatedSpan(sp, "strong self-reference field '" + clsName + "." + this.GetSymName(selfEdges[i].FieldSymId) + "'"));
+            }
+        }
+
+        List<DiagFixit> fixits = new List<DiagFixit>();
+        if (!primary.ViaContainer) {
+            DiagFixit fx = this.BuildWeakFieldFixit(primary.FieldSymId);
+            if (fx.Replacement.Length > 0) {
+                fixits.Add(fx);
+            }
+        }
+
+        this.diag.ReportRich(
+            DiagSeverity.Warning,
+            code,
+            "arc-safety",
+            msg,
+            primarySpan,
+            fixHint,
+            fixits.Count > 0 ? fixits : null,
+            related.Count > 0 ? related : null
+        );
+        return true;
+    }
+
+    private List<ArcOwnershipEdge> FindSimpleCycleInScc(int startIdx, bool[] inScc) {
+        int n = this.classSyms.Count;
+        int[] parentNode = new int[n];
+        int[] parentEdgeIdx = new int[n];
+        bool[] visited = new bool[n];
+        for (int i = 0; i < n; i = i + 1) {
+            parentNode[i] = -1;
+            parentEdgeIdx[i] = -1;
+        }
+
+        List<int> queue = new List<int>();
+        int head = 0;
+
+        // Seed BFS with outgoing edges from startIdx inside SCC.
+        List<ArcOwnershipEdge> startEdges = this.adj[startIdx];
+        for (int i = 0; i < startEdges.Count; i = i + 1) {
+            int nxt = -1;
+            if (!this.classToIdx.TryGetValue(startEdges[i].ToClassSymId, out nxt)) { continue; }
+            if (!inScc[nxt] || nxt == startIdx) { continue; }
+            if (!visited[nxt]) {
+                visited[nxt] = true;
+                parentNode[nxt] = startIdx;
+                parentEdgeIdx[nxt] = i;
+                queue.Add(nxt);
+            }
+        }
+
+        int closingFrom = -1;
+        int closingEdgeIdx = -1;
+        while (head < queue.Count && closingFrom < 0) {
+            int cur = queue[head];
+            head = head + 1;
+            List<ArcOwnershipEdge> edges = this.adj[cur];
+            for (int i = 0; i < edges.Count; i = i + 1) {
+                int nxt = -1;
+                if (!this.classToIdx.TryGetValue(edges[i].ToClassSymId, out nxt)) { continue; }
+                if (!inScc[nxt]) { continue; }
+                if (nxt == startIdx) {
+                    closingFrom = cur;
+                    closingEdgeIdx = i;
+                    break;
+                }
+                if (!visited[nxt]) {
+                    visited[nxt] = true;
+                    parentNode[nxt] = cur;
+                    parentEdgeIdx[nxt] = i;
+                    queue.Add(nxt);
+                }
+            }
+        }
+
+        List<ArcOwnershipEdge> rev = new List<ArcOwnershipEdge>();
+        if (closingFrom < 0) {
+            return rev;
+        }
+
+        rev.Add(this.adj[closingFrom][closingEdgeIdx]);
+        int walk = closingFrom;
+        int guard = 0;
+        while (walk != startIdx && walk >= 0 && guard < n + 2) {
+            guard = guard + 1;
+            int p = parentNode[walk];
+            int ei = parentEdgeIdx[walk];
+            if (p < 0 || ei < 0) { break; }
+            rev.Add(this.adj[p][ei]);
+            walk = p;
+        }
+
+        List<ArcOwnershipEdge> cycle = new List<ArcOwnershipEdge>();
+        for (int i = rev.Count - 1; i >= 0; i = i - 1) {
+            cycle.Add(rev[i]);
+        }
+        return cycle;
+    }
+
+    private string FormatCycleChain(List<ArcOwnershipEdge> edges) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < edges.Count; i = i + 1) {
+            ArcOwnershipEdge e = edges[i];
+            if (i > 0) { sb.Append(" -> "); }
+            sb.Append(this.GetSymName(e.FromClassSymId));
+            sb.Append(".");
+            sb.Append(this.GetSymName(e.FieldSymId));
+            if (e.ViaContainer) {
+                sb.Append(" (");
+                sb.Append(this.FormatFieldType(e.FieldSymId));
+                sb.Append(")");
+            }
+        }
+        if (edges.Count > 0) {
+            sb.Append(" -> ");
+            sb.Append(this.GetSymName(edges[0].FromClassSymId));
+        }
+        return sb.ToString();
+    }
+
+    private string GetSymName(int symId) {
+        if (symId <= 0 || this.interner == null) { return "<unknown>"; }
+        Symbol s = this.sema.Symbols.GetSymbol(symId);
+        return s.NameId > 0 ? this.interner.Get(s.NameId) : "<unknown>";
+    }
+
+    private string FormatFieldType(int fieldSymId) {
+        if (fieldSymId <= 0) { return ""; }
+        Symbol fs = this.sema.Symbols.GetSymbol(fieldSymId);
+        return this.sema.Types.FormatType(fs.TypeId, this.sema.Symbols, this.interner);
+    }
+
+    private SourceSpan GetFieldSpan(int fieldSymId) {
+        if (fieldSymId <= 0) { return SourceSpan.Invalid(); }
+        Symbol fs = this.sema.Symbols.GetSymbol(fieldSymId);
+        if (fs.AstNodeId < 0) { return SourceSpan.Invalid(); }
+        return this.arena.GetNode(fs.AstNodeId).Span;
+    }
+
+    private DiagFixit BuildWeakFieldFixit(int fieldSymId) {
+        if (fieldSymId <= 0) { return new DiagFixit("", -1, 0, 0, ""); }
+        Symbol fs = this.sema.Symbols.GetSymbol(fieldSymId);
+        if (fs.AstNodeId < 0) { return new DiagFixit("", -1, 0, 0, ""); }
+        AstNode fn = this.arena.GetNode(fs.AstNodeId);
+        SourceSpan insertSpan = fn.Span;
+        if (fn.A >= 0) {
+            SourceSpan typeSpan = this.arena.GetNode(fn.A).Span;
+            if (typeSpan.IsValid()) {
+                insertSpan = typeSpan;
+            }
+        }
+        if (!insertSpan.IsValid()) {
+            return new DiagFixit("", -1, 0, 0, "");
+        }
+        string fName = this.GetSymName(fieldSymId);
+        return new DiagFixit(
+            "Add 'weak' modifier to field '" + fName + "'",
+            insertSpan.FileId,
+            insertSpan.Start,
+            insertSpan.Start,
+            "weak "
+        );
+    }
+}

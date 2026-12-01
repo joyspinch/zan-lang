@@ -1,0 +1,371 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Sema;
+
+/// <summary>
+/// Bounded Damerau-Levenshtein typo suggester and automatic fixit emitter
+/// for unresolved identifiers (S0101), types (S0010), and members (S0108/S0114).
+/// </summary>
+public class TypoSuggester {
+    /// <summary>
+    /// Computes a weighted edit score where exact-case edits cost 2, case-only
+    /// mismatches cost 1, and adjacent transpositions cost 2. Returns -1 if the
+    /// raw edit distance exceeds maxDist.
+    /// </summary>
+    public static int EditScore(string a, string b, int maxDist) {
+        if (a == null || b == null) { return -1; }
+        int m = a.Length;
+        int n = b.Length;
+        if (m == 0 || n == 0) { return -1; }
+        int diff = m > n ? (m - n) : (n - m);
+        if (diff > maxDist) { return -1; }
+
+        int rawDist = TypoSuggester.LevenshteinCI(a, b, maxDist);
+        if (rawDist < 0 || rawDist > maxDist) {
+            return -1;
+        }
+
+        // Case-insensitive exact match gets highest priority (score 1).
+        int casePenalty = 0;
+        if (m == n) {
+            for (int i = 0; i < m; i = i + 1) {
+                if ((a[i] & 255) != (b[i] & 255)) {
+                    casePenalty = 1;
+                    break;
+                }
+            }
+        } else {
+            casePenalty = 1;
+        }
+        return rawDist * 2 + casePenalty;
+    }
+
+    private static int ToLowerAscii(int c) {
+        if (c >= 65 && c <= 90) { return c + 32; }
+        return c;
+    }
+
+    private static int LevenshteinCI(string a, string b, int maxDist) {
+        int m = a.Length;
+        int n = b.Length;
+        int[] prev2 = new int[n + 1];
+        int[] prev = new int[n + 1];
+        int[] cur = new int[n + 1];
+
+        for (int j = 0; j <= n; j = j + 1) {
+            prev[j] = j;
+            prev2[j] = j;
+        }
+
+        for (int i = 1; i <= m; i = i + 1) {
+            cur[0] = i;
+            int rowMin = cur[0];
+            int ca = TypoSuggester.ToLowerAscii(a[i - 1] & 255);
+            int pa = i >= 2 ? TypoSuggester.ToLowerAscii(a[i - 2] & 255) : -1;
+
+            for (int j = 1; j <= n; j = j + 1) {
+                int cb = TypoSuggester.ToLowerAscii(b[j - 1] & 255);
+                int cost = ca == cb ? 0 : 1;
+
+                int del = prev[j] + 1;
+                int ins = cur[j - 1] + 1;
+                int sub = prev[j - 1] + cost;
+                int best = del < ins ? del : ins;
+                if (sub < best) { best = sub; }
+
+                // Optimal string alignment adjacent transposition (Damerau).
+                if (i >= 2 && j >= 2) {
+                    int pb = TypoSuggester.ToLowerAscii(b[j - 2] & 255);
+                    if (ca == pb && pa == cb) {
+                        int trans = prev2[j - 2] + 1;
+                        if (trans < best) { best = trans; }
+                    }
+                }
+
+                cur[j] = best;
+                if (best < rowMin) { rowMin = best; }
+            }
+
+            if (rowMin > maxDist) {
+                return maxDist + 1;
+            }
+
+            for (int j = 0; j <= n; j = j + 1) {
+                prev2[j] = prev[j];
+                prev[j] = cur[j];
+            }
+        }
+        return prev[n];
+    }
+
+    private static int MaxAllowedDist(string name) {
+        if (name == null || name.Length <= 1) { return 0; }
+        if (name.Length <= 3) { return 1; }
+        return 2;
+    }
+
+    private static bool IsAcceptableCandidate(string badName, string candidate) {
+        if (candidate == null || candidate.Length == 0) { return false; }
+        if (candidate == badName) { return false; }
+        int c0 = candidate[0] & 255;
+        if (c0 == 60) { return false; } // '<' synthetic
+        return true;
+    }
+
+    private static void Consider(string badName, int maxDist, string candidate, int bonusPenalty, ref string bestName, ref int bestScore) {
+        if (!TypoSuggester.IsAcceptableCandidate(badName, candidate)) { return; }
+        int score = TypoSuggester.EditScore(badName, candidate, maxDist);
+        if (score < 0) { return; }
+        int total = score * 4 + bonusPenalty;
+        if (total < bestScore) {
+            bestScore = total;
+            bestName = candidate;
+        }
+    }
+
+    /// <summary>Finds the best matching visible type name (primitives + visible nominal types).</summary>
+    public static string SuggestType(
+        string badName,
+        SymbolTable symbols,
+        StringInterner interner,
+        int currentNamespaceId,
+        UnitContext unitCtx
+    ) {
+        int maxDist = TypoSuggester.MaxAllowedDist(badName);
+        if (maxDist <= 0 || symbols == null || interner == null) { return ""; }
+
+        string shortBad = badName;
+        int lastDot = -1;
+        for (int k = badName.Length - 1; k >= 0; k = k - 1) {
+            if ((badName[k] & 255) == 46) {
+                lastDot = k;
+                break;
+            }
+        }
+        if (lastDot >= 0 && lastDot + 1 < badName.Length) {
+            shortBad = badName.Substring(lastDot + 1, badName.Length - (lastDot + 1));
+            maxDist = TypoSuggester.MaxAllowedDist(shortBad);
+            if (maxDist <= 0) { return ""; }
+        }
+
+        string bestName = "";
+        int bestScore = 1000000;
+
+        // Primitive keywords
+        string[] prims = new string[16];
+        prims[0] = "int"; prims[1] = "long"; prims[2] = "string"; prims[3] = "bool";
+        prims[4] = "double"; prims[5] = "float"; prims[6] = "byte"; prims[7] = "char";
+        prims[8] = "short"; prims[9] = "ushort"; prims[10] = "uint"; prims[11] = "ulong";
+        prims[12] = "sbyte"; prims[13] = "nint"; prims[14] = "nuint"; prims[15] = "object";
+        for (int i = 0; i < prims.Length; i = i + 1) {
+            TypoSuggester.Consider(shortBad, maxDist, prims[i], 0, ref bestName, ref bestScore);
+        }
+
+        string curNs = currentNamespaceId > 0 ? interner.Get(currentNamespaceId) : "";
+        int symCount = symbols.SymbolCount();
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            Symbol s = symbols.GetSymbol(sid);
+            if (!s.IsValid() || !s.IsTypeSymbol() || s.Kind == SymbolKind.TypeParam) { continue; }
+            string name = s.NameId > 0 ? interner.Get(s.NameId) : "";
+            if (name.Length == 0) { continue; }
+            int penalty = 2;
+            string full = s.FullNameId > 0 ? interner.Get(s.FullNameId) : "";
+            if (curNs.Length > 0 && full == curNs + "." + name) {
+                penalty = 0;
+            } else if (curNs.Length == 0 && full == name) {
+                penalty = 0;
+            } else if (unitCtx != null && TypoSuggester.IsInImportedNamespace(full, name, unitCtx, interner)) {
+                penalty = 1;
+            }
+            TypoSuggester.Consider(shortBad, maxDist, name, penalty, ref bestName, ref bestScore);
+        }
+        return bestName;
+    }
+
+    private static bool IsInImportedNamespace(string fullName, string shortName, UnitContext unitCtx, StringInterner interner) {
+        if (unitCtx == null || fullName.Length <= shortName.Length) { return false; }
+        for (int i = 0; i < unitCtx.UsingNamespaces.Count; i = i + 1) {
+            string ns = interner.Get(unitCtx.UsingNamespaces[i]);
+            if (ns.Length > 0 && fullName == ns + "." + shortName) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>Finds the best matching member name on a nominal type and its base classes.</summary>
+    public static string SuggestMember(
+        string badName,
+        int ownerSymId,
+        SymbolTable symbols,
+        StringInterner interner,
+        bool methodsOnly
+    ) {
+        int maxDist = TypoSuggester.MaxAllowedDist(badName);
+        if (maxDist <= 0 || ownerSymId <= 0 || symbols == null || interner == null) { return ""; }
+
+        string bestName = "";
+        int bestScore = 1000000;
+
+        int cur = ownerSymId;
+        int depth = 0;
+        while (cur > 0 && depth < 16) {
+            depth = depth + 1;
+            int mCount = symbols.GetMemberCount(cur);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mSym = symbols.GetMember(cur, i);
+                Symbol ms = symbols.GetSymbol(mSym);
+                if (!ms.IsValid() || ms.Kind == SymbolKind.Ctor || ms.Kind == SymbolKind.Dtor) { continue; }
+                if (methodsOnly && ms.Kind != SymbolKind.Method) { continue; }
+                string mName = ms.NameId > 0 ? interner.Get(ms.NameId) : "";
+                TypoSuggester.Consider(badName, maxDist, mName, depth > 1 ? 1 : 0, ref bestName, ref bestScore);
+            }
+            Symbol cs = symbols.GetSymbol(cur);
+            if (cs.BaseSymId == cur) { break; }
+            cur = cs.BaseSymId;
+        }
+        return bestName;
+    }
+
+    /// <summary>Finds the best matching member inside a namespace.</summary>
+    public static string SuggestNamespaceMember(
+        string badName,
+        string nsFullName,
+        SymbolTable symbols,
+        StringInterner interner
+    ) {
+        int maxDist = TypoSuggester.MaxAllowedDist(badName);
+        if (maxDist <= 0 || symbols == null || interner == null) { return ""; }
+
+        string prefix = nsFullName + ".";
+        string bestName = "";
+        int bestScore = 1000000;
+
+        int symCount = symbols.SymbolCount();
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            Symbol s = symbols.GetSymbol(sid);
+            if (!s.IsValid() || s.FullNameId <= 0) { continue; }
+            string full = interner.Get(s.FullNameId);
+            if (!full.StartsWith(prefix)) { continue; }
+            string rest = full.Substring(prefix.Length);
+            if (rest.IndexOf(".") >= 0) { continue; }
+            TypoSuggester.Consider(badName, maxDist, rest, 0, ref bestName, ref bestScore);
+        }
+        return bestName;
+    }
+
+    /// <summary>Finds the best matching identifier across local scopes, enclosing members, and visible types.</summary>
+    public static string SuggestIdentifier(
+        string badName,
+        Scope curScope,
+        int curTypeSymId,
+        SymbolTable symbols,
+        StringInterner interner,
+        int currentNamespaceId,
+        UnitContext unitCtx
+    ) {
+        int maxDist = TypoSuggester.MaxAllowedDist(badName);
+        if (maxDist <= 0 || symbols == null || interner == null) { return ""; }
+
+        string bestName = "";
+        int bestScore = 1000000;
+
+        // 1. Local variables & parameters in scope chain (highest preference: penalty 0).
+        if (curScope != null) {
+            List<int> names = new List<int>();
+            curScope.CollectBindingNames(names);
+            for (int i = 0; i < names.Count; i = i + 1) {
+                string ln = interner.Get(names[i]);
+                TypoSuggester.Consider(badName, maxDist, ln, 0, ref bestName, ref bestScore);
+            }
+        }
+
+        // 2. Members of enclosing type (penalty 1).
+        if (curTypeSymId > 0) {
+            int cur = curTypeSymId;
+            int depth = 0;
+            while (cur > 0 && depth < 16) {
+                depth = depth + 1;
+                int mCount = symbols.GetMemberCount(cur);
+                for (int i = 0; i < mCount; i = i + 1) {
+                    int mSym = symbols.GetMember(cur, i);
+                    Symbol ms = symbols.GetSymbol(mSym);
+                    if (!ms.IsValid() || ms.Kind == SymbolKind.Ctor || ms.Kind == SymbolKind.Dtor) { continue; }
+                    string mn = ms.NameId > 0 ? interner.Get(ms.NameId) : "";
+                    TypoSuggester.Consider(badName, maxDist, mn, 1, ref bestName, ref bestScore);
+                }
+                Symbol cs = symbols.GetSymbol(cur);
+                if (cs.BaseSymId == cur) { break; }
+                cur = cs.BaseSymId;
+            }
+        }
+
+        // 3. Visible type names (penalty 2).
+        string typeBest = TypoSuggester.SuggestType(badName, symbols, interner, currentNamespaceId, unitCtx);
+        if (typeBest.Length > 0) {
+            TypoSuggester.Consider(badName, maxDist, typeBest, 2, ref bestName, ref bestScore);
+        }
+
+        return bestName;
+    }
+
+    /// <summary>
+    /// Emits an error diagnostic appending "(did you mean '<Best>'?)" and attaches a
+    /// machine-applicable DiagFixit replacing the unresolved token span when a suggestion exists.
+    /// </summary>
+    public static void EmitErrorWithSuggestion(
+        DiagEngine diag,
+        string code,
+        string baseMsg,
+        string suggestion,
+        SourceSpan diagSpan,
+        SourceSpan replaceSpan
+    ) {
+        if (diag == null) { return; }
+        if (suggestion != null && suggestion.Length > 0) {
+            string msg = baseMsg + " (did you mean '" + suggestion + "'?)";
+            string hint = "replace with '" + suggestion + "'";
+            diag.Error(code, msg, diagSpan, hint);
+            SourceSpan fixSpan = replaceSpan.IsValid() ? replaceSpan : diagSpan;
+            if (fixSpan.IsValid()) {
+                diag.AddFixitToLast(new DiagFixit(
+                    "Replace with '" + suggestion + "'",
+                    fixSpan.FileId,
+                    fixSpan.Start,
+                    fixSpan.End(),
+                    suggestion
+                ));
+            }
+        } else {
+            diag.Error(code, baseMsg, diagSpan);
+        }
+    }
+
+    /// <summary>Computes the trailing identifier span of a member access or qualified name.</summary>
+    public static SourceSpan TrailingIdentSpan(SourceSpan fullSpan, string identName) {
+        if (!fullSpan.IsValid() || identName == null || identName.Length == 0) {
+            return fullSpan;
+        }
+        int fullEnd = fullSpan.End();
+        int start = fullEnd - identName.Length;
+        if (start < fullSpan.Start) {
+            start = fullSpan.Start;
+        }
+        return new SourceSpan(fullSpan.FileId, start, fullEnd - start);
+    }
+
+    /// <summary>Computes the leading identifier span of a generic type name like `Lizt&lt;int&gt;`.</summary>
+    public static SourceSpan LeadingIdentSpan(SourceSpan fullSpan, string identName) {
+        if (!fullSpan.IsValid() || identName == null || identName.Length == 0) {
+            return fullSpan;
+        }
+        int len = identName.Length;
+        if (len > fullSpan.Length) {
+            len = fullSpan.Length;
+        }
+        return new SourceSpan(fullSpan.FileId, fullSpan.Start, len);
+    }
+}

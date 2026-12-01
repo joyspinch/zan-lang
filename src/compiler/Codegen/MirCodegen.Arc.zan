@@ -1,0 +1,559 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+using Zan.Compiler.Mir;
+using Zan.Compiler.Llvm;
+
+namespace Zan.Compiler.Codegen;
+
+/// <summary>
+/// Partial implementation of MirCodegen covering:
+/// 1. Safe inline unsigned array bounds checking with cold trap blocks (Capability 4).
+/// 2. Struct-with-reference-fields ARC retain/release &amp; array element destructors (Capability 5).
+/// 3. Synthesized class field destructors &amp; runtime dtor-table registration (Capability 5).
+/// </summary>
+public partial class MirCodegen {
+    private Dictionary<int, nint> structArrRelFns;
+    private Dictionary<int, nint> nestedArrRelFns;
+    private nint dtorTableGlobal;
+    private int dtorTableCount;
+
+    // ---- Capability 4: Inline Unsigned Array Bounds Check Lowering ----
+
+    private void EmitBoundsCheck(MirInst inst) {
+        if (this.curLlvmFn == 0) { return; }
+        nint arrPtr = this.LoadLocal(inst.SrcA);
+        nint idxVal = this.LoadLocal(inst.SrcB);
+        if (arrPtr == 0 || idxVal == 0) { return; }
+
+        int idxTid = (inst.SrcB >= 0 && inst.SrcB < this.curFunc.Locals.Count)
+            ? this.curFunc.Locals[inst.SrcB].TypeId
+            : this.mir.Types.TypeI64;
+        nint idx64 = this.CoerceValue(idxVal, idxTid, this.mir.Types.TypeI64);
+        nint i64Ty = this.ctx.Int64Type();
+        nint ptrTy = this.ctx.PtrType();
+
+        nint lenBb = this.mod.AppendBasicBlock(this.curLlvmFn, "bchk.len");
+        nint trapBb = this.mod.AppendBasicBlock(this.curLlvmFn, "bchk.trap");
+        nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "bchk.ok");
+
+        // Null-array guard routes directly into the cold trap (which reports PanicNull).
+        nint nonNull = this.builder.BuildICmp(
+            LlvmIntPredicate.Ne,
+            arrPtr,
+            this.ctx.ConstPointerNull(ptrTy),
+            "bchk.nn"
+        );
+        this.builder.BuildCondBr(nonNull, lenBb, trapBb);
+
+        // Fast path: load canonical 32B array header count at arr - 16 and execute a single
+        // unsigned comparison `icmp ult i64 %idx, %len` (simultaneously checking idx >= 0 && idx < len).
+        this.builder.PositionAtEnd(lenBb);
+        nint[] offNeg16 = new nint[1];
+        offNeg16[0] = this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFF0UL, true);
+        nint lenPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), arrPtr, offNeg16, "bchk.lptr");
+        nint arrLen = this.builder.BuildLoad2(i64Ty, lenPtr, "bchk.len");
+        nint inBounds = this.builder.BuildICmp(LlvmIntPredicate.Ult, idx64, arrLen, "bchk.ult");
+        this.builder.BuildCondBr(inBounds, okBb, trapBb);
+
+        // Cold trap block: invoke zan_arr_bounds_check(arr, idx) and mark unreachable.
+        this.builder.PositionAtEnd(trapBb);
+        nint chkTy = 0;
+        nint chkFn = this.rt.GetArrBoundsCheck(out chkTy);
+        nint[] chkArgs = new nint[2];
+        chkArgs[0] = arrPtr;
+        chkArgs[1] = idx64;
+        this.builder.BuildCall2(chkTy, chkFn, chkArgs, "");
+        this.builder.BuildUnreachable();
+
+        this.builder.PositionAtEnd(okBb);
+    }
+
+    // ---- Capability 5: Struct-with-Ref-Fields & Array Element ARC Helpers ----
+
+    private bool IsRefArcFieldType(int typeId) {
+        if (typeId <= 0) { return false; }
+        SemaType ti = this.mir.Types.GetType(typeId);
+        if (ti.Kind == TypeKind.Array) { return false; }
+        if (ti.Kind == TypeKind.Ptr || ti.Kind == TypeKind.Ref) { return false; }
+        if (ti.Kind == TypeKind.Struct) { return false; }
+        if (ti.Kind == TypeKind.GenericInst && this.mir.Types.IsValueType(typeId)) { return false; }
+        if (ti.Kind == TypeKind.Nullable && this.mir.Types.IsValueType(ti.ElemTypeId)) { return false; }
+        return this.mapper.IsPointerLikeType(typeId) && (ti.Flags & TypeFlags.NeedsArc()) != 0;
+    }
+
+    private bool StructHasRefFields(int typeId, int depth) {
+        if (typeId <= 0 || depth > 8 || this.mir.Symbols == null) { return false; }
+        SemaType ti = this.mir.Types.GetType(typeId);
+
+        if (ti.Kind == TypeKind.Struct && ti.SymId > 0) {
+            int len = this.mir.Symbols.GetMemberCount(ti.SymId);
+            for (int i = 0; i < len; i = i + 1) {
+                Symbol ms = this.mir.Symbols.GetSymbol(this.mir.Symbols.GetMember(ti.SymId, i));
+                if (ms.Kind != SymbolKind.Field || ms.IsStatic()) { continue; }
+                if ((ms.Flags & AstFlags.Weak()) != 0) { return true; }
+                if (this.FieldTypeNeedsArcOrDtor(ms.TypeId, depth + 1)) { return true; }
+            }
+            return false;
+        }
+
+        if (ti.Kind == TypeKind.GenericInst && this.mir.Types.IsValueType(typeId)) {
+            MirGenericSpec spec = this.mir.FindGenericSpec(typeId);
+            if (spec == null) { return false; }
+            for (int i = 0; i < spec.FieldOrder.Count; i = i + 1) {
+                int fSymId = spec.FieldOrder[i];
+                Symbol fs = this.mir.Symbols.GetSymbol(fSymId);
+                if (fs.IsStatic()) { continue; }
+                if ((fs.Flags & AstFlags.Weak()) != 0) { return true; }
+                int fTid = spec.GetFieldType(fSymId);
+                if (this.FieldTypeNeedsArcOrDtor(fTid, depth + 1)) { return true; }
+            }
+        }
+        return false;
+    }
+
+    private bool FieldTypeNeedsArcOrDtor(int typeId, int depth) {
+        if (typeId <= 0) { return false; }
+        SemaType ti = this.mir.Types.GetType(typeId);
+        if (ti.Kind == TypeKind.Array) { return true; }
+        if (this.IsRefArcFieldType(typeId)) { return true; }
+        return this.StructHasRefFields(typeId, depth);
+    }
+
+    private nint OffsetBytePtr(nint basePtr, int byteOff, string name) {
+        if (byteOff <= 0) { return basePtr; }
+        nint[] idx = new nint[1];
+        idx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)byteOff, false);
+        return this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), basePtr, idx, name);
+    }
+
+    private void EmitStructPtrRetain(nint structPtr, int typeId, int depth) {
+        if (structPtr == 0 || typeId <= 0 || depth > 8 || this.mir.Symbols == null) { return; }
+        SemaType ti = this.mir.Types.GetType(typeId);
+
+        if (ti.Kind == TypeKind.Struct && ti.SymId > 0) {
+            int len = this.mir.Symbols.GetMemberCount(ti.SymId);
+            for (int i = 0; i < len; i = i + 1) {
+                int fSid = this.mir.Symbols.GetMember(ti.SymId, i);
+                Symbol ms = this.mir.Symbols.GetSymbol(fSid);
+                if (ms.Kind != SymbolKind.Field || ms.IsStatic()) { continue; }
+                if ((ms.Flags & AstFlags.Weak()) != 0) { continue; }
+                int off = this.mapper.GetFieldByteOffset(fSid, ms.SlotIndex);
+                nint fPtr = this.OffsetBytePtr(structPtr, off, "sf.ptr");
+                this.EmitFieldSlotRetain(fPtr, ms.TypeId, depth);
+            }
+            return;
+        }
+
+        if (ti.Kind == TypeKind.GenericInst && this.mir.Types.IsValueType(typeId)) {
+            MirGenericSpec spec = this.mir.FindGenericSpec(typeId);
+            if (spec == null) { return; }
+            for (int i = 0; i < spec.FieldOrder.Count; i = i + 1) {
+                int fSid = spec.FieldOrder[i];
+                Symbol ms = this.mir.Symbols.GetSymbol(fSid);
+                if (ms.IsStatic() || (ms.Flags & AstFlags.Weak()) != 0) { continue; }
+                int off = spec.GetFieldOffset(fSid);
+                if (off < 0) { continue; }
+                nint fPtr = this.OffsetBytePtr(structPtr, off, "gsf.ptr");
+                this.EmitFieldSlotRetain(fPtr, spec.GetFieldType(fSid), depth);
+            }
+        }
+    }
+
+    private void EmitFieldSlotRetain(nint fieldPtr, int fieldTypeId, int depth) {
+        if (fieldPtr == 0 || fieldTypeId <= 0) { return; }
+        SemaType fti = this.mir.Types.GetType(fieldTypeId);
+        if (fti.Kind == TypeKind.Array) {
+            nint arrVal = this.builder.BuildLoad2(this.ctx.PtrType(), fieldPtr, "sf.arr");
+            nint fnTy = 0;
+            nint fnVal = this.rt.GetArrRetain(out fnTy);
+            nint[] args = new nint[1];
+            args[0] = arrVal;
+            this.builder.BuildCall2(fnTy, fnVal, args, "");
+            return;
+        }
+        if (this.IsRefArcFieldType(fieldTypeId)) {
+            nint refVal = this.builder.BuildLoad2(this.ctx.PtrType(), fieldPtr, "sf.ref");
+            nint fnTy = 0;
+            nint fnVal = this.rt.GetArcRetain(out fnTy);
+            nint[] args = new nint[1];
+            args[0] = refVal;
+            this.builder.BuildCall2(fnTy, fnVal, args, "");
+            return;
+        }
+        if (this.StructHasRefFields(fieldTypeId, depth + 1)) {
+            this.EmitStructPtrRetain(fieldPtr, fieldTypeId, depth + 1);
+        }
+    }
+
+    private void EmitStructPtrRelease(nint structPtr, int typeId, int depth) {
+        if (structPtr == 0 || typeId <= 0 || depth > 8 || this.mir.Symbols == null) { return; }
+        SemaType ti = this.mir.Types.GetType(typeId);
+
+        if (ti.Kind == TypeKind.Struct && ti.SymId > 0) {
+            int len = this.mir.Symbols.GetMemberCount(ti.SymId);
+            for (int i = 0; i < len; i = i + 1) {
+                int fSid = this.mir.Symbols.GetMember(ti.SymId, i);
+                Symbol ms = this.mir.Symbols.GetSymbol(fSid);
+                if (ms.Kind != SymbolKind.Field || ms.IsStatic()) { continue; }
+                int off = this.mapper.GetFieldByteOffset(fSid, ms.SlotIndex);
+                nint fPtr = this.OffsetBytePtr(structPtr, off, "sf.rptr");
+                this.EmitFieldSlotRelease(fPtr, ms.TypeId, (ms.Flags & AstFlags.Weak()) != 0, depth);
+            }
+            return;
+        }
+
+        if (ti.Kind == TypeKind.GenericInst && this.mir.Types.IsValueType(typeId)) {
+            MirGenericSpec spec = this.mir.FindGenericSpec(typeId);
+            if (spec == null) { return; }
+            for (int i = 0; i < spec.FieldOrder.Count; i = i + 1) {
+                int fSid = spec.FieldOrder[i];
+                Symbol ms = this.mir.Symbols.GetSymbol(fSid);
+                if (ms.IsStatic()) { continue; }
+                int off = spec.GetFieldOffset(fSid);
+                if (off < 0) { continue; }
+                nint fPtr = this.OffsetBytePtr(structPtr, off, "gsf.rptr");
+                this.EmitFieldSlotRelease(fPtr, spec.GetFieldType(fSid), (ms.Flags & AstFlags.Weak()) != 0, depth);
+            }
+        }
+    }
+
+    private void EmitFieldSlotRelease(nint fieldPtr, int fieldTypeId, bool isWeak, int depth) {
+        if (fieldPtr == 0 || fieldTypeId <= 0) { return; }
+        if (isWeak) {
+            nint wVal = this.builder.BuildLoad2(this.ctx.PtrType(), fieldPtr, "sf.weak");
+            nint fnTy = 0;
+            nint fnVal = this.rt.GetWeakRelease(out fnTy);
+            nint[] args = new nint[1];
+            args[0] = wVal;
+            this.builder.BuildCall2(fnTy, fnVal, args, "");
+            return;
+        }
+        SemaType fti = this.mir.Types.GetType(fieldTypeId);
+        if (fti.Kind == TypeKind.Array) {
+            nint arrVal = this.builder.BuildLoad2(this.ctx.PtrType(), fieldPtr, "sf.arr");
+            this.EmitArrayValueRelease(arrVal, fieldTypeId);
+            return;
+        }
+        if (this.IsRefArcFieldType(fieldTypeId)) {
+            nint refVal = this.builder.BuildLoad2(this.ctx.PtrType(), fieldPtr, "sf.ref");
+            nint fnTy = 0;
+            nint fnVal = this.rt.GetArcRelease(out fnTy);
+            nint[] args = new nint[1];
+            args[0] = refVal;
+            this.builder.BuildCall2(fnTy, fnVal, args, "");
+            return;
+        }
+        if (this.StructHasRefFields(fieldTypeId, depth + 1)) {
+            this.EmitStructPtrRelease(fieldPtr, fieldTypeId, depth + 1);
+        }
+    }
+
+    private void EmitArrayValueRelease(nint arrPtr, int arrayTypeId) {
+        if (arrPtr == 0 || arrayTypeId <= 0) { return; }
+        SemaType arrTi = this.mir.Types.GetType(arrayTypeId);
+        int elemTid = arrTi.Kind == TypeKind.Array ? arrTi.ElemTypeId : 0;
+
+        if (elemTid > 0 && this.StructHasRefFields(elemTid, 0)) {
+            nint helperFn = this.GetOrCreateStructArrayReleaseFn(elemTid);
+            nint[] pTys = new nint[1];
+            pTys[0] = this.ctx.PtrType();
+            nint fnTy = this.ctx.FunctionType(this.ctx.VoidType(), pTys, false);
+            nint[] args = new nint[1];
+            args[0] = arrPtr;
+            this.builder.BuildCall2(fnTy, helperFn, args, "");
+            return;
+        }
+
+        nint elemRelFn = this.ctx.ConstPointerNull(this.ctx.PtrType());
+        if (elemTid > 0 && this.IsRefArcFieldType(elemTid)) {
+            nint dummyTy = 0;
+            elemRelFn = this.rt.GetArcRelease(out dummyTy);
+        } else if (elemTid > 0 && this.mir.Types.GetType(elemTid).Kind == TypeKind.Array) {
+            elemRelFn = this.GetOrCreateNestedArrayReleaseFn(elemTid);
+        }
+
+        nint relTy = 0;
+        nint relFn = this.rt.GetArrRelease(out relTy);
+        nint[] relArgs = new nint[2];
+        relArgs[0] = arrPtr;
+        relArgs[1] = elemRelFn;
+        this.builder.BuildCall2(relTy, relFn, relArgs, "");
+    }
+
+    private nint GetOrCreateNestedArrayReleaseFn(int innerArrTypeId) {
+        nint cached = 0;
+        if (this.nestedArrRelFns.TryGetValue(innerArrTypeId, out cached)) {
+            return cached;
+        }
+
+        nint savedBb = this.builder.GetInsertBlock();
+        nint ptrTy = this.ctx.PtrType();
+        nint[] pTys = new nint[1];
+        pTys[0] = ptrTy;
+        nint fnTy = this.ctx.FunctionType(this.ctx.VoidType(), pTys, false);
+        string fnName = "zan_arr_rel_a" + Convert.ToString(innerArrTypeId);
+        nint fnVal = this.mod.AddFunction(fnName, fnTy);
+        this.mod.SetLinkage(fnVal, LlvmLinkage.Internal);
+        this.nestedArrRelFns[innerArrTypeId] = fnVal;
+
+        nint entryBb = this.mod.AppendBasicBlock(fnVal, "entry");
+        this.builder.PositionAtEnd(entryBb);
+        this.EmitArrayValueRelease(this.mod.GetParam(fnVal, 0U), innerArrTypeId);
+        this.builder.BuildRetVoid();
+
+        if (savedBb != 0) {
+            this.builder.PositionAtEnd(savedBb);
+        }
+        return fnVal;
+    }
+
+    /// <summary>
+    /// Emits a cached module-level destructor helper `zan_arr_rel_s&lt;tid&gt;(ptr arr)` that
+    /// atomically decrements the canonical 32B array header RC, destroys every struct element's
+    /// reference/weak fields when RC hits 0, and delegates raw buffer free to `zan_arr_release`.
+    /// </summary>
+    private nint GetOrCreateStructArrayReleaseFn(int elemStructTypeId) {
+        nint cached = 0;
+        if (this.structArrRelFns.TryGetValue(elemStructTypeId, out cached)) {
+            return cached;
+        }
+
+        nint savedBb = this.builder.GetInsertBlock();
+        nint ptrTy = this.ctx.PtrType();
+        nint i64Ty = this.ctx.Int64Type();
+        nint i8Ty = this.ctx.Int8Type();
+        nint[] pTys = new nint[1];
+        pTys[0] = ptrTy;
+        nint fnTy = this.ctx.FunctionType(this.ctx.VoidType(), pTys, false);
+        string fnName = "zan_arr_rel_s" + Convert.ToString(elemStructTypeId);
+        nint fnVal = this.mod.AddFunction(fnName, fnTy);
+        this.mod.SetLinkage(fnVal, LlvmLinkage.Internal);
+        this.structArrRelFns[elemStructTypeId] = fnVal;
+
+        nint entryBb = this.mod.AppendBasicBlock(fnVal, "entry");
+        nint rcChkBb = this.mod.AppendBasicBlock(fnVal, "rc.chk");
+        nint decBb = this.mod.AppendBasicBlock(fnVal, "rc.dec");
+        nint dtorBb = this.mod.AppendBasicBlock(fnVal, "dtor.init");
+        nint loopHdr = this.mod.AppendBasicBlock(fnVal, "dtor.hdr");
+        nint loopBody = this.mod.AppendBasicBlock(fnVal, "dtor.body");
+        nint freeBb = this.mod.AppendBasicBlock(fnVal, "dtor.free");
+        nint retBb = this.mod.AppendBasicBlock(fnVal, "ret");
+
+        this.builder.PositionAtEnd(entryBb);
+        nint arrParam = this.mod.GetParam(fnVal, 0U);
+        nint isNull = this.builder.BuildICmp(LlvmIntPredicate.Eq, arrParam, this.ctx.ConstPointerNull(ptrTy), "isnull");
+        this.builder.BuildCondBr(isNull, retBb, rcChkBb);
+
+        // Load RC at arr - 32; skip immortal arrays (rc < 0).
+        this.builder.PositionAtEnd(rcChkBb);
+        nint[] offNeg32 = new nint[1];
+        offNeg32[0] = this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFE0UL, true);
+        nint rcPtr = this.builder.BuildInBoundsGep2(i8Ty, arrParam, offNeg32, "rc.ptr");
+        nint rcVal = this.builder.BuildLoad2(i64Ty, rcPtr, "rc.v");
+        nint isImmortal = this.builder.BuildICmp(LlvmIntPredicate.Slt, rcVal, this.ctx.ConstInt(i64Ty, 0UL, false), "imm");
+        this.builder.BuildCondBr(isImmortal, retBb, decBb);
+
+        // Atomically decrement RC; only the last owner (old == 1) destroys elements and frees.
+        this.builder.PositionAtEnd(decBb);
+        nint oldRc = this.builder.BuildAtomicRmw(
+            LlvmAtomicRmwBinOp.Sub,
+            rcPtr,
+            this.ctx.ConstInt(i64Ty, 1UL, false),
+            LlvmAtomicOrdering.AcquireRelease,
+            false
+        );
+        nint isLast = this.builder.BuildICmp(LlvmIntPredicate.Eq, oldRc, this.ctx.ConstInt(i64Ty, 1UL, false), "last");
+        this.builder.BuildCondBr(isLast, dtorBb, retBb);
+
+        // Load count at arr - 16 and loop 0..count releasing each struct element's ref fields.
+        this.builder.PositionAtEnd(dtorBb);
+        this.builder.BuildFence(LlvmAtomicOrdering.Acquire, false, "");
+        nint[] offNeg16 = new nint[1];
+        offNeg16[0] = this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFF0UL, true);
+        nint cntPtr = this.builder.BuildInBoundsGep2(i8Ty, arrParam, offNeg16, "cnt.ptr");
+        nint cntVal = this.builder.BuildLoad2(i64Ty, cntPtr, "cnt");
+        nint idxSlot = this.builder.BuildAlloca(i64Ty, "i.slot");
+        this.builder.BuildStore(this.ctx.ConstInt(i64Ty, 0UL, false), idxSlot);
+        this.builder.BuildBr(loopHdr);
+
+        this.builder.PositionAtEnd(loopHdr);
+        nint idxCur = this.builder.BuildLoad2(i64Ty, idxSlot, "i");
+        nint cond = this.builder.BuildICmp(LlvmIntPredicate.Slt, idxCur, cntVal, "cond");
+        this.builder.BuildCondBr(cond, loopBody, freeBb);
+
+        this.builder.PositionAtEnd(loopBody);
+        nint elemTy = this.mapper.MapType(elemStructTypeId);
+        nint[] elIdx = new nint[1];
+        elIdx[0] = idxCur;
+        nint elemPtr = this.builder.BuildInBoundsGep2(elemTy, arrParam, elIdx, "el.ptr");
+        this.EmitStructPtrRelease(elemPtr, elemStructTypeId, 0);
+        nint nextIdx = this.builder.BuildAdd(idxCur, this.ctx.ConstInt(i64Ty, 1UL, false), "i.next");
+        this.builder.BuildStore(nextIdx, idxSlot);
+        this.builder.BuildBr(loopHdr);
+
+        // Restore RC to 1 and delegate raw header+payload free to canonical zan_arr_release(arr, null).
+        this.builder.PositionAtEnd(freeBb);
+        this.builder.BuildStore(this.ctx.ConstInt(i64Ty, 1UL, false), rcPtr);
+        nint relTy = 0;
+        nint relFn = this.rt.GetArrRelease(out relTy);
+        nint[] relArgs = new nint[2];
+        relArgs[0] = arrParam;
+        relArgs[1] = this.ctx.ConstPointerNull(ptrTy);
+        this.builder.BuildCall2(relTy, relFn, relArgs, "");
+        this.builder.BuildBr(retBb);
+
+        this.builder.PositionAtEnd(retBb);
+        this.builder.BuildRetVoid();
+
+        if (savedBb != 0) {
+            this.builder.PositionAtEnd(savedBb);
+        }
+        return fnVal;
+    }
+
+    // ---- Capability 5: Synthesized Class Destructors & Runtime Table Registration ----
+
+    private void BuildClassDestructorTable() {
+        this.dtorTableGlobal = 0;
+        this.dtorTableCount = 0;
+        if (this.mir.Symbols == null) { return; }
+
+        int symCount = this.mir.Symbols.SymbolCount();
+        Dictionary<int, nint> dtorBySite = new Dictionary<int, nint>();
+        int maxSiteId = 0;
+
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            Symbol s = this.mir.Symbols.GetSymbol(sid);
+            if (!s.IsValid() || s.Kind != SymbolKind.Class) { continue; }
+            if (this.mir.Symbols.GetTypeParamCount(sid) > 0) { continue; }
+            if (!this.ClassNeedsDestructor(sid)) { continue; }
+
+            nint dtorFn = this.EmitClassDestructorFunc(sid);
+            if (dtorFn != 0) {
+                dtorBySite[sid] = dtorFn;
+                if (sid > maxSiteId) { maxSiteId = sid; }
+            }
+        }
+
+        if (maxSiteId <= 0) { return; }
+
+        int tableLen = maxSiteId + 1;
+        nint ptrTy = this.ctx.PtrType();
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+        nint[] entries = new nint[tableLen];
+        for (int i = 0; i < tableLen; i = i + 1) {
+            nint fn = 0;
+            entries[i] = dtorBySite.TryGetValue(i, out fn) ? fn : nullPtr;
+        }
+
+        nint arrTy = this.ctx.ArrayType(ptrTy, (ulong)tableLen);
+        nint glob = this.mod.AddGlobal(arrTy, "zan_dtor_table");
+        this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+        this.mod.SetGlobalConstant(glob, true);
+        this.mod.SetInitializer(glob, this.ctx.ConstArray(ptrTy, entries));
+        this.dtorTableGlobal = glob;
+        this.dtorTableCount = tableLen;
+    }
+
+    private bool ClassNeedsDestructor(int classSymId) {
+        int cur = classSymId;
+        int guard = 0;
+        while (cur > 0 && guard < 32) {
+            guard = guard + 1;
+            int len = this.mir.Symbols.GetMemberCount(cur);
+            for (int i = 0; i < len; i = i + 1) {
+                int mSid = this.mir.Symbols.GetMember(cur, i);
+                Symbol ms = this.mir.Symbols.GetSymbol(mSid);
+                if (ms.Kind == SymbolKind.Dtor && this.mir.LookupFuncBySym(mSid) >= 0) {
+                    return true;
+                }
+                if (ms.Kind != SymbolKind.Field || ms.IsStatic()) { continue; }
+                if ((ms.Flags & AstFlags.Weak()) != 0) { return true; }
+                if (this.FieldTypeNeedsArcOrDtor(ms.TypeId, 0)) { return true; }
+            }
+            cur = this.mir.Symbols.GetSymbol(cur).BaseSymId;
+        }
+        return false;
+    }
+
+    private nint EmitClassDestructorFunc(int classSymId) {
+        nint ptrTy = this.ctx.PtrType();
+        nint[] pTys = new nint[1];
+        pTys[0] = ptrTy;
+        nint fnTy = this.ctx.FunctionType(this.ctx.VoidType(), pTys, false);
+        string fnName = "zan_dtor_c" + Convert.ToString(classSymId);
+        nint fnVal = this.mod.AddFunction(fnName, fnTy);
+        this.mod.SetLinkage(fnVal, LlvmLinkage.Internal);
+
+        nint entryBb = this.mod.AppendBasicBlock(fnVal, "entry");
+        nint bodyBb = this.mod.AppendBasicBlock(fnVal, "body");
+        nint retBb = this.mod.AppendBasicBlock(fnVal, "ret");
+
+        this.builder.PositionAtEnd(entryBb);
+        nint objParam = this.mod.GetParam(fnVal, 0U);
+        nint isNull = this.builder.BuildICmp(LlvmIntPredicate.Eq, objParam, this.ctx.ConstPointerNull(ptrTy), "isnull");
+        this.builder.BuildCondBr(isNull, retBb, bodyBb);
+
+        this.builder.PositionAtEnd(bodyBb);
+
+        // 1. Invoke user-declared destructors (~ClassName) from derived to base.
+        int cur = classSymId;
+        int guard = 0;
+        while (cur > 0 && guard < 32) {
+            guard = guard + 1;
+            int len = this.mir.Symbols.GetMemberCount(cur);
+            for (int i = 0; i < len; i = i + 1) {
+                int mSid = this.mir.Symbols.GetMember(cur, i);
+                Symbol ms = this.mir.Symbols.GetSymbol(mSid);
+                if (ms.Kind != SymbolKind.Dtor) { continue; }
+                int fid = this.mir.LookupFuncBySym(mSid);
+                if (fid >= 0 && fid < this.funcDecls.Count) {
+                    FuncDeclInfo decl = this.funcDecls[fid];
+                    if (decl.FnVal != 0 && decl.ParamTypeIds.Count == 1) {
+                        nint[] dArgs = new nint[1];
+                        dArgs[0] = objParam;
+                        this.builder.BuildCall2(decl.FnTy, decl.FnVal, dArgs, "");
+                    }
+                }
+            }
+            cur = this.mir.Symbols.GetSymbol(cur).BaseSymId;
+        }
+
+        // 2. Release all owned strong, weak, array, and ref-struct instance fields.
+        cur = classSymId;
+        guard = 0;
+        while (cur > 0 && guard < 32) {
+            guard = guard + 1;
+            int len = this.mir.Symbols.GetMemberCount(cur);
+            for (int i = 0; i < len; i = i + 1) {
+                int fSid = this.mir.Symbols.GetMember(cur, i);
+                Symbol ms = this.mir.Symbols.GetSymbol(fSid);
+                if (ms.Kind != SymbolKind.Field || ms.IsStatic()) { continue; }
+                bool isWeak = (ms.Flags & AstFlags.Weak()) != 0;
+                if (!isWeak && !this.FieldTypeNeedsArcOrDtor(ms.TypeId, 0)) { continue; }
+                int off = this.mapper.GetFieldByteOffset(fSid, ms.SlotIndex);
+                nint fPtr = this.OffsetBytePtr(objParam, off, "cf.ptr");
+                this.EmitFieldSlotRelease(fPtr, ms.TypeId, isWeak, 0);
+            }
+            cur = this.mir.Symbols.GetSymbol(cur).BaseSymId;
+        }
+
+        this.builder.BuildBr(retBb);
+        this.builder.PositionAtEnd(retBb);
+        this.builder.BuildRetVoid();
+        return fnVal;
+    }
+
+    private void EmitRegisterClassDtors() {
+        if (this.dtorTableGlobal == 0 || this.dtorTableCount <= 0) { return; }
+        nint regTy = 0;
+        nint regFn = this.rt.GetCoreRegisterDtors(out regTy);
+        nint[] args = new nint[2];
+        args[0] = this.dtorTableGlobal;
+        args[1] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)this.dtorTableCount, false);
+        this.builder.BuildCall2(regTy, regFn, args, "");
+    }
+}

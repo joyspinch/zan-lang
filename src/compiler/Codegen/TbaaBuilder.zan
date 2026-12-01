@@ -1,0 +1,187 @@
+using System;
+using Zan.Compiler.Sema;
+using Zan.Compiler.Llvm;
+
+namespace Zan.Compiler.Codegen;
+
+/// <summary>
+/// Builds and caches a sound LLVM Type-Based Alias Analysis (TBAA) metadata tree
+/// and attaches `!tbaa` access tags to typed scalar and reference loads/stores.
+/// </summary>
+public class TbaaBuilder {
+    private LlvmContext ctx;
+    private TypeInterner types;
+    private bool enabled;
+    private uint tbaaKindId;
+
+    private nint mdZero;
+    private nint mdRoot;
+    private nint mdChar;
+
+    private nint tagChar;
+    private nint tagBool;
+    private nint tagI16;
+    private nint tagI32;
+    private nint tagI64;
+    private nint tagF32;
+    private nint tagF64;
+    private nint tagRef;
+    private nint tagStr;
+    private nint tagArr;
+    private nint tagPtr;
+
+    public TbaaBuilder(LlvmContext ctx, TypeInterner types) {
+        this.ctx = ctx;
+        this.types = types;
+        this.enabled = false;
+        this.tbaaKindId = 0U;
+        this.mdZero = 0;
+        this.mdRoot = 0;
+        this.mdChar = 0;
+        this.tagChar = 0;
+        this.tagBool = 0;
+        this.tagI16 = 0;
+        this.tagI32 = 0;
+        this.tagI64 = 0;
+        this.tagF32 = 0;
+        this.tagF64 = 0;
+        this.tagRef = 0;
+        this.tagStr = 0;
+        this.tagArr = 0;
+        this.tagPtr = 0;
+
+        if (ctx != null && types != null && ctx.SupportsMetadata()) {
+            this.InitializeTree();
+        }
+    }
+
+    public bool IsEnabled {
+        get { return this.enabled; }
+    }
+
+    private void InitializeTree() {
+        this.tbaaKindId = this.ctx.GetMDKindID("tbaa");
+        nint zeroVal = this.ctx.ConstInt(this.ctx.Int64Type(), 0UL, false);
+        this.mdZero = this.ctx.ValueAsMetadata(zeroVal);
+
+        nint[] rootOps = new nint[1];
+        rootOps[0] = this.ctx.MDString("Zan TBAA");
+        this.mdRoot = this.ctx.MDNode(rootOps);
+        if (this.mdRoot == 0 || this.mdZero == 0) {
+            return;
+        }
+
+        // Omnipotent char node is the parent of all scalar & pointer type nodes, matching Clang TBAA.
+        this.mdChar = this.MakeScalarTypeNode("omnipotent char", this.mdRoot);
+        this.tagChar = this.MakeAccessTagValue(this.mdChar);
+
+        nint mdBool = this.MakeScalarTypeNode("bool", this.mdChar);
+        nint mdI16 = this.MakeScalarTypeNode("int16", this.mdChar);
+        nint mdI32 = this.MakeScalarTypeNode("int32", this.mdChar);
+        nint mdI64 = this.MakeScalarTypeNode("int64", this.mdChar);
+        nint mdF32 = this.MakeScalarTypeNode("float", this.mdChar);
+        nint mdF64 = this.MakeScalarTypeNode("double", this.mdChar);
+        nint mdAnyPtr = this.MakeScalarTypeNode("any pointer", this.mdChar);
+        nint mdRef = this.MakeScalarTypeNode("zan.ref", this.mdChar);
+        nint mdStr = this.MakeScalarTypeNode("zan.string", this.mdChar);
+        nint mdArr = this.MakeScalarTypeNode("zan.array", this.mdChar);
+
+        this.tagBool = this.MakeAccessTagValue(mdBool);
+        this.tagI16 = this.MakeAccessTagValue(mdI16);
+        this.tagI32 = this.MakeAccessTagValue(mdI32);
+        this.tagI64 = this.MakeAccessTagValue(mdI64);
+        this.tagF32 = this.MakeAccessTagValue(mdF32);
+        this.tagF64 = this.MakeAccessTagValue(mdF64);
+        this.tagPtr = this.MakeAccessTagValue(mdAnyPtr);
+        this.tagRef = this.MakeAccessTagValue(mdRef);
+        this.tagStr = this.MakeAccessTagValue(mdStr);
+        this.tagArr = this.MakeAccessTagValue(mdArr);
+
+        this.enabled = this.tagI32 != 0 && this.tagF64 != 0;
+    }
+
+    private nint MakeScalarTypeNode(string name, nint parentMd) {
+        nint[] ops = new nint[3];
+        ops[0] = this.ctx.MDString(name);
+        ops[1] = parentMd;
+        ops[2] = this.mdZero;
+        return this.ctx.MDNode(ops);
+    }
+
+    private nint MakeAccessTagValue(nint scalarTypeMd) {
+        if (scalarTypeMd == 0) { return 0; }
+        nint[] ops = new nint[3];
+        ops[0] = scalarTypeMd;
+        ops[1] = scalarTypeMd;
+        ops[2] = this.mdZero;
+        nint tagMd = this.ctx.MDNode(ops);
+        return this.ctx.MetadataAsValue(tagMd);
+    }
+
+    /// <summary>
+    /// Attaches a sound `!tbaa` metadata access tag to a typed scalar/pointer load or store instruction.
+    /// Aggregate structs, nullable structs, and void/unknown types are skipped safely.
+    /// </summary>
+    public void Attach(LlvmBuilder builder, nint loadOrStoreInst, int typeId) {
+        if (!this.enabled || builder == null || loadOrStoreInst == 0 || typeId <= 0) {
+            return;
+        }
+        nint tagVal = this.GetAccessTagForType(typeId);
+        if (tagVal != 0) {
+            builder.SetMetadata(loadOrStoreInst, this.tbaaKindId, tagVal);
+        }
+    }
+
+    private nint GetAccessTagForType(int typeId) {
+        SemaType ti = this.types.GetType(typeId);
+        switch (ti.Kind) {
+            case TypeKind.Bool:
+                return this.tagBool;
+            case TypeKind.I8:
+            case TypeKind.U8:
+            case TypeKind.Char:
+                return this.tagChar;
+            case TypeKind.I16:
+            case TypeKind.U16:
+                return this.tagI16;
+            case TypeKind.I32:
+            case TypeKind.U32:
+            case TypeKind.Enum:
+                return this.tagI32;
+            case TypeKind.I64:
+            case TypeKind.U64:
+            case TypeKind.NInt:
+            case TypeKind.NUInt:
+                return this.tagI64;
+            case TypeKind.F32:
+                return this.tagF32;
+            case TypeKind.F64:
+                return this.tagF64;
+            case TypeKind.String:
+                return this.tagStr;
+            case TypeKind.Array:
+                return this.tagArr;
+            case TypeKind.Class:
+            case TypeKind.Interface:
+            case TypeKind.Object:
+            case TypeKind.Delegate:
+            case TypeKind.Func:
+            case TypeKind.GenericInst:
+                // Skip generic value-structs; attach ref tag only for reference types.
+                if (this.types.IsValueType(typeId)) {
+                    return 0;
+                }
+                return this.tagRef;
+            case TypeKind.Nullable:
+                if (this.types.IsValueType(ti.ElemTypeId)) {
+                    return 0;
+                }
+                return this.tagRef;
+            case TypeKind.Ptr:
+            case TypeKind.Ref:
+                return this.tagPtr;
+            default:
+                return 0;
+        }
+    }
+}

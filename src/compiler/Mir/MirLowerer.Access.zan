@@ -194,6 +194,7 @@ public partial class MirLowerer {
         }
 
         int idxLocal = args.Count > 1 ? args[1] : this.EmitDefaultValue(this.Sema.Types.TypeI32, n.Span);
+        this.EmitArrayBoundsCheck(recvLocal, idxLocal, n.Span);
         this.Emit(MirInst.MakeGetElem(dst, exprType, recvLocal, idxLocal, n.Span));
         return dst;
     }
@@ -545,5 +546,76 @@ public partial class MirLowerer {
         int addr = this.AllocTemp(ptrType, span);
         this.Emit(MirInst.MakeAddrOfLocal(addr, ptrType, fallback, span));
         return addr;
+    }
+
+    // ---- Bounds Check & Weak Reference Lowering Helpers ----
+
+    private void EmitArrayBoundsCheck(int arrLocal, int idxLocal, SourceSpan span) {
+        if (!this.EnableBoundsChecks) { return; }
+        if (arrLocal < 0 || arrLocal >= this.curFunc.Locals.Count || idxLocal < 0) { return; }
+        int arrTid = this.curFunc.Locals[arrLocal].TypeId;
+        if (arrTid <= 0 || this.Sema.Types.GetType(arrTid).Kind != TypeKind.Array) { return; }
+        this.Emit(MirInst.MakeBoundsCheck(arrLocal, idxLocal, span));
+    }
+
+    private void RegisterWeakLocal(int localId) {
+        if (this.scopes.Count == 0 || localId < 0) { return; }
+        this.scopes[this.scopes.Count - 1].WeakLocals.Add(localId);
+    }
+
+    private void EmitWeakScopeCleanup(CleanupScope sc, int skipLocal, SourceSpan span) {
+        for (int i = sc.WeakLocals.Count - 1; i >= 0; i = i - 1) {
+            int lid = sc.WeakLocals[i];
+            if (lid == skipLocal) { continue; }
+            MirLocal loc = this.curFunc.Locals[lid];
+            if (loc.IsWeak) {
+                this.Emit(MirInst.MakeArcOp(MirOp.WeakRelease, lid, loc.TypeId, span));
+            }
+        }
+    }
+
+    private int EmitWeakUpgradeLocal(int weakHandleLocal, int targetType, SourceSpan span) {
+        int upgraded = this.AllocTemp(targetType, span);
+        this.Emit(MirInst.MakeWeakLoad(upgraded, targetType, weakHandleLocal, span));
+        this.TrackOwnedTemp(upgraded);
+        return upgraded;
+    }
+
+    private void EmitWeakLocalStore(int weakLocalId, int valLocal, int valType, SourceSpan span) {
+        int newHandle = this.curFunc.AddTemp(valType, false, span);
+        this.curFunc.MarkLocalWeak(newHandle);
+        this.Emit(MirInst.MakeWeakCreate(newHandle, valType, valLocal, span));
+        this.Emit(MirInst.MakeArcOp(MirOp.WeakRelease, weakLocalId, valType, span));
+        this.Emit(MirInst.MakeCopy(weakLocalId, valType, newHandle, span));
+    }
+
+    private bool IsWeakFieldSym(int fieldSymId) {
+        if (fieldSymId <= 0) { return false; }
+        return (this.Sema.Symbols.GetSymbol(fieldSymId).Flags & AstFlags.Weak()) != 0;
+    }
+
+    private void EmitWeakFieldStore(int baseLoc, int valLocal, int valType, int fieldSymId, int fieldIdx, int flags, SourceSpan span) {
+        int oldHandle = this.curFunc.AddTemp(valType, false, span);
+        this.curFunc.MarkLocalWeak(oldHandle);
+        this.Emit(MirInst.MakeGetField(oldHandle, valType, baseLoc, fieldSymId, fieldIdx, flags, span));
+        int newHandle = this.curFunc.AddTemp(valType, false, span);
+        this.curFunc.MarkLocalWeak(newHandle);
+        this.Emit(MirInst.MakeWeakCreate(newHandle, valType, valLocal, span));
+        this.Emit(MirInst.MakeArcOp(MirOp.WeakRelease, oldHandle, valType, span));
+        this.Emit(MirInst.MakeSetField(baseLoc, newHandle, valType, fieldSymId, fieldIdx, flags, span));
+    }
+
+    private void EmitImplicitDefaultInitInto(int localId, int typeId, SourceSpan span) {
+        int before = this.curFunc.Blocks[this.curBlockId].Insts.Count;
+        this.EmitDefaultInitInto(localId, typeId, span);
+        SemaType ti = this.Sema.Types.GetType(typeId);
+        if (ti.Kind == TypeKind.Struct || ti.Kind == TypeKind.Nullable) { return; }
+        MirBlock blk = this.curFunc.Blocks[this.curBlockId];
+        if (blk.Insts.Count > before) {
+            int lastIdx = blk.Insts.Count - 1;
+            MirInst inst = blk.Insts[lastIdx];
+            inst.Flags = inst.Flags | MirInstFlags.ImplicitDefaultInit();
+            blk.Insts[lastIdx] = inst;
+        }
     }
 }

@@ -1,0 +1,544 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+// Predicate tracked for boolean locals produced by `x == null` / `x != null` / `!c`.
+internal struct NullCondFact {
+    public int TargetLocal;
+    // +1 => true branch means TargetLocal != null; -1 => true branch means TargetLocal == null; 0 => none.
+    public int Sense;
+
+    public NullCondFact(int targetLocal, int sense) {
+        this.TargetLocal = targetLocal;
+        this.Sense = sense;
+    }
+}
+
+/// <summary>
+/// Flow-sensitive definite-assignment and null-safety forward dataflow pass over MIR CFG.
+/// Tracks per-local initialization and nullability across CFG merges with path-sensitive
+/// branch refinement for `x != null` and `x == null` guards.
+/// Emits E2202 on definite null dereference and W2201 on definite uninitialized local use.
+/// </summary>
+public class FlowSafetyPass {
+    // Initialization lattice: 0 = Bottom (unreached), 1 = Uninit, 2 = DefInit, 3 = MaybeInit
+    private const int InitBottom = 0;
+    private const int InitUninit = 1;
+    private const int InitDef = 2;
+    private const int InitMaybe = 3;
+
+    // Nullability lattice: 0 = Bottom (unreached), 1 = DefNull, 2 = DefNonNull, 3 = MaybeNull
+    private const int NullBottom = 0;
+    private const int NullDefNull = 1;
+    private const int NullDefNonNull = 2;
+    private const int NullMaybe = 3;
+
+    public static MirOptStats Run(MirModule mod, DiagEngine diag) {
+        MirOptStats stats = MirOptStats.Zero();
+        if (mod == null) { return stats; }
+
+        for (int f = 0; f < mod.Funcs.Count; f = f + 1) {
+            MirFunc fn = mod.Funcs[f];
+            if (fn == null || fn.IsExtern || fn.Blocks.Count == 0 || fn.Locals.Count == 0) {
+                continue;
+            }
+            FlowSafetyPass.AnalyzeFunc(mod, fn, diag, ref stats);
+        }
+        return stats;
+    }
+
+    private static void AnalyzeFunc(MirModule mod, MirFunc fn, DiagEngine diag, ref MirOptStats stats) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        bool[] reachable = MirCfgUtil.ComputeReachability(fn);
+
+        // Identify reference/nullable locals that participate in nullability tracking.
+        bool[] isNullableRef = new bool[nLocals];
+        for (int l = 0; l < nLocals; l = l + 1) {
+            isNullableRef[l] = FlowSafetyPass.IsNullTrackedType(mod, fn.Locals[l].TypeId);
+        }
+
+        // Per-block entry lattice arrays (flat: block * nLocals + local).
+        int totalCells = nBlocks * nLocals;
+        int[] inInit = new int[totalCells];
+        int[] inNull = new int[totalCells];
+        bool[] blockEntered = new bool[nBlocks];
+
+        // Entry block (block 0) initial state:
+        // Parameters are DefInit; `this` (param 0 of instance method) is DefNonNull; others MaybeNull.
+        // Non-param locals start as Uninit + MaybeNull.
+        blockEntered[0] = true;
+        for (int l = 0; l < nLocals; l = l + 1) {
+            MirLocal loc = fn.Locals[l];
+            if (loc.IsParam) {
+                inInit[l] = InitDef;
+                if (!fn.IsStatic && l == 0 && isNullableRef[l]) {
+                    inNull[l] = NullDefNonNull;
+                } else {
+                    inNull[l] = NullMaybe;
+                }
+            } else {
+                inInit[l] = InitUninit;
+                inNull[l] = NullMaybe;
+            }
+        }
+
+        // Kildall forward worklist over reachable blocks.
+        List<int> worklist = new List<int>();
+        bool[] inQueue = new bool[nBlocks];
+        worklist.Add(0);
+        inQueue[0] = true;
+
+        int[] curInit = new int[nLocals];
+        int[] curNull = new int[nLocals];
+        NullCondFact[] condFacts = new NullCondFact[nLocals];
+
+        int head = 0;
+        int maxSteps = nBlocks * 16 + 64;
+        int steps = 0;
+        while (head < worklist.Count && steps < maxSteps) {
+            int b = worklist[head];
+            head = head + 1;
+            inQueue[b] = false;
+            steps = steps + 1;
+            if (!reachable[b]) { continue; }
+
+            int baseOff = b * nLocals;
+            for (int l = 0; l < nLocals; l = l + 1) {
+                curInit[l] = inInit[baseOff + l];
+                curNull[l] = inNull[baseOff + l];
+                condFacts[l] = new NullCondFact(-1, 0);
+            }
+
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                FlowSafetyPass.StepInst(mod, fn, blk.Insts[i], isNullableRef, curInit, curNull, condFacts, false, null, ref stats);
+            }
+
+            FlowSafetyPass.PropagateTerm(
+                fn, blk.Term, nBlocks, nLocals, reachable,
+                curInit, curNull, condFacts,
+                inInit, inNull, blockEntered, worklist, inQueue
+            );
+        }
+
+        // Final verification pass on converged entry states to emit exact diagnostics without duplicates.
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (!reachable[b] || !blockEntered[b]) { continue; }
+            int baseOff = b * nLocals;
+            for (int l = 0; l < nLocals; l = l + 1) {
+                curInit[l] = inInit[baseOff + l];
+                curNull[l] = inNull[baseOff + l];
+                condFacts[l] = new NullCondFact(-1, 0);
+            }
+            MirBlock blk = fn.Blocks[b];
+            int lastErrLocal = -1;
+            int lastErrStart = -1;
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                FlowSafetyPass.CheckInstDiagnostics(mod, fn, inst, isNullableRef, curInit, curNull, diag, ref lastErrLocal, ref lastErrStart, ref stats);
+                FlowSafetyPass.StepInst(mod, fn, inst, isNullableRef, curInit, curNull, condFacts, true, diag, ref stats);
+            }
+        }
+    }
+
+    private static bool IsNullTrackedType(MirModule mod, int typeId) {
+        if (typeId <= 0 || mod.Types == null) { return false; }
+        SemaType ti = mod.Types.GetType(typeId);
+        if (ti.Kind == TypeKind.Class || ti.Kind == TypeKind.String || ti.Kind == TypeKind.Array ||
+            ti.Kind == TypeKind.Interface || ti.Kind == TypeKind.Delegate || ti.Kind == TypeKind.Object ||
+            ti.Kind == TypeKind.Null) {
+            return true;
+        }
+        if (ti.Kind == TypeKind.GenericInst && ti.SymId > 0 && mod.Symbols != null) {
+            Symbol s = mod.Symbols.GetSymbol(ti.SymId);
+            return s.Kind == SymbolKind.Class || s.Kind == SymbolKind.Interface || s.Kind == SymbolKind.Delegate;
+        }
+        if (ti.Kind == TypeKind.Nullable && !mod.Types.IsValueType(ti.ElemTypeId)) {
+            return true;
+        }
+        return false;
+    }
+
+    private static int JoinInit(int a, int b) {
+        if (a == InitBottom) { return b; }
+        if (b == InitBottom) { return a; }
+        if (a == b) { return a; }
+        return InitMaybe;
+    }
+
+    private static int JoinNull(int a, int b) {
+        if (a == NullBottom) { return b; }
+        if (b == NullBottom) { return a; }
+        if (a == b) { return a; }
+        return NullMaybe;
+    }
+
+    private static void MergeEdge(
+        int targetBB,
+        int nBlocks,
+        int nLocals,
+        bool[] reachable,
+        int[] outInit,
+        int[] outNull,
+        int refineLocal,
+        int refineNullState,
+        int[] inInit,
+        int[] inNull,
+        bool[] blockEntered,
+        List<int> worklist,
+        bool[] inQueue
+    ) {
+        if (targetBB < 0 || targetBB >= nBlocks || !reachable[targetBB]) { return; }
+        int baseOff = targetBB * nLocals;
+        bool changed = !blockEntered[targetBB];
+        blockEntered[targetBB] = true;
+
+        for (int l = 0; l < nLocals; l = l + 1) {
+            int srcI = outInit[l];
+            int srcN = (l == refineLocal && refineNullState != NullBottom) ? refineNullState : outNull[l];
+            int mergedI = FlowSafetyPass.JoinInit(inInit[baseOff + l], srcI);
+            int mergedN = FlowSafetyPass.JoinNull(inNull[baseOff + l], srcN);
+            if (mergedI != inInit[baseOff + l] || mergedN != inNull[baseOff + l]) {
+                inInit[baseOff + l] = mergedI;
+                inNull[baseOff + l] = mergedN;
+                changed = true;
+            }
+        }
+
+        if (changed && !inQueue[targetBB]) {
+            worklist.Add(targetBB);
+            inQueue[targetBB] = true;
+        }
+    }
+
+    private static void PropagateTerm(
+        MirFunc fn,
+        MirTerm t,
+        int nBlocks,
+        int nLocals,
+        bool[] reachable,
+        int[] curInit,
+        int[] curNull,
+        NullCondFact[] condFacts,
+        int[] inInit,
+        int[] inNull,
+        bool[] blockEntered,
+        List<int> worklist,
+        bool[] inQueue
+    ) {
+        switch (t.Kind) {
+            case MirTermKind.Goto:
+                FlowSafetyPass.MergeEdge(t.TargetA, nBlocks, nLocals, reachable, curInit, curNull, -1, NullBottom, inInit, inNull, blockEntered, worklist, inQueue);
+                return;
+
+            case MirTermKind.Branch: {
+                int refLoc = -1;
+                int trueNull = NullBottom;
+                int falseNull = NullBottom;
+                if (t.CondLocal >= 0 && t.CondLocal < nLocals && condFacts[t.CondLocal].Sense != 0) {
+                    refLoc = condFacts[t.CondLocal].TargetLocal;
+                    if (condFacts[t.CondLocal].Sense > 0) {
+                        trueNull = NullDefNonNull;
+                        falseNull = NullDefNull;
+                    } else {
+                        trueNull = NullDefNull;
+                        falseNull = NullDefNonNull;
+                    }
+                }
+                FlowSafetyPass.MergeEdge(t.TargetA, nBlocks, nLocals, reachable, curInit, curNull, refLoc, trueNull, inInit, inNull, blockEntered, worklist, inQueue);
+                FlowSafetyPass.MergeEdge(t.TargetB, nBlocks, nLocals, reachable, curInit, curNull, refLoc, falseNull, inInit, inNull, blockEntered, worklist, inQueue);
+                return;
+            }
+
+            case MirTermKind.Switch:
+                FlowSafetyPass.MergeEdge(t.TargetA, nBlocks, nLocals, reachable, curInit, curNull, -1, NullBottom, inInit, inNull, blockEntered, worklist, inQueue);
+                for (int c = 0; c < t.CaseLen; c = c + 1) {
+                    if (t.CaseStart + c < fn.SwitchCases.Count) {
+                        FlowSafetyPass.MergeEdge(fn.SwitchCases[t.CaseStart + c].TargetBlock, nBlocks, nLocals, reachable, curInit, curNull, -1, NullBottom, inInit, inNull, blockEntered, worklist, inQueue);
+                    }
+                }
+                return;
+
+            case MirTermKind.TryEnter:
+                FlowSafetyPass.MergeEdge(t.TargetA, nBlocks, nLocals, reachable, curInit, curNull, -1, NullBottom, inInit, inNull, blockEntered, worklist, inQueue);
+                FlowSafetyPass.MergeEdge(t.TargetB, nBlocks, nLocals, reachable, curInit, curNull, -1, NullBottom, inInit, inNull, blockEntered, worklist, inQueue);
+                return;
+
+            case MirTermKind.Invoke: {
+                int savedInit = InitBottom;
+                int savedNull = NullBottom;
+                if (t.RetLocal >= 0 && t.RetLocal < nLocals) {
+                    savedInit = curInit[t.RetLocal];
+                    savedNull = curNull[t.RetLocal];
+                    curInit[t.RetLocal] = InitDef;
+                    curNull[t.RetLocal] = NullMaybe;
+                }
+                FlowSafetyPass.MergeEdge(t.TargetA, nBlocks, nLocals, reachable, curInit, curNull, -1, NullBottom, inInit, inNull, blockEntered, worklist, inQueue);
+                if (t.RetLocal >= 0 && t.RetLocal < nLocals) {
+                    curInit[t.RetLocal] = savedInit;
+                    curNull[t.RetLocal] = savedNull;
+                }
+                FlowSafetyPass.MergeEdge(t.TargetB, nBlocks, nLocals, reachable, curInit, curNull, -1, NullBottom, inInit, inNull, blockEntered, worklist, inQueue);
+                return;
+            }
+
+            default:
+                return;
+        }
+    }
+
+    private static void StepInst(
+        MirModule mod,
+        MirFunc fn,
+        MirInst inst,
+        bool[] isNullableRef,
+        int[] curInit,
+        int[] curNull,
+        NullCondFact[] condFacts,
+        bool finalPass,
+        DiagEngine diag,
+        ref MirOptStats stats
+    ) {
+        int nLocals = fn.Locals.Count;
+
+        // Taking address of a local (e.g. out/ref argument) conservatively initializes & invalidates null fact.
+        if (inst.Op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < nLocals) {
+            curInit[inst.SrcA] = InitDef;
+            curNull[inst.SrcA] = NullMaybe;
+        }
+        // Writing a field of a stack struct initializes that struct local.
+        if (inst.Op == MirOp.SetField && (inst.Flags & MirInstFlags.StaticField()) == 0 &&
+            inst.SrcA >= 0 && inst.SrcA < nLocals && !isNullableRef[inst.SrcA]) {
+            curInit[inst.SrcA] = InitDef;
+        }
+
+        int dst = inst.DstLocal;
+        if (dst < 0 || dst >= nLocals) {
+            return;
+        }
+
+        // Invalidate any condFacts referencing dst since dst is being overwritten.
+        for (int k = 0; k < nLocals; k = k + 1) {
+            if (condFacts[k].TargetLocal == dst) {
+                condFacts[k] = new NullCondFact(-1, 0);
+            }
+        }
+        condFacts[dst] = new NullCondFact(-1, 0);
+
+        // Implicit default init (from uninitialized `int x;` or `Foo x;`) keeps non-temp local as Uninit
+        // if marked with ImplicitDefaultInit, otherwise marks DefInit.
+        if ((inst.Flags & MirInstFlags.ImplicitDefaultInit()) != 0) {
+            curInit[dst] = InitUninit;
+            curNull[dst] = isNullableRef[dst] ? NullDefNull : NullMaybe;
+            return;
+        }
+
+        curInit[dst] = InitDef;
+
+        switch (inst.Op) {
+            case MirOp.ConstNull:
+                curNull[dst] = NullDefNull;
+                break;
+
+            case MirOp.ConstString:
+            case MirOp.NewObj:
+            case MirOp.NewArray:
+            case MirOp.MakeClosure:
+            case MirOp.StrConcat:
+            case MirOp.AddrOfLocal:
+            case MirOp.FieldAddr:
+            case MirOp.IndexAddr:
+                curNull[dst] = NullDefNonNull;
+                break;
+
+            case MirOp.Copy:
+            case MirOp.Move:
+                if (inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                    curNull[dst] = curNull[inst.SrcA];
+                    condFacts[dst] = condFacts[inst.SrcA];
+                } else {
+                    curNull[dst] = NullMaybe;
+                }
+                break;
+
+            case MirOp.Cast:
+                if (inst.SrcA >= 0 && inst.SrcA < nLocals && isNullableRef[inst.SrcA] && isNullableRef[dst]) {
+                    curNull[dst] = curNull[inst.SrcA];
+                } else {
+                    curNull[dst] = NullMaybe;
+                }
+                break;
+
+            case MirOp.Cmp: {
+                curNull[dst] = NullMaybe;
+                if (inst.TokenOp == TokenKind.EqEq || inst.TokenOp == TokenKind.BangEq) {
+                    int a = inst.SrcA;
+                    int b = inst.SrcB;
+                    int target = -1;
+                    if (a >= 0 && a < nLocals && b >= 0 && b < nLocals) {
+                        if (curNull[b] == NullDefNull && isNullableRef[a]) {
+                            target = a;
+                        } else if (curNull[a] == NullDefNull && isNullableRef[b]) {
+                            target = b;
+                        }
+                    }
+                    if (target >= 0) {
+                        int sense = inst.TokenOp == TokenKind.BangEq ? 1 : -1;
+                        condFacts[dst] = new NullCondFact(target, sense);
+                    }
+                }
+                break;
+            }
+
+            case MirOp.Unary:
+                curNull[dst] = NullMaybe;
+                if (inst.TokenOp == TokenKind.Bang && inst.SrcA >= 0 && inst.SrcA < nLocals && condFacts[inst.SrcA].Sense != 0) {
+                    condFacts[dst] = new NullCondFact(condFacts[inst.SrcA].TargetLocal, -condFacts[inst.SrcA].Sense);
+                }
+                break;
+
+            default:
+                curNull[dst] = NullMaybe;
+                break;
+        }
+    }
+
+    private static void CheckInstDiagnostics(
+        MirModule mod,
+        MirFunc fn,
+        MirInst inst,
+        bool[] isNullableRef,
+        int[] curInit,
+        int[] curNull,
+        DiagEngine diag,
+        ref int lastErrLocal,
+        ref int lastErrStart,
+        ref MirOptStats stats
+    ) {
+        int nLocals = fn.Locals.Count;
+
+        // 1. Definite null dereference & proven non-null checks.
+        int derefLocal = -1;
+        string derefKind = "";
+        switch (inst.Op) {
+            case MirOp.GetField:
+                if ((inst.Flags & MirInstFlags.StaticField()) == 0 &&
+                    (inst.Flags & MirInstFlags.NullableHasValue()) == 0 &&
+                    inst.SrcA >= 0 && inst.SrcA < nLocals && isNullableRef[inst.SrcA]) {
+                    derefLocal = inst.SrcA;
+                    if ((inst.Flags & MirInstFlags.ArrayLength()) != 0) {
+                        derefKind = "array Length access";
+                    } else if ((inst.Flags & MirInstFlags.StringLength()) != 0) {
+                        derefKind = "string Length access";
+                    } else {
+                        derefKind = "field read";
+                    }
+                }
+                break;
+
+            case MirOp.SetField:
+                if ((inst.Flags & MirInstFlags.StaticField()) == 0 &&
+                    inst.SrcA >= 0 && inst.SrcA < nLocals && isNullableRef[inst.SrcA]) {
+                    derefLocal = inst.SrcA;
+                    derefKind = "field write";
+                }
+                break;
+
+            case MirOp.GetElem:
+            case MirOp.SetElem:
+            case MirOp.BoundsCheck:
+                if (inst.SrcA >= 0 && inst.SrcA < nLocals && isNullableRef[inst.SrcA]) {
+                    derefLocal = inst.SrcA;
+                    derefKind = "array indexing";
+                }
+                break;
+
+            case MirOp.CallVirtual:
+                if (inst.ArgLen > 0 && inst.ArgStart < fn.ArgPool.Count) {
+                    int recv = fn.ArgPool[inst.ArgStart];
+                    if (recv >= 0 && recv < nLocals && isNullableRef[recv]) {
+                        derefLocal = recv;
+                        derefKind = "virtual method call";
+                    }
+                }
+                break;
+
+            default:
+                break;
+        }
+
+        if (derefLocal >= 0) {
+            int nState = curNull[derefLocal];
+            if (nState == NullDefNonNull) {
+                stats.NullChecksProven = stats.NullChecksProven + 1;
+            } else if (nState == NullDefNull && inst.Span.IsValid()) {
+                if (derefLocal != lastErrLocal || inst.Span.Start != lastErrStart) {
+                    lastErrLocal = derefLocal;
+                    lastErrStart = inst.Span.Start;
+                    stats.DefiniteNullErrors = stats.DefiniteNullErrors + 1;
+                    if (diag != null) {
+                        string locName = FlowSafetyPass.FormatLocalName(mod, fn, derefLocal);
+                        diag.ReportRich(
+                            DiagSeverity.Error,
+                            "E2202",
+                            "null-safety",
+                            "definite null dereference of '" + locName + "' during " + derefKind,
+                            inst.Span,
+                            "initialize '" + locName + "' or guard with 'if (" + locName + " != null)' before dereferencing",
+                            null,
+                            null
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Definite use of uninitialized non-temp local variable (warning W2201).
+        if (inst.Op == MirOp.Nop || inst.Op == MirOp.Release || inst.Op == MirOp.Drop ||
+            inst.Op == MirOp.WeakRelease || inst.Op == MirOp.AddrOfLocal) {
+            return;
+        }
+        if (!inst.Span.IsValid()) { return; }
+        bool skipSrcAUninit = inst.Op == MirOp.SetField && (inst.Flags & MirInstFlags.StaticField()) == 0 &&
+                              inst.SrcA >= 0 && inst.SrcA < nLocals && !isNullableRef[inst.SrcA];
+        if (!skipSrcAUninit) {
+            FlowSafetyPass.CheckUninitUse(mod, fn, inst.SrcA, curInit, inst.Span, diag);
+        }
+        FlowSafetyPass.CheckUninitUse(mod, fn, inst.SrcB, curInit, inst.Span, diag);
+        FlowSafetyPass.CheckUninitUse(mod, fn, inst.SrcC, curInit, inst.Span, diag);
+    }
+
+    private static void CheckUninitUse(MirModule mod, MirFunc fn, int localId, int[] curInit, SourceSpan span, DiagEngine diag) {
+        if (localId < 0 || localId >= fn.Locals.Count) { return; }
+        MirLocal loc = fn.Locals[localId];
+        if (loc.IsTemp || loc.IsParam || loc.NameId <= 0) { return; }
+        if (curInit[localId] == InitUninit && diag != null) {
+            string name = FlowSafetyPass.FormatLocalName(mod, fn, localId);
+            diag.ReportRich(
+                DiagSeverity.Warning,
+                "W2201",
+                "flow-safety",
+                "use of potentially uninitialized local variable '" + name + "'",
+                span,
+                "assign an explicit initial value to '" + name + "' before reading it",
+                null,
+                null
+            );
+        }
+    }
+
+    private static string FormatLocalName(MirModule mod, MirFunc fn, int localId) {
+        if (localId >= 0 && localId < fn.Locals.Count) {
+            int nid = fn.Locals[localId].NameId;
+            if (nid > 0 && mod.Interner != null) {
+                return mod.Interner.Get(nid);
+            }
+        }
+        return "_" + Convert.ToString(localId);
+    }
+}

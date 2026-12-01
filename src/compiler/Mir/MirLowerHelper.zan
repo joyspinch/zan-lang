@@ -9,11 +9,13 @@ namespace Zan.Compiler.Mir;
 // Lexical cleanup scope tracking owned ARC locals and deferred statements.
 internal class CleanupScope {
     public List<int> ArcLocals;
+    public List<int> WeakLocals;
     public List<int> DeferStmts;
     public List<int> UsingDisposeTargets;
 
     public CleanupScope() {
         this.ArcLocals = new List<int>();
+        this.WeakLocals = new List<int>();
         this.DeferStmts = new List<int>();
         this.UsingDisposeTargets = new List<int>();
     }
@@ -183,14 +185,27 @@ public class MirLowerHelper {
     }
 
     public static bool NeedsArcType(SemaResult sema, int typeId) {
-        if (sema == null || typeId <= 0) { return false; }
+        return MirLowerHelper.NeedsArcTypeDepth(sema, typeId, 0);
+    }
+
+    private static bool NeedsArcTypeDepth(SemaResult sema, int typeId, int depth) {
+        if (sema == null || typeId <= 0 || depth > 6) { return false; }
         SemaType ti = sema.Types.GetType(typeId);
         if (ti.Kind == TypeKind.GenericInst) {
             if (ti.SymId > 0) {
                 Symbol gs = sema.Symbols.GetSymbol(ti.SymId);
-                return gs.Kind == SymbolKind.Class || gs.Kind == SymbolKind.Interface || gs.Kind == SymbolKind.Delegate;
+                if (gs.Kind == SymbolKind.Class || gs.Kind == SymbolKind.Interface || gs.Kind == SymbolKind.Delegate) {
+                    return true;
+                }
+                if (gs.Kind == SymbolKind.Struct) {
+                    return MirLowerHelper.StructTypeHasRefFields(sema, typeId, ti.SymId, depth + 1);
+                }
+                return false;
             }
             return true;
+        }
+        if (ti.Kind == TypeKind.Struct && ti.SymId > 0) {
+            return MirLowerHelper.StructTypeHasRefFields(sema, typeId, ti.SymId, depth + 1);
         }
         if (sema.Types.NeedsArc(typeId)) { return true; }
         switch (ti.Kind) {
@@ -206,6 +221,33 @@ public class MirLowerHelper {
             default:
                 return false;
         }
+    }
+
+    /// <summary>Returns true if a value struct contains one or more ARC reference fields (recursively).</summary>
+    public static bool StructTypeHasRefFields(SemaResult sema, int typeId, int structSymId, int depth) {
+        if (sema == null || structSymId <= 0 || depth > 6) { return false; }
+        SemaType ti = sema.Types.GetType(typeId);
+        List<int> tpSyms = null;
+        List<int> tpArgs = null;
+        if (ti.Kind == TypeKind.GenericInst && ti.ArgLen > 0) {
+            tpSyms = sema.Symbols.GetTypeParamList(structSymId);
+            tpArgs = sema.Types.GetTypeArgs(typeId);
+        }
+        int mCount = sema.Symbols.GetMemberCount(structSymId);
+        for (int i = 0; i < mCount; i = i + 1) {
+            int mSym = sema.Symbols.GetMember(structSymId, i);
+            Symbol ms = sema.Symbols.GetSymbol(mSym);
+            if (!ms.IsValid() || ms.Kind != SymbolKind.Field || ms.IsStatic()) { continue; }
+            if ((ms.Flags & AstFlags.Weak()) != 0) { return true; }
+            int fType = ms.TypeId;
+            if (tpSyms != null && tpArgs != null) {
+                fType = sema.Types.SubstituteType(fType, tpSyms, tpArgs);
+            }
+            if (MirLowerHelper.NeedsArcTypeDepth(sema, fType, depth + 1)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static int FindSyntheticSetterValueSym(SymbolTable symbols, int propSymId) {

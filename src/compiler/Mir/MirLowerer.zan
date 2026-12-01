@@ -12,6 +12,7 @@ public partial class MirLowerer {
     public SemaResult Sema;
     public StringInterner Interner;
     public TargetSpec Target;
+    public bool EnableBoundsChecks;
 
     private MirModule module;
     private MirFunc curFunc;
@@ -50,6 +51,7 @@ public partial class MirLowerer {
         this.Sema = sema;
         this.Interner = interner;
         this.Target = target;
+        this.EnableBoundsChecks = true;
         this.module = null;
         this.curFunc = null;
         this.curBlockId = -1;
@@ -79,7 +81,12 @@ public partial class MirLowerer {
     }
 
     public static MirModule Lower(AstArena arena, SemaResult sema, StringInterner interner, TargetSpec target) {
+        return MirLowerer.Lower(arena, sema, interner, target, true);
+    }
+
+    public static MirModule Lower(AstArena arena, SemaResult sema, StringInterner interner, TargetSpec target, bool enableBoundsChecks) {
         MirLowerer lowerer = new MirLowerer(arena, sema, interner, target);
+        lowerer.EnableBoundsChecks = enableBoundsChecks;
         return lowerer.LowerModule();
     }
 
@@ -403,6 +410,7 @@ public partial class MirLowerer {
                 this.Emit(MirInst.MakeArcOp(MirOp.Release, lid, loc.TypeId, span));
             }
         }
+        this.EmitWeakScopeCleanup(sc, skipLocal, span);
     }
 
     private void EmitCleanupToDepth(int targetDepth, int skipLocal, SourceSpan span) {
@@ -579,10 +587,12 @@ public partial class MirLowerer {
         if (varType <= 0) { varType = this.Sema.Types.TypeI32; }
 
         bool isRef = (n.Flags & AstFlags.Ref()) != 0 || this.Sema.Types.GetType(varType).Kind == TypeKind.Ref;
+        bool isWeak = (n.Flags & AstFlags.Weak()) != 0;
         bool isMut = (n.Flags & (AstFlags.Const() | AstFlags.Readonly())) == 0;
-        bool needsArc = !isRef && this.NeedsArcType(varType);
+        bool needsArc = !isRef && !isWeak && this.NeedsArcType(varType);
 
         int localId = this.curFunc.AddLocal(n.NameId, varType, false, false, isRef, isMut, needsArc, n.Span);
+        if (isWeak) { this.curFunc.MarkLocalWeak(localId); }
         if (symId > 0) {
             this.symToLocal[symId] = localId;
         }
@@ -590,17 +600,23 @@ public partial class MirLowerer {
         if (n.B >= 0) {
             int initVal = this.LowerExpr(n.B);
             if (initVal >= 0) {
-                this.Emit(MirInst.MakeCopy(localId, varType, initVal, n.Span));
-                if (needsArc) {
-                    this.Emit(MirInst.MakeArcOp(MirOp.Retain, localId, varType, n.Span));
+                if (isWeak) {
+                    this.Emit(MirInst.MakeWeakCreate(localId, varType, initVal, n.Span));
+                } else {
+                    this.Emit(MirInst.MakeCopy(localId, varType, initVal, n.Span));
+                    if (needsArc) {
+                        this.Emit(MirInst.MakeArcOp(MirOp.Retain, localId, varType, n.Span));
+                    }
                 }
             }
             this.FlushStmtTemps(n.Span);
         } else {
-            this.EmitDefaultInitInto(localId, varType, n.Span);
+            this.EmitImplicitDefaultInitInto(localId, varType, n.Span);
         }
 
-        if (needsArc) {
+        if (isWeak) {
+            this.RegisterWeakLocal(localId);
+        } else if (needsArc) {
             this.RegisterArcLocal(localId);
         }
         return localId;
@@ -1377,6 +1393,9 @@ public partial class MirLowerer {
                 this.Emit(MirInst.MakeLoad(dst, valTy, mapped, n.Span));
                 return dst;
             }
+            if (loc.IsWeak) {
+                return this.EmitWeakUpgradeLocal(mapped, exprType, n.Span);
+            }
             return mapped;
         }
 
@@ -1403,6 +1422,7 @@ public partial class MirLowerer {
                 this.ResolveFieldAccessLayout(this.curOwnerGenericTypeId, symId, ref fIdx, ref fFlags);
                 this.Emit(MirInst.MakeGetField(dst, exprType, recv, symId, fIdx, fFlags, n.Span));
             }
+            if ((s.Flags & AstFlags.Weak()) != 0) { return this.EmitWeakUpgradeLocal(dst, exprType, n.Span); }
             return dst;
         }
 
@@ -1637,6 +1657,10 @@ public partial class MirLowerer {
                     this.Emit(MirInst.MakeStore(localId, valLocal, elemTy, span));
                     return;
                 }
+                if (loc.IsWeak) {
+                    this.EmitWeakLocalStore(localId, valLocal, valType, span);
+                    return;
+                }
                 // Retain new value before releasing overwritten local (safe on self-assignment).
                 if (needsArc) {
                     this.Emit(MirInst.MakeArcOp(MirOp.Retain, valLocal, valType, span));
@@ -1690,6 +1714,7 @@ public partial class MirLowerer {
             }
             int arrLocal = this.LowerExpr(target.A);
             int idxLocal = target.ListLen > 0 ? this.LowerExpr(this.Arena.GetChild(targetNodeId, 0)) : this.EmitDefaultValue(this.Sema.Types.TypeI32, span);
+            this.EmitArrayBoundsCheck(arrLocal, idxLocal, span);
             if (needsArc) {
                 int oldElem = this.AllocTemp(valType, span);
                 this.Emit(MirInst.MakeGetElem(oldElem, valType, arrLocal, idxLocal, span));
@@ -1707,6 +1732,10 @@ public partial class MirLowerer {
     }
 
     private void EmitArcFieldStore(int baseLoc, int valLocal, int valType, int fieldSymId, int fieldIdx, int flags, SourceSpan span) {
+        if (this.IsWeakFieldSym(fieldSymId)) {
+            this.EmitWeakFieldStore(baseLoc, valLocal, valType, fieldSymId, fieldIdx, flags, span);
+            return;
+        }
         if (this.NeedsArcType(valType)) {
             int oldVal = this.AllocTemp(valType, span);
             this.Emit(MirInst.MakeGetField(oldVal, valType, baseLoc, fieldSymId, fieldIdx, flags, span));
@@ -1901,7 +1930,7 @@ public partial class MirLowerer {
             if (ms.IsStatic()) {
                 int sDst = this.AllocTemp(exprType, n.Span);
                 this.Emit(MirInst.MakeGetField(sDst, exprType, -1, memSymId, ms.SlotIndex, MirInstFlags.StaticField(), n.Span));
-                return sDst;
+                return (ms.Flags & AstFlags.Weak()) != 0 ? this.EmitWeakUpgradeLocal(sDst, exprType, n.Span) : sDst;
             }
             int recv = this.LowerExpr(n.A);
             int fIdx = ms.SlotIndex;
@@ -1910,7 +1939,7 @@ public partial class MirLowerer {
             this.ResolveFieldAccessLayout(recvType, memSymId, ref fIdx, ref fFlags);
             int iDst = this.AllocTemp(exprType, n.Span);
             this.Emit(MirInst.MakeGetField(iDst, exprType, recv, memSymId, fIdx, fFlags, n.Span));
-            return iDst;
+            return (ms.Flags & AstFlags.Weak()) != 0 ? this.EmitWeakUpgradeLocal(iDst, exprType, n.Span) : iDst;
         }
 
         // Built-in ABI properties: Array.Length / String.Length / Nullable.HasValue / Value.
@@ -1941,6 +1970,7 @@ public partial class MirLowerer {
             ? this.LowerExpr(this.Arena.GetChild(nodeId, 0))
             : this.EmitDefaultValue(this.Sema.Types.TypeI32, n.Span);
         int dst = this.AllocTemp(exprType, n.Span);
+        this.EmitArrayBoundsCheck(arrLocal, idxLocal, n.Span);
         this.Emit(MirInst.MakeGetElem(dst, exprType, arrLocal, idxLocal, n.Span));
         return dst;
     }
