@@ -32,7 +32,21 @@ public async delegate HttpResponse HttpRequestHandler(HttpRequest request);
 // 连接循环（ServeConnection）是
 // HTTP/1.1 帧解析与限制在本包中的唯一实现；Worker 的 "http" 协议
 // 运行同一份代码，两者不会产生偏差。
+internal class HttpConnShard {
+    public HashSet<nint> sockets;
+    public Dictionary<nint, string> socketIps;
+    public Dictionary<string, int> ipCounts;
+
+    public HttpConnShard() {
+        this.sockets = new HashSet<nint>();
+        this.socketIps = null;
+        this.ipCounts = null;
+    }
+}
+
 public class HttpServer : IDisposable {
+    private static const int ConnShardCount = 16;
+
     private TcpListener listener;
     public string host;
     public int port;
@@ -41,15 +55,40 @@ public class HttpServer : IDisposable {
     private bool acceptLoopDone;
     public int maxConnections;
     public int maxConnectionsPerIp;
-    public int activeConnections;
-    private HashSet<nint> activeSockets;
-    private Dictionary<nint, string> socketIps;
-    private Dictionary<string, int> ipConnections;
+    private AtomicInt activeConnCounter;
+    private HttpConnShard[] connShards;
     private int requestTimeout;
     private int maxRequestBytes;
     private int maxHeaderBytes;
     public int workerCount;
     private HttpRequestHandler requestHandler;
+
+    public int activeConnections {
+        get { return (int)this.activeConnCounter.Load(); }
+    }
+
+    private static HttpConnShard[] MakeConnShards() {
+        HttpConnShard[] arr = new HttpConnShard[HttpServer.ConnShardCount];
+        for (int i = 0; i < arr.Length; i = i + 1) {
+            arr[i] = new HttpConnShard();
+        }
+        return arr;
+    }
+
+    private static int SocketShardIndex(nint sock) {
+        long v = (long)sock;
+        long h = (v ^ (v >> 4) ^ (v >> 8)) * 2654435761L;
+        return (int)(h & 15L);
+    }
+
+    private static int IpShardIndex(string ip) {
+        int n = ip.Length;
+        int h = 216613626;
+        for (int i = 0; i < n; i = i + 1) {
+            h = (h ^ (ip[i] & 255)) * 16777619;
+        }
+        return (h ^ (h >> 4)) & 15;
+    }
 
     // 创建未启动的服务器；用 OnRequest / Workers 等配置后调用 Start。
     public HttpServer(string host, int port) {
@@ -58,10 +97,8 @@ public class HttpServer : IDisposable {
         this.running = false;
         this.maxConnections = NetConstants.DefaultMaxConnections;
         this.maxConnectionsPerIp = NetConstants.DefaultMaxConnectionsPerIp;
-        this.activeConnections = 0;
-        this.activeSockets = new HashSet<nint>();
-        this.socketIps = new Dictionary<nint, string>();
-        this.ipConnections = new Dictionary<string, int>();
+        this.activeConnCounter = new AtomicInt(0);
+        this.connShards = HttpServer.MakeConnShards();
         this.requestTimeout = NetConstants.TimeoutRequestMs;
         this.maxRequestBytes = NetConstants.DefaultMaxRequestBytes;
         this.maxHeaderBytes = NetConstants.DefaultMaxHeaderBytes;
@@ -192,51 +229,85 @@ public class HttpServer : IDisposable {
         this.acceptLoopDone = true;
     }
 
-    // 互斥申请连接槽位，避免并发 Accept 与断连竞争撕裂 activeSockets 集合（O(1) 哈希集合）。
+    // 无锁 CAS 申请连接槽位 + 16 分片跟踪活跃套接字，彻底消除服务端全局锁竞争。
     private bool TryAcquireConnection(nint clientSock) {
-        lock (this) {
-            if (this.activeConnections >= this.maxConnections) {
+        while (true) {
+            long cur = this.activeConnCounter.Load();
+            if (cur >= (long)this.maxConnections) {
                 return false;
             }
-            if (this.maxConnectionsPerIp > 0) {
-                string ip = Socket.RemoteIp(clientSock);
-                if (ip != null && ip.Length > 0) {
-                    int cur = 0;
-                    this.ipConnections.TryGetValue(ip, out cur);
-                    if (cur >= this.maxConnectionsPerIp) {
-                        return false;
+            if (this.activeConnCounter.CompareExchange(cur, cur + 1L) == cur) {
+                break;
+            }
+        }
+        string ip = null;
+        if (this.maxConnectionsPerIp > 0) {
+            string peerIp = Socket.RemoteIp(clientSock);
+            if (peerIp != null && peerIp.Length > 0) {
+                HttpConnShard ipShard = this.connShards[HttpServer.IpShardIndex(peerIp)];
+                bool ipAllowed = true;
+                lock (ipShard) {
+                    if (ipShard.ipCounts == null) {
+                        ipShard.ipCounts = new Dictionary<string, int>();
                     }
-                    this.ipConnections[ip] = cur + 1;
-                    this.socketIps[clientSock] = ip;
+                    int curIp = 0;
+                    ipShard.ipCounts.TryGetValue(peerIp, out curIp);
+                    if (curIp >= this.maxConnectionsPerIp) {
+                        ipAllowed = false;
+                    } else {
+                        ipShard.ipCounts[peerIp] = curIp + 1;
+                        ip = peerIp;
+                    }
+                }
+                if (!ipAllowed) {
+                    long _dec = this.activeConnCounter.Decrement();
+                    return false;
                 }
             }
-            this.activeConnections = this.activeConnections + 1;
-            this.activeSockets.Add(clientSock);
-            return true;
         }
+        HttpConnShard sockShard = this.connShards[HttpServer.SocketShardIndex(clientSock)];
+        lock (sockShard) {
+            sockShard.sockets.Add(clientSock);
+            if (ip != null) {
+                if (sockShard.socketIps == null) {
+                    sockShard.socketIps = new Dictionary<nint, string>();
+                }
+                sockShard.socketIps[clientSock] = ip;
+            }
+        }
+        if (!this.running) {
+            Socket.ShutdownBoth(clientSock);
+        }
+        return true;
     }
 
-    // 互斥释放连接槽位（O(1)）。
+    // 16 分片释放连接槽位并无锁归还全局并发计数。
     private void ReleaseConnection(nint clientSock) {
-        lock (this) {
-            this.activeConnections = this.activeConnections - 1;
-            if (this.activeSockets != null) {
-                this.activeSockets.Remove(clientSock);
+        HttpConnShard sockShard = this.connShards[HttpServer.SocketShardIndex(clientSock)];
+        string ip = null;
+        lock (sockShard) {
+            sockShard.sockets.Remove(clientSock);
+            if (sockShard.socketIps != null && sockShard.socketIps.TryGetValue(clientSock, out ip)) {
+                sockShard.socketIps.Remove(clientSock);
             }
-            string ip = null;
-            if (this.socketIps != null && this.socketIps.TryGetValue(clientSock, out ip)) {
-                this.socketIps.Remove(clientSock);
-                int cur = 0;
-                if (this.ipConnections != null && this.ipConnections.TryGetValue(ip, out cur)) {
-                    int c = cur - 1;
-                    if (c <= 0) {
-                        this.ipConnections.Remove(ip);
-                    } else {
-                        this.ipConnections[ip] = c;
+        }
+        if (ip != null) {
+            HttpConnShard ipShard = this.connShards[HttpServer.IpShardIndex(ip)];
+            lock (ipShard) {
+                if (ipShard.ipCounts != null) {
+                    int curIp = 0;
+                    if (ipShard.ipCounts.TryGetValue(ip, out curIp)) {
+                        int c = curIp - 1;
+                        if (c <= 0) {
+                            ipShard.ipCounts.Remove(ip);
+                        } else {
+                            ipShard.ipCounts[ip] = c;
+                        }
                     }
                 }
             }
         }
+        long _dec = this.activeConnCounter.Decrement();
     }
 
     // 超过 maxConnections 时对下游回 503（Connection: close）并关闭。
@@ -537,18 +608,27 @@ public class HttpServer : IDisposable {
         return true;
     }
 
-    // 停止服务器：仅对活跃连接发 ShutdownBoth 唤醒在途读写，
+    // 停止服务器：逐分片快照活跃套接字并在锁外发 ShutdownBoth 唤醒在途读写，
     // 由各连接协程的 finally 独占关闭句柄并归还 activeConnections 计数（防双关与负计数）。
     public void Stop() {
         this.running = false;
         if (this.listener != null) {
             this.listener.Stop();
         }
-        lock (this) {
-            if (this.activeSockets != null) {
-                List<nint> socks = this.activeSockets.ToList();
-                for (int i = 0; i < socks.Count; i = i + 1) {
-                    Socket.ShutdownBoth(socks[i]);
+        if (this.connShards != null) {
+            for (int i = 0; i < this.connShards.Length; i = i + 1) {
+                HttpConnShard shard = this.connShards[i];
+                if (shard == null) { continue; }
+                List<nint> socks = null;
+                lock (shard) {
+                    if (shard.sockets.Count() > 0) {
+                        socks = shard.sockets.ToList();
+                    }
+                }
+                if (socks != null) {
+                    for (int j = 0; j < socks.Count; j = j + 1) {
+                        Socket.ShutdownBoth(socks[j]);
+                    }
                 }
             }
         }
@@ -558,11 +638,9 @@ public class HttpServer : IDisposable {
         this.Stop();
     }
 
-    // 返回当前活动连接数。
+    // 返回当前活动连接数（无锁原子读取）。
     public int GetActiveConnections() {
-        lock (this) {
-            return this.activeConnections;
-        }
+        return (int)this.activeConnCounter.Load();
     }
 
     // 返回服务器是否正在运行。

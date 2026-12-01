@@ -202,6 +202,48 @@ public class Ai {
         }
     }
 
+    /* 解析有效的 AI 运行配置：tenantId > 0 时若租户自配了 ai.baseUrl 但未配 ai.apiKey，
+       绝不继承平台 ai.apiKey（防止平台主密钥被发往租户指定的其他网关）；其余字段在非自建池时继承平台 AI 算力池。 */
+    private static async StrMap ResolveEffectiveMapFor(IDbConnection db, int tenantId) {
+        if (tenantId <= 0) {
+            return await Settings.AllForConn(db, 0);
+        }
+        StrMap own = await Settings.OwnAllForConn(db, tenantId);
+        StrMap plat = await Settings.AllForConn(db, 0);
+        string ownKey = own.Get(SettingKeys.AiApiKey).Trim();
+        string ownUrl = own.Get(SettingKeys.AiBaseUrl).Trim();
+        string platUrl = plat.Get(SettingKeys.AiBaseUrl).Trim();
+        bool isolatedCustomPool = ownKey.Length > 0 || (ownUrl.Length > 0 && ownUrl != platUrl);
+
+        StrMap eff = new StrMap();
+        string en = own.Get(SettingKeys.AiEnabled).Trim();
+        if (en.Length == 0) { en = plat.Get(SettingKeys.AiEnabled).Trim(); }
+        eff.Set(SettingKeys.AiEnabled, en);
+
+        string url = ownUrl.Length > 0 ? ownUrl : platUrl;
+        eff.Set(SettingKeys.AiBaseUrl, url);
+
+        string key = ownKey.Length > 0 ? ownKey : (isolatedCustomPool ? "" : plat.Get(SettingKeys.AiApiKey).Trim());
+        eff.Set(SettingKeys.AiApiKey, key);
+
+        string model = own.Get(SettingKeys.AiModel).Trim();
+        if (model.Length == 0) { model = plat.Get(SettingKeys.AiModel).Trim(); }
+        eff.Set(SettingKeys.AiModel, model);
+
+        string embed = own.Get(SettingKeys.AiEmbedModel).Trim();
+        if (embed.Length == 0 && !isolatedCustomPool) { embed = plat.Get(SettingKeys.AiEmbedModel).Trim(); }
+        eff.Set(SettingKeys.AiEmbedModel, embed);
+
+        string img = own.Get(SettingKeys.AiImageModel).Trim();
+        if (img.Length == 0 && !isolatedCustomPool) { img = plat.Get(SettingKeys.AiImageModel).Trim(); }
+        eff.Set(SettingKeys.AiImageModel, img);
+
+        string temp = own.Get(SettingKeys.AiTemperature).Trim();
+        if (temp.Length == 0) { temp = plat.Get(SettingKeys.AiTemperature).Trim(); }
+        eff.Set(SettingKeys.AiTemperature, temp.Length > 0 ? temp : "0.3");
+        return eff;
+    }
+
     /* AI 服务已配置可用（启用、URL、模型、Key 齐全，本地可免 Key）。 */
     public static async bool Ready() {
         return await ReadyFor(0);
@@ -209,10 +251,12 @@ public class Ai {
 
     public static async bool ReadyFor(int tenantId) {
         if (tenantId < 0) { tenantId = 0; }
-        if (!await Settings.OnFor(tenantId, SettingKeys.AiEnabled, false)) { return false; }
-        string url = await Settings.GetFor(tenantId, SettingKeys.AiBaseUrl, "");
-        string key = await Settings.GetFor(tenantId, SettingKeys.AiApiKey, "");
-        string model = await Settings.GetFor(tenantId, SettingKeys.AiModel, "");
+        StrMap cfg = await ResolveEffectiveMapFor(null, tenantId);
+        string en = cfg.Get(SettingKeys.AiEnabled).Trim();
+        if (en.Length == 0 || en == "0" || en.ToLower() == "false") { return false; }
+        string url = cfg.Get(SettingKeys.AiBaseUrl).Trim();
+        string key = cfg.Get(SettingKeys.AiApiKey).Trim();
+        string model = cfg.Get(SettingKeys.AiModel).Trim();
         if (url.Length == 0 || model.Length == 0) { return false; }
         /* URL 必须是预设的完整地址，不能把设置值当作任意外呼目标。 */
         if (!AiEndpointPolicy.IsAllowed(url)) { return false; }
@@ -238,10 +282,12 @@ public class Ai {
     public static async AiReply AskConvFor(int tenantId, string agentCode, string historyJson, string question) {
         if (tenantId < 0) { tenantId = 0; }
         if (!await ReadyFor(tenantId)) { return AiReply.Bad("尚未配置 AI 服务"); }
-        string baseUrl = await Settings.GetFor(tenantId, SettingKeys.AiBaseUrl, "");
-        string key = await Settings.GetFor(tenantId, SettingKeys.AiApiKey, "");
-        string model = await Settings.GetFor(tenantId, SettingKeys.AiModel, "");
-        string temp = await Settings.GetFor(tenantId, SettingKeys.AiTemperature, "0.3");
+        StrMap cfg = await ResolveEffectiveMapFor(null, tenantId);
+        string baseUrl = cfg.Get(SettingKeys.AiBaseUrl).Trim();
+        string key = cfg.Get(SettingKeys.AiApiKey).Trim();
+        string model = cfg.Get(SettingKeys.AiModel).Trim();
+        string temp = cfg.Get(SettingKeys.AiTemperature).Trim();
+        if (temp.Length == 0) { temp = "0.3"; }
         AiEndpoint ep = AiEndpoint.Parse(baseUrl);
         if (ep == null) { return AiReply.Bad("服务地址不合法"); }
         string quotaErr = await CheckTenantQuotaForModel(tenantId, model, false);
@@ -260,10 +306,12 @@ public class Ai {
     public static async AiReply CompleteRawFor(int tenantId, string systemPrompt, string question) {
         if (tenantId < 0) { tenantId = 0; }
         if (!await ReadyFor(tenantId)) { return AiReply.Bad("尚未配置 AI 服务"); }
-        string baseUrl = await Settings.GetFor(tenantId, SettingKeys.AiBaseUrl, "");
-        string key = await Settings.GetFor(tenantId, SettingKeys.AiApiKey, "");
-        string model = await Settings.GetFor(tenantId, SettingKeys.AiModel, "");
-        string temp = await Settings.GetFor(tenantId, SettingKeys.AiTemperature, "0.3");
+        StrMap cfg = await ResolveEffectiveMapFor(null, tenantId);
+        string baseUrl = cfg.Get(SettingKeys.AiBaseUrl).Trim();
+        string key = cfg.Get(SettingKeys.AiApiKey).Trim();
+        string model = cfg.Get(SettingKeys.AiModel).Trim();
+        string temp = cfg.Get(SettingKeys.AiTemperature).Trim();
+        if (temp.Length == 0) { temp = "0.3"; }
         AiEndpoint ep = AiEndpoint.Parse(baseUrl);
         if (ep == null) { return AiReply.Bad("服务地址不合法"); }
         string quotaErr = await CheckTenantQuotaForModel(tenantId, model, false);
@@ -297,10 +345,12 @@ public class Ai {
                 return AiReply.Bad("图片地址须为公网 HTTPS 或 data:image/*");
             }
         }
-        string baseUrl = await Settings.GetFor(tenantId, SettingKeys.AiBaseUrl, "");
-        string key = await Settings.GetFor(tenantId, SettingKeys.AiApiKey, "");
-        string model = await Settings.GetFor(tenantId, SettingKeys.AiModel, "");
-        string temp = await Settings.GetFor(tenantId, SettingKeys.AiTemperature, "0.3");
+        StrMap cfg = await ResolveEffectiveMapFor(null, tenantId);
+        string baseUrl = cfg.Get(SettingKeys.AiBaseUrl).Trim();
+        string key = cfg.Get(SettingKeys.AiApiKey).Trim();
+        string model = cfg.Get(SettingKeys.AiModel).Trim();
+        string temp = cfg.Get(SettingKeys.AiTemperature).Trim();
+        if (temp.Length == 0) { temp = "0.3"; }
         AiEndpoint ep = AiEndpoint.Parse(baseUrl);
         if (ep == null) { return AiReply.Bad("服务地址不合法"); }
         string quotaErr = await CheckTenantQuotaForModel(tenantId, model, false);
@@ -345,9 +395,10 @@ public class Ai {
     public static async AiImageReply GenerateImageFor(int tenantId, string prompt, string size) {
         if (tenantId < 0) { tenantId = 0; }
         if (!await ReadyFor(tenantId)) { return AiImageReply.Bad("尚未配置 AI 服务"); }
-        string baseUrl = await Settings.GetFor(tenantId, SettingKeys.AiBaseUrl, "");
-        string key = await Settings.GetFor(tenantId, SettingKeys.AiApiKey, "");
-        string customImgModel = await Settings.GetFor(tenantId, SettingKeys.AiImageModel, "");
+        StrMap cfg = await ResolveEffectiveMapFor(null, tenantId);
+        string baseUrl = cfg.Get(SettingKeys.AiBaseUrl).Trim();
+        string key = cfg.Get(SettingKeys.AiApiKey).Trim();
+        string customImgModel = cfg.Get(SettingKeys.AiImageModel).Trim();
         string imgModel = InferImageModel(baseUrl, customImgModel);
         if (imgModel.Length == 0) {
             return AiImageReply.Bad("当前 AI 供应商未配置生图模型（ai.imageModel）");
@@ -428,11 +479,12 @@ public class Ai {
             return AiEmbedReply.Bad("向量化文本不能为空");
         }
         if (!await ReadyFor(tenantId)) { return AiEmbedReply.Bad("尚未配置 AI 服务"); }
-        string baseUrl = await Settings.GetFor(tenantId, SettingKeys.AiBaseUrl, "");
-        string key = await Settings.GetFor(tenantId, SettingKeys.AiApiKey, "");
+        StrMap cfg = await ResolveEffectiveMapFor(null, tenantId);
+        string baseUrl = cfg.Get(SettingKeys.AiBaseUrl).Trim();
+        string key = cfg.Get(SettingKeys.AiApiKey).Trim();
         string customEmbed = (embedModelOverride != null && embedModelOverride.Trim().Length > 0)
             ? embedModelOverride.Trim()
-            : await Settings.GetFor(tenantId, SettingKeys.AiEmbedModel, "");
+            : cfg.Get(SettingKeys.AiEmbedModel).Trim();
         string embedModel = InferEmbedModel(baseUrl, customEmbed);
         if (embedModel.Length == 0) {
             return AiEmbedReply.Bad("当前 AI 供应商未配置向量模型（ai.embedModel）");
@@ -660,10 +712,12 @@ public class Ai {
     string historyJson, string question) {
         if (tenantId < 0) { tenantId = 0; }
         if (!await ReadyFor(tenantId)) { return AiReply.Bad("尚未配置 AI 服务"); }
-        string baseUrl = await Settings.GetFor(tenantId, SettingKeys.AiBaseUrl, "");
-        string key = await Settings.GetFor(tenantId, SettingKeys.AiApiKey, "");
-        string model = await Settings.GetFor(tenantId, SettingKeys.AiModel, "");
-        string temp = await Settings.GetFor(tenantId, SettingKeys.AiTemperature, "0.3");
+        StrMap cfg = await ResolveEffectiveMapFor(null, tenantId);
+        string baseUrl = cfg.Get(SettingKeys.AiBaseUrl).Trim();
+        string key = cfg.Get(SettingKeys.AiApiKey).Trim();
+        string model = cfg.Get(SettingKeys.AiModel).Trim();
+        string temp = cfg.Get(SettingKeys.AiTemperature).Trim();
+        if (temp.Length == 0) { temp = "0.3"; }
         AiEndpoint ep = AiEndpoint.Parse(baseUrl);
         if (ep == null) { return AiReply.Bad("服务地址不合法"); }
         string quotaErr = await CheckTenantQuotaForModel(tenantId, model, false);

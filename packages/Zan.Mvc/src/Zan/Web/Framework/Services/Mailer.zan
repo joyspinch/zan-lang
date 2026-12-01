@@ -9,17 +9,72 @@ using Zan.Web.Security;
 
 namespace Zan.Web.Services;
 
+/* 解析后的 SMTP 配置快照（按完整租户/平台源读取，绝不把租户自配主机与平台账号密码混用）。 */
+public class MailConfig {
+    public string source;
+    public string host;
+    public int port;
+    public bool secure;
+    public string user;
+    public string pass;
+    public string from;
+    public string fromName;
+
+    public MailConfig() {
+        this.source = "platform";
+        this.host = "";
+        this.port = 465;
+        this.secure = true;
+        this.user = "";
+        this.pass = "";
+        this.from = "";
+        this.fromName = "";
+    }
+}
+
 /* 基于站点配置的 SMTP 邮件客户端，支持 465 直连 TLS 与 587/25 STARTTLS，AUTH LOGIN 认证；失败返回可读信息。 */
 public class Mailer {
+    private static MailConfig BuildConfigFromMap(StrMap m, string source) {
+        MailConfig cfg = new MailConfig();
+        cfg.source = source;
+        if (m == null) { return cfg; }
+        cfg.host = m.Get(SettingKeys.MailHost).Trim();
+        cfg.port = Filter.ToInt(m.Get(SettingKeys.MailPort), 465);
+        if (cfg.port <= 0) { cfg.port = 465; }
+        string sslRaw = m.Get(SettingKeys.MailSsl).Trim();
+        cfg.secure = sslRaw.Length == 0 || sslRaw != "0";
+        cfg.user = m.Get(SettingKeys.MailUser).Trim();
+        cfg.pass = m.Get(SettingKeys.MailPass);
+        cfg.from = m.Get(SettingKeys.MailFrom).Trim();
+        if (cfg.from.Length == 0) { cfg.from = cfg.user; }
+        cfg.fromName = m.Get(SettingKeys.MailFromName).Trim();
+        return cfg;
+    }
+
+    public static async MailConfig ResolveConfigFor(int tenantId) {
+        if (tenantId > 0) {
+            StrMap own = await Settings.OwnAllFor(tenantId);
+            if (own.Get(SettingKeys.MailHost).Trim().Length > 0) {
+                return BuildConfigFromMap(own, "tenant");
+            }
+        }
+        StrMap plat = await Settings.AllFor(0);
+        return BuildConfigFromMap(plat, "platform");
+    }
+
+    public static async string HostFor(int tenantId) {
+        MailConfig cfg = await ResolveConfigFor(tenantId);
+        return cfg.host;
+    }
+
     /* 邮件服务是否已配置发件主机与发件人。 */
     public static async bool Ready() {
         return await ReadyFor(0);
     }
 
     public static async bool ReadyFor(int tenantId) {
-        string host = await Settings.GetFor(tenantId, SettingKeys.MailHost, "");
-        string from = await FromFor(tenantId);
-        return host.Length > 0 && from.Length > 0;
+        MailConfig cfg = await ResolveConfigFor(tenantId);
+        return cfg.host.Length > 0 && cfg.from.Length > 0;
     }
 
     public static async string From() {
@@ -27,9 +82,8 @@ public class Mailer {
     }
 
     public static async string FromFor(int tenantId) {
-        string from = await Settings.GetFor(tenantId, SettingKeys.MailFrom, "");
-        if (from.Length > 0) { return from; }
-        return await Settings.GetFor(tenantId, SettingKeys.MailUser, "");
+        MailConfig cfg = await ResolveConfigFor(tenantId);
+        return cfg.from;
     }
 
     /* 发送纯文本邮件，正文与主题 UTF-8 Base64 编码以保留中文。 */
@@ -57,12 +111,13 @@ public class Mailer {
     }
 
     public static async MailResult SendFor(int tenantId, string to, string subject, string body) {
-        string host = (await Settings.GetFor(tenantId, SettingKeys.MailHost, "")).Trim();
-        string from = (await FromFor(tenantId)).Trim();
+        MailConfig cfg = await ResolveConfigFor(tenantId);
+        string host = cfg.host;
+        string from = cfg.from;
         if (host.Length == 0 || from.Length == 0) {
             return MailResult.Fail("邮件服务未配置");
         }
-        int port = Filter.ToInt(await Settings.GetFor(tenantId, SettingKeys.MailPort, "465"), 465);
+        int port = cfg.port;
         bool allowLocalSmtp = Environment.GetEnvironmentVariable("ZAN_MAIL_ALLOW_LOCAL") == "1"
             && host == "127.0.0.1";
         if (allowLocalSmtp) {
@@ -81,10 +136,10 @@ public class Mailer {
         if (!IsSafeAddr(from) || !IsSafeAddr(to)) {
             return MailResult.Fail("发件或收件邮箱地址格式不合法");
         }
-        bool secure = await Settings.OnFor(tenantId, SettingKeys.MailSsl, true);
-        string user = await Settings.GetFor(tenantId, SettingKeys.MailUser, "");
-        string pass = await Settings.GetFor(tenantId, SettingKeys.MailPass, "");
-        string fromName = await Settings.GetFor(tenantId, SettingKeys.MailFromName, "");
+        bool secure = cfg.secure;
+        string user = cfg.user;
+        string pass = cfg.pass;
+        string fromName = cfg.fromName;
         if (HasHeaderCtrl(user) || HasHeaderCtrl(fromName) || HasHeaderCtrl(subject)) {
             return MailResult.Fail("邮件参数包含非法控制字符");
         }
