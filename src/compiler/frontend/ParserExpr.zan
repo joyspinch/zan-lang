@@ -1,0 +1,786 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+
+namespace Zan.Compiler.Frontend;
+
+// Pratt expression parser for Parser.
+// Precedence levels (low -> high):
+//  1: Assignment (=, +=, -=, ..., ??=)  [right-assoc]
+//  2: Ternary (? :)                      [right-assoc]
+//  3: Null-coalescing (??)               [right-assoc]
+//  4: Logical OR (||)
+//  5: Logical AND (&&)
+//  6: Bitwise OR (|)
+//  7: Bitwise XOR (^)
+//  8: Bitwise AND (&)
+//  9: Equality (==, !=)
+// 10: Relational / Type-test (<, <=, >, >=, is, as)
+// 11: Shift (<<, >>, >>>)
+// 12: Additive (+, -)
+// 13: Multiplicative (*, /, %)
+// 14: Range (..)
+// 15: Unary prefix / Cast / Await
+// 16: Postfix (call, member, index, ++, --)
+public partial class Parser {
+
+    public int ParseExpr() {
+        return this.ParsePrecedence(1);
+    }
+
+    private int ParsePrecedence(int minPrec) {
+        if (this.exprDepth > 256) {
+            this.ReportError("P0046", "expression nesting depth limit exceeded", this.Peek(0).Location);
+            return this.Arena.AllocNode(AstKind.ErrorNode, this.Peek(0).Location);
+        }
+        this.exprDepth = this.exprDepth + 1;
+        int lhs = this.ParseUnary();
+
+        while (true) {
+            Token tok = this.Peek(0);
+            TokenKind k = tok.Kind;
+
+            // Assignment operators (prec 1, right-associative)
+            if (TokenTable.IsAssignOp(k)) {
+                if (1 < minPrec) { break; }
+                this.Advance();
+                int rhs = this.ParsePrecedence(1);
+                lhs = this.AllocOpNode(AstKind.Assign, SourceSpan.Merge(this.Arena.GetNode(lhs).Span, this.Arena.GetNode(rhs).Span), k, lhs, rhs);
+                continue;
+            }
+
+            // Ternary conditional: cond ? thenExpr : elseExpr (prec 2, right-assoc)
+            if (k == TokenKind.Question) {
+                if (2 < minPrec) { break; }
+                this.Advance();
+                int thenExpr = this.ParsePrecedence(1);
+                this.Expect(TokenKind.Colon, "in ternary expression");
+                int elseExpr = this.ParsePrecedence(2);
+                AstNode tern = new AstNode(AstKind.Ternary, SourceSpan.Merge(this.Arena.GetNode(lhs).Span, this.Arena.GetNode(elseExpr).Span));
+                tern.A = lhs; tern.B = thenExpr; tern.C = elseExpr;
+                lhs = this.Arena.AllocNode(tern);
+                continue;
+            }
+
+            // Type test / cast operators: `is` and `as` (prec 10)
+            if (k == TokenKind.KwIs || k == TokenKind.KwAs) {
+                if (10 < minPrec) { break; }
+                this.Advance();
+                if (k == TokenKind.KwIs) {
+                    lhs = this.ParseIsRhs(lhs);
+                } else {
+                    int targetType = this.ParseType();
+                    lhs = this.AllocChildNode(AstKind.AsExpr, SourceSpan.Merge(this.Arena.GetNode(lhs).Span, this.Previous().Location), lhs, targetType);
+                }
+                continue;
+            }
+
+            // Range operator `a..b` or `a..` (prec 14)
+            if (k == TokenKind.DotDot) {
+                if (14 < minPrec) { break; }
+                this.Advance();
+                int endExpr = this.CanStartExpr(this.Peek(0).Kind) ? this.ParsePrecedence(15) : -1;
+                lhs = this.AllocChildNode(AstKind.RangeExpr, SourceSpan.Merge(this.Arena.GetNode(lhs).Span, this.Previous().Location), lhs, endExpr);
+                continue;
+            }
+
+            int prec = Parser.GetInfixPrecedence(k);
+            if (prec == 0 || prec < minPrec) { break; }
+
+            this.Advance();
+            int nextMin = prec == 3 ? prec : prec + 1;
+            int right = this.ParsePrecedence(nextMin);
+            lhs = this.AllocOpNode(AstKind.Binary, SourceSpan.Merge(this.Arena.GetNode(lhs).Span, this.Arena.GetNode(right).Span), k, lhs, right);
+        }
+
+        this.exprDepth = this.exprDepth - 1;
+        return lhs;
+    }
+
+    private int ParseIsRhs(int lhs) {
+        SourceSpan start = this.Arena.GetNode(lhs).Span;
+        bool negated = this.Match(TokenKind.KwNot);
+        if (this.Match(TokenKind.KwNull)) {
+            int nullLit = this.Arena.AllocNode(AstKind.LitNull, this.Previous().Location);
+            AstNode n = new AstNode(AstKind.IsExpr, SourceSpan.Merge(start, this.Previous().Location));
+            n.A = lhs;
+            n.B = nullLit;
+            n.IntVal = negated ? 1L : 0L;
+            return this.Arena.AllocNode(n);
+        }
+        int targetType = this.ParseType();
+        int bindName = 0;
+        if (this.Peek(0).Kind == TokenKind.Ident) {
+            bindName = this.Advance().TextId;
+        }
+        AstNode node = new AstNode(AstKind.IsExpr, SourceSpan.Merge(start, this.Previous().Location));
+        node.A = lhs;
+        node.B = targetType;
+        node.NameId = bindName;
+        node.IntVal = negated ? 1L : 0L;
+        return this.Arena.AllocNode(node);
+    }
+
+    private static int GetInfixPrecedence(TokenKind k) {
+        switch (k) {
+            case TokenKind.QuestionQuestion:      return 3;
+            case TokenKind.PipePipe:              return 4;
+            case TokenKind.AmpAmp:                return 5;
+            case TokenKind.Pipe:                  return 6;
+            case TokenKind.Caret:                 return 7;
+            case TokenKind.Amp:                   return 8;
+            case TokenKind.EqEq:
+            case TokenKind.BangEq:                return 9;
+            case TokenKind.Less:
+            case TokenKind.LessEq:
+            case TokenKind.Greater:
+            case TokenKind.GreaterEq:             return 10;
+            case TokenKind.LessLess:
+            case TokenKind.GreaterGreater:
+            case TokenKind.GreaterGreaterGreater: return 11;
+            case TokenKind.Plus:
+            case TokenKind.Minus:                 return 12;
+            case TokenKind.Star:
+            case TokenKind.Slash:
+            case TokenKind.Percent:               return 13;
+            default:                              return 0;
+        }
+    }
+
+    private int ParseUnary() {
+        Token tok = this.Peek(0);
+        TokenKind k = tok.Kind;
+
+        // Lambda: `async (...) => ...`, `async x => ...`, `x => ...`, `(...) => ...`
+        if (this.LooksLikeLambda()) {
+            return this.ParseLambda();
+        }
+
+        // Await expression
+        if (k == TokenKind.KwAwait) {
+            this.Advance();
+            int operand = this.ParseUnary();
+            return this.AllocChildNode(AstKind.AwaitExpr, SourceSpan.Merge(tok.Location, this.Arena.GetNode(operand).Span), operand, -1);
+        }
+
+        // Prefix ref / out / in argument or expression
+        if (k == TokenKind.KwRef || k == TokenKind.KwOut || k == TokenKind.KwIn) {
+            this.Advance();
+            int operand = this.ParseUnary();
+            return this.AllocOpNode(AstKind.RefExpr, SourceSpan.Merge(tok.Location, this.Arena.GetNode(operand).Span), k, operand, -1);
+        }
+
+        // Prefix range `..end` or `..`
+        if (k == TokenKind.DotDot) {
+            this.Advance();
+            int endExpr = this.CanStartExpr(this.Peek(0).Kind) ? this.ParsePrecedence(15) : -1;
+            return this.AllocChildNode(AstKind.RangeExpr, SourceSpan.Merge(tok.Location, this.Previous().Location), -1, endExpr);
+        }
+
+        // Cast expression: `(Type)expr`
+        if (k == TokenKind.LParen && this.LooksLikeCast()) {
+            this.Advance(); // '('
+            int targetType = this.ParseType();
+            this.Expect(TokenKind.RParen, "in cast expression");
+            int operand = this.ParseUnary();
+            return this.AllocChildNode(AstKind.Cast, SourceSpan.Merge(tok.Location, this.Arena.GetNode(operand).Span), targetType, operand);
+        }
+
+        // Standard prefix unary operators
+        if (k == TokenKind.Plus || k == TokenKind.Minus || k == TokenKind.Bang ||
+            k == TokenKind.Tilde || k == TokenKind.PlusPlus || k == TokenKind.MinusMinus ||
+            k == TokenKind.Amp || k == TokenKind.Star) {
+            this.Advance();
+            int operand = this.ParseUnary();
+            return this.AllocOpNode(AstKind.Unary, SourceSpan.Merge(tok.Location, this.Arena.GetNode(operand).Span), k, operand, -1);
+        }
+
+        return this.ParsePostfix();
+    }
+
+    private int ParsePostfix() {
+        int expr = this.ParsePrimary();
+
+        while (true) {
+            TokenKind k = this.Peek(0).Kind;
+
+            // Member access: `a.b` or `a?.b`
+            if (k == TokenKind.Dot || k == TokenKind.QuestionDot) {
+                TokenKind op = this.Advance().Kind;
+                // Null-conditional indexing `a?[i]`
+                if (op == TokenKind.QuestionDot && this.At(TokenKind.LBracket)) {
+                    List<int> qIdx = this.ParseBracketArgs();
+                    SourceSpan sp = SourceSpan.Merge(this.Arena.GetNode(expr).Span, this.Previous().Location);
+                    AstNode idxNode = new AstNode(AstKind.IndexAccess, sp);
+                    idxNode.A = expr;
+                    idxNode.Op = TokenKind.QuestionDot;
+                    expr = this.Arena.AllocNodeWithChildren(idxNode, qIdx);
+                    continue;
+                }
+                int memberName = this.ExpectIdentName("after '.'");
+                SourceSpan mSpan = SourceSpan.Merge(this.Arena.GetNode(expr).Span, this.Previous().Location);
+                AstNode mem = new AstNode(AstKind.MemberAccess, mSpan);
+                mem.A = expr;
+                mem.NameId = memberName;
+                mem.Op = op;
+                expr = this.Arena.AllocNode(mem);
+                continue;
+            }
+
+            // Generic call disambiguation: `Foo<int>(x)` or `obj.Bar<T>(x)`
+            if (k == TokenKind.Less && this.CanBeGenericCallArgs()) {
+                SourceSpan taStart = this.Advance().Location; // '<'
+                List<int> targs = new List<int>();
+                while (!this.AtTypeClose() && !this.At(TokenKind.Eof)) {
+                    targs.Add(this.ParseType());
+                    if (!this.Match(TokenKind.Comma)) { break; }
+                }
+                this.MatchTypeClose();
+                int taNode = this.AllocNodeList(targs, SourceSpan.Merge(taStart, this.Previous().Location));
+                if (this.At(TokenKind.LParen)) {
+                    List<int> args = this.ParseArgList();
+                    AstNode call = new AstNode(AstKind.Call, SourceSpan.Merge(this.Arena.GetNode(expr).Span, this.Previous().Location));
+                    call.A = expr;
+                    call.B = taNode;
+                    expr = this.Arena.AllocNodeWithChildren(call, args);
+                } else {
+                    AstNode call = new AstNode(AstKind.Call, SourceSpan.Merge(this.Arena.GetNode(expr).Span, this.Previous().Location));
+                    call.A = expr;
+                    call.B = taNode;
+                    expr = this.Arena.AllocNode(call);
+                }
+                continue;
+            }
+
+            // Function / method call: `f(a, b)`
+            if (k == TokenKind.LParen) {
+                List<int> args = this.ParseArgList();
+                AstNode call = new AstNode(AstKind.Call, SourceSpan.Merge(this.Arena.GetNode(expr).Span, this.Previous().Location));
+                call.A = expr;
+                expr = this.Arena.AllocNodeWithChildren(call, args);
+                continue;
+            }
+
+            // Indexing: `a[i]`
+            if (k == TokenKind.LBracket) {
+                List<int> idxArgs = this.ParseBracketArgs();
+                AstNode idx = new AstNode(AstKind.IndexAccess, SourceSpan.Merge(this.Arena.GetNode(expr).Span, this.Previous().Location));
+                idx.A = expr;
+                idx.Op = TokenKind.LBracket;
+                expr = this.Arena.AllocNodeWithChildren(idx, idxArgs);
+                continue;
+            }
+
+            // Postfix ++ / --
+            if (k == TokenKind.PlusPlus || k == TokenKind.MinusMinus) {
+                this.Advance();
+                AstNode post = new AstNode(AstKind.Unary, SourceSpan.Merge(this.Arena.GetNode(expr).Span, this.Previous().Location));
+                post.Op = k;
+                post.Flags = AstFlags.Postfix();
+                post.A = expr;
+                expr = this.Arena.AllocNode(post);
+                continue;
+            }
+
+            break;
+        }
+
+        return expr;
+    }
+
+    private int ParsePrimary() {
+        Token tok = this.Peek(0);
+        TokenKind k = tok.Kind;
+
+        if (k == TokenKind.IntLit) {
+            this.Advance();
+            AstNode n = new AstNode(AstKind.LitInt, tok.Location);
+            n.IntVal = tok.IntVal;
+            n.NameId = tok.TextId;
+            n.Flags = tok.Flags;
+            return this.Arena.AllocNode(n);
+        }
+        if (k == TokenKind.FloatLit || k == TokenKind.DecimalLit) {
+            this.Advance();
+            AstNode n = new AstNode(AstKind.LitFloat, tok.Location);
+            n.FloatVal = tok.FloatVal;
+            n.NameId = tok.TextId;
+            n.Flags = tok.Flags;
+            return this.Arena.AllocNode(n);
+        }
+        if (k == TokenKind.KwTrue || k == TokenKind.KwFalse) {
+            this.Advance();
+            AstNode n = new AstNode(AstKind.LitBool, tok.Location);
+            n.IntVal = k == TokenKind.KwTrue ? 1L : 0L;
+            return this.Arena.AllocNode(n);
+        }
+        if (k == TokenKind.CharLit) {
+            this.Advance();
+            AstNode n = new AstNode(AstKind.LitChar, tok.Location);
+            n.IntVal = tok.IntVal;
+            n.Flags = tok.Flags;
+            return this.Arena.AllocNode(n);
+        }
+        if (k == TokenKind.StringLit) {
+            this.Advance();
+            AstNode n = new AstNode(AstKind.LitString, tok.Location);
+            n.NameId = tok.TextId;
+            n.Flags = tok.Flags;
+            return this.Arena.AllocNode(n);
+        }
+        if (k == TokenKind.InterpStart) {
+            return this.ParseInterpString();
+        }
+        if (k == TokenKind.KwNull) {
+            this.Advance();
+            return this.Arena.AllocNode(AstKind.LitNull, tok.Location);
+        }
+        if (k == TokenKind.KwThis) {
+            this.Advance();
+            return this.Arena.AllocNode(AstKind.ThisExpr, tok.Location);
+        }
+        if (k == TokenKind.KwBase) {
+            this.Advance();
+            return this.Arena.AllocNode(AstKind.BaseExpr, tok.Location);
+        }
+        if (k == TokenKind.KwNew) {
+            return this.ParseNewExpr();
+        }
+        if (k == TokenKind.KwSizeof || k == TokenKind.KwTypeof) {
+            this.Advance();
+            this.Expect(TokenKind.LParen, "after type query operator");
+            int ty = this.ParseType();
+            this.Expect(TokenKind.RParen, "after type query operand");
+            AstKind qk = k == TokenKind.KwSizeof ? AstKind.SizeOf : AstKind.TypeOf;
+            return this.AllocChildNode(qk, SourceSpan.Merge(tok.Location, this.Previous().Location), ty, -1);
+        }
+        if (this.AtIdentText(this.symNameof) && this.Peek(1).Kind == TokenKind.LParen) {
+            this.Advance();
+            this.Advance(); // '('
+            int inner = this.ParseExpr();
+            this.Expect(TokenKind.RParen, "after nameof argument");
+            return this.AllocChildNode(AstKind.NameOf, SourceSpan.Merge(tok.Location, this.Previous().Location), inner, -1);
+        }
+        if (k == TokenKind.KwDefault) {
+            this.Advance();
+            int ty = -1;
+            if (this.Match(TokenKind.LParen)) {
+                ty = this.ParseType();
+                this.Expect(TokenKind.RParen, "after default type");
+            }
+            return this.AllocChildNode(AstKind.DefaultExpr, SourceSpan.Merge(tok.Location, this.Previous().Location), ty, -1);
+        }
+        if (k == TokenKind.KwStackalloc) {
+            this.Advance();
+            int elemTy = this.ParseType();
+            int countExpr = -1;
+            if (this.Match(TokenKind.LBracket)) {
+                countExpr = this.ParseExpr();
+                this.Expect(TokenKind.RBracket, "after stackalloc length");
+            }
+            return this.AllocChildNode(AstKind.StackAllocExpr, SourceSpan.Merge(tok.Location, this.Previous().Location), elemTy, countExpr);
+        }
+
+        // Parenthesized expression or tuple `(a, b)`
+        if (k == TokenKind.LParen) {
+            this.Advance();
+            int first = this.ParseExpr();
+            if (this.Match(TokenKind.Comma)) {
+                List<int> elems = new List<int>();
+                elems.Add(first);
+                while (!this.At(TokenKind.RParen) && !this.At(TokenKind.Eof)) {
+                    elems.Add(this.ParseExpr());
+                    if (!this.Match(TokenKind.Comma)) { break; }
+                }
+                this.Expect(TokenKind.RParen, "to close tuple expression");
+                AstNode tup = new AstNode(AstKind.TupleExpr, SourceSpan.Merge(tok.Location, this.Previous().Location));
+                return this.Arena.AllocNodeWithChildren(tup, elems);
+            }
+            this.Expect(TokenKind.RParen, "after parenthesized expression");
+            return first;
+        }
+
+        // Array initializer `{ a, b, c }`
+        if (k == TokenKind.LBrace) {
+            return this.ParseBraceInit();
+        }
+
+        // Primitive type static access e.g. `string.IsNullOrEmpty(...)`, `int.MaxValue`
+        if (TokenTable.IsPrimitiveType(k)) {
+            this.Advance();
+            AstNode id = new AstNode(AstKind.Ident, tok.Location);
+            id.NameId = tok.TextId;
+            id.Op = k;
+            return this.Arena.AllocNode(id);
+        }
+
+        // Identifier (or contextual keyword used as identifier)
+        if (TokenTable.IsContextualIdent(k)) {
+            this.Advance();
+            AstNode id = new AstNode(AstKind.Ident, tok.Location);
+            id.NameId = tok.TextId;
+            return this.Arena.AllocNode(id);
+        }
+
+        this.ReportError("P0020", "unexpected token " + TokenTable.KindName(k) + " in expression", tok.Location);
+        if (!this.At(TokenKind.Eof) && !this.At(TokenKind.Semicolon) && !this.At(TokenKind.RBrace) && !this.At(TokenKind.RParen)) {
+            this.Advance();
+        }
+        return this.Arena.AllocNode(AstKind.ErrorNode, tok.Location);
+    }
+
+    // ---- Specialized primary parsers ----
+
+    private int ParseNewExpr() {
+        SourceSpan start = this.Advance().Location; // 'new'
+
+        // Implicit array: `new[] { 1, 2 }`
+        if (this.At(TokenKind.LBracket)) {
+            this.Advance();
+            this.Expect(TokenKind.RBracket, "in implicit array creation");
+            List<int> elems = this.ParseBraceInitList();
+            AstNode arr = new AstNode(AstKind.NewArray, SourceSpan.Merge(start, this.Previous().Location));
+            arr.A = -1;
+            arr.B = -1;
+            return this.Arena.AllocNodeWithChildren(arr, elems);
+        }
+
+        // Target-typed `new(...)`
+        if (this.At(TokenKind.LParen)) {
+            List<int> args = this.ParseArgList();
+            int initNode = this.At(TokenKind.LBrace) ? this.ParseBraceInit() : -1;
+            AstNode obj = new AstNode(AstKind.NewObj, SourceSpan.Merge(start, this.Previous().Location));
+            obj.A = -1;
+            obj.B = initNode;
+            return this.Arena.AllocNodeWithChildren(obj, args);
+        }
+
+        // Parse base type + optional generic args via shared ParseBaseType()
+        SourceSpan tStart = this.Peek(0).Location;
+        int baseType = this.ParseBaseType();
+
+        // Array creation: `new T[n]` or `new T[] { ... }`
+        if (this.Match(TokenKind.LBracket)) {
+            int sizeExpr = -1;
+            if (!this.At(TokenKind.RBracket)) {
+                sizeExpr = this.ParseExpr();
+            }
+            this.Expect(TokenKind.RBracket, "after array size");
+            // Optional trailing jagged brackets `[][]`
+            while (this.At(TokenKind.LBracket) && this.Peek(1).Kind == TokenKind.RBracket) {
+                this.Advance();
+                this.Advance();
+                AstNode innerArr = new AstNode(AstKind.TypeArray, SourceSpan.Merge(tStart, this.Previous().Location));
+                innerArr.A = baseType;
+                innerArr.IntVal = 1L;
+                baseType = this.Arena.AllocNode(innerArr);
+            }
+            List<int> initElems = this.At(TokenKind.LBrace) ? this.ParseBraceInitList() : new List<int>();
+            AstNode na = new AstNode(AstKind.NewArray, SourceSpan.Merge(start, this.Previous().Location));
+            na.A = baseType;
+            na.B = sizeExpr;
+            return this.Arena.AllocNodeWithChildren(na, initElems);
+        }
+
+        // Object creation: `new T(...)` and/or `new T { ... }`
+        List<int> ctorArgs = this.At(TokenKind.LParen) ? this.ParseArgList() : new List<int>();
+        int objInit = this.At(TokenKind.LBrace) ? this.ParseBraceInit() : -1;
+        AstNode no = new AstNode(AstKind.NewObj, SourceSpan.Merge(start, this.Previous().Location));
+        no.A = baseType;
+        no.B = objInit;
+        return this.Arena.AllocNodeWithChildren(no, ctorArgs);
+    }
+
+    private int ParseBraceInit() {
+        SourceSpan start = this.Peek(0).Location;
+        List<int> elems = this.ParseBraceInitList();
+        AstNode arr = new AstNode(AstKind.ArrayInit, SourceSpan.Merge(start, this.Previous().Location));
+        return this.Arena.AllocNodeWithChildren(arr, elems);
+    }
+
+    private List<int> ParseBraceInitList() {
+        List<int> elems = new List<int>();
+        this.Expect(TokenKind.LBrace, "for initializer list");
+        while (!this.At(TokenKind.RBrace) && !this.At(TokenKind.Eof)) {
+            elems.Add(this.ParseExpr());
+            if (!this.Match(TokenKind.Comma)) { break; }
+        }
+        this.Expect(TokenKind.RBrace, "to close initializer list");
+        return elems;
+    }
+
+    private int ParseInterpString() {
+        Token first = this.Advance(); // InterpStart
+        List<int> parts = new List<int>();
+
+        if (first.TextId > 0) {
+            AstNode s0 = new AstNode(AstKind.LitString, first.Location);
+            s0.NameId = first.TextId;
+            parts.Add(this.Arena.AllocNode(s0));
+        }
+
+        while (!this.At(TokenKind.Eof)) {
+            int expr = this.ParseExpr();
+            if (this.At(TokenKind.InterpFmt)) {
+                Token fmt = this.Advance();
+                AstNode en = this.Arena.GetNode(expr);
+                // Attach format string node right after expression if present
+                parts.Add(expr);
+                AstNode fn = new AstNode(AstKind.LitString, fmt.Location);
+                fn.NameId = fmt.TextId;
+                fn.Flags = TokenFlags.HasEscapes();
+                parts.Add(this.Arena.AllocNode(fn));
+                // Keep `en` referenced cleanly
+                if (en.Kind == AstKind.ErrorNode) { break; }
+            } else {
+                parts.Add(expr);
+            }
+
+            if (this.At(TokenKind.InterpMid)) {
+                Token mid = this.Advance();
+                if (mid.TextId > 0) {
+                    AstNode sm = new AstNode(AstKind.LitString, mid.Location);
+                    sm.NameId = mid.TextId;
+                    parts.Add(this.Arena.AllocNode(sm));
+                }
+            } else if (this.At(TokenKind.InterpEnd)) {
+                Token endTok = this.Advance();
+                if (endTok.TextId > 0) {
+                    AstNode se = new AstNode(AstKind.LitString, endTok.Location);
+                    se.NameId = endTok.TextId;
+                    parts.Add(this.Arena.AllocNode(se));
+                }
+                break;
+            } else {
+                this.ReportError("P0021", "expected end of interpolated string expression", this.Peek(0).Location);
+                break;
+            }
+        }
+
+        AstNode interp = new AstNode(AstKind.InterpString, SourceSpan.Merge(first.Location, this.Previous().Location));
+        return this.Arena.AllocNodeWithChildren(interp, parts);
+    }
+
+    private int ParseLambda() {
+        SourceSpan start = this.Peek(0).Location;
+        int flags = 0;
+        if (this.Match(TokenKind.KwAsync)) {
+            flags = AstFlags.Async();
+        }
+        List<int> parms = new List<int>();
+        if (this.Match(TokenKind.LParen)) {
+            if (!this.At(TokenKind.RParen)) {
+                while (!this.At(TokenKind.Eof)) {
+                    SourceSpan pStart = this.Peek(0).Location;
+                    int pType = -1;
+                    int pName = 0;
+                    // Either `(int x)` or `(x)`
+                    if (this.At(TokenKind.Ident) && (this.Peek(1).Kind == TokenKind.Comma || this.Peek(1).Kind == TokenKind.RParen)) {
+                        pName = this.Advance().TextId;
+                    } else {
+                        pType = this.ParseType();
+                        pName = this.ExpectIdentName("in lambda parameter");
+                    }
+                    AstNode pn = new AstNode(AstKind.ParamDecl, SourceSpan.Merge(pStart, this.Previous().Location));
+                    pn.NameId = pName;
+                    pn.A = pType;
+                    parms.Add(this.Arena.AllocNode(pn));
+                    if (!this.Match(TokenKind.Comma)) { break; }
+                }
+            }
+            this.Expect(TokenKind.RParen, "after lambda parameters");
+        } else {
+            Token pTok = this.Advance();
+            AstNode pn = new AstNode(AstKind.ParamDecl, pTok.Location);
+            pn.NameId = pTok.TextId;
+            parms.Add(this.Arena.AllocNode(pn));
+        }
+
+        this.Expect(TokenKind.Arrow, "in lambda expression");
+        int body = this.At(TokenKind.LBrace) ? this.ParseBlock() : this.ParseExpr();
+        AstNode lam = new AstNode(AstKind.LambdaExpr, SourceSpan.Merge(start, this.Previous().Location));
+        lam.Flags = flags;
+        lam.A = body;
+        return this.Arena.AllocNodeWithChildren(lam, parms);
+    }
+
+    private List<int> ParseArgList() {
+        List<int> args = new List<int>();
+        this.Expect(TokenKind.LParen, "for argument list");
+        if (!this.At(TokenKind.RParen)) {
+            while (!this.At(TokenKind.Eof)) {
+                // Named argument `name: expr` -> parse expr cleanly
+                if (this.At(TokenKind.Ident) && this.Peek(1).Kind == TokenKind.Colon) {
+                    this.Advance();
+                    this.Advance();
+                }
+                args.Add(this.ParseExpr());
+                if (!this.Match(TokenKind.Comma)) { break; }
+            }
+        }
+        this.Expect(TokenKind.RParen, "after argument list");
+        return args;
+    }
+
+    private List<int> ParseBracketArgs() {
+        List<int> args = new List<int>();
+        this.Expect(TokenKind.LBracket, "for index expression");
+        if (!this.At(TokenKind.RBracket)) {
+            while (!this.At(TokenKind.Eof)) {
+                args.Add(this.ParseExpr());
+                if (!this.Match(TokenKind.Comma)) { break; }
+            }
+        }
+        this.Expect(TokenKind.RBracket, "after index expression");
+        return args;
+    }
+
+    // ---- Pure token-level disambiguators ----
+
+    private bool LooksLikeLambda() {
+        int i = 0;
+        if (this.Peek(0).Kind == TokenKind.KwAsync) {
+            i = 1;
+        }
+        TokenKind k = this.Peek(i).Kind;
+        if (TokenTable.IsContextualIdent(k) && this.Peek(i + 1).Kind == TokenKind.Arrow) {
+            return true;
+        }
+        if (k == TokenKind.LParen) {
+            int depth = 1;
+            int j = i + 1;
+            while (depth > 0) {
+                TokenKind tk = this.Peek(j).Kind;
+                if (tk == TokenKind.Eof) { return false; }
+                if (tk == TokenKind.LParen) { depth = depth + 1; }
+                else if (tk == TokenKind.RParen) { depth = depth - 1; }
+                j = j + 1;
+            }
+            return this.Peek(j).Kind == TokenKind.Arrow;
+        }
+        return false;
+    }
+
+    private bool LooksLikeCast() {
+        if (this.Peek(0).Kind != TokenKind.LParen) { return false; }
+        int i = 1;
+        TokenKind k1 = this.Peek(1).Kind;
+        bool isUnambiguousType = false;
+
+        if (TokenTable.IsPrimitiveType(k1)) {
+            isUnambiguousType = true;
+            i = 2;
+        } else if (k1 == TokenKind.Ident) {
+            i = 2;
+            while (this.Peek(i).Kind == TokenKind.Dot && this.Peek(i + 1).Kind == TokenKind.Ident) {
+                i = i + 2;
+            }
+        } else {
+            return false;
+        }
+
+        if (this.Peek(i).Kind == TokenKind.Less) {
+            int closeOff = this.ScanGenericCloseOffset(i);
+            if (closeOff < 0) { return false; }
+            isUnambiguousType = true;
+            i = closeOff;
+        }
+
+        while (true) {
+            TokenKind mk = this.Peek(i).Kind;
+            if (mk == TokenKind.Question || mk == TokenKind.Star) {
+                isUnambiguousType = true;
+                i = i + 1;
+            } else if (mk == TokenKind.LBracket && this.Peek(i + 1).Kind == TokenKind.RBracket) {
+                isUnambiguousType = true;
+                i = i + 2;
+            } else {
+                break;
+            }
+        }
+
+        if (this.Peek(i).Kind != TokenKind.RParen) { return false; }
+        TokenKind after = this.Peek(i + 1).Kind;
+        if (isUnambiguousType) {
+            return this.CanStartExpr(after);
+        }
+        // For `(Ident)expr`, only treat as cast when followed by an unambiguous unary primary
+        // (so `(a) - b` and `(a) * b` remain binary expressions).
+        return after == TokenKind.Ident || after == TokenKind.IntLit || after == TokenKind.FloatLit ||
+               after == TokenKind.DecimalLit || after == TokenKind.StringLit || after == TokenKind.CharLit ||
+               after == TokenKind.InterpStart || after == TokenKind.KwTrue || after == TokenKind.KwFalse ||
+               after == TokenKind.KwNull || after == TokenKind.KwThis || after == TokenKind.KwBase ||
+               after == TokenKind.KwNew || after == TokenKind.KwTypeof || after == TokenKind.KwSizeof ||
+               after == TokenKind.KwDefault || after == TokenKind.KwAwait || after == TokenKind.LParen ||
+               after == TokenKind.Bang || after == TokenKind.Tilde;
+    }
+
+    // ECMA-334 generic call disambiguation: `Foo<T>(...)` vs `a < b && c > d`.
+    private bool CanBeGenericCallArgs() {
+        int closeOff = this.ScanGenericCloseOffset(0);
+        if (closeOff < 0) { return false; }
+        TokenKind after = this.Peek(closeOff).Kind;
+        switch (after) {
+            case TokenKind.LParen:
+            case TokenKind.RParen:
+            case TokenKind.RBracket:
+            case TokenKind.RBrace:
+            case TokenKind.Colon:
+            case TokenKind.Semicolon:
+            case TokenKind.Comma:
+            case TokenKind.Dot:
+            case TokenKind.QuestionDot:
+            case TokenKind.EqEq:
+            case TokenKind.BangEq:
+            case TokenKind.AmpAmp:
+            case TokenKind.PipePipe:
+            case TokenKind.QuestionQuestion:
+            case TokenKind.KwIs:
+            case TokenKind.KwAs:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private bool CanStartExpr(TokenKind k) {
+        switch (k) {
+            case TokenKind.IntLit:
+            case TokenKind.FloatLit:
+            case TokenKind.DecimalLit:
+            case TokenKind.StringLit:
+            case TokenKind.CharLit:
+            case TokenKind.InterpStart:
+            case TokenKind.Ident:
+            case TokenKind.KwTrue:
+            case TokenKind.KwFalse:
+            case TokenKind.KwNull:
+            case TokenKind.KwThis:
+            case TokenKind.KwBase:
+            case TokenKind.KwNew:
+            case TokenKind.KwAwait:
+            case TokenKind.KwAsync:
+            case TokenKind.KwTypeof:
+            case TokenKind.KwSizeof:
+            case TokenKind.KwDefault:
+            case TokenKind.KwStackalloc:
+            case TokenKind.KwRef:
+            case TokenKind.KwOut:
+            case TokenKind.KwIn:
+            case TokenKind.LParen:
+            case TokenKind.LBrace:
+            case TokenKind.Plus:
+            case TokenKind.Minus:
+            case TokenKind.Bang:
+            case TokenKind.Tilde:
+            case TokenKind.PlusPlus:
+            case TokenKind.MinusMinus:
+            case TokenKind.Amp:
+            case TokenKind.Star:
+            case TokenKind.DotDot:
+                return true;
+            default:
+                return TokenTable.IsPrimitiveType(k) || TokenTable.IsContextualIdent(k);
+        }
+    }
+}

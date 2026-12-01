@@ -1,0 +1,1154 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+
+namespace Zan.Compiler.Frontend;
+
+// Interpolation frame tracking nested braces/parens/brackets/ternaries inside $"...{expr}...".
+public struct InterpFrame {
+    public int BraceDepth;
+    public int ParenDepth;
+    public int BracketDepth;
+    public int TernaryDepth;
+    public int IsVerbatim;
+
+    public InterpFrame(int isVerbatim) {
+        this.BraceDepth = 0;
+        this.ParenDepth = 0;
+        this.BracketDepth = 0;
+        this.TernaryDepth = 0;
+        this.IsVerbatim = isVerbatim;
+    }
+}
+
+public class Lexer {
+    private int fileId;
+    private string src;
+    private int len;
+    private int pos;
+    private bool atLineStart;
+
+    private StringInterner interner;
+    private DiagEngine diag;
+    private Dictionary<string, bool> defines;
+
+    // Preprocessor conditional frame bits:
+    // bit 0 (1): parent active
+    // bit 1 (2): current branch active
+    // bit 2 (4): any branch taken so far
+    // bit 3 (8): #else seen
+    private List<int> condStack;
+    private List<InterpFrame> interpStack;
+
+    public bool EmitDocComments;
+
+    public Lexer(int fileId, string source, StringInterner interner, DiagEngine diag, TargetSpec target) {
+        this.fileId = fileId;
+        this.src = source != null ? source : "";
+        this.len = this.src.Length;
+        this.pos = 0;
+        this.atLineStart = true;
+        this.interner = interner;
+        this.diag = diag;
+        this.defines = new Dictionary<string, bool>();
+        this.condStack = new List<int>();
+        this.interpStack = new List<InterpFrame>();
+        this.EmitDocComments = false;
+
+        if (target != null) {
+            List<string> defs = target.DefaultDefines();
+            for (int i = 0; i < defs.Count; i = i + 1) {
+                this.Define(defs[i]);
+            }
+        }
+    }
+
+    public void Define(string name) {
+        if (name == null || name.Length == 0) { return; }
+        this.defines[name] = true;
+    }
+
+    public void Undef(string name) {
+        if (name == null || name.Length == 0) { return; }
+        this.defines.Remove(name);
+    }
+
+    public bool IsDefined(string name) {
+        if (name == null || name.Length == 0) { return false; }
+        return this.defines.ContainsKey(name);
+    }
+
+    private int PeekByte(int offset) {
+        int idx = this.pos + offset;
+        if (idx < 0 || idx >= this.len) { return 0; }
+        return this.src[idx] & 255;
+    }
+
+    private bool AtEnd() {
+        return this.pos >= this.len;
+    }
+
+    private int AdvanceByte() {
+        if (this.pos >= this.len) { return 0; }
+        int ch = this.src[this.pos] & 255;
+        this.pos = this.pos + 1;
+        if (ch == 10) {
+            this.atLineStart = true;
+        } else if (ch != 32 && ch != 9 && ch != 13) {
+            this.atLineStart = false;
+        }
+        return ch;
+    }
+
+    private SourceSpan MakeSpan(int start, int end) {
+        return new SourceSpan(this.fileId, start, end - start);
+    }
+
+    private bool IsPpActive() {
+        if (this.condStack.Count == 0) { return true; }
+        return (this.condStack[this.condStack.Count - 1] & 2) != 0;
+    }
+
+    private static bool IsDigit(int ch) {
+        return ch >= 48 && ch <= 57;
+    }
+
+    private static bool IsHexDigit(int ch) {
+        return (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 70) || (ch >= 97 && ch <= 102);
+    }
+
+    private static int HexVal(int ch) {
+        if (ch >= 48 && ch <= 57) { return ch - 48; }
+        if (ch >= 65 && ch <= 70) { return 10 + (ch - 65); }
+        if (ch >= 97 && ch <= 102) { return 10 + (ch - 97); }
+        return -1;
+    }
+
+    private static bool IsIdentStart(int ch) {
+        return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 || ch >= 128;
+    }
+
+    private static bool IsIdentPart(int ch) {
+        return Lexer.IsIdentStart(ch) || Lexer.IsDigit(ch);
+    }
+
+    public List<Token> Tokenize() {
+        List<Token> tokens = new List<Token>();
+
+        // Skip UTF-8 BOM if present at start of file.
+        if (this.len >= 3 && this.PeekByte(0) == 239 && this.PeekByte(1) == 187 && this.PeekByte(2) == 191) {
+            this.pos = 3;
+        }
+
+        while (!this.AtEnd()) {
+            this.SkipWhitespaceAndComments(tokens);
+            if (this.AtEnd()) { break; }
+
+            int ch = this.PeekByte(0);
+
+            // Preprocessor directive at line start.
+            if (ch == 35 && this.atLineStart) {
+                this.HandlePreprocessorDirective();
+                continue;
+            }
+
+            // Inside inactive #if branch: skip until next newline/directive.
+            if (!this.IsPpActive()) {
+                this.SkipInactiveLine();
+                continue;
+            }
+
+            Token tok = this.LexNextToken();
+            if (tok.Kind != TokenKind.Invalid) {
+                tokens.Add(tok);
+            }
+        }
+
+        if (this.condStack.Count > 0) {
+            this.diag.Error("L0010", "unterminated #if preprocessor directive", this.MakeSpan(this.len, this.len));
+        }
+
+        tokens.Add(Token.Simple(TokenKind.Eof, this.MakeSpan(this.pos, this.pos)));
+        return tokens;
+    }
+
+    private void SkipInactiveLine() {
+        while (!this.AtEnd()) {
+            int ch = this.AdvanceByte();
+            if (ch == 10) {
+                return;
+            }
+        }
+    }
+
+    private void SkipWhitespaceAndComments(List<Token> tokens) {
+        while (!this.AtEnd()) {
+            int ch = this.PeekByte(0);
+            if (ch == 32 || ch == 9 || ch == 13 || ch == 10) {
+                this.AdvanceByte();
+                continue;
+            }
+            if (ch == 47 && this.PeekByte(1) == 47) {
+                int start = this.pos;
+                bool isDoc = this.PeekByte(2) == 47 && this.PeekByte(3) != 47;
+                this.pos = this.pos + 2;
+                if (isDoc) { this.pos = this.pos + 1; }
+                int contentStart = this.pos;
+                while (!this.AtEnd() && this.PeekByte(0) != 10) {
+                    this.pos = this.pos + 1;
+                }
+                int contentEnd = this.pos;
+                if (contentEnd > contentStart && (this.src[contentEnd - 1] & 255) == 13) {
+                    contentEnd = contentEnd - 1;
+                }
+                if (isDoc && this.EmitDocComments && this.IsPpActive()) {
+                    int tid = this.interner.Intern(this.src.Substring(contentStart, contentEnd - contentStart));
+                    tokens.Add(Token.WithText(TokenKind.DocComment, this.MakeSpan(start, this.pos), tid));
+                }
+                continue;
+            }
+            if (ch == 47 && this.PeekByte(1) == 42) {
+                this.SkipBlockComment();
+                continue;
+            }
+            break;
+        }
+    }
+
+    private void SkipBlockComment() {
+        int start = this.pos;
+        this.pos = this.pos + 2;
+        this.atLineStart = false;
+        int depth = 1;
+        while (!this.AtEnd() && depth > 0) {
+            int c0 = this.PeekByte(0);
+            int c1 = this.PeekByte(1);
+            if (c0 == 47 && c1 == 42) {
+                depth = depth + 1;
+                this.pos = this.pos + 2;
+                this.atLineStart = false;
+            } else if (c0 == 42 && c1 == 47) {
+                depth = depth - 1;
+                this.pos = this.pos + 2;
+                this.atLineStart = false;
+            } else {
+                this.AdvanceByte();
+            }
+        }
+        if (depth > 0 && this.IsPpActive()) {
+            this.diag.Error("L0001", "unterminated block comment", this.MakeSpan(start, this.pos));
+        }
+    }
+
+    // ---- Preprocessor ----
+
+    private void HandlePreprocessorDirective() {
+        int start = this.pos;
+        this.pos = this.pos + 1; // skip '#'
+        this.atLineStart = false;
+        this.SkipPpSpaces();
+
+        int wordStart = this.pos;
+        while (!this.AtEnd() && Lexer.IsIdentPart(this.PeekByte(0))) {
+            this.pos = this.pos + 1;
+        }
+        string directive = this.src.Substring(wordStart, this.pos - wordStart);
+        this.SkipPpSpaces();
+
+        if (directive == "if") {
+            bool parentActive = this.IsPpActive();
+            bool cond = parentActive && this.EvalPpOr();
+            int frame = (parentActive ? 1 : 0) | (cond ? 2 : 0) | (cond ? 4 : 0);
+            this.condStack.Add(frame);
+            this.SkipToEol();
+            return;
+        }
+        if (directive == "elif") {
+            if (this.condStack.Count == 0) {
+                this.diag.Error("L0011", "#elif without matching #if", this.MakeSpan(start, this.pos));
+                this.SkipToEol();
+                return;
+            }
+            int idx = this.condStack.Count - 1;
+            int frame = this.condStack[idx];
+            if ((frame & 8) != 0) {
+                this.diag.Error("L0012", "#elif after #else", this.MakeSpan(start, this.pos));
+                this.SkipToEol();
+                return;
+            }
+            bool parentActive = (frame & 1) != 0;
+            bool alreadyTaken = (frame & 4) != 0;
+            bool cond = parentActive && !alreadyTaken && this.EvalPpOr();
+            int nextFrame = (parentActive ? 1 : 0) | (cond ? 2 : 0) | ((alreadyTaken || cond) ? 4 : 0);
+            this.condStack[idx] = nextFrame;
+            this.SkipToEol();
+            return;
+        }
+        if (directive == "else") {
+            if (this.condStack.Count == 0) {
+                this.diag.Error("L0013", "#else without matching #if", this.MakeSpan(start, this.pos));
+                this.SkipToEol();
+                return;
+            }
+            int idx = this.condStack.Count - 1;
+            int frame = this.condStack[idx];
+            if ((frame & 8) != 0) {
+                this.diag.Error("L0014", "duplicate #else directive", this.MakeSpan(start, this.pos));
+                this.SkipToEol();
+                return;
+            }
+            bool parentActive = (frame & 1) != 0;
+            bool alreadyTaken = (frame & 4) != 0;
+            bool active = parentActive && !alreadyTaken;
+            this.condStack[idx] = (parentActive ? 1 : 0) | (active ? 2 : 0) | 4 | 8;
+            this.SkipToEol();
+            return;
+        }
+        if (directive == "endif") {
+            if (this.condStack.Count == 0) {
+                this.diag.Error("L0015", "#endif without matching #if", this.MakeSpan(start, this.pos));
+            } else {
+                this.condStack.RemoveAt(this.condStack.Count - 1);
+            }
+            this.SkipToEol();
+            return;
+        }
+        if (directive == "define") {
+            if (this.IsPpActive()) {
+                string sym = this.ReadPpIdent();
+                if (sym.Length > 0) { this.Define(sym); }
+            }
+            this.SkipToEol();
+            return;
+        }
+        if (directive == "undef") {
+            if (this.IsPpActive()) {
+                string sym = this.ReadPpIdent();
+                if (sym.Length > 0) { this.Undef(sym); }
+            }
+            this.SkipToEol();
+            return;
+        }
+        if (directive == "error" || directive == "warning") {
+            int msgStart = this.pos;
+            this.SkipToEol();
+            if (this.IsPpActive()) {
+                string msg = this.src.Substring(msgStart, this.pos - msgStart).Trim();
+                if (directive == "error") {
+                    this.diag.Error("L0016", "#error: " + msg, this.MakeSpan(start, this.pos));
+                } else {
+                    this.diag.Warning("L0017", "#warning: " + msg, this.MakeSpan(start, this.pos));
+                }
+            }
+            return;
+        }
+        // #region, #endregion, #pragma, #line: ignore rest of line
+        this.SkipToEol();
+    }
+
+    private void SkipPpSpaces() {
+        while (!this.AtEnd()) {
+            int ch = this.PeekByte(0);
+            if (ch == 32 || ch == 9) {
+                this.pos = this.pos + 1;
+            } else if (ch == 47 && this.PeekByte(1) == 42) {
+                int end = this.pos + 2;
+                while (end + 1 < this.len && !((this.src[end] & 255) == 42 && (this.src[end + 1] & 255) == 47)) {
+                    if ((this.src[end] & 255) == 10) { break; }
+                    end = end + 1;
+                }
+                if (end + 1 < this.len && (this.src[end] & 255) == 42 && (this.src[end + 1] & 255) == 47) {
+                    this.pos = end + 2;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    private void SkipToEol() {
+        while (!this.AtEnd()) {
+            int ch = this.AdvanceByte();
+            if (ch == 10) { return; }
+        }
+    }
+
+    private string ReadPpIdent() {
+        this.SkipPpSpaces();
+        int start = this.pos;
+        while (!this.AtEnd() && Lexer.IsIdentPart(this.PeekByte(0))) {
+            this.pos = this.pos + 1;
+        }
+        return this.src.Substring(start, this.pos - start);
+    }
+
+    private bool EvalPpOr() {
+        bool lhs = this.EvalPpAnd();
+        while (true) {
+            this.SkipPpSpaces();
+            if (this.PeekByte(0) == 124 && this.PeekByte(1) == 124) {
+                this.pos = this.pos + 2;
+                bool rhs = this.EvalPpAnd();
+                lhs = lhs || rhs;
+            } else {
+                break;
+            }
+        }
+        return lhs;
+    }
+
+    private bool EvalPpAnd() {
+        bool lhs = this.EvalPpEq();
+        while (true) {
+            this.SkipPpSpaces();
+            if (this.PeekByte(0) == 38 && this.PeekByte(1) == 38) {
+                this.pos = this.pos + 2;
+                bool rhs = this.EvalPpEq();
+                lhs = lhs && rhs;
+            } else {
+                break;
+            }
+        }
+        return lhs;
+    }
+
+    private bool EvalPpEq() {
+        bool lhs = this.EvalPpUnary();
+        while (true) {
+            this.SkipPpSpaces();
+            if (this.PeekByte(0) == 61 && this.PeekByte(1) == 61) {
+                this.pos = this.pos + 2;
+                bool rhs = this.EvalPpUnary();
+                lhs = (lhs == rhs);
+            } else if (this.PeekByte(0) == 33 && this.PeekByte(1) == 61) {
+                this.pos = this.pos + 2;
+                bool rhs = this.EvalPpUnary();
+                lhs = (lhs != rhs);
+            } else {
+                break;
+            }
+        }
+        return lhs;
+    }
+
+    private bool EvalPpUnary() {
+        this.SkipPpSpaces();
+        if (this.PeekByte(0) == 33) {
+            this.pos = this.pos + 1;
+            return !this.EvalPpUnary();
+        }
+        return this.EvalPpPrimary();
+    }
+
+    private bool EvalPpPrimary() {
+        this.SkipPpSpaces();
+        int ch = this.PeekByte(0);
+        if (ch == 40) {
+            this.pos = this.pos + 1;
+            bool v = this.EvalPpOr();
+            this.SkipPpSpaces();
+            if (this.PeekByte(0) == 41) {
+                this.pos = this.pos + 1;
+            }
+            return v;
+        }
+        if (Lexer.IsIdentStart(ch)) {
+            string id = this.ReadPpIdent();
+            if (id == "true") { return true; }
+            if (id == "false") { return false; }
+            return this.IsDefined(id);
+        }
+        if (Lexer.IsDigit(ch)) {
+            int start = this.pos;
+            while (!this.AtEnd() && Lexer.IsDigit(this.PeekByte(0))) {
+                this.pos = this.pos + 1;
+            }
+            return this.src.Substring(start, this.pos - start) != "0";
+        }
+        return false;
+    }
+
+    // ---- Main token dispatch ----
+
+    private Token LexNextToken() {
+        int ch = this.PeekByte(0);
+
+        // Interpolated strings: $"...", $@"...", @$"..."
+        if (ch == 36 && this.PeekByte(1) == 34) {
+            return this.LexInterpolatedStart(false);
+        }
+        if ((ch == 36 && this.PeekByte(1) == 64 && this.PeekByte(2) == 34) ||
+            (ch == 64 && this.PeekByte(1) == 36 && this.PeekByte(2) == 34)) {
+            return this.LexInterpolatedStart(true);
+        }
+
+        // Verbatim string: @"..."
+        if (ch == 64 && this.PeekByte(1) == 34) {
+            return this.LexVerbatimString();
+        }
+
+        // Escaped identifier: @ident (e.g., @class)
+        if (ch == 64 && Lexer.IsIdentStart(this.PeekByte(1))) {
+            int start = this.pos;
+            this.AdvanceByte(); // '@'
+            int idStart = this.pos;
+            while (!this.AtEnd() && Lexer.IsIdentPart(this.PeekByte(0))) {
+                this.AdvanceByte();
+            }
+            int tid = this.interner.Intern(this.src.Substring(idStart, this.pos - idStart));
+            return Token.WithText(TokenKind.Ident, this.MakeSpan(start, this.pos), tid);
+        }
+
+        // Normal string literal
+        if (ch == 34) {
+            return this.LexString();
+        }
+
+        // Char literal
+        if (ch == 39) {
+            return this.LexChar();
+        }
+
+        // Number literal
+        if (Lexer.IsDigit(ch) || (ch == 46 && Lexer.IsDigit(this.PeekByte(1)))) {
+            return this.LexNumber();
+        }
+
+        // Identifier or keyword
+        if (Lexer.IsIdentStart(ch)) {
+            return this.LexIdentOrKeyword();
+        }
+
+        // Operators and punctuation (including interpolation delimiters)
+        return this.LexOperatorOrPunct();
+    }
+
+    private Token LexIdentOrKeyword() {
+        int start = this.pos;
+        while (!this.AtEnd() && Lexer.IsIdentPart(this.PeekByte(0))) {
+            this.AdvanceByte();
+        }
+        string text = this.src.Substring(start, this.pos - start);
+        TokenKind kind = TokenTable.LookupKeyword(text);
+        int tid = this.interner.Intern(text);
+        return Token.WithText(kind, this.MakeSpan(start, this.pos), tid);
+    }
+
+    // ---- Numeric literals ----
+
+    private Token LexNumber() {
+        int start = this.pos;
+        int flags = 0;
+
+        // Hex (0x), Binary (0b), Octal (0o)
+        if (this.PeekByte(0) == 48) {
+            int p1 = this.PeekByte(1);
+            if (p1 == 120 || p1 == 88) {
+                return this.LexRadixInt(start, 16, TokenFlags.Hex());
+            }
+            if (p1 == 98 || p1 == 66) {
+                return this.LexRadixInt(start, 2, TokenFlags.Binary());
+            }
+            if (p1 == 111 || p1 == 79) {
+                return this.LexRadixInt(start, 8, TokenFlags.Octal());
+            }
+        }
+
+        StringBuilder clean = new StringBuilder();
+        bool isFloat = false;
+        while (!this.AtEnd()) {
+            int c = this.PeekByte(0);
+            if (Lexer.IsDigit(c)) {
+                clean.Append(this.src.Substring(this.pos, 1));
+                this.AdvanceByte();
+            } else if (c == 95) {
+                this.AdvanceByte();
+            } else {
+                break;
+            }
+        }
+
+        // Fractional part: only consume '.' if followed by a digit (preserve 0..10 and 1.ToString())
+        if (this.PeekByte(0) == 46 && Lexer.IsDigit(this.PeekByte(1))) {
+            isFloat = true;
+            clean.Append(".");
+            this.AdvanceByte();
+            while (!this.AtEnd()) {
+                int c = this.PeekByte(0);
+                if (Lexer.IsDigit(c)) {
+                    clean.Append(this.src.Substring(this.pos, 1));
+                    this.AdvanceByte();
+                } else if (c == 95) {
+                    this.AdvanceByte();
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Exponent part
+        int expCh = this.PeekByte(0);
+        if (expCh == 101 || expCh == 69) {
+            isFloat = true;
+            clean.Append("e");
+            this.AdvanceByte();
+            int signCh = this.PeekByte(0);
+            if (signCh == 43 || signCh == 45) {
+                clean.Append(signCh == 43 ? "+" : "-");
+                this.AdvanceByte();
+            }
+            int expDigits = 0;
+            while (!this.AtEnd()) {
+                int c = this.PeekByte(0);
+                if (Lexer.IsDigit(c)) {
+                    clean.Append(this.src.Substring(this.pos, 1));
+                    this.AdvanceByte();
+                    expDigits = expDigits + 1;
+                } else if (c == 95) {
+                    this.AdvanceByte();
+                } else {
+                    break;
+                }
+            }
+            if (expDigits == 0) {
+                this.diag.Error("L0004", "invalid exponent in numeric literal", this.MakeSpan(start, this.pos));
+            }
+        }
+
+        // Suffixes: f/F, d/D, m/M for float/decimal; u/U, l/L for integers
+        int suf = this.PeekByte(0);
+        if (suf == 102 || suf == 70) {
+            isFloat = true;
+            flags = flags | TokenFlags.Float32();
+            this.AdvanceByte();
+        } else if (suf == 100 || suf == 68) {
+            isFloat = true;
+            this.AdvanceByte();
+        } else if (suf == 109 || suf == 77) {
+            this.AdvanceByte();
+            string numStr = clean.ToString();
+            int tid = this.interner.Intern(numStr);
+            double dv = Convert.ToDouble(numStr);
+            return new Token(TokenKind.DecimalLit, this.MakeSpan(start, this.pos), tid, 0L, dv, TokenFlags.Decimal());
+        } else if (!isFloat) {
+            flags = flags | this.LexIntSuffix();
+        }
+
+        string text = clean.ToString();
+        int textId = this.interner.Intern(text);
+        if (isFloat) {
+            double fval = Convert.ToDouble(text);
+            return new Token(TokenKind.FloatLit, this.MakeSpan(start, this.pos), textId, 0L, fval, flags);
+        }
+
+        long ival = this.ParseDecimalLong(text);
+        return new Token(TokenKind.IntLit, this.MakeSpan(start, this.pos), textId, ival, 0.0, flags);
+    }
+
+    private Token LexRadixInt(int start, int radix, int radixFlag) {
+        this.AdvanceByte(); // '0'
+        this.AdvanceByte(); // 'x'/'b'/'o'
+        long val = 0L;
+        int digits = 0;
+        while (!this.AtEnd()) {
+            int c = this.PeekByte(0);
+            if (c == 95) {
+                this.AdvanceByte();
+                continue;
+            }
+            int d = Lexer.HexVal(c);
+            if (d >= 0 && d < radix) {
+                val = (val * (long)radix) + (long)d;
+                digits = digits + 1;
+                this.AdvanceByte();
+            } else {
+                break;
+            }
+        }
+        if (digits == 0) {
+            this.diag.Error("L0005", "expected digits after numeric radix prefix", this.MakeSpan(start, this.pos));
+        }
+        int flags = radixFlag | this.LexIntSuffix();
+        int tid = this.interner.Intern(this.src.Substring(start, this.pos - start));
+        return new Token(TokenKind.IntLit, this.MakeSpan(start, this.pos), tid, val, 0.0, flags);
+    }
+
+    private int LexIntSuffix() {
+        int flags = 0;
+        int s0 = this.PeekByte(0);
+        int s1 = this.PeekByte(1);
+        if (s0 == 117 || s0 == 85) {
+            flags = flags | TokenFlags.Unsigned();
+            this.AdvanceByte();
+            if (s1 == 108 || s1 == 76) {
+                flags = flags | TokenFlags.Long();
+                this.AdvanceByte();
+            }
+        } else if (s0 == 108 || s0 == 76) {
+            flags = flags | TokenFlags.Long();
+            this.AdvanceByte();
+            if (s1 == 117 || s1 == 85) {
+                flags = flags | TokenFlags.Unsigned();
+                this.AdvanceByte();
+            }
+        }
+        return flags;
+    }
+
+    private long ParseDecimalLong(string text) {
+        long val = 0L;
+        for (int i = 0; i < text.Length; i = i + 1) {
+            int c = text[i] & 255;
+            if (c >= 48 && c <= 57) {
+                val = (val * 10L) + (long)(c - 48);
+            }
+        }
+        return val;
+    }
+
+    // ---- Character & String literals ----
+
+    private static void AppendUtf8(StringBuilder sb, int cp) {
+        byte[] buf = new byte[4];
+        if (cp < 0 || cp > 1114111) { cp = 65533; }
+        if (cp < 128) {
+            buf[0] = (byte)cp;
+            sb.Append(buf.ToStr(0, 1));
+        } else if (cp < 2048) {
+            buf[0] = (byte)(192 | (cp >> 6));
+            buf[1] = (byte)(128 | (cp & 63));
+            sb.Append(buf.ToStr(0, 2));
+        } else if (cp < 65536) {
+            buf[0] = (byte)(224 | (cp >> 12));
+            buf[1] = (byte)(128 | ((cp >> 6) & 63));
+            buf[2] = (byte)(128 | (cp & 63));
+            sb.Append(buf.ToStr(0, 3));
+        } else {
+            buf[0] = (byte)(240 | (cp >> 18));
+            buf[1] = (byte)(128 | ((cp >> 12) & 63));
+            buf[2] = (byte)(128 | ((cp >> 6) & 63));
+            buf[3] = (byte)(128 | (cp & 63));
+            sb.Append(buf.ToStr(0, 4));
+        }
+    }
+
+    private int ReadEscapeSequence(int escStart) {
+        if (this.AtEnd()) {
+            this.diag.Error("L0002", "unterminated escape sequence", this.MakeSpan(escStart, this.pos));
+            return 0;
+        }
+        int c = this.AdvanceByte();
+        switch (c) {
+            case 110: return 10;   // \n
+            case 114: return 13;   // \r
+            case 116: return 9;    // \t
+            case 92:  return 92;   // \\
+            case 39:  return 39;   // \'
+            case 34:  return 34;   // \"
+            case 48:  return 0;    // \0
+            case 97:  return 7;    // \a
+            case 98:  return 8;    // \b
+            case 102: return 12;   // \f
+            case 118: return 11;   // \v
+            case 120: {            // \xHH
+                int val = 0;
+                int count = 0;
+                while (count < 4 && !this.AtEnd() && Lexer.IsHexDigit(this.PeekByte(0))) {
+                    val = (val << 4) | Lexer.HexVal(this.AdvanceByte());
+                    count = count + 1;
+                }
+                if (count == 0) {
+                    this.diag.Error("L0003", "invalid \\x escape sequence", this.MakeSpan(escStart, this.pos));
+                }
+                return val;
+            }
+            case 117: {            // \uHHHH
+                int val = 0;
+                int count = 0;
+                while (count < 4 && !this.AtEnd() && Lexer.IsHexDigit(this.PeekByte(0))) {
+                    val = (val << 4) | Lexer.HexVal(this.AdvanceByte());
+                    count = count + 1;
+                }
+                if (count != 4) {
+                    this.diag.Error("L0003", "expected 4 hex digits after \\u", this.MakeSpan(escStart, this.pos));
+                }
+                return val;
+            }
+            default:
+                this.diag.Error("L0003", "unrecognized escape sequence", this.MakeSpan(escStart, this.pos));
+                return c;
+        }
+    }
+
+    private Token LexChar() {
+        int start = this.pos;
+        this.AdvanceByte(); // opening '\''
+        int val = 0;
+        int flags = 0;
+
+        if (this.AtEnd() || this.PeekByte(0) == 10) {
+            this.diag.Error("L0002", "unterminated character literal", this.MakeSpan(start, this.pos));
+            return new Token(TokenKind.CharLit, this.MakeSpan(start, this.pos), 0, 0L, 0.0, 0);
+        }
+
+        if (this.PeekByte(0) == 92) {
+            int escStart = this.pos;
+            this.AdvanceByte();
+            val = this.ReadEscapeSequence(escStart);
+            flags = TokenFlags.HasEscapes();
+        } else {
+            val = this.AdvanceByte();
+        }
+
+        if (this.PeekByte(0) == 39) {
+            this.AdvanceByte();
+        } else {
+            this.diag.Error("L0002", "unterminated character literal", this.MakeSpan(start, this.pos));
+            while (!this.AtEnd() && this.PeekByte(0) != 39 && this.PeekByte(0) != 10) {
+                this.AdvanceByte();
+            }
+            if (this.PeekByte(0) == 39) { this.AdvanceByte(); }
+        }
+
+        int tid = this.interner.Intern(this.src.Substring(start, this.pos - start));
+        return new Token(TokenKind.CharLit, this.MakeSpan(start, this.pos), tid, (long)val, 0.0, flags);
+    }
+
+    private Token LexString() {
+        int start = this.pos;
+        this.AdvanceByte(); // opening '"'
+        StringBuilder sb = new StringBuilder();
+        int segStart = this.pos;
+        int flags = 0;
+
+        while (!this.AtEnd()) {
+            int c = this.PeekByte(0);
+            if (c == 34) {
+                if (this.pos > segStart) {
+                    sb.Append(this.src.Substring(segStart, this.pos - segStart));
+                }
+                this.AdvanceByte();
+                int tid = this.interner.Intern(sb.ToString());
+                return new Token(TokenKind.StringLit, this.MakeSpan(start, this.pos), tid, 0L, 0.0, flags);
+            }
+            if (c == 10) {
+                this.diag.Error("L0002", "unterminated string literal", this.MakeSpan(start, this.pos));
+                break;
+            }
+            if (c == 92) {
+                if (this.pos > segStart) {
+                    sb.Append(this.src.Substring(segStart, this.pos - segStart));
+                }
+                int escStart = this.pos;
+                this.AdvanceByte();
+                int cp = this.ReadEscapeSequence(escStart);
+                Lexer.AppendUtf8(sb, cp);
+                flags = flags | TokenFlags.HasEscapes();
+                segStart = this.pos;
+            } else {
+                this.AdvanceByte();
+            }
+        }
+
+        if (this.pos > segStart) {
+            sb.Append(this.src.Substring(segStart, this.pos - segStart));
+        }
+        if (this.AtEnd()) {
+            this.diag.Error("L0002", "unterminated string literal", this.MakeSpan(start, this.pos));
+        }
+        int errTid = this.interner.Intern(sb.ToString());
+        return new Token(TokenKind.StringLit, this.MakeSpan(start, this.pos), errTid, 0L, 0.0, flags);
+    }
+
+    private Token LexVerbatimString() {
+        int start = this.pos;
+        this.AdvanceByte(); // '@'
+        this.AdvanceByte(); // '"'
+        StringBuilder sb = new StringBuilder();
+        int segStart = this.pos;
+
+        while (!this.AtEnd()) {
+            int c = this.PeekByte(0);
+            if (c == 34) {
+                if (this.PeekByte(1) == 34) {
+                    if (this.pos > segStart) {
+                        sb.Append(this.src.Substring(segStart, this.pos - segStart));
+                    }
+                    sb.Append("\"");
+                    this.AdvanceByte();
+                    this.AdvanceByte();
+                    segStart = this.pos;
+                } else {
+                    if (this.pos > segStart) {
+                        sb.Append(this.src.Substring(segStart, this.pos - segStart));
+                    }
+                    this.AdvanceByte();
+                    int tid = this.interner.Intern(sb.ToString());
+                    return new Token(TokenKind.StringLit, this.MakeSpan(start, this.pos), tid, 0L, 0.0, TokenFlags.Verbatim());
+                }
+            } else {
+                this.AdvanceByte();
+            }
+        }
+
+        this.diag.Error("L0002", "unterminated verbatim string literal", this.MakeSpan(start, this.pos));
+        if (this.pos > segStart) {
+            sb.Append(this.src.Substring(segStart, this.pos - segStart));
+        }
+        int errTid = this.interner.Intern(sb.ToString());
+        return new Token(TokenKind.StringLit, this.MakeSpan(start, this.pos), errTid, 0L, 0.0, TokenFlags.Verbatim());
+    }
+
+    // ---- Interpolated strings ----
+
+    private Token LexInterpolatedStart(bool isVerbatim) {
+        int start = this.pos;
+        this.AdvanceByte(); // '$' or '@'
+        if (isVerbatim) { this.AdvanceByte(); } // '@' or '$'
+        this.AdvanceByte(); // '"'
+        return this.LexInterpolatedChunk(start, true, isVerbatim);
+    }
+
+    private Token LexInterpolatedChunk(int start, bool isStart, bool isVerbatim) {
+        StringBuilder sb = new StringBuilder();
+        int segStart = this.pos;
+        int flags = isVerbatim ? TokenFlags.Verbatim() : 0;
+
+        while (!this.AtEnd()) {
+            int c = this.PeekByte(0);
+            if (c == 34) {
+                if (isVerbatim && this.PeekByte(1) == 34) {
+                    if (this.pos > segStart) { sb.Append(this.src.Substring(segStart, this.pos - segStart)); }
+                    sb.Append("\"");
+                    this.AdvanceByte();
+                    this.AdvanceByte();
+                    segStart = this.pos;
+                    continue;
+                }
+                if (this.pos > segStart) { sb.Append(this.src.Substring(segStart, this.pos - segStart)); }
+                this.AdvanceByte();
+                int tid = this.interner.Intern(sb.ToString());
+                if (isStart) {
+                    // No `{expr}` interpolations at all: plain string literal.
+                    return new Token(TokenKind.StringLit, this.MakeSpan(start, this.pos), tid, 0L, 0.0, flags);
+                }
+                if (this.interpStack.Count > 0) {
+                    this.interpStack.RemoveAt(this.interpStack.Count - 1);
+                }
+                return new Token(TokenKind.InterpEnd, this.MakeSpan(start, this.pos), tid, 0L, 0.0, flags);
+            }
+            if (c == 123) { // '{'
+                if (this.PeekByte(1) == 123) {
+                    if (this.pos > segStart) { sb.Append(this.src.Substring(segStart, this.pos - segStart)); }
+                    sb.Append("{");
+                    this.AdvanceByte();
+                    this.AdvanceByte();
+                    segStart = this.pos;
+                    continue;
+                }
+                if (this.pos > segStart) { sb.Append(this.src.Substring(segStart, this.pos - segStart)); }
+                this.AdvanceByte(); // consume '{'
+                if (isStart) {
+                    this.interpStack.Add(new InterpFrame(isVerbatim ? 1 : 0));
+                }
+                int tid = this.interner.Intern(sb.ToString());
+                TokenKind k = isStart ? TokenKind.InterpStart : TokenKind.InterpMid;
+                return new Token(k, this.MakeSpan(start, this.pos), tid, 0L, 0.0, flags);
+            }
+            if (c == 125 && this.PeekByte(1) == 125) { // '}}'
+                if (this.pos > segStart) { sb.Append(this.src.Substring(segStart, this.pos - segStart)); }
+                sb.Append("}");
+                this.AdvanceByte();
+                this.AdvanceByte();
+                segStart = this.pos;
+                continue;
+            }
+            if (!isVerbatim && c == 10) {
+                this.diag.Error("L0002", "unterminated interpolated string literal", this.MakeSpan(start, this.pos));
+                break;
+            }
+            if (!isVerbatim && c == 92) {
+                if (this.pos > segStart) { sb.Append(this.src.Substring(segStart, this.pos - segStart)); }
+                int escStart = this.pos;
+                this.AdvanceByte();
+                int cp = this.ReadEscapeSequence(escStart);
+                Lexer.AppendUtf8(sb, cp);
+                flags = flags | TokenFlags.HasEscapes();
+                segStart = this.pos;
+            } else {
+                this.AdvanceByte();
+            }
+        }
+
+        this.diag.Error("L0002", "unterminated interpolated string literal", this.MakeSpan(start, this.pos));
+        if (!isStart && this.interpStack.Count > 0) {
+            this.interpStack.RemoveAt(this.interpStack.Count - 1);
+        }
+        int errTid = this.interner.Intern(sb.ToString());
+        return new Token(isStart ? TokenKind.StringLit : TokenKind.InterpEnd, this.MakeSpan(start, this.pos), errTid, 0L, 0.0, flags);
+    }
+
+    // ---- Operators & Punctuation ----
+
+    private Token LexOperatorOrPunct() {
+        this.atLineStart = false;
+        int start = this.pos;
+        int c0 = this.PeekByte(0);
+        int c1 = this.PeekByte(1);
+        int c2 = this.PeekByte(2);
+        int c3 = this.PeekByte(3);
+
+        // Interpolation brace / paren / bracket / format tracking
+        if (this.interpStack.Count > 0) {
+            int topIdx = this.interpStack.Count - 1;
+            InterpFrame frame = this.interpStack[topIdx];
+
+            if (c0 == 123) { // '{'
+                frame.BraceDepth = frame.BraceDepth + 1;
+                this.interpStack[topIdx] = frame;
+                this.AdvanceByte();
+                return Token.Simple(TokenKind.LBrace, this.MakeSpan(start, this.pos));
+            }
+            if (c0 == 125) { // '}'
+                if (frame.BraceDepth > 0) {
+                    frame.BraceDepth = frame.BraceDepth - 1;
+                    this.interpStack[topIdx] = frame;
+                    this.AdvanceByte();
+                    return Token.Simple(TokenKind.RBrace, this.MakeSpan(start, this.pos));
+                }
+                // Closing the interpolation expression; continue scanning string tail.
+                this.AdvanceByte();
+                frame.ParenDepth = 0;
+                frame.BracketDepth = 0;
+                frame.TernaryDepth = 0;
+                this.interpStack[topIdx] = frame;
+                return this.LexInterpolatedChunk(start, false, frame.IsVerbatim != 0);
+            }
+            if (c0 == 40) { frame.ParenDepth = frame.ParenDepth + 1; this.interpStack[topIdx] = frame; }
+            else if (c0 == 41 && frame.ParenDepth > 0) { frame.ParenDepth = frame.ParenDepth - 1; this.interpStack[topIdx] = frame; }
+            else if (c0 == 91) { frame.BracketDepth = frame.BracketDepth + 1; this.interpStack[topIdx] = frame; }
+            else if (c0 == 93 && frame.BracketDepth > 0) { frame.BracketDepth = frame.BracketDepth - 1; this.interpStack[topIdx] = frame; }
+            else if (c0 == 63 && c1 != 63 && c1 != 46) { frame.TernaryDepth = frame.TernaryDepth + 1; this.interpStack[topIdx] = frame; }
+            else if (c0 == 58) {
+                if (frame.BraceDepth == 0 && frame.ParenDepth == 0 && frame.BracketDepth == 0) {
+                    if (frame.TernaryDepth > 0) {
+                        frame.TernaryDepth = frame.TernaryDepth - 1;
+                        this.interpStack[topIdx] = frame;
+                    } else {
+                        // Format specifier inside interpolation: $"{x:F2}"
+                        this.AdvanceByte(); // ':'
+                        int fmtStart = this.pos;
+                        while (!this.AtEnd() && this.PeekByte(0) != 125 && this.PeekByte(0) != 10) {
+                            this.AdvanceByte();
+                        }
+                        int tid = this.interner.Intern(this.src.Substring(fmtStart, this.pos - fmtStart));
+                        return Token.WithText(TokenKind.InterpFmt, this.MakeSpan(start, this.pos), tid);
+                    }
+                }
+            }
+        }
+
+        // 4-char operators
+        if (c0 == 62 && c1 == 62 && c2 == 62 && c3 == 61) {
+            this.pos = this.pos + 4;
+            return Token.Simple(TokenKind.GreaterGreaterGreaterEq, this.MakeSpan(start, this.pos));
+        }
+
+        // 3-char operators
+        if (c0 == 46 && c1 == 46 && c2 == 46) {
+            this.pos = this.pos + 3;
+            return Token.Simple(TokenKind.DotDotDot, this.MakeSpan(start, this.pos));
+        }
+        if (c0 == 63 && c1 == 63 && c2 == 61) {
+            this.pos = this.pos + 3;
+            return Token.Simple(TokenKind.QuestionQuestionEq, this.MakeSpan(start, this.pos));
+        }
+        if (c0 == 60 && c1 == 60 && c2 == 61) {
+            this.pos = this.pos + 3;
+            return Token.Simple(TokenKind.LessLessEq, this.MakeSpan(start, this.pos));
+        }
+        if (c0 == 62 && c1 == 62 && c2 == 61) {
+            this.pos = this.pos + 3;
+            return Token.Simple(TokenKind.GreaterGreaterEq, this.MakeSpan(start, this.pos));
+        }
+        if (c0 == 62 && c1 == 62 && c2 == 62) {
+            this.pos = this.pos + 3;
+            return Token.Simple(TokenKind.GreaterGreaterGreater, this.MakeSpan(start, this.pos));
+        }
+
+        // 2-char operators
+        TokenKind two = this.MatchTwoChar(c0, c1);
+        if (two != TokenKind.Invalid) {
+            this.pos = this.pos + 2;
+            return Token.Simple(two, this.MakeSpan(start, this.pos));
+        }
+
+        // 1-char operators and delimiters
+        this.AdvanceByte();
+        TokenKind one = this.MatchOneChar(c0);
+        if (one != TokenKind.Invalid) {
+            return Token.Simple(one, this.MakeSpan(start, this.pos));
+        }
+
+        this.diag.Error("L0009", "unexpected character '" + this.src.Substring(start, 1) + "'", this.MakeSpan(start, this.pos));
+        return Token.Simple(TokenKind.Invalid, this.MakeSpan(start, this.pos));
+    }
+
+    private TokenKind MatchTwoChar(int c0, int c1) {
+        if (c0 == 61 && c1 == 62) { return TokenKind.Arrow; }           // =>
+        if (c0 == 61 && c1 == 61) { return TokenKind.EqEq; }            // ==
+        if (c0 == 33 && c1 == 61) { return TokenKind.BangEq; }          // !=
+        if (c0 == 60 && c1 == 61) { return TokenKind.LessEq; }          // <=
+        if (c0 == 62 && c1 == 61) { return TokenKind.GreaterEq; }       // >=
+        if (c0 == 60 && c1 == 60) { return TokenKind.LessLess; }        // <<
+        if (c0 == 62 && c1 == 62) { return TokenKind.GreaterGreater; }  // >>
+        if (c0 == 38 && c1 == 38) { return TokenKind.AmpAmp; }          // &&
+        if (c0 == 124 && c1 == 124) { return TokenKind.PipePipe; }      // ||
+        if (c0 == 43 && c1 == 43) { return TokenKind.PlusPlus; }        // ++
+        if (c0 == 45 && c1 == 45) { return TokenKind.MinusMinus; }      // --
+        if (c0 == 43 && c1 == 61) { return TokenKind.PlusEq; }          // +=
+        if (c0 == 45 && c1 == 61) { return TokenKind.MinusEq; }         // -=
+        if (c0 == 42 && c1 == 61) { return TokenKind.StarEq; }          // *=
+        if (c0 == 47 && c1 == 61) { return TokenKind.SlashEq; }         // /=
+        if (c0 == 37 && c1 == 61) { return TokenKind.PercentEq; }       // %=
+        if (c0 == 38 && c1 == 61) { return TokenKind.AmpEq; }           // &=
+        if (c0 == 124 && c1 == 61) { return TokenKind.PipeEq; }         // |=
+        if (c0 == 94 && c1 == 61) { return TokenKind.CaretEq; }         // ^=
+        if (c0 == 63 && c1 == 63) { return TokenKind.QuestionQuestion; } // ??
+        if (c0 == 63 && c1 == 46) { return TokenKind.QuestionDot; }     // ?.
+        if (c0 == 46 && c1 == 46) { return TokenKind.DotDot; }          // ..
+        return TokenKind.Invalid;
+    }
+
+    private TokenKind MatchOneChar(int c0) {
+        switch (c0) {
+            case 40:  return TokenKind.LParen;
+            case 41:  return TokenKind.RParen;
+            case 123: return TokenKind.LBrace;
+            case 125: return TokenKind.RBrace;
+            case 91:  return TokenKind.LBracket;
+            case 93:  return TokenKind.RBracket;
+            case 59:  return TokenKind.Semicolon;
+            case 58:  return TokenKind.Colon;
+            case 44:  return TokenKind.Comma;
+            case 46:  return TokenKind.Dot;
+            case 63:  return TokenKind.Question;
+            case 126: return TokenKind.Tilde;
+            case 43:  return TokenKind.Plus;
+            case 45:  return TokenKind.Minus;
+            case 42:  return TokenKind.Star;
+            case 47:  return TokenKind.Slash;
+            case 37:  return TokenKind.Percent;
+            case 60:  return TokenKind.Less;
+            case 62:  return TokenKind.Greater;
+            case 33:  return TokenKind.Bang;
+            case 38:  return TokenKind.Amp;
+            case 124: return TokenKind.Pipe;
+            case 94:  return TokenKind.Caret;
+            case 61:  return TokenKind.Eq;
+            default:  return TokenKind.Invalid;
+        }
+    }
+}
