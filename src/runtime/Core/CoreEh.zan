@@ -9,7 +9,33 @@ internal struct CoreEhTls {
     public nint CurrentExc;
 }
 
+internal struct EhParentEntry {
+    public nint Child;
+    public nint Parent;
+}
+
 public static class CoreEh {
+    // ---- Runtime exception class-hierarchy parent table (child -> parent) ----
+    const int MaxParentDepth = 32;
+    static int s_ehParentLock = 0;
+    static nint s_ehParents = (nint)0;
+    static int s_ehParentCount = 0;
+    static int s_ehParentCap = 0;
+
+    [NoAlloc]
+    static nint FindParentEntryLocked(nint childName) {
+        nint tbl = s_ehParents;
+        int cnt = s_ehParentCount;
+        for (int i = 0; i < cnt; i++) {
+            nint p = tbl + (nint)((long)i * (long)sizeof(EhParentEntry));
+            nint c = NativeMemory.AsRef<EhParentEntry>(p).Child;
+            if (c == childName || CoreCrt.CStrcmp(c, childName) == 0) {
+                return p;
+            }
+        }
+        return (nint)0;
+    }
+
     // ---- Per-thread TLS for active exception slot ----
     static int s_ehTlsState = 0; // 0=uninit, 1=initing, 2=ready, 3=failed
 #if WINDOWS
@@ -176,28 +202,14 @@ public static class CoreEh {
     [Export("zan_eh_current_set")]
     [NoAlloc]
     public static void EhCurrentSet(nint exc) {
-        if (exc == (nint)0) {
-            nint p0 = EhTlsPeek();
-            if (p0 == (nint)0) return;
-            ref CoreEhTls tls0 = ref NativeMemory.AsRef<CoreEhTls>(p0);
-            nint prev0 = tls0.CurrentExc;
-            tls0.CurrentExc = (nint)0;
-            if (prev0 != (nint)0) {
-                CoreArc.ArcRelease(prev0);
-            }
-            return;
-        }
-
-        nint p = EhTlsGet();
+        nint p = (exc == (nint)0) ? EhTlsPeek() : EhTlsGet();
         if (p == (nint)0) return;
         ref CoreEhTls tls = ref NativeMemory.AsRef<CoreEhTls>(p);
         nint prev = tls.CurrentExc;
         if (prev == exc) return;
-        CoreArc.ArcRetain(exc);
+        if (exc != (nint)0) CoreArc.ArcRetain(exc);
         tls.CurrentExc = exc;
-        if (prev != (nint)0) {
-            CoreArc.ArcRelease(prev);
-        }
+        if (prev != (nint)0) CoreArc.ArcRelease(prev);
     }
 
     [Export("zan_eh_current_get")]
@@ -208,19 +220,65 @@ public static class CoreEh {
         return NativeMemory.AsRef<CoreEhTls>(p).CurrentExc;
     }
 
+    // Registers an exception inheritance edge (childTypeName -> parentTypeName).
+    // Type-name pointers must have static/process lifetime (standard type metadata).
+    [Export("zan_eh_register_parent")]
+    [NoAlloc]
+    public static void EhRegisterParent(nint childTypeName, nint parentTypeName) {
+        if (childTypeName == (nint)0 || parentTypeName == (nint)0 ||
+            childTypeName == parentTypeName || CoreCrt.CStrcmp(childTypeName, parentTypeName) == 0) {
+            return;
+        }
+        nint lockAddr = NativeMemory.AddressOf(ref s_ehParentLock);
+        CoreCrt.SpinLockWord(lockAddr);
+        nint existing = FindParentEntryLocked(childTypeName);
+        if (existing != (nint)0) {
+            NativeMemory.AsRef<EhParentEntry>(existing).Parent = parentTypeName;
+        } else {
+            int cnt = s_ehParentCount;
+            nint tbl = s_ehParents;
+            if (cnt >= s_ehParentCap) {
+                int newCap = (s_ehParentCap == 0) ? 16 : (s_ehParentCap * 2);
+                tbl = CoreMem.ReallocRaw(tbl, (ulong)newCap * (ulong)sizeof(EhParentEntry));
+                s_ehParents = tbl;
+                s_ehParentCap = newCap;
+            }
+            ref EhParentEntry slot = ref NativeMemory.AsRef<EhParentEntry>(tbl + (nint)((long)cnt * (long)sizeof(EhParentEntry)));
+            slot.Child = childTypeName;
+            slot.Parent = parentTypeName;
+            Atomic.Store(ref s_ehParentCount, cnt + 1, MemoryOrder.Release);
+        }
+        CoreCrt.SpinUnlockWord(lockAddr);
+    }
+
     [Export("zan_eh_type_matches")]
     [NoAlloc]
     public static int EhTypeMatches(nint exc, nint targetTypeName) {
         if (exc == (nint)0) return 0;
-        if (targetTypeName == (nint)0) return 1;
-        if (CoreMem.CStrEq(targetTypeName, (nint)"Exception") ||
-            CoreMem.CStrEq(targetTypeName, (nint)"System.Exception")) {
+        if (targetTypeName == (nint)0 ||
+            CoreCrt.CStrcmp(targetTypeName, (nint)"Exception") == 0 ||
+            CoreCrt.CStrcmp(targetTypeName, (nint)"System.Exception") == 0) {
             return 1;
         }
-        nint excType = NativeMemory.Read<nint>(exc + (nint)CoreAbi.ExcTypeOff);
-        if (excType == targetTypeName) return 1;
-        if (excType == (nint)0) return 0;
-        return CoreMem.CStrEq(excType, targetTypeName) ? 1 : 0;
+        nint cur = NativeMemory.Read<nint>(exc + (nint)CoreAbi.ExcTypeOff);
+        if (cur == (nint)0) return 0;
+        if (cur == targetTypeName || CoreCrt.CStrcmp(cur, targetTypeName) == 0) return 1;
+        if (Atomic.Load(ref s_ehParentCount, MemoryOrder.Acquire) == 0) return 0;
+
+        nint lockAddr = NativeMemory.AddressOf(ref s_ehParentLock);
+        CoreCrt.SpinLockWord(lockAddr);
+        int matched = 0;
+        for (int depth = 0; depth < MaxParentDepth; depth++) {
+            nint entry = FindParentEntryLocked(cur);
+            if (entry == (nint)0) break;
+            cur = NativeMemory.AsRef<EhParentEntry>(entry).Parent;
+            if (cur == targetTypeName || CoreCrt.CStrcmp(cur, targetTypeName) == 0) {
+                matched = 1;
+                break;
+            }
+        }
+        CoreCrt.SpinUnlockWord(lockAddr);
+        return matched;
     }
 
     [Export("zan_eh_panic_unhandled")]
@@ -263,18 +321,18 @@ public static class CoreEh {
         }
     }
 
-    [Export("zan_io_println_str")]
     [NoAlloc]
-    public static void IoPrintlnStr(nint s) {
-        if (s != (nint)0) {
-            long len = CoreStr.StrLen(s);
-            if (len > 0L) {
-                CoreCrt.WriteStdoutBytes(s, (ulong)len);
-            }
-        }
+    static void WriteNewlineAndFlush() {
         byte nl = (byte)10;
         CoreCrt.WriteStdoutBytes(NativeMemory.AddressOf(ref nl), 1UL);
         CoreCrt.FlushStdout();
+    }
+
+    [Export("zan_io_println_str")]
+    [NoAlloc]
+    public static void IoPrintlnStr(nint s) {
+        IoPrintStr(s);
+        WriteNewlineAndFlush();
     }
 
     [Export("zan_io_print_i64")]
@@ -291,12 +349,8 @@ public static class CoreEh {
     [Export("zan_io_println_i64")]
     [NoAlloc]
     public static void IoPrintlnI64(long v) {
-        CoreBuf32 buf = new CoreBuf32();
-        nint bp = NativeMemory.AddressOf(ref buf);
-        ulong n = CoreMem.BufAppendI64(bp, 32UL, 0UL, v);
-        n = CoreMem.BufAppendChar(bp, 32UL, n, (byte)10);
-        CoreCrt.WriteStdoutBytes(bp, n);
-        CoreCrt.FlushStdout();
+        IoPrintI64(v);
+        WriteNewlineAndFlush();
     }
 
     [Export("zan_io_println_f64")]
@@ -305,8 +359,9 @@ public static class CoreEh {
         CoreBuf64 buf = new CoreBuf64();
         nint bp = NativeMemory.AddressOf(ref buf);
         ulong n = CoreStr.FormatF64ToBuf(v, bp, 64UL);
-        n = CoreMem.BufAppendChar(bp, 64UL, n, (byte)10);
-        CoreCrt.WriteStdoutBytes(bp, n);
-        CoreCrt.FlushStdout();
+        if (n > 0UL) {
+            CoreCrt.WriteStdoutBytes(bp, n);
+        }
+        WriteNewlineAndFlush();
     }
 }

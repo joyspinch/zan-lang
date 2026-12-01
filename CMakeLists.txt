@@ -430,11 +430,46 @@ endif()
 # Compiled with the same compiler as the reactor so the object matches the
 # ABI of zanc's emitted objects.
 set(ZAN_RT_TIMER_OBJ "${CMAKE_BINARY_DIR}/zanrt_timer${CMAKE_C_OUTPUT_EXTENSION}")
-set(ZAN_RT_TIMER_CORE_OBJ "${CMAKE_BINARY_DIR}/zanrt_timer_core${CMAKE_C_OUTPUT_EXTENSION}")
+set(ZAN_RT_TIMER_BASE_OBJ "${CMAKE_BINARY_DIR}/zanrt_timer_base${CMAKE_C_OUTPUT_EXTENSION}")
+set(ZAN_RT_TIMER_DIAG_OBJ "${CMAKE_BINARY_DIR}/zanrt_timer_diag${CMAKE_C_OUTPUT_EXTENSION}")
+set(ZAN_RT_TIMER_SCHED_OBJ "${CMAKE_BINARY_DIR}/zanrt_timer_sched${CMAKE_C_OUTPUT_EXTENSION}")
+set(ZAN_RT_TIMER_GC_OBJ "${CMAKE_BINARY_DIR}/zanrt_timer_gc${CMAKE_C_OUTPUT_EXTENSION}")
 set(ZAN_RT_TIMER_DBL_OBJ "${CMAKE_BINARY_DIR}/zanrt_timer_dbl${CMAKE_C_OUTPUT_EXTENSION}")
 set(ZAN_RT_TIMER_ARCHIVE "${CMAKE_BINARY_DIR}/libzantimer.a")
 if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE))
-    set(ZAN_RT_TIMER_CORE_ZAN_SRCS
+    set(ZAN_RT_TIMER_ABI_SRC
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_abi.zan)
+    set(ZAN_RT_TIMER_BRIDGE_SRC
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_plat_bridge.zan)
+    set(ZAN_RT_TIMER_DIAG_BRIDGE_SRC
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_diag_bridge.zan)
+    set(ZAN_RT_TIMER_BASE_ZAN_SRCS
+        ${ZAN_RT_TIMER_ABI_SRC}
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_plat.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_defer.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_misc.zan)
+    set(ZAN_RT_TIMER_DIAG_ZAN_SRCS
+        ${ZAN_RT_TIMER_ABI_SRC}
+        ${ZAN_RT_TIMER_BRIDGE_SRC}
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_diag.zan)
+    set(ZAN_RT_TIMER_SCHED_ZAN_SRCS
+        ${ZAN_RT_TIMER_ABI_SRC}
+        ${ZAN_RT_TIMER_BRIDGE_SRC}
+        ${ZAN_RT_TIMER_DIAG_BRIDGE_SRC}
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_core.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_co.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_task.zan)
+    set(ZAN_RT_TIMER_GC_ZAN_SRCS
+        ${ZAN_RT_TIMER_ABI_SRC}
+        ${ZAN_RT_TIMER_BRIDGE_SRC}
+        ${ZAN_RT_TIMER_DIAG_BRIDGE_SRC}
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_gc.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_gc_collect.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_leak.zan)
+    set(ZAN_RT_TIMER_DBL_ZAN_SRC
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_dbl.zan)
+    set(ZAN_RT_TIMER_ZAN_SRCS
+        ${ZAN_RT_TIMER_ABI_SRC}
         ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_plat.zan
         ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_defer.zan
         ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_diag.zan
@@ -444,32 +479,48 @@ if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_
         ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_task.zan
         ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_gc.zan
         ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_gc_collect.zan
-        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_leak.zan)
-    set(ZAN_RT_TIMER_DBL_ZAN_SRC
-        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_dbl.zan)
-    set(ZAN_RT_TIMER_ZAN_SRCS
-        ${ZAN_RT_TIMER_CORE_ZAN_SRCS}
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_leak.zan
         ${ZAN_RT_TIMER_DBL_ZAN_SRC})
     add_custom_command(
-        OUTPUT ${ZAN_RT_TIMER_OBJ} ${ZAN_RT_TIMER_CORE_OBJ} ${ZAN_RT_TIMER_DBL_OBJ} ${ZAN_RT_TIMER_ARCHIVE}
+        OUTPUT ${ZAN_RT_TIMER_OBJ}
+               ${ZAN_RT_TIMER_BASE_OBJ}
+               ${ZAN_RT_TIMER_DIAG_OBJ}
+               ${ZAN_RT_TIMER_SCHED_OBJ}
+               ${ZAN_RT_TIMER_GC_OBJ}
+               ${ZAN_RT_TIMER_DBL_OBJ}
+               ${ZAN_RT_TIMER_ARCHIVE}
         COMMAND $<TARGET_FILE:zanc> -c -Os --no-runtime-checks
                 ${ZAN_RT_TIMER_ZAN_SRCS}
                 -o ${ZAN_RT_TIMER_OBJ}
         COMMAND $<TARGET_FILE:zanc> -c -Os --no-runtime-checks
-                ${ZAN_RT_TIMER_CORE_ZAN_SRCS}
-                -o ${ZAN_RT_TIMER_CORE_OBJ}
+                ${ZAN_RT_TIMER_BASE_ZAN_SRCS}
+                -o ${ZAN_RT_TIMER_BASE_OBJ}
+        COMMAND $<TARGET_FILE:zanc> -c -Os --no-runtime-checks
+                ${ZAN_RT_TIMER_DIAG_ZAN_SRCS}
+                -o ${ZAN_RT_TIMER_DIAG_OBJ}
+        COMMAND $<TARGET_FILE:zanc> -c -Os --no-runtime-checks
+                ${ZAN_RT_TIMER_SCHED_ZAN_SRCS}
+                -o ${ZAN_RT_TIMER_SCHED_OBJ}
+        COMMAND $<TARGET_FILE:zanc> -c -Os --no-runtime-checks
+                ${ZAN_RT_TIMER_GC_ZAN_SRCS}
+                -o ${ZAN_RT_TIMER_GC_OBJ}
         COMMAND $<TARGET_FILE:zanc> -c -Os --no-runtime-checks
                 ${ZAN_RT_TIMER_DBL_ZAN_SRC}
                 -o ${ZAN_RT_TIMER_DBL_OBJ}
         COMMAND ${CMAKE_COMMAND} -E rm -f ${ZAN_RT_TIMER_ARCHIVE}
-        COMMAND ${CMAKE_AR} rc ${ZAN_RT_TIMER_ARCHIVE} ${ZAN_RT_TIMER_CORE_OBJ} ${ZAN_RT_TIMER_DBL_OBJ}
+        COMMAND ${CMAKE_AR} rc ${ZAN_RT_TIMER_ARCHIVE}
+                ${ZAN_RT_TIMER_GC_OBJ}
+                ${ZAN_RT_TIMER_SCHED_OBJ}
+                ${ZAN_RT_TIMER_DIAG_OBJ}
+                ${ZAN_RT_TIMER_BASE_OBJ}
+                ${ZAN_RT_TIMER_DBL_OBJ}
         COMMAND ${CMAKE_RANLIB} ${ZAN_RT_TIMER_ARCHIVE}
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 ${ZAN_RT_TIMER_OBJ} $<TARGET_FILE_DIR:zanc>/zanrt_timer${CMAKE_C_OUTPUT_EXTENSION}
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 ${ZAN_RT_TIMER_ARCHIVE} $<TARGET_FILE_DIR:zanc>/libzantimer.a
-        DEPENDS zanc ${ZAN_RT_TIMER_ZAN_SRCS}
-        COMMENT "Building split timer runtime object/archive in pure Zan (zanrt_timer)"
+        DEPENDS zanc ${ZAN_RT_TIMER_ZAN_SRCS} ${ZAN_RT_TIMER_BRIDGE_SRC} ${ZAN_RT_TIMER_DIAG_BRIDGE_SRC}
+        COMMENT "Building 5-way split timer runtime object/archive in pure Zan (zanrt_timer)"
         VERBATIM)
     add_custom_target(zanrt_timer ALL DEPENDS ${ZAN_RT_TIMER_OBJ} ${ZAN_RT_TIMER_ARCHIVE})
     target_compile_definitions(zanc PRIVATE

@@ -39,56 +39,6 @@ static class RtTimerDiag {
 
     static nint s_fatalHandler = (nint)0;
 
-    // ---- zan_utf8_argv ----
-    [Export("zan_utf8_argv")]
-    public static int Utf8Argv(nint argcPtr, nint argvPtr) {
-#if WINDOWS
-        if (argcPtr == (nint)0 || argvPtr == (nint)0) return 0;
-        int wideArgc = 0;
-        nint cmd = RtPlat.WinGetCommandLineW();
-        nint wideArgv = RtPlat.WinCommandLineToArgvW(cmd, NativeMemory.AddressOf(ref wideArgc));
-        if (wideArgv == (nint)0 || wideArgc < 1) return 0;
-
-        nint utf8Argv = RtPlat.CCalloc((ulong)wideArgc + 1UL, 8UL);
-        if (utf8Argv == (nint)0) {
-            RtPlat.WinLocalFree(wideArgv);
-            return 0;
-        }
-
-        for (int i = 0; i < wideArgc; i++) {
-            nint warg = NativeMemory.At<nint>(wideArgv, (long)i);
-            int bytes = RtPlat.WinWideCharToMultiByte(RtPlat.CP_UTF8, 0U, warg, -1, (nint)0, 0, (nint)0, (nint)0);
-            if (bytes <= 0) {
-                for (int j = 0; j < i; j++) RtPlat.CFree(NativeMemory.At<nint>(utf8Argv, (long)j));
-                RtPlat.CFree(utf8Argv);
-                RtPlat.WinLocalFree(wideArgv);
-                return 0;
-            }
-            nint slot = RtPlat.CMalloc((ulong)bytes);
-            if (slot == (nint)0) {
-                for (int j = 0; j < i; j++) RtPlat.CFree(NativeMemory.At<nint>(utf8Argv, (long)j));
-                RtPlat.CFree(utf8Argv);
-                RtPlat.WinLocalFree(wideArgv);
-                return 0;
-            }
-            NativeMemory.At<nint>(utf8Argv, (long)i) = slot;
-            if (RtPlat.WinWideCharToMultiByte(RtPlat.CP_UTF8, 0U, warg, -1, slot, bytes, (nint)0, (nint)0) != bytes) {
-                for (int j = 0; j <= i; j++) RtPlat.CFree(NativeMemory.At<nint>(utf8Argv, (long)j));
-                RtPlat.CFree(utf8Argv);
-                RtPlat.WinLocalFree(wideArgv);
-                return 0;
-            }
-        }
-
-        RtPlat.WinLocalFree(wideArgv);
-        NativeMemory.Write<int>(argcPtr, wideArgc);
-        NativeMemory.Write<nint>(argvPtr, utf8Argv);
-        return 1;
-#else
-        return 0;
-#endif
-    }
-
     // ---- Soft / hard mode ----
 
     static int SoftIsHardInternal() {
@@ -186,6 +136,8 @@ static class RtTimerDiag {
         return true;
     }
 
+    [Export("zan_rt_diag_soft_release")]
+    [Visibility("hidden")]
     internal static void SoftRelease(nint scratch) {
         if (scratch == (nint)0) return;
         if (!SoftWipe(scratch)) return;
@@ -259,6 +211,7 @@ static class RtTimerDiag {
                 nint mine = SoftPoolTake();
                 if (mine == (nint)0) mine = SoftMap();
                 if (mine != (nint)0) {
+                    RtPlat.RegisterSoftReleaseHook(NativeMemory.FunctionPointer(SoftRelease));
                     tlsRef.SoftScratch = mine;
                     return mine;
                 }
@@ -400,9 +353,15 @@ static class RtTimerDiag {
     }
 #endif
 
+    static ulong AppendPadSep(nint buf, ulong cap, ulong pos, ulong v, int width, byte sep) {
+        pos = RtPlat.BufAppendU64ZeroPad(buf, cap, pos, v, width);
+        if (sep != (byte)0) pos = RtPlat.BufAppendChar(buf, cap, pos, sep);
+        return pos;
+    }
+
     static void SoftAppend(nint text) {
-        Buf4096 pathBuf = new Buf4096();
-        nint path = NativeMemory.AddressOf(ref pathBuf);
+        Buf4096 scratchBuf = new Buf4096();
+        nint path = NativeMemory.AddressOf(ref scratchBuf);
         SoftLogPath(path, 4096UL);
         nint f = RtPlat.CFopen(path, (nint)"ab");
 #if WINDOWS
@@ -422,88 +381,75 @@ static class RtTimerDiag {
         RtPlat.CFseek(f, 0L, RtPlat.SEEK_END);
         long sz = RtPlat.CFtell(f);
         if (sz == 0L) {
-            Buf4096 exeBuf = new Buf4096();
-            nint exe = NativeMemory.AddressOf(ref exeBuf);
+            // Reuse scratchBuf (path is no longer needed after CFopen) to avoid 8 KB extra stack frame
+            ulong hpos = RtPlat.BufAppendCStr(path, 4096UL, 0UL, (nint)"==== ZAN RUNTIME (soft) ====\nexe=");
+            nint exeDst = path + (nint)hpos;
+            ulong exeCap = 4096UL - hpos - 2UL;
 #if WINDOWS
-            uint en = RtPlat.WinGetModuleFileNameA((nint)0, exe, 260U);
-            if (en == 0U || en >= 260U) {
-                RtPlat.BufAppendCStr(exe, 4096UL, 0UL, (nint)"<unknown>");
-            }
+            uint en = RtPlat.WinGetModuleFileNameA((nint)0, exeDst, 260U);
+            if (en > 0U && en < 260U) hpos += (ulong)en;
+            else hpos = RtPlat.BufAppendCStr(path, 4096UL, hpos, (nint)"<unknown>");
 #elif APPLE
-            uint ecap = 4095U;
-            if (RtPlat.MacGetExecutablePath(exe, NativeMemory.AddressOf(ref ecap)) != 0 ||
-                NativeMemory.At<byte>(exe, 0L) == (byte)0) {
-                RtPlat.BufAppendCStr(exe, 4096UL, 0UL, (nint)"<unknown>");
+            uint ecap = (uint)exeCap;
+            if (RtPlat.MacGetExecutablePath(exeDst, NativeMemory.AddressOf(ref ecap)) == 0 &&
+                NativeMemory.At<byte>(exeDst, 0L) != (byte)0) {
+                hpos += RtPlat.CStrLen(exeDst);
+            } else {
+                hpos = RtPlat.BufAppendCStr(path, 4096UL, hpos, (nint)"<unknown>");
             }
 #else
-            long en = RtPlat.PosixReadlink((nint)"/proc/self/exe", exe, 4095UL);
-            if (en > 0L) NativeMemory.At<byte>(exe, en) = (byte)0;
-            else RtPlat.BufAppendCStr(exe, 4096UL, 0UL, (nint)"<unknown>");
+            long en = RtPlat.PosixReadlink((nint)"/proc/self/exe", exeDst, exeCap);
+            if (en > 0L) {
+                NativeMemory.At<byte>(exeDst, en) = (byte)0;
+                hpos += (ulong)en;
+            } else {
+                hpos = RtPlat.BufAppendCStr(path, 4096UL, hpos, (nint)"<unknown>");
+            }
 #endif
-            Buf4096 hdrBuf = new Buf4096();
-            nint hp = NativeMemory.AddressOf(ref hdrBuf);
-            ulong hpos = RtPlat.BufAppendCStr(hp, 4096UL, 0UL, (nint)"==== ZAN RUNTIME (soft) ====\nexe=");
-            hpos = RtPlat.BufAppendCStr(hp, 4096UL, hpos, exe);
-            hpos = RtPlat.BufAppendChar(hp, 4096UL, hpos, (byte)10);
-            RtPlat.CFwrite(hp, 1UL, hpos, f);
+            hpos = RtPlat.BufAppendChar(path, 4096UL, hpos, (byte)10);
+            RtPlat.CFwrite(path, 1UL, hpos, f);
         }
 
-        Buf1408 lineBuf = new Buf1408();
-        nint lp = NativeMemory.AddressOf(ref lineBuf);
         ulong lpos = 0UL;
 #if WINDOWS
         Buf32 stBuf = new Buf32();
         nint st = NativeMemory.AddressOf(ref stBuf);
         RtPlat.WinGetLocalTime(st);
-        ulong yr = (ulong)NativeMemory.Read<ushort>(st);
-        ulong mo = (ulong)NativeMemory.Read<ushort>(st + (nint)2);
-        ulong dy = (ulong)NativeMemory.Read<ushort>(st + (nint)6);
-        ulong hr = (ulong)NativeMemory.Read<ushort>(st + (nint)8);
-        ulong mi = (ulong)NativeMemory.Read<ushort>(st + (nint)10);
-        ulong sc = (ulong)NativeMemory.Read<ushort>(st + (nint)12);
-        ulong ms = (ulong)NativeMemory.Read<ushort>(st + (nint)14);
-        lpos = RtPlat.BufAppendU64ZeroPad(lp, 1408UL, lpos, yr, 4);
-        lpos = RtPlat.BufAppendChar(lp, 1408UL, lpos, (byte)45);
-        lpos = RtPlat.BufAppendU64ZeroPad(lp, 1408UL, lpos, mo, 2);
-        lpos = RtPlat.BufAppendChar(lp, 1408UL, lpos, (byte)45);
-        lpos = RtPlat.BufAppendU64ZeroPad(lp, 1408UL, lpos, dy, 2);
-        lpos = RtPlat.BufAppendChar(lp, 1408UL, lpos, (byte)32);
-        lpos = RtPlat.BufAppendU64ZeroPad(lp, 1408UL, lpos, hr, 2);
-        lpos = RtPlat.BufAppendChar(lp, 1408UL, lpos, (byte)58);
-        lpos = RtPlat.BufAppendU64ZeroPad(lp, 1408UL, lpos, mi, 2);
-        lpos = RtPlat.BufAppendChar(lp, 1408UL, lpos, (byte)58);
-        lpos = RtPlat.BufAppendU64ZeroPad(lp, 1408UL, lpos, sc, 2);
-        lpos = RtPlat.BufAppendChar(lp, 1408UL, lpos, (byte)46);
-        lpos = RtPlat.BufAppendU64ZeroPad(lp, 1408UL, lpos, ms, 3);
+        lpos = AppendPadSep(path, 4096UL, lpos, (ulong)NativeMemory.Read<ushort>(st), 4, (byte)45);
+        lpos = AppendPadSep(path, 4096UL, lpos, (ulong)NativeMemory.Read<ushort>(st + (nint)2), 2, (byte)45);
+        lpos = AppendPadSep(path, 4096UL, lpos, (ulong)NativeMemory.Read<ushort>(st + (nint)6), 2, (byte)32);
+        lpos = AppendPadSep(path, 4096UL, lpos, (ulong)NativeMemory.Read<ushort>(st + (nint)8), 2, (byte)58);
+        lpos = AppendPadSep(path, 4096UL, lpos, (ulong)NativeMemory.Read<ushort>(st + (nint)10), 2, (byte)58);
+        lpos = AppendPadSep(path, 4096UL, lpos, (ulong)NativeMemory.Read<ushort>(st + (nint)12), 2, (byte)46);
+        lpos = AppendPadSep(path, 4096UL, lpos, (ulong)NativeMemory.Read<ushort>(st + (nint)14), 3, (byte)0);
 #else
         long now = RtPlat.PosixTime((nint)0);
         Buf64 tmBuf = new Buf64();
         nint tp = NativeMemory.AddressOf(ref tmBuf);
         RtPlat.CMemset(tp, 0, 64UL);
         RtPlat.PosixLocaltimeR(NativeMemory.AddressOf(ref now), tp);
-        ulong yr = (ulong)(NativeMemory.Read<int>(tp + (nint)20) + 1900);
-        ulong mo = (ulong)(NativeMemory.Read<int>(tp + (nint)16) + 1);
-        ulong dy = (ulong)NativeMemory.Read<int>(tp + (nint)12);
-        ulong hr = (ulong)NativeMemory.Read<int>(tp + (nint)8);
-        ulong mi = (ulong)NativeMemory.Read<int>(tp + (nint)4);
-        ulong sc = (ulong)NativeMemory.Read<int>(tp);
-        lpos = RtPlat.BufAppendU64ZeroPad(lp, 1408UL, lpos, yr, 4);
-        lpos = RtPlat.BufAppendChar(lp, 1408UL, lpos, (byte)45);
-        lpos = RtPlat.BufAppendU64ZeroPad(lp, 1408UL, lpos, mo, 2);
-        lpos = RtPlat.BufAppendChar(lp, 1408UL, lpos, (byte)45);
-        lpos = RtPlat.BufAppendU64ZeroPad(lp, 1408UL, lpos, dy, 2);
-        lpos = RtPlat.BufAppendChar(lp, 1408UL, lpos, (byte)32);
-        lpos = RtPlat.BufAppendU64ZeroPad(lp, 1408UL, lpos, hr, 2);
-        lpos = RtPlat.BufAppendChar(lp, 1408UL, lpos, (byte)58);
-        lpos = RtPlat.BufAppendU64ZeroPad(lp, 1408UL, lpos, mi, 2);
-        lpos = RtPlat.BufAppendChar(lp, 1408UL, lpos, (byte)58);
-        lpos = RtPlat.BufAppendU64ZeroPad(lp, 1408UL, lpos, sc, 2);
+        lpos = AppendPadSep(path, 4096UL, lpos, (ulong)(NativeMemory.Read<int>(tp + (nint)20) + 1900), 4, (byte)45);
+        lpos = AppendPadSep(path, 4096UL, lpos, (ulong)(NativeMemory.Read<int>(tp + (nint)16) + 1), 2, (byte)45);
+        lpos = AppendPadSep(path, 4096UL, lpos, (ulong)NativeMemory.Read<int>(tp + (nint)12), 2, (byte)32);
+        lpos = AppendPadSep(path, 4096UL, lpos, (ulong)NativeMemory.Read<int>(tp + (nint)8), 2, (byte)58);
+        lpos = AppendPadSep(path, 4096UL, lpos, (ulong)NativeMemory.Read<int>(tp + (nint)4), 2, (byte)58);
+        lpos = AppendPadSep(path, 4096UL, lpos, (ulong)NativeMemory.Read<int>(tp), 2, (byte)0);
 #endif
-        lpos = RtPlat.BufAppendCStr(lp, 1408UL, lpos, (nint)" soft runtime error: ");
-        RtPlat.CFwrite(lp, 1UL, lpos, f);
+        lpos = RtPlat.BufAppendCStr(path, 4096UL, lpos, (nint)" soft runtime error: ");
+        RtPlat.CFwrite(path, 1UL, lpos, f);
         ulong tlen = RtPlat.CStrLen(text);
         if (tlen > 0UL) RtPlat.CFwrite(text, 1UL, tlen, f);
         RtPlat.CFclose(f);
+    }
+
+    static ulong FormatNote3(nint bp, nint file, uint line, uint col, nint msg) {
+        ulong pos = RtPlat.BufAppendCStr(bp, 1399UL, 0UL, file != (nint)0 ? file : (nint)"<unknown>");
+        pos = RtPlat.BufAppendChar(bp, 1399UL, pos, (byte)58);
+        pos = RtPlat.BufAppendU64(bp, 1399UL, pos, (ulong)line);
+        pos = RtPlat.BufAppendChar(bp, 1399UL, pos, (byte)58);
+        pos = RtPlat.BufAppendU64(bp, 1399UL, pos, (ulong)col);
+        pos = RtPlat.BufAppendCStr(bp, 1399UL, pos, (nint)": runtime error: ");
+        return RtPlat.BufAppendCStr(bp, 1399UL, pos, msg != (nint)0 ? msg : (nint)"");
     }
 
     // ---- Soft notes & guard fails ----
@@ -543,13 +489,7 @@ static class RtTimerDiag {
     public static void SoftNote3(nint file, uint line, uint col, nint msg) {
         Buf1408 buf = new Buf1408();
         nint bp = NativeMemory.AddressOf(ref buf);
-        ulong pos = RtPlat.BufAppendCStr(bp, 1399UL, 0UL, file != (nint)0 ? file : (nint)"<unknown>");
-        pos = RtPlat.BufAppendChar(bp, 1399UL, pos, (byte)58);
-        pos = RtPlat.BufAppendU64(bp, 1399UL, pos, (ulong)line);
-        pos = RtPlat.BufAppendChar(bp, 1399UL, pos, (byte)58);
-        pos = RtPlat.BufAppendU64(bp, 1399UL, pos, (ulong)col);
-        pos = RtPlat.BufAppendCStr(bp, 1399UL, pos, (nint)": runtime error: ");
-        pos = RtPlat.BufAppendCStr(bp, 1399UL, pos, msg != (nint)0 ? msg : (nint)"");
+        ulong pos = FormatNote3(bp, file, line, col, msg);
         if (pos == 0UL) return;
         pos = RtPlat.BufAppendChar(bp, 1400UL, pos, (byte)10);
 
@@ -592,13 +532,7 @@ static class RtTimerDiag {
         if (SoftIsHardInternal() != 0) {
             Buf1408 buf = new Buf1408();
             nint bp = NativeMemory.AddressOf(ref buf);
-            ulong pos = RtPlat.BufAppendCStr(bp, 1399UL, 0UL, file != (nint)0 ? file : (nint)"<unknown>");
-            pos = RtPlat.BufAppendChar(bp, 1399UL, pos, (byte)58);
-            pos = RtPlat.BufAppendU64(bp, 1399UL, pos, (ulong)line);
-            pos = RtPlat.BufAppendChar(bp, 1399UL, pos, (byte)58);
-            pos = RtPlat.BufAppendU64(bp, 1399UL, pos, (ulong)col);
-            pos = RtPlat.BufAppendCStr(bp, 1399UL, pos, (nint)": runtime error: ");
-            pos = RtPlat.BufAppendCStr(bp, 1399UL, pos, msg != (nint)0 ? msg : (nint)"");
+            ulong pos = FormatNote3(bp, file, line, col, msg);
             if (pos > 0UL && NativeMemory.At<byte>(bp, (long)(pos - 1UL)) != (byte)10) {
                 pos = RtPlat.BufAppendChar(bp, 1400UL, pos, (byte)10);
             }
@@ -608,46 +542,11 @@ static class RtTimerDiag {
         SoftNote3(file, line, col, msg);
     }
 
-    // ---- Fatal handler & stdout setup ----
+    // ---- Fatal handler ----
 
     [Export("zan_rt_set_fatal_handler")]
     public static void SetFatalHandler(nint fn) {
         s_fatalHandler = fn;
-    }
-
-    [Export("zan_rt_stdout_setup")]
-    public static void StdoutSetup(nint outFh, int mode, long size) {
-        bool toFile = false;
-#if WINDOWS
-        nint h = RtPlat.WinGetStdHandle(RtPlat.STD_OUTPUT_HANDLE);
-        if (h != (nint)0 && h != (nint)(-1)) {
-            toFile = RtPlat.WinGetFileType(h) == RtPlat.FILE_TYPE_DISK;
-        }
-#else
-        if (outFh != (nint)0) {
-            int fd = RtPlat.PosixFileno(outFh);
-            Buf160 stBuf = new Buf160();
-            nint st = NativeMemory.AddressOf(ref stBuf);
-            if (fd >= 0 && RtPlat.PosixFstat(fd, st) == 0) {
-#if APPLE
-                // Darwin 64-bit struct stat: st_mode is uint16 at offset 4
-                uint stMode = (uint)NativeMemory.Read<ushort>(st + (nint)4);
-#elif X86_64 || WASM32
-                // Linux x86_64 & WASI/WASM32 struct stat: st_mode is uint32 at offset 24
-                uint stMode = NativeMemory.Read<uint>(st + (nint)24);
-#else
-                // Linux asm-generic (aarch64/riscv64) struct stat: st_mode is uint32 at offset 16
-                uint stMode = NativeMemory.Read<uint>(st + (nint)16);
-#endif
-                toFile = (stMode & 0xF000U) == 0x8000U; // S_ISREG
-            }
-        }
-#endif
-        if (toFile) {
-            RtPlat.CSetvbuf(outFh, (nint)0, RtPlat.IOFBF, 65536UL);
-        } else {
-            RtPlat.CSetvbuf(outFh, (nint)0, mode, (ulong)size);
-        }
     }
 
     [Export("zan_rt_fatal")]
