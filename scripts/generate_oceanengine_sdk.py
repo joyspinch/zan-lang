@@ -522,6 +522,7 @@ def build_request_class(req_class: str, fields: list[dict], http_method: str,
 
 
 def chunk_and_write_models(out_dir: pathlib.Path, ns: str, class_blocks: list[list[str]]) -> list[pathlib.Path]:
+    """Emit one <PrimaryType>.zan per primary Request/Response/Event, co-locating nested child DTOs."""
     out_dir.mkdir(parents=True, exist_ok=True)
     header = [
         "// 由 scripts/generate_oceanengine_sdk.py 自动生成 —— 请勿手工编辑。",
@@ -533,21 +534,54 @@ def chunk_and_write_models(out_dir: pathlib.Path, ns: str, class_blocks: list[li
         f"namespace {ns};",
         "",
     ]
-    written: list[pathlib.Path] = []
-    part = 1
-    current = list(header)
+    cls_re = re.compile(r"^\s*(?:public|internal)\s+(?:class|struct|interface|enum)\s+([A-Za-z_][A-Za-z0-9_]*)")
+    named_blocks: list[tuple[str, list[str]]] = []
     for block in class_blocks:
-        if len(current) > len(header) and len(current) + len(block) + 1 > MAX_LINES_PER_FILE:
-            p = out_dir / f"ModelsPart{part}.zan"
-            p.write_text("\n".join(current) + "\n", encoding="utf-8")
-            written.append(p)
-            part += 1
-            current = list(header)
-        current.extend(block)
-        current.append("")
-    if len(current) > len(header):
-        p = out_dir / f"ModelsPart{part}.zan"
-        p.write_text("\n".join(current) + "\n", encoding="utf-8")
+        cname = ""
+        for line in block:
+            m = cls_re.match(line)
+            if m:
+                cname = m.group(1)
+                break
+        if cname:
+            named_blocks.append((cname, block))
+
+    is_spi = out_dir.name == "Spi"
+    if is_spi:
+        primaries = [n for n, _ in named_blocks if re.match(r"^OceanEngineSpi[A-Za-z]+Event\d+$", n)]
+    else:
+        primaries = [n for n, _ in named_blocks if n.endswith("Request") or n.endswith("Response")]
+    primary_set = set(primaries)
+    primaries_by_len = sorted(primaries, key=len, reverse=True)
+    primary_blk: dict[str, list[str]] = {}
+    children: dict[str, list[list[str]]] = {p: [] for p in primaries}
+    standalone: list[tuple[str, list[str]]] = []
+
+    for cname, block in named_blocks:
+        if cname in primary_set:
+            primary_blk[cname] = block
+        else:
+            owner = next((p for p in primaries_by_len if cname.startswith(p)), None)
+            if owner is not None:
+                children[owner].append(block)
+            else:
+                standalone.append((cname, block))
+
+    written: list[pathlib.Path] = []
+    for p_name in primaries:
+        lines = list(header)
+        lines.extend(primary_blk[p_name])
+        for cblk in children[p_name]:
+            lines.append("")
+            lines.extend(cblk)
+        p = out_dir / f"{p_name}.zan"
+        p.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+        written.append(p)
+    for s_name, s_blk in standalone:
+        lines = list(header)
+        lines.extend(s_blk)
+        p = out_dir / f"{s_name}.zan"
+        p.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
         written.append(p)
     return written
 

@@ -318,12 +318,12 @@ for p in files:
     dom_stem = cls[len('WechatMp'):-len('Api')] or 'Common'
     if req_blocks:
         write_layered_contracts(
-            PKG_WECHAT / 'Requests/Mp', f'{dom_stem}Requests.zan',
+            PKG_WECHAT / 'Models/Mp', f'{dom_stem}Requests.zan',
             'Sdk.Wechat.Models.Mp', ['using Sdk.Wechat;'], MARKER,
             'scripts/generate_wechat_mp.py', req_blocks)
     if resp_blocks:
         write_layered_contracts(
-            PKG_WECHAT / 'Responses/Mp', f'{dom_stem}Responses.zan',
+            PKG_WECHAT / 'Models/Mp', f'{dom_stem}Responses.zan',
             'Sdk.Wechat.Models.Mp', ['using Sdk.Wechat;'], MARKER,
             'scripts/generate_wechat_mp.py', resp_blocks)
     lines = [
@@ -334,7 +334,7 @@ for p in files:
         '',
         'namespace Sdk.Wechat.Mp;',
         '',
-        '/// <summary>Strong-typed API facade; Request/Response/DTO contracts live in Requests/Mp, Responses/Mp, Models/Mp.</summary>',
+        '/// <summary>Strong-typed API facade; Request/Response/DTO contracts live in Models/Mp.</summary>',
     ]
     lines += [
         '/// <summary>',

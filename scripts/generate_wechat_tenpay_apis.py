@@ -369,12 +369,12 @@ def render_module(group, root, path, mode, index, models):
     dom_stem = re.sub(r'Api$', '', dom_stem) or 'TenPay'
     if req_blocks:
         write_layered_contracts(
-            PKG_WECHAT / 'Requests/TenPay', f'{dom_stem}Requests.zan',
+            PKG_WECHAT / 'Models/TenPay', f'{dom_stem}Requests.zan',
             'Sdk.Wechat.Models.TenPay', ['using System.Text;', 'using Sdk.Wechat;', 'using Sdk.Wechat.TenPay;'],
             MARKER, 'scripts/generate_wechat_tenpay_apis.py', req_blocks)
     if resp_blocks:
         write_layered_contracts(
-            PKG_WECHAT / 'Responses/TenPay', f'{dom_stem}Responses.zan',
+            PKG_WECHAT / 'Models/TenPay', f'{dom_stem}Responses.zan',
             'Sdk.Wechat.Models.TenPay', ['using Sdk.Wechat;', 'using Sdk.Wechat.TenPay;'],
             MARKER, 'scripts/generate_wechat_tenpay_apis.py', resp_blocks)
     lines += [f'class {cls} {{', f'    {client} client;', '', f'    public {cls}({client} client) {{ this.client = client; }}', '']

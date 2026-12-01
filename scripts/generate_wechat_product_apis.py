@@ -436,12 +436,12 @@ def generate_product(product, config):
         dom_stem = cls[len(config['prefix']):-len('Api')] or 'Common'
         if req_blocks:
             write_layered_contracts(
-                PKG_WECHAT / 'Requests' / product, f'{dom_stem}Requests.zan',
+                PKG_WECHAT / 'Models' / product, f'{dom_stem}Requests.zan',
                 f'Sdk.Wechat.Models.{product}', ['using Sdk.Wechat;'], MARKER,
                 'scripts/generate_wechat_product_apis.py', req_blocks)
         if resp_blocks:
             write_layered_contracts(
-                PKG_WECHAT / 'Responses' / product, f'{dom_stem}Responses.zan',
+                PKG_WECHAT / 'Models' / product, f'{dom_stem}Responses.zan',
                 f'Sdk.Wechat.Models.{product}', ['using Sdk.Wechat;'], MARKER,
                 'scripts/generate_wechat_product_apis.py', resp_blocks)
         lines = [
@@ -452,7 +452,7 @@ def generate_product(product, config):
             '',
             f'namespace {config["namespace"]};',
             '',
-            f'/// <summary>Strong-typed API facade; Request/Response/DTO contracts live in Requests/{product}, Responses/{product}, Models/{product}.</summary>',
+            f'/// <summary>Strong-typed API facade; Request/Response/DTO contracts live in Models/{product}.</summary>',
         ]
         lines += [
             '/// <summary>',

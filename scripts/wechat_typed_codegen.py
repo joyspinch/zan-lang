@@ -409,58 +409,58 @@ class SharedModelRegistry:
         return '\n'.join(lines).rstrip() + '\n'
 
     def render_domains(self, models_dir, namespace, marker, generator, domain_resolver, max_lines=950):
-        """Emit pure DTO entities into semantic domain files (never .PartXX)."""
+        """Emit each pure DTO entity into its own <TypeName>.zan file under models_dir."""
         models_dir.mkdir(parents=True, exist_ok=True)
         for old in models_dir.glob('*.zan'):
             if marker in old.read_text(encoding='utf-8', errors='ignore'):
                 old.unlink()
-        buckets = {}
         for key in sorted(self.models, key=lambda k: self.names[k]):
             name = self.names[key]
-            dom = domain_resolver(name) or 'Common'
-            block = [f'class {name} {{']
-            fields = self.typed_fields.get(key, [])
-            if fields:
-                for ztype, fname in fields:
-                    block.append(f'    public {ztype} {fname};')
-            else:
-                block.append('    public JsonValue Value;')
-            block += ['}', '']
-            buckets.setdefault(dom, []).append((name, block))
-        for dom, entries in sorted(buckets.items()):
             lines = [
                 'using System;',
                 'using System.Json;',
                 '',
                 f'namespace {namespace};',
                 '',
-                '/// <summary>',
-                f'/// {dom} domain shared DTO entities ({marker}; regenerate with {generator}).',
-                '/// </summary>',
+                f'/// <summary>{marker}; regenerate with {generator}.</summary>',
+                f'public class {name} {{',
             ]
-            for _, block in entries:
-                lines.extend(block)
-            text = '\n'.join(lines).rstrip() + '\n'
-            (models_dir / f'{dom}.zan').write_text(text, encoding='utf-8', newline='\n')
+            fields = self.typed_fields.get(key, [])
+            if fields:
+                for ztype, fname in fields:
+                    lines.append(f'    public {ztype} {fname};')
+            else:
+                lines.append('    public JsonValue Value;')
+            lines.append('}')
+            (models_dir / f'{name}.zan').write_text('\n'.join(lines) + '\n', encoding='utf-8', newline='\n')
 
 
 def write_layered_contracts(out_dir, filename, namespace, extra_usings, marker, generator, blocks):
-    """Write Request or Response contract classes into Requests/<Product>/ or Responses/<Product>/."""
+    """Write each Request or Response contract class to its own <TypeName>.zan under Models/<Product>/."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    lines = ['using System;', 'using System.Json;']
+    header = ['using System;', 'using System.Json;']
     for u in extra_usings:
         if u not in ('using System;', 'using System.Json;'):
-            lines.append(u)
-    lines += [
+            header.append(u)
+    header += [
         '',
         f'namespace {namespace};',
         '',
         f'/// <summary>{marker}; regenerate with {generator}.</summary>',
         '',
     ]
+    cls_re = re.compile(r'^\s*(?:(?:public|internal)\s+)?(?:class|struct|interface|enum)\s+([A-Za-z_][A-Za-z0-9_]*)')
     for block in blocks:
+        cname = ''
+        for ln in block:
+            m = cls_re.match(ln)
+            if m:
+                cname = m.group(1)
+                break
+        target_name = f'{cname}.zan' if cname else filename
+        lines = list(header)
         lines.extend(block)
-    (out_dir / filename).write_text('\n'.join(lines).rstrip() + '\n', encoding='utf-8', newline='\n')
+        (out_dir / target_name).write_text('\n'.join(lines).rstrip() + '\n', encoding='utf-8', newline='\n')
 
 
 # Kept as an alias for generator extensions that imported the old name.
