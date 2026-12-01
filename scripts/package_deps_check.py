@@ -154,14 +154,81 @@ def sccs(nodes, deps):
     return out
 
 
+def parse_declared_deps(pkg_file):
+    """Parse explicit [dependencies] / [deps] section from zan.pkg."""
+    text = read(pkg_file)
+    declared = {}
+    in_deps = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            in_deps = line in ("[dependencies]", "[deps]")
+            continue
+        if in_deps and "=" in line:
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"')
+            if k:
+                declared[k] = v
+    return declared
+
+
+def sync_manifests(root, packages, deps):
+    """Write explicit [dependencies] sections into packages/*/zan.pkg (preserving other sections)."""
+    pkg_root = root / "packages"
+    versions = {}
+    for p in packages:
+        m = re.search(r'^\s*version\s*=\s*"([^"]+)"', read(pkg_root / p / "zan.pkg"), re.M)
+        versions[p] = m.group(1) if m else "1.0.0"
+
+    updated = 0
+    for p in packages:
+        pf = pkg_root / p / "zan.pkg"
+        raw = pf.read_text(encoding="utf-8")
+        eol = "\r\n" if "\r\n" in raw else "\n"
+        lines = raw.splitlines()
+        # Strip any existing [dependencies]/[deps] section
+        out = []
+        skip = False
+        for line in lines:
+            st = line.strip()
+            if st.startswith("["):
+                if st in ("[dependencies]", "[deps]"):
+                    skip = True
+                    continue
+                skip = False
+            if not skip:
+                out.append(line)
+        while out and out[-1].strip() == "":
+            out.pop()
+        dep_list = sorted(deps.get(p, ()))
+        if dep_list:
+            out.append("")
+            out.append("[dependencies]")
+            for q in dep_list:
+                out.append(f'{q} = "^{versions.get(q, "1.0.0")}"')
+        new_text = eol.join(out) + eol
+        if new_text != raw:
+            pf.write_text(new_text, encoding="utf-8")
+            updated += 1
+    return updated
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=str(Path(__file__).resolve().parent.parent))
     ap.add_argument("--graph", action="store_true", help="打印完整依赖图")
+    ap.add_argument("--sync-manifests", action="store_true", help="同步显式 [dependencies] 到 packages/*/zan.pkg")
     args = ap.parse_args()
     root = Path(args.root)
 
     packages, deps, evidence = build_graph(root)
+    if args.sync_manifests:
+        n = sync_manifests(root, packages, deps)
+        print(f"package-deps: synced [dependencies] in {n} zan.pkg manifests")
+
     errors = []
 
     for comp in sccs(packages, deps):
@@ -179,6 +246,17 @@ def main():
                     f"foundation package {p} depends on non-foundation {q}: {evidence[(p, q)]}"
                 )
 
+    pkg_root = root / "packages"
+    for p in packages:
+        declared = set(parse_declared_deps(pkg_root / p / "zan.pkg").keys())
+        actual = set(deps.get(p, ()))
+        missing = sorted(actual - declared)
+        if missing:
+            detail = ", ".join(f"{q} ({evidence[(p, q)]})" for q in missing)
+            errors.append(
+                f"{p}/zan.pkg missing [dependencies] entries: {detail} (run scripts/package_deps_check.py --sync-manifests)"
+            )
+
     if args.graph:
         for p in packages:
             print(f"{p} -> {', '.join(sorted(deps.get(p, ()))) or '-'}")
@@ -187,7 +265,7 @@ def main():
         for e in errors:
             print("package-deps: " + e)
         return 1
-    print(f"package-deps OK: {len(packages)} packages, no cycles, foundation layer closed")
+    print(f"package-deps OK: {len(packages)} packages, no cycles, foundation layer closed, manifests synced")
     return 0
 
 

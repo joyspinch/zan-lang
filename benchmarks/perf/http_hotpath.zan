@@ -1,0 +1,105 @@
+using System;
+using System.Net.Http;
+using System.Text;
+
+class HttpHotpathBench {
+    static string FormatFixed2(double val) {
+        long scaled = (long)(val * 100.0 + 0.5);
+        long whole = scaled / 100;
+        long frac = scaled % 100;
+        string fracStr = frac < 10 ? "0" + Convert.ToString(frac) : Convert.ToString(frac);
+        return Convert.ToString(whole) + "." + fracStr;
+    }
+
+    static HttpRouter BuildRouter() {
+        HttpRouter router = new HttpRouter();
+        router.Get("/api/v1/health", "{\"status\":\"ok\"}");
+        router.Get("/api/v1/users", "{\"users\":[{\"id\":1,\"name\":\"alice\"}]}");
+        router.Post("/api/v1/orders", "{\"orderId\":42,\"accepted\":true}");
+        router.Get("/api/v1/items", "{\"items\":[101,102,103]}");
+        router.Post("/api/v1/auth/login", "{\"token\":\"ok\"}");
+        router.Post("/api/v1/auth/refresh", "{\"token\":\"refreshed\"}");
+        router.Get("/metrics", "http_requests_total 1024\n");
+        router.Get("/status", "healthy");
+        return router;
+    }
+
+    static string[] BuildSampleRequests() {
+        string[] samples = new string[4];
+        samples[0] = "GET /api/v1/health HTTP/1.1\r\nHost: api.example.com\r\nUser-Agent: zan-bench/1.0\r\nAccept: application/json\r\nConnection: keep-alive\r\n\r\n";
+        samples[1] = "GET /api/v1/users?page=2&limit=50 HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer tok_12345\r\nAccept: application/json\r\nConnection: keep-alive\r\n\r\n";
+        samples[2] = "POST /api/v1/orders HTTP/1.1\r\nHost: api.example.com\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: keep-alive\r\n\r\n{\"item\":\"gpu\",\"quantity\":2}";
+        samples[3] = "GET /metrics HTTP/1.1\r\nHost: localhost:8080\r\nUser-Agent: Prometheus/2.50\r\nConnection: keep-alive\r\n\r\n";
+        return samples;
+    }
+
+    static long RunIteration(StringView reqView, HttpRequest req, HttpRouter router, StringBuilder sb) {
+        HttpRequest.ParseViewInto(reqView, req);
+        HttpResponse resp = router.Match(req);
+        resp.keepAlive = req.keepAlive;
+        sb.Clear();
+        resp.WriteTo(sb);
+        return (long)sb.Length + (long)resp.statusCode;
+    }
+
+    static void Main() {
+        HttpRouter router = HttpHotpathBench.BuildRouter();
+        string[] samples = HttpHotpathBench.BuildSampleRequests();
+        StringView[] views = new StringView[4];
+        for (int i = 0; i < 4; i = i + 1) {
+            views[i] = StringView.FromString(samples[i]);
+        }
+
+        HttpRequest req = new HttpRequest();
+        StringBuilder sb = new StringBuilder(512);
+        long checksum = 0;
+
+        int warmupIters = 2000;
+        for (int i = 0; i < warmupIters; i = i + 1) {
+            checksum = checksum + HttpHotpathBench.RunIteration(views[i & 3], req, router, sb);
+        }
+
+        int iters = 50000;
+        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        long t0 = Stopwatch.GetTimestamp();
+        for (int i = 0; i < iters; i = i + 1) {
+            checksum = checksum + HttpHotpathBench.RunIteration(views[i & 3], req, router, sb);
+        }
+        long t1 = Stopwatch.GetTimestamp();
+        long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+
+        long freq = Stopwatch.Frequency();
+        double totalSec = (double)(t1 - t0) / (double)freq;
+        double opsPerSec = totalSec > 0.0 ? (double)iters / totalSec : 0.0;
+        double avgUs = totalSec * 1000000.0 / (double)iters;
+        double bytesPerOp = (double)(allocAfter - allocBefore) / (double)iters;
+
+        int latSamples = 5000;
+        int[] sampleNs = new int[latSamples];
+        for (int i = 0; i < latSamples; i = i + 1) {
+            long s0 = Stopwatch.GetTimestamp();
+            checksum = checksum + HttpHotpathBench.RunIteration(views[i & 3], req, router, sb);
+            long s1 = Stopwatch.GetTimestamp();
+            long dt = s1 - s0;
+            long ns = freq > 0 ? (dt * 1000000000L) / freq : 0L;
+            if (ns > 2000000000L) { ns = 2000000000L; }
+            sampleNs[i] = (int)ns;
+        }
+        Array.Sort(sampleNs);
+        int p50Idx = (latSamples * 50) / 100;
+        int p99Idx = (latSamples * 99) / 100;
+        if (p99Idx >= latSamples) { p99Idx = latSamples - 1; }
+        double p50Us = (double)sampleNs[p50Idx] / 1000.0;
+        double p99Us = (double)sampleNs[p99Idx] / 1000.0;
+
+        Console.WriteLine(
+            "BENCH_JSON:{\"name\":\"http_hotpath\",\"iterations\":" + Convert.ToString(iters)
+            + ",\"ops_per_sec\":" + HttpHotpathBench.FormatFixed2(opsPerSec)
+            + ",\"avg_us\":" + HttpHotpathBench.FormatFixed2(avgUs)
+            + ",\"p50_us\":" + HttpHotpathBench.FormatFixed2(p50Us)
+            + ",\"p99_us\":" + HttpHotpathBench.FormatFixed2(p99Us)
+            + ",\"bytes_per_op\":" + HttpHotpathBench.FormatFixed2(bytesPerOp)
+            + ",\"checksum\":" + Convert.ToString(checksum) + "}"
+        );
+    }
+}

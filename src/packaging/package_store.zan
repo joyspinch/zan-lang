@@ -38,7 +38,192 @@ public class PackageStoreManifest {
     public string SubsystemSym = "";
     public string SubsystemDriver = "";
     public List<PackageEmbedSpec> Embeds = new List<PackageEmbedSpec>();
+    public Dictionary<string, string> Dependencies = new Dictionary<string, string>();
     public Dictionary<string, string> Properties = new Dictionary<string, string>();
+}
+
+public class PackageCandidate {
+    public string Name = "";
+    public string Version = "";
+    public Dictionary<string, string> Dependencies = new Dictionary<string, string>();
+
+    public PackageCandidate(string name, string version) {
+        Name = name;
+        Version = version;
+    }
+}
+
+public static class PackageDependencySolver {
+    // Parse "major.minor.patch" into packed ulong ((major<<40)|(minor<<20)|patch), or 0 on error.
+    public static bool TryParseSemver(string text, out int major, out int minor, out int patch) {
+        major = 0; minor = 0; patch = 0;
+        if (text == null || text == "") { return false; }
+        string s = text.Trim();
+        int dash = s.IndexOf("-");
+        if (dash >= 0) { s = s.Substring(0, dash); }
+        int plus = s.IndexOf("+");
+        if (plus >= 0) { s = s.Substring(0, plus); }
+        List<string> parts = s.Split(".");
+        if (parts.Count < 1 || parts.Count > 3) { return false; }
+        if (!TryParseNonNegInt(parts[0], out major)) { return false; }
+        if (parts.Count >= 2 && !TryParseNonNegInt(parts[1], out minor)) { return false; }
+        if (parts.Count >= 3 && !TryParseNonNegInt(parts[2], out patch)) { return false; }
+        return true;
+    }
+
+    private static bool TryParseNonNegInt(string s, out int val) {
+        val = 0;
+        if (s == null || s == "") { return false; }
+        int acc = 0;
+        for (int i = 0; i < s.Length; i++) {
+            int c = s[i] & 255;
+            if (c < 48 || c > 57) { return false; }
+            acc = acc * 10 + (c - 48);
+        }
+        val = acc;
+        return true;
+    }
+
+    public static int CompareSemver(string a, string b) {
+        int aMaj, aMin, aPat, bMaj, bMin, bPat;
+        if (!TryParseSemver(a, out aMaj, out aMin, out aPat)) { return -1; }
+        if (!TryParseSemver(b, out bMaj, out bMin, out bPat)) { return 1; }
+        if (aMaj != bMaj) { return aMaj < bMaj ? -1 : 1; }
+        if (aMin != bMin) { return aMin < bMin ? -1 : 1; }
+        if (aPat != bPat) { return aPat < bPat ? -1 : 1; }
+        return 0;
+    }
+
+    public static bool Satisfies(string version, string constraint) {
+        if (constraint == null) { return true; }
+        string c = constraint.Trim();
+        if (c == "" || c == "*") { return true; }
+        int vMaj, vMin, vPat;
+        if (!TryParseSemver(version, out vMaj, out vMin, out vPat)) { return false; }
+        // Support comma-separated conjuncts (e.g. ">=1.0.0, <2.0.0").
+        List<string> clauses = c.Split(",");
+        for (int i = 0; i < clauses.Count; i++) {
+            string cl = clauses[i].Trim();
+            if (cl == "" || cl == "*") { continue; }
+            if (cl.StartsWith("^")) {
+                int rMaj, rMin, rPat;
+                if (!TryParseSemver(cl.Substring(1), out rMaj, out rMin, out rPat)) { return false; }
+                if (CompareSemver(version, cl.Substring(1)) < 0) { return false; }
+                if (rMaj > 0) {
+                    if (vMaj != rMaj) { return false; }
+                } else if (rMin > 0) {
+                    if (vMaj != 0 || vMin != rMin) { return false; }
+                } else {
+                    if (vMaj != 0 || vMin != 0 || vPat != rPat) { return false; }
+                }
+            } else if (cl.StartsWith("~")) {
+                int rMaj, rMin, rPat;
+                if (!TryParseSemver(cl.Substring(1), out rMaj, out rMin, out rPat)) { return false; }
+                if (CompareSemver(version, cl.Substring(1)) < 0) { return false; }
+                if (vMaj != rMaj || vMin != rMin) { return false; }
+            } else if (cl.StartsWith(">=")) {
+                if (CompareSemver(version, cl.Substring(2)) < 0) { return false; }
+            } else if (cl.StartsWith("<=")) {
+                if (CompareSemver(version, cl.Substring(2)) > 0) { return false; }
+            } else if (cl.StartsWith(">")) {
+                if (CompareSemver(version, cl.Substring(1)) <= 0) { return false; }
+            } else if (cl.StartsWith("<")) {
+                if (CompareSemver(version, cl.Substring(1)) >= 0) { return false; }
+            } else if (cl.StartsWith("=")) {
+                if (CompareSemver(version, cl.Substring(1)) != 0) { return false; }
+            } else {
+                if (CompareSemver(version, cl) != 0) { return false; }
+            }
+        }
+        return true;
+    }
+
+    // Backtracking dependency solver: finds a globally consistent assignment
+    // preferring highest compatible SemVer for each package; backtracks on diamond conflict.
+    public static bool Solve(
+        Dictionary<string, string> roots,
+        Dictionary<string, List<PackageCandidate>> registry,
+        out Dictionary<string, PackageCandidate> resolved,
+        out string error) {
+        resolved = new Dictionary<string, PackageCandidate>();
+        error = "";
+        List<string> reqNames = new List<string>();
+        List<string> reqRanges = new List<string>();
+        foreach (string k in roots.Keys) {
+            reqNames.Add(k);
+            reqRanges.Add(roots[k]);
+        }
+        Dictionary<string, PackageCandidate> chosen = new Dictionary<string, PackageCandidate>();
+        if (Backtrack(reqNames, reqRanges, 0, registry, chosen, out error)) {
+            resolved = chosen;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool Backtrack(
+        List<string> reqNames,
+        List<string> reqRanges,
+        int idx,
+        Dictionary<string, List<PackageCandidate>> registry,
+        Dictionary<string, PackageCandidate> chosen,
+        out string error) {
+        error = "";
+        if (idx >= reqNames.Count) { return true; }
+        string pkg = reqNames[idx];
+        string range = reqRanges[idx];
+        if (chosen.ContainsKey(pkg)) {
+            PackageCandidate picked = chosen[pkg];
+            if (Satisfies(picked.Version, range)) {
+                return Backtrack(reqNames, reqRanges, idx + 1, registry, chosen, out error);
+            }
+            error = "version conflict on " + pkg + ": selected " + picked.Version + " does not satisfy " + range;
+            return false;
+        }
+        if (!registry.ContainsKey(pkg)) {
+            error = "missing package: " + pkg;
+            return false;
+        }
+        List<PackageCandidate> all = registry[pkg];
+        // Try candidates sorted highest SemVer first.
+        List<PackageCandidate> sorted = new List<PackageCandidate>();
+        for (int i = 0; i < all.Count; i++) {
+            if (Satisfies(all[i].Version, range)) { sorted.Add(all[i]); }
+        }
+        for (int i = 0; i < sorted.Count; i++) {
+            for (int j = i + 1; j < sorted.Count; j++) {
+                if (CompareSemver(sorted[j].Version, sorted[i].Version) > 0) {
+                    PackageCandidate tmp = sorted[i];
+                    sorted[i] = sorted[j];
+                    sorted[j] = tmp;
+                }
+            }
+        }
+        if (sorted.Count == 0) {
+            error = "no version of " + pkg + " satisfies " + range;
+            return false;
+        }
+        string lastErr = "";
+        for (int i = 0; i < sorted.Count; i++) {
+            PackageCandidate cand = sorted[i];
+            chosen[pkg] = cand;
+            int prevCount = reqNames.Count;
+            foreach (string dep in cand.Dependencies.Keys) {
+                reqNames.Add(dep);
+                reqRanges.Add(cand.Dependencies[dep]);
+            }
+            if (Backtrack(reqNames, reqRanges, idx + 1, registry, chosen, out lastErr)) {
+                return true;
+            }
+            while (reqNames.Count > prevCount) {
+                reqNames.RemoveAt(reqNames.Count - 1);
+                reqRanges.RemoveAt(reqRanges.Count - 1);
+            }
+            chosen.Remove(pkg);
+        }
+        error = lastErr;
+        return false;
+    }
 }
 
 #if WINDOWS
@@ -54,11 +239,19 @@ class PackageStoreEntry {
 #endif
 
 public static class PackageStore {
-    // The package index uses the same Windows store as the installer.
+    // Cross-platform content-addressed global package store root.
     public static string GlobalStore() {
         #if WINDOWS
         string local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
         if (local != null && local != "") { return Path.Combine(local, "Zan\\packages"); }
+        #elif MACOS
+        string home = Environment.GetEnvironmentVariable("HOME");
+        if (home != null && home != "") { return Path.Combine(home, "Library/Caches/Zan/packages"); }
+        #else
+        string xdg = Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
+        if (xdg != null && xdg != "") { return Path.Combine(xdg, "zan/packages"); }
+        string home = Environment.GetEnvironmentVariable("HOME");
+        if (home != null && home != "") { return Path.Combine(home, ".cache/zan/packages"); }
         #endif
         return "";
     }
@@ -531,6 +724,15 @@ public static class PackageStore {
                 manifest.Subsystem = JsonString(root, "subsystem");
                 manifest.SubsystemSym = JsonString(root, "subsystem_sym");
                 manifest.SubsystemDriver = JsonString(root, "subsystem_driver");
+                JsonValue depsObj = root.Get("dependencies");
+                if (depsObj != null && depsObj.IsObject() && depsObj.keys != null) {
+                    List<string> depKeys = depsObj.keys;
+                    for (int di = 0; di < depKeys.Count; di++) {
+                        string dk = depKeys[di];
+                        string dv = JsonString(depsObj, dk);
+                        if (dk != "" && dv != "") { manifest.Dependencies[dk] = dv; }
+                    }
+                }
             } else {
                 ReadIni(text, manifest);
             }
@@ -555,6 +757,7 @@ public static class PackageStore {
     private static void ReadIni(string text, PackageStoreManifest manifest) {
         bool metadata = true;
         bool inEmbed = false;
+        bool inDeps = false;
         bool dependencyArray = false;
         int start = 0;
         while (start < text.Length) {
@@ -565,12 +768,25 @@ public static class PackageStore {
             if (line != "" && !line.StartsWith("#")) {
                 if (line.StartsWith("[")) {
                     inEmbed = line.StartsWith("[embed]") || line.StartsWith("[embeds]");
-                    metadata = !inEmbed && !line.StartsWith("[deps]") && !line.StartsWith("[dependencies]");
+                    inDeps = line.StartsWith("[deps]") || line.StartsWith("[dependencies]");
+                    metadata = !inEmbed && !inDeps;
                     dependencyArray = false;
                 } else if (dependencyArray) {
                     dependencyArray = !ClosesArray(line);
                 } else if (inEmbed) {
                     ParseEmbedIniLine(line, manifest);
+                } else if (inDeps) {
+                    int keyEnd = 0;
+                    while (keyEnd < line.Length && line[keyEnd] != '=' && !IsSpace(line[keyEnd] & 255)) { keyEnd++; }
+                    string depKey = line.Substring(0, keyEnd).Trim();
+                    int valueAt = SkipSpace(line, keyEnd);
+                    if (valueAt < line.Length && line[valueAt] == '=') { valueAt = SkipSpace(line, valueAt + 1); }
+                    if (depKey != "") {
+                        int afterVal = 0;
+                        string depVer = IniValueEnd(line, valueAt, out afterVal);
+                        if (depVer == "") { depVer = "*"; }
+                        manifest.Dependencies[depKey] = depVer;
+                    }
                 } else if (metadata) {
                     int keyEnd = 0;
                     while (keyEnd < line.Length && line[keyEnd] != '=' && !IsSpace(line[keyEnd] & 255)) { keyEnd++; }
