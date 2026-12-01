@@ -1,0 +1,519 @@
+using System;
+
+namespace Zan.Compiler.Llvm;
+
+// Strongly-typed wrapper over LLVMBuilderRef for in-memory LLVM 20 IR construction.
+// Uses a reusable off-heap scratch buffer for instruction names so hot-path Build*
+// calls perform zero heap allocations.
+public class LlvmBuilder : IDisposable {
+    private const int InitialNameCap = 256;
+
+    private nint handle;
+    private nint nameBuf;
+    private int nameCap;
+
+    private LlvmBuilder(nint rawHandle) {
+        this.handle = rawHandle;
+        this.nameBuf = NativeMemory.Alloc(InitialNameCap);
+        this.nameCap = this.nameBuf != 0 ? InitialNameCap : 0;
+        if (this.nameBuf != 0) {
+            Marshal.WriteByte(this.nameBuf, (byte)0);
+        }
+    }
+
+    public nint Handle {
+        get { return this.handle; }
+    }
+
+    public bool IsDisposed {
+        get { return this.handle == 0; }
+    }
+
+    public static LlvmBuilder Create(LlvmContext ctx) {
+        if (ctx == null || ctx.Handle == 0) {
+            throw new ArgumentException("LlvmBuilder.Create: invalid LlvmContext");
+        }
+        nint b = NativeMemory.Invoke<nint>(LlvmLib.FnCreateBuilderInContext, ctx.Handle);
+        if (b == 0) {
+            throw new InvalidOperationException("LLVMCreateBuilderInContext returned null");
+        }
+        return new LlvmBuilder(b);
+    }
+
+    public void Dispose() {
+        if (this.handle != 0) {
+            NativeMemory.InvokeVoid(LlvmLib.FnDisposeBuilder, this.handle);
+            this.handle = 0;
+        }
+        if (this.nameBuf != 0) {
+            NativeMemory.Free(this.nameBuf);
+            this.nameBuf = 0;
+            this.nameCap = 0;
+        }
+    }
+
+    private nint NamePtr(string name) {
+        int len = name == null ? 0 : name.Length;
+        int needed = len + 1;
+        if (this.nameBuf == 0 || needed > this.nameCap) {
+            int newCap = this.nameCap > 0 ? this.nameCap : InitialNameCap;
+            while (newCap < needed) {
+                newCap = newCap * 2;
+            }
+            nint grown = this.nameBuf == 0
+                ? NativeMemory.Alloc(newCap)
+                : NativeMemory.Realloc(this.nameBuf, newCap);
+            if (grown == 0) {
+                throw new Exception("LlvmBuilder.NamePtr: out of memory");
+            }
+            this.nameBuf = grown;
+            this.nameCap = newCap;
+        }
+        if (len > 0) {
+            NativeMemory.PutString(this.nameBuf, 0, name, len);
+        }
+        Marshal.WriteByte(this.nameBuf, len, (byte)0);
+        return this.nameBuf;
+    }
+
+    // ---- Positioning ----
+
+    public void PositionAtEnd(nint bb) {
+        NativeMemory.InvokeVoid(LlvmLib.FnPositionBuilderAtEnd, this.handle, bb);
+    }
+
+    public void PositionBefore(nint instr) {
+        NativeMemory.InvokeVoid(LlvmLib.FnPositionBuilderBefore, this.handle, instr);
+    }
+
+    public nint GetInsertBlock() {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnGetInsertBlock, this.handle);
+    }
+
+    // ---- Terminators & Exception Handling ----
+
+    public nint BuildRetVoid() {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildRetVoid, this.handle);
+    }
+
+    public nint BuildRet(nint v) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildRet, this.handle, v);
+    }
+
+    public nint BuildBr(nint dest) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildBr, this.handle, dest);
+    }
+
+    public nint BuildCondBr(nint cond, nint thenBb, nint elseBb) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildCondBr, this.handle, cond, thenBb, elseBb);
+    }
+
+    public nint BuildSwitch(nint v, nint defaultBb, uint numCases) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildSwitch, this.handle, v, defaultBb, numCases);
+    }
+
+    public void AddCase(nint sw, nint onVal, nint dest) {
+        NativeMemory.InvokeVoid(LlvmLib.FnAddCase, sw, onVal, dest);
+    }
+
+    public nint BuildUnreachable() {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildUnreachable, this.handle);
+    }
+
+    public nint BuildInvoke2(nint fnTy, nint fn, nint[] args, nint thenBb, nint catchBb, string name) {
+        return NativeMemory.Invoke<nint>(
+            LlvmLib.FnBuildInvoke2,
+            this.handle,
+            fnTy,
+            fn,
+            LlvmLib.ArrayPtr(args),
+            LlvmLib.ArrayLen(args),
+            thenBb,
+            catchBb,
+            this.NamePtr(name));
+    }
+
+    public nint BuildResume(nint exn) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildResume, this.handle, exn);
+    }
+
+    public nint BuildLandingPad(nint ty, nint persFn, uint numClauses, string name) {
+        return NativeMemory.Invoke<nint>(
+            LlvmLib.FnBuildLandingPad,
+            this.handle,
+            ty,
+            persFn,
+            numClauses,
+            this.NamePtr(name));
+    }
+
+    public void AddClause(nint lpad, nint clauseVal) {
+        NativeMemory.InvokeVoid(LlvmLib.FnAddClause, lpad, clauseVal);
+    }
+
+    public void SetCleanup(nint lpad, bool isCleanup) {
+        NativeMemory.InvokeVoid(LlvmLib.FnSetCleanup, lpad, isCleanup ? 1 : 0);
+    }
+
+    // ---- Integer & Floating-Point Arithmetic & Bitwise ----
+
+    public nint BuildAdd(nint lhs, nint rhs, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildAdd, this.handle, lhs, rhs, this.NamePtr(name));
+    }
+
+    public nint BuildSub(nint lhs, nint rhs, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildSub, this.handle, lhs, rhs, this.NamePtr(name));
+    }
+
+    public nint BuildMul(nint lhs, nint rhs, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildMul, this.handle, lhs, rhs, this.NamePtr(name));
+    }
+
+    public nint BuildSDiv(nint lhs, nint rhs, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildSDiv, this.handle, lhs, rhs, this.NamePtr(name));
+    }
+
+    public nint BuildUDiv(nint lhs, nint rhs, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildUDiv, this.handle, lhs, rhs, this.NamePtr(name));
+    }
+
+    public nint BuildSRem(nint lhs, nint rhs, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildSRem, this.handle, lhs, rhs, this.NamePtr(name));
+    }
+
+    public nint BuildURem(nint lhs, nint rhs, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildURem, this.handle, lhs, rhs, this.NamePtr(name));
+    }
+
+    public nint BuildNeg(nint v, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildNeg, this.handle, v, this.NamePtr(name));
+    }
+
+    public nint BuildFAdd(nint lhs, nint rhs, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildFAdd, this.handle, lhs, rhs, this.NamePtr(name));
+    }
+
+    public nint BuildFSub(nint lhs, nint rhs, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildFSub, this.handle, lhs, rhs, this.NamePtr(name));
+    }
+
+    public nint BuildFMul(nint lhs, nint rhs, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildFMul, this.handle, lhs, rhs, this.NamePtr(name));
+    }
+
+    public nint BuildFDiv(nint lhs, nint rhs, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildFDiv, this.handle, lhs, rhs, this.NamePtr(name));
+    }
+
+    public nint BuildFRem(nint lhs, nint rhs, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildFRem, this.handle, lhs, rhs, this.NamePtr(name));
+    }
+
+    public nint BuildFNeg(nint v, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildFNeg, this.handle, v, this.NamePtr(name));
+    }
+
+    public nint BuildAnd(nint lhs, nint rhs, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildAnd, this.handle, lhs, rhs, this.NamePtr(name));
+    }
+
+    public nint BuildOr(nint lhs, nint rhs, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildOr, this.handle, lhs, rhs, this.NamePtr(name));
+    }
+
+    public nint BuildXor(nint lhs, nint rhs, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildXor, this.handle, lhs, rhs, this.NamePtr(name));
+    }
+
+    public nint BuildShl(nint lhs, nint rhs, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildShl, this.handle, lhs, rhs, this.NamePtr(name));
+    }
+
+    public nint BuildLShr(nint lhs, nint rhs, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildLShr, this.handle, lhs, rhs, this.NamePtr(name));
+    }
+
+    public nint BuildAShr(nint lhs, nint rhs, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildAShr, this.handle, lhs, rhs, this.NamePtr(name));
+    }
+
+    public nint BuildNot(nint v, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildNot, this.handle, v, this.NamePtr(name));
+    }
+
+    // ---- Memory & Aggregates (Opaque-Pointer LLVM 20 APIs) ----
+
+    public nint BuildAlloca(nint ty, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildAlloca, this.handle, ty, this.NamePtr(name));
+    }
+
+    public nint BuildLoad2(nint ty, nint ptr, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildLoad2, this.handle, ty, ptr, this.NamePtr(name));
+    }
+
+    public nint BuildStore(nint val, nint ptr) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildStore, this.handle, val, ptr);
+    }
+
+    public nint BuildGep2(nint ty, nint ptr, nint[] indices, string name) {
+        return NativeMemory.Invoke<nint>(
+            LlvmLib.FnBuildGep2,
+            this.handle,
+            ty,
+            ptr,
+            LlvmLib.ArrayPtr(indices),
+            LlvmLib.ArrayLen(indices),
+            this.NamePtr(name));
+    }
+
+    public nint BuildInBoundsGep2(nint ty, nint ptr, nint[] indices, string name) {
+        return NativeMemory.Invoke<nint>(
+            LlvmLib.FnBuildInBoundsGep2,
+            this.handle,
+            ty,
+            ptr,
+            LlvmLib.ArrayPtr(indices),
+            LlvmLib.ArrayLen(indices),
+            this.NamePtr(name));
+    }
+
+    public nint BuildStructGep2(nint structTy, nint ptr, uint idx, string name) {
+        return NativeMemory.Invoke<nint>(
+            LlvmLib.FnBuildStructGep2,
+            this.handle,
+            structTy,
+            ptr,
+            idx,
+            this.NamePtr(name));
+    }
+
+    public nint BuildExtractValue(nint agg, uint idx, string name) {
+        return NativeMemory.Invoke<nint>(
+            LlvmLib.FnBuildExtractValue,
+            this.handle,
+            agg,
+            idx,
+            this.NamePtr(name));
+    }
+
+    public nint BuildInsertValue(nint agg, nint elt, uint idx, string name) {
+        return NativeMemory.Invoke<nint>(
+            LlvmLib.FnBuildInsertValue,
+            this.handle,
+            agg,
+            elt,
+            idx,
+            this.NamePtr(name));
+    }
+
+    public nint BuildGlobalStringPtr(string str, string name) {
+        nint strPtr = LlvmLib.AllocCString(str);
+        try {
+            return NativeMemory.Invoke<nint>(
+                LlvmLib.FnBuildGlobalStringPtr,
+                this.handle,
+                strPtr,
+                this.NamePtr(name));
+        } finally {
+            LlvmLib.FreeCString(strPtr);
+        }
+    }
+
+    public nint BuildMemCpy(nint dst, uint dstAlign, nint src, uint srcAlign, nint size) {
+        return NativeMemory.Invoke<nint>(
+            LlvmLib.FnBuildMemCpy,
+            this.handle,
+            dst,
+            dstAlign,
+            src,
+            srcAlign,
+            size);
+    }
+
+    public nint BuildMemMove(nint dst, uint dstAlign, nint src, uint srcAlign, nint size) {
+        return NativeMemory.Invoke<nint>(
+            LlvmLib.FnBuildMemMove,
+            this.handle,
+            dst,
+            dstAlign,
+            src,
+            srcAlign,
+            size);
+    }
+
+    public nint BuildMemSet(nint ptr, nint val, nint len, uint align) {
+        return NativeMemory.Invoke<nint>(
+            LlvmLib.FnBuildMemSet,
+            this.handle,
+            ptr,
+            val,
+            len,
+            align);
+    }
+
+    public void SetAlignment(nint instr, uint bytes) {
+        NativeMemory.InvokeVoid(LlvmLib.FnSetAlignment, instr, bytes);
+    }
+
+    public void SetVolatile(nint instr, bool isVolatile) {
+        NativeMemory.InvokeVoid(LlvmLib.FnSetVolatile, instr, isVolatile ? 1 : 0);
+    }
+
+    // ---- Casts ----
+
+    public nint BuildTrunc(nint val, nint destTy, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildTrunc, this.handle, val, destTy, this.NamePtr(name));
+    }
+
+    public nint BuildZExt(nint val, nint destTy, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildZExt, this.handle, val, destTy, this.NamePtr(name));
+    }
+
+    public nint BuildSExt(nint val, nint destTy, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildSExt, this.handle, val, destTy, this.NamePtr(name));
+    }
+
+    public nint BuildFPToUI(nint val, nint destTy, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildFPToUI, this.handle, val, destTy, this.NamePtr(name));
+    }
+
+    public nint BuildFPToSI(nint val, nint destTy, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildFPToSI, this.handle, val, destTy, this.NamePtr(name));
+    }
+
+    public nint BuildUIToFP(nint val, nint destTy, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildUIToFP, this.handle, val, destTy, this.NamePtr(name));
+    }
+
+    public nint BuildSIToFP(nint val, nint destTy, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildSIToFP, this.handle, val, destTy, this.NamePtr(name));
+    }
+
+    public nint BuildFPTrunc(nint val, nint destTy, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildFPTrunc, this.handle, val, destTy, this.NamePtr(name));
+    }
+
+    public nint BuildFPExt(nint val, nint destTy, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildFPExt, this.handle, val, destTy, this.NamePtr(name));
+    }
+
+    public nint BuildPtrToInt(nint val, nint destTy, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildPtrToInt, this.handle, val, destTy, this.NamePtr(name));
+    }
+
+    public nint BuildIntToPtr(nint val, nint destTy, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildIntToPtr, this.handle, val, destTy, this.NamePtr(name));
+    }
+
+    public nint BuildBitCast(nint val, nint destTy, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildBitCast, this.handle, val, destTy, this.NamePtr(name));
+    }
+
+    public nint BuildZExtOrBitCast(nint val, nint destTy, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildZExtOrBitCast, this.handle, val, destTy, this.NamePtr(name));
+    }
+
+    public nint BuildSExtOrBitCast(nint val, nint destTy, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildSExtOrBitCast, this.handle, val, destTy, this.NamePtr(name));
+    }
+
+    public nint BuildTruncOrBitCast(nint val, nint destTy, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildTruncOrBitCast, this.handle, val, destTy, this.NamePtr(name));
+    }
+
+    // ---- Comparisons, SSA & Calls ----
+
+    public nint BuildICmp(int pred, nint lhs, nint rhs, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildICmp, this.handle, pred, lhs, rhs, this.NamePtr(name));
+    }
+
+    public nint BuildFCmp(int pred, nint lhs, nint rhs, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildFCmp, this.handle, pred, lhs, rhs, this.NamePtr(name));
+    }
+
+    public nint BuildPhi(nint ty, string name) {
+        return NativeMemory.Invoke<nint>(LlvmLib.FnBuildPhi, this.handle, ty, this.NamePtr(name));
+    }
+
+    public void AddIncoming(nint phi, nint[] vals, nint[] blocks) {
+        uint vc = LlvmLib.ArrayLen(vals);
+        uint bc = LlvmLib.ArrayLen(blocks);
+        if (vc != bc) {
+            throw new ArgumentException("LlvmBuilder.AddIncoming: vals and blocks length mismatch");
+        }
+        if (vc == 0U) {
+            return;
+        }
+        NativeMemory.InvokeVoid(
+            LlvmLib.FnAddIncoming,
+            phi,
+            LlvmLib.ArrayPtr(vals),
+            LlvmLib.ArrayPtr(blocks),
+            vc);
+    }
+
+    public nint BuildSelect(nint cond, nint thenVal, nint elseVal, string name) {
+        return NativeMemory.Invoke<nint>(
+            LlvmLib.FnBuildSelect,
+            this.handle,
+            cond,
+            thenVal,
+            elseVal,
+            this.NamePtr(name));
+    }
+
+    public nint BuildCall2(nint fnTy, nint fn, nint[] args, string name) {
+        return NativeMemory.Invoke<nint>(
+            LlvmLib.FnBuildCall2,
+            this.handle,
+            fnTy,
+            fn,
+            LlvmLib.ArrayPtr(args),
+            LlvmLib.ArrayLen(args),
+            this.NamePtr(name));
+    }
+
+    public void SetInstructionCallConv(nint callInst, uint callConv) {
+        NativeMemory.InvokeVoid(LlvmLib.FnSetInstructionCallConv, callInst, callConv);
+    }
+
+    // ---- Atomics ----
+
+    public nint BuildAtomicRmw(int op, nint ptr, nint val, int ordering, bool singleThread) {
+        return NativeMemory.Invoke<nint>(
+            LlvmLib.FnBuildAtomicRmw,
+            this.handle,
+            op,
+            ptr,
+            val,
+            ordering,
+            singleThread ? 1 : 0);
+    }
+
+    public nint BuildAtomicCmpXchg(
+        nint ptr,
+        nint cmp,
+        nint newVal,
+        int successOrdering,
+        int failureOrdering,
+        bool singleThread) {
+        return NativeMemory.Invoke<nint>(
+            LlvmLib.FnBuildAtomicCmpXchg,
+            this.handle,
+            ptr,
+            cmp,
+            newVal,
+            successOrdering,
+            failureOrdering,
+            singleThread ? 1 : 0);
+    }
+
+    public nint BuildFence(int ordering, bool singleThread, string name) {
+        return NativeMemory.Invoke<nint>(
+            LlvmLib.FnBuildFence,
+            this.handle,
+            ordering,
+            singleThread ? 1 : 0,
+            this.NamePtr(name));
+    }
+}
