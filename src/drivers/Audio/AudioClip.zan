@@ -1,0 +1,244 @@
+using System;
+using System.IO;
+
+namespace Zan.Drivers.Audio;
+
+// Interleaved IEEE-754 float32 PCM audio clip normalized to [-1.0, 1.0].
+public class AudioClip {
+    public const int MaxChannels = 8;
+    public const int MinSampleRate = 1;
+    public const int MaxSampleRate = 384000;
+
+    int sampleRate;
+    int channels;
+    int frameCount;
+    float[] samples;
+
+    public int SampleRate {
+        get { return this.sampleRate; }
+    }
+
+    public int Channels {
+        get { return this.channels; }
+    }
+
+    public int FrameCount {
+        get { return this.frameCount; }
+    }
+
+    public float[] Samples {
+        get { return this.samples; }
+    }
+
+    public long TotalSampleCount {
+        get { return (long)this.frameCount * (long)this.channels; }
+    }
+
+    public double DurationSeconds {
+        get {
+            if (this.sampleRate <= 0 || this.frameCount <= 0) {
+                return 0.0;
+            }
+            return (double)this.frameCount / (double)this.sampleRate;
+        }
+    }
+
+    public int DurationMilliseconds {
+        get {
+            if (this.sampleRate <= 0 || this.frameCount <= 0) {
+                return 0;
+            }
+            return (int)(((long)this.frameCount * 1000L) / (long)this.sampleRate);
+        }
+    }
+
+    public bool IsValid {
+        get {
+            return this.samples != null
+                && this.sampleRate >= AudioClip.MinSampleRate
+                && this.sampleRate <= AudioClip.MaxSampleRate
+                && this.channels >= 1
+                && this.channels <= AudioClip.MaxChannels
+                && this.frameCount > 0;
+        }
+    }
+
+    public AudioClip(int sampleRate, int channels, float[] samples) {
+        if (sampleRate < AudioClip.MinSampleRate || sampleRate > AudioClip.MaxSampleRate) {
+            throw new ArgumentOutOfRangeException("sampleRate", "AudioClip sample rate out of range.");
+        }
+        if (channels < 1 || channels > AudioClip.MaxChannels) {
+            throw new ArgumentOutOfRangeException("channels", "AudioClip channel count out of range.");
+        }
+        if (samples == null) {
+            throw new ArgumentNullException("samples");
+        }
+        int frames = samples.Length / channels;
+        this.sampleRate = sampleRate;
+        this.channels = channels;
+        this.frameCount = frames;
+        this.samples = samples;
+    }
+
+    public float GetSample(int frameIndex, int channelIndex) {
+        if (frameIndex < 0 || frameIndex >= this.frameCount) {
+            return 0.0f;
+        }
+        if (channelIndex < 0 || channelIndex >= this.channels) {
+            return 0.0f;
+        }
+        return this.samples[frameIndex * this.channels + channelIndex];
+    }
+
+    // Linear-interpolated resampler producing a new AudioClip at targetSampleRate.
+    public AudioClip ResampleTo(int targetSampleRate) {
+        if (targetSampleRate < AudioClip.MinSampleRate || targetSampleRate > AudioClip.MaxSampleRate) {
+            throw new ArgumentOutOfRangeException("targetSampleRate", "Target sample rate out of range.");
+        }
+        if (this.frameCount <= 0 || targetSampleRate == this.sampleRate) {
+            float[] copy = new float[this.samples.Length];
+            if (this.samples.Length > 0) {
+                NativeMemory.Copy((nint)copy, (nint)this.samples, this.samples.Length * 4);
+            }
+            return new AudioClip(targetSampleRate, this.channels, copy);
+        }
+
+        long outFrames64 = ((long)this.frameCount * (long)targetSampleRate + (long)(this.sampleRate / 2)) / (long)this.sampleRate;
+        if (outFrames64 < 1L) {
+            outFrames64 = 1L;
+        }
+        long totalOut64 = outFrames64 * (long)this.channels;
+        if (totalOut64 > 2147483647L) {
+            throw new ArgumentOutOfRangeException("targetSampleRate", "Resampled clip exceeds maximum buffer size.");
+        }
+
+        int outFrames = (int)outFrames64;
+        int chCount = this.channels;
+        int srcFrames = this.frameCount;
+        float[] src = this.samples;
+        float[] dst = new float[(int)totalOut64];
+        double ratio = (double)this.sampleRate / (double)targetSampleRate;
+
+        for (int f = 0; f < outFrames; f++) {
+            double srcPos = (double)f * ratio;
+            int i0 = (int)srcPos;
+            if (i0 >= srcFrames) {
+                i0 = srcFrames - 1;
+            }
+            int i1 = i0 + 1;
+            if (i1 >= srcFrames) {
+                i1 = srcFrames - 1;
+            }
+            float frac = (float)(srcPos - (double)i0);
+            int srcBase0 = i0 * chCount;
+            int srcBase1 = i1 * chCount;
+            int dstBase = f * chCount;
+            for (int ch = 0; ch < chCount; ch++) {
+                float s0 = src[srcBase0 + ch];
+                float s1 = src[srcBase1 + ch];
+                dst[dstBase + ch] = s0 + (s1 - s0) * frac;
+            }
+        }
+
+        return new AudioClip(targetSampleRate, chCount, dst);
+    }
+
+    // Converts mono or multi-channel clip to interleaved stereo.
+    public AudioClip ToStereo() {
+        int frames = this.frameCount;
+        float[] dst = new float[frames * 2];
+        float[] src = this.samples;
+        int ch = this.channels;
+
+        if (ch == 1) {
+            for (int f = 0; f < frames; f++) {
+                float s = src[f];
+                int d = f * 2;
+                dst[d] = s;
+                dst[d + 1] = s;
+            }
+        } else if (ch == 2) {
+            if (frames > 0) {
+                NativeMemory.Copy((nint)dst, (nint)src, frames * 2 * 4);
+            }
+        } else {
+            float inv = 1.0f / (float)Math.Sqrt((double)ch * 0.5);
+            for (int f = 0; f < frames; f++) {
+                int sBase = f * ch;
+                float left = 0.0f;
+                float right = 0.0f;
+                for (int c = 0; c < ch; c++) {
+                    if ((c & 1) == 0) {
+                        left = left + src[sBase + c];
+                    } else {
+                        right = right + src[sBase + c];
+                    }
+                }
+                int d = f * 2;
+                dst[d] = left * inv;
+                dst[d + 1] = right * inv;
+            }
+        }
+
+        return new AudioClip(this.sampleRate, 2, dst);
+    }
+
+    // Converts stereo or multi-channel clip to mono by averaging channels per frame.
+    public AudioClip ToMono() {
+        int frames = this.frameCount;
+        float[] dst = new float[frames];
+        float[] src = this.samples;
+        int ch = this.channels;
+
+        if (ch == 1) {
+            if (frames > 0) {
+                NativeMemory.Copy((nint)dst, (nint)src, frames * 4);
+            }
+        } else {
+            float inv = 1.0f / (float)ch;
+            for (int f = 0; f < frames; f++) {
+                int sBase = f * ch;
+                float sum = 0.0f;
+                for (int c = 0; c < ch; c++) {
+                    sum = sum + src[sBase + c];
+                }
+                dst[f] = sum * inv;
+            }
+        }
+
+        return new AudioClip(this.sampleRate, 1, dst);
+    }
+
+    public byte[] ToWavBytes() {
+        return WavCodec.EncodePcm(this, 16);
+    }
+
+    public byte[] ToWavBytes(int bitsPerSample) {
+        return WavCodec.EncodePcm(this, bitsPerSample);
+    }
+
+    public byte[] ToWavFloatBytes() {
+        return WavCodec.EncodeFloat32(this);
+    }
+
+    public void SaveWav(string path) {
+        File.WriteAllBytes(path, WavCodec.EncodePcm(this, 16));
+    }
+
+    public void SaveWav(string path, int bitsPerSample) {
+        File.WriteAllBytes(path, WavCodec.EncodePcm(this, bitsPerSample));
+    }
+
+    public void SaveWavFloat(string path) {
+        File.WriteAllBytes(path, WavCodec.EncodeFloat32(this));
+    }
+
+    public static AudioClip FromWavBytes(byte[] data) {
+        return WavCodec.Decode(data);
+    }
+
+    public static AudioClip LoadWav(string path) {
+        byte[] data = File.ReadAllBytes(path);
+        return WavCodec.Decode(data);
+    }
+}

@@ -1,10 +1,26 @@
-// rt_hw_cpu.zan: Cross-platform pure-Zan CPU feature detection and KAT gate state
+// HwCpu.zan: Cross-platform pure-Zan CPU feature detection and KAT gate state
 // (pure-Zan replacement for src/accel_c/hw/rt_hw_cpu.c).
 // Zero inline assembly, zero heap allocation, zero [ThreadStatic].
+//
+// NOTE: Current pure-Zan Zan.Accel kernels are constant-time software implementations
+// (verified against FIPS/NIST/SM4 KATs). Hardware SIMD/AES-NI/ARMv8-Crypto dispatch
+// will be wired in once the new pure-Zan compiler backend exposes LLVM target intrinsics.
 
 using System;
 
-namespace Zan.Runtime.Accel;
+namespace Zan.Accel;
+
+#if LINUX
+#if X86_64
+struct CpuInfoReadBuf {
+    public InlineArray<512, byte> Data;
+}
+
+struct CpuInfoTokBuf {
+    public InlineArray<64, byte> Data;
+}
+#endif
+#endif
 
 public static class HwCpu {
     // Gate indices matching src/accel_c/hw/rt_hw_internal.h
@@ -81,6 +97,136 @@ public static class HwCpu {
 
     [DllImport("crt", EntryPoint = "getauxval")]
     static extern ulong LinuxGetAuxVal(ulong type);
+#elif X86_64
+    const int LINUX_O_RDONLY = 0;
+
+    [DllImport("crt", EntryPoint = "open")]
+    static extern int PosixOpen(nint path, int flags, uint mode);
+
+    [DllImport("crt", EntryPoint = "read")]
+    static extern long PosixRead(int fd, nint buf, ulong count);
+
+    [DllImport("crt", EntryPoint = "close")]
+    static extern int PosixClose(int fd);
+
+    [NoAlloc]
+    static bool TokenEquals(nint tok, int len, nint lit, int litLen) {
+        if (len != litLen) return false;
+        for (int i = 0; i < len; i++) {
+            if (NativeMemory.At<byte>(tok, (long)i) != NativeMemory.At<byte>(lit, (long)i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    [NoAlloc]
+    static void ApplyLinuxX86Flag(nint tok, int len) {
+        if (len == 3) {
+            if (TokenEquals(tok, len, (nint)"aes", 3)) { s_hasAesni = 1; return; }
+            if (TokenEquals(tok, len, (nint)"abm", 3)) { s_hasLzcnt = 1; return; }
+        } else if (len == 4) {
+            if (TokenEquals(tok, len, (nint)"avx2", 4)) { s_hasAvx2 = 1; return; }
+            if (TokenEquals(tok, len, (nint)"vaes", 4)) { s_hasVaes = 1; return; }
+        } else if (len == 5) {
+            if (TokenEquals(tok, len, (nint)"ssse3", 5)) { s_hasSsse3 = 1; return; }
+            if (TokenEquals(tok, len, (nint)"lzcnt", 5)) { s_hasLzcnt = 1; return; }
+        } else if (len == 6) {
+            if (TokenEquals(tok, len, (nint)"sse4_1", 6)) { s_hasSse41 = 1; return; }
+            if (TokenEquals(tok, len, (nint)"sse4_2", 6)) { s_hasSse42 = 1; return; }
+            if (TokenEquals(tok, len, (nint)"popcnt", 6)) { s_hasPopcnt = 1; return; }
+            if (TokenEquals(tok, len, (nint)"sha_ni", 6)) { s_hasShani = 1; return; }
+        } else if (len == 9) {
+            if (TokenEquals(tok, len, (nint)"pclmulqdq", 9)) { s_hasPclmul = 1; return; }
+        }
+    }
+
+    [NoAlloc]
+    static void DetectLinuxX86Features() {
+        int fd = PosixOpen((nint)"/proc/cpuinfo", LINUX_O_RDONLY, 0U);
+        if (fd < 0) return;
+
+        CpuInfoReadBuf readBuf = new CpuInfoReadBuf();
+        CpuInfoTokBuf tokBuf = new CpuInfoTokBuf();
+        nint rbp = NativeMemory.AddressOf(ref readBuf);
+        nint tbp = NativeMemory.AddressOf(ref tokBuf);
+
+        // Streaming state machine over /proc/cpuinfo:
+        //   0 = matching line prefix "flags"
+        //   1 = skipping horizontal whitespace before ':'
+        //   2 = scanning exact whitespace-delimited tokens on the "flags" line
+        //   3 = skipping rest of non-matching line until '\n'
+        int state = 0;
+        int keyIdx = 0;
+        int tokLen = 0;
+        bool tokOverflow = false;
+        bool done = false;
+        nint keyLit = (nint)"flags";
+
+        while (!done) {
+            long n = PosixRead(fd, rbp, 512UL);
+            if (n <= 0L) break;
+
+            for (long i = 0L; i < n; i++) {
+                byte ch = NativeMemory.At<byte>(rbp, i);
+                if (state == 0) {
+                    if (ch == (byte)10) {
+                        keyIdx = 0;
+                    } else if (keyIdx < 5 && ch == NativeMemory.At<byte>(keyLit, (long)keyIdx)) {
+                        keyIdx++;
+                        if (keyIdx == 5) {
+                            state = 1;
+                        }
+                    } else {
+                        state = 3;
+                    }
+                } else if (state == 1) {
+                    if (ch == (byte)32 || ch == (byte)9) {
+                        // horizontal whitespace between "flags" and ':'
+                    } else if (ch == (byte)58) { // ':'
+                        state = 2;
+                        tokLen = 0;
+                        tokOverflow = false;
+                    } else if (ch == (byte)10) {
+                        state = 0;
+                        keyIdx = 0;
+                    } else {
+                        state = 3;
+                    }
+                } else if (state == 2) {
+                    if (ch == (byte)32 || ch == (byte)9 || ch == (byte)13 || ch == (byte)10) {
+                        if (tokLen > 0 && !tokOverflow) {
+                            ApplyLinuxX86Flag(tbp, tokLen);
+                        }
+                        tokLen = 0;
+                        tokOverflow = false;
+                        if (ch == (byte)10) {
+                            done = true;
+                            break;
+                        }
+                    } else {
+                        if (tokLen < 64) {
+                            NativeMemory.At<byte>(tbp, (long)tokLen) = ch;
+                            tokLen++;
+                        } else {
+                            tokOverflow = true;
+                        }
+                    }
+                } else {
+                    if (ch == (byte)10) {
+                        state = 0;
+                        keyIdx = 0;
+                    }
+                }
+            }
+        }
+
+        if (!done && state == 2 && tokLen > 0 && !tokOverflow) {
+            ApplyLinuxX86Flag(tbp, tokLen);
+        }
+
+        PosixClose(fd);
+    }
 #endif
 #endif
 
@@ -175,6 +321,8 @@ public static class HwCpu {
         s_aHwSha512 = (hw & HWCAP_SHA512) != 0UL ? 1 : 0;
         s_aHwSm3 = (hw & HWCAP_SM3) != 0UL ? 1 : 0;
         s_aHwSm4 = (hw & HWCAP_SM4) != 0UL ? 1 : 0;
+#elif X86_64
+        DetectLinuxX86Features();
 #endif
 #endif
 

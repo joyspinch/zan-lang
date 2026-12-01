@@ -1,0 +1,592 @@
+// GifCodec.zan: Spec-compliant pure-Zan GIF87a & GIF89a single-frame and
+// animated decoder. Supports Logical Screen Descriptor, Global & Local Color
+// Tables, Graphic Control Extension (transparency, delay, disposal 0/1/2/3),
+// NETSCAPE2.0 / ANIMEXTS1.0 loop count, variable-width LSB-first LZW (min code
+// size 2..8, up to 12-bit 4096-entry dictionary, deferred clear), 4-pass
+// interlacing, and persistent RGBA8888 canvas composition.
+
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Drivers.Image;
+
+internal class GifSubBlockBitReader {
+    public byte[] Data;
+    public int Pos;
+    public int BlockRem;
+    public bool Done;
+    public uint BitBuf;
+    public int BitCount;
+
+    public GifSubBlockBitReader(byte[] data, int start) {
+        this.Data = data;
+        this.Pos = start;
+        this.BlockRem = 0;
+        this.Done = false;
+        this.BitBuf = 0U;
+        this.BitCount = 0;
+    }
+
+    public int ReadBits(int count) {
+        while (this.BitCount < count) {
+            if (this.BlockRem == 0) {
+                if (this.Done || this.Pos >= this.Data.Length) {
+                    return -1;
+                }
+                int sz = this.Data[this.Pos] & 255;
+                this.Pos = this.Pos + 1;
+                if (sz == 0) {
+                    this.Done = true;
+                    return -1;
+                }
+                if (this.Pos + sz > this.Data.Length) {
+                    return -1;
+                }
+                this.BlockRem = sz;
+            }
+            uint b = (uint)(this.Data[this.Pos] & 255);
+            this.Pos = this.Pos + 1;
+            this.BlockRem = this.BlockRem - 1;
+            this.BitBuf = this.BitBuf | (b << this.BitCount);
+            this.BitCount = this.BitCount + 8;
+        }
+        uint mask = (1U << count) - 1U;
+        int val = (int)(this.BitBuf & mask);
+        this.BitBuf = this.BitBuf >> count;
+        this.BitCount = this.BitCount - count;
+        return val;
+    }
+
+    public void SkipRemainingSubBlocks() {
+        if (this.BlockRem > 0) {
+            this.Pos = this.Pos + this.BlockRem;
+            if (this.Pos > this.Data.Length) {
+                this.Pos = this.Data.Length;
+            }
+            this.BlockRem = 0;
+        }
+        while (!this.Done && this.Pos < this.Data.Length) {
+            int sz = this.Data[this.Pos] & 255;
+            this.Pos = this.Pos + 1;
+            if (sz == 0) {
+                this.Done = true;
+                break;
+            }
+            if (this.Pos + sz > this.Data.Length) {
+                this.Pos = this.Data.Length;
+                this.Done = true;
+                break;
+            }
+            this.Pos = this.Pos + sz;
+        }
+    }
+}
+
+public static class GifCodec {
+    private static int ReadUInt16LE(byte[] data, int offset) {
+        return (data[offset] & 255) | ((data[offset + 1] & 255) << 8);
+    }
+
+    private static int SkipSubBlocks(byte[] data, int pos) {
+        int len = data.Length;
+        while (pos < len) {
+            int sz = data[pos] & 255;
+            pos = pos + 1;
+            if (sz == 0) {
+                return pos;
+            }
+            if (pos + sz > len) {
+                return len;
+            }
+            pos = pos + sz;
+        }
+        return len;
+    }
+
+    private static bool MatchAscii(byte[] data, int offset, string text) {
+        int n = text.Length;
+        if (offset < 0 || offset + n > data.Length) {
+            return false;
+        }
+        for (int i = 0; i < n; i = i + 1) {
+            if ((data[offset + i] & 255) != (int)text[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool DecompressLzw(
+        byte[] data,
+        ref int pos,
+        int minCodeSize,
+        byte[] outPixels,
+        int outLen,
+        int[] prefix,
+        byte[] suffix,
+        byte[] stack
+    ) {
+        if (minCodeSize < 2 || minCodeSize > 8) {
+            return false;
+        }
+        int clearCode = 1 << minCodeSize;
+        int eoiCode = clearCode + 1;
+        int codeSize = minCodeSize + 1;
+        int nextCode = eoiCode + 1;
+        int prevCode = -1;
+        int firstChar = 0;
+        int outPos = 0;
+
+        for (int i = 0; i < clearCode; i = i + 1) {
+            prefix[i] = -1;
+            suffix[i] = (byte)i;
+        }
+
+        GifSubBlockBitReader reader = new GifSubBlockBitReader(data, pos);
+        while (true) {
+            int code = reader.ReadBits(codeSize);
+            if (code < 0) {
+                break;
+            }
+            if (code == clearCode) {
+                codeSize = minCodeSize + 1;
+                nextCode = eoiCode + 1;
+                prevCode = -1;
+                continue;
+            }
+            if (code == eoiCode) {
+                break;
+            }
+            if (prevCode == -1) {
+                if (code >= clearCode) {
+                    break;
+                }
+                if (outPos < outLen) {
+                    outPixels[outPos] = (byte)code;
+                    outPos = outPos + 1;
+                }
+                prevCode = code;
+                firstChar = code;
+                continue;
+            }
+
+            int inCode = code;
+            int stackTop = 0;
+            if (code == nextCode) {
+                stack[stackTop] = (byte)firstChar;
+                stackTop = stackTop + 1;
+                code = prevCode;
+            } else if (code > nextCode) {
+                break;
+            }
+
+            bool validChain = true;
+            while (code >= clearCode) {
+                if (stackTop >= 4096 || code >= 4096) {
+                    validChain = false;
+                    break;
+                }
+                stack[stackTop] = suffix[code];
+                stackTop = stackTop + 1;
+                code = prefix[code];
+                if (code < 0) {
+                    validChain = false;
+                    break;
+                }
+            }
+            if (!validChain || code < 0 || code >= clearCode) {
+                break;
+            }
+
+            firstChar = code;
+            stack[stackTop] = (byte)firstChar;
+            stackTop = stackTop + 1;
+
+            while (stackTop > 0) {
+                stackTop = stackTop - 1;
+                if (outPos < outLen) {
+                    outPixels[outPos] = stack[stackTop];
+                    outPos = outPos + 1;
+                }
+            }
+
+            if (nextCode < 4096) {
+                prefix[nextCode] = prevCode;
+                suffix[nextCode] = (byte)firstChar;
+                nextCode = nextCode + 1;
+                if (nextCode == (1 << codeSize) && codeSize < 12) {
+                    codeSize = codeSize + 1;
+                }
+            }
+            prevCode = inCode;
+        }
+
+        reader.SkipRemainingSubBlocks();
+        pos = reader.Pos;
+        return true;
+    }
+
+    private static int[] BuildInterlaceRowMap(int frameH) {
+        int[] rowMap = new int[frameH];
+        int srcRow = 0;
+        for (int y = 0; y < frameH; y = y + 8) {
+            rowMap[srcRow] = y;
+            srcRow = srcRow + 1;
+        }
+        for (int y = 4; y < frameH; y = y + 8) {
+            rowMap[srcRow] = y;
+            srcRow = srcRow + 1;
+        }
+        for (int y = 2; y < frameH; y = y + 4) {
+            rowMap[srcRow] = y;
+            srcRow = srcRow + 1;
+        }
+        for (int y = 1; y < frameH; y = y + 2) {
+            rowMap[srcRow] = y;
+            srcRow = srcRow + 1;
+        }
+        return rowMap;
+    }
+
+    private static void CopyBytes(byte[] src, byte[] dst, int count) {
+        for (int i = 0; i < count; i = i + 1) {
+            dst[i] = src[i];
+        }
+    }
+
+    private static void PaintFrameToCanvas(
+        byte[] canvas,
+        int canvasW,
+        int canvasH,
+        byte[] indices,
+        int left,
+        int top,
+        int frameW,
+        int frameH,
+        bool interlaced,
+        byte[] palette,
+        int paletteOffset,
+        int paletteCount,
+        bool hasTransparency,
+        int transparentIndex
+    ) {
+        int[] rowMap = interlaced ? GifCodec.BuildInterlaceRowMap(frameH) : null;
+        for (int srcRow = 0; srcRow < frameH; srcRow = srcRow + 1) {
+            int fy = interlaced ? rowMap[srcRow] : srcRow;
+            int cy = top + fy;
+            if (cy < 0 || cy >= canvasH) {
+                continue;
+            }
+            int srcOff = srcRow * frameW;
+            int canvasRowOff = cy * canvasW * 4;
+            for (int fx = 0; fx < frameW; fx = fx + 1) {
+                int cx = left + fx;
+                if (cx < 0 || cx >= canvasW) {
+                    continue;
+                }
+                int colorIdx = indices[srcOff + fx] & 255;
+                if (hasTransparency && colorIdx == transparentIndex) {
+                    continue;
+                }
+                int di = canvasRowOff + cx * 4;
+                if (palette != null && colorIdx < paletteCount) {
+                    int po = paletteOffset + colorIdx * 3;
+                    canvas[di] = palette[po];
+                    canvas[di + 1] = palette[po + 1];
+                    canvas[di + 2] = palette[po + 2];
+                    canvas[di + 3] = (byte)255;
+                } else {
+                    canvas[di] = (byte)0;
+                    canvas[di + 1] = (byte)0;
+                    canvas[di + 2] = (byte)0;
+                    canvas[di + 3] = (byte)255;
+                }
+            }
+        }
+    }
+
+    private static GifAnimation DecodeInternal(byte[] data, bool firstFrameOnly) {
+        if (!GifCodec.IsGif(data)) {
+            return null;
+        }
+        int len = data.Length;
+        int width = GifCodec.ReadUInt16LE(data, 6);
+        int height = GifCodec.ReadUInt16LE(data, 8);
+        if (!ImageBuffer.CheckDimensions(width, height)) {
+            return null;
+        }
+
+        int lsdPacked = data[10] & 255;
+        bool hasGct = (lsdPacked & 0x80) != 0;
+        int gctCount = hasGct ? (1 << ((lsdPacked & 0x07) + 1)) : 0;
+        int pos = 13;
+        int gctOffset = -1;
+        if (hasGct) {
+            int gctBytes = gctCount * 3;
+            if (pos + gctBytes > len) {
+                return null;
+            }
+            gctOffset = pos;
+            pos = pos + gctBytes;
+        }
+
+        int canvasBytes = width * height * 4;
+        byte[] canvas = new byte[canvasBytes];
+        byte[] prevCanvas = null;
+
+        int[] lzwPrefix = new int[4096];
+        byte[] lzwSuffix = new byte[4096];
+        byte[] lzwStack = new byte[4097];
+
+        GifAnimation anim = new GifAnimation(width, height, 1);
+
+        // Graphic Control Extension state for the upcoming frame
+        int gceDisposal = 0;
+        bool gceHasTransparency = false;
+        int gceTransparentIndex = 0;
+        int gceDelayMs = 0;
+
+        while (pos < len) {
+            int intro = data[pos] & 255;
+            pos = pos + 1;
+
+            if (intro == 0x3B) {
+                // Trailer
+                break;
+            }
+            if (intro == 0x00) {
+                // Stray padding byte
+                continue;
+            }
+
+            if (intro == 0x21) {
+                // Extension block
+                if (pos >= len) {
+                    break;
+                }
+                int label = data[pos] & 255;
+                pos = pos + 1;
+
+                if (label == 0xF9) {
+                    // Graphic Control Extension
+                    if (pos < len) {
+                        int sz = data[pos] & 255;
+                        pos = pos + 1;
+                        if (sz >= 4 && pos + sz <= len) {
+                            int packed = data[pos] & 255;
+                            gceDisposal = (packed >> 2) & 7;
+                            gceHasTransparency = (packed & 1) != 0;
+                            gceDelayMs = GifCodec.ReadUInt16LE(data, pos + 1) * 10;
+                            gceTransparentIndex = data[pos + 3] & 255;
+                            pos = pos + sz;
+                            pos = GifCodec.SkipSubBlocks(data, pos);
+                        } else if (sz > 0) {
+                            pos = pos + sz <= len ? pos + sz : len;
+                            pos = GifCodec.SkipSubBlocks(data, pos);
+                        }
+                    }
+                } else if (label == 0xFF) {
+                    // Application Extension (check NETSCAPE2.0 / ANIMEXTS1.0)
+                    if (pos < len) {
+                        int sz = data[pos] & 255;
+                        pos = pos + 1;
+                        if (sz == 11 && pos + 11 <= len) {
+                            bool isLoopExt = GifCodec.MatchAscii(data, pos, "NETSCAPE2.0") ||
+                                GifCodec.MatchAscii(data, pos, "ANIMEXTS1.0");
+                            pos = pos + 11;
+                            if (isLoopExt) {
+                                while (pos < len) {
+                                    int subSz = data[pos] & 255;
+                                    pos = pos + 1;
+                                    if (subSz == 0) {
+                                        break;
+                                    }
+                                    if (pos + subSz > len) {
+                                        pos = len;
+                                        break;
+                                    }
+                                    if (subSz >= 3 && (data[pos] & 255) == 1) {
+                                        anim.LoopCount = GifCodec.ReadUInt16LE(data, pos + 1);
+                                    }
+                                    pos = pos + subSz;
+                                }
+                            } else {
+                                pos = GifCodec.SkipSubBlocks(data, pos);
+                            }
+                        } else if (sz > 0) {
+                            pos = pos + sz <= len ? pos + sz : len;
+                            pos = GifCodec.SkipSubBlocks(data, pos);
+                        }
+                    }
+                } else {
+                    // Comment, Plain Text, or unknown extension
+                    pos = GifCodec.SkipSubBlocks(data, pos);
+                    if (label == 0x01) {
+                        // Plain Text consumes any preceding GCE per GIF89a spec
+                        gceDisposal = 0;
+                        gceHasTransparency = false;
+                        gceTransparentIndex = 0;
+                        gceDelayMs = 0;
+                    }
+                }
+                continue;
+            }
+
+            if (intro == 0x2C) {
+                // Image Descriptor (9 bytes)
+                if (pos + 9 > len) {
+                    break;
+                }
+                int left = GifCodec.ReadUInt16LE(data, pos);
+                int top = GifCodec.ReadUInt16LE(data, pos + 2);
+                int frameW = GifCodec.ReadUInt16LE(data, pos + 4);
+                int frameH = GifCodec.ReadUInt16LE(data, pos + 6);
+                int imgPacked = data[pos + 8] & 255;
+                pos = pos + 9;
+
+                bool hasLct = (imgPacked & 0x80) != 0;
+                bool interlaced = (imgPacked & 0x40) != 0;
+                int lctCount = hasLct ? (1 << ((imgPacked & 0x07) + 1)) : 0;
+
+                byte[] palData = null;
+                int palOffset = 0;
+                int palCount = 0;
+                if (hasLct) {
+                    int lctBytes = lctCount * 3;
+                    if (pos + lctBytes > len) {
+                        break;
+                    }
+                    palData = data;
+                    palOffset = pos;
+                    palCount = lctCount;
+                    pos = pos + lctBytes;
+                } else if (hasGct) {
+                    palData = data;
+                    palOffset = gctOffset;
+                    palCount = gctCount;
+                }
+
+                if (pos >= len) {
+                    break;
+                }
+                int minCodeSize = data[pos] & 255;
+                pos = pos + 1;
+
+                long framePixelsL = (long)frameW * (long)frameH;
+                if (framePixelsL < 0L || framePixelsL > ImageBuffer.MaxPixelBytes || framePixelsL > 2147483647L) {
+                    return null;
+                }
+                int framePixels = (int)framePixelsL;
+                byte[] indices = new byte[framePixels];
+                if (!GifCodec.DecompressLzw(data, ref pos, minCodeSize, indices, framePixels, lzwPrefix, lzwSuffix, lzwStack)) {
+                    return null;
+                }
+
+                // Save canvas before drawing if disposal == 3 (Restore to Previous)
+                if (gceDisposal == 3 && !firstFrameOnly) {
+                    if (prevCanvas == null) {
+                        prevCanvas = new byte[canvasBytes];
+                    }
+                    GifCodec.CopyBytes(canvas, prevCanvas, canvasBytes);
+                }
+
+                if (frameW > 0 && frameH > 0) {
+                    GifCodec.PaintFrameToCanvas(
+                        canvas,
+                        width,
+                        height,
+                        indices,
+                        left,
+                        top,
+                        frameW,
+                        frameH,
+                        interlaced,
+                        palData,
+                        palOffset,
+                        palCount,
+                        gceHasTransparency,
+                        gceTransparentIndex
+                    );
+                }
+
+                // Snapshot composed canvas for this frame
+                byte[] frameCopy = new byte[canvasBytes];
+                GifCodec.CopyBytes(canvas, frameCopy, canvasBytes);
+                ImageBuffer frameImg = new ImageBuffer(width, height, frameCopy, false);
+                GifFrame frame = new GifFrame(frameImg, gceDelayMs, left, top, gceDisposal);
+                anim.Frames.Add(frame);
+
+                if (firstFrameOnly) {
+                    return anim;
+                }
+
+                // Apply post-frame disposal to prepare canvas for the next frame
+                if (gceDisposal == 2) {
+                    // Restore frame rectangle to transparent background
+                    int x0 = left < 0 ? 0 : left;
+                    int y0 = top < 0 ? 0 : top;
+                    int x1 = left + frameW;
+                    int y1 = top + frameH;
+                    if (x1 > width) { x1 = width; }
+                    if (y1 > height) { y1 = height; }
+                    int rowStride = width * 4;
+                    for (int y = y0; y < y1; y = y + 1) {
+                        int idx = y * rowStride + x0 * 4;
+                        for (int x = x0; x < x1; x = x + 1) {
+                            canvas[idx] = (byte)0;
+                            canvas[idx + 1] = (byte)0;
+                            canvas[idx + 2] = (byte)0;
+                            canvas[idx + 3] = (byte)0;
+                            idx = idx + 4;
+                        }
+                    }
+                } else if (gceDisposal == 3 && prevCanvas != null) {
+                    // Restore to previous canvas snapshot
+                    GifCodec.CopyBytes(prevCanvas, canvas, canvasBytes);
+                }
+
+                // Reset GCE for next frame
+                gceDisposal = 0;
+                gceHasTransparency = false;
+                gceTransparentIndex = 0;
+                gceDelayMs = 0;
+                continue;
+            }
+
+            // Unknown block introducer: stop parsing safely
+            break;
+        }
+
+        if (anim.Frames.Count == 0) {
+            return null;
+        }
+        return anim;
+    }
+
+    public static bool IsGif(byte[] data) {
+        if (data == null || data.Length < 13) {
+            return false;
+        }
+        // "GIF87a" or "GIF89a"
+        if ((data[0] & 255) != 71 || (data[1] & 255) != 73 || (data[2] & 255) != 70 || (data[3] & 255) != 56) {
+            return false;
+        }
+        int ver = data[4] & 255;
+        if (ver != 55 && ver != 57) {
+            return false;
+        }
+        return (data[5] & 255) == 97;
+    }
+
+    public static GifAnimation DecodeAnimation(byte[] data) {
+        return GifCodec.DecodeInternal(data, false);
+    }
+
+    public static ImageBuffer Decode(byte[] data) {
+        GifAnimation anim = GifCodec.DecodeInternal(data, true);
+        if (anim == null || anim.Frames.Count == 0) {
+            return null;
+        }
+        return anim.Frames[0].Image;
+    }
+}
