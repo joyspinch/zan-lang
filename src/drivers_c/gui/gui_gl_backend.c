@@ -211,6 +211,7 @@ static struct {
     int      ring_idx;
     int      has_shader_over;
     float    over_x0, over_y0, over_x1, over_y1;
+    float    over_sum_area;
     zgl_mode mode;
     zan_surface_t *target;
     int      is_gles;
@@ -453,6 +454,7 @@ static void zgl_flush(void) {
     if (!g_zgl.count || !g_zgl.target) {
         g_zgl.count = 0;
         g_zgl.has_shader_over = 0;
+        g_zgl.over_sum_area = 0.0f;
         return;
     }
     zan_surface_t *s = g_zgl.target;
@@ -460,6 +462,7 @@ static void zgl_flush(void) {
     if (!t) {
         g_zgl.count = 0;
         g_zgl.has_shader_over = 0;
+        g_zgl.over_sum_area = 0.0f;
         return;
     }
 
@@ -610,6 +613,7 @@ static void zgl_flush(void) {
     gl.DrawArraysInstanced(ZGL_TRIANGLE_STRIP, 0, 4, (zgl_sizei)nquads);
     g_zgl.count = 0;
     g_zgl.has_shader_over = 0;
+    g_zgl.over_sum_area = 0.0f;
     if (g_zgl.mode != ZGL_MODE_UNION) t->gpu_ahead = 1;
 }
 
@@ -672,7 +676,34 @@ static inline float *zgl_alloc_quad(zan_surface_t *s, int kind,
     zgl_target *tq = (s->id >= 0 && s->id < 64) ? &g_zgl_targets[s->id] : zgl_target_of(s);
     int transparent_blend = (g_zgl.mode == ZGL_MODE_BLEND && tq && !tq->opaque_dst);
     if (transparent_blend && g_zgl.count > 0) {
-        zgl_flush();
+        int need_flush = 0;
+        if (g_zgl.has_shader_over) {
+            /* If the new quad does not overlap any existing quad in the batch and the
+             * union snap_tex blit stays compact, keep batching so glyphs/disjoint HUD
+             * elements draw in one instanced call + one snap blit instead of one per quad. */
+            float ux0 = x0 < g_zgl.over_x0 ? x0 : g_zgl.over_x0;
+            float uy0 = y0 < g_zgl.over_y0 ? y0 : g_zgl.over_y0;
+            float ux1 = x1 > g_zgl.over_x1 ? x1 : g_zgl.over_x1;
+            float uy1 = y1 > g_zgl.over_y1 ? y1 : g_zgl.over_y1;
+            float uarea = (ux1 - ux0) * (uy1 - uy0);
+            float qarea = (x1 - x0) * (y1 - y0);
+            size_t nq = g_zgl.count / (size_t)ZGL_IF;
+            if (nq >= 256 || uarea > (g_zgl.over_sum_area + qarea) * 4.0f + 65536.0f) {
+                need_flush = 1;
+            } else if (!(x1 <= g_zgl.over_x0 || x0 >= g_zgl.over_x1 || y1 <= g_zgl.over_y0 || y0 >= g_zgl.over_y1)) {
+                float qx0 = floorf(x0), qy0 = floorf(y0), qx1 = ceilf(x1), qy1 = ceilf(y1);
+                const float *qv = g_zgl.verts;
+                for (size_t qi = 0; qi < nq; qi++, qv += ZGL_IF) {
+                    if (floorf(qv[0]) < qx1 && ceilf(qv[2]) > qx0 && floorf(qv[1]) < qy1 && ceilf(qv[3]) > qy0) {
+                        need_flush = 1;
+                        break;
+                    }
+                }
+            }
+        } else {
+            need_flush = 1;
+        }
+        if (need_flush) zgl_flush();
     }
 
     if (g_zgl.mode != ZGL_MODE_UNION && s->id >= 0 && s->id < 64) {
@@ -684,6 +715,7 @@ static inline float *zgl_alloc_quad(zan_surface_t *s, int kind,
     }
 
     if (transparent_blend || kind == ZGL_K_UNION || kind == ZGL_K_SURFACE) {
+        g_zgl.over_sum_area += (x1 - x0) * (y1 - y0);
         if (!g_zgl.has_shader_over) {
             g_zgl.has_shader_over = 1;
             g_zgl.over_x0 = x0; g_zgl.over_y0 = y0;

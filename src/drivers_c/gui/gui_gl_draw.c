@@ -20,6 +20,7 @@ static void gl_clear_rect(zan_surface_t *s, int x, int y, int w, int h, u32 c) {
             if (g_zgl.target == s) {
                 g_zgl.count = 0;
                 g_zgl.has_shader_over = 0;
+                g_zgl.over_sum_area = 0.0f;
             } else if (g_zgl.count) {
                 zgl_flush();
             }
