@@ -250,9 +250,9 @@ def check_workspace(s, workspace):
     open_doc(caller, text)
     expect_diag(caller, 1, set())
     change_doc(caller, 2, "using Library; class Use { SiblingOnly a; NestedOnly b; }")
-    expect_diag(caller, 2, {"undefined type 'SiblingOnly'", "undefined type 'NestedOnly'"})
+    expect_diag(caller, 2, {"[E1005] undefined type 'SiblingOnly'", "[E1005] undefined type 'NestedOnly'"})
     change_doc(caller, 3, "class Use { Service a; Other.Service b; }")
-    errors = expect_diag(caller, 3, {"undefined type 'Service'", "undefined type 'Other.Service'"})
+    errors = expect_diag(caller, 3, {"[E1005] undefined type 'Service'", "[E1005] undefined type 'Other.Service'"})
     for error in errors:
         if error["range"]["start"]["line"] != 0:
             fail("workspace diagnostics", "wrong source line: %r" % error)
@@ -260,10 +260,10 @@ def check_workspace(s, workspace):
     expect_diag(caller, 4, set())
 
     open_doc(library, "namespace Library; public class Service { public int Count; }")
-    expect_diag(caller, 4, {"type 'Library.Service' has no method 'Read'"})
+    expect_diag(caller, 4, {"[E3065] unresolved call 'Library.Service.Read': type 'Library.Service' has no method 'Read'"})
     expect_diag(library, 1, set())
     change_doc(library, 2, "namespace Library; public class Service { public static int Read() { return 1; } }")
-    expect_diag(caller, 4, {"type 'Library.Service' has no member 'Count'"})
+    expect_diag(caller, 4, {"[E2084] type 'Library.Service' has no member 'Count'"})
     expect_diag(library, 2, set())
     change_doc(library, 1, "class Stale {}")
     close_doc(library)
@@ -274,7 +274,7 @@ def check_workspace(s, workspace):
     # contents without changing any manifest.
     library_source = workspace / "app/lib/Service.zan"
     original = library_source.read_text(encoding="utf-8")
-    for updated, messages in (("class Other {}", {"undefined type 'Service'"}), (original, set())):
+    for updated, messages in (("class Other {}", {"[E1005] undefined type 'Service'"}), (original, set())):
         library_source.write_text(updated, encoding="utf-8")
         s.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": library, "type": 2}]})
         expect_diag(caller, 4, messages)
@@ -286,7 +286,7 @@ def check_workspace(s, workspace):
 
     # No client messages during these mutations. The final pair changes only
     # the dependency's project, while the open caller stays in app.
-    missing = {"undefined type 'Service'"}
+    missing = {"[E1005] undefined type 'Service'"}
     manifest.write_text("name=NestedApp\n", encoding="utf-8")
     expect_diag(caller, 6, missing)
     manifest.rename(library_manifest)
@@ -471,8 +471,8 @@ def check_project_navigation(s, workspace, open_doc, change_doc, close_doc, expe
     # 8. live overlay precedence: opening Service.zan supersedes disk without duplicates
     open_doc(library, "namespace Library;\npublic class Service {\n    public int LiveOnly;\n}\n")
     expect_diag(caller, 5, {
-        "type 'Library.Service' has no method 'Read'",
-        "type 'Library.Service' has no member 'Count'",
+        "[E3065] unresolved call 'Library.Service.Read': type 'Library.Service' has no method 'Read'",
+        "[E2084] type 'Library.Service' has no member 'Count'",
     })
     expect_diag(library, 1, set())
     ws_live = s.request("workspace/symbol", {"query": "liveonly"}).get("result") or []
@@ -759,9 +759,9 @@ def check_project_navigation(s, workspace, open_doc, change_doc, close_doc, expe
     change_doc(pkg_use_uri, 2, pkg_bad_text)
     expect_diag(caller, 5, set())
     expect_diag(pkg_use_uri, 2, {
-        "type 'Acme.Tools.PkgHelper' has no method 'BadCall'",
-        "type 'Acme.Tools.PkgHelper' has no member 'BadField'",
-        "'Acme.Tools.PkgHelper.Secret' is internal to 'Acme.Tools' and cannot be accessed from 'App.Client'",
+        "[E3065] unresolved call 'Acme.Tools.PkgHelper.BadCall': type 'Acme.Tools.PkgHelper' has no method 'BadCall'",
+        "[E2084] type 'Acme.Tools.PkgHelper' has no member 'BadField'",
+        "[E2004] 'Acme.Tools.PkgHelper.Secret' is internal to 'Acme.Tools' and cannot be accessed from 'App.Client'",
     })
 
     # 10c. Real stdlib member checking & navigation (`using System.IO;` -> `Path.Combine`)
@@ -775,9 +775,9 @@ def check_project_navigation(s, workspace, open_doc, change_doc, close_doc, expe
     open_doc(std_use_uri, std_ok_text)
     expect_diag(caller, 5, set())
     expect_diag(pkg_use_uri, 2, {
-        "type 'Acme.Tools.PkgHelper' has no method 'BadCall'",
-        "type 'Acme.Tools.PkgHelper' has no member 'BadField'",
-        "'Acme.Tools.PkgHelper.Secret' is internal to 'Acme.Tools' and cannot be accessed from 'App.Client'",
+        "[E3065] unresolved call 'Acme.Tools.PkgHelper.BadCall': type 'Acme.Tools.PkgHelper' has no method 'BadCall'",
+        "[E2084] type 'Acme.Tools.PkgHelper' has no member 'BadField'",
+        "[E2004] 'Acme.Tools.PkgHelper.Secret' is internal to 'Acme.Tools' and cannot be accessed from 'App.Client'",
     })
     expect_diag(std_use_uri, 1, set())
     std_lines = std_ok_text.splitlines()
@@ -805,19 +805,19 @@ def check_project_navigation(s, workspace, open_doc, change_doc, close_doc, expe
     change_doc(std_use_uri, 2, std_bad_text)
     expect_diag(caller, 5, set())
     expect_diag(pkg_use_uri, 2, {
-        "type 'Acme.Tools.PkgHelper' has no method 'BadCall'",
-        "type 'Acme.Tools.PkgHelper' has no member 'BadField'",
-        "'Acme.Tools.PkgHelper.Secret' is internal to 'Acme.Tools' and cannot be accessed from 'App.Client'",
+        "[E3065] unresolved call 'Acme.Tools.PkgHelper.BadCall': type 'Acme.Tools.PkgHelper' has no method 'BadCall'",
+        "[E2084] type 'Acme.Tools.PkgHelper' has no member 'BadField'",
+        "[E2004] 'Acme.Tools.PkgHelper.Secret' is internal to 'Acme.Tools' and cannot be accessed from 'App.Client'",
     })
-    expect_diag(std_use_uri, 2, {"type 'System.IO.Path' has no method 'NotARealMethod'"})
+    expect_diag(std_use_uri, 2, {"[E3065] unresolved call 'System.IO.Path.NotARealMethod': type 'System.IO.Path' has no method 'NotARealMethod'"})
 
     close_doc(std_use_uri)
     expect_diag(std_use_uri, 2, set())
     expect_diag(caller, 5, set())
     expect_diag(pkg_use_uri, 2, {
-        "type 'Acme.Tools.PkgHelper' has no method 'BadCall'",
-        "type 'Acme.Tools.PkgHelper' has no member 'BadField'",
-        "'Acme.Tools.PkgHelper.Secret' is internal to 'Acme.Tools' and cannot be accessed from 'App.Client'",
+        "[E3065] unresolved call 'Acme.Tools.PkgHelper.BadCall': type 'Acme.Tools.PkgHelper' has no method 'BadCall'",
+        "[E2084] type 'Acme.Tools.PkgHelper' has no member 'BadField'",
+        "[E2004] 'Acme.Tools.PkgHelper.Secret' is internal to 'Acme.Tools' and cannot be accessed from 'App.Client'",
     })
     close_doc(pkg_use_uri)
     expect_diag(pkg_use_uri, 2, set())
@@ -870,14 +870,14 @@ def check_project_navigation(s, workspace, open_doc, change_doc, close_doc, expe
     change_doc(vis_uri, 2, vis_bad_text)
     expect_diag(caller, 5, set())
     expect_diag(vis_uri, 2, {
-        "'App.Vault.secret' is private and cannot be accessed from 'App.SubVault'",
-        "'App.Vault.PeekSecret' is private and cannot be accessed from 'App.SubVault'",
-        "'App.Vault.PeekBase' is private and cannot be accessed from 'App.SubVault'",
-        "'App.Vault.secret' is private and cannot be accessed from 'App.Outsider'",
-        "'App.Vault.PeekSecret' is private and cannot be accessed from 'App.Outsider'",
-        "'App.Vault.guardVal' is protected and cannot be accessed from 'App.Outsider'",
-        "'App.Vault.ReadGuard' is protected and cannot be accessed from 'App.Outsider'",
-        "'App.Vault.subGuard' is protected and cannot be accessed from 'App.Outsider'",
+        "[E2002] 'App.Vault.secret' is private and cannot be accessed from 'App.SubVault'",
+        "[E2002] 'App.Vault.PeekSecret' is private and cannot be accessed from 'App.SubVault'",
+        "[E2002] 'App.Vault.PeekBase' is private and cannot be accessed from 'App.SubVault'",
+        "[E2002] 'App.Vault.secret' is private and cannot be accessed from 'App.Outsider'",
+        "[E2002] 'App.Vault.PeekSecret' is private and cannot be accessed from 'App.Outsider'",
+        "[E2003] 'App.Vault.guardVal' is protected and cannot be accessed from 'App.Outsider'",
+        "[E2003] 'App.Vault.ReadGuard' is protected and cannot be accessed from 'App.Outsider'",
+        "[E2003] 'App.Vault.subGuard' is protected and cannot be accessed from 'App.Outsider'",
     })
     close_doc(vis_uri)
     expect_diag(vis_uri, 2, set())
@@ -1161,10 +1161,10 @@ def check_nested_types(workspace, open_doc, change_doc, close_doc, expect_diag):
     )
     change_doc(use, 4, invalid)
     errors = expect_diag(use, 4, {
-        "undefined type 'Other.Missing.Inner'",
-        "undefined type 'Missing.Outer.Inner'",
-        "undefined type 'Inner'",
-        "type 'Other.Outer.Inner' has no method 'Read'",
+        "[E1005] undefined type 'Other.Missing.Inner'",
+        "[E1005] undefined type 'Missing.Outer.Inner'",
+        "[E1005] undefined type 'Inner'",
+        "[E3065] unresolved call 'Other.Outer.Inner.Read': type 'Other.Outer.Inner' has no method 'Read'",
     })
     if {d["range"]["start"]["line"] for d in errors} != {2, 3, 4, 5}:
         fail("nested type diagnostic range", repr(errors))

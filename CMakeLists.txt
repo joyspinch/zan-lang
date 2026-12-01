@@ -5128,7 +5128,7 @@ if(SELFHOST_CLANG)
   set(_sh_crypto_archive "${CMAKE_BINARY_DIR}/libzancrypto_sh.a")
   zan_add_crypto_archive("${_sh_crypto_archive}" "${SELFHOST_CLANG}" -O2)
   set(_sh_rt_srcs runtime/rt_file.c runtime/rt_io.c runtime/rt_crash.c runtime/rt_timer.c
-                   runtime/rt_decimal.c runtime/rt_sync.c embed/zan_embed_api.c)
+                   runtime/rt_decimal.c runtime/rt_sync.c embed/zan_embed_api.c embed/zan_inflate.c)
   set(_sh_rt_objs)
   foreach(_sh_src IN LISTS _sh_rt_srcs)
     get_filename_component(_sh_stem ${_sh_src} NAME_WE)
@@ -5136,6 +5136,9 @@ if(SELFHOST_CLANG)
     set(_sh_flavour)
     if(_sh_stem STREQUAL "rt_io")
       set(_sh_flavour -DZAN_IO_STACKLESS_ONLY -DZAN_CO_DRIVER -DZAN_IO_NO_WEAK_EH_RELEASE)
+    elseif(_sh_stem STREQUAL "zan_inflate")
+      set(_sh_flavour -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO
+                      -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS -I ${CMAKE_SOURCE_DIR}/src/common)
     endif()
     add_custom_command(
       OUTPUT ${_sh_obj}
@@ -5153,7 +5156,7 @@ if(SELFHOST_CLANG)
   # / SHGetFileInfoW -> shell32, DestroyIcon -> user32, the version API ->
   # version). POSIX needs libdl/libpthread for the same stdlib surface.
   if(WIN32)
-    set(_sh_syslibs "-lkernel32;-lshell32;-luser32;-lgdi32;-ladvapi32;-lversion;-lws2_32;-lbcrypt;-lpsapi;-lsetupapi;-liphlpapi;-lwinspool")
+    set(_sh_syslibs "-lkernel32;-lshell32;-luser32;-lgdi32;-ladvapi32;-lversion;-lws2_32;-lbcrypt;-lpsapi;-lsetupapi;-liphlpapi;-lwinspool;-lodbc32")
   else()
     set(_sh_syslibs "-ldl;-lpthread;-lm")
   endif()
@@ -5208,7 +5211,7 @@ if(SELFHOST_CLANG)
   set(_shd_crypto_archive "${CMAKE_BINARY_DIR}/libzancrypto_shd.a")
   zan_add_crypto_archive("${_shd_crypto_archive}" "${SELFHOST_CLANG}" -O2)
   set(_shd_rt_srcs runtime/rt_file.c runtime/rt_io.c runtime/rt_crash.c runtime/rt_timer.c
-                    runtime/rt_decimal.c runtime/rt_sync.c embed/zan_embed_api.c)
+                    runtime/rt_decimal.c runtime/rt_sync.c embed/zan_embed_api.c embed/zan_inflate.c)
   set(_shd_rt_objs)
   foreach(_shd_src IN LISTS _shd_rt_srcs)
     get_filename_component(_shd_stem ${_shd_src} NAME_WE)
@@ -5216,6 +5219,9 @@ if(SELFHOST_CLANG)
     set(_shd_flavour)
     if(_shd_stem STREQUAL "rt_io")
       set(_shd_flavour -DZAN_IO_STACKLESS_ONLY -DZAN_CO_DRIVER -DZAN_IO_NO_WEAK_EH_RELEASE)
+    elseif(_shd_stem STREQUAL "zan_inflate")
+      set(_shd_flavour -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO
+                       -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS -I ${CMAKE_SOURCE_DIR}/src/common)
     endif()
     add_custom_command(
       OUTPUT ${_shd_obj}

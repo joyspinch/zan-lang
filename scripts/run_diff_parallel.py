@@ -426,7 +426,7 @@ def main():
         a.syslibs = ["-Wl,/STACK:8388608",
                      "-lkernel32", "-lshell32", "-luser32", "-lgdi32", "-ladvapi32",
                      "-lversion", "-lws2_32", "-lbcrypt", "-lpsapi", "-lsetupapi",
-                     "-liphlpapi", "-lwinspool", "-lntdll", "-lole32"]
+                     "-liphlpapi", "-lwinspool", "-lntdll", "-lole32", "-lodbc32"]
         sqlite_dir = os.path.join(a.workdir, "packages", "Zan.Data", "src", "System", "Data", "Sqlite", "drivers", "win-x64")
         sqlite_lib = os.path.join(sqlite_dir, "libsqlite3.dll.a")
         if os.path.exists(sqlite_lib):
