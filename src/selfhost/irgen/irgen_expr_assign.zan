@@ -48,6 +48,7 @@ partial class Irgen {
             } else {
                 int i = from;
                 while (i < locName.Count) {
+                    if (i < locRef.Count && locRef[i]) { i = i + 1; continue; }
                     Node ty = locType[i];
                     if (ty != null && (ArcManaged(ty) || ty.ival >= 1)) {
                         string lt = MapType(ty);
@@ -75,6 +76,30 @@ partial class Irgen {
         } else if (lhs.kind == AK.MemberAccess()) {
             lhs.a = HoistSubExpr(lhs.a);
         }
+    }
+
+    Node HoistCompoundTarget(Node lhs) {
+        if (lhs != null && lhs.kind == AK.Call() && CallReturnsRef(lhs)) {
+            ExprVal pv = GenCall(lhs, true);
+            Node ty = pv.ty != null ? pv.ty : ArgTypeNode(lhs);
+            if (ty == null) { ty = MkType("int"); }
+            string lt = MapType(ty);
+            string tname = ".zca.ref." + locName.Count;
+            AddLocal(tname, ty);
+            int li = locName.Count - 1;
+            locRef[li] = true;
+            string rreg = "%ref.zca." + NT().Substring(1);
+            L("  " + rreg + " = bitcast " + lt + "* " + pv.op + " to " + lt + "*");
+            locReg[li] = rreg;
+            Node id = new Node(AK.Ident());
+            id.sval = tname;
+            id.type = ty;
+            id.line = lhs.line;
+            id.col = lhs.col;
+            return id;
+        }
+        HoistCompoundSpine(lhs);
+        return lhs;
     }
 
     // Null out a string lvalue after C `free(s)` without emitting ARC release
@@ -216,19 +241,19 @@ partial class Irgen {
                 && e.b.kind == AK.Lambda() && SubscriptionRootedAtThis(e.a)) {
             weakThisLambda = e.b;
         }
-        HoistCompoundSpine(e.a);
+        Node lhs = HoistCompoundTarget(e.a);
         // "a ??= b" lowers to "a = (a ?? b)" reusing the ARC-safe ?? codegen.
         if (e.op == TK.QQEq()) {
             weakThisLambda = prevWeakLam;
             Node q = new Node(AK.Binary());
-            q.op = TK.QQ(); q.a = e.a; q.b = e.b;
+            q.op = TK.QQ(); q.a = lhs; q.b = e.b;
             q.line = e.line; q.col = e.col;
             ExprVal qv = GenBinary(q);
-            StoreTo(e.a, qv);
+            StoreTo(lhs, qv);
             return qv;
         }
         // compound: load current, apply, store
-        ExprVal cur = GenExpr(e.a);
+        ExprVal cur = GenExpr(lhs);
         ExprVal r = GenExpr(e.b);
         weakThisLambda = prevWeakLam;
         // user-defined operator: a += b -> a = T.op_add(a, b)
@@ -243,16 +268,16 @@ partial class Irgen {
             // ("%t48 defined with type 'ptr' but expected 'i64'").
             if (e.op == TK.PercentEq()) { bop = TK.Percent(); }
             if (bop != 0) {
-                ExprVal ov = TryOpOverload(bop, cur, r, e.a, e.b);
+                ExprVal ov = TryOpOverload(bop, cur, r, lhs, e.b);
                 if (ov != null) {
-                    StoreTo(e.a, ov);
+                    StoreTo(lhs, ov);
                     return ov;
                 }
             }
         }
         if (IsStr(cur.ty) && e.op == TK.PlusEq()) {
             ExprVal cc = StrConcat(ToCatStr(cur), ToCatStr(r));
-            StoreTo(e.a, cc);
+            StoreTo(lhs, cc);
             return cc;
         }
         if (DecimalLiftNeeded(cur.ty, r.ty)
@@ -264,7 +289,7 @@ partial class Irgen {
             if (e.op == TK.SlashEq()) { dop = TK.Slash(); }
             if (e.op == TK.PercentEq()) { dop = TK.Percent(); }
             ExprVal result = DecimalLifted(dop, cur, r, e);
-            StoreTo(e.a, result);
+            StoreTo(lhs, result);
             return result;
         }
         if (IsDecimal(cur.ty) || IsDecimal(r.ty)) {
@@ -274,7 +299,7 @@ partial class Irgen {
             if (e.op == TK.SlashEq()) { dop = TK.Slash(); }
             if (e.op == TK.PercentEq()) { dop = TK.Percent(); }
             ExprVal result = DecimalBinary(dop, cur, r, e);
-            StoreTo(e.a, result);
+            StoreTo(lhs, result);
             return result;
         }
         if (IsDbl(cur.ty) || IsDbl(r.ty)) {
@@ -295,7 +320,7 @@ partial class Irgen {
             string ft = NT();
             L("  " + ft + " = " + fopn + " double " + da + ", " + db);
             ExprVal fnv = new ExprVal(ft, MkType("double"));
-            StoreTo(e.a, fnv);
+            StoreTo(lhs, fnv);
             return fnv;
         }
         string opn = "add";
@@ -310,11 +335,11 @@ partial class Irgen {
         if (e.op == TK.GreaterGreaterEq()) { opn = "ashr"; }
         if (e.op == TK.GreaterGreaterGreaterEq()) { opn = "lshr"; }
         if (e.ival == 1 && (opn == "add" || opn == "sub" || opn == "mul")) {
-            int width = ArithWidth(e.a, cur, e.b, r);
-            bool uns = ArithUnsigned(e.a, cur, e.b, r);
+            int width = ArithWidth(lhs, cur, e.b, r);
+            bool uns = ArithUnsigned(lhs, cur, e.b, r);
             string checkedValue = EmitCheckedIntArith(e, opn, cur.op, r.op, width, uns);
             ExprVal result = ArithResult(checkedValue, width, uns);
-            StoreTo(e.a, result);
+            StoreTo(lhs, result);
             return result;
         }
         string t = NT();
@@ -331,8 +356,8 @@ partial class Irgen {
         if (e.op == TK.SlashEq() || e.op == TK.PercentEq()) {
             // the C host's division guard, same as in the plain division
             int dop = TK.Slash(); if (e.op == TK.PercentEq()) { dop = TK.Percent(); }
-            int dw = ArithWidth(e.a, cur, e.b, r);
-            rs = GuardDivisor(cur, r, dop, e, dw, ArithUnsigned(e.a, cur, e.b, r));
+            int dw = ArithWidth(lhs, cur, e.b, r);
+            rs = GuardDivisor(cur, r, dop, e, dw, ArithUnsigned(lhs, cur, e.b, r));
         }
         // >>>=（逻辑右移复合赋值）按声明宽度做**真**位移（与 >>> 同款，见
         // GenBinary）——lshr i64 后经 NarrowToDeclared 的 sext 收窄会变成
@@ -349,7 +374,7 @@ partial class Irgen {
                 string z64c = NT();
                 L("  " + z64c + " = zext i32 " + s32c + " to i64");
                 ExprVal nvc = new ExprVal(z64c, MkType("int"));
-                StoreTo(e.a, nvc);
+                StoreTo(lhs, nvc);
                 return nvc;
             }
         }
@@ -371,7 +396,7 @@ partial class Irgen {
             t = qs;
         }
         ExprVal nv = new ExprVal(t, MkType("int"));
-        StoreTo(e.a, nv);
+        StoreTo(lhs, nv);
         return nv;
     }
     void StoreTupleTo(Node lhs, ExprVal v) {
@@ -399,9 +424,48 @@ partial class Irgen {
         }
     }
 
+    void StoreRefSlot(string slotPtr, Node lty, ExprVal v, Node rhsAst, bool isStorageRefSlot) {
+        if (IsNullableValue(lty)) {
+            StoreNullable(slotPtr, v, lty, true);
+            return;
+        }
+        v = ApplyUserConv(lty, v, false);
+        bool hadUserConv = convApplied;
+        if (!hadUserConv) { v = StrSlotConv(lty, v); }
+        if (isStorageRefSlot && RefStorage(lty) != MapType(lty)) {
+            StoreStorageRef(slotPtr, lty, v);
+            return;
+        }
+        bool freshNew = !hadUserConv && rhsAst != null && rhsAst.kind == AK.NewExpr();
+        // a struct is a value: the slot gets its own copy unless freshly constructed
+        if (!freshNew && NeedsStructCopy(lty, v)) { v = StructCopyTemp(v, lty); }
+        v = NarrowToDeclared(v, lty);
+        string lt = MapType(lty);
+        string vol = curFnHasTry ? "volatile " : "";
+        if (ArcManaged(lty) || (lty != null && lty.ival >= 1)) {
+            string old = NT();
+            L("  " + old + " = load " + vol + lt + ", " + lt + "* " + slotPtr);
+            string sv = Coerce(v, lt);
+            L("  store " + vol + lt + " " + sv + ", " + lt + "* " + slotPtr);
+            if (!TransferTempOwner(v)) { EmitArcRetain(sv, lty); }
+            EmitArcRelease(old, lty);
+        } else {
+            string sv = Coerce(v, lt);
+            L("  store " + vol + lt + " " + sv + ", " + lt + "* " + slotPtr);
+            if (!TransferTempOwner(v)) { EmitArcRetainStore(sv, lty, v.ty); }
+        }
+    }
+
     void StoreTo(Node lhs, ExprVal v, Node rhsAst = null) {
         if (lhs.kind == AK.TupleExpr()) {
             StoreTupleTo(lhs, v);
+            return;
+        }
+        if (lhs.kind == AK.Call() && CallReturnsRef(lhs)) {
+            ExprVal pv = GenCall(lhs, true);
+            Node rty = pv.ty != null ? pv.ty : ArgTypeNode(lhs);
+            if (rty == null) { rty = v.ty; }
+            StoreRefSlot(pv.op, rty, v, rhsAst, true);
             return;
         }
         if (lhs.kind == AK.Ident()) {

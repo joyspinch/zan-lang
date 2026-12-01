@@ -50,6 +50,8 @@ public partial class Checker {
     List<Node> scopeType;       // parallel declared/inferred types (may be null)
     List<string> checkedGenericFieldInits;
     List<Node> scopeByRef;      // ref/out parameter declaration, null for other bindings
+    List<Node> scopeDecl;       // parallel declaration node (Param / VarDecl) for borrow checks
+    List<bool> scopeStackRef;   // ref local derived from stack storage
     List<int> scopeLambdaDepth; // lambda nesting where each binding was declared
     int lambdaDepth;
                                 // (InferType re-runs on one node many times)
@@ -65,7 +67,8 @@ public partial class Checker {
         asyncCallOk = null;
         curStatic = false; loopDepth = 0; catchDepth = 0;
         scopeName = new List<string>(); scopeType = new List<Node>();
-        scopeByRef = new List<Node>(); scopeLambdaDepth = new List<int>();
+        scopeByRef = new List<Node>(); scopeDecl = new List<Node>();
+        scopeStackRef = new List<bool>(); scopeLambdaDepth = new List<int>();
         lambdaDepth = 0;
         inCallArgs = 0;
         inCtor = false;
@@ -304,27 +307,36 @@ public partial class Checker {
         List<string> nn = new List<string>();
         List<Node> nt = new List<Node>();
         List<Node> nr = new List<Node>();
+        List<Node> ndl = new List<Node>();
+        List<bool> nsr = new List<bool>();
         List<int> nd = new List<int>();
         int i = 0;
         while (i < to) {
             nn.Add(scopeName[i]); nt.Add(scopeType[i]);
-            nr.Add(scopeByRef[i]); nd.Add(scopeLambdaDepth[i]);
+            nr.Add(scopeByRef[i]); ndl.Add(scopeDecl[i]);
+            nsr.Add(scopeStackRef[i]); nd.Add(scopeLambdaDepth[i]);
             i = i + 1;
         }
         scopeName = nn; scopeType = nt;
-        scopeByRef = nr; scopeLambdaDepth = nd;
+        scopeByRef = nr; scopeDecl = ndl;
+        scopeStackRef = nsr; scopeLambdaDepth = nd;
     }
     void ScopeAdd(string name, Node ty) {
+        ScopeAddDecl(name, ty, null, false);
+    }
+    void ScopeAddDecl(string name, Node ty, Node decl, bool stackRef) {
         if (name != "") {
             scopeName.Add(name); scopeType.Add(ty);
-            scopeByRef.Add(null); scopeLambdaDepth.Add(lambdaDepth);
+            bool isByRef = decl != null && ((decl.kind == AK.Param() && (decl.ival == 1 || decl.isIn))
+                || (decl.kind == AK.VarDecl() && decl.isRefLocal));
+            scopeByRef.Add(isByRef ? decl : null);
+            scopeDecl.Add(decl);
+            scopeStackRef.Add(stackRef);
+            scopeLambdaDepth.Add(lambdaDepth);
         }
     }
     void ScopeParam(Node p) {
-        ScopeAdd(p.sval, p.type);
-        if (p.sval != "" && p.ival == 1) {
-            scopeByRef[scopeByRef.Count - 1] = p;
-        }
+        ScopeAddDecl(p.sval, p.type, p, false);
     }
     void CheckByRefCapture(string name) {
         if (lambdaDepth == 0) { return; }
@@ -332,7 +344,15 @@ public partial class Checker {
         if (i < 0 || scopeLambdaDepth[i] >= lambdaDepth) { return; }
         Node p = scopeByRef[i];
         if (p == null) { return; }
-        diags.Error("[E3043] cannot capture a ref or out parameter in a lambda", p.line, p.col);
+        if (p.kind == AK.VarDecl()) {
+            diags.Error(p.isRefReadonly
+                ? "[E3043] cannot capture a 'ref readonly' local in a lambda"
+                : "[E3043] cannot capture a 'ref' local in a lambda", p.line, p.col);
+        } else if (p.isIn) {
+            diags.Error("[E3043] cannot capture a readonly 'in' parameter in a lambda", p.line, p.col);
+        } else {
+            diags.Error("[E3043] cannot capture a ref or out parameter in a lambda", p.line, p.col);
+        }
         // One diagnostic per binding; ordinary cells and shadowing stay unchanged.
         scopeByRef[i] = null;
     }
@@ -342,6 +362,11 @@ public partial class Checker {
         return -1;
     }
     bool ScopeHas(string name) { return ScopeIdx(name) >= 0; }
+    bool InReadonlyStructMethod() {
+        return curClass != null && curClass.kind == AK.StructDecl()
+            && curMethodNode != null && curMethodNode.kind == AK.MethodDecl()
+            && !HasMod(curMethodNode, MOD.Static()) && HasMod(curMethodNode, MOD.Readonly());
+    }
 
     // ---- type-directed lookup, walking base classes ----
     Node FieldUp(Node cls, string name) {
@@ -750,12 +775,24 @@ public partial class Checker {
         int score = 0;
         int a = 0;
         while (a < call.kids.Count) {
-            Node p = (hasParams && a >= paramCount - 1) ? lastParam : ParamAtNode(cand, a);
+            int effIdx = IsExtSyntaxCall(cand, call) ? (a + 1) : a;
+            Node p = (hasParams && effIdx >= paramCount - 1) ? lastParam : ParamAtNode(cand, effIdx);
             if (p == null) { break; }
-            int pIdx = (hasParams && a >= paramCount - 1) ? (paramCount - 1) : a;
-            Node pty = CallParamType(cand, call, pIdx, receiver);
+            int pIdx = (hasParams && effIdx >= paramCount - 1) ? (paramCount - 1) : a;
+            Node pty = CallParamType(cand, call, a, receiver);
             if (pty == null) { pty = p.type; }
             Node arg = call.kids[a];
+            if (arg != null && arg.kind == AK.OutArg()) {
+                if (arg.isIn) {
+                    if (!p.isIn) { return -1000000; }
+                    score = score + 2;
+                } else {
+                    if (p.ival != 1) { return -1000000; }
+                }
+            } else {
+                if (p.ival == 1) { return -1000000; }
+                if (!p.isIn) { score = score + 1; }
+            }
             if (hasParams && a >= paramCount - 1 && pty != null && pty.ival >= 1) {
                 bool passArrayDirect = false;
                 if (a == paramCount - 1 && call.kids.Count == paramCount && arg != null) {
@@ -821,7 +858,9 @@ public partial class Checker {
                 if (pt == null || ProbeMethodGroup(arg, pt).method == null) { return -1000000; }
                 score = score + 4;
             } else {
-                Node aty = InferType(arg);
+                Node aty = (arg != null && arg.kind == AK.OutArg())
+                    ? (arg.type != null ? arg.type : InferType(arg.a))
+                    : InferType(arg);
                 if (pty != null && aty != null && pty.sval != "" && aty.sval != ""
                     && pty.sval != "var" && aty.sval != "var") {
                     if (binder.IsTypeParam(pty.sval) || binder.IsTypeParam(aty.sval)) {
@@ -1111,6 +1150,17 @@ public partial class Checker {
                     }
                 }
             }
+            if (m.kind == AK.MethodDecl() && HasMod(m, MOD.Readonly())
+                && (cls.kind != AK.StructDecl() || HasMod(m, MOD.Static()))) {
+                diags.Error("[E2008] 'readonly' modifier on method '" + m.sval
+                    + "' is only valid on struct instance methods", m.line, m.col);
+            }
+            if (m.kind == AK.CtorDecl() && HasMod(m, MOD.Readonly())) {
+                diags.Error("[E2008] 'readonly' modifier is not valid on constructors", m.line, m.col);
+            }
+            if (m.kind == AK.CtorDecl() && m.isRefRet) {
+                diags.Error("[E2008] constructor cannot declare a 'ref' return type", m.line, m.col);
+            }
             if (m.kind == AK.MethodDecl() && HasMod(m, MOD.Extern()) && !HasMod(m, MOD.Static())) {
                 diags.Error("[E2013] extern method '" + m.sval
                     + "' must be static; a native function has no receiver, so drop 'extern' or mark it 'static'",
@@ -1191,29 +1241,35 @@ public partial class Checker {
                     Node savedTarget = curTargetType; bool savedStatic = curStatic;
                     Node savedMethod = curMethodNode; Node savedRet = curRet;
                     List<string> savedNames = scopeName; List<Node> savedTypes = scopeType;
-                    List<Node> savedRefs = scopeByRef; List<int> savedDepths = scopeLambdaDepth;
+                    List<Node> savedRefs = scopeByRef; List<Node> savedDecls = scopeDecl;
+                    List<bool> savedStackRefs = scopeStackRef; List<int> savedDepths = scopeLambdaDepth;
                     int savedLambdaDepth = lambdaDepth;
                     scopeName = new List<string>(); scopeType = new List<Node>();
-                    scopeByRef = new List<Node>(); scopeLambdaDepth = new List<int>();
+                    scopeByRef = new List<Node>(); scopeDecl = new List<Node>();
+                    scopeStackRef = new List<bool>(); scopeLambdaDepth = new List<int>();
                     curMethodNode = null; curRet = null; lambdaDepth = 0;
                     curTargetType = m.type; curStatic = HasMod(m, MOD.Static());
                     CheckExpr(m.b);
                     curTargetType = savedTarget; curStatic = savedStatic;
                     curMethodNode = savedMethod; curRet = savedRet; lambdaDepth = savedLambdaDepth;
                     scopeName = savedNames; scopeType = savedTypes;
-                    scopeByRef = savedRefs; scopeLambdaDepth = savedDepths;
+                    scopeByRef = savedRefs; scopeDecl = savedDecls;
+                    scopeStackRef = savedStackRefs; scopeLambdaDepth = savedDepths;
                 } else if (m.b != null && m.type != null) {
                     List<string> savedNames = scopeName; List<Node> savedTypes = scopeType;
-                    List<Node> savedRefs = scopeByRef; List<int> savedDepths = scopeLambdaDepth;
+                    List<Node> savedRefs = scopeByRef; List<Node> savedDecls = scopeDecl;
+                    List<bool> savedStackRefs = scopeStackRef; List<int> savedDepths = scopeLambdaDepth;
                     Node savedTarget = curTargetType; bool savedStatic = curStatic;
                     scopeName = new List<string>(); scopeType = new List<Node>();
-                    scopeByRef = new List<Node>(); scopeLambdaDepth = new List<int>();
+                    scopeByRef = new List<Node>(); scopeDecl = new List<Node>();
+                    scopeStackRef = new List<bool>(); scopeLambdaDepth = new List<int>();
                     curTargetType = m.type; curStatic = HasMod(m, MOD.Static());
                     CheckExpr(m.b);
                     Node ft = InferType(m.b);
                     curTargetType = savedTarget; curStatic = savedStatic;
                     scopeName = savedNames; scopeType = savedTypes;
-                    scopeByRef = savedRefs; scopeLambdaDepth = savedDepths;
+                    scopeByRef = savedRefs; scopeDecl = savedDecls;
+                    scopeStackRef = savedStackRefs; scopeLambdaDepth = savedDepths;
                     CheckNarrowing(m.type, m.b, ft, "field initializer", m.b.line, m.b.col);
                     bool emittedInvariance = false;
                     if (m.type.kids.Count > 0 && ft != null && ft.sval == m.type.sval && ft.kids.Count == m.type.kids.Count
@@ -1279,8 +1335,12 @@ public partial class Checker {
         inNoRuntime = HasMod(m, MOD.NoRuntime());
         CheckTypeParamConstraintsOn(m);
         if (m.type != null) { CheckSignatureType(m.type); }
+        if (!ctor && HasMod(m, MOD.Async()) && m.isRefRet) {
+            diags.Error("[E2158] 'async' method cannot have a 'ref' return type", m.line, m.col);
+        }
         scopeName = new List<string>(); scopeType = new List<Node>();
-        scopeByRef = new List<Node>(); scopeLambdaDepth = new List<int>();
+        scopeByRef = new List<Node>(); scopeDecl = new List<Node>();
+        scopeStackRef = new List<bool>(); scopeLambdaDepth = new List<int>();
         lambdaDepth = 0;
         loopDepth = 0;
         catchDepth = 0;
@@ -1312,6 +1372,9 @@ public partial class Checker {
             }
             if (p.kind == AK.Param()) {
                 CheckSignatureType(p.type);
+                if (!ctor && HasMod(m, MOD.Async()) && p.isIn) {
+                    diags.Error("[E2158] 'async' method cannot have 'in' parameter '" + p.sval + "'", p.line, p.col);
+                }
                 if (ScopeHas(p.sval)) {
                     diags.Error("duplicate parameter '" + p.sval + "'", p.line, p.col);
                 }
@@ -1445,6 +1508,9 @@ public partial class Checker {
             return;
         }
         if (k == AK.VarDecl()) {
+            if (n.isRefLocal && n.b == null) {
+                diags.Error("[E2161] ref local variable '" + n.sval + "' must be initialized", n.line, n.col);
+            }
             CheckType(n.type);
             Node prevTarget = curTargetType;
             curTargetType = n.type;
@@ -1454,6 +1520,19 @@ public partial class Checker {
             }
             CheckExpr(n.b);
             curTargetType = prevTarget;
+            if (n.isRefLocal && !n.isRefReadonly && n.b != null) {
+                string roKind = "";
+                string roName = "";
+                if (ReadonlyPlaceKind(n.b, out roKind, out roName)) {
+                    EmitReadonlyPlaceDiag(n.line, n.col, "bind mutable 'ref' local to", roKind, roName);
+                } else {
+                    Node roField = ReadonlyFieldTarget(n.b);
+                    if (roField != null) {
+                        diags.Error("[E2008] cannot bind mutable 'ref' local '" + n.sval
+                            + "' to readonly field '" + roField.sval + "'", n.line, n.col);
+                    }
+                }
+            }
             if (n.type != null) {
                 // the C host points at the *type* of the declaration when it
                 // reports a conversion failure there
@@ -1471,7 +1550,8 @@ public partial class Checker {
             // emitted, so a `var d = 1.5` frame slot was int-typed while the
             // value is a double -- `store i64 1.5` and clang refused it
             if (n.type == null && ty != null) { n.type = ty; }
-            ScopeAdd(n.sval, ty);
+            bool stackRef = n.isRefLocal && IsStackLocalRefExpr(n.b);
+            ScopeAddDecl(n.sval, ty, n.isRefLocal ? n : null, stackRef);
             int di = 0;
             while (di < n.kids.Count) {
                 Node d = n.kids[di];
@@ -1528,10 +1608,40 @@ public partial class Checker {
             return;
         }
         if (k == AK.ReturnStmt()) {
+            if (curMethodNode != null && curMethodNode.kind == AK.MethodDecl()) {
+                bool fnRef = curMethodNode.isRefRet;
+                if (fnRef && !n.isRefRet) {
+                    diags.Error("[E2161] by-ref returning method must return a reference using 'return ref'", n.line, n.col);
+                } else if (!fnRef && n.isRefRet) {
+                    diags.Error("[E2161] 'return ref' can only be used in a method declared with a 'ref' return type", n.line, n.col);
+                }
+            }
             Node prevRetTarget = curTargetType;
             curTargetType = curRet;
             CheckExpr(n.a);
             curTargetType = prevRetTarget;
+            if (n.isRefRet && n.a != null) {
+                bool fnRefRo = curMethodNode != null && curMethodNode.kind == AK.MethodDecl()
+                    && curMethodNode.isRefReadonly;
+                Node inP = InParamOfExpr(n.a, true);
+                if (inP != null) {
+                    diags.Error("[E2161] cannot return readonly 'in' parameter '" + inP.sval + "' by 'ref'", n.line, n.col);
+                } else if (!fnRefRo) {
+                    string roKind = "";
+                    string roName = "";
+                    if (ReadonlyPlaceKind(n.a, out roKind, out roName)) {
+                        EmitReadonlyPlaceDiag(n.line, n.col, "return mutable 'ref' to", roKind, roName);
+                    } else {
+                        Node roField = ReadonlyFieldTarget(n.a);
+                        if (roField != null) {
+                            diags.Error("[E2008] cannot return mutable 'ref' to readonly field '" + roField.sval + "'", n.line, n.col);
+                        }
+                    }
+                }
+                if (IsStackLocalRefExpr(n.a)) {
+                    diags.Error("[E2161] cannot return a reference to local stack storage", n.line, n.col);
+                }
+            }
             // The C host has NEITHER "cannot return a value from a void method"
             // NOR "must return a value" (grep src/compiler: no such
             // diagnostic). `static void Main() { ...; return 0; }` is a

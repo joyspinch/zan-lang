@@ -45,7 +45,13 @@ partial class Irgen {
         c.typeName = n.typeName;
         c.autoNoSet = n.autoNoSet;
         c.chk = n.chk;
+        c.isIn = n.isIn;
+        c.isRefRet = n.isRefRet;
+        c.isRefReadonly = n.isRefReadonly;
+        c.isRefLocal = n.isRefLocal;
         c.mods = n.mods; c.line = n.line; c.col = n.col;
+        c.resolvedSym = n.resolvedSym;
+        c.isIntrinsic = n.isIntrinsic;
         c.type = CopyType(SubstTP(n.type, tns, trs));
         c.methodGroupTarget = CopyType(SubstTP(n.methodGroupTarget, tns, trs));
         c.a = CloneSubst(n.a, tns, trs);
@@ -252,7 +258,7 @@ partial class Irgen {
     // The method's own type parameters are bound from the receiver's static
     // type so lambda arguments and the result see concrete types; the call
     // ABI itself stays on the declared (erased) parameter types.
-    ExprVal EmitExtensionCall(ExprVal recv, string owner, Node m, Node e) {
+    ExprVal EmitExtensionCall(ExprVal recv, string owner, Node m, Node e, bool wantPlace = false) {
         List<string> mtps = TParams(m);
         List<string> tns = new List<string>();
         List<Node> trs = new List<Node>();
@@ -274,14 +280,34 @@ partial class Irgen {
         string rt = MapType(mrt);
         bool isAsyncCall = IsAsync(m);
         if (isAsyncCall) { rt = "i8*"; }
-        string args = MapType(p0) + " " + CallArg(recv, p0, false);
+        else if (m.isRefRet) { rt = rt + "*"; }
+        string args = "";
+        if (IsInParam(m, 0)) {
+            string p0ll = MapType(p0);
+            string tmpSlot = NTS() + ".in.tmp";
+            EA(tmpSlot, p0ll);
+            L("  store " + p0ll + " " + CallArg(recv, p0, false, true) + ", " + p0ll + "* " + tmpSlot);
+            args = p0ll + "* " + tmpSlot;
+        } else if (IsByRefOutParam(m, 0) && e.a != null && e.a.kind == AK.MemberAccess()) {
+            args = MapType(p0) + "* " + RefPlacePtr(e.a.a, p0);
+        } else {
+            args = MapType(p0) + " " + CallArg(recv, p0, false);
+        }
         int i = 0;
         while (i < e.kids.Count) {
             Node pty = ParamTypeNode(m, i + 1);
             Node spty = SubstTP(pty, tns, trs);
             if (spec) { pty = spty; }
-            ExprVal av = GenArgExpr(e.kids[i], spty);
-            args = args + ", " + MapType(pty) + " " + CallArg(av, pty, false);
+            if (IsInParam(m, i + 1)) {
+                string addr = GenInArg(e.kids[i], pty, "", false, spty);
+                args = args + ", " + MapType(pty) + "* " + addr;
+            } else if (IsRefParam(m, i + 1) && e.kids[i] != null && e.kids[i].kind == AK.OutArg()) {
+                string addr = e.kids[i].type != null ? NewOutLocal(e.kids[i]) : RefPlacePtr(e.kids[i].a, pty);
+                args = args + ", " + MapType(pty) + "* " + addr;
+            } else {
+                ExprVal av = GenArgExpr(e.kids[i], spty);
+                args = args + ", " + MapType(pty) + " " + CallArg(av, pty, false);
+            }
             i = i + 1;
         }
         if (rt == "void") {
@@ -297,13 +323,16 @@ partial class Irgen {
             taskTy.a = retTy;
             return AsyncFrame(t, taskTy);
         }
+        if (m.isRefRet) {
+            return FinishRefCallResult(t, retTy, rt, wantPlace);
+        }
         if (!spec && IsErasedType(m.type)) { return FromSlot(t, retTy); }
         AddTemp(t, retTy);
         return new ExprVal(t, retTy);
     }
 
-    ExprVal EmitInstanceCall(ExprVal recv, string clsName, string name, Node e) {
-        return EmitInstanceCallAs(recv, clsName, name, e, false);
+    ExprVal EmitInstanceCall(ExprVal recv, string clsName, string name, Node e, bool wantPlace = false) {
+        return EmitInstanceCallAs(recv, clsName, name, e, false, wantPlace);
     }
 
     bool ExprMayMutateLocal(Node n, string name) {
@@ -353,12 +382,21 @@ partial class Irgen {
     // `direct` bypasses the virtual dispatch: the C host's `base.M()` calls
     // the base class' own body, not the override (src/compiler/irgen_call.c:
     // base_recv -> emit_dispatch_call with a NULL class).
-    ExprVal EmitInstanceCallAs(ExprVal recv, string clsName, string name, Node e, bool direct) {
+    ExprVal EmitInstanceCallAs(ExprVal recv, string clsName, string name, Node e, bool direct, bool wantPlace = false) {
         // Save the actual owner before a null guard can substitute scratch.
         string owner = CanBorrowCallReceiver(recv, e) ? "" : HoldCallReceiver(recv);
         ExprVal target = GuardCallReceiver(recv, name, e, direct);
-        ExprVal result = EmitInstanceCallCore(target, clsName, name, e, direct);
-        DropCallReceiver(owner, recv.ty);
+        ExprVal result = EmitInstanceCallCore(target, clsName, name, e, direct, wantPlace);
+        if (wantPlace && owner != "") {
+            string rlt = MapType(recv.ty);
+            string heldVal = NT();
+            L("  " + heldVal + " = load " + rlt + ", " + rlt + "* " + owner);
+            RetireLocalSlot(owner, rlt);
+            L("  store " + rlt + " null, " + rlt + "* " + owner);
+            AddTemp(heldVal, recv.ty);
+        } else {
+            DropCallReceiver(owner, recv.ty);
+        }
         return result;
     }
 
@@ -375,7 +413,7 @@ partial class Irgen {
         return new ExprVal(selected, recv.ty);
     }
 
-    ExprVal EmitInstanceCallCore(ExprVal recv, string clsName, string name, Node e, bool direct) {
+    ExprVal EmitInstanceCallCore(ExprVal recv, string clsName, string name, Node e, bool direct, bool wantPlace = false) {
         if (!direct && !curAsync && e != null && e.a != null && e.a.kind == AK.MemberAccess()
             && e.a.a != null && e.a.a.kind == AK.Ident() && e.a.a.sval != ""
             && exactLocalTypes != null && exactLocalTypes.ContainsKey(e.a.a.sval)
@@ -391,7 +429,7 @@ partial class Irgen {
                     string cop = Coerce(recv, ert);
                     ExprVal cval = new ExprVal(cop, exactTy);
                     cval.nonNull = true;
-                    return EmitInstanceCallCore(cval, exactTy.sval, name, e, true);
+                    return EmitInstanceCallCore(cval, exactTy.sval, name, e, true, wantPlace);
                 }
             }
         }
@@ -404,7 +442,7 @@ partial class Irgen {
             return EmitObjectFamilyCall(recv, name, e);
         }
         if (!direct && m != null && IsPolyClass(cls) && HasMod(cls, MOD.Iface())) {
-            return EmitInterfaceCall(recv, cls, m, e);
+            return EmitInterfaceCall(recv, cls, m, e, wantPlace);
         }
         // A struct never takes the vtable path: it is a VALUE with no vptr
         // slot in its layout (FieldBase keeps slot 0 for classes only), so
@@ -414,7 +452,7 @@ partial class Irgen {
         // {x,y} payload as the vtable pointer and jumped through it
         // (B-ID199 r7, pathfinding_grid: call [0x400000003]).
         if (!direct && m != null && cls.kind != AK.StructDecl() && IsPolyClass(cls) && VSlotIndexM(cls, m) >= 0) {
-            return EmitVirtualCall(recv, cls, name, m, e);
+            return EmitVirtualCall(recv, cls, name, m, e, wantPlace);
         }
         string owner = MethodOwner(cls, name);
         if (owner == "") { owner = clsName; }
@@ -510,6 +548,7 @@ partial class Irgen {
         if (spec) { rt = MapTypeDecl(SubstTP(m.type, stns, strs), owner); }
         bool isAsyncCall = (m != null && IsAsync(m));
         if (isAsyncCall) { rt = "i8*"; }
+        else if (m != null && m.isRefRet) { rt = rt + "*"; }
         string args = "";
         if (!isStatic) { args = "%" + owner + "* " + thisOp; }
         List<Node> aargs = OrderArgs(m, e, stns, strs);
@@ -518,6 +557,13 @@ partial class Irgen {
             Node pty = MkType("int"); if (m != null) { pty = ParamTypeNode(m, i); }
             if (spec) { pty = SubstTP(pty, stns, strs); }
             Node epty = (!spec && stns.Count > 0) ? SubstTP(pty, stns, strs) : pty;
+            if (m != null && IsInParam(m, i)) {
+                string addr = GenInArg(aargs[i], pty, owner, HasMod(m, MOD.Extern()), epty);
+                if (args != "") { args = args + ", "; }
+                args = args + MapTypeDecl(pty, owner) + "* " + addr;
+                i = i + 1;
+                continue;
+            }
             if (m != null && IsRefParam(m, i) && aargs[i] != null
             && aargs[i].kind == AK.OutArg()) {
                 // the receiver is always the first argument, so the
@@ -557,6 +603,11 @@ partial class Irgen {
                 : (stns.Count > 0 ? SubstTP(m.type, stns, strs) : ConcreteRetTy(m, recv.ty));
             return AsyncFrame(t, tt);
         }
+        if (m != null && m.isRefRet) {
+            Node rty = spec ? SubstTP(m.type, stns, strs)
+                : (stns.Count > 0 ? SubstTP(m.type, stns, strs) : ConcreteRetTy(m, recv.ty));
+            return FinishRefCallResult(t, rty, rt, wantPlace);
+        }
         if (spec) {
             Node srt = SubstTP(m.type, stns, strs);
             AddTemp(t, srt);
@@ -574,7 +625,7 @@ partial class Irgen {
     // `base.Method(...)`: a direct call to the base class' method with `this`
     // as the receiver. Returns null when the current class has no base class
     // or the base has no such method.
-    ExprVal EmitBaseCall(string name, Node e) {
+    ExprVal EmitBaseCall(string name, Node e, bool wantPlace = false) {
         if (!curHasThis) { return null; }
         Node cls = binder.FindType(curClass);
         if (cls == null) { return null; }
@@ -597,10 +648,10 @@ partial class Irgen {
             }
         }
         ExprVal recv = new ExprVal(thisOp, bty);
-        return EmitInstanceCallAs(recv, bcls.sval, name, e, true);
+        return EmitInstanceCallAs(recv, bcls.sval, name, e, true, wantPlace);
     }
 
-    ExprVal EmitVirtualCall(ExprVal recv, Node cls, string name, Node m, Node e) {
+    ExprVal EmitVirtualCall(ExprVal recv, Node cls, string name, Node m, Node e, bool wantPlace = false) {
         string clsName = cls.sval;
         int slot = VSlotIndexM(cls, m);
         string declCls = DeclOwnerOf(cls, m);
@@ -612,6 +663,7 @@ partial class Irgen {
         // operand ("this operand is not lowered as a coroutine frame").
         bool isAsyncCall = IsAsync(m);
         if (isAsyncCall) { rt = "i8*"; }
+        else if (m.isRefRet) { rt = rt + "*"; }
         string vtp = NT();
         L("  " + vtp + " = getelementptr %" + clsName + ", %" + clsName + "* " + recv.op + ", i32 0, i32 0");
         string vt = NT();
@@ -646,6 +698,12 @@ partial class Irgen {
             Node epty = (vtps != null && vargs != null && vtps.Count > 0) ? SubstTP(pty, vtps, vargs) : pty;
             string declLL = MapTypeDecl(pty, declCls);
             Node cty = (epty != pty && MapTypeDecl(epty, declCls) == declLL) ? epty : pty;
+            if (IsInParam(m, i)) {
+                string addr = GenInArg(aargs[i], cty, declCls, m != null && HasMod(m, MOD.Extern()), epty);
+                args = args + ", " + declLL + "* " + addr;
+                i = i + 1;
+                continue;
+            }
             if (IsRefParam(m, i) && aargs[i] != null && aargs[i].kind == AK.OutArg()) {
                 string addr;
                 if (aargs[i].type != null) { addr = NewOutLocal(aargs[i]); }
@@ -706,6 +764,9 @@ partial class Irgen {
                 Node tt = MkType("__task"); tt.a = ConcreteRetTy(m, recv.ty);
                 return AsyncFrame(t, tt);
             }
+            if (m.isRefRet) {
+                return FinishRefCallResult(t, ConcreteRetTy(m, recv.ty), rt, wantPlace);
+            }
             if (IsErasedTypeDecl(m.type, declCls) || (rt == "i64" && MentionsTypeParam(m.type))) {
                 return UnpackErasedCallRet(t, ConcreteRetTy(m, recv.ty));
             }
@@ -734,6 +795,9 @@ partial class Irgen {
         if (isAsyncCall) {
             Node tt = MkType("__task"); tt.a = ConcreteRetTy(m, recv.ty);
             return AsyncFrame(t, tt);
+        }
+        if (m.isRefRet) {
+            return FinishRefCallResult(t, ConcreteRetTy(m, recv.ty), rt, wantPlace);
         }
         if (IsErasedTypeDecl(m.type, declCls) || (rt == "i64" && MentionsTypeParam(m.type))) {
             return UnpackErasedCallRet(t, ConcreteRetTy(m, recv.ty));

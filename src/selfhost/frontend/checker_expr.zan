@@ -93,10 +93,10 @@ public partial class Checker {
         if (k == AK.MemberAccess()) { CheckMember(n); return; }
         if (k == AK.Call()) { CheckCall(n); return; }
         if (k == AK.OutArg()) {
-            // `ref x` place form: check the referenced expression
+            // `in place` / `ref x` place form: check the referenced expression
             if (n.a != null) {
                 CheckExpr(n.a);
-                CheckImmutableWriteTarget(n.a, n.line, n.col, false);
+                if (!n.isIn) { CheckImmutableWriteTarget(n.a, n.line, n.col, false, false, true); }
                 return;
             }
             // `out T name` declares a new local visible after the call
@@ -107,7 +107,7 @@ public partial class Checker {
             } else {
                 Node tmpId = new Node(AK.Ident());
                 tmpId.sval = n.sval; tmpId.line = n.line; tmpId.col = n.col;
-                CheckImmutableWriteTarget(tmpId, n.line, n.col, false);
+                CheckImmutableWriteTarget(tmpId, n.line, n.col, false, false, true);
             }
             return;
         }
@@ -228,7 +228,7 @@ public partial class Checker {
         if (k == AK.Unary()) {
             CheckExpr(n.a);
             if (n.op == TK.PlusPlus() || n.op == TK.MinusMinus()) {
-                CheckImmutableWriteTarget(n.a, n.line, n.col, false);
+                CheckImmutableWriteTarget(n.a, n.line, n.col, false, true, false);
             } else {
                 CheckUnaryOperand(n);
             }
@@ -253,7 +253,7 @@ public partial class Checker {
                     }
                 }
             } else if (n.op == TK.PlusPlus() || n.op == TK.MinusMinus()) {
-                CheckImmutableWriteTarget(n.a, n.line, n.col, false);
+                CheckImmutableWriteTarget(n.a, n.line, n.col, false, true, false);
             }
             return;
         }
@@ -698,6 +698,7 @@ public partial class Checker {
                 CheckExpr(it);
                 if (!isDel && ctor != null && (n.ival == 0 || (n.ival == 2 && i < n.op))) {
                     CheckNullValueTypeArg(curTargetType, it, n.type, n.type.sval, i, true);
+                    CheckRefArgWidth(ctor, n, i, i, curTargetType);
                     CheckCtorArgConversion(ctor, curTargetType, it, n.type, i);
                 }
                 curTargetType = prevArgTarget;
@@ -1237,7 +1238,7 @@ public partial class Checker {
                 CheckNullValueTypeArg(curTargetType, argItem, receiver, callTargetMethod.sval, i, false);
                 if (argItem == null || argItem.argName == "") {
                     int paramSlot = IsExtSyntaxCall(callTargetMethod, n) ? i + 1 : i;
-                    CheckRefArgWidth(callTargetMethod, n, i, curTargetType);
+                    CheckRefArgWidth(callTargetMethod, n, i, paramSlot, curTargetType);
                     CheckCallArgConversion(callTargetMethod, curTargetType, argItem, receiver, i, paramSlot);
                 }
             }
@@ -1280,6 +1281,12 @@ public partial class Checker {
             if (!hasNamed) { CheckTaskArgs(cands, n); }
             CheckMethodConstraints(cands, n);
             CheckAsyncCallAsValue(cands, n);
+            if (InReadonlyStructMethod() && cands != null && cands.kind == AK.MethodDecl()
+                && !HasMod(cands, MOD.Static()) && !HasMod(cands, MOD.Readonly())
+                && OwnerOfMember(curClass, cands) == curClass) {
+                diags.Error("[E2008] cannot call non-readonly method '" + cands.sval
+                    + "' from a 'readonly' struct method", n.line, n.col);
+            }
             return;
         }
         if (callee != null && callee.kind == AK.MemberAccess()) {
@@ -1352,6 +1359,28 @@ public partial class Checker {
                 n.isIntrinsic = (mm.mods & MOD.Intrinsic()) != 0 ||
                                 (targetCls != null && (targetCls.mods & MOD.Intrinsic()) != 0);
                 CheckAsyncCallAsValue(mm, n);
+                if (callee.a != null) {
+                    string roKind = "";
+                    string roName = "";
+                    if (ReadonlyPlaceKind(callee.a, out roKind, out roName)) {
+                        if (IsExtSyntaxCall(mm, n)) {
+                            Node p0 = ParamAtNode(mm, 0);
+                            if (mm.ival == 1 && p0 != null && p0.ival == 1) {
+                                EmitReadonlyPlaceDiag(n.line, n.col, "pass as a 'ref' or 'out' argument", roKind, roName);
+                            }
+                        } else if (mm.kind == AK.MethodDecl() && !HasMod(mm, MOD.Static())
+                            && ot != null && IsStructTypeNode(ot) && cls != null) {
+                            bool inRoThis = InReadonlyStructMethod() && IsThisMemberExpr(callee.a);
+                            if (inRoThis && !HasMod(mm, MOD.Readonly())) {
+                                diags.Error("[E2008] cannot call non-readonly method '" + mm.sval
+                                    + "' from a 'readonly' struct method", n.line, n.col);
+                            } else if (!HasMod(mm, MOD.Readonly()) && StructMethodMutatesThis(mm, cls, 0)) {
+                                diags.Error("[E2008] cannot call mutating method '" + mm.sval
+                                    + "' on readonly target", n.line, n.col);
+                            }
+                        }
+                    }
+                }
             }
             return;
         }
@@ -1479,42 +1508,72 @@ public partial class Checker {
     // （发射期望 OutArg 地址形态）。泛型形参 T 走调用点推断，不裁决
     // （判不出不误杀）。类型名按 sval 比较（含容器/数组拼写），与赋值
     // 兼容 Walk 同口径的声明模型限。
-    void CheckRefArgWidth(Node cand, Node call, int index, Node pt) {
-        if (cand == null || cand.kind != AK.MethodDecl()) { return; }
+    void CheckRefArgWidth(Node cand, Node call, int index, int paramSlot, Node pt) {
+        if (cand == null || (cand.kind != AK.MethodDecl() && cand.kind != AK.CtorDecl())) { return; }
         Node p = null;
         int seen = 0;
         int k = 0;
         while (k < cand.kids.Count) {
             if (cand.kids[k].kind == AK.Param()) {
-                if (seen == index) { p = cand.kids[k]; break; }
+                if (seen == paramSlot) { p = cand.kids[k]; break; }
                 seen = seen + 1;
             }
             k = k + 1;
         }
-        if (p == null || p.ival != 1) { return; }
+        if (p == null) { return; }
         Node a = call.kids[index];
-        if (a == null || a.kind != AK.OutArg()) {
-            diags.Error("[E3106] argument " + (index + 1) + " of '" + cand.sval
-                + "' must be passed with 'ref'/'out'", call.line, call.col);
+        if (p.ival == 1) {
+            if (a == null || a.kind != AK.OutArg() || a.isIn) {
+                diags.Error("[E3106] argument " + (index + 1) + " of '" + cand.sval
+                    + "' must be passed with 'ref'/'out'", call.line, call.col);
+                return;
+            }
+            if (pt == null) { return; }
+            Node place = null;
+            string placeSval = null;
+            if (a.ival == 1 && a.a != null) {
+                place = a.a;
+            } else if (a.ival == 2 && a.type != null) {
+                placeSval = a.type.sval;
+            }
+            if (place != null) {
+                Node at = InferType(place);
+                if (at != null) { placeSval = at.sval; }
+            }
+            if (placeSval == null || placeSval == "") { return; }
+            if (binder.IsTypeParam(pt.sval) || binder.IsTypeParam(placeSval)) { return; }
+            if (pt.sval != placeSval) {
+                diags.Error("[E3106] ref/out argument " + (index + 1) + " of '" + cand.sval
+                    + "' must be of type '" + pt.sval + "', got '" + placeSval + "'",
+                    a.line, a.col);
+            }
             return;
         }
-        if (pt == null) { return; }
-        Node place = null;
-        string placeSval = null;
-        if (a.ival == 1 && a.a != null) {
-            place = a.a;
-        } else if (a.ival == 2 && a.type != null) {
-            placeSval = a.type.sval;
+        if (p.isIn) {
+            if (a != null && a.kind == AK.OutArg()) {
+                if (!a.isIn) {
+                    diags.Error("[E3106] argument " + (index + 1) + " of '" + cand.sval
+                        + "' is an 'in' parameter and cannot be passed with 'ref'/'out'",
+                        a.line, a.col);
+                    return;
+                }
+                if (pt != null && a.a != null) {
+                    Node at = InferType(a.a);
+                    string placeSval = at != null ? at.sval : null;
+                    if (placeSval != null && placeSval != ""
+                        && !binder.IsTypeParam(pt.sval) && !binder.IsTypeParam(placeSval)
+                        && pt.sval != placeSval) {
+                        diags.Error("[E3106] in argument " + (index + 1) + " of '" + cand.sval
+                            + "' must be of type '" + pt.sval + "', got '" + placeSval + "'",
+                            a.line, a.col);
+                    }
+                }
+            }
+            return;
         }
-        if (place != null) {
-            Node at = InferType(place);
-            if (at != null) { placeSval = at.sval; }
-        }
-        if (placeSval == null || placeSval == "") { return; }
-        if (binder.IsTypeParam(pt.sval) || binder.IsTypeParam(placeSval)) { return; }
-        if (pt.sval != placeSval) {
-            diags.Error("[E3106] ref/out argument " + (index + 1) + " of '" + cand.sval
-                + "' must be of type '" + pt.sval + "', got '" + placeSval + "'",
+        if (a != null && a.kind == AK.OutArg() && a.isIn) {
+            diags.Error("[E3106] argument " + (index + 1) + " of '" + cand.sval
+                + "' cannot be passed with 'in' because the parameter is not declared 'in'",
                 a.line, a.col);
         }
     }
@@ -1754,8 +1813,327 @@ public partial class Checker {
         }
     }
 
-    void CheckImmutableWriteTarget(Node lhs, int line, int col, bool inObjInit) {
+    bool IsStructTypeNode(Node ot) {
+        if (ot == null || ot.ival != 0) { return false; }
+        Node c = ClassOf(ot);
+        return c != null && c.kind == AK.StructDecl();
+    }
+
+    bool IsThisMemberExpr(Node expr) {
+        Node cur = expr;
+        while (cur != null) {
+            if (cur.kind == AK.ThisExpr()) { return true; }
+            if (cur.kind == AK.Ident()) {
+                if (ScopeHas(cur.sval)) { return false; }
+                if (curClass == null) { return false; }
+                Node f = FieldUp(curClass, cur.sval);
+                return f != null && !HasMod(f, MOD.Static());
+            }
+            if (cur.kind == AK.MemberAccess() && cur.a != null) {
+                Node ot = InferType(cur.a);
+                if (ot != null && !IsStructTypeNode(ot) && cur.a.kind != AK.ThisExpr()) { return false; }
+                cur = cur.a;
+                continue;
+            }
+            if (cur.kind == AK.Index() && cur.a != null) {
+                Node ot = InferType(cur.a);
+                if (ot != null && !IsStructTypeNode(ot)) { return false; }
+                cur = cur.a;
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    bool ReadonlyPlaceKind(Node expr, out string outKind, out string outName) {
+        outKind = "";
+        outName = "";
+        if (expr == null) { return false; }
+        Node cur = expr;
+        while (cur != null) {
+            if (cur.kind == AK.Ident()) {
+                int si = ScopeIdx(cur.sval);
+                if (si >= 0) {
+                    Node d = scopeDecl[si];
+                    if (d != null && d.kind == AK.Param() && d.isIn) {
+                        outKind = "in"; outName = d.sval; return true;
+                    }
+                    if (d != null && d.kind == AK.VarDecl() && d.isRefLocal && d.isRefReadonly) {
+                        outKind = "ref_local"; outName = d.sval; return true;
+                    }
+                    return false;
+                }
+                if (InReadonlyStructMethod() && IsThisMemberExpr(expr)) {
+                    outKind = "readonly_method"; outName = cur.sval; return true;
+                }
+                return false;
+            }
+            if (cur.kind == AK.ThisExpr()) {
+                if (InReadonlyStructMethod()) {
+                    outKind = "readonly_method"; return true;
+                }
+                return false;
+            }
+            if (cur.kind == AK.Call()) {
+                Node rs = cur.resolvedSym;
+                if (rs != null && rs.kind == AK.MethodDecl() && rs.isRefRet && rs.isRefReadonly) {
+                    outKind = "ref_call"; outName = rs.sval; return true;
+                }
+                return false;
+            }
+            if (cur.kind == AK.MemberAccess() && cur.a != null) {
+                Node ot = InferType(cur.a);
+                if (ot != null && !IsStructTypeNode(ot) && cur.a.kind != AK.ThisExpr()) { return false; }
+                cur = cur.a;
+                continue;
+            }
+            if (cur.kind == AK.Index() && cur.a != null) {
+                Node ot = InferType(cur.a);
+                if (ot != null && !IsStructTypeNode(ot)) { return false; }
+                cur = cur.a;
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    void EmitReadonlyPlaceDiag(int ln, int cl, string verb, string kind, string name) {
+        if (kind == "in") {
+            diags.Error("[E2008] cannot " + verb + " readonly 'in' parameter '" + name + "' or its members", ln, cl);
+        } else if (kind == "ref_local") {
+            diags.Error("[E2008] cannot " + verb + " 'ref readonly' local '" + name + "' or its members", ln, cl);
+        } else if (kind == "ref_call") {
+            diags.Error("[E2008] cannot " + verb + " 'ref readonly' return value of '" + name + "'", ln, cl);
+        } else {
+            diags.Error("[E2008] cannot " + verb + " 'this' or instance members in a 'readonly' struct method", ln, cl);
+        }
+    }
+
+    Node ReadonlyFieldTarget(Node expr) {
+        if (expr == null) { return null; }
+        Node owner = null;
+        string name = "";
+        if (expr.kind == AK.Ident()) {
+            if (ScopeHas(expr.sval)) { return null; }
+            owner = curClass;
+            name = expr.sval;
+        } else if (expr.kind == AK.MemberAccess()) {
+            name = expr.sval;
+            if (expr.a != null && expr.a.kind == AK.ThisExpr()) { owner = curClass; }
+            else {
+                owner = StaticRecv(expr.a);
+                if (owner == null) { owner = ClassOf(InferType(expr.a)); }
+            }
+        } else {
+            return null;
+        }
+        if (owner == null || name == "") { return null; }
+        Node f = FieldUp(owner, name);
+        if (f == null || !HasMod(f, MOD.Readonly())) { return null; }
+        Node declOwner = OwnerOfMember(owner, f);
+        if (inCtor && declOwner == curClass) { return null; }
+        return f;
+    }
+
+    Node InParamOfExpr(Node expr, bool checkStructMember) {
+        Node cur = expr;
+        while (cur != null) {
+            if (cur.kind == AK.Ident()) {
+                int si = ScopeIdx(cur.sval);
+                if (si >= 0 && scopeDecl[si] != null && scopeDecl[si].kind == AK.Param() && scopeDecl[si].isIn) {
+                    return scopeDecl[si];
+                }
+                return null;
+            }
+            if (!checkStructMember) { return null; }
+            if (cur.kind == AK.MemberAccess() && cur.a != null) {
+                Node ot = InferType(cur.a);
+                if (ot != null && !IsStructTypeNode(ot)) { return null; }
+                cur = cur.a;
+                continue;
+            }
+            if (cur.kind == AK.Index() && cur.a != null) {
+                Node ot = InferType(cur.a);
+                if (ot != null && !IsStructTypeNode(ot)) { return null; }
+                cur = cur.a;
+                continue;
+            }
+            return null;
+        }
+        return null;
+    }
+
+    bool IsStackLocalRefExpr(Node expr) {
+        if (expr == null) { return false; }
+        int k = expr.kind;
+        if (k == AK.Ident()) {
+            int si = ScopeIdx(expr.sval);
+            if (si >= 0) {
+                Node d = scopeDecl[si];
+                if (d != null && d.kind == AK.VarDecl() && d.isRefLocal) { return scopeStackRef[si]; }
+                if (d != null && d.kind == AK.Param() && d.ival == 1) { return false; }
+                return true;
+            }
+            if (curClass != null && curClass.kind == AK.StructDecl()) {
+                Node f = FieldUp(curClass, expr.sval);
+                if (f != null && !HasMod(f, MOD.Static())) { return true; }
+            }
+            return false;
+        }
+        if (k == AK.ThisExpr()) {
+            return curClass != null && curClass.kind == AK.StructDecl();
+        }
+        if (k == AK.Index() && expr.a != null) {
+            Node bt = InferType(expr.a);
+            if (bt != null && bt.sval == "InlineArray") {
+                return IsStackLocalRefExpr(expr.a);
+            }
+            return false;
+        }
+        if (k == AK.MemberAccess() && expr.a != null) {
+            Node ot = InferType(expr.a);
+            if (ot != null && IsStructTypeNode(ot)) { return IsStackLocalRefExpr(expr.a); }
+            return false;
+        }
+        if (k == AK.Call()) {
+            if (expr.a != null && expr.a.kind == AK.MemberAccess() && expr.a.a != null) {
+                Node ot = InferType(expr.a.a);
+                if (ot != null && IsStructTypeNode(ot) && IsStackLocalRefExpr(expr.a.a)) { return true; }
+            }
+            int ai = 0;
+            while (ai < expr.kids.Count) {
+                Node a = expr.kids[ai];
+                if (a != null && a.kind == AK.OutArg() && a.a != null && IsStackLocalRefExpr(a.a)) { return true; }
+                ai = ai + 1;
+            }
+            return false;
+        }
+        if (k == AK.Conditional()) {
+            return IsStackLocalRefExpr(expr.b) || IsStackLocalRefExpr(expr.c);
+        }
+        return false;
+    }
+
+    bool StructMutShadowed(List<string> shadowed, string name) {
+        int i = 0;
+        while (i < shadowed.Count) {
+            if (shadowed[i] == name) { return true; }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    bool StructMutTargetsThis(Node expr, Node structDecl, List<string> shadowed) {
+        if (expr == null || structDecl == null) { return false; }
+        Node cur = expr;
+        while (cur != null) {
+            if (cur.kind == AK.ThisExpr()) { return true; }
+            if (cur.kind == AK.Ident()) {
+                if (StructMutShadowed(shadowed, cur.sval)) { return false; }
+                Node f = FieldUp(structDecl, cur.sval);
+                return f != null && !HasMod(f, MOD.Static());
+            }
+            if (cur.kind == AK.MemberAccess() && cur.a != null) {
+                cur = cur.a;
+                continue;
+            }
+            if (cur.kind == AK.Index() && cur.a != null) {
+                cur = cur.a;
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    bool StructMutScanNode(Node n, Node structDecl, Node curM, List<string> shadowed, int depth) {
+        if (n == null) { return false; }
+        int k = n.kind;
+        if (k == AK.Lambda()) { return false; }
+        if (k == AK.VarDecl() && n.sval != "") { shadowed.Add(n.sval); }
+        if (k == AK.ForeachStmt() && n.sval != "") { shadowed.Add(n.sval); }
+        if (k == AK.Assignment() && StructMutTargetsThis(n.a, structDecl, shadowed)) { return true; }
+        if ((k == AK.Unary() || k == AK.PostfixUnary())
+            && (n.op == TK.PlusPlus() || n.op == TK.MinusMinus())
+            && StructMutTargetsThis(n.a, structDecl, shadowed)) {
+            return true;
+        }
+        if (k == AK.OutArg() && !n.isIn && StructMutTargetsThis(n.a, structDecl, shadowed)) { return true; }
+        if (k == AK.Call()) {
+            Node callee = n.a;
+            Node cs = n.resolvedSym;
+            if (cs != null && cs.kind == AK.MethodDecl() && !HasMod(cs, MOD.Static())) {
+                bool onThis = false;
+                if (callee != null && callee.kind == AK.Ident()) { onThis = true; }
+                else if (callee != null && callee.kind == AK.MemberAccess()
+                    && StructMutTargetsThis(callee.a, structDecl, shadowed)) { onThis = true; }
+                if (onThis && cs != curM && StructMethodMutatesThis(cs, structDecl, depth + 1)) {
+                    return true;
+                }
+            } else if (cs == null && callee != null) {
+                string mname = "";
+                bool onThis = false;
+                if (callee.kind == AK.Ident()) { mname = callee.sval; onThis = true; }
+                else if (callee.kind == AK.MemberAccess() && callee.a != null && callee.a.kind == AK.ThisExpr()) {
+                    mname = callee.sval; onThis = true;
+                }
+                if (onThis && mname != "") {
+                    int mi = 0;
+                    while (mi < structDecl.kids.Count) {
+                        Node cm = structDecl.kids[mi];
+                        if (cm != null && cm.kind == AK.MethodDecl() && !HasMod(cm, MOD.Static())
+                            && cm.sval == mname && cm != curM
+                            && StructMethodMutatesThis(cm, structDecl, depth + 1)) {
+                            return true;
+                        }
+                        mi = mi + 1;
+                    }
+                }
+            }
+        }
+        int saved = shadowed.Count;
+        if (StructMutScanNode(n.a, structDecl, curM, shadowed, depth)) { return true; }
+        if (StructMutScanNode(n.b, structDecl, curM, shadowed, depth)) { return true; }
+        if (StructMutScanNode(n.c, structDecl, curM, shadowed, depth)) { return true; }
+        if (StructMutScanNode(n.d, structDecl, curM, shadowed, depth)) { return true; }
+        int i = 0;
+        while (i < n.kids.Count) {
+            if (StructMutScanNode(n.kids[i], structDecl, curM, shadowed, depth)) { return true; }
+            i = i + 1;
+        }
+        if (k == AK.Block() || k == AK.ForStmt() || k == AK.ForeachStmt()) {
+            while (shadowed.Count > saved) { shadowed.RemoveAt(shadowed.Count - 1); }
+        }
+        return false;
+    }
+
+    bool StructMethodMutatesThis(Node m, Node structDecl, int depth) {
+        if (m == null || structDecl == null || m.kind != AK.MethodDecl() || HasMod(m, MOD.Static())) { return false; }
+        if (HasMod(m, MOD.Readonly())) { return false; }
+        if (depth >= 8) { return true; }
+        if (m.d == null) { return false; }
+        List<string> shadowed = new List<string>();
+        int i = 0;
+        while (i < m.kids.Count) {
+            Node p = m.kids[i];
+            if (p != null && p.kind == AK.Param() && p.sval != "") { shadowed.Add(p.sval); }
+            i = i + 1;
+        }
+        return StructMutScanNode(m.d, structDecl, m, shadowed, depth);
+    }
+
+    void CheckImmutableWriteTarget(Node lhs, int line, int col, bool inObjInit, bool isIncDec = false, bool isRefArg = false) {
         if (lhs == null) { return; }
+        string roKind = "";
+        string roName = "";
+        if (ReadonlyPlaceKind(lhs, out roKind, out roName)) {
+            string verb = isRefArg ? "pass as a 'ref' or 'out' argument"
+                : (isIncDec ? "modify" : "assign to");
+            EmitReadonlyPlaceDiag(line, col, verb, roKind, roName);
+            return;
+        }
         if (lhs.kind == AK.Index()) {
             Node objTy = InferType(lhs.a);
             if (objTy != null && objTy.ival == 0 && objTy.sval == "ReadOnlySpan") {
@@ -1806,9 +2184,14 @@ public partial class Checker {
         }
         if (HasMod(f, MOD.Readonly())) {
             if (!inObjInit && inCtor && declOwner == curClass) { return; }
-            diags.Error("[E2008] cannot assign to readonly field '" + f.sval
-                + "' outside a constructor of '" + (declOwner != null ? declOwner.sval : owner.sval) + "'",
-                line, col);
+            if (isRefArg) {
+                diags.Error("[E2008] cannot pass readonly field '" + f.sval
+                    + "' as a 'ref' or 'out' argument", line, col);
+            } else {
+                diags.Error("[E2008] cannot assign to readonly field '" + f.sval
+                    + "' outside a constructor of '" + (declOwner != null ? declOwner.sval : owner.sval) + "'",
+                    line, col);
+            }
             return;
         }
         if (f.op != 0 && declOwner != null) {

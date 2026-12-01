@@ -82,8 +82,20 @@ partial class Irgen {
         return null;
     }
 
-    // Does parameter `idx` of method m carry a `ref`/`out` modifier?
+    // Does parameter `idx` of method m carry a `ref`/`out`/`in` modifier?
     bool IsRefParam(Node m, int idx) {
+        int seen = 0; int i = 0;
+        while (i < m.kids.Count) {
+            if (m.kids[i].kind == AK.Param()) {
+                if (seen == idx) { return m.kids[i].ival == 1 || m.kids[i].isIn; }
+                seen = seen + 1;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    bool IsByRefOutParam(Node m, int idx) {
         int seen = 0; int i = 0;
         while (i < m.kids.Count) {
             if (m.kids[i].kind == AK.Param()) {
@@ -93,6 +105,133 @@ partial class Irgen {
             i = i + 1;
         }
         return false;
+    }
+
+    bool IsInParam(Node m, int idx) {
+        int seen = 0; int i = 0;
+        while (i < m.kids.Count) {
+            if (m.kids[i].kind == AK.Param()) {
+                if (seen == idx) { return m.kids[i].isIn; }
+                seen = seen + 1;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    bool CallReturnsRef(Node call) {
+        if (call == null || call.kind != AK.Call()) { return false; }
+        if (call.resolvedSym != null && call.resolvedSym.kind == AK.MethodDecl()) {
+            return call.resolvedSym.isRefRet;
+        }
+        Node callee = call.a;
+        if (callee == null) { return false; }
+        Node m = null;
+        if (callee.kind == AK.MemberAccess()) {
+            if (callee.a != null && IsTypeReceiver(callee.a, callee.sval)) {
+                Node tc = binder.FindType(callee.a.sval);
+                if (tc != null) { m = ResolveMethod(tc, callee.sval, call, true, null); }
+            }
+            if (m == null && callee.a != null) {
+                Node rt = ArgTypeNode(callee.a);
+                Node rc = ClassOf(rt);
+                if (rc != null) { m = ResolveMethodUp(rc, callee.sval, call, false, rt); }
+                if (m == null && rt != null) {
+                    List<Node> extMs = new List<Node>();
+                    List<string> extOwners = new List<string>();
+                    binder.FindExtensionAll(rt.sval, callee.sval, extMs, extOwners);
+                    if (extMs.Count > 0) {
+                        int pick = PickExtension(extMs, rt, call);
+                        m = extMs[pick];
+                    }
+                }
+            }
+        } else if (callee.kind == AK.Ident() && curClass != "") {
+            Node cls = binder.FindType(curClass);
+            if (cls != null) {
+                if (curHasThis) { m = ResolveMethodUp(cls, callee.sval, call, false, CurThisTy()); }
+                if (m == null) { m = ResolveMethod(cls, callee.sval, call, true, null); }
+            }
+        }
+        return m != null && m.kind == AK.MethodDecl() && m.isRefRet;
+    }
+
+    bool CanPassInLvalue(Node inner, Node pty, string declCls) {
+        if (inner == null || pty == null || (declCls != "" ? IsErasedTypeDecl(pty, declCls) : IsErasedType(pty))) { return false; }
+        if (IsNullableValue(pty)) { return false; }
+        Node it = ArgTypeNode(inner);
+        if (it == null || !binder.SameType(it, pty)) { return false; }
+        int k = inner.kind;
+        if (k == AK.Ident()) {
+            if (LocalIdx(inner.sval) >= 0) { return true; }
+            if (curClass != "") {
+                Node scls = binder.FindType(curClass);
+                if (scls != null && FindStaticField(scls, inner.sval) != null) { return true; }
+                if (curHasThis && scls != null && FieldIndex(scls, inner.sval) >= 0) { return true; }
+            }
+            return false;
+        }
+        if (k == AK.MemberAccess() && inner.ival != 1) {
+            if (IsConsoleProp(inner, "ForegroundColor") || IsConsoleProp(inner, "BackgroundColor") || IsConsoleProp(inner, "Title")) { return false; }
+            if (IsTypeReceiver(inner.a, inner.sval)) {
+                Node tc = binder.FindType(inner.a.sval);
+                return tc != null && FindStaticField(tc, inner.sval) != null;
+            }
+            Node recvTy = ArgTypeNode(inner.a);
+            Node ocls = recvTy != null ? ClassOf(recvTy) : null;
+            return ocls != null && FieldIndex(ocls, inner.sval) >= 0;
+        }
+        if (k == AK.Index()) {
+            Node recvTy = ArgTypeNode(inner.a);
+            if (recvTy == null) { return false; }
+            if (recvTy.ival >= 1 || IsListType(recvTy)) { return true; }
+            return IsSpanType(recvTy) && recvTy.sval == "Span";
+        }
+        if (k == AK.Call()) {
+            return CallReturnsRef(inner);
+        }
+        return false;
+    }
+
+    string GenInArg(Node arg, Node pty, string declCls, bool native = false, Node epty = null) {
+        Node inner = (arg != null && arg.kind == AK.OutArg()) ? arg.a : arg;
+        if (CanPassInLvalue(inner, pty, declCls)) {
+            return RefPlacePtr(inner, pty, native);
+        }
+        Node evalTy = epty != null ? epty : pty;
+        ExprVal av = GenArgExpr(inner, evalTy);
+        string wantLL = declCls != "" ? MapTypeDecl(pty, declCls) : MapType(pty);
+        string valOp = (declCls != "" && IsErasedTypeDecl(pty, declCls))
+            ? ErasedCallArg(av, evalTy, native)
+            : CallArg(av, pty, native, true);
+        string tmpSlot = NTS() + ".in.tmp";
+        EA(tmpSlot, wantLL);
+        L("  store " + wantLL + " " + valOp + ", " + wantLL + "* " + tmpSlot);
+        return tmpSlot;
+    }
+
+    ExprVal FinishRefCallResult(string ptrOp, Node retTy, string ptrLL, bool wantPlace) {
+        string elemLL = MapType(retTy);
+        string targetPtrLL = elemLL + "*";
+        string p = ptrOp;
+        if (ptrLL != targetPtrLL) {
+            p = NT();
+            L("  " + p + " = bitcast " + ptrLL + " " + ptrOp + " to " + targetPtrLL);
+        }
+        if (wantPlace) {
+            return new ExprVal(p, retTy);
+        }
+        if (RefStorage(retTy) != elemLL) {
+            return LoadStorageRef(p, retTy, false);
+        }
+        string v = NT();
+        L("  " + v + " = load " + elemLL + ", " + targetPtrLL + " " + p);
+        ExprVal rv = new ExprVal(v, retTy);
+        if (IsStructTy(retTy)) {
+            rv = CopyStructValue(rv);
+            AddTemp(rv.op, retTy);
+        }
+        return rv;
     }
 
     // The address of a by-ref argument place. `ref x` / `out x` at the call
@@ -204,6 +343,19 @@ partial class Irgen {
             string bad;
             string address = CheckedArrayPlace(place, obj, idx.op, storage, true, out bad);
             return RefAddress(address, storage, lt, native || storage == "i64");
+        }
+        if (place.kind == AK.Call() && CallReturnsRef(place)) {
+            ExprVal cv = GenCall(place, true);
+            string cvLL = MapType(cv.ty) + "*";
+            if (cvLL != lt + "*") {
+                string bc = NT();
+                L("  " + bc + " = bitcast " + cvLL + " " + cv.op + " to " + lt + "*");
+                return bc;
+            }
+            if (native && RefStorage(pty) != lt) {
+                return NativeRefAddress(cv.op, lt);
+            }
+            return cv.op;
         }
         diags.ErrorCode(DiagCodes.E3049, "ref/out argument must be a variable, a field, or an element", place.line, place.col);
         return "null";
@@ -565,7 +717,7 @@ partial class Irgen {
         return slots;
     }
 
-    ExprVal EmitStaticCall(string clsName, string name, Node e) {
+    ExprVal EmitStaticCall(string clsName, string name, Node e, bool wantPlace = false) {
         Node cls = binder.FindType(clsName);
         Node m = ResolveMethod(cls, name, e, true, null);
         if (m == null) {
@@ -661,6 +813,7 @@ partial class Irgen {
         string rt = "i64";
         if (m != null) { rt = MapTypeDecl(m.type, declCls); }
         if (spec) { rt = MapTypeDecl(SubstTP(m.type, stns, strs), declCls); }
+        if (m != null && m.isRefRet) { rt = rt + "*"; }
         if (m != null && HasMod(m, MOD.Extern())) { DemandExternalType(m.type); }
         string nativeRt = rt;
         if (sym.StartsWith("__zan_decimal_")) { nativeRt = DecimalNativeReturn(sym, rt); }
@@ -691,6 +844,14 @@ partial class Irgen {
             }
             Node pty = MkType("int"); if (m != null) { pty = ParamTypeNode(m, i); }
             if (spec) { pty = SubstTP(pty, stns, strs); }
+            if (m != null && IsInParam(m, i)) {
+                if (i > 0) { args = args + ", "; }
+                Node epty = (!spec && stns.Count > 0) ? SubstTP(pty, stns, strs) : pty;
+                string addr = GenInArg(aargs[i], pty, declCls, HasMod(m, MOD.Extern()), epty);
+                args = args + MapTypeDecl(pty, declCls) + "* " + addr;
+                i = i + 1;
+                continue;
+            }
             if (m != null && IsRefParam(m, i) && aargs[i] != null
             && aargs[i].kind == AK.OutArg()) {
                 if (i > 0) { args = args + ", "; }
@@ -813,6 +974,11 @@ partial class Irgen {
             tt.a = m.type;
             if (spec) { tt.a = SubstTP(m.type, stns, strs); }
             return AsyncFrame(t, tt);
+        }
+        if (m != null && m.isRefRet) {
+            Node rty = spec ? SubstTP(m.type, stns, strs)
+                : (stns.Count > 0 ? SubstTP(m.type, stns, strs) : m.type);
+            return FinishRefCallResult(t, rty, rt, wantPlace);
         }
         if (spec) {
             Node srt = SubstTP(m.type, stns, strs);
