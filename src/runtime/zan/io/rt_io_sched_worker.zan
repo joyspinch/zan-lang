@@ -15,16 +15,10 @@ static partial class IoSched {
         int nw = ComputeWorkerCount();
         if (nw > s_wkCap) {
             if (s_wk != (nint)0) {
-                for (int i = 0; i < s_wkCap; i++) {
-                    IoPlat.MutexDestroy(WorkerAt(i) + (nint)WK_QLOCK);
-                }
                 IoPlat.CFree(s_wk);
             }
             s_wk = IoPlat.CCalloc((ulong)nw, WK_SIZE);
             if (s_wk == (nint)0) IoPlat.RtFatal((nint)"oom", (nint)"co_sched: worker table alloc failed");
-            for (int i = 0; i < nw; i++) {
-                IoPlat.MutexInit(WorkerAt(i) + (nint)WK_QLOCK);
-            }
             s_wkCap = nw;
         }
         s_coWorkers = nw;
@@ -161,8 +155,9 @@ static partial class IoSched {
         for (int i = 0; i < s_coWorkers; i++) {
             nint w = WorkerAt(i);
             if (Atomic.LoadAt<int>(w + (nint)WK_LIFO_FULL, MemoryOrder.Acquire) != 0) return true;
-            if (Atomic.LoadAt<long>(w + (nint)WK_TAIL, MemoryOrder.Acquire) !=
-                Atomic.LoadAt<long>(w + (nint)WK_HEAD, MemoryOrder.Acquire))
+            uint steal = (uint)(Atomic.LoadAt<ulong>(w + (nint)WK_HEAD, MemoryOrder.Acquire) >> 32);
+            uint tail = (uint)Atomic.LoadAt<ulong>(w + (nint)WK_TAIL, MemoryOrder.Acquire);
+            if (tail != steal)
                 return true;
         }
         return false;
@@ -467,18 +462,31 @@ static partial class IoSched {
             if (AllIdle()) {
                 int seq = CntActivity();
                 long nowUs = IoPlat.CoPreciseUs();
-                if (idleSeen == seq && nowUs - idleSinceUs >= 1000L) {
-                    Atomic.Store(ref s_coStop, 1, MemoryOrder.Release);
-                    for (int i = 0; i < s_coWorkers; i++) WakeShard(WorkerShard(i));
-                    break;
-                }
                 if (idleSeen != seq) {
                     idleSeen = seq;
                     idleSinceUs = nowUs;
                 }
+                long idleUs = nowUs - idleSinceUs;
+                bool isFg = Atomic.Load(ref s_poolFg, MemoryOrder.Acquire) != 0;
+                // Foreground CoSchedRun() exits cleanly once quiet for 1ms so Main() finishes promptly.
+                // Background server/app pool NEVER tears down at 1ms (avoids thread-pool & TLS frame
+                // thrashing on bursty workloads); uses tiered backoff sleep (1->10->50->250ms, woken
+                // immediately by WakeShard) and only retires after 30s of complete silence.
+                long retireUs = isFg ? 1000L : 30000000L;
+                if (idleSeen == seq && idleUs >= retireUs) {
+                    Atomic.Store(ref s_coStop, 1, MemoryOrder.Release);
+                    for (int i = 0; i < s_coWorkers; i++) WakeShard(WorkerShard(i));
+                    break;
+                }
+                long pollMs = 1L;
+                if (!isFg) {
+                    if (idleUs >= 2000000L) pollMs = 250L;
+                    else if (idleUs >= 200000L) pollMs = 50L;
+                    else if (idleUs >= 20000L) pollMs = 10L;
+                }
                 ParkBegin(w);
                 if (CoHasRunnable()) ParkEnd(w);
-                else CoPollIo(w, 1L, true);
+                else CoPollIo(w, pollMs, true);
                 continue;
             }
             idleSeen = -1;
@@ -678,9 +686,9 @@ static partial class IoSched {
         if (s_wk != (nint)0) {
             for (int i = 0; i < s_coWorkers; i++) {
                 nint w = WorkerAt(i);
-                long h = Atomic.LoadAt<long>(w + (nint)WK_HEAD, MemoryOrder.Acquire);
-                long t = Atomic.LoadAt<long>(w + (nint)WK_TAIL, MemoryOrder.Acquire);
-                if (t > h) n += (ulong)(t - h);
+                uint steal = (uint)(Atomic.LoadAt<ulong>(w + (nint)WK_HEAD, MemoryOrder.Acquire) >> 32);
+                uint tail = (uint)Atomic.LoadAt<ulong>(w + (nint)WK_TAIL, MemoryOrder.Acquire);
+                n += (ulong)(uint)(tail - steal);
                 if (Atomic.LoadAt<int>(w + (nint)WK_LIFO_FULL, MemoryOrder.Acquire) != 0) n++;
             }
         }

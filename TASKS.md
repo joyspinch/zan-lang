@@ -43,7 +43,7 @@
 
 ## 批次 4 · Layer 2 高并发运行时与零拷贝 I/O 底座
 
-- [ ] B-ID239 〔前置 B-ID231〕重构 M:N 协程调度器与跨平台异步 I/O 内核（Win/macOS/Linux 同步）：① 每 worker 本地任务队列由 OS 互斥锁数组改真无锁 Chase-Lev work-stealing deque，消除 `g_inj_lock`/`g_join_lock`/`g_co_running` 全局争用并解除 16 核硬封顶；② **彻底删除 1 ms 空闲销毁全线程池逻辑**（`rt_io_co_sched.c:657-681`），改分层休眠退避并保活核心 worker 与 TLS 帧池；③ 全局单锁最小堆替换为每 worker 分层时间轮（`O(1)` 定时与取消）；④ 消除 IOCP 全局 `g_rto_lock` 持锁系统调用并修复 `CancelIoEx` 异步取消期缓冲 UAF；⑤ 消除 POSIX `epoll`/`kqueue` 每 20 ms `fcntl` 全扫与全分片锁 `realloc`；⑥ 协程任务树升级为 1-to-N 侵入式子链表（落地 S17 结构化并发与兄弟异常即时取消）并抽象虚拟时钟 + 单线程确定性驱动（落地 S18）。
+- [ ] B-ID239 〔前置 B-ID231〕重构 M:N 协程调度器与跨平台异步 I/O 内核（Win/macOS/Linux 同步）：①②（已完成纯 Zan 核心：每 worker 本地队列改真无锁 Tokio 64 位 packed-head work-stealing deque、解除 16 核硬封顶至 256、彻底消除后台池 1 ms 空闲销毁改分层休眠退避与 30s 退潮）剩余：③ 全局单锁最小堆替换为每 worker 分层时间轮（`O(1)` 定时与取消）；④ 消除纯 Zan IOCP 全局 `g_rto_lock` 持锁系统调用并修复 `CancelIoEx` 异步取消期缓冲 UAF；⑤ 消除 POSIX `epoll`/`kqueue` 每 20 ms `fcntl` 全扫与全分片锁 `realloc`；⑥ 协程任务树升级为 1-to-N 侵入式子链表（落地 S17 结构化并发）并抽象虚拟时钟 + 单线程确定性驱动（落地 S18）。
 - [ ] B-ID240 〔前置 B-ID239〕标准库同步原语零阻塞/零分配重构：区分协程感知 `AsyncLock` 与 OS `Mutex`（编译期禁止/告警跨 `await` 持 OS `lock` 防钉死 worker）；`Gate`/`AsyncGate` 改无堆分配侵入式 waiter 节点；`Channel<T>` 改固定环形数组 0 拷贝（消除 64 项全量新建 `List<T>`）并消除 `SignalAll` 惊群；`CancellationTokenSource.CancelAfter` 与 `TaskJoin.WithTimeout` 直挂时间轮不再派生辅助协程。
 - [ ] B-ID241 〔前置 B-ID239、B-ID240〕统一零拷贝网络 I/O 底座与协议栈重写：在底层建唯一 `SlabBufferPool` + `IoPipe`（64 KB 零拷贝环形双端流）+ `Span<byte>` 借用切片（借 `~Copyable`/`ref struct` 保证生命周期安全）；拆除 `HttpServer` 连接路径全局 `lock (this)` 与 `Connection.Send` 每发起协程；基于 `IoPipe` 重写 HTTP/1.1、AMQP（`Zan.RabbitMQ`）、Kafka（`Zan.Kafka`）及 DB 传输编解码器，达成热路径 **0 临时 `byte[]`、0 `Substring`**，通过 B-ID230 HTTP 基准门禁。
 

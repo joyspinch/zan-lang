@@ -385,38 +385,45 @@ static partial class IoSched {
         return n;
     }
 
-    // ---- Per-Worker Local Ring Queue ----
+    // ---- Per-Worker Lock-Free Work-Stealing Ring Queue (Tokio packed-head protocol) ----
+    // WK_HEAD packs u64 = ((ulong)steal_u32 << 32) | (ulong)real_u32:
+    //   - real: oldest slot not yet finished reading by any consumer (owner checks tail - real < 256)
+    //   - steal: oldest unclaimed slot; only ONE thief may be active (steal != real) at a time
+    // WK_TAIL holds u64 = (ulong)tail_u32 (owner-only writer, zero mutex & zero CAS on LqPush).
+    static ulong PackHead(uint steal, uint real) {
+        return (((ulong)steal) << 32) | (ulong)real;
+    }
+
     static void LqSpill(nint w) {
+        ulong h = Atomic.LoadAt<ulong>(w + (nint)WK_HEAD, MemoryOrder.Acquire);
+        uint steal = (uint)(h >> 32);
+        uint real = (uint)h;
+        if (steal != real) return; // active thief is already draining half the queue
+        uint tail = (uint)Atomic.LoadAt<ulong>(w + (nint)WK_TAIL, MemoryOrder.Relaxed);
+        uint n = (uint)(tail - real) >> 1;
+        if (n == 0U) return;
+        if (n > 128U) n = 128U;
         IoBuf2048 tmp = new IoBuf2048(); // 128 * 16 = 2048 bytes
         nint tp = NativeMemory.AddressOf(ref tmp);
-        IoPlat.MutexLock(w + (nint)WK_QLOCK);
-        long h = Atomic.LoadAt<long>(w + (nint)WK_HEAD, MemoryOrder.Relaxed);
-        long t = Atomic.LoadAt<long>(w + (nint)WK_TAIL, MemoryOrder.Relaxed);
-        long n = (t - h) >> 1;
-        if (n > 128L) n = 128L;
-        for (long i = 0L; i < n; i++) {
-            long slotOff = WK_BUF + (long)(((ulong)(h + i) & (ulong)ZAN_LQ_MASK) * 16UL);
-            NativeMemory.AsRef<nint>((tp) + (nint)(i * 16L)) = NativeMemory.AsRef<nint>((w) + (nint)(slotOff));
-            NativeMemory.AsRef<nint>((tp) + (nint)(i * 16L + 8L)) = NativeMemory.AsRef<nint>((w) + (nint)(slotOff + 8L));
+        for (uint i = 0U; i < n; i++) {
+            long slotOff = WK_BUF + (long)(((ulong)(real + i) & (ulong)ZAN_LQ_MASK) * 16UL);
+            NativeMemory.AsRef<nint>((tp) + (nint)((long)i * 16L)) = NativeMemory.AsRef<nint>((w) + (nint)(slotOff));
+            NativeMemory.AsRef<nint>((tp) + (nint)((long)i * 16L + 8L)) = NativeMemory.AsRef<nint>((w) + (nint)(slotOff + 8L));
         }
-        if (n > 0L) Atomic.StoreAt<long>(w + (nint)WK_HEAD, h + n, MemoryOrder.Release);
-        IoPlat.MutexUnlock(w + (nint)WK_QLOCK);
-        if (n <= 0L) return;
+        ulong next = PackHead(real + n, real + n);
+        if (Atomic.CompareExchangeAt<ulong>(w + (nint)WK_HEAD, h, next, MemoryOrder.AcqRel, MemoryOrder.Acquire) != h) {
+            return; // thief raced in and claimed slots
+        }
         InjPushBatch(tp, (ulong)n);
     }
 
     static void LqPush(nint w, nint frame, nint step) {
-        IoPlat.MutexLock(w + (nint)WK_QLOCK);
-        long tail = Atomic.LoadAt<long>(w + (nint)WK_TAIL, MemoryOrder.Relaxed);
-        long head = Atomic.LoadAt<long>(w + (nint)WK_HEAD, MemoryOrder.Relaxed);
-        if (tail - head >= (long)ZAN_LQ_CAP) {
-            IoPlat.MutexUnlock(w + (nint)WK_QLOCK);
+        uint tail = (uint)Atomic.LoadAt<ulong>(w + (nint)WK_TAIL, MemoryOrder.Relaxed);
+        uint real = (uint)Atomic.LoadAt<ulong>(w + (nint)WK_HEAD, MemoryOrder.Acquire);
+        if ((uint)(tail - real) >= ZAN_LQ_CAP) {
             LqSpill(w);
-            IoPlat.MutexLock(w + (nint)WK_QLOCK);
-            tail = Atomic.LoadAt<long>(w + (nint)WK_TAIL, MemoryOrder.Relaxed);
-            head = Atomic.LoadAt<long>(w + (nint)WK_HEAD, MemoryOrder.Relaxed);
-            if (tail - head >= (long)ZAN_LQ_CAP) {
-                IoPlat.MutexUnlock(w + (nint)WK_QLOCK);
+            real = (uint)Atomic.LoadAt<ulong>(w + (nint)WK_HEAD, MemoryOrder.Acquire);
+            if ((uint)(tail - real) >= ZAN_LQ_CAP) {
                 InjPush(frame, step);
                 return;
             }
@@ -424,82 +431,100 @@ static partial class IoSched {
         long slotOff = WK_BUF + (long)(((ulong)tail & (ulong)ZAN_LQ_MASK) * 16UL);
         NativeMemory.AsRef<nint>((w) + (nint)(slotOff)) = frame;
         NativeMemory.AsRef<nint>((w) + (nint)(slotOff + 8L)) = step;
-        Atomic.StoreAt<long>(w + (nint)WK_TAIL, tail + 1L, MemoryOrder.Release);
+        Atomic.StoreAt<ulong>(w + (nint)WK_TAIL, (ulong)(tail + 1U), MemoryOrder.Release);
         MarkNonempty(NativeMemory.AsRef<int>((w) + (nint)(WK_INDEX)));
-        IoPlat.MutexUnlock(w + (nint)WK_QLOCK);
     }
 
     static void LqPushBatch(nint w, nint tasks, long count) {
         if (count <= 0L) return;
-        IoPlat.MutexLock(w + (nint)WK_QLOCK);
-        long tail = Atomic.LoadAt<long>(w + (nint)WK_TAIL, MemoryOrder.Relaxed);
-        long head = Atomic.LoadAt<long>(w + (nint)WK_HEAD, MemoryOrder.Relaxed);
-        long avail = (long)ZAN_LQ_CAP - (tail - head);
+        uint tail = (uint)Atomic.LoadAt<ulong>(w + (nint)WK_TAIL, MemoryOrder.Relaxed);
+        uint real = (uint)Atomic.LoadAt<ulong>(w + (nint)WK_HEAD, MemoryOrder.Acquire);
+        long avail = (long)(ZAN_LQ_CAP - (uint)(tail - real));
         long fit = avail > 0L ? (count < avail ? count : avail) : 0L;
         for (long i = 0L; i < fit; i++) {
-            long slotOff = WK_BUF + (long)(((ulong)(tail + i) & (ulong)ZAN_LQ_MASK) * 16UL);
+            long slotOff = WK_BUF + (long)(((ulong)(tail + (uint)i) & (ulong)ZAN_LQ_MASK) * 16UL);
             NativeMemory.AsRef<nint>((w) + (nint)(slotOff)) = NativeMemory.AsRef<nint>((tasks) + (nint)(i * 16L));
             NativeMemory.AsRef<nint>((w) + (nint)(slotOff + 8L)) = NativeMemory.AsRef<nint>((tasks) + (nint)(i * 16L + 8L));
         }
         if (fit > 0L) {
-            Atomic.StoreAt<long>(w + (nint)WK_TAIL, tail + fit, MemoryOrder.Release);
+            Atomic.StoreAt<ulong>(w + (nint)WK_TAIL, (ulong)(tail + (uint)fit), MemoryOrder.Release);
             MarkNonempty(NativeMemory.AsRef<int>((w) + (nint)(WK_INDEX)));
         }
-        IoPlat.MutexUnlock(w + (nint)WK_QLOCK);
         if (fit < count) {
             InjPushBatch(tasks + (nint)(fit * 16L), (ulong)(count - fit));
         }
     }
 
     static bool LqPop(nint w, ref nint outFrame, ref nint outStep) {
-        if (Atomic.LoadAt<long>(w + (nint)WK_TAIL, MemoryOrder.Relaxed) <=
-            Atomic.LoadAt<long>(w + (nint)WK_HEAD, MemoryOrder.Relaxed))
-            return false;
-        IoPlat.MutexLock(w + (nint)WK_QLOCK);
-        long h = Atomic.LoadAt<long>(w + (nint)WK_HEAD, MemoryOrder.Relaxed);
-        long t = Atomic.LoadAt<long>(w + (nint)WK_TAIL, MemoryOrder.Relaxed);
+        uint tail = (uint)Atomic.LoadAt<ulong>(w + (nint)WK_TAIL, MemoryOrder.Relaxed);
+        ulong h = Atomic.LoadAt<ulong>(w + (nint)WK_HEAD, MemoryOrder.Acquire);
         int idx = NativeMemory.AsRef<int>((w) + (nint)(WK_INDEX));
-        if (h >= t) {
-            ClearEmpty(idx);
-            IoPlat.MutexUnlock(w + (nint)WK_QLOCK);
-            return false;
+        for (;;) {
+            uint steal = (uint)(h >> 32);
+            uint real = (uint)h;
+            if (tail == steal) {
+                ClearEmpty(idx);
+                return false;
+            }
+            long slotOff = WK_BUF + (long)(((ulong)steal & (ulong)ZAN_LQ_MASK) * 16UL);
+            nint f = NativeMemory.AsRef<nint>((w) + (nint)(slotOff));
+            nint s = NativeMemory.AsRef<nint>((w) + (nint)(slotOff + 8L));
+            uint nextSteal = steal + 1U;
+            uint nextReal = (steal == real) ? nextSteal : real;
+            ulong next = PackHead(nextSteal, nextReal);
+            ulong prev = Atomic.CompareExchangeAt<ulong>(w + (nint)WK_HEAD, h, next, MemoryOrder.AcqRel, MemoryOrder.Acquire);
+            if (prev == h) {
+                outFrame = f;
+                outStep = s;
+                if (nextSteal == tail) ClearEmpty(idx);
+                return true;
+            }
+            h = prev;
         }
-        long slotOff = WK_BUF + (long)(((ulong)h & (ulong)ZAN_LQ_MASK) * 16UL);
-        outFrame = NativeMemory.AsRef<nint>((w) + (nint)(slotOff));
-        outStep = NativeMemory.AsRef<nint>((w) + (nint)(slotOff + 8L));
-        Atomic.StoreAt<long>(w + (nint)WK_HEAD, h + 1L, MemoryOrder.Release);
-        if (h + 1L >= t) ClearEmpty(idx);
-        IoPlat.MutexUnlock(w + (nint)WK_QLOCK);
-        return true;
     }
 
     static bool LqSteal(nint v, nint w, ref nint outFrame, ref nint outStep) {
         int vIdx = NativeMemory.AsRef<int>((v) + (nint)(WK_INDEX));
         if (!WorkerHasWork(vIdx)) return false;
-        if (IoPlat.MutexTryLock(v + (nint)WK_QLOCK) == 0) return false;
-        long h = Atomic.LoadAt<long>(v + (nint)WK_HEAD, MemoryOrder.Relaxed);
-        long t = Atomic.LoadAt<long>(v + (nint)WK_TAIL, MemoryOrder.Relaxed);
-        long n = t - h;
-        if (n <= 0L) {
+        ulong h = Atomic.LoadAt<ulong>(v + (nint)WK_HEAD, MemoryOrder.Acquire);
+        uint steal = (uint)(h >> 32);
+        uint real = (uint)h;
+        if (steal != real) return false; // another thief is already stealing from v
+        uint tail = (uint)Atomic.LoadAt<ulong>(v + (nint)WK_TAIL, MemoryOrder.Acquire);
+        uint n = (uint)(tail - real);
+        if (n == 0U) {
             ClearEmpty(vIdx);
-            IoPlat.MutexUnlock(v + (nint)WK_QLOCK);
+            return false;
+        }
+        uint take = n - (n >> 1);
+        if (take > 128U) take = 128U;
+        uint claimedSteal = real + take;
+        ulong claimed = PackHead(claimedSteal, real);
+        if (Atomic.CompareExchangeAt<ulong>(v + (nint)WK_HEAD, h, claimed, MemoryOrder.AcqRel, MemoryOrder.Acquire) != h) {
             return false;
         }
         IoBuf2048 tmp = new IoBuf2048(); // 128 * 16
         nint tp = NativeMemory.AddressOf(ref tmp);
-        long take = n - (n >> 1);
-        if (take > 128L) take = 128L;
-        for (long i = 0L; i < take; i++) {
-            long slotOff = WK_BUF + (long)(((ulong)(h + i) & (ulong)ZAN_LQ_MASK) * 16UL);
-            NativeMemory.AsRef<nint>((tp) + (nint)(i * 16L)) = NativeMemory.AsRef<nint>((v) + (nint)(slotOff));
-            NativeMemory.AsRef<nint>((tp) + (nint)(i * 16L + 8L)) = NativeMemory.AsRef<nint>((v) + (nint)(slotOff + 8L));
+        for (uint i = 0U; i < take; i++) {
+            long slotOff = WK_BUF + (long)(((ulong)(real + i) & (ulong)ZAN_LQ_MASK) * 16UL);
+            NativeMemory.AsRef<nint>((tp) + (nint)((long)i * 16L)) = NativeMemory.AsRef<nint>((v) + (nint)(slotOff));
+            NativeMemory.AsRef<nint>((tp) + (nint)((long)i * 16L + 8L)) = NativeMemory.AsRef<nint>((v) + (nint)(slotOff + 8L));
         }
-        Atomic.StoreAt<long>(v + (nint)WK_HEAD, h + take, MemoryOrder.Release);
-        if (h + take >= t) ClearEmpty(vIdx);
-        IoPlat.MutexUnlock(v + (nint)WK_QLOCK);
+        // Release real up to current steal (owner may have popped additional items after claimedSteal).
+        ulong cur = claimed;
+        for (;;) {
+            uint curSteal = (uint)(cur >> 32);
+            ulong doneH = PackHead(curSteal, curSteal);
+            ulong prev = Atomic.CompareExchangeAt<ulong>(v + (nint)WK_HEAD, cur, doneH, MemoryOrder.AcqRel, MemoryOrder.Acquire);
+            if (prev == cur) {
+                if (curSteal == tail) ClearEmpty(vIdx);
+                break;
+            }
+            cur = prev;
+        }
         outFrame = NativeMemory.AsRef<nint>(tp);
         outStep = NativeMemory.AsRef<nint>((tp) + (nint)(8L));
-        if (take > 1L) LqPushBatch(w, tp + (nint)16, take - 1L);
+        if (take > 1U) LqPushBatch(w, tp + (nint)16, (long)(take - 1U));
         return true;
     }
 
@@ -832,7 +857,6 @@ static partial class IoSched {
         }
         if (w <= 0) {
             w = IoPlat.CpuCount();
-            if (w > 16) w = 16;
         }
         if (w < 1) w = 1;
         if (w > ZAN_CO_MAXW) w = ZAN_CO_MAXW;
