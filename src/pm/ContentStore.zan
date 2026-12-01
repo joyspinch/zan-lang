@@ -1,0 +1,341 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Platform;
+using System.Text;
+using Zan.Common;
+
+namespace Zan.Pm;
+
+// Content-addressed global package store backed by deterministic SHA-256 directory digests,
+// atomic staging, deduplicated storage, and integrity verification.
+public class ContentStore {
+    private const string CompleteMarker = ".zan-complete";
+    private const string IntegrityMarker = ".zan-integrity";
+    private const int MaxWalkDepth = 64;
+
+    public string StoreRoot;
+
+    public ContentStore(string customRoot) {
+        if (customRoot != null && customRoot.Length > 0) {
+            this.StoreRoot = PackageRegistry.TryFullPath(customRoot);
+        } else {
+            this.StoreRoot = ContentStore.DefaultStoreRoot();
+        }
+    }
+
+    public static string DefaultStoreRoot() {
+        string envStore = Environment.GetEnvironmentVariable("ZAN_PM_STORE");
+        if (envStore != null && envStore.Length > 0) {
+            return PackageRegistry.TryFullPath(envStore);
+        }
+        #if WINDOWS
+        string local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        if (local != null && local.Length > 0) {
+            return Path.Combine(local, "Zan\\store");
+        }
+        #elif MACOS
+        string home = Environment.GetEnvironmentVariable("HOME");
+        if (home != null && home.Length > 0) {
+            return Path.Combine(home, "Library/Caches/Zan/store");
+        }
+        #else
+        string xdg = Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
+        if (xdg != null && xdg.Length > 0) {
+            return Path.Combine(xdg, "zan/store");
+        }
+        string home = Environment.GetEnvironmentVariable("HOME");
+        if (home != null && home.Length > 0) {
+            return Path.Combine(home, ".cache/zan/store");
+        }
+        #endif
+        return PackageRegistry.TryFullPath(".zan-store");
+    }
+
+    public string ObjectsDir() {
+        return Path.Combine(this.StoreRoot, "objects");
+    }
+
+    public string StagingDir() {
+        return Path.Combine(this.StoreRoot, "staging");
+    }
+
+    // Maps "sha256:<64-hex>" to "<storeRoot>/objects/sha256/<ab>/<64-hex>".
+    public string ObjectPath(string digest) {
+        if (digest == null || !digest.StartsWith("sha256:") || digest.Length != 71) {
+            return "";
+        }
+        string hex = digest.Substring(7, 64);
+        string shard = hex.Substring(0, 2);
+        return Path.Combine(Path.Combine(Path.Combine(this.ObjectsDir(), "sha256"), shard), hex);
+    }
+
+    public bool HasObject(string digest) {
+        string objDir = this.ObjectPath(digest);
+        if (objDir.Length == 0) { return false; }
+        return Directory.ExistsOnDisk(objDir) && File.Exists(Path.Combine(objDir, ContentStore.CompleteMarker));
+    }
+
+    // Computes deterministic SHA-256 content digest over all sorted regular files in dirPath.
+    public string ComputeDirectoryDigest(string dirPath, out int fileCount, out string error) {
+        fileCount = 0;
+        error = "";
+        if (dirPath == null || dirPath.Length == 0 || !Directory.ExistsOnDisk(dirPath)) {
+            error = "directory does not exist: '" + (dirPath != null ? dirPath : "") + "'";
+            return "";
+        }
+        List<string> relFiles = new List<string>();
+        if (!ContentStore.CollectRelativeFiles(dirPath, "", 0, relFiles, out error)) {
+            return "";
+        }
+        Lockfile.SortStringList(relFiles);
+
+        Sha256 hasher = new Sha256();
+        hasher.UpdateString("zan-pkg-tree-v1\n");
+        for (int i = 0; i < relFiles.Count; i = i + 1) {
+            string rel = relFiles[i];
+            string full = Path.Combine(dirPath, rel);
+            byte[] content = null;
+            try {
+                content = File.ReadAllBytes(full);
+            } catch (IOException ex) {
+                error = "failed to read file '" + full + "' for hashing: " + ex.Message;
+                return "";
+            }
+            hasher.UpdateString("F ");
+            hasher.UpdateString(rel);
+            hasher.UpdateByte((byte)0);
+            hasher.UpdateString(Convert.ToString(content.Length));
+            hasher.UpdateByte((byte)0);
+            if (content.Length > 0) {
+                hasher.Update(content, 0, content.Length);
+            }
+            hasher.UpdateByte((byte)10);
+        }
+        fileCount = relFiles.Count;
+        return "sha256:" + hasher.FinalHex();
+    }
+
+    // Stores sourceDir into the content-addressed store atomically.
+    // Skips all copying when the content digest already exists in the store.
+    public bool StoreDirectory(string sourceDir, out string digest, out string storedPath, out string error) {
+        digest = "";
+        storedPath = "";
+        error = "";
+        int fileCount = 0;
+        digest = this.ComputeDirectoryDigest(sourceDir, out fileCount, out error);
+        if (digest.Length == 0) { return false; }
+
+        string targetPath = this.ObjectPath(digest);
+        if (targetPath.Length == 0) {
+            error = "invalid computed digest: " + digest;
+            return false;
+        }
+        if (this.HasObject(digest)) {
+            storedPath = targetPath;
+            return true;
+        }
+
+        string stagingRoot = this.StagingDir();
+        if (!Directory.ExistsOnDisk(stagingRoot)) {
+            Directory.CreateDirectory(stagingRoot);
+        }
+        string stageDir = Path.Combine(stagingRoot, ".stage-" + Guid.New());
+        Directory.CreateDirectory(stageDir);
+
+        if (!ContentStore.CopyFilteredTree(sourceDir, stageDir, 0, out error)) {
+            Directory.DeleteRecursive(stageDir);
+            return false;
+        }
+
+        int stagedCount = 0;
+        string verifyErr = "";
+        string stagedDigest = this.ComputeDirectoryDigest(stageDir, out stagedCount, out verifyErr);
+        if (stagedDigest != digest) {
+            Directory.DeleteRecursive(stageDir);
+            error = "staged content digest mismatch (source modified during staging)";
+            return false;
+        }
+
+        try {
+            File.WriteAllText(Path.Combine(stageDir, ContentStore.CompleteMarker), digest + "\n");
+        } catch (IOException ex) {
+            Directory.DeleteRecursive(stageDir);
+            error = "failed to write completion marker: " + ex.Message;
+            return false;
+        }
+
+        string parentShard = Path.GetDirectoryName(targetPath);
+        if (parentShard != null && parentShard.Length > 0 && !Directory.ExistsOnDisk(parentShard)) {
+            Directory.CreateDirectory(parentShard);
+        }
+
+        Pal.FileSystem.Move(stageDir, targetPath, false);
+        if (!this.HasObject(digest)) {
+            Directory.DeleteRecursive(stageDir);
+            error = "failed to publish staged object to '" + targetPath + "'";
+            return false;
+        }
+        storedPath = targetPath;
+        return true;
+    }
+
+    // Materializes a stored package into <projectPackagesDir>/<packageName> atomically,
+    // skipping work when the existing installation already carries the matching digest.
+    public bool MaterializeToProject(string storeObjectPath, string digest,
+                                     string projectPackagesDir, string packageName,
+                                     out string installedPath, out string error) {
+        installedPath = "";
+        error = "";
+        if (!PackageManifest.IsSafePackageName(packageName)) {
+            error = "unsafe package name: '" + packageName + "'";
+            return false;
+        }
+        if (!Directory.ExistsOnDisk(projectPackagesDir)) {
+            Directory.CreateDirectory(projectPackagesDir);
+        }
+        string destDir = Path.Combine(projectPackagesDir, packageName);
+        string markerPath = Path.Combine(destDir, ContentStore.IntegrityMarker);
+        if (Directory.ExistsOnDisk(destDir) && File.Exists(markerPath)) {
+            try {
+                string existing = File.ReadAllText(markerPath).Trim();
+                if (existing == digest && digest.Length > 0) {
+                    installedPath = destDir;
+                    return true;
+                }
+            } catch (IOException ex) {
+                // Fall through and refresh installation.
+            }
+        }
+
+        string stageDir = Path.Combine(projectPackagesDir, ".stage-" + packageName + "-" + Guid.New());
+        Directory.CreateDirectory(stageDir);
+        if (!ContentStore.CopyFilteredTree(storeObjectPath, stageDir, 0, out error)) {
+            Directory.DeleteRecursive(stageDir);
+            return false;
+        }
+        try {
+            File.WriteAllText(Path.Combine(stageDir, ContentStore.IntegrityMarker), digest + "\n");
+        } catch (IOException ex) {
+            Directory.DeleteRecursive(stageDir);
+            error = "failed to write integrity marker: " + ex.Message;
+            return false;
+        }
+
+        if (Directory.ExistsOnDisk(destDir)) {
+            Directory.DeleteRecursive(destDir);
+        }
+        Pal.FileSystem.Move(stageDir, destDir, false);
+        if (!Directory.ExistsOnDisk(destDir)) {
+            Directory.DeleteRecursive(stageDir);
+            error = "failed to materialize package '" + packageName + "' into '" + destDir + "'";
+            return false;
+        }
+        installedPath = destDir;
+        return true;
+    }
+
+    public bool VerifyDirectory(string dirPath, string expectedDigest, out string actualDigest, out string error) {
+        actualDigest = "";
+        error = "";
+        int count = 0;
+        actualDigest = this.ComputeDirectoryDigest(dirPath, out count, out error);
+        if (actualDigest.Length == 0) { return false; }
+        if (expectedDigest == null || expectedDigest.Length == 0) { return true; }
+        if (actualDigest != expectedDigest) {
+            error = "integrity mismatch: expected " + expectedDigest + ", got " + actualDigest;
+            return false;
+        }
+        return true;
+    }
+
+    public int CleanStaging(out string error) {
+        error = "";
+        string staging = this.StagingDir();
+        if (!Directory.ExistsOnDisk(staging)) { return 0; }
+        int removed = 0;
+        List<string> dirs = Directory.GetDirectories(staging);
+        for (int i = 0; i < dirs.Count; i = i + 1) {
+            string p = Path.Combine(staging, dirs[i]);
+            if (Directory.DeleteRecursive(p)) {
+                removed = removed + 1;
+            }
+        }
+        return removed;
+    }
+
+    private static bool ShouldSkipEntry(string name) {
+        return name == ".git"
+            || name == ".zan-packages"
+            || name == "build"
+            || name == "_scratch"
+            || name == ContentStore.CompleteMarker
+            || name == ContentStore.IntegrityMarker;
+    }
+
+    private static bool CollectRelativeFiles(string rootDir, string relPrefix, int depth,
+                                             List<string> outFiles, out string error) {
+        error = "";
+        if (depth > ContentStore.MaxWalkDepth) {
+            error = "directory tree exceeds maximum depth (" + Convert.ToString(ContentStore.MaxWalkDepth) + ")";
+            return false;
+        }
+        string curDir = relPrefix.Length == 0 ? rootDir : Path.Combine(rootDir, relPrefix);
+        List<string> files = Directory.GetFileNames(curDir);
+        for (int i = 0; i < files.Count; i = i + 1) {
+            string name = files[i];
+            if (ContentStore.ShouldSkipEntry(name)) { continue; }
+            string full = Path.Combine(curDir, name);
+            if (Directory.IsSymlink(full)) { continue; }
+            string rel = relPrefix.Length == 0 ? name : (relPrefix + "/" + name);
+            outFiles.Add(rel);
+        }
+        List<string> subs = Directory.GetDirectories(curDir);
+        for (int i = 0; i < subs.Count; i = i + 1) {
+            string name = subs[i];
+            if (ContentStore.ShouldSkipEntry(name)) { continue; }
+            string full = Path.Combine(curDir, name);
+            if (Directory.IsSymlink(full)) { continue; }
+            string rel = relPrefix.Length == 0 ? name : (relPrefix + "/" + name);
+            if (!ContentStore.CollectRelativeFiles(rootDir, rel, depth + 1, outFiles, out error)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool CopyFilteredTree(string srcDir, string dstDir, int depth, out string error) {
+        error = "";
+        if (depth > ContentStore.MaxWalkDepth) {
+            error = "directory tree exceeds maximum depth during copy";
+            return false;
+        }
+        List<string> files = Directory.GetFileNames(srcDir);
+        for (int i = 0; i < files.Count; i = i + 1) {
+            string name = files[i];
+            if (ContentStore.ShouldSkipEntry(name)) { continue; }
+            string srcFile = Path.Combine(srcDir, name);
+            if (Directory.IsSymlink(srcFile)) { continue; }
+            string dstFile = Path.Combine(dstDir, name);
+            try {
+                File.Copy(srcFile, dstFile);
+            } catch (IOException ex) {
+                error = "failed to copy '" + srcFile + "' to '" + dstFile + "': " + ex.Message;
+                return false;
+            }
+        }
+        List<string> subs = Directory.GetDirectories(srcDir);
+        for (int i = 0; i < subs.Count; i = i + 1) {
+            string name = subs[i];
+            if (ContentStore.ShouldSkipEntry(name)) { continue; }
+            string srcSub = Path.Combine(srcDir, name);
+            if (Directory.IsSymlink(srcSub)) { continue; }
+            string dstSub = Path.Combine(dstDir, name);
+            Directory.CreateDirectory(dstSub);
+            if (!ContentStore.CopyFilteredTree(srcSub, dstSub, depth + 1, out error)) {
+                return false;
+            }
+        }
+        return true;
+    }
+}

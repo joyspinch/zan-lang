@@ -1,0 +1,210 @@
+using System;
+using System.Collections.Generic;
+using System.Platform;
+using Zan.Common;
+
+namespace Zan.Dap;
+
+// Non-capturing transport emitter helper so DapSession does not hold a strong back-reference to DapServer.
+internal class DapTransportEmitter {
+    private IDapTransport transport;
+
+    public DapTransportEmitter(IDapTransport transport) {
+        this.transport = transport;
+    }
+
+    public static void WriteMessage(IDapTransport transport, JsonValue message) {
+        if (message == null || transport == null) { return; }
+        string json = JsonWriter.Write(message);
+        byte[] framed = RpcFramer.EncodeMessageBytes(json);
+        transport.WriteAll(framed);
+    }
+
+    public void Emit(JsonValue message) {
+        DapTransportEmitter.WriteMessage(this.transport, message);
+    }
+}
+
+// Content-Length framed DAP server loop built on Zan.Common.RpcFramer and JsonParser/JsonWriter.
+public class DapServer {
+    private const int ReadChunkSize = 16384;
+
+    private IDapTransport transport;
+    private RpcFramer framer;
+    private DapSession session;
+    private List<string> parkedPayloads;
+    private int parkedHead;
+    private byte[] readBuf;
+
+    public DapServer(IDapTransport transport, IDebugBackend backend) {
+        this.transport = transport;
+        this.framer = new RpcFramer();
+        this.parkedPayloads = new List<string>();
+        this.parkedHead = 0;
+        this.readBuf = new byte[DapServer.ReadChunkSize];
+        DapTransportEmitter transportEmitter = new DapTransportEmitter(transport);
+        this.session = new DapSession(backend, transportEmitter.Emit);
+        this.session.SetWaitHook(this.PollIncomingDuringWait);
+    }
+
+    public DapSession Session() {
+        return this.session;
+    }
+
+    public void EmitMessage(JsonValue message) {
+        DapTransportEmitter.WriteMessage(this.transport, message);
+    }
+
+    private void ParkPayload(string payload) {
+        if (payload == null) { return; }
+        this.parkedPayloads.Add(payload);
+    }
+
+    private string TakeParkedPayload() {
+        if (this.parkedHead >= this.parkedPayloads.Count) {
+            return null;
+        }
+        string payload = this.parkedPayloads[this.parkedHead];
+        this.parkedHead = this.parkedHead + 1;
+        if (this.parkedHead >= this.parkedPayloads.Count) {
+            this.parkedPayloads.Clear();
+            this.parkedHead = 0;
+        }
+        return payload;
+    }
+
+    // Invoked by MiDebugBackend while waiting for *stopped so incoming `pause` requests
+    // can preempt a running inferior immediately without dropping other queued requests.
+    private void PollIncomingDuringWait() {
+        if (this.transport == null) { return; }
+        while (this.transport.HasPendingInput()) {
+            int got = this.transport.ReadChunk(this.readBuf, DapServer.ReadChunkSize);
+            if (got <= 0) { break; }
+            this.framer.Feed(this.readBuf, 0, got);
+
+            for (;;) {
+                string payload;
+                string err;
+                RpcFrameStatus status = this.framer.TryReadFrame(out payload, out err);
+                if (status == RpcFrameStatus.FrameReady) {
+                    JsonParseResult parsed = JsonParser.Parse(payload);
+                    if (parsed.Ok && parsed.Value != null && parsed.Value.IsObject()) {
+                        JsonValue cmdVal = parsed.Value.Get("command");
+                        if (cmdVal != null && cmdVal.AsString("") == "pause") {
+                            this.session.HandlePreemptivePause(parsed.Value);
+                            continue;
+                        }
+                    }
+                    this.ParkPayload(payload);
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+
+    private string ReadNextPayload() {
+        string parked = this.TakeParkedPayload();
+        if (parked != null) { return parked; }
+
+        for (;;) {
+            string payload;
+            string err;
+            RpcFrameStatus status = this.framer.TryReadFrame(out payload, out err);
+            if (status == RpcFrameStatus.FrameReady) {
+                return payload;
+            }
+            if (status == RpcFrameStatus.Error) {
+                Console.ErrorWriteLine("zan-dap: framing error: " + err);
+                return null;
+            }
+
+            int got = this.transport.ReadChunk(this.readBuf, DapServer.ReadChunkSize);
+            if (got <= 0) {
+                return null;
+            }
+            this.framer.Feed(this.readBuf, 0, got);
+        }
+    }
+
+    public int Run() {
+        for (;;) {
+            string payload = this.ReadNextPayload();
+            if (payload == null) { break; }
+
+            JsonParseResult parsed = JsonParser.Parse(payload);
+            if (!parsed.Ok || parsed.Value == null) {
+                continue;
+            }
+
+            this.session.HandleRequest(parsed.Value);
+            if (this.session.IsDisconnected()) {
+                break;
+            }
+        }
+
+        this.session.Shutdown();
+        this.transport.Close();
+        return 0;
+    }
+
+    private static void PrintUsage() {
+        Console.ErrorWriteLine("Zan Debug Adapter Protocol Server (zan-dap)");
+        Console.ErrorWriteLine("Usage:");
+        Console.ErrorWriteLine("  zan-dap                  Run DAP server over binary stdio");
+        Console.ErrorWriteLine("  zan-dap --port <port>    Listen on 127.0.0.1:<port> for one DAP client");
+        Console.ErrorWriteLine("  zan-dap --gdb <path>     Override GDB/LLDB-MI executable path");
+        Console.ErrorWriteLine("  zan-dap --help           Show this help");
+    }
+
+    public static int Main() {
+        int port = -1;
+        bool useTcp = false;
+        string gdbOverride = "";
+
+        int argc = Environment.ArgCount();
+        int i = 0;
+        while (i < argc) {
+            string arg = Environment.ArgAt(i);
+            i = i + 1;
+            if (arg == "--port" && i < argc) {
+                string portArg = Environment.ArgAt(i);
+                i = i + 1;
+                int parsedPort;
+                if (int.TryParse(portArg, out parsedPort) && parsedPort >= 0 && parsedPort <= 65535) {
+                    port = parsedPort;
+                    useTcp = true;
+                } else {
+                    Console.ErrorWriteLine("zan-dap: invalid --port value: " + portArg);
+                    return 1;
+                }
+            } else if (arg == "--gdb" && i < argc) {
+                gdbOverride = Environment.ArgAt(i);
+                i = i + 1;
+            } else if (arg == "--help" || arg == "-h") {
+                DapServer.PrintUsage();
+                return 0;
+            }
+        }
+
+        IDapTransport transport;
+        if (useTcp) {
+            TcpDapTransport tcp = TcpDapTransport.ListenAndAccept(port);
+            if (tcp == null) {
+                Console.ErrorWriteLine("zan-dap: failed to listen on port " + Convert.ToString(port));
+                return 1;
+            }
+            transport = tcp;
+        } else {
+            transport = new StdioDapTransport();
+        }
+
+        MiDebugBackend backend = new MiDebugBackend();
+        if (gdbOverride.Length > 0) {
+            backend.SetDebuggerPath(gdbOverride);
+        }
+
+        DapServer server = new DapServer(transport, backend);
+        return server.Run();
+    }
+}

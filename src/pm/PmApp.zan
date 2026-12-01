@@ -1,0 +1,661 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+namespace Zan.Pm;
+
+// Pure-Zan Package Manager (zan-pm) CLI application entrypoint.
+public class PmApp {
+    public static int Main() {
+        List<string> args = new List<string>();
+        int count = Environment.ArgCount();
+        for (int i = 0; i < count; i = i + 1) {
+            args.Add(Environment.ArgAt(i));
+        }
+        return PmApp.Run(args);
+    }
+
+    public static int Run(List<string> args) {
+        if (args == null || args.Count == 0) {
+            PmApp.PrintUsage();
+            return 1;
+        }
+
+        PmOptions opts = new PmOptions();
+        int i = 0;
+        while (i < args.Count) {
+            string arg = args[i];
+            i = i + 1;
+            if (arg == "-h" || arg == "--help") {
+                PmApp.PrintUsage();
+                return 0;
+            }
+            if (arg == "-v" || arg == "--version") {
+                Console.WriteLine("zan-pm " + ZanVersion.Text());
+                return 0;
+            }
+            if (arg == "--project") {
+                if (i >= args.Count) {
+                    Console.ErrorWriteLine("error: --project requires a directory path");
+                    return 1;
+                }
+                opts.ProjectDir = args[i];
+                i = i + 1;
+                continue;
+            }
+            if (arg == "--store") {
+                if (i >= args.Count) {
+                    Console.ErrorWriteLine("error: --store requires a directory path");
+                    return 1;
+                }
+                opts.StoreDir = args[i];
+                i = i + 1;
+                continue;
+            }
+            if (arg == "--registry") {
+                if (i >= args.Count) {
+                    Console.ErrorWriteLine("error: --registry requires a file or directory path");
+                    return 1;
+                }
+                opts.RegistryPath = args[i];
+                i = i + 1;
+                continue;
+            }
+            if (arg == "--path") {
+                if (i >= args.Count) {
+                    Console.ErrorWriteLine("error: --path requires a package directory");
+                    return 1;
+                }
+                opts.DepPath = args[i];
+                i = i + 1;
+                continue;
+            }
+            if (arg == "--source") {
+                if (i >= args.Count) {
+                    Console.ErrorWriteLine("error: --source requires a path or URL");
+                    return 1;
+                }
+                opts.DepSource = args[i];
+                i = i + 1;
+                continue;
+            }
+            if (arg == "--dev") { opts.IsDev = true; continue; }
+            if (arg == "--json") { opts.UseJson = true; continue; }
+            if (arg == "--frozen") { opts.Frozen = true; continue; }
+            if (arg == "--update") { opts.Update = true; continue; }
+            if (arg == "--global") { opts.GlobalClean = true; continue; }
+            if (arg.StartsWith("-")) {
+                Console.ErrorWriteLine("error: unknown option '" + arg + "'");
+                PmApp.PrintUsage();
+                return 1;
+            }
+            if (opts.Command.Length == 0) {
+                opts.Command = arg;
+            } else {
+                opts.Args.Add(arg);
+            }
+        }
+
+        if (opts.Command.Length == 0) {
+            PmApp.PrintUsage();
+            return 1;
+        }
+        if (opts.Command == "help") {
+            PmApp.PrintUsage();
+            return 0;
+        }
+        if (opts.Command == "init") { return PmApp.CmdInit(opts); }
+        if (opts.Command == "add") { return PmApp.CmdAdd(opts); }
+        if (opts.Command == "remove") { return PmApp.CmdRemove(opts); }
+        if (opts.Command == "install" || opts.Command == "restore") { return PmApp.CmdInstall(opts, false); }
+        if (opts.Command == "lock") { return PmApp.CmdInstall(opts, true); }
+        if (opts.Command == "list") { return PmApp.CmdList(opts); }
+        if (opts.Command == "tree") { return PmApp.CmdTree(opts); }
+        if (opts.Command == "verify" || opts.Command == "check") { return PmApp.CmdVerify(opts); }
+        if (opts.Command == "clean") { return PmApp.CmdClean(opts); }
+
+        Console.ErrorWriteLine("error: unknown command '" + opts.Command + "'");
+        PmApp.PrintUsage();
+        return 1;
+    }
+
+    public static void PrintUsage() {
+        Console.WriteLine("Zan Package Manager (zan-pm) " + ZanVersion.Text());
+        Console.WriteLine("");
+        Console.WriteLine("Usage: zan-pm <command> [options]");
+        Console.WriteLine("");
+        Console.WriteLine("Commands:");
+        Console.WriteLine("  init [name] [version]    Initialize a new package manifest (zan.pkg or zan.json)");
+        Console.WriteLine("  add <name> [constraint]  Add or update a dependency in the manifest");
+        Console.WriteLine("  remove <name>            Remove a dependency from the manifest");
+        Console.WriteLine("  install                  Resolve, store, materialize packages, and write zan.lock");
+        Console.WriteLine("  lock                     Resolve dependencies and write zan.lock");
+        Console.WriteLine("  list                     Display package metadata and declared dependencies");
+        Console.WriteLine("  tree                     Display resolved dependency graph as a tree");
+        Console.WriteLine("  verify                   Verify manifest, zan.lock, and SHA-256 package integrity");
+        Console.WriteLine("  clean                    Remove local .zan-packages cache and stale staging dirs");
+        Console.WriteLine("  help                     Display this help message");
+        Console.WriteLine("");
+        Console.WriteLine("Options:");
+        Console.WriteLine("  --project <dir>          Target project directory (default: current directory)");
+        Console.WriteLine("  --store <dir>            Override content-addressed global store root");
+        Console.WriteLine("  --registry <path>        Registry index JSON file or local package directory");
+        Console.WriteLine("  --path <dir>             Local path dependency target for 'add'");
+        Console.WriteLine("  --source <path|url>      Package source locator for 'add'");
+        Console.WriteLine("  --dev                    Target dev-dependencies for 'add' / include in 'install'/'tree'");
+        Console.WriteLine("  --json                   Generate zan.json instead of zan.pkg for 'init'");
+        Console.WriteLine("  --frozen                 Fail 'install' if zan.lock is missing or out of sync");
+        Console.WriteLine("  --update                 Ignore existing zan.lock and re-solve dependencies");
+        Console.WriteLine("  --global                 Also clean stale staging directories in global store");
+        Console.WriteLine("  -h, --help               Display this help message");
+        Console.WriteLine("  -v, --version            Display version information");
+    }
+
+    private static int CmdInit(PmOptions opts) {
+        string name = opts.Args.Count > 0 ? opts.Args[0] : "MyPackage";
+        string version = opts.Args.Count > 1 ? opts.Args[1] : "0.1.0";
+
+        if (!PackageManifest.IsSafePackageName(name)) {
+            Console.ErrorWriteLine("error: invalid package name '" + name + "'");
+            return 1;
+        }
+        SemVer parsedVer = null;
+        if (!SemVer.TryParse(version, out parsedVer)) {
+            Console.ErrorWriteLine("error: invalid SemVer version '" + version + "'");
+            return 1;
+        }
+
+        string fileName = opts.UseJson ? "zan.json" : "zan.pkg";
+        string manifestPath = Path.Combine(opts.ProjectDir, fileName);
+        if (File.Exists(manifestPath)) {
+            Console.ErrorWriteLine("error: '" + manifestPath + "' already exists");
+            return 1;
+        }
+
+        PackageManifest manifest = PackageManifest.CreateDefault(name, parsedVer.ToString());
+        string err = "";
+        if (!manifest.SaveFile(manifestPath, out err)) {
+            Console.ErrorWriteLine("error: " + err);
+            return 1;
+        }
+
+        Console.WriteLine("Created package manifest '" + manifestPath + "' (" + manifest.Name + " v" + manifest.Version + ")");
+        return 0;
+    }
+
+    private static int CmdAdd(PmOptions opts) {
+        if (opts.Args.Count < 1) {
+            Console.ErrorWriteLine("error: 'add' requires a package name: zan-pm add <name> [constraint]");
+            return 1;
+        }
+        string name = opts.Args[0];
+        string constraint = opts.Args.Count > 1 ? opts.Args[1] : "*";
+
+        if (!PackageManifest.IsSafePackageName(name)) {
+            Console.ErrorWriteLine("error: invalid package name '" + name + "'");
+            return 1;
+        }
+        VersionRange parsedRange = null;
+        if (!VersionRange.TryParse(constraint, out parsedRange)) {
+            Console.ErrorWriteLine("error: invalid SemVer constraint '" + constraint + "'");
+            return 1;
+        }
+
+        string manifestPath = PackageManifest.ResolveManifestPath(opts.ProjectDir);
+        PackageManifest manifest = null;
+        string err = "";
+        if (!PackageManifest.TryLoadFile(manifestPath, out manifest, out err)) {
+            Console.ErrorWriteLine("error: " + err);
+            return 1;
+        }
+
+        DependencySpec dep = new DependencySpec(name, constraint, opts.DepPath, opts.DepSource, opts.IsDev);
+        manifest.SetDependency(dep);
+
+        if (!manifest.SaveFile(manifestPath, out err)) {
+            Console.ErrorWriteLine("error: " + err);
+            return 1;
+        }
+
+        string kind = opts.IsDev ? "dev-dependency" : "dependency";
+        string extra = opts.DepPath.Length > 0 ? (" [path: " + opts.DepPath + "]") : "";
+        Console.WriteLine("Added " + kind + " '" + name + "' (" + constraint + ")" + extra + " to '" + manifestPath + "'");
+        return 0;
+    }
+
+    private static int CmdRemove(PmOptions opts) {
+        if (opts.Args.Count < 1) {
+            Console.ErrorWriteLine("error: 'remove' requires a package name: zan-pm remove <name>");
+            return 1;
+        }
+        string name = opts.Args[0];
+        string manifestPath = PackageManifest.ResolveManifestPath(opts.ProjectDir);
+        PackageManifest manifest = null;
+        string err = "";
+        if (!PackageManifest.TryLoadFile(manifestPath, out manifest, out err)) {
+            Console.ErrorWriteLine("error: " + err);
+            return 1;
+        }
+
+        if (!manifest.RemoveDependency(name)) {
+            Console.ErrorWriteLine("warning: dependency '" + name + "' was not found in '" + manifestPath + "'");
+            return 0;
+        }
+
+        if (!manifest.SaveFile(manifestPath, out err)) {
+            Console.ErrorWriteLine("error: " + err);
+            return 1;
+        }
+
+        Console.WriteLine("Removed dependency '" + name + "' from '" + manifestPath + "'");
+        return 0;
+    }
+
+    private static PackageRegistry BuildRegistry(PmOptions opts, ContentStore store, out string error) {
+        error = "";
+        PackageRegistry registry = new PackageRegistry();
+        if (opts.RegistryPath.Length > 0) {
+            if (Directory.ExistsOnDisk(opts.RegistryPath)) {
+                registry.DiscoverDirectory(opts.RegistryPath);
+            } else if (File.Exists(opts.RegistryPath)) {
+                if (!registry.LoadIndexFile(opts.RegistryPath, out error)) {
+                    return null;
+                }
+            } else {
+                error = "registry path does not exist: '" + opts.RegistryPath + "'";
+                return null;
+            }
+        }
+        registry.DiscoverDirectory(Path.Combine(opts.ProjectDir, "packages"));
+        registry.DiscoverDirectory(Path.Combine(opts.ProjectDir, ".zan-packages"));
+        registry.DiscoverContentStore(store);
+        return registry;
+    }
+
+    private static bool LockfileSatisfiesManifest(PackageManifest manifest, Lockfile lockfile, bool includeDev) {
+        if (lockfile == null) { return false; }
+        for (int i = 0; i < manifest.Dependencies.Count; i = i + 1) {
+            if (!PmApp.LockSatisfiesSpec(manifest.Dependencies[i], lockfile)) { return false; }
+        }
+        if (includeDev) {
+            for (int i = 0; i < manifest.DevDependencies.Count; i = i + 1) {
+                if (!PmApp.LockSatisfiesSpec(manifest.DevDependencies[i], lockfile)) { return false; }
+            }
+        }
+        return true;
+    }
+
+    private static bool LockSatisfiesSpec(DependencySpec spec, Lockfile lockfile) {
+        LockedPackage lp = lockfile.FindPackage(spec.Name);
+        if (lp == null) { return false; }
+        VersionRange range = null;
+        if (!VersionRange.TryParse(spec.Constraint, out range)) { return false; }
+        return range.SatisfiesString(lp.Version);
+    }
+
+    private static bool LockfileObjectsAvailable(Lockfile lockfile, ContentStore store) {
+        for (int i = 0; i < lockfile.Packages.Count; i = i + 1) {
+            LockedPackage lp = lockfile.Packages[i];
+            if (lp.Integrity.Length > 0 && store.HasObject(lp.Integrity)) { continue; }
+            if (lp.ResolvedPath.Length > 0 && Directory.ExistsOnDisk(lp.ResolvedPath)) { continue; }
+            return false;
+        }
+        return true;
+    }
+
+    private static int CmdInstall(PmOptions opts, bool lockOnly) {
+        string manifestPath = PackageManifest.ResolveManifestPath(opts.ProjectDir);
+        PackageManifest manifest = null;
+        string err = "";
+        if (!PackageManifest.TryLoadFile(manifestPath, out manifest, out err)) {
+            Console.ErrorWriteLine("error: " + err);
+            return 1;
+        }
+        if (!manifest.Validate(out err)) {
+            Console.ErrorWriteLine("error: " + err);
+            return 1;
+        }
+
+        ContentStore store = new ContentStore(opts.StoreDir);
+        PackageRegistry registry = PmApp.BuildRegistry(opts, store, out err);
+        if (registry == null) {
+            Console.ErrorWriteLine("error: " + err);
+            return 1;
+        }
+
+        string lockPath = Path.Combine(opts.ProjectDir, "zan.lock");
+        Lockfile existingLock = null;
+        string lockLoadErr = "";
+        bool hasLock = File.Exists(lockPath) && Lockfile.TryLoadFile(lockPath, out existingLock, out lockLoadErr);
+
+        if (opts.Frozen) {
+            if (!hasLock) {
+                Console.ErrorWriteLine("error: --frozen specified but '" + lockPath + "' is missing or invalid");
+                return 1;
+            }
+            if (!PmApp.LockfileSatisfiesManifest(manifest, existingLock, opts.IsDev)) {
+                Console.ErrorWriteLine("error: '" + lockPath + "' is out of sync with '" + manifestPath + "'");
+                return 1;
+            }
+            return PmApp.MaterializeFromLockfile(opts, manifest, existingLock, store, lockOnly);
+        }
+
+        if (!opts.Update && hasLock
+            && PmApp.LockfileSatisfiesManifest(manifest, existingLock, opts.IsDev)
+            && PmApp.LockfileObjectsAvailable(existingLock, store)) {
+            return PmApp.MaterializeFromLockfile(opts, manifest, existingLock, store, lockOnly);
+        }
+
+        ResolutionResult solved = DependencySolver.Solve(manifest, opts.ProjectDir, registry, opts.IsDev);
+        if (!solved.Success) {
+            Console.ErrorWriteLine("error: " + solved.ErrorMessage);
+            for (int i = 0; i < solved.ConflictTrace.Count; i = i + 1) {
+                Console.ErrorWriteLine(solved.ConflictTrace[i]);
+            }
+            return 1;
+        }
+
+        Lockfile newLock = new Lockfile();
+        newLock.RootName = manifest.Name;
+        newLock.RootVersion = manifest.Version;
+        string projectPkgsDir = Path.Combine(opts.ProjectDir, ".zan-packages");
+
+        for (int i = 0; i < solved.TopoOrder.Count; i = i + 1) {
+            string pkgName = solved.TopoOrder[i];
+            PackageRecord rec = solved.Resolved[pkgName];
+            string digest = rec.Integrity;
+            string storeObjPath = "";
+
+            if (rec.LocalDir.Length > 0 && Directory.ExistsOnDisk(rec.LocalDir)) {
+                if (!store.StoreDirectory(rec.LocalDir, out digest, out storeObjPath, out err)) {
+                    Console.ErrorWriteLine("error: failed to store package '" + pkgName + "': " + err);
+                    return 1;
+                }
+            } else if (digest.Length > 0 && store.HasObject(digest)) {
+                storeObjPath = store.ObjectPath(digest);
+            }
+
+            if (!lockOnly && storeObjPath.Length > 0) {
+                string installedAt = "";
+                if (!store.MaterializeToProject(storeObjPath, digest, projectPkgsDir, pkgName, out installedAt, out err)) {
+                    Console.ErrorWriteLine("error: failed to materialize package '" + pkgName + "': " + err);
+                    return 1;
+                }
+            }
+
+            LockedPackage lp = new LockedPackage(rec.Name, rec.Version.ToString(), digest, rec.Source, rec.LocalDir);
+            for (int d = 0; d < rec.Dependencies.Count; d = d + 1) {
+                string depName = rec.Dependencies[d].Name;
+                PackageRecord depRec = null;
+                if (solved.Resolved.TryGetValue(depName, out depRec)) {
+                    lp.Dependencies.Add(depName + "@" + depRec.Version.ToString());
+                } else {
+                    lp.Dependencies.Add(depName);
+                }
+            }
+            newLock.UpsertPackage(lp);
+        }
+
+        if (!newLock.SaveFile(lockPath, out err)) {
+            Console.ErrorWriteLine("error: failed to write '" + lockPath + "': " + err);
+            return 1;
+        }
+
+        string verb = lockOnly ? "Locked" : "Installed";
+        Console.WriteLine(verb + " " + Convert.ToString(newLock.Packages.Count)
+            + " package(s) for '" + manifest.Name + "' v" + manifest.Version + " (wrote '" + lockPath + "')");
+        return 0;
+    }
+
+    private static int MaterializeFromLockfile(PmOptions opts, PackageManifest manifest,
+                                               Lockfile lockfile, ContentStore store, bool lockOnly) {
+        if (lockOnly) {
+            Console.WriteLine("Lockfile '" + Path.Combine(opts.ProjectDir, "zan.lock")
+                + "' is up to date (" + Convert.ToString(lockfile.Packages.Count) + " package(s))");
+            return 0;
+        }
+        string projectPkgsDir = Path.Combine(opts.ProjectDir, ".zan-packages");
+        for (int i = 0; i < lockfile.Packages.Count; i = i + 1) {
+            LockedPackage lp = lockfile.Packages[i];
+            string sourceObj = "";
+            string digest = lp.Integrity;
+            string err = "";
+
+            if (digest.Length > 0 && store.HasObject(digest)) {
+                sourceObj = store.ObjectPath(digest);
+            } else if (lp.ResolvedPath.Length > 0 && Directory.ExistsOnDisk(lp.ResolvedPath)) {
+                string computed = "";
+                if (!store.StoreDirectory(lp.ResolvedPath, out computed, out sourceObj, out err)) {
+                    Console.ErrorWriteLine("error: failed to store '" + lp.Name + "': " + err);
+                    return 1;
+                }
+                if (digest.Length > 0 && computed != digest) {
+                    Console.ErrorWriteLine("error: integrity mismatch for '" + lp.Name
+                        + "': lockfile expects " + digest + ", got " + computed);
+                    return 1;
+                }
+                digest = computed;
+            } else {
+                Console.ErrorWriteLine("error: locked package '" + lp.Name + "@" + lp.Version
+                    + "' is not present in content store or local path");
+                return 1;
+            }
+
+            string installedAt = "";
+            if (!store.MaterializeToProject(sourceObj, digest, projectPkgsDir, lp.Name, out installedAt, out err)) {
+                Console.ErrorWriteLine("error: " + err);
+                return 1;
+            }
+        }
+        Console.WriteLine("Restored " + Convert.ToString(lockfile.Packages.Count)
+            + " locked package(s) for '" + manifest.Name + "'");
+        return 0;
+    }
+
+    private static int CmdList(PmOptions opts) {
+        string manifestPath = PackageManifest.ResolveManifestPath(opts.ProjectDir);
+        PackageManifest manifest = null;
+        string err = "";
+        if (!PackageManifest.TryLoadFile(manifestPath, out manifest, out err)) {
+            Console.ErrorWriteLine("error: " + err);
+            return 1;
+        }
+
+        string lockPath = Path.Combine(opts.ProjectDir, "zan.lock");
+        Lockfile lockfile = null;
+        string lockErr = "";
+        bool hasLock = File.Exists(lockPath) && Lockfile.TryLoadFile(lockPath, out lockfile, out lockErr);
+
+        Console.WriteLine("Package: " + manifest.Name + " v" + manifest.Version);
+        if (manifest.Description.Length > 0) { Console.WriteLine("Description: " + manifest.Description); }
+        if (manifest.Entry.Length > 0) { Console.WriteLine("Entry: " + manifest.Entry); }
+        if (manifest.License.Length > 0) { Console.WriteLine("License: " + manifest.License); }
+        if (manifest.Capabilities.Count > 0) {
+            StringBuilder caps = new StringBuilder();
+            for (int i = 0; i < manifest.Capabilities.Count; i = i + 1) {
+                if (i > 0) { caps.Append(", "); }
+                caps.Append(manifest.Capabilities[i]);
+            }
+            Console.WriteLine("Capabilities: " + caps.ToString());
+        }
+
+        Console.WriteLine("Dependencies (" + Convert.ToString(manifest.Dependencies.Count) + "):");
+        PmApp.PrintDependencyList(manifest.Dependencies, hasLock ? lockfile : null);
+
+        if (manifest.DevDependencies.Count > 0) {
+            Console.WriteLine("Dev-Dependencies (" + Convert.ToString(manifest.DevDependencies.Count) + "):");
+            PmApp.PrintDependencyList(manifest.DevDependencies, hasLock ? lockfile : null);
+        }
+        return 0;
+    }
+
+    private static void PrintDependencyList(List<DependencySpec> deps, Lockfile lockfile) {
+        for (int i = 0; i < deps.Count; i = i + 1) {
+            DependencySpec d = deps[i];
+            StringBuilder sb = new StringBuilder();
+            sb.Append("  - ");
+            sb.Append(d.Name);
+            sb.Append(" ");
+            sb.Append(d.Constraint);
+            if (d.IsLocalPath()) {
+                sb.Append(" (path: ");
+                sb.Append(d.Path);
+                sb.Append(")");
+            } else if (d.Source.Length > 0) {
+                sb.Append(" (source: ");
+                sb.Append(d.Source);
+                sb.Append(")");
+            }
+            if (lockfile != null) {
+                LockedPackage lp = lockfile.FindPackage(d.Name);
+                if (lp != null) {
+                    sb.Append(" [locked: v");
+                    sb.Append(lp.Version);
+                    sb.Append("]");
+                }
+            }
+            Console.WriteLine(sb.ToString());
+        }
+    }
+
+    private static int CmdTree(PmOptions opts) {
+        string manifestPath = PackageManifest.ResolveManifestPath(opts.ProjectDir);
+        PackageManifest manifest = null;
+        string err = "";
+        if (!PackageManifest.TryLoadFile(manifestPath, out manifest, out err)) {
+            Console.ErrorWriteLine("error: " + err);
+            return 1;
+        }
+
+        Dictionary<string, LockedPackage> lockedMap = new Dictionary<string, LockedPackage>();
+        string lockPath = Path.Combine(opts.ProjectDir, "zan.lock");
+        Lockfile lockfile = null;
+        string lockErr = "";
+        if (File.Exists(lockPath) && Lockfile.TryLoadFile(lockPath, out lockfile, out lockErr)) {
+            for (int i = 0; i < lockfile.Packages.Count; i = i + 1) {
+                lockedMap[lockfile.Packages[i].Name] = lockfile.Packages[i];
+            }
+        } else {
+            ContentStore store = new ContentStore(opts.StoreDir);
+            PackageRegistry registry = PmApp.BuildRegistry(opts, store, out err);
+            if (registry != null) {
+                ResolutionResult solved = DependencySolver.Solve(manifest, opts.ProjectDir, registry, opts.IsDev);
+                if (solved.Success) {
+                    foreach (string k in solved.Resolved.Keys) {
+                        PackageRecord rec = solved.Resolved[k];
+                        LockedPackage lp = new LockedPackage(rec.Name, rec.Version.ToString(), rec.Integrity, rec.Source, rec.LocalDir);
+                        for (int d = 0; d < rec.Dependencies.Count; d = d + 1) {
+                            lp.Dependencies.Add(rec.Dependencies[d].Name);
+                        }
+                        lockedMap[k] = lp;
+                    }
+                }
+            }
+        }
+
+        List<string> lines = DependencySolver.FormatTree(manifest, lockedMap, opts.IsDev);
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            Console.WriteLine(lines[i]);
+        }
+        return 0;
+    }
+
+    private static int CmdVerify(PmOptions opts) {
+        string manifestPath = PackageManifest.ResolveManifestPath(opts.ProjectDir);
+        PackageManifest manifest = null;
+        string err = "";
+        if (!PackageManifest.TryLoadFile(manifestPath, out manifest, out err)) {
+            Console.ErrorWriteLine("error: " + err);
+            return 1;
+        }
+        if (!manifest.Validate(out err)) {
+            Console.ErrorWriteLine("error: manifest validation failed: " + err);
+            return 1;
+        }
+
+        string lockPath = Path.Combine(opts.ProjectDir, "zan.lock");
+        Lockfile lockfile = null;
+        if (!Lockfile.TryLoadFile(lockPath, out lockfile, out err)) {
+            Console.ErrorWriteLine("error: " + err);
+            return 1;
+        }
+
+        ContentStore store = new ContentStore(opts.StoreDir);
+        string projectPkgsDir = Path.Combine(opts.ProjectDir, ".zan-packages");
+        bool allOk = true;
+
+        for (int i = 0; i < manifest.Dependencies.Count; i = i + 1) {
+            DependencySpec dep = manifest.Dependencies[i];
+            LockedPackage lp = lockfile.FindPackage(dep.Name);
+            if (lp == null) {
+                Console.ErrorWriteLine("error: dependency '" + dep.Name + "' is missing from zan.lock");
+                allOk = false;
+                continue;
+            }
+            VersionRange rng = null;
+            if (!VersionRange.TryParse(dep.Constraint, out rng) || !rng.SatisfiesString(lp.Version)) {
+                Console.ErrorWriteLine("error: locked version '" + lp.Version + "' for '" + dep.Name
+                    + "' does not satisfy manifest constraint '" + dep.Constraint + "'");
+                allOk = false;
+            }
+        }
+
+        for (int i = 0; i < lockfile.Packages.Count; i = i + 1) {
+            LockedPackage lp = lockfile.Packages[i];
+            string verifyDir = Path.Combine(projectPkgsDir, lp.Name);
+            if (!Directory.ExistsOnDisk(verifyDir) && lp.Integrity.Length > 0 && store.HasObject(lp.Integrity)) {
+                verifyDir = store.ObjectPath(lp.Integrity);
+            }
+            if (!Directory.ExistsOnDisk(verifyDir) && lp.ResolvedPath.Length > 0 && Directory.ExistsOnDisk(lp.ResolvedPath)) {
+                verifyDir = lp.ResolvedPath;
+            }
+            if (!Directory.ExistsOnDisk(verifyDir)) {
+                Console.ErrorWriteLine("error: package '" + lp.Name + "@" + lp.Version + "' is not installed or cached");
+                allOk = false;
+                continue;
+            }
+            if (lp.Integrity.Length > 0) {
+                string actual = "";
+                string vErr = "";
+                if (!store.VerifyDirectory(verifyDir, lp.Integrity, out actual, out vErr)) {
+                    Console.ErrorWriteLine("error: package '" + lp.Name + "@" + lp.Version + "' failed integrity check: " + vErr);
+                    allOk = false;
+                    continue;
+                }
+            }
+            Console.WriteLine("  ok  " + lp.Name + "@" + lp.Version + (lp.Integrity.Length > 0 ? (" (" + lp.Integrity + ")") : ""));
+        }
+
+        if (!allOk) {
+            Console.ErrorWriteLine("Verification failed for '" + manifest.Name + "'.");
+            return 1;
+        }
+        Console.WriteLine("Verification passed for '" + manifest.Name + "' ("
+            + Convert.ToString(lockfile.Packages.Count) + " locked package(s)).");
+        return 0;
+    }
+
+    private static int CmdClean(PmOptions opts) {
+        string projectPkgsDir = Path.Combine(opts.ProjectDir, ".zan-packages");
+        bool removedLocal = false;
+        if (Directory.ExistsOnDisk(projectPkgsDir)) {
+            if (!Directory.DeleteRecursive(projectPkgsDir)) {
+                Console.ErrorWriteLine("error: failed to remove '" + projectPkgsDir + "'");
+                return 1;
+            }
+            removedLocal = true;
+            Console.WriteLine("Removed project package cache '" + projectPkgsDir + "'");
+        }
+
+        if (opts.GlobalClean || opts.StoreDir.Length > 0) {
+            ContentStore store = new ContentStore(opts.StoreDir);
+            string err = "";
+            int staged = store.CleanStaging(out err);
+            Console.WriteLine("Cleaned " + Convert.ToString(staged) + " stale staging director(y/ies) in '" + store.StoreRoot + "'");
+        } else if (!removedLocal) {
+            Console.WriteLine("Nothing to clean in '" + opts.ProjectDir + "'");
+        }
+        return 0;
+    }
+}

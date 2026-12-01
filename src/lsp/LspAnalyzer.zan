@@ -1,0 +1,1360 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Zan.Common;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Lsp;
+
+// Semantic LSP query engine built directly on Zan.Compiler.Frontend and Zan.Compiler.Sema.
+public class LspAnalyzer {
+    public List<string> SearchRoots;
+
+    public LspAnalyzer() {
+        this.SearchRoots = new List<string>();
+    }
+
+    public void AddSearchRoot(string rootPath) {
+        if (rootPath == null || rootPath.Length == 0) { return; }
+        string norm = ModuleLoader.NormalizePath(rootPath);
+        for (int i = 0; i < this.SearchRoots.Count; i = i + 1) {
+            if (this.SearchRoots[i] == norm) { return; }
+        }
+        this.SearchRoots.Add(norm);
+    }
+
+    // ---- Full Workspace Analysis ----
+
+    public WorkspaceSnapshot AnalyzeWorkspace(DocumentStore store) {
+        SourceMap sourceMap = new SourceMap();
+        StringInterner interner = new StringInterner();
+        DiagEngine diag = new DiagEngine(500);
+        AstArena arena = new AstArena();
+        TargetSpec target = TargetSpec.Host();
+
+        Dictionary<string, int> uriToFileId = new Dictionary<string, int>();
+        Dictionary<int, string> fileIdToUri = new Dictionary<int, string>();
+        List<int> unitIds = new List<int>();
+        Dictionary<int, int> fileIdToUnitId = new Dictionary<int, int>();
+
+        Parser parser = new Parser(arena, interner, diag);
+        HashSet<string> loadedPaths = new HashSet<string>();
+        List<string> entryPaths = new List<string>();
+
+        List<LspDocument> openDocs = store != null ? store.AllDocuments() : new List<LspDocument>();
+        for (int i = 0; i < openDocs.Count; i = i + 1) {
+            LspDocument doc = openDocs[i];
+            string path = doc.FilePath.Length > 0 ? doc.FilePath : doc.Uri;
+            string normPath = ModuleLoader.NormalizePath(path);
+            loadedPaths.Add(normPath);
+            if (doc.FilePath.Length > 0) {
+                entryPaths.Add(normPath);
+            }
+
+            int fileId = sourceMap.AddFile(normPath, doc.Text);
+            uriToFileId[doc.Uri] = fileId;
+            fileIdToUri[fileId] = doc.Uri;
+
+            Lexer lexer = new Lexer(fileId, doc.Text, interner, diag, target);
+            List<Token> tokens = lexer.Tokenize();
+            int unitId = parser.ParseUnit(fileId, tokens);
+            unitIds.Add(unitId);
+            fileIdToUnitId[fileId] = unitId;
+        }
+
+        // Optional exact-namespace disk loading when SearchRoots are configured.
+        if (this.SearchRoots.Count > 0 && entryPaths.Count > 0) {
+            ModuleLoader loader = new ModuleLoader();
+            NamespaceIndex nsIndex = loader.ScanNamespaceIndex(this.SearchRoots);
+            for (int i = 0; i < openDocs.Count; i = i + 1) {
+                LspDocument doc = openDocs[i];
+                if (doc.FilePath.Length > 0) {
+                    loader.IndexSource(nsIndex, doc.FilePath, doc.Text);
+                }
+            }
+            List<string> reachable = loader.CollectExactReachableFiles(entryPaths, nsIndex);
+            for (int i = 0; i < reachable.Count; i = i + 1) {
+                string normPath = ModuleLoader.NormalizePath(reachable[i]);
+                if (!loadedPaths.Add(normPath)) { continue; }
+                if (!File.Exists(normPath)) { continue; }
+                string text = File.ReadAllText(normPath);
+                string uri = DocumentStore.PathToUri(normPath);
+                int fileId = sourceMap.AddFile(normPath, text);
+                uriToFileId[uri] = fileId;
+                fileIdToUri[fileId] = uri;
+
+                Lexer lexer = new Lexer(fileId, text, interner, diag, target);
+                List<Token> tokens = lexer.Tokenize();
+                int unitId = parser.ParseUnit(fileId, tokens);
+                unitIds.Add(unitId);
+                fileIdToUnitId[fileId] = unitId;
+            }
+        }
+
+        SemaResult sema = TypeChecker.Analyze(arena, interner, diag, target, unitIds);
+
+        return new WorkspaceSnapshot(
+            sourceMap,
+            interner,
+            diag,
+            arena,
+            sema,
+            uriToFileId,
+            fileIdToUri,
+            unitIds,
+            fileIdToUnitId
+        );
+    }
+
+    // ---- Diagnostics ----
+
+    public JsonValue GetDiagnosticsJson(WorkspaceSnapshot snap, string uri) {
+        JsonValue arr = JsonValue.Array();
+        if (snap == null || snap.Diag == null) { return arr; }
+        int fileId = snap.GetFileId(uri);
+        if (fileId < 0) { return arr; }
+
+        int count = snap.Diag.Count();
+        for (int i = 0; i < count; i = i + 1) {
+            Diagnostic d = snap.Diag.Get(i);
+            if (!d.Location.IsValid() || d.Location.FileId != fileId) { continue; }
+
+            LspRange range = snap.SpanToRange(d.Location);
+            int sev = 1;
+            if (d.Severity == DiagSeverity.Warning) { sev = 2; }
+            else if (d.Severity == DiagSeverity.Note) { sev = 3; }
+
+            string msg = d.Message;
+            if (d.FixHint != null && d.FixHint.Length > 0) {
+                msg = msg + "\nHint: " + d.FixHint;
+            }
+
+            JsonValue item = JsonValue.Object();
+            item.Set("range", range.ToJson());
+            item.SetInt("severity", sev);
+            if (d.Code != null && d.Code.Length > 0) {
+                item.SetString("code", d.Code);
+            }
+            item.SetString("source", "zan-lsp");
+            item.SetString("message", msg);
+            arr.Add(item);
+        }
+        return arr;
+    }
+
+    // ---- AST Offset Search ----
+
+    public int FindNodeAtOffset(WorkspaceSnapshot snap, int fileId, int offset) {
+        List<int> chain = this.FindNodeChainAtOffset(snap, fileId, offset);
+        if (chain.Count == 0) { return -1; }
+        return chain[chain.Count - 1];
+    }
+
+    // Returns the ancestor chain from Unit down to the tightest node covering offset.
+    public List<int> FindNodeChainAtOffset(WorkspaceSnapshot snap, int fileId, int offset) {
+        List<int> bestChain = new List<int>();
+        if (snap == null || snap.Arena == null) { return bestChain; }
+        int unitId = snap.GetUnitId(fileId);
+        if (unitId < 0) { return bestChain; }
+
+        List<int> curPath = new List<int>();
+        int bestSpanLen = 2147483647;
+        this.WalkForOffset(snap.Arena, unitId, fileId, offset, curPath, bestChain, ref bestSpanLen);
+        return bestChain;
+    }
+
+    private void WalkForOffset(
+        AstArena arena,
+        int nodeId,
+        int fileId,
+        int offset,
+        List<int> curPath,
+        List<int> bestChain,
+        ref int bestSpanLen
+    ) {
+        if (nodeId < 0 || nodeId >= arena.NodeCount()) { return; }
+        AstNode n = arena.GetNode(nodeId);
+
+        bool covers = false;
+        if (n.Span.IsValid() && n.Span.FileId == fileId) {
+            int s = n.Span.Start;
+            int e = n.Span.End();
+            if (offset >= s && offset <= e) {
+                covers = true;
+            }
+        } else if (n.Kind == AstKind.Unit || n.Kind == AstKind.NodeList) {
+            covers = true;
+        }
+
+        if (!covers) { return; }
+
+        curPath.Add(nodeId);
+
+        if (n.Kind != AstKind.Unit && n.Kind != AstKind.NodeList && n.Kind != AstKind.Block && n.Span.IsValid()) {
+            int spanLen = n.Span.Length;
+            if (spanLen <= bestSpanLen) {
+                bestSpanLen = spanLen;
+                bestChain.Clear();
+                for (int i = 0; i < curPath.Count; i = i + 1) {
+                    bestChain.Add(curPath[i]);
+                }
+            }
+        }
+
+        if (n.A >= 0 && n.Kind != AstKind.Unit) {
+            this.WalkForOffset(arena, n.A, fileId, offset, curPath, bestChain, ref bestSpanLen);
+        }
+        if (n.B >= 0) {
+            this.WalkForOffset(arena, n.B, fileId, offset, curPath, bestChain, ref bestSpanLen);
+        }
+        if (n.C >= 0) {
+            this.WalkForOffset(arena, n.C, fileId, offset, curPath, bestChain, ref bestSpanLen);
+        }
+        if (n.D >= 0) {
+            this.WalkForOffset(arena, n.D, fileId, offset, curPath, bestChain, ref bestSpanLen);
+        }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int cid = arena.GetChild(nodeId, i);
+            this.WalkForOffset(arena, cid, fileId, offset, curPath, bestChain, ref bestSpanLen);
+        }
+
+        curPath.RemoveAt(curPath.Count - 1);
+    }
+
+    // ---- Hover ----
+
+    public JsonValue Hover(WorkspaceSnapshot snap, string uri, int line, int character) {
+        if (snap == null || snap.Sema == null || snap.SourceMap == null) { return null; }
+        int fileId = snap.GetFileId(uri);
+        if (fileId < 0) { return null; }
+        SourceFile sf = snap.SourceMap.GetFile(fileId);
+        if (sf == null) { return null; }
+
+        int offset = DocumentStore.PositionToOffsetInText(sf.Text, sf.LineStarts, line, character);
+        List<int> chain = this.FindNodeChainAtOffset(snap, fileId, offset);
+        if (chain.Count == 0) { return null; }
+
+        int nodeId = chain[chain.Count - 1];
+        int symId = this.ResolveSymbolFromChain(snap, fileId, chain);
+        int typeId = snap.Sema.GetNodeType(nodeId);
+
+        string header = "";
+        if (symId > 0) {
+            header = this.FormatSymbolSignature(snap, symId);
+        } else if (typeId > 0 && !snap.Sema.Types.IsError(typeId)) {
+            string typeName = snap.Sema.Types.FormatType(typeId, snap.Sema.Symbols, snap.Interner);
+            AstNode n = snap.Arena.GetNode(nodeId);
+            if (n.NameId > 0) {
+                header = typeName + " " + snap.Interner.Get(n.NameId);
+            } else {
+                header = typeName;
+            }
+        } else {
+            return null;
+        }
+
+        if (header.Length == 0) { return null; }
+
+        StringBuilder md = new StringBuilder();
+        md.Append("```zan\n");
+        md.Append(header);
+        md.Append("\n```");
+
+        if (symId > 0) {
+            Symbol sym = snap.Sema.Symbols.GetSymbol(symId);
+            if (sym.TypeId > 0 && !snap.Sema.Types.IsError(sym.TypeId) &&
+                sym.Kind != SymbolKind.Method && sym.Kind != SymbolKind.Ctor &&
+                sym.Kind != SymbolKind.Class && sym.Kind != SymbolKind.Struct &&
+                sym.Kind != SymbolKind.Interface && sym.Kind != SymbolKind.Enum) {
+                string tStr = snap.Sema.Types.FormatType(sym.TypeId, snap.Sema.Symbols, snap.Interner);
+                md.Append("\n\nType: `");
+                md.Append(tStr);
+                md.Append("`");
+            }
+        }
+
+        JsonValue contents = JsonValue.Object();
+        contents.SetString("kind", "markdown");
+        contents.SetString("value", md.ToString());
+
+        JsonValue hover = JsonValue.Object();
+        hover.Set("contents", contents);
+
+        AstNode targetNode = snap.Arena.GetNode(nodeId);
+        if (targetNode.Span.IsValid()) {
+            hover.Set("range", snap.SpanToRange(targetNode.Span).ToJson());
+        }
+        return hover;
+    }
+
+    // ---- Go to Definition ----
+
+    public JsonValue Definition(WorkspaceSnapshot snap, string uri, int line, int character) {
+        if (snap == null || snap.Sema == null || snap.SourceMap == null) { return null; }
+        int fileId = snap.GetFileId(uri);
+        if (fileId < 0) { return null; }
+        SourceFile sf = snap.SourceMap.GetFile(fileId);
+        if (sf == null) { return null; }
+
+        int offset = DocumentStore.PositionToOffsetInText(sf.Text, sf.LineStarts, line, character);
+        List<int> chain = this.FindNodeChainAtOffset(snap, fileId, offset);
+        if (chain.Count == 0) { return null; }
+
+        int symId = this.ResolveSymbolFromChain(snap, fileId, chain);
+        if (symId <= 0) { return null; }
+
+        Symbol sym = snap.Sema.Symbols.GetSymbol(symId);
+        if (!sym.IsValid() || sym.AstNodeId < 0 || sym.AstNodeId >= snap.Arena.NodeCount()) {
+            return null;
+        }
+
+        AstNode declNode = snap.Arena.GetNode(sym.AstNodeId);
+        if (!declNode.Span.IsValid()) { return null; }
+
+        SourceFile declFile = snap.SourceMap.GetFile(declNode.Span.FileId);
+        string symName = snap.Interner.Get(sym.NameId);
+        SourceSpan targetSpan = LspAnalyzer.FindNameSpan(declFile, declNode.Span, symName);
+
+        string targetUri = snap.GetUri(targetSpan.FileId);
+        if (targetUri.Length == 0) { return null; }
+
+        JsonValue loc = JsonValue.Object();
+        loc.SetString("uri", targetUri);
+        loc.Set("range", snap.SpanToRange(targetSpan).ToJson());
+        return loc;
+    }
+
+    // ---- Document Symbols ----
+
+    public JsonValue DocumentSymbols(WorkspaceSnapshot snap, string uri) {
+        JsonValue arr = JsonValue.Array();
+        if (snap == null || snap.Arena == null) { return arr; }
+        int fileId = snap.GetFileId(uri);
+        if (fileId < 0) { return arr; }
+        int unitId = snap.GetUnitId(fileId);
+        if (unitId < 0) { return arr; }
+
+        SourceFile sf = snap.SourceMap.GetFile(fileId);
+        AstNode unit = snap.Arena.GetNode(unitId);
+
+        // Handle file-scoped namespace cleanly by nesting top-level declarations under it.
+        JsonValue fileScopedNsObj = null;
+        JsonValue fileScopedChildren = null;
+
+        for (int i = 0; i < unit.ListLen; i = i + 1) {
+            int cid = snap.Arena.GetChild(unitId, i);
+            AstNode cn = snap.Arena.GetNode(cid);
+            if (cn.Kind == AstKind.Using) { continue; }
+
+            if (cn.Kind == AstKind.Namespace && (cn.Flags & AstFlags.FileScoped()) != 0) {
+                SourceSpan fullSpan = unit.Span.IsValid() ? unit.Span : cn.Span;
+                string nsName = snap.Interner.Get(cn.NameId);
+                if (nsName.Length == 0) { nsName = "<namespace>"; }
+                fileScopedChildren = JsonValue.Array();
+                fileScopedNsObj = this.MakeDocSymbol(snap, sf, nsName, "", 3, fullSpan, cn.Span, fileScopedChildren);
+                arr.Add(fileScopedNsObj);
+                continue;
+            }
+
+            JsonValue item = this.BuildDocumentSymbolNode(snap, sf, cid);
+            if (item != null) {
+                if (fileScopedChildren != null) {
+                    fileScopedChildren.Add(item);
+                } else {
+                    arr.Add(item);
+                }
+            }
+        }
+        if (fileScopedNsObj != null && fileScopedChildren != null && fileScopedChildren.Count() > 0) {
+            fileScopedNsObj.Set("children", fileScopedChildren);
+        }
+        return arr;
+    }
+
+    private JsonValue BuildDocumentSymbolNode(WorkspaceSnapshot snap, SourceFile sf, int nodeId) {
+        if (nodeId < 0 || nodeId >= snap.Arena.NodeCount()) { return null; }
+        AstNode n = snap.Arena.GetNode(nodeId);
+        string name = n.NameId > 0 ? snap.Interner.Get(n.NameId) : "";
+        int symId = snap.Sema != null ? snap.Sema.GetNodeSymbol(nodeId) : 0;
+
+        switch (n.Kind) {
+            case AstKind.Namespace: {
+                JsonValue children = JsonValue.Array();
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    JsonValue child = this.BuildDocumentSymbolNode(snap, sf, snap.Arena.GetChild(nodeId, i));
+                    if (child != null) { children.Add(child); }
+                }
+                if (name.Length == 0) { name = "<namespace>"; }
+                return this.MakeDocSymbol(snap, sf, name, "", 3, n.Span, LspAnalyzer.FindNameSpan(sf, n.Span, name), children);
+            }
+            case AstKind.ClassDecl:
+            case AstKind.StructDecl:
+            case AstKind.InterfaceDecl:
+            case AstKind.EnumDecl: {
+                int lspKind = 5; // Class
+                if (n.Kind == AstKind.StructDecl) { lspKind = 23; }
+                else if (n.Kind == AstKind.InterfaceDecl) { lspKind = 11; }
+                else if (n.Kind == AstKind.EnumDecl) { lspKind = 10; }
+
+                JsonValue children = JsonValue.Array();
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    JsonValue child = this.BuildDocumentSymbolNode(snap, sf, snap.Arena.GetChild(nodeId, i));
+                    if (child != null) { children.Add(child); }
+                }
+                if (name.Length == 0) { name = "<type>"; }
+                return this.MakeDocSymbol(snap, sf, name, "", lspKind, n.Span, LspAnalyzer.FindNameSpan(sf, n.Span, name), children);
+            }
+            case AstKind.DelegateDecl: {
+                if (name.Length == 0) { name = "<delegate>"; }
+                string detail = symId > 0 ? this.FormatDetailType(snap, symId) : "";
+                return this.MakeDocSymbol(snap, sf, name, detail, 12, n.Span, LspAnalyzer.FindNameSpan(sf, n.Span, name), null);
+            }
+            case AstKind.MethodDecl:
+            case AstKind.OperatorDecl: {
+                if (name.Length == 0) { name = "<method>"; }
+                string detail = symId > 0 ? this.FormatCallableDetail(snap, symId) : "";
+                return this.MakeDocSymbol(snap, sf, name, detail, 6, n.Span, LspAnalyzer.FindNameSpan(sf, n.Span, name), null);
+            }
+            case AstKind.CtorDecl: {
+                if (name.Length == 0) { name = ".ctor"; }
+                string detail = symId > 0 ? this.FormatCallableDetail(snap, symId) : "";
+                return this.MakeDocSymbol(snap, sf, name, detail, 9, n.Span, LspAnalyzer.FindNameSpan(sf, n.Span, name), null);
+            }
+            case AstKind.DtorDecl: {
+                string dName = name.Length > 0 ? ("~" + name) : "~dtor";
+                return this.MakeDocSymbol(snap, sf, dName, "", 6, n.Span, LspAnalyzer.FindNameSpan(sf, n.Span, name), null);
+            }
+            case AstKind.FieldDecl: {
+                if (name.Length == 0) { name = "<field>"; }
+                int lspKind = (n.Flags & AstFlags.Const()) != 0 ? 14 : 8; // Constant or Field
+                string detail = symId > 0 ? this.FormatDetailType(snap, symId) : "";
+                return this.MakeDocSymbol(snap, sf, name, detail, lspKind, n.Span, LspAnalyzer.FindNameSpan(sf, n.Span, name), null);
+            }
+            case AstKind.PropertyDecl: {
+                if (name.Length == 0) { name = "<property>"; }
+                string detail = symId > 0 ? this.FormatDetailType(snap, symId) : "";
+                return this.MakeDocSymbol(snap, sf, name, detail, 7, n.Span, LspAnalyzer.FindNameSpan(sf, n.Span, name), null);
+            }
+            case AstKind.EnumMember: {
+                if (name.Length == 0) { name = "<member>"; }
+                return this.MakeDocSymbol(snap, sf, name, "", 22, n.Span, LspAnalyzer.FindNameSpan(sf, n.Span, name), null);
+            }
+            default:
+                return null;
+        }
+    }
+
+    private JsonValue MakeDocSymbol(
+        WorkspaceSnapshot snap,
+        SourceFile sf,
+        string name,
+        string detail,
+        int kind,
+        SourceSpan fullSpan,
+        SourceSpan selSpan,
+        JsonValue children
+    ) {
+        JsonValue obj = JsonValue.Object();
+        obj.SetString("name", name);
+        if (detail != null && detail.Length > 0) {
+            obj.SetString("detail", detail);
+        }
+        obj.SetInt("kind", kind);
+        obj.Set("range", snap.SpanToRange(fullSpan).ToJson());
+        SourceSpan safeSel = selSpan.IsValid() ? selSpan : fullSpan;
+        obj.Set("selectionRange", snap.SpanToRange(safeSel).ToJson());
+        if (children != null && children.Count() > 0) {
+            obj.Set("children", children);
+        }
+        return obj;
+    }
+
+    // ---- Completion ----
+
+    public JsonValue Completion(WorkspaceSnapshot snap, string uri, int line, int character) {
+        JsonValue items = JsonValue.Array();
+        if (snap == null || snap.Sema == null || snap.SourceMap == null) { return items; }
+        int fileId = snap.GetFileId(uri);
+        if (fileId < 0) { return items; }
+        SourceFile sf = snap.SourceMap.GetFile(fileId);
+        if (sf == null) { return items; }
+
+        int offset = DocumentStore.PositionToOffsetInText(sf.Text, sf.LineStarts, line, character);
+
+        // Scan backward over partial identifier prefix at cursor.
+        int prefixStart = offset;
+        while (prefixStart > 0 && LspAnalyzer.IsIdentChar(sf.Text[prefixStart - 1] & 255)) {
+            prefixStart = prefixStart - 1;
+        }
+        string prefix = offset > prefixStart ? sf.Text.Substring(prefixStart, offset - prefixStart) : "";
+        string prefixLower = prefix.ToLower();
+
+        // Check whether a '.' immediately precedes the prefix (skipping optional spaces).
+        int probe = prefixStart;
+        while (probe > 0) {
+            int b = sf.Text[probe - 1] & 255;
+            if (b == 32 || b == 9) { probe = probe - 1; } else { break; }
+        }
+
+        if (probe > 0 && (sf.Text[probe - 1] & 255) == 46) {
+            int dotPos = probe - 1;
+            this.CollectMemberCompletions(snap, fileId, sf, dotPos, prefixLower, items);
+            return items;
+        }
+
+        this.CollectScopeAndWorkspaceCompletions(snap, fileId, offset, prefixLower, items);
+        return items;
+    }
+
+    private void CollectMemberCompletions(
+        WorkspaceSnapshot snap,
+        int fileId,
+        SourceFile sf,
+        int dotPos,
+        string prefixLower,
+        JsonValue items
+    ) {
+        int recvTypeId = 0;
+        int recvSymId = 0;
+
+        // Find receiver expression ending right before '.'.
+        int recvEnd = dotPos;
+        while (recvEnd > 0) {
+            int b = sf.Text[recvEnd - 1] & 255;
+            if (b == 32 || b == 9 || b == 63) { // space, tab, '?' for '?.'
+                recvEnd = recvEnd - 1;
+            } else {
+                break;
+            }
+        }
+
+        if (recvEnd > 0) {
+            List<int> recvChain = this.FindNodeChainAtOffset(snap, fileId, recvEnd - 1);
+            if (recvChain.Count > 0) {
+                // Walk from deepest node upward until we find the largest expression ending at recvEnd
+                // (or the receiver A of a MemberAccess enclosing dotPos).
+                int chosenNode = recvChain[recvChain.Count - 1];
+                for (int i = recvChain.Count - 1; i >= 0; i = i - 1) {
+                    int nid = recvChain[i];
+                    AstNode n = snap.Arena.GetNode(nid);
+                    if (n.Kind == AstKind.MemberAccess && n.A >= 0) {
+                        AstNode recv = snap.Arena.GetNode(n.A);
+                        if (recv.Span.IsValid() && recv.Span.End() <= dotPos && recv.Span.End() >= recvEnd - 1) {
+                            chosenNode = n.A;
+                            break;
+                        }
+                    }
+                    if (n.Span.IsValid() && n.Span.End() == recvEnd &&
+                        (n.Kind == AstKind.Ident || n.Kind == AstKind.ThisExpr || n.Kind == AstKind.BaseExpr ||
+                         n.Kind == AstKind.MemberAccess || n.Kind == AstKind.Call || n.Kind == AstKind.IndexAccess ||
+                         n.Kind == AstKind.NewObj || n.Kind == AstKind.Cast || n.Kind == AstKind.LitString)) {
+                        chosenNode = nid;
+                    }
+                }
+                recvTypeId = snap.Sema.GetNodeType(chosenNode);
+                recvSymId = snap.Sema.GetNodeSymbol(chosenNode);
+                if (recvSymId <= 0) {
+                    recvSymId = this.ResolveSymbolFromChain(snap, fileId, recvChain);
+                }
+                if ((recvTypeId <= 0 || snap.Sema.Types.IsError(recvTypeId)) && recvSymId > 0) {
+                    recvTypeId = snap.Sema.Symbols.GetSymbol(recvSymId).TypeId;
+                }
+            }
+        }
+
+        // Fallback: extract identifier token right before '.' and resolve in enclosing scope / symbols.
+        if ((recvTypeId <= 0 || snap.Sema.Types.IsError(recvTypeId)) && recvSymId <= 0 && recvEnd > 0) {
+            int idStart = recvEnd;
+            while (idStart > 0 && LspAnalyzer.IsIdentChar(sf.Text[idStart - 1] & 255)) {
+                idStart = idStart - 1;
+            }
+            if (idStart < recvEnd) {
+                string identName = sf.Text.Substring(idStart, recvEnd - idStart);
+                if (identName == "this") {
+                    recvSymId = this.FindEnclosingTypeSym(snap, fileId, dotPos);
+                    if (recvSymId > 0) { recvTypeId = snap.Sema.Symbols.GetSymbol(recvSymId).TypeId; }
+                } else if (identName == "base") {
+                    int enc = this.FindEnclosingTypeSym(snap, fileId, dotPos);
+                    if (enc > 0) {
+                        recvSymId = snap.Sema.Symbols.GetSymbol(enc).BaseSymId;
+                        recvTypeId = snap.Sema.Symbols.GetSymbol(enc).BaseTypeId;
+                    }
+                } else {
+                    recvSymId = this.ResolveIdentifierInContext(snap, fileId, dotPos, identName);
+                    if (recvSymId > 0) {
+                        recvTypeId = snap.Sema.Symbols.GetSymbol(recvSymId).TypeId;
+                    }
+                }
+            }
+        }
+
+        HashSet<string> seen = new HashSet<string>();
+
+        // Case 1: Namespace member completion (`MyApp.`).
+        if (recvSymId > 0 && snap.Sema.Symbols.GetSymbol(recvSymId).Kind == SymbolKind.Namespace) {
+            Symbol nsSym = snap.Sema.Symbols.GetSymbol(recvSymId);
+            string nsPrefix = snap.Interner.Get(nsSym.FullNameId) + ".";
+            int totalSyms = snap.Sema.Symbols.SymbolCount();
+            for (int sid = 1; sid < totalSyms; sid = sid + 1) {
+                Symbol s = snap.Sema.Symbols.GetSymbol(sid);
+                if (!s.IsValid()) { continue; }
+                if (!s.IsTypeSymbol() && s.Kind != SymbolKind.Namespace) { continue; }
+                if (s.ParentSymId != recvSymId) {
+                    string full = snap.Interner.Get(s.FullNameId);
+                    if (!full.StartsWith(nsPrefix)) { continue; }
+                    string rest = full.Substring(nsPrefix.Length);
+                    if (rest.Contains(".")) { continue; }
+                }
+                string label = snap.Interner.Get(s.NameId);
+                this.TryAddCompletionItem(snap, label, sid, prefixLower, seen, items);
+            }
+            return;
+        }
+
+        if (recvTypeId <= 0 || snap.Sema.Types.IsError(recvTypeId)) {
+            return;
+        }
+
+        SemaType ti = snap.Sema.Types.GetType(recvTypeId);
+        bool isStaticAccess = false;
+        if (recvSymId > 0 && snap.Sema.Symbols.GetSymbol(recvSymId).IsTypeSymbol()) {
+            isStaticAccess = true;
+        }
+
+        // Built-in Nullable<T> members.
+        if (ti.Kind == TypeKind.Nullable) {
+            this.TryAddSimpleCompletion("HasValue", 10, "bool", prefixLower, seen, items);
+            this.TryAddSimpleCompletion("Value", 10, snap.Sema.Types.FormatType(ti.ElemTypeId, snap.Sema.Symbols, snap.Interner), prefixLower, seen, items);
+            this.TryAddSimpleCompletion("GetValueOrDefault", 2, snap.Sema.Types.FormatType(ti.ElemTypeId, snap.Sema.Symbols, snap.Interner) + "()", prefixLower, seen, items);
+            recvTypeId = ti.ElemTypeId;
+            ti = snap.Sema.Types.GetType(recvTypeId);
+        }
+
+        // Built-in Array / String ABI properties.
+        if (ti.Kind == TypeKind.Array) {
+            this.TryAddSimpleCompletion("Length", 10, "int", prefixLower, seen, items);
+            this.TryAddSimpleCompletion("LongLength", 10, "long", prefixLower, seen, items);
+        } else if (ti.Kind == TypeKind.String) {
+            this.TryAddSimpleCompletion("Length", 10, "int", prefixLower, seen, items);
+        }
+
+        int ownerSymId = this.ResolveOwnerTypeSym(snap, recvTypeId);
+        if (ownerSymId <= 0) { return; }
+
+        List<int> ownerTpSyms = null;
+        List<int> ownerTpArgs = null;
+        if (ti.Kind == TypeKind.GenericInst) {
+            ownerTpSyms = snap.Sema.Symbols.GetTypeParamList(ownerSymId);
+            ownerTpArgs = snap.Sema.Types.GetTypeArgs(recvTypeId);
+        }
+
+        // Walk owner type + inherited base classes (+ base interfaces if interface).
+        this.AddTypeMembersRecursive(snap, ownerSymId, isStaticAccess, ownerTpSyms, ownerTpArgs, prefixLower, seen, items, 0);
+    }
+
+    private void AddTypeMembersRecursive(
+        WorkspaceSnapshot snap,
+        int typeSymId,
+        bool staticOnly,
+        List<int> tpSyms,
+        List<int> tpArgs,
+        string prefixLower,
+        HashSet<string> seen,
+        JsonValue items,
+        int depth
+    ) {
+        if (typeSymId <= 0 || depth >= 32) { return; }
+        Symbol ts = snap.Sema.Symbols.GetSymbol(typeSymId);
+        if (!ts.IsValid()) { return; }
+
+        int mCount = snap.Sema.Symbols.GetMemberCount(typeSymId);
+        for (int i = 0; i < mCount; i = i + 1) {
+            int mid = snap.Sema.Symbols.GetMember(typeSymId, i);
+            Symbol ms = snap.Sema.Symbols.GetSymbol(mid);
+            if (!ms.IsValid()) { continue; }
+            if (ms.Kind == SymbolKind.Ctor || ms.Kind == SymbolKind.Dtor) { continue; }
+            if (ms.NameId <= 0) { continue; }
+            string name = snap.Interner.Get(ms.NameId);
+            if (name == "this[]" || name.Length == 0) { continue; }
+
+            if (staticOnly) {
+                if (!ms.IsStatic() && ms.Kind != SymbolKind.EnumMember && !ms.IsTypeSymbol()) {
+                    continue;
+                }
+            } else {
+                if (ms.IsStatic() && ms.Kind != SymbolKind.EnumMember) {
+                    continue;
+                }
+            }
+
+            if (!LspAnalyzer.MatchesPrefix(name, prefixLower)) { continue; }
+            string dedupKey = name + ":" + Convert.ToString((int)ms.Kind);
+            if (!seen.Add(dedupKey)) { continue; }
+
+            JsonValue item = JsonValue.Object();
+            item.SetString("label", name);
+            item.SetInt("kind", LspAnalyzer.SymbolToCompletionKind(ms.Kind, ms.Flags));
+            string detail = this.FormatMemberCompletionDetail(snap, mid, tpSyms, tpArgs);
+            if (detail.Length > 0) {
+                item.SetString("detail", detail);
+            }
+            items.Add(item);
+        }
+
+        if (ts.BaseSymId > 0) {
+            this.AddTypeMembersRecursive(snap, ts.BaseSymId, staticOnly, null, null, prefixLower, seen, items, depth + 1);
+        }
+        if (ts.Kind == SymbolKind.Interface) {
+            int iCount = snap.Sema.Symbols.GetInterfaceCount(typeSymId);
+            for (int i = 0; i < iCount; i = i + 1) {
+                int itId = snap.Sema.Symbols.GetInterface(typeSymId, i);
+                int iSym = snap.Sema.Types.GetType(itId).SymId;
+                if (iSym > 0) {
+                    this.AddTypeMembersRecursive(snap, iSym, staticOnly, null, null, prefixLower, seen, items, depth + 1);
+                }
+            }
+        }
+    }
+
+    private void CollectScopeAndWorkspaceCompletions(
+        WorkspaceSnapshot snap,
+        int fileId,
+        int offset,
+        string prefixLower,
+        JsonValue items
+    ) {
+        HashSet<string> seen = new HashSet<string>();
+
+        // 1. In-scope parameters and local variables declared before cursor in enclosing callable.
+        int unitId = snap.GetUnitId(fileId);
+        if (unitId >= 0) {
+            this.CollectLocalsInEnclosingCallable(snap, unitId, fileId, offset, prefixLower, seen, items);
+        }
+
+        // 2. Members of enclosing type (and base classes).
+        int encTypeSym = this.FindEnclosingTypeSym(snap, fileId, offset);
+        if (encTypeSym > 0) {
+            this.AddTypeMembersRecursive(snap, encTypeSym, false, null, null, prefixLower, seen, items, 0);
+            this.AddTypeMembersRecursive(snap, encTypeSym, true, null, null, prefixLower, seen, items, 0);
+        }
+
+        // 3. Workspace types and namespaces.
+        int totalSyms = snap.Sema.Symbols.SymbolCount();
+        for (int sid = 1; sid < totalSyms; sid = sid + 1) {
+            Symbol s = snap.Sema.Symbols.GetSymbol(sid);
+            if (!s.IsValid()) { continue; }
+            if (!s.IsTypeSymbol() && s.Kind != SymbolKind.Namespace) { continue; }
+            if (s.Kind == SymbolKind.TypeParam) { continue; }
+            string label = snap.Interner.Get(s.NameId);
+            this.TryAddCompletionItem(snap, label, sid, prefixLower, seen, items);
+        }
+
+        // 4. Zan keywords & built-in primitive types.
+        this.AddKeywordCompletions(prefixLower, seen, items);
+    }
+
+    private void CollectLocalsInEnclosingCallable(
+        WorkspaceSnapshot snap,
+        int nodeId,
+        int fileId,
+        int offset,
+        string prefixLower,
+        HashSet<string> seen,
+        JsonValue items
+    ) {
+        if (nodeId < 0 || nodeId >= snap.Arena.NodeCount()) { return; }
+        AstNode n = snap.Arena.GetNode(nodeId);
+
+        if (n.Span.IsValid() && n.Span.FileId == fileId) {
+            if (offset < n.Span.Start || offset > n.Span.End()) {
+                return;
+            }
+        }
+
+        if (n.Kind == AstKind.MethodDecl || n.Kind == AstKind.CtorDecl || n.Kind == AstKind.OperatorDecl || n.Kind == AstKind.LambdaExpr) {
+            // Parameters of this callable.
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                int pid = snap.Arena.GetChild(nodeId, i);
+                int psym = snap.Sema.GetNodeSymbol(pid);
+                AstNode pn = snap.Arena.GetNode(pid);
+                string pname = snap.Interner.Get(pn.NameId);
+                if (psym > 0) {
+                    this.TryAddCompletionItem(snap, pname, psym, prefixLower, seen, items);
+                } else if (pname.Length > 0) {
+                    this.TryAddSimpleCompletion(pname, 6, "parameter", prefixLower, seen, items);
+                }
+            }
+            // Local variables inside body declared before offset.
+            if (n.B >= 0) {
+                this.CollectLocalsInBlock(snap, n.B, fileId, offset, prefixLower, seen, items);
+            }
+            return;
+        }
+
+        if (n.A >= 0 && n.Kind != AstKind.Unit) {
+            this.CollectLocalsInEnclosingCallable(snap, n.A, fileId, offset, prefixLower, seen, items);
+        }
+        if (n.B >= 0) {
+            this.CollectLocalsInEnclosingCallable(snap, n.B, fileId, offset, prefixLower, seen, items);
+        }
+        if (n.C >= 0) {
+            this.CollectLocalsInEnclosingCallable(snap, n.C, fileId, offset, prefixLower, seen, items);
+        }
+        if (n.D >= 0) {
+            this.CollectLocalsInEnclosingCallable(snap, n.D, fileId, offset, prefixLower, seen, items);
+        }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.CollectLocalsInEnclosingCallable(snap, snap.Arena.GetChild(nodeId, i), fileId, offset, prefixLower, seen, items);
+        }
+    }
+
+    private void CollectLocalsInBlock(
+        WorkspaceSnapshot snap,
+        int nodeId,
+        int fileId,
+        int offset,
+        string prefixLower,
+        HashSet<string> seen,
+        JsonValue items
+    ) {
+        if (nodeId < 0 || nodeId >= snap.Arena.NodeCount()) { return; }
+        AstNode n = snap.Arena.GetNode(nodeId);
+        if (n.Span.IsValid() && n.Span.FileId == fileId && n.Span.Start > offset) {
+            return;
+        }
+
+        if (n.Kind == AstKind.VarDecl || n.Kind == AstKind.ForeachStmt) {
+            string vname = snap.Interner.Get(n.NameId);
+            int vsym = snap.Sema.GetNodeSymbol(nodeId);
+            if (vsym > 0) {
+                this.TryAddCompletionItem(snap, vname, vsym, prefixLower, seen, items);
+            } else if (vname.Length > 0) {
+                this.TryAddSimpleCompletion(vname, 6, "local", prefixLower, seen, items);
+            }
+        }
+
+        if (n.Kind == AstKind.Block) {
+            if (n.Span.IsValid() && offset > n.Span.End()) { return; }
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                this.CollectLocalsInBlock(snap, snap.Arena.GetChild(nodeId, i), fileId, offset, prefixLower, seen, items);
+            }
+            return;
+        }
+
+        if (n.Span.IsValid() && offset <= n.Span.End()) {
+            if (n.A >= 0 && n.Kind != AstKind.Unit) { this.CollectLocalsInBlock(snap, n.A, fileId, offset, prefixLower, seen, items); }
+            if (n.B >= 0) { this.CollectLocalsInBlock(snap, n.B, fileId, offset, prefixLower, seen, items); }
+            if (n.C >= 0) { this.CollectLocalsInBlock(snap, n.C, fileId, offset, prefixLower, seen, items); }
+            if (n.D >= 0) { this.CollectLocalsInBlock(snap, n.D, fileId, offset, prefixLower, seen, items); }
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                this.CollectLocalsInBlock(snap, snap.Arena.GetChild(nodeId, i), fileId, offset, prefixLower, seen, items);
+            }
+        }
+    }
+
+    private void AddKeywordCompletions(string prefixLower, HashSet<string> seen, JsonValue items) {
+        string[] keywords = new string[] {
+            "public", "private", "protected", "internal", "static", "virtual", "override",
+            "abstract", "sealed", "readonly", "const", "async", "await", "extern", "partial",
+            "class", "struct", "interface", "enum", "delegate", "namespace", "using",
+            "void", "bool", "byte", "sbyte", "short", "ushort", "int", "uint", "long", "ulong",
+            "nint", "nuint", "float", "double", "decimal", "char", "string", "object", "var",
+            "if", "else", "for", "foreach", "while", "do", "switch", "case", "default",
+            "return", "break", "continue", "throw", "try", "catch", "finally", "defer",
+            "new", "this", "base", "true", "false", "null", "ref", "out", "in", "is", "as",
+            "typeof", "sizeof", "nameof", "lock", "unsafe", "fixed"
+        };
+        for (int i = 0; i < keywords.Length; i = i + 1) {
+            this.TryAddSimpleCompletion(keywords[i], 14, "keyword", prefixLower, seen, items);
+        }
+    }
+
+    // ---- Symbol Resolution & Formatting Helpers ----
+
+    private int ResolveSymbolFromChain(WorkspaceSnapshot snap, int fileId, List<int> chain) {
+        if (chain == null || chain.Count == 0 || snap.Sema == null) { return 0; }
+        int leafId = chain[chain.Count - 1];
+        int symId = snap.Sema.GetNodeSymbol(leafId);
+        if (symId > 0) { return symId; }
+
+        AstNode leaf = snap.Arena.GetNode(leafId);
+        int parentId = chain.Count >= 2 ? chain[chain.Count - 2] : -1;
+
+        // Unqualified method call `Foo(x)` records callee symbol on parent Call node.
+        if (leaf.Kind == AstKind.Ident && parentId >= 0) {
+            AstNode parent = snap.Arena.GetNode(parentId);
+            if (parent.Kind == AstKind.Call && parent.A == leafId) {
+                int callSym = snap.Sema.GetNodeSymbol(parentId);
+                if (callSym > 0) { return callSym; }
+            }
+        }
+
+        // TypeNamed reference (e.g. variable type, return type, `new Foo()`, base class).
+        if (leaf.Kind == AstKind.TypeNamed || leaf.Kind == AstKind.TypeGeneric) {
+            if (parentId >= 0) {
+                AstNode parent = snap.Arena.GetNode(parentId);
+                if (parent.Kind == AstKind.NewObj && parent.A == leafId) {
+                    int newTypeId = snap.Sema.GetNodeType(parentId);
+                    int tSym = this.ResolveOwnerTypeSym(snap, newTypeId);
+                    if (tSym > 0) { return tSym; }
+                }
+                if ((parent.Kind == AstKind.VarDecl || parent.Kind == AstKind.FieldDecl ||
+                     parent.Kind == AstKind.ParamDecl || parent.Kind == AstKind.PropertyDecl) && parent.A == leafId) {
+                    int pType = snap.Sema.GetNodeType(parentId);
+                    int tSym = this.ResolveOwnerTypeSym(snap, pType);
+                    if (tSym > 0) { return tSym; }
+                }
+            }
+            if (leaf.NameId > 0) {
+                int resolved = this.ResolveTypeNameFallback(snap, fileId, leaf.NameId);
+                if (resolved > 0) { return resolved; }
+            }
+        }
+
+        // If leaf is a generic type name inside TypeGeneric (`List<Foo>` -> `List`).
+        if (parentId >= 0) {
+            int parentSym = snap.Sema.GetNodeSymbol(parentId);
+            if (parentSym > 0 && leaf.Kind == AstKind.TypeNamed) {
+                return parentSym;
+            }
+        }
+
+        return 0;
+    }
+
+    private int ResolveTypeNameFallback(WorkspaceSnapshot snap, int fileId, int nameId) {
+        if (nameId <= 0 || snap.Sema == null) { return 0; }
+        int direct = snap.Sema.Symbols.LookupFullName(nameId);
+        if (direct > 0 && snap.Sema.Symbols.GetSymbol(direct).IsTypeSymbol()) {
+            return direct;
+        }
+
+        string nameText = snap.Interner.Get(nameId);
+        if (nameText.Length == 0) { return 0; }
+
+        // Check current file's namespace and using directives.
+        int unitId = snap.GetUnitId(fileId);
+        if (unitId >= 0) {
+            AstNode unit = snap.Arena.GetNode(unitId);
+            for (int i = 0; i < unit.ListLen; i = i + 1) {
+                AstNode cn = snap.Arena.GetNode(snap.Arena.GetChild(unitId, i));
+                if (cn.Kind == AstKind.Namespace || cn.Kind == AstKind.Using) {
+                    string prefix = snap.Interner.Get(cn.NameId);
+                    if (prefix.Length > 0) {
+                        int qid = snap.Interner.Intern(prefix + "." + nameText);
+                        int found = snap.Sema.Symbols.LookupFullName(qid);
+                        if (found > 0 && snap.Sema.Symbols.GetSymbol(found).IsTypeSymbol()) {
+                            return found;
+                        }
+                    }
+                }
+            }
+        }
+
+        List<int> bucket = null;
+        if (snap.Sema.Symbols.GlobalByName.TryGetValue(nameId, out bucket) && bucket != null && bucket.Count > 0) {
+            for (int i = 0; i < bucket.Count; i = i + 1) {
+                if (snap.Sema.Symbols.GetSymbol(bucket[i]).IsTypeSymbol()) {
+                    return bucket[i];
+                }
+            }
+        }
+        return 0;
+    }
+
+    private int ResolveOwnerTypeSym(WorkspaceSnapshot snap, int typeId) {
+        if (typeId <= 0 || snap.Sema == null) { return 0; }
+        SemaType ti = snap.Sema.Types.GetType(typeId);
+        if (ti.Kind == TypeKind.Nullable || ti.Kind == TypeKind.Ref) {
+            ti = snap.Sema.Types.GetType(ti.ElemTypeId);
+        }
+        if (ti.SymId > 0) { return ti.SymId; }
+        if (ti.Kind == TypeKind.GenericInst) {
+            SemaType def = snap.Sema.Types.GetType(ti.ElemTypeId);
+            return def.SymId;
+        }
+        if (ti.Kind == TypeKind.String) {
+            return snap.Sema.Symbols.LookupFullName(snap.Interner.Intern("System.String"));
+        }
+        if (ti.Kind == TypeKind.Object) {
+            return snap.Sema.Symbols.LookupFullName(snap.Interner.Intern("System.Object"));
+        }
+        return 0;
+    }
+
+    private int FindEnclosingTypeSym(WorkspaceSnapshot snap, int fileId, int offset) {
+        List<int> chain = this.FindNodeChainAtOffset(snap, fileId, offset);
+        for (int i = chain.Count - 1; i >= 0; i = i - 1) {
+            AstNode n = snap.Arena.GetNode(chain[i]);
+            if (n.Kind == AstKind.ClassDecl || n.Kind == AstKind.StructDecl ||
+                n.Kind == AstKind.InterfaceDecl || n.Kind == AstKind.EnumDecl) {
+                int sym = snap.Sema.GetNodeSymbol(chain[i]);
+                if (sym > 0) { return sym; }
+            }
+        }
+        return 0;
+    }
+
+    private int ResolveIdentifierInContext(WorkspaceSnapshot snap, int fileId, int offset, string name) {
+        int nameId = snap.Interner.Intern(name);
+        if (nameId <= 0) { return 0; }
+
+        // Check local/param declarations inside the file before offset.
+        int symCount = snap.Sema.Symbols.SymbolCount();
+        int bestLocal = 0;
+        int bestStart = -1;
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            Symbol s = snap.Sema.Symbols.GetSymbol(sid);
+            if (!s.IsValid() || s.NameId != nameId) { continue; }
+            if ((s.Kind == SymbolKind.Local || s.Kind == SymbolKind.Param) && s.AstNodeId >= 0) {
+                AstNode dn = snap.Arena.GetNode(s.AstNodeId);
+                if (dn.Span.IsValid() && dn.Span.FileId == fileId && dn.Span.Start <= offset && dn.Span.Start >= bestStart) {
+                    bestStart = dn.Span.Start;
+                    bestLocal = sid;
+                }
+            }
+        }
+        if (bestLocal > 0) { return bestLocal; }
+
+        // Check enclosing type member.
+        int encType = this.FindEnclosingTypeSym(snap, fileId, offset);
+        if (encType > 0) {
+            int mem = snap.Sema.Symbols.LookupMember(encType, nameId);
+            if (mem > 0) { return mem; }
+        }
+
+        // Check type or namespace name.
+        int typeSym = this.ResolveTypeNameFallback(snap, fileId, nameId);
+        if (typeSym > 0) { return typeSym; }
+
+        int nsSym = snap.Sema.Symbols.LookupFullName(nameId);
+        if (nsSym > 0 && snap.Sema.Symbols.GetSymbol(nsSym).Kind == SymbolKind.Namespace) {
+            return nsSym;
+        }
+        return 0;
+    }
+
+    private string FormatSymbolSignature(WorkspaceSnapshot snap, int symId) {
+        Symbol s = snap.Sema.Symbols.GetSymbol(symId);
+        if (!s.IsValid()) { return ""; }
+
+        string name = snap.Interner.Get(s.NameId);
+        string fullName = s.FullNameId > 0 ? snap.Interner.Get(s.FullNameId) : name;
+        string mods = LspAnalyzer.FormatModifiers(s.Flags);
+
+        switch (s.Kind) {
+            case SymbolKind.Namespace:
+                return "namespace " + fullName;
+            case SymbolKind.Class:
+            case SymbolKind.Struct:
+            case SymbolKind.Interface:
+            case SymbolKind.Enum: {
+                string kw = "class";
+                if (s.Kind == SymbolKind.Struct) { kw = "struct"; }
+                else if (s.Kind == SymbolKind.Interface) { kw = "interface"; }
+                else if (s.Kind == SymbolKind.Enum) { kw = "enum"; }
+                StringBuilder sb = new StringBuilder();
+                if (mods.Length > 0) { sb.Append(mods); sb.Append(" "); }
+                sb.Append(kw);
+                sb.Append(" ");
+                sb.Append(fullName);
+                int tpCount = snap.Sema.Symbols.GetTypeParamCount(symId);
+                if (tpCount > 0) {
+                    sb.Append("<");
+                    for (int i = 0; i < tpCount; i = i + 1) {
+                        if (i > 0) { sb.Append(", "); }
+                        Symbol tp = snap.Sema.Symbols.GetSymbol(snap.Sema.Symbols.GetTypeParam(symId, i));
+                        sb.Append(snap.Interner.Get(tp.NameId));
+                    }
+                    sb.Append(">");
+                }
+                if (s.BaseSymId > 0) {
+                    sb.Append(" : ");
+                    Symbol bs = snap.Sema.Symbols.GetSymbol(s.BaseSymId);
+                    sb.Append(snap.Interner.Get(bs.NameId));
+                }
+                return sb.ToString();
+            }
+            case SymbolKind.Method:
+            case SymbolKind.Ctor: {
+                StringBuilder sb = new StringBuilder();
+                sb.Append(s.Kind == SymbolKind.Ctor ? "(constructor) " : "(method) ");
+                if (mods.Length > 0) { sb.Append(mods); sb.Append(" "); }
+                if (s.Kind == SymbolKind.Method) {
+                    SemaType fti = snap.Sema.Types.GetType(s.TypeId);
+                    int retId = fti.Kind == TypeKind.Func ? fti.ElemTypeId : s.TypeId;
+                    sb.Append(snap.Sema.Types.FormatType(retId, snap.Sema.Symbols, snap.Interner));
+                    sb.Append(" ");
+                }
+                if (s.ParentSymId > 0) {
+                    Symbol parent = snap.Sema.Symbols.GetSymbol(s.ParentSymId);
+                    if (parent.IsValid() && parent.NameId > 0) {
+                        sb.Append(snap.Interner.Get(parent.NameId));
+                        sb.Append(".");
+                    }
+                }
+                sb.Append(name);
+                sb.Append("(");
+                int pCount = snap.Sema.Symbols.GetParamCount(symId);
+                for (int i = 0; i < pCount; i = i + 1) {
+                    if (i > 0) { sb.Append(", "); }
+                    Symbol p = snap.Sema.Symbols.GetSymbol(snap.Sema.Symbols.GetParam(symId, i));
+                    sb.Append(snap.Sema.Types.FormatType(p.TypeId, snap.Sema.Symbols, snap.Interner));
+                    sb.Append(" ");
+                    sb.Append(snap.Interner.Get(p.NameId));
+                }
+                sb.Append(")");
+                return sb.ToString();
+            }
+            case SymbolKind.Field:
+            case SymbolKind.Property:
+            case SymbolKind.EnumMember: {
+                StringBuilder sb = new StringBuilder();
+                if (s.Kind == SymbolKind.Field) { sb.Append("(field) "); }
+                else if (s.Kind == SymbolKind.Property) { sb.Append("(property) "); }
+                else { sb.Append("(enum member) "); }
+                if (mods.Length > 0) { sb.Append(mods); sb.Append(" "); }
+                if (s.TypeId > 0) {
+                    sb.Append(snap.Sema.Types.FormatType(s.TypeId, snap.Sema.Symbols, snap.Interner));
+                    sb.Append(" ");
+                }
+                if (s.ParentSymId > 0) {
+                    Symbol parent = snap.Sema.Symbols.GetSymbol(s.ParentSymId);
+                    if (parent.IsValid() && parent.NameId > 0) {
+                        sb.Append(snap.Interner.Get(parent.NameId));
+                        sb.Append(".");
+                    }
+                }
+                sb.Append(name);
+                return sb.ToString();
+            }
+            case SymbolKind.Param:
+                return "(parameter) " + snap.Sema.Types.FormatType(s.TypeId, snap.Sema.Symbols, snap.Interner) + " " + name;
+            case SymbolKind.Local:
+                return "(local) " + snap.Sema.Types.FormatType(s.TypeId, snap.Sema.Symbols, snap.Interner) + " " + name;
+            case SymbolKind.Delegate:
+                return "(delegate) " + fullName;
+            case SymbolKind.TypeParam:
+                return "(type parameter) " + name;
+            default:
+                return fullName;
+        }
+    }
+
+    private string FormatDetailType(WorkspaceSnapshot snap, int symId) {
+        Symbol s = snap.Sema.Symbols.GetSymbol(symId);
+        if (!s.IsValid() || s.TypeId <= 0) { return ""; }
+        return snap.Sema.Types.FormatType(s.TypeId, snap.Sema.Symbols, snap.Interner);
+    }
+
+    private string FormatCallableDetail(WorkspaceSnapshot snap, int symId) {
+        Symbol s = snap.Sema.Symbols.GetSymbol(symId);
+        if (!s.IsValid()) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        sb.Append("(");
+        int pCount = snap.Sema.Symbols.GetParamCount(symId);
+        for (int i = 0; i < pCount; i = i + 1) {
+            if (i > 0) { sb.Append(", "); }
+            Symbol p = snap.Sema.Symbols.GetSymbol(snap.Sema.Symbols.GetParam(symId, i));
+            sb.Append(snap.Sema.Types.FormatType(p.TypeId, snap.Sema.Symbols, snap.Interner));
+            sb.Append(" ");
+            sb.Append(snap.Interner.Get(p.NameId));
+        }
+        sb.Append(")");
+        if (s.Kind == SymbolKind.Method) {
+            SemaType fti = snap.Sema.Types.GetType(s.TypeId);
+            int retId = fti.Kind == TypeKind.Func ? fti.ElemTypeId : s.TypeId;
+            if (retId > 0) {
+                sb.Append(" -> ");
+                sb.Append(snap.Sema.Types.FormatType(retId, snap.Sema.Symbols, snap.Interner));
+            }
+        }
+        return sb.ToString();
+    }
+
+    private string FormatMemberCompletionDetail(WorkspaceSnapshot snap, int symId, List<int> tpSyms, List<int> tpArgs) {
+        Symbol s = snap.Sema.Symbols.GetSymbol(symId);
+        if (!s.IsValid()) { return ""; }
+        if (s.Kind == SymbolKind.Method) {
+            SemaType fti = snap.Sema.Types.GetType(s.TypeId);
+            int retId = fti.Kind == TypeKind.Func ? fti.ElemTypeId : s.TypeId;
+            if (tpSyms != null && tpArgs != null) {
+                retId = snap.Sema.Types.SubstituteType(retId, tpSyms, tpArgs);
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.Append(snap.Sema.Types.FormatType(retId, snap.Sema.Symbols, snap.Interner));
+            sb.Append(" ");
+            sb.Append(snap.Interner.Get(s.NameId));
+            sb.Append("(");
+            int pCount = snap.Sema.Symbols.GetParamCount(symId);
+            for (int i = 0; i < pCount; i = i + 1) {
+                if (i > 0) { sb.Append(", "); }
+                Symbol p = snap.Sema.Symbols.GetSymbol(snap.Sema.Symbols.GetParam(symId, i));
+                int pt = (tpSyms != null && tpArgs != null) ? snap.Sema.Types.SubstituteType(p.TypeId, tpSyms, tpArgs) : p.TypeId;
+                sb.Append(snap.Sema.Types.FormatType(pt, snap.Sema.Symbols, snap.Interner));
+                sb.Append(" ");
+                sb.Append(snap.Interner.Get(p.NameId));
+            }
+            sb.Append(")");
+            return sb.ToString();
+        }
+        int tid = s.TypeId;
+        if (tpSyms != null && tpArgs != null) {
+            tid = snap.Sema.Types.SubstituteType(tid, tpSyms, tpArgs);
+        }
+        return tid > 0 ? snap.Sema.Types.FormatType(tid, snap.Sema.Symbols, snap.Interner) : "";
+    }
+
+    private void TryAddCompletionItem(
+        WorkspaceSnapshot snap,
+        string label,
+        int symId,
+        string prefixLower,
+        HashSet<string> seen,
+        JsonValue items
+    ) {
+        if (label == null || label.Length == 0) { return; }
+        if (!LspAnalyzer.MatchesPrefix(label, prefixLower)) { return; }
+        Symbol s = snap.Sema.Symbols.GetSymbol(symId);
+        string key = label + ":" + Convert.ToString((int)s.Kind);
+        if (!seen.Add(key)) { return; }
+
+        JsonValue item = JsonValue.Object();
+        item.SetString("label", label);
+        item.SetInt("kind", LspAnalyzer.SymbolToCompletionKind(s.Kind, s.Flags));
+        string detail = this.FormatMemberCompletionDetail(snap, symId, null, null);
+        if (detail.Length == 0 && s.FullNameId > 0) {
+            detail = snap.Interner.Get(s.FullNameId);
+        }
+        if (detail.Length > 0) {
+            item.SetString("detail", detail);
+        }
+        items.Add(item);
+    }
+
+    private void TryAddSimpleCompletion(
+        string label,
+        int kind,
+        string detail,
+        string prefixLower,
+        HashSet<string> seen,
+        JsonValue items
+    ) {
+        if (label == null || label.Length == 0) { return; }
+        if (!LspAnalyzer.MatchesPrefix(label, prefixLower)) { return; }
+        if (!seen.Add(label + ":" + Convert.ToString(kind))) { return; }
+
+        JsonValue item = JsonValue.Object();
+        item.SetString("label", label);
+        item.SetInt("kind", kind);
+        if (detail != null && detail.Length > 0) {
+            item.SetString("detail", detail);
+        }
+        items.Add(item);
+    }
+
+    // ---- Static Utilities ----
+
+    private static int SymbolToCompletionKind(SymbolKind kind, int flags) {
+        switch (kind) {
+            case SymbolKind.Method: return 2;
+            case SymbolKind.Ctor: return 4;
+            case SymbolKind.Field: return (flags & AstFlags.Const()) != 0 ? 21 : 5;
+            case SymbolKind.Local:
+            case SymbolKind.Param: return 6;
+            case SymbolKind.Class: return 7;
+            case SymbolKind.Interface: return 8;
+            case SymbolKind.Namespace: return 9;
+            case SymbolKind.Property: return 10;
+            case SymbolKind.Enum: return 13;
+            case SymbolKind.EnumMember: return 20;
+            case SymbolKind.Struct: return 22;
+            case SymbolKind.TypeParam: return 25;
+            case SymbolKind.Delegate: return 7;
+            default: return 1;
+        }
+    }
+
+    private static string FormatModifiers(int flags) {
+        StringBuilder sb = new StringBuilder();
+        if ((flags & AstFlags.Public()) != 0) { LspAnalyzer.AppendWord(sb, "public"); }
+        else if ((flags & AstFlags.Private()) != 0) { LspAnalyzer.AppendWord(sb, "private"); }
+        else if ((flags & AstFlags.Protected()) != 0) { LspAnalyzer.AppendWord(sb, "protected"); }
+        else if ((flags & AstFlags.Internal()) != 0) { LspAnalyzer.AppendWord(sb, "internal"); }
+        if ((flags & AstFlags.Static()) != 0) { LspAnalyzer.AppendWord(sb, "static"); }
+        if ((flags & AstFlags.Abstract()) != 0) { LspAnalyzer.AppendWord(sb, "abstract"); }
+        if ((flags & AstFlags.Virtual()) != 0) { LspAnalyzer.AppendWord(sb, "virtual"); }
+        if ((flags & AstFlags.Override()) != 0) { LspAnalyzer.AppendWord(sb, "override"); }
+        if ((flags & AstFlags.Sealed()) != 0) { LspAnalyzer.AppendWord(sb, "sealed"); }
+        if ((flags & AstFlags.Async()) != 0) { LspAnalyzer.AppendWord(sb, "async"); }
+        if ((flags & AstFlags.Readonly()) != 0) { LspAnalyzer.AppendWord(sb, "readonly"); }
+        if ((flags & AstFlags.Const()) != 0) { LspAnalyzer.AppendWord(sb, "const"); }
+        return sb.ToString();
+    }
+
+    private static void AppendWord(StringBuilder sb, string word) {
+        if (sb.Length > 0) { sb.Append(" "); }
+        sb.Append(word);
+    }
+
+    private static bool MatchesPrefix(string label, string prefixLower) {
+        if (prefixLower == null || prefixLower.Length == 0) { return true; }
+        if (label == null || label.Length < prefixLower.Length) { return false; }
+        return label.ToLower().StartsWith(prefixLower);
+    }
+
+    private static bool IsIdentChar(int b) {
+        return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b >= 128;
+    }
+
+    // Locates the exact identifier sub-span of `name` within the header of `declSpan`.
+    public static SourceSpan FindNameSpan(SourceFile sf, SourceSpan declSpan, string name) {
+        if (sf == null || !declSpan.IsValid() || name == null || name.Length == 0) {
+            return declSpan;
+        }
+        int start = declSpan.Start;
+        int end = declSpan.End();
+        if (start < 0) { start = 0; }
+        if (end > sf.Text.Length) { end = sf.Text.Length; }
+
+        // Limit search to declaration header (before body '{' or '=').
+        int headerEnd = end;
+        for (int i = start; i < end; i = i + 1) {
+            int b = sf.Text[i] & 255;
+            if (b == 123 || b == 61) { // '{' or '='
+                headerEnd = i;
+                break;
+            }
+        }
+
+        int nLen = name.Length;
+        int matchPos = -1;
+        for (int i = start; i + nLen <= headerEnd; i = i + 1) {
+            bool ok = true;
+            for (int k = 0; k < nLen; k = k + 1) {
+                if ((sf.Text[i + k] & 255) != (name[k] & 255)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) { continue; }
+            bool leftOk = (i == start) || !LspAnalyzer.IsIdentChar(sf.Text[i - 1] & 255);
+            bool rightOk = (i + nLen == headerEnd) || !LspAnalyzer.IsIdentChar(sf.Text[i + nLen] & 255);
+            if (leftOk && rightOk) {
+                matchPos = i;
+                // Keep scanning in case a return type shares a token before the member name;
+                // stop at '(' for callables so parameter names don't shadow the method name.
+                if (i + nLen < headerEnd && (sf.Text[i + nLen] & 255) == 40) {
+                    break;
+                }
+            }
+        }
+        if (matchPos >= 0) {
+            return new SourceSpan(declSpan.FileId, matchPos, nLen);
+        }
+        return declSpan;
+    }
+}

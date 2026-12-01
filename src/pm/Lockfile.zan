@@ -1,0 +1,187 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Platform;
+using System.Text;
+using Zan.Common;
+
+namespace Zan.Pm;
+
+// JSON lockfile (zan.lock) backed by Zan.Common.Json.
+public class Lockfile {
+    public const int CurrentLockVersion = 1;
+
+    public int LockVersion;
+    public string RootName;
+    public string RootVersion;
+    public List<LockedPackage> Packages;
+
+    public Lockfile() {
+        this.LockVersion = Lockfile.CurrentLockVersion;
+        this.RootName = "";
+        this.RootVersion = "";
+        this.Packages = new List<LockedPackage>();
+    }
+
+    public LockedPackage FindPackage(string name) {
+        for (int i = 0; i < this.Packages.Count; i = i + 1) {
+            if (this.Packages[i].Name == name) { return this.Packages[i]; }
+        }
+        return null;
+    }
+
+    public void UpsertPackage(LockedPackage pkg) {
+        if (pkg == null || pkg.Name.Length == 0) { return; }
+        for (int i = 0; i < this.Packages.Count; i = i + 1) {
+            if (this.Packages[i].Name == pkg.Name) {
+                this.Packages[i] = pkg;
+                return;
+            }
+        }
+        this.Packages.Add(pkg);
+    }
+
+    public void SortDeterministic() {
+        for (int i = 1; i < this.Packages.Count; i = i + 1) {
+            LockedPackage cur = this.Packages[i];
+            int j = i - 1;
+            while (j >= 0 && SemVer.CompareStrings(this.Packages[j].Name, cur.Name) > 0) {
+                this.Packages[j + 1] = this.Packages[j];
+                j = j - 1;
+            }
+            this.Packages[j + 1] = cur;
+        }
+        for (int p = 0; p < this.Packages.Count; p = p + 1) {
+            Lockfile.SortStringList(this.Packages[p].Dependencies);
+        }
+    }
+
+    public static void SortStringList(List<string> list) {
+        for (int i = 1; i < list.Count; i = i + 1) {
+            string cur = list[i];
+            int j = i - 1;
+            while (j >= 0 && SemVer.CompareStrings(list[j], cur) > 0) {
+                list[j + 1] = list[j];
+                j = j - 1;
+            }
+            list[j + 1] = cur;
+        }
+    }
+
+    public JsonValue ToJsonValue() {
+        this.SortDeterministic();
+        JsonValue root = JsonValue.Object();
+        root.SetInt("lockfileVersion", this.LockVersion);
+        if (this.RootName.Length > 0) { root.SetString("name", this.RootName); }
+        if (this.RootVersion.Length > 0) { root.SetString("version", this.RootVersion); }
+        JsonValue arr = JsonValue.Array();
+        for (int i = 0; i < this.Packages.Count; i = i + 1) {
+            arr.Add(this.Packages[i].ToJsonValue());
+        }
+        root.Set("packages", arr);
+        return root;
+    }
+
+    public string ToJson() {
+        return JsonWriter.WritePretty(this.ToJsonValue(), 2) + "\n";
+    }
+
+    public static bool TryParseJson(string text, out Lockfile lockfile, out string error) {
+        lockfile = null;
+        error = "";
+        JsonParseResult parsed = JsonParser.Parse(text);
+        if (!parsed.Ok || parsed.Value == null || !parsed.Value.IsObject()) {
+            error = parsed.Ok ? "lockfile JSON root must be an object"
+                              : ("lockfile JSON parse error at byte " + Convert.ToString(parsed.ErrorOffset) + ": " + parsed.ErrorMessage);
+            return false;
+        }
+        JsonValue root = parsed.Value;
+        Lockfile lf = new Lockfile();
+        JsonValue vLockVer = root.Get("lockfileVersion");
+        if (vLockVer != null && vLockVer.IsNumber()) {
+            lf.LockVersion = vLockVer.AsInt(1);
+        }
+        JsonValue vRootName = root.Get("name");
+        if (vRootName != null && vRootName.IsString()) {
+            lf.RootName = vRootName.AsString("");
+        }
+        JsonValue vRootVer = root.Get("version");
+        if (vRootVer != null && vRootVer.IsString()) {
+            lf.RootVersion = vRootVer.AsString("");
+        }
+
+        JsonValue pkgs = root.Get("packages");
+        if (pkgs == null || !pkgs.IsArray()) {
+            error = "lockfile is missing 'packages' array";
+            return false;
+        }
+        HashSet<string> seen = new HashSet<string>();
+        for (int i = 0; i < pkgs.Count(); i = i + 1) {
+            LockedPackage entry = null;
+            if (!LockedPackage.TryFromJsonValue(pkgs.At(i), out entry, out error)) {
+                return false;
+            }
+            if (!seen.Add(entry.Name)) {
+                error = "duplicate package '" + entry.Name + "' in lockfile";
+                return false;
+            }
+            lf.Packages.Add(entry);
+        }
+        lockfile = lf;
+        return true;
+    }
+
+    public static bool TryLoadFile(string path, out Lockfile lockfile, out string error) {
+        lockfile = null;
+        error = "";
+        if (path == null || path.Length == 0 || !File.Exists(path)) {
+            error = "lockfile not found: " + (path != null ? path : "");
+            return false;
+        }
+        string text = "";
+        try {
+            text = File.StripBom(File.ReadAllText(path));
+        } catch (IOException ex) {
+            error = "failed to read lockfile '" + path + "': " + ex.Message;
+            return false;
+        }
+        return Lockfile.TryParseJson(text, out lockfile, out error);
+    }
+
+    public bool SaveFile(string path, out string error) {
+        error = "";
+        if (path == null || path.Length == 0) {
+            error = "lockfile path is empty";
+            return false;
+        }
+        return Lockfile.WriteFileAtomic(path, this.ToJson(), out error);
+    }
+
+    public static bool WriteFileAtomic(string path, string content, out string error) {
+        error = "";
+        string dir = Path.GetDirectoryName(path);
+        if (dir != null && dir.Length > 0 && !Directory.ExistsOnDisk(dir)) {
+            Directory.CreateDirectory(dir);
+        }
+        string tmp = path + ".tmp." + Guid.New();
+        try {
+            File.WriteAllText(tmp, content);
+            if (File.Exists(path)) {
+                File.Delete(path);
+            }
+            Pal.FileSystem.Move(tmp, path, true);
+            if (!File.Exists(path)) {
+                error = "failed to finalize write to '" + path + "'";
+                if (File.Exists(tmp)) { File.Delete(tmp); }
+                return false;
+            }
+            return true;
+        } catch (IOException ex) {
+            error = "I/O error writing '" + path + "': " + ex.Message;
+            if (File.Exists(tmp)) {
+                try { File.Delete(tmp); } catch (IOException cleanupEx) { }
+            }
+            return false;
+        }
+    }
+}

@@ -1,0 +1,443 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Platform;
+using System.Text;
+using Zan.Common;
+
+namespace Zan.Pm;
+
+// Tracks why a dependency constraint was introduced for human-readable conflict traces.
+internal class ConstraintOrigin {
+    public string PackageName;
+    public string RawConstraint;
+    public VersionRange Range;
+    public string Chain;
+    public string LocalPath;
+    public string ResolvedLocalDir;
+
+    public ConstraintOrigin(string packageName, string rawConstraint, VersionRange range,
+                            string chain, string localPath, string resolvedLocalDir) {
+        this.PackageName = packageName;
+        this.RawConstraint = rawConstraint;
+        this.Range = range;
+        this.Chain = chain;
+        this.LocalPath = localPath;
+        this.ResolvedLocalDir = resolvedLocalDir;
+    }
+}
+
+// Backtracking transitive dependency solver with diamond resolution, cycle detection,
+// and human-readable conflict diagnostics.
+public class DependencySolver {
+    public const int MaxBacktrackSteps = 20000;
+
+    private PackageManifest rootManifest;
+    private bool includeDevDeps;
+    private string rootName;
+    private PackageRegistry registry;
+    private int steps;
+    private int bestFailureDepth;
+    private string bestError;
+    private List<string> bestTrace;
+
+    public static ResolutionResult Solve(PackageManifest root, string rootDir,
+                                         PackageRegistry registry, bool includeDev) {
+        ResolutionResult res = new ResolutionResult();
+        if (root == null) {
+            res.ErrorMessage = "root manifest is null";
+            return res;
+        }
+        string valErr = "";
+        if (!root.Validate(out valErr)) {
+            res.ErrorMessage = valErr;
+            return res;
+        }
+
+        DependencySolver solver = new DependencySolver();
+        solver.rootManifest = root;
+        solver.includeDevDeps = includeDev;
+        solver.rootName = root.Name;
+        solver.registry = registry != null ? registry : new PackageRegistry();
+        solver.steps = 0;
+        solver.bestFailureDepth = -1;
+        solver.bestError = "";
+        solver.bestTrace = new List<string>();
+
+        List<ConstraintOrigin> worklist = new List<ConstraintOrigin>();
+        string rootLabel = root.Name + "@" + root.Version;
+        string absRootDir = PackageRegistry.TryFullPath(rootDir != null && rootDir.Length > 0 ? rootDir : ".");
+
+        if (!solver.EnqueueSpecs(root.Dependencies, rootLabel, absRootDir, worklist, res)) {
+            return res;
+        }
+        if (includeDev) {
+            if (!solver.EnqueueSpecs(root.DevDependencies, rootLabel, absRootDir, worklist, res)) {
+                return res;
+            }
+        }
+
+        Dictionary<string, PackageRecord> chosen = new Dictionary<string, PackageRecord>();
+        Dictionary<string, List<ConstraintOrigin>> activeConstraints = new Dictionary<string, List<ConstraintOrigin>>();
+
+        if (!solver.Backtrack(worklist, 0, chosen, activeConstraints)) {
+            res.Success = false;
+            res.ErrorMessage = solver.bestError.Length > 0 ? solver.bestError : "dependency resolution failed";
+            res.ConflictTrace = solver.bestTrace;
+            return res;
+        }
+
+        res.Success = true;
+        res.Resolved = chosen;
+        res.TopoOrder = DependencySolver.ComputeTopologicalOrder(chosen);
+        return res;
+    }
+
+    private bool EnqueueSpecs(List<DependencySpec> specs, string chain, string baseDir,
+                              List<ConstraintOrigin> worklist, ResolutionResult failResult) {
+        for (int i = 0; i < specs.Count; i = i + 1) {
+            DependencySpec spec = specs[i];
+            VersionRange rng = null;
+            if (!VersionRange.TryParse(spec.Constraint, out rng)) {
+                failResult.ErrorMessage = "invalid version constraint '" + spec.Constraint
+                    + "' for dependency '" + spec.Name + "' in " + chain;
+                return false;
+            }
+            string resolvedLocalDir = "";
+            if (spec.IsLocalPath()) {
+                PackageRecord localRec = null;
+                string loadErr = "";
+                if (!this.registry.RegisterLocalPath(spec.Name, baseDir, spec.Path, out localRec, out loadErr)) {
+                    failResult.ErrorMessage = loadErr;
+                    failResult.ConflictTrace.Add(chain + " -> " + spec.Name + " (path: " + spec.Path + ")");
+                    return false;
+                }
+                resolvedLocalDir = localRec.LocalDir;
+            }
+            worklist.Add(new ConstraintOrigin(spec.Name, spec.Constraint, rng, chain, spec.Path, resolvedLocalDir));
+        }
+        return true;
+    }
+
+    private bool Backtrack(List<ConstraintOrigin> worklist, int idx,
+                           Dictionary<string, PackageRecord> chosen,
+                           Dictionary<string, List<ConstraintOrigin>> activeConstraints) {
+        if (this.steps >= DependencySolver.MaxBacktrackSteps) {
+            this.RecordFailure(idx, "dependency solver exceeded backtrack step limit ("
+                + Convert.ToString(DependencySolver.MaxBacktrackSteps) + ")", new List<string>());
+            return false;
+        }
+        this.steps = this.steps + 1;
+
+        if (idx >= worklist.Count) {
+            List<string> cyclePath = DependencySolver.DetectCycle(this.rootManifest, this.includeDevDeps, chosen);
+            if (cyclePath.Count > 0) {
+                List<string> trace = new List<string>();
+                trace.Add("  * Cycle path: " + DependencySolver.JoinPath(cyclePath));
+                this.RecordFailure(idx, "cyclic dependency detected: " + DependencySolver.JoinPath(cyclePath), trace);
+                return false;
+            }
+            return true;
+        }
+
+        ConstraintOrigin req = worklist[idx];
+        string pkg = req.PackageName;
+
+        if (pkg == this.rootName) {
+            List<string> trace = new List<string>();
+            trace.Add("Cycle: " + req.Chain + " -> " + pkg);
+            this.RecordFailure(idx, "cyclic dependency back to root package '" + pkg + "'", trace);
+            return false;
+        }
+
+        List<ConstraintOrigin> pkgConstraints = null;
+        if (!activeConstraints.TryGetValue(pkg, out pkgConstraints)) {
+            pkgConstraints = new List<ConstraintOrigin>();
+            activeConstraints[pkg] = pkgConstraints;
+        }
+        pkgConstraints.Add(req);
+
+        PackageRecord already = null;
+        if (chosen.TryGetValue(pkg, out already)) {
+            bool ok = req.Range.Satisfies(already.Version)
+                && (req.ResolvedLocalDir.Length == 0 || already.LocalDir == req.ResolvedLocalDir);
+            if (ok) {
+                if (this.Backtrack(worklist, idx + 1, chosen, activeConstraints)) {
+                    return true;
+                }
+            } else {
+                List<string> trace = this.BuildConflictTrace(pkg, pkgConstraints, already);
+                this.RecordFailure(idx, "version conflict on package '" + pkg + "'", trace);
+            }
+            pkgConstraints.RemoveAt(pkgConstraints.Count - 1);
+            return false;
+        }
+
+        List<PackageRecord> allCandidates = this.registry.GetCandidates(pkg);
+        if (allCandidates.Count == 0) {
+            List<string> trace = this.BuildConflictTrace(pkg, pkgConstraints, null);
+            this.RecordFailure(idx, "package '" + pkg + "' not found in workspace or registry", trace);
+            pkgConstraints.RemoveAt(pkgConstraints.Count - 1);
+            return false;
+        }
+
+        List<PackageRecord> matching = new List<PackageRecord>();
+        for (int i = 0; i < allCandidates.Count; i = i + 1) {
+            PackageRecord cand = allCandidates[i];
+            if (this.CandidateSatisfiesAll(cand, pkgConstraints)) {
+                matching.Add(cand);
+            }
+        }
+
+        if (matching.Count == 0) {
+            List<string> trace = this.BuildConflictTrace(pkg, pkgConstraints, null);
+            this.RecordFailure(idx, "no version of '" + pkg + "' satisfies all constraints", trace);
+            pkgConstraints.RemoveAt(pkgConstraints.Count - 1);
+            return false;
+        }
+
+        for (int i = 0; i < matching.Count; i = i + 1) {
+            PackageRecord cand = matching[i];
+            chosen[pkg] = cand;
+            int prevWorkCount = worklist.Count;
+            string nextChain = req.Chain + " -> " + cand.Name + "@" + cand.Version.ToString();
+            bool enqOk = true;
+            for (int d = 0; d < cand.Dependencies.Count; d = d + 1) {
+                DependencySpec dep = cand.Dependencies[d];
+                VersionRange depRange = null;
+                if (!VersionRange.TryParse(dep.Constraint, out depRange)) {
+                    List<string> tr = new List<string>();
+                    tr.Add(nextChain + " declares invalid constraint '" + dep.Constraint + "' for '" + dep.Name + "'");
+                    this.RecordFailure(idx + 1, "invalid transitive constraint on '" + dep.Name + "'", tr);
+                    enqOk = false;
+                    break;
+                }
+                string depLocalDir = "";
+                if (dep.IsLocalPath()) {
+                    PackageRecord localRec = null;
+                    string loadErr = "";
+                    if (!this.registry.RegisterLocalPath(dep.Name, cand.LocalDir, dep.Path, out localRec, out loadErr)) {
+                        List<string> tr = new List<string>();
+                        tr.Add(nextChain + " -> " + dep.Name + " (path: " + dep.Path + "): " + loadErr);
+                        this.RecordFailure(idx + 1, loadErr, tr);
+                        enqOk = false;
+                        break;
+                    }
+                    depLocalDir = localRec.LocalDir;
+                }
+                worklist.Add(new ConstraintOrigin(dep.Name, dep.Constraint, depRange, nextChain, dep.Path, depLocalDir));
+            }
+
+            if (enqOk && this.Backtrack(worklist, idx + 1, chosen, activeConstraints)) {
+                return true;
+            }
+
+            while (worklist.Count > prevWorkCount) {
+                worklist.RemoveAt(worklist.Count - 1);
+            }
+            chosen.Remove(pkg);
+        }
+
+        pkgConstraints.RemoveAt(pkgConstraints.Count - 1);
+        return false;
+    }
+
+    private bool CandidateSatisfiesAll(PackageRecord cand, List<ConstraintOrigin> constraints) {
+        for (int i = 0; i < constraints.Count; i = i + 1) {
+            ConstraintOrigin c = constraints[i];
+            if (!c.Range.Satisfies(cand.Version)) { return false; }
+            if (c.ResolvedLocalDir.Length > 0 && cand.LocalDir != c.ResolvedLocalDir) { return false; }
+        }
+        return true;
+    }
+
+    private void RecordFailure(int depth, string msg, List<string> trace) {
+        if (depth >= this.bestFailureDepth) {
+            this.bestFailureDepth = depth;
+            this.bestError = msg;
+            this.bestTrace = trace;
+        }
+    }
+
+    private List<string> BuildConflictTrace(string pkg, List<ConstraintOrigin> constraints, PackageRecord picked) {
+        List<string> lines = new List<string>();
+        for (int i = 0; i < constraints.Count; i = i + 1) {
+            ConstraintOrigin c = constraints[i];
+            string desc = "  - " + c.Chain + " requires " + pkg + " " + c.RawConstraint;
+            if (c.LocalPath.Length > 0) {
+                desc = desc + " (path: " + c.LocalPath + ")";
+            }
+            lines.Add(desc);
+        }
+        if (picked != null) {
+            lines.Add("  * Currently selected: " + pkg + "@" + picked.Version.ToString());
+        }
+        List<PackageRecord> avail = this.registry.GetCandidates(pkg);
+        if (avail.Count > 0) {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("  * Available versions: ");
+            for (int i = 0; i < avail.Count; i = i + 1) {
+                if (i > 0) { sb.Append(", "); }
+                sb.Append(avail[i].Version.ToString());
+            }
+            lines.Add(sb.ToString());
+        } else {
+            lines.Add("  * Available versions: (none)");
+        }
+        return lines;
+    }
+
+    // Three-color DFS cycle detection across root + resolved packages.
+    public static List<string> DetectCycle(PackageManifest root, bool includeDev,
+                                           Dictionary<string, PackageRecord> resolved) {
+        Dictionary<string, int> state = new Dictionary<string, int>(); // 0=unvisited, 1=visiting, 2=visited
+        List<string> stack = new List<string>();
+        List<string> cycle = new List<string>();
+
+        List<string> rootDeps = new List<string>();
+        for (int i = 0; i < root.Dependencies.Count; i = i + 1) {
+            rootDeps.Add(root.Dependencies[i].Name);
+        }
+        if (includeDev) {
+            for (int i = 0; i < root.DevDependencies.Count; i = i + 1) {
+                rootDeps.Add(root.DevDependencies[i].Name);
+            }
+        }
+
+        state[root.Name] = 1;
+        stack.Add(root.Name);
+        for (int i = 0; i < rootDeps.Count; i = i + 1) {
+            if (DependencySolver.DfsCycle(rootDeps[i], resolved, state, stack, cycle)) {
+                return cycle;
+            }
+        }
+        stack.RemoveAt(stack.Count - 1);
+        state[root.Name] = 2;
+        return cycle;
+    }
+
+    private static bool DfsCycle(string node, Dictionary<string, PackageRecord> resolved,
+                                 Dictionary<string, int> state, List<string> stack, List<string> cycleOut) {
+        int st = 0;
+        if (state.TryGetValue(node, out st)) {
+            if (st == 1) {
+                int startIdx = 0;
+                for (int i = 0; i < stack.Count; i = i + 1) {
+                    if (stack[i] == node) { startIdx = i; break; }
+                }
+                for (int i = startIdx; i < stack.Count; i = i + 1) {
+                    cycleOut.Add(stack[i]);
+                }
+                cycleOut.Add(node);
+                return true;
+            }
+            if (st == 2) { return false; }
+        }
+        state[node] = 1;
+        stack.Add(node);
+
+        PackageRecord rec = null;
+        if (resolved.TryGetValue(node, out rec)) {
+            for (int i = 0; i < rec.Dependencies.Count; i = i + 1) {
+                if (DependencySolver.DfsCycle(rec.Dependencies[i].Name, resolved, state, stack, cycleOut)) {
+                    return true;
+                }
+            }
+        }
+
+        stack.RemoveAt(stack.Count - 1);
+        state[node] = 2;
+        return false;
+    }
+
+    private static List<string> ComputeTopologicalOrder(Dictionary<string, PackageRecord> resolved) {
+        List<string> names = new List<string>();
+        foreach (string k in resolved.Keys) {
+            names.Add(k);
+        }
+        Lockfile.SortStringList(names);
+
+        HashSet<string> visited = new HashSet<string>();
+        List<string> order = new List<string>();
+        for (int i = 0; i < names.Count; i = i + 1) {
+            DependencySolver.TopoVisit(names[i], resolved, visited, order);
+        }
+        return order;
+    }
+
+    private static void TopoVisit(string name, Dictionary<string, PackageRecord> resolved,
+                                  HashSet<string> visited, List<string> order) {
+        if (!visited.Add(name)) { return; }
+        PackageRecord rec = null;
+        if (resolved.TryGetValue(name, out rec)) {
+            List<string> depNames = new List<string>();
+            for (int i = 0; i < rec.Dependencies.Count; i = i + 1) {
+                depNames.Add(rec.Dependencies[i].Name);
+            }
+            Lockfile.SortStringList(depNames);
+            for (int i = 0; i < depNames.Count; i = i + 1) {
+                if (resolved.ContainsKey(depNames[i])) {
+                    DependencySolver.TopoVisit(depNames[i], resolved, visited, order);
+                }
+            }
+        }
+        order.Add(name);
+    }
+
+    public static string JoinPath(List<string> items) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < items.Count; i = i + 1) {
+            if (i > 0) { sb.Append(" -> "); }
+            sb.Append(items[i]);
+        }
+        return sb.ToString();
+    }
+
+    // Formats a deterministic ASCII dependency tree with diamond deduplication markers.
+    public static List<string> FormatTree(PackageManifest root,
+                                          Dictionary<string, LockedPackage> lockedMap,
+                                          bool includeDev) {
+        List<string> lines = new List<string>();
+        lines.Add(root.Name + " v" + root.Version);
+        List<DependencySpec> topDeps = new List<DependencySpec>();
+        for (int i = 0; i < root.Dependencies.Count; i = i + 1) {
+            topDeps.Add(root.Dependencies[i]);
+        }
+        if (includeDev) {
+            for (int i = 0; i < root.DevDependencies.Count; i = i + 1) {
+                topDeps.Add(root.DevDependencies[i]);
+            }
+        }
+        HashSet<string> expanded = new HashSet<string>();
+        for (int i = 0; i < topDeps.Count; i = i + 1) {
+            bool isLast = i == topDeps.Count - 1;
+            DependencySolver.AppendTreeNode(topDeps[i].Name, topDeps[i].Constraint, topDeps[i].IsDev,
+                "", isLast, lockedMap, expanded, lines);
+        }
+        return lines;
+    }
+
+    private static void AppendTreeNode(string name, string constraint, bool isDev,
+                                       string prefix, bool isLast,
+                                       Dictionary<string, LockedPackage> lockedMap,
+                                       HashSet<string> expanded, List<string> lines) {
+        string branch = isLast ? "\\-- " : "|-- ";
+        LockedPackage lp = null;
+        bool hasLocked = lockedMap != null && lockedMap.TryGetValue(name, out lp);
+        string verText = hasLocked ? ("v" + lp.Version) : ("(" + constraint + ", unresolved)");
+        string suffix = isDev ? " [dev]" : "";
+        bool alreadyExpanded = hasLocked && !expanded.Add(name);
+        if (alreadyExpanded) { suffix = suffix + " (*)"; }
+        lines.Add(prefix + branch + name + " " + verText + suffix);
+
+        if (!hasLocked || alreadyExpanded || lp.Dependencies.Count == 0) { return; }
+        string childPrefix = prefix + (isLast ? "    " : "|   ");
+        for (int i = 0; i < lp.Dependencies.Count; i = i + 1) {
+            string depName = lp.Dependencies[i];
+            int atIdx = depName.IndexOf("@");
+            if (atIdx > 0) { depName = depName.Substring(0, atIdx); }
+            DependencySolver.AppendTreeNode(depName, "*", false, childPrefix,
+                i == lp.Dependencies.Count - 1, lockedMap, expanded, lines);
+        }
+    }
+}

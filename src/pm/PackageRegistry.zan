@@ -1,0 +1,236 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Platform;
+using System.Text;
+using Zan.Common;
+
+namespace Zan.Pm;
+
+// Multi-source package index supporting local directories, path dependencies, and JSON indices.
+public class PackageRegistry {
+    private Dictionary<string, List<PackageRecord>> byName;
+
+    public PackageRegistry() {
+        this.byName = new Dictionary<string, List<PackageRecord>>();
+    }
+
+    public void Register(PackageRecord record) {
+        if (record == null || record.Name.Length == 0 || record.Version == null) { return; }
+        List<PackageRecord> list = null;
+        if (!this.byName.TryGetValue(record.Name, out list)) {
+            list = new List<PackageRecord>();
+            this.byName[record.Name] = list;
+        }
+        string verStr = record.Version.ToString();
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i].Version.ToString() == verStr && list[i].LocalDir == record.LocalDir) {
+                list[i] = record;
+                return;
+            }
+        }
+        list.Add(record);
+        // Keep highest SemVer first for deterministic greedy preference before backtracking.
+        for (int i = list.Count - 1; i > 0; i = i - 1) {
+            if (list[i].Version.CompareTo(list[i - 1].Version) > 0) {
+                PackageRecord tmp = list[i];
+                list[i] = list[i - 1];
+                list[i - 1] = tmp;
+            } else {
+                break;
+            }
+        }
+    }
+
+    public List<PackageRecord> GetCandidates(string name) {
+        List<PackageRecord> list = null;
+        if (name != null && this.byName.TryGetValue(name, out list)) {
+            return list;
+        }
+        return new List<PackageRecord>();
+    }
+
+    public void DiscoverDirectory(string searchRoot) {
+        if (searchRoot == null || searchRoot.Length == 0 || !Directory.ExistsOnDisk(searchRoot)) {
+            return;
+        }
+        List<string> subDirs = Directory.GetDirectories(searchRoot);
+        Lockfile.SortStringList(subDirs);
+        for (int i = 0; i < subDirs.Count; i = i + 1) {
+            string sub = subDirs[i];
+            if (sub.StartsWith(".")) { continue; }
+            string fullDir = Path.Combine(searchRoot, sub);
+            this.TryRegisterDirectory(fullDir, "local:" + PackageRegistry.TryFullPath(fullDir), "");
+        }
+    }
+
+    public void DiscoverContentStore(ContentStore store) {
+        if (store == null) { return; }
+        string shaRoot = Path.Combine(store.ObjectsDir(), "sha256");
+        if (!Directory.ExistsOnDisk(shaRoot)) { return; }
+        List<string> shards = Directory.GetDirectories(shaRoot);
+        Lockfile.SortStringList(shards);
+        for (int i = 0; i < shards.Count; i = i + 1) {
+            string shardDir = Path.Combine(shaRoot, shards[i]);
+            List<string> objs = Directory.GetDirectories(shardDir);
+            Lockfile.SortStringList(objs);
+            for (int j = 0; j < objs.Count; j = j + 1) {
+                string hex = objs[j];
+                string objDir = Path.Combine(shardDir, hex);
+                if (hex.Length == 64 && File.Exists(Path.Combine(objDir, ".zan-complete"))) {
+                    this.TryRegisterDirectory(objDir, "store:sha256:" + hex, "sha256:" + hex);
+                }
+            }
+        }
+    }
+
+    private void TryRegisterDirectory(string fullDir, string sourceLabel, string integrity) {
+        string manifestPath = PackageManifest.ResolveManifestPath(fullDir);
+        if (!File.Exists(manifestPath)) { return; }
+        PackageManifest m = null;
+        string err = "";
+        if (!PackageManifest.TryLoadFile(manifestPath, out m, out err)) { return; }
+        SemVer ver = null;
+        if (m.Name.Length == 0 || !SemVer.TryParse(m.Version, out ver)) { return; }
+        string absDir = PackageRegistry.TryFullPath(fullDir);
+        PackageRecord rec = new PackageRecord(m.Name, ver, sourceLabel, absDir, integrity);
+        for (int d = 0; d < m.Dependencies.Count; d = d + 1) {
+            rec.Dependencies.Add(m.Dependencies[d]);
+        }
+        this.Register(rec);
+    }
+
+    public bool RegisterLocalPath(string expectedName, string baseDir, string relOrAbsPath,
+                                  out PackageRecord record, out string error) {
+        record = null;
+        error = "";
+        string combined = Path.IsPathRooted(relOrAbsPath)
+            ? relOrAbsPath
+            : Path.Combine(baseDir != null && baseDir.Length > 0 ? baseDir : ".", relOrAbsPath);
+        string absDir = PackageRegistry.TryFullPath(combined);
+        if (!Directory.ExistsOnDisk(absDir)) {
+            error = "local dependency path does not exist: '" + combined + "'";
+            return false;
+        }
+        string manifestPath = PackageManifest.ResolveManifestPath(absDir);
+        PackageManifest m = null;
+        if (!PackageManifest.TryLoadFile(manifestPath, out m, out error)) {
+            error = "failed to load local dependency at '" + absDir + "': " + error;
+            return false;
+        }
+        if (expectedName != null && expectedName.Length > 0 && m.Name != expectedName) {
+            error = "local dependency at '" + absDir + "' declares name '" + m.Name
+                + "', expected '" + expectedName + "'";
+            return false;
+        }
+        SemVer ver = null;
+        if (!SemVer.TryParse(m.Version, out ver)) {
+            error = "local dependency '" + m.Name + "' has invalid version '" + m.Version + "'";
+            return false;
+        }
+        PackageRecord rec = new PackageRecord(m.Name, ver, "path:" + relOrAbsPath, absDir, "");
+        for (int i = 0; i < m.Dependencies.Count; i = i + 1) {
+            rec.Dependencies.Add(m.Dependencies[i]);
+        }
+        this.Register(rec);
+        record = rec;
+        return true;
+    }
+
+    public bool LoadIndexFile(string indexPath, out string error) {
+        error = "";
+        if (indexPath == null || indexPath.Length == 0 || !File.Exists(indexPath)) {
+            error = "registry index file not found: '" + (indexPath != null ? indexPath : "") + "'";
+            return false;
+        }
+        string text = "";
+        try {
+            text = File.StripBom(File.ReadAllText(indexPath));
+        } catch (IOException ex) {
+            error = "failed to read registry index '" + indexPath + "': " + ex.Message;
+            return false;
+        }
+        return this.LoadIndexJson(text, out error);
+    }
+
+    // Loads registry index JSON via Zan.Common.JsonParser.
+    // Supports either { "packages": [ { name, version, ... } ] } or { "packages": { "Name": [ { version, ... } ] } }.
+    public bool LoadIndexJson(string jsonText, out string error) {
+        error = "";
+        JsonParseResult parsed = JsonParser.Parse(jsonText);
+        if (!parsed.Ok || parsed.Value == null || !parsed.Value.IsObject()) {
+            error = parsed.Ok ? "registry index root must be a JSON object"
+                              : ("registry index JSON parse error at byte " + Convert.ToString(parsed.ErrorOffset) + ": " + parsed.ErrorMessage);
+            return false;
+        }
+        JsonValue pkgs = parsed.Value.Get("packages");
+        if (pkgs == null) {
+            error = "registry index is missing 'packages' field";
+            return false;
+        }
+        if (pkgs.IsArray()) {
+            for (int i = 0; i < pkgs.Count(); i = i + 1) {
+                if (!this.RegisterIndexObject("", pkgs.At(i), out error)) { return false; }
+            }
+            return true;
+        }
+        if (pkgs.IsObject() && pkgs.ObjectEntries != null) {
+            for (int i = 0; i < pkgs.ObjectEntries.Count; i = i + 1) {
+                JsonObjectEntry entry = pkgs.ObjectEntries[i];
+                if (entry.Value != null && entry.Value.IsArray()) {
+                    for (int j = 0; j < entry.Value.Count(); j = j + 1) {
+                        if (!this.RegisterIndexObject(entry.Key, entry.Value.At(j), out error)) { return false; }
+                    }
+                }
+            }
+            return true;
+        }
+        error = "registry index 'packages' must be an array or object";
+        return false;
+    }
+
+    private bool RegisterIndexObject(string fallbackName, JsonValue obj, out string error) {
+        error = "";
+        if (obj == null || !obj.IsObject()) {
+            error = "registry package entry must be a JSON object";
+            return false;
+        }
+        JsonValue vName = obj.Get("name");
+        string name = (vName != null && vName.IsString()) ? vName.AsString("") : fallbackName;
+        JsonValue vVer = obj.Get("version");
+        string verStr = (vVer != null && vVer.IsString()) ? vVer.AsString("") : "";
+        SemVer ver = null;
+        if (name.Length == 0 || !SemVer.TryParse(verStr, out ver)) {
+            error = "invalid registry entry for package '" + name + "' version '" + verStr + "'";
+            return false;
+        }
+        JsonValue vSrc = obj.Get("source");
+        JsonValue vDir = obj.Get("localDir");
+        JsonValue vInt = obj.Get("integrity");
+        string src = (vSrc != null && vSrc.IsString()) ? vSrc.AsString("") : ("registry:" + name + "@" + verStr);
+        string localDir = (vDir != null && vDir.IsString()) ? vDir.AsString("") : "";
+        string integrity = (vInt != null && vInt.IsString()) ? vInt.AsString("") : "";
+
+        PackageRecord rec = new PackageRecord(name, ver, src, localDir, integrity);
+        JsonValue deps = obj.Get("dependencies");
+        if (deps != null && deps.IsObject() && deps.ObjectEntries != null) {
+            for (int i = 0; i < deps.ObjectEntries.Count; i = i + 1) {
+                JsonObjectEntry de = deps.ObjectEntries[i];
+                rec.Dependencies.Add(DependencySpec.FromJsonValue(de.Key, de.Value, false));
+            }
+        }
+        this.Register(rec);
+        return true;
+    }
+
+    public static string TryFullPath(string path) {
+        if (path == null || path.Length == 0) { return ""; }
+        try {
+            return Path.GetFullPath(path);
+        } catch (IOException ex) {
+            return path;
+        } catch (ArgumentException ex) {
+            return path;
+        }
+    }
+}

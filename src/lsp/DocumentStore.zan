@@ -1,0 +1,335 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Common;
+
+namespace Zan.Lsp;
+
+// In-memory open-document store supporting full and incremental LSP edits,
+// URI <-> filesystem path conversion, and UTF-8 offset <-> UTF-16 LSP position mapping.
+public class DocumentStore {
+    private Dictionary<string, LspDocument> docs;
+    private List<string> docOrder;
+
+    public DocumentStore() {
+        this.docs = new Dictionary<string, LspDocument>();
+        this.docOrder = new List<string>();
+    }
+
+    public LspDocument Open(string uri, string text, int version) {
+        if (uri == null || uri.Length == 0) { return null; }
+        string safeText = text != null ? text : "";
+        string filePath = DocumentStore.UriToPath(uri);
+        LspDocument existing = null;
+        if (this.docs.TryGetValue(uri, out existing) && existing != null) {
+            existing.FilePath = filePath;
+            existing.Text = safeText;
+            existing.Version = version;
+            existing.RebuildLineOffsets();
+            return existing;
+        }
+        LspDocument doc = new LspDocument(uri, filePath, safeText, version);
+        this.docs[uri] = doc;
+        this.docOrder.Add(uri);
+        return doc;
+    }
+
+    public LspDocument UpdateFull(string uri, string text, int version) {
+        if (uri == null || uri.Length == 0) { return null; }
+        LspDocument doc = this.Get(uri);
+        if (doc == null) {
+            return this.Open(uri, text, version);
+        }
+        doc.Text = text != null ? text : "";
+        doc.Version = version;
+        doc.RebuildLineOffsets();
+        return doc;
+    }
+
+    public LspDocument ApplyIncrementalChange(string uri, LspRange range, string newText, int version) {
+        if (uri == null || uri.Length == 0) { return null; }
+        LspDocument doc = this.Get(uri);
+        if (doc == null) {
+            return this.Open(uri, newText != null ? newText : "", version);
+        }
+        int startOff = DocumentStore.PositionToOffset(doc, range.Start.Line, range.Start.Character);
+        int endOff = DocumentStore.PositionToOffset(doc, range.End.Line, range.End.Character);
+        if (startOff < 0) { startOff = 0; }
+        if (endOff < startOff) { endOff = startOff; }
+        if (endOff > doc.Text.Length) { endOff = doc.Text.Length; }
+
+        string insert = newText != null ? newText : "";
+        StringBuilder sb = new StringBuilder(startOff + insert.Length + (doc.Text.Length - endOff));
+        if (startOff > 0) {
+            sb.Append(doc.Text.Substring(0, startOff));
+        }
+        if (insert.Length > 0) {
+            sb.Append(insert);
+        }
+        if (endOff < doc.Text.Length) {
+            sb.Append(doc.Text.Substring(endOff, doc.Text.Length - endOff));
+        }
+        doc.Text = sb.ToString();
+        doc.Version = version;
+        doc.RebuildLineOffsets();
+        return doc;
+    }
+
+    public bool Close(string uri) {
+        if (uri == null || uri.Length == 0) { return false; }
+        if (!this.docs.ContainsKey(uri)) { return false; }
+        this.docs.Remove(uri);
+        for (int i = 0; i < this.docOrder.Count; i = i + 1) {
+            if (this.docOrder[i] == uri) {
+                this.docOrder.RemoveAt(i);
+                break;
+            }
+        }
+        return true;
+    }
+
+    public LspDocument Get(string uri) {
+        if (uri == null || uri.Length == 0) { return null; }
+        LspDocument doc = null;
+        if (this.docs.TryGetValue(uri, out doc)) {
+            return doc;
+        }
+        return null;
+    }
+
+    public LspDocument GetByPath(string path) {
+        if (path == null || path.Length == 0) { return null; }
+        string norm = DocumentStore.NormalizeComparePath(path);
+        for (int i = 0; i < this.docOrder.Count; i = i + 1) {
+            LspDocument doc = this.Get(this.docOrder[i]);
+            if (doc != null && DocumentStore.NormalizeComparePath(doc.FilePath) == norm) {
+                return doc;
+            }
+        }
+        return null;
+    }
+
+    public List<LspDocument> AllDocuments() {
+        List<LspDocument> result = new List<LspDocument>();
+        for (int i = 0; i < this.docOrder.Count; i = i + 1) {
+            LspDocument doc = this.Get(this.docOrder[i]);
+            if (doc != null) {
+                result.Add(doc);
+            }
+        }
+        return result;
+    }
+
+    public int Count() {
+        return this.docOrder.Count;
+    }
+
+    // ---- URI <-> Path Conversion ----
+
+    public static string UriToPath(string uri) {
+        if (uri == null || uri.Length == 0) { return ""; }
+        string raw = uri;
+        if (raw.StartsWith("file:///")) {
+            raw = raw.Substring(7); // keep leading '/' for POSIX; stripped below for Windows drive
+        } else if (raw.StartsWith("file://")) {
+            raw = raw.Substring(7);
+        } else {
+            return raw.Replace("\\", "/");
+        }
+
+        string decoded = DocumentStore.PercentDecode(raw);
+
+        // Windows drive letter form: "/D:/foo/bar" -> "D:/foo/bar"
+        if (decoded.Length >= 3 && (decoded[0] & 255) == 47 && DocumentStore.IsAsciiAlpha(decoded[1] & 255) && (decoded[2] & 255) == 58) {
+            decoded = decoded.Substring(1);
+        }
+        return decoded.Replace("\\", "/");
+    }
+
+    public static string PathToUri(string path) {
+        if (path == null || path.Length == 0) { return ""; }
+        if (path.StartsWith("file://")) { return path; }
+
+        string norm = path.Replace("\\", "/");
+        bool isWinDrive = norm.Length >= 2 && DocumentStore.IsAsciiAlpha(norm[0] & 255) && (norm[1] & 255) == 58;
+
+        StringBuilder sb = new StringBuilder(norm.Length + 16);
+        if (isWinDrive) {
+            sb.Append("file:///");
+        } else if (norm.Length > 0 && (norm[0] & 255) == 47) {
+            sb.Append("file://");
+        } else {
+            sb.Append("file:///");
+        }
+
+        for (int i = 0; i < norm.Length; i = i + 1) {
+            int b = norm[i] & 255;
+            if (isWinDrive && i == 1 && b == 58) {
+                sb.Append(":");
+                continue;
+            }
+            if (DocumentStore.IsUriPathSafeByte(b)) {
+                sb.Append((char)b);
+            } else {
+                sb.Append("%");
+                sb.Append(DocumentStore.HexUpper((b >> 4) & 15));
+                sb.Append(DocumentStore.HexUpper(b & 15));
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static string NormalizeComparePath(string path) {
+        if (path == null) { return ""; }
+        string norm = path.Replace("\\", "/");
+        if (norm.Length >= 2 && DocumentStore.IsAsciiAlpha(norm[0] & 255) && (norm[1] & 255) == 58) {
+            int drive = norm[0] & 255;
+            if (drive >= 97 && drive <= 122) {
+                norm = Convert.ToString((char)(drive - 32)) + norm.Substring(1);
+            }
+        }
+        return norm;
+    }
+
+    private static string PercentDecode(string s) {
+        if (s == null || s.Length == 0) { return ""; }
+        List<byte> bytes = new List<byte>();
+        int len = s.Length;
+        int i = 0;
+        while (i < len) {
+            int b = s[i] & 255;
+            if (b == 37 && i + 2 < len) {
+                int hi = DocumentStore.HexVal(s[i + 1] & 255);
+                int lo = DocumentStore.HexVal(s[i + 2] & 255);
+                if (hi >= 0 && lo >= 0) {
+                    bytes.Add((byte)((hi << 4) | lo));
+                    i = i + 3;
+                    continue;
+                }
+            }
+            bytes.Add((byte)b);
+            i = i + 1;
+        }
+        if (bytes.Count == 0) { return ""; }
+        byte[] arr = bytes.ToArray();
+        return arr.ToStr(0, arr.Length);
+    }
+
+    private static bool IsAsciiAlpha(int b) {
+        return (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+    }
+
+    private static bool IsUriPathSafeByte(int b) {
+        if ((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)) { return true; }
+        return b == 47 || b == 45 || b == 46 || b == 95 || b == 126; // / - . _ ~
+    }
+
+    private static int HexVal(int b) {
+        if (b >= 48 && b <= 57) { return b - 48; }
+        if (b >= 65 && b <= 70) { return 10 + (b - 65); }
+        if (b >= 97 && b <= 102) { return 10 + (b - 97); }
+        return -1;
+    }
+
+    private static char HexUpper(int nibble) {
+        return (char)(nibble < 10 ? (48 + nibble) : (55 + nibble));
+    }
+
+    // ---- UTF-8 Byte Offset <-> 0-Based UTF-16 LSP Position ----
+
+    public static int PositionToOffset(LspDocument doc, int line, int character) {
+        if (doc == null) { return 0; }
+        return DocumentStore.PositionToOffsetInText(doc.Text, doc.LineOffsets, line, character);
+    }
+
+    public static LspPosition OffsetToPosition(LspDocument doc, int offset) {
+        if (doc == null) { return new LspPosition(0, 0); }
+        return DocumentStore.OffsetToPositionInText(doc.Text, doc.LineOffsets, offset);
+    }
+
+    public static int PositionToOffsetInText(string text, List<int> lineOffsets, int line, int character) {
+        if (text == null || text.Length == 0 || lineOffsets == null || lineOffsets.Count == 0) {
+            return 0;
+        }
+        if (line < 0) { return 0; }
+        if (line >= lineOffsets.Count) { return text.Length; }
+
+        int lineStart = lineOffsets[line];
+        int lineEnd = (line + 1 < lineOffsets.Count) ? lineOffsets[line + 1] : text.Length;
+        while (lineEnd > lineStart) {
+            int ch = text[lineEnd - 1] & 255;
+            if (ch == 10 || ch == 13) {
+                lineEnd = lineEnd - 1;
+            } else {
+                break;
+            }
+        }
+
+        if (character <= 0) { return lineStart; }
+
+        int pos = lineStart;
+        int utf16 = 0;
+        while (pos < lineEnd && utf16 < character) {
+            int b = text[pos] & 255;
+            if (b < 128) {
+                pos = pos + 1;
+                utf16 = utf16 + 1;
+            } else if ((b & 224) == 192 && pos + 1 < lineEnd) {
+                pos = pos + 2;
+                utf16 = utf16 + 1;
+            } else if ((b & 240) == 224 && pos + 2 < lineEnd) {
+                pos = pos + 3;
+                utf16 = utf16 + 1;
+            } else if ((b & 248) == 240 && pos + 3 < lineEnd) {
+                pos = pos + 4;
+                utf16 = utf16 + 2;
+            } else {
+                pos = pos + 1;
+                utf16 = utf16 + 1;
+            }
+        }
+        return pos;
+    }
+
+    public static LspPosition OffsetToPositionInText(string text, List<int> lineOffsets, int offset) {
+        if (text == null || lineOffsets == null || lineOffsets.Count == 0) {
+            return new LspPosition(0, 0);
+        }
+        if (offset < 0) { offset = 0; }
+        if (offset > text.Length) { offset = text.Length; }
+
+        int lo = 0;
+        int hi = lineOffsets.Count - 1;
+        while (lo < hi) {
+            int mid = lo + ((hi - lo + 1) / 2);
+            if (lineOffsets[mid] <= offset) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+
+        int pos = lineOffsets[lo];
+        int utf16 = 0;
+        while (pos < offset) {
+            int b = text[pos] & 255;
+            if (b < 128) {
+                pos = pos + 1;
+                utf16 = utf16 + 1;
+            } else if ((b & 224) == 192 && pos + 1 <= offset) {
+                pos = pos + 2;
+                utf16 = utf16 + 1;
+            } else if ((b & 240) == 224 && pos + 2 <= offset) {
+                pos = pos + 3;
+                utf16 = utf16 + 1;
+            } else if ((b & 248) == 240 && pos + 3 <= offset) {
+                pos = pos + 4;
+                utf16 = utf16 + 2;
+            } else {
+                pos = pos + 1;
+                utf16 = utf16 + 1;
+            }
+        }
+        return new LspPosition(lo, utf16);
+    }
+}

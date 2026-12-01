@@ -1,0 +1,757 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Platform;
+using System.Text;
+using Zan.Common;
+
+namespace Zan.Pm;
+
+// Package manifest parsed from zan.pkg (TOML subset) or zan.json.
+public class PackageManifest {
+    public string Name;
+    public string Version;
+    public string Description;
+    public string Author;
+    public string Entry;
+    public string License;
+    public string Subsystem;
+    public string Catalog;
+    public string PluginId;
+    public string Generator;
+    public List<DependencySpec> Dependencies;
+    public List<DependencySpec> DevDependencies;
+    public List<string> Capabilities;
+
+    public PackageManifest() {
+        this.Name = "";
+        this.Version = "0.1.0";
+        this.Description = "";
+        this.Author = "";
+        this.Entry = "";
+        this.License = "";
+        this.Subsystem = "";
+        this.Catalog = "";
+        this.PluginId = "";
+        this.Generator = "";
+        this.Dependencies = new List<DependencySpec>();
+        this.DevDependencies = new List<DependencySpec>();
+        this.Capabilities = new List<string>();
+    }
+
+    public static PackageManifest CreateDefault(string name, string version) {
+        PackageManifest m = new PackageManifest();
+        m.Name = (name != null && name.Length > 0) ? name : "MyPackage";
+        m.Version = (version != null && version.Length > 0) ? version : "0.1.0";
+        m.Description = "A Zan package";
+        m.Entry = "src/Main.zan";
+        m.License = "MIT";
+        return m;
+    }
+
+    public DependencySpec FindDependency(string name) {
+        for (int i = 0; i < this.Dependencies.Count; i = i + 1) {
+            if (this.Dependencies[i].Name == name) { return this.Dependencies[i]; }
+        }
+        return null;
+    }
+
+    public DependencySpec FindDevDependency(string name) {
+        for (int i = 0; i < this.DevDependencies.Count; i = i + 1) {
+            if (this.DevDependencies[i].Name == name) { return this.DevDependencies[i]; }
+        }
+        return null;
+    }
+
+    public void SetDependency(DependencySpec spec) {
+        if (spec == null || spec.Name == null || spec.Name.Length == 0) { return; }
+        List<DependencySpec> target = spec.IsDev ? this.DevDependencies : this.Dependencies;
+        for (int i = 0; i < target.Count; i = i + 1) {
+            if (target[i].Name == spec.Name) {
+                target[i] = spec;
+                return;
+            }
+        }
+        target.Add(spec);
+    }
+
+    public bool RemoveDependency(string name) {
+        bool removed = false;
+        for (int i = this.Dependencies.Count - 1; i >= 0; i = i - 1) {
+            if (this.Dependencies[i].Name == name) {
+                this.Dependencies.RemoveAt(i);
+                removed = true;
+            }
+        }
+        for (int i = this.DevDependencies.Count - 1; i >= 0; i = i - 1) {
+            if (this.DevDependencies[i].Name == name) {
+                this.DevDependencies.RemoveAt(i);
+                removed = true;
+            }
+        }
+        return removed;
+    }
+
+    public bool Validate(out string error) {
+        error = "";
+        if (!PackageManifest.IsSafePackageName(this.Name)) {
+            error = "invalid or unsafe package name: '" + this.Name + "'";
+            return false;
+        }
+        SemVer ver = null;
+        if (!SemVer.TryParse(this.Version, out ver)) {
+            error = "invalid SemVer version in manifest: '" + this.Version + "'";
+            return false;
+        }
+        for (int i = 0; i < this.Dependencies.Count; i = i + 1) {
+            DependencySpec d = this.Dependencies[i];
+            if (!PackageManifest.IsSafePackageName(d.Name)) {
+                error = "invalid dependency name: '" + d.Name + "'";
+                return false;
+            }
+            VersionRange rng = null;
+            if (!VersionRange.TryParse(d.Constraint, out rng)) {
+                error = "invalid version constraint '" + d.Constraint + "' for dependency '" + d.Name + "'";
+                return false;
+            }
+        }
+        for (int i = 0; i < this.DevDependencies.Count; i = i + 1) {
+            DependencySpec d = this.DevDependencies[i];
+            if (!PackageManifest.IsSafePackageName(d.Name)) {
+                error = "invalid dev-dependency name: '" + d.Name + "'";
+                return false;
+            }
+            VersionRange rng = null;
+            if (!VersionRange.TryParse(d.Constraint, out rng)) {
+                error = "invalid version constraint '" + d.Constraint + "' for dev-dependency '" + d.Name + "'";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Rejects path traversal, illegal path chars, and Windows reserved device names.
+    public static bool IsSafePackageName(string name) {
+        if (name == null || name.Length == 0 || name.Length > 127) { return false; }
+        if (name.StartsWith(".") || name.EndsWith(".")) { return false; }
+        if (name.Contains("..")) { return false; }
+        for (int i = 0; i < name.Length; i = i + 1) {
+            int c = name[i] & 255;
+            bool alnum = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
+            if (!alnum && c != 46 && c != 45 && c != 95 && c != 64) { // . - _ @
+                return false;
+            }
+        }
+        int dot = name.IndexOf(".");
+        int stemLen = dot >= 0 ? dot : name.Length;
+        if (stemLen == 3) {
+            int c0 = name[0] & 223;
+            int c1 = name[1] & 223;
+            int c2 = name[2] & 223;
+            if ((c0 == 67 && c1 == 79 && c2 == 78)      // CON
+                || (c0 == 80 && c1 == 82 && c2 == 78)   // PRN
+                || (c0 == 65 && c1 == 85 && c2 == 88)   // AUX
+                || (c0 == 78 && c1 == 85 && c2 == 76)) { // NUL
+                return false;
+            }
+        } else if (stemLen == 4) {
+            int c0 = name[0] & 223;
+            int c1 = name[1] & 223;
+            int c2 = name[2] & 223;
+            int c3 = name[3] & 255;
+            if (((c0 == 67 && c1 == 79 && c2 == 77)     // COM1..COM9
+                || (c0 == 76 && c1 == 80 && c2 == 84))  // LPT1..LPT9
+                && c3 >= 49 && c3 <= 57) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static string ResolveManifestPath(string projectDir) {
+        string dir = (projectDir != null && projectDir.Length > 0) ? projectDir : ".";
+        string pkgPath = Path.Combine(dir, "zan.pkg");
+        if (File.Exists(pkgPath)) { return pkgPath; }
+        string jsonPath = Path.Combine(dir, "zan.json");
+        if (File.Exists(jsonPath)) { return jsonPath; }
+        return pkgPath;
+    }
+
+    public static bool TryLoadFile(string path, out PackageManifest manifest, out string error) {
+        manifest = null;
+        error = "";
+        if (path == null || path.Length == 0) {
+            error = "manifest path is empty";
+            return false;
+        }
+        if (!File.Exists(path)) {
+            error = "manifest not found: " + path;
+            return false;
+        }
+        string text = "";
+        try {
+            text = File.StripBom(File.ReadAllText(path));
+        } catch (IOException ex) {
+            error = "failed to read manifest '" + path + "': " + ex.Message;
+            return false;
+        }
+        string trimmed = text.Trim();
+        if (trimmed.StartsWith("{") || path.EndsWith(".json")) {
+            return PackageManifest.TryParseJson(text, out manifest, out error);
+        }
+        return PackageManifest.TryParseToml(text, out manifest, out error);
+    }
+
+    public bool SaveFile(string path, out string error) {
+        error = "";
+        if (path == null || path.Length == 0) {
+            error = "manifest path is empty";
+            return false;
+        }
+        string content = path.EndsWith(".json") ? this.ToJson() : this.ToToml();
+        return Lockfile.WriteFileAtomic(path, content, out error);
+    }
+
+    public string ToToml() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("name = ");
+        sb.Append(PackageManifest.QuoteTomlString(this.Name));
+        sb.Append("\nversion = ");
+        sb.Append(PackageManifest.QuoteTomlString(this.Version));
+        sb.Append("\n");
+        if (this.Description != null && this.Description.Length > 0) {
+            sb.Append("description = ");
+            sb.Append(PackageManifest.QuoteTomlString(this.Description));
+            sb.Append("\n");
+        }
+        if (this.Author != null && this.Author.Length > 0) {
+            sb.Append("author = ");
+            sb.Append(PackageManifest.QuoteTomlString(this.Author));
+            sb.Append("\n");
+        }
+        if (this.Entry != null && this.Entry.Length > 0) {
+            sb.Append("entry = ");
+            sb.Append(PackageManifest.QuoteTomlString(this.Entry));
+            sb.Append("\n");
+        }
+        if (this.License != null && this.License.Length > 0) {
+            sb.Append("license = ");
+            sb.Append(PackageManifest.QuoteTomlString(this.License));
+            sb.Append("\n");
+        }
+        if (this.Subsystem != null && this.Subsystem.Length > 0) {
+            sb.Append("subsystem = ");
+            sb.Append(PackageManifest.QuoteTomlString(this.Subsystem));
+            sb.Append("\n");
+        }
+        if (this.Catalog != null && this.Catalog.Length > 0) {
+            sb.Append("catalog = ");
+            sb.Append(PackageManifest.QuoteTomlString(this.Catalog));
+            sb.Append("\n");
+        }
+        if (this.PluginId != null && this.PluginId.Length > 0) {
+            sb.Append("plugin_id = ");
+            sb.Append(PackageManifest.QuoteTomlString(this.PluginId));
+            sb.Append("\n");
+        }
+        if (this.Generator != null && this.Generator.Length > 0) {
+            sb.Append("generator = ");
+            sb.Append(PackageManifest.QuoteTomlString(this.Generator));
+            sb.Append("\n");
+        }
+        if (this.Capabilities.Count > 0) {
+            sb.Append("capabilities = [");
+            for (int i = 0; i < this.Capabilities.Count; i = i + 1) {
+                if (i > 0) { sb.Append(", "); }
+                sb.Append(PackageManifest.QuoteTomlString(this.Capabilities[i]));
+            }
+            sb.Append("]\n");
+        }
+        if (this.Dependencies.Count > 0) {
+            sb.Append("\n[dependencies]\n");
+            for (int i = 0; i < this.Dependencies.Count; i = i + 1) {
+                DependencySpec dep = this.Dependencies[i];
+                sb.Append(PackageManifest.FormatTomlKey(dep.Name));
+                sb.Append(" = ");
+                sb.Append(dep.FormatTomlValue());
+                sb.Append("\n");
+            }
+        }
+        if (this.DevDependencies.Count > 0) {
+            sb.Append("\n[dev-dependencies]\n");
+            for (int i = 0; i < this.DevDependencies.Count; i = i + 1) {
+                DependencySpec dep = this.DevDependencies[i];
+                sb.Append(PackageManifest.FormatTomlKey(dep.Name));
+                sb.Append(" = ");
+                sb.Append(dep.FormatTomlValue());
+                sb.Append("\n");
+            }
+        }
+        return sb.ToString();
+    }
+
+    public string ToJson() {
+        JsonValue root = JsonValue.Object();
+        root.SetString("name", this.Name);
+        root.SetString("version", this.Version);
+        if (this.Description.Length > 0) { root.SetString("description", this.Description); }
+        if (this.Author.Length > 0) { root.SetString("author", this.Author); }
+        if (this.Entry.Length > 0) { root.SetString("entry", this.Entry); }
+        if (this.License.Length > 0) { root.SetString("license", this.License); }
+        if (this.Capabilities.Count > 0) {
+            JsonValue caps = JsonValue.Array();
+            for (int i = 0; i < this.Capabilities.Count; i = i + 1) {
+                caps.AddString(this.Capabilities[i]);
+            }
+            root.Set("capabilities", caps);
+        }
+        if (this.Dependencies.Count > 0) {
+            JsonValue deps = JsonValue.Object();
+            for (int i = 0; i < this.Dependencies.Count; i = i + 1) {
+                DependencySpec d = this.Dependencies[i];
+                deps.Set(d.Name, d.ToJsonValue());
+            }
+            root.Set("dependencies", deps);
+        }
+        if (this.DevDependencies.Count > 0) {
+            JsonValue devDeps = JsonValue.Object();
+            for (int i = 0; i < this.DevDependencies.Count; i = i + 1) {
+                DependencySpec d = this.DevDependencies[i];
+                devDeps.Set(d.Name, d.ToJsonValue());
+            }
+            root.Set("devDependencies", devDeps);
+        }
+        return JsonWriter.WritePretty(root, 2) + "\n";
+    }
+
+    public static bool TryParseJson(string text, out PackageManifest manifest, out string error) {
+        manifest = null;
+        error = "";
+        JsonParseResult parsed = JsonParser.Parse(text);
+        if (!parsed.Ok || parsed.Value == null || !parsed.Value.IsObject()) {
+            error = parsed.Ok ? "manifest JSON root must be an object"
+                              : ("manifest JSON parse error at byte " + Convert.ToString(parsed.ErrorOffset) + ": " + parsed.ErrorMessage);
+            return false;
+        }
+        JsonValue root = parsed.Value;
+        PackageManifest m = new PackageManifest();
+        m.Name = PackageManifest.ReadJsonString(root, "name");
+        string ver = PackageManifest.ReadJsonString(root, "version");
+        m.Version = ver.Length > 0 ? ver : "0.1.0";
+        m.Description = PackageManifest.ReadJsonString(root, "description");
+        m.Author = PackageManifest.ReadJsonString(root, "author");
+        m.Entry = PackageManifest.ReadJsonString(root, "entry");
+        m.License = PackageManifest.ReadJsonString(root, "license");
+        m.Subsystem = PackageManifest.ReadJsonString(root, "subsystem");
+        m.Catalog = PackageManifest.ReadJsonString(root, "catalog");
+        m.PluginId = PackageManifest.ReadJsonString(root, "plugin_id");
+        m.Generator = PackageManifest.ReadJsonString(root, "generator");
+
+        JsonValue caps = root.Get("capabilities");
+        if (caps != null && caps.IsArray()) {
+            for (int i = 0; i < caps.Count(); i = i + 1) {
+                JsonValue item = caps.At(i);
+                if (item != null && item.IsString() && item.AsString("").Length > 0) {
+                    m.Capabilities.Add(item.AsString(""));
+                }
+            }
+        }
+        PackageManifest.ReadJsonDependencies(root.Get("dependencies"), false, m);
+        PackageManifest.ReadJsonDependencies(root.Get("devDependencies"), true, m);
+        PackageManifest.ReadJsonDependencies(root.Get("dev_dependencies"), true, m);
+        manifest = m;
+        return true;
+    }
+
+    private static void ReadJsonDependencies(JsonValue obj, bool isDev, PackageManifest m) {
+        if (obj == null || !obj.IsObject() || obj.ObjectEntries == null) { return; }
+        for (int i = 0; i < obj.ObjectEntries.Count; i = i + 1) {
+            JsonObjectEntry e = obj.ObjectEntries[i];
+            if (e.Key.Length > 0) {
+                m.SetDependency(DependencySpec.FromJsonValue(e.Key, e.Value, isDev));
+            }
+        }
+    }
+
+    private static string ReadJsonString(JsonValue obj, string key) {
+        JsonValue v = obj.Get(key);
+        return (v != null && v.IsString()) ? v.AsString("") : "";
+    }
+
+    // Parses zan.pkg TOML-subset format (supports flat metadata or [package],
+    // [dependencies]/[deps], [dev-dependencies]/[dev_dependencies], [capabilities],
+    // inline tables { version = "...", path = "..." }, and string arrays).
+    public static bool TryParseToml(string text, out PackageManifest manifest, out string error) {
+        manifest = null;
+        error = "";
+        if (text == null) {
+            error = "manifest text is null";
+            return false;
+        }
+        PackageManifest m = new PackageManifest();
+        string section = "package";
+        bool collectingCapsArray = false;
+        StringBuilder capsArrayBuf = new StringBuilder();
+
+        string normalized = text.Replace("\r\n", "\n");
+        List<string> lines = PackageManifest.SplitLines(normalized);
+        for (int lineIdx = 0; lineIdx < lines.Count; lineIdx = lineIdx + 1) {
+            int lineNum = lineIdx + 1;
+            string line = PackageManifest.StripTomlComment(lines[lineIdx]).Trim();
+            if (line.Length == 0) { continue; }
+
+            if (collectingCapsArray) {
+                capsArrayBuf.Append(" ");
+                capsArrayBuf.Append(line);
+                if (PackageManifest.ContainsUnquotedChar(line, 93)) { // ']'
+                    collectingCapsArray = false;
+                    if (!PackageManifest.ParseStringArray(capsArrayBuf.ToString(), m.Capabilities, out error)) {
+                        error = "line " + Convert.ToString(lineNum) + ": " + error;
+                        return false;
+                    }
+                    capsArrayBuf.Clear();
+                }
+                continue;
+            }
+
+            if (line.StartsWith("[")) {
+                if (!line.EndsWith("]")) {
+                    error = "line " + Convert.ToString(lineNum) + ": unterminated section header";
+                    return false;
+                }
+                string hdr = line.Substring(1, line.Length - 2).Trim();
+                if (hdr == "package") { section = "package"; }
+                else if (hdr == "dependencies" || hdr == "deps") { section = "dependencies"; }
+                else if (hdr == "dev-dependencies" || hdr == "dev_dependencies") { section = "dev-dependencies"; }
+                else if (hdr == "capabilities") { section = "capabilities"; }
+                else { section = "other:" + hdr; }
+                continue;
+            }
+
+            int eq = PackageManifest.FindUnquotedChar(line, 61); // '='
+            if (eq < 0) {
+                if (section == "capabilities") {
+                    string cap = PackageManifest.UnquoteSimple(line);
+                    if (cap.Length > 0) { m.Capabilities.Add(cap); }
+                    continue;
+                }
+                if (section.StartsWith("other:")) { continue; }
+                error = "line " + Convert.ToString(lineNum) + ": expected 'key = value'";
+                return false;
+            }
+
+            string rawKey = line.Substring(0, eq).Trim();
+            string key = PackageManifest.UnquoteKey(rawKey);
+            string val = line.Substring(eq + 1, line.Length - eq - 1).Trim();
+            if (key.Length == 0) {
+                error = "line " + Convert.ToString(lineNum) + ": empty key";
+                return false;
+            }
+
+            if (section == "package") {
+                if (key == "capabilities") {
+                    if (val.StartsWith("[")) {
+                        if (PackageManifest.ContainsUnquotedChar(val, 93)) {
+                            if (!PackageManifest.ParseStringArray(val, m.Capabilities, out error)) {
+                                error = "line " + Convert.ToString(lineNum) + ": " + error;
+                                return false;
+                            }
+                        } else {
+                            collectingCapsArray = true;
+                            capsArrayBuf.Clear();
+                            capsArrayBuf.Append(val);
+                        }
+                    } else {
+                        string one = "";
+                        if (!PackageManifest.ParseTomlString(val, out one, out error)) {
+                            error = "line " + Convert.ToString(lineNum) + ": " + error;
+                            return false;
+                        }
+                        if (one.Length > 0) { m.Capabilities.Add(one); }
+                    }
+                    continue;
+                }
+                string strVal = "";
+                if (!PackageManifest.ParseTomlString(val, out strVal, out error)) {
+                    error = "line " + Convert.ToString(lineNum) + ": " + error;
+                    return false;
+                }
+                if (key == "name") { m.Name = strVal; }
+                else if (key == "version") { m.Version = strVal; }
+                else if (key == "description") { m.Description = strVal; }
+                else if (key == "author") { m.Author = strVal; }
+                else if (key == "entry") { m.Entry = strVal; }
+                else if (key == "license") { m.License = strVal; }
+                else if (key == "subsystem") { m.Subsystem = strVal; }
+                else if (key == "catalog") { m.Catalog = strVal; }
+                else if (key == "plugin_id") { m.PluginId = strVal; }
+                else if (key == "generator") { m.Generator = strVal; }
+            } else if (section == "dependencies" || section == "dev-dependencies") {
+                bool isDev = section == "dev-dependencies";
+                DependencySpec dep = null;
+                if (!PackageManifest.ParseDependencyValue(key, val, isDev, out dep, out error)) {
+                    error = "line " + Convert.ToString(lineNum) + ": " + error;
+                    return false;
+                }
+                m.SetDependency(dep);
+            } else if (section == "capabilities") {
+                if (val == "true" || val == "1") {
+                    m.Capabilities.Add(key);
+                }
+            }
+        }
+
+        if (collectingCapsArray) {
+            error = "unterminated capabilities array";
+            return false;
+        }
+        manifest = m;
+        return true;
+    }
+
+    private static bool ParseDependencyValue(string name, string val, bool isDev, out DependencySpec dep, out string error) {
+        dep = null;
+        error = "";
+        if (val.StartsWith("{")) {
+            if (!val.EndsWith("}")) {
+                error = "unterminated inline table for dependency '" + name + "'";
+                return false;
+            }
+            string inner = val.Substring(1, val.Length - 2).Trim();
+            string constraint = "*";
+            string localPath = "";
+            string source = "";
+            List<string> pairs = PackageManifest.SplitUnquoted(inner, 44); // ','
+            for (int i = 0; i < pairs.Count; i = i + 1) {
+                string part = pairs[i].Trim();
+                if (part.Length == 0) { continue; }
+                int eq = PackageManifest.FindUnquotedChar(part, 61);
+                if (eq < 0) {
+                    error = "expected 'field = value' in inline table for '" + name + "'";
+                    return false;
+                }
+                string fk = PackageManifest.UnquoteKey(part.Substring(0, eq).Trim());
+                string fvRaw = part.Substring(eq + 1, part.Length - eq - 1).Trim();
+                string fv = "";
+                if (!PackageManifest.ParseTomlString(fvRaw, out fv, out error)) {
+                    return false;
+                }
+                if (fk == "version") { constraint = fv; }
+                else if (fk == "path") { localPath = fv; }
+                else if (fk == "source" || fk == "registry" || fk == "git") { source = fv; }
+            }
+            dep = new DependencySpec(name, constraint, localPath, source, isDev);
+            return true;
+        }
+        string verStr = "";
+        if (!PackageManifest.ParseTomlString(val, out verStr, out error)) {
+            return false;
+        }
+        dep = new DependencySpec(name, verStr, "", "", isDev);
+        return true;
+    }
+
+    private static bool ParseStringArray(string raw, List<string> target, out string error) {
+        error = "";
+        string s = raw.Trim();
+        if (!s.StartsWith("[") || !s.EndsWith("]")) {
+            error = "invalid array syntax";
+            return false;
+        }
+        string inner = s.Substring(1, s.Length - 2).Trim();
+        if (inner.Length == 0) { return true; }
+        List<string> items = PackageManifest.SplitUnquoted(inner, 44);
+        for (int i = 0; i < items.Count; i = i + 1) {
+            string item = items[i].Trim();
+            if (item.Length == 0) { continue; }
+            string val = "";
+            if (!PackageManifest.ParseTomlString(item, out val, out error)) {
+                return false;
+            }
+            if (val.Length > 0) { target.Add(val); }
+        }
+        return true;
+    }
+
+    private static bool ParseTomlString(string raw, out string result, out string error) {
+        result = "";
+        error = "";
+        if (raw == null) { return true; }
+        string s = raw.Trim();
+        if (s.Length == 0) { return true; }
+        int first = s[0] & 255;
+        if (first == 34) { // '"'
+            if (s.Length < 2 || (s[s.Length - 1] & 255) != 34) {
+                error = "unterminated double-quoted string";
+                return false;
+            }
+            StringBuilder sb = new StringBuilder();
+            int i = 1;
+            int end = s.Length - 1;
+            while (i < end) {
+                int c = s[i] & 255;
+                if (c == 92 && i + 1 < end) { // '\'
+                    int n = s[i + 1] & 255;
+                    if (n == 34) { sb.Append("\""); }
+                    else if (n == 92) { sb.Append("\\"); }
+                    else if (n == 110) { sb.Append("\n"); }
+                    else if (n == 114) { sb.Append("\r"); }
+                    else if (n == 116) { sb.Append("\t"); }
+                    else {
+                        error = "unsupported escape sequence in string";
+                        return false;
+                    }
+                    i = i + 2;
+                } else {
+                    sb.Append(s.Substring(i, 1));
+                    i = i + 1;
+                }
+            }
+            result = sb.ToString();
+            return true;
+        }
+        if (first == 39) { // '\'' literal string
+            if (s.Length < 2 || (s[s.Length - 1] & 255) != 39) {
+                error = "unterminated single-quoted string";
+                return false;
+            }
+            result = s.Substring(1, s.Length - 2);
+            return true;
+        }
+        result = s;
+        return true;
+    }
+
+    public static string QuoteTomlString(string value) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("\"");
+        if (value != null) {
+            for (int i = 0; i < value.Length; i = i + 1) {
+                int c = value[i] & 255;
+                if (c == 34) { sb.Append("\\\""); }
+                else if (c == 92) { sb.Append("\\\\"); }
+                else if (c == 10) { sb.Append("\\n"); }
+                else if (c == 13) { sb.Append("\\r"); }
+                else if (c == 9) { sb.Append("\\t"); }
+                else { sb.Append(value.Substring(i, 1)); }
+            }
+        }
+        sb.Append("\"");
+        return sb.ToString();
+    }
+
+    public static string FormatTomlKey(string key) {
+        if (key == null || key.Length == 0) { return "\"\""; }
+        for (int i = 0; i < key.Length; i = i + 1) {
+            int c = key[i] & 255;
+            bool bare = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+                || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 46;
+            if (!bare) { return PackageManifest.QuoteTomlString(key); }
+        }
+        return key;
+    }
+
+    private static string UnquoteKey(string key) {
+        if (key.Length >= 2) {
+            int first = key[0] & 255;
+            int last = key[key.Length - 1] & 255;
+            if ((first == 34 && last == 34) || (first == 39 && last == 39)) {
+                return key.Substring(1, key.Length - 2);
+            }
+        }
+        return key;
+    }
+
+    private static string UnquoteSimple(string raw) {
+        string s = raw.Trim();
+        return PackageManifest.UnquoteKey(s);
+    }
+
+    private static string StripTomlComment(string line) {
+        bool inDouble = false;
+        bool inSingle = false;
+        for (int i = 0; i < line.Length; i = i + 1) {
+            int c = line[i] & 255;
+            if (inDouble) {
+                if (c == 92 && i + 1 < line.Length) { i = i + 1; continue; }
+                if (c == 34) { inDouble = false; }
+            } else if (inSingle) {
+                if (c == 39) { inSingle = false; }
+            } else {
+                if (c == 34) { inDouble = true; }
+                else if (c == 39) { inSingle = true; }
+                else if (c == 35) { return line.Substring(0, i); } // '#'
+            }
+        }
+        return line;
+    }
+
+    private static int FindUnquotedChar(string s, int targetByte) {
+        bool inDouble = false;
+        bool inSingle = false;
+        int braceDepth = 0;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (inDouble) {
+                if (c == 92 && i + 1 < s.Length) { i = i + 1; continue; }
+                if (c == 34) { inDouble = false; }
+            } else if (inSingle) {
+                if (c == 39) { inSingle = false; }
+            } else {
+                if (c == 34) { inDouble = true; }
+                else if (c == 39) { inSingle = true; }
+                else if (c == 123) { braceDepth = braceDepth + 1; }
+                else if (c == 125 && braceDepth > 0) { braceDepth = braceDepth - 1; }
+                else if (braceDepth == 0 && c == targetByte) { return i; }
+            }
+        }
+        return -1;
+    }
+
+    private static bool ContainsUnquotedChar(string s, int targetByte) {
+        return PackageManifest.FindUnquotedChar(s, targetByte) >= 0;
+    }
+
+    private static List<string> SplitUnquoted(string s, int sepByte) {
+        List<string> outList = new List<string>();
+        bool inDouble = false;
+        bool inSingle = false;
+        int depth = 0;
+        int start = 0;
+        for (int i = 0; i <= s.Length; i = i + 1) {
+            if (i == s.Length) {
+                outList.Add(s.Substring(start, i - start));
+                break;
+            }
+            int c = s[i] & 255;
+            if (inDouble) {
+                if (c == 92 && i + 1 < s.Length) { i = i + 1; continue; }
+                if (c == 34) { inDouble = false; }
+            } else if (inSingle) {
+                if (c == 39) { inSingle = false; }
+            } else {
+                if (c == 34) { inDouble = true; }
+                else if (c == 39) { inSingle = true; }
+                else if (c == 123 || c == 91) { depth = depth + 1; }
+                else if ((c == 125 || c == 93) && depth > 0) { depth = depth - 1; }
+                else if (depth == 0 && c == sepByte) {
+                    outList.Add(s.Substring(start, i - start));
+                    start = i + 1;
+                }
+            }
+        }
+        return outList;
+    }
+
+    private static List<string> SplitLines(string text) {
+        List<string> lines = new List<string>();
+        int start = 0;
+        for (int i = 0; i <= text.Length; i = i + 1) {
+            if (i == text.Length || (text[i] & 255) == 10) {
+                lines.Add(text.Substring(start, i - start));
+                start = i + 1;
+            }
+        }
+        return lines;
+    }
+}
