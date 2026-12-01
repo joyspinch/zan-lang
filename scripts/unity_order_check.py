@@ -32,7 +32,7 @@ import re
 import sys
 from pathlib import Path, PurePosixPath
 
-SCAN_ROOTS = ("src/compiler", "src/runtime")
+SCAN_ROOTS = ("src/compiler_c", "src/runtime_c")
 
 MARKER_RE = re.compile(r"UNITY-ORDER:\s*(before|after|needs)\s+([\w./\\-]+\.c)")
 INCLUDE_C_RE = re.compile(r'^\s*#include\s*"([^"]+\.c)"')

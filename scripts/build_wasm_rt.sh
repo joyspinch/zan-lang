@@ -31,9 +31,9 @@ if [ -z "$ZIG" ]; then
 fi
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-RT="$ROOT/src/runtime"
-ACCEL="$ROOT/src/accel"
-EMBED="$ROOT/src/embed"
+RT="$ROOT/src/runtime_c"
+ACCEL="$ROOT/src/accel_c"
+EMBED="$ROOT/src/embed_c"
 OUT="$ROOT/toolchain/wasm32"
 mkdir -p "$OUT"
 
@@ -88,12 +88,12 @@ else
     rm -f "$@"
     # Embedded-resource API + compressed-resource decoder (matches native targets).
     "$ZIG" cc -target wasm32-wasi -g0 -std=c11 -O2 -ffunction-sections -fdata-sections \
-        -I "$RT" -I "$EMBED" -I "$ROOT/src/common" \
+        -I "$RT" -I "$EMBED" -I "$ROOT/src/common_c" \
         -c "$EMBED/zan_embed_api.c" -o "$STAGE/zan_embed_api.o"
     "$ZIG" cc -target wasm32-wasi -g0 -std=c11 -O2 -ffunction-sections -fdata-sections \
         -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO \
         -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS \
-        -I "$ROOT/src/common" -c "$EMBED/zan_inflate.c" -o "$STAGE/zan_inflate.o"
+        -I "$ROOT/src/common_c" -c "$EMBED/zan_inflate.c" -o "$STAGE/zan_inflate.o"
     # Single-threaded sync equivalents (threads run bodies synchronously,
     # atomics are plain cells): gnu11 exposes what the wasm shells need.
     build zanrt_syncw.o   rt_sync_wasm.c -std=gnu11 -I "$RT" -O2 -ffunction-sections -fdata-sections

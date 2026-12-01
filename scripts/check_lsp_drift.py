@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Verify that LSP static tables (such as stdlib_namespace_map in src/lsp/intellisense.c)
-do not drift from actual compiler built-in APIs in src/compiler/builtin_api.c or stdlib.
+Verify that LSP static tables (such as stdlib_namespace_map in src/lsp_c/intellisense.c)
+do not drift from actual compiler built-in APIs in src/compiler_c/builtin_api.c or stdlib.
 """
 
 import os

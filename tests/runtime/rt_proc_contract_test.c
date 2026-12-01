@@ -21,7 +21,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "../../src/runtime/rt_sync.h"
+#include "../../src/runtime_c/rt_sync.h"
 
 int64_t zan_monotonic_us(void) {
   struct timespec now;
@@ -55,7 +55,7 @@ static int test_kill(pid_t pid, int sig) {
 #define pipe2 test_pipe2
 #define kill test_kill
 #endif
-#include "../../src/runtime/sync/rt_sync_proc.c"
+#include "../../src/runtime_c/sync/rt_sync_proc.c"
 #if defined(__linux__) && !defined(ZAN_PROC_TEST_LEGACY)
 #undef pipe2
 #undef kill

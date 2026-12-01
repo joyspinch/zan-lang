@@ -1,4 +1,4 @@
-#include "src/common/json.h"
+#include "src/common_c/json.h"
 
 #include <stdio.h>
 #include <string.h>

@@ -349,9 +349,9 @@ static void *test_dlsym(void *handle, const char *name) {
 static struct { void *nw; int w, h, attached, closed; } g_owin;
 static int g_window_width, g_window_height;
 #define ZAN_OHOS_HWND ((iptr)&g_owin)
-#include "../../src/drivers/gui/gui_runtime_ohos_events.c"
-#include "../../src/drivers/gui/gui_runtime_ohos_clipboard.c"
-#include "../../src/drivers/gui/gui_runtime_ohos_input.c"
+#include "../../src/drivers_c/gui/gui_runtime_ohos_events.c"
+#include "../../src/drivers_c/gui/gui_runtime_ohos_clipboard.c"
+#include "../../src/drivers_c/gui/gui_runtime_ohos_input.c"
 
 #ifdef ZAN_GUI_OHOS_SDK_CHECK
 /* Force the linker to verify all used system symbols. These strong references

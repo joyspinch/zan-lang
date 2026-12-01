@@ -3,7 +3,7 @@
 #include <string.h>
 #include <pthread.h>
 #include <unistd.h>
-#include "../../src/runtime/rt_co.h"
+#include "../../src/runtime_c/rt_co.h"
 
 void zan_co_delay(long long ms, void *frame, void (*step)(void *));
 

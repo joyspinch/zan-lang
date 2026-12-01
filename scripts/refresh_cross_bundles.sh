@@ -52,7 +52,7 @@ cp "$WORK/wp/mingw64/lib/libwinpthread.a" "$LIB/"
 "$ZIG" cc -target x86_64-windows-gnu -O2 -g0 -c "$SDK/toolchain/win-x64/mingw/zan_set_errno_imp.c" -o "$WORK/zan_set_errno_imp.o"
 "$AR" q "$LIB/libwinpthread.a" "$WORK/zan_set_errno_imp.o" && "$AR" s "$LIB/libwinpthread.a"
 "$ZIG" cc -target x86_64-windows-gnu -O2 -ffunction-sections -fdata-sections -g0 -std=c11 \
-    -I "$SDK/src/runtime" -c "$SDK/src/runtime/rt_crash.c" -o "$SDK/toolchain/win-x64/zanrt_crash.o"
+    -I "$SDK/src/runtime_c" -c "$SDK/src/runtime_c/rt_crash.c" -o "$SDK/toolchain/win-x64/zanrt_crash.o"
 
 echo "== linux-x64 static GUI driver"
 A=https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/x86_64
@@ -67,11 +67,11 @@ INC="$WORK/alp/usr/include"
 CF=(-target x86_64-linux-musl -O2 -g0 -DNDEBUG -ffunction-sections -fdata-sections -fPIC -std=gnu11
     -U_FORTIFY_SOURCE -DZAN_NO_EXECINFO)
 "$ZIG" cc "${CF[@]}" -DZAN_GUI_STATIC -DZAN_GUI_FREETYPE -isystem "$INC" -isystem "$INC/freetype2" \
-    -I"$SDK/src/runtime" -I"$SDK/src/drivers" -I"$SDK/src/third_party" \
-    -c "$SDK/src/drivers/gui/gui_runtime.c" -o "$WORK/zan_gui_x64.o"
-"$ZIG" cc "${CF[@]}" -I"$SDK/src/runtime" -c "$SDK/src/runtime/rt_crash.c" -o "$WORK/zan_crash_x64.o"
+    -I"$SDK/src/runtime_c" -I"$SDK/src/drivers_c" -I"$SDK/src/third_party_c" \
+    -c "$SDK/src/drivers_c/gui/gui_runtime.c" -o "$WORK/zan_gui_x64.o"
+"$ZIG" cc "${CF[@]}" -I"$SDK/src/runtime_c" -c "$SDK/src/runtime_c/rt_crash.c" -o "$WORK/zan_crash_x64.o"
 "$ZIG" cc -target x86_64-linux-musl -O2 -g0 -ffunction-sections -fdata-sections -fPIC -std=gnu11 -U_FORTIFY_SOURCE \
-    -c "$SDK/src/common/zan_fortify_compat.c" -o "$WORK/zan_fortify_compat.o"
+    -c "$SDK/src/common_c/zan_fortify_compat.c" -o "$WORK/zan_fortify_compat.o"
 GUI_A="$SDK/packages/Zan.Gui/src/Gui/drivers/linux-x64/static/libzan_gui.a"
 (cd "$WORK" && "$AR" r "$GUI_A" zan_gui_x64.o zan_crash_x64.o zan_fortify_compat.o && "$AR" s "$GUI_A")
 

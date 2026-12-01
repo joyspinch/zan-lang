@@ -9,7 +9,7 @@
 static int fail_next, native_calls;
 static void *audit_calloc(size_t size);
 #define ZAN_BLOCKING_JOB_CALLOC audit_calloc
-#include "../../src/runtime/rt_io.c"
+#include "../../src/runtime_c/rt_io.c"
 
 static void *audit_calloc(size_t size) {
   if (fail_next) {

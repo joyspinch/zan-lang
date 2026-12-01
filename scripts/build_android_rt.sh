@@ -68,9 +68,9 @@ AR="$PRE/bin/llvm-ar"
 [ -x "$AR" ] || AR="$PRE/bin/llvm-ar.exe" || true
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-RT="$ROOT/src/runtime"
-ACCEL="$ROOT/src/accel"
-EMBED="$ROOT/src/embed"
+RT="$ROOT/src/runtime_c"
+ACCEL="$ROOT/src/accel_c"
+EMBED="$ROOT/src/embed_c"
 
 # The compiler-rt builtins live in a versioned directory; find the one that
 # matches this NDK instead of hardcoding a version.
@@ -115,12 +115,12 @@ for pair in android-x64:x86_64 android-arm64:aarch64; do
     "$AR" rcs "$out/libzancrypto.a" "$@"
     rm -f "$@"
     "$CC" --sysroot="$SYSROOT" -target "$triple" -g0 -std=c11 -fPIC \
-        -I "$RT" -I "$EMBED" -I "$ROOT/src/common" -O2 -ffunction-sections -fdata-sections -c "$EMBED/zan_embed_api.c" \
+        -I "$RT" -I "$EMBED" -I "$ROOT/src/common_c" -O2 -ffunction-sections -fdata-sections -c "$EMBED/zan_embed_api.c" \
         -o "$out/zan_embed_api.o"
     "$CC" --sysroot="$SYSROOT" -target "$triple" -g0 -std=c11 -fPIC \
         -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO \
         -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS \
-        -I "$RT" -I "$ROOT/src/common" -O2 -ffunction-sections -fdata-sections -c "$EMBED/zan_inflate.c" \
+        -I "$RT" -I "$ROOT/src/common_c" -O2 -ffunction-sections -fdata-sections -c "$EMBED/zan_inflate.c" \
         -o "$out/zan_inflate.o"
 
     # ---- the NDK sysroot subset the cross link needs ----------------------

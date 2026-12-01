@@ -151,69 +151,69 @@ llvm_map_components_to_libnames(LLVM_LIBS ${ZAN_LLVM_COMPONENTS})
 
 # ---- Compiler executable ----
 add_executable(zanc
-    src/compiler/main.c
-    src/compiler/main_options_parse.c
-    src/compiler/arena.c
-    src/compiler/diag.c
-    src/compiler/lexer.c
-    src/compiler/ast.c
-    src/compiler/parser.c
-    src/compiler/genmeta.c
-    src/common/json.c
-    src/compiler/nsresolve.c
-    src/compiler/binder.c
-    src/compiler/checker.c
-    src/compiler/definite.c
-    src/compiler/irgen.c
-    src/compiler/irgen_abi.c
-    src/compiler/irgen_arc.c
-    src/compiler/irgen_async.c
-    src/compiler/irgen_builtins.c
-    src/compiler/irgen_call.c
-    src/compiler/irgen_call_async.c
-    src/compiler/irgen_call_builtins.c
-    src/compiler/irgen_call_spec.c
-    src/compiler/irgen_emit.c
-    src/compiler/irgen_expr.c
-    src/compiler/irgen_expr_access.c
-    src/compiler/irgen_expr_construct.c
-    src/compiler/irgen_expr_core.c
-    src/compiler/irgen_expr_dispatch.c
-    src/compiler/irgen_expr_lambda.c
-    src/compiler/irgen_expr_ops.c
-    src/compiler/irgen_generics.c
-    src/compiler/irgen_manifest.c
-    src/compiler/irgen_reflect.c
-    src/compiler/irgen_shard.c
-    src/compiler/irgen_stmt.c
-    src/compiler/irgen_weak.c
-    src/compiler/irgen_compact.cpp
-    src/compiler/codegen_split.cpp
-    src/compiler/build_cache.cpp
-    src/compiler/build_partition.cpp
-    src/compiler/list_width_hoist.cpp
-    src/compiler/guard_version.cpp
-    src/compiler/optimizer.c
-    src/compiler/opt_tbaa.c
-    src/compiler/package.c
-    src/compiler/crosscomp.c
-    src/compiler/winres.c
-    src/compiler/embedres.c
+    src/compiler_c/main.c
+    src/compiler_c/main_options_parse.c
+    src/compiler_c/arena.c
+    src/compiler_c/diag.c
+    src/compiler_c/lexer.c
+    src/compiler_c/ast.c
+    src/compiler_c/parser.c
+    src/compiler_c/genmeta.c
+    src/common_c/json.c
+    src/compiler_c/nsresolve.c
+    src/compiler_c/binder.c
+    src/compiler_c/checker.c
+    src/compiler_c/definite.c
+    src/compiler_c/irgen.c
+    src/compiler_c/irgen_abi.c
+    src/compiler_c/irgen_arc.c
+    src/compiler_c/irgen_async.c
+    src/compiler_c/irgen_builtins.c
+    src/compiler_c/irgen_call.c
+    src/compiler_c/irgen_call_async.c
+    src/compiler_c/irgen_call_builtins.c
+    src/compiler_c/irgen_call_spec.c
+    src/compiler_c/irgen_emit.c
+    src/compiler_c/irgen_expr.c
+    src/compiler_c/irgen_expr_access.c
+    src/compiler_c/irgen_expr_construct.c
+    src/compiler_c/irgen_expr_core.c
+    src/compiler_c/irgen_expr_dispatch.c
+    src/compiler_c/irgen_expr_lambda.c
+    src/compiler_c/irgen_expr_ops.c
+    src/compiler_c/irgen_generics.c
+    src/compiler_c/irgen_manifest.c
+    src/compiler_c/irgen_reflect.c
+    src/compiler_c/irgen_shard.c
+    src/compiler_c/irgen_stmt.c
+    src/compiler_c/irgen_weak.c
+    src/compiler_c/irgen_compact.cpp
+    src/compiler_c/codegen_split.cpp
+    src/compiler_c/build_cache.cpp
+    src/compiler_c/build_partition.cpp
+    src/compiler_c/list_width_hoist.cpp
+    src/compiler_c/guard_version.cpp
+    src/compiler_c/optimizer.c
+    src/compiler_c/opt_tbaa.c
+    src/compiler_c/package.c
+    src/compiler_c/crosscomp.c
+    src/compiler_c/winres.c
+    src/compiler_c/embedres.c
     src/packaging/apk.c
     src/packaging/ipa.c
     src/packaging/mobile_postlink.c
-    src/compiler/builtin_api.c
-    src/compiler/symbols.c
-    src/compiler/query.c
-    src/compiler/markup_check.c
-    src/compiler/suggest.c
-    src/runtime/rt_decimal.c
+    src/compiler_c/builtin_api.c
+    src/compiler_c/symbols.c
+    src/compiler_c/query.c
+    src/compiler_c/markup_check.c
+    src/compiler_c/suggest.c
+    src/runtime_c/rt_decimal.c
     # compressor side of embedded resources (embedres.c embed_maybe_compress)
-    src/common/miniz.c
-    src/common/miniz_tinfl.c
-    src/common/miniz_tdef.c
+    src/common_c/miniz.c
+    src/common_c/miniz_tinfl.c
+    src/common_c/miniz_tdef.c
 )
-target_include_directories(zanc PRIVATE src/compiler src/common ${LLVM_INCLUDE_DIRS})
+target_include_directories(zanc PRIVATE src/compiler_c src/common_c ${LLVM_INCLUDE_DIRS})
 target_compile_features(zanc PRIVATE cxx_std_17)
 if(MSVC)
     target_link_libraries(zanc PRIVATE ${LLVM_LIBS} winhttp)
@@ -267,10 +267,10 @@ endif()
 
 # ---- Socket-async reactor object (S4b-2) ----
 # Programs that use socket await (await Socket.ReadReady/WriteReady) link a
-# small readiness reactor built from src/runtime/rt_io.c (epoll/kqueue/IOCP).
+# small readiness reactor built from src/runtime_c/rt_io.c (epoll/kqueue/IOCP).
 # It is compiled here as a standalone object (stackless IO depends only
 # on zan_co_ready, which the produced program provides inline). zanc injects
-# this object into the link only when a program actually uses socket await (see src/compiler/main.c). The object must
+# this object into the link only when a program actually uses socket await (see src/compiler_c/main.c). The object must
 # match the ABI of zanc's produced objects: on Windows zanc emits
 # x86_64-w64-windows-gnu (MinGW) objects and links them with the bundled GNU ld,
 # so compile the reactor with a MinGW gcc (NOT clang-cl/MSVC); elsewhere the
@@ -368,14 +368,14 @@ endif()
 option(ZAN_PURE_ZAN_RUNTIME "Build migrated runtime objects in pure Zan via zanc -c" ON)
 
 set(ZAN_RT_IO_ZAN_SRCS
-    ${CMAKE_SOURCE_DIR}/src/runtime/zan/io/rt_io_plat.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/zan/io/rt_io_addr.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/zan/io/rt_io_gate.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/zan/io/rt_io_dns.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/zan/io/rt_io_reactor.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/zan/io/rt_io_reactor_posix.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/zan/io/rt_io_sched.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/zan/io/rt_io_sched_worker.zan)
+    ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_plat.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_addr.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_gate.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_dns.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_reactor.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_reactor_posix.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_sched.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_sched_worker.zan)
 
 set(ZAN_RT_IO_OBJ "${CMAKE_BINARY_DIR}/zanrt_io${CMAKE_C_OUTPUT_EXTENSION}")
 if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE))
@@ -395,23 +395,23 @@ else()
     add_custom_command(
         OUTPUT ${ZAN_RT_IO_OBJ}
         COMMAND ${ZAN_RT_OBJ_CC} ${ZAN_RT_OBJ_FLAGS} ${ZAN_RT_OBJ_DEFS} -DZAN_IO_STACKLESS_ONLY
-                -I ${CMAKE_SOURCE_DIR}/src/runtime ${ZAN_RT_OBJ_OPT} ${ZAN_RT_OBJ_SECTIONS}
-                -c ${CMAKE_SOURCE_DIR}/src/runtime/rt_io.c -o ${ZAN_RT_IO_OBJ}
-        DEPENDS ${CMAKE_SOURCE_DIR}/src/runtime/rt_io.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/rt_io.h
-                ${CMAKE_SOURCE_DIR}/src/runtime/rt_co.h
-                ${CMAKE_SOURCE_DIR}/src/runtime/rt_timer.h
-                ${CMAKE_SOURCE_DIR}/src/common/host_oom.h
-                ${CMAKE_SOURCE_DIR}/src/runtime/rt_crash.h
-                ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_addr.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_dns.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_co_pool.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_co_sched.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_gate.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_epoll.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_kqueue.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_iocp.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_select.c
+                -I ${CMAKE_SOURCE_DIR}/src/runtime_c ${ZAN_RT_OBJ_OPT} ${ZAN_RT_OBJ_SECTIONS}
+                -c ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_io.c -o ${ZAN_RT_IO_OBJ}
+        DEPENDS ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_io.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_io.h
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_co.h
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_timer.h
+                ${CMAKE_SOURCE_DIR}/src/common_c/host_oom.h
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_crash.h
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/io/rt_io_addr.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/io/rt_io_dns.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/io/rt_io_co_pool.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/io/rt_io_co_sched.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/io/rt_io_gate.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/io/rt_io_epoll.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/io/rt_io_kqueue.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/io/rt_io_iocp.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/io/rt_io_select.c
         COMMENT "Building socket-async reactor object (zanrt_io)"
         VERBATIM)
     add_custom_target(zanrt_io ALL DEPENDS ${ZAN_RT_IO_OBJ})
@@ -435,18 +435,18 @@ set(ZAN_RT_TIMER_DBL_OBJ "${CMAKE_BINARY_DIR}/zanrt_timer_dbl${CMAKE_C_OUTPUT_EX
 set(ZAN_RT_TIMER_ARCHIVE "${CMAKE_BINARY_DIR}/libzantimer.a")
 if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE))
     set(ZAN_RT_TIMER_CORE_ZAN_SRCS
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/timer/rt_timer_plat.zan
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/timer/rt_timer_defer.zan
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/timer/rt_timer_diag.zan
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/timer/rt_timer_core.zan
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/timer/rt_timer_co.zan
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/timer/rt_timer_misc.zan
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/timer/rt_timer_task.zan
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/timer/rt_timer_gc.zan
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/timer/rt_timer_gc_collect.zan
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/timer/rt_timer_leak.zan)
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_plat.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_defer.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_diag.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_core.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_co.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_misc.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_task.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_gc.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_gc_collect.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_leak.zan)
     set(ZAN_RT_TIMER_DBL_ZAN_SRC
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/timer/rt_timer_dbl.zan)
+        ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_dbl.zan)
     set(ZAN_RT_TIMER_ZAN_SRCS
         ${ZAN_RT_TIMER_CORE_ZAN_SRCS}
         ${ZAN_RT_TIMER_DBL_ZAN_SRC})
@@ -479,24 +479,24 @@ else()
     add_custom_command(
         OUTPUT ${ZAN_RT_TIMER_OBJ} ${ZAN_RT_TIMER_ARCHIVE}
         COMMAND ${ZAN_RT_OBJ_CC} ${ZAN_RT_OBJ_FLAGS} ${ZAN_RT_OBJ_DEFS} -std=c11
-                -I ${CMAKE_SOURCE_DIR}/src/runtime ${ZAN_RT_OBJ_OPT} ${ZAN_RT_OBJ_SECTIONS}
-                -c ${CMAKE_SOURCE_DIR}/src/runtime/rt_timer.c -o ${ZAN_RT_TIMER_OBJ}
+                -I ${CMAKE_SOURCE_DIR}/src/runtime_c ${ZAN_RT_OBJ_OPT} ${ZAN_RT_OBJ_SECTIONS}
+                -c ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_timer.c -o ${ZAN_RT_TIMER_OBJ}
         COMMAND ${CMAKE_COMMAND} -E rm -f ${ZAN_RT_TIMER_ARCHIVE}
         COMMAND ${CMAKE_AR} rc ${ZAN_RT_TIMER_ARCHIVE} ${ZAN_RT_TIMER_OBJ}
         COMMAND ${CMAKE_RANLIB} ${ZAN_RT_TIMER_ARCHIVE}
-        DEPENDS ${CMAKE_SOURCE_DIR}/src/runtime/rt_timer.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/rt_timer.h
-                ${CMAKE_SOURCE_DIR}/src/common/host_oom.h
-                ${CMAKE_SOURCE_DIR}/src/runtime/rt_crash.h
-                ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_diag.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_core.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_co.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_task.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_misc.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_gc.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_leak.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_defer.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/rt_siphash.h
+        DEPENDS ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_timer.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_timer.h
+                ${CMAKE_SOURCE_DIR}/src/common_c/host_oom.h
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_crash.h
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/timer/rt_timer_diag.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/timer/rt_timer_core.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/timer/rt_timer_co.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/timer/rt_timer_task.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/timer/rt_timer_misc.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/timer/rt_timer_gc.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/timer/rt_timer_leak.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/timer/rt_timer_defer.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_siphash.h
         COMMENT "Building unified timer runtime object/archive (zanrt_timer)"
         VERBATIM)
     add_custom_target(zanrt_timer ALL DEPENDS ${ZAN_RT_TIMER_OBJ} ${ZAN_RT_TIMER_ARCHIVE})
@@ -521,9 +521,9 @@ set(ZAN_RT_CRASH_OBJ "${CMAKE_BINARY_DIR}/zanrt_crash${CMAKE_C_OUTPUT_EXTENSION}
 set(ZAN_RT_CRASH_ARCHIVE "${CMAKE_BINARY_DIR}/libzancrash.a")
 if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE))
     set(ZAN_RT_CRASH_ZAN_SRCS
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/crash/rt_crash_win_io.zan
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/crash/rt_crash_win_guard.zan
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/crash/rt_crash_posix.zan)
+        ${CMAKE_SOURCE_DIR}/src/runtime/crash/rt_crash_win_io.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/crash/rt_crash_win_guard.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/crash/rt_crash_posix.zan)
     add_custom_command(
         OUTPUT ${ZAN_RT_CRASH_OBJ} ${ZAN_RT_CRASH_ARCHIVE}
         COMMAND $<TARGET_FILE:zanc> -c -Os --no-runtime-checks
@@ -547,17 +547,17 @@ else()
     add_custom_command(
         OUTPUT ${ZAN_RT_CRASH_OBJ} ${ZAN_RT_CRASH_ARCHIVE}
         COMMAND ${ZAN_RT_OBJ_CC} ${ZAN_RT_OBJ_FLAGS} ${ZAN_RT_OBJ_DEFS} -std=c11
-                -I ${CMAKE_SOURCE_DIR}/src/runtime ${ZAN_RT_OBJ_OPT} ${ZAN_RT_OBJ_SECTIONS}
-                -c ${CMAKE_SOURCE_DIR}/src/runtime/rt_crash.c -o ${ZAN_RT_CRASH_OBJ}
+                -I ${CMAKE_SOURCE_DIR}/src/runtime_c ${ZAN_RT_OBJ_OPT} ${ZAN_RT_OBJ_SECTIONS}
+                -c ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_crash.c -o ${ZAN_RT_CRASH_OBJ}
         COMMAND ${CMAKE_COMMAND} -E rm -f ${ZAN_RT_CRASH_ARCHIVE}
         COMMAND ${CMAKE_AR} rc ${ZAN_RT_CRASH_ARCHIVE} ${ZAN_RT_CRASH_OBJ}
         COMMAND ${CMAKE_RANLIB} ${ZAN_RT_CRASH_ARCHIVE}
-        DEPENDS ${CMAKE_SOURCE_DIR}/src/runtime/rt_crash.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/rt_crash.h
-                ${CMAKE_SOURCE_DIR}/src/runtime/crash/rt_crash_win_io.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/crash/rt_crash_win_sym.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/crash/rt_crash_win_guard.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/crash/rt_crash_posix.c
+        DEPENDS ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_crash.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_crash.h
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/crash/rt_crash_win_io.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/crash/rt_crash_win_sym.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/crash/rt_crash_win_guard.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/crash/rt_crash_posix.c
         COMMENT "Building crash reporter runtime object/archive (zanrt_crash)"
         VERBATIM)
     add_custom_target(zanrt_crash ALL DEPENDS ${ZAN_RT_CRASH_OBJ} ${ZAN_RT_CRASH_ARCHIVE})
@@ -578,12 +578,12 @@ endif()
 # in zan_crypto.obj. The compatibility aggregate remains a native-test input;
 # every production toolchain compiles the hw sources independently.
 file(GLOB ZAN_RT_CRYPTO_TUS CONFIGURE_DEPENDS
-    "${CMAKE_SOURCE_DIR}/src/accel/hw/rt_hw_*.c")
+    "${CMAKE_SOURCE_DIR}/src/accel_c/hw/rt_hw_*.c")
 file(GLOB ZAN_RT_CRYPTO_HEADERS CONFIGURE_DEPENDS
-    "${CMAKE_SOURCE_DIR}/src/accel/hw/*.h")
-list(APPEND ZAN_RT_CRYPTO_HEADERS ${CMAKE_SOURCE_DIR}/src/accel/zan_hw_accel.h)
+    "${CMAKE_SOURCE_DIR}/src/accel_c/hw/*.h")
+list(APPEND ZAN_RT_CRYPTO_HEADERS ${CMAKE_SOURCE_DIR}/src/accel_c/zan_hw_accel.h)
 set(ZAN_RT_CRYPTO_SOURCES
-    ${CMAKE_SOURCE_DIR}/src/accel/zan_hw_accel.c
+    ${CMAKE_SOURCE_DIR}/src/accel_c/zan_hw_accel.c
     ${ZAN_RT_CRYPTO_HEADERS} ${ZAN_RT_CRYPTO_TUS})
 
 # Selfhost bundles use the same member boundaries with their own compiler/ABI.
@@ -603,16 +603,16 @@ function(zan_add_crypto_archive archive compiler)
             add_custom_command(
                 OUTPUT ${_crypto_obj}
                 COMMAND $<TARGET_FILE:zanc> -c -O2 --no-runtime-checks
-                        ${CMAKE_SOURCE_DIR}/src/runtime/zan/rt_hw_asym.zan
+                        ${CMAKE_SOURCE_DIR}/src/runtime/rt_hw_asym.zan
                         -o ${_crypto_obj}
-                DEPENDS zanc ${CMAKE_SOURCE_DIR}/src/runtime/zan/rt_hw_asym.zan
+                DEPENDS zanc ${CMAKE_SOURCE_DIR}/src/runtime/rt_hw_asym.zan
                 COMMENT "Building ${_crypto_stem} in pure Zan for ${_crypto_archive_stem}"
                 VERBATIM)
         else()
             add_custom_command(
                 OUTPUT ${_crypto_obj}
                 COMMAND ${compiler} ${ZAN_RT_OBJ_DEFS} -std=c11
-                        -I ${CMAKE_SOURCE_DIR}/src/accel -I ${CMAKE_SOURCE_DIR}/src/runtime
+                        -I ${CMAKE_SOURCE_DIR}/src/accel_c -I ${CMAKE_SOURCE_DIR}/src/runtime_c
                         ${_crypto_extra_flags} -c ${_crypto_src}
                         -MMD -MF "${_crypto_obj}.d" -MT "${_crypto_obj}" -o ${_crypto_obj}
                 DEPENDS ${_crypto_src} ${ZAN_RT_CRYPTO_HEADERS}
@@ -660,7 +660,7 @@ if(NOT (ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING))
         VERBATIM)
 endif()
 
-# Generic embedded-resource read API (src/runtime/zan/zan_embed_api.zan). The data
+# Generic embedded-resource read API (src/runtime/zan_embed_api.zan). The data
 # table is registered by a generated object (scripts/gen_embed.ps1) when a
 # program embeds resources; the API object itself is injected whenever a
 # program *references* the zan_embed_* functions (e.g. any GUI program calling
@@ -671,12 +671,12 @@ if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING)
     add_custom_command(
         OUTPUT ${ZAN_EMBED_OBJ}
         COMMAND $<TARGET_FILE:zanc> -c -O2 --no-runtime-checks
-                ${CMAKE_SOURCE_DIR}/src/runtime/zan/zan_embed_api.zan
+                ${CMAKE_SOURCE_DIR}/src/runtime/zan_embed_api.zan
                 -o ${ZAN_EMBED_OBJ}
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 ${ZAN_EMBED_OBJ} $<TARGET_FILE_DIR:zanc>/zan_embed_api${CMAKE_C_OUTPUT_EXTENSION}
         DEPENDS zanc
-                ${CMAKE_SOURCE_DIR}/src/runtime/zan/zan_embed_api.zan
+                ${CMAKE_SOURCE_DIR}/src/runtime/zan_embed_api.zan
         COMMENT "Building embedded-resource API object in pure Zan (zan_embed_api)"
         VERBATIM)
     add_custom_target(zan_embed_api ALL DEPENDS ${ZAN_EMBED_OBJ})
@@ -684,13 +684,13 @@ else()
     add_custom_command(
         OUTPUT ${ZAN_EMBED_OBJ}
         COMMAND ${ZAN_RT_OBJ_CC} ${ZAN_RT_OBJ_FLAGS} ${ZAN_RT_OBJ_OPT} ${ZAN_RT_OBJ_SECTIONS}
-                -I ${CMAKE_SOURCE_DIR}/src/embed -I ${CMAKE_SOURCE_DIR}/src/runtime
-                -c ${CMAKE_SOURCE_DIR}/src/embed/zan_embed_api.c
+                -I ${CMAKE_SOURCE_DIR}/src/embed_c -I ${CMAKE_SOURCE_DIR}/src/runtime_c
+                -c ${CMAKE_SOURCE_DIR}/src/embed_c/zan_embed_api.c
                 -o ${ZAN_EMBED_OBJ}
-        DEPENDS ${CMAKE_SOURCE_DIR}/src/embed/zan_embed_api.c
-                ${CMAKE_SOURCE_DIR}/src/embed/zan_embed_string.h
-                ${CMAKE_SOURCE_DIR}/src/common/zan_abi.h
-                ${CMAKE_SOURCE_DIR}/src/common/host_oom.h
+        DEPENDS ${CMAKE_SOURCE_DIR}/src/embed_c/zan_embed_api.c
+                ${CMAKE_SOURCE_DIR}/src/embed_c/zan_embed_string.h
+                ${CMAKE_SOURCE_DIR}/src/common_c/zan_abi.h
+                ${CMAKE_SOURCE_DIR}/src/common_c/host_oom.h
         COMMENT "Building embedded-resource API object (zan_embed_api)"
         VERBATIM)
     add_custom_target(zan_embed_api ALL DEPENDS ${ZAN_EMBED_OBJ})
@@ -698,8 +698,8 @@ else()
 endif()
 target_compile_definitions(zanc PRIVATE ZAN_EMBED_OBJ="${ZAN_EMBED_OBJ}")
 
-# Compressed-resource decoder (src/runtime/zan/zan_inflate.zan; C fallback in
-# src/embed/zan_inflate.c + vendored miniz).
+# Compressed-resource decoder (src/runtime/zan_inflate.zan; C fallback in
+# src/embed_c/zan_inflate.c + vendored miniz).
 # zanc's --embed bakes deflate-compressed payloads and the inline read API it
 # emits calls zan_embed_decode/rawlen/uncrypt here; the object is linked next to
 # zanc like ZAN_EMBED_OBJ and injected whenever a program embeds resources
@@ -709,12 +709,12 @@ if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING)
     add_custom_command(
         OUTPUT ${ZAN_INFLATE_OBJ}
         COMMAND $<TARGET_FILE:zanc> -c -O2 --no-runtime-checks
-                ${CMAKE_SOURCE_DIR}/src/runtime/zan/zan_inflate.zan
+                ${CMAKE_SOURCE_DIR}/src/runtime/zan_inflate.zan
                 -o ${ZAN_INFLATE_OBJ}
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 ${ZAN_INFLATE_OBJ} $<TARGET_FILE_DIR:zanc>/zan_inflate${CMAKE_C_OUTPUT_EXTENSION}
         DEPENDS zanc
-                ${CMAKE_SOURCE_DIR}/src/runtime/zan/zan_inflate.zan
+                ${CMAKE_SOURCE_DIR}/src/runtime/zan_inflate.zan
         COMMENT "Building embedded-resource inflate object in pure Zan (zan_inflate)"
         VERBATIM)
     add_custom_target(zan_inflate ALL DEPENDS ${ZAN_INFLATE_OBJ})
@@ -724,16 +724,16 @@ else()
         COMMAND ${ZAN_RT_OBJ_CC} ${ZAN_RT_OBJ_FLAGS} ${ZAN_RT_OBJ_OPT} ${ZAN_RT_OBJ_SECTIONS}
                 -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO
                 -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS
-                -I ${CMAKE_SOURCE_DIR}/src/common
-                -c ${CMAKE_SOURCE_DIR}/src/embed/zan_inflate.c
+                -I ${CMAKE_SOURCE_DIR}/src/common_c
+                -c ${CMAKE_SOURCE_DIR}/src/embed_c/zan_inflate.c
                 -o ${ZAN_INFLATE_OBJ}
-        DEPENDS ${CMAKE_SOURCE_DIR}/src/embed/zan_inflate.c
-                ${CMAKE_SOURCE_DIR}/src/embed/zan_embed_string.h
-                ${CMAKE_SOURCE_DIR}/src/common/zan_abi.h
-                ${CMAKE_SOURCE_DIR}/src/common/miniz.c
-                ${CMAKE_SOURCE_DIR}/src/common/miniz_tinfl.c
-                ${CMAKE_SOURCE_DIR}/src/common/miniz_tdef.c
-                ${CMAKE_SOURCE_DIR}/src/common/miniz.h
+        DEPENDS ${CMAKE_SOURCE_DIR}/src/embed_c/zan_inflate.c
+                ${CMAKE_SOURCE_DIR}/src/embed_c/zan_embed_string.h
+                ${CMAKE_SOURCE_DIR}/src/common_c/zan_abi.h
+                ${CMAKE_SOURCE_DIR}/src/common_c/miniz.c
+                ${CMAKE_SOURCE_DIR}/src/common_c/miniz_tinfl.c
+                ${CMAKE_SOURCE_DIR}/src/common_c/miniz_tdef.c
+                ${CMAKE_SOURCE_DIR}/src/common_c/miniz.h
         COMMENT "Building embedded-resource inflate object (zan_inflate)"
         VERBATIM)
     add_custom_target(zan_inflate ALL DEPENDS ${ZAN_INFLATE_OBJ})
@@ -744,9 +744,9 @@ target_compile_definitions(zanc PRIVATE ZAN_INFLATE_OBJ="${ZAN_INFLATE_OBJ}")
 # zanc itself hosts the compressor side (embed_maybe_compress in embedres.c):
 # full miniz, still no zip (miniz_zip.c is not compiled).
 target_sources(zanc PRIVATE
-    ${CMAKE_SOURCE_DIR}/src/common/miniz.c
-    ${CMAKE_SOURCE_DIR}/src/common/miniz_tinfl.c
-    ${CMAKE_SOURCE_DIR}/src/common/miniz_tdef.c)
+    ${CMAKE_SOURCE_DIR}/src/common_c/miniz.c
+    ${CMAKE_SOURCE_DIR}/src/common_c/miniz_tinfl.c
+    ${CMAKE_SOURCE_DIR}/src/common_c/miniz_tdef.c)
 
 # Multi-worker variant of the reactor: same source compiled with -DZAN_CO_DRIVER
 # so it also supplies the thread-pool cooperative coroutine driver. zanc links
@@ -770,23 +770,23 @@ else()
     add_custom_command(
         OUTPUT ${ZAN_RT_IO_MT_OBJ}
         COMMAND ${ZAN_RT_OBJ_CC} ${ZAN_RT_OBJ_FLAGS} ${ZAN_RT_OBJ_DEFS} -DZAN_IO_STACKLESS_ONLY -DZAN_CO_DRIVER
-                -I ${CMAKE_SOURCE_DIR}/src/runtime ${ZAN_RT_OBJ_OPT} ${ZAN_RT_OBJ_SECTIONS}
-                -c ${CMAKE_SOURCE_DIR}/src/runtime/rt_io.c -o ${ZAN_RT_IO_MT_OBJ}
-        DEPENDS ${CMAKE_SOURCE_DIR}/src/runtime/rt_io.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/rt_io.h
-                ${CMAKE_SOURCE_DIR}/src/runtime/rt_co.h
-                ${CMAKE_SOURCE_DIR}/src/runtime/rt_timer.h
-                ${CMAKE_SOURCE_DIR}/src/common/host_oom.h
-                ${CMAKE_SOURCE_DIR}/src/runtime/rt_crash.h
-                ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_addr.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_dns.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_co_pool.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_co_sched.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_gate.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_epoll.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_kqueue.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_iocp.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_select.c
+                -I ${CMAKE_SOURCE_DIR}/src/runtime_c ${ZAN_RT_OBJ_OPT} ${ZAN_RT_OBJ_SECTIONS}
+                -c ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_io.c -o ${ZAN_RT_IO_MT_OBJ}
+        DEPENDS ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_io.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_io.h
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_co.h
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_timer.h
+                ${CMAKE_SOURCE_DIR}/src/common_c/host_oom.h
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_crash.h
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/io/rt_io_addr.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/io/rt_io_dns.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/io/rt_io_co_pool.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/io/rt_io_co_sched.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/io/rt_io_gate.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/io/rt_io_epoll.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/io/rt_io_kqueue.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/io/rt_io_iocp.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/io/rt_io_select.c
         COMMENT "Building multi-worker reactor object (zanrt_io_mt)"
         VERBATIM)
     add_custom_target(zanrt_io_mt ALL DEPENDS ${ZAN_RT_IO_MT_OBJ})
@@ -800,14 +800,14 @@ endif()
 
 # ---- Small-object allocator (--fast-alloc) ----
 # Per-thread caches, size-class free lists and owner-directed cross-thread
-# frees in front of the CRT's malloc (src/runtime/rt_mem.c). zanc links this
+# frees in front of the CRT's malloc (src/runtime_c/rt_mem.c). zanc links this
 # object -- with --wrap=malloc/free/calloc/realloc -- only for a program built
 # with --fast-alloc, because the wrap applies to the whole image.
 set(ZAN_RT_MEM_OBJ "${CMAKE_BINARY_DIR}/zanrt_mem${CMAKE_C_OUTPUT_EXTENSION}")
 if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE))
     set(ZAN_RT_MEM_ZAN_SRCS
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/mem/rt_mem_slab.zan
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/mem/rt_mem_alloc.zan)
+        ${CMAKE_SOURCE_DIR}/src/runtime/mem/rt_mem_slab.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/mem/rt_mem_alloc.zan)
     add_custom_command(
         OUTPUT ${ZAN_RT_MEM_OBJ}
         COMMAND $<TARGET_FILE:zanc> -c -O2 --no-runtime-checks
@@ -824,9 +824,9 @@ else()
     add_custom_command(
         OUTPUT ${ZAN_RT_MEM_OBJ}
         COMMAND ${ZAN_RT_OBJ_CC} ${ZAN_RT_OBJ_FLAGS} ${ZAN_RT_OBJ_DEFS} -std=c11
-                -I ${CMAKE_SOURCE_DIR}/src/runtime ${ZAN_RT_OBJ_OPT} ${ZAN_RT_OBJ_SECTIONS}
-                -c ${CMAKE_SOURCE_DIR}/src/runtime/rt_mem.c -o ${ZAN_RT_MEM_OBJ}
-        DEPENDS ${CMAKE_SOURCE_DIR}/src/runtime/rt_mem.c
+                -I ${CMAKE_SOURCE_DIR}/src/runtime_c ${ZAN_RT_OBJ_OPT} ${ZAN_RT_OBJ_SECTIONS}
+                -c ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_mem.c -o ${ZAN_RT_MEM_OBJ}
+        DEPENDS ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_mem.c
         COMMENT "Building small-object allocator object (zanrt_mem)"
         VERBATIM)
     add_custom_target(zanrt_mem ALL DEPENDS ${ZAN_RT_MEM_OBJ})
@@ -842,15 +842,15 @@ endif()
 set(ZAN_RT_SYNC_OBJ "${CMAKE_BINARY_DIR}/zanrt_sync${CMAKE_C_OUTPUT_EXTENSION}")
 if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE))
     set(ZAN_RT_SYNC_ZAN_SRCS
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/sync/rt_sync_plat.zan
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/sync/rt_sync_time.zan
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/sync/rt_sync_shm.zan
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/sync/rt_sync_thread.zan
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/sync/rt_sync_table.zan
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/sync/rt_sync_table_life.zan
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/sync/rt_sync_table_ops.zan
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/sync/rt_sync_net_sandbox.zan
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/sync/rt_sync_proc.zan)
+        ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_plat.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_time.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_shm.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_thread.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_table.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_table_life.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_table_ops.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_net_sandbox.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_proc.zan)
     add_custom_command(
         OUTPUT ${ZAN_RT_SYNC_OBJ}
         COMMAND $<TARGET_FILE:zanc> -c -O2 --no-runtime-checks
@@ -867,21 +867,21 @@ else()
     add_custom_command(
         OUTPUT ${ZAN_RT_SYNC_OBJ}
         COMMAND ${ZAN_RT_OBJ_CC} ${ZAN_RT_OBJ_FLAGS} -std=c11
-                -I ${CMAKE_SOURCE_DIR}/src/runtime ${ZAN_RT_OBJ_OPT} ${ZAN_RT_OBJ_SECTIONS}
-                -c ${CMAKE_SOURCE_DIR}/src/runtime/rt_sync.c -o ${ZAN_RT_SYNC_OBJ}
-        DEPENDS ${CMAKE_SOURCE_DIR}/src/runtime/rt_sync.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/rt_sync.h
-                ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_time.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_shm.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_thread.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_table.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_table_life.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_table_compat.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_table_edit.h
-                ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_table_ops.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_net.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_proc.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_proc_sandbox.c
+                -I ${CMAKE_SOURCE_DIR}/src/runtime_c ${ZAN_RT_OBJ_OPT} ${ZAN_RT_OBJ_SECTIONS}
+                -c ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_sync.c -o ${ZAN_RT_SYNC_OBJ}
+        DEPENDS ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_sync.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_sync.h
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/sync/rt_sync_time.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/sync/rt_sync_shm.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/sync/rt_sync_thread.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/sync/rt_sync_table.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/sync/rt_sync_table_life.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/sync/rt_sync_table_compat.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/sync/rt_sync_table_edit.h
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/sync/rt_sync_table_ops.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/sync/rt_sync_net.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/sync/rt_sync_proc.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/sync/rt_sync_proc_sandbox.c
         COMMENT "Building atomic/shared-memory runtime object (zanrt_sync)"
         VERBATIM)
     add_custom_target(zanrt_sync ALL DEPENDS ${ZAN_RT_SYNC_OBJ})
@@ -902,8 +902,8 @@ endif()
 set(ZAN_RT_FILE_OBJ "${CMAKE_BINARY_DIR}/zanrt_file${CMAKE_C_OUTPUT_EXTENSION}")
 if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE))
     set(ZAN_RT_FILE_ZAN_SRCS
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/file/rt_file_plat.zan
-        ${CMAKE_SOURCE_DIR}/src/runtime/zan/file/rt_file_api.zan)
+        ${CMAKE_SOURCE_DIR}/src/runtime/file/rt_file_plat.zan
+        ${CMAKE_SOURCE_DIR}/src/runtime/file/rt_file_api.zan)
     add_custom_command(
         OUTPUT ${ZAN_RT_FILE_OBJ}
         COMMAND $<TARGET_FILE:zanc> -c -O2 --no-runtime-checks
@@ -920,11 +920,11 @@ else()
     add_custom_command(
         OUTPUT ${ZAN_RT_FILE_OBJ}
         COMMAND ${ZAN_RT_OBJ_CC} ${ZAN_RT_OBJ_FLAGS} -std=c11
-                -I ${CMAKE_SOURCE_DIR}/src/runtime ${ZAN_RT_OBJ_OPT} ${ZAN_RT_OBJ_SECTIONS}
-                -c ${CMAKE_SOURCE_DIR}/src/runtime/rt_file.c -o ${ZAN_RT_FILE_OBJ}
-        DEPENDS ${CMAKE_SOURCE_DIR}/src/runtime/rt_file.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/file/rt_file_win.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/file/rt_file_posix.c
+                -I ${CMAKE_SOURCE_DIR}/src/runtime_c ${ZAN_RT_OBJ_OPT} ${ZAN_RT_OBJ_SECTIONS}
+                -c ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_file.c -o ${ZAN_RT_FILE_OBJ}
+        DEPENDS ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_file.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/file/rt_file_win.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/file/rt_file_posix.c
         COMMENT "Building file IO runtime object (zanrt_file)"
         VERBATIM)
     add_custom_target(zanrt_file ALL DEPENDS ${ZAN_RT_FILE_OBJ})
@@ -942,12 +942,12 @@ if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING)
     add_custom_command(
         OUTPUT ${ZAN_RT_DECIMAL_OBJ}
         COMMAND $<TARGET_FILE:zanc> -c -O2 --no-runtime-checks
-                ${CMAKE_SOURCE_DIR}/src/runtime/zan/rt_decimal.zan
+                ${CMAKE_SOURCE_DIR}/src/runtime/rt_decimal.zan
                 -o ${ZAN_RT_DECIMAL_OBJ}
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 ${ZAN_RT_DECIMAL_OBJ} $<TARGET_FILE_DIR:zanc>/zanrt_decimal${CMAKE_C_OUTPUT_EXTENSION}
         DEPENDS zanc
-                ${CMAKE_SOURCE_DIR}/src/runtime/zan/rt_decimal.zan
+                ${CMAKE_SOURCE_DIR}/src/runtime/rt_decimal.zan
         COMMENT "Building 128-bit decimal runtime object in pure Zan (zanrt_decimal)"
         VERBATIM)
     add_custom_target(zanrt_decimal ALL DEPENDS ${ZAN_RT_DECIMAL_OBJ})
@@ -956,10 +956,10 @@ else()
     add_custom_command(
         OUTPUT ${ZAN_RT_DECIMAL_OBJ}
         COMMAND ${ZAN_RT_OBJ_CC} ${ZAN_RT_OBJ_FLAGS} -std=c11
-                -I ${CMAKE_SOURCE_DIR}/src/runtime ${ZAN_RT_OBJ_OPT} ${ZAN_RT_OBJ_SECTIONS}
-                -c ${CMAKE_SOURCE_DIR}/src/runtime/rt_decimal.c -o ${ZAN_RT_DECIMAL_OBJ}
-        DEPENDS ${CMAKE_SOURCE_DIR}/src/runtime/rt_decimal.c
-                ${CMAKE_SOURCE_DIR}/src/runtime/rt_decimal.h
+                -I ${CMAKE_SOURCE_DIR}/src/runtime_c ${ZAN_RT_OBJ_OPT} ${ZAN_RT_OBJ_SECTIONS}
+                -c ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_decimal.c -o ${ZAN_RT_DECIMAL_OBJ}
+        DEPENDS ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_decimal.c
+                ${CMAKE_SOURCE_DIR}/src/runtime_c/rt_decimal.h
         COMMENT "Building 128-bit decimal runtime object (zanrt_decimal)"
         VERBATIM)
     add_custom_target(zanrt_decimal ALL DEPENDS ${ZAN_RT_DECIMAL_OBJ})
@@ -971,18 +971,18 @@ else()
         VERBATIM)
 endif()
 
-# ---- Stackless coroutine ready-queue driver (src/runtime/zan/rt_co.zan) ----
-# Pure-Zan replacement for src/runtime/rt_co.c used by single-threaded runtime
+# ---- Stackless coroutine ready-queue driver (src/runtime/rt_co.zan) ----
+# Pure-Zan replacement for src/runtime_c/rt_co.c used by single-threaded runtime
 # tests (zanrt_io_addr_test, zanrt_sigpipe_test) and standalone coroutine drivers.
 set(ZAN_RT_CO_OBJ "${CMAKE_BINARY_DIR}/zanrt_co${CMAKE_C_OUTPUT_EXTENSION}")
 if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING)
     add_custom_command(
         OUTPUT ${ZAN_RT_CO_OBJ}
         COMMAND $<TARGET_FILE:zanc> -c -O2 --no-runtime-checks
-                ${CMAKE_SOURCE_DIR}/src/runtime/zan/rt_co.zan
+                ${CMAKE_SOURCE_DIR}/src/runtime/rt_co.zan
                 -o ${ZAN_RT_CO_OBJ}
         DEPENDS zanc
-                ${CMAKE_SOURCE_DIR}/src/runtime/zan/rt_co.zan
+                ${CMAKE_SOURCE_DIR}/src/runtime/rt_co.zan
         COMMENT "Building stackless coroutine driver object in pure Zan (zanrt_co)"
         VERBATIM)
     add_custom_target(zanrt_co ALL DEPENDS ${ZAN_RT_CO_OBJ})
@@ -992,7 +992,7 @@ endif()
 # Bundle a small GNU ld + the redistributable MinGW-w64 runtime next to zanc so
 # that `zanc app.zan -o app.exe` needs only zan: no external clang / gcc / MSVC /
 # Windows SDK. Objects are emitted with the x86_64-w64-windows-gnu ABI and linked
-# in-process against this bundle (see src/compiler/main.c). If the bundle is
+# in-process against this bundle (see src/compiler_c/main.c). If the bundle is
 # absent at runtime, zanc falls back to a system clang targeting the same ABI.
 if(WIN32)
     option(ZAN_BUNDLE_TOOLCHAIN "Bundle GNU ld + MinGW runtime next to zanc" ON)
@@ -1203,24 +1203,24 @@ endif()
 # Reuses the compiler front-end (no LLVM dependency) plus the intellisense
 # engine to serve the Language Server Protocol over stdio.
 add_executable(zan-lsp
-    src/lsp/lsp_main.c
-    src/compiler/nsresolve.c
-    src/common/json.c
-    src/common/rpc.c
-    src/compiler/arena.c
-    src/compiler/builtin_api.c
-    src/compiler/diag.c
-    src/compiler/lexer.c
-    src/compiler/ast.c
-    src/compiler/parser.c
-    src/compiler/binder.c
-    src/compiler/checker.c
-    src/compiler/definite.c
-    src/compiler/package.c
-    src/compiler/suggest.c
-    src/lsp/intellisense.c
+    src/lsp_c/lsp_main.c
+    src/compiler_c/nsresolve.c
+    src/common_c/json.c
+    src/common_c/rpc.c
+    src/compiler_c/arena.c
+    src/compiler_c/builtin_api.c
+    src/compiler_c/diag.c
+    src/compiler_c/lexer.c
+    src/compiler_c/ast.c
+    src/compiler_c/parser.c
+    src/compiler_c/binder.c
+    src/compiler_c/checker.c
+    src/compiler_c/definite.c
+    src/compiler_c/package.c
+    src/compiler_c/suggest.c
+    src/lsp_c/intellisense.c
 )
-target_include_directories(zan-lsp PRIVATE src/compiler src/common src/lsp)
+target_include_directories(zan-lsp PRIVATE src/compiler_c src/common_c src/lsp_c)
 if(MSVC)
     target_compile_definitions(zan-lsp PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
@@ -1249,12 +1249,12 @@ endif()
 # ---- Debug Adapter (M9) ----
 # Exposes the IDE debugger engine over the Debug Adapter Protocol (stdio).
 add_executable(zan-dap
-    src/dap/dap_main.c
-    src/common/json.c
-    src/common/rpc.c
-    src/dap/debugger.c
+    src/dap_c/dap_main.c
+    src/common_c/json.c
+    src/common_c/rpc.c
+    src/dap_c/debugger.c
 )
-target_include_directories(zan-dap PRIVATE src/common src/dap)
+target_include_directories(zan-dap PRIVATE src/common_c src/dap_c)
 if(MSVC)
     target_compile_definitions(zan-dap PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
@@ -1268,12 +1268,12 @@ endif()
 # ---- Package Manager (zan-pm) ----
 # Standalone CLI package manager for the Zan language ecosystem.
 add_executable(zan-pm
-    src/pm/pm_main.c
-    src/compiler/package.c
-    src/compiler/arena.c
-    src/common/json.c
+    src/pm_c/pm_main.c
+    src/compiler_c/package.c
+    src/compiler_c/arena.c
+    src/common_c/json.c
 )
-target_include_directories(zan-pm PRIVATE src/compiler src/common src/pm)
+target_include_directories(zan-pm PRIVATE src/compiler_c src/common_c src/pm_c)
 if(MSVC)
     target_compile_definitions(zan-pm PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
@@ -1333,13 +1333,13 @@ if(ZAN_BUILD_GUI)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 $<TARGET_FILE:zanc> ${ZAN_ABI_PROBE}
         VERBATIM)
-    set_source_files_properties(src/drivers/gui/gui_runtime.c src/drivers/gui/gui_runtime_dwrite.cpp
+    set_source_files_properties(src/drivers_c/gui/gui_runtime.c src/drivers_c/gui/gui_runtime_dwrite.cpp
         PROPERTIES OBJECT_DEPENDS "${ZAN_ABI_PROBE}")
     if(WIN32)
         # gui_runtime_dwrite.cpp: DirectWrite glyph fallback (color emoji).
         # C++ because the SDK's dwrite.h only parses as C++; the rest of the
         # runtime stays C and calls it through the zan_dw_* extern "C" ABI.
-        add_library(zan_gui SHARED src/drivers/gui/gui_runtime.c src/runtime/rt_crash.c src/drivers/gui/gui_runtime_dwrite.cpp)
+        add_library(zan_gui SHARED src/drivers_c/gui/gui_runtime.c src/runtime_c/rt_crash.c src/drivers_c/gui/gui_runtime_dwrite.cpp)
         target_link_libraries(zan_gui PRIVATE user32 gdi32 dwmapi shcore imm32 ole32)
         zan_native_import_library(zan_gui)
         # Embedded WebView needs nothing here: the Edge WebView2 backend is
@@ -1354,15 +1354,15 @@ if(ZAN_BUILD_GUI)
         # Real Cocoa backend (Objective-C) + shared renderer + Metal GPU pipeline. The C file
         # is compiled with ZAN_GUI_COCOA so its macOS stub branch is disabled and
         # gui_runtime_mac.m supplies the native windowing/window-management ABI.
-        add_library(zan_gui SHARED src/drivers/gui/gui_runtime.c src/runtime/rt_crash.c src/drivers/gui/gui_runtime_mac.m src/drivers/gui/gui_metal_backend.m)
-        set_source_files_properties(src/drivers/gui/gui_runtime.c
+        add_library(zan_gui SHARED src/drivers_c/gui/gui_runtime.c src/runtime_c/rt_crash.c src/drivers_c/gui/gui_runtime_mac.m src/drivers_c/gui/gui_metal_backend.m)
+        set_source_files_properties(src/drivers_c/gui/gui_runtime.c
             PROPERTIES COMPILE_DEFINITIONS ZAN_GUI_COCOA)
         target_link_libraries(zan_gui PRIVATE m "-framework Cocoa" "-framework CoreText" "-framework QuartzCore" "-framework IOSurface" "-framework WebKit" "-framework Metal")
         set(ZAN_GUI_AVAILABLE TRUE)
     else()
         find_package(X11)
         if(X11_FOUND)
-            add_library(zan_gui SHARED src/drivers/gui/gui_runtime.c src/runtime/rt_crash.c)
+            add_library(zan_gui SHARED src/drivers_c/gui/gui_runtime.c src/runtime_c/rt_crash.c)
             target_include_directories(zan_gui PRIVATE ${X11_INCLUDE_DIR})
             target_link_libraries(zan_gui PRIVATE ${X11_LIBRARIES} m)
             find_package(Freetype QUIET)
@@ -1378,7 +1378,7 @@ if(ZAN_BUILD_GUI)
         endif()
     endif()
     if(ZAN_GUI_AVAILABLE)
-        target_include_directories(zan_gui PRIVATE ${CMAKE_SOURCE_DIR}/src/drivers ${CMAKE_SOURCE_DIR}/src/third_party ${CMAKE_SOURCE_DIR}/src/runtime)
+        target_include_directories(zan_gui PRIVATE ${CMAKE_SOURCE_DIR}/src/drivers_c ${CMAKE_SOURCE_DIR}/src/third_party_c ${CMAKE_SOURCE_DIR}/src/runtime_c)
         # Order-only edge: zanc (and its POST_BUILD probe refresh) before the
         # zan_gui submake reads the probe. See the B-ID23 comment above.
         add_dependencies(zan_gui zanc)
@@ -1386,8 +1386,8 @@ if(ZAN_BUILD_GUI)
 endif()
 
 if(ZAN_BUILD_IMAGE)
-    add_library(zan_image SHARED src/drivers/image/zan_image.c)
-    target_include_directories(zan_image PRIVATE ${CMAKE_SOURCE_DIR}/src/drivers ${CMAKE_SOURCE_DIR}/src/third_party ${CMAKE_SOURCE_DIR}/src/runtime)
+    add_library(zan_image SHARED src/drivers_c/image/zan_image.c)
+    target_include_directories(zan_image PRIVATE ${CMAKE_SOURCE_DIR}/src/drivers_c ${CMAKE_SOURCE_DIR}/src/third_party_c ${CMAKE_SOURCE_DIR}/src/runtime_c)
     if(NOT WIN32)
         target_link_libraries(zan_image PRIVATE m)
     endif()
@@ -1397,8 +1397,8 @@ endif()
 
 if(ZAN_BUILD_AUDIO)
     add_library(zan_audio SHARED
-        src/drivers/audio/zan_audio.c)
-    target_include_directories(zan_audio PRIVATE ${CMAKE_SOURCE_DIR}/src/drivers ${CMAKE_SOURCE_DIR}/src/third_party ${CMAKE_SOURCE_DIR}/src/runtime)
+        src/drivers_c/audio/zan_audio.c)
+    target_include_directories(zan_audio PRIVATE ${CMAKE_SOURCE_DIR}/src/drivers_c ${CMAKE_SOURCE_DIR}/src/third_party_c ${CMAKE_SOURCE_DIR}/src/runtime_c)
     if(WIN32)
         target_link_libraries(zan_audio PRIVATE ole32)
     else()
@@ -1414,8 +1414,8 @@ if(ZAN_BUILD_AUDIO)
 endif()
 
 if(ZAN_BUILD_VIDEO)
-    add_library(zan_video SHARED src/drivers/video/zan_video.c)
-    target_include_directories(zan_video PRIVATE ${CMAKE_SOURCE_DIR}/src/drivers ${CMAKE_SOURCE_DIR}/src/runtime)
+    add_library(zan_video SHARED src/drivers_c/video/zan_video.c)
+    target_include_directories(zan_video PRIVATE ${CMAKE_SOURCE_DIR}/src/drivers_c ${CMAKE_SOURCE_DIR}/src/runtime_c)
     if(NOT WIN32)
         find_package(Threads REQUIRED)
         target_link_libraries(zan_video PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
@@ -1426,8 +1426,8 @@ endif()
 
 if(ZAN_BUILD_GAME)
     if(TARGET zan_gui AND TARGET zan_image)
-        add_library(zan_game SHARED src/drivers/game/zan_game.c)
-        target_include_directories(zan_game PRIVATE ${CMAKE_SOURCE_DIR}/src/drivers ${CMAKE_SOURCE_DIR}/src/runtime)
+        add_library(zan_game SHARED src/drivers_c/game/zan_game.c)
+        target_include_directories(zan_game PRIVATE ${CMAKE_SOURCE_DIR}/src/drivers_c ${CMAKE_SOURCE_DIR}/src/runtime_c)
         target_link_libraries(zan_game PRIVATE zan_gui zan_image)
         if(WIN32)
             target_link_libraries(zan_game PRIVATE user32 gdi32)
@@ -1516,7 +1516,7 @@ endif()
 # emitted objects (Clang+lld-link on Windows, or native Linux/macOS), link the
 # runtime contract/stress CTest executables directly against the pure-Zan
 # zanrt_*.obj artifacts so ctest guards the production pure-Zan runtime rather
-# than legacy src/runtime/rt_*.c. Note: these test targets depend on zanrt_*
+# than legacy src/runtime_c/rt_*.c. Note: these test targets depend on zanrt_*
 # (which depend on zanc), so they are built as part of ALL rather than added
 # as dependencies of zanc (preventing a zanc -> test -> zanrt_* -> zanc cycle).
 set(ZAN_PURE_ZAN_CTEST_LINK FALSE)
@@ -1552,9 +1552,9 @@ if(ZAN_PURE_ZAN_CTEST_LINK)
 else()
     add_executable(zanrt_sync_test
         tests/runtime/rt_sync_test.c
-        src/runtime/rt_sync.c
-        src/runtime/rt_file.c
-        src/runtime/rt_timer.c # zan_rt_fatal: rt_sync's OOM funnel
+        src/runtime_c/rt_sync.c
+        src/runtime_c/rt_file.c
+        src/runtime_c/rt_timer.c # zan_rt_fatal: rt_sync's OOM funnel
     )
     add_dependencies(zanc zanrt_sync_test)
 endif()
@@ -1587,7 +1587,7 @@ add_test(NAME runtime_sync COMMAND zanrt_sync_test)
 add_executable(zanrt_crash_log_test
     tests/runtime/rt_crash_log_test.c
 )
-target_include_directories(zanrt_crash_log_test PRIVATE ${CMAKE_SOURCE_DIR}/src/runtime)
+target_include_directories(zanrt_crash_log_test PRIVATE ${CMAKE_SOURCE_DIR}/src/runtime_c)
 set_target_properties(zanrt_crash_log_test PROPERTIES
     C_STANDARD 11
     C_STANDARD_REQUIRED YES
@@ -1612,10 +1612,10 @@ if(ZAN_PURE_ZAN_CTEST_LINK)
 else()
     add_executable(zanrt_io_addr_test
         tests/runtime/rt_io_addr_test.c
-        src/runtime/rt_io.c
-        src/runtime/rt_co.c
-        src/runtime/rt_crash.c
-        src/runtime/rt_timer.c
+        src/runtime_c/rt_io.c
+        src/runtime_c/rt_co.c
+        src/runtime_c/rt_crash.c
+        src/runtime_c/rt_timer.c
     )
     add_dependencies(zanc zanrt_io_addr_test)
 endif()
@@ -1651,10 +1651,10 @@ if(NOT WIN32)
     else()
         add_executable(zanrt_sigpipe_test
             tests/runtime/rt_sigpipe_test.c
-            src/runtime/rt_io.c
-            src/runtime/rt_co.c
-            src/runtime/rt_crash.c
-            src/runtime/rt_timer.c
+            src/runtime_c/rt_io.c
+            src/runtime_c/rt_co.c
+            src/runtime_c/rt_crash.c
+            src/runtime_c/rt_timer.c
         )
         add_dependencies(zanc zanrt_sigpipe_test)
     endif()
@@ -1687,9 +1687,9 @@ if(NOT WIN32)
     else()
         add_executable(zanrt_fg_pool_test
             tests/runtime/rt_fg_pool_test.c
-            src/runtime/rt_io.c
-            src/runtime/rt_crash.c
-            src/runtime/rt_timer.c
+            src/runtime_c/rt_io.c
+            src/runtime_c/rt_crash.c
+            src/runtime_c/rt_timer.c
         )
         add_dependencies(zanc zanrt_fg_pool_test)
     endif()
@@ -1719,8 +1719,8 @@ if(ZAN_PURE_ZAN_CTEST_LINK)
         WIN_LIBS ws2_32 mswsock advapi32 shell32)
 else()
     add_executable(zanrt_worker_eh_test
-      tests/runtime/rt_worker_eh_test.c src/runtime/rt_io.c
-      src/runtime/rt_crash.c src/runtime/rt_timer.c)
+      tests/runtime/rt_worker_eh_test.c src/runtime_c/rt_io.c
+      src/runtime_c/rt_crash.c src/runtime_c/rt_timer.c)
     add_dependencies(zanc zanrt_worker_eh_test)
 endif()
 target_compile_definitions(zanrt_worker_eh_test PRIVATE
@@ -1745,7 +1745,7 @@ if(ZAN_PURE_ZAN_CTEST_LINK)
         OBJS ${ZAN_EMBED_OBJ})
 else()
     add_executable(zan_embed_string_abi_test
-      tests/runtime/embed_string_abi.c src/embed/zan_embed_api.c)
+      tests/runtime/embed_string_abi.c src/embed_c/zan_embed_api.c)
     add_dependencies(zanc zan_embed_string_abi_test)
 endif()
 set_target_properties(zan_embed_string_abi_test PROPERTIES
@@ -1777,12 +1777,12 @@ if(ZAN_PURE_ZAN_CTEST_LINK)
 else()
     add_executable(zanrt_monitor_lock_test
       tests/runtime/monitor_lock.c
-      src/runtime/rt_sync.c
-      src/runtime/rt_file.c
-      src/runtime/rt_timer.c)
+      src/runtime_c/rt_sync.c
+      src/runtime_c/rt_file.c
+      src/runtime_c/rt_timer.c)
     add_dependencies(zanc zanrt_monitor_lock_test)
 endif()
-target_include_directories(zanrt_monitor_lock_test PRIVATE ${CMAKE_SOURCE_DIR}/src/runtime)
+target_include_directories(zanrt_monitor_lock_test PRIVATE ${CMAKE_SOURCE_DIR}/src/runtime_c)
 set_target_properties(zanrt_monitor_lock_test PROPERTIES
   C_STANDARD 11 C_STANDARD_REQUIRED YES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/cases")
@@ -1816,8 +1816,8 @@ if(ZAN_PURE_ZAN_CTEST_LINK)
         WIN_LIBS ws2_32 mswsock advapi32 shell32)
 else()
     add_executable(zanrt_task_frame_allocator_test
-      tests/runtime/task_frame_allocator.c src/runtime/rt_io.c
-      src/runtime/rt_crash.c src/runtime/rt_timer.c)
+      tests/runtime/task_frame_allocator.c src/runtime_c/rt_io.c
+      src/runtime_c/rt_crash.c src/runtime_c/rt_timer.c)
     add_dependencies(zanc zanrt_task_frame_allocator_test)
 endif()
 target_compile_definitions(zanrt_task_frame_allocator_test PRIVATE
@@ -1889,7 +1889,7 @@ if(WIN32)
       WIN_LIBS ws2_32 mswsock advapi32 shell32)
   else()
     add_executable(zanrt_iocp_timeout_test
-      tests/runtime/rt_iocp_timeout_test.c src/runtime/rt_crash.c src/runtime/rt_timer.c)
+      tests/runtime/rt_iocp_timeout_test.c src/runtime_c/rt_crash.c src/runtime_c/rt_timer.c)
     add_dependencies(zanc zanrt_iocp_timeout_test)
   endif()
   target_link_libraries(zanrt_iocp_timeout_test PRIVATE ws2_32 mswsock)
@@ -1906,7 +1906,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(zanrt_hash_salt_test tests/runtime/rt_hash_salt_test.c)
   target_compile_definitions(zanrt_hash_salt_test PRIVATE _GNU_SOURCE)
   target_include_directories(zanrt_hash_salt_test PRIVATE
-    ${CMAKE_SOURCE_DIR}/src/runtime)
+    ${CMAKE_SOURCE_DIR}/src/runtime_c)
   set_target_properties(zanrt_hash_salt_test PROPERTIES
     C_STANDARD 11 C_STANDARD_REQUIRED YES)
   target_link_libraries(zanrt_hash_salt_test PRIVATE Threads::Threads rt)
@@ -1920,10 +1920,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       OBJS ${ZAN_RT_TIMER_OBJ} ${ZAN_RT_CRASH_OBJ})
   else()
     add_executable(zanrt_io_handoff_test
-      tests/runtime/rt_io_handoff_test.c src/runtime/rt_timer.c src/runtime/rt_crash.c)
+      tests/runtime/rt_io_handoff_test.c src/runtime_c/rt_timer.c src/runtime_c/rt_crash.c)
   endif()
   target_compile_definitions(zanrt_io_handoff_test PRIVATE _GNU_SOURCE)
-  target_include_directories(zanrt_io_handoff_test PRIVATE ${CMAKE_SOURCE_DIR}/src/runtime)
+  target_include_directories(zanrt_io_handoff_test PRIVATE ${CMAKE_SOURCE_DIR}/src/runtime_c)
   target_link_libraries(zanrt_io_handoff_test PRIVATE Threads::Threads rt)
   add_test(NAME runtime_io_handoff COMMAND zanrt_io_handoff_test)
   set_tests_properties(runtime_io_handoff PROPERTIES TIMEOUT 15)
@@ -1935,13 +1935,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       OBJS ${ZAN_RT_IO_MT_OBJ} ${ZAN_RT_TIMER_OBJ} ${ZAN_RT_CRASH_OBJ})
   else()
     add_executable(zanrt_multiworker_soak_test
-      tests/runtime/rt_multiworker_soak_test.c src/runtime/rt_io.c
-      src/runtime/rt_timer.c src/runtime/rt_crash.c)
+      tests/runtime/rt_multiworker_soak_test.c src/runtime_c/rt_io.c
+      src/runtime_c/rt_timer.c src/runtime_c/rt_crash.c)
   endif()
   target_compile_definitions(zanrt_multiworker_soak_test PRIVATE
     _GNU_SOURCE ZAN_IO_STACKLESS_ONLY ZAN_CO_DRIVER)
   target_include_directories(zanrt_multiworker_soak_test PRIVATE
-    ${CMAKE_SOURCE_DIR}/src/runtime)
+    ${CMAKE_SOURCE_DIR}/src/runtime_c)
   set_target_properties(zanrt_multiworker_soak_test PROPERTIES
     C_STANDARD 11 C_STANDARD_REQUIRED YES)
   target_link_libraries(zanrt_multiworker_soak_test PRIVATE Threads::Threads rt)
@@ -1956,7 +1956,7 @@ set(ZAN_NATIVE_CPU_GATE_EXE
 add_custom_command(OUTPUT ${ZAN_NATIVE_CPU_GATE_EXE}
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/cases"
     COMMAND ${ZAN_RT_IO_CC} ${ZAN_RT_OBJ_DEFS} -std=c11 -O2
-        -I ${CMAKE_SOURCE_DIR}/src/accel -I ${CMAKE_SOURCE_DIR}/src/runtime
+        -I ${CMAKE_SOURCE_DIR}/src/accel_c -I ${CMAKE_SOURCE_DIR}/src/runtime_c
         ${CMAKE_SOURCE_DIR}/tests/native_cpu_feature_gates.c
         -o ${ZAN_NATIVE_CPU_GATE_EXE}
     DEPENDS ${CMAKE_SOURCE_DIR}/tests/native_cpu_feature_gates.c
@@ -1983,7 +1983,7 @@ endif()
 # mid-grow realloc (the dangling keys-pointer / leaked-val scenario).
 add_executable(zan_json_oom_test
     tests/unit/json_oom_test.c
-    src/common/json.c
+    src/common_c/json.c
 )
 target_include_directories(zan_json_oom_test PRIVATE ${CMAKE_SOURCE_DIR})
 target_compile_definitions(zan_json_oom_test PRIVATE ZAN_ALLOC_INJECT)
@@ -1999,7 +1999,7 @@ add_test(NAME unit_json_oom COMMAND zan_json_oom_test)
 # ---- json trailing-data rejection test (A2) ----
 add_executable(zan_json_trailing_test
     tests/unit/json_trailing_test.c
-    src/common/json.c
+    src/common_c/json.c
 )
 target_include_directories(zan_json_trailing_test PRIVATE ${CMAKE_SOURCE_DIR})
 set_target_properties(zan_json_trailing_test PROPERTIES
@@ -2014,7 +2014,7 @@ add_test(NAME unit_json_trailing COMMAND zan_json_trailing_test)
 # ---- json \u0000 rejection test (NUL truncation) ----
 add_executable(zan_json_nul_test
     tests/unit/json_nul_test.c
-    src/common/json.c
+    src/common_c/json.c
 )
 target_include_directories(zan_json_nul_test PRIVATE ${CMAKE_SOURCE_DIR})
 set_target_properties(zan_json_nul_test PROPERTIES
@@ -2029,14 +2029,14 @@ add_test(NAME unit_json_nul COMMAND zan_json_nul_test)
 # ---- package lock read/write unit test (H-003) ----
 add_executable(zan_package_lock_test
     tests/unit/package_lock_test.c
-    src/compiler/package.c
-    src/compiler/arena.c
-    src/common/json.c
+    src/compiler_c/package.c
+    src/compiler_c/arena.c
+    src/common_c/json.c
 )
 target_include_directories(zan_package_lock_test PRIVATE
     ${CMAKE_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/src/compiler
-    ${CMAKE_SOURCE_DIR}/src/common
+    ${CMAKE_SOURCE_DIR}/src/compiler_c
+    ${CMAKE_SOURCE_DIR}/src/common_c
 )
 set_target_properties(zan_package_lock_test PROPERTIES
     C_STANDARD 11
@@ -2050,14 +2050,14 @@ add_test(NAME unit_package_lock COMMAND zan_package_lock_test)
 # ---- package diamond dependency solver unit test (B-ID82) ----
 add_executable(zan_package_diamond_solver_test
     tests/unit/package_diamond_solver_test.c
-    src/compiler/package.c
-    src/compiler/arena.c
-    src/common/json.c
+    src/compiler_c/package.c
+    src/compiler_c/arena.c
+    src/common_c/json.c
 )
 target_include_directories(zan_package_diamond_solver_test PRIVATE
     ${CMAKE_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/src/compiler
-    ${CMAKE_SOURCE_DIR}/src/common
+    ${CMAKE_SOURCE_DIR}/src/compiler_c
+    ${CMAKE_SOURCE_DIR}/src/common_c
 )
 set_target_properties(zan_package_diamond_solver_test PROPERTIES
     C_STANDARD 11
@@ -2071,15 +2071,15 @@ add_test(NAME unit_package_diamond_solver COMMAND zan_package_diamond_solver_tes
 # ---- AST visitor & child iteration unit test (B-ID102) ----
 add_executable(zan_ast_visitor_test
     tests/unit/ast_visitor_test.c
-    src/compiler/ast.c
-    src/compiler/lexer.c
-    src/compiler/arena.c
-    src/compiler/diag.c
+    src/compiler_c/ast.c
+    src/compiler_c/lexer.c
+    src/compiler_c/arena.c
+    src/compiler_c/diag.c
 )
 target_include_directories(zan_ast_visitor_test PRIVATE
     ${CMAKE_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/src/compiler
-    ${CMAKE_SOURCE_DIR}/src/common
+    ${CMAKE_SOURCE_DIR}/src/compiler_c
+    ${CMAKE_SOURCE_DIR}/src/common_c
 )
 set_target_properties(zan_ast_visitor_test PROPERTIES
     C_STANDARD 11
@@ -2093,13 +2093,13 @@ add_test(NAME unit_ast_visitor COMMAND zan_ast_visitor_test)
 # ---- Diag deduplication & UAF protection unit test (B-ID106) ----
 add_executable(zan_diag_dedup_test
     tests/unit/diag_dedup_test.c
-    src/compiler/diag.c
-    src/compiler/arena.c
+    src/compiler_c/diag.c
+    src/compiler_c/arena.c
 )
 target_include_directories(zan_diag_dedup_test PRIVATE
     ${CMAKE_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/src/compiler
-    ${CMAKE_SOURCE_DIR}/src/common
+    ${CMAKE_SOURCE_DIR}/src/compiler_c
+    ${CMAKE_SOURCE_DIR}/src/common_c
 )
 set_target_properties(zan_diag_dedup_test PROPERTIES
     C_STANDARD 11
@@ -2113,14 +2113,14 @@ add_test(NAME unit_diag_dedup COMMAND zan_diag_dedup_test)
 # ---- package source-tree checksum unit test (B-ID90) ----
 add_executable(zan_package_tree_checksum_test
     tests/unit/package_tree_checksum_test.c
-    src/compiler/package.c
-    src/compiler/arena.c
-    src/common/json.c
+    src/compiler_c/package.c
+    src/compiler_c/arena.c
+    src/common_c/json.c
 )
 target_include_directories(zan_package_tree_checksum_test PRIVATE
     ${CMAKE_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/src/compiler
-    ${CMAKE_SOURCE_DIR}/src/common
+    ${CMAKE_SOURCE_DIR}/src/compiler_c
+    ${CMAKE_SOURCE_DIR}/src/common_c
 )
 set_target_properties(zan_package_tree_checksum_test PROPERTIES
     C_STANDARD 11
@@ -2134,14 +2134,14 @@ add_test(NAME unit_package_tree_checksum COMMAND zan_package_tree_checksum_test
 
 add_executable(zan_package_namespace_test
     tests/unit/package_namespace_test.c
-    src/compiler/package.c
-    src/compiler/arena.c
-    src/common/json.c
+    src/compiler_c/package.c
+    src/compiler_c/arena.c
+    src/common_c/json.c
 )
 target_include_directories(zan_package_namespace_test PRIVATE
     ${CMAKE_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/src/compiler
-    ${CMAKE_SOURCE_DIR}/src/common
+    ${CMAKE_SOURCE_DIR}/src/compiler_c
+    ${CMAKE_SOURCE_DIR}/src/common_c
 )
 set_target_properties(zan_package_namespace_test PROPERTIES
     C_STANDARD 11
@@ -3665,7 +3665,7 @@ set_tests_properties(diag_unassigned_local_string PROPERTIES TIMEOUT 60)
 # ---- RPC framing test (A3) ----
 add_executable(zan_rpc_framing_test
     tests/unit/rpc_framing_test.c
-    src/common/rpc.c
+    src/common_c/rpc.c
 )
 target_include_directories(zan_rpc_framing_test PRIVATE ${CMAKE_SOURCE_DIR})
 set_target_properties(zan_rpc_framing_test PROPERTIES
@@ -3700,8 +3700,8 @@ if(NOT WIN32 AND NOT APPLE)
   else()
     add_executable(zan_rt_mem_dblfree_test
       tests/runtime/rt_mem_dblfree_test.c
-      src/runtime/rt_mem.c
-      src/runtime/rt_timer.c # zan_rt_fatal: the slab guards funnel through it
+      src/runtime_c/rt_mem.c
+      src/runtime_c/rt_timer.c # zan_rt_fatal: the slab guards funnel through it
     )
   endif()
   target_include_directories(zan_rt_mem_dblfree_test PRIVATE ${CMAKE_SOURCE_DIR})
@@ -3728,8 +3728,8 @@ if(NOT WIN32 AND NOT APPLE)
   else()
     add_executable(zan_rt_mem_remote_test
       tests/runtime/rt_mem_remote_test.c
-      src/runtime/rt_mem.c
-      src/runtime/rt_timer.c # zan_rt_fatal: the slab guards funnel through it
+      src/runtime_c/rt_mem.c
+      src/runtime_c/rt_timer.c # zan_rt_fatal: the slab guards funnel through it
     )
   endif()
   target_include_directories(zan_rt_mem_remote_test PRIVATE ${CMAKE_SOURCE_DIR})
@@ -3753,7 +3753,7 @@ if(NOT WIN32 AND NOT APPLE)
   else()
     add_executable(zan_rt_mem_musl_calloc_test
       tests/runtime/rt_mem_musl_calloc_test.c
-      src/runtime/rt_mem.c src/runtime/rt_timer.c src/runtime/rt_crash.c)
+      src/runtime_c/rt_mem.c src/runtime_c/rt_timer.c src/runtime_c/rt_crash.c)
   endif()
   target_include_directories(zan_rt_mem_musl_calloc_test PRIVATE ${CMAKE_SOURCE_DIR})
   set_target_properties(zan_rt_mem_musl_calloc_test PROPERTIES
@@ -3777,7 +3777,7 @@ if(APPLE)
   else()
     add_executable(zan_rt_mem_apple_zone_test
       tests/runtime/rt_mem_apple_zone_test.c
-      src/runtime/rt_mem.c src/runtime/rt_timer.c src/runtime/rt_crash.c)
+      src/runtime_c/rt_mem.c src/runtime_c/rt_timer.c src/runtime_c/rt_crash.c)
   endif()
   target_include_directories(zan_rt_mem_apple_zone_test PRIVATE ${CMAKE_SOURCE_DIR})
   set_target_properties(zan_rt_mem_apple_zone_test PROPERTIES
@@ -5127,8 +5127,8 @@ if(SELFHOST_CLANG)
   # members here instead of bare-linking the old aggregate object.
   set(_sh_crypto_archive "${CMAKE_BINARY_DIR}/libzancrypto_sh.a")
   zan_add_crypto_archive("${_sh_crypto_archive}" "${SELFHOST_CLANG}" -O2)
-  set(_sh_rt_srcs runtime/rt_file.c runtime/rt_io.c runtime/rt_crash.c runtime/rt_timer.c
-                   runtime/rt_decimal.c runtime/rt_sync.c embed/zan_embed_api.c embed/zan_inflate.c)
+  set(_sh_rt_srcs runtime_c/rt_file.c runtime_c/rt_io.c runtime_c/rt_crash.c runtime_c/rt_timer.c
+                   runtime_c/rt_decimal.c runtime_c/rt_sync.c embed/zan_embed_api.c embed/zan_inflate.c)
   set(_sh_rt_objs)
   foreach(_sh_src IN LISTS _sh_rt_srcs)
     get_filename_component(_sh_stem ${_sh_src} NAME_WE)
@@ -5138,11 +5138,11 @@ if(SELFHOST_CLANG)
       set(_sh_flavour -DZAN_IO_STACKLESS_ONLY -DZAN_CO_DRIVER -DZAN_IO_NO_WEAK_EH_RELEASE)
     elseif(_sh_stem STREQUAL "zan_inflate")
       set(_sh_flavour -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO
-                      -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS -I ${CMAKE_SOURCE_DIR}/src/common)
+                      -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS -I ${CMAKE_SOURCE_DIR}/src/common_c)
     endif()
     add_custom_command(
       OUTPUT ${_sh_obj}
-      COMMAND ${SELFHOST_CLANG} ${ZAN_RT_OBJ_DEFS} ${_sh_flavour} -I ${CMAKE_SOURCE_DIR}/src/runtime -I ${CMAKE_SOURCE_DIR}/src/accel -I ${CMAKE_SOURCE_DIR}/src/embed -O2 -c ${CMAKE_SOURCE_DIR}/src/${_sh_src}
+      COMMAND ${SELFHOST_CLANG} ${ZAN_RT_OBJ_DEFS} ${_sh_flavour} -I ${CMAKE_SOURCE_DIR}/src/runtime_c -I ${CMAKE_SOURCE_DIR}/src/accel_c -I ${CMAKE_SOURCE_DIR}/src/embed_c -O2 -c ${CMAKE_SOURCE_DIR}/src/${_sh_src}
               -MMD -MF "${_sh_obj}.d" -MT "${_sh_obj}" -o ${_sh_obj}
       DEPENDS ${CMAKE_SOURCE_DIR}/src/${_sh_src}
       DEPFILE "${_sh_obj}.d"
@@ -5210,8 +5210,8 @@ if(SELFHOST_CLANG)
   # program -- the network-hang cluster of B-ID199 round 6.
   set(_shd_crypto_archive "${CMAKE_BINARY_DIR}/libzancrypto_shd.a")
   zan_add_crypto_archive("${_shd_crypto_archive}" "${SELFHOST_CLANG}" -O2)
-  set(_shd_rt_srcs runtime/rt_file.c runtime/rt_io.c runtime/rt_crash.c runtime/rt_timer.c
-                    runtime/rt_decimal.c runtime/rt_sync.c embed/zan_embed_api.c embed/zan_inflate.c)
+  set(_shd_rt_srcs runtime_c/rt_file.c runtime_c/rt_io.c runtime_c/rt_crash.c runtime_c/rt_timer.c
+                    runtime_c/rt_decimal.c runtime_c/rt_sync.c embed/zan_embed_api.c embed/zan_inflate.c)
   set(_shd_rt_objs)
   foreach(_shd_src IN LISTS _shd_rt_srcs)
     get_filename_component(_shd_stem ${_shd_src} NAME_WE)
@@ -5221,11 +5221,11 @@ if(SELFHOST_CLANG)
       set(_shd_flavour -DZAN_IO_STACKLESS_ONLY -DZAN_CO_DRIVER -DZAN_IO_NO_WEAK_EH_RELEASE)
     elseif(_shd_stem STREQUAL "zan_inflate")
       set(_shd_flavour -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO
-                       -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS -I ${CMAKE_SOURCE_DIR}/src/common)
+                       -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS -I ${CMAKE_SOURCE_DIR}/src/common_c)
     endif()
     add_custom_command(
       OUTPUT ${_shd_obj}
-      COMMAND ${SELFHOST_CLANG} ${ZAN_RT_OBJ_DEFS} ${_shd_flavour} -I ${CMAKE_SOURCE_DIR}/src/runtime -I ${CMAKE_SOURCE_DIR}/src/accel -I ${CMAKE_SOURCE_DIR}/src/embed -O2 -c ${CMAKE_SOURCE_DIR}/src/${_shd_src}
+      COMMAND ${SELFHOST_CLANG} ${ZAN_RT_OBJ_DEFS} ${_shd_flavour} -I ${CMAKE_SOURCE_DIR}/src/runtime_c -I ${CMAKE_SOURCE_DIR}/src/accel_c -I ${CMAKE_SOURCE_DIR}/src/embed_c -O2 -c ${CMAKE_SOURCE_DIR}/src/${_shd_src}
               -MMD -MF "${_shd_obj}.d" -MT "${_shd_obj}" -o ${_shd_obj}
       DEPENDS ${CMAKE_SOURCE_DIR}/src/${_shd_src}
       DEPFILE "${_shd_obj}.d"
@@ -8461,7 +8461,7 @@ add_test(NAME diag_ctor_null_value_arg
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_ctor_null_value_arg PROPERTIES TIMEOUT 60)
 
-# List<T> 槽宽标签检查须被提出循环（src/compiler/list_width_hoist.cpp）。
+# List<T> 槽宽标签检查须被提出循环（src/compiler_c/list_width_hoist.cpp）。
 add_test(NAME codegen_list_width_hoist
   COMMAND ${CMAKE_COMMAND}
   -DZANC=$<TARGET_FILE:zanc>
@@ -9039,10 +9039,10 @@ endforeach()
 
 add_executable(irgen_abi_test
   tests/abi/irgen_abi_test.c
-  src/compiler/irgen_abi.c
-  src/compiler/diag.c
-  src/compiler/arena.c)
-target_include_directories(irgen_abi_test PRIVATE src/compiler src/common ${LLVM_INCLUDE_DIRS})
+  src/compiler_c/irgen_abi.c
+  src/compiler_c/diag.c
+  src/compiler_c/arena.c)
+target_include_directories(irgen_abi_test PRIVATE src/compiler_c src/common_c ${LLVM_INCLUDE_DIRS})
 target_compile_definitions(irgen_abi_test PRIVATE ${_llvm_defs_list})
 llvm_map_components_to_libnames(_abi_test_llvm_libs core analysis)
 target_link_libraries(irgen_abi_test PRIVATE ${_abi_test_llvm_libs} ${LLVM_SYSTEM_LIBS})
@@ -9323,7 +9323,7 @@ set_tests_properties(dap_integration PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 # ---- LSP integration test (real zan-lsp over stdio; A5 UTF-16 positions) ----
 add_executable(lsp_integration_test
     tests/lsp/lsp_integration_test.c
-    src/common/json.c
+    src/common_c/json.c
 )
 target_include_directories(lsp_integration_test PRIVATE ${CMAKE_SOURCE_DIR})
 set_target_properties(lsp_integration_test PROPERTIES

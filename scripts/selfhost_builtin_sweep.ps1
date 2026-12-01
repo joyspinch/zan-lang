@@ -1,5 +1,5 @@
 # selfhost_builtin_sweep.ps1 -- measure how much of the C host's builtin
-# table (src/compiler/builtin_api.c) the self-hosted compiler can lower.
+# table (src/compiler_c/builtin_api.c) the self-hosted compiler can lower.
 #
 # For every member of every builtin class a tiny probe program is generated
 # and compiled with the self-hosted compiler (gen1). The diagnostic tells
@@ -28,7 +28,7 @@ if (-not (Test-Path $Gen1)) {
     Write-Host "gen1 not found: $Gen1 (build it with: cmake --build build --target zanrt_selfhost_diff_bundle)"
     exit 1
 }
-$api = "$root\src\compiler\builtin_api.c"
+$api = "$root\src\compiler_c\builtin_api.c"
 $work = "$root\build\selfhost_sweep"
 $want = @('int', 'long', 'string', 'List', 'Dict', 'StringBuilder', 'Console',
     'Math', 'Convert', 'String', 'File', 'Directory', 'Path', 'Environment',
@@ -221,7 +221,7 @@ foreach ($p in $probes) {
     $rows += [pscustomobject]@{ Cls = $p.Cls; Member = $p.Member; State = $state; Note = $msg; Expr = $p.Expr }
 }
 $sb = New-Object System.Text.StringBuilder
-[void]$sb.AppendLine("self-host coverage of the C host builtin table (src/compiler/builtin_api.c)")
+[void]$sb.AppendLine("self-host coverage of the C host builtin table (src/compiler_c/builtin_api.c)")
 [void]$sb.AppendLine("measurement only -- the probes are compiled, never run")
 [void]$sb.AppendLine("")
 foreach ($g in ($rows | Group-Object Cls)) {

@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include "../../src/runtime/rt_co.h"
+#include "../../src/runtime_c/rt_co.h"
 
 int main(void) {
     const size_t sizes[] = { 256, 257, 512, 1024, 2048, 2049 };

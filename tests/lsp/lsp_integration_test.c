@@ -14,7 +14,7 @@
 #include <errno.h>
 #endif
 
-#include "src/common/json.h"
+#include "src/common_c/json.h"
 
 typedef struct {
 #ifdef _WIN32

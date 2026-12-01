@@ -18,9 +18,9 @@ set -eu
 
 ZIG=${1:-zig}
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-RT="$ROOT/src/runtime"
-ACCEL="$ROOT/src/accel"
-EMBED="$ROOT/src/embed"
+RT="$ROOT/src/runtime_c"
+ACCEL="$ROOT/src/accel_c"
+EMBED="$ROOT/src/embed_c"
 
 selection=${2:-all}
 case "$selection" in
@@ -111,7 +111,7 @@ for pair in linux-musl:x86_64 linux-arm64:aarch64 linux-riscv64:riscv64; do
     "$ZIG" cc -target "$arch-linux-musl" -g0 -std=c11 -fPIC -O2 -ffunction-sections -fdata-sections \
         -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO \
         -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS \
-        -I "$ROOT/src/common" \
+        -I "$ROOT/src/common_c" \
         -c "$EMBED/zan_inflate.c" -o "$out/zan_inflate.o"
     # The small-object allocator's memory object: only linux-musl ships it (the
     # other arches use the platform allocator). It was missing here while the

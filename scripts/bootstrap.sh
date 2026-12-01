@@ -41,12 +41,12 @@ RT_OBJS=()
 for rt in rt_file rt_io rt_crash rt_timer rt_decimal rt_sync; do
   obj="$BUILD/${rt}.o"
   if [ ! -f "$obj" ]; then
-    ${CC:-clang} -O2 -c "$ROOT/src/runtime/${rt}.c" -o "$obj"
+    ${CC:-clang} -O2 -c "$ROOT/src/runtime_c/${rt}.c" -o "$obj"
   fi
   RT_OBJS+=("$obj")
 done
 if [ ! -f "$BUILD/zan_embed_api.o" ]; then
-  ${CC:-clang} -O2 -c "$ROOT/src/runtime/zan_embed_api.c" -o "$BUILD/zan_embed_api.o"
+  ${CC:-clang} -O2 -c "$ROOT/src/runtime_c/zan_embed_api.c" -o "$BUILD/zan_embed_api.o"
 fi
 RT_OBJS+=("$BUILD/zan_embed_api.o")
 

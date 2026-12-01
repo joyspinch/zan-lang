@@ -57,10 +57,10 @@ $CC -O2 -g0 -DNDEBUG -ffunction-sections -fdata-sections -fPIC -std=gnu11 \
     -U_FORTIFY_SOURCE -DZAN_NO_EXECINFO \
     -DZAN_GUI_STATIC -DZAN_GUI_FREETYPE \
     $FT_CFLAGS \
-    -I"$ROOT/src/runtime" \
-    -I"$ROOT/src/drivers" \
-    -I"$ROOT/src/third_party" \
-    -c "$ROOT/src/drivers/gui/gui_runtime.c" -o "$WORK/zan_gui_${ARCH_SUFFIX}.o"
+    -I"$ROOT/src/runtime_c" \
+    -I"$ROOT/src/drivers_c" \
+    -I"$ROOT/src/third_party_c" \
+    -c "$ROOT/src/drivers_c/gui/gui_runtime.c" -o "$WORK/zan_gui_${ARCH_SUFFIX}.o"
 
 # Crash reporter object: rt_crash.h implementations moved to rt_crash.c
 # (B-ID106); gui_runtime.o now references zan__* instead of baking them in,
@@ -68,14 +68,14 @@ $CC -O2 -g0 -DNDEBUG -ffunction-sections -fdata-sections -fPIC -std=gnu11 \
 # self-contained exactly as before the split.
 $CC -O2 -g0 -DNDEBUG -ffunction-sections -fdata-sections -fPIC -std=gnu11 \
     -U_FORTIFY_SOURCE -DZAN_NO_EXECINFO \
-    -I"$ROOT/src/runtime" \
-    -c "$ROOT/src/runtime/rt_crash.c" -o "$WORK/zan_crash_${ARCH_SUFFIX}.o"
+    -I"$ROOT/src/runtime_c" \
+    -c "$ROOT/src/runtime_c/rt_crash.c" -o "$WORK/zan_crash_${ARCH_SUFFIX}.o"
 
 for feature in image audio video game; do
     $CC -O2 -g0 -DNDEBUG -ffunction-sections -fdata-sections -fPIC -std=gnu11 \
         -U_FORTIFY_SOURCE -DZAN_NO_EXECINFO -D"ZAN_${feature^^}_STATIC" \
-        -I"$ROOT/src/runtime" -I"$ROOT/src/drivers" -I"$ROOT/src/third_party" \
-        -c "$ROOT/src/drivers/$feature/zan_$feature.c" -o "$WORK/zan_$feature.o"
+        -I"$ROOT/src/runtime_c" -I"$ROOT/src/drivers_c" -I"$ROOT/src/third_party_c" \
+        -c "$ROOT/src/drivers_c/$feature/zan_$feature.c" -o "$WORK/zan_$feature.o"
 done
 
 echo "== [1b] Compiling fortify/link shims =="
@@ -83,7 +83,7 @@ echo "== [1b] Compiling fortify/link shims =="
 # be rewritten to the very __*_chk symbols it exists to provide.
 $CC -O2 -g0 -ffunction-sections -fdata-sections -fPIC -std=gnu11 \
     -U_FORTIFY_SOURCE \
-    -c "$ROOT/src/common/zan_fortify_compat.c" -o "$WORK/zan_fortify_compat.o"
+    -c "$ROOT/src/common_c/zan_fortify_compat.c" -o "$WORK/zan_fortify_compat.o"
 
 echo "== [2/3] Extracting static X11 system objects =="
 X_OBJS_DIR="$WORK/x_objs"

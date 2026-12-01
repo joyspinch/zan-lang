@@ -19,10 +19,10 @@ set -eu
 
 ZIG=${1:-zig}
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-RT="$ROOT/src/runtime"
-ACCEL="$ROOT/src/accel"
-EMBED="$ROOT/src/embed"
-DRV="$ROOT/src/drivers"
+RT="$ROOT/src/runtime_c"
+ACCEL="$ROOT/src/accel_c"
+EMBED="$ROOT/src/embed_c"
+DRV="$ROOT/src/drivers_c"
 
 macos_targets='arm64:aarch64 x64:x86_64'
 ios_out="$ROOT/toolchain/ios/arm64"
@@ -102,7 +102,7 @@ for pair in $macos_targets; do
     "$ZIG" cc -target "$arch-macos.11.0" -g0 -std=c11 -fPIC -O2 -ffunction-sections -fdata-sections \
         -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO \
         -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS \
-        -I "$ROOT/src/common" \
+        -I "$ROOT/src/common_c" \
         -c "$EMBED/zan_inflate.c" -o "$out/zan_inflate.o"
     echo "built toolchain/macos/$sub: zanrt_io.o zanrt_io_mt.o zanrt_sync.o zanrt_file.o zanrt_timer.o zanrt_crash.o zanrt_decimal.o zanrt_mem.o libzancrypto.a zanrt_gui.o zan_embed_api.o zan_inflate.o"
 done

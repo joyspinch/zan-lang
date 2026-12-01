@@ -18,9 +18,9 @@ set -eu
 SUB=${1:?usage: build_win_rt.sh <win-arm64|win-x64> [cc]}
 CC=${2:-cc}
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-RT="$ROOT/src/runtime"
-ACCEL="$ROOT/src/accel"
-EMBED="$ROOT/src/embed"
+RT="$ROOT/src/runtime_c"
+ACCEL="$ROOT/src/accel_c"
+EMBED="$ROOT/src/embed_c"
 OUT="$ROOT/toolchain/$SUB"
 
 # Build into a staging directory and swap it in only when every object is
@@ -70,7 +70,7 @@ rm -f "$@"
 "$CC" -O2 -ffunction-sections -fdata-sections -g0 -std=c11 \
     -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO \
     -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS \
-    -I "$ROOT/src/common" -c "$EMBED/zan_inflate.c" -o "$STAGE/zan_inflate.o"
+    -I "$ROOT/src/common_c" -c "$EMBED/zan_inflate.c" -o "$STAGE/zan_inflate.o"
 
 # Self-check (when nm is around): the size invariant of A493 -- the crypto
 # block must live in the ARCHIVE, not in the timer object. A timer that

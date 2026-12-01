@@ -1,9 +1,9 @@
 /* Regression for the `lock (obj)` runtime monitor (zan_monitor_enter/exit in
- * src/runtime/sync/rt_sync_thread.c): recursion, 2-8 threads contending on one
+ * src/runtime_c/sync/rt_sync_thread.c): recursion, 2-8 threads contending on one
  * object, many distinct objects, address reuse after free, foreign exit, and
  * bounded block accounting. Also meant to run clean under -fsanitize=thread:
- *   clang -std=c11 -g -O1 -fsanitize=thread -I src/runtime tests/runtime/monitor_lock.c \
- *     src/runtime/rt_sync.c src/runtime/rt_file.c src/runtime/rt_timer.c -o monitor_lock */
+ *   clang -std=c11 -g -O1 -fsanitize=thread -I src/runtime_c tests/runtime/monitor_lock.c \
+ *     src/runtime_c/rt_sync.c src/runtime_c/rt_file.c src/runtime_c/rt_timer.c -o monitor_lock */
 #ifdef NDEBUG
 #undef NDEBUG
 #endif

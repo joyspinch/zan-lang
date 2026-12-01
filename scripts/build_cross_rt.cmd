@@ -6,7 +6,7 @@ rem zig.exe (it hands it /mnt/... paths), so keep this in step with them.
 rem
 rem   scripts\build_cross_rt.cmd [path-to-zig.exe]
 rem
-rem Run it after touching src\runtime\rt_{io,sync,file,timer}.c -- a stale object
+rem Run it after touching src\runtime_c\rt_{io,sync,file,timer}.c -- a stale object
 rem fails the cross link with an undefined runtime symbol (a program compiled
 rem for --target linux-x64 wanting zan_co_live_add, say), not with a warning.
 rem Verify with: python scripts\check_toolchain_stale.py
@@ -14,10 +14,10 @@ setlocal
 set ZIG=%~1
 if "%ZIG%"=="" set ZIG=zig
 set RT=src\runtime
-set DRV=src\drivers
-set TP=src\third_party
-set ACCEL=src\accel
-set EMBED=src\embed
+set DRV=src\drivers_c
+set TP=src\third_party_c
+set ACCEL=src\accel_c
+set EMBED=src\embed_c
 where %ZIG% >nul 2>nul || if not exist "%ZIG%" (
   echo zig not found: pass the path to zig.exe as the first argument
   exit /b 1
@@ -45,7 +45,7 @@ for %%P in (linux-musl:x86_64 linux-arm64:aarch64 linux-riscv64:riscv64) do (
     rem Embedded-resource API + decoder: GUI programs pull skins/icons through
     rem the auto-embed path, so the cross link injects these two objects.
     "%ZIG%" cc -target %%B-linux-musl -g0 -std=c11 -fPIC -I %RT% -I %EMBED% -O2 -ffunction-sections -fdata-sections -c %EMBED%\zan_embed_api.c -o toolchain\%%A\zan_embed_api.o || exit /b 1
-    "%ZIG%" cc -target %%B-linux-musl -g0 -std=c11 -fPIC -O2 -ffunction-sections -fdata-sections -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS -I src\common -c %EMBED%\zan_inflate.c -o toolchain\%%A\zan_inflate.o || exit /b 1
+    "%ZIG%" cc -target %%B-linux-musl -g0 -std=c11 -fPIC -O2 -ffunction-sections -fdata-sections -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS -I src\common_c -c %EMBED%\zan_inflate.c -o toolchain\%%A\zan_inflate.o || exit /b 1
     echo built toolchain\%%A
   )
 )
@@ -74,7 +74,7 @@ for %%P in (arm64:aarch64 x64:x86_64) do (
     "%ZIG%" cc -target %%B-macos.11.0 -g0 -std=c11 -fPIC -I %RT% -I %DRV% -I %TP% -O2 -ffunction-sections -fdata-sections -c %DRV%\gui\gui_compat_mac.c -o toolchain\macos\%%A\zanrt_gui.o || exit /b 1
     rem Embedded-resource API + decoder for the auto-embed path (GUI skins/icons).
     "%ZIG%" cc -target %%B-macos.11.0 -g0 -std=c11 -fPIC -I %RT% -I %EMBED% -O2 -ffunction-sections -fdata-sections -c %EMBED%\zan_embed_api.c -o toolchain\macos\%%A\zan_embed_api.o || exit /b 1
-    "%ZIG%" cc -target %%B-macos.11.0 -g0 -std=c11 -fPIC -O2 -ffunction-sections -fdata-sections -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS -I src\common -c %EMBED%\zan_inflate.c -o toolchain\macos\%%A\zan_inflate.o || exit /b 1
+    "%ZIG%" cc -target %%B-macos.11.0 -g0 -std=c11 -fPIC -O2 -ffunction-sections -fdata-sections -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS -I src\common_c -c %EMBED%\zan_inflate.c -o toolchain\macos\%%A\zan_inflate.o || exit /b 1
     echo built toolchain\macos\%%A
   )
 )
@@ -114,7 +114,7 @@ for %%C in ("%ACCEL%\hw\rt_hw_*.c") do (
 rem Embedded-resource API + decoder for the auto-embed path (GUI skins/icons),
 rem same pair the linux/macos/android blocks above build.
 "%ZIG%" cc -target aarch64-ios.14.0 -I "%IOSHDR%" -g0 -std=c11 -fPIC -I %RT% -I %EMBED% -O2 -ffunction-sections -fdata-sections -c %EMBED%\zan_embed_api.c -o toolchain\ios\arm64\zan_embed_api.o || exit /b 1
-"%ZIG%" cc -target aarch64-ios.14.0 -I "%IOSHDR%" -g0 -std=c11 -fPIC -O2 -ffunction-sections -fdata-sections -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS -I src\common -c %EMBED%\zan_inflate.c -o toolchain\ios\arm64\zan_inflate.o || exit /b 1
+"%ZIG%" cc -target aarch64-ios.14.0 -I "%IOSHDR%" -g0 -std=c11 -fPIC -O2 -ffunction-sections -fdata-sections -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS -I src\common_c -c %EMBED%\zan_inflate.c -o toolchain\ios\arm64\zan_inflate.o || exit /b 1
 echo built toolchain\ios\arm64
 
 rem wasm32 (WASI): single-threaded, so no rt_io / rt_sync -- the wasm link
@@ -144,7 +144,7 @@ for %%C in ("%ACCEL%\hw\rt_hw_*.c") do (
   del /q toolchain\wasm32\zan_crypto_%%~nC.o
 )
 rem Compressed embedded icons/skins need the same decoder as native targets.
-"%ZIG%" cc -target wasm32-wasi -g0 -std=c11 -O2 -ffunction-sections -fdata-sections -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS -I src\common -c %EMBED%\zan_inflate.c -o toolchain\wasm32\zan_inflate.o || exit /b 1
+"%ZIG%" cc -target wasm32-wasi -g0 -std=c11 -O2 -ffunction-sections -fdata-sections -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS -I src\common_c -c %EMBED%\zan_inflate.c -o toolchain\wasm32\zan_inflate.o || exit /b 1
 rem GUI core for wasm32: software drawing/text plus the browser window shell
 rem (gui_runtime_wasm.c, included under __wasm__). The independent feature
 rem objects below are selected by main.c from emitted symbol references;
@@ -231,8 +231,8 @@ for %%P in (android-x64:x86_64 android-arm64:aarch64) do (
       del /q toolchain\%%A\zan_crypto_%%~nC.o
     )
     "%NDKBIN%\clang.exe" --sysroot="%ANDROID_NDK%\toolchains\llvm\prebuilt\windows-x86_64\sysroot" -target %%B-linux-android28 -g0 -std=c11 -fPIC -I %RT% -O2 -ffunction-sections -fdata-sections -c %RT%\rt_decimal.c -o toolchain\%%A\zanrt_decimal.o || exit /b 1
-    "%NDKBIN%\clang.exe" --sysroot="%ANDROID_NDK%\toolchains\llvm\prebuilt\windows-x86_64\sysroot" -target %%B-linux-android28 -g0 -std=c11 -fPIC -I %RT% -I %EMBED% -I src\common -O2 -ffunction-sections -fdata-sections -c %EMBED%\zan_embed_api.c -o toolchain\%%A\zan_embed_api.o || exit /b 1
-    "%NDKBIN%\clang.exe" --sysroot="%ANDROID_NDK%\toolchains\llvm\prebuilt\windows-x86_64\sysroot" -target %%B-linux-android28 -g0 -std=c11 -fPIC -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -I %RT% -I src\common -O2 -ffunction-sections -fdata-sections -c %EMBED%\zan_inflate.c -o toolchain\%%A\zan_inflate.o || exit /b 1
+    "%NDKBIN%\clang.exe" --sysroot="%ANDROID_NDK%\toolchains\llvm\prebuilt\windows-x86_64\sysroot" -target %%B-linux-android28 -g0 -std=c11 -fPIC -I %RT% -I %EMBED% -I src\common_c -O2 -ffunction-sections -fdata-sections -c %EMBED%\zan_embed_api.c -o toolchain\%%A\zan_embed_api.o || exit /b 1
+    "%NDKBIN%\clang.exe" --sysroot="%ANDROID_NDK%\toolchains\llvm\prebuilt\windows-x86_64\sysroot" -target %%B-linux-android28 -g0 -std=c11 -fPIC -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -I %RT% -I src\common_c -O2 -ffunction-sections -fdata-sections -c %EMBED%\zan_inflate.c -o toolchain\%%A\zan_inflate.o || exit /b 1
     for %%L in (libc++abi.a libunwind.a) do (
       call :copy_android_archive %%B-linux-android28 %%L "toolchain\%%A" || exit /b 1
     )
@@ -303,8 +303,8 @@ for %%P in (ohos-x64:x86_64-linux-ohos ohos-arm64:aarch64-linux-ohos) do (
       "%OHOSBIN%\llvm-ar.exe" rcs toolchain\%%A\libzancrypto.a toolchain\%%A\zan_crypto_%%~nC.o || exit /b 1
       del /q toolchain\%%A\zan_crypto_%%~nC.o
     )
-    "%OHOSBIN%\clang.exe" --sysroot="%OHOSSYS%" -target %%B -g0 -std=c11 -fPIC -I %RT% -I %EMBED% -I src\common -O2 -ffunction-sections -fdata-sections -c %EMBED%\zan_embed_api.c -o toolchain\%%A\zan_embed_api.o || exit /b 1
-    "%OHOSBIN%\clang.exe" --sysroot="%OHOSSYS%" -target %%B -g0 -std=c11 -fPIC -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -I %RT% -I src\common -O2 -ffunction-sections -fdata-sections -c %EMBED%\zan_inflate.c -o toolchain\%%A\zan_inflate.o || exit /b 1
+    "%OHOSBIN%\clang.exe" --sysroot="%OHOSSYS%" -target %%B -g0 -std=c11 -fPIC -I %RT% -I %EMBED% -I src\common_c -O2 -ffunction-sections -fdata-sections -c %EMBED%\zan_embed_api.c -o toolchain\%%A\zan_embed_api.o || exit /b 1
+    "%OHOSBIN%\clang.exe" --sysroot="%OHOSSYS%" -target %%B -g0 -std=c11 -fPIC -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -I %RT% -I src\common_c -O2 -ffunction-sections -fdata-sections -c %EMBED%\zan_inflate.c -o toolchain\%%A\zan_inflate.o || exit /b 1
     rem zap_main.o is the HAP XComponent shell adapter zanc puts at the head
     rem of every ohos -shared link; the source is arch-independent and lives
     rem next to the x64 subset (the first arch that shipped it).

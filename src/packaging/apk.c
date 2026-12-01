@@ -15,8 +15,8 @@
 #include <unistd.h>
 #endif
 
-#include "../common/fmt_checked.h"
-#include "../common/host_oom.h"
+#include "../common_c/fmt_checked.h"
+#include "../common_c/host_oom.h"
 
 typedef struct {
   unsigned char *p;

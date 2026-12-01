@@ -27,12 +27,12 @@ repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 out="$repo/build/runtime-soak/$sanitizer"
 mkdir -p "$out"
 "${CC:-cc}" -std=c11 -D_GNU_SOURCE -DZAN_IO_STACKLESS_ONLY -DZAN_CO_DRIVER \
-  -Wall -Wextra "${flags[@]}" -I"$repo" -I"$repo/src/runtime" \
+  -Wall -Wextra "${flags[@]}" -I"$repo" -I"$repo/src/runtime_c" \
   "$repo/tests/runtime/rt_multiworker_soak_test.c" \
-  "$repo/src/runtime/rt_io.c" "$repo/src/runtime/rt_timer.c" \
-  "$repo/src/runtime/rt_crash.c" -pthread -lrt -o "$out/rt_multiworker_soak"
+  "$repo/src/runtime_c/rt_io.c" "$repo/src/runtime_c/rt_timer.c" \
+  "$repo/src/runtime_c/rt_crash.c" -pthread -lrt -o "$out/rt_multiworker_soak"
 "${CC:-cc}" -std=c11 -D_GNU_SOURCE -Wall -Wextra "${flags[@]}" \
-  -I"$repo" -I"$repo/src/runtime" \
+  -I"$repo" -I"$repo/src/runtime_c" \
   "$repo/tests/runtime/rt_hash_salt_test.c" -pthread -lrt \
   -o "$out/rt_hash_salt_test"
 # Bound native thread stacks and descriptor growth. ASan/TSan need large

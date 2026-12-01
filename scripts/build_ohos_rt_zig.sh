@@ -25,9 +25,9 @@ set -eu
 
 ZIG=${1:-zig}
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-RT="$ROOT/src/runtime"
-ACCEL="$ROOT/src/accel"
-EMBED="$ROOT/src/embed"
+RT="$ROOT/src/runtime_c"
+ACCEL="$ROOT/src/accel_c"
+EMBED="$ROOT/src/embed_c"
 
 for pair in arm64:aarch64 x64:x86_64; do
     sub=${pair%%:*}
@@ -71,10 +71,10 @@ for pair in arm64:aarch64 x64:x86_64; do
     "$ZIG" ar rcs "$out/libzancrypto.a" "$@"
     rm -f "$@"
     "$ZIG" cc -target "$arch-linux-musl" -D__OHOS__ -g0 -std=c11 -fPIC -I "$RT" -I "$EMBED" \
-        -I "$ROOT/src/common" -O2 -ffunction-sections -fdata-sections -c "$EMBED/zan_embed_api.c" -o "$out/zan_embed_api.o"
+        -I "$ROOT/src/common_c" -O2 -ffunction-sections -fdata-sections -c "$EMBED/zan_embed_api.c" -o "$out/zan_embed_api.o"
     "$ZIG" cc -target "$arch-linux-musl" -D__OHOS__ -g0 -std=c11 -fPIC \
         -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO -DMINIZ_NO_TIME \
-        -I "$RT" -I "$ROOT/src/common" -O2 -ffunction-sections -fdata-sections -c "$EMBED/zan_inflate.c" -o "$out/zan_inflate.o"
+        -I "$RT" -I "$ROOT/src/common_c" -O2 -ffunction-sections -fdata-sections -c "$EMBED/zan_inflate.c" -o "$out/zan_inflate.o"
     # HAP XComponent shell adapter zanc puts at the head of every ohos -shared
     # link; the source is arch-independent and lives next to the x64 subset.
     "$ZIG" cc -target "$arch-linux-musl" -g0 -std=c11 -fPIC -O2 -ffunction-sections -fdata-sections \

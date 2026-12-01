@@ -8,7 +8,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#include "../common/fmt_checked.h"
+#include "../common_c/fmt_checked.h"
 
 #ifdef _WIN32
 #include <windows.h>

@@ -13,7 +13,7 @@ void __wrap_free(void *p);
 void *__wrap_calloc(size_t n, size_t m);
 void *__wrap_realloc(void *p, size_t n);
 
-#include "src/runtime/rt_timer.h"
+#include "src/runtime_c/rt_timer.h"
 
 static int failures;
 

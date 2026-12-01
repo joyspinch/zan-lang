@@ -5,7 +5,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include "../../src/runtime/io/rt_io_posix_compat.c"
+#include "../../src/runtime_c/io/rt_io_posix_compat.c"
 
 #include "rt_io_owner_checks.h"
 static void owner_count_release(volatile LONG *counter);
@@ -26,7 +26,7 @@ static LONG handoff_add(volatile LONG *counter, LONG delta) {
 #undef InterlockedExchangeAdd
 #define InterlockedDecrement handoff_dec
 #define InterlockedExchangeAdd handoff_add
-#include "../../src/runtime/rt_io.c"
+#include "../../src/runtime_c/rt_io.c"
 
 static int failures, active, observations, resumed;
 #define CHECK(c)                                                               \

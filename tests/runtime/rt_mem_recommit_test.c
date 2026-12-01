@@ -18,7 +18,7 @@ static LPVOID WINAPI test_virtual_alloc(LPVOID addr, SIZE_T size,
     return VirtualAlloc(addr, size, type, protect);
 }
 #define VirtualAlloc test_virtual_alloc
-#include "../../src/runtime/rt_mem.c"
+#include "../../src/runtime_c/rt_mem.c"
 #undef VirtualAlloc
 
 /* Allocator corruption is outside the injected commit-failure path. Keep

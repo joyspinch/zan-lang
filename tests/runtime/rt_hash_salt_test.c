@@ -17,7 +17,7 @@ static size_t test_fread(void *p, size_t size, size_t count, FILE *f) {
     return count;
 }
 #define fread test_fread
-#include "../../src/runtime/rt_timer.c"
+#include "../../src/runtime_c/rt_timer.c"
 #undef fread
 
 int main(void) {

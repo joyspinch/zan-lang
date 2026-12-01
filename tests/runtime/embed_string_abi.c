@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../../src/common/zan_abi.h"
+#include "../../src/common_c/zan_abi.h"
 
 typedef struct {
   const char *name;

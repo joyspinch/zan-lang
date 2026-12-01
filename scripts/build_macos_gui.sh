@@ -17,20 +17,20 @@ build() {
     local audio="packages/Zan.Desktop/src/System/Media/drivers/$target"
     local video="packages/Zan.Media/src/System/Media/Video/drivers/$target"
     local game="packages/Zan.Game/src/Game/Graphics/drivers/$target"
-    local flags=(-O2 -g0 -DNDEBUG -fPIC -arch "$arch" -mmacosx-version-min=11.0 -I src/drivers -I src/third_party -I src/runtime)
+    local flags=(-O2 -g0 -DNDEBUG -fPIC -arch "$arch" -mmacosx-version-min=11.0 -I src/drivers_c -I src/third_party_c -I src/runtime_c)
     local frameworks=(-framework Cocoa -framework CoreText -framework QuartzCore -framework IOSurface -framework WebKit -framework Metal)
     mkdir -p "$work" "$gui/static" "$image/static" "$audio/static" "$video/static" "$game/static"
-    xcrun clang "${flags[@]}" -DZAN_GUI_COCOA -DZAN_GUI_STATIC -c src/drivers/gui/gui_runtime.c -o "$work/gui.o"
-    xcrun clang "${flags[@]}" -DZAN_GUI_COCOA -c src/drivers/gui/gui_runtime_mac.m -o "$work/cocoa.o"
+    xcrun clang "${flags[@]}" -DZAN_GUI_COCOA -DZAN_GUI_STATIC -c src/drivers_c/gui/gui_runtime.c -o "$work/gui.o"
+    xcrun clang "${flags[@]}" -DZAN_GUI_COCOA -c src/drivers_c/gui/gui_runtime_mac.m -o "$work/cocoa.o"
     # Same TU set as the CMake zan_gui target: the Metal render backend is a
     # required part of the driver, and the shared library carries its own crash
     # handler (a Zan program's runtime supplies it when the archive is linked).
-    xcrun clang "${flags[@]}" -DZAN_GUI_COCOA -c src/drivers/gui/gui_metal_backend.m -o "$work/metal.o"
-    xcrun clang "${flags[@]}" -c src/runtime/rt_crash.c -o "$work/crash.o"
-    xcrun clang "${flags[@]}" -DZAN_IMAGE_STATIC -c src/drivers/image/zan_image.c -o "$work/image.o"
-    xcrun clang "${flags[@]}" -DZAN_AUDIO_STATIC -c src/drivers/audio/zan_audio.c -o "$work/audio.o"
-    xcrun clang "${flags[@]}" -DZAN_VIDEO_STATIC -c src/drivers/video/zan_video.c -o "$work/video.o"
-    xcrun clang "${flags[@]}" -DZAN_GAME_STATIC -DZAN_GUI_COCOA -c src/drivers/game/zan_game.c -o "$work/game.o"
+    xcrun clang "${flags[@]}" -DZAN_GUI_COCOA -c src/drivers_c/gui/gui_metal_backend.m -o "$work/metal.o"
+    xcrun clang "${flags[@]}" -c src/runtime_c/rt_crash.c -o "$work/crash.o"
+    xcrun clang "${flags[@]}" -DZAN_IMAGE_STATIC -c src/drivers_c/image/zan_image.c -o "$work/image.o"
+    xcrun clang "${flags[@]}" -DZAN_AUDIO_STATIC -c src/drivers_c/audio/zan_audio.c -o "$work/audio.o"
+    xcrun clang "${flags[@]}" -DZAN_VIDEO_STATIC -c src/drivers_c/video/zan_video.c -o "$work/video.o"
+    xcrun clang "${flags[@]}" -DZAN_GAME_STATIC -DZAN_GUI_COCOA -c src/drivers_c/game/zan_game.c -o "$work/game.o"
 
     xcrun clang "${flags[@]}" -dynamiclib -install_name @rpath/libzan_gui.dylib -o "$gui/libzan_gui.dylib" "$work/gui.o" "$work/cocoa.o" "$work/metal.o" "$work/crash.o" -lm "${frameworks[@]}"
     xcrun clang "${flags[@]}" -dynamiclib -install_name @rpath/libzan_image.dylib -o "$image/libzan_image.dylib" "$work/image.o" -lm

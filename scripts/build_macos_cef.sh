@@ -16,7 +16,7 @@
 # "cef api hash mismatch" happened.
 #
 # 契约：底层平台运行时与本地驱动依赖
-# directories zanc bundles from (zan_driver_subdir() in src/compiler/main.c):
+# directories zanc bundles from (zan_driver_subdir() in src/compiler_c/main.c):
 #   libzan_cef.dylib   the driver
 #   zan_cef_helper     the Chromium subprocess executable of macOS bundles
 #                      (native/zan_cef_helper.c: no CEF headers, just dlopen)

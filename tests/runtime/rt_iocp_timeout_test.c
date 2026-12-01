@@ -83,7 +83,7 @@ static LONG test_decrement(volatile LONG *counter) {
 #define GetQueuedCompletionStatusEx test_dequeue
 #undef InterlockedDecrement
 #define InterlockedDecrement test_decrement
-#include "../../src/runtime/rt_io.c"
+#include "../../src/runtime_c/rt_io.c"
 #undef WSARecv
 #undef CancelIoEx
 #undef GetQueuedCompletionStatusEx

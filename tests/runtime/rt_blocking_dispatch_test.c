@@ -18,7 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../../src/runtime/rt_io.h"
+#include "../../src/runtime_c/rt_io.h"
 
 static int fail_alloc, fail_start, native_calls;
 static int live_allocations;
@@ -91,7 +91,7 @@ int32_t zan_io_resolve_sa(const char *name, int32_t port, void *buf,
 #define ZAN_MAYBE_UNUSED
 #define ZAN_BLOCKING_JOB_CALLOC test_calloc
 #define free test_free
-#include "../../src/runtime/io/rt_io_dns.c"
+#include "../../src/runtime_c/io/rt_io_dns.c"
 #undef ZAN_BLOCKING_JOB_CALLOC
 #undef free
 

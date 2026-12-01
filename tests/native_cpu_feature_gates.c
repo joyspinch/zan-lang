@@ -1,6 +1,6 @@
 /* Compile as one TU to inspect private predicates and force missing features
  * in the test only. No CPU override API is exported by production code. */
-#include "../src/accel/zan_hw_accel.c"
+#include "../src/accel_c/zan_hw_accel.c"
 #include <stdio.h>
 
 static int test_requirements(void) {

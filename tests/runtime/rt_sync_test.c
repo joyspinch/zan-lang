@@ -5,8 +5,8 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include "src/runtime/rt_sync.h"
-#include "src/runtime/sync/rt_sync_table_edit.h"
+#include "src/runtime_c/rt_sync.h"
+#include "src/runtime_c/sync/rt_sync_table_edit.h"
 
 #include <stdint.h>
 #include <stdio.h>

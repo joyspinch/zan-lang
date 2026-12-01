@@ -57,7 +57,7 @@ static void test_free(void *p) {
 }
 #define calloc test_calloc
 #define free test_free
-#include "../../src/runtime/io/rt_io_gate.c"
+#include "../../src/runtime_c/io/rt_io_gate.c"
 #undef calloc
 #undef free
 

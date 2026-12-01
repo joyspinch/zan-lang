@@ -70,6 +70,6 @@ exit /b 0
 
 :rt
 if not exist "build\zanrt_sh_%1.obj" (
-  %CLANG% -O2 -c src\runtime\%1.c -o build\zanrt_sh_%1.obj || exit /b 1
+  %CLANG% -O2 -c src\runtime_c\%1.c -o build\zanrt_sh_%1.obj || exit /b 1
 )
 goto :eof

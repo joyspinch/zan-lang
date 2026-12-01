@@ -1,4 +1,4 @@
-#include "src/common/rpc.h"
+#include "src/common_c/rpc.h"
 
 #include <stdio.h>
 #include <stdlib.h>

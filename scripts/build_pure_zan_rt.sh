@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Unified pure-Zan cross-target runtime builder.
-# Compiles the 100% pure-Zan runtime modules (src/runtime/zan/) using zanc
+# Compiles the 100% pure-Zan runtime modules (src/runtime/) using zanc
 # for any of the 13 supported `zanc --list-targets` targets, with zero inline
 # assembly and zero [ThreadStatic] / _tls_index.
 #
@@ -32,7 +32,7 @@ else
     ZANC="zanc"
 fi
 
-RT="$ROOT/src/runtime/zan"
+RT="$ROOT/src/runtime_c/zan"
 
 IO_SRCS=(
     "$RT/io/rt_io_plat.zan"

@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stddef.h>
-#include "../../src/runtime/timer/rt_timer_task.c"
+#include "../../src/runtime_c/timer/rt_timer_task.c"
 
 static long long profile_clock;
 long long zan_co_precise_us(void) { return profile_clock; }

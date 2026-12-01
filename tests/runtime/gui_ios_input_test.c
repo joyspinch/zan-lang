@@ -5,7 +5,7 @@
 #include <string.h>
 
 #define ZAN_GUI_IOS_INPUT_TEST
-#include "../../src/drivers/gui/gui_runtime_ios_input.c"
+#include "../../src/drivers_c/gui/gui_runtime_ios_input.c"
 
 #define CHECK(test, message) do { if (!(test)) { \
     fprintf(stderr, "FAIL: %s (line %d)\n", message, __LINE__); exit(1); \

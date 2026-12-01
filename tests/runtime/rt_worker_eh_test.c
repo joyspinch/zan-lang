@@ -3,7 +3,7 @@
  * Foreground runs join every owned thread, so counts require no sleeps. */
 #include <stdio.h>
 #include <stdlib.h>
-#include "../../src/runtime/rt_co.h"
+#include "../../src/runtime_c/rt_co.h"
 
 static volatile int releases;
 static volatile int caller_releases;

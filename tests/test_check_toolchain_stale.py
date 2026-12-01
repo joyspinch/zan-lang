@@ -21,7 +21,7 @@ FAMILIES = {
     "zanrt_file.o": ("src/runtime/rt_file.c", "RT_FILE"),
     "zanrt_timer.o": ("src/runtime/rt_timer.c", "RT_TIMER"),
     "zanrt_crash.o": ("src/runtime/rt_crash.c", "RT_CRASH"),
-    "libzancrypto.a": ("src/accel/zan_hw_accel.c", "RT_CRYPTO"),
+    "libzancrypto.a": ("src/accel_c/zan_hw_accel.c", "RT_CRYPTO"),
 }
 
 
@@ -110,7 +110,7 @@ class RuntimeFreshnessTests(unittest.TestCase):
         sources.update(("scripts/build_linux_rt.sh", "scripts/stage_linux_sysroot.py",
                         "scripts/check_toolchain_stale.py"))
         for directory in ("src/runtime/io", "src/runtime/sync", "src/runtime/file",
-                          "src/runtime/timer", "src/runtime/crash", "src/accel/hw"):
+                          "src/runtime/timer", "src/runtime/crash", "src/accel_c/hw"):
             sources.update(f"{directory}/nested/deeper/future.{suffix}" for suffix in ("c", "h"))
         for source in sorted(sources):
             with self.subTest(source=source):

@@ -12,7 +12,7 @@
 #include <sched.h>
 #endif
 
-#include "../../src/common/zan_abi.h"
+#include "../../src/common_c/zan_abi.h"
 
 void zan_rt_fatal(const char *category, const char *message);
 
@@ -28,7 +28,7 @@ static void *test_realloc(void *p, size_t bytes) {
 }
 
 #define ZAN_GC_REALLOC test_realloc
-#include "../../src/runtime/timer/rt_timer_gc.c"
+#include "../../src/runtime_c/timer/rt_timer_gc.c"
 
 #define CHECK(c)                                                               \
   do {                                                                         \

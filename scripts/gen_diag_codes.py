@@ -3,7 +3,7 @@
 单源诊断编号生成器（B-ID187）。
 
 解析 docs/DIAGNOSTIC_CODES.md 中的 Markdown 编号表，同源生成：
-  1. src/compiler/diag_codes.h        (C11 枚举常量与级别查询)
+  1. src/compiler_c/diag_codes.h        (C11 枚举常量与级别查询)
   2. src/selfhost/frontend/diag_codes.zan (自举编译器 DiagCodes 常量与前缀格式化)
 
 用法：

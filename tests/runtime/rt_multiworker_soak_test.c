@@ -8,7 +8,7 @@
 #include <string.h>
 #include <errno.h>
 #include <time.h>
-#include "../../src/runtime/rt_co.h"
+#include "../../src/runtime_c/rt_co.h"
 
 void zan_co_delay(long long ms, void *frame, zan_co_step_t step);
 

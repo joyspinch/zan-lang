@@ -17,8 +17,8 @@
 #include <stdint.h>
 #include <limits.h>
 #include <time.h>
-#include "../../src/runtime/rt_timer.h"
-#include "../../src/runtime/rt_oom.h"
+#include "../../src/runtime_c/rt_timer.h"
+#include "../../src/runtime_c/rt_oom.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -41,7 +41,7 @@ static unsigned long timer_self_tid(void) { return (unsigned long)(uintptr_t)pth
 static void timer_yield(void) { sched_yield(); }
 #endif
 
-#include "../../src/runtime/timer/rt_timer_core.c"
+#include "../../src/runtime_c/timer/rt_timer_core.c"
 
 #define FRAMES 4096
 static char frames[FRAMES];      /* distinct addresses used as frames */

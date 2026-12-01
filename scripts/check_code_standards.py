@@ -11,7 +11,7 @@ Validates code changes against core quality baselines:
   5. Zan.Gui layering ratchet (scripts/gui_layer_rules.py + scripts/gui_layers_baseline.json):
      no new upward dependencies inside Zan.Gui, no new immediate-mode entry points or
      arbitration calls, no new legacy layout attributes, no new Signal* outside Zan.Gui.
-  6. src/compiler must never gain new #include of packages/*/compiler hooks (B-ID222).
+  6. src/compiler_c must never gain new #include of packages/*/compiler hooks (B-ID222).
   7. Non-GUI packages (e.g. Zan.Hardware, Zan.Web, Zan.Data, Zan.Desktop) must never depend on Gui.* / Zan.Gui.*.
 
 Usage:
@@ -143,9 +143,9 @@ def check_non_gui_package_dependency(rel_path: str, line_num: int, raw_line: str
 
 
 def check_compiler_package_include(rel_path: str, line_num: int, raw_line: str, stripped_line: str) -> Optional[str]:
-    """Rule 6: src/compiler must not include packages/*/compiler hooks (B-ID222)."""
+    """Rule 6: src/compiler_c must not include packages/*/compiler hooks (B-ID222)."""
     norm_path = rel_path.replace("\\", "/")
-    if not norm_path.startswith("src/compiler/"):
+    if not norm_path.startswith("src/compiler_c/"):
         return None
     if not (norm_path.endswith(".c") or norm_path.endswith(".h")):
         return None
@@ -156,7 +156,7 @@ def check_compiler_package_include(rel_path: str, line_num: int, raw_line: str, 
         return None
     inc = line_no_comment.strip()
     return (
-        f"src/compiler 严禁新增对 packages/*/compiler 钩子头的 #include ('{inc}')。\n"
+        f"src/compiler_c 严禁新增对 packages/*/compiler 钩子头的 #include ('{inc}')。\n"
         f"       包以 C 钩子编进 zanc 的通道已废除（B-ID222，2026-11-19 裁定）："
         f"编译期扩展走包侧数据或 Zan 代码，编译器永不点名包。"
     )

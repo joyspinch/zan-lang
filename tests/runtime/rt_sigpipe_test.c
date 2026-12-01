@@ -3,7 +3,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
-#include "../../src/runtime/rt_io.h"
+#include "../../src/runtime_c/rt_io.h"
 
 static int fails = 0;
 

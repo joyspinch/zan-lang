@@ -14,7 +14,7 @@
     GNU ld: -Wl,--stack,33554432）。zanc 本体在 CMakeLists.txt:192 就是这么链的；
     不带的话 harness 拿到的是默认 1MB 栈，**约 50 层括号嵌套就爆栈**——那是
     假阳性，不是编译器缺陷（解析器本身有 ZAN_PARSER_MAX_EXPR_DEPTH=512 的守卫，
-    见 src/compiler/parser.c:1573，真 zanc 上同样输入报的是
+    见 src/compiler_c/parser.c:1573，真 zanc 上同样输入报的是
     "expression nesting too deep (max 512)"）。
 
 .PARAMETER Seconds
@@ -97,14 +97,14 @@ New-Item -ItemType Directory -Force -Path $ArtifactDir | Out-Null
 
 # ── 3. 编译 harness ───────────────────────────────────────────────────────────
 $frontendSources = @(
-    'src/compiler/arena.c', 'src/compiler/diag.c', 'src/compiler/lexer.c',
-    'src/compiler/ast.c', 'src/compiler/parser.c', 'src/compiler/nsresolve.c',
-    'src/compiler/binder.c', 'src/compiler/checker.c', 'src/compiler/definite.c',
-    'src/compiler/builtin_api.c', 'tests/fuzz/fuzz_frontend.c'
+    'src/compiler_c/arena.c', 'src/compiler_c/diag.c', 'src/compiler_c/lexer.c',
+    'src/compiler_c/ast.c', 'src/compiler_c/parser.c', 'src/compiler_c/nsresolve.c',
+    'src/compiler_c/binder.c', 'src/compiler_c/checker.c', 'src/compiler_c/definite.c',
+    'src/compiler_c/builtin_api.c', 'tests/fuzz/fuzz_frontend.c'
 )
 $clangArgs = @(
     '-O1', '-g', '-fsanitize=fuzzer,address', '-D_CRT_SECURE_NO_WARNINGS',
-    '-I', 'src/compiler', '-I', 'src/common',
+    '-I', 'src/compiler_c', '-I', 'src/common_c',
     '-o', $harness
 ) + $linkStack + $frontendSources
 

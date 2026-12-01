@@ -52,25 +52,25 @@ def _implementation_sources(directory):
                   for p in glob.glob(f"{directory}/**/*.{suffix}", recursive=True))
 
 
-RT_IO = ["src/runtime/rt_io.c", "src/runtime/rt_io.h", "src/runtime/rt_co.h",
-         "src/runtime/rt_timer.h", "src/runtime/rt_crash.h",
-         "src/common/host_oom.h"] + _implementation_sources("src/runtime/io")
-RT_SYNC = ["src/runtime/rt_sync.c", "src/runtime/rt_sync.h",
-           "src/runtime/rt_timer.h", "src/runtime/rt_oom.h",
-           "src/common/zan_abi.h"] + _implementation_sources("src/runtime/sync")
-RT_FILE = ["src/runtime/rt_file.c"] + _implementation_sources("src/runtime/file")
-RT_DECIMAL = ["src/runtime/rt_decimal.c", "src/runtime/rt_decimal.h"]
-RT_TIMER = ["src/runtime/rt_timer.c", "src/runtime/rt_timer.h",
-            "src/runtime/rt_crash.h", "src/runtime/rt_oom.h",
-            "src/runtime/rt_siphash.h", "src/common/host_oom.h",
-            "src/common/zan_abi.h"] + _implementation_sources("src/runtime/timer")
-RT_CRASH = ["src/runtime/rt_crash.c", "src/runtime/rt_crash.h"] + \
-    _implementation_sources("src/runtime/crash")
-RT_CRYPTO = ["src/accel/zan_hw_accel.c", "src/accel/zan_hw_accel.h"] + \
-    _implementation_sources("src/accel/hw")
-RT_WASM = ["src/runtime/rt_wasm.c", "src/runtime/rt_co.h"]
-RT_GUI_MAC = ["src/drivers/gui/gui_compat_mac.c"]
-RT_GUI_IOS = ["src/drivers/gui/" + name for name in (
+RT_IO = ["src/runtime_c/rt_io.c", "src/runtime_c/rt_io.h", "src/runtime_c/rt_co.h",
+         "src/runtime_c/rt_timer.h", "src/runtime_c/rt_crash.h",
+         "src/common_c/host_oom.h"] + _implementation_sources("src/runtime_c/io")
+RT_SYNC = ["src/runtime_c/rt_sync.c", "src/runtime_c/rt_sync.h",
+           "src/runtime_c/rt_timer.h", "src/runtime_c/rt_oom.h",
+           "src/common_c/zan_abi.h"] + _implementation_sources("src/runtime_c/sync")
+RT_FILE = ["src/runtime_c/rt_file.c"] + _implementation_sources("src/runtime_c/file")
+RT_DECIMAL = ["src/runtime_c/rt_decimal.c", "src/runtime_c/rt_decimal.h"]
+RT_TIMER = ["src/runtime_c/rt_timer.c", "src/runtime_c/rt_timer.h",
+            "src/runtime_c/rt_crash.h", "src/runtime_c/rt_oom.h",
+            "src/runtime_c/rt_siphash.h", "src/common_c/host_oom.h",
+            "src/common_c/zan_abi.h"] + _implementation_sources("src/runtime_c/timer")
+RT_CRASH = ["src/runtime_c/rt_crash.c", "src/runtime_c/rt_crash.h"] + \
+    _implementation_sources("src/runtime_c/crash")
+RT_CRYPTO = ["src/accel_c/zan_hw_accel.c", "src/accel_c/zan_hw_accel.h"] + \
+    _implementation_sources("src/accel_c/hw")
+RT_WASM = ["src/runtime_c/rt_wasm.c", "src/runtime_c/rt_co.h"]
+RT_GUI_MAC = ["src/drivers_c/gui/gui_compat_mac.c"]
+RT_GUI_IOS = ["src/drivers_c/gui/" + name for name in (
     "gui_runtime.c", "gui_runtime_ios.c", "gui_runtime_ios_input.c",
     "gui_runtime_ios_font.c", "gui_runtime_raster.c", "gui_runtime_glass.c",
     "gui_runtime_layered.c", "gui_runtime_present.c", "gui_runtime_draw.c",
@@ -79,36 +79,36 @@ RT_GUI_IOS = ["src/drivers/gui/" + name for name in (
     "gui_runtime_android.c", "gui_gl_backend.c", "gui_gl_context.c",
     "gui_gl_draw.c", "gui_gl_shaders.c", "gui_gl.h", "gui_backend.h",
     "gui_metal_backend.h", "zan_gui_graphics.h")
-] + ["src/drivers/image/zan_bitmap.h", "src/common/host_oom.h",
-     "src/runtime/rt_crash.h"]
-RT_MEM = ["src/runtime/rt_mem.c"]
-EMBED = ["src/embed/zan_embed_api.c", "src/common/host_oom.h"]
-INFLATE = ["src/embed/zan_inflate.c", "src/common/miniz_tinfl.c",
-           "src/common/miniz.h"]
-WASM_GUI = ["src/drivers/gui/gui_runtime.c", "src/drivers/gui/gui_gl_backend.c",
-            "src/drivers/gui/gui_gl_context.c", "src/drivers/gui/gui_runtime_wasm.c",
-            "src/drivers/gui/gui_runtime_glyph.c", "src/drivers/gui/gui_runtime_text.c",
-            "src/drivers/gui/gui_runtime_font.c", "src/drivers/gui/gui_runtime_tray.c",
-            "src/drivers/gui/gui_runtime_shims.c", "src/drivers/gui/gui_runtime_android.c",
-            "src/drivers/gui/gui_backend.h", "src/drivers/gui/gui_gl.h",
-            "src/drivers/gui/zan_gui_graphics.h", "src/drivers/image/zan_bitmap.h",
-            "src/common/host_oom.h", "toolchain/wasm32/freetype-shim"]
+] + ["src/drivers_c/image/zan_bitmap.h", "src/common_c/host_oom.h",
+     "src/runtime_c/rt_crash.h"]
+RT_MEM = ["src/runtime_c/rt_mem.c"]
+EMBED = ["src/embed_c/zan_embed_api.c", "src/common_c/host_oom.h"]
+INFLATE = ["src/embed_c/zan_inflate.c", "src/common_c/miniz_tinfl.c",
+           "src/common_c/miniz.h"]
+WASM_GUI = ["src/drivers_c/gui/gui_runtime.c", "src/drivers_c/gui/gui_gl_backend.c",
+            "src/drivers_c/gui/gui_gl_context.c", "src/drivers_c/gui/gui_runtime_wasm.c",
+            "src/drivers_c/gui/gui_runtime_glyph.c", "src/drivers_c/gui/gui_runtime_text.c",
+            "src/drivers_c/gui/gui_runtime_font.c", "src/drivers_c/gui/gui_runtime_tray.c",
+            "src/drivers_c/gui/gui_runtime_shims.c", "src/drivers_c/gui/gui_runtime_android.c",
+            "src/drivers_c/gui/gui_backend.h", "src/drivers_c/gui/gui_gl.h",
+            "src/drivers_c/gui/zan_gui_graphics.h", "src/drivers_c/image/zan_bitmap.h",
+            "src/common_c/host_oom.h", "toolchain/wasm32/freetype-shim"]
 ANDROID_NDK = []  # NDK-derived: no repo source drives it; never "stale" by src
 OHOS_NDK = []     # same for the OHOS SDK sysroot subset (libc.a, crt*, builtins)
 ZIG_BUNDLED = []  # zig/wasi/musl sysroot subsets + external prebuilts: no repo source
-GUI = [p for p in sorted(glob.glob("src/drivers/gui/*"))
+GUI = [p for p in sorted(glob.glob("src/drivers_c/gui/*"))
        if not p.endswith("gui_image_svg.c")] + [
-    "src/drivers/gui/zan_gui_graphics.h", "src/runtime/rt_crash.h",
-    "src/common/zan_fortify_compat.c"]
-IMAGE = ["src/drivers/image/zan_image.c", "src/drivers/image/zan_image.h",
-         "src/drivers/image/zan_bitmap.h", "src/drivers/gui/gui_image_svg.c",
-         "src/third_party/stb_image.h", "src/third_party/libwebp",
-         "src/common/host_oom.h"]
-AUDIO = ["src/drivers/audio/zan_audio.c", "src/third_party/stb_vorbis.c",
-         "src/common/host_oom.h"]
-GAME = ["src/drivers/game/zan_game.c", "src/drivers/game/zan_game.h",
-        "src/drivers/gui/zan_gui_graphics.h", "src/drivers/image/zan_image.h",
-        "src/drivers/image/zan_bitmap.h", "src/drivers/gui/gui_gl.h"]
+    "src/drivers_c/gui/zan_gui_graphics.h", "src/runtime_c/rt_crash.h",
+    "src/common_c/zan_fortify_compat.c"]
+IMAGE = ["src/drivers_c/image/zan_image.c", "src/drivers_c/image/zan_image.h",
+         "src/drivers_c/image/zan_bitmap.h", "src/drivers_c/gui/gui_image_svg.c",
+         "src/third_party_c/stb_image.h", "src/third_party_c/libwebp",
+         "src/common_c/host_oom.h"]
+AUDIO = ["src/drivers_c/audio/zan_audio.c", "src/third_party_c/stb_vorbis.c",
+         "src/common_c/host_oom.h"]
+GAME = ["src/drivers_c/game/zan_game.c", "src/drivers_c/game/zan_game.h",
+        "src/drivers_c/gui/zan_gui_graphics.h", "src/drivers_c/image/zan_image.h",
+        "src/drivers_c/image/zan_bitmap.h", "src/drivers_c/gui/gui_gl.h"]
 
 # (path, sources, group). The groups exist so CI can hold the part it can
 # rebuild -- `--group runtime`, which zig cc produces for every target from one
@@ -231,7 +231,7 @@ ARTIFACTS = [
     ("toolchain/wasm32/libzancrypto.a", RT_CRYPTO, "runtime"),
     ("toolchain/wasm32/zan_embed_api.o", EMBED, "runtime"),
     ("toolchain/wasm32/zan_inflate.o", INFLATE, "runtime"),
-    ("toolchain/wasm32/zanrt_syncw.o", ["src/runtime/rt_sync_wasm.c"], "runtime"),
+    ("toolchain/wasm32/zanrt_syncw.o", ["src/runtime_c/rt_sync_wasm.c"], "runtime"),
     # Built with mozbuild clang -fexceptions -mllvm -wasm-enable-eh (zig's
     # clang cannot emit the tag); source lives beside the object. The commit
     # below it keeps the artifact fresh by hand -- see build_cross_rt.cmd.
@@ -510,11 +510,11 @@ def rebuild_cmd(artifact, zig, ndk):
     win-* is CI-built with the matching MSYS2 arch clang of build_win_rt.sh;
     the ohos stub .so pair is NDK-built by hand). Mirrors do_rebuild /
     build_cross_rt.cmd flag for flag."""
-    rt = "src/runtime"
-    accel = "src/accel"
-    embed = "src/embed"
-    drv = "src/drivers"
-    tp = "src/third_party"
+    rt = "src/runtime_c"
+    accel = "src/accel_c"
+    embed = "src/embed_c"
+    drv = "src/drivers_c"
+    tp = "src/third_party_c"
     d, name = os.path.split(artifact.replace("\\", "/"))
     if d.startswith("toolchain/"):
         d = d[len("toolchain/"):]
@@ -529,14 +529,14 @@ def rebuild_cmd(artifact, zig, ndk):
         if name == "zan_embed_api.o":
             return [zig, "cc", "-target", "wasm32-wasi", "-g0", "-std=c11",
                     "-O2", "-ffunction-sections", "-fdata-sections",
-                    "-I", rt, "-I", embed, "-I", "src/common",
+                    "-I", rt, "-I", embed, "-I", "src/common_c",
                     "-c", f"{embed}/zan_embed_api.c"]
         if name == "zan_inflate.o":
             return [zig, "cc", "-target", "wasm32-wasi", "-g0", "-std=c11",
                     "-O2", "-ffunction-sections", "-fdata-sections",
                     "-DMINIZ_NO_ARCHIVE_APIS", "-DMINIZ_NO_ZIP_APIS",
                     "-DMINIZ_NO_STDIO", "-DMINIZ_NO_TIME",
-                    "-DMINIZ_NO_ARCHIVE_WRITERS", "-I", "src/common",
+                    "-DMINIZ_NO_ARCHIVE_WRITERS", "-I", "src/common_c",
                     "-c", f"{embed}/zan_inflate.c"]
         if name == "zanrt_gui.o":
             # Core text/drawing only; retain the .cmd's FreeType detection and
@@ -595,14 +595,14 @@ def rebuild_cmd(artifact, zig, ndk):
             return None
         if name == "zan_embed_api.o":
             return [clang, "--sysroot", sysroot, "-target", f"{arch}-linux-android28",
-                    "-g0", "-std=c11", "-fPIC", "-I", rt, "-I", embed, "-I", "src/common",
+                    "-g0", "-std=c11", "-fPIC", "-I", rt, "-I", embed, "-I", "src/common_c",
                     "-O2", "-ffunction-sections", "-fdata-sections",
                     "-c", f"{embed}/zan_embed_api.c"]
         if name == "zan_inflate.o":
             return [clang, "--sysroot", sysroot, "-target", f"{arch}-linux-android28",
                     "-g0", "-std=c11", "-fPIC", "-DMINIZ_NO_ARCHIVE_APIS",
                     "-DMINIZ_NO_ZIP_APIS", "-DMINIZ_NO_STDIO", "-DMINIZ_NO_TIME",
-                    "-I", rt, "-I", "src/common", "-O2",
+                    "-I", rt, "-I", "src/common_c", "-O2",
                     "-ffunction-sections", "-fdata-sections",
                     "-c", f"{embed}/zan_inflate.c"]
         base = [clang, "--sysroot", sysroot, "-target", f"{arch}-linux-android28"]
@@ -642,10 +642,10 @@ def rebuild_cmd(artifact, zig, ndk):
                 (c11 + (["-mcpu=generic+sha2"] if arch == "aarch64" else [])
                     + ["-I", rt, "-c", f"{rt}/rt_timer.c"]),
             "zan_embed_api.o":
-                (c11 + ["-I", rt, "-I", embed, "-I", "src/common", "-c", f"{embed}/zan_embed_api.c"]),
+                (c11 + ["-I", rt, "-I", embed, "-I", "src/common_c", "-c", f"{embed}/zan_embed_api.c"]),
             "zan_inflate.o":
                 (c11 + ["-DMINIZ_NO_ARCHIVE_APIS", "-DMINIZ_NO_ZIP_APIS",
-                        "-DMINIZ_NO_STDIO", "-DMINIZ_NO_TIME", "-I", rt, "-I", "src/common",
+                        "-DMINIZ_NO_STDIO", "-DMINIZ_NO_TIME", "-I", rt, "-I", "src/common_c",
                         "-c", f"{embed}/zan_inflate.c"]),
         }
         if name not in table:
@@ -686,7 +686,7 @@ def rebuild_cmd(artifact, zig, ndk):
                      "-DMINIZ_NO_ARCHIVE_APIS", "-DMINIZ_NO_ZIP_APIS",
                      "-DMINIZ_NO_STDIO", "-DMINIZ_NO_TIME",
                      "-DMINIZ_NO_ARCHIVE_WRITERS",
-                     "-I", "src/common", "-c", f"{embed}/zan_inflate.c"])
+                     "-I", "src/common_c", "-c", f"{embed}/zan_inflate.c"])
         return base + c11 + ["-c", f"{rt}/{src}"]
     else:
         # win-*: CI builds these with the matching MSYS2 arch clang
@@ -714,7 +714,7 @@ def rebuild_cmd(artifact, zig, ndk):
         return [zig, "cc", "-target", target, "-g0", "-std=c11", "-fPIC", "-O2",
                 "-ffunction-sections", "-fdata-sections",
                 "-DMINIZ_NO_ARCHIVE_APIS", "-DMINIZ_NO_ZIP_APIS", "-DMINIZ_NO_STDIO",
-                "-DMINIZ_NO_TIME", "-DMINIZ_NO_ARCHIVE_WRITERS", "-I", "src/common",
+                "-DMINIZ_NO_TIME", "-DMINIZ_NO_ARCHIVE_WRITERS", "-I", "src/common_c",
                 "-c", f"{embed}/zan_inflate.c"]
     if not zig:
         return None
@@ -780,10 +780,10 @@ def do_rebuild():
     ndk = _find_ndk()
     print(f"Using NDK: {ndk}")
 
-    rt = "src/runtime"
-    accel = "src/accel"
-    embed = "src/embed"
-    drv = "src/drivers"
+    rt = "src/runtime_c"
+    accel = "src/accel_c"
+    embed = "src/embed_c"
+    drv = "src/drivers_c"
 
     if zig:
         for name, arch in [("linux-musl", "x86_64"), ("linux-arm64", "aarch64"), ("linux-riscv64", "riscv64")]:
@@ -796,7 +796,7 @@ def do_rebuild():
             subprocess.run([zig, "cc", "-target", f"{arch}-linux-musl", "-g0", "-std=c11", "-fPIC", "-I", rt, "-O2", "-c", f"{rt}/rt_file.c", "-o", f"{outdir}/zanrt_file.o"], check=True)
             subprocess.run([zig, "cc", "-target", f"{arch}-linux-musl", "-g0", "-std=c11", "-fPIC", "-I", rt, "-O2", "-c", f"{rt}/rt_timer.c", "-o", f"{outdir}/zanrt_timer.o"], check=True)
             subprocess.run([zig, "cc", "-target", f"{arch}-linux-musl", "-g0", "-std=c11", "-fPIC", "-I", rt, "-I", embed, "-O2", "-c", f"{embed}/zan_embed_api.c", "-o", f"{outdir}/zan_embed_api.o"], check=True)
-            subprocess.run([zig, "cc", "-target", f"{arch}-linux-musl", "-g0", "-std=c11", "-fPIC", "-O2", "-DMINIZ_NO_ARCHIVE_APIS", "-DMINIZ_NO_ZIP_APIS", "-DMINIZ_NO_STDIO", "-DMINIZ_NO_TIME", "-DMINIZ_NO_ARCHIVE_WRITERS", "-I", "src/common", "-c", f"{embed}/zan_inflate.c", "-o", f"{outdir}/zan_inflate.o"], check=True)
+            subprocess.run([zig, "cc", "-target", f"{arch}-linux-musl", "-g0", "-std=c11", "-fPIC", "-O2", "-DMINIZ_NO_ARCHIVE_APIS", "-DMINIZ_NO_ZIP_APIS", "-DMINIZ_NO_STDIO", "-DMINIZ_NO_TIME", "-DMINIZ_NO_ARCHIVE_WRITERS", "-I", "src/common_c", "-c", f"{embed}/zan_inflate.c", "-o", f"{outdir}/zan_inflate.o"], check=True)
             if name == "linux-musl":
                 subprocess.run([zig, "cc", "-target", "x86_64-linux-musl", "-g0", "-std=c11", "-fPIC", "-I", rt, "-O2", "-c", f"{rt}/rt_mem.c", "-o", f"{outdir}/zanrt_mem.o"], check=True)
 
@@ -812,7 +812,7 @@ def do_rebuild():
             subprocess.run([zig, "cc", "-target", f"{arch}-macos.11.0", "-g0", "-std=c11", "-fPIC", "-I", rt, "-O2", "-c", f"{rt}/rt_decimal.c", "-o", f"{outdir}/zanrt_decimal.o"], check=True)
             subprocess.run([zig, "cc", "-target", f"{arch}-macos.11.0", "-g0", "-std=c11", "-fPIC", "-I", rt, "-I", drv, "-O2", "-c", f"{drv}/gui/gui_compat_mac.c", "-o", f"{outdir}/zanrt_gui.o"], check=True)
             subprocess.run([zig, "cc", "-target", f"{arch}-macos.11.0", "-g0", "-std=c11", "-fPIC", "-I", rt, "-I", embed, "-O2", "-c", f"{embed}/zan_embed_api.c", "-o", f"{outdir}/zan_embed_api.o"], check=True)
-            subprocess.run([zig, "cc", "-target", f"{arch}-macos.11.0", "-g0", "-std=c11", "-fPIC", "-O2", "-DMINIZ_NO_ARCHIVE_APIS", "-DMINIZ_NO_ZIP_APIS", "-DMINIZ_NO_STDIO", "-DMINIZ_NO_TIME", "-DMINIZ_NO_ARCHIVE_WRITERS", "-I", "src/common", "-c", f"{embed}/zan_inflate.c", "-o", f"{outdir}/zan_inflate.o"], check=True)
+            subprocess.run([zig, "cc", "-target", f"{arch}-macos.11.0", "-g0", "-std=c11", "-fPIC", "-O2", "-DMINIZ_NO_ARCHIVE_APIS", "-DMINIZ_NO_ZIP_APIS", "-DMINIZ_NO_STDIO", "-DMINIZ_NO_TIME", "-DMINIZ_NO_ARCHIVE_WRITERS", "-I", "src/common_c", "-c", f"{embed}/zan_inflate.c", "-o", f"{outdir}/zan_inflate.o"], check=True)
 
         outdir = "toolchain/wasm32"
         os.makedirs(outdir, exist_ok=True)
@@ -861,8 +861,8 @@ def do_rebuild():
                 subprocess.run(base_cmd + ["-std=c11", "-c", f"{rt}/rt_sync.c", "-o", f"{outdir}/zanrt_sync.o"], check=True)
                 subprocess.run(base_cmd + ["-std=c11", "-c", f"{rt}/rt_file.c", "-o", f"{outdir}/zanrt_file.o"], check=True)
                 subprocess.run(base_cmd + ["-std=c11", "-c", f"{rt}/rt_timer.c", "-o", f"{outdir}/zanrt_timer.o"], check=True)
-                subprocess.run(base_cmd + ["-std=c11", "-I", embed, "-I", "src/common", "-c", f"{embed}/zan_embed_api.c", "-o", f"{outdir}/zan_embed_api.o"], check=True)
-                subprocess.run(base_cmd + ["-std=c11", "-DMINIZ_NO_ARCHIVE_APIS", "-DMINIZ_NO_ZIP_APIS", "-DMINIZ_NO_STDIO", "-DMINIZ_NO_TIME", "-I", "src/common", "-c", f"{embed}/zan_inflate.c", "-o", f"{outdir}/zan_inflate.o"], check=True)
+                subprocess.run(base_cmd + ["-std=c11", "-I", embed, "-I", "src/common_c", "-c", f"{embed}/zan_embed_api.c", "-o", f"{outdir}/zan_embed_api.o"], check=True)
+                subprocess.run(base_cmd + ["-std=c11", "-DMINIZ_NO_ARCHIVE_APIS", "-DMINIZ_NO_ZIP_APIS", "-DMINIZ_NO_STDIO", "-DMINIZ_NO_TIME", "-I", "src/common_c", "-c", f"{embed}/zan_inflate.c", "-o", f"{outdir}/zan_inflate.o"], check=True)
 
     print("Rebuild completed successfully.")
     return 0

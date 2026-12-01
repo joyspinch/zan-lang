@@ -181,7 +181,7 @@ gate_check_unity_order() {
         return 0
     fi
     # 只有触及编译器/运行时 .c 的提交才值得全树扫一遍拼接图。
-    if ! git diff --cached --name-only -- src/compiler src/runtime 2>/dev/null |
+    if ! git diff --cached --name-only -- src/compiler_c src/runtime_c 2>/dev/null |
          grep -q '\.c$'; then
         return 0
     fi
@@ -214,17 +214,19 @@ gate_check_package_deps() {
 }
 
 gate_check_stage0_c_freeze() {
-    # 2026-12-01 工程宪法：C 宿主（src/compiler/）与旧 C 运行时（src/runtime/*.c）
-    # 正式冻结，全部新能力与架构重建走纯 Zan（src/selfhost/ 与 src/runtime/zan/）。
+    # 2026-12-01 工程宪法：全部旧 C 目录（src/*_c/）正式冻结，新能力与架构重建均落地
+    # 正式纯 Zan 目录（src/compiler/、src/runtime/、src/drivers/、src/lsp/、src/dap/、src/pm/ 等）。
     # 仅阻断 gen0->gen1 自举的致命维护允许 ZAN_ALLOW_STAGE0_C=1 显式放行。
     if [ "${ZAN_ALLOW_STAGE0_C:-0}" = "1" ]; then
         return 0
     fi
-    _gsf_hits="$(git diff --cached --name-only -- src/compiler src/runtime 2>/dev/null |
-        grep -E '^(src/compiler/|src/runtime/.*\.(c|h)$)' || true)"
+    _gsf_hits="$(git diff --cached --name-only -- \
+        src/compiler_c src/runtime_c src/lsp_c src/dap_c src/pm_c \
+        src/drivers_c src/accel_c src/embed_c src/common_c src/third_party_c 2>/dev/null |
+        grep -E '^src/(compiler_c|runtime_c|lsp_c|dap_c|pm_c|drivers_c|accel_c|embed_c|common_c|third_party_c)/' || true)"
     if [ -n "$_gsf_hits" ]; then
-        printf '[gate] BLOCKED: src/compiler/ 与旧 C 运行时（src/runtime/*.c|*.h）已冻结。\n' >&2
-        printf '[gate] 请在纯 Zan 主干（src/selfhost/、src/runtime/zan/）落地；仅自举致命维护可设 ZAN_ALLOW_STAGE0_C=1 放行。\n' >&2
+        printf '[gate] BLOCKED: 冻结的 C stage0 目录（src/*_c/）已锁。\n' >&2
+        printf '[gate] 请在纯 Zan 主干（src/compiler/、src/runtime/、src/drivers/ 等）落地；仅自举致命维护可设 ZAN_ALLOW_STAGE0_C=1 放行。\n' >&2
         printf '%s\n' "$_gsf_hits" | sed 's/^/  - /' >&2
         return 1
     fi
