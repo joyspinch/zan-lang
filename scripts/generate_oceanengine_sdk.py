@@ -4,11 +4,15 @@
 from __future__ import annotations
 
 import collections
+import hashlib
 import json
 import pathlib
 import re
 import shutil
 import urllib.parse
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+MAX_REL_PATH_LEN = 220
 
 CONTRACTS_ROOT = pathlib.Path(r"D:\project\saas\docs\oceanengine\contracts")
 API_DOCS_ROOT = pathlib.Path(r"D:\project\saas\docs\oceanengine\api")
@@ -521,21 +525,31 @@ def build_request_class(req_class: str, fields: list[dict], http_method: str,
     return lines
 
 
+def _oceanengine_target_path(out_dir: pathlib.Path, cname: str) -> pathlib.Path:
+    """Return <out_dir>/<cname>.zan, or <out_dir>/Models/<Prefix><Hash8>Models.zan if rel path exceeds MAX_REL_PATH_LEN."""
+    direct = out_dir / f"{cname}.zan"
+    try:
+        rel_len = len(direct.relative_to(REPO_ROOT).as_posix())
+    except ValueError:
+        rel_len = len(str(direct))
+    if rel_len <= MAX_REL_PATH_LEN:
+        return direct
+    digest = hashlib.sha1(cname.encode("utf-8")).hexdigest()[:8].upper()
+    models_dir = out_dir / "Models"
+    try:
+        dir_rel_len = len(models_dir.relative_to(REPO_ROOT).as_posix()) + 1
+    except ValueError:
+        dir_rel_len = len(str(models_dir)) + 1
+    suffix = f"{digest}Models.zan"
+    max_prefix = max(24, 180 - dir_rel_len - len(suffix))
+    return models_dir / f"{cname[:max_prefix]}{suffix}"
+
+
 def chunk_and_write_models(out_dir: pathlib.Path, ns: str, class_blocks: list[list[str]]) -> list[pathlib.Path]:
-    """Emit one <PrimaryType>.zan per primary Request/Response/Event, co-locating nested child DTOs."""
+    """Emit strict 1-file-1-type (<TypeName>.zan, or Models/<Short><Hash8>Models.zan when path exceeds Windows MAX_PATH margin)."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    header = [
-        "// 由 scripts/generate_oceanengine_sdk.py 自动生成 —— 请勿手工编辑。",
-        "",
-        "using System;",
-        "using System.Json;",
-        "using Sdk.OceanEngine;",
-        "",
-        f"namespace {ns};",
-        "",
-    ]
     cls_re = re.compile(r"^\s*(?:public|internal)\s+(?:class|struct|interface|enum)\s+([A-Za-z_][A-Za-z0-9_]*)")
-    named_blocks: list[tuple[str, list[str]]] = []
+    written: list[pathlib.Path] = []
     for block in class_blocks:
         cname = ""
         for line in block:
@@ -543,45 +557,29 @@ def chunk_and_write_models(out_dir: pathlib.Path, ns: str, class_blocks: list[li
             if m:
                 cname = m.group(1)
                 break
-        if cname:
-            named_blocks.append((cname, block))
-
-    is_spi = out_dir.name == "Spi"
-    if is_spi:
-        primaries = [n for n, _ in named_blocks if re.match(r"^OceanEngineSpi[A-Za-z]+Event\d+$", n)]
-    else:
-        primaries = [n for n, _ in named_blocks if n.endswith("Request") or n.endswith("Response")]
-    primary_set = set(primaries)
-    primaries_by_len = sorted(primaries, key=len, reverse=True)
-    primary_blk: dict[str, list[str]] = {}
-    children: dict[str, list[list[str]]] = {p: [] for p in primaries}
-    standalone: list[tuple[str, list[str]]] = []
-
-    for cname, block in named_blocks:
-        if cname in primary_set:
-            primary_blk[cname] = block
-        else:
-            owner = next((p for p in primaries_by_len if cname.startswith(p)), None)
-            if owner is not None:
-                children[owner].append(block)
-            else:
-                standalone.append((cname, block))
-
-    written: list[pathlib.Path] = []
-    for p_name in primaries:
-        lines = list(header)
-        lines.extend(primary_blk[p_name])
-        for cblk in children[p_name]:
+        if not cname:
+            continue
+        body_text = "\n".join(block)
+        usings: list[str] = []
+        if re.search(r"\b(List|Dictionary|Exception|Convert|DateTime)\b", body_text):
+            usings.append("using System;")
+        if re.search(r"\b(JsonValue|Json|JsonProperty)\b", body_text):
+            usings.append("using System.Json;")
+        if re.search(r"\bOceanEngine[A-Za-z0-9_]*\b", body_text):
+            usings.append("using Sdk.OceanEngine;")
+        lines: list[str] = [
+            "// 由 scripts/generate_oceanengine_sdk.py 自动生成 —— 请勿手工编辑。",
+            "",
+        ]
+        if usings:
+            lines.extend(usings)
             lines.append("")
-            lines.extend(cblk)
-        p = out_dir / f"{p_name}.zan"
-        p.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
-        written.append(p)
-    for s_name, s_blk in standalone:
-        lines = list(header)
-        lines.extend(s_blk)
-        p = out_dir / f"{s_name}.zan"
-        p.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+        lines.append(f"namespace {ns};")
+        lines.append("")
+        lines.extend(block)
+        p = _oceanengine_target_path(out_dir, cname)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8", newline="\n")
         written.append(p)
     return written
 

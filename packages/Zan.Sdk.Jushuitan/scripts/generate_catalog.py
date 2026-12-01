@@ -604,20 +604,28 @@ def alloc_class_name(prefix, suffix, used_classes):
     return name
 
 
-def render_request_file(module_ns, stem, req_tree):
-    lines = [
-        BANNER,
-        "",
-        "using System;",
-        "using System.Json;",
-        "using Sdk.Jushuitan;",
-        "",
-        f"namespace {module_ns};",
-        "",
-    ]
+def render_jushuitan_unit(module_ns, body_lines):
+    body_text = "\n".join(body_lines)
+    usings = []
+    if re.search(r"\b(List|Convert|Exception)\b", body_text):
+        usings.append("using System;")
+    if re.search(r"\b(JsonValue|Json|JsonProperty)\b", body_text):
+        usings.append("using System.Json;")
+    if re.search(r"\bJushuitan[A-Za-z0-9_]*\b", body_text):
+        usings.append("using Sdk.Jushuitan;")
+    out = [BANNER, ""]
+    if usings:
+        out.extend(usings)
+        out.append("")
+    out.append(f"namespace {module_ns};")
+    out.append("")
+    out.extend(body_lines)
+    return "\n".join(out).rstrip() + "\n"
 
+
+def render_request_files(module_ns, stem, req_tree):
     used_classes = {f"{stem}Request"}
-    helper_blocks = []
+    helper_classes = []
 
     def emit_param_class(class_name, children_map):
         cls_lines = [f"public class {class_name} {{", "    private JsonValue obj = JsonValue.NewObject();", ""]
@@ -752,9 +760,8 @@ def render_request_file(module_ns, stem, req_tree):
             "",
             "    public JsonValue ToJsonValue() { return this.obj; }",
             "}",
-            "",
         ]
-        helper_blocks.extend(cls_lines)
+        helper_classes.append((class_name, cls_lines))
 
     req_cls = f"{stem}Request"
     req_lines = [f"public class {req_cls} {{"]
@@ -946,10 +953,12 @@ def render_request_file(module_ns, stem, req_tree):
             "    public JsonValue ToJsonValue() { return this.body; }",
             "    public string ToJson() { return this.body.ToJson(); }",
             "}",
-            "",
         ]
 
-    return "\n".join(lines + req_lines + helper_blocks)
+    out_files = {req_cls: render_jushuitan_unit(module_ns, req_lines)}
+    for h_cls, h_lines in helper_classes:
+        out_files[h_cls] = render_jushuitan_unit(module_ns, h_lines)
+    return out_files
 
 
 def determine_response_mode(resp_tree):
@@ -959,11 +968,11 @@ def determine_response_mode(resp_tree):
     return "DataEnvelope"
 
 
-def render_response_file(module_ns, stem, resp_tree):
+def render_response_files(module_ns, stem, resp_tree):
     mode = determine_response_mode(resp_tree)
     resp_cls = f"{stem}Response"
     used_classes = {resp_cls}
-    nested_blocks = []
+    nested_classes = []
 
     def emit_dto_fields(cls_prefix, children_map, reserved=()):
         field_lines = []
@@ -994,10 +1003,8 @@ def render_response_file(module_ns, stem, resp_tree):
 
     def emit_dto_class(cls_name, children_map):
         body = emit_dto_fields(cls_name, children_map)
-        nested_blocks.append(f"public class {cls_name} {{")
-        nested_blocks.extend(body)
-        nested_blocks.append("}")
-        nested_blocks.append("")
+        cls_lines = [f"public class {cls_name} {{", *body, "}"]
+        nested_classes.append((cls_name, cls_lines))
 
     body_lines = []
     bind_lines = []
@@ -1091,25 +1098,18 @@ def render_response_file(module_ns, stem, resp_tree):
                 "    }",
             ]
 
-    lines = [
-        BANNER,
-        "",
-        "using System;",
-        "using System.Json;",
-        "using Sdk.Jushuitan;",
-        "",
-        f"namespace {module_ns};",
-        "",
+    resp_lines = [
         f"public class {resp_cls} {{",
         *body_lines,
         "    public JushuitanResponse Raw;",
         "",
         *bind_lines,
         "}",
-        "",
-        *nested_blocks,
     ]
-    return "\n".join(lines)
+    out_files = {resp_cls: render_jushuitan_unit(module_ns, resp_lines)}
+    for n_cls, n_lines in nested_classes:
+        out_files[n_cls] = render_jushuitan_unit(module_ns, n_lines)
+    return out_files
 
 
 def render_module_api(module_name, title, endpoints_info):
@@ -1208,10 +1208,10 @@ def generate_files(docs):
             stem = METHODS[entry.document_id]
             endpoints_info.append((entry, gateway, resp_mode))
 
-            req_file = API_OUT / module_name / "Requests" / f"{stem}Request.zan"
-            resp_file = API_OUT / module_name / "Models" / f"{stem}Response.zan"
-            files[req_file] = render_request_file(module_ns, stem, req_tree)
-            files[resp_file] = render_response_file(module_ns, stem, resp_tree)
+            for cls_name, content in render_request_files(module_ns, stem, req_tree).items():
+                files[API_OUT / module_name / f"{cls_name}.zan"] = content
+            for cls_name, content in render_response_files(module_ns, stem, resp_tree).items():
+                files[API_OUT / module_name / "Models" / f"{cls_name}.zan"] = content
 
         api_file = API_OUT / module_name / f"{module_name}Api.zan"
         files[api_file] = render_module_api(module_name, title, endpoints_info)
