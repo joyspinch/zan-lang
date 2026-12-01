@@ -282,18 +282,37 @@ public static class HwGcm {
         }
     }
 
-    // ---- NIST SP 800-38D GCTR (32-bit big-endian counter inc_32 on bytes 12..15) ----
+    // ---- NIST SP 800-38D Section 7.1 J0 derivation (12-byte and arbitrary-length IV) ----
 
     [NoAlloc]
-    static void GcmCtrCryptCore(nint rkb, int nr, nint iv12, nint inPtr, long inLen, nint outPtr) {
+    static void ComputeJ0(nint hPowers, nint iv, long ivLen, nint j0) {
+        if (ivLen == 12L) {
+            CopyBytes(j0, iv, 12L);
+            Store32Be(j0 + (nint)12, 1U);
+            return;
+        }
+        ulong yHi = 0UL;
+        ulong yLo = 0UL;
+        GhashUpdateWithPowers(hPowers, iv, ivLen, ref yHi, ref yLo);
+        ulong h1Hi = Load64Be(hPowers);
+        ulong h1Lo = Load64Be(hPowers + (nint)8);
+        GhashStep(ref yHi, ref yLo, 0UL, (ulong)ivLen * 8UL, h1Hi, h1Lo);
+        Store64Be(j0, yHi);
+        Store64Be(j0 + (nint)8, yLo);
+    }
+
+    // ---- NIST SP 800-38D GCTR (32-bit big-endian counter inc_32(J0) on bytes 12..15) ----
+
+    [NoAlloc]
+    static void GcmCtrCryptFromJ0(nint rkb, int nr, nint j0, nint inPtr, long inLen, nint outPtr) {
         if (inLen <= 0L) {
             return;
         }
 
-        uint ivW0 = Load32Be(iv12);
-        uint ivW1 = Load32Be(iv12 + (nint)4);
-        uint ivW2 = Load32Be(iv12 + (nint)8);
-        uint ctr32 = 2U;
+        uint ivW0 = Load32Be(j0);
+        uint ivW1 = Load32Be(j0 + (nint)4);
+        uint ivW2 = Load32Be(j0 + (nint)8);
+        uint ctr32 = Load32Be(j0 + (nint)12) + 1U;
 
         GcmBlock64 ks4Buf = new GcmBlock64();
         nint ks4 = NativeMemory.AddressOf(ref ks4Buf);
@@ -313,10 +332,11 @@ public static class HwGcm {
                 ctr32 = ctr32 + 1U;
             }
             AesEcb4BlocksRk(rkb, nr, ks4, ks4);
-            for (int i = 0; i < 64; i++) {
-                byte pv = NativeMemory.AsRef<byte>(inPtr + (nint)(off + (long)i));
-                byte kv = NativeMemory.AsRef<byte>(ks4 + (nint)i);
-                NativeMemory.AsRef<byte>(outPtr + (nint)(off + (long)i)) = (byte)(pv ^ kv);
+            for (long w = 0L; w < 8L; w++) {
+                nint wOff = (nint)(w * 8L);
+                ulong pv = NativeMemory.ReadUnaligned<ulong>(inPtr + (nint)off + wOff);
+                ulong kv = NativeMemory.ReadUnaligned<ulong>(ks4 + wOff);
+                NativeMemory.WriteUnaligned<ulong>(outPtr + (nint)off + wOff, pv ^ kv);
             }
             off += 64L;
         }
@@ -329,13 +349,19 @@ public static class HwGcm {
             ctr32 = ctr32 + 1U;
             AesEcbBlockRk(rkb, nr, ctr, ks1);
             long avail = inLen - off;
-            if (avail > 16L) {
-                avail = 16L;
-            }
-            for (long j = 0L; j < avail; j++) {
-                byte pv = NativeMemory.AsRef<byte>(inPtr + (nint)(off + j));
-                byte kv = NativeMemory.AsRef<byte>(ks1 + (nint)j);
-                NativeMemory.AsRef<byte>(outPtr + (nint)(off + j)) = (byte)(pv ^ kv);
+            if (avail >= 16L) {
+                ulong p0 = NativeMemory.ReadUnaligned<ulong>(inPtr + (nint)off);
+                ulong p1 = NativeMemory.ReadUnaligned<ulong>(inPtr + (nint)(off + 8L));
+                ulong k0 = NativeMemory.ReadUnaligned<ulong>(ks1);
+                ulong k1 = NativeMemory.ReadUnaligned<ulong>(ks1 + (nint)8);
+                NativeMemory.WriteUnaligned<ulong>(outPtr + (nint)off, p0 ^ k0);
+                NativeMemory.WriteUnaligned<ulong>(outPtr + (nint)(off + 8L), p1 ^ k1);
+            } else {
+                for (long j = 0L; j < avail; j++) {
+                    byte pv = NativeMemory.AsRef<byte>(inPtr + (nint)(off + j));
+                    byte kv = NativeMemory.AsRef<byte>(ks1 + (nint)j);
+                    NativeMemory.AsRef<byte>(outPtr + (nint)(off + j)) = (byte)(pv ^ kv);
+                }
             }
             off += 16L;
         }
@@ -478,10 +504,9 @@ public static class HwGcm {
         return 0L;
     }
 
-    [Export("zan_hw_aes_gcm_encrypt_ctx")]
-    public static long HwAesGcmEncryptCtx(nint ctxBuf, nint iv12, nint aad, long aadLen,
-                                          nint inPtr, long inLen, nint outPtr, nint tag16) {
-        if (ctxBuf == (nint)0 || iv12 == (nint)0 || tag16 == (nint)0) {
+    public static long HwAesGcmEncryptCtxIv(nint ctxBuf, nint iv, long ivLen, nint aad, long aadLen,
+                                            nint inPtr, long inLen, nint outPtr, nint tag16) {
+        if (ctxBuf == (nint)0 || iv == (nint)0 || ivLen <= 0L || tag16 == (nint)0) {
             return -1L;
         }
         if (Load32Le(ctxBuf + (nint)OFF_MAGIC) != GCM_CTX_MAGIC) {
@@ -508,13 +533,11 @@ public static class HwGcm {
         nint rkb = ctxBuf + (nint)OFF_RKB;
         nint hPowers = ctxBuf + (nint)OFF_H_POWERS;
 
-        // J0 = iv12 || 0x00000001; E_K(J0)
         GcmBlock16 j0Buf = new GcmBlock16();
         GcmBlock16 ej0Buf = new GcmBlock16();
         nint j0 = NativeMemory.AddressOf(ref j0Buf);
         nint ej0 = NativeMemory.AddressOf(ref ej0Buf);
-        CopyBytes(j0, iv12, 12L);
-        Store32Be(j0 + (nint)12, 1U);
+        ComputeJ0(hPowers, iv, ivLen, j0);
         AesEcbBlockRk(rkb, nr, j0, ej0);
 
         ulong yHi = 0UL;
@@ -524,7 +547,7 @@ public static class HwGcm {
         }
 
         if (inLen > 0L) {
-            GcmCtrCryptCore(rkb, nr, iv12, inPtr, inLen, outPtr);
+            GcmCtrCryptFromJ0(rkb, nr, j0, inPtr, inLen, outPtr);
             GhashUpdateWithPowers(hPowers, outPtr, inLen, ref yHi, ref yLo);
         }
 
@@ -541,10 +564,9 @@ public static class HwGcm {
         return inLen;
     }
 
-    [Export("zan_hw_aes_gcm_decrypt_ctx")]
-    public static long HwAesGcmDecryptCtx(nint ctxBuf, nint iv12, nint aad, long aadLen,
-                                          nint inPtr, long inLen, nint tag16, nint outPtr) {
-        if (ctxBuf == (nint)0 || iv12 == (nint)0 || tag16 == (nint)0) {
+    public static long HwAesGcmDecryptCtxIv(nint ctxBuf, nint iv, long ivLen, nint aad, long aadLen,
+                                            nint inPtr, long inLen, nint tag16, nint outPtr) {
+        if (ctxBuf == (nint)0 || iv == (nint)0 || ivLen <= 0L || tag16 == (nint)0) {
             return -1L;
         }
         if (Load32Le(ctxBuf + (nint)OFF_MAGIC) != GCM_CTX_MAGIC) {
@@ -571,13 +593,11 @@ public static class HwGcm {
         nint rkb = ctxBuf + (nint)OFF_RKB;
         nint hPowers = ctxBuf + (nint)OFF_H_POWERS;
 
-        // J0 = iv12 || 0x00000001; E_K(J0)
         GcmBlock16 j0Buf = new GcmBlock16();
         GcmBlock16 ej0Buf = new GcmBlock16();
         nint j0 = NativeMemory.AddressOf(ref j0Buf);
         nint ej0 = NativeMemory.AddressOf(ref ej0Buf);
-        CopyBytes(j0, iv12, 12L);
-        Store32Be(j0 + (nint)12, 1U);
+        ComputeJ0(hPowers, iv, ivLen, j0);
         AesEcbBlockRk(rkb, nr, j0, ej0);
 
         // Authenticate AAD + ciphertext BEFORE releasing any plaintext
@@ -607,9 +627,43 @@ public static class HwGcm {
         }
 
         if (inLen > 0L) {
-            GcmCtrCryptCore(rkb, nr, iv12, inPtr, inLen, outPtr);
+            GcmCtrCryptFromJ0(rkb, nr, j0, inPtr, inLen, outPtr);
         }
         return inLen;
+    }
+
+    public static long HwAesGcmEncryptIv(nint key, int keybits, nint iv, long ivLen,
+                                         nint aad, long aadLen, nint inPtr, long inLen,
+                                         nint outPtr, nint tag16) {
+        GcmCtx416 ctx = new GcmCtx416();
+        nint ctxPtr = NativeMemory.AddressOf(ref ctx);
+        if (HwAesGcmInit(ctxPtr, GCM_CTX_SIZE, key, keybits) != 0L) {
+            return -1L;
+        }
+        return HwAesGcmEncryptCtxIv(ctxPtr, iv, ivLen, aad, aadLen, inPtr, inLen, outPtr, tag16);
+    }
+
+    public static long HwAesGcmDecryptIv(nint key, int keybits, nint iv, long ivLen,
+                                         nint aad, long aadLen, nint inPtr, long inLen,
+                                         nint tag16, nint outPtr) {
+        GcmCtx416 ctx = new GcmCtx416();
+        nint ctxPtr = NativeMemory.AddressOf(ref ctx);
+        if (HwAesGcmInit(ctxPtr, GCM_CTX_SIZE, key, keybits) != 0L) {
+            return -1L;
+        }
+        return HwAesGcmDecryptCtxIv(ctxPtr, iv, ivLen, aad, aadLen, inPtr, inLen, tag16, outPtr);
+    }
+
+    [Export("zan_hw_aes_gcm_encrypt_ctx")]
+    public static long HwAesGcmEncryptCtx(nint ctxBuf, nint iv12, nint aad, long aadLen,
+                                          nint inPtr, long inLen, nint outPtr, nint tag16) {
+        return HwAesGcmEncryptCtxIv(ctxBuf, iv12, 12L, aad, aadLen, inPtr, inLen, outPtr, tag16);
+    }
+
+    [Export("zan_hw_aes_gcm_decrypt_ctx")]
+    public static long HwAesGcmDecryptCtx(nint ctxBuf, nint iv12, nint aad, long aadLen,
+                                          nint inPtr, long inLen, nint tag16, nint outPtr) {
+        return HwAesGcmDecryptCtxIv(ctxBuf, iv12, 12L, aad, aadLen, inPtr, inLen, tag16, outPtr);
     }
 
     [Export("zan_hw_aes_gcm_encrypt")]

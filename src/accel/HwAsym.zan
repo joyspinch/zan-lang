@@ -1,0 +1,1179 @@
+// HwAsym.zan: Pure-Zan constant-time X25519 (RFC 7748) and RSA Montgomery
+// modular exponentiation + Garner CRT (replaces src/accel_c/hw/rt_hw_asym.c).
+// Zero inline assembly, zero heap allocation, zero [ThreadStatic].
+
+using System;
+
+namespace Zan.Accel;
+
+struct AsymU128 {
+    public ulong Lo;
+    public ulong Hi;
+}
+
+struct AsymBytes32 {
+    public InlineArray<32, byte> Data;
+}
+
+struct AsymFe5 {
+    public InlineArray<5, ulong> Limbs;
+}
+
+struct AsymLimbs66 {
+    public InlineArray<66, ulong> Limbs;
+}
+
+struct AsymLimbs132 {
+    public InlineArray<132, ulong> Limbs;
+}
+
+struct AsymWinTable {
+    public InlineArray<2112, ulong> Limbs; // 32 * 66
+}
+
+struct AsymMontCtx {
+    public int K;
+    public ulong N0Inv;
+    public InlineArray<66, ulong> N;
+    public InlineArray<66, ulong> RModN;
+    public InlineArray<66, ulong> R2ModN;
+}
+
+public static class HwAsym {
+    const ulong MASK51 = 0x7FFFFFFFFFFFFUL;
+
+    // ---- 128-bit unsigned arithmetic & bit helpers ----
+
+    [NoAlloc]
+    static AsymU128 Mul64(ulong a, ulong b) {
+        ulong aLo = a & 0xFFFFFFFFUL;
+        ulong aHi = a >> 32;
+        ulong bLo = b & 0xFFFFFFFFUL;
+        ulong bHi = b >> 32;
+
+        ulong p00 = aLo * bLo;
+        ulong p01 = aLo * bHi;
+        ulong p10 = aHi * bLo;
+        ulong p11 = aHi * bHi;
+
+        ulong mid = (p00 >> 32) + (p01 & 0xFFFFFFFFUL) + (p10 & 0xFFFFFFFFUL);
+        AsymU128 r;
+        r.Lo = (p00 & 0xFFFFFFFFUL) | (mid << 32);
+        r.Hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+        return r;
+    }
+
+    [NoAlloc]
+    static AsymU128 Add128(AsymU128 a, AsymU128 b) {
+        ulong lo = a.Lo + b.Lo;
+        ulong c = lo < a.Lo ? 1UL : 0UL;
+        AsymU128 r;
+        r.Lo = lo;
+        r.Hi = a.Hi + b.Hi + c;
+        return r;
+    }
+
+    [NoAlloc]
+    static AsymU128 Add128U64(AsymU128 a, ulong b) {
+        ulong lo = a.Lo + b;
+        ulong c = lo < a.Lo ? 1UL : 0UL;
+        AsymU128 r;
+        r.Lo = lo;
+        r.Hi = a.Hi + c;
+        return r;
+    }
+
+    [NoAlloc]
+    static ulong ShiftRight51(AsymU128 a) {
+        return (a.Lo >> 51) | (a.Hi << 13);
+    }
+
+    [NoAlloc]
+    static ulong Mac64(ulong acc, ulong a, ulong b, ulong carryIn, ref ulong carryOut) {
+        AsymU128 prod = Mul64(a, b);
+        ulong lo1 = prod.Lo + acc;
+        ulong c1 = lo1 < prod.Lo ? 1UL : 0UL;
+        ulong lo2 = lo1 + carryIn;
+        ulong c2 = lo2 < lo1 ? 1UL : 0UL;
+        carryOut = prod.Hi + c1 + c2;
+        return lo2;
+    }
+
+    [NoAlloc]
+    static int Clz64(ulong x) {
+        if (x == 0UL) return 64;
+        int n = 0;
+        if ((x & 0xFFFFFFFF00000000UL) == 0UL) { n += 32; x <<= 32; }
+        if ((x & 0xFFFF000000000000UL) == 0UL) { n += 16; x <<= 16; }
+        if ((x & 0xFF00000000000000UL) == 0UL) { n += 8;  x <<= 8;  }
+        if ((x & 0xF000000000000000UL) == 0UL) { n += 4;  x <<= 4;  }
+        if ((x & 0xC000000000000000UL) == 0UL) { n += 2;  x <<= 2;  }
+        if ((x & 0x8000000000000000UL) == 0UL) { n += 1; }
+        return n;
+    }
+
+    [NoAlloc]
+    static int Clz32(uint x) {
+        if (x == 0U) return 32;
+        int n = 0;
+        if ((x & 0xFFFF0000U) == 0U) { n += 16; x <<= 16; }
+        if ((x & 0xFF000000U) == 0U) { n += 8;  x <<= 8;  }
+        if ((x & 0xF0000000U) == 0U) { n += 4;  x <<= 4;  }
+        if ((x & 0xC0000000U) == 0U) { n += 2;  x <<= 2;  }
+        if ((x & 0x80000000U) == 0U) { n += 1; }
+        return n;
+    }
+
+    // ---- GF(2^255 - 19) field arithmetic (radix 2^51, constant-time) ----
+
+    [NoAlloc]
+    static ulong Load64Le(nint s) {
+        return NativeMemory.ReadUnaligned<ulong>(s);
+    }
+
+    [NoAlloc]
+    static void Store64Le(nint s, ulong v) {
+        NativeMemory.WriteUnaligned<ulong>(s, v);
+    }
+
+    [NoAlloc]
+    static void FeFromBytes(nint h, nint s) {
+        NativeMemory.At<ulong>(h, 0) = Load64Le(s) & MASK51;
+        NativeMemory.At<ulong>(h, 1) = (Load64Le(s + (nint)6) >> 3) & MASK51;
+        NativeMemory.At<ulong>(h, 2) = (Load64Le(s + (nint)12) >> 6) & MASK51;
+        NativeMemory.At<ulong>(h, 3) = (Load64Le(s + (nint)19) >> 1) & MASK51;
+        NativeMemory.At<ulong>(h, 4) = (Load64Le(s + (nint)24) >> 12) & MASK51;
+    }
+
+    [NoAlloc]
+    static void FeCarry(nint h) {
+        for (int iter = 0; iter < 2; iter++) {
+            ulong h0 = NativeMemory.At<ulong>(h, 0);
+            ulong c0 = h0 >> 51;
+            h0 &= MASK51;
+            ulong h1 = NativeMemory.At<ulong>(h, 1) + c0;
+            ulong c1 = h1 >> 51;
+            h1 &= MASK51;
+            ulong h2 = NativeMemory.At<ulong>(h, 2) + c1;
+            ulong c2 = h2 >> 51;
+            h2 &= MASK51;
+            ulong h3 = NativeMemory.At<ulong>(h, 3) + c2;
+            ulong c3 = h3 >> 51;
+            h3 &= MASK51;
+            ulong h4 = NativeMemory.At<ulong>(h, 4) + c3;
+            ulong c4 = h4 >> 51;
+            h4 &= MASK51;
+            h0 += c4 * 19UL;
+
+            NativeMemory.At<ulong>(h, 0) = h0;
+            NativeMemory.At<ulong>(h, 1) = h1;
+            NativeMemory.At<ulong>(h, 2) = h2;
+            NativeMemory.At<ulong>(h, 3) = h3;
+            NativeMemory.At<ulong>(h, 4) = h4;
+        }
+    }
+
+    [NoAlloc]
+    static void FeToBytes(nint s, nint h) {
+        AsymFe5 tBuf = new AsymFe5();
+        nint t = NativeMemory.AddressOf(ref tBuf);
+        for (long i = 0L; i < 5L; i++) {
+            NativeMemory.At<ulong>(t, i) = NativeMemory.At<ulong>(h, i);
+        }
+        FeCarry(t);
+
+        ulong t0 = NativeMemory.At<ulong>(t, 0);
+        ulong t1 = NativeMemory.At<ulong>(t, 1);
+        ulong t2 = NativeMemory.At<ulong>(t, 2);
+        ulong t3 = NativeMemory.At<ulong>(t, 3);
+        ulong t4 = NativeMemory.At<ulong>(t, 4);
+
+        ulong r0 = t0 + 19UL;
+        ulong c = r0 >> 51;
+        r0 &= MASK51;
+        ulong r1 = t1 + c;
+        c = r1 >> 51;
+        r1 &= MASK51;
+        ulong r2 = t2 + c;
+        c = r2 >> 51;
+        r2 &= MASK51;
+        ulong r3 = t3 + c;
+        c = r3 >> 51;
+        r3 &= MASK51;
+        ulong r4 = t4 + c;
+        ulong mask = 0UL - (r4 >> 51);
+        r4 &= MASK51;
+
+        t0 ^= mask & (t0 ^ r0);
+        t1 ^= mask & (t1 ^ r1);
+        t2 ^= mask & (t2 ^ r2);
+        t3 ^= mask & (t3 ^ r3);
+        t4 ^= mask & (t4 ^ r4);
+
+        Store64Le(s, t0 | (t1 << 51));
+        Store64Le(s + (nint)8, (t1 >> 13) | (t2 << 38));
+        Store64Le(s + (nint)16, (t2 >> 26) | (t3 << 25));
+        Store64Le(s + (nint)24, (t3 >> 39) | (t4 << 12));
+    }
+
+    [NoAlloc]
+    static void FeAdd(nint r, nint a, nint b) {
+        NativeMemory.At<ulong>(r, 0) = NativeMemory.At<ulong>(a, 0) + NativeMemory.At<ulong>(b, 0);
+        NativeMemory.At<ulong>(r, 1) = NativeMemory.At<ulong>(a, 1) + NativeMemory.At<ulong>(b, 1);
+        NativeMemory.At<ulong>(r, 2) = NativeMemory.At<ulong>(a, 2) + NativeMemory.At<ulong>(b, 2);
+        NativeMemory.At<ulong>(r, 3) = NativeMemory.At<ulong>(a, 3) + NativeMemory.At<ulong>(b, 3);
+        NativeMemory.At<ulong>(r, 4) = NativeMemory.At<ulong>(a, 4) + NativeMemory.At<ulong>(b, 4);
+    }
+
+    [NoAlloc]
+    static void FeSub(nint r, nint a, nint b) {
+        ulong twoP0 = 2UL * ((1UL << 51) - 19UL);
+        ulong twoP14 = 2UL * ((1UL << 51) - 1UL);
+        NativeMemory.At<ulong>(r, 0) = (NativeMemory.At<ulong>(a, 0) + twoP0) - NativeMemory.At<ulong>(b, 0);
+        NativeMemory.At<ulong>(r, 1) = (NativeMemory.At<ulong>(a, 1) + twoP14) - NativeMemory.At<ulong>(b, 1);
+        NativeMemory.At<ulong>(r, 2) = (NativeMemory.At<ulong>(a, 2) + twoP14) - NativeMemory.At<ulong>(b, 2);
+        NativeMemory.At<ulong>(r, 3) = (NativeMemory.At<ulong>(a, 3) + twoP14) - NativeMemory.At<ulong>(b, 3);
+        NativeMemory.At<ulong>(r, 4) = (NativeMemory.At<ulong>(a, 4) + twoP14) - NativeMemory.At<ulong>(b, 4);
+    }
+
+    [NoAlloc]
+    static void FeReduce5(nint r, AsymU128 r0, AsymU128 r1, AsymU128 r2, AsymU128 r3, AsymU128 r4) {
+        ulong c0 = ShiftRight51(r0);
+        ulong w0 = r0.Lo & MASK51;
+        r1 = Add128U64(r1, c0);
+        ulong c1 = ShiftRight51(r1);
+        ulong w1 = r1.Lo & MASK51;
+        r2 = Add128U64(r2, c1);
+        ulong c2 = ShiftRight51(r2);
+        ulong w2 = r2.Lo & MASK51;
+        r3 = Add128U64(r3, c2);
+        ulong c3 = ShiftRight51(r3);
+        ulong w3 = r3.Lo & MASK51;
+        r4 = Add128U64(r4, c3);
+        ulong c4 = ShiftRight51(r4);
+        ulong w4 = r4.Lo & MASK51;
+
+        AsymU128 w0Full = Add128U64(Mul64(c4, 19UL), w0);
+        ulong c0b = ShiftRight51(w0Full);
+        w0 = w0Full.Lo & MASK51;
+        w1 += c0b;
+
+        NativeMemory.At<ulong>(r, 0) = w0;
+        NativeMemory.At<ulong>(r, 1) = w1;
+        NativeMemory.At<ulong>(r, 2) = w2;
+        NativeMemory.At<ulong>(r, 3) = w3;
+        NativeMemory.At<ulong>(r, 4) = w4;
+    }
+
+    [NoAlloc]
+    static void FeMul(nint r, nint a, nint b) {
+        ulong a0 = NativeMemory.At<ulong>(a, 0);
+        ulong a1 = NativeMemory.At<ulong>(a, 1);
+        ulong a2 = NativeMemory.At<ulong>(a, 2);
+        ulong a3 = NativeMemory.At<ulong>(a, 3);
+        ulong a4 = NativeMemory.At<ulong>(a, 4);
+
+        ulong b0 = NativeMemory.At<ulong>(b, 0);
+        ulong b1 = NativeMemory.At<ulong>(b, 1);
+        ulong b2 = NativeMemory.At<ulong>(b, 2);
+        ulong b3 = NativeMemory.At<ulong>(b, 3);
+        ulong b4 = NativeMemory.At<ulong>(b, 4);
+
+        ulong b1x19 = b1 * 19UL;
+        ulong b2x19 = b2 * 19UL;
+        ulong b3x19 = b3 * 19UL;
+        ulong b4x19 = b4 * 19UL;
+
+        AsymU128 r0 = Add128(Add128(Add128(Mul64(a0, b0), Mul64(a1, b4x19)),
+                                    Add128(Mul64(a2, b3x19), Mul64(a3, b2x19))),
+                             Mul64(a4, b1x19));
+        AsymU128 r1 = Add128(Add128(Add128(Mul64(a0, b1), Mul64(a1, b0)),
+                                    Add128(Mul64(a2, b4x19), Mul64(a3, b3x19))),
+                             Mul64(a4, b2x19));
+        AsymU128 r2 = Add128(Add128(Add128(Mul64(a0, b2), Mul64(a1, b1)),
+                                    Add128(Mul64(a2, b0), Mul64(a3, b4x19))),
+                             Mul64(a4, b3x19));
+        AsymU128 r3 = Add128(Add128(Add128(Mul64(a0, b3), Mul64(a1, b2)),
+                                    Add128(Mul64(a2, b1), Mul64(a3, b0))),
+                             Mul64(a4, b4x19));
+        AsymU128 r4 = Add128(Add128(Add128(Mul64(a0, b4), Mul64(a1, b3)),
+                                    Add128(Mul64(a2, b2), Mul64(a3, b1))),
+                             Mul64(a4, b0));
+
+        FeReduce5(r, r0, r1, r2, r3, r4);
+    }
+
+    [NoAlloc]
+    static void FeSqr(nint r, nint a) {
+        ulong a0 = NativeMemory.At<ulong>(a, 0);
+        ulong a1 = NativeMemory.At<ulong>(a, 1);
+        ulong a2 = NativeMemory.At<ulong>(a, 2);
+        ulong a3 = NativeMemory.At<ulong>(a, 3);
+        ulong a4 = NativeMemory.At<ulong>(a, 4);
+
+        ulong a0x2  = a0 * 2UL;
+        ulong a1x2  = a1 * 2UL;
+        ulong a1x38 = a1 * 38UL;
+        ulong a2x38 = a2 * 38UL;
+        ulong a3x19 = a3 * 19UL;
+        ulong a3x38 = a3 * 38UL;
+        ulong a4x19 = a4 * 19UL;
+
+        AsymU128 r0 = Add128(Add128(Mul64(a0, a0), Mul64(a1x38, a4)), Mul64(a2x38, a3));
+        AsymU128 r1 = Add128(Add128(Mul64(a0x2, a1), Mul64(a2x38, a4)), Mul64(a3x19, a3));
+        AsymU128 r2 = Add128(Add128(Mul64(a0x2, a2), Mul64(a1, a1)), Mul64(a3x38, a4));
+        AsymU128 r3 = Add128(Add128(Mul64(a0x2, a3), Mul64(a1x2, a2)), Mul64(a4x19, a4));
+        AsymU128 r4 = Add128(Add128(Mul64(a0x2, a4), Mul64(a1x2, a3)), Mul64(a2, a2));
+
+        FeReduce5(r, r0, r1, r2, r3, r4);
+    }
+
+    [NoAlloc]
+    static void FeMul121665(nint r, nint a) {
+        AsymU128 r0 = Mul64(NativeMemory.At<ulong>(a, 0), 121665UL);
+        AsymU128 r1 = Mul64(NativeMemory.At<ulong>(a, 1), 121665UL);
+        AsymU128 r2 = Mul64(NativeMemory.At<ulong>(a, 2), 121665UL);
+        AsymU128 r3 = Mul64(NativeMemory.At<ulong>(a, 3), 121665UL);
+        AsymU128 r4 = Mul64(NativeMemory.At<ulong>(a, 4), 121665UL);
+        FeReduce5(r, r0, r1, r2, r3, r4);
+    }
+
+    [NoAlloc]
+    static void FeCswap(nint a, nint b, ulong swap) {
+        ulong mask = 0UL - swap;
+        for (long i = 0L; i < 5L; i++) {
+            ulong ai = NativeMemory.At<ulong>(a, i);
+            ulong bi = NativeMemory.At<ulong>(b, i);
+            ulong x = mask & (ai ^ bi);
+            NativeMemory.At<ulong>(a, i) = ai ^ x;
+            NativeMemory.At<ulong>(b, i) = bi ^ x;
+        }
+    }
+
+    [NoAlloc]
+    static void FeInvert(nint outFe, nint z) {
+        AsymFe5 t0Buf = new AsymFe5();
+        AsymFe5 t1Buf = new AsymFe5();
+        AsymFe5 t2Buf = new AsymFe5();
+        AsymFe5 t3Buf = new AsymFe5();
+        nint t0 = NativeMemory.AddressOf(ref t0Buf);
+        nint t1 = NativeMemory.AddressOf(ref t1Buf);
+        nint t2 = NativeMemory.AddressOf(ref t2Buf);
+        nint t3 = NativeMemory.AddressOf(ref t3Buf);
+
+        FeSqr(t0, z);                 // z^2
+        FeSqr(t1, t0);                // z^4
+        FeSqr(t1, t1);                // z^8
+        FeMul(t1, t1, z);             // z^9
+        FeMul(t0, t0, t1);            // z^11
+        FeSqr(t2, t0);                // z^22
+        FeMul(t1, t2, t1);            // z^(2^5 - 1)
+
+        FeSqr(t2, t1);
+        for (int i = 1; i < 5; i++) FeSqr(t2, t2);
+        FeMul(t1, t2, t1);            // z^(2^10 - 1)
+
+        FeSqr(t2, t1);
+        for (int i = 1; i < 10; i++) FeSqr(t2, t2);
+        FeMul(t2, t2, t1);            // z^(2^20 - 1)
+
+        FeSqr(t3, t2);
+        for (int i = 1; i < 20; i++) FeSqr(t3, t3);
+        FeMul(t2, t3, t2);            // z^(2^40 - 1)
+
+        FeSqr(t2, t2);
+        for (int i = 1; i < 10; i++) FeSqr(t2, t2);
+        FeMul(t1, t2, t1);            // z^(2^50 - 1)
+
+        FeSqr(t2, t1);
+        for (int i = 1; i < 50; i++) FeSqr(t2, t2);
+        FeMul(t2, t2, t1);            // z^(2^100 - 1)
+
+        FeSqr(t3, t2);
+        for (int i = 1; i < 100; i++) FeSqr(t3, t3);
+        FeMul(t2, t3, t2);            // z^(2^200 - 1)
+
+        FeSqr(t2, t2);
+        for (int i = 1; i < 50; i++) FeSqr(t2, t2);
+        FeMul(t1, t2, t1);            // z^(2^250 - 1)
+
+        FeSqr(t1, t1);
+        for (int i = 1; i < 5; i++) FeSqr(t1, t1);
+        FeMul(outFe, t1, t0);         // z^(2^255 - 21)
+    }
+
+    // ---- RFC 7748 X25519 scalar multiplication ----
+
+    [Export("zan_hw_x25519")]
+    public static long HwX25519(nint scalar, nint point, nint outPtr) {
+        if (scalar == (nint)0 || point == (nint)0 || outPtr == (nint)0) {
+            return -1L;
+        }
+
+        AsymBytes32 kBuf = new AsymBytes32();
+        nint k = NativeMemory.AddressOf(ref kBuf);
+        for (long i = 0L; i < 32L; i++) {
+            NativeMemory.At<byte>(k, i) = NativeMemory.At<byte>(scalar, i);
+        }
+        NativeMemory.At<byte>(k, 0) = (byte)(NativeMemory.At<byte>(k, 0) & (byte)248);
+        NativeMemory.At<byte>(k, 31) = (byte)((NativeMemory.At<byte>(k, 31) & (byte)127) | (byte)64);
+
+        AsymFe5 x1Buf = new AsymFe5();
+        AsymFe5 x2Buf = new AsymFe5();
+        AsymFe5 z2Buf = new AsymFe5();
+        AsymFe5 x3Buf = new AsymFe5();
+        AsymFe5 z3Buf = new AsymFe5();
+        nint x1 = NativeMemory.AddressOf(ref x1Buf);
+        nint x2 = NativeMemory.AddressOf(ref x2Buf);
+        nint z2 = NativeMemory.AddressOf(ref z2Buf);
+        nint x3 = NativeMemory.AddressOf(ref x3Buf);
+        nint z3 = NativeMemory.AddressOf(ref z3Buf);
+
+        FeFromBytes(x1, point);
+        NativeMemory.At<ulong>(x2, 0) = 1UL;
+        NativeMemory.At<ulong>(z3, 0) = 1UL;
+        for (long i = 0L; i < 5L; i++) {
+            NativeMemory.At<ulong>(x3, i) = NativeMemory.At<ulong>(x1, i);
+        }
+
+        AsymFe5 aBuf = new AsymFe5();
+        AsymFe5 bBuf = new AsymFe5();
+        AsymFe5 aaBuf = new AsymFe5();
+        AsymFe5 bbBuf = new AsymFe5();
+        AsymFe5 eBuf = new AsymFe5();
+        AsymFe5 cBuf = new AsymFe5();
+        AsymFe5 dBuf = new AsymFe5();
+        AsymFe5 daBuf = new AsymFe5();
+        AsymFe5 cbBuf = new AsymFe5();
+        AsymFe5 t0Buf = new AsymFe5();
+        AsymFe5 t1Buf = new AsymFe5();
+        nint a = NativeMemory.AddressOf(ref aBuf);
+        nint b = NativeMemory.AddressOf(ref bBuf);
+        nint aa = NativeMemory.AddressOf(ref aaBuf);
+        nint bb = NativeMemory.AddressOf(ref bbBuf);
+        nint e = NativeMemory.AddressOf(ref eBuf);
+        nint c = NativeMemory.AddressOf(ref cBuf);
+        nint d = NativeMemory.AddressOf(ref dBuf);
+        nint da = NativeMemory.AddressOf(ref daBuf);
+        nint cb = NativeMemory.AddressOf(ref cbBuf);
+        nint t0 = NativeMemory.AddressOf(ref t0Buf);
+        nint t1 = NativeMemory.AddressOf(ref t1Buf);
+
+        ulong swap = 0UL;
+        for (int t = 254; t >= 0; t--) {
+            ulong kt = (ulong)((NativeMemory.At<byte>(k, (long)(t >> 3)) >> (t & 7)) & 1);
+            swap ^= kt;
+            FeCswap(x2, x3, swap);
+            FeCswap(z2, z3, swap);
+            swap = kt;
+
+            FeAdd(a, x2, z2);
+            FeSqr(aa, a);
+            FeSub(b, x2, z2);
+            FeSqr(bb, b);
+            FeSub(e, aa, bb);
+            FeAdd(c, x3, z3);
+            FeSub(d, x3, z3);
+            FeMul(da, d, a);
+            FeMul(cb, c, b);
+
+            FeAdd(t0, da, cb);
+            FeSqr(x3, t0);
+            FeSub(t1, da, cb);
+            FeSqr(t1, t1);
+            FeMul(z3, x1, t1);
+
+            FeMul(x2, aa, bb);
+            FeMul121665(t0, e);
+            FeAdd(t0, aa, t0);
+            FeMul(z2, e, t0);
+        }
+        FeCswap(x2, x3, swap);
+        FeCswap(z2, z3, swap);
+
+        AsymFe5 z2InvBuf = new AsymFe5();
+        AsymFe5 resBuf = new AsymFe5();
+        nint z2Inv = NativeMemory.AddressOf(ref z2InvBuf);
+        nint res = NativeMemory.AddressOf(ref resBuf);
+
+        FeInvert(z2Inv, z2);
+        FeMul(res, x2, z2Inv);
+        FeToBytes(outPtr, res);
+        return 0L;
+    }
+
+    // ---- Multi-precision limb arithmetic & Montgomery modular exponentiation ----
+
+    [NoAlloc]
+    static void LoadBe64Limbs(nint src, long slen, nint dst, int k) {
+        for (long i = 0L; i < (long)k; i++) {
+            NativeMemory.At<ulong>(dst, i) = 0UL;
+        }
+        for (long i = 0L; i < slen; i++) {
+            long rev = slen - 1L - i;
+            int limbIdx = (int)(rev >> 3);
+            int byteIdx = (int)(rev & 7L);
+            if (limbIdx < k) {
+                ulong cur = NativeMemory.At<ulong>(dst, (long)limbIdx);
+                cur |= ((ulong)NativeMemory.At<byte>(src, i)) << (byteIdx * 8);
+                NativeMemory.At<ulong>(dst, (long)limbIdx) = cur;
+            }
+        }
+    }
+
+    [NoAlloc]
+    static void StoreBe64Limbs(nint src, int k, nint dst, long dlen) {
+        for (long i = 0L; i < dlen; i++) {
+            long rev = dlen - 1L - i;
+            int limbIdx = (int)(rev >> 3);
+            int byteIdx = (int)(rev & 7L);
+            if (limbIdx < k) {
+                ulong v = NativeMemory.At<ulong>(src, (long)limbIdx);
+                NativeMemory.At<byte>(dst, i) = (byte)((v >> (byteIdx * 8)) & 0xFFUL);
+            } else {
+                NativeMemory.At<byte>(dst, i) = (byte)0;
+            }
+        }
+    }
+
+    [NoAlloc]
+    static int LimbsCmp(nint a, nint b, int k) {
+        for (long i = (long)(k - 1); i >= 0L; i--) {
+            ulong ai = NativeMemory.At<ulong>(a, i);
+            ulong bi = NativeMemory.At<ulong>(b, i);
+            if (ai > bi) return 1;
+            if (ai < bi) return -1;
+        }
+        return 0;
+    }
+
+    [NoAlloc]
+    static ulong LimbsSub(nint res, nint a, nint b, int k) {
+        ulong borrow = 0UL;
+        for (long i = 0L; i < (long)k; i++) {
+            ulong ai = NativeMemory.At<ulong>(a, i);
+            ulong bi = NativeMemory.At<ulong>(b, i);
+            ulong d1 = ai - bi;
+            ulong b1 = ai < bi ? 1UL : 0UL;
+            ulong d2 = d1 - borrow;
+            ulong b2 = d1 < borrow ? 1UL : 0UL;
+            NativeMemory.At<ulong>(res, i) = d2;
+            borrow = b1 | b2;
+        }
+        return borrow;
+    }
+
+    [NoAlloc]
+    static ulong LimbsAdd(nint res, nint a, nint b, int k) {
+        ulong carry = 0UL;
+        for (long i = 0L; i < (long)k; i++) {
+            ulong ai = NativeMemory.At<ulong>(a, i);
+            ulong bi = NativeMemory.At<ulong>(b, i);
+            ulong s1 = ai + bi;
+            ulong c1 = s1 < ai ? 1UL : 0UL;
+            ulong s2 = s1 + carry;
+            ulong c2 = s2 < s1 ? 1UL : 0UL;
+            NativeMemory.At<ulong>(res, i) = s2;
+            carry = c1 | c2;
+        }
+        return carry;
+    }
+
+    [NoAlloc]
+    static void MontCondSub(nint tBase, ulong tTop, nint n, int k, nint res) {
+        AsymLimbs66 subBuf = new AsymLimbs66();
+        nint sub = NativeMemory.AddressOf(ref subBuf);
+        ulong borrow = LimbsSub(sub, tBase, n, k);
+        ulong tkNz = (tTop | (0UL - tTop)) >> 63;
+        ulong mask = 0UL - (tkNz | (borrow ^ 1UL));
+        for (long i = 0L; i < (long)k; i++) {
+            ulong sv = NativeMemory.At<ulong>(sub, i);
+            ulong tv = NativeMemory.At<ulong>(tBase, i);
+            NativeMemory.At<ulong>(res, i) = (sv & mask) | (tv & (~mask));
+        }
+    }
+
+    // CIOS Montgomery multiplication: res = a * b * R^-1 mod n
+    [NoAlloc]
+    static void MontMulCore(nint a, nint b, nint n, ulong n0Inv, int k, nint res) {
+        AsymLimbs132 tBuf = new AsymLimbs132();
+        nint t = NativeMemory.AddressOf(ref tBuf);
+        for (long i = 0L; i <= (long)(k + 1); i++) {
+            NativeMemory.At<ulong>(t, i) = 0UL;
+        }
+
+        for (long i = 0L; i < (long)k; i++) {
+            ulong carry = 0UL;
+            ulong bi = NativeMemory.At<ulong>(b, i);
+            for (long j = 0L; j < (long)k; j++) {
+                ulong nextC = 0UL;
+                NativeMemory.At<ulong>(t, j) = Mac64(NativeMemory.At<ulong>(t, j),
+                                                     NativeMemory.At<ulong>(a, j), bi, carry, ref nextC);
+                carry = nextC;
+            }
+            ulong tk = NativeMemory.At<ulong>(t, (long)k);
+            ulong sumK = tk + carry;
+            ulong cK = sumK < tk ? 1UL : 0UL;
+            NativeMemory.At<ulong>(t, (long)k) = sumK;
+            NativeMemory.At<ulong>(t, (long)(k + 1)) = cK;
+
+            ulong m = NativeMemory.At<ulong>(t, 0) * n0Inv;
+            ulong redC = 0UL;
+            Mac64(NativeMemory.At<ulong>(t, 0), m, NativeMemory.At<ulong>(n, 0), 0UL, ref redC);
+            carry = redC;
+            for (long j = 1L; j < (long)k; j++) {
+                ulong nextC = 0UL;
+                NativeMemory.At<ulong>(t, j - 1L) = Mac64(NativeMemory.At<ulong>(t, j),
+                                                          m, NativeMemory.At<ulong>(n, j), carry, ref nextC);
+                carry = nextC;
+            }
+            ulong tk2 = NativeMemory.At<ulong>(t, (long)k);
+            ulong sumK2 = tk2 + carry;
+            ulong cK2 = sumK2 < tk2 ? 1UL : 0UL;
+            NativeMemory.At<ulong>(t, (long)(k - 1)) = sumK2;
+            NativeMemory.At<ulong>(t, (long)k) = NativeMemory.At<ulong>(t, (long)(k + 1)) + cK2;
+            NativeMemory.At<ulong>(t, (long)(k + 1)) = 0UL;
+        }
+
+        MontCondSub(t, NativeMemory.At<ulong>(t, (long)k), n, k, res);
+    }
+
+    // SOS Montgomery squaring: res = a^2 * R^-1 mod n
+    [NoAlloc]
+    static void MontSqrCore(nint a, nint n, ulong n0Inv, int k, nint res) {
+        AsymLimbs132 tBuf = new AsymLimbs132();
+        nint t = NativeMemory.AddressOf(ref tBuf);
+        long twoK = (long)(2 * k);
+        for (long i = 0L; i <= twoK; i++) {
+            NativeMemory.At<ulong>(t, i) = 0UL;
+        }
+
+        // 1. Off-diagonal products sum_{i < j} a[i] * a[j]
+        for (long i = 0L; i < (long)(k - 1); i++) {
+            ulong ai = NativeMemory.At<ulong>(a, i);
+            ulong carry = 0UL;
+            for (long j = i + 1L; j < (long)k; j++) {
+                ulong nextC = 0UL;
+                NativeMemory.At<ulong>(t, i + j) = Mac64(NativeMemory.At<ulong>(t, i + j),
+                                                         ai, NativeMemory.At<ulong>(a, j), carry, ref nextC);
+                carry = nextC;
+            }
+            NativeMemory.At<ulong>(t, i + (long)k) = carry;
+        }
+
+        // 2. Multiply off-diagonal sum by 2
+        ulong sc = 0UL;
+        for (long i = 0L; i < twoK; i++) {
+            ulong v = NativeMemory.At<ulong>(t, i);
+            ulong nextSc = v >> 63;
+            NativeMemory.At<ulong>(t, i) = (v << 1) | sc;
+            sc = nextSc;
+        }
+        NativeMemory.At<ulong>(t, twoK) = sc;
+
+        // 3. Add diagonal squares a[i]^2
+        ulong diagCarry = 0UL;
+        for (long i = 0L; i < (long)k; i++) {
+            ulong ai = NativeMemory.At<ulong>(a, i);
+            AsymU128 sq = Mul64(ai, ai);
+
+            ulong t0 = NativeMemory.At<ulong>(t, 2L * i);
+            ulong s0a = t0 + sq.Lo;
+            ulong c0a = s0a < t0 ? 1UL : 0UL;
+            ulong s0b = s0a + diagCarry;
+            ulong c0b = s0b < s0a ? 1UL : 0UL;
+            NativeMemory.At<ulong>(t, 2L * i) = s0b;
+
+            ulong t1 = NativeMemory.At<ulong>(t, 2L * i + 1L);
+            ulong s1a = t1 + sq.Hi;
+            ulong c1a = s1a < t1 ? 1UL : 0UL;
+            ulong s1b = s1a + (c0a + c0b);
+            ulong c1b = s1b < s1a ? 1UL : 0UL;
+            NativeMemory.At<ulong>(t, 2L * i + 1L) = s1b;
+
+            diagCarry = c1a + c1b;
+        }
+        NativeMemory.At<ulong>(t, twoK) = NativeMemory.At<ulong>(t, twoK) + diagCarry;
+
+        // 4. In-place SOS Montgomery reduction (O(1) carry propagation)
+        ulong cHi = 0UL;
+        for (long i = 0L; i < (long)k; i++) {
+            ulong m = NativeMemory.At<ulong>(t, i) * n0Inv;
+            ulong c = 0UL;
+            for (long j = 0L; j < (long)k; j++) {
+                ulong nextC = 0UL;
+                NativeMemory.At<ulong>(t, i + j) = Mac64(NativeMemory.At<ulong>(t, i + j),
+                                                         m, NativeMemory.At<ulong>(n, j), c, ref nextC);
+                c = nextC;
+            }
+            ulong tik = NativeMemory.At<ulong>(t, i + (long)k);
+            ulong sA = tik + c;
+            ulong cA = sA < tik ? 1UL : 0UL;
+            ulong sB = sA + cHi;
+            ulong cB = sB < sA ? 1UL : 0UL;
+            NativeMemory.At<ulong>(t, i + (long)k) = sB;
+            cHi = cA + cB;
+        }
+        NativeMemory.At<ulong>(t, twoK) = NativeMemory.At<ulong>(t, twoK) + cHi;
+
+        // 5. Constant-time conditional subtraction
+        MontCondSub(t + (nint)((long)k * 8L), NativeMemory.At<ulong>(t, twoK), n, k, res);
+    }
+
+    [NoAlloc]
+    static int MontCtxInit(ref AsymMontCtx ctx, nint mod, long mLen) {
+        if (mod == (nint)0 || mLen <= 0L || mLen > 512L) {
+            return -1;
+        }
+        if ((NativeMemory.At<byte>(mod, mLen - 1L) & (byte)1) == (byte)0) {
+            return -1;
+        }
+        int k = (int)((mLen + 7L) / 8L);
+        if (k <= 0 || k > 64) {
+            return -1;
+        }
+        ctx.K = k;
+
+        nint nPtr = NativeMemory.AddressOf(ref ctx.N);
+        nint rPtr = NativeMemory.AddressOf(ref ctx.RModN);
+        nint r2Ptr = NativeMemory.AddressOf(ref ctx.R2ModN);
+        for (long i = 0L; i < 66L; i++) {
+            NativeMemory.At<ulong>(nPtr, i) = 0UL;
+            NativeMemory.At<ulong>(rPtr, i) = 0UL;
+            NativeMemory.At<ulong>(r2Ptr, i) = 0UL;
+        }
+        LoadBe64Limbs(mod, mLen, nPtr, k);
+
+        // Newton-Raphson inverse: n0_inv = -n[0]^(-1) mod 2^64
+        ulong inv = 1UL;
+        ulong n0 = NativeMemory.At<ulong>(nPtr, 0);
+        for (int i = 0; i < 6; i++) {
+            inv = inv * (2UL - n0 * inv);
+        }
+        ctx.N0Inv = 0UL - inv;
+
+        // 1. Compute R mod N = 2^(64*k) mod N
+        int top = k - 1;
+        while (top > 0 && NativeMemory.At<ulong>(nPtr, (long)top) == 0UL) {
+            top--;
+        }
+        int bitlen = top * 64 + (64 - Clz64(NativeMemory.At<ulong>(nPtr, (long)top)));
+
+        AsymLimbs66 xBuf = new AsymLimbs66();
+        AsymLimbs66 subBuf = new AsymLimbs66();
+        nint x = NativeMemory.AddressOf(ref xBuf);
+        nint sub = NativeMemory.AddressOf(ref subBuf);
+        for (long i = 0L; i < 66L; i++) {
+            NativeMemory.At<ulong>(x, i) = 0UL;
+        }
+
+        if (bitlen == 64 * k) {
+            ulong borrow = 0UL;
+            for (long i = 0L; i < (long)k; i++) {
+                ulong ni = NativeMemory.At<ulong>(nPtr, i);
+                ulong d1 = 0UL - ni;
+                ulong b1 = ni != 0UL ? 1UL : 0UL;
+                ulong d2 = d1 - borrow;
+                ulong b2 = d1 < borrow ? 1UL : 0UL;
+                NativeMemory.At<ulong>(x, i) = d2;
+                borrow = b1 | b2;
+            }
+        } else {
+            NativeMemory.At<ulong>(x, (long)(bitlen >> 6)) = 1UL << (bitlen & 63);
+            LimbsSub(x, x, nPtr, k);
+            if (LimbsCmp(x, nPtr, k) >= 0) {
+                LimbsSub(x, x, nPtr, k);
+            }
+            int remDoubles = 64 * k - bitlen;
+            for (int d = 0; d < remDoubles; d++) {
+                ulong carry = 0UL;
+                for (long i = 0L; i < (long)k; i++) {
+                    ulong xi = NativeMemory.At<ulong>(x, i);
+                    ulong nextC = xi >> 63;
+                    NativeMemory.At<ulong>(x, i) = (xi << 1) | carry;
+                    carry = nextC;
+                }
+                ulong borrow = LimbsSub(sub, x, nPtr, k);
+                if (carry > 0UL || borrow == 0UL) {
+                    for (long i = 0L; i < (long)k; i++) {
+                        NativeMemory.At<ulong>(x, i) = NativeMemory.At<ulong>(sub, i);
+                    }
+                }
+            }
+        }
+        for (long i = 0L; i < (long)k; i++) {
+            NativeMemory.At<ulong>(rPtr, i) = NativeMemory.At<ulong>(x, i);
+        }
+
+        // 2. Compute R^2 mod N = MontPow(M(2), 64*k) in O(log k) squarings
+        AsymLimbs66 base64Buf = new AsymLimbs66();
+        nint base64 = NativeMemory.AddressOf(ref base64Buf);
+        {
+            ulong carry = 0UL;
+            for (long i = 0L; i < (long)k; i++) {
+                ulong xi = NativeMemory.At<ulong>(x, i);
+                ulong nextC = xi >> 63;
+                NativeMemory.At<ulong>(base64, i) = (xi << 1) | carry;
+                carry = nextC;
+            }
+            ulong borrow = LimbsSub(sub, base64, nPtr, k);
+            if (carry > 0UL || borrow == 0UL) {
+                for (long i = 0L; i < (long)k; i++) {
+                    NativeMemory.At<ulong>(base64, i) = NativeMemory.At<ulong>(sub, i);
+                }
+            }
+        }
+        for (int s = 0; s < 6; s++) {
+            MontSqrCore(base64, nPtr, ctx.N0Inv, k, base64);
+        }
+
+        int kBits = 32 - Clz32((uint)k);
+        AsymLimbs66 accBuf = new AsymLimbs66();
+        nint acc = NativeMemory.AddressOf(ref accBuf);
+        for (long i = 0L; i < (long)k; i++) {
+            NativeMemory.At<ulong>(acc, i) = NativeMemory.At<ulong>(base64, i);
+        }
+        for (int b = kBits - 2; b >= 0; b--) {
+            MontSqrCore(acc, nPtr, ctx.N0Inv, k, acc);
+            if (((k >> b) & 1) != 0) {
+                MontMulCore(acc, base64, nPtr, ctx.N0Inv, k, acc);
+            }
+        }
+        for (long i = 0L; i < (long)k; i++) {
+            NativeMemory.At<ulong>(r2Ptr, i) = NativeMemory.At<ulong>(acc, i);
+        }
+        return 0;
+    }
+
+    // Constant-time table lookup across all window slots
+    [NoAlloc]
+    static void MontCtSelect(nint table, int tblSize, uint idx, int k, nint outLimbs) {
+        for (long i = 0L; i < (long)k; i++) {
+            NativeMemory.At<ulong>(outLimbs, i) = 0UL;
+        }
+        for (int w = 0; w < tblSize; w++) {
+            ulong diff = (ulong)((uint)w ^ idx);
+            ulong isZero = ((diff | (0UL - diff)) >> 63) ^ 1UL;
+            ulong mask = 0UL - isZero;
+            long rowOff = (long)w * 66L;
+            for (long i = 0L; i < (long)k; i++) {
+                ulong cur = NativeMemory.At<ulong>(outLimbs, i);
+                NativeMemory.At<ulong>(outLimbs, i) = cur | (NativeMemory.At<ulong>(table, rowOff + i) & mask);
+            }
+        }
+    }
+
+    [NoAlloc]
+    static void MontExpCtx(ref AsymMontCtx ctx, nint baseLimbs, nint expLimbs, int eK, nint outLimbs) {
+        int k = ctx.K;
+        nint nPtr = NativeMemory.AddressOf(ref ctx.N);
+        nint rPtr = NativeMemory.AddressOf(ref ctx.RModN);
+        nint r2Ptr = NativeMemory.AddressOf(ref ctx.R2ModN);
+        ulong n0Inv = ctx.N0Inv;
+
+        int bitlen = 0;
+        for (int i = eK - 1; i >= 0; i--) {
+            ulong ei = NativeMemory.At<ulong>(expLimbs, (long)i);
+            if (ei != 0UL) {
+                bitlen = i * 64 + (64 - Clz64(ei));
+                break;
+            }
+        }
+
+        AsymLimbs66 resultBuf = new AsymLimbs66();
+        nint result = NativeMemory.AddressOf(ref resultBuf);
+        for (long i = 0L; i < (long)k; i++) {
+            NativeMemory.At<ulong>(result, i) = 0UL;
+        }
+
+        if (bitlen == 0) {
+            for (long i = 0L; i < (long)k; i++) {
+                NativeMemory.At<ulong>(result, i) = NativeMemory.At<ulong>(rPtr, i);
+            }
+        } else if (bitlen <= 32) {
+            AsymLimbs66 baseMBuf = new AsymLimbs66();
+            nint baseM = NativeMemory.AddressOf(ref baseMBuf);
+            MontMulCore(baseLimbs, r2Ptr, nPtr, n0Inv, k, baseM);
+            for (long i = 0L; i < (long)k; i++) {
+                NativeMemory.At<ulong>(result, i) = NativeMemory.At<ulong>(baseM, i);
+            }
+            ulong e0 = NativeMemory.At<ulong>(expLimbs, 0);
+            for (int b = bitlen - 2; b >= 0; b--) {
+                MontSqrCore(result, nPtr, n0Inv, k, result);
+                if (((e0 >> b) & 1UL) != 0UL) {
+                    MontMulCore(result, baseM, nPtr, n0Inv, k, result);
+                }
+            }
+        } else {
+            int win = bitlen >= 256 ? 5 : 4;
+            int tblSize = 1 << win;
+            uint winMask = (uint)(tblSize - 1);
+
+            AsymWinTable tblBuf = new AsymWinTable();
+            nint tbl = NativeMemory.AddressOf(ref tblBuf);
+
+            for (long i = 0L; i < (long)k; i++) {
+                NativeMemory.At<ulong>(tbl, i) = NativeMemory.At<ulong>(rPtr, i);
+            }
+            nint row1 = tbl + (nint)(66L * 8L);
+            MontMulCore(baseLimbs, r2Ptr, nPtr, n0Inv, k, row1);
+
+            for (int w = 2; w < tblSize; w++) {
+                nint dstRow = tbl + (nint)((long)w * 66L * 8L);
+                if ((w & 1) == 0) {
+                    nint halfRow = tbl + (nint)((long)(w >> 1) * 66L * 8L);
+                    MontSqrCore(halfRow, nPtr, n0Inv, k, dstRow);
+                } else {
+                    nint prevRow = tbl + (nint)((long)(w - 1) * 66L * 8L);
+                    MontMulCore(prevRow, row1, nPtr, n0Inv, k, dstRow);
+                }
+            }
+
+            int topWindow = (bitlen + win - 1) / win - 1;
+            AsymLimbs66 winValBuf = new AsymLimbs66();
+            nint winVal = NativeMemory.AddressOf(ref winValBuf);
+
+            for (int wIdx = topWindow; wIdx >= 0; wIdx--) {
+                int bitPos = wIdx * win;
+                int limbIdx = bitPos >> 6;
+                int bitOffset = bitPos & 63;
+                uint val = (uint)((NativeMemory.At<ulong>(expLimbs, (long)limbIdx) >> bitOffset) & (ulong)winMask);
+                if (bitOffset + win > 64 && limbIdx + 1 < eK) {
+                    val |= (uint)((NativeMemory.At<ulong>(expLimbs, (long)(limbIdx + 1)) << (64 - bitOffset)) & (ulong)winMask);
+                }
+
+                if (wIdx == topWindow) {
+                    MontCtSelect(tbl, tblSize, val, k, result);
+                } else {
+                    for (int s = 0; s < win; s++) {
+                        MontSqrCore(result, nPtr, n0Inv, k, result);
+                    }
+                    MontCtSelect(tbl, tblSize, val, k, winVal);
+                    MontMulCore(result, winVal, nPtr, n0Inv, k, result);
+                }
+            }
+        }
+
+        AsymLimbs66 oneBuf = new AsymLimbs66();
+        nint one = NativeMemory.AddressOf(ref oneBuf);
+        for (long i = 0L; i < (long)k; i++) {
+            NativeMemory.At<ulong>(one, i) = 0UL;
+        }
+        NativeMemory.At<ulong>(one, 0) = 1UL;
+        MontMulCore(result, one, nPtr, n0Inv, k, outLimbs);
+    }
+
+    // ---- Public RSA exports ----
+
+    [Export("zan_hw_rsa_mod_pow")]
+    public static long HwRsaModPow(nint basePtr, long bLen, nint expPtr, long eLen,
+                                   nint modPtr, long mLen, nint outPtr) {
+        if (basePtr == (nint)0 || expPtr == (nint)0 || modPtr == (nint)0 || outPtr == (nint)0) {
+            return -1L;
+        }
+        if (bLen < 0L || eLen < 0L || mLen <= 0L) {
+            return -1L;
+        }
+        AsymMontCtx ctx = new AsymMontCtx();
+        if (MontCtxInit(ref ctx, modPtr, mLen) != 0) {
+            return -1L;
+        }
+        int k = ctx.K;
+        nint nPtr = NativeMemory.AddressOf(ref ctx.N);
+
+        AsymLimbs66 gBuf = new AsymLimbs66();
+        nint g = NativeMemory.AddressOf(ref gBuf);
+        LoadBe64Limbs(basePtr, bLen, g, k);
+        while (LimbsCmp(g, nPtr, k) >= 0) {
+            LimbsSub(g, g, nPtr, k);
+        }
+
+        int eK = (int)((eLen + 7L) / 8L);
+        if (eK > 64) eK = 64;
+        AsymLimbs66 eBuf = new AsymLimbs66();
+        nint e = NativeMemory.AddressOf(ref eBuf);
+        LoadBe64Limbs(expPtr, eLen, e, eK);
+
+        AsymLimbs66 resBuf = new AsymLimbs66();
+        nint res = NativeMemory.AddressOf(ref resBuf);
+        MontExpCtx(ref ctx, g, e, eK, res);
+
+        StoreBe64Limbs(res, k, outPtr, mLen);
+        return 0L;
+    }
+
+    [Export("zan_hw_rsa_crt")]
+    public static long HwRsaCrt(nint msg, long mLen, nint p, long pLen, nint q, long qLen,
+                                nint dp, long dpLen, nint dq, long dqLen,
+                                nint qinv, long qinvLen, nint outPtr, long outLen) {
+        if (msg == (nint)0 || p == (nint)0 || q == (nint)0 || dp == (nint)0 ||
+            dq == (nint)0 || qinv == (nint)0 || outPtr == (nint)0) {
+            return -1L;
+        }
+        if (mLen <= 0L || pLen <= 0L || qLen <= 0L || dpLen < 0L || dqLen < 0L ||
+            qinvLen <= 0L || outLen <= 0L) {
+            return -1L;
+        }
+        if (pLen > 256L || qLen > 256L) {
+            return -1L;
+        }
+
+        AsymMontCtx ctxP = new AsymMontCtx();
+        AsymMontCtx ctxQ = new AsymMontCtx();
+        if (MontCtxInit(ref ctxP, p, pLen) != 0) return -1L;
+        if (MontCtxInit(ref ctxQ, q, qLen) != 0) return -1L;
+
+        int k = ctxP.K;
+        if (ctxQ.K != k) return -1L;
+
+        nint pN = NativeMemory.AddressOf(ref ctxP.N);
+        nint pR = NativeMemory.AddressOf(ref ctxP.RModN);
+        nint pR2 = NativeMemory.AddressOf(ref ctxP.R2ModN);
+        nint qN = NativeMemory.AddressOf(ref ctxQ.N);
+        nint qR = NativeMemory.AddressOf(ref ctxQ.RModN);
+        nint qR2 = NativeMemory.AddressOf(ref ctxQ.R2ModN);
+
+        // Load 2k limbs of msg
+        AsymLimbs66 mBuf = new AsymLimbs66();
+        nint mLimbs = NativeMemory.AddressOf(ref mBuf);
+        LoadBe64Limbs(msg, mLen, mLimbs, 2 * k);
+        nint mLow = mLimbs;
+        nint mHigh = mLimbs + (nint)((long)k * 8L);
+
+        // m_p = (m_high * R + m_low) mod p
+        AsymLimbs66 t1Buf = new AsymLimbs66();
+        AsymLimbs66 mPBuf = new AsymLimbs66();
+        nint t1 = NativeMemory.AddressOf(ref t1Buf);
+        nint mP = NativeMemory.AddressOf(ref mPBuf);
+        MontMulCore(mHigh, pR2, pN, ctxP.N0Inv, k, t1);
+        ulong carryP = LimbsAdd(mP, t1, mLow, k);
+        while (carryP > 0UL) {
+            carryP = LimbsAdd(mP, mP, pR, k);
+        }
+        while (LimbsCmp(mP, pN, k) >= 0) {
+            LimbsSub(mP, mP, pN, k);
+        }
+
+        // m_q = (m_high * R + m_low) mod q
+        AsymLimbs66 mQBuf = new AsymLimbs66();
+        nint mQ = NativeMemory.AddressOf(ref mQBuf);
+        MontMulCore(mHigh, qR2, qN, ctxQ.N0Inv, k, t1);
+        ulong carryQ = LimbsAdd(mQ, t1, mLow, k);
+        while (carryQ > 0UL) {
+            carryQ = LimbsAdd(mQ, mQ, qR, k);
+        }
+        while (LimbsCmp(mQ, qN, k) >= 0) {
+            LimbsSub(mQ, mQ, qN, k);
+        }
+
+        // s1 = m_p^dp mod p
+        int dpK = (int)((dpLen + 7L) / 8L);
+        if (dpK > 64) dpK = 64;
+        AsymLimbs66 dpBuf = new AsymLimbs66();
+        AsymLimbs66 s1Buf = new AsymLimbs66();
+        nint dpLimbs = NativeMemory.AddressOf(ref dpBuf);
+        nint s1 = NativeMemory.AddressOf(ref s1Buf);
+        LoadBe64Limbs(dp, dpLen, dpLimbs, dpK);
+        MontExpCtx(ref ctxP, mP, dpLimbs, dpK, s1);
+
+        // s2 = m_q^dq mod q
+        int dqK = (int)((dqLen + 7L) / 8L);
+        if (dqK > 64) dqK = 64;
+        AsymLimbs66 dqBuf = new AsymLimbs66();
+        AsymLimbs66 s2Buf = new AsymLimbs66();
+        nint dqLimbs = NativeMemory.AddressOf(ref dqBuf);
+        nint s2 = NativeMemory.AddressOf(ref s2Buf);
+        LoadBe64Limbs(dq, dqLen, dqLimbs, dqK);
+        MontExpCtx(ref ctxQ, mQ, dqLimbs, dqK, s2);
+
+        // s2_p = s2 mod p
+        AsymLimbs66 s2PBuf = new AsymLimbs66();
+        nint s2P = NativeMemory.AddressOf(ref s2PBuf);
+        for (long i = 0L; i < (long)k; i++) {
+            NativeMemory.At<ulong>(s2P, i) = NativeMemory.At<ulong>(s2, i);
+        }
+        while (LimbsCmp(s2P, pN, k) >= 0) {
+            LimbsSub(s2P, s2P, pN, k);
+        }
+
+        // diff = (s1 - s2_p) mod p
+        AsymLimbs66 diffBuf = new AsymLimbs66();
+        nint diff = NativeMemory.AddressOf(ref diffBuf);
+        if (LimbsCmp(s1, s2P, k) >= 0) {
+            LimbsSub(diff, s1, s2P, k);
+        } else {
+            LimbsSub(diff, s2P, s1, k);
+            LimbsSub(diff, pN, diff, k);
+        }
+
+        // h = (diff * qinv) mod p
+        AsymLimbs66 qinvBuf = new AsymLimbs66();
+        AsymLimbs66 tmpBuf = new AsymLimbs66();
+        AsymLimbs66 hBuf = new AsymLimbs66();
+        nint qinvLimbs = NativeMemory.AddressOf(ref qinvBuf);
+        nint tmp = NativeMemory.AddressOf(ref tmpBuf);
+        nint h = NativeMemory.AddressOf(ref hBuf);
+        LoadBe64Limbs(qinv, qinvLen, qinvLimbs, k);
+        MontMulCore(diff, qinvLimbs, pN, ctxP.N0Inv, k, tmp);
+        MontMulCore(tmp, pR2, pN, ctxP.N0Inv, k, h);
+
+        // s = s2 + h * q
+        AsymLimbs66 sBuf = new AsymLimbs66();
+        nint s = NativeMemory.AddressOf(ref sBuf);
+        for (long i = 0L; i < (long)(2 * k); i++) {
+            NativeMemory.At<ulong>(s, i) = 0UL;
+        }
+        for (long i = 0L; i < (long)k; i++) {
+            ulong hi = NativeMemory.At<ulong>(h, i);
+            ulong carry = 0UL;
+            for (long j = 0L; j < (long)k; j++) {
+                ulong nextC = 0UL;
+                NativeMemory.At<ulong>(s, i + j) = Mac64(NativeMemory.At<ulong>(s, i + j),
+                                                         hi, NativeMemory.At<ulong>(qN, j), carry, ref nextC);
+                carry = nextC;
+            }
+            NativeMemory.At<ulong>(s, i + (long)k) = NativeMemory.At<ulong>(s, i + (long)k) + carry;
+        }
+
+        ulong addC = 0UL;
+        for (long i = 0L; i < (long)k; i++) {
+            ulong si = NativeMemory.At<ulong>(s, i);
+            ulong s2i = NativeMemory.At<ulong>(s2, i);
+            ulong sumA = si + s2i;
+            ulong cA = sumA < si ? 1UL : 0UL;
+            ulong sumB = sumA + addC;
+            ulong cB = sumB < sumA ? 1UL : 0UL;
+            NativeMemory.At<ulong>(s, i) = sumB;
+            addC = cA | cB;
+        }
+        for (long i = (long)k; addC > 0UL && i < (long)(2 * k); i++) {
+            ulong si = NativeMemory.At<ulong>(s, i);
+            ulong sum = si + addC;
+            addC = sum < si ? 1UL : 0UL;
+            NativeMemory.At<ulong>(s, i) = sum;
+        }
+
+        StoreBe64Limbs(s, 2 * k, outPtr, outLen);
+        return 0L;
+    }
+
+    // ---- Ordinary Zan FFI entry points ----
+
+    [Export("zan_hw_ffi_rsa_mod_pow")]
+    public static long HwFfiRsaModPow(nint baseVal, long bLen, nint exp, long eLen,
+                                      nint mod, long mLen, nint outBuf) {
+        return HwRsaModPow(baseVal, bLen, exp, eLen, mod, mLen, outBuf);
+    }
+
+    [Export("zan_hw_ffi_rsa_crt")]
+    public static long HwFfiRsaCrt(nint msg, long mLen, nint p, long pLen, nint q, long qLen,
+                                   nint dp, long dpLen, nint dq, long dqLen,
+                                   nint qinv, long qinvLen, nint outBuf, long outLen) {
+        return HwRsaCrt(msg, mLen, p, pLen, q, qLen, dp, dpLen, dq, dqLen, qinv, qinvLen, outBuf, outLen);
+    }
+
+    [Export("zan_hw_ffi_x25519")]
+    public static long HwFfiX25519(nint scalar, nint point, nint outBuf) {
+        return HwX25519(scalar, point, outBuf);
+    }
+}
