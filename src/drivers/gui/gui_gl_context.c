@@ -316,6 +316,8 @@ static int zan_gl_ctx_present_begin(void *host, int w, int h) {
                                      WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
                                      0, 0, w, h, hw, NULL, wc.hInstance, NULL);
         if (!child) return 0;
+        SetWindowPos(child, HWND_BOTTOM, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         HDC dc = GetDC(child);
         PIXELFORMATDESCRIPTOR pfd;
         memset(&pfd, 0, sizeof(pfd));
@@ -330,6 +332,13 @@ static int zan_gl_ctx_present_begin(void *host, int w, int h) {
     } else if (p->w != w || p->h != h) {
         MoveWindow(p->child, 0, 0, w, h, FALSE);
         p->w = w; p->h = h;
+    }
+    /* Keep the OpenGL presenter behind native child hosts (WebView2/CEF/Gecko)
+       that may be created after the first GL frame (CreateWindowEx appends new
+       WS_CHILD windows at the bottom of Z-order). */
+    if (GetWindow(p->child, GW_HWNDNEXT) != NULL) {
+        SetWindowPos(p->child, HWND_BOTTOM, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 
     if (g_glctx.cur_dc != p->dc) {
