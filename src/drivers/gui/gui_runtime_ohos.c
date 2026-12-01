@@ -478,6 +478,15 @@ EXPORT i32 zan_gui_present(iptr hwnd_val, i32 surface_id) {
     zan_surface_t *s = g_surfaces[surface_id];
     g_last_surface = surface_id;
 
+    if (zan_gui_present_window(surface_id, (void *)g_owin.nw)) {
+        ohos_dirty_reset();
+        return 0;
+    }
+    if (s->be) {
+        if (s->be->flush) s->be->flush(s);
+        if (s->be->read_pixels) s->be->read_pixels(s);
+    }
+
     /* 真机加速路径：通过 NDK 直接写入 BufferQueue 像素缓冲区 */
     if (g_nw_request && g_nw_flush && g_nw_getbh) {
         OHNativeWindowBuffer *buf = NULL;
