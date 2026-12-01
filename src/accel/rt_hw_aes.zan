@@ -1,0 +1,1094 @@
+// rt_hw_aes.zan: Pure-Zan constant-time bitsliced AES-128/192/256 implementation
+// (replaces src/accel_c/hw/rt_hw_aes.c).
+// Uses Boyar-Peralta (2010/2012) 64-byte parallel bitsliced S-box/InvS-box
+// and SWAR branchless MixColumns/InvMixColumns: zero lookup tables,
+// zero secret-dependent branches, zero heap allocation, zero [ThreadStatic].
+
+using System;
+
+namespace Zan.Runtime.Accel;
+
+struct AesBlock16 {
+    public InlineArray<16, byte> Data;
+}
+
+struct AesBlock64 {
+    public InlineArray<64, byte> Data;
+}
+
+struct AesRk15 {
+    public InlineArray<240, byte> Data;
+}
+
+struct AesWords60 {
+    public InlineArray<60, uint> Data;
+}
+
+struct AesPlanes64 {
+    public ulong B0;
+    public ulong B1;
+    public ulong B2;
+    public ulong B3;
+    public ulong B4;
+    public ulong B5;
+    public ulong B6;
+    public ulong B7;
+}
+
+public static class HwAes {
+    const ulong ALL_ONES = 0xFFFFFFFFFFFFFFFFUL;
+
+    // ---- Low-level memory and bit helpers ----
+
+    [NoAlloc]
+    static uint Load32Le(nint p) {
+        uint b0 = (uint)NativeMemory.AsRef<byte>(p);
+        uint b1 = (uint)NativeMemory.AsRef<byte>(p + (nint)1);
+        uint b2 = (uint)NativeMemory.AsRef<byte>(p + (nint)2);
+        uint b3 = (uint)NativeMemory.AsRef<byte>(p + (nint)3);
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+
+    [NoAlloc]
+    static void Store32Le(nint p, uint v) {
+        NativeMemory.AsRef<byte>(p) = (byte)(v & 0xFFU);
+        NativeMemory.AsRef<byte>(p + (nint)1) = (byte)((v >> 8) & 0xFFU);
+        NativeMemory.AsRef<byte>(p + (nint)2) = (byte)((v >> 16) & 0xFFU);
+        NativeMemory.AsRef<byte>(p + (nint)3) = (byte)((v >> 24) & 0xFFU);
+    }
+
+    [NoAlloc]
+    static uint Load32Be(nint p) {
+        uint b0 = (uint)NativeMemory.AsRef<byte>(p);
+        uint b1 = (uint)NativeMemory.AsRef<byte>(p + (nint)1);
+        uint b2 = (uint)NativeMemory.AsRef<byte>(p + (nint)2);
+        uint b3 = (uint)NativeMemory.AsRef<byte>(p + (nint)3);
+        return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+    }
+
+    [NoAlloc]
+    static void Store32Be(nint p, uint v) {
+        NativeMemory.AsRef<byte>(p) = (byte)((v >> 24) & 0xFFU);
+        NativeMemory.AsRef<byte>(p + (nint)1) = (byte)((v >> 16) & 0xFFU);
+        NativeMemory.AsRef<byte>(p + (nint)2) = (byte)((v >> 8) & 0xFFU);
+        NativeMemory.AsRef<byte>(p + (nint)3) = (byte)(v & 0xFFU);
+    }
+
+    [NoAlloc]
+    static ulong Load64Le(nint p) {
+        ulong lo = (ulong)Load32Le(p);
+        ulong hi = (ulong)Load32Le(p + (nint)4);
+        return lo | (hi << 32);
+    }
+
+    [NoAlloc]
+    static void Store64Le(nint p, ulong v) {
+        Store32Le(p, (uint)(v & 0xFFFFFFFFUL));
+        Store32Le(p + (nint)4, (uint)(v >> 32));
+    }
+
+    [NoAlloc]
+    static ulong Load64Be(nint p) {
+        ulong hi = (ulong)Load32Be(p);
+        ulong lo = (ulong)Load32Be(p + (nint)4);
+        return (hi << 32) | lo;
+    }
+
+    [NoAlloc]
+    static void Store64Be(nint p, ulong v) {
+        Store32Be(p, (uint)(v >> 32));
+        Store32Be(p + (nint)4, (uint)(v & 0xFFFFFFFFUL));
+    }
+
+    [NoAlloc]
+    static uint Rotr32(uint x, int n) {
+        return (x >> n) | (x << (32 - n));
+    }
+
+    [NoAlloc]
+    static uint Rotl32(uint x, int n) {
+        return (x << n) | (x >> (32 - n));
+    }
+
+    [NoAlloc]
+    static void Copy16(nint dst, nint src) {
+        ulong a = Load64Le(src);
+        ulong b = Load64Le(src + (nint)8);
+        Store64Le(dst, a);
+        Store64Le(dst + (nint)8, b);
+    }
+
+    [NoAlloc]
+    static void Xor16(nint dst, nint a, nint b) {
+        ulong a0 = Load64Le(a);
+        ulong a1 = Load64Le(a + (nint)8);
+        ulong b0 = Load64Le(b);
+        ulong b1 = Load64Le(b + (nint)8);
+        Store64Le(dst, a0 ^ b0);
+        Store64Le(dst + (nint)8, a1 ^ b1);
+    }
+
+    // ---- Hacker's Delight 8x8 bit matrix transpose (self-inverse) ----
+
+    [NoAlloc]
+    static ulong Transpose8x8(ulong x) {
+        ulong t = (x ^ (x >> 7)) & 0x00AA00AA00AA00AAUL;
+        x = x ^ t ^ (t << 7);
+        t = (x ^ (x >> 14)) & 0x0000CCCC0000CCCCUL;
+        x = x ^ t ^ (t << 14);
+        t = (x ^ (x >> 28)) & 0x00000000F0F0F0F0UL;
+        x = x ^ t ^ (t << 28);
+        return x;
+    }
+
+    // ---- Constant-time 64-byte parallel Boyar-Peralta AES S-box ----
+
+    [NoAlloc]
+    static void SboxBitslice64(ref AesPlanes64 p) {
+        // Boyar-Peralta convention: x0 = MSB (bit 7), x7 = LSB (bit 0).
+        ulong x0 = p.B7;
+        ulong x1 = p.B6;
+        ulong x2 = p.B5;
+        ulong x3 = p.B4;
+        ulong x4 = p.B3;
+        ulong x5 = p.B2;
+        ulong x6 = p.B1;
+        ulong x7 = p.B0;
+
+        ulong y14 = x3 ^ x5;
+        ulong y13 = x0 ^ x6;
+        ulong y9 = x0 ^ x3;
+        ulong y8 = x0 ^ x5;
+        ulong t0 = x1 ^ x2;
+        ulong y1 = t0 ^ x7;
+        ulong y4 = y1 ^ x3;
+        ulong y12 = y13 ^ y14;
+        ulong y2 = y1 ^ x0;
+        ulong y5 = y1 ^ x6;
+        ulong y3 = y5 ^ y8;
+        ulong t1 = x4 ^ y12;
+        ulong y15 = t1 ^ x5;
+        ulong y20 = t1 ^ x1;
+        ulong y6 = y15 ^ x7;
+        ulong y10 = y15 ^ t0;
+        ulong y11 = y20 ^ y9;
+        ulong y7 = x7 ^ y11;
+        ulong y17 = y10 ^ y11;
+        ulong y19 = y10 ^ y8;
+        ulong y16 = t0 ^ y11;
+        ulong y21 = y13 ^ y16;
+        ulong y18 = x0 ^ y16;
+
+        ulong t2 = y12 & y15;
+        ulong t3 = y3 & y6;
+        ulong t4 = t3 ^ t2;
+        ulong t5 = y4 & x7;
+        ulong t6 = t5 ^ t2;
+        ulong t7 = y13 & y16;
+        ulong t8 = y5 & y1;
+        ulong t9 = t8 ^ t7;
+        ulong t10 = y2 & y7;
+        ulong t11 = t10 ^ t7;
+        ulong t12 = y9 & y11;
+        ulong t13 = y14 & y17;
+        ulong t14 = t13 ^ t12;
+        ulong t15 = y8 & y10;
+        ulong t16 = t15 ^ t12;
+        ulong t17 = t4 ^ t14;
+        ulong t18 = t6 ^ t16;
+        ulong t19 = t9 ^ t14;
+        ulong t20 = t11 ^ t16;
+        ulong t21 = t17 ^ y20;
+        ulong t22 = t18 ^ y19;
+        ulong t23 = t19 ^ y21;
+        ulong t24 = t20 ^ y18;
+
+        ulong t25 = t21 ^ t22;
+        ulong t26 = t21 & t23;
+        ulong t27 = t24 ^ t26;
+        ulong t28 = t25 & t27;
+        ulong t29 = t28 ^ t22;
+        ulong t30 = t23 ^ t24;
+        ulong t31 = t22 ^ t26;
+        ulong t32 = t31 & t30;
+        ulong t33 = t32 ^ t24;
+        ulong t34 = t23 ^ t33;
+        ulong t35 = t27 ^ t33;
+        ulong t36 = t24 & t35;
+        ulong t37 = t36 ^ t34;
+        ulong t38 = t27 ^ t36;
+        ulong t39 = t29 & t38;
+        ulong t40 = t25 ^ t39;
+        ulong t41 = t40 ^ t37;
+        ulong t42 = t29 ^ t33;
+        ulong t43 = t29 ^ t40;
+        ulong t44 = t33 ^ t37;
+        ulong t45 = t42 ^ t41;
+
+        ulong z0 = t44 & y15;
+        ulong z1 = t37 & y6;
+        ulong z2 = t33 & x7;
+        ulong z3 = t43 & y16;
+        ulong z4 = t40 & y1;
+        ulong z5 = t29 & y7;
+        ulong z6 = t42 & y11;
+        ulong z7 = t45 & y17;
+        ulong z8 = t41 & y10;
+        ulong z9 = t44 & y12;
+        ulong z10 = t37 & y3;
+        ulong z11 = t33 & y4;
+        ulong z12 = t43 & y13;
+        ulong z13 = t40 & y5;
+        ulong z14 = t29 & y2;
+        ulong z15 = t42 & y9;
+        ulong z16 = t45 & y14;
+        ulong z17 = t41 & y8;
+
+        ulong t46 = z15 ^ z16;
+        ulong t47 = z10 ^ z11;
+        ulong t48 = z5 ^ z13;
+        ulong t49 = z9 ^ z10;
+        ulong t50 = z2 ^ z12;
+        ulong t51 = z2 ^ z5;
+        ulong t52 = z7 ^ z8;
+        ulong t53 = z0 ^ z3;
+        ulong t54 = z6 ^ z7;
+        ulong t55 = z16 ^ z17;
+        ulong t56 = z12 ^ t48;
+        ulong t57 = t50 ^ t53;
+        ulong t58 = z4 ^ t46;
+        ulong t59 = z3 ^ t54;
+        ulong t60 = t46 ^ t57;
+        ulong t61 = z14 ^ t57;
+        ulong t62 = t52 ^ t58;
+        ulong t63 = t49 ^ t58;
+        ulong t64 = z4 ^ t59;
+        ulong t65 = t61 ^ t62;
+        ulong t66 = z1 ^ t63;
+
+        ulong s0 = t59 ^ t63;
+        ulong s6 = t56 ^ (t62 ^ ALL_ONES);
+        ulong s7 = t48 ^ (t60 ^ ALL_ONES);
+        ulong t67 = t64 ^ t65;
+        ulong s3 = t53 ^ t66;
+        ulong s4 = t51 ^ t66;
+        ulong s5 = t47 ^ t65;
+        ulong s1 = t64 ^ (s3 ^ ALL_ONES);
+        ulong s2 = t55 ^ (t67 ^ ALL_ONES);
+
+        p.B7 = s0;
+        p.B6 = s1;
+        p.B5 = s2;
+        p.B4 = s3;
+        p.B3 = s4;
+        p.B2 = s5;
+        p.B1 = s6;
+        p.B0 = s7;
+    }
+
+    [NoAlloc]
+    static void InvAffineBitslice64(ref AesPlanes64 p) {
+        ulong b0 = p.B0;
+        ulong b1 = p.B1;
+        ulong b2 = p.B2;
+        ulong b3 = p.B3;
+        ulong b4 = p.B4;
+        ulong b5 = p.B5;
+        ulong b6 = p.B6;
+        ulong b7 = p.B7;
+
+        p.B0 = b2 ^ b5 ^ b7 ^ ALL_ONES;
+        p.B1 = b3 ^ b6 ^ b0;
+        p.B2 = b4 ^ b7 ^ b1 ^ ALL_ONES;
+        p.B3 = b5 ^ b0 ^ b2;
+        p.B4 = b6 ^ b1 ^ b3;
+        p.B5 = b7 ^ b2 ^ b4;
+        p.B6 = b0 ^ b3 ^ b5;
+        p.B7 = b1 ^ b4 ^ b6;
+    }
+
+    [NoAlloc]
+    static void InvSboxBitslice64(ref AesPlanes64 p) {
+        InvAffineBitslice64(ref p);
+        SboxBitslice64(ref p);
+        InvAffineBitslice64(ref p);
+    }
+
+    // ---- Pack/unpack helpers between byte buffers and 64-byte bitplanes ----
+
+    [NoAlloc]
+    static ulong GatherPlane8(ulong t0, ulong t1, ulong t2, ulong t3,
+                              ulong t4, ulong t5, ulong t6, ulong t7, int shift) {
+        return ((t0 >> shift) & 0xFFUL)
+             | (((t1 >> shift) & 0xFFUL) << 8)
+             | (((t2 >> shift) & 0xFFUL) << 16)
+             | (((t3 >> shift) & 0xFFUL) << 24)
+             | (((t4 >> shift) & 0xFFUL) << 32)
+             | (((t5 >> shift) & 0xFFUL) << 40)
+             | (((t6 >> shift) & 0xFFUL) << 48)
+             | (((t7 >> shift) & 0xFFUL) << 56);
+    }
+
+    [NoAlloc]
+    static ulong ScatterWord8(ref AesPlanes64 p, int shift) {
+        return ((p.B0 >> shift) & 0xFFUL)
+             | (((p.B1 >> shift) & 0xFFUL) << 8)
+             | (((p.B2 >> shift) & 0xFFUL) << 16)
+             | (((p.B3 >> shift) & 0xFFUL) << 24)
+             | (((p.B4 >> shift) & 0xFFUL) << 32)
+             | (((p.B5 >> shift) & 0xFFUL) << 40)
+             | (((p.B6 >> shift) & 0xFFUL) << 48)
+             | (((p.B7 >> shift) & 0xFFUL) << 56);
+    }
+
+    [NoAlloc]
+    static void SubBytes64Core(nint buf64, int inverse) {
+        ulong t0 = Transpose8x8(Load64Le(buf64));
+        ulong t1 = Transpose8x8(Load64Le(buf64 + (nint)8));
+        ulong t2 = Transpose8x8(Load64Le(buf64 + (nint)16));
+        ulong t3 = Transpose8x8(Load64Le(buf64 + (nint)24));
+        ulong t4 = Transpose8x8(Load64Le(buf64 + (nint)32));
+        ulong t5 = Transpose8x8(Load64Le(buf64 + (nint)40));
+        ulong t6 = Transpose8x8(Load64Le(buf64 + (nint)48));
+        ulong t7 = Transpose8x8(Load64Le(buf64 + (nint)56));
+
+        AesPlanes64 p;
+        p.B0 = GatherPlane8(t0, t1, t2, t3, t4, t5, t6, t7, 0);
+        p.B1 = GatherPlane8(t0, t1, t2, t3, t4, t5, t6, t7, 8);
+        p.B2 = GatherPlane8(t0, t1, t2, t3, t4, t5, t6, t7, 16);
+        p.B3 = GatherPlane8(t0, t1, t2, t3, t4, t5, t6, t7, 24);
+        p.B4 = GatherPlane8(t0, t1, t2, t3, t4, t5, t6, t7, 32);
+        p.B5 = GatherPlane8(t0, t1, t2, t3, t4, t5, t6, t7, 40);
+        p.B6 = GatherPlane8(t0, t1, t2, t3, t4, t5, t6, t7, 48);
+        p.B7 = GatherPlane8(t0, t1, t2, t3, t4, t5, t6, t7, 56);
+
+        if (inverse != 0) {
+            InvSboxBitslice64(ref p);
+        } else {
+            SboxBitslice64(ref p);
+        }
+
+        Store64Le(buf64, Transpose8x8(ScatterWord8(ref p, 0)));
+        Store64Le(buf64 + (nint)8, Transpose8x8(ScatterWord8(ref p, 8)));
+        Store64Le(buf64 + (nint)16, Transpose8x8(ScatterWord8(ref p, 16)));
+        Store64Le(buf64 + (nint)24, Transpose8x8(ScatterWord8(ref p, 24)));
+        Store64Le(buf64 + (nint)32, Transpose8x8(ScatterWord8(ref p, 32)));
+        Store64Le(buf64 + (nint)40, Transpose8x8(ScatterWord8(ref p, 40)));
+        Store64Le(buf64 + (nint)48, Transpose8x8(ScatterWord8(ref p, 48)));
+        Store64Le(buf64 + (nint)56, Transpose8x8(ScatterWord8(ref p, 56)));
+    }
+
+    [NoAlloc]
+    static void SubBytes16Core(nint buf16, int inverse) {
+        ulong t0 = Transpose8x8(Load64Le(buf16));
+        ulong t1 = Transpose8x8(Load64Le(buf16 + (nint)8));
+
+        AesPlanes64 p;
+        p.B0 = (t0 & 0xFFUL) | ((t1 & 0xFFUL) << 8);
+        p.B1 = ((t0 >> 8) & 0xFFUL) | (((t1 >> 8) & 0xFFUL) << 8);
+        p.B2 = ((t0 >> 16) & 0xFFUL) | (((t1 >> 16) & 0xFFUL) << 8);
+        p.B3 = ((t0 >> 24) & 0xFFUL) | (((t1 >> 24) & 0xFFUL) << 8);
+        p.B4 = ((t0 >> 32) & 0xFFUL) | (((t1 >> 32) & 0xFFUL) << 8);
+        p.B5 = ((t0 >> 40) & 0xFFUL) | (((t1 >> 40) & 0xFFUL) << 8);
+        p.B6 = ((t0 >> 48) & 0xFFUL) | (((t1 >> 48) & 0xFFUL) << 8);
+        p.B7 = ((t0 >> 56) & 0xFFUL) | (((t1 >> 56) & 0xFFUL) << 8);
+
+        if (inverse != 0) {
+            InvSboxBitslice64(ref p);
+        } else {
+            SboxBitslice64(ref p);
+        }
+
+        Store64Le(buf16, Transpose8x8(ScatterWord8(ref p, 0)));
+        Store64Le(buf16 + (nint)8, Transpose8x8(ScatterWord8(ref p, 8)));
+    }
+
+    [NoAlloc]
+    static uint SubWord32(uint w) {
+        ulong t0 = Transpose8x8((ulong)w);
+        AesPlanes64 p;
+        p.B0 = t0 & 0xFFUL;
+        p.B1 = (t0 >> 8) & 0xFFUL;
+        p.B2 = (t0 >> 16) & 0xFFUL;
+        p.B3 = (t0 >> 24) & 0xFFUL;
+        p.B4 = (t0 >> 32) & 0xFFUL;
+        p.B5 = (t0 >> 40) & 0xFFUL;
+        p.B6 = (t0 >> 48) & 0xFFUL;
+        p.B7 = (t0 >> 56) & 0xFFUL;
+        SboxBitslice64(ref p);
+        return (uint)Transpose8x8(ScatterWord8(ref p, 0));
+    }
+
+    // ---- ShiftRows / InvShiftRows / SWAR MixColumns / InvMixColumns ----
+
+    [NoAlloc]
+    static uint Xtime4(uint w) {
+        uint hi = w & 0x80808080U;
+        uint lo = (w & 0x7F7F7F7FU) << 1;
+        return lo ^ ((hi >> 7) * 0x1BU);
+    }
+
+    [NoAlloc]
+    static uint MixColumnWord(uint w) {
+        uint r1 = Rotr32(w, 8);
+        uint r2 = Rotr32(w, 16);
+        uint r3 = Rotr32(w, 24);
+        return Xtime4(w ^ r1) ^ r1 ^ r2 ^ r3;
+    }
+
+    [NoAlloc]
+    static uint InvMixColumnWord(uint w) {
+        uint u = Xtime4(Xtime4(w ^ Rotr32(w, 16)));
+        return MixColumnWord(w ^ u);
+    }
+
+    [NoAlloc]
+    static void ShiftRows16(nint s) {
+        byte t1 = NativeMemory.AsRef<byte>(s + (nint)1);
+        NativeMemory.AsRef<byte>(s + (nint)1) = NativeMemory.AsRef<byte>(s + (nint)5);
+        NativeMemory.AsRef<byte>(s + (nint)5) = NativeMemory.AsRef<byte>(s + (nint)9);
+        NativeMemory.AsRef<byte>(s + (nint)9) = NativeMemory.AsRef<byte>(s + (nint)13);
+        NativeMemory.AsRef<byte>(s + (nint)13) = t1;
+
+        byte t2a = NativeMemory.AsRef<byte>(s + (nint)2);
+        byte t2b = NativeMemory.AsRef<byte>(s + (nint)6);
+        NativeMemory.AsRef<byte>(s + (nint)2) = NativeMemory.AsRef<byte>(s + (nint)10);
+        NativeMemory.AsRef<byte>(s + (nint)6) = NativeMemory.AsRef<byte>(s + (nint)14);
+        NativeMemory.AsRef<byte>(s + (nint)10) = t2a;
+        NativeMemory.AsRef<byte>(s + (nint)14) = t2b;
+
+        byte t3 = NativeMemory.AsRef<byte>(s + (nint)15);
+        NativeMemory.AsRef<byte>(s + (nint)15) = NativeMemory.AsRef<byte>(s + (nint)11);
+        NativeMemory.AsRef<byte>(s + (nint)11) = NativeMemory.AsRef<byte>(s + (nint)7);
+        NativeMemory.AsRef<byte>(s + (nint)7) = NativeMemory.AsRef<byte>(s + (nint)3);
+        NativeMemory.AsRef<byte>(s + (nint)3) = t3;
+    }
+
+    [NoAlloc]
+    static void InvShiftRows16(nint s) {
+        byte t1 = NativeMemory.AsRef<byte>(s + (nint)13);
+        NativeMemory.AsRef<byte>(s + (nint)13) = NativeMemory.AsRef<byte>(s + (nint)9);
+        NativeMemory.AsRef<byte>(s + (nint)9) = NativeMemory.AsRef<byte>(s + (nint)5);
+        NativeMemory.AsRef<byte>(s + (nint)5) = NativeMemory.AsRef<byte>(s + (nint)1);
+        NativeMemory.AsRef<byte>(s + (nint)1) = t1;
+
+        byte t2a = NativeMemory.AsRef<byte>(s + (nint)2);
+        byte t2b = NativeMemory.AsRef<byte>(s + (nint)6);
+        NativeMemory.AsRef<byte>(s + (nint)2) = NativeMemory.AsRef<byte>(s + (nint)10);
+        NativeMemory.AsRef<byte>(s + (nint)6) = NativeMemory.AsRef<byte>(s + (nint)14);
+        NativeMemory.AsRef<byte>(s + (nint)10) = t2a;
+        NativeMemory.AsRef<byte>(s + (nint)14) = t2b;
+
+        byte t3 = NativeMemory.AsRef<byte>(s + (nint)3);
+        NativeMemory.AsRef<byte>(s + (nint)3) = NativeMemory.AsRef<byte>(s + (nint)7);
+        NativeMemory.AsRef<byte>(s + (nint)7) = NativeMemory.AsRef<byte>(s + (nint)11);
+        NativeMemory.AsRef<byte>(s + (nint)11) = NativeMemory.AsRef<byte>(s + (nint)15);
+        NativeMemory.AsRef<byte>(s + (nint)15) = t3;
+    }
+
+    [NoAlloc]
+    static void MixColumns16(nint s) {
+        Store32Le(s, MixColumnWord(Load32Le(s)));
+        Store32Le(s + (nint)4, MixColumnWord(Load32Le(s + (nint)4)));
+        Store32Le(s + (nint)8, MixColumnWord(Load32Le(s + (nint)8)));
+        Store32Le(s + (nint)12, MixColumnWord(Load32Le(s + (nint)12)));
+    }
+
+    [NoAlloc]
+    static void InvMixColumns16(nint s) {
+        Store32Le(s, InvMixColumnWord(Load32Le(s)));
+        Store32Le(s + (nint)4, InvMixColumnWord(Load32Le(s + (nint)4)));
+        Store32Le(s + (nint)8, InvMixColumnWord(Load32Le(s + (nint)8)));
+        Store32Le(s + (nint)12, InvMixColumnWord(Load32Le(s + (nint)12)));
+    }
+
+    // ---- Key Schedule (FIPS 197, constant-time) ----
+
+    [NoAlloc]
+    static int ExpandKeyCore(nint key, int keybits, nint rkb) {
+        int nk = keybits >> 5;
+        int nr = nk + 6;
+        int totalWords = 4 * (nr + 1);
+
+        AesWords60 wBuf = new AesWords60();
+        nint wp = NativeMemory.AddressOf(ref wBuf);
+
+        for (int i = 0; i < nk; i++) {
+            NativeMemory.AsRef<uint>(wp + (nint)((long)i * 4L)) = Load32Be(key + (nint)((long)i * 4L));
+        }
+
+        uint rc = 1U;
+        for (int i = nk; i < totalWords; i++) {
+            uint t = NativeMemory.AsRef<uint>(wp + (nint)((long)(i - 1) * 4L));
+            int rem = i % nk;
+            if (rem == 0) {
+                t = Rotl32(t, 8);
+                t = SubWord32(t);
+                t ^= rc << 24;
+                rc = ((rc << 1) ^ (((rc & 0x80U) != 0U) ? 0x11BU : 0U)) & 0xFFU;
+            } else if (nk > 6 && rem == 4) {
+                t = SubWord32(t);
+            }
+            uint prev = NativeMemory.AsRef<uint>(wp + (nint)((long)(i - nk) * 4L));
+            NativeMemory.AsRef<uint>(wp + (nint)((long)i * 4L)) = prev ^ t;
+        }
+
+        for (int r = 0; r <= nr; r++) {
+            nint rk = rkb + (nint)((long)r * 16L);
+            for (int c = 0; c < 4; c++) {
+                uint v = NativeMemory.AsRef<uint>(wp + (nint)((long)(r * 4 + c) * 4L));
+                Store32Be(rk + (nint)((long)c * 4L), v);
+            }
+        }
+        return nr;
+    }
+
+    [NoAlloc]
+    static void ExpandDecKeyCore(nint encRkb, int nr, nint decRkb) {
+        Copy16(decRkb, encRkb + (nint)((long)nr * 16L));
+        for (int i = 1; i < nr; i++) {
+            nint src = encRkb + (nint)((long)(nr - i) * 16L);
+            nint dst = decRkb + (nint)((long)i * 16L);
+            Store32Le(dst, InvMixColumnWord(Load32Le(src)));
+            Store32Le(dst + (nint)4, InvMixColumnWord(Load32Le(src + (nint)4)));
+            Store32Le(dst + (nint)8, InvMixColumnWord(Load32Le(src + (nint)8)));
+            Store32Le(dst + (nint)12, InvMixColumnWord(Load32Le(src + (nint)12)));
+        }
+        Copy16(decRkb + (nint)((long)nr * 16L), encRkb);
+    }
+
+    // ---- 1-block and 4-block AES encryption / decryption cores ----
+
+    [NoAlloc]
+    static void EncryptBlockRk(nint rkb, int nr, nint in16, nint out16) {
+        AesBlock16 stBuf = new AesBlock16();
+        nint st = NativeMemory.AddressOf(ref stBuf);
+        Xor16(st, in16, rkb);
+        for (int r = 1; r < nr; r++) {
+            SubBytes16Core(st, 0);
+            ShiftRows16(st);
+            MixColumns16(st);
+            Xor16(st, st, rkb + (nint)((long)r * 16L));
+        }
+        SubBytes16Core(st, 0);
+        ShiftRows16(st);
+        Xor16(out16, st, rkb + (nint)((long)nr * 16L));
+    }
+
+    [NoAlloc]
+    static void DecryptBlockRk(nint decRkb, int nr, nint in16, nint out16) {
+        AesBlock16 stBuf = new AesBlock16();
+        nint st = NativeMemory.AddressOf(ref stBuf);
+        Xor16(st, in16, decRkb);
+        for (int r = 1; r < nr; r++) {
+            InvSubBytes16(st);
+            InvShiftRows16(st);
+            InvMixColumns16(st);
+            Xor16(st, st, decRkb + (nint)((long)r * 16L));
+        }
+        InvSubBytes16(st);
+        InvShiftRows16(st);
+        Xor16(out16, st, decRkb + (nint)((long)nr * 16L));
+    }
+
+    [NoAlloc]
+    static void InvSubBytes16(nint st) {
+        SubBytes16Core(st, 1);
+    }
+
+    [NoAlloc]
+    static void Encrypt4BlocksInPlace(nint rkb, int nr, nint buf64) {
+        Xor16(buf64, buf64, rkb);
+        Xor16(buf64 + (nint)16, buf64 + (nint)16, rkb);
+        Xor16(buf64 + (nint)32, buf64 + (nint)32, rkb);
+        Xor16(buf64 + (nint)48, buf64 + (nint)48, rkb);
+
+        for (int r = 1; r < nr; r++) {
+            nint rk = rkb + (nint)((long)r * 16L);
+            SubBytes64Core(buf64, 0);
+            for (int b = 0; b < 4; b++) {
+                nint blk = buf64 + (nint)((long)b * 16L);
+                ShiftRows16(blk);
+                MixColumns16(blk);
+                Xor16(blk, blk, rk);
+            }
+        }
+
+        nint rkl = rkb + (nint)((long)nr * 16L);
+        SubBytes64Core(buf64, 0);
+        for (int b = 0; b < 4; b++) {
+            nint blk = buf64 + (nint)((long)b * 16L);
+            ShiftRows16(blk);
+            Xor16(blk, blk, rkl);
+        }
+    }
+
+    [NoAlloc]
+    static void Decrypt4BlocksInPlace(nint decRkb, int nr, nint buf64) {
+        Xor16(buf64, buf64, decRkb);
+        Xor16(buf64 + (nint)16, buf64 + (nint)16, decRkb);
+        Xor16(buf64 + (nint)32, buf64 + (nint)32, decRkb);
+        Xor16(buf64 + (nint)48, buf64 + (nint)48, decRkb);
+
+        for (int r = 1; r < nr; r++) {
+            nint rk = decRkb + (nint)((long)r * 16L);
+            SubBytes64Core(buf64, 1);
+            for (int b = 0; b < 4; b++) {
+                nint blk = buf64 + (nint)((long)b * 16L);
+                InvShiftRows16(blk);
+                InvMixColumns16(blk);
+                Xor16(blk, blk, rk);
+            }
+        }
+
+        nint rkl = decRkb + (nint)((long)nr * 16L);
+        SubBytes64Core(buf64, 1);
+        for (int b = 0; b < 4; b++) {
+            nint blk = buf64 + (nint)((long)b * 16L);
+            InvShiftRows16(blk);
+            Xor16(blk, blk, rkl);
+        }
+    }
+
+    // ---- CTR helper with pre-expanded round keys (128-bit big-endian counter) ----
+
+    [NoAlloc]
+    static void AesCtrRkCore(nint rkb, int nr, nint inPtr, long len, nint counter16, nint outPtr) {
+        ulong hi = Load64Be(counter16);
+        ulong lo = Load64Be(counter16 + (nint)8);
+
+        AesBlock64 ks4Buf = new AesBlock64();
+        nint ks4 = NativeMemory.AddressOf(ref ks4Buf);
+        AesBlock16 ctrBuf = new AesBlock16();
+        nint ctr = NativeMemory.AddressOf(ref ctrBuf);
+        AesBlock16 ks1Buf = new AesBlock16();
+        nint ks1 = NativeMemory.AddressOf(ref ks1Buf);
+
+        long off = 0L;
+        while (off + 64L <= len) {
+            for (int b = 0; b < 4; b++) {
+                nint slot = ks4 + (nint)((long)b * 16L);
+                Store64Be(slot, hi);
+                Store64Be(slot + (nint)8, lo);
+                lo = lo + 1UL;
+                if (lo == 0UL) {
+                    hi = hi + 1UL;
+                }
+            }
+            Encrypt4BlocksInPlace(rkb, nr, ks4);
+            for (int b = 0; b < 4; b++) {
+                nint offB = (nint)(off + (long)b * 16L);
+                Xor16(outPtr + offB, inPtr + offB, ks4 + (nint)((long)b * 16L));
+            }
+            off += 64L;
+        }
+
+        while (off < len) {
+            Store64Be(ctr, hi);
+            Store64Be(ctr + (nint)8, lo);
+            lo = lo + 1UL;
+            if (lo == 0UL) {
+                hi = hi + 1UL;
+            }
+            EncryptBlockRk(rkb, nr, ctr, ks1);
+
+            long avail = len - off;
+            if (avail >= 16L) {
+                Xor16(outPtr + (nint)off, inPtr + (nint)off, ks1);
+            } else {
+                for (long j = 0L; j < avail; j++) {
+                    byte iv = NativeMemory.AsRef<byte>(inPtr + (nint)(off + j));
+                    byte kv = NativeMemory.AsRef<byte>(ks1 + (nint)j);
+                    NativeMemory.AsRef<byte>(outPtr + (nint)(off + j)) = (byte)(iv ^ kv);
+                }
+            }
+            off += 16L;
+        }
+
+        Store64Be(counter16, hi);
+        Store64Be(counter16 + (nint)8, lo);
+    }
+
+    // ---- Internal cross-TU exports (used by rt_hw_gcm.zan and C tests) ----
+
+    [Export("zan_aes_expand_key")]
+    public static void AesExpandKey(nint key, int keybits, nint rkb, nint nrOut) {
+        if (key == (nint)0 || rkb == (nint)0) {
+            return;
+        }
+        if (keybits != 128 && keybits != 192 && keybits != 256) {
+            return;
+        }
+        int nr = ExpandKeyCore(key, keybits, rkb);
+        if (nrOut != (nint)0) {
+            NativeMemory.AsRef<int>(nrOut) = nr;
+        }
+    }
+
+    [Export("zan_aes_ecb_block_rk")]
+    public static void AesEcbBlockRk(nint rkb, int nr, nint in16, nint out16) {
+        if (rkb == (nint)0 || in16 == (nint)0 || out16 == (nint)0) {
+            return;
+        }
+        EncryptBlockRk(rkb, nr, in16, out16);
+    }
+
+    [Export("zan_aes_ecb_4blocks_rk")]
+    public static void AesEcb4BlocksRk(nint rkb, int nr, nint in64, nint out64) {
+        if (rkb == (nint)0 || in64 == (nint)0 || out64 == (nint)0) {
+            return;
+        }
+        if (in64 != out64) {
+            Copy16(out64, in64);
+            Copy16(out64 + (nint)16, in64 + (nint)16);
+            Copy16(out64 + (nint)32, in64 + (nint)32);
+            Copy16(out64 + (nint)48, in64 + (nint)48);
+        }
+        Encrypt4BlocksInPlace(rkb, nr, out64);
+    }
+
+    [Export("zan_aes_ctr_ni_4way")]
+    public static void AesCtrNi4Way(nint rkb, int nr, nint inPtr, long len, nint counter16, nint outPtr) {
+        if (rkb == (nint)0 || inPtr == (nint)0 || counter16 == (nint)0 || outPtr == (nint)0 || len < 0L) {
+            return;
+        }
+        AesCtrRkCore(rkb, nr, inPtr, len, counter16, outPtr);
+    }
+
+    [Export("zan_aes_kat")]
+    public static int AesKat() {
+        // FIPS 197 Appendix C.1 AES-128 self-test
+        AesBlock16 ptBuf = new AesBlock16();
+        AesBlock16 keyBuf = new AesBlock16();
+        AesBlock16 outBuf = new AesBlock16();
+        nint pt = NativeMemory.AddressOf(ref ptBuf);
+        nint key = NativeMemory.AddressOf(ref keyBuf);
+        nint outP = NativeMemory.AddressOf(ref outBuf);
+        for (int i = 0; i < 16; i++) {
+            NativeMemory.AsRef<byte>(pt + (nint)i) = (byte)(i * 17);
+            NativeMemory.AsRef<byte>(key + (nint)i) = (byte)i;
+        }
+        if (HwAesEcbBlock(key, 128, pt, outP) != 0L) {
+            return 0;
+        }
+        ulong got0 = Load64Be(outP);
+        ulong got1 = Load64Be(outP + (nint)8);
+        if (got0 != 0x69C4E0D86A7B0430UL || got1 != 0xD8CDB78070B4C55AUL) {
+            return 0;
+        }
+        return 1;
+    }
+
+    // ---- Public high-level AES exports ----
+
+    [Export("zan_hw_aes_cbc_encrypt")]
+    public static long HwAesCbcEncrypt(nint inPtr, long len, nint key, int keybits, nint iv, nint outPtr) {
+        if (len < 0L || inPtr == (nint)0 || key == (nint)0 || iv == (nint)0 || outPtr == (nint)0) {
+            return -1L;
+        }
+        if (keybits != 128 && keybits != 192 && keybits != 256) {
+            return -1L;
+        }
+
+        AesRk15 rkBuf = new AesRk15();
+        nint rkb = NativeMemory.AddressOf(ref rkBuf);
+        int nr = ExpandKeyCore(key, keybits, rkb);
+
+        long fullBlocks = len >> 4;
+        int rem = (int)(len & 15L);
+        byte padVal = (byte)(16 - rem);
+
+        AesBlock16 fbBuf = new AesBlock16();
+        nint fb = NativeMemory.AddressOf(ref fbBuf);
+        Copy16(fb, iv);
+
+        AesBlock16 blkBuf = new AesBlock16();
+        nint blk = NativeMemory.AddressOf(ref blkBuf);
+
+        for (long i = 0L; i < fullBlocks; i++) {
+            nint off = (nint)(i << 4);
+            Xor16(blk, inPtr + off, fb);
+            EncryptBlockRk(rkb, nr, blk, outPtr + off);
+            Copy16(fb, outPtr + off);
+        }
+
+        nint tailSrc = inPtr + (nint)(fullBlocks << 4);
+        for (int j = 0; j < rem; j++) {
+            NativeMemory.AsRef<byte>(blk + (nint)j) = NativeMemory.AsRef<byte>(tailSrc + (nint)j);
+        }
+        for (int j = rem; j < 16; j++) {
+            NativeMemory.AsRef<byte>(blk + (nint)j) = padVal;
+        }
+        Xor16(blk, blk, fb);
+        EncryptBlockRk(rkb, nr, blk, outPtr + (nint)(fullBlocks << 4));
+        return (fullBlocks + 1L) << 4;
+    }
+
+    [Export("zan_hw_aes_cbc_decrypt")]
+    public static long HwAesCbcDecrypt(nint inPtr, long len, nint key, int keybits, nint iv, nint outPtr) {
+        if (len <= 0L || (len & 15L) != 0L || inPtr == (nint)0 || key == (nint)0 || iv == (nint)0 || outPtr == (nint)0) {
+            return -1L;
+        }
+        if (keybits != 128 && keybits != 192 && keybits != 256) {
+            return -1L;
+        }
+
+        AesRk15 encRkBuf = new AesRk15();
+        AesRk15 decRkBuf = new AesRk15();
+        nint encRkb = NativeMemory.AddressOf(ref encRkBuf);
+        nint decRkb = NativeMemory.AddressOf(ref decRkBuf);
+        int nr = ExpandKeyCore(key, keybits, encRkb);
+        ExpandDecKeyCore(encRkb, nr, decRkb);
+
+        long blocks = len >> 4;
+        AesBlock16 prevBuf = new AesBlock16();
+        nint prev = NativeMemory.AddressOf(ref prevBuf);
+        Copy16(prev, iv);
+
+        AesBlock64 c4Buf = new AesBlock64();
+        AesBlock64 p4Buf = new AesBlock64();
+        nint c4 = NativeMemory.AddressOf(ref c4Buf);
+        nint p4 = NativeMemory.AddressOf(ref p4Buf);
+
+        long i = 0L;
+        while (i + 4L <= blocks) {
+            nint p = inPtr + (nint)(i << 4);
+            nint q = outPtr + (nint)(i << 4);
+
+            // Save ciphertexts before decryption to support in-place decrypt safely
+            Copy16(c4, p);
+            Copy16(c4 + (nint)16, p + (nint)16);
+            Copy16(c4 + (nint)32, p + (nint)32);
+            Copy16(c4 + (nint)48, p + (nint)48);
+
+            Copy16(p4, c4);
+            Copy16(p4 + (nint)16, c4 + (nint)16);
+            Copy16(p4 + (nint)32, c4 + (nint)32);
+            Copy16(p4 + (nint)48, c4 + (nint)48);
+
+            Decrypt4BlocksInPlace(decRkb, nr, p4);
+
+            Xor16(q, p4, prev);
+            Xor16(q + (nint)16, p4 + (nint)16, c4);
+            Xor16(q + (nint)32, p4 + (nint)32, c4 + (nint)16);
+            Xor16(q + (nint)48, p4 + (nint)48, c4 + (nint)32);
+            Copy16(prev, c4 + (nint)48);
+            i += 4L;
+        }
+
+        AesBlock16 curBuf = new AesBlock16();
+        AesBlock16 decBuf = new AesBlock16();
+        nint cur = NativeMemory.AddressOf(ref curBuf);
+        nint dec = NativeMemory.AddressOf(ref decBuf);
+        while (i < blocks) {
+            nint off = (nint)(i << 4);
+            Copy16(cur, inPtr + off);
+            DecryptBlockRk(decRkb, nr, cur, dec);
+            Xor16(outPtr + off, dec, prev);
+            Copy16(prev, cur);
+            i++;
+        }
+
+        // Branchless constant-time PKCS#7 padding validation
+        uint padVal = (uint)NativeMemory.AsRef<byte>(outPtr + (nint)(len - 1L));
+        uint bad = ((padVal - 1U) >= 16U) ? 1U : 0U;
+        for (uint k = 0U; k < 16U; k++) {
+            uint b = (uint)NativeMemory.AsRef<byte>(outPtr + (nint)(len - 1L - (long)k));
+            uint diff = b ^ padVal;
+            uint inPad = (k - padVal) >> 31;
+            uint nz = (diff | (0U - diff)) >> 31;
+            bad |= inPad & nz;
+        }
+        if (bad != 0U) {
+            return -2L;
+        }
+        return len - (long)padVal;
+    }
+
+    [Export("zan_hw_aes_ecb_block")]
+    public static long HwAesEcbBlock(nint key, int keybits, nint in16, nint out16) {
+        if (key == (nint)0 || in16 == (nint)0 || out16 == (nint)0) {
+            return -1L;
+        }
+        if (keybits != 128 && keybits != 192 && keybits != 256) {
+            return -1L;
+        }
+        AesRk15 rkBuf = new AesRk15();
+        nint rkb = NativeMemory.AddressOf(ref rkBuf);
+        int nr = ExpandKeyCore(key, keybits, rkb);
+        EncryptBlockRk(rkb, nr, in16, out16);
+        return 0L;
+    }
+
+    [Export("zan_hw_aes_ctr_crypt")]
+    public static long HwAesCtrCrypt(nint inPtr, long len, nint key, int keybits, nint counter16, nint outPtr) {
+        if (len < 0L || inPtr == (nint)0 || key == (nint)0 || counter16 == (nint)0 || outPtr == (nint)0) {
+            return -1L;
+        }
+        if (keybits != 128 && keybits != 192 && keybits != 256) {
+            return -1L;
+        }
+        AesRk15 rkBuf = new AesRk15();
+        nint rkb = NativeMemory.AddressOf(ref rkBuf);
+        int nr = ExpandKeyCore(key, keybits, rkb);
+        AesCtrRkCore(rkb, nr, inPtr, len, counter16, outPtr);
+        return len;
+    }
+
+    // ---- Low-level AES round & 128-bit vector primitives ----
+
+    [Export("zan_hw_aes_encrypt")]
+    public static void HwAesEncrypt(nint val, nint key, nint outPtr) {
+        if (val == (nint)0 || key == (nint)0 || outPtr == (nint)0) {
+            return;
+        }
+        AesBlock16 stBuf = new AesBlock16();
+        nint st = NativeMemory.AddressOf(ref stBuf);
+        Copy16(st, val);
+        SubBytes16Core(st, 0);
+        ShiftRows16(st);
+        MixColumns16(st);
+        Xor16(outPtr, st, key);
+    }
+
+    [Export("zan_hw_aes_encrypt_last")]
+    public static void HwAesEncryptLast(nint val, nint key, nint outPtr) {
+        if (val == (nint)0 || key == (nint)0 || outPtr == (nint)0) {
+            return;
+        }
+        AesBlock16 stBuf = new AesBlock16();
+        nint st = NativeMemory.AddressOf(ref stBuf);
+        Copy16(st, val);
+        SubBytes16Core(st, 0);
+        ShiftRows16(st);
+        Xor16(outPtr, st, key);
+    }
+
+    [Export("zan_hw_aes_decrypt")]
+    public static void HwAesDecrypt(nint val, nint key, nint outPtr) {
+        if (val == (nint)0 || key == (nint)0 || outPtr == (nint)0) {
+            return;
+        }
+        AesBlock16 stBuf = new AesBlock16();
+        nint st = NativeMemory.AddressOf(ref stBuf);
+        Copy16(st, val);
+        InvSubBytes16(st);
+        InvShiftRows16(st);
+        InvMixColumns16(st);
+        Xor16(outPtr, st, key);
+    }
+
+    [Export("zan_hw_aes_decrypt_last")]
+    public static void HwAesDecryptLast(nint val, nint key, nint outPtr) {
+        if (val == (nint)0 || key == (nint)0 || outPtr == (nint)0) {
+            return;
+        }
+        AesBlock16 stBuf = new AesBlock16();
+        nint st = NativeMemory.AddressOf(ref stBuf);
+        Copy16(st, val);
+        InvSubBytes16(st);
+        InvShiftRows16(st);
+        Xor16(outPtr, st, key);
+    }
+
+    [Export("zan_hw_aes_keygenassist")]
+    public static void HwAesKeygenAssist(nint val, byte rcon, nint outPtr) {
+        if (val == (nint)0 || outPtr == (nint)0) {
+            return;
+        }
+        AesBlock16 sBuf = new AesBlock16();
+        nint sb = NativeMemory.AddressOf(ref sBuf);
+        Copy16(sb, val);
+        SubBytes16Core(sb, 0);
+
+        byte b4 = NativeMemory.AsRef<byte>(sb + (nint)4);
+        byte b5 = NativeMemory.AsRef<byte>(sb + (nint)5);
+        byte b6 = NativeMemory.AsRef<byte>(sb + (nint)6);
+        byte b7 = NativeMemory.AsRef<byte>(sb + (nint)7);
+        byte b12 = NativeMemory.AsRef<byte>(sb + (nint)12);
+        byte b13 = NativeMemory.AsRef<byte>(sb + (nint)13);
+        byte b14 = NativeMemory.AsRef<byte>(sb + (nint)14);
+        byte b15 = NativeMemory.AsRef<byte>(sb + (nint)15);
+
+        NativeMemory.AsRef<byte>(outPtr) = b4;
+        NativeMemory.AsRef<byte>(outPtr + (nint)1) = b5;
+        NativeMemory.AsRef<byte>(outPtr + (nint)2) = b6;
+        NativeMemory.AsRef<byte>(outPtr + (nint)3) = b7;
+
+        NativeMemory.AsRef<byte>(outPtr + (nint)4) = (byte)(b5 ^ rcon);
+        NativeMemory.AsRef<byte>(outPtr + (nint)5) = b6;
+        NativeMemory.AsRef<byte>(outPtr + (nint)6) = b7;
+        NativeMemory.AsRef<byte>(outPtr + (nint)7) = b4;
+
+        NativeMemory.AsRef<byte>(outPtr + (nint)8) = b12;
+        NativeMemory.AsRef<byte>(outPtr + (nint)9) = b13;
+        NativeMemory.AsRef<byte>(outPtr + (nint)10) = b14;
+        NativeMemory.AsRef<byte>(outPtr + (nint)11) = b15;
+
+        NativeMemory.AsRef<byte>(outPtr + (nint)12) = (byte)(b13 ^ rcon);
+        NativeMemory.AsRef<byte>(outPtr + (nint)13) = b14;
+        NativeMemory.AsRef<byte>(outPtr + (nint)14) = b15;
+        NativeMemory.AsRef<byte>(outPtr + (nint)15) = b12;
+    }
+
+    [Export("zan_hw_aes_imc")]
+    public static void HwAesImc(nint val, nint outPtr) {
+        if (val == (nint)0 || outPtr == (nint)0) {
+            return;
+        }
+        uint w0 = InvMixColumnWord(Load32Le(val));
+        uint w1 = InvMixColumnWord(Load32Le(val + (nint)4));
+        uint w2 = InvMixColumnWord(Load32Le(val + (nint)8));
+        uint w3 = InvMixColumnWord(Load32Le(val + (nint)12));
+        Store32Le(outPtr, w0);
+        Store32Le(outPtr + (nint)4, w1);
+        Store32Le(outPtr + (nint)8, w2);
+        Store32Le(outPtr + (nint)12, w3);
+    }
+
+    [Export("zan_hw_vec128_xor")]
+    public static void HwVec128Xor(nint a, nint b, nint outPtr) {
+        if (a == (nint)0 || b == (nint)0 || outPtr == (nint)0) {
+            return;
+        }
+        Xor16(outPtr, a, b);
+    }
+
+    [Export("zan_hw_vec128_load")]
+    public static void HwVec128Load(nint addr, nint outPtr) {
+        if (addr == (nint)0 || outPtr == (nint)0) {
+            return;
+        }
+        Copy16(outPtr, addr);
+    }
+
+    [Export("zan_hw_vec128_store")]
+    public static void HwVec128Store(nint addr, nint val) {
+        if (addr == (nint)0 || val == (nint)0) {
+            return;
+        }
+        Copy16(addr, val);
+    }
+
+    // ---- Ordinary Zan FFI entry points ----
+
+    [Export("zan_hw_ffi_aes_cbc_encrypt")]
+    public static long HwFfiAesCbcEncrypt(nint dst, nint src, long size, nint key, long keybits, nint iv) {
+        return HwAesCbcEncrypt(src, size, key, (int)keybits, iv, dst);
+    }
+
+    [Export("zan_hw_ffi_aes_cbc_decrypt")]
+    public static long HwFfiAesCbcDecrypt(nint dst, nint src, long size, nint key, long keybits, nint iv) {
+        return HwAesCbcDecrypt(src, size, key, (int)keybits, iv, dst);
+    }
+
+    [Export("zan_hw_ffi_aes_ecb_block")]
+    public static long HwFfiAesEcbBlock(nint key, long keybits, nint in16, nint out16) {
+        return HwAesEcbBlock(key, (int)keybits, in16, out16);
+    }
+
+    [Export("zan_hw_ffi_aes_ctr_crypt")]
+    public static long HwFfiAesCtrCrypt(nint dst, nint src, long size, nint key, long keybits, nint counter) {
+        return HwAesCtrCrypt(src, size, key, (int)keybits, counter, dst);
+    }
+}
