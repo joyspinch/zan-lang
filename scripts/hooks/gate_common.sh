@@ -212,3 +212,21 @@ gate_check_package_deps() {
     "$_gpd_py" -I -B "$_gpd_script" --root "$_gpd_top" >&2 || return 1
     return 0
 }
+
+gate_check_stage0_c_freeze() {
+    # 2026-12-01 工程宪法：C 宿主（src/compiler/）与旧 C 运行时（src/runtime/*.c）
+    # 正式冻结，全部新能力与架构重建走纯 Zan（src/selfhost/ 与 src/runtime/zan/）。
+    # 仅阻断 gen0->gen1 自举的致命维护允许 ZAN_ALLOW_STAGE0_C=1 显式放行。
+    if [ "${ZAN_ALLOW_STAGE0_C:-0}" = "1" ]; then
+        return 0
+    fi
+    _gsf_hits="$(git diff --cached --name-only -- src/compiler src/runtime 2>/dev/null |
+        grep -E '^(src/compiler/|src/runtime/.*\.(c|h)$)' || true)"
+    if [ -n "$_gsf_hits" ]; then
+        printf '[gate] BLOCKED: src/compiler/ 与旧 C 运行时（src/runtime/*.c|*.h）已冻结。\n' >&2
+        printf '[gate] 请在纯 Zan 主干（src/selfhost/、src/runtime/zan/）落地；仅自举致命维护可设 ZAN_ALLOW_STAGE0_C=1 放行。\n' >&2
+        printf '%s\n' "$_gsf_hits" | sed 's/^/  - /' >&2
+        return 1
+    fi
+    return 0
+}

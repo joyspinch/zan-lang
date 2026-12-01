@@ -1,77 +1,113 @@
-# 对象头压缩：16+8 → 8 字节（设计提案）
+# Zan 统一对象 ABI 规范（全仓唯一二进制宪法）
 
-> **状态**：进行中（2026-11-24）。只涉及 C 宿主 zanc 的对象/字符串 ABI；自举后端
-> （`src/selfhost/irgen`）有自己的 24 字节对象头与 32 字节串头，不受影响。
-> 落地后按 WORKSPACE_CONVENTIONS 附录 §7 并入 `zan-compiler-internals` skill 并删除本文。
+> **生效范围**：纯 Zan 运行时（`src/runtime/zan/`）与纯 Zan 生产编译器（`src/selfhost/`，见 `src/selfhost/irgen/irgen_abi.zan`）。  
+> **替代说明**：本规范正式定案全仓唯一二进制布局，彻底终结自举编译器历史上的 24B 类头 / 32B `"ZNST"` 串头 / 倒置数组头 / 40B `List<T>` / 20-word 协程帧 / `_setjmp` 异常分叉；C 宿主（`src/compiler/`）与旧 C 运行时已冻结，不再跟进演进。
 
-## 1. 问题
+---
 
-两个指针字段的类 `class Node { Node l, r; }` 每个实例 40 字节：
+## 1. 类对象头（8 字节）
 
-```
-[-16] u32 空位 | [-12] u32 rc | [-8] u64 描述符指针(或 --check-leaks 站点号) | [+0] vptr | [+8] l | [+16] r
-```
-
-C 的同构节点 16 字节，binary-trees 峰值 43 MB 对 18 MB。冗余有两处：
-
-1. **vptr 槽**：类一律在 +0 留指针位（为了基类/派生类字段下标一致），可像 `Node`
-   这样整条继承树既无虚方法也无接口的类，槽里永远是 null。
-2. **头里的 8 字节描述符指针 + 4 字节空位**：描述符（析构函数、祖先名表、反射记录、
-   字段走图）是"每个运行时类型一份"的只读数据，用 32 位下标就能找到。
-
-## 2. 新布局
-
-```
-对象：  [-8] u32 rc | [-4] u32 tw        （头 8 字节，块基址 = p-8）
-        tw = bit 31 栈上提升 | bit 30 对象标记 | bit 29 前垫 8 字节 | 站点号（bit 0..28）
-        [+0] vptr —— 仅当所在继承树有多态（虚/抽象/覆写方法或接口）时才有
-字符串：[-12] u32 len | [-8] u32 rc | [-4] u32 "ZANS"   （头仍 12 字节，len 与 rc 互换）
-数组：  不变（[-32] i64 rc | [-24] magic | [-16] count | [-8] magic、秩或数组描述符指针）
+```text
+[-8..-5] u32 rc   引用计数（1..0xFFFFFFFE；0xFFFFFFFF = immortal）
+[-4..-1] u32 tw   类型/标志字（与 rc 组成 [-8] 处的 64 位"头字" hdr_word = (tw << 32) | rc）
+[+0]     vptr     仅当所在继承树存在多态（虚/抽象/覆写方法或接口）时存在，否则省略
+[+...]   fields   实例字段（按自然对齐排列）
 ```
 
-不变量：
+### `u32 tw` 位段定义（唯一不变量）
 
-- **rc 一律在 [-8]**（u32，`ZAN_RC_OFF`），对象与字符串同址同宽，通用 retain/release
-  仍不必分辨种类；`0xffffffff` = immortal。
-- **[-8] 的 u64 仍是"头字"**：对象 = `(tw<<32)|rc`，字符串 = `("ZANS"<<32)|rc`。
-  "高 32 位 == ZANS 即字符串""头字 < 0 即栈对象"两条旧判定照旧成立。
-- **对象标记**让头字互不混淆：数组头字里的描述符指针高 32 位 < 0x8000（用户态
-  地址），秩 < 4096，都没有这一位；"ZANS"与数组魔数有这一位，但解出的站点号
-  （0x1a41xxxx）远超任何程序的站点数，按表长比界即查不中。`release_dyn` 的数组
-  判定（头字 == magic 或 1..4095）也不会误中对象。
-- **站点号 → 描述符**：默认模式新增 `__zan_desc_tbl[站点号]`（0 号为 null，
-  `zan_hdr_desc`）；`--check-leaks` 模式本来就按站点号查各张站点表，只是站点号
-  从 [-8] 的 i64 挪到 tw。C 运行时（泄漏报告、GC 走图）在默认模式下经
-  `zan_rt_register_desc_table`（main 入口登记）查描述符。表在 irgen 收尾、反射成员
-  表压缩之前定型——描述符只经这张表被引用。
-- **对齐 16 的类**（i128/decimal、16 字节向量字段）：头 8 字节后 p 只保证 8 对齐，
-  这类实例在块前多垫 8 字节（站点实参带 `ZAN_OBJ_TW_PAD16`），p = 块 + 16，释放时
-  按 tw 的这一位传 p-16。栈上提升对象一律放在 16 对齐 alloca 的 +16。
-- **字符串长度挪到 [-12]**（u32，`ZAN_STR_LEN_OFF`，`zan_str_len_ptr`）；
-  `ZAN_STR_LEN_UNKNOWN` 照旧表示"超 32 位，回退 strlen"。静态字面量写成两个 i64：
-  `ZAN_STR_LIT_W0(len) = len<<32 | 0xffffffff`（首 4 字节填充写全 1，分片常量 blob
-  据此识别）、`ZAN_STR_LIT_W1 = ("ZANS"<<32)|0xffffffff`。
-- **vptr 槽按继承树决定**：`class_vptr_offset` 对"树根（最上层非 object 祖先）的
-  所有后代里有任一多态类"的类返回 1，否则 0（计划由 `class_vptr_plan_compute` 在
-  注册任何类布局前扫全部类型声明算出；`ZAN_VPTR_ALWAYS=1` 退回一律留槽）。zanc 是
-  整程序编译器，基类与派生类仍对同一字段给出同一下标。按首字比对身份的分派
-  （接口分派、object.ToString 候选链）只会在有 vptr 的对象上命中；无 vptr 对象的
-  首字是字段值，不可能等于某张 vtable 的地址，走兜底分支。
-- **--arc-guard 隔离**：释放点（返回地址）低 32 位记在 [-4]（[-8] 是失效标记）。
-- **软失败 scratch 前缀不变**：P-8 仍是 `ZAN_ARRAY_MAGIC`，其低半当 rc 读出极大值、
-  高半解出越界站点号。
+| 位段 | 掩码 | 常量 | 语义 |
+|---|---|---|---|
+| bit 31 | `0x80000000` | `OBJ_TW_STACK`（`hdr_word` bit 63 = `OBJ_STACK_FLAG`） | 栈上提升 / 免堆释放对象；`signed(hdr_word) < 0` 单分支跳过 RC 与 `free` |
+| bit 30 | `0x40000000` | `OBJ_TW_MARK` | 类对象标记（恒为 1），与数组描述符指针 / 秩区分 |
+| bit 29 | `0x20000000` | `OBJ_TW_PAD16` | 16 字节对齐类（含 `i128`/`decimal`/SIMD 字段）；头前额外垫 8B，块基址 = `p - 16` |
+| bit 28 | `0x10000000` | `OBJ_TW_NON_ATOMIC` | S16 线程局部非原子 RC：置位时 `retain`/`release` 走非原子加减，跨线程逃逸时清零升级原子 |
+| bit 27 | `0x08000000` | `OBJ_TW_HAS_WEAK` | 单对象弱引用标志：首次挂弱引用时原子置位；析构归零时为 0 直接跳过全局弱引用表 |
+| bit 26 | `0x04000000` | `OBJ_TW_IMMORTAL` | 永生堆/只读对象标记（免 RC 与释放） |
+| bit 25..24 | `0x03000000` | `OBJ_TW_RESERVED_MASK` | 保留位（恒为 0）。因 `"ZANS"`（`0x5A414E53`）与 `STRLIT_TAG`（`0xDA414E53`）的 bit 25 均为 1，**数学保证任何合法类对象头字永不与字符串标签碰撞** |
+| bit 23..0 | `0x00FFFFFF` | `OBJ_TW_SITE_MASK` | 24 位类型/分配站点号（`1..16,777,215`），查 `__zan_desc_tbl[site_id]` 取析构/反射/字段走图元数据 |
 
-## 3. 代价
+---
 
-- 读描述符多一次查表（`release_dyn`、`is/as`、`GetType`、泄漏/GC 走图），都不在
-  分配/retain/release 快路径上；虚调用不变（vptr 仍在 +0）。
-- 字符串长度探测多一次 4 字节读（长度在 [-12]、标签在 [-4]，同一缓存行）。
-- 跨映像（两个 Zan 动态库互传对象）时站点号只在各自映像内有效——与此前描述符
-  指针可跨映像不同；当前没有这种用法，记作限制。
+## 2. 字符串头（堆串 12B + 静态字面量 8B 紧凑头）
 
-## 4. 落地顺序
+两种字符串共享统一判别式：`((hdr_word >> 32) & 0x7FFFFFFF) == 0x5A414E53`（单条位与+比较）。
 
-1. vptr 槽按继承树条件化（Node 40 → 32 字节）。
-2. 字符串 rc/len 互换 + 对象头 8 字节 + tw=站点号（C 运行时、embed、优化器栈提升、
-   分片常量 blob 同步）（Node 32 → 24 字节）。
-3. 量 `_scratch/bench_suite`（trees 目标 ≤ 1.6× C 内存，时间不退）。
+### 2.1 堆字符串（12 字节头，虚基址 `p - 16`）
+
+```text
+[-12..-9] u32 len   UTF-8 字节长度（0x54524D47 "TRMG" 表示超 32 位回退 strlen）
+[-8..-5]  u32 rc    引用计数（与类对象同址同宽，通用 retain/release 无需先分流）
+[-4..-1]  u32 tag   0x5A414E53 ("ZANS")
+[+0..]    utf8+'\0' 负载（8 字节对齐；串页分配器排在 4 mod 8 处，绝不读写 [-16..-13]）
+```
+
+### 2.2 紧凑静态字符串字面量（8 字节头，`.rdata` 减半）
+
+```text
+[-8..-5]  u32 len   UTF-8 字节长度（直接与 tag 同一次 8B 加载读出，省去二次访存）
+[-4..-1]  u32 tag   0xDA414E53 (STRLIT_TAG = "ZANS" | 0x80000000)
+[+0..]    utf8+'\0' 负载（8 字节对齐）
+```
+
+核心收益：
+1. **单分支零开销免 RC**：`STRLIT_TAG` 的 bit 31 = 1（即 `hdr_word` bit 63 = 1），在通用 `retain`/`release` 入口与栈对象共享同一条 `signed(hdr_word) < 0` 跳过分支，永不写 `.rdata`。
+2. **`.rdata` 头开销砍半**：从历史 16B（`W0 + W1`）降至 8B，大型 GUI / IDE 程序 `.rdata` 直降 100~200 KB。
+3. **`O(1)` 读长度零二次访存**：`DictStrLenFast` 单次读 `[-8]` 即可直接取 `(uint)hdr_word` 作为长度。
+
+---
+
+## 3. 数组头（32 字节唯一布局）
+
+```text
+[-32..-25] i64 rc       引用计数
+[-24..-17] u64 magic    0x005A414E41525243 ("ZANARRC")
+[-16..-9]  i64 count    元素总数
+[-8..-1]   u64 meta     0x5A414E4152524159 ("ZANARRAY")、多维秩 (1..4095) 或数组描述符指针
+[+0..]     elements     连续元素数据（16 字节对齐）
+```
+
+纯 Zan 编译器新后端严格采用此布局，废除旧自举 `[-32]`/`[-24]` 倒置布局。
+
+---
+
+## 4. 值类型 `struct` 与 `List<T>` 布局
+
+- **值类型 `struct`**：默认**无装箱** LLVM 聚合体，按值驻留栈帧、寄存器或宿主对象/数组内联字段（废除旧自举堆装箱 `%Name*` + 深拷贝）；仅在装箱至 `object` 或接口时分配薄类包装（标准 8B 类头 + 内联值载荷）。
+- **`List<T>`**：标准 8B 类头 + 32B 载荷（`+0 data ptr`、`+8 count`、`+16 cap`、`+24 elem/meta`），与纯 Zan 运行时字段走图一致（废除旧自举 40B 布局）。
+
+---
+
+## 5. 协程帧头与零开销异常契约
+
+### 5.1 协程帧（16B 池前缀 + 标准帧头）
+
+```text
+[-16..-13] u32 magic      0x5A434F46 ("ZCOF")
+[-12..-9]  u32 cls_flags  size class | bit 31 (TRACKED)
+[-8..-1]   u64 reserved   对齐填充
+[+0]       i64 sched
+[+8]       ptr sched_step
+[+16]      i32 state
+[+20]      i32 done
+[+24]      ptr awaiter
+[+32]      ptr awaiter_step
+[+40]      i64 result
+[+48]      ptr cleanup
+[+56]      i32 hcount     (+4B pad)
+[+64]      ptr self_step
+[+72]      ptr exc
+[+80]      ptr exc_tid
+[+88]      i32 exc_owned
+[+92]      i32 cancel_flag
+[+104]     ptr discard_hook
+[+112..]   spilled locals 仅跨 await 挂起点存活的局部变量
+```
+
+新自举后端直接发射此结构体并与 `src/runtime/zan/io/rt_io_sched.zan`、`src/runtime/zan/timer/rt_timer_task.zan` 无缝链接（废除旧自举 20-word 扁平数组）。
+
+### 5.2 异常处理 ABI（零开销表驱动）
+
+- **唯一机制**：LLVM `invoke` + `landingpad` / Windows SEH `catchswitch`+`catchpad`+`cleanuppad`（零正常路径分支、零栈帧破坏、允许完整 SROA/寄存器分配）。
+- **彻底废除**：旧自举的 `_setjmp`/`longjmp`、`40B @zlocal_arm` 堆链表与 `volatile alloca`。
+- **异常对象**：普通托管类实例（8B 标准类头），通过零开销 unwind 传至 `catch` 或协程帧 `exc` 槽，离开作用域由标准 ARC 释放。

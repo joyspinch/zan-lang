@@ -2,7 +2,7 @@
 
 > 维护原则：本清单只记当前欠账（未修缺陷与未开工任务）；闭账即移出台账，结论、测试证据与过程由 git 历史承担。**编号稳定不复用**（本重置自 `B-ID228` 起顺延）。
 >
-> **2026-12-01 战略重置（全仓深度审计定案）**：移出并归档历史分散台账（`B-ID170`~`B-ID227`，完整历史留存 git）；同日闭账移出 `B-ID228`（OHOS `zan_gui_present` GPU 直呈/回读修复与自举 `LinkExe` 非 MSVC `--icf=safe -O2 -s` 补齐）。即日起执行四大不可动摇的工程宪法：
+> **2026-12-01 战略重置（全仓深度审计定案）**：移出并归档历史分散台账（`B-ID170`~`B-ID227`，完整历史留存 git）；同日闭账移出 `B-ID228`（OHOS `zan_gui_present` GPU 直呈/回读修复与自举 `LinkExe` 非 MSVC `--icf=safe -O2 -s` 补齐）、`B-ID231`（全仓唯一纯 Zan 对象/8B 静态串/数组/协程帧 ABI 定案 + `src/runtime/zan/` 落地 + `src/selfhost/irgen/irgen_abi.zan` + `pre-commit` C 宿主/旧 C 运行时硬锁）。即日起执行四大不可动摇的工程宪法：
 > 1. **C 宿主正式冻结（`src/compiler/`）**：进入严格只读维护态，**禁止新增任何语法、标准特性、包钩子或新优化**，仅保留修复阻断 `gen0 -> gen1` 自举编译致命缺陷的最小维护；全部新能力与架构重建均以纯 Zan 自举编译器（`src/selfhost/`）为唯一主干，待自举达标后正式归档删除 `src/compiler/`。
 > 2. **跨平台一等公民**：**Tier 1** = Windows (x64/arm64) + macOS (arm64/x64) + Linux (x64/arm64)；**Tier 2** = Android (arm64) + iOS (arm64) + OHOS (arm64/x64) + WASM/WebGL2。所有核心改建不得以“仅 Windows 通过”验收。
 > 3. **AI 时代高性能商用红线**：`--publish` 体积门（CLI ≤ 20 KB、最小 HTTP ≤ 500 KB、最小 GUI ≤ 1.5 MB、IDE ≤ 3.5 MB）、性能门（HTTP 热路径 0 临时分配 / 对标 Go & Kestrel、2D 1,000 控件 < 4 ms 且 0 `glReadPixels`、3D 1,000 物体每帧托管分配 = 0 B）、正确性门（`zan check` 零泄漏 + `ZAN_STANDARD` S1~S33 机器可证明闭环）。
@@ -27,7 +27,6 @@
 
 ## 批次 2 · Layer 0 唯一宪法地基（根修·解锁全仓，最优先）
 
-- [ ] B-ID231 〔根修·解锁 B-ID234~240〕唯一统一对象 ABI v2 定案（`src/common/zan_abi.h` + `docs/OBJECT_LAYOUT.md`）：① 8B 类对象头 `u32 tw`（`[-4]`）将过剩的 29 位 `site_id` 缩至 24 位（1,677 万站点），腾出 5 个硬标志位：`NON_ATOMIC_RC`（S16）、`HAS_WEAK`（消灭任意 1 个 weak 拖慢全进程释放的退化悬崖）、`IMMORTAL`、`STACK_FLAG`、`PAD16`；② 静态字符串字面量头从 16B（`ZAN_STR_LIT_W0/W1`）压缩至 8B（大型程序 `.rdata` 立降 100~200 KB）；③ 锁定全仓唯一数组头、值类型 `struct` 布局、协程帧布局与零开销 LandingPad 异常契约，作为纯 Zan 自举后端与 Pure-Zan 运行时的唯一二进制宪法。
 - [ ] B-ID232 〔根修·解锁 B-ID238/244/247〕包依赖图、命名空间归位与编译器脱钩：① 全仓 `zan.pkg` 强制显式 `dependencies` 字段，将 `zan-pm` 贪心拷树升级为内容寻址全局存储 + 回溯式依赖求解；② 彻底合并消除 `System.IO`/`System.Text`/`System.Diagnostics` 跨 `stdlib/` 与 `packages/` 同名撕裂，纠正 `Zan.Mvc`（`Zan.Web`）与 `Zan.Web`（`System.Web`）命名空间倒挂及 3 处 `Window` 同名碰撞，强制 `包名 = 根目录 = 命名空间前缀`；③ 清除编译器内所有业务框架特权钩子（`PropSpec`/`DocWireRelay`/`[Table]`/`*Controller`/`*Dao`/`this.<Name> -> <Name>Dao`/`Gui.Binding`/`zan.pkg catalog`），改由通用语言特性承接。
 - [ ] B-ID233 〔根修·解锁 B-ID244/246〕`--publish` 发布体积底座收口：① 斩断全局反射元数据投毒链（禁止任意 `object.GetType()` 置位全程序 `refl_site_all` 与任意 `CreateInstance()` 生成全程序构造 Thunk，废除 `On[A-Z]*` 无差别保活，改为显式 `[Reflectable]` opt-in + 精确站点投影）；② `--publish` 默认剥离 `runtimeChecks` 的 `.zan` 源文件路径与报错常量串（保留显式 `--runtime-checks` 开关）；③ 拆散 `System.Web.WebApp` 巨石构造器（Sessions/RateLimiter/LockManager/ServerMetrics/RequestProfiler/LlmsTxt/Sitemap/TLS/HTTP2 全部改为按需中间件扩展注册）；④ 为 `libsqlite3.a`（1.76 MB）提供按需精简 profile（默认关闭未用 FTS5/RTREE）。
 
