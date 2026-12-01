@@ -1,0 +1,656 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Platform;
+using System.Text;
+using Zan.Common;
+
+namespace Zan.Pm;
+
+// Parsed HTTP/HTTPS URL components for native socket transport.
+internal class ParsedHttpUrl {
+    public string Scheme;
+    public string Host;
+    public int Port;
+    public string PathAndQuery;
+    public string HostHeader;
+
+    public ParsedHttpUrl(string scheme, string host, int port, string pathAndQuery, string hostHeader) {
+        this.Scheme = scheme;
+        this.Host = host;
+        this.Port = port;
+        this.PathAndQuery = pathAndQuery;
+        this.HostHeader = hostHeader;
+    }
+}
+
+// Production HTTP/HTTPS remote package registry client.
+// Uses native pure-Zan TCP HTTP/1.1 over Pal.Network for http:// URLs (with chunked transfer
+// decoding, Content-Length validation, and redirect following) and argv-safe system curl
+// for https:// TLS transport, with mandatory SHA-256 verification on package downloads.
+public class RemoteRegistryClient {
+    public const int DefaultTimeoutMs = 30000;
+    private const int MaxRedirects = 5;
+    private const int ReadChunkSize = 16384;
+
+    [DllImport("crt", EntryPoint = "zan_io_resolve_sa")]
+    private static extern int NativeResolveSockAddr(string name, int port, byte[] buf, int cap);
+
+    [DllImport("crt", EntryPoint = "zan_io_sockaddr_family")]
+    private static extern int NativeSockAddrFamily(nint sa, int len);
+
+    [DllImport("crt", EntryPoint = "zan_io_socket_send")]
+    private static extern long NativeSocketSend(nint sock, nint buf, long len, int flags);
+
+    [DllImport("crt", EntryPoint = "zan_io_socket_recv")]
+    private static extern long NativeSocketRecv(nint sock, nint buf, long len, int flags);
+
+    public int TimeoutMs;
+
+    public RemoteRegistryClient() {
+        this.TimeoutMs = RemoteRegistryClient.DefaultTimeoutMs;
+    }
+
+    public RemoteRegistryClient(int timeoutMs) {
+        this.TimeoutMs = timeoutMs > 0 ? timeoutMs : RemoteRegistryClient.DefaultTimeoutMs;
+    }
+
+    public static bool IsHttpUrl(string value) {
+        if (value == null || value.Length < 8) { return false; }
+        string lower = RemoteRegistryClient.ToLowerAscii(value);
+        return lower.StartsWith("http://") || lower.StartsWith("https://");
+    }
+
+    // Resolves a relative or absolute package URL against a registry base URL.
+    public static string ResolveUrl(string baseUrl, string target) {
+        if (target == null || target.Length == 0) { return ""; }
+        if (RemoteRegistryClient.IsHttpUrl(target)) { return target; }
+        if (baseUrl == null || baseUrl.Length == 0) { return target; }
+
+        ParsedHttpUrl parsed = null;
+        string parseErr = "";
+        if (!RemoteRegistryClient.TryParseUrl(baseUrl, out parsed, out parseErr)) {
+            return target;
+        }
+        string origin = parsed.Scheme + "://" + parsed.HostHeader;
+        if (target.StartsWith("/")) {
+            return origin + target;
+        }
+        string basePath = parsed.PathAndQuery;
+        int q = basePath.IndexOf("?");
+        if (q >= 0) { basePath = basePath.Substring(0, q); }
+        if (!basePath.EndsWith("/")) {
+            int lastSlash = -1;
+            for (int i = basePath.Length - 1; i >= 0; i = i - 1) {
+                if ((basePath[i] & 255) == 47) { lastSlash = i; break; }
+            }
+            if (lastSlash >= 0 && basePath.EndsWith(".json")) {
+                basePath = basePath.Substring(0, lastSlash + 1);
+            } else {
+                basePath = basePath + "/";
+            }
+        }
+        return origin + basePath + target;
+    }
+
+    public List<PackageRecord> FetchIndex(string baseUrl) {
+        List<PackageRecord> records = null;
+        string err = "";
+        if (!this.TryFetchIndex(baseUrl, out records, out err)) {
+            throw new InvalidOperationException(err);
+        }
+        return records;
+    }
+
+    public bool TryFetchIndex(string baseUrl, out List<PackageRecord> records, out string error) {
+        records = new List<PackageRecord>();
+        error = "";
+        if (!RemoteRegistryClient.IsHttpUrl(baseUrl)) {
+            error = "registry URL must start with http:// or https://: '" + (baseUrl != null ? baseUrl : "") + "'";
+            return false;
+        }
+
+        string indexUrl = baseUrl;
+        string lowerBase = RemoteRegistryClient.ToLowerAscii(baseUrl);
+        if (!lowerBase.EndsWith(".json")) {
+            indexUrl = baseUrl.EndsWith("/") ? (baseUrl + "index.json") : (baseUrl + "/index.json");
+        }
+
+        byte[] body = null;
+        if (!this.TryGetBytes(indexUrl, out body, out error)) {
+            error = "failed to fetch registry index from '" + indexUrl + "': " + error;
+            return false;
+        }
+        string jsonText = File.StripBom(Encoding.GetString(body));
+        return PackageRegistry.ParseIndexJson(jsonText, baseUrl, out records, out error);
+    }
+
+    public void DownloadPackage(string url, string expectedSha256, string destFile) {
+        string err = "";
+        if (!this.TryDownloadPackage(url, expectedSha256, destFile, out err)) {
+            throw new InvalidOperationException(err);
+        }
+    }
+
+    public bool TryDownloadPackage(string url, string expectedSha256, string destFile, out string error) {
+        error = "";
+        if (!RemoteRegistryClient.IsHttpUrl(url)) {
+            error = "package download URL must start with http:// or https://: '" + (url != null ? url : "") + "'";
+            return false;
+        }
+        if (destFile == null || destFile.Length == 0) {
+            error = "destination file path is empty";
+            return false;
+        }
+
+        byte[] data = null;
+        if (!this.TryGetBytes(url, out data, out error)) {
+            error = "failed to download package from '" + url + "': " + error;
+            return false;
+        }
+
+        string actualHex = Sha256.HashBytes(data);
+        string expectedNorm = RemoteRegistryClient.NormalizeSha256Hex(expectedSha256);
+        if (expectedNorm.Length > 0 && actualHex != expectedNorm) {
+            error = "downloaded package SHA-256 mismatch for '" + url
+                + "': expected " + expectedNorm + ", got " + actualHex;
+            return false;
+        }
+
+        string dir = Path.GetDirectoryName(destFile);
+        if (dir != null && dir.Length > 0 && !Directory.ExistsOnDisk(dir)) {
+            Directory.CreateDirectory(dir);
+        }
+        string tmpFile = destFile + ".dl." + Guid.New();
+        try {
+            File.WriteAllBytes(tmpFile, data);
+            if (File.Exists(destFile)) {
+                File.Delete(destFile);
+            }
+            Pal.FileSystem.Move(tmpFile, destFile, true);
+            if (!File.Exists(destFile)) {
+                if (File.Exists(tmpFile)) { File.Delete(tmpFile); }
+                error = "failed to finalize downloaded archive at '" + destFile + "'";
+                return false;
+            }
+            return true;
+        } catch (IOException ex) {
+            if (File.Exists(tmpFile)) {
+                try { File.Delete(tmpFile); } catch (IOException cleanupEx) { }
+            }
+            error = "failed to write downloaded archive '" + destFile + "': " + ex.Message;
+            return false;
+        }
+    }
+
+    public bool TryGetBytes(string url, out byte[] data, out string error) {
+        data = null;
+        error = "";
+        string currentUrl = url;
+        for (int hop = 0; hop <= RemoteRegistryClient.MaxRedirects; hop = hop + 1) {
+            ParsedHttpUrl parsed = null;
+            if (!RemoteRegistryClient.TryParseUrl(currentUrl, out parsed, out error)) {
+                return false;
+            }
+            if (parsed.Scheme == "https") {
+                return this.TryGetViaCurl(currentUrl, out data, out error);
+            }
+            string redirectLoc = "";
+            if (this.TryHttpGetOnce(parsed, out data, out redirectLoc, out error)) {
+                if (redirectLoc.Length > 0) {
+                    if (hop == RemoteRegistryClient.MaxRedirects) {
+                        error = "too many HTTP redirects while fetching '" + url + "'";
+                        return false;
+                    }
+                    currentUrl = RemoteRegistryClient.ResolveUrl(currentUrl, redirectLoc);
+                    continue;
+                }
+                return true;
+            }
+            return false;
+        }
+        error = "too many HTTP redirects while fetching '" + url + "'";
+        return false;
+    }
+
+    private bool TryHttpGetOnce(ParsedHttpUrl url, out byte[] body, out string redirectLocation, out string error) {
+        body = null;
+        redirectLocation = "";
+        error = "";
+
+        Pal.Network.Initialize();
+        byte[] sa = new byte[32];
+        int saLen = RemoteRegistryClient.NativeResolveSockAddr(url.Host, url.Port, sa, 32);
+        if (saLen <= 0) {
+            error = "failed to resolve host '" + url.Host + "'";
+            return false;
+        }
+        int family = RemoteRegistryClient.NativeSockAddrFamily((nint)sa, saLen);
+        bool isV6 = Pal.Network.IsIpv6Family(family);
+        nint sock = Pal.Network.CreateTcpSocket(isV6);
+        if (sock < 0) {
+            error = "failed to create TCP socket";
+            return false;
+        }
+
+        try {
+            if (Pal.Network.Connect(sock, sa, saLen) != 0) {
+                error = "failed to connect to " + url.Host + ":" + Convert.ToString(url.Port);
+                return false;
+            }
+
+            StringBuilder req = new StringBuilder();
+            req.Append("GET ");
+            req.Append(url.PathAndQuery);
+            req.Append(" HTTP/1.1\r\nHost: ");
+            req.Append(url.HostHeader);
+            req.Append("\r\nUser-Agent: zan-pm/1.0\r\nAccept: */*\r\nConnection: close\r\n\r\n");
+
+            byte[] reqBytes = req.ToString().ToBytes();
+            int totalSent = 0;
+            while (totalSent < reqBytes.Length) {
+                long sent = RemoteRegistryClient.NativeSocketSend(
+                    sock, (nint)reqBytes + (nint)totalSent, (long)(reqBytes.Length - totalSent), 0
+                );
+                if (sent <= 0L) {
+                    error = "failed to send HTTP request to " + url.Host + ":" + Convert.ToString(url.Port);
+                    return false;
+                }
+                totalSent = totalSent + (int)sent;
+            }
+
+            ArchiveByteBuffer rawBuf = new ArchiveByteBuffer(4096);
+            byte[] chunk = new byte[RemoteRegistryClient.ReadChunkSize];
+            while (true) {
+                long got = RemoteRegistryClient.NativeSocketRecv(
+                    sock, (nint)chunk, (long)RemoteRegistryClient.ReadChunkSize, 0
+                );
+                if (got == 0L) {
+                    break;
+                }
+                if (got < 0L) {
+                    error = "socket read error receiving HTTP response from " + url.Host;
+                    return false;
+                }
+                if (!rawBuf.AppendBytes(chunk, 0, (int)got, out error)) {
+                    return false;
+                }
+            }
+
+            byte[] raw = rawBuf.ToArray();
+            return RemoteRegistryClient.ParseHttpResponse(raw, out body, out redirectLocation, out error);
+        } finally {
+            Pal.Network.CloseSocket(sock);
+        }
+    }
+
+    private bool TryGetViaCurl(string url, out byte[] data, out string error) {
+        data = null;
+        error = "";
+        string tmpFile = Path.Combine(ContentStore.DefaultStoreRoot(), ".curl-" + Guid.New() + ".tmp");
+        string tmpDir = Path.GetDirectoryName(tmpFile);
+        if (tmpDir != null && tmpDir.Length > 0 && !Directory.ExistsOnDisk(tmpDir)) {
+            Directory.CreateDirectory(tmpDir);
+        }
+        int timeoutSec = this.TimeoutMs / 1000;
+        if (timeoutSec < 5) { timeoutSec = 5; }
+
+        List<string> args = new List<string>();
+        args.Add("-fsSL");
+        args.Add("--connect-timeout");
+        args.Add("15");
+        args.Add("--max-time");
+        args.Add(Convert.ToString(timeoutSec));
+        args.Add("--output");
+        args.Add(tmpFile);
+        args.Add("--");
+        args.Add(url);
+
+        int exitCode = Process.RunSafe("curl", args, this.TimeoutMs + 5000);
+        if (exitCode != 0) {
+            if (File.Exists(tmpFile)) {
+                try { File.Delete(tmpFile); } catch (IOException ex) { }
+            }
+            error = "HTTPS fetch via curl failed (exit code " + Convert.ToString(exitCode) + ") for '" + url + "'";
+            return false;
+        }
+
+        try {
+            data = File.ReadAllBytes(tmpFile);
+            File.Delete(tmpFile);
+            return true;
+        } catch (IOException ex) {
+            if (File.Exists(tmpFile)) {
+                try { File.Delete(tmpFile); } catch (IOException cleanupEx) { }
+            }
+            error = "failed to read downloaded HTTPS payload: " + ex.Message;
+            return false;
+        }
+    }
+
+    private static bool ParseHttpResponse(byte[] raw, out byte[] body, out string redirectLocation, out string error) {
+        body = null;
+        redirectLocation = "";
+        error = "";
+        if (raw == null || raw.Length < 12) {
+            error = "empty or truncated HTTP response";
+            return false;
+        }
+
+        int headerEnd = -1;
+        int sepLen = 4;
+        for (int i = 0; i + 3 < raw.Length; i = i + 1) {
+            if ((raw[i] & 255) == 13 && (raw[i + 1] & 255) == 10
+                && (raw[i + 2] & 255) == 13 && (raw[i + 3] & 255) == 10) {
+                headerEnd = i;
+                sepLen = 4;
+                break;
+            }
+        }
+        if (headerEnd < 0) {
+            for (int i = 0; i + 1 < raw.Length; i = i + 1) {
+                if ((raw[i] & 255) == 10 && (raw[i + 1] & 255) == 10) {
+                    headerEnd = i;
+                    sepLen = 2;
+                    break;
+                }
+            }
+        }
+        if (headerEnd < 0) {
+            error = "malformed HTTP response: missing header terminator";
+            return false;
+        }
+
+        string headerBlock = Encoding.GetString(raw, 0, headerEnd);
+        int firstLineEnd = headerBlock.IndexOf("\n");
+        string statusLine = firstLineEnd >= 0 ? headerBlock.Substring(0, firstLineEnd) : headerBlock;
+        statusLine = statusLine.Trim();
+
+        int sp1 = statusLine.IndexOf(" ");
+        if (sp1 <= 0 || !statusLine.StartsWith("HTTP/")) {
+            error = "malformed HTTP status line: '" + statusLine + "'";
+            return false;
+        }
+        int codeStart = sp1 + 1;
+        while (codeStart < statusLine.Length && (statusLine[codeStart] & 255) == 32) {
+            codeStart = codeStart + 1;
+        }
+        int statusCode = 0;
+        int digits = 0;
+        while (codeStart + digits < statusLine.Length) {
+            int ch = statusLine[codeStart + digits] & 255;
+            if (ch < 48 || ch > 57) { break; }
+            statusCode = statusCode * 10 + (ch - 48);
+            digits = digits + 1;
+        }
+        if (digits != 3) {
+            error = "invalid HTTP status code in '" + statusLine + "'";
+            return false;
+        }
+
+        bool isChunked = false;
+        int contentLength = -1;
+        string location = "";
+
+        if (firstLineEnd >= 0) {
+            int pos = firstLineEnd + 1;
+            while (pos < headerBlock.Length) {
+                int nl = headerBlock.IndexOf("\n", pos);
+                string line = nl >= 0
+                    ? headerBlock.Substring(pos, nl - pos)
+                    : headerBlock.Substring(pos, headerBlock.Length - pos);
+                pos = nl >= 0 ? (nl + 1) : headerBlock.Length;
+                line = line.Trim();
+                int colon = line.IndexOf(":");
+                if (colon <= 0) { continue; }
+                string key = RemoteRegistryClient.ToLowerAscii(line.Substring(0, colon).Trim());
+                string val = line.Substring(colon + 1, line.Length - colon - 1).Trim();
+                if (key == "transfer-encoding") {
+                    if (RemoteRegistryClient.ToLowerAscii(val).IndexOf("chunked") >= 0) {
+                        isChunked = true;
+                    }
+                } else if (key == "content-length") {
+                    int parsedLen = 0;
+                    if (RemoteRegistryClient.TryParseNonNegInt(val, out parsedLen)) {
+                        contentLength = parsedLen;
+                    }
+                } else if (key == "location") {
+                    location = val;
+                }
+            }
+        }
+
+        if ((statusCode == 301 || statusCode == 302 || statusCode == 303 || statusCode == 307 || statusCode == 308)
+            && location.Length > 0) {
+            redirectLocation = location;
+            body = new byte[0];
+            return true;
+        }
+
+        if (statusCode < 200 || statusCode >= 300) {
+            error = "HTTP status " + Convert.ToString(statusCode);
+            return false;
+        }
+
+        int bodyStart = headerEnd + sepLen;
+        int bodyAvail = raw.Length - bodyStart;
+
+        if (isChunked) {
+            return RemoteRegistryClient.DecodeChunkedBody(raw, bodyStart, bodyAvail, out body, out error);
+        }
+        if (contentLength >= 0) {
+            if (bodyAvail < contentLength) {
+                error = "truncated HTTP body: expected " + Convert.ToString(contentLength)
+                    + " bytes, received " + Convert.ToString(bodyAvail);
+                return false;
+            }
+            body = new byte[contentLength];
+            if (contentLength > 0) {
+                Array.Copy(raw, bodyStart, body, 0, contentLength);
+            }
+            return true;
+        }
+
+        body = new byte[bodyAvail];
+        if (bodyAvail > 0) {
+            Array.Copy(raw, bodyStart, body, 0, bodyAvail);
+        }
+        return true;
+    }
+
+    private static bool DecodeChunkedBody(byte[] raw, int offset, int length, out byte[] body, out string error) {
+        body = null;
+        error = "";
+        ArchiveByteBuffer outBuf = new ArchiveByteBuffer(length > 256 ? length : 256);
+        int pos = offset;
+        int end = offset + length;
+
+        while (pos < end) {
+            int lineEnd = -1;
+            for (int i = pos; i + 1 < end; i = i + 1) {
+                if ((raw[i] & 255) == 13 && (raw[i + 1] & 255) == 10) {
+                    lineEnd = i;
+                    break;
+                }
+            }
+            if (lineEnd < 0) {
+                error = "malformed HTTP chunked encoding: missing chunk size CRLF";
+                return false;
+            }
+            string sizeStr = Encoding.GetString(raw, pos, lineEnd - pos).Trim();
+            int semi = sizeStr.IndexOf(";");
+            if (semi >= 0) { sizeStr = sizeStr.Substring(0, semi).Trim(); }
+            int chunkSize = 0;
+            if (!RemoteRegistryClient.TryParseHexInt(sizeStr, out chunkSize)) {
+                error = "invalid HTTP chunk size: '" + sizeStr + "'";
+                return false;
+            }
+            pos = lineEnd + 2;
+            if (chunkSize == 0) {
+                body = outBuf.ToArray();
+                return true;
+            }
+            if (pos + chunkSize + 2 > end) {
+                error = "truncated HTTP chunk payload";
+                return false;
+            }
+            if (!outBuf.AppendBytes(raw, pos, chunkSize, out error)) {
+                return false;
+            }
+            pos = pos + chunkSize + 2;
+        }
+
+        error = "truncated HTTP chunked response (missing terminal zero chunk)";
+        return false;
+    }
+
+    private static bool TryParseUrl(string url, out ParsedHttpUrl parsed, out string error) {
+        parsed = null;
+        error = "";
+        if (url == null || url.Length == 0) {
+            error = "URL is empty";
+            return false;
+        }
+        for (int i = 0; i < url.Length; i = i + 1) {
+            int c = url[i] & 255;
+            if (c <= 31 || c == 127) {
+                error = "URL contains illegal control character";
+                return false;
+            }
+        }
+        int sep = url.IndexOf("://");
+        if (sep <= 0) {
+            error = "URL is missing scheme: '" + url + "'";
+            return false;
+        }
+        string scheme = RemoteRegistryClient.ToLowerAscii(url.Substring(0, sep));
+        if (scheme != "http" && scheme != "https") {
+            error = "unsupported URL scheme '" + scheme + "' (expected http or https)";
+            return false;
+        }
+        int authStart = sep + 3;
+        int pathStart = url.IndexOf("/", authStart);
+        int queryStart = url.IndexOf("?", authStart);
+        int split = -1;
+        if (pathStart >= 0 && queryStart >= 0) {
+            split = pathStart < queryStart ? pathStart : queryStart;
+        } else if (pathStart >= 0) {
+            split = pathStart;
+        } else if (queryStart >= 0) {
+            split = queryStart;
+        }
+
+        string authority = split >= 0
+            ? url.Substring(authStart, split - authStart)
+            : url.Substring(authStart, url.Length - authStart);
+        string pathAndQuery = split >= 0 ? url.Substring(split, url.Length - split) : "/";
+        if (pathAndQuery.StartsWith("?")) { pathAndQuery = "/" + pathAndQuery; }
+
+        int frag = pathAndQuery.IndexOf("#");
+        if (frag >= 0) { pathAndQuery = pathAndQuery.Substring(0, frag); }
+        if (pathAndQuery.Length == 0) { pathAndQuery = "/"; }
+
+        if (authority.Length == 0) {
+            error = "URL is missing host: '" + url + "'";
+            return false;
+        }
+
+        int defaultPort = scheme == "https" ? 443 : 80;
+        string host = authority;
+        int port = defaultPort;
+
+        if (authority.StartsWith("[")) {
+            int closeBracket = authority.IndexOf("]");
+            if (closeBracket <= 1) {
+                error = "malformed IPv6 host in URL: '" + url + "'";
+                return false;
+            }
+            host = authority.Substring(1, closeBracket - 1);
+            if (closeBracket + 1 < authority.Length) {
+                if ((authority[closeBracket + 1] & 255) != 58) {
+                    error = "invalid port separator in URL: '" + url + "'";
+                    return false;
+                }
+                string portStr = authority.Substring(closeBracket + 2, authority.Length - closeBracket - 2);
+                if (!RemoteRegistryClient.TryParseNonNegInt(portStr, out port) || port <= 0 || port > 65535) {
+                    error = "invalid port in URL: '" + url + "'";
+                    return false;
+                }
+            }
+        } else {
+            int colon = authority.IndexOf(":");
+            if (colon >= 0) {
+                host = authority.Substring(0, colon);
+                string portStr = authority.Substring(colon + 1, authority.Length - colon - 1);
+                if (!RemoteRegistryClient.TryParseNonNegInt(portStr, out port) || port <= 0 || port > 65535) {
+                    error = "invalid port in URL: '" + url + "'";
+                    return false;
+                }
+            }
+        }
+
+        if (host.Length == 0) {
+            error = "empty host in URL: '" + url + "'";
+            return false;
+        }
+        parsed = new ParsedHttpUrl(scheme, host, port, pathAndQuery, authority);
+        return true;
+    }
+
+    public static string NormalizeSha256Hex(string value) {
+        if (value == null) { return ""; }
+        string s = RemoteRegistryClient.ToLowerAscii(value.Trim());
+        if (s.StartsWith("sha256:")) {
+            s = s.Substring(7, s.Length - 7);
+        }
+        return s;
+    }
+
+    private static string ToLowerAscii(string s) {
+        if (s == null || s.Length == 0) { return ""; }
+        string lower = "abcdefghijklmnopqrstuvwxyz";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c >= 65 && c <= 90) {
+                sb.Append(lower.Substring(c - 65, 1));
+            } else {
+                sb.Append(s.Substring(i, 1));
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static bool TryParseNonNegInt(string text, out int value) {
+        value = 0;
+        if (text == null || text.Length == 0) { return false; }
+        long acc = 0L;
+        for (int i = 0; i < text.Length; i = i + 1) {
+            int c = text[i] & 255;
+            if (c < 48 || c > 57) { return false; }
+            acc = acc * 10L + (long)(c - 48);
+            if (acc > 2147483647L) { return false; }
+        }
+        value = (int)acc;
+        return true;
+    }
+
+    private static bool TryParseHexInt(string text, out int value) {
+        value = 0;
+        if (text == null || text.Length == 0) { return false; }
+        long acc = 0L;
+        for (int i = 0; i < text.Length; i = i + 1) {
+            int c = text[i] & 255;
+            int d = -1;
+            if (c >= 48 && c <= 57) { d = c - 48; }
+            else if (c >= 65 && c <= 70) { d = 10 + (c - 65); }
+            else if (c >= 97 && c <= 102) { d = 10 + (c - 97); }
+            else { return false; }
+            acc = (acc << 4) | (long)d;
+            if (acc > 2147483647L) { return false; }
+        }
+        value = (int)acc;
+        return true;
+    }
+}

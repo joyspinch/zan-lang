@@ -55,10 +55,19 @@ public class PmApp {
             }
             if (arg == "--registry") {
                 if (i >= args.Count) {
-                    Console.ErrorWriteLine("error: --registry requires a file or directory path");
+                    Console.ErrorWriteLine("error: --registry requires a file path, directory path, or HTTP(S) URL");
                     return 1;
                 }
                 opts.RegistryPath = args[i];
+                i = i + 1;
+                continue;
+            }
+            if (arg == "-o" || arg == "--output") {
+                if (i >= args.Count) {
+                    Console.ErrorWriteLine("error: --output requires a destination file path");
+                    return 1;
+                }
+                opts.OutputPath = args[i];
                 i = i + 1;
                 continue;
             }
@@ -113,6 +122,7 @@ public class PmApp {
         if (opts.Command == "list") { return PmApp.CmdList(opts); }
         if (opts.Command == "tree") { return PmApp.CmdTree(opts); }
         if (opts.Command == "verify" || opts.Command == "check") { return PmApp.CmdVerify(opts); }
+        if (opts.Command == "pack") { return PmApp.CmdPack(opts); }
         if (opts.Command == "clean") { return PmApp.CmdClean(opts); }
 
         Console.ErrorWriteLine("error: unknown command '" + opts.Command + "'");
@@ -134,13 +144,15 @@ public class PmApp {
         Console.WriteLine("  list                     Display package metadata and declared dependencies");
         Console.WriteLine("  tree                     Display resolved dependency graph as a tree");
         Console.WriteLine("  verify                   Verify manifest, zan.lock, and SHA-256 package integrity");
+        Console.WriteLine("  pack                     Pack project into <name>-<version>.tar.gz (or .zip via -o) with SHA-256");
         Console.WriteLine("  clean                    Remove local .zan-packages cache and stale staging dirs");
         Console.WriteLine("  help                     Display this help message");
         Console.WriteLine("");
         Console.WriteLine("Options:");
         Console.WriteLine("  --project <dir>          Target project directory (default: current directory)");
         Console.WriteLine("  --store <dir>            Override content-addressed global store root");
-        Console.WriteLine("  --registry <path>        Registry index JSON file or local package directory");
+        Console.WriteLine("  --registry <path|url>    Registry index JSON, local package dir, or http(s):// registry URL");
+        Console.WriteLine("  -o, --output <file>      Output archive file path for 'pack'");
         Console.WriteLine("  --path <dir>             Local path dependency target for 'add'");
         Console.WriteLine("  --source <path|url>      Package source locator for 'add'");
         Console.WriteLine("  --dev                    Target dev-dependencies for 'add' / include in 'install'/'tree'");
@@ -256,7 +268,11 @@ public class PmApp {
         error = "";
         PackageRegistry registry = new PackageRegistry();
         if (opts.RegistryPath.Length > 0) {
-            if (Directory.ExistsOnDisk(opts.RegistryPath)) {
+            if (RemoteRegistryClient.IsHttpUrl(opts.RegistryPath)) {
+                if (!registry.LoadRemoteRegistry(opts.RegistryPath, out error)) {
+                    return null;
+                }
+            } else if (Directory.ExistsOnDisk(opts.RegistryPath)) {
                 registry.DiscoverDirectory(opts.RegistryPath);
             } else if (File.Exists(opts.RegistryPath)) {
                 if (!registry.LoadIndexFile(opts.RegistryPath, out error)) {
@@ -372,8 +388,20 @@ public class PmApp {
                     Console.ErrorWriteLine("error: failed to store package '" + pkgName + "': " + err);
                     return 1;
                 }
+            } else if (rec.LocalDir.Length > 0 && File.Exists(rec.LocalDir) && ContentStore.IsArchivePath(rec.LocalDir)) {
+                if (!PmApp.StoreLocalArchiveWithHash(store, rec.LocalDir, rec.ArchiveSha256,
+                                                     out digest, out storeObjPath, out err)) {
+                    Console.ErrorWriteLine("error: failed to store archive package '" + pkgName + "': " + err);
+                    return 1;
+                }
             } else if (digest.Length > 0 && store.HasObject(digest)) {
                 storeObjPath = store.ObjectPath(digest);
+            } else if (rec.ArchiveUrl.Length > 0) {
+                if (!PmApp.FetchAndStoreArchive(store, rec.ArchiveUrl, rec.ArchiveSha256,
+                                                out digest, out storeObjPath, out err)) {
+                    Console.ErrorWriteLine("error: failed to fetch package '" + pkgName + "': " + err);
+                    return 1;
+                }
             }
 
             if (!lockOnly && storeObjPath.Length > 0) {
@@ -428,6 +456,18 @@ public class PmApp {
                 string computed = "";
                 if (!store.StoreDirectory(lp.ResolvedPath, out computed, out sourceObj, out err)) {
                     Console.ErrorWriteLine("error: failed to store '" + lp.Name + "': " + err);
+                    return 1;
+                }
+                if (digest.Length > 0 && computed != digest) {
+                    Console.ErrorWriteLine("error: integrity mismatch for '" + lp.Name
+                        + "': lockfile expects " + digest + ", got " + computed);
+                    return 1;
+                }
+                digest = computed;
+            } else if (RemoteRegistryClient.IsHttpUrl(lp.Source)) {
+                string computed = "";
+                if (!PmApp.FetchAndStoreArchive(store, lp.Source, "", out computed, out sourceObj, out err)) {
+                    Console.ErrorWriteLine("error: failed to restore remote package '" + lp.Name + "': " + err);
                     return 1;
                 }
                 if (digest.Length > 0 && computed != digest) {
@@ -633,6 +673,119 @@ public class PmApp {
         }
         Console.WriteLine("Verification passed for '" + manifest.Name + "' ("
             + Convert.ToString(lockfile.Packages.Count) + " locked package(s)).");
+        return 0;
+    }
+
+    private static bool StoreLocalArchiveWithHash(ContentStore store, string archivePath, string expectedSha256,
+                                                  out string digest, out string storedPath, out string error) {
+        digest = "";
+        storedPath = "";
+        error = "";
+        string expectedNorm = RemoteRegistryClient.NormalizeSha256Hex(expectedSha256);
+        if (expectedNorm.Length > 0) {
+            byte[] raw = null;
+            try {
+                raw = File.ReadAllBytes(archivePath);
+            } catch (IOException ex) {
+                error = "failed to read archive '" + archivePath + "': " + ex.Message;
+                return false;
+            }
+            string actual = Sha256.HashBytes(raw);
+            if (actual != expectedNorm) {
+                error = "archive SHA-256 mismatch for '" + archivePath
+                    + "': expected " + expectedNorm + ", got " + actual;
+                return false;
+            }
+        }
+        return store.StoreArchive(archivePath, out digest, out storedPath, out error);
+    }
+
+    private static bool FetchAndStoreArchive(ContentStore store, string archiveUrl, string expectedSha256,
+                                             out string digest, out string storedPath, out string error) {
+        digest = "";
+        storedPath = "";
+        error = "";
+        if (!RemoteRegistryClient.IsHttpUrl(archiveUrl)) {
+            if (File.Exists(archiveUrl)) {
+                return PmApp.StoreLocalArchiveWithHash(store, archiveUrl, expectedSha256,
+                                                       out digest, out storedPath, out error);
+            }
+            error = "package archive not found: '" + archiveUrl + "'";
+            return false;
+        }
+
+        string stagingRoot = store.StagingDir();
+        if (!Directory.ExistsOnDisk(stagingRoot)) {
+            Directory.CreateDirectory(stagingRoot);
+        }
+        string ext = archiveUrl.EndsWith(".zip") ? ".zip" : ".tar.gz";
+        string tmpArchive = Path.Combine(stagingRoot, ".download-" + Guid.New() + ext);
+
+        RemoteRegistryClient client = new RemoteRegistryClient();
+        if (!client.TryDownloadPackage(archiveUrl, expectedSha256, tmpArchive, out error)) {
+            if (File.Exists(tmpArchive)) {
+                try { File.Delete(tmpArchive); } catch (IOException ex) { }
+            }
+            return false;
+        }
+
+        bool ok = store.StoreArchive(tmpArchive, out digest, out storedPath, out error);
+        if (File.Exists(tmpArchive)) {
+            try { File.Delete(tmpArchive); } catch (IOException ex) { }
+        }
+        return ok;
+    }
+
+    private static int CmdPack(PmOptions opts) {
+        string manifestPath = PackageManifest.ResolveManifestPath(opts.ProjectDir);
+        PackageManifest manifest = null;
+        string err = "";
+        if (!PackageManifest.TryLoadFile(manifestPath, out manifest, out err)) {
+            Console.ErrorWriteLine("error: " + err);
+            return 1;
+        }
+        if (!manifest.Validate(out err)) {
+            Console.ErrorWriteLine("error: manifest validation failed: " + err);
+            return 1;
+        }
+
+        string prefix = manifest.Name + "-" + manifest.Version;
+        List<ArchiveEntry> entries = null;
+        if (!ArchiveCodec.CollectDirectoryEntries(opts.ProjectDir, prefix, out entries, out err)) {
+            Console.ErrorWriteLine("error: " + err);
+            return 1;
+        }
+
+        string outPath = opts.OutputPath;
+        if (outPath.Length == 0 && opts.Args.Count > 0) {
+            outPath = opts.Args[0];
+        }
+        if (outPath.Length == 0) {
+            outPath = Path.Combine(opts.ProjectDir, prefix + ".tar.gz");
+        }
+
+        bool asZip = outPath.EndsWith(".zip") || outPath.EndsWith(".ZIP");
+        byte[] archiveBytes = asZip
+            ? ArchiveCodec.CreateZip(entries)
+            : ArchiveCodec.CreateTarGz(entries);
+
+        string outDir = Path.GetDirectoryName(outPath);
+        if (outDir != null && outDir.Length > 0 && !Directory.ExistsOnDisk(outDir)) {
+            Directory.CreateDirectory(outDir);
+        }
+        try {
+            File.WriteAllBytes(outPath, archiveBytes);
+        } catch (IOException ex) {
+            Console.ErrorWriteLine("error: failed to write archive '" + outPath + "': " + ex.Message);
+            return 1;
+        }
+
+        string shaHex = Sha256.HashBytes(archiveBytes);
+        Console.WriteLine("Packed " + manifest.Name + " v" + manifest.Version
+            + " (" + Convert.ToString(entries.Count) + " file(s), "
+            + Convert.ToString(archiveBytes.Length) + " bytes)");
+        Console.WriteLine("Archive: " + outPath);
+        Console.WriteLine("SHA-256: " + shaHex);
         return 0;
     }
 

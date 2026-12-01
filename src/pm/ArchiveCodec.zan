@@ -1,0 +1,1532 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Zan.Common;
+
+namespace Zan.Pm;
+
+// LSB-first bit reader for RFC 1951 DEFLATE streams with exact byte-position tracking.
+internal class InflateBitReader {
+    private byte[] data;
+    private int pos;
+    private int end;
+    private ulong bitBuf;
+    private int bitCount;
+
+    public InflateBitReader(byte[] data, int offset, int count) {
+        this.data = data;
+        this.pos = offset;
+        this.end = offset + count;
+        this.bitBuf = 0UL;
+        this.bitCount = 0;
+    }
+
+    public int BytePosition() {
+        return this.pos - (this.bitCount >> 3);
+    }
+
+    public bool ReadBits(int count, out uint value) {
+        value = 0U;
+        if (count == 0) { return true; }
+        while (this.bitCount < count && this.pos < this.end) {
+            this.bitBuf = this.bitBuf | (((ulong)(this.data[this.pos] & 255)) << this.bitCount);
+            this.pos = this.pos + 1;
+            this.bitCount = this.bitCount + 8;
+        }
+        if (this.bitCount < count) { return false; }
+        ulong mask = (1UL << count) - 1UL;
+        value = (uint)(this.bitBuf & mask);
+        this.bitBuf = this.bitBuf >> count;
+        this.bitCount = this.bitCount - count;
+        return true;
+    }
+
+    public void AlignToByte() {
+        int drop = this.bitCount & 7;
+        if (drop > 0) {
+            this.bitBuf = this.bitBuf >> drop;
+            this.bitCount = this.bitCount - drop;
+        }
+        int bufferedBytes = this.bitCount >> 3;
+        if (bufferedBytes > 0) {
+            this.pos = this.pos - bufferedBytes;
+            this.bitBuf = 0UL;
+            this.bitCount = 0;
+        }
+    }
+
+    public bool ReadAlignedUInt16LE(out int value) {
+        value = 0;
+        if (this.pos + 2 > this.end) { return false; }
+        value = (this.data[this.pos] & 255) | ((this.data[this.pos + 1] & 255) << 8);
+        this.pos = this.pos + 2;
+        return true;
+    }
+
+    public bool CopyAlignedBytes(ArchiveByteBuffer dst, int length, out string error) {
+        error = "";
+        if (length < 0 || this.pos + length > this.end) {
+            error = "unexpected end of DEFLATE stored block";
+            return false;
+        }
+        if (!dst.AppendBytes(this.data, this.pos, length, out error)) {
+            return false;
+        }
+        this.pos = this.pos + length;
+        return true;
+    }
+}
+
+// Canonical Huffman decoder per RFC 1951 Section 3.2.2 (zlib puff algorithm).
+internal class HuffmanDecoder {
+    public const int MaxBits = 15;
+
+    private int[] counts;
+    private int[] symbols;
+    private bool hasSymbols;
+
+    public HuffmanDecoder() {
+        this.counts = new int[HuffmanDecoder.MaxBits + 1];
+        this.symbols = new int[0];
+        this.hasSymbols = false;
+    }
+
+    public bool HasSymbols() {
+        return this.hasSymbols;
+    }
+
+    public bool Build(int[] lengths, int numSymbols, out string error) {
+        error = "";
+        for (int i = 0; i <= HuffmanDecoder.MaxBits; i = i + 1) {
+            this.counts[i] = 0;
+        }
+        int nonZero = 0;
+        for (int s = 0; s < numSymbols; s = s + 1) {
+            int len = lengths[s];
+            if (len < 0 || len > HuffmanDecoder.MaxBits) {
+                error = "invalid Huffman code length";
+                return false;
+            }
+            this.counts[len] = this.counts[len] + 1;
+            if (len > 0) { nonZero = nonZero + 1; }
+        }
+        this.hasSymbols = nonZero > 0;
+        if (nonZero == 0) {
+            this.symbols = new int[0];
+            return true;
+        }
+
+        int left = 1;
+        for (int len = 1; len <= HuffmanDecoder.MaxBits; len = len + 1) {
+            left = (left << 1) - this.counts[len];
+            if (left < 0) {
+                error = "oversubscribed Huffman code tree";
+                return false;
+            }
+        }
+
+        int[] offsets = new int[HuffmanDecoder.MaxBits + 1];
+        int total = 0;
+        for (int len = 1; len <= HuffmanDecoder.MaxBits; len = len + 1) {
+            offsets[len] = total;
+            total = total + this.counts[len];
+        }
+        this.symbols = new int[total];
+        for (int s = 0; s < numSymbols; s = s + 1) {
+            int len = lengths[s];
+            if (len > 0) {
+                this.symbols[offsets[len]] = s;
+                offsets[len] = offsets[len] + 1;
+            }
+        }
+        return true;
+    }
+
+    public bool Decode(InflateBitReader br, out int sym) {
+        sym = -1;
+        if (!this.hasSymbols) { return false; }
+        int code = 0;
+        int first = 0;
+        int index = 0;
+        for (int len = 1; len <= HuffmanDecoder.MaxBits; len = len + 1) {
+            uint bit = 0U;
+            if (!br.ReadBits(1, out bit)) { return false; }
+            code = code | (int)bit;
+            int count = this.counts[len];
+            if (code - count < first) {
+                sym = this.symbols[index + (code - first)];
+                return true;
+            }
+            index = index + count;
+            first = (first + count) << 1;
+            code = code << 1;
+        }
+        return false;
+    }
+}
+
+// Growable byte buffer with decompression-bomb safety cap and LZ77 back-reference copy.
+internal class ArchiveByteBuffer {
+    public const int MaxUncompressedBytes = 268435456; // 256 MiB safety cap
+
+    private byte[] buf;
+    private int len;
+
+    public ArchiveByteBuffer(int initialCap) {
+        int cap = initialCap > 64 ? initialCap : 64;
+        this.buf = new byte[cap];
+        this.len = 0;
+    }
+
+    public int Length() {
+        return this.len;
+    }
+
+    private bool EnsureCapacity(int extra, out string error) {
+        error = "";
+        if (extra < 0 || this.len > ArchiveByteBuffer.MaxUncompressedBytes - extra) {
+            error = "archive buffer exceeds 256 MiB safety limit";
+            return false;
+        }
+        int need = this.len + extra;
+        if (need <= this.buf.Length) { return true; }
+        int cap = this.buf.Length;
+        while (cap < need) {
+            if (cap > ArchiveByteBuffer.MaxUncompressedBytes / 2) {
+                cap = need;
+                break;
+            }
+            cap = cap * 2;
+        }
+        byte[] grown = new byte[cap];
+        if (this.len > 0) {
+            Array.Copy(this.buf, 0, grown, 0, this.len);
+        }
+        this.buf = grown;
+        return true;
+    }
+
+    public bool AppendByte(byte b, out string error) {
+        if (!this.EnsureCapacity(1, out error)) { return false; }
+        this.buf[this.len] = b;
+        this.len = this.len + 1;
+        return true;
+    }
+
+    public bool AppendBytes(byte[] src, int offset, int count, out string error) {
+        error = "";
+        if (count <= 0) { return true; }
+        if (!this.EnsureCapacity(count, out error)) { return false; }
+        Array.Copy(src, offset, this.buf, this.len, count);
+        this.len = this.len + count;
+        return true;
+    }
+
+    public bool AppendZeros(int count, out string error) {
+        error = "";
+        if (count <= 0) { return true; }
+        if (!this.EnsureCapacity(count, out error)) { return false; }
+        for (int i = 0; i < count; i = i + 1) {
+            this.buf[this.len + i] = (byte)0;
+        }
+        this.len = this.len + count;
+        return true;
+    }
+
+    public bool AppendUInt16LE(int value, out string error) {
+        if (!this.EnsureCapacity(2, out error)) { return false; }
+        this.buf[this.len] = (byte)(value & 255);
+        this.buf[this.len + 1] = (byte)((value >> 8) & 255);
+        this.len = this.len + 2;
+        return true;
+    }
+
+    public bool AppendUInt32LE(uint value, out string error) {
+        if (!this.EnsureCapacity(4, out error)) { return false; }
+        this.buf[this.len] = (byte)(value & 255U);
+        this.buf[this.len + 1] = (byte)((value >> 8) & 255U);
+        this.buf[this.len + 2] = (byte)((value >> 16) & 255U);
+        this.buf[this.len + 3] = (byte)((value >> 24) & 255U);
+        this.len = this.len + 4;
+        return true;
+    }
+
+    public bool CopyBackReference(int distance, int length, out string error) {
+        error = "";
+        if (distance <= 0 || distance > this.len) {
+            error = "invalid DEFLATE back-reference distance";
+            return false;
+        }
+        if (!this.EnsureCapacity(length, out error)) { return false; }
+        int srcPos = this.len - distance;
+        for (int i = 0; i < length; i = i + 1) {
+            this.buf[this.len] = this.buf[srcPos + i];
+            this.len = this.len + 1;
+        }
+        return true;
+    }
+
+    public byte[] ToArray() {
+        byte[] outArr = new byte[this.len];
+        if (this.len > 0) {
+            Array.Copy(this.buf, 0, outArr, 0, this.len);
+        }
+        return outArr;
+    }
+}
+
+// Tracks central directory metadata while building a PKZIP archive.
+internal class ZipCentralRecord {
+    public byte[] NameBytes;
+    public int Method;
+    public uint Crc;
+    public uint CompSize;
+    public uint UncompSize;
+    public uint LocalOffset;
+    public uint ExternalAttr;
+
+    public ZipCentralRecord(byte[] nameBytes, int method, uint crc, uint compSize,
+                            uint uncompSize, uint localOffset, uint externalAttr) {
+        this.NameBytes = nameBytes;
+        this.Method = method;
+        this.Crc = crc;
+        this.CompSize = compSize;
+        this.UncompSize = uncompSize;
+        this.LocalOffset = localOffset;
+        this.ExternalAttr = externalAttr;
+    }
+}
+
+// Pure-Zan archive codec supporting GZIP (RFC 1952), DEFLATE (RFC 1951),
+// POSIX ustar/PAX/GNU TAR, and PKZIP (STORE + DEFLATE) with Zip-Slip protection.
+public static class ArchiveCodec {
+    private static int[] lenBaseTable = null;
+    private static int[] lenExtraTable = null;
+    private static int[] distBaseTable = null;
+    private static int[] distExtraTable = null;
+    private static int[] codeLenOrder = null;
+    private static HuffmanDecoder fixedLitDecoder = null;
+    private static HuffmanDecoder fixedDistDecoder = null;
+
+    // ---- Public High-Level API ----
+
+    public static byte[] CreateTarGz(List<ArchiveEntry> entries) {
+        byte[] tarBytes = ArchiveCodec.CreateTar(entries);
+        return Deflate.CompressGzip(tarBytes);
+    }
+
+    public static void ExtractTarGz(byte[] data, string destDir) {
+        string err = "";
+        if (!ArchiveCodec.TryExtractTarGz(data, destDir, out err)) {
+            throw new InvalidOperationException(err);
+        }
+    }
+
+    public static bool TryExtractTarGz(byte[] data, string destDir, out string error) {
+        error = "";
+        byte[] tarBytes = null;
+        if (!ArchiveCodec.TryDecompressGzip(data, out tarBytes, out error)) {
+            return false;
+        }
+        List<ArchiveEntry> entries = null;
+        if (!ArchiveCodec.TryReadTar(tarBytes, out entries, out error)) {
+            return false;
+        }
+        return ArchiveCodec.ExtractEntriesToDirectory(entries, destDir, out error);
+    }
+
+    public static byte[] CreateZip(List<ArchiveEntry> entries) {
+        ArchiveByteBuffer outBuf = new ArchiveByteBuffer(4096);
+        List<ZipCentralRecord> records = new List<ZipCentralRecord>();
+        string err = "";
+
+        if (entries != null) {
+            for (int i = 0; i < entries.Count; i = i + 1) {
+                ArchiveEntry entry = entries[i];
+                if (entry == null) { continue; }
+                string normPath = ArchiveCodec.NormalizeWritePath(entry.Path, entry.IsDirectory);
+                if (normPath.Length == 0) { continue; }
+                byte[] nameBytes = normPath.ToBytes();
+                uint localOffset = (uint)outBuf.Length();
+
+                byte[] rawData = entry.IsDirectory ? new byte[0] : (entry.Data != null ? entry.Data : new byte[0]);
+                uint crc = rawData.Length > 0 ? Deflate.Crc32(rawData) : 0U;
+                int method = 0;
+                byte[] payload = rawData;
+
+                if (!entry.IsDirectory && rawData.Length > 0) {
+                    byte[] deflated = Deflate.CompressRaw(rawData, 0, rawData.Length, Deflate.DefaultLevel);
+                    if (deflated.Length < rawData.Length) {
+                        method = 8;
+                        payload = deflated;
+                    }
+                }
+
+                uint mode = (uint)(entry.Mode > 0 ? (entry.Mode & 4095)
+                    : (entry.IsDirectory ? ArchiveEntry.DefaultDirectoryMode : ArchiveEntry.DefaultFileMode));
+                uint unixMode = entry.IsDirectory ? (0x4000U | mode) : (0x8000U | mode);
+                uint dosAttr = entry.IsDirectory ? 0x10U : 0U;
+                uint extAttr = (unixMode << 16) | dosAttr;
+
+                // Local file header (signature 0x04034b50, flags = 0x0800 UTF-8)
+                outBuf.AppendUInt32LE(0x04034B50U, out err);
+                outBuf.AppendUInt16LE(20, out err);           // version needed: 2.0
+                outBuf.AppendUInt16LE(0x0800, out err);       // general purpose bit flag: UTF-8
+                outBuf.AppendUInt16LE(method, out err);       // compression method
+                outBuf.AppendUInt16LE(0, out err);            // mod time
+                outBuf.AppendUInt16LE(0, out err);            // mod date
+                outBuf.AppendUInt32LE(crc, out err);          // CRC-32
+                outBuf.AppendUInt32LE((uint)payload.Length, out err);
+                outBuf.AppendUInt32LE((uint)rawData.Length, out err);
+                outBuf.AppendUInt16LE(nameBytes.Length, out err);
+                outBuf.AppendUInt16LE(0, out err);            // extra field length
+                outBuf.AppendBytes(nameBytes, 0, nameBytes.Length, out err);
+                outBuf.AppendBytes(payload, 0, payload.Length, out err);
+
+                records.Add(new ZipCentralRecord(
+                    nameBytes, method, crc, (uint)payload.Length, (uint)rawData.Length, localOffset, extAttr
+                ));
+            }
+        }
+
+        uint cdStart = (uint)outBuf.Length();
+        for (int i = 0; i < records.Count; i = i + 1) {
+            ZipCentralRecord rec = records[i];
+            outBuf.AppendUInt32LE(0x02014B50U, out err);
+            outBuf.AppendUInt16LE((3 << 8) | 20, out err);    // version made by: Unix, 2.0
+            outBuf.AppendUInt16LE(20, out err);               // version needed: 2.0
+            outBuf.AppendUInt16LE(0x0800, out err);           // flags: UTF-8
+            outBuf.AppendUInt16LE(rec.Method, out err);
+            outBuf.AppendUInt16LE(0, out err);                // mod time
+            outBuf.AppendUInt16LE(0, out err);                // mod date
+            outBuf.AppendUInt32LE(rec.Crc, out err);
+            outBuf.AppendUInt32LE(rec.CompSize, out err);
+            outBuf.AppendUInt32LE(rec.UncompSize, out err);
+            outBuf.AppendUInt16LE(rec.NameBytes.Length, out err);
+            outBuf.AppendUInt16LE(0, out err);                // extra len
+            outBuf.AppendUInt16LE(0, out err);                // comment len
+            outBuf.AppendUInt16LE(0, out err);                // disk number start
+            outBuf.AppendUInt16LE(0, out err);                // internal file attrs
+            outBuf.AppendUInt32LE(rec.ExternalAttr, out err);
+            outBuf.AppendUInt32LE(rec.LocalOffset, out err);
+            outBuf.AppendBytes(rec.NameBytes, 0, rec.NameBytes.Length, out err);
+        }
+        uint cdSize = (uint)outBuf.Length() - cdStart;
+
+        // End of Central Directory (signature 0x06054b50)
+        outBuf.AppendUInt32LE(0x06054B50U, out err);
+        outBuf.AppendUInt16LE(0, out err);                    // disk number
+        outBuf.AppendUInt16LE(0, out err);                    // cd start disk
+        outBuf.AppendUInt16LE(records.Count, out err);        // entries on this disk
+        outBuf.AppendUInt16LE(records.Count, out err);        // total entries
+        outBuf.AppendUInt32LE(cdSize, out err);
+        outBuf.AppendUInt32LE(cdStart, out err);
+        outBuf.AppendUInt16LE(0, out err);                    // comment length
+
+        return outBuf.ToArray();
+    }
+
+    public static void ExtractZip(byte[] data, string destDir) {
+        string err = "";
+        if (!ArchiveCodec.TryExtractZip(data, destDir, out err)) {
+            throw new InvalidOperationException(err);
+        }
+    }
+
+    public static bool TryExtractZip(byte[] data, string destDir, out string error) {
+        error = "";
+        List<ArchiveEntry> entries = null;
+        if (!ArchiveCodec.TryReadZip(data, out entries, out error)) {
+            return false;
+        }
+        return ArchiveCodec.ExtractEntriesToDirectory(entries, destDir, out error);
+    }
+
+    public static bool IsGzipData(byte[] data) {
+        return data != null && data.Length >= 18
+            && (data[0] & 255) == 31
+            && (data[1] & 255) == 139
+            && (data[2] & 255) == 8;
+    }
+
+    public static bool IsZipData(byte[] data) {
+        if (data == null || data.Length < 22) { return false; }
+        int b0 = data[0] & 255;
+        int b1 = data[1] & 255;
+        int b2 = data[2] & 255;
+        int b3 = data[3] & 255;
+        // PK\x03\x04 (local header) or PK\x05\x06 (empty zip EOCD)
+        return b0 == 80 && b1 == 75 && ((b2 == 3 && b3 == 4) || (b2 == 5 && b3 == 6));
+    }
+
+    // ---- RFC 1951 DEFLATE Inflate ----
+
+    private static void EnsureInflateTables() {
+        if (ArchiveCodec.fixedDistDecoder != null) { return; }
+
+        int[] lBase = new int[29];
+        int[] lExtra = new int[29];
+        lBase[0] = 3;    lExtra[0] = 0;
+        lBase[1] = 4;    lExtra[1] = 0;
+        lBase[2] = 5;    lExtra[2] = 0;
+        lBase[3] = 6;    lExtra[3] = 0;
+        lBase[4] = 7;    lExtra[4] = 0;
+        lBase[5] = 8;    lExtra[5] = 0;
+        lBase[6] = 9;    lExtra[6] = 0;
+        lBase[7] = 10;   lExtra[7] = 0;
+        lBase[8] = 11;   lExtra[8] = 1;
+        lBase[9] = 13;   lExtra[9] = 1;
+        lBase[10] = 15;  lExtra[10] = 1;
+        lBase[11] = 17;  lExtra[11] = 1;
+        lBase[12] = 19;  lExtra[12] = 2;
+        lBase[13] = 23;  lExtra[13] = 2;
+        lBase[14] = 27;  lExtra[14] = 2;
+        lBase[15] = 31;  lExtra[15] = 2;
+        lBase[16] = 35;  lExtra[16] = 3;
+        lBase[17] = 43;  lExtra[17] = 3;
+        lBase[18] = 51;  lExtra[18] = 3;
+        lBase[19] = 59;  lExtra[19] = 3;
+        lBase[20] = 67;  lExtra[20] = 4;
+        lBase[21] = 83;  lExtra[21] = 4;
+        lBase[22] = 99;  lExtra[22] = 4;
+        lBase[23] = 115; lExtra[23] = 4;
+        lBase[24] = 131; lExtra[24] = 5;
+        lBase[25] = 163; lExtra[25] = 5;
+        lBase[26] = 195; lExtra[26] = 5;
+        lBase[27] = 227; lExtra[27] = 5;
+        lBase[28] = 258; lExtra[28] = 0;
+
+        int[] dBase = new int[30];
+        int[] dExtra = new int[30];
+        dBase[0] = 1;      dExtra[0] = 0;
+        dBase[1] = 2;      dExtra[1] = 0;
+        dBase[2] = 3;      dExtra[2] = 0;
+        dBase[3] = 4;      dExtra[3] = 0;
+        dBase[4] = 5;      dExtra[4] = 1;
+        dBase[5] = 7;      dExtra[5] = 1;
+        dBase[6] = 9;      dExtra[6] = 2;
+        dBase[7] = 13;     dExtra[7] = 2;
+        dBase[8] = 17;     dExtra[8] = 3;
+        dBase[9] = 25;     dExtra[9] = 3;
+        dBase[10] = 33;    dExtra[10] = 4;
+        dBase[11] = 49;    dExtra[11] = 4;
+        dBase[12] = 65;    dExtra[12] = 5;
+        dBase[13] = 97;    dExtra[13] = 5;
+        dBase[14] = 129;   dExtra[14] = 6;
+        dBase[15] = 193;   dExtra[15] = 6;
+        dBase[16] = 257;   dExtra[16] = 7;
+        dBase[17] = 385;   dExtra[17] = 7;
+        dBase[18] = 513;   dExtra[18] = 8;
+        dBase[19] = 769;   dExtra[19] = 8;
+        dBase[20] = 1025;  dExtra[20] = 9;
+        dBase[21] = 1537;  dExtra[21] = 9;
+        dBase[22] = 2049;  dExtra[22] = 10;
+        dBase[23] = 3073;  dExtra[23] = 10;
+        dBase[24] = 4097;  dExtra[24] = 11;
+        dBase[25] = 6145;  dExtra[25] = 11;
+        dBase[26] = 8193;  dExtra[26] = 12;
+        dBase[27] = 12289; dExtra[27] = 12;
+        dBase[28] = 16385; dExtra[28] = 13;
+        dBase[29] = 24577; dExtra[29] = 13;
+
+        int[] clOrd = new int[19];
+        clOrd[0] = 16;  clOrd[1] = 17;  clOrd[2] = 18;  clOrd[3] = 0;
+        clOrd[4] = 8;   clOrd[5] = 7;   clOrd[6] = 9;   clOrd[7] = 6;
+        clOrd[8] = 10;  clOrd[9] = 5;   clOrd[10] = 11; clOrd[11] = 4;
+        clOrd[12] = 12; clOrd[13] = 3;  clOrd[14] = 13; clOrd[15] = 2;
+        clOrd[16] = 14; clOrd[17] = 1;  clOrd[18] = 15;
+
+        int[] fixedLitLens = new int[288];
+        for (int s = 0; s <= 143; s = s + 1) { fixedLitLens[s] = 8; }
+        for (int s = 144; s <= 255; s = s + 1) { fixedLitLens[s] = 9; }
+        for (int s = 256; s <= 279; s = s + 1) { fixedLitLens[s] = 7; }
+        for (int s = 280; s <= 287; s = s + 1) { fixedLitLens[s] = 8; }
+
+        int[] fixedDistLens = new int[30];
+        for (int s = 0; s < 30; s = s + 1) { fixedDistLens[s] = 5; }
+
+        string err = "";
+        HuffmanDecoder fl = new HuffmanDecoder();
+        fl.Build(fixedLitLens, 288, out err);
+        HuffmanDecoder fd = new HuffmanDecoder();
+        fd.Build(fixedDistLens, 30, out err);
+
+        ArchiveCodec.lenBaseTable = lBase;
+        ArchiveCodec.lenExtraTable = lExtra;
+        ArchiveCodec.distBaseTable = dBase;
+        ArchiveCodec.distExtraTable = dExtra;
+        ArchiveCodec.codeLenOrder = clOrd;
+        ArchiveCodec.fixedLitDecoder = fl;
+        ArchiveCodec.fixedDistDecoder = fd;
+    }
+
+    public static bool TryInflateRaw(byte[] data, int offset, int count,
+                                     out byte[] output, out int endOffset, out string error) {
+        output = null;
+        endOffset = offset;
+        error = "";
+        if (data == null || offset < 0 || count < 0 || offset > data.Length || count > data.Length - offset) {
+            error = "invalid DEFLATE input buffer slice";
+            return false;
+        }
+        ArchiveCodec.EnsureInflateTables();
+        InflateBitReader br = new InflateBitReader(data, offset, count);
+        ArchiveByteBuffer outBuf = new ArchiveByteBuffer(count > 256 ? count * 2 : 512);
+
+        bool done = false;
+        while (!done) {
+            uint bfinal = 0U;
+            uint btype = 0U;
+            if (!br.ReadBits(1, out bfinal) || !br.ReadBits(2, out btype)) {
+                error = "truncated DEFLATE block header";
+                return false;
+            }
+            done = bfinal != 0U;
+
+            if (btype == 0U) {
+                br.AlignToByte();
+                int lenVal = 0;
+                int nlenVal = 0;
+                if (!br.ReadAlignedUInt16LE(out lenVal) || !br.ReadAlignedUInt16LE(out nlenVal)) {
+                    error = "truncated DEFLATE stored block length";
+                    return false;
+                }
+                if ((lenVal ^ 65535) != nlenVal) {
+                    error = "corrupted DEFLATE stored block length complement";
+                    return false;
+                }
+                if (!br.CopyAlignedBytes(outBuf, lenVal, out error)) {
+                    return false;
+                }
+            } else if (btype == 1U) {
+                if (!ArchiveCodec.DecodeHuffmanBlock(br, ArchiveCodec.fixedLitDecoder,
+                                                     ArchiveCodec.fixedDistDecoder, outBuf, out error)) {
+                    return false;
+                }
+            } else if (btype == 2U) {
+                HuffmanDecoder litDec = null;
+                HuffmanDecoder distDec = null;
+                if (!ArchiveCodec.ReadDynamicTrees(br, out litDec, out distDec, out error)) {
+                    return false;
+                }
+                if (!ArchiveCodec.DecodeHuffmanBlock(br, litDec, distDec, outBuf, out error)) {
+                    return false;
+                }
+            } else {
+                error = "invalid DEFLATE block type 3";
+                return false;
+            }
+        }
+
+        br.AlignToByte();
+        endOffset = br.BytePosition();
+        output = outBuf.ToArray();
+        return true;
+    }
+
+    private static bool ReadDynamicTrees(InflateBitReader br, out HuffmanDecoder litDec,
+                                         out HuffmanDecoder distDec, out string error) {
+        litDec = null;
+        distDec = null;
+        error = "";
+
+        uint hlitBits = 0U;
+        uint hdistBits = 0U;
+        uint hclenBits = 0U;
+        if (!br.ReadBits(5, out hlitBits) || !br.ReadBits(5, out hdistBits) || !br.ReadBits(4, out hclenBits)) {
+            error = "truncated DEFLATE dynamic Huffman header";
+            return false;
+        }
+        int hlit = (int)hlitBits + 257;
+        int hdist = (int)hdistBits + 1;
+        int hclen = (int)hclenBits + 4;
+        if (hlit > 286 || hdist > 32) {
+            error = "DEFLATE dynamic Huffman tree counts out of range";
+            return false;
+        }
+
+        int[] clLens = new int[19];
+        int[] order = ArchiveCodec.codeLenOrder;
+        for (int i = 0; i < hclen; i = i + 1) {
+            uint v = 0U;
+            if (!br.ReadBits(3, out v)) {
+                error = "truncated DEFLATE code-length table";
+                return false;
+            }
+            clLens[order[i]] = (int)v;
+        }
+
+        HuffmanDecoder clDec = new HuffmanDecoder();
+        if (!clDec.Build(clLens, 19, out error)) {
+            return false;
+        }
+
+        int total = hlit + hdist;
+        int[] lengths = new int[total];
+        int idx = 0;
+        while (idx < total) {
+            int sym = 0;
+            if (!clDec.Decode(br, out sym)) {
+                error = "invalid DEFLATE code-length symbol";
+                return false;
+            }
+            if (sym < 16) {
+                lengths[idx] = sym;
+                idx = idx + 1;
+            } else if (sym == 16) {
+                if (idx == 0) {
+                    error = "DEFLATE repeat code 16 with no previous length";
+                    return false;
+                }
+                uint extra = 0U;
+                if (!br.ReadBits(2, out extra)) {
+                    error = "truncated DEFLATE repeat count";
+                    return false;
+                }
+                int repeat = 3 + (int)extra;
+                if (idx + repeat > total) {
+                    error = "DEFLATE code-length repeat overflows table";
+                    return false;
+                }
+                int prev = lengths[idx - 1];
+                for (int r = 0; r < repeat; r = r + 1) {
+                    lengths[idx] = prev;
+                    idx = idx + 1;
+                }
+            } else if (sym == 17) {
+                uint extra = 0U;
+                if (!br.ReadBits(3, out extra)) {
+                    error = "truncated DEFLATE zero-repeat count";
+                    return false;
+                }
+                int repeat = 3 + (int)extra;
+                if (idx + repeat > total) {
+                    error = "DEFLATE zero-repeat overflows table";
+                    return false;
+                }
+                idx = idx + repeat;
+            } else if (sym == 18) {
+                uint extra = 0U;
+                if (!br.ReadBits(7, out extra)) {
+                    error = "truncated DEFLATE long zero-repeat count";
+                    return false;
+                }
+                int repeat = 11 + (int)extra;
+                if (idx + repeat > total) {
+                    error = "DEFLATE long zero-repeat overflows table";
+                    return false;
+                }
+                idx = idx + repeat;
+            } else {
+                error = "invalid DEFLATE code-length alphabet symbol";
+                return false;
+            }
+        }
+
+        if (lengths[256] == 0) {
+            error = "DEFLATE dynamic tree is missing end-of-block symbol 256";
+            return false;
+        }
+
+        int[] litLens = new int[hlit];
+        for (int i = 0; i < hlit; i = i + 1) { litLens[i] = lengths[i]; }
+        int[] distLens = new int[hdist];
+        for (int i = 0; i < hdist; i = i + 1) { distLens[i] = lengths[hlit + i]; }
+
+        litDec = new HuffmanDecoder();
+        if (!litDec.Build(litLens, hlit, out error)) { return false; }
+        distDec = new HuffmanDecoder();
+        if (!distDec.Build(distLens, hdist, out error)) { return false; }
+        return true;
+    }
+
+    private static bool DecodeHuffmanBlock(InflateBitReader br, HuffmanDecoder litDec,
+                                           HuffmanDecoder distDec, ArchiveByteBuffer outBuf,
+                                           out string error) {
+        error = "";
+        int[] lBase = ArchiveCodec.lenBaseTable;
+        int[] lExtra = ArchiveCodec.lenExtraTable;
+        int[] dBase = ArchiveCodec.distBaseTable;
+        int[] dExtra = ArchiveCodec.distExtraTable;
+
+        while (true) {
+            int sym = 0;
+            if (!litDec.Decode(br, out sym)) {
+                error = "corrupted DEFLATE literal/length Huffman code";
+                return false;
+            }
+            if (sym < 256) {
+                if (!outBuf.AppendByte((byte)sym, out error)) { return false; }
+            } else if (sym == 256) {
+                return true;
+            } else if (sym <= 285) {
+                int lIdx = sym - 257;
+                uint lExtVal = 0U;
+                if (!br.ReadBits(lExtra[lIdx], out lExtVal)) {
+                    error = "truncated DEFLATE length extra bits";
+                    return false;
+                }
+                int matchLen = lBase[lIdx] + (int)lExtVal;
+
+                int distSym = 0;
+                if (!distDec.Decode(br, out distSym) || distSym < 0 || distSym > 29) {
+                    error = "corrupted DEFLATE distance Huffman code";
+                    return false;
+                }
+                uint dExtVal = 0U;
+                if (!br.ReadBits(dExtra[distSym], out dExtVal)) {
+                    error = "truncated DEFLATE distance extra bits";
+                    return false;
+                }
+                int dist = dBase[distSym] + (int)dExtVal;
+                if (!outBuf.CopyBackReference(dist, matchLen, out error)) {
+                    return false;
+                }
+            } else {
+                error = "invalid DEFLATE symbol " + Convert.ToString(sym);
+                return false;
+            }
+        }
+    }
+
+    // ---- RFC 1952 GZIP Decompression ----
+
+    public static bool TryDecompressGzip(byte[] data, out byte[] output, out string error) {
+        output = null;
+        error = "";
+        if (data == null || data.Length < 18) {
+            error = "invalid gzip archive: data is shorter than 18-byte minimum";
+            return false;
+        }
+        if ((data[0] & 255) != 31 || (data[1] & 255) != 139) {
+            error = "invalid gzip magic bytes";
+            return false;
+        }
+        if ((data[2] & 255) != 8) {
+            error = "unsupported gzip compression method (expected DEFLATE=8)";
+            return false;
+        }
+        int flg = data[3] & 255;
+        if ((flg & 224) != 0) {
+            error = "invalid gzip header: reserved flag bits set";
+            return false;
+        }
+
+        int pos = 10;
+        if ((flg & 4) != 0) { // FEXTRA
+            if (pos + 2 > data.Length) { error = "truncated gzip FEXTRA length"; return false; }
+            int xlen = ArchiveCodec.ReadUInt16LE(data, pos);
+            pos = pos + 2 + xlen;
+            if (pos > data.Length) { error = "truncated gzip FEXTRA payload"; return false; }
+        }
+        if ((flg & 8) != 0) { // FNAME
+            while (pos < data.Length && (data[pos] & 255) != 0) { pos = pos + 1; }
+            if (pos >= data.Length) { error = "unterminated gzip FNAME field"; return false; }
+            pos = pos + 1;
+        }
+        if ((flg & 16) != 0) { // FCOMMENT
+            while (pos < data.Length && (data[pos] & 255) != 0) { pos = pos + 1; }
+            if (pos >= data.Length) { error = "unterminated gzip FCOMMENT field"; return false; }
+            pos = pos + 1;
+        }
+        if ((flg & 2) != 0) { // FHCRC
+            if (pos + 2 > data.Length) { error = "truncated gzip FHCRC field"; return false; }
+            pos = pos + 2;
+        }
+        if (pos + 8 > data.Length) {
+            error = "truncated gzip stream before trailer";
+            return false;
+        }
+
+        int deflateAvail = data.Length - pos - 8;
+        int endPos = 0;
+        byte[] inflated = null;
+        if (!ArchiveCodec.TryInflateRaw(data, pos, deflateAvail, out inflated, out endPos, out error)) {
+            return false;
+        }
+        if (endPos + 8 > data.Length) {
+            error = "truncated gzip CRC32/ISIZE trailer";
+            return false;
+        }
+
+        uint expectedCrc = ArchiveCodec.ReadUInt32LE(data, endPos);
+        uint expectedSize = ArchiveCodec.ReadUInt32LE(data, endPos + 4);
+        uint actualCrc = Deflate.Crc32(inflated);
+        if (actualCrc != expectedCrc) {
+            error = "gzip CRC-32 checksum mismatch";
+            return false;
+        }
+        if ((uint)inflated.Length != expectedSize) {
+            error = "gzip ISIZE mismatch: expected " + Convert.ToString(expectedSize)
+                + ", got " + Convert.ToString(inflated.Length);
+            return false;
+        }
+
+        output = inflated;
+        return true;
+    }
+
+    // ---- POSIX ustar / PAX / GNU TAR ----
+
+    public static byte[] CreateTar(List<ArchiveEntry> entries) {
+        ArchiveByteBuffer outBuf = new ArchiveByteBuffer(4096);
+        string err = "";
+        if (entries != null) {
+            for (int i = 0; i < entries.Count; i = i + 1) {
+                ArchiveEntry entry = entries[i];
+                if (entry == null) { continue; }
+                string normPath = ArchiveCodec.NormalizeWritePath(entry.Path, entry.IsDirectory);
+                if (normPath.Length == 0) { continue; }
+
+                string prefixPart = "";
+                string namePart = normPath;
+                byte[] fullBytes = normPath.ToBytes();
+                if (fullBytes.Length > 100) {
+                    if (!ArchiveCodec.SplitUstarPath(normPath, out prefixPart, out namePart)) {
+                        // Emit GNU LongLink ('L') header for paths that cannot fit ustar prefix+name.
+                        byte[] longBytes = new byte[fullBytes.Length + 1];
+                        Array.Copy(fullBytes, 0, longBytes, 0, fullBytes.Length);
+                        longBytes[fullBytes.Length] = (byte)0;
+                        byte[] longHdr = ArchiveCodec.BuildTarHeader("././@LongLink", "", ArchiveEntry.DefaultFileMode,
+                                                                     longBytes.Length, (byte)76);
+                        outBuf.AppendBytes(longHdr, 0, 512, out err);
+                        outBuf.AppendBytes(longBytes, 0, longBytes.Length, out err);
+                        int longPad = (512 - (longBytes.Length & 511)) & 511;
+                        outBuf.AppendZeros(longPad, out err);
+                        prefixPart = "";
+                        namePart = Encoding.GetString(fullBytes, 0, 100);
+                    }
+                }
+
+                byte[] payload = entry.IsDirectory ? new byte[0] : (entry.Data != null ? entry.Data : new byte[0]);
+                int mode = entry.Mode > 0 ? (entry.Mode & 4095)
+                    : (entry.IsDirectory ? ArchiveEntry.DefaultDirectoryMode : ArchiveEntry.DefaultFileMode);
+                byte typeFlag = entry.IsDirectory ? (byte)53 : (byte)48; // '5' or '0'
+
+                byte[] hdr = ArchiveCodec.BuildTarHeader(namePart, prefixPart, mode, payload.Length, typeFlag);
+                outBuf.AppendBytes(hdr, 0, 512, out err);
+                if (!entry.IsDirectory && payload.Length > 0) {
+                    outBuf.AppendBytes(payload, 0, payload.Length, out err);
+                    int pad = (512 - (payload.Length & 511)) & 511;
+                    outBuf.AppendZeros(pad, out err);
+                }
+            }
+        }
+        // Standard TAR EOF marker: two 512-byte zero blocks.
+        outBuf.AppendZeros(1024, out err);
+        return outBuf.ToArray();
+    }
+
+    private static bool SplitUstarPath(string path, out string prefix, out string name) {
+        prefix = "";
+        name = path;
+        int searchFrom = path.Length - 1;
+        while (searchFrom > 0) {
+            int slash = -1;
+            for (int i = searchFrom; i >= 0; i = i - 1) {
+                if ((path[i] & 255) == 47) { slash = i; break; }
+            }
+            if (slash <= 0) { return false; }
+            string p = path.Substring(0, slash);
+            string n = path.Substring(slash + 1, path.Length - slash - 1);
+            if (p.ToBytes().Length <= 155 && n.ToBytes().Length <= 100 && n.Length > 0) {
+                prefix = p;
+                name = n;
+                return true;
+            }
+            searchFrom = slash - 1;
+        }
+        return false;
+    }
+
+    private static byte[] BuildTarHeader(string name, string prefix, int mode, int size, byte typeFlag) {
+        byte[] hdr = new byte[512];
+        ArchiveCodec.WriteTarString(hdr, 0, 100, name);
+        ArchiveCodec.WriteTarOctal(hdr, 100, 8, (long)mode);
+        ArchiveCodec.WriteTarOctal(hdr, 108, 8, 0L);
+        ArchiveCodec.WriteTarOctal(hdr, 116, 8, 0L);
+        ArchiveCodec.WriteTarOctal(hdr, 124, 12, (long)size);
+        ArchiveCodec.WriteTarOctal(hdr, 136, 12, 0L);
+        for (int i = 148; i < 156; i = i + 1) { hdr[i] = (byte)32; }
+        hdr[156] = typeFlag;
+        // POSIX ustar magic "ustar\0" + version "00"
+        hdr[257] = (byte)117; // 'u'
+        hdr[258] = (byte)115; // 's'
+        hdr[259] = (byte)116; // 't'
+        hdr[260] = (byte)97;  // 'a'
+        hdr[261] = (byte)114; // 'r'
+        hdr[262] = (byte)0;
+        hdr[263] = (byte)48;  // '0'
+        hdr[264] = (byte)48;  // '0'
+        ArchiveCodec.WriteTarOctal(hdr, 329, 8, 0L);
+        ArchiveCodec.WriteTarOctal(hdr, 337, 8, 0L);
+        if (prefix != null && prefix.Length > 0) {
+            ArchiveCodec.WriteTarString(hdr, 345, 155, prefix);
+        }
+
+        long chksum = 0L;
+        for (int i = 0; i < 512; i = i + 1) {
+            chksum = chksum + (long)(hdr[i] & 255);
+        }
+        ArchiveCodec.WriteTarOctal(hdr, 148, 7, chksum);
+        hdr[155] = (byte)32;
+        return hdr;
+    }
+
+    public static bool TryReadTar(byte[] tarBytes, out List<ArchiveEntry> entries, out string error) {
+        entries = new List<ArchiveEntry>();
+        error = "";
+        if (tarBytes == null || tarBytes.Length == 0) { return true; }
+        if ((tarBytes.Length & 511) != 0) {
+            error = "invalid TAR archive: length is not a multiple of 512 bytes";
+            return false;
+        }
+
+        int pos = 0;
+        string pendingLongName = "";
+        long pendingPaxSize = -1L;
+
+        while (pos + 512 <= tarBytes.Length) {
+            if (ArchiveCodec.IsZeroBlock(tarBytes, pos)) {
+                break;
+            }
+            if (!ArchiveCodec.VerifyTarChecksum(tarBytes, pos)) {
+                error = "TAR header checksum mismatch at offset " + Convert.ToString(pos);
+                return false;
+            }
+
+            string rawName = ArchiveCodec.ReadTarString(tarBytes, pos, 100);
+            string magic = ArchiveCodec.ReadTarString(tarBytes, pos + 257, 6);
+            string prefix = "";
+            if (magic == "ustar") {
+                prefix = ArchiveCodec.ReadTarString(tarBytes, pos + 345, 155);
+            }
+            string fullName = prefix.Length > 0 ? (prefix + "/" + rawName) : rawName;
+
+            long modeLong = ArchiveCodec.ReadTarNumber(tarBytes, pos + 100, 8);
+            long sizeLong = ArchiveCodec.ReadTarNumber(tarBytes, pos + 124, 12);
+            if (pendingPaxSize >= 0L) {
+                sizeLong = pendingPaxSize;
+                pendingPaxSize = -1L;
+            }
+            if (sizeLong < 0L || sizeLong > (long)ArchiveByteBuffer.MaxUncompressedBytes) {
+                error = "invalid TAR entry size at offset " + Convert.ToString(pos);
+                return false;
+            }
+            int size = (int)sizeLong;
+            int dataStart = pos + 512;
+            if (dataStart + size > tarBytes.Length) {
+                error = "truncated TAR entry data for '" + fullName + "'";
+                return false;
+            }
+            int paddedSize = ((size + 511) / 512) * 512;
+            byte typeFlag = tarBytes[pos + 156];
+
+            if (typeFlag == (byte)76) { // GNU LongLink ('L')
+                int trimLen = size;
+                while (trimLen > 0 && (tarBytes[dataStart + trimLen - 1] & 255) == 0) {
+                    trimLen = trimLen - 1;
+                }
+                pendingLongName = Encoding.GetString(tarBytes, dataStart, trimLen);
+            } else if (typeFlag == (byte)120) { // PAX extended header ('x')
+                ArchiveCodec.ParsePaxHeader(tarBytes, dataStart, size, out pendingLongName, out pendingPaxSize);
+            } else if (typeFlag == (byte)103) { // PAX global header ('g')
+                // Skip global metadata block.
+            } else if (typeFlag == (byte)49 || typeFlag == (byte)50) { // hardlink ('1') / symlink ('2')
+                error = "unsafe TAR archive: links are not permitted ('" + fullName + "')";
+                return false;
+            } else if (typeFlag == (byte)53) { // directory ('5')
+                string entryName = pendingLongName.Length > 0 ? pendingLongName : fullName;
+                pendingLongName = "";
+                entries.Add(ArchiveEntry.DirectoryEntry(entryName, (int)modeLong));
+            } else if (typeFlag == (byte)48 || typeFlag == (byte)0) { // regular file ('0' or '\0')
+                string entryName = pendingLongName.Length > 0 ? pendingLongName : fullName;
+                pendingLongName = "";
+                bool isDir = entryName.EndsWith("/") && size == 0;
+                if (isDir) {
+                    entries.Add(ArchiveEntry.DirectoryEntry(entryName, (int)modeLong));
+                } else {
+                    byte[] payload = new byte[size];
+                    if (size > 0) {
+                        Array.Copy(tarBytes, dataStart, payload, 0, size);
+                    }
+                    entries.Add(ArchiveEntry.FileEntry(entryName, payload, (int)modeLong));
+                }
+            } else {
+                pendingLongName = "";
+            }
+
+            pos = dataStart + paddedSize;
+        }
+        return true;
+    }
+
+    private static void ParsePaxHeader(byte[] data, int offset, int length,
+                                       out string paxPath, out long paxSize) {
+        paxPath = "";
+        paxSize = -1L;
+        string text = Encoding.GetString(data, offset, length);
+        int i = 0;
+        while (i < text.Length) {
+            int sp = text.IndexOf(" ", i);
+            if (sp <= i) { break; }
+            int recLen = 0;
+            bool ok = true;
+            for (int k = i; k < sp; k = k + 1) {
+                int c = text[k] & 255;
+                if (c < 48 || c > 57) { ok = false; break; }
+                recLen = recLen * 10 + (c - 48);
+            }
+            if (!ok || recLen <= 0 || i + recLen > text.Length) { break; }
+            int lineEnd = i + recLen;
+            int contentEnd = lineEnd;
+            if (contentEnd > sp + 1 && (text[contentEnd - 1] & 255) == 10) {
+                contentEnd = contentEnd - 1;
+            }
+            string kv = text.Substring(sp + 1, contentEnd - (sp + 1));
+            int eq = kv.IndexOf("=");
+            if (eq > 0) {
+                string key = kv.Substring(0, eq);
+                string val = kv.Substring(eq + 1, kv.Length - eq - 1);
+                if (key == "path") {
+                    paxPath = val;
+                } else if (key == "size") {
+                    long parsed = 0L;
+                    bool numOk = val.Length > 0;
+                    for (int d = 0; d < val.Length; d = d + 1) {
+                        int ch = val[d] & 255;
+                        if (ch < 48 || ch > 57) { numOk = false; break; }
+                        parsed = parsed * 10L + (long)(ch - 48);
+                    }
+                    if (numOk) { paxSize = parsed; }
+                }
+            }
+            i = lineEnd;
+        }
+    }
+
+    private static bool IsZeroBlock(byte[] data, int offset) {
+        for (int i = 0; i < 512; i = i + 1) {
+            if ((data[offset + i] & 255) != 0) { return false; }
+        }
+        return true;
+    }
+
+    private static bool VerifyTarChecksum(byte[] data, int offset) {
+        long stored = ArchiveCodec.ReadTarNumber(data, offset + 148, 8);
+        if (stored < 0L) { return false; }
+        long unsignedSum = 0L;
+        long signedSum = 0L;
+        for (int i = 0; i < 512; i = i + 1) {
+            int b = (i >= 148 && i < 156) ? 32 : (data[offset + i] & 255);
+            unsignedSum = unsignedSum + (long)b;
+            signedSum = signedSum + (long)(b >= 128 ? (b - 256) : b);
+        }
+        return stored == unsignedSum || stored == signedSum;
+    }
+
+    private static string ReadTarString(byte[] data, int offset, int maxLen) {
+        int len = 0;
+        while (len < maxLen && (data[offset + len] & 255) != 0) {
+            len = len + 1;
+        }
+        if (len == 0) { return ""; }
+        return Encoding.GetString(data, offset, len);
+    }
+
+    private static long ReadTarNumber(byte[] data, int offset, int maxLen) {
+        if (maxLen <= 0) { return -1L; }
+        // Base-256 GNU binary extension (high bit set on first byte)
+        if ((data[offset] & 128) != 0) {
+            long val = (long)(data[offset] & 127);
+            for (int i = 1; i < maxLen; i = i + 1) {
+                val = (val << 8) | (long)(data[offset + i] & 255);
+            }
+            return val;
+        }
+        int i = 0;
+        while (i < maxLen && ((data[offset + i] & 255) == 32 || (data[offset + i] & 255) == 0)) {
+            i = i + 1;
+        }
+        long result = 0L;
+        bool sawDigit = false;
+        while (i < maxLen) {
+            int b = data[offset + i] & 255;
+            if (b == 0 || b == 32) { break; }
+            if (b < 48 || b > 55) { return -1L; }
+            sawDigit = true;
+            result = (result << 3) | (long)(b - 48);
+            i = i + 1;
+        }
+        return sawDigit ? result : 0L;
+    }
+
+    private static void WriteTarString(byte[] hdr, int offset, int maxLen, string text) {
+        if (text == null || text.Length == 0) { return; }
+        byte[] bytes = text.ToBytes();
+        int take = bytes.Length < maxLen ? bytes.Length : maxLen;
+        Array.Copy(bytes, 0, hdr, offset, take);
+    }
+
+    private static void WriteTarOctal(byte[] hdr, int offset, int fieldLen, long value) {
+        int digits = fieldLen - 1;
+        long v = value < 0L ? 0L : value;
+        for (int i = digits - 1; i >= 0; i = i - 1) {
+            hdr[offset + i] = (byte)(48 + (int)(v & 7L));
+            v = v >> 3;
+        }
+        hdr[offset + digits] = (byte)0;
+    }
+
+    // ---- PKZIP Reader ----
+
+    public static bool TryReadZip(byte[] data, out List<ArchiveEntry> entries, out string error) {
+        entries = new List<ArchiveEntry>();
+        error = "";
+        if (data == null || data.Length < 22) {
+            error = "invalid ZIP archive: file is smaller than 22-byte EOCD";
+            return false;
+        }
+
+        int eocdPos = ArchiveCodec.FindZipEocd(data);
+        if (eocdPos < 0) {
+            error = "invalid ZIP archive: End of Central Directory signature not found";
+            return false;
+        }
+
+        int entryCount = ArchiveCodec.ReadUInt16LE(data, eocdPos + 10);
+        uint cdSize = ArchiveCodec.ReadUInt32LE(data, eocdPos + 12);
+        uint cdOffset = ArchiveCodec.ReadUInt32LE(data, eocdPos + 16);
+        if ((long)cdOffset + (long)cdSize > (long)eocdPos) {
+            error = "invalid ZIP archive: central directory bounds exceed EOCD";
+            return false;
+        }
+
+        int pos = (int)cdOffset;
+        int cdEnd = (int)(cdOffset + cdSize);
+        for (int idx = 0; idx < entryCount; idx = idx + 1) {
+            if (pos + 46 > cdEnd) {
+                error = "truncated ZIP central directory header";
+                return false;
+            }
+            if (ArchiveCodec.ReadUInt32LE(data, pos) != 0x02014B50U) {
+                error = "invalid ZIP central directory signature";
+                return false;
+            }
+            int flags = ArchiveCodec.ReadUInt16LE(data, pos + 8);
+            int method = ArchiveCodec.ReadUInt16LE(data, pos + 10);
+            uint expectedCrc = ArchiveCodec.ReadUInt32LE(data, pos + 16);
+            uint compSize = ArchiveCodec.ReadUInt32LE(data, pos + 20);
+            uint uncompSize = ArchiveCodec.ReadUInt32LE(data, pos + 24);
+            int nameLen = ArchiveCodec.ReadUInt16LE(data, pos + 28);
+            int extraLen = ArchiveCodec.ReadUInt16LE(data, pos + 30);
+            int commentLen = ArchiveCodec.ReadUInt16LE(data, pos + 32);
+            uint extAttr = ArchiveCodec.ReadUInt32LE(data, pos + 38);
+            uint localOff = ArchiveCodec.ReadUInt32LE(data, pos + 42);
+
+            if ((flags & 1) != 0) {
+                error = "encrypted ZIP entries are not supported";
+                return false;
+            }
+            if (pos + 46 + nameLen + extraLen + commentLen > cdEnd) {
+                error = "truncated ZIP central directory entry metadata";
+                return false;
+            }
+            string name = Encoding.GetString(data, pos + 46, nameLen);
+            pos = pos + 46 + nameLen + extraLen + commentLen;
+
+            int unixType = (int)((extAttr >> 28) & 15U);
+            if (unixType == 10) { // S_IFLNK (0120000)
+                error = "unsafe ZIP archive: symbolic links are not permitted ('" + name + "')";
+                return false;
+            }
+
+            if ((long)localOff + 30L > (long)data.Length) {
+                error = "ZIP local file header out of bounds for '" + name + "'";
+                return false;
+            }
+            if (ArchiveCodec.ReadUInt32LE(data, (int)localOff) != 0x04034B50U) {
+                error = "invalid ZIP local file header signature for '" + name + "'";
+                return false;
+            }
+            int localNameLen = ArchiveCodec.ReadUInt16LE(data, (int)localOff + 26);
+            int localExtraLen = ArchiveCodec.ReadUInt16LE(data, (int)localOff + 28);
+            int dataStart = (int)localOff + 30 + localNameLen + localExtraLen;
+            if (dataStart < 0 || (long)dataStart + (long)compSize > (long)data.Length) {
+                error = "ZIP entry payload out of bounds for '" + name + "'";
+                return false;
+            }
+
+            int mode = (int)((extAttr >> 16) & 4095U);
+            bool isDir = name.EndsWith("/") && uncompSize == 0U;
+            if (isDir) {
+                entries.Add(ArchiveEntry.DirectoryEntry(name, mode));
+                continue;
+            }
+
+            byte[] payload = null;
+            if (method == 0) {
+                if (compSize != uncompSize) {
+                    error = "ZIP STORE entry size mismatch for '" + name + "'";
+                    return false;
+                }
+                payload = new byte[(int)uncompSize];
+                if (uncompSize > 0U) {
+                    Array.Copy(data, dataStart, payload, 0, (int)uncompSize);
+                }
+            } else if (method == 8) {
+                int endOff = 0;
+                if (!ArchiveCodec.TryInflateRaw(data, dataStart, (int)compSize, out payload, out endOff, out error)) {
+                    error = "failed to inflate ZIP entry '" + name + "': " + error;
+                    return false;
+                }
+            } else {
+                error = "unsupported ZIP compression method " + Convert.ToString(method) + " for '" + name + "'";
+                return false;
+            }
+
+            if ((uint)payload.Length != uncompSize) {
+                error = "ZIP uncompressed size mismatch for '" + name + "'";
+                return false;
+            }
+            uint actualCrc = Deflate.Crc32(payload);
+            if (actualCrc != expectedCrc) {
+                error = "ZIP CRC-32 checksum mismatch for '" + name + "'";
+                return false;
+            }
+
+            entries.Add(ArchiveEntry.FileEntry(name, payload, mode));
+        }
+
+        return true;
+    }
+
+    private static int FindZipEocd(byte[] data) {
+        int minPos = data.Length - 65557;
+        if (minPos < 0) { minPos = 0; }
+        for (int i = data.Length - 22; i >= minPos; i = i - 1) {
+            if (ArchiveCodec.ReadUInt32LE(data, i) == 0x06054B50U) {
+                int commentLen = ArchiveCodec.ReadUInt16LE(data, i + 20);
+                if (i + 22 + commentLen == data.Length) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    // ---- Safe Extraction & Path Sanitization (Zip-Slip Defense) ----
+
+    public static bool TrySanitizeArchivePath(string rawPath, bool isDirectory,
+                                              out string cleanRelPath, out string error) {
+        cleanRelPath = "";
+        error = "";
+        if (rawPath == null || rawPath.Length == 0) {
+            error = "unsafe archive entry: empty path";
+            return false;
+        }
+        for (int i = 0; i < rawPath.Length; i = i + 1) {
+            if ((rawPath[i] & 255) == 0) {
+                error = "unsafe archive entry path contains NUL byte";
+                return false;
+            }
+        }
+
+        string norm = rawPath.Replace("\\", "/");
+        if (norm.StartsWith("/")) {
+            error = "unsafe archive entry path (absolute path rejected): '" + rawPath + "'";
+            return false;
+        }
+        if (norm.Length >= 2 && (norm[1] & 255) == 58) { // ':' drive letter (e.g., C:/...)
+            error = "unsafe archive entry path (drive-qualified path rejected): '" + rawPath + "'";
+            return false;
+        }
+
+        StringBuilder sb = new StringBuilder();
+        int pos = 0;
+        while (pos < norm.Length) {
+            int next = norm.IndexOf("/", pos);
+            string seg = next >= 0
+                ? norm.Substring(pos, next - pos)
+                : norm.Substring(pos, norm.Length - pos);
+            pos = next >= 0 ? (next + 1) : norm.Length;
+
+            if (seg.Length == 0 || seg == ".") { continue; }
+            if (seg == "..") {
+                error = "unsafe archive entry path (path traversal rejected): '" + rawPath + "'";
+                return false;
+            }
+            if (seg.IndexOf(":") >= 0) {
+                error = "unsafe archive entry path (colon segment rejected): '" + rawPath + "'";
+                return false;
+            }
+            if (sb.Length > 0) { sb.Append("/"); }
+            sb.Append(seg);
+        }
+
+        cleanRelPath = sb.ToString();
+        if (cleanRelPath.Length == 0 && !isDirectory) {
+            error = "unsafe archive file entry resolves to archive root: '" + rawPath + "'";
+            return false;
+        }
+        return true;
+    }
+
+    private static bool ExtractEntriesToDirectory(List<ArchiveEntry> entries, string destDir, out string error) {
+        error = "";
+        if (destDir == null || destDir.Length == 0) {
+            error = "destination directory path is empty";
+            return false;
+        }
+        string absDest = PackageRegistry.TryFullPath(destDir);
+        string destPrefix = absDest.Replace("\\", "/");
+        while (destPrefix.Length > 1 && destPrefix.EndsWith("/")) {
+            destPrefix = destPrefix.Substring(0, destPrefix.Length - 1);
+        }
+        string destPrefixSlash = destPrefix + "/";
+
+        // Validate every single entry before touching the filesystem (atomic rejection of Zip-Slip).
+        List<string> cleanPaths = new List<string>();
+        for (int i = 0; i < entries.Count; i = i + 1) {
+            ArchiveEntry e = entries[i];
+            string clean = "";
+            if (!ArchiveCodec.TrySanitizeArchivePath(e.Path, e.IsDirectory, out clean, out error)) {
+                return false;
+            }
+            if (clean.Length > 0) {
+                string fullTarget = PackageRegistry.TryFullPath(Path.Combine(absDest, clean)).Replace("\\", "/");
+                if (fullTarget != destPrefix && !fullTarget.StartsWith(destPrefixSlash)) {
+                    error = "unsafe archive entry escapes destination directory: '" + e.Path + "'";
+                    return false;
+                }
+            }
+            cleanPaths.Add(clean);
+        }
+
+        if (!Directory.ExistsOnDisk(absDest)) {
+            Directory.CreateDirectory(absDest);
+        }
+
+        for (int i = 0; i < entries.Count; i = i + 1) {
+            ArchiveEntry e = entries[i];
+            string clean = cleanPaths[i];
+            if (clean.Length == 0) { continue; }
+            string targetPath = Path.Combine(absDest, clean);
+            if (e.IsDirectory) {
+                if (!Directory.ExistsOnDisk(targetPath)) {
+                    Directory.CreateDirectory(targetPath);
+                }
+            } else {
+                string parent = Path.GetDirectoryName(targetPath);
+                if (parent != null && parent.Length > 0 && !Directory.ExistsOnDisk(parent)) {
+                    Directory.CreateDirectory(parent);
+                }
+                try {
+                    File.WriteAllBytes(targetPath, e.Data != null ? e.Data : new byte[0]);
+                } catch (IOException ex) {
+                    error = "failed to write extracted file '" + targetPath + "': " + ex.Message;
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    // Collects all regular package files in rootDir into deterministic ArchiveEntry list for packing.
+    public static bool CollectDirectoryEntries(string rootDir, string archivePrefix,
+                                               out List<ArchiveEntry> entries, out string error) {
+        entries = new List<ArchiveEntry>();
+        error = "";
+        if (rootDir == null || rootDir.Length == 0 || !Directory.ExistsOnDisk(rootDir)) {
+            error = "source directory does not exist: '" + (rootDir != null ? rootDir : "") + "'";
+            return false;
+        }
+        List<string> relFiles = new List<string>();
+        if (!ArchiveCodec.WalkPackFiles(rootDir, "", 0, relFiles, out error)) {
+            return false;
+        }
+        Lockfile.SortStringList(relFiles);
+
+        string cleanPrefix = ArchiveCodec.NormalizeWritePath(archivePrefix, false);
+        for (int i = 0; i < relFiles.Count; i = i + 1) {
+            string rel = relFiles[i];
+            string full = Path.Combine(rootDir, rel);
+            byte[] content = null;
+            try {
+                content = File.ReadAllBytes(full);
+            } catch (IOException ex) {
+                error = "failed to read file '" + full + "' while packing: " + ex.Message;
+                return false;
+            }
+            string entryPath = cleanPrefix.Length > 0 ? (cleanPrefix + "/" + rel) : rel;
+            entries.Add(ArchiveEntry.FileEntry(entryPath, content, ArchiveEntry.DefaultFileMode));
+        }
+        return true;
+    }
+
+    private static bool WalkPackFiles(string rootDir, string relPrefix, int depth,
+                                      List<string> outFiles, out string error) {
+        error = "";
+        if (depth > 64) {
+            error = "package directory tree exceeds maximum depth (64)";
+            return false;
+        }
+        string curDir = relPrefix.Length == 0 ? rootDir : Path.Combine(rootDir, relPrefix);
+        List<string> files = Directory.GetFileNames(curDir);
+        for (int i = 0; i < files.Count; i = i + 1) {
+            string name = files[i];
+            if (ArchiveCodec.ShouldSkipPackEntry(name)) { continue; }
+            string full = Path.Combine(curDir, name);
+            if (Directory.IsSymlink(full)) { continue; }
+            string rel = relPrefix.Length == 0 ? name : (relPrefix + "/" + name);
+            outFiles.Add(rel);
+        }
+        List<string> subs = Directory.GetDirectories(curDir);
+        for (int i = 0; i < subs.Count; i = i + 1) {
+            string name = subs[i];
+            if (ArchiveCodec.ShouldSkipPackEntry(name)) { continue; }
+            string full = Path.Combine(curDir, name);
+            if (Directory.IsSymlink(full)) { continue; }
+            string rel = relPrefix.Length == 0 ? name : (relPrefix + "/" + name);
+            if (!ArchiveCodec.WalkPackFiles(rootDir, rel, depth + 1, outFiles, out error)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool ShouldSkipPackEntry(string name) {
+        return name == ".git"
+            || name == ".zan-packages"
+            || name == "build"
+            || name == "_scratch"
+            || name == ".zan-complete"
+            || name == ".zan-integrity"
+            || name.EndsWith(".tar.gz")
+            || name.EndsWith(".tgz")
+            || name.EndsWith(".zip");
+    }
+
+    private static string NormalizeWritePath(string raw, bool isDirectory) {
+        if (raw == null || raw.Length == 0) { return ""; }
+        string s = raw.Replace("\\", "/");
+        while (s.StartsWith("./")) { s = s.Substring(2, s.Length - 2); }
+        while (s.StartsWith("/")) { s = s.Substring(1, s.Length - 1); }
+        while (s.EndsWith("/")) { s = s.Substring(0, s.Length - 1); }
+        if (s.Length == 0) { return ""; }
+        return isDirectory ? (s + "/") : s;
+    }
+
+    private static int ReadUInt16LE(byte[] data, int offset) {
+        return (data[offset] & 255) | ((data[offset + 1] & 255) << 8);
+    }
+
+    private static uint ReadUInt32LE(byte[] data, int offset) {
+        return (uint)(data[offset] & 255)
+             | ((uint)(data[offset + 1] & 255) << 8)
+             | ((uint)(data[offset + 2] & 255) << 16)
+             | ((uint)(data[offset + 3] & 255) << 24);
+    }
+}
