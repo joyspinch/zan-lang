@@ -1,0 +1,220 @@
+// rt_core_arr.zan: Canonical 32B-header array runtime, unmanaged StringBuilder,
+// and canonical 32B-payload List<T> backing-buffer growth.
+// 100% pure Zan, zero ARC heap allocation, zero stubs.
+
+namespace Zan.Runtime.Core;
+
+// Unmanaged StringBuilder state (24 bytes on 64-bit)
+public struct CoreStringBuilder {
+    public nint Data;
+    public long Len;
+    public long Cap;
+}
+
+public static class CoreArr {
+    // ---- Canonical 32B-header Array Runtime ----
+
+    [Export("zan_arr_new")]
+    [NoAlloc]
+    public static nint ArrNew(long count, long elemSize, long meta) {
+        if (count < 0L || elemSize < 0L) CoreMem.PanicOom();
+        ulong hdrBytes = (ulong)CoreAbi.ArrHdrSize;
+        ulong payloadBytes = 0UL;
+        if (count > 0L && elemSize > 0L) {
+            if ((ulong)count > (CoreAbi.SizeMaxU64 - hdrBytes) / (ulong)elemSize) {
+                CoreMem.PanicOom();
+            }
+            payloadBytes = (ulong)count * (ulong)elemSize;
+        }
+        ulong total = hdrBytes + payloadBytes;
+        nint raw = CoreMem.AllocZero(1UL, total);
+        nint arr = raw + (nint)CoreAbi.ArrHdrSize;
+
+        NativeMemory.Write<long>(arr + (nint)CoreAbi.ArrRcOff, 1L);
+        NativeMemory.Write<ulong>(arr + (nint)CoreAbi.ArrRcMagicOff, CoreAbi.ArrayRcMagic);
+        NativeMemory.Write<long>(arr + (nint)CoreAbi.ArrCountOff, count);
+        ulong metaVal = (meta != 0L) ? (ulong)meta : CoreAbi.ArrayMagic;
+        NativeMemory.Write<ulong>(arr + (nint)CoreAbi.ArrMetaOff, metaVal);
+        return arr;
+    }
+
+    [Export("zan_arr_retain")]
+    [NoAlloc]
+    public static void ArrRetain(nint arr) {
+        if (arr == (nint)0) return;
+        long rc = Atomic.LoadAt<long>(arr + (nint)CoreAbi.ArrRcOff, MemoryOrder.Relaxed);
+        if (rc < 0L) return; // immortal / static array sentinel
+        Atomic.FetchAddAt<long>(arr + (nint)CoreAbi.ArrRcOff, 1L, MemoryOrder.Relaxed);
+    }
+
+    [Export("zan_arr_release")]
+    [NoAlloc]
+    public static void ArrRelease(nint arr, nint elemReleaseFn) {
+        if (arr == (nint)0) return;
+        long rc = Atomic.LoadAt<long>(arr + (nint)CoreAbi.ArrRcOff, MemoryOrder.Relaxed);
+        if (rc < 0L) return; // immortal / static array sentinel
+        long old = Atomic.FetchSubAt<long>(arr + (nint)CoreAbi.ArrRcOff, 1L, MemoryOrder.AcqRel);
+        if (old != 1L) return;
+
+        Atomic.Fence(MemoryOrder.Acquire);
+        if (elemReleaseFn != (nint)0) {
+            long count = NativeMemory.Read<long>(arr + (nint)CoreAbi.ArrCountOff);
+            for (long i = 0L; i < count; i++) {
+                nint elem = NativeMemory.At<nint>(arr, i);
+                if (elem != (nint)0) {
+                    NativeMemory.InvokeVoidWithCC<nint>("c", elemReleaseFn, elem);
+                }
+            }
+        }
+        CoreMem.FreeRaw(arr - (nint)CoreAbi.ArrHdrSize);
+    }
+
+    [Export("zan_arr_len")]
+    [NoAlloc]
+    public static long ArrLen(nint arr) {
+        if (arr == (nint)0) return 0L;
+        return NativeMemory.Read<long>(arr + (nint)CoreAbi.ArrCountOff);
+    }
+
+    [Export("zan_arr_bounds_check")]
+    [NoAlloc]
+    public static void ArrBoundsCheck(nint arr, long idx) {
+        if (arr == (nint)0) CoreMem.PanicNull();
+        long len = NativeMemory.Read<long>(arr + (nint)CoreAbi.ArrCountOff);
+        if (idx < 0L || idx >= len) {
+            CoreMem.PanicBounds(idx, len);
+        }
+    }
+
+    // ---- Unmanaged StringBuilder Runtime ----
+
+    [NoAlloc]
+    static void SbEnsure(nint sbPtr, long extra) {
+        if (extra <= 0L) return;
+        ref CoreStringBuilder sb = ref NativeMemory.AsRef<CoreStringBuilder>(sbPtr);
+        if (sb.Len > CoreAbi.LongMax - extra) CoreMem.PanicOom();
+        long need = sb.Len + extra;
+        if (need <= sb.Cap && sb.Data != (nint)0) return;
+
+        long newCap = (sb.Cap > 0L) ? sb.Cap : 32L;
+        while (newCap < need) {
+            if (newCap > CoreAbi.LongMax / 2L) {
+                newCap = need;
+                break;
+            }
+            newCap *= 2L;
+        }
+        sb.Data = CoreMem.ReallocRaw(sb.Data, (ulong)newCap);
+        sb.Cap = newCap;
+    }
+
+    [Export("zan_sb_new")]
+    [NoAlloc]
+    public static nint SbNew(long initCap) {
+        long cap = (initCap < 32L) ? 32L : initCap;
+        nint sbPtr = CoreMem.AllocRaw((ulong)sizeof(CoreStringBuilder));
+        ref CoreStringBuilder sb = ref NativeMemory.AsRef<CoreStringBuilder>(sbPtr);
+        sb.Data = CoreMem.AllocRaw((ulong)cap);
+        sb.Len = 0L;
+        sb.Cap = cap;
+        return sbPtr;
+    }
+
+    [Export("zan_sb_append_bytes")]
+    [NoAlloc]
+    public static void SbAppendBytes(nint sbPtr, nint ptr, long len) {
+        if (sbPtr == (nint)0 || ptr == (nint)0 || len <= 0L) return;
+        SbEnsure(sbPtr, len);
+        ref CoreStringBuilder sb = ref NativeMemory.AsRef<CoreStringBuilder>(sbPtr);
+        CoreCrt.CMemcpy(sb.Data + (nint)sb.Len, ptr, (ulong)len);
+        sb.Len = sb.Len + len;
+    }
+
+    [Export("zan_sb_append_str")]
+    [NoAlloc]
+    public static void SbAppendStr(nint sbPtr, nint s) {
+        if (sbPtr == (nint)0 || s == (nint)0) return;
+        long len = CoreStr.StrLen(s);
+        if (len > 0L) {
+            SbAppendBytes(sbPtr, s, len);
+        }
+    }
+
+    [Export("zan_sb_append_i64")]
+    [NoAlloc]
+    public static void SbAppendI64(nint sbPtr, long v) {
+        if (sbPtr == (nint)0) return;
+        CoreBuf32 buf = new CoreBuf32();
+        nint bp = NativeMemory.AddressOf(ref buf);
+        ulong n = CoreMem.BufAppendI64(bp, 32UL, 0UL, v);
+        if (n > 0UL) {
+            SbAppendBytes(sbPtr, bp, (long)n);
+        }
+    }
+
+    [Export("zan_sb_to_str")]
+    [NoAlloc]
+    public static nint SbToStr(nint sbPtr) {
+        if (sbPtr == (nint)0) return CoreStr.StrNew((nint)0, 0L);
+        ref CoreStringBuilder sb = ref NativeMemory.AsRef<CoreStringBuilder>(sbPtr);
+        return CoreStr.StrNew(sb.Data, sb.Len);
+    }
+
+    [Export("zan_sb_free")]
+    [NoAlloc]
+    public static void SbFree(nint sbPtr) {
+        if (sbPtr == (nint)0) return;
+        ref CoreStringBuilder sb = ref NativeMemory.AsRef<CoreStringBuilder>(sbPtr);
+        if (sb.Data != (nint)0) {
+            CoreMem.FreeRaw(sb.Data);
+            sb.Data = (nint)0;
+        }
+        CoreMem.FreeRaw(sbPtr);
+    }
+
+    // ---- Canonical 32B-payload List<T> Growth ----
+    // List<T> payload after 8B class header: [+0] data, [+8] count, [+16] cap, [+24] elemMeta
+
+    [Export("zan_list_grow")]
+    [NoAlloc]
+    public static nint ListGrow(nint listPtr, long elemSize, long minCap) {
+        if (listPtr == (nint)0) CoreMem.PanicNull();
+        if (elemSize < 0L || minCap < 0L) CoreMem.PanicOom();
+
+        nint oldData = NativeMemory.Read<nint>(listPtr + (nint)CoreAbi.ListDataOff);
+        long oldCap = NativeMemory.Read<long>(listPtr + (nint)CoreAbi.ListCapOff);
+        if (minCap <= oldCap && oldData != (nint)0) return oldData;
+
+        long newCap = (oldCap > 0L) ? oldCap : 4L;
+        while (newCap < minCap) {
+            if (newCap > CoreAbi.LongMax / 2L) {
+                newCap = minCap;
+                break;
+            }
+            newCap *= 2L;
+        }
+
+        if (elemSize == 0L) {
+            nint zBuf = (oldData != (nint)0) ? oldData : CoreMem.AllocZero(1UL, 1UL);
+            NativeMemory.Write<nint>(listPtr + (nint)CoreAbi.ListDataOff, zBuf);
+            NativeMemory.Write<long>(listPtr + (nint)CoreAbi.ListCapOff, newCap);
+            return zBuf;
+        }
+
+        if ((ulong)newCap > CoreAbi.SizeMaxU64 / (ulong)elemSize) {
+            CoreMem.PanicOom();
+        }
+        ulong newBytes = (ulong)newCap * (ulong)elemSize;
+        ulong oldBytes = (oldCap > 0L) ? ((ulong)oldCap * (ulong)elemSize) : 0UL;
+
+        nint newData = (oldData != (nint)0)
+            ? CoreMem.ReallocRaw(oldData, newBytes)
+            : CoreMem.AllocRaw(newBytes);
+        if (newBytes > oldBytes) {
+            CoreCrt.CMemset(newData + (nint)oldBytes, 0, newBytes - oldBytes);
+        }
+        NativeMemory.Write<nint>(listPtr + (nint)CoreAbi.ListDataOff, newData);
+        NativeMemory.Write<long>(listPtr + (nint)CoreAbi.ListCapOff, newCap);
+        return newData;
+    }
+}

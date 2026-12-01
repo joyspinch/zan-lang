@@ -1,0 +1,257 @@
+// rt_core_str.zan: Canonical pure-Zan string runtime supporting both 12B-header
+// heap strings (vbase = p - 16, never touching [-16..-13]) and 8B-header compact
+// static literals (STRLIT_TAG bit 31 = 1 -> single-branch zero-cost RC skip).
+// 100% pure Zan, zero ARC heap allocation, zero stubs.
+
+namespace Zan.Runtime.Core;
+
+public static class CoreStr {
+    // ---- Internal allocator (never reads or writes [-16..-13]) ----
+
+    [NoAlloc]
+    static nint AllocHeapString(long len) {
+        if (len < 0L) len = 0L;
+        ulong ulen = (ulong)len;
+        if (ulen > CoreAbi.SizeMaxU64 - (ulong)CoreAbi.StrVbase - 1UL) {
+            CoreMem.PanicOom();
+        }
+        ulong total = (ulong)CoreAbi.StrVbase + ulen + 1UL;
+        nint raw = CoreMem.AllocRaw(total);
+        nint s = raw + (nint)CoreAbi.StrVbase;
+
+        uint cachedLen = (ulen <= 0xFFFFFFFFUL && (uint)ulen != CoreAbi.StrLenUnknown)
+            ? (uint)ulen
+            : CoreAbi.StrLenUnknown;
+        NativeMemory.Write<uint>(s + (nint)CoreAbi.StrLenOff, cachedLen);
+        ulong hdrWord = (CoreAbi.StringTag << 32) | 1UL;
+        NativeMemory.Write<ulong>(s + (nint)CoreAbi.HdrWordOff, hdrWord);
+        NativeMemory.At<byte>(s, len) = (byte)0;
+        return s;
+    }
+
+    // ---- Allocation & Reference Counting ----
+
+    [Export("zan_str_new")]
+    [NoAlloc]
+    public static nint StrNew(nint bytes, long len) {
+        if (len < 0L) len = 0L;
+        nint s = AllocHeapString(len);
+        if (len > 0L) {
+            if (bytes != (nint)0) {
+                CoreCrt.CMemcpy(s, bytes, (ulong)len);
+            } else {
+                CoreCrt.CMemset(s, 0, (ulong)len);
+            }
+        }
+        return s;
+    }
+
+    [Export("zan_str_retain")]
+    [NoAlloc]
+    public static void StrRetain(nint s) {
+        if (s == (nint)0) return;
+        ulong hdr = Atomic.LoadAt<ulong>(s + (nint)CoreAbi.HdrWordOff, MemoryOrder.Relaxed);
+        // Bit 63 = 1 covers STRLIT_TAG (compact static literal) -> zero-write skip
+        if ((long)hdr < 0L) return;
+        uint rc = (uint)hdr;
+        if (rc == CoreAbi.RcImmortal) return;
+        if (rc >= CoreAbi.RcSaturateThreshold) {
+            Atomic.StoreAt<uint>(s + (nint)CoreAbi.RcOff, CoreAbi.RcImmortal, MemoryOrder.Relaxed);
+            return;
+        }
+        uint old = Atomic.FetchAddAt<uint>(s + (nint)CoreAbi.RcOff, 1U, MemoryOrder.Relaxed);
+        if (old >= CoreAbi.RcSaturateThreshold) {
+            Atomic.StoreAt<uint>(s + (nint)CoreAbi.RcOff, CoreAbi.RcImmortal, MemoryOrder.Relaxed);
+        }
+    }
+
+    [Export("zan_str_release")]
+    [NoAlloc]
+    public static void StrRelease(nint s) {
+        if (s == (nint)0) return;
+        ulong hdr = Atomic.LoadAt<ulong>(s + (nint)CoreAbi.HdrWordOff, MemoryOrder.Relaxed);
+        // Bit 63 = 1 covers STRLIT_TAG (compact static literal) -> zero-write skip
+        if ((long)hdr < 0L) return;
+        uint rc = (uint)hdr;
+        if (rc == CoreAbi.RcImmortal) return;
+        uint old = Atomic.FetchSubAt<uint>(s + (nint)CoreAbi.RcOff, 1U, MemoryOrder.AcqRel);
+        if (old == 1U) {
+            Atomic.Fence(MemoryOrder.Acquire);
+            CoreMem.FreeRaw(s - (nint)CoreAbi.StrVbase);
+        }
+    }
+
+    // ---- Length, Concat, Comparison, Slice, Search ----
+
+    [Export("zan_str_len")]
+    [NoAlloc]
+    public static long StrLen(nint s) {
+        if (s == (nint)0) return 0L;
+        ulong hdr = NativeMemory.Read<ulong>(s + (nint)CoreAbi.HdrWordOff);
+        ulong tag = hdr >> 32;
+        if (tag == CoreAbi.StrLitTag) {
+            uint litLen = (uint)(hdr & 0xFFFFFFFFUL);
+            if (litLen != CoreAbi.StrLenUnknown) return (long)litLen;
+        } else if (tag == CoreAbi.StringTag) {
+            uint heapLen = NativeMemory.Read<uint>(s + (nint)CoreAbi.StrLenOff);
+            if (heapLen != CoreAbi.StrLenUnknown) return (long)heapLen;
+        }
+        return (long)CoreCrt.CStrlen(s);
+    }
+
+    [Export("zan_str_concat")]
+    [NoAlloc]
+    public static nint StrConcat(nint a, nint b) {
+        long la = StrLen(a);
+        long lb = StrLen(b);
+        if (la == 0L && lb == 0L) return AllocHeapString(0L);
+        if (la > CoreAbi.LongMax - lb) CoreMem.PanicOom();
+        long total = la + lb;
+        nint res = AllocHeapString(total);
+        if (la > 0L) CoreCrt.CMemcpy(res, a, (ulong)la);
+        if (lb > 0L) CoreCrt.CMemcpy(res + (nint)la, b, (ulong)lb);
+        return res;
+    }
+
+    [Export("zan_str_eq")]
+    [NoAlloc]
+    public static int StrEq(nint a, nint b) {
+        if (a == b) return 1;
+        if (a == (nint)0 || b == (nint)0) return 0;
+        long la = StrLen(a);
+        long lb = StrLen(b);
+        if (la != lb) return 0;
+        if (la == 0L) return 1;
+        return CoreCrt.CMemcmp(a, b, (ulong)la) == 0 ? 1 : 0;
+    }
+
+    [Export("zan_str_cmp")]
+    [NoAlloc]
+    public static int StrCmp(nint a, nint b) {
+        if (a == b) return 0;
+        if (a == (nint)0) return -1;
+        if (b == (nint)0) return 1;
+        long la = StrLen(a);
+        long lb = StrLen(b);
+        long minLen = (la < lb) ? la : lb;
+        if (minLen > 0L) {
+            int c = CoreCrt.CMemcmp(a, b, (ulong)minLen);
+            if (c != 0) return (c < 0) ? -1 : 1;
+        }
+        if (la < lb) return -1;
+        if (la > lb) return 1;
+        return 0;
+    }
+
+    [Export("zan_str_slice")]
+    [NoAlloc]
+    public static nint StrSlice(nint s, long start, long len) {
+        if (s == (nint)0 || len <= 0L) return AllocHeapString(0L);
+        long slen = StrLen(s);
+        if (start < 0L) start = 0L;
+        if (start >= slen) return AllocHeapString(0L);
+        long avail = slen - start;
+        long take = (len < avail) ? len : avail;
+        return StrNew(s + (nint)start, take);
+    }
+
+    [Export("zan_str_index_of")]
+    [NoAlloc]
+    public static long StrIndexOf(nint hay, nint needle, long start) {
+        if (hay == (nint)0 || needle == (nint)0) return -1L;
+        long hlen = StrLen(hay);
+        long nlen = StrLen(needle);
+        if (start < 0L) start = 0L;
+        if (nlen == 0L) return (start <= hlen) ? start : -1L;
+        if (start > hlen || nlen > hlen - start) return -1L;
+
+        byte first = NativeMemory.At<byte>(needle, 0L);
+        long limit = hlen - nlen;
+        for (long i = start; i <= limit; i++) {
+            if (NativeMemory.At<byte>(hay, i) == first) {
+                if (nlen == 1L || CoreCrt.CMemcmp(hay + (nint)(i + 1L), needle + (nint)1, (ulong)(nlen - 1L)) == 0) {
+                    return i;
+                }
+            }
+        }
+        return -1L;
+    }
+
+    // ---- Primitive-to-String Conversions ----
+
+    [Export("zan_str_from_i64")]
+    [NoAlloc]
+    public static nint StrFromI64(long v) {
+        CoreBuf32 buf = new CoreBuf32();
+        nint bp = NativeMemory.AddressOf(ref buf);
+        ulong n = CoreMem.BufAppendI64(bp, 32UL, 0UL, v);
+        return StrNew(bp, (long)n);
+    }
+
+    [Export("zan_str_from_u64")]
+    [NoAlloc]
+    public static nint StrFromU64(ulong v) {
+        CoreBuf32 buf = new CoreBuf32();
+        nint bp = NativeMemory.AddressOf(ref buf);
+        ulong n = CoreMem.BufAppendU64(bp, 32UL, 0UL, v);
+        return StrNew(bp, (long)n);
+    }
+
+    [NoAlloc]
+    public static ulong FormatF64ToBuf(double v, nint buf, ulong cap) {
+        if (buf == (nint)0 || cap == 0UL) return 0UL;
+        ulong bits = NativeMemory.BitCast<double, ulong>(v);
+        ulong exp = (bits >> 52) & 0x7FFUL;
+        ulong frac = bits & 0x000FFFFFFFFFFFFFUL;
+        bool neg = (bits >> 63) != 0UL;
+        if (exp == 0x7FFUL) {
+            if (frac != 0UL) return CoreMem.BufAppendCStr(buf, cap, 0UL, (nint)"NaN");
+            return CoreMem.BufAppendCStr(buf, cap, 0UL, neg ? (nint)"-Infinity" : (nint)"Infinity");
+        }
+        if (v == 0.0) {
+            return CoreMem.BufAppendChar(buf, cap, 0UL, (byte)48);
+        }
+        nint fnSn = NativeMemory.FunctionPointer(CoreCrt.CSnprintf);
+        int written = NativeMemory.InvokeVariadic<int>(fnSn, 3, buf, cap, (nint)"%.15g", v);
+        if (written <= 0) {
+            return CoreMem.BufAppendChar(buf, cap, 0UL, (byte)48);
+        }
+        ulong ulen = (ulong)written;
+        if (ulen >= cap) {
+            ulen = cap - 1UL;
+            NativeMemory.At<byte>(buf, (long)ulen) = (byte)0;
+        }
+        return ulen;
+    }
+
+    [Export("zan_str_from_f64")]
+    [NoAlloc]
+    public static nint StrFromF64(double v) {
+        CoreBuf64 buf = new CoreBuf64();
+        nint bp = NativeMemory.AddressOf(ref buf);
+        ulong n = FormatF64ToBuf(v, bp, 64UL);
+        return StrNew(bp, (long)n);
+    }
+
+    [Export("zan_str_from_bool")]
+    [NoAlloc]
+    public static nint StrFromBool(int b) {
+        if (b != 0) return StrNew((nint)"true", 4L);
+        return StrNew((nint)"false", 5L);
+    }
+
+    // ---- Deterministic 64-bit FNV-1a Hash ----
+
+    [Export("zan_str_hash")]
+    [NoAlloc]
+    public static ulong StrHash(nint s) {
+        if (s == (nint)0) return 0UL;
+        long len = StrLen(s);
+        ulong h = 0xCBF29CE484222325UL;
+        for (long i = 0L; i < len; i++) {
+            h ^= (ulong)NativeMemory.At<byte>(s, i);
+            h *= 0x00000100000001B3UL;
+        }
+        return h;
+    }
+}
