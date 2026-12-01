@@ -1,0 +1,623 @@
+// GuiHost.zan: Unified pure-Zan GUI runtime orchestrating surfaces, native windows,
+// CPU/GPU backends, TrueType fonts, glyph caching, and text/2D/GPU rendering.
+
+using System;
+using System.Collections.Generic;
+using Zan.Drivers.Gui.Core;
+using Zan.Drivers.Gui.Font;
+using Zan.Drivers.Gui.Gpu;
+using Zan.Drivers.Gui.Platform;
+
+namespace Zan.Drivers.Gui.Abi;
+
+public class GuiHost : IDisposable {
+    private CpuGuiBackend cpuBackend;
+    private GuiGlBackend gpuBackend;
+    private Dictionary<int, GuiSurface> surfaces;
+    private Dictionary<int, NativeWindow> windows;
+    private Dictionary<int, TrueTypeFont> fonts;
+    private GlyphCache glyphCache;
+    private Dictionary<long, GuiGlyphTile> glyphTileCache;
+    private int nextSurfaceId;
+    private int nextWindowId;
+    private int nextFontId;
+    private uint nextGlyphTileId;
+    private bool disposed;
+
+    public GuiHost() {
+        this.InitHost(false);
+    }
+
+    public GuiHost(bool enableGpu) {
+        this.InitHost(enableGpu);
+    }
+
+    private void InitHost(bool enableGpu) {
+        this.cpuBackend = new CpuGuiBackend();
+        this.gpuBackend = null;
+        this.surfaces = new Dictionary<int, GuiSurface>();
+        this.windows = new Dictionary<int, NativeWindow>();
+        this.fonts = new Dictionary<int, TrueTypeFont>();
+        this.glyphCache = new GlyphCache();
+        this.glyphTileCache = new Dictionary<long, GuiGlyphTile>();
+        this.nextSurfaceId = 1;
+        this.nextWindowId = 1;
+        this.nextFontId = 1;
+        this.nextGlyphTileId = 1U;
+        this.disposed = false;
+        if (enableGpu) {
+            this.EnableGpu();
+        }
+    }
+
+    public bool IsDisposed {
+        get { return this.disposed; }
+    }
+
+    public CpuGuiBackend CpuBackend {
+        get { return this.cpuBackend; }
+    }
+
+    public GuiGlBackend GpuBackend {
+        get { return this.gpuBackend; }
+    }
+
+    public bool IsGpuActive {
+        get { return !this.disposed && this.gpuBackend != null && this.gpuBackend.IsGpuActive; }
+    }
+
+    public IGuiBackend ActiveBackend {
+        get {
+            if (this.IsGpuActive) {
+                return this.gpuBackend;
+            }
+            return this.cpuBackend;
+        }
+    }
+
+    public GlyphCache Glyphs {
+        get { return this.glyphCache; }
+    }
+
+    public int SurfaceCount {
+        get { return this.surfaces != null ? this.surfaces.Count : 0; }
+    }
+
+    public int WindowCount {
+        get { return this.windows != null ? this.windows.Count : 0; }
+    }
+
+    public int FontCount {
+        get { return this.fonts != null ? this.fonts.Count : 0; }
+    }
+
+    // ---- Backend Mode Management ----
+
+    public bool EnableGpu() {
+        if (this.disposed) {
+            return false;
+        }
+        if (this.gpuBackend != null) {
+            return this.gpuBackend.IsGpuActive || this.gpuBackend.TryInitializeGpu();
+        }
+        GuiGlBackend backend = new GuiGlBackend(true);
+        if (!backend.IsGpuActive) {
+            backend.Dispose();
+            return false;
+        }
+        this.gpuBackend = backend;
+        return true;
+    }
+
+    public void DisableGpu() {
+        if (this.gpuBackend == null) {
+            return;
+        }
+        if (this.surfaces != null && this.gpuBackend.IsGpuActive) {
+            foreach (GuiSurface s in this.surfaces.Values) {
+                if (s != null && s.IsValid()) {
+                    this.gpuBackend.SyncToCpu(s);
+                }
+            }
+        }
+        this.gpuBackend.Dispose();
+        this.gpuBackend = null;
+    }
+
+    // ---- Surface Registry ----
+
+    public int CreateSurface(int width, int height) {
+        return this.CreateSurface(width, height, 0U);
+    }
+
+    public int CreateSurface(int width, int height, uint clearColor) {
+        if (this.disposed || width <= 0 || height <= 0) {
+            return 0;
+        }
+        int id = this.nextSurfaceId;
+        this.nextSurfaceId = this.nextSurfaceId + 1;
+        GuiSurface surface = new GuiSurface(id, width, height, clearColor);
+        if (!surface.IsValid()) {
+            return 0;
+        }
+        this.surfaces[id] = surface;
+        return id;
+    }
+
+    public GuiSurface GetSurface(int id) {
+        if (this.disposed || id <= 0 || this.surfaces == null) {
+            return null;
+        }
+        GuiSurface surface = null;
+        if (this.surfaces.TryGetValue(id, out surface)) {
+            return surface;
+        }
+        return null;
+    }
+
+    public bool ResizeSurface(int id, int width, int height) {
+        if (this.disposed || id <= 0 || width <= 0 || height <= 0) {
+            return false;
+        }
+        GuiSurface oldSurface = this.GetSurface(id);
+        if (oldSurface == null) {
+            return false;
+        }
+        if (oldSurface.Width == width && oldSurface.Height == height) {
+            return true;
+        }
+        GuiSurface resized = new GuiSurface(id, width, height, 0U);
+        if (!resized.IsValid()) {
+            return false;
+        }
+        if (this.gpuBackend != null) {
+            this.gpuBackend.DropSurface(oldSurface);
+        }
+        this.surfaces[id] = resized;
+        return true;
+    }
+
+    public bool DestroySurface(int id) {
+        if (this.disposed || id <= 0 || this.surfaces == null) {
+            return false;
+        }
+        GuiSurface surface = null;
+        if (!this.surfaces.TryGetValue(id, out surface)) {
+            return false;
+        }
+        if (this.gpuBackend != null && surface != null) {
+            this.gpuBackend.DropSurface(surface);
+        }
+        this.surfaces.Remove(id);
+        return true;
+    }
+
+    public void SyncSurfaceToCpu(GuiSurface surface) {
+        if (this.disposed || surface == null || !surface.IsValid()) {
+            return;
+        }
+        if (this.gpuBackend != null && this.gpuBackend.IsGpuActive) {
+            this.gpuBackend.Flush(surface);
+            this.gpuBackend.SyncToCpu(surface);
+        }
+    }
+
+    // ---- Window Registry ----
+
+    public int CreateWindow(NativeWindowConfig config) {
+        if (this.disposed) {
+            return 0;
+        }
+        NativeWindowConfig norm = (config != null ? config : NativeWindowConfig.Default()).Normalized();
+        NativeWindow win = new NativeWindow(norm);
+        if (!win.IsOpen) {
+            win.Dispose();
+            return 0;
+        }
+        int id = this.nextWindowId;
+        this.nextWindowId = this.nextWindowId + 1;
+        this.windows[id] = win;
+        return id;
+    }
+
+    public int CreateWindow(string title, int width, int height) {
+        return this.CreateWindow(new NativeWindowConfig(title, width, height));
+    }
+
+    public NativeWindow GetWindow(int id) {
+        if (this.disposed || id <= 0 || this.windows == null) {
+            return null;
+        }
+        NativeWindow win = null;
+        if (this.windows.TryGetValue(id, out win)) {
+            return win;
+        }
+        return null;
+    }
+
+    public bool PresentSurface(int windowId, int surfaceId) {
+        NativeWindow win = this.GetWindow(windowId);
+        GuiSurface surface = this.GetSurface(surfaceId);
+        if (win == null || !win.IsOpen || surface == null || !surface.IsValid()) {
+            return false;
+        }
+        if (this.gpuBackend != null && this.gpuBackend.IsGpuActive && !win.IsLayered) {
+            if (this.gpuBackend.Present(surface, win.Handle)) {
+                return true;
+            }
+            this.gpuBackend.SyncToCpu(surface);
+        }
+        return win.PresentArgb32(surface.Pixels, surface.Width, surface.Height);
+    }
+
+    public int PollEvents(int windowId, List<GuiEvent> events) {
+        NativeWindow win = this.GetWindow(windowId);
+        if (win == null || !win.IsOpen) {
+            return 0;
+        }
+        return win.PollEvents(events);
+    }
+
+    public bool DestroyWindow(int id) {
+        if (this.disposed || id <= 0 || this.windows == null) {
+            return false;
+        }
+        NativeWindow win = null;
+        if (!this.windows.TryGetValue(id, out win)) {
+            return false;
+        }
+        this.windows.Remove(id);
+        if (win != null) {
+            if (this.gpuBackend != null && win.Handle != (nint)0) {
+                this.gpuBackend.DropWindow(win.Handle);
+            }
+            win.Dispose();
+        }
+        return true;
+    }
+
+    // ---- Font Registry & Text Rendering ----
+
+    public int LoadFont(string path) {
+        return this.LoadFont(path, 0);
+    }
+
+    public int LoadFont(string path, int fontIndex) {
+        if (this.disposed || path == null || path.Length == 0 || fontIndex < 0) {
+            return 0;
+        }
+        TrueTypeFont font = TrueTypeFont.LoadFromFile(path, fontIndex);
+        if (font == null) {
+            return 0;
+        }
+        int id = this.nextFontId;
+        this.nextFontId = this.nextFontId + 1;
+        this.fonts[id] = font;
+        return id;
+    }
+
+    public int LoadFontBytes(byte[] data) {
+        return this.LoadFontBytes(data, 0);
+    }
+
+    public int LoadFontBytes(byte[] data, int fontIndex) {
+        if (this.disposed || data == null || data.Length < 12 || fontIndex < 0) {
+            return 0;
+        }
+        TrueTypeFont font = TrueTypeFont.LoadFromBytes(data, fontIndex);
+        if (font == null) {
+            return 0;
+        }
+        int id = this.nextFontId;
+        this.nextFontId = this.nextFontId + 1;
+        this.fonts[id] = font;
+        return id;
+    }
+
+    public TrueTypeFont GetFont(int fontId) {
+        if (this.disposed || fontId <= 0 || this.fonts == null) {
+            return null;
+        }
+        TrueTypeFont font = null;
+        if (this.fonts.TryGetValue(fontId, out font)) {
+            return font;
+        }
+        return null;
+    }
+
+    public bool UnloadFont(int fontId) {
+        if (this.disposed || fontId <= 0 || this.fonts == null) {
+            return false;
+        }
+        if (!this.fonts.ContainsKey(fontId)) {
+            return false;
+        }
+        this.fonts.Remove(fontId);
+        return true;
+    }
+
+    public void MeasureText(int fontId, string text, float sizePx, out float width, out float height) {
+        width = 0.0f;
+        height = 0.0f;
+        TrueTypeFont font = this.GetFont(fontId);
+        if (font == null || text == null || text.Length == 0 || sizePx <= 0.0f) {
+            return;
+        }
+        TextLayouter.MeasureText(font, text, sizePx, out width, out height);
+    }
+
+    private GuiGlyphTile GetOrCreateGlyphTile(TrueTypeFont font, int glyphId, int codepoint, float sizePx, out GlyphBitmap bmp) {
+        bmp = this.glyphCache.GetOrRasterize(font, glyphId, codepoint, sizePx);
+        if (bmp == null || !bmp.IsValid()) {
+            return null;
+        }
+        int qSize = GlyphCache.QuantizeSizePx(sizePx);
+        long key = GlyphCache.MakeKey(font.FontId, glyphId, qSize);
+        GuiGlyphTile existing = null;
+        if (this.glyphTileCache.TryGetValue(key, out existing) && existing != null) {
+            if (existing.Width == bmp.Width && existing.Height == bmp.Height && existing.Coverage == bmp.Coverage) {
+                return existing;
+            }
+        }
+        uint tileId = this.nextGlyphTileId;
+        this.nextGlyphTileId = this.nextGlyphTileId + 1U;
+        if (this.nextGlyphTileId == 0U) {
+            this.nextGlyphTileId = 1U;
+        }
+        int advance = (int)((double)bmp.AdvanceX + 0.5);
+        // Left=0 and Top=0 so CpuGuiBackend and GuiGlBackend both place the tile at exact (item.X, item.Y).
+        GuiGlyphTile tile = new GuiGlyphTile(
+            tileId, 1U, bmp.Width, bmp.Height, 0, 0, advance, 1, 0, bmp.Coverage
+        );
+        if (this.glyphTileCache.Count >= GlyphCache.DefaultMaxEntries * 2) {
+            this.glyphTileCache.Clear();
+        }
+        this.glyphTileCache[key] = tile;
+        return tile;
+    }
+
+    public bool DrawText(int surfaceId, int fontId, int x, int y, string text, uint color, float sizePx) {
+        GuiSurface surface = this.GetSurface(surfaceId);
+        TrueTypeFont font = this.GetFont(fontId);
+        if (surface == null || !surface.IsValid() || font == null || sizePx <= 0.0f) {
+            return false;
+        }
+        if (text == null || text.Length == 0) {
+            return true;
+        }
+        List<PositionedGlyph> layout = TextLayouter.LayoutText(font, text, sizePx);
+        if (layout == null || layout.Count == 0) {
+            return true;
+        }
+
+        GuiGlyphItem[] items = new GuiGlyphItem[layout.Count];
+        int count = 0;
+        for (int i = 0; i < layout.Count; i = i + 1) {
+            PositionedGlyph pg = layout[i];
+            GlyphBitmap bmp = null;
+            GuiGlyphTile tile = this.GetOrCreateGlyphTile(font, pg.GlyphId, pg.Codepoint, sizePx, out bmp);
+            if (tile == null || bmp == null) {
+                continue;
+            }
+            int gx = x + (int)Math.Round((double)pg.X) + bmp.Left;
+            int gy = y + (int)Math.Round((double)pg.Y) - bmp.Top;
+            items[count] = new GuiGlyphItem(tile, gx, gy);
+            count = count + 1;
+        }
+        if (count > 0) {
+            GuiGlyphRun run = new GuiGlyphRun(color, items, count);
+            this.ActiveBackend.GlyphRun(surface, run);
+            for (int i = 0; i < count; i = i + 1) {
+                items[i].Tile = null;
+            }
+        }
+        return true;
+    }
+
+    // ---- High-Level 2D Drawing & Blitting ----
+
+    public void Clear(int surfaceId, uint color) {
+        GuiSurface surface = this.GetSurface(surfaceId);
+        if (surface == null || !surface.IsValid()) {
+            return;
+        }
+        this.ActiveBackend.ClearRect(surface, 0, 0, surface.Width, surface.Height, color);
+    }
+
+    public void FillRect(int surfaceId, int x, int y, int w, int h, uint color) {
+        GuiSurface surface = this.GetSurface(surfaceId);
+        if (surface == null || !surface.IsValid()) {
+            return;
+        }
+        this.ActiveBackend.FillRect(surface, x, y, w, h, color);
+    }
+
+    public void FillRound(int surfaceId, int x, int y, int w, int h, int radius, int corners, uint color) {
+        GuiSurface surface = this.GetSurface(surfaceId);
+        if (surface == null || !surface.IsValid()) {
+            return;
+        }
+        this.ActiveBackend.FillRound(surface, x, y, w, h, radius, corners, color);
+    }
+
+    public void DrawRound(int surfaceId, int x, int y, int w, int h, int radius, int corners, uint color, int thickness) {
+        GuiSurface surface = this.GetSurface(surfaceId);
+        if (surface == null || !surface.IsValid()) {
+            return;
+        }
+        this.ActiveBackend.DrawRound(surface, x, y, w, h, radius, corners, color, thickness);
+    }
+
+    public void FillVGrad(int surfaceId, int x, int y, int w, int h, int radius, int corners, uint top, uint bottom) {
+        GuiSurface surface = this.GetSurface(surfaceId);
+        if (surface == null || !surface.IsValid()) {
+            return;
+        }
+        this.ActiveBackend.FillVGrad(surface, x, y, w, h, radius, corners, top, bottom);
+    }
+
+    public void ShadowRound(int surfaceId, int x, int y, int w, int h, int radius, int blur, uint color) {
+        GuiSurface surface = this.GetSurface(surfaceId);
+        if (surface == null || !surface.IsValid()) {
+            return;
+        }
+        this.ActiveBackend.ShadowRound(surface, x, y, w, h, radius, blur, color);
+    }
+
+    public void FillInitialShape(int surfaceId, int x, int y, int w, int h, int radius, uint color) {
+        GuiSurface surface = this.GetSurface(surfaceId);
+        if (surface == null || !surface.IsValid()) {
+            return;
+        }
+        if (this.IsGpuActive) {
+            this.gpuBackend.FillRound(surface, x, y, w, h, radius, GuiColorOps.CornersAll, color);
+        } else {
+            this.cpuBackend.FillInitialShape(surface, x, y, w, h, radius, GuiColorOps.CornersAll, color);
+        }
+    }
+
+    public void SetClip(int surfaceId, int x0, int y0, int x1, int y1) {
+        GuiSurface surface = this.GetSurface(surfaceId);
+        if (surface == null || !surface.IsValid()) {
+            return;
+        }
+        this.ActiveBackend.SetClip(surface, x0, y0, x1, y1);
+    }
+
+    public void BlitPixels(int surfaceId, GuiBitmap bitmap, int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh) {
+        GuiSurface surface = this.GetSurface(surfaceId);
+        if (surface == null || !surface.IsValid() || bitmap == null || !bitmap.IsValid()) {
+            return;
+        }
+        this.ActiveBackend.BlitPixels(surface, bitmap, dx, dy, dw, dh, sx, sy, sw, sh);
+    }
+
+    public void BlitPixelsBatch(int surfaceId, GuiBitmap bitmap, float[] quads, int count) {
+        GuiSurface surface = this.GetSurface(surfaceId);
+        if (surface == null || !surface.IsValid() || bitmap == null || !bitmap.IsValid() || quads == null || count <= 0) {
+            return;
+        }
+        this.ActiveBackend.BlitPixelsBatch(surface, bitmap, quads, count);
+    }
+
+    public void BlitSurfaceScaled(int dstId, int srcId, int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh) {
+        GuiSurface dst = this.GetSurface(dstId);
+        GuiSurface src = this.GetSurface(srcId);
+        if (dst == null || !dst.IsValid() || src == null || !src.IsValid()) {
+            return;
+        }
+        this.SyncSurfaceToCpu(src);
+        GuiBitmap srcBitmap = src.ToBitmap();
+        if (dstId == srcId) {
+            srcBitmap = srcBitmap.Clone();
+        }
+        if (!srcBitmap.IsValid()) {
+            return;
+        }
+        this.ActiveBackend.BlitPixels(dst, srcBitmap, dx, dy, dw, dh, sx, sy, sw, sh);
+    }
+
+    // ---- GPU Frame Handoff Helpers ----
+
+    public bool BeginGpuFrame(int surfaceId, out GuiGpuFrame frame) {
+        frame = new GuiGpuFrame((nint)0, 0U, 0, 0, 0, 0, 0, 0, 0UL);
+        GuiSurface surface = this.GetSurface(surfaceId);
+        if (surface == null || !surface.IsValid() || !this.IsGpuActive) {
+            return false;
+        }
+        return this.gpuBackend.BeginGpuFrame(surface, out frame);
+    }
+
+    public void EndGpuFrame(int surfaceId) {
+        GuiSurface surface = this.GetSurface(surfaceId);
+        if (surface == null || !surface.IsValid() || !this.IsGpuActive) {
+            return;
+        }
+        this.gpuBackend.EndGpuFrame(surface);
+    }
+
+    public void EndGpuFrameOpaque(int surfaceId) {
+        GuiSurface surface = this.GetSurface(surfaceId);
+        if (surface == null || !surface.IsValid() || !this.IsGpuActive) {
+            return;
+        }
+        this.gpuBackend.EndGpuFrameOpaque(surface);
+    }
+
+    public uint GetOrCompileGpuProgram(string vertex, string fragment) {
+        if (!this.IsGpuActive || vertex == null || fragment == null) {
+            return 0U;
+        }
+        return this.gpuBackend.GetOrCompileProgram(vertex, fragment);
+    }
+
+    public uint GetOrUploadGpuTexture(GuiBitmap bitmap) {
+        if (!this.IsGpuActive || bitmap == null || !bitmap.IsValid()) {
+            return 0U;
+        }
+        return this.gpuBackend.GetOrUploadTexture(bitmap);
+    }
+
+    public bool RegisterGpuCleanup(Action<int> cleanup) {
+        if (cleanup == null || !this.IsGpuActive) {
+            return false;
+        }
+        return this.gpuBackend.RegisterCleanup(cleanup);
+    }
+
+    // ---- IDisposable ----
+
+    public void Dispose() {
+        if (this.disposed) {
+            return;
+        }
+        this.disposed = true;
+
+        if (this.windows != null) {
+            List<int> winIds = new List<int>();
+            foreach (int key in this.windows.Keys) {
+                winIds.Add(key);
+            }
+            for (int i = 0; i < winIds.Count; i = i + 1) {
+                NativeWindow win = this.windows[winIds[i]];
+                if (win != null) {
+                    if (this.gpuBackend != null && win.Handle != (nint)0) {
+                        this.gpuBackend.DropWindow(win.Handle);
+                    }
+                    win.Dispose();
+                }
+            }
+            this.windows.Clear();
+        }
+
+        if (this.surfaces != null) {
+            if (this.gpuBackend != null) {
+                List<int> surfIds = new List<int>();
+                foreach (int key in this.surfaces.Keys) {
+                    surfIds.Add(key);
+                }
+                for (int i = 0; i < surfIds.Count; i = i + 1) {
+                    GuiSurface s = this.surfaces[surfIds[i]];
+                    if (s != null) {
+                        this.gpuBackend.DropSurface(s);
+                    }
+                }
+            }
+            this.surfaces.Clear();
+        }
+
+        if (this.fonts != null) {
+            this.fonts.Clear();
+        }
+        if (this.glyphTileCache != null) {
+            this.glyphTileCache.Clear();
+        }
+        if (this.glyphCache != null) {
+            this.glyphCache.Clear();
+        }
+        if (this.gpuBackend != null) {
+            this.gpuBackend.Dispose();
+            this.gpuBackend = null;
+        }
+    }
+}
