@@ -1,0 +1,923 @@
+// rt_hw_hash.zan: Pure-Zan SHA-256, SHA-1, SHA-512, SM3, MD5, and HMAC-SHA256
+// cryptographic hash kernels (pure-Zan replacement for src/accel_c/hw/rt_hw_hash.c
+// and the SHA-512 / SM3 kernels in src/accel_c/hw/rt_hw_sm.c).
+// Zero inline assembly, zero heap allocation, zero [ThreadStatic].
+
+using System;
+
+namespace Zan.Runtime.Accel;
+
+struct HashBuf32  { public InlineArray<32, byte> Data; }
+struct HashBuf64  { public InlineArray<64, byte> Data; }
+struct HashBuf128 { public InlineArray<128, byte> Data; }
+struct HashBuf256 { public InlineArray<256, byte> Data; }
+
+struct HashU32x5  { public InlineArray<5, uint> Data; }
+struct HashU32x8  { public InlineArray<8, uint> Data; }
+struct HashU32x16 { public InlineArray<16, uint> Data; }
+struct HashU32x64 { public InlineArray<64, uint> Data; }
+struct HashU32x68 { public InlineArray<68, uint> Data; }
+struct HashU32x80 { public InlineArray<80, uint> Data; }
+struct HashU64x8  { public InlineArray<8, ulong> Data; }
+struct HashU64x80 { public InlineArray<80, ulong> Data; }
+
+public static class HwHash {
+    static InlineArray<64, uint>  s_k256;
+    static int s_k256State = 0;
+
+    static InlineArray<80, ulong> s_k512;
+    static int s_k512State = 0;
+
+    static InlineArray<64, uint>  s_sm3T;
+    static int s_sm3TState = 0;
+
+    static InlineArray<64, uint>  s_md5K;
+    static InlineArray<64, int>   s_md5S;
+    static int s_md5State = 0;
+
+    // ---- Low-level bit & endianness helpers ----
+
+    [NoAlloc]
+    static uint Rotl32(uint x, int n) {
+        return (x << n) | (x >> (32 - n));
+    }
+
+    [NoAlloc]
+    static uint Rotl32Safe(uint x, int n) {
+        int s = n & 31;
+        return s == 0 ? x : ((x << s) | (x >> (32 - s)));
+    }
+
+    [NoAlloc]
+    static uint Rotr32(uint x, int n) {
+        return (x >> n) | (x << (32 - n));
+    }
+
+    [NoAlloc]
+    static ulong Rotr64(ulong x, int n) {
+        return (x >> n) | (x << (64 - n));
+    }
+
+    [NoAlloc]
+    static uint LoadBe32(nint p) {
+        return ((uint)NativeMemory.At<byte>(p, 0) << 24) |
+               ((uint)NativeMemory.At<byte>(p, 1) << 16) |
+               ((uint)NativeMemory.At<byte>(p, 2) << 8) |
+               (uint)NativeMemory.At<byte>(p, 3);
+    }
+
+    [NoAlloc]
+    static void StoreBe32(nint p, uint v) {
+        NativeMemory.At<byte>(p, 0) = (byte)(v >> 24);
+        NativeMemory.At<byte>(p, 1) = (byte)(v >> 16);
+        NativeMemory.At<byte>(p, 2) = (byte)(v >> 8);
+        NativeMemory.At<byte>(p, 3) = (byte)v;
+    }
+
+    [NoAlloc]
+    static ulong LoadBe64(nint p) {
+        return ((ulong)NativeMemory.At<byte>(p, 0) << 56) |
+               ((ulong)NativeMemory.At<byte>(p, 1) << 48) |
+               ((ulong)NativeMemory.At<byte>(p, 2) << 40) |
+               ((ulong)NativeMemory.At<byte>(p, 3) << 32) |
+               ((ulong)NativeMemory.At<byte>(p, 4) << 24) |
+               ((ulong)NativeMemory.At<byte>(p, 5) << 16) |
+               ((ulong)NativeMemory.At<byte>(p, 6) << 8) |
+               (ulong)NativeMemory.At<byte>(p, 7);
+    }
+
+    [NoAlloc]
+    static void StoreBe64(nint p, ulong v) {
+        NativeMemory.At<byte>(p, 0) = (byte)(v >> 56);
+        NativeMemory.At<byte>(p, 1) = (byte)(v >> 48);
+        NativeMemory.At<byte>(p, 2) = (byte)(v >> 40);
+        NativeMemory.At<byte>(p, 3) = (byte)(v >> 32);
+        NativeMemory.At<byte>(p, 4) = (byte)(v >> 24);
+        NativeMemory.At<byte>(p, 5) = (byte)(v >> 16);
+        NativeMemory.At<byte>(p, 6) = (byte)(v >> 8);
+        NativeMemory.At<byte>(p, 7) = (byte)v;
+    }
+
+    [NoAlloc]
+    static uint LoadLe32(nint p) {
+        return (uint)NativeMemory.At<byte>(p, 0) |
+               ((uint)NativeMemory.At<byte>(p, 1) << 8) |
+               ((uint)NativeMemory.At<byte>(p, 2) << 16) |
+               ((uint)NativeMemory.At<byte>(p, 3) << 24);
+    }
+
+    [NoAlloc]
+    static void StoreLe32(nint p, uint v) {
+        NativeMemory.At<byte>(p, 0) = (byte)v;
+        NativeMemory.At<byte>(p, 1) = (byte)(v >> 8);
+        NativeMemory.At<byte>(p, 2) = (byte)(v >> 16);
+        NativeMemory.At<byte>(p, 3) = (byte)(v >> 24);
+    }
+
+    [NoAlloc]
+    static void StoreLe64(nint p, ulong v) {
+        for (long i = 0L; i < 8L; i++) {
+            NativeMemory.At<byte>(p, i) = (byte)(v >> (int)(i * 8L));
+        }
+    }
+
+    [NoAlloc]
+    static void CopyBytes(nint dst, nint src, long n) {
+        for (long i = 0L; i < n; i++) {
+            NativeMemory.At<byte>(dst, i) = NativeMemory.At<byte>(src, i);
+        }
+    }
+
+    [NoAlloc]
+    static void ZeroBytes(nint dst, long n) {
+        for (long i = 0L; i < n; i++) {
+            NativeMemory.At<byte>(dst, i) = (byte)0;
+        }
+    }
+
+    // ---- Constant table initialization ----
+
+    [NoAlloc]
+    static void EnsureSha256Table() {
+        if (Atomic.Load(ref s_k256State, MemoryOrder.Acquire) == 2) return;
+        if (!Atomic.CompareExchangeBool(ref s_k256State, 0, 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+            while (Atomic.Load(ref s_k256State, MemoryOrder.Acquire) != 2) Atomic.Pause();
+            return;
+        }
+        nint k = NativeMemory.AddressOf(ref s_k256);
+        NativeMemory.At<uint>(k, 0)  = 0x428a2f98U; NativeMemory.At<uint>(k, 1)  = 0x71374491U;
+        NativeMemory.At<uint>(k, 2)  = 0xb5c0fbcfU; NativeMemory.At<uint>(k, 3)  = 0xe9b5dba5U;
+        NativeMemory.At<uint>(k, 4)  = 0x3956c25bU; NativeMemory.At<uint>(k, 5)  = 0x59f111f1U;
+        NativeMemory.At<uint>(k, 6)  = 0x923f82a4U; NativeMemory.At<uint>(k, 7)  = 0xab1c5ed5U;
+        NativeMemory.At<uint>(k, 8)  = 0xd807aa98U; NativeMemory.At<uint>(k, 9)  = 0x12835b01U;
+        NativeMemory.At<uint>(k, 10) = 0x243185beU; NativeMemory.At<uint>(k, 11) = 0x550c7dc3U;
+        NativeMemory.At<uint>(k, 12) = 0x72be5d74U; NativeMemory.At<uint>(k, 13) = 0x80deb1feU;
+        NativeMemory.At<uint>(k, 14) = 0x9bdc06a7U; NativeMemory.At<uint>(k, 15) = 0xc19bf174U;
+        NativeMemory.At<uint>(k, 16) = 0xe49b69c1U; NativeMemory.At<uint>(k, 17) = 0xefbe4786U;
+        NativeMemory.At<uint>(k, 18) = 0x0fc19dc6U; NativeMemory.At<uint>(k, 19) = 0x240ca1ccU;
+        NativeMemory.At<uint>(k, 20) = 0x2de92c6fU; NativeMemory.At<uint>(k, 21) = 0x4a7484aaU;
+        NativeMemory.At<uint>(k, 22) = 0x5cb0a9dcU; NativeMemory.At<uint>(k, 23) = 0x76f988daU;
+        NativeMemory.At<uint>(k, 24) = 0x983e5152U; NativeMemory.At<uint>(k, 25) = 0xa831c66dU;
+        NativeMemory.At<uint>(k, 26) = 0xb00327c8U; NativeMemory.At<uint>(k, 27) = 0xbf597fc7U;
+        NativeMemory.At<uint>(k, 28) = 0xc6e00bf3U; NativeMemory.At<uint>(k, 29) = 0xd5a79147U;
+        NativeMemory.At<uint>(k, 30) = 0x06ca6351U; NativeMemory.At<uint>(k, 31) = 0x14292967U;
+        NativeMemory.At<uint>(k, 32) = 0x27b70a85U; NativeMemory.At<uint>(k, 33) = 0x2e1b2138U;
+        NativeMemory.At<uint>(k, 34) = 0x4d2c6dfcU; NativeMemory.At<uint>(k, 35) = 0x53380d13U;
+        NativeMemory.At<uint>(k, 36) = 0x650a7354U; NativeMemory.At<uint>(k, 37) = 0x766a0abbU;
+        NativeMemory.At<uint>(k, 38) = 0x81c2c92eU; NativeMemory.At<uint>(k, 39) = 0x92722c85U;
+        NativeMemory.At<uint>(k, 40) = 0xa2bfe8a1U; NativeMemory.At<uint>(k, 41) = 0xa81a664bU;
+        NativeMemory.At<uint>(k, 42) = 0xc24b8b70U; NativeMemory.At<uint>(k, 43) = 0xc76c51a3U;
+        NativeMemory.At<uint>(k, 44) = 0xd192e819U; NativeMemory.At<uint>(k, 45) = 0xd6990624U;
+        NativeMemory.At<uint>(k, 46) = 0xf40e3585U; NativeMemory.At<uint>(k, 47) = 0x106aa070U;
+        NativeMemory.At<uint>(k, 48) = 0x19a4c116U; NativeMemory.At<uint>(k, 49) = 0x1e376c08U;
+        NativeMemory.At<uint>(k, 50) = 0x2748774cU; NativeMemory.At<uint>(k, 51) = 0x34b0bcb5U;
+        NativeMemory.At<uint>(k, 52) = 0x391c0cb3U; NativeMemory.At<uint>(k, 53) = 0x4ed8aa4aU;
+        NativeMemory.At<uint>(k, 54) = 0x5b9cca4fU; NativeMemory.At<uint>(k, 55) = 0x682e6ff3U;
+        NativeMemory.At<uint>(k, 56) = 0x748f82eeU; NativeMemory.At<uint>(k, 57) = 0x78a5636fU;
+        NativeMemory.At<uint>(k, 58) = 0x84c87814U; NativeMemory.At<uint>(k, 59) = 0x8cc70208U;
+        NativeMemory.At<uint>(k, 60) = 0x90befffaU; NativeMemory.At<uint>(k, 61) = 0xa4506cebU;
+        NativeMemory.At<uint>(k, 62) = 0xbef9a3f7U; NativeMemory.At<uint>(k, 63) = 0xc67178f2U;
+        Atomic.Store(ref s_k256State, 2, MemoryOrder.Release);
+    }
+
+    [NoAlloc]
+    static void EnsureSha512Table() {
+        if (Atomic.Load(ref s_k512State, MemoryOrder.Acquire) == 2) return;
+        if (!Atomic.CompareExchangeBool(ref s_k512State, 0, 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+            while (Atomic.Load(ref s_k512State, MemoryOrder.Acquire) != 2) Atomic.Pause();
+            return;
+        }
+        nint k = NativeMemory.AddressOf(ref s_k512);
+        NativeMemory.At<ulong>(k, 0)  = 0x428a2f98d728ae22UL; NativeMemory.At<ulong>(k, 1)  = 0x7137449123ef65cdUL;
+        NativeMemory.At<ulong>(k, 2)  = 0xb5c0fbcfec4d3b2fUL; NativeMemory.At<ulong>(k, 3)  = 0xe9b5dba58189dbbcUL;
+        NativeMemory.At<ulong>(k, 4)  = 0x3956c25bf348b538UL; NativeMemory.At<ulong>(k, 5)  = 0x59f111f1b605d019UL;
+        NativeMemory.At<ulong>(k, 6)  = 0x923f82a4af194f9bUL; NativeMemory.At<ulong>(k, 7)  = 0xab1c5ed5da6d8118UL;
+        NativeMemory.At<ulong>(k, 8)  = 0xd807aa98a3030242UL; NativeMemory.At<ulong>(k, 9)  = 0x12835b0145706fbeUL;
+        NativeMemory.At<ulong>(k, 10) = 0x243185be4ee4b28cUL; NativeMemory.At<ulong>(k, 11) = 0x550c7dc3d5ffb4e2UL;
+        NativeMemory.At<ulong>(k, 12) = 0x72be5d74f27b896fUL; NativeMemory.At<ulong>(k, 13) = 0x80deb1fe3b1696b1UL;
+        NativeMemory.At<ulong>(k, 14) = 0x9bdc06a725c71235UL; NativeMemory.At<ulong>(k, 15) = 0xc19bf174cf692694UL;
+        NativeMemory.At<ulong>(k, 16) = 0xe49b69c19ef14ad2UL; NativeMemory.At<ulong>(k, 17) = 0xefbe4786384f25e3UL;
+        NativeMemory.At<ulong>(k, 18) = 0x0fc19dc68b8cd5b5UL; NativeMemory.At<ulong>(k, 19) = 0x240ca1cc77ac9c65UL;
+        NativeMemory.At<ulong>(k, 20) = 0x2de92c6f592b0275UL; NativeMemory.At<ulong>(k, 21) = 0x4a7484aa6ea6e483UL;
+        NativeMemory.At<ulong>(k, 22) = 0x5cb0a9dcbd41fbd4UL; NativeMemory.At<ulong>(k, 23) = 0x76f988da831153b5UL;
+        NativeMemory.At<ulong>(k, 24) = 0x983e5152ee66dfabUL; NativeMemory.At<ulong>(k, 25) = 0xa831c66d2db43210UL;
+        NativeMemory.At<ulong>(k, 26) = 0xb00327c898fb213fUL; NativeMemory.At<ulong>(k, 27) = 0xbf597fc7beef0ee4UL;
+        NativeMemory.At<ulong>(k, 28) = 0xc6e00bf33da88fc2UL; NativeMemory.At<ulong>(k, 29) = 0xd5a79147930aa725UL;
+        NativeMemory.At<ulong>(k, 30) = 0x06ca6351e003826fUL; NativeMemory.At<ulong>(k, 31) = 0x142929670a0e6e70UL;
+        NativeMemory.At<ulong>(k, 32) = 0x27b70a8546d22ffcUL; NativeMemory.At<ulong>(k, 33) = 0x2e1b21385c26c926UL;
+        NativeMemory.At<ulong>(k, 34) = 0x4d2c6dfc5ac42aedUL; NativeMemory.At<ulong>(k, 35) = 0x53380d139d95b3dfUL;
+        NativeMemory.At<ulong>(k, 36) = 0x650a73548baf63deUL; NativeMemory.At<ulong>(k, 37) = 0x766a0abb3c77b2a8UL;
+        NativeMemory.At<ulong>(k, 38) = 0x81c2c92e47edaee6UL; NativeMemory.At<ulong>(k, 39) = 0x92722c851482353bUL;
+        NativeMemory.At<ulong>(k, 40) = 0xa2bfe8a14cf10364UL; NativeMemory.At<ulong>(k, 41) = 0xa81a664bbc423001UL;
+        NativeMemory.At<ulong>(k, 42) = 0xc24b8b70d0f89791UL; NativeMemory.At<ulong>(k, 43) = 0xc76c51a30654be30UL;
+        NativeMemory.At<ulong>(k, 44) = 0xd192e819d6ef5218UL; NativeMemory.At<ulong>(k, 45) = 0xd69906245565a910UL;
+        NativeMemory.At<ulong>(k, 46) = 0xf40e35855771202aUL; NativeMemory.At<ulong>(k, 47) = 0x106aa07032bbd1b8UL;
+        NativeMemory.At<ulong>(k, 48) = 0x19a4c116b8d2d0c8UL; NativeMemory.At<ulong>(k, 49) = 0x1e376c085141ab53UL;
+        NativeMemory.At<ulong>(k, 50) = 0x2748774cdf8eeb99UL; NativeMemory.At<ulong>(k, 51) = 0x34b0bcb5e19b48a8UL;
+        NativeMemory.At<ulong>(k, 52) = 0x391c0cb3c5c95a63UL; NativeMemory.At<ulong>(k, 53) = 0x4ed8aa4ae3418acbUL;
+        NativeMemory.At<ulong>(k, 54) = 0x5b9cca4f7763e373UL; NativeMemory.At<ulong>(k, 55) = 0x682e6ff3d6b2b8a3UL;
+        NativeMemory.At<ulong>(k, 56) = 0x748f82ee5defb2fcUL; NativeMemory.At<ulong>(k, 57) = 0x78a5636f43172f60UL;
+        NativeMemory.At<ulong>(k, 58) = 0x84c87814a1f0ab72UL; NativeMemory.At<ulong>(k, 59) = 0x8cc702081a6439ecUL;
+        NativeMemory.At<ulong>(k, 60) = 0x90befffa23631e28UL; NativeMemory.At<ulong>(k, 61) = 0xa4506cebde82bde9UL;
+        NativeMemory.At<ulong>(k, 62) = 0xbef9a3f7b2c67915UL; NativeMemory.At<ulong>(k, 63) = 0xc67178f2e372532bUL;
+        NativeMemory.At<ulong>(k, 64) = 0xca273eceea26619cUL; NativeMemory.At<ulong>(k, 65) = 0xd186b8c721c0c207UL;
+        NativeMemory.At<ulong>(k, 66) = 0xeada7dd6cde0eb1eUL; NativeMemory.At<ulong>(k, 67) = 0xf57d4f7fee6ed178UL;
+        NativeMemory.At<ulong>(k, 68) = 0x06f067aa72176fbaUL; NativeMemory.At<ulong>(k, 69) = 0x0a637dc5a2c898a6UL;
+        NativeMemory.At<ulong>(k, 70) = 0x113f9804bef90daeUL; NativeMemory.At<ulong>(k, 71) = 0x1b710b35131c471bUL;
+        NativeMemory.At<ulong>(k, 72) = 0x28db77f523047d84UL; NativeMemory.At<ulong>(k, 73) = 0x32caab7b40c72493UL;
+        NativeMemory.At<ulong>(k, 74) = 0x3c9ebe0a15c9bebcUL; NativeMemory.At<ulong>(k, 75) = 0x431d67c49c100d4cUL;
+        NativeMemory.At<ulong>(k, 76) = 0x4cc5d4becb3e42b6UL; NativeMemory.At<ulong>(k, 77) = 0x597f299cfc657e2aUL;
+        NativeMemory.At<ulong>(k, 78) = 0x5fcb6fab3ad6faecUL; NativeMemory.At<ulong>(k, 79) = 0x6c44198c4a475817UL;
+        Atomic.Store(ref s_k512State, 2, MemoryOrder.Release);
+    }
+
+    [NoAlloc]
+    static void EnsureSm3Table() {
+        if (Atomic.Load(ref s_sm3TState, MemoryOrder.Acquire) == 2) return;
+        if (!Atomic.CompareExchangeBool(ref s_sm3TState, 0, 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+            while (Atomic.Load(ref s_sm3TState, MemoryOrder.Acquire) != 2) Atomic.Pause();
+            return;
+        }
+        nint t = NativeMemory.AddressOf(ref s_sm3T);
+        for (int j = 0; j < 16; j++) {
+            NativeMemory.At<uint>(t, (long)j) = Rotl32Safe(0x79cc4519U, j);
+        }
+        for (int j = 16; j < 64; j++) {
+            NativeMemory.At<uint>(t, (long)j) = Rotl32Safe(0x7a879d8aU, j);
+        }
+        Atomic.Store(ref s_sm3TState, 2, MemoryOrder.Release);
+    }
+
+    [NoAlloc]
+    static void EnsureMd5Tables() {
+        if (Atomic.Load(ref s_md5State, MemoryOrder.Acquire) == 2) return;
+        if (!Atomic.CompareExchangeBool(ref s_md5State, 0, 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+            while (Atomic.Load(ref s_md5State, MemoryOrder.Acquire) != 2) Atomic.Pause();
+            return;
+        }
+        nint k = NativeMemory.AddressOf(ref s_md5K);
+        nint s = NativeMemory.AddressOf(ref s_md5S);
+
+        NativeMemory.At<uint>(k, 0)  = 0xd76aa478U; NativeMemory.At<uint>(k, 1)  = 0xe8c7b756U;
+        NativeMemory.At<uint>(k, 2)  = 0x242070dbU; NativeMemory.At<uint>(k, 3)  = 0xc1bdceeeU;
+        NativeMemory.At<uint>(k, 4)  = 0xf57c0fafU; NativeMemory.At<uint>(k, 5)  = 0x4787c62aU;
+        NativeMemory.At<uint>(k, 6)  = 0xa8304613U; NativeMemory.At<uint>(k, 7)  = 0xfd469501U;
+        NativeMemory.At<uint>(k, 8)  = 0x698098d8U; NativeMemory.At<uint>(k, 9)  = 0x8b44f7afU;
+        NativeMemory.At<uint>(k, 10) = 0xffff5bb1U; NativeMemory.At<uint>(k, 11) = 0x895cd7beU;
+        NativeMemory.At<uint>(k, 12) = 0x6b901122U; NativeMemory.At<uint>(k, 13) = 0xfd987193U;
+        NativeMemory.At<uint>(k, 14) = 0xa679438eU; NativeMemory.At<uint>(k, 15) = 0x49b40821U;
+        NativeMemory.At<uint>(k, 16) = 0xf61e2562U; NativeMemory.At<uint>(k, 17) = 0xc040b340U;
+        NativeMemory.At<uint>(k, 18) = 0x265e5a51U; NativeMemory.At<uint>(k, 19) = 0xe9b6c7aaU;
+        NativeMemory.At<uint>(k, 20) = 0xd62f105dU; NativeMemory.At<uint>(k, 21) = 0x02441453U;
+        NativeMemory.At<uint>(k, 22) = 0xd8a1e681U; NativeMemory.At<uint>(k, 23) = 0xe7d3fbc8U;
+        NativeMemory.At<uint>(k, 24) = 0x21e1cde6U; NativeMemory.At<uint>(k, 25) = 0xc33707d6U;
+        NativeMemory.At<uint>(k, 26) = 0xf4d50d87U; NativeMemory.At<uint>(k, 27) = 0x455a14edU;
+        NativeMemory.At<uint>(k, 28) = 0xa9e3e905U; NativeMemory.At<uint>(k, 29) = 0xfcefa3f8U;
+        NativeMemory.At<uint>(k, 30) = 0x676f02d9U; NativeMemory.At<uint>(k, 31) = 0x8d2a4c8aU;
+        NativeMemory.At<uint>(k, 32) = 0xfffa3942U; NativeMemory.At<uint>(k, 33) = 0x8771f681U;
+        NativeMemory.At<uint>(k, 34) = 0x6d9d6122U; NativeMemory.At<uint>(k, 35) = 0xfde5380cU;
+        NativeMemory.At<uint>(k, 36) = 0xa4beea44U; NativeMemory.At<uint>(k, 37) = 0x4bdecfa9U;
+        NativeMemory.At<uint>(k, 38) = 0xf6bb4b60U; NativeMemory.At<uint>(k, 39) = 0xbebfbc70U;
+        NativeMemory.At<uint>(k, 40) = 0x289b7ec6U; NativeMemory.At<uint>(k, 41) = 0xeaa127faU;
+        NativeMemory.At<uint>(k, 42) = 0xd4ef3085U; NativeMemory.At<uint>(k, 43) = 0x04881d05U;
+        NativeMemory.At<uint>(k, 44) = 0xd9d4d039U; NativeMemory.At<uint>(k, 45) = 0xe6db99e5U;
+        NativeMemory.At<uint>(k, 46) = 0x1fa27cf8U; NativeMemory.At<uint>(k, 47) = 0xc4ac5665U;
+        NativeMemory.At<uint>(k, 48) = 0xf4292244U; NativeMemory.At<uint>(k, 49) = 0x432aff97U;
+        NativeMemory.At<uint>(k, 50) = 0xab9423a7U; NativeMemory.At<uint>(k, 51) = 0xfc93a039U;
+        NativeMemory.At<uint>(k, 52) = 0x655b59c3U; NativeMemory.At<uint>(k, 53) = 0x8f0ccc92U;
+        NativeMemory.At<uint>(k, 54) = 0xffeff47dU; NativeMemory.At<uint>(k, 55) = 0x85845dd1U;
+        NativeMemory.At<uint>(k, 56) = 0x6fa87e4fU; NativeMemory.At<uint>(k, 57) = 0xfe2ce6e0U;
+        NativeMemory.At<uint>(k, 58) = 0xa3014314U; NativeMemory.At<uint>(k, 59) = 0x4e0811a1U;
+        NativeMemory.At<uint>(k, 60) = 0xf7537e82U; NativeMemory.At<uint>(k, 61) = 0xbd3af235U;
+        NativeMemory.At<uint>(k, 62) = 0x2ad7d2bbU; NativeMemory.At<uint>(k, 63) = 0xeb86d391U;
+
+        for (long i = 0L; i < 16L; i += 4L) {
+            NativeMemory.At<int>(s, i + 0L) = 7;  NativeMemory.At<int>(s, i + 1L) = 12;
+            NativeMemory.At<int>(s, i + 2L) = 17; NativeMemory.At<int>(s, i + 3L) = 22;
+        }
+        for (long i = 16L; i < 32L; i += 4L) {
+            NativeMemory.At<int>(s, i + 0L) = 5;  NativeMemory.At<int>(s, i + 1L) = 9;
+            NativeMemory.At<int>(s, i + 2L) = 14; NativeMemory.At<int>(s, i + 3L) = 20;
+        }
+        for (long i = 32L; i < 48L; i += 4L) {
+            NativeMemory.At<int>(s, i + 0L) = 4;  NativeMemory.At<int>(s, i + 1L) = 11;
+            NativeMemory.At<int>(s, i + 2L) = 16; NativeMemory.At<int>(s, i + 3L) = 23;
+        }
+        for (long i = 48L; i < 64L; i += 4L) {
+            NativeMemory.At<int>(s, i + 0L) = 6;  NativeMemory.At<int>(s, i + 1L) = 10;
+            NativeMemory.At<int>(s, i + 2L) = 15; NativeMemory.At<int>(s, i + 3L) = 21;
+        }
+        Atomic.Store(ref s_md5State, 2, MemoryOrder.Release);
+    }
+
+    // ---- SHA-256 (FIPS 180-4) ----
+
+    [NoAlloc]
+    static void Sha256InitState(nint st) {
+        NativeMemory.At<uint>(st, 0) = 0x6a09e667U;
+        NativeMemory.At<uint>(st, 1) = 0xbb67ae85U;
+        NativeMemory.At<uint>(st, 2) = 0x3c6ef372U;
+        NativeMemory.At<uint>(st, 3) = 0xa54ff53aU;
+        NativeMemory.At<uint>(st, 4) = 0x510e527fU;
+        NativeMemory.At<uint>(st, 5) = 0x9b05688cU;
+        NativeMemory.At<uint>(st, 6) = 0x1f83d9abU;
+        NativeMemory.At<uint>(st, 7) = 0x5be0cd19U;
+    }
+
+    [NoAlloc]
+    static void Sha256Transform(nint st, nint data, long numBlocks) {
+        EnsureSha256Table();
+        nint k = NativeMemory.AddressOf(ref s_k256);
+        HashU32x64 wBuf = new HashU32x64();
+        nint w = NativeMemory.AddressOf(ref wBuf);
+        nint cur = data;
+
+        for (long blk = 0L; blk < numBlocks; blk++) {
+            for (long i = 0L; i < 16L; i++) {
+                NativeMemory.At<uint>(w, i) = LoadBe32(cur + (nint)(i * 4L));
+            }
+            for (long i = 16L; i < 64L; i++) {
+                uint w15 = NativeMemory.At<uint>(w, i - 15L);
+                uint w2  = NativeMemory.At<uint>(w, i - 2L);
+                uint s0 = Rotr32(w15, 7) ^ Rotr32(w15, 18) ^ (w15 >> 3);
+                uint s1 = Rotr32(w2, 17) ^ Rotr32(w2, 19) ^ (w2 >> 10);
+                NativeMemory.At<uint>(w, i) =
+                    NativeMemory.At<uint>(w, i - 16L) + s0 + NativeMemory.At<uint>(w, i - 7L) + s1;
+            }
+
+            uint a = NativeMemory.At<uint>(st, 0);
+            uint b = NativeMemory.At<uint>(st, 1);
+            uint c = NativeMemory.At<uint>(st, 2);
+            uint d = NativeMemory.At<uint>(st, 3);
+            uint e = NativeMemory.At<uint>(st, 4);
+            uint f = NativeMemory.At<uint>(st, 5);
+            uint g = NativeMemory.At<uint>(st, 6);
+            uint h = NativeMemory.At<uint>(st, 7);
+
+            for (long i = 0L; i < 64L; i++) {
+                uint bigS1 = Rotr32(e, 6) ^ Rotr32(e, 11) ^ Rotr32(e, 25);
+                uint ch = (e & f) ^ ((~e) & g);
+                uint t1 = h + bigS1 + ch + NativeMemory.At<uint>(k, i) + NativeMemory.At<uint>(w, i);
+                uint bigS0 = Rotr32(a, 2) ^ Rotr32(a, 13) ^ Rotr32(a, 22);
+                uint maj = (a & b) ^ (a & c) ^ (b & c);
+                uint t2 = bigS0 + maj;
+
+                h = g;
+                g = f;
+                f = e;
+                e = d + t1;
+                d = c;
+                c = b;
+                b = a;
+                a = t1 + t2;
+            }
+
+            NativeMemory.At<uint>(st, 0) = NativeMemory.At<uint>(st, 0) + a;
+            NativeMemory.At<uint>(st, 1) = NativeMemory.At<uint>(st, 1) + b;
+            NativeMemory.At<uint>(st, 2) = NativeMemory.At<uint>(st, 2) + c;
+            NativeMemory.At<uint>(st, 3) = NativeMemory.At<uint>(st, 3) + d;
+            NativeMemory.At<uint>(st, 4) = NativeMemory.At<uint>(st, 4) + e;
+            NativeMemory.At<uint>(st, 5) = NativeMemory.At<uint>(st, 5) + f;
+            NativeMemory.At<uint>(st, 6) = NativeMemory.At<uint>(st, 6) + g;
+            NativeMemory.At<uint>(st, 7) = NativeMemory.At<uint>(st, 7) + h;
+            cur = cur + (nint)64;
+        }
+    }
+
+    [NoAlloc]
+    static void Sha256Finalize(nint st, nint remData, long remLen, ulong totalBytes, nint outPtr) {
+        HashBuf128 tailBuf = new HashBuf128();
+        nint tail = NativeMemory.AddressOf(ref tailBuf);
+        if (remLen > 0L && remData != (nint)0) {
+            CopyBytes(tail, remData, remLen);
+        }
+        NativeMemory.At<byte>(tail, remLen) = (byte)0x80;
+        long padBlocks = remLen >= 56L ? 2L : 1L;
+        long totalTail = padBlocks * 64L;
+        ZeroBytes(tail + (nint)(remLen + 1L), totalTail - remLen - 1L);
+        StoreBe64(tail + (nint)(totalTail - 8L), totalBytes << 3);
+        Sha256Transform(st, tail, padBlocks);
+
+        for (long i = 0L; i < 8L; i++) {
+            StoreBe32(outPtr + (nint)(i * 4L), NativeMemory.At<uint>(st, i));
+        }
+    }
+
+    [Export("zan_hw_sha256")]
+    public static long Sha256(nint data, long len, nint outPtr) {
+        if (outPtr == (nint)0) return -1L;
+        if (len < 0L) len = 0L;
+        if (len > 0L && data == (nint)0) return -1L;
+
+        HashU32x8 stBuf = new HashU32x8();
+        nint st = NativeMemory.AddressOf(ref stBuf);
+        Sha256InitState(st);
+
+        long fullBlocks = len >> 6;
+        if (fullBlocks > 0L) {
+            Sha256Transform(st, data, fullBlocks);
+        }
+        long rem = len & 63L;
+        nint remPtr = rem > 0L ? (data + (nint)(fullBlocks << 6)) : (nint)0;
+        Sha256Finalize(st, remPtr, rem, (ulong)len, outPtr);
+        return 0L;
+    }
+
+    [Export("zan_hw_ffi_sha256")]
+    public static long FfiSha256(nint data, long len, nint outPtr) {
+        return Sha256(data, len, outPtr);
+    }
+
+    // ---- HMAC-SHA256 (RFC 2104) ----
+
+    [Export("zan_hw_hmac_sha256")]
+    public static long HmacSha256(nint key, long keyLen, nint data, long dataLen, nint outPtr) {
+        if (outPtr == (nint)0) return -1L;
+        if (keyLen < 0L) keyLen = 0L;
+        if (dataLen < 0L) dataLen = 0L;
+        if ((keyLen > 0L && key == (nint)0) || (dataLen > 0L && data == (nint)0)) return -1L;
+
+        HashBuf64 keyBlkBuf = new HashBuf64();
+        nint keyBlk = NativeMemory.AddressOf(ref keyBlkBuf);
+        ZeroBytes(keyBlk, 64L);
+        if (keyLen > 64L) {
+            Sha256(key, keyLen, keyBlk);
+        } else if (keyLen > 0L) {
+            CopyBytes(keyBlk, key, keyLen);
+        }
+
+        HashBuf64 padBuf = new HashBuf64();
+        nint pad = NativeMemory.AddressOf(ref padBuf);
+        for (long i = 0L; i < 64L; i++) {
+            NativeMemory.At<byte>(pad, i) = (byte)(NativeMemory.At<byte>(keyBlk, i) ^ (byte)0x36);
+        }
+
+        // Inner hash: SHA256(ipad || data)
+        HashU32x8 stBuf = new HashU32x8();
+        nint st = NativeMemory.AddressOf(ref stBuf);
+        Sha256InitState(st);
+        Sha256Transform(st, pad, 1L);
+
+        long fullBlocks = dataLen >> 6;
+        if (fullBlocks > 0L) {
+            Sha256Transform(st, data, fullBlocks);
+        }
+        long rem = dataLen & 63L;
+        nint remPtr = rem > 0L ? (data + (nint)(fullBlocks << 6)) : (nint)0;
+
+        HashBuf32 innerBuf = new HashBuf32();
+        nint inner = NativeMemory.AddressOf(ref innerBuf);
+        Sha256Finalize(st, remPtr, rem, 64UL + (ulong)dataLen, inner);
+
+        // Outer hash: SHA256(opad || inner)
+        for (long i = 0L; i < 64L; i++) {
+            NativeMemory.At<byte>(pad, i) = (byte)(NativeMemory.At<byte>(keyBlk, i) ^ (byte)0x5C);
+        }
+        Sha256InitState(st);
+        Sha256Transform(st, pad, 1L);
+        Sha256Finalize(st, inner, 32L, 96UL, outPtr);
+
+        // Scrub sensitive stack material
+        ZeroBytes(keyBlk, 64L);
+        ZeroBytes(pad, 64L);
+        ZeroBytes(inner, 32L);
+        return 0L;
+    }
+
+    // ---- SHA-1 (FIPS 180-4) ----
+
+    [NoAlloc]
+    static void Sha1Transform(nint st, nint data, long numBlocks) {
+        HashU32x80 wBuf = new HashU32x80();
+        nint w = NativeMemory.AddressOf(ref wBuf);
+        nint cur = data;
+
+        for (long blk = 0L; blk < numBlocks; blk++) {
+            for (long i = 0L; i < 16L; i++) {
+                NativeMemory.At<uint>(w, i) = LoadBe32(cur + (nint)(i * 4L));
+            }
+            for (long i = 16L; i < 80L; i++) {
+                uint v = NativeMemory.At<uint>(w, i - 3L) ^
+                         NativeMemory.At<uint>(w, i - 8L) ^
+                         NativeMemory.At<uint>(w, i - 14L) ^
+                         NativeMemory.At<uint>(w, i - 16L);
+                NativeMemory.At<uint>(w, i) = Rotl32(v, 1);
+            }
+
+            uint a = NativeMemory.At<uint>(st, 0);
+            uint b = NativeMemory.At<uint>(st, 1);
+            uint c = NativeMemory.At<uint>(st, 2);
+            uint d = NativeMemory.At<uint>(st, 3);
+            uint e = NativeMemory.At<uint>(st, 4);
+
+            for (long i = 0L; i < 20L; i++) {
+                uint t = Rotl32(a, 5) + ((b & c) | ((~b) & d)) + e + 0x5a827999U + NativeMemory.At<uint>(w, i);
+                e = d; d = c; c = Rotl32(b, 30); b = a; a = t;
+            }
+            for (long i = 20L; i < 40L; i++) {
+                uint t = Rotl32(a, 5) + (b ^ c ^ d) + e + 0x6ed9eba1U + NativeMemory.At<uint>(w, i);
+                e = d; d = c; c = Rotl32(b, 30); b = a; a = t;
+            }
+            for (long i = 40L; i < 60L; i++) {
+                uint t = Rotl32(a, 5) + ((b & c) | (b & d) | (c & d)) + e + 0x8f1bbcdcU + NativeMemory.At<uint>(w, i);
+                e = d; d = c; c = Rotl32(b, 30); b = a; a = t;
+            }
+            for (long i = 60L; i < 80L; i++) {
+                uint t = Rotl32(a, 5) + (b ^ c ^ d) + e + 0xca62c1d6U + NativeMemory.At<uint>(w, i);
+                e = d; d = c; c = Rotl32(b, 30); b = a; a = t;
+            }
+
+            NativeMemory.At<uint>(st, 0) = NativeMemory.At<uint>(st, 0) + a;
+            NativeMemory.At<uint>(st, 1) = NativeMemory.At<uint>(st, 1) + b;
+            NativeMemory.At<uint>(st, 2) = NativeMemory.At<uint>(st, 2) + c;
+            NativeMemory.At<uint>(st, 3) = NativeMemory.At<uint>(st, 3) + d;
+            NativeMemory.At<uint>(st, 4) = NativeMemory.At<uint>(st, 4) + e;
+            cur = cur + (nint)64;
+        }
+    }
+
+    [Export("zan_hw_sha1")]
+    public static long Sha1(nint data, long len, nint outPtr) {
+        if (outPtr == (nint)0) return -1L;
+        if (len < 0L) len = 0L;
+        if (len > 0L && data == (nint)0) return -1L;
+
+        HashU32x5 stBuf = new HashU32x5();
+        nint st = NativeMemory.AddressOf(ref stBuf);
+        NativeMemory.At<uint>(st, 0) = 0x67452301U;
+        NativeMemory.At<uint>(st, 1) = 0xefcdab89U;
+        NativeMemory.At<uint>(st, 2) = 0x98badcfeU;
+        NativeMemory.At<uint>(st, 3) = 0x10325476U;
+        NativeMemory.At<uint>(st, 4) = 0xc3d2e1f0U;
+
+        long fullBlocks = len >> 6;
+        if (fullBlocks > 0L) {
+            Sha1Transform(st, data, fullBlocks);
+        }
+
+        HashBuf128 tailBuf = new HashBuf128();
+        nint tail = NativeMemory.AddressOf(ref tailBuf);
+        long rem = len & 63L;
+        if (rem > 0L) {
+            CopyBytes(tail, data + (nint)(fullBlocks << 6), rem);
+        }
+        NativeMemory.At<byte>(tail, rem) = (byte)0x80;
+        long padBlocks = rem >= 56L ? 2L : 1L;
+        long totalTail = padBlocks * 64L;
+        ZeroBytes(tail + (nint)(rem + 1L), totalTail - rem - 1L);
+        StoreBe64(tail + (nint)(totalTail - 8L), (ulong)len << 3);
+        Sha1Transform(st, tail, padBlocks);
+
+        for (long i = 0L; i < 5L; i++) {
+            StoreBe32(outPtr + (nint)(i * 4L), NativeMemory.At<uint>(st, i));
+        }
+        return 0L;
+    }
+
+    [Export("zan_hw_ffi_sha1")]
+    public static long FfiSha1(nint data, long len, nint outPtr) {
+        return Sha1(data, len, outPtr);
+    }
+
+    // ---- SHA-512 (FIPS 180-4) ----
+
+    [NoAlloc]
+    static void Sha512Transform(nint st, nint data, long numBlocks) {
+        EnsureSha512Table();
+        nint k = NativeMemory.AddressOf(ref s_k512);
+        HashU64x80 wBuf = new HashU64x80();
+        nint w = NativeMemory.AddressOf(ref wBuf);
+        nint cur = data;
+
+        for (long blk = 0L; blk < numBlocks; blk++) {
+            for (long i = 0L; i < 16L; i++) {
+                NativeMemory.At<ulong>(w, i) = LoadBe64(cur + (nint)(i * 8L));
+            }
+            for (long i = 16L; i < 80L; i++) {
+                ulong w15 = NativeMemory.At<ulong>(w, i - 15L);
+                ulong w2  = NativeMemory.At<ulong>(w, i - 2L);
+                ulong s0 = Rotr64(w15, 1) ^ Rotr64(w15, 8) ^ (w15 >> 7);
+                ulong s1 = Rotr64(w2, 19) ^ Rotr64(w2, 61) ^ (w2 >> 6);
+                NativeMemory.At<ulong>(w, i) =
+                    NativeMemory.At<ulong>(w, i - 16L) + s0 + NativeMemory.At<ulong>(w, i - 7L) + s1;
+            }
+
+            ulong a = NativeMemory.At<ulong>(st, 0);
+            ulong b = NativeMemory.At<ulong>(st, 1);
+            ulong c = NativeMemory.At<ulong>(st, 2);
+            ulong d = NativeMemory.At<ulong>(st, 3);
+            ulong e = NativeMemory.At<ulong>(st, 4);
+            ulong f = NativeMemory.At<ulong>(st, 5);
+            ulong g = NativeMemory.At<ulong>(st, 6);
+            ulong h = NativeMemory.At<ulong>(st, 7);
+
+            for (long i = 0L; i < 80L; i++) {
+                ulong bigS1 = Rotr64(e, 14) ^ Rotr64(e, 18) ^ Rotr64(e, 41);
+                ulong ch = (e & f) ^ ((~e) & g);
+                ulong t1 = h + bigS1 + ch + NativeMemory.At<ulong>(k, i) + NativeMemory.At<ulong>(w, i);
+                ulong bigS0 = Rotr64(a, 28) ^ Rotr64(a, 34) ^ Rotr64(a, 39);
+                ulong maj = (a & b) ^ (a & c) ^ (b & c);
+                ulong t2 = bigS0 + maj;
+
+                h = g;
+                g = f;
+                f = e;
+                e = d + t1;
+                d = c;
+                c = b;
+                b = a;
+                a = t1 + t2;
+            }
+
+            NativeMemory.At<ulong>(st, 0) = NativeMemory.At<ulong>(st, 0) + a;
+            NativeMemory.At<ulong>(st, 1) = NativeMemory.At<ulong>(st, 1) + b;
+            NativeMemory.At<ulong>(st, 2) = NativeMemory.At<ulong>(st, 2) + c;
+            NativeMemory.At<ulong>(st, 3) = NativeMemory.At<ulong>(st, 3) + d;
+            NativeMemory.At<ulong>(st, 4) = NativeMemory.At<ulong>(st, 4) + e;
+            NativeMemory.At<ulong>(st, 5) = NativeMemory.At<ulong>(st, 5) + f;
+            NativeMemory.At<ulong>(st, 6) = NativeMemory.At<ulong>(st, 6) + g;
+            NativeMemory.At<ulong>(st, 7) = NativeMemory.At<ulong>(st, 7) + h;
+            cur = cur + (nint)128;
+        }
+    }
+
+    [Export("zan_hw_sha512")]
+    public static long Sha512(nint data, long len, nint outPtr) {
+        if (outPtr == (nint)0) return -1L;
+        if (len < 0L) len = 0L;
+        if (len > 0L && data == (nint)0) return -1L;
+
+        HashU64x8 stBuf = new HashU64x8();
+        nint st = NativeMemory.AddressOf(ref stBuf);
+        NativeMemory.At<ulong>(st, 0) = 0x6a09e667f3bcc908UL;
+        NativeMemory.At<ulong>(st, 1) = 0xbb67ae8584caa73bUL;
+        NativeMemory.At<ulong>(st, 2) = 0x3c6ef372fe94f82bUL;
+        NativeMemory.At<ulong>(st, 3) = 0xa54ff53a5f1d36f1UL;
+        NativeMemory.At<ulong>(st, 4) = 0x510e527fade682d1UL;
+        NativeMemory.At<ulong>(st, 5) = 0x9b05688c2b3e6c1fUL;
+        NativeMemory.At<ulong>(st, 6) = 0x1f83d9abfb41bd6bUL;
+        NativeMemory.At<ulong>(st, 7) = 0x5be0cd19137e2179UL;
+
+        long fullBlocks = len >> 7;
+        if (fullBlocks > 0L) {
+            Sha512Transform(st, data, fullBlocks);
+        }
+
+        HashBuf256 tailBuf = new HashBuf256();
+        nint tail = NativeMemory.AddressOf(ref tailBuf);
+        long rem = len & 127L;
+        if (rem > 0L) {
+            CopyBytes(tail, data + (nint)(fullBlocks << 7), rem);
+        }
+        NativeMemory.At<byte>(tail, rem) = (byte)0x80;
+        long padBlocks = rem >= 112L ? 2L : 1L;
+        long totalTail = padBlocks * 128L;
+        ZeroBytes(tail + (nint)(rem + 1L), totalTail - rem - 1L);
+        ulong bitsHi = (ulong)len >> 61;
+        ulong bitsLo = (ulong)len << 3;
+        StoreBe64(tail + (nint)(totalTail - 16L), bitsHi);
+        StoreBe64(tail + (nint)(totalTail - 8L), bitsLo);
+        Sha512Transform(st, tail, padBlocks);
+
+        for (long i = 0L; i < 8L; i++) {
+            StoreBe64(outPtr + (nint)(i * 8L), NativeMemory.At<ulong>(st, i));
+        }
+        return 0L;
+    }
+
+    [Export("zan_hw_ffi_sha512")]
+    public static long FfiSha512(nint data, long len, nint outPtr) {
+        return Sha512(data, len < 0L ? 0L : len, outPtr);
+    }
+
+    // ---- SM3 (GB/T 32905-2012) ----
+
+    [NoAlloc]
+    static void Sm3Transform(nint st, nint data, long numBlocks) {
+        EnsureSm3Table();
+        nint tRot = NativeMemory.AddressOf(ref s_sm3T);
+        HashU32x68 wBuf = new HashU32x68();
+        nint w = NativeMemory.AddressOf(ref wBuf);
+        nint cur = data;
+
+        for (long blk = 0L; blk < numBlocks; blk++) {
+            for (long i = 0L; i < 16L; i++) {
+                NativeMemory.At<uint>(w, i) = LoadBe32(cur + (nint)(i * 4L));
+            }
+            for (long j = 16L; j < 68L; j++) {
+                uint x = NativeMemory.At<uint>(w, j - 16L) ^
+                         NativeMemory.At<uint>(w, j - 9L) ^
+                         Rotl32(NativeMemory.At<uint>(w, j - 3L), 15);
+                uint p1 = x ^ Rotl32(x, 15) ^ Rotl32(x, 23);
+                NativeMemory.At<uint>(w, j) =
+                    p1 ^ Rotl32(NativeMemory.At<uint>(w, j - 13L), 7) ^ NativeMemory.At<uint>(w, j - 6L);
+            }
+
+            uint a = NativeMemory.At<uint>(st, 0);
+            uint b = NativeMemory.At<uint>(st, 1);
+            uint c = NativeMemory.At<uint>(st, 2);
+            uint d = NativeMemory.At<uint>(st, 3);
+            uint e = NativeMemory.At<uint>(st, 4);
+            uint f = NativeMemory.At<uint>(st, 5);
+            uint g = NativeMemory.At<uint>(st, 6);
+            uint h = NativeMemory.At<uint>(st, 7);
+
+            for (long j = 0L; j < 16L; j++) {
+                uint a12 = Rotl32(a, 12);
+                uint ss1 = Rotl32(a12 + e + NativeMemory.At<uint>(tRot, j), 7);
+                uint ss2 = ss1 ^ a12;
+                uint wj = NativeMemory.At<uint>(w, j);
+                uint wPrime = wj ^ NativeMemory.At<uint>(w, j + 4L);
+                uint tt1 = (a ^ b ^ c) + d + ss2 + wPrime;
+                uint tt2 = (e ^ f ^ g) + h + ss1 + wj;
+                d = c;
+                c = Rotl32(b, 9);
+                b = a;
+                a = tt1;
+                h = g;
+                g = Rotl32(f, 19);
+                f = e;
+                e = tt2 ^ Rotl32(tt2, 9) ^ Rotl32(tt2, 17);
+            }
+            for (long j = 16L; j < 64L; j++) {
+                uint a12 = Rotl32(a, 12);
+                uint ss1 = Rotl32(a12 + e + NativeMemory.At<uint>(tRot, j), 7);
+                uint ss2 = ss1 ^ a12;
+                uint wj = NativeMemory.At<uint>(w, j);
+                uint wPrime = wj ^ NativeMemory.At<uint>(w, j + 4L);
+                uint tt1 = ((a & b) | (a & c) | (b & c)) + d + ss2 + wPrime;
+                uint tt2 = ((e & f) | ((~e) & g)) + h + ss1 + wj;
+                d = c;
+                c = Rotl32(b, 9);
+                b = a;
+                a = tt1;
+                h = g;
+                g = Rotl32(f, 19);
+                f = e;
+                e = tt2 ^ Rotl32(tt2, 9) ^ Rotl32(tt2, 17);
+            }
+
+            NativeMemory.At<uint>(st, 0) = NativeMemory.At<uint>(st, 0) ^ a;
+            NativeMemory.At<uint>(st, 1) = NativeMemory.At<uint>(st, 1) ^ b;
+            NativeMemory.At<uint>(st, 2) = NativeMemory.At<uint>(st, 2) ^ c;
+            NativeMemory.At<uint>(st, 3) = NativeMemory.At<uint>(st, 3) ^ d;
+            NativeMemory.At<uint>(st, 4) = NativeMemory.At<uint>(st, 4) ^ e;
+            NativeMemory.At<uint>(st, 5) = NativeMemory.At<uint>(st, 5) ^ f;
+            NativeMemory.At<uint>(st, 6) = NativeMemory.At<uint>(st, 6) ^ g;
+            NativeMemory.At<uint>(st, 7) = NativeMemory.At<uint>(st, 7) ^ h;
+            cur = cur + (nint)64;
+        }
+    }
+
+    [Export("zan_hw_sm3")]
+    public static long Sm3(nint data, long len, nint outPtr) {
+        if (outPtr == (nint)0) return -1L;
+        if (len < 0L) len = 0L;
+        if (len > 0L && data == (nint)0) return -1L;
+
+        HashU32x8 stBuf = new HashU32x8();
+        nint st = NativeMemory.AddressOf(ref stBuf);
+        NativeMemory.At<uint>(st, 0) = 0x7380166fU;
+        NativeMemory.At<uint>(st, 1) = 0x4914b2b9U;
+        NativeMemory.At<uint>(st, 2) = 0x172442d7U;
+        NativeMemory.At<uint>(st, 3) = 0xda8a0600U;
+        NativeMemory.At<uint>(st, 4) = 0xa96f30bcU;
+        NativeMemory.At<uint>(st, 5) = 0x163138aaU;
+        NativeMemory.At<uint>(st, 6) = 0xe38dee4dU;
+        NativeMemory.At<uint>(st, 7) = 0xb0fb0e4eU;
+
+        long fullBlocks = len >> 6;
+        if (fullBlocks > 0L) {
+            Sm3Transform(st, data, fullBlocks);
+        }
+
+        HashBuf128 tailBuf = new HashBuf128();
+        nint tail = NativeMemory.AddressOf(ref tailBuf);
+        long rem = len & 63L;
+        if (rem > 0L) {
+            CopyBytes(tail, data + (nint)(fullBlocks << 6), rem);
+        }
+        NativeMemory.At<byte>(tail, rem) = (byte)0x80;
+        long padBlocks = rem >= 56L ? 2L : 1L;
+        long totalTail = padBlocks * 64L;
+        ZeroBytes(tail + (nint)(rem + 1L), totalTail - rem - 1L);
+        StoreBe64(tail + (nint)(totalTail - 8L), (ulong)len << 3);
+        Sm3Transform(st, tail, padBlocks);
+
+        for (long i = 0L; i < 8L; i++) {
+            StoreBe32(outPtr + (nint)(i * 4L), NativeMemory.At<uint>(st, i));
+        }
+        return 0L;
+    }
+
+    [Export("zan_hw_ffi_sm3")]
+    public static long FfiSm3(nint data, long len, nint outPtr) {
+        return Sm3(data, len, outPtr);
+    }
+
+    // ---- MD5 (RFC 1321) ----
+
+    [NoAlloc]
+    static void Md5Transform(nint st, nint data, long numBlocks) {
+        EnsureMd5Tables();
+        nint k = NativeMemory.AddressOf(ref s_md5K);
+        nint s = NativeMemory.AddressOf(ref s_md5S);
+        HashU32x16 mBuf = new HashU32x16();
+        nint m = NativeMemory.AddressOf(ref mBuf);
+        nint cur = data;
+
+        for (long blk = 0L; blk < numBlocks; blk++) {
+            for (long i = 0L; i < 16L; i++) {
+                NativeMemory.At<uint>(m, i) = LoadLe32(cur + (nint)(i * 4L));
+            }
+
+            uint a = NativeMemory.At<uint>(st, 0);
+            uint b = NativeMemory.At<uint>(st, 1);
+            uint c = NativeMemory.At<uint>(st, 2);
+            uint d = NativeMemory.At<uint>(st, 3);
+
+            for (long i = 0L; i < 16L; i++) {
+                uint f = (b & c) | ((~b) & d);
+                uint sum = a + f + NativeMemory.At<uint>(k, i) + NativeMemory.At<uint>(m, i);
+                uint tmp = d;
+                d = c;
+                c = b;
+                b = b + Rotl32(sum, NativeMemory.At<int>(s, i));
+                a = tmp;
+            }
+            for (long i = 16L; i < 32L; i++) {
+                uint f = (d & b) | ((~d) & c);
+                long g = (5L * i + 1L) & 15L;
+                uint sum = a + f + NativeMemory.At<uint>(k, i) + NativeMemory.At<uint>(m, g);
+                uint tmp = d;
+                d = c;
+                c = b;
+                b = b + Rotl32(sum, NativeMemory.At<int>(s, i));
+                a = tmp;
+            }
+            for (long i = 32L; i < 48L; i++) {
+                uint f = b ^ c ^ d;
+                long g = (3L * i + 5L) & 15L;
+                uint sum = a + f + NativeMemory.At<uint>(k, i) + NativeMemory.At<uint>(m, g);
+                uint tmp = d;
+                d = c;
+                c = b;
+                b = b + Rotl32(sum, NativeMemory.At<int>(s, i));
+                a = tmp;
+            }
+            for (long i = 48L; i < 64L; i++) {
+                uint f = c ^ (b | (~d));
+                long g = (7L * i) & 15L;
+                uint sum = a + f + NativeMemory.At<uint>(k, i) + NativeMemory.At<uint>(m, g);
+                uint tmp = d;
+                d = c;
+                c = b;
+                b = b + Rotl32(sum, NativeMemory.At<int>(s, i));
+                a = tmp;
+            }
+
+            NativeMemory.At<uint>(st, 0) = NativeMemory.At<uint>(st, 0) + a;
+            NativeMemory.At<uint>(st, 1) = NativeMemory.At<uint>(st, 1) + b;
+            NativeMemory.At<uint>(st, 2) = NativeMemory.At<uint>(st, 2) + c;
+            NativeMemory.At<uint>(st, 3) = NativeMemory.At<uint>(st, 3) + d;
+            cur = cur + (nint)64;
+        }
+    }
+
+    [Export("zan_hw_md5")]
+    public static long Md5(nint data, long len, nint outPtr) {
+        if (outPtr == (nint)0) return -1L;
+        if (len < 0L) len = 0L;
+        if (len > 0L && data == (nint)0) return -1L;
+
+        HashU32x5 stBuf = new HashU32x5();
+        nint st = NativeMemory.AddressOf(ref stBuf);
+        NativeMemory.At<uint>(st, 0) = 0x67452301U;
+        NativeMemory.At<uint>(st, 1) = 0xefcdab89U;
+        NativeMemory.At<uint>(st, 2) = 0x98badcfeU;
+        NativeMemory.At<uint>(st, 3) = 0x10325476U;
+
+        long fullBlocks = len >> 6;
+        if (fullBlocks > 0L) {
+            Md5Transform(st, data, fullBlocks);
+        }
+
+        HashBuf128 tailBuf = new HashBuf128();
+        nint tail = NativeMemory.AddressOf(ref tailBuf);
+        long rem = len & 63L;
+        if (rem > 0L) {
+            CopyBytes(tail, data + (nint)(fullBlocks << 6), rem);
+        }
+        NativeMemory.At<byte>(tail, rem) = (byte)0x80;
+        long padBlocks = rem >= 56L ? 2L : 1L;
+        long totalTail = padBlocks * 64L;
+        ZeroBytes(tail + (nint)(rem + 1L), totalTail - rem - 1L);
+        StoreLe64(tail + (nint)(totalTail - 8L), (ulong)len << 3);
+        Md5Transform(st, tail, padBlocks);
+
+        for (long i = 0L; i < 4L; i++) {
+            StoreLe32(outPtr + (nint)(i * 4L), NativeMemory.At<uint>(st, i));
+        }
+        return 0L;
+    }
+}

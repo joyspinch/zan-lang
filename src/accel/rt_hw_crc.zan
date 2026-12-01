@@ -1,0 +1,375 @@
+// rt_hw_crc.zan: Pure-Zan CRC32 (IEEE 802.3), CRC32C (Castagnoli) slicing-by-8,
+// Adler-32, xxHash32/64, and FNV-1a32/64 checksum kernels
+// (pure-Zan replacement for src/accel_c/hw/rt_hw_crc.c).
+// Zero inline assembly, zero heap allocation, zero [ThreadStatic].
+
+using System;
+
+namespace Zan.Runtime.Accel;
+
+public static class HwCrc {
+    const uint POLY_CRC32  = 0xEDB88320U;
+    const uint POLY_CRC32C = 0x82F63B78U;
+
+    const uint ADLER_MOD  = 65521U;
+    const long ADLER_NMAX = 5552L;
+
+    const ulong XXH64_PRIME1 = 0x9E3779B185EBCA87UL;
+    const ulong XXH64_PRIME2 = 0xC2B2AE3D27D4EB4FUL;
+    const ulong XXH64_PRIME3 = 0x165667B19E3779F9UL;
+    const ulong XXH64_PRIME4 = 0x85EBCA77C2B2AE63UL;
+    const ulong XXH64_PRIME5 = 0x27D4EB2F165667C5UL;
+
+    const uint XXH32_PRIME1 = 0x9E3779B1U;
+    const uint XXH32_PRIME2 = 0x85EBCA77U;
+    const uint XXH32_PRIME3 = 0xC2B2AE3DU;
+    const uint XXH32_PRIME4 = 0x27D4EB2FU;
+    const uint XXH32_PRIME5 = 0x165667B1U;
+
+    const ulong FNV64_PRIME = 0x00000100000001B3UL;
+    const uint  FNV32_PRIME = 0x01000193U;
+
+    // 8 x 256 slicing-by-8 lookup tables (8 KiB each, BSS, lazy-initialized once)
+    static InlineArray<2048, uint> s_crc32Table;
+    static InlineArray<2048, uint> s_crc32cTable;
+    static int s_crc32State  = 0;
+    static int s_crc32cState = 0;
+
+    [NoAlloc]
+    static uint Rotl32(uint x, int r) {
+        return (x << r) | (x >> (32 - r));
+    }
+
+    [NoAlloc]
+    static ulong Rotl64(ulong x, int r) {
+        return (x << r) | (x >> (64 - r));
+    }
+
+    [NoAlloc]
+    static void InitSlice8Table(nint tbl, ref int state, uint polynomial) {
+        if (Atomic.Load(ref state, MemoryOrder.Acquire) == 2) return;
+        if (!Atomic.CompareExchangeBool(ref state, 0, 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+            while (Atomic.Load(ref state, MemoryOrder.Acquire) != 2) {
+                Atomic.Pause();
+            }
+            return;
+        }
+        for (uint i = 0U; i < 256U; i++) {
+            uint c = i;
+            for (int k = 0; k < 8; k++) {
+                c = (c & 1U) != 0U ? (polynomial ^ (c >> 1)) : (c >> 1);
+            }
+            NativeMemory.At<uint>(tbl, (long)i) = c;
+        }
+        for (int k = 1; k < 8; k++) {
+            long prevOff = (long)(k - 1) * 256L;
+            long curOff = (long)k * 256L;
+            for (long i = 0L; i < 256L; i++) {
+                uint c = NativeMemory.At<uint>(tbl, prevOff + i);
+                NativeMemory.At<uint>(tbl, curOff + i) =
+                    (c >> 8) ^ NativeMemory.At<uint>(tbl, (long)(c & 0xFFU));
+            }
+        }
+        Atomic.Store(ref state, 2, MemoryOrder.Release);
+    }
+
+    [NoAlloc]
+    static uint CrcSlice8(nint tbl, uint crc, nint buf, long len) {
+        uint c = crc;
+        nint p = buf;
+        long rem = len;
+
+        while (rem > 0L && (((ulong)p) & 7UL) != 0UL) {
+            byte b = NativeMemory.AsRef<byte>(p);
+            c = NativeMemory.At<uint>(tbl, (long)((c ^ (uint)b) & 0xFFU)) ^ (c >> 8);
+            p = p + (nint)1;
+            rem--;
+        }
+
+        while (rem >= 8L) {
+            uint one = NativeMemory.ReadUnaligned<uint>(p) ^ c;
+            uint two = NativeMemory.ReadUnaligned<uint>(p + (nint)4);
+            c = NativeMemory.At<uint>(tbl, 1792L + (long)(one & 0xFFU)) ^
+                NativeMemory.At<uint>(tbl, 1536L + (long)((one >> 8) & 0xFFU)) ^
+                NativeMemory.At<uint>(tbl, 1280L + (long)((one >> 16) & 0xFFU)) ^
+                NativeMemory.At<uint>(tbl, 1024L + (long)((one >> 24) & 0xFFU)) ^
+                NativeMemory.At<uint>(tbl, 768L  + (long)(two & 0xFFU)) ^
+                NativeMemory.At<uint>(tbl, 512L  + (long)((two >> 8) & 0xFFU)) ^
+                NativeMemory.At<uint>(tbl, 256L  + (long)((two >> 16) & 0xFFU)) ^
+                NativeMemory.At<uint>(tbl, (long)((two >> 24) & 0xFFU));
+            p = p + (nint)8;
+            rem -= 8L;
+        }
+
+        while (rem > 0L) {
+            byte b = NativeMemory.AsRef<byte>(p);
+            c = NativeMemory.At<uint>(tbl, (long)((c ^ (uint)b) & 0xFFU)) ^ (c >> 8);
+            p = p + (nint)1;
+            rem--;
+        }
+
+        return c;
+    }
+
+    // ---- CRC-32 (IEEE 802.3, poly 0xEDB88320) ----
+    // Matches src/accel_c/hw/rt_hw_crc.c: input crc is post-inverted (initial seed 0).
+
+    [Export("zan_hw_crc32_update")]
+    public static long Crc32Update(uint crc, nint p, long len) {
+        if (len < 0L || p == (nint)0) return -1L;
+        nint tbl = NativeMemory.AddressOf(ref s_crc32Table);
+        InitSlice8Table(tbl, ref s_crc32State, POLY_CRC32);
+        uint res = CrcSlice8(tbl, crc ^ 0xFFFFFFFFU, p, len) ^ 0xFFFFFFFFU;
+        return (long)(ulong)res;
+    }
+
+    // ---- CRC-32C (Castagnoli, poly 0x82F63B78) ----
+    // Matches src/accel_c/hw/rt_hw_crc.c: raw accumulator (caller passes 0xFFFFFFFF and XORs 0xFFFFFFFF at end).
+
+    [Export("zan_hw_crc32c_update")]
+    public static long Crc32cUpdate(uint crc, nint p, long len) {
+        if (len < 0L || p == (nint)0) return -1L;
+        nint tbl = NativeMemory.AddressOf(ref s_crc32cTable);
+        InitSlice8Table(tbl, ref s_crc32cState, POLY_CRC32C);
+        uint res = CrcSlice8(tbl, crc, p, len);
+        return (long)(ulong)res;
+    }
+
+    [Export("zan_hw_ffi_crc32_update")]
+    public static long FfiCrc32Update(long crc, nint p, long len) {
+        return Crc32Update((uint)crc, p, len);
+    }
+
+    [Export("zan_hw_ffi_crc32c_update")]
+    public static long FfiCrc32cUpdate(long crc, nint p, long len) {
+        return Crc32cUpdate((uint)crc, p, len);
+    }
+
+    [Export("zan_hw_ffi_crc32c")]
+    public static long FfiCrc32c(nint p, long len) {
+        if (len <= 0L) return 0L;
+        if (p == (nint)0) return -1L;
+        nint tbl = NativeMemory.AddressOf(ref s_crc32cTable);
+        InitSlice8Table(tbl, ref s_crc32cState, POLY_CRC32C);
+        uint res = CrcSlice8(tbl, 0xFFFFFFFFU, p, len) ^ 0xFFFFFFFFU;
+        return (long)(ulong)res;
+    }
+
+    // ---- Adler-32 (RFC 1950) ----
+
+    [Export("zan_hw_adler32_update")]
+    public static long Adler32Update(uint adler, nint p, long len) {
+        if (len < 0L) return -1L;
+        if (len == 0L) return (long)(ulong)adler;
+        if (p == (nint)0) return -1L;
+
+        uint s1 = adler & 0xFFFFU;
+        uint s2 = (adler >> 16) & 0xFFFFU;
+        nint cur = p;
+        long rem = len;
+
+        while (rem > 0L) {
+            long chunk = rem < ADLER_NMAX ? rem : ADLER_NMAX;
+            rem -= chunk;
+
+            while (chunk >= 16L) {
+                s1 += (uint)NativeMemory.At<byte>(cur, 0);  s2 += s1;
+                s1 += (uint)NativeMemory.At<byte>(cur, 1);  s2 += s1;
+                s1 += (uint)NativeMemory.At<byte>(cur, 2);  s2 += s1;
+                s1 += (uint)NativeMemory.At<byte>(cur, 3);  s2 += s1;
+                s1 += (uint)NativeMemory.At<byte>(cur, 4);  s2 += s1;
+                s1 += (uint)NativeMemory.At<byte>(cur, 5);  s2 += s1;
+                s1 += (uint)NativeMemory.At<byte>(cur, 6);  s2 += s1;
+                s1 += (uint)NativeMemory.At<byte>(cur, 7);  s2 += s1;
+                s1 += (uint)NativeMemory.At<byte>(cur, 8);  s2 += s1;
+                s1 += (uint)NativeMemory.At<byte>(cur, 9);  s2 += s1;
+                s1 += (uint)NativeMemory.At<byte>(cur, 10); s2 += s1;
+                s1 += (uint)NativeMemory.At<byte>(cur, 11); s2 += s1;
+                s1 += (uint)NativeMemory.At<byte>(cur, 12); s2 += s1;
+                s1 += (uint)NativeMemory.At<byte>(cur, 13); s2 += s1;
+                s1 += (uint)NativeMemory.At<byte>(cur, 14); s2 += s1;
+                s1 += (uint)NativeMemory.At<byte>(cur, 15); s2 += s1;
+                cur = cur + (nint)16;
+                chunk -= 16L;
+            }
+            while (chunk > 0L) {
+                s1 += (uint)NativeMemory.AsRef<byte>(cur);
+                s2 += s1;
+                cur = cur + (nint)1;
+                chunk--;
+            }
+
+            s1 %= ADLER_MOD;
+            s2 %= ADLER_MOD;
+        }
+
+        return (long)(ulong)((s2 << 16) | s1);
+    }
+
+    // ---- xxHash64 (XXH64) ----
+
+    [NoAlloc]
+    static ulong Xxh64Round(ulong acc, ulong input) {
+        acc += input * XXH64_PRIME2;
+        acc = Rotl64(acc, 31);
+        acc *= XXH64_PRIME1;
+        return acc;
+    }
+
+    [NoAlloc]
+    static ulong Xxh64MergeRound(ulong acc, ulong val) {
+        val = Xxh64Round(0UL, val);
+        acc ^= val;
+        acc = acc * XXH64_PRIME1 + XXH64_PRIME4;
+        return acc;
+    }
+
+    [Export("zan_hw_xxhash64")]
+    public static ulong XxHash64(nint p, long len, ulong seed) {
+        if (len < 0L) len = 0L;
+        ulong h64;
+        nint cur = p;
+        long rem = len;
+
+        if (rem >= 32L && cur != (nint)0) {
+            ulong v1 = seed + XXH64_PRIME1 + XXH64_PRIME2;
+            ulong v2 = seed + XXH64_PRIME2;
+            ulong v3 = seed;
+            ulong v4 = seed - XXH64_PRIME1;
+
+            while (rem >= 32L) {
+                v1 = Xxh64Round(v1, NativeMemory.ReadUnaligned<ulong>(cur));
+                v2 = Xxh64Round(v2, NativeMemory.ReadUnaligned<ulong>(cur + (nint)8));
+                v3 = Xxh64Round(v3, NativeMemory.ReadUnaligned<ulong>(cur + (nint)16));
+                v4 = Xxh64Round(v4, NativeMemory.ReadUnaligned<ulong>(cur + (nint)24));
+                cur = cur + (nint)32;
+                rem -= 32L;
+            }
+
+            h64 = Rotl64(v1, 1) + Rotl64(v2, 7) + Rotl64(v3, 12) + Rotl64(v4, 18);
+            h64 = Xxh64MergeRound(h64, v1);
+            h64 = Xxh64MergeRound(h64, v2);
+            h64 = Xxh64MergeRound(h64, v3);
+            h64 = Xxh64MergeRound(h64, v4);
+        } else {
+            h64 = seed + XXH64_PRIME5;
+        }
+
+        h64 += (ulong)len;
+
+        if (cur != (nint)0) {
+            while (rem >= 8L) {
+                ulong k1 = Xxh64Round(0UL, NativeMemory.ReadUnaligned<ulong>(cur));
+                h64 ^= k1;
+                h64 = Rotl64(h64, 27) * XXH64_PRIME1 + XXH64_PRIME4;
+                cur = cur + (nint)8;
+                rem -= 8L;
+            }
+            if (rem >= 4L) {
+                h64 ^= (ulong)NativeMemory.ReadUnaligned<uint>(cur) * XXH64_PRIME1;
+                h64 = Rotl64(h64, 23) * XXH64_PRIME2 + XXH64_PRIME3;
+                cur = cur + (nint)4;
+                rem -= 4L;
+            }
+            while (rem > 0L) {
+                h64 ^= (ulong)NativeMemory.AsRef<byte>(cur) * XXH64_PRIME5;
+                h64 = Rotl64(h64, 11) * XXH64_PRIME1;
+                cur = cur + (nint)1;
+                rem--;
+            }
+        }
+
+        h64 ^= h64 >> 33;
+        h64 *= XXH64_PRIME2;
+        h64 ^= h64 >> 29;
+        h64 *= XXH64_PRIME3;
+        h64 ^= h64 >> 32;
+        return h64;
+    }
+
+    // ---- xxHash32 (XXH32) ----
+
+    [NoAlloc]
+    static uint Xxh32Round(uint acc, uint input) {
+        acc += input * XXH32_PRIME2;
+        acc = Rotl32(acc, 13);
+        acc *= XXH32_PRIME1;
+        return acc;
+    }
+
+    [Export("zan_hw_xxhash32")]
+    public static uint XxHash32(nint p, long len, uint seed) {
+        if (len < 0L) len = 0L;
+        uint h32;
+        nint cur = p;
+        long rem = len;
+
+        if (rem >= 16L && cur != (nint)0) {
+            uint v1 = seed + XXH32_PRIME1 + XXH32_PRIME2;
+            uint v2 = seed + XXH32_PRIME2;
+            uint v3 = seed;
+            uint v4 = seed - XXH32_PRIME1;
+
+            while (rem >= 16L) {
+                v1 = Xxh32Round(v1, NativeMemory.ReadUnaligned<uint>(cur));
+                v2 = Xxh32Round(v2, NativeMemory.ReadUnaligned<uint>(cur + (nint)4));
+                v3 = Xxh32Round(v3, NativeMemory.ReadUnaligned<uint>(cur + (nint)8));
+                v4 = Xxh32Round(v4, NativeMemory.ReadUnaligned<uint>(cur + (nint)12));
+                cur = cur + (nint)16;
+                rem -= 16L;
+            }
+
+            h32 = Rotl32(v1, 1) + Rotl32(v2, 7) + Rotl32(v3, 12) + Rotl32(v4, 18);
+        } else {
+            h32 = seed + XXH32_PRIME5;
+        }
+
+        h32 += (uint)len;
+
+        if (cur != (nint)0) {
+            while (rem >= 4L) {
+                h32 += NativeMemory.ReadUnaligned<uint>(cur) * XXH32_PRIME3;
+                h32 = Rotl32(h32, 17) * XXH32_PRIME4;
+                cur = cur + (nint)4;
+                rem -= 4L;
+            }
+            while (rem > 0L) {
+                h32 += (uint)NativeMemory.AsRef<byte>(cur) * XXH32_PRIME5;
+                h32 = Rotl32(h32, 11) * XXH32_PRIME1;
+                cur = cur + (nint)1;
+                rem--;
+            }
+        }
+
+        h32 ^= h32 >> 15;
+        h32 *= XXH32_PRIME2;
+        h32 ^= h32 >> 13;
+        h32 *= XXH32_PRIME3;
+        h32 ^= h32 >> 16;
+        return h32;
+    }
+
+    // ---- FNV-1a (64-bit & 32-bit) ----
+
+    [Export("zan_hw_fnv1a64")]
+    public static ulong Fnv1a64(nint p, long len, ulong seed) {
+        ulong h = seed;
+        if (p == (nint)0 || len <= 0L) return h;
+        for (long i = 0L; i < len; i++) {
+            h ^= (ulong)NativeMemory.At<byte>(p, i);
+            h *= FNV64_PRIME;
+        }
+        return h;
+    }
+
+    [Export("zan_hw_fnv1a32")]
+    public static uint Fnv1a32(nint p, long len, uint seed) {
+        uint h = seed;
+        if (p == (nint)0 || len <= 0L) return h;
+        for (long i = 0L; i < len; i++) {
+            h ^= (uint)NativeMemory.At<byte>(p, i);
+            h *= FNV32_PRIME;
+        }
+        return h;
+    }
+}

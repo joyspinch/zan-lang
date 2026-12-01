@@ -1,0 +1,209 @@
+// rt_hw_pixel.zan: Pure-Zan ARGB/RGBA/BGRA pixel alpha blending, R/B channel swizzle,
+// premultiply/unpremultiply alpha, rectangle fill, and bilinear row resampling kernels
+// (pure-Zan replacement for src/accel_c/hw/rt_hw_pixel.c).
+// Zero inline assembly, zero heap allocation, zero [ThreadStatic].
+
+using System;
+
+namespace Zan.Runtime.Accel;
+
+public static class HwPixel {
+    // Bit-exact rounded division by 255 for all x in [0, 65025]:
+    // ((x + 128) + ((x + 128) >> 8)) >> 8 == (x + 127) / 255.
+    // Matches both the SSE2/AVX2 and scalar paths of src/accel_c/hw/rt_hw_pixel.c.
+    [NoAlloc]
+    static uint Div255Round(uint x) {
+        uint t = x + 128U;
+        return (t + (t >> 8)) >> 8;
+    }
+
+    [NoAlloc]
+    static uint BilerpCh(uint c00, uint c01, uint c10, uint c11,
+                         uint wx, uint invWx, uint wy, uint invWy) {
+        uint top = (c00 * invWx + c01 * wx + 128U) >> 8;
+        uint bot = (c10 * invWx + c11 * wx + 128U) >> 8;
+        return (top * invWy + bot * wy + 128U) >> 8;
+    }
+
+    // ---- Source-over alpha blend (straight-alpha source over destination) ----
+    // 32-bit little-endian 0xAARRGGBB (or 0xAABBGGRR; alpha is in bits 24..31).
+
+    [Export("zan_hw_pixel_blend_over")]
+    public static void PixelBlendOver(nint dst, nint src, long count) {
+        if (count <= 0L || dst == (nint)0 || src == (nint)0) return;
+
+        for (long i = 0L; i < count; i++) {
+            long off = i * 4L;
+            uint sp = NativeMemory.ReadUnaligned<uint>(src + (nint)off);
+            uint dp = NativeMemory.ReadUnaligned<uint>(dst + (nint)off);
+
+            uint sa = (sp >> 24) & 0xFFU;
+            uint da = (dp >> 24) & 0xFFU;
+            uint invA = 255U - sa;
+
+            uint outA = sa + Div255Round(da * invA);
+            uint sr = (sp >> 16) & 0xFFU;
+            uint dr = (dp >> 16) & 0xFFU;
+            uint sg = (sp >> 8) & 0xFFU;
+            uint dg = (dp >> 8) & 0xFFU;
+            uint sb = sp & 0xFFU;
+            uint db = dp & 0xFFU;
+
+            uint outR = Div255Round(sr * sa + dr * invA);
+            uint outG = Div255Round(sg * sa + dg * invA);
+            uint outB = Div255Round(sb * sa + db * invA);
+
+            uint outp = (outA << 24) | (outR << 16) | (outG << 8) | outB;
+            NativeMemory.WriteUnaligned<uint>(dst + (nint)off, outp);
+        }
+    }
+
+    // ---- RGBA <-> BGRA channel swizzle (swap byte 0 and byte 2 per 32-bit pixel) ----
+    // Safe for both out-of-place and in-place (dst == src).
+
+    [Export("zan_hw_pixel_swap_rb")]
+    public static void PixelSwapRb(nint dst, nint src, long count) {
+        if (count <= 0L || dst == (nint)0 || src == (nint)0) return;
+
+        long i = 0L;
+        while (i + 4L <= count) {
+            long off = i * 4L;
+            uint p0 = NativeMemory.ReadUnaligned<uint>(src + (nint)off);
+            uint p1 = NativeMemory.ReadUnaligned<uint>(src + (nint)(off + 4L));
+            uint p2 = NativeMemory.ReadUnaligned<uint>(src + (nint)(off + 8L));
+            uint p3 = NativeMemory.ReadUnaligned<uint>(src + (nint)(off + 12L));
+
+            uint s0 = (p0 & 0xFF00FF00U) | ((p0 & 0x00FF0000U) >> 16) | ((p0 & 0x000000FFU) << 16);
+            uint s1 = (p1 & 0xFF00FF00U) | ((p1 & 0x00FF0000U) >> 16) | ((p1 & 0x000000FFU) << 16);
+            uint s2 = (p2 & 0xFF00FF00U) | ((p2 & 0x00FF0000U) >> 16) | ((p2 & 0x000000FFU) << 16);
+            uint s3 = (p3 & 0xFF00FF00U) | ((p3 & 0x00FF0000U) >> 16) | ((p3 & 0x000000FFU) << 16);
+
+            NativeMemory.WriteUnaligned<uint>(dst + (nint)off, s0);
+            NativeMemory.WriteUnaligned<uint>(dst + (nint)(off + 4L), s1);
+            NativeMemory.WriteUnaligned<uint>(dst + (nint)(off + 8L), s2);
+            NativeMemory.WriteUnaligned<uint>(dst + (nint)(off + 12L), s3);
+            i += 4L;
+        }
+        while (i < count) {
+            long off = i * 4L;
+            uint p = NativeMemory.ReadUnaligned<uint>(src + (nint)off);
+            uint swapped = (p & 0xFF00FF00U) | ((p & 0x00FF0000U) >> 16) | ((p & 0x000000FFU) << 16);
+            NativeMemory.WriteUnaligned<uint>(dst + (nint)off, swapped);
+            i++;
+        }
+    }
+
+    // ---- Solid-color rectangle fill ----
+
+    [Export("zan_hw_pixel_fill_rect")]
+    public static void PixelFillRect(nint dst, long stride, long x, long y, long w, long h, uint color) {
+        if (w <= 0L || h <= 0L || dst == (nint)0) return;
+
+        ulong color2 = ((ulong)color << 32) | (ulong)color;
+        for (long r = 0L; r < h; r++) {
+            nint row = dst + (nint)((y + r) * stride + x * 4L);
+            long c = 0L;
+            while (c + 8L <= w) {
+                NativeMemory.WriteUnaligned<ulong>(row + (nint)(c * 4L), color2);
+                NativeMemory.WriteUnaligned<ulong>(row + (nint)((c + 2L) * 4L), color2);
+                NativeMemory.WriteUnaligned<ulong>(row + (nint)((c + 4L) * 4L), color2);
+                NativeMemory.WriteUnaligned<ulong>(row + (nint)((c + 6L) * 4L), color2);
+                c += 8L;
+            }
+            while (c + 2L <= w) {
+                NativeMemory.WriteUnaligned<ulong>(row + (nint)(c * 4L), color2);
+                c += 2L;
+            }
+            if (c < w) {
+                NativeMemory.WriteUnaligned<uint>(row + (nint)(c * 4L), color);
+            }
+        }
+    }
+
+    // ---- Bilinear horizontal+vertical row resampling (8-bit fixed-point weights in [0, 256]) ----
+
+    [Export("zan_hw_pixel_resample_bilinear_row")]
+    public static void PixelResampleBilinearRow(nint dst, nint src0, nint src1,
+                                                nint xIdx, nint xWt, int wy, long width) {
+        if (width <= 0L || dst == (nint)0 || src0 == (nint)0 || src1 == (nint)0 ||
+            xIdx == (nint)0 || xWt == (nint)0) {
+            return;
+        }
+
+        uint uWy = (uint)wy;
+        uint invWy = 256U - uWy;
+
+        for (long c = 0L; c < width; c++) {
+            long sx = (long)NativeMemory.At<int>(xIdx, c);
+            uint wx = (uint)NativeMemory.At<int>(xWt, c);
+            uint invWx = 256U - wx;
+
+            long off0 = sx * 4L;
+            long off1 = (sx + 1L) * 4L;
+
+            uint p00 = NativeMemory.ReadUnaligned<uint>(src0 + (nint)off0);
+            uint p01 = NativeMemory.ReadUnaligned<uint>(src0 + (nint)off1);
+            uint p10 = NativeMemory.ReadUnaligned<uint>(src1 + (nint)off0);
+            uint p11 = NativeMemory.ReadUnaligned<uint>(src1 + (nint)off1);
+
+            uint a = BilerpCh((p00 >> 24) & 0xFFU, (p01 >> 24) & 0xFFU,
+                              (p10 >> 24) & 0xFFU, (p11 >> 24) & 0xFFU, wx, invWx, uWy, invWy);
+            uint r = BilerpCh((p00 >> 16) & 0xFFU, (p01 >> 16) & 0xFFU,
+                              (p10 >> 16) & 0xFFU, (p11 >> 16) & 0xFFU, wx, invWx, uWy, invWy);
+            uint g = BilerpCh((p00 >> 8) & 0xFFU, (p01 >> 8) & 0xFFU,
+                              (p10 >> 8) & 0xFFU, (p11 >> 8) & 0xFFU, wx, invWx, uWy, invWy);
+            uint b = BilerpCh(p00 & 0xFFU, p01 & 0xFFU,
+                              p10 & 0xFFU, p11 & 0xFFU, wx, invWx, uWy, invWy);
+
+            uint outp = (a << 24) | (r << 16) | (g << 8) | b;
+            NativeMemory.WriteUnaligned<uint>(dst + (nint)(c * 4L), outp);
+        }
+    }
+
+    // ---- Premultiply straight alpha (alpha in bits 24..31; safe in-place) ----
+
+    [Export("zan_hw_pixel_premultiply")]
+    public static void PixelPremultiply(nint dst, nint src, long count) {
+        if (count <= 0L || dst == (nint)0 || src == (nint)0) return;
+
+        for (long i = 0L; i < count; i++) {
+            long off = i * 4L;
+            uint p = NativeMemory.ReadUnaligned<uint>(src + (nint)off);
+            uint a = (p >> 24) & 0xFFU;
+            uint c2 = Div255Round(((p >> 16) & 0xFFU) * a);
+            uint c1 = Div255Round(((p >> 8) & 0xFFU) * a);
+            uint c0 = Div255Round((p & 0xFFU) * a);
+            uint outp = (a << 24) | (c2 << 16) | (c1 << 8) | c0;
+            NativeMemory.WriteUnaligned<uint>(dst + (nint)off, outp);
+        }
+    }
+
+    // ---- Unpremultiply alpha (alpha in bits 24..31; exact rounding & clamping; safe in-place) ----
+
+    [Export("zan_hw_pixel_unpremultiply")]
+    public static void PixelUnpremultiply(nint dst, nint src, long count) {
+        if (count <= 0L || dst == (nint)0 || src == (nint)0) return;
+
+        for (long i = 0L; i < count; i++) {
+            long off = i * 4L;
+            uint p = NativeMemory.ReadUnaligned<uint>(src + (nint)off);
+            uint a = (p >> 24) & 0xFFU;
+            uint outp;
+            if (a == 0U) {
+                outp = 0U;
+            } else if (a == 255U) {
+                outp = p;
+            } else {
+                uint half = a >> 1;
+                uint c2 = (((p >> 16) & 0xFFU) * 255U + half) / a;
+                uint c1 = (((p >> 8) & 0xFFU) * 255U + half) / a;
+                uint c0 = ((p & 0xFFU) * 255U + half) / a;
+                if (c2 > 255U) c2 = 255U;
+                if (c1 > 255U) c1 = 255U;
+                if (c0 > 255U) c0 = 255U;
+                outp = (a << 24) | (c2 << 16) | (c1 << 8) | c0;
+            }
+            NativeMemory.WriteUnaligned<uint>(dst + (nint)off, outp);
+        }
+    }
+}

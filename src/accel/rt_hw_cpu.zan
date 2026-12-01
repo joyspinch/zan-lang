@@ -1,0 +1,335 @@
+// rt_hw_cpu.zan: Cross-platform pure-Zan CPU feature detection and KAT gate state
+// (pure-Zan replacement for src/accel_c/hw/rt_hw_cpu.c).
+// Zero inline assembly, zero heap allocation, zero [ThreadStatic].
+
+using System;
+
+namespace Zan.Runtime.Accel;
+
+public static class HwCpu {
+    // Gate indices matching src/accel_c/hw/rt_hw_internal.h
+    const int GATE_SHA256 = 0;
+    const int GATE_SHA1   = 1;
+    const int GATE_SHA512 = 2;
+    const int GATE_SM3    = 3;
+    const int GATE_AES    = 4;
+    const int GATE_GHASH  = 5;
+    const int GATE_CRC32C = 6;
+    const int GATE_CRC32  = 7;
+    const int GATE_SM4    = 8;
+
+    // CPU feature bitmask flags returned by zan_hw_cpu_features()
+    const uint FEAT_POPCNT     = 1U << 0;
+    const uint FEAT_LZCNT      = 1U << 1;
+    const uint FEAT_SSE42      = 1U << 2;
+    const uint FEAT_AVX2       = 1U << 3;
+    const uint FEAT_AESNI      = 1U << 4;
+    const uint FEAT_VAES       = 1U << 5;
+    const uint FEAT_NEON       = 1U << 6;
+    const uint FEAT_SHANI      = 1U << 7;
+    const uint FEAT_PCLMUL     = 1U << 8;
+    const uint FEAT_ARM_AES    = 1U << 9;
+    const uint FEAT_ARM_SHA1   = 1U << 10;
+    const uint FEAT_ARM_SHA2   = 1U << 11;
+    const uint FEAT_ARM_PMULL  = 1U << 12;
+    const uint FEAT_ARM_SHA512 = 1U << 13;
+    const uint FEAT_ARM_SM3    = 1U << 14;
+    const uint FEAT_ARM_SM4    = 1U << 15;
+    const uint FEAT_ARM_CRC32  = 1U << 16;
+    const uint FEAT_SSSE3      = 1U << 17;
+    const uint FEAT_SSE41      = 1U << 18;
+
+#if !WASM32
+    [DllImport("crt", EntryPoint = "getenv")]
+    static extern nint CGetenv(nint name);
+#endif
+
+#if WINDOWS
+    // Win32 IsProcessorFeaturePresent feature IDs (winnt.h)
+    const uint PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE = 30U;
+    const uint PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE  = 31U;
+    const uint PF_SSSE3_INSTRUCTIONS_AVAILABLE         = 36U;
+    const uint PF_SSE4_1_INSTRUCTIONS_AVAILABLE        = 37U;
+    const uint PF_SSE4_2_INSTRUCTIONS_AVAILABLE        = 38U;
+    const uint PF_AVX2_INSTRUCTIONS_AVAILABLE          = 40U;
+
+    [DllImport("kernel32", EntryPoint = "IsProcessorFeaturePresent")]
+    static extern int WinIsProcessorFeaturePresent(uint processorFeature);
+#elif APPLE
+    [DllImport("crt", EntryPoint = "sysctlbyname")]
+    static extern int AppleSysctlByName(nint name, nint oldp, nint oldlenp, nint newp, ulong newlen);
+
+    [NoAlloc]
+    static int SysctlFlag(nint key) {
+        int v = 0;
+        ulong sz = 4UL;
+        int rc = AppleSysctlByName(key, NativeMemory.AddressOf(ref v), NativeMemory.AddressOf(ref sz), (nint)0, 0UL);
+        if (rc != 0) return 0;
+        return v != 0 ? 1 : 0;
+    }
+#elif LINUX
+#if ARM64
+    const ulong AT_HWCAP       = 16UL;
+    const ulong HWCAP_AES      = 1UL << 3;
+    const ulong HWCAP_PMULL    = 1UL << 4;
+    const ulong HWCAP_SHA1     = 1UL << 5;
+    const ulong HWCAP_SHA2     = 1UL << 6;
+    const ulong HWCAP_CRC32    = 1UL << 7;
+    const ulong HWCAP_SM3      = 1UL << 18;
+    const ulong HWCAP_SM4      = 1UL << 19;
+    const ulong HWCAP_SHA512   = 1UL << 21;
+
+    [DllImport("crt", EntryPoint = "getauxval")]
+    static extern ulong LinuxGetAuxVal(ulong type);
+#endif
+#endif
+
+    // Initialization state: 0 = uninit, 1 = initing, 2 = ready
+    static int s_cpuidState = 0;
+
+    static int s_hasPopcnt = 0;
+    static int s_hasLzcnt  = 0;
+    static int s_hasSse42  = 0;
+    static int s_hasSsse3  = 0;
+    static int s_hasSse41  = 0;
+    static int s_hasAvx2   = 0;
+    static int s_hasAesni  = 0;
+    static int s_hasVaes   = 0;
+    static int s_hasNeon   = 0;
+    static int s_hasShani  = 0;
+    static int s_hasPclmul = 0;
+
+    static int s_aHwAes    = 0;
+    static int s_aHwSha1   = 0;
+    static int s_aHwSha2   = 0;
+    static int s_aHwPmull  = 0;
+    static int s_aHwSha512 = 0;
+    static int s_aHwSm3    = 0;
+    static int s_aHwSm4    = 0;
+    static int s_aHwCrc32  = 0;
+
+    // KAT gate state table: 0 = not evaluated, 1 = passed, -1 = unsupported/failed
+    static InlineArray<9, int> s_gateStates;
+
+    [NoAlloc]
+    static int SoftForced() {
+#if WASM32
+        return 0;
+#else
+        nint e = CGetenv((nint)"ZAN_NO_HWACCEL");
+        if (e == (nint)0) return 0;
+        byte ch = NativeMemory.AsRef<byte>(e);
+        return (ch != (byte)0 && ch != (byte)48) ? 1 : 0; // '0'
+#endif
+    }
+
+    [NoAlloc]
+    static void InitFeaturesImpl() {
+#if WINDOWS
+#if ARM64
+        s_hasNeon = 1;
+        int crypto = WinIsProcessorFeaturePresent(PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE) != 0 ? 1 : 0;
+        s_aHwAes = crypto;
+        s_aHwSha1 = crypto;
+        s_aHwSha2 = crypto;
+        s_aHwPmull = crypto;
+        s_aHwCrc32 = WinIsProcessorFeaturePresent(PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE) != 0 ? 1 : 0;
+#elif X86_64
+        s_hasSsse3 = WinIsProcessorFeaturePresent(PF_SSSE3_INSTRUCTIONS_AVAILABLE) != 0 ? 1 : 0;
+        s_hasSse41 = WinIsProcessorFeaturePresent(PF_SSE4_1_INSTRUCTIONS_AVAILABLE) != 0 ? 1 : 0;
+        s_hasSse42 = WinIsProcessorFeaturePresent(PF_SSE4_2_INSTRUCTIONS_AVAILABLE) != 0 ? 1 : 0;
+        s_hasPopcnt = s_hasSse42;
+        s_hasAvx2 = WinIsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE) != 0 ? 1 : 0;
+#endif
+#elif APPLE
+#if ARM64
+        s_hasNeon = 1;
+        int crypto = SysctlFlag((nint)"hw.optional.armv8_crypto");
+        s_aHwAes = crypto;
+        s_aHwSha1 = crypto;
+        s_aHwSha2 = crypto;
+        s_aHwPmull = crypto;
+        s_aHwCrc32 = SysctlFlag((nint)"hw.optional.armv8_crc32");
+        s_aHwSha512 = SysctlFlag((nint)"hw.optional.armv8_2_sha512");
+        s_aHwSm3 = SysctlFlag((nint)"hw.optional.arm.FEAT_SM3");
+        s_aHwSm4 = SysctlFlag((nint)"hw.optional.arm.FEAT_SM4");
+#elif X86_64
+        s_hasSsse3 = SysctlFlag((nint)"hw.optional.supplementalsse3");
+        s_hasSse41 = SysctlFlag((nint)"hw.optional.sse4_1");
+        s_hasSse42 = SysctlFlag((nint)"hw.optional.sse4_2");
+        s_hasPopcnt = SysctlFlag((nint)"hw.optional.popcnt");
+        s_hasLzcnt = SysctlFlag((nint)"hw.optional.lzcnt");
+        s_hasAvx2 = SysctlFlag((nint)"hw.optional.avx2_0");
+        s_hasAesni = SysctlFlag((nint)"hw.optional.aes");
+        s_hasPclmul = SysctlFlag((nint)"hw.optional.pclmulqdq");
+#endif
+#elif LINUX
+#if ARM64
+        s_hasNeon = 1;
+        ulong hw = LinuxGetAuxVal(AT_HWCAP);
+        s_aHwAes = (hw & HWCAP_AES) != 0UL ? 1 : 0;
+        s_aHwSha1 = (hw & HWCAP_SHA1) != 0UL ? 1 : 0;
+        s_aHwSha2 = (hw & HWCAP_SHA2) != 0UL ? 1 : 0;
+        s_aHwPmull = (hw & HWCAP_PMULL) != 0UL ? 1 : 0;
+        s_aHwCrc32 = (hw & HWCAP_CRC32) != 0UL ? 1 : 0;
+        s_aHwSha512 = (hw & HWCAP_SHA512) != 0UL ? 1 : 0;
+        s_aHwSm3 = (hw & HWCAP_SM3) != 0UL ? 1 : 0;
+        s_aHwSm4 = (hw & HWCAP_SM4) != 0UL ? 1 : 0;
+#endif
+#endif
+
+        if (SoftForced() != 0) {
+            s_hasSsse3 = 0;
+            s_hasSse41 = 0;
+            s_hasSse42 = 0;
+            s_hasPopcnt = 0;
+            s_hasLzcnt = 0;
+            s_hasAvx2 = 0;
+            s_hasAesni = 0;
+            s_hasVaes = 0;
+            s_hasShani = 0;
+            s_hasPclmul = 0;
+            s_aHwAes = 0;
+            s_aHwSha1 = 0;
+            s_aHwSha2 = 0;
+            s_aHwPmull = 0;
+            s_aHwSha512 = 0;
+            s_aHwSm3 = 0;
+            s_aHwSm4 = 0;
+            s_aHwCrc32 = 0;
+        }
+    }
+
+    [NoAlloc]
+    static void EnsureInit() {
+        if (Atomic.Load(ref s_cpuidState, MemoryOrder.Acquire) == 2) return;
+        if (Atomic.CompareExchangeBool(ref s_cpuidState, 0, 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+            InitFeaturesImpl();
+            Atomic.Store(ref s_cpuidState, 2, MemoryOrder.Release);
+        } else {
+            while (Atomic.Load(ref s_cpuidState, MemoryOrder.Acquire) != 2) {
+                Atomic.Pause();
+            }
+        }
+    }
+
+    [NoAlloc]
+    static int GetGateState(int slot) {
+        nint p = NativeMemory.AddressOf(ref s_gateStates);
+        return Atomic.LoadAt<int>(p + (nint)((long)slot * 4L), MemoryOrder.Acquire);
+    }
+
+    [Export("zan_hw_cpu_features")]
+    public static uint CpuFeatures() {
+        EnsureInit();
+        uint mask = 0U;
+        if (s_hasPopcnt != 0) mask |= FEAT_POPCNT;
+        if (s_hasLzcnt != 0)  mask |= FEAT_LZCNT;
+        if (s_hasSse42 != 0)  mask |= FEAT_SSE42;
+        if (s_hasAvx2 != 0)   mask |= FEAT_AVX2;
+        if (s_hasAesni != 0)  mask |= FEAT_AESNI;
+        if (s_hasVaes != 0)   mask |= FEAT_VAES;
+        if (s_hasNeon != 0)   mask |= FEAT_NEON;
+        if (s_hasShani != 0)  mask |= FEAT_SHANI;
+        if (s_hasPclmul != 0) mask |= FEAT_PCLMUL;
+        if (s_aHwAes != 0)    mask |= FEAT_ARM_AES;
+        if (s_aHwSha1 != 0)   mask |= FEAT_ARM_SHA1;
+        if (s_aHwSha2 != 0)   mask |= FEAT_ARM_SHA2;
+        if (s_aHwPmull != 0)  mask |= FEAT_ARM_PMULL;
+        if (s_aHwSha512 != 0) mask |= FEAT_ARM_SHA512;
+        if (s_aHwSm3 != 0)    mask |= FEAT_ARM_SM3;
+        if (s_aHwSm4 != 0)    mask |= FEAT_ARM_SM4;
+        if (s_aHwCrc32 != 0)  mask |= FEAT_ARM_CRC32;
+        if (s_hasSsse3 != 0)  mask |= FEAT_SSSE3;
+        if (s_hasSse41 != 0)  mask |= FEAT_SSE41;
+        return mask;
+    }
+
+    [Export("zan_hw_has_popcnt")]
+    public static int HasPopcnt() { EnsureInit(); return s_hasPopcnt; }
+
+    [Export("zan_hw_has_lzcnt")]
+    public static int HasLzcnt() { EnsureInit(); return s_hasLzcnt; }
+
+    [Export("zan_hw_has_sse42")]
+    public static int HasSse42() { EnsureInit(); return s_hasSse42; }
+
+    [Export("zan_hw_has_avx2")]
+    public static int HasAvx2() { EnsureInit(); return s_hasAvx2; }
+
+    [Export("zan_hw_has_aesni")]
+    public static int HasAesni() { EnsureInit(); return s_hasAesni; }
+
+    [Export("zan_hw_has_vaes")]
+    public static int HasVaes() { EnsureInit(); return s_hasVaes; }
+
+    [Export("zan_hw_has_neon")]
+    public static int HasNeon() { EnsureInit(); return s_hasNeon; }
+
+    [Export("zan_hw_has_shani")]
+    public static int HasShani() { EnsureInit(); return s_hasShani; }
+
+    [Export("zan_hw_has_pclmul")]
+    public static int HasPclmul() { EnsureInit(); return s_hasPclmul; }
+
+    [Export("zan_hw_arm_aes")]
+    public static int ArmAes() { EnsureInit(); return s_aHwAes; }
+
+    [Export("zan_hw_arm_sha1")]
+    public static int ArmSha1() { EnsureInit(); return s_aHwSha1; }
+
+    [Export("zan_hw_arm_sha2")]
+    public static int ArmSha2() { EnsureInit(); return s_aHwSha2; }
+
+    [Export("zan_hw_arm_pmull")]
+    public static int ArmPmull() { EnsureInit(); return s_aHwPmull; }
+
+    [Export("zan_hw_arm_sha512")]
+    public static int ArmSha512() { EnsureInit(); return s_aHwSha512; }
+
+    [Export("zan_hw_arm_sm3")]
+    public static int ArmSm3() { EnsureInit(); return s_aHwSm3; }
+
+    [Export("zan_hw_arm_sm4")]
+    public static int ArmSm4() { EnsureInit(); return s_aHwSm4; }
+
+    [Export("zan_hw_arm_crc32")]
+    public static int ArmCrc32() { EnsureInit(); return s_aHwCrc32; }
+
+    [Export("zan_cpu_feature")]
+    public static int CpuFeature(int id) {
+        if (id == 1)  return HasPopcnt();
+        if (id == 2)  return HasLzcnt();
+        if (id == 3)  return HasSse42();
+        if (id == 4)  return HasAvx2();
+        if (id == 5)  return HasAesni();
+        if (id == 6)  return HasNeon();
+        if (id == 7)  return HasShani();
+        if (id == 8)  return HasPclmul();
+        if (id == 9)  return ArmAes();
+        if (id == 10) return ArmSha1();
+        if (id == 11) return ArmSha2();
+        if (id == 12) return ArmPmull();
+        if (id == 13) return ArmSha512();
+        if (id == 14) return ArmSm3();
+        if (id == 15) return ArmSm4();
+        if (id == 16) return ArmCrc32();
+        if (id == 17) return HasVaes();
+        return 0;
+    }
+
+    [Export("zan_hw_kat_state")]
+    public static int KatState(int id) {
+        EnsureInit();
+        if (id == 5 || id == 9)  return GetGateState(GATE_AES);
+        if (id == 7 || id == 10) return GetGateState(GATE_SHA1);
+        if (id == 11)            return GetGateState(GATE_SHA256);
+        if (id == 12)            return GetGateState(GATE_GHASH);
+        if (id == 13)            return GetGateState(GATE_SHA512);
+        if (id == 14)            return GetGateState(GATE_SM3);
+        if (id == 15)            return GetGateState(GATE_SM4);
+        if (id == 16)            return GetGateState(GATE_CRC32C);
+        if (id == 17)            return GetGateState(GATE_CRC32);
+        return -1;
+    }
+}

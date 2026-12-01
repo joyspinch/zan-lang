@@ -1,0 +1,389 @@
+// rt_hw_b64.zan: Pure-Zan Base64 (standard + URL-safe RFC 4648) and Hex
+// fast LUT encode/decode kernels (pure-Zan replacement for src/accel_c/hw/rt_hw_b64.c).
+// Zero inline assembly, zero heap allocation, zero [ThreadStatic].
+
+using System;
+
+namespace Zan.Runtime.Accel;
+
+public static class HwBase64 {
+    // ZAN_ARR_HDR_SIZE from src/common_c/zan_abi.h
+    const long ZAN_ARR_HDR_SIZE = 32L;
+#if WASM32
+    const long MAX_B64_GROUPS = (0x7FFFFFFFL - ZAN_ARR_HDR_SIZE - 1L) / 4L;
+#else
+    const long MAX_B64_GROUPS = (0x7FFFFFFFFFFFFFFFL - ZAN_ARR_HDR_SIZE - 1L) / 4L;
+#endif
+
+    static InlineArray<256, byte> s_b64DecTable;
+    static int s_b64DecState = 0;
+
+    static InlineArray<256, byte> s_hexDecTable;
+    static int s_hexDecState = 0;
+
+    [NoAlloc]
+    static void EnsureB64DecTable() {
+        if (Atomic.Load(ref s_b64DecState, MemoryOrder.Acquire) == 2) return;
+        if (!Atomic.CompareExchangeBool(ref s_b64DecState, 0, 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+            while (Atomic.Load(ref s_b64DecState, MemoryOrder.Acquire) != 2) {
+                Atomic.Pause();
+            }
+            return;
+        }
+        nint tbl = NativeMemory.AddressOf(ref s_b64DecTable);
+        for (long i = 0L; i < 256L; i++) {
+            NativeMemory.At<byte>(tbl, i) = (byte)0x80;
+        }
+        nint enc = (nint)"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (long i = 0L; i < 64L; i++) {
+            byte ch = NativeMemory.At<byte>(enc, i);
+            NativeMemory.At<byte>(tbl, (long)ch) = (byte)i;
+        }
+        NativeMemory.At<byte>(tbl, 61L) = (byte)0;  // '='
+        // URL-safe RFC 4648 section 5: '-' -> 62, '_' -> 63
+        NativeMemory.At<byte>(tbl, 45L) = (byte)62; // '-'
+        NativeMemory.At<byte>(tbl, 95L) = (byte)63; // '_'
+        Atomic.Store(ref s_b64DecState, 2, MemoryOrder.Release);
+    }
+
+    [NoAlloc]
+    static void EnsureHexDecTable() {
+        if (Atomic.Load(ref s_hexDecState, MemoryOrder.Acquire) == 2) return;
+        if (!Atomic.CompareExchangeBool(ref s_hexDecState, 0, 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+            while (Atomic.Load(ref s_hexDecState, MemoryOrder.Acquire) != 2) {
+                Atomic.Pause();
+            }
+            return;
+        }
+        nint tbl = NativeMemory.AddressOf(ref s_hexDecTable);
+        for (long i = 0L; i < 256L; i++) {
+            NativeMemory.At<byte>(tbl, i) = (byte)0x80;
+        }
+        for (long i = 0L; i < 10L; i++) {
+            NativeMemory.At<byte>(tbl, 48L + i) = (byte)i;        // '0'..'9'
+        }
+        for (long i = 0L; i < 6L; i++) {
+            NativeMemory.At<byte>(tbl, 65L + i) = (byte)(10L + i); // 'A'..'F'
+            NativeMemory.At<byte>(tbl, 97L + i) = (byte)(10L + i); // 'a'..'f'
+        }
+        Atomic.Store(ref s_hexDecState, 2, MemoryOrder.Release);
+    }
+
+    [NoAlloc]
+    static long Base64EncodeCore(nint src, long len, nint dst, nint alpha, bool emitPad) {
+        if (src == (nint)0 || len <= 0L || dst == (nint)0) return 0L;
+        nint s = src;
+        nint d = dst;
+        long rem = len;
+
+        while (rem >= 12L) {
+            uint w0 = ((uint)NativeMemory.At<byte>(s, 0) << 16) |
+                      ((uint)NativeMemory.At<byte>(s, 1) << 8) |
+                      (uint)NativeMemory.At<byte>(s, 2);
+            uint w1 = ((uint)NativeMemory.At<byte>(s, 3) << 16) |
+                      ((uint)NativeMemory.At<byte>(s, 4) << 8) |
+                      (uint)NativeMemory.At<byte>(s, 5);
+            uint w2 = ((uint)NativeMemory.At<byte>(s, 6) << 16) |
+                      ((uint)NativeMemory.At<byte>(s, 7) << 8) |
+                      (uint)NativeMemory.At<byte>(s, 8);
+            uint w3 = ((uint)NativeMemory.At<byte>(s, 9) << 16) |
+                      ((uint)NativeMemory.At<byte>(s, 10) << 8) |
+                      (uint)NativeMemory.At<byte>(s, 11);
+
+            NativeMemory.At<byte>(d, 0)  = NativeMemory.At<byte>(alpha, (long)((w0 >> 18) & 0x3FU));
+            NativeMemory.At<byte>(d, 1)  = NativeMemory.At<byte>(alpha, (long)((w0 >> 12) & 0x3FU));
+            NativeMemory.At<byte>(d, 2)  = NativeMemory.At<byte>(alpha, (long)((w0 >> 6) & 0x3FU));
+            NativeMemory.At<byte>(d, 3)  = NativeMemory.At<byte>(alpha, (long)(w0 & 0x3FU));
+
+            NativeMemory.At<byte>(d, 4)  = NativeMemory.At<byte>(alpha, (long)((w1 >> 18) & 0x3FU));
+            NativeMemory.At<byte>(d, 5)  = NativeMemory.At<byte>(alpha, (long)((w1 >> 12) & 0x3FU));
+            NativeMemory.At<byte>(d, 6)  = NativeMemory.At<byte>(alpha, (long)((w1 >> 6) & 0x3FU));
+            NativeMemory.At<byte>(d, 7)  = NativeMemory.At<byte>(alpha, (long)(w1 & 0x3FU));
+
+            NativeMemory.At<byte>(d, 8)  = NativeMemory.At<byte>(alpha, (long)((w2 >> 18) & 0x3FU));
+            NativeMemory.At<byte>(d, 9)  = NativeMemory.At<byte>(alpha, (long)((w2 >> 12) & 0x3FU));
+            NativeMemory.At<byte>(d, 10) = NativeMemory.At<byte>(alpha, (long)((w2 >> 6) & 0x3FU));
+            NativeMemory.At<byte>(d, 11) = NativeMemory.At<byte>(alpha, (long)(w2 & 0x3FU));
+
+            NativeMemory.At<byte>(d, 12) = NativeMemory.At<byte>(alpha, (long)((w3 >> 18) & 0x3FU));
+            NativeMemory.At<byte>(d, 13) = NativeMemory.At<byte>(alpha, (long)((w3 >> 12) & 0x3FU));
+            NativeMemory.At<byte>(d, 14) = NativeMemory.At<byte>(alpha, (long)((w3 >> 6) & 0x3FU));
+            NativeMemory.At<byte>(d, 15) = NativeMemory.At<byte>(alpha, (long)(w3 & 0x3FU));
+
+            s = s + (nint)12;
+            d = d + (nint)16;
+            rem -= 12L;
+        }
+
+        while (rem >= 3L) {
+            uint w = ((uint)NativeMemory.At<byte>(s, 0) << 16) |
+                     ((uint)NativeMemory.At<byte>(s, 1) << 8) |
+                     (uint)NativeMemory.At<byte>(s, 2);
+            NativeMemory.At<byte>(d, 0) = NativeMemory.At<byte>(alpha, (long)((w >> 18) & 0x3FU));
+            NativeMemory.At<byte>(d, 1) = NativeMemory.At<byte>(alpha, (long)((w >> 12) & 0x3FU));
+            NativeMemory.At<byte>(d, 2) = NativeMemory.At<byte>(alpha, (long)((w >> 6) & 0x3FU));
+            NativeMemory.At<byte>(d, 3) = NativeMemory.At<byte>(alpha, (long)(w & 0x3FU));
+            s = s + (nint)3;
+            d = d + (nint)4;
+            rem -= 3L;
+        }
+
+        if (rem == 1L) {
+            uint w = (uint)NativeMemory.At<byte>(s, 0) << 16;
+            NativeMemory.At<byte>(d, 0) = NativeMemory.At<byte>(alpha, (long)((w >> 18) & 0x3FU));
+            NativeMemory.At<byte>(d, 1) = NativeMemory.At<byte>(alpha, (long)((w >> 12) & 0x3FU));
+            if (emitPad) {
+                NativeMemory.At<byte>(d, 2) = (byte)61; // '='
+                NativeMemory.At<byte>(d, 3) = (byte)61; // '='
+                d = d + (nint)4;
+            } else {
+                d = d + (nint)2;
+            }
+        } else if (rem == 2L) {
+            uint w = ((uint)NativeMemory.At<byte>(s, 0) << 16) |
+                     ((uint)NativeMemory.At<byte>(s, 1) << 8);
+            NativeMemory.At<byte>(d, 0) = NativeMemory.At<byte>(alpha, (long)((w >> 18) & 0x3FU));
+            NativeMemory.At<byte>(d, 1) = NativeMemory.At<byte>(alpha, (long)((w >> 12) & 0x3FU));
+            NativeMemory.At<byte>(d, 2) = NativeMemory.At<byte>(alpha, (long)((w >> 6) & 0x3FU));
+            if (emitPad) {
+                NativeMemory.At<byte>(d, 3) = (byte)61; // '='
+                d = d + (nint)4;
+            } else {
+                d = d + (nint)3;
+            }
+        }
+
+        NativeMemory.AsRef<byte>(d) = (byte)0;
+        return (long)(d - dst);
+    }
+
+    // ---- Base64 standard & URL-safe exports ----
+
+    [Export("zan_hw_base64_encode")]
+    public static long Base64Encode(nint src, long len, nint dst) {
+        nint stdAlpha = (nint)"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        return Base64EncodeCore(src, len, dst, stdAlpha, true);
+    }
+
+    [Export("zan_hw_base64url_encode")]
+    public static long Base64UrlEncode(nint src, long len, nint dst, int pad) {
+        nint urlAlpha = (nint)"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        return Base64EncodeCore(src, len, dst, urlAlpha, pad != 0);
+    }
+
+    [Export("zan_hw_base64_decode")]
+    public static long Base64Decode(nint src, long len, nint dst) {
+        if (src == (nint)0 || len <= 0L || dst == (nint)0) return 0L;
+        EnsureB64DecTable();
+        nint tbl = NativeMemory.AddressOf(ref s_b64DecTable);
+
+        while (len > 0L && NativeMemory.At<byte>(src, len - 1L) == (byte)61) {
+            len--;
+        }
+        int remMod = (int)(len & 3L);
+        if (remMod == 1) return -1L;
+
+        long fullQuads = len >> 2;
+        long plainLen = fullQuads * 3L + (remMod == 2 ? 1L : (remMod == 3 ? 2L : 0L));
+        if (plainLen < 0L) return -1L;
+
+        nint s = src;
+        nint d = dst;
+        long rem = fullQuads << 2;
+
+        while (rem >= 16L) {
+            byte a0 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 0));
+            byte b0 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 1));
+            byte c0 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 2));
+            byte d0 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 3));
+
+            byte a1 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 4));
+            byte b1 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 5));
+            byte c1 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 6));
+            byte d1 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 7));
+
+            byte a2 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 8));
+            byte b2 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 9));
+            byte c2 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 10));
+            byte d2 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 11));
+
+            byte a3 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 12));
+            byte b3 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 13));
+            byte c3 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 14));
+            byte d3 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 15));
+
+            byte err = (byte)(a0 | b0 | c0 | d0 | a1 | b1 | c1 | d1 |
+                              a2 | b2 | c2 | d2 | a3 | b3 | c3 | d3);
+            if ((err & (byte)0x80) != (byte)0) return -1L;
+
+            uint n0 = ((uint)a0 << 18) | ((uint)b0 << 12) | ((uint)c0 << 6) | (uint)d0;
+            uint n1 = ((uint)a1 << 18) | ((uint)b1 << 12) | ((uint)c1 << 6) | (uint)d1;
+            uint n2 = ((uint)a2 << 18) | ((uint)b2 << 12) | ((uint)c2 << 6) | (uint)d2;
+            uint n3 = ((uint)a3 << 18) | ((uint)b3 << 12) | ((uint)c3 << 6) | (uint)d3;
+
+            NativeMemory.At<byte>(d, 0)  = (byte)(n0 >> 16);
+            NativeMemory.At<byte>(d, 1)  = (byte)(n0 >> 8);
+            NativeMemory.At<byte>(d, 2)  = (byte)n0;
+            NativeMemory.At<byte>(d, 3)  = (byte)(n1 >> 16);
+            NativeMemory.At<byte>(d, 4)  = (byte)(n1 >> 8);
+            NativeMemory.At<byte>(d, 5)  = (byte)n1;
+            NativeMemory.At<byte>(d, 6)  = (byte)(n2 >> 16);
+            NativeMemory.At<byte>(d, 7)  = (byte)(n2 >> 8);
+            NativeMemory.At<byte>(d, 8)  = (byte)n2;
+            NativeMemory.At<byte>(d, 9)  = (byte)(n3 >> 16);
+            NativeMemory.At<byte>(d, 10) = (byte)(n3 >> 8);
+            NativeMemory.At<byte>(d, 11) = (byte)n3;
+
+            s = s + (nint)16;
+            d = d + (nint)12;
+            rem -= 16L;
+        }
+
+        while (rem >= 4L) {
+            byte a  = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 0));
+            byte b  = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 1));
+            byte c  = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 2));
+            byte dd = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 3));
+            if (((byte)(a | b | c | dd) & (byte)0x80) != (byte)0) return -1L;
+
+            uint n = ((uint)a << 18) | ((uint)b << 12) | ((uint)c << 6) | (uint)dd;
+            NativeMemory.At<byte>(d, 0) = (byte)(n >> 16);
+            NativeMemory.At<byte>(d, 1) = (byte)(n >> 8);
+            NativeMemory.At<byte>(d, 2) = (byte)n;
+
+            s = s + (nint)4;
+            d = d + (nint)3;
+            rem -= 4L;
+        }
+
+        if (remMod == 2) {
+            byte a = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 0));
+            byte b = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 1));
+            if (((byte)(a | b) & (byte)0x80) != (byte)0) return -1L;
+            if ((b & (byte)0x0F) != (byte)0) return -1L; // RFC 4648 unused bits must be zero
+            NativeMemory.At<byte>(d, 0) = (byte)((a << 2) | (b >> 4));
+            d = d + (nint)1;
+        } else if (remMod == 3) {
+            byte a = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 0));
+            byte b = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 1));
+            byte c = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 2));
+            if (((byte)(a | b | c) & (byte)0x80) != (byte)0) return -1L;
+            if ((c & (byte)0x03) != (byte)0) return -1L; // RFC 4648 unused bits must be zero
+            uint n = ((uint)a << 18) | ((uint)b << 12) | ((uint)c << 6);
+            NativeMemory.At<byte>(d, 0) = (byte)(n >> 16);
+            NativeMemory.At<byte>(d, 1) = (byte)(n >> 8);
+            d = d + (nint)2;
+        }
+
+        return (long)(d - dst);
+    }
+
+    [Export("zan_hw_ffi_base64_capacity")]
+    public static long FfiBase64Capacity(long len) {
+        if (len <= 0L) return 1L;
+        long groups = len / 3L + ((len % 3L != 0L) ? 1L : 0L);
+        if (groups > MAX_B64_GROUPS) return -1L;
+        return groups * 4L + 1L;
+    }
+
+    [Export("zan_hw_ffi_base64_encode")]
+    public static long FfiBase64Encode(nint src, long len, nint dst) {
+        return Base64Encode(src, len, dst);
+    }
+
+    [Export("zan_hw_ffi_base64_decode")]
+    public static long FfiBase64Decode(nint dst, nint src, long len) {
+        return Base64Decode(src, len, dst);
+    }
+
+    // ---- Hex encode / decode exports ----
+
+    [Export("zan_hw_hex_encode")]
+    public static long HexEncode(nint src, long len, nint dst, int upper) {
+        if (src == (nint)0 || len <= 0L || dst == (nint)0) return 0L;
+        nint digits = upper != 0 ? (nint)"0123456789ABCDEF" : (nint)"0123456789abcdef";
+        nint s = src;
+        nint d = dst;
+        long rem = len;
+
+        while (rem >= 4L) {
+            byte b0 = NativeMemory.At<byte>(s, 0);
+            byte b1 = NativeMemory.At<byte>(s, 1);
+            byte b2 = NativeMemory.At<byte>(s, 2);
+            byte b3 = NativeMemory.At<byte>(s, 3);
+
+            NativeMemory.At<byte>(d, 0) = NativeMemory.At<byte>(digits, (long)(b0 >> 4));
+            NativeMemory.At<byte>(d, 1) = NativeMemory.At<byte>(digits, (long)(b0 & (byte)0x0F));
+            NativeMemory.At<byte>(d, 2) = NativeMemory.At<byte>(digits, (long)(b1 >> 4));
+            NativeMemory.At<byte>(d, 3) = NativeMemory.At<byte>(digits, (long)(b1 & (byte)0x0F));
+            NativeMemory.At<byte>(d, 4) = NativeMemory.At<byte>(digits, (long)(b2 >> 4));
+            NativeMemory.At<byte>(d, 5) = NativeMemory.At<byte>(digits, (long)(b2 & (byte)0x0F));
+            NativeMemory.At<byte>(d, 6) = NativeMemory.At<byte>(digits, (long)(b3 >> 4));
+            NativeMemory.At<byte>(d, 7) = NativeMemory.At<byte>(digits, (long)(b3 & (byte)0x0F));
+
+            s = s + (nint)4;
+            d = d + (nint)8;
+            rem -= 4L;
+        }
+
+        while (rem > 0L) {
+            byte b = NativeMemory.AsRef<byte>(s);
+            NativeMemory.At<byte>(d, 0) = NativeMemory.At<byte>(digits, (long)(b >> 4));
+            NativeMemory.At<byte>(d, 1) = NativeMemory.At<byte>(digits, (long)(b & (byte)0x0F));
+            s = s + (nint)1;
+            d = d + (nint)2;
+            rem--;
+        }
+
+        NativeMemory.AsRef<byte>(d) = (byte)0;
+        return len * 2L;
+    }
+
+    [Export("zan_hw_hex_decode")]
+    public static long HexDecode(nint src, long len, nint dst) {
+        if (src == (nint)0 || len <= 0L || dst == (nint)0) return 0L;
+        if ((len & 1L) != 0L) return -1L;
+        EnsureHexDecTable();
+        nint tbl = NativeMemory.AddressOf(ref s_hexDecTable);
+
+        nint s = src;
+        nint d = dst;
+        long rem = len;
+
+        while (rem >= 8L) {
+            byte h0 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 0));
+            byte l0 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 1));
+            byte h1 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 2));
+            byte l1 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 3));
+            byte h2 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 4));
+            byte l2 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 5));
+            byte h3 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 6));
+            byte l3 = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 7));
+
+            if (((byte)(h0 | l0 | h1 | l1 | h2 | l2 | h3 | l3) & (byte)0x80) != (byte)0) {
+                return -1L;
+            }
+
+            NativeMemory.At<byte>(d, 0) = (byte)((h0 << 4) | l0);
+            NativeMemory.At<byte>(d, 1) = (byte)((h1 << 4) | l1);
+            NativeMemory.At<byte>(d, 2) = (byte)((h2 << 4) | l2);
+            NativeMemory.At<byte>(d, 3) = (byte)((h3 << 4) | l3);
+
+            s = s + (nint)8;
+            d = d + (nint)4;
+            rem -= 8L;
+        }
+
+        while (rem >= 2L) {
+            byte hi = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 0));
+            byte lo = NativeMemory.At<byte>(tbl, (long)NativeMemory.At<byte>(s, 1));
+            if (((byte)(hi | lo) & (byte)0x80) != (byte)0) return -1L;
+            NativeMemory.AsRef<byte>(d) = (byte)((hi << 4) | lo);
+            s = s + (nint)2;
+            d = d + (nint)1;
+            rem -= 2L;
+        }
+
+        return len >> 1;
+    }
+}
