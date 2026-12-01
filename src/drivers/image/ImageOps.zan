@@ -1,0 +1,888 @@
+// ImageOps.zan: Pure-Zan raster image processing operators.
+// Includes nearest-neighbor, bilinear, and 2-pass separable fixed-point
+// Lanczos-3 resize; crop; horizontal/vertical flip; 90/180/270 rotation;
+// premultiplied Porter-Duff SrcOver compositing; O(1) separable box blur &
+// separable Gaussian blur; grayscale, invert, brightness, and contrast filters.
+
+using System;
+
+namespace Zan.Drivers.Image;
+
+public enum ResizeFilter {
+    Nearest = 0,
+    Bilinear = 1,
+    Lanczos3 = 2
+}
+
+internal class ResampleTable {
+    public int[] Starts;
+    public int[] Counts;
+    public int[] Offsets;
+    public int[] Weights; // 14-bit fixed-point (sum == 16384 per output pixel)
+
+    public ResampleTable(int dstLen, int maxTaps) {
+        this.Starts = new int[dstLen];
+        this.Counts = new int[dstLen];
+        this.Offsets = new int[dstLen];
+        this.Weights = new int[dstLen * maxTaps];
+    }
+}
+
+public class ImageOps {
+    private const double Pi = 3.14159265358979323846;
+    private const double EulerE = 2.71828182845904523536;
+
+    private static double Lanczos3Kernel(double x) {
+        double ax = x < 0.0 ? -x : x;
+        if (ax < 1e-9) {
+            return 1.0;
+        }
+        if (ax >= 3.0) {
+            return 0.0;
+        }
+        double px = ImageOps.Pi * ax;
+        double px3 = px / 3.0;
+        return (Math.Sin(px) / px) * (Math.Sin(px3) / px3);
+    }
+
+    private static ResampleTable BuildLanczos3Table(int srcLen, int dstLen) {
+        double ratio = (double)srcLen / (double)dstLen;
+        double scale = ratio > 1.0 ? ratio : 1.0;
+        double support = 3.0 * scale;
+        int maxTaps = (int)Math.Ceiling(support * 2.0) + 4;
+        if (maxTaps > srcLen) {
+            maxTaps = srcLen;
+        }
+        if (maxTaps < 1) {
+            maxTaps = 1;
+        }
+
+        ResampleTable tbl = new ResampleTable(dstLen, maxTaps);
+        double[] tmpW = new double[maxTaps];
+        int totalW = 0;
+
+        for (int d = 0; d < dstLen; d = d + 1) {
+            double center = ((double)d + 0.5) * ratio - 0.5;
+            int left = (int)Math.Floor(center - support);
+            int right = (int)Math.Ceiling(center + support);
+            if (left < 0) { left = 0; }
+            if (right >= srcLen) { right = srcLen - 1; }
+            if (right < left) { right = left; }
+
+            int cnt = right - left + 1;
+            if (cnt > maxTaps) {
+                cnt = maxTaps;
+            }
+            double sum = 0.0;
+            for (int k = 0; k < cnt; k = k + 1) {
+                double dist = ((double)(left + k) - center) / scale;
+                double w = ImageOps.Lanczos3Kernel(dist);
+                tmpW[k] = w;
+                sum = sum + w;
+            }
+            if (sum == 0.0) {
+                cnt = 1;
+                int cidx = (int)Math.Floor(center + 0.5);
+                if (cidx < 0) { cidx = 0; }
+                if (cidx >= srcLen) { cidx = srcLen - 1; }
+                left = cidx;
+                tmpW[0] = 1.0;
+                sum = 1.0;
+            }
+            while (cnt > 1 && Math.Abs(tmpW[0]) < 1e-6) {
+                left = left + 1;
+                cnt = cnt - 1;
+                for (int k = 0; k < cnt; k = k + 1) {
+                    tmpW[k] = tmpW[k + 1];
+                }
+            }
+            while (cnt > 1 && Math.Abs(tmpW[cnt - 1]) < 1e-6) {
+                cnt = cnt - 1;
+            }
+
+            tbl.Starts[d] = left;
+            tbl.Counts[d] = cnt;
+            tbl.Offsets[d] = totalW;
+
+            double inv = 16384.0 / sum;
+            int qsum = 0;
+            int peak = 0;
+            int peakAbs = -1;
+            for (int k = 0; k < cnt; k = k + 1) {
+                double v = tmpW[k] * inv;
+                int iv = (int)(v >= 0.0 ? (v + 0.5) : (v - 0.5));
+                tbl.Weights[totalW + k] = iv;
+                qsum = qsum + iv;
+                int av = iv < 0 ? -iv : iv;
+                if (av > peakAbs) {
+                    peakAbs = av;
+                    peak = k;
+                }
+            }
+            tbl.Weights[totalW + peak] = tbl.Weights[totalW + peak] + (16384 - qsum);
+            totalW = totalW + cnt;
+        }
+        return tbl;
+    }
+
+    public static ImageBuffer Resize(ImageBuffer src, int dstWidth, int dstHeight, ResizeFilter filter) {
+        if (filter == ResizeFilter.Nearest) {
+            return ImageOps.ResizeNearest(src, dstWidth, dstHeight);
+        }
+        if (filter == ResizeFilter.Bilinear) {
+            return ImageOps.ResizeBilinear(src, dstWidth, dstHeight);
+        }
+        return ImageOps.ResizeLanczos3(src, dstWidth, dstHeight);
+    }
+
+    public static ImageBuffer ResizeNearest(ImageBuffer src, int dstWidth, int dstHeight) {
+        if (src == null || !src.IsValid() || !ImageBuffer.CheckDimensions(dstWidth, dstHeight)) {
+            return null;
+        }
+        int sw = src.Width;
+        int sh = src.Height;
+        ImageBuffer dst = new ImageBuffer(dstWidth, dstHeight);
+        dst.IsPremultiplied = src.IsPremultiplied;
+        byte[] sp = src.Pixels;
+        byte[] dp = dst.Pixels;
+
+        int[] xMap = new int[dstWidth];
+        double scaleX = (double)sw / (double)dstWidth;
+        for (int dx = 0; dx < dstWidth; dx = dx + 1) {
+            int sx = (int)Math.Floor(((double)dx + 0.5) * scaleX);
+            if (sx < 0) { sx = 0; }
+            if (sx >= sw) { sx = sw - 1; }
+            xMap[dx] = sx * 4;
+        }
+
+        double scaleY = (double)sh / (double)dstHeight;
+        for (int dy = 0; dy < dstHeight; dy = dy + 1) {
+            int sy = (int)Math.Floor(((double)dy + 0.5) * scaleY);
+            if (sy < 0) { sy = 0; }
+            if (sy >= sh) { sy = sh - 1; }
+            int sRow = sy * sw * 4;
+            int dOff = dy * dstWidth * 4;
+            for (int dx = 0; dx < dstWidth; dx = dx + 1) {
+                int si = sRow + xMap[dx];
+                dp[dOff] = sp[si];
+                dp[dOff + 1] = sp[si + 1];
+                dp[dOff + 2] = sp[si + 2];
+                dp[dOff + 3] = sp[si + 3];
+                dOff = dOff + 4;
+            }
+        }
+        return dst;
+    }
+
+    public static ImageBuffer ResizeBilinear(ImageBuffer src, int dstWidth, int dstHeight) {
+        if (src == null || !src.IsValid() || !ImageBuffer.CheckDimensions(dstWidth, dstHeight)) {
+            return null;
+        }
+        bool wasPremul = src.IsPremultiplied;
+        ImageBuffer work = wasPremul ? src : src.Clone();
+        if (!wasPremul) {
+            work.PremultiplyAlpha();
+        }
+
+        int sw = work.Width;
+        int sh = work.Height;
+        ImageBuffer dst = new ImageBuffer(dstWidth, dstHeight);
+        dst.IsPremultiplied = true;
+        byte[] sp = work.Pixels;
+        byte[] dp = dst.Pixels;
+
+        int[] x0Arr = new int[dstWidth];
+        int[] x1Arr = new int[dstWidth];
+        int[] fxArr = new int[dstWidth];
+        double scaleX = (double)sw / (double)dstWidth;
+        for (int dx = 0; dx < dstWidth; dx = dx + 1) {
+            double gx = ((double)dx + 0.5) * scaleX - 0.5;
+            if (gx < 0.0) { gx = 0.0; }
+            if (gx > (double)(sw - 1)) { gx = (double)(sw - 1); }
+            int ix = (int)Math.Floor(gx);
+            int ix1 = ix + 1 < sw ? ix + 1 : sw - 1;
+            int fx = (int)((gx - (double)ix) * 256.0 + 0.5);
+            if (fx < 0) { fx = 0; }
+            if (fx > 256) { fx = 256; }
+            x0Arr[dx] = ix * 4;
+            x1Arr[dx] = ix1 * 4;
+            fxArr[dx] = fx;
+        }
+
+        double scaleY = (double)sh / (double)dstHeight;
+        for (int dy = 0; dy < dstHeight; dy = dy + 1) {
+            double gy = ((double)dy + 0.5) * scaleY - 0.5;
+            if (gy < 0.0) { gy = 0.0; }
+            if (gy > (double)(sh - 1)) { gy = (double)(sh - 1); }
+            int iy = (int)Math.Floor(gy);
+            int iy1 = iy + 1 < sh ? iy + 1 : sh - 1;
+            int fy = (int)((gy - (double)iy) * 256.0 + 0.5);
+            if (fy < 0) { fy = 0; }
+            if (fy > 256) { fy = 256; }
+            int ify = 256 - fy;
+
+            int row0 = iy * sw * 4;
+            int row1 = iy1 * sw * 4;
+            int dOff = dy * dstWidth * 4;
+            for (int dx = 0; dx < dstWidth; dx = dx + 1) {
+                int x0 = x0Arr[dx];
+                int x1 = x1Arr[dx];
+                int fx = fxArr[dx];
+                int ifx = 256 - fx;
+
+                int i00 = row0 + x0;
+                int i10 = row0 + x1;
+                int i01 = row1 + x0;
+                int i11 = row1 + x1;
+
+                int w00 = ifx * ify;
+                int w10 = fx * ify;
+                int w01 = ifx * fy;
+                int w11 = fx * fy;
+
+                for (int c = 0; c < 4; c = c + 1) {
+                    int v = (sp[i00 + c] & 255) * w00
+                          + (sp[i10 + c] & 255) * w10
+                          + (sp[i01 + c] & 255) * w01
+                          + (sp[i11 + c] & 255) * w11;
+                    dp[dOff + c] = ImageBuffer.ClampByte((v + 32768) >> 16);
+                }
+                dOff = dOff + 4;
+            }
+        }
+
+        if (!wasPremul) {
+            dst.UnpremultiplyAlpha();
+        }
+        return dst;
+    }
+
+    public static ImageBuffer ResizeLanczos3(ImageBuffer src, int dstWidth, int dstHeight) {
+        if (src == null || !src.IsValid() || !ImageBuffer.CheckDimensions(dstWidth, dstHeight)) {
+            return null;
+        }
+        bool wasPremul = src.IsPremultiplied;
+        ImageBuffer work = wasPremul ? src : src.Clone();
+        if (!wasPremul) {
+            work.PremultiplyAlpha();
+        }
+
+        int sw = work.Width;
+        int sh = work.Height;
+        ResampleTable xTbl = ImageOps.BuildLanczos3Table(sw, dstWidth);
+        ResampleTable yTbl = ImageOps.BuildLanczos3Table(sh, dstHeight);
+
+        // Pass 1: Horizontal resample (sw x sh -> dstWidth x sh)
+        byte[] sp = work.Pixels;
+        byte[] tmp = new byte[dstWidth * sh * 4];
+        for (int y = 0; y < sh; y = y + 1) {
+            int sRow = y * sw * 4;
+            int tRow = y * dstWidth * 4;
+            for (int dx = 0; dx < dstWidth; dx = dx + 1) {
+                int start = xTbl.Starts[dx];
+                int cnt = xTbl.Counts[dx];
+                int wOff = xTbl.Offsets[dx];
+                int ar = 8192;
+                int ag = 8192;
+                int ab = 8192;
+                int aa = 8192;
+                for (int k = 0; k < cnt; k = k + 1) {
+                    int w = xTbl.Weights[wOff + k];
+                    int si = sRow + (start + k) * 4;
+                    ar = ar + (sp[si] & 255) * w;
+                    ag = ag + (sp[si + 1] & 255) * w;
+                    ab = ab + (sp[si + 2] & 255) * w;
+                    aa = aa + (sp[si + 3] & 255) * w;
+                }
+                int ti = tRow + dx * 4;
+                tmp[ti] = ImageBuffer.ClampByte(ar >> 14);
+                tmp[ti + 1] = ImageBuffer.ClampByte(ag >> 14);
+                tmp[ti + 2] = ImageBuffer.ClampByte(ab >> 14);
+                tmp[ti + 3] = ImageBuffer.ClampByte(aa >> 14);
+            }
+        }
+
+        // Pass 2: Vertical resample (dstWidth x sh -> dstWidth x dstHeight)
+        ImageBuffer dst = new ImageBuffer(dstWidth, dstHeight);
+        dst.IsPremultiplied = true;
+        byte[] dp = dst.Pixels;
+        int tmpStride = dstWidth * 4;
+        for (int dy = 0; dy < dstHeight; dy = dy + 1) {
+            int start = yTbl.Starts[dy];
+            int cnt = yTbl.Counts[dy];
+            int wOff = yTbl.Offsets[dy];
+            int dRow = dy * tmpStride;
+            for (int dx = 0; dx < dstWidth; dx = dx + 1) {
+                int ar = 8192;
+                int ag = 8192;
+                int ab = 8192;
+                int aa = 8192;
+                int xOff = dx * 4;
+                for (int k = 0; k < cnt; k = k + 1) {
+                    int w = yTbl.Weights[wOff + k];
+                    int ti = (start + k) * tmpStride + xOff;
+                    ar = ar + (tmp[ti] & 255) * w;
+                    ag = ag + (tmp[ti + 1] & 255) * w;
+                    ab = ab + (tmp[ti + 2] & 255) * w;
+                    aa = aa + (tmp[ti + 3] & 255) * w;
+                }
+                int di = dRow + xOff;
+                dp[di] = ImageBuffer.ClampByte(ar >> 14);
+                dp[di + 1] = ImageBuffer.ClampByte(ag >> 14);
+                dp[di + 2] = ImageBuffer.ClampByte(ab >> 14);
+                dp[di + 3] = ImageBuffer.ClampByte(aa >> 14);
+            }
+        }
+
+        if (!wasPremul) {
+            dst.UnpremultiplyAlpha();
+        }
+        return dst;
+    }
+
+    public static ImageBuffer Crop(ImageBuffer src, int x, int y, int width, int height) {
+        if (src == null || !src.IsValid() || width <= 0 || height <= 0) {
+            return null;
+        }
+        int x0 = x < 0 ? 0 : x;
+        int y0 = y < 0 ? 0 : y;
+        int x1 = x + width;
+        int y1 = y + height;
+        if (x1 > src.Width) { x1 = src.Width; }
+        if (y1 > src.Height) { y1 = src.Height; }
+        int cw = x1 - x0;
+        int ch = y1 - y0;
+        if (cw <= 0 || ch <= 0) {
+            return null;
+        }
+        ImageBuffer dst = new ImageBuffer(cw, ch);
+        dst.IsPremultiplied = src.IsPremultiplied;
+        byte[] sp = src.Pixels;
+        byte[] dp = dst.Pixels;
+        int srcStride = src.Width * 4;
+        int dstStride = cw * 4;
+        for (int row = 0; row < ch; row = row + 1) {
+            int sOff = (y0 + row) * srcStride + x0 * 4;
+            int dOff = row * dstStride;
+            for (int b = 0; b < dstStride; b = b + 1) {
+                dp[dOff + b] = sp[sOff + b];
+            }
+        }
+        return dst;
+    }
+
+    public static ImageBuffer FlipHorizontal(ImageBuffer src) {
+        if (src == null || !src.IsValid()) {
+            return null;
+        }
+        int w = src.Width;
+        int h = src.Height;
+        ImageBuffer dst = new ImageBuffer(w, h);
+        dst.IsPremultiplied = src.IsPremultiplied;
+        byte[] sp = src.Pixels;
+        byte[] dp = dst.Pixels;
+        for (int y = 0; y < h; y = y + 1) {
+            int rowOff = y * w * 4;
+            for (int x = 0; x < w; x = x + 1) {
+                int si = rowOff + x * 4;
+                int di = rowOff + (w - 1 - x) * 4;
+                dp[di] = sp[si];
+                dp[di + 1] = sp[si + 1];
+                dp[di + 2] = sp[si + 2];
+                dp[di + 3] = sp[si + 3];
+            }
+        }
+        return dst;
+    }
+
+    public static ImageBuffer FlipVertical(ImageBuffer src) {
+        if (src == null || !src.IsValid()) {
+            return null;
+        }
+        int w = src.Width;
+        int h = src.Height;
+        int rowBytes = w * 4;
+        ImageBuffer dst = new ImageBuffer(w, h);
+        dst.IsPremultiplied = src.IsPremultiplied;
+        byte[] sp = src.Pixels;
+        byte[] dp = dst.Pixels;
+        for (int y = 0; y < h; y = y + 1) {
+            int sRow = y * rowBytes;
+            int dRow = (h - 1 - y) * rowBytes;
+            for (int b = 0; b < rowBytes; b = b + 1) {
+                dp[dRow + b] = sp[sRow + b];
+            }
+        }
+        return dst;
+    }
+
+    // 90 degrees clockwise: (x, y) -> (srcH - 1 - y, x)
+    public static ImageBuffer Rotate90(ImageBuffer src) {
+        if (src == null || !src.IsValid()) {
+            return null;
+        }
+        int sw = src.Width;
+        int sh = src.Height;
+        ImageBuffer dst = new ImageBuffer(sh, sw);
+        dst.IsPremultiplied = src.IsPremultiplied;
+        byte[] sp = src.Pixels;
+        byte[] dp = dst.Pixels;
+        for (int y = 0; y < sh; y = y + 1) {
+            int dx = sh - 1 - y;
+            int sRow = y * sw * 4;
+            for (int x = 0; x < sw; x = x + 1) {
+                int si = sRow + x * 4;
+                int di = (x * sh + dx) * 4;
+                dp[di] = sp[si];
+                dp[di + 1] = sp[si + 1];
+                dp[di + 2] = sp[si + 2];
+                dp[di + 3] = sp[si + 3];
+            }
+        }
+        return dst;
+    }
+
+    // 180 degrees: (x, y) -> (srcW - 1 - x, srcH - 1 - y)
+    public static ImageBuffer Rotate180(ImageBuffer src) {
+        if (src == null || !src.IsValid()) {
+            return null;
+        }
+        int w = src.Width;
+        int h = src.Height;
+        ImageBuffer dst = new ImageBuffer(w, h);
+        dst.IsPremultiplied = src.IsPremultiplied;
+        byte[] sp = src.Pixels;
+        byte[] dp = dst.Pixels;
+        int totalPixels = w * h;
+        for (int i = 0; i < totalPixels; i = i + 1) {
+            int si = i * 4;
+            int di = (totalPixels - 1 - i) * 4;
+            dp[di] = sp[si];
+            dp[di + 1] = sp[si + 1];
+            dp[di + 2] = sp[si + 2];
+            dp[di + 3] = sp[si + 3];
+        }
+        return dst;
+    }
+
+    // 270 degrees clockwise (90 CCW): (x, y) -> (y, srcW - 1 - x)
+    public static ImageBuffer Rotate270(ImageBuffer src) {
+        if (src == null || !src.IsValid()) {
+            return null;
+        }
+        int sw = src.Width;
+        int sh = src.Height;
+        ImageBuffer dst = new ImageBuffer(sh, sw);
+        dst.IsPremultiplied = src.IsPremultiplied;
+        byte[] sp = src.Pixels;
+        byte[] dp = dst.Pixels;
+        for (int y = 0; y < sh; y = y + 1) {
+            int sRow = y * sw * 4;
+            for (int x = 0; x < sw; x = x + 1) {
+                int dy = sw - 1 - x;
+                int si = sRow + x * 4;
+                int di = (dy * sh + y) * 4;
+                dp[di] = sp[si];
+                dp[di + 1] = sp[si + 1];
+                dp[di + 2] = sp[si + 2];
+                dp[di + 3] = sp[si + 3];
+            }
+        }
+        return dst;
+    }
+
+    // Porter-Duff SrcOver compositing in premultiplied alpha space.
+    public static void CompositeSrcOver(ImageBuffer dst, ImageBuffer src, int dstX, int dstY) {
+        ImageOps.CompositeSrcOver(dst, src, dstX, dstY, 1.0);
+    }
+
+    public static void CompositeSrcOver(ImageBuffer dst, ImageBuffer src, int dstX, int dstY, double opacity) {
+        if (dst == null || src == null || !dst.IsValid() || !src.IsValid()) {
+            return;
+        }
+        if (opacity <= 0.0) {
+            return;
+        }
+        double op = opacity > 1.0 ? 1.0 : opacity;
+        int op255 = (int)(op * 255.0 + 0.5);
+        if (op255 <= 0) {
+            return;
+        }
+
+        int sx0 = 0;
+        int sy0 = 0;
+        int dx0 = dstX;
+        int dy0 = dstY;
+        if (dx0 < 0) {
+            sx0 = -dx0;
+            dx0 = 0;
+        }
+        if (dy0 < 0) {
+            sy0 = -dy0;
+            dy0 = 0;
+        }
+        int copyW = src.Width - sx0;
+        int copyH = src.Height - sy0;
+        if (dx0 + copyW > dst.Width) {
+            copyW = dst.Width - dx0;
+        }
+        if (dy0 + copyH > dst.Height) {
+            copyH = dst.Height - dy0;
+        }
+        if (copyW <= 0 || copyH <= 0) {
+            return;
+        }
+
+        bool dstWasPremul = dst.IsPremultiplied;
+        if (!dstWasPremul) {
+            dst.PremultiplyAlpha();
+        }
+        bool srcIsPremul = src.IsPremultiplied;
+        byte[] sp = src.Pixels;
+        byte[] dp = dst.Pixels;
+        int srcStride = src.Width * 4;
+        int dstStride = dst.Width * 4;
+
+        for (int row = 0; row < copyH; row = row + 1) {
+            int sOff = (sy0 + row) * srcStride + sx0 * 4;
+            int dOff = (dy0 + row) * dstStride + dx0 * 4;
+            for (int col = 0; col < copyW; col = col + 1) {
+                int sr = sp[sOff] & 255;
+                int sg = sp[sOff + 1] & 255;
+                int sb = sp[sOff + 2] & 255;
+                int sa = sp[sOff + 3] & 255;
+
+                if (sa > 0) {
+                    int psr = srcIsPremul ? sr : ((sr * sa + 127) / 255);
+                    int psg = srcIsPremul ? sg : ((sg * sa + 127) / 255);
+                    int psb = srcIsPremul ? sb : ((sb * sa + 127) / 255);
+                    int psa = sa;
+                    if (op255 < 255) {
+                        psr = (psr * op255 + 127) / 255;
+                        psg = (psg * op255 + 127) / 255;
+                        psb = (psb * op255 + 127) / 255;
+                        psa = (psa * op255 + 127) / 255;
+                    }
+                    if (psa == 255) {
+                        dp[dOff] = (byte)psr;
+                        dp[dOff + 1] = (byte)psg;
+                        dp[dOff + 2] = (byte)psb;
+                        dp[dOff + 3] = (byte)255;
+                    } else if (psa > 0) {
+                        int invA = 255 - psa;
+                        int dr = dp[dOff] & 255;
+                        int dg = dp[dOff + 1] & 255;
+                        int db = dp[dOff + 2] & 255;
+                        int da = dp[dOff + 3] & 255;
+                        dp[dOff] = ImageBuffer.ClampByte(psr + (dr * invA + 127) / 255);
+                        dp[dOff + 1] = ImageBuffer.ClampByte(psg + (dg * invA + 127) / 255);
+                        dp[dOff + 2] = ImageBuffer.ClampByte(psb + (db * invA + 127) / 255);
+                        dp[dOff + 3] = ImageBuffer.ClampByte(psa + (da * invA + 127) / 255);
+                    }
+                }
+                sOff = sOff + 4;
+                dOff = dOff + 4;
+            }
+        }
+
+        if (!dstWasPremul) {
+            dst.UnpremultiplyAlpha();
+        }
+    }
+
+    private static void BoxBlurHorizontal(byte[] src, byte[] dst, int w, int h, int radius) {
+        int diam = radius * 2 + 1;
+        int half = diam >> 1;
+        for (int y = 0; y < h; y = y + 1) {
+            int rowOff = y * w * 4;
+            int sumR = (src[rowOff] & 255) * (radius + 1);
+            int sumG = (src[rowOff + 1] & 255) * (radius + 1);
+            int sumB = (src[rowOff + 2] & 255) * (radius + 1);
+            int sumA = (src[rowOff + 3] & 255) * (radius + 1);
+
+            for (int k = 1; k <= radius; k = k + 1) {
+                int rx = k < w ? k : (w - 1);
+                int idx = rowOff + rx * 4;
+                sumR = sumR + (src[idx] & 255);
+                sumG = sumG + (src[idx + 1] & 255);
+                sumB = sumB + (src[idx + 2] & 255);
+                sumA = sumA + (src[idx + 3] & 255);
+            }
+
+            for (int x = 0; x < w; x = x + 1) {
+                int di = rowOff + x * 4;
+                dst[di] = ImageBuffer.ClampByte((sumR + half) / diam);
+                dst[di + 1] = ImageBuffer.ClampByte((sumG + half) / diam);
+                dst[di + 2] = ImageBuffer.ClampByte((sumB + half) / diam);
+                dst[di + 3] = ImageBuffer.ClampByte((sumA + half) / diam);
+
+                int remX = x - radius;
+                if (remX < 0) { remX = 0; }
+                int addX = x + radius + 1;
+                if (addX >= w) { addX = w - 1; }
+                int ri = rowOff + remX * 4;
+                int ai = rowOff + addX * 4;
+                sumR = sumR + (src[ai] & 255) - (src[ri] & 255);
+                sumG = sumG + (src[ai + 1] & 255) - (src[ri + 1] & 255);
+                sumB = sumB + (src[ai + 2] & 255) - (src[ri + 2] & 255);
+                sumA = sumA + (src[ai + 3] & 255) - (src[ri + 3] & 255);
+            }
+        }
+    }
+
+    private static void BoxBlurVertical(byte[] src, byte[] dst, int w, int h, int radius) {
+        int diam = radius * 2 + 1;
+        int half = diam >> 1;
+        int stride = w * 4;
+        for (int x = 0; x < w; x = x + 1) {
+            int xOff = x * 4;
+            int sumR = (src[xOff] & 255) * (radius + 1);
+            int sumG = (src[xOff + 1] & 255) * (radius + 1);
+            int sumB = (src[xOff + 2] & 255) * (radius + 1);
+            int sumA = (src[xOff + 3] & 255) * (radius + 1);
+
+            for (int k = 1; k <= radius; k = k + 1) {
+                int ry = k < h ? k : (h - 1);
+                int idx = ry * stride + xOff;
+                sumR = sumR + (src[idx] & 255);
+                sumG = sumG + (src[idx + 1] & 255);
+                sumB = sumB + (src[idx + 2] & 255);
+                sumA = sumA + (src[idx + 3] & 255);
+            }
+
+            for (int y = 0; y < h; y = y + 1) {
+                int di = y * stride + xOff;
+                dst[di] = ImageBuffer.ClampByte((sumR + half) / diam);
+                dst[di + 1] = ImageBuffer.ClampByte((sumG + half) / diam);
+                dst[di + 2] = ImageBuffer.ClampByte((sumB + half) / diam);
+                dst[di + 3] = ImageBuffer.ClampByte((sumA + half) / diam);
+
+                int remY = y - radius;
+                if (remY < 0) { remY = 0; }
+                int addY = y + radius + 1;
+                if (addY >= h) { addY = h - 1; }
+                int ri = remY * stride + xOff;
+                int ai = addY * stride + xOff;
+                sumR = sumR + (src[ai] & 255) - (src[ri] & 255);
+                sumG = sumG + (src[ai + 1] & 255) - (src[ri + 1] & 255);
+                sumB = sumB + (src[ai + 2] & 255) - (src[ri + 2] & 255);
+                sumA = sumA + (src[ai + 3] & 255) - (src[ri + 3] & 255);
+            }
+        }
+    }
+
+    public static ImageBuffer BoxBlur(ImageBuffer src, int radius, int passes) {
+        if (src == null || !src.IsValid()) {
+            return null;
+        }
+        ImageBuffer result = src.Clone();
+        if (radius <= 0 || passes <= 0) {
+            return result;
+        }
+        bool wasPremul = result.IsPremultiplied;
+        if (!wasPremul) {
+            result.PremultiplyAlpha();
+        }
+        int w = result.Width;
+        int h = result.Height;
+        byte[] tmp = new byte[w * h * 4];
+        for (int p = 0; p < passes; p = p + 1) {
+            ImageOps.BoxBlurHorizontal(result.Pixels, tmp, w, h, radius);
+            ImageOps.BoxBlurVertical(tmp, result.Pixels, w, h, radius);
+        }
+        if (!wasPremul) {
+            result.UnpremultiplyAlpha();
+        }
+        return result;
+    }
+
+    // Separable Gaussian blur using exact exp(-x^2 / (2*sigma^2)) 14-bit fixed-point kernel.
+    public static ImageBuffer GaussianBlur(ImageBuffer src, double sigma) {
+        if (src == null || !src.IsValid()) {
+            return null;
+        }
+        ImageBuffer result = src.Clone();
+        if (sigma <= 0.05) {
+            return result;
+        }
+        int radius = (int)Math.Ceiling(sigma * 3.0);
+        if (radius < 1) {
+            radius = 1;
+        }
+        if (radius > 256) {
+            radius = 256;
+        }
+
+        int kLen = radius * 2 + 1;
+        double[] fWeights = new double[kLen];
+        double denom = 2.0 * sigma * sigma;
+        double sum = 0.0;
+        for (int i = -radius; i <= radius; i = i + 1) {
+            double g = Math.Pow(ImageOps.EulerE, -((double)(i * i)) / denom);
+            fWeights[i + radius] = g;
+            sum = sum + g;
+        }
+        int[] qWeights = new int[kLen];
+        int qSum = 0;
+        for (int i = 0; i < kLen; i = i + 1) {
+            int q = (int)((fWeights[i] / sum) * 16384.0 + 0.5);
+            qWeights[i] = q;
+            qSum = qSum + q;
+        }
+        qWeights[radius] = qWeights[radius] + (16384 - qSum);
+
+        bool wasPremul = result.IsPremultiplied;
+        if (!wasPremul) {
+            result.PremultiplyAlpha();
+        }
+        int w = result.Width;
+        int h = result.Height;
+        int stride = w * 4;
+        byte[] sp = result.Pixels;
+        byte[] tmp = new byte[w * h * 4];
+
+        // Horizontal convolution
+        for (int y = 0; y < h; y = y + 1) {
+            int rowOff = y * stride;
+            for (int x = 0; x < w; x = x + 1) {
+                int ar = 8192;
+                int ag = 8192;
+                int ab = 8192;
+                int aa = 8192;
+                for (int k = -radius; k <= radius; k = k + 1) {
+                    int sx = x + k;
+                    if (sx < 0) { sx = 0; }
+                    if (sx >= w) { sx = w - 1; }
+                    int si = rowOff + sx * 4;
+                    int qw = qWeights[k + radius];
+                    ar = ar + (sp[si] & 255) * qw;
+                    ag = ag + (sp[si + 1] & 255) * qw;
+                    ab = ab + (sp[si + 2] & 255) * qw;
+                    aa = aa + (sp[si + 3] & 255) * qw;
+                }
+                int ti = rowOff + x * 4;
+                tmp[ti] = ImageBuffer.ClampByte(ar >> 14);
+                tmp[ti + 1] = ImageBuffer.ClampByte(ag >> 14);
+                tmp[ti + 2] = ImageBuffer.ClampByte(ab >> 14);
+                tmp[ti + 3] = ImageBuffer.ClampByte(aa >> 14);
+            }
+        }
+
+        // Vertical convolution
+        for (int y = 0; y < h; y = y + 1) {
+            int dRow = y * stride;
+            for (int x = 0; x < w; x = x + 1) {
+                int xOff = x * 4;
+                int ar = 8192;
+                int ag = 8192;
+                int ab = 8192;
+                int aa = 8192;
+                for (int k = -radius; k <= radius; k = k + 1) {
+                    int sy = y + k;
+                    if (sy < 0) { sy = 0; }
+                    if (sy >= h) { sy = h - 1; }
+                    int ti = sy * stride + xOff;
+                    int qw = qWeights[k + radius];
+                    ar = ar + (tmp[ti] & 255) * qw;
+                    ag = ag + (tmp[ti + 1] & 255) * qw;
+                    ab = ab + (tmp[ti + 2] & 255) * qw;
+                    aa = aa + (tmp[ti + 3] & 255) * qw;
+                }
+                int di = dRow + xOff;
+                sp[di] = ImageBuffer.ClampByte(ar >> 14);
+                sp[di + 1] = ImageBuffer.ClampByte(ag >> 14);
+                sp[di + 2] = ImageBuffer.ClampByte(ab >> 14);
+                sp[di + 3] = ImageBuffer.ClampByte(aa >> 14);
+            }
+        }
+
+        if (!wasPremul) {
+            result.UnpremultiplyAlpha();
+        }
+        return result;
+    }
+
+    // BT.709 grayscale filter, preserving alpha.
+    public static ImageBuffer Grayscale(ImageBuffer src) {
+        if (src == null || !src.IsValid()) {
+            return null;
+        }
+        ImageBuffer dst = src.Clone();
+        byte[] px = dst.Pixels;
+        int total = dst.Width * dst.Height * 4;
+        for (int i = 0; i < total; i = i + 4) {
+            int r = px[i] & 255;
+            int g = px[i + 1] & 255;
+            int b = px[i + 2] & 255;
+            byte luma = ImageBuffer.ClampByte((54 * r + 183 * g + 19 * b + 128) >> 8);
+            px[i] = luma;
+            px[i + 1] = luma;
+            px[i + 2] = luma;
+        }
+        return dst;
+    }
+
+    // Color inversion filter, preserving alpha.
+    public static ImageBuffer Invert(ImageBuffer src) {
+        if (src == null || !src.IsValid()) {
+            return null;
+        }
+        ImageBuffer dst = src.Clone();
+        byte[] px = dst.Pixels;
+        int total = dst.Width * dst.Height * 4;
+        if (dst.IsPremultiplied) {
+            for (int i = 0; i < total; i = i + 4) {
+                int a = px[i + 3] & 255;
+                px[i] = ImageBuffer.ClampByte(a - (px[i] & 255));
+                px[i + 1] = ImageBuffer.ClampByte(a - (px[i + 1] & 255));
+                px[i + 2] = ImageBuffer.ClampByte(a - (px[i + 2] & 255));
+            }
+        } else {
+            for (int i = 0; i < total; i = i + 4) {
+                px[i] = (byte)(255 - (px[i] & 255));
+                px[i + 1] = (byte)(255 - (px[i + 1] & 255));
+                px[i + 2] = (byte)(255 - (px[i + 2] & 255));
+            }
+        }
+        return dst;
+    }
+
+    // Adds brightness delta (-255..+255) to RGB channels.
+    public static ImageBuffer AdjustBrightness(ImageBuffer src, int delta) {
+        return ImageOps.AdjustBrightnessContrast(src, delta, 1.0);
+    }
+
+    // Scales contrast around mid-gray 128 (factor=1.0 is identity, 0.0 is flat gray).
+    public static ImageBuffer AdjustContrast(ImageBuffer src, double factor) {
+        return ImageOps.AdjustBrightnessContrast(src, 0, factor);
+    }
+
+    // Single-pass 256-entry LUT brightness & contrast adjustment.
+    public static ImageBuffer AdjustBrightnessContrast(ImageBuffer src, int brightness, double contrast) {
+        if (src == null || !src.IsValid()) {
+            return null;
+        }
+        ImageBuffer dst = src.Clone();
+        bool wasPremul = dst.IsPremultiplied;
+        if (wasPremul) {
+            dst.UnpremultiplyAlpha();
+        }
+        byte[] lut = new byte[256];
+        for (int i = 0; i < 256; i = i + 1) {
+            double v = ((double)i - 128.0) * contrast + 128.0 + (double)brightness;
+            int iv = (int)(v >= 0.0 ? (v + 0.5) : (v - 0.5));
+            lut[i] = ImageBuffer.ClampByte(iv);
+        }
+        byte[] px = dst.Pixels;
+        int total = dst.Width * dst.Height * 4;
+        for (int i = 0; i < total; i = i + 4) {
+            px[i] = lut[px[i] & 255];
+            px[i + 1] = lut[px[i + 1] & 255];
+            px[i + 2] = lut[px[i + 2] & 255];
+        }
+        if (wasPremul) {
+            dst.PremultiplyAlpha();
+        }
+        return dst;
+    }
+}
