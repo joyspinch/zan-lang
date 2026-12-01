@@ -804,21 +804,18 @@
             if (!nm || nm->kind != AST_IDENTIFIER) continue;
             zan_type_t *et = ty ? resolve_type_ctx(g, ty) : NULL;
             int fi = -1;
+            char fname[16];
+            snprintf(fname, sizeof fname, "Item%d", i + 1);
+            zan_istr_t f_istr = { fname, (uint32_t)strlen(fname) };
+            zan_symbol_t *fsym = ttype->sym
+                ? get_field_sym(ttype->sym, f_istr) : NULL;
             if (!et) {
-                char fname[16];
-                snprintf(fname, sizeof fname, "Item%d", i + 1);
-                zan_istr_t f_istr = { fname, (uint32_t)strlen(fname) };
-                zan_symbol_t *fsym = ttype->sym
-                    ? get_field_sym(ttype->sym, f_istr) : NULL;
                 et = fsym ? fsym->type : g->binder->type_int;
             }
-            {
-                char fname[16];
-                snprintf(fname, sizeof fname, "Item%d", i + 1);
-                zan_istr_t f_istr = { fname, (uint32_t)strlen(fname) };
-                fi = get_field_index(ttype->sym, f_istr);
-                if (fi < 0) fi = i;
-            }
+            zan_type_t *ft = (fsym && fsym->type) ? fsym->type : et;
+            fi = get_field_index(ttype->sym, f_istr);
+            if (fi < 0) fi = i;
+            LLVMTypeRef felt = map_type(g, ft);
             LLVMTypeRef elt = map_type(g, et);
             LLVMValueRef slot = emit_entry_alloca(g, elt, "d");
             zan_store_fit(g, LLVMConstNull(elt), slot);
@@ -826,7 +823,16 @@
             if (st && tmp) {
                 LLVMValueRef fptr = emit_field_ptr(g, ttype->sym, st, tmp,
                                                    fi, "de");
-                de_fval = LLVMBuildLoad2(g->builder, elt, fptr, "de.load");
+                de_fval = LLVMBuildLoad2(g->builder, felt, fptr, "de.load");
+                de_fval = promote_loaded(g, de_fval, ft);
+                if (ft && ft->kind == TYPE_ULONG &&
+                    (LLVMGetTypeKind(elt) == LLVMDoubleTypeKind ||
+                     LLVMGetTypeKind(elt) == LLVMFloatTypeKind)) {
+                    de_fval = LLVMBuildUIToFP(g->builder, de_fval, elt,
+                                              "de.uitofp");
+                } else {
+                    de_fval = coerce_int_to(g, de_fval, elt);
+                }
                 zan_store_fit(g, de_fval, slot);
             }
             local_add(locals, nm->ident.name, slot, et);

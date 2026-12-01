@@ -369,12 +369,25 @@
             : collection;
         if (fe_array || fe_string) {
             LLVMValueRef ai = LLVMBuildLoad2(g->builder, i64, idx_alloc, "ib");
+            zan_type_t *arr_et = (fe_array && col_type && col_type->element_type)
+                ? col_type->element_type : NULL;
             LLVMTypeRef slot_ty = fe_string
-                ? LLVMInt8TypeInContext(g->ctx) : elem_llvm;
+                ? LLVMInt8TypeInContext(g->ctx)
+                : (arr_et ? map_type(g, arr_et) : elem_llvm);
             LLVMValueRef ep = LLVMBuildGEP2(g->builder, slot_ty, col_body, &ai, 1, "aep");
             LLVMValueRef av = LLVMBuildLoad2(g->builder, slot_ty, ep, "aelem");
-            if (fe_string && slot_ty != elem_llvm)
+            if (fe_string && slot_ty != elem_llvm) {
                 av = zan_iwiden(g->builder, av, elem_llvm);
+            } else if (fe_array && arr_et) {
+                av = promote_loaded(g, av, arr_et);
+                if (arr_et->kind == TYPE_ULONG &&
+                    (LLVMGetTypeKind(elem_llvm) == LLVMDoubleTypeKind ||
+                     LLVMGetTypeKind(elem_llvm) == LLVMFloatTypeKind)) {
+                    av = LLVMBuildUIToFP(g->builder, av, elem_llvm, "fe.uitofp");
+                } else {
+                    av = coerce_int_to(g, av, elem_llvm);
+                }
+            }
             zan_store_fit(g, av, iter_alloc);
 
             emit_stmt(g, stmt->foreach_stmt.body, locals);

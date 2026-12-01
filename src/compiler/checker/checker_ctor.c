@@ -395,6 +395,20 @@ static void check_ctor_call_arguments(zan_checker_t *c, zan_type_t *type,
         cand_bad_node = arg_node;
         break;
       }
+      if (group_arg && group_arg->kind == AST_REF_ARG &&
+          group_arg->ref_arg.is_out == 2)
+        group_arg = group_arg->ref_arg.expr;
+      if (group_arg && group_arg->kind == AST_NULL_LITERAL &&
+          zan_null_arg_score(pt) < 0) {
+        match = false;
+        if (cand_bad_arg < 0) {
+          cand_bad_arg = j;
+          cand_bad_tgt = pt;
+          cand_bad_src = at;
+          cand_bad_node = group_arg;
+        }
+        break;
+      }
       if (checker_arg_type_mismatch(c, pt, at)) {
         match = false;
         if (cand_bad_arg < 0) {

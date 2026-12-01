@@ -462,6 +462,15 @@ LLVMValueRef coerce_int_to(zan_irgen_t *g, LLVMValueRef v, LLVMTypeRef target) {
         LLVMValueRef wrapped = nullable_some(g, target, v);
         return wrapped ? wrapped : v;
     }
+    if (llvm_is_nullable(vt)) {
+        LLVMValueRef pl = nullable_get_payload(g, v);
+        LLVMValueRef has = nullable_has_value(g, v);
+        LLVMValueRef conv = coerce_int_to(g, pl, target);
+        if (LLVMTypeOf(conv) == target)
+            return LLVMBuildSelect(g->builder, has, conv, LLVMConstNull(target),
+                                   "nv.or0");
+        return conv;
+    }
     if (LLVMIsNull(v)) return LLVMConstNull(target);
     /* decimal 目标 + 整数来源：变量初始化 / 赋值 / 字段与可空包装的隐式
      * int→decimal 转换走运行时构造（__zan_decimal_from_int64）。此前整数值

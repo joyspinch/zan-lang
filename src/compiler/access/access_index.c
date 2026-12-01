@@ -119,17 +119,46 @@ LLVMValueRef emit_expr_index(zan_irgen_t *g, zan_ast_node_t *expr,
       int bce_scope = 0;
       bool bce_ok = irgen_bce_check(g, expr->index.object, expr->index.index,
                                     locals, &bce_scope);
-      if (!bce_ok)
-        idx = emit_index_safe_bounds(g, idx, span_len, expr->loc, "span");
-      LLVMValueRef ep =
-          LLVMBuildInBoundsGEP2(g->builder, elem_llvm, typed, &idx, 1, "spx.ep");
-      LLVMValueRef ld = LLVMBuildLoad2(g->builder, elem_llvm, ep, "spx.elem");
-      LLVMSetAlignment(ld, zan_span_elem_align(g, elem_llvm));
-      int na_scope = bce_scope > 0
-                         ? bce_scope
-                         : zan_local_noalias_scope(expr->index.object, locals);
-      if (na_scope > 0)
-        zan_attach_noalias_md(g, ld, na_scope);
+      LLVMValueRef ld = NULL;
+      if (!bce_ok && g->runtime_checks && g->current_fn) {
+        LLVMValueRef oob =
+            emit_index_bounds_check(g, idx, span_len, expr->loc, "span");
+        LLVMBasicBlockRef fail_bb = LLVMGetInsertBlock(g->builder);
+        LLVMValueRef fn = LLVMGetBasicBlockParent(fail_bb);
+        LLVMBasicBlockRef load_bb =
+            LLVMAppendBasicBlockInContext(g->ctx, fn, "spx.load");
+        LLVMBasicBlockRef done_bb =
+            LLVMAppendBasicBlockInContext(g->ctx, fn, "spx.done");
+        zan_set_branch_weights(
+            g, LLVMBuildCondBr(g->builder, oob, done_bb, load_bb), 1, 2000);
+        LLVMPositionBuilderAtEnd(g->builder, load_bb);
+        LLVMValueRef ep =
+            LLVMBuildInBoundsGEP2(g->builder, elem_llvm, typed, &idx, 1, "spx.ep");
+        LLVMValueRef raw = LLVMBuildLoad2(g->builder, elem_llvm, ep, "spx.elem");
+        LLVMSetAlignment(raw, zan_span_elem_align(g, elem_llvm));
+        int na_scope = bce_scope > 0
+                           ? bce_scope
+                           : zan_local_noalias_scope(expr->index.object, locals);
+        if (na_scope > 0)
+          zan_attach_noalias_md(g, raw, na_scope);
+        LLVMBuildBr(g->builder, done_bb);
+        LLVMPositionBuilderAtEnd(g->builder, done_bb);
+        LLVMValueRef phi = LLVMBuildPhi(g->builder, elem_llvm, "spx.value");
+        LLVMValueRef vals[] = {LLVMConstNull(elem_llvm), raw};
+        LLVMBasicBlockRef bbs[] = {fail_bb, load_bb};
+        LLVMAddIncoming(phi, vals, bbs, 2);
+        ld = phi;
+      } else {
+        LLVMValueRef ep =
+            LLVMBuildInBoundsGEP2(g->builder, elem_llvm, typed, &idx, 1, "spx.ep");
+        ld = LLVMBuildLoad2(g->builder, elem_llvm, ep, "spx.elem");
+        LLVMSetAlignment(ld, zan_span_elem_align(g, elem_llvm));
+        int na_scope = bce_scope > 0
+                           ? bce_scope
+                           : zan_local_noalias_scope(expr->index.object, locals);
+        if (na_scope > 0)
+          zan_attach_noalias_md(g, ld, na_scope);
+      }
       return promote_loaded(g, ld, et);
     }
     if (is_inline_array_type(sot)) {

@@ -8444,6 +8444,17 @@ add_test(NAME diag_borrow_readonly_method_ref
 set_tests_properties(diag_borrow_readonly_method_ref PROPERTIES
   WILL_FAIL TRUE TIMEOUT 60)
 
+# Constructor arguments must reject `null` for value types (primitive/struct/enum).
+add_test(NAME diag_ctor_null_value_arg
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=$<TARGET_FILE:zanc>
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/ctor_null_value_arg.zan
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_ctor_null_value_arg${_exe_ext}
+    "-DEXPECT_REGEX=\\[E2037\\]"
+    -DEXPECT_ERROR_COUNT=3
+    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
+set_tests_properties(diag_ctor_null_value_arg PROPERTIES TIMEOUT 60)
+
 # List<T> 槽宽标签检查须被提出循环（src/compiler/list_width_hoist.cpp）。
 add_test(NAME codegen_list_width_hoist
   COMMAND ${CMAKE_COMMAND}

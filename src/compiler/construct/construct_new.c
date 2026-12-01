@@ -1001,14 +1001,8 @@ LLVMValueRef emit_expr_new_expr(zan_irgen_t *g, zan_ast_node_t *expr,
         for (int ii = 0; ii + 1 < ninit; ii += 2) {
           zan_ast_node_t *kexpr = dict_inits.items[ii];
           zan_ast_node_t *vexpr = dict_inits.items[ii + 1];
-          LLVMValueRef key = emit_expr(g, kexpr, locals);
-          if (LLVMGetTypeKind(LLVMTypeOf(key)) == LLVMIntegerTypeKind) {
-            if (LLVMGetIntTypeWidth(LLVMTypeOf(key)) < 64)
-              key = LLVMBuildSExt(g->builder, key, i64, "k.sx");
-            key = LLVMBuildIntToPtr(g->builder, key, i8ptr, "k.ip");
-          } else if (LLVMTypeOf(key) != i8ptr) {
-            key = LLVMBuildBitCast(g->builder, key, i8ptr, "k.bc");
-          }
+          LLVMValueRef key = coerce_dict_key(
+              g, emit_expr(g, kexpr, locals), dict_key_type(g, dict_type));
           int key_eh_pushed = emit_call_arg_eh_push(g, kexpr, key, locals);
           LLVMValueRef val = emit_expr(g, vexpr, locals);
           if (key_eh_pushed)

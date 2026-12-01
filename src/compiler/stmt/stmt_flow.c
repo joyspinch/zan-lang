@@ -161,7 +161,7 @@ if (stmt->ret.value) {
   LLVMTypeRef fn_ret = g->current_fn_ret_type;
   LLVMTypeRef val_t = LLVMTypeOf(val);
   if (val_t != fn_ret) {
-    if (llvm_is_nullable(fn_ret)) {
+    if (llvm_is_nullable(fn_ret) || llvm_is_nullable(val_t)) {
       val = coerce_int_to(g, val, fn_ret);
     } else if (LLVMGetTypeKind(fn_ret) == LLVMFloatTypeKind &&
                LLVMGetTypeKind(val_t) == LLVMDoubleTypeKind) {
