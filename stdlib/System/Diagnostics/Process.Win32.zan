@@ -1,0 +1,474 @@
+using System;
+using System.IO;
+using System.Threading;
+
+namespace System.Diagnostics;
+
+// Windows 平台进程启动、管道捕获与编码归一化实现（Process partial 分片）。
+public partial class Process {
+    #if WINDOWS
+    [DllImport("shell32", EntryPoint = "ShellExecuteW")]
+    private static extern nint WinShellExecute(nint window, nint operation, nint target,
+                                               nint parameters, nint directory, int show);
+
+    [DllImport("crt", EntryPoint = "_popen")]
+    private static extern nint plat_popen(string cmd, string mode);
+
+    [DllImport("crt", EntryPoint = "_pclose")]
+    private static extern int plat_pclose(nint fp);
+
+    // 启动子进程而不闪烁控制台窗口的 Win32 原语。
+    // _popen/system 会给 GUI 子系统程序附加控制台，因此
+    // IDE 等带窗口的程序改走 CreateProcess + CREATE_NO_WINDOW。
+    [DllImport("kernel32", EntryPoint = "CreateProcessW")]
+    private static extern int WinCreateProcess(nint appName, nint cmdLine, nint pa, nint ta,
+                                       int inherit, int flags, nint env, nint curDir,
+                                       string si, string pi);
+    [DllImport("kernel32", EntryPoint = "WaitForSingleObject")]
+    private static extern int WinWaitForSingleObject(nint handle, int ms);
+    [DllImport("kernel32", EntryPoint = "GetExitCodeProcess")]
+    private static extern int WinGetExitCodeProcess(nint handle, string codeBuf);
+    [DllImport("kernel32", EntryPoint = "CloseHandle")]
+    private static extern int WinCloseHandle(nint handle);
+    [DllImport("kernel32", EntryPoint = "TerminateProcess")]
+    private static extern int WinTerminateProcess(nint handle, int exitCode);
+    [DllImport("kernel32", EntryPoint = "GetTickCount")]
+    private static extern int WinGetTickCount();
+    [DllImport("kernel32", EntryPoint = "GetCurrentProcessId")]
+    private static extern int WinGetCurrentProcessId();
+    [DllImport("kernel32", EntryPoint = "GetConsoleCP")]
+    private static extern int WinGetConsoleCP();
+    [DllImport("kernel32", EntryPoint = "GetStdHandle")]
+    private static extern nint WinGetStdHandle(int stream);
+    [DllImport("kernel32", EntryPoint = "DuplicateHandle")]
+    private static extern int WinDuplicateHandle(nint sourceProcess, nint sourceHandle,
+                                                 nint targetProcess, byte[] targetHandle,
+                                                 int access, int inherit, int options);
+    // CaptureSafe 只读取 PeekNamedPipe 已确认就绪的字节，避免 ReadFile 吃掉超时。
+    [DllImport("kernel32", EntryPoint = "CreatePipe")]
+    private static extern int WinCreatePipe(byte[] hRead, byte[] hWrite, byte[] sa, int nSize);
+    [DllImport("kernel32", EntryPoint = "SetHandleInformation")]
+    private static extern int WinSetHandleInformation(nint handle, int mask, int flags);
+    [DllImport("kernel32", EntryPoint = "ReadFile")]
+    private static extern int WinReadFile(nint handle, byte[] buf, int nBytes, byte[] numRead,
+                                  nint overlapped);
+    [DllImport("kernel32", EntryPoint = "PeekNamedPipe")]
+    private static extern int WinPeekNamedPipe(nint handle, nint buf, int bufSize,
+                                               nint numRead, byte[] totalAvail, nint left);
+    [DllImport("kernel32", EntryPoint = "GetLastError")]
+    private static extern int WinGetLastError();
+    [DllImport("crt", EntryPoint = "zan_proc_run_safe")]
+    private static extern int PlatProcRunSafe(string exe, nint argsPtr, int argc);
+    [DllImport("crt", EntryPoint = "zan_proc_start_detached_safe")]
+    private static extern int PlatProcStartDetachedSafe(string exe, nint argsPtr, int argc);
+    [DllImport("crt", EntryPoint = "zan_proc_start_program_safe")]
+    private static extern int PlatProcStartProgramSafe(string exe, string logPath);
+    [DllImport("crt", EntryPoint = "zan_proc_capture_safe")]
+    private static extern int PlatProcCaptureSafe(string exe, nint argsPtr, int argc,
+                                          byte[] outBufPtr, byte[] outLen, byte[] exitCode);
+    [DllImport("crt", EntryPoint = "zan_proc_free_buf")]
+    private static extern void PlatProcFreeBuf(nint buf);
+    [DllImport("crt", EntryPoint = "malloc")]
+    private static extern nint PlatMalloc(long size);
+    [DllImport("crt", EntryPoint = "free")]
+    private static extern void PlatFree(nint ptr);
+    [DllImport("kernel32", EntryPoint = "WideCharToMultiByte")]
+    private static extern int WinWideToMulti(int page, int flags, nint wide, int wideLen,
+                                     nint mb, int mbLen, nint defChar, nint usedDef);
+    [DllImport("kernel32", EntryPoint = "MultiByteToWideChar")]
+    private static extern int WinMultiToWide(int page, int flags, nint mb, int mbLen,
+                                     nint wide, int wideLen);
+    [DllImport("kernel32", EntryPoint = "CreateFileW")]
+    private static extern nint WinCreateFile(nint path, int access, int share, byte[] sa,
+                                     int disposition, int flags, nint template);
+
+    // 把 8 字节小端 HANDLE 写入结构体缓冲区。
+    private static void WinPutHandle(byte[] buf, int off, nint h) {
+        nint v = h;
+        for (int k = 0; k < 8; k = k + 1) {
+            buf[off + k] = (byte)(v % 256);
+            v = v / 256;
+        }
+    }
+
+    // 把 32 位整数按小端写入缓冲区（STARTUPINFO/SECURITY_ATTRIBUTES 字段用）。
+    private static void WinPutInt(byte[] buf, int off, int v) {
+        buf[off] = (byte)(v & 255);
+        buf[off + 1] = (byte)((v >> 8) & 255);
+        buf[off + 2] = (byte)((v >> 16) & 255);
+        buf[off + 3] = (byte)((v >> 24) & 255);
+    }
+
+    // 通过 cmd.exe 启动 `command`，不显示控制台窗口。当 `waitFor`
+    // 为 true 时，等待完成并返回子进程退出码；否则
+    // 启动成功返回 0（启动失败返回 -1）。
+    private static int WinSpawn(string command, bool waitFor) {
+        string cmdline = "cmd.exe /c " + command;
+        byte[] si = new byte[128];
+        si[0] = 104;                        // STARTUPINFOA.cb = sizeof(STARTUPINFOA)
+        byte[] pi = new byte[32];
+        int CREATE_NO_WINDOW = 134217728;   // 0x08000000
+        nint wcmd = Wide.Of(cmdline);
+        int ok = WinCreateProcess(0, wcmd, 0, 0, 0, CREATE_NO_WINDOW, 0, 0, si, pi);
+        Wide.Free(wcmd);
+        int code = 0 - 1;
+        if (ok != 0) {
+            nint hProc = WinHandleAt(pi, 0);
+            nint hThread = WinHandleAt(pi, 8);
+            code = 0;
+            if (waitFor) {
+                WinWaitForSingleObject(hProc, 0 - 1);   // INFINITE
+                byte[] cb = new byte[8];
+                WinGetExitCodeProcess(hProc, cb);
+                code = cb[0] + cb[1] * 256 + cb[2] * 65536 + cb[3] * 16777216;
+            }
+            WinCloseHandle(hProc);
+            WinCloseHandle(hThread);
+        }
+        return code;
+    }
+
+    // 读取捕获文件，将输出编码规范化为 UTF-8：
+    // - UTF-16LE（BOM FF FE）直接转换；
+    // - 其他情况从系统 ANSI 代码页转换
+    // （中文系统上的 sc.exe / schtasks.exe 输出 GBK）。
+    // 控制台工具按连接对象选择编码，因此
+    // 单独采用任一假设都不安全；由 BOM 来消除歧义。
+    private static string WinReadText(string path) {
+        nint fp = plat_fopen(path, "rb");
+        if (fp == 0) { return ""; }
+        plat_fseek(fp, 0, 2);
+        int size = (int)plat_ftell(fp);
+        plat_fseek(fp, 0, 0);
+        if (size <= 0) {
+            plat_fclose(fp);
+            return "";
+        }
+        byte[] raw = new byte[size];
+        int got = (int)plat_fread(raw, 1, size, fp);
+        plat_fclose(fp);
+        if (got < 2) { return got > 0 ? raw.ToStr(0, got) : ""; }
+        bool utf16 = raw[0] == 255 && raw[1] == 254;   // BOM FF FE
+        if (!utf16 && got > 536870910) { return ""; }
+        int units = utf16 ? (got - 2) / 2 : got * 2 + 2;
+        long wideBytes = (long)units * 2L + 2L;
+        if (wideBytes > 2147483647L) { return ""; }
+        nint wide = NativeMemory.Alloc((int)wideBytes);
+        if (wide == 0) { return ""; }
+        string s = "";
+        try {
+            if (utf16) {
+                if (units > 0) {
+                    NativeMemory.Copy(wide, (nint)raw + 2, units * 2);
+                }
+                new Span<ushort>(wide + (nint)units * 2, 1)[0] = 0;
+            } else {
+                // 直接传托管 byte[] 指针，零拷贝零额外 NativeMemory.Alloc
+                int n = Process.WinMultiToWide(0 /*CP_ACP*/, 0, (nint)raw, got, wide, units);
+                if (n > 0) { units = n; }
+                new Span<ushort>(wide + (nint)units * 2, 1)[0] = 0;
+            }
+            int need = Process.WinWideToMulti(65001, 0, wide, units, 0, 0, 0, 0);
+            if (need <= 0) { need = 1; }
+            if (need >= 2147483647) { return ""; }
+            nint utf8 = NativeMemory.Alloc(need + 1);
+            if (utf8 == 0) { return ""; }
+            try {
+                Process.WinWideToMulti(65001, 0, wide, units, utf8, need + 1, 0, 0);
+                s = NativeMemory.GetString(utf8, 0, need);
+            } finally {
+                NativeMemory.Free(utf8);
+            }
+        } finally {
+            NativeMemory.Free(wide);
+        }
+        return s;
+    }
+
+    private static ProcessResult WinCaptureShell(string cmd) {
+        ProcessResult r = new ProcessResult();
+        string tmpDir = Path.GetTempPath();
+        int tick = WinGetTickCount();
+        int pid = WinGetCurrentProcessId();
+        long seq = Process.s_capSeq.Increment();
+        string tmp = tmpDir + "zan_cap_" + pid + "_" + tick + "_" + seq + ".tmp";
+        try {
+            r.exitCode = WinSpawn("(" + cmd + ") > \"" + tmp + "\" 2>&1", true);
+            if (File.Exists(tmp)) {
+                r.lines = SplitLines(Process.WinReadText(tmp));
+            }
+        } finally {
+            if (File.Exists(tmp)) {
+                File.Delete(tmp);
+            }
+        }
+        if (r.lines == null) { r.lines = new List<string>(); }
+        return r;
+    }
+
+    private static int WinStartProgram(string exe, string logPath) {
+        // STARTUPINFOA(64 位)：cb@0 dwFlags@60 wShowWindow@64
+        // hStdInput@80 hStdOutput@88 hStdError@96，共 104 字节。
+        byte[] si = new byte[128];
+        si[0] = 104;
+        byte[] pi = new byte[32];
+        int DETACHED_PROCESS = 8;
+        int CREATE_NO_WINDOW = 134217728;      // 0x08000000
+        int flags = DETACHED_PROCESS;
+        nint log = 0;
+        // 句柄继承一律开启：调用方（如 Worker 的共享统计表）需要把可继承的
+        // 内核对象交给子进程，而这只有在 CreateProcess 的 bInheritHandles 为
+        // TRUE 时才发生。只有显式标成可继承的句柄会被传下去，其余不受影响。
+        int inherit = 1;
+        if (logPath != "") {
+            // bInheritHandle=TRUE }：句柄必须可继承，
+            // 子进程才能把它当作自己的 stdout。
+            byte[] sa = new byte[24];
+            WinPutInt(sa, 0, 24);
+            WinPutInt(sa, 16, 1);
+            // 追加而不是覆盖：只给 FILE_APPEND_DATA（不给 FILE_WRITE_DATA）时
+            // 每次写都落到文件末尾，多个子进程（以及本进程的日志写入）可以共写
+            // 同一个文件；若用 GENERIC_WRITE，文件指针从 0 开始，后启动的进程
+            // 会把先前的内容盖掉。
+            int FILE_APPEND_DATA = 4;          // 0x0004
+            int SYNCHRONIZE = 1048576;         // 0x00100000
+            int access = FILE_APPEND_DATA + SYNCHRONIZE;
+            int FILE_SHARE_RW = 3;
+            int OPEN_ALWAYS = 4;
+            int FILE_ATTRIBUTE_NORMAL = 128;
+            nint wlogPath = Wide.Of(logPath);
+            log = WinCreateFile(wlogPath, access, FILE_SHARE_RW,
+                                sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+            Wide.Free(wlogPath);
+            if (log == 0 - 1) { log = 0; }
+        }
+        if (log != 0) {
+            int STARTF_USESTDHANDLES = 256;    // 0x00000100
+            WinPutInt(si, 60, STARTF_USESTDHANDLES);
+            WinPutHandle(si, 88, log);
+            WinPutHandle(si, 96, log);
+            inherit = 1;
+            // 有重定向就不必给子进程分配控制台，用 CREATE_NO_WINDOW 让
+            // 它保持控制台程序语义但没有窗口，也没有多余的 conhost。
+            flags = CREATE_NO_WINDOW;
+        }
+        nint wcmd = Wide.Of("\"" + exe + "\"");
+        int ok = WinCreateProcess(0, wcmd, 0, 0, inherit, flags,
+                                  0, 0, si, pi);
+        Wide.Free(wcmd);
+        if (log != 0) { WinCloseHandle(log); }
+        if (ok == 0) { return 0 - 1; }
+        WinCloseHandle(WinHandleAt(pi, 0));
+        WinCloseHandle(WinHandleAt(pi, 8));
+        return 0;
+    }
+
+    private static int StartWindows(string exe, List<string> args, byte[] pi, bool inheritStreams) {
+        byte[] si = new byte[128];
+        si[0] = 104;
+        int flags = 134217728; // CREATE_NO_WINDOW
+        int inherit = 0;
+        try {
+            if (inheritStreams) {
+                WinPutInt(si, 60, 256); // STARTF_USESTDHANDLES
+                inherit = 1;
+                if (WinGetConsoleCP() != 0) { flags = 0; }
+                byte[] duplicate = new byte[8];
+                nint currentProcess = 0 - 1;
+                for (int stream = 0; stream < 3; stream++) {
+                    nint handle = WinGetStdHandle(0 - 10 - stream);
+                    if (handle == 0 || handle == 0 - 1) { continue; }
+                    if (WinDuplicateHandle(currentProcess, handle, currentProcess,
+                                           duplicate, 0, 1, 2) == 0) { return 0; }
+                    WinPutHandle(si, 80 + stream * 8, WinHandleAt(duplicate, 0));
+                }
+            }
+            nint command = Wide.Of(BuildCommandLine(exe, args));
+            int ok = WinCreateProcess(0, command, 0, 0, inherit, flags, 0, 0, si, pi);
+            Wide.Free(command);
+            return ok;
+        } finally {
+            if (inheritStreams) {
+                for (int stream = 0; stream < 3; stream++) {
+                    nint handle = WinHandleAt(si, 80 + stream * 8);
+                    if (handle != 0) { WinCloseHandle(handle); }
+                }
+            }
+        }
+    }
+
+    private static int RunWindows(string exe, List<string> args, int timeoutMs, bool inheritStreams) {
+        byte[] pi = new byte[32];
+        if (StartWindows(exe, args, pi, inheritStreams) == 0) { return 0 - 1; }
+        nint hProc = WinHandleAt(pi, 0);
+        nint hThread = WinHandleAt(pi, 8);
+        try {
+            int waitMs = timeoutMs > 0 ? timeoutMs : (0 - 1);
+            int waitRes = WinWaitForSingleObject(hProc, waitMs);
+            if (waitRes == 258) { // WAIT_TIMEOUT = 258 (0x102)
+                WinTerminateProcess(hProc, 1);
+                WinWaitForSingleObject(hProc, 5000);
+                return 0 - 1;
+            }
+            byte[] cb = new byte[8];
+            WinGetExitCodeProcess(hProc, cb);
+            int code = cb[0] + cb[1] * 256 + cb[2] * 65536 + cb[3] * 16777216;
+            return code;
+        } finally {
+            WinCloseHandle(hProc);
+            WinCloseHandle(hThread);
+        }
+    }
+
+    private static int WinStartDetachedSafe(string exe, List<string> args) {
+        string cmdline = BuildCommandLine(exe, args);
+        byte[] si = new byte[128];
+        si[0] = 104;
+        byte[] pi = new byte[32];
+        int CREATE_NO_WINDOW = 134217728;
+        int DETACHED_PROCESS = 8;
+        nint wcmd = Wide.Of(cmdline);
+        int ok = WinCreateProcess(0, wcmd, 0, 0, 0, CREATE_NO_WINDOW | DETACHED_PROCESS, 0, 0, si, pi);
+        Wide.Free(wcmd);
+        if (ok == 0) { return 0 - 1; }
+        nint hProc = WinHandleAt(pi, 0);
+        nint hThread = WinHandleAt(pi, 8);
+        WinCloseHandle(hProc);
+        WinCloseHandle(hThread);
+        return 0;
+    }
+
+    private static ProcessResult WinCaptureSafe(string exe, List<string> args, int timeoutMs) {
+        ProcessResult r = new ProcessResult();
+        r.lines = new List<string>();
+        long deadline = timeoutMs > 0 ? Stopwatch.GetMilliseconds() + timeoutMs : 0;
+        byte[] sa = new byte[24];
+        WinPutInt(sa, 0, 24);
+        WinPutInt(sa, 16, 1); // bInheritHandle = TRUE
+        byte[] hRead = new byte[8];
+        byte[] hWrite = new byte[8];
+        if (WinCreatePipe(hRead, hWrite, sa, 0) == 0) {
+            r.exitCode = 0 - 1;
+            return r;
+        }
+        nint hReadPipe = WinHandleAt(hRead, 0);
+        nint hWritePipe = WinHandleAt(hWrite, 0);
+        byte[] pi = new byte[32];
+        int ok = 0;
+        nint wcmd = 0;
+        try {
+            int HANDLE_FLAG_INHERIT = 1;
+            if (WinSetHandleInformation(hReadPipe, HANDLE_FLAG_INHERIT, 0) == 0) {
+                r.exitCode = 0 - 1;
+                return r;
+            }
+
+            byte[] si = new byte[128];
+            si[0] = 104;
+            int STARTF_USESTDHANDLES = 256;
+            WinPutInt(si, 60, STARTF_USESTDHANDLES);
+            WinPutHandle(si, 88, hWritePipe); // hStdOutput
+            WinPutHandle(si, 96, hWritePipe); // hStdError
+
+            int CREATE_NO_WINDOW = 134217728;
+            string cmdline = BuildCommandLine(exe, args);
+            wcmd = Wide.Of(cmdline);
+            ok = WinCreateProcess(0, wcmd, 0, 0, 1, CREATE_NO_WINDOW, 0, 0, si, pi);
+        } finally {
+            if (wcmd != 0) { Wide.Free(wcmd); }
+            WinCloseHandle(hWritePipe);
+            if (ok == 0) {
+                WinCloseHandle(hReadPipe);
+            }
+        }
+
+        if (ok == 0) {
+            r.exitCode = 0 - 1;
+            return r;
+        }
+
+        nint hProc = WinHandleAt(pi, 0);
+        nint hThread = WinHandleAt(pi, 8);
+        try {
+            StringBuilder sb = new StringBuilder();
+            byte[] readBuf = new byte[4096];
+            byte[] numRead = new byte[8];
+            byte[] available = new byte[4];
+            bool pipeOpen = true;
+            bool failed = false;
+            for (;;) {
+                if (deadline > 0 && Stopwatch.GetMilliseconds() >= deadline) {
+                    failed = true;
+                    break;
+                }
+                int waitRes = WinWaitForSingleObject(hProc, 0);
+                if (waitRes != 0 && waitRes != 258) { failed = true; break; }
+                int ready = 0;
+                if (pipeOpen) {
+                    if (WinPeekNamedPipe(hReadPipe, 0, 0, 0, available, 0) == 0) {
+                        if (WinGetLastError() == 109) { pipeOpen = false; } // ERROR_BROKEN_PIPE
+                        else { failed = true; break; }
+                    } else {
+                        ready = available[0] + available[1] * 256 + available[2] * 65536 + available[3] * 16777216;
+                    }
+                }
+                if (ready > 0) {
+                    int count = ready < 4096 ? ready : 4096;
+                    int readOk = WinReadFile(hReadPipe, readBuf, count, numRead, 0);
+                    int got = numRead[0] + numRead[1] * 256 + numRead[2] * 65536 + numRead[3] * 16777216;
+                    if (readOk == 0 || got <= 0) { failed = true; break; }
+                    sb.Append(readBuf.ToStr(0, got));
+                    // Check the clock after every chunk, including continuous output.
+                    continue;
+                }
+                if (waitRes == 0 && !pipeOpen) { break; }
+                int pauseMs = 10;
+                if (deadline > 0) {
+                    long left = deadline - Stopwatch.GetMilliseconds();
+                    if (left <= 0) { continue; }
+                    if (left < pauseMs) { pauseMs = (int)left; }
+                }
+                if (waitRes == 258) { WinWaitForSingleObject(hProc, pauseMs); }
+                else { Thread.Sleep(pauseMs); } // A descendant still owns the writer.
+            }
+            r.exitCode = 0 - 1;
+            if (failed) {
+                if (WinWaitForSingleObject(hProc, 0) == 258) {
+                    if (WinTerminateProcess(hProc, 1) != 0) {
+                        WinWaitForSingleObject(hProc, 0 - 1);
+                    }
+                }
+                // Drain a snapshot only; a descendant must not extend this deadline.
+                if (pipeOpen && WinPeekNamedPipe(hReadPipe, 0, 0, 0, available, 0) != 0) {
+                    int pending = available[0] + available[1] * 256 + available[2] * 65536 + available[3] * 16777216;
+                    while (pending > 0) {
+                        int count = pending < 4096 ? pending : 4096;
+                        int readOk = WinReadFile(hReadPipe, readBuf, count, numRead, 0);
+                        int got = numRead[0] + numRead[1] * 256 + numRead[2] * 65536 + numRead[3] * 16777216;
+                        if (readOk == 0 || got <= 0) { break; }
+                        sb.Append(readBuf.ToStr(0, got));
+                        pending = pending - got;
+                    }
+                }
+            } else {
+                byte[] cb = new byte[8];
+                if (WinGetExitCodeProcess(hProc, cb) != 0) {
+                    r.exitCode = cb[0] + cb[1] * 256 + cb[2] * 65536 + cb[3] * 16777216;
+                }
+            }
+            r.lines = SplitLines(sb.ToString());
+            return r;
+        } finally {
+            // Also cover exceptions while building the captured text.
+            if (WinWaitForSingleObject(hProc, 0) == 258) {
+                if (WinTerminateProcess(hProc, 1) != 0) {
+                    WinWaitForSingleObject(hProc, 0 - 1);
+                }
+            }
+            WinCloseHandle(hReadPipe);
+            WinCloseHandle(hProc);
+            WinCloseHandle(hThread);
+        }
+    }
+    #endif
+}

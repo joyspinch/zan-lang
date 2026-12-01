@@ -1,0 +1,186 @@
+using System;
+
+namespace System;
+
+// POSIX.1-2017 TZ 规则解析器与评估器（例如 "EST5EDT,M3.2.0,M11.1.0" 或 "CST-8"）。
+public class PosixRule {
+    public string stdName;
+    public int stdOffsetSec; // 从本地到 UTC 的偏移秒数（例如东八区 CST 为 +28800）
+    public string dstName;
+    public int dstOffsetSec; // 夏令时期间从本地到 UTC 的偏移秒数
+    public bool hasDst;
+    public PosixTransitionRule dstStart;
+    public PosixTransitionRule dstEnd;
+
+    public PosixRule() {
+        this.stdName = "UTC";
+        this.stdOffsetSec = 0;
+        this.dstName = "";
+        this.dstOffsetSec = 0;
+        this.hasDst = false;
+        this.dstStart = null;
+        this.dstEnd = null;
+    }
+
+    public static PosixRule Parse(string s) {
+        if (s == null || s.Length == 0) { return null; }
+        PosixRule rule = new PosixRule();
+        int idx = 0;
+        int len = s.Length;
+
+        rule.stdName = ParseName(s, ref idx);
+        if (rule.stdName.Length == 0) { return null; }
+
+        int stdPosixOffset = ParseOffset(s, ref idx);
+        // POSIX 符号惯例：西为正、东为负；UTC 偏移与此相反
+        rule.stdOffsetSec = -stdPosixOffset;
+
+        if (idx < len && s[idx] != ',') {
+            rule.dstName = ParseName(s, ref idx);
+            if (rule.dstName.Length > 0) {
+                rule.hasDst = true;
+                if (idx < len && s[idx] != ',') {
+                    int dstPosixOffset = ParseOffset(s, ref idx);
+                    rule.dstOffsetSec = -dstPosixOffset;
+                } else {
+                    // 默认夏令时比标准时间早 1 小时
+                    rule.dstOffsetSec = rule.stdOffsetSec + 3600;
+                }
+            }
+        }
+
+        if (rule.hasDst && idx < len && s[idx] == ',') {
+            idx++;
+            int comma2 = s.IndexOf(',', idx);
+            if (comma2 > idx) {
+                string startStr = s.Substring(idx, comma2 - idx);
+                string endStr = s.Substring(comma2 + 1);
+                rule.dstStart = PosixTransitionRule.Parse(startStr);
+                rule.dstEnd = PosixTransitionRule.Parse(endStr);
+            }
+        }
+        return rule;
+    }
+
+    private static string ParseName(string s, ref int idx) {
+        int len = s.Length;
+        if (idx >= len) { return ""; }
+        if (s[idx] == '<') {
+            idx++;
+            int start = idx;
+            while (idx < len && s[idx] != '>') { idx++; }
+            string name = s.Substring(start, idx - start);
+            if (idx < len && s[idx] == '>') { idx++; }
+            return name;
+        }
+        int st = idx;
+        while (idx < len) {
+            char c = s[idx];
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+                idx++;
+            } else {
+                break;
+            }
+        }
+        return s.Substring(st, idx - st);
+    }
+
+    private static int ReadDigits(string s, ref int idx) {
+        int val = 0;
+        int len = s.Length;
+        while (idx < len && s[idx] >= '0' && s[idx] <= '9') {
+            val = val * 10 + ((int)s[idx] - 48);
+            idx++;
+        }
+        return val;
+    }
+
+    private static int ParseOffset(string s, ref int idx) {
+        int len = s.Length;
+        if (idx >= len) { return 0; }
+        int sign = 1;
+        if (s[idx] == '-') {
+            sign = -1;
+            idx++;
+        } else if (s[idx] == '+') {
+            idx++;
+        }
+
+        int h = ReadDigits(s, ref idx);
+        int m = 0;
+        if (idx < len && s[idx] == ':') {
+            idx++;
+            m = ReadDigits(s, ref idx);
+        }
+        int sec = 0;
+        if (idx < len && s[idx] == ':') {
+            idx++;
+            sec = ReadDigits(s, ref idx);
+        }
+        return sign * (h * 3600 + m * 60 + sec);
+    }
+
+    public long ComputeTransitionUtc(int year, PosixTransitionRule tr, int baseOffsetSec) {
+        if (tr == null) { return 0L; }
+        int totalDays = 0;
+        if (tr.type == 0) { // Mm.w.d
+            int days = DateTime.DaysFromCivil(year, tr.month, 1);
+            int wday1 = (days % 7 + 4) % 7;
+            if (wday1 < 0) { wday1 += 7; }
+            int diff = tr.dayOfWeek - wday1;
+            if (diff < 0) { diff += 7; }
+            int day1 = 1 + diff;
+            int targetDay;
+            if (tr.week >= 1 && tr.week <= 4) {
+                targetDay = day1 + (tr.week - 1) * 7;
+            } else {
+                targetDay = day1 + 28;
+                int dim = DateTime.DaysInMonth(year, tr.month);
+                if (targetDay > dim) { targetDay -= 7; }
+            }
+            totalDays = DateTime.DaysFromCivil(year, tr.month, targetDay);
+        } else if (tr.type == 1) { // Jn（1..365，不计闰日 2 月 29 日）
+            int dayOffset = tr.julianDay - 1;
+            if (tr.julianDay >= 60 && DateTime.IsLeapYear(year)) {
+                dayOffset = dayOffset + 1;
+            }
+            totalDays = DateTime.DaysFromCivil(year, 1, 1) + dayOffset;
+        } else { // n
+            totalDays = DateTime.DaysFromCivil(year, 1, 1) + tr.julianDay;
+        }
+        long wallSec = (long)totalDays * 86400L + (long)tr.timeSec;
+        return wallSec - (long)baseOffsetSec;
+    }
+
+    public bool IsDaylightSavingTime(long unixSeconds) {
+        if (!this.hasDst || this.dstStart == null || this.dstEnd == null) {
+            return false;
+        }
+        long dayQ = unixSeconds / 86400L;
+        long dayR = unixSeconds % 86400L;
+        if (dayR < 0L) { dayQ = dayQ - 1L; }
+        int days = (int)dayQ;
+        int year;
+        int m;
+        int d;
+        DateTime.CivilFromDays(days, out year, out m, out d);
+
+        long startUtc = ComputeTransitionUtc(year, this.dstStart, this.stdOffsetSec);
+        long endUtc = ComputeTransitionUtc(year, this.dstEnd, this.dstOffsetSec);
+
+        if (startUtc < endUtc) {
+            // 北半球夏季夏令时
+            return unixSeconds >= startUtc && unixSeconds < endUtc;
+        } else {
+            // 南半球跨年夏令时
+            return unixSeconds >= startUtc || unixSeconds < endUtc;
+        }
+    }
+
+    public int GetUtcOffsetSeconds(long unixSeconds) {
+        if (IsDaylightSavingTime(unixSeconds)) {
+            return this.dstOffsetSec;
+        }
+        return this.stdOffsetSec;
+    }
+}
