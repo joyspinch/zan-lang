@@ -1,0 +1,2359 @@
+// VorbisCodec.zan: Pure Zan RFC 3533 Ogg container + Xiph Vorbis I audio decoder.
+// Supports OggS page framing with CRC-32 (0x04C11DB7) verification, multi-page packet
+// reassembly, Identification/Comment/Setup headers, sparse & ordered canonical Huffman
+// codebooks with VQ lookup types 1 & 2, Floor 0 (Bark LSP) & Floor 1 (piecewise-linear),
+// Residue types 0/1/2, inverse square-polar channel coupling, fast N/4-FFT IMDCT for
+// block sizes 64..8192, Vorbis slope windowing, overlap-add, and exact granule trimming.
+
+using System;
+
+namespace Zan.Drivers.Audio;
+
+// Single reassembled Ogg logical-bitstream packet with page-level granule/EOS metadata.
+internal class OggPacket {
+    public byte[] Data;
+    public int Length;
+    public long GranulePos;
+    public bool IsEos;
+    public bool HasGranule;
+
+    public OggPacket(byte[] data, int length, long granulePos, bool hasGranule, bool isEos) {
+        this.Data = data;
+        this.Length = length;
+        this.GranulePos = granulePos;
+        this.HasGranule = hasGranule;
+        this.IsEos = isEos;
+    }
+}
+
+// RFC 3533 Ogg page reader with CRC-32 validation and multi-page packet reassembly.
+internal class OggPageReader {
+    const uint OggCapture = 0x5367674FU; // "OggS" little-endian
+    const int MaxPacketBytes = 16 * 1024 * 1024;
+
+    static uint[] crcTable;
+
+    byte[] data;
+    int length;
+    int pos;
+    bool hasSerial;
+    uint targetSerial;
+    bool reachedEos;
+
+    // In-progress packet accumulation across pages.
+    byte[] accumBuf;
+    int accumLen;
+    bool packetOpen;
+
+    // Queue of completed packets decoded from the current Ogg page.
+    OggPacket[] queue;
+    int queueHead;
+    int queueCount;
+
+    static void EnsureCrcTable() {
+        if (OggPageReader.crcTable != null) {
+            return;
+        }
+        uint[] table = new uint[256];
+        for (int i = 0; i < 256; i++) {
+            uint r = (uint)i << 24;
+            for (int b = 0; b < 8; b++) {
+                if ((r & 0x80000000U) != 0U) {
+                    r = (r << 1) ^ 0x04C11DB7U;
+                } else {
+                    r = r << 1;
+                }
+            }
+            table[i] = r;
+        }
+        OggPageReader.crcTable = table;
+    }
+
+    static uint ReadU32LE(byte[] buf, int off) {
+        return (uint)buf[off]
+            | ((uint)buf[off + 1] << 8)
+            | ((uint)buf[off + 2] << 16)
+            | ((uint)buf[off + 3] << 24);
+    }
+
+    static long ReadI64LE(byte[] buf, int off) {
+        ulong lo = (ulong)OggPageReader.ReadU32LE(buf, off);
+        ulong hi = (ulong)OggPageReader.ReadU32LE(buf, off + 4);
+        return (long)(lo | (hi << 32));
+    }
+
+    static uint ComputePageCrc(byte[] buf, int pageStart, int pageLen) {
+        OggPageReader.EnsureCrcTable();
+        uint[] table = OggPageReader.crcTable;
+        uint crc = 0U;
+        for (int i = 0; i < pageLen; i++) {
+            byte b = (i >= 22 && i < 26) ? (byte)0 : buf[pageStart + i];
+            crc = (crc << 8) ^ table[((crc >> 24) ^ (uint)b) & 0xFFU];
+        }
+        return crc;
+    }
+
+    public static bool IsVorbisIdentBytes(byte[] buf, int off, int len) {
+        if (len < 7 || off < 0 || off + 7 > buf.Length) {
+            return false;
+        }
+        return buf[off] == (byte)1
+            && buf[off + 1] == (byte)118 // 'v'
+            && buf[off + 2] == (byte)111 // 'o'
+            && buf[off + 3] == (byte)114 // 'r'
+            && buf[off + 4] == (byte)98  // 'b'
+            && buf[off + 5] == (byte)105 // 'i'
+            && buf[off + 6] == (byte)115; // 's'
+    }
+
+    public OggPageReader(byte[] data) {
+        OggPageReader.EnsureCrcTable();
+        this.data = data;
+        this.length = data != null ? data.Length : 0;
+        this.pos = 0;
+        this.hasSerial = false;
+        this.targetSerial = 0U;
+        this.reachedEos = false;
+        this.accumBuf = new byte[4096];
+        this.accumLen = 0;
+        this.packetOpen = false;
+        this.queue = new OggPacket[32];
+        this.queueHead = 0;
+        this.queueCount = 0;
+    }
+
+    void AppendAccum(byte[] src, int srcOff, int count) {
+        if (count <= 0) {
+            return;
+        }
+        long needed = (long)this.accumLen + (long)count;
+        if (needed > (long)OggPageReader.MaxPacketBytes) {
+            throw new FormatException("Ogg packet exceeds maximum supported size.");
+        }
+        if ((int)needed > this.accumBuf.Length) {
+            int newCap = this.accumBuf.Length * 2;
+            while (newCap < (int)needed) {
+                newCap = newCap * 2;
+            }
+            byte[] grown = new byte[newCap];
+            if (this.accumLen > 0) {
+                NativeMemory.Copy((nint)grown, (nint)this.accumBuf, this.accumLen);
+            }
+            this.accumBuf = grown;
+        }
+        NativeMemory.Copy((nint)this.accumBuf + (nint)this.accumLen, (nint)src + (nint)srcOff, count);
+        this.accumLen = this.accumLen + count;
+    }
+
+    void EnqueuePacket(OggPacket pkt) {
+        if (this.queueHead + this.queueCount >= this.queue.Length) {
+            if (this.queueHead > 0) {
+                for (int i = 0; i < this.queueCount; i++) {
+                    this.queue[i] = this.queue[this.queueHead + i];
+                }
+                this.queueHead = 0;
+            }
+            if (this.queueCount >= this.queue.Length) {
+                OggPacket[] grown = new OggPacket[this.queue.Length * 2];
+                for (int i = 0; i < this.queueCount; i++) {
+                    grown[i] = this.queue[i];
+                }
+                this.queue = grown;
+            }
+        }
+        this.queue[this.queueHead + this.queueCount] = pkt;
+        this.queueCount = this.queueCount + 1;
+    }
+
+    bool ReadNextPage() {
+        while (this.pos + 27 <= this.length) {
+            if (OggPageReader.ReadU32LE(this.data, this.pos) != OggPageReader.OggCapture) {
+                if (!this.hasSerial) {
+                    throw new FormatException("Invalid Ogg capture pattern (expected 'OggS').");
+                }
+                // Scan forward for next OggS sync if trailing padding exists.
+                this.pos = this.pos + 1;
+                continue;
+            }
+
+            byte version = this.data[this.pos + 4];
+            if (version != (byte)0) {
+                throw new FormatException("Unsupported Ogg stream structure version.");
+            }
+            byte headerType = this.data[this.pos + 5];
+            long granulePos = OggPageReader.ReadI64LE(this.data, this.pos + 6);
+            uint serial = OggPageReader.ReadU32LE(this.data, this.pos + 14);
+            uint expectedCrc = OggPageReader.ReadU32LE(this.data, this.pos + 22);
+            int numSegments = (int)this.data[this.pos + 26];
+
+            int headerLen = 27 + numSegments;
+            if (this.pos + headerLen > this.length) {
+                throw new FormatException("Truncated Ogg page header.");
+            }
+
+            int bodyLen = 0;
+            int segTableOff = this.pos + 27;
+            for (int i = 0; i < numSegments; i++) {
+                bodyLen = bodyLen + (int)this.data[segTableOff + i];
+            }
+            int pageLen = headerLen + bodyLen;
+            if (this.pos + pageLen > this.length) {
+                throw new FormatException("Truncated Ogg page body.");
+            }
+
+            uint actualCrc = OggPageReader.ComputePageCrc(this.data, this.pos, pageLen);
+            if (actualCrc != expectedCrc) {
+                throw new FormatException("Ogg page CRC-32 checksum mismatch.");
+            }
+
+            int bodyOff = this.pos + headerLen;
+            bool isContinuation = (headerType & (byte)0x01) != (byte)0;
+            bool isBos = (headerType & (byte)0x02) != (byte)0;
+            bool isEos = (headerType & (byte)0x04) != (byte)0;
+
+            if (!this.hasSerial) {
+                if (isBos && OggPageReader.IsVorbisIdentBytes(this.data, bodyOff, bodyLen)) {
+                    this.hasSerial = true;
+                    this.targetSerial = serial;
+                } else {
+                    this.pos = this.pos + pageLen;
+                    continue;
+                }
+            } else if (serial != this.targetSerial) {
+                this.pos = this.pos + pageLen;
+                continue;
+            }
+
+            this.pos = this.pos + pageLen;
+
+            if (!isContinuation && this.packetOpen) {
+                // Previous page ended mid-packet, but this page is not marked continuation.
+                this.accumLen = 0;
+                this.packetOpen = false;
+            }
+
+            int cursor = bodyOff;
+            int completedOnPage = 0;
+            int firstQueueIdx = this.queueHead + this.queueCount;
+            for (int i = 0; i < numSegments; i++) {
+                int lacing = (int)this.data[segTableOff + i];
+                if (lacing > 0) {
+                    this.AppendAccum(this.data, cursor, lacing);
+                    cursor = cursor + lacing;
+                }
+                this.packetOpen = true;
+                if (lacing < 255) {
+                    byte[] pktBytes = new byte[this.accumLen];
+                    if (this.accumLen > 0) {
+                        NativeMemory.Copy((nint)pktBytes, (nint)this.accumBuf, this.accumLen);
+                    }
+                    this.EnqueuePacket(new OggPacket(pktBytes, this.accumLen, -1L, false, false));
+                    this.accumLen = 0;
+                    this.packetOpen = false;
+                    completedOnPage = completedOnPage + 1;
+                }
+            }
+
+            if (completedOnPage > 0) {
+                int lastIdx = this.queueHead + this.queueCount - 1;
+                OggPacket lastPkt = this.queue[lastIdx];
+                if (granulePos != -1L) {
+                    lastPkt.GranulePos = granulePos;
+                    lastPkt.HasGranule = true;
+                }
+                if (isEos) {
+                    lastPkt.IsEos = true;
+                }
+                // Guard unused local warning via direct check.
+                if (firstQueueIdx < 0) {
+                    return false;
+                }
+            }
+
+            if (isEos) {
+                this.reachedEos = true;
+            }
+            if (completedOnPage > 0) {
+                return true;
+            }
+            if (isEos) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    public OggPacket NextPacket() {
+        while (this.queueCount == 0) {
+            if (this.reachedEos) {
+                return null;
+            }
+            if (!this.ReadNextPage()) {
+                return null;
+            }
+        }
+        OggPacket pkt = this.queue[this.queueHead];
+        this.queue[this.queueHead] = null;
+        this.queueHead = this.queueHead + 1;
+        this.queueCount = this.queueCount - 1;
+        if (this.queueCount == 0) {
+            this.queueHead = 0;
+        }
+        return pkt;
+    }
+}
+
+// LSB-first 64-bit buffered bitstream reader for Vorbis headers and audio packets.
+internal class VorbisBitReader {
+    byte[] data;
+    int length;
+    int bytePos;
+    ulong bitBuf;
+    int bitCount;
+    bool eop;
+
+    public bool Eop {
+        get { return this.eop; }
+    }
+
+    public int RemainingBits {
+        get {
+            if (this.eop) {
+                return 0;
+            }
+            return (this.length - this.bytePos) * 8 + this.bitCount;
+        }
+    }
+
+    public VorbisBitReader(byte[] data, int length) {
+        this.data = data;
+        this.length = length;
+        this.bytePos = 0;
+        this.bitBuf = 0UL;
+        this.bitCount = 0;
+        this.eop = false;
+    }
+
+    void Refill() {
+        while (this.bitCount <= 56 && this.bytePos < this.length) {
+            this.bitBuf = this.bitBuf | ((ulong)this.data[this.bytePos] << this.bitCount);
+            this.bytePos = this.bytePos + 1;
+            this.bitCount = this.bitCount + 8;
+        }
+    }
+
+    public uint ReadBits(int count) {
+        if (count == 0) {
+            return 0U;
+        }
+        if (this.eop || count < 0 || count > 32) {
+            this.eop = true;
+            return 0U;
+        }
+        if (this.bitCount < count) {
+            this.Refill();
+            if (this.bitCount < count) {
+                this.bitBuf = 0UL;
+                this.bitCount = 0;
+                this.bytePos = this.length;
+                this.eop = true;
+                return 0U;
+            }
+        }
+        ulong mask = count == 32 ? 0xFFFFFFFFUL : ((1UL << count) - 1UL);
+        uint val = (uint)(this.bitBuf & mask);
+        this.bitBuf = count == 64 ? 0UL : (this.bitBuf >> count);
+        this.bitCount = this.bitCount - count;
+        return val;
+    }
+
+    public uint ReadBitsStrict(int count) {
+        uint v = this.ReadBits(count);
+        if (this.eop) {
+            throw new FormatException("Unexpected end of Vorbis header packet.");
+        }
+        return v;
+    }
+
+    public int PeekBits(int count) {
+        if (this.bitCount < count) {
+            this.Refill();
+        }
+        ulong mask = (1UL << count) - 1UL;
+        return (int)(this.bitBuf & mask);
+    }
+
+    public void SkipBits(int count) {
+        if (count <= 0) {
+            return;
+        }
+        if (this.bitCount < count) {
+            this.Refill();
+            if (this.bitCount < count) {
+                this.bitBuf = 0UL;
+                this.bitCount = 0;
+                this.bytePos = this.length;
+                this.eop = true;
+                return;
+            }
+        }
+        this.bitBuf = this.bitBuf >> count;
+        this.bitCount = this.bitCount - count;
+    }
+
+    public void SkipBytesStrict(int count) {
+        if (count < 0) {
+            throw new FormatException("Negative skip count in Vorbis header.");
+        }
+        for (int i = 0; i < count; i++) {
+            this.ReadBitsStrict(8);
+        }
+    }
+}
+
+// Vorbis I canonical Huffman + Vector Quantization (VQ) codebook.
+internal class VorbisCodebook {
+    const int FastBits = 10;
+    const int FastSize = 1024;
+
+    public int Dimensions;
+    public int Entries;
+    public int LookupType;
+
+    // Fast 10-bit lookup table indexed by LSB-first peeked bits.
+    byte[] fastLen;
+    int[] fastVal; // For scalar: original entry index. For VQ: compact used-entry index.
+
+    // Full binary tree fallback for codes > 10 bits or near end-of-packet.
+    int[] treeLeft;
+    int[] treeRight;
+    int[] treeVal;
+    int treeNodeCount;
+    bool hasAnyEntry;
+
+    // Pre-expanded VQ float vectors indexed by compactUsedIdx * Dimensions.
+    float[] vqValues;
+
+    public static int Ilog(int v) {
+        int ret = 0;
+        int x = v;
+        while (x > 0) {
+            ret = ret + 1;
+            x = x >> 1;
+        }
+        return ret;
+    }
+
+    static float Float32Unpack(uint raw) {
+        uint mantissa = raw & 0x1FFFFFU;
+        uint sign = raw & 0x80000000U;
+        int exponent = (int)((raw & 0x7FE00000U) >> 21);
+        // 2^(exponent - 788) represented directly as normal IEEE-754 double (biased exp in [235, 1258]).
+        long expBits = (long)(1023 + exponent - 788) << 52;
+        double scale = NativeMemory.AsF64(expBits);
+        double val = (double)mantissa * scale;
+        if (sign != 0U) {
+            val = -val;
+        }
+        return (float)val;
+    }
+
+    static bool PowExceeds(long baseVal, int exp, long limit) {
+        long acc = 1L;
+        for (int i = 0; i < exp; i++) {
+            if (baseVal > 0L && acc > limit / baseVal) {
+                return true;
+            }
+            acc = acc * baseVal;
+        }
+        return acc > limit;
+    }
+
+    static int Lookup1Values(int entries, int dimensions) {
+        if (entries <= 0 || dimensions <= 0) {
+            return 0;
+        }
+        if (dimensions == 1) {
+            return entries;
+        }
+        int r = (int)Math.Floor(Math.Exp(Math.Log((double)entries) / (double)dimensions));
+        if (r < 0) {
+            r = 0;
+        }
+        while (!VorbisCodebook.PowExceeds((long)(r + 1), dimensions, (long)entries)) {
+            r = r + 1;
+        }
+        while (r > 0 && VorbisCodebook.PowExceeds((long)r, dimensions, (long)entries)) {
+            r = r - 1;
+        }
+        return r;
+    }
+
+    static uint BitReverse(uint code, int len) {
+        uint rev = 0U;
+        uint c = code;
+        for (int i = 0; i < len; i++) {
+            rev = (rev << 1) | (c & 1U);
+            c = c >> 1;
+        }
+        return rev;
+    }
+
+    void EnsureTreeCapacity(int needed) {
+        if (needed <= this.treeLeft.Length) {
+            return;
+        }
+        int newCap = this.treeLeft.Length * 2;
+        while (newCap < needed) {
+            newCap = newCap * 2;
+        }
+        int[] nl = new int[newCap];
+        int[] nr = new int[newCap];
+        int[] nv = new int[newCap];
+        for (int i = 0; i < this.treeNodeCount; i++) {
+            nl[i] = this.treeLeft[i];
+            nr[i] = this.treeRight[i];
+            nv[i] = this.treeVal[i];
+        }
+        this.treeLeft = nl;
+        this.treeRight = nr;
+        this.treeVal = nv;
+    }
+
+    int AllocTreeNode() {
+        this.EnsureTreeCapacity(this.treeNodeCount + 1);
+        int idx = this.treeNodeCount;
+        this.treeLeft[idx] = -1;
+        this.treeRight[idx] = -1;
+        this.treeVal[idx] = -1;
+        this.treeNodeCount = idx + 1;
+        return idx;
+    }
+
+    void InsertCodeword(uint revCode, int len, int symbolVal) {
+        // Insert into binary tree (LSB of revCode = first bit read from bitstream).
+        int node = 0;
+        for (int b = 0; b < len; b++) {
+            uint bit = (revCode >> b) & 1U;
+            if (bit == 0U) {
+                int next = this.treeLeft[node];
+                if (next < 0) {
+                    next = this.AllocTreeNode();
+                    this.treeLeft[node] = next;
+                }
+                node = next;
+            } else {
+                int next = this.treeRight[node];
+                if (next < 0) {
+                    next = this.AllocTreeNode();
+                    this.treeRight[node] = next;
+                }
+                node = next;
+            }
+        }
+        this.treeVal[node] = symbolVal;
+
+        // Populate 10-bit fast lookup table for short codes.
+        if (len <= VorbisCodebook.FastBits) {
+            int step = 1 << len;
+            int baseIdx = (int)revCode;
+            for (int idx = baseIdx; idx < VorbisCodebook.FastSize; idx = idx + step) {
+                this.fastLen[idx] = (byte)len;
+                this.fastVal[idx] = symbolVal;
+            }
+        }
+    }
+
+    public static VorbisCodebook Parse(VorbisBitReader reader) {
+        uint sync = reader.ReadBitsStrict(24);
+        if (sync != 0x564342U) {
+            throw new FormatException("Invalid Vorbis codebook sync pattern (expected 'BCV').");
+        }
+        int dim = (int)reader.ReadBitsStrict(16);
+        int entries = (int)reader.ReadBitsStrict(24);
+        if (entries < 0 || entries > 1048576) {
+            throw new FormatException("Vorbis codebook entry count out of supported range.");
+        }
+
+        byte[] lengths = new byte[entries];
+        int ordered = (int)reader.ReadBitsStrict(1);
+        if (ordered == 0) {
+            int sparse = (int)reader.ReadBitsStrict(1);
+            for (int i = 0; i < entries; i++) {
+                if (sparse != 0) {
+                    int flag = (int)reader.ReadBitsStrict(1);
+                    if (flag != 0) {
+                        lengths[i] = (byte)(reader.ReadBitsStrict(5) + 1U);
+                    } else {
+                        lengths[i] = (byte)0;
+                    }
+                } else {
+                    lengths[i] = (byte)(reader.ReadBitsStrict(5) + 1U);
+                }
+            }
+        } else {
+            int curEntry = 0;
+            int curLen = (int)reader.ReadBitsStrict(5) + 1;
+            while (curEntry < entries) {
+                int bits = VorbisCodebook.Ilog(entries - curEntry);
+                int number = (int)reader.ReadBitsStrict(bits);
+                if (curLen > 32 || curEntry + number > entries) {
+                    throw new FormatException("Invalid ordered codebook length run in Vorbis setup.");
+                }
+                for (int k = 0; k < number; k++) {
+                    lengths[curEntry + k] = (byte)curLen;
+                }
+                curEntry = curEntry + number;
+                curLen = curLen + 1;
+            }
+        }
+
+        int lookupType = (int)reader.ReadBitsStrict(4);
+        if (lookupType > 2) {
+            throw new FormatException("Unsupported Vorbis codebook lookup type.");
+        }
+
+        float minVal = 0.0f;
+        float deltaVal = 0.0f;
+        bool sequenceP = false;
+        int lookupValues = 0;
+        uint[] multiplicands = null;
+
+        if (lookupType == 1 || lookupType == 2) {
+            minVal = VorbisCodebook.Float32Unpack(reader.ReadBitsStrict(32));
+            deltaVal = VorbisCodebook.Float32Unpack(reader.ReadBitsStrict(32));
+            int valueBits = (int)reader.ReadBitsStrict(4) + 1;
+            sequenceP = reader.ReadBitsStrict(1) != 0U;
+            if (lookupType == 1) {
+                lookupValues = VorbisCodebook.Lookup1Values(entries, dim);
+            } else {
+                long lv64 = (long)entries * (long)dim;
+                if (lv64 > 16777216L) {
+                    throw new FormatException("Vorbis VQ lookup table exceeds supported size.");
+                }
+                lookupValues = (int)lv64;
+            }
+            multiplicands = new uint[lookupValues];
+            for (int i = 0; i < lookupValues; i++) {
+                multiplicands[i] = reader.ReadBitsStrict(valueBits);
+            }
+        }
+
+        VorbisCodebook cb = new VorbisCodebook();
+        cb.Dimensions = dim;
+        cb.Entries = entries;
+        cb.LookupType = lookupType;
+        cb.BuildHuffmanAndVq(lengths, minVal, deltaVal, sequenceP, lookupValues, multiplicands);
+        return cb;
+    }
+
+    void BuildHuffmanAndVq(
+        byte[] lengths,
+        float minVal,
+        float deltaVal,
+        bool sequenceP,
+        int lookupValues,
+        uint[] multiplicands) {
+        int entries = this.Entries;
+        int usedCount = 0;
+        for (int i = 0; i < entries; i++) {
+            if (lengths[i] > (byte)0) {
+                usedCount = usedCount + 1;
+            }
+        }
+
+        this.fastLen = new byte[VorbisCodebook.FastSize];
+        this.fastVal = new int[VorbisCodebook.FastSize];
+        int initTreeCap = usedCount * 2 + 4;
+        if (initTreeCap < 16) {
+            initTreeCap = 16;
+        }
+        this.treeLeft = new int[initTreeCap];
+        this.treeRight = new int[initTreeCap];
+        this.treeVal = new int[initTreeCap];
+        this.treeNodeCount = 0;
+        this.AllocTreeNode(); // Root node 0.
+        this.hasAnyEntry = usedCount > 0;
+
+        if (usedCount == 0) {
+            return;
+        }
+
+        bool isVq = this.LookupType == 1 || this.LookupType == 2;
+        int dim = this.Dimensions;
+        if (isVq) {
+            long totalVq = (long)usedCount * (long)dim;
+            if (totalVq > 33554432L) {
+                throw new FormatException("Vorbis expanded VQ table exceeds memory limit.");
+            }
+            this.vqValues = new float[(int)totalVq];
+        }
+
+        uint[] marker = new uint[33];
+        int compactIdx = 0;
+
+        for (int i = 0; i < entries; i++) {
+            int len = (int)lengths[i];
+            if (len == 0) {
+                continue;
+            }
+            if (len > 32) {
+                throw new FormatException("Vorbis Huffman code length exceeds 32 bits.");
+            }
+
+            uint entryCode = marker[len];
+            if (len < 32 && (entryCode >> len) != 0U) {
+                throw new FormatException("Overspecified Vorbis Huffman tree.");
+            }
+
+            // Propagate marker downward for shorter lengths.
+            for (int l = len; l > 0; l--) {
+                if ((marker[l] & 1U) != 0U) {
+                    if (l == 1) {
+                        marker[1] = marker[1] + 1U;
+                    } else {
+                        marker[l] = marker[l - 1] << 1;
+                    }
+                    break;
+                }
+                marker[l] = marker[l] + 1U;
+            }
+
+            // Propagate marker upward for longer lengths.
+            uint prevCode = entryCode;
+            for (int l = len + 1; l <= 32; l++) {
+                if ((marker[l] >> 1) == prevCode) {
+                    prevCode = marker[l];
+                    marker[l] = marker[l - 1] << 1;
+                } else {
+                    break;
+                }
+            }
+
+            uint revCode = VorbisCodebook.BitReverse(entryCode, len);
+            int symVal = isVq ? compactIdx : i;
+            this.InsertCodeword(revCode, len, symVal);
+
+            if (isVq) {
+                int vqBase = compactIdx * dim;
+                float last = 0.0f;
+                if (this.LookupType == 1) {
+                    int indexDiv = 1;
+                    for (int d = 0; d < dim; d++) {
+                        int multOff = (i / indexDiv) % lookupValues;
+                        float val = (float)multiplicands[multOff] * deltaVal + minVal + last;
+                        if (sequenceP) {
+                            last = val;
+                        }
+                        this.vqValues[vqBase + d] = val;
+                        if (d + 1 < dim) {
+                            indexDiv = indexDiv * lookupValues;
+                        }
+                    }
+                } else {
+                    int multOff = i * dim;
+                    for (int d = 0; d < dim; d++) {
+                        float val = (float)multiplicands[multOff + d] * deltaVal + minVal + last;
+                        if (sequenceP) {
+                            last = val;
+                        }
+                        this.vqValues[vqBase + d] = val;
+                    }
+                }
+                compactIdx = compactIdx + 1;
+            }
+        }
+    }
+
+    // Decodes a single symbol from the bitstream. Returns -1 on EOP or invalid code.
+    public int DecodeSymbol(VorbisBitReader reader) {
+        if (!this.hasAnyEntry || reader.Eop) {
+            return -1;
+        }
+        int rem = reader.RemainingBits;
+        if (rem <= 0) {
+            reader.ReadBits(1); // Set EOP flag.
+            return -1;
+        }
+
+        if (rem >= VorbisCodebook.FastBits) {
+            int peek = reader.PeekBits(VorbisCodebook.FastBits);
+            int len = (int)this.fastLen[peek];
+            if (len > 0) {
+                reader.SkipBits(len);
+                return this.fastVal[peek];
+            }
+        }
+
+        // Fallback to bit-by-bit tree walk for long codes (>10 bits) or near EOP.
+        int node = 0;
+        while (node >= 0) {
+            int val = this.treeVal[node];
+            if (val >= 0) {
+                return val;
+            }
+            uint bit = reader.ReadBits(1);
+            if (reader.Eop) {
+                return -1;
+            }
+            node = bit == 0U ? this.treeLeft[node] : this.treeRight[node];
+        }
+        return -1;
+    }
+
+    // Decodes a VQ vector and adds its components sequentially into dst[offset..offset+dim-1].
+    public bool DecodeVqAddSeq(VorbisBitReader reader, float[] dst, int offset, int limit) {
+        int compactIdx = this.DecodeSymbol(reader);
+        if (compactIdx < 0) {
+            return false;
+        }
+        int dim = this.Dimensions;
+        int vqBase = compactIdx * dim;
+        float[] vq = this.vqValues;
+        for (int d = 0; d < dim; d++) {
+            int pos = offset + d;
+            if (pos < limit) {
+                dst[pos] = dst[pos] + vq[vqBase + d];
+            }
+        }
+        return true;
+    }
+
+    // Decodes a VQ vector and adds its components strided into dst[offset + d * stride].
+    public bool DecodeVqAddStrided(VorbisBitReader reader, float[] dst, int offset, int stride, int limit) {
+        int compactIdx = this.DecodeSymbol(reader);
+        if (compactIdx < 0) {
+            return false;
+        }
+        int dim = this.Dimensions;
+        int vqBase = compactIdx * dim;
+        float[] vq = this.vqValues;
+        for (int d = 0; d < dim; d++) {
+            int pos = offset + d * stride;
+            if (pos < limit) {
+                dst[pos] = dst[pos] + vq[vqBase + d];
+            }
+        }
+        return true;
+    }
+
+    // Decodes a VQ vector directly into dst[offset..offset+dim-1] (used by Floor 0).
+    public bool DecodeVqCopy(VorbisBitReader reader, float[] dst, int offset, int maxCount) {
+        int compactIdx = this.DecodeSymbol(reader);
+        if (compactIdx < 0) {
+            return false;
+        }
+        int dim = this.Dimensions;
+        int vqBase = compactIdx * dim;
+        float[] vq = this.vqValues;
+        for (int d = 0; d < dim; d++) {
+            if (offset + d < maxCount) {
+                dst[offset + d] = vq[vqBase + d];
+            }
+        }
+        return true;
+    }
+}
+
+// Vorbis I Floor 0 (Bark LSP) and Floor 1 (piecewise-linear dB curve) configuration & decoder.
+internal class VorbisFloor {
+    static float[] floor1FromDb;
+
+    public int FloorType;
+
+    // Floor 0 fields.
+    public int Order;
+    public int Rate;
+    public int BarkMapSize;
+    public int AmplitudeBits;
+    public int AmplitudeOffset;
+    public int NumberOfBooks;
+    public int[] BookList;
+
+    // Floor 1 fields.
+    public int Partitions;
+    public int[] PartitionClassList;
+    public int[] ClassDimensions;
+    public int[] ClassSubclasses;
+    public int[] ClassMasterbooks;
+    public int[][] SubclassBooks;
+    public int Multiplier;
+    public int RangeBits;
+    public int Values;
+    public int[] XList;
+    public int[] LowNeighbor;
+    public int[] HighNeighbor;
+    public int[] SortedOrder;
+
+    static void EnsureDbTable() {
+        if (VorbisFloor.floor1FromDb != null) {
+            return;
+        }
+        float[] table = new float[256];
+        for (int i = 0; i < 256; i++) {
+            // Exact Vorbis I spec §7.2.4 FLOOR1_fromdB_LOOKUP formula.
+            table[i] = (float)Math.Exp((double)(i - 255) * 0.546875 * 0.11512925);
+        }
+        table[255] = 1.0f;
+        VorbisFloor.floor1FromDb = table;
+    }
+
+    static double Bark(double x) {
+        return 13.1 * Math.Atan2(0.00074 * x, 1.0)
+            + 2.24 * Math.Atan2(0.0000000185 * x * x, 1.0)
+            + 0.0001 * x;
+    }
+
+    static int Clamp255(int y) {
+        if (y < 0) {
+            return 0;
+        }
+        if (y > 255) {
+            return 255;
+        }
+        return y;
+    }
+
+    static int RenderPoint(int x0, int y0, int x1, int y1, int x) {
+        int dy = y1 - y0;
+        int adx = x1 - x0;
+        int ady = dy < 0 ? -dy : dy;
+        int err = ady * (x - x0);
+        int off = err / adx;
+        if (dy < 0) {
+            return y0 - off;
+        }
+        return y0 + off;
+    }
+
+    static void RenderLine(int x0, int y0, int x1, int y1, float[] dst, int n2) {
+        float[] dbTable = VorbisFloor.floor1FromDb;
+        int dy = y1 - y0;
+        int adx = x1 - x0;
+        int ady = dy < 0 ? -dy : dy;
+        int baseVal = dy / adx;
+        int x = x0;
+        int y = y0;
+        int err = 0;
+        int sy = dy < 0 ? baseVal - 1 : baseVal + 1;
+        int absBase = baseVal < 0 ? -baseVal : baseVal;
+        ady = ady - absBase * adx;
+
+        if (x < n2) {
+            dst[x] = dbTable[VorbisFloor.Clamp255(y)];
+        }
+        while (x + 1 < x1 && x + 1 < n2) {
+            x = x + 1;
+            err = err + ady;
+            if (err >= adx) {
+                err = err - adx;
+                y = y + sy;
+            } else {
+                y = y + baseVal;
+            }
+            dst[x] = dbTable[VorbisFloor.Clamp255(y)];
+        }
+    }
+
+    public static VorbisFloor Parse(VorbisBitReader reader, int codebookCount) {
+        VorbisFloor.EnsureDbTable();
+        VorbisFloor fl = new VorbisFloor();
+        fl.FloorType = (int)reader.ReadBitsStrict(16);
+
+        if (fl.FloorType == 0) {
+            fl.Order = (int)reader.ReadBitsStrict(8);
+            fl.Rate = (int)reader.ReadBitsStrict(16);
+            fl.BarkMapSize = (int)reader.ReadBitsStrict(16);
+            fl.AmplitudeBits = (int)reader.ReadBitsStrict(6);
+            fl.AmplitudeOffset = (int)reader.ReadBitsStrict(8);
+            fl.NumberOfBooks = (int)reader.ReadBitsStrict(4) + 1;
+            fl.BookList = new int[fl.NumberOfBooks];
+            for (int i = 0; i < fl.NumberOfBooks; i++) {
+                int b = (int)reader.ReadBitsStrict(8);
+                if (b >= codebookCount) {
+                    throw new FormatException("Vorbis Floor 0 book index out of range.");
+                }
+                fl.BookList[i] = b;
+            }
+            return fl;
+        }
+
+        if (fl.FloorType != 1) {
+            throw new FormatException("Unsupported Vorbis floor type.");
+        }
+
+        fl.Partitions = (int)reader.ReadBitsStrict(5);
+        fl.PartitionClassList = new int[fl.Partitions];
+        int maxClass = -1;
+        for (int i = 0; i < fl.Partitions; i++) {
+            int cls = (int)reader.ReadBitsStrict(4);
+            fl.PartitionClassList[i] = cls;
+            if (cls > maxClass) {
+                maxClass = cls;
+            }
+        }
+
+        int numClasses = maxClass + 1;
+        fl.ClassDimensions = new int[numClasses];
+        fl.ClassSubclasses = new int[numClasses];
+        fl.ClassMasterbooks = new int[numClasses];
+        fl.SubclassBooks = new int[numClasses][];
+
+        for (int c = 0; c < numClasses; c++) {
+            fl.ClassDimensions[c] = (int)reader.ReadBitsStrict(3) + 1;
+            int subBits = (int)reader.ReadBitsStrict(2);
+            fl.ClassSubclasses[c] = subBits;
+            if (subBits != 0) {
+                int mb = (int)reader.ReadBitsStrict(8);
+                if (mb >= codebookCount) {
+                    throw new FormatException("Vorbis Floor 1 masterbook index out of range.");
+                }
+                fl.ClassMasterbooks[c] = mb;
+            }
+            int subCount = 1 << subBits;
+            int[] books = new int[subCount];
+            for (int s = 0; s < subCount; s++) {
+                int b = (int)reader.ReadBitsStrict(8) - 1;
+                if (b >= codebookCount) {
+                    throw new FormatException("Vorbis Floor 1 subclass book index out of range.");
+                }
+                books[s] = b;
+            }
+            fl.SubclassBooks[c] = books;
+        }
+
+        fl.Multiplier = (int)reader.ReadBitsStrict(2) + 1;
+        fl.RangeBits = (int)reader.ReadBitsStrict(4);
+
+        int[] xTmp = new int[65];
+        xTmp[0] = 0;
+        xTmp[1] = 1 << fl.RangeBits;
+        int values = 2;
+        for (int i = 0; i < fl.Partitions; i++) {
+            int cdim = fl.ClassDimensions[fl.PartitionClassList[i]];
+            if (values + cdim > 65) {
+                throw new FormatException("Vorbis Floor 1 X-list exceeds 65 points.");
+            }
+            for (int j = 0; j < cdim; j++) {
+                xTmp[values] = (int)reader.ReadBitsStrict(fl.RangeBits);
+                values = values + 1;
+            }
+        }
+
+        fl.Values = values;
+        fl.XList = new int[values];
+        fl.LowNeighbor = new int[values];
+        fl.HighNeighbor = new int[values];
+        fl.SortedOrder = new int[values];
+        for (int i = 0; i < values; i++) {
+            fl.XList[i] = xTmp[i];
+            fl.SortedOrder[i] = i;
+        }
+
+        // Precompute low_neighbor and high_neighbor for i = 2..values-1.
+        for (int i = 2; i < values; i++) {
+            int xi = fl.XList[i];
+            int loIdx = 0;
+            int hiIdx = 1;
+            int loVal = -1;
+            int hiVal = 1 << 30;
+            for (int j = 0; j < i; j++) {
+                int xj = fl.XList[j];
+                if (xj < xi && xj > loVal) {
+                    loVal = xj;
+                    loIdx = j;
+                }
+                if (xj > xi && xj < hiVal) {
+                    hiVal = xj;
+                    hiIdx = j;
+                }
+            }
+            fl.LowNeighbor[i] = loIdx;
+            fl.HighNeighbor[i] = hiIdx;
+        }
+
+        // Sort indices by XList ascending (insertion sort, values <= 65).
+        for (int i = 1; i < values; i++) {
+            int key = fl.SortedOrder[i];
+            int keyX = fl.XList[key];
+            int j = i - 1;
+            while (j >= 0 && fl.XList[fl.SortedOrder[j]] > keyX) {
+                fl.SortedOrder[j + 1] = fl.SortedOrder[j];
+                j = j - 1;
+            }
+            fl.SortedOrder[j + 1] = key;
+        }
+
+        return fl;
+    }
+
+    // Decodes Floor 0 or Floor 1 packet data and synthesizes curve into floorBuf[0..n2-1].
+    // Returns true if channel is active (has residue), false if unused/silent.
+    public bool DecodeAndSynthesize(
+        VorbisBitReader reader,
+        VorbisCodebook[] codebooks,
+        float[] floorBuf,
+        int n2,
+        int[] finalYScratch,
+        bool[] step2Scratch,
+        float[] lspScratch) {
+        if (this.FloorType == 1) {
+            return this.DecodeFloor1(reader, codebooks, floorBuf, n2, finalYScratch, step2Scratch);
+        }
+        return this.DecodeFloor0(reader, codebooks, floorBuf, n2, lspScratch);
+    }
+
+    bool DecodeFloor1(
+        VorbisBitReader reader,
+        VorbisCodebook[] codebooks,
+        float[] floorBuf,
+        int n2,
+        int[] finalY,
+        bool[] step2Flag) {
+        uint nonzero = reader.ReadBits(1);
+        if (reader.Eop || nonzero == 0U) {
+            return false;
+        }
+
+        int range = 256;
+        if (this.Multiplier == 2) { range = 128; }
+        else if (this.Multiplier == 3) { range = 86; }
+        else if (this.Multiplier == 4) { range = 64; }
+
+        int rangeBits = VorbisCodebook.Ilog(range - 1);
+        finalY[0] = (int)reader.ReadBits(rangeBits);
+        finalY[1] = (int)reader.ReadBits(rangeBits);
+        if (reader.Eop) {
+            return false;
+        }
+
+        int offset = 2;
+        for (int p = 0; p < this.Partitions; p++) {
+            int cls = this.PartitionClassList[p];
+            int cdim = this.ClassDimensions[cls];
+            int cbits = this.ClassSubclasses[cls];
+            int csub = (1 << cbits) - 1;
+            int cval = 0;
+            if (cbits > 0) {
+                cval = codebooks[this.ClassMasterbooks[cls]].DecodeSymbol(reader);
+                if (cval < 0 || reader.Eop) {
+                    return false;
+                }
+            }
+            int[] subBooks = this.SubclassBooks[cls];
+            for (int j = 0; j < cdim; j++) {
+                int bookIdx = subBooks[cval & csub];
+                cval = cval >> cbits;
+                if (bookIdx >= 0) {
+                    int sym = codebooks[bookIdx].DecodeSymbol(reader);
+                    if (sym < 0 || reader.Eop) {
+                        return false;
+                    }
+                    finalY[offset + j] = sym;
+                } else {
+                    finalY[offset + j] = 0;
+                }
+            }
+            offset = offset + cdim;
+        }
+
+        // Step 1: amplitude value decoding from predicted neighbors.
+        int values = this.Values;
+        step2Flag[0] = true;
+        step2Flag[1] = true;
+        for (int i = 2; i < values; i++) {
+            int lo = this.LowNeighbor[i];
+            int hi = this.HighNeighbor[i];
+            int predicted = VorbisFloor.RenderPoint(
+                this.XList[lo], finalY[lo], this.XList[hi], finalY[hi], this.XList[i]);
+            int val = finalY[i];
+            int highroom = range - predicted;
+            int lowroom = predicted;
+            int room = (highroom < lowroom ? highroom : lowroom) * 2;
+            if (val != 0) {
+                step2Flag[lo] = true;
+                step2Flag[hi] = true;
+                step2Flag[i] = true;
+                if (val >= room) {
+                    if (highroom > lowroom) {
+                        finalY[i] = val - lowroom + predicted;
+                    } else {
+                        finalY[i] = predicted - val + highroom - 1;
+                    }
+                } else {
+                    if ((val & 1) != 0) {
+                        finalY[i] = predicted - ((val + 1) >> 1);
+                    } else {
+                        finalY[i] = predicted + (val >> 1);
+                    }
+                }
+            } else {
+                step2Flag[i] = false;
+                finalY[i] = predicted;
+            }
+        }
+
+        // Step 2: piecewise-linear dB curve synthesis.
+        int mult = this.Multiplier;
+        int hx = 0;
+        int lx = 0;
+        int ly = finalY[0] * mult;
+        for (int i = 1; i < values; i++) {
+            int idx = this.SortedOrder[i];
+            if (step2Flag[idx]) {
+                int hy = finalY[idx] * mult;
+                hx = this.XList[idx];
+                VorbisFloor.RenderLine(lx, ly, hx, hy, floorBuf, n2);
+                lx = hx;
+                ly = hy;
+            }
+        }
+        if (hx < n2) {
+            float tailVal = VorbisFloor.floor1FromDb[VorbisFloor.Clamp255(ly)];
+            for (int x = hx; x < n2; x++) {
+                floorBuf[x] = tailVal;
+            }
+        }
+        return true;
+    }
+
+    bool DecodeFloor0(
+        VorbisBitReader reader,
+        VorbisCodebook[] codebooks,
+        float[] floorBuf,
+        int n2,
+        float[] coeff) {
+        uint amp = reader.ReadBits(this.AmplitudeBits);
+        if (reader.Eop || amp == 0U) {
+            return false;
+        }
+        int bookNum = (int)reader.ReadBits(VorbisCodebook.Ilog(this.NumberOfBooks));
+        if (reader.Eop || bookNum >= this.NumberOfBooks) {
+            return false;
+        }
+        VorbisCodebook book = codebooks[this.BookList[bookNum]];
+        int order = this.Order;
+        float last = 0.0f;
+        int pos = 0;
+        while (pos < order) {
+            if (!book.DecodeVqCopy(reader, coeff, pos, order)) {
+                return false;
+            }
+            int end = pos + book.Dimensions;
+            if (end > order) {
+                end = order;
+            }
+            for (int k = pos; k < end; k++) {
+                coeff[k] = coeff[k] + last;
+            }
+            last = coeff[end - 1];
+            pos = end;
+        }
+
+        double maxAmp = (double)((1 << this.AmplitudeBits) - 1);
+        double ampScale = ((double)amp * (double)this.AmplitudeOffset) / maxAmp;
+        double barkDenom = VorbisFloor.Bark(0.5 * (double)this.Rate);
+        double barkScale = (double)this.BarkMapSize / barkDenom;
+        double pi = 3.14159265358979323846;
+
+        for (int i = 0; i < n2; i++) {
+            int mapVal = (int)Math.Floor(VorbisFloor.Bark(((double)this.Rate * (double)i) / (2.0 * (double)n2)) * barkScale);
+            if (mapVal >= this.BarkMapSize) {
+                mapVal = this.BarkMapSize - 1;
+            }
+            if (mapVal < 0) {
+                mapVal = 0;
+            }
+            double w = pi * (double)mapVal / (double)this.BarkMapSize;
+            double cosW = Math.Cos(w);
+            double p = 0.5;
+            double q = 0.5;
+            if ((order & 1) != 0) {
+                p = 0.25 * (1.0 - cosW * cosW);
+                q = 0.25;
+                int half = (order - 1) >> 1;
+                for (int j = 0; j < half; j++) {
+                    double dp = Math.Cos((double)coeff[2 * j + 1]) - cosW;
+                    p = p * 4.0 * dp * dp;
+                }
+                for (int j = 0; j <= half; j++) {
+                    double dq = Math.Cos((double)coeff[2 * j]) - cosW;
+                    q = q * 4.0 * dq * dq;
+                }
+            } else {
+                p = 0.5 * (1.0 - cosW);
+                q = 0.5 * (1.0 + cosW);
+                int half = order >> 1;
+                for (int j = 0; j < half; j++) {
+                    double dp = Math.Cos((double)coeff[2 * j + 1]) - cosW;
+                    double dq = Math.Cos((double)coeff[2 * j]) - cosW;
+                    p = p * 4.0 * dp * dp;
+                    q = q * 4.0 * dq * dq;
+                }
+            }
+            double linearFloor = Math.Exp(0.11512925 * (ampScale / Math.Sqrt(p + q) - (double)this.AmplitudeOffset));
+            floorBuf[i] = (float)linearFloor;
+        }
+        return true;
+    }
+}
+
+// Vorbis I Residue types 0, 1, and 2 configuration & decoder.
+internal class VorbisResidue {
+    public int ResidueType;
+    public int Begin;
+    public int End;
+    public int PartitionSize;
+    public int Classifications;
+    public int Classbook;
+    public int[] Cascade;
+    public int[] Books; // [Classifications * 8], -1 = unused
+
+    public static VorbisResidue Parse(VorbisBitReader reader, int codebookCount) {
+        VorbisResidue r = new VorbisResidue();
+        r.ResidueType = (int)reader.ReadBitsStrict(16);
+        if (r.ResidueType < 0 || r.ResidueType > 2) {
+            throw new FormatException("Unsupported Vorbis residue type.");
+        }
+        r.Begin = (int)reader.ReadBitsStrict(24);
+        r.End = (int)reader.ReadBitsStrict(24);
+        r.PartitionSize = (int)reader.ReadBitsStrict(24) + 1;
+        r.Classifications = (int)reader.ReadBitsStrict(6) + 1;
+        r.Classbook = (int)reader.ReadBitsStrict(8);
+        if (r.Classbook >= codebookCount) {
+            throw new FormatException("Vorbis residue classbook index out of range.");
+        }
+
+        r.Cascade = new int[r.Classifications];
+        for (int i = 0; i < r.Classifications; i++) {
+            int lowBits = (int)reader.ReadBitsStrict(3);
+            int bitFlag = (int)reader.ReadBitsStrict(1);
+            int highBits = bitFlag != 0 ? (int)reader.ReadBitsStrict(5) : 0;
+            r.Cascade[i] = (highBits << 3) | lowBits;
+        }
+
+        r.Books = new int[r.Classifications * 8];
+        for (int i = 0; i < r.Classifications; i++) {
+            int mask = r.Cascade[i];
+            for (int j = 0; j < 8; j++) {
+                if ((mask & (1 << j)) != 0) {
+                    int b = (int)reader.ReadBitsStrict(8);
+                    if (b >= codebookCount) {
+                        throw new FormatException("Vorbis residue stage book index out of range.");
+                    }
+                    r.Books[i * 8 + j] = b;
+                } else {
+                    r.Books[i * 8 + j] = -1;
+                }
+            }
+        }
+        return r;
+    }
+
+    public void Decode(
+        VorbisBitReader reader,
+        VorbisCodebook[] codebooks,
+        float[][] channelBuffers,
+        int[] chIndices,
+        bool[] doNotDecode,
+        int chCount,
+        int n2,
+        float[] flatScratch,
+        int[] classScratch) {
+        if (chCount <= 0) {
+            return;
+        }
+        bool anyActive = false;
+        for (int c = 0; c < chCount; c++) {
+            if (!doNotDecode[c]) {
+                anyActive = true;
+                break;
+            }
+        }
+        if (!anyActive) {
+            return;
+        }
+
+        if (this.ResidueType == 2) {
+            int flatLen = n2 * chCount;
+            NativeMemory.Fill((nint)flatScratch, 0, flatLen * 4);
+            this.DecodeType01Single(reader, codebooks, flatScratch, flatLen, classScratch, false);
+            for (int i = 0; i < n2; i++) {
+                int baseIdx = i * chCount;
+                for (int c = 0; c < chCount; c++) {
+                    if (!doNotDecode[c]) {
+                        channelBuffers[chIndices[c]][i] = flatScratch[baseIdx + c];
+                    }
+                }
+            }
+            return;
+        }
+
+        int actualSize = n2;
+        int limitBegin = this.Begin < actualSize ? this.Begin : actualSize;
+        int limitEnd = this.End < actualSize ? this.End : actualSize;
+        int nToRead = limitEnd - limitBegin;
+        if (nToRead <= 0) {
+            return;
+        }
+        int partSize = this.PartitionSize;
+        int partVals = nToRead / partSize;
+        if (partVals <= 0) {
+            return;
+        }
+
+        VorbisCodebook classbook = codebooks[this.Classbook];
+        int classwords = classbook.Dimensions;
+        if (classwords <= 0) {
+            return;
+        }
+        int classCount = this.Classifications;
+        bool isType0 = this.ResidueType == 0;
+
+        for (int pass = 0; pass < 8; pass++) {
+            int pCount = 0;
+            while (pCount < partVals) {
+                if (pass == 0) {
+                    for (int j = 0; j < chCount; j++) {
+                        if (doNotDecode[j]) {
+                            continue;
+                        }
+                        int temp = classbook.DecodeSymbol(reader);
+                        if (temp < 0 || reader.Eop) {
+                            return;
+                        }
+                        int rowBase = j * partVals;
+                        for (int i = classwords - 1; i >= 0; i--) {
+                            if (pCount + i < partVals) {
+                                classScratch[rowBase + pCount + i] = temp % classCount;
+                            }
+                            temp = temp / classCount;
+                        }
+                    }
+                }
+
+                for (int i = 0; i < classwords && pCount < partVals; i++) {
+                    for (int j = 0; j < chCount; j++) {
+                        if (doNotDecode[j]) {
+                            continue;
+                        }
+                        int vqClass = classScratch[j * partVals + pCount];
+                        int bookIdx = this.Books[vqClass * 8 + pass];
+                        if (bookIdx < 0) {
+                            continue;
+                        }
+                        VorbisCodebook vqBook = codebooks[bookIdx];
+                        int offset = limitBegin + pCount * partSize;
+                        float[] dst = channelBuffers[chIndices[j]];
+                        if (!this.DecodePartition(reader, vqBook, dst, offset, partSize, actualSize, isType0)) {
+                            return;
+                        }
+                    }
+                    pCount = pCount + 1;
+                }
+            }
+        }
+    }
+
+    void DecodeType01Single(
+        VorbisBitReader reader,
+        VorbisCodebook[] codebooks,
+        float[] dst,
+        int actualSize,
+        int[] classScratch,
+        bool isType0) {
+        int limitBegin = this.Begin < actualSize ? this.Begin : actualSize;
+        int limitEnd = this.End < actualSize ? this.End : actualSize;
+        int nToRead = limitEnd - limitBegin;
+        if (nToRead <= 0) {
+            return;
+        }
+        int partSize = this.PartitionSize;
+        int partVals = nToRead / partSize;
+        if (partVals <= 0) {
+            return;
+        }
+
+        VorbisCodebook classbook = codebooks[this.Classbook];
+        int classwords = classbook.Dimensions;
+        if (classwords <= 0) {
+            return;
+        }
+        int classCount = this.Classifications;
+
+        for (int pass = 0; pass < 8; pass++) {
+            int pCount = 0;
+            while (pCount < partVals) {
+                if (pass == 0) {
+                    int temp = classbook.DecodeSymbol(reader);
+                    if (temp < 0 || reader.Eop) {
+                        return;
+                    }
+                    for (int i = classwords - 1; i >= 0; i--) {
+                        if (pCount + i < partVals) {
+                            classScratch[pCount + i] = temp % classCount;
+                        }
+                        temp = temp / classCount;
+                    }
+                }
+
+                for (int i = 0; i < classwords && pCount < partVals; i++) {
+                    int vqClass = classScratch[pCount];
+                    int bookIdx = this.Books[vqClass * 8 + pass];
+                    if (bookIdx >= 0) {
+                        VorbisCodebook vqBook = codebooks[bookIdx];
+                        int offset = limitBegin + pCount * partSize;
+                        if (!this.DecodePartition(reader, vqBook, dst, offset, partSize, actualSize, isType0)) {
+                            return;
+                        }
+                    }
+                    pCount = pCount + 1;
+                }
+            }
+        }
+    }
+
+    bool DecodePartition(
+        VorbisBitReader reader,
+        VorbisCodebook vqBook,
+        float[] dst,
+        int offset,
+        int partSize,
+        int limit,
+        bool isType0) {
+        int dim = vqBook.Dimensions;
+        if (dim <= 0) {
+            return false;
+        }
+        if (isType0) {
+            int step = partSize / dim;
+            for (int k = 0; k < step; k++) {
+                if (!vqBook.DecodeVqAddStrided(reader, dst, offset + k, step, limit)) {
+                    return false;
+                }
+            }
+        } else {
+            int k = 0;
+            while (k < partSize) {
+                if (!vqBook.DecodeVqAddSeq(reader, dst, offset + k, limit)) {
+                    return false;
+                }
+                k = k + dim;
+            }
+        }
+        return true;
+    }
+}
+
+// Vorbis I channel mapping configuration.
+internal class VorbisMapping {
+    public int Submaps;
+    public int CouplingSteps;
+    public int[] Magnitude;
+    public int[] Angle;
+    public int[] Mux;
+    public int[] SubmapFloor;
+    public int[] SubmapResidue;
+
+    public static VorbisMapping Parse(VorbisBitReader reader, int channels, int floorCount, int residueCount) {
+        int mappingType = (int)reader.ReadBitsStrict(16);
+        if (mappingType != 0) {
+            throw new FormatException("Unsupported Vorbis mapping type.");
+        }
+        VorbisMapping m = new VorbisMapping();
+        if (reader.ReadBitsStrict(1) != 0U) {
+            m.Submaps = (int)reader.ReadBitsStrict(4) + 1;
+        } else {
+            m.Submaps = 1;
+        }
+
+        if (reader.ReadBitsStrict(1) != 0U) {
+            m.CouplingSteps = (int)reader.ReadBitsStrict(8) + 1;
+            m.Magnitude = new int[m.CouplingSteps];
+            m.Angle = new int[m.CouplingSteps];
+            int chBits = VorbisCodebook.Ilog(channels - 1);
+            for (int i = 0; i < m.CouplingSteps; i++) {
+                int mag = (int)reader.ReadBitsStrict(chBits);
+                int ang = (int)reader.ReadBitsStrict(chBits);
+                if (mag == ang || mag >= channels || ang >= channels) {
+                    throw new FormatException("Invalid Vorbis channel coupling pair.");
+                }
+                m.Magnitude[i] = mag;
+                m.Angle[i] = ang;
+            }
+        } else {
+            m.CouplingSteps = 0;
+            m.Magnitude = new int[0];
+            m.Angle = new int[0];
+        }
+
+        uint reserved = reader.ReadBitsStrict(2);
+        if (reserved != 0U) {
+            throw new FormatException("Non-zero reserved bits in Vorbis mapping.");
+        }
+
+        m.Mux = new int[channels];
+        if (m.Submaps > 1) {
+            for (int c = 0; c < channels; c++) {
+                int sm = (int)reader.ReadBitsStrict(4);
+                if (sm >= m.Submaps) {
+                    throw new FormatException("Vorbis mapping mux submap index out of range.");
+                }
+                m.Mux[c] = sm;
+            }
+        }
+
+        m.SubmapFloor = new int[m.Submaps];
+        m.SubmapResidue = new int[m.Submaps];
+        for (int s = 0; s < m.Submaps; s++) {
+            reader.ReadBitsStrict(8); // Unused time configuration placeholder.
+            int fl = (int)reader.ReadBitsStrict(8);
+            int rs = (int)reader.ReadBitsStrict(8);
+            if (fl >= floorCount || rs >= residueCount) {
+                throw new FormatException("Vorbis submap floor or residue index out of range.");
+            }
+            m.SubmapFloor[s] = fl;
+            m.SubmapResidue[s] = rs;
+        }
+        return m;
+    }
+}
+
+// Vorbis I audio packet mode configuration.
+internal class VorbisMode {
+    public int BlockFlag;
+    public int WindowType;
+    public int TransformType;
+    public int Mapping;
+
+    public static VorbisMode Parse(VorbisBitReader reader, int mappingCount) {
+        VorbisMode mode = new VorbisMode();
+        mode.BlockFlag = (int)reader.ReadBitsStrict(1);
+        mode.WindowType = (int)reader.ReadBitsStrict(16);
+        mode.TransformType = (int)reader.ReadBitsStrict(16);
+        mode.Mapping = (int)reader.ReadBitsStrict(8);
+        if (mode.WindowType != 0 || mode.TransformType != 0) {
+            throw new FormatException("Unsupported Vorbis mode window or transform type.");
+        }
+        if (mode.Mapping >= mappingCount) {
+            throw new FormatException("Vorbis mode mapping index out of range.");
+        }
+        return mode;
+    }
+}
+
+// Fast O(N log N) Vorbis I Inverse MDCT via N/4-point radix-2 complex FFT.
+// Computes y[n] = sum_{k=0}^{N/2-1} X[k] * cos(2*pi/N * (n + 0.5 + N/4) * (k + 0.5))
+// for power-of-two block sizes N in 64..8192.
+internal class VorbisImdct {
+    int n;
+    int halfN;
+    int quarterN;
+    int logQ;
+
+    double[] twiddleCos;
+    double[] twiddleSin;
+    double[] fftCos;
+    double[] fftSin;
+    int[] bitRev;
+
+    // Reusable work buffers (zero allocation per frame).
+    double[] fftRe;
+    double[] fftIm;
+    double[] dct4;
+
+    public VorbisImdct(int blockSize) {
+        this.n = blockSize;
+        this.halfN = blockSize >> 1;
+        this.quarterN = blockSize >> 2;
+
+        int q = this.quarterN;
+        int lg = 0;
+        int t = q;
+        while (t > 1) {
+            lg = lg + 1;
+            t = t >> 1;
+        }
+        this.logQ = lg;
+
+        double pi = 3.14159265358979323846;
+        double twoPiOverN = (2.0 * pi) / (double)blockSize;
+
+        this.twiddleCos = new double[q];
+        this.twiddleSin = new double[q];
+        for (int k = 0; k < q; k++) {
+            double angle = twoPiOverN * ((double)k + 0.125);
+            this.twiddleCos[k] = Math.Cos(angle);
+            this.twiddleSin[k] = Math.Sin(angle);
+        }
+
+        // Precompute positive-angle (+2*pi*k/q) FFT twiddle factors for radix-2 stages.
+        int halfQ = q >> 1;
+        this.fftCos = new double[halfQ];
+        this.fftSin = new double[halfQ];
+        double twoPiOverQ = (2.0 * pi) / (double)q;
+        for (int k = 0; k < halfQ; k++) {
+            double angle = twoPiOverQ * (double)k;
+            this.fftCos[k] = Math.Cos(angle);
+            this.fftSin[k] = Math.Sin(angle);
+        }
+
+        this.bitRev = new int[q];
+        for (int i = 0; i < q; i++) {
+            int rev = 0;
+            int v = i;
+            for (int b = 0; b < lg; b++) {
+                rev = (rev << 1) | (v & 1);
+                v = v >> 1;
+            }
+            this.bitRev[i] = rev;
+        }
+
+        this.fftRe = new double[q];
+        this.fftIm = new double[q];
+        this.dct4 = new double[this.halfN];
+    }
+
+    public void Inverse(float[] spectrum, float[] timeOut) {
+        int q = this.quarterN;
+        int m = this.halfN;
+        double[] twC = this.twiddleCos;
+        double[] twS = this.twiddleSin;
+        double[] re = this.fftRe;
+        double[] im = this.fftIm;
+        int[] rev = this.bitRev;
+
+        // 1. Pre-twiddle and bit-reverse scatter into Q-point complex FFT buffer.
+        // a[p] = (X[2p] - i * X[M - 1 - 2p]) * exp(+i * 2*pi/N * (p + 1/8)).
+        for (int p = 0; p < q; p++) {
+            double xr = (double)spectrum[2 * p];
+            double xi = -(double)spectrum[m - 1 - 2 * p];
+            double c = twC[p];
+            double s = twS[p];
+            int dst = rev[p];
+            re[dst] = xr * c - xi * s;
+            im[dst] = xr * s + xi * c;
+        }
+
+        // 2. Iterative radix-2 complex FFT of length Q with exp(+i * 2*pi * p * k / Q).
+        double[] fCos = this.fftCos;
+        double[] fSin = this.fftSin;
+        int halfLen = 1;
+        int step = q >> 1;
+        while (halfLen < q) {
+            int fullLen = halfLen << 1;
+            for (int start = 0; start < q; start = start + fullLen) {
+                int twIdx = 0;
+                for (int j = 0; j < halfLen; j++) {
+                    int u = start + j;
+                    int v = u + halfLen;
+                    double wc = fCos[twIdx];
+                    double ws = fSin[twIdx];
+                    double vr = re[v] * wc - im[v] * ws;
+                    double vi = re[v] * ws + im[v] * wc;
+                    double ur = re[u];
+                    double ui = im[u];
+                    re[u] = ur + vr;
+                    im[u] = ui + vi;
+                    re[v] = ur - vr;
+                    im[v] = ui - vi;
+                    twIdx = twIdx + step;
+                }
+            }
+            halfLen = fullLen;
+            step = step >> 1;
+        }
+
+        // 3. Post-twiddle to obtain Type-IV DCT u[0..M-1].
+        double[] uBuf = this.dct4;
+        for (int k = 0; k < q; k++) {
+            double br = re[k];
+            double bi = im[k];
+            double c = twC[k];
+            double s = twS[k];
+            double zr = br * c - bi * s;
+            double zi = br * s + bi * c;
+            uBuf[2 * k] = zr;
+            uBuf[m - 1 - 2 * k] = zi;
+        }
+
+        // 4. Unfold 4 symmetric/anti-symmetric quarters into N time-domain samples.
+        int q2 = m;
+        int q3 = m + q;
+        for (int i = 0; i < q; i++) {
+            timeOut[i] = (float)uBuf[q + i];
+            timeOut[q + i] = (float)(-uBuf[m - 1 - i]);
+            timeOut[q2 + i] = (float)(-uBuf[q - 1 - i]);
+            timeOut[q3 + i] = (float)(-uBuf[i]);
+        }
+    }
+}
+
+// Complete Vorbis I decoder instance (headers + audio packets + overlap-add + granule trim).
+internal class VorbisDecoder {
+    int channels;
+    int sampleRate;
+    int blockSize0;
+    int blockSize1;
+
+    VorbisCodebook[] codebooks;
+    VorbisFloor[] floors;
+    VorbisResidue[] residues;
+    VorbisMapping[] mappings;
+    VorbisMode[] modes;
+    int modeBits;
+
+    VorbisImdct imdct0;
+    VorbisImdct imdct1;
+    float[] window0;
+    float[] window1;
+
+    // Reusable per-channel frame buffers.
+    float[][] floorBufs;
+    float[][] residueBufs;
+    float[][] timeBufs;
+    float[][] prevRight;
+    bool[] noResidue;
+    int[] chIndicesScratch;
+    bool[] doNotDecodeScratch;
+    float[] flatResidueScratch;
+    int[] classScratch;
+    int[] floor1YScratch;
+    bool[] floor1Step2Scratch;
+    float[] floor0LspScratch;
+
+    bool hasPrevBlock;
+    int prevBlockSize;
+
+    public int Channels {
+        get { return this.channels; }
+    }
+
+    public int SampleRate {
+        get { return this.sampleRate; }
+    }
+
+    static float[] BuildHalfWindow(int halfN) {
+        float[] w = new float[halfN];
+        double piHalf = 1.57079632679489661923;
+        for (int i = 0; i < halfN; i++) {
+            double s = Math.Sin(((double)i + 0.5) / (double)halfN * piHalf);
+            w[i] = (float)Math.Sin(piHalf * s * s);
+        }
+        return w;
+    }
+
+    static void VerifyVorbisSignature(VorbisBitReader reader, int expectedType) {
+        int pktType = (int)reader.ReadBitsStrict(8);
+        if (pktType != expectedType) {
+            throw new FormatException("Unexpected Vorbis header packet type.");
+        }
+        uint b0 = reader.ReadBitsStrict(8);
+        uint b1 = reader.ReadBitsStrict(8);
+        uint b2 = reader.ReadBitsStrict(8);
+        uint b3 = reader.ReadBitsStrict(8);
+        uint b4 = reader.ReadBitsStrict(8);
+        uint b5 = reader.ReadBitsStrict(8);
+        if (b0 != 118U || b1 != 111U || b2 != 114U || b3 != 98U || b4 != 105U || b5 != 115U) {
+            throw new FormatException("Invalid Vorbis header signature (expected 'vorbis').");
+        }
+    }
+
+    void ParseIdentHeader(OggPacket pkt) {
+        VorbisBitReader reader = new VorbisBitReader(pkt.Data, pkt.Length);
+        VorbisDecoder.VerifyVorbisSignature(reader, 1);
+
+        uint version = reader.ReadBitsStrict(32);
+        if (version != 0U) {
+            throw new FormatException("Unsupported Vorbis version (expected 0).");
+        }
+        int ch = (int)reader.ReadBitsStrict(8);
+        int sr = (int)reader.ReadBitsStrict(32);
+        if (ch < 1 || ch > AudioClip.MaxChannels) {
+            throw new FormatException("Vorbis channel count out of supported range (1..8).");
+        }
+        if (sr < AudioClip.MinSampleRate || sr > AudioClip.MaxSampleRate) {
+            throw new FormatException("Vorbis sample rate out of supported range.");
+        }
+
+        // Skip bitrate_maximum, bitrate_nominal, bitrate_minimum.
+        reader.ReadBitsStrict(32);
+        reader.ReadBitsStrict(32);
+        reader.ReadBitsStrict(32);
+
+        int bs0Exp = (int)reader.ReadBitsStrict(4);
+        int bs1Exp = (int)reader.ReadBitsStrict(4);
+        if (bs0Exp < 6 || bs0Exp > 13 || bs1Exp < 6 || bs1Exp > 13 || bs0Exp > bs1Exp) {
+            throw new FormatException("Vorbis block sizes out of valid specification range (64..8192).");
+        }
+        uint framing = reader.ReadBitsStrict(1);
+        if (framing != 1U) {
+            throw new FormatException("Vorbis identification header framing bit is zero.");
+        }
+
+        this.channels = ch;
+        this.sampleRate = sr;
+        this.blockSize0 = 1 << bs0Exp;
+        this.blockSize1 = 1 << bs1Exp;
+    }
+
+    void ParseCommentHeader(OggPacket pkt) {
+        VorbisBitReader reader = new VorbisBitReader(pkt.Data, pkt.Length);
+        VorbisDecoder.VerifyVorbisSignature(reader, 3);
+        uint vendorLen = reader.ReadBitsStrict(32);
+        if (vendorLen > (uint)pkt.Length) {
+            throw new FormatException("Vorbis comment vendor length exceeds packet bounds.");
+        }
+        reader.SkipBytesStrict((int)vendorLen);
+        uint userCount = reader.ReadBitsStrict(32);
+        if (userCount > 65536U) {
+            throw new FormatException("Vorbis comment list count out of range.");
+        }
+        for (uint i = 0U; i < userCount; i++) {
+            uint len = reader.ReadBitsStrict(32);
+            if (len > (uint)pkt.Length) {
+                throw new FormatException("Vorbis user comment length exceeds packet bounds.");
+            }
+            reader.SkipBytesStrict((int)len);
+        }
+        uint framing = reader.ReadBitsStrict(1);
+        if (framing != 1U) {
+            throw new FormatException("Vorbis comment header framing bit is zero.");
+        }
+    }
+
+    void ParseSetupHeader(OggPacket pkt) {
+        VorbisBitReader reader = new VorbisBitReader(pkt.Data, pkt.Length);
+        VorbisDecoder.VerifyVorbisSignature(reader, 5);
+
+        // 1. Codebooks.
+        int cbCount = (int)reader.ReadBitsStrict(8) + 1;
+        this.codebooks = new VorbisCodebook[cbCount];
+        for (int i = 0; i < cbCount; i++) {
+            this.codebooks[i] = VorbisCodebook.Parse(reader);
+        }
+
+        // 2. Time domain transforms (placeholder zeros).
+        int timeCount = (int)reader.ReadBitsStrict(6) + 1;
+        for (int i = 0; i < timeCount; i++) {
+            uint zero = reader.ReadBitsStrict(16);
+            if (zero != 0U) {
+                throw new FormatException("Non-zero Vorbis time domain transform placeholder.");
+            }
+        }
+
+        // 3. Floors.
+        int floorCount = (int)reader.ReadBitsStrict(6) + 1;
+        this.floors = new VorbisFloor[floorCount];
+        for (int i = 0; i < floorCount; i++) {
+            this.floors[i] = VorbisFloor.Parse(reader, cbCount);
+        }
+
+        // 4. Residues.
+        int resCount = (int)reader.ReadBitsStrict(6) + 1;
+        this.residues = new VorbisResidue[resCount];
+        for (int i = 0; i < resCount; i++) {
+            this.residues[i] = VorbisResidue.Parse(reader, cbCount);
+        }
+
+        // 5. Mappings.
+        int mapCount = (int)reader.ReadBitsStrict(6) + 1;
+        this.mappings = new VorbisMapping[mapCount];
+        for (int i = 0; i < mapCount; i++) {
+            this.mappings[i] = VorbisMapping.Parse(reader, this.channels, floorCount, resCount);
+        }
+
+        // 6. Modes.
+        int modeCount = (int)reader.ReadBitsStrict(6) + 1;
+        this.modes = new VorbisMode[modeCount];
+        for (int i = 0; i < modeCount; i++) {
+            this.modes[i] = VorbisMode.Parse(reader, mapCount);
+        }
+        this.modeBits = VorbisCodebook.Ilog(modeCount - 1);
+
+        uint framing = reader.ReadBitsStrict(1);
+        if (framing != 1U) {
+            throw new FormatException("Vorbis setup header framing bit is zero.");
+        }
+
+        this.AllocateWorkBuffers();
+    }
+
+    void AllocateWorkBuffers() {
+        int ch = this.channels;
+        int n1 = this.blockSize1;
+        int n1Half = n1 >> 1;
+
+        this.imdct0 = new VorbisImdct(this.blockSize0);
+        this.imdct1 = this.blockSize1 == this.blockSize0 ? this.imdct0 : new VorbisImdct(this.blockSize1);
+        this.window0 = VorbisDecoder.BuildHalfWindow(this.blockSize0 >> 1);
+        this.window1 = this.blockSize1 == this.blockSize0 ? this.window0 : VorbisDecoder.BuildHalfWindow(n1Half);
+
+        this.floorBufs = new float[ch][];
+        this.residueBufs = new float[ch][];
+        this.timeBufs = new float[ch][];
+        this.prevRight = new float[ch][];
+        for (int c = 0; c < ch; c++) {
+            this.floorBufs[c] = new float[n1Half];
+            this.residueBufs[c] = new float[n1Half];
+            this.timeBufs[c] = new float[n1];
+            this.prevRight[c] = new float[n1Half];
+        }
+
+        this.noResidue = new bool[ch];
+        this.chIndicesScratch = new int[ch];
+        this.doNotDecodeScratch = new bool[ch];
+        this.flatResidueScratch = new float[ch * n1Half];
+        // Worst-case partition count is n1Half * ch (when partitionSize == 1).
+        this.classScratch = new int[ch * n1Half + 64];
+        this.floor1YScratch = new int[65];
+        this.floor1Step2Scratch = new bool[65];
+        this.floor0LspScratch = new float[256];
+        this.hasPrevBlock = false;
+        this.prevBlockSize = 0;
+    }
+
+    // Decodes a single Vorbis audio packet and appends overlapped PCM frames into output buffer.
+    // Returns the number of output frames emitted by this packet.
+    int DecodeAudioPacket(OggPacket pkt, ref float[] outPcm, ref int outWrittenFrames) {
+        if (pkt == null || pkt.Length <= 0) {
+            return 0;
+        }
+        VorbisBitReader reader = new VorbisBitReader(pkt.Data, pkt.Length);
+        uint pktType = reader.ReadBits(1);
+        if (reader.Eop || pktType != 0U) {
+            return 0;
+        }
+        int modeIdx = (int)reader.ReadBits(this.modeBits);
+        if (reader.Eop || modeIdx >= this.modes.Length) {
+            return 0;
+        }
+
+        VorbisMode mode = this.modes[modeIdx];
+        VorbisMapping mapping = this.mappings[mode.Mapping];
+        int n = mode.BlockFlag != 0 ? this.blockSize1 : this.blockSize0;
+        int n2 = n >> 1;
+
+        int prevWinFlag = 0;
+        int nextWinFlag = 0;
+        if (mode.BlockFlag != 0) {
+            prevWinFlag = (int)reader.ReadBits(1);
+            nextWinFlag = (int)reader.ReadBits(1);
+            if (reader.Eop) {
+                return 0;
+            }
+        }
+
+        int ch = this.channels;
+
+        // 1. Decode per-channel floor curves.
+        for (int c = 0; c < ch; c++) {
+            int submap = mapping.Mux[c];
+            VorbisFloor fl = this.floors[mapping.SubmapFloor[submap]];
+            bool active = fl.DecodeAndSynthesize(
+                reader,
+                this.codebooks,
+                this.floorBufs[c],
+                n2,
+                this.floor1YScratch,
+                this.floor1Step2Scratch,
+                this.floor0LspScratch);
+            this.noResidue[c] = !active;
+        }
+
+        // 2. Nonzero vector propagate across coupled pairs.
+        for (int i = 0; i < mapping.CouplingSteps; i++) {
+            int mag = mapping.Magnitude[i];
+            int ang = mapping.Angle[i];
+            if (!this.noResidue[mag] || !this.noResidue[ang]) {
+                this.noResidue[mag] = false;
+                this.noResidue[ang] = false;
+            }
+        }
+
+        // 3. Zero residue buffers and decode each submap's residue.
+        for (int c = 0; c < ch; c++) {
+            NativeMemory.Fill((nint)this.residueBufs[c], 0, n2 * 4);
+        }
+        for (int s = 0; s < mapping.Submaps; s++) {
+            int subChCount = 0;
+            for (int c = 0; c < ch; c++) {
+                if (mapping.Mux[c] == s) {
+                    this.chIndicesScratch[subChCount] = c;
+                    this.doNotDecodeScratch[subChCount] = this.noResidue[c];
+                    subChCount = subChCount + 1;
+                }
+            }
+            VorbisResidue res = this.residues[mapping.SubmapResidue[s]];
+            res.Decode(
+                reader,
+                this.codebooks,
+                this.residueBufs,
+                this.chIndicesScratch,
+                this.doNotDecodeScratch,
+                subChCount,
+                n2,
+                this.flatResidueScratch,
+                this.classScratch);
+        }
+
+        // 4. Inverse channel coupling (in reverse order).
+        for (int i = mapping.CouplingSteps - 1; i >= 0; i--) {
+            float[] magBuf = this.residueBufs[mapping.Magnitude[i]];
+            float[] angBuf = this.residueBufs[mapping.Angle[i]];
+            for (int k = 0; k < n2; k++) {
+                float mVal = magBuf[k];
+                float aVal = angBuf[k];
+                if (mVal > 0.0f) {
+                    if (aVal > 0.0f) {
+                        angBuf[k] = mVal - aVal;
+                    } else {
+                        angBuf[k] = mVal;
+                        magBuf[k] = mVal + aVal;
+                    }
+                } else {
+                    if (aVal > 0.0f) {
+                        angBuf[k] = mVal + aVal;
+                    } else {
+                        angBuf[k] = mVal;
+                        magBuf[k] = mVal - aVal;
+                    }
+                }
+            }
+        }
+
+        // 5. Dot product (floor * residue) + IMDCT + windowing.
+        int leftStart = 0;
+        int leftEnd = n2;
+        int leftN = n2;
+        float[] leftWin = mode.BlockFlag != 0 ? this.window1 : this.window0;
+        if (mode.BlockFlag != 0 && prevWinFlag == 0) {
+            leftN = this.blockSize0 >> 1;
+            leftStart = (n >> 2) - (this.blockSize0 >> 2);
+            leftEnd = (n >> 2) + (this.blockSize0 >> 2);
+            leftWin = this.window0;
+        }
+
+        int rightStart = n2;
+        int rightEnd = n;
+        int rightN = n2;
+        float[] rightWin = mode.BlockFlag != 0 ? this.window1 : this.window0;
+        if (mode.BlockFlag != 0 && nextWinFlag == 0) {
+            rightN = this.blockSize0 >> 1;
+            rightStart = ((3 * n) >> 2) - (this.blockSize0 >> 2);
+            rightEnd = ((3 * n) >> 2) + (this.blockSize0 >> 2);
+            rightWin = this.window0;
+        }
+
+        VorbisImdct imdct = mode.BlockFlag != 0 ? this.imdct1 : this.imdct0;
+        for (int c = 0; c < ch; c++) {
+            float[] timeBuf = this.timeBufs[c];
+            if (this.noResidue[c]) {
+                NativeMemory.Fill((nint)timeBuf, 0, n * 4);
+                continue;
+            }
+            float[] resBuf = this.residueBufs[c];
+            float[] flBuf = this.floorBufs[c];
+            for (int k = 0; k < n2; k++) {
+                resBuf[k] = resBuf[k] * flBuf[k];
+            }
+            imdct.Inverse(resBuf, timeBuf);
+
+            // Apply Vorbis slope window.
+            for (int i = 0; i < leftStart; i++) {
+                timeBuf[i] = 0.0f;
+            }
+            for (int i = 0; i < leftN; i++) {
+                timeBuf[leftStart + i] = timeBuf[leftStart + i] * leftWin[i];
+            }
+            for (int i = 0; i < rightN; i++) {
+                timeBuf[rightStart + i] = timeBuf[rightStart + i] * rightWin[rightN - 1 - i];
+            }
+            for (int i = rightEnd; i < n; i++) {
+                timeBuf[i] = 0.0f;
+            }
+        }
+
+        // 6. Overlap-add with previous packet's saved right half.
+        int emitted = 0;
+        if (this.hasPrevBlock) {
+            int prevHalf = this.prevBlockSize >> 1;
+            int curHalf = n2;
+            emitted = (prevHalf + curHalf) >> 1;
+
+            long neededSamples = ((long)outWrittenFrames + (long)emitted) * (long)ch;
+            if (neededSamples > 2147483647L) {
+                throw new FormatException("Vorbis decoded sample count exceeds supported buffer limit.");
+            }
+            if ((int)neededSamples > outPcm.Length) {
+                long newCap = (long)outPcm.Length * 2L;
+                if (newCap < neededSamples) {
+                    newCap = neededSamples;
+                }
+                if (newCap > 2147483647L) {
+                    newCap = 2147483647L;
+                }
+                float[] grown = new float[(int)newCap];
+                int existingSamples = outWrittenFrames * ch;
+                if (existingSamples > 0) {
+                    NativeMemory.Copy((nint)grown, (nint)outPcm, existingSamples * 4);
+                }
+                outPcm = grown;
+            }
+
+            int dstBase = outWrittenFrames * ch;
+            if (prevHalf == curHalf) {
+                for (int c = 0; c < ch; c++) {
+                    float[] prev = this.prevRight[c];
+                    float[] cur = this.timeBufs[c];
+                    for (int i = 0; i < emitted; i++) {
+                        outPcm[dstBase + i * ch + c] = prev[i] + cur[i];
+                    }
+                }
+            } else if (prevHalf < curHalf) {
+                // Short -> Long transition.
+                int curOff = (curHalf - prevHalf) >> 1;
+                for (int c = 0; c < ch; c++) {
+                    float[] prev = this.prevRight[c];
+                    float[] cur = this.timeBufs[c];
+                    for (int i = 0; i < prevHalf; i++) {
+                        outPcm[dstBase + i * ch + c] = prev[i] + cur[curOff + i];
+                    }
+                    for (int i = prevHalf; i < emitted; i++) {
+                        outPcm[dstBase + i * ch + c] = cur[curOff + i];
+                    }
+                }
+            } else {
+                // Long -> Short transition.
+                int curOutOff = (prevHalf - curHalf) >> 1;
+                for (int c = 0; c < ch; c++) {
+                    float[] prev = this.prevRight[c];
+                    float[] cur = this.timeBufs[c];
+                    for (int i = 0; i < curOutOff; i++) {
+                        outPcm[dstBase + i * ch + c] = prev[i];
+                    }
+                    for (int i = 0; i < curHalf; i++) {
+                        outPcm[dstBase + (curOutOff + i) * ch + c] = prev[curOutOff + i] + cur[i];
+                    }
+                }
+            }
+            outWrittenFrames = outWrittenFrames + emitted;
+        }
+
+        // Save right half of current block for next overlap-add.
+        for (int c = 0; c < ch; c++) {
+            NativeMemory.Copy((nint)this.prevRight[c], (nint)this.timeBufs[c] + (nint)(n2 * 4), n2 * 4);
+        }
+        this.hasPrevBlock = true;
+        this.prevBlockSize = n;
+        return emitted;
+    }
+
+    public AudioClip DecodeStream(byte[] data) {
+        OggPageReader pageReader = new OggPageReader(data);
+
+        OggPacket identPkt = pageReader.NextPacket();
+        if (identPkt == null) {
+            throw new FormatException("No Vorbis identification header packet found in Ogg stream.");
+        }
+        this.ParseIdentHeader(identPkt);
+
+        OggPacket commentPkt = pageReader.NextPacket();
+        if (commentPkt == null) {
+            throw new FormatException("Missing Vorbis comment header packet.");
+        }
+        this.ParseCommentHeader(commentPkt);
+
+        OggPacket setupPkt = pageReader.NextPacket();
+        if (setupPkt == null) {
+            throw new FormatException("Missing Vorbis setup header packet.");
+        }
+        this.ParseSetupHeader(setupPkt);
+
+        int ch = this.channels;
+        float[] pcm = new float[this.sampleRate * ch];
+        int writtenFrames = 0;
+        bool seenFirstGranule = false;
+        long startSkipFrames = 0L;
+        long endGranule = -1L;
+
+        while (true) {
+            OggPacket pkt = pageReader.NextPacket();
+            if (pkt == null) {
+                break;
+            }
+            this.DecodeAudioPacket(pkt, ref pcm, ref writtenFrames);
+
+            if (pkt.HasGranule && pkt.GranulePos >= 0L) {
+                if (!seenFirstGranule) {
+                    seenFirstGranule = true;
+                    // Per Vorbis I spec §A.2: if the first non-EOS audio page has fewer
+                    // granule samples than decoded samples, discard the excess from the front.
+                    if (!pkt.IsEos && (long)writtenFrames > pkt.GranulePos) {
+                        startSkipFrames = (long)writtenFrames - pkt.GranulePos;
+                    }
+                }
+                if (pkt.IsEos) {
+                    endGranule = pkt.GranulePos;
+                }
+            }
+            if (pkt.IsEos) {
+                break;
+            }
+        }
+
+        int startFrame = (int)startSkipFrames;
+        if (startFrame < 0) {
+            startFrame = 0;
+        }
+        int finalFrames = writtenFrames - startFrame;
+        if (endGranule >= 0L && (long)finalFrames > endGranule) {
+            finalFrames = (int)endGranule;
+        }
+        if (finalFrames <= 0) {
+            throw new FormatException("Ogg Vorbis stream contains zero decoded audio frames.");
+        }
+
+        int totalSamples = finalFrames * ch;
+        float[] exact = new float[totalSamples];
+        NativeMemory.Copy(
+            (nint)exact,
+            (nint)pcm + (nint)((long)startFrame * (long)ch * 4L),
+            totalSamples * 4);
+        return new AudioClip(this.sampleRate, ch, exact);
+    }
+}
+
+// Public pure-Zan Ogg Vorbis I codec facade.
+public static class VorbisCodec {
+    // Returns true if the buffer starts with a valid OggS page containing a Vorbis identification header.
+    public static bool IsOggVorbis(byte[] data) {
+        if (data == null || data.Length < 35) {
+            return false;
+        }
+        if (data[0] != (byte)79 || data[1] != (byte)103 || data[2] != (byte)103 || data[3] != (byte)83) {
+            return false;
+        }
+        if (data[4] != (byte)0) {
+            return false;
+        }
+        int numSegments = (int)data[26];
+        int bodyOff = 27 + numSegments;
+        if (bodyOff + 7 > data.Length) {
+            return false;
+        }
+        return OggPageReader.IsVorbisIdentBytes(data, bodyOff, data.Length - bodyOff);
+    }
+
+    // Decodes an Ogg Vorbis I container into an interleaved normalized float32 AudioClip.
+    public static AudioClip Decode(byte[] data) {
+        if (data == null || data.Length < 35) {
+            throw new FormatException("Ogg Vorbis input buffer is null or too small.");
+        }
+        if (!VorbisCodec.IsOggVorbis(data)) {
+            throw new FormatException("Input buffer is not a valid Ogg Vorbis stream.");
+        }
+        VorbisDecoder decoder = new VorbisDecoder();
+        return decoder.DecodeStream(data);
+    }
+}
