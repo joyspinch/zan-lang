@@ -385,3 +385,134 @@ export const splitGridVirtualSpacerHeight = (
   }
   return chunks
 }
+
+export interface GridViewportMetricsInput {
+  clientWidth: number
+  clientHeight: number
+  offsetWidth: number
+  offsetHeight: number
+  scrollHeight: number
+  rectWidth?: number
+  layoutKey?: string
+}
+
+export interface GridViewportStabilityState {
+  layoutKey: string
+  lastClientWidth: number | null
+  lastScrollbarWidth: number | null
+  toggleCount: number
+  locked: boolean
+  lockedClientWidth: number
+  lockedScrollbarWidth: number
+}
+
+export interface GridViewportMetricsResult {
+  clientWidth: number
+  clientHeight: number
+  scrollableHeight: number
+  verticalScrollbarWidth: number
+  stabilized: boolean
+}
+
+export const createGridViewportStabilityState = (): GridViewportStabilityState => ({
+  layoutKey: '',
+  lastClientWidth: null,
+  lastScrollbarWidth: null,
+  toggleCount: 0,
+  locked: false,
+  lockedClientWidth: 0,
+  lockedScrollbarWidth: 0
+})
+
+export const resolveStableGridViewportMetrics = (
+  input: GridViewportMetricsInput,
+  state: GridViewportStabilityState
+): GridViewportMetricsResult => {
+  const rawClientWidth = Math.max(0, Number(input.clientWidth) || 0)
+  const rawClientHeight = Math.max(0, Number(input.clientHeight) || 0)
+  const rawOffsetWidth = Math.max(0, Number(input.offsetWidth) || 0)
+  const rawOffsetHeight = Math.max(0, Number(input.offsetHeight) || 0)
+  const rawScrollHeight = Math.max(0, Number(input.scrollHeight) || 0)
+  const rawRectWidth = Number(input.rectWidth)
+
+  let safeClientWidth = rawClientWidth
+  if (Number.isFinite(rawRectWidth) && rawRectWidth > 0 && rawOffsetWidth > 0) {
+    const exactInnerWidth = rawClientWidth + (rawRectWidth - rawOffsetWidth)
+    safeClientWidth = Math.max(0, Math.min(rawClientWidth, Math.floor(exactInnerWidth + 1e-6)))
+  }
+
+  const rawScrollbarWidth = Math.max(0, rawOffsetWidth - rawClientWidth)
+  const scrollableHeight = Math.max(0, rawScrollHeight - rawClientHeight)
+  const nextLayoutKey = `${Math.round(rawOffsetWidth)}x${Math.round(rawOffsetHeight)}:${input.layoutKey || ''}`
+
+  if (state.layoutKey !== nextLayoutKey) {
+    state.layoutKey = nextLayoutKey
+    state.lastClientWidth = safeClientWidth
+    state.lastScrollbarWidth = rawScrollbarWidth
+    state.toggleCount = 0
+    state.locked = false
+    state.lockedClientWidth = safeClientWidth
+    state.lockedScrollbarWidth = rawScrollbarWidth
+    return {
+      clientWidth: safeClientWidth,
+      clientHeight: rawClientHeight,
+      scrollableHeight,
+      verticalScrollbarWidth: rawScrollbarWidth,
+      stabilized: false
+    }
+  }
+
+  if (state.locked) {
+    return {
+      clientWidth: state.lockedClientWidth,
+      clientHeight: rawClientHeight,
+      scrollableHeight,
+      verticalScrollbarWidth: state.lockedScrollbarWidth,
+      stabilized: true
+    }
+  }
+
+  if (state.lastClientWidth !== safeClientWidth || state.lastScrollbarWidth !== rawScrollbarWidth) {
+    state.toggleCount += 1
+    if (state.toggleCount >= 2) {
+      state.locked = true
+      state.lockedClientWidth = Math.min(state.lastClientWidth ?? safeClientWidth, safeClientWidth)
+      state.lockedScrollbarWidth = Math.max(state.lastScrollbarWidth ?? rawScrollbarWidth, rawScrollbarWidth)
+      return {
+        clientWidth: state.lockedClientWidth,
+        clientHeight: rawClientHeight,
+        scrollableHeight,
+        verticalScrollbarWidth: state.lockedScrollbarWidth,
+        stabilized: true
+      }
+    }
+    state.lastClientWidth = safeClientWidth
+    state.lastScrollbarWidth = rawScrollbarWidth
+  }
+
+  return {
+    clientWidth: safeClientWidth,
+    clientHeight: rawClientHeight,
+    scrollableHeight,
+    verticalScrollbarWidth: rawScrollbarWidth,
+    stabilized: false
+  }
+}
+
+export const buildGridTableSizeStyle = (
+  estimatedTotalTableWidth: number,
+  baseTotalTableWidth: number,
+  bodyClientWidth: number
+): Record<string, string> => {
+  if (bodyClientWidth > 0 && baseTotalTableWidth > 0 && baseTotalTableWidth <= bodyClientWidth) {
+    return {
+      width: '100%',
+      minWidth: `${baseTotalTableWidth}px`
+    }
+  }
+  return {
+    width: `${estimatedTotalTableWidth}px`,
+    minWidth: `${estimatedTotalTableWidth}px`
+  }
+}
+

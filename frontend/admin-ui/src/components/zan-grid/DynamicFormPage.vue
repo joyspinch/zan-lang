@@ -144,6 +144,7 @@ function buildTabSchema(tab: FormTabSpec): ZanFormSchema {
     title: showInnerTitle ? tab.label : '',
     layout: {
       labelWidth: 140,
+      labelPlacement: 'top',
       columns: 24
     },
     sections: [

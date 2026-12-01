@@ -10,7 +10,8 @@ import {
   NProgress,
   NSpace,
   NSpin,
-  NTag
+  NTag,
+  useThemeVars
 } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
 import { resolveCrudActionUrl } from '@/service/protocol';
@@ -36,6 +37,7 @@ interface Props {
 const props = defineProps<Props>();
 const router = useRouter();
 const shellStore = useShellStore();
+const themeVars = useThemeVars();
 const { openNaiveLayer } = useLayerScope();
 
 const loading = ref(false);
@@ -362,7 +364,7 @@ onBeforeUnmount(() => {
             v-bind="getComponentProps(item)"
             size="small"
             :placeholder="getFilterPlaceholder(item)"
-            style="min-width: 140px"
+            style="width: 148px"
             @update:value="handleFilterChange(item)"
             @keyup.enter="fetchData"
           />
@@ -401,17 +403,33 @@ onBeforeUnmount(() => {
 
     <NSpin :show="loading">
       <div class="flex flex-col gap-12px">
-        <div v-if="summaryCards.length > 0" class="grid grid-cols-2 sm:grid-cols-4 gap-10px">
+        <div
+          v-if="summaryCards.length > 0"
+          class="grid gap-10px"
+          :class="
+            summaryCards.length >= 6
+              ? 'grid-cols-2 md:grid-cols-3 xl:grid-cols-6'
+              : summaryCards.length === 5
+                ? 'grid-cols-2 md:grid-cols-3 xl:grid-cols-5'
+                : summaryCards.length === 3
+                  ? 'grid-cols-1 sm:grid-cols-3'
+                  : 'grid-cols-2 sm:grid-cols-4'
+          "
+        >
           <div
             v-for="(card, idx) in summaryCards"
             :key="`kpi_${idx}`"
             class="bi-kpi-card"
             :class="{ 'cursor-pointer hover:border-primary': Boolean(card.route) }"
-            :style="{ '--kpi-accent': ['#6366f1', '#0ea5e9', '#10b981', '#f59e0b'][idx % 4] }"
+            :style="{
+              '--kpi-accent': ['#6366f1', '#0ea5e9', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899'][idx % 6],
+              backgroundColor: themeVars.cardColor,
+              borderColor: themeVars.borderColor
+            }"
             @click="card.route && navigateToRoute(card.route)"
           >
             <div class="text-12px opacity-70">{{ card.label }}</div>
-            <div class="text-22px font-700 tabular-nums mt-4px" :class="toneClass(card.tone)">
+            <div class="text-20px font-700 tabular-nums mt-4px" :class="toneClass(card.tone)">
               {{ card.value }}<span v-if="card.suffix" class="text-12px font-normal opacity-70 ml-2px">{{ card.suffix }}</span>
             </div>
             <div v-if="card.subtitle || card.trend" class="text-11px opacity-65 mt-4px flex items-center justify-between">
@@ -423,7 +441,11 @@ onBeforeUnmount(() => {
 
         <HeaderChartStrip v-if="charts.length > 0" :charts="charts" :rows="[]" :columns="[]" />
 
-        <div v-if="panels.length > 0" class="grid grid-cols-1 lg:grid-cols-2 gap-12px">
+        <div
+          v-if="panels.length > 0"
+          class="grid gap-12px"
+          :class="panels.length === 1 ? 'grid-cols-1' : 'grid-cols-1 lg:grid-cols-2'"
+        >
           <NCard
             v-for="(panel, pIdx) in panels"
             :key="`panel_${pIdx}`"
@@ -501,12 +523,16 @@ onBeforeUnmount(() => {
 <style scoped>
 .bi-kpi-card {
   position: relative;
-  padding: 12px 14px;
+  padding: 12px 14px 12px 16px;
   border-radius: 8px;
-  border: 1px solid var(--n-border-color);
-  background: var(--n-color);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
   overflow: hidden;
-  transition: border-color 0.2s;
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+.bi-kpi-card:hover {
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06);
 }
 .bi-kpi-card::before {
   content: '';

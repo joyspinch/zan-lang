@@ -69,6 +69,9 @@ export const DictCell = markRaw(
       const dictStore = useDictStore();
 
       return () => {
+        if (cellProps.value === null || cellProps.value === undefined || cellProps.value === '') {
+          return h('span', { class: 'opacity-45' }, '-');
+        }
         const matched = (cellProps.options || []).find(opt => String(opt.value) === String(cellProps.value));
         const label =
           matched?.label ||

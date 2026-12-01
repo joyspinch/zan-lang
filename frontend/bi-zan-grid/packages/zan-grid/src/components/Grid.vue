@@ -94,7 +94,7 @@
           :style="headerViewportStyle"
           @scroll="handleHeaderScroll"
         >
-          <table :style="{ width: `${estimatedTotalTableWidth}px`, minWidth: `${estimatedTotalTableWidth}px` }">
+          <table :style="tableSizeStyle">
             <colgroup>
               <col
                 v-for="item in virtualRenderColumns"
@@ -240,7 +240,7 @@
           @scroll="handleBodyScroll"
           @contextmenu.prevent="handleBodyContextMenu($event)"
         >
-          <table :style="{ width: `${estimatedTotalTableWidth}px`, minWidth: `${estimatedTotalTableWidth}px` }">
+          <table :style="tableSizeStyle">
             <colgroup>
               <col
                 v-for="item in virtualRenderColumns"
@@ -1463,6 +1463,8 @@ import {
 import {
   buildGridHeaderViewportStyle,
   buildGridRootStyle,
+  buildGridTableSizeStyle,
+  createGridViewportStabilityState,
   getGridEffectiveScrollTopForLogicalTop,
   getGridEffectiveVirtualContentHeight,
   getGridLogicalVirtualScrollTop,
@@ -1480,6 +1482,7 @@ import {
   isGridVirtualScrollNearBottom,
   isGridVirtualScrollNearTop,
   normalizeGridRowHeight,
+  resolveStableGridViewportMetrics,
   splitGridVirtualSpacerHeight
 } from '../utils/virtualScroll'
 import {
@@ -2555,6 +2558,8 @@ const measureVirtualRowHeight = () => {
   }
 }
 
+const viewportStabilityState = createGridViewportStabilityState()
+
 const measureVerticalScrollbarWidth = () => {
   const body = bodyRef.value
   if (!body) {
@@ -2562,24 +2567,37 @@ const measureVerticalScrollbarWidth = () => {
     bodyClientWidthRef.value = 0
     bodyClientHeightRef.value = 0
     domScrollableHeightRef.value = 0
+    viewportStabilityState.layoutKey = ''
+    viewportStabilityState.locked = false
+    viewportStabilityState.toggleCount = 0
     return
   }
-  const clientWidth = Math.max(0, body.clientWidth)
-  if (bodyClientWidthRef.value !== clientWidth) {
-    bodyClientWidthRef.value = clientWidth
-  }
-  const clientHeight = Math.max(0, body.clientHeight)
-  if (bodyClientHeightRef.value !== clientHeight) {
-    bodyClientHeightRef.value = clientHeight
-  }
-  const scrollableHeight = Math.max(0, body.scrollHeight - clientHeight)
-  if (domScrollableHeightRef.value !== scrollableHeight) {
-    domScrollableHeightRef.value = scrollableHeight
-  }
 
-  const width = Math.max(0, body.offsetWidth - body.clientWidth)
-  if (verticalScrollbarWidthRef.value !== width) {
-    verticalScrollbarWidthRef.value = width
+  const rect = body.getBoundingClientRect()
+  const metrics = resolveStableGridViewportMetrics(
+    {
+      clientWidth: body.clientWidth,
+      clientHeight: body.clientHeight,
+      offsetWidth: body.offsetWidth,
+      offsetHeight: body.offsetHeight,
+      scrollHeight: body.scrollHeight,
+      rectWidth: rect.width,
+      layoutKey: `${baseTotalTableWidth.value}:${virtualRowCount.value}:${configuredRowHeightPx.value}`
+    },
+    viewportStabilityState
+  )
+
+  if (bodyClientWidthRef.value !== metrics.clientWidth) {
+    bodyClientWidthRef.value = metrics.clientWidth
+  }
+  if (bodyClientHeightRef.value !== metrics.clientHeight) {
+    bodyClientHeightRef.value = metrics.clientHeight
+  }
+  if (domScrollableHeightRef.value !== metrics.scrollableHeight) {
+    domScrollableHeightRef.value = metrics.scrollableHeight
+  }
+  if (verticalScrollbarWidthRef.value !== metrics.verticalScrollbarWidth) {
+    verticalScrollbarWidthRef.value = metrics.verticalScrollbarWidth
   }
 }
 
@@ -3742,6 +3760,14 @@ const exportHeaderGroupRows = computed<HeaderGroupExportCell[][]>(() => {
 
 const estimatedTotalTableWidth = computed(() => {
   return staticColumnLayout.value.estimatedTotalTableWidth
+})
+
+const tableSizeStyle = computed(() => {
+  return buildGridTableSizeStyle(
+    estimatedTotalTableWidth.value,
+    baseTotalTableWidth.value,
+    bodyClientWidthRef.value
+  )
 })
 
 const pinnedRightOffsetMap = computed(() => {

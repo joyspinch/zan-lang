@@ -118,6 +118,32 @@ export function resolveColumnValueType(
   return inferredTypes[field] || 'text';
 }
 
+function formatEpochOrDateValue(rawValue: unknown, includeTime: boolean): string {
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const formatDate = (d: Date) => {
+    const datePart = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    if (!includeTime) return datePart;
+    return `${datePart} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  };
+
+  if (rawValue instanceof Date && !Number.isNaN(rawValue.getTime())) {
+    return formatDate(rawValue);
+  }
+  const num = typeof rawValue === 'number' ? rawValue : typeof rawValue === 'string' && /^\d{10,13}$/.test(rawValue.trim()) ? Number(rawValue.trim()) : Number.NaN;
+  if (Number.isFinite(num) && num > 0) {
+    const ms = num < 10_000_000_000 ? num * 1000 : num;
+    const d = new Date(ms);
+    if (!Number.isNaN(d.getTime())) return formatDate(d);
+  }
+  if (typeof rawValue === 'string') {
+    const trimmed = rawValue.trim();
+    if (!trimmed) return '-';
+    if (!includeTime) return trimmed.split('T')[0] || trimmed;
+    return trimmed.replace('T', ' ').replace(/\.\d+Z?$/, '');
+  }
+  return String(rawValue);
+}
+
 export function formatCellValue(column: any, row: any): string {
   const rawValue = row?.[column.field];
   if (rawValue === null || rawValue === undefined || rawValue === '') {
@@ -125,8 +151,21 @@ export function formatCellValue(column: any, row: any): string {
   }
 
   switch (String(column.type || '').toLowerCase()) {
+    case 'dict': {
+      const opts = column.options || column.Options || column.context?.options || column.context?.data;
+      if (Array.isArray(opts)) {
+        const hit = opts.find((o: any) => String(o?.value ?? o?.Value ?? o?.id ?? o?.key) === String(rawValue));
+        if (hit) {
+          const lbl = hit.label ?? hit.Label ?? hit.name ?? hit.Name ?? hit.text ?? hit.Text;
+          if (lbl !== undefined && lbl !== null) return String(lbl);
+        }
+      }
+      return String(rawValue);
+    }
     case 'date':
-      return typeof rawValue === 'string' ? rawValue.split('T')[0] || rawValue : String(rawValue);
+      return formatEpochOrDateValue(rawValue, false);
+    case 'datetime':
+      return formatEpochOrDateValue(rawValue, true);
     case 'image':
     case 'icon':
       return String(rawValue);

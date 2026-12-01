@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
-import { NRadioButton, NRadioGroup } from 'naive-ui';
+import { NRadioButton, NRadioGroup, useThemeVars } from 'naive-ui';
 import { createGridRangeChart, type GridRangeChartHandle } from 'zan-grid-charts';
 import type { HeaderChartSpec } from './protocol-normalizer';
 
@@ -15,6 +15,8 @@ const props = withDefaults(defineProps<Props>(), {
   rows: () => [],
   columns: () => []
 });
+
+const themeVars = useThemeVars();
 
 const containerRefs = ref<Array<HTMLElement | null>>([]);
 const handles = new Map<number, GridRangeChartHandle>();
@@ -102,11 +104,16 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="charts.length > 0" class="grid grid-cols-1 lg:grid-cols-2 gap-10px mb-10px">
+  <div
+    v-if="charts.length > 0"
+    class="grid gap-10px mb-10px"
+    :class="charts.length === 1 ? 'grid-cols-1' : 'grid-cols-1 lg:grid-cols-2'"
+  >
     <div
       v-for="(chart, idx) in charts"
       :key="idx"
-      class="rounded-6px border border-[var(--n-border-color)] bg-[var(--n-color)] px-12px py-8px"
+      class="rounded-8px border px-14px py-10px"
+      :style="{ backgroundColor: themeVars.cardColor, borderColor: themeVars.borderColor }"
     >
       <div class="flex items-center justify-between gap-2 mb-6px">
         <span class="text-13px font-600">{{ chart.title }}</span>

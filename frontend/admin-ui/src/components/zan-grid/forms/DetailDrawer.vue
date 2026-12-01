@@ -268,6 +268,27 @@ async function copyJson() {
   }
 }
 
+function buildDetailGetParams(row: Record<string, any>): Record<string, any> {
+  const params: Record<string, any> = {};
+  if (row.id !== undefined) params.id = row.id;
+  const tpl = String(props.data?.argsTemplate || props.data?.ArgsTemplate || '').trim();
+  if (tpl) {
+    tpl.split('&').forEach(pair => {
+      const idx = pair.indexOf('=');
+      if (idx <= 0) return;
+      const key = pair.slice(0, idx).trim();
+      const rawVal = pair.slice(idx + 1).trim();
+      if (!key) return;
+      const interpolated = rawVal.replace(/\{([^}]+)\}/g, (_m, field) => {
+        const v = row?.[String(field).trim()];
+        return v === undefined || v === null ? '' : String(v);
+      });
+      if (interpolated !== '') params[key] = interpolated;
+    });
+  }
+  return params;
+}
+
 async function loadRemoteDetail() {
   const detailUrl = String(props.data?.detailUrl || props.data?.DetailUrl || '').trim();
   if (!detailUrl) return;
@@ -280,7 +301,7 @@ async function loadRemoteDetail() {
     const row = props.chooseRow?.[0] || {};
     const res =
       method === 'get'
-        ? await request<Api.Common.Response<any>>({ url: targetUrl, method: 'get', params: { id: row.id } })
+        ? await request<Api.Common.Response<any>>({ url: targetUrl, method: 'get', params: buildDetailGetParams(row) })
         : await request<Api.Common.Response<any>>({ url: targetUrl, method: 'post', data: row });
     if (res?.error) {
       error.value = (res.error as any)?.response?.data?.msg || res.error.message || '加载详情失败';

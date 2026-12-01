@@ -1408,7 +1408,19 @@ onBeforeUnmount(() => {
       <span class="text-12px text-#888">{{ activeApiObj }}</span>
     </div>
 
-    <div v-if="summaryCards.length > 0" class="grid grid-cols-2 sm:grid-cols-4 gap-10px mb-10px">
+    <div
+      v-if="summaryCards.length > 0"
+      class="grid gap-10px mb-10px"
+      :class="
+        summaryCards.length >= 6
+          ? 'grid-cols-2 md:grid-cols-3 xl:grid-cols-6'
+          : summaryCards.length === 5
+            ? 'grid-cols-2 md:grid-cols-3 xl:grid-cols-5'
+            : summaryCards.length === 3
+              ? 'grid-cols-1 sm:grid-cols-3'
+              : 'grid-cols-2 sm:grid-cols-4'
+      "
+    >
       <div
         v-for="(card, idx) in summaryCards"
         :key="idx"
@@ -1466,7 +1478,7 @@ onBeforeUnmount(() => {
         </template>
 
         <div class="search-form-wrapper">
-          <NForm ref="formRef" :model="params" label-placement="left" label-width="auto" size="small">
+          <NForm ref="formRef" :model="params" label-placement="left" label-width="auto" :show-feedback="false" size="small">
             <NGrid :cols="4" :x-gap="12" :y-gap="8" responsive="screen" class="search-form-items">
               <NGi v-for="item in formItems" :key="item.Field || item.field">
                 <NFormItem :label="item.Name || item.label" :path="item.Field || item.field">

@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest'
 import {
   buildGridHeaderViewportStyle,
   buildGridRootStyle,
+  buildGridTableSizeStyle,
+  createGridViewportStabilityState,
   getGridEffectiveVirtualContentHeight,
   getGridLogicalVirtualScrollTop,
   getGridViewportRowEndIndex,
@@ -18,6 +20,7 @@ import {
   isGridVirtualScrollNearBottom,
   isGridVirtualScrollNearTop,
   normalizeGridRowHeight,
+  resolveStableGridViewportMetrics,
   splitGridVirtualSpacerHeight
 } from './virtualScroll'
 
@@ -269,5 +272,88 @@ describe('virtual scroll', () => {
     expect(splitGridVirtualSpacerHeight(-10, 250)).toEqual([])
     expect(splitGridVirtualSpacerHeight(625, 250)).toEqual([250, 250, 125])
     expect(splitGridVirtualSpacerHeight(10.6, 250)).toEqual([11])
+  })
+
+  it('prevents subpixel clientWidth rounding upward and breaks boundary scrollbar oscillation', () => {
+    const state = createGridViewportStabilityState()
+
+    // Subpixel fractional width at 125%/150% DPI: rectWidth=1161.6 rounds offsetWidth/clientWidth up to 1162
+    const fractional = resolveStableGridViewportMetrics({
+      clientWidth: 1162,
+      clientHeight: 260,
+      offsetWidth: 1162,
+      offsetHeight: 260,
+      scrollHeight: 256,
+      rectWidth: 1161.6,
+      layoutKey: '900:7:36'
+    }, state)
+    expect(fractional.clientWidth).toBe(1161)
+    expect(fractional.verticalScrollbarWidth).toBe(0)
+    expect(fractional.stabilized).toBe(false)
+
+    // Simulate boundary oscillation on identical outer box & layoutKey: 1000 -> 985 -> 1000 -> 985
+    const oscState = createGridViewportStabilityState()
+    const m1 = resolveStableGridViewportMetrics({
+      clientWidth: 1000,
+      clientHeight: 265,
+      offsetWidth: 1000,
+      offsetHeight: 265,
+      scrollHeight: 259,
+      rectWidth: 1000,
+      layoutKey: '992:7:36'
+    }, oscState)
+    expect(m1.clientWidth).toBe(1000)
+    expect(m1.stabilized).toBe(false)
+
+    const m2 = resolveStableGridViewportMetrics({
+      clientWidth: 985,
+      clientHeight: 250,
+      offsetWidth: 1000,
+      offsetHeight: 265,
+      scrollHeight: 259,
+      rectWidth: 1000,
+      layoutKey: '992:7:36'
+    }, oscState)
+    expect(m2.clientWidth).toBe(985)
+    expect(m2.stabilized).toBe(false)
+
+    // Third flip back to 1000 triggers conservative lock (985px + 15px scrollbar)
+    const m3 = resolveStableGridViewportMetrics({
+      clientWidth: 1000,
+      clientHeight: 265,
+      offsetWidth: 1000,
+      offsetHeight: 265,
+      scrollHeight: 259,
+      rectWidth: 1000,
+      layoutKey: '992:7:36'
+    }, oscState)
+    expect(m3.clientWidth).toBe(985)
+    expect(m3.verticalScrollbarWidth).toBe(15)
+    expect(m3.stabilized).toBe(true)
+
+    // Outer resize resets the lock cleanly
+    const resized = resolveStableGridViewportMetrics({
+      clientWidth: 1200,
+      clientHeight: 400,
+      offsetWidth: 1200,
+      offsetHeight: 400,
+      scrollHeight: 259,
+      rectWidth: 1200,
+      layoutKey: '992:7:36'
+    }, oscState)
+    expect(resized.clientWidth).toBe(1200)
+    expect(resized.verticalScrollbarWidth).toBe(0)
+    expect(resized.stabilized).toBe(false)
+  })
+
+  it('uses fluid 100% table width in auto-fill mode to avoid 1-frame horizontal overflow', () => {
+    expect(buildGridTableSizeStyle(1000, 720, 1000)).toEqual({
+      width: '100%',
+      minWidth: '720px'
+    })
+    expect(buildGridTableSizeStyle(1480, 1480, 1000)).toEqual({
+      width: '1480px',
+      minWidth: '1480px'
+    })
   })
 })
