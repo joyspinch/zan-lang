@@ -4,8 +4,13 @@ namespace Zan.Runtime.Io;
 
 static partial class IoReactor {
 #if !WINDOWS
-    // ---- Linux epoll Backend ----
-    const long ZAN_IO_SWEEP_MS = 20L;
+    // ---- Linux epoll / macOS kqueue Backend ----
+    // 2-level lock-free slot chunk table: 4096 chunks * 256 slots = 1,048,576 fds,
+    // zero relocation, zero stop-the-world all-shard realloc locks.
+    const int SLOT_CHUNK_SHIFT = 8;
+    const int SLOT_CHUNK_SIZE = 256;
+    const int SLOT_CHUNK_MASK = 255;
+    const int SLOT_DIR_CAP = 4096;
 
     // Waiter layout (56 bytes)
     const long WT_CO = 0L;
@@ -53,8 +58,7 @@ static partial class IoReactor {
 
     internal static nint s_shardArr = (nint)0; // 256 * 96 bytes
     static int s_shardPrimed = 0;
-    static nint s_slots = (nint)0;
-    static int s_slotsCap = 0;
+    static nint s_slotChunks = (nint)0; // nint[SLOT_DIR_CAP] chunk directory
     internal static int s_deadCount = 0;
 
 #if ZAN_CO_DRIVER
@@ -249,39 +253,41 @@ static partial class IoReactor {
 #endif
 
     static nint GetSlot(int fd) {
-        int cap = Atomic.Load(ref s_slotsCap, MemoryOrder.Acquire);
-        if (fd < 0 || fd >= cap) return (nint)0;
-        nint slots = Atomic.Load(ref s_slots, MemoryOrder.Acquire);
-        return slots != (nint)0 ? slots + (nint)((long)fd * (long)SL_SIZE) : (nint)0;
+        if (fd < 0) return (nint)0;
+        int chunkIdx = fd >> SLOT_CHUNK_SHIFT;
+        if (chunkIdx < 0 || chunkIdx >= SLOT_DIR_CAP) return (nint)0;
+        nint dir = Atomic.Load(ref s_slotChunks, MemoryOrder.Acquire);
+        if (dir == (nint)0) return (nint)0;
+        nint chunk = Atomic.LoadAt<nint>(dir + (nint)((long)chunkIdx * 8L), MemoryOrder.Acquire);
+        if (chunk == (nint)0) return (nint)0;
+        return chunk + (nint)((long)(fd & SLOT_CHUNK_MASK) * (long)SL_SIZE);
     }
 
-    static bool SlotsEnsure(int need) {
-        if (need <= Atomic.Load(ref s_slotsCap, MemoryOrder.Acquire)) return true;
-        int n = ShardCount();
-        for (int i = 0; i < n; i++) ShardLock(ShardAt(i));
-        int curCap = Atomic.Load(ref s_slotsCap, MemoryOrder.Relaxed);
-        if (need <= curCap) {
-            for (int i = n - 1; i >= 0; i--) ShardUnlock(ShardAt(i));
-            return true;
+    static bool SlotsEnsure(int fd) {
+        if (fd < 0) return false;
+        int chunkIdx = fd >> SLOT_CHUNK_SHIFT;
+        if (chunkIdx < 0 || chunkIdx >= SLOT_DIR_CAP) return false;
+        nint dir = Atomic.Load(ref s_slotChunks, MemoryOrder.Acquire);
+        if (dir == (nint)0) {
+            nint newDir = IoPlat.CCalloc((ulong)SLOT_DIR_CAP, 8UL);
+            if (newDir == (nint)0) return false;
+            nint prevDir = Atomic.CompareExchange(ref s_slotChunks, (nint)0, newDir, MemoryOrder.AcqRel, MemoryOrder.Acquire);
+            if (prevDir != (nint)0) {
+                IoPlat.CFree(newDir);
+                dir = prevDir;
+            } else {
+                dir = newDir;
+            }
         }
-        int cap = curCap > 0 ? curCap : 256;
-        while (cap > 0 && cap < need) {
-            cap = cap <= 0x3FFFFFFF ? cap * 2 : 0;
+        nint slotPtr = dir + (nint)((long)chunkIdx * 8L);
+        if (Atomic.LoadAt<nint>(slotPtr, MemoryOrder.Acquire) != (nint)0) return true;
+        nint newChunk = IoPlat.CCalloc((ulong)SLOT_CHUNK_SIZE, SL_SIZE);
+        if (newChunk == (nint)0) return false;
+        nint prevChunk = Atomic.CompareExchangeAt<nint>(slotPtr, (nint)0, newChunk, MemoryOrder.AcqRel, MemoryOrder.Acquire);
+        if (prevChunk != (nint)0) {
+            IoPlat.CFree(newChunk);
         }
-        if (cap <= 0) {
-            for (int i = n - 1; i >= 0; i--) ShardUnlock(ShardAt(i));
-            return false;
-        }
-        nint oldSlots = Atomic.Load(ref s_slots, MemoryOrder.Relaxed);
-        nint ns = IoPlat.CRealloc(oldSlots, (ulong)cap * SL_SIZE);
-        bool ok = ns != (nint)0;
-        if (ok) {
-            IoPlat.CMemset(ns + (nint)((long)curCap * (long)SL_SIZE), 0, (ulong)(cap - curCap) * SL_SIZE);
-            Atomic.Store(ref s_slots, ns, MemoryOrder.Release);
-            Atomic.Store(ref s_slotsCap, cap, MemoryOrder.Release);
-        }
-        for (int i = n - 1; i >= 0; i--) ShardUnlock(ShardAt(i));
-        return ok;
+        return true;
     }
 
     static void RtoDrop(nint sh, nint frame) {
@@ -552,14 +558,9 @@ static partial class IoReactor {
             return;
         }
         int ifd = (int)fd;
-        if (ifd >= Atomic.Load(ref s_slotsCap, MemoryOrder.Acquire)) {
-            ShardUnlock(sh);
-            bool ok = SlotsEnsure(ifd + 1);
-            ShardLock(sh);
-            if (!ok) {
-                MarkDead(sh, co, step, outN, outAcc);
-                return;
-            }
+        if (!SlotsEnsure(ifd)) {
+            MarkDead(sh, co, step, outN, outAcc);
+            return;
         }
         nint s = GetSlot(ifd);
         if (s == (nint)0) {
@@ -639,36 +640,20 @@ static partial class IoReactor {
         return woke;
     }
 
-    static int SweepSlots(int idx) {
-        int woke = 0;
-        int cap = Atomic.Load(ref s_slotsCap, MemoryOrder.Acquire);
-        nint slots = Atomic.Load(ref s_slots, MemoryOrder.Acquire);
-        if (slots == (nint)0) return 0;
-        IoBuf1024 readyBuf = new IoBuf1024(); // 16 * 56 = 896 bytes
-        nint rbp = NativeMemory.AddressOf(ref readyBuf);
-        for (int fd = 0; fd < cap; fd++) {
-            if (ShardIndexOfFd((nint)fd) != idx) continue;
-            nint s = slots + (nint)((long)fd * (long)SL_SIZE);
-            if (NativeMemory.AsRef<byte>((s) + (nint)(SL_HAS_R)) == 0 && NativeMemory.AsRef<byte>((s) + (nint)(SL_HAS_W)) == 0) continue;
-            if (IoPlat.SocketAlive((nint)fd) != 0) continue;
-            NativeMemory.AsRef<byte>((s) + (nint)(SL_INEP)) = 0;
-            for (;;) {
-                int nr = TakeWaiters(s, fd, true, rbp, 16);
-                nr += TakeWaiters(s, fd, false, rbp + (nint)((long)nr * (long)WT_SIZE), 16 - nr);
-                if (nr == 0) break;
-                for (int k = 0; k < nr; k++) {
-                    nint item = rbp + (nint)((long)k * (long)WT_SIZE);
-                    nint acc = NativeMemory.AsRef<nint>((item) + (nint)(WT_ACCEPT));
-                    nint outN = NativeMemory.AsRef<nint>((item) + (nint)(WT_OUTN));
-                    if (acc != (nint)0) NativeMemory.AsRef<nint>(acc) = (nint)(-1L);
-                    else if (outN != (nint)0) NativeMemory.AsRef<long>(outN) = 0L;
-                    IoPlat.WakeCo(NativeMemory.AsRef<nint>((item) + (nint)(WT_CO)), NativeMemory.AsRef<nint>((item) + (nint)(WT_STEP)));
-                    Atomic.FetchAdd(ref s_ioCount, -1, MemoryOrder.AcqRel);
-                    woke++;
-                }
-            }
+    static long RtoWaitMsLocked(nint sh, long callerMs) {
+        nint cur = NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO));
+        if (cur == (nint)0) return callerMs;
+        long nearest = -1L;
+        while (cur != (nint)0) {
+            long due = NativeMemory.AsRef<long>((cur) + (nint)(RTO_DUE));
+            if (nearest < 0L || due < nearest) nearest = due;
+            cur = NativeMemory.AsRef<nint>((cur) + (nint)(RTO_NEXT));
         }
-        return woke;
+        if (nearest < 0L) return callerMs;
+        long wait = nearest - IoPlat.NowMs();
+        if (wait < 0L) wait = 0L;
+        if (callerMs < 0L) return wait;
+        return wait < callerMs ? wait : callerMs;
     }
 
     [Export("zan_io_init")]
@@ -677,6 +662,10 @@ static partial class IoReactor {
         InitLock();
         if (Atomic.Load(ref s_started, MemoryOrder.Acquire) == 0) {
             PrimeShards();
+            if (Atomic.Load(ref s_slotChunks, MemoryOrder.Acquire) == (nint)0) {
+                nint dir = IoPlat.CCalloc((ulong)SLOT_DIR_CAP, 8UL);
+                if (dir != (nint)0) Atomic.Store(ref s_slotChunks, dir, MemoryOrder.Release);
+            }
             IoPlat.PosixSignal(IoConst.SIGPIPE, (nint)1); // SIG_IGN
             s_broken = 0;
             Atomic.Store(ref s_ioCount, 0, MemoryOrder.Release);
@@ -692,35 +681,40 @@ static partial class IoReactor {
         int n = ShardCount();
         for (int i = 0; i < n; i++) ShardLock(ShardAt(i));
 
-        int cap = Atomic.Load(ref s_slotsCap, MemoryOrder.Relaxed);
-        nint slots = Atomic.Load(ref s_slots, MemoryOrder.Relaxed);
-        if (slots != (nint)0) {
-            for (int fd = 0; fd < cap; fd++) {
-                nint s = slots + (nint)((long)fd * (long)SL_SIZE);
-                if (NativeMemory.AsRef<byte>((s) + (nint)(SL_INEP)) != 0) {
-                    int pfd = NativeMemory.AsRef<int>((ShardOfFd((nint)fd)) + (nint)(SH_POLLFD));
+        nint dir = Atomic.Load(ref s_slotChunks, MemoryOrder.Relaxed);
+        if (dir != (nint)0) {
+            for (int c = 0; c < SLOT_DIR_CAP; c++) {
+                nint chunk = Atomic.LoadAt<nint>(dir + (nint)((long)c * 8L), MemoryOrder.Relaxed);
+                if (chunk == (nint)0) continue;
+                int baseFd = c << SLOT_CHUNK_SHIFT;
+                for (int off = 0; off < SLOT_CHUNK_SIZE; off++) {
+                    int fd = baseFd + off;
+                    nint s = chunk + (nint)((long)off * (long)SL_SIZE);
+                    if (NativeMemory.AsRef<byte>((s) + (nint)(SL_INEP)) != 0) {
+                        int pfd = NativeMemory.AsRef<int>((ShardOfFd((nint)fd)) + (nint)(SH_POLLFD));
 #if APPLE
-                    if (pfd >= 0) KeventDeleteFd(pfd, fd);
+                        if (pfd >= 0) KeventDeleteFd(pfd, fd);
 #else
-                    if (pfd >= 0) IoPlat.PosixEpollCtl(pfd, IoConst.EPOLL_CTL_DEL, fd, (nint)0);
+                        if (pfd >= 0) IoPlat.PosixEpollCtl(pfd, IoConst.EPOLL_CTL_DEL, fd, (nint)0);
 #endif
+                    }
+                    nint x = NativeMemory.AsRef<nint>((s + (nint)SL_R) + (nint)(WT_NEXT));
+                    while (x != (nint)0) {
+                        nint nx = NativeMemory.AsRef<nint>((x) + (nint)(WT_NEXT));
+                        IoPlat.CFree(x);
+                        x = nx;
+                    }
+                    x = NativeMemory.AsRef<nint>((s + (nint)SL_W) + (nint)(WT_NEXT));
+                    while (x != (nint)0) {
+                        nint nx = NativeMemory.AsRef<nint>((x) + (nint)(WT_NEXT));
+                        IoPlat.CFree(x);
+                        x = nx;
+                    }
                 }
-                nint x = NativeMemory.AsRef<nint>((s + (nint)SL_R) + (nint)(WT_NEXT));
-                while (x != (nint)0) {
-                    nint nx = NativeMemory.AsRef<nint>((x) + (nint)(WT_NEXT));
-                    IoPlat.CFree(x);
-                    x = nx;
-                }
-                x = NativeMemory.AsRef<nint>((s + (nint)SL_W) + (nint)(WT_NEXT));
-                while (x != (nint)0) {
-                    nint nx = NativeMemory.AsRef<nint>((x) + (nint)(WT_NEXT));
-                    IoPlat.CFree(x);
-                    x = nx;
-                }
+                IoPlat.CFree(chunk);
             }
-            IoPlat.CFree(slots);
-            Atomic.Store(ref s_slots, (nint)0, MemoryOrder.Release);
-            Atomic.Store(ref s_slotsCap, 0, MemoryOrder.Release);
+            IoPlat.CFree(dir);
+            Atomic.Store(ref s_slotChunks, (nint)0, MemoryOrder.Release);
         }
         Atomic.Store(ref s_ioCount, 0, MemoryOrder.Release);
         for (int i = 0; i < n; i++) {
@@ -851,9 +845,9 @@ static partial class IoReactor {
         nint rbp = NativeMemory.AddressOf(ref readyBatch);
 #endif
         for (;;) {
-            long wait = IoDns.WaitMs(timeoutMs);
-            bool capped = wait < 0L || (wait > ZAN_IO_SWEEP_MS && !(park && empty));
-            if (capped) wait = ZAN_IO_SWEEP_MS;
+            ShardLock(sh);
+            long wait = RtoWaitMsLocked(sh, IoDns.WaitMs(timeoutMs));
+            ShardUnlock(sh);
             if (wait > 0x7FFFFFFFL) wait = 0x7FFFFFFFL;
 #if APPLE
             IoBuf16 ts = new IoBuf16();
@@ -877,8 +871,6 @@ static partial class IoReactor {
                 ulong readyCount = 0UL;
 #endif
                 int completedCount = 0;
-                int cap = Atomic.Load(ref s_slotsCap, MemoryOrder.Acquire);
-                nint slots = Atomic.Load(ref s_slots, MemoryOrder.Acquire);
                 for (int i = 0; i < n; i++) {
 #if APPLE
                     long eoff = (long)i * IoConst.KEVENT_SIZE;
@@ -898,8 +890,8 @@ static partial class IoReactor {
                         woke += IoDns.Drain();
                         continue;
                     }
-                    if (fd < 0 || fd >= cap || slots == (nint)0) continue;
-                    nint s = slots + (nint)((long)fd * (long)SL_SIZE);
+                    nint s = GetSlot(fd);
+                    if (s == (nint)0) continue;
                     bool err = (kflg & (IoConst.EV_EOF | IoConst.EV_ERROR)) != (ushort)0;
                     bool evRead = kfilt == IoConst.EVFILT_READ || err;
                     bool evWrite = kfilt == IoConst.EVFILT_WRITE || err;
@@ -920,8 +912,8 @@ static partial class IoReactor {
                         woke += IoDns.Drain();
                         continue;
                     }
-                    if (fd < 0 || fd >= cap || slots == (nint)0) continue;
-                    nint s = slots + (nint)((long)fd * (long)SL_SIZE);
+                    nint s = GetSlot(fd);
+                    if (s == (nint)0) continue;
                     bool err = (ev & (IoConst.EPOLLERR | IoConst.EPOLLHUP)) != 0U;
                     bool evRead = (ev & IoConst.EPOLLIN) != 0U || err;
                     bool evWrite = (ev & IoConst.EPOLLOUT) != 0U || err;
@@ -981,15 +973,13 @@ static partial class IoReactor {
             }
             int w2 = IoDns.TimeoutScan();
             int w3 = w2 != 0 ? 0 : IoDns.Drain();
-            int w4 = w3 != 0 ? 0 : SweepSlots(shard);
-            int w5 = w4 != 0 ? 0 : RtoTimeoutScan(sh);
+            int w4 = w3 != 0 ? 0 : RtoTimeoutScan(sh);
             bool done = true;
             int val = 0;
             if (w2 != 0) val = w2;
             else if (w3 != 0) val = w3;
             else if (w4 != 0) val = w4;
-            else if (w5 != 0) val = w5;
-            else if ((capped || retryRead) &&
+            else if (retryRead &&
                      Atomic.Load(ref s_ioCount, MemoryOrder.Acquire) + Atomic.Load(ref IoDns.s_inflight, MemoryOrder.Acquire) > 0 &&
                      timeoutMs < 0L) {
                 done = false;
@@ -1011,10 +1001,8 @@ static partial class IoReactor {
         if (fd < 0) return;
         nint sh = ShardOfFd(fdp);
         ShardLock(sh);
-        int cap = Atomic.Load(ref s_slotsCap, MemoryOrder.Acquire);
-        nint slots = Atomic.Load(ref s_slots, MemoryOrder.Acquire);
-        if (fd < cap && slots != (nint)0) {
-            nint s = slots + (nint)((long)fd * (long)SL_SIZE);
+        nint s = GetSlot(fd);
+        if (s != (nint)0) {
             if (NativeMemory.AsRef<byte>((s) + (nint)(SL_INEP)) != 0) {
                 NativeMemory.AsRef<byte>((s) + (nint)(SL_INEP)) = 0;
                 int pfd = NativeMemory.AsRef<int>((sh) + (nint)(SH_POLLFD));
