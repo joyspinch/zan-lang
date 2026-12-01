@@ -1,0 +1,721 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Sema;
+
+// Semantic symbol categories stored in SymbolTable.Symbols.
+public enum SymbolKind {
+    Invalid = 0,
+    Namespace = 1,
+    Class = 2,
+    Struct = 3,
+    Interface = 4,
+    Enum = 5,
+    Delegate = 6,
+    Field = 7,
+    Property = 8,
+    Method = 9,
+    Ctor = 10,
+    Dtor = 11,
+    Param = 12,
+    Local = 13,
+    EnumMember = 14,
+    TypeParam = 15
+}
+
+// Supplementary semantic flags stored in Symbol.ExtraFlags.
+public class SymExtraFlags {
+    public static int None() { return 0; }
+    public static int NoAlloc() { return 1; }
+    public static int DllImport() { return 2; }
+    public static int Export() { return 4; }
+    public static int HasConstValue() { return 8; }
+    public static int IsPartial() { return 16; }
+    public static int HasVptr() { return 32; }
+    public static int LayoutDone() { return 64; }
+    public static int LayoutInProgress() { return 128; }
+    public static int HasGetter() { return 256; }
+    public static int HasSetter() { return 512; }
+    public static int IsIndexer() { return 1024; }
+    public static int HasDefaultVal() { return 2048; }
+}
+
+// Flat POD symbol stored in SymbolTable.Symbols.
+// SymId 0 is reserved for Invalid. Variable-length member/param/iface slices live in flat int pools.
+public struct Symbol {
+    public int Id;
+    public SymbolKind Kind;
+    public int NameId;
+    public int FullNameId;
+    public int ParentSymId;
+    public int AstNodeId;
+    public int TypeId;
+    public int Flags;
+    public int SlotIndex;
+    public int LinkNameId;
+    public int IntrinsicId;
+    public int MemberStart;
+    public int MemberLen;
+
+    public int BaseTypeId;
+    public int BaseSymId;
+    public int IfaceStart;
+    public int IfaceLen;
+    public int TypeParamStart;
+    public int TypeParamLen;
+    public int ParamStart;
+    public int ParamLen;
+    public int DllNameId;
+    public long ConstValue;
+    public int ExtraFlags;
+
+    public Symbol(SymbolKind kind, int nameId, int fullNameId, int parentSymId, int astNodeId) {
+        this.Id = 0;
+        this.Kind = kind;
+        this.NameId = nameId;
+        this.FullNameId = fullNameId;
+        this.ParentSymId = parentSymId;
+        this.AstNodeId = astNodeId;
+        this.TypeId = 0;
+        this.Flags = 0;
+        this.SlotIndex = -1;
+        this.LinkNameId = 0;
+        this.IntrinsicId = 0;
+        this.MemberStart = 0;
+        this.MemberLen = 0;
+
+        this.BaseTypeId = 0;
+        this.BaseSymId = 0;
+        this.IfaceStart = 0;
+        this.IfaceLen = 0;
+        this.TypeParamStart = 0;
+        this.TypeParamLen = 0;
+        this.ParamStart = 0;
+        this.ParamLen = 0;
+        this.DllNameId = 0;
+        this.ConstValue = 0L;
+        this.ExtraFlags = 0;
+    }
+
+    public static Symbol InvalidSymbol() {
+        return new Symbol(SymbolKind.Invalid, 0, 0, 0, -1);
+    }
+
+    public bool IsValid() {
+        return this.Id > 0 && this.Kind != SymbolKind.Invalid;
+    }
+
+    public bool IsTypeSymbol() {
+        return this.Kind == SymbolKind.Class || this.Kind == SymbolKind.Struct ||
+               this.Kind == SymbolKind.Interface || this.Kind == SymbolKind.Enum ||
+               this.Kind == SymbolKind.Delegate || this.Kind == SymbolKind.TypeParam;
+    }
+
+    public bool IsStatic() {
+        return (this.Flags & AstFlags.Static()) != 0 || (this.Flags & AstFlags.Const()) != 0;
+    }
+}
+
+// Lexical scope chain for local variables, parameters, and block scopes.
+public class Scope {
+    public Scope Parent;
+    public int OwnerSymId;
+    public int Depth;
+    private Dictionary<int, int> bindings;
+
+    public Scope(Scope parent, int ownerSymId) {
+        this.Parent = parent;
+        this.OwnerSymId = ownerSymId;
+        this.Depth = parent != null ? parent.Depth + 1 : 0;
+        this.bindings = new Dictionary<int, int>();
+    }
+
+    public int LookupLocal(int nameId) {
+        if (nameId <= 0) { return 0; }
+        int symId = 0;
+        if (this.bindings.TryGetValue(nameId, out symId)) {
+            return symId;
+        }
+        return 0;
+    }
+
+    public int LookupChain(int nameId) {
+        if (nameId <= 0) { return 0; }
+        Scope cur = this;
+        while (cur != null) {
+            int symId = 0;
+            if (cur.bindings.TryGetValue(nameId, out symId)) {
+                return symId;
+            }
+            cur = cur.Parent;
+        }
+        return 0;
+    }
+
+    public bool Declare(int nameId, int symId) {
+        if (nameId <= 0 || symId <= 0) { return false; }
+        if (this.bindings.ContainsKey(nameId)) {
+            return false;
+        }
+        this.bindings[nameId] = symId;
+        return true;
+    }
+}
+
+// Data-oriented symbol arena, member/param pools, overload resolver, and explicit [Intrinsic] registry.
+public class SymbolTable {
+    public List<Symbol> Symbols;
+    public Dictionary<int, List<int>> GlobalByName;
+    public Dictionary<int, int> FullNameIndex;
+
+    public List<int> MemberPool;
+    public List<int> IfacePool;
+    public List<int> TypeParamPool;
+    public List<int> ParamPool;
+
+    private Dictionary<int, List<int>> memberBuckets;
+    private Dictionary<int, List<int>> partialDecls;
+    private bool membersFinalized;
+
+    // Explicit [Intrinsic("...")] registry (replaces hardcoded stdlib dispatch walls).
+    private Dictionary<int, int> intrinsicNameToId;
+    private List<int> intrinsicIdToName;
+    private Dictionary<int, int> intrinsicIdToSym;
+
+    public SymbolTable() {
+        this.Symbols = new List<Symbol>();
+        this.Symbols.Add(Symbol.InvalidSymbol()); // SymId 0 = Invalid
+
+        this.GlobalByName = new Dictionary<int, List<int>>();
+        this.FullNameIndex = new Dictionary<int, int>();
+
+        this.MemberPool = new List<int>();
+        this.IfacePool = new List<int>();
+        this.TypeParamPool = new List<int>();
+        this.ParamPool = new List<int>();
+
+        this.memberBuckets = new Dictionary<int, List<int>>();
+        this.partialDecls = new Dictionary<int, List<int>>();
+        this.membersFinalized = false;
+
+        this.intrinsicNameToId = new Dictionary<int, int>();
+        this.intrinsicIdToName = new List<int>();
+        this.intrinsicIdToName.Add(0); // IntrinsicId 0 = none
+        this.intrinsicIdToSym = new Dictionary<int, int>();
+    }
+
+    public int SymbolCount() {
+        return this.Symbols.Count;
+    }
+
+    public int AddSymbol(Symbol sym) {
+        int id = this.Symbols.Count;
+        sym.Id = id;
+        this.Symbols.Add(sym);
+
+        if (sym.FullNameId > 0 && (sym.IsTypeSymbol() || sym.Kind == SymbolKind.Namespace)) {
+            if (!this.FullNameIndex.ContainsKey(sym.FullNameId)) {
+                this.FullNameIndex[sym.FullNameId] = id;
+            }
+        }
+
+        if (sym.NameId > 0 && (sym.IsTypeSymbol() || sym.Kind == SymbolKind.Namespace)) {
+            bool isTopOrNs = sym.ParentSymId <= 0 || this.GetSymbol(sym.ParentSymId).Kind == SymbolKind.Namespace;
+            if (isTopOrNs) {
+                List<int> bucket = null;
+                if (!this.GlobalByName.TryGetValue(sym.NameId, out bucket)) {
+                    bucket = new List<int>();
+                    this.GlobalByName[sym.NameId] = bucket;
+                }
+                bucket.Add(id);
+            }
+        }
+        return id;
+    }
+
+    public Symbol GetSymbol(int symId) {
+        if (symId <= 0 || symId >= this.Symbols.Count) {
+            return this.Symbols[0];
+        }
+        return this.Symbols[symId];
+    }
+
+    public void SetSymbol(int symId, Symbol sym) {
+        if (symId <= 0 || symId >= this.Symbols.Count) { return; }
+        sym.Id = symId;
+        this.Symbols[symId] = sym;
+    }
+
+    public int LookupFullName(int fullNameId) {
+        if (fullNameId <= 0) { return 0; }
+        int symId = 0;
+        if (this.FullNameIndex.TryGetValue(fullNameId, out symId)) {
+            return symId;
+        }
+        return 0;
+    }
+
+    // ---- Member / Parameter / TypeParam / Interface / Partial-Decl Pools ----
+
+    public void AddMember(int ownerSymId, int memberSymId) {
+        if (ownerSymId <= 0 || memberSymId <= 0) { return; }
+        List<int> list = null;
+        if (!this.memberBuckets.TryGetValue(ownerSymId, out list)) {
+            list = new List<int>();
+            this.memberBuckets[ownerSymId] = list;
+        }
+        list.Add(memberSymId);
+        this.membersFinalized = false;
+    }
+
+    public void FinalizeMembers() {
+        this.MemberPool.Clear();
+        int count = this.Symbols.Count;
+        for (int i = 1; i < count; i = i + 1) {
+            List<int> bucket = null;
+            if (this.memberBuckets.TryGetValue(i, out bucket) && bucket != null && bucket.Count > 0) {
+                Symbol sym = this.Symbols[i];
+                sym.MemberStart = this.MemberPool.Count;
+                sym.MemberLen = bucket.Count;
+                for (int m = 0; m < bucket.Count; m = m + 1) {
+                    this.MemberPool.Add(bucket[m]);
+                }
+                this.Symbols[i] = sym;
+            }
+        }
+        this.membersFinalized = true;
+    }
+
+    public int GetMemberCount(int ownerSymId) {
+        if (ownerSymId <= 0 || ownerSymId >= this.Symbols.Count) { return 0; }
+        if (this.membersFinalized) {
+            return this.Symbols[ownerSymId].MemberLen;
+        }
+        List<int> bucket = null;
+        if (this.memberBuckets.TryGetValue(ownerSymId, out bucket) && bucket != null) {
+            return bucket.Count;
+        }
+        return 0;
+    }
+
+    public int GetMember(int ownerSymId, int index) {
+        if (ownerSymId <= 0 || ownerSymId >= this.Symbols.Count || index < 0) { return 0; }
+        if (this.membersFinalized) {
+            Symbol s = this.Symbols[ownerSymId];
+            if (index >= s.MemberLen) { return 0; }
+            return this.MemberPool[s.MemberStart + index];
+        }
+        List<int> bucket = null;
+        if (this.memberBuckets.TryGetValue(ownerSymId, out bucket) && bucket != null && index < bucket.Count) {
+            return bucket[index];
+        }
+        return 0;
+    }
+
+    public void SetParams(int symId, List<int> paramSymIds) {
+        if (symId <= 0 || symId >= this.Symbols.Count) { return; }
+        Symbol s = this.Symbols[symId];
+        if (paramSymIds == null || paramSymIds.Count == 0) {
+            s.ParamStart = 0;
+            s.ParamLen = 0;
+        } else {
+            s.ParamStart = this.ParamPool.Count;
+            s.ParamLen = paramSymIds.Count;
+            for (int i = 0; i < paramSymIds.Count; i = i + 1) {
+                this.ParamPool.Add(paramSymIds[i]);
+            }
+        }
+        this.Symbols[symId] = s;
+    }
+
+    public int GetParamCount(int symId) {
+        if (symId <= 0 || symId >= this.Symbols.Count) { return 0; }
+        return this.Symbols[symId].ParamLen;
+    }
+
+    public int GetParam(int symId, int index) {
+        Symbol s = this.GetSymbol(symId);
+        if (index < 0 || index >= s.ParamLen) { return 0; }
+        return this.ParamPool[s.ParamStart + index];
+    }
+
+    public void SetTypeParams(int symId, List<int> tpSymIds) {
+        if (symId <= 0 || symId >= this.Symbols.Count) { return; }
+        Symbol s = this.Symbols[symId];
+        if (tpSymIds == null || tpSymIds.Count == 0) {
+            s.TypeParamStart = 0;
+            s.TypeParamLen = 0;
+        } else {
+            s.TypeParamStart = this.TypeParamPool.Count;
+            s.TypeParamLen = tpSymIds.Count;
+            for (int i = 0; i < tpSymIds.Count; i = i + 1) {
+                this.TypeParamPool.Add(tpSymIds[i]);
+            }
+        }
+        this.Symbols[symId] = s;
+    }
+
+    public int GetTypeParamCount(int symId) {
+        if (symId <= 0 || symId >= this.Symbols.Count) { return 0; }
+        return this.Symbols[symId].TypeParamLen;
+    }
+
+    public int GetTypeParam(int symId, int index) {
+        Symbol s = this.GetSymbol(symId);
+        if (index < 0 || index >= s.TypeParamLen) { return 0; }
+        return this.TypeParamPool[s.TypeParamStart + index];
+    }
+
+    public List<int> GetTypeParamList(int symId) {
+        List<int> list = new List<int>();
+        Symbol s = this.GetSymbol(symId);
+        for (int i = 0; i < s.TypeParamLen; i = i + 1) {
+            list.Add(this.TypeParamPool[s.TypeParamStart + i]);
+        }
+        return list;
+    }
+
+    public void SetInterfaces(int symId, List<int> ifaceTypeIds) {
+        if (symId <= 0 || symId >= this.Symbols.Count) { return; }
+        Symbol s = this.Symbols[symId];
+        if (ifaceTypeIds == null || ifaceTypeIds.Count == 0) {
+            s.IfaceStart = 0;
+            s.IfaceLen = 0;
+        } else {
+            s.IfaceStart = this.IfacePool.Count;
+            s.IfaceLen = ifaceTypeIds.Count;
+            for (int i = 0; i < ifaceTypeIds.Count; i = i + 1) {
+                this.IfacePool.Add(ifaceTypeIds[i]);
+            }
+        }
+        this.Symbols[symId] = s;
+    }
+
+    public int GetInterfaceCount(int symId) {
+        if (symId <= 0 || symId >= this.Symbols.Count) { return 0; }
+        return this.Symbols[symId].IfaceLen;
+    }
+
+    public int GetInterface(int symId, int index) {
+        Symbol s = this.GetSymbol(symId);
+        if (index < 0 || index >= s.IfaceLen) { return 0; }
+        return this.IfacePool[s.IfaceStart + index];
+    }
+
+    public void AddPartialDecl(int symId, int astNodeId) {
+        if (symId <= 0 || astNodeId < 0) { return; }
+        List<int> list = null;
+        if (!this.partialDecls.TryGetValue(symId, out list)) {
+            list = new List<int>();
+            this.partialDecls[symId] = list;
+        }
+        list.Add(astNodeId);
+    }
+
+    public List<int> GetPartialDecls(int symId) {
+        List<int> list = null;
+        if (this.partialDecls.TryGetValue(symId, out list)) {
+            return list;
+        }
+        List<int> single = new List<int>();
+        Symbol s = this.GetSymbol(symId);
+        if (s.IsValid() && s.AstNodeId >= 0) {
+            single.Add(s.AstNodeId);
+        }
+        return single;
+    }
+
+    // ---- Explicit [Intrinsic("...")] Registry ----
+
+    public int RegisterIntrinsic(int intrinsicNameId, int symId) {
+        if (intrinsicNameId <= 0) { return 0; }
+        int id = 0;
+        if (!this.intrinsicNameToId.TryGetValue(intrinsicNameId, out id)) {
+            id = this.intrinsicIdToName.Count;
+            this.intrinsicIdToName.Add(intrinsicNameId);
+            this.intrinsicNameToId[intrinsicNameId] = id;
+        }
+        if (symId > 0) {
+            this.intrinsicIdToSym[id] = symId;
+            Symbol s = this.GetSymbol(symId);
+            if (s.IsValid()) {
+                s.IntrinsicId = id;
+                this.SetSymbol(symId, s);
+            }
+        }
+        return id;
+    }
+
+    public int LookupIntrinsic(int intrinsicNameId) {
+        if (intrinsicNameId <= 0) { return 0; }
+        int id = 0;
+        if (this.intrinsicNameToId.TryGetValue(intrinsicNameId, out id)) {
+            return id;
+        }
+        return 0;
+    }
+
+    public int LookupIntrinsicSym(int intrinsicNameId) {
+        int id = this.LookupIntrinsic(intrinsicNameId);
+        if (id <= 0) { return 0; }
+        int symId = 0;
+        if (this.intrinsicIdToSym.TryGetValue(id, out symId)) {
+            return symId;
+        }
+        return 0;
+    }
+
+    public int GetIntrinsicNameId(int intrinsicId) {
+        if (intrinsicId <= 0 || intrinsicId >= this.intrinsicIdToName.Count) { return 0; }
+        return this.intrinsicIdToName[intrinsicId];
+    }
+
+    public int IntrinsicCount() {
+        return this.intrinsicIdToName.Count - 1;
+    }
+
+    // ---- Member Lookup & Inheritance Hierarchy ----
+
+    public int LookupDirectMember(int typeSymId, int nameId) {
+        if (typeSymId <= 0 || nameId <= 0) { return 0; }
+        int mCount = this.GetMemberCount(typeSymId);
+        for (int i = 0; i < mCount; i = i + 1) {
+            int mid = this.GetMember(typeSymId, i);
+            if (this.GetSymbol(mid).NameId == nameId) {
+                return mid;
+            }
+        }
+        return 0;
+    }
+
+    public int LookupMember(int typeSymId, int nameId) {
+        if (typeSymId <= 0 || nameId <= 0) { return 0; }
+        int cur = typeSymId;
+        int depth = 0;
+        while (cur > 0 && depth < 64) {
+            int found = this.LookupDirectMember(cur, nameId);
+            if (found > 0) { return found; }
+            Symbol cs = this.GetSymbol(cur);
+            cur = cs.BaseSymId;
+            depth = depth + 1;
+        }
+        return 0;
+    }
+
+    public List<int> LookupMembers(int typeSymId, int nameId) {
+        List<int> results = new List<int>();
+        if (typeSymId <= 0 || nameId <= 0) { return results; }
+        int cur = typeSymId;
+        int depth = 0;
+        while (cur > 0 && depth < 64) {
+            int mCount = this.GetMemberCount(cur);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mid = this.GetMember(cur, i);
+                if (this.GetSymbol(mid).NameId == nameId) {
+                    results.Add(mid);
+                }
+            }
+            cur = this.GetSymbol(cur).BaseSymId;
+            depth = depth + 1;
+        }
+        return results;
+    }
+
+    public bool IsSubclassOf(int derivedSymId, int baseSymId) {
+        if (derivedSymId <= 0 || baseSymId <= 0) { return false; }
+        if (derivedSymId == baseSymId) { return true; }
+        int cur = this.GetSymbol(derivedSymId).BaseSymId;
+        int depth = 0;
+        while (cur > 0 && depth < 64) {
+            if (cur == baseSymId) { return true; }
+            cur = this.GetSymbol(cur).BaseSymId;
+            depth = depth + 1;
+        }
+        return false;
+    }
+
+    public bool ImplementsInterface(int typeSymId, int ifaceSymId, TypeInterner types) {
+        if (typeSymId <= 0 || ifaceSymId <= 0) { return false; }
+        if (typeSymId == ifaceSymId) { return true; }
+        int cur = typeSymId;
+        int depth = 0;
+        while (cur > 0 && depth < 64) {
+            int iCount = this.GetInterfaceCount(cur);
+            for (int i = 0; i < iCount; i = i + 1) {
+                int iTypeId = this.GetInterface(cur, i);
+                int iSym = types != null ? types.GetType(iTypeId).SymId : 0;
+                if (iSym == ifaceSymId) { return true; }
+                if (iSym > 0 && this.ImplementsInterface(iSym, ifaceSymId, types)) {
+                    return true;
+                }
+            }
+            cur = this.GetSymbol(cur).BaseSymId;
+            depth = depth + 1;
+        }
+        return false;
+    }
+
+    // ---- Overload Resolution (exact match -> widening -> base class) ----
+
+    public int ResolveOverload(int typeSymId, int nameId, List<int> argTypes, TypeInterner types) {
+        return this.ResolveOverloadSubst(typeSymId, nameId, argTypes, null, null, types);
+    }
+
+    public int ResolveOverloadSubst(
+        int typeSymId,
+        int nameId,
+        List<int> argTypes,
+        List<int> ownerTypeParamSyms,
+        List<int> ownerTypeArgs,
+        TypeInterner types
+    ) {
+        if (typeSymId <= 0 || nameId <= 0 || types == null) { return 0; }
+        int bestSym = 0;
+        int bestScore = 1000000;
+
+        int cur = typeSymId;
+        int classDepth = 0;
+        while (cur > 0 && classDepth < 64) {
+            int mCount = this.GetMemberCount(cur);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mid = this.GetMember(cur, i);
+                Symbol ms = this.GetSymbol(mid);
+                if (ms.NameId != nameId || ms.Kind != SymbolKind.Method) { continue; }
+                int score = this.ScoreCallable(mid, argTypes, ownerTypeParamSyms, ownerTypeArgs, types, classDepth);
+                if (score >= 0 && score < bestScore) {
+                    bestScore = score;
+                    bestSym = mid;
+                }
+            }
+            cur = this.GetSymbol(cur).BaseSymId;
+            classDepth = classDepth + 1;
+        }
+        return bestSym;
+    }
+
+    public int ResolveCtorOverload(int typeSymId, List<int> argTypes, TypeInterner types) {
+        return this.ResolveCtorOverloadSubst(typeSymId, argTypes, null, null, types);
+    }
+
+    public int ResolveCtorOverloadSubst(
+        int typeSymId,
+        List<int> argTypes,
+        List<int> ownerTypeParamSyms,
+        List<int> ownerTypeArgs,
+        TypeInterner types
+    ) {
+        if (typeSymId <= 0 || types == null) { return 0; }
+        int bestSym = 0;
+        int bestScore = 1000000;
+
+        int mCount = this.GetMemberCount(typeSymId);
+        for (int i = 0; i < mCount; i = i + 1) {
+            int mid = this.GetMember(typeSymId, i);
+            Symbol ms = this.GetSymbol(mid);
+            if (ms.Kind != SymbolKind.Ctor) { continue; }
+            int score = this.ScoreCallable(mid, argTypes, ownerTypeParamSyms, ownerTypeArgs, types, 0);
+            if (score >= 0 && score < bestScore) {
+                bestScore = score;
+                bestSym = mid;
+            }
+        }
+        return bestSym;
+    }
+
+    // Lower score is better; returns -1 if incompatible.
+    // Tier 0 (0..99): exact match at derived class
+    // Tier 1 (100..999): numeric widening / assignable conversion
+    // Base-class distance adds +1000 per inheritance hop (derived always preferred over base).
+    private int ScoreCallable(
+        int callableSymId,
+        List<int> argTypes,
+        List<int> ownerTpSyms,
+        List<int> ownerTpArgs,
+        TypeInterner types,
+        int classDepth
+    ) {
+        int paramCount = this.GetParamCount(callableSymId);
+        int argCount = argTypes != null ? argTypes.Count : 0;
+
+        bool hasParams = false;
+        int paramsElemType = types.TypeError;
+        if (paramCount > 0) {
+            Symbol lastP = this.GetSymbol(this.GetParam(callableSymId, paramCount - 1));
+            if ((lastP.Flags & AstFlags.Params()) != 0) {
+                hasParams = true;
+                int pType = types.SubstituteType(lastP.TypeId, ownerTpSyms, ownerTpArgs);
+                SemaType pti = types.GetType(pType);
+                if (pti.Kind == TypeKind.Array) {
+                    paramsElemType = pti.ElemTypeId;
+                }
+            }
+        }
+
+        int fixedCount = hasParams ? paramCount - 1 : paramCount;
+        if (!hasParams && argCount > paramCount) { return -1; }
+
+        // Check missing arguments have default values.
+        for (int i = argCount; i < fixedCount; i = i + 1) {
+            Symbol ps = this.GetSymbol(this.GetParam(callableSymId, i));
+            if ((ps.ExtraFlags & SymExtraFlags.HasDefaultVal()) == 0) {
+                return -1;
+            }
+        }
+
+        int score = classDepth * 1000;
+        if (argCount < fixedCount) {
+            score = score + (fixedCount - argCount) * 5;
+        }
+
+        int checkFixed = argCount < fixedCount ? argCount : fixedCount;
+        for (int i = 0; i < checkFixed; i = i + 1) {
+            Symbol ps = this.GetSymbol(this.GetParam(callableSymId, i));
+            int pType = types.SubstituteType(ps.TypeId, ownerTpSyms, ownerTpArgs);
+            int aType = argTypes[i];
+            int argCost = this.ScoreArgConversion(pType, aType, types);
+            if (argCost < 0) { return -1; }
+            score = score + argCost;
+        }
+
+        if (hasParams) {
+            if (argCount == paramCount) {
+                Symbol lastP = this.GetSymbol(this.GetParam(callableSymId, paramCount - 1));
+                int arrType = types.SubstituteType(lastP.TypeId, ownerTpSyms, ownerTpArgs);
+                int directCost = this.ScoreArgConversion(arrType, argTypes[paramCount - 1], types);
+                if (directCost >= 0) {
+                    return score + directCost;
+                }
+            }
+            score = score + 50; // params expansion penalty
+            for (int i = fixedCount; i < argCount; i = i + 1) {
+                int c = this.ScoreArgConversion(paramsElemType, argTypes[i], types);
+                if (c < 0) { return -1; }
+                score = score + c;
+            }
+        }
+
+        return score;
+    }
+
+    private int ScoreArgConversion(int paramTypeId, int argTypeId, TypeInterner types) {
+        if (paramTypeId == argTypeId) { return 0; }
+        if (types.IsError(paramTypeId) || types.IsError(argTypeId)) { return 1; }
+        int unrefParam = types.UnwrapRef(paramTypeId);
+        int unrefArg = types.UnwrapRef(argTypeId);
+        if (unrefParam == unrefArg) { return 0; }
+        if (types.CanImplicitWiden(unrefArg, unrefParam)) { return 10; }
+        if (types.GetType(unrefParam).Kind == TypeKind.Nullable && types.GetType(unrefParam).ElemTypeId == unrefArg) {
+            return 12;
+        }
+        if (types.GetType(unrefArg).Kind == TypeKind.Null && types.IsAssignable(unrefParam, unrefArg, this)) {
+            return 15;
+        }
+        if (types.GetType(unrefParam).Kind == TypeKind.TypeParam) { return 20; }
+        if (types.IsAssignable(unrefParam, unrefArg, this)) {
+            return types.GetType(unrefParam).Kind == TypeKind.Object ? 40 : 25;
+        }
+        return -1;
+    }
+}

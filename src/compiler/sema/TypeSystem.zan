@@ -1,0 +1,962 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+
+namespace Zan.Compiler.Sema;
+
+// Canonical type categories covering primitives, nominals, structural wrappers, and generics.
+public enum TypeKind {
+    Error = 0,
+    Void = 1,
+    Bool = 2,
+    Char = 3,
+    I8 = 4,
+    U8 = 5,
+    I16 = 6,
+    U16 = 7,
+    I32 = 8,
+    U32 = 9,
+    I64 = 10,
+    U64 = 11,
+    NInt = 12,
+    NUInt = 13,
+    F32 = 14,
+    F64 = 15,
+    Decimal = 16,
+    String = 17,
+    Object = 18,
+    Null = 19,
+    Class = 20,
+    Struct = 21,
+    Interface = 22,
+    Enum = 23,
+    Delegate = 24,
+    Array = 25,
+    Nullable = 26,
+    Ref = 27,
+    Ptr = 28,
+    Func = 29,
+    TypeParam = 30,
+    GenericInst = 31,
+    Task = 32
+}
+
+// Bitmask flags packed into SemaType.Flags.
+public class TypeFlags {
+    public static int None() { return 0; }
+    public static int IsValueType() { return 1; }
+    public static int NeedsArc() { return 2; }
+    public static int IsUnmanaged() { return 4; }
+    public static int IsNumeric() { return 8; }
+    public static int IsSigned() { return 16; }
+    public static int IsFloat() { return 32; }
+    public static int IsPolymorphic() { return 64; }
+    public static int LayoutComputed() { return 128; }
+}
+
+// Flat POD type descriptor stored in TypeInterner.Types.
+// Zero heap pointers per type; generic/function arguments live in TypeInterner.TypeArgPool.
+public struct SemaType {
+    public TypeKind Kind;
+    public int SymId;
+    public int ElemTypeId;
+    public int ArgStart;
+    public int ArgLen;
+    public int SizeBytes;
+    public int AlignBytes;
+    public int Flags;
+    public int PayloadSize;
+    public int Rank;
+
+    public SemaType(TypeKind kind, int symId, int elemTypeId, int argStart, int argLen, int sizeBytes, int alignBytes, int flags) {
+        this.Kind = kind;
+        this.SymId = symId;
+        this.ElemTypeId = elemTypeId;
+        this.ArgStart = argStart;
+        this.ArgLen = argLen;
+        this.SizeBytes = sizeBytes;
+        this.AlignBytes = alignBytes;
+        this.Flags = flags;
+        this.PayloadSize = 0;
+        this.Rank = 1;
+    }
+}
+
+// Deduplicating type arena owning all canonical TypeId entries.
+// TypeId 0 is permanently reserved for TypeKind.Error.
+public class TypeInterner {
+    public List<SemaType> Types;
+    public List<int> TypeArgPool;
+    public int PointerSize;
+
+    // Pre-interned primitive type IDs.
+    public int TypeError;
+    public int TypeVoid;
+    public int TypeBool;
+    public int TypeChar;
+    public int TypeI8;
+    public int TypeU8;
+    public int TypeI16;
+    public int TypeU16;
+    public int TypeI32;
+    public int TypeU32;
+    public int TypeI64;
+    public int TypeU64;
+    public int TypeNInt;
+    public int TypeNUInt;
+    public int TypeF32;
+    public int TypeF64;
+    public int TypeDecimal;
+    public int TypeString;
+    public int TypeObject;
+    public int TypeNull;
+
+    private Dictionary<string, int> structuralCache;
+
+    public TypeInterner() {
+        this.Init(8);
+    }
+
+    public TypeInterner(TargetSpec target) {
+        int ptrSize = target != null ? target.PointerSize() : 8;
+        this.Init(ptrSize);
+    }
+
+    private void Init(int ptrSize) {
+        this.Types = new List<SemaType>();
+        this.TypeArgPool = new List<int>();
+        this.PointerSize = ptrSize > 0 ? ptrSize : 8;
+        this.structuralCache = new Dictionary<string, int>();
+
+        int valUnm = TypeFlags.IsValueType() | TypeFlags.IsUnmanaged() | TypeFlags.LayoutComputed();
+        int signedInt = valUnm | TypeFlags.IsNumeric() | TypeFlags.IsSigned();
+        int unsignedInt = valUnm | TypeFlags.IsNumeric();
+        int floatFlags = valUnm | TypeFlags.IsNumeric() | TypeFlags.IsSigned() | TypeFlags.IsFloat();
+        int refArc = TypeFlags.NeedsArc() | TypeFlags.LayoutComputed();
+
+        this.TypeError = this.AllocRaw(new SemaType(TypeKind.Error, 0, 0, 0, 0, 0, 1, TypeFlags.LayoutComputed()));
+        this.TypeVoid = this.AllocRaw(new SemaType(TypeKind.Void, 0, 0, 0, 0, 0, 1, TypeFlags.LayoutComputed()));
+        this.TypeBool = this.AllocRaw(new SemaType(TypeKind.Bool, 0, 0, 0, 0, 1, 1, valUnm));
+        this.TypeChar = this.AllocRaw(new SemaType(TypeKind.Char, 0, 0, 0, 0, 2, 2, unsignedInt));
+        this.TypeI8 = this.AllocRaw(new SemaType(TypeKind.I8, 0, 0, 0, 0, 1, 1, signedInt));
+        this.TypeU8 = this.AllocRaw(new SemaType(TypeKind.U8, 0, 0, 0, 0, 1, 1, unsignedInt));
+        this.TypeI16 = this.AllocRaw(new SemaType(TypeKind.I16, 0, 0, 0, 0, 2, 2, signedInt));
+        this.TypeU16 = this.AllocRaw(new SemaType(TypeKind.U16, 0, 0, 0, 0, 2, 2, unsignedInt));
+        this.TypeI32 = this.AllocRaw(new SemaType(TypeKind.I32, 0, 0, 0, 0, 4, 4, signedInt));
+        this.TypeU32 = this.AllocRaw(new SemaType(TypeKind.U32, 0, 0, 0, 0, 4, 4, unsignedInt));
+        this.TypeI64 = this.AllocRaw(new SemaType(TypeKind.I64, 0, 0, 0, 0, 8, 8, signedInt));
+        this.TypeU64 = this.AllocRaw(new SemaType(TypeKind.U64, 0, 0, 0, 0, 8, 8, unsignedInt));
+        this.TypeNInt = this.AllocRaw(new SemaType(TypeKind.NInt, 0, 0, 0, 0, this.PointerSize, this.PointerSize, signedInt));
+        this.TypeNUInt = this.AllocRaw(new SemaType(TypeKind.NUInt, 0, 0, 0, 0, this.PointerSize, this.PointerSize, unsignedInt));
+        this.TypeF32 = this.AllocRaw(new SemaType(TypeKind.F32, 0, 0, 0, 0, 4, 4, floatFlags));
+        this.TypeF64 = this.AllocRaw(new SemaType(TypeKind.F64, 0, 0, 0, 0, 8, 8, floatFlags));
+        this.TypeDecimal = this.AllocRaw(new SemaType(TypeKind.Decimal, 0, 0, 0, 0, 16, 16, floatFlags));
+        this.TypeString = this.AllocRaw(new SemaType(TypeKind.String, 0, 0, 0, 0, this.PointerSize, this.PointerSize, refArc));
+        this.TypeObject = this.AllocRaw(new SemaType(TypeKind.Object, 0, 0, 0, 0, this.PointerSize, this.PointerSize, refArc));
+        this.TypeNull = this.AllocRaw(new SemaType(TypeKind.Null, 0, 0, 0, 0, this.PointerSize, this.PointerSize, TypeFlags.LayoutComputed()));
+    }
+
+    private int AllocRaw(SemaType info) {
+        int id = this.Types.Count;
+        this.Types.Add(info);
+        return id;
+    }
+
+    public int TypeCount() {
+        return this.Types.Count;
+    }
+
+    public SemaType GetType(int typeId) {
+        if (typeId <= 0 || typeId >= this.Types.Count) {
+            return this.Types[0];
+        }
+        return this.Types[typeId];
+    }
+
+    public void SetType(int typeId, SemaType info) {
+        if (typeId <= 0 || typeId >= this.Types.Count) {
+            return;
+        }
+        this.Types[typeId] = info;
+    }
+
+    public int GetTypeArg(int typeId, int index) {
+        SemaType ti = this.GetType(typeId);
+        if (index < 0 || index >= ti.ArgLen) { return this.TypeError; }
+        return this.TypeArgPool[ti.ArgStart + index];
+    }
+
+    public List<int> GetTypeArgs(int typeId) {
+        List<int> args = new List<int>();
+        SemaType ti = this.GetType(typeId);
+        for (int i = 0; i < ti.ArgLen; i = i + 1) {
+            args.Add(this.TypeArgPool[ti.ArgStart + i]);
+        }
+        return args;
+    }
+
+    private int AppendTypeArgs(List<int> args) {
+        if (args == null || args.Count == 0) { return 0; }
+        int start = this.TypeArgPool.Count;
+        for (int i = 0; i < args.Count; i = i + 1) {
+            this.TypeArgPool.Add(args[i]);
+        }
+        return start;
+    }
+
+    // ---- Nominal type allocation ----
+
+    public int AllocNominalType(TypeKind kind, int symId) {
+        int size = this.PointerSize;
+        int align = this.PointerSize;
+        int flags = TypeFlags.None();
+        int elem = 0;
+
+        if (kind == TypeKind.Class) {
+            flags = TypeFlags.NeedsArc();
+        } else if (kind == TypeKind.Interface) {
+            flags = TypeFlags.NeedsArc() | TypeFlags.IsPolymorphic() | TypeFlags.LayoutComputed();
+        } else if (kind == TypeKind.Delegate) {
+            flags = TypeFlags.NeedsArc() | TypeFlags.LayoutComputed();
+        } else if (kind == TypeKind.Struct) {
+            size = 0;
+            align = 1;
+            flags = TypeFlags.IsValueType() | TypeFlags.IsUnmanaged();
+        } else if (kind == TypeKind.Enum) {
+            size = 4;
+            align = 4;
+            elem = this.TypeI32;
+            flags = TypeFlags.IsValueType() | TypeFlags.IsUnmanaged() | TypeFlags.LayoutComputed();
+        } else if (kind == TypeKind.TypeParam) {
+            size = this.PointerSize;
+            align = this.PointerSize;
+            flags = TypeFlags.None();
+        }
+
+        SemaType info = new SemaType(kind, symId, elem, 0, 0, size, align, flags);
+        return this.AllocRaw(info);
+    }
+
+    public void SetEnumUnderlying(int enumTypeId, int underlyingTypeId) {
+        SemaType et = this.GetType(enumTypeId);
+        if (et.Kind != TypeKind.Enum) { return; }
+        SemaType ut = this.GetType(underlyingTypeId);
+        if (ut.Kind == TypeKind.Error) {
+            underlyingTypeId = this.TypeI32;
+            ut = this.GetType(this.TypeI32);
+        }
+        et.ElemTypeId = underlyingTypeId;
+        et.SizeBytes = ut.SizeBytes;
+        et.AlignBytes = ut.AlignBytes;
+        et.Flags = TypeFlags.IsValueType() | TypeFlags.IsUnmanaged() | TypeFlags.LayoutComputed();
+        if ((ut.Flags & TypeFlags.IsSigned()) != 0) {
+            et.Flags = et.Flags | TypeFlags.IsSigned();
+        }
+        this.SetType(enumTypeId, et);
+    }
+
+    public void MarkPolymorphic(int classTypeId) {
+        SemaType ct = this.GetType(classTypeId);
+        if (ct.Kind != TypeKind.Class) { return; }
+        ct.Flags = ct.Flags | TypeFlags.IsPolymorphic();
+        this.SetType(classTypeId, ct);
+    }
+
+    // ---- Structural deduplicated type constructors ----
+
+    public int MakeArray(int elemTypeId) {
+        return this.MakeArray(elemTypeId, 1);
+    }
+
+    public int MakeArray(int elemTypeId, int rank) {
+        if (rank <= 0) { rank = 1; }
+        string key = "A:" + Convert.ToString(elemTypeId) + ":" + Convert.ToString(rank);
+        int existing = 0;
+        if (this.structuralCache.TryGetValue(key, out existing)) {
+            return existing;
+        }
+        int flags = TypeFlags.NeedsArc() | TypeFlags.LayoutComputed();
+        SemaType info = new SemaType(TypeKind.Array, 0, elemTypeId, 0, 0, this.PointerSize, this.PointerSize, flags);
+        info.Rank = rank;
+        int id = this.AllocRaw(info);
+        this.structuralCache[key] = id;
+        return id;
+    }
+
+    public int MakeNullable(int innerTypeId) {
+        if (innerTypeId == this.TypeError) { return this.TypeError; }
+        SemaType inner = this.GetType(innerTypeId);
+        if (inner.Kind == TypeKind.Nullable) { return innerTypeId; }
+        string key = "N:" + Convert.ToString(innerTypeId);
+        int existing = 0;
+        if (this.structuralCache.TryGetValue(key, out existing)) {
+            return existing;
+        }
+
+        int size = this.PointerSize;
+        int align = this.PointerSize;
+        int flags = TypeFlags.LayoutComputed();
+        if ((inner.Flags & TypeFlags.IsValueType()) != 0) {
+            // Nullable<ValueType> = { bool hasValue; T value; } inline value type.
+            align = inner.AlignBytes > 1 ? inner.AlignBytes : 1;
+            int valOff = TypeInterner.AlignUp(1, align);
+            size = TypeInterner.AlignUp(valOff + inner.SizeBytes, align);
+            flags = flags | TypeFlags.IsValueType();
+            if ((inner.Flags & TypeFlags.NeedsArc()) != 0) {
+                flags = flags | TypeFlags.NeedsArc();
+            } else if ((inner.Flags & TypeFlags.IsUnmanaged()) != 0) {
+                flags = flags | TypeFlags.IsUnmanaged();
+            }
+        } else {
+            // Nullable reference type shares pointer layout with ARC flag.
+            if ((inner.Flags & TypeFlags.NeedsArc()) != 0) {
+                flags = flags | TypeFlags.NeedsArc();
+            }
+        }
+
+        SemaType info = new SemaType(TypeKind.Nullable, inner.SymId, innerTypeId, 0, 0, size, align, flags);
+        int id = this.AllocRaw(info);
+        this.structuralCache[key] = id;
+        return id;
+    }
+
+    public int MakeRef(int innerTypeId) {
+        string key = "R:" + Convert.ToString(innerTypeId);
+        int existing = 0;
+        if (this.structuralCache.TryGetValue(key, out existing)) {
+            return existing;
+        }
+        SemaType info = new SemaType(TypeKind.Ref, 0, innerTypeId, 0, 0, this.PointerSize, this.PointerSize, TypeFlags.LayoutComputed());
+        int id = this.AllocRaw(info);
+        this.structuralCache[key] = id;
+        return id;
+    }
+
+    public int MakePtr(int innerTypeId) {
+        string key = "P:" + Convert.ToString(innerTypeId);
+        int existing = 0;
+        if (this.structuralCache.TryGetValue(key, out existing)) {
+            return existing;
+        }
+        int flags = TypeFlags.IsValueType() | TypeFlags.IsUnmanaged() | TypeFlags.LayoutComputed();
+        SemaType info = new SemaType(TypeKind.Ptr, 0, innerTypeId, 0, 0, this.PointerSize, this.PointerSize, flags);
+        int id = this.AllocRaw(info);
+        this.structuralCache[key] = id;
+        return id;
+    }
+
+    public int MakeFunc(int returnTypeId, List<int> paramTypeIds) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("F:");
+        sb.Append(Convert.ToString(returnTypeId));
+        if (paramTypeIds != null) {
+            for (int i = 0; i < paramTypeIds.Count; i = i + 1) {
+                sb.Append(",");
+                sb.Append(Convert.ToString(paramTypeIds[i]));
+            }
+        }
+        string key = sb.ToString();
+        int existing = 0;
+        if (this.structuralCache.TryGetValue(key, out existing)) {
+            return existing;
+        }
+        int argLen = paramTypeIds != null ? paramTypeIds.Count : 0;
+        int argStart = this.AppendTypeArgs(paramTypeIds);
+        int flags = TypeFlags.NeedsArc() | TypeFlags.LayoutComputed();
+        SemaType info = new SemaType(TypeKind.Func, 0, returnTypeId, argStart, argLen, this.PointerSize, this.PointerSize, flags);
+        int id = this.AllocRaw(info);
+        this.structuralCache[key] = id;
+        return id;
+    }
+
+    public int MakeGenericInst(int genericDefTypeId, List<int> typeArgIds) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("G:");
+        sb.Append(Convert.ToString(genericDefTypeId));
+        if (typeArgIds != null) {
+            for (int i = 0; i < typeArgIds.Count; i = i + 1) {
+                sb.Append(",");
+                sb.Append(Convert.ToString(typeArgIds[i]));
+            }
+        }
+        string key = sb.ToString();
+        int existing = 0;
+        if (this.structuralCache.TryGetValue(key, out existing)) {
+            return existing;
+        }
+        SemaType defInfo = this.GetType(genericDefTypeId);
+        int argLen = typeArgIds != null ? typeArgIds.Count : 0;
+        int argStart = this.AppendTypeArgs(typeArgIds);
+        int size = defInfo.SizeBytes;
+        int align = defInfo.AlignBytes;
+        int flags = defInfo.Flags;
+        if (defInfo.Kind == TypeKind.Class || defInfo.Kind == TypeKind.Interface || defInfo.Kind == TypeKind.Delegate) {
+            size = this.PointerSize;
+            align = this.PointerSize;
+            flags = flags | TypeFlags.NeedsArc();
+        }
+        SemaType info = new SemaType(TypeKind.GenericInst, defInfo.SymId, genericDefTypeId, argStart, argLen, size, align, flags);
+        int id = this.AllocRaw(info);
+        this.structuralCache[key] = id;
+        return id;
+    }
+
+    public int MakeTask(int resultTypeId) {
+        if (resultTypeId <= 0) { resultTypeId = this.TypeVoid; }
+        string key = "T:" + Convert.ToString(resultTypeId);
+        int existing = 0;
+        if (this.structuralCache.TryGetValue(key, out existing)) {
+            return existing;
+        }
+        int flags = TypeFlags.NeedsArc() | TypeFlags.LayoutComputed();
+        SemaType info = new SemaType(TypeKind.Task, 0, resultTypeId, 0, 0, this.PointerSize, this.PointerSize, flags);
+        int id = this.AllocRaw(info);
+        this.structuralCache[key] = id;
+        return id;
+    }
+
+    // ---- ABI Layout Computation (docs/OBJECT_LAYOUT.md) ----
+
+    public static int AlignUp(int offset, int align) {
+        if (align <= 1) { return offset; }
+        int rem = offset % align;
+        if (rem == 0) { return offset; }
+        return offset + (align - rem);
+    }
+
+    // Computes inline zero-boxing value struct layout.
+    // Fills outOffsets with exact byte offsets for each instance field and returns total struct size.
+    public int ComputeStructLayout(int structTypeId, List<int> fieldTypeIds, List<int> outOffsets) {
+        SemaType st = this.GetType(structTypeId);
+        int offset = 0;
+        int maxAlign = 1;
+        bool needsArc = false;
+        bool isUnmanaged = true;
+
+        int count = fieldTypeIds != null ? fieldTypeIds.Count : 0;
+        for (int i = 0; i < count; i = i + 1) {
+            SemaType ft = this.GetType(fieldTypeIds[i]);
+            int fAlign = ft.AlignBytes > 0 ? ft.AlignBytes : 1;
+            int fSize = ft.SizeBytes > 0 ? ft.SizeBytes : 0;
+            offset = TypeInterner.AlignUp(offset, fAlign);
+            if (outOffsets != null) {
+                outOffsets.Add(offset);
+            }
+            offset = offset + fSize;
+            if (fAlign > maxAlign) { maxAlign = fAlign; }
+            if ((ft.Flags & TypeFlags.NeedsArc()) != 0) {
+                needsArc = true;
+                isUnmanaged = false;
+            }
+            if ((ft.Flags & TypeFlags.IsUnmanaged()) == 0) {
+                isUnmanaged = false;
+            }
+        }
+
+        int totalSize = count > 0 ? TypeInterner.AlignUp(offset, maxAlign) : 1;
+        if (totalSize == 0) { totalSize = 1; }
+
+        st.SizeBytes = totalSize;
+        st.PayloadSize = totalSize;
+        st.AlignBytes = maxAlign;
+        int flags = TypeFlags.IsValueType() | TypeFlags.LayoutComputed();
+        if (needsArc) { flags = flags | TypeFlags.NeedsArc(); }
+        if (isUnmanaged) { flags = flags | TypeFlags.IsUnmanaged(); }
+        st.Flags = flags;
+        this.SetType(structTypeId, st);
+        return totalSize;
+    }
+
+    // Computes canonical 8B-header class instance payload layout per docs/OBJECT_LAYOUT.md:
+    // [-8..-5] u32 rc, [-4..-1] u32 tw (implicit header before object pointer p),
+    // [+0] optional vptr (PointerSize bytes) iff polymorphic, [+...] naturally aligned fields.
+    // Returns total instance payload size starting from +0.
+    public int ComputeClassLayout(int classTypeId, int basePayloadSize, int baseAlign, bool hasVptr, List<int> fieldTypeIds, List<int> outOffsets) {
+        SemaType ct = this.GetType(classTypeId);
+        int offset = basePayloadSize;
+        int maxAlign = baseAlign > 1 ? baseAlign : 1;
+
+        if (offset == 0 && hasVptr) {
+            offset = this.PointerSize;
+            if (this.PointerSize > maxAlign) { maxAlign = this.PointerSize; }
+        }
+
+        int count = fieldTypeIds != null ? fieldTypeIds.Count : 0;
+        for (int i = 0; i < count; i = i + 1) {
+            SemaType ft = this.GetType(fieldTypeIds[i]);
+            int fAlign = ft.AlignBytes > 0 ? ft.AlignBytes : 1;
+            int fSize = ft.SizeBytes > 0 ? ft.SizeBytes : 0;
+            offset = TypeInterner.AlignUp(offset, fAlign);
+            if (outOffsets != null) {
+                outOffsets.Add(offset);
+            }
+            offset = offset + fSize;
+            if (fAlign > maxAlign) { maxAlign = fAlign; }
+        }
+
+        int payloadSize = TypeInterner.AlignUp(offset, maxAlign);
+        ct.SizeBytes = this.PointerSize;
+        ct.AlignBytes = this.PointerSize;
+        ct.PayloadSize = payloadSize;
+        ct.Flags = ct.Flags | TypeFlags.NeedsArc() | TypeFlags.LayoutComputed();
+        if (hasVptr) {
+            ct.Flags = ct.Flags | TypeFlags.IsPolymorphic();
+        }
+        this.SetType(classTypeId, ct);
+        return payloadSize;
+    }
+
+    // ---- Type predicates ----
+
+    public bool IsError(int typeId) { return this.GetType(typeId).Kind == TypeKind.Error; }
+    public bool IsVoid(int typeId) { return this.GetType(typeId).Kind == TypeKind.Void; }
+    public bool IsNumeric(int typeId) { return (this.GetType(typeId).Flags & TypeFlags.IsNumeric()) != 0; }
+    public bool IsSigned(int typeId) { return (this.GetType(typeId).Flags & TypeFlags.IsSigned()) != 0; }
+    public bool IsFloat(int typeId) { return (this.GetType(typeId).Flags & TypeFlags.IsFloat()) != 0; }
+    public bool IsValueType(int typeId) { return (this.GetType(typeId).Flags & TypeFlags.IsValueType()) != 0; }
+    public bool IsUnmanaged(int typeId) { return (this.GetType(typeId).Flags & TypeFlags.IsUnmanaged()) != 0; }
+    public bool NeedsArc(int typeId) { return (this.GetType(typeId).Flags & TypeFlags.NeedsArc()) != 0; }
+
+    public bool IsInteger(int typeId) {
+        SemaType ti = this.GetType(typeId);
+        return (ti.Flags & TypeFlags.IsNumeric()) != 0 && (ti.Flags & TypeFlags.IsFloat()) == 0;
+    }
+
+    public bool IsUnsigned(int typeId) {
+        SemaType ti = this.GetType(typeId);
+        return (ti.Flags & TypeFlags.IsNumeric()) != 0 && (ti.Flags & TypeFlags.IsSigned()) == 0;
+    }
+
+    public bool IsReferenceType(int typeId) {
+        SemaType ti = this.GetType(typeId);
+        switch (ti.Kind) {
+            case TypeKind.String:
+            case TypeKind.Object:
+            case TypeKind.Class:
+            case TypeKind.Interface:
+            case TypeKind.Delegate:
+            case TypeKind.Array:
+            case TypeKind.Func:
+            case TypeKind.Task:
+            case TypeKind.Null:
+                return true;
+            case TypeKind.GenericInst:
+                return (ti.Flags & TypeFlags.IsValueType()) == 0;
+            case TypeKind.Nullable:
+                return (ti.Flags & TypeFlags.IsValueType()) == 0;
+            default:
+                return false;
+        }
+    }
+
+    public bool IsNullableType(int typeId) {
+        return this.GetType(typeId).Kind == TypeKind.Nullable;
+    }
+
+    public int UnwrapNullable(int typeId) {
+        SemaType ti = this.GetType(typeId);
+        if (ti.Kind == TypeKind.Nullable) { return ti.ElemTypeId; }
+        return typeId;
+    }
+
+    public int UnwrapRef(int typeId) {
+        SemaType ti = this.GetType(typeId);
+        if (ti.Kind == TypeKind.Ref) { return ti.ElemTypeId; }
+        return typeId;
+    }
+
+    // ---- Numeric widening & promotion ----
+
+    public bool CanImplicitWiden(int fromTypeId, int toTypeId) {
+        if (fromTypeId == toTypeId) { return true; }
+        TypeKind f = this.GetType(fromTypeId).Kind;
+        TypeKind t = this.GetType(toTypeId).Kind;
+
+        switch (f) {
+            case TypeKind.I8:
+                return t == TypeKind.I16 || t == TypeKind.I32 || t == TypeKind.I64 ||
+                       t == TypeKind.NInt || t == TypeKind.F32 || t == TypeKind.F64 || t == TypeKind.Decimal;
+            case TypeKind.U8:
+                return t == TypeKind.I16 || t == TypeKind.U16 || t == TypeKind.I32 || t == TypeKind.U32 ||
+                       t == TypeKind.I64 || t == TypeKind.U64 || t == TypeKind.NInt || t == TypeKind.NUInt ||
+                       t == TypeKind.F32 || t == TypeKind.F64 || t == TypeKind.Decimal;
+            case TypeKind.I16:
+                return t == TypeKind.I32 || t == TypeKind.I64 || t == TypeKind.NInt ||
+                       t == TypeKind.F32 || t == TypeKind.F64 || t == TypeKind.Decimal;
+            case TypeKind.U16:
+            case TypeKind.Char:
+                return t == TypeKind.U16 || t == TypeKind.I32 || t == TypeKind.U32 ||
+                       t == TypeKind.I64 || t == TypeKind.U64 || t == TypeKind.NInt || t == TypeKind.NUInt ||
+                       t == TypeKind.F32 || t == TypeKind.F64 || t == TypeKind.Decimal;
+            case TypeKind.I32:
+                return t == TypeKind.I64 || t == TypeKind.NInt || t == TypeKind.F32 || t == TypeKind.F64 || t == TypeKind.Decimal;
+            case TypeKind.U32:
+                return t == TypeKind.I64 || t == TypeKind.U64 || t == TypeKind.NUInt ||
+                       t == TypeKind.F32 || t == TypeKind.F64 || t == TypeKind.Decimal;
+            case TypeKind.I64:
+                return (this.PointerSize == 8 && t == TypeKind.NInt) || t == TypeKind.F32 || t == TypeKind.F64 || t == TypeKind.Decimal;
+            case TypeKind.U64:
+                return (this.PointerSize == 8 && t == TypeKind.NUInt) || t == TypeKind.F32 || t == TypeKind.F64 || t == TypeKind.Decimal;
+            case TypeKind.NInt:
+                return t == TypeKind.I64 || t == TypeKind.F64;
+            case TypeKind.NUInt:
+                return t == TypeKind.U64 || t == TypeKind.F64;
+            case TypeKind.F32:
+                return t == TypeKind.F64;
+            default:
+                return false;
+        }
+    }
+
+    public int CommonNumericType(int a, int b) {
+        if (a == this.TypeError || b == this.TypeError) { return this.TypeError; }
+        if (!this.IsNumeric(a) || !this.IsNumeric(b)) { return this.TypeError; }
+        if (a == b) {
+            TypeKind ka = this.GetType(a).Kind;
+            if (ka == TypeKind.I8 || ka == TypeKind.U8 || ka == TypeKind.I16 || ka == TypeKind.U16 || ka == TypeKind.Char) {
+                return this.TypeI32;
+            }
+            return a;
+        }
+
+        TypeKind k1 = this.GetType(a).Kind;
+        TypeKind k2 = this.GetType(b).Kind;
+
+        if (k1 == TypeKind.Decimal || k2 == TypeKind.Decimal) { return this.TypeDecimal; }
+        if (k1 == TypeKind.F64 || k2 == TypeKind.F64) { return this.TypeF64; }
+        if (k1 == TypeKind.F32 || k2 == TypeKind.F32) { return this.TypeF32; }
+        if (k1 == TypeKind.U64 || k2 == TypeKind.U64) {
+            return (this.IsSigned(a) || this.IsSigned(b)) ? this.TypeI64 : this.TypeU64;
+        }
+        if (k1 == TypeKind.I64 || k2 == TypeKind.I64) { return this.TypeI64; }
+        if (k1 == TypeKind.NUInt || k2 == TypeKind.NUInt) { return this.TypeNUInt; }
+        if (k1 == TypeKind.NInt || k2 == TypeKind.NInt) { return this.TypeNInt; }
+        if (k1 == TypeKind.U32 || k2 == TypeKind.U32) {
+            if (k1 == TypeKind.I8 || k1 == TypeKind.I16 || k1 == TypeKind.I32 ||
+                k2 == TypeKind.I8 || k2 == TypeKind.I16 || k2 == TypeKind.I32) {
+                return this.TypeI64;
+            }
+            return this.TypeU32;
+        }
+        return this.TypeI32;
+    }
+
+    // ---- Assignability & Subtyping ----
+
+    public bool IsAssignable(int targetTypeId, int sourceTypeId) {
+        return this.IsAssignable(targetTypeId, sourceTypeId, null);
+    }
+
+    public bool IsAssignable(int targetTypeId, int sourceTypeId, SymbolTable symbols) {
+        if (targetTypeId == sourceTypeId) { return true; }
+        if (targetTypeId == this.TypeError || sourceTypeId == this.TypeError) { return true; }
+
+        SemaType dst = this.GetType(targetTypeId);
+        SemaType src = this.GetType(sourceTypeId);
+
+        // Unwrap ref on source (reading through a ref produces its value).
+        if (src.Kind == TypeKind.Ref) {
+            return this.IsAssignable(targetTypeId, src.ElemTypeId, symbols);
+        }
+        // Ref target requires exact underlying match (or error).
+        if (dst.Kind == TypeKind.Ref) {
+            return dst.ElemTypeId == sourceTypeId || dst.ElemTypeId == this.TypeError;
+        }
+
+        // Everything except void is assignable to `object` (value types box on demand).
+        if (dst.Kind == TypeKind.Object) {
+            return src.Kind != TypeKind.Void;
+        }
+
+        // `null` is assignable to any reference type, Nullable<T>, or raw pointer.
+        if (src.Kind == TypeKind.Null) {
+            return this.IsReferenceType(targetTypeId) || dst.Kind == TypeKind.Nullable || dst.Kind == TypeKind.Ptr;
+        }
+
+        // Nullable<T> target accepts T (or anything assignable to T).
+        if (dst.Kind == TypeKind.Nullable) {
+            if (src.Kind == TypeKind.Nullable) {
+                return this.IsAssignable(dst.ElemTypeId, src.ElemTypeId, symbols);
+            }
+            return this.IsAssignable(dst.ElemTypeId, sourceTypeId, symbols);
+        }
+
+        // Reference nullable source to non-nullable ref target is permitted (nullability emits warning separately).
+        if (src.Kind == TypeKind.Nullable && !this.IsValueType(src.ElemTypeId)) {
+            return this.IsAssignable(targetTypeId, src.ElemTypeId, symbols);
+        }
+
+        // Implicit numeric widening.
+        if (this.CanImplicitWiden(sourceTypeId, targetTypeId)) {
+            return true;
+        }
+
+        // Pointer conversions: any T* -> void* or nint <-> T*.
+        if (dst.Kind == TypeKind.Ptr && src.Kind == TypeKind.Ptr) {
+            return dst.ElemTypeId == this.TypeVoid || src.ElemTypeId == this.TypeVoid || dst.ElemTypeId == src.ElemTypeId;
+        }
+        if ((dst.Kind == TypeKind.NInt || dst.Kind == TypeKind.NUInt) && src.Kind == TypeKind.Ptr) {
+            return true;
+        }
+
+        // Array covariance on reference elements or identical element types.
+        if (dst.Kind == TypeKind.Array && src.Kind == TypeKind.Array) {
+            if (dst.Rank != src.Rank) { return false; }
+            if (dst.ElemTypeId == src.ElemTypeId) { return true; }
+            if (this.IsReferenceType(dst.ElemTypeId) && this.IsReferenceType(src.ElemTypeId)) {
+                return this.IsAssignable(dst.ElemTypeId, src.ElemTypeId, symbols);
+            }
+            return false;
+        }
+
+        // Delegate <-> Func signature compatibility.
+        if (dst.Kind == TypeKind.Delegate && src.Kind == TypeKind.Func && symbols != null) {
+            return this.IsFuncCompatibleWithDelegate(sourceTypeId, targetTypeId, symbols);
+        }
+        if (dst.Kind == TypeKind.Func && src.Kind == TypeKind.Delegate && symbols != null) {
+            return this.IsFuncCompatibleWithDelegate(targetTypeId, sourceTypeId, symbols);
+        }
+        if (dst.Kind == TypeKind.Func && src.Kind == TypeKind.Func) {
+            if (dst.ArgLen != src.ArgLen) { return false; }
+            if (!this.IsAssignable(dst.ElemTypeId, src.ElemTypeId, symbols)) { return false; }
+            for (int i = 0; i < dst.ArgLen; i = i + 1) {
+                if (!this.IsAssignable(this.GetTypeArg(sourceTypeId, i), this.GetTypeArg(targetTypeId, i), symbols)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // Task<T> compatibility.
+        if (dst.Kind == TypeKind.Task && src.Kind == TypeKind.Task) {
+            if (dst.ElemTypeId == this.TypeVoid) { return true; }
+            return this.IsAssignable(dst.ElemTypeId, src.ElemTypeId, symbols);
+        }
+
+        // TypeParam acts as open type during generic body checking.
+        if (dst.Kind == TypeKind.TypeParam || src.Kind == TypeKind.TypeParam) {
+            return true;
+        }
+
+        // Generic instantiation compatibility.
+        if (dst.Kind == TypeKind.GenericInst && src.Kind == TypeKind.GenericInst) {
+            if (dst.ElemTypeId == src.ElemTypeId && dst.ArgLen == src.ArgLen) {
+                for (int i = 0; i < dst.ArgLen; i = i + 1) {
+                    int da = this.GetTypeArg(targetTypeId, i);
+                    int sa = this.GetTypeArg(sourceTypeId, i);
+                    if (da != sa && this.GetType(da).Kind != TypeKind.TypeParam && this.GetType(sa).Kind != TypeKind.TypeParam) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
+
+        // Nominal inheritance and interface implementation via SymbolTable.
+        if (symbols != null) {
+            int dstSym = dst.SymId;
+            int srcSym = src.SymId;
+            if (dstSym > 0 && srcSym > 0) {
+                if (dstSym == srcSym) { return true; }
+                if (dst.Kind == TypeKind.Class && symbols.IsSubclassOf(srcSym, dstSym)) {
+                    return true;
+                }
+                if (dst.Kind == TypeKind.Interface && symbols.ImplementsInterface(srcSym, dstSym, this)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private bool IsFuncCompatibleWithDelegate(int funcTypeId, int delegateTypeId, SymbolTable symbols) {
+        SemaType fn = this.GetType(funcTypeId);
+        SemaType del = this.GetType(delegateTypeId);
+        if (del.SymId <= 0) { return false; }
+        Symbol delSym = symbols.GetSymbol(del.SymId);
+        // Delegate's signature Func type is stored in del.ElemTypeId.
+        if (del.ElemTypeId <= 0) { return false; }
+        SemaType sig = this.GetType(del.ElemTypeId);
+        if (sig.Kind != TypeKind.Func) { return false; }
+        if (fn.ArgLen != sig.ArgLen) { return false; }
+        if (sig.ElemTypeId != this.TypeVoid && !this.IsAssignable(sig.ElemTypeId, fn.ElemTypeId, symbols)) {
+            return false;
+        }
+        for (int i = 0; i < sig.ArgLen; i = i + 1) {
+            int pSig = this.GetTypeArg(del.ElemTypeId, i);
+            int pFn = this.GetTypeArg(funcTypeId, i);
+            if (!this.IsAssignable(pFn, pSig, symbols)) {
+                return false;
+            }
+        }
+        return delSym.Id > 0;
+    }
+
+    public bool CanExplicitCast(int fromTypeId, int toTypeId, SymbolTable symbols) {
+        if (this.IsAssignable(toTypeId, fromTypeId, symbols)) { return true; }
+        if (this.IsAssignable(fromTypeId, toTypeId, symbols)) { return true; }
+
+        SemaType f = this.GetType(fromTypeId);
+        SemaType t = this.GetType(toTypeId);
+
+        // Numeric <-> numeric, enum <-> numeric, enum <-> enum.
+        bool fNumOrEnum = this.IsNumeric(fromTypeId) || f.Kind == TypeKind.Enum;
+        bool tNumOrEnum = this.IsNumeric(toTypeId) || t.Kind == TypeKind.Enum;
+        if (fNumOrEnum && tNumOrEnum) { return true; }
+
+        // Pointer <-> pointer or pointer <-> integer.
+        if (f.Kind == TypeKind.Ptr && (t.Kind == TypeKind.Ptr || this.IsInteger(toTypeId))) { return true; }
+        if (t.Kind == TypeKind.Ptr && (f.Kind == TypeKind.Ptr || this.IsInteger(fromTypeId))) { return true; }
+
+        // Unboxing from object or interface cast.
+        if (f.Kind == TypeKind.Object || t.Kind == TypeKind.Object) { return true; }
+        if (f.Kind == TypeKind.Interface || t.Kind == TypeKind.Interface) { return true; }
+
+        // Nullable explicit unwrap `(T)nullableVal`.
+        if (f.Kind == TypeKind.Nullable && this.CanExplicitCast(f.ElemTypeId, toTypeId, symbols)) { return true; }
+        if (t.Kind == TypeKind.Nullable && this.CanExplicitCast(fromTypeId, t.ElemTypeId, symbols)) { return true; }
+
+        return false;
+    }
+
+    // Substitutes TypeParam symbols according to parallel lists (typeParamSymIds -> argTypeIds).
+    public int SubstituteType(int typeId, List<int> typeParamSymIds, List<int> argTypeIds) {
+        if (typeParamSymIds == null || argTypeIds == null || typeParamSymIds.Count == 0) {
+            return typeId;
+        }
+        SemaType ti = this.GetType(typeId);
+        if (ti.Kind == TypeKind.TypeParam) {
+            int limit = typeParamSymIds.Count < argTypeIds.Count ? typeParamSymIds.Count : argTypeIds.Count;
+            for (int i = 0; i < limit; i = i + 1) {
+                if (typeParamSymIds[i] == ti.SymId) {
+                    return argTypeIds[i];
+                }
+            }
+            return typeId;
+        }
+        if (ti.Kind == TypeKind.Array) {
+            int elem = this.SubstituteType(ti.ElemTypeId, typeParamSymIds, argTypeIds);
+            return elem == ti.ElemTypeId ? typeId : this.MakeArray(elem, ti.Rank);
+        }
+        if (ti.Kind == TypeKind.Nullable) {
+            int inner = this.SubstituteType(ti.ElemTypeId, typeParamSymIds, argTypeIds);
+            return inner == ti.ElemTypeId ? typeId : this.MakeNullable(inner);
+        }
+        if (ti.Kind == TypeKind.Ref) {
+            int inner = this.SubstituteType(ti.ElemTypeId, typeParamSymIds, argTypeIds);
+            return inner == ti.ElemTypeId ? typeId : this.MakeRef(inner);
+        }
+        if (ti.Kind == TypeKind.Ptr) {
+            int inner = this.SubstituteType(ti.ElemTypeId, typeParamSymIds, argTypeIds);
+            return inner == ti.ElemTypeId ? typeId : this.MakePtr(inner);
+        }
+        if (ti.Kind == TypeKind.Task) {
+            int inner = this.SubstituteType(ti.ElemTypeId, typeParamSymIds, argTypeIds);
+            return inner == ti.ElemTypeId ? typeId : this.MakeTask(inner);
+        }
+        if (ti.Kind == TypeKind.Func) {
+            int ret = this.SubstituteType(ti.ElemTypeId, typeParamSymIds, argTypeIds);
+            bool changed = ret != ti.ElemTypeId;
+            List<int> newParams = new List<int>();
+            for (int i = 0; i < ti.ArgLen; i = i + 1) {
+                int oldP = this.GetTypeArg(typeId, i);
+                int newP = this.SubstituteType(oldP, typeParamSymIds, argTypeIds);
+                if (newP != oldP) { changed = true; }
+                newParams.Add(newP);
+            }
+            return changed ? this.MakeFunc(ret, newParams) : typeId;
+        }
+        if (ti.Kind == TypeKind.GenericInst) {
+            bool changed = false;
+            List<int> newArgs = new List<int>();
+            for (int i = 0; i < ti.ArgLen; i = i + 1) {
+                int oldA = this.GetTypeArg(typeId, i);
+                int newA = this.SubstituteType(oldA, typeParamSymIds, argTypeIds);
+                if (newA != oldA) { changed = true; }
+                newArgs.Add(newA);
+            }
+            return changed ? this.MakeGenericInst(ti.ElemTypeId, newArgs) : typeId;
+        }
+        return typeId;
+    }
+
+    // ---- Human-readable formatting for diagnostics ----
+
+    public string FormatType(int typeId) {
+        return this.FormatType(typeId, null, null);
+    }
+
+    public string FormatType(int typeId, SymbolTable symbols, StringInterner interner) {
+        SemaType ti = this.GetType(typeId);
+        switch (ti.Kind) {
+            case TypeKind.Error: return "<error>";
+            case TypeKind.Void: return "void";
+            case TypeKind.Bool: return "bool";
+            case TypeKind.Char: return "char";
+            case TypeKind.I8: return "sbyte";
+            case TypeKind.U8: return "byte";
+            case TypeKind.I16: return "short";
+            case TypeKind.U16: return "ushort";
+            case TypeKind.I32: return "int";
+            case TypeKind.U32: return "uint";
+            case TypeKind.I64: return "long";
+            case TypeKind.U64: return "ulong";
+            case TypeKind.NInt: return "nint";
+            case TypeKind.NUInt: return "nuint";
+            case TypeKind.F32: return "float";
+            case TypeKind.F64: return "double";
+            case TypeKind.Decimal: return "decimal";
+            case TypeKind.String: return "string";
+            case TypeKind.Object: return "object";
+            case TypeKind.Null: return "null";
+            case TypeKind.Array: {
+                StringBuilder sb = new StringBuilder();
+                sb.Append(this.FormatType(ti.ElemTypeId, symbols, interner));
+                sb.Append("[");
+                for (int r = 1; r < ti.Rank; r = r + 1) { sb.Append(","); }
+                sb.Append("]");
+                return sb.ToString();
+            }
+            case TypeKind.Nullable:
+                return this.FormatType(ti.ElemTypeId, symbols, interner) + "?";
+            case TypeKind.Ref:
+                return "ref " + this.FormatType(ti.ElemTypeId, symbols, interner);
+            case TypeKind.Ptr:
+                return this.FormatType(ti.ElemTypeId, symbols, interner) + "*";
+            case TypeKind.Task:
+                if (ti.ElemTypeId == this.TypeVoid) { return "Task"; }
+                return "Task<" + this.FormatType(ti.ElemTypeId, symbols, interner) + ">";
+            case TypeKind.Func: {
+                StringBuilder sb = new StringBuilder();
+                sb.Append("(");
+                for (int i = 0; i < ti.ArgLen; i = i + 1) {
+                    if (i > 0) { sb.Append(", "); }
+                    sb.Append(this.FormatType(this.GetTypeArg(typeId, i), symbols, interner));
+                }
+                sb.Append(") -> ");
+                sb.Append(this.FormatType(ti.ElemTypeId, symbols, interner));
+                return sb.ToString();
+            }
+            case TypeKind.GenericInst: {
+                StringBuilder sb = new StringBuilder();
+                sb.Append(this.FormatType(ti.ElemTypeId, symbols, interner));
+                sb.Append("<");
+                for (int i = 0; i < ti.ArgLen; i = i + 1) {
+                    if (i > 0) { sb.Append(", "); }
+                    sb.Append(this.FormatType(this.GetTypeArg(typeId, i), symbols, interner));
+                }
+                sb.Append(">");
+                return sb.ToString();
+            }
+            default: {
+                if (symbols != null && interner != null && ti.SymId > 0) {
+                    Symbol sym = symbols.GetSymbol(ti.SymId);
+                    if (sym.FullNameId > 0) { return interner.Get(sym.FullNameId); }
+                    if (sym.NameId > 0) { return interner.Get(sym.NameId); }
+                }
+                return "type#" + Convert.ToString(typeId);
+            }
+        }
+    }
+}
