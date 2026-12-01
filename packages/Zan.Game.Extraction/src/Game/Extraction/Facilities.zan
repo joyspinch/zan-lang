@@ -1,0 +1,124 @@
+using System;
+using System.Collections.Generic;
+using System.Json;
+
+namespace Game.Extraction;
+
+public static class Facilities {
+    public static string FlagKey(string fac) { return "fac." + fac; }
+    public static int LevelOf(PlayerProfile p, string fac) { return p.Flag(Facilities.FlagKey(fac)); }
+
+    // 读 { "facilities": [...], "recipes": [...] }
+    public static List<FacilityDef> LoadDefs(string json) {
+        List<FacilityDef> list = new List<FacilityDef>();
+        JsonValue root = JsonValue.Parse(json);
+        JsonValue fs = root != null ? root.Get("facilities") : null;
+        if (fs == null || !fs.IsArray()) { return list; }
+        for (int i = 0; i < fs.Count(); i = i + 1) {
+            JsonValue f = fs.At(i);
+            FacilityDef d = new FacilityDef();
+            d.Key = f.Str("key", ""); d.Name = f.Str("name", d.Key); d.Desc = f.Str("desc", "");
+            JsonValue lv = f.Get("levels");
+            if (lv != null && lv.IsArray()) {
+                for (int k = 0; k < lv.Count(); k = k + 1) {
+                    JsonValue e = lv.At(k);
+                    FacilityLevel l = new FacilityLevel();
+                    l.Money = e.Int("money", 0); l.Effect = e.Str("effect", "");
+                    JsonValue its = e.Get("items");
+                    if (its != null && its.IsArray()) { for (int j = 0; j < its.Count(); j = j + 1) { JsonValue pr = its.At(j); l.ItemIds.Add(pr.At(0).AsInt(0)); l.ItemCounts.Add(pr.At(1).AsInt(1)); } }
+                    JsonValue nd = e.Get("need");
+                    if (nd != null && nd.IsObject()) { for (int j = 0; j < nd.Count(); j = j + 1) { string nk = nd.KeyAt(j); l.NeedKeys.Add(nk); l.NeedLevels.Add(nd.Int(nk, 0)); } }
+                    d.Levels.Add(l);
+                }
+            }
+            list.Add(d);
+        }
+        return list;
+    }
+
+    public static List<RecipeDef> LoadRecipes(string json) {
+        List<RecipeDef> list = new List<RecipeDef>();
+        JsonValue root = JsonValue.Parse(json);
+        JsonValue rs = root != null ? root.Get("recipes") : null;
+        if (rs == null || !rs.IsArray()) { return list; }
+        for (int i = 0; i < rs.Count(); i = i + 1) {
+            JsonValue r = rs.At(i);
+            RecipeDef d = new RecipeDef();
+            d.Facility = r.Str("facility", ""); d.Level = r.Int("level", 1);
+            JsonValue ins = r.Get("in");
+            if (ins != null && ins.IsArray()) { for (int j = 0; j < ins.Count(); j = j + 1) { JsonValue pr = ins.At(j); d.InIds.Add(pr.At(0).AsInt(0)); d.InCounts.Add(pr.At(1).AsInt(1)); } }
+            JsonValue o = r.Get("out");
+            if (o != null && o.IsArray()) { d.OutId = o.At(0).AsInt(0); d.OutCount = o.At(1).AsInt(1); }
+            list.Add(d);
+        }
+        return list;
+    }
+
+    // 仓库里某物品的数量（可堆叠按 Count 算）
+    public static int CountInStash(PlayerProfile p, int id) {
+        int n = 0;
+        for (int i = 0; i < p.Stash.Items.Count; i = i + 1) { ItemStack it = p.Stash.Items[i]; if (it.Def.Id == id) { n = n + (it.Def.Stack > 1 ? it.Count : 1); } }
+        return n;
+    }
+
+    // 从仓库扣掉 count 个 id（先确认够再调用）
+    public static void TakeFromStash(PlayerProfile p, int id, int count) {
+        for (int i = p.Stash.Items.Count - 1; i >= 0 && count > 0; i = i - 1) {
+            ItemStack it = p.Stash.Items[i];
+            if (it.Def.Id != id) { continue; }
+            if (it.Def.Stack > 1 && it.Count > count) { it.Count = it.Count - count; count = 0; }
+            else { count = count - (it.Def.Stack > 1 ? it.Count : 1); p.Stash.Items.RemoveAt(i); }
+        }
+    }
+
+    // 下一级缺什么；全满足返回空串
+    public static string Missing(PlayerProfile p, ItemCatalog cat, FacilityDef d) {
+        int lv = Facilities.LevelOf(p, d.Key);
+        if (lv >= d.Levels.Count) { return "已满级"; }
+        FacilityLevel l = d.Levels[lv];
+        for (int i = 0; i < l.NeedKeys.Count; i = i + 1) {
+            if (Facilities.LevelOf(p, l.NeedKeys[i]) < l.NeedLevels[i]) { return "需要先把「" + l.NeedKeys[i] + "」升到 " + l.NeedLevels[i].ToString() + " 级"; }
+        }
+        if (p.Money < l.Money) { return "钱不够"; }
+        for (int i = 0; i < l.ItemIds.Count; i = i + 1) {
+            if (Facilities.CountInStash(p, l.ItemIds[i]) < l.ItemCounts[i]) { return "缺 " + (cat.Has(l.ItemIds[i]) ? cat.Get(l.ItemIds[i]).Name : "物资") + " ×" + l.ItemCounts[i].ToString(); }
+        }
+        return "";
+    }
+
+    public static bool Upgrade(PlayerProfile p, ItemCatalog cat, FacilityDef d) {
+        if (Facilities.Missing(p, cat, d) != "") { return false; }
+        int lv = Facilities.LevelOf(p, d.Key);
+        FacilityLevel l = d.Levels[lv];
+        p.Money = p.Money - l.Money;
+        for (int i = 0; i < l.ItemIds.Count; i = i + 1) { Facilities.TakeFromStash(p, l.ItemIds[i], l.ItemCounts[i]); }
+        p.SetFlag(Facilities.FlagKey(d.Key), lv + 1);
+        return true;
+    }
+
+    public static string CraftMissing(PlayerProfile p, ItemCatalog cat, RecipeDef r) {
+        if (Facilities.LevelOf(p, r.Facility) < r.Level) { return "设施等级不够"; }
+        for (int i = 0; i < r.InIds.Count; i = i + 1) {
+            if (Facilities.CountInStash(p, r.InIds[i]) < r.InCounts[i]) { return "缺 " + (cat.Has(r.InIds[i]) ? cat.Get(r.InIds[i]).Name : "物资") + " ×" + r.InCounts[i].ToString(); }
+        }
+        return "";
+    }
+
+    // 制作：扣材料、成品进仓库（放不下则整体回滚）
+    public static bool Craft(PlayerProfile p, ItemCatalog cat, RecipeDef r) {
+        if (Facilities.CraftMissing(p, cat, r) != "" || !cat.Has(r.OutId)) { return false; }
+        // 可堆叠的成品是一叠；不可堆叠的按数量出多件。任何一件放不下就把已放进去的撤回，材料不扣
+        ItemDef od = cat.Get(r.OutId);
+        List<ItemStack> outs = new List<ItemStack>();
+        if (od.Stack > 1) { outs.Add(cat.Make(r.OutId, r.OutCount)); }
+        else { for (int i = 0; i < Math.Max(1, r.OutCount); i = i + 1) { outs.Add(cat.Make(r.OutId, 1)); } }
+        for (int i = 0; i < outs.Count; i = i + 1) {
+            if (!p.Stash.Insert(outs[i])) {
+                for (int k = 0; k < i; k = k + 1) { p.Stash.Remove(outs[k]); }
+                return false;
+            }
+        }
+        for (int i = 0; i < r.InIds.Count; i = i + 1) { Facilities.TakeFromStash(p, r.InIds[i], r.InCounts[i]); }
+        return true;
+    }
+}

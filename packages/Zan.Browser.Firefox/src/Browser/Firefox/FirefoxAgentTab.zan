@@ -1,0 +1,482 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.Json;
+using System.Text;
+using System.Threading;
+
+namespace Browser.Firefox;
+
+/// <summary>
+/// 浏览器智能体标签页句柄：承载现代非阻塞协程异步 API (await Task.Delay) 与完整自动化生态
+/// </summary>
+public class FirefoxAgentTab : IDisposable {
+    nint viewHandle;
+    int contextId;
+    int nextEvalId;
+    bool evalBusy;
+    bool disposed;
+    int activeNativeCalls;
+    Queue<AsyncGate> evalWaiters;
+
+    public FirefoxAgentTab(nint handle, int userContextId) {
+        this.viewHandle = handle;
+        this.contextId = userContextId;
+        this.nextEvalId = 1000;
+        this.evalBusy = false;
+        this.disposed = false;
+        this.activeNativeCalls = 0;
+        this.evalWaiters = new Queue<AsyncGate>();
+    }
+
+    private nint AcquireNativeHandle() {
+        lock (this) {
+            if (this.disposed || this.viewHandle == 0) { return 0; }
+            this.activeNativeCalls = this.activeNativeCalls + 1;
+            return this.viewHandle;
+        }
+    }
+
+    private void ReleaseNativeHandle() {
+        nint toDestroy = 0;
+        lock (this) {
+            this.activeNativeCalls = this.activeNativeCalls - 1;
+            if (this.disposed && this.activeNativeCalls == 0 && this.viewHandle != 0) {
+                toDestroy = this.viewHandle;
+                this.viewHandle = 0;
+            }
+        }
+        if (toDestroy != 0 && GeckoNative.PfnDestroy != 0) {
+            GeckoActionFn fn = (GeckoActionFn)GeckoNative.PfnDestroy;
+            fn(toDestroy);
+        }
+    }
+
+    public void Dispose() {
+        nint h = 0;
+        List<AsyncGate> pending = null;
+        lock (this) {
+            this.disposed = true;
+            if (this.activeNativeCalls == 0 && this.viewHandle != 0) {
+                h = this.viewHandle;
+                this.viewHandle = 0;
+            }
+            this.evalBusy = false;
+            if (this.evalWaiters.Count() > 0) {
+                pending = new List<AsyncGate>();
+                while (this.evalWaiters.Count() > 0) {
+                    pending.Add(this.evalWaiters.Dequeue());
+                }
+            }
+        }
+        if (pending != null) {
+            for (int i = 0; i < pending.Count; i = i + 1) {
+                pending[i].Signal();
+            }
+        }
+        if (h != 0 && GeckoNative.PfnDestroy != 0) {
+            GeckoActionFn fn = (GeckoActionFn)GeckoNative.PfnDestroy;
+            fn(h);
+        }
+    }
+
+    private async bool AcquireEvalLock() {
+        while (true) {
+            AsyncGate gate = null;
+            lock (this) {
+                if (this.disposed || this.viewHandle == 0) { return false; }
+                if (!this.evalBusy) {
+                    this.evalBusy = true;
+                    return true;
+                }
+                gate = new AsyncGate();
+                this.evalWaiters.Enqueue(gate);
+            }
+            try {
+                await gate.Wait();
+            } finally {
+                gate.Close();
+            }
+        }
+    }
+
+    private void ReleaseEvalLock() {
+        AsyncGate next = null;
+        lock (this) {
+            this.evalBusy = false;
+            if (this.evalWaiters.Count() > 0) {
+                next = this.evalWaiters.Dequeue();
+            }
+        }
+        if (next != null) { next.Signal(); }
+    }
+
+    public nint GetHandle() {
+        lock (this) { return this.disposed ? 0 : this.viewHandle; }
+    }
+    public int GetContextId() { return this.contextId; }
+
+    public int GetViewId() {
+        if (GeckoNative.PfnGetViewId == 0) return 0;
+        nint h = this.AcquireNativeHandle();
+        if (h == 0) return 0;
+        try {
+            GeckoGetIntFn fn = (GeckoGetIntFn)GeckoNative.PfnGetViewId;
+            return fn(h);
+        } finally {
+            this.ReleaseNativeHandle();
+        }
+    }
+
+    public void Navigate(string url) {
+        if (GeckoNative.PfnNavigate == 0) return;
+        nint h = this.AcquireNativeHandle();
+        if (h == 0) return;
+        try {
+            GeckoNavigateFn fn = (GeckoNavigateFn)GeckoNative.PfnNavigate;
+            fn(h, url == null ? "" : url);
+        } finally {
+            this.ReleaseNativeHandle();
+        }
+    }
+
+    public string Title() {
+        if (GeckoNative.PfnGetTitle == 0) return "";
+        nint h = this.AcquireNativeHandle();
+        if (h == 0) return "";
+        try {
+            GeckoGetStringFn fn = (GeckoGetStringFn)GeckoNative.PfnGetTitle;
+            return fn(h);
+        } finally {
+            this.ReleaseNativeHandle();
+        }
+    }
+
+    public string Url() {
+        if (GeckoNative.PfnGetUrl == 0) return "";
+        nint h = this.AcquireNativeHandle();
+        if (h == 0) return "";
+        try {
+            GeckoGetStringFn fn = (GeckoGetStringFn)GeckoNative.PfnGetUrl;
+            return fn(h);
+        } finally {
+            this.ReleaseNativeHandle();
+        }
+    }
+
+    public int ExecuteScriptAsync(string script) {
+        if (GeckoNative.PfnExecuteScript == 0) return -1;
+        nint h = this.AcquireNativeHandle();
+        if (h == 0) return -1;
+        try {
+            int id = 0;
+            lock (this) {
+                this.nextEvalId = this.nextEvalId + 1;
+                id = this.nextEvalId;
+            }
+            GeckoExecuteScriptFn fn = (GeckoExecuteScriptFn)GeckoNative.PfnExecuteScript;
+            fn(h, script == null ? "" : script, id);
+            return id;
+        } finally {
+            this.ReleaseNativeHandle();
+        }
+    }
+
+    public bool IsDone(int evalId) {
+        if (GeckoNative.PfnGetLastEvalId == 0) return false;
+        nint h = this.AcquireNativeHandle();
+        if (h == 0) return false;
+        try {
+            GeckoGetIntFn fn = (GeckoGetIntFn)GeckoNative.PfnGetLastEvalId;
+            return fn(h) == evalId;
+        } finally {
+            this.ReleaseNativeHandle();
+        }
+    }
+
+    public string GetResult() {
+        if (GeckoNative.PfnGetLastEvalResult == 0) return "";
+        nint h = this.AcquireNativeHandle();
+        if (h == 0) return "";
+        try {
+            GeckoGetStringFn fn = (GeckoGetStringFn)GeckoNative.PfnGetLastEvalResult;
+            return fn(h);
+        } finally {
+            this.ReleaseNativeHandle();
+        }
+    }
+
+    public bool GetSuccess() {
+        if (GeckoNative.PfnGetLastEvalSuccess == 0) return false;
+        nint h = this.AcquireNativeHandle();
+        if (h == 0) return false;
+        try {
+            GeckoGetBoolFn fn = (GeckoGetBoolFn)GeckoNative.PfnGetLastEvalSuccess;
+            return fn(h);
+        } finally {
+            this.ReleaseNativeHandle();
+        }
+    }
+
+    // =========================================================================
+    // 现代 Zan 协程异步 API (纯正 await Task.Delay 挂起，绝不阻塞 UI 线程与调度器)
+    // =========================================================================
+
+    /// <summary>
+    /// 核心异步非阻塞求值 (基于 await Task.Delay 协程挂起，零线程开销，让出事件循环；按标签页串行化防止单槽 lastEvalId 竞态)
+    /// </summary>
+    public async string EvalAsync(string script, int timeoutMs = 8000) {
+        if (!await this.AcquireEvalLock()) { return ""; }
+        try {
+            int id = this.ExecuteScriptAsync(script);
+            if (id < 0) return "";
+            long elapsed = 0L;
+            long limit = timeoutMs < 0 ? 0L : (long)timeoutMs;
+            while (elapsed < limit) {
+                if (this.IsDone(id)) {
+                    return this.GetResult();
+                }
+                await Task.Delay(16);
+                elapsed = elapsed + 16L;
+            }
+            return "";
+        } finally {
+            this.ReleaseEvalLock();
+        }
+    }
+
+    /// <summary>
+    /// 异步获取页面交互快照 (面向 AI Agent 的压缩语义树，Token 节省 90%)
+    /// </summary>
+    public async PageSnapshot SnapshotAsync(int timeoutMs = 8000) {
+        string res = await this.EvalAsync("ZanAgent.snapshot();", timeoutMs);
+        return PageSnapshot.FromJson(res);
+    }
+
+    /// <summary>
+    /// 将任意字符串安全编码为合法的 JS 双引号字符串字面量（防引号/反斜杠/换行/行分隔符注入）
+    /// </summary>
+    private static string JsQuote(string s) {
+        if (s == null) { return "\"\""; }
+        StringBuilder sb = new StringBuilder(s.Length + 8);
+        sb.Append("\"");
+        int n = s.Length;
+        int seg = 0;
+        for (int i = 0; i < n; i = i + 1) {
+            int c = s[i] & 255;
+            string esc = null;
+            if (c == 34) { esc = "\\\""; }
+            else if (c == 92) { esc = "\\\\"; }
+            else if (c == 10) { esc = "\\n"; }
+            else if (c == 13) { esc = "\\r"; }
+            else if (c == 9) { esc = "\\t"; }
+            else if (c == 8) { esc = "\\b"; }
+            else if (c == 12) { esc = "\\f"; }
+            else if (c < 32) {
+                string hx = "0123456789abcdef";
+                esc = "\\u00" + hx.Substring((c >> 4) & 15, 1) + hx.Substring(c & 15, 1);
+            } else if (c == 226 && i + 2 < n && (s[i + 1] & 255) == 128) {
+                int b2 = s[i + 2] & 255;
+                if (b2 == 168 || b2 == 169) {
+                    if (i > seg) { sb.Append(s.Substring(seg, i - seg)); }
+                    sb.Append(b2 == 168 ? "\\u2028" : "\\u2029");
+                    i = i + 2;
+                    seg = i + 1;
+                    continue;
+                }
+            }
+            if (esc != null) {
+                if (i > seg) { sb.Append(s.Substring(seg, i - seg)); }
+                sb.Append(esc);
+                seg = i + 1;
+            }
+        }
+        if (n > seg) { sb.Append(s.Substring(seg, n - seg)); }
+        sb.Append("\"");
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// 异步智能拟人点击 (三次贝塞尔轨迹 + 菲茨定律加减速 + 悬停 + 物理按压时长 + 遮挡探测)
+    /// </summary>
+    public async bool ClickAsync(string refOrSel, int timeoutMs = 8000) {
+        string script = "ZanAgent.click(" + JsQuote(refOrSel) + ");";
+        string res = await this.EvalAsync(script, timeoutMs);
+        return res == "true" || res == "ok";
+    }
+
+    /// <summary>
+    /// 异步智能表单直填 (穿透 React/Vue 双向绑定 Setter 并派发完整 InputEvent)
+    /// </summary>
+    public async bool FillAsync(string refOrSel, string text, int timeoutMs = 8000) {
+        string script = "ZanAgent.fill(" + JsQuote(refOrSel) + ", " + JsQuote(text) + ");";
+        string res = await this.EvalAsync(script, timeoutMs);
+        return res == "true" || res == "ok";
+    }
+
+    /// <summary>
+    /// 异步拟人逐字敲击 (模拟人类击键时序与高斯分布节奏抖动，突破前端击键生物识别)
+    /// </summary>
+    public async bool TypeAsync(string refOrSel, string text, int timeoutMs = 12000) {
+        string script = "ZanAgent.type(" + JsQuote(refOrSel) + ", " + JsQuote(text) + ");";
+        string res = await this.EvalAsync(script, timeoutMs);
+        return res == "true" || res == "ok";
+    }
+
+    /// <summary>
+    /// 异步平滑鼠标移动 (三次贝塞尔曲线 + 菲茨加减速 + 生理微震颤)
+    /// </summary>
+    public async bool MouseMoveAsync(string target, int timeoutMs = 8000) {
+        string script = "ZanAgent.mouseMove(" + JsQuote(target) + ");";
+        string res = await this.EvalAsync(script, timeoutMs);
+        return res == "true" || res == "ok";
+    }
+
+    /// <summary>
+    /// 异步滑块验证码拖拽 (非匀速物理加速+减速+微波浪 Y 轴微动)
+    /// </summary>
+    public async bool DragAsync(string target, int offsetX, int offsetY = 0, int timeoutMs = 8000) {
+        string script = "ZanAgent.drag(" + JsQuote(target) + ", " + offsetX.ToString() + ", " + offsetY.ToString() + ");";
+        string res = await this.EvalAsync(script, timeoutMs);
+        return res == "true" || res == "ok";
+    }
+
+    /// <summary>
+    /// 异步抗网页改版选项匹配 (Picker-Rank 7级平滑阶梯，支持原生与现代化框架自定义 Select)
+    /// </summary>
+    public async string SelectOptionAsync(string target, string wanted, int timeoutMs = 8000) {
+        string script = "ZanAgent.selectOption(" + JsQuote(target) + ", " + JsQuote(wanted) + ");";
+        return await this.EvalAsync(script, timeoutMs);
+    }
+
+    /// <summary>
+    /// 异步真实可见文本提取 (过滤 -9999px / clip 等防爬虫蜜罐文本陷阱)
+    /// </summary>
+    public async string VisibleTextAsync(string target, int timeoutMs = 8000) {
+        string script = "ZanAgent.visibleText(" + JsQuote(target) + ");";
+        return await this.EvalAsync(script, timeoutMs);
+    }
+
+    /// <summary>
+    /// 异步多行结构化批量采集 (一次性抽取多行数据为 JSON，0 次多余 IPC 开销)
+    /// </summary>
+    public async string ReadRowsAsync(string rowSelector, string fieldMapJson, int limit = 100, int timeoutMs = 10000) {
+        string safeMap = (fieldMapJson != null && fieldMapJson.Length > 0) ? fieldMapJson : "{}";
+        string script = "ZanAgent.readRows(" + JsQuote(rowSelector) + ", JSON.parse(" + JsQuote(safeMap) + "), { limit: " + limit.ToString() + " });";
+        return await this.EvalAsync(script, timeoutMs);
+    }
+
+    /// <summary>
+    /// 异步结果驱动全分支竞速等待状态机 (成功/报错/消失/跳转全分支竞速，抛弃低效 Sleep)
+    /// </summary>
+    public async string WaitForOutcomeAsync(string success = "", string error = "", string gone = "", string url = "", int timeoutMs = 10000) {
+        int safeTimeout = timeoutMs < 0 ? 0 : timeoutMs;
+        StringBuilder sb = new StringBuilder();
+        sb.Append("ZanAgent.waitForOutcome({");
+        bool hasField = false;
+        if (success != null && success != "") { sb.Append(" success: "); sb.Append(JsQuote(success)); hasField = true; }
+        if (error != null && error != "") { if (hasField) { sb.Append(","); } sb.Append(" error: "); sb.Append(JsQuote(error)); hasField = true; }
+        if (gone != null && gone != "") { if (hasField) { sb.Append(","); } sb.Append(" gone: "); sb.Append(JsQuote(gone)); hasField = true; }
+        if (url != null && url != "") { if (hasField) { sb.Append(","); } sb.Append(" url: "); sb.Append(JsQuote(url)); hasField = true; }
+        if (hasField) { sb.Append(","); }
+        sb.Append(" timeoutMs: ");
+        sb.Append(safeTimeout.ToString());
+        sb.Append(" });");
+        long evalTimeout = (long)safeTimeout + 1000L;
+        int clamped = evalTimeout > 2147483647L ? 2147483647 : (int)evalTimeout;
+        return await this.EvalAsync(sb.ToString(), clamped);
+    }
+
+    /// <summary>
+    /// 异步平滑页面滚动
+    /// </summary>
+    public async bool ScrollAsync(int dy, int timeoutMs = 5000) {
+        string script = "ZanAgent.scroll(" + dy.ToString() + ");";
+        string res = await this.EvalAsync(script, timeoutMs);
+        return res == "true" || res == "ok";
+    }
+
+    /// <summary>
+    /// 异步注入内存级网络 Mock 响应 (借鉴 ruyiJS put_resource: 离线注入响应、解密脱壳或替换验证码图片)
+    /// </summary>
+    public async bool MockResourceAsync(string urlPattern, string responseBody, string contentType = "application/json", int timeoutMs = 5000) {
+        string script = "ZanAgent.mockResource(" + JsQuote(urlPattern) + ", " + JsQuote(responseBody) + ", " + JsQuote(contentType) + ");";
+        string res = await this.EvalAsync(script, timeoutMs);
+        return res == "true" || res == "ok";
+    }
+
+    /// <summary>
+    /// 异步清除所有内存级网络 Mock 拦截
+    /// </summary>
+    public async bool ClearMocksAsync(int timeoutMs = 5000) {
+        string res = await this.EvalAsync("ZanAgent.clearMocks();", timeoutMs);
+        return res == "true" || res == "ok";
+    }
+
+    /// <summary>
+    /// 异步网络空闲等待状态机 (基于 Necko / Fetch / XHR inFlight 活跃计数器)
+    /// </summary>
+    public async bool WaitForNetworkIdleAsync(int requiredIdleMs = 500, int timeoutMs = 15000) {
+        if (timeoutMs <= 0) { return false; }
+        long deadline = DateTime.GetCurrentUnixMilliseconds() + (long)timeoutMs;
+        while (true) {
+            long rem = deadline - DateTime.GetCurrentUnixMilliseconds();
+            if (rem <= 0L) { break; }
+            int stepTimeout = rem > 1000L ? 1000 : (int)rem;
+            string script = "window.__zan_getNetworkIdleState ? window.__zan_getNetworkIdleState(" + requiredIdleMs.ToString() + ") : '{\"isIdle\":true}';";
+            string res = await this.EvalAsync(script, stepTimeout);
+            if (res.Contains("\"isIdle\":true") || res.Contains("\"isIdle\": true")) {
+                return true;
+            }
+            long rem2 = deadline - DateTime.GetCurrentUnixMilliseconds();
+            if (rem2 <= 0L) { break; }
+            await Task.Delay(rem2 > 100L ? 100 : (int)rem2);
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 异步虚拟文件注入 (DataTransfer API 突破操作系统文件对话框阻塞)
+    /// </summary>
+    public async bool SetInputFilesAsync(string selector, string fileNamesOrJson, int timeoutMs = 5000) {
+        string script = "window.__zan_setInputFiles ? window.__zan_setInputFiles(" + JsQuote(selector) + ", [{ name: " + JsQuote(fileNamesOrJson) + ", content: 'SIMULATED_FILE_PAYLOAD' }]) : false;";
+        string res = await this.EvalAsync(script, timeoutMs);
+        return res == "true" || res == "ok";
+    }
+
+    /// <summary>
+    /// 异步配置模态弹窗策略 (Alert / Confirm / Prompt 绝不阻塞主线程)
+    /// </summary>
+    public async bool ConfigureDialogPolicyAsync(bool autoAccept, string promptDefault = "", int timeoutMs = 2000) {
+        string script = "window.__zan_dialogConfig = { autoAccept: " + (autoAccept ? "true" : "false") + ", promptDefault: " + JsQuote(promptDefault) + " }; true;";
+        string res = await this.EvalAsync(script, timeoutMs);
+        return res == "true" || res == "ok";
+    }
+
+    /// <summary>
+    /// 核心异步内核请求代行 (Path A 原生代行模式：免 CORS/免证书校验/继承原生 Session 与 CookieJar)
+    /// </summary>
+    public async string KernelFetchAsync(string url, string method = "GET", string headersJson = "{}", string bodyJson = "null", int timeoutMs = 15000) {
+        string safeMethod = (method != null && method != "") ? method.ToUpper() : "GET";
+        string safeHeaders = (headersJson != null && headersJson != "") ? headersJson : "{}";
+        string safeBody = (bodyJson != null && bodyJson != "" && safeMethod != "GET" && safeMethod != "HEAD")
+            ? bodyJson
+            : "null";
+
+        string script = "(function() { " +
+            "return ZanKernel.fetch(" + JsQuote(url) + ", { " +
+            "method: " + JsQuote(safeMethod) + ", " +
+            "headers: JSON.parse(" + JsQuote(safeHeaders) + "), " +
+            "body: JSON.parse(" + JsQuote(safeBody) + ") " +
+            "}); })()";
+
+        return await this.EvalAsync(script, timeoutMs);
+    }
+
+    public void ClearData() {
+        if (this.contextId > 0 && GeckoNative.PfnClearOriginData != 0) {
+            GeckoClearDataFn fn = (GeckoClearDataFn)GeckoNative.PfnClearOriginData;
+            fn(this.contextId);
+        }
+    }
+}
