@@ -6,8 +6,10 @@ using Zan.Compiler.Base;
 
 namespace Zan.Compiler.Driver;
 
-// Discovers the native clang/lld toolchain, Zan Core runtime objects, and links
-// emitted object files, extra archives/objects, and system libraries into a native binary.
+/// <summary>
+/// Cross-platform native linker and archiver orchestrator supporting lld-link,
+/// ld.lld, ld64.lld, wasm-ld, llvm-ar, and clang --target=... -fuse-ld=lld.
+/// </summary>
 public class NativeLinker {
     public static string FindClang(string explicitPath) {
         if (explicitPath != null && explicitPath.Length > 0) {
@@ -49,6 +51,21 @@ public class NativeLinker {
         return isWin ? "clang.exe" : "clang";
     }
 
+    /// <summary>Locates a sibling LLVM bin tool (lld-link, ld.lld, ld64.lld, wasm-ld, llvm-ar).</summary>
+    public static string FindTool(string toolName, string explicitClang) {
+        bool isWin = OperatingSystem.IsWindows();
+        string exeName = (isWin && !toolName.EndsWith(".exe")) ? (toolName + ".exe") : toolName;
+        string clangPath = NativeLinker.FindClang(explicitClang);
+        string clangDir = Path.GetDirectoryName(clangPath);
+        if (clangDir != null && clangDir.Length > 0) {
+            string sibling = clangDir.Replace("\\", "/") + "/" + exeName;
+            if (File.Exists(sibling)) {
+                return sibling;
+            }
+        }
+        return exeName;
+    }
+
     public static string FindRuntimeObj(string explicitPath, TargetSpec target) {
         if (explicitPath != null && explicitPath.Length > 0) {
             return explicitPath;
@@ -59,7 +76,7 @@ public class NativeLinker {
             return envRt;
         }
 
-        string ext = (target != null && target.IsWindows()) ? ".obj" : ".o";
+        string ext = target != null ? target.ObjectExt : (OperatingSystem.IsWindows() ? ".obj" : ".o");
         List<string> candidates = new List<string>();
 
         string procPath = Environment.ProcessPath;
@@ -99,7 +116,7 @@ public class NativeLinker {
 
         string envExtra = Environment.GetEnvironmentVariable("ZAN_RUNTIME_EXTRA_OBJS");
         if (envExtra != null && envExtra.Length > 0) {
-            int sepChar = OperatingSystem.IsWindows() ? 59 : 58; // ';' or ':'
+            int sepChar = OperatingSystem.IsWindows() ? 59 : 58;
             List<string> parts = NativeLinker.SplitByChar(envExtra, sepChar);
             for (int i = 0; i < parts.Count; i = i + 1) {
                 string p = parts[i];
@@ -113,7 +130,7 @@ public class NativeLinker {
             return found;
         }
 
-        string ext = (target != null && target.IsWindows()) ? ".obj" : ".o";
+        string ext = target != null ? target.ObjectExt : (OperatingSystem.IsWindows() ? ".obj" : ".o");
         List<string> searchDirs = new List<string>();
         if (coreObjPath != null && coreObjPath.Length > 0) {
             string coreDir = Path.GetDirectoryName(coreObjPath);
@@ -183,17 +200,18 @@ public class NativeLinker {
             error = "object file not found: " + (objPath != null ? objPath : "<empty>");
             return false;
         }
-        if (opts == null) {
-            opts = new CompileOptions();
+        if (opts == null) { opts = new CompileOptions(); }
+        TargetSpec effTarget = target != null ? target : TargetSpec.Host();
+
+        string emitKind = (opts.EmitKind != null && opts.EmitKind.Length > 0) ? opts.EmitKind : "exe";
+        if (emitKind == "lib") {
+            return NativeLinker.ArchiveStaticLib(objPath, opts, outputPath, out error);
         }
 
-        string driver = NativeLinker.FindClang(opts.ClangPath);
         if (opts.RuntimeObjPath != null && opts.RuntimeObjPath.Length > 0 && !File.Exists(opts.RuntimeObjPath)) {
             error = "specified runtime object not found: " + opts.RuntimeObjPath;
             return false;
         }
-        string rtObj = NativeLinker.FindRuntimeObj(opts.RuntimeObjPath, target);
-
         for (int i = 0; i < opts.LinkObjects.Count; i = i + 1) {
             string extraObj = opts.LinkObjects[i];
             if (extraObj == null || extraObj.Length == 0 || !File.Exists(extraObj)) {
@@ -202,36 +220,141 @@ public class NativeLinker {
             }
         }
 
-        List<string> args = new List<string>();
-        bool isWin = target != null ? target.IsWindows() : OperatingSystem.IsWindows();
-        bool isApple = target != null ? target.IsApple() : OperatingSystem.IsMacOS();
+        string rtObj = effTarget.IsWasm ? opts.RuntimeObjPath : NativeLinker.FindRuntimeObj(opts.RuntimeObjPath, effTarget);
+        List<string> inputObjs = NativeLinker.CollectLinkObjects(objPath, rtObj, opts, effTarget);
 
-        if (target != null && target.Triple != null && target.Triple.Length > 0) {
+        bool directLld = opts.Linker == "lld" || (opts.Linker == "auto" && effTarget.IsWasm && (opts.Sysroot == null || opts.Sysroot.Length == 0));
+        if (directLld) {
+            return NativeLinker.LinkDirectLld(inputObjs, opts, outputPath, effTarget, emitKind, out error);
+        }
+        return NativeLinker.LinkViaClang(inputObjs, opts, outputPath, effTarget, emitKind, out error);
+    }
+
+    private static bool ArchiveStaticLib(string objPath, CompileOptions opts, string outputPath, out string error) {
+        error = "";
+        string ar = NativeLinker.FindTool("llvm-ar", opts.ClangPath);
+        List<string> args = new List<string>();
+        args.Add("rcs");
+        args.Add(outputPath);
+        args.Add(objPath);
+        for (int i = 0; i < opts.LinkObjects.Count; i = i + 1) {
+            args.Add(opts.LinkObjects[i]);
+        }
+        return NativeLinker.InvokeDriver(ar, args, opts.Verbose && !opts.IsStructuredDiag(), out error);
+    }
+
+    private static List<string> CollectLinkObjects(string objPath, string rtObj, CompileOptions opts, TargetSpec target) {
+        List<string> objs = new List<string>();
+        HashSet<string> seen = new HashSet<string>();
+        if (seen.Add(NativeLinker.CanonicalKey(objPath))) { objs.Add(objPath); }
+        if (rtObj != null && rtObj.Length > 0 && seen.Add(NativeLinker.CanonicalKey(rtObj))) { objs.Add(rtObj); }
+        if (!target.IsWasm) {
+            List<string> extraRt = NativeLinker.DiscoverExtraRuntimeObjs(rtObj, opts.AutoStdlib, target);
+            for (int i = 0; i < extraRt.Count; i = i + 1) {
+                if (seen.Add(NativeLinker.CanonicalKey(extraRt[i]))) { objs.Add(extraRt[i]); }
+            }
+        }
+        for (int i = 0; i < opts.LinkObjects.Count; i = i + 1) {
+            if (seen.Add(NativeLinker.CanonicalKey(opts.LinkObjects[i]))) { objs.Add(opts.LinkObjects[i]); }
+        }
+        return objs;
+    }
+
+    private static bool LinkDirectLld(
+        List<string> objs,
+        CompileOptions opts,
+        string outputPath,
+        TargetSpec target,
+        string emitKind,
+        out string error
+    ) {
+        string flavor = target.DefaultLinkerFlavor;
+        string driver = NativeLinker.FindTool(flavor, opts.ClangPath);
+        List<string> args = new List<string>();
+
+        if (flavor == "lld-link") {
+            if (emitKind == "dll") { args.Add("/DLL"); }
+            else { args.Add("/SUBSYSTEM:CONSOLE"); args.Add("/STACK:16777216"); }
+            if (opts.Publish) { args.Add("/OPT:REF"); args.Add("/OPT:ICF"); }
+            if (opts.Strip) { args.Add("/DEBUG:NONE"); }
+            args.Add("/OUT:" + outputPath);
+            for (int i = 0; i < opts.LibSearchDirs.Count; i = i + 1) {
+                args.Add("/LIBPATH:" + opts.LibSearchDirs[i]);
+            }
+            for (int i = 0; i < objs.Count; i = i + 1) { args.Add(objs[i]); }
+            args.Add("kernel32.lib");
+            for (int i = 0; i < opts.LinkLibs.Count; i = i + 1) {
+                string lib = opts.LinkLibs[i];
+                args.Add(lib.EndsWith(".lib") ? lib : (lib + ".lib"));
+            }
+        } else if (flavor == "wasm-ld") {
+            if (!target.IsWasi || emitKind == "dll") {
+                args.Add("--no-entry");
+                args.Add("--export-all");
+            }
+            if (opts.Publish) { args.Add("--gc-sections"); }
+            if (opts.Strip) { args.Add("--strip-all"); }
+            for (int i = 0; i < opts.LibSearchDirs.Count; i = i + 1) { args.Add("-L" + opts.LibSearchDirs[i]); }
+            for (int i = 0; i < objs.Count; i = i + 1) { args.Add(objs[i]); }
+            for (int i = 0; i < opts.LinkLibs.Count; i = i + 1) { args.Add("-l" + opts.LinkLibs[i]); }
+            args.Add("-o");
+            args.Add(outputPath);
+        } else if (flavor == "ld64.lld") {
+            args.Add("-arch");
+            args.Add(target.Arch == TargetArch.Arm64 ? "arm64" : "x86_64");
+            if (emitKind == "dll") { args.Add("-dylib"); }
+            if (opts.Publish) { args.Add("-dead_strip"); }
+            if (opts.Strip) { args.Add("-S"); }
+            if (opts.Sysroot != null && opts.Sysroot.Length > 0) {
+                args.Add("-syslibroot");
+                args.Add(opts.Sysroot);
+            }
+            for (int i = 0; i < opts.LibSearchDirs.Count; i = i + 1) { args.Add("-L" + opts.LibSearchDirs[i]); }
+            for (int i = 0; i < objs.Count; i = i + 1) { args.Add(objs[i]); }
+            for (int i = 0; i < opts.LinkLibs.Count; i = i + 1) { args.Add("-l" + opts.LinkLibs[i]); }
+            args.Add("-o");
+            args.Add(outputPath);
+        } else {
+            if (emitKind == "dll") { args.Add("-shared"); }
+            if (opts.Publish) { args.Add("--gc-sections"); }
+            if (opts.Strip) { args.Add("--strip-all"); }
+            if (opts.Sysroot != null && opts.Sysroot.Length > 0) { args.Add("--sysroot=" + opts.Sysroot); }
+            for (int i = 0; i < opts.LibSearchDirs.Count; i = i + 1) { args.Add("-L" + opts.LibSearchDirs[i]); }
+            for (int i = 0; i < objs.Count; i = i + 1) { args.Add(objs[i]); }
+            for (int i = 0; i < opts.LinkLibs.Count; i = i + 1) { args.Add("-l" + opts.LinkLibs[i]); }
+            args.Add("-o");
+            args.Add(outputPath);
+        }
+
+        return NativeLinker.InvokeDriver(driver, args, opts.Verbose && !opts.IsStructuredDiag(), out error);
+    }
+
+    private static bool LinkViaClang(
+        List<string> objs,
+        CompileOptions opts,
+        string outputPath,
+        TargetSpec target,
+        string emitKind,
+        out string error
+    ) {
+        string driver = NativeLinker.FindClang(opts.ClangPath);
+        List<string> args = new List<string>();
+        if (target.Triple != null && target.Triple.Length > 0) {
             args.Add("--target=" + target.Triple);
         }
-
-        HashSet<string> seenObjs = new HashSet<string>();
-        if (seenObjs.Add(NativeLinker.CanonicalKey(objPath))) {
-            args.Add(objPath);
-        }
-        if (rtObj.Length > 0 && seenObjs.Add(NativeLinker.CanonicalKey(rtObj))) {
-            args.Add(rtObj);
-        }
-
-        List<string> extraRtObjs = NativeLinker.DiscoverExtraRuntimeObjs(rtObj, opts.AutoStdlib, target);
-        for (int i = 0; i < extraRtObjs.Count; i = i + 1) {
-            string p = extraRtObjs[i];
-            if (seenObjs.Add(NativeLinker.CanonicalKey(p))) {
-                args.Add(p);
+        if (opts.Sysroot != null && opts.Sysroot.Length > 0) {
+            if (target.IsApple) {
+                args.Add("-isysroot");
+                args.Add(opts.Sysroot);
+            } else {
+                args.Add("--sysroot=" + opts.Sysroot);
             }
         }
-
-        for (int i = 0; i < opts.LinkObjects.Count; i = i + 1) {
-            string p = opts.LinkObjects[i];
-            if (seenObjs.Add(NativeLinker.CanonicalKey(p))) {
-                args.Add(p);
-            }
+        if (emitKind == "dll") {
+            args.Add(target.IsApple ? "-dynamiclib" : "-shared");
         }
+
+        for (int i = 0; i < objs.Count; i = i + 1) { args.Add(objs[i]); }
 
         HashSet<string> seenLibDirs = new HashSet<string>();
         for (int i = 0; i < opts.LibSearchDirs.Count; i = i + 1) {
@@ -242,34 +365,31 @@ public class NativeLinker {
         }
 
         HashSet<string> addedLibs = new HashSet<string>();
-        if (isWin) {
+        if (target.IsWindows) {
             args.Add("-fuse-ld=lld");
-            args.Add("-Wl,/subsystem:console");
-            args.Add("-Wl,/STACK:16777216");
-            if (opts.Publish) {
-                args.Add("-Wl,/OPT:REF");
-                args.Add("-Wl,/OPT:ICF");
+            if (emitKind != "dll") {
+                args.Add("-Wl,/subsystem:console");
+                args.Add("-Wl,/STACK:16777216");
             }
-            if (opts.Strip) {
-                args.Add("-Wl,/DEBUG:NONE");
-            }
+            if (opts.Publish) { args.Add("-Wl,/OPT:REF"); args.Add("-Wl,/OPT:ICF"); }
+            if (opts.Strip) { args.Add("-Wl,/DEBUG:NONE"); }
             NativeLinker.AppendLib(args, addedLibs, "kernel32");
-        } else if (isApple) {
-            if (opts.Publish) {
-                args.Add("-Wl,-dead_strip");
-            }
-            if (opts.Strip) {
-                args.Add("-Wl,-S");
-            }
+        } else if (target.IsApple) {
+            if (opts.Publish) { args.Add("-Wl,-dead_strip"); }
+            if (opts.Strip) { args.Add("-Wl,-S"); }
             NativeLinker.AppendLib(args, addedLibs, "pthread");
             NativeLinker.AppendLib(args, addedLibs, "m");
+        } else if (target.IsWasm) {
+            args.Add("-fuse-ld=lld");
+            if (!target.IsWasi) { args.Add("-nostdlib"); args.Add("-Wl,--no-entry"); args.Add("-Wl,--export-all"); }
+            if (opts.Publish) { args.Add("-Wl,--gc-sections"); }
+            if (opts.Strip) { args.Add("-Wl,--strip-all"); }
         } else {
             args.Add("-fuse-ld=lld");
-            if (opts.Publish) {
-                args.Add("-Wl,--gc-sections");
-            }
-            if (opts.Strip) {
-                args.Add("-Wl,--strip-all");
+            if (opts.Publish) { args.Add("-Wl,--gc-sections"); }
+            if (opts.Strip) { args.Add("-Wl,--strip-all"); }
+            if (target.SupportsRpath && emitKind == "dll") {
+                args.Add("-Wl,-rpath,$ORIGIN");
             }
             NativeLinker.AppendLib(args, addedLibs, "pthread");
             NativeLinker.AppendLib(args, addedLibs, "m");
@@ -283,7 +403,12 @@ public class NativeLinker {
         args.Add("-o");
         args.Add(outputPath);
 
-        if (opts.Verbose) {
+        return NativeLinker.InvokeDriver(driver, args, opts.Verbose && !opts.IsStructuredDiag(), out error);
+    }
+
+    private static bool InvokeDriver(string driver, List<string> args, bool verbose, out string error) {
+        error = "";
+        if (verbose) {
             StringBuilder cmd = new StringBuilder();
             cmd.Append("[link] ");
             cmd.Append(driver);
@@ -299,7 +424,6 @@ public class NativeLinker {
             error = "native linker exited with code " + Convert.ToString(rc) + " (driver: " + driver + ")";
             return false;
         }
-
         return true;
     }
 

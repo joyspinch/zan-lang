@@ -1,0 +1,129 @@
+using System;
+using System.IO;
+using Zan.Compiler.Base;
+
+namespace Zan.Compiler.Driver;
+
+/// <summary>
+/// Deterministic content-addressed incremental object cache backed by a dual-lane
+/// 128-bit FNV-1a digest over compiler version, target/opt flags, and all loaded sources.
+/// </summary>
+public class BuildCache {
+    private const ulong FnvOffsetA = 14695981039346656037UL;
+    private const ulong FnvOffsetB = 1099511628211UL ^ 0x9E3779B97F4A7C15UL;
+    private const ulong FnvPrime = 1099511628211UL;
+
+    /// <summary>Computes a deterministic 32-hex-char 128-bit content hash for the compilation inputs.</summary>
+    public static string ComputeKey(
+        string compilerVersion,
+        TargetSpec target,
+        CompileOptions opts,
+        SourceMap sourceMap
+    ) {
+        ulong hA = FnvOffsetA;
+        ulong hB = FnvOffsetB;
+
+        BuildCache.MixString(ref hA, ref hB, compilerVersion != null ? compilerVersion : "");
+        BuildCache.MixString(ref hA, ref hB, target != null ? target.Triple : "");
+        BuildCache.MixString(ref hA, ref hB, target != null ? target.Cpu : "");
+        BuildCache.MixString(ref hA, ref hB, target != null ? target.Features : "");
+        if (opts != null) {
+            BuildCache.MixInt(ref hA, ref hB, opts.OptLevel);
+            BuildCache.MixInt(ref hA, ref hB, opts.OptimizeForSize ? 1 : 0);
+            BuildCache.MixInt(ref hA, ref hB, opts.Publish ? 1 : 0);
+            BuildCache.MixInt(ref hA, ref hB, opts.NoRuntimeChecks ? 1 : 0);
+            BuildCache.MixInt(ref hA, ref hB, opts.NoPrelude ? 1 : 0);
+            BuildCache.MixInt(ref hA, ref hB, opts.AutoStdlib ? 1 : 0);
+            BuildCache.MixString(ref hA, ref hB, opts.EmitKind != null ? opts.EmitKind : "");
+        }
+
+        if (sourceMap != null) {
+            int count = sourceMap.FileCount();
+            BuildCache.MixInt(ref hA, ref hB, count);
+            for (int i = 0; i < count; i = i + 1) {
+                SourceFile sf = sourceMap.GetFile(i);
+                if (sf == null) { continue; }
+                BuildCache.MixString(ref hA, ref hB, sf.Path);
+                BuildCache.MixInt(ref hA, ref hB, sf.Text.Length);
+                BuildCache.MixString(ref hA, ref hB, sf.Text);
+            }
+        }
+
+        return BuildCache.ToHex64(hA) + BuildCache.ToHex64(hB);
+    }
+
+    /// <summary>Restores a cached object file into destPath if present and non-empty.</summary>
+    public static bool TryRestore(string cacheDir, string key, string ext, string destPath) {
+        if (cacheDir == null || cacheDir.Length == 0 || key == null || key.Length == 0) {
+            return false;
+        }
+        string cached = BuildCache.CacheFilePath(cacheDir, key, ext);
+        if (!File.Exists(cached) || FileInfo.GetLength(cached) <= 0L) {
+            return false;
+        }
+        string dstDir = Path.GetDirectoryName(destPath);
+        if (dstDir != null && dstDir.Length > 0 && !Directory.Exists(dstDir)) {
+            Directory.CreateDirectory(dstDir);
+        }
+        File.Copy(cached, destPath);
+        return File.Exists(destPath) && FileInfo.GetLength(destPath) > 0L;
+    }
+
+    /// <summary>Stores a freshly emitted object file into the content-addressed cache directory.</summary>
+    public static void Store(string cacheDir, string key, string ext, string srcPath) {
+        if (cacheDir == null || cacheDir.Length == 0 || key == null || key.Length == 0) {
+            return;
+        }
+        if (srcPath == null || srcPath.Length == 0 || !File.Exists(srcPath)) {
+            return;
+        }
+        if (!Directory.Exists(cacheDir)) {
+            Directory.CreateDirectory(cacheDir);
+        }
+        string cached = BuildCache.CacheFilePath(cacheDir, key, ext);
+        File.Copy(srcPath, cached);
+    }
+
+    private static string CacheFilePath(string cacheDir, string key, string ext) {
+        string norm = cacheDir.Replace("\\", "/");
+        while (norm.Length > 1 && norm.EndsWith("/")) {
+            norm = norm.Substring(0, norm.Length - 1);
+        }
+        string e = (ext != null && ext.Length > 0) ? ext : ".obj";
+        return norm + "/" + key + e;
+    }
+
+    private static void MixByte(ref ulong hA, ref ulong hB, ulong b) {
+        hA = (hA ^ b) * FnvPrime;
+        hB = (hB ^ (b ^ 0x5AUL)) * FnvPrime;
+        hB = (hB << 7) | (hB >> 57);
+    }
+
+    private static void MixInt(ref ulong hA, ref ulong hB, int v) {
+        ulong u = (ulong)(uint)v;
+        BuildCache.MixByte(ref hA, ref hB, u & 0xFFUL);
+        BuildCache.MixByte(ref hA, ref hB, (u >> 8) & 0xFFUL);
+        BuildCache.MixByte(ref hA, ref hB, (u >> 16) & 0xFFUL);
+        BuildCache.MixByte(ref hA, ref hB, (u >> 24) & 0xFFUL);
+    }
+
+    private static void MixString(ref ulong hA, ref ulong hB, string s) {
+        if (s != null) {
+            int n = s.Length;
+            for (int i = 0; i < n; i = i + 1) {
+                BuildCache.MixByte(ref hA, ref hB, (ulong)(s[i] & 255));
+            }
+        }
+        BuildCache.MixByte(ref hA, ref hB, 0xFFUL);
+    }
+
+    private static string ToHex64(ulong val) {
+        string digits = "0123456789abcdef";
+        StringBuilder sb = new StringBuilder(16);
+        for (int shift = 60; shift >= 0; shift = shift - 4) {
+            int nib = (int)((val >> shift) & 15UL);
+            sb.Append(digits.Substring(nib, 1));
+        }
+        return sb.ToString();
+    }
+}

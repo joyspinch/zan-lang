@@ -9,9 +9,14 @@ using Zan.Compiler.Codegen;
 
 namespace Zan.Compiler.Driver;
 
-// End-to-end pure-Zan compiler pipeline:
-// InputExpand -> ModuleLoader (Rule 18) -> Lexer/Parser -> TypeChecker -> MirLowerer -> MirPassRunner -> MirCodegen -> NativeLinker.
+/// <summary>
+/// End-to-end pure-Zan compiler pipeline:
+/// InputExpand -> ModuleLoader (Rule 18) -> Lexer/Parser -> TypeChecker -> AiStrictGate / ApiGraph
+/// -> MirLowerer -> MirVerifier/MirPassRunner -> BuildCache / MirCodegen -> NativeLinker.
+/// </summary>
 public class CompilerPipeline {
+    private const string CacheSchemaVersion = "zanc2-0.1.0-cache-v1";
+
     public static CompileResult Run(CompileOptions opts) {
         long totalStart = Stopwatch.GetTimestamp();
         PipelineMetrics metrics = new PipelineMetrics();
@@ -25,9 +30,18 @@ public class CompilerPipeline {
             ? TargetSpec.Parse(opts.TargetTriple)
             : TargetSpec.Host();
         if (target == null) {
-            Console.ErrorWriteLine("error: invalid target specification '" + opts.TargetTriple + "'");
+            DiagEngine badTargetDiag = new DiagEngine();
+            badTargetDiag.Error("D0005", "invalid target specification '" + opts.TargetTriple + "'", SourceSpan.Invalid());
+            metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
+            DiagnosticRenderer.Render(badTargetDiag, null, opts.DiagFormat, false, TargetSpec.Host(), metrics);
             return CompileResult.Fail(1, 1, 0, metrics);
         }
+        if (opts.TargetCpu != null && opts.TargetCpu.Length > 0) {
+            target = target.WithCpu(opts.TargetCpu);
+        }
+
+        bool quietStdout = opts.IsStructuredDiag() || opts.EmitApiJsonPath == "-";
+        bool logVerbose = opts.Verbose && !quietStdout;
 
         SourceMap sourceMap = new SourceMap();
         StringInterner interner = new StringInterner();
@@ -43,16 +57,16 @@ public class CompilerPipeline {
         if (diag.HasErrors()) {
             metrics.ModuleLoadMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
             metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
-            DiagnosticRenderer.RenderAll(diag, sourceMap);
+            DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, false, target, metrics);
             return CompileResult.Fail(1, diag.ErrorCount(), diag.WarningCount(), metrics);
         }
 
-        List<string> sourceFiles = CompilerPipeline.ResolveSourceFiles(entryFiles, opts, diag, metrics);
+        List<string> sourceFiles = CompilerPipeline.ResolveSourceFiles(entryFiles, opts, diag, metrics, logVerbose);
         metrics.LoadedFileCount = sourceFiles.Count;
         metrics.ModuleLoadMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
         if (diag.HasErrors()) {
             metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
-            DiagnosticRenderer.RenderAll(diag, sourceMap);
+            DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, false, target, metrics);
             return CompileResult.Fail(1, diag.ErrorCount(), diag.WarningCount(), metrics);
         }
 
@@ -75,43 +89,63 @@ public class CompilerPipeline {
         if (diag.HasErrors()) {
             metrics.ParseMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
             metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
-            DiagnosticRenderer.RenderAll(diag, sourceMap);
+            DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, false, target, metrics);
             return CompileResult.Fail(1, diag.ErrorCount(), diag.WarningCount(), metrics);
         }
 
-        // Inject built-in core prelude selectively when --auto-stdlib is not enabled.
         if (!opts.NoPrelude && !opts.AutoStdlib) {
             BuiltinPrelude.InjectCorePrelude(arena, interner, diag, target, sourceMap, parser, unitRoots);
         }
         metrics.ParseMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
 
         // 3. Semantic analysis (Pass 1 Binder -> Pass 2 Layout/Signatures -> Pass 3 TypeChecker).
-        if (opts.Verbose) {
+        if (logVerbose) {
             Console.WriteLine("[sema] analyzing " + Convert.ToString(unitRoots.Count) + " compilation unit(s)");
         }
         phaseStart = Stopwatch.GetTimestamp();
         SemaResult sema = TypeChecker.Analyze(arena, interner, diag, target, unitRoots);
         metrics.SemaMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
+
+        // 3a. Optional compile-time AI strict architecture gate (--strict-ai).
+        if (opts.StrictAi) {
+            long aiStart = Stopwatch.GetTimestamp();
+            AiStrictGate.Check(arena, sema, sourceMap, interner, diag);
+            metrics.AiGateMs = Stopwatch.GetElapsedTimeMilliseconds(aiStart);
+        }
+
+        // 3b. Optional deterministic API & dependency graph emission (--emit-api-json).
+        if (opts.EmitApiJsonPath != null && opts.EmitApiJsonPath.Length > 0) {
+            long apiStart = Stopwatch.GetTimestamp();
+            string apiErr = "";
+            ApiGraphEmitter.Emit(opts.EmitApiJsonPath, arena, sema, sourceMap, interner, target, out apiErr);
+            metrics.ApiGraphMs = Stopwatch.GetElapsedTimeMilliseconds(apiStart);
+        }
+
         if (diag.HasErrors()) {
             metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
-            DiagnosticRenderer.RenderAll(diag, sourceMap);
+            DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, false, target, metrics);
             return CompileResult.Fail(1, diag.ErrorCount(), diag.WarningCount(), metrics);
         }
 
-        // 4. MIR lowering and optimization passes.
-        if (opts.Verbose) {
-            Console.WriteLine("[mir] lowering and optimizing");
+        // 4. MIR lowering and verification/optimization passes.
+        if (logVerbose) {
+            Console.WriteLine("[mir] lowering and verifying");
         }
         phaseStart = Stopwatch.GetTimestamp();
         MirModule mir = MirLowerer.Lower(arena, sema, interner, target);
         metrics.MirLowerMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
 
         phaseStart = Stopwatch.GetTimestamp();
-        MirOptStats stats = MirPassRunner.RunAll(mir, diag);
+        MirOptStats stats = MirOptStats.Zero();
+        if (opts.CheckOnly) {
+            MirVerifier.Verify(mir, diag);
+        } else {
+            stats = MirPassRunner.RunAll(mir, diag);
+        }
         metrics.MirOptMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
         if (diag.HasErrors()) {
             metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
-            DiagnosticRenderer.RenderAll(diag, sourceMap);
+            DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, false, target, metrics);
             return CompileResult.Fail(1, diag.ErrorCount(), diag.WarningCount(), metrics);
         }
 
@@ -121,92 +155,127 @@ public class CompilerPipeline {
             if (opts.EmitMirPath != null && opts.EmitMirPath.Length > 0) {
                 CompilerPipeline.EnsureParentDirectory(opts.EmitMirPath);
                 File.WriteAllText(opts.EmitMirPath, mirDump);
-                if (opts.Verbose) {
+                if (logVerbose) {
                     Console.WriteLine("[mir] wrote readable MIR dump to " + opts.EmitMirPath);
                 }
-            } else {
+            } else if (!quietStdout) {
                 Console.WriteLine(mirDump);
             }
         }
 
-        // 5. Resolve output paths.
-        string outPath = CompilerPipeline.ResolveOutputPath(opts, target);
+        // Fast AI inner-loop exit (--check-only skips LLVM codegen and linking).
+        if (opts.CheckOnly) {
+            metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
+            if (opts.IsStructuredDiag() || diag.WarningCount() > 0) {
+                DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, true, target, metrics);
+            }
+            if (!quietStdout && (opts.Verbose || opts.ShowTimings)) {
+                metrics.PrintTimings(false);
+            }
+            return CompileResult.Ok("", "", mirDump, stats, diag.WarningCount(), metrics);
+        }
+
+        // 5. Resolve output paths according to --emit kind and TargetSpec.
+        string emitKind = (opts.EmitKind != null && opts.EmitKind.Length > 0) ? opts.EmitKind : "exe";
+        string outPath = CompilerPipeline.ResolveOutputPath(opts, target, emitKind);
         CompilerPipeline.EnsureParentDirectory(outPath);
         if (opts.EmitIrPath != null && opts.EmitIrPath.Length > 0) {
             CompilerPipeline.EnsureParentDirectory(opts.EmitIrPath);
         }
-        string objExt = target.IsWindows() ? ".obj" : ".o";
-        string objPath = opts.CompileOnly ? outPath : (outPath + objExt);
-        bool keepObj = opts.CompileOnly;
 
-        // 6. In-process LLVM IR construction, optimization, and object file emission.
-        if (opts.Verbose) {
-            string modeLabel = opts.Publish ? "publish" : "standard";
-            string optLabel = opts.OptimizeForSize ? "-Os" : ("-O" + Convert.ToString(opts.OptLevel));
-            string chkLabel = opts.NoRuntimeChecks ? ", no-runtime-checks" : "";
-            Console.WriteLine("[codegen] emitting object file " + objPath + " (" + modeLabel + ", " + optLabel + chkLabel + ")");
-        }
-        CodegenOptions cgOpts = new CodegenOptions();
-        cgOpts.OptLevel = opts.OptLevel;
-        cgOpts.OptimizeForSize = opts.OptimizeForSize;
-        cgOpts.EmitObjPath = objPath;
-        cgOpts.EmitIrPath = opts.EmitIrPath;
-        cgOpts.VerifyModule = true;
-        cgOpts.TargetTriple = target.Triple;
+        bool emitIrOnly = emitKind == "ll";
+        bool emitBcOnly = emitKind == "bc";
+        bool emitObjOnly = emitKind == "obj" || opts.CompileOnly;
+        string objPath = (emitIrOnly || emitBcOnly)
+            ? ""
+            : (emitObjOnly ? outPath : (outPath + target.ObjectExt));
+        bool keepObj = emitObjOnly;
 
+        // 6. Content-hash incremental object cache + in-process LLVM emission.
         phaseStart = Stopwatch.GetTimestamp();
-        MirCodegen codegen = new MirCodegen();
-        bool cgOk = codegen.EmitObject(mir, cgOpts, diag);
-        metrics.LlvmCodegenMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
-        if (!cgOk || diag.HasErrors()) {
-            metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
-            DiagnosticRenderer.RenderAll(diag, sourceMap);
-            return CompileResult.Fail(1, diag.ErrorCount() > 0 ? diag.ErrorCount() : 1, diag.WarningCount(), metrics);
+        bool cacheEligible = opts.CacheDir != null && opts.CacheDir.Length > 0 &&
+            objPath.Length > 0 && !emitIrOnly && !emitBcOnly &&
+            (opts.EmitIrPath == null || opts.EmitIrPath.Length == 0);
+        if (cacheEligible) {
+            metrics.CacheKey = BuildCache.ComputeKey(CacheSchemaVersion, target, opts, sourceMap);
+            if (BuildCache.TryRestore(opts.CacheDir, metrics.CacheKey, target.ObjectExt, objPath)) {
+                metrics.CacheHit = true;
+            }
         }
 
-        if (opts.CompileOnly) {
+        if (!metrics.CacheHit) {
+            if (logVerbose) {
+                string modeLabel = opts.Publish ? "publish" : "standard";
+                string optLabel = opts.OptimizeForSize ? "-Os" : ("-O" + Convert.ToString(opts.OptLevel));
+                Console.WriteLine("[codegen] target=" + target.Triple + " emit=" + emitKind + " -> " + outPath + " (" + modeLabel + ", " + optLabel + ")");
+            }
+            CodegenOptions cgOpts = new CodegenOptions();
+            cgOpts.OptLevel = opts.OptLevel;
+            cgOpts.OptimizeForSize = opts.OptimizeForSize;
+            cgOpts.EmitObjPath = objPath;
+            cgOpts.EmitIrPath = emitIrOnly ? outPath : opts.EmitIrPath;
+            cgOpts.EmitBcPath = emitBcOnly ? outPath : "";
+            cgOpts.VerifyModule = true;
+            cgOpts.TargetTriple = target.Triple;
+            cgOpts.TargetCpu = target.Cpu;
+            cgOpts.TargetFeatures = target.Features;
+            cgOpts.RelocPic = emitKind == "dll" || (!target.IsWindows && !target.IsWasm);
+
+            MirCodegen codegen = new MirCodegen();
+            bool cgOk = codegen.EmitObject(mir, cgOpts, diag);
+            if (!cgOk || diag.HasErrors()) {
+                metrics.LlvmCodegenMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
+                metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
+                DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, false, target, metrics);
+                return CompileResult.Fail(1, diag.ErrorCount() > 0 ? diag.ErrorCount() : 1, diag.WarningCount(), metrics);
+            }
+            if (cacheEligible) {
+                BuildCache.Store(opts.CacheDir, metrics.CacheKey, target.ObjectExt, objPath);
+            }
+        }
+        metrics.LlvmCodegenMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
+
+        if (emitIrOnly || emitBcOnly || emitObjOnly) {
             metrics.BinarySizeBytes = FileInfo.GetLength(outPath);
             metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
-            if (diag.WarningCount() > 0) {
-                DiagnosticRenderer.RenderAll(diag, sourceMap);
+            if (opts.IsStructuredDiag() || diag.WarningCount() > 0) {
+                DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, true, target, metrics);
             }
-            if (opts.Verbose) {
-                Console.WriteLine("[done] compiled object " + outPath + " (" + PipelineMetrics.FormatBytes(metrics.BinarySizeBytes) + ")");
+            if (logVerbose) {
+                Console.WriteLine("[done] emitted " + emitKind + " " + outPath + " (" + PipelineMetrics.FormatBytes(metrics.BinarySizeBytes) + ")");
             }
-            if (opts.Verbose || opts.ShowTimings) {
+            if (!quietStdout && (opts.Verbose || opts.ShowTimings)) {
                 metrics.PrintTimings(false);
             }
             return CompileResult.Ok(outPath, objPath, mirDump, stats, diag.WarningCount(), metrics);
         }
 
-        // 7. Native link against Core runtime object, extra objects, and libraries.
+        // 7. Native link / archive against target runtime, extra objects, and libraries.
         phaseStart = Stopwatch.GetTimestamp();
         string linkErr = "";
         bool linkOk = NativeLinker.Link(objPath, opts, outPath, target, out linkErr);
         metrics.LinkMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
 
-        if (!keepObj && File.Exists(objPath)) {
+        if (!keepObj && objPath.Length > 0 && File.Exists(objPath)) {
             File.Delete(objPath);
         }
 
         if (!linkOk) {
             metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
-            if (diag.WarningCount() > 0) {
-                DiagnosticRenderer.RenderAll(diag, sourceMap);
-            }
-            Console.ErrorWriteLine("error[L0001]: " + linkErr);
-            return CompileResult.Fail(1, 1, diag.WarningCount(), metrics);
+            diag.Error("K0001", linkErr, SourceSpan.Invalid());
+            DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, false, target, metrics);
+            return CompileResult.Fail(1, diag.ErrorCount(), diag.WarningCount(), metrics);
         }
 
         metrics.BinarySizeBytes = FileInfo.GetLength(outPath);
         metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
-        if (diag.WarningCount() > 0) {
-            DiagnosticRenderer.RenderAll(diag, sourceMap);
+        if (opts.IsStructuredDiag() || diag.WarningCount() > 0) {
+            DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, true, target, metrics);
         }
-        if (opts.Verbose) {
+        if (logVerbose) {
             Console.WriteLine("[done] built " + outPath + " (" + PipelineMetrics.FormatBytes(metrics.BinarySizeBytes) + ")");
         }
-        if (opts.Verbose || opts.ShowTimings) {
+        if (!quietStdout && (opts.Verbose || opts.ShowTimings)) {
             metrics.PrintTimings(true);
         }
         return CompileResult.Ok(outPath, objPath, mirDump, stats, diag.WarningCount(), metrics);
@@ -278,7 +347,8 @@ public class CompilerPipeline {
         List<string> entryFiles,
         CompileOptions opts,
         DiagEngine diag,
-        PipelineMetrics metrics
+        PipelineMetrics metrics,
+        bool logVerbose
     ) {
         List<string> searchRoots = new List<string>();
         HashSet<string> seenRoots = new HashSet<string>();
@@ -332,7 +402,7 @@ public class CompilerPipeline {
             }
         }
 
-        if (opts.Verbose) {
+        if (logVerbose) {
             Console.WriteLine(
                 "[module-load] indexed " + Convert.ToString(metrics.IndexedFileCount) +
                 " file(s) across " + Convert.ToString(searchRoots.Count) +
@@ -398,7 +468,7 @@ public class CompilerPipeline {
         return sb.ToString();
     }
 
-    private static string ResolveOutputPath(CompileOptions opts, TargetSpec target) {
+    private static string ResolveOutputPath(CompileOptions opts, TargetSpec target, string emitKind) {
         if (opts.OutputPath != null && opts.OutputPath.Length > 0) {
             return opts.OutputPath;
         }
@@ -407,10 +477,12 @@ public class CompilerPipeline {
         if (stem.EndsWith(".zan")) {
             stem = stem.Substring(0, stem.Length - 4);
         }
-        if (opts.CompileOnly) {
-            return stem + (target.IsWindows() ? ".obj" : ".o");
-        }
-        return target.IsWindows() ? (stem + ".exe") : stem;
+        if (emitKind == "ll") { return stem + ".ll"; }
+        if (emitKind == "bc") { return stem + ".bc"; }
+        if (emitKind == "obj" || opts.CompileOnly) { return stem + target.ObjectExt; }
+        if (emitKind == "lib") { return stem + target.StaticLibExt; }
+        if (emitKind == "dll") { return stem + target.SharedLibExt; }
+        return stem + target.ExeExt;
     }
 
     private static void EnsureParentDirectory(string filePath) {
@@ -436,7 +508,7 @@ public class CompilerPipeline {
         int end = path.Length;
         while (end > 1 && (path[end - 1] & 255) == 47) {
             if (end == 3 && (path[1] & 255) == 58) {
-                break; // Keep Windows drive root like "D:/"
+                break;
             }
             end = end - 1;
         }

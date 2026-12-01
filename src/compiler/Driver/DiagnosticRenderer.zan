@@ -1,10 +1,13 @@
 using System;
+using System.Collections.Generic;
 using Zan.Compiler.Base;
 
 namespace Zan.Compiler.Driver;
 
-// Renders structured source diagnostics with file:line:col, source excerpts,
-// caret/tilde underlines, fix hints, and error/warning totals.
+/// <summary>
+/// Renders compiler diagnostics and target tables in human-readable text,
+/// deterministic machine-readable JSON (schemaVersion 1), and SARIF 2.1.0.
+/// </summary>
 public class DiagnosticRenderer {
     public static string FormatSingle(Diagnostic d, SourceMap sourceMap) {
         StringBuilder sb = new StringBuilder();
@@ -39,6 +42,27 @@ public class DiagnosticRenderer {
         if (d.FixHint != null && d.FixHint.Length > 0) {
             sb.Append("\n  hint: ");
             sb.Append(d.FixHint);
+        }
+
+        if (d.RelatedSpans != null) {
+            for (int r = 0; r < d.RelatedSpans.Count; r = r + 1) {
+                DiagRelatedSpan rel = d.RelatedSpans[r];
+                string relLoc = (sourceMap != null && rel.Span.IsValid())
+                    ? sourceMap.FormatSpan(rel.Span)
+                    : "<unknown>:0:0";
+                sb.Append("\n  note: ");
+                sb.Append(relLoc);
+                sb.Append(": ");
+                sb.Append(rel.Message);
+            }
+        }
+
+        if (d.Fixits != null) {
+            for (int f = 0; f < d.Fixits.Count; f = f + 1) {
+                DiagFixit fx = d.Fixits[f];
+                sb.Append("\n  fixit: ");
+                sb.Append(fx.Title);
+            }
         }
 
         return sb.ToString();
@@ -77,6 +101,336 @@ public class DiagnosticRenderer {
             DiagnosticRenderer.AppendSummary(summary, errs, warns);
             Console.ErrorWriteLine(summary.ToString());
         }
+    }
+
+    /// <summary>Renders diagnostics according to the selected format (text, json, or sarif).</summary>
+    public static void Render(
+        DiagEngine diag,
+        SourceMap sourceMap,
+        string format,
+        bool success,
+        TargetSpec target,
+        PipelineMetrics metrics
+    ) {
+        string fmt = (format != null && format.Length > 0) ? format.ToLower() : "text";
+        if (fmt == "json") {
+            Console.WriteLine(DiagnosticRenderer.FormatJson(diag, sourceMap, success, target, metrics));
+            return;
+        }
+        if (fmt == "sarif") {
+            Console.WriteLine(DiagnosticRenderer.FormatSarif(diag, sourceMap, success, target));
+            return;
+        }
+        DiagnosticRenderer.RenderAll(diag, sourceMap);
+    }
+
+    /// <summary>Formats all diagnostics, target metadata, and phase metrics as deterministic JSON (schemaVersion 1).</summary>
+    public static string FormatJson(
+        DiagEngine diag,
+        SourceMap sourceMap,
+        bool success,
+        TargetSpec target,
+        PipelineMetrics metrics
+    ) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("{\n");
+        sb.Append("  \"schemaVersion\": 1,\n");
+        sb.Append("  \"success\": ");
+        sb.Append(success ? "true" : "false");
+        sb.Append(",\n");
+
+        TargetSpec effTarget = target != null ? target : TargetSpec.Host();
+        sb.Append("  \"target\": {");
+        sb.Append("\"alias\": ");
+        DiagnosticRenderer.AppendJsonStr(sb, effTarget.Alias);
+        sb.Append(", \"triple\": ");
+        DiagnosticRenderer.AppendJsonStr(sb, effTarget.Triple);
+        sb.Append(", \"os\": ");
+        DiagnosticRenderer.AppendJsonStr(sb, TargetSpec.OsName(effTarget.Os));
+        sb.Append(", \"arch\": ");
+        DiagnosticRenderer.AppendJsonStr(sb, TargetSpec.ArchName(effTarget.Arch));
+        sb.Append(", \"cpu\": ");
+        DiagnosticRenderer.AppendJsonStr(sb, effTarget.Cpu);
+        sb.Append(", \"pointerBits\": ");
+        sb.Append(Convert.ToString(effTarget.PointerBits));
+        sb.Append(", \"linkerFlavor\": ");
+        DiagnosticRenderer.AppendJsonStr(sb, effTarget.DefaultLinkerFlavor);
+        sb.Append("},\n");
+
+        sb.Append("  \"diagnostics\": [");
+        int count = diag != null ? diag.Count() : 0;
+        if (count > 0) { sb.Append("\n"); }
+        for (int i = 0; i < count; i = i + 1) {
+            if (i > 0) { sb.Append(",\n"); }
+            DiagnosticRenderer.AppendDiagJson(sb, diag.Get(i), sourceMap);
+        }
+        if (count > 0) { sb.Append("\n  "); }
+        sb.Append("],\n");
+
+        PipelineMetrics m = metrics != null ? metrics : new PipelineMetrics();
+        int errs = diag != null ? diag.ErrorCount() : 0;
+        int warns = diag != null ? diag.WarningCount() : 0;
+        sb.Append("  \"metrics\": {\n");
+        sb.Append("    \"errorCount\": "); sb.Append(Convert.ToString(errs)); sb.Append(",\n");
+        sb.Append("    \"warningCount\": "); sb.Append(Convert.ToString(warns)); sb.Append(",\n");
+        sb.Append("    \"inputFileCount\": "); sb.Append(Convert.ToString(m.InputFileCount)); sb.Append(",\n");
+        sb.Append("    \"indexedFileCount\": "); sb.Append(Convert.ToString(m.IndexedFileCount)); sb.Append(",\n");
+        sb.Append("    \"loadedFileCount\": "); sb.Append(Convert.ToString(m.LoadedFileCount)); sb.Append(",\n");
+        sb.Append("    \"binarySizeBytes\": "); sb.Append(Convert.ToString(m.BinarySizeBytes)); sb.Append(",\n");
+        sb.Append("    \"cacheHit\": "); sb.Append(m.CacheHit ? "true" : "false"); sb.Append(",\n");
+        sb.Append("    \"cacheKey\": "); DiagnosticRenderer.AppendJsonStr(sb, m.CacheKey); sb.Append(",\n");
+        sb.Append("    \"moduleLoadMs\": "); sb.Append(PipelineMetrics.FormatDecimal2(m.ModuleLoadMs)); sb.Append(",\n");
+        sb.Append("    \"parseMs\": "); sb.Append(PipelineMetrics.FormatDecimal2(m.ParseMs)); sb.Append(",\n");
+        sb.Append("    \"semaMs\": "); sb.Append(PipelineMetrics.FormatDecimal2(m.SemaMs)); sb.Append(",\n");
+        sb.Append("    \"aiGateMs\": "); sb.Append(PipelineMetrics.FormatDecimal2(m.AiGateMs)); sb.Append(",\n");
+        sb.Append("    \"apiGraphMs\": "); sb.Append(PipelineMetrics.FormatDecimal2(m.ApiGraphMs)); sb.Append(",\n");
+        sb.Append("    \"mirLowerMs\": "); sb.Append(PipelineMetrics.FormatDecimal2(m.MirLowerMs)); sb.Append(",\n");
+        sb.Append("    \"mirOptMs\": "); sb.Append(PipelineMetrics.FormatDecimal2(m.MirOptMs)); sb.Append(",\n");
+        sb.Append("    \"llvmCodegenMs\": "); sb.Append(PipelineMetrics.FormatDecimal2(m.LlvmCodegenMs)); sb.Append(",\n");
+        sb.Append("    \"linkMs\": "); sb.Append(PipelineMetrics.FormatDecimal2(m.LinkMs)); sb.Append(",\n");
+        sb.Append("    \"totalMs\": "); sb.Append(PipelineMetrics.FormatDecimal2(m.TotalMs)); sb.Append("\n");
+        sb.Append("  }\n");
+        sb.Append("}");
+        return sb.ToString();
+    }
+
+    private static void AppendDiagJson(StringBuilder sb, Diagnostic d, SourceMap sourceMap) {
+        SourceFile sf = (sourceMap != null && d.Location.IsValid()) ? sourceMap.GetFile(d.Location.FileId) : null;
+        string filePath = sf != null ? sf.Path : "";
+        int line = 0;
+        int col = 0;
+        int endLine = 0;
+        int endCol = 0;
+        string snippet = "";
+        if (sf != null) {
+            SourceLineCol startLc = sf.ResolveLineCol(d.Location.Start);
+            SourceLineCol endLc = sf.ResolveLineCol(d.Location.End());
+            line = startLc.Line;
+            col = startLc.Column;
+            endLine = endLc.Line;
+            endCol = endLc.Column;
+            snippet = sf.GetLineText(startLc.Line);
+        }
+
+        sb.Append("    {");
+        sb.Append("\"code\": "); DiagnosticRenderer.AppendJsonStr(sb, d.Code);
+        sb.Append(", \"severity\": "); DiagnosticRenderer.AppendJsonStr(sb, DiagEngine.SeverityLabel(d.Severity));
+        sb.Append(", \"category\": "); DiagnosticRenderer.AppendJsonStr(sb, d.Category);
+        sb.Append(", \"message\": "); DiagnosticRenderer.AppendJsonStr(sb, d.Message);
+        sb.Append(", \"file\": "); DiagnosticRenderer.AppendJsonStr(sb, filePath);
+        sb.Append(", \"line\": "); sb.Append(Convert.ToString(line));
+        sb.Append(", \"col\": "); sb.Append(Convert.ToString(col));
+        sb.Append(", \"endLine\": "); sb.Append(Convert.ToString(endLine));
+        sb.Append(", \"endCol\": "); sb.Append(Convert.ToString(endCol));
+        sb.Append(", \"snippet\": "); DiagnosticRenderer.AppendJsonStr(sb, snippet);
+        sb.Append(", \"fixHint\": "); DiagnosticRenderer.AppendJsonStr(sb, d.FixHint);
+
+        sb.Append(", \"fixits\": [");
+        if (d.Fixits != null) {
+            for (int f = 0; f < d.Fixits.Count; f = f + 1) {
+                if (f > 0) { sb.Append(", "); }
+                DiagFixit fx = d.Fixits[f];
+                SourceFile fxFile = sourceMap != null ? sourceMap.GetFile(fx.FileId) : null;
+                string fxPath = fxFile != null ? fxFile.Path : filePath;
+                sb.Append("{\"title\": "); DiagnosticRenderer.AppendJsonStr(sb, fx.Title);
+                sb.Append(", \"file\": "); DiagnosticRenderer.AppendJsonStr(sb, fxPath);
+                sb.Append(", \"startOffset\": "); sb.Append(Convert.ToString(fx.StartOffset));
+                sb.Append(", \"endOffset\": "); sb.Append(Convert.ToString(fx.EndOffset));
+                sb.Append(", \"replacement\": "); DiagnosticRenderer.AppendJsonStr(sb, fx.Replacement);
+                sb.Append("}");
+            }
+        }
+        sb.Append("]");
+
+        sb.Append(", \"related\": [");
+        if (d.RelatedSpans != null) {
+            for (int r = 0; r < d.RelatedSpans.Count; r = r + 1) {
+                if (r > 0) { sb.Append(", "); }
+                DiagRelatedSpan rel = d.RelatedSpans[r];
+                SourceFile rf = (sourceMap != null && rel.Span.IsValid()) ? sourceMap.GetFile(rel.Span.FileId) : null;
+                string rPath = rf != null ? rf.Path : "";
+                int rLine = 0;
+                int rCol = 0;
+                if (rf != null) {
+                    SourceLineCol rlc = rf.ResolveLineCol(rel.Span.Start);
+                    rLine = rlc.Line;
+                    rCol = rlc.Column;
+                }
+                sb.Append("{\"file\": "); DiagnosticRenderer.AppendJsonStr(sb, rPath);
+                sb.Append(", \"line\": "); sb.Append(Convert.ToString(rLine));
+                sb.Append(", \"col\": "); sb.Append(Convert.ToString(rCol));
+                sb.Append(", \"message\": "); DiagnosticRenderer.AppendJsonStr(sb, rel.Message);
+                sb.Append("}");
+            }
+        }
+        sb.Append("]}");
+    }
+
+    /// <summary>Formats all diagnostics as a valid SARIF 2.1.0 document for CI/IDE/AI tooling.</summary>
+    public static string FormatSarif(DiagEngine diag, SourceMap sourceMap, bool success, TargetSpec target) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("{\n");
+        sb.Append("  \"$schema\": \"https://json.schemastore.org/sarif-2.1.0.json\",\n");
+        sb.Append("  \"version\": \"2.1.0\",\n");
+        sb.Append("  \"runs\": [\n");
+        sb.Append("    {\n");
+        sb.Append("      \"tool\": {\n");
+        sb.Append("        \"driver\": {\n");
+        sb.Append("          \"name\": \"zanc2\",\n");
+        sb.Append("          \"version\": \"0.1.0\",\n");
+        sb.Append("          \"informationUri\": \"https://github.com/zan-lang/zan\"\n");
+        sb.Append("        }\n");
+        sb.Append("      },\n");
+        sb.Append("      \"results\": [");
+
+        int count = diag != null ? diag.Count() : 0;
+        if (count > 0) { sb.Append("\n"); }
+        for (int i = 0; i < count; i = i + 1) {
+            if (i > 0) { sb.Append(",\n"); }
+            DiagnosticRenderer.AppendSarifResult(sb, diag.Get(i), sourceMap);
+        }
+        if (count > 0) { sb.Append("\n      "); }
+        sb.Append("]\n");
+        sb.Append("    }\n");
+        sb.Append("  ]\n");
+        sb.Append("}");
+        return sb.ToString();
+    }
+
+    private static void AppendSarifResult(StringBuilder sb, Diagnostic d, SourceMap sourceMap) {
+        string level = "error";
+        if (d.Severity == DiagSeverity.Warning) { level = "warning"; }
+        else if (d.Severity == DiagSeverity.Note) { level = "note"; }
+
+        SourceFile sf = (sourceMap != null && d.Location.IsValid()) ? sourceMap.GetFile(d.Location.FileId) : null;
+        sb.Append("        {");
+        sb.Append("\"ruleId\": "); DiagnosticRenderer.AppendJsonStr(sb, d.Code.Length > 0 ? d.Code : "Z0000");
+        sb.Append(", \"level\": "); DiagnosticRenderer.AppendJsonStr(sb, level);
+        sb.Append(", \"message\": {\"text\": "); DiagnosticRenderer.AppendJsonStr(sb, d.Message); sb.Append("}");
+
+        if (sf != null) {
+            SourceLineCol sLc = sf.ResolveLineCol(d.Location.Start);
+            SourceLineCol eLc = sf.ResolveLineCol(d.Location.End());
+            sb.Append(", \"locations\": [{\"physicalLocation\": {\"artifactLocation\": {\"uri\": ");
+            DiagnosticRenderer.AppendJsonStr(sb, sf.Path);
+            sb.Append("}, \"region\": {\"startLine\": "); sb.Append(Convert.ToString(sLc.Line));
+            sb.Append(", \"startColumn\": "); sb.Append(Convert.ToString(sLc.Column));
+            sb.Append(", \"endLine\": "); sb.Append(Convert.ToString(eLc.Line));
+            sb.Append(", \"endColumn\": "); sb.Append(Convert.ToString(eLc.Column));
+            sb.Append(", \"byteOffset\": "); sb.Append(Convert.ToString(d.Location.Start));
+            sb.Append(", \"byteLength\": "); sb.Append(Convert.ToString(d.Location.Length));
+            sb.Append("}}}]");
+        }
+
+        if (d.Fixits != null && d.Fixits.Count > 0) {
+            sb.Append(", \"fixes\": [");
+            for (int f = 0; f < d.Fixits.Count; f = f + 1) {
+                if (f > 0) { sb.Append(", "); }
+                DiagFixit fx = d.Fixits[f];
+                SourceFile fxf = sourceMap != null ? sourceMap.GetFile(fx.FileId) : sf;
+                string uri = fxf != null ? fxf.Path : "";
+                sb.Append("{\"description\": {\"text\": "); DiagnosticRenderer.AppendJsonStr(sb, fx.Title);
+                sb.Append("}, \"artifactChanges\": [{\"artifactLocation\": {\"uri\": ");
+                DiagnosticRenderer.AppendJsonStr(sb, uri);
+                sb.Append("}, \"replacements\": [{\"deletedRegion\": {\"byteOffset\": ");
+                sb.Append(Convert.ToString(fx.StartOffset));
+                sb.Append(", \"byteLength\": ");
+                sb.Append(Convert.ToString(fx.EndOffset - fx.StartOffset));
+                sb.Append("}, \"insertedContent\": {\"text\": ");
+                DiagnosticRenderer.AppendJsonStr(sb, fx.Replacement);
+                sb.Append("}}]}]}");
+            }
+            sb.Append("]");
+        }
+        sb.Append("}");
+    }
+
+    /// <summary>Formats all supported commercial cross-compilation targets as text table or JSON.</summary>
+    public static string FormatTargetList(string format) {
+        List<TargetSpec> targets = TargetSpec.KnownTargets();
+        string fmt = (format != null && format.Length > 0) ? format.ToLower() : "text";
+        StringBuilder sb = new StringBuilder();
+        if (fmt == "json") {
+            sb.Append("{\n  \"schemaVersion\": 1,\n  \"targets\": [\n");
+            for (int i = 0; i < targets.Count; i = i + 1) {
+                TargetSpec t = targets[i];
+                if (i > 0) { sb.Append(",\n"); }
+                sb.Append("    {\"alias\": "); DiagnosticRenderer.AppendJsonStr(sb, t.Alias);
+                sb.Append(", \"triple\": "); DiagnosticRenderer.AppendJsonStr(sb, t.Triple);
+                sb.Append(", \"os\": "); DiagnosticRenderer.AppendJsonStr(sb, TargetSpec.OsName(t.Os));
+                sb.Append(", \"arch\": "); DiagnosticRenderer.AppendJsonStr(sb, TargetSpec.ArchName(t.Arch));
+                sb.Append(", \"cpu\": "); DiagnosticRenderer.AppendJsonStr(sb, t.Cpu);
+                sb.Append(", \"pointerBits\": "); sb.Append(Convert.ToString(t.PointerBits));
+                sb.Append(", \"objectExt\": "); DiagnosticRenderer.AppendJsonStr(sb, t.ObjectExt);
+                sb.Append(", \"exeExt\": "); DiagnosticRenderer.AppendJsonStr(sb, t.ExeExt);
+                sb.Append(", \"sharedLibExt\": "); DiagnosticRenderer.AppendJsonStr(sb, t.SharedLibExt);
+                sb.Append(", \"linkerFlavor\": "); DiagnosticRenderer.AppendJsonStr(sb, t.DefaultLinkerFlavor);
+                sb.Append(", \"supportsRpath\": "); sb.Append(t.SupportsRpath ? "true" : "false");
+                sb.Append("}");
+            }
+            sb.Append("\n  ]\n}");
+            return sb.ToString();
+        }
+
+        sb.Append("Supported cross-compilation targets:\n");
+        for (int i = 0; i < targets.Count; i = i + 1) {
+            TargetSpec t = targets[i];
+            sb.Append("  ");
+            sb.Append(t.Alias);
+            int pad = 18 - t.Alias.Length;
+            if (pad < 2) { pad = 2; }
+            DiagnosticRenderer.AppendSpaces(sb, pad);
+            sb.Append(t.Triple);
+            int pad2 = 30 - t.Triple.Length;
+            if (pad2 < 2) { pad2 = 2; }
+            DiagnosticRenderer.AppendSpaces(sb, pad2);
+            sb.Append("(");
+            sb.Append(Convert.ToString(t.PointerBits));
+            sb.Append("-bit, ");
+            sb.Append(t.DefaultLinkerFlavor);
+            sb.Append(")");
+            if (i + 1 < targets.Count) { sb.Append("\n"); }
+        }
+        return sb.ToString();
+    }
+
+    public static void RenderTargetList(string format) {
+        Console.WriteLine(DiagnosticRenderer.FormatTargetList(format));
+    }
+
+    /// <summary>Appends a JSON-escaped, double-quoted string literal to sb.</summary>
+    public static void AppendJsonStr(StringBuilder sb, string value) {
+        sb.Append("\"");
+        if (value != null) {
+            int n = value.Length;
+            int runStart = 0;
+            for (int i = 0; i < n; i = i + 1) {
+                int ch = value[i] & 255;
+                if (ch == 34 || ch == 92 || ch < 32) {
+                    if (i > runStart) {
+                        sb.Append(value.Substring(runStart, i - runStart));
+                    }
+                    if (ch == 34) { sb.Append("\\\""); }
+                    else if (ch == 92) { sb.Append("\\\\"); }
+                    else if (ch == 8) { sb.Append("\\b"); }
+                    else if (ch == 12) { sb.Append("\\f"); }
+                    else if (ch == 10) { sb.Append("\\n"); }
+                    else if (ch == 13) { sb.Append("\\r"); }
+                    else if (ch == 9) { sb.Append("\\t"); }
+                    else {
+                        string hex = "0123456789abcdef";
+                        sb.Append("\\u00");
+                        sb.Append(hex.Substring((ch / 16) & 15, 1));
+                        sb.Append(hex.Substring(ch & 15, 1));
+                    }
+                    runStart = i + 1;
+                }
+            }
+            if (runStart < n) {
+                sb.Append(value.Substring(runStart, n - runStart));
+            }
+        }
+        sb.Append("\"");
     }
 
     private static void AppendSourceExcerpt(StringBuilder sb, SourceFile sf, SourceLineCol lc, SourceSpan span) {
