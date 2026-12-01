@@ -853,7 +853,7 @@ if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_
         ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_proc.zan)
     add_custom_command(
         OUTPUT ${ZAN_RT_SYNC_OBJ}
-        COMMAND $<TARGET_FILE:zanc> -c -O2 --no-runtime-checks
+        COMMAND $<TARGET_FILE:zanc> -c -Os --no-runtime-checks
                 ${ZAN_RT_SYNC_ZAN_SRCS}
                 -o ${ZAN_RT_SYNC_OBJ}
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -906,7 +906,7 @@ if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_
         ${CMAKE_SOURCE_DIR}/src/runtime/file/rt_file_api.zan)
     add_custom_command(
         OUTPUT ${ZAN_RT_FILE_OBJ}
-        COMMAND $<TARGET_FILE:zanc> -c -O2 --no-runtime-checks
+        COMMAND $<TARGET_FILE:zanc> -c -Os --no-runtime-checks
                 ${ZAN_RT_FILE_ZAN_SRCS}
                 -o ${ZAN_RT_FILE_OBJ}
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -941,7 +941,7 @@ set(ZAN_RT_DECIMAL_OBJ "${CMAKE_BINARY_DIR}/zanrt_decimal${CMAKE_C_OUTPUT_EXTENS
 if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING)
     add_custom_command(
         OUTPUT ${ZAN_RT_DECIMAL_OBJ}
-        COMMAND $<TARGET_FILE:zanc> -c -O2 --no-runtime-checks
+        COMMAND $<TARGET_FILE:zanc> -c -Os --no-runtime-checks
                 ${CMAKE_SOURCE_DIR}/src/runtime/rt_decimal.zan
                 -o ${ZAN_RT_DECIMAL_OBJ}
         COMMAND ${CMAKE_COMMAND} -E copy_if_different

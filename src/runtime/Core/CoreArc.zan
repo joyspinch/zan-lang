@@ -24,7 +24,7 @@ public static class CoreArc {
     static nint s_builtinExcDtor = (nint)0;
 
     [NoAlloc]
-    public static void RegisterBuiltinExcDtor(nint fn) {
+    internal static void RegisterBuiltinExcDtor(nint fn) {
         if (fn != (nint)0 && Atomic.Load(ref s_builtinExcDtor, MemoryOrder.Acquire) == (nint)0) {
             Atomic.Store(ref s_builtinExcDtor, fn, MemoryOrder.Release);
         }
@@ -69,37 +69,32 @@ public static class CoreArc {
     [NoAlloc]
     static ulong WeakHashPtr(nint ptr) {
         ulong x = ((ulong)ptr) >> 3;
-        x ^= x >> 30;
-        x *= 0xBF58476D1CE4E5B9UL;
-        x ^= x >> 27;
-        x *= 0x94D049BB133111EBUL;
-        x ^= x >> 31;
-        return x;
+        x = (x ^ (x >> 32)) * 0x9E3779B97F4A7C15UL;
+        return x ^ (x >> 32);
     }
 
     [NoAlloc]
     static void WeakEnsureCapacityLocked() {
-        if (s_weakBuckets == (nint)0) {
-            s_weakBuckets = CoreMem.AllocZero(WeakInitCap, (ulong)sizeof(nint));
-            s_weakCap = WeakInitCap;
-            return;
-        }
-        if (s_weakCount * 2UL < s_weakCap || s_weakCap >= WeakMaxCap) return;
-        ulong newCap = s_weakCap * 2UL;
+        ulong oldCap = s_weakCap;
+        if (oldCap != 0UL && (s_weakCount * 2UL < oldCap || oldCap >= WeakMaxCap)) return;
+        ulong newCap = (oldCap == 0UL) ? WeakInitCap : (oldCap * 2UL);
         nint newBuckets = CoreMem.AllocZero(newCap, (ulong)sizeof(nint));
-        ulong newMask = newCap - 1UL;
-        for (ulong i = 0UL; i < s_weakCap; i++) {
-            nint cur = NativeMemory.At<nint>(s_weakBuckets, (long)i);
-            while (cur != (nint)0) {
-                ref WeakControlBlock cb = ref NativeMemory.AsRef<WeakControlBlock>(cur);
-                nint nxt = cb.Next;
-                ulong bIdx = WeakHashPtr(cb.Target) & newMask;
-                cb.Next = NativeMemory.At<nint>(newBuckets, (long)bIdx);
-                NativeMemory.At<nint>(newBuckets, (long)bIdx) = cur;
-                cur = nxt;
+        nint oldBuckets = s_weakBuckets;
+        if (oldBuckets != (nint)0) {
+            ulong newMask = newCap - 1UL;
+            for (ulong i = 0UL; i < oldCap; i++) {
+                nint cur = NativeMemory.At<nint>(oldBuckets, (long)i);
+                while (cur != (nint)0) {
+                    ref WeakControlBlock cb = ref NativeMemory.AsRef<WeakControlBlock>(cur);
+                    nint nxt = cb.Next;
+                    ulong bIdx = WeakHashPtr(cb.Target) & newMask;
+                    cb.Next = NativeMemory.At<nint>(newBuckets, (long)bIdx);
+                    NativeMemory.At<nint>(newBuckets, (long)bIdx) = cur;
+                    cur = nxt;
+                }
             }
+            CoreMem.FreeRaw(oldBuckets);
         }
-        CoreMem.FreeRaw(s_weakBuckets);
         s_weakBuckets = newBuckets;
         s_weakCap = newCap;
     }
@@ -257,48 +252,55 @@ public static class CoreArc {
     public static nint WeakCreate(nint target) {
         if (target == (nint)0) return (nint)0;
 
-        CoreCrt.SpinLockWord(NativeMemory.AddressOf(ref s_weakLock));
+        nint lockAddr = NativeMemory.AddressOf(ref s_weakLock);
+        CoreCrt.SpinLockWord(lockAddr);
+        nint result = (nint)0;
+
         ulong hdr = Atomic.LoadAt<ulong>(target + (nint)CoreAbi.HdrWordOff, MemoryOrder.Acquire);
         uint tw = (uint)(hdr >> 32);
         bool isHeapStr = CoreAbi.IsHeapStrTag(tw);
-        bool isPermanent = ((long)hdr < 0L) || (!isHeapStr && (tw & CoreAbi.ObjTwImmortal) != 0U);
-        if (!isPermanent && (uint)hdr == 0U) {
-            CoreCrt.SpinUnlockWord(NativeMemory.AddressOf(ref s_weakLock));
-            return (nint)0;
-        }
+        bool isMutableClass = ((long)hdr >= 0L) && !isHeapStr && ((tw & CoreAbi.ObjTwImmortal) == 0U);
+        bool isLive = ((uint)hdr != 0U) || (!isHeapStr && !isMutableClass);
 
-        WeakEnsureCapacityLocked();
-        ulong bIdx = WeakHashPtr(target) & (s_weakCap - 1UL);
-        nint cur = NativeMemory.At<nint>(s_weakBuckets, (long)bIdx);
-        while (cur != (nint)0) {
-            ref WeakControlBlock existing = ref NativeMemory.AsRef<WeakControlBlock>(cur);
-            if (existing.Target == target) {
-                existing.WeakRc = existing.WeakRc + 1U;
-                CoreCrt.SpinUnlockWord(NativeMemory.AddressOf(ref s_weakLock));
-                return cur;
+        if (isLive) {
+            WeakEnsureCapacityLocked();
+            nint buckets = s_weakBuckets;
+            ulong bIdx = WeakHashPtr(target) & (s_weakCap - 1UL);
+            nint cur = NativeMemory.At<nint>(buckets, (long)bIdx);
+            while (cur != (nint)0) {
+                ref WeakControlBlock existing = ref NativeMemory.AsRef<WeakControlBlock>(cur);
+                if (existing.Target == target) {
+                    existing.WeakRc = existing.WeakRc + 1U;
+                    result = cur;
+                    break;
+                }
+                cur = existing.Next;
             }
-            cur = existing.Next;
-        }
 
-        nint cbPtr = CoreMem.AllocRaw((ulong)sizeof(WeakControlBlock));
-        ref WeakControlBlock cb = ref NativeMemory.AsRef<WeakControlBlock>(cbPtr);
-        cb.Target = target;
-        cb.WeakRc = 1U;
-        cb.Alive = 1U;
-        cb.Next = NativeMemory.At<nint>(s_weakBuckets, (long)bIdx);
-        NativeMemory.At<nint>(s_weakBuckets, (long)bIdx) = cbPtr;
-        s_weakCount++;
+            if (result == (nint)0) {
+                nint cbPtr = CoreMem.AllocRaw((ulong)sizeof(WeakControlBlock));
+                ref WeakControlBlock cb = ref NativeMemory.AsRef<WeakControlBlock>(cbPtr);
+                cb.Target = target;
+                cb.WeakRc = 1U;
+                cb.Alive = 1U;
+                cb.Next = NativeMemory.At<nint>(buckets, (long)bIdx);
+                NativeMemory.At<nint>(buckets, (long)bIdx) = cbPtr;
+                s_weakCount++;
 
-        // Mark class object as having weak refs and promote to atomic RC for thread-safe upgrade
-        if (!isPermanent && !isHeapStr) {
-            Atomic.FetchOrAt<uint>(target + (nint)CoreAbi.ObjTwOff, CoreAbi.ObjTwHasWeak, MemoryOrder.Release);
-            if ((tw & CoreAbi.ObjTwNonAtomic) != 0U) {
-                Atomic.FetchAndAt<uint>(target + (nint)CoreAbi.ObjTwOff, ~CoreAbi.ObjTwNonAtomic, MemoryOrder.Release);
+                // Mark class object as having weak refs and promote to atomic RC for thread-safe upgrade
+                if (isMutableClass) {
+                    nint twAddr = target + (nint)CoreAbi.ObjTwOff;
+                    Atomic.FetchOrAt<uint>(twAddr, CoreAbi.ObjTwHasWeak, MemoryOrder.Release);
+                    if ((tw & CoreAbi.ObjTwNonAtomic) != 0U) {
+                        Atomic.FetchAndAt<uint>(twAddr, ~CoreAbi.ObjTwNonAtomic, MemoryOrder.Release);
+                    }
+                }
+                result = cbPtr;
             }
         }
 
-        CoreCrt.SpinUnlockWord(NativeMemory.AddressOf(ref s_weakLock));
-        return cbPtr;
+        CoreCrt.SpinUnlockWord(lockAddr);
+        return result;
     }
 
     [Export("zan_weak_upgrade")]
@@ -306,48 +308,41 @@ public static class CoreArc {
     public static nint WeakUpgrade(nint weakRef) {
         if (weakRef == (nint)0) return (nint)0;
 
-        CoreCrt.SpinLockWord(NativeMemory.AddressOf(ref s_weakLock));
+        nint lockAddr = NativeMemory.AddressOf(ref s_weakLock);
+        CoreCrt.SpinLockWord(lockAddr);
         ref WeakControlBlock cb = ref NativeMemory.AsRef<WeakControlBlock>(weakRef);
-        nint target = cb.Target;
-        if (cb.Alive == 0U || target == (nint)0) {
-            CoreCrt.SpinUnlockWord(NativeMemory.AddressOf(ref s_weakLock));
-            return (nint)0;
-        }
+        nint target = (cb.Alive != 0U) ? cb.Target : (nint)0;
 
-        ulong hdr = Atomic.LoadAt<ulong>(target + (nint)CoreAbi.HdrWordOff, MemoryOrder.Acquire);
-        if ((long)hdr < 0L) {
-            CoreCrt.SpinUnlockWord(NativeMemory.AddressOf(ref s_weakLock));
-            return target;
-        }
+        if (target != (nint)0) {
+            ulong hdr = Atomic.LoadAt<ulong>(target + (nint)CoreAbi.HdrWordOff, MemoryOrder.Acquire);
+            uint tw = (uint)(hdr >> 32);
+            bool isHeapStr = CoreAbi.IsHeapStrTag(tw);
+            bool isPermanent = ((long)hdr < 0L) || (!isHeapStr && (tw & CoreAbi.ObjTwImmortal) != 0U);
 
-        uint tw = (uint)(hdr >> 32);
-        bool isHeapStr = CoreAbi.IsHeapStrTag(tw);
-        if (!isHeapStr && (tw & CoreAbi.ObjTwImmortal) != 0U) {
-            CoreCrt.SpinUnlockWord(NativeMemory.AddressOf(ref s_weakLock));
-            return target;
-        }
-
-        // CAS-retain loop: refuses to resurrect an object whose RC has already reached 0
-        nint rcAddr = target + (nint)CoreAbi.RcOff;
-        uint cur = Atomic.LoadAt<uint>(rcAddr, MemoryOrder.Relaxed);
-        while (true) {
-            if (cur == 0U) {
-                target = (nint)0;
-                break;
-            }
-            if (cur >= CoreAbi.RcSaturateThreshold) {
-                Atomic.StoreAt<uint>(rcAddr, CoreAbi.RcImmortal, MemoryOrder.Relaxed);
-                if (!isHeapStr) {
-                    Atomic.FetchOrAt<uint>(target + (nint)CoreAbi.ObjTwOff, CoreAbi.ObjTwImmortal, MemoryOrder.Relaxed);
+            if (!isPermanent) {
+                // CAS-retain loop: refuses to resurrect an object whose RC has already reached 0
+                nint rcAddr = target + (nint)CoreAbi.RcOff;
+                uint cur = (uint)hdr;
+                while (true) {
+                    if (cur == 0U) {
+                        target = (nint)0;
+                        break;
+                    }
+                    if (cur >= CoreAbi.RcSaturateThreshold) {
+                        Atomic.StoreAt<uint>(rcAddr, CoreAbi.RcImmortal, MemoryOrder.Relaxed);
+                        if (!isHeapStr) {
+                            Atomic.FetchOrAt<uint>(target + (nint)CoreAbi.ObjTwOff, CoreAbi.ObjTwImmortal, MemoryOrder.Relaxed);
+                        }
+                        break;
+                    }
+                    uint prev = Atomic.CompareExchangeAt<uint>(rcAddr, cur, cur + 1U, MemoryOrder.AcqRel, MemoryOrder.Relaxed);
+                    if (prev == cur) break;
+                    cur = prev;
                 }
-                break;
             }
-            uint prev = Atomic.CompareExchangeAt<uint>(rcAddr, cur, cur + 1U, MemoryOrder.AcqRel, MemoryOrder.Relaxed);
-            if (prev == cur) break;
-            cur = prev;
         }
 
-        CoreCrt.SpinUnlockWord(NativeMemory.AddressOf(ref s_weakLock));
+        CoreCrt.SpinUnlockWord(lockAddr);
         return target;
     }
 
