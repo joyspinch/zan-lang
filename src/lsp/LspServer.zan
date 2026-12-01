@@ -59,6 +59,10 @@ public class LspServer {
         this.dispatcher.RegisterRequest("shutdown", this.HandleShutdown);
         this.dispatcher.RegisterRequest("textDocument/hover", this.HandleHover);
         this.dispatcher.RegisterRequest("textDocument/definition", this.HandleDefinition);
+        this.dispatcher.RegisterRequest("textDocument/references", this.HandleReferences);
+        this.dispatcher.RegisterRequest("textDocument/prepareRename", this.HandlePrepareRename);
+        this.dispatcher.RegisterRequest("textDocument/rename", this.HandleRename);
+        this.dispatcher.RegisterRequest("textDocument/signatureHelp", this.HandleSignatureHelp);
         this.dispatcher.RegisterRequest("textDocument/documentSymbol", this.HandleDocumentSymbol);
         this.dispatcher.RegisterRequest("textDocument/completion", this.HandleCompletion);
 
@@ -70,6 +74,12 @@ public class LspServer {
         this.dispatcher.RegisterNotification("textDocument/didClose", this.HandleDidClose);
         this.dispatcher.RegisterNotification("$/cancelRequest", this.HandleIgnoreNotification);
         this.dispatcher.RegisterNotification("$/setTrace", this.HandleIgnoreNotification);
+    }
+
+    public void SetWorkspaceRoot(string rootPath) {
+        if (rootPath == null || rootPath.Length == 0) { return; }
+        this.RootPath = rootPath;
+        this.Analyzer.SetWorkspaceRoot(rootPath);
     }
 
     // Processes one raw JSON-RPC 2.0 message string.
@@ -142,21 +152,40 @@ public class LspServer {
     private JsonValue HandleInitialize(JsonValue parameters) {
         this.Initialized = true;
         if (parameters != null && parameters.IsObject()) {
+            string detectedRoot = "";
             JsonValue rootUri = parameters.Get("rootUri");
             if (rootUri != null && rootUri.IsString()) {
                 string rUri = rootUri.AsString("");
                 if (rUri.Length > 0) {
-                    this.RootPath = DocumentStore.UriToPath(rUri);
+                    detectedRoot = DocumentStore.UriToPath(rUri);
                 }
-            } else {
+            }
+            if (detectedRoot.Length == 0) {
                 JsonValue rootPath = parameters.Get("rootPath");
                 if (rootPath != null && rootPath.IsString()) {
                     string rPath = rootPath.AsString("");
                     if (rPath.Length > 0) {
-                        this.RootPath = rPath;
+                        detectedRoot = rPath;
                     }
                 }
             }
+            if (detectedRoot.Length == 0) {
+                JsonValue folders = parameters.Get("workspaceFolders");
+                if (folders != null && folders.IsArray() && folders.Count() > 0) {
+                    JsonValue firstFolder = folders.At(0);
+                    string fUri = LspServer.GetStringField(firstFolder, "uri");
+                    if (fUri.Length > 0) {
+                        detectedRoot = DocumentStore.UriToPath(fUri);
+                    }
+                }
+            }
+            if (detectedRoot.Length > 0) {
+                this.SetWorkspaceRoot(detectedRoot);
+            } else {
+                this.Analyzer.DiscoverStdlibRoot();
+            }
+        } else {
+            this.Analyzer.DiscoverStdlibRoot();
         }
 
         JsonValue sync = JsonValue.Object();
@@ -170,10 +199,23 @@ public class LspServer {
         JsonValue completion = JsonValue.Object();
         completion.Set("triggerCharacters", triggerChars);
 
+        JsonValue renameProvider = JsonValue.Object();
+        renameProvider.SetBool("prepareProvider", true);
+
+        JsonValue sigTriggers = JsonValue.Array();
+        sigTriggers.AddString("(");
+        sigTriggers.AddString(",");
+
+        JsonValue sigHelp = JsonValue.Object();
+        sigHelp.Set("triggerCharacters", sigTriggers);
+
         JsonValue caps = JsonValue.Object();
         caps.Set("textDocumentSync", sync);
         caps.SetBool("hoverProvider", true);
         caps.SetBool("definitionProvider", true);
+        caps.SetBool("referencesProvider", true);
+        caps.Set("renameProvider", renameProvider);
+        caps.Set("signatureHelpProvider", sigHelp);
         caps.SetBool("documentSymbolProvider", true);
         caps.Set("completionProvider", completion);
 
@@ -307,6 +349,50 @@ public class LspServer {
         LspPosition pos = LspServer.ExtractPosition(parameters);
         this.EnsureSnapshot();
         JsonValue res = this.Analyzer.Definition(this.Snapshot, uri, pos.Line, pos.Character);
+        return res != null ? res : JsonValue.Null();
+    }
+
+    private JsonValue HandleReferences(JsonValue parameters) {
+        string uri = LspServer.ExtractTextDocUri(parameters);
+        if (uri.Length == 0) { return JsonValue.Array(); }
+        LspPosition pos = LspServer.ExtractPosition(parameters);
+        bool includeDecl = true;
+        if (parameters != null && parameters.IsObject()) {
+            JsonValue incVal = parameters.GetPath("context.includeDeclaration");
+            if (incVal != null && incVal.IsBool()) {
+                includeDecl = incVal.AsBool(true);
+            }
+        }
+        this.EnsureSnapshot();
+        return this.Analyzer.References(this.Snapshot, uri, pos.Line, pos.Character, includeDecl);
+    }
+
+    private JsonValue HandlePrepareRename(JsonValue parameters) {
+        string uri = LspServer.ExtractTextDocUri(parameters);
+        if (uri.Length == 0) { return JsonValue.Null(); }
+        LspPosition pos = LspServer.ExtractPosition(parameters);
+        this.EnsureSnapshot();
+        JsonValue res = this.Analyzer.PrepareRename(this.Snapshot, uri, pos.Line, pos.Character);
+        return res != null ? res : JsonValue.Null();
+    }
+
+    private JsonValue HandleRename(JsonValue parameters) {
+        string uri = LspServer.ExtractTextDocUri(parameters);
+        if (uri.Length == 0) { return JsonValue.Null(); }
+        LspPosition pos = LspServer.ExtractPosition(parameters);
+        string newName = LspServer.GetStringField(parameters, "newName");
+        if (newName.Length == 0) { return JsonValue.Null(); }
+        this.EnsureSnapshot();
+        JsonValue res = this.Analyzer.Rename(this.Snapshot, uri, pos.Line, pos.Character, newName);
+        return res != null ? res : JsonValue.Null();
+    }
+
+    private JsonValue HandleSignatureHelp(JsonValue parameters) {
+        string uri = LspServer.ExtractTextDocUri(parameters);
+        if (uri.Length == 0) { return JsonValue.Null(); }
+        LspPosition pos = LspServer.ExtractPosition(parameters);
+        this.EnsureSnapshot();
+        JsonValue res = this.Analyzer.SignatureHelp(this.Snapshot, uri, pos.Line, pos.Character);
         return res != null ? res : JsonValue.Null();
     }
 

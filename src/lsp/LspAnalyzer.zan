@@ -12,23 +12,83 @@ namespace Zan.Lsp;
 // Semantic LSP query engine built directly on Zan.Compiler.Frontend and Zan.Compiler.Sema.
 public class LspAnalyzer {
     public List<string> SearchRoots;
+    public string WorkspaceRoot;
+    public string StdlibRoot;
+
+    private string cachedStdlibRoot;
+    private List<string> cachedStdlibPaths;
+    private List<FileHeaderInfo> cachedStdlibHeaders;
 
     public LspAnalyzer() {
         this.SearchRoots = new List<string>();
+        this.WorkspaceRoot = "";
+        this.StdlibRoot = "";
+        this.cachedStdlibRoot = "";
+        this.cachedStdlibPaths = new List<string>();
+        this.cachedStdlibHeaders = new List<FileHeaderInfo>();
+    }
+
+    public void SetWorkspaceRoot(string rootPath) {
+        if (rootPath == null || rootPath.Length == 0) { return; }
+        this.WorkspaceRoot = LspAnalyzer.TrimTrailingSlash(ModuleLoader.NormalizePath(rootPath));
+        this.DiscoverStdlibRoot();
     }
 
     public void AddSearchRoot(string rootPath) {
         if (rootPath == null || rootPath.Length == 0) { return; }
-        string norm = ModuleLoader.NormalizePath(rootPath);
+        string norm = LspAnalyzer.TrimTrailingSlash(ModuleLoader.NormalizePath(rootPath));
+        if (LspAnalyzer.LooksLikeStdlibDir(norm)) {
+            if (this.StdlibRoot.Length == 0) {
+                this.StdlibRoot = norm;
+            }
+        }
         for (int i = 0; i < this.SearchRoots.Count; i = i + 1) {
             if (this.SearchRoots[i] == norm) { return; }
         }
         this.SearchRoots.Add(norm);
+        this.DiscoverStdlibRoot();
+    }
+
+    public void DiscoverStdlibRoot() {
+        if (this.StdlibRoot.Length > 0 && Directory.Exists(this.StdlibRoot)) {
+            return;
+        }
+        // 1. Check WorkspaceRoot and up to 3 parent directories for `stdlib/`.
+        if (this.WorkspaceRoot.Length > 0) {
+            string found = LspAnalyzer.ProbeStdlibUpward(this.WorkspaceRoot, 3);
+            if (found.Length > 0) {
+                this.StdlibRoot = found;
+                return;
+            }
+        }
+        // 2. Check configured SearchRoots (direct stdlib or child `stdlib/`).
+        for (int i = 0; i < this.SearchRoots.Count; i = i + 1) {
+            string sr = this.SearchRoots[i];
+            if (LspAnalyzer.LooksLikeStdlibDir(sr)) {
+                this.StdlibRoot = sr;
+                return;
+            }
+            string child = sr + "/stdlib";
+            if (LspAnalyzer.LooksLikeStdlibDir(child)) {
+                this.StdlibRoot = child;
+                return;
+            }
+        }
+        // 3. Fallback: current working directory and its parent.
+        string cwd = LspAnalyzer.TrimTrailingSlash(ModuleLoader.NormalizePath(Directory.GetCurrentDirectory()));
+        if (cwd.Length > 0) {
+            string foundCwd = LspAnalyzer.ProbeStdlibUpward(cwd, 2);
+            if (foundCwd.Length > 0) {
+                this.StdlibRoot = foundCwd;
+            }
+        }
     }
 
     // ---- Full Workspace Analysis ----
 
     public WorkspaceSnapshot AnalyzeWorkspace(DocumentStore store) {
+        this.DiscoverStdlibRoot();
+
         SourceMap sourceMap = new SourceMap();
         StringInterner interner = new StringInterner();
         DiagEngine diag = new DiagEngine(500);
@@ -39,11 +99,13 @@ public class LspAnalyzer {
         Dictionary<int, string> fileIdToUri = new Dictionary<int, string>();
         List<int> unitIds = new List<int>();
         Dictionary<int, int> fileIdToUnitId = new Dictionary<int, int>();
+        Dictionary<int, bool> workspaceFileIds = new Dictionary<int, bool>();
 
         Parser parser = new Parser(arena, interner, diag);
         HashSet<string> loadedPaths = new HashSet<string>();
         List<string> entryPaths = new List<string>();
 
+        // 1. Parse all open in-memory documents (in-memory edits always take precedence over disk).
         List<LspDocument> openDocs = store != null ? store.AllDocuments() : new List<LspDocument>();
         for (int i = 0; i < openDocs.Count; i = i + 1) {
             LspDocument doc = openDocs[i];
@@ -57,6 +119,9 @@ public class LspAnalyzer {
             int fileId = sourceMap.AddFile(normPath, doc.Text);
             uriToFileId[doc.Uri] = fileId;
             fileIdToUri[fileId] = doc.Uri;
+            if (!this.IsUnderStdlib(normPath)) {
+                workspaceFileIds[fileId] = true;
+            }
 
             Lexer lexer = new Lexer(fileId, doc.Text, interner, diag, target);
             List<Token> tokens = lexer.Tokenize();
@@ -65,26 +130,47 @@ public class LspAnalyzer {
             fileIdToUnitId[fileId] = unitId;
         }
 
-        // Optional exact-namespace disk loading when SearchRoots are configured.
-        if (this.SearchRoots.Count > 0 && entryPaths.Count > 0) {
+        // 2. Discover non-open workspace sibling `.zan` files (bounded so huge repos stay responsive).
+        List<string> workspaceDiskFiles = this.CollectWorkspaceZanFiles(openDocs);
+        for (int i = 0; i < workspaceDiskFiles.Count; i = i + 1) {
+            string normPath = ModuleLoader.NormalizePath(workspaceDiskFiles[i]);
+            if (this.IsUnderStdlib(normPath)) { continue; }
+            if (!loadedPaths.Add(normPath)) { continue; }
+            if (!File.Exists(normPath)) { continue; }
+
+            string text = File.ReadAllText(normPath);
+            string uri = DocumentStore.PathToUri(normPath);
+            int fileId = sourceMap.AddFile(normPath, text);
+            uriToFileId[uri] = fileId;
+            fileIdToUri[fileId] = uri;
+            workspaceFileIds[fileId] = true;
+            entryPaths.Add(normPath);
+
+            Lexer lexer = new Lexer(fileId, text, interner, diag, target);
+            List<Token> tokens = lexer.Tokenize();
+            int unitId = parser.ParseUnit(fileId, tokens);
+            unitIds.Add(unitId);
+            fileIdToUnitId[fileId] = unitId;
+        }
+
+        // 3. Rule-18 exact-namespace resolution across auto-discovered stdlib/ and SearchRoots.
+        if ((this.StdlibRoot.Length > 0 || this.SearchRoots.Count > 0) && entryPaths.Count > 0) {
             ModuleLoader loader = new ModuleLoader();
-            NamespaceIndex nsIndex = loader.ScanNamespaceIndex(this.SearchRoots);
-            for (int i = 0; i < openDocs.Count; i = i + 1) {
-                LspDocument doc = openDocs[i];
-                if (doc.FilePath.Length > 0) {
-                    loader.IndexSource(nsIndex, doc.FilePath, doc.Text);
-                }
-            }
+            NamespaceIndex nsIndex = this.BuildNamespaceIndex(loader, openDocs, workspaceDiskFiles);
             List<string> reachable = loader.CollectExactReachableFiles(entryPaths, nsIndex);
             for (int i = 0; i < reachable.Count; i = i + 1) {
                 string normPath = ModuleLoader.NormalizePath(reachable[i]);
                 if (!loadedPaths.Add(normPath)) { continue; }
                 if (!File.Exists(normPath)) { continue; }
+
                 string text = File.ReadAllText(normPath);
                 string uri = DocumentStore.PathToUri(normPath);
                 int fileId = sourceMap.AddFile(normPath, text);
                 uriToFileId[uri] = fileId;
                 fileIdToUri[fileId] = uri;
+                if (this.IsUnderWorkspace(normPath) && !this.IsUnderStdlib(normPath)) {
+                    workspaceFileIds[fileId] = true;
+                }
 
                 Lexer lexer = new Lexer(fileId, text, interner, diag, target);
                 List<Token> tokens = lexer.Tokenize();
@@ -105,8 +191,194 @@ public class LspAnalyzer {
             uriToFileId,
             fileIdToUri,
             unitIds,
-            fileIdToUnitId
+            fileIdToUnitId,
+            workspaceFileIds
         );
+    }
+
+    private NamespaceIndex BuildNamespaceIndex(
+        ModuleLoader loader,
+        List<LspDocument> openDocs,
+        List<string> workspaceDiskFiles
+    ) {
+        NamespaceIndex nsIndex = new NamespaceIndex();
+
+        // Populate cached stdlib headers (zero disk I/O after initial scan).
+        this.EnsureStdlibCache();
+        for (int i = 0; i < this.cachedStdlibPaths.Count; i = i + 1) {
+            LspAnalyzer.RegisterHeaderInIndex(nsIndex, this.cachedStdlibPaths[i], this.cachedStdlibHeaders[i]);
+        }
+
+        // Scan any extra configured SearchRoots (skip StdlibRoot which is already cached).
+        HashSet<string> seen = new HashSet<string>();
+        for (int i = 0; i < this.cachedStdlibPaths.Count; i = i + 1) {
+            seen.Add(this.cachedStdlibPaths[i]);
+        }
+        for (int r = 0; r < this.SearchRoots.Count; r = r + 1) {
+            string root = this.SearchRoots[r];
+            if (root.Length == 0 || root == this.StdlibRoot || !Directory.Exists(root)) { continue; }
+            List<string> files = new List<string>();
+            LspAnalyzer.CollectZanFilesPruned(root, files, 512);
+            for (int i = 0; i < files.Count; i = i + 1) {
+                string norm = ModuleLoader.NormalizePath(files[i]);
+                if (!seen.Add(norm) || !File.Exists(norm)) { continue; }
+                loader.IndexSource(nsIndex, norm, File.ReadAllText(norm));
+            }
+        }
+
+        // Index workspace disk files.
+        for (int i = 0; i < workspaceDiskFiles.Count; i = i + 1) {
+            string norm = ModuleLoader.NormalizePath(workspaceDiskFiles[i]);
+            if (!seen.Add(norm) || !File.Exists(norm)) { continue; }
+            loader.IndexSource(nsIndex, norm, File.ReadAllText(norm));
+        }
+
+        // Overlay open in-memory documents so unsaved `using` / `namespace` edits win.
+        for (int i = 0; i < openDocs.Count; i = i + 1) {
+            LspDocument doc = openDocs[i];
+            if (doc.FilePath.Length > 0) {
+                loader.IndexSource(nsIndex, doc.FilePath, doc.Text);
+            }
+        }
+
+        return nsIndex;
+    }
+
+    private void EnsureStdlibCache() {
+        if (this.StdlibRoot.Length == 0 || !Directory.Exists(this.StdlibRoot)) { return; }
+        if (this.cachedStdlibRoot == this.StdlibRoot && this.cachedStdlibPaths.Count > 0) { return; }
+
+        this.cachedStdlibRoot = this.StdlibRoot;
+        this.cachedStdlibPaths.Clear();
+        this.cachedStdlibHeaders.Clear();
+
+        List<string> files = Directory.GetFiles(this.StdlibRoot, "*.zan", true);
+        for (int i = 0; i < files.Count; i = i + 1) {
+            string norm = ModuleLoader.NormalizePath(files[i]);
+            if (!File.Exists(norm)) { continue; }
+            FileHeaderInfo info = ModuleLoader.ExtractFileHeader(norm, File.ReadAllText(norm));
+            this.cachedStdlibPaths.Add(norm);
+            this.cachedStdlibHeaders.Add(info);
+        }
+    }
+
+    private List<string> CollectWorkspaceZanFiles(List<LspDocument> openDocs) {
+        List<string> result = new List<string>();
+        HashSet<string> seen = new HashSet<string>();
+
+        if (this.WorkspaceRoot.Length > 0 && Directory.Exists(this.WorkspaceRoot)) {
+            // If `<workspaceRoot>/src` exists and is a regular project (not a giant multi-tool repo),
+            // scan it; otherwise scan direct `.zan` files in workspace root + pruned subdirectories.
+            string srcDir = this.WorkspaceRoot + "/src";
+            bool hasStdlibSibling = LspAnalyzer.LooksLikeStdlibDir(this.WorkspaceRoot + "/stdlib");
+            if (Directory.Exists(srcDir) && !hasStdlibSibling) {
+                LspAnalyzer.CollectZanFilesPruned(srcDir, result, 128);
+            } else if (!hasStdlibSibling) {
+                LspAnalyzer.CollectZanFilesPruned(this.WorkspaceRoot, result, 128);
+            }
+            for (int i = 0; i < result.Count; i = i + 1) {
+                seen.Add(ModuleLoader.NormalizePath(result[i]));
+            }
+        }
+
+        // Also include direct sibling `.zan` files in the directory of each open document (if on disk).
+        for (int i = 0; i < openDocs.Count; i = i + 1) {
+            if (result.Count >= 128) { break; }
+            string fp = openDocs[i].FilePath;
+            if (fp.Length == 0) { continue; }
+            string dir = LspAnalyzer.TrimTrailingSlash(ModuleLoader.NormalizePath(Path.GetDirectoryName(fp)));
+            if (dir.Length == 0 || !Directory.Exists(dir) || this.IsUnderStdlib(dir)) { continue; }
+            List<string> siblings = Directory.GetFiles(dir, "*.zan", false);
+            for (int j = 0; j < siblings.Count; j = j + 1) {
+                if (result.Count >= 128) { break; }
+                string norm = ModuleLoader.NormalizePath(siblings[j]);
+                if (seen.Add(norm)) {
+                    result.Add(norm);
+                }
+            }
+        }
+
+        return result;
+    }
+
+    private bool IsUnderStdlib(string normPath) {
+        if (this.StdlibRoot.Length == 0 || normPath == null || normPath.Length == 0) { return false; }
+        return Path.IsUnder(this.StdlibRoot, normPath);
+    }
+
+    private bool IsUnderWorkspace(string normPath) {
+        if (this.WorkspaceRoot.Length == 0 || normPath == null || normPath.Length == 0) { return false; }
+        return Path.IsUnder(this.WorkspaceRoot, normPath);
+    }
+
+    private static void RegisterHeaderInIndex(NamespaceIndex index, string normPath, FileHeaderInfo info) {
+        index.FileHeaders[normPath] = info;
+        for (int i = 0; i < info.DeclaredNamespaces.Count; i = i + 1) {
+            string ns = info.DeclaredNamespaces[i];
+            if (ns.Length == 0) { continue; }
+            List<string> list = null;
+            if (!index.NamespaceToFiles.TryGetValue(ns, out list) || list == null) {
+                list = new List<string>();
+                index.NamespaceToFiles[ns] = list;
+            }
+            list.Add(normPath);
+        }
+    }
+
+    private static void CollectZanFilesPruned(string dir, List<string> outFiles, int maxFiles) {
+        if (dir == null || dir.Length == 0 || outFiles.Count >= maxFiles || !Directory.Exists(dir)) {
+            return;
+        }
+        List<string> direct = Directory.GetFiles(dir, "*.zan", false);
+        for (int i = 0; i < direct.Count; i = i + 1) {
+            if (outFiles.Count >= maxFiles) { return; }
+            outFiles.Add(ModuleLoader.NormalizePath(direct[i]));
+        }
+        List<string> subDirs = Directory.GetDirectoryPaths(dir);
+        for (int i = 0; i < subDirs.Count; i = i + 1) {
+            if (outFiles.Count >= maxFiles) { return; }
+            string sub = ModuleLoader.NormalizePath(subDirs[i]);
+            string name = Path.GetFileName(sub);
+            if (LspAnalyzer.IsSkippedWorkspaceDir(name)) { continue; }
+            LspAnalyzer.CollectZanFilesPruned(sub, outFiles, maxFiles);
+        }
+    }
+
+    private static bool IsSkippedWorkspaceDir(string name) {
+        if (name == null || name.Length == 0) { return true; }
+        if ((name[0] & 255) == 46) { return true; } // .git, .vs, .agents, etc.
+        return name == "build" || name == "_scratch" || name == "dist" || name == "node_modules" ||
+               name == "stdlib" || name == "tests" || name == "examples" || name == "templates" ||
+               name == "packages" || name == "bin" || name == "obj";
+    }
+
+    private static string ProbeStdlibUpward(string startDir, int maxLevels) {
+        string cur = LspAnalyzer.TrimTrailingSlash(ModuleLoader.NormalizePath(startDir));
+        for (int level = 0; level <= maxLevels; level = level + 1) {
+            if (cur.Length == 0) { break; }
+            if (LspAnalyzer.LooksLikeStdlibDir(cur)) { return cur; }
+            string cand = cur + "/stdlib";
+            if (LspAnalyzer.LooksLikeStdlibDir(cand)) { return cand; }
+            string parent = LspAnalyzer.TrimTrailingSlash(ModuleLoader.NormalizePath(Path.GetDirectoryName(cur)));
+            if (parent.Length == 0 || parent == cur) { break; }
+            cur = parent;
+        }
+        return "";
+    }
+
+    private static bool LooksLikeStdlibDir(string dir) {
+        if (dir == null || dir.Length == 0 || !Directory.Exists(dir)) { return false; }
+        return Directory.Exists(dir + "/System");
+    }
+
+    private static string TrimTrailingSlash(string p) {
+        if (p == null) { return ""; }
+        string s = p;
+        while (s.Length > 1 && s.EndsWith("/")) {
+            if (s.Length == 3 && (s[1] & 255) == 58) { break; }
+            s = s.Substring(0, s.Length - 1);
+        }
+        return s;
     }
 
     // ---- Diagnostics ----
@@ -327,6 +599,24 @@ public class LspAnalyzer {
         return loc;
     }
 
+    // ---- References, Rename, and Signature Help ----
+
+    public JsonValue References(WorkspaceSnapshot snap, string uri, int line, int character, bool includeDeclaration) {
+        return LspRefactorEngine.References(this, snap, uri, line, character, includeDeclaration);
+    }
+
+    public JsonValue PrepareRename(WorkspaceSnapshot snap, string uri, int line, int character) {
+        return LspRefactorEngine.PrepareRename(this, snap, uri, line, character);
+    }
+
+    public JsonValue Rename(WorkspaceSnapshot snap, string uri, int line, int character, string newName) {
+        return LspRefactorEngine.Rename(this, snap, uri, line, character, newName);
+    }
+
+    public JsonValue SignatureHelp(WorkspaceSnapshot snap, string uri, int line, int character) {
+        return LspSignatureEngine.SignatureHelp(this, snap, uri, line, character);
+    }
+
     // ---- Document Symbols ----
 
     public JsonValue DocumentSymbols(WorkspaceSnapshot snap, string uri) {
@@ -509,16 +799,16 @@ public class LspAnalyzer {
         return items;
     }
 
-    private void CollectMemberCompletions(
+    public void ResolveReceiverBeforeDot(
         WorkspaceSnapshot snap,
         int fileId,
         SourceFile sf,
         int dotPos,
-        string prefixLower,
-        JsonValue items
+        out int recvTypeId,
+        out int recvSymId
     ) {
-        int recvTypeId = 0;
-        int recvSymId = 0;
+        recvTypeId = 0;
+        recvSymId = 0;
 
         // Find receiver expression ending right before '.'.
         int recvEnd = dotPos;
@@ -534,8 +824,6 @@ public class LspAnalyzer {
         if (recvEnd > 0) {
             List<int> recvChain = this.FindNodeChainAtOffset(snap, fileId, recvEnd - 1);
             if (recvChain.Count > 0) {
-                // Walk from deepest node upward until we find the largest expression ending at recvEnd
-                // (or the receiver A of a MemberAccess enclosing dotPos).
                 int chosenNode = recvChain[recvChain.Count - 1];
                 for (int i = recvChain.Count - 1; i >= 0; i = i - 1) {
                     int nid = recvChain[i];
@@ -590,6 +878,19 @@ public class LspAnalyzer {
                 }
             }
         }
+    }
+
+    private void CollectMemberCompletions(
+        WorkspaceSnapshot snap,
+        int fileId,
+        SourceFile sf,
+        int dotPos,
+        string prefixLower,
+        JsonValue items
+    ) {
+        int recvTypeId = 0;
+        int recvSymId = 0;
+        this.ResolveReceiverBeforeDot(snap, fileId, sf, dotPos, out recvTypeId, out recvSymId);
 
         HashSet<string> seen = new HashSet<string>();
 
@@ -874,7 +1175,7 @@ public class LspAnalyzer {
 
     // ---- Symbol Resolution & Formatting Helpers ----
 
-    private int ResolveSymbolFromChain(WorkspaceSnapshot snap, int fileId, List<int> chain) {
+    public int ResolveSymbolFromChain(WorkspaceSnapshot snap, int fileId, List<int> chain) {
         if (chain == null || chain.Count == 0 || snap.Sema == null) { return 0; }
         int leafId = chain[chain.Count - 1];
         int symId = snap.Sema.GetNodeSymbol(leafId);
@@ -925,7 +1226,7 @@ public class LspAnalyzer {
         return 0;
     }
 
-    private int ResolveTypeNameFallback(WorkspaceSnapshot snap, int fileId, int nameId) {
+    public int ResolveTypeNameFallback(WorkspaceSnapshot snap, int fileId, int nameId) {
         if (nameId <= 0 || snap.Sema == null) { return 0; }
         int direct = snap.Sema.Symbols.LookupFullName(nameId);
         if (direct > 0 && snap.Sema.Symbols.GetSymbol(direct).IsTypeSymbol()) {
@@ -965,7 +1266,7 @@ public class LspAnalyzer {
         return 0;
     }
 
-    private int ResolveOwnerTypeSym(WorkspaceSnapshot snap, int typeId) {
+    public int ResolveOwnerTypeSym(WorkspaceSnapshot snap, int typeId) {
         if (typeId <= 0 || snap.Sema == null) { return 0; }
         SemaType ti = snap.Sema.Types.GetType(typeId);
         if (ti.Kind == TypeKind.Nullable || ti.Kind == TypeKind.Ref) {
@@ -985,7 +1286,7 @@ public class LspAnalyzer {
         return 0;
     }
 
-    private int FindEnclosingTypeSym(WorkspaceSnapshot snap, int fileId, int offset) {
+    public int FindEnclosingTypeSym(WorkspaceSnapshot snap, int fileId, int offset) {
         List<int> chain = this.FindNodeChainAtOffset(snap, fileId, offset);
         for (int i = chain.Count - 1; i >= 0; i = i - 1) {
             AstNode n = snap.Arena.GetNode(chain[i]);
@@ -998,7 +1299,7 @@ public class LspAnalyzer {
         return 0;
     }
 
-    private int ResolveIdentifierInContext(WorkspaceSnapshot snap, int fileId, int offset, string name) {
+    public int ResolveIdentifierInContext(WorkspaceSnapshot snap, int fileId, int offset, string name) {
         int nameId = snap.Interner.Intern(name);
         if (nameId <= 0) { return 0; }
 
@@ -1306,8 +1607,88 @@ public class LspAnalyzer {
         return label.ToLower().StartsWith(prefixLower);
     }
 
-    private static bool IsIdentChar(int b) {
+    public static bool IsIdentChar(int b) {
         return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b >= 128;
+    }
+
+    // Locates the exact member identifier sub-span after '.' / '?.' inside a MemberAccess node.
+    public static SourceSpan FindMemberNameSpan(SourceFile sf, AstArena arena, AstNode memberNode, string name) {
+        if (sf == null || !memberNode.Span.IsValid() || name == null || name.Length == 0) {
+            return SourceSpan.Invalid();
+        }
+        int start = memberNode.Span.Start;
+        int end = memberNode.Span.End();
+        if (arena != null && memberNode.A >= 0 && memberNode.A < arena.NodeCount()) {
+            AstNode recv = arena.GetNode(memberNode.A);
+            if (recv.Span.IsValid() && recv.Span.End() >= start && recv.Span.End() <= end) {
+                start = recv.Span.End();
+            }
+        }
+        if (start < 0) { start = 0; }
+        if (end > sf.Text.Length) { end = sf.Text.Length; }
+
+        int nLen = name.Length;
+        int matchPos = -1;
+        for (int i = start; i + nLen <= end; i = i + 1) {
+            bool ok = true;
+            for (int k = 0; k < nLen; k = k + 1) {
+                if ((sf.Text[i + k] & 255) != (name[k] & 255)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) { continue; }
+            bool leftOk = (i == start) || !LspAnalyzer.IsIdentChar(sf.Text[i - 1] & 255);
+            bool rightOk = (i + nLen == end) || !LspAnalyzer.IsIdentChar(sf.Text[i + nLen] & 255);
+            if (leftOk && rightOk) {
+                matchPos = i;
+            }
+        }
+        if (matchPos >= 0) {
+            return new SourceSpan(memberNode.Span.FileId, matchPos, nLen);
+        }
+        return SourceSpan.Invalid();
+    }
+
+    // Locates the exact type identifier sub-span inside a TypeNamed or TypeGeneric node (before '<').
+    public static SourceSpan FindTypeNameSpan(SourceFile sf, AstNode typeNode, string name) {
+        if (sf == null || !typeNode.Span.IsValid() || name == null || name.Length == 0) {
+            return SourceSpan.Invalid();
+        }
+        int start = typeNode.Span.Start;
+        int end = typeNode.Span.End();
+        if (start < 0) { start = 0; }
+        if (end > sf.Text.Length) { end = sf.Text.Length; }
+
+        int headEnd = end;
+        for (int i = start; i < end; i = i + 1) {
+            if ((sf.Text[i] & 255) == 60) { // '<'
+                headEnd = i;
+                break;
+            }
+        }
+
+        int nLen = name.Length;
+        int matchPos = -1;
+        for (int i = start; i + nLen <= headEnd; i = i + 1) {
+            bool ok = true;
+            for (int k = 0; k < nLen; k = k + 1) {
+                if ((sf.Text[i + k] & 255) != (name[k] & 255)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) { continue; }
+            bool leftOk = (i == start) || !LspAnalyzer.IsIdentChar(sf.Text[i - 1] & 255);
+            bool rightOk = (i + nLen == headEnd) || !LspAnalyzer.IsIdentChar(sf.Text[i + nLen] & 255);
+            if (leftOk && rightOk) {
+                matchPos = i;
+            }
+        }
+        if (matchPos >= 0) {
+            return new SourceSpan(typeNode.Span.FileId, matchPos, nLen);
+        }
+        return SourceSpan.Invalid();
     }
 
     // Locates the exact identifier sub-span of `name` within the header of `declSpan`.

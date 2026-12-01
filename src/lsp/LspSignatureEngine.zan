@@ -1,0 +1,612 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Common;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Lsp;
+
+// Signature help engine for `textDocument/signatureHelp` triggered on '(' and ','.
+// Uses a comment/string/nesting-aware delimiter scanner so incomplete calls like `Foo(1, ` resolve cleanly.
+public class LspSignatureEngine {
+    public static JsonValue SignatureHelp(
+        LspAnalyzer analyzer,
+        WorkspaceSnapshot snap,
+        string uri,
+        int line,
+        int character
+    ) {
+        if (analyzer == null || snap == null || snap.Sema == null || snap.SourceMap == null) {
+            return null;
+        }
+        int fileId = snap.GetFileId(uri);
+        if (fileId < 0) { return null; }
+        SourceFile sf = snap.SourceMap.GetFile(fileId);
+        if (sf == null) { return null; }
+
+        int offset = DocumentStore.PositionToOffsetInText(sf.Text, sf.LineStarts, line, character);
+
+        int openParenPos = -1;
+        int activeParam = 0;
+        if (!LspSignatureEngine.FindEnclosingCallParen(sf.Text, offset, out openParenPos, out activeParam)) {
+            return null;
+        }
+
+        // Check if an enclosing Call/NewObj AST node already resolved a specific overload symbol.
+        int resolvedSymId = LspSignatureEngine.FindEnclosingResolvedCallable(analyzer, snap, fileId, openParenPos);
+
+        // Parse callee tokens immediately preceding '('.
+        int calleeEnd = LspSignatureEngine.SkipHorizontalSpaceBackward(sf.Text, openParenPos);
+        if (calleeEnd > 0 && (sf.Text[calleeEnd - 1] & 255) == 62) { // '>' generic type args
+            int ltPos = LspSignatureEngine.SkipAngleBracketBackward(sf.Text, calleeEnd - 1);
+            if (ltPos >= 0) {
+                calleeEnd = LspSignatureEngine.SkipHorizontalSpaceBackward(sf.Text, ltPos);
+            }
+        }
+
+        int nameStart = calleeEnd;
+        while (nameStart > 0 && LspAnalyzer.IsIdentChar(sf.Text[nameStart - 1] & 255)) {
+            nameStart = nameStart - 1;
+        }
+        if (nameStart >= calleeEnd) { return null; }
+
+        string calleeName = sf.Text.Substring(nameStart, calleeEnd - nameStart);
+        if (LspSignatureEngine.IsNonCallKeyword(calleeName)) { return null; }
+
+        List<int> candidates = new List<int>();
+        List<int> ownerTpSyms = null;
+        List<int> ownerTpArgs = null;
+
+        // Case 1: `new TypeName(...)` or `new Ns.TypeName(...)` constructor call.
+        int qualStart = LspSignatureEngine.ScanQualifiedStartBackward(sf.Text, nameStart);
+        if (LspSignatureEngine.IsPrecededByKeyword(sf.Text, qualStart, "new")) {
+            string typeFull = sf.Text.Substring(qualStart, calleeEnd - qualStart);
+            int typeNameId = snap.Interner.Intern(typeFull);
+            int typeSymId = analyzer.ResolveTypeNameFallback(snap, fileId, typeNameId);
+            if (typeSymId <= 0 && resolvedSymId > 0) {
+                Symbol rs = snap.Sema.Symbols.GetSymbol(resolvedSymId);
+                if (rs.Kind == SymbolKind.Ctor) { typeSymId = rs.ParentSymId; }
+            }
+            if (typeSymId > 0) {
+                LspSignatureEngine.CollectCtorOverloads(snap, typeSymId, candidates);
+                if (candidates.Count == 0) {
+                    return LspSignatureEngine.BuildDefaultCtorSignatureHelp(snap, typeSymId, activeParam);
+                }
+            }
+        } else {
+            int beforeName = LspSignatureEngine.SkipHorizontalSpaceBackward(sf.Text, nameStart);
+            if (beforeName > 0 && (sf.Text[beforeName - 1] & 255) == 46) {
+                // Case 2: Member call `recv.Method(...)`.
+                int dotPos = beforeName - 1;
+                int recvTypeId = 0;
+                int recvSymId = 0;
+                analyzer.ResolveReceiverBeforeDot(snap, fileId, sf, dotPos, out recvTypeId, out recvSymId);
+
+                int ownerSymId = analyzer.ResolveOwnerTypeSym(snap, recvTypeId);
+                if (ownerSymId <= 0 && recvSymId > 0 && snap.Sema.Symbols.GetSymbol(recvSymId).IsTypeSymbol()) {
+                    ownerSymId = recvSymId;
+                }
+                if (ownerSymId <= 0 && resolvedSymId > 0) {
+                    ownerSymId = snap.Sema.Symbols.GetSymbol(resolvedSymId).ParentSymId;
+                }
+
+                int staticFilter = 0; // 0 = any, 1 = static only, 2 = instance only
+                if (recvSymId > 0 && snap.Sema.Symbols.GetSymbol(recvSymId).IsTypeSymbol()) {
+                    staticFilter = 1;
+                } else if (recvTypeId > 0 && !snap.Sema.Types.IsError(recvTypeId)) {
+                    staticFilter = 2;
+                }
+
+                if (recvTypeId > 0 && !snap.Sema.Types.IsError(recvTypeId)) {
+                    SemaType rti = snap.Sema.Types.GetType(recvTypeId);
+                    if (rti.Kind == TypeKind.Nullable || rti.Kind == TypeKind.Ref) {
+                        recvTypeId = rti.ElemTypeId;
+                        rti = snap.Sema.Types.GetType(recvTypeId);
+                    }
+                    if (rti.Kind == TypeKind.GenericInst && ownerSymId > 0) {
+                        ownerTpSyms = snap.Sema.Symbols.GetTypeParamList(ownerSymId);
+                        ownerTpArgs = snap.Sema.Types.GetTypeArgs(recvTypeId);
+                    }
+                }
+
+                if (ownerSymId > 0) {
+                    int nameId = snap.Interner.Intern(calleeName);
+                    LspSignatureEngine.CollectMethodOverloads(snap, ownerSymId, nameId, staticFilter, candidates, 0);
+                    if (candidates.Count == 0 && staticFilter != 0) {
+                        LspSignatureEngine.CollectMethodOverloads(snap, ownerSymId, nameId, 0, candidates, 0);
+                    }
+                    if (candidates.Count == 0) {
+                        int fieldOrProp = snap.Sema.Symbols.LookupMember(ownerSymId, nameId);
+                        if (fieldOrProp > 0) {
+                            JsonValue funcHelp = LspSignatureEngine.TryBuildFuncVarSignatureHelp(snap, fieldOrProp, calleeName, ownerTpSyms, ownerTpArgs, activeParam);
+                            if (funcHelp != null) { return funcHelp; }
+                        }
+                    }
+                }
+            } else if (calleeName == "this" || calleeName == "base") {
+                // Case 3a: Constructor chaining `: this(...)` / `: base(...)`.
+                int encType = analyzer.FindEnclosingTypeSym(snap, fileId, openParenPos);
+                if (encType > 0) {
+                    int targetType = calleeName == "base" ? snap.Sema.Symbols.GetSymbol(encType).BaseSymId : encType;
+                    if (targetType > 0) {
+                        LspSignatureEngine.CollectCtorOverloads(snap, targetType, candidates);
+                    }
+                }
+            } else {
+                // Case 3b: Unqualified method call or delegate/Func invocation.
+                int nameId = snap.Interner.Intern(calleeName);
+                int encType = analyzer.FindEnclosingTypeSym(snap, fileId, openParenPos);
+                if (encType > 0) {
+                    LspSignatureEngine.CollectMethodOverloads(snap, encType, nameId, 0, candidates, 0);
+                }
+                if (candidates.Count == 0 && resolvedSymId > 0) {
+                    Symbol rs = snap.Sema.Symbols.GetSymbol(resolvedSymId);
+                    if (rs.Kind == SymbolKind.Method && rs.ParentSymId > 0) {
+                        LspSignatureEngine.CollectMethodOverloads(snap, rs.ParentSymId, nameId, 0, candidates, 0);
+                    }
+                }
+                if (candidates.Count == 0) {
+                    int varSym = analyzer.ResolveIdentifierInContext(snap, fileId, openParenPos, calleeName);
+                    if (varSym > 0) {
+                        JsonValue funcHelp = LspSignatureEngine.TryBuildFuncVarSignatureHelp(snap, varSym, calleeName, null, null, activeParam);
+                        if (funcHelp != null) { return funcHelp; }
+                    }
+                }
+            }
+        }
+
+        if (candidates.Count == 0) { return null; }
+
+        return LspSignatureEngine.BuildSignatureHelpJson(
+            snap,
+            candidates,
+            resolvedSymId,
+            ownerTpSyms,
+            ownerTpArgs,
+            activeParam
+        );
+    }
+
+    // ---- Forward Delimiter Stack Scanner ----
+
+    private static bool FindEnclosingCallParen(string text, int offset, out int openParenPos, out int activeParam) {
+        openParenPos = -1;
+        activeParam = 0;
+        if (text == null || text.Length == 0 || offset <= 0) { return false; }
+        int limit = offset < text.Length ? offset : text.Length;
+
+        List<int> kindStack = new List<int>();
+        List<int> posStack = new List<int>();
+        List<int> commaStack = new List<int>();
+
+        int i = 0;
+        while (i < limit) {
+            int ch = text[i] & 255;
+
+            // Line comment `// ...`
+            if (ch == 47 && i + 1 < limit && (text[i + 1] & 255) == 47) {
+                i = i + 2;
+                while (i < limit && (text[i] & 255) != 10) { i = i + 1; }
+                continue;
+            }
+            // Block comment `/* ... */`
+            if (ch == 47 && i + 1 < limit && (text[i + 1] & 255) == 42) {
+                i = i + 2;
+                while (i + 1 < limit && !((text[i] & 255) == 42 && (text[i + 1] & 255) == 47)) { i = i + 1; }
+                if (i + 1 < limit) { i = i + 2; } else { i = limit; }
+                continue;
+            }
+            // Verbatim string `@"..."`
+            if (ch == 64 && i + 1 < limit && (text[i + 1] & 255) == 34) {
+                i = i + 2;
+                while (i < limit) {
+                    if ((text[i] & 255) == 34) {
+                        if (i + 1 < limit && (text[i + 1] & 255) == 34) { i = i + 2; continue; }
+                        i = i + 1;
+                        break;
+                    }
+                    i = i + 1;
+                }
+                continue;
+            }
+            // Regular string or char literal
+            if (ch == 34 || ch == 39) {
+                int quote = ch;
+                i = i + 1;
+                while (i < limit) {
+                    int c = text[i] & 255;
+                    if (c == 92) { i = i + 2; continue; }
+                    if (c == quote) { i = i + 1; break; }
+                    i = i + 1;
+                }
+                continue;
+            }
+
+            if (ch == 40 || ch == 91 || ch == 123) { // '(' '[' '{'
+                kindStack.Add(ch);
+                posStack.Add(i);
+                commaStack.Add(0);
+            } else if (ch == 41 || ch == 93 || ch == 125) { // ')' ']' '}'
+                int want = ch == 41 ? 40 : (ch == 93 ? 91 : 123);
+                if (kindStack.Count > 0 && kindStack[kindStack.Count - 1] == want) {
+                    int last = kindStack.Count - 1;
+                    kindStack.RemoveAt(last);
+                    posStack.RemoveAt(last);
+                    commaStack.RemoveAt(last);
+                }
+            } else if (ch == 44) { // ','
+                if (kindStack.Count > 0 && kindStack[kindStack.Count - 1] == 40) {
+                    int last = commaStack.Count - 1;
+                    commaStack[last] = commaStack[last] + 1;
+                }
+            }
+            i = i + 1;
+        }
+
+        if (kindStack.Count == 0) { return false; }
+        int top = kindStack.Count - 1;
+        // Stop if cursor is inside a statement block `{ ... }` or indexer `[ ... ]`, not directly in `(...)`.
+        if (kindStack[top] != 40) { return false; }
+
+        openParenPos = posStack[top];
+        activeParam = commaStack[top];
+        return true;
+    }
+
+    // ---- Overload Collection ----
+
+    private static void CollectMethodOverloads(
+        WorkspaceSnapshot snap,
+        int typeSymId,
+        int nameId,
+        int staticFilter,
+        List<int> outSyms,
+        int depth
+    ) {
+        if (typeSymId <= 0 || nameId <= 0 || depth >= 32) { return; }
+        Symbol ts = snap.Sema.Symbols.GetSymbol(typeSymId);
+        if (!ts.IsValid()) { return; }
+
+        int mCount = snap.Sema.Symbols.GetMemberCount(typeSymId);
+        for (int i = 0; i < mCount; i = i + 1) {
+            int mid = snap.Sema.Symbols.GetMember(typeSymId, i);
+            Symbol ms = snap.Sema.Symbols.GetSymbol(mid);
+            if (!ms.IsValid() || ms.Kind != SymbolKind.Method || ms.NameId != nameId) { continue; }
+            if (staticFilter == 1 && !ms.IsStatic()) { continue; }
+            if (staticFilter == 2 && ms.IsStatic()) { continue; }
+            outSyms.Add(mid);
+        }
+
+        if (ts.BaseSymId > 0) {
+            LspSignatureEngine.CollectMethodOverloads(snap, ts.BaseSymId, nameId, staticFilter, outSyms, depth + 1);
+        }
+        if (ts.Kind == SymbolKind.Interface) {
+            int iCount = snap.Sema.Symbols.GetInterfaceCount(typeSymId);
+            for (int i = 0; i < iCount; i = i + 1) {
+                int itId = snap.Sema.Symbols.GetInterface(typeSymId, i);
+                int iSym = snap.Sema.Types.GetType(itId).SymId;
+                if (iSym > 0) {
+                    LspSignatureEngine.CollectMethodOverloads(snap, iSym, nameId, staticFilter, outSyms, depth + 1);
+                }
+            }
+        }
+    }
+
+    private static void CollectCtorOverloads(WorkspaceSnapshot snap, int typeSymId, List<int> outSyms) {
+        if (typeSymId <= 0) { return; }
+        int mCount = snap.Sema.Symbols.GetMemberCount(typeSymId);
+        for (int i = 0; i < mCount; i = i + 1) {
+            int mid = snap.Sema.Symbols.GetMember(typeSymId, i);
+            Symbol ms = snap.Sema.Symbols.GetSymbol(mid);
+            if (ms.IsValid() && ms.Kind == SymbolKind.Ctor) {
+                outSyms.Add(mid);
+            }
+        }
+    }
+
+    private static int FindEnclosingResolvedCallable(
+        LspAnalyzer analyzer,
+        WorkspaceSnapshot snap,
+        int fileId,
+        int openParenPos
+    ) {
+        List<int> chain = analyzer.FindNodeChainAtOffset(snap, fileId, openParenPos);
+        for (int i = chain.Count - 1; i >= 0; i = i - 1) {
+            int nid = chain[i];
+            AstNode n = snap.Arena.GetNode(nid);
+            if (n.Kind == AstKind.Call || n.Kind == AstKind.NewObj) {
+                int sym = snap.Sema.GetNodeSymbol(nid);
+                if (sym > 0) { return sym; }
+            }
+        }
+        return 0;
+    }
+
+    // ---- Signature Formatting ----
+
+    private static JsonValue BuildSignatureHelpJson(
+        WorkspaceSnapshot snap,
+        List<int> candidates,
+        int resolvedSymId,
+        List<int> ownerTpSyms,
+        List<int> ownerTpArgs,
+        int activeParam
+    ) {
+        JsonValue sigsArr = JsonValue.Array();
+        HashSet<string> seenLabels = new HashSet<string>();
+        List<int> keptSyms = new List<int>();
+
+        int activeSig = -1;
+        for (int i = 0; i < candidates.Count; i = i + 1) {
+            int sid = candidates[i];
+            JsonValue paramsArr = JsonValue.Array();
+            string label = LspSignatureEngine.FormatCallableSignature(snap, sid, ownerTpSyms, ownerTpArgs, paramsArr);
+            if (label.Length == 0 || !seenLabels.Add(label)) { continue; }
+
+            int sigIdx = keptSyms.Count;
+            keptSyms.Add(sid);
+            if (sid == resolvedSymId && activeSig < 0) {
+                activeSig = sigIdx;
+            }
+
+            JsonValue sigObj = JsonValue.Object();
+            sigObj.SetString("label", label);
+            sigObj.Set("parameters", paramsArr);
+            sigsArr.Add(sigObj);
+        }
+
+        if (keptSyms.Count == 0) { return null; }
+
+        if (activeSig < 0) {
+            activeSig = LspSignatureEngine.PickBestSignatureIndex(snap, keptSyms, activeParam);
+        }
+
+        int finalActiveParam = activeParam < 0 ? 0 : activeParam;
+        int chosenSym = keptSyms[activeSig];
+        int chosenParamCount = snap.Sema.Symbols.GetParamCount(chosenSym);
+        if (chosenParamCount > 0 && finalActiveParam >= chosenParamCount) {
+            Symbol lastP = snap.Sema.Symbols.GetSymbol(snap.Sema.Symbols.GetParam(chosenSym, chosenParamCount - 1));
+            if ((lastP.Flags & AstFlags.Params()) != 0) {
+                finalActiveParam = chosenParamCount - 1;
+            }
+        }
+
+        JsonValue result = JsonValue.Object();
+        result.Set("signatures", sigsArr);
+        result.SetInt("activeSignature", activeSig);
+        result.SetInt("activeParameter", finalActiveParam);
+        return result;
+    }
+
+    private static string FormatCallableSignature(
+        WorkspaceSnapshot snap,
+        int symId,
+        List<int> ownerTpSyms,
+        List<int> ownerTpArgs,
+        JsonValue outParamsArr
+    ) {
+        Symbol s = snap.Sema.Symbols.GetSymbol(symId);
+        if (!s.IsValid()) { return ""; }
+
+        StringBuilder sb = new StringBuilder();
+        if (s.Kind == SymbolKind.Method) {
+            SemaType fti = snap.Sema.Types.GetType(s.TypeId);
+            int retId = fti.Kind == TypeKind.Func ? fti.ElemTypeId : s.TypeId;
+            if (ownerTpSyms != null && ownerTpArgs != null) {
+                retId = snap.Sema.Types.SubstituteType(retId, ownerTpSyms, ownerTpArgs);
+            }
+            sb.Append(snap.Sema.Types.FormatType(retId, snap.Sema.Symbols, snap.Interner));
+            sb.Append(" ");
+            sb.Append(snap.Interner.Get(s.NameId));
+        } else {
+            string ctorName = s.ParentSymId > 0
+                ? snap.Interner.Get(snap.Sema.Symbols.GetSymbol(s.ParentSymId).NameId)
+                : snap.Interner.Get(s.NameId);
+            sb.Append(ctorName);
+        }
+
+        int tpCount = snap.Sema.Symbols.GetTypeParamCount(symId);
+        if (tpCount > 0) {
+            sb.Append("<");
+            for (int i = 0; i < tpCount; i = i + 1) {
+                if (i > 0) { sb.Append(", "); }
+                Symbol tp = snap.Sema.Symbols.GetSymbol(snap.Sema.Symbols.GetTypeParam(symId, i));
+                sb.Append(snap.Interner.Get(tp.NameId));
+            }
+            sb.Append(">");
+        }
+
+        sb.Append("(");
+        int pCount = snap.Sema.Symbols.GetParamCount(symId);
+        for (int i = 0; i < pCount; i = i + 1) {
+            if (i > 0) { sb.Append(", "); }
+            Symbol p = snap.Sema.Symbols.GetSymbol(snap.Sema.Symbols.GetParam(symId, i));
+            int pTypeId = (ownerTpSyms != null && ownerTpArgs != null)
+                ? snap.Sema.Types.SubstituteType(p.TypeId, ownerTpSyms, ownerTpArgs)
+                : p.TypeId;
+
+            StringBuilder psb = new StringBuilder();
+            if ((p.Flags & AstFlags.Params()) != 0) { psb.Append("params "); }
+            else if ((p.Flags & AstFlags.Ref()) != 0) { psb.Append("ref "); }
+            else if ((p.Flags & AstFlags.Out()) != 0) { psb.Append("out "); }
+            else if ((p.Flags & AstFlags.In()) != 0) { psb.Append("in "); }
+
+            psb.Append(snap.Sema.Types.FormatType(pTypeId, snap.Sema.Symbols, snap.Interner));
+            string pName = p.NameId > 0 ? snap.Interner.Get(p.NameId) : "";
+            if (pName.Length > 0) {
+                psb.Append(" ");
+                psb.Append(pName);
+            }
+            string pLabel = psb.ToString();
+            sb.Append(pLabel);
+
+            JsonValue pObj = JsonValue.Object();
+            pObj.SetString("label", pLabel);
+            outParamsArr.Add(pObj);
+        }
+        sb.Append(")");
+        return sb.ToString();
+    }
+
+    private static int PickBestSignatureIndex(WorkspaceSnapshot snap, List<int> keptSyms, int activeParam) {
+        int bestIdx = 0;
+        int bestDiff = 2147483647;
+        for (int i = 0; i < keptSyms.Count; i = i + 1) {
+            int sid = keptSyms[i];
+            int pCount = snap.Sema.Symbols.GetParamCount(sid);
+            bool hasParams = false;
+            if (pCount > 0) {
+                Symbol lp = snap.Sema.Symbols.GetSymbol(snap.Sema.Symbols.GetParam(sid, pCount - 1));
+                hasParams = (lp.Flags & AstFlags.Params()) != 0;
+            }
+            if (pCount > activeParam || hasParams) {
+                int diff = hasParams && activeParam >= pCount ? 0 : (pCount - activeParam);
+                if (diff < bestDiff) {
+                    bestDiff = diff;
+                    bestIdx = i;
+                }
+            }
+        }
+        return bestIdx;
+    }
+
+    private static JsonValue BuildDefaultCtorSignatureHelp(WorkspaceSnapshot snap, int typeSymId, int activeParam) {
+        Symbol ts = snap.Sema.Symbols.GetSymbol(typeSymId);
+        if (!ts.IsValid() || (ts.Kind != SymbolKind.Class && ts.Kind != SymbolKind.Struct)) {
+            return null;
+        }
+        string name = snap.Interner.Get(ts.NameId);
+        JsonValue sigObj = JsonValue.Object();
+        sigObj.SetString("label", name + "()");
+        sigObj.Set("parameters", JsonValue.Array());
+
+        JsonValue sigs = JsonValue.Array();
+        sigs.Add(sigObj);
+
+        JsonValue res = JsonValue.Object();
+        res.Set("signatures", sigs);
+        res.SetInt("activeSignature", 0);
+        res.SetInt("activeParameter", activeParam < 0 ? 0 : activeParam);
+        return res;
+    }
+
+    private static JsonValue TryBuildFuncVarSignatureHelp(
+        WorkspaceSnapshot snap,
+        int symId,
+        string displayName,
+        List<int> ownerTpSyms,
+        List<int> ownerTpArgs,
+        int activeParam
+    ) {
+        Symbol s = snap.Sema.Symbols.GetSymbol(symId);
+        if (!s.IsValid() || s.TypeId <= 0) { return null; }
+
+        int tid = (ownerTpSyms != null && ownerTpArgs != null)
+            ? snap.Sema.Types.SubstituteType(s.TypeId, ownerTpSyms, ownerTpArgs)
+            : s.TypeId;
+        SemaType ti = snap.Sema.Types.GetType(tid);
+        if (ti.Kind == TypeKind.Delegate && ti.SymId > 0) {
+            Symbol ds = snap.Sema.Symbols.GetSymbol(ti.SymId);
+            if (ds.IsValid() && ds.TypeId > 0) {
+                tid = ds.TypeId;
+                ti = snap.Sema.Types.GetType(tid);
+            }
+        }
+        if (ti.Kind != TypeKind.Func) { return null; }
+
+        StringBuilder sb = new StringBuilder();
+        sb.Append(snap.Sema.Types.FormatType(ti.ElemTypeId, snap.Sema.Symbols, snap.Interner));
+        sb.Append(" ");
+        sb.Append(displayName);
+        sb.Append("(");
+
+        JsonValue paramsArr = JsonValue.Array();
+        List<int> argTypes = snap.Sema.Types.GetTypeArgs(tid);
+        for (int i = 0; i < argTypes.Count; i = i + 1) {
+            if (i > 0) { sb.Append(", "); }
+            string pLabel = snap.Sema.Types.FormatType(argTypes[i], snap.Sema.Symbols, snap.Interner) + " arg" + Convert.ToString(i);
+            sb.Append(pLabel);
+            JsonValue pObj = JsonValue.Object();
+            pObj.SetString("label", pLabel);
+            paramsArr.Add(pObj);
+        }
+        sb.Append(")");
+
+        JsonValue sigObj = JsonValue.Object();
+        sigObj.SetString("label", sb.ToString());
+        sigObj.Set("parameters", paramsArr);
+
+        JsonValue sigs = JsonValue.Array();
+        sigs.Add(sigObj);
+
+        JsonValue res = JsonValue.Object();
+        res.Set("signatures", sigs);
+        res.SetInt("activeSignature", 0);
+        res.SetInt("activeParameter", activeParam < 0 ? 0 : activeParam);
+        return res;
+    }
+
+    // ---- Backward Token Helpers ----
+
+    private static int SkipHorizontalSpaceBackward(string text, int pos) {
+        int i = pos;
+        while (i > 0) {
+            int b = text[i - 1] & 255;
+            if (b == 32 || b == 9 || b == 10 || b == 13) { i = i - 1; } else { break; }
+        }
+        return i;
+    }
+
+    private static int SkipAngleBracketBackward(string text, int gtPos) {
+        int depth = 0;
+        for (int i = gtPos; i >= 0; i = i - 1) {
+            int b = text[i] & 255;
+            if (b == 62) { depth = depth + 1; }
+            else if (b == 60) {
+                depth = depth - 1;
+                if (depth == 0) { return i; }
+            } else if (b == 59 || b == 123 || b == 125) {
+                return -1;
+            }
+        }
+        return -1;
+    }
+
+    private static int ScanQualifiedStartBackward(string text, int nameStart) {
+        int cur = nameStart;
+        while (true) {
+            int before = LspSignatureEngine.SkipHorizontalSpaceBackward(text, cur);
+            if (before <= 0 || (text[before - 1] & 255) != 46) { break; }
+            int segEnd = LspSignatureEngine.SkipHorizontalSpaceBackward(text, before - 1);
+            int segStart = segEnd;
+            while (segStart > 0 && LspAnalyzer.IsIdentChar(text[segStart - 1] & 255)) {
+                segStart = segStart - 1;
+            }
+            if (segStart == segEnd) { break; }
+            cur = segStart;
+        }
+        return cur;
+    }
+
+    private static bool IsPrecededByKeyword(string text, int pos, string keyword) {
+        int end = LspSignatureEngine.SkipHorizontalSpaceBackward(text, pos);
+        int start = end;
+        while (start > 0 && LspAnalyzer.IsIdentChar(text[start - 1] & 255)) {
+            start = start - 1;
+        }
+        if (end - start != keyword.Length) { return false; }
+        for (int i = 0; i < keyword.Length; i = i + 1) {
+            if ((text[start + i] & 255) != (keyword[i] & 255)) { return false; }
+        }
+        return true;
+    }
+
+    private static bool IsNonCallKeyword(string word) {
+        return word == "if" || word == "while" || word == "for" || word == "foreach" ||
+               word == "switch" || word == "catch" || word == "using" || word == "lock" ||
+               word == "fixed" || word == "sizeof" || word == "typeof" || word == "nameof" ||
+               word == "return" || word == "throw" || word == "new";
+    }
+}

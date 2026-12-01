@@ -1,0 +1,465 @@
+using System;
+using System.Collections.Generic;
+using Zan.Common;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Lsp;
+
+// Cross-file reference search, prepareRename validation, and workspace rename engine.
+public class LspRefactorEngine {
+    // ---- textDocument/references ----
+
+    public static JsonValue References(
+        LspAnalyzer analyzer,
+        WorkspaceSnapshot snap,
+        string uri,
+        int line,
+        int character,
+        bool includeDeclaration
+    ) {
+        JsonValue arr = JsonValue.Array();
+        if (analyzer == null || snap == null || snap.Sema == null || snap.SourceMap == null) {
+            return arr;
+        }
+        int fileId = snap.GetFileId(uri);
+        if (fileId < 0) { return arr; }
+        SourceFile sf = snap.SourceMap.GetFile(fileId);
+        if (sf == null) { return arr; }
+
+        int offset = DocumentStore.PositionToOffsetInText(sf.Text, sf.LineStarts, line, character);
+        List<int> chain = analyzer.FindNodeChainAtOffset(snap, fileId, offset);
+        if (chain.Count == 0) { return arr; }
+
+        int targetSymId = analyzer.ResolveSymbolFromChain(snap, fileId, chain);
+        if (targetSymId <= 0) { return arr; }
+
+        List<SourceSpan> spans = LspRefactorEngine.CollectSymbolLocations(
+            analyzer,
+            snap,
+            targetSymId,
+            includeDeclaration,
+            false
+        );
+
+        for (int i = 0; i < spans.Count; i = i + 1) {
+            SourceSpan sp = spans[i];
+            string locUri = snap.GetUri(sp.FileId);
+            if (locUri.Length == 0) { continue; }
+            JsonValue loc = JsonValue.Object();
+            loc.SetString("uri", locUri);
+            loc.Set("range", snap.SpanToRange(sp).ToJson());
+            arr.Add(loc);
+        }
+        return arr;
+    }
+
+    // ---- textDocument/prepareRename ----
+
+    public static JsonValue PrepareRename(
+        LspAnalyzer analyzer,
+        WorkspaceSnapshot snap,
+        string uri,
+        int line,
+        int character
+    ) {
+        if (analyzer == null || snap == null || snap.Sema == null || snap.SourceMap == null) {
+            return null;
+        }
+        int fileId = snap.GetFileId(uri);
+        if (fileId < 0) { return null; }
+        SourceFile sf = snap.SourceMap.GetFile(fileId);
+        if (sf == null) { return null; }
+
+        int offset = DocumentStore.PositionToOffsetInText(sf.Text, sf.LineStarts, line, character);
+        SourceSpan cursorSpan = SourceSpan.Invalid();
+        int targetSymId = LspRefactorEngine.ResolveRenameTarget(analyzer, snap, fileId, sf, offset, out cursorSpan);
+        if (targetSymId <= 0 || !cursorSpan.IsValid()) {
+            return null;
+        }
+
+        Symbol sym = snap.Sema.Symbols.GetSymbol(targetSymId);
+        string symName = snap.Interner.Get(sym.NameId);
+
+        JsonValue result = JsonValue.Object();
+        result.Set("range", snap.SpanToRange(cursorSpan).ToJson());
+        result.SetString("placeholder", symName);
+        return result;
+    }
+
+    // ---- textDocument/rename ----
+
+    public static JsonValue Rename(
+        LspAnalyzer analyzer,
+        WorkspaceSnapshot snap,
+        string uri,
+        int line,
+        int character,
+        string newName
+    ) {
+        if (analyzer == null || snap == null || snap.Sema == null || snap.SourceMap == null) {
+            return null;
+        }
+        if (!LspRefactorEngine.IsValidIdentifier(newName)) {
+            return null;
+        }
+        int fileId = snap.GetFileId(uri);
+        if (fileId < 0) { return null; }
+        SourceFile sf = snap.SourceMap.GetFile(fileId);
+        if (sf == null) { return null; }
+
+        int offset = DocumentStore.PositionToOffsetInText(sf.Text, sf.LineStarts, line, character);
+        SourceSpan cursorSpan = SourceSpan.Invalid();
+        int targetSymId = LspRefactorEngine.ResolveRenameTarget(analyzer, snap, fileId, sf, offset, out cursorSpan);
+        if (targetSymId <= 0) {
+            return null;
+        }
+
+        Symbol targetSym = snap.Sema.Symbols.GetSymbol(targetSymId);
+        bool includeCtorDtor = targetSym.Kind == SymbolKind.Class || targetSym.Kind == SymbolKind.Struct;
+
+        List<SourceSpan> spans = LspRefactorEngine.CollectSymbolLocations(
+            analyzer,
+            snap,
+            targetSymId,
+            true,
+            includeCtorDtor
+        );
+
+        Dictionary<string, List<SourceSpan>> byUri = new Dictionary<string, List<SourceSpan>>();
+        List<string> uriOrder = new List<string>();
+        for (int i = 0; i < spans.Count; i = i + 1) {
+            SourceSpan sp = spans[i];
+            if (!snap.IsWorkspaceFile(sp.FileId)) { continue; }
+            string editUri = snap.GetUri(sp.FileId);
+            if (editUri.Length == 0) { continue; }
+            List<SourceSpan> list = null;
+            if (!byUri.TryGetValue(editUri, out list) || list == null) {
+                list = new List<SourceSpan>();
+                byUri[editUri] = list;
+                uriOrder.Add(editUri);
+            }
+            list.Add(sp);
+        }
+
+        JsonValue changes = JsonValue.Object();
+        for (int i = 0; i < uriOrder.Count; i = i + 1) {
+            string editUri = uriOrder[i];
+            List<SourceSpan> list = null;
+            if (!byUri.TryGetValue(editUri, out list) || list == null) { continue; }
+            JsonValue edits = JsonValue.Array();
+            for (int j = 0; j < list.Count; j = j + 1) {
+                JsonValue edit = JsonValue.Object();
+                edit.Set("range", snap.SpanToRange(list[j]).ToJson());
+                edit.SetString("newText", newName);
+                edits.Add(edit);
+            }
+            changes.Set(editUri, edits);
+        }
+
+        JsonValue workspaceEdit = JsonValue.Object();
+        workspaceEdit.Set("changes", changes);
+        return workspaceEdit;
+    }
+
+    // ---- Symbol Location Collector ----
+
+    public static List<SourceSpan> CollectSymbolLocations(
+        LspAnalyzer analyzer,
+        WorkspaceSnapshot snap,
+        int targetSymId,
+        bool includeDeclaration,
+        bool includeCtorDtor
+    ) {
+        List<SourceSpan> results = new List<SourceSpan>();
+        if (snap == null || snap.Sema == null || snap.Arena == null || targetSymId <= 0) {
+            return results;
+        }
+
+        Symbol targetSym = snap.Sema.Symbols.GetSymbol(targetSymId);
+        if (!targetSym.IsValid() || targetSym.NameId <= 0) { return results; }
+        string symName = snap.Interner.Get(targetSym.NameId);
+        if (symName.Length == 0) { return results; }
+
+        HashSet<string> seen = new HashSet<string>();
+
+        // 1. Primary declaration and any partial declarations when includeDeclaration is true.
+        if (includeDeclaration) {
+            List<int> partials = snap.Sema.Symbols.GetPartialDecls(targetSymId);
+            for (int i = 0; i < partials.Count; i = i + 1) {
+                int declId = partials[i];
+                if (declId < 0 || declId >= snap.Arena.NodeCount()) { continue; }
+                AstNode dn = snap.Arena.GetNode(declId);
+                if (!dn.Span.IsValid()) { continue; }
+                SourceFile dsf = snap.SourceMap.GetFile(dn.Span.FileId);
+                SourceSpan nameSpan = LspAnalyzer.FindNameSpan(dsf, dn.Span, symName);
+                LspRefactorEngine.TryAddSpan(snap, nameSpan, symName, seen, results);
+            }
+        }
+
+        // 2. Scan all AST nodes across all analyzed units in the workspace snapshot.
+        int nodeCount = snap.Arena.NodeCount();
+        bool isTypeSym = targetSym.IsTypeSymbol();
+        for (int nid = 0; nid < nodeCount; nid = nid + 1) {
+            AstNode n = snap.Arena.GetNode(nid);
+            if (!n.Span.IsValid()) { continue; }
+            if (n.Kind == AstKind.Unit || n.Kind == AstKind.NodeList || n.Kind == AstKind.Block ||
+                n.Kind == AstKind.ThisExpr || n.Kind == AstKind.BaseExpr) {
+                continue;
+            }
+
+            SourceFile sf = snap.SourceMap.GetFile(n.Span.FileId);
+            if (sf == null) { continue; }
+
+            if (LspRefactorEngine.IsDeclarationKind(n.Kind)) {
+                int dSym = snap.Sema.GetNodeSymbol(nid);
+                if (includeDeclaration && dSym == targetSymId) {
+                    SourceSpan nameSpan = LspAnalyzer.FindNameSpan(sf, n.Span, symName);
+                    LspRefactorEngine.TryAddSpan(snap, nameSpan, symName, seen, results);
+                } else if (includeCtorDtor && (n.Kind == AstKind.CtorDecl || n.Kind == AstKind.DtorDecl) && dSym > 0) {
+                    Symbol cs = snap.Sema.Symbols.GetSymbol(dSym);
+                    if (cs.ParentSymId == targetSymId) {
+                        SourceSpan nameSpan = LspAnalyzer.FindNameSpan(sf, n.Span, symName);
+                        LspRefactorEngine.TryAddSpan(snap, nameSpan, symName, seen, results);
+                    }
+                }
+                continue;
+            }
+
+            int nodeSym = snap.Sema.GetNodeSymbol(nid);
+            if (nodeSym == targetSymId) {
+                if (n.Kind == AstKind.Ident) {
+                    LspRefactorEngine.TryAddSpan(snap, n.Span, symName, seen, results);
+                } else if (n.Kind == AstKind.MemberAccess) {
+                    SourceSpan mSpan = LspAnalyzer.FindMemberNameSpan(sf, snap.Arena, n, symName);
+                    LspRefactorEngine.TryAddSpan(snap, mSpan, symName, seen, results);
+                } else if (n.Kind == AstKind.Call && n.A >= 0 && n.A < nodeCount) {
+                    AstNode callee = snap.Arena.GetNode(n.A);
+                    if (callee.Kind == AstKind.Ident) {
+                        LspRefactorEngine.TryAddSpan(snap, callee.Span, symName, seen, results);
+                    } else if (callee.Kind == AstKind.MemberAccess) {
+                        SourceSpan mSpan = LspAnalyzer.FindMemberNameSpan(sf, snap.Arena, callee, symName);
+                        LspRefactorEngine.TryAddSpan(snap, mSpan, symName, seen, results);
+                    }
+                } else if (n.Kind == AstKind.NewObj && targetSym.Kind == SymbolKind.Ctor && n.A >= 0 && n.A < nodeCount) {
+                    AstNode tn = snap.Arena.GetNode(n.A);
+                    SourceSpan tSpan = LspAnalyzer.FindTypeNameSpan(sf, tn, symName);
+                    LspRefactorEngine.TryAddSpan(snap, tSpan, symName, seen, results);
+                } else if (n.Kind == AstKind.IsExpr && includeDeclaration) {
+                    SourceSpan pSpan = LspAnalyzer.FindNameSpan(sf, n.Span, symName);
+                    LspRefactorEngine.TryAddSpan(snap, pSpan, symName, seen, results);
+                }
+                continue;
+            }
+
+            // Type annotation / `new T(...)` / base type references (Binder does not always populate NodeSymbols).
+            if (isTypeSym && (n.Kind == AstKind.TypeNamed || n.Kind == AstKind.TypeGeneric) && n.NameId > 0) {
+                string typeText = snap.Interner.Get(n.NameId);
+                if (typeText == symName || typeText.EndsWith("." + symName)) {
+                    int resolvedTypeSym = analyzer.ResolveTypeNameFallback(snap, n.Span.FileId, n.NameId);
+                    if (resolvedTypeSym == targetSymId) {
+                        SourceSpan tSpan = LspAnalyzer.FindTypeNameSpan(sf, n, symName);
+                        LspRefactorEngine.TryAddSpan(snap, tSpan, symName, seen, results);
+                    }
+                }
+            }
+        }
+
+        LspRefactorEngine.SortSpans(results);
+        return results;
+    }
+
+    // ---- Rename Target & Identifier Validation ----
+
+    private static int ResolveRenameTarget(
+        LspAnalyzer analyzer,
+        WorkspaceSnapshot snap,
+        int fileId,
+        SourceFile sf,
+        int offset,
+        out SourceSpan cursorSpan
+    ) {
+        cursorSpan = SourceSpan.Invalid();
+        List<int> chain = analyzer.FindNodeChainAtOffset(snap, fileId, offset);
+        if (chain.Count == 0) { return 0; }
+
+        int leafId = chain[chain.Count - 1];
+        AstNode leaf = snap.Arena.GetNode(leafId);
+        if (leaf.Kind == AstKind.ThisExpr || leaf.Kind == AstKind.BaseExpr) {
+            return 0;
+        }
+
+        int symId = analyzer.ResolveSymbolFromChain(snap, fileId, chain);
+        if (symId <= 0) { return 0; }
+        if (!LspRefactorEngine.IsRenameableSymbol(snap, symId)) { return 0; }
+
+        Symbol sym = snap.Sema.Symbols.GetSymbol(symId);
+        string symName = snap.Interner.Get(sym.NameId);
+
+        SourceSpan cand = SourceSpan.Invalid();
+        if (leaf.Kind == AstKind.Ident) {
+            cand = leaf.Span;
+        } else if (leaf.Kind == AstKind.MemberAccess) {
+            cand = LspAnalyzer.FindMemberNameSpan(sf, snap.Arena, leaf, symName);
+        } else if (leaf.Kind == AstKind.TypeNamed || leaf.Kind == AstKind.TypeGeneric) {
+            cand = LspAnalyzer.FindTypeNameSpan(sf, leaf, symName);
+        } else if (LspRefactorEngine.IsDeclarationKind(leaf.Kind) || leaf.Kind == AstKind.IsExpr) {
+            cand = LspAnalyzer.FindNameSpan(sf, leaf.Span, symName);
+        } else {
+            return 0;
+        }
+
+        if (!cand.IsValid() || offset < cand.Start || offset > cand.End()) {
+            return 0;
+        }
+        if (!LspRefactorEngine.SpanMatchesName(sf, cand, symName)) {
+            return 0;
+        }
+
+        cursorSpan = cand;
+        return symId;
+    }
+
+    private static bool IsRenameableSymbol(WorkspaceSnapshot snap, int symId) {
+        if (snap == null || snap.Sema == null || symId <= 0) { return false; }
+        Symbol s = snap.Sema.Symbols.GetSymbol(symId);
+        if (!s.IsValid() || s.NameId <= 0) { return false; }
+
+        switch (s.Kind) {
+            case SymbolKind.Local:
+            case SymbolKind.Param:
+            case SymbolKind.Field:
+            case SymbolKind.Property:
+            case SymbolKind.Method:
+            case SymbolKind.Class:
+            case SymbolKind.Struct:
+            case SymbolKind.Interface:
+            case SymbolKind.Enum:
+            case SymbolKind.EnumMember:
+            case SymbolKind.Delegate:
+            case SymbolKind.TypeParam:
+                break;
+            default:
+                return false;
+        }
+
+        string name = snap.Interner.Get(s.NameId);
+        if (name.Length == 0 || name == "this[]" || name.StartsWith("op_")) {
+            return false;
+        }
+
+        if (s.AstNodeId < 0 || s.AstNodeId >= snap.Arena.NodeCount()) {
+            return false;
+        }
+        AstNode declNode = snap.Arena.GetNode(s.AstNodeId);
+        if (!declNode.Span.IsValid()) {
+            return false;
+        }
+        return snap.IsWorkspaceFile(declNode.Span.FileId);
+    }
+
+    public static bool IsValidIdentifier(string name) {
+        if (name == null || name.Length == 0) { return false; }
+        int first = name[0] & 255;
+        bool validStart = (first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95 || first >= 128;
+        if (!validStart) { return false; }
+        for (int i = 1; i < name.Length; i = i + 1) {
+            if (!LspAnalyzer.IsIdentChar(name[i] & 255)) {
+                return false;
+            }
+        }
+        return !LspRefactorEngine.IsKeyword(name);
+    }
+
+    private static bool IsKeyword(string word) {
+        string[] keywords = new string[] {
+            "public", "private", "protected", "internal", "static", "virtual", "override",
+            "abstract", "sealed", "readonly", "const", "async", "await", "extern", "partial",
+            "class", "struct", "interface", "enum", "delegate", "namespace", "using",
+            "void", "bool", "byte", "sbyte", "short", "ushort", "int", "uint", "long", "ulong",
+            "nint", "nuint", "float", "double", "decimal", "char", "string", "object", "var",
+            "if", "else", "for", "foreach", "while", "do", "switch", "case", "default",
+            "return", "break", "continue", "throw", "try", "catch", "finally", "defer",
+            "new", "this", "base", "true", "false", "null", "ref", "out", "in", "is", "as",
+            "typeof", "sizeof", "nameof", "lock", "unsafe", "fixed", "params", "operator", "goto"
+        };
+        for (int i = 0; i < keywords.Length; i = i + 1) {
+            if (keywords[i] == word) { return true; }
+        }
+        return false;
+    }
+
+    private static bool IsDeclarationKind(AstKind kind) {
+        switch (kind) {
+            case AstKind.ClassDecl:
+            case AstKind.StructDecl:
+            case AstKind.InterfaceDecl:
+            case AstKind.EnumDecl:
+            case AstKind.DelegateDecl:
+            case AstKind.FieldDecl:
+            case AstKind.PropertyDecl:
+            case AstKind.MethodDecl:
+            case AstKind.OperatorDecl:
+            case AstKind.CtorDecl:
+            case AstKind.DtorDecl:
+            case AstKind.ParamDecl:
+            case AstKind.EnumMember:
+            case AstKind.TypeParamDecl:
+            case AstKind.VarDecl:
+            case AstKind.ForeachStmt:
+            case AstKind.CatchClause:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static void TryAddSpan(
+        WorkspaceSnapshot snap,
+        SourceSpan span,
+        string expectedName,
+        HashSet<string> seen,
+        List<SourceSpan> outSpans
+    ) {
+        if (!span.IsValid() || span.Length <= 0) { return; }
+        SourceFile sf = snap.SourceMap.GetFile(span.FileId);
+        if (sf == null) { return; }
+        if (!LspRefactorEngine.SpanMatchesName(sf, span, expectedName)) { return; }
+        string key = Convert.ToString(span.FileId) + ":" + Convert.ToString(span.Start) + ":" + Convert.ToString(span.Length);
+        if (seen.Add(key)) {
+            outSpans.Add(span);
+        }
+    }
+
+    private static bool SpanMatchesName(SourceFile sf, SourceSpan span, string name) {
+        if (sf == null || name == null || span.Start < 0 || span.Length != name.Length) {
+            return false;
+        }
+        if (span.Start + span.Length > sf.Text.Length) {
+            return false;
+        }
+        for (int i = 0; i < span.Length; i = i + 1) {
+            if ((sf.Text[span.Start + i] & 255) != (name[i] & 255)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void SortSpans(List<SourceSpan> spans) {
+        for (int i = 1; i < spans.Count; i = i + 1) {
+            SourceSpan cur = spans[i];
+            int j = i - 1;
+            while (j >= 0) {
+                SourceSpan prev = spans[j];
+                if (prev.FileId < cur.FileId || (prev.FileId == cur.FileId && prev.Start <= cur.Start)) {
+                    break;
+                }
+                spans[j + 1] = prev;
+                j = j - 1;
+            }
+            spans[j + 1] = cur;
+        }
+    }
+}
