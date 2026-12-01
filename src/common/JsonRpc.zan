@@ -1,0 +1,598 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace Zan.Common;
+
+// Outcome of attempting to decode one framed LSP/DAP message from RpcFramer.
+public enum RpcFrameStatus {
+    NeedMoreData = 0,
+    FrameReady = 1,
+    Error = 2
+}
+
+// Standard JSON-RPC 2.0 and LSP/DAP error codes.
+public class RpcErrorCodes {
+    public const int ParseError = -32700;
+    public const int InvalidRequest = -32600;
+    public const int MethodNotFound = -32601;
+    public const int InvalidParams = -32602;
+    public const int InternalError = -32603;
+
+    // LSP / JSON-RPC reserved server error range (-32099 to -32000)
+    public const int ServerNotInitialized = -32002;
+    public const int UnknownErrorCode = -32001;
+
+    // LSP reserved error codes (-32899 to -32800)
+    public const int RequestFailed = -32803;
+    public const int ServerCancelled = -32802;
+    public const int ContentModified = -32801;
+    public const int RequestCancelled = -32800;
+}
+
+// Incremental LSP/DAP stdio message framing codec:
+//   Content-Length: <N>\r\n
+//   [Optional-Header: <value>\r\n]*
+//   \r\n
+//   <N bytes of UTF-8 JSON payload>
+//
+// Handles partial reads across header and body boundaries, multiple frames in
+// one chunk, case-insensitive Content-Length matching, unknown headers, strict
+// Content-Length validation (rejects empty/negative/overflow/non-digit/trailing
+// junk/conflicting duplicates/oversized frames), and zero-length bodies.
+public class RpcFramer {
+    public const int DefaultMaxFrameBytes = 67108864; // 64 MiB
+    public const int MaxHeaderLineBytes = 8192;
+    public const int MaxHeadersPerFrame = 64;
+
+    private int maxFrameBytes;
+    private byte[] buf;
+    private int readPos;
+    private int writePos;
+
+    // Incremental parser state for the frame currently being read.
+    private bool inBody;
+    private int expectedBodyLen;
+    private bool haveContentLength;
+    private int headerCount;
+    private bool faulted;
+    private string faultReason;
+
+    public RpcFramer() {
+        this.Init(RpcFramer.DefaultMaxFrameBytes);
+    }
+
+    public RpcFramer(int maxFrameBytes) {
+        int cap = maxFrameBytes > 0 ? maxFrameBytes : RpcFramer.DefaultMaxFrameBytes;
+        this.Init(cap);
+    }
+
+    private void Init(int maxBytes) {
+        this.maxFrameBytes = maxBytes;
+        this.buf = new byte[4096];
+        this.readPos = 0;
+        this.writePos = 0;
+        this.inBody = false;
+        this.expectedBodyLen = -1;
+        this.haveContentLength = false;
+        this.headerCount = 0;
+        this.faulted = false;
+        this.faultReason = "";
+    }
+
+    public int MaxFrameBytes() {
+        return this.maxFrameBytes;
+    }
+
+    public int BufferedBytes() {
+        return this.writePos - this.readPos;
+    }
+
+    public bool HasPendingData() {
+        return (this.writePos - this.readPos) > 0 || this.inBody || this.haveContentLength || this.headerCount > 0;
+    }
+
+    public void Reset() {
+        this.readPos = 0;
+        this.writePos = 0;
+        this.inBody = false;
+        this.expectedBodyLen = -1;
+        this.haveContentLength = false;
+        this.headerCount = 0;
+        this.faulted = false;
+        this.faultReason = "";
+    }
+
+    private void Compact() {
+        int avail = this.writePos - this.readPos;
+        if (avail <= 0) {
+            this.readPos = 0;
+            this.writePos = 0;
+            return;
+        }
+        if (this.readPos > 0) {
+            Array.Copy(this.buf, this.readPos, this.buf, 0, avail);
+            this.readPos = 0;
+            this.writePos = avail;
+        }
+    }
+
+    private void EnsureSpace(int extra) {
+        if (extra <= 0) { return; }
+        int freeTail = this.buf.Length - this.writePos;
+        if (freeTail >= extra) { return; }
+        if (this.readPos > 0) {
+            this.Compact();
+            freeTail = this.buf.Length - this.writePos;
+            if (freeTail >= extra) { return; }
+        }
+        int needed = this.writePos + extra;
+        int newCap = this.buf.Length;
+        while (newCap < needed) {
+            if (newCap > 1073741823) {
+                newCap = needed;
+                break;
+            }
+            newCap = newCap * 2;
+        }
+        byte[] grown = new byte[newCap];
+        int avail = this.writePos - this.readPos;
+        if (avail > 0) {
+            Array.Copy(this.buf, this.readPos, grown, 0, avail);
+        }
+        this.buf = grown;
+        this.readPos = 0;
+        this.writePos = avail;
+    }
+
+    public void Feed(byte[] data) {
+        if (data == null || data.Length == 0) { return; }
+        this.Feed(data, 0, data.Length);
+    }
+
+    public void Feed(byte[] data, int offset, int count) {
+        if (data == null || count <= 0) { return; }
+        if (offset < 0 || offset > data.Length || count > data.Length - offset) {
+            this.SetFault("Feed slice out of range");
+            return;
+        }
+        this.EnsureSpace(count);
+        Array.Copy(data, offset, this.buf, this.writePos, count);
+        this.writePos = this.writePos + count;
+    }
+
+    public void FeedString(string chunk) {
+        if (chunk == null || chunk.Length == 0) { return; }
+        byte[] bytes = chunk.ToBytes();
+        this.Feed(bytes, 0, bytes.Length);
+    }
+
+    private RpcFrameStatus SetFault(string reason) {
+        this.faulted = true;
+        this.faultReason = reason != null ? reason : "framing error";
+        return RpcFrameStatus.Error;
+    }
+
+    // Checks whether an EOF at this moment is clean (no half-read header or body).
+    // Returns true on clean EOF; returns false with error message if a frame was truncated.
+    public bool ValidateEof(out string error) {
+        if (this.faulted) {
+            error = this.faultReason;
+            return false;
+        }
+        if (this.inBody) {
+            error = "unexpected EOF while reading RPC message body";
+            return false;
+        }
+        if (this.writePos > this.readPos || this.haveContentLength || this.headerCount > 0) {
+            error = "unexpected EOF while reading RPC message headers";
+            return false;
+        }
+        error = "";
+        return true;
+    }
+
+    private static int AsciiLower(int b) {
+        if (b >= 65 && b <= 90) { return b + 32; }
+        return b;
+    }
+
+    private bool MatchesContentLengthHeader(int lineStart, int nameLen) {
+        string target = "content-length";
+        if (nameLen != target.Length) { return false; }
+        for (int i = 0; i < nameLen; i = i + 1) {
+            int b = RpcFramer.AsciiLower(this.buf[lineStart + i] & 255);
+            if (b != (target[i] & 255)) { return false; }
+        }
+        return true;
+    }
+
+    // Strict decimal parser for Content-Length value slice [valStart, valEnd).
+    // Returns >= 0 on success, or -1 on invalid syntax/negative/overflow/exceeds maxFrameBytes.
+    private int ParseContentLengthValue(int valStart, int valEnd, out string error) {
+        int i = valStart;
+        while (i < valEnd) {
+            int b = this.buf[i] & 255;
+            if (b == 32 || b == 9) { i = i + 1; } else { break; }
+        }
+        int end = valEnd;
+        while (end > i) {
+            int b = this.buf[end - 1] & 255;
+            if (b == 32 || b == 9) { end = end - 1; } else { break; }
+        }
+        if (i >= end) {
+            error = "empty Content-Length header";
+            return -1;
+        }
+        long acc = 0L;
+        long limit = (long)this.maxFrameBytes;
+        for (int p = i; p < end; p = p + 1) {
+            int b = this.buf[p] & 255;
+            if (b < 48 || b > 57) {
+                error = "invalid Content-Length header value";
+                return -1;
+            }
+            acc = (acc * 10L) + (long)(b - 48);
+            if (acc > limit) {
+                error = "Content-Length exceeds maximum allowed frame size";
+                return -1;
+            }
+        }
+        error = "";
+        return (int)acc;
+    }
+
+    // Attempts to decode the next complete frame from the internal buffer.
+    public RpcFrameStatus TryReadFrame(out string payload, out string error) {
+        payload = null;
+        error = "";
+        if (this.faulted) {
+            error = this.faultReason;
+            return RpcFrameStatus.Error;
+        }
+
+        // Phase 1: Parse header lines until empty line.
+        while (!this.inBody) {
+            int avail = this.writePos - this.readPos;
+            if (avail <= 0) {
+                return RpcFrameStatus.NeedMoreData;
+            }
+
+            // Find '\n' (0x0A) within MaxHeaderLineBytes.
+            int scanLimit = this.readPos + avail;
+            int maxEnd = this.readPos + RpcFramer.MaxHeaderLineBytes + 1;
+            if (scanLimit > maxEnd) { scanLimit = maxEnd; }
+            int lfPos = -1;
+            for (int i = this.readPos; i < scanLimit; i = i + 1) {
+                if ((this.buf[i] & 255) == 10) {
+                    lfPos = i;
+                    break;
+                }
+            }
+            if (lfPos < 0) {
+                if (avail > RpcFramer.MaxHeaderLineBytes) {
+                    error = "RPC header line exceeds maximum length";
+                    return this.SetFault(error);
+                }
+                return RpcFrameStatus.NeedMoreData;
+            }
+
+            int lineStart = this.readPos;
+            int lineEnd = lfPos;
+            if (lineEnd > lineStart && (this.buf[lineEnd - 1] & 255) == 13) {
+                lineEnd = lineEnd - 1;
+            }
+            int lineLen = lineEnd - lineStart;
+            if (lineLen > RpcFramer.MaxHeaderLineBytes) {
+                error = "RPC header line exceeds maximum length";
+                return this.SetFault(error);
+            }
+
+            // Advance past '\n'.
+            this.readPos = lfPos + 1;
+
+            // Empty line marks end of header block.
+            if (lineLen == 0) {
+                if (!this.haveContentLength || this.expectedBodyLen < 0) {
+                    error = "missing Content-Length header";
+                    return this.SetFault(error);
+                }
+                this.inBody = true;
+                break;
+            }
+
+            this.headerCount = this.headerCount + 1;
+            if (this.headerCount > RpcFramer.MaxHeadersPerFrame) {
+                error = "too many headers in RPC frame";
+                return this.SetFault(error);
+            }
+
+            // Locate ':' separator and reject embedded NUL or bare CR.
+            int colonPos = -1;
+            for (int i = lineStart; i < lineEnd; i = i + 1) {
+                int b = this.buf[i] & 255;
+                if (b == 0 || b == 13) {
+                    error = "invalid control byte in RPC header";
+                    return this.SetFault(error);
+                }
+                if (colonPos < 0 && b == 58) { // ':'
+                    colonPos = i;
+                }
+            }
+            if (colonPos <= lineStart) {
+                error = "malformed RPC header line (missing name or ':')";
+                return this.SetFault(error);
+            }
+
+            int nameEnd = colonPos;
+            while (nameEnd > lineStart) {
+                int b = this.buf[nameEnd - 1] & 255;
+                if (b == 32 || b == 9) { nameEnd = nameEnd - 1; } else { break; }
+            }
+            if (nameEnd <= lineStart) {
+                error = "empty RPC header name";
+                return this.SetFault(error);
+            }
+
+            if (this.MatchesContentLengthHeader(lineStart, nameEnd - lineStart)) {
+                string parseErr;
+                int parsedLen = this.ParseContentLengthValue(colonPos + 1, lineEnd, out parseErr);
+                if (parsedLen < 0) {
+                    error = parseErr;
+                    return this.SetFault(error);
+                }
+                if (this.haveContentLength && this.expectedBodyLen != parsedLen) {
+                    error = "conflicting duplicate Content-Length headers";
+                    return this.SetFault(error);
+                }
+                this.expectedBodyLen = parsedLen;
+                this.haveContentLength = true;
+            }
+        }
+
+        // Phase 2: Read exact body length bytes.
+        int bodyAvail = this.writePos - this.readPos;
+        if (bodyAvail < this.expectedBodyLen) {
+            return RpcFrameStatus.NeedMoreData;
+        }
+
+        int bodyLen = this.expectedBodyLen;
+        if (bodyLen == 0) {
+            payload = "";
+        } else {
+            payload = this.buf.ToStr(this.readPos, bodyLen);
+            this.readPos = this.readPos + bodyLen;
+        }
+
+        // Reset per-frame state for next message.
+        this.inBody = false;
+        this.expectedBodyLen = -1;
+        this.haveContentLength = false;
+        this.headerCount = 0;
+
+        // Reclaim buffer space when caught up or readPos has passed half the buffer.
+        if (this.readPos == this.writePos) {
+            this.readPos = 0;
+            this.writePos = 0;
+        } else if (this.readPos >= (this.buf.Length >> 1)) {
+            this.Compact();
+        }
+
+        return RpcFrameStatus.FrameReady;
+    }
+
+    // Decodes all currently complete frames in buffer into outFrames.
+    // Returns true if no framing error occurred; false on error (with reason in error).
+    public bool ReadAllFrames(List<string> outFrames, out string error) {
+        error = "";
+        if (outFrames == null) {
+            error = "outFrames list is null";
+            return false;
+        }
+        for (;;) {
+            string frame;
+            string err;
+            RpcFrameStatus st = this.TryReadFrame(out frame, out err);
+            if (st == RpcFrameStatus.FrameReady) {
+                outFrames.Add(frame);
+                continue;
+            }
+            if (st == RpcFrameStatus.NeedMoreData) {
+                return true;
+            }
+            error = err;
+            return false;
+        }
+    }
+
+    // ---- Static wire encoders ----
+
+    public static string EncodeMessage(string jsonPayload) {
+        string body = jsonPayload != null ? jsonPayload : "";
+        int byteLen = body.Length;
+        StringBuilder sb = new StringBuilder(byteLen + 32);
+        sb.Append("Content-Length: ");
+        sb.Append(Convert.ToString(byteLen));
+        sb.Append("\r\n\r\n");
+        sb.Append(body);
+        return sb.ToString();
+    }
+
+    public static byte[] EncodeMessageBytes(string jsonPayload) {
+        string body = jsonPayload != null ? jsonPayload : "";
+        byte[] bodyBytes = body.ToBytes();
+        string hdr = "Content-Length: " + Convert.ToString(bodyBytes.Length) + "\r\n\r\n";
+        byte[] hdrBytes = hdr.ToBytes();
+        byte[] frame = new byte[hdrBytes.Length + bodyBytes.Length];
+        Array.Copy(hdrBytes, 0, frame, 0, hdrBytes.Length);
+        if (bodyBytes.Length > 0) {
+            Array.Copy(bodyBytes, 0, frame, hdrBytes.Length, bodyBytes.Length);
+        }
+        return frame;
+    }
+
+    public static string EncodeJson(JsonValue val) {
+        return RpcFramer.EncodeMessage(JsonWriter.Write(val));
+    }
+
+    public static byte[] EncodeJsonBytes(JsonValue val) {
+        return RpcFramer.EncodeMessageBytes(JsonWriter.Write(val));
+    }
+}
+
+// JSON-RPC 2.0 message builders, predicates, and method dispatch table.
+public class RpcDispatcher {
+    private Dictionary<string, Func<JsonValue, JsonValue>> requestHandlers;
+    private Dictionary<string, Action<JsonValue>> notificationHandlers;
+
+    public RpcDispatcher() {
+        this.requestHandlers = new Dictionary<string, Func<JsonValue, JsonValue>>();
+        this.notificationHandlers = new Dictionary<string, Action<JsonValue>>();
+    }
+
+    // ---- JSON-RPC 2.0 message constructors ----
+
+    public static JsonValue MakeRequest(JsonValue id, string method, JsonValue parameters) {
+        JsonValue msg = JsonValue.Object();
+        msg.SetString("jsonrpc", "2.0");
+        msg.Set("id", id != null ? id : JsonValue.Null());
+        msg.SetString("method", method != null ? method : "");
+        if (parameters != null) {
+            msg.Set("params", parameters);
+        }
+        return msg;
+    }
+
+    public static JsonValue MakeResponse(JsonValue id, JsonValue result) {
+        JsonValue msg = JsonValue.Object();
+        msg.SetString("jsonrpc", "2.0");
+        msg.Set("id", id != null ? id : JsonValue.Null());
+        msg.Set("result", result != null ? result : JsonValue.Null());
+        return msg;
+    }
+
+    public static JsonValue MakeError(JsonValue id, int code, string message) {
+        return RpcDispatcher.MakeError(id, code, message, null);
+    }
+
+    public static JsonValue MakeError(JsonValue id, int code, string message, JsonValue data) {
+        JsonValue err = JsonValue.Object();
+        err.SetInt("code", code);
+        err.SetString("message", message != null ? message : "");
+        if (data != null) {
+            err.Set("data", data);
+        }
+        JsonValue msg = JsonValue.Object();
+        msg.SetString("jsonrpc", "2.0");
+        msg.Set("id", id != null ? id : JsonValue.Null());
+        msg.Set("error", err);
+        return msg;
+    }
+
+    public static JsonValue MakeNotification(string method, JsonValue parameters) {
+        JsonValue msg = JsonValue.Object();
+        msg.SetString("jsonrpc", "2.0");
+        msg.SetString("method", method != null ? method : "");
+        if (parameters != null) {
+            msg.Set("params", parameters);
+        }
+        return msg;
+    }
+
+    // ---- Message classification helpers ----
+
+    public static bool IsRequest(JsonValue msg) {
+        if (msg == null || !msg.IsObject()) { return false; }
+        JsonValue m = msg.Get("method");
+        return m != null && m.IsString() && msg.HasKey("id");
+    }
+
+    public static bool IsNotification(JsonValue msg) {
+        if (msg == null || !msg.IsObject()) { return false; }
+        JsonValue m = msg.Get("method");
+        return m != null && m.IsString() && !msg.HasKey("id");
+    }
+
+    public static bool IsResponse(JsonValue msg) {
+        if (msg == null || !msg.IsObject()) { return false; }
+        if (msg.HasKey("method") || !msg.HasKey("id")) { return false; }
+        return msg.HasKey("result") || msg.HasKey("error");
+    }
+
+    public static bool IsErrorResponse(JsonValue msg) {
+        return RpcDispatcher.IsResponse(msg) && msg.HasKey("error");
+    }
+
+    // ---- Handler registration & dispatch ----
+
+    public void RegisterRequest(string method, Func<JsonValue, JsonValue> handler) {
+        if (method == null || handler == null) { return; }
+        this.requestHandlers[method] = handler;
+    }
+
+    public void RegisterNotification(string method, Action<JsonValue> handler) {
+        if (method == null || handler == null) { return; }
+        this.notificationHandlers[method] = handler;
+    }
+
+    public bool HasRequestHandler(string method) {
+        if (method == null) { return false; }
+        return this.requestHandlers.ContainsKey(method);
+    }
+
+    public bool HasNotificationHandler(string method) {
+        if (method == null) { return false; }
+        return this.notificationHandlers.ContainsKey(method);
+    }
+
+    // Parses and dispatches one JSON-RPC 2.0 payload.
+    // Returns a response/error JsonValue for requests (or parse/invalid errors),
+    // or null for notifications (which expect no reply per JSON-RPC 2.0).
+    public JsonValue Dispatch(string jsonPayload) {
+        if (jsonPayload == null) {
+            return RpcDispatcher.MakeError(JsonValue.Null(), RpcErrorCodes.ParseError, "null JSON-RPC payload");
+        }
+        JsonParseResult parsed = JsonParser.Parse(jsonPayload, jsonPayload.Length);
+        if (!parsed.Ok) {
+            return RpcDispatcher.MakeError(
+                JsonValue.Null(),
+                RpcErrorCodes.ParseError,
+                "Parse error at offset " + Convert.ToString(parsed.ErrorOffset) + ": " + parsed.ErrorMessage
+            );
+        }
+        return this.DispatchValue(parsed.Value);
+    }
+
+    public JsonValue DispatchValue(JsonValue msg) {
+        if (msg == null || !msg.IsObject()) {
+            return RpcDispatcher.MakeError(JsonValue.Null(), RpcErrorCodes.InvalidRequest, "JSON-RPC message must be an object");
+        }
+        JsonValue idVal = msg.Get("id");
+        bool hasId = msg.HasKey("id");
+        JsonValue verVal = msg.Get("jsonrpc");
+        if (verVal != null && (!verVal.IsString() || verVal.AsString() != "2.0")) {
+            return RpcDispatcher.MakeError(hasId ? idVal : JsonValue.Null(), RpcErrorCodes.InvalidRequest, "unsupported jsonrpc version");
+        }
+        JsonValue methodVal = msg.Get("method");
+        string method = (methodVal != null && methodVal.IsString()) ? methodVal.AsString() : null;
+        if (method == null || method.Length == 0) {
+            return RpcDispatcher.MakeError(hasId ? idVal : JsonValue.Null(), RpcErrorCodes.InvalidRequest, "missing or invalid 'method'");
+        }
+        JsonValue parameters = msg.Get("params");
+
+        if (hasId) {
+            Func<JsonValue, JsonValue> reqHandler;
+            if (!this.requestHandlers.TryGetValue(method, out reqHandler) || reqHandler == null) {
+                return RpcDispatcher.MakeError(idVal, RpcErrorCodes.MethodNotFound, "Method not found: " + method);
+            }
+            JsonValue result = reqHandler(parameters);
+            return RpcDispatcher.MakeResponse(idVal, result);
+        }
+
+        Action<JsonValue> notifHandler;
+        if (this.notificationHandlers.TryGetValue(method, out notifHandler) && notifHandler != null) {
+            notifHandler(parameters);
+        }
+        return null;
+    }
+}

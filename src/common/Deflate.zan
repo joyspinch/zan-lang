@@ -1,0 +1,769 @@
+using System;
+
+namespace Zan.Common;
+
+// LSB-first dynamic bit writer for RFC 1951 DEFLATE streams.
+internal class DeflateBitWriter {
+    private byte[] buf;
+    private int pos;
+    private ulong bitBuf;
+    private int bitCount;
+
+    public DeflateBitWriter(int initialCapacity) {
+        int cap = initialCapacity > 64 ? initialCapacity : 64;
+        this.buf = new byte[cap];
+        this.pos = 0;
+        this.bitBuf = 0UL;
+        this.bitCount = 0;
+    }
+
+    public int PendingBits() {
+        return this.bitCount;
+    }
+
+    private void EnsureCap(int extra) {
+        if (this.pos + extra <= this.buf.Length) { return; }
+        int cap = this.buf.Length;
+        while (cap < this.pos + extra) {
+            if (cap > 1073741823) {
+                cap = this.pos + extra;
+                break;
+            }
+            cap = cap * 2;
+        }
+        byte[] grown = new byte[cap];
+        if (this.pos > 0) {
+            Array.Copy(this.buf, 0, grown, 0, this.pos);
+        }
+        this.buf = grown;
+    }
+
+    public void WriteBits(uint value, int count) {
+        if (count <= 0) { return; }
+        this.bitBuf = this.bitBuf | (((ulong)value) << this.bitCount);
+        this.bitCount = this.bitCount + count;
+        if (this.bitCount >= 8) {
+            this.EnsureCap(8);
+            while (this.bitCount >= 8) {
+                this.buf[this.pos] = (byte)(this.bitBuf & 255UL);
+                this.pos = this.pos + 1;
+                this.bitBuf = this.bitBuf >> 8;
+                this.bitCount = this.bitCount - 8;
+            }
+        }
+    }
+
+    public void AlignToByte() {
+        if (this.bitCount > 0) {
+            this.EnsureCap(1);
+            this.buf[this.pos] = (byte)(this.bitBuf & 255UL);
+            this.pos = this.pos + 1;
+            this.bitBuf = 0UL;
+            this.bitCount = 0;
+        }
+    }
+
+    public void WriteByteAligned(byte value) {
+        this.EnsureCap(1);
+        this.buf[this.pos] = value;
+        this.pos = this.pos + 1;
+    }
+
+    public void WriteUInt16LE(int value) {
+        this.EnsureCap(2);
+        this.buf[this.pos] = (byte)(value & 255);
+        this.buf[this.pos + 1] = (byte)((value >> 8) & 255);
+        this.pos = this.pos + 2;
+    }
+
+    public void WriteUInt32LE(uint value) {
+        this.EnsureCap(4);
+        this.buf[this.pos] = (byte)(value & 255U);
+        this.buf[this.pos + 1] = (byte)((value >> 8) & 255U);
+        this.buf[this.pos + 2] = (byte)((value >> 16) & 255U);
+        this.buf[this.pos + 3] = (byte)((value >> 24) & 255U);
+        this.pos = this.pos + 4;
+    }
+
+    public void WriteUInt32BE(uint value) {
+        this.EnsureCap(4);
+        this.buf[this.pos] = (byte)((value >> 24) & 255U);
+        this.buf[this.pos + 1] = (byte)((value >> 16) & 255U);
+        this.buf[this.pos + 2] = (byte)((value >> 8) & 255U);
+        this.buf[this.pos + 3] = (byte)(value & 255U);
+        this.pos = this.pos + 4;
+    }
+
+    public void WriteRawBytes(byte[] src, int offset, int count) {
+        if (count <= 0) { return; }
+        this.EnsureCap(count);
+        Array.Copy(src, offset, this.buf, this.pos, count);
+        this.pos = this.pos + count;
+    }
+
+    public byte[] ToArray() {
+        this.AlignToByte();
+        byte[] result = new byte[this.pos];
+        if (this.pos > 0) {
+            Array.Copy(this.buf, 0, result, 0, this.pos);
+        }
+        return result;
+    }
+}
+
+// Pure-Zan RFC 1951 DEFLATE compressor, RFC 1950 zlib wrapper, RFC 1952 gzip wrapper,
+// plus Adler-32 and IEEE 802.3 CRC-32 checksums. Zero external C dependencies.
+public class Deflate {
+    public const int DefaultLevel = 6;
+    public const int MaxStoredBlockSize = 65535;
+    private const int WindowSize = 32768;
+    private const int WindowMask = 32767;
+    private const int HashSize = 32768;
+    private const int HashMask = 32767;
+    private const int MinMatch = 3;
+    private const int MaxMatch = 258;
+
+    private static uint[] crc32Table = null;
+    private static uint[] fixedLitCode = null;
+    private static int[] fixedLitBits = null;
+    private static uint[] fixedDistCode = null;
+    private static int[] lenToSym = null;
+    private static int[] lenSymBase = null;
+    private static int[] lenSymExtra = null;
+    private static int[] distSymBase = null;
+    private static int[] distSymExtra = null;
+
+    // ---- Checksums ----
+
+    // Computes RFC 1950 Adler-32 checksum over the entire array.
+    public static uint Adler32(byte[] data) {
+        if (data == null || data.Length == 0) { return 1U; }
+        return Deflate.UpdateAdler32(1U, data, 0, data.Length);
+    }
+
+    // Computes RFC 1950 Adler-32 checksum over data[offset..offset+count).
+    public static uint Adler32(byte[] data, int offset, int count) {
+        return Deflate.UpdateAdler32(1U, data, offset, count);
+    }
+
+    // Incrementally updates an Adler-32 checksum (pass 1U as initial seed).
+    public static uint UpdateAdler32(uint seed, byte[] data, int offset, int count) {
+        if (data == null || count <= 0) { return seed; }
+        if (offset < 0 || offset > data.Length || count > data.Length - offset) {
+            throw new ArgumentOutOfRangeException("count");
+        }
+        uint s1 = seed & 65535U;
+        uint s2 = (seed >> 16) & 65535U;
+        int pos = offset;
+        int rem = count;
+        // 5552 is the largest run length guaranteeing s2 stays below 2^32 before modulo.
+        while (rem > 0) {
+            int chunk = rem > 5552 ? 5552 : rem;
+            int chunkEnd = pos + chunk;
+            while (pos < chunkEnd) {
+                s1 = s1 + (uint)(data[pos] & 255);
+                s2 = s2 + s1;
+                pos = pos + 1;
+            }
+            s1 = s1 % 65521U;
+            s2 = s2 % 65521U;
+            rem = rem - chunk;
+        }
+        return (s2 << 16) | s1;
+    }
+
+    private static uint[] GetCrc32Table() {
+        uint[] cached = Deflate.crc32Table;
+        if (cached != null) { return cached; }
+        uint[] tbl = new uint[256];
+        for (uint i = 0U; i < 256U; i = i + 1U) {
+            uint c = i;
+            for (int k = 0; k < 8; k = k + 1) {
+                if ((c & 1U) != 0U) {
+                    c = 0xEDB88320U ^ (c >> 1);
+                } else {
+                    c = c >> 1;
+                }
+            }
+            tbl[(int)i] = c;
+        }
+        Deflate.crc32Table = tbl;
+        return tbl;
+    }
+
+    // Computes IEEE 802.3 / RFC 1952 CRC-32 over the entire array.
+    public static uint Crc32(byte[] data) {
+        if (data == null || data.Length == 0) { return 0U; }
+        return Deflate.UpdateCrc32(0U, data, 0, data.Length);
+    }
+
+    // Computes IEEE 802.3 / RFC 1952 CRC-32 over data[offset..offset+count).
+    public static uint Crc32(byte[] data, int offset, int count) {
+        return Deflate.UpdateCrc32(0U, data, offset, count);
+    }
+
+    // Incrementally updates an IEEE 802.3 CRC-32 (pass 0U as initial seed).
+    public static uint UpdateCrc32(uint seed, byte[] data, int offset, int count) {
+        if (data == null || count <= 0) { return seed; }
+        if (offset < 0 || offset > data.Length || count > data.Length - offset) {
+            throw new ArgumentOutOfRangeException("count");
+        }
+        uint[] tbl = Deflate.GetCrc32Table();
+        uint crc = ~seed;
+        int end = offset + count;
+        for (int i = offset; i < end; i = i + 1) {
+            uint idx = (crc ^ (uint)(data[i] & 255)) & 255U;
+            crc = (crc >> 8) ^ tbl[(int)idx];
+        }
+        return ~crc;
+    }
+
+    // ---- Static RFC 1951 encoding tables ----
+
+    private static uint ReverseBits(uint code, int bitLen) {
+        uint rev = 0U;
+        uint v = code;
+        for (int i = 0; i < bitLen; i = i + 1) {
+            rev = (rev << 1) | (v & 1U);
+            v = v >> 1;
+        }
+        return rev;
+    }
+
+    private static void EnsureTables() {
+        if (Deflate.fixedLitCode != null && Deflate.distSymExtra != null) {
+            return;
+        }
+
+        // Fixed Huffman literal/length codes (RFC 1951 Section 3.2.6)
+        uint[] litCodes = new uint[288];
+        int[] litBits = new int[288];
+        for (int sym = 0; sym <= 143; sym = sym + 1) {
+            litCodes[sym] = Deflate.ReverseBits((uint)(48 + sym), 8);
+            litBits[sym] = 8;
+        }
+        for (int sym = 144; sym <= 255; sym = sym + 1) {
+            litCodes[sym] = Deflate.ReverseBits((uint)(400 + (sym - 144)), 9);
+            litBits[sym] = 9;
+        }
+        for (int sym = 256; sym <= 279; sym = sym + 1) {
+            litCodes[sym] = Deflate.ReverseBits((uint)(sym - 256), 7);
+            litBits[sym] = 7;
+        }
+        for (int sym = 280; sym <= 287; sym = sym + 1) {
+            litCodes[sym] = Deflate.ReverseBits((uint)(192 + (sym - 280)), 8);
+            litBits[sym] = 8;
+        }
+
+        // Fixed Huffman 5-bit distance codes (MSB-first -> bit-reversed for LSB writer)
+        uint[] distCodes = new uint[30];
+        for (int d = 0; d < 30; d = d + 1) {
+            distCodes[d] = Deflate.ReverseBits((uint)d, 5);
+        }
+
+        // Length symbol base & extra bits (symbols 257..285 -> indices 0..28)
+        int[] lBase = new int[29];
+        int[] lExtra = new int[29];
+        lBase[0] = 3;   lExtra[0] = 0;
+        lBase[1] = 4;   lExtra[1] = 0;
+        lBase[2] = 5;   lExtra[2] = 0;
+        lBase[3] = 6;   lExtra[3] = 0;
+        lBase[4] = 7;   lExtra[4] = 0;
+        lBase[5] = 8;   lExtra[5] = 0;
+        lBase[6] = 9;   lExtra[6] = 0;
+        lBase[7] = 10;  lExtra[7] = 0;
+        lBase[8] = 11;  lExtra[8] = 1;
+        lBase[9] = 13;  lExtra[9] = 1;
+        lBase[10] = 15; lExtra[10] = 1;
+        lBase[11] = 17; lExtra[11] = 1;
+        lBase[12] = 19; lExtra[12] = 2;
+        lBase[13] = 23; lExtra[13] = 2;
+        lBase[14] = 27; lExtra[14] = 2;
+        lBase[15] = 31; lExtra[15] = 2;
+        lBase[16] = 35; lExtra[16] = 3;
+        lBase[17] = 43; lExtra[17] = 3;
+        lBase[18] = 51; lExtra[18] = 3;
+        lBase[19] = 59; lExtra[19] = 3;
+        lBase[20] = 67; lExtra[20] = 4;
+        lBase[21] = 83; lExtra[21] = 4;
+        lBase[22] = 99; lExtra[22] = 4;
+        lBase[23] = 115; lExtra[23] = 4;
+        lBase[24] = 131; lExtra[24] = 5;
+        lBase[25] = 163; lExtra[25] = 5;
+        lBase[26] = 195; lExtra[26] = 5;
+        lBase[27] = 227; lExtra[27] = 5;
+        lBase[28] = 258; lExtra[28] = 0;
+
+        int[] lMap = new int[259];
+        for (int idx = 0; idx < 28; idx = idx + 1) {
+            int span = 1 << lExtra[idx];
+            int lo = lBase[idx];
+            int hi = lo + span;
+            if (hi > 258) { hi = 258; }
+            for (int len = lo; len < hi; len = len + 1) {
+                lMap[len] = idx;
+            }
+        }
+        lMap[258] = 28;
+
+        // Distance symbol base & extra bits (symbols 0..29)
+        int[] dBase = new int[30];
+        int[] dExtra = new int[30];
+        dBase[0] = 1;      dExtra[0] = 0;
+        dBase[1] = 2;      dExtra[1] = 0;
+        dBase[2] = 3;      dExtra[2] = 0;
+        dBase[3] = 4;      dExtra[3] = 0;
+        dBase[4] = 5;      dExtra[4] = 1;
+        dBase[5] = 7;      dExtra[5] = 1;
+        dBase[6] = 9;      dExtra[6] = 2;
+        dBase[7] = 13;     dExtra[7] = 2;
+        dBase[8] = 17;     dExtra[8] = 3;
+        dBase[9] = 25;     dExtra[9] = 3;
+        dBase[10] = 33;    dExtra[10] = 4;
+        dBase[11] = 49;    dExtra[11] = 4;
+        dBase[12] = 65;    dExtra[12] = 5;
+        dBase[13] = 97;    dExtra[13] = 5;
+        dBase[14] = 129;   dExtra[14] = 6;
+        dBase[15] = 193;   dExtra[15] = 6;
+        dBase[16] = 257;   dExtra[16] = 7;
+        dBase[17] = 385;   dExtra[17] = 7;
+        dBase[18] = 513;   dExtra[18] = 8;
+        dBase[19] = 769;   dExtra[19] = 8;
+        dBase[20] = 1025;  dExtra[20] = 9;
+        dBase[21] = 1537;  dExtra[21] = 9;
+        dBase[22] = 2049;  dExtra[22] = 10;
+        dBase[23] = 3073;  dExtra[23] = 10;
+        dBase[24] = 4097;  dExtra[24] = 11;
+        dBase[25] = 6145;  dExtra[25] = 11;
+        dBase[26] = 8193;  dExtra[26] = 12;
+        dBase[27] = 12289; dExtra[27] = 12;
+        dBase[28] = 16385; dExtra[28] = 13;
+        dBase[29] = 24577; dExtra[29] = 13;
+
+        Deflate.fixedLitBits = litBits;
+        Deflate.fixedDistCode = distCodes;
+        Deflate.lenToSym = lMap;
+        Deflate.lenSymBase = lBase;
+        Deflate.lenSymExtra = lExtra;
+        Deflate.distSymBase = dBase;
+        Deflate.distSymExtra = dExtra;
+        Deflate.fixedLitCode = litCodes;
+    }
+
+    // Maps match distance (1..32768) to RFC 1951 distance symbol (0..29) in O(1).
+    private static int DistanceToSymbol(int dist) {
+        if (dist <= 4) { return dist - 1; }
+        int d = dist - 1;
+        int msb = 0;
+        int t = d;
+        if ((t & 0xFF00) != 0) { msb = msb + 8; t = t >> 8; }
+        if ((t & 0x00F0) != 0) { msb = msb + 4; t = t >> 4; }
+        if ((t & 0x000C) != 0) { msb = msb + 2; t = t >> 2; }
+        if ((t & 0x0002) != 0) { msb = msb + 1; }
+        int secondBit = (d >> (msb - 1)) & 1;
+        return (msb << 1) + secondBit;
+    }
+
+    // ---- Public compression entry points ----
+
+    // Compresses data into an RFC 1951 raw DEFLATE stream at DefaultLevel (6).
+    public static byte[] CompressRaw(byte[] data) {
+        int len = data != null ? data.Length : 0;
+        return Deflate.CompressRaw(data, 0, len, Deflate.DefaultLevel);
+    }
+
+    // Compresses data[offset..offset+count) into an RFC 1951 raw DEFLATE stream.
+    // level: 0 = stored (uncompressed), 1..9 = LZ77 + fixed Huffman with stored fallback.
+    public static byte[] CompressRaw(byte[] data, int offset, int count, int level) {
+        Deflate.ValidateSlice(data, offset, count);
+        int clampedLevel = Deflate.ClampLevel(level);
+        Deflate.EnsureTables();
+
+        int initCap = count > 32 ? (count / 2) + 32 : 64;
+        DeflateBitWriter bw = new DeflateBitWriter(initCap);
+        Deflate.WriteRawDeflateTo(bw, data, offset, count, clampedLevel);
+        return bw.ToArray();
+    }
+
+    // Compresses data into an RFC 1950 zlib stream (2-byte header + raw DEFLATE + Adler-32).
+    public static byte[] CompressZlib(byte[] data) {
+        int len = data != null ? data.Length : 0;
+        return Deflate.CompressZlib(data, 0, len, Deflate.DefaultLevel);
+    }
+
+    // Compresses data[offset..offset+count) into an RFC 1950 zlib stream.
+    public static byte[] CompressZlib(byte[] data, int offset, int count, int level) {
+        Deflate.ValidateSlice(data, offset, count);
+        int clampedLevel = Deflate.ClampLevel(level);
+        Deflate.EnsureTables();
+
+        int initCap = count > 32 ? (count / 2) + 40 : 64;
+        DeflateBitWriter bw = new DeflateBitWriter(initCap);
+
+        // RFC 1950 header: CMF = 0x78 (DEFLATE, 32 KiB window), FLG with FCHECK.
+        int cmf = 120; // 0x78
+        int flevel = 2;
+        if (clampedLevel <= 1) { flevel = 0; }
+        else if (clampedLevel <= 5) { flevel = 1; }
+        else if (clampedLevel == 6) { flevel = 2; }
+        else { flevel = 3; }
+
+        int flg = flevel << 6;
+        int rem = ((cmf << 8) | flg) % 31;
+        if (rem != 0) {
+            flg = flg | (31 - rem);
+        }
+        bw.WriteByteAligned((byte)cmf);
+        bw.WriteByteAligned((byte)flg);
+
+        Deflate.WriteRawDeflateTo(bw, data, offset, count, clampedLevel);
+        bw.AlignToByte();
+
+        uint adler = Deflate.Adler32(data, offset, count);
+        bw.WriteUInt32BE(adler);
+        return bw.ToArray();
+    }
+
+    // Compresses data into an RFC 1952 gzip stream (10-byte header + raw DEFLATE + CRC-32 + ISIZE).
+    public static byte[] CompressGzip(byte[] data) {
+        int len = data != null ? data.Length : 0;
+        return Deflate.CompressGzip(data, 0, len, Deflate.DefaultLevel);
+    }
+
+    // Compresses data[offset..offset+count) into an RFC 1952 gzip stream.
+    public static byte[] CompressGzip(byte[] data, int offset, int count, int level) {
+        Deflate.ValidateSlice(data, offset, count);
+        int clampedLevel = Deflate.ClampLevel(level);
+        Deflate.EnsureTables();
+
+        int initCap = count > 32 ? (count / 2) + 48 : 64;
+        DeflateBitWriter bw = new DeflateBitWriter(initCap);
+
+        // RFC 1952 10-byte header
+        bw.WriteByteAligned((byte)31);  // ID1 = 0x1F
+        bw.WriteByteAligned((byte)139); // ID2 = 0x8B
+        bw.WriteByteAligned((byte)8);   // CM  = 8 (DEFLATE)
+        bw.WriteByteAligned((byte)0);   // FLG = 0
+        bw.WriteUInt32LE(0U);           // MTIME = 0 (deterministic)
+        byte xfl = (byte)0;
+        if (clampedLevel >= 8) { xfl = (byte)2; }
+        else if (clampedLevel <= 2) { xfl = (byte)4; }
+        bw.WriteByteAligned(xfl);       // XFL
+        bw.WriteByteAligned((byte)255); // OS = 255 (unknown)
+
+        Deflate.WriteRawDeflateTo(bw, data, offset, count, clampedLevel);
+        bw.AlignToByte();
+
+        uint crc = Deflate.Crc32(data, offset, count);
+        bw.WriteUInt32LE(crc);
+        bw.WriteUInt32LE((uint)count);
+        return bw.ToArray();
+    }
+
+    private static void ValidateSlice(byte[] data, int offset, int count) {
+        if (count == 0) {
+            if (data != null && (offset < 0 || offset > data.Length)) {
+                throw new ArgumentOutOfRangeException("offset");
+            }
+            return;
+        }
+        if (data == null) {
+            throw new ArgumentNullException("data");
+        }
+        if (offset < 0 || count < 0 || offset > data.Length || count > data.Length - offset) {
+            throw new ArgumentOutOfRangeException("count");
+        }
+    }
+
+    private static int ClampLevel(int level) {
+        if (level < 0) { return 0; }
+        if (level > 9) { return 9; }
+        return level;
+    }
+
+    // ---- Core RFC 1951 block encoder ----
+
+    private static void EmitStoredBlock(DeflateBitWriter bw, byte[] data, int absOffset, int blockLen, bool isFinal) {
+        uint hdr = isFinal ? 1U : 0U; // BFINAL | (BTYPE=00 << 1)
+        bw.WriteBits(hdr, 3);
+        bw.AlignToByte();
+        bw.WriteUInt16LE(blockLen);
+        bw.WriteUInt16LE(65535 - blockLen);
+        if (blockLen > 0) {
+            bw.WriteRawBytes(data, absOffset, blockLen);
+        }
+    }
+
+    private static void WriteStoredOnly(DeflateBitWriter bw, byte[] data, int offset, int count) {
+        if (count == 0) {
+            Deflate.EmitStoredBlock(bw, data, offset, 0, true);
+            return;
+        }
+        int pos = 0;
+        while (pos < count) {
+            int rem = count - pos;
+            int blockLen = rem > Deflate.MaxStoredBlockSize ? Deflate.MaxStoredBlockSize : rem;
+            bool isFinal = (pos + blockLen) >= count;
+            Deflate.EmitStoredBlock(bw, data, offset + pos, blockLen, isFinal);
+            pos = pos + blockLen;
+        }
+    }
+
+    private static int Hash3(byte[] data, int absPos) {
+        uint v = ((uint)(data[absPos] & 255) << 16)
+               | ((uint)(data[absPos + 1] & 255) << 8)
+               | (uint)(data[absPos + 2] & 255);
+        return (int)(((v * 0x1E35A7BDU) >> 17) & (uint)Deflate.HashMask);
+    }
+
+    private static void InsertHash(byte[] data, int baseOff, int relPos, int[] head, int[] prev) {
+        int h = Deflate.Hash3(data, baseOff + relPos);
+        prev[relPos & Deflate.WindowMask] = head[h];
+        head[h] = relPos;
+    }
+
+    // Searches hash chain for longest match at relPos within [relPos - WindowSize, relPos).
+    // Returns match length (>= MinMatch) and writes distance into bestDist; returns 0 if none found.
+    private static int FindBestMatch(
+        byte[] data,
+        int baseOff,
+        int relPos,
+        int blockEnd,
+        int[] head,
+        int[] prev,
+        int maxChain,
+        int niceLen,
+        out int bestDist
+    ) {
+        bestDist = 0;
+        int avail = blockEnd - relPos;
+        if (avail < Deflate.MinMatch) { return 0; }
+        int maxLen = avail > Deflate.MaxMatch ? Deflate.MaxMatch : avail;
+        if (niceLen > maxLen) { niceLen = maxLen; }
+
+        int curAbs = baseOff + relPos;
+        byte b0 = data[curAbs];
+        byte b1 = data[curAbs + 1];
+        byte b2 = data[curAbs + 2];
+
+        int h = Deflate.Hash3(data, curAbs);
+        int cand = head[h];
+        int minAllowed = relPos - Deflate.WindowSize;
+        if (minAllowed < 0) { minAllowed = 0; }
+
+        int bestLen = Deflate.MinMatch - 1;
+        int steps = 0;
+        byte bestEndByte = data[curAbs + bestLen];
+
+        while (cand >= minAllowed && cand < relPos && steps < maxChain) {
+            int candAbs = baseOff + cand;
+            // Quick filter: compare end byte of current best length first, then first 3 bytes.
+            if (data[candAbs + bestLen] == bestEndByte &&
+                data[candAbs] == b0 &&
+                data[candAbs + 1] == b1 &&
+                data[candAbs + 2] == b2) {
+                int len = 3;
+                while (len < maxLen && data[candAbs + len] == data[curAbs + len]) {
+                    len = len + 1;
+                }
+                if (len > bestLen) {
+                    bestLen = len;
+                    bestDist = relPos - cand;
+                    if (bestLen >= maxLen || bestLen >= niceLen) { break; }
+                    bestEndByte = data[curAbs + bestLen];
+                }
+            }
+            int nextCand = prev[cand & Deflate.WindowMask];
+            if (nextCand >= cand) { break; } // Prevent wrap-around cycle on overwritten slots
+            cand = nextCand;
+            steps = steps + 1;
+        }
+        return bestLen >= Deflate.MinMatch ? bestLen : 0;
+    }
+
+    private static void ConfigureLevel(int level, out int maxChain, out int niceLen, out bool useLazy, out int maxInsertLen) {
+        if (level == 1) { maxChain = 4; niceLen = 16; useLazy = false; maxInsertLen = 8; }
+        else if (level == 2) { maxChain = 8; niceLen = 32; useLazy = false; maxInsertLen = 16; }
+        else if (level == 3) { maxChain = 16; niceLen = 64; useLazy = false; maxInsertLen = 32; }
+        else if (level == 4) { maxChain = 16; niceLen = 64; useLazy = true; maxInsertLen = 64; }
+        else if (level == 5) { maxChain = 32; niceLen = 96; useLazy = true; maxInsertLen = 128; }
+        else if (level == 6) { maxChain = 64; niceLen = 128; useLazy = true; maxInsertLen = 258; }
+        else if (level == 7) { maxChain = 128; niceLen = 192; useLazy = true; maxInsertLen = 258; }
+        else if (level == 8) { maxChain = 192; niceLen = 258; useLazy = true; maxInsertLen = 258; }
+        else { maxChain = 256; niceLen = 258; useLazy = true; maxInsertLen = 258; }
+    }
+
+    private static void EmitFixedHuffmanBlock(
+        DeflateBitWriter bw,
+        int[] tokLitLen,
+        int[] tokDist,
+        int tokCount,
+        bool isFinal
+    ) {
+        uint hdr = isFinal ? 3U : 2U; // BFINAL | (BTYPE=01 << 1)
+        bw.WriteBits(hdr, 3);
+
+        uint[] litCode = Deflate.fixedLitCode;
+        int[] litBits = Deflate.fixedLitBits;
+        uint[] distCode = Deflate.fixedDistCode;
+        int[] lMap = Deflate.lenToSym;
+        int[] lBase = Deflate.lenSymBase;
+        int[] lExtra = Deflate.lenSymExtra;
+        int[] dBase = Deflate.distSymBase;
+        int[] dExtra = Deflate.distSymExtra;
+
+        for (int i = 0; i < tokCount; i = i + 1) {
+            int dist = tokDist[i];
+            if (dist == 0) {
+                int lit = tokLitLen[i];
+                bw.WriteBits(litCode[lit], litBits[lit]);
+            } else {
+                int matchLen = tokLitLen[i];
+                int lIdx = lMap[matchLen];
+                int lSym = 257 + lIdx;
+                bw.WriteBits(litCode[lSym], litBits[lSym]);
+                int lex = lExtra[lIdx];
+                if (lex > 0) {
+                    bw.WriteBits((uint)(matchLen - lBase[lIdx]), lex);
+                }
+                int dSym = Deflate.DistanceToSymbol(dist);
+                bw.WriteBits(distCode[dSym], 5);
+                int dex = dExtra[dSym];
+                if (dex > 0) {
+                    bw.WriteBits((uint)(dist - dBase[dSym]), dex);
+                }
+            }
+        }
+
+        // End-of-block symbol 256
+        bw.WriteBits(litCode[256], litBits[256]);
+    }
+
+    private static void WriteRawDeflateTo(DeflateBitWriter bw, byte[] data, int offset, int count, int level) {
+        if (level == 0) {
+            Deflate.WriteStoredOnly(bw, data, offset, count);
+            return;
+        }
+        if (count == 0) {
+            // Canonical 2-byte empty fixed Huffman block (0x03, 0x00)
+            bw.WriteBits(3U, 3);
+            bw.WriteBits(Deflate.fixedLitCode[256], Deflate.fixedLitBits[256]);
+            return;
+        }
+
+        int maxChain;
+        int niceLen;
+        bool useLazy;
+        int maxInsertLen;
+        Deflate.ConfigureLevel(level, out maxChain, out niceLen, out useLazy, out maxInsertLen);
+
+        int[] head = new int[Deflate.HashSize];
+        for (int i = 0; i < Deflate.HashSize; i = i + 1) { head[i] = -1; }
+        int[] prev = new int[Deflate.WindowSize];
+        for (int i = 0; i < Deflate.WindowSize; i = i + 1) { prev[i] = -1; }
+
+        int[] tokLitLen = new int[Deflate.MaxStoredBlockSize];
+        int[] tokDist = new int[Deflate.MaxStoredBlockSize];
+
+        int[] litBits = Deflate.fixedLitBits;
+        int[] lMap = Deflate.lenToSym;
+        int[] lExtra = Deflate.lenSymExtra;
+        int[] dExtra = Deflate.distSymExtra;
+
+        int blockStart = 0;
+        while (blockStart < count) {
+            int rem = count - blockStart;
+            int blockLen = rem > Deflate.MaxStoredBlockSize ? Deflate.MaxStoredBlockSize : rem;
+            int blockEnd = blockStart + blockLen;
+            bool isFinal = blockEnd >= count;
+
+            int tokCount = 0;
+            long fixedBits = 10L; // 3-bit block header + 7-bit EOB symbol 256
+            int pos = blockStart;
+
+            while (pos < blockEnd) {
+                int matchDist = 0;
+                int matchLen = 0;
+                if (blockEnd - pos >= Deflate.MinMatch) {
+                    matchLen = Deflate.FindBestMatch(
+                        data, offset, pos, blockEnd, head, prev, maxChain, niceLen, out matchDist
+                    );
+                }
+
+                // Lazy evaluation: check whether pos + 1 yields a strictly better match.
+                if (useLazy && matchLen >= Deflate.MinMatch && matchLen < niceLen && (blockEnd - (pos + 1)) >= Deflate.MinMatch) {
+                    Deflate.InsertHash(data, offset, pos, head, prev);
+                    int nextDist = 0;
+                    int nextLen = Deflate.FindBestMatch(
+                        data, offset, pos + 1, blockEnd, head, prev, maxChain >> 1, niceLen, out nextDist
+                    );
+                    if (nextLen > matchLen + 1 || (nextLen > matchLen && nextDist < matchDist)) {
+                        int lit = data[offset + pos] & 255;
+                        tokLitLen[tokCount] = lit;
+                        tokDist[tokCount] = 0;
+                        tokCount = tokCount + 1;
+                        fixedBits = fixedBits + (long)litBits[lit];
+                        pos = pos + 1;
+                        matchLen = nextLen;
+                        matchDist = nextDist;
+                    } else {
+                        // Commit original match starting at pos (pos was already inserted above).
+                        tokLitLen[tokCount] = matchLen;
+                        tokDist[tokCount] = matchDist;
+                        tokCount = tokCount + 1;
+                        int lIdx = lMap[matchLen];
+                        int dSym = Deflate.DistanceToSymbol(matchDist);
+                        fixedBits = fixedBits + (long)(litBits[257 + lIdx] + lExtra[lIdx] + 5 + dExtra[dSym]);
+
+                        int advanceLimit = matchLen <= maxInsertLen ? matchLen : 1;
+                        for (int k = 1; k < advanceLimit; k = k + 1) {
+                            if (pos + k + Deflate.MinMatch <= count) {
+                                Deflate.InsertHash(data, offset, pos + k, head, prev);
+                            }
+                        }
+                        pos = pos + matchLen;
+                        continue;
+                    }
+                }
+
+                if (matchLen >= Deflate.MinMatch) {
+                    tokLitLen[tokCount] = matchLen;
+                    tokDist[tokCount] = matchDist;
+                    tokCount = tokCount + 1;
+                    int lIdx = lMap[matchLen];
+                    int dSym = Deflate.DistanceToSymbol(matchDist);
+                    fixedBits = fixedBits + (long)(litBits[257 + lIdx] + lExtra[lIdx] + 5 + dExtra[dSym]);
+
+                    int advanceLimit = matchLen <= maxInsertLen ? matchLen : 1;
+                    for (int k = 0; k < advanceLimit; k = k + 1) {
+                        if (pos + k + Deflate.MinMatch <= count) {
+                            Deflate.InsertHash(data, offset, pos + k, head, prev);
+                        }
+                    }
+                    pos = pos + matchLen;
+                } else {
+                    if (pos + Deflate.MinMatch <= count) {
+                        Deflate.InsertHash(data, offset, pos, head, prev);
+                    }
+                    int lit = data[offset + pos] & 255;
+                    tokLitLen[tokCount] = lit;
+                    tokDist[tokCount] = 0;
+                    tokCount = tokCount + 1;
+                    fixedBits = fixedBits + (long)litBits[lit];
+                    pos = pos + 1;
+                }
+            }
+
+            // Compare exact bit cost of fixed Huffman vs stored block (including alignment padding).
+            int padBits = (8 - ((bw.PendingBits() + 3) & 7)) & 7;
+            long storedBits = 3L + (long)padBits + 32L + ((long)blockLen * 8L);
+            if (fixedBits <= storedBits) {
+                Deflate.EmitFixedHuffmanBlock(bw, tokLitLen, tokDist, tokCount, isFinal);
+            } else {
+                Deflate.EmitStoredBlock(bw, data, offset + blockStart, blockLen, isFinal);
+            }
+
+            blockStart = blockEnd;
+        }
+    }
+}
