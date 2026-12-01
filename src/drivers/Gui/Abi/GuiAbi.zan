@@ -82,10 +82,15 @@ public static class GuiAbi {
     private static List<nint> cleanupCallbacks = null;
     private static bool gpuCleanupHookBound = false;
     private static ulong serialCounter = 0UL;
+    private static int touchMode = 0;
+    private static nint backendCpuStr = (nint)0;
+    private static nint backendGlStr = (nint)0;
+    private static nint memReportBuf = (nint)0;
+    private static int memReportCap = 0;
 
     // ---- Atomic Spinlock & Lazy Initialization ----
 
-    private static void AcquireLock() {
+    internal static void AcquireLock() {
         while (true) {
             if (Atomic.Load(ref GuiAbi.stateLock, MemoryOrder.Relaxed) == 0 &&
                 Atomic.CompareExchangeBool(ref GuiAbi.stateLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
@@ -95,12 +100,12 @@ public static class GuiAbi {
         }
     }
 
-    private static void ReleaseLock() {
+    internal static void ReleaseLock() {
         Atomic.Store(ref GuiAbi.stateLock, 0, MemoryOrder.Release);
     }
 
     // Must be called while holding stateLock.
-    private static GuiHost EnsureHostLocked() {
+    internal static GuiHost EnsureHostLocked() {
         if (GuiAbi.host == null || GuiAbi.host.IsDisposed) {
             GuiAbi.host = new GuiHost(false);
             GuiAbi.gpuCleanupHookBound = false;
@@ -115,7 +120,7 @@ public static class GuiAbi {
     }
 
     // Must be called while holding stateLock.
-    private static void BindGpuCleanupHookLocked(GuiHost h) {
+    internal static void BindGpuCleanupHookLocked(GuiHost h) {
         if (GuiAbi.gpuCleanupHookBound || h == null || !h.IsGpuActive) {
             return;
         }
@@ -124,7 +129,7 @@ public static class GuiAbi {
         }
     }
 
-    private static void InvokeNativeCleanupCallbacks(int surfaceId) {
+    internal static void InvokeNativeCleanupCallbacks(int surfaceId) {
         List<nint> cbs = GuiAbi.cleanupCallbacks;
         if (cbs == null || cbs.Count == 0) {
             return;
@@ -139,31 +144,31 @@ public static class GuiAbi {
 
     // ---- Layout & Marshaling Helpers ----
 
-    private static int BitmapStructSize() {
+    internal static int BitmapStructSize() {
         return sizeof(nint) == 8 ? 32 : 24;
     }
 
-    private static int BitmapOffWidth() {
+    internal static int BitmapOffWidth() {
         return sizeof(nint);
     }
 
-    private static int BitmapOffHeight() {
+    internal static int BitmapOffHeight() {
         return sizeof(nint) + 4;
     }
 
-    private static int BitmapOffStride() {
+    internal static int BitmapOffStride() {
         return sizeof(nint) + 8;
     }
 
-    private static int BitmapOffSerial() {
+    internal static int BitmapOffSerial() {
         return sizeof(nint) == 8 ? 24 : 16;
     }
 
-    private static int GpuFrameOffEpoch() {
+    internal static int GpuFrameOffEpoch() {
         return sizeof(nint) == 8 ? 40 : 32;
     }
 
-    private static string ReadCString(nint ptr, int maxLen) {
+    internal static string ReadCString(nint ptr, int maxLen) {
         if (ptr == (nint)0) {
             return null;
         }
@@ -175,6 +180,99 @@ public static class GuiAbi {
             return "";
         }
         return NativeMemory.GetString(ptr, 0, len);
+    }
+
+    internal static nint AllocStaticCString(string text) {
+        if (text == null) {
+            text = "";
+        }
+        int len = text.Length;
+        nint ptr = NativeMemory.Alloc(len + 1);
+        if (ptr == (nint)0) {
+            return (nint)0;
+        }
+        for (int i = 0; i < len; i = i + 1) {
+            Marshal.WriteByte(ptr, i, (byte)(text[i] & 255));
+        }
+        Marshal.WriteByte(ptr, len, (byte)0);
+        return ptr;
+    }
+
+    internal static nint WriteMemReportLocked(string text) {
+        if (text == null) {
+            text = "";
+        }
+        int need = text.Length + 1;
+        if (GuiAbi.memReportBuf == (nint)0 || need > GuiAbi.memReportCap) {
+            if (GuiAbi.memReportBuf != (nint)0) {
+                NativeMemory.Free(GuiAbi.memReportBuf);
+                GuiAbi.memReportBuf = (nint)0;
+                GuiAbi.memReportCap = 0;
+            }
+            int cap = need < 256 ? 256 : need;
+            nint buf = NativeMemory.Alloc(cap);
+            if (buf == (nint)0) {
+                return (nint)0;
+            }
+            GuiAbi.memReportBuf = buf;
+            GuiAbi.memReportCap = cap;
+        }
+        for (int i = 0; i < text.Length; i = i + 1) {
+            Marshal.WriteByte(GuiAbi.memReportBuf, i, (byte)(text[i] & 255));
+        }
+        Marshal.WriteByte(GuiAbi.memReportBuf, text.Length, (byte)0);
+        return GuiAbi.memReportBuf;
+    }
+
+    internal static nint EnsureSurfacePixelMirrorLocked(GuiHost h, int surfaceId) {
+        GuiSurface surface = h.GetSurface(surfaceId);
+        if (surface == null || !surface.IsValid()) {
+            return (nint)0;
+        }
+        h.SyncSurfaceToCpu(surface);
+        int pixelCount = surface.Stride * surface.Height;
+        long byteLenL = (long)pixelCount * 4L;
+        if (pixelCount <= 0 || byteLenL <= 0L || byteLenL > 1073741824L) {
+            return (nint)0;
+        }
+        int byteLen = (int)byteLenL;
+        GuiSurfaceBitmapSlot slot = null;
+        if (!GuiAbi.bitmapSlots.TryGetValue(surfaceId, out slot) || slot == null) {
+            slot = new GuiSurfaceBitmapSlot();
+            GuiAbi.bitmapSlots[surfaceId] = slot;
+        }
+        if (!slot.EnsureCapacity(GuiAbi.BitmapStructSize(), byteLen)) {
+            return (nint)0;
+        }
+        Span<uint> mirror = new Span<uint>(slot.PixelMirrorPtr, pixelCount);
+        uint[] srcPixels = surface.Pixels;
+        for (int i = 0; i < pixelCount; i = i + 1) {
+            mirror[i] = srcPixels[i];
+        }
+        GuiAbi.serialCounter = GuiAbi.serialCounter + 1UL;
+        slot.Width = surface.Width;
+        slot.Height = surface.Height;
+        slot.Stride = surface.Stride;
+        slot.Serial = GuiAbi.serialCounter;
+        Marshal.WriteIntPtr(slot.BitmapPtr, 0, slot.PixelMirrorPtr);
+        Marshal.WriteInt32(slot.BitmapPtr, GuiAbi.BitmapOffWidth(), slot.Width);
+        Marshal.WriteInt32(slot.BitmapPtr, GuiAbi.BitmapOffHeight(), slot.Height);
+        Marshal.WriteInt32(slot.BitmapPtr, GuiAbi.BitmapOffStride(), slot.Stride);
+        Marshal.WriteInt64(slot.BitmapPtr, GuiAbi.BitmapOffSerial(), (long)slot.Serial);
+        return slot.PixelMirrorPtr;
+    }
+
+    internal static void DropBitmapSlotLocked(int surfaceId) {
+        if (GuiAbi.bitmapSlots == null) {
+            return;
+        }
+        GuiSurfaceBitmapSlot slot = null;
+        if (GuiAbi.bitmapSlots.TryGetValue(surfaceId, out slot)) {
+            if (slot != null) {
+                slot.Release();
+            }
+            GuiAbi.bitmapSlots.Remove(surfaceId);
+        }
     }
 
     // Reads a C zan_bitmap* (pixels, width, height, stride-in-pixels, serial) into a managed GuiBitmap.
@@ -224,20 +322,6 @@ public static class GuiAbi {
             return true;
         }
         return aStart < bEnd && bStart < aEnd;
-    }
-
-    // Must be called while holding stateLock.
-    private static void DropBitmapSlotLocked(int surfaceId) {
-        if (GuiAbi.bitmapSlots == null) {
-            return;
-        }
-        GuiSurfaceBitmapSlot slot = null;
-        if (GuiAbi.bitmapSlots.TryGetValue(surfaceId, out slot)) {
-            if (slot != null) {
-                slot.Release();
-            }
-            GuiAbi.bitmapSlots.Remove(surfaceId);
-        }
     }
 
     // ---- Pure-Zan Host Lifecycle Helpers ----
@@ -301,6 +385,19 @@ public static class GuiAbi {
             if (GuiAbi.cleanupCallbacks != null) {
                 GuiAbi.cleanupCallbacks.Clear();
                 GuiAbi.cleanupCallbacks = null;
+            }
+            if (GuiAbi.backendCpuStr != (nint)0) {
+                NativeMemory.Free(GuiAbi.backendCpuStr);
+                GuiAbi.backendCpuStr = (nint)0;
+            }
+            if (GuiAbi.backendGlStr != (nint)0) {
+                NativeMemory.Free(GuiAbi.backendGlStr);
+                GuiAbi.backendGlStr = (nint)0;
+            }
+            if (GuiAbi.memReportBuf != (nint)0) {
+                NativeMemory.Free(GuiAbi.memReportBuf);
+                GuiAbi.memReportBuf = (nint)0;
+                GuiAbi.memReportCap = 0;
             }
             GuiAbi.gpuCleanupHookBound = false;
         } finally {
@@ -841,7 +938,18 @@ public static class GuiAbi {
     }
 
     [Export("zan_gui_draw_text")]
-    public static int DrawText(
+    public static void DrawText(
+        int surfaceId,
+        int x,
+        int y,
+        nint textPtr,
+        int color,
+        int fontSize
+    ) {
+        GuiPlatformAbi.DrawTextStyled(surfaceId, x, y, textPtr, color, fontSize, false, 0);
+    }
+
+    public static int DrawTextWithFont(
         int surfaceId,
         int fontId,
         int x,
@@ -861,5 +969,222 @@ public static class GuiAbi {
         } finally {
             GuiAbi.ReleaseLock();
         }
+    }
+
+    // =========================================================================
+    // Group C: Surface Lifecycle, Pixel Access, Clip Stack & Backend Controls
+    // =========================================================================
+
+    [Export("zan_gui_create_surface")]
+    public static int CreateSurface(int width, int height) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost h = GuiAbi.EnsureHostLocked();
+            return h.CreateSurface(width, height);
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_destroy_surface")]
+    public static int DestroySurface(int id) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost h = GuiAbi.EnsureHostLocked();
+            bool invokeCpuCleanup = !h.IsGpuActive;
+            GuiAbi.DropBitmapSlotLocked(id);
+            GuiDrawAbi.ForgetSurfaceLocked(id);
+            bool destroyed = h.DestroySurface(id);
+            if (destroyed && invokeCpuCleanup) {
+                GuiAbi.InvokeNativeCleanupCallbacks(id);
+            }
+            return destroyed ? 1 : 0;
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_surface_width")]
+    public static int SurfaceWidth(int id) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost h = GuiAbi.EnsureHostLocked();
+            GuiSurface s = h.GetSurface(id);
+            return s != null && s.IsValid() ? s.Width : 0;
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_surface_height")]
+    public static int SurfaceHeight(int id) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost h = GuiAbi.EnsureHostLocked();
+            GuiSurface s = h.GetSurface(id);
+            return s != null && s.IsValid() ? s.Height : 0;
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_surface_painted")]
+    public static int SurfacePainted(int id) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost h = GuiAbi.EnsureHostLocked();
+            GuiSurface s = h.GetSurface(id);
+            return s != null && s.IsValid() && s.Painted ? 1 : 0;
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_surface_release")]
+    public static void SurfaceRelease(int surfaceId, int slot) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost h = GuiAbi.EnsureHostLocked();
+            GuiSurface s = h.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                s.ReleaseSnapshot(slot);
+            }
+            GuiDrawAbi.ReleaseSlotLocked(slot);
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_get_pixels")]
+    public static nint GetPixels(int surfaceId) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost h = GuiAbi.EnsureHostLocked();
+            return GuiAbi.EnsureSurfacePixelMirrorLocked(h, surfaceId);
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_read_pixel")]
+    public static int ReadPixel(int surfaceId, int x, int y) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost h = GuiAbi.EnsureHostLocked();
+            GuiSurface s = h.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) {
+                return 0;
+            }
+            h.SyncSurfaceToCpu(s);
+            return (int)s.GetPixel(x, y);
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_push_clip")]
+    public static void PushClip(int surfaceId, int x, int y, int w, int h) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost hostInst = GuiAbi.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                s.PushClip(x, y, w, h);
+                hostInst.ActiveBackend.SetClip(s, s.ClipX0, s.ClipY0, s.ClipX1, s.ClipY1);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_pop_clip")]
+    public static void PopClip(int surfaceId) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost hostInst = GuiAbi.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                s.PopClip();
+                hostInst.ActiveBackend.SetClip(s, s.ClipX0, s.ClipY0, s.ClipX1, s.ClipY1);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_reset_clip")]
+    public static void ResetClip(int surfaceId) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost hostInst = GuiAbi.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                s.ResetClip();
+                hostInst.ActiveBackend.SetClip(s, s.ClipX0, s.ClipY0, s.ClipX1, s.ClipY1);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_render_backend")]
+    public static nint RenderBackend() {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost h = GuiAbi.EnsureHostLocked();
+            if (h.IsGpuActive) {
+                if (GuiAbi.backendGlStr == (nint)0) {
+                    GuiAbi.backendGlStr = GuiAbi.AllocStaticCString("gl");
+                }
+                return GuiAbi.backendGlStr;
+            }
+            if (GuiAbi.backendCpuStr == (nint)0) {
+                GuiAbi.backendCpuStr = GuiAbi.AllocStaticCString("cpu");
+            }
+            return GuiAbi.backendCpuStr;
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_set_render_backend")]
+    public static int SetRenderBackend(int mode) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost h = GuiAbi.EnsureHostLocked();
+            if (mode == 1 || mode == 2) {
+                bool ok = h.EnableGpu();
+                if (ok) {
+                    GuiAbi.BindGpuCleanupHookLocked(h);
+                    return 1;
+                }
+                return 0;
+            }
+            h.DisableGpu();
+            GuiAbi.gpuCleanupHookBound = false;
+            return 1;
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_mem_report")]
+    public static nint MemReport() {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost h = GuiAbi.EnsureHostLocked();
+            string report = "gui surf=" + h.SurfaceCount.ToString() +
+                            " win=" + h.WindowCount.ToString() +
+                            " font=" + h.FontCount.ToString() +
+                            " backend=" + (h.IsGpuActive ? "gl" : "cpu");
+            return GuiAbi.WriteMemReportLocked(report);
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_set_touch_mode")]
+    public static void SetTouchMode(int mode) {
+        GuiAbi.touchMode = mode != 0 ? 1 : 0;
     }
 }

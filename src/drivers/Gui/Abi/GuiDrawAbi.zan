@@ -1,0 +1,1231 @@
+// GuiDrawAbi.zan: Complete 2D primitive, batch, blur, snapshot, glass cache,
+// paint-region capture, surface blit/composite, and BMP/ZPX1 dump C ABI bridge
+// for Zan.Drivers.Gui (43 zan_gui_* exports).
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Drivers.Gui.Core;
+
+namespace Zan.Drivers.Gui.Abi;
+
+internal class GuiPaintRegionState {
+    public const int Idle = 0;
+    public const int Drawing = 1;
+    public const int Watching = 2;
+    public const int Sealed = 3;
+
+    public int State;
+    public int Left;
+    public int Top;
+    public int Right;
+    public int Bottom;
+    public uint[] Pixels;
+
+    public GuiPaintRegionState() {
+        this.State = 0;
+        this.Left = 0;
+        this.Top = 0;
+        this.Right = 0;
+        this.Bottom = 0;
+        this.Pixels = null;
+    }
+}
+
+internal class GuiGlassCacheSlot {
+    public bool Valid;
+    public bool Pending;
+    public int SurfaceId;
+    public int X;
+    public int Y;
+    public int W;
+    public int H;
+    public int Radius;
+    public int CornerRadius;
+    public int Corners;
+    public int Fill;
+    public int Sheen;
+    public int SheenColor;
+    public int SheenCap;
+    public int Dirty;
+    public uint[] SrcPixels;
+    public uint[] FinalPixels;
+
+    public GuiGlassCacheSlot() {
+        this.Reset();
+    }
+
+    public void Reset() {
+        this.Valid = false;
+        this.Pending = false;
+        this.SurfaceId = 0;
+        this.X = 0;
+        this.Y = 0;
+        this.W = 0;
+        this.H = 0;
+        this.Radius = 0;
+        this.CornerRadius = 0;
+        this.Corners = 0;
+        this.Fill = 0;
+        this.Sheen = 0;
+        this.SheenColor = 0;
+        this.SheenCap = 0;
+        this.Dirty = 0;
+        this.SrcPixels = null;
+        this.FinalPixels = null;
+    }
+}
+
+public static class GuiDrawAbi {
+    private const int MaxBatchCount = 131072;
+    private const int MaxPolyPoints = 262144;
+    private const int MaxRegionPixels = 65536;
+    private const int MaxPathLen = 4096;
+
+    // Zero-init static state (no static constructor dependency).
+    private static Dictionary<int, GuiPaintRegionState> regions = null;
+    private static Dictionary<int, GuiGlassCacheSlot> glassSlots = null;
+    private static int blurPartialMissCount = 0;
+
+    internal static void ForgetSurfaceLocked(int surfaceId) {
+        if (GuiDrawAbi.regions != null && GuiDrawAbi.regions.ContainsKey(surfaceId)) {
+            GuiDrawAbi.regions.Remove(surfaceId);
+        }
+        if (GuiDrawAbi.glassSlots != null) {
+            List<int> dropKeys = new List<int>();
+            foreach (int k in GuiDrawAbi.glassSlots.Keys) {
+                GuiGlassCacheSlot g = GuiDrawAbi.glassSlots[k];
+                if (g != null && g.SurfaceId == surfaceId) {
+                    dropKeys.Add(k);
+                }
+            }
+            for (int i = 0; i < dropKeys.Count; i = i + 1) {
+                GuiDrawAbi.glassSlots.Remove(dropKeys[i]);
+            }
+        }
+    }
+
+    internal static void ReleaseSlotLocked(int slot) {
+        if (GuiDrawAbi.glassSlots != null && GuiDrawAbi.glassSlots.ContainsKey(slot)) {
+            GuiDrawAbi.glassSlots.Remove(slot);
+        }
+    }
+
+    private static GuiPaintRegionState EnsureRegionLocked(int surfaceId) {
+        if (GuiDrawAbi.regions == null) {
+            GuiDrawAbi.regions = new Dictionary<int, GuiPaintRegionState>();
+        }
+        GuiPaintRegionState st = null;
+        if (!GuiDrawAbi.regions.TryGetValue(surfaceId, out st) || st == null) {
+            st = new GuiPaintRegionState();
+            GuiDrawAbi.regions[surfaceId] = st;
+        }
+        return st;
+    }
+
+    private static GuiGlassCacheSlot EnsureGlassSlotLocked(int slot) {
+        if (GuiDrawAbi.glassSlots == null) {
+            GuiDrawAbi.glassSlots = new Dictionary<int, GuiGlassCacheSlot>();
+        }
+        GuiGlassCacheSlot st = null;
+        if (!GuiDrawAbi.glassSlots.TryGetValue(slot, out st) || st == null) {
+            st = new GuiGlassCacheSlot();
+            GuiDrawAbi.glassSlots[slot] = st;
+        }
+        return st;
+    }
+
+    private static void WriteLe32(byte[] buf, int offset, uint val) {
+        buf[offset] = (byte)(val & 255U);
+        buf[offset + 1] = (byte)((val >> 8) & 255U);
+        buf[offset + 2] = (byte)((val >> 16) & 255U);
+        buf[offset + 3] = (byte)((val >> 24) & 255U);
+    }
+
+    private static void WriteLe16(byte[] buf, int offset, uint val) {
+        buf[offset] = (byte)(val & 255U);
+        buf[offset + 1] = (byte)((val >> 8) & 255U);
+    }
+
+    // =========================================================================
+    // 2D Primitives & Batches (28 exports)
+    // =========================================================================
+
+    [Export("zan_gui_clear_rect")]
+    public static void ClearRect(int surfaceId, int x, int y, int w, int h, int color) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                host.ActiveBackend.ClearRect(s, x, y, w, h, (uint)color);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_fill_rects")]
+    public static void FillRects(int surfaceId, nint dataPtr, int count) {
+        if (dataPtr == (nint)0 || count < 1 || count > GuiDrawAbi.MaxBatchCount) {
+            return;
+        }
+        int totalInts = count * 5;
+        Span<int> data = new Span<int>(dataPtr, totalInts);
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) {
+                return;
+            }
+            IGuiBackend be = host.ActiveBackend;
+            for (int i = 0; i < count; i = i + 1) {
+                int b = i * 5;
+                be.FillRect(s, data[b], data[b + 1], data[b + 2], data[b + 3], (uint)data[b + 4]);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_draw_rect")]
+    public static void DrawRect(int surfaceId, int x, int y, int w, int h, int color, int thickness) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                host.ActiveBackend.DrawRound(s, x, y, w, h, 0, 15, (uint)color, thickness);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_fill_rounded_rect")]
+    public static void FillRoundedRect(int surfaceId, int x, int y, int w, int h, int radius, int color) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                host.ActiveBackend.FillRound(s, x, y, w, h, radius, 15, (uint)color);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_fill_rounded_rect_mask")]
+    public static void FillRoundedRectMask(int surfaceId, int x, int y, int w, int h, int radius, int mask, int color) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                host.ActiveBackend.FillRound(s, x, y, w, h, radius, mask, (uint)color);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_draw_rounded_rect")]
+    public static void DrawRoundedRect(int surfaceId, int x, int y, int w, int h, int radius, int color, int thickness) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                host.ActiveBackend.DrawRound(s, x, y, w, h, radius, 15, (uint)color, thickness);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_draw_rounded_rect_mask")]
+    public static void DrawRoundedRectMask(
+        int surfaceId,
+        int x,
+        int y,
+        int w,
+        int h,
+        int radius,
+        int mask,
+        int color,
+        int thickness
+    ) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                host.ActiveBackend.DrawRound(s, x, y, w, h, radius, mask, (uint)color, thickness);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_surface_rounded_rect")]
+    public static void SurfaceRoundedRect(
+        int surfaceId,
+        int x,
+        int y,
+        int w,
+        int h,
+        int radius,
+        int fill,
+        int border,
+        int thickness
+    ) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                host.ActiveBackend.SurfaceRound(s, x, y, w, h, radius, 15, (uint)fill, (uint)border, thickness);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_surface_rounded_rect_mask")]
+    public static void SurfaceRoundedRectMask(
+        int surfaceId,
+        int x,
+        int y,
+        int w,
+        int h,
+        int radius,
+        int mask,
+        int fill,
+        int border,
+        int thickness
+    ) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                host.ActiveBackend.SurfaceRound(s, x, y, w, h, radius, mask, (uint)fill, (uint)border, thickness);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_shadow_rounded_rect")]
+    public static void ShadowRoundedRect(int surfaceId, int x, int y, int w, int h, int radius, int blur, int color) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                host.ActiveBackend.ShadowRound(s, x, y, w, h, radius, blur, (uint)color);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_fill_vgrad")]
+    public static void FillVGrad(int surfaceId, int x, int y, int w, int h, int colorTop, int colorBottom) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                host.ActiveBackend.FillVGrad(s, x, y, w, h, 0, 15, (uint)colorTop, (uint)colorBottom);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_fill_vgrad_mask")]
+    public static void FillVGradMask(
+        int surfaceId,
+        int x,
+        int y,
+        int w,
+        int h,
+        int radius,
+        int mask,
+        int colorTop,
+        int colorBottom
+    ) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                host.ActiveBackend.FillVGrad(s, x, y, w, h, radius, mask, (uint)colorTop, (uint)colorBottom);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_fill_grad_mask")]
+    public static void FillGradMask(
+        int surfaceId,
+        int x,
+        int y,
+        int w,
+        int h,
+        int radius,
+        int mask,
+        int dir,
+        int colorFrom,
+        int colorVia,
+        int colorTo
+    ) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                host.ActiveBackend.FillGrad(
+                    s, x, y, w, h, radius, mask, dir, (uint)colorFrom, (uint)colorVia, (uint)colorTo
+                );
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_fill_circle")]
+    public static void FillCircle(int surfaceId, int cx, int cy, int radius, int color) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                host.ActiveBackend.FillCircle(s, cx, cy, radius, (uint)color);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_fill_circles")]
+    public static void FillCircles(int surfaceId, nint dataPtr, int count) {
+        if (dataPtr == (nint)0 || count < 1 || count > GuiDrawAbi.MaxBatchCount) {
+            return;
+        }
+        Span<int> data = new Span<int>(dataPtr, count * 4);
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) {
+                return;
+            }
+            IGuiBackend be = host.ActiveBackend;
+            for (int i = 0; i < count; i = i + 1) {
+                int b = i * 4;
+                be.FillCircle(s, data[b], data[b + 1], data[b + 2], (uint)data[b + 3]);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_draw_circle")]
+    public static void DrawCircle(int surfaceId, int cx, int cy, int radius, int color, int thickness) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                host.ActiveBackend.DrawCircle(s, cx, cy, radius, (uint)color, thickness);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_fill_radial")]
+    public static void FillRadial(int surfaceId, int cx, int cy, int radius, int color, int innerAlpha) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                host.ActiveBackend.FillRadial(s, cx, cy, radius, (uint)color, innerAlpha);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_fill_radials")]
+    public static void FillRadials(int surfaceId, nint dataPtr, int count) {
+        if (dataPtr == (nint)0 || count < 1 || count > GuiDrawAbi.MaxBatchCount) {
+            return;
+        }
+        Span<int> data = new Span<int>(dataPtr, count * 5);
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) {
+                return;
+            }
+            IGuiBackend be = host.ActiveBackend;
+            for (int i = 0; i < count; i = i + 1) {
+                int b = i * 5;
+                be.FillRadial(s, data[b], data[b + 1], data[b + 2], (uint)data[b + 3], data[b + 4]);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_fill_sector")]
+    public static void FillSector(
+        int surfaceId,
+        int cx,
+        int cy,
+        int rInner,
+        int rOuter,
+        int a0Deg,
+        int a1Deg,
+        int color
+    ) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                host.ActiveBackend.FillSector(s, cx, cy, rInner, rOuter, a0Deg, a1Deg, (uint)color);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_draw_line")]
+    public static void DrawLine(int surfaceId, int x0, int y0, int x1, int y1, int color, int thickness) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                host.ActiveBackend.DrawLine(s, x0, y0, x1, y1, (uint)color, thickness);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    private static void DispatchPolyline(int surfaceId, nint ptsPtr, int n, int color, int thickness, int fx) {
+        if (ptsPtr == (nint)0 || n < 2 || n > GuiDrawAbi.MaxPolyPoints) {
+            return;
+        }
+        int totalInts = n * 2;
+        int[] pts = new int[totalInts];
+        Span<int> src = new Span<int>(ptsPtr, totalInts);
+        for (int i = 0; i < totalInts; i = i + 1) {
+            pts[i] = src[i];
+        }
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                host.ActiveBackend.Polyline(s, pts, n, (uint)color, thickness, fx);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_draw_polyline")]
+    public static void DrawPolyline(int surfaceId, nint ptsPtr, int n, int color, int thickness) {
+        GuiDrawAbi.DispatchPolyline(surfaceId, ptsPtr, n, color, thickness, 0);
+    }
+
+    [Export("zan_gui_draw_polyline_fx")]
+    public static void DrawPolylineFx(int surfaceId, nint ptsPtr, int n, int color, int thickness) {
+        GuiDrawAbi.DispatchPolyline(surfaceId, ptsPtr, n, color, thickness, 1);
+    }
+
+    private static void DispatchPolybatch(
+        int surfaceId,
+        nint ptsPtr,
+        nint countsPtr,
+        int pathCount,
+        int color,
+        int thickness,
+        int fx
+    ) {
+        if (ptsPtr == (nint)0 || countsPtr == (nint)0 || pathCount < 1 || pathCount > GuiDrawAbi.MaxBatchCount) {
+            return;
+        }
+        int[] counts = new int[pathCount];
+        Span<int> cSpan = new Span<int>(countsPtr, pathCount);
+        int totalPts = 0;
+        for (int i = 0; i < pathCount; i = i + 1) {
+            int c = cSpan[i];
+            if (c < 0 || totalPts + c > GuiDrawAbi.MaxPolyPoints) {
+                return;
+            }
+            counts[i] = c;
+            totalPts = totalPts + c;
+        }
+        int totalInts = totalPts * 2;
+        int[] pts = new int[totalInts];
+        if (totalInts > 0) {
+            Span<int> pSpan = new Span<int>(ptsPtr, totalInts);
+            for (int i = 0; i < totalInts; i = i + 1) {
+                pts[i] = pSpan[i];
+            }
+        }
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                host.ActiveBackend.Polybatch(s, pts, counts, pathCount, (uint)color, thickness, fx);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_draw_polybatch")]
+    public static void DrawPolybatch(
+        int surfaceId,
+        nint ptsPtr,
+        nint countsPtr,
+        int pathCount,
+        int color,
+        int thickness
+    ) {
+        GuiDrawAbi.DispatchPolybatch(surfaceId, ptsPtr, countsPtr, pathCount, color, thickness, 0);
+    }
+
+    [Export("zan_gui_draw_polybatch_fx")]
+    public static void DrawPolybatchFx(
+        int surfaceId,
+        nint ptsPtr,
+        nint countsPtr,
+        int pathCount,
+        int color,
+        int thickness
+    ) {
+        GuiDrawAbi.DispatchPolybatch(surfaceId, ptsPtr, countsPtr, pathCount, color, thickness, 1);
+    }
+
+    [Export("zan_gui_blit_surface")]
+    public static void BlitSurface(
+        int dstId,
+        int srcId,
+        int dstX,
+        int dstY,
+        int srcX,
+        int srcY,
+        int w,
+        int h
+    ) {
+        if (w <= 0 || h <= 0) {
+            return;
+        }
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface dst = host.GetSurface(dstId);
+            GuiSurface src = host.GetSurface(srcId);
+            if (dst == null || src == null || !dst.IsValid() || !src.IsValid()) {
+                return;
+            }
+            host.SyncSurfaceToCpu(src);
+            host.SyncSurfaceToCpu(dst);
+            int sx = srcX;
+            int sy = srcY;
+            int dx = dstX;
+            int dy = dstY;
+            int cw = w;
+            int ch = h;
+            if (sx < 0) { dx = dx - sx; cw = cw + sx; sx = 0; }
+            if (sy < 0) { dy = dy - sy; ch = ch + sy; sy = 0; }
+            if (sx + cw > src.Width) { cw = src.Width - sx; }
+            if (sy + ch > src.Height) { ch = src.Height - sy; }
+            if (dx < dst.ClipX0) { int cut = dst.ClipX0 - dx; dx = dx + cut; sx = sx + cut; cw = cw - cut; }
+            if (dy < dst.ClipY0) { int cut = dst.ClipY0 - dy; dy = dy + cut; sy = sy + cut; ch = ch - cut; }
+            if (dx + cw > dst.ClipX1) { cw = dst.ClipX1 - dx; }
+            if (dy + ch > dst.ClipY1) { ch = dst.ClipY1 - dy; }
+            if (cw <= 0 || ch <= 0) {
+                return;
+            }
+            uint[] sp = src.Pixels;
+            uint[] dp = dst.Pixels;
+            for (int row = 0; row < ch; row = row + 1) {
+                int sRow = (sy + row) * src.Stride + sx;
+                int dRow = (dy + row) * dst.Stride + dx;
+                for (int col = 0; col < cw; col = col + 1) {
+                    dp[dRow + col] = sp[sRow + col];
+                }
+            }
+            dst.MarkDirty(dx, dy, dx + cw, dy + ch);
+            if (host.IsGpuActive && host.GpuBackend != null) {
+                host.GpuBackend.SyncFromCpu(dst);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_composite_surface")]
+    public static void CompositeSurface(
+        int dstId,
+        int srcId,
+        int x,
+        int y,
+        int w,
+        int h,
+        int scalePm,
+        int degTenths,
+        int opacityPm
+    ) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface dst = host.GetSurface(dstId);
+            GuiSurface src = host.GetSurface(srcId);
+            if (dst != null && src != null && dst.IsValid() && src.IsValid()) {
+                host.ActiveBackend.CompositeSurface(dst, src, x, y, w, h, scalePm, degTenths, opacityPm);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_surface_dump")]
+    public static int SurfaceDump(int surfaceId, nint pathPtr) {
+        string path = GuiAbi.ReadCString(pathPtr, GuiDrawAbi.MaxPathLen);
+        if (path == null || path.Length == 0) {
+            return 0;
+        }
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) {
+                return 0;
+            }
+            host.SyncSurfaceToCpu(s);
+            int w = s.Width;
+            int h = s.Height;
+            int strideOut = (w * 3 + 3) & ~3;
+            uint dataSize = (uint)(strideOut * h);
+            uint fileSize = 54U + dataSize;
+            byte[] bmp = new byte[(int)fileSize];
+            bmp[0] = (byte)66; // 'B'
+            bmp[1] = (byte)77; // 'M'
+            GuiDrawAbi.WriteLe32(bmp, 2, fileSize);
+            GuiDrawAbi.WriteLe32(bmp, 10, 54U);
+            GuiDrawAbi.WriteLe32(bmp, 14, 40U);
+            GuiDrawAbi.WriteLe32(bmp, 18, (uint)w);
+            GuiDrawAbi.WriteLe32(bmp, 22, (uint)h);
+            GuiDrawAbi.WriteLe16(bmp, 26, 1U);
+            GuiDrawAbi.WriteLe16(bmp, 28, 24U);
+            GuiDrawAbi.WriteLe32(bmp, 34, dataSize);
+            uint[] px = s.Pixels;
+            for (int y = 0; y < h; y = y + 1) {
+                int srcRow = (h - 1 - y) * s.Stride;
+                int dstRow = 54 + y * strideOut;
+                for (int x = 0; x < w; x = x + 1) {
+                    uint argb = px[srcRow + x];
+                    bmp[dstRow + x * 3] = (byte)(argb & 255U);
+                    bmp[dstRow + x * 3 + 1] = (byte)((argb >> 8) & 255U);
+                    bmp[dstRow + x * 3 + 2] = (byte)((argb >> 16) & 255U);
+                }
+            }
+            try {
+                File.WriteAllBytes(path, bmp);
+                return 1;
+            } catch (Exception) {
+                return 0;
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_write_pixels")]
+    public static int WritePixels(int surfaceId, nint pathPtr, int x, int y, int width, int height) {
+        string path = GuiAbi.ReadCString(pathPtr, GuiDrawAbi.MaxPathLen);
+        if (path == null || path.Length == 0) {
+            return -1;
+        }
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) {
+                return -1;
+            }
+            host.SyncSurfaceToCpu(s);
+            if (x < 0 || y < 0 || width <= 0 || height <= 0 || x > s.Width - width || y > s.Height - height) {
+                return -1;
+            }
+            long totalBytesL = 24L + (long)width * (long)height * 4L;
+            if (totalBytesL <= 0L || totalBytesL > 536870912L) {
+                return -1;
+            }
+            int totalBytes = (int)totalBytesL;
+            byte[] buf = new byte[totalBytes];
+            buf[0] = (byte)90; // 'Z'
+            buf[1] = (byte)80; // 'P'
+            buf[2] = (byte)88; // 'X'
+            buf[3] = (byte)49; // '1'
+            GuiDrawAbi.WriteLe32(buf, 4, (uint)x);
+            GuiDrawAbi.WriteLe32(buf, 8, (uint)y);
+            GuiDrawAbi.WriteLe32(buf, 12, (uint)width);
+            GuiDrawAbi.WriteLe32(buf, 16, (uint)height);
+            GuiDrawAbi.WriteLe32(buf, 20, 4U);
+            int off = 24;
+            uint[] px = s.Pixels;
+            for (int row = 0; row < height; row = row + 1) {
+                int sRow = (y + row) * s.Stride + x;
+                for (int col = 0; col < width; col = col + 1) {
+                    GuiDrawAbi.WriteLe32(buf, off, px[sRow + col]);
+                    off = off + 4;
+                }
+            }
+            try {
+                File.WriteAllBytes(path, buf);
+                return totalBytes;
+            } catch (Exception) {
+                return -2;
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    // =========================================================================
+    // Blur, Snapshot, Glass Cache & Paint Region Capture (15 exports)
+    // =========================================================================
+
+    [Export("zan_gui_blur_rect")]
+    public static void BlurRect(int surfaceId, int x, int y, int w, int h, int radius) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                host.ActiveBackend.Blur(s, x, y, w, h, radius, -1, 1, 0, 0);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_blur_rect_cached")]
+    public static void BlurRectCached(
+        int surfaceId,
+        int x,
+        int y,
+        int w,
+        int h,
+        int radius,
+        int slot,
+        int dirty
+    ) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                host.ActiveBackend.Blur(s, x, y, w, h, radius, slot, dirty, 0, 0);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_blur_round_cached")]
+    public static void BlurRoundCached(
+        int surfaceId,
+        int x,
+        int y,
+        int w,
+        int h,
+        int radius,
+        int slot,
+        int dirty,
+        int cornerRadius,
+        int cornerMask
+    ) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                host.ActiveBackend.Blur(s, x, y, w, h, radius, slot, dirty, cornerRadius, cornerMask);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_blur_partial_miss_take")]
+    public static int BlurPartialMissTake() {
+        GuiAbi.AcquireLock();
+        try {
+            int n = GuiDrawAbi.blurPartialMissCount;
+            GuiDrawAbi.blurPartialMissCount = 0;
+            return n;
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_snapshot_rect")]
+    public static void SnapshotRect(int surfaceId, int x, int y, int w, int h, int slot) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                host.ActiveBackend.Snapshot(s, x, y, w, h, slot);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_snapshot_patch_rect")]
+    public static void SnapshotPatchRect(int surfaceId, int x, int y, int w, int h, int slot) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                host.ActiveBackend.SnapshotPatch(s, x, y, w, h, slot);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_restore_rect")]
+    public static int RestoreRect(int surfaceId, int x, int y, int w, int h, int slot) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) {
+                return 0;
+            }
+            return host.ActiveBackend.Restore(s, x, y, w, h, slot, false) ? 1 : 0;
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_restore_sub_rect")]
+    public static int RestoreSubRect(int surfaceId, int x, int y, int w, int h, int slot) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) {
+                return 0;
+            }
+            return host.ActiveBackend.Restore(s, x, y, w, h, slot, true) ? 1 : 0;
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_glass_begin")]
+    public static int GlassBegin(
+        int surfaceId,
+        int slot,
+        int x,
+        int y,
+        int w,
+        int h,
+        int radius,
+        int cr,
+        int corners,
+        int fill,
+        int sheen,
+        int sheenColor,
+        int sheenCap,
+        int dirty
+    ) {
+        if (slot < 0) {
+            return 0;
+        }
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            if (host.IsGpuActive) {
+                return 0;
+            }
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) {
+                return 0;
+            }
+            GuiGlassCacheSlot c = GuiDrawAbi.EnsureGlassSlotLocked(slot);
+            c.Pending = false;
+            if (w <= 0 || h <= 0 || x < 0 || y < 0 || w > s.Width || h > s.Height ||
+                x > s.Width - w || y > s.Height - h || !s.ClipCovers(x, y, x + w, y + h)) {
+                return 0;
+            }
+            long nL = (long)w * (long)h;
+            if (nL <= 0L || nL > 8388608L) {
+                return 0;
+            }
+            int n = (int)nL;
+            uint[] sp = s.Pixels;
+            bool keyMatches = c.Valid && c.SurfaceId == surfaceId &&
+                              c.SrcPixels != null && c.FinalPixels != null &&
+                              c.SrcPixels.Length == n && c.FinalPixels.Length == n &&
+                              c.X == x && c.Y == y && c.W == w && c.H == h &&
+                              c.Radius == radius && c.CornerRadius == cr && c.Corners == corners &&
+                              c.Fill == fill && c.Sheen == sheen && c.SheenColor == sheenColor &&
+                              c.SheenCap == sheenCap && c.Dirty == dirty;
+            if (keyMatches) {
+                bool pixelsMatch = true;
+                for (int row = 0; row < h && pixelsMatch; row = row + 1) {
+                    int sRow = (y + row) * s.Stride + x;
+                    int cRow = row * w;
+                    for (int col = 0; col < w; col = col + 1) {
+                        if (sp[sRow + col] != c.SrcPixels[cRow + col]) {
+                            pixelsMatch = false;
+                            break;
+                        }
+                    }
+                }
+                if (pixelsMatch) {
+                    for (int row = 0; row < h; row = row + 1) {
+                        int sRow = (y + row) * s.Stride + x;
+                        int cRow = row * w;
+                        for (int col = 0; col < w; col = col + 1) {
+                            sp[sRow + col] = c.FinalPixels[cRow + col];
+                        }
+                    }
+                    s.MarkDirty(x, y, x + w, y + h);
+                    return 1;
+                }
+            }
+            c.Valid = false;
+            if (c.SrcPixels == null || c.SrcPixels.Length != n) {
+                c.SrcPixels = new uint[n];
+                c.FinalPixels = new uint[n];
+            }
+            for (int row = 0; row < h; row = row + 1) {
+                int sRow = (y + row) * s.Stride + x;
+                int cRow = row * w;
+                for (int col = 0; col < w; col = col + 1) {
+                    c.SrcPixels[cRow + col] = sp[sRow + col];
+                }
+            }
+            c.SurfaceId = surfaceId;
+            c.X = x;
+            c.Y = y;
+            c.W = w;
+            c.H = h;
+            c.Radius = radius;
+            c.CornerRadius = cr;
+            c.Corners = corners;
+            c.Fill = fill;
+            c.Sheen = sheen;
+            c.SheenColor = sheenColor;
+            c.SheenCap = sheenCap;
+            c.Dirty = dirty;
+            c.Pending = true;
+            return 0;
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_glass_end")]
+    public static void GlassEnd(int surfaceId, int slot) {
+        if (slot < 0) {
+            return;
+        }
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            if (host.IsGpuActive || GuiDrawAbi.glassSlots == null) {
+                return;
+            }
+            GuiGlassCacheSlot c = null;
+            if (!GuiDrawAbi.glassSlots.TryGetValue(slot, out c) || c == null || !c.Pending || c.SurfaceId != surfaceId) {
+                return;
+            }
+            c.Pending = false;
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s == null || !s.IsValid() || c.FinalPixels == null) {
+                return;
+            }
+            if (c.X > s.Width - c.W || c.Y > s.Height - c.H || !s.ClipCovers(c.X, c.Y, c.X + c.W, c.Y + c.H)) {
+                return;
+            }
+            uint[] sp = s.Pixels;
+            for (int row = 0; row < c.H; row = row + 1) {
+                int sRow = (c.Y + row) * s.Stride + c.X;
+                int cRow = row * c.W;
+                for (int col = 0; col < c.W; col = col + 1) {
+                    c.FinalPixels[cRow + col] = sp[sRow + col];
+                }
+            }
+            c.Valid = true;
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_region_capture")]
+    public static int RegionCapture(
+        int id,
+        int x,
+        int y,
+        int w,
+        int h,
+        nint leftPtr,
+        nint topPtr,
+        nint widthPtr,
+        nint heightPtr
+    ) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            if (host.IsGpuActive) {
+                return 0;
+            }
+            GuiSurface s = host.GetSurface(id);
+            if (s == null || !s.IsValid()) {
+                return 0;
+            }
+            GuiPaintRegionState r = GuiDrawAbi.EnsureRegionLocked(id);
+            r.State = GuiPaintRegionState.Idle;
+            int rw = s.ClipX1 - s.ClipX0;
+            int rh = s.ClipY1 - s.ClipY0;
+            if (rw <= 0 || rh <= 0 || (long)rw * (long)rh > (long)GuiDrawAbi.MaxRegionPixels ||
+                s.ClipX0 < x || s.ClipY0 < y || s.ClipX1 > x + w || s.ClipY1 > y + h) {
+                return 0;
+            }
+            int count = rw * rh;
+            if (r.Pixels == null || r.Pixels.Length < count) {
+                r.Pixels = new uint[count];
+            }
+            r.Left = s.ClipX0;
+            r.Top = s.ClipY0;
+            r.Right = s.ClipX1;
+            r.Bottom = s.ClipY1;
+            uint[] sp = s.Pixels;
+            for (int row = 0; row < rh; row = row + 1) {
+                int sRow = (r.Top + row) * s.Stride + r.Left;
+                int dRow = row * rw;
+                for (int col = 0; col < rw; col = col + 1) {
+                    r.Pixels[dRow + col] = sp[sRow + col];
+                }
+            }
+            if (leftPtr != (nint)0) { Marshal.WriteInt32(leftPtr, 0, r.Left); }
+            if (topPtr != (nint)0) { Marshal.WriteInt32(topPtr, 0, r.Top); }
+            if (widthPtr != (nint)0) { Marshal.WriteInt32(widthPtr, 0, rw); }
+            if (heightPtr != (nint)0) { Marshal.WriteInt32(heightPtr, 0, rh); }
+            r.State = GuiPaintRegionState.Drawing;
+            return 1;
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_region_watch")]
+    public static void RegionWatch(int id) {
+        GuiAbi.AcquireLock();
+        try {
+            if (GuiDrawAbi.regions == null) {
+                return;
+            }
+            GuiPaintRegionState r = null;
+            if (GuiDrawAbi.regions.TryGetValue(id, out r) && r != null && r.State == GuiPaintRegionState.Drawing) {
+                r.State = GuiPaintRegionState.Watching;
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_region_seal")]
+    public static int RegionSeal(int id) {
+        GuiAbi.AcquireLock();
+        try {
+            if (GuiDrawAbi.regions == null) {
+                return 0;
+            }
+            GuiPaintRegionState r = null;
+            if (GuiDrawAbi.regions.TryGetValue(id, out r) && r != null && r.State == GuiPaintRegionState.Watching) {
+                r.State = GuiPaintRegionState.Sealed;
+                return 1;
+            }
+            return 0;
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_region_restore")]
+    public static int RegionRestore(int id) {
+        GuiAbi.AcquireLock();
+        try {
+            if (GuiDrawAbi.regions == null) {
+                return 0;
+            }
+            GuiPaintRegionState r = null;
+            if (!GuiDrawAbi.regions.TryGetValue(id, out r) || r == null || r.State != GuiPaintRegionState.Sealed || r.Pixels == null) {
+                return 0;
+            }
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            GuiSurface s = host.GetSurface(id);
+            if (s == null || !s.IsValid()) {
+                return 0;
+            }
+            int rw = r.Right - r.Left;
+            int rh = r.Bottom - r.Top;
+            uint[] sp = s.Pixels;
+            for (int row = 0; row < rh; row = row + 1) {
+                int dRow = (r.Top + row) * s.Stride + r.Left;
+                int sRow = row * rw;
+                for (int col = 0; col < rw; col = col + 1) {
+                    sp[dRow + col] = r.Pixels[sRow + col];
+                }
+            }
+            r.State = GuiPaintRegionState.Drawing;
+            s.MarkDirty(r.Left, r.Top, r.Right, r.Bottom);
+            return 1;
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    [Export("zan_gui_region_cancel")]
+    public static void RegionCancel(int id) {
+        GuiAbi.AcquireLock();
+        try {
+            if (GuiDrawAbi.regions == null) {
+                return;
+            }
+            GuiPaintRegionState r = null;
+            if (GuiDrawAbi.regions.TryGetValue(id, out r) && r != null) {
+                r.State = GuiPaintRegionState.Idle;
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+}
