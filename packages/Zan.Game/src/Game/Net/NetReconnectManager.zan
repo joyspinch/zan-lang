@@ -1,0 +1,95 @@
+using System;
+using System.Collections.Generic;
+
+namespace Game.Net;
+
+// 断线重连与宽限期席位接管管理器：
+// 玩家网络闪断时保留 EntityId/RoomId 进入宽限期，凭重连 Token 原子接管新 PeerId，
+// 并立即轮换新 Token 杜绝重放攻击；超时宽限期后统一清理释放资源。
+public class NetReconnectManager {
+    private List<NetReconnectSession> sessions;
+    private long gracePeriodMs;
+    private ulong tokenState;
+    private int tokenCounter;
+
+    public NetReconnectManager(long gracePeriodMs) {
+        this.sessions = new List<NetReconnectSession>();
+        this.gracePeriodMs = gracePeriodMs > 0 ? gracePeriodMs : 30000;
+        this.tokenState = 0x517CC1B727220A95UL;
+        this.tokenCounter = 1;
+    }
+
+    public int SessionCount { get { return this.sessions.Count; } }
+
+    private string NextToken(int peerId, int entityId, long nowMs) {
+        this.tokenCounter = this.tokenCounter + 1;
+        ulong x = this.tokenState ^ ((ulong)nowMs * 0x9E3779B97F4A7C15UL)
+            ^ (((ulong)(uint)peerId) << 32) ^ (ulong)(uint)entityId ^ (ulong)(uint)this.tokenCounter;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9UL;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBUL;
+        x = x ^ (x >> 31);
+        this.tokenState = x;
+        long lo = (long)(x & 0x7FFFFFFFUL);
+        long hi = (long)((x >> 31) & 0x7FFFFFFFUL);
+        return "ZRT-" + Convert.ToString(this.tokenCounter) + "-" + Convert.ToString(hi) + "-" + Convert.ToString(lo);
+    }
+
+    public NetReconnectSession RegisterSession(int peerId, int entityId, int roomId, long nowMs) {
+        for (int i = 0; i < this.sessions.Count; i = i + 1) {
+            if (this.sessions[i].PeerId == peerId) {
+                this.sessions[i].EntityId = entityId;
+                this.sessions[i].RoomId = roomId;
+                this.sessions[i].Disconnected = false;
+                this.sessions[i].LastActiveMs = nowMs;
+                return this.sessions[i];
+            }
+        }
+        string tok = this.NextToken(peerId, entityId, nowMs);
+        NetReconnectSession s = new NetReconnectSession(peerId, entityId, roomId, tok, nowMs);
+        this.sessions.Add(s);
+        return s;
+    }
+
+    public bool MarkDisconnected(int peerId, long nowMs) {
+        for (int i = 0; i < this.sessions.Count; i = i + 1) {
+            if (this.sessions[i].PeerId == peerId) {
+                this.sessions[i].Disconnected = true;
+                this.sessions[i].GraceDeadlineMs = nowMs + this.gracePeriodMs;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 凭重连 Token 接管会话：验证未过宽限期 -> 绑定 newPeerId -> 立即轮换新 Token（旧 Token 失效）。
+    public NetReconnectSession TryReconnect(string token, int newPeerId, long nowMs) {
+        if (token == null || token == "") { return null; }
+        for (int i = 0; i < this.sessions.Count; i = i + 1) {
+            NetReconnectSession s = this.sessions[i];
+            if (s.Token == token) {
+                if (s.Disconnected && nowMs > s.GraceDeadlineMs) {
+                    return null;
+                }
+                s.PeerId = newPeerId;
+                s.Disconnected = false;
+                s.GraceDeadlineMs = 0;
+                s.LastActiveMs = nowMs;
+                s.Token = this.NextToken(newPeerId, s.EntityId, nowMs);
+                return s;
+            }
+        }
+        return null;
+    }
+
+    public List<NetReconnectSession> PurgeExpired(long nowMs) {
+        List<NetReconnectSession> expired = new List<NetReconnectSession>();
+        for (int i = this.sessions.Count - 1; i >= 0; i = i - 1) {
+            NetReconnectSession s = this.sessions[i];
+            if (s.Disconnected && nowMs > s.GraceDeadlineMs) {
+                expired.Add(s);
+                this.sessions.RemoveAt(i);
+            }
+        }
+        return expired;
+    }
+}

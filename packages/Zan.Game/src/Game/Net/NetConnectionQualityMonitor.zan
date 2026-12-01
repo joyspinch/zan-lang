@@ -1,0 +1,81 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+
+namespace Game.Net;
+
+// 商业实时联机网络质量与自适应降频监控器（EWMA RTT + RFC 3550 Jitter + 滑窗丢包率）：
+// - 动态评估连接健康度并输出建议同步发送频率（Hz）以在弱网下自动降频防拥塞雪崩
+public class NetConnectionQualityMonitor {
+    public double SmoothedRttMs;
+    public double JitterMs;
+    public int WindowSize;
+    private double lastRttMs;
+    private bool hasRttSample;
+    private List<int> ackWindow; // 1=收到, 0=丢包
+
+    public NetConnectionQualityMonitor(int windowSize) {
+        this.SmoothedRttMs = 0.0;
+        this.JitterMs = 0.0;
+        this.WindowSize = windowSize > 4 ? windowSize : 20;
+        this.lastRttMs = 0.0;
+        this.hasRttSample = false;
+        this.ackWindow = new List<int>();
+    }
+
+    public void RecordRttSample(double rttMs) {
+        if (rttMs < 0.0) { rttMs = 0.0; }
+        if (!this.hasRttSample) {
+            this.SmoothedRttMs = rttMs;
+            this.JitterMs = 0.0;
+            this.lastRttMs = rttMs;
+            this.hasRttSample = true;
+            return;
+        }
+        double diff = rttMs - this.lastRttMs;
+        if (diff < 0.0) { diff = -diff; }
+        this.JitterMs = this.JitterMs + (diff - this.JitterMs) / 16.0;
+        this.SmoothedRttMs = this.SmoothedRttMs * 0.875 + rttMs * 0.125;
+        this.lastRttMs = rttMs;
+    }
+
+    public void RecordPacketOutcome(bool received) {
+        this.ackWindow.Add(received ? 1 : 0);
+        while (this.ackWindow.Count > this.WindowSize) {
+            this.ackWindow.RemoveAt(0);
+        }
+    }
+
+    public double PacketLossRate() {
+        int n = this.ackWindow.Count;
+        if (n == 0) { return 0.0; }
+        int lost = 0;
+        for (int i = 0; i < n; i = i + 1) {
+            if (this.ackWindow[i] == 0) { lost = lost + 1; }
+        }
+        return (double)lost / (double)n;
+    }
+
+    public NetQualityTier EvaluateTier() {
+        double loss = this.PacketLossRate();
+        if (this.SmoothedRttMs >= 200.0 || loss >= 0.15 || this.JitterMs >= 50.0) {
+            return NetQualityTier.Critical;
+        }
+        if (this.SmoothedRttMs >= 110.0 || loss >= 0.05 || this.JitterMs >= 25.0) {
+            return NetQualityTier.Degraded;
+        }
+        if (this.SmoothedRttMs >= 55.0 || loss >= 0.01 || this.JitterMs >= 10.0) {
+            return NetQualityTier.Good;
+        }
+        return NetQualityTier.Excellent;
+    }
+
+    // 根据网络质量档位给出推荐客户端状态同步频率（Hz）。
+    public int RecommendedSendRateHz() {
+        NetQualityTier tier = this.EvaluateTier();
+        if (tier == NetQualityTier.Excellent) { return 60; }
+        if (tier == NetQualityTier.Good) { return 30; }
+        if (tier == NetQualityTier.Degraded) { return 15; }
+        return 8;
+    }
+}

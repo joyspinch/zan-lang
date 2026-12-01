@@ -1,0 +1,145 @@
+using System;
+using System.Collections.Generic;
+
+namespace Game.Net;
+
+// 弱网可靠 RPC/事件通道：
+// - 发送端：单调序号 + 指数退避重传队列 + ACK 确认移除 + 超限丢弃计数；
+// - 接收端：滑动历史去重（每条 Event 严格投递一次）+ 重复帧仍回 ACK 修复 ACK 丢失。
+public class ReliableRpcChannel {
+    public const int MAGIC_EVENT = 0x5A525052; // "ZRPR"
+    public const int MAGIC_ACK = 0x5A525041;   // "ZRPA"
+
+    private int nextSeq;
+    private long baseRetryMs;
+    private long maxRetryMs;
+    private int maxAttempts;
+    private List<PendingRpcSend> pending;
+    private List<int> receivedSeqs;
+    private int maxDedupHistory;
+    private int droppedCount;
+
+    public ReliableRpcChannel(long baseRetryMs, long maxRetryMs, int maxAttempts) {
+        this.nextSeq = 1;
+        this.baseRetryMs = baseRetryMs > 0 ? baseRetryMs : 80;
+        this.maxRetryMs = maxRetryMs >= this.baseRetryMs ? maxRetryMs : 800;
+        this.maxAttempts = maxAttempts > 0 ? maxAttempts : 6;
+        this.pending = new List<PendingRpcSend>();
+        this.receivedSeqs = new List<int>();
+        this.maxDedupHistory = 512;
+        this.droppedCount = 0;
+    }
+
+    public int PendingCount { get { return this.pending.Count; } }
+    public int DroppedCount { get { return this.droppedCount; } }
+
+    public static byte[] EncodeEvent(RpcEnvelope env) {
+        int plen = env.Payload != null ? env.Payload.Length : 0;
+        byte[] buf = new byte[16 + plen];
+        WriteI32(buf, 0, MAGIC_EVENT);
+        WriteI32(buf, 4, env.Seq);
+        WriteI32(buf, 8, env.EventType);
+        WriteI32(buf, 12, plen);
+        for (int i = 0; i < plen; i = i + 1) { buf[16 + i] = env.Payload[i]; }
+        return buf;
+    }
+
+    public static RpcEnvelope DecodeEvent(byte[] frame) {
+        if (frame == null || frame.Length < 16) { return null; }
+        if (ReadI32(frame, 0) != MAGIC_EVENT) { return null; }
+        int seq = ReadI32(frame, 4);
+        int evType = ReadI32(frame, 8);
+        int plen = ReadI32(frame, 12);
+        if (plen < 0 || 16 + plen > frame.Length) { return null; }
+        byte[] payload = new byte[plen];
+        for (int i = 0; i < plen; i = i + 1) { payload[i] = frame[16 + i]; }
+        return new RpcEnvelope(seq, evType, payload);
+    }
+
+    public static byte[] EncodeAck(int seq) {
+        byte[] buf = new byte[8];
+        WriteI32(buf, 0, MAGIC_ACK);
+        WriteI32(buf, 4, seq);
+        return buf;
+    }
+
+    public static int DecodeAck(byte[] frame) {
+        if (frame == null || frame.Length < 8) { return 0; }
+        if (ReadI32(frame, 0) != MAGIC_ACK) { return 0; }
+        return ReadI32(frame, 4);
+    }
+
+    public int Enqueue(int eventType, byte[] payload, long nowMs) {
+        int seq = this.nextSeq;
+        this.nextSeq = this.nextSeq + 1;
+        RpcEnvelope env = new RpcEnvelope(seq, eventType, payload);
+        byte[] frame = EncodeEvent(env);
+        this.pending.Add(new PendingRpcSend(env, frame, nowMs, this.baseRetryMs));
+        return seq;
+    }
+
+    // 拉取当前时刻到期需要发送/重传的二进制帧（首次发送与退避重传统一调度）。
+    public List<byte[]> CollectDueTransmissions(long nowMs) {
+        List<byte[]> due = new List<byte[]>();
+        for (int i = this.pending.Count - 1; i >= 0; i = i - 1) {
+            PendingRpcSend p = this.pending[i];
+            if (nowMs >= p.NextSendMs) {
+                if (p.Attempts >= this.maxAttempts) {
+                    this.pending.RemoveAt(i);
+                    this.droppedCount = this.droppedCount + 1;
+                    continue;
+                }
+                due.Add(p.EncodedFrame);
+                p.Attempts = p.Attempts + 1;
+                p.NextSendMs = nowMs + p.BackoffMs;
+                long nextBackoff = p.BackoffMs * 2;
+                p.BackoffMs = nextBackoff <= this.maxRetryMs ? nextBackoff : this.maxRetryMs;
+            }
+        }
+        return due;
+    }
+
+    public bool ProcessAckFrame(byte[] ackFrame) {
+        int seq = DecodeAck(ackFrame);
+        if (seq <= 0) { return false; }
+        for (int i = 0; i < this.pending.Count; i = i + 1) {
+            if (this.pending[i].Envelope.Seq == seq) {
+                this.pending.RemoveAt(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 接收一条事件帧：返回待回传的 ACK 帧（即使重复也必须回 ACK），仅首次收到时返回非 null 信封。
+    public RpcEnvelope ReceiveEventFrame(byte[] frame, out byte[] ackFrameOut) {
+        ackFrameOut = null;
+        RpcEnvelope env = DecodeEvent(frame);
+        if (env == null || env.Seq <= 0) { return null; }
+        ackFrameOut = EncodeAck(env.Seq);
+        for (int i = 0; i < this.receivedSeqs.Count; i = i + 1) {
+            if (this.receivedSeqs[i] == env.Seq) {
+                return null; // 重复帧：已回 ACK，不重复投递业务层
+            }
+        }
+        this.receivedSeqs.Add(env.Seq);
+        if (this.receivedSeqs.Count > this.maxDedupHistory) {
+            this.receivedSeqs.RemoveAt(0);
+        }
+        return env;
+    }
+
+    private static void WriteI32(byte[] buf, int pos, int val) {
+        buf[pos] = (byte)(val & 255);
+        buf[pos + 1] = (byte)((val >> 8) & 255);
+        buf[pos + 2] = (byte)((val >> 16) & 255);
+        buf[pos + 3] = (byte)((val >> 24) & 255);
+    }
+
+    private static int ReadI32(byte[] buf, int pos) {
+        return (buf[pos] & 255)
+            | ((buf[pos + 1] & 255) << 8)
+            | ((buf[pos + 2] & 255) << 16)
+            | ((buf[pos + 3] & 255) << 24);
+    }
+}

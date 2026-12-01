@@ -1,0 +1,86 @@
+using System;
+using System.Collections.Generic;
+
+namespace Game.Net;
+
+// 商业在线游戏 Live-Ops 灰度发布、A/B 确定性分桶与一键熔断器（Kill-Switch）：
+// - FNV-1a 32-bit 加盐确定性哈希分桶（0..9999 万分比），跨服跨重启同一玩家分桶完全一致
+// - 支持 QA/VIP 白名单放行与最高优先级紧急熔断（KillSwitch 覆盖白名单与灰度比例）
+public class NetLiveOpsRollout {
+    private List<LiveOpsFlagConfig> flags;
+
+    public NetLiveOpsRollout() {
+        this.flags = new List<LiveOpsFlagConfig>();
+    }
+
+    private LiveOpsFlagConfig FindFlag(string key) {
+        if (key == null) { return null; }
+        for (int i = 0; i < this.flags.Count; i = i + 1) {
+            if (this.flags[i].Key == key) { return this.flags[i]; }
+        }
+        return null;
+    }
+
+    public void UpsertFlag(string key, bool enabled, int rolloutBps, string salt) {
+        if (key == null || key == "") { return; }
+        LiveOpsFlagConfig f = this.FindFlag(key);
+        int clamped = rolloutBps < 0 ? 0 : (rolloutBps > 10000 ? 10000 : rolloutBps);
+        if (f != null) {
+            f.Enabled = enabled;
+            f.RolloutBps = clamped;
+            if (salt != null) { f.Salt = salt; }
+            return;
+        }
+        this.flags.Add(new LiveOpsFlagConfig(key, enabled, clamped, salt));
+    }
+
+    public bool AddAllowlist(string key, int playerId) {
+        LiveOpsFlagConfig f = this.FindFlag(key);
+        if (f == null) { return false; }
+        for (int i = 0; i < f.Allowlist.Count; i = i + 1) {
+            if (f.Allowlist[i] == playerId) { return true; }
+        }
+        f.Allowlist.Add(playerId);
+        return true;
+    }
+
+    public bool SetKillSwitch(string key, bool active) {
+        LiveOpsFlagConfig f = this.FindFlag(key);
+        if (f == null) { return false; }
+        f.KillSwitch = active;
+        return true;
+    }
+
+    public static int ComputeBucketBps(string key, string salt, int playerId) {
+        uint h = 2166136261U;
+        string k = key != null ? key : "";
+        string s = salt != null ? salt : "";
+        for (int i = 0; i < k.Length; i = i + 1) {
+            h = h ^ (uint)k[i];
+            h = unchecked(h * 16777619U);
+        }
+        h = h ^ 58U;
+        h = unchecked(h * 16777619U);
+        for (int i = 0; i < s.Length; i = i + 1) {
+            h = h ^ (uint)s[i];
+            h = unchecked(h * 16777619U);
+        }
+        uint pid = unchecked((uint)playerId);
+        for (int b = 0; b < 4; b = b + 1) {
+            h = h ^ ((pid >> (b * 8)) & 255U);
+            h = unchecked(h * 16777619U);
+        }
+        return (int)(h % 10000U);
+    }
+
+    public bool IsEnabledForPlayer(string key, int playerId) {
+        LiveOpsFlagConfig f = this.FindFlag(key);
+        if (f == null || f.KillSwitch || !f.Enabled) { return false; }
+        for (int i = 0; i < f.Allowlist.Count; i = i + 1) {
+            if (f.Allowlist[i] == playerId) { return true; }
+        }
+        if (f.RolloutBps <= 0) { return false; }
+        if (f.RolloutBps >= 10000) { return true; }
+        return ComputeBucketBps(f.Key, f.Salt, playerId) < f.RolloutBps;
+    }
+}

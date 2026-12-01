@@ -1,0 +1,121 @@
+using System;
+using System.Collections.Generic;
+
+namespace Game.Net;
+
+// 商业级 UDP 拥塞速率调控器（Good/Bad 二态退避 + 指数惩罚窗口防震荡）：
+// - 持续跟踪 EWMA 平滑 RTT 与丢包率；
+// - RTT 超阈或丢包超阈时立刻切入 Bad 态降频（如 30Hz -> 10Hz）保吞吐不雪崩；
+// - 若从 Bad 恢复后短时间内再次触发拥塞，惩罚等待窗口指数翻倍（1s -> 2s -> 4s ... 60s）杜绝高频震荡；
+// - 稳定保持 Good 态达标后惩罚窗口减半回落。
+public class NetCongestionController {
+    public float GoodSendRateHz;
+    public float BadSendRateHz;
+    public float RttBadThresholdMs;
+    public float LossBadThreshold;
+    public float MinPenaltySec;
+    public float MaxPenaltySec;
+    public float GoodStabilitySec;
+
+    public int Mode;
+    public float SmoothedRttMs;
+    public float SmoothedLoss;
+    public float PenaltySec;
+    public int TransitionsToBad;
+    public int TransitionsToGood;
+
+    private bool hasSample;
+    private float goodConditionSec;
+    private float goodModeHoldSec;
+
+    public NetCongestionController(float goodSendRateHz, float badSendRateHz,
+                                   float rttBadThresholdMs, float lossBadThreshold) {
+        this.GoodSendRateHz = goodSendRateHz > 1.0f ? goodSendRateHz : 30.0f;
+        this.BadSendRateHz = badSendRateHz > 1.0f ? badSendRateHz : 10.0f;
+        if (this.BadSendRateHz > this.GoodSendRateHz) {
+            this.BadSendRateHz = this.GoodSendRateHz;
+        }
+        this.RttBadThresholdMs = rttBadThresholdMs > 10.0f ? rttBadThresholdMs : 250.0f;
+        this.LossBadThreshold = lossBadThreshold > 0.0f ? lossBadThreshold : 0.08f;
+        this.MinPenaltySec = 1.0f;
+        this.MaxPenaltySec = 60.0f;
+        this.GoodStabilitySec = 10.0f;
+
+        this.Mode = NetCongestionMode.Good;
+        this.SmoothedRttMs = 0.0f;
+        this.SmoothedLoss = 0.0f;
+        this.PenaltySec = 2.0f;
+        this.TransitionsToBad = 0;
+        this.TransitionsToGood = 0;
+        this.hasSample = false;
+        this.goodConditionSec = 0.0f;
+        this.goodModeHoldSec = 0.0f;
+    }
+
+    public float RecommendedSendRateHz() {
+        return this.Mode == NetCongestionMode.Good ? this.GoodSendRateHz : this.BadSendRateHz;
+    }
+
+    public int SendIntervalMs() {
+        float hz = this.RecommendedSendRateHz();
+        if (hz <= 0.1f) { return 1000; }
+        int ms = (int)Math.Round(1000.0 / (double)hz);
+        return ms > 1 ? ms : 1;
+    }
+
+    // 投喂本周期采样：rttMs 为往返时延，lossRate 为 [0..1] 丢包率，dtSec 为距上次更新秒数。
+    public void Update(float rttMs, float lossRate, float dtSec) {
+        if (rttMs < 0.0f) { rttMs = 0.0f; }
+        if (lossRate < 0.0f) { lossRate = 0.0f; }
+        if (lossRate > 1.0f) { lossRate = 1.0f; }
+        if (dtSec < 0.0f) { dtSec = 0.0f; }
+
+        if (!this.hasSample) {
+            this.SmoothedRttMs = rttMs;
+            this.SmoothedLoss = lossRate;
+            this.hasSample = true;
+        } else {
+            this.SmoothedRttMs = this.SmoothedRttMs * 0.7f + rttMs * 0.3f;
+            this.SmoothedLoss = this.SmoothedLoss * 0.7f + lossRate * 0.3f;
+        }
+
+        bool congested = this.SmoothedRttMs > this.RttBadThresholdMs
+            || this.SmoothedLoss > this.LossBadThreshold;
+
+        if (this.Mode == NetCongestionMode.Good) {
+            if (congested) {
+                this.Mode = NetCongestionMode.Bad;
+                this.TransitionsToBad = this.TransitionsToBad + 1;
+                if (this.goodModeHoldSec < this.GoodStabilitySec) {
+                    this.PenaltySec = this.PenaltySec * 2.0f;
+                    if (this.PenaltySec > this.MaxPenaltySec) {
+                        this.PenaltySec = this.MaxPenaltySec;
+                    }
+                }
+                this.goodConditionSec = 0.0f;
+                this.goodModeHoldSec = 0.0f;
+            } else {
+                this.goodModeHoldSec = this.goodModeHoldSec + dtSec;
+                if (this.goodModeHoldSec >= this.GoodStabilitySec) {
+                    this.PenaltySec = this.PenaltySec * 0.5f;
+                    if (this.PenaltySec < this.MinPenaltySec) {
+                        this.PenaltySec = this.MinPenaltySec;
+                    }
+                    this.goodModeHoldSec = 0.0f;
+                }
+            }
+        } else {
+            if (!congested) {
+                this.goodConditionSec = this.goodConditionSec + dtSec;
+                if (this.goodConditionSec >= this.PenaltySec) {
+                    this.Mode = NetCongestionMode.Good;
+                    this.TransitionsToGood = this.TransitionsToGood + 1;
+                    this.goodConditionSec = 0.0f;
+                    this.goodModeHoldSec = 0.0f;
+                }
+            } else {
+                this.goodConditionSec = 0.0f;
+            }
+        }
+    }
+}

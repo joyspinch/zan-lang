@@ -1,0 +1,138 @@
+using System;
+using System.Collections.Generic;
+using System.Net.Sockets;
+
+namespace Game.Net;
+
+// 权威服务器快照插值器（Source/Overwatch 模式）：
+// - 按渲染延迟（默认 100ms）在相邻快照之间平滑插值位置/速度与最短弧 Yaw 朝向
+// - 网络抖动超尾时按速度有界外推（默认上限 150ms），避免实体瞬移或卡顿
+public class SnapshotInterpolator {
+    private List<WorldSnapshot> buffer;
+    private int interpDelayMs;
+    private int maxExtrapolateMs;
+    private int maxBuffered;
+    private int latestServerTick;
+    private int lastAckInputSeq;
+
+    public SnapshotInterpolator(int interpDelayMs, int maxExtrapolateMs) {
+        this.buffer = new List<WorldSnapshot>();
+        this.interpDelayMs = interpDelayMs >= 0 ? interpDelayMs : 100;
+        this.maxExtrapolateMs = maxExtrapolateMs >= 0 ? maxExtrapolateMs : 150;
+        this.maxBuffered = 32;
+        this.latestServerTick = -1;
+        this.lastAckInputSeq = 0;
+    }
+
+    public int InterpDelayMs { get { return this.interpDelayMs; } }
+    public int LatestServerTick { get { return this.latestServerTick; } }
+    public int LastAckInputSeq { get { return this.lastAckInputSeq; } }
+    public int BufferedCount { get { return this.buffer.Count; } }
+
+    // 推入权威快照（自动丢弃乱序旧 tick 并维持时间升序缓冲）。
+    public bool PushSnapshot(WorldSnapshot snap) {
+        if (snap == null) { return false; }
+        if (snap.ServerTick <= this.latestServerTick) { return false; }
+        this.latestServerTick = snap.ServerTick;
+        if (snap.LastAckInputSeq > this.lastAckInputSeq) {
+            this.lastAckInputSeq = snap.LastAckInputSeq;
+        }
+        this.buffer.Add(snap);
+        while (this.buffer.Count > this.maxBuffered) {
+            this.buffer.RemoveAt(0);
+        }
+        return true;
+    }
+
+    // 在客户端当前逻辑时钟 renderTimeMs 处采样插值后的实体集合。
+    public List<EntityNetState> Sample(int renderTimeMs) {
+        List<EntityNetState> result = new List<EntityNetState>();
+        int n = this.buffer.Count;
+        if (n == 0) { return result; }
+        int targetMs = renderTimeMs - this.interpDelayMs;
+
+        // 渲染时间早于最旧快照：直接返回最旧快照副本
+        WorldSnapshot first = this.buffer[0];
+        if (n == 1 || targetMs <= first.ServerTimeMs) {
+            if (n == 1 && targetMs > first.ServerTimeMs) {
+                return this.Extrapolate(first, targetMs - first.ServerTimeMs);
+            }
+            for (int i = 0; i < first.Entities.Count; i = i + 1) {
+                result.Add(first.Entities[i].Clone());
+            }
+            return result;
+        }
+
+        // 渲染时间晚于最新快照：速度有界外推（Dead Reckoning）
+        WorldSnapshot last = this.buffer[n - 1];
+        if (targetMs >= last.ServerTimeMs) {
+            return this.Extrapolate(last, targetMs - last.ServerTimeMs);
+        }
+
+        // 查找包含 targetMs 的相邻快照区间 [s0, s1]
+        WorldSnapshot s0 = first;
+        WorldSnapshot s1 = last;
+        for (int i = 0; i < n - 1; i = i + 1) {
+            WorldSnapshot a = this.buffer[i];
+            WorldSnapshot b = this.buffer[i + 1];
+            if (a.ServerTimeMs <= targetMs && targetMs <= b.ServerTimeMs) {
+                s0 = a;
+                s1 = b;
+                break;
+            }
+        }
+        int span = s1.ServerTimeMs - s0.ServerTimeMs;
+        float t = span > 0 ? (float)(targetMs - s0.ServerTimeMs) / (float)span : 1.0f;
+        if (t < 0.0f) { t = 0.0f; }
+        if (t > 1.0f) { t = 1.0f; }
+
+        for (int i = 0; i < s1.Entities.Count; i = i + 1) {
+            EntityNetState e1 = s1.Entities[i];
+            EntityNetState e0 = s0.FindEntity(e1.EntityId);
+            if (e0 == null) {
+                result.Add(e1.Clone());
+            } else {
+                float x = e0.X + (e1.X - e0.X) * t;
+                float y = e0.Y + (e1.Y - e0.Y) * t;
+                float z = e0.Z + (e1.Z - e0.Z) * t;
+                float yaw = LerpAngle(e0.Yaw, e1.Yaw, t);
+                float vx = e0.Vx + (e1.Vx - e0.Vx) * t;
+                float vy = e0.Vy + (e1.Vy - e0.Vy) * t;
+                float vz = e0.Vz + (e1.Vz - e0.Vz) * t;
+                result.Add(new EntityNetState(e1.EntityId, x, y, z, yaw, vx, vy, vz, e1.Flags));
+            }
+        }
+        return result;
+    }
+
+    private List<EntityNetState> Extrapolate(WorldSnapshot snap, int deltaMs) {
+        List<EntityNetState> result = new List<EntityNetState>();
+        int clamped = deltaMs;
+        if (clamped < 0) { clamped = 0; }
+        if (clamped > this.maxExtrapolateMs) { clamped = this.maxExtrapolateMs; }
+        float dt = (float)clamped * 0.001f;
+        for (int i = 0; i < snap.Entities.Count; i = i + 1) {
+            EntityNetState e = snap.Entities[i];
+            result.Add(new EntityNetState(
+                e.EntityId,
+                e.X + e.Vx * dt,
+                e.Y + e.Vy * dt,
+                e.Z + e.Vz * dt,
+                e.Yaw,
+                e.Vx, e.Vy, e.Vz,
+                e.Flags
+            ));
+        }
+        return result;
+    }
+
+    // 最短弧角度插值（弧度制，处理 -PI..+PI 跨越）
+    public static float LerpAngle(float a, float b, float t) {
+        float pi = 3.14159265f;
+        float twoPi = 6.28318530f;
+        float diff = b - a;
+        while (diff > pi) { diff = diff - twoPi; }
+        while (diff < 0.0f - pi) { diff = diff + twoPi; }
+        return a + diff * t;
+    }
+}

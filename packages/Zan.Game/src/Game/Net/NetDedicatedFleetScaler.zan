@@ -1,0 +1,73 @@
+using System;
+using System.Collections.Generic;
+
+namespace Game.Net;
+
+// 商业云专用服集群弹性伸缩与优雅排水编排器（Dedicated Server Fleet Autoscaler）：
+// - 按大区分配 Ready 节点承载对局，维持 MinReadyBuffer 预热缓冲池避免匹配冷启动排队
+// - 缩容时仅标记空闲 Ready 节点为 Draining，绝不强杀正在运行对局的 Allocated 节点
+public class NetDedicatedFleetScaler {
+    public int MinHosts;
+    public int MaxHosts;
+    public int MinReadyBuffer;
+    private List<DedicatedHostInstance> hosts;
+
+    public NetDedicatedFleetScaler(int minHosts, int maxHosts, int minReadyBuffer) {
+        this.MinHosts = minHosts >= 1 ? minHosts : 2;
+        this.MaxHosts = maxHosts >= this.MinHosts ? maxHosts : 64;
+        this.MinReadyBuffer = minReadyBuffer >= 1 ? minReadyBuffer : 2;
+        this.hosts = new List<DedicatedHostInstance>();
+    }
+
+    public int TotalHosts { get { return this.hosts.Count; } }
+
+    public void RegisterHost(string hostId, string region) {
+        if (hostId == null || hostId == "") { return; }
+        this.hosts.Add(new DedicatedHostInstance(hostId, region));
+    }
+
+    public int CountByState(int state) {
+        int c = 0;
+        for (int i = 0; i < this.hosts.Count; i = i + 1) {
+            if (this.hosts[i].State == state) { c = c + 1; }
+        }
+        return c;
+    }
+
+    // 为对局分配指定大区的空闲 Ready 节点。
+    public DedicatedHostInstance AllocateHost(string region, string matchId) {
+        for (int i = 0; i < this.hosts.Count; i = i + 1) {
+            DedicatedHostInstance h = this.hosts[i];
+            if (h.State == FleetHostState.Ready && h.Region == region) {
+                h.State = FleetHostState.Allocated;
+                h.MatchId = matchId != null ? matchId : "";
+                return h;
+            }
+        }
+        return null;
+    }
+
+    // 计算本轮弹性伸缩建议值：正数表示需扩容的新节点数，负数表示可优雅排水的冗余 Ready 节点数。
+    public int ComputeScaleDelta() {
+        int allocated = this.CountByState(FleetHostState.Allocated);
+        int ready = this.CountByState(FleetHostState.Ready);
+        int active = allocated + ready;
+        int desired = allocated + this.MinReadyBuffer;
+        if (desired < this.MinHosts) { desired = this.MinHosts; }
+        if (desired > this.MaxHosts) { desired = this.MaxHosts; }
+        return desired - active;
+    }
+
+    // 优雅缩容：至多将 maxDrain 个空闲 Ready 节点置为 Draining，正在运行对局的 Allocated 节点 100% 豁免。
+    public int DrainExcessReadyHosts(int maxDrain) {
+        if (maxDrain <= 0) { return 0; }
+        int drained = 0;
+        for (int i = 0; i < this.hosts.Count && drained < maxDrain; i = i + 1) {
+            if (this.hosts[i].State == FleetHostState.Ready) {
+                this.hosts[i].State = FleetHostState.Draining;
+                drained = drained + 1;
+            }
+        }
+        return drained;
+    }
+}

@@ -1,0 +1,169 @@
+using System;
+using System.Collections.Generic;
+
+namespace Game.Net;
+
+// 商业联机房间/大厅状态机（支持加入码鉴权、玩家/观战双槽位、阵营分配、房主踢人与断线自动继承、全员就绪开局门控）。
+public class NetLobbyRoom {
+    public string RoomId;
+    public string JoinCode;
+    public int HostPeerId;
+    public int MaxPlayers;
+    public int MaxSpectators;
+    public int MinPlayersToStart;
+    public string MapName;
+    public string ModeName;
+    public bool Locked;
+
+    private List<LobbyMember> members;
+    private int nextJoinSeq;
+
+    public NetLobbyRoom(string roomId, string joinCode, int maxPlayers, int maxSpectators) {
+        this.RoomId = roomId != null ? roomId : "";
+        this.JoinCode = joinCode != null ? joinCode : "";
+        this.HostPeerId = 0;
+        this.MaxPlayers = maxPlayers > 0 ? maxPlayers : 4;
+        this.MaxSpectators = maxSpectators >= 0 ? maxSpectators : 2;
+        this.MinPlayersToStart = 2;
+        this.MapName = "default";
+        this.ModeName = "standard";
+        this.Locked = false;
+        this.members = new List<LobbyMember>();
+        this.nextJoinSeq = 0;
+    }
+
+    public int MemberCount { get { return this.members.Count; } }
+
+    public LobbyMember FindMember(int peerId) {
+        for (int i = 0; i < this.members.Count; i = i + 1) {
+            if (this.members[i].PeerId == peerId) { return this.members[i]; }
+        }
+        return null;
+    }
+
+    public int CountPlayers() {
+        int c = 0;
+        for (int i = 0; i < this.members.Count; i = i + 1) {
+            if (this.members[i].Role == LobbyMemberRole.Player) { c = c + 1; }
+        }
+        return c;
+    }
+
+    public int CountSpectators() {
+        int c = 0;
+        for (int i = 0; i < this.members.Count; i = i + 1) {
+            if (this.members[i].Role == LobbyMemberRole.Spectator) { c = c + 1; }
+        }
+        return c;
+    }
+
+    public int CountTeam(int teamId) {
+        int c = 0;
+        for (int i = 0; i < this.members.Count; i = i + 1) {
+            if (this.members[i].Role == LobbyMemberRole.Player && this.members[i].TeamId == teamId) {
+                c = c + 1;
+            }
+        }
+        return c;
+    }
+
+    // 加入房间（校验锁定状态、加入码、重入与容量；首位入房者自动成为房主）。
+    public bool TryJoin(int peerId, string displayName, string code, bool asSpectator) {
+        if (this.Locked || peerId <= 0) { return false; }
+        if (this.JoinCode != "" && code != this.JoinCode) { return false; }
+        if (this.FindMember(peerId) != null) { return false; }
+        if (asSpectator) {
+            if (this.CountSpectators() >= this.MaxSpectators) { return false; }
+        } else {
+            if (this.CountPlayers() >= this.MaxPlayers) { return false; }
+        }
+        this.nextJoinSeq = this.nextJoinSeq + 1;
+        int role = asSpectator ? LobbyMemberRole.Spectator : LobbyMemberRole.Player;
+        LobbyMember m = new LobbyMember(peerId, displayName, role, this.nextJoinSeq);
+        this.members.Add(m);
+        if (this.HostPeerId == 0) {
+            this.HostPeerId = peerId;
+        }
+        return true;
+    }
+
+    // 成员离房；若房主离开则按入房先后自动提拔下一位玩家（若无玩家则提拔最老观战者）。
+    public bool Leave(int peerId) {
+        int idx = -1;
+        for (int i = 0; i < this.members.Count; i = i + 1) {
+            if (this.members[i].PeerId == peerId) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx < 0) { return false; }
+        this.members.RemoveAt(idx);
+        if (this.HostPeerId == peerId) {
+            this.ElectNewHost();
+        }
+        return true;
+    }
+
+    private void ElectNewHost() {
+        LobbyMember bestPlayer = null;
+        LobbyMember bestAny = null;
+        for (int i = 0; i < this.members.Count; i = i + 1) {
+            LobbyMember m = this.members[i];
+            if (bestAny == null || m.JoinedSeq < bestAny.JoinedSeq) {
+                bestAny = m;
+            }
+            if (m.Role == LobbyMemberRole.Player) {
+                if (bestPlayer == null || m.JoinedSeq < bestPlayer.JoinedSeq) {
+                    bestPlayer = m;
+                }
+            }
+        }
+        if (bestPlayer != null) {
+            this.HostPeerId = bestPlayer.PeerId;
+        } else if (bestAny != null) {
+            this.HostPeerId = bestAny.PeerId;
+        } else {
+            this.HostPeerId = 0;
+        }
+    }
+
+    public bool TryKick(int callerPeerId, int targetPeerId) {
+        if (callerPeerId != this.HostPeerId || targetPeerId == callerPeerId) { return false; }
+        return this.Leave(targetPeerId);
+    }
+
+    public bool TryTransferHost(int callerPeerId, int targetPeerId) {
+        if (callerPeerId != this.HostPeerId) { return false; }
+        if (this.FindMember(targetPeerId) == null) { return false; }
+        this.HostPeerId = targetPeerId;
+        return true;
+    }
+
+    public bool SetTeam(int peerId, int teamId) {
+        LobbyMember m = this.FindMember(peerId);
+        if (m == null || m.Role != LobbyMemberRole.Player) { return false; }
+        m.TeamId = teamId;
+        return true;
+    }
+
+    public bool SetReady(int peerId, bool ready) {
+        LobbyMember m = this.FindMember(peerId);
+        if (m == null) { return false; }
+        m.Ready = ready;
+        return true;
+    }
+
+    // 检查是否满足开局条件（未锁定、正式玩家数 >= MinPlayersToStart、所有正式玩家均已 Ready）。
+    public bool CanStartMatch() {
+        if (this.Locked) { return false; }
+        int players = 0;
+        for (int i = 0; i < this.members.Count; i = i + 1) {
+            LobbyMember m = this.members[i];
+            if (m.Role == LobbyMemberRole.Player) {
+                players = players + 1;
+                if (!m.Ready) { return false; }
+            }
+        }
+        return players >= this.MinPlayersToStart;
+    }
+}

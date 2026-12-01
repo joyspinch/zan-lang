@@ -1,0 +1,66 @@
+using System;
+using System.Collections.Generic;
+
+namespace Game.Net;
+
+// 商业联机跨服无缝迁移与断线重连票据签发/核销器：
+// - 基于共享密钥 + FNV-1a 32-bit 完整性签名防伪造
+// - 支持 TTL 过期控制与防重放一次性核销（RedeemTicket 仅首次有效）
+public class NetServerMigrationBroker {
+    private string sharedSecret;
+    private long defaultTtlMs;
+    private int nextNonce;
+    private List<ServerMigrationTicket> tickets;
+
+    public NetServerMigrationBroker(string sharedSecret, long defaultTtlMs) {
+        this.sharedSecret = sharedSecret != null ? sharedSecret : "default-secret";
+        this.defaultTtlMs = defaultTtlMs >= 1000 ? defaultTtlMs : 30000;
+        this.nextNonce = 1000;
+        this.tickets = new List<ServerMigrationTicket>();
+    }
+
+    private uint ComputeSignature(string ticketId, int playerId, string targetServerId, string payload, long expiresAtMs) {
+        string raw = this.sharedSecret + "|" + ticketId + "|" + Convert.ToString(playerId)
+            + "|" + targetServerId + "|" + payload + "|" + Convert.ToString(expiresAtMs);
+        uint h = 2166136261U;
+        for (int i = 0; i < raw.Length; i = i + 1) {
+            uint ch = (uint)raw[i];
+            h = h ^ ch;
+            h = unchecked(h * 16777619U);
+        }
+        return h;
+    }
+
+    public ServerMigrationTicket IssueTicket(int playerId, string targetServerId, string statePayload, long nowMs) {
+        if (playerId <= 0 || targetServerId == null || targetServerId == "") { return null; }
+        string payload = statePayload != null ? statePayload : "";
+        this.nextNonce = this.nextNonce + 1;
+        string id = "mig_" + Convert.ToString(playerId) + "_" + Convert.ToString(this.nextNonce);
+        long exp = nowMs + this.defaultTtlMs;
+        uint sig = this.ComputeSignature(id, playerId, targetServerId, payload, exp);
+        ServerMigrationTicket tk = new ServerMigrationTicket(id, playerId, targetServerId, payload, nowMs, exp, sig);
+        this.tickets.Add(tk);
+        return tk;
+    }
+
+    // 目标服核销迁移票据：校验目标服匹配、未过期、签名未被篡改、未被重放消费。
+    public bool RedeemTicket(string ticketId, int playerId, string expectedServerId,
+                             uint presentedSignature, long nowMs, out string outStatePayload) {
+        outStatePayload = "";
+        if (ticketId == null || ticketId == "") { return false; }
+        for (int i = 0; i < this.tickets.Count; i = i + 1) {
+            ServerMigrationTicket tk = this.tickets[i];
+            if (tk.TicketId == ticketId) {
+                if (tk.Consumed) { return false; }
+                if (nowMs > tk.ExpiresAtMs) { return false; }
+                if (tk.PlayerId != playerId || tk.TargetServerId != expectedServerId) { return false; }
+                uint expectedSig = this.ComputeSignature(tk.TicketId, tk.PlayerId, tk.TargetServerId, tk.StatePayload, tk.ExpiresAtMs);
+                if (presentedSignature != expectedSig || tk.SignatureHash != expectedSig) { return false; }
+                tk.Consumed = true;
+                outStatePayload = tk.StatePayload;
+                return true;
+            }
+        }
+        return false;
+    }
+}

@@ -1,0 +1,167 @@
+using System;
+using System.Collections.Generic;
+
+namespace Game.Net;
+
+// UDP 之上的商业级可靠有序事件通道（32-bit Selective Ack 位图 + 指数退避 RTO 重传 + 接收端去重保序投递）。
+public class NetReliableEventChannel {
+    public long BaseRtoMs;
+    public int MaxRetries;
+    public int TimedOutCount;
+
+    private int nextSendSeq;
+    private List<ReliableEventPacket> sendWindow;
+
+    private int nextExpectedRecvSeq;
+    private int remoteLatestSeq;
+    private uint recvAckBitfield;
+    private List<ReliableEventPacket> recvReorderBuffer;
+    private List<ReliableEventPacket> deliveredQueue;
+
+    public NetReliableEventChannel(long baseRtoMs, int maxRetries) {
+        this.BaseRtoMs = baseRtoMs > 10 ? baseRtoMs : 120;
+        this.MaxRetries = maxRetries > 0 ? maxRetries : 6;
+        this.TimedOutCount = 0;
+        this.nextSendSeq = 1;
+        this.sendWindow = new List<ReliableEventPacket>();
+        this.nextExpectedRecvSeq = 1;
+        this.remoteLatestSeq = 0;
+        this.recvAckBitfield = 0U;
+        this.recvReorderBuffer = new List<ReliableEventPacket>();
+        this.deliveredQueue = new List<ReliableEventPacket>();
+    }
+
+    public int PendingSendCount { get { return this.sendWindow.Count; } }
+
+    // 入队一条待可靠发送的 RPC/事件，返回分配的单调递增序列号 Seq。
+    public int EnqueueSend(int opcode, string payload) {
+        int seq = this.nextSendSeq;
+        this.nextSendSeq = this.nextSendSeq + 1;
+        this.sendWindow.Add(new ReliableEventPacket(seq, opcode, payload));
+        return seq;
+    }
+
+    // 收集本帧需要首次发送或 RTO 退避重传的包；超过 MaxRetries 的包自动淘汰并计入 TimedOutCount。
+    public List<ReliableEventPacket> CollectDueTransmissions(long nowMs) {
+        List<ReliableEventPacket> due = new List<ReliableEventPacket>();
+        int i = 0;
+        while (i < this.sendWindow.Count) {
+            ReliableEventPacket p = this.sendWindow[i];
+            if (p.Acked) {
+                this.sendWindow.RemoveAt(i);
+                continue;
+            }
+            if (p.RetryCount == 0) {
+                p.RetryCount = 1;
+                p.LastSentMs = nowMs;
+                due.Add(p);
+                i = i + 1;
+                continue;
+            }
+            int shift = p.RetryCount - 1;
+            if (shift > 4) { shift = 4; }
+            long rto = this.BaseRtoMs << shift;
+            if (nowMs - p.LastSentMs >= rto) {
+                if (p.RetryCount >= this.MaxRetries) {
+                    this.TimedOutCount = this.TimedOutCount + 1;
+                    this.sendWindow.RemoveAt(i);
+                    continue;
+                }
+                p.RetryCount = p.RetryCount + 1;
+                p.LastSentMs = nowMs;
+                due.Add(p);
+            }
+            i = i + 1;
+        }
+        return due;
+    }
+
+    // 处理对端回传的 Ack + 32-bit Selective Ack 位图（bit k 表示 ackSeq - 1 - k 已收到），确认并清理已达包。
+    public int ProcessAck(int ackSeq, uint ackBitfield) {
+        if (ackSeq <= 0) { return 0; }
+        int newlyAcked = 0;
+        int i = 0;
+        while (i < this.sendWindow.Count) {
+            ReliableEventPacket p = this.sendWindow[i];
+            bool hit = false;
+            if (p.Seq == ackSeq) {
+                hit = true;
+            } else if (p.Seq < ackSeq) {
+                int diff = ackSeq - p.Seq;
+                if (diff >= 1 && diff <= 32) {
+                    uint mask = 1U << (diff - 1);
+                    if ((ackBitfield & mask) != 0U) { hit = true; }
+                }
+            }
+            if (hit) {
+                p.Acked = true;
+                newlyAcked = newlyAcked + 1;
+                this.sendWindow.RemoveAt(i);
+            } else {
+                i = i + 1;
+            }
+        }
+        return newlyAcked;
+    }
+
+    // 接收一条来自对端的可靠包：更新 Selective Ack 位图、丢弃重复包、乱序缓存在保序窗口并在缺口补齐后严格按序交付。
+    public void ReceivePacket(int seq, int opcode, string payload) {
+        if (seq <= 0) { return; }
+        // 更新接收端 SACK 状态
+        if (this.remoteLatestSeq == 0) {
+            this.remoteLatestSeq = seq;
+            this.recvAckBitfield = 0U;
+        } else if (seq > this.remoteLatestSeq) {
+            int shift = seq - this.remoteLatestSeq;
+            if (shift >= 32) {
+                this.recvAckBitfield = 0U;
+            } else {
+                this.recvAckBitfield = (this.recvAckBitfield << shift) | (1U << (shift - 1));
+            }
+            this.remoteLatestSeq = seq;
+        } else if (seq < this.remoteLatestSeq) {
+            int diff = this.remoteLatestSeq - seq;
+            if (diff >= 1 && diff <= 32) {
+                this.recvAckBitfield = this.recvAckBitfield | (1U << (diff - 1));
+            }
+        }
+
+        // 丢弃已交付的老包或缓冲区内重复包
+        if (seq < this.nextExpectedRecvSeq) { return; }
+        for (int i = 0; i < this.recvReorderBuffer.Count; i = i + 1) {
+            if (this.recvReorderBuffer[i].Seq == seq) { return; }
+        }
+        this.recvReorderBuffer.Add(new ReliableEventPacket(seq, opcode, payload));
+
+        // 连续交付所有已就绪的期望序列号
+        bool advanced = true;
+        while (advanced) {
+            advanced = false;
+            for (int i = 0; i < this.recvReorderBuffer.Count; i = i + 1) {
+                if (this.recvReorderBuffer[i].Seq == this.nextExpectedRecvSeq) {
+                    this.deliveredQueue.Add(this.recvReorderBuffer[i]);
+                    this.recvReorderBuffer.RemoveAt(i);
+                    this.nextExpectedRecvSeq = this.nextExpectedRecvSeq + 1;
+                    advanced = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // 获取当前应随心跳/下行包捎带回传的 (AckSeq, AckBitfield)。
+    public void BuildAckHeader(out int ackSeq, out uint ackBitfield) {
+        ackSeq = this.remoteLatestSeq;
+        ackBitfield = this.recvAckBitfield;
+    }
+
+    // 取出本帧已严格按序就绪的全部事件并清空交付队列。
+    public List<ReliableEventPacket> DrainDelivered() {
+        List<ReliableEventPacket> res = new List<ReliableEventPacket>();
+        for (int i = 0; i < this.deliveredQueue.Count; i = i + 1) {
+            res.Add(this.deliveredQueue[i]);
+        }
+        this.deliveredQueue.Clear();
+        return res;
+    }
+}

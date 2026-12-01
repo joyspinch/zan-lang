@@ -1,0 +1,147 @@
+using System;
+using System.Collections.Generic;
+
+namespace Game.Net;
+
+// 商业级区域 + 扩窗分段（Expanding-Window ELO）匹配器：
+// - 同大区隔离（Region 精确匹配，杜绝跨洲高延迟对局）；
+// - 等待越久允许分差越宽（InitialSpread + SpreadPerSec * waitSec，封顶 MaxSpread），且双方 SLA 同时满足；
+// - 成局后按分段降序蛇形分队（0,1,1,0...），最小化两队实力差。
+public class NetMatchmaker {
+    public int InitialSpread;
+    public float SpreadPerSec;
+    public int MaxSpread;
+
+    private List<MatchTicket> queue;
+    private int nextMatchId;
+
+    public NetMatchmaker(int initialSpread, float spreadPerSec, int maxSpread) {
+        this.InitialSpread = initialSpread >= 0 ? initialSpread : 80;
+        this.SpreadPerSec = spreadPerSec >= 0.0f ? spreadPerSec : 15.0f;
+        this.MaxSpread = maxSpread >= this.InitialSpread ? maxSpread : 500;
+        this.queue = new List<MatchTicket>();
+        this.nextMatchId = 1;
+    }
+
+    public int QueueCount { get { return this.queue.Count; } }
+
+    public bool Enqueue(int playerId, string region, int rating, long nowMs) {
+        for (int i = 0; i < this.queue.Count; i = i + 1) {
+            if (this.queue[i].PlayerId == playerId) { return false; }
+        }
+        this.queue.Add(new MatchTicket(playerId, region, rating, nowMs));
+        return true;
+    }
+
+    public bool Cancel(int playerId) {
+        for (int i = 0; i < this.queue.Count; i = i + 1) {
+            if (this.queue[i].PlayerId == playerId) {
+                this.queue.RemoveAt(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public int AllowedSpreadFor(MatchTicket t, long nowMs) {
+        long waitMs = nowMs - t.EnqueuedMs;
+        if (waitMs < 0) { waitMs = 0; }
+        int spread = this.InitialSpread + (int)((double)this.SpreadPerSec * ((double)waitMs / 1000.0));
+        if (spread > this.MaxSpread) { spread = this.MaxSpread; }
+        return spread;
+    }
+
+    private static int AbsInt(int v) { return v < 0 ? 0 - v : v; }
+
+    // 尝试撮合一局（teamCount 支队伍 * teamSize 人）；成功返回 MatchFoundResult 并移除已匹配票据，否则 null。
+    public MatchFoundResult TryMatch(long nowMs, int teamSize, int teamCount) {
+        if (teamSize <= 0 || teamCount <= 0) { return null; }
+        int needed = teamSize * teamCount;
+        if (this.queue.Count < needed) { return null; }
+
+        for (int seedIdx = 0; seedIdx < this.queue.Count; seedIdx = seedIdx + 1) {
+            MatchTicket seed = this.queue[seedIdx];
+            int seedSpread = this.AllowedSpreadFor(seed, nowMs);
+
+            // 收集所有同大区且与 seed 双向分差均达标的候选索引
+            List<int> candidates = new List<int>();
+            candidates.Add(seedIdx);
+            for (int j = 0; j < this.queue.Count; j = j + 1) {
+                if (j == seedIdx) { continue; }
+                MatchTicket other = this.queue[j];
+                if (other.Region != seed.Region) { continue; }
+                int diff = AbsInt(other.Rating - seed.Rating);
+                int otherSpread = this.AllowedSpreadFor(other, nowMs);
+                if (diff <= seedSpread && diff <= otherSpread) {
+                    candidates.Add(j);
+                }
+            }
+            if (candidates.Count < needed) { continue; }
+
+            // 优先挑选与 seed 分差最接近的 needed 名玩家
+            for (int a = 1; a < candidates.Count; a = a + 1) {
+                int key = candidates[a];
+                int keyDiff = AbsInt(this.queue[key].Rating - seed.Rating);
+                int b = a - 1;
+                while (b >= 1 && AbsInt(this.queue[candidates[b]].Rating - seed.Rating) > keyDiff) {
+                    candidates[b + 1] = candidates[b];
+                    b = b - 1;
+                }
+                candidates[b + 1] = key;
+            }
+
+            List<MatchTicket> picked = new List<MatchTicket>();
+            int[] removeIndices = new int[needed];
+            for (int k = 0; k < needed; k = k + 1) {
+                int qi = candidates[k];
+                picked.Add(this.queue[qi]);
+                removeIndices[k] = qi;
+            }
+            // 从高下标到低下标删除，避免位移错乱
+            for (int a = 1; a < needed; a = a + 1) {
+                int key = removeIndices[a];
+                int b = a - 1;
+                while (b >= 0 && removeIndices[b] < key) {
+                    removeIndices[b + 1] = removeIndices[b];
+                    b = b - 1;
+                }
+                removeIndices[b + 1] = key;
+            }
+            for (int k = 0; k < needed; k = k + 1) {
+                this.queue.RemoveAt(removeIndices[k]);
+            }
+
+            // 按 ELO 降序排好，蛇形分队（0,1,1,0...）均衡战力
+            for (int a = 1; a < picked.Count; a = a + 1) {
+                MatchTicket key = picked[a];
+                int b = a - 1;
+                while (b >= 0 && picked[b].Rating < key.Rating) {
+                    picked[b + 1] = picked[b];
+                    b = b - 1;
+                }
+                picked[b + 1] = key;
+            }
+
+            int mid = this.nextMatchId;
+            this.nextMatchId = mid + 1;
+            MatchFoundResult res = new MatchFoundResult(mid, seed.Region);
+            int[] ratingSums = new int[teamCount];
+            for (int t = 0; t < teamCount; t = t + 1) {
+                res.Teams.Add(new List<int>());
+                ratingSums[t] = 0;
+            }
+            for (int k = 0; k < needed; k = k + 1) {
+                int round = k / teamCount;
+                int posInRound = k - round * teamCount;
+                int teamIdx = (round % 2 == 0) ? posInRound : (teamCount - 1 - posInRound);
+                res.Teams[teamIdx].Add(picked[k].PlayerId);
+                ratingSums[teamIdx] = ratingSums[teamIdx] + picked[k].Rating;
+            }
+            for (int t = 0; t < teamCount; t = t + 1) {
+                res.TeamAverageRatings.Add(ratingSums[t] / teamSize);
+            }
+            return res;
+        }
+        return null;
+    }
+}

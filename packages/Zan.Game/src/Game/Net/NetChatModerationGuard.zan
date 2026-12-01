@@ -1,0 +1,99 @@
+using System;
+using System.Collections.Generic;
+
+namespace Game.Net;
+
+// 商业联机聊天风控与合规审核器（Anti-Spam + Profanity Filter + Progressive Mute）：
+// - 滑动时间窗频控（防止刷屏洪泛）
+// - 连续重复消息抑制
+// - 大小写不敏感敏感词星号脱敏（***）
+// - 违规累计触发渐进式自动禁言
+public class NetChatModerationGuard {
+    public int MaxMessagesPerWindow;
+    public long WindowMs;
+    public int StrikesBeforeMute;
+    public long MuteDurationMs;
+
+    private List<string> bannedWordsLower;
+    private List<ChatSenderState> senders;
+
+    public NetChatModerationGuard(int maxMessagesPerWindow, long windowMs, int strikesBeforeMute, long muteDurationMs) {
+        this.MaxMessagesPerWindow = maxMessagesPerWindow >= 1 ? maxMessagesPerWindow : 5;
+        this.WindowMs = windowMs >= 1000 ? windowMs : 10000;
+        this.StrikesBeforeMute = strikesBeforeMute >= 1 ? strikesBeforeMute : 3;
+        this.MuteDurationMs = muteDurationMs >= 1000 ? muteDurationMs : 60000;
+        this.bannedWordsLower = new List<string>();
+        this.senders = new List<ChatSenderState>();
+    }
+
+    public void AddBannedWord(string word) {
+        if (word == null || word == "") { return; }
+        this.bannedWordsLower.Add(word.ToLower());
+    }
+
+    private ChatSenderState GetOrCreateSender(int playerId) {
+        for (int i = 0; i < this.senders.Count; i = i + 1) {
+            if (this.senders[i].PlayerId == playerId) { return this.senders[i]; }
+        }
+        ChatSenderState st = new ChatSenderState(playerId);
+        this.senders.Add(st);
+        return st;
+    }
+
+    private void RecordStrike(ChatSenderState st, long nowMs) {
+        st.Strikes = st.Strikes + 1;
+        if (st.Strikes >= this.StrikesBeforeMute) {
+            st.MutedUntilMs = nowMs + this.MuteDurationMs;
+            st.Strikes = 0;
+        }
+    }
+
+    public ChatModerationResult EvaluateMessage(int playerId, string text, long nowMs) {
+        if (text == null || text == "") {
+            return new ChatModerationResult(false, false, "", "empty");
+        }
+        ChatSenderState st = this.GetOrCreateSender(playerId);
+        if (nowMs < st.MutedUntilMs) {
+            return new ChatModerationResult(false, false, "", "muted");
+        }
+
+        // 清理过期时间窗样本
+        while (st.RecentSendTimesMs.Count > 0 && nowMs - st.RecentSendTimesMs[0] > this.WindowMs) {
+            st.RecentSendTimesMs.RemoveAt(0);
+        }
+        if (st.RecentSendTimesMs.Count >= this.MaxMessagesPerWindow) {
+            this.RecordStrike(st, nowMs);
+            return new ChatModerationResult(false, false, "", "rate_limit");
+        }
+        if (st.LastMessage == text && st.RecentSendTimesMs.Count > 0) {
+            this.RecordStrike(st, nowMs);
+            return new ChatModerationResult(false, false, "", "duplicate_spam");
+        }
+
+        // 大小写不敏感敏感词脱敏
+        string current = text;
+        bool masked = false;
+        for (int w = 0; w < this.bannedWordsLower.Count; w = w + 1) {
+            string bad = this.bannedWordsLower[w];
+            int badLen = bad.Length;
+            if (badLen <= 0) { continue; }
+            string stars = "";
+            for (int k = 0; k < badLen; k = k + 1) { stars = stars + "*"; }
+            string lower = current.ToLower();
+            int pos = lower.IndexOf(bad);
+            while (pos >= 0) {
+                masked = true;
+                string prefix = current.Substring(0, pos);
+                string suffix = current.Substring(pos + badLen);
+                current = prefix + stars + suffix;
+                lower = current.ToLower();
+                pos = lower.IndexOf(bad);
+            }
+        }
+
+        st.RecentSendTimesMs.Add(nowMs);
+        st.LastMessage = text;
+        if (masked) { this.RecordStrike(st, nowMs); }
+        return new ChatModerationResult(true, masked, current, "");
+    }
+}

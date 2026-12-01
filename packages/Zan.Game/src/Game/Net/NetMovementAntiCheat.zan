@@ -1,0 +1,118 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+
+namespace Game.Net;
+
+// 服务端权威移动与变速齿轮反作弊校验器：
+// 检测瞬移外挂（Teleport）、超速外挂（Speedhack）与客户端时钟加速（Cheat Engine Speedhack 累计 dt 超前），
+// 支持正常网络抖动宽容度、违规分随时间自然衰减，返回 Accepted / RubberBand（拉回上一次合法坐标）/ Kick。
+public class NetMovementAntiCheat {
+    public float SpeedToleranceMultiplier;
+    public float JitterAllowanceMeters;
+    public float MaxClockLeadSec;
+    public float KickThreshold;
+    public float ViolationDecayPerSec;
+
+    private Dictionary<int, PeerMovementAudit> peers;
+
+    public NetMovementAntiCheat() {
+        this.SpeedToleranceMultiplier = 1.15f;
+        this.JitterAllowanceMeters = 0.35f;
+        this.MaxClockLeadSec = 0.25f;
+        this.KickThreshold = 100.0f;
+        this.ViolationDecayPerSec = 4.0f;
+        this.peers = new Dictionary<int, PeerMovementAudit>();
+    }
+
+    private PeerMovementAudit GetOrCreate(int peerId) {
+        PeerMovementAudit audit;
+        if (this.peers.TryGetValue(peerId, out audit)) { return audit; }
+        audit = new PeerMovementAudit(peerId);
+        this.peers.Add(peerId, audit);
+        return audit;
+    }
+
+    public void RemovePeer(int peerId) {
+        this.peers.Remove(peerId);
+    }
+
+    public Vector3 GetAuthoritativePosition(int peerId) {
+        PeerMovementAudit audit;
+        if (this.peers.TryGetValue(peerId, out audit)) { return audit.LastValidPos; }
+        return new Vector3(0.0f, 0.0f, 0.0f);
+    }
+
+    public float GetViolationScore(int peerId) {
+        PeerMovementAudit audit;
+        if (this.peers.TryGetValue(peerId, out audit)) { return audit.ViolationScore; }
+        return 0.0f;
+    }
+
+    // 校验一次客户端上报的位移与步长；返回 MovementVerdict 常量。
+    public int ValidateMove(int peerId, Vector3 claimedPos, float claimedDtSec,
+                            long serverNowMs, float maxSpeedPerSec, float teleportThreshold) {
+        PeerMovementAudit audit = this.GetOrCreate(peerId);
+        if (!audit.Initialized) {
+            audit.Initialized = true;
+            audit.LastValidPos = claimedPos;
+            audit.LastServerMs = serverNowMs;
+            return MovementVerdict.Accepted;
+        }
+
+        long deltaMs = serverNowMs - audit.LastServerMs;
+        if (deltaMs < 0) { deltaMs = 0; }
+        float serverDtSec = (float)deltaMs / 1000.0f;
+        audit.LastServerMs = serverNowMs;
+
+        // 1. 客户端时钟加速检测（仅累计正向超前，不误伤卡顿掉帧玩家）
+        float dtDiff = claimedDtSec - serverDtSec;
+        audit.ClockLeadSec = audit.ClockLeadSec + dtDiff;
+        if (audit.ClockLeadSec < 0.0f) { audit.ClockLeadSec = 0.0f; }
+
+        bool clockCheat = claimedDtSec < 0.0f || audit.ClockLeadSec > this.MaxClockLeadSec;
+
+        // 2. 位移与瞬移检测
+        float dx = claimedPos.X - audit.LastValidPos.X;
+        float dy = claimedPos.Y - audit.LastValidPos.Y;
+        float dz = claimedPos.Z - audit.LastValidPos.Z;
+        float dist = (float)Math.Sqrt((double)(dx * dx + dy * dy + dz * dz));
+
+        if (teleportThreshold > 0.0f && dist > teleportThreshold) {
+            audit.ViolationScore = audit.ViolationScore + 55.0f;
+            audit.RejectCount = audit.RejectCount + 1;
+            return audit.ViolationScore >= this.KickThreshold
+                ? MovementVerdict.KickSuspectedCheat
+                : MovementVerdict.RubberBand;
+        }
+
+        float effDt = serverDtSec > claimedDtSec ? serverDtSec : claimedDtSec;
+        if (effDt < 0.016f) { effDt = 0.016f; }
+        float maxAllowed = maxSpeedPerSec * effDt * this.SpeedToleranceMultiplier + this.JitterAllowanceMeters;
+        if (dist > maxAllowed) {
+            audit.ViolationScore = audit.ViolationScore + 30.0f;
+            audit.RejectCount = audit.RejectCount + 1;
+            return audit.ViolationScore >= this.KickThreshold
+                ? MovementVerdict.KickSuspectedCheat
+                : MovementVerdict.RubberBand;
+        }
+
+        if (clockCheat) {
+            audit.ViolationScore = audit.ViolationScore + 35.0f;
+            audit.RejectCount = audit.RejectCount + 1;
+            // 扣除本次超前量避免单次抖动连环触发
+            audit.ClockLeadSec = this.MaxClockLeadSec * 0.5f;
+            return audit.ViolationScore >= this.KickThreshold
+                ? MovementVerdict.KickSuspectedCheat
+                : MovementVerdict.RubberBand;
+        }
+
+        // 合法移动：更新权威位置并按时间衰减历史违规分
+        audit.LastValidPos = claimedPos;
+        if (audit.ViolationScore > 0.0f && serverDtSec > 0.0f) {
+            audit.ViolationScore = audit.ViolationScore - this.ViolationDecayPerSec * serverDtSec;
+            if (audit.ViolationScore < 0.0f) { audit.ViolationScore = 0.0f; }
+        }
+        return MovementVerdict.Accepted;
+    }
+}

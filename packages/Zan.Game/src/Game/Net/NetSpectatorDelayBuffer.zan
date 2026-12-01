@@ -1,0 +1,105 @@
+using System;
+using System.Collections.Generic;
+
+namespace Game.Net;
+
+// 竞技防窥屏延迟观战缓冲器（Esports Delayed Spectator Buffer）：
+// - 强制保留 DelayTicks 防窥屏延迟窗口（只有 <= latestTick - DelayTicks 的帧才对观战者解锁）
+// - 支持慢放/倍速（0.25x..4.0x）、暂停/恢复与历史滑窗回拉（Seek），自动按 MaxHistoryFrames 限内存
+public class NetSpectatorDelayBuffer {
+    public int DelayTicks;
+    public int MaxHistoryFrames;
+    public float PlaybackSpeed;
+    public bool Paused;
+    public int LatestIngestedTick;
+    public int CurrentPlayTick;
+
+    private List<SpectatorFrameRecord> frames;
+    private float playTickAccumulator;
+
+    public NetSpectatorDelayBuffer(int delayTicks, int maxHistoryFrames) {
+        this.DelayTicks = delayTicks >= 0 ? delayTicks : 180;
+        this.MaxHistoryFrames = maxHistoryFrames > 16 ? maxHistoryFrames : 600;
+        this.PlaybackSpeed = 1.0f;
+        this.Paused = false;
+        this.LatestIngestedTick = 0;
+        this.CurrentPlayTick = 0;
+        this.frames = new List<SpectatorFrameRecord>();
+        this.playTickAccumulator = 0.0f;
+    }
+
+    public int BufferedCount { get { return this.frames.Count; } }
+
+    // 实时摄入权威服广播的最新快照帧。
+    public void PushLiveFrame(int tick, long serverTimeMs, string snapshotPayload) {
+        if (tick <= this.LatestIngestedTick && this.frames.Count > 0) { return; }
+        this.LatestIngestedTick = tick;
+        this.frames.Add(new SpectatorFrameRecord(tick, serverTimeMs, snapshotPayload));
+        while (this.frames.Count > this.MaxHistoryFrames) {
+            this.frames.RemoveAt(0);
+        }
+    }
+
+    public int SafeWatchableTick {
+        get {
+            int safe = this.LatestIngestedTick - this.DelayTicks;
+            return safe > 0 ? safe : 0;
+        }
+    }
+
+    public bool IsDelayReady {
+        get {
+            if (this.frames.Count == 0) { return false; }
+            return this.SafeWatchableTick >= this.frames[0].Tick;
+        }
+    }
+
+    public void SetPlaybackSpeed(float speed) {
+        if (speed < 0.25f) { speed = 0.25f; }
+        if (speed > 4.0f) { speed = 4.0f; }
+        this.PlaybackSpeed = speed;
+    }
+
+    // 观战进度条跳转（自动钳位到 [最早缓存帧 .. 防窥屏安全上限 SafeWatchableTick]）。
+    public bool SeekToTick(int targetTick) {
+        if (!this.IsDelayReady) { return false; }
+        int minT = this.frames[0].Tick;
+        int maxT = this.SafeWatchableTick;
+        int clamped = targetTick;
+        if (clamped < minT) { clamped = minT; }
+        if (clamped > maxT) { clamped = maxT; }
+        this.CurrentPlayTick = clamped;
+        this.playTickAccumulator = (float)clamped;
+        return true;
+    }
+
+    // 步进一帧观战播放器：按 PlaybackSpeed 推进播放指针并返回当前应渲染的观战帧（未满防窥屏延迟返回 null）。
+    public SpectatorFrameRecord StepPlayback(float tickDelta) {
+        if (!this.IsDelayReady) { return null; }
+        int minT = this.frames[0].Tick;
+        int maxT = this.SafeWatchableTick;
+        if (this.CurrentPlayTick < minT) {
+            this.CurrentPlayTick = minT;
+            this.playTickAccumulator = (float)minT;
+        }
+        if (!this.Paused && tickDelta > 0.0f) {
+            this.playTickAccumulator = this.playTickAccumulator + tickDelta * this.PlaybackSpeed;
+            if (this.playTickAccumulator > (float)maxT) {
+                this.playTickAccumulator = (float)maxT;
+            }
+            this.CurrentPlayTick = (int)this.playTickAccumulator;
+        }
+        if (this.CurrentPlayTick > maxT) { this.CurrentPlayTick = maxT; }
+
+        SpectatorFrameRecord best = null;
+        for (int i = 0; i < this.frames.Count; i = i + 1) {
+            SpectatorFrameRecord rec = this.frames[i];
+            if (rec.Tick <= this.CurrentPlayTick) {
+                best = rec;
+            } else {
+                break;
+            }
+        }
+        return best;
+    }
+}

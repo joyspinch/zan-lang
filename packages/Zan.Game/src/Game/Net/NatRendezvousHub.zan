@@ -1,0 +1,78 @@
+using System;
+using System.Collections.Generic;
+using System.Net.Sockets;
+
+namespace Game.Net;
+
+public class NatRendezvousHub : IDisposable {
+    private UdpClient udp;
+    private List<NatPeerEndpoint> entries;
+
+    public NatRendezvousHub(UdpClient socket) {
+        this.udp = socket;
+        this.entries = new List<NatPeerEndpoint>();
+    }
+
+    public static NatRendezvousHub Bind(string host, int port) {
+        UdpClient u = UdpClient.Bind(host, port);
+        if (u == null) { return null; }
+        return new NatRendezvousHub(u);
+    }
+
+    public int RegisteredCount { get { return this.entries.Count; } }
+
+    // 非阻塞处理所有到达的 REG 信令并向同房间的对端广播公网端点。
+    public int Poll() {
+        if (this.udp == null) { return 0; }
+        int handled = 0;
+        for (int i = 0; i < 64; i = i + 1) {
+            string msg = Socket.RecvFromPeer(this.udp.GetSocket(), 512);
+            if (msg == null || msg.Length == 0) { break; }
+            string ip = Socket.PeerIp();
+            int port = Socket.PeerPort();
+            if (ip == null || ip.Length == 0 || port <= 0) { continue; }
+            List<string> parts = msg.Split("|");
+            if (parts.Count >= 3 && parts[0] == "REG") {
+                string room = parts[1];
+                string peer = parts[2];
+                this.RegisterAndNotify(room, peer, ip, port);
+                handled = handled + 1;
+            }
+        }
+        return handled;
+    }
+
+    private void RegisterAndNotify(string room, string peerName, string ip, int port) {
+        NatPeerEndpoint self = null;
+        for (int i = 0; i < this.entries.Count; i = i + 1) {
+            NatPeerEndpoint e = this.entries[i];
+            if (e.Room == room && e.PeerName == peerName) {
+                e.PublicIp = ip;
+                e.PublicPort = port;
+                self = e;
+                break;
+            }
+        }
+        if (self == null) {
+            self = new NatPeerEndpoint(room, peerName, ip, port);
+            this.entries.Add(self);
+        }
+        // 与同房间的其它对端双向交换公网地址
+        for (int i = 0; i < this.entries.Count; i = i + 1) {
+            NatPeerEndpoint other = this.entries[i];
+            if (other.Room != room || other.PeerName == peerName) { continue; }
+            string toOther = "PEER|" + self.PeerName + "|" + self.PublicIp + "|" + Convert.ToString(self.PublicPort);
+            string toSelf = "PEER|" + other.PeerName + "|" + other.PublicIp + "|" + Convert.ToString(other.PublicPort);
+            this.udp.SendTo(toOther, other.PublicIp, other.PublicPort);
+            this.udp.SendTo(toSelf, self.PublicIp, self.PublicPort);
+        }
+    }
+
+    public void Dispose() {
+        this.entries.Clear();
+        if (this.udp != null) {
+            this.udp.Close();
+            this.udp = null;
+        }
+    }
+}

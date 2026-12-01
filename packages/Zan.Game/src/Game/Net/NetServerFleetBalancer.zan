@@ -1,0 +1,115 @@
+using System;
+using System.Collections.Generic;
+
+namespace Game.Net;
+
+// 专用游戏服集群调度与零停机摘流管理器（对标 Agones / GameLift 商业后端调度）：
+// 按区域隔离选服、支持心跳超时自动摘除、支持装箱优先（Bin-Packing，便于云弹性缩容空闲节点）
+// 或最轻负载策略，并支持零中断优雅排空（BeginDrain 停接新局、放行在跑对局直至清零）。
+public class NetServerFleetBalancer {
+    public long HeartbeatTimeoutMs;
+    public float MaxAllocCpuLoad;
+    public bool PreferBinPacking; // true = 装箱紧凑分配，false = 最低负载分散
+
+    private List<DedicatedServerNode> nodes;
+
+    public NetServerFleetBalancer(long heartbeatTimeoutMs) {
+        this.HeartbeatTimeoutMs = heartbeatTimeoutMs > 0 ? heartbeatTimeoutMs : 15000;
+        this.MaxAllocCpuLoad = 0.85f;
+        this.PreferBinPacking = true;
+        this.nodes = new List<DedicatedServerNode>();
+    }
+
+    public int NodeCount { get { return this.nodes.Count; } }
+
+    public void RegisterOrHeartbeat(string serverId, string region, string address,
+                                    int activeMatches, int maxMatches, float cpuLoad, long nowMs) {
+        if (serverId == null || serverId == "") { return; }
+        DedicatedServerNode found = this.FindNode(serverId);
+        if (found == null) {
+            found = new DedicatedServerNode(serverId, region, address, maxMatches);
+            this.nodes.Add(found);
+        }
+        found.Region = region != null ? region : "";
+        found.Address = address != null ? address : "";
+        found.ActiveMatches = activeMatches >= 0 ? activeMatches : 0;
+        found.MaxMatches = maxMatches > 0 ? maxMatches : 1;
+        found.CpuLoad = cpuLoad;
+        found.LastHeartbeatMs = nowMs;
+    }
+
+    public DedicatedServerNode FindNode(string serverId) {
+        if (serverId == null) { return null; }
+        for (int i = 0; i < this.nodes.Count; i = i + 1) {
+            if (this.nodes[i].ServerId == serverId) { return this.nodes[i]; }
+        }
+        return null;
+    }
+
+    // 优雅摘流：停止向该节点分配新对局，允许已开局玩家自然完赛。
+    public bool BeginDrain(string serverId) {
+        DedicatedServerNode n = this.FindNode(serverId);
+        if (n == null) { return false; }
+        n.Draining = true;
+        return true;
+    }
+
+    public bool IsSafeToShutdown(string serverId) {
+        DedicatedServerNode n = this.FindNode(serverId);
+        if (n == null) { return true; }
+        return n.Draining && n.ActiveMatches <= 0;
+    }
+
+    // 清理超时失联节点，返回移除数量。
+    public int PurgeStaleNodes(long nowMs) {
+        int removed = 0;
+        for (int i = this.nodes.Count - 1; i >= 0; i = i - 1) {
+            if (nowMs - this.nodes[i].LastHeartbeatMs > this.HeartbeatTimeoutMs) {
+                this.nodes.RemoveAt(i);
+                removed = removed + 1;
+            }
+        }
+        return removed;
+    }
+
+    // 为目标区域分配一台健康且未摘流的专用服务器并原子占位（ActiveMatches + 1）；无可用节点返回 null。
+    public DedicatedServerNode AllocateMatch(string region, long nowMs) {
+        DedicatedServerNode best = null;
+        for (int i = 0; i < this.nodes.Count; i = i + 1) {
+            DedicatedServerNode n = this.nodes[i];
+            if (n.Region != region) { continue; }
+            if (n.Draining) { continue; }
+            if (nowMs - n.LastHeartbeatMs > this.HeartbeatTimeoutMs) { continue; }
+            if (n.ActiveMatches >= n.MaxMatches) { continue; }
+            if (n.CpuLoad > this.MaxAllocCpuLoad) { continue; }
+
+            if (best == null) {
+                best = n;
+            } else if (this.PreferBinPacking) {
+                // 装箱优先：选剩余空位更少（更满）的机器，腾空其余机器以便弹性缩容
+                int remN = n.MaxMatches - n.ActiveMatches;
+                int remBest = best.MaxMatches - best.ActiveMatches;
+                if (remN < remBest || (remN == remBest && n.CpuLoad < best.CpuLoad)) {
+                    best = n;
+                }
+            } else {
+                // 均衡优先：选负载最低的机器
+                if (n.ActiveMatches < best.ActiveMatches ||
+                    (n.ActiveMatches == best.ActiveMatches && n.CpuLoad < best.CpuLoad)) {
+                    best = n;
+                }
+            }
+        }
+        if (best != null) {
+            best.ActiveMatches = best.ActiveMatches + 1;
+        }
+        return best;
+    }
+
+    public void ReleaseMatch(string serverId) {
+        DedicatedServerNode n = this.FindNode(serverId);
+        if (n != null && n.ActiveMatches > 0) {
+            n.ActiveMatches = n.ActiveMatches - 1;
+        }
+    }
+}

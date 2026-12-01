@@ -1,0 +1,105 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+
+namespace Game.Net;
+
+// 商业 FPS/TPS 服务端延迟补偿命中回溯器（Source Engine / Overwatch 历史姿态回卷）：
+// - 维护单实体按时间递增的有限长度历史快照缓冲
+// - 按客户端开火时刻（受最大回溯窗口 MaxRewindMs 钳制防外挂）在相邻快照间线性插值还原球形受击盒
+// - 执行射线-球体精确相交判定
+public class NetLagCompHitboxTracker {
+    public int MaxHistory;
+    public long MaxRewindMs;
+    private List<LagCompPoseSample> history;
+
+    public NetLagCompHitboxTracker(int maxHistory, long maxRewindMs) {
+        this.MaxHistory = maxHistory > 2 ? maxHistory : 32;
+        this.MaxRewindMs = maxRewindMs > 0L ? maxRewindMs : 250L;
+        this.history = new List<LagCompPoseSample>();
+    }
+
+    public int SampleCount() {
+        return this.history.Count;
+    }
+
+    public bool RecordPose(long serverTimeMs, Vector3 center, float radius) {
+        if (this.history.Count > 0) {
+            LagCompPoseSample last = this.history[this.history.Count - 1];
+            if (serverTimeMs < last.ServerTimeMs) { return false; }
+        }
+        this.history.Add(new LagCompPoseSample(serverTimeMs, center, radius));
+        while (this.history.Count > this.MaxHistory) {
+            this.history.RemoveAt(0);
+        }
+        return true;
+    }
+
+    // 根据当前服务端时刻 nowMs 与客户端声称的开火时刻 clientShotTimeMs（受 MaxRewindMs 钳制）
+    // 计算回溯后的受击球心与半径。
+    public bool SampleRewoundPose(long nowMs, long clientShotTimeMs, out Vector3 outCenter, out float outRadius) {
+        outCenter = new Vector3(0.0f, 0.0f, 0.0f);
+        outRadius = 0.0f;
+        int n = this.history.Count;
+        if (n == 0) { return false; }
+
+        long minAllowed = nowMs - this.MaxRewindMs;
+        long targetMs = clientShotTimeMs;
+        if (targetMs < minAllowed) { targetMs = minAllowed; }
+        if (targetMs > nowMs) { targetMs = nowMs; }
+
+        if (targetMs <= this.history[0].ServerTimeMs) {
+            outCenter = this.history[0].Center;
+            outRadius = this.history[0].Radius;
+            return true;
+        }
+        if (targetMs >= this.history[n - 1].ServerTimeMs) {
+            outCenter = this.history[n - 1].Center;
+            outRadius = this.history[n - 1].Radius;
+            return true;
+        }
+
+        for (int i = 0; i < n - 1; i = i + 1) {
+            LagCompPoseSample a = this.history[i];
+            LagCompPoseSample b = this.history[i + 1];
+            if (targetMs >= a.ServerTimeMs && targetMs <= b.ServerTimeMs) {
+                long span = b.ServerTimeMs - a.ServerTimeMs;
+                float t = span > 0L ? ((float)(targetMs - a.ServerTimeMs) / (float)span) : 0.0f;
+                outCenter = new Vector3(
+                    a.Center.X + (b.Center.X - a.Center.X) * t,
+                    a.Center.Y + (b.Center.Y - a.Center.Y) * t,
+                    a.Center.Z + (b.Center.Z - a.Center.Z) * t);
+                outRadius = a.Radius + (b.Radius - a.Radius) * t;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 执行回溯射线-球体命中检测（rayDir 会自动归一化）。
+    public bool CheckRewoundRayHit(long nowMs, long clientShotTimeMs,
+                                   Vector3 rayOrigin, Vector3 rayDir, float maxRange) {
+        Vector3 center;
+        float radius;
+        if (!this.SampleRewoundPose(nowMs, clientShotTimeMs, out center, out radius)) {
+            return false;
+        }
+        float dirLen = (float)Math.Sqrt((double)(rayDir.X * rayDir.X + rayDir.Y * rayDir.Y + rayDir.Z * rayDir.Z));
+        if (dirLen <= 0.00001f) { return false; }
+        float dx = rayDir.X / dirLen;
+        float dy = rayDir.Y / dirLen;
+        float dz = rayDir.Z / dirLen;
+
+        float ox = rayOrigin.X - center.X;
+        float oy = rayOrigin.Y - center.Y;
+        float oz = rayOrigin.Z - center.Z;
+        float b = ox * dx + oy * dy + oz * dz;
+        float c = (ox * ox + oy * oy + oz * oz) - (radius * radius);
+        float disc = b * b - c;
+        if (disc < 0.0f) { return false; }
+        float sqrtDisc = (float)Math.Sqrt((double)disc);
+        float tHit = -b - sqrtDisc;
+        if (tHit < 0.0f) { tHit = -b + sqrtDisc; }
+        return tHit >= 0.0f && tHit <= maxRange;
+    }
+}
