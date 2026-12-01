@@ -1,28 +1,37 @@
-// rt_timer_core.zan: Min-heap timer engine, O(1) frame delay cancel index (dix),
+// rt_timer_core.zan: 6-level Hierarchical Timing Wheel (64 slots x 6 levels,
+// 64-bit occupancy bitmaps, O(1) insert/cancel/next-timeout), O(1) frame delay
+// cancel index (dix), O(1) public timer ID index (pix), virtual clock hook (S18),
 // dispatch mutual exclusion, monotonic us/ms clocks, and epoch/local offset.
 // Replaces src/runtime/timer/rt_timer_core.c in 100% pure Zan.
 
 namespace Zan.Runtime.Timer;
 
-// TimerEntry layout (112 bytes, 8-byte aligned):
-//  0: long DueUs
-//  8: long Id
-// 16: long Interval
-// 24: long ExecMsec
-// 32: long ExecCount
-// 40: long Round
-// 48: ulong Sequence
-// 56: int Kind (0 = DELAY, 1 = PUBLIC)
-// 60: int Removed
-// 64: int Waking
-// 68: int Dead
-// 72: nint Dnext
-// 80: nint Callback
-// 88: nint CallbackCtx
-// 96: nint Frame
+// TimerEntry layout (160 bytes, 8-byte aligned):
+//   0: long DueUs
+//   8: long Id
+//  16: long Interval
+//  24: long ExecMsec
+//  32: long ExecCount
+//  40: long Round
+//  48: ulong Sequence
+//  56: int Kind (0 = DELAY, 1 = PUBLIC)
+//  60: int Removed
+//  64: int Waking
+//  68: int WLoc (-1 = not in wheel, 0..383 = lvl*64 + slot, 384 = overflow)
+//  72: nint Dnext      (frame delay index chain)
+//  80: nint Callback
+//  88: nint CallbackCtx
+//  96: nint Frame
 // 104: nint Step
+// 112: nint WPrev      (intrusive timing wheel bucket doubly-linked list)
+// 120: nint WNext
+// 128: nint PubPrev    (intrusive active public-timer list for O(1) clear/list)
+// 136: nint PubNext
+// 144: int PubLinked   (1 iff linked in s_pubHead + s_pix)
+// 148: int Pad0
+// 152: long Pad1
 static class TimerEntryOff {
-    internal const long SIZE = 112L;
+    internal const long SIZE = 160L;
     internal const long DUE_US = 0L;
     internal const long ID = 8L;
     internal const long INTERVAL = 16L;
@@ -33,21 +42,37 @@ static class TimerEntryOff {
     internal const long KIND = 56L;
     internal const long REMOVED = 60L;
     internal const long WAKING = 64L;
-    internal const long DEAD = 68L;
+    internal const long WLOC = 68L;
     internal const long DNEXT = 72L;
     internal const long CALLBACK = 80L;
     internal const long CALLBACK_CTX = 88L;
     internal const long FRAME = 96L;
     internal const long STEP = 104L;
+    internal const long WPREV = 112L;
+    internal const long WNEXT = 120L;
+    internal const long PUB_PREV = 128L;
+    internal const long PUB_NEXT = 136L;
+    internal const long PUB_LINKED = 144L;
 
     internal const int KIND_DELAY = 0;
     internal const int KIND_PUBLIC = 1;
+    internal const int WLOC_NONE = -1;
+    internal const int WLOC_OVERFLOW = 384;
 }
 
 static class RtTimerCore {
-    static nint s_heap = (nint)0;
-    static ulong s_heapLen = 0UL;
-    static ulong s_heapCap = 0UL;
+    // 6-level hierarchical timing wheel: 64 slots per level, 1ms base tick
+    // L0: 64 * 1ms = 64ms; L1: ~4.1s; L2: ~4.4m; L3: ~4.7h; L4: ~12.4d; L5: ~2.17y
+    const int WHEEL_LEVELS = 6;
+    const int WHEEL_SLOTS = 64;
+    const int WHEEL_TOTAL_BUCKETS = 384;
+
+    static nint s_wheelBuckets = (nint)0; // nint[384] bucket heads
+    static nint s_wheelOcc = (nint)0;     // ulong[6] 64-bit occupancy bitmaps
+    static nint s_overflowHead = (nint)0;
+    static long s_wheelTick = 0L;
+    static int s_wheelPrimed = 0;
+
     static long s_nextId = 1L;
     static long s_round = 0L;
     static ulong s_sequence = 0UL;
@@ -61,9 +86,19 @@ static class RtTimerCore {
     static nint s_dix = (nint)0;
     static ulong s_dixCap = 0UL;
     static ulong s_dixLen = 0UL;
-    static ulong s_heapDead = 0UL;
+
+    // Public timer O(1) ID hash table { long id (0), nint entry (8) } + intrusive list
+    static nint s_pix = (nint)0;
+    static ulong s_pixCap = 0UL;
+    static ulong s_pixLen = 0UL;
+    static nint s_pubHead = (nint)0;
+    static long s_pubCount = 0L;
 
     static int s_dispatchBusy = 0;
+
+    // Virtual clock (S18 deterministic single-threaded testing)
+    static int s_vclockActive = 0;
+    static long s_vclockUs = 0L;
 
     static long s_quantumMs = -1L;
 #if WINDOWS
@@ -77,10 +112,30 @@ static class RtTimerCore {
         return hook;
     }
 
-    // ---- Clocks ----
+    // ---- Clocks & Virtual Clock (S18) ----
+
+    [Export("zan_timer_virtual_enable")]
+    public static void VirtualClockEnable(long startUs) {
+        Atomic.Store(ref s_vclockUs, startUs >= 0L ? startUs : 0L, MemoryOrder.Release);
+        Atomic.Store(ref s_vclockActive, 1, MemoryOrder.Release);
+    }
+
+    [Export("zan_timer_virtual_advance_us")]
+    public static long VirtualClockAdvanceUs(long deltaUs) {
+        if (deltaUs <= 0L) return Atomic.Load(ref s_vclockUs, MemoryOrder.Acquire);
+        return Atomic.FetchAdd(ref s_vclockUs, deltaUs, MemoryOrder.AcqRel) + deltaUs;
+    }
+
+    [Export("zan_timer_virtual_disable")]
+    public static void VirtualClockDisable() {
+        Atomic.Store(ref s_vclockActive, 0, MemoryOrder.Release);
+    }
 
     [Export("zan_timer_now_ms")]
     public static long TimerNowMs() {
+        if (Atomic.Load(ref s_vclockActive, MemoryOrder.Acquire) != 0) {
+            return Atomic.Load(ref s_vclockUs, MemoryOrder.Acquire) / 1000L;
+        }
 #if WINDOWS
         return (long)RtPlat.WinGetTickCount64();
 #else
@@ -125,6 +180,9 @@ static class RtTimerCore {
 
     [Export("zan_co_precise_us")]
     public static long CoPreciseUs() {
+        if (Atomic.Load(ref s_vclockActive, MemoryOrder.Acquire) != 0) {
+            return Atomic.Load(ref s_vclockUs, MemoryOrder.Acquire);
+        }
 #if WINDOWS
         long c = 0L;
         RtPlat.WinQueryPerformanceCounter(NativeMemory.AddressOf(ref c));
@@ -148,7 +206,30 @@ static class RtTimerCore {
 #endif
     }
 
-    // ---- Min-heap helpers (caller holds TimerLock) ----
+    // ---- 6-Level Hierarchical Timing Wheel (caller holds TimerLock) ----
+
+    static int Ctz64(ulong v) {
+        if (v == 0UL) return 64;
+        int n = 0;
+        if ((v & 0x00000000FFFFFFFFUL) == 0UL) { n += 32; v >>= 32; }
+        if ((v & 0x000000000000FFFFUL) == 0UL) { n += 16; v >>= 16; }
+        if ((v & 0x00000000000000FFUL) == 0UL) { n += 8; v >>= 8; }
+        if ((v & 0x000000000000000FUL) == 0UL) { n += 4; v >>= 4; }
+        if ((v & 0x0000000000000003UL) == 0UL) { n += 2; v >>= 2; }
+        if ((v & 0x0000000000000001UL) == 0UL) { n += 1; }
+        return n;
+    }
+
+    static bool WheelEnsure() {
+        if (s_wheelBuckets != (nint)0 && s_wheelOcc != (nint)0) return true;
+        if (s_wheelBuckets == (nint)0) {
+            s_wheelBuckets = RtPlat.CCalloc((ulong)WHEEL_TOTAL_BUCKETS, 8UL);
+        }
+        if (s_wheelOcc == (nint)0) {
+            s_wheelOcc = RtPlat.CCalloc((ulong)WHEEL_LEVELS, 8UL);
+        }
+        return s_wheelBuckets != (nint)0 && s_wheelOcc != (nint)0;
+    }
 
     static bool TimerLess(nint a, nint b) {
         long da = NativeMemory.Read<long>(a + (nint)TimerEntryOff.DUE_US);
@@ -158,68 +239,352 @@ static class RtTimerCore {
                NativeMemory.Read<ulong>(b + (nint)TimerEntryOff.SEQUENCE);
     }
 
-    static void HeapSwap(ulong a, ulong b) {
-        nint ea = NativeMemory.At<nint>(s_heap, (long)a);
-        nint eb = NativeMemory.At<nint>(s_heap, (long)b);
-        NativeMemory.At<nint>(s_heap, (long)a) = eb;
-        NativeMemory.At<nint>(s_heap, (long)b) = ea;
+    static void WheelLinkBucket(int loc, nint entry) {
+        NativeMemory.Write<int>(entry + (nint)TimerEntryOff.WLOC, loc);
+        NativeMemory.Write<nint>(entry + (nint)TimerEntryOff.WPREV, (nint)0);
+        if (loc == TimerEntryOff.WLOC_OVERFLOW) {
+            nint head = s_overflowHead;
+            NativeMemory.Write<nint>(entry + (nint)TimerEntryOff.WNEXT, head);
+            if (head != (nint)0) NativeMemory.Write<nint>(head + (nint)TimerEntryOff.WPREV, entry);
+            s_overflowHead = entry;
+            return;
+        }
+        nint bptr = s_wheelBuckets + (nint)((long)loc * 8L);
+        nint h = NativeMemory.Read<nint>(bptr);
+        NativeMemory.Write<nint>(entry + (nint)TimerEntryOff.WNEXT, h);
+        if (h != (nint)0) NativeMemory.Write<nint>(h + (nint)TimerEntryOff.WPREV, entry);
+        NativeMemory.Write<nint>(bptr, entry);
+        int lvl = loc >> 6;
+        int slot = loc & 63;
+        nint occPtr = s_wheelOcc + (nint)((long)lvl * 8L);
+        NativeMemory.Write<ulong>(occPtr, NativeMemory.Read<ulong>(occPtr) | (1UL << slot));
     }
 
-    static int HeapPush(nint entry) {
-        if (s_heapLen == s_heapCap) {
-            ulong cap = s_heapCap != 0UL ? s_heapCap * 2UL : 64UL;
-            nint heap = RtPlat.CRealloc(s_heap, cap * 8UL);
-            if (heap == (nint)0) {
-                NativeMemory.Write<int>(entry + (nint)TimerEntryOff.REMOVED, 1);
-                return -1;
+    static void WheelUnlink(nint entry) {
+        int loc = NativeMemory.Read<int>(entry + (nint)TimerEntryOff.WLOC);
+        if (loc == TimerEntryOff.WLOC_NONE) return;
+        nint prev = NativeMemory.Read<nint>(entry + (nint)TimerEntryOff.WPREV);
+        nint next = NativeMemory.Read<nint>(entry + (nint)TimerEntryOff.WNEXT);
+        if (prev != (nint)0) {
+            NativeMemory.Write<nint>(prev + (nint)TimerEntryOff.WNEXT, next);
+        } else if (loc == TimerEntryOff.WLOC_OVERFLOW) {
+            s_overflowHead = next;
+        } else {
+            NativeMemory.Write<nint>(s_wheelBuckets + (nint)((long)loc * 8L), next);
+            if (next == (nint)0) {
+                int lvl = loc >> 6;
+                int slot = loc & 63;
+                nint occPtr = s_wheelOcc + (nint)((long)lvl * 8L);
+                NativeMemory.Write<ulong>(occPtr, NativeMemory.Read<ulong>(occPtr) & ~(1UL << slot));
             }
-            s_heap = heap;
-            s_heapCap = cap;
         }
+        if (next != (nint)0) {
+            NativeMemory.Write<nint>(next + (nint)TimerEntryOff.WPREV, prev);
+        }
+        NativeMemory.Write<nint>(entry + (nint)TimerEntryOff.WPREV, (nint)0);
+        NativeMemory.Write<nint>(entry + (nint)TimerEntryOff.WNEXT, (nint)0);
+        NativeMemory.Write<int>(entry + (nint)TimerEntryOff.WLOC, TimerEntryOff.WLOC_NONE);
+    }
+
+    static int WheelChooseLoc(long dueTick) {
+        if (dueTick <= s_wheelTick) {
+            return (int)(s_wheelTick & 63L);
+        }
+        long delta = dueTick - s_wheelTick;
+        if (delta < 64L) return (int)(dueTick & 63L);
+        if (delta < 4096L) return 64 + (int)((dueTick >> 6) & 63L);
+        if (delta < 262144L) return 128 + (int)((dueTick >> 12) & 63L);
+        if (delta < 16777216L) return 192 + (int)((dueTick >> 18) & 63L);
+        if (delta < 1073741824L) return 256 + (int)((dueTick >> 24) & 63L);
+        if (delta < 68719476736L) return 320 + (int)((dueTick >> 30) & 63L);
+        return TimerEntryOff.WLOC_OVERFLOW;
+    }
+
+    static int WheelPush(nint entry, long nowUs) {
+        if (!WheelEnsure()) {
+            NativeMemory.Write<int>(entry + (nint)TimerEntryOff.REMOVED, 1);
+            return -1;
+        }
+        if (Atomic.Load(ref s_live, MemoryOrder.Relaxed) == 0L || s_wheelPrimed == 0) {
+            s_wheelTick = nowUs / 1000L;
+            s_wheelPrimed = 1;
+        }
+        long dueUs = NativeMemory.Read<long>(entry + (nint)TimerEntryOff.DUE_US);
+        long dueTick = dueUs / 1000L;
+        int loc = WheelChooseLoc(dueTick);
+        WheelLinkBucket(loc, entry);
         if (NativeMemory.Read<int>(entry + (nint)TimerEntryOff.REMOVED) == 0) {
             Atomic.FetchAdd(ref s_live, 1L, MemoryOrder.Relaxed);
-        }
-        ulong idx = s_heapLen;
-        s_heapLen++;
-        NativeMemory.At<nint>(s_heap, (long)idx) = entry;
-        while (idx > 0UL) {
-            ulong parent = (idx - 1UL) / 2UL;
-            if (!TimerLess(entry, NativeMemory.At<nint>(s_heap, (long)parent))) break;
-            HeapSwap(idx, parent);
-            idx = parent;
         }
         return 0;
     }
 
-    static nint HeapPop() {
-        if (s_heapLen == 0UL) return (nint)0;
-        nint root = NativeMemory.At<nint>(s_heap, 0L);
-        if (NativeMemory.Read<int>(root + (nint)TimerEntryOff.REMOVED) == 0) {
-            Atomic.FetchAdd(ref s_live, -1L, MemoryOrder.Relaxed);
+    static void WheelCascadeSlot(int lvl, int slot) {
+        int loc = (lvl << 6) | slot;
+        nint bptr = s_wheelBuckets + (nint)((long)loc * 8L);
+        nint cur = NativeMemory.Read<nint>(bptr);
+        if (cur == (nint)0) return;
+        NativeMemory.Write<nint>(bptr, (nint)0);
+        nint occPtr = s_wheelOcc + (nint)((long)lvl * 8L);
+        NativeMemory.Write<ulong>(occPtr, NativeMemory.Read<ulong>(occPtr) & ~(1UL << slot));
+        while (cur != (nint)0) {
+            nint next = NativeMemory.Read<nint>(cur + (nint)TimerEntryOff.WNEXT);
+            NativeMemory.Write<nint>(cur + (nint)TimerEntryOff.WPREV, (nint)0);
+            NativeMemory.Write<nint>(cur + (nint)TimerEntryOff.WNEXT, (nint)0);
+            NativeMemory.Write<int>(cur + (nint)TimerEntryOff.WLOC, TimerEntryOff.WLOC_NONE);
+            long dueTick = NativeMemory.Read<long>(cur + (nint)TimerEntryOff.DUE_US) / 1000L;
+            WheelLinkBucket(WheelChooseLoc(dueTick), cur);
+            cur = next;
         }
-        s_heapLen--;
-        nint last = NativeMemory.At<nint>(s_heap, (long)s_heapLen);
-        if (s_heapLen == 0UL) return root;
-        NativeMemory.At<nint>(s_heap, 0L) = last;
-        ulong idx = 0UL;
+    }
+
+    static void WheelCascadeOverflow() {
+        nint cur = s_overflowHead;
+        if (cur == (nint)0) return;
+        s_overflowHead = (nint)0;
+        while (cur != (nint)0) {
+            nint next = NativeMemory.Read<nint>(cur + (nint)TimerEntryOff.WNEXT);
+            NativeMemory.Write<nint>(cur + (nint)TimerEntryOff.WPREV, (nint)0);
+            NativeMemory.Write<nint>(cur + (nint)TimerEntryOff.WNEXT, (nint)0);
+            NativeMemory.Write<int>(cur + (nint)TimerEntryOff.WLOC, TimerEntryOff.WLOC_NONE);
+            long dueTick = NativeMemory.Read<long>(cur + (nint)TimerEntryOff.DUE_US) / 1000L;
+            WheelLinkBucket(WheelChooseLoc(dueTick), cur);
+            cur = next;
+        }
+    }
+
+    static void WheelCascadeAtTick(long tick) {
+        if ((tick & 63L) != 0L) return;
+        WheelCascadeSlot(1, (int)((tick >> 6) & 63L));
+        if ((tick & 4095L) != 0L) return;
+        WheelCascadeSlot(2, (int)((tick >> 12) & 63L));
+        if ((tick & 262143L) != 0L) return;
+        WheelCascadeSlot(3, (int)((tick >> 18) & 63L));
+        if ((tick & 16777215L) != 0L) return;
+        WheelCascadeSlot(4, (int)((tick >> 24) & 63L));
+        if ((tick & 1073741823L) != 0L) return;
+        WheelCascadeSlot(5, (int)((tick >> 30) & 63L));
+        if ((tick & 68719476735L) == 0L) {
+            WheelCascadeOverflow();
+        }
+    }
+
+    // Returns the earliest scheduled event/cascade tick across all 6 levels (or -1 if empty).
+    // Taking the minimum across all 6 levels guarantees no higher-level cascade boundary is
+    // ever skipped when advancing s_wheelTick across empty spans.
+    static long WheelNextEventTick() {
+        if (s_wheelOcc == (nint)0) return -1L;
+        long best = -1L;
+        for (int lvl = 0; lvl < WHEEL_LEVELS; lvl++) {
+            ulong occ = NativeMemory.Read<ulong>(s_wheelOcc + (nint)((long)lvl * 8L));
+            if (occ == 0UL) continue;
+            int shift = lvl * 6;
+            long curIdx = s_wheelTick >> shift;
+            int startSlot = lvl == 0 ? (int)(curIdx & 63L) : (int)((curIdx + 1L) & 63L);
+            ulong rotated = startSlot == 0 ? occ : ((occ >> startSlot) | (occ << (64 - startSlot)));
+            int dist = Ctz64(rotated);
+            long targetIdx = lvl == 0 ? (curIdx + (long)dist) : (curIdx + 1L + (long)dist);
+            long cand = targetIdx << shift;
+            if (best < 0L || cand < best) best = cand;
+        }
+        if (best < 0L && s_overflowHead != (nint)0) {
+            long minDue = NativeMemory.Read<long>(s_overflowHead + (nint)TimerEntryOff.DUE_US);
+            nint cur = NativeMemory.Read<nint>(s_overflowHead + (nint)TimerEntryOff.WNEXT);
+            while (cur != (nint)0) {
+                long d = NativeMemory.Read<long>(cur + (nint)TimerEntryOff.DUE_US);
+                if (d < minDue) minDue = d;
+                cur = NativeMemory.Read<nint>(cur + (nint)TimerEntryOff.WNEXT);
+            }
+            best = minDue / 1000L;
+        }
+        return best;
+    }
+
+    static long WheelMinDueUs() {
+        if (s_wheelBuckets == (nint)0 || s_wheelOcc == (nint)0) return -1L;
+        long best = -1L;
+        for (int lvl = 0; lvl < WHEEL_LEVELS; lvl++) {
+            ulong occ = NativeMemory.Read<ulong>(s_wheelOcc + (nint)((long)lvl * 8L));
+            if (occ == 0UL) continue;
+            int shift = lvl * 6;
+            long curIdx = s_wheelTick >> shift;
+            int startSlot = lvl == 0 ? (int)(curIdx & 63L) : (int)((curIdx + 1L) & 63L);
+            ulong rotated = startSlot == 0 ? occ : ((occ >> startSlot) | (occ << (64 - startSlot)));
+            int dist = Ctz64(rotated);
+            int slot = (startSlot + dist) & 63;
+            nint cur = NativeMemory.Read<nint>(s_wheelBuckets + (nint)((long)((lvl << 6) | slot) * 8L));
+            while (cur != (nint)0) {
+                long d = NativeMemory.Read<long>(cur + (nint)TimerEntryOff.DUE_US);
+                if (best < 0L || d < best) best = d;
+                cur = NativeMemory.Read<nint>(cur + (nint)TimerEntryOff.WNEXT);
+            }
+        }
+        if (best < 0L && s_overflowHead != (nint)0) {
+            nint cur = s_overflowHead;
+            while (cur != (nint)0) {
+                long d = NativeMemory.Read<long>(cur + (nint)TimerEntryOff.DUE_US);
+                if (best < 0L || d < best) best = d;
+                cur = NativeMemory.Read<nint>(cur + (nint)TimerEntryOff.WNEXT);
+            }
+        }
+        return best;
+    }
+
+    // Advances wheel in O(1) jumps across empty spans up to nowUs and pops the earliest
+    // due entry (by DUE_US, SEQUENCE) with DUE_US <= nowUs.
+    static nint WheelPopDue(long nowUs) {
+        if (s_wheelBuckets == (nint)0 || s_wheelOcc == (nint)0) return (nint)0;
+        long nowTick = nowUs / 1000L;
         while (true) {
-            ulong left = idx * 2UL + 1UL;
-            if (left >= s_heapLen) break;
-            ulong right = left + 1UL;
-            ulong smallest = left;
-            if (right < s_heapLen &&
-                TimerLess(NativeMemory.At<nint>(s_heap, (long)right),
-                          NativeMemory.At<nint>(s_heap, (long)left))) {
-                smallest = right;
+            int curSlot = (int)(s_wheelTick & 63L);
+            nint cur = NativeMemory.Read<nint>(s_wheelBuckets + (nint)((long)curSlot * 8L));
+            nint best = (nint)0;
+            while (cur != (nint)0) {
+                long dueUs = NativeMemory.Read<long>(cur + (nint)TimerEntryOff.DUE_US);
+                if (dueUs <= nowUs && (best == (nint)0 || TimerLess(cur, best))) {
+                    best = cur;
+                }
+                cur = NativeMemory.Read<nint>(cur + (nint)TimerEntryOff.WNEXT);
             }
-            if (!TimerLess(NativeMemory.At<nint>(s_heap, (long)smallest),
-                           NativeMemory.At<nint>(s_heap, (long)idx))) {
-                break;
+            if (best != (nint)0) {
+                WheelUnlink(best);
+                if (NativeMemory.Read<int>(best + (nint)TimerEntryOff.REMOVED) == 0) {
+                    Atomic.FetchAdd(ref s_live, -1L, MemoryOrder.Relaxed);
+                }
+                return best;
             }
-            HeapSwap(idx, smallest);
-            idx = smallest;
+            if (s_wheelTick >= nowTick) return (nint)0;
+            long nextTick = WheelNextEventTick();
+            if (nextTick < 0L) {
+                s_wheelTick = nowTick;
+                return (nint)0;
+            }
+            if (nextTick > nowTick) {
+                s_wheelTick = nowTick;
+                return (nint)0;
+            }
+            if (nextTick <= s_wheelTick) {
+                s_wheelTick++;
+            } else {
+                s_wheelTick = nextTick;
+            }
+            WheelCascadeAtTick(s_wheelTick);
+            if (s_overflowHead != (nint)0) {
+                WheelCascadeOverflow();
+            }
         }
-        return root;
+    }
+
+    // ---- O(1) Public Timer ID Index (pix) & Active Public List ----
+
+    static ulong PixHash(long id) {
+        ulong x = (ulong)id;
+        x ^= x >> 33;
+        x *= 0xFF51AFD7ED558CCDUL;
+        x ^= x >> 33;
+        return x;
+    }
+
+    static ulong PixFind(long id) {
+        if (s_pixCap == 0UL || id <= 0L) return s_pixCap;
+        ulong mask = s_pixCap - 1UL;
+        ulong i = PixHash(id) & mask;
+        while (true) {
+            nint slot = s_pix + (nint)((long)i * 16L);
+            long k = NativeMemory.Read<long>(slot);
+            if (k == 0L) return s_pixCap;
+            if (k == id) return i;
+            i = (i + 1UL) & mask;
+        }
+    }
+
+    static void PixPlace(long id, nint entry) {
+        ulong mask = s_pixCap - 1UL;
+        ulong i = PixHash(id) & mask;
+        while (NativeMemory.Read<long>(s_pix + (nint)((long)i * 16L)) != 0L) {
+            i = (i + 1UL) & mask;
+        }
+        nint slot = s_pix + (nint)((long)i * 16L);
+        NativeMemory.Write<long>(slot, id);
+        NativeMemory.Write<nint>(slot + (nint)8, entry);
+    }
+
+    static int PixReserve() {
+        if ((s_pixLen + 1UL) * 2UL <= s_pixCap) return 0;
+        ulong cap = s_pixCap != 0UL ? s_pixCap * 2UL : 64UL;
+        nint old = s_pix;
+        ulong oldCap = s_pixCap;
+        nint slots = RtPlat.CCalloc(cap, 16UL);
+        if (slots == (nint)0) return -1;
+        s_pix = slots;
+        s_pixCap = cap;
+        for (ulong i = 0UL; i < oldCap; i++) {
+            nint oslot = old + (nint)((long)i * 16L);
+            long k = NativeMemory.Read<long>(oslot);
+            if (k != 0L) {
+                PixPlace(k, NativeMemory.Read<nint>(oslot + (nint)8));
+            }
+        }
+        RtPlat.CFree(old);
+        return 0;
+    }
+
+    static void PixEraseSlot(ulong i) {
+        ulong mask = s_pixCap - 1UL;
+        ulong j = i;
+        while (true) {
+            nint islot = s_pix + (nint)((long)i * 16L);
+            NativeMemory.Write<long>(islot, 0L);
+            NativeMemory.Write<nint>(islot + (nint)8, (nint)0);
+            while (true) {
+                j = (j + 1UL) & mask;
+                nint jslot = s_pix + (nint)((long)j * 16L);
+                long jk = NativeMemory.Read<long>(jslot);
+                if (jk == 0L) {
+                    s_pixLen--;
+                    return;
+                }
+                ulong home = PixHash(jk) & mask;
+                bool canMove = (i <= j) ? (home <= i || home > j) : (home <= i && home > j);
+                if (canMove) break;
+            }
+            nint jslot2 = s_pix + (nint)((long)j * 16L);
+            NativeMemory.Write<long>(islot, NativeMemory.Read<long>(jslot2));
+            NativeMemory.Write<nint>(islot + (nint)8, NativeMemory.Read<nint>(jslot2 + (nint)8));
+            i = j;
+        }
+    }
+
+    static int PubLink(nint entry) {
+        if (NativeMemory.Read<int>(entry + (nint)TimerEntryOff.PUB_LINKED) != 0) return 0;
+        if (PixReserve() != 0) return -1;
+        long id = NativeMemory.Read<long>(entry + (nint)TimerEntryOff.ID);
+        PixPlace(id, entry);
+        s_pixLen++;
+        nint head = s_pubHead;
+        NativeMemory.Write<nint>(entry + (nint)TimerEntryOff.PUB_PREV, (nint)0);
+        NativeMemory.Write<nint>(entry + (nint)TimerEntryOff.PUB_NEXT, head);
+        if (head != (nint)0) NativeMemory.Write<nint>(head + (nint)TimerEntryOff.PUB_PREV, entry);
+        s_pubHead = entry;
+        s_pubCount++;
+        NativeMemory.Write<int>(entry + (nint)TimerEntryOff.PUB_LINKED, 1);
+        return 0;
+    }
+
+    static void PubUnlink(nint entry) {
+        if (NativeMemory.Read<int>(entry + (nint)TimerEntryOff.PUB_LINKED) == 0) return;
+        long id = NativeMemory.Read<long>(entry + (nint)TimerEntryOff.ID);
+        ulong slot = PixFind(id);
+        if (slot < s_pixCap) PixEraseSlot(slot);
+        nint prev = NativeMemory.Read<nint>(entry + (nint)TimerEntryOff.PUB_PREV);
+        nint next = NativeMemory.Read<nint>(entry + (nint)TimerEntryOff.PUB_NEXT);
+        if (prev != (nint)0) NativeMemory.Write<nint>(prev + (nint)TimerEntryOff.PUB_NEXT, next);
+        else s_pubHead = next;
+        if (next != (nint)0) NativeMemory.Write<nint>(next + (nint)TimerEntryOff.PUB_PREV, prev);
+        NativeMemory.Write<nint>(entry + (nint)TimerEntryOff.PUB_PREV, (nint)0);
+        NativeMemory.Write<nint>(entry + (nint)TimerEntryOff.PUB_NEXT, (nint)0);
+        NativeMemory.Write<int>(entry + (nint)TimerEntryOff.PUB_LINKED, 0);
+        if (s_pubCount > 0L) s_pubCount--;
     }
 
     // ---- O(1) frame delay index (dix) ----
@@ -337,55 +702,6 @@ static class RtTimerCore {
         }
     }
 
-    static void HeapDropRemovedTop() {
-        while (s_heapLen > 0UL &&
-               NativeMemory.Read<int>(NativeMemory.At<nint>(s_heap, 0L) + (nint)TimerEntryOff.REMOVED) != 0) {
-            nint entry = HeapPop();
-            if (NativeMemory.Read<int>(entry + (nint)TimerEntryOff.DEAD) != 0 && s_heapDead > 0UL) {
-                s_heapDead--;
-            }
-            RtPlat.CFree(entry);
-        }
-    }
-
-    static void HeapCompactDead() {
-        if (s_heapDead < 64UL || s_heapDead * 2UL < s_heapLen) return;
-        ulong w = 0UL;
-        for (ulong i = 0UL; i < s_heapLen; i++) {
-            nint e = NativeMemory.At<nint>(s_heap, (long)i);
-            if (NativeMemory.Read<int>(e + (nint)TimerEntryOff.DEAD) != 0) {
-                RtPlat.CFree(e);
-            } else {
-                NativeMemory.At<nint>(s_heap, (long)w) = e;
-                w++;
-            }
-        }
-        s_heapLen = w;
-        s_heapDead = 0UL;
-        ulong k = s_heapLen / 2UL;
-        while (k > 0UL) {
-            k--;
-            ulong idx = k;
-            while (true) {
-                ulong left = idx * 2UL + 1UL;
-                if (left >= s_heapLen) break;
-                ulong right = left + 1UL;
-                ulong smallest = left;
-                if (right < s_heapLen &&
-                    TimerLess(NativeMemory.At<nint>(s_heap, (long)right),
-                              NativeMemory.At<nint>(s_heap, (long)left))) {
-                    smallest = right;
-                }
-                if (!TimerLess(NativeMemory.At<nint>(s_heap, (long)smallest),
-                               NativeMemory.At<nint>(s_heap, (long)idx))) {
-                    break;
-                }
-                HeapSwap(idx, smallest);
-                idx = smallest;
-            }
-        }
-    }
-
     // ---- Public timer API ----
 
     [Export("zan_timer_set_ready_hook")]
@@ -398,15 +714,39 @@ static class RtTimerCore {
     [Export("zan_timer_runtime_reset")]
     public static void RuntimeReset() {
         RtPlat.TimerLock();
-        for (ulong i = 0UL; i < s_heapLen; i++) {
-            RtPlat.CFree(NativeMemory.At<nint>(s_heap, (long)i));
+        if (s_wheelBuckets != (nint)0) {
+            for (int i = 0; i < WHEEL_TOTAL_BUCKETS; i++) {
+                nint cur = NativeMemory.Read<nint>(s_wheelBuckets + (nint)((long)i * 8L));
+                NativeMemory.Write<nint>(s_wheelBuckets + (nint)((long)i * 8L), (nint)0);
+                while (cur != (nint)0) {
+                    nint next = NativeMemory.Read<nint>(cur + (nint)TimerEntryOff.WNEXT);
+                    RtPlat.CFree(cur);
+                    cur = next;
+                }
+            }
         }
-        s_heapLen = 0UL;
-        s_heapDead = 0UL;
+        if (s_wheelOcc != (nint)0) {
+            RtPlat.CMemset(s_wheelOcc, 0, (ulong)WHEEL_LEVELS * 8UL);
+        }
+        nint ov = s_overflowHead;
+        s_overflowHead = (nint)0;
+        while (ov != (nint)0) {
+            nint next = NativeMemory.Read<nint>(ov + (nint)TimerEntryOff.WNEXT);
+            RtPlat.CFree(ov);
+            ov = next;
+        }
+        s_wheelTick = 0L;
+        s_wheelPrimed = 0;
         if (s_dix != (nint)0) {
             RtPlat.CMemset(s_dix, 0, s_dixCap * 16UL);
         }
         s_dixLen = 0UL;
+        if (s_pix != (nint)0) {
+            RtPlat.CMemset(s_pix, 0, s_pixCap * 16UL);
+        }
+        s_pixLen = 0UL;
+        s_pubHead = (nint)0;
+        s_pubCount = 0L;
         Atomic.Store(ref s_live, 0L, MemoryOrder.Relaxed);
         s_nextId = 1L;
         s_round = 0L;
@@ -443,9 +783,11 @@ static class RtTimerCore {
             NativeMemory.InvokeVoidWithCC<nint>("c", step, frame);
             return;
         }
+        long nowUs = CoPreciseUs();
         NativeMemory.Write<long>(entry + (nint)TimerEntryOff.DUE_US,
-            SaturatingDueUs(CoPreciseUs(), DelayMsToUs(ms)));
+            SaturatingDueUs(nowUs, DelayMsToUs(ms)));
         NativeMemory.Write<int>(entry + (nint)TimerEntryOff.KIND, TimerEntryOff.KIND_DELAY);
+        NativeMemory.Write<int>(entry + (nint)TimerEntryOff.WLOC, TimerEntryOff.WLOC_NONE);
         NativeMemory.Write<nint>(entry + (nint)TimerEntryOff.FRAME, frame);
         NativeMemory.Write<nint>(entry + (nint)TimerEntryOff.STEP, step);
 
@@ -453,7 +795,7 @@ static class RtTimerCore {
         s_initialized = 1;
         s_sequence++;
         NativeMemory.Write<ulong>(entry + (nint)TimerEntryOff.SEQUENCE, s_sequence);
-        if (DixReserve() != 0 || HeapPush(entry) != 0) {
+        if (DixReserve() != 0 || WheelPush(entry, nowUs) != 0) {
             RtPlat.TimerUnlock();
             RtPlat.CFree(entry);
             NativeMemory.InvokeVoidWithCC<nint>("c", step, frame);
@@ -471,17 +813,17 @@ static class RtTimerCore {
         ulong slot = DixFind(frame);
         if (slot < s_dixCap) {
             nint entry = NativeMemory.Read<nint>(s_dix + (nint)((long)slot * 16L) + (nint)8);
+            DixEraseSlot(slot);
             while (entry != (nint)0) {
                 nint next = NativeMemory.Read<nint>(entry + (nint)TimerEntryOff.DNEXT);
                 NativeMemory.Write<nint>(entry + (nint)TimerEntryOff.DNEXT, (nint)0);
                 NativeMemory.Write<int>(entry + (nint)TimerEntryOff.REMOVED, 1);
-                NativeMemory.Write<int>(entry + (nint)TimerEntryOff.DEAD, 1);
-                s_heapDead++;
+                WheelUnlink(entry);
                 Atomic.FetchAdd(ref s_live, -1L, MemoryOrder.Relaxed);
+                RtPlat.CFree(entry);
                 found++;
                 entry = next;
             }
-            DixEraseSlot(slot);
         }
         if (s_dispatching != (nint)0 &&
             NativeMemory.Read<int>(s_dispatching + (nint)TimerEntryOff.KIND) == TimerEntryOff.KIND_DELAY &&
@@ -499,7 +841,6 @@ static class RtTimerCore {
             RtPlat.TimerYield();
             RtPlat.TimerLock();
         }
-        HeapCompactDead();
         RtPlat.TimerUnlock();
         return found;
     }
@@ -509,19 +850,22 @@ static class RtTimerCore {
         nint entry = RtPlat.CCalloc(1UL, (ulong)TimerEntryOff.SIZE);
         if (entry == (nint)0) return 0L;
         NativeMemory.Write<nint>(entry + (nint)TimerEntryOff.CALLBACK, callback);
+        NativeMemory.Write<int>(entry + (nint)TimerEntryOff.WLOC, TimerEntryOff.WLOC_NONE);
         RtPlat.TimerLock();
         s_initialized = 1;
         long id = s_nextId;
         s_nextId++;
         if (id <= 0L) { id = 1L; s_nextId = 2L; }
+        long nowUs = CoPreciseUs();
         NativeMemory.Write<long>(entry + (nint)TimerEntryOff.ID, id);
         NativeMemory.Write<long>(entry + (nint)TimerEntryOff.INTERVAL, repeat != 0 ? ms : 0L);
         NativeMemory.Write<long>(entry + (nint)TimerEntryOff.DUE_US,
-            SaturatingDueUs(CoPreciseUs(), DelayMsToUs(ms)));
+            SaturatingDueUs(nowUs, DelayMsToUs(ms)));
         s_sequence++;
         NativeMemory.Write<ulong>(entry + (nint)TimerEntryOff.SEQUENCE, s_sequence);
         NativeMemory.Write<int>(entry + (nint)TimerEntryOff.KIND, TimerEntryOff.KIND_PUBLIC);
-        if (HeapPush(entry) != 0) {
+        if (PubLink(entry) != 0 || WheelPush(entry, nowUs) != 0) {
+            PubUnlink(entry);
             RtPlat.TimerUnlock();
             RtPlat.CFree(entry);
             return 0L;
@@ -544,18 +888,21 @@ static class RtTimerCore {
         NativeMemory.Write<nint>(entry + (nint)TimerEntryOff.CALLBACK_CTX, callback);
         NativeMemory.Write<nint>(entry + (nint)TimerEntryOff.FRAME, arg);
         NativeMemory.Write<int>(entry + (nint)TimerEntryOff.KIND, TimerEntryOff.KIND_PUBLIC);
+        NativeMemory.Write<int>(entry + (nint)TimerEntryOff.WLOC, TimerEntryOff.WLOC_NONE);
         RtPlat.TimerLock();
         s_initialized = 1;
         long id = s_nextId;
         s_nextId++;
         if (id <= 0L) { id = 1L; s_nextId = 2L; }
+        long nowUs = CoPreciseUs();
         NativeMemory.Write<long>(entry + (nint)TimerEntryOff.ID, id);
         NativeMemory.Write<long>(entry + (nint)TimerEntryOff.INTERVAL, 0L);
         NativeMemory.Write<long>(entry + (nint)TimerEntryOff.DUE_US,
-            SaturatingDueUs(CoPreciseUs(), DelayMsToUs(delay)));
+            SaturatingDueUs(nowUs, DelayMsToUs(delay)));
         s_sequence++;
         NativeMemory.Write<ulong>(entry + (nint)TimerEntryOff.SEQUENCE, s_sequence);
-        if (HeapPush(entry) != 0) {
+        if (PubLink(entry) != 0 || WheelPush(entry, nowUs) != 0) {
+            PubUnlink(entry);
             RtPlat.TimerUnlock();
             RtPlat.CFree(entry);
             return 0L;
@@ -568,10 +915,9 @@ static class RtTimerCore {
     public static long TimerNextTimeout() {
         long timeout = -1L;
         RtPlat.TimerLock();
-        HeapDropRemovedTop();
-        if (s_heapLen > 0UL) {
-            nint top = NativeMemory.At<nint>(s_heap, 0L);
-            long remUs = NativeMemory.Read<long>(top + (nint)TimerEntryOff.DUE_US) - CoPreciseUs();
+        long minDueUs = WheelMinDueUs();
+        if (minDueUs >= 0L) {
+            long remUs = minDueUs - CoPreciseUs();
             timeout = remUs <= 0L ? 0L : (remUs + 999L) / 1000L;
         }
         RtPlat.TimerUnlock();
@@ -583,16 +929,14 @@ static class RtTimerCore {
         while (true) {
             long now = CoPreciseUs();
             RtPlat.TimerLock();
-            HeapDropRemovedTop();
-            if (s_heapLen == 0UL ||
-                NativeMemory.Read<long>(NativeMemory.At<nint>(s_heap, 0L) + (nint)TimerEntryOff.DUE_US) > now) {
+            nint entry = WheelPopDue(now);
+            if (entry == (nint)0) {
                 RtPlat.TimerUnlock();
                 Atomic.Store(ref s_dispatchBusy, 0, MemoryOrder.Release);
                 nint tlsDone = RtPlat.TimerTlsPeek();
                 if (tlsDone != (nint)0) NativeMemory.AsRef<TimerTls>(tlsDone).DispatchOwned = 0;
                 return dispatched;
             }
-            nint entry = HeapPop();
             int kind = NativeMemory.Read<int>(entry + (nint)TimerEntryOff.KIND);
             if (kind == TimerEntryOff.KIND_DELAY) {
                 DixUnlink(entry);
@@ -602,6 +946,9 @@ static class RtTimerCore {
                 NativeMemory.Write<long>(entry + (nint)TimerEntryOff.EXEC_COUNT, ec);
                 s_round++;
                 NativeMemory.Write<long>(entry + (nint)TimerEntryOff.ROUND, s_round);
+                if (NativeMemory.Read<long>(entry + (nint)TimerEntryOff.INTERVAL) <= 0L) {
+                    PubUnlink(entry);
+                }
             }
             nint prev = s_dispatching;
             s_dispatching = entry;
@@ -661,13 +1008,15 @@ static class RtTimerCore {
                 NativeMemory.Write<long>(entry + (nint)TimerEntryOff.DUE_US, due);
                 s_sequence++;
                 NativeMemory.Write<ulong>(entry + (nint)TimerEntryOff.SEQUENCE, s_sequence);
-                if (HeapPush(entry) != 0) {
+                if (WheelPush(entry, curNow) != 0) {
+                    PubUnlink(entry);
                     RtPlat.TimerUnlock();
                     RtPlat.CFree(entry);
                     continue;
                 }
                 RtPlat.TimerUnlock();
             } else {
+                if (kind == TimerEntryOff.KIND_PUBLIC) PubUnlink(entry);
                 RtPlat.TimerUnlock();
                 RtPlat.CFree(entry);
             }
@@ -704,15 +1053,18 @@ static class RtTimerCore {
         if (id <= 0L) return 0;
         int found = 0;
         RtPlat.TimerLock();
-        for (ulong i = 0UL; i < s_heapLen; i++) {
-            nint entry = NativeMemory.At<nint>(s_heap, (long)i);
-            if (NativeMemory.Read<int>(entry + (nint)TimerEntryOff.KIND) == TimerEntryOff.KIND_PUBLIC &&
-                NativeMemory.Read<long>(entry + (nint)TimerEntryOff.ID) == id &&
-                NativeMemory.Read<int>(entry + (nint)TimerEntryOff.REMOVED) == 0) {
+        ulong slot = PixFind(id);
+        if (slot < s_pixCap) {
+            nint entry = NativeMemory.Read<nint>(s_pix + (nint)((long)slot * 16L) + (nint)8);
+            if (entry != (nint)0 && NativeMemory.Read<int>(entry + (nint)TimerEntryOff.REMOVED) == 0) {
                 NativeMemory.Write<int>(entry + (nint)TimerEntryOff.REMOVED, 1);
-                Atomic.FetchAdd(ref s_live, -1L, MemoryOrder.Relaxed);
+                PubUnlink(entry);
+                if (NativeMemory.Read<int>(entry + (nint)TimerEntryOff.WLOC) != TimerEntryOff.WLOC_NONE) {
+                    WheelUnlink(entry);
+                    Atomic.FetchAdd(ref s_live, -1L, MemoryOrder.Relaxed);
+                    RtPlat.CFree(entry);
+                }
                 found = 1;
-                break;
             }
         }
         RtPlat.TimerUnlock();
@@ -723,15 +1075,18 @@ static class RtTimerCore {
     public static int TimerClear(long id) {
         int found = 0;
         RtPlat.TimerLock();
-        for (ulong i = 0UL; i < s_heapLen; i++) {
-            nint entry = NativeMemory.At<nint>(s_heap, (long)i);
-            if (NativeMemory.Read<int>(entry + (nint)TimerEntryOff.KIND) == TimerEntryOff.KIND_PUBLIC &&
-                NativeMemory.Read<long>(entry + (nint)TimerEntryOff.ID) == id &&
-                NativeMemory.Read<int>(entry + (nint)TimerEntryOff.REMOVED) == 0) {
+        ulong slot = PixFind(id);
+        if (slot < s_pixCap) {
+            nint entry = NativeMemory.Read<nint>(s_pix + (nint)((long)slot * 16L) + (nint)8);
+            if (entry != (nint)0 && NativeMemory.Read<int>(entry + (nint)TimerEntryOff.REMOVED) == 0) {
                 NativeMemory.Write<int>(entry + (nint)TimerEntryOff.REMOVED, 1);
-                Atomic.FetchAdd(ref s_live, -1L, MemoryOrder.Relaxed);
+                PubUnlink(entry);
+                if (NativeMemory.Read<int>(entry + (nint)TimerEntryOff.WLOC) != TimerEntryOff.WLOC_NONE) {
+                    WheelUnlink(entry);
+                    Atomic.FetchAdd(ref s_live, -1L, MemoryOrder.Relaxed);
+                    RtPlat.CFree(entry);
+                }
                 found = 1;
-                break;
             }
         }
         if (found == 0 && s_dispatching != (nint)0 &&
@@ -739,6 +1094,7 @@ static class RtTimerCore {
             NativeMemory.Read<long>(s_dispatching + (nint)TimerEntryOff.ID) == id &&
             NativeMemory.Read<int>(s_dispatching + (nint)TimerEntryOff.REMOVED) == 0) {
             NativeMemory.Write<int>(s_dispatching + (nint)TimerEntryOff.REMOVED, 1);
+            PubUnlink(s_dispatching);
             found = 1;
         }
         RtPlat.TimerUnlock();
@@ -749,14 +1105,16 @@ static class RtTimerCore {
     public static long TimerClearAll() {
         long count = 0L;
         RtPlat.TimerLock();
-        for (ulong i = 0UL; i < s_heapLen; i++) {
-            nint entry = NativeMemory.At<nint>(s_heap, (long)i);
-            if (NativeMemory.Read<int>(entry + (nint)TimerEntryOff.KIND) == TimerEntryOff.KIND_PUBLIC &&
-                NativeMemory.Read<int>(entry + (nint)TimerEntryOff.REMOVED) == 0) {
-                NativeMemory.Write<int>(entry + (nint)TimerEntryOff.REMOVED, 1);
+        while (s_pubHead != (nint)0) {
+            nint entry = s_pubHead;
+            NativeMemory.Write<int>(entry + (nint)TimerEntryOff.REMOVED, 1);
+            PubUnlink(entry);
+            if (NativeMemory.Read<int>(entry + (nint)TimerEntryOff.WLOC) != TimerEntryOff.WLOC_NONE) {
+                WheelUnlink(entry);
                 Atomic.FetchAdd(ref s_live, -1L, MemoryOrder.Relaxed);
-                count++;
+                RtPlat.CFree(entry);
             }
+            count++;
         }
         if (s_dispatching != (nint)0 &&
             NativeMemory.Read<int>(s_dispatching + (nint)TimerEntryOff.KIND) == TimerEntryOff.KIND_PUBLIC &&
@@ -772,18 +1130,22 @@ static class RtTimerCore {
     public static int TimerInfo(long id, nint execMsecPtr, nint execCountPtr, nint intervalPtr, nint roundPtr, nint removedPtr) {
         int found = 0;
         RtPlat.TimerLock();
-        for (ulong i = 0UL; i < s_heapLen; i++) {
-            nint entry = NativeMemory.At<nint>(s_heap, (long)i);
-            if (NativeMemory.Read<int>(entry + (nint)TimerEntryOff.KIND) == TimerEntryOff.KIND_PUBLIC &&
-                NativeMemory.Read<long>(entry + (nint)TimerEntryOff.ID) == id) {
-                if (execMsecPtr != (nint)0) NativeMemory.Write<long>(execMsecPtr, NativeMemory.Read<long>(entry + (nint)TimerEntryOff.EXEC_MSEC));
-                if (execCountPtr != (nint)0) NativeMemory.Write<long>(execCountPtr, NativeMemory.Read<long>(entry + (nint)TimerEntryOff.EXEC_COUNT));
-                if (intervalPtr != (nint)0) NativeMemory.Write<long>(intervalPtr, NativeMemory.Read<long>(entry + (nint)TimerEntryOff.INTERVAL));
-                if (roundPtr != (nint)0) NativeMemory.Write<long>(roundPtr, NativeMemory.Read<long>(entry + (nint)TimerEntryOff.ROUND));
-                if (removedPtr != (nint)0) NativeMemory.Write<int>(removedPtr, NativeMemory.Read<int>(entry + (nint)TimerEntryOff.REMOVED));
-                found = 1;
-                break;
-            }
+        nint entry = (nint)0;
+        ulong slot = PixFind(id);
+        if (slot < s_pixCap) {
+            entry = NativeMemory.Read<nint>(s_pix + (nint)((long)slot * 16L) + (nint)8);
+        } else if (s_dispatching != (nint)0 &&
+                   NativeMemory.Read<int>(s_dispatching + (nint)TimerEntryOff.KIND) == TimerEntryOff.KIND_PUBLIC &&
+                   NativeMemory.Read<long>(s_dispatching + (nint)TimerEntryOff.ID) == id) {
+            entry = s_dispatching;
+        }
+        if (entry != (nint)0) {
+            if (execMsecPtr != (nint)0) NativeMemory.Write<long>(execMsecPtr, NativeMemory.Read<long>(entry + (nint)TimerEntryOff.EXEC_MSEC));
+            if (execCountPtr != (nint)0) NativeMemory.Write<long>(execCountPtr, NativeMemory.Read<long>(entry + (nint)TimerEntryOff.EXEC_COUNT));
+            if (intervalPtr != (nint)0) NativeMemory.Write<long>(intervalPtr, NativeMemory.Read<long>(entry + (nint)TimerEntryOff.INTERVAL));
+            if (roundPtr != (nint)0) NativeMemory.Write<long>(roundPtr, NativeMemory.Read<long>(entry + (nint)TimerEntryOff.ROUND));
+            if (removedPtr != (nint)0) NativeMemory.Write<int>(removedPtr, NativeMemory.Read<int>(entry + (nint)TimerEntryOff.REMOVED));
+            found = 1;
         }
         RtPlat.TimerUnlock();
         return found;
@@ -791,15 +1153,8 @@ static class RtTimerCore {
 
     [Export("zan_timer_list_count")]
     public static long TimerListCount() {
-        long count = 0L;
         RtPlat.TimerLock();
-        for (ulong i = 0UL; i < s_heapLen; i++) {
-            nint e = NativeMemory.At<nint>(s_heap, (long)i);
-            if (NativeMemory.Read<int>(e + (nint)TimerEntryOff.KIND) == TimerEntryOff.KIND_PUBLIC &&
-                NativeMemory.Read<int>(e + (nint)TimerEntryOff.REMOVED) == 0) {
-                count++;
-            }
-        }
+        long count = s_pubCount;
         RtPlat.TimerUnlock();
         return count;
     }
@@ -809,17 +1164,14 @@ static class RtTimerCore {
         long current = 0L;
         long id = 0L;
         RtPlat.TimerLock();
-        for (ulong i = 0UL; i < s_heapLen; i++) {
-            nint e = NativeMemory.At<nint>(s_heap, (long)i);
-            if (NativeMemory.Read<int>(e + (nint)TimerEntryOff.KIND) != TimerEntryOff.KIND_PUBLIC ||
-                NativeMemory.Read<int>(e + (nint)TimerEntryOff.REMOVED) != 0) {
-                continue;
-            }
+        nint e = s_pubHead;
+        while (e != (nint)0) {
             if (current == index) {
                 id = NativeMemory.Read<long>(e + (nint)TimerEntryOff.ID);
                 break;
             }
             current++;
+            e = NativeMemory.Read<nint>(e + (nint)TimerEntryOff.PUB_NEXT);
         }
         RtPlat.TimerUnlock();
         return id;
@@ -829,17 +1181,7 @@ static class RtTimerCore {
     public static void TimerStats(nint initializedPtr, nint numPtr, nint roundPtr) {
         RtPlat.TimerLock();
         if (initializedPtr != (nint)0) NativeMemory.Write<long>(initializedPtr, (long)s_initialized);
-        if (numPtr != (nint)0) {
-            long count = 0L;
-            for (ulong i = 0UL; i < s_heapLen; i++) {
-                nint e = NativeMemory.At<nint>(s_heap, (long)i);
-                if (NativeMemory.Read<int>(e + (nint)TimerEntryOff.KIND) == TimerEntryOff.KIND_PUBLIC &&
-                    NativeMemory.Read<int>(e + (nint)TimerEntryOff.REMOVED) == 0) {
-                    count++;
-                }
-            }
-            NativeMemory.Write<long>(numPtr, count);
-        }
+        if (numPtr != (nint)0) NativeMemory.Write<long>(numPtr, s_pubCount);
         if (roundPtr != (nint)0) NativeMemory.Write<long>(roundPtr, s_round);
         RtPlat.TimerUnlock();
     }
