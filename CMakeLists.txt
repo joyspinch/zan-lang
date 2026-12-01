@@ -9641,6 +9641,7 @@ set(_lspzan_srcs
   ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/checker_type.zan
   ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/checker_expr.zan
   ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/checker_inheritance.zan
+  ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/checker_ownership.zan
   ${CMAKE_SOURCE_DIR}/src/selfhost/tools/lsp.zan
   ${CMAKE_SOURCE_DIR}/src/selfhost/tools/lsp_workspace.zan
 )

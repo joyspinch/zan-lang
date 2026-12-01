@@ -71,6 +71,7 @@ public partial class Checker {
         if ((k == AK.Ident() || k == AK.MemberAccess()) && CheckMethodGroup(n)) { return; }
         if (k == AK.Ident()) {
             CheckByRefCapture(n.sval);
+            CheckEscapingLambdaCapture(n.sval, n);
             if (!KnownValue(n.sval)) {
                 diags.Error("[E2082] undefined identifier '" + n.sval + "'", n.line, n.col);
             } else if (!ScopeHas(n.sval)) {
@@ -186,6 +187,14 @@ public partial class Checker {
             if (k == AK.Binary() && n.op == TK.QQ()) { InferType(n); }
             if (k == AK.Assignment()) {
                 CheckClosureCycleWarning(n.a, n.b, n.line, n.col);
+                if (n.b != null && n.b.kind == AK.Ident()) {
+                    int neIdx = ScopeIdx(n.b.sval);
+                    if (neIdx >= 0 && scopeDecl[neIdx] != null && scopeDecl[neIdx].kind == AK.Param()
+                        && (scopeDecl[neIdx].suffix & 8) != 0) {
+                        diags.Error("[E2142] non-escaping parameter '" + n.b.sval
+                            + "' cannot be assigned or stored outside its call", n.line, n.col);
+                    }
+                }
                 Node lhsTy = InferType(n.a);
                 Node rhsTy = InferType(n.b);
                 if ((n.op == TK.PlusEq() || n.op == TK.MinusEq())
@@ -321,6 +330,8 @@ public partial class Checker {
             }
             int mark = ScopeMark();
             lambdaDepth = lambdaDepth + 1;
+            int savedInNoescape = inNoescapeLambda;
+            inNoescapeLambda = n.isNoescape ? 1 : 0;
             Node retTy = null;
             List<Node> expectedParamTypes = new List<Node>();
             if (curTargetType != null) {
@@ -390,6 +401,7 @@ public partial class Checker {
                 n.type = retTy;
             }
             ScopeTrim(mark);
+            inNoescapeLambda = savedInNoescape;
             lambdaDepth = lambdaDepth - 1;
             return;
         }
@@ -677,11 +689,27 @@ public partial class Checker {
                 Node prevArgTarget = curTargetType;
                 if (isDel) { curTargetType = n.type; }
                 else if (ctor != null) { curTargetType = CallParamType(ctor, n, i, n.type); }
+                bool ctorArgNoescape = false;
+                if (!isDel && ctor != null && (n.ival == 0 || (n.ival == 2 && i < n.op))) {
+                    Node neParam = ParamAtNode(ctor, i);
+                    if (neParam != null && (neParam.suffix & 8) != 0) {
+                        ctorArgNoescape = true;
+                        if (it != null && it.kind == AK.Lambda()) { it.isNoescape = true; }
+                    }
+                }
                 if (curTargetType != null && binder.DelegateIsAsync(curTargetType.sval) && it != null && it.kind == AK.Lambda()) {
                     diags.Error("[E3104] cannot convert a lambda to async delegate '" + curTargetType.sval
                         + "': a lambda is not a coroutine; assign an async method group instead", it.line, it.col);
                 }
                 CheckExpr(it);
+                if (!ctorArgNoescape && it != null && it.kind == AK.Ident()) {
+                    int neIdx = ScopeIdx(it.sval);
+                    if (neIdx >= 0 && scopeDecl[neIdx] != null && scopeDecl[neIdx].kind == AK.Param()
+                        && (scopeDecl[neIdx].suffix & 8) != 0) {
+                        diags.Error("[E2142] non-escaping parameter '" + it.sval
+                            + "' cannot be passed to escaping parameter", it.line, it.col);
+                    }
+                }
                 if (!isDel && ctor != null && (n.ival == 0 || (n.ival == 2 && i < n.op))) {
                     CheckNullValueTypeArg(curTargetType, it, n.type, TyDisplay(n.type), i, true);
                     CheckRefArgWidth(ctor, n, i, i, curTargetType);
@@ -1206,6 +1234,31 @@ public partial class Checker {
                     + "': a lambda is not a coroutine; assign an async method group instead", argItem.line, argItem.col);
             }
             bool taskMethod = false;
+            bool targetParamNoescape = false;
+            if (callee != null && callee.kind == AK.MemberAccess() && callee.a != null
+                && callee.a.kind == AK.Ident() && callee.a.sval == "Parallel"
+                && callee.sval == "For" && i == 2) {
+                targetParamNoescape = true;
+            } else if (callTargetMethod != null) {
+                int neSlot = IsExtSyntaxCall(callTargetMethod, n) ? i + 1 : i;
+                if (argItem != null && argItem.argName != "") {
+                    int pos = 0;
+                    for (int kpi = 0; kpi < callTargetMethod.kids.Count; kpi = kpi + 1) {
+                        Node kp = callTargetMethod.kids[kpi];
+                        if (kp.kind == AK.Param()) {
+                            if (kp.sval == argItem.argName) { neSlot = pos; break; }
+                            pos = pos + 1;
+                        }
+                    }
+                }
+                Node neParam = ParamAtNode(callTargetMethod, neSlot);
+                if (neParam != null && (neParam.suffix & 8) != 0) {
+                    targetParamNoescape = true;
+                }
+            }
+            if (targetParamNoescape && argItem != null && argItem.kind == AK.Lambda()) {
+                argItem.isNoescape = true;
+            }
             if (i == 0 && callee != null && callee.isIntrinsic) {
                 taskMethod = CheckTaskActionMethod(argItem);
                 if (taskMethod || (argItem != null && argItem.kind == AK.Lambda())) { curTargetType = MkType("Action"); }
@@ -1215,6 +1268,14 @@ public partial class Checker {
                 if (ArgIsSpawnCallee(n)) { asyncCallOk = argItem; }
                 CheckExpr(argItem);
                 asyncCallOk = prevAsyncOk;
+            }
+            if (!targetParamNoescape && argItem != null && argItem.kind == AK.Ident()) {
+                int neIdx = ScopeIdx(argItem.sval);
+                if (neIdx >= 0 && scopeDecl[neIdx] != null && scopeDecl[neIdx].kind == AK.Param()
+                    && (scopeDecl[neIdx].suffix & 8) != 0) {
+                    diags.Error("[E2142] non-escaping parameter '" + argItem.sval
+                        + "' cannot be passed to escaping parameter", argItem.line, argItem.col);
+                }
             }
             if (callTargetMethod != null) {
                 int argLn = argItem != null ? argItem.line : n.line;
@@ -1959,7 +2020,7 @@ public partial class Checker {
             if (si >= 0) {
                 Node d = scopeDecl[si];
                 if (d != null && d.kind == AK.VarDecl() && d.isRefLocal) { return scopeStackRef[si]; }
-                if (d != null && d.kind == AK.Param() && d.ival == 1) { return false; }
+                if (d != null && d.kind == AK.Param() && d.ival == 1) { return (d.suffix & 4) != 0; }
                 return true;
             }
             if (curClass != null && curClass.kind == AK.StructDecl()) {
@@ -2531,13 +2592,7 @@ public partial class Checker {
             return;
         }
         if (!IsKnownConcreteType(dst) || !IsKnownConcreteType(src)) { return; }
-        if (dst.ival == 0 && (dst.sval == "object" || IsInterfaceType(dst))) {
-            if (src.ival == 0 && (src.sval == "Span" || src.sval == "ReadOnlySpan")) {
-                diags.Error("[E2156] stack-only ref struct '" + TyDisplay(src)
-                    + "' cannot be boxed or converted to '" + TyDisplay(dst) + "'", line, col);
-                return;
-            }
-        }
+        if (CheckOwnershipBoxing(dst, src, line, col)) { return; }
         if (!IsCastValidCore(dst, src, false)) {
             if (dst.ival == 0 && dst.op == 0 && dst.sval == "object" && IsValueType(src)) {
                 diags.Error("[E2070] cannot convert '" + TyDisplay(src)

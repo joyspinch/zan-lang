@@ -54,6 +54,7 @@ public partial class Checker {
     List<bool> scopeStackRef;   // ref local derived from stack storage
     List<int> scopeLambdaDepth; // lambda nesting where each binding was declared
     int lambdaDepth;
+    int inNoescapeLambda;
                                 // (InferType re-runs on one node many times)
     public int inCallArgs;
     bool inCtor;
@@ -70,6 +71,7 @@ public partial class Checker {
         scopeByRef = new List<Node>(); scopeDecl = new List<Node>();
         scopeStackRef = new List<bool>(); scopeLambdaDepth = new List<int>();
         lambdaDepth = 0;
+        inNoescapeLambda = 0;
         inCallArgs = 0;
         inCtor = false;
         inNoRuntime = false;
@@ -355,6 +357,27 @@ public partial class Checker {
         }
         // One diagnostic per binding; ordinary cells and shadowing stay unchanged.
         scopeByRef[i] = null;
+    }
+    void CheckEscapingLambdaCapture(string name, Node expr) {
+        if (lambdaDepth == 0 || inNoescapeLambda != 0 || expr == null) { return; }
+        int i = ScopeIdx(name);
+        if (i < 0) { return; }
+        Node sd = scopeDecl[i];
+        if (sd != null && sd.kind == AK.Param() && (sd.suffix & 8) != 0) {
+            diags.Error("[E2142] non-escaping parameter '" + name + "' cannot be captured by an escaping lambda",
+                expr.line, expr.col);
+            return;
+        }
+        if (scopeLambdaDepth[i] < lambdaDepth) {
+            Node lt = scopeType[i];
+            if (IsNonCopyableType(lt)) {
+                diags.Error("[E2153] non-copyable (~Copyable) value '" + name
+                    + "' cannot be captured by an escaping lambda", expr.line, expr.col);
+            } else if (IsRefStructType(lt)) {
+                diags.Error("[E2157] stack-only ref struct '" + name
+                    + "' cannot be captured by an escaping lambda", expr.line, expr.col);
+            }
+        }
     }
     int ScopeIdx(string name) {
         int i = scopeName.Count - 1;
@@ -1150,9 +1173,28 @@ public partial class Checker {
     void CheckClassMemberContracts(Node cls) {
         if (cls.fromLib) { return; }
         bool clsHasTp = CountTypeParamsOn(cls) > 0;
+        int dtorCount = 0;
         for (int i = 0; i < cls.kids.Count; i = i + 1) {
             Node m = cls.kids[i];
             if (m == null) { continue; }
+            if (m.kind == AK.MethodDecl() && m.sval == "__dtor") {
+                string dname = m.sval2 != "" ? m.sval2 : cls.sval;
+                if (cls.kind != AK.StructDecl() || !HasMod(cls, MOD.NonCopyable())) {
+                    diags.Error("[E1016] destructors ('~" + dname
+                        + "()') are only supported on '~Copyable struct' types: ARC classes have no runtime destructor hook on release -- use a '~Copyable struct' or explicit using/Close/Dispose instead",
+                        m.line, m.col);
+                } else if (m.sval2 != "deinit" && m.sval2 != "" && m.sval2 != cls.sval) {
+                    diags.Error("[E1016] destructor name '~" + dname
+                        + "()' must match enclosing ~Copyable struct '" + cls.sval
+                        + "' (or use 'deinit { ... }')", m.line, m.col);
+                }
+                dtorCount = dtorCount + 1;
+                if (dtorCount > 1) {
+                    diags.Error("[E1016] ~Copyable struct '" + cls.sval
+                        + "' cannot define more than one destructor", m.line, m.col);
+                }
+                continue;
+            }
             if (HasMod(m, MOD.ModuleInit())) {
                 if (m.kind != AK.MethodDecl()) {
                     diags.Error("[E2151] [ModuleInitializer] can only be applied to static parameterless void methods",
@@ -1251,6 +1293,7 @@ public partial class Checker {
         CheckTypeParamConstraintsOn(cls);
         CheckClassMemberContracts(cls);
         CheckInheritanceContracts(cls);
+        CheckTypeOwnershipDecls(cls);
         int i = 0;
         while (i < cls.kids.Count) {
             Node m = cls.kids[i];
@@ -1451,7 +1494,10 @@ public partial class Checker {
             }
         }
         CheckStmt(m.d);
-        if (curClass == null || !curClass.fromLib) { CheckDefiniteAssignment(m); }
+        if (curClass == null || !curClass.fromLib) {
+            CheckDefiniteAssignment(m);
+            CheckMethodOwnership(m, ctor, bodyRet);
+        }
         CheckAwaits(m);
         inCtor = prevCtor;
         inNoRuntime = prevNoRt;
@@ -1690,6 +1736,14 @@ public partial class Checker {
                         n.line, n.col);
                 }
             }
+            if (n.a != null && n.a.kind == AK.Ident()) {
+                int neIdx = ScopeIdx(n.a.sval);
+                if (neIdx >= 0 && scopeDecl[neIdx] != null && scopeDecl[neIdx].kind == AK.Param()
+                    && (scopeDecl[neIdx].suffix & 8) != 0) {
+                    diags.Error("[E2142] non-escaping parameter '" + n.a.sval
+                        + "' cannot be returned from a function", n.line, n.col);
+                }
+            }
             return;
         }
         if (k == AK.ThrowStmt()) {
@@ -1868,7 +1922,10 @@ public partial class Checker {
     void CheckObj(Node n) {
         if (n == null) { return; }
         if (n.kind == AK.Ident()) {
-            if (!n.qualifiedTypeReceiver) { CheckByRefCapture(n.sval); }
+            if (!n.qualifiedTypeReceiver) {
+                CheckByRefCapture(n.sval);
+                CheckEscapingLambdaCapture(n.sval, n);
+            }
             return;
         }
         CheckExpr(n);
