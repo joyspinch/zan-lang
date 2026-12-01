@@ -282,9 +282,9 @@ public class MirCodegen {
             nint fnTy = this.ctx.FunctionType(retTy, paramTys, false);
             string mangled = this.ComputeMangledName(fn);
 
-            // Built-in Console bridge externs and bodyless abstract/interface methods do not emit LLVM symbols.
+            // Built-in Console/intrinsic bridge externs and bodyless abstract/interface methods do not emit LLVM symbols.
             nint fnVal = 0;
-            bool shouldDeclare = !this.IsBuiltinConsoleFunc(fn) && (fn.IsExtern || fn.Blocks.Count > 0);
+            bool shouldDeclare = !this.IsBuiltinConsoleFunc(fn) && !this.IsBuiltinIntrinsicFunc(fn) && (fn.IsExtern || fn.Blocks.Count > 0);
             if (shouldDeclare) {
                 fnVal = this.mod.GetNamedFunction(mangled);
                 if (fnVal == 0) {
@@ -363,13 +363,34 @@ public class MirCodegen {
         // Only bridge when no explicit C runtime symbol was specified via [DllImport(EntryPoint=...)].
         if (s.LinkNameId > 0) {
             string link = this.mir.Interner.Get(s.LinkNameId);
-            if (link != "WriteLine" && link != "Write") {
+            if (link != "WriteLine" && link != "Write" && link != "ErrorWriteLine" && link != "ErrorWrite") {
                 return false;
             }
         }
         string full = s.FullNameId > 0 ? this.mir.Interner.Get(s.FullNameId) : "";
         return full == "System.Console.WriteLine" || full == "Console.WriteLine" ||
-               full == "System.Console.Write" || full == "Console.Write";
+               full == "System.Console.Write" || full == "Console.Write" ||
+               full == "System.Console.ErrorWriteLine" || full == "Console.ErrorWriteLine" ||
+               full == "System.Console.ErrorWrite" || full == "Console.ErrorWrite";
+    }
+
+    private bool IsBuiltinIntrinsicFunc(MirFunc fn) {
+        if (fn == null || !fn.IsExtern || fn.SymId <= 0) {
+            return false;
+        }
+        return this.IsBuiltinIntrinsicSym(fn.SymId);
+    }
+
+    private bool IsBuiltinIntrinsicSym(int symId) {
+        if (symId <= 0 || this.mir.Symbols == null || this.mir.Interner == null) {
+            return false;
+        }
+        Symbol s = this.mir.Symbols.GetSymbol(symId);
+        if (!s.IsValid() || s.Kind != SymbolKind.Method) {
+            return false;
+        }
+        string full = s.FullNameId > 0 ? this.mir.Interner.Get(s.FullNameId) : "";
+        return full == "System.ZanCoreRt.HashKey" || full == "System.ZanCoreRt.BytesToStr";
     }
 
     // ---- Function Body Lowering ----
@@ -472,11 +493,16 @@ public class MirCodegen {
                 return;
 
             case MirOp.ConstInt: {
-                nint ty = this.mapper.MapType(inst.TypeId);
+                int valTid = inst.TypeId;
+                SemaType cti = this.mir.Types.GetType(valTid);
+                if (cti.Kind == TypeKind.Nullable && this.mir.Types.IsValueType(cti.ElemTypeId)) {
+                    valTid = cti.ElemTypeId;
+                }
+                nint ty = this.mapper.MapType(valTid);
                 nint val = 0;
-                if (this.mapper.IsFloatType(inst.TypeId)) {
+                if (this.mapper.IsFloatType(valTid)) {
                     val = this.ctx.ConstReal(ty, (double)inst.IntVal);
-                } else if (this.mapper.IsPointerLikeType(inst.TypeId)) {
+                } else if (this.mapper.IsPointerLikeType(valTid)) {
                     if (inst.IntVal == 0L) {
                         val = this.ctx.ConstPointerNull(ty);
                     } else {
@@ -484,16 +510,21 @@ public class MirCodegen {
                         val = this.builder.BuildIntToPtr(iVal, ty, "cptr");
                     }
                 } else {
-                    val = this.ctx.ConstInt(ty, (ulong)inst.IntVal, this.mapper.IsSignedIntType(inst.TypeId));
+                    val = this.ctx.ConstInt(ty, (ulong)inst.IntVal, this.mapper.IsSignedIntType(valTid));
                 }
-                this.StoreLocalRaw(inst.DstLocal, val, inst.TypeId);
+                this.StoreLocalRaw(inst.DstLocal, val, valTid);
                 return;
             }
 
             case MirOp.ConstFloat: {
-                nint ty = this.mapper.MapType(inst.TypeId);
+                int valTid = inst.TypeId;
+                SemaType fti = this.mir.Types.GetType(valTid);
+                if (fti.Kind == TypeKind.Nullable && this.mir.Types.IsValueType(fti.ElemTypeId)) {
+                    valTid = fti.ElemTypeId;
+                }
+                nint ty = this.mapper.MapType(valTid);
                 nint val = this.ctx.ConstReal(ty, inst.FloatVal);
-                this.StoreLocalRaw(inst.DstLocal, val, inst.TypeId);
+                this.StoreLocalRaw(inst.DstLocal, val, valTid);
                 return;
             }
 
@@ -873,6 +904,21 @@ public class MirCodegen {
     }
 
     private void EmitGetElem(MirInst inst) {
+        if (inst.SrcA >= 0 && inst.SrcA < this.curFunc.Locals.Count &&
+            this.curFunc.Locals[inst.SrcA].TypeId == this.mir.Types.TypeString) {
+            nint strPtr = this.LoadLocal(inst.SrcA);
+            nint idxVal = this.LoadLocal(inst.SrcB);
+            int idxTid = this.curFunc.Locals[inst.SrcB].TypeId;
+            nint idx64 = this.CoerceValue(idxVal, idxTid, this.mir.Types.TypeI64);
+            nint[] idxs = new nint[1];
+            idxs[0] = idx64;
+            nint bPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), strPtr, idxs, "str.bptr");
+            nint bVal = this.builder.BuildLoad2(this.ctx.Int8Type(), bPtr, "str.b");
+            nint dstTy = this.mapper.MapType(inst.TypeId);
+            nint val = dstTy == this.ctx.Int8Type() ? bVal : this.builder.BuildZExt(bVal, dstTy, "str.ch");
+            this.StoreLocalRaw(inst.DstLocal, val, inst.TypeId);
+            return;
+        }
         nint ePtr = this.ComputeElemPtr(inst.SrcA, inst.SrcB, inst.TypeId);
         nint elemTy = this.mapper.MapType(inst.TypeId);
         nint val = this.builder.BuildLoad2(elemTy, ePtr, "elem.ld");
@@ -1031,18 +1077,52 @@ public class MirCodegen {
         nint lhs = this.LoadLocal(inst.SrcA);
         nint rhs = this.LoadLocal(inst.SrcB);
 
-        // String equality/inequality via canonical zan_str_eq (safe on null operands too).
-        if ((lhsTid == this.mir.Types.TypeString || rhsTid == this.mir.Types.TypeString) &&
-            (inst.TokenOp == TokenKind.EqEq || inst.TokenOp == TokenKind.BangEq)) {
-            nint fnTy = 0;
-            nint fnVal = this.rt.GetStrEq(out fnTy);
-            nint[] args = new nint[2];
-            args[0] = lhs;
-            args[1] = rhs;
-            nint eq32 = this.builder.BuildCall2(fnTy, fnVal, args, "str.eq");
-            int pred = inst.TokenOp == TokenKind.EqEq ? LlvmIntPredicate.Ne : LlvmIntPredicate.Eq;
-            nint cmp1 = this.builder.BuildICmp(pred, eq32, this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false), "streq.b");
-            this.StoreLocalRaw(inst.DstLocal, this.builder.BuildZExt(cmp1, this.ctx.Int8Type(), "streq.i8"), this.mir.Types.TypeBool);
+        // String equality/inequality & relational compare via zan_str_eq / zan_str_cmp.
+        if (lhsTid == this.mir.Types.TypeString || rhsTid == this.mir.Types.TypeString) {
+            if (inst.TokenOp == TokenKind.EqEq || inst.TokenOp == TokenKind.BangEq) {
+                nint fnTy = 0;
+                nint fnVal = this.rt.GetStrEq(out fnTy);
+                nint[] args = new nint[2];
+                args[0] = lhs;
+                args[1] = rhs;
+                nint eq32 = this.builder.BuildCall2(fnTy, fnVal, args, "str.eq");
+                int pred = inst.TokenOp == TokenKind.EqEq ? LlvmIntPredicate.Ne : LlvmIntPredicate.Eq;
+                nint cmp1 = this.builder.BuildICmp(pred, eq32, this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false), "streq.b");
+                this.StoreLocalRaw(inst.DstLocal, this.builder.BuildZExt(cmp1, this.ctx.Int8Type(), "streq.i8"), this.mir.Types.TypeBool);
+                return;
+            }
+            nint cmpTy = 0;
+            nint cmpFn = this.rt.GetStrCmp(out cmpTy);
+            nint[] cArgs = new nint[2];
+            cArgs[0] = lhs;
+            cArgs[1] = rhs;
+            nint c32 = this.builder.BuildCall2(cmpTy, cmpFn, cArgs, "str.cmp");
+            int spred = LlvmIntPredicate.Eq;
+            switch (inst.TokenOp) {
+                case TokenKind.Less: spred = LlvmIntPredicate.Slt; break;
+                case TokenKind.LessEq: spred = LlvmIntPredicate.Sle; break;
+                case TokenKind.Greater: spred = LlvmIntPredicate.Sgt; break;
+                case TokenKind.GreaterEq: spred = LlvmIntPredicate.Sge; break;
+                default: break;
+            }
+            nint scmp1 = this.builder.BuildICmp(spred, c32, this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false), "strcmp.b");
+            this.StoreLocalRaw(inst.DstLocal, this.builder.BuildZExt(scmp1, this.ctx.Int8Type(), "strcmp.i8"), this.mir.Types.TypeBool);
+            return;
+        }
+
+        // Nullable value type compared against null (e.g., `opt == null` / `opt != null`).
+        SemaType lti = this.mir.Types.GetType(lhsTid);
+        SemaType rti = this.mir.Types.GetType(rhsTid);
+        if ((lti.Kind == TypeKind.Nullable && this.mir.Types.IsValueType(lti.ElemTypeId) && rti.Kind == TypeKind.Null) ||
+            (rti.Kind == TypeKind.Nullable && this.mir.Types.IsValueType(rti.ElemTypeId) && lti.Kind == TypeKind.Null)) {
+            int nulLocal = lti.Kind == TypeKind.Nullable ? inst.SrcA : inst.SrcB;
+            int nulTid = lti.Kind == TypeKind.Nullable ? lhsTid : rhsTid;
+            nint stTy = this.mapper.MapType(nulTid);
+            nint hasPtr = this.builder.BuildStructGep2(stTy, this.curLocalPtrs[nulLocal], 0U, "nul.has.p");
+            nint hasVal = this.builder.BuildLoad2(this.ctx.Int8Type(), hasPtr, "nul.has");
+            int npred = inst.TokenOp == TokenKind.EqEq ? LlvmIntPredicate.Eq : LlvmIntPredicate.Ne;
+            nint ncmp = this.builder.BuildICmp(npred, hasVal, this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false), "nul.cmp");
+            this.StoreLocalRaw(inst.DstLocal, this.builder.BuildZExt(ncmp, this.ctx.Int8Type(), "nul.cmp.i8"), this.mir.Types.TypeBool);
             return;
         }
 
@@ -1256,8 +1336,15 @@ public class MirCodegen {
     // ---- Calls & Built-in Console Bridge ----
 
     private void EmitDirectCall(int dstLocal, int retTypeId, int symId, bool isDirectFuncId, int argStart, int argLen) {
-        if (!isDirectFuncId && this.IsBuiltinConsoleSym(symId)) {
-            this.EmitBuiltinConsoleCall(symId, argStart, argLen);
+        int actualSymId = isDirectFuncId
+            ? (symId >= 0 && symId < this.mir.Funcs.Count ? this.mir.Funcs[symId].SymId : 0)
+            : symId;
+        if (this.IsBuiltinConsoleSym(actualSymId)) {
+            this.EmitBuiltinConsoleCall(actualSymId, argStart, argLen);
+            return;
+        }
+        if (this.IsBuiltinIntrinsicSym(actualSymId)) {
+            this.EmitBuiltinIntrinsicCall(dstLocal, retTypeId, actualSymId, argStart, argLen);
             return;
         }
 
@@ -1412,19 +1499,90 @@ public class MirCodegen {
             return this.ctx.ConstNull(this.mapper.MapType(paramTypeId));
         }
         MirLocal aLoc = this.curFunc.Locals[argLocal];
-        // When callee expects a Ref parameter (such as a struct instance method's `this` or `ref T`)
+        // When callee expects a Ref parameter (such as a struct instance method's `this` or `ref`/`out T`)
         // and caller holds the value directly in a local slot, pass the slot address directly.
-        if (this.mapper.IsRefType(paramTypeId) && !this.mapper.IsPointerLikeType(aLoc.TypeId)) {
+        if (this.mapper.IsRefType(paramTypeId) && !this.mapper.IsRefType(aLoc.TypeId) &&
+            this.mir.Types.GetType(aLoc.TypeId).Kind != TypeKind.Ptr) {
             return this.curLocalPtrs[argLocal];
         }
         nint val = this.LoadLocal(argLocal);
         return this.CoerceValue(val, aLoc.TypeId, paramTypeId);
     }
 
+    private void EmitBuiltinIntrinsicCall(int dstLocal, int retTypeId, int symId, int argStart, int argLen) {
+        Symbol s = this.mir.Symbols.GetSymbol(symId);
+        string full = s.FullNameId > 0 ? this.mir.Interner.Get(s.FullNameId) : "";
+
+        if (full == "System.ZanCoreRt.HashKey" && argLen >= 1) {
+            int argLocal = this.curFunc.ArgPool[argStart];
+            int argTid = this.curFunc.Locals[argLocal].TypeId;
+            SemaType argTi = this.mir.Types.GetType(argTid);
+            nint val = this.LoadLocal(argLocal);
+            nint h64 = 0;
+
+            if (argTi.Kind == TypeKind.String) {
+                nint fnTy = 0;
+                nint fnVal = this.rt.GetStrHash(out fnTy);
+                nint[] args = new nint[1];
+                args[0] = val;
+                h64 = this.builder.BuildCall2(fnTy, fnVal, args, "h.str");
+            } else {
+                nint x = 0;
+                if (this.mapper.IsIntLikeType(argTid)) {
+                    x = this.CoerceValue(val, argTid, this.mir.Types.TypeU64);
+                } else if (this.mapper.IsPointerLikeType(argTid)) {
+                    x = this.builder.BuildPtrToInt(val, this.ctx.Int64Type(), "h.p2i");
+                } else if (this.mapper.IsFloatType(argTid)) {
+                    nint dVal = this.CoerceValue(val, argTid, this.mir.Types.TypeF64);
+                    x = this.builder.BuildBitCast(dVal, this.ctx.Int64Type(), "h.f2i");
+                } else {
+                    x = this.builder.BuildPtrToInt(this.curLocalPtrs[argLocal], this.ctx.Int64Type(), "h.a2i");
+                }
+                // SplitMix64 finalizer for strong integer/pointer hash distribution.
+                nint c30 = this.ctx.ConstInt(this.ctx.Int64Type(), 30UL, false);
+                nint c27 = this.ctx.ConstInt(this.ctx.Int64Type(), 27UL, false);
+                nint c31 = this.ctx.ConstInt(this.ctx.Int64Type(), 31UL, false);
+                nint m1 = this.ctx.ConstInt(this.ctx.Int64Type(), 0xbf58476d1ce4e5b9UL, false);
+                nint m2 = this.ctx.ConstInt(this.ctx.Int64Type(), 0x94d049bb133111ebUL, false);
+                nint t1 = this.builder.BuildXor(x, this.builder.BuildLShr(x, c30, "h.s1"), "h.x1");
+                nint t2 = this.builder.BuildMul(t1, m1, "h.m1");
+                nint t3 = this.builder.BuildXor(t2, this.builder.BuildLShr(t2, c27, "h.s2"), "h.x2");
+                nint t4 = this.builder.BuildMul(t3, m2, "h.m2");
+                h64 = this.builder.BuildXor(t4, this.builder.BuildLShr(t4, c31, "h.s3"), "h.x3");
+            }
+            if (dstLocal >= 0) {
+                this.StoreLocalRaw(dstLocal, h64, this.mir.Types.TypeU64);
+            }
+            return;
+        }
+
+        if (full == "System.ZanCoreRt.BytesToStr" && argLen >= 3) {
+            int arrLocal = this.curFunc.ArgPool[argStart];
+            int startLocal = this.curFunc.ArgPool[argStart + 1];
+            int lenLocal = this.curFunc.ArgPool[argStart + 2];
+            nint arrPtr = this.LoadLocal(arrLocal);
+            nint startVal = this.CoerceValue(this.LoadLocal(startLocal), this.curFunc.Locals[startLocal].TypeId, this.mir.Types.TypeI64);
+            nint lenVal = this.CoerceValue(this.LoadLocal(lenLocal), this.curFunc.Locals[lenLocal].TypeId, this.mir.Types.TypeI64);
+            nint[] idxs = new nint[1];
+            idxs[0] = startVal;
+            nint slicePtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), arrPtr, idxs, "b2s.ptr");
+            nint fnTy = 0;
+            nint fnVal = this.rt.GetStrNew(out fnTy);
+            nint[] args = new nint[2];
+            args[0] = slicePtr;
+            args[1] = lenVal;
+            nint res = this.builder.BuildCall2(fnTy, fnVal, args, "b2s.str");
+            if (dstLocal >= 0) {
+                this.StoreLocalRaw(dstLocal, res, this.mir.Types.TypeString);
+            }
+            return;
+        }
+    }
+
     private void EmitBuiltinConsoleCall(int symId, int argStart, int argLen) {
         Symbol s = this.mir.Symbols.GetSymbol(symId);
         string name = s.NameId > 0 ? this.mir.Interner.Get(s.NameId) : "WriteLine";
-        bool isLine = name == "WriteLine";
+        bool isLine = name == "WriteLine" || name == "ErrorWriteLine";
 
         if (argLen <= 0) {
             if (isLine) {
@@ -1683,6 +1841,14 @@ public class MirCodegen {
         nint entryBb = this.mod.AppendBasicBlock(mainFn, "entry");
         this.builder.PositionAtEnd(entryBb);
 
+        if (this.mir.StaticInitFuncId >= 0 && this.mir.StaticInitFuncId < this.funcDecls.Count) {
+            FuncDeclInfo initDecl = this.funcDecls[this.mir.StaticInitFuncId];
+            if (initDecl.FnVal != 0) {
+                nint[] noArgs = new nint[0];
+                this.builder.BuildCall2(initDecl.FnTy, initDecl.FnVal, noArgs, "");
+            }
+        }
+
         int pCount = entry.ParamTypeIds.Count;
         nint[] args = new nint[pCount];
         for (int i = 0; i < pCount; i = i + 1) {
@@ -1784,6 +1950,13 @@ public class MirCodegen {
                 return this.builder.BuildCall2(fnTy, fnVal, args, "f2s");
             }
             if (srcInt) {
+                if (this.mir.Types.GetType(srcTypeId).Kind == TypeKind.U64) {
+                    nint fnTy = 0;
+                    nint fnVal = this.rt.GetStrFromU64(out fnTy);
+                    nint[] args = new nint[1];
+                    args[0] = val;
+                    return this.builder.BuildCall2(fnTy, fnVal, args, "u2s");
+                }
                 nint i64Val = this.CoerceValue(val, srcTypeId, this.mir.Types.TypeI64);
                 nint fnTy = 0;
                 nint fnVal = this.rt.GetStrFromI64(out fnTy);
@@ -1791,6 +1964,23 @@ public class MirCodegen {
                 args[0] = i64Val;
                 return this.builder.BuildCall2(fnTy, fnVal, args, "i2s");
             }
+        }
+
+        // Nullable value-type wrapping/unwrapping (`T -> T?`, `null -> T?`, `T? -> T`).
+        SemaType srcTi = this.mir.Types.GetType(srcTypeId);
+        SemaType dstTi = this.mir.Types.GetType(dstTypeId);
+        if (dstTi.Kind == TypeKind.Nullable && this.mir.Types.IsValueType(dstTi.ElemTypeId)) {
+            if (srcTi.Kind == TypeKind.Null) {
+                return this.ctx.ConstNull(dstLl);
+            }
+            nint innerVal = this.CoerceValue(val, srcTypeId, dstTi.ElemTypeId);
+            nint agg = this.ctx.ConstNull(dstLl);
+            agg = this.builder.BuildInsertValue(agg, this.ctx.ConstInt(this.ctx.Int8Type(), 1UL, false), 0U, "nul.sethas");
+            return this.builder.BuildInsertValue(agg, innerVal, 1U, "nul.setval");
+        }
+        if (srcTi.Kind == TypeKind.Nullable && this.mir.Types.IsValueType(srcTi.ElemTypeId) && dstTi.Kind != TypeKind.Nullable) {
+            nint innerVal = this.builder.BuildExtractValue(val, 1U, "nul.getval");
+            return this.CoerceValue(innerVal, srcTi.ElemTypeId, dstTypeId);
         }
 
         if (dstTypeId == this.mir.Types.TypeBool && srcInt) {

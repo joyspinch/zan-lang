@@ -148,32 +148,37 @@ public class MirLowerHelper {
         AstNode pn = arena.GetNode(ps.AstNodeId);
         if (pn.Kind != AstKind.PropertyDecl) { return; }
 
-        if (pn.B >= 0) {
-            AstNode gm = arena.GetNode(pn.B);
-            if (gm.B >= 0) {
-                int getName = ps.NameId;
-                if (interner != null && ps.NameId > 0) {
-                    getName = interner.Intern("get_" + interner.Get(ps.NameId));
-                }
-                MirFunc fn = new MirFunc(0, 0, getName, ps.ParentSymId, ps.TypeId);
-                fn.IsStatic = ps.IsStatic();
-                int fid = module.AddFunc(fn);
-                pending.Add(new PendingFuncEntry(fid, propSymId, gm.B, -1, 1));
-            }
+        bool hasGetBody = pn.B >= 0 && arena.GetNode(pn.B).B >= 0;
+        bool hasSetBody = pn.C >= 0 && arena.GetNode(pn.C).B >= 0;
+        if (!hasGetBody && !hasSetBody && ps.IsStatic() && (ps.ExtraFlags & SymExtraFlags.IsIndexer()) == 0) {
+            module.AddGlobalField(propSymId);
+            return;
         }
 
-        if (pn.C >= 0) {
-            AstNode sm = arena.GetNode(pn.C);
-            if (sm.B >= 0) {
-                int setName = ps.NameId;
-                if (interner != null && ps.NameId > 0) {
-                    setName = interner.Intern("set_" + interner.Get(ps.NameId));
-                }
-                MirFunc fn = new MirFunc(0, 0, setName, ps.ParentSymId, sema.Types.TypeVoid);
-                fn.IsStatic = ps.IsStatic();
-                int fid = module.AddFunc(fn);
-                pending.Add(new PendingFuncEntry(fid, propSymId, sm.B, -1, 2));
+        if (hasGetBody) {
+            AstNode gm = arena.GetNode(pn.B);
+            int getName = ps.NameId;
+            if (interner != null && ps.NameId > 0) {
+                getName = interner.Intern("get_" + interner.Get(ps.NameId));
             }
+            MirFunc fn = new MirFunc(0, 0, getName, ps.ParentSymId, ps.TypeId);
+            fn.IsStatic = ps.IsStatic();
+            int fid = module.AddFunc(fn);
+            module.SetPropGetterFunc(propSymId, fid);
+            pending.Add(new PendingFuncEntry(fid, propSymId, gm.B, -1, 1));
+        }
+
+        if (hasSetBody) {
+            AstNode sm = arena.GetNode(pn.C);
+            int setName = ps.NameId;
+            if (interner != null && ps.NameId > 0) {
+                setName = interner.Intern("set_" + interner.Get(ps.NameId));
+            }
+            MirFunc fn = new MirFunc(0, 0, setName, ps.ParentSymId, sema.Types.TypeVoid);
+            fn.IsStatic = ps.IsStatic();
+            int fid = module.AddFunc(fn);
+            module.SetPropSetterFunc(propSymId, fid);
+            pending.Add(new PendingFuncEntry(fid, propSymId, sm.B, -1, 2));
         }
     }
 
@@ -371,6 +376,74 @@ public class MirLowerHelper {
         return fid;
     }
 
+    internal static int EnsureGenericPropAccessor(
+        MirModule module,
+        AstArena arena,
+        SemaResult sema,
+        StringInterner interner,
+        Dictionary<string, int> genericFuncCache,
+        List<PendingFuncEntry> pendingFuncs,
+        int propSymId,
+        int ownerGenericTypeId,
+        int accessorKind
+    ) {
+        if (propSymId <= 0 || ownerGenericTypeId <= 0) { return -1; }
+        Symbol ps = sema.Symbols.GetSymbol(propSymId);
+        if (ps.Kind != SymbolKind.Property || ps.AstNodeId < 0) { return -1; }
+        AstNode pn = arena.GetNode(ps.AstNodeId);
+        if (pn.Kind != AstKind.PropertyDecl) { return -1; }
+
+        int bodyNodeId = -1;
+        if (accessorKind == 1) {
+            if (pn.B >= 0) { bodyNodeId = arena.GetNode(pn.B).B; }
+        } else if (accessorKind == 2) {
+            if (pn.C >= 0) { bodyNodeId = arena.GetNode(pn.C).B; }
+        }
+        if (bodyNodeId < 0) { return -1; }
+
+        string key = "prop_" + Convert.ToString(propSymId) + "_" + Convert.ToString(ownerGenericTypeId) + "_" + Convert.ToString(accessorKind);
+        int existingFid = -1;
+        if (genericFuncCache.TryGetValue(key, out existingFid)) {
+            return existingFid;
+        }
+
+        MirGenericBuilder.EnsureGenericSpec(module, ownerGenericTypeId);
+        List<int> tpSyms = new List<int>();
+        List<int> tpArgs = new List<int>();
+        SemaType ogti = sema.Types.GetType(ownerGenericTypeId);
+        if (ogti.Kind == TypeKind.GenericInst && ogti.SymId > 0) {
+            List<int> oSyms = sema.Symbols.GetTypeParamList(ogti.SymId);
+            List<int> oArgs = sema.Types.GetTypeArgs(ownerGenericTypeId);
+            for (int i = 0; i < oSyms.Count && i < oArgs.Count; i = i + 1) {
+                tpSyms.Add(oSyms[i]);
+                tpArgs.Add(oArgs[i]);
+            }
+        }
+
+        int retType = accessorKind == 1
+            ? MirGenericBuilder.SubstituteType(sema.Types, ps.TypeId, tpSyms, tpArgs)
+            : sema.Types.TypeVoid;
+        int accName = ps.NameId;
+        if (interner != null && ps.NameId > 0) {
+            string prefix = accessorKind == 1 ? "get_" : "set_";
+            accName = interner.Intern(prefix + interner.Get(ps.NameId));
+        }
+
+        MirFunc fn = new MirFunc(0, 0, accName, ps.ParentSymId, retType);
+        fn.IsStatic = ps.IsStatic();
+        fn.IsSpecialized = true;
+        fn.SpecTag = "prop_" + Convert.ToString(module.Funcs.Count);
+        int fid = module.AddFunc(fn);
+        genericFuncCache[key] = fid;
+
+        PendingFuncEntry pe = new PendingFuncEntry(fid, propSymId, bodyNodeId, -1, accessorKind);
+        pe.OwnerGenericTypeId = ownerGenericTypeId;
+        pe.TpSyms = tpSyms;
+        pe.TpArgs = tpArgs;
+        pendingFuncs.Add(pe);
+        return fid;
+    }
+
     public static MirInst MakeDefaultInitInst(TypeInterner types, int dstLocal, int typeId, SourceSpan span) {
         SemaType ti = types.GetType(typeId);
         if (ti.Kind == TypeKind.Bool) {
@@ -379,7 +452,9 @@ public class MirLowerHelper {
         if (ti.Kind == TypeKind.F32 || ti.Kind == TypeKind.F64 || ti.Kind == TypeKind.Decimal) {
             return MirInst.MakeConstFloat(dstLocal, typeId, 0.0, span);
         }
-        if (types.IsReferenceType(typeId) || ti.Kind == TypeKind.Ptr) {
+        if (types.IsReferenceType(typeId) || ti.Kind == TypeKind.Ptr ||
+            ti.Kind == TypeKind.Struct || ti.Kind == TypeKind.Nullable ||
+            ti.Kind == TypeKind.GenericInst) {
             return MirInst.MakeConstNull(dstLocal, typeId, span);
         }
         return MirInst.MakeConstInt(dstLocal, typeId, 0L, span);
