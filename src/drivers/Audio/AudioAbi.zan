@@ -1,0 +1,1332 @@
+// AudioAbi.zan: Complete C ABI drop-in export bridge matching drivers_c/audio
+// (audio_api.c, audio_stream.c, zan_audio.c) 1-for-1, backed by pure-Zan
+// AudioDevice, AudioMixer, AudioClip, AudioStream, and AudioCodec.
+
+using System;
+using System.IO;
+
+namespace Zan.Drivers.Audio;
+
+// Generation-tagged, thread-safe handle table mapping non-zero int64 handles to AudioClip instances.
+internal class AudioClipHandleTable {
+    const int InitialCapacity = 256;
+    const int MaxCapacity = 65536;
+    const int SlotShift = 20;
+    const long SlotMask = 0xFFFFFL;
+
+    AudioClip[] clips;
+    int[] generations;
+    int nextGeneration;
+    int spinLock;
+
+    public AudioClipHandleTable() {
+        this.clips = new AudioClip[AudioClipHandleTable.InitialCapacity];
+        this.generations = new int[AudioClipHandleTable.InitialCapacity];
+        this.nextGeneration = 1;
+        this.spinLock = 0;
+    }
+
+    void Acquire() {
+        while (true) {
+            if (Atomic.Load(ref this.spinLock, MemoryOrder.Relaxed) == 0 &&
+                Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+            Atomic.Pause();
+        }
+    }
+
+    void Release() {
+        Atomic.Store(ref this.spinLock, 0, MemoryOrder.Release);
+    }
+
+    static long Pack(int slotIndex, int gen) {
+        return ((long)gen << AudioClipHandleTable.SlotShift) | (long)(slotIndex + 1);
+    }
+
+    public long Allocate(AudioClip clip) {
+        if (clip == null) {
+            return 0L;
+        }
+        this.Acquire();
+        int cap = this.clips.Length;
+        int slot = -1;
+        for (int i = 0; i < cap; i++) {
+            if (this.clips[i] == null) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            if (cap >= AudioClipHandleTable.MaxCapacity) {
+                this.Release();
+                return 0L;
+            }
+            int newCap = cap * 2;
+            if (newCap > AudioClipHandleTable.MaxCapacity) {
+                newCap = AudioClipHandleTable.MaxCapacity;
+            }
+            AudioClip[] newClips = new AudioClip[newCap];
+            int[] newGens = new int[newCap];
+            for (int i = 0; i < cap; i++) {
+                newClips[i] = this.clips[i];
+                newGens[i] = this.generations[i];
+            }
+            this.clips = newClips;
+            this.generations = newGens;
+            slot = cap;
+        }
+
+        int gen = this.nextGeneration;
+        this.nextGeneration = gen + 1;
+        if (this.nextGeneration <= 0 || this.nextGeneration > 0x3FFFFFFF) {
+            this.nextGeneration = 1;
+        }
+        this.clips[slot] = clip;
+        this.generations[slot] = gen;
+        this.Release();
+        return AudioClipHandleTable.Pack(slot, gen);
+    }
+
+    public AudioClip Resolve(long handle) {
+        if (handle <= 0L) {
+            return null;
+        }
+        int slot = (int)(handle & AudioClipHandleTable.SlotMask) - 1;
+        int gen = (int)(handle >> AudioClipHandleTable.SlotShift);
+        if (slot < 0 || gen <= 0) {
+            return null;
+        }
+        this.Acquire();
+        AudioClip clip = null;
+        if (slot < this.clips.Length && this.generations[slot] == gen) {
+            clip = this.clips[slot];
+        }
+        this.Release();
+        return clip;
+    }
+
+    public AudioClip Free(long handle) {
+        if (handle <= 0L) {
+            return null;
+        }
+        int slot = (int)(handle & AudioClipHandleTable.SlotMask) - 1;
+        int gen = (int)(handle >> AudioClipHandleTable.SlotShift);
+        if (slot < 0 || gen <= 0) {
+            return null;
+        }
+        this.Acquire();
+        AudioClip removed = null;
+        if (slot < this.clips.Length && this.generations[slot] == gen) {
+            removed = this.clips[slot];
+            this.clips[slot] = null;
+            this.generations[slot] = 0;
+        }
+        this.Release();
+        return removed;
+    }
+}
+
+// Generation-tagged, thread-safe handle table for chunked AudioStream readers.
+internal class AudioReaderHandleTable {
+    const int MaxSlots = 64;
+
+    AudioStream[] streams;
+    int[] generations;
+    int nextGeneration;
+    int spinLock;
+
+    public AudioReaderHandleTable() {
+        this.streams = new AudioStream[AudioReaderHandleTable.MaxSlots];
+        this.generations = new int[AudioReaderHandleTable.MaxSlots];
+        this.nextGeneration = 1;
+        this.spinLock = 0;
+    }
+
+    void Acquire() {
+        while (true) {
+            if (Atomic.Load(ref this.spinLock, MemoryOrder.Relaxed) == 0 &&
+                Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+            Atomic.Pause();
+        }
+    }
+
+    void Release() {
+        Atomic.Store(ref this.spinLock, 0, MemoryOrder.Release);
+    }
+
+    public long Allocate(AudioStream stream) {
+        if (stream == null) {
+            return 0L;
+        }
+        this.Acquire();
+        int slot = -1;
+        for (int i = 0; i < AudioReaderHandleTable.MaxSlots; i++) {
+            if (this.streams[i] == null) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            this.Release();
+            return 0L;
+        }
+        int gen = this.nextGeneration;
+        this.nextGeneration = gen + 1;
+        if (this.nextGeneration <= 0 || this.nextGeneration > 0x3FFFFFFF) {
+            this.nextGeneration = 1;
+        }
+        this.streams[slot] = stream;
+        this.generations[slot] = gen;
+        this.Release();
+        return ((long)gen << 8) | (long)(slot + 1);
+    }
+
+    public AudioStream Resolve(long handle) {
+        if (handle <= 0L) {
+            return null;
+        }
+        int slot = (int)(handle & 255L) - 1;
+        int gen = (int)(handle >> 8);
+        if (slot < 0 || slot >= AudioReaderHandleTable.MaxSlots || gen <= 0) {
+            return null;
+        }
+        this.Acquire();
+        AudioStream s = null;
+        if (this.generations[slot] == gen) {
+            s = this.streams[slot];
+        }
+        this.Release();
+        return s;
+    }
+
+    public void Close(long handle) {
+        if (handle <= 0L) {
+            return;
+        }
+        int slot = (int)(handle & 255L) - 1;
+        int gen = (int)(handle >> 8);
+        if (slot < 0 || slot >= AudioReaderHandleTable.MaxSlots || gen <= 0) {
+            return;
+        }
+        this.Acquire();
+        if (this.generations[slot] == gen) {
+            this.streams[slot] = null;
+            this.generations[slot] = 0;
+        }
+        this.Release();
+    }
+
+    public void CloseAll() {
+        this.Acquire();
+        for (int i = 0; i < AudioReaderHandleTable.MaxSlots; i++) {
+            this.streams[i] = null;
+            this.generations[i] = 0;
+        }
+        this.Release();
+    }
+}
+
+// Single push-based interleaved s16 PCM ring-buffer stream matching ZanPcmStream in audio_stream.c.
+internal class AudioPcmStreamSlot {
+    public short[] Ring;
+    public int CapFrames;
+    public int Freq;
+    public int Channels;
+    public long ReadPos;
+    public long WritePos;
+    public double Frac;
+    public double PlayedFrames;
+    public float Gain;
+    public float Speed;
+    public bool Paused;
+    public int Generation;
+    public bool Active;
+
+    public void Reset() {
+        this.Ring = null;
+        this.CapFrames = 0;
+        this.Freq = 0;
+        this.Channels = 0;
+        this.ReadPos = 0L;
+        this.WritePos = 0L;
+        this.Frac = 0.0;
+        this.PlayedFrames = 0.0;
+        this.Gain = 0.0f;
+        this.Speed = 1.0f;
+        this.Paused = false;
+        this.Generation = 0;
+        this.Active = false;
+    }
+}
+
+// Thread-safe 16-slot push PCM stream bank with exact frame-capacity ring buffers,
+// linear-interpolated resampling, playback speed control, and master clock tracking.
+internal class AudioPcmStreamBank {
+    public const int MaxStreams = 16;
+
+    AudioPcmStreamSlot[] slots;
+    int nextGeneration;
+    int spinLock;
+
+    public AudioPcmStreamBank() {
+        this.slots = new AudioPcmStreamSlot[AudioPcmStreamBank.MaxStreams];
+        for (int i = 0; i < AudioPcmStreamBank.MaxStreams; i++) {
+            this.slots[i] = new AudioPcmStreamSlot();
+        }
+        this.nextGeneration = 1;
+        this.spinLock = 0;
+    }
+
+    void Acquire() {
+        while (true) {
+            if (Atomic.Load(ref this.spinLock, MemoryOrder.Relaxed) == 0 &&
+                Atomic.CompareExchangeBool(ref this.spinLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+            Atomic.Pause();
+        }
+    }
+
+    void Release() {
+        Atomic.Store(ref this.spinLock, 0, MemoryOrder.Release);
+    }
+
+    static long Pack(int slotIndex, int gen) {
+        return ((long)gen << 8) | (long)(slotIndex + 1);
+    }
+
+    AudioPcmStreamSlot ResolveLocked(long handle) {
+        if (handle <= 0L) {
+            return null;
+        }
+        int slot = (int)(handle & 255L) - 1;
+        int gen = (int)(handle >> 8);
+        if (slot < 0 || slot >= AudioPcmStreamBank.MaxStreams || gen <= 0) {
+            return null;
+        }
+        AudioPcmStreamSlot s = this.slots[slot];
+        if (!s.Active || s.Generation != gen) {
+            return null;
+        }
+        return s;
+    }
+
+    public long Create(int sampleRate, int channels, int bufferMs) {
+        if (sampleRate < 8000 || sampleRate > 192000) {
+            return 0L;
+        }
+        if (channels < 1 || channels > AudioClip.MaxChannels) {
+            return 0L;
+        }
+        int bms = bufferMs;
+        if (bms < 100) { bms = 500; }
+        if (bms > 30000) { bms = 30000; }
+
+        long cap64 = ((long)sampleRate * (long)bms) / 1000L;
+        if (cap64 < 1024L) { cap64 = 1024L; }
+        if (cap64 > 192000L * 30L) { cap64 = 192000L * 30L; }
+        int capFrames = (int)cap64;
+
+        short[] ring = new short[capFrames * channels];
+
+        this.Acquire();
+        int slotIndex = -1;
+        for (int i = 0; i < AudioPcmStreamBank.MaxStreams; i++) {
+            if (!this.slots[i].Active) {
+                slotIndex = i;
+                break;
+            }
+        }
+        if (slotIndex < 0) {
+            this.Release();
+            return 0L;
+        }
+
+        int gen = this.nextGeneration;
+        this.nextGeneration = gen + 1;
+        if (this.nextGeneration <= 0 || this.nextGeneration > 0x3FFFFFFF) {
+            this.nextGeneration = 1;
+        }
+
+        AudioPcmStreamSlot s = this.slots[slotIndex];
+        s.Reset();
+        s.Ring = ring;
+        s.CapFrames = capFrames;
+        s.Freq = sampleRate;
+        s.Channels = channels;
+        s.Gain = 1.0f;
+        s.Speed = 1.0f;
+        s.Paused = false;
+        s.Generation = gen;
+        s.Active = true;
+        this.Release();
+        return AudioPcmStreamBank.Pack(slotIndex, gen);
+    }
+
+    public void Destroy(long handle) {
+        this.Acquire();
+        AudioPcmStreamSlot s = this.ResolveLocked(handle);
+        if (s != null) {
+            s.Reset();
+        }
+        this.Release();
+    }
+
+    public void CloseAll() {
+        this.Acquire();
+        for (int i = 0; i < AudioPcmStreamBank.MaxStreams; i++) {
+            if (this.slots[i].Active || this.slots[i].Ring != null) {
+                this.slots[i].Reset();
+            }
+        }
+        this.Release();
+    }
+
+    public int Write(long handle, nint pcmPtr, int frames) {
+        if (pcmPtr == (nint)0 || frames <= 0) {
+            return 0;
+        }
+        this.Acquire();
+        AudioPcmStreamSlot s = this.ResolveLocked(handle);
+        if (s == null || s.Ring == null) {
+            this.Release();
+            return 0;
+        }
+
+        long used = s.WritePos - s.ReadPos;
+        long cap64 = (long)s.CapFrames;
+        long freeFrames = used < cap64 ? (cap64 - used) : 0L;
+        int toWrite = (long)frames < freeFrames ? frames : (int)freeFrames;
+
+        if (toWrite > 0) {
+            int cap = s.CapFrames;
+            int ch = s.Channels;
+            int wIdx = (int)(s.WritePos % (long)cap);
+            int first = cap - wIdx;
+            if (first > toWrite) {
+                first = toWrite;
+            }
+            nint ringBase = (nint)s.Ring;
+            int bytesPerFrame = ch * 2;
+            NativeMemory.Copy(
+                ringBase + (nint)((long)wIdx * (long)bytesPerFrame),
+                pcmPtr,
+                first * bytesPerFrame);
+
+            int second = toWrite - first;
+            if (second > 0) {
+                NativeMemory.Copy(
+                    ringBase,
+                    pcmPtr + (nint)((long)first * (long)bytesPerFrame),
+                    second * bytesPerFrame);
+            }
+            s.WritePos = s.WritePos + (long)toWrite;
+        }
+        this.Release();
+        return toWrite;
+    }
+
+    public void Pause(long handle, int paused) {
+        this.Acquire();
+        AudioPcmStreamSlot s = this.ResolveLocked(handle);
+        if (s != null) {
+            s.Paused = paused != 0;
+        }
+        this.Release();
+    }
+
+    public void Flush(long handle) {
+        this.Acquire();
+        AudioPcmStreamSlot s = this.ResolveLocked(handle);
+        if (s != null) {
+            s.ReadPos = 0L;
+            s.WritePos = 0L;
+            s.Frac = 0.0;
+            s.PlayedFrames = 0.0;
+        }
+        this.Release();
+    }
+
+    public void SetGain(long handle, double gain) {
+        double g = gain;
+        if (!(g >= 0.0)) { g = 0.0; }
+        if (g > 4.0) { g = 4.0; }
+        this.Acquire();
+        AudioPcmStreamSlot s = this.ResolveLocked(handle);
+        if (s != null) {
+            s.Gain = (float)g;
+        }
+        this.Release();
+    }
+
+    public void SetSpeed(long handle, double speed) {
+        double sp = speed;
+        if (!(sp > 0.0)) { sp = 1.0; }
+        if (sp < 0.25) { sp = 0.25; }
+        if (sp > 4.0) { sp = 4.0; }
+        this.Acquire();
+        AudioPcmStreamSlot s = this.ResolveLocked(handle);
+        if (s != null) {
+            s.Speed = (float)sp;
+        }
+        this.Release();
+    }
+
+    public int BufferedMs(long handle) {
+        this.Acquire();
+        AudioPcmStreamSlot s = this.ResolveLocked(handle);
+        int ms = 0;
+        if (s != null && s.Freq > 0) {
+            long avail = s.WritePos - s.ReadPos;
+            if (avail > 0L) {
+                ms = (int)((avail * 1000L) / (long)s.Freq);
+            }
+        }
+        this.Release();
+        return ms;
+    }
+
+    public long PlayedMs(long handle) {
+        this.Acquire();
+        AudioPcmStreamSlot s = this.ResolveLocked(handle);
+        long ms = 0L;
+        if (s != null && s.Freq > 0) {
+            ms = (long)((s.PlayedFrames * 1000.0) / (double)s.Freq);
+        }
+        this.Release();
+        return ms;
+    }
+
+    public int FreeFrames(long handle) {
+        this.Acquire();
+        AudioPcmStreamSlot s = this.ResolveLocked(handle);
+        int freeF = 0;
+        if (s != null) {
+            long used = s.WritePos - s.ReadPos;
+            long cap64 = (long)s.CapFrames;
+            if (used < cap64) {
+                freeF = (int)(cap64 - used);
+            }
+        }
+        this.Release();
+        return freeF;
+    }
+
+    // Additively mixes all active, unpaused PCM streams into outputBuffer (zero allocation).
+    public void MixAdditive(float[] outputBuffer, int offsetFloats, int frames, int devChannels, int devFreq, float masterVolume) {
+        if (outputBuffer == null || frames <= 0 || devChannels <= 0) {
+            return;
+        }
+        int outFreq = devFreq > 0 ? devFreq : 48000;
+
+        this.Acquire();
+        for (int i = 0; i < AudioPcmStreamBank.MaxStreams; i++) {
+            AudioPcmStreamSlot s = this.slots[i];
+            if (!s.Active || s.Paused || s.Ring == null || s.CapFrames <= 0) {
+                continue;
+            }
+            if (s.WritePos <= s.ReadPos) {
+                continue;
+            }
+
+            double step = ((double)s.Freq / (double)outFreq) * (double)s.Speed;
+            if (!(step > 0.0)) {
+                step = 1.0;
+            }
+            double g = ((double)s.Gain * (double)masterVolume) / 32767.0;
+            float gFloat = (float)g;
+            int sch = s.Channels;
+            int cap = s.CapFrames;
+            short[] ring = s.Ring;
+
+            for (int f = 0; f < frames; f++) {
+                long avail = s.WritePos - s.ReadPos;
+                if (avail <= 0L) {
+                    break;
+                }
+
+                int idx0 = (int)(s.ReadPos % (long)cap);
+                int idx1 = avail > 1L ? (int)((s.ReadPos + 1L) % (long)cap) : idx0;
+                float frac = (float)s.Frac;
+
+                if (g != 0.0) {
+                    int dstBase = offsetFloats + f * devChannels;
+                    int srcBase0 = idx0 * sch;
+                    int srcBase1 = idx1 * sch;
+                    for (int ch = 0; ch < devChannels; ch++) {
+                        int cc = ch % sch;
+                        float s0 = (float)ring[srcBase0 + cc];
+                        float s1 = (float)ring[srcBase1 + cc];
+                        outputBuffer[dstBase + ch] = outputBuffer[dstBase + ch] + (s0 + (s1 - s0) * frac) * gFloat;
+                    }
+                }
+
+                double nextPos = s.Frac + step;
+                long adv = (long)nextPos;
+                if (adv >= avail) {
+                    s.PlayedFrames = s.PlayedFrames + ((double)avail - s.Frac);
+                    s.ReadPos = s.WritePos;
+                    s.Frac = 0.0;
+                    break;
+                } else {
+                    s.ReadPos = s.ReadPos + adv;
+                    s.Frac = nextPos - (double)adv;
+                    s.PlayedFrames = s.PlayedFrames + step;
+                }
+            }
+        }
+        this.Release();
+    }
+}
+
+// Zero-allocation audio render sink combining AudioMixer voices and push PCM streams
+// into a single master sum followed by one soft-knee tanh saturation pass.
+internal class AudioAbiSink : IAudioSink {
+    const int ScratchChunkFrames = 256;
+
+    AudioMixer mixer;
+    AudioPcmStreamBank streams;
+    float[] stereoScratch;
+
+    public AudioAbiSink(AudioMixer mixer, AudioPcmStreamBank streams) {
+        this.mixer = mixer;
+        this.streams = streams;
+        this.stereoScratch = new float[AudioAbiSink.ScratchChunkFrames * 2];
+    }
+
+    public void Render(float[] buffer, int frameCount, int channels) {
+        if (buffer == null || frameCount <= 0 || channels <= 0) {
+            return;
+        }
+        int devFreq = this.mixer.OutputSampleRate;
+        float masterVol = this.mixer.MasterVolume;
+
+        if (channels == 2) {
+            this.mixer.MixRaw(buffer, 0, frameCount);
+            this.streams.MixAdditive(buffer, 0, frameCount, 2, devFreq, masterVol);
+            int total = frameCount * 2;
+            for (int i = 0; i < total; i++) {
+                buffer[i] = AudioMixer.SoftClip(buffer[i]);
+            }
+            return;
+        }
+
+        int remaining = frameCount;
+        int outFrame = 0;
+        while (remaining > 0) {
+            int chunk = remaining > AudioAbiSink.ScratchChunkFrames
+                ? AudioAbiSink.ScratchChunkFrames
+                : remaining;
+            this.mixer.MixRaw(this.stereoScratch, 0, chunk);
+            if (channels == 1) {
+                for (int f = 0; f < chunk; f++) {
+                    int sIdx = f << 1;
+                    buffer[outFrame + f] = (this.stereoScratch[sIdx] + this.stereoScratch[sIdx + 1]) * 0.5f;
+                }
+            } else {
+                for (int f = 0; f < chunk; f++) {
+                    int sIdx = f << 1;
+                    int dstBase = (outFrame + f) * channels;
+                    buffer[dstBase] = this.stereoScratch[sIdx];
+                    buffer[dstBase + 1] = this.stereoScratch[sIdx + 1];
+                    for (int c = 2; c < channels; c++) {
+                        buffer[dstBase + c] = 0.0f;
+                    }
+                }
+            }
+            outFrame = outFrame + chunk;
+            remaining = remaining - chunk;
+        }
+
+        this.streams.MixAdditive(buffer, 0, frameCount, channels, devFreq, masterVol);
+        int totalSamples = frameCount * channels;
+        for (int i = 0; i < totalSamples; i++) {
+            buffer[i] = AudioMixer.SoftClip(buffer[i]);
+        }
+    }
+}
+
+// Complete C ABI export bridge for Zan.Drivers.Audio, providing 1-for-1 drop-in parity
+// with src/drivers_c/audio (audio_api.c + audio_stream.c) plus pure-Zan extensions.
+public static class AudioAbi {
+    const int MaxFileBytes = 256 * 1024 * 1024;
+    const int ErrorBufferCapacity = 256;
+    const int DriverNameCapacity = 64;
+    const int MixChunkFrames = 1024;
+    const int DefaultSampleRate = 48000;
+    const int DefaultChannels = 2;
+    const int DefaultBufferFrames = 1024;
+    const int DefaultBufferCount = 3;
+
+    static int s_initState = 0;
+    static int s_lifecycleLock = 0;
+    static int s_strLock = 0;
+    static int s_mixLock = 0;
+    static int s_ready = 0;
+    static long s_masterVolumeBits = 0x3FF0000000000000L; // IEEE-754 double 1.0
+
+    static AudioMixer s_mixer = null;
+    static AudioDevice s_device = null;
+    static AudioClipHandleTable s_clips = null;
+    static AudioPcmStreamBank s_streams = null;
+    static AudioReaderHandleTable s_readers = null;
+    static AudioAbiSink s_sink = null;
+    static float[] s_mixScratch = null;
+    static float[] s_readerScratch = null;
+    static nint s_errBuf = (nint)0;
+    static nint s_driverBuf = (nint)0;
+
+    static void AcquireSpin(ref int flag) {
+        while (true) {
+            if (Atomic.Load(ref flag, MemoryOrder.Relaxed) == 0 &&
+                Atomic.CompareExchangeBool(ref flag, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+            Atomic.Pause();
+        }
+    }
+
+    static void ReleaseSpin(ref int flag) {
+        Atomic.Store(ref flag, 0, MemoryOrder.Release);
+    }
+
+    static void EnsureInitialized() {
+        if (Atomic.Load(ref s_initState, MemoryOrder.Acquire) == 2) {
+            return;
+        }
+        if (Atomic.CompareExchangeBool(ref s_initState, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            s_mixer = new AudioMixer(AudioAbi.DefaultSampleRate);
+            s_clips = new AudioClipHandleTable();
+            s_streams = new AudioPcmStreamBank();
+            s_readers = new AudioReaderHandleTable();
+            s_sink = new AudioAbiSink(s_mixer, s_streams);
+            s_mixScratch = new float[AudioAbi.MixChunkFrames * AudioAbi.DefaultChannels];
+            s_readerScratch = new float[AudioAbi.MixChunkFrames * AudioClip.MaxChannels];
+
+            nint eb = NativeMemory.Alloc(AudioAbi.ErrorBufferCapacity);
+            if (eb != (nint)0) {
+                NativeMemory.Fill(eb, 0, AudioAbi.ErrorBufferCapacity);
+            }
+            s_errBuf = eb;
+
+            nint db = NativeMemory.Alloc(AudioAbi.DriverNameCapacity);
+            if (db != (nint)0) {
+                NativeMemory.Fill(db, 0, AudioAbi.DriverNameCapacity);
+            }
+            s_driverBuf = db;
+
+            double vol = NativeMemory.AsF64(Atomic.Load(ref s_masterVolumeBits, MemoryOrder.Acquire));
+            s_mixer.SetMasterVolume((float)vol);
+            Atomic.Store(ref s_initState, 2, MemoryOrder.Release);
+            return;
+        }
+        while (Atomic.Load(ref s_initState, MemoryOrder.Acquire) != 2) {
+            Atomic.Pause();
+        }
+    }
+
+    static void WriteCString(nint dst, int cap, string text) {
+        if (dst == (nint)0 || cap <= 0) {
+            return;
+        }
+        if (text == null || text.Length == 0) {
+            Marshal.WriteByte(dst, 0, 0);
+            return;
+        }
+        int len = text.Length;
+        if (len >= cap) {
+            len = cap - 1;
+        }
+        NativeMemory.PutString(dst, 0, text, len);
+        Marshal.WriteByte(dst, len, 0);
+    }
+
+    static void SetError(string msg) {
+        AudioAbi.EnsureInitialized();
+        AudioAbi.AcquireSpin(ref s_strLock);
+        AudioAbi.WriteCString(s_errBuf, AudioAbi.ErrorBufferCapacity, msg);
+        AudioAbi.ReleaseSpin(ref s_strLock);
+    }
+
+    static byte[] CopyInputBytes(nint dataPtr, int len) {
+        if (dataPtr == (nint)0 || len <= 0) {
+            AudioAbi.SetError("no data");
+            return null;
+        }
+        if (len > AudioAbi.MaxFileBytes) {
+            AudioAbi.SetError("audio buffer exceeds maximum allowed size");
+            return null;
+        }
+        byte[] bytes = new byte[len];
+        NativeMemory.Copy((nint)bytes, dataPtr, len);
+        return bytes;
+    }
+
+    static byte[] ReadFileBytes(nint pathPtr) {
+        if (pathPtr == (nint)0) {
+            AudioAbi.SetError("path is empty");
+            return null;
+        }
+        string path = Marshal.PtrToStringUtf8(pathPtr);
+        if (path == null || path.Length == 0) {
+            AudioAbi.SetError("path is empty");
+            return null;
+        }
+        try {
+            byte[] bytes = File.ReadAllBytes(path);
+            if (bytes == null || bytes.Length == 0) {
+                AudioAbi.SetError("file is empty");
+                return null;
+            }
+            if (bytes.Length > AudioAbi.MaxFileBytes) {
+                AudioAbi.SetError("file too large or unreadable");
+                return null;
+            }
+            return bytes;
+        } catch (Exception ex) {
+            string msg = ex.Message;
+            AudioAbi.SetError(msg != null && msg.Length > 0 ? msg : "file not found");
+            return null;
+        }
+    }
+
+    static bool HasOggMagic(byte[] bytes) {
+        return bytes != null
+            && bytes.Length >= 4
+            && bytes[0] == (byte)79
+            && bytes[1] == (byte)103
+            && bytes[2] == (byte)103
+            && bytes[3] == (byte)83;
+    }
+
+    static long DecodeClipBytes(byte[] bytes, int formatMode) {
+        // formatMode: 0 = WAV, 1 = OGG (auto-fallback WAV/FLAC), 2 = FLAC, 3 = Auto (WAV/FLAC)
+        if (bytes == null || bytes.Length == 0) {
+            return 0L;
+        }
+        try {
+            AudioClip clip = null;
+            if (formatMode == 0) {
+                clip = WavCodec.Decode(bytes);
+            } else if (formatMode == 2) {
+                clip = FlacCodec.Decode(bytes);
+            } else if (formatMode == 3) {
+                clip = AudioCodec.Decode(bytes);
+            } else {
+                string detected = AudioCodec.DetectFormat(bytes);
+                if (detected == "wav" || detected == "flac") {
+                    clip = AudioCodec.Decode(bytes);
+                } else if (AudioAbi.HasOggMagic(bytes)) {
+                    AudioAbi.SetError("ogg vorbis decoding is not supported by pure-Zan audio driver (supported: WAV, FLAC)");
+                    return 0L;
+                } else {
+                    AudioAbi.SetError("ogg decode failed");
+                    return 0L;
+                }
+            }
+            if (clip == null || !clip.IsValid) {
+                AudioAbi.SetError("decoded audio clip is invalid");
+                return 0L;
+            }
+            long handle = s_clips.Allocate(clip);
+            if (handle == 0L) {
+                AudioAbi.SetError("audio clip table full");
+                return 0L;
+            }
+            return handle;
+        } catch (Exception ex) {
+            string msg = ex.Message;
+            AudioAbi.SetError(msg != null && msg.Length > 0 ? msg : "audio decode failed");
+            return 0L;
+        }
+    }
+
+    // ---- Core Device & Master Control C ABI (audio_api.c) ----
+
+    [Export("zan_audio_open")]
+    public static int Open() {
+        AudioAbi.EnsureInitialized();
+        AudioAbi.AcquireSpin(ref s_lifecycleLock);
+        if (Atomic.Load(ref s_ready, MemoryOrder.Acquire) != 0) {
+            AudioAbi.ReleaseSpin(ref s_lifecycleLock);
+            return 1;
+        }
+
+        AudioAbi.SetError("");
+        s_mixer.StopAll();
+
+        AudioDeviceConfig cfg = new AudioDeviceConfig(
+            AudioAbi.DefaultSampleRate,
+            AudioAbi.DefaultChannels,
+            AudioAbi.DefaultBufferFrames,
+            AudioAbi.DefaultBufferCount);
+        AudioDevice dev = new AudioDevice(cfg, s_sink);
+
+        if (!dev.Open() || !dev.Start()) {
+            string err = dev.LastError;
+            dev.Close();
+            AudioAbi.SetError(err != null && err.Length > 0 ? err : "audio device open failed");
+            Atomic.Store(ref s_ready, 0, MemoryOrder.Release);
+            AudioAbi.ReleaseSpin(ref s_lifecycleLock);
+            return 0;
+        }
+
+        s_device = dev;
+        AudioAbi.AcquireSpin(ref s_strLock);
+        AudioAbi.WriteCString(s_driverBuf, AudioAbi.DriverNameCapacity, dev.DriverName);
+        AudioAbi.ReleaseSpin(ref s_strLock);
+
+        Atomic.Store(ref s_ready, 1, MemoryOrder.Release);
+        AudioAbi.ReleaseSpin(ref s_lifecycleLock);
+        return 1;
+    }
+
+    [Export("zan_audio_close")]
+    public static void Close() {
+        AudioAbi.EnsureInitialized();
+        AudioAbi.AcquireSpin(ref s_lifecycleLock);
+        Atomic.Store(ref s_ready, 0, MemoryOrder.Release);
+
+        AudioDevice dev = s_device;
+        s_device = null;
+        if (dev != null) {
+            dev.Close();
+        }
+
+        s_mixer.StopAll();
+        s_streams.CloseAll();
+        s_readers.CloseAll();
+
+        AudioAbi.AcquireSpin(ref s_strLock);
+        AudioAbi.WriteCString(s_driverBuf, AudioAbi.DriverNameCapacity, "");
+        AudioAbi.ReleaseSpin(ref s_strLock);
+
+        AudioAbi.ReleaseSpin(ref s_lifecycleLock);
+    }
+
+    [Export("zan_audio_is_open")]
+    public static int IsOpen() {
+        return Atomic.Load(ref s_ready, MemoryOrder.Acquire) != 0 ? 1 : 0;
+    }
+
+    [Export("zan_audio_set_volume")]
+    public static void SetVolume(double volume) {
+        AudioAbi.EnsureInitialized();
+        double v = volume;
+        if (!(v >= 0.0)) {
+            v = 0.0;
+        }
+        Atomic.Store(ref s_masterVolumeBits, NativeMemory.AsI64(v), MemoryOrder.Release);
+        s_mixer.SetMasterVolume((float)v);
+    }
+
+    [Export("zan_audio_volume")]
+    public static double Volume() {
+        return NativeMemory.AsF64(Atomic.Load(ref s_masterVolumeBits, MemoryOrder.Acquire));
+    }
+
+    [Export("zan_audio_driver_name")]
+    public static nint DriverName() {
+        AudioAbi.EnsureInitialized();
+        if (Atomic.Load(ref s_ready, MemoryOrder.Acquire) == 0) {
+            AudioAbi.AcquireSpin(ref s_strLock);
+            AudioAbi.WriteCString(s_driverBuf, AudioAbi.DriverNameCapacity, "");
+            AudioAbi.ReleaseSpin(ref s_strLock);
+        }
+        return s_driverBuf;
+    }
+
+    [Export("zan_audio_active_voices")]
+    public static int ActiveVoices() {
+        AudioAbi.EnsureInitialized();
+        return s_mixer.ActiveVoiceCount;
+    }
+
+    [Export("zan_audio_stop_all")]
+    public static void StopAll() {
+        AudioAbi.EnsureInitialized();
+        s_mixer.StopAll();
+    }
+
+    [Export("zan_audio_last_error")]
+    public static nint LastError() {
+        AudioAbi.EnsureInitialized();
+        return s_errBuf;
+    }
+
+    // ---- Clip Loading, Metadata & Lifecycle C ABI (audio_api.c) ----
+
+    [Export("zan_audio_load_wav")]
+    public static long LoadWav(nint path) {
+        AudioAbi.EnsureInitialized();
+        AudioAbi.SetError("");
+        byte[] bytes = AudioAbi.ReadFileBytes(path);
+        return AudioAbi.DecodeClipBytes(bytes, 0);
+    }
+
+    [Export("zan_audio_load_wav_mem")]
+    public static long LoadWavMem(nint data, int len) {
+        AudioAbi.EnsureInitialized();
+        AudioAbi.SetError("");
+        byte[] bytes = AudioAbi.CopyInputBytes(data, len);
+        return AudioAbi.DecodeClipBytes(bytes, 0);
+    }
+
+    [Export("zan_audio_load_ogg")]
+    public static long LoadOgg(nint path) {
+        AudioAbi.EnsureInitialized();
+        AudioAbi.SetError("");
+        byte[] bytes = AudioAbi.ReadFileBytes(path);
+        return AudioAbi.DecodeClipBytes(bytes, 1);
+    }
+
+    [Export("zan_audio_load_ogg_mem")]
+    public static long LoadOggMem(nint data, int len) {
+        AudioAbi.EnsureInitialized();
+        AudioAbi.SetError("");
+        byte[] bytes = AudioAbi.CopyInputBytes(data, len);
+        return AudioAbi.DecodeClipBytes(bytes, 1);
+    }
+
+    [Export("zan_audio_load_flac")]
+    public static long LoadFlac(nint path) {
+        AudioAbi.EnsureInitialized();
+        AudioAbi.SetError("");
+        byte[] bytes = AudioAbi.ReadFileBytes(path);
+        return AudioAbi.DecodeClipBytes(bytes, 2);
+    }
+
+    [Export("zan_audio_load_flac_mem")]
+    public static long LoadFlacMem(nint data, int len) {
+        AudioAbi.EnsureInitialized();
+        AudioAbi.SetError("");
+        byte[] bytes = AudioAbi.CopyInputBytes(data, len);
+        return AudioAbi.DecodeClipBytes(bytes, 2);
+    }
+
+    [Export("zan_audio_load_clip")]
+    public static long LoadClip(nint path) {
+        AudioAbi.EnsureInitialized();
+        AudioAbi.SetError("");
+        byte[] bytes = AudioAbi.ReadFileBytes(path);
+        return AudioAbi.DecodeClipBytes(bytes, 3);
+    }
+
+    [Export("zan_audio_load_clip_mem")]
+    public static long LoadClipMem(nint data, int len) {
+        AudioAbi.EnsureInitialized();
+        AudioAbi.SetError("");
+        byte[] bytes = AudioAbi.CopyInputBytes(data, len);
+        return AudioAbi.DecodeClipBytes(bytes, 3);
+    }
+
+    [Export("zan_audio_free_clip")]
+    public static void FreeClip(long clipHandle) {
+        AudioAbi.EnsureInitialized();
+        AudioClip removed = s_clips.Free(clipHandle);
+        if (removed != null) {
+            s_mixer.StopClip(removed);
+        }
+    }
+
+    [Export("zan_audio_clip_frequency")]
+    public static int ClipFrequency(long clipHandle) {
+        AudioAbi.EnsureInitialized();
+        AudioClip clip = s_clips.Resolve(clipHandle);
+        return clip != null ? clip.SampleRate : 0;
+    }
+
+    [Export("zan_audio_clip_channels")]
+    public static int ClipChannels(long clipHandle) {
+        AudioAbi.EnsureInitialized();
+        AudioClip clip = s_clips.Resolve(clipHandle);
+        return clip != null ? clip.Channels : 0;
+    }
+
+    [Export("zan_audio_clip_duration_ms")]
+    public static int ClipDurationMs(long clipHandle) {
+        AudioAbi.EnsureInitialized();
+        AudioClip clip = s_clips.Resolve(clipHandle);
+        return clip != null ? clip.DurationMilliseconds : 0;
+    }
+
+    // ---- Voice Playback & Control C ABI (audio_api.c + pure-Zan extensions) ----
+
+    [Export("zan_audio_play")]
+    public static long Play(long clipHandle, double gain, int loop) {
+        AudioAbi.EnsureInitialized();
+        if (Atomic.Load(ref s_ready, MemoryOrder.Acquire) == 0) {
+            return 0L;
+        }
+        AudioClip clip = s_clips.Resolve(clipHandle);
+        if (clip == null || !clip.IsValid) {
+            return 0L;
+        }
+        float g = gain >= 0.0 ? (float)gain : 0.0f;
+        VoiceHandle vh = s_mixer.Play(clip, g, 0.0f, 1.0f, loop != 0);
+        return vh.ToRaw();
+    }
+
+    [Export("zan_audio_play_ex")]
+    public static long PlayEx(long clipHandle, double gain, double pan, double pitch, int loop) {
+        AudioAbi.EnsureInitialized();
+        if (Atomic.Load(ref s_ready, MemoryOrder.Acquire) == 0) {
+            return 0L;
+        }
+        AudioClip clip = s_clips.Resolve(clipHandle);
+        if (clip == null || !clip.IsValid) {
+            return 0L;
+        }
+        float g = gain >= 0.0 ? (float)gain : 0.0f;
+        float p = pan == pan ? (float)pan : 0.0f;
+        float pt = pitch > 0.0 ? (float)pitch : 1.0f;
+        VoiceHandle vh = s_mixer.Play(clip, g, p, pt, loop != 0);
+        return vh.ToRaw();
+    }
+
+    [Export("zan_audio_voice_playing")]
+    public static int VoicePlaying(long voice) {
+        AudioAbi.EnsureInitialized();
+        return s_mixer.IsPlaying(VoiceHandle.FromRaw(voice)) ? 1 : 0;
+    }
+
+    [Export("zan_audio_voice_stop")]
+    public static void VoiceStop(long voice) {
+        AudioAbi.EnsureInitialized();
+        s_mixer.Stop(VoiceHandle.FromRaw(voice));
+    }
+
+    [Export("zan_audio_voice_set_gain")]
+    public static void VoiceSetGain(long voice, double gain) {
+        AudioAbi.EnsureInitialized();
+        float g = gain >= 0.0 ? (float)gain : 0.0f;
+        s_mixer.SetVoiceGain(VoiceHandle.FromRaw(voice), g);
+    }
+
+    [Export("zan_audio_voice_pause")]
+    public static void VoicePause(long voice) {
+        AudioAbi.EnsureInitialized();
+        s_mixer.Pause(VoiceHandle.FromRaw(voice));
+    }
+
+    [Export("zan_audio_voice_resume")]
+    public static void VoiceResume(long voice) {
+        AudioAbi.EnsureInitialized();
+        s_mixer.Resume(VoiceHandle.FromRaw(voice));
+    }
+
+    [Export("zan_audio_voice_paused")]
+    public static int VoicePaused(long voice) {
+        AudioAbi.EnsureInitialized();
+        return s_mixer.IsPaused(VoiceHandle.FromRaw(voice)) ? 1 : 0;
+    }
+
+    [Export("zan_audio_voice_set_pan")]
+    public static void VoiceSetPan(long voice, double pan) {
+        AudioAbi.EnsureInitialized();
+        float p = pan == pan ? (float)pan : 0.0f;
+        s_mixer.SetVoicePan(VoiceHandle.FromRaw(voice), p);
+    }
+
+    [Export("zan_audio_voice_set_pitch")]
+    public static void VoiceSetPitch(long voice, double pitch) {
+        AudioAbi.EnsureInitialized();
+        float pt = pitch > 0.0 ? (float)pitch : 1.0f;
+        s_mixer.SetVoicePitch(VoiceHandle.FromRaw(voice), pt);
+    }
+
+    // ---- Push PCM Ring-Buffer Streaming C ABI (audio_stream.c) ----
+
+    [Export("zan_audio_stream_create")]
+    public static long StreamCreate(int sampleRate, int channels, int bufferMs) {
+        AudioAbi.EnsureInitialized();
+        return s_streams.Create(sampleRate, channels, bufferMs);
+    }
+
+    [Export("zan_audio_stream_destroy")]
+    public static void StreamDestroy(long handle) {
+        AudioAbi.EnsureInitialized();
+        s_streams.Destroy(handle);
+    }
+
+    [Export("zan_audio_stream_write")]
+    public static int StreamWrite(long handle, nint pcm, int frames) {
+        AudioAbi.EnsureInitialized();
+        return s_streams.Write(handle, pcm, frames);
+    }
+
+    [Export("zan_audio_stream_pause")]
+    public static void StreamPause(long handle, int paused) {
+        AudioAbi.EnsureInitialized();
+        s_streams.Pause(handle, paused);
+    }
+
+    [Export("zan_audio_stream_flush")]
+    public static void StreamFlush(long handle) {
+        AudioAbi.EnsureInitialized();
+        s_streams.Flush(handle);
+    }
+
+    [Export("zan_audio_stream_set_gain")]
+    public static void StreamSetGain(long handle, double gain) {
+        AudioAbi.EnsureInitialized();
+        s_streams.SetGain(handle, gain);
+    }
+
+    [Export("zan_audio_stream_set_speed")]
+    public static void StreamSetSpeed(long handle, double speed) {
+        AudioAbi.EnsureInitialized();
+        s_streams.SetSpeed(handle, speed);
+    }
+
+    [Export("zan_audio_stream_buffered_ms")]
+    public static int StreamBufferedMs(long handle) {
+        AudioAbi.EnsureInitialized();
+        return s_streams.BufferedMs(handle);
+    }
+
+    [Export("zan_audio_stream_played_ms")]
+    public static long StreamPlayedMs(long handle) {
+        AudioAbi.EnsureInitialized();
+        return s_streams.PlayedMs(handle);
+    }
+
+    [Export("zan_audio_stream_free_frames")]
+    public static int StreamFreeFrames(long handle) {
+        AudioAbi.EnsureInitialized();
+        return s_streams.FreeFrames(handle);
+    }
+
+    // ---- Offline PCM Frame Mixing & Chunked AudioStream Reader C ABI ----
+
+    [Export("zan_audio_mix_frames")]
+    public static int MixFrames(nint outFloatPtr, int frames) {
+        AudioAbi.EnsureInitialized();
+        if (outFloatPtr == (nint)0 || frames <= 0) {
+            return 0;
+        }
+        AudioAbi.AcquireSpin(ref s_mixLock);
+        int written = 0;
+        while (written < frames) {
+            int chunk = frames - written;
+            if (chunk > AudioAbi.MixChunkFrames) {
+                chunk = AudioAbi.MixChunkFrames;
+            }
+            s_sink.Render(s_mixScratch, chunk, AudioAbi.DefaultChannels);
+            NativeMemory.Copy(
+                outFloatPtr + (nint)((long)written * (long)AudioAbi.DefaultChannels * 4L),
+                (nint)s_mixScratch,
+                chunk * AudioAbi.DefaultChannels * 4);
+            written = written + chunk;
+        }
+        AudioAbi.ReleaseSpin(ref s_mixLock);
+        return written;
+    }
+
+    [Export("zan_audio_reader_open_mem")]
+    public static long ReaderOpenMem(nint data, int len) {
+        AudioAbi.EnsureInitialized();
+        AudioAbi.SetError("");
+        byte[] bytes = AudioAbi.CopyInputBytes(data, len);
+        if (bytes == null) {
+            return 0L;
+        }
+        try {
+            AudioStream stream = AudioStream.FromBytes(bytes);
+            long handle = s_readers.Allocate(stream);
+            if (handle == 0L) {
+                AudioAbi.SetError("audio reader table full");
+                return 0L;
+            }
+            return handle;
+        } catch (Exception ex) {
+            string msg = ex.Message;
+            AudioAbi.SetError(msg != null && msg.Length > 0 ? msg : "audio stream open failed");
+            return 0L;
+        }
+    }
+
+    [Export("zan_audio_reader_open_file")]
+    public static long ReaderOpenFile(nint path) {
+        AudioAbi.EnsureInitialized();
+        AudioAbi.SetError("");
+        byte[] bytes = AudioAbi.ReadFileBytes(path);
+        if (bytes == null) {
+            return 0L;
+        }
+        try {
+            AudioStream stream = AudioStream.FromBytes(bytes);
+            long handle = s_readers.Allocate(stream);
+            if (handle == 0L) {
+                AudioAbi.SetError("audio reader table full");
+                return 0L;
+            }
+            return handle;
+        } catch (Exception ex) {
+            string msg = ex.Message;
+            AudioAbi.SetError(msg != null && msg.Length > 0 ? msg : "audio stream open failed");
+            return 0L;
+        }
+    }
+
+    [Export("zan_audio_reader_read")]
+    public static int ReaderRead(long handle, nint outFloatPtr, int frames) {
+        AudioAbi.EnsureInitialized();
+        if (outFloatPtr == (nint)0 || frames <= 0) {
+            return 0;
+        }
+        AudioStream stream = s_readers.Resolve(handle);
+        if (stream == null) {
+            return 0;
+        }
+        int ch = stream.Channels;
+        if (ch < 1 || ch > AudioClip.MaxChannels) {
+            return 0;
+        }
+        AudioAbi.AcquireSpin(ref s_mixLock);
+        int totalRead = 0;
+        try {
+            while (totalRead < frames) {
+                int chunk = frames - totalRead;
+                if (chunk > AudioAbi.MixChunkFrames) {
+                    chunk = AudioAbi.MixChunkFrames;
+                }
+                int got = stream.ReadFrames(s_readerScratch, chunk);
+                if (got <= 0) {
+                    break;
+                }
+                NativeMemory.Copy(
+                    outFloatPtr + (nint)((long)totalRead * (long)ch * 4L),
+                    (nint)s_readerScratch,
+                    got * ch * 4);
+                totalRead = totalRead + got;
+                if (got < chunk) {
+                    break;
+                }
+            }
+        } catch (Exception ex) {
+            string msg = ex.Message;
+            AudioAbi.SetError(msg != null && msg.Length > 0 ? msg : "audio stream read failed");
+        }
+        AudioAbi.ReleaseSpin(ref s_mixLock);
+        return totalRead;
+    }
+
+    [Export("zan_audio_reader_seek")]
+    public static void ReaderSeek(long handle, long frameIndex) {
+        AudioAbi.EnsureInitialized();
+        AudioStream stream = s_readers.Resolve(handle);
+        if (stream != null) {
+            stream.SeekFrame(frameIndex);
+        }
+    }
+
+    [Export("zan_audio_reader_close")]
+    public static void ReaderClose(long handle) {
+        AudioAbi.EnsureInitialized();
+        s_readers.Close(handle);
+    }
+}
