@@ -15,6 +15,7 @@ public class DapSession {
     private DapMessageEmitter emitter;
 
     private List<VerifiedBreakpoint> breakpoints;
+    private List<DataBreakpoint> dataBreakpoints;
     private int nextBpId;
     private List<WatchEntry> watches;
 
@@ -25,6 +26,7 @@ public class DapSession {
     private bool stopOnEntry;
     private int attachPid;
     private bool breakOnThrow;
+    private bool breakOnCatch;
     private bool breakOnUnhandled;
     private bool launched;
     private bool terminated;
@@ -36,6 +38,7 @@ public class DapSession {
         this.emitter = emitter;
 
         this.breakpoints = new List<VerifiedBreakpoint>();
+        this.dataBreakpoints = new List<DataBreakpoint>();
         this.nextBpId = 1;
         this.watches = new List<WatchEntry>();
 
@@ -46,6 +49,7 @@ public class DapSession {
         this.stopOnEntry = false;
         this.attachPid = 0;
         this.breakOnThrow = false;
+        this.breakOnCatch = false;
         this.breakOnUnhandled = true;
         this.launched = false;
         this.terminated = false;
@@ -100,6 +104,14 @@ public class DapSession {
 
     private VerifiedBreakpoint FindLogpointHere() {
         if (this.backend.State() != DapSessionState.Paused) { return null; }
+        int hitNum = this.backend.LastHitBreakpointNumber();
+        if (hitNum >= 0) {
+            for (int i = 0; i < this.breakpoints.Count; i = i + 1) {
+                VerifiedBreakpoint bp = this.breakpoints[i];
+                if (!bp.Enabled || bp.BackendNumber != hitNum) { continue; }
+                return bp.Kind == BreakpointKind.LogPoint ? bp : null;
+            }
+        }
         string curBase = Path.GetFileName(this.backend.CurrentFile());
         int curLine = this.backend.CurrentLine();
         VerifiedBreakpoint lp = null;
@@ -181,6 +193,8 @@ public class DapSession {
         else if (cmd == "launch") { this.HandleLaunch(request); }
         else if (cmd == "attach") { this.HandleAttach(request); }
         else if (cmd == "setBreakpoints") { this.HandleSetBreakpoints(request); }
+        else if (cmd == "dataBreakpointInfo") { this.HandleDataBreakpointInfo(request); }
+        else if (cmd == "setDataBreakpoints") { this.HandleSetDataBreakpoints(request); }
         else if (cmd == "setExceptionBreakpoints") { this.HandleSetExceptionBreakpoints(request); }
         else if (cmd == "configurationDone") { this.HandleConfigurationDone(request); }
         else if (cmd == "threads") { this.HandleThreads(request); }
@@ -190,6 +204,7 @@ public class DapSession {
         else if (cmd == "variables") { this.HandleVariables(request); }
         else if (cmd == "evaluate") { this.HandleEvaluate(request); }
         else if (cmd == "setVariable") { this.HandleSetVariable(request); }
+        else if (cmd == "completions") { this.HandleCompletions(request); }
         else if (cmd == "exceptionInfo") { this.HandleExceptionInfo(request); }
         else if (cmd == "continue") { this.HandleContinue(request); }
         else if (cmd == "next") { this.HandleNext(request); }
@@ -290,18 +305,22 @@ public class DapSession {
         if (raw == null || raw.Length == 0) { return 0; }
         string s = raw.Trim();
         if (s.StartsWith("%")) {
-            rejectReason = "unsupported hitCondition '" + raw + "' (use K, ==K or >=K)";
+            rejectReason = "unsupported hitCondition '" + raw + "' (use K, ==K, >=K or >K)";
             return -1;
         }
+        bool strictlyGreater = false;
         if (s.StartsWith("==") || s.StartsWith(">=")) {
             s = s.Substring(2, s.Length - 2).Trim();
+        } else if (s.StartsWith(">")) {
+            strictlyGreater = true;
+            s = s.Substring(1, s.Length - 1).Trim();
         }
         int count;
         if (!int.TryParse(s, out count) || count <= 0) {
-            rejectReason = "unsupported hitCondition '" + raw + "' (use K, ==K or >=K)";
+            rejectReason = "unsupported hitCondition '" + raw + "' (use K, ==K, >=K or >K)";
             return -1;
         }
-        return count;
+        return strictlyGreater ? (count + 1) : count;
     }
 
     private void HandleSetBreakpoints(JsonValue request) {
@@ -341,53 +360,46 @@ public class DapSession {
             string hitCond = hitCondVal != null ? hitCondVal.AsString("") : "";
             string logMsg = logMsgVal != null ? logMsgVal.AsString("") : "";
 
-            if (path.Length == 0) {
-                VerifiedBreakpoint invalid = new VerifiedBreakpoint(i, "", line, false);
+            SourceBreakpoint spec = new SourceBreakpoint(path, line, cond, hitCond, logMsg);
+            if (spec.File.Length == 0) {
+                VerifiedBreakpoint invalid = new VerifiedBreakpoint(i, "", spec.Line, false);
                 responseEntries.Add(invalid);
                 continue;
             }
 
-            if (logMsg.Length > 0) {
-                VerifiedBreakpoint lp = new VerifiedBreakpoint(this.nextBpId, path, line, true);
-                this.nextBpId = this.nextBpId + 1;
-                lp.Kind = BreakpointKind.LogPoint;
-                lp.LogMessage = logMsg;
-                this.breakpoints.Add(lp);
-                addedForSource.Add(lp);
-                responseEntries.Add(lp);
-            } else if (hitCond.Length > 0) {
+            int hitTarget = 0;
+            if (spec.HitCondition.Length > 0) {
                 string reject;
-                int hitTarget = DapSession.ParseHitCondition(hitCond, out reject);
-                if (hitTarget > 0) {
-                    VerifiedBreakpoint hb = new VerifiedBreakpoint(this.nextBpId, path, line, true);
-                    this.nextBpId = this.nextBpId + 1;
-                    hb.Kind = BreakpointKind.HitCount;
-                    hb.HitCountTarget = hitTarget;
-                    this.breakpoints.Add(hb);
-                    addedForSource.Add(hb);
-                    responseEntries.Add(hb);
-                } else {
-                    VerifiedBreakpoint bad = new VerifiedBreakpoint(i, path, line, false);
+                hitTarget = DapSession.ParseHitCondition(spec.HitCondition, out reject);
+                if (hitTarget <= 0) {
+                    VerifiedBreakpoint bad = new VerifiedBreakpoint(i, spec.File, spec.Line, false);
                     bad.Message = reject;
                     responseEntries.Add(bad);
+                    continue;
                 }
-            } else if (cond.Length > 0) {
-                VerifiedBreakpoint cb = new VerifiedBreakpoint(this.nextBpId, path, line, true);
-                this.nextBpId = this.nextBpId + 1;
-                cb.Kind = BreakpointKind.Conditional;
-                cb.Condition = cond;
-                cb.Message = cond;
-                this.breakpoints.Add(cb);
-                addedForSource.Add(cb);
-                responseEntries.Add(cb);
-            } else {
-                VerifiedBreakpoint nb = new VerifiedBreakpoint(this.nextBpId, path, line, true);
-                this.nextBpId = this.nextBpId + 1;
-                nb.Kind = BreakpointKind.Normal;
-                this.breakpoints.Add(nb);
-                addedForSource.Add(nb);
-                responseEntries.Add(nb);
             }
+
+            VerifiedBreakpoint bp = new VerifiedBreakpoint(this.nextBpId, spec.File, spec.Line, true);
+            this.nextBpId = this.nextBpId + 1;
+            bp.Condition = spec.Condition;
+            bp.HitCountTarget = hitTarget;
+            bp.LogMessage = spec.LogMessage;
+            if (spec.LogMessage.Length > 0) {
+                bp.Kind = BreakpointKind.LogPoint;
+            } else if (hitTarget > 0) {
+                bp.Kind = BreakpointKind.HitCount;
+            } else if (spec.Condition.Length > 0) {
+                bp.Kind = BreakpointKind.Conditional;
+            } else {
+                bp.Kind = BreakpointKind.Normal;
+            }
+            if (spec.Condition.Length > 0) {
+                bp.Message = spec.Condition;
+            }
+
+            this.breakpoints.Add(bp);
+            addedForSource.Add(bp);
+            responseEntries.Add(bp);
         }
 
         if (this.backend.IsActive() && this.backend.State() == DapSessionState.Paused) {
@@ -404,34 +416,154 @@ public class DapSession {
         this.Emit(this.proto.MakeResponse(request, true, body));
     }
 
+    private void HandleDataBreakpointInfo(JsonValue request) {
+        JsonValue args = request.Get("arguments");
+        JsonValue vrefVal = args != null ? args.Get("variablesReference") : null;
+        JsonValue nameVal = args != null ? args.Get("name") : null;
+        JsonValue fidVal = args != null ? args.Get("frameId") : null;
+        int vref = vrefVal != null ? vrefVal.AsInt(0) : 0;
+        string name = nameVal != null ? nameVal.AsString("") : "";
+        int frameId = fidVal != null ? fidVal.AsInt(-1) : -1;
+
+        string dataId;
+        string desc;
+        bool canPersist;
+        bool ok = this.backend.ResolveDataBreakpointInfo(vref, name, frameId, out dataId, out desc, out canPersist);
+
+        JsonValue body = JsonValue.Object();
+        if (ok && dataId.Length > 0) {
+            body.SetString("dataId", dataId);
+            body.SetString("description", desc.Length > 0 ? desc : dataId);
+            JsonValue accessTypes = JsonValue.Array();
+            accessTypes.Add(JsonValue.String("read"));
+            accessTypes.Add(JsonValue.String("write"));
+            accessTypes.Add(JsonValue.String("readWrite"));
+            body.Set("accessTypes", accessTypes);
+            body.SetBool("canPersist", canPersist);
+        } else {
+            body.Set("dataId", JsonValue.Null());
+            body.SetString("description", "Cannot set data breakpoint on target");
+            body.SetBool("canPersist", false);
+        }
+        this.Emit(this.proto.MakeResponse(request, true, body));
+    }
+
+    private void HandleSetDataBreakpoints(JsonValue request) {
+        JsonValue args = request.Get("arguments");
+        JsonValue bpList = args != null ? args.Get("breakpoints") : null;
+
+        List<int> removedBackendNums = new List<int>();
+        for (int i = 0; i < this.dataBreakpoints.Count; i = i + 1) {
+            if (this.dataBreakpoints[i].BackendNumber >= 0) {
+                removedBackendNums.Add(this.dataBreakpoints[i].BackendNumber);
+            }
+        }
+        this.dataBreakpoints.Clear();
+
+        List<DataBreakpoint> added = new List<DataBreakpoint>();
+        List<DataBreakpoint> responseEntries = new List<DataBreakpoint>();
+        int count = bpList != null ? bpList.Count() : 0;
+
+        for (int i = 0; i < count; i = i + 1) {
+            JsonValue bpJson = bpList.At(i);
+            if (bpJson == null || !bpJson.IsObject()) { continue; }
+            JsonValue idVal = bpJson.Get("dataId");
+            JsonValue accessVal = bpJson.Get("accessType");
+            JsonValue condVal = bpJson.Get("condition");
+            JsonValue hitVal = bpJson.Get("hitCondition");
+
+            string dataId = idVal != null ? idVal.AsString("") : "";
+            string access = accessVal != null ? accessVal.AsString("write") : "write";
+            string cond = condVal != null ? condVal.AsString("") : "";
+            string hitCond = hitVal != null ? hitVal.AsString("") : "";
+
+            if (dataId.Length == 0) {
+                DataBreakpoint bad = new DataBreakpoint(i, "", access, false);
+                bad.Message = "empty dataId";
+                responseEntries.Add(bad);
+                continue;
+            }
+            if (access != "read" && access != "write" && access != "readWrite") {
+                access = "write";
+            }
+
+            int hitTarget = 0;
+            if (hitCond.Length > 0) {
+                string reject;
+                hitTarget = DapSession.ParseHitCondition(hitCond, out reject);
+                if (hitTarget <= 0) {
+                    DataBreakpoint badHit = new DataBreakpoint(i, dataId, access, false);
+                    badHit.Message = reject;
+                    responseEntries.Add(badHit);
+                    continue;
+                }
+            }
+
+            DataBreakpoint dbp = new DataBreakpoint(this.nextBpId, dataId, access, true);
+            this.nextBpId = this.nextBpId + 1;
+            dbp.Condition = cond;
+            dbp.HitCountTarget = hitTarget;
+            this.dataBreakpoints.Add(dbp);
+            added.Add(dbp);
+            responseEntries.Add(dbp);
+        }
+
+        if (this.backend.IsActive() && this.backend.State() == DapSessionState.Paused) {
+            this.backend.SyncDataBreakpoints(removedBackendNums, added);
+        }
+
+        JsonValue outArray = JsonValue.Array();
+        for (int i = 0; i < responseEntries.Count; i = i + 1) {
+            outArray.Add(responseEntries[i].ToJson());
+        }
+
+        JsonValue body = JsonValue.Object();
+        body.Set("breakpoints", outArray);
+        this.Emit(this.proto.MakeResponse(request, true, body));
+    }
+
     private void HandleSetExceptionBreakpoints(JsonValue request) {
         JsonValue args = request.Get("arguments");
         JsonValue filters = args != null ? args.Get("filters") : null;
         bool onThrow = false;
+        bool onCatch = false;
         bool onUnhandled = false;
         if (filters != null && filters.IsArray()) {
             for (int i = 0; i < filters.Count(); i = i + 1) {
                 JsonValue f = filters.At(i);
                 if (f == null || !f.IsString()) { continue; }
                 string name = f.AsString("");
-                if (name == "throw" || name == "all") { onThrow = true; }
-                else if (name == "unhandled" || name == "uncaught") { onUnhandled = true; }
+                if (name == "all") {
+                    onThrow = true;
+                    onCatch = true;
+                } else if (name == "throw") {
+                    onThrow = true;
+                } else if (name == "catch" || name == "caught") {
+                    onCatch = true;
+                } else if (name == "unhandled" || name == "uncaught") {
+                    onUnhandled = true;
+                }
             }
         }
         this.breakOnThrow = onThrow;
+        this.breakOnCatch = onCatch;
         this.breakOnUnhandled = onUnhandled;
-        this.backend.SetExceptionBreakpoints(onThrow, onUnhandled);
+        this.backend.SetExceptionBreakpoints(onThrow, onCatch, onUnhandled);
         this.Emit(this.proto.MakeResponse(request, true, null));
     }
 
     private void HandleConfigurationDone(JsonValue request) {
         this.Emit(this.proto.MakeResponse(request, true, null));
+        this.backend.SetExceptionBreakpoints(this.breakOnThrow, this.breakOnCatch, this.breakOnUnhandled);
         if (this.attachPid > 0) {
             this.backend.Attach(this.program, this.attachPid, this.breakpoints,
                                 this.breakOnThrow, this.breakOnUnhandled);
         } else {
             this.backend.Start(this.program, this.programArgs, this.workingDir, this.stopOnEntry,
                                this.breakpoints, this.breakOnThrow, this.breakOnUnhandled);
+        }
+        if (this.dataBreakpoints.Count > 0 && this.backend.State() == DapSessionState.Paused) {
+            this.backend.SyncDataBreakpoints(null, this.dataBreakpoints);
         }
         this.ReportStop();
     }
@@ -511,9 +643,14 @@ public class DapSession {
     private void EvaluateAllWatches() {
         for (int i = 0; i < this.watches.Count; i = i + 1) {
             string val;
-            bool ok = this.backend.Evaluate(this.watches[i].Expression, out val);
+            string ty;
+            int vref;
+            bool ok = this.backend.EvaluateInFrame(this.watches[i].Expression, -1, out val, out ty, out vref);
             this.watches[i].Valid = ok;
             this.watches[i].Value = val;
+            if (ty.Length > 0) { this.watches[i].Type = ty; }
+            this.watches[i].VariablesReference = vref;
+            this.watches[i].HasChildren = vref > 0;
         }
     }
 
@@ -536,7 +673,7 @@ public class DapSession {
                     w.Expression,
                     w.Value,
                     w.Type.Length > 0 ? w.Type : "unknown",
-                    0
+                    w.VariablesReference
                 );
                 vi.EvaluateName = w.Expression;
                 vars.Add(vi.ToJson());
@@ -557,8 +694,10 @@ public class DapSession {
         JsonValue args = request.Get("arguments");
         JsonValue exprVal = args != null ? args.Get("expression") : null;
         JsonValue ctxVal = args != null ? args.Get("context") : null;
+        JsonValue fidVal = args != null ? args.Get("frameId") : null;
         string expr = exprVal != null ? exprVal.AsString("") : "";
         string ctx = ctxVal != null ? ctxVal.AsString("") : "";
+        int frameId = fidVal != null ? fidVal.AsInt(-1) : -1;
 
         if (expr.Length == 0) {
             this.Emit(this.proto.MakeResponse(request, false, null));
@@ -566,10 +705,15 @@ public class DapSession {
         }
 
         string result;
-        bool ok = this.backend.Evaluate(expr, out result);
+        string typeName;
+        int vref;
+        bool ok = this.backend.EvaluateInFrame(expr, frameId, out result, out typeName, out vref);
         JsonValue body = JsonValue.Object();
         body.SetString("result", result);
-        body.SetInt("variablesReference", 0);
+        if (typeName.Length > 0) {
+            body.SetString("type", typeName);
+        }
+        body.SetInt("variablesReference", vref);
 
         if (ctx == "watch") {
             bool found = false;
@@ -578,6 +722,9 @@ public class DapSession {
                     found = true;
                     this.watches[i].Valid = ok;
                     this.watches[i].Value = result;
+                    if (typeName.Length > 0) { this.watches[i].Type = typeName; }
+                    this.watches[i].VariablesReference = vref;
+                    this.watches[i].HasChildren = vref > 0;
                     break;
                 }
             }
@@ -585,6 +732,9 @@ public class DapSession {
                 WatchEntry w = new WatchEntry(expr);
                 w.Valid = ok;
                 w.Value = result;
+                if (typeName.Length > 0) { w.Type = typeName; }
+                w.VariablesReference = vref;
+                w.HasChildren = vref > 0;
                 this.watches.Add(w);
             }
         }
@@ -594,27 +744,70 @@ public class DapSession {
 
     private void HandleSetVariable(JsonValue request) {
         JsonValue args = request.Get("arguments");
+        JsonValue vrefVal = args != null ? args.Get("variablesReference") : null;
         JsonValue nameVal = args != null ? args.Get("name") : null;
         JsonValue valVal = args != null ? args.Get("value") : null;
+        int vref = vrefVal != null ? vrefVal.AsInt(DapConstants.VarRefLocals) : DapConstants.VarRefLocals;
         string name = nameVal != null ? nameVal.AsString("") : "";
         string val = valVal != null ? valVal.AsString("") : "";
         if (name.Length == 0 || val.Length == 0) {
             this.Emit(this.proto.MakeResponse(request, false, null));
             return;
         }
-        bool ok = this.backend.SetVariable(name, val);
+        string updatedVal;
+        string typeName;
+        int updatedRef;
+        bool ok = this.backend.SetVariableInScope(vref, name, val, out updatedVal, out typeName, out updatedRef);
         JsonValue body = JsonValue.Object();
-        body.SetString("value", val);
-        body.SetInt("variablesReference", 0);
+        body.SetString("value", updatedVal);
+        if (typeName.Length > 0) {
+            body.SetString("type", typeName);
+        }
+        body.SetInt("variablesReference", updatedRef);
         this.Emit(this.proto.MakeResponse(request, ok, body));
     }
 
-    private void HandleExceptionInfo(JsonValue request) {
-        string info;
-        bool hasInfo = this.backend.GetExceptionInfo(out info);
+    private void HandleCompletions(JsonValue request) {
+        JsonValue args = request.Get("arguments");
+        JsonValue textVal = args != null ? args.Get("text") : null;
+        JsonValue colVal = args != null ? args.Get("column") : null;
+        JsonValue fidVal = args != null ? args.Get("frameId") : null;
+        string text = textVal != null ? textVal.AsString("") : "";
+        int col = colVal != null ? colVal.AsInt(text.Length + 1) : (text.Length + 1);
+        int frameId = fidVal != null ? fidVal.AsInt(-1) : -1;
+
+        List<CompletionItem> items = this.backend.GetCompletions(text, col, frameId);
+        int cursor = col > 0 ? (col - 1) : text.Length;
+        if (cursor < 0) { cursor = 0; }
+        if (cursor > text.Length) { cursor = text.Length; }
+        string prefix = text.Substring(0, cursor);
+        if (!prefix.Contains(".") && !prefix.Contains("->")) {
+            for (int i = 0; i < this.watches.Count; i = i + 1) {
+                string wexpr = this.watches[i].Expression;
+                if (prefix.Length == 0 || wexpr.StartsWith(prefix)) {
+                    bool exists = false;
+                    for (int k = 0; k < items.Count; k = k + 1) {
+                        if (items[k].Label == wexpr) { exists = true; break; }
+                    }
+                    if (!exists) {
+                        items.Add(new CompletionItem(wexpr, "", "value", 1, prefix.Length));
+                    }
+                }
+            }
+        }
+
+        JsonValue targets = JsonValue.Array();
+        for (int i = 0; i < items.Count; i = i + 1) {
+            targets.Add(items[i].ToJson());
+        }
         JsonValue body = JsonValue.Object();
-        body.SetString("exceptionId", hasInfo ? info : "unknown");
-        body.SetString("breakMode", "always");
+        body.Set("targets", targets);
+        this.Emit(this.proto.MakeResponse(request, true, body));
+    }
+
+    private void HandleExceptionInfo(JsonValue request) {
+        ExceptionInfo info = this.backend.GetDetailedExceptionInfo();
+        JsonValue body = info != null ? info.ToJson() : new ExceptionInfo().ToJson();
         this.Emit(this.proto.MakeResponse(request, true, body));
     }
 
