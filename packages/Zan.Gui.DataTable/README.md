@@ -29,18 +29,18 @@
 ```
 
 ### 1. 单职责分层渲染管线
-- **`Rendering/Render.zan` / `DataTableVisualTree.zan`**：准备阶段统一计算布局、查询和可见子树；绘制阶段消费已准备的快照。
+- **`DataTable.Render.zan` / `DataTableVisualTree.zan`**：准备阶段统一计算布局、查询和可见子树；绘制阶段消费已准备的快照。
 - **`DataTable.RenderCell.zan`**：单元格图元绘制、富文本断行、条件格式（数据条/色阶/图标）与 Sparkline 迷你图。
 - **`DataTable.RenderHeader.zan`**：多级 Band 跨度表头、分组面板芯片拖拽、排序箭头与列宽调整手柄。
 - **`DataTable.RenderFrozen.zan`**：冻结列坐标几何推算、双向区域裁剪（`PushBandClip`）与置顶固定行。
 - **`DataTable.RenderBody.zan`**：虚拟滚动行循环、主从明细挂载（`DetailProvider`）、组件列控件池与选区高亮。
 - **`DataTable.RenderFooter.zan`**：底部置底固定行、总计汇总行（Summary）、分页器（Pagination）与底部聚合状态栏。
-- **`Rendering/RenderInteraction.zan` / `DataTableVisualTree.Input.zan`**：由真实控件路由驱动选区、拖拽、滚轮和键盘导航；不在 Paint 中推进输入。
+- **`DataTable.RenderInteraction.zan` / `DataTableVisualTree.Input.zan`**：由真实控件路由驱动选区、拖拽、滚轮和键盘导航；不在 Paint 中推进输入。
 
 ### 2. 解耦就地编辑与筛选菜单
 - **`DataTable.FilterMenu.zan`**：列头漏斗筛选菜单专用模块，包含唯一值列表去重、组合规则条件与日历选择。
-- **`Rendering/DataTableTextField.zan`**：持久 Input 负责查找、筛选行和就地编辑；焦点、提交和取消在准备阶段或输入路由中完成。
-- **`Features/DataTableFeaturePopup.zan`**：选择列表、日历、筛选与导出浮层均挂入现有 OverlayHost，并使用标准子控件。
+- **`DataTableTextField.zan`**：持久 Input 负责查找、筛选行和就地编辑；焦点、提交和取消在准备阶段或输入路由中完成。
+- **`DataTableFeaturePopup.zan`**：选择列表、日历、筛选与导出浮层均挂入现有 OverlayHost，并使用标准子控件。
 - **`DataTable.NavKey.zan`**：全量键盘导航与剪贴板快捷键（上下左右、PageUp/Down、Home/End、Tab/Enter、Ctrl+C/V/X/A）。
 
 ### 3. 结构化运行时状态实体（State Encapsulation）

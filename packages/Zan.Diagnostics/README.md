@@ -14,9 +14,9 @@
 | `LogEvent.zan` | 结构化事件模型（级别/分类/字段/作用域/链路），值对象语义 |
 | `LogFormatter.zan` | 事件渲染：TEXT 与 JSON（JSON 走 `JsonValue`，不手拼） |
 | `LogPaths.zan` | 日志文件路径展开与按大小滚动（唯一实现） |
-| `Sinks/ConsoleLogSink.zan` | 控制台落地端 |
-| `Sinks/FileLogSink.zan` | 滚动文件落地端 |
-| `Sinks/MemoryLogSink.zan` | 内存环形缓冲落地端（自测断言/进程内日志面板） |
+| `ConsoleLogSink.zan` | 控制台落地端 |
+| `FileLogSink.zan` | 滚动文件落地端 |
+| `MemoryLogSink.zan` | 内存环形缓冲落地端（自测断言/进程内日志面板） |
 | `ServerMetrics.zan` | 请求/SQL/慢路径指标与错误汇点（WebApp 监控数据源） |
 | `ProcessControl.zan` | 进程树控制（挂起/恢复/终止） |
 | `ProcessList.zan` | 系统进程枚举（ProcessEntry） |

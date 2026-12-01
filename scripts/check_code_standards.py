@@ -13,10 +13,13 @@ Validates code changes against core quality baselines:
      arbitration calls, no new legacy layout attributes, no new Signal* outside Zan.Gui.
   6. src/compiler_c must never gain new #include of packages/*/compiler hooks (B-ID222).
   7. Non-GUI packages (e.g. Zan.Hardware, Zan.Web, Zan.Data, Zan.Desktop) must never depend on Gui.* / Zan.Gui.*.
+  8. Newly added package .zan files must align declared namespace with src/ directory path.
+  9. Newly added package .zan files must align filename with top-level primary type (or <PartialType>.<Facet>).
 
 Usage:
-    python scripts/check_code_standards.py --staged      # Check staged git changes (pre-commit)
-    python scripts/check_code_standards.py [files...]   # Check specific files
+    python scripts/check_code_standards.py --staged          # Check staged git changes (pre-commit)
+    python scripts/check_code_standards.py --audit-packages  # Print full-tree packages/ governance report
+    python scripts/check_code_standards.py [files...]        # Check specific files
 """
 
 import os
@@ -188,6 +191,9 @@ def check_pascal_case_api(rel_path: str, line_num: int, raw_line: str, stripped_
             )
 
     # 2. Check public methods
+    # Skip C FFI extern declarations (native symbol names cannot be renamed)
+    if re.search(r'\bextern\b', stripped_line):
+        return None
     # Match: public [modifiers] ReturnType MethodName(
     method_match = re.search(
         r'^\s*public\s+(?:static\s+|async\s+|virtual\s+|override\s+|new\s+|unsafe\s+)*'
@@ -196,9 +202,14 @@ def check_pascal_case_api(rel_path: str, line_num: int, raw_line: str, stripped_
     )
     if method_match:
         name = method_match.group(1)
-        # Exclude language keywords or constructors (which start with uppercase class name)
+        # Exclude language keywords, constructors, and operator overload contracts (op_*)
         excluded_keywords = {"operator", "this", "base", "delegate", "get", "set"}
-        if name not in excluded_keywords and not name.startswith("~") and name not in COMPILER_CONTRACT_NAMES:
+        if (
+            name not in excluded_keywords
+            and not name.startswith("~")
+            and not name.startswith("op_")
+            and name not in COMPILER_CONTRACT_NAMES
+        ):
             if not re.match(r'^[A-Z][a-zA-Z0-9]*$', name):
                 return (
                     f"公开方法命名必须使用 PascalCase (大驼峰且无下划线)，当前命名非法: '{name}'"
@@ -284,6 +295,105 @@ def check_new_package_namespace_alignment(rel_path: str, lines: List[str]) -> Op
     return None
 
 
+def extract_top_level_types(lines: List[str]) -> List[Tuple[str, str, bool]]:
+    """Extract top-level (name, kind, is_partial) declarations from .zan lines."""
+    text = "\n".join(lines)
+    # Strip block comments, line comments, and string literals preserving newlines
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if c == "/" and nxt == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+        elif c == "/" and nxt == "*":
+            i += 2
+            while i < n and not (text[i] == "*" and i + 1 < n and text[i + 1] == "/"):
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+        elif c in ('"', "'"):
+            q = c
+            out.append(q)
+            i += 1
+            while i < n:
+                ch = text[i]
+                if ch == "\\" and i + 1 < n:
+                    if text[i + 1] == "\n":
+                        out.append("\n")
+                    i += 2
+                    continue
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+                if ch == q:
+                    break
+            out.append(q)
+        else:
+            out.append(c)
+            i += 1
+    clean = "".join(out)
+    has_block_ns = bool(re.search(r"^\s*namespace\s+[A-Za-z0-9_.]+\s*\{", clean, re.M))
+    target_depth = 1 if has_block_ns else 0
+    depth = 0
+    types: List[Tuple[str, str, bool]] = []
+    for line in clean.split("\n"):
+        if depth == target_depth:
+            m = re.match(
+                r"^\s*(?:(?:public|internal|private|protected)\s+)?"
+                r"((?:(?:static|abstract|sealed|partial|readonly|ref)\s+)*)"
+                r"(class|struct|interface|enum|record)\s+([A-Za-z_][A-Za-z0-9_]*)",
+                line,
+            )
+            if m:
+                mods = (m.group(1) or "").split()
+                types.append((m.group(3), m.group(2), "partial" in mods))
+            else:
+                dm = re.match(
+                    r"^\s*(?:(?:public|internal|private|protected)\s+)?(?:async\s+)?"
+                    r"delegate\s+[^(;]+?\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]+>)?\s*\(",
+                    line,
+                )
+                if dm:
+                    types.append((dm.group(1), "delegate", False))
+        depth += line.count("{") - line.count("}")
+    return types
+
+
+def check_new_package_filename_alignment(rel_path: str, lines: List[str]) -> Optional[str]:
+    """Rule 9: Newly added .zan files under packages/<Pkg>/src/ must match their
+    top-level primary type name (or <PartialType>.<Facet>.zan for partial splits)."""
+    norm = rel_path.replace("\\", "/")
+    if not norm.endswith(".zan") or not norm.startswith("packages/"):
+        return None
+    m = re.match(r"^packages/[^/]+/src/(.+)/([^/]+)\.zan$", norm)
+    if not m:
+        return None
+    dir_rel, stem = m.group(1), m.group(2)
+    types = extract_top_level_types(lines)
+    if not types:
+        return None
+    type_names = [t[0] for t in types]
+    base_stem = stem.split(".")[0]
+    if stem in type_names:
+        return None
+    if "." in stem and any(t[0] == base_stem and t[2] for t in types):
+        return None
+    if all(t[1] == "delegate" for t in types) and stem.endswith("Delegates"):
+        return None
+    if dir_rel.split("/")[-1] == "Models" and stem.endswith("Models"):
+        return None
+    sample = ", ".join(type_names[:5])
+    return (
+        f"新建包源码文件名 '{stem}.zan' 与顶层类型 ({sample}) 不一致。\n"
+        f"       请遵循 namespace-class-filename 统一规范：文件名须等于主类型名（<Type>.zan），"
+        f"或 partial 分片命名为 <Type>.<Facet>.zan。"
+    )
+
+
 def check_staged() -> int:
     """Run all checks against git staged changes."""
     staged_diff = parse_staged_diff()
@@ -291,7 +401,7 @@ def check_staged() -> int:
 
     violations = []
 
-    # 1. Check newly added file lengths & package namespace alignment
+    # 1. Check newly added file lengths, package namespace alignment & filename-type alignment
     for new_file in new_files:
         norm = new_file.replace("\\", "/")
         if norm.endswith((".zan", ".c", ".h")):
@@ -305,6 +415,9 @@ def check_staged() -> int:
                         f"       请按模块职责拆分，禁止新增巨石单体文件。"
                     )
                 err = check_new_package_namespace_alignment(new_file, lines)
+                if err:
+                    violations.append(f"[FAIL] {new_file}:1 - {err}")
+                err = check_new_package_filename_alignment(new_file, lines)
                 if err:
                     violations.append(f"[FAIL] {new_file}:1 - {err}")
 
@@ -397,9 +510,64 @@ def check_files(paths: List[str]) -> int:
     return 0
 
 
+def audit_packages() -> int:
+    """Audit all packages/*/src/**/*.zan for namespace, filename-type, and code standard compliance."""
+    pkg_root = os.path.join(REPO_ROOT, "packages")
+    pkgs = sorted(d for d in os.listdir(pkg_root) if os.path.isdir(os.path.join(pkg_root, d)))
+    totals = {"files": 0, "ns_mm": 0, "fn_mm": 0, "pascal": 0, "dunder": 0, "non_gui": 0}
+    rows = []
+    for pkg in pkgs:
+        src = os.path.join(pkg_root, pkg, "src")
+        if not os.path.isdir(src):
+            continue
+        st = {"files": 0, "ns_mm": 0, "fn_mm": 0, "pascal": 0, "dunder": 0, "non_gui": 0}
+        for dp, _, fns in os.walk(src):
+            for fn in sorted(fns):
+                if not fn.endswith(".zan"):
+                    continue
+                full = os.path.join(dp, fn)
+                rel = os.path.relpath(full, REPO_ROOT).replace("\\", "/")
+                with open(full, "r", encoding="utf-8", errors="replace") as f:
+                    lines = f.readlines()
+                st["files"] += 1
+                if check_new_package_namespace_alignment(rel, lines):
+                    st["ns_mm"] += 1
+                if check_new_package_filename_alignment(rel, lines):
+                    st["fn_mm"] += 1
+                for idx, raw in enumerate(lines, start=1):
+                    s = strip_comments_and_strings(raw)
+                    if check_double_underscore(rel, idx, raw, s):
+                        st["dunder"] += 1
+                    if check_non_gui_package_dependency(rel, idx, raw, s):
+                        st["non_gui"] += 1
+                    if check_pascal_case_api(rel, idx, raw, s):
+                        st["pascal"] += 1
+        for k in totals:
+            totals[k] += st[k]
+        if any(st[k] > 0 for k in ("ns_mm", "fn_mm", "pascal", "dunder", "non_gui")):
+            rows.append((pkg, st))
+
+    clean_count = len(pkgs) - len(rows)
+    print(f"Packages audited: {len(pkgs)} (100% clean: {clean_count}, with remaining debt: {len(rows)})")
+    print(
+        f"Totals: files={totals['files']} ns_mm={totals['ns_mm']} fn_mm={totals['fn_mm']} "
+        f"pascal={totals['pascal']} dunder={totals['dunder']} non_gui={totals['non_gui']}"
+    )
+    if rows:
+        print(f"\n{'Package':<24} {'Files':>5} {'NsMM':>5} {'FnMM':>5} {'Pasc':>5} {'__':>4} {'NGui':>4}")
+        for pkg, st in rows:
+            print(
+                f"{pkg:<24} {st['files']:>5} {st['ns_mm']:>5} {st['fn_mm']:>5} "
+                f"{st['pascal']:>5} {st['dunder']:>4} {st['non_gui']:>4}"
+            )
+    return 0
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--staged":
         sys.exit(check_staged())
+    elif len(sys.argv) > 1 and sys.argv[1] == "--audit-packages":
+        sys.exit(audit_packages())
     elif len(sys.argv) > 1:
         sys.exit(check_files(sys.argv[1:]))
     else:
