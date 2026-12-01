@@ -618,16 +618,22 @@ public partial class Program {
             int depth = 0;
             while (depth < 3 && !File.Exists(dir + "/mingw/lib/crt2.o")) {
                 probe = probe + "/..";
-                if (File.Exists(probe + "/mingw/lib/crt2.o") && File.Exists(probe + "/opt.exe")) {
+                if (File.Exists(probe + "/mingw/lib/crt2.o")
+                    && (File.Exists(probe + "/ld.lld.exe") || File.Exists(probe + "/opt.exe"))) {
                     dir = probe;
-                } else if (File.Exists(probe + "/build/mingw/lib/crt2.o") && File.Exists(probe + "/build/opt.exe")) {
+                } else if (File.Exists(probe + "/build/mingw/lib/crt2.o")
+                    && (File.Exists(probe + "/build/ld.lld.exe") || File.Exists(probe + "/build/opt.exe"))) {
                     dir = probe + "/build";
                 }
                 depth = depth + 1;
             }
             if (File.Exists(dir + "/mingw/lib/crt2.o")) {
-                if (!File.Exists(dir + "/opt.exe") || !File.Exists(dir + "/llc.exe")
-                    || !File.Exists(dir + "/ld.lld.exe")) {
+                if (!File.Exists(dir + "/ld.lld.exe")) {
+                    throw "zanc: incomplete bundled LLVM toolchain at '" + dir + "' (requires ld.lld.exe)";
+                }
+                bool forceSubproc = Environment.GetEnvironmentVariable("ZAN_FORCE_SUBPROC_LLVM") == "1";
+                if ((!File.Exists(dir + "/opt.exe") || !File.Exists(dir + "/llc.exe"))
+                    && (forceSubproc || !LlvmInProcessBackend.IsAvailable())) {
                     throw "zanc: incomplete bundled LLVM toolchain at '" + dir + "' (requires opt.exe, llc.exe and ld.lld.exe)";
                 }
                 return dir;
@@ -635,6 +641,24 @@ public partial class Program {
         }
         #endif
         return "";
+    }
+
+    static List<string> CollectExeApiRoots(Irgen ig) {
+        List<string> roots = new List<string>();
+        roots.Add("main");
+        if (ig != null) {
+            if (ig.sinitExportRoots != null) {
+                for (int i = 0; i < ig.sinitExportRoots.Count; i = i + 1) {
+                    roots.Add(ig.sinitExportRoots[i]);
+                }
+            }
+            if (ig.publicApiRoots != null) {
+                for (int i = 0; i < ig.publicApiRoots.Count; i = i + 1) {
+                    roots.Add(ig.publicApiRoots[i]);
+                }
+            }
+        }
+        return roots;
     }
 
     static string BuildExeApiFile(string llPath, Irgen ig) {
@@ -657,8 +681,55 @@ public partial class Program {
         return apiFile;
     }
 
-    static void CompileBundledObject(string dir, string llPath, string bitcodePath,
-                                     string objPath, string optLevel, string archiveExports, Irgen ig) {
+    static void CompileBundledObject(string dir, string irText, string llPath, string bitcodePath,
+                                     string objPath, string optLevel, bool isDll,
+                                     string archiveExports, Irgen ig) {
+        bool forceSubproc = Environment.GetEnvironmentVariable("ZAN_FORCE_SUBPROC_LLVM") == "1";
+        if (!forceSubproc && LlvmInProcessBackend.IsAvailable()) {
+            string passPipeline = "";
+            if (optLevel == "-O0") {
+                passPipeline = archiveExports != "" ? "globaldce,verify" : "verify";
+            } else if (optLevel == "-Os" || optLevel == "-Oz") {
+                passPipeline = "default<" + optLevel.Substring(1) + ">,mergefunc,globaldce";
+            } else {
+                passPipeline = "default<" + optLevel.Substring(1) + ">,globaldce";
+            }
+
+            int cgOpt = 2;
+            if (optLevel == "-O0") { cgOpt = 0; }
+            else if (optLevel == "-O1") { cgOpt = 1; }
+            else if (optLevel == "-O3") { cgOpt = 3; }
+
+            List<string> keepExports = null;
+            if (!isDll) {
+                if (archiveExports != "") {
+                    keepExports = new List<string>();
+                    if (ig != null && ig.sinitExportRoots != null) {
+                        for (int i = 0; i < ig.sinitExportRoots.Count; i = i + 1) {
+                            keepExports.Add(ig.sinitExportRoots[i]);
+                        }
+                    }
+                } else if (optLevel != "-O0") {
+                    keepExports = CollectExeApiRoots(ig);
+                }
+            }
+
+            string cpu = "";
+            string features = "";
+            if (ig != null && ig.cpuProfile != null && ig.cpuProfile != "") {
+                cpu = "x86-64";
+                features = ig.TargetFeaturesString();
+            }
+
+            string errMsg;
+            if (!LlvmInProcessBackend.CompileIRToObjectEx(irText, objPath, "x86_64-w64-windows-gnu",
+                    passPipeline, cgOpt, isDll, keepExports, cpu, features, out errMsg)) {
+                throw "zanc: LLVM in-process compilation failed: " + errMsg;
+            }
+            return;
+        }
+
+        File.WriteAllText(llPath, irText);
         string target = "-mtriple=x86_64-w64-windows-gnu";
         List<string> optimize = new List<string>() { target, "-relocation-model=pic" };
         string passSuffix = (optLevel == "-Os" || optLevel == "-Oz") ? ",mergefunc,globaldce" : ",globaldce";
@@ -1917,8 +1988,8 @@ public partial class Program {
                         WriteIconResource(iconPath, resPath);
                         linkInputs.Add(resPath);
                     }
-                    File.WriteAllText(llPath, ir);
                     if (toolchain == "") {
+                        File.WriteAllText(llPath, ir);
                         LinkExe(clang, imagePath, llPath, optLevel, subsystem, linkInputs, stripSymbols, debug && !stripSymbols, ig.usesAsync);
                     } else {
                         if (nativeLibrary) {
@@ -1929,8 +2000,8 @@ public partial class Program {
                             }
                             File.WriteAllText(exportsPath, exports.ToString());
                         }
-                        CompileBundledObject(toolchain, llPath, bitcodePath, objPath, optLevel,
-                            isArchive ? exportsPath : "", ig);
+                        CompileBundledObject(toolchain, ir, llPath, bitcodePath, objPath, optLevel,
+                            isDll, isArchive ? exportsPath : "", ig);
                         if (isArchive) {
                             string ar = toolchain + "/llvm-ar.exe";
                             if (!File.Exists(ar)) { throw "zanc: missing bundled archive tool '" + ar + "'"; }
