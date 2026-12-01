@@ -1,16 +1,22 @@
 using System;
+using System.Numerics;
 
 namespace System.Threading;
 
 // 跨 OS 线程有界/无界交接队列（capacity <= 0 为无界；empty 为空哨兵）。
+// 底层采用 2 的幂次环形缓冲区（T[]）实现稳态零堆分配，出队立即置 defaultVal 释放 ARC 引用。
 public class BlockingQueue<T> : IDisposable {
-    public List<T> items;
+    public T[] items;
     public int head;
+    public int tail;
+    public int count;
+    public int ringCap;
     public bool closed;
     public int waiters;
     public int capacity;
     public int posters;
     public T empty;
+    private T defaultVal;
     public string fault;
     public bool canceled;
 
@@ -29,16 +35,67 @@ public class BlockingQueue<T> : IDisposable {
 
     private void Init(int capacity) {
         this.head = 0;
+        this.tail = 0;
+        this.count = 0;
         this.closed = false;
         this.waiters = 0;
         this.posters = 0;
         this.fault = "";
         this.canceled = false;
-        this.items = new List<T>();
         this.capacity = capacity > 0 ? capacity : 0;
+        int cap = 16;
+        if (this.capacity > 0) {
+            if (this.capacity <= 2) {
+                cap = 2;
+            } else if (this.capacity <= 4096) {
+                cap = BitOperations.RoundUpToPowerOf2(this.capacity);
+            } else {
+                cap = 256;
+            }
+        }
+        this.ringCap = cap;
+        this.items = new T[cap];
+        this.defaultVal = this.items[0];
         this.lockHandle = Mutex.Create();
         this.sem = Semaphore.Create(0, 1048576);
         this.slots = this.capacity > 0 ? Semaphore.Create(0, 1048576) : 0;
+    }
+
+    private void GrowItemsLocked() {
+        int maxCap = 1073741824;
+        if (this.ringCap >= maxCap) {
+            throw new InvalidOperationException("BlockingQueue: buffer capacity limit reached");
+        }
+        int newCap = this.ringCap * 2;
+        if (newCap > maxCap || newCap <= 0) {
+            newCap = maxCap;
+        }
+        T[] newArr = new T[newCap];
+        if (this.count > 0) {
+            if (this.head < this.tail) {
+                Array.Copy<T>(this.items, this.head, newArr, 0, this.count);
+            } else {
+                int firstLen = this.ringCap - this.head;
+                Array.Copy<T>(this.items, this.head, newArr, 0, firstLen);
+                Array.Copy<T>(this.items, 0, newArr, firstLen, this.tail);
+            }
+        }
+        this.items = newArr;
+        this.head = 0;
+        this.tail = this.count;
+        this.ringCap = newCap;
+    }
+
+    private void ClearItemsLocked() {
+        if (this.items != null && this.count > 0) {
+            int mask = this.ringCap - 1;
+            for (int i = 0; i < this.count; i = i + 1) {
+                this.items[(this.head + i) & mask] = this.defaultVal;
+            }
+        }
+        this.head = 0;
+        this.tail = 0;
+        this.count = 0;
     }
 
     private static void ReleaseWaiters(nint semHandle, int count) {
@@ -56,7 +113,12 @@ public class BlockingQueue<T> : IDisposable {
     }
 
     private void PushAndCheckWaiterLocked(T item, out bool wake) {
-        this.items.Add(item);
+        if (this.count == this.ringCap) {
+            this.GrowItemsLocked();
+        }
+        this.items[this.tail] = item;
+        this.tail = (this.tail + 1) & (this.ringCap - 1);
+        this.count = this.count + 1;
         wake = this.waiters > 0;
         if (wake) { this.waiters = this.waiters - 1; }
     }
@@ -70,7 +132,7 @@ public class BlockingQueue<T> : IDisposable {
                 Mutex.Unlock(lk);
                 return false;
             }
-            if (this.capacity > 0 && this.items.Count - this.head >= this.capacity) {
+            if (this.capacity > 0 && this.count >= this.capacity) {
                 this.posters = this.posters + 1;
                 nint sl = this.slots;
                 Mutex.Unlock(lk);
@@ -98,7 +160,7 @@ public class BlockingQueue<T> : IDisposable {
                 Mutex.Unlock(lk);
                 return false;
             }
-            if (this.capacity <= 0 || this.items.Count - this.head < this.capacity) {
+            if (this.capacity <= 0 || this.count < this.capacity) {
                 bool wake = false;
                 this.PushAndCheckWaiterLocked(item, out wake);
                 nint sm = this.sem;
@@ -150,7 +212,7 @@ public class BlockingQueue<T> : IDisposable {
             nint lk = this.lockHandle;
             if (lk == 0) { return this.empty; }
             Mutex.Lock(lk);
-            if (this.head < this.items.Count) {
+            if (this.count > 0) {
                 bool room = false;
                 T v = this.TakeAndCheckPosterLocked(out room);
                 nint sl = this.slots;
@@ -192,7 +254,7 @@ public class BlockingQueue<T> : IDisposable {
             nint lk = this.lockHandle;
             if (lk == 0) { return this.empty; }
             Mutex.Lock(lk);
-            if (this.head < this.items.Count) {
+            if (this.count > 0) {
                 bool room = false;
                 T v = this.TakeAndCheckPosterLocked(out room);
                 nint sl = this.slots;
@@ -240,8 +302,7 @@ public class BlockingQueue<T> : IDisposable {
         this.canceled = true;
         this.closed = true;
         this.fault = "";
-        this.items.Clear();
-        this.head = 0;
+        this.ClearItemsLocked();
         int wake = this.waiters;
         this.waiters = 0;
         int free = this.posters;
@@ -275,7 +336,7 @@ public class BlockingQueue<T> : IDisposable {
         nint lk = this.lockHandle;
         if (lk == 0) { return true; }
         Mutex.Lock(lk);
-        bool v = this.closed && this.head >= this.items.Count;
+        bool v = this.closed && this.count == 0;
         Mutex.Unlock(lk);
         return v;
     }
@@ -284,7 +345,7 @@ public class BlockingQueue<T> : IDisposable {
         nint lk = this.lockHandle;
         if (lk == 0) { return 0; }
         Mutex.Lock(lk);
-        int v = this.items.Count - this.head;
+        int v = this.count;
         Mutex.Unlock(lk);
         return v;
     }
@@ -311,24 +372,11 @@ public class BlockingQueue<T> : IDisposable {
     }
 
     public T TakeLocked() {
-        int n = this.items.Count;
-        if (this.head >= n) { return this.empty; }
+        if (this.count == 0) { return this.empty; }
         T v = this.items[this.head];
-        this.head = this.head + 1;
-        if (this.head >= n) {
-            this.items.Clear();
-            this.head = 0;
-        } else if (this.head >= 64 && this.head >= n - this.head) {
-            List<T> rest = new List<T>();
-            rest.Reserve(n - this.head);
-            int i = this.head;
-            while (i < n) {
-                rest.Add(this.items[i]);
-                i = i + 1;
-            }
-            this.items = rest;
-            this.head = 0;
-        }
+        this.items[this.head] = this.defaultVal;
+        this.head = (this.head + 1) & (this.ringCap - 1);
+        this.count = this.count - 1;
         return v;
     }
 }

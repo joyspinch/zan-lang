@@ -7,22 +7,40 @@ public class CancellationTokenSource : IDisposable {
     CancellationToken token;
     bool isDisposed;
     List<CancellationTokenRegistration> linkedRegistrations;
+    Timer cancelTimer;
 
     public CancellationTokenSource() {
         this.token = new CancellationToken();
         this.isDisposed = false;
         this.linkedRegistrations = new List<CancellationTokenRegistration>();
+        this.cancelTimer = null;
     }
 
     // 创建在指定毫秒后自动触发取消的 CancellationTokenSource。
     public static CancellationTokenSource CreateAfter(int delayMs) {
         CancellationTokenSource cts = new CancellationTokenSource();
-        if (delayMs <= 0) {
-            cts.Cancel();
-        } else {
-            Task.Run(CancellationTokenSource.CancelDelayed(cts, delayMs));
-        }
+        cts.CancelAfter(delayMs);
         return cts;
+    }
+
+    private void StopTimerLocked() {
+        Timer t = this.cancelTimer;
+        if (t != null) {
+            this.cancelTimer = null;
+            t.Stop();
+        }
+    }
+
+    private void OnCancelTimer() {
+        Timer t = null;
+        lock (this) {
+            t = this.cancelTimer;
+            this.cancelTimer = null;
+        }
+        if (t != null) {
+            t.Stop();
+        }
+        this.Cancel();
     }
 
     private void AddLinked(CancellationTokenRegistration reg) {
@@ -66,11 +84,6 @@ public class CancellationTokenSource : IDisposable {
         return cts;
     }
 
-    private static async void CancelDelayed(CancellationTokenSource cts, int delayMs) {
-        await Task.Delay(delayMs);
-        cts.Cancel();
-    }
-
     // 获取关联的 CancellationToken。
     public CancellationToken Token {
         get { return this.token; }
@@ -81,6 +94,7 @@ public class CancellationTokenSource : IDisposable {
         List<CancellationTokenRegistration> regs = null;
         lock (this) {
             if (this.isDisposed) { return; }
+            this.StopTimerLocked();
             if (this.linkedRegistrations != null && this.linkedRegistrations.Count > 0) {
                 regs = this.linkedRegistrations;
                 this.linkedRegistrations = new List<CancellationTokenRegistration>();
@@ -96,16 +110,24 @@ public class CancellationTokenSource : IDisposable {
         }
     }
 
-    // 在指定毫秒后触发取消。
+    // 在指定毫秒后触发取消（复用共享 Timer，不派生额外协程；提前 Cancel/Dispose/重设时立即注销旧定时器）。
     public void CancelAfter(int delayMs) {
-        lock (this) {
-            if (this.isDisposed) { return; }
-        }
         if (delayMs <= 0) {
             this.Cancel();
             return;
         }
-        Task.Run(CancellationTokenSource.CancelDelayed(this, delayMs));
+        lock (this) {
+            if (this.isDisposed || this.token.IsCancellationRequested) { return; }
+            this.StopTimerLocked();
+            CancellationTokenSource self = this;
+            Timer t = new Timer(delayMs, () => {
+                self.OnCancelTimer();
+            });
+            this.cancelTimer = t;
+            if (!t.Start()) {
+                this.cancelTimer = null;
+            }
+        }
     }
 
     // 释放关联资源。
@@ -114,6 +136,7 @@ public class CancellationTokenSource : IDisposable {
         lock (this) {
             if (this.isDisposed) { return; }
             this.isDisposed = true;
+            this.StopTimerLocked();
             regs = this.linkedRegistrations;
             this.linkedRegistrations = null;
         }
