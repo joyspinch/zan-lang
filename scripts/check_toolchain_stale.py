@@ -391,7 +391,6 @@ for platform in ("win", "linux", "macos", "android", "ohos"):
         target = f"{platform}-{arch}"
         for driver, owner, sources in (
             ("zan_gui", "packages/Zan.Gui/src/Gui/drivers", GUI),
-            ("zan_audio", "packages/Zan.Desktop/src/System/Media/drivers", AUDIO),
         ):
             suffix = ".dll" if platform == "win" else ".dylib" if platform == "macos" else ".so"
             prefix = "" if platform == "win" else "lib"

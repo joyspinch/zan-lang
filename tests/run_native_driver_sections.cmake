@@ -52,15 +52,11 @@ endfunction()
 
 # Inspect every archive member, including the GUI C++ member separately: a large
 # C member must not mask a missing section flag in the DirectWrite recipe.
-foreach(_driver zan_gui zan_audio)
+foreach(_driver zan_gui)
   if(DRIVER_DIR)
     set(_archive "${DRIVER_DIR}/static/lib${_driver}.a")
   else()
-    if(_driver STREQUAL "zan_gui")
-      set(_owner "packages/Zan.Gui/src/Gui/drivers")
-    else()
-      set(_owner "packages/Zan.Desktop/src/System/Media/drivers")
-    endif()
+    set(_owner "packages/Zan.Gui/src/Gui/drivers")
     set(_archive "${_root}/${_owner}/${TARGET}/static/lib${_driver}.a")
   endif()
   read_sections("${_archive}" _sections)

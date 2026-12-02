@@ -22,7 +22,7 @@ Set-Location $root
 # ---- independent native drivers (static, mingw ABI, Win32 backend) --------
 Write-Output "[1/4] Building static native drivers ..."
 & (Join-Path $PSScriptRoot "build_gui_driver.ps1") -Static `
-    -Drivers @("zan_gui", "zan_audio") -StageRoot "build\static_driver"
+    -Drivers @("zan_gui") -StageRoot "build\static_driver"
 
 # ---- bake the skin packs (base.css + skins) into the exe -----------------
 Write-Output "[2/4] Embedding skin packs (base.css + all skins) ..."

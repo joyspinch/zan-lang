@@ -73,10 +73,9 @@ foreach ($rt in (Get-ChildItem -LiteralPath $Build -File | Where-Object {
 })) { Add-StageInput $rt.FullName $rt.Name }
 $owners = @{
     zan_gui = 'packages/Zan.Gui/src/Gui/drivers'
-    zan_audio = 'packages/Zan.Desktop/src/System/Media/drivers'
 }
 $driverOutput = if ($BuildLocalDrivers) { Join-Path $Build 'local-drivers' } else { $Build }
-foreach ($driver in @('zan_gui', 'zan_audio')) {
+foreach ($driver in @('zan_gui')) {
     Add-StageInput (Join-Path $Build "$driver.lib") "$driver.lib"
     Add-StageInput (Join-Path $driverOutput "lib$driver.dll.a") "lib$driver.dll.a" -Required:$BuildLocalDrivers
     $owner = Join-Path (Join-Path $root $owners[$driver]) 'win-x64'

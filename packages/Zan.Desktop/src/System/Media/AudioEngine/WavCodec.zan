@@ -1,0 +1,420 @@
+// WavCodec.zan: RIFF/WAVE PCM (8/16/24/32-bit integer) and IEEE-754 32-bit float
+// decoder and encoder.
+
+using System;
+
+namespace System.Media.AudioEngine;
+
+// RIFF/WAVE PCM (8/16/24/32-bit integer) and IEEE-754 32-bit float decoder and encoder.
+public static class WavCodec {
+    public const int FormatPcm = 1;
+    public const int FormatIeeeFloat = 3;
+    public const int FormatExtensible = 0xFFFE;
+
+    // FourCC constants in little-endian layout.
+    const uint FourCcRiff = 0x46464952U; // "RIFF"
+    const uint FourCcWave = 0x45564157U; // "WAVE"
+    const uint FourCcFmt  = 0x20746D66U; // "fmt "
+    const uint FourCcFact = 0x74636166U; // "fact"
+    const uint FourCcData = 0x61746164U; // "data"
+
+    static ushort ReadU16LE(byte[] data, int offset) {
+        return (ushort)((uint)data[offset] | ((uint)data[offset + 1] << 8));
+    }
+
+    static uint ReadU32LE(byte[] data, int offset) {
+        return (uint)data[offset]
+            | ((uint)data[offset + 1] << 8)
+            | ((uint)data[offset + 2] << 16)
+            | ((uint)data[offset + 3] << 24);
+    }
+
+    static void WriteU16LE(byte[] data, int offset, ushort value) {
+        data[offset] = (byte)(value & 0xFFU);
+        data[offset + 1] = (byte)((value >> 8) & 0xFFU);
+    }
+
+    static void WriteU32LE(byte[] data, int offset, uint value) {
+        data[offset] = (byte)(value & 0xFFU);
+        data[offset + 1] = (byte)((value >> 8) & 0xFFU);
+        data[offset + 2] = (byte)((value >> 16) & 0xFFU);
+        data[offset + 3] = (byte)((value >> 24) & 0xFFU);
+    }
+
+    static bool MatchesExtensibleSubGuidTail(byte[] data, int subGuidOffset) {
+        // KSDATAFORMAT_SUBTYPE_{PCM,IEEE_FLOAT} tail bytes 4..15:
+        // 00 00 10 00 80 00 00 AA 00 38 9B 71
+        return data[subGuidOffset + 4] == 0x00
+            && data[subGuidOffset + 5] == 0x00
+            && data[subGuidOffset + 6] == 0x10
+            && data[subGuidOffset + 7] == 0x00
+            && data[subGuidOffset + 8] == 0x80
+            && data[subGuidOffset + 9] == 0x00
+            && data[subGuidOffset + 10] == 0x00
+            && data[subGuidOffset + 11] == 0xAA
+            && data[subGuidOffset + 12] == 0x00
+            && data[subGuidOffset + 13] == 0x38
+            && data[subGuidOffset + 14] == 0x9B
+            && data[subGuidOffset + 15] == 0x71;
+    }
+
+    static float SanitizeSample(float value) {
+        int bits = NativeMemory.AsI32(value);
+        if ((bits & 0x7F800000) == 0x7F800000) {
+            return 0.0f;
+        }
+        return value;
+    }
+
+    static float ClampUnit(float value) {
+        float s = WavCodec.SanitizeSample(value);
+        if (s > 1.0f) { return 1.0f; }
+        if (s < -1.0f) { return -1.0f; }
+        return s;
+    }
+
+    // Decodes a WAV/RIFF byte buffer into a normalized float32 AudioClip without throwing.
+    public static WavDecodeResult TryDecode(byte[] data) {
+        if (data == null || data.Length < 12) {
+            return WavDecodeResult.Fail("WAV data is null or smaller than RIFF header.");
+        }
+        if (WavCodec.ReadU32LE(data, 0) != WavCodec.FourCcRiff || WavCodec.ReadU32LE(data, 8) != WavCodec.FourCcWave) {
+            return WavDecodeResult.Fail("Not a valid RIFF/WAVE stream.");
+        }
+
+        int totalLen = data.Length;
+        int fmtOffset = -1;
+        int fmtLen = 0;
+        int dataOffset = -1;
+        int dataLen = 0;
+
+        long pos = 12L;
+        while (pos + 8L <= (long)totalLen) {
+            uint chunkId = WavCodec.ReadU32LE(data, (int)pos);
+            uint chunkSize = WavCodec.ReadU32LE(data, (int)pos + 4);
+            if (chunkSize >= 0x80000000U) {
+                return WavDecodeResult.Fail("WAV chunk length out of range.");
+            }
+            long payloadStart = pos + 8L;
+            if (chunkId == WavCodec.FourCcFmt && fmtOffset < 0) {
+                if (chunkSize < 16U || payloadStart + (long)chunkSize > (long)totalLen) {
+                    return WavDecodeResult.Fail("WAV fmt chunk is truncated or malformed.");
+                }
+                fmtOffset = (int)payloadStart;
+                fmtLen = (int)chunkSize;
+            } else if (chunkId == WavCodec.FourCcData && dataOffset < 0) {
+                long avail = (long)totalLen - payloadStart;
+                long actual = (long)chunkSize;
+                if (actual > avail) {
+                    actual = avail;
+                }
+                dataOffset = (int)payloadStart;
+                dataLen = (int)actual;
+            }
+            if (fmtOffset >= 0 && dataOffset >= 0) {
+                break;
+            }
+            // RIFF chunks are word-aligned (padded to even byte boundary).
+            long padded = ((long)chunkSize + 1L) & ~1L;
+            pos = payloadStart + padded;
+        }
+
+        if (fmtOffset < 0 || dataOffset < 0 || dataLen <= 0) {
+            return WavDecodeResult.Fail("WAV fmt or data chunk missing or empty.");
+        }
+
+        int fmtTag = (int)WavCodec.ReadU16LE(data, fmtOffset);
+        int channels = (int)WavCodec.ReadU16LE(data, fmtOffset + 2);
+        int sampleRate = (int)WavCodec.ReadU32LE(data, fmtOffset + 4);
+        int bitsPerSample = (int)WavCodec.ReadU16LE(data, fmtOffset + 14);
+
+        if (fmtTag == WavCodec.FormatExtensible) {
+            if (fmtLen < 40) {
+                return WavDecodeResult.Fail("WAV extensible fmt chunk too small.");
+            }
+            uint subFormat = WavCodec.ReadU32LE(data, fmtOffset + 24);
+            if (!WavCodec.MatchesExtensibleSubGuidTail(data, fmtOffset + 24)) {
+                return WavDecodeResult.Fail("WAV extensible GUID subtype unsupported.");
+            }
+            if (subFormat == 1U) {
+                fmtTag = WavCodec.FormatPcm;
+            } else if (subFormat == 3U) {
+                fmtTag = WavCodec.FormatIeeeFloat;
+            } else {
+                return WavDecodeResult.Fail("WAV extensible subtype unsupported.");
+            }
+        }
+
+        if (fmtTag == WavCodec.FormatIeeeFloat) {
+            if (bitsPerSample != 32) {
+                return WavDecodeResult.Fail("WAV IEEE float must be 32-bit.");
+            }
+        } else if (fmtTag == WavCodec.FormatPcm) {
+            if (bitsPerSample != 8 && bitsPerSample != 16 && bitsPerSample != 24 && bitsPerSample != 32) {
+                return WavDecodeResult.Fail("WAV PCM bit depth unsupported (expected 8/16/24/32).");
+            }
+        } else {
+            return WavDecodeResult.Fail("WAV format tag unsupported (expected PCM or IEEE float).");
+        }
+
+        if (channels < 1 || channels > AudioClip.MaxChannels) {
+            return WavDecodeResult.Fail("WAV channel count out of supported range (1..8).");
+        }
+        if (sampleRate < AudioClip.MinSampleRate || sampleRate > AudioClip.MaxSampleRate) {
+            return WavDecodeResult.Fail("WAV sample rate out of supported range.");
+        }
+
+        int bytesPerSample = bitsPerSample / 8;
+        int frameBytes = bytesPerSample * channels;
+        if (frameBytes <= 0) {
+            return WavDecodeResult.Fail("WAV frame byte stride invalid.");
+        }
+
+        int frameCount = dataLen / frameBytes;
+        if (frameCount <= 0) {
+            return WavDecodeResult.Fail("WAV data chunk contains zero complete frames.");
+        }
+
+        long totalSamples64 = (long)frameCount * (long)channels;
+        if (totalSamples64 <= 0L || totalSamples64 > 2147483647L) {
+            return WavDecodeResult.Fail("WAV total sample count exceeds supported limit.");
+        }
+
+        int totalSamples = (int)totalSamples64;
+        float[] pcm = new float[totalSamples];
+
+        if (fmtTag == WavCodec.FormatIeeeFloat) {
+            WavCodec.DecodeFloat32(data, dataOffset, pcm, totalSamples);
+        } else if (bitsPerSample == 8) {
+            WavCodec.DecodePcm8(data, dataOffset, pcm, totalSamples);
+        } else if (bitsPerSample == 16) {
+            WavCodec.DecodePcm16(data, dataOffset, pcm, totalSamples);
+        } else if (bitsPerSample == 24) {
+            WavCodec.DecodePcm24(data, dataOffset, pcm, totalSamples);
+        } else {
+            WavCodec.DecodePcm32(data, dataOffset, pcm, totalSamples);
+        }
+
+        AudioClip clip = new AudioClip(sampleRate, channels, pcm);
+        return WavDecodeResult.Ok(clip);
+    }
+
+    static void DecodePcm8(byte[] data, int dataOffset, float[] pcm, int totalSamples) {
+        const float scale = 1.0f / 128.0f;
+        for (int i = 0; i < totalSamples; i++) {
+            int u = (int)data[dataOffset + i];
+            pcm[i] = (float)(u - 128) * scale;
+        }
+    }
+
+    static void DecodePcm16(byte[] data, int dataOffset, float[] pcm, int totalSamples) {
+        const float scale = 1.0f / 32768.0f;
+        int p = dataOffset;
+        for (int i = 0; i < totalSamples; i++) {
+            int raw = (int)data[p] | ((int)data[p + 1] << 8);
+            if (raw >= 32768) {
+                raw = raw - 65536;
+            }
+            pcm[i] = (float)raw * scale;
+            p = p + 2;
+        }
+    }
+
+    static void DecodePcm24(byte[] data, int dataOffset, float[] pcm, int totalSamples) {
+        const float scale = 1.0f / 8388608.0f;
+        int p = dataOffset;
+        for (int i = 0; i < totalSamples; i++) {
+            int raw = (int)data[p] | ((int)data[p + 1] << 8) | ((int)data[p + 2] << 16);
+            if ((raw & 0x800000) != 0) {
+                raw = raw - 0x1000000;
+            }
+            pcm[i] = (float)raw * scale;
+            p = p + 3;
+        }
+    }
+
+    static void DecodePcm32(byte[] data, int dataOffset, float[] pcm, int totalSamples) {
+        const double invScale = 1.0 / 2147483648.0;
+        int p = dataOffset;
+        for (int i = 0; i < totalSamples; i++) {
+            int raw = (int)WavCodec.ReadU32LE(data, p);
+            pcm[i] = (float)((double)raw * invScale);
+            p = p + 4;
+        }
+    }
+
+    static void DecodeFloat32(byte[] data, int dataOffset, float[] pcm, int totalSamples) {
+        int p = dataOffset;
+        for (int i = 0; i < totalSamples; i++) {
+            int bits = (int)WavCodec.ReadU32LE(data, p);
+            if ((bits & 0x7F800000) == 0x7F800000) {
+                pcm[i] = 0.0f;
+            } else {
+                pcm[i] = NativeMemory.AsF32(bits);
+            }
+            p = p + 4;
+        }
+    }
+
+    // Decodes a WAV/RIFF byte buffer or throws FormatException on invalid input.
+    public static AudioClip Decode(byte[] data) {
+        WavDecodeResult res = WavCodec.TryDecode(data);
+        if (!res.Success) {
+            throw new FormatException(res.Error);
+        }
+        return res.Clip;
+    }
+
+    // Encodes an AudioClip into RIFF/WAVE integer PCM (8, 16, 24, or 32 bits per sample).
+    public static byte[] EncodePcm(AudioClip clip, int bitsPerSample) {
+        if (clip == null || !clip.IsValid) {
+            throw new ArgumentException("AudioClip is null or invalid.");
+        }
+        if (bitsPerSample != 8 && bitsPerSample != 16 && bitsPerSample != 24 && bitsPerSample != 32) {
+            throw new ArgumentOutOfRangeException("bitsPerSample", "Supported PCM bit depths are 8, 16, 24, and 32.");
+        }
+
+        int channels = clip.Channels;
+        int sampleRate = clip.SampleRate;
+        int frames = clip.FrameCount;
+        int totalSamples = frames * channels;
+        int bytesPerSample = bitsPerSample / 8;
+        int blockAlign = channels * bytesPerSample;
+        long dataBytes64 = (long)totalSamples * (long)bytesPerSample;
+        int padByte = (int)(dataBytes64 & 1L);
+        long totalFileBytes64 = 44L + dataBytes64 + (long)padByte;
+        if (totalFileBytes64 > 2147483647L) {
+            throw new ArgumentOutOfRangeException("clip", "Encoded WAV exceeds 2 GiB limit.");
+        }
+
+        byte[] outBytes = new byte[(int)totalFileBytes64];
+        uint riffSize = (uint)(36L + dataBytes64 + (long)padByte);
+        uint byteRate = (uint)((long)sampleRate * (long)blockAlign);
+
+        // RIFF header
+        WavCodec.WriteU32LE(outBytes, 0, WavCodec.FourCcRiff);
+        WavCodec.WriteU32LE(outBytes, 4, riffSize);
+        WavCodec.WriteU32LE(outBytes, 8, WavCodec.FourCcWave);
+
+        // fmt chunk (16 bytes)
+        WavCodec.WriteU32LE(outBytes, 12, WavCodec.FourCcFmt);
+        WavCodec.WriteU32LE(outBytes, 16, 16U);
+        WavCodec.WriteU16LE(outBytes, 20, (ushort)WavCodec.FormatPcm);
+        WavCodec.WriteU16LE(outBytes, 22, (ushort)channels);
+        WavCodec.WriteU32LE(outBytes, 24, (uint)sampleRate);
+        WavCodec.WriteU32LE(outBytes, 28, byteRate);
+        WavCodec.WriteU16LE(outBytes, 32, (ushort)blockAlign);
+        WavCodec.WriteU16LE(outBytes, 34, (ushort)bitsPerSample);
+
+        // data chunk header
+        WavCodec.WriteU32LE(outBytes, 36, WavCodec.FourCcData);
+        WavCodec.WriteU32LE(outBytes, 40, (uint)dataBytes64);
+
+        float[] src = clip.Samples;
+        int p = 44;
+
+        if (bitsPerSample == 8) {
+            for (int i = 0; i < totalSamples; i++) {
+                float s = WavCodec.ClampUnit(src[i]);
+                int q = (int)Math.Round((double)(s * 127.0f) + 128.0);
+                if (q < 0) { q = 0; }
+                if (q > 255) { q = 255; }
+                outBytes[p] = (byte)q;
+                p = p + 1;
+            }
+        } else if (bitsPerSample == 16) {
+            for (int i = 0; i < totalSamples; i++) {
+                float s = WavCodec.ClampUnit(src[i]);
+                int q = (int)Math.Round((double)s * 32767.0);
+                if (q < -32768) { q = -32768; }
+                if (q > 32767) { q = 32767; }
+                WavCodec.WriteU16LE(outBytes, p, (ushort)(q & 0xFFFF));
+                p = p + 2;
+            }
+        } else if (bitsPerSample == 24) {
+            for (int i = 0; i < totalSamples; i++) {
+                float s = WavCodec.ClampUnit(src[i]);
+                int q = (int)Math.Round((double)s * 8388607.0);
+                if (q < -8388608) { q = -8388608; }
+                if (q > 8388607) { q = 8388607; }
+                outBytes[p] = (byte)(q & 0xFF);
+                outBytes[p + 1] = (byte)((q >> 8) & 0xFF);
+                outBytes[p + 2] = (byte)((q >> 16) & 0xFF);
+                p = p + 3;
+            }
+        } else {
+            for (int i = 0; i < totalSamples; i++) {
+                float s = WavCodec.ClampUnit(src[i]);
+                double scaled = (double)s * 2147483647.0;
+                if (scaled < -2147483648.0) { scaled = -2147483648.0; }
+                if (scaled > 2147483647.0) { scaled = 2147483647.0; }
+                int q = (int)Math.Round(scaled);
+                WavCodec.WriteU32LE(outBytes, p, (uint)q);
+                p = p + 4;
+            }
+        }
+
+        if (padByte != 0) {
+            outBytes[p] = 0;
+        }
+        return outBytes;
+    }
+
+    // Encodes an AudioClip into RIFF/WAVE IEEE-754 32-bit float format (includes standard fact chunk).
+    public static byte[] EncodeFloat32(AudioClip clip) {
+        if (clip == null || !clip.IsValid) {
+            throw new ArgumentException("AudioClip is null or invalid.");
+        }
+
+        int channels = clip.Channels;
+        int sampleRate = clip.SampleRate;
+        int frames = clip.FrameCount;
+        int totalSamples = frames * channels;
+        int blockAlign = channels * 4;
+        long dataBytes64 = (long)totalSamples * 4L;
+        // 12 (RIFF) + 24 (fmt, 16-byte payload) + 12 (fact, 4-byte payload) + 8 (data hdr) = 56 bytes
+        long totalFileBytes64 = 56L + dataBytes64;
+        if (totalFileBytes64 > 2147483647L) {
+            throw new ArgumentOutOfRangeException("clip", "Encoded float32 WAV exceeds 2 GiB limit.");
+        }
+
+        byte[] outBytes = new byte[(int)totalFileBytes64];
+        uint riffSize = (uint)(48L + dataBytes64);
+        uint byteRate = (uint)((long)sampleRate * (long)blockAlign);
+
+        // RIFF header
+        WavCodec.WriteU32LE(outBytes, 0, WavCodec.FourCcRiff);
+        WavCodec.WriteU32LE(outBytes, 4, riffSize);
+        WavCodec.WriteU32LE(outBytes, 8, WavCodec.FourCcWave);
+
+        // fmt chunk (16 bytes, IEEE float tag = 3)
+        WavCodec.WriteU32LE(outBytes, 12, WavCodec.FourCcFmt);
+        WavCodec.WriteU32LE(outBytes, 16, 16U);
+        WavCodec.WriteU16LE(outBytes, 20, (ushort)WavCodec.FormatIeeeFloat);
+        WavCodec.WriteU16LE(outBytes, 22, (ushort)channels);
+        WavCodec.WriteU32LE(outBytes, 24, (uint)sampleRate);
+        WavCodec.WriteU32LE(outBytes, 28, byteRate);
+        WavCodec.WriteU16LE(outBytes, 32, (ushort)blockAlign);
+        WavCodec.WriteU16LE(outBytes, 34, 32);
+
+        // fact chunk (required by Microsoft WAVE spec for non-PCM formats)
+        WavCodec.WriteU32LE(outBytes, 36, WavCodec.FourCcFact);
+        WavCodec.WriteU32LE(outBytes, 40, 4U);
+        WavCodec.WriteU32LE(outBytes, 44, (uint)frames);
+
+        // data chunk header
+        WavCodec.WriteU32LE(outBytes, 48, WavCodec.FourCcData);
+        WavCodec.WriteU32LE(outBytes, 52, (uint)dataBytes64);
+
+        float[] src = clip.Samples;
+        int p = 56;
+        for (int i = 0; i < totalSamples; i++) {
+            float s = WavCodec.SanitizeSample(src[i]);
+            int bits = NativeMemory.AsI32(s);
+            WavCodec.WriteU32LE(outBytes, p, (uint)bits);
+            p = p + 4;
+        }
+
+        return outBytes;
+    }
+}

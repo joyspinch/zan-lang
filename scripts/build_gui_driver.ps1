@@ -9,7 +9,7 @@
 param(
     [switch]$Static,
     [ValidateSet("win-x64", "win-arm64")][string]$Target = "win-x64",
-    [string[]]$Drivers = @("zan_gui", "zan_audio"),
+    [string[]]$Drivers = @("zan_gui"),
     [string]$BuildDir = "build",
     [string]$StageRoot = "",
     [string]$Clang = "clang",
@@ -20,11 +20,9 @@ $root = Split-Path -Parent $PSScriptRoot
 $build = if ([IO.Path]::IsPathRooted($BuildDir)) { $BuildDir } else { Join-Path $root $BuildDir }
 $owners = @{
     zan_gui = "packages\Zan.Gui\src\Gui\drivers"
-    zan_audio = "packages\Zan.Desktop\src\System\Media\drivers"
 }
 $syslibs = @{
     zan_gui = @("dwmapi", "gdi32", "imm32", "user32", "shcore", "ole32", "rpcrt4")
-    zan_audio = @("ole32")
 }
 foreach ($driver in $Drivers) {
     if (-not $owners.ContainsKey($driver)) { throw "UNKNOWN_NATIVE_DRIVER: $driver" }

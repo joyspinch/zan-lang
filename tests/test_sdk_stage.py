@@ -58,7 +58,7 @@ class SdkStageTests(unittest.TestCase):
                   "zanrt_io_mt.o", "zanrt_sync.o", "zanrt_file.o", "zanrt_decimal.o", "zan_embed_api.o", "zan_inflate.o", "libzancrypto.a")]
         for name in names:
             self.write(build / name, "current " + name)
-        for driver in ("zan_gui", "zan_audio"):
+        for driver in ("zan_gui",):
             self.write(build / (driver + ".bundle"), driver + ".dll\n")
             self.write(build / (driver + ".dll"), "synthetic native DLL")
         return build
