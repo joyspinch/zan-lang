@@ -53,6 +53,10 @@ public static class CoreStr {
         ulong hdr = Atomic.LoadAt<ulong>(s + (nint)CoreAbi.HdrWordOff, MemoryOrder.Relaxed);
         // Bit 63 = 1 covers STRLIT_TAG (compact static literal) -> zero-write skip
         if ((long)hdr < 0L) return;
+        if (hdr == CoreAbi.ArrayMagic) {
+            CoreArr.ArrRetain(s);
+            return;
+        }
         uint rc = (uint)hdr;
         if (rc == CoreAbi.RcImmortal) return;
         if (rc >= CoreAbi.RcSaturateThreshold) {
@@ -72,6 +76,10 @@ public static class CoreStr {
         ulong hdr = Atomic.LoadAt<ulong>(s + (nint)CoreAbi.HdrWordOff, MemoryOrder.Relaxed);
         // Bit 63 = 1 covers STRLIT_TAG (compact static literal) -> zero-write skip
         if ((long)hdr < 0L) return;
+        if (hdr == CoreAbi.ArrayMagic) {
+            CoreArr.ArrRelease(s, (nint)0);
+            return;
+        }
         uint rc = (uint)hdr;
         if (rc == CoreAbi.RcImmortal) return;
         uint old = Atomic.FetchSubAt<uint>(s + (nint)CoreAbi.RcOff, 1U, MemoryOrder.AcqRel);
@@ -88,6 +96,9 @@ public static class CoreStr {
     public static long StrLen(nint s) {
         if (s == (nint)0) return 0L;
         ulong hdr = NativeMemory.Read<ulong>(s + (nint)CoreAbi.HdrWordOff);
+        if (hdr == CoreAbi.ArrayMagic) {
+            return NativeMemory.Read<long>(s + (nint)CoreAbi.ArrCountOff);
+        }
         ulong tag = hdr >> 32;
         if (tag == CoreAbi.StrLitTag) {
             uint litLen = (uint)(hdr & 0xFFFFFFFFUL);
@@ -238,6 +249,214 @@ public static class CoreStr {
     public static nint StrFromBool(int b) {
         if (b != 0) return StrNew((nint)"true", 4L);
         return StrNew((nint)"false", 5L);
+    }
+
+    [Export("zan_str_from_char")]
+    [NoAlloc]
+    public static nint StrFromChar(uint cp) {
+        CoreBuf32 buf = new CoreBuf32();
+        nint bp = NativeMemory.AddressOf(ref buf);
+        long len = 0L;
+        if (cp <= 0x7FU) {
+            NativeMemory.At<byte>(bp, 0L) = (byte)cp;
+            len = 1L;
+        } else if (cp <= 0x7FFU) {
+            NativeMemory.At<byte>(bp, 0L) = (byte)(0xC0U | (cp >> 6));
+            NativeMemory.At<byte>(bp, 1L) = (byte)(0x80U | (cp & 0x3FU));
+            len = 2L;
+        } else if (cp <= 0xFFFFU) {
+            NativeMemory.At<byte>(bp, 0L) = (byte)(0xE0U | (cp >> 12));
+            NativeMemory.At<byte>(bp, 1L) = (byte)(0x80U | ((cp >> 6) & 0x3FU));
+            NativeMemory.At<byte>(bp, 2L) = (byte)(0x80U | (cp & 0x3FU));
+            len = 3L;
+        } else if (cp <= 0x10FFFFU) {
+            NativeMemory.At<byte>(bp, 0L) = (byte)(0xF0U | (cp >> 18));
+            NativeMemory.At<byte>(bp, 1L) = (byte)(0x80U | ((cp >> 12) & 0x3FU));
+            NativeMemory.At<byte>(bp, 2L) = (byte)(0x80U | ((cp >> 6) & 0x3FU));
+            NativeMemory.At<byte>(bp, 3L) = (byte)(0x80U | (cp & 0x3FU));
+            len = 4L;
+        } else {
+            NativeMemory.At<byte>(bp, 0L) = (byte)0xEF;
+            NativeMemory.At<byte>(bp, 1L) = (byte)0xBF;
+            NativeMemory.At<byte>(bp, 2L) = (byte)0xBD;
+            len = 3L;
+        }
+        return StrNew(bp, len);
+    }
+
+    [NoAlloc]
+    static int BuildPrintfSpec(nint fmt, long flen, bool isFloat, bool isUnsigned, nint outFmt, ulong outCap, out bool wantFloat) {
+        wantFloat = false;
+        if (fmt == (nint)0 || flen <= 0L) return 0;
+        byte code = NativeMemory.At<byte>(fmt, 0L);
+        int digits = 0;
+        for (long i = 1L; i < flen; i++) {
+            byte ch = NativeMemory.At<byte>(fmt, i);
+            if (ch >= (byte)48 && ch <= (byte)57) {
+                if (digits <= 9999) digits = digits * 10 + (int)(ch - (byte)48);
+            }
+        }
+        nint fnSn = NativeMemory.FunctionPointer(CoreCrt.CSnprintf);
+        if (code == (byte)68 || code == (byte)100) {
+            if (isFloat || digits <= 0 || digits > 512) return 0;
+            return NativeMemory.InvokeVariadic<int>(
+                fnSn, 3, outFmt, outCap,
+                isUnsigned ? (nint)"%%0%dllu" : (nint)"%%0%dlld", digits
+            );
+        }
+        if (code == (byte)88 || code == (byte)120) {
+            if (isFloat || digits <= 0 || digits > 512) return 0;
+            return NativeMemory.InvokeVariadic<int>(
+                fnSn, 3, outFmt, outCap,
+                code == (byte)88 ? (nint)"%%0%dllX" : (nint)"%%0%dllx", digits
+            );
+        }
+        if (code == (byte)70 || code == (byte)102) {
+            if (digits < 0) digits = 0;
+            if (digits > 512) digits = 512;
+            if (!isFloat && digits <= 20 && outCap > (ulong)digits + 8UL) {
+                int n = NativeMemory.InvokeVariadic<int>(
+                    fnSn, 3, outFmt, outCap,
+                    isUnsigned ? (nint)"%%llu" : (nint)"%%lld"
+                );
+                if (digits > 0 && n > 0) {
+                    NativeMemory.At<byte>(outFmt, (long)n) = (byte)46;
+                    n++;
+                    for (int z = 0; z < digits; z++) {
+                        NativeMemory.At<byte>(outFmt, (long)n) = (byte)48;
+                        n++;
+                    }
+                    NativeMemory.At<byte>(outFmt, (long)n) = (byte)0;
+                }
+                return n;
+            }
+            wantFloat = true;
+            return NativeMemory.InvokeVariadic<int>(fnSn, 3, outFmt, outCap, (nint)"%%.%dlf", digits);
+        }
+        if (code == (byte)69 || code == (byte)101) {
+            if (digits < 0) digits = 0;
+            if (digits > 512) digits = 512;
+            wantFloat = true;
+            return NativeMemory.InvokeVariadic<int>(
+                fnSn, 3, outFmt, outCap,
+                code == (byte)69 ? (nint)"%%.%dE" : (nint)"%%.%de", digits
+            );
+        }
+        if (code == (byte)71 || code == (byte)103) {
+            if (digits > 0) {
+                wantFloat = true;
+                return NativeMemory.InvokeVariadic<int>(
+                    fnSn, 3, outFmt, outCap,
+                    code == (byte)71 ? (nint)"%%.%dg" : (nint)"%%.%dg", digits
+                );
+            }
+            return 0;
+        }
+        if (code == (byte)48 || code == (byte)35) {
+            int ipad = 0;
+            int frac = 0;
+            bool afterDot = false;
+            bool haveDot = false;
+            for (long i = 0L; i < flen; i++) {
+                byte ch = NativeMemory.At<byte>(fmt, i);
+                if (ch == (byte)46) { afterDot = true; haveDot = true; continue; }
+                if (ch == (byte)48 || ch == (byte)35) {
+                    if (afterDot) frac++;
+                    else if (ch == (byte)48) ipad++;
+                }
+            }
+            if (haveDot) {
+                wantFloat = true;
+                return NativeMemory.InvokeVariadic<int>(fnSn, 3, outFmt, outCap, (nint)"%%.%dlf", frac);
+            }
+            if (ipad > 0) {
+                return NativeMemory.InvokeVariadic<int>(
+                    fnSn, 3, outFmt, outCap,
+                    isUnsigned ? (nint)"%%0%dllu" : (nint)"%%0%dlld", ipad
+                );
+            }
+            return 0;
+        }
+        return 0;
+    }
+
+    [Export("zan_str_fmt_i64")]
+    [NoAlloc]
+    public static nint StrFmtI64(long v, nint fmt, int isUnsigned) {
+        long flen = StrLen(fmt);
+        if (fmt == (nint)0 || flen <= 0L) {
+            return isUnsigned != 0 ? StrFromU64((ulong)v) : StrFromI64(v);
+        }
+        CoreBuf64 fbuf = new CoreBuf64();
+        nint fp = NativeMemory.AddressOf(ref fbuf);
+        bool wantFloat = false;
+        int fn = BuildPrintfSpec(fmt, flen, false, isUnsigned != 0, fp, 64UL, out wantFloat);
+        if (fn <= 0) {
+            return isUnsigned != 0 ? StrFromU64((ulong)v) : StrFromI64(v);
+        }
+        nint fnSn = NativeMemory.FunctionPointer(CoreCrt.CSnprintf);
+        CoreBuf64 outBuf = new CoreBuf64();
+        nint bp = NativeMemory.AddressOf(ref outBuf);
+        int written = 0;
+        if (wantFloat) {
+            double dv = isUnsigned != 0 ? (double)(ulong)v : (double)v;
+            written = NativeMemory.InvokeVariadic<int>(fnSn, 3, bp, 64UL, fp, dv);
+        } else {
+            written = NativeMemory.InvokeVariadic<int>(fnSn, 3, bp, 64UL, fp, v);
+        }
+        if (written < 0) return isUnsigned != 0 ? StrFromU64((ulong)v) : StrFromI64(v);
+        if ((ulong)written < 64UL) return StrNew(bp, (long)written);
+        ulong need = (ulong)written + 1UL;
+        nint heap = CoreMem.AllocRaw(need);
+        if (wantFloat) {
+            double dv = isUnsigned != 0 ? (double)(ulong)v : (double)v;
+            written = NativeMemory.InvokeVariadic<int>(fnSn, 3, heap, need, fp, dv);
+        } else {
+            written = NativeMemory.InvokeVariadic<int>(fnSn, 3, heap, need, fp, v);
+        }
+        nint res = StrNew(heap, (long)written);
+        CoreMem.FreeRaw(heap);
+        return res;
+    }
+
+    [Export("zan_str_fmt_f64")]
+    [NoAlloc]
+    public static nint StrFmtF64(double v, nint fmt) {
+        long flen = StrLen(fmt);
+        if (fmt == (nint)0 || flen <= 0L) {
+            return StrFromF64(v);
+        }
+        CoreBuf64 fbuf = new CoreBuf64();
+        nint fp = NativeMemory.AddressOf(ref fbuf);
+        bool wantFloat = false;
+        int fn = BuildPrintfSpec(fmt, flen, true, false, fp, 64UL, out wantFloat);
+        if (fn <= 0) {
+            return StrFromF64(v);
+        }
+        nint fnSn = NativeMemory.FunctionPointer(CoreCrt.CSnprintf);
+        CoreBuf64 outBuf = new CoreBuf64();
+        nint bp = NativeMemory.AddressOf(ref outBuf);
+        int written = 0;
+        if (wantFloat) {
+            written = NativeMemory.InvokeVariadic<int>(fnSn, 3, bp, 64UL, fp, v);
+        } else {
+            // Away-from-zero rounding for float formatted with integer shape ("0", "00", etc.)
+            long rv = v >= 0.0 ? (long)(v + 0.5) : (long)(v - 0.5);
+            written = NativeMemory.InvokeVariadic<int>(fnSn, 3, bp, 64UL, fp, rv);
+        }
+        if (written < 0) return StrFromF64(v);
+        if ((ulong)written < 64UL) return StrNew(bp, (long)written);
+        ulong need = (ulong)written + 1UL;
+        nint heap = CoreMem.AllocRaw(need);
+        if (wantFloat) {
+            written = NativeMemory.InvokeVariadic<int>(fnSn, 3, heap, need, fp, v);
+        } else {
+            long rv = v >= 0.0 ? (long)(v + 0.5) : (long)(v - 0.5);
+            written = NativeMemory.InvokeVariadic<int>(fnSn, 3, heap, need, fp, rv);
+        }
+        nint res = StrNew(heap, (long)written);
+        CoreMem.FreeRaw(heap);
+        return res;
     }
 
     // ---- Deterministic 64-bit FNV-1a Hash ----

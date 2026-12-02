@@ -675,9 +675,12 @@ public partial class MirLowerer {
             int initVal = -1;
             int saElem = 0;
             bool saRo = false;
+            int bindElem = 0;
             if (this.Arena.GetNode(n.B).Kind == AstKind.StackAllocExpr &&
                 this.IsSpanLikeType(varType, out saElem, out saRo)) {
                 initVal = this.LowerStackAllocAsSpan(n.B, varType, saElem, saRo, n.Span);
+            } else if (this.ShouldSynthesizeBinding(varType, n.B, out bindElem)) {
+                initVal = this.LowerBindingValue(varType, bindElem, n.B, n.Span);
             } else if (isRef && this.Arena.GetNode(n.B).Kind == AstKind.Call) {
                 int initCallTy = this.GetNodeTypeSubst(n.B);
                 initVal = (initCallTy > 0 && this.Sema.Types.GetType(initCallTy).Kind == TypeKind.Ref)
@@ -1125,9 +1128,12 @@ public partial class MirLowerer {
         AstNode n = this.Arena.GetNode(nodeId);
         int retLocal = -1;
         if (n.A >= 0) {
-            int valLocal = this.LowerExpr(n.A);
             int effRet = this.EffectiveBodyReturnType(this.curFunc);
             int retType = effRet > 0 ? effRet : this.GetNodeTypeSubst(n.A);
+            int bindElem = 0;
+            int valLocal = this.ShouldSynthesizeBinding(retType, n.A, out bindElem)
+                ? this.LowerBindingValue(retType, bindElem, n.A, n.Span)
+                : this.LowerExpr(n.A);
             retLocal = this.PrepareReturnValue(valLocal, retType, n.Span);
         } else {
             int effRet = this.EffectiveBodyReturnType(this.curFunc);
@@ -1929,9 +1935,12 @@ public partial class MirLowerer {
             int rhs = -1;
             int saElem = 0;
             bool saRo = false;
+            int bindElem = 0;
             if (n.B >= 0 && this.Arena.GetNode(n.B).Kind == AstKind.StackAllocExpr &&
                 this.IsSpanLikeType(lhsType, out saElem, out saRo)) {
                 rhs = this.LowerStackAllocAsSpan(n.B, lhsType, saElem, saRo, n.Span);
+            } else if (this.ShouldSynthesizeBinding(lhsType, n.B, out bindElem)) {
+                rhs = this.LowerBindingValue(lhsType, bindElem, n.B, n.Span);
             } else {
                 rhs = this.LowerExpr(n.B);
             }
@@ -2210,9 +2219,12 @@ public partial class MirLowerer {
                 return specialRes;
             }
         }
-        if (callee.Kind == AstKind.Ident && callSymId <= 0 && n.ListLen == 1) {
+        if (callee.Kind == AstKind.Ident && callSymId <= 0) {
             string bareName = this.Interner != null ? this.Interner.Get(callee.NameId) : "";
-            if (bareName == "likely" || bareName == "unlikely") {
+            if (bareName == "static_assert") {
+                return -1;
+            }
+            if (n.ListLen == 1 && (bareName == "likely" || bareName == "unlikely")) {
                 return this.LowerExpr(this.Arena.GetChild(nodeId, 0));
             }
         }
@@ -2306,20 +2318,33 @@ public partial class MirLowerer {
                 }
             }
         } else {
-            indirectCalleeLocal = this.LowerExpr(n.A);
+            bool isDelegateInvoke = false;
+            if (callee.Kind == AstKind.MemberAccess && this.Interner != null && this.Interner.Get(callee.NameId) == "Invoke") {
+                int rTy = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(callee.A));
+                SemaType rTi = this.Sema.Types.GetType(rTy);
+                if (rTi.Kind == TypeKind.Func || rTi.Kind == TypeKind.Delegate ||
+                    (rTi.Kind == TypeKind.GenericInst && rTi.SymId > 0 && this.Sema.Symbols.GetSymbol(rTi.SymId).Kind == SymbolKind.Delegate)) {
+                    isDelegateInvoke = true;
+                }
+            }
+            indirectCalleeLocal = this.LowerExpr(isDelegateInvoke ? callee.A : n.A);
         }
 
         for (int i = 0; i < n.ListLen; i = i + 1) {
             int argNodeId = this.Arena.GetChild(nodeId, i);
             int argLoc = -1;
-            if (callSymId > 0 && argNodeId >= 0 && this.Arena.GetNode(argNodeId).Kind == AstKind.StackAllocExpr) {
+            if (callSymId > 0 && argNodeId >= 0) {
                 int pCount = this.Sema.Symbols.GetParamCount(callSymId);
                 if (i < pCount) {
                     int pType = this.SubstType(this.Sema.Symbols.GetSymbol(this.Sema.Symbols.GetParam(callSymId, i)).TypeId);
                     int saElem = 0;
                     bool saRo = false;
-                    if (this.IsSpanLikeType(pType, out saElem, out saRo)) {
+                    int bindElem = 0;
+                    if (this.Arena.GetNode(argNodeId).Kind == AstKind.StackAllocExpr &&
+                        this.IsSpanLikeType(pType, out saElem, out saRo)) {
                         argLoc = this.LowerStackAllocAsSpan(argNodeId, pType, saElem, saRo, n.Span);
+                    } else if (this.ShouldSynthesizeBinding(pType, argNodeId, out bindElem)) {
+                        argLoc = this.LowerBindingValue(pType, bindElem, argNodeId, n.Span);
                     }
                 }
             }
@@ -2621,7 +2646,20 @@ public partial class MirLowerer {
         List<int> ctorArgTypes = new List<int>();
         for (int i = 0; i < n.ListLen; i = i + 1) {
             int argNodeId = this.Arena.GetChild(nodeId, i);
-            int argLoc = this.LowerExpr(argNodeId);
+            int argLoc = -1;
+            if (ctorSymId > 0 && argNodeId >= 0) {
+                int pCount = this.Sema.Symbols.GetParamCount(ctorSymId);
+                if (i < pCount) {
+                    int pType = this.SubstType(this.Sema.Symbols.GetSymbol(this.Sema.Symbols.GetParam(ctorSymId, i)).TypeId);
+                    int bindElem = 0;
+                    if (this.ShouldSynthesizeBinding(pType, argNodeId, out bindElem)) {
+                        argLoc = this.LowerBindingValue(pType, bindElem, argNodeId, n.Span);
+                    }
+                }
+            }
+            if (argLoc < 0) {
+                argLoc = this.LowerExpr(argNodeId);
+            }
             ctorArgs.Add(argLoc);
             int at = argLoc >= 0 ? this.curFunc.Locals[argLoc].TypeId : this.GetNodeTypeSubst(argNodeId);
             ctorArgTypes.Add(at);

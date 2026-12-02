@@ -327,6 +327,62 @@ public partial class MirLowerer {
             return this.LowerConstructSpanFromArray(arrLoc, recvType, startLoc, lenLoc, n.ListLen >= 1, n.ListLen >= 2, isRo, n.Span);
         }
 
+        // InlineArray<N, T>.AsSpan(...) / InlineArray<N, T>.AsReadOnlySpan(...)
+        if (rti.Kind == TypeKind.InlineArray && (memName == "AsSpan" || memName == "AsReadOnlySpan") && n.ListLen <= 2) {
+            bool isRo = memName == "AsReadOnlySpan";
+            int elemType = rti.ElemTypeId > 0 ? rti.ElemTypeId : this.Sema.Types.TypeU8;
+            int spanType = this.Sema.Types.MakeSpanType(elemType, isRo, this.Sema.Symbols);
+            SemaType sti = this.Sema.Types.GetType(spanType);
+            MirGenericSpec spec = MirGenericBuilder.EnsureGenericSpec(this.module, spanType);
+            int specId = spec != null ? spec.SpecId : 0;
+
+            int iaRef = this.LowerStructReceiverArg(callee.A, n.Span);
+            int ptrNint = this.AllocTemp(this.Sema.Types.TypeNInt, n.Span);
+            this.Emit(MirInst.MakeCast(ptrNint, this.Sema.Types.TypeNInt, iaRef, n.Span));
+
+            int totalLen = rti.Rank > 0 ? rti.Rank : 1;
+            int totalLoc = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
+            this.Emit(MirInst.MakeConstInt(totalLoc, this.Sema.Types.TypeI32, (long)totalLen, n.Span));
+
+            int effPtr = ptrNint;
+            int effLen = totalLoc;
+            if (n.ListLen >= 1) {
+                int startLoc = this.LowerExpr(this.Arena.GetChild(nodeId, 0));
+                int szI32 = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
+                this.Emit(MirInst.MakeSizeOf(szI32, this.Sema.Types.TypeI32, elemType, 0L, n.Span));
+                int startNint = this.AllocTemp(this.Sema.Types.TypeNInt, n.Span);
+                this.Emit(MirInst.MakeCast(startNint, this.Sema.Types.TypeNInt, startLoc, n.Span));
+                int szNint = this.AllocTemp(this.Sema.Types.TypeNInt, n.Span);
+                this.Emit(MirInst.MakeCast(szNint, this.Sema.Types.TypeNInt, szI32, n.Span));
+                int byteOff = this.AllocTemp(this.Sema.Types.TypeNInt, n.Span);
+                this.Emit(MirInst.MakeBinary(byteOff, this.Sema.Types.TypeNInt, TokenKind.Star, startNint, szNint, MirInstFlags.None(), n.Span));
+                effPtr = this.AllocTemp(this.Sema.Types.TypeNInt, n.Span);
+                this.Emit(MirInst.MakeBinary(effPtr, this.Sema.Types.TypeNInt, TokenKind.Plus, ptrNint, byteOff, MirInstFlags.None(), n.Span));
+                if (n.ListLen >= 2) {
+                    effLen = this.LowerExpr(this.Arena.GetChild(nodeId, 1));
+                } else {
+                    effLen = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
+                    this.Emit(MirInst.MakeBinary(effLen, this.Sema.Types.TypeI32, TokenKind.Minus, totalLoc, startLoc, MirInstFlags.None(), n.Span));
+                }
+            }
+
+            int dst = this.AllocTemp(spanType, n.Span);
+            this.Emit(MirInst.MakeNewGenericObj(dst, spanType, sti.SymId, specId, n.Span));
+            int ctorSym = this.FindCtorByArity(sti.SymId, 2);
+            if (ctorSym > 0) {
+                List<int> cArgs = new List<int>();
+                int addrLocal = this.AllocTemp(this.Sema.Types.MakeRef(spanType), n.Span);
+                this.Emit(MirInst.MakeAddrOfLocal(addrLocal, this.Sema.Types.MakeRef(spanType), dst, n.Span));
+                cArgs.Add(addrLocal);
+                cArgs.Add(effPtr);
+                cArgs.Add(effLen);
+                int specFid = this.EnsureGenericFuncSpec(ctorSym, spanType, null);
+                int argStart = this.curFunc.AppendArgs(cArgs);
+                this.Emit(MirInst.MakeCallDirectFunc(-1, this.Sema.Types.TypeVoid, specFid, argStart, cArgs.Count, n.Span));
+            }
+            return dst;
+        }
+
         // Span<T> / ReadOnlySpan<T> built-in methods: Slice, CopyTo, TryCopyTo, ToArray, Fill, Clear.
         int spanElem = 0;
         bool spanRo = false;
@@ -1540,13 +1596,8 @@ public partial class MirLowerer {
             this.TrackOwnedTemp(dst);
             return dst;
         }
-        if (memName == "FormatInt" && argc == 2) {
-            int arg0Loc = this.LowerExpr(this.Arena.GetChild(nodeId, 0));
-            this.LowerExpr(this.Arena.GetChild(nodeId, 1));
-            int dst = this.AllocTemp(this.Sema.Types.TypeString, span);
-            this.Emit(MirInst.MakeCast(dst, this.Sema.Types.TypeString, arg0Loc, span));
-            this.TrackOwnedTemp(dst);
-            return dst;
+        if (memName == "FormatInt" || memName == "FormatUInt" || memName == "FormatDouble") {
+            return -1;
         }
         if (argc != 1) { return -1; }
 
