@@ -386,14 +386,14 @@ ARTIFACTS = [
 
 # Keep the existing `gui` policy group for all native feature drivers, while
 # tracking each driver's actual source closure instead of a unity aggregate.
-# Windows and Linux use the pure-Zan Gui.Engine (no win-*/linux-* zan_gui binary).
-for platform in ("macos", "android", "ohos"):
+# Windows, Linux, and macOS use the pure-Zan Gui.Engine (no win-*/linux-*/macos-* zan_gui binary).
+for platform in ("android", "ohos"):
     for arch in ("x64", "arm64"):
         target = f"{platform}-{arch}"
         for driver, owner, sources in (
             ("zan_gui", "packages/Zan.Gui/src/Gui/drivers", GUI),
         ):
-            suffix = ".dylib" if platform == "macos" else ".so"
+            suffix = ".so"
             prefix = "lib"
             ARTIFACTS.append((f"{owner}/{target}/{prefix}{driver}{suffix}", sources, "gui"))
             ARTIFACTS.append((f"{owner}/{target}/static/lib{driver}.a", sources, "gui"))
