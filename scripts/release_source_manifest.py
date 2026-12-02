@@ -62,9 +62,7 @@ def required_identity(path):
 
 SDK_NATIVE_OWNERS = {
     "packages/Zan.Gui/src/Gui/drivers/win-x64": "zan_gui",
-    "packages/Zan.Drawing/src/System/Drawing/Imaging/drivers/win-x64": "zan_image",
     "packages/Zan.Desktop/src/System/Media/drivers/win-x64": "zan_audio",
-    "packages/Zan.Game/src/Game/Graphics/drivers/win-x64": "zan_game",
 }
 
 

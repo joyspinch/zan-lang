@@ -58,7 +58,7 @@ class SdkStageTests(unittest.TestCase):
                   "zanrt_io_mt.o", "zanrt_sync.o", "zanrt_file.o", "zanrt_decimal.o", "zan_embed_api.o", "zan_inflate.o", "libzancrypto.a")]
         for name in names:
             self.write(build / name, "current " + name)
-        for driver in ("zan_gui", "zan_image", "zan_audio", "zan_game"):
+        for driver in ("zan_gui", "zan_audio"):
             self.write(build / (driver + ".bundle"), driver + ".dll\n")
             self.write(build / (driver + ".dll"), "synthetic native DLL")
         return build
@@ -917,14 +917,12 @@ fi
         capture = windows.index("-Action Capture")
         build = windows.index("cmake --build build -j")
         shared_drivers = windows.index("& ./scripts/build_gui_driver.ps1\n")
-        static_game = windows.index("& ./scripts/build_gui_driver.ps1 -Static -Drivers zan_game")
         prepare = windows.index("-PrepareOnly -NoBump")
         seal = windows.index("-Action Seal")
         self.assertLess(windows.index("$releaseNative += $llvmTool"), capture)
         self.assertLess(capture, build)
         self.assertLess(build, shared_drivers)
-        self.assertLess(shared_drivers, static_game)
-        self.assertLess(static_game, prepare)
+        self.assertLess(shared_drivers, prepare)
         self.assertLess(prepare, seal)
         self.assertLess(windows.index("-Action Seal"), windows.index("-P scripts/release_quality_gate.cmake"))
         publish = windows.index("publish_ide.ps1 -SkipBuild -NoBump")

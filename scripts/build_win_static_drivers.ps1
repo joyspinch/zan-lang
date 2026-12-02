@@ -113,4 +113,4 @@ try {
     Fail "SQLITE_LIB_FAILED" $_.Exception.Message
 }
 
-Write-Output ("WIN_STATIC_DRIVERS_OK native=zan_gui,zan_image,zan_audio,zan_game sqlite=" + $sqliteArchive)
+Write-Output ("WIN_STATIC_DRIVERS_OK native=zan_gui,zan_audio sqlite=" + $sqliteArchive)

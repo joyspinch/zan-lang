@@ -19,7 +19,7 @@ $failed = $false
 try {
     Write-Output "[1/2] Building independent native drivers (static, mingw ABI)..."
     & (Join-Path $PSScriptRoot "build_gui_driver.ps1") -Static `
-        -Drivers @("zan_gui", "zan_image", "zan_audio")
+        -Drivers @("zan_gui", "zan_audio")
 
     Write-Output "[2/2] Compiling and linking gallery_test.exe..."
     # 入口是 Gallery.zan（Main 在里面），实体在 GalleryModel.zan；

@@ -9,7 +9,7 @@
 param(
     [switch]$Static,
     [ValidateSet("win-x64", "win-arm64")][string]$Target = "win-x64",
-    [string[]]$Drivers = @("zan_gui", "zan_image", "zan_audio", "zan_video", "zan_game"),
+    [string[]]$Drivers = @("zan_gui", "zan_audio", "zan_video"),
     [string]$BuildDir = "build",
     [string]$StageRoot = "",
     [string]$Clang = "clang",
@@ -20,18 +20,13 @@ $root = Split-Path -Parent $PSScriptRoot
 $build = if ([IO.Path]::IsPathRooted($BuildDir)) { $BuildDir } else { Join-Path $root $BuildDir }
 $owners = @{
     zan_gui = "packages\Zan.Gui\src\Gui\drivers"
-    zan_image = "packages\Zan.Drawing\src\System\Drawing\Imaging\drivers"
     zan_audio = "packages\Zan.Desktop\src\System\Media\drivers"
     zan_video = "packages\Zan.Media\src\System\Media\Video\drivers"
-    zan_game = "packages\Zan.Game\src\Game\Graphics\drivers"
 }
 $syslibs = @{
     zan_gui = @("dwmapi", "gdi32", "imm32", "user32", "shcore", "ole32", "rpcrt4")
-    zan_image = @()
     zan_audio = @("ole32")
     zan_video = @()
-    # .libs dependencies are flat: include the GUI system closure explicitly.
-    zan_game = @("zan_gui", "zan_image", "dwmapi", "gdi32", "imm32", "user32", "shcore", "ole32", "rpcrt4")
 }
 foreach ($driver in $Drivers) {
     if (-not $owners.ContainsKey($driver)) { throw "UNKNOWN_NATIVE_DRIVER: $driver" }
