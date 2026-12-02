@@ -48,6 +48,7 @@ public class Binder {
     private int controlCatalogSymId;
     private int controlCatalogCreateSymId;
     private int controlCatalogKindsSymId;
+    private Dictionary<int, List<UnitContext>> partialTypeUnits;
 
     public Binder(AstArena arena, StringInterner interner, DiagEngine diag, TypeInterner types, SymbolTable symbols) {
         this.Arena = arena;
@@ -60,6 +61,7 @@ public class Binder {
         this.FileContexts = new Dictionary<int, UnitContext>();
         this.DeclNodeToSym = new Dictionary<int, int>();
         this.SymToUnitNode = new Dictionary<int, int>();
+        this.partialTypeUnits = new Dictionary<int, List<UnitContext>>();
 
         this.symExport = interner.Intern("Export");
         this.symDllImport = interner.Intern("DllImport");
@@ -313,6 +315,7 @@ public class Binder {
                 this.Symbols.SetSymbol(symId, ex);
                 this.Symbols.AddPartialDecl(symId, nodeId);
                 this.DeclNodeToSym[nodeId] = symId;
+                this.RecordPartialTypeUnit(symId, unitNodeId);
             } else {
                 this.Diag.Error("S0001", "duplicate type declaration '" + this.Interner.Get(fullNameId) + "'", n.Span);
                 return;
@@ -337,6 +340,7 @@ public class Binder {
             }
             this.DeclNodeToSym[nodeId] = symId;
             this.SymToUnitNode[symId] = unitNodeId;
+            this.RecordPartialTypeUnit(symId, unitNodeId);
         }
 
         if (fullNameId == this.symSystemSpan) {
@@ -1276,6 +1280,14 @@ public class Binder {
                         : this.Types.TypeError;
                     return this.Types.MakeArray(elemTy, 1);
                 }
+                if (genBaseText == "Vec" && tn.ListLen == 2) {
+                    int c0 = this.Arena.GetChild(typeNodeId, 0);
+                    int c1 = this.Arena.GetChild(typeNodeId, 1);
+                    AstNode n0 = this.Arena.GetNode(c0);
+                    int lanes = (n0.Kind == AstKind.LitInt && n0.IntVal > 0L) ? (int)n0.IntVal : 4;
+                    int elemTy = this.ResolveTypeNode(c1, currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx);
+                    return this.Types.MakeSimdVec(elemTy, lanes);
+                }
                 List<int> argTypes = new List<int>();
                 for (int i = 0; i < tn.ListLen; i = i + 1) {
                     argTypes.Add(this.ResolveTypeNode(this.Arena.GetChild(typeNodeId, i), currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx));
@@ -1434,6 +1446,34 @@ public class Binder {
             }
         }
 
+        // 6b. Shared `using` directives across sibling files of the enclosing partial type.
+        if (enclosingTypeSymId > 0) {
+            List<UnitContext> pUnits = null;
+            if (this.partialTypeUnits.TryGetValue(enclosingTypeSymId, out pUnits) && pUnits != null && pUnits.Count > 1) {
+                string nameText = this.Interner.Get(nameId);
+                for (int u = 0; u < pUnits.Count; u = u + 1) {
+                    UnitContext pu = pUnits[u];
+                    if (pu == null || pu == unitCtx) { continue; }
+                    int pAlias = 0;
+                    if (pu.UsingAliases.TryGetValue(nameId, out pAlias)) {
+                        int aliased = this.Symbols.LookupFullName(pAlias);
+                        if (aliased > 0 && this.Symbols.GetSymbol(aliased).IsTypeSymbol()) {
+                            return aliased;
+                        }
+                    }
+                    for (int i = 0; i < pu.UsingNamespaces.Count; i = i + 1) {
+                        string uNs = this.Interner.Get(pu.UsingNamespaces[i]);
+                        if (uNs.Length == 0) { continue; }
+                        int candId = this.Interner.Intern(uNs + "." + nameText);
+                        int found = this.Symbols.LookupFullName(candId);
+                        if (found > 0 && this.Symbols.GetSymbol(found).IsTypeSymbol()) {
+                            return found;
+                        }
+                    }
+                }
+            }
+        }
+
         // 7. Global single-candidate fallback: prefer root-level type; else resolve unique unambiguous cross-namespace type.
         List<int> globals = null;
         if (this.Symbols.GlobalByName.TryGetValue(nameId, out globals) && globals != null) {
@@ -1475,6 +1515,21 @@ public class Binder {
         }
 
         return 0;
+    }
+
+    private void RecordPartialTypeUnit(int symId, int unitNodeId) {
+        if (symId <= 0 || unitNodeId < 0) { return; }
+        UnitContext uctx = null;
+        if (!this.UnitContexts.TryGetValue(unitNodeId, out uctx) || uctx == null) { return; }
+        List<UnitContext> list = null;
+        if (!this.partialTypeUnits.TryGetValue(symId, out list) || list == null) {
+            list = new List<UnitContext>();
+            this.partialTypeUnits[symId] = list;
+        }
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i] == uctx) { return; }
+        }
+        list.Add(uctx);
     }
 
     public int ResolveNamespaceName(int nameId, int currentNamespaceId, UnitContext unitCtx) {

@@ -353,6 +353,27 @@ public class TypeInterner {
         return id;
     }
 
+    public int MakeSimdVec(int elemTypeId, int lanes) {
+        if (elemTypeId <= 0) { elemTypeId = this.TypeF32; }
+        if (lanes <= 0) { lanes = 4; }
+        string key = "V:" + Convert.ToString(elemTypeId) + ":" + Convert.ToString(lanes);
+        int existing = 0;
+        if (this.structuralCache.TryGetValue(key, out existing)) {
+            return existing;
+        }
+        SemaType eti = this.GetType(elemTypeId);
+        int elemSz = eti.SizeBytes > 0 ? eti.SizeBytes : 4;
+        int totalSz = elemSz * lanes;
+        int align = totalSz > 32 ? 32 : totalSz;
+        if (align < 4) { align = 4; }
+        int flags = TypeFlags.IsValueType() | TypeFlags.IsUnmanaged() | TypeFlags.LayoutComputed();
+        SemaType info = new SemaType(TypeKind.SimdVec, 0, elemTypeId, 0, 0, totalSz, align, flags);
+        info.Rank = lanes;
+        int id = this.AllocRaw(info);
+        this.structuralCache[key] = id;
+        return id;
+    }
+
     // ---- ABI Layout Computation (docs/OBJECT_LAYOUT.md) ----
 
     public static int AlignUp(int offset, int align) {
@@ -705,12 +726,19 @@ public class TypeInterner {
             }
             return true;
         }
-        // Plain enum -> underlying integer implicit conversion (matches C zanc0).
+        // Plain enum <-> underlying integer/char implicit conversion (matches C zanc0 checker_type.c:650-653).
         if (this.IsInteger(targetTypeId) && src.Kind == TypeKind.Enum) {
             return true;
         }
+        if (dst.Kind == TypeKind.Enum && (this.IsInteger(sourceTypeId) || src.Kind == TypeKind.Char)) {
+            return true;
+        }
+        // Task handle -> raw long handle (matches C zanc0 checker_type.c:638-639).
+        if (dst.Kind == TypeKind.I64 && src.Kind == TypeKind.Task) {
+            return true;
+        }
 
-        // Span<T> / ReadOnlySpan<T> implicit conversions (Span<T> -> ReadOnlySpan<T>, T[] -> Span/ROSpan, string -> ROSpan<char/byte>).
+        // Span<T> / ReadOnlySpan<T> implicit conversions (Span<T> -> ReadOnlySpan<T>, T[] / T* -> Span/ROSpan, string -> ROSpan<char/byte>).
         int dstSpanElem = 0;
         bool dstSpanRo = false;
         if (this.IsSpanType(targetTypeId, out dstSpanElem, out dstSpanRo)) {
@@ -724,7 +752,7 @@ public class TypeInterner {
                 }
                 return false;
             }
-            if (src.Kind == TypeKind.Array) {
+            if (src.Kind == TypeKind.Array || src.Kind == TypeKind.Ptr) {
                 return dstSpanElem == src.ElemTypeId ||
                        this.GetType(dstSpanElem).Kind == TypeKind.TypeParam ||
                        this.GetType(src.ElemTypeId).Kind == TypeKind.TypeParam;
@@ -1016,6 +1044,10 @@ public class TypeInterner {
             int inner = this.SubstituteType(ti.ElemTypeId, typeParamSymIds, argTypeIds);
             return inner == ti.ElemTypeId ? typeId : this.MakeTask(inner);
         }
+        if (ti.Kind == TypeKind.SimdVec) {
+            int inner = this.SubstituteType(ti.ElemTypeId, typeParamSymIds, argTypeIds);
+            return inner == ti.ElemTypeId ? typeId : this.MakeSimdVec(inner, ti.Rank);
+        }
         if (ti.Kind == TypeKind.Func) {
             int ret = this.SubstituteType(ti.ElemTypeId, typeParamSymIds, argTypeIds);
             bool changed = ret != ti.ElemTypeId;
@@ -1088,6 +1120,8 @@ public class TypeInterner {
             case TypeKind.Task:
                 if (ti.ElemTypeId == this.TypeVoid) { return "Task"; }
                 return "Task<" + this.FormatType(ti.ElemTypeId, symbols, interner) + ">";
+            case TypeKind.SimdVec:
+                return "Vec<" + Convert.ToString(ti.Rank) + ", " + this.FormatType(ti.ElemTypeId, symbols, interner) + ">";
             case TypeKind.Func: {
                 StringBuilder sb = new StringBuilder();
                 sb.Append("(");
