@@ -1,7 +1,7 @@
 # Zan 统一对象 ABI 规范（全仓唯一二进制宪法）
 
-> **生效范围**：纯 Zan 运行时（`src/runtime/zan/`）与纯 Zan 生产编译器（`src/selfhost/`，见 `src/selfhost/irgen/irgen_abi.zan`）。  
-> **替代说明**：本规范正式定案全仓唯一二进制布局，彻底终结自举编译器历史上的 24B 类头 / 32B `"ZNST"` 串头 / 倒置数组头 / 40B `List<T>` / 20-word 协程帧 / `_setjmp` 异常分叉；C 宿主（`src/compiler/`）与旧 C 运行时已冻结，不再跟进演进。
+> **生效范围**：纯 Zan 运行时（`src/runtime/`）与纯 Zan 生产编译器主干（`src/compiler/` → `zanc2` / `zanc2_stage2`）。  
+> **替代说明**：本规范正式定案全仓唯一二进制布局，彻底终结历史旧自举参考（`src/selfhost/`）上的 24B 类头 / 32B `"ZNST"` 串头 / 倒置数组头 / 40B `List<T>` / 20-word 协程帧 / SJLJ 异常分叉；Stage0 C 归档（`src/compiler_c/`、`src/runtime_c/`）已冻结，不再跟进演进。
 
 ---
 
@@ -21,11 +21,11 @@
 | bit 31 | `0x80000000` | `OBJ_TW_STACK`（`hdr_word` bit 63 = `OBJ_STACK_FLAG`） | 栈上提升 / 免堆释放对象；`signed(hdr_word) < 0` 单分支跳过 RC 与 `free` |
 | bit 30 | `0x40000000` | `OBJ_TW_MARK` | 类对象标记（恒为 1），与数组描述符指针 / 秩区分 |
 | bit 29 | `0x20000000` | `OBJ_TW_PAD16` | 16 字节对齐类（含 `i128`/`decimal`/SIMD 字段）；头前额外垫 8B，块基址 = `p - 16` |
-| bit 28 | `0x10000000` | `OBJ_TW_NON_ATOMIC` | S16 线程局部非原子 RC：置位时 `retain`/`release` 走非原子加减，跨线程逃逸时清零升级原子 |
-| bit 27 | `0x08000000` | `OBJ_TW_HAS_WEAK` | 单对象弱引用标志：首次挂弱引用时原子置位；析构归零时为 0 直接跳过全局弱引用表 |
+| bit 28 | `0x10000000` | `OBJ_TW_NON_ATOMIC` | S16 线程局部非原子 RC：**禁止运行期跨线程并发清零升级**（防止非原子/原子 RMW 撕裂）。仅允许两种合法路径：① 编译器静态证明线程封闭，分配即置位且永不跨线程（亦禁挂跨线程弱引用），发射内联非原子加减；② 若支持发送升级，须在发布给其他线程**之前**由拥有者线程独占递归执行 `markShared` 清零整棵可达子图 |
+| bit 27 | `0x08000000` | `OBJ_TW_HAS_WEAK` | 单对象弱引用标志：首次挂弱引用时原子置位；析构归零时为 0 直接跳过弱引用结构。商业 1.0 弱引用控制块不得使用单把进程全局自旋锁，须演进为每对象 side-table 或分片锁 |
 | bit 26 | `0x04000000` | `OBJ_TW_IMMORTAL` | 永生堆/只读对象标记（免 RC 与释放） |
 | bit 25..24 | `0x03000000` | `OBJ_TW_RESERVED_MASK` | 保留位（恒为 0）。因 `"ZANS"`（`0x5A414E53`）与 `STRLIT_TAG`（`0xDA414E53`）的 bit 25 均为 1，**数学保证任何合法类对象头字永不与字符串标签碰撞** |
-| bit 23..0 | `0x00FFFFFF` | `OBJ_TW_SITE_MASK` | 24 位类型/分配站点号（`1..16,777,215`），查 `__zan_desc_tbl[site_id]` 取析构/反射/字段走图元数据 |
+| bit 23..0 | `0x00FFFFFF` | `OBJ_TW_TYPE_MASK`（历史别名 `OBJ_TW_SITE_MASK`） | 24 位**类型号 `type_id`**（`1..16,777,215`），查 `__zan_desc_tbl[type_id]` 取析构/反射/字段走图元数据并支持 `O(1)` 类型号比对；`file:line:col` 分配站点仅在 debug/`--check-leaks` 侧表追踪，**发布态严禁按分配点膨胀描述符表** |
 
 ---
 
@@ -57,7 +57,9 @@
 
 ---
 
-## 3. 数组头（32 字节唯一布局）
+## 3. 数组头（现行 32B 过渡布局 → 16B 统一头演进）
+
+### 3.1 现行兼容布局（32 字节，与当前 `CoreArr` 及 Stage0 过渡一致）
 
 ```text
 [-32..-25] i64 rc       引用计数
@@ -67,7 +69,18 @@
 [+0..]     elements     连续元素数据（16 字节对齐）
 ```
 
-纯 Zan 编译器新后端严格采用此布局，废除旧自举 `[-32]`/`[-24]` 倒置布局。
+纯 Zan 编译器新后端在过渡期严格采用此布局（废除旧自举 `[-32]`/`[-24]` 倒置布局）。
+
+### 3.2 1.0 目标布局（16 字节统一头，待 Stage0 退役后一次性切换）
+
+```text
+[-16..-9]  u64 count    元素总数（单次 8B 读，与多维描述符并存由 tw 标志区分）
+[-8..-5]   u32 rc       引用计数（与类对象、堆串同址同宽，通用 ARC retain/release 共享同一快路径）
+[-4..-1]   u32 tw       OBJ_TW_ARRAY 标记 + 元素析构/类型描述符 ID（与 bit 63 免 RC 快路径统一）
+[+0..]     elements     连续元素数据（16 字节对齐）
+```
+
+收益：小数组头开销减半（32B → 16B），并消除类/串（`[-8]`）与数组（`[-32]`）RC 偏移分裂。
 
 ---
 
@@ -78,9 +91,9 @@
 
 ---
 
-## 5. 协程帧头与零开销异常契约
+## 5. 协程帧头与零表膨胀异常契约
 
-### 5.1 协程帧（16B 池前缀 + 标准帧头）
+### 5.1 挂起态协程帧（16B 池前缀 + 标准帧头）与零分配快路径
 
 ```text
 [-16..-13] u32 magic      0x5A434F46 ("ZCOF")
@@ -104,10 +117,15 @@
 [+112..]   spilled locals 仅跨 await 挂起点存活的局部变量
 ```
 
-新自举后端直接发射此结构体并与 `src/runtime/zan/io/rt_io_sched.zan`、`src/runtime/zan/timer/rt_timer_task.zan` 无缝链接（废除旧自举 20-word 扁平数组）。
+- **唯一挂起态 ABI**：`src/compiler/` 后端在协程实际挂起时**必须直接发射此标准帧布局**，并与 `src/runtime/io/rt_io_sched.zan`、`src/runtime/timer/rt_timer_task.zan` 无缝链接（彻底废除旧自举 20-word 扁平数组及模块内联单线程 64B 私有调度器）。
+- **热路径零分配契约（满足 HTTP 零分配红线）**：上述 128B+ 帧仅在协程**真正挂起**时才需堆/池驻留；编译器须支持**同步完成快速路径**（对标 `ValueTask`：首个未就绪 `await` 前走栈上直返、不分配帧），并允许对非多态子帧做**父帧内联**或复用 **TLS + Slab 帧池**（`rt_io_sched.zan`），禁止多层热路径 `async` 每次调用无条件通用 `malloc`。
 
-### 5.2 异常处理 ABI（零开销表驱动）
+### 5.2 异常处理 ABI（`swifterror` / 隐式错误返回通道）
 
-- **唯一机制**：LLVM `invoke` + `landingpad` / Windows SEH `catchswitch`+`catchpad`+`cleanuppad`（零正常路径分支、零栈帧破坏、允许完整 SROA/寄存器分配）。
-- **彻底废除**：旧自举的 `_setjmp`/`longjmp`、`40B @zlocal_arm` 堆链表与 `volatile alloca`。
-- **异常对象**：普通托管类实例（8B 标准类头），通过零开销 unwind 传至 `catch` 或协程帧 `exc` 槽，离开作用域由标准 ARC 释放。
+- **主干唯一机制**：借鉴 Swift / Zig 的**显式错误返回通道 ABI**（LLVM `swifterror` 寄存器或隐式 `ptr* err_out` 槽 + 调用点单条极冷分支跳 cleanup/catch 块）。
+  - 正常路径无需展开表（零 `.eh_frame` / `.pdata` / `.xdata` 体积膨胀、零 `libunwind` / SEH personality 依赖），满足极小 CLI 体积门；
+  - 无需 `volatile alloca`，完整保留 LLVM SROA、寄存器分配与循环优化；
+  - 跨平台语义完全一致：Windows / macOS / Linux / Android / iOS / OHOS / WASM32 与 stackless `async` 协程帧（`exc` 槽）共用同一传播机制，避免 ARC 高密度 cleanup 引发 `invoke`/`landingpad` CFG 爆炸。
+- **彻底废除**：`_setjmp`/`longjmp`（SJLJ）、模块非 TLS 全局 `@zan_eh_top`、`40B @zlocal_arm` 堆链表与 `volatile alloca`。（若过渡期尚未完成错误返回 ABI 切换，任何临时 SJLJ 路径必须至少将栈头迁入 `CoreEh.zan` 的 FLS/`pthread_key` 线程局部槽以杜绝多线程数据竞争。）
+- **外部原生互操作边界**：若未来需要跨越 C++ 异常边界，仅在 FFI 边界桩隔离转换，不污染 Zan 内部调用约定。
+- **异常对象**：普通托管类实例（8B 标准类头），通过错误返回通道或协程帧 `exc` 槽传至 `catch`，离开作用域由标准 ARC 释放。
