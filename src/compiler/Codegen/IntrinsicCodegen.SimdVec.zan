@@ -1,0 +1,508 @@
+using System;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+using Zan.Compiler.Mir;
+using Zan.Compiler.Llvm;
+
+namespace Zan.Compiler.Codegen;
+
+/// <summary>
+/// Native LLVM `&lt;N x T&gt;` SIMD codegen for `Vec&lt;N, T&gt;` (`TypeKind.SimdVec`).
+/// Provides `TryEmitSimdVecCall` and `TryEmitSimdVecIntrinsic` for direct integration into `IntrinsicCodegen`.
+/// </summary>
+public partial class IntrinsicCodegen {
+    /// <summary>
+    /// Dispatch entry for `IntrinsicCodegen.TryEmit`: extracts the `TypeKind.SimdVec` type
+    /// from return or argument types, and emits genuine LLVM `&lt;N x T&gt;` SIMD IR by `IntrinsicKind`.
+    /// </summary>
+    public bool TryEmitSimdVecIntrinsic(
+        IntrinsicKind kind,
+        nint[] argVals,
+        int[] argTids,
+        int retTypeId,
+        out nint outVal,
+        out int outTypeId
+    ) {
+        outVal = 0;
+        outTypeId = retTypeId;
+        if (!IntrinsicCatalog.IsSimdVec(kind)) {
+            return false;
+        }
+        int vecTypeId = this.ResolveSimdVecTypeId(retTypeId, argTids);
+        if (vecTypeId <= 0) {
+            return false;
+        }
+        return this.TryEmitSimdVecCall(kind, vecTypeId, argVals, argTids, retTypeId, out outVal, out outTypeId);
+    }
+
+    /// <summary>
+    /// Emits genuine LLVM `&lt;N x T&gt;` SIMD instructions for a `Vec&lt;N, T&gt;` operation.
+    /// </summary>
+    public bool TryEmitSimdVecCall(
+        IntrinsicKind kind,
+        int vecTypeId,
+        nint[] argVals,
+        int[] argTids,
+        int retTypeId,
+        out nint outVal,
+        out int outTypeId
+    ) {
+        outVal = 0;
+        outTypeId = retTypeId;
+        if (!IntrinsicCatalog.IsSimdVec(kind) || vecTypeId <= 0 || this.mir == null || this.mir.Types == null) {
+            return false;
+        }
+
+        SemaType vti = this.mir.Types.GetType(vecTypeId);
+        if (vti.Kind != TypeKind.SimdVec || vti.ElemTypeId <= 0) {
+            return false;
+        }
+        int lanes = vti.Rank > 0 ? vti.Rank : 4;
+        int elemTid = vti.ElemTypeId;
+        nint elemTy = this.mapper.MapType(elemTid);
+        nint vecTy = this.ctx.VectorType(elemTy, (uint)lanes);
+        bool isFloat = this.mapper.IsFloatType(elemTid);
+        bool isSigned = this.mapper.IsSignedIntType(elemTid);
+        int argc = argVals != null ? argVals.Length : 0;
+
+        switch (kind) {
+            case IntrinsicKind.SimdVecZero:
+                outVal = this.ctx.ConstNull(vecTy);
+                outTypeId = vecTypeId;
+                return true;
+
+            case IntrinsicKind.SimdVecSplat:
+                if (argc >= 1) {
+                    nint elemVal = this.CoerceSimdScalar(argVals[0], argTids[0], elemTid);
+                    outVal = this.BuildVecSplat(vecTy, elemVal, lanes);
+                    outTypeId = vecTypeId;
+                    return true;
+                }
+                return false;
+
+            case IntrinsicKind.SimdVecLoad:
+                if (argc >= 1) {
+                    nint ptr = this.EnsureSimdPtr(argVals[0], argTids[0]);
+                    if (argc >= 2) {
+                        nint off32 = this.EnsureSimdI32(argVals[1], argTids[1]);
+                        ptr = this.OffsetElemPtr(ptr, elemTy, off32);
+                    }
+                    outVal = this.EmitVecUnalignedLoad(vecTy, elemTid, ptr);
+                    outTypeId = vecTypeId;
+                    return true;
+                }
+                return false;
+
+            case IntrinsicKind.SimdVecStore:
+                if (argc >= 2) {
+                    nint vecVal = argVals[0];
+                    nint ptr = this.EnsureSimdPtr(argVals[1], argTids[1]);
+                    if (argc >= 3) {
+                        nint off32 = this.EnsureSimdI32(argVals[2], argTids[2]);
+                        ptr = this.OffsetElemPtr(ptr, elemTy, off32);
+                    }
+                    this.EmitVecUnalignedStore(vecVal, elemTid, ptr);
+                    outVal = 0;
+                    outTypeId = this.mir.Types.TypeVoid;
+                    return true;
+                }
+                return false;
+
+            case IntrinsicKind.SimdVecGetLane:
+                if (argc >= 2) {
+                    outVal = this.EmitVecGetLane(argVals[0], argVals[1], argTids[1], elemTy, lanes);
+                    outTypeId = elemTid;
+                    return true;
+                }
+                return false;
+
+            case IntrinsicKind.SimdVecWithLane:
+                if (argc >= 3) {
+                    nint elemVal = this.CoerceSimdScalar(argVals[2], argTids[2], elemTid);
+                    outVal = this.EmitVecWithLane(argVals[0], argVals[1], argTids[1], elemVal, lanes);
+                    outTypeId = vecTypeId;
+                    return true;
+                }
+                return false;
+
+            case IntrinsicKind.SimdVecMin:
+                if (argc >= 2) {
+                    outVal = this.EmitVecMinMax(argVals[0], argVals[1], isFloat, isSigned, true);
+                    outTypeId = vecTypeId;
+                    return true;
+                }
+                return false;
+
+            case IntrinsicKind.SimdVecMax:
+                if (argc >= 2) {
+                    outVal = this.EmitVecMinMax(argVals[0], argVals[1], isFloat, isSigned, false);
+                    outTypeId = vecTypeId;
+                    return true;
+                }
+                return false;
+
+            case IntrinsicKind.SimdVecClamp:
+                if (argc >= 3) {
+                    nint geLo = this.EmitVecMinMax(argVals[0], argVals[1], isFloat, isSigned, false);
+                    outVal = this.EmitVecMinMax(geLo, argVals[2], isFloat, isSigned, true);
+                    outTypeId = vecTypeId;
+                    return true;
+                }
+                return false;
+
+            case IntrinsicKind.SimdVecSum:
+                if (argc >= 1) {
+                    outVal = this.EmitVecHorizontalSum(argVals[0], lanes, isFloat);
+                    outTypeId = elemTid;
+                    return true;
+                }
+                return false;
+
+            case IntrinsicKind.SimdVecDot:
+                if (argc >= 2) {
+                    nint prod = isFloat
+                        ? this.builder.BuildFMul(argVals[0], argVals[1], "vec.dot.m")
+                        : this.builder.BuildMul(argVals[0], argVals[1], "vec.dot.m");
+                    outVal = this.EmitVecHorizontalSum(prod, lanes, isFloat);
+                    outTypeId = elemTid;
+                    return true;
+                }
+                return false;
+
+            case IntrinsicKind.SimdVecAbs:
+                if (argc >= 1) {
+                    outVal = this.EmitVecAbs(argVals[0], vecTy, isFloat, isSigned);
+                    outTypeId = vecTypeId;
+                    return true;
+                }
+                return false;
+
+            case IntrinsicKind.SimdVecSqrt:
+                if (argc >= 1) {
+                    outVal = this.EmitVecSqrt(argVals[0], vecTy, isFloat);
+                    outTypeId = vecTypeId;
+                    return true;
+                }
+                return false;
+
+            case IntrinsicKind.SimdVecFma:
+                if (argc >= 3) {
+                    outVal = this.EmitVecFma(argVals[0], argVals[1], argVals[2], vecTy, isFloat);
+                    outTypeId = vecTypeId;
+                    return true;
+                }
+                return false;
+
+            case IntrinsicKind.SimdVecSelect:
+                if (argc >= 3) {
+                    outVal = this.EmitVecSelect(argVals[0], argTids[0], argVals[1], argVals[2], lanes);
+                    outTypeId = vecTypeId;
+                    return true;
+                }
+                return false;
+
+            default:
+                return this.TryEmitSimdVecArith(kind, vecTypeId, vecTy, argVals, isFloat, isSigned, out outVal, out outTypeId);
+        }
+    }
+
+    private int ResolveSimdVecTypeId(int retTypeId, int[] argTids) {
+        if (retTypeId > 0 && this.mir.Types.GetType(retTypeId).Kind == TypeKind.SimdVec) {
+            return retTypeId;
+        }
+        if (argTids != null) {
+            for (int i = 0; i < argTids.Length; i = i + 1) {
+                int tid = argTids[i];
+                if (tid > 0 && this.mir.Types.GetType(tid).Kind == TypeKind.SimdVec) {
+                    return tid;
+                }
+            }
+        }
+        return 0;
+    }
+
+    private nint BuildVecSplat(nint vecTy, nint elemVal, int lanes) {
+        nint i32Ty = this.ctx.Int32Type();
+        nint acc = this.ctx.ConstNull(vecTy);
+        for (int i = 0; i < lanes; i = i + 1) {
+            nint idx = this.ctx.ConstInt(i32Ty, (ulong)i, false);
+            acc = this.builder.BuildInsertElement(acc, elemVal, idx, "vec.splat");
+        }
+        return acc;
+    }
+
+    private uint GetSimdElemAlign(int elemTid) {
+        int bytes = this.mapper.GetIntBitWidth(elemTid) / 8;
+        if (this.mapper.IsFloatType(elemTid)) {
+            bytes = elemTid == this.mir.Types.TypeF64 ? 8 : 4;
+        }
+        if (bytes <= 1) { return 1U; }
+        if (bytes <= 2) { return 2U; }
+        if (bytes <= 4) { return 4U; }
+        return 8U;
+    }
+
+    private nint EmitVecUnalignedLoad(nint vecTy, int elemTid, nint ptr) {
+        nint ld = this.builder.BuildLoad2(vecTy, ptr, "vec.ld");
+        this.builder.SetAlignment(ld, this.GetSimdElemAlign(elemTid));
+        return ld;
+    }
+
+    private void EmitVecUnalignedStore(nint vecVal, int elemTid, nint ptr) {
+        nint st = this.builder.BuildStore(vecVal, ptr);
+        this.builder.SetAlignment(st, this.GetSimdElemAlign(elemTid));
+    }
+
+    private nint EmitVecGetLane(nint vecVal, nint idxVal, int idxTid, nint elemTy, int lanes) {
+        nint i32Ty = this.ctx.Int32Type();
+        nint idx32 = this.EnsureSimdI32(idxVal, idxTid);
+        nint zero32 = this.ctx.ConstInt(i32Ty, 0UL, false);
+        nint maxIdx = this.ctx.ConstInt(i32Ty, (ulong)(lanes - 1), false);
+        nint inLo = this.builder.BuildICmp(LlvmIntPredicate.Sge, idx32, zero32, "vec.ge0");
+        nint inHi = this.builder.BuildICmp(LlvmIntPredicate.Sle, idx32, maxIdx, "vec.leN");
+        nint inRange = this.builder.BuildAnd(inLo, inHi, "vec.inb");
+        nint safeIdx = this.builder.BuildSelect(inRange, idx32, zero32, "vec.sidx");
+        nint extracted = this.builder.BuildExtractElement(vecVal, safeIdx, "vec.ext");
+        nint zeroElem = this.ctx.ConstNull(elemTy);
+        return this.builder.BuildSelect(inRange, extracted, zeroElem, "vec.lane");
+    }
+
+    private nint EmitVecWithLane(nint vecVal, nint idxVal, int idxTid, nint elemVal, int lanes) {
+        nint i32Ty = this.ctx.Int32Type();
+        nint idx32 = this.EnsureSimdI32(idxVal, idxTid);
+        nint zero32 = this.ctx.ConstInt(i32Ty, 0UL, false);
+        nint maxIdx = this.ctx.ConstInt(i32Ty, (ulong)(lanes - 1), false);
+        nint inLo = this.builder.BuildICmp(LlvmIntPredicate.Sge, idx32, zero32, "vec.ge0");
+        nint inHi = this.builder.BuildICmp(LlvmIntPredicate.Sle, idx32, maxIdx, "vec.leN");
+        nint inRange = this.builder.BuildAnd(inLo, inHi, "vec.inb");
+        nint safeIdx = this.builder.BuildSelect(inRange, idx32, zero32, "vec.sidx");
+        nint updated = this.builder.BuildInsertElement(vecVal, elemVal, safeIdx, "vec.ins");
+        return this.builder.BuildSelect(inRange, updated, vecVal, "vec.wl");
+    }
+
+    private nint EmitVecMinMax(nint a, nint b, bool isFloat, bool isSigned, bool isMin) {
+        nint cmp = 0;
+        if (isFloat) {
+            int pred = isMin ? LlvmRealPredicate.Olt : LlvmRealPredicate.Ogt;
+            cmp = this.builder.BuildFCmp(pred, a, b, isMin ? "vec.minc" : "vec.maxc");
+        } else {
+            int pred = isMin
+                ? (isSigned ? LlvmIntPredicate.Slt : LlvmIntPredicate.Ult)
+                : (isSigned ? LlvmIntPredicate.Sgt : LlvmIntPredicate.Ugt);
+            cmp = this.builder.BuildICmp(pred, a, b, isMin ? "vec.minc" : "vec.maxc");
+        }
+        return this.builder.BuildSelect(cmp, a, b, isMin ? "vec.min" : "vec.max");
+    }
+
+    private nint EmitVecHorizontalSum(nint vecVal, int lanes, bool isFloat) {
+        nint i32Ty = this.ctx.Int32Type();
+        nint acc = this.builder.BuildExtractElement(vecVal, this.ctx.ConstInt(i32Ty, 0UL, false), "vec.s0");
+        for (int i = 1; i < lanes; i = i + 1) {
+            nint lane = this.builder.BuildExtractElement(vecVal, this.ctx.ConstInt(i32Ty, (ulong)i, false), "vec.si");
+            acc = isFloat
+                ? this.builder.BuildFAdd(acc, lane, "vec.sum")
+                : this.builder.BuildAdd(acc, lane, "vec.sum");
+        }
+        return acc;
+    }
+
+    private nint EmitVecAbs(nint vecVal, nint vecTy, bool isFloat, bool isSigned) {
+        if (isFloat) {
+            nint[] ov = new nint[1];
+            ov[0] = vecTy;
+            nint fnTy = 0;
+            nint fn = this.mod.GetIntrinsic("llvm.fabs", ov, out fnTy);
+            if (fn != 0 && fnTy != 0) {
+                nint[] args = new nint[1];
+                args[0] = vecVal;
+                return this.builder.BuildCall2(fnTy, fn, args, "vec.fabs");
+            }
+            nint zeroF = this.ctx.ConstNull(vecTy);
+            nint negF = this.builder.BuildFNeg(vecVal, "vec.fneg");
+            nint isNegF = this.builder.BuildFCmp(LlvmRealPredicate.Olt, vecVal, zeroF, "vec.fn");
+            return this.builder.BuildSelect(isNegF, negF, vecVal, "vec.abs");
+        }
+        if (!isSigned) {
+            return vecVal;
+        }
+        nint zeroI = this.ctx.ConstNull(vecTy);
+        nint negI = this.builder.BuildSub(zeroI, vecVal, "vec.ineg");
+        nint isNegI = this.builder.BuildICmp(LlvmIntPredicate.Slt, vecVal, zeroI, "vec.in");
+        return this.builder.BuildSelect(isNegI, negI, vecVal, "vec.abs");
+    }
+
+    private nint EmitVecSqrt(nint vecVal, nint vecTy, bool isFloat) {
+        if (!isFloat) {
+            return vecVal;
+        }
+        nint[] ov = new nint[1];
+        ov[0] = vecTy;
+        nint fnTy = 0;
+        nint fn = this.mod.GetIntrinsic("llvm.sqrt", ov, out fnTy);
+        if (fn != 0 && fnTy != 0) {
+            nint[] args = new nint[1];
+            args[0] = vecVal;
+            return this.builder.BuildCall2(fnTy, fn, args, "vec.sqrt");
+        }
+        return vecVal;
+    }
+
+    private nint EmitVecFma(nint a, nint b, nint c, nint vecTy, bool isFloat) {
+        if (isFloat) {
+            nint[] ov = new nint[1];
+            ov[0] = vecTy;
+            nint fnTy = 0;
+            nint fn = this.mod.GetIntrinsic("llvm.fma", ov, out fnTy);
+            if (fn != 0 && fnTy != 0) {
+                nint[] args = new nint[3];
+                args[0] = a;
+                args[1] = b;
+                args[2] = c;
+                return this.builder.BuildCall2(fnTy, fn, args, "vec.fma");
+            }
+            nint prodF = this.builder.BuildFMul(a, b, "vec.fmul");
+            return this.builder.BuildFAdd(prodF, c, "vec.fadd");
+        }
+        nint prodI = this.builder.BuildMul(a, b, "vec.mul");
+        return this.builder.BuildAdd(prodI, c, "vec.add");
+    }
+
+    private nint EmitVecSelect(nint maskVal, int maskTid, nint a, nint b, int lanes) {
+        nint cond = maskVal;
+        if (maskTid > 0) {
+            SemaType mti = this.mir.Types.GetType(maskTid);
+            if (mti.Kind == TypeKind.SimdVec && mti.ElemTypeId > 0) {
+                nint maskElemTy = this.mapper.MapType(mti.ElemTypeId);
+                nint maskVecTy = this.ctx.VectorType(maskElemTy, (uint)lanes);
+                nint maskZero = this.ctx.ConstNull(maskVecTy);
+                if (this.mapper.IsFloatType(mti.ElemTypeId)) {
+                    cond = this.builder.BuildFCmp(LlvmRealPredicate.One, maskVal, maskZero, "vec.mskf");
+                } else {
+                    cond = this.builder.BuildICmp(LlvmIntPredicate.Ne, maskVal, maskZero, "vec.mski");
+                }
+            }
+        }
+        return this.builder.BuildSelect(cond, a, b, "vec.sel");
+    }
+
+    private bool TryEmitSimdVecArith(
+        IntrinsicKind kind,
+        int vecTypeId,
+        nint vecTy,
+        nint[] argVals,
+        bool isFloat,
+        bool isSigned,
+        out nint outVal,
+        out int outTypeId
+    ) {
+        outVal = 0;
+        outTypeId = vecTypeId;
+        int argc = argVals != null ? argVals.Length : 0;
+
+        if (kind == IntrinsicKind.SimdVecNeg && argc >= 1) {
+            outVal = isFloat
+                ? this.builder.BuildFNeg(argVals[0], "vec.fneg")
+                : this.builder.BuildSub(this.ctx.ConstNull(vecTy), argVals[0], "vec.neg");
+            return true;
+        }
+        if (kind == IntrinsicKind.SimdVecBitNot && argc >= 1 && !isFloat) {
+            outVal = this.builder.BuildNot(argVals[0], "vec.not");
+            return true;
+        }
+        if (argc < 2) {
+            return false;
+        }
+
+        switch (kind) {
+            case IntrinsicKind.SimdVecAdd:
+                outVal = isFloat ? this.builder.BuildFAdd(argVals[0], argVals[1], "vec.fadd") : this.builder.BuildAdd(argVals[0], argVals[1], "vec.add");
+                return true;
+            case IntrinsicKind.SimdVecSub:
+                outVal = isFloat ? this.builder.BuildFSub(argVals[0], argVals[1], "vec.fsub") : this.builder.BuildSub(argVals[0], argVals[1], "vec.sub");
+                return true;
+            case IntrinsicKind.SimdVecMul:
+                outVal = isFloat ? this.builder.BuildFMul(argVals[0], argVals[1], "vec.fmul") : this.builder.BuildMul(argVals[0], argVals[1], "vec.mul");
+                return true;
+            case IntrinsicKind.SimdVecDiv:
+                if (isFloat) {
+                    outVal = this.builder.BuildFDiv(argVals[0], argVals[1], "vec.fdiv");
+                } else {
+                    outVal = isSigned
+                        ? this.builder.BuildSDiv(argVals[0], argVals[1], "vec.sdiv")
+                        : this.builder.BuildUDiv(argVals[0], argVals[1], "vec.udiv");
+                }
+                return true;
+            case IntrinsicKind.SimdVecRem:
+                if (isFloat) {
+                    outVal = this.builder.BuildFRem(argVals[0], argVals[1], "vec.frem");
+                } else {
+                    outVal = isSigned
+                        ? this.builder.BuildSRem(argVals[0], argVals[1], "vec.srem")
+                        : this.builder.BuildURem(argVals[0], argVals[1], "vec.urem");
+                }
+                return true;
+            case IntrinsicKind.SimdVecAnd:
+                if (!isFloat) {
+                    outVal = this.builder.BuildAnd(argVals[0], argVals[1], "vec.and");
+                    return true;
+                }
+                return false;
+            case IntrinsicKind.SimdVecOr:
+                if (!isFloat) {
+                    outVal = this.builder.BuildOr(argVals[0], argVals[1], "vec.or");
+                    return true;
+                }
+                return false;
+            case IntrinsicKind.SimdVecXor:
+                if (!isFloat) {
+                    outVal = this.builder.BuildXor(argVals[0], argVals[1], "vec.xor");
+                    return true;
+                }
+                return false;
+            default:
+                return false;
+        }
+    }
+
+    private nint EnsureSimdPtr(nint val, int tid) {
+        if (this.mapper.IsPointerLikeType(tid)) {
+            return val;
+        }
+        nint addr64 = this.FitIntResult(val, tid, this.mir.Types.TypeNInt);
+        return this.builder.BuildIntToPtr(addr64, this.ctx.PtrType(), "vec.ptr");
+    }
+
+    private nint EnsureSimdI32(nint val, int tid) {
+        return this.FitIntResult(val, tid, this.mir.Types.TypeI32);
+    }
+
+    private nint CoerceSimdScalar(nint val, int srcTid, int dstTid) {
+        if (srcTid == dstTid || srcTid <= 0 || dstTid <= 0) {
+            return val;
+        }
+        bool srcF = this.mapper.IsFloatType(srcTid);
+        bool dstF = this.mapper.IsFloatType(dstTid);
+        nint dstTy = this.mapper.MapType(dstTid);
+        if (srcF && dstF) {
+            if (srcTid == this.mir.Types.TypeF32 && dstTid == this.mir.Types.TypeF64) {
+                return this.builder.BuildFPExt(val, dstTy, "vec.fpext");
+            }
+            if (srcTid == this.mir.Types.TypeF64 && dstTid == this.mir.Types.TypeF32) {
+                return this.builder.BuildFPTrunc(val, dstTy, "vec.fptrunc");
+            }
+            return val;
+        }
+        if (!srcF && dstF) {
+            return this.mapper.IsSignedIntType(srcTid)
+                ? this.builder.BuildSIToFP(val, dstTy, "vec.sitofp")
+                : this.builder.BuildUIToFP(val, dstTy, "vec.uitofp");
+        }
+        if (srcF && !dstF) {
+            return this.mapper.IsSignedIntType(dstTid)
+                ? this.builder.BuildFPToSI(val, dstTy, "vec.fptosi")
+                : this.builder.BuildFPToUI(val, dstTy, "vec.fptoui");
+        }
+        return this.FitIntResult(val, srcTid, dstTid);
+    }
+}

@@ -1,9 +1,23 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using Zan.Compiler.Base;
 using Zan.Compiler.Sema;
 
 namespace Zan.Compiler.Driver;
+
+/// <summary>Represents a package-declared compile-time source generator.</summary>
+public class PackageGeneratorEntry {
+    public string ToolName;
+    public string PackageDir;
+    public string PackageName;
+
+    public PackageGeneratorEntry(string toolName, string packageDir, string packageName) {
+        this.ToolName = toolName != null ? toolName : "";
+        this.PackageDir = packageDir != null ? packageDir : "";
+        this.PackageName = packageName != null ? packageName : "";
+    }
+}
 
 /// <summary>
 /// Auto-discovers stdlib/, packages/*/src/, .zan-packages/*/src/, explicit --pkg-dir
@@ -48,6 +62,14 @@ public class PackageDiscovery {
     /// and outside namespaces declared by the entry files themselves.
     /// </summary>
     public static bool EntryFilesNeedExternalPackages(List<string> entryFiles) {
+        return PackageDiscovery.EntryFilesNeedExternalPackages(entryFiles, TargetSpec.Host(), null);
+    }
+
+    public static bool EntryFilesNeedExternalPackages(
+        List<string> entryFiles,
+        TargetSpec target,
+        List<string> defines
+    ) {
         if (entryFiles == null || entryFiles.Count == 0) { return false; }
 
         HashSet<string> declared = new HashSet<string>();
@@ -56,7 +78,7 @@ public class PackageDiscovery {
         for (int i = 0; i < entryFiles.Count; i = i + 1) {
             string p = entryFiles[i];
             if (p == null || p.Length == 0 || !File.Exists(p)) { continue; }
-            FileHeaderInfo hdr = ModuleLoader.ExtractFileHeader(p, File.ReadAllText(p));
+            FileHeaderInfo hdr = ModuleLoader.ExtractFileHeader(p, File.ReadAllText(p), target, defines);
             for (int d = 0; d < hdr.DeclaredNamespaces.Count; d = d + 1) {
                 declared.Add(hdr.DeclaredNamespaces[d]);
             }
@@ -279,6 +301,196 @@ public class PackageDiscovery {
             cur = cleanParent;
         }
         return "";
+    }
+
+    /// <summary>
+    /// Returns true if filePath is equal to or nested beneath dirPath on a path-segment boundary.
+    /// </summary>
+    public static bool IsPathUnderDir(string filePath, string dirPath) {
+        if (filePath == null || filePath.Length == 0 || dirPath == null || dirPath.Length == 0) {
+            return false;
+        }
+        string f = PackageDiscovery.NormalizeCleanDir(filePath);
+        string d = PackageDiscovery.NormalizeCleanDir(dirPath);
+        if (OperatingSystem.IsWindows()) {
+            f = f.ToLower();
+            d = d.ToLower();
+        }
+        if (f == d) { return true; }
+        if (f.Length <= d.Length) { return false; }
+        return f.StartsWith(d) && (f[d.Length] & 255) == 47;
+    }
+
+    /// <summary>
+    /// Discovers all compile-time source generators declared by packages actually used
+    /// in sourceFiles (at least one loaded file under pkgDir and not under pkgDir/tools).
+    /// </summary>
+    public static List<PackageGeneratorEntry> DiscoverActiveGenerators(
+        List<string> sourceFiles,
+        List<string> searchRoots
+    ) {
+        List<PackageGeneratorEntry> result = new List<PackageGeneratorEntry>();
+        if (sourceFiles == null || sourceFiles.Count == 0) { return result; }
+
+        List<string> candPkgDirs = new List<string>();
+        HashSet<string> seenDirs = new HashSet<string>();
+
+        if (searchRoots != null) {
+            for (int i = 0; i < searchRoots.Count; i = i + 1) {
+                string r = searchRoots[i];
+                if (r == null || r.Length == 0 || !Directory.Exists(r)) { continue; }
+                string clean = PackageDiscovery.NormalizeCleanDir(r);
+                if (File.Exists(clean + "/zan.pkg") || File.Exists(clean + "/zan.json")) {
+                    PackageDiscovery.AddRootIfExists(clean, seenDirs, candPkgDirs);
+                }
+                string parent = Path.GetDirectoryName(clean);
+                if (parent != null && parent.Length > 0) {
+                    string cleanParent = PackageDiscovery.NormalizeCleanDir(parent);
+                    if (cleanParent != clean && (File.Exists(cleanParent + "/zan.pkg") || File.Exists(cleanParent + "/zan.json"))) {
+                        PackageDiscovery.AddRootIfExists(cleanParent, seenDirs, candPkgDirs);
+                    }
+                }
+            }
+        }
+
+        // Also climb from loaded source files so packages loaded via arbitrary paths are discovered.
+        for (int i = 0; i < sourceFiles.Count; i = i + 1) {
+            string sf = sourceFiles[i];
+            if (sf == null || sf.Length == 0) { continue; }
+            string cur = Path.GetDirectoryName(sf);
+            for (int depth = 0; depth < 8 && cur != null && cur.Length > 0; depth = depth + 1) {
+                string clean = PackageDiscovery.NormalizeCleanDir(cur);
+                if (File.Exists(clean + "/zan.pkg") || File.Exists(clean + "/zan.json")) {
+                    PackageDiscovery.AddRootIfExists(clean, seenDirs, candPkgDirs);
+                    break;
+                }
+                string parent = Path.GetDirectoryName(clean);
+                if (parent == null || parent.Length == 0) { break; }
+                string cleanParent = PackageDiscovery.NormalizeCleanDir(parent);
+                if (cleanParent == clean) { break; }
+                cur = cleanParent;
+            }
+        }
+
+        HashSet<string> seenEntries = new HashSet<string>();
+        for (int i = 0; i < candPkgDirs.Count; i = i + 1) {
+            string pkgDir = candPkgDirs[i];
+            string toolsDir = pkgDir + "/tools";
+            bool used = false;
+            for (int fi = 0; fi < sourceFiles.Count; fi = fi + 1) {
+                string sf = sourceFiles[fi];
+                if (PackageDiscovery.IsPathUnderDir(sf, pkgDir) && !PackageDiscovery.IsPathUnderDir(sf, toolsDir)) {
+                    used = true;
+                    break;
+                }
+            }
+            if (!used) { continue; }
+
+            string toolName = "";
+            string pkgName = "";
+            if (!PackageDiscovery.TryReadPackageGenerator(pkgDir, out toolName, out pkgName)) {
+                continue;
+            }
+            if (toolName.Length == 0) { continue; }
+            string dedupKey = (OperatingSystem.IsWindows() ? pkgDir.ToLower() : pkgDir) + "|" + toolName;
+            if (seenEntries.Add(dedupKey)) {
+                result.Add(new PackageGeneratorEntry(toolName, pkgDir, pkgName.Length > 0 ? pkgName : toolName));
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Reads top-level `generator` and `name` fields from `<pkgDir>/zan.pkg` or `<pkgDir>/zan.json`.
+    /// </summary>
+    public static bool TryReadPackageGenerator(string pkgDir, out string toolName, out string pkgName) {
+        toolName = "";
+        pkgName = "";
+        if (pkgDir == null || pkgDir.Length == 0) { return false; }
+
+        string manifestPath = pkgDir + "/zan.pkg";
+        if (!File.Exists(manifestPath)) {
+            manifestPath = pkgDir + "/zan.json";
+            if (!File.Exists(manifestPath)) { return false; }
+        }
+
+        string text = File.ReadAllText(manifestPath);
+        if (text == null || text.Length == 0) { return false; }
+
+        string trimmed = text.Trim();
+        if (trimmed.StartsWith("{")) {
+            toolName = PackageDiscovery.ExtractJsonStringField(trimmed, "generator");
+            pkgName = PackageDiscovery.ExtractJsonStringField(trimmed, "name");
+            return toolName.Length > 0;
+        }
+
+        bool inSection = false;
+        int start = 0;
+        for (int i = 0; i <= text.Length; i = i + 1) {
+            if (i < text.Length && (text[i] & 255) != 10) { continue; }
+            string line = text.Substring(start, i - start).Trim();
+            start = i + 1;
+            if (line.Length == 0 || line.StartsWith("#")) { continue; }
+            if (line.StartsWith("[")) {
+                inSection = true;
+                continue;
+            }
+            if (inSection) { continue; }
+
+            int eq = line.IndexOf("=");
+            if (eq <= 0) { continue; }
+            string key = line.Substring(0, eq).Trim().ToLower();
+            string val = PackageDiscovery.UnquoteManifestValue(line.Substring(eq + 1, line.Length - eq - 1).Trim());
+            if (key == "generator") {
+                toolName = val;
+            } else if (key == "name") {
+                pkgName = val;
+            }
+        }
+        return toolName.Length > 0;
+    }
+
+    private static string UnquoteManifestValue(string raw) {
+        if (raw == null || raw.Length == 0) { return ""; }
+        if (raw.Length >= 2 && (raw[0] & 255) == 34) {
+            int endQuote = raw.IndexOf("\"", 1);
+            if (endQuote > 0) {
+                return raw.Substring(1, endQuote - 1);
+            }
+        }
+        int sp = raw.IndexOf(" ");
+        int hash = raw.IndexOf("#");
+        int cut = raw.Length;
+        if (sp >= 0 && sp < cut) { cut = sp; }
+        if (hash >= 0 && hash < cut) { cut = hash; }
+        return raw.Substring(0, cut).Trim();
+    }
+
+    private static string ExtractJsonStringField(string json, string fieldName) {
+        if (json == null || fieldName == null || fieldName.Length == 0) { return ""; }
+        string pat = "\"" + fieldName + "\"";
+        int idx = json.IndexOf(pat);
+        if (idx < 0) { return ""; }
+        int pos = idx + pat.Length;
+        while (pos < json.Length && ((json[pos] & 255) <= 32 || (json[pos] & 255) == 58)) {
+            pos = pos + 1;
+        }
+        if (pos >= json.Length || (json[pos] & 255) != 34) { return ""; }
+        pos = pos + 1;
+        StringBuilder sb = new StringBuilder();
+        while (pos < json.Length) {
+            int c = json[pos] & 255;
+            if (c == 34) { break; }
+            if (c == 92 && pos + 1 < json.Length) {
+                pos = pos + 1;
+                sb.Append(json.Substring(pos, 1));
+            } else {
+                sb.Append(json.Substring(pos, 1));
+            }
+            pos = pos + 1;
+        }
+        return sb.ToString();
     }
 
     private static void ExpandPackageContainerOrDir(string rawDir, HashSet<string> seen, HashSet<string> seenPkgNames, List<string> roots) {

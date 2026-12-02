@@ -6,118 +6,127 @@ using Zan.Compiler.Sema;
 
 namespace Zan.Compiler.Codegen;
 
-// Partial extension of MirCodegen for stackless async MIR ops, Task.* intrinsics,
+// Partial extension of MirCodegen for stackless async MIR ops, Task intrinsics,
 // and async Main entry-point synchronization.
 public partial class MirCodegen {
-    private bool IsAsyncTaskIntrinsicName(string full) {
-        return full == "System.Task.Delay" ||
-               full == "System.Task.Yield" ||
-               full == "System.Task.FromResult" ||
-               full == "System.Task.Spawn" ||
-               full == "System.Task.IsDone" ||
-               full == "System.Task.CheckCompleted" ||
-               full == "System.Task.HandleToTask" ||
-               full == "System.Task.Release";
-    }
+    private bool TryEmitAsyncTaskIntrinsic(IntrinsicKind kind, int dstLocal, int retTypeId, int argStart, int argLen) {
+        if (!IntrinsicCatalog.IsAsyncTask(kind)) {
+            return false;
+        }
+        switch (kind) {
+            case IntrinsicKind.TaskDelay:
+                if (argLen >= 1) {
+                    int msLocal = this.curFunc.ArgPool[argStart];
+                    nint msVal = this.CoerceValue(this.LoadLocal(msLocal), this.curFunc.Locals[msLocal].TypeId, this.mir.Types.TypeI32);
+                    nint task = this.asyncCg.EmitTaskDelay(this.builder, msVal);
+                    if (dstLocal >= 0) {
+                        this.StoreLocalRaw(dstLocal, task, this.curFunc.Locals[dstLocal].TypeId);
+                    }
+                    return true;
+                }
+                return false;
 
-    private bool TryEmitAsyncTaskIntrinsic(string full, int dstLocal, int retTypeId, int argStart, int argLen) {
-        if (full == "System.Task.Delay" && argLen >= 1) {
-            int msLocal = this.curFunc.ArgPool[argStart];
-            nint msVal = this.CoerceValue(this.LoadLocal(msLocal), this.curFunc.Locals[msLocal].TypeId, this.mir.Types.TypeI32);
-            nint task = this.asyncCg.EmitTaskDelay(this.builder, msVal);
-            if (dstLocal >= 0) {
-                this.StoreLocalRaw(dstLocal, task, this.curFunc.Locals[dstLocal].TypeId);
+            case IntrinsicKind.TaskYield: {
+                nint task = this.asyncCg.EmitTaskYield(this.builder);
+                if (dstLocal >= 0) {
+                    this.StoreLocalRaw(dstLocal, task, this.curFunc.Locals[dstLocal].TypeId);
+                }
+                return true;
             }
-            return true;
-        }
 
-        if (full == "System.Task.Yield") {
-            nint task = this.asyncCg.EmitTaskYield(this.builder);
-            if (dstLocal >= 0) {
-                this.StoreLocalRaw(dstLocal, task, this.curFunc.Locals[dstLocal].TypeId);
-            }
-            return true;
-        }
+            case IntrinsicKind.TaskFromResult:
+                if (argLen >= 1) {
+                    int valLocal = this.curFunc.ArgPool[argStart];
+                    int valTid = this.curFunc.Locals[valLocal].TypeId;
+                    int ptrSize = this.mir.Target != null ? this.mir.Target.PointerSize() : 8;
+                    int valSize = MirGenericBuilder.ComputeTypeSize(this.mir, valTid, ptrSize);
+                    this.EmitArcRetain(valLocal);
+                    nint rawVal = this.LoadLocal(valLocal);
+                    nint task = this.asyncCg.EmitTaskFromResult(this.builder, rawVal, valSize, false);
+                    if (dstLocal >= 0) {
+                        this.StoreLocalRaw(dstLocal, task, this.curFunc.Locals[dstLocal].TypeId);
+                    }
+                    return true;
+                }
+                return false;
 
-        if (full == "System.Task.FromResult" && argLen >= 1) {
-            int valLocal = this.curFunc.ArgPool[argStart];
-            int valTid = this.curFunc.Locals[valLocal].TypeId;
-            int ptrSize = this.mir.Target != null ? this.mir.Target.PointerSize() : 8;
-            int valSize = MirGenericBuilder.ComputeTypeSize(this.mir, valTid, ptrSize);
-            this.EmitArcRetain(valLocal);
-            nint rawVal = this.LoadLocal(valLocal);
-            nint task = this.asyncCg.EmitTaskFromResult(this.builder, rawVal, valSize, false);
-            if (dstLocal >= 0) {
-                this.StoreLocalRaw(dstLocal, task, this.curFunc.Locals[dstLocal].TypeId);
-            }
-            return true;
-        }
+            case IntrinsicKind.TaskSpawn:
+                if (argLen >= 1) {
+                    int taskLocal = this.curFunc.ArgPool[argStart];
+                    nint taskPtr = this.LoadLocal(taskLocal);
+                    nint retTy = 0;
+                    nint retFn = this.rt.GetArcRetain(out retTy);
+                    nint[] rArgs = new nint[1];
+                    rArgs[0] = taskPtr;
+                    this.builder.BuildCall2(retTy, retFn, rArgs, "");
+                    if (dstLocal >= 0) {
+                        nint h64 = this.builder.BuildPtrToInt(taskPtr, this.ctx.Int64Type(), "task.h");
+                        this.StoreLocalRaw(dstLocal, h64, this.curFunc.Locals[dstLocal].TypeId);
+                    }
+                    return true;
+                }
+                return false;
 
-        if (full == "System.Task.Spawn" && argLen >= 1) {
-            int taskLocal = this.curFunc.ArgPool[argStart];
-            nint taskPtr = this.LoadLocal(taskLocal);
-            nint retTy = 0;
-            nint retFn = this.rt.GetArcRetain(out retTy);
-            nint[] rArgs = new nint[1];
-            rArgs[0] = taskPtr;
-            this.builder.BuildCall2(retTy, retFn, rArgs, "");
-            if (dstLocal >= 0) {
-                nint h64 = this.builder.BuildPtrToInt(taskPtr, this.ctx.Int64Type(), "task.h");
-                this.StoreLocalRaw(dstLocal, h64, this.curFunc.Locals[dstLocal].TypeId);
-            }
-            return true;
-        }
+            case IntrinsicKind.TaskIsDone:
+                if (argLen >= 1) {
+                    int hLocal = this.curFunc.ArgPool[argStart];
+                    nint h64 = this.CoerceValue(this.LoadLocal(hLocal), this.curFunc.Locals[hLocal].TypeId, this.mir.Types.TypeI64);
+                    nint taskPtr = this.builder.BuildIntToPtr(h64, this.ctx.PtrType(), "task.p");
+                    nint doneI8 = this.asyncCg.EmitIsTaskCompletedInFunc(this.builder, this.curLlvmFn, taskPtr);
+                    if (dstLocal >= 0) {
+                        nint doneI32 = this.builder.BuildZExt(doneI8, this.ctx.Int32Type(), "done.i32");
+                        this.StoreLocalRaw(dstLocal, doneI32, this.curFunc.Locals[dstLocal].TypeId);
+                    }
+                    return true;
+                }
+                return false;
 
-        if (full == "System.Task.IsDone" && argLen >= 1) {
-            int hLocal = this.curFunc.ArgPool[argStart];
-            nint h64 = this.CoerceValue(this.LoadLocal(hLocal), this.curFunc.Locals[hLocal].TypeId, this.mir.Types.TypeI64);
-            nint taskPtr = this.builder.BuildIntToPtr(h64, this.ctx.PtrType(), "task.p");
-            nint doneI8 = this.asyncCg.EmitIsTaskCompletedInFunc(this.builder, this.curLlvmFn, taskPtr);
-            if (dstLocal >= 0) {
-                nint doneI32 = this.builder.BuildZExt(doneI8, this.ctx.Int32Type(), "done.i32");
-                this.StoreLocalRaw(dstLocal, doneI32, this.curFunc.Locals[dstLocal].TypeId);
-            }
-            return true;
-        }
+            case IntrinsicKind.TaskCheckCompleted:
+                if (argLen >= 1) {
+                    int tLocal = this.curFunc.ArgPool[argStart];
+                    nint taskPtr = this.LoadLocal(tLocal);
+                    nint doneI8 = this.asyncCg.EmitIsTaskCompletedInFunc(this.builder, this.curLlvmFn, taskPtr);
+                    if (dstLocal >= 0) {
+                        this.StoreLocalRaw(dstLocal, doneI8, this.curFunc.Locals[dstLocal].TypeId);
+                    }
+                    return true;
+                }
+                return false;
 
-        if (full == "System.Task.CheckCompleted" && argLen >= 1) {
-            int tLocal = this.curFunc.ArgPool[argStart];
-            nint taskPtr = this.LoadLocal(tLocal);
-            nint doneI8 = this.asyncCg.EmitIsTaskCompletedInFunc(this.builder, this.curLlvmFn, taskPtr);
-            if (dstLocal >= 0) {
-                this.StoreLocalRaw(dstLocal, doneI8, this.curFunc.Locals[dstLocal].TypeId);
-            }
-            return true;
-        }
+            case IntrinsicKind.TaskHandleToTask:
+                if (argLen >= 1) {
+                    int hLocal = this.curFunc.ArgPool[argStart];
+                    nint h64 = this.CoerceValue(this.LoadLocal(hLocal), this.curFunc.Locals[hLocal].TypeId, this.mir.Types.TypeI64);
+                    nint taskPtr = this.builder.BuildIntToPtr(h64, this.ctx.PtrType(), "task.p");
+                    nint retTy = 0;
+                    nint retFn = this.rt.GetArcRetain(out retTy);
+                    nint[] rArgs = new nint[1];
+                    rArgs[0] = taskPtr;
+                    this.builder.BuildCall2(retTy, retFn, rArgs, "");
+                    if (dstLocal >= 0) {
+                        this.StoreLocalRaw(dstLocal, taskPtr, this.curFunc.Locals[dstLocal].TypeId);
+                    }
+                    return true;
+                }
+                return false;
 
-        if (full == "System.Task.HandleToTask" && argLen >= 1) {
-            int hLocal = this.curFunc.ArgPool[argStart];
-            nint h64 = this.CoerceValue(this.LoadLocal(hLocal), this.curFunc.Locals[hLocal].TypeId, this.mir.Types.TypeI64);
-            nint taskPtr = this.builder.BuildIntToPtr(h64, this.ctx.PtrType(), "task.p");
-            nint retTy = 0;
-            nint retFn = this.rt.GetArcRetain(out retTy);
-            nint[] rArgs = new nint[1];
-            rArgs[0] = taskPtr;
-            this.builder.BuildCall2(retTy, retFn, rArgs, "");
-            if (dstLocal >= 0) {
-                this.StoreLocalRaw(dstLocal, taskPtr, this.curFunc.Locals[dstLocal].TypeId);
-            }
-            return true;
-        }
+            case IntrinsicKind.TaskRelease:
+                if (argLen >= 1) {
+                    int hLocal = this.curFunc.ArgPool[argStart];
+                    nint h64 = this.CoerceValue(this.LoadLocal(hLocal), this.curFunc.Locals[hLocal].TypeId, this.mir.Types.TypeI64);
+                    nint taskPtr = this.builder.BuildIntToPtr(h64, this.ctx.PtrType(), "task.p");
+                    nint relTy = 0;
+                    nint relFn = this.rt.GetArcRelease(out relTy);
+                    nint[] rArgs = new nint[1];
+                    rArgs[0] = taskPtr;
+                    this.builder.BuildCall2(relTy, relFn, rArgs, "");
+                    return true;
+                }
+                return false;
 
-        if (full == "System.Task.Release" && argLen >= 1) {
-            int hLocal = this.curFunc.ArgPool[argStart];
-            nint h64 = this.CoerceValue(this.LoadLocal(hLocal), this.curFunc.Locals[hLocal].TypeId, this.mir.Types.TypeI64);
-            nint taskPtr = this.builder.BuildIntToPtr(h64, this.ctx.PtrType(), "task.p");
-            nint relTy = 0;
-            nint relFn = this.rt.GetArcRelease(out relTy);
-            nint[] rArgs = new nint[1];
-            rArgs[0] = taskPtr;
-            this.builder.BuildCall2(relTy, relFn, rArgs, "");
-            return true;
+            default:
+                return false;
         }
-
-        return false;
     }
 
     private void EmitAsyncFrameAllocInst(MirInst inst) {

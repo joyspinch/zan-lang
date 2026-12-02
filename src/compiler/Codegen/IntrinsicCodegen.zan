@@ -7,8 +7,9 @@ using Zan.Compiler.Llvm;
 namespace Zan.Compiler.Codegen;
 
 /// <summary>
-/// Lowers hardware BitOperations, Math (FMA/Sqrt/Abs/Floor/Ceiling/Round), and Simd128
-/// (<4 x i32>, <4 x float>) intrinsic calls directly to LLVM intrinsics and vector IR instructions.
+/// Lowers hardware BitOperations, Math (FMA/Sqrt/Abs/Floor/Ceiling/Round), Hint
+/// (Assume/Likely/Unlikely/Unreachable/Trap/BlackBox), Simd128, Atomics/Volatile, and
+/// Vector128/Vector256/SSE intrinsic calls directly to LLVM intrinsics and IR instructions.
 /// </summary>
 public partial class IntrinsicCodegen {
     private LlvmContext ctx;
@@ -31,76 +32,21 @@ public partial class IntrinsicCodegen {
         this.mir = mir;
     }
 
-    /// <summary>Returns true if symId is an extern BitOperations/Math/Simd128 hardware intrinsic.</summary>
+    /// <summary>Returns true if symId resolves to a hardware/hint intrinsic kind.</summary>
     public bool IsHardwareIntrinsicSym(int symId) {
-        if (symId <= 0 || this.mir == null || this.mir.Symbols == null || this.mir.Interner == null) {
+        if (this.mir == null) {
             return false;
         }
-        Symbol s = this.mir.Symbols.GetSymbol(symId);
-        if (!s.IsValid() || s.Kind != SymbolKind.Method) {
-            return false;
-        }
-        bool isExt = (s.Flags & AstFlags.Extern()) != 0 || (s.ExtraFlags & SymExtraFlags.DllImport()) != 0;
-        if (!isExt) {
-            return false;
-        }
-        string full = s.FullNameId > 0 ? this.mir.Interner.Get(s.FullNameId) : "";
-        return IntrinsicCodegen.IsHardwareIntrinsicName(full);
-    }
-
-    public static bool IsHardwareIntrinsicName(string full) {
-        if (full == null || full.Length == 0) {
-            return false;
-        }
-        return full == "System.Numerics.BitOperations.PopCount" ||
-               full == "System.Numerics.BitOperations.LeadingZeroCount" ||
-               full == "System.Numerics.BitOperations.TrailingZeroCount" ||
-               full == "System.Numerics.BitOperations.RotateLeft" ||
-               full == "System.Numerics.BitOperations.RotateRight" ||
-               full == "System.Numerics.BitOperations.ByteSwap" ||
-               full == "System.Numerics.BitOperations.ReverseEndianness" ||
-               full == "System.Numerics.BitOperations.BitReverse" ||
-               full == "System.Numerics.BitOperations.FunnelShiftLeft" ||
-               full == "System.Numerics.BitOperations.FunnelShiftRight" ||
-               full == "System.Numerics.BitOperations.BigMul" ||
-               full == "System.Numerics.BitOperations.AddWithCarry" ||
-               full == "System.Numerics.BitOperations.SubWithBorrow" ||
-               full == "System.Math.FusedMultiplyAdd" ||
-               full == "System.Math.Sqrt" ||
-               full == "System.Math.Abs" ||
-               full == "System.Math.Floor" ||
-               full == "System.Math.Ceiling" ||
-               full == "System.Math.Round" ||
-               full == "System.MathF.FusedMultiplyAdd" ||
-               full == "System.MathF.Sqrt" ||
-               full == "System.MathF.Abs" ||
-               full == "System.MathF.Floor" ||
-               full == "System.MathF.Ceiling" ||
-               full == "System.MathF.Round" ||
-               full == "System.Numerics.Simd128.AddI32" ||
-               full == "System.Numerics.Simd128.XorI32" ||
-               full == "System.Numerics.Simd128.MulI32" ||
-               full == "System.Numerics.Simd128.DotI32" ||
-               full == "System.Numerics.Simd128.AddF32" ||
-               full == "System.Numerics.Simd128.MulF32" ||
-               full == "System.Numerics.Simd128.DotF32" ||
-               full == "System.Numerics.Simd128.Add4I32" ||
-               full == "System.Numerics.Simd128.Xor4I32" ||
-               full == "System.Numerics.Simd128.Mul4I32" ||
-               full == "System.Numerics.Simd128.Dot4I32" ||
-               full == "System.Numerics.Simd128.Add4F32" ||
-               full == "System.Numerics.Simd128.Mul4F32" ||
-               full == "System.Numerics.Simd128.Dot4F32" ||
-               IntrinsicCodegen.IsVectorIntrinsicName(full) ||
-               IntrinsicCodegen.IsAtomicOrVolatileIntrinsicName(full);
+        IntrinsicKind kind = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, symId);
+        return IntrinsicCatalog.IsHardware(kind);
     }
 
     /// <summary>
-    /// Lowers a hardware intrinsic call. Returns true if handled and writes any non-void result
-    /// into outVal / outTypeId.
+    /// Lowers a hardware or hint intrinsic call dispatched strictly by IntrinsicKind.
+    /// Returns true if handled and writes any non-void result into outVal / outTypeId.
     /// </summary>
     public bool TryEmit(
-        string fullName,
+        IntrinsicKind kind,
         nint[] argVals,
         int[] argTids,
         int retTypeId,
@@ -111,102 +57,208 @@ public partial class IntrinsicCodegen {
         outTypeId = retTypeId;
         int argc = argVals != null ? argVals.Length : 0;
 
-        // ---- BitOperations ----
-        if (fullName == "System.Numerics.BitOperations.PopCount" && argc >= 1) {
-            return this.EmitUnaryIntIntrinsic("llvm.ctpop", argVals[0], argTids[0], retTypeId, out outVal, out outTypeId);
+        if (IntrinsicCatalog.IsAtomicOrVolatile(kind)) {
+            return this.TryEmitAtomicOrVolatileIntrinsic(kind, argVals, argTids, retTypeId, out outVal, out outTypeId);
         }
-        if (fullName == "System.Numerics.BitOperations.LeadingZeroCount" && argc >= 1) {
-            return this.EmitZeroCheckIntIntrinsic("llvm.ctlz", argVals[0], argTids[0], retTypeId, out outVal, out outTypeId);
+        if (IntrinsicCatalog.IsVector(kind)) {
+            return this.TryEmitVectorIntrinsic(kind, argVals, argTids, retTypeId, out outVal, out outTypeId);
         }
-        if (fullName == "System.Numerics.BitOperations.TrailingZeroCount" && argc >= 1) {
-            return this.EmitZeroCheckIntIntrinsic("llvm.cttz", argVals[0], argTids[0], retTypeId, out outVal, out outTypeId);
-        }
-        if (fullName == "System.Numerics.BitOperations.RotateLeft" && argc >= 2) {
-            return this.EmitFunnelShift("llvm.fshl", argVals[0], argVals[0], argVals[1], argTids[0], argTids[1], out outVal, out outTypeId);
-        }
-        if (fullName == "System.Numerics.BitOperations.RotateRight" && argc >= 2) {
-            return this.EmitFunnelShift("llvm.fshr", argVals[0], argVals[0], argVals[1], argTids[0], argTids[1], out outVal, out outTypeId);
-        }
-        if ((fullName == "System.Numerics.BitOperations.ByteSwap" ||
-             fullName == "System.Numerics.BitOperations.ReverseEndianness") && argc >= 1) {
-            return this.EmitUnaryIntIntrinsic("llvm.bswap", argVals[0], argTids[0], argTids[0], out outVal, out outTypeId);
-        }
-        if (fullName == "System.Numerics.BitOperations.BitReverse" && argc >= 1) {
-            return this.EmitUnaryIntIntrinsic("llvm.bitreverse", argVals[0], argTids[0], argTids[0], out outVal, out outTypeId);
-        }
-        if (fullName == "System.Numerics.BitOperations.FunnelShiftLeft" && argc >= 3) {
-            return this.EmitFunnelShift("llvm.fshl", argVals[0], argVals[1], argVals[2], argTids[0], argTids[2], out outVal, out outTypeId);
-        }
-        if (fullName == "System.Numerics.BitOperations.FunnelShiftRight" && argc >= 3) {
-            return this.EmitFunnelShift("llvm.fshr", argVals[0], argVals[1], argVals[2], argTids[0], argTids[2], out outVal, out outTypeId);
-        }
-        if (fullName == "System.Numerics.BitOperations.BigMul" && argc >= 3) {
-            return this.EmitBigMul64(argVals[0], argVals[1], argVals[2], out outVal, out outTypeId);
-        }
-        if (fullName == "System.Numerics.BitOperations.AddWithCarry" && argc >= 4) {
-            return this.EmitAddWithCarry64(argVals[0], argVals[1], argVals[2], argVals[3], out outVal, out outTypeId);
-        }
-        if (fullName == "System.Numerics.BitOperations.SubWithBorrow" && argc >= 4) {
-            return this.EmitSubWithBorrow64(argVals[0], argVals[1], argVals[2], argVals[3], out outVal, out outTypeId);
+        if (IntrinsicCatalog.IsSimdVec(kind)) {
+            return this.TryEmitSimdVecIntrinsic(kind, argVals, argTids, retTypeId, out outVal, out outTypeId);
         }
 
-        // ---- Math / MathF ----
-        if ((fullName == "System.Math.FusedMultiplyAdd" || fullName == "System.MathF.FusedMultiplyAdd") && argc >= 3) {
-            return this.EmitFma(argVals[0], argVals[1], argVals[2], argTids[0], out outVal, out outTypeId);
-        }
-        if ((fullName == "System.Math.Sqrt" || fullName == "System.MathF.Sqrt") && argc >= 1) {
-            return this.EmitUnaryFpIntrinsic("llvm.sqrt", argVals[0], argTids[0], out outVal, out outTypeId);
-        }
-        if ((fullName == "System.Math.Abs" || fullName == "System.MathF.Abs") && argc >= 1) {
-            if (this.mapper.IsFloatType(argTids[0])) {
-                return this.EmitUnaryFpIntrinsic("llvm.fabs", argVals[0], argTids[0], out outVal, out outTypeId);
-            }
-            return this.EmitZeroCheckIntIntrinsic("llvm.abs", argVals[0], argTids[0], argTids[0], out outVal, out outTypeId);
-        }
-        if ((fullName == "System.Math.Floor" || fullName == "System.MathF.Floor") && argc >= 1) {
-            return this.EmitUnaryFpIntrinsic("llvm.floor", argVals[0], argTids[0], out outVal, out outTypeId);
-        }
-        if ((fullName == "System.Math.Ceiling" || fullName == "System.MathF.Ceiling") && argc >= 1) {
-            return this.EmitUnaryFpIntrinsic("llvm.ceil", argVals[0], argTids[0], out outVal, out outTypeId);
-        }
-        if ((fullName == "System.Math.Round" || fullName == "System.MathF.Round") && argc >= 1) {
-            return this.EmitUnaryFpIntrinsic("llvm.round", argVals[0], argTids[0], out outVal, out outTypeId);
-        }
+        switch (kind) {
+            // ---- Hint ----
+            case IntrinsicKind.HintAssume:
+                if (argc >= 1) { return this.EmitHintAssume(argVals[0], argTids[0], out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.HintLikely:
+                if (argc >= 1) { return this.EmitHintExpect(argVals[0], argTids[0], true, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.HintUnlikely:
+                if (argc >= 1) { return this.EmitHintExpect(argVals[0], argTids[0], false, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.HintUnreachable:
+                return this.EmitHintUnreachable(out outVal, out outTypeId);
+            case IntrinsicKind.HintTrap:
+                return this.EmitHintTrap(out outVal, out outTypeId);
+            case IntrinsicKind.HintBlackBox:
+                if (argc >= 1) { return this.EmitHintBlackBox(argVals[0], argTids[0], retTypeId, out outVal, out outTypeId); }
+                return false;
 
-        // ---- Simd128 ----
-        if ((fullName == "System.Numerics.Simd128.Add4I32" || fullName == "System.Numerics.Simd128.AddI32") && argc >= 3) {
-            nint off = argc >= 4 ? argVals[3] : 0;
-            return this.EmitSimd4I32BinOp(0, argVals[0], argVals[1], argVals[2], off, out outVal, out outTypeId);
-        }
-        if ((fullName == "System.Numerics.Simd128.Xor4I32" || fullName == "System.Numerics.Simd128.XorI32") && argc >= 3) {
-            nint off = argc >= 4 ? argVals[3] : 0;
-            return this.EmitSimd4I32BinOp(1, argVals[0], argVals[1], argVals[2], off, out outVal, out outTypeId);
-        }
-        if ((fullName == "System.Numerics.Simd128.Mul4I32" || fullName == "System.Numerics.Simd128.MulI32") && argc >= 3) {
-            nint off = argc >= 4 ? argVals[3] : 0;
-            return this.EmitSimd4I32BinOp(2, argVals[0], argVals[1], argVals[2], off, out outVal, out outTypeId);
-        }
-        if ((fullName == "System.Numerics.Simd128.Dot4I32" || fullName == "System.Numerics.Simd128.DotI32") && argc >= 2) {
-            nint off = argc >= 3 ? argVals[2] : 0;
-            return this.EmitSimd4I32Dot(argVals[0], argVals[1], off, out outVal, out outTypeId);
-        }
-        if ((fullName == "System.Numerics.Simd128.Add4F32" || fullName == "System.Numerics.Simd128.AddF32") && argc >= 3) {
-            nint off = argc >= 4 ? argVals[3] : 0;
-            return this.EmitSimd4F32BinOp(0, argVals[0], argVals[1], argVals[2], off, out outVal, out outTypeId);
-        }
-        if ((fullName == "System.Numerics.Simd128.Mul4F32" || fullName == "System.Numerics.Simd128.MulF32") && argc >= 3) {
-            nint off = argc >= 4 ? argVals[3] : 0;
-            return this.EmitSimd4F32BinOp(1, argVals[0], argVals[1], argVals[2], off, out outVal, out outTypeId);
-        }
-        if ((fullName == "System.Numerics.Simd128.Dot4F32" || fullName == "System.Numerics.Simd128.DotF32") && argc >= 2) {
-            nint off = argc >= 3 ? argVals[2] : 0;
-            return this.EmitSimd4F32Dot(argVals[0], argVals[1], off, out outVal, out outTypeId);
-        }
+            // ---- BitOperations ----
+            case IntrinsicKind.BitOpsPopCount:
+                if (argc >= 1) { return this.EmitUnaryIntIntrinsic("llvm.ctpop", argVals[0], argTids[0], retTypeId, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.BitOpsLzCnt:
+                if (argc >= 1) { return this.EmitZeroCheckIntIntrinsic("llvm.ctlz", argVals[0], argTids[0], retTypeId, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.BitOpsTzCnt:
+                if (argc >= 1) { return this.EmitZeroCheckIntIntrinsic("llvm.cttz", argVals[0], argTids[0], retTypeId, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.BitOpsRotL:
+                if (argc >= 2) { return this.EmitFunnelShift("llvm.fshl", argVals[0], argVals[0], argVals[1], argTids[0], argTids[1], out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.BitOpsRotR:
+                if (argc >= 2) { return this.EmitFunnelShift("llvm.fshr", argVals[0], argVals[0], argVals[1], argTids[0], argTids[1], out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.BitOpsBSwap:
+                if (argc >= 1) { return this.EmitUnaryIntIntrinsic("llvm.bswap", argVals[0], argTids[0], argTids[0], out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.BitOpsBitReverse:
+                if (argc >= 1) { return this.EmitUnaryIntIntrinsic("llvm.bitreverse", argVals[0], argTids[0], argTids[0], out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.BitOpsFshl:
+                if (argc >= 3) { return this.EmitFunnelShift("llvm.fshl", argVals[0], argVals[1], argVals[2], argTids[0], argTids[2], out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.BitOpsFshr:
+                if (argc >= 3) { return this.EmitFunnelShift("llvm.fshr", argVals[0], argVals[1], argVals[2], argTids[0], argTids[2], out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.BitOpsBigMul:
+                if (argc >= 3) { return this.EmitBigMul64(argVals[0], argVals[1], argVals[2], out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.BitOpsAdc:
+                if (argc >= 4) { return this.EmitAddWithCarry64(argVals[0], argVals[1], argVals[2], argVals[3], out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.BitOpsSbb:
+                if (argc >= 4) { return this.EmitSubWithBorrow64(argVals[0], argVals[1], argVals[2], argVals[3], out outVal, out outTypeId); }
+                return false;
 
-        if (this.TryEmitAtomicOrVolatileIntrinsic(fullName, argVals, argTids, retTypeId, out outVal, out outTypeId)) {
+            // ---- Math / MathF ----
+            case IntrinsicKind.MathFma:
+                if (argc >= 3) { return this.EmitFma(argVals[0], argVals[1], argVals[2], argTids[0], out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.MathSqrt:
+                if (argc >= 1) { return this.EmitUnaryFpIntrinsic("llvm.sqrt", argVals[0], argTids[0], out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.MathAbs:
+                if (argc >= 1) {
+                    if (this.mapper.IsFloatType(argTids[0])) {
+                        return this.EmitUnaryFpIntrinsic("llvm.fabs", argVals[0], argTids[0], out outVal, out outTypeId);
+                    }
+                    return this.EmitZeroCheckIntIntrinsic("llvm.abs", argVals[0], argTids[0], argTids[0], out outVal, out outTypeId);
+                }
+                return false;
+            case IntrinsicKind.MathFloor:
+                if (argc >= 1) { return this.EmitUnaryFpIntrinsic("llvm.floor", argVals[0], argTids[0], out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.MathCeiling:
+                if (argc >= 1) { return this.EmitUnaryFpIntrinsic("llvm.ceil", argVals[0], argTids[0], out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.MathRound:
+                if (argc >= 1) { return this.EmitUnaryFpIntrinsic("llvm.round", argVals[0], argTids[0], out outVal, out outTypeId); }
+                return false;
+
+            // ---- Simd128 ----
+            case IntrinsicKind.Simd128AddI32:
+                if (argc >= 3) { return this.EmitSimd4I32BinOp(0, argVals[0], argVals[1], argVals[2], argc >= 4 ? argVals[3] : 0, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.Simd128XorI32:
+                if (argc >= 3) { return this.EmitSimd4I32BinOp(1, argVals[0], argVals[1], argVals[2], argc >= 4 ? argVals[3] : 0, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.Simd128MulI32:
+                if (argc >= 3) { return this.EmitSimd4I32BinOp(2, argVals[0], argVals[1], argVals[2], argc >= 4 ? argVals[3] : 0, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.Simd128DotI32:
+                if (argc >= 2) { return this.EmitSimd4I32Dot(argVals[0], argVals[1], argc >= 3 ? argVals[2] : 0, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.Simd128AddF32:
+                if (argc >= 3) { return this.EmitSimd4F32BinOp(0, argVals[0], argVals[1], argVals[2], argc >= 4 ? argVals[3] : 0, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.Simd128MulF32:
+                if (argc >= 3) { return this.EmitSimd4F32BinOp(1, argVals[0], argVals[1], argVals[2], argc >= 4 ? argVals[3] : 0, out outVal, out outTypeId); }
+                return false;
+            case IntrinsicKind.Simd128DotF32:
+                if (argc >= 2) { return this.EmitSimd4F32Dot(argVals[0], argVals[1], argc >= 3 ? argVals[2] : 0, out outVal, out outTypeId); }
+                return false;
+
+            default:
+                return false;
+        }
+    }
+
+    // ---- Hint LLVM IR Lowering ----
+
+    private nint EnsureHintI1(nint val, int tid) {
+        nint ty = this.mapper.MapType(tid);
+        return this.builder.BuildICmp(LlvmIntPredicate.Ne, val, this.ctx.ConstNull(ty), "hint.i1");
+    }
+
+    private bool EmitHintAssume(nint condVal, int condTid, out nint outVal, out int outTypeId) {
+        outVal = 0;
+        outTypeId = this.mir.Types.TypeVoid;
+        nint condI1 = this.EnsureHintI1(condVal, condTid);
+        nint[] ov = new nint[0];
+        nint fnTy = 0;
+        nint fn = this.mod.GetIntrinsic("llvm.assume", ov, out fnTy);
+        if (fn != 0 && fnTy != 0) {
+            nint[] args = new nint[1];
+            args[0] = condI1;
+            this.builder.BuildCall2(fnTy, fn, args, "");
+        }
+        return true;
+    }
+
+    private bool EmitHintExpect(nint condVal, int condTid, bool expectedTrue, out nint outVal, out int outTypeId) {
+        outTypeId = this.mir.Types.TypeBool;
+        nint condI1 = this.EnsureHintI1(condVal, condTid);
+        nint i1Ty = this.ctx.Int1Type();
+        nint[] ov = new nint[1];
+        ov[0] = i1Ty;
+        nint fnTy = 0;
+        nint fn = this.mod.GetIntrinsic("llvm.expect", ov, out fnTy);
+        nint resI1 = condI1;
+        if (fn != 0 && fnTy != 0) {
+            nint[] args = new nint[2];
+            args[0] = condI1;
+            args[1] = this.ctx.ConstInt(i1Ty, expectedTrue ? 1UL : 0UL, false);
+            resI1 = this.builder.BuildCall2(fnTy, fn, args, expectedTrue ? "hint.likely" : "hint.unlikely");
+        }
+        outVal = this.builder.BuildZExt(resI1, this.ctx.Int8Type(), "hint.b8");
+        return true;
+    }
+
+    private bool EmitHintUnreachable(out nint outVal, out int outTypeId) {
+        outVal = 0;
+        outTypeId = this.mir.Types.TypeVoid;
+        this.builder.BuildUnreachable();
+        return true;
+    }
+
+    private bool EmitHintTrap(out nint outVal, out int outTypeId) {
+        outVal = 0;
+        outTypeId = this.mir.Types.TypeVoid;
+        nint[] ov = new nint[0];
+        nint fnTy = 0;
+        nint fn = this.mod.GetIntrinsic("llvm.trap", ov, out fnTy);
+        if (fn != 0 && fnTy != 0) {
+            nint[] args = new nint[0];
+            this.builder.BuildCall2(fnTy, fn, args, "");
+        }
+        return true;
+    }
+
+    private bool EmitHintBlackBox(nint val, int valTid, int retTypeId, out nint outVal, out int outTypeId) {
+        int effTid = valTid > 0 ? valTid : retTypeId;
+        outTypeId = effTid;
+        if (effTid <= 0 || effTid == this.mir.Types.TypeVoid) {
+            outVal = 0;
             return true;
         }
-        return this.TryEmitVectorIntrinsic(fullName, argVals, argTids, retTypeId, out outVal, out outTypeId);
+        nint valTy = this.mapper.MapType(effTid);
+        if (valTy == 0 || valTy == this.ctx.VoidType()) {
+            outVal = val;
+            return true;
+        }
+        // Volatile entry-block stack-slot round-trip acts as a portable optimization barrier
+        // across all LLVM targets without growing the stack inside loops.
+        nint slot = this.builder.BuildEntryAlloca(valTy, "hint.bb");
+        nint st = this.builder.BuildStore(val, slot);
+        this.builder.SetVolatile(st, true);
+        nint ld = this.builder.BuildLoad2(valTy, slot, "hint.bb.v");
+        this.builder.SetVolatile(ld, true);
+        outVal = ld;
+        return true;
     }
 
     private bool EmitUnaryIntIntrinsic(

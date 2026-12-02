@@ -1,0 +1,921 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Driver;
+
+/// <summary>
+/// Exports AST declarations metadata JSON (matching Stage-0 zan_genmeta_export_files)
+/// and executes package-declared compile-time source generators, parsing any generated
+/// .zan units back into the active AstArena before semantic binding.
+/// </summary>
+public class PackageGeneratorRunner {
+    /// <summary>
+    /// Runs all active package generators against the parsed compilation units, appending
+    /// generated units to unitRoots. Returns false if a generator fails or cannot be staged.
+    /// </summary>
+    public static bool RunAll(
+        List<PackageGeneratorEntry> generators,
+        AstArena arena,
+        StringInterner interner,
+        SourceMap sourceMap,
+        DiagEngine diag,
+        TargetSpec target,
+        CompileOptions opts,
+        Parser parser,
+        List<int> unitRoots,
+        bool logVerbose
+    ) {
+        if (generators == null || generators.Count == 0) { return true; }
+
+        string stdlibDir = PackageDiscovery.FindStdlibDir();
+        string metaJson = PackageGeneratorRunner.ExportDeclarationsJson(
+            arena,
+            interner,
+            sourceMap,
+            unitRoots,
+            generators,
+            stdlibDir
+        );
+
+        string anchor = (opts != null && opts.OutputPath != null && opts.OutputPath.Length > 0)
+            ? opts.OutputPath
+            : ((opts != null && opts.InputFiles != null && opts.InputFiles.Count > 0) ? opts.InputFiles[0] : "a.zan");
+        string workDir = PackageGeneratorRunner.CreateGenWorkDir(anchor);
+        if (workDir.Length == 0) {
+            diag.Error("D0010", "cannot prepare package generator staging directory", SourceSpan.Invalid());
+            return false;
+        }
+
+        string metaPath = workDir + "/declarations.json";
+        bool ok = true;
+        List<string> tempFiles = new List<string>();
+        tempFiles.Add(metaPath);
+
+        try {
+            File.WriteAllText(metaPath, metaJson);
+            if (!File.Exists(metaPath)) {
+                diag.Error("D0010", "cannot write package generator metadata '" + metaPath + "'", SourceSpan.Invalid());
+                ok = false;
+            }
+
+            for (int gIdx = 0; ok && gIdx < generators.Count; gIdx = gIdx + 1) {
+                PackageGeneratorEntry entry = generators[gIdx];
+                string toolPath = PackageGeneratorRunner.ResolveGeneratorExecutable(entry.ToolName, entry.PackageDir);
+                string genOutPath = workDir + "/gen-" + Convert.ToString(gIdx) + ".zan";
+                tempFiles.Add(genOutPath);
+
+                if (logVerbose) {
+                    Console.WriteLine("[pkg-gen] running " + entry.PackageName + " generator: " + toolPath);
+                }
+
+                List<string> args = new List<string>();
+                args.Add("--generate");
+                args.Add("auto");
+                args.Add(metaPath);
+                args.Add(genOutPath);
+
+                int rc = Process.RunWithStandardStreams(toolPath, args);
+                if (rc < 0) {
+                    diag.Error(
+                        "D0010",
+                        "cannot find generator '" + entry.ToolName + "' declared by package '" + entry.PackageName + "'",
+                        SourceSpan.Invalid()
+                    );
+                    ok = false;
+                    break;
+                }
+                if (rc != 0) {
+                    diag.Error(
+                        "D0011",
+                        "generator '" + entry.ToolName + "' for package '" + entry.PackageName + "' failed (exit " + Convert.ToString(rc) + ")",
+                        SourceSpan.Invalid()
+                    );
+                    ok = false;
+                    break;
+                }
+
+                if (!File.Exists(genOutPath)) { continue; }
+                string genSrc = File.ReadAllText(genOutPath);
+                if (File.Exists(genOutPath)) { File.Delete(genOutPath); }
+
+                if (!PackageGeneratorRunner.HasNonWhitespace(genSrc)) { continue; }
+
+                string label = entry.PackageName + ".generated.zan";
+                int fileId = sourceMap.AddFile(label, genSrc);
+                Lexer lexer = new Lexer(fileId, genSrc, interner, diag, target);
+                if (opts != null && opts.Defines != null) {
+                    for (int d = 0; d < opts.Defines.Count; d = d + 1) {
+                        lexer.Define(opts.Defines[d]);
+                    }
+                }
+                List<Token> tokens = lexer.Tokenize();
+                int unitId = parser.ParseUnit(fileId, tokens);
+                unitRoots.Add(unitId);
+                if (diag.HasErrors()) {
+                    ok = false;
+                    break;
+                }
+            }
+        } finally {
+            for (int i = 0; i < tempFiles.Count; i = i + 1) {
+                if (File.Exists(tempFiles[i])) {
+                    File.Delete(tempFiles[i]);
+                }
+            }
+            if (Directory.Exists(workDir)) {
+                Directory.Delete(workDir);
+            }
+        }
+
+        return ok;
+    }
+
+    /// <summary>Exports parsed AST units into the Stage-0 declarations.json schema.</summary>
+    public static string ExportDeclarationsJson(
+        AstArena arena,
+        StringInterner interner,
+        SourceMap sourceMap,
+        List<int> unitRoots,
+        List<PackageGeneratorEntry> generators,
+        string stdlibDir
+    ) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("{\"version\":1,\"files\":[");
+        int fileCount = sourceMap != null ? sourceMap.FileCount() : 0;
+        for (int i = 0; i < fileCount; i = i + 1) {
+            if (i > 0) { sb.Append(","); }
+            SourceFile sf = sourceMap.GetFile(i);
+            DiagnosticRenderer.AppendJsonStr(sb, sf != null ? sf.Path : "");
+        }
+        sb.Append("],\"classes\":[");
+
+        bool firstType = true;
+        if (unitRoots != null && arena != null) {
+            for (int i = 0; i < unitRoots.Count; i = i + 1) {
+                int uid = unitRoots[i];
+                if (uid < 0 || uid >= arena.NodeCount()) { continue; }
+                AstNode unit = arena.GetNode(uid);
+                string currentNs = "";
+                for (int c = 0; c < unit.ListLen; c = c + 1) {
+                    int childId = arena.GetChild(uid, c);
+                    AstNode cn = arena.GetNode(childId);
+                    if (cn.Kind == AstKind.Namespace) {
+                        string nsName = interner.Get(cn.NameId);
+                        if ((cn.Flags & AstFlags.FileScoped()) != 0) {
+                            currentNs = nsName;
+                        } else {
+                            string nestedNs = currentNs.Length > 0 ? (currentNs + "." + nsName) : nsName;
+                            PackageGeneratorRunner.ExportNamespaceItems(
+                                sb, arena, interner, sourceMap, childId, nestedNs, generators, stdlibDir, ref firstType
+                            );
+                        }
+                    } else {
+                        PackageGeneratorRunner.ExportDecl(
+                            sb, arena, interner, sourceMap, childId, currentNs, generators, stdlibDir, ref firstType
+                        );
+                    }
+                }
+            }
+        }
+
+        sb.Append("],\"calls\":[]}");
+        return sb.ToString();
+    }
+
+    private static void ExportNamespaceItems(
+        StringBuilder sb,
+        AstArena arena,
+        StringInterner interner,
+        SourceMap sourceMap,
+        int nsNodeId,
+        string currentNs,
+        List<PackageGeneratorEntry> generators,
+        string stdlibDir,
+        ref bool firstType
+    ) {
+        AstNode nsNode = arena.GetNode(nsNodeId);
+        for (int i = 0; i < nsNode.ListLen; i = i + 1) {
+            int childId = arena.GetChild(nsNodeId, i);
+            AstNode cn = arena.GetNode(childId);
+            if (cn.Kind == AstKind.Namespace) {
+                string sub = interner.Get(cn.NameId);
+                string nextNs = currentNs.Length > 0 ? (currentNs + "." + sub) : sub;
+                PackageGeneratorRunner.ExportNamespaceItems(
+                    sb, arena, interner, sourceMap, childId, nextNs, generators, stdlibDir, ref firstType
+                );
+            } else {
+                PackageGeneratorRunner.ExportDecl(
+                    sb, arena, interner, sourceMap, childId, currentNs, generators, stdlibDir, ref firstType
+                );
+            }
+        }
+    }
+
+    private static void ExportDecl(
+        StringBuilder sb,
+        AstArena arena,
+        StringInterner interner,
+        SourceMap sourceMap,
+        int declId,
+        string currentNs,
+        List<PackageGeneratorEntry> generators,
+        string stdlibDir,
+        ref bool firstType
+    ) {
+        if (declId < 0 || declId >= arena.NodeCount()) { return; }
+        AstNode decl = arena.GetNode(declId);
+        if (decl.Kind == AstKind.EnumDecl) {
+            if (!firstType) { sb.Append(","); }
+            firstType = false;
+            PackageGeneratorRunner.AppendEnumJson(sb, arena, interner, declId, currentNs);
+            return;
+        }
+        if (decl.Kind != AstKind.ClassDecl && decl.Kind != AstKind.StructDecl && decl.Kind != AstKind.InterfaceDecl) {
+            return;
+        }
+
+        if (!firstType) { sb.Append(","); }
+        firstType = false;
+
+        string typeName = interner.Get(decl.NameId);
+        string kindStr = decl.Kind == AstKind.ClassDecl ? "class"
+            : (decl.Kind == AstKind.StructDecl ? "struct" : "interface");
+
+        SourceFile sf = sourceMap != null ? sourceMap.GetFile(decl.Span.FileId) : null;
+        string filePath = sf != null ? sf.Path : "";
+        bool isFromStdlib = PackageGeneratorRunner.IsStdlibPath(filePath, stdlibDir);
+        bool isFromPackage = !isFromStdlib && PackageGeneratorRunner.IsPackagePath(filePath, generators);
+        SourceLineCol lc = sourceMap != null ? sourceMap.ResolveSpan(decl.Span) : new SourceLineCol(0, 0);
+
+        sb.Append("{\"name\":"); DiagnosticRenderer.AppendJsonStr(sb, typeName);
+        sb.Append(",\"ns\":"); DiagnosticRenderer.AppendJsonStr(sb, currentNs);
+        sb.Append(",\"kind\":"); DiagnosticRenderer.AppendJsonStr(sb, kindStr);
+        sb.Append(",\"abstract\":"); sb.Append((decl.Flags & AstFlags.Abstract()) != 0 ? "true" : "false");
+
+        int tpCount = decl.A >= 0 ? arena.ChildCount(decl.A) : 0;
+        sb.Append(",\"generic\":"); sb.Append(tpCount > 0 ? "true" : "false");
+        if (tpCount > 0) {
+            sb.Append(",\"type_params\":[");
+            for (int i = 0; i < tpCount; i = i + 1) {
+                if (i > 0) { sb.Append(","); }
+                AstNode tp = arena.GetNode(arena.GetChild(decl.A, i));
+                DiagnosticRenderer.AppendJsonStr(sb, interner.Get(tp.NameId));
+            }
+            sb.Append("]");
+        }
+
+        sb.Append(",\"from_package\":"); sb.Append(isFromPackage ? "true" : "false");
+        sb.Append(",\"from_stdlib\":"); sb.Append(isFromStdlib ? "true" : "false");
+        sb.Append(",\"file\":"); sb.Append(Convert.ToString(decl.Span.FileId));
+        sb.Append(",\"line\":"); sb.Append(Convert.ToString(lc.Line));
+
+        sb.Append(",\"bases\":[");
+        if (decl.B >= 0) {
+            int bCount = arena.ChildCount(decl.B);
+            for (int i = 0; i < bCount; i = i + 1) {
+                if (i > 0) { sb.Append(","); }
+                DiagnosticRenderer.AppendJsonStr(sb, PackageGeneratorRunner.FormatType(arena, interner, arena.GetChild(decl.B, i)));
+            }
+        }
+        sb.Append("],\"attrs\":");
+        PackageGeneratorRunner.AppendAttrListJson(sb, arena, interner, decl.C);
+
+        List<int> fieldIds = new List<int>();
+        List<int> methodIds = new List<int>();
+        List<int> propIds = new List<int>();
+        List<int> ctorIds = new List<int>();
+        List<int> nestedIds = new List<int>();
+
+        for (int i = 0; i < decl.ListLen; i = i + 1) {
+            int mid = arena.GetChild(declId, i);
+            AstNode m = arena.GetNode(mid);
+            if (m.Kind == AstKind.FieldDecl) {
+                fieldIds.Add(mid);
+            } else if (m.Kind == AstKind.MethodDecl) {
+                methodIds.Add(mid);
+            } else if (m.Kind == AstKind.CtorDecl) {
+                methodIds.Add(mid);
+                ctorIds.Add(mid);
+            } else if (m.Kind == AstKind.PropertyDecl) {
+                propIds.Add(mid);
+            } else if (m.Kind == AstKind.ClassDecl || m.Kind == AstKind.StructDecl ||
+                       m.Kind == AstKind.InterfaceDecl || m.Kind == AstKind.EnumDecl) {
+                nestedIds.Add(mid);
+            }
+        }
+
+        sb.Append(",\"fields\":[");
+        for (int i = 0; i < fieldIds.Count; i = i + 1) {
+            if (i > 0) { sb.Append(","); }
+            PackageGeneratorRunner.AppendFieldJson(sb, arena, interner, sourceMap, fieldIds[i]);
+        }
+        sb.Append("],\"methods\":[");
+        for (int i = 0; i < methodIds.Count; i = i + 1) {
+            if (i > 0) { sb.Append(","); }
+            PackageGeneratorRunner.AppendMethodJson(sb, arena, interner, sourceMap, methodIds[i]);
+        }
+        sb.Append("],\"props\":[");
+        for (int i = 0; i < propIds.Count; i = i + 1) {
+            if (i > 0) { sb.Append(","); }
+            PackageGeneratorRunner.AppendPropertyJson(sb, arena, interner, propIds[i]);
+        }
+        sb.Append("],\"ctors\":[");
+        for (int i = 0; i < ctorIds.Count; i = i + 1) {
+            if (i > 0) { sb.Append(","); }
+            PackageGeneratorRunner.AppendCtorSummaryJson(sb, arena, interner, ctorIds[i]);
+        }
+        sb.Append("]}");
+
+        string nestedOwnerNs = currentNs.Length > 0 ? (currentNs + "." + typeName) : typeName;
+        for (int i = 0; i < nestedIds.Count; i = i + 1) {
+            PackageGeneratorRunner.ExportDecl(
+                sb, arena, interner, sourceMap, nestedIds[i], nestedOwnerNs, generators, stdlibDir, ref firstType
+            );
+        }
+    }
+
+    private static void AppendEnumJson(
+        StringBuilder sb,
+        AstArena arena,
+        StringInterner interner,
+        int declId,
+        string currentNs
+    ) {
+        AstNode decl = arena.GetNode(declId);
+        sb.Append("{\"name\":"); DiagnosticRenderer.AppendJsonStr(sb, interner.Get(decl.NameId));
+        sb.Append(",\"ns\":"); DiagnosticRenderer.AppendJsonStr(sb, currentNs);
+        sb.Append(",\"kind\":\"enum\",\"members\":[");
+        bool firstMem = true;
+        for (int i = 0; i < decl.ListLen; i = i + 1) {
+            int mid = arena.GetChild(declId, i);
+            AstNode em = arena.GetNode(mid);
+            if (em.Kind != AstKind.EnumMember) { continue; }
+            if (!firstMem) { sb.Append(","); }
+            firstMem = false;
+            sb.Append("{\"name\":"); DiagnosticRenderer.AppendJsonStr(sb, interner.Get(em.NameId));
+            if (em.A >= 0) {
+                AstNode valNode = arena.GetNode(em.A);
+                if (valNode.Kind == AstKind.LitInt) {
+                    sb.Append(",\"value\":"); sb.Append(Convert.ToString(valNode.IntVal));
+                }
+            }
+            sb.Append("}");
+        }
+        sb.Append("]}");
+    }
+
+    private static void AppendFieldJson(
+        StringBuilder sb,
+        AstArena arena,
+        StringInterner interner,
+        SourceMap sourceMap,
+        int fieldId
+    ) {
+        AstNode f = arena.GetNode(fieldId);
+        SourceLineCol lc = sourceMap != null ? sourceMap.ResolveSpan(f.Span) : new SourceLineCol(0, 0);
+        sb.Append("{\"name\":"); DiagnosticRenderer.AppendJsonStr(sb, interner.Get(f.NameId));
+        sb.Append(",\"static\":"); sb.Append((f.Flags & AstFlags.Static()) != 0 ? "true" : "false");
+        sb.Append(",\"private\":"); sb.Append((f.Flags & AstFlags.Private()) != 0 ? "true" : "false");
+        sb.Append(",\"protected\":"); sb.Append((f.Flags & AstFlags.Protected()) != 0 ? "true" : "false");
+        sb.Append(",\"file\":"); sb.Append(Convert.ToString(f.Span.FileId));
+        sb.Append(",\"line\":"); sb.Append(Convert.ToString(lc.Line));
+        sb.Append(",\"col\":"); sb.Append(Convert.ToString(lc.Column));
+        sb.Append(",\"type\":"); DiagnosticRenderer.AppendJsonStr(sb, PackageGeneratorRunner.FormatType(arena, interner, f.A));
+        sb.Append(",\"attrs\":"); PackageGeneratorRunner.AppendAttrListJson(sb, arena, interner, f.C);
+        sb.Append("}");
+    }
+
+    private static void AppendMethodJson(
+        StringBuilder sb,
+        AstArena arena,
+        StringInterner interner,
+        SourceMap sourceMap,
+        int methodId
+    ) {
+        AstNode m = arena.GetNode(methodId);
+        bool isCtor = m.Kind == AstKind.CtorDecl;
+        SourceLineCol lc = sourceMap != null ? sourceMap.ResolveSpan(m.Span) : new SourceLineCol(0, 0);
+
+        sb.Append("{\"name\":"); DiagnosticRenderer.AppendJsonStr(sb, interner.Get(m.NameId));
+        sb.Append(",\"ctor\":"); sb.Append(isCtor ? "true" : "false");
+        sb.Append(",\"static\":"); sb.Append((m.Flags & AstFlags.Static()) != 0 ? "true" : "false");
+        sb.Append(",\"async\":"); sb.Append((m.Flags & AstFlags.Async()) != 0 ? "true" : "false");
+        sb.Append(",\"private\":"); sb.Append((m.Flags & AstFlags.Private()) != 0 ? "true" : "false");
+        sb.Append(",\"protected\":"); sb.Append((m.Flags & AstFlags.Protected()) != 0 ? "true" : "false");
+        sb.Append(",\"virtual\":"); sb.Append((m.Flags & AstFlags.Virtual()) != 0 ? "true" : "false");
+        sb.Append(",\"override\":"); sb.Append((m.Flags & AstFlags.Override()) != 0 ? "true" : "false");
+        sb.Append(",\"abstract\":"); sb.Append((m.Flags & AstFlags.Abstract()) != 0 ? "true" : "false");
+
+        if (!isCtor && m.A >= 0) {
+            sb.Append(",\"ret\":"); DiagnosticRenderer.AppendJsonStr(sb, PackageGeneratorRunner.FormatType(arena, interner, m.A));
+        }
+        if (!isCtor && m.C >= 0 && arena.ChildCount(m.C) > 0) {
+            int mtpCount = arena.ChildCount(m.C);
+            sb.Append(",\"type_params\":[");
+            for (int i = 0; i < mtpCount; i = i + 1) {
+                if (i > 0) { sb.Append(","); }
+                AstNode tp = arena.GetNode(arena.GetChild(m.C, i));
+                DiagnosticRenderer.AppendJsonStr(sb, interner.Get(tp.NameId));
+            }
+            sb.Append("]");
+        }
+
+        sb.Append(",\"file\":"); sb.Append(Convert.ToString(m.Span.FileId));
+        sb.Append(",\"line\":"); sb.Append(Convert.ToString(lc.Line));
+        sb.Append(",\"params\":[");
+        PackageGeneratorRunner.AppendParamsJson(sb, arena, interner, methodId, true);
+        sb.Append("],\"attrs\":");
+        PackageGeneratorRunner.AppendAttrListJson(sb, arena, interner, m.D);
+
+        if (m.B >= 0) {
+            sb.Append(",\"body_expressions\":[");
+            bool firstExpr = true;
+            PackageGeneratorRunner.CollectBodyExpressions(sb, arena, interner, m.B, ref firstExpr);
+            sb.Append("]");
+        }
+        sb.Append("}");
+    }
+
+    private static void AppendParamsJson(
+        StringBuilder sb,
+        AstArena arena,
+        StringInterner interner,
+        int ownerNodeId,
+        bool includeByRef
+    ) {
+        AstNode owner = arena.GetNode(ownerNodeId);
+        bool first = true;
+        for (int i = 0; i < owner.ListLen; i = i + 1) {
+            int pid = arena.GetChild(ownerNodeId, i);
+            AstNode p = arena.GetNode(pid);
+            if (p.Kind != AstKind.ParamDecl) { continue; }
+            if (!first) { sb.Append(","); }
+            first = false;
+            sb.Append("{\"name\":"); DiagnosticRenderer.AppendJsonStr(sb, interner.Get(p.NameId));
+            sb.Append(",\"type\":"); DiagnosticRenderer.AppendJsonStr(sb, PackageGeneratorRunner.FormatType(arena, interner, p.A));
+            if (includeByRef) {
+                int byRef = 0;
+                if ((p.Flags & AstFlags.Ref()) != 0) { byRef = 1; }
+                else if ((p.Flags & AstFlags.Out()) != 0) { byRef = 2; }
+                else if ((p.Flags & AstFlags.In()) != 0) { byRef = 3; }
+                if (byRef != 0) {
+                    sb.Append(",\"by_ref\":"); sb.Append(Convert.ToString(byRef));
+                }
+            }
+            if (p.B >= 0) {
+                sb.Append(",\"def\":");
+                PackageGeneratorRunner.AppendExprJson(sb, arena, interner, p.B);
+            }
+            sb.Append("}");
+        }
+    }
+
+    private static void AppendCtorSummaryJson(
+        StringBuilder sb,
+        AstArena arena,
+        StringInterner interner,
+        int ctorId
+    ) {
+        AstNode c = arena.GetNode(ctorId);
+        sb.Append("{\"params\":[");
+        PackageGeneratorRunner.AppendParamsJson(sb, arena, interner, ctorId, false);
+        sb.Append("],\"assigns\":[");
+        bool firstAssign = true;
+        if (c.B >= 0) {
+            AstNode body = arena.GetNode(c.B);
+            if (body.Kind == AstKind.Block) {
+                for (int i = 0; i < body.ListLen; i = i + 1) {
+                    int sid = arena.GetChild(c.B, i);
+                    AstNode st = arena.GetNode(sid);
+                    if (st.Kind != AstKind.ExprStmt || st.A < 0) { continue; }
+                    AstNode ex = arena.GetNode(st.A);
+                    if (ex.Kind != AstKind.Assign || ex.A < 0 || ex.B < 0) { continue; }
+                    string propName = "";
+                    AstNode lhs = arena.GetNode(ex.A);
+                    if (lhs.Kind == AstKind.Ident) {
+                        propName = interner.Get(lhs.NameId);
+                    } else if (lhs.Kind == AstKind.MemberAccess && lhs.A >= 0) {
+                        AstNode obj = arena.GetNode(lhs.A);
+                        if (obj.Kind == AstKind.ThisExpr || (obj.Kind == AstKind.Ident && interner.Get(obj.NameId) == "this")) {
+                            propName = interner.Get(lhs.NameId);
+                        }
+                    }
+                    AstNode rhs = arena.GetNode(ex.B);
+                    string paramName = rhs.Kind == AstKind.Ident ? interner.Get(rhs.NameId) : "";
+                    if (propName.Length > 0 && paramName.Length > 0) {
+                        if (!firstAssign) { sb.Append(","); }
+                        firstAssign = false;
+                        sb.Append("{\"prop\":"); DiagnosticRenderer.AppendJsonStr(sb, propName);
+                        sb.Append(",\"param\":"); DiagnosticRenderer.AppendJsonStr(sb, paramName);
+                        sb.Append("}");
+                    }
+                }
+            }
+        }
+        sb.Append("]}");
+    }
+
+    private static void AppendPropertyJson(
+        StringBuilder sb,
+        AstArena arena,
+        StringInterner interner,
+        int propId
+    ) {
+        AstNode p = arena.GetNode(propId);
+        sb.Append("{\"name\":"); DiagnosticRenderer.AppendJsonStr(sb, interner.Get(p.NameId));
+        sb.Append(",\"type\":"); DiagnosticRenderer.AppendJsonStr(sb, PackageGeneratorRunner.FormatType(arena, interner, p.A));
+        sb.Append(",\"static\":"); sb.Append((p.Flags & AstFlags.Static()) != 0 ? "true" : "false");
+        sb.Append(",\"get\":"); sb.Append(p.B >= 0 ? "true" : "false");
+        sb.Append(",\"set\":"); sb.Append(p.C >= 0 ? "true" : "false");
+        if (p.D >= 0) {
+            sb.Append(",\"init\":");
+            PackageGeneratorRunner.AppendExprJson(sb, arena, interner, p.D);
+        }
+        int attrNodeId = -1;
+        if (p.ListLen > 0) {
+            int firstChild = arena.GetChild(propId, 0);
+            if (firstChild >= 0 && arena.GetNode(firstChild).Kind == AstKind.NodeList) {
+                attrNodeId = firstChild;
+            }
+        }
+        sb.Append(",\"attrs\":");
+        PackageGeneratorRunner.AppendAttrListJson(sb, arena, interner, attrNodeId);
+        sb.Append("}");
+    }
+
+    private static void AppendAttrListJson(
+        StringBuilder sb,
+        AstArena arena,
+        StringInterner interner,
+        int attrListId
+    ) {
+        sb.Append("[");
+        if (attrListId >= 0 && attrListId < arena.NodeCount()) {
+            AstNode list = arena.GetNode(attrListId);
+            for (int i = 0; i < list.ListLen; i = i + 1) {
+                if (i > 0) { sb.Append(","); }
+                int aid = arena.GetChild(attrListId, i);
+                AstNode an = arena.GetNode(aid);
+                if (an.Kind == AstKind.AttrNode) {
+                    sb.Append("{\"name\":"); DiagnosticRenderer.AppendJsonStr(sb, interner.Get(an.NameId));
+                    sb.Append(",\"args\":[");
+                    for (int j = 0; j < an.ListLen; j = j + 1) {
+                        if (j > 0) { sb.Append(","); }
+                        PackageGeneratorRunner.AppendExprJson(sb, arena, interner, arena.GetChild(aid, j));
+                    }
+                    sb.Append("]}");
+                } else {
+                    sb.Append("{\"name\":\"?\",\"args\":[]}");
+                }
+            }
+        }
+        sb.Append("]");
+    }
+
+    private static void CollectBodyExpressions(
+        StringBuilder sb,
+        AstArena arena,
+        StringInterner interner,
+        int nodeId,
+        ref bool firstExpr
+    ) {
+        if (nodeId < 0 || nodeId >= arena.NodeCount()) { return; }
+        AstNode n = arena.GetNode(nodeId);
+        if (n.Kind == AstKind.Call) {
+            if (!firstExpr) { sb.Append(","); }
+            firstExpr = false;
+            PackageGeneratorRunner.AppendExprJson(sb, arena, interner, nodeId);
+        } else if (n.Kind == AstKind.TypeOf) {
+            if (!firstExpr) { sb.Append(","); }
+            firstExpr = false;
+            sb.Append("{\"k\":\"typeof\",\"t\":");
+            DiagnosticRenderer.AppendJsonStr(sb, PackageGeneratorRunner.FormatType(arena, interner, n.A));
+            sb.Append("}");
+        }
+
+        if (n.A >= 0 && n.Kind != AstKind.Unit) {
+            PackageGeneratorRunner.CollectBodyExpressions(sb, arena, interner, n.A, ref firstExpr);
+        }
+        if (n.B >= 0) {
+            PackageGeneratorRunner.CollectBodyExpressions(sb, arena, interner, n.B, ref firstExpr);
+        }
+        if (n.C >= 0) {
+            PackageGeneratorRunner.CollectBodyExpressions(sb, arena, interner, n.C, ref firstExpr);
+        }
+        if (n.D >= 0) {
+            PackageGeneratorRunner.CollectBodyExpressions(sb, arena, interner, n.D, ref firstExpr);
+        }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            PackageGeneratorRunner.CollectBodyExpressions(sb, arena, interner, arena.GetChild(nodeId, i), ref firstExpr);
+        }
+    }
+
+    private static void AppendExprJson(
+        StringBuilder sb,
+        AstArena arena,
+        StringInterner interner,
+        int exprId
+    ) {
+        if (exprId < 0 || exprId >= arena.NodeCount()) {
+            sb.Append("{\"k\":\"null\"}");
+            return;
+        }
+        AstNode n = arena.GetNode(exprId);
+        switch (n.Kind) {
+            case AstKind.LitInt:
+                sb.Append("{\"k\":\"lit\",\"t\":\"int\",\"v\":");
+                sb.Append(Convert.ToString(n.IntVal));
+                sb.Append("}");
+                return;
+            case AstKind.LitFloat:
+                if ((n.Flags & TokenFlags.Decimal()) != 0) {
+                    sb.Append("{\"k\":\"lit\",\"t\":\"decimal\",\"v\":");
+                    DiagnosticRenderer.AppendJsonStr(sb, n.NameId > 0 ? interner.Get(n.NameId) : Convert.ToString(n.FloatVal));
+                    sb.Append("}");
+                } else {
+                    sb.Append("{\"k\":\"lit\",\"t\":");
+                    DiagnosticRenderer.AppendJsonStr(sb, (n.Flags & TokenFlags.Float32()) != 0 ? "float" : "double");
+                    sb.Append(",\"v\":");
+                    sb.Append(Convert.ToString(n.FloatVal));
+                    sb.Append("}");
+                }
+                return;
+            case AstKind.LitBool:
+                sb.Append("{\"k\":\"lit\",\"t\":\"bool\",\"v\":");
+                sb.Append(n.IntVal != 0L ? "true" : "false");
+                sb.Append("}");
+                return;
+            case AstKind.LitChar:
+                sb.Append("{\"k\":\"lit\",\"t\":\"char\",\"v\":");
+                sb.Append(Convert.ToString(n.IntVal));
+                sb.Append("}");
+                return;
+            case AstKind.LitString:
+                sb.Append("{\"k\":\"lit\",\"t\":\"str\",\"v\":");
+                DiagnosticRenderer.AppendJsonStr(sb, interner.Get(n.NameId));
+                sb.Append("}");
+                return;
+            case AstKind.LitNull:
+                sb.Append("{\"k\":\"null\"}");
+                return;
+            case AstKind.Ident:
+                sb.Append("{\"k\":\"id\",\"n\":");
+                DiagnosticRenderer.AppendJsonStr(sb, interner.Get(n.NameId));
+                sb.Append("}");
+                return;
+            case AstKind.ThisExpr:
+                sb.Append("{\"k\":\"this\"}");
+                return;
+            case AstKind.BaseExpr:
+                sb.Append("{\"k\":\"base\"}");
+                return;
+            case AstKind.Binary:
+                sb.Append("{\"k\":\"bin\",\"op\":");
+                DiagnosticRenderer.AppendJsonStr(sb, TokenTable.KindName(n.Op));
+                sb.Append(",\"l\":"); PackageGeneratorRunner.AppendExprJson(sb, arena, interner, n.A);
+                sb.Append(",\"r\":"); PackageGeneratorRunner.AppendExprJson(sb, arena, interner, n.B);
+                sb.Append("}");
+                return;
+            case AstKind.Assign:
+                sb.Append("{\"k\":\"assign\",\"op\":");
+                DiagnosticRenderer.AppendJsonStr(sb, TokenTable.KindName(n.Op));
+                sb.Append(",\"l\":"); PackageGeneratorRunner.AppendExprJson(sb, arena, interner, n.A);
+                sb.Append(",\"r\":"); PackageGeneratorRunner.AppendExprJson(sb, arena, interner, n.B);
+                sb.Append("}");
+                return;
+            case AstKind.NamedArg:
+                sb.Append("{\"k\":\"assign\",\"op\":\"=\",\"l\":{\"k\":\"id\",\"n\":");
+                DiagnosticRenderer.AppendJsonStr(sb, interner.Get(n.NameId));
+                sb.Append("},\"r\":"); PackageGeneratorRunner.AppendExprJson(sb, arena, interner, n.A);
+                sb.Append("}");
+                return;
+            case AstKind.Unary:
+                sb.Append("{\"k\":\"uni\",\"op\":");
+                DiagnosticRenderer.AppendJsonStr(sb, TokenTable.KindName(n.Op));
+                sb.Append(",\"o\":"); PackageGeneratorRunner.AppendExprJson(sb, arena, interner, n.A);
+                sb.Append("}");
+                return;
+            case AstKind.MemberAccess:
+                sb.Append("{\"k\":\"mem\",\"o\":");
+                PackageGeneratorRunner.AppendExprJson(sb, arena, interner, n.A);
+                sb.Append(",\"n\":"); DiagnosticRenderer.AppendJsonStr(sb, interner.Get(n.NameId));
+                sb.Append("}");
+                return;
+            case AstKind.Call:
+                sb.Append("{\"k\":\"call\",\"f\":");
+                PackageGeneratorRunner.AppendExprJson(sb, arena, interner, n.A);
+                sb.Append(",\"a\":[");
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    if (i > 0) { sb.Append(","); }
+                    PackageGeneratorRunner.AppendExprJson(sb, arena, interner, arena.GetChild(exprId, i));
+                }
+                sb.Append("]}");
+                return;
+            case AstKind.Ternary:
+                sb.Append("{\"k\":\"cond\",\"c\":");
+                PackageGeneratorRunner.AppendExprJson(sb, arena, interner, n.A);
+                sb.Append(",\"t\":"); PackageGeneratorRunner.AppendExprJson(sb, arena, interner, n.B);
+                sb.Append(",\"e\":"); PackageGeneratorRunner.AppendExprJson(sb, arena, interner, n.C);
+                sb.Append("}");
+                return;
+            case AstKind.Cast:
+                sb.Append("{\"k\":\"cast\",\"t\":");
+                DiagnosticRenderer.AppendJsonStr(sb, PackageGeneratorRunner.FormatType(arena, interner, n.A));
+                sb.Append(",\"e\":"); PackageGeneratorRunner.AppendExprJson(sb, arena, interner, n.B);
+                sb.Append("}");
+                return;
+            case AstKind.IsExpr:
+            case AstKind.AsExpr:
+                sb.Append("{\"k\":\"is\",\"e\":");
+                PackageGeneratorRunner.AppendExprJson(sb, arena, interner, n.A);
+                sb.Append(",\"t\":");
+                DiagnosticRenderer.AppendJsonStr(sb, PackageGeneratorRunner.FormatType(arena, interner, n.B));
+                sb.Append("}");
+                return;
+            case AstKind.IndexAccess:
+                sb.Append("{\"k\":\"idx\",\"o\":");
+                PackageGeneratorRunner.AppendExprJson(sb, arena, interner, n.A);
+                sb.Append(",\"i\":");
+                int idxChild = n.ListLen > 0 ? arena.GetChild(exprId, 0) : -1;
+                PackageGeneratorRunner.AppendExprJson(sb, arena, interner, idxChild);
+                sb.Append("}");
+                return;
+            case AstKind.NewObj:
+                sb.Append("{\"k\":\"new\",\"t\":");
+                DiagnosticRenderer.AppendJsonStr(sb, PackageGeneratorRunner.FormatType(arena, interner, n.A));
+                sb.Append(",\"a\":[");
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    if (i > 0) { sb.Append(","); }
+                    PackageGeneratorRunner.AppendExprJson(sb, arena, interner, arena.GetChild(exprId, i));
+                }
+                sb.Append("]}");
+                return;
+            case AstKind.Block:
+                sb.Append("{\"k\":\"block\"}");
+                return;
+            case AstKind.LambdaExpr:
+                sb.Append("{\"k\":\"lam\",\"p\":[");
+                bool firstParam = true;
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    AstNode pn = arena.GetNode(arena.GetChild(exprId, i));
+                    if (pn.Kind != AstKind.ParamDecl) { continue; }
+                    if (!firstParam) { sb.Append(","); }
+                    firstParam = false;
+                    DiagnosticRenderer.AppendJsonStr(sb, interner.Get(pn.NameId));
+                }
+                sb.Append("],\"b\":");
+                PackageGeneratorRunner.AppendExprJson(sb, arena, interner, n.A);
+                sb.Append("}");
+                return;
+            case AstKind.AwaitExpr:
+                sb.Append("{\"k\":\"await\",\"o\":");
+                PackageGeneratorRunner.AppendExprJson(sb, arena, interner, n.A);
+                sb.Append("}");
+                return;
+            case AstKind.RefExpr:
+                sb.Append("{\"k\":\"ref\",\"o\":");
+                PackageGeneratorRunner.AppendExprJson(sb, arena, interner, n.A);
+                sb.Append("}");
+                return;
+            default:
+                sb.Append("{\"k\":\"other\"}");
+                return;
+        }
+    }
+
+    private static string FormatType(AstArena arena, StringInterner interner, int typeNodeId) {
+        if (typeNodeId < 0 || typeNodeId >= arena.NodeCount()) { return ""; }
+        AstNode n = arena.GetNode(typeNodeId);
+        switch (n.Kind) {
+            case AstKind.TypeNamed:
+                return interner.Get(n.NameId);
+            case AstKind.TypeGeneric: {
+                StringBuilder sb = new StringBuilder();
+                string baseName = n.A >= 0 ? PackageGeneratorRunner.FormatType(arena, interner, n.A) : interner.Get(n.NameId);
+                sb.Append(baseName);
+                sb.Append("<");
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    if (i > 0) { sb.Append(","); }
+                    sb.Append(PackageGeneratorRunner.FormatType(arena, interner, arena.GetChild(typeNodeId, i)));
+                }
+                sb.Append(">");
+                return sb.ToString();
+            }
+            case AstKind.TypeArray:
+                return PackageGeneratorRunner.FormatType(arena, interner, n.A) + "[]";
+            case AstKind.TypeNullable:
+                return PackageGeneratorRunner.FormatType(arena, interner, n.A) + "?";
+            case AstKind.TypePtr:
+                return PackageGeneratorRunner.FormatType(arena, interner, n.A) + "*";
+            case AstKind.TypeRef:
+                return "ref " + PackageGeneratorRunner.FormatType(arena, interner, n.A);
+            case AstKind.TypeTuple: {
+                StringBuilder sb = new StringBuilder();
+                sb.Append("(");
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    if (i > 0) { sb.Append(","); }
+                    sb.Append(PackageGeneratorRunner.FormatType(arena, interner, arena.GetChild(typeNodeId, i)));
+                }
+                sb.Append(")");
+                return sb.ToString();
+            }
+            default:
+                return "";
+        }
+    }
+
+    private static bool IsStdlibPath(string filePath, string stdlibDir) {
+        if (filePath == null || filePath.Length == 0) { return false; }
+        if (filePath.StartsWith("<builtin:")) { return true; }
+        if (stdlibDir != null && stdlibDir.Length > 0 && PackageDiscovery.IsPathUnderDir(filePath, stdlibDir)) {
+            return true;
+        }
+        string norm = filePath.Replace("\\", "/");
+        return norm.StartsWith("stdlib/") || norm.Contains("/stdlib/");
+    }
+
+    private static bool IsPackagePath(string filePath, List<PackageGeneratorEntry> generators) {
+        if (filePath == null || filePath.Length == 0) { return false; }
+        if (generators != null) {
+            for (int i = 0; i < generators.Count; i = i + 1) {
+                if (PackageDiscovery.IsPathUnderDir(filePath, generators[i].PackageDir)) {
+                    return true;
+                }
+            }
+        }
+        string norm = filePath.Replace("\\", "/");
+        return norm.StartsWith("packages/") || norm.Contains("/packages/") ||
+               norm.StartsWith(".zan-packages/") || norm.Contains("/.zan-packages/");
+    }
+
+    private static string ResolveGeneratorExecutable(string toolName, string pkgDir) {
+        if (toolName == null || toolName.Length == 0) { return ""; }
+        bool isWin = OperatingSystem.IsWindows();
+        bool hasExe = isWin && toolName.ToLower().EndsWith(".exe");
+
+        List<string> candidates = new List<string>();
+        string procPath = Environment.ProcessPath;
+        if (procPath != null && procPath.Length > 0) {
+            string exeDir = Path.GetDirectoryName(procPath);
+            if (exeDir != null && exeDir.Length > 0) {
+                string ed = exeDir.Replace("\\", "/");
+                if (isWin && !hasExe) { candidates.Add(ed + "/" + toolName + ".exe"); }
+                candidates.Add(ed + "/" + toolName);
+                if (isWin && !hasExe) { candidates.Add(ed + "/../build/" + toolName + ".exe"); }
+                candidates.Add(ed + "/../build/" + toolName);
+            }
+        }
+
+        if (isWin && !hasExe) { candidates.Add("build/" + toolName + ".exe"); }
+        candidates.Add("build/" + toolName);
+
+        if (pkgDir != null && pkgDir.Length > 0) {
+            string pd = pkgDir.Replace("\\", "/");
+            if (isWin && !hasExe) { candidates.Add(pd + "/" + toolName + ".exe"); }
+            candidates.Add(pd + "/" + toolName);
+            if (isWin && !hasExe) { candidates.Add(pd + "/tools/" + toolName + ".exe"); }
+            candidates.Add(pd + "/tools/" + toolName);
+        }
+
+        for (int i = 0; i < candidates.Count; i = i + 1) {
+            if (File.Exists(candidates[i])) {
+                return Path.GetFullPath(candidates[i]).Replace("\\", "/");
+            }
+        }
+        return toolName;
+    }
+
+    private static string CreateGenWorkDir(string anchorPath) {
+        string parentDir = ".";
+        if (anchorPath != null && anchorPath.Length > 0) {
+            string full = Path.GetFullPath(anchorPath).Replace("\\", "/");
+            string dir = Path.GetDirectoryName(full);
+            if (dir != null && dir.Length > 0 && Directory.Exists(dir)) {
+                parentDir = dir.Replace("\\", "/");
+            }
+        }
+        long stamp = Stopwatch.GetTimestamp();
+        for (int attempt = 0; attempt < 64; attempt = attempt + 1) {
+            string cand = parentDir + "/.zanc-gen-" + Convert.ToString(stamp) + "-" + Convert.ToString(attempt);
+            if (!Directory.Exists(cand)) {
+                Directory.CreateDirectory(cand);
+                if (Directory.Exists(cand)) {
+                    return cand;
+                }
+            }
+        }
+        return "";
+    }
+
+    private static bool HasNonWhitespace(string text) {
+        if (text == null || text.Length == 0) { return false; }
+        for (int i = 0; i < text.Length; i = i + 1) {
+            if ((text[i] & 255) > 32) { return true; }
+        }
+        return false;
+    }
+}

@@ -34,6 +34,9 @@ public partial class TypeChecker {
     private List<int> trackedLocals;
     private Dictionary<int, bool> assignedLocals;
     private Dictionary<int, bool> nonNullLocals;
+    private SourceMap sourceMap;
+    private Dictionary<int, List<int>> nodeTupleElemTypes;
+    private Dictionary<int, List<int>> symTupleElemTypes;
 
     // Interned well-known language property/method names (ABI-level only, zero business-framework hacks).
     private int symMain;
@@ -92,6 +95,9 @@ public partial class TypeChecker {
         this.trackedLocals = new List<int>();
         this.assignedLocals = new Dictionary<int, bool>();
         this.nonNullLocals = new Dictionary<int, bool>();
+        this.sourceMap = null;
+        this.nodeTupleElemTypes = new Dictionary<int, List<int>>();
+        this.symTupleElemTypes = new Dictionary<int, List<int>>();
 
         this.symMain = interner.Intern("Main");
         this.symLength = interner.Intern("Length");
@@ -125,12 +131,28 @@ public partial class TypeChecker {
         TargetSpec target,
         List<int> unitRoots
     ) {
+        return TypeChecker.Analyze(arena, interner, diag, target, unitRoots, null);
+    }
+
+    public static SemaResult Analyze(
+        AstArena arena,
+        StringInterner interner,
+        DiagEngine diag,
+        TargetSpec target,
+        List<int> unitRoots,
+        SourceMap sourceMap
+    ) {
         TypeInterner types = new TypeInterner(target);
         SymbolTable symbols = new SymbolTable();
         Binder binder = new Binder(arena, interner, diag, types, symbols);
         binder.CollectDeclarations(unitRoots);
         binder.ResolveSignaturesAndLayouts(unitRoots);
+        types.IEnumerableSymId = symbols.LookupFullName(interner.Intern("System.Collections.Generic.IEnumerable"));
+        types.IEnumeratorSymId = symbols.LookupFullName(interner.Intern("System.Collections.Generic.IEnumerator"));
+        types.IReadOnlyListSymId = symbols.LookupFullName(interner.Intern("System.Collections.Generic.IReadOnlyList"));
+        types.IReadOnlyCollectionSymId = symbols.LookupFullName(interner.Intern("System.Collections.Generic.IReadOnlyCollection"));
         TypeChecker tc = new TypeChecker(arena, interner, diag, types, symbols, binder);
+        tc.sourceMap = sourceMap;
         return tc.CheckAll(unitRoots);
     }
 
@@ -640,6 +662,26 @@ public partial class TypeChecker {
         }
     }
 
+    private List<bool> SnapshotNonNull() {
+        List<bool> snap = new List<bool>();
+        for (int i = 0; i < this.trackedLocals.Count; i = i + 1) {
+            bool v = false;
+            this.nonNullLocals.TryGetValue(this.trackedLocals[i], out v);
+            snap.Add(v);
+        }
+        return snap;
+    }
+
+    private void RestoreNonNull(List<bool> snap) {
+        int limit = snap.Count < this.trackedLocals.Count ? snap.Count : this.trackedLocals.Count;
+        for (int i = 0; i < limit; i = i + 1) {
+            this.nonNullLocals[this.trackedLocals[i]] = snap[i];
+        }
+        for (int i = limit; i < this.trackedLocals.Count; i = i + 1) {
+            this.nonNullLocals[this.trackedLocals[i]] = false;
+        }
+    }
+
     // ---- Statements (returns true iff statement definitely returns/throws on all paths) ----
 
     private bool CheckBlock(int blockNodeId, bool pushNewScope) {
@@ -647,6 +689,7 @@ public partial class TypeChecker {
         if (pushNewScope) {
             this.curScope = new Scope(saved, this.curMethodSymId);
         }
+        List<bool> savedNonNull = this.SnapshotNonNull();
         AstNode blk = this.Arena.GetNode(blockNodeId);
         bool defReturns = false;
         for (int i = 0; i < blk.ListLen; i = i + 1) {
@@ -655,6 +698,7 @@ public partial class TypeChecker {
                 defReturns = true;
             }
         }
+        this.RestoreNonNull(savedNonNull);
         this.curScope = saved;
         return defReturns;
     }
@@ -759,7 +803,8 @@ public partial class TypeChecker {
                         this.Arena.GetNode(n.B).Span
                     );
                 }
-                if (this.Types.IsNullableType(initType) && !this.Types.IsNullableType(varType) && !this.Types.IsValueType(varType)) {
+                if (this.Types.IsNullableType(initType) && !this.Types.IsNullableType(varType) && !this.Types.IsValueType(varType) &&
+                    !this.IsKnownNonNull(n.B)) {
                     this.Diag.Warning("S0203", "possible null reference assignment to non-nullable variable '" + this.Interner.Get(n.NameId) + "'", this.Arena.GetNode(n.B).Span);
                 }
             }
@@ -790,6 +835,13 @@ public partial class TypeChecker {
         }
         this.TrackLocal(symId, n.B >= 0);
         this.RecordNode(nodeId, varType, symId);
+        if (n.A >= 0 && this.Arena.GetNode(n.A).Kind == AstKind.TypeTuple) {
+            List<int> tupElems = this.ResolveTupleElementTypesFromTypeNode(n.A);
+            if (tupElems != null) { this.symTupleElemTypes[symId] = tupElems; }
+        } else if (n.B >= 0) {
+            List<int> initTup = this.TryGetTupleElementTypes(n.B);
+            if (initTup != null) { this.symTupleElemTypes[symId] = initTup; }
+        }
     }
 
     private bool CheckIfStmt(int nodeId) {
@@ -802,28 +854,32 @@ public partial class TypeChecker {
         this.CheckConditionType(n.A, condType, "'if'");
 
         List<bool> beforeSnap = this.SnapshotAssigned();
+        List<bool> beforeNonNull = this.SnapshotNonNull();
 
-        // Simple null-narrowing for `if (x != null)` or `if (x is not null)`.
-        int narrowedSym = this.ExtractNonNullGuardSym(n.A);
-        bool prevNarrow = false;
-        if (narrowedSym > 0) {
-            this.nonNullLocals.TryGetValue(narrowedSym, out prevNarrow);
-            this.nonNullLocals[narrowedSym] = true;
+        // Flow-sensitive null narrowing for `!= null`, `is not null`, `.HasValue`, `&&`, `!(x == null)`, else & early-return guards.
+        List<int> thenNarrow = new List<int>();
+        this.CollectNonNullGuardSyms(n.A, thenNarrow);
+        for (int i = 0; i < thenNarrow.Count; i = i + 1) {
+            this.nonNullLocals[thenNarrow[i]] = true;
         }
 
         bool thenRet = this.CheckStmt(n.B);
         List<bool> afterThen = this.SnapshotAssigned();
+        this.RestoreNonNull(beforeNonNull);
 
-        if (narrowedSym > 0) {
-            this.nonNullLocals[narrowedSym] = prevNarrow;
-        }
+        List<int> elseNarrow = new List<int>();
+        this.CollectNullGuardSyms(n.A, elseNarrow);
 
         bool elseRet = false;
         if (n.C >= 0) {
             this.RestoreAssigned(beforeSnap);
             this.curScope = savedScope;
+            for (int i = 0; i < elseNarrow.Count; i = i + 1) {
+                this.nonNullLocals[elseNarrow[i]] = true;
+            }
             elseRet = this.CheckStmt(n.C);
             List<bool> afterElse = this.SnapshotAssigned();
+            this.RestoreNonNull(beforeNonNull);
             if (thenRet && !elseRet) {
                 this.RestoreAssigned(afterElse);
             } else if (!thenRet && elseRet) {
@@ -835,25 +891,19 @@ public partial class TypeChecker {
             this.RestoreAssigned(beforeSnap);
         }
 
+        // Propagate post-if narrowing when one branch unconditionally returns/throws (e.g. `if (x == null) return;`).
+        if (thenRet && !elseRet) {
+            for (int i = 0; i < elseNarrow.Count; i = i + 1) {
+                this.nonNullLocals[elseNarrow[i]] = true;
+            }
+        } else if (!thenRet && elseRet) {
+            for (int i = 0; i < thenNarrow.Count; i = i + 1) {
+                this.nonNullLocals[thenNarrow[i]] = true;
+            }
+        }
+
         this.curScope = savedScope;
         return thenRet && elseRet;
-    }
-
-    private int ExtractNonNullGuardSym(int condNodeId) {
-        if (condNodeId < 0) { return 0; }
-        AstNode c = this.Arena.GetNode(condNodeId);
-        if (c.Kind == AstKind.Binary && c.Op == TokenKind.BangEq) {
-            if (this.Arena.GetNode(c.B).Kind == AstKind.LitNull && this.Arena.GetNode(c.A).Kind == AstKind.Ident) {
-                return this.NodeSymbols[c.A];
-            }
-            if (this.Arena.GetNode(c.A).Kind == AstKind.LitNull && this.Arena.GetNode(c.B).Kind == AstKind.Ident) {
-                return this.NodeSymbols[c.B];
-            }
-        }
-        if (c.Kind == AstKind.IsExpr && c.IntVal != 0L && this.Arena.GetNode(c.B).Kind == AstKind.LitNull && this.Arena.GetNode(c.A).Kind == AstKind.Ident) {
-            return this.NodeSymbols[c.A];
-        }
-        return 0;
     }
 
     private bool CheckWhileStmt(int nodeId) {
@@ -1044,13 +1094,7 @@ public partial class TypeChecker {
     private void CheckReturnStmt(int nodeId) {
         AstNode n = this.Arena.GetNode(nodeId);
         if (n.A < 0) {
-            if (this.curReturnTypeId != this.Types.TypeVoid && !this.Types.IsError(this.curReturnTypeId)) {
-                this.Diag.Error(
-                    "S0111",
-                    "missing return value of type '" + this.Types.FormatType(this.curReturnTypeId, this.Symbols, this.Interner) + "'",
-                    n.Span
-                );
-            }
+            // Bare `return;` in a non-void method returns the zero/default value of the return type (matches zanc0).
             return;
         }
         if (this.curReturnTypeId == this.Types.TypeVoid) {
@@ -1297,12 +1341,16 @@ public partial class TypeChecker {
                 result = this.Types.MakePtr(elemTy);
                 break;
             }
-            case AstKind.TupleExpr:
+            case AstKind.TupleExpr: {
+                List<int> tupElems = new List<int>();
                 for (int i = 0; i < n.ListLen; i = i + 1) {
-                    this.CheckExpr(this.Arena.GetChild(nodeId, i), this.Types.TypeError);
+                    int et = this.Types.UnwrapRef(this.CheckExpr(this.Arena.GetChild(nodeId, i), this.Types.TypeError));
+                    tupElems.Add(et > 0 ? et : this.Types.TypeObject);
                 }
+                this.nodeTupleElemTypes[nodeId] = tupElems;
                 result = this.Types.TypeObject;
                 break;
+            }
             case AstKind.SwitchExpr:
                 result = this.CheckSwitchExpr(nodeId, expectedTypeId);
                 break;
@@ -1353,8 +1401,14 @@ public partial class TypeChecker {
                 if (ls.Kind == SymbolKind.Local && !this.IsDefinitelyAssigned(localSymId)) {
                     this.Diag.Warning("S0201", "use of possibly unassigned local variable '" + this.Interner.Get(n.NameId) + "'", n.Span);
                 }
-                this.RecordNode(nodeId, ls.TypeId, localSymId);
-                return ls.TypeId;
+                int identType = ls.TypeId;
+                bool isNn = false;
+                if (this.Types.GetType(identType).Kind == TypeKind.Nullable &&
+                    this.nonNullLocals.TryGetValue(localSymId, out isNn) && isNn) {
+                    identType = this.Types.GetType(identType).ElemTypeId;
+                }
+                this.RecordNode(nodeId, identType, localSymId);
+                return identType;
             }
         }
 
@@ -1495,6 +1549,14 @@ public partial class TypeChecker {
 
         // 2. Nullable<T> members & null-dereference check.
         SemaType ti = this.Types.GetType(targetType);
+        if (ti.Kind != TypeKind.Nullable && targetSym > 0 &&
+            (n.NameId == this.symHasValue || n.NameId == this.symValue || n.NameId == this.symGetValueOrDefault)) {
+            int declTid = this.Symbols.GetSymbol(targetSym).TypeId;
+            if (this.Types.GetType(declTid).Kind == TypeKind.Nullable) {
+                targetType = declTid;
+                ti = this.Types.GetType(targetType);
+            }
+        }
         if (ti.Kind == TypeKind.Nullable) {
             if (n.NameId == this.symHasValue) { return this.Types.TypeBool; }
             if (n.NameId == this.symValue) { return ti.ElemTypeId; }
@@ -1569,6 +1631,10 @@ public partial class TypeChecker {
             memType = this.Types.MakeNullable(memType);
         }
         this.RecordNode(nodeId, memType, memSymId);
+        List<int> memTup = this.ResolveTupleElementTypesForSymbol(memSymId);
+        if (memTup != null) {
+            this.nodeTupleElemTypes[nodeId] = memTup;
+        }
         return memType;
     }
 
@@ -1655,6 +1721,13 @@ public partial class TypeChecker {
         recvType = this.TryRebindMethodAsTypeQualifier(mem.A, this.Types.UnwrapRef(recvType));
         bool isNullCond = mem.Op == TokenKind.QuestionDot;
         SemaType rti = this.Types.GetType(recvType);
+        if (rti.Kind != TypeKind.Nullable && mem.NameId == this.symGetValueOrDefault && mem.A >= 0 && this.NodeSymbols[mem.A] > 0) {
+            int declRecvTid = this.Symbols.GetSymbol(this.NodeSymbols[mem.A]).TypeId;
+            if (this.Types.GetType(declRecvTid).Kind == TypeKind.Nullable) {
+                recvType = declRecvTid;
+                rti = this.Types.GetType(recvType);
+            }
+        }
         if (rti.Kind == TypeKind.Nullable) {
             if (mem.NameId == this.symGetValueOrDefault) {
                 this.CheckArgListSimple(callNodeId);
@@ -1914,12 +1987,17 @@ public partial class TypeChecker {
                 expectedArg = this.Types.SubstituteType(ps.TypeId, ownerTpSyms, ownerTpArgs);
                 if (hasExplicitMethodTArgs) {
                     expectedArg = this.Types.SubstituteType(expectedArg, this.Symbols.GetTypeParamList(singleCandidate), methodTypeArgs);
+                } else if (this.Symbols.GetTypeParamCount(singleCandidate) > 0 && argTypes.Count > 0) {
+                    List<int> mtpSymsPref = this.Symbols.GetTypeParamList(singleCandidate);
+                    List<int> prefInf = this.Symbols.InferMethodTypeArgsForCall(singleCandidate, mtpSymsPref, argTypes, ownerTpSyms, ownerTpArgs, this.Types);
+                    this.FillMissingInferredTypeArgs(singleCandidate, mtpSymsPref, prefInf, argTypes, ownerTpSyms, ownerTpArgs);
+                    expectedArg = this.Types.SubstituteType(expectedArg, mtpSymsPref, prefInf);
                 }
                 if (ps.Kind == SymbolKind.Param && (ps.Flags & AstFlags.Out()) != 0 && this.curScope != null) {
                     this.MarkOutArgAssigned(argNodeId);
                 }
             } else if (matchCount > 1) {
-                expectedArg = this.InferExpectedArgFromCandidates(matchedCands, i, argNodeId, ownerTpSyms, ownerTpArgs, methodTypeArgs);
+                expectedArg = this.InferExpectedArgFromCandidates(matchedCands, i, argNodeId, ownerTpSyms, ownerTpArgs, methodTypeArgs, argTypes);
             }
             argTypes.Add(this.CheckExpr(argNodeId, expectedArg));
         }
@@ -1938,10 +2016,15 @@ public partial class TypeChecker {
         } else if (this.Symbols.GetTypeParamCount(resolved) > 0) {
             List<int> mtpSyms = this.Symbols.GetTypeParamList(resolved);
             List<int> inferredArgs = this.Symbols.InferMethodTypeArgsForCall(resolved, mtpSyms, argTypes, ownerTpSyms, ownerTpArgs, this.Types);
+            this.FillMissingInferredTypeArgs(resolved, mtpSyms, inferredArgs, argTypes, ownerTpSyms, ownerTpArgs);
             funcType = this.Types.SubstituteType(funcType, mtpSyms, inferredArgs);
         }
         int retType = this.Types.GetType(funcType).Kind == TypeKind.Func ? this.Types.GetType(funcType).ElemTypeId : this.Types.TypeError;
         this.RecordNode(callNodeId, retType, resolved);
+        List<int> callTup = this.ResolveTupleElementTypesForSymbol(resolved);
+        if (callTup != null) {
+            this.nodeTupleElemTypes[callNodeId] = callTup;
+        }
         outRetType = retType;
         return true;
     }
@@ -2166,6 +2249,10 @@ public partial class TypeChecker {
 
     private int CheckAssign(int nodeId) {
         AstNode n = this.Arena.GetNode(nodeId);
+        // Tuple deconstruction assignment: `var (a, b) = expr;` or `(int x, int y) = expr;`.
+        if (n.Op == TokenKind.Eq && n.A >= 0 && this.Arena.GetNode(n.A).Kind == AstKind.NodeList) {
+            return this.CheckTupleDeconAssign(nodeId);
+        }
         // Discard assignment `_ = expr;` when `_` is not a declared identifier in scope.
         if (n.Op == TokenKind.Eq && n.A >= 0 && this.Arena.GetNode(n.A).Kind == AstKind.Ident &&
             this.Interner != null && this.Interner.Get(this.Arena.GetNode(n.A).NameId) == "_" &&
@@ -2174,11 +2261,15 @@ public partial class TypeChecker {
             this.RecordNode(n.A, discRhs, 0);
             return discRhs;
         }
-        // Mark local assigned on simple `x = ...` BEFORE reading lhs to avoid false unassigned warning!
+        // Mark local assigned on simple `x = ...` BEFORE reading lhs to avoid false unassigned warning,
+        // and invalidate prior non-null narrowing so reassigning `x = null` uses the declared nullable type.
         if (n.Op == TokenKind.Eq && n.A >= 0 && this.Arena.GetNode(n.A).Kind == AstKind.Ident && this.curScope != null) {
             int preSym = this.curScope.LookupChain(this.Arena.GetNode(n.A).NameId);
-            if (preSym > 0 && this.Symbols.GetSymbol(preSym).Kind == SymbolKind.Local) {
-                this.MarkAssigned(preSym, true);
+            if (preSym > 0) {
+                if (this.Symbols.GetSymbol(preSym).Kind == SymbolKind.Local) {
+                    this.MarkAssigned(preSym, true);
+                }
+                this.nonNullLocals[preSym] = false;
             }
         }
 
@@ -2518,6 +2609,9 @@ public partial class TypeChecker {
 
         bool isAsyncLambda = (n.Flags & AstFlags.Async()) != 0;
         int expRet = expectedFunc > 0 ? expFti.ElemTypeId : this.Types.TypeError;
+        if (expRet > 0 && this.Types.GetType(expRet).Kind == TypeKind.TypeParam) {
+            expRet = this.Types.TypeError;
+        }
         if (isAsyncLambda && expRet > 0 && this.Types.GetType(expRet).Kind == TypeKind.Task) {
             expRet = this.Types.GetType(expRet).ElemTypeId;
         }

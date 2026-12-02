@@ -147,6 +147,10 @@ public class Binder {
         int symId = this.Symbols.AddSymbol(sym);
         this.Symbols.AddMember(nmSym, symId);
         this.Symbols.RegisterIntrinsic(fullId, symId);
+        IntrinsicKind kind = IntrinsicCatalog.FromQualifiedFallback(this.Interner.Get(fullId));
+        Symbol updated = this.Symbols.GetSymbol(symId);
+        updated.IntrinsicId = (int)kind;
+        this.Symbols.SetSymbol(symId, updated);
     }
 
     // Matches C zanc0 main_synth.c:zan_synth_control_catalog: when Gui.ControlFactory is present,
@@ -535,6 +539,9 @@ public class Binder {
                 this.DeclNodeToSym[memNodeId] = id;
                 this.SymToUnitNode[id] = unitNodeId;
                 this.ApplyAttributes(m.D, id);
+                if (m.Kind == AstKind.MethodDecl) {
+                    this.BindFallbackIntrinsicKind(id);
+                }
                 if (m.Kind == AstKind.MethodDecl && m.C >= 0) {
                     this.CollectTypeParams(m.C, id, full, unitNodeId);
                 }
@@ -608,10 +615,21 @@ public class Binder {
             if (shortNameId == this.symIntrinsic) {
                 s.ExtraFlags = s.ExtraFlags | SymExtraFlags.IsIntrinsic();
                 this.Symbols.SetSymbol(symId, s);
-                int intrNameId = an.ListLen > 0 ? this.ExtractStringLitId(this.Arena.GetChild(aId, 0)) : s.FullNameId;
+                int keyLitId = an.ListLen > 0 ? this.ExtractStringLitId(this.Arena.GetChild(aId, 0)) : 0;
+                int intrNameId = keyLitId > 0 ? keyLitId : s.FullNameId;
                 if (intrNameId > 0) {
                     this.Symbols.RegisterIntrinsic(intrNameId, symId);
                 }
+                IntrinsicKind kind = IntrinsicKind.None;
+                if (keyLitId > 0) {
+                    kind = IntrinsicCatalog.FromKey(this.Interner.Get(keyLitId));
+                }
+                if (kind == IntrinsicKind.None && s.Kind == SymbolKind.Method && s.FullNameId > 0) {
+                    kind = IntrinsicCatalog.FromQualifiedFallback(this.Interner.Get(s.FullNameId));
+                }
+                s = this.Symbols.GetSymbol(symId);
+                s.IntrinsicId = (int)kind;
+                this.Symbols.SetSymbol(symId, s);
             } else if (shortNameId == this.symExport) {
                 s.ExtraFlags = s.ExtraFlags | SymExtraFlags.Export();
                 int expName = an.ListLen > 0 ? this.ExtractStringLitId(this.Arena.GetChild(aId, 0)) : s.NameId;
@@ -656,18 +674,45 @@ public class Binder {
         }
     }
 
+    private void BindFallbackIntrinsicKind(int symId) {
+        Symbol s = this.Symbols.GetSymbol(symId);
+        if (!s.IsValid() || s.Kind != SymbolKind.Method) { return; }
+        if (IntrinsicCatalog.IsValidRaw(s.IntrinsicId)) { return; }
+        if (s.FullNameId <= 0) { return; }
+
+        IntrinsicKind kind = IntrinsicCatalog.FromQualifiedFallback(this.Interner.Get(s.FullNameId));
+        if (kind == IntrinsicKind.None) { return; }
+
+        bool isExt = (s.Flags & AstFlags.Extern()) != 0 ||
+                     (s.ExtraFlags & SymExtraFlags.DllImport()) != 0 ||
+                     (s.ExtraFlags & SymExtraFlags.IsIntrinsic()) != 0;
+        if (!isExt && !IntrinsicCatalog.IsHint(kind)) {
+            return;
+        }
+        // Console intrinsics only bridge when no explicit C runtime EntryPoint was specified.
+        if (IntrinsicCatalog.IsConsole(kind) && s.LinkNameId > 0 && s.LinkNameId != s.NameId) {
+            return;
+        }
+
+        s.IntrinsicId = (int)kind;
+        s.ExtraFlags = s.ExtraFlags | SymExtraFlags.IsIntrinsic();
+        this.Symbols.SetSymbol(symId, s);
+    }
+
     // ---- Pass 2: Signature Resolution, Cycle Detection & ABI Layout ----
 
     public void ResolveSignaturesAndLayouts(List<int> unitRoots) {
         int symCount = this.Symbols.SymbolCount();
 
-        // Step 2a: Resolve base classes, implemented interfaces, and enum underlying types.
+        // Step 2a: Resolve base classes, implemented interfaces, enum underlying types, and generic where-constraints.
         for (int id = 1; id < symCount; id = id + 1) {
             Symbol s = this.Symbols.GetSymbol(id);
             if (s.Kind == SymbolKind.Class || s.Kind == SymbolKind.Struct || s.Kind == SymbolKind.Interface) {
                 this.ResolveTypeBases(id);
             } else if (s.Kind == SymbolKind.Enum) {
                 this.ResolveEnumUnderlying(id);
+            } else if (s.Kind == SymbolKind.TypeParam) {
+                this.ResolveTypeParamConstraints(id);
             }
         }
 
@@ -701,6 +746,38 @@ public class Binder {
             if (s.Kind == SymbolKind.Struct || s.Kind == SymbolKind.Class) {
                 this.EnsureLayoutComputed(id);
             }
+        }
+    }
+
+    private void ResolveTypeParamConstraints(int tpSymId) {
+        Symbol sym = this.Symbols.GetSymbol(tpSymId);
+        if (sym.AstNodeId < 0) { return; }
+        AstNode tpNode = this.Arena.GetNode(sym.AstNodeId);
+        if (tpNode.Kind != AstKind.TypeParamDecl || tpNode.B < 0) { return; }
+        AstNode cList = this.Arena.GetNode(tpNode.B);
+        if (cList.ListLen <= 0) { return; }
+        int ownerSymId = sym.ParentSymId;
+        int enclosingTypeSymId = ownerSymId;
+        int currentMethodSymId = 0;
+        if (ownerSymId > 0) {
+            Symbol os = this.Symbols.GetSymbol(ownerSymId);
+            if (os.Kind == SymbolKind.Method) {
+                currentMethodSymId = ownerSymId;
+                enclosingTypeSymId = os.ParentSymId;
+            }
+        }
+        UnitContext ctx = this.FindUnitContextForDecl(sym.AstNodeId, tpSymId);
+        int nsId = this.EnclosingNamespaceId(enclosingTypeSymId > 0 ? enclosingTypeSymId : tpSymId);
+        List<int> constraints = new List<int>();
+        for (int i = 0; i < cList.ListLen; i = i + 1) {
+            int cNodeId = this.Arena.GetChild(tpNode.B, i);
+            int cTypeId = this.ResolveTypeNode(cNodeId, nsId, enclosingTypeSymId, currentMethodSymId, ctx);
+            if (!this.Types.IsError(cTypeId) && cTypeId > 0) {
+                constraints.Add(cTypeId);
+            }
+        }
+        if (constraints.Count > 0) {
+            this.Symbols.SetInterfaces(tpSymId, constraints);
         }
     }
 

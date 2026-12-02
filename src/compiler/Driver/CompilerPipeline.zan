@@ -62,13 +62,16 @@ public class CompilerPipeline {
         }
 
         bool loadedStdlibFiles = false;
+        List<string> searchRoots = null;
         List<string> sourceFiles = CompilerPipeline.ResolveSourceFiles(
             entryFiles,
             opts,
+            target,
             diag,
             metrics,
             logVerbose,
-            out loadedStdlibFiles
+            out loadedStdlibFiles,
+            out searchRoots
         );
         metrics.LoadedFileCount = sourceFiles.Count;
         metrics.ModuleLoadMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
@@ -106,6 +109,29 @@ public class CompilerPipeline {
             return CompileResult.Fail(1, diag.ErrorCount(), diag.WarningCount(), metrics);
         }
 
+        // 2a. Execute package-declared compile-time source generators before Binder.CollectAll.
+        List<PackageGeneratorEntry> pkgGenerators = PackageDiscovery.DiscoverActiveGenerators(sourceFiles, searchRoots);
+        if (pkgGenerators.Count > 0) {
+            PackageGeneratorRunner.RunAll(
+                pkgGenerators,
+                arena,
+                interner,
+                sourceMap,
+                diag,
+                target,
+                opts,
+                parser,
+                unitRoots,
+                logVerbose
+            );
+            if (diag.HasErrors()) {
+                metrics.ParseMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
+                metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
+                DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, false, target, metrics);
+                return CompileResult.Fail(1, diag.ErrorCount(), diag.WarningCount(), metrics);
+            }
+        }
+
         if (!opts.NoPrelude) {
             BuiltinPrelude.InjectCorePrelude(arena, interner, diag, target, sourceMap, parser, unitRoots);
         }
@@ -116,7 +142,7 @@ public class CompilerPipeline {
             Console.WriteLine("[sema] analyzing " + Convert.ToString(unitRoots.Count) + " compilation unit(s)");
         }
         phaseStart = Stopwatch.GetTimestamp();
-        SemaResult sema = TypeChecker.Analyze(arena, interner, diag, target, unitRoots);
+        SemaResult sema = TypeChecker.Analyze(arena, interner, diag, target, unitRoots, sourceMap);
         if (!diag.HasErrors()) {
             ArcCycleChecker.Check(arena, sema, interner, diag);
         }
@@ -441,12 +467,15 @@ public class CompilerPipeline {
     private static List<string> ResolveSourceFiles(
         List<string> entryFiles,
         CompileOptions opts,
+        TargetSpec target,
         DiagEngine diag,
         PipelineMetrics metrics,
         bool logVerbose,
-        out bool loadedStdlibFiles
+        out bool loadedStdlibFiles,
+        out List<string> discoveredSearchRoots
     ) {
         loadedStdlibFiles = false;
+        discoveredSearchRoots = new List<string>();
         for (int i = 0; i < opts.SearchRoots.Count; i = i + 1) {
             string rawRoot = opts.SearchRoots[i];
             if (rawRoot != null && rawRoot.Length > 0 && !Directory.Exists(rawRoot)) {
@@ -468,6 +497,7 @@ public class CompilerPipeline {
             out stdlibRootDiscovered,
             out missingStdlibWarning
         );
+        discoveredSearchRoots = searchRoots;
         if (missingStdlibWarning.Length > 0) {
             diag.Warning("D0002", missingStdlibWarning, SourceSpan.Invalid());
         }
@@ -481,7 +511,7 @@ public class CompilerPipeline {
             entryKeys.Add(CompilerPipeline.CanonicalPathKey(entryFiles[i]));
         }
 
-        ModuleLoader loader = new ModuleLoader();
+        ModuleLoader loader = new ModuleLoader(target, opts != null ? opts.Defines : null);
         NamespaceIndex index = new NamespaceIndex();
         List<string> reachable = loader.CollectExactReachableFiles(entryFiles, searchRoots, index);
         metrics.IndexedFileCount = index.FileHeaders.Count;

@@ -91,6 +91,22 @@ public partial class TypeChecker {
             }
         }
 
+        // 1c. Tuple `.Item1`..`.ItemN` access on `object` / tuple-typed expressions.
+        if (this.Types.GetType(targetType).Kind == TypeKind.Object) {
+            int itemIdx = TypeChecker.ParseTupleItemIndex(name);
+            if (itemIdx >= 0) {
+                List<int> tupElems = this.TryGetTupleElementTypes(targetNodeId);
+                int elemType = (tupElems != null && itemIdx < tupElems.Count)
+                    ? tupElems[itemIdx]
+                    : this.Types.TypeObject;
+                if (isNullCond && this.Types.IsValueType(elemType) && elemType != this.Types.TypeVoid) {
+                    elemType = this.Types.MakeNullable(elemType);
+                }
+                outType = elemType;
+                return true;
+            }
+        }
+
         // 2. Primitive static constants (`int.MaxValue`, `double.NaN`, `decimal.Zero`, `char.MinValue`, etc.).
         if (this.IsPrimitiveBuiltinType(targetType)) {
             TypeKind pk = this.Types.GetType(targetType).Kind;
@@ -285,6 +301,18 @@ public partial class TypeChecker {
             }
         }
 
+        // 5. Enum static TryParse(string, out EnumT) / Parse(string).
+        if (rti.Kind == TypeKind.Enum) {
+            if (name == "TryParse" && argc == 2) {
+                outType = this.Types.TypeBool;
+                return true;
+            }
+            if (name == "Parse" && argc == 1) {
+                outType = recvType;
+                return true;
+            }
+        }
+
         return false;
     }
 
@@ -377,7 +405,7 @@ public partial class TypeChecker {
         if (name == "TryParse" && argc == 2) {
             int a0 = this.Types.UnwrapRef(argTypes[0]);
             int a1 = this.Types.UnwrapRef(argTypes[1]);
-            if ((this.Types.IsError(a0) || a0 == this.Types.TypeString) &&
+            if ((this.Types.IsError(a0) || a0 == this.Types.TypeString || a0 == this.Types.TypeNull) &&
                 (this.Types.IsError(a1) || this.Types.IsAssignable(primTypeId, a1, this.Symbols))) {
                 outType = this.Types.TypeBool;
                 return true;
@@ -583,6 +611,14 @@ public partial class TypeChecker {
                 outType = this.Types.TypeI32;
                 return true;
             }
+            if (name == "AlignedAlloc" && argc == 2) {
+                outType = this.Types.TypeNInt;
+                return true;
+            }
+            if (name == "AlignedFree" && argc == 1) {
+                outType = this.Types.TypeVoid;
+                return true;
+            }
             if ((name == "Read" || name == "ReadUnaligned" || name == "StreamLoad") && argc == 1 && targc == 1) {
                 outType = methodTypeArgs[0];
                 return true;
@@ -714,7 +750,7 @@ public partial class TypeChecker {
                 Symbol ps = this.Symbols.GetSymbol(this.Symbols.GetParam(singleCtor, i));
                 expectedArg = this.Types.SubstituteType(ps.TypeId, tpSyms, tpArgs);
             } else if (matchCount > 1) {
-                expectedArg = this.InferExpectedArgFromCandidates(ctorCands, i, argNodeId, tpSyms, tpArgs, null);
+                expectedArg = this.InferExpectedArgFromCandidates(ctorCands, i, argNodeId, tpSyms, tpArgs, null, argTypes);
             }
             argTypes.Add(this.CheckExpr(argNodeId, expectedArg));
         }
@@ -727,29 +763,41 @@ public partial class TypeChecker {
         int argNodeId,
         List<int> ownerTpSyms,
         List<int> ownerTpArgs,
-        List<int> methodTypeArgs
+        List<int> methodTypeArgs,
+        List<int> checkedPrefixArgs
     ) {
         if (candidates == null || candidates.Count == 0 || argNodeId < 0) {
             return this.Types.TypeError;
         }
         AstNode argNode = this.Arena.GetNode(argNodeId);
-        if (argNode.Kind != AstKind.LambdaExpr) {
+        bool isLambda = argNode.Kind == AstKind.LambdaExpr;
+        bool isMethodGroup = argNode.Kind == AstKind.Ident || argNode.Kind == AstKind.MemberAccess;
+        if (!isLambda && !isMethodGroup) {
             return this.Types.TypeError;
         }
 
-        int lambdaArity = argNode.ListLen;
+        int lambdaArity = isLambda ? argNode.ListLen : -1;
         List<int> matchingFuncs = new List<int>();
         int singleRawParam = 0;
+        bool hasExplicitMethodTArgs = methodTypeArgs != null && methodTypeArgs.Count > 0;
         for (int c = 0; c < candidates.Count; c = c + 1) {
             int cid = candidates[c];
             if (argIndex >= this.Symbols.GetParamCount(cid)) { continue; }
             Symbol ps = this.Symbols.GetSymbol(this.Symbols.GetParam(cid, argIndex));
             int pTid = this.Types.SubstituteType(ps.TypeId, ownerTpSyms, ownerTpArgs);
-            if (methodTypeArgs != null && methodTypeArgs.Count > 0 && this.Symbols.GetTypeParamCount(cid) == methodTypeArgs.Count) {
-                pTid = this.Types.SubstituteType(pTid, this.Symbols.GetTypeParamList(cid), methodTypeArgs);
+            int mtpCount = this.Symbols.GetTypeParamCount(cid);
+            if (mtpCount > 0) {
+                List<int> mtpSyms = this.Symbols.GetTypeParamList(cid);
+                if (hasExplicitMethodTArgs && methodTypeArgs.Count == mtpCount) {
+                    pTid = this.Types.SubstituteType(pTid, mtpSyms, methodTypeArgs);
+                } else if (checkedPrefixArgs != null && checkedPrefixArgs.Count > 0) {
+                    List<int> inf = this.Symbols.InferMethodTypeArgsForCall(cid, mtpSyms, checkedPrefixArgs, ownerTpSyms, ownerTpArgs, this.Types);
+                    this.FillMissingInferredTypeArgs(cid, mtpSyms, inf, checkedPrefixArgs, ownerTpSyms, ownerTpArgs);
+                    pTid = this.Types.SubstituteType(pTid, mtpSyms, inf);
+                }
             }
             int funcSig = this.ExtractFuncSignatureType(pTid);
-            if (funcSig > 0 && this.Types.GetType(funcSig).ArgLen == lambdaArity) {
+            if (funcSig > 0 && (!isLambda || this.Types.GetType(funcSig).ArgLen == lambdaArity)) {
                 matchingFuncs.Add(funcSig);
                 singleRawParam = pTid;
             }
@@ -757,20 +805,8 @@ public partial class TypeChecker {
         if (matchingFuncs.Count == 0) { return this.Types.TypeError; }
         if (matchingFuncs.Count == 1) { return singleRawParam; }
 
-        // Multiple delegate candidates with the same arity: if all agree on parameter types,
-        // synthesize a Func<P0, ..., Error> so the lambda infers its parameters while leaving return unconstrained.
-        List<int> sharedParams = new List<int>();
-        int firstFunc = matchingFuncs[0];
-        for (int p = 0; p < lambdaArity; p = p + 1) {
-            int p0 = this.Types.GetTypeArg(firstFunc, p);
-            for (int f = 1; f < matchingFuncs.Count; f = f + 1) {
-                if (this.Types.GetTypeArg(matchingFuncs[f], p) != p0) {
-                    return this.Types.TypeError;
-                }
-            }
-            sharedParams.Add(p0);
-        }
-        return this.Types.MakeFunc(this.Types.TypeError, sharedParams);
+        // Multiple delegate candidates: merge shared parameter types while leaving conflicting return unconstrained.
+        return this.MergeCandidateFuncSignatures(matchingFuncs, lambdaArity);
     }
 
     private int ResolveMethodGroupForExpected(int ownerSymId, int targetType, int nameId, int expectedTypeId) {

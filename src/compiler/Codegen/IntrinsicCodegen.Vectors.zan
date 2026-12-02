@@ -6,19 +6,10 @@ using Zan.Compiler.Llvm;
 namespace Zan.Compiler.Codegen;
 
 /// <summary>
-/// Portable LLVM vector IR lowering for System.Runtime.Intrinsics.{Vector128, Vector256}
-/// and System.Runtime.Intrinsics.X86.{Sse2, Sse42}.
+/// Portable LLVM vector IR lowering for 128-bit / 256-bit SIMD and SSE intrinsics,
+/// dispatched strictly by IntrinsicKind.
 /// </summary>
 public partial class IntrinsicCodegen {
-    public static bool IsVectorIntrinsicName(string full) {
-        if (full == null || full.Length == 0) {
-            return false;
-        }
-        return full.StartsWith("System.Runtime.Intrinsics.Vector128.") ||
-               full.StartsWith("System.Runtime.Intrinsics.Vector256.") ||
-               full.StartsWith("System.Runtime.Intrinsics.X86.Sse2.") ||
-               full.StartsWith("System.Runtime.Intrinsics.X86.Sse42.");
-    }
 
     private nint VecStructToLlvmVec(nint structVal, int structTid, nint vecTy) {
         nint structTy = this.mapper.MapType(structTid);
@@ -167,7 +158,7 @@ public partial class IntrinsicCodegen {
     }
 
     private bool TryEmitVectorIntrinsic(
-        string fullName,
+        IntrinsicKind kind,
         nint[] argVals,
         int[] argTids,
         int retTypeId,
@@ -178,7 +169,7 @@ public partial class IntrinsicCodegen {
         outTypeId = retTypeId;
         int argc = argVals != null ? argVals.Length : 0;
 
-        if (fullName == "System.Runtime.Intrinsics.X86.Sse42.Crc32" && argc >= 2) {
+        if (kind == IntrinsicKind.Sse42Crc32 && argc >= 2) {
             int dataBits = this.mapper.GetIntBitWidth(argTids[1]);
             if (dataBits <= 0) { dataBits = 8; }
             bool is64 = this.mapper.GetIntBitWidth(retTypeId) == 64;
@@ -187,18 +178,14 @@ public partial class IntrinsicCodegen {
             return true;
         }
 
-        bool isVec128 = fullName.StartsWith("System.Runtime.Intrinsics.Vector128.");
-        bool isVec256 = fullName.StartsWith("System.Runtime.Intrinsics.Vector256.");
-        bool isSse2 = fullName.StartsWith("System.Runtime.Intrinsics.X86.Sse2.");
-        if (!isVec128 && !isVec256 && !isSse2) {
+        bool isVec128 = IntrinsicCatalog.IsVec128(kind);
+        bool isVec256 = IntrinsicCatalog.IsVec256(kind);
+        if (!isVec128 && !isVec256) {
             return false;
         }
 
         uint byteLanes = isVec256 ? 32U : 16U;
-        string method = "";
-        if (isVec128) { method = fullName.Substring(36); }
-        else if (isVec256) { method = fullName.Substring(36); }
-        else { method = fullName.Substring(35); }
+        IntrinsicKind baseOp = IntrinsicCatalog.NormalizeVecBase(kind);
 
         nint i8Ty = this.ctx.Int8Type();
         nint i32Ty = this.ctx.Int32Type();
@@ -207,7 +194,7 @@ public partial class IntrinsicCodegen {
         nint vecI8Ty = this.ctx.VectorType(i8Ty, byteLanes);
         nint vecF32Ty = this.ctx.VectorType(f32Ty, byteLanes / 4U);
 
-        if (method == "Create") {
+        if (baseOp == IntrinsicKind.Vec128Create) {
             if (argc == 1) {
                 int tid0 = argTids[0];
                 nint vec = 0;
@@ -234,7 +221,7 @@ public partial class IntrinsicCodegen {
             }
         }
 
-        if ((method == "Load" || method == "LoadVector128") && argc >= 1) {
+        if (baseOp == IntrinsicKind.Vec128Load && argc >= 1) {
             nint ptr = this.ResolveVectorMemPtr(argVals[0], argTids[0], argc >= 2 ? argVals[1] : 0, argc >= 2);
             nint v = this.builder.BuildLoad2(vecI8Ty, ptr, "vec.load");
             this.builder.SetAlignment(v, 1U);
@@ -243,7 +230,7 @@ public partial class IntrinsicCodegen {
             return true;
         }
 
-        if (method == "Store" && argc >= 2) {
+        if (baseOp == IntrinsicKind.Vec128Store && argc >= 2) {
             bool hasOff = argc >= 3;
             nint ptr = this.ResolveVectorMemPtr(argVals[0], argTids[0], hasOff ? argVals[1] : 0, hasOff);
             int srcIdx = hasOff ? 2 : 1;
@@ -255,7 +242,7 @@ public partial class IntrinsicCodegen {
             return true;
         }
 
-        if (method == "Prefetch" && argc >= 1) {
+        if (baseOp == IntrinsicKind.Vec128Prefetch && argc >= 1) {
             nint ptr = this.ResolveVectorMemPtr(argVals[0], argTids[0], argc >= 2 ? argVals[1] : 0, argc >= 2);
             nint[] ov = new nint[1];
             ov[0] = this.ctx.PtrType();
@@ -274,7 +261,7 @@ public partial class IntrinsicCodegen {
             return true;
         }
 
-        if ((method == "ExtractMostSignificantBits" || method == "MoveMask") && argc >= 1) {
+        if (baseOp == IntrinsicKind.Vec128ExtractMsb && argc >= 1) {
             nint v = this.VecStructToLlvmVec(argVals[0], argTids[0], vecI8Ty);
             outVal = this.EmitVecExtractMsb(v, byteLanes);
             outTypeId = this.mir.Types.TypeI32;
@@ -282,42 +269,43 @@ public partial class IntrinsicCodegen {
         }
 
         if (argc >= 2) {
-            if (method == "And" || method == "Or" || method == "Xor" || method == "AndNot" ||
-                method == "Add" || method == "Subtract" || method == "Equals" || method == "CompareEqual" ||
-                method == "GreaterThan" || method == "LessThan" || method == "AddSaturate" ||
-                method == "SubtractSaturate" || method == "Min" || method == "Max" || method == "Average" ||
-                method == "Shuffle" || method == "UnpackLow" || method == "UnpackHigh") {
+            if ((int)baseOp >= (int)IntrinsicKind.Vec128And && (int)baseOp <= (int)IntrinsicKind.Vec128UnpackHigh) {
                 nint va = this.VecStructToLlvmVec(argVals[0], argTids[0], vecI8Ty);
                 nint vb = this.VecStructToLlvmVec(argVals[1], argTids[1], vecI8Ty);
                 nint vr = va;
-                if (method == "And") { vr = this.builder.BuildAnd(va, vb, "v.and"); }
-                else if (method == "Or") { vr = this.builder.BuildOr(va, vb, "v.or"); }
-                else if (method == "Xor") { vr = this.builder.BuildXor(va, vb, "v.xor"); }
-                else if (method == "AndNot") { vr = this.builder.BuildAnd(this.builder.BuildNot(va, "v.not"), vb, "v.andn"); }
-                else if (method == "Add") { vr = this.builder.BuildAdd(va, vb, "v.add"); }
-                else if (method == "Subtract") { vr = this.builder.BuildSub(va, vb, "v.sub"); }
-                else if (method == "Equals" || method == "CompareEqual") { vr = this.EmitVecByteCmpMask(LlvmIntPredicate.Eq, va, vb, byteLanes); }
-                else if (method == "GreaterThan") { vr = this.EmitVecByteCmpMask(LlvmIntPredicate.Sgt, va, vb, byteLanes); }
-                else if (method == "LessThan") { vr = this.EmitVecByteCmpMask(LlvmIntPredicate.Slt, va, vb, byteLanes); }
-                else if (method == "AddSaturate") { vr = this.EmitVecBinaryIntrinsic("llvm.uadd.sat", vecI8Ty, va, vb); }
-                else if (method == "SubtractSaturate") { vr = this.EmitVecBinaryIntrinsic("llvm.usub.sat", vecI8Ty, va, vb); }
-                else if (method == "Min") { vr = this.EmitVecBinaryIntrinsic("llvm.umin", vecI8Ty, va, vb); }
-                else if (method == "Max") { vr = this.EmitVecBinaryIntrinsic("llvm.umax", vecI8Ty, va, vb); }
-                else if (method == "Average") { vr = this.EmitVecAverageU8(va, vb, byteLanes); }
-                else if (method == "Shuffle") { vr = this.EmitVecShuffle16(va, vb); }
-                else if (method == "UnpackLow") { vr = this.EmitVecUnpack16(va, vb, false); }
-                else if (method == "UnpackHigh") { vr = this.EmitVecUnpack16(va, vb, true); }
+                switch (baseOp) {
+                    case IntrinsicKind.Vec128And: vr = this.builder.BuildAnd(va, vb, "v.and"); break;
+                    case IntrinsicKind.Vec128Or: vr = this.builder.BuildOr(va, vb, "v.or"); break;
+                    case IntrinsicKind.Vec128Xor: vr = this.builder.BuildXor(va, vb, "v.xor"); break;
+                    case IntrinsicKind.Vec128AndNot: vr = this.builder.BuildAnd(this.builder.BuildNot(va, "v.not"), vb, "v.andn"); break;
+                    case IntrinsicKind.Vec128Add: vr = this.builder.BuildAdd(va, vb, "v.add"); break;
+                    case IntrinsicKind.Vec128Subtract: vr = this.builder.BuildSub(va, vb, "v.sub"); break;
+                    case IntrinsicKind.Vec128Equals: vr = this.EmitVecByteCmpMask(LlvmIntPredicate.Eq, va, vb, byteLanes); break;
+                    case IntrinsicKind.Vec128GreaterThan: vr = this.EmitVecByteCmpMask(LlvmIntPredicate.Sgt, va, vb, byteLanes); break;
+                    case IntrinsicKind.Vec128LessThan: vr = this.EmitVecByteCmpMask(LlvmIntPredicate.Slt, va, vb, byteLanes); break;
+                    case IntrinsicKind.Vec128AddSaturate: vr = this.EmitVecBinaryIntrinsic("llvm.uadd.sat", vecI8Ty, va, vb); break;
+                    case IntrinsicKind.Vec128SubtractSaturate: vr = this.EmitVecBinaryIntrinsic("llvm.usub.sat", vecI8Ty, va, vb); break;
+                    case IntrinsicKind.Vec128Min: vr = this.EmitVecBinaryIntrinsic("llvm.umin", vecI8Ty, va, vb); break;
+                    case IntrinsicKind.Vec128Max: vr = this.EmitVecBinaryIntrinsic("llvm.umax", vecI8Ty, va, vb); break;
+                    case IntrinsicKind.Vec128Average: vr = this.EmitVecAverageU8(va, vb, byteLanes); break;
+                    case IntrinsicKind.Vec128Shuffle: vr = this.EmitVecShuffle16(va, vb); break;
+                    case IntrinsicKind.Vec128UnpackLow: vr = this.EmitVecUnpack16(va, vb, false); break;
+                    case IntrinsicKind.Vec128UnpackHigh: vr = this.EmitVecUnpack16(va, vb, true); break;
+                    default: break;
+                }
                 outVal = this.LlvmVecToVecStruct(vr, retTypeId);
                 outTypeId = retTypeId;
                 return true;
             }
 
-            if (method == "Multiply" || method == "AddFloat" || method == "SubtractFloat") {
+            if (baseOp == IntrinsicKind.Vec128Multiply ||
+                baseOp == IntrinsicKind.Vec128AddFloat ||
+                baseOp == IntrinsicKind.Vec128SubtractFloat) {
                 nint va = this.VecStructToLlvmVec(argVals[0], argTids[0], vecF32Ty);
                 nint vb = this.VecStructToLlvmVec(argVals[1], argTids[1], vecF32Ty);
                 nint vr = va;
-                if (method == "Multiply") { vr = this.builder.BuildFMul(va, vb, "v.fmul"); }
-                else if (method == "AddFloat") { vr = this.builder.BuildFAdd(va, vb, "v.fadd"); }
+                if (baseOp == IntrinsicKind.Vec128Multiply) { vr = this.builder.BuildFMul(va, vb, "v.fmul"); }
+                else if (baseOp == IntrinsicKind.Vec128AddFloat) { vr = this.builder.BuildFAdd(va, vb, "v.fadd"); }
                 else { vr = this.builder.BuildFSub(va, vb, "v.fsub"); }
                 outVal = this.LlvmVecToVecStruct(vr, retTypeId);
                 outTypeId = retTypeId;
@@ -325,7 +313,7 @@ public partial class IntrinsicCodegen {
             }
         }
 
-        if (method == "ConditionalSelect" && argc >= 3) {
+        if (baseOp == IntrinsicKind.Vec128ConditionalSelect && argc >= 3) {
             nint vc = this.VecStructToLlvmVec(argVals[0], argTids[0], vecI8Ty);
             nint vl = this.VecStructToLlvmVec(argVals[1], argTids[1], vecI8Ty);
             nint vr = this.VecStructToLlvmVec(argVals[2], argTids[2], vecI8Ty);
@@ -339,7 +327,7 @@ public partial class IntrinsicCodegen {
             return true;
         }
 
-        if (method == "MultiplyAdd" && argc >= 3) {
+        if (baseOp == IntrinsicKind.Vec128MultiplyAdd && argc >= 3) {
             nint va = this.VecStructToLlvmVec(argVals[0], argTids[0], vecF32Ty);
             nint vb = this.VecStructToLlvmVec(argVals[1], argTids[1], vecF32Ty);
             nint vc = this.VecStructToLlvmVec(argVals[2], argTids[2], vecF32Ty);
@@ -355,7 +343,7 @@ public partial class IntrinsicCodegen {
             return true;
         }
 
-        if ((method == "Sqrt" || method == "ReciprocalSqrt") && argc >= 1) {
+        if ((baseOp == IntrinsicKind.Vec128Sqrt || baseOp == IntrinsicKind.Vec128ReciprocalSqrt) && argc >= 1) {
             nint va = this.VecStructToLlvmVec(argVals[0], argTids[0], vecF32Ty);
             nint[] ov = new nint[1];
             ov[0] = vecF32Ty;
@@ -364,7 +352,7 @@ public partial class IntrinsicCodegen {
             nint sq = (fn != 0 && fnTy != 0)
                 ? this.builder.BuildCall2(fnTy, fn, new nint[] { va }, "v.sqrt")
                 : va;
-            if (method == "ReciprocalSqrt") {
+            if (baseOp == IntrinsicKind.Vec128ReciprocalSqrt) {
                 nint ones = this.EmitVecBroadcast(this.ctx.ConstReal(f32Ty, 1.0), f32Ty, byteLanes / 4U);
                 sq = this.builder.BuildFDiv(ones, sq, "v.rsqrt");
             }

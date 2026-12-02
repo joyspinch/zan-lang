@@ -439,29 +439,11 @@ public partial class MirCodegen {
     }
 
     private bool IsBuiltinConsoleSym(int symId) {
-        if (symId <= 0 || this.mir.Symbols == null || this.mir.Interner == null) {
+        if (this.mir == null) {
             return false;
         }
-        Symbol s = this.mir.Symbols.GetSymbol(symId);
-        if (!s.IsValid() || s.Kind != SymbolKind.Method) {
-            return false;
-        }
-        bool isExt = (s.Flags & AstFlags.Extern()) != 0 || (s.ExtraFlags & SymExtraFlags.DllImport()) != 0;
-        if (!isExt) {
-            return false;
-        }
-        // Only bridge when no explicit C runtime symbol was specified via [DllImport(EntryPoint=...)].
-        if (s.LinkNameId > 0) {
-            string link = this.mir.Interner.Get(s.LinkNameId);
-            if (link != "WriteLine" && link != "Write" && link != "ErrorWriteLine" && link != "ErrorWrite") {
-                return false;
-            }
-        }
-        string full = s.FullNameId > 0 ? this.mir.Interner.Get(s.FullNameId) : "";
-        return full == "System.Console.WriteLine" || full == "Console.WriteLine" ||
-               full == "System.Console.Write" || full == "Console.Write" ||
-               full == "System.Console.ErrorWriteLine" || full == "Console.ErrorWriteLine" ||
-               full == "System.Console.ErrorWrite" || full == "Console.ErrorWrite";
+        IntrinsicKind kind = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, symId);
+        return IntrinsicCatalog.IsConsole(kind);
     }
 
     private bool IsBuiltinIntrinsicFunc(MirFunc fn) {
@@ -472,31 +454,11 @@ public partial class MirCodegen {
     }
 
     private bool IsBuiltinIntrinsicSym(int symId) {
-        if (symId <= 0 || this.mir.Symbols == null || this.mir.Interner == null) {
+        if (this.mir == null) {
             return false;
         }
-        if (this.intrinsics != null && this.intrinsics.IsHardwareIntrinsicSym(symId)) {
-            return true;
-        }
-        Symbol s = this.mir.Symbols.GetSymbol(symId);
-        if (!s.IsValid() || s.Kind != SymbolKind.Method) {
-            return false;
-        }
-        string full = s.FullNameId > 0 ? this.mir.Interner.Get(s.FullNameId) : "";
-        if (this.IsAsyncTaskIntrinsicName(full) || this.IsNativeMemoryIntrinsicName(full)) {
-            return true;
-        }
-        return full == "System.ZanCoreRt.HashKey" ||
-               full == "System.ZanCoreRt.BytesToStr" ||
-               full == "System.ZanCoreRt.ReadByte" ||
-               full == "System.ZanCoreRt.WriteByte" ||
-               full == "System.ZanCoreRt.ReadI32" ||
-               full == "System.ZanCoreRt.WriteI32" ||
-               full == "System.ZanCoreRt.ReadNInt" ||
-               full == "System.NativeMemory.Invoke" ||
-               full == "System.NativeMemory.InvokeVoid" ||
-               full == "System.Environment.ArgCount" ||
-               full == "System.Environment.ArgAt";
+        IntrinsicKind kind = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, symId);
+        return IntrinsicCatalog.IsBuiltinCodegen(kind);
     }
 
     // ---- Function Body Lowering ----
@@ -605,6 +567,10 @@ public partial class MirCodegen {
                     this.debugInfo.SetLocation(blk.Insts[k].Span, this.builder);
                 }
                 this.EmitInst(blk.Insts[k]);
+                nint curBb = this.builder.GetInsertBlock();
+                if (curBb != 0 && this.mod.GetBasicBlockTerminator(curBb) != 0) {
+                    break;
+                }
             }
 
             nint activeBb = this.builder.GetInsertBlock();
@@ -1742,43 +1708,58 @@ public partial class MirCodegen {
     }
 
     private void EmitBuiltinIntrinsicCall(int dstLocal, int retTypeId, int symId, int argStart, int argLen) {
-        Symbol s = this.mir.Symbols.GetSymbol(symId);
-        string full = s.FullNameId > 0 ? this.mir.Interner.Get(s.FullNameId) : "";
+        IntrinsicKind kind = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, symId);
+        if (kind == IntrinsicKind.None) {
+            return;
+        }
 
-        if (this.intrinsics != null && this.intrinsics.IsHardwareIntrinsicSym(symId)) {
+        if (this.intrinsics != null && IntrinsicCatalog.IsHardware(kind)) {
             int fid = this.mir.LookupFuncBySym(symId);
             FuncDeclInfo decl = (fid >= 0 && fid < this.funcDecls.Count) ? this.funcDecls[fid] : null;
-            int effRetTid = decl != null ? decl.RetTypeId : retTypeId;
+            bool useDeclRet = decl != null && decl.RetTypeId > 0 &&
+                this.mir.Types.GetType(decl.RetTypeId).Kind != TypeKind.TypeParam;
+            int effRetTid = useDeclRet ? decl.RetTypeId : retTypeId;
             nint[] argVals = new nint[argLen];
             int[] argTids = new int[argLen];
             for (int i = 0; i < argLen; i = i + 1) {
                 int argLocal = this.curFunc.ArgPool[argStart + i];
-                int pTid = (decl != null && i < decl.ParamTypeIds.Count)
-                    ? decl.ParamTypeIds[i]
-                    : this.curFunc.Locals[argLocal].TypeId;
+                int pTid = this.curFunc.Locals[argLocal].TypeId;
+                if (decl != null && i < decl.ParamTypeIds.Count) {
+                    int declPTid = decl.ParamTypeIds[i];
+                    SemaType dti = this.mir.Types.GetType(declPTid);
+                    bool isGenericParam = dti.Kind == TypeKind.TypeParam ||
+                        (dti.Kind == TypeKind.Ref && dti.ElemTypeId > 0 &&
+                         this.mir.Types.GetType(dti.ElemTypeId).Kind == TypeKind.TypeParam);
+                    if (!isGenericParam) {
+                        pTid = declPTid;
+                    }
+                }
                 argTids[i] = pTid;
                 argVals[i] = this.PrepareCallArg(argLocal, pTid);
             }
             nint outVal = 0;
             int outTid = effRetTid;
-            if (this.intrinsics.TryEmit(full, argVals, argTids, effRetTid, out outVal, out outTid)) {
+            if (this.intrinsics.TryEmit(kind, argVals, argTids, effRetTid, out outVal, out outTid)) {
                 if (outVal != 0 && dstLocal >= 0 && outTid != this.mir.Types.TypeVoid) {
                     int dstTid = this.curFunc.Locals[dstLocal].TypeId;
                     nint finalVal = this.CoerceValue(outVal, outTid, dstTid);
                     this.StoreLocalRaw(dstLocal, finalVal, dstTid);
+                    if (kind == IntrinsicKind.HintBlackBox) {
+                        this.EmitArcRetain(dstLocal);
+                    }
                 }
                 return;
             }
         }
 
-        if (this.TryEmitAsyncTaskIntrinsic(full, dstLocal, retTypeId, argStart, argLen)) {
+        if (this.TryEmitAsyncTaskIntrinsic(kind, dstLocal, retTypeId, argStart, argLen)) {
             return;
         }
-        if (this.TryEmitEnvArgIntrinsic(full, dstLocal, argStart, argLen)) {
+        if (this.TryEmitEnvArgIntrinsic(kind, dstLocal, argStart, argLen)) {
             return;
         }
 
-        if (full == "System.ZanCoreRt.HashKey" && argLen >= 1) {
+        if (kind == IntrinsicKind.CoreRtHashKey && argLen >= 1) {
             int argLocal = this.curFunc.ArgPool[argStart];
             int argTid = this.curFunc.Locals[argLocal].TypeId;
             SemaType argTi = this.mir.Types.GetType(argTid);
@@ -1821,7 +1802,7 @@ public partial class MirCodegen {
             return;
         }
 
-        if (full == "System.ZanCoreRt.BytesToStr" && argLen >= 3) {
+        if (kind == IntrinsicKind.CoreRtBytesToStr && argLen >= 3) {
             int arrLocal = this.curFunc.ArgPool[argStart];
             int startLocal = this.curFunc.ArgPool[argStart + 1];
             int lenLocal = this.curFunc.ArgPool[argStart + 2];
@@ -1843,15 +1824,15 @@ public partial class MirCodegen {
             return;
         }
 
-        if (full == "System.NativeMemory.Invoke" || full == "System.NativeMemory.InvokeVoid") {
-            this.EmitNativeInvokeIntrinsic(dstLocal, retTypeId, full == "System.NativeMemory.InvokeVoid", argStart, argLen);
+        if (IntrinsicCatalog.IsNativeMemoryInvoke(kind)) {
+            this.EmitNativeInvokeIntrinsic(dstLocal, retTypeId, kind == IntrinsicKind.NativeMemInvokeVoid, argStart, argLen);
             return;
         }
-        if (this.TryEmitNativeMemoryIntrinsic(dstLocal, retTypeId, full, argStart, argLen)) {
+        if (this.TryEmitNativeMemoryIntrinsic(dstLocal, retTypeId, kind, argStart, argLen)) {
             return;
         }
 
-        this.EmitRawMemIntrinsic(dstLocal, full, argStart, argLen);
+        this.EmitRawMemIntrinsic(dstLocal, kind, argStart, argLen);
     }
 
     private void EmitNativeInvokeIntrinsic(int dstLocal, int retTypeId, bool isVoid, int argStart, int argLen) {
@@ -1884,7 +1865,7 @@ public partial class MirCodegen {
         }
     }
 
-    private void EmitRawMemIntrinsic(int dstLocal, string full, int argStart, int argLen) {
+    private void EmitRawMemIntrinsic(int dstLocal, IntrinsicKind kind, int argStart, int argLen) {
         if (argLen < 2) { return; }
         int ptrLoc = this.curFunc.ArgPool[argStart];
         int offLoc = this.curFunc.ArgPool[argStart + 1];
@@ -1893,39 +1874,44 @@ public partial class MirCodegen {
         nint addrInt = this.builder.BuildAdd(baseInt, offInt, "rmem.addr");
         nint addrPtr = this.builder.BuildIntToPtr(addrInt, this.ctx.PtrType(), "rmem.ptr");
 
-        if (full == "System.ZanCoreRt.ReadByte") {
-            nint v = this.builder.BuildLoad2(this.ctx.Int8Type(), addrPtr, "rmem.rb");
-            if (dstLocal >= 0) { this.StoreLocalRaw(dstLocal, v, this.mir.Types.TypeU8); }
-            return;
-        }
-        if (full == "System.ZanCoreRt.WriteByte" && argLen >= 3) {
-            int valLoc = this.curFunc.ArgPool[argStart + 2];
-            nint v = this.CoerceValue(this.LoadLocal(valLoc), this.curFunc.Locals[valLoc].TypeId, this.mir.Types.TypeU8);
-            this.builder.BuildStore(v, addrPtr);
-            return;
-        }
-        if (full == "System.ZanCoreRt.ReadI32") {
-            nint v = this.builder.BuildLoad2(this.ctx.Int32Type(), addrPtr, "rmem.ri32");
-            if (dstLocal >= 0) { this.StoreLocalRaw(dstLocal, v, this.mir.Types.TypeI32); }
-            return;
-        }
-        if (full == "System.ZanCoreRt.WriteI32" && argLen >= 3) {
-            int valLoc = this.curFunc.ArgPool[argStart + 2];
-            nint v = this.CoerceValue(this.LoadLocal(valLoc), this.curFunc.Locals[valLoc].TypeId, this.mir.Types.TypeI32);
-            this.builder.BuildStore(v, addrPtr);
-            return;
-        }
-        if (full == "System.ZanCoreRt.ReadNInt") {
-            nint v = this.builder.BuildLoad2(this.mapper.MapType(this.mir.Types.TypeNInt), addrPtr, "rmem.rni");
-            if (dstLocal >= 0) { this.StoreLocalRaw(dstLocal, v, this.mir.Types.TypeNInt); }
-            return;
+        switch (kind) {
+            case IntrinsicKind.CoreRtReadByte: {
+                nint v = this.builder.BuildLoad2(this.ctx.Int8Type(), addrPtr, "rmem.rb");
+                if (dstLocal >= 0) { this.StoreLocalRaw(dstLocal, v, this.mir.Types.TypeU8); }
+                return;
+            }
+            case IntrinsicKind.CoreRtWriteByte:
+                if (argLen >= 3) {
+                    int valLoc = this.curFunc.ArgPool[argStart + 2];
+                    nint v = this.CoerceValue(this.LoadLocal(valLoc), this.curFunc.Locals[valLoc].TypeId, this.mir.Types.TypeU8);
+                    this.builder.BuildStore(v, addrPtr);
+                }
+                return;
+            case IntrinsicKind.CoreRtReadI32: {
+                nint v = this.builder.BuildLoad2(this.ctx.Int32Type(), addrPtr, "rmem.ri32");
+                if (dstLocal >= 0) { this.StoreLocalRaw(dstLocal, v, this.mir.Types.TypeI32); }
+                return;
+            }
+            case IntrinsicKind.CoreRtWriteI32:
+                if (argLen >= 3) {
+                    int valLoc = this.curFunc.ArgPool[argStart + 2];
+                    nint v = this.CoerceValue(this.LoadLocal(valLoc), this.curFunc.Locals[valLoc].TypeId, this.mir.Types.TypeI32);
+                    this.builder.BuildStore(v, addrPtr);
+                }
+                return;
+            case IntrinsicKind.CoreRtReadNInt: {
+                nint v = this.builder.BuildLoad2(this.mapper.MapType(this.mir.Types.TypeNInt), addrPtr, "rmem.rni");
+                if (dstLocal >= 0) { this.StoreLocalRaw(dstLocal, v, this.mir.Types.TypeNInt); }
+                return;
+            }
+            default:
+                return;
         }
     }
 
     private void EmitBuiltinConsoleCall(int symId, int argStart, int argLen) {
-        Symbol s = this.mir.Symbols.GetSymbol(symId);
-        string name = s.NameId > 0 ? this.mir.Interner.Get(s.NameId) : "WriteLine";
-        bool isLine = name == "WriteLine" || name == "ErrorWriteLine";
+        IntrinsicKind kind = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, symId);
+        bool isLine = kind == IntrinsicKind.ConsoleWriteLine || kind == IntrinsicKind.ConsoleErrorWriteLine;
 
         if (argLen <= 0) {
             if (isLine) {
