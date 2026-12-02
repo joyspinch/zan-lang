@@ -1774,29 +1774,81 @@ public partial class TypeChecker {
         // Pre-probe candidate list to supply target delegate types to lambda arguments.
         List<int> candidates = this.Symbols.LookupMembers(ownerSymId, methodNameId);
 
-        // Variadic native C function-pointer invocation intrinsics:
-        // System.NativeMemory.Invoke<TRet>(nint fnPtr, args...) and InvokeVoid(nint fnPtr, args...).
+        // Variadic native C function-pointer invocation & callback intrinsics:
+        // System.NativeMemory.Invoke<TRet>(nint fnPtr, args...), InvokeVoid(nint fnPtr, args...),
+        // InvokeWithCC<TRet>(string cc, nint fnPtr, args...), InvokeVoidWithCC(string cc, nint fnPtr, args...),
+        // and FunctionPointer(staticCallbackMethod).
         if (candidates.Count > 0 && ownerSymId > 0) {
             Symbol ownerSym = this.Symbols.GetSymbol(ownerSymId);
             string ownerFull = ownerSym.FullNameId > 0 ? this.Interner.Get(ownerSym.FullNameId) : "";
             string mName = this.Interner.Get(methodNameId);
-            if (ownerFull == "System.NativeMemory" && (mName == "Invoke" || mName == "InvokeVoid")) {
+            if (ownerFull == "System.NativeMemory" &&
+                (mName == "Invoke" || mName == "InvokeVoid" || mName == "InvokeWithCC" || mName == "InvokeVoidWithCC")) {
                 List<int> natArgTypes = new List<int>();
                 for (int i = 0; i < callNode.ListLen; i = i + 1) {
                     int argNodeId = this.Arena.GetChild(callNodeId, i);
                     natArgTypes.Add(this.CheckExpr(argNodeId, this.Types.TypeError));
                 }
                 outArgTypes = natArgTypes;
-                if (natArgTypes.Count < 1) {
-                    this.Diag.Error("S0114", "NativeMemory." + mName + " requires at least 1 argument (function pointer)", errSpan);
+                bool withCc = mName == "InvokeWithCC" || mName == "InvokeVoidWithCC";
+                bool isVoid = mName == "InvokeVoid" || mName == "InvokeVoidWithCC";
+                int minArgs = withCc ? 2 : 1;
+                if (natArgTypes.Count < minArgs) {
+                    this.Diag.Error(
+                        "S0114",
+                        withCc
+                            ? "NativeMemory." + mName + " requires at least 2 arguments (calling convention and function pointer)"
+                            : "NativeMemory." + mName + " requires at least 1 argument (function pointer)",
+                        errSpan
+                    );
                     return true;
                 }
                 int intrSym = candidates[0];
-                int natRet = mName == "InvokeVoid"
+                int natRet = isVoid
                     ? this.Types.TypeVoid
                     : (methodTypeArgs != null && methodTypeArgs.Count > 0 ? methodTypeArgs[0] : this.Types.TypeNInt);
                 this.RecordNode(callNodeId, natRet, intrSym);
                 outRetType = natRet;
+                return true;
+            }
+            if (ownerFull == "System.NativeMemory" && mName == "FunctionPointer") {
+                List<int> fpArgTypes = new List<int>();
+                for (int i = 0; i < callNode.ListLen; i = i + 1) {
+                    int argNodeId = this.Arena.GetChild(callNodeId, i);
+                    fpArgTypes.Add(this.CheckExpr(argNodeId, this.Types.TypeError));
+                }
+                outArgTypes = fpArgTypes;
+                if (fpArgTypes.Count != 1) {
+                    this.Diag.Error("S0114", "NativeMemory.FunctionPointer expects exactly 1 argument (a static callback method)", errSpan);
+                    return true;
+                }
+                int targetArgId = this.Arena.GetChild(callNodeId, 0);
+                int targetSymId = targetArgId >= 0 && targetArgId < this.NodeSymbols.Length ? this.NodeSymbols[targetArgId] : 0;
+                if (targetSymId <= 0) {
+                    this.Diag.Error("S0114", "NativeMemory.FunctionPointer argument must reference a static [Export], [UnmanagedCallersOnly], or [DllImport] method", errSpan);
+                    return true;
+                }
+                Symbol targetSym = this.Symbols.GetSymbol(targetSymId);
+                if (targetSym.Kind != SymbolKind.Method || !targetSym.IsStatic()) {
+                    this.Diag.Error("S0114", "NativeMemory.FunctionPointer argument must reference a static method", errSpan);
+                    return true;
+                }
+                if (this.Symbols.GetTypeParamCount(targetSymId) > 0) {
+                    this.Diag.Error("S0114", "NativeMemory.FunctionPointer does not support generic methods", errSpan);
+                    return true;
+                }
+                int allowedMask = SymExtraFlags.Export() | SymExtraFlags.UnmanagedCallersOnly() | SymExtraFlags.DllImport();
+                if ((targetSym.ExtraFlags & allowedMask) == 0) {
+                    this.Diag.Error(
+                        "S0114",
+                        "NativeMemory.FunctionPointer target '" + this.Interner.Get(targetSym.NameId) + "' must be marked [Export], [UnmanagedCallersOnly], or [DllImport]",
+                        errSpan
+                    );
+                    return true;
+                }
+                int intrSym = candidates[0];
+                this.RecordNode(callNodeId, this.Types.TypeNInt, intrSym);
+                outRetType = this.Types.TypeNInt;
                 return true;
             }
         }
