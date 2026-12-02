@@ -42,8 +42,7 @@ function(check_scoped_html source marker)
     message(FATAL_ERROR "${source}: ${marker} is missing")
   endif()
   foreach(_symbol IN ITEMS ImageHttp HttpClient Tls ControlBootstrap SelectBox Upload Ribbon
-      Html_CreateNative Html_ParseDesign UserComponentRegistry_CreateRegistered
-      UserComponentRegistry_RegisterFactory ${_scoped_extra_exclusions})
+      Html_CreateNative Html_ParseDesign ${_scoped_extra_exclusions})
     string(REGEX MATCH "define[^\n]*@${_symbol}[^\n(]*[(]" _definition "${_ir}")
     if(NOT _definition STREQUAL "")
       message(FATAL_ERROR "${source}: scoped HTML GUI retains optional implementation: ${_definition}")
@@ -54,7 +53,6 @@ endfunction()
 
 check_scoped_html(docapp_test.zan GUI_DOCAPP_OK
   -DGUI_SCOPED_FACTORY --embed "${WORKDIR}/tests/gui/docapp_test.html")
-check_scoped_html(compref_designer_test.zan GUI_SCOPED_COMPONENTS_OK -DGUI_SCOPED_COMPONENTS)
 check_scoped_html(form_explicit_publish/Program.zan GUI_FORM_EXPLICIT_PUBLISH_OK
   --embed "${WORKDIR}/tests/gui/form_explicit_publish/main.html=publish-fixture/views/editor.html"
   --embed "${WORKDIR}/tests/gui/form_explicit_publish/actions.html=publish-fixture/fragments/actions.html")

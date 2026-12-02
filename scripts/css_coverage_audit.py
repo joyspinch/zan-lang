@@ -48,7 +48,6 @@ STYLE = os.path.join(ROOT, 'packages', 'Zan.Gui', 'src', 'Gui', 'Styling', 'Styl
 CORPUS_A = [
     'packages/Zan.Gui/src/Gui/skins/base.css',
     'packages/Zan.Gui/src/Gui/skins/*/skin.css',
-    'src/ide_zan/assets/ide.css',
     'templates/game/*/skins/base.css',
     'templates/game/*/skins/*/skin.css',
 ]

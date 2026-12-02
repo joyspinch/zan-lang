@@ -20,7 +20,6 @@ set(_banned "FillSector" "DrawSector" "FillArc" "DrawArc" "FillPie" "DrawPie")
 file(GLOB_RECURSE _sources
   "${_root_cmake}/examples/*.zan"
   "${_root_cmake}/templates/*.zan"
-  "${_root_cmake}/src/ide_zan/*.zan"
   "${_root_cmake}/packages/*/examples/*.zan"
 )
 

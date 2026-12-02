@@ -13,13 +13,13 @@ Guidance for humans and AI agents working in this repo. **本文件只是一行�
 |---|---|
 | `src/compiler` `src/runtime` `src/drivers` `src/lsp` `src/dap` `src/pm` | 纯 Zan 正式主干：编译器前后端 / 核心语言微运行时（ARC、IO、调度、同步）/ 平台原生驱动 / 语言服务器 / 调试适配器 / 包管理 |
 | `src/*_c`（`compiler_c` `runtime_c` `drivers_c` `accel_c` `embed_c` `common_c` `third_party_c` `lsp_c` `dap_c` `pm_c`） | 冻结的 Stage0 C 归档（pre-commit 硬锁，仅自举致命维护用 `ZAN_ALLOW_STAGE0_C=1` 放行） |
-| `src/ide_zan` `src/fmt` `src/doc` `src/check` `src/selfhost` | 自举 IDE（入口 src/IdeForm.html）/ 格式化 / 文档生成 / 静态检查 / 旧版自举编译器参考（.zan） |
+| `src/fmt` `src/doc` `src/check` `src/selfhost` | 格式化 / 文档生成 / 静态检查 / 旧版自举编译器参考（.zan） |
 | `stdlib` `packages` | 标准库（.zan + 原生驱动束）/ 可复用包 Zan.* |
-| `examples` `templates` `tests` `docs` | 示例 / IDE 新建项目模板 / 测试 / 文档 |
+| `examples` `templates` `tests` `docs` | 示例 / 项目模板 / 测试 / 文档 |
 | `cmake` `scripts` | 构建系统与维护脚本 |
 | `build` `dist` `_scratch` | 构建/发布产物与一次性工作（均 git-ignored，绝不提交） |
 
-ZanIDE 禁止任何自绘，必须全部用标准库组件来完成。
+GUI 应用与组件禁止任何自绘，必须全部用标准库组件来完成。
 
 git hooks（`core.hooksPath`，`cmake -B build` 自动配置）每次 commit/merge/push
 机检**遗留冲突标记**与**源码扩展名 >8 MiB 大文件**（WC §0）；`--no-verify`

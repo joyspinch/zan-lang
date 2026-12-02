@@ -51,7 +51,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # 各皮肤自己的观感，允许更有个性，按需用 --all 一并报出。
 MANAGED = [
     'packages/Zan.Gui/src/Gui/skins/base.css',
-    'src/ide_zan/assets/ide.css',
 ]
 SKINS = ['packages/Zan.Gui.Themes/skins/*/skin.css']
 
