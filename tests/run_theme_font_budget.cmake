@@ -25,10 +25,9 @@ set(_budget
   "packages/Zan.Gui/src/Gui/Styling/Theme.zan=15"
   "packages/Zan.Gui/src/Gui/Testing/UiDriver.zan=5"
   "packages/Zan.Gui.Charts/src/Gui/Component/Chart/Models/ResolvedSeries.zan=1"
-  "packages/Zan.Gui.CodeEditor/src/Gui/Component/CodeEditor/CodeEditor.zan=1"
 )
 set(_members "fontSizeTiny|fontSizeSmall|fontSizeMedium|fontSizeLarge|fontSizeHuge")
-set(_total_budget 37)
+set(_total_budget 36)
 file(GLOB_RECURSE _sources "${ROOT}/packages/Zan.Gui*/src/Gui/*.zan")
 
 set(_fail "")

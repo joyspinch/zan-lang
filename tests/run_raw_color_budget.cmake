@@ -27,7 +27,6 @@ set(_budget
   "packages/Zan.Gui/src/Gui/Rendering/Canvas.zan=1"                    # RGB 24-bit channel mask (0x00FFFFFF)
   "packages/Zan.Gui/src/Gui/Rendering/Canvas.Text.zan=2"               # RGB 24-bit channel mask (0x00FFFFFF)
   "packages/Zan.Gui/src/Gui/Text/RichTextParser.zan=6"                 # inline rich-text #R/#Y/#B/#G/#H/#L shortcut tags
-  "packages/Zan.Gui.CodeEditor/src/Gui/Component/CodeEditor/CodeEditor.Highlight.zan=1" # theme signature hash salt (0x5A5A5A5A)
   "packages/Zan.Gui.DataTable/src/Gui/Component/DataTable/Features/Sort.zan=1"          # FNV-1a hash offset basis (0x811C9DC5)
   "packages/Zan.Gui.DataTable/src/Gui/Component/DataTable/Models/QueryDescriptor.zan=2" # FNV-1a hash offset basis (0x811C9DC5)
   "packages/Zan.Gui.DataTable/src/Gui/Component/DataTable/Models/RowStyle.zan=8"        # RowStyle.Warning/Danger/Success/Muted model presets
@@ -35,7 +34,6 @@ set(_budget
 
 set(_skip_files
   "packages/Zan.Gui.Browser/src/Gui/Component/WebView/WebView2.zan"
-  "packages/Zan.Gui.CodeEditor/src/Gui/Component/CodeEditor/EditorPalette.zan"
   "packages/Zan.Gui.Charts/src/Gui/Component/Chart/ChartSkin.zan"
 )
 
