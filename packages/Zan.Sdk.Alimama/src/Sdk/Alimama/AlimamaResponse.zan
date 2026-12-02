@@ -1,0 +1,166 @@
+using System;
+using System.Json;
+
+namespace Sdk.Alimama;
+
+// Alimama 统一响应封装：兼容阿里妈妈 info.ok / MTOP ret / Soft resp_code / Sycm code / Raw 形态。
+public class AlimamaResponse {
+    public int StatusCode;
+    public string Raw;
+    public JsonValue? Value;
+    public JsonValue? Data;
+    public bool Ok;
+    public string ErrorCode;
+    public string ErrorMessage;
+    public string RedirectUrl;
+    public string TraceId;
+    public string RespCode;
+    public List<string> SetCookies;
+
+    public AlimamaResponse() {
+        this.StatusCode = 0;
+        this.Raw = "";
+        this.Value = null;
+        this.Data = null;
+        this.Ok = false;
+        this.ErrorCode = "";
+        this.ErrorMessage = "";
+        this.RedirectUrl = "";
+        this.TraceId = "";
+        this.RespCode = "";
+        this.SetCookies = new List<string>();
+    }
+
+    internal static AlimamaResponse Parse(int statusCode, string body, List<string> setCookies,
+        AlimamaEnvelopeMode mode) {
+        string rawBody = body == null ? "" : body;
+        string cleaned = AlimamaSign.StripJsonp(rawBody);
+        JsonValue? root = null;
+        if (cleaned.Length > 0 && (cleaned.StartsWith("{") || cleaned.StartsWith("["))) {
+            try {
+                root = JsonValue.Parse(cleaned);
+            } catch {
+                root = null;
+            }
+        }
+
+        string traceId = "";
+        if (root != null && root.IsObject()) {
+            traceId = AlimamaJson.GetString(root, "traceId", "");
+            if (traceId.Length == 0) { traceId = AlimamaJson.GetString(root, "requestId", ""); }
+        }
+
+        if (statusCode < 200 || statusCode >= 300) {
+            throw new AlimamaException("http." + Convert.ToString(statusCode),
+                "平台返回 HTTP " + Convert.ToString(statusCode), statusCode, traceId, "", rawBody);
+        }
+
+        AlimamaResponse resp = new AlimamaResponse();
+        resp.StatusCode = statusCode;
+        resp.Raw = rawBody;
+        resp.Value = root;
+        resp.TraceId = traceId;
+        resp.SetCookies = setCookies;
+
+        if (mode == AlimamaEnvelopeMode.Raw) {
+            resp.Ok = true;
+            if (root != null && root.IsObject()) {
+                JsonValue? dataNode = root.Get("data");
+                resp.Data = dataNode != null ? dataNode : root;
+            } else {
+                resp.Data = root;
+            }
+            return resp;
+        }
+
+        if (root == null) {
+            throw new AlimamaException("client.badResponse", "响应不是有效的 JSON",
+                statusCode, traceId, "", rawBody);
+        }
+
+        if (!root.IsObject()) {
+            // 顶层 JSON 数组（部分后台/配置接口直接返回数组）
+            resp.Ok = true;
+            resp.Data = root;
+            return resp;
+        }
+
+        // 1) 阿里妈妈 One / Dmp 标准信封：{ info: { ok, errorCode, message, redirectUrl }, data }
+        JsonValue? info = root.Get("info");
+        if (info != null && info.IsObject()) {
+            bool infoOk = AlimamaJson.GetBool(info, "ok", true);
+            string errCode = AlimamaJson.GetString(info, "errorCode", "");
+            string errMsg = AlimamaJson.GetString(info, "message", "");
+            string redir = AlimamaJson.GetString(info, "redirectUrl", "");
+            resp.ErrorCode = errCode;
+            resp.ErrorMessage = errMsg;
+            resp.RedirectUrl = redir;
+            if (!infoOk) {
+                string code = errCode.Length > 0 ? errCode : (redir.Length > 0 ? "NOT_LOGIN" : "platform.error");
+                string msg = errMsg.Length > 0 ? errMsg : (redir.Length > 0 ? "登录态失效，需要重新登录" : "平台业务返回失败");
+                throw new AlimamaException(code, msg, statusCode, traceId, redir, rawBody);
+            }
+            resp.Ok = true;
+            JsonValue? dataNode = root.Get("data");
+            resp.Data = dataNode != null ? dataNode : root;
+            return resp;
+        }
+
+        // 2) MTOP H5 信封：{ ret: ["SUCCESS::调用成功"], data: ... }
+        JsonValue? ret = root.Get("ret");
+        if (ret != null && ret.IsArray() && ret.Count() > 0) {
+            JsonValue? first = ret.At(0);
+            string firstStr = first != null ? first.AsString("") : "";
+            int sep = firstStr.IndexOf("::");
+            string mtopCode = sep > 0 ? firstStr.Substring(0, sep) : firstStr;
+            string mtopMsg = sep > 0 ? firstStr.Substring(sep + 2) : "";
+            if (!mtopCode.StartsWith("SUCCESS")) {
+                throw new AlimamaException(mtopCode.Length > 0 ? mtopCode : "mtop.error",
+                    mtopMsg.Length > 0 ? mtopMsg : firstStr, statusCode, traceId, "", rawBody);
+            }
+            resp.Ok = true;
+            JsonValue? dataNode = root.Get("data");
+            resp.Data = dataNode != null ? dataNode : root;
+            return resp;
+        }
+
+        // 3) Soft / Service 授权后台信封：{ resp_code: "0000", resp_msg/msg: "...", datas/data: ... }
+        JsonValue? respCodeNode = root.Get("resp_code");
+        if (respCodeNode != null && !respCodeNode.IsNull()) {
+            string rc = respCodeNode.IsString() ? respCodeNode.AsString("") : respCodeNode.ToJson();
+            resp.RespCode = rc;
+            string msg = AlimamaJson.GetString(root, "resp_msg",
+                AlimamaJson.GetString(root, "msg", AlimamaJson.GetString(root, "message", "")));
+            if (rc != "0000" && rc != "0" && rc != "200") {
+                throw new AlimamaException(rc, msg.Length > 0 ? msg : "后台服务返回错误",
+                    statusCode, traceId, "", rawBody);
+            }
+            resp.Ok = true;
+            JsonValue? dataNode = root.Get("datas");
+            if (dataNode == null) { dataNode = root.Get("data"); }
+            resp.Data = dataNode != null ? dataNode : root;
+            return resp;
+        }
+
+        // 4) Sycm / Dmp 通用信封：{ code: 0 / "0" / 200, success: true/false, data: ... }
+        JsonValue? codeNode = root.Get("code");
+        JsonValue? successNode = root.Get("success");
+        if (successNode != null && successNode.IsBool() && !successNode.AsBool(true)) {
+            string c = codeNode != null ? (codeNode.IsString() ? codeNode.AsString("") : codeNode.ToJson()) : "business.error";
+            string m = AlimamaJson.GetString(root, "message", AlimamaJson.GetString(root, "msg", "请求失败"));
+            throw new AlimamaException(c, m, statusCode, traceId, "", rawBody);
+        }
+        if (codeNode != null && !codeNode.IsNull()) {
+            string c = codeNode.IsString() ? codeNode.AsString("") : codeNode.ToJson();
+            if (c != "0" && c != "200" && c != "0000" && c != "true" && c != "SUCCESS") {
+                string m = AlimamaJson.GetString(root, "message", AlimamaJson.GetString(root, "msg", "请求失败"));
+                throw new AlimamaException(c, m, statusCode, traceId, "", rawBody);
+            }
+        }
+
+        resp.Ok = true;
+        JsonValue? dataFallback = root.Get("data");
+        resp.Data = dataFallback != null ? dataFallback : root;
+        return resp;
+    }
+}

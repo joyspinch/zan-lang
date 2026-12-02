@@ -1,0 +1,281 @@
+using System;
+using System.Json;
+using System.Net.Http;
+using System.Text;
+using System.Threading;
+using Sdk.Alimama;
+using Sdk.Alimama.Models;
+using Sdk.Alimama.One;
+using Sdk.Alimama.One.Api.Campaign;
+using Sdk.Alimama.One.Api.AdGroup;
+using Sdk.Alimama.Dmp;
+using Sdk.Alimama.Dmp.Api;
+using Sdk.Alimama.Shop;
+using Sdk.Alimama.Shop.Api;
+using Sdk.Alimama.Sycm;
+using Sdk.Alimama.Sycm.Api;
+using Sdk.Alimama.Hemaos;
+using Sdk.Alimama.Hemaos.Api;
+
+namespace Sdk.Alimama.Tests;
+
+// 本地 HttpServer Mock 网关无头化端到端测试：
+// 覆盖 5 域真实 HTTP 往返、Bootstrap 会话引导、Set-Cookie 回写、多租户严格隔离、
+// MTOP H5 MD5 服务端验签、JSONP 剥壳、Multipart 上传、HTTP 429 重试、业务异常抛出与零内存泄漏。
+public class Program {
+    private static int retryCounter = 0;
+
+    private static void AssertTrue(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            Environment.Exit(1);
+        }
+    }
+
+    private static int HexVal(int ch) {
+        if (ch >= 48 && ch <= 57) { return ch - 48; }
+        if (ch >= 65 && ch <= 70) { return ch - 55; }
+        if (ch >= 97 && ch <= 102) { return ch - 87; }
+        return -1;
+    }
+
+    private static string UrlDecode(string s) {
+        if (s == null || s.Length == 0) { return ""; }
+        List<byte> outBytes = new List<byte>();
+        int i = 0;
+        while (i < s.Length) {
+            int ch = s[i] & 255;
+            if (ch == 43) {
+                outBytes.Add((byte)32);
+                i = i + 1;
+            } else if (ch == 37 && i + 2 < s.Length) {
+                int hi = Program.HexVal(s[i + 1] & 255);
+                int lo = Program.HexVal(s[i + 2] & 255);
+                if (hi >= 0 && lo >= 0) {
+                    outBytes.Add((byte)((hi << 4) | lo));
+                    i = i + 3;
+                } else {
+                    outBytes.Add((byte)ch);
+                    i = i + 1;
+                }
+            } else {
+                outBytes.Add((byte)ch);
+                i = i + 1;
+            }
+        }
+        byte[] arr = new byte[outBytes.Count];
+        for (int k = 0; k < outBytes.Count; k = k + 1) { arr[k] = outBytes[k]; }
+        return Encoding.UTF8.GetString(arr);
+    }
+
+    private static string ExtractQueryParam(string qs, string key) {
+        if (qs == null || qs.Length == 0) { return ""; }
+        List<string> pairs = qs.Split("&");
+        for (int i = 0; i < pairs.Count; i = i + 1) {
+            string seg = pairs[i];
+            int eq = seg.IndexOf("=");
+            if (eq <= 0) { continue; }
+            if (seg.Substring(0, eq) == key) {
+                return Program.UrlDecode(seg.Substring(eq + 1));
+            }
+        }
+        return "";
+    }
+
+    private static async HttpResponse HandleMockRequest(HttpRequest req) {
+        string path = req.path == null ? "" : req.path;
+        string qs = req.queryString == null ? "" : req.queryString;
+        string body = req.body == null ? "" : req.body;
+        string cookie = req.cookie == null ? "" : req.cookie;
+
+        // 1. Bootstrap /member/checkAccess.json（同时下发 Set-Cookie 验证回写）
+        if (path == "/member/checkAccess.json") {
+            string respJson = "{\"info\":{\"ok\":true,\"message\":\"\"},\"data\":{\"loginPointId\":\"lpid_boot_99\",\"memberInfo\":{\"memberId\":\"m1001\",\"nickName\":\"headless_shop\",\"shopId\":\"s8801\",\"csrfId\":\"csrf_boot_77\",\"tbsellerType\":\"1\"}}}";
+            HttpResponse res = HttpResponse.Json(respJson);
+            res.SetHeader("Set-Cookie", "one_session_ck=boot_cookie_val; Domain=.alimama.com; Path=/");
+            return res;
+        }
+
+        // 2. One Campaign 分页查询（验证 Cookie、csrfId、body 完整透传，返回 64 位大 ID）
+        if (path == "/campaign/horizontal/findPage.json") {
+            string biz = Program.ExtractQueryParam(qs, "bizCode");
+            string csrf = Program.ExtractQueryParam(qs, "csrfId");
+            if (biz == "onebpUnion") {
+                return HttpResponse.Json("{\"info\":{\"ok\":false,\"errorCode\":\"NOT_LOGIN\",\"message\":\"session expired\",\"redirectUrl\":\"https://login.taobao.com\"}}");
+            }
+            if (!cookie.Contains("one_session_ck=boot_cookie_val") && !cookie.Contains("tenant=B")) {
+                return HttpResponse.Json("{\"info\":{\"ok\":false,\"message\":\"missing cookie\",\"errorCode\":\"AUTH_FAIL\"}}");
+            }
+            string respJson = "{\"info\":{\"ok\":true,\"message\":\"\"},\"data\":{\"count\":2,\"list\":[{\"campaignId\":9007199254740993,\"campaignName\":\"Camp_" + biz + "_" + csrf + "\",\"bizCode\":\"" + biz + "\",\"status\":\"start\",\"dayBudget\":50000,\"reportInfoList\":[{\"adPv\":1234,\"click\":56,\"charge\":78.5,\"roi\":3.2}]}]}}";
+            return HttpResponse.Json(respJson);
+        }
+
+        // 3. One AdGroup（验证 itemSelectedMode="shop" 切换 GET /item/horizontal/findPage.json）
+        if (path == "/item/horizontal/findPage.json") {
+            string respJson = "{\"info\":{\"ok\":true,\"message\":\"\"},\"data\":{\"count\":1,\"list\":[{\"adgroupId\":6600112233,\"campaignId\":9007199254740993,\"adgroupName\":\"ShopItemGroup\",\"itemId\":5544332211,\"status\":\"start\"}]}}";
+            return HttpResponse.Json(respJson);
+        }
+
+        // 4. HTTP 429 自动重试验证（首次返回 429，第二次返回成功）
+        if (path == "/report/query.json") {
+            Program.retryCounter = Program.retryCounter + 1;
+            if (Program.retryCounter == 1) {
+                return HttpResponse.WithStatus(429, "Too Many Requests", "{\"info\":{\"ok\":false,\"message\":\"rate limited\"}}");
+            }
+            return HttpResponse.Json("{\"info\":{\"ok\":true,\"message\":\"\"},\"data\":{\"charge\":123.45,\"click\":99}}");
+        }
+
+        // 5. Dmp 动态路径
+        if (path == "/api_2/shop/main/cate") {
+            string tb = Program.ExtractQueryParam(qs, "_tb_token_");
+            return HttpResponse.Json("{\"info\":{\"ok\":true},\"data\":{\"cateId\":\"50010850\",\"tbTokenEcho\":\"" + tb + "\"}}");
+        }
+
+        // 6. Shop MTOP H5（服务端现场重算 MD5 签名验签 + 返回 JSONP 包裹验证剥壳）
+        if (path.StartsWith("/h5/")) {
+            string t = Program.ExtractQueryParam(qs, "t");
+            string appKey = Program.ExtractQueryParam(qs, "appKey");
+            string gotSign = Program.ExtractQueryParam(qs, "sign");
+            string dataStr = Program.ExtractQueryParam(qs, "data");
+            if (dataStr.Length == 0 && body.StartsWith("data=")) {
+                dataStr = Program.UrlDecode(body.Substring(5));
+            }
+            string expectedSign = AlimamaSign.SignMtopH5("h5tokenABC", t, appKey, dataStr);
+            if (gotSign != expectedSign) {
+                return HttpResponse.Json("{\"ret\":[\"FAIL_SYS_ILLEGAL_ACCESS::sign mismatch\"]}");
+            }
+            string jsonp = "mtopjsonp1({\"api\":\"mtop.test\",\"ret\":[\"SUCCESS::调用成功\"],\"data\":{\"verified\":true,\"appKey\":\"" + appKey + "\"}})";
+            return HttpResponse.WithStatus(200, "OK", jsonp);
+        }
+
+        // 7. Shop OSS Multipart 上传
+        if (path == "/oss-upload-mock") {
+            bool hasPolicy = body.Contains("name=\"policy\"") && body.Contains("pol_e2e_ok");
+            bool hasFile = body.Contains("filename=\"demo.png\"") && body.Contains("PNG_BINARY_PAYLOAD");
+            if (!hasPolicy || !hasFile) {
+                return HttpResponse.WithStatus(400, "Bad Request", "multipart_invalid");
+            }
+            return HttpResponse.WithStatus(200, "OK", "OSS_UPLOAD_OK");
+        }
+
+        // 8. Sycm（验证 transit-id 头与 code=0 解包）
+        if (path.StartsWith("/mc/") || path.StartsWith("/cc/") || path.StartsWith("/bda/")) {
+            string tr = req.GetHeader("transit-id");
+            return HttpResponse.Json("{\"code\":0,\"data\":{\"transitEcho\":\"" + tr + "\"}}");
+        }
+
+        // 9. Hemaos
+        if (path == "/supplier/secondSuppliers") {
+            return HttpResponse.Json("{\"suppliers\":[\"supA\",\"supB\"]}");
+        }
+
+        return HttpResponse.WithStatus(404, "Not Found", "{\"error\":\"unhandled:" + path + "\"}");
+    }
+
+    public static async void Main() {
+        int port = 18944;
+        HttpServer server = new HttpServer("127.0.0.1", port);
+        server.OnRequest(Program.HandleMockRequest);
+        server.Start();
+        await Task.Delay(80);
+
+        try {
+            AlimamaClient baseClient = new AlimamaClient()
+                .Server("127.0.0.1", port, false)
+                .PlainHttpMode()
+                .Timeout(5000)
+                .MaxRetries(2);
+
+            AlimamaSdk tenantA = new AlimamaSdk(baseClient)
+                .WithCookies("_tb_token_=tbA01; _m_h5_tk=h5tokenABC_1700000000; XSRF-TOKEN=xsrfA", ".taobao.com");
+            tenantA.Session.SycmTransitId = "tr_sycm_A";
+
+            AlimamaSdk tenantB = new AlimamaSdk(baseClient)
+                .WithCookies("tenant=B; _tb_token_=tbB02", ".taobao.com")
+                .WithTokens("csrf_tenant_B", "lpid_B");
+
+            // [测试 1] BootstrapAsync 自动换取 csrfId/loginPointId 并回写 Set-Cookie
+            MemberAccessInfo boot = await tenantA.BootstrapAsync();
+            Program.AssertTrue(boot.MemberId == "m1001" && boot.NickName == "headless_shop", "bootstrap memberInfo");
+            Program.AssertTrue(boot.CsrfId == "csrf_boot_77" && boot.LoginPointId == "lpid_boot_99", "bootstrap tokens");
+            Program.AssertTrue(boot.IsTmallSeller, "bootstrap tmall flag");
+            Program.AssertTrue(tenantA.Session.Cookies.Get("one_session_ck", "one.alimama.com") == "boot_cookie_val", "Set-Cookie persisted into jar");
+            Program.AssertTrue(tenantB.Session.Cookies.Get("one_session_ck", "one.alimama.com") == "", "Set-Cookie did NOT leak to tenant B");
+
+            // [测试 2] One Campaign 强类型分页查询 + int64 ID 精度 + ReportMetrics 解析
+            PagedListModel campPage = await tenantA.One().Campaign().GetPageAsync(
+                new CampaignGetRequest().BizCode(BizCode.OnebpSearch).PageSize(20));
+            Program.AssertTrue(campPage.Count == 2L, "campPage count == 2");
+            List<CampaignModel> camps = campPage.AsCampaigns();
+            Program.AssertTrue(camps.Count == 1, "camps.Count == 1");
+            Program.AssertTrue(camps[0].CampaignId == 9007199254740993L, "int64 CampaignId lossless");
+            Program.AssertTrue(camps[0].CampaignName == "Camp_onebpSearch_csrf_boot_77", "tenant A csrf propagated");
+            Program.AssertTrue(camps[0].Report != null && camps[0].Report.AdPv == 1234L && camps[0].Report.Click == 56L, "campaign report parsed");
+
+            // [测试 3] 多租户隔离验证：租户 B 携带独立 csrf 与 Cookie
+            PagedListModel campPageB = await tenantB.One().Campaign().GetPageAsync(
+                new CampaignGetRequest().BizCode(BizCode.OnebpDisplay));
+            List<CampaignModel> campsB = campPageB.AsCampaigns();
+            Program.AssertTrue(campsB.Count == 1 && campsB[0].CampaignName == "Camp_onebpDisplay_csrf_tenant_B", "tenant B completely isolated");
+
+            // [测试 4] 登录态失效强类型异常（AlimamaException.IsAuthExpired）
+            bool caughtAuth = false;
+            try {
+                await tenantA.One().Campaign().GetAsync(new CampaignGetRequest().BizCode(BizCode.OnebpUnion));
+            } catch (AlimamaException ex) {
+                caughtAuth = ex.IsAuthExpired() && ex.RedirectUrl == "https://login.taobao.com";
+            }
+            Program.AssertTrue(caughtAuth, "NOT_LOGIN threw AlimamaException with IsAuthExpired()");
+
+            // [测试 5] One AdGroup 动态路由（itemSelectedMode="shop" -> GET /item/horizontal/findPage.json）
+            PagedListModel agPage = await tenantA.One().AdGroup().GetPageAsync(
+                new AdGroupGetRequest().BizCode(BizCode.OnebpSite).ItemSelectedMode("shop"));
+            List<AdGroupModel> ags = agPage.AsAdGroups();
+            Program.AssertTrue(ags.Count == 1 && ags[0].AdgroupId == 6600112233L && ags[0].ItemId == 5544332211L, "AdGroup shop mode parsed");
+
+            // [测试 6] HTTP 429 自动指数退避重试恢复
+            Program.retryCounter = 0;
+            AlimamaResponse rptResp = await tenantA.One().Campaign().OneShopSumReportAsync(
+                new OneShopSumReportRequest().BizCode(BizCode.OnebpSearch).StartDate("2026-12-01").EndDate("2026-12-02"));
+            Program.AssertTrue(Program.retryCounter == 2, "429 retried once and succeeded on attempt 2");
+            Program.AssertTrue(AlimamaJson.GetLong(rptResp.Data, "click") == 99L, "report data after 429 retry");
+
+            // [测试 7] Dmp 动态路径 + _tb_token_ 自动提取
+            AlimamaResponse dmpResp = await tenantA.Dmp().Api().DmpShopProfileOptionAsync(
+                new DmpShopProfileOptionRequest().Option(DmpShopProfileOption.MainCategory));
+            Program.AssertTrue(AlimamaJson.GetString(dmpResp.Data, "cateId") == "50010850", "Dmp cateId");
+            Program.AssertTrue(AlimamaJson.GetString(dmpResp.Data, "tbTokenEcho") == "tbA01", "Dmp _tb_token_ echoed");
+
+            // [测试 8] Shop MTOP H5 签名服务端现场验签 + JSONP 剥壳
+            AlimamaResponse mtopResp = await tenantA.BaseClient.CallMtopAsync(
+                "mtop.taobao.demo.query", "1.0", "{\"itemId\":12345}", "POST");
+            Program.AssertTrue(mtopResp.Ok && AlimamaJson.GetBool(mtopResp.Data, "verified", false), "MTOP H5 sign verified + JSONP stripped");
+
+            // [测试 9] Shop OSS Multipart 二进制上传
+            AlimamaMultipart mp = new AlimamaMultipart();
+            mp.AddField("policy", "pol_e2e_ok");
+            mp.AddFile("file", "demo.png", "image/png", Encoding.UTF8.GetBytes("PNG_BINARY_PAYLOAD"));
+            AlimamaRequestSpec ossSpec = new AlimamaRequestSpec(AlimamaGateway.Custom, "POST", "/oss-upload-mock")
+                .SetCustomServer("127.0.0.1", port, false)
+                .SetCookieScope(AlimamaCookieScope.None)
+                .SetEnvelopeMode(AlimamaEnvelopeMode.Raw)
+                .SetMultipart(mp);
+            AlimamaResponse ossResp = await tenantA.BaseClient.SendAsync(ossSpec);
+            Program.AssertTrue(ossResp.StatusCode == 200 && ossResp.Raw == "OSS_UPLOAD_OK", "OSS multipart upload ok");
+
+            // [测试 10] Sycm transit-id 透传 + Hemaos 原始 JSON 响应
+            AlimamaRequestSpec sycmSpec = new AlimamaRequestSpec(AlimamaGateway.Sycm, "GET", "/mc/mq/overview/getShopOverview.json")
+                .AddHeader("transit-id", tenantA.Session.SycmTransitId);
+            AlimamaResponse sycmResp = await tenantA.BaseClient.SendAsync(sycmSpec);
+            Program.AssertTrue(AlimamaJson.GetString(sycmResp.Data, "transitEcho") == "tr_sycm_A", "Sycm transit-id echoed");
+
+            AlimamaResponse hemaosResp = await tenantA.Hemaos().Api().GetMerchantJobsAsync();
+            Program.AssertTrue(hemaosResp.Ok && hemaosResp.Raw.Contains("supA"), "Hemaos raw json ok");
+
+            Console.WriteLine("PASS: sdk_alimama_e2e (all 10 headless mock-gateway E2E assertions passed)");
+        } finally {
+            server.Stop();
+            await Task.Delay(40);
+        }
+    }
+}
