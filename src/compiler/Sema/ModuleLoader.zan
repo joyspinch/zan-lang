@@ -35,16 +35,8 @@ public class ModuleLoader {
             string ns = info.DeclaredNamespaces[i];
             if (ns.Length == 0) { continue; }
 
-            if (rootKey != null && rootKey.Length > 0) {
-                string ownerRoot = "";
-                if (index.NamespaceToOwnerRoot.TryGetValue(ns, out ownerRoot)) {
-                    if (ownerRoot != rootKey) {
-                        // Earlier higher-priority root (e.g. .zan-packages) owns this exact namespace.
-                        continue;
-                    }
-                } else {
-                    index.NamespaceToOwnerRoot[ns] = rootKey;
-                }
+            if (rootKey != null && rootKey.Length > 0 && !index.NamespaceToOwnerRoot.ContainsKey(ns)) {
+                index.NamespaceToOwnerRoot[ns] = rootKey;
             }
 
             List<string> list = null;
@@ -64,22 +56,143 @@ public class ModuleLoader {
         for (int r = 0; r < searchRoots.Count; r = r + 1) {
             string root = searchRoots[r];
             if (root == null || root.Length == 0 || !Directory.Exists(root)) { continue; }
-            string rootKey = ModuleLoader.CanonicalPathKey(root);
-            List<string> files = Directory.GetFiles(root, "*.zan", true);
-            for (int i = 0; i < files.Count; i = i + 1) {
-                string norm = ModuleLoader.NormalizePath(files[i]);
-                if (!seen.Add(ModuleLoader.CanonicalPathKey(norm))) { continue; }
-                if (!File.Exists(files[i])) { continue; }
-                string text = File.ReadAllText(files[i]);
-                this.IndexSourceWithRoot(index, rootKey, norm, text);
-            }
+            this.IndexDirectoryFiles(index, root, root, true, seen);
         }
         return index;
     }
 
+    private void IndexDirectoryFiles(NamespaceIndex index, string rootKeySource, string dir, bool recursive, HashSet<string> seenFiles) {
+        if (dir == null || dir.Length == 0 || !Directory.Exists(dir)) { return; }
+        string rootKey = ModuleLoader.CanonicalPathKey(rootKeySource);
+        List<string> files = Directory.GetFiles(dir, "*.zan", recursive);
+        for (int i = 0; i < files.Count; i = i + 1) {
+            string norm = ModuleLoader.NormalizePath(files[i]);
+            if (!seenFiles.Add(ModuleLoader.CanonicalPathKey(norm))) { continue; }
+            if (!File.Exists(files[i])) { continue; }
+            string text = File.ReadAllText(files[i]);
+            this.IndexSourceWithRoot(index, rootKey, norm, text);
+        }
+    }
+
+    private void EnsureNamespaceIndexed(
+        string ns,
+        List<string> searchRoots,
+        HashSet<string> scannedDirs,
+        HashSet<string> seenFiles,
+        NamespaceIndex index
+    ) {
+        if (ns == null || ns.Length == 0 || searchRoots == null || searchRoots.Count == 0) { return; }
+        string nsRel = ns.Replace(".", "/");
+        int lastSlash = ModuleLoader.LastIndexOfChar(nsRel, 47);
+        string parentRel = lastSlash > 0 ? nsRel.Substring(0, lastSlash) : "";
+        bool allowParentFallback = parentRel.Length > 0 &&
+            parentRel != "System" &&
+            parentRel != "Sdk" &&
+            !parentRel.StartsWith("Sdk/");
+
+        for (int r = 0; r < searchRoots.Count; r = r + 1) {
+            string root = searchRoots[r];
+            if (root == null || root.Length == 0 || !Directory.Exists(root)) { continue; }
+            string directDir = root + "/" + nsRel;
+            if (Directory.Exists(directDir)) {
+                if (ns == "System") {
+                    // Only recurse into stdlib/System (not packages/*/src/System/{Net,Data,IO,...}).
+                    bool isStdlib = File.Exists(directDir + "/Convert.zan") || File.Exists(directDir + "/Result.zan") || Directory.Exists(directDir + "/Exceptions");
+                    string scanKey = (isStdlib ? "R:" : "D:") + ModuleLoader.CanonicalPathKey(directDir);
+                    if (scannedDirs.Add(scanKey)) {
+                        this.IndexDirectoryFiles(index, root, directDir, isStdlib, seenFiles);
+                    }
+                } else {
+                    string scanKey = "R:" + ModuleLoader.CanonicalPathKey(directDir);
+                    if (scannedDirs.Add(scanKey)) {
+                        this.IndexDirectoryFiles(index, root, directDir, true, seenFiles);
+                    }
+                }
+            } else if (allowParentFallback) {
+                string parentDir = root + "/" + parentRel;
+                if (Directory.Exists(parentDir)) {
+                    string scanKey = "R:" + ModuleLoader.CanonicalPathKey(parentDir);
+                    if (scannedDirs.Add(scanKey)) {
+                        this.IndexDirectoryFiles(index, root, parentDir, true, seenFiles);
+                    }
+                }
+            } else {
+                // Direct root files for explicit flat search roots (-I / --search-root with .zan files at top level).
+                string flatKey = "D:" + ModuleLoader.CanonicalPathKey(root);
+                if (scannedDirs.Add(flatKey)) {
+                    this.IndexDirectoryFiles(index, root, root, false, seenFiles);
+                }
+            }
+        }
+    }
+
     public List<string> CollectExactReachableFiles(List<string> entryFiles, List<string> searchRoots) {
-        NamespaceIndex index = this.ScanNamespaceIndex(searchRoots);
-        return this.CollectExactReachableFiles(entryFiles, index);
+        NamespaceIndex index = new NamespaceIndex();
+        return this.CollectExactReachableFiles(entryFiles, searchRoots, index);
+    }
+
+    public List<string> CollectExactReachableFiles(List<string> entryFiles, List<string> searchRoots, NamespaceIndex index) {
+        List<string> result = new List<string>();
+        if (entryFiles == null || entryFiles.Count == 0) { return result; }
+        if (index == null) { index = new NamespaceIndex(); }
+
+        HashSet<string> scannedDirs = new HashSet<string>();
+        HashSet<string> seenFiles = new HashSet<string>();
+        HashSet<string> visitedFiles = new HashSet<string>();
+        HashSet<string> loadedNamespaces = new HashSet<string>();
+        List<string> worklist = new List<string>();
+
+        for (int i = 0; i < entryFiles.Count; i = i + 1) {
+            string norm = ModuleLoader.NormalizePath(entryFiles[i]);
+            if (norm.Length > 0 && visitedFiles.Add(ModuleLoader.CanonicalPathKey(norm))) {
+                worklist.Add(norm);
+                result.Add(norm);
+            }
+        }
+
+        int head = 0;
+        while (head < worklist.Count) {
+            string curPath = worklist[head];
+            head = head + 1;
+
+            FileHeaderInfo info = null;
+            if (index.FileHeaders.TryGetValue(curPath, out info)) {
+                // Already indexed.
+            } else if (File.Exists(curPath)) {
+                info = ModuleLoader.ExtractFileHeader(curPath, File.ReadAllText(curPath));
+                index.FileHeaders[curPath] = info;
+            }
+            if (info == null) { continue; }
+
+            for (int i = 0; i < info.DeclaredNamespaces.Count; i = i + 1) {
+                string ns = info.DeclaredNamespaces[i];
+                this.EnsureNamespaceIndexed(ns, searchRoots, scannedDirs, seenFiles, index);
+                this.EnqueueExactNamespace(ns, index, loadedNamespaces, visitedFiles, worklist, result);
+            }
+
+            for (int i = 0; i < info.Usings.Count; i = i + 1) {
+                string ns = info.Usings[i];
+                this.EnsureNamespaceIndexed(ns, searchRoots, scannedDirs, seenFiles, index);
+                this.EnqueueExactNamespace(ns, index, loadedNamespaces, visitedFiles, worklist, result);
+            }
+
+            for (int i = 0; i < info.StaticUsings.Count; i = i + 1) {
+                string su = info.StaticUsings[i];
+                this.EnsureNamespaceIndexed(su, searchRoots, scannedDirs, seenFiles, index);
+                if (index.NamespaceToFiles.ContainsKey(su)) {
+                    this.EnqueueExactNamespace(su, index, loadedNamespaces, visitedFiles, worklist, result);
+                } else {
+                    int lastDot = ModuleLoader.LastIndexOfChar(su, 46);
+                    if (lastDot > 0) {
+                        string parentNs = su.Substring(0, lastDot);
+                        this.EnsureNamespaceIndexed(parentNs, searchRoots, scannedDirs, seenFiles, index);
+                        this.EnqueueExactNamespace(parentNs, index, loadedNamespaces, visitedFiles, worklist, result);
+                    }
+                }
+            }
+        }
+
+        return result;
     }
 
     public List<string> CollectExactReachableFiles(List<string> entryFiles, NamespaceIndex index) {
