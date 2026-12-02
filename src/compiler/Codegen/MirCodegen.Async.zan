@@ -140,6 +140,48 @@ public partial class MirCodegen {
                 }
                 return false;
 
+            case IntrinsicKind.TaskCancel:
+                if (argLen >= 1) {
+                    int hLocal = this.curFunc.ArgPool[argStart];
+                    nint h64 = this.CoerceValue(this.LoadLocal(hLocal), this.curFunc.Locals[hLocal].TypeId, this.mir.Types.TypeI64);
+                    nint taskPtr = this.builder.BuildIntToPtr(h64, this.ctx.PtrType(), "task.p");
+                    nint nonNull = this.builder.BuildICmp(LlvmIntPredicate.Ne, taskPtr, this.ctx.ConstPointerNull(this.ctx.PtrType()), "tc.nn");
+                    nint setBb = this.mod.AppendBasicBlock(this.curLlvmFn, "tc.set");
+                    nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "tc.done");
+                    this.builder.BuildCondBr(nonNull, setBb, doneBb);
+                    this.builder.PositionAtEnd(setBb);
+                    nint[] cIdx = new nint[1];
+                    cIdx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)AsyncLowerPass.OffCancelFlag, false);
+                    nint cPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), taskPtr, cIdx, "tc.f.p");
+                    nint cSt = this.builder.BuildStore(this.ctx.ConstInt(this.ctx.Int32Type(), 1UL, false), cPtr);
+                    this.builder.SetAlignment(cSt, 4U);
+                    this.builder.SetOrdering(cSt, LlvmAtomicOrdering.Release);
+                    this.builder.BuildBr(doneBb);
+                    this.builder.PositionAtEnd(doneBb);
+                    return true;
+                }
+                return false;
+
+            case IntrinsicKind.TaskIsCancellationRequested: {
+                nint resVal = this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false);
+                bool isResume = this.curFunc != null && this.curFunc.NameId > 0 &&
+                    this.mir.Interner.Get(this.curFunc.NameId).Contains("_async_resume_");
+                if (isResume && this.curLocalPtrs.Count > 0) {
+                    nint framePtr = this.LoadLocal(0);
+                    nint[] cIdx = new nint[1];
+                    cIdx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)AsyncLowerPass.OffCancelFlag, false);
+                    nint cPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), framePtr, cIdx, "tcr.p");
+                    nint ld = this.builder.BuildLoad2(this.ctx.Int32Type(), cPtr, "tcr.v");
+                    this.builder.SetAlignment(ld, 4U);
+                    this.builder.SetOrdering(ld, LlvmAtomicOrdering.Acquire);
+                    resVal = ld;
+                }
+                if (dstLocal >= 0) {
+                    this.StoreLocalRaw(dstLocal, resVal, this.curFunc.Locals[dstLocal].TypeId);
+                }
+                return true;
+            }
+
             default:
                 return false;
         }
@@ -171,8 +213,11 @@ public partial class MirCodegen {
                 if (resVal != 0) {
                     int srcTid = this.curFunc.Locals[inst.SrcB].TypeId;
                     resVal = this.CoerceValue(resVal, srcTid, inst.TypeId);
+                    int ptrSize = this.mir.Target != null ? this.mir.Target.PointerSize() : 8;
+                    int resSize = MirGenericBuilder.ComputeTypeSize(this.mir, inst.TypeId, ptrSize);
+                    int resOff = AsyncLowerPass.ResultOffsetForSize(resSize);
                     nint[] idx = new nint[1];
-                    idx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)AsyncLowerPass.OffResult, false);
+                    idx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)resOff, false);
                     nint resPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), frame, idx, "async.res.p");
                     this.builder.BuildStore(resVal, resPtr);
                 }
@@ -198,7 +243,12 @@ public partial class MirCodegen {
         this.builder.BuildCondBr(nonNull, checkBb, doneBb);
 
         this.builder.PositionAtEnd(checkBb);
-        nint st = this.builder.BuildLoad2(this.ctx.Int32Type(), taskPtr, "aw.st");
+        nint[] stIdx = new nint[1];
+        stIdx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)AsyncLowerPass.OffStatus, false);
+        nint stPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), taskPtr, stIdx, "aw.st.p");
+        nint st = this.builder.BuildLoad2(this.ctx.Int32Type(), stPtr, "aw.st");
+        this.builder.SetAlignment(st, 4U);
+        this.builder.SetOrdering(st, LlvmAtomicOrdering.Acquire);
         nint isFault = this.builder.BuildICmp(LlvmIntPredicate.Eq, st, this.ctx.ConstInt(this.ctx.Int32Type(), 2UL, false), "aw.isflt");
         this.builder.BuildCondBr(isFault, faultBb, okBb);
 
@@ -207,12 +257,15 @@ public partial class MirCodegen {
         exIdx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)AsyncLowerPass.OffException, false);
         nint exPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), taskPtr, exIdx, "aw.ex.p");
         nint exc = this.builder.BuildLoad2(this.ctx.PtrType(), exPtr, "aw.ex");
-        this.eh.EmitThrow(this.builder, exc);
+        this.EmitThrowToActive(exc);
 
         this.builder.PositionAtEnd(okBb);
         if (inst.DstLocal >= 0 && inst.TypeId > 0 && inst.TypeId != this.mir.Types.TypeVoid) {
+            int ptrSize = this.mir.Target != null ? this.mir.Target.PointerSize() : 8;
+            int resSize = MirGenericBuilder.ComputeTypeSize(this.mir, inst.TypeId, ptrSize);
+            int resOff = AsyncLowerPass.ResultOffsetForSize(resSize);
             nint[] resIdx = new nint[1];
-            resIdx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)AsyncLowerPass.OffResult, false);
+            resIdx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)resOff, false);
             nint resPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), taskPtr, resIdx, "aw.res.p");
             nint resTy = this.mapper.MapType(inst.TypeId);
             if (resTy != this.ctx.VoidType()) {
@@ -241,7 +294,12 @@ public partial class MirCodegen {
         this.builder.BuildCondBr(nonNull, chkBb, retZeroBb);
 
         this.builder.PositionAtEnd(chkBb);
-        nint st = this.builder.BuildLoad2(i32Ty, taskPtr, "m.t.st");
+        nint[] stIdx = new nint[1];
+        stIdx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)AsyncLowerPass.OffStatus, false);
+        nint stPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), taskPtr, stIdx, "m.t.st.p");
+        nint st = this.builder.BuildLoad2(i32Ty, stPtr, "m.t.st");
+        this.builder.SetAlignment(st, 4U);
+        this.builder.SetOrdering(st, LlvmAtomicOrdering.Acquire);
         nint isFault = this.builder.BuildICmp(LlvmIntPredicate.Eq, st, this.ctx.ConstInt(i32Ty, 2UL, false), "m.t.isflt");
         this.builder.BuildCondBr(isFault, fltBb, okBb);
 

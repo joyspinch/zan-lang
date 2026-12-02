@@ -22,6 +22,7 @@ public class Binder {
     public Dictionary<int, UnitContext> FileContexts;
     public Dictionary<int, int> DeclNodeToSym;
     public Dictionary<int, int> SymToUnitNode;
+    public Dictionary<int, int> Macros;
 
     private int symExport;
     private int symDllImport;
@@ -29,7 +30,10 @@ public class Binder {
     private int symIntrinsic;
     private int symNoAlloc;
     private int symVisibility;
+    private int symWeak;
     private int symEntryPoint;
+    private int symVariadic;
+    private int symDerive;
     private int symTask;
     private int symNullable;
     private int symStructLayout;
@@ -61,6 +65,7 @@ public class Binder {
         this.FileContexts = new Dictionary<int, UnitContext>();
         this.DeclNodeToSym = new Dictionary<int, int>();
         this.SymToUnitNode = new Dictionary<int, int>();
+        this.Macros = new Dictionary<int, int>();
         this.partialTypeUnits = new Dictionary<int, List<UnitContext>>();
 
         this.symExport = interner.Intern("Export");
@@ -68,7 +73,10 @@ public class Binder {
         this.symUnmanagedCallersOnly = interner.Intern("UnmanagedCallersOnly");
         this.symIntrinsic = interner.Intern("Intrinsic");
         this.symNoAlloc = interner.Intern("NoAlloc");
+        this.symVariadic = interner.Intern("Variadic");
+        this.symDerive = interner.Intern("Derive");
         this.symVisibility = interner.Intern("Visibility");
+        this.symWeak = interner.Intern("Weak");
         this.symEntryPoint = interner.Intern("EntryPoint");
         this.symTask = interner.Intern("Task");
         this.symNullable = interner.Intern("Nullable");
@@ -126,6 +134,8 @@ public class Binder {
         this.EnsureNativeMemoryIntrinsicMethod(nmSym, "InvokeVoid", this.Types.TypeVoid);
         this.EnsureNativeMemoryIntrinsicMethod(nmSym, "InvokeWithCC", this.Types.TypeNInt);
         this.EnsureNativeMemoryIntrinsicMethod(nmSym, "InvokeVoidWithCC", this.Types.TypeVoid);
+        this.EnsureNativeMemoryIntrinsicMethod(nmSym, "InvokeVariadic", this.Types.TypeNInt);
+        this.EnsureNativeMemoryIntrinsicMethod(nmSym, "InvokeVariadicVoid", this.Types.TypeVoid);
         this.EnsureNativeMemoryIntrinsicMethod(nmSym, "FunctionPointer", this.Types.TypeNInt);
     }
 
@@ -269,6 +279,11 @@ public class Binder {
                 break;
             case AstKind.DelegateDecl:
                 this.CollectDelegateDecl(nodeId, nsNameId, parentSymId, unitNodeId);
+                break;
+            case AstKind.MacroDecl:
+                if (n.NameId > 0) {
+                    this.Macros[n.NameId] = nodeId;
+                }
                 break;
             default:
                 break;
@@ -489,6 +504,20 @@ public class Binder {
             case AstKind.DelegateDecl:
                 this.CollectDelegateDecl(memNodeId, ownerFullNameId, ownerSymId, unitNodeId);
                 return;
+            case AstKind.TypeParamDecl: {
+                int full = this.QualifyName(ownerFullNameId, m.NameId);
+                Symbol ats = new Symbol(SymbolKind.TypeParam, m.NameId, full, ownerSymId, memNodeId);
+                ats.Flags = m.Flags;
+                int id = this.Symbols.AddSymbol(ats);
+                int tid = this.Types.AllocNominalType(TypeKind.TypeParam, id);
+                ats = this.Symbols.GetSymbol(id);
+                ats.TypeId = tid;
+                this.Symbols.SetSymbol(id, ats);
+                this.Symbols.AddMember(ownerSymId, id);
+                this.DeclNodeToSym[memNodeId] = id;
+                this.SymToUnitNode[id] = unitNodeId;
+                return;
+            }
             case AstKind.FieldDecl: {
                 int full = this.QualifyName(ownerFullNameId, m.NameId);
                 Symbol fs = new Symbol(SymbolKind.Field, m.NameId, full, ownerSymId, memNodeId);
@@ -653,12 +682,22 @@ public class Binder {
                         if (lhs.Kind == AstKind.Ident && lhs.NameId == this.symEntryPoint) {
                             int epId = this.ExtractStringLitId(arg.B);
                             if (epId > 0) { s.LinkNameId = epId; }
+                        } else if (lhs.Kind == AstKind.Ident && lhs.NameId == this.symVariadic) {
+                            AstNode rv = this.Arena.GetNode(arg.B);
+                            if (rv.Kind == AstKind.LitBool && rv.IntVal != 0L) {
+                                s.ExtraFlags = s.ExtraFlags | SymExtraFlags.Variadic();
+                            }
                         }
                     }
                 }
                 this.Symbols.SetSymbol(symId, s);
             } else if (shortNameId == this.symNoAlloc) {
                 s.ExtraFlags = s.ExtraFlags | SymExtraFlags.NoAlloc();
+                this.Symbols.SetSymbol(symId, s);
+            } else if (shortNameId == this.symDerive) {
+                this.SynthesizeDeriveMembers(symId, aId);
+            } else if (shortNameId == this.symWeak) {
+                s.ExtraFlags = s.ExtraFlags | SymExtraFlags.WeakExport();
                 this.Symbols.SetSymbol(symId, s);
             } else if (shortNameId == this.symVisibility) {
                 // Visibility attribute recorded without mutating core ABI flags unless explicitly mapped.
@@ -697,6 +736,62 @@ public class Binder {
         s.IntrinsicId = (int)kind;
         s.ExtraFlags = s.ExtraFlags | SymExtraFlags.IsIntrinsic();
         this.Symbols.SetSymbol(symId, s);
+    }
+
+    private void SynthesizeDeriveMembers(int ownerSymId, int attrNodeId) {
+        Symbol owner = this.Symbols.GetSymbol(ownerSymId);
+        if (owner.Kind != SymbolKind.Class && owner.Kind != SymbolKind.Struct) { return; }
+        int ownerTid = owner.TypeId;
+        AstNode an = this.Arena.GetNode(attrNodeId);
+        for (int i = 0; i < an.ListLen; i = i + 1) {
+            int argId = this.Arena.GetChild(attrNodeId, i);
+            AstNode arg = this.Arena.GetNode(argId);
+            string trait = "";
+            if (arg.Kind == AstKind.Ident && arg.NameId > 0) {
+                trait = this.Interner.Get(arg.NameId);
+            } else {
+                int sid = this.ExtractStringLitId(argId);
+                if (sid > 0) { trait = this.Interner.Get(sid); }
+            }
+            if (trait == "Default") {
+                this.AddSynthMethod(ownerSymId, owner.FullNameId, "Default", AstFlags.Public() | AstFlags.Static(), ownerTid, new List<int>());
+            } else if (trait == "Clone") {
+                this.AddSynthMethod(ownerSymId, owner.FullNameId, "Clone", AstFlags.Public(), ownerTid, new List<int>());
+            } else if (trait == "Debug") {
+                this.AddSynthMethod(ownerSymId, owner.FullNameId, "ToString", AstFlags.Public(), this.Types.TypeString, new List<int>());
+            } else if (trait == "Hash") {
+                this.AddSynthMethod(ownerSymId, owner.FullNameId, "GetHashCode", AstFlags.Public(), this.Types.TypeI32, new List<int>());
+            } else if (trait == "Equatable") {
+                List<int> eq1 = new List<int>();
+                eq1.Add(ownerTid);
+                this.AddSynthMethod(ownerSymId, owner.FullNameId, "Equals", AstFlags.Public(), this.Types.TypeBool, eq1);
+                List<int> eq2 = new List<int>();
+                eq2.Add(ownerTid);
+                eq2.Add(ownerTid);
+                this.AddSynthMethod(ownerSymId, owner.FullNameId, "op_Equality", AstFlags.Public() | AstFlags.Static(), this.Types.TypeBool, eq2);
+                this.AddSynthMethod(ownerSymId, owner.FullNameId, "op_Inequality", AstFlags.Public() | AstFlags.Static(), this.Types.TypeBool, eq2);
+            }
+        }
+    }
+
+    private void AddSynthMethod(int ownerSymId, int ownerFullId, string name, int flags, int retTid, List<int> paramTypes) {
+        int nameId = this.Interner.Intern(name);
+        if (this.Symbols.LookupDirectMember(ownerSymId, nameId) > 0) { return; }
+        int fullId = this.QualifyName(ownerFullId, nameId);
+        Symbol ms = new Symbol(SymbolKind.Method, nameId, fullId, ownerSymId, -1);
+        ms.Flags = flags;
+        ms.TypeId = this.Types.MakeFunc(retTid, paramTypes);
+        int mid = this.Symbols.AddSymbol(ms);
+        List<int> pSyms = new List<int>();
+        for (int i = 0; i < paramTypes.Count; i = i + 1) {
+            int pName = this.Interner.Intern("p" + Convert.ToString(i));
+            Symbol ps = new Symbol(SymbolKind.Param, pName, pName, mid, -1);
+            ps.TypeId = paramTypes[i];
+            ps.SlotIndex = i;
+            pSyms.Add(this.Symbols.AddSymbol(ps));
+        }
+        this.Symbols.SetParams(mid, pSyms);
+        this.Symbols.AddMember(ownerSymId, mid);
     }
 
     // ---- Pass 2: Signature Resolution, Cycle Detection & ABI Layout ----
@@ -976,7 +1071,16 @@ public class Binder {
             UnitContext ctx = this.GetUnitContextForSym(mid);
             if (ctx == null) { ctx = this.GetUnitContextForSym(typeSymId); }
 
-            if (ms.Kind == SymbolKind.Field) {
+            if (ms.Kind == SymbolKind.TypeParam) {
+                AstNode atn = this.Arena.GetNode(ms.AstNodeId);
+                if (atn.A >= 0) {
+                    int boundTid = this.ResolveTypeNode(atn.A, nsId, typeSymId, 0, ctx);
+                    if (boundTid > 0 && !this.Types.IsError(boundTid)) {
+                        ms.TypeId = boundTid;
+                        this.Symbols.SetSymbol(mid, ms);
+                    }
+                }
+            } else if (ms.Kind == SymbolKind.Field) {
                 AstNode fn = this.Arena.GetNode(ms.AstNodeId);
                 ms.TypeId = this.ResolveTypeNode(fn.A, nsId, typeSymId, 0, ctx);
                 this.Symbols.SetSymbol(mid, ms);
@@ -1349,8 +1453,18 @@ public class Binder {
                     } else if (tn.ListLen >= 2) {
                         int c0 = this.Arena.GetChild(typeNodeId, 0);
                         int c1 = this.Arena.GetChild(typeNodeId, 1);
-                        AstKind k0 = this.Arena.GetNode(c0).Kind;
-                        elemNode = (k0 == AstKind.LitInt || k0 == AstKind.Unary) ? c1 : c0;
+                        AstNode n0 = this.Arena.GetNode(c0);
+                        bool firstIsLen = n0.Kind == AstKind.LitInt || n0.Kind == AstKind.Unary;
+                        if (!firstIsLen && n0.Kind == AstKind.TypeNamed && n0.NameId > 0) {
+                            int sym0 = this.ResolveTypeName(n0.NameId, currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx);
+                            if (sym0 > 0) {
+                                Symbol s0 = this.Symbols.GetSymbol(sym0);
+                                if (s0.Kind == SymbolKind.TypeParam && (s0.Flags & AstFlags.Const()) != 0) {
+                                    firstIsLen = true;
+                                }
+                            }
+                        }
+                        elemNode = firstIsLen ? c1 : c0;
                     }
                     int elemTy = elemNode >= 0
                         ? this.ResolveTypeNode(elemNode, currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx)
@@ -1361,8 +1475,17 @@ public class Binder {
                     int c0 = this.Arena.GetChild(typeNodeId, 0);
                     int c1 = this.Arena.GetChild(typeNodeId, 1);
                     AstNode n0 = this.Arena.GetNode(c0);
-                    int lanes = (n0.Kind == AstKind.LitInt && n0.IntVal > 0L) ? (int)n0.IntVal : 4;
                     int elemTy = this.ResolveTypeNode(c1, currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx);
+                    if (n0.Kind == AstKind.TypeNamed && n0.NameId > 0) {
+                        int sym0 = this.ResolveTypeName(n0.NameId, currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx);
+                        if (sym0 > 0) {
+                            Symbol s0 = this.Symbols.GetSymbol(sym0);
+                            if (s0.Kind == SymbolKind.TypeParam && (s0.Flags & AstFlags.Const()) != 0) {
+                                return this.Types.MakeSimdVecParam(elemTy, sym0);
+                            }
+                        }
+                    }
+                    int lanes = (n0.Kind == AstKind.LitInt && n0.IntVal > 0L) ? (int)n0.IntVal : 4;
                     return this.Types.MakeSimdVec(elemTy, lanes);
                 }
                 List<int> argTypes = new List<int>();
@@ -1441,6 +1564,9 @@ public class Binder {
                 }
                 return this.Types.TypeObject;
             }
+            case AstKind.LitInt: {
+                return this.Types.MakeConstInt(tn.IntVal);
+            }
             default:
                 return this.Types.TypeError;
         }
@@ -1475,6 +1601,21 @@ public class Binder {
             ownerDepth = ownerDepth + 1;
         }
 
+        // 2b. Associated type lookup (`T.Item` where `T` is a TypeParam or nominal type).
+        string rawTypeName = this.Interner.Get(nameId);
+        int assocDot = Binder.LastDotIndex(rawTypeName);
+        if (assocDot > 0 && assocDot + 1 < rawTypeName.Length) {
+            int lhsId = this.Interner.Intern(rawTypeName.Substring(0, assocDot));
+            int rhsId = this.Interner.Intern(rawTypeName.Substring(assocDot + 1));
+            int lhsSym = this.ResolveTypeName(lhsId, currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx);
+            if (lhsSym > 0) {
+                int assocSym = this.Symbols.LookupMember(lhsSym, rhsId);
+                if (assocSym > 0 && this.Symbols.GetSymbol(assocSym).IsTypeSymbol()) {
+                    return assocSym;
+                }
+            }
+        }
+
         // 3. Direct fully-qualified lookup (only for qualified names containing `.`; unqualified global fallback runs at step 7 after current/using namespaces).
         if (this.Interner.Get(nameId).Contains(".")) {
             int direct = this.Symbols.LookupFullName(nameId);
@@ -1494,7 +1635,7 @@ public class Binder {
             }
         }
 
-        // 5. Current namespace and enclosing parent namespaces.
+        // 5. Current namespace and enclosing parent namespaces (including root global namespace when currentNamespaceId == 0).
         if (currentNamespaceId > 0) {
             string nsText = this.Interner.Get(currentNamespaceId);
             string nameText = this.Interner.Get(nameId);
@@ -1506,6 +1647,16 @@ public class Binder {
                 }
                 int dot = Binder.LastDotIndex(nsText);
                 nsText = dot > 0 ? nsText.Substring(0, dot) : "";
+            }
+        } else {
+            List<int> rootCands = null;
+            if (this.Symbols.GlobalByName.TryGetValue(nameId, out rootCands) && rootCands != null) {
+                for (int i = 0; i < rootCands.Count; i = i + 1) {
+                    Symbol gs = this.Symbols.GetSymbol(rootCands[i]);
+                    if (gs.IsTypeSymbol() && gs.ParentSymId <= 0) {
+                        return rootCands[i];
+                    }
+                }
             }
         }
 
@@ -1551,22 +1702,33 @@ public class Binder {
             }
         }
 
-        // 7. Global single-candidate fallback: prefer root-level type; else resolve unique unambiguous cross-namespace type.
+        // 7. Global single-candidate fallback: prefer root-level type, then unique namespace-level type,
+        //    then unique nested type (matching Stage0's flat type fallback without shadowing imports).
         List<int> globals = null;
         if (this.Symbols.GlobalByName.TryGetValue(nameId, out globals) && globals != null) {
-            int uniqueTypeSym = 0;
-            int typeCount = 0;
+            int uniqueTopSym = 0;
+            int topCount = 0;
+            int uniqueNestedSym = 0;
+            int nestedCount = 0;
             for (int i = 0; i < globals.Count; i = i + 1) {
                 Symbol gs = this.Symbols.GetSymbol(globals[i]);
                 if (!gs.IsTypeSymbol()) { continue; }
                 if (gs.ParentSymId <= 0) {
                     return globals[i];
                 }
-                uniqueTypeSym = globals[i];
-                typeCount = typeCount + 1;
+                if (this.Symbols.GetSymbol(gs.ParentSymId).Kind == SymbolKind.Namespace) {
+                    uniqueTopSym = globals[i];
+                    topCount = topCount + 1;
+                } else {
+                    uniqueNestedSym = globals[i];
+                    nestedCount = nestedCount + 1;
+                }
             }
-            if (typeCount == 1) {
-                return uniqueTypeSym;
+            if (topCount == 1) {
+                return uniqueTopSym;
+            }
+            if (topCount == 0 && nestedCount == 1) {
+                return uniqueNestedSym;
             }
         }
 

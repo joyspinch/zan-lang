@@ -300,7 +300,7 @@ public partial class TypeChecker {
                 outType = recvType;
                 return true;
             }
-            if ((name == "Min" || name == "Max" || name == "Sum") && argc == 0) {
+            if ((name == "Min" || name == "Max" || name == "HMin" || name == "HMax" || name == "Sum") && argc == 0) {
                 outType = rti.ElemTypeId;
                 return true;
             }
@@ -461,6 +461,8 @@ public partial class TypeChecker {
     }
 
     private bool TryCheckUniversalObjectMethodCall(
+        int callNodeId,
+        int memberNodeId,
         int recvType,
         int recvNodeId,
         int methodNameId,
@@ -490,6 +492,8 @@ public partial class TypeChecker {
                     Symbol ms = this.Symbols.GetSymbol(resolved);
                     SemaType fti = this.Types.GetType(ms.TypeId);
                     outType = fti.Kind == TypeKind.Func ? fti.ElemTypeId : this.Types.TypeError;
+                    if (callNodeId >= 0) { this.RecordNode(callNodeId, outType, resolved); }
+                    if (memberNodeId >= 0) { this.RecordNode(memberNodeId, ms.TypeId, resolved); }
                     return true;
                 }
             }
@@ -802,25 +806,64 @@ public partial class TypeChecker {
         int lambdaArity = isLambda ? argNode.ListLen : -1;
         List<int> matchingFuncs = new List<int>();
         int singleRawParam = 0;
+        int bestPrefixCost = 1000000;
         bool hasExplicitMethodTArgs = methodTypeArgs != null && methodTypeArgs.Count > 0;
         for (int c = 0; c < candidates.Count; c = c + 1) {
             int cid = candidates[c];
-            if (argIndex >= this.Symbols.GetParamCount(cid)) { continue; }
+            int pCount = this.Symbols.GetParamCount(cid);
+            if (argIndex >= pCount) { continue; }
             Symbol ps = this.Symbols.GetSymbol(this.Symbols.GetParam(cid, argIndex));
             int pTid = this.Types.SubstituteType(ps.TypeId, ownerTpSyms, ownerTpArgs);
+            List<int> mtpSyms = null;
+            List<int> mtpArgs = null;
             int mtpCount = this.Symbols.GetTypeParamCount(cid);
             if (mtpCount > 0) {
-                List<int> mtpSyms = this.Symbols.GetTypeParamList(cid);
+                mtpSyms = this.Symbols.GetTypeParamList(cid);
                 if (hasExplicitMethodTArgs && methodTypeArgs.Count == mtpCount) {
-                    pTid = this.Types.SubstituteType(pTid, mtpSyms, methodTypeArgs);
+                    mtpArgs = methodTypeArgs;
+                    pTid = this.Types.SubstituteType(pTid, mtpSyms, mtpArgs);
                 } else if (checkedPrefixArgs != null && checkedPrefixArgs.Count > 0) {
-                    List<int> inf = this.Symbols.InferMethodTypeArgsForCall(cid, mtpSyms, checkedPrefixArgs, ownerTpSyms, ownerTpArgs, this.Types);
-                    this.FillMissingInferredTypeArgs(cid, mtpSyms, inf, checkedPrefixArgs, ownerTpSyms, ownerTpArgs);
-                    pTid = this.Types.SubstituteType(pTid, mtpSyms, inf);
+                    mtpArgs = this.Symbols.InferMethodTypeArgsForCall(cid, mtpSyms, checkedPrefixArgs, ownerTpSyms, ownerTpArgs, this.Types);
+                    this.FillMissingInferredTypeArgs(cid, mtpSyms, mtpArgs, checkedPrefixArgs, ownerTpSyms, ownerTpArgs);
+                    pTid = this.Types.SubstituteType(pTid, mtpSyms, mtpArgs);
                 }
             }
             int funcSig = this.ExtractFuncSignatureType(pTid);
-            if (funcSig > 0 && (!isLambda || this.Types.GetType(funcSig).ArgLen == lambdaArity)) {
+            if (funcSig <= 0 || (isLambda && this.Types.GetType(funcSig).ArgLen != lambdaArity)) {
+                continue;
+            }
+            int prefixCost = 0;
+            if (checkedPrefixArgs != null && checkedPrefixArgs.Count > 0) {
+                int prefixLimit = checkedPrefixArgs.Count < argIndex ? checkedPrefixArgs.Count : argIndex;
+                for (int k = 0; k < prefixLimit; k = k + 1) {
+                    int aTid = this.Types.UnwrapRef(checkedPrefixArgs[k]);
+                    if (this.Types.IsError(aTid)) { prefixCost = prefixCost + 5; continue; }
+                    int pkTid = this.Types.SubstituteType(this.Symbols.GetSymbol(this.Symbols.GetParam(cid, k)).TypeId, ownerTpSyms, ownerTpArgs);
+                    if (mtpSyms != null && mtpArgs != null) {
+                        pkTid = this.Types.SubstituteType(pkTid, mtpSyms, mtpArgs);
+                    }
+                    pkTid = this.Types.UnwrapRef(pkTid);
+                    if (pkTid == aTid) {
+                        // Exact match: cost 0
+                    } else if (this.Types.GetType(pkTid).Kind == TypeKind.TypeParam) {
+                        prefixCost = prefixCost + 5;
+                    } else if (this.Types.CanImplicitWiden(aTid, pkTid)) {
+                        prefixCost = prefixCost + 10;
+                    } else if (this.Types.IsAssignable(pkTid, aTid, this.Symbols)) {
+                        prefixCost = prefixCost + 20;
+                    } else {
+                        prefixCost = -1;
+                        break;
+                    }
+                }
+            }
+            if (prefixCost < 0) { continue; }
+            if (prefixCost < bestPrefixCost) {
+                bestPrefixCost = prefixCost;
+                matchingFuncs.Clear();
+                matchingFuncs.Add(funcSig);
+                singleRawParam = pTid;
+            } else if (prefixCost == bestPrefixCost) {
                 matchingFuncs.Add(funcSig);
                 singleRawParam = pTid;
             }
@@ -1001,6 +1044,101 @@ public partial class TypeChecker {
                 }
             }
             outRetType = this.Types.TypeVoid;
+            return true;
+        }
+        if (name == "comptime") {
+            AstNode callNode = this.Arena.GetNode(callNodeId);
+            if (callNode.ListLen != 1) {
+                this.Diag.Error("S0114", "comptime expects 1 argument", callNode.Span);
+                outRetType = this.Types.TypeError;
+                return true;
+            }
+            int argNode = this.Arena.GetChild(callNodeId, 0);
+            outRetType = this.Types.UnwrapRef(this.CheckExpr(argNode, this.Types.TypeError));
+            this.RecordNode(callNodeId, outRetType, 0);
+            return true;
+        }
+        if (name == "offsetof") {
+            AstNode callNode = this.Arena.GetNode(callNodeId);
+            if (callNode.ListLen != 2) {
+                this.Diag.Error("S0114", "offsetof expects 2 arguments (Type, Field)", callNode.Span);
+                outRetType = this.Types.TypeI32;
+                return true;
+            }
+            int typeArg = this.Arena.GetChild(callNodeId, 0);
+            int fieldArg = this.Arena.GetChild(callNodeId, 1);
+            AstNode tn = this.Arena.GetNode(typeArg);
+            AstNode fn = this.Arena.GetNode(fieldArg);
+            int targetTypeSym = 0;
+            if (tn.Kind == AstKind.Ident && tn.NameId > 0) {
+                targetTypeSym = this.Binder.ResolveTypeName(tn.NameId, this.curNamespaceId, this.curTypeSymId, this.curMethodSymId, this.curUnit);
+            } else {
+                int rt = this.CheckExpr(typeArg, this.Types.TypeError);
+                targetTypeSym = this.ResolveNominalOwnerSym(rt);
+            }
+            int fieldSym = 0;
+            if (targetTypeSym > 0 && fn.Kind == AstKind.Ident && fn.NameId > 0) {
+                fieldSym = this.Symbols.LookupMember(targetTypeSym, fn.NameId);
+                this.RecordNode(typeArg, this.Symbols.GetSymbol(targetTypeSym).TypeId, targetTypeSym);
+                if (fieldSym > 0) {
+                    this.RecordNode(fieldArg, this.Symbols.GetSymbol(fieldSym).TypeId, fieldSym);
+                } else {
+                    this.Diag.Error("S0108", "type has no field '" + this.Interner.Get(fn.NameId) + "'", fn.Span);
+                }
+            } else if (targetTypeSym <= 0) {
+                this.Diag.Error("S0010", "unknown type in offsetof", tn.Span);
+            }
+            this.RecordNode(callNodeId, this.Types.TypeI32, fieldSym);
+            outRetType = this.Types.TypeI32;
+            return true;
+        }
+        if (name == "stringify" || name == "concat" || name == "file") {
+            AstNode callNode = this.Arena.GetNode(callNodeId);
+            if (name == "concat") {
+                for (int i = 0; i < callNode.ListLen; i = i + 1) {
+                    this.CheckExpr(this.Arena.GetChild(callNodeId, i), this.Types.TypeError);
+                }
+            }
+            this.RecordNode(callNodeId, this.Types.TypeString, 0);
+            outRetType = this.Types.TypeString;
+            return true;
+        }
+        if (name == "line") {
+            this.RecordNode(callNodeId, this.Types.TypeI32, 0);
+            outRetType = this.Types.TypeI32;
+            return true;
+        }
+        int macroNodeId = -1;
+        if (this.Binder.Macros.TryGetValue(nameId, out macroNodeId) && macroNodeId >= 0) {
+            AstNode callNode = this.Arena.GetNode(callNodeId);
+            AstNode mDecl = this.Arena.GetNode(macroNodeId);
+            List<int> argTypes = this.CheckArgListSimple(callNodeId);
+            Scope saved = this.curScope;
+            this.curScope = new Scope(saved, this.curMethodSymId);
+            int pCount = mDecl.ListLen < argTypes.Count ? mDecl.ListLen : argTypes.Count;
+            for (int i = 0; i < pCount; i = i + 1) {
+                AstNode pn = this.Arena.GetNode(this.Arena.GetChild(macroNodeId, i));
+                if (pn.NameId > 0) {
+                    Symbol ps = new Symbol(SymbolKind.Local, pn.NameId, pn.NameId, this.curMethodSymId, this.Arena.GetChild(macroNodeId, i));
+                    ps.TypeId = argTypes[i];
+                    int pid = this.Symbols.AddSymbol(ps);
+                    this.curScope.Declare(pn.NameId, pid);
+                    this.TrackLocal(pid, true);
+                }
+            }
+            int bodyRet = this.Types.TypeVoid;
+            if (mDecl.B >= 0) {
+                AstNode mb = this.Arena.GetNode(mDecl.B);
+                if (mb.Kind == AstKind.Block) {
+                    this.CheckBlock(mDecl.B, false);
+                    bodyRet = this.Types.TypeVoid;
+                } else {
+                    bodyRet = this.Types.UnwrapRef(this.CheckExpr(mDecl.B, this.Types.TypeError));
+                }
+            }
+            this.curScope = saved;
+            this.RecordNode(callNodeId, bodyRet, 0);
+            outRetType = bodyRet;
             return true;
         }
         if (name == "likely" || name == "unlikely") {

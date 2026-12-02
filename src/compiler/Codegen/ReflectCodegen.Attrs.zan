@@ -1,0 +1,351 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Codegen;
+
+// Encodes AST custom attributes on types, fields, properties, and methods into both:
+//   1. Structured binary-safe `!1;` stream (consumed by System.Reflection.AttributeReader)
+//   2. Legacy flat `Key=Val;` string (for GetCustomAttributes / GetAttrs compatibility)
+public static class ReflectAttrEncoder {
+    public static int GetDeclAttrListNodeId(AstArena arena, Symbol sym) {
+        if (arena == null || !sym.IsValid() || sym.AstNodeId < 0) {
+            return -1;
+        }
+        AstNode n = arena.GetNode(sym.AstNodeId);
+        switch (n.Kind) {
+            case AstKind.ClassDecl:
+            case AstKind.StructDecl:
+            case AstKind.EnumDecl:
+            case AstKind.InterfaceDecl:
+            case AstKind.EnumMember:
+            case AstKind.FieldDecl:
+                return n.C;
+            case AstKind.PropertyDecl: {
+                if (n.ListLen == 1) {
+                    int childId = arena.GetChild(sym.AstNodeId, 0);
+                    if (childId >= 0 && arena.GetNode(childId).Kind == AstKind.NodeList) {
+                        return childId;
+                    }
+                }
+                return -1;
+            }
+            case AstKind.MethodDecl:
+            case AstKind.OperatorDecl:
+            case AstKind.CtorDecl:
+            case AstKind.DtorDecl:
+                return n.D;
+            default:
+                return -1;
+        }
+    }
+
+    // Wire grammar (matches stdlib/System/Reflection/AttributeReader.zan):
+    //   Stream := "!1;" Attr*
+    //   Attr   := "A" Text Arg*
+    //   Arg    := Kind Text Text ";"
+    //   Text   := <utf8_byte_len> ":" <exact_utf8_bytes>
+    //   Kind   := "S" | "B" | "I" | "F" | "E" | "X"
+    public static string EncodeDeclaredAttributes(AstArena arena, StringInterner interner, int attrListNodeId, bool emptyIfNone) {
+        if (arena == null || interner == null || attrListNodeId < 0) {
+            return emptyIfNone ? "" : "!1;";
+        }
+        AstNode listNode = arena.GetNode(attrListNodeId);
+        if (listNode.ListLen <= 0) {
+            return emptyIfNone ? "" : "!1;";
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.Append("!1;");
+        bool any = false;
+        for (int i = 0; i < listNode.ListLen; i = i + 1) {
+            int aId = arena.GetChild(attrListNodeId, i);
+            AstNode an = arena.GetNode(aId);
+            if (an.Kind != AstKind.AttrNode) { continue; }
+            string attrName = an.NameId > 0 ? interner.Get(an.NameId) : "";
+            if (attrName.Length == 0) { continue; }
+            any = true;
+            sb.Append("A");
+            ReflectAttrEncoder.AppendLengthPrefixed(sb, attrName);
+            for (int k = 0; k < an.ListLen; k = k + 1) {
+                int argId = arena.GetChild(aId, k);
+                ReflectAttrEncoder.AppendDeclaredArg(sb, arena, interner, argId);
+            }
+        }
+        if (!any && emptyIfNone) {
+            return "";
+        }
+        return sb.ToString();
+    }
+
+    public static string EncodeCustomAttributes(
+        AstArena arena,
+        StringInterner interner,
+        SymbolTable symbols,
+        int symId,
+        bool inheritBases
+    ) {
+        if (arena == null || interner == null || symbols == null || symId <= 0) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        HashSet<string> seenKeys = new HashSet<string>();
+        int cur = symId;
+        int depth = 0;
+        while (cur > 0 && depth < 16) {
+            Symbol s = symbols.GetSymbol(cur);
+            if (!s.IsValid()) { break; }
+            int attrListId = ReflectAttrEncoder.GetDeclAttrListNodeId(arena, s);
+            if (attrListId >= 0) {
+                ReflectAttrEncoder.AppendFlatAttrs(sb, arena, interner, attrListId, seenKeys);
+            }
+            if (!inheritBases) { break; }
+            int nextBase = 0;
+            if (s.BaseTypeId > 0) {
+                nextBase = s.BaseTypeId;
+            }
+            // Walk base class symbol via Symbol.BaseTypeId is a TypeId, not SymId;
+            // caller passes base sym chain via EncodeCustomAttributesWithBases when needed.
+            break;
+        }
+        return sb.ToString();
+    }
+
+    public static string EncodeTypeCustomAttributes(
+        AstArena arena,
+        StringInterner interner,
+        SymbolTable symbols,
+        TypeInterner types,
+        int typeSymId
+    ) {
+        if (arena == null || interner == null || symbols == null || types == null || typeSymId <= 0) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        HashSet<string> seenKeys = new HashSet<string>();
+        int cur = typeSymId;
+        int depth = 0;
+        while (cur > 0 && depth < 16) {
+            Symbol s = symbols.GetSymbol(cur);
+            if (!s.IsValid()) { break; }
+            int attrListId = ReflectAttrEncoder.GetDeclAttrListNodeId(arena, s);
+            if (attrListId >= 0) {
+                ReflectAttrEncoder.AppendFlatAttrs(sb, arena, interner, attrListId, seenKeys);
+            }
+            int nextBase = 0;
+            if (s.BaseTypeId > 0) {
+                SemaType bti = types.GetType(s.BaseTypeId);
+                if ((bti.Kind == TypeKind.Class || bti.Kind == TypeKind.GenericInst) && bti.SymId > 0 && bti.SymId != cur) {
+                    nextBase = bti.SymId;
+                }
+            }
+            cur = nextBase;
+            depth = depth + 1;
+        }
+        return sb.ToString();
+    }
+
+    private static void AppendLengthPrefixed(StringBuilder sb, string text) {
+        string val = text != null ? text : "";
+        sb.Append(Convert.ToString(val.Length));
+        sb.Append(":");
+        sb.Append(val);
+    }
+
+    private static void AppendDeclaredArg(StringBuilder sb, AstArena arena, StringInterner interner, int argNodeId) {
+        if (argNodeId < 0) { return; }
+        AstNode arg = arena.GetNode(argNodeId);
+        string argName = "";
+        int valNodeId = argNodeId;
+        if (arg.Kind == AstKind.Assign && arg.A >= 0 && arg.B >= 0) {
+            AstNode lhs = arena.GetNode(arg.A);
+            if (lhs.Kind == AstKind.Ident && lhs.NameId > 0) {
+                argName = interner.Get(lhs.NameId);
+                valNodeId = arg.B;
+            }
+        }
+        string kindCode = "X";
+        string valText = "";
+        ReflectAttrEncoder.ClassifyDeclaredValue(arena, interner, valNodeId, out kindCode, out valText);
+        sb.Append(kindCode);
+        ReflectAttrEncoder.AppendLengthPrefixed(sb, argName);
+        ReflectAttrEncoder.AppendLengthPrefixed(sb, valText);
+        sb.Append(";");
+    }
+
+    private static void ClassifyDeclaredValue(
+        AstArena arena,
+        StringInterner interner,
+        int nodeId,
+        out string kindCode,
+        out string valText
+    ) {
+        kindCode = "X";
+        valText = "";
+        if (nodeId < 0) { return; }
+        AstNode n = arena.GetNode(nodeId);
+        switch (n.Kind) {
+            case AstKind.LitString:
+                kindCode = "S";
+                valText = n.NameId > 0 ? interner.Get(n.NameId) : "";
+                return;
+            case AstKind.LitBool:
+                kindCode = "B";
+                valText = n.IntVal != 0L ? "true" : "false";
+                return;
+            case AstKind.LitInt:
+                kindCode = "I";
+                valText = Convert.ToString(n.IntVal);
+                return;
+            case AstKind.LitFloat:
+                kindCode = "F";
+                valText = Convert.ToString(n.FloatVal);
+                return;
+            case AstKind.Unary:
+                if (n.Op == TokenKind.Minus && n.A >= 0) {
+                    AstNode inner = arena.GetNode(n.A);
+                    if (inner.Kind == AstKind.LitInt) {
+                        kindCode = "I";
+                        valText = Convert.ToString(-inner.IntVal);
+                        return;
+                    }
+                    if (inner.Kind == AstKind.LitFloat) {
+                        kindCode = "F";
+                        valText = Convert.ToString(-inner.FloatVal);
+                        return;
+                    }
+                }
+                return;
+            case AstKind.Ident:
+            case AstKind.MemberAccess:
+            case AstKind.Binary: {
+                string symExpr = "";
+                if (ReflectAttrEncoder.TryFormatSymbolicExpr(arena, interner, nodeId, out symExpr)) {
+                    kindCode = "E";
+                    valText = symExpr;
+                }
+                return;
+            }
+            default:
+                return;
+        }
+    }
+
+    private static bool TryFormatSymbolicExpr(AstArena arena, StringInterner interner, int nodeId, out string text) {
+        text = "";
+        if (nodeId < 0) { return false; }
+        AstNode n = arena.GetNode(nodeId);
+        if (n.Kind == AstKind.Ident && n.NameId > 0) {
+            text = interner.Get(n.NameId);
+            return text.Length > 0;
+        }
+        if (n.Kind == AstKind.MemberAccess && n.A >= 0 && n.NameId > 0) {
+            string lhs = "";
+            if (!ReflectAttrEncoder.TryFormatSymbolicExpr(arena, interner, n.A, out lhs)) {
+                return false;
+            }
+            text = lhs + "." + interner.Get(n.NameId);
+            return true;
+        }
+        if (n.Kind == AstKind.Binary && n.Op == TokenKind.Pipe && n.A >= 0 && n.B >= 0) {
+            string l = "";
+            string r = "";
+            if (!ReflectAttrEncoder.TryFormatSymbolicExpr(arena, interner, n.A, out l) ||
+                !ReflectAttrEncoder.TryFormatSymbolicExpr(arena, interner, n.B, out r)) {
+                return false;
+            }
+            text = l + "|" + r;
+            return true;
+        }
+        return false;
+    }
+
+    private static void AppendFlatAttrs(
+        StringBuilder sb,
+        AstArena arena,
+        StringInterner interner,
+        int attrListNodeId,
+        HashSet<string> seenKeys
+    ) {
+        AstNode listNode = arena.GetNode(attrListNodeId);
+        for (int i = 0; i < listNode.ListLen; i = i + 1) {
+            int aId = arena.GetChild(attrListNodeId, i);
+            AstNode an = arena.GetNode(aId);
+            if (an.Kind != AstKind.AttrNode) { continue; }
+            string rawName = an.NameId > 0 ? interner.Get(an.NameId) : "";
+            int dot = rawName.LastIndexOf(".");
+            string shortName = dot >= 0 ? rawName.Substring(dot + 1) : rawName;
+            if (shortName.Length > 9 && shortName.EndsWith("Attribute")) {
+                shortName = shortName.Substring(0, shortName.Length - 9);
+            }
+            if (shortName.Length == 0) { continue; }
+            if (an.ListLen == 0) {
+                ReflectAttrEncoder.AddFlatPair(sb, shortName, "true", seenKeys);
+                continue;
+            }
+            for (int k = 0; k < an.ListLen; k = k + 1) {
+                int argId = arena.GetChild(aId, k);
+                AstNode arg = arena.GetNode(argId);
+                string key = shortName;
+                int valId = argId;
+                if (arg.Kind == AstKind.Assign && arg.A >= 0 && arg.B >= 0) {
+                    AstNode lhs = arena.GetNode(arg.A);
+                    if (lhs.Kind == AstKind.Ident && lhs.NameId > 0) {
+                        key = shortName + "." + interner.Get(lhs.NameId);
+                        valId = arg.B;
+                    }
+                }
+                string val = ReflectAttrEncoder.FormatFlatValue(arena, interner, valId);
+                ReflectAttrEncoder.AddFlatPair(sb, key, val, seenKeys);
+            }
+        }
+    }
+
+    private static void AddFlatPair(StringBuilder sb, string key, string val, HashSet<string> seenKeys) {
+        if (seenKeys.Contains(key)) { return; }
+        seenKeys.Add(key);
+        sb.Append(key);
+        sb.Append("=");
+        sb.Append(val);
+        sb.Append(";");
+    }
+
+    private static string FormatFlatValue(AstArena arena, StringInterner interner, int nodeId) {
+        if (nodeId < 0) { return ""; }
+        AstNode n = arena.GetNode(nodeId);
+        switch (n.Kind) {
+            case AstKind.LitString:
+                return n.NameId > 0 ? interner.Get(n.NameId) : "";
+            case AstKind.LitBool:
+                return n.IntVal != 0L ? "true" : "false";
+            case AstKind.LitInt:
+                return Convert.ToString(n.IntVal);
+            case AstKind.Unary:
+                if (n.Op == TokenKind.Minus && n.A >= 0 && arena.GetNode(n.A).Kind == AstKind.LitInt) {
+                    return Convert.ToString(-arena.GetNode(n.A).IntVal);
+                }
+                return "";
+            case AstKind.Ident:
+                return n.NameId > 0 ? interner.Get(n.NameId) : "";
+            case AstKind.MemberAccess: {
+                string member = n.NameId > 0 ? interner.Get(n.NameId) : "";
+                if (n.A >= 0 && arena.GetNode(n.A).Kind == AstKind.Ident && arena.GetNode(n.A).NameId > 0) {
+                    return interner.Get(arena.GetNode(n.A).NameId) + "." + member;
+                }
+                return member;
+            }
+            case AstKind.Binary: {
+                string l = ReflectAttrEncoder.FormatFlatValue(arena, interner, n.A);
+                string r = ReflectAttrEncoder.FormatFlatValue(arena, interner, n.B);
+                string op = "|";
+                if (n.Op == TokenKind.Amp) { op = "&"; }
+                else if (n.Op == TokenKind.Plus) { op = "+"; }
+                return l + op + r;
+            }
+            default:
+                return "";
+        }
+    }
+}

@@ -1,0 +1,533 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Llvm;
+using Zan.Compiler.Mir;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Codegen;
+
+// Emits inline LLVM IR runtime reflection metadata tables, TypeInfo records,
+// property/constructor/method thunks, and O(1) ARC siteId -> TypeInfo tables.
+// Zero extra runtime library objects; completely lazy (0 bytes if reflection is unused).
+public partial class ReflectCodegen {
+    // TypeKind constants stored in %zan.refl.type field 2
+    public const int TkOther = 0;
+    public const int TkClass = 1;
+    public const int TkStruct = 2;
+    public const int TkEnum = 3;
+    public const int TkInterface = 4;
+    public const int TkPrimitive = 5;
+    public const int TkArray = 6;
+    public const int TkNullable = 7;
+    public const int TkDelegate = 8;
+
+    // FieldKind constants stored in %zan.refl.field field 4
+    public const int FkObject = 0;
+    public const int FkBool = 1;
+    public const int FkI8 = 2;
+    public const int FkU8 = 3;
+    public const int FkI16 = 4;
+    public const int FkU16 = 5;
+    public const int FkI32 = 6;
+    public const int FkU32 = 7;
+    public const int FkI64 = 8;
+    public const int FkU64 = 9;
+    public const int FkF32 = 10;
+    public const int FkF64 = 11;
+    public const int FkString = 12;
+    public const int FkNInt = 13;
+    public const int FkNUInt = 14;
+    public const int FkChar = 15;
+    public const int FkEnum = 16;
+    public const int FkStruct = 17;
+    public const int FkNullable = 18;
+    public const int FkDecimal = 19;
+
+    // Field/Method flags
+    public const int FlagProperty = 1;
+    public const int FlagArray = 2;
+    public const int FlagStatic = 1;
+    public const int FlagAsync = 2;
+
+    private LlvmContext ctx;
+    private LlvmModule mod;
+    private LlvmTypeMapper mapper;
+    private RuntimeDeclTable rt;
+    private MirModule mir;
+    private VTableBuilder vtables;
+    private List<FuncDeclInfo> funcDecls;
+    private Dictionary<int, nint> staticGlobals;
+
+    private bool used;
+    private bool typesCreated;
+    private bool helpersEmitted;
+    private bool finalized;
+
+    private nint typeRecTy;
+    private nint fieldRecTy;
+    private nint methodRecTy;
+    private nint ctorRecTy;
+    private nint sfieldRecTy;
+
+    private Dictionary<int, nint> typeRecGlobals;
+    private List<int> pendingTypeIds;
+    private HashSet<int> populatedTypeIds;
+    private int nextAuxId;
+
+    // Runtime tables populated in FinalizeModule()
+    private nint typeInfoTableSlot;
+    private nint typeInfoCountSlot;
+    private nint genTypeInfoTableSlot;
+    private nint genTypeInfoCountSlot;
+    private nint stringTypeRecSlot;
+
+    // Inline LLVM IR helper functions (emitted lazily in ReflectCodegen.Runtime.zan)
+    private nint fnObjType;
+    private nint tyObjType;
+    private nint fnFindField;
+    private nint tyFindField;
+    private nint fnFindMethod;
+    private nint tyFindMethod;
+    private nint fnGetFieldI64;
+    private nint tyGetFieldI64;
+    private nint fnGetFieldF64;
+    private nint tyGetFieldF64;
+    private nint fnGetFieldPtr;
+    private nint tyGetFieldPtr;
+    private nint fnSetFieldI64;
+    private nint tySetFieldI64;
+    private nint fnSetFieldF64;
+    private nint tySetFieldF64;
+    private nint fnSetFieldPtr;
+    private nint tySetFieldPtr;
+    private nint fnCreateInst;
+    private nint tyCreateInst;
+    private nint fnInvoke;
+    private nint tyInvoke;
+    private nint fnGetSFieldI64;
+    private nint tyGetSFieldI64;
+    private nint fnGetSFieldF64;
+    private nint tyGetSFieldF64;
+    private nint fnGetSFieldPtr;
+    private nint tyGetSFieldPtr;
+    private nint fnSetSFieldI64;
+    private nint tySetSFieldI64;
+    private nint fnSetSFieldF64;
+    private nint tySetSFieldF64;
+    private nint fnSetSFieldPtr;
+    private nint tySetSFieldPtr;
+
+    public ReflectCodegen(
+        LlvmContext ctx,
+        LlvmModule mod,
+        LlvmTypeMapper mapper,
+        RuntimeDeclTable rt,
+        MirModule mir,
+        VTableBuilder vtables,
+        List<FuncDeclInfo> funcDecls,
+        Dictionary<int, nint> staticGlobals
+    ) {
+        this.ctx = ctx;
+        this.mod = mod;
+        this.mapper = mapper;
+        this.rt = rt;
+        this.mir = mir;
+        this.vtables = vtables;
+        this.funcDecls = funcDecls;
+        this.staticGlobals = staticGlobals;
+        this.used = false;
+        this.typesCreated = false;
+        this.helpersEmitted = false;
+        this.finalized = false;
+        this.typeRecGlobals = new Dictionary<int, nint>();
+        this.pendingTypeIds = new List<int>();
+        this.populatedTypeIds = new HashSet<int>();
+        this.nextAuxId = 1;
+    }
+
+    public bool IsUsed() {
+        return this.used;
+    }
+
+    private void EnsureStructTypes() {
+        if (this.typesCreated) { return; }
+        this.typesCreated = true;
+        nint ptrTy = this.ctx.PtrType();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+
+        // %zan.refl.type (17 fields):
+        // [0] ptr name, [1] ptr fullName, [2] ptr kindStr, [3] i32 flags,
+        // [4] ptr elemType, [5] i32 typeArgCount, [6] ptr typeArgs,
+        // [7] i32 fieldCount, [8] ptr fields, [9] i32 methodCount, [10] ptr methods,
+        // [11] i32 ctorCount, [12] ptr ctors, [13] ptr declAttrs, [14] ptr customAttrs,
+        // [15] i32 sfieldCount, [16] ptr sfields
+        this.typeRecTy = this.ctx.NamedStructType("zan.refl.type");
+        nint[] tf = new nint[17];
+        tf[0] = ptrTy; tf[1] = ptrTy; tf[2] = ptrTy; tf[3] = i32Ty;
+        tf[4] = ptrTy; tf[5] = i32Ty; tf[6] = ptrTy; tf[7] = i32Ty;
+        tf[8] = ptrTy; tf[9] = i32Ty; tf[10] = ptrTy; tf[11] = i32Ty;
+        tf[12] = ptrTy; tf[13] = ptrTy; tf[14] = ptrTy; tf[15] = i32Ty;
+        tf[16] = ptrTy;
+        this.ctx.StructSetBody(this.typeRecTy, tf, false);
+
+        // %zan.refl.field (10 fields)
+        this.fieldRecTy = this.ctx.NamedStructType("zan.refl.field");
+        nint[] ff = new nint[10];
+        ff[0] = ptrTy; ff[1] = ptrTy; ff[2] = ptrTy; ff[3] = i64Ty;
+        ff[4] = i32Ty; ff[5] = i32Ty; ff[6] = ptrTy; ff[7] = ptrTy;
+        ff[8] = ptrTy; ff[9] = ptrTy;
+        this.ctx.StructSetBody(this.fieldRecTy, ff, false);
+
+        // %zan.refl.method (8 fields)
+        this.methodRecTy = this.ctx.NamedStructType("zan.refl.method");
+        nint[] mf = new nint[8];
+        mf[0] = ptrTy; mf[1] = ptrTy; mf[2] = i32Ty; mf[3] = i32Ty;
+        mf[4] = ptrTy; mf[5] = ptrTy; mf[6] = ptrTy; mf[7] = ptrTy;
+        this.ctx.StructSetBody(this.methodRecTy, mf, false);
+
+        // %zan.refl.ctor (3 fields)
+        this.ctorRecTy = this.ctx.NamedStructType("zan.refl.ctor");
+        nint[] cf = new nint[3];
+        cf[0] = i32Ty; cf[1] = ptrTy; cf[2] = ptrTy;
+        this.ctx.StructSetBody(this.ctorRecTy, cf, false);
+
+        // %zan.refl.sfield (6 fields)
+        this.sfieldRecTy = this.ctx.NamedStructType("zan.refl.sfield");
+        nint[] sf = new nint[6];
+        sf[0] = ptrTy; sf[1] = ptrTy; sf[2] = i32Ty; sf[3] = i32Ty;
+        sf[4] = ptrTy; sf[5] = ptrTy;
+        this.ctx.StructSetBody(this.sfieldRecTy, sf, false);
+
+        // Global table slots updated in FinalizeModule()
+        this.typeInfoTableSlot = this.AddInternalSlot(ptrTy, "zan_refl_ti_tbl_ptr");
+        this.typeInfoCountSlot = this.AddInternalSlot(i32Ty, "zan_refl_ti_tbl_cnt");
+        this.genTypeInfoTableSlot = this.AddInternalSlot(ptrTy, "zan_refl_gti_tbl_ptr");
+        this.genTypeInfoCountSlot = this.AddInternalSlot(i32Ty, "zan_refl_gti_tbl_cnt");
+        this.stringTypeRecSlot = this.AddInternalSlot(ptrTy, "zan_refl_str_ti_ptr");
+    }
+
+    private nint AddInternalSlot(nint ty, string name) {
+        nint g = this.mod.AddGlobal(ty, name);
+        this.mod.SetInitializer(g, this.ctx.ConstNull(ty));
+        this.mod.SetLinkage(g, LlvmLinkage.Internal);
+        return g;
+    }
+
+    public nint GetOrReserveTypeRecord(int rawTypeId) {
+        this.used = true;
+        this.EnsureStructTypes();
+        int typeId = rawTypeId > 0 ? this.mir.Types.UnwrapRef(rawTypeId) : this.mir.Types.TypeObject;
+        if (typeId <= 0) { typeId = this.mir.Types.TypeObject; }
+        nint existing = 0;
+        if (this.typeRecGlobals.TryGetValue(typeId, out existing)) {
+            return existing;
+        }
+        string gName = "zan_refl_type_" + Convert.ToString(typeId);
+        nint glob = this.mod.AddGlobal(this.typeRecTy, gName);
+        this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+        this.mod.SetInitializer(glob, this.ctx.ConstNull(this.typeRecTy));
+        this.typeRecGlobals[typeId] = glob;
+        this.pendingTypeIds.Add(typeId);
+        return glob;
+    }
+
+    public nint WrapTypeInfoStruct(LlvmBuilder builder, nint typeRecPtr, int typeInfoTypeId) {
+        nint tiStructTy = this.mapper.MapType(typeInfoTypeId);
+        nint hInt = builder.BuildPtrToInt(typeRecPtr, this.mapper.IntPtrType(), "ti.h");
+        nint undef = this.ctx.Undef(tiStructTy);
+        return builder.BuildInsertValue(undef, hInt, 0U, "ti.wrap");
+    }
+
+    public void FinalizeModule(LlvmBuilder builder) {
+        if (!this.used || this.finalized) { return; }
+        this.finalized = true;
+        this.EnsureStructTypes();
+
+        // Reserve TypeInfo records for all reachable concrete classes/structs/enums/generic specs
+        // so runtime obj.GetType() and TypeInfo queries work on every instantiated object.
+        nint strRec = this.GetOrReserveTypeRecord(this.mir.Types.TypeString);
+        this.mod.SetInitializer(this.stringTypeRecSlot, strRec);
+
+        Dictionary<int, nint> symToRec = new Dictionary<int, nint>();
+        int maxSymId = 0;
+        int symCount = this.mir.Symbols != null ? this.mir.Symbols.SymbolCount() : 0;
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            if (this.mir.HasReachabilityInfo && !this.mir.IsTypeReachable(sid)) { continue; }
+            Symbol s = this.mir.Symbols.GetSymbol(sid);
+            if (!s.IsValid()) { continue; }
+            if (s.Kind != SymbolKind.Class && s.Kind != SymbolKind.Struct && s.Kind != SymbolKind.Enum && s.Kind != SymbolKind.Interface) {
+                continue;
+            }
+            if (this.mir.Symbols.GetTypeParamCount(sid) > 0) { continue; }
+            if (s.TypeId > 0) {
+                nint rec = this.GetOrReserveTypeRecord(s.TypeId);
+                symToRec[sid] = rec;
+                if (sid > maxSymId) { maxSymId = sid; }
+            }
+        }
+
+        Dictionary<int, nint> genToRec = new Dictionary<int, nint>();
+        int maxSpecId = 0;
+        if (this.mir.GenericSpecs != null) {
+            for (int i = 0; i < this.mir.GenericSpecs.Count; i = i + 1) {
+                MirGenericSpec spec = this.mir.GenericSpecs[i];
+                if (spec == null || spec.GenericTypeId <= 0) { continue; }
+                nint rec = this.GetOrReserveTypeRecord(spec.GenericTypeId);
+                genToRec[spec.SpecId] = rec;
+                if (spec.SpecId > maxSpecId) { maxSpecId = spec.SpecId; }
+            }
+        }
+
+        // Fixed-point populate all reserved TypeInfo records (populating a type may reserve field/elem/arg types).
+        int cursor = 0;
+        while (cursor < this.pendingTypeIds.Count) {
+            int tid = this.pendingTypeIds[cursor];
+            cursor = cursor + 1;
+            if (this.populatedTypeIds.Contains(tid)) { continue; }
+            this.populatedTypeIds.Add(tid);
+            this.PopulateTypeRecord(builder, tid);
+        }
+
+        // Emit @zan_typeinfo_table (indexed by symId) and @zan_gen_typeinfo_table (indexed by specId).
+        nint ptrTy = this.ctx.PtrType();
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+        if (maxSymId > 0) {
+            int tblLen = maxSymId + 1;
+            nint[] entries = new nint[tblLen];
+            for (int i = 0; i < tblLen; i = i + 1) {
+                nint r = 0;
+                entries[i] = symToRec.TryGetValue(i, out r) ? r : nullPtr;
+            }
+            nint arrTy = this.ctx.ArrayType(ptrTy, (ulong)tblLen);
+            nint tblGlob = this.mod.AddGlobal(arrTy, "zan_typeinfo_table");
+            this.mod.SetLinkage(tblGlob, LlvmLinkage.Internal);
+            this.mod.SetGlobalConstant(tblGlob, true);
+            this.mod.SetInitializer(tblGlob, this.ctx.ConstArray(ptrTy, entries));
+            this.mod.SetInitializer(this.typeInfoTableSlot, tblGlob);
+            this.mod.SetInitializer(this.typeInfoCountSlot, this.ctx.ConstInt(this.ctx.Int32Type(), (ulong)tblLen, false));
+        }
+
+        if (maxSpecId > 0) {
+            int gLen = maxSpecId + 1;
+            nint[] gEntries = new nint[gLen];
+            for (int i = 0; i < gLen; i = i + 1) {
+                nint r = 0;
+                gEntries[i] = genToRec.TryGetValue(i, out r) ? r : nullPtr;
+            }
+            nint gArrTy = this.ctx.ArrayType(ptrTy, (ulong)gLen);
+            nint gTblGlob = this.mod.AddGlobal(gArrTy, "zan_gen_typeinfo_table");
+            this.mod.SetLinkage(gTblGlob, LlvmLinkage.Internal);
+            this.mod.SetGlobalConstant(gTblGlob, true);
+            this.mod.SetInitializer(gTblGlob, this.ctx.ConstArray(ptrTy, gEntries));
+            this.mod.SetInitializer(this.genTypeInfoTableSlot, gTblGlob);
+            this.mod.SetInitializer(this.genTypeInfoCountSlot, this.ctx.ConstInt(this.ctx.Int32Type(), (ulong)gLen, false));
+        }
+    }
+
+    private void PopulateTypeRecord(LlvmBuilder builder, int typeId) {
+        nint glob = this.typeRecGlobals[typeId];
+        SemaType ti = this.mir.Types.GetType(typeId);
+        nint ptrTy = this.ctx.PtrType();
+        nint i32Ty = this.ctx.Int32Type();
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+
+        string fullName = this.mir.Types.FormatType(typeId, this.mir.Symbols, this.mir.Interner);
+        string shortName = this.FormatShortTypeName(fullName);
+        int kindCode = this.ClassifyTypeKind(typeId);
+        string kindName = this.FormatKindName(kindCode);
+        int flags = 0;
+        if (ti.Kind == TypeKind.GenericInst) { flags = flags | 1; }
+        if (this.mir.Types.IsValueType(typeId)) { flags = flags | 2; }
+        if (kindCode == TkArray) { flags = flags | 4; }
+        if (kindCode == TkNullable) { flags = flags | 8; }
+        if (kindCode == TkInterface) { flags = flags | 16; }
+
+        // ElementType (arrays, nullables, single-arg List<T>)
+        nint elemRec = nullPtr;
+        if ((ti.Kind == TypeKind.Array || ti.Kind == TypeKind.Nullable) && ti.ElemTypeId > 0) {
+            elemRec = this.GetOrReserveTypeRecord(ti.ElemTypeId);
+        } else if (ti.Kind == TypeKind.GenericInst && ti.SymId > 0) {
+            Symbol gs = this.mir.Symbols.GetSymbol(ti.SymId);
+            string gName = gs.NameId > 0 ? this.mir.Interner.Get(gs.NameId) : "";
+            List<int> tArgs0 = this.mir.Types.GetTypeArgs(typeId);
+            if (gName == "List" && tArgs0.Count == 1) {
+                elemRec = this.GetOrReserveTypeRecord(tArgs0[0]);
+            }
+        }
+
+        // Generic type arguments
+        int typeArgCount = 0;
+        nint typeArgsPtr = nullPtr;
+        if (ti.Kind == TypeKind.GenericInst) {
+            List<int> tArgs = this.mir.Types.GetTypeArgs(typeId);
+            typeArgCount = tArgs.Count;
+            if (typeArgCount > 0) {
+                nint[] argRecs = new nint[typeArgCount];
+                for (int i = 0; i < typeArgCount; i = i + 1) {
+                    argRecs[i] = this.GetOrReserveTypeRecord(tArgs[i]);
+                }
+                nint aTy = this.ctx.ArrayType(ptrTy, (ulong)typeArgCount);
+                nint aGlob = this.mod.AddGlobal(aTy, "zan_refl_targs_" + Convert.ToString(this.nextAuxId));
+                this.nextAuxId = this.nextAuxId + 1;
+                this.mod.SetLinkage(aGlob, LlvmLinkage.Internal);
+                this.mod.SetGlobalConstant(aGlob, true);
+                this.mod.SetInitializer(aGlob, this.ctx.ConstArray(ptrTy, argRecs));
+                typeArgsPtr = aGlob;
+            }
+        }
+
+        // Attributes on type
+        string declAttrs = "!1;";
+        string customAttrs = "";
+        if (ti.SymId > 0 && this.mir.Symbols != null) {
+            Symbol ts = this.mir.Symbols.GetSymbol(ti.SymId);
+            int attrNode = ReflectAttrEncoder.GetDeclAttrListNodeId(this.mir.Arena, ts);
+            declAttrs = ReflectAttrEncoder.EncodeDeclaredAttributes(this.mir.Arena, this.mir.Interner, attrNode, false);
+            customAttrs = ReflectAttrEncoder.EncodeTypeCustomAttributes(this.mir.Arena, this.mir.Interner, this.mir.Symbols, this.mir.Types, ti.SymId);
+        }
+
+        // Instance fields/properties/enum members, methods, ctors, static fields
+        int fieldCount = 0;
+        nint fieldsPtr = this.BuildFieldsTable(builder, typeId, out fieldCount);
+        int methodCount = 0;
+        nint methodsPtr = this.BuildMethodsTable(builder, typeId, out methodCount);
+        int ctorCount = 0;
+        nint ctorsPtr = this.BuildCtorsTable(builder, typeId, out ctorCount);
+        int sfieldCount = 0;
+        nint sfieldsPtr = this.BuildStaticFieldsTable(builder, typeId, out sfieldCount);
+
+        nint[] vals = new nint[17];
+        vals[0] = this.mapper.ConstStringLiteralPtr(shortName);
+        vals[1] = this.mapper.ConstStringLiteralPtr(fullName);
+        vals[2] = this.mapper.ConstStringLiteralPtr(kindName);
+        vals[3] = this.ctx.ConstInt(i32Ty, (ulong)flags, false);
+        vals[4] = elemRec;
+        vals[5] = this.ctx.ConstInt(i32Ty, (ulong)typeArgCount, false);
+        vals[6] = typeArgsPtr;
+        vals[7] = this.ctx.ConstInt(i32Ty, (ulong)fieldCount, false);
+        vals[8] = fieldsPtr;
+        vals[9] = this.ctx.ConstInt(i32Ty, (ulong)methodCount, false);
+        vals[10] = methodsPtr;
+        vals[11] = this.ctx.ConstInt(i32Ty, (ulong)ctorCount, false);
+        vals[12] = ctorsPtr;
+        vals[13] = this.mapper.ConstStringLiteralPtr(declAttrs);
+        vals[14] = this.mapper.ConstStringLiteralPtr(customAttrs);
+        vals[15] = this.ctx.ConstInt(i32Ty, (ulong)sfieldCount, false);
+        vals[16] = sfieldsPtr;
+
+        this.mod.SetInitializer(glob, this.ctx.ConstNamedStruct(this.typeRecTy, vals));
+        this.mod.SetGlobalConstant(glob, true);
+    }
+
+    private string FormatKindName(int kindCode) {
+        if (kindCode == TkClass) { return "class"; }
+        if (kindCode == TkStruct) { return "struct"; }
+        if (kindCode == TkEnum) { return "enum"; }
+        if (kindCode == TkInterface) { return "interface"; }
+        if (kindCode == TkPrimitive) { return "primitive"; }
+        if (kindCode == TkArray) { return "array"; }
+        if (kindCode == TkNullable) { return "nullable"; }
+        if (kindCode == TkDelegate) { return "delegate"; }
+        return "other";
+    }
+
+    private string FormatShortTypeName(string fullName) {
+        if (fullName == null || fullName.Length == 0) { return ""; }
+        int lt = fullName.IndexOf("<");
+        if (lt < 0) {
+            int dot = fullName.LastIndexOf(".");
+            return dot >= 0 ? fullName.Substring(dot + 1) : fullName;
+        }
+        string head = fullName.Substring(0, lt);
+        int hDot = head.LastIndexOf(".");
+        string shortHead = hDot >= 0 ? head.Substring(hDot + 1) : head;
+        string rest = fullName.Substring(lt + 1);
+        if (rest.EndsWith(">")) {
+            rest = rest.Substring(0, rest.Length - 1);
+        }
+        return shortHead + "<" + this.FormatShortTypeName(rest) + ">";
+    }
+
+    private int ClassifyTypeKind(int typeId) {
+        SemaType ti = this.mir.Types.GetType(typeId);
+        switch (ti.Kind) {
+            case TypeKind.Class:
+            case TypeKind.Object:
+            case TypeKind.String:
+                return TkClass;
+            case TypeKind.Struct:
+                return TkStruct;
+            case TypeKind.Enum:
+                return TkEnum;
+            case TypeKind.Interface:
+                return TkInterface;
+            case TypeKind.Array:
+                return TkArray;
+            case TypeKind.Nullable:
+                return TkNullable;
+            case TypeKind.Delegate:
+            case TypeKind.Func:
+                return TkDelegate;
+            case TypeKind.GenericInst:
+                if (ti.SymId > 0) {
+                    Symbol s = this.mir.Symbols.GetSymbol(ti.SymId);
+                    if (s.Kind == SymbolKind.Struct) { return TkStruct; }
+                    if (s.Kind == SymbolKind.Interface) { return TkInterface; }
+                    if (s.Kind == SymbolKind.Enum) { return TkEnum; }
+                }
+                return TkClass;
+            case TypeKind.Bool:
+            case TypeKind.I8:
+            case TypeKind.U8:
+            case TypeKind.I16:
+            case TypeKind.U16:
+            case TypeKind.I32:
+            case TypeKind.U32:
+            case TypeKind.I64:
+            case TypeKind.U64:
+            case TypeKind.F32:
+            case TypeKind.F64:
+            case TypeKind.Char:
+            case TypeKind.NInt:
+            case TypeKind.NUInt:
+            case TypeKind.Decimal:
+                return TkPrimitive;
+            default:
+                return TkOther;
+        }
+    }
+
+    private int ClassifyFieldKind(int typeId) {
+        if (typeId <= 0) { return FkObject; }
+        SemaType ti = this.mir.Types.GetType(this.mir.Types.UnwrapRef(typeId));
+        switch (ti.Kind) {
+            case TypeKind.Bool: return FkBool;
+            case TypeKind.I8: return FkI8;
+            case TypeKind.U8: return FkU8;
+            case TypeKind.I16: return FkI16;
+            case TypeKind.U16: return FkU16;
+            case TypeKind.I32: return FkI32;
+            case TypeKind.U32: return FkU32;
+            case TypeKind.I64: return FkI64;
+            case TypeKind.U64: return FkU64;
+            case TypeKind.F32: return FkF32;
+            case TypeKind.F64: return FkF64;
+            case TypeKind.String: return FkString;
+            case TypeKind.NInt: return FkNInt;
+            case TypeKind.NUInt: return FkNUInt;
+            case TypeKind.Char: return FkChar;
+            case TypeKind.Enum: return FkEnum;
+            case TypeKind.Struct: return FkStruct;
+            case TypeKind.Nullable: return FkNullable;
+            case TypeKind.Decimal: return FkDecimal;
+            case TypeKind.GenericInst:
+                if (this.mir.Types.IsValueType(typeId)) { return FkStruct; }
+                return FkObject;
+            default:
+                return FkObject;
+        }
+    }
+}

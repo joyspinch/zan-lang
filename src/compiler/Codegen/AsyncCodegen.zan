@@ -4,20 +4,31 @@ using Zan.Compiler.Mir;
 
 namespace Zan.Compiler.Codegen;
 
-// Emits a self-contained cooperative async/await Task scheduler and runtime helpers
-// directly into LLVM IR (matching EhCodegen's zero-extra-obj architecture).
-// Depends only on zanrt_core (zan_arc_alloc/retain/release) and platform clock/sleep.
+// Stackless "ZCOF" coroutine codegen bridge to the pure-Zan M:N work-stealing
+// runtime scheduler (rt_io_sched.zan / zanrt_io_mt) and timer core (rt_timer_core.zan).
+//
+// Zero module-local single-threaded queues, zero platform clock/sleep hardcodes.
+// All waiter registration & completion uses a lock-free atomic sentinel protocol
+// (DONE_SENTINEL = 1) safe across concurrent worker threads.
 public class AsyncCodegen {
-    private const ulong OffStatus = 0UL;
-    private const ulong OffState = 4UL;
-    private const ulong OffResumeFn = 8UL;
-    private const ulong OffWaiterHead = 16UL;
-    private const ulong OffWaiterNext = 24UL;
-    private const ulong OffAwaitingTask = 32UL;
-    private const ulong OffException = 40UL;
-    private const ulong OffWakeTimeMs = 48UL;
-    private const ulong OffResult = 56UL;
-    private const ulong MinTaskSize = 64UL;
+    // Standard "ZCOF" suspended frame header offsets (docs/OBJECT_LAYOUT.md §5.1).
+    private const ulong OffSched = 0UL;
+    private const ulong OffSchedStep = 8UL;
+    private const ulong OffState = 16UL;
+    private const ulong OffStatus = 20UL;        // CO_HDR_DONE = 20 (0=pending, 1=done, 2=faulted)
+    private const ulong OffWaiterHead = 24UL;    // atomic waiter stack head (0 / ptr / 1=DONE_SENTINEL)
+    private const ulong OffWaiterNext = 32UL;    // intrusive next pointer when waiting on child
+    private const ulong OffResult = 40UL;        // inline 8B result slot (<= 8B results)
+    private const ulong OffSelfStep = 64UL;      // own resume function pointer
+    private const ulong OffException = 72UL;     // CO_EXC = 72
+    private const ulong OffExcOwned = 88UL;      // CO_EXC_OWN = 88
+    private const ulong OffAwaitingTask = 96UL;  // child Task pointer currently awaited
+    private const ulong MinFrameSize = 112UL;
+
+    // ARC header stamped at frame[-8..-1]: rc = 1, tw = ObjTwMark (0x40000000) | ObjTwPad16 (0x20000000).
+    // Combined with the "ZCOF" magic at frame[-16..-13], CoreArc.ArcRelease recycles
+    // the frame into rt_io_sched's TLS slab pool via __zan_co_frame_free_fast when rc hits 0.
+    private const ulong ZcofArcHdrInit = 0x6000000000000001UL;
 
     private LlvmContext ctx;
     private LlvmModule mod;
@@ -25,36 +36,23 @@ public class AsyncCodegen {
     private bool isWindows;
     private bool helpersEmitted;
 
-    private nint readyHeadGlobal;
-    private nint readyTailGlobal;
-    private nint timerHeadGlobal;
-
-    private nint nowMsFn;
-    private nint nowMsTy;
-    private nint sleepMsFn;
-    private nint sleepMsTy;
-    private nint enqueueFn;
-    private nint enqueueTy;
-    private nint wakeWaitersFn;
-    private nint wakeWaitersTy;
+    private nint initStateGlobal;
+    private nint ensureInitFn;
+    private nint ensureInitTy;
+    private nint trampolineFn;
+    private nint trampolineTy;
+    private nint completeOkFn;
+    private nint completeOkTy;
     private nint completeFn;
     private nint completeTy;
     private nint suspendFn;
     private nint suspendTy;
-    private nint delayFn;
-    private nint delayTy;
-    private nint yieldResumeFn;
-    private nint yieldResumeTy;
-    private nint yieldFn;
-    private nint yieldTy;
-    private nint pumpTimersFn;
-    private nint pumpTimersTy;
     private nint waitFn;
     private nint waitTy;
-    private nint gateHeadGlobal;
-    private nint gateDrainGlobal;
-    private nint gateFiredFn;
-    private nint gateFiredTy;
+    private nint delayFn;
+    private nint delayTy;
+    private nint yieldFn;
+    private nint yieldTy;
     private nint gateParkFn;
     private nint gateParkTy;
 
@@ -64,36 +62,25 @@ public class AsyncCodegen {
         this.rt = rt;
         this.isWindows = isWindows;
         this.helpersEmitted = false;
-        this.readyHeadGlobal = 0;
-        this.readyTailGlobal = 0;
-        this.timerHeadGlobal = 0;
-        this.gateHeadGlobal = 0;
-        this.gateFiredFn = 0;
-        this.gateFiredTy = 0;
-        this.gateParkFn = 0;
-        this.gateParkTy = 0;
-        this.nowMsFn = 0;
-        this.nowMsTy = 0;
-        this.sleepMsFn = 0;
-        this.sleepMsTy = 0;
-        this.enqueueFn = 0;
-        this.enqueueTy = 0;
-        this.wakeWaitersFn = 0;
-        this.wakeWaitersTy = 0;
+        this.initStateGlobal = 0;
+        this.ensureInitFn = 0;
+        this.ensureInitTy = 0;
+        this.trampolineFn = 0;
+        this.trampolineTy = 0;
+        this.completeOkFn = 0;
+        this.completeOkTy = 0;
         this.completeFn = 0;
         this.completeTy = 0;
         this.suspendFn = 0;
         this.suspendTy = 0;
-        this.delayFn = 0;
-        this.delayTy = 0;
-        this.yieldResumeFn = 0;
-        this.yieldResumeTy = 0;
-        this.yieldFn = 0;
-        this.yieldTy = 0;
-        this.pumpTimersFn = 0;
-        this.pumpTimersTy = 0;
         this.waitFn = 0;
         this.waitTy = 0;
+        this.delayFn = 0;
+        this.delayTy = 0;
+        this.yieldFn = 0;
+        this.yieldTy = 0;
+        this.gateParkFn = 0;
+        this.gateParkTy = 0;
     }
 
     public void EnsureHelpers(LlvmBuilder builder) {
@@ -103,36 +90,42 @@ public class AsyncCodegen {
         this.helpersEmitted = true;
         nint savedBb = builder.GetInsertBlock();
 
-        this.DeclareGlobalsAndDecls();
-        this.EmitNowMsBody(builder);
-        this.EmitSleepMsBody(builder);
-        this.EmitEnqueueBody(builder);
-        this.EmitWakeWaitersBody(builder);
+        this.DeclareHelpers();
+        this.EmitEnsureInitBody(builder);
+        this.EmitTrampolineBody(builder);
         this.EmitCompleteBody(builder);
+        this.EmitCompleteOkBody(builder);
         this.EmitSuspendBody(builder);
-        this.EmitDelayBody(builder);
-        this.EmitYieldResumeBody(builder);
-        this.EmitYieldBody(builder);
-        this.EmitPumpTimersBody(builder);
         this.EmitWaitBody(builder);
+        this.EmitDelayBody(builder);
+        this.EmitYieldBody(builder);
 
         if (savedBb != 0) {
             builder.PositionAtEnd(savedBb);
         }
     }
 
+    // Allocates a "ZCOF" frame from the runtime TLS slab pool (__zan_co_frame_alloc_fast),
+    // stamps the ARC header at [-8..-1], and stores self_step at [+64].
     public nint EmitFrameAlloc(LlvmBuilder builder, nint resumeFnVal, int frameSize) {
         this.EnsureHelpers(builder);
-        ulong allocSize = (ulong)(frameSize > 64 ? frameSize : 64);
+        nint[] noArgs = new nint[0];
+        builder.BuildCall2(this.ensureInitTy, this.ensureInitFn, noArgs, "");
+
+        ulong allocSize = (ulong)(frameSize > (int)MinFrameSize ? frameSize : (int)MinFrameSize);
         nint allocTy = 0;
-        nint allocFn = this.rt.GetArcAlloc(out allocTy);
-        nint[] args = new nint[3];
-        args[0] = this.ctx.ConstInt(this.ctx.Int64Type(), allocSize, false);
-        args[1] = this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false);
-        args[2] = this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false);
-        nint frame = builder.BuildCall2(allocTy, allocFn, args, "async.frame");
+        nint allocFn = this.rt.GetCoFrameAllocFast(out allocTy);
+        nint[] aArgs = new nint[1];
+        aArgs[0] = this.ctx.ConstInt(this.ctx.Int64Type(), allocSize, false);
+        nint frame = builder.BuildCall2(allocTy, allocFn, aArgs, "zcof.frame");
+
+        // Stamp ARC header (rc=1, tw=ObjTwMark|ObjTwPad16) at frame[-8..-1].
+        nint hdrPtr = this.GepSignedByte(builder, frame, -8L, "zcof.hdr.p");
+        nint hdrSt = builder.BuildStore(this.ctx.ConstInt(this.ctx.Int64Type(), ZcofArcHdrInit, false), hdrPtr);
+        builder.SetAlignment(hdrSt, 8U);
+
         if (resumeFnVal != 0) {
-            nint fnPtr = this.GepByte(builder, frame, OffResumeFn, "async.rfn.ptr");
+            nint fnPtr = this.GepByte(builder, frame, OffSelfStep, "zcof.step.p");
             builder.BuildStore(resumeFnVal, fnPtr);
         }
         return frame;
@@ -185,133 +178,13 @@ public class AsyncCodegen {
         return builder.BuildCall2(this.gateParkTy, this.gateParkFn, args, "task.gpark");
     }
 
-    private void EnsureGateParkHelper(LlvmBuilder builder) {
-        if (this.gateParkFn != 0) { return; }
-        nint savedBb = builder.GetInsertBlock();
-        nint ptrTy = this.ctx.PtrType();
-        nint i32Ty = this.ctx.Int32Type();
-        nint i64Ty = this.ctx.Int64Type();
-        nint voidTy = this.ctx.VoidType();
-
-        nint[] pFired = new nint[1];
-        pFired[0] = ptrTy;
-        this.gateFiredFn = this.AddInternalFunc("zan_task_gate_fired", voidTy, pFired, out this.gateFiredTy);
-        nint firedBb = this.mod.AppendBasicBlock(this.gateFiredFn, "entry");
-        builder.PositionAtEnd(firedBb);
-        nint fTask = this.mod.GetParam(this.gateFiredFn, 0U);
-        nint fStatePtr = this.GepByte(builder, fTask, OffState, "gf.st.p");
-        nint fStore = builder.BuildStore(this.ctx.ConstInt(i32Ty, 1UL, false), fStatePtr);
-        builder.SetVolatile(fStore, true);
-        builder.BuildRetVoid();
-
-        nint[] pPark = new nint[3];
-        pPark[0] = i64Ty;
-        pPark[1] = i64Ty;
-        pPark[2] = i32Ty;
-        this.gateParkFn = this.AddInternalFunc("zan_task_gate_park", ptrTy, pPark, out this.gateParkTy);
-
-        nint[] rtParkP = new nint[3];
-        rtParkP[0] = i64Ty;
-        rtParkP[1] = ptrTy;
-        rtParkP[2] = ptrTy;
-        nint rtParkTy = this.ctx.FunctionType(voidTy, rtParkP, false);
-        nint rtParkFn = this.mod.GetNamedFunction("zan_gate_park");
-        if (rtParkFn == 0) { rtParkFn = this.mod.AddFunction("zan_gate_park", rtParkTy); }
-
-        nint[] rtTickP = new nint[4];
-        rtTickP[0] = i64Ty;
-        rtTickP[1] = i64Ty;
-        rtTickP[2] = ptrTy;
-        rtTickP[3] = ptrTy;
-        nint rtTickTy = this.ctx.FunctionType(voidTy, rtTickP, false);
-        nint rtTickFn = this.mod.GetNamedFunction("zan_gate_park_ticket");
-        if (rtTickFn == 0) { rtTickFn = this.mod.AddFunction("zan_gate_park_ticket", rtTickTy); }
-
-        nint[] coDrainP = new nint[1];
-        coDrainP[0] = ptrTy;
-        nint coDrainTy = this.ctx.FunctionType(voidTy, coDrainP, false);
-        nint coDrainFn = this.mod.GetNamedFunction("zan_co_sched_run_until");
-        if (coDrainFn == 0) { coDrainFn = this.mod.AddFunction("zan_co_sched_run_until", coDrainTy); }
-        this.mod.SetInitializer(this.gateDrainGlobal, coDrainFn);
-
-        nint entryBb = this.mod.AppendBasicBlock(this.gateParkFn, "entry");
-        nint tickBb = this.mod.AppendBasicBlock(this.gateParkFn, "park.tick");
-        nint plainBb = this.mod.AppendBasicBlock(this.gateParkFn, "park.plain");
-        nint afterBb = this.mod.AppendBasicBlock(this.gateParkFn, "park.after");
-        nint immBb = this.mod.AppendBasicBlock(this.gateParkFn, "park.imm");
-        nint linkBb = this.mod.AppendBasicBlock(this.gateParkFn, "park.link");
-
-        builder.PositionAtEnd(entryBb);
-        nint hVal = this.mod.GetParam(this.gateParkFn, 0U);
-        nint tVal = this.mod.GetParam(this.gateParkFn, 1U);
-        nint isTick = this.mod.GetParam(this.gateParkFn, 2U);
-
-        nint allocTy = 0;
-        nint allocFn = this.rt.GetArcAlloc(out allocTy);
-        nint[] aArgs = new nint[3];
-        aArgs[0] = this.ctx.ConstInt(i64Ty, MinTaskSize, false);
-        aArgs[1] = this.ctx.ConstInt(i32Ty, 0UL, false);
-        aArgs[2] = this.ctx.ConstInt(i32Ty, 0UL, false);
-        nint task = builder.BuildCall2(allocTy, allocFn, aArgs, "gp.t");
-
-        nint retTy = 0;
-        nint retFn = this.rt.GetArcRetain(out retTy);
-        nint[] rArgs = new nint[1];
-        rArgs[0] = task;
-        builder.BuildCall2(retTy, retFn, rArgs, "");
-
-        nint hasTick = builder.BuildICmp(LlvmIntPredicate.Ne, isTick, this.ctx.ConstInt(i32Ty, 0UL, false), "has.tick");
-        builder.BuildCondBr(hasTick, tickBb, plainBb);
-
-        builder.PositionAtEnd(tickBb);
-        nint[] tkArgs = new nint[4];
-        tkArgs[0] = hVal;
-        tkArgs[1] = tVal;
-        tkArgs[2] = task;
-        tkArgs[3] = this.gateFiredFn;
-        builder.BuildCall2(rtTickTy, rtTickFn, tkArgs, "");
-        builder.BuildBr(afterBb);
-
-        builder.PositionAtEnd(plainBb);
-        nint[] plArgs = new nint[3];
-        plArgs[0] = hVal;
-        plArgs[1] = task;
-        plArgs[2] = this.gateFiredFn;
-        builder.BuildCall2(rtParkTy, rtParkFn, plArgs, "");
-        builder.BuildBr(afterBb);
-
-        builder.PositionAtEnd(afterBb);
-        nint stPtr = this.GepByte(builder, task, OffState, "gp.st.p");
-        nint stLd = builder.BuildLoad2(i32Ty, stPtr, "gp.st");
-        builder.SetVolatile(stLd, true);
-        nint already = builder.BuildICmp(LlvmIntPredicate.Ne, stLd, this.ctx.ConstInt(i32Ty, 0UL, false), "gp.imm");
-        builder.BuildCondBr(already, immBb, linkBb);
-
-        builder.PositionAtEnd(immBb);
-        builder.BuildStore(this.ctx.ConstInt(i32Ty, 0xFFFFFFFFUL, false), stPtr);
-        builder.BuildStore(this.ctx.ConstInt(i32Ty, 1UL, false), task);
-        nint relTy = 0;
-        nint relFn = this.rt.GetArcRelease(out relTy);
-        builder.BuildCall2(relTy, relFn, rArgs, "");
-        builder.BuildRet(task);
-
-        builder.PositionAtEnd(linkBb);
-        nint oldHead = builder.BuildLoad2(ptrTy, this.gateHeadGlobal, "gh.old");
-        nint nextPtr = this.GepByte(builder, task, OffWaiterNext, "gp.n.p");
-        builder.BuildStore(oldHead, nextPtr);
-        builder.BuildStore(task, this.gateHeadGlobal);
-        builder.BuildRet(task);
-
-        if (savedBb != 0) { builder.PositionAtEnd(savedBb); }
-    }
-
     public nint EmitTaskFromResult(LlvmBuilder builder, nint val, int valSize, bool valNeedsArc) {
         this.EnsureHelpers(builder);
-        int total = (int)OffResult + (valSize > 8 ? valSize : 8);
-        total = (total + 7) & (-8);
+        int resOff = AsyncLowerPass.ResultOffsetForSize(valSize);
+        int total = valSize > 8 ? (((int)MinFrameSize + valSize + 7) & (-8)) : (int)MinFrameSize;
         nint task = this.EmitFrameAlloc(builder, 0, total);
         if (val != 0) {
-            nint resPtr = this.GepByte(builder, task, OffResult, "task.res.ptr");
+            nint resPtr = this.GepByte(builder, task, (ulong)resOff, "task.res.ptr");
             builder.BuildStore(val, resPtr);
             if (valNeedsArc) {
                 nint retTy = 0;
@@ -334,7 +207,10 @@ public class AsyncCodegen {
         builder.BuildCondBr(nonNull, loadBb, mergeBb);
 
         builder.PositionAtEnd(loadBb);
-        nint st = builder.BuildLoad2(this.ctx.Int32Type(), taskPtr, "tdone.st");
+        nint donePtr = this.GepByte(builder, taskPtr, OffStatus, "tdone.p");
+        nint st = builder.BuildLoad2(this.ctx.Int32Type(), donePtr, "tdone.st");
+        builder.SetAlignment(st, 4U);
+        builder.SetOrdering(st, LlvmAtomicOrdering.Acquire);
         nint doneI1 = builder.BuildICmp(LlvmIntPredicate.Ne, st, this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false), "tdone.cmp");
         nint doneI8 = builder.BuildZExt(doneI1, this.ctx.Int8Type(), "tdone.b");
         builder.BuildBr(mergeBb);
@@ -360,12 +236,10 @@ public class AsyncCodegen {
         return builder.BuildInBoundsGep2(this.ctx.Int8Type(), basePtr, idx, name);
     }
 
-    private nint AddInternalGlobalPtr(string name) {
-        nint g = this.mod.AddGlobal(this.ctx.PtrType(), name);
-        this.mod.SetInitializer(g, this.ctx.ConstPointerNull(this.ctx.PtrType()));
-        this.mod.SetLinkage(g, LlvmLinkage.Internal);
-        this.mod.SetAlignment(g, 8U);
-        return g;
+    private nint GepSignedByte(LlvmBuilder builder, nint basePtr, long byteOff, string name) {
+        nint[] idx = new nint[1];
+        idx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)byteOff, true);
+        return builder.BuildInBoundsGep2(this.ctx.Int8Type(), basePtr, idx, name);
     }
 
     private nint AddInternalFunc(string name, nint retTy, nint[] paramTys, out nint fnTy) {
@@ -375,17 +249,15 @@ public class AsyncCodegen {
         return fn;
     }
 
-    private void DeclareGlobalsAndDecls() {
+    private void DeclareHelpers() {
         nint ptrTy = this.ctx.PtrType();
         nint i32Ty = this.ctx.Int32Type();
-        nint i64Ty = this.ctx.Int64Type();
         nint voidTy = this.ctx.VoidType();
 
-        this.readyHeadGlobal = this.AddInternalGlobalPtr("zan_async_ready_head");
-        this.readyTailGlobal = this.AddInternalGlobalPtr("zan_async_ready_tail");
-        this.timerHeadGlobal = this.AddInternalGlobalPtr("zan_async_timer_head");
-        this.gateHeadGlobal = this.AddInternalGlobalPtr("zan_async_gate_head");
-        this.gateDrainGlobal = this.AddInternalGlobalPtr("zan_async_gate_drain");
+        this.initStateGlobal = this.mod.AddGlobal(i32Ty, "zan_async_init_state");
+        this.mod.SetInitializer(this.initStateGlobal, this.ctx.ConstInt(i32Ty, 0UL, false));
+        this.mod.SetLinkage(this.initStateGlobal, LlvmLinkage.Internal);
+        this.mod.SetAlignment(this.initStateGlobal, 4U);
 
         nint[] p0 = new nint[0];
         nint[] p1Ptr = new nint[1];
@@ -400,143 +272,144 @@ public class AsyncCodegen {
         pComp[1] = i32Ty;
         pComp[2] = ptrTy;
 
-        this.nowMsFn = this.AddInternalFunc("zan_async_now_ms", i64Ty, p0, out this.nowMsTy);
-        this.sleepMsFn = this.AddInternalFunc("zan_async_sleep_ms", voidTy, p1I32, out this.sleepMsTy);
-        this.enqueueFn = this.AddInternalFunc("zan_task_enqueue", voidTy, p1Ptr, out this.enqueueTy);
-        this.wakeWaitersFn = this.AddInternalFunc("zan_task_wake_waiters", voidTy, p1Ptr, out this.wakeWaitersTy);
+        this.ensureInitFn = this.AddInternalFunc("zan_async_ensure_init", voidTy, p0, out this.ensureInitTy);
+        this.trampolineFn = this.AddInternalFunc("zan_co_sched_trampoline", voidTy, p1Ptr, out this.trampolineTy);
+        this.completeOkFn = this.AddInternalFunc("zan_task_complete_ok", voidTy, p1Ptr, out this.completeOkTy);
         this.completeFn = this.AddInternalFunc("zan_task_complete", voidTy, pComp, out this.completeTy);
         this.suspendFn = this.AddInternalFunc("zan_task_suspend", voidTy, p2Ptr, out this.suspendTy);
-        this.delayFn = this.AddInternalFunc("zan_task_delay", ptrTy, p1I32, out this.delayTy);
-        this.yieldResumeFn = this.AddInternalFunc("zan_task_yield_resume", voidTy, p1Ptr, out this.yieldResumeTy);
-        this.yieldFn = this.AddInternalFunc("zan_task_yield", ptrTy, p0, out this.yieldTy);
-        this.pumpTimersFn = this.AddInternalFunc("zan_task_pump_timers", i64Ty, p0, out this.pumpTimersTy);
         this.waitFn = this.AddInternalFunc("zan_task_wait", voidTy, p1Ptr, out this.waitTy);
+        this.delayFn = this.AddInternalFunc("zan_task_delay", ptrTy, p1I32, out this.delayTy);
+        this.yieldFn = this.AddInternalFunc("zan_task_yield", ptrTy, p0, out this.yieldTy);
     }
 
-    private void EmitNowMsBody(LlvmBuilder builder) {
-        nint bb = this.mod.AppendBasicBlock(this.nowMsFn, "entry");
-        builder.PositionAtEnd(bb);
-        if (this.isWindows) {
-            nint tcTy = 0;
-            nint tcFn = this.rt.GetWinTickCount64(out tcTy);
-            nint[] args = new nint[0];
-            nint ms = builder.BuildCall2(tcTy, tcFn, args, "now.ms");
-            builder.BuildRet(ms);
-            return;
-        }
-        // POSIX: struct timespec { i64 tv_sec; i64 tv_nsec; }
-        nint i64Ty = this.ctx.Int64Type();
-        nint tsArrTy = this.ctx.ArrayType(i64Ty, 2U);
-        nint tsBuf = builder.BuildAlloca(tsArrTy, "ts");
-        nint cgTy = 0;
-        nint cgFn = this.rt.GetPosixClockGettime(out cgTy);
-        nint[] cgArgs = new nint[2];
-        cgArgs[0] = this.ctx.ConstInt(this.ctx.Int32Type(), 1UL, false); // CLOCK_MONOTONIC
-        cgArgs[1] = tsBuf;
-        builder.BuildCall2(cgTy, cgFn, cgArgs, "");
-        nint sec = builder.BuildLoad2(i64Ty, tsBuf, "ts.sec");
-        nint nsecPtr = this.GepByte(builder, tsBuf, 8UL, "ts.nsec.p");
-        nint nsec = builder.BuildLoad2(i64Ty, nsecPtr, "ts.nsec");
-        nint secMs = builder.BuildMul(sec, this.ctx.ConstInt(i64Ty, 1000UL, false), "sec.ms");
-        nint nsecMs = builder.BuildSDiv(nsec, this.ctx.ConstInt(i64Ty, 1000000UL, false), "nsec.ms");
-        nint totalMs = builder.BuildAdd(secMs, nsecMs, "now.ms");
-        builder.BuildRet(totalMs);
-    }
-
-    private void EmitSleepMsBody(LlvmBuilder builder) {
-        nint bb = this.mod.AppendBasicBlock(this.sleepMsFn, "entry");
-        builder.PositionAtEnd(bb);
-        nint ms = this.mod.GetParam(this.sleepMsFn, 0U);
-        if (this.isWindows) {
-            nint slTy = 0;
-            nint slFn = this.rt.GetWinSleep(out slTy);
-            nint[] args = new nint[1];
-            args[0] = ms;
-            builder.BuildCall2(slTy, slFn, args, "");
-            builder.BuildRetVoid();
-            return;
-        }
-        nint us = builder.BuildMul(ms, this.ctx.ConstInt(this.ctx.Int32Type(), 1000UL, false), "us");
-        nint usTy = 0;
-        nint usFn = this.rt.GetPosixUsleep(out usTy);
-        nint[] uArgs = new nint[1];
-        uArgs[0] = us;
-        builder.BuildCall2(usTy, usFn, uArgs, "");
-        builder.BuildRetVoid();
-    }
-
-    private void EmitEnqueueBody(LlvmBuilder builder) {
-        nint ptrTy = this.ctx.PtrType();
-        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
-        nint entryBb = this.mod.AppendBasicBlock(this.enqueueFn, "entry");
-        nint emptyBb = this.mod.AppendBasicBlock(this.enqueueFn, "q.empty");
-        nint nonEmptyBb = this.mod.AppendBasicBlock(this.enqueueFn, "q.append");
-        nint doneBb = this.mod.AppendBasicBlock(this.enqueueFn, "done");
-
-        builder.PositionAtEnd(entryBb);
-        nint task = this.mod.GetParam(this.enqueueFn, 0U);
-        nint nextPtr = this.GepByte(builder, task, OffWaiterNext, "t.next.p");
-        builder.BuildStore(nullPtr, nextPtr);
-
-        nint tail = builder.BuildLoad2(ptrTy, this.readyTailGlobal, "q.tail");
-        nint isEmpty = builder.BuildICmp(LlvmIntPredicate.Eq, tail, nullPtr, "q.isempty");
-        builder.BuildCondBr(isEmpty, emptyBb, nonEmptyBb);
-
-        builder.PositionAtEnd(emptyBb);
-        builder.BuildStore(task, this.readyHeadGlobal);
-        builder.BuildStore(task, this.readyTailGlobal);
-        builder.BuildBr(doneBb);
-
-        builder.PositionAtEnd(nonEmptyBb);
-        nint tailNextPtr = this.GepByte(builder, tail, OffWaiterNext, "tail.next.p");
-        builder.BuildStore(task, tailNextPtr);
-        builder.BuildStore(task, this.readyTailGlobal);
-        builder.BuildBr(doneBb);
-
-        builder.PositionAtEnd(doneBb);
-        builder.BuildRetVoid();
-    }
-
-    private void EmitWakeWaitersBody(LlvmBuilder builder) {
-        nint ptrTy = this.ctx.PtrType();
-        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
-        nint entryBb = this.mod.AppendBasicBlock(this.wakeWaitersFn, "entry");
-        nint loopBb = this.mod.AppendBasicBlock(this.wakeWaitersFn, "loop");
-        nint stepBb = this.mod.AppendBasicBlock(this.wakeWaitersFn, "step");
-        nint doneBb = this.mod.AppendBasicBlock(this.wakeWaitersFn, "done");
-
-        builder.PositionAtEnd(entryBb);
-        nint task = this.mod.GetParam(this.wakeWaitersFn, 0U);
-        nint headField = this.GepByte(builder, task, OffWaiterHead, "w.head.p");
-        nint first = builder.BuildLoad2(ptrTy, headField, "w.first");
-        builder.BuildStore(nullPtr, headField);
-        nint curAlloca = builder.BuildAlloca(ptrTy, "w.cur");
-        builder.BuildStore(first, curAlloca);
-        builder.BuildBr(loopBb);
-
-        builder.PositionAtEnd(loopBb);
-        nint cur = builder.BuildLoad2(ptrTy, curAlloca, "cur");
-        nint hasCur = builder.BuildICmp(LlvmIntPredicate.Ne, cur, nullPtr, "has.cur");
-        builder.BuildCondBr(hasCur, stepBb, doneBb);
-
-        builder.PositionAtEnd(stepBb);
-        nint nextField = this.GepByte(builder, cur, OffWaiterNext, "cur.next.p");
-        nint next = builder.BuildLoad2(ptrTy, nextField, "cur.next");
-        builder.BuildStore(next, curAlloca);
-        nint[] eqArgs = new nint[1];
-        eqArgs[0] = cur;
-        builder.BuildCall2(this.enqueueTy, this.enqueueFn, eqArgs, "");
-        builder.BuildBr(loopBb);
-
-        builder.PositionAtEnd(doneBb);
-        builder.BuildRetVoid();
-    }
-
-    private void EmitCompleteBody(LlvmBuilder builder) {
+    // Thread-safe atomic once-init: initializes rt_io_sched (zan_co_sched_init) and
+    // registers __zan_co_frame_free_fast with CoreArc (zan_arc_set_co_free).
+    private void EmitEnsureInitBody(LlvmBuilder builder) {
         nint i32Ty = this.ctx.Int32Type();
+        nint zero = this.ctx.ConstInt(i32Ty, 0UL, false);
+        nint one = this.ctx.ConstInt(i32Ty, 1UL, false);
+        nint two = this.ctx.ConstInt(i32Ty, 2UL, false);
+
+        nint entryBb = this.mod.AppendBasicBlock(this.ensureInitFn, "entry");
+        nint slowBb = this.mod.AppendBasicBlock(this.ensureInitFn, "init.slow");
+        nint doInitBb = this.mod.AppendBasicBlock(this.ensureInitFn, "init.run");
+        nint spinBb = this.mod.AppendBasicBlock(this.ensureInitFn, "init.spin");
+        nint doneBb = this.mod.AppendBasicBlock(this.ensureInitFn, "done");
+
+        builder.PositionAtEnd(entryBb);
+        nint st = builder.BuildLoad2(i32Ty, this.initStateGlobal, "init.st");
+        builder.SetAlignment(st, 4U);
+        builder.SetOrdering(st, LlvmAtomicOrdering.Acquire);
+        nint ready = builder.BuildICmp(LlvmIntPredicate.Eq, st, two, "init.rdy");
+        builder.BuildCondBr(ready, doneBb, slowBb);
+
+        builder.PositionAtEnd(slowBb);
+        nint cx = builder.BuildAtomicCmpXchg(
+            this.initStateGlobal,
+            zero,
+            one,
+            LlvmAtomicOrdering.AcquireRelease,
+            LlvmAtomicOrdering.Acquire,
+            false
+        );
+        nint won = builder.BuildExtractValue(cx, 1U, "init.won");
+        builder.BuildCondBr(won, doInitBb, spinBb);
+
+        builder.PositionAtEnd(doInitBb);
+        nint initTy = 0;
+        nint initFn = this.rt.GetCoSchedInit(out initTy);
+        nint[] noArgs = new nint[0];
+        builder.BuildCall2(initTy, initFn, noArgs, "");
+
+        nint coFreeTy = 0;
+        nint coFreeFn = this.rt.GetCoFrameFreeFast(out coFreeTy);
+        nint setFreeTy = 0;
+        nint setFreeFn = this.rt.GetArcSetCoFree(out setFreeTy);
+        nint[] sfArgs = new nint[1];
+        sfArgs[0] = coFreeFn;
+        builder.BuildCall2(setFreeTy, setFreeFn, sfArgs, "");
+
+        nint stDone = builder.BuildStore(two, this.initStateGlobal);
+        builder.SetAlignment(stDone, 4U);
+        builder.SetOrdering(stDone, LlvmAtomicOrdering.Release);
+        builder.BuildBr(doneBb);
+
+        builder.PositionAtEnd(spinBb);
+        nint cur = builder.BuildLoad2(i32Ty, this.initStateGlobal, "spin.st");
+        builder.SetAlignment(cur, 4U);
+        builder.SetOrdering(cur, LlvmAtomicOrdering.Acquire);
+        nint isTwo = builder.BuildICmp(LlvmIntPredicate.Eq, cur, two, "spin.ok");
+        builder.BuildCondBr(isTwo, doneBb, spinBb);
+
+        builder.PositionAtEnd(doneBb);
+        builder.BuildRetVoid();
+    }
+
+    // Worker trampoline: invokes frame->self_step(frame) then releases the scheduler's ARC ref.
+    // Because CoreArc.ArcRelease routes "ZCOF" frames to __zan_co_frame_free_fast, even if rc
+    // drops to 0 during worker execution, CO_RUNNING defers TLS pool recycling safely until
+    // CoRun finishes inspecting frame->FH_SCHED.
+    private void EmitTrampolineBody(LlvmBuilder builder) {
+        nint ptrTy = this.ctx.PtrType();
+        nint voidTy = this.ctx.VoidType();
+        nint entryBb = this.mod.AppendBasicBlock(this.trampolineFn, "entry");
+        nint callBb = this.mod.AppendBasicBlock(this.trampolineFn, "call.step");
+        nint relBb = this.mod.AppendBasicBlock(this.trampolineFn, "rel.frame");
+
+        builder.PositionAtEnd(entryBb);
+        nint frame = this.mod.GetParam(this.trampolineFn, 0U);
+        nint stepPtr = this.GepByte(builder, frame, OffSelfStep, "tr.step.p");
+        nint stepFn = builder.BuildLoad2(ptrTy, stepPtr, "tr.step");
+        nint hasStep = builder.BuildICmp(LlvmIntPredicate.Ne, stepFn, this.ctx.ConstPointerNull(ptrTy), "tr.has");
+        builder.BuildCondBr(hasStep, callBb, relBb);
+
+        builder.PositionAtEnd(callBb);
+        nint[] stepParms = new nint[1];
+        stepParms[0] = ptrTy;
+        nint stepFnTy = this.ctx.FunctionType(voidTy, stepParms, false);
+        nint[] stepArgs = new nint[1];
+        stepArgs[0] = frame;
+        builder.BuildCall2(stepFnTy, stepFn, stepArgs, "");
+        builder.BuildBr(relBb);
+
+        builder.PositionAtEnd(relBb);
+        nint relTy = 0;
+        nint relFn = this.rt.GetArcRelease(out relTy);
+        nint[] rArgs = new nint[1];
+        rArgs[0] = frame;
+        builder.BuildCall2(relTy, relFn, rArgs, "");
+        builder.BuildRetVoid();
+    }
+
+    private void EmitCompleteOkBody(LlvmBuilder builder) {
+        nint bb = this.mod.AppendBasicBlock(this.completeOkFn, "entry");
+        builder.PositionAtEnd(bb);
+        nint task = this.mod.GetParam(this.completeOkFn, 0U);
+        nint[] cArgs = new nint[3];
+        cArgs[0] = task;
+        cArgs[1] = this.ctx.ConstInt(this.ctx.Int32Type(), 1UL, false);
+        cArgs[2] = this.ctx.ConstPointerNull(this.ctx.PtrType());
+        builder.BuildCall2(this.completeTy, this.completeFn, cArgs, "");
+        builder.BuildRetVoid();
+    }
+
+    // Lock-free task completion:
+    //   1. state = -1; if faulted -> retain exc, store exc (+72) & exc_owned=1 (+88)
+    //   2. Release-store done = status (+20)
+    //   3. AcqRel Xchg awaiter (+24) with DONE_SENTINEL (1)
+    //   4. Schedule every popped waiter via zan_co_ready(cur, @zan_co_sched_trampoline)
+    private void EmitCompleteBody(LlvmBuilder builder) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+
         nint entryBb = this.mod.AppendBasicBlock(this.completeFn, "entry");
         nint faultBb = this.mod.AppendBasicBlock(this.completeFn, "store.exc");
-        nint wakeBb = this.mod.AppendBasicBlock(this.completeFn, "wake");
+        nint publishBb = this.mod.AppendBasicBlock(this.completeFn, "publish");
+        nint loopBb = this.mod.AppendBasicBlock(this.completeFn, "wake.loop");
+        nint stepBb = this.mod.AppendBasicBlock(this.completeFn, "wake.step");
+        nint doneBb = this.mod.AppendBasicBlock(this.completeFn, "done");
 
         builder.PositionAtEnd(entryBb);
         nint task = this.mod.GetParam(this.completeFn, 0U);
@@ -545,10 +418,9 @@ public class AsyncCodegen {
 
         nint statePtr = this.GepByte(builder, task, OffState, "st.p");
         builder.BuildStore(this.ctx.ConstInt(i32Ty, 0xFFFFFFFFUL, false), statePtr);
-        builder.BuildStore(status, task);
 
         nint isFault = builder.BuildICmp(LlvmIntPredicate.Eq, status, this.ctx.ConstInt(i32Ty, 2UL, false), "is.fault");
-        builder.BuildCondBr(isFault, faultBb, wakeBb);
+        builder.BuildCondBr(isFault, faultBb, publishBb);
 
         builder.PositionAtEnd(faultBb);
         nint retTy = 0;
@@ -558,28 +430,74 @@ public class AsyncCodegen {
         builder.BuildCall2(retTy, retFn, rArgs, "");
         nint excPtr = this.GepByte(builder, task, OffException, "exc.p");
         builder.BuildStore(exc, excPtr);
-        builder.BuildBr(wakeBb);
+        nint ownPtr = this.GepByte(builder, task, OffExcOwned, "own.p");
+        builder.BuildStore(this.ctx.ConstInt(i32Ty, 1UL, false), ownPtr);
+        builder.BuildBr(publishBb);
 
-        builder.PositionAtEnd(wakeBb);
-        nint[] wArgs = new nint[1];
-        wArgs[0] = task;
-        builder.BuildCall2(this.wakeWaitersTy, this.wakeWaitersFn, wArgs, "");
+        builder.PositionAtEnd(publishBb);
+        nint donePtr = this.GepByte(builder, task, OffStatus, "done.p");
+        nint doneSt = builder.BuildStore(status, donePtr);
+        builder.SetAlignment(doneSt, 4U);
+        builder.SetOrdering(doneSt, LlvmAtomicOrdering.Release);
+
+        nint awaiterPtr = this.GepByte(builder, task, OffWaiterHead, "aw.p");
+        nint oldHeadI64 = builder.BuildAtomicRmw(
+            LlvmAtomicRmwBinOp.Xchg,
+            awaiterPtr,
+            this.ctx.ConstInt(i64Ty, 1UL, false),
+            LlvmAtomicOrdering.AcquireRelease,
+            false
+        );
+        nint curAlloca = builder.BuildAlloca(i64Ty, "w.cur");
+        builder.BuildStore(oldHeadI64, curAlloca);
+        builder.BuildBr(loopBb);
+
+        builder.PositionAtEnd(loopBb);
+        nint curI64 = builder.BuildLoad2(i64Ty, curAlloca, "cur.i64");
+        // Valid pointer iff curI64 > 1 (neither 0=null nor 1=DONE_SENTINEL).
+        nint hasCur = builder.BuildICmp(LlvmIntPredicate.Ugt, curI64, this.ctx.ConstInt(i64Ty, 1UL, false), "has.cur");
+        builder.BuildCondBr(hasCur, stepBb, doneBb);
+
+        builder.PositionAtEnd(stepBb);
+        nint curPtr = builder.BuildIntToPtr(curI64, ptrTy, "cur.p");
+        nint nextField = this.GepByte(builder, curPtr, OffWaiterNext, "cur.next.p");
+        nint nextPtr = builder.BuildLoad2(ptrTy, nextField, "cur.next");
+        builder.BuildStore(nullPtr, nextField);
+        nint nextI64 = builder.BuildPtrToInt(nextPtr, i64Ty, "next.i64");
+        builder.BuildStore(nextI64, curAlloca);
+
+        nint readyTy = 0;
+        nint readyFn = this.rt.GetCoReady(out readyTy);
+        nint[] rdArgs = new nint[2];
+        rdArgs[0] = curPtr;
+        rdArgs[1] = this.trampolineFn;
+        builder.BuildCall2(readyTy, readyFn, rdArgs, "");
+        builder.BuildBr(loopBb);
+
+        builder.PositionAtEnd(doneBb);
         builder.BuildRetVoid();
     }
 
+    // Lock-free suspend & waiter registration:
+    //   1. Retain child into parent->awaiting_task (+96), retain parent (+1 for waiter/scheduler).
+    //   2. Atomic CAS loop on child->awaiter (+24):
+    //      - If old == 1 (DONE_SENTINEL): child already finished -> zan_co_ready(parent, trampoline).
+    //      - Else: parent->awaiter_step = (ptr)old; cmpxchg(child->awaiter, old, parent).
     private void EmitSuspendBody(LlvmBuilder builder) {
         nint ptrTy = this.ctx.PtrType();
-        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint one64 = this.ctx.ConstInt(i64Ty, 1UL, false);
+
         nint entryBb = this.mod.AppendBasicBlock(this.suspendFn, "entry");
+        nint casLoopBb = this.mod.AppendBasicBlock(this.suspendFn, "cas.loop");
+        nint tryPushBb = this.mod.AppendBasicBlock(this.suspendFn, "cas.push");
         nint readyBb = this.mod.AppendBasicBlock(this.suspendFn, "already.done");
-        nint waitBb = this.mod.AppendBasicBlock(this.suspendFn, "link.waiter");
         nint doneBb = this.mod.AppendBasicBlock(this.suspendFn, "done");
 
         builder.PositionAtEnd(entryBb);
         nint parent = this.mod.GetParam(this.suspendFn, 0U);
         nint child = this.mod.GetParam(this.suspendFn, 1U);
 
-        // Retain child for parent.awaitingTask slot, and retain parent for scheduler/waiter list.
         nint retTy = 0;
         nint retFn = this.rt.GetArcRetain(out retTy);
         nint[] rChild = new nint[1];
@@ -592,22 +510,85 @@ public class AsyncCodegen {
         rParent[0] = parent;
         builder.BuildCall2(retTy, retFn, rParent, "");
 
-        nint childSt = builder.BuildLoad2(i32Ty, child, "c.st");
-        nint alreadyDone = builder.BuildICmp(LlvmIntPredicate.Ne, childSt, this.ctx.ConstInt(i32Ty, 0UL, false), "c.done");
-        builder.BuildCondBr(alreadyDone, readyBb, waitBb);
+        nint parentI64 = builder.BuildPtrToInt(parent, i64Ty, "p.i64");
+        nint childAwPtr = this.GepByte(builder, child, OffWaiterHead, "c.aw.p");
+        nint pNextPtr = this.GepByte(builder, parent, OffWaiterNext, "p.wn.p");
+
+        nint oldAlloca = builder.BuildAlloca(i64Ty, "aw.old");
+        nint initOld = builder.BuildLoad2(i64Ty, childAwPtr, "c.aw.init");
+        builder.SetAlignment(initOld, 8U);
+        builder.SetOrdering(initOld, LlvmAtomicOrdering.Acquire);
+        builder.BuildStore(initOld, oldAlloca);
+        builder.BuildBr(casLoopBb);
+
+        builder.PositionAtEnd(casLoopBb);
+        nint curOld = builder.BuildLoad2(i64Ty, oldAlloca, "aw.cur");
+        nint isDone = builder.BuildICmp(LlvmIntPredicate.Eq, curOld, one64, "c.isdone");
+        builder.BuildCondBr(isDone, readyBb, tryPushBb);
+
+        builder.PositionAtEnd(tryPushBb);
+        nint oldAsPtr = builder.BuildIntToPtr(curOld, ptrTy, "old.p");
+        builder.BuildStore(oldAsPtr, pNextPtr);
+        nint cx = builder.BuildAtomicCmpXchg(
+            childAwPtr,
+            curOld,
+            parentI64,
+            LlvmAtomicOrdering.AcquireRelease,
+            LlvmAtomicOrdering.Acquire,
+            false
+        );
+        nint ok = builder.BuildExtractValue(cx, 1U, "cas.ok");
+        nint actualOld = builder.BuildExtractValue(cx, 0U, "cas.act");
+        builder.BuildStore(actualOld, oldAlloca);
+        builder.BuildCondBr(ok, doneBb, casLoopBb);
 
         builder.PositionAtEnd(readyBb);
-        nint[] eqArgs = new nint[1];
-        eqArgs[0] = parent;
-        builder.BuildCall2(this.enqueueTy, this.enqueueFn, eqArgs, "");
+        nint readyTy = 0;
+        nint readyFn = this.rt.GetCoReady(out readyTy);
+        nint[] rdArgs = new nint[2];
+        rdArgs[0] = parent;
+        rdArgs[1] = this.trampolineFn;
+        builder.BuildCall2(readyTy, readyFn, rdArgs, "");
         builder.BuildBr(doneBb);
 
-        builder.PositionAtEnd(waitBb);
-        nint headField = this.GepByte(builder, child, OffWaiterHead, "c.wh.p");
-        nint oldHead = builder.BuildLoad2(ptrTy, headField, "c.wh");
-        nint pNextField = this.GepByte(builder, parent, OffWaiterNext, "p.wn.p");
-        builder.BuildStore(oldHead, pNextField);
-        builder.BuildStore(parent, headField);
+        builder.PositionAtEnd(doneBb);
+        builder.BuildRetVoid();
+    }
+
+    // Synchronous wait / Task.Result driver:
+    //   Fast path: atomic Acquire load of task->done (+20); if != 0 return immediately.
+    //   Slow path: delegates to rt_io_sched's zan_co_sched_run_until(&task->done).
+    private void EmitWaitBody(LlvmBuilder builder) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i32Ty = this.ctx.Int32Type();
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+
+        nint entryBb = this.mod.AppendBasicBlock(this.waitFn, "entry");
+        nint checkBb = this.mod.AppendBasicBlock(this.waitFn, "check");
+        nint runBb = this.mod.AppendBasicBlock(this.waitFn, "sched.wait");
+        nint doneBb = this.mod.AppendBasicBlock(this.waitFn, "done");
+
+        builder.PositionAtEnd(entryBb);
+        nint task = this.mod.GetParam(this.waitFn, 0U);
+        nint isNull = builder.BuildICmp(LlvmIntPredicate.Eq, task, nullPtr, "t.null");
+        builder.BuildCondBr(isNull, doneBb, checkBb);
+
+        builder.PositionAtEnd(checkBb);
+        nint donePtr = this.GepByte(builder, task, OffStatus, "t.done.p");
+        nint st = builder.BuildLoad2(i32Ty, donePtr, "t.done");
+        builder.SetAlignment(st, 4U);
+        builder.SetOrdering(st, LlvmAtomicOrdering.Acquire);
+        nint isDone = builder.BuildICmp(LlvmIntPredicate.Ne, st, this.ctx.ConstInt(i32Ty, 0UL, false), "t.isdone");
+        builder.BuildCondBr(isDone, doneBb, runBb);
+
+        builder.PositionAtEnd(runBb);
+        nint[] noArgs = new nint[0];
+        builder.BuildCall2(this.ensureInitTy, this.ensureInitFn, noArgs, "");
+        nint runTy = 0;
+        nint runFn = this.rt.GetCoSchedRunUntil(out runTy);
+        nint[] rArgs = new nint[1];
+        rArgs[0] = donePtr;
+        builder.BuildCall2(runTy, runFn, rArgs, "");
         builder.BuildBr(doneBb);
 
         builder.PositionAtEnd(doneBb);
@@ -615,337 +596,128 @@ public class AsyncCodegen {
     }
 
     private void EmitDelayBody(LlvmBuilder builder) {
-        nint ptrTy = this.ctx.PtrType();
         nint i32Ty = this.ctx.Int32Type();
         nint i64Ty = this.ctx.Int64Type();
+
         nint entryBb = this.mod.AppendBasicBlock(this.delayFn, "entry");
         nint fastBb = this.mod.AppendBasicBlock(this.delayFn, "delay.zero");
-        nint timerBb = this.mod.AppendBasicBlock(this.delayFn, "delay.arm");
+        nint armBb = this.mod.AppendBasicBlock(this.delayFn, "delay.arm");
 
         builder.PositionAtEnd(entryBb);
         nint msI32 = this.mod.GetParam(this.delayFn, 0U);
-
-        nint allocTy = 0;
-        nint allocFn = this.rt.GetArcAlloc(out allocTy);
-        nint[] aArgs = new nint[3];
-        aArgs[0] = this.ctx.ConstInt(i64Ty, MinTaskSize, false);
-        aArgs[1] = this.ctx.ConstInt(i32Ty, 0UL, false);
-        aArgs[2] = this.ctx.ConstInt(i32Ty, 0UL, false);
-        nint task = builder.BuildCall2(allocTy, allocFn, aArgs, "delay.t");
+        nint task = this.EmitFrameAlloc(builder, this.completeOkFn, (int)MinFrameSize);
 
         nint isZero = builder.BuildICmp(LlvmIntPredicate.Sle, msI32, this.ctx.ConstInt(i32Ty, 0UL, false), "is.zero");
-        builder.BuildCondBr(isZero, fastBb, timerBb);
+        builder.BuildCondBr(isZero, fastBb, armBb);
 
         builder.PositionAtEnd(fastBb);
-        nint stPtr = this.GepByte(builder, task, OffState, "st.p");
-        builder.BuildStore(this.ctx.ConstInt(i32Ty, 0xFFFFFFFFUL, false), stPtr);
-        builder.BuildStore(this.ctx.ConstInt(i32Ty, 1UL, false), task);
+        nint[] cArgs = new nint[3];
+        cArgs[0] = task;
+        cArgs[1] = this.ctx.ConstInt(i32Ty, 1UL, false);
+        cArgs[2] = this.ctx.ConstPointerNull(this.ctx.PtrType());
+        builder.BuildCall2(this.completeTy, this.completeFn, cArgs, "");
         builder.BuildRet(task);
 
-        builder.PositionAtEnd(timerBb);
-        nint[] nArgs = new nint[0];
-        nint now = builder.BuildCall2(this.nowMsTy, this.nowMsFn, nArgs, "now");
-        nint msI64 = builder.BuildSExt(msI32, i64Ty, "ms64");
-        nint wakeAt = builder.BuildAdd(now, msI64, "wake.at");
-        nint wakePtr = this.GepByte(builder, task, OffWakeTimeMs, "wake.p");
-        builder.BuildStore(wakeAt, wakePtr);
-
-        // Retain task for timer list ownership and push to timer head.
+        builder.PositionAtEnd(armBb);
         nint retTy = 0;
         nint retFn = this.rt.GetArcRetain(out retTy);
         nint[] rArgs = new nint[1];
         rArgs[0] = task;
         builder.BuildCall2(retTy, retFn, rArgs, "");
 
-        nint oldHead = builder.BuildLoad2(ptrTy, this.timerHeadGlobal, "th.old");
-        nint nextPtr = this.GepByte(builder, task, OffWaiterNext, "t.next.p");
-        builder.BuildStore(oldHead, nextPtr);
-        builder.BuildStore(task, this.timerHeadGlobal);
+        nint msI64 = builder.BuildSExt(msI32, i64Ty, "ms64");
+        nint coDelayTy = 0;
+        nint coDelayFn = this.rt.GetCoDelay(out coDelayTy);
+        nint[] dArgs = new nint[3];
+        dArgs[0] = msI64;
+        dArgs[1] = task;
+        dArgs[2] = this.trampolineFn;
+        builder.BuildCall2(coDelayTy, coDelayFn, dArgs, "");
         builder.BuildRet(task);
-    }
-
-    private void EmitYieldResumeBody(LlvmBuilder builder) {
-        nint bb = this.mod.AppendBasicBlock(this.yieldResumeFn, "entry");
-        builder.PositionAtEnd(bb);
-        nint task = this.mod.GetParam(this.yieldResumeFn, 0U);
-        nint[] cArgs = new nint[3];
-        cArgs[0] = task;
-        cArgs[1] = this.ctx.ConstInt(this.ctx.Int32Type(), 1UL, false);
-        cArgs[2] = this.ctx.ConstPointerNull(this.ctx.PtrType());
-        builder.BuildCall2(this.completeTy, this.completeFn, cArgs, "");
-        builder.BuildRetVoid();
     }
 
     private void EmitYieldBody(LlvmBuilder builder) {
-        nint i32Ty = this.ctx.Int32Type();
-        nint i64Ty = this.ctx.Int64Type();
         nint bb = this.mod.AppendBasicBlock(this.yieldFn, "entry");
         builder.PositionAtEnd(bb);
 
-        nint allocTy = 0;
-        nint allocFn = this.rt.GetArcAlloc(out allocTy);
-        nint[] aArgs = new nint[3];
-        aArgs[0] = this.ctx.ConstInt(i64Ty, MinTaskSize, false);
-        aArgs[1] = this.ctx.ConstInt(i32Ty, 0UL, false);
-        aArgs[2] = this.ctx.ConstInt(i32Ty, 0UL, false);
-        nint task = builder.BuildCall2(allocTy, allocFn, aArgs, "yield.t");
+        nint task = this.EmitFrameAlloc(builder, this.completeOkFn, (int)MinFrameSize);
 
-        nint rfnPtr = this.GepByte(builder, task, OffResumeFn, "y.rfn.p");
-        builder.BuildStore(this.yieldResumeFn, rfnPtr);
-
-        // Retain for ready queue ownership, then enqueue.
         nint retTy = 0;
         nint retFn = this.rt.GetArcRetain(out retTy);
         nint[] rArgs = new nint[1];
         rArgs[0] = task;
         builder.BuildCall2(retTy, retFn, rArgs, "");
 
-        nint[] eqArgs = new nint[1];
-        eqArgs[0] = task;
-        builder.BuildCall2(this.enqueueTy, this.enqueueFn, eqArgs, "");
+        nint readyTy = 0;
+        nint readyFn = this.rt.GetCoReady(out readyTy);
+        nint[] rdArgs = new nint[2];
+        rdArgs[0] = task;
+        rdArgs[1] = this.trampolineFn;
+        builder.BuildCall2(readyTy, readyFn, rdArgs, "");
         builder.BuildRet(task);
     }
 
-    private void EmitPumpTimersBody(LlvmBuilder builder) {
+    private void EnsureGateParkHelper(LlvmBuilder builder) {
+        if (this.gateParkFn != 0) { return; }
+        nint savedBb = builder.GetInsertBlock();
         nint ptrTy = this.ctx.PtrType();
         nint i32Ty = this.ctx.Int32Type();
         nint i64Ty = this.ctx.Int64Type();
-        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
-        nint negOne64 = this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFFFUL, false);
 
-        nint entryBb = this.mod.AppendBasicBlock(this.pumpTimersFn, "entry");
-        nint loopBb = this.mod.AppendBasicBlock(this.pumpTimersFn, "loop");
-        nint checkBb = this.mod.AppendBasicBlock(this.pumpTimersFn, "check");
-        nint fireBb = this.mod.AppendBasicBlock(this.pumpTimersFn, "fire");
-        nint keepBb = this.mod.AppendBasicBlock(this.pumpTimersFn, "keep");
-        nint updateMinBb = this.mod.AppendBasicBlock(this.pumpTimersFn, "upd.min");
-        nint nextKeepBb = this.mod.AppendBasicBlock(this.pumpTimersFn, "next.keep");
-        nint doneBb = this.mod.AppendBasicBlock(this.pumpTimersFn, "done");
+        nint[] pPark = new nint[3];
+        pPark[0] = i64Ty;
+        pPark[1] = i64Ty;
+        pPark[2] = i32Ty;
+        this.gateParkFn = this.AddInternalFunc("zan_task_gate_park", ptrTy, pPark, out this.gateParkTy);
+
+        nint entryBb = this.mod.AppendBasicBlock(this.gateParkFn, "entry");
+        nint tickBb = this.mod.AppendBasicBlock(this.gateParkFn, "park.tick");
+        nint plainBb = this.mod.AppendBasicBlock(this.gateParkFn, "park.plain");
+        nint doneBb = this.mod.AppendBasicBlock(this.gateParkFn, "park.done");
 
         builder.PositionAtEnd(entryBb);
-        nint[] nArgs = new nint[0];
-        nint now = builder.BuildCall2(this.nowMsTy, this.nowMsFn, nArgs, "now");
-        nint prevPtrAlloca = builder.BuildAlloca(ptrTy, "prev.pp");
-        nint minRemAlloca = builder.BuildAlloca(i64Ty, "min.rem");
-        builder.BuildStore(this.timerHeadGlobal, prevPtrAlloca);
-        builder.BuildStore(negOne64, minRemAlloca);
-        builder.BuildBr(loopBb);
+        nint hVal = this.mod.GetParam(this.gateParkFn, 0U);
+        nint tVal = this.mod.GetParam(this.gateParkFn, 1U);
+        nint isTick = this.mod.GetParam(this.gateParkFn, 2U);
 
-        builder.PositionAtEnd(loopBb);
-        nint prevPp = builder.BuildLoad2(ptrTy, prevPtrAlloca, "pp");
-        nint cur = builder.BuildLoad2(ptrTy, prevPp, "cur");
-        nint hasCur = builder.BuildICmp(LlvmIntPredicate.Ne, cur, nullPtr, "has.cur");
-        builder.BuildCondBr(hasCur, checkBb, doneBb);
+        nint task = this.EmitFrameAlloc(builder, this.completeOkFn, (int)MinFrameSize);
 
-        builder.PositionAtEnd(checkBb);
-        nint nextField = this.GepByte(builder, cur, OffWaiterNext, "cur.n.p");
-        nint next = builder.BuildLoad2(ptrTy, nextField, "cur.n");
-        nint wakeField = this.GepByte(builder, cur, OffWakeTimeMs, "cur.w.p");
-        nint wake = builder.BuildLoad2(i64Ty, wakeField, "cur.w");
-        nint expired = builder.BuildICmp(LlvmIntPredicate.Sle, wake, now, "exp");
-        builder.BuildCondBr(expired, fireBb, keepBb);
-
-        builder.PositionAtEnd(fireBb);
-        builder.BuildStore(next, prevPp);
-        builder.BuildStore(nullPtr, nextField);
-        nint[] cArgs = new nint[3];
-        cArgs[0] = cur;
-        cArgs[1] = this.ctx.ConstInt(i32Ty, 1UL, false);
-        cArgs[2] = nullPtr;
-        builder.BuildCall2(this.completeTy, this.completeFn, cArgs, "");
-        nint relTy = 0;
-        nint relFn = this.rt.GetArcRelease(out relTy);
+        // Retain task for the gate's scheduled wake callback (@zan_co_sched_trampoline).
+        nint retTy = 0;
+        nint retFn = this.rt.GetArcRetain(out retTy);
         nint[] rArgs = new nint[1];
-        rArgs[0] = cur;
-        builder.BuildCall2(relTy, relFn, rArgs, "");
-        builder.BuildBr(loopBb);
+        rArgs[0] = task;
+        builder.BuildCall2(retTy, retFn, rArgs, "");
 
-        builder.PositionAtEnd(keepBb);
-        nint rem = builder.BuildSub(wake, now, "rem");
-        nint curMin = builder.BuildLoad2(i64Ty, minRemAlloca, "cur.min");
-        nint isUnset = builder.BuildICmp(LlvmIntPredicate.Slt, curMin, this.ctx.ConstInt(i64Ty, 0UL, false), "min.unset");
-        nint isSmaller = builder.BuildICmp(LlvmIntPredicate.Slt, rem, curMin, "min.lt");
-        nint shouldUpd = builder.BuildOr(isUnset, isSmaller, "min.upd");
-        builder.BuildCondBr(shouldUpd, updateMinBb, nextKeepBb);
+        nint hasTick = builder.BuildICmp(LlvmIntPredicate.Ne, isTick, this.ctx.ConstInt(i32Ty, 0UL, false), "has.tick");
+        builder.BuildCondBr(hasTick, tickBb, plainBb);
 
-        builder.PositionAtEnd(updateMinBb);
-        builder.BuildStore(rem, minRemAlloca);
-        builder.BuildBr(nextKeepBb);
+        builder.PositionAtEnd(tickBb);
+        nint rtTickTy = 0;
+        nint rtTickFn = this.rt.GetGateParkTicket(out rtTickTy);
+        nint[] tkArgs = new nint[4];
+        tkArgs[0] = hVal;
+        tkArgs[1] = tVal;
+        tkArgs[2] = task;
+        tkArgs[3] = this.trampolineFn;
+        builder.BuildCall2(rtTickTy, rtTickFn, tkArgs, "");
+        builder.BuildBr(doneBb);
 
-        builder.PositionAtEnd(nextKeepBb);
-        builder.BuildStore(nextField, prevPtrAlloca);
-        builder.BuildBr(loopBb);
-
-        builder.PositionAtEnd(doneBb);
-        // Pump parked Gate tasks: first drain zanrt_co ready queue if active, then complete
-        // any parked Gate tasks whose OffState was marked 1 by zan_task_gate_fired.
-        nint gDrainBb = this.mod.AppendBasicBlock(this.pumpTimersFn, "g.drain");
-        nint gLoopBb = this.mod.AppendBasicBlock(this.pumpTimersFn, "g.loop");
-        nint gCheckBb = this.mod.AppendBasicBlock(this.pumpTimersFn, "g.check");
-        nint gFireBb = this.mod.AppendBasicBlock(this.pumpTimersFn, "g.fire");
-        nint gKeepBb = this.mod.AppendBasicBlock(this.pumpTimersFn, "g.keep");
-        nint gUpdMinBb = this.mod.AppendBasicBlock(this.pumpTimersFn, "g.upd.min");
-        nint gNextKeepBb = this.mod.AppendBasicBlock(this.pumpTimersFn, "g.next.keep");
-        nint gDoneBb = this.mod.AppendBasicBlock(this.pumpTimersFn, "g.done");
-        nint drainPtr = builder.BuildLoad2(ptrTy, this.gateDrainGlobal, "g.drain.fn");
-        nint hasDrain = builder.BuildICmp(LlvmIntPredicate.Ne, drainPtr, nullPtr, "g.has.drain");
-        builder.BuildStore(this.gateHeadGlobal, prevPtrAlloca);
-        builder.BuildCondBr(hasDrain, gDrainBb, gLoopBb);
-
-        builder.PositionAtEnd(gDrainBb);
-        nint[] drP = new nint[1];
-        drP[0] = ptrTy;
-        nint drTy = this.ctx.FunctionType(this.ctx.VoidType(), drP, false);
-        nint[] drArgs = new nint[1];
-        drArgs[0] = nullPtr;
-        builder.BuildCall2(drTy, drainPtr, drArgs, "");
-        builder.BuildBr(gLoopBb);
-
-        builder.PositionAtEnd(gLoopBb);
-        nint gPrevPp = builder.BuildLoad2(ptrTy, prevPtrAlloca, "g.pp");
-        nint gCur = builder.BuildLoad2(ptrTy, gPrevPp, "g.cur");
-        nint gHasCur = builder.BuildICmp(LlvmIntPredicate.Ne, gCur, nullPtr, "g.has");
-        builder.BuildCondBr(gHasCur, gCheckBb, gDoneBb);
-
-        builder.PositionAtEnd(gCheckBb);
-        nint gNextField = this.GepByte(builder, gCur, OffWaiterNext, "g.n.p");
-        nint gNext = builder.BuildLoad2(ptrTy, gNextField, "g.n");
-        nint gStPtr = this.GepByte(builder, gCur, OffState, "g.st.p");
-        nint gSt = builder.BuildLoad2(i32Ty, gStPtr, "g.st");
-        builder.SetVolatile(gSt, true);
-        nint gReady = builder.BuildICmp(LlvmIntPredicate.Ne, gSt, this.ctx.ConstInt(i32Ty, 0UL, false), "g.rdy");
-        builder.BuildCondBr(gReady, gFireBb, gKeepBb);
-
-        builder.PositionAtEnd(gFireBb);
-        builder.BuildStore(gNext, gPrevPp);
-        builder.BuildStore(nullPtr, gNextField);
-        nint[] gcArgs = new nint[3];
-        gcArgs[0] = gCur;
-        gcArgs[1] = this.ctx.ConstInt(i32Ty, 1UL, false);
-        gcArgs[2] = nullPtr;
-        builder.BuildCall2(this.completeTy, this.completeFn, gcArgs, "");
-        nint gRelTy = 0;
-        nint gRelFn = this.rt.GetArcRelease(out gRelTy);
-        nint[] grArgs = new nint[1];
-        grArgs[0] = gCur;
-        builder.BuildCall2(gRelTy, gRelFn, grArgs, "");
-        builder.BuildBr(gLoopBb);
-
-        builder.PositionAtEnd(gKeepBb);
-        nint gCurMin = builder.BuildLoad2(i64Ty, minRemAlloca, "g.min");
-        nint gUnset = builder.BuildICmp(LlvmIntPredicate.Slt, gCurMin, this.ctx.ConstInt(i64Ty, 0UL, false), "g.unset");
-        nint gGt1 = builder.BuildICmp(LlvmIntPredicate.Sgt, gCurMin, this.ctx.ConstInt(i64Ty, 1UL, false), "g.gt1");
-        nint gNeed1 = builder.BuildOr(gUnset, gGt1, "g.need1");
-        builder.BuildCondBr(gNeed1, gUpdMinBb, gNextKeepBb);
-
-        builder.PositionAtEnd(gUpdMinBb);
-        builder.BuildStore(this.ctx.ConstInt(i64Ty, 1UL, false), minRemAlloca);
-        builder.BuildBr(gNextKeepBb);
-
-        builder.PositionAtEnd(gNextKeepBb);
-        builder.BuildStore(gNextField, prevPtrAlloca);
-        builder.BuildBr(gLoopBb);
-
-        builder.PositionAtEnd(gDoneBb);
-        nint finalMin = builder.BuildLoad2(i64Ty, minRemAlloca, "ret.min");
-        builder.BuildRet(finalMin);
-    }
-
-    private void EmitWaitBody(LlvmBuilder builder) {
-        nint ptrTy = this.ctx.PtrType();
-        nint i32Ty = this.ctx.Int32Type();
-        nint i64Ty = this.ctx.Int64Type();
-        nint voidTy = this.ctx.VoidType();
-        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
-        nint zero32 = this.ctx.ConstInt(i32Ty, 0UL, false);
-        nint zero64 = this.ctx.ConstInt(i64Ty, 0UL, false);
-
-        nint entryBb = this.mod.AppendBasicBlock(this.waitFn, "entry");
-        nint loopBb = this.mod.AppendBasicBlock(this.waitFn, "loop");
-        nint pumpBb = this.mod.AppendBasicBlock(this.waitFn, "pump");
-        nint popBb = this.mod.AppendBasicBlock(this.waitFn, "pop");
-        nint clearTailBb = this.mod.AppendBasicBlock(this.waitFn, "clr.tail");
-        nint runBb = this.mod.AppendBasicBlock(this.waitFn, "run");
-        nint callRfnBb = this.mod.AppendBasicBlock(this.waitFn, "call.rfn");
-        nint relCurBb = this.mod.AppendBasicBlock(this.waitFn, "rel.cur");
-        nint idleBb = this.mod.AppendBasicBlock(this.waitFn, "idle");
-        nint sleepBb = this.mod.AppendBasicBlock(this.waitFn, "do.sleep");
-        nint doneBb = this.mod.AppendBasicBlock(this.waitFn, "done");
-
-        builder.PositionAtEnd(entryBb);
-        nint target = this.mod.GetParam(this.waitFn, 0U);
-        nint isNull = builder.BuildICmp(LlvmIntPredicate.Eq, target, nullPtr, "t.null");
-        builder.BuildCondBr(isNull, doneBb, loopBb);
-
-        builder.PositionAtEnd(loopBb);
-        nint st1 = builder.BuildLoad2(i32Ty, target, "t.st1");
-        nint done1 = builder.BuildICmp(LlvmIntPredicate.Ne, st1, zero32, "t.done1");
-        builder.BuildCondBr(done1, doneBb, pumpBb);
-
-        builder.PositionAtEnd(pumpBb);
-        nint[] pArgs = new nint[0];
-        nint minRem = builder.BuildCall2(this.pumpTimersTy, this.pumpTimersFn, pArgs, "min.rem");
-        nint st2 = builder.BuildLoad2(i32Ty, target, "t.st2");
-        nint done2 = builder.BuildICmp(LlvmIntPredicate.Ne, st2, zero32, "t.done2");
-        builder.BuildCondBr(done2, doneBb, popBb);
-
-        builder.PositionAtEnd(popBb);
-        nint cur = builder.BuildLoad2(ptrTy, this.readyHeadGlobal, "q.head");
-        nint hasReady = builder.BuildICmp(LlvmIntPredicate.Ne, cur, nullPtr, "has.ready");
-        builder.BuildCondBr(hasReady, clearTailBb, idleBb);
-
-        builder.PositionAtEnd(clearTailBb);
-        nint nextPtr = this.GepByte(builder, cur, OffWaiterNext, "cur.n.p");
-        nint next = builder.BuildLoad2(ptrTy, nextPtr, "cur.n");
-        builder.BuildStore(nullPtr, nextPtr);
-        builder.BuildStore(next, this.readyHeadGlobal);
-        nint nowEmpty = builder.BuildICmp(LlvmIntPredicate.Eq, next, nullPtr, "q.now.empty");
-        nint tailCur = builder.BuildLoad2(ptrTy, this.readyTailGlobal, "q.tail.cur");
-        nint newTail = builder.BuildSelect(nowEmpty, nullPtr, tailCur, "q.tail.new");
-        builder.BuildStore(newTail, this.readyTailGlobal);
-        builder.BuildBr(runBb);
-
-        builder.PositionAtEnd(runBb);
-        nint rfnField = this.GepByte(builder, cur, OffResumeFn, "cur.rfn.p");
-        nint rfn = builder.BuildLoad2(ptrTy, rfnField, "cur.rfn");
-        nint hasRfn = builder.BuildICmp(LlvmIntPredicate.Ne, rfn, nullPtr, "has.rfn");
-        builder.BuildCondBr(hasRfn, callRfnBb, relCurBb);
-
-        builder.PositionAtEnd(callRfnBb);
-        nint[] rfnParams = new nint[1];
-        rfnParams[0] = ptrTy;
-        nint rfnTy = this.ctx.FunctionType(voidTy, rfnParams, false);
-        nint[] rfnArgs = new nint[1];
-        rfnArgs[0] = cur;
-        builder.BuildCall2(rfnTy, rfn, rfnArgs, "");
-        builder.BuildBr(relCurBb);
-
-        builder.PositionAtEnd(relCurBb);
-        nint relTy = 0;
-        nint relFn = this.rt.GetArcRelease(out relTy);
-        nint[] relArgs = new nint[1];
-        relArgs[0] = cur;
-        builder.BuildCall2(relTy, relFn, relArgs, "");
-        builder.BuildBr(loopBb);
-
-        builder.PositionAtEnd(idleBb);
-        nint hasTimers = builder.BuildICmp(LlvmIntPredicate.Sge, minRem, zero64, "has.timers");
-        builder.BuildCondBr(hasTimers, sleepBb, doneBb);
-
-        builder.PositionAtEnd(sleepBb);
-        nint cap50 = this.ctx.ConstInt(i64Ty, 50UL, false);
-        nint one64 = this.ctx.ConstInt(i64Ty, 1UL, false);
-        nint gt50 = builder.BuildICmp(LlvmIntPredicate.Sgt, minRem, cap50, "gt50");
-        nint clampedHi = builder.BuildSelect(gt50, cap50, minRem, "cl.hi");
-        nint lt1 = builder.BuildICmp(LlvmIntPredicate.Slt, clampedHi, one64, "lt1");
-        nint sleep64 = builder.BuildSelect(lt1, one64, clampedHi, "sl.64");
-        nint sleep32 = builder.BuildTrunc(sleep64, i32Ty, "sl.32");
-        nint[] sArgs = new nint[1];
-        sArgs[0] = sleep32;
-        builder.BuildCall2(this.sleepMsTy, this.sleepMsFn, sArgs, "");
-        builder.BuildBr(loopBb);
+        builder.PositionAtEnd(plainBb);
+        nint rtParkTy = 0;
+        nint rtParkFn = this.rt.GetGatePark(out rtParkTy);
+        nint[] plArgs = new nint[3];
+        plArgs[0] = hVal;
+        plArgs[1] = task;
+        plArgs[2] = this.trampolineFn;
+        builder.BuildCall2(rtParkTy, rtParkFn, plArgs, "");
+        builder.BuildBr(doneBb);
 
         builder.PositionAtEnd(doneBb);
-        builder.BuildRetVoid();
+        builder.BuildRet(task);
+
+        if (savedBb != 0) {
+            builder.PositionAtEnd(savedBb);
+        }
     }
 }

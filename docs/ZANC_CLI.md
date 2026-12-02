@@ -772,6 +772,7 @@ python3 scripts/zanc2_diff_gate.py --zanc build/zanc.exe --zanc2 build/zanc2.exe
 | `--link-obj <path>`, `--link-input <path>` | 可重复 | 额外链接原生目标文件或归档（`.obj`/`.o`/`.a`/`.lib`） |
 | `-l <lib>`, `--link-lib <lib>` | 可重复 | 链接系统库或原生库 |
 | `--runtime-obj <path>` | 自动探测 | 覆盖自动探测的核心微运行时目标文件（默认自动定位 `zanc2_zanrt_core.obj` 及按需伴随运行库） |
+| `--fast-alloc` / `--no-fast-alloc` | 关 | 可选启用纯 Zan slab 分配器（`zanrt_mem`，通过 `--wrap=malloc/free/calloc/realloc` 覆写标准分配器，非 Apple 目标可用） |
 | `--clang <path>` | 自动探测 | 显式指定 clang / 链接器驱动路径 |
 | `--no-prelude` | 关 | 禁用自动注入最小内置 Core Prelude |
 

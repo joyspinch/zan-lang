@@ -9404,11 +9404,11 @@ file(GLOB _zanc2_rt_core_srcs CONFIGURE_DEPENDS
 list(SORT _zanc2_rt_core_srcs)
 set(_zanc2_rt_core_obj "${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}")
 add_custom_command(OUTPUT "${_zanc2_rt_core_obj}"
-  COMMAND $<TARGET_FILE:zanc>
+  COMMAND "${_zanc2_exe}"
           ${_zanc2_rt_core_srcs}
           -c -O2 -o "${_zanc2_rt_core_obj}"
-  DEPENDS zanc ${_zanc2_rt_core_srcs}
-  COMMENT "Building zanrt_core object for zanc2 self-host")
+  DEPENDS zanc2 "${_zanc2_exe}" ${_zanc2_rt_core_srcs}
+  COMMENT "Building pure-Zan Core micro-runtime (zanc2_zanrt_core) via zanc2")
 
 set(_zanc2_stage2_exe "${CMAKE_BINARY_DIR}/zanc2_stage2${CMAKE_EXECUTABLE_SUFFIX}")
 add_custom_command(OUTPUT "${_zanc2_stage2_exe}"

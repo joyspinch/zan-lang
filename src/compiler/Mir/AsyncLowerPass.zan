@@ -48,23 +48,37 @@ internal class AsyncFrameLayout {
     }
 }
 
-// Lowers async MIR functions into stackless Task-is-Frame state machines:
-//   - Launcher allocates the unified ARC Task+Frame object, spills parameters,
-//     drives state 0 synchronously up to the first pending await, and returns Task.
+// Lowers async MIR functions into stackless "ZCOF" Task-is-Frame state machines:
+//   - Launcher allocates the "ZCOF" pooled Task+Frame via __zan_co_frame_alloc_fast,
+//     spills parameters, drives state 0 synchronously up to the first pending await,
+//     and returns Task.
 //   - Resume function (`<fn>$resume(Task frame)`) dispatches on state, reloads live
-//     locals, handles fast-path completion vs true suspend/resume, and routes
-//     exceptions through a single re-arming SJLJ frame with heap-backed handler stack.
+//     locals, handles fast-path completion vs true suspend/resume on rt_io_sched
+//     (zanrt_io_mt), and routes exceptions through the error-return channel EH ABI.
 public class AsyncLowerPass {
-    // Unified Task-is-Frame header byte offsets (must match AsyncCodegen.zan).
-    public const int OffStatus = 0;
-    public const int OffState = 4;
-    public const int OffResumeFn = 8;
-    public const int OffWaiterHead = 16;
-    public const int OffWaiterNext = 24;
-    public const int OffAwaitingTask = 32;
-    public const int OffException = 40;
-    public const int OffWakeTimeMs = 48;
-    public const int OffResult = 56;
+    // Standard "ZCOF" suspended frame header offsets (docs/OBJECT_LAYOUT.md §5.1,
+    // exact byte-for-byte match with rt_io_sched.zan, rt_timer_co.zan, AsyncCodegen.zan).
+    public const int OffSched = 0;
+    public const int OffSchedStep = 8;
+    public const int OffState = 16;
+    public const int OffStatus = 20;       // CO_HDR_DONE = 20 (0=pending, 1=done, 2=faulted)
+    public const int OffWaiterHead = 24;   // awaiter (atomic waiter stack / DONE_SENTINEL)
+    public const int OffWaiterNext = 32;   // awaiter_step (intrusive waiter next link)
+    public const int OffResult = 40;       // inline 8B result slot (<= 8B results)
+    public const int OffCleanup = 48;
+    public const int OffHCount = 56;
+    public const int OffSelfStep = 64;     // own resume fn pointer
+    public const int OffException = 72;    // CO_EXC = 72
+    public const int OffExcTid = 80;       // CO_EXC_TID = 80
+    public const int OffExcOwned = 88;     // CO_EXC_OWN = 88
+    public const int OffCancelFlag = 92;   // CO_HDR_CANCEL = 92
+    public const int OffAwaitingTask = 96; // currently awaited child Task handle
+    public const int OffDiscardHook = 104;
+    public const int MinFrameSize = 112;   // spilled locals & >8B struct results start here
+
+    public static int ResultOffsetForSize(int resSize) {
+        return resSize > 8 ? MinFrameSize : OffResult;
+    }
 
     public static void Run(MirModule mod) {
         if (mod == null) { return; }
@@ -324,7 +338,10 @@ public class AsyncLowerPass {
         if (elemRetTypeId > 0 && elemRetTypeId != mod.Types.TypeVoid) {
             resSize = MirGenericBuilder.ComputeTypeSize(mod, elemRetTypeId, ptrSize);
         }
-        int curOff = TypeInterner.AlignUp(OffResult + (resSize > 8 ? resSize : 8), 8);
+        int curOff = MinFrameSize;
+        if (resSize > 8) {
+            curOff = TypeInterner.AlignUp(MinFrameSize + resSize, 8);
+        }
 
         int activeHandlerOff = -1;
         int[] prevHandlerOffs = new int[origEhCount];
@@ -574,9 +591,15 @@ public class AsyncLowerPass {
         ffBlk.Term = MirTerm.MakeThrow(childExLocal, sp);
         ffBlk.HasTerminator = true;
 
+        int ptrSize = mod.Target != null ? mod.Target.PointerSize() : 8;
+        int resSize = (resTy > 0 && resTy != mod.Types.TypeVoid)
+            ? MirGenericBuilder.ComputeTypeSize(mod, resTy, ptrSize)
+            : 0;
+        int resOff = AsyncLowerPass.ResultOffsetForSize(resSize);
+
         MirBlock foBlk = resumeFn.Blocks[fastOkBb];
         if (dstL >= 0) {
-            foBlk.Insts.Add(MirInst.MakeGetField(dstL, resTy, childL, 0, OffResult, MirInstFlags.RawByteOffset(), sp));
+            foBlk.Insts.Add(MirInst.MakeGetField(dstL, resTy, childL, 0, resOff, MirInstFlags.RawByteOffset(), sp));
             if (resNeedsArc) {
                 foBlk.Insts.Add(MirInst.MakeArcOp(MirOp.Retain, dstL, resTy, sp));
             }
@@ -627,16 +650,27 @@ public class AsyncLowerPass {
         rfBlk.Term = MirTerm.MakeThrow(childExLocal, sp);
         rfBlk.HasTerminator = true;
 
+        int resumeCancelBb = resumeFn.AddBlock();
+
         MirBlock roBlk = resumeFn.Blocks[resumeOkBb];
         if (dstL >= 0) {
-            roBlk.Insts.Add(MirInst.MakeGetField(dstL, resTy, childTaskLocal, 0, OffResult, MirInstFlags.RawByteOffset(), sp));
+            roBlk.Insts.Add(MirInst.MakeGetField(dstL, resTy, childTaskLocal, 0, resOff, MirInstFlags.RawByteOffset(), sp));
             if (resNeedsArc) {
                 roBlk.Insts.Add(MirInst.MakeArcOp(MirOp.Retain, dstL, resTy, sp));
             }
         }
         roBlk.Insts.Add(MirInst.MakeArcOp(MirOp.Release, childTaskLocal, taskVoidType, sp));
-        roBlk.Term = MirTerm.MakeGoto(remappedContBb, sp);
+        roBlk.Insts.Add(MirInst.MakeGetField(tmpI32, mod.Types.TypeI32, frameLocal, 0, OffCancelFlag, MirInstFlags.RawByteOffset(), sp));
+        roBlk.Insts.Add(MirInst.MakeConstInt(zeroI32, mod.Types.TypeI32, 0L, sp));
+        roBlk.Insts.Add(MirInst.MakeCmp(condLocal, mod.Types.TypeBool, TokenKind.BangEq, tmpI32, zeroI32, MirInstFlags.None(), sp));
+        roBlk.Term = MirTerm.MakeBranch(condLocal, resumeCancelBb, remappedContBb, sp);
         roBlk.HasTerminator = true;
+
+        MirBlock rcBlk = resumeFn.Blocks[resumeCancelBb];
+        rcBlk.Insts.Add(MirInst.MakeEhPop(0, sp));
+        rcBlk.Insts.Add(MirInst.MakeAsyncComplete(frameLocal, 1, -1, mod.Types.TypeVoid, sp));
+        rcBlk.Term = MirTerm.MakeReturn(-1, sp);
+        rcBlk.HasTerminator = true;
     }
 
     private static void RemapTerminator(

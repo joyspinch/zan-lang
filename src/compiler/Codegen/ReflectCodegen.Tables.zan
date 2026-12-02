@@ -1,0 +1,660 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Llvm;
+using Zan.Compiler.Mir;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Codegen;
+
+// Builds constant metadata arrays (%zan.refl.field/method/ctor/sfield) and
+// typed property/constructor/method invocation thunks for ReflectCodegen.
+public partial class ReflectCodegen {
+    private List<int> CollectInheritanceChain(int symId) {
+        List<int> rev = new List<int>();
+        int cur = symId;
+        int depth = 0;
+        while (cur > 0 && depth < 16) {
+            Symbol s = this.mir.Symbols.GetSymbol(cur);
+            if (!s.IsValid()) { break; }
+            rev.Add(cur);
+            int next = 0;
+            if (s.BaseTypeId > 0) {
+                SemaType bti = this.mir.Types.GetType(s.BaseTypeId);
+                if ((bti.Kind == TypeKind.Class || bti.Kind == TypeKind.GenericInst) && bti.SymId > 0 && bti.SymId != cur) {
+                    next = bti.SymId;
+                }
+            }
+            cur = next;
+            depth = depth + 1;
+        }
+        List<int> chain = new List<int>();
+        for (int i = rev.Count - 1; i >= 0; i = i - 1) {
+            chain.Add(rev[i]);
+        }
+        return chain;
+    }
+
+    private nint BuildFieldsTable(LlvmBuilder builder, int typeId, out int count) {
+        count = 0;
+        nint ptrTy = this.ctx.PtrType();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+
+        SemaType ti = this.mir.Types.GetType(typeId);
+        if (ti.SymId <= 0 || this.mir.Symbols == null) {
+            return nullPtr;
+        }
+
+        List<nint> entries = new List<nint>();
+        if (ti.Kind == TypeKind.Enum) {
+            int mCount = this.mir.Symbols.GetMemberCount(ti.SymId);
+            nint selfRec = this.GetOrReserveTypeRecord(typeId);
+            string selfName = this.mir.Types.FormatType(typeId, this.mir.Symbols, this.mir.Interner);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mid = this.mir.Symbols.GetMember(ti.SymId, i);
+                Symbol ms = this.mir.Symbols.GetSymbol(mid);
+                if (ms.Kind != SymbolKind.EnumMember) { continue; }
+                string mName = ms.NameId > 0 ? this.mir.Interner.Get(ms.NameId) : "";
+                int attrNode = ReflectAttrEncoder.GetDeclAttrListNodeId(this.mir.Arena, ms);
+                string declAttrs = ReflectAttrEncoder.EncodeDeclaredAttributes(this.mir.Arena, this.mir.Interner, attrNode, true);
+                string customAttrs = ReflectAttrEncoder.EncodeCustomAttributes(this.mir.Arena, this.mir.Interner, this.mir.Symbols, mid, false);
+
+                nint[] fv = new nint[10];
+                fv[0] = this.mapper.ConstStringLiteralPtr(mName);
+                fv[1] = this.mapper.ConstStringLiteralPtr(selfName);
+                fv[2] = selfRec;
+                fv[3] = this.ctx.ConstInt(i64Ty, (ulong)ms.ConstValue, true);
+                fv[4] = this.ctx.ConstInt(i32Ty, (ulong)FkEnum, false);
+                fv[5] = this.ctx.ConstInt(i32Ty, 0UL, false);
+                fv[6] = nullPtr;
+                fv[7] = nullPtr;
+                fv[8] = this.mapper.ConstStringLiteralPtr(declAttrs);
+                fv[9] = this.mapper.ConstStringLiteralPtr(customAttrs);
+                entries.Add(this.ctx.ConstNamedStruct(this.fieldRecTy, fv));
+            }
+        } else {
+            MirGenericSpec spec = ti.Kind == TypeKind.GenericInst ? this.mir.FindGenericSpec(typeId) : null;
+            List<int> chain = this.CollectInheritanceChain(ti.SymId);
+            HashSet<string> seen = new HashSet<string>();
+
+            for (int ci = 0; ci < chain.Count; ci = ci + 1) {
+                int ownerSym = chain[ci];
+                int mCount = this.mir.Symbols.GetMemberCount(ownerSym);
+                for (int i = 0; i < mCount; i = i + 1) {
+                    int mid = this.mir.Symbols.GetMember(ownerSym, i);
+                    Symbol ms = this.mir.Symbols.GetSymbol(mid);
+                    if (ms.IsStatic()) { continue; }
+                    if (ms.Kind != SymbolKind.Field && ms.Kind != SymbolKind.Property) { continue; }
+                    if (ms.Kind == SymbolKind.Property && (ms.ExtraFlags & SymExtraFlags.IsIndexer()) != 0) { continue; }
+
+                    string mName = ms.NameId > 0 ? this.mir.Interner.Get(ms.NameId) : "";
+                    if (mName.Length == 0 || seen.Contains(mName)) { continue; }
+                    seen.Add(mName);
+
+                    int fTypeId = ms.TypeId;
+                    int fOff = ms.SlotIndex >= 0 ? ms.SlotIndex : 0;
+                    if (spec != null) {
+                        int stid = 0;
+                        if (spec.FieldTypes.TryGetValue(mid, out stid) && stid > 0) {
+                            fTypeId = stid;
+                        }
+                        int soff = 0;
+                        if (spec.FieldOffsets.TryGetValue(mid, out soff)) {
+                            fOff = soff;
+                        }
+                    }
+
+                    int fKind = this.ClassifyFieldKind(fTypeId);
+                    int fFlags = 0;
+                    if (fTypeId > 0 && this.mir.Types.GetType(fTypeId).Kind == TypeKind.Array) {
+                        fFlags = fFlags | FlagArray;
+                    }
+                    nint getterThunk = nullPtr;
+                    nint setterThunk = nullPtr;
+
+                    if (ms.Kind == SymbolKind.Property) {
+                        int gFid = this.mir.FindPropGetterFunc(mid);
+                        int sFid = this.mir.FindPropSetterFunc(mid);
+                        if (gFid >= 0 || sFid >= 0) {
+                            fFlags = fFlags | FlagProperty;
+                            if (gFid >= 0) {
+                                getterThunk = this.EmitPropGetterThunk(builder, gFid, fTypeId);
+                            }
+                            if (sFid >= 0) {
+                                setterThunk = this.EmitPropSetterThunk(builder, sFid, fTypeId);
+                            }
+                        } else if (ms.SlotIndex < 0) {
+                            // Property has neither compiled accessor nor direct backing offset; still expose metadata.
+                            fFlags = fFlags | FlagProperty;
+                        }
+                    }
+
+                    string fTypeName = fTypeId > 0
+                        ? this.mir.Types.FormatType(fTypeId, this.mir.Symbols, this.mir.Interner)
+                        : "object";
+                    nint fTypeRec = fTypeId > 0 ? this.GetOrReserveTypeRecord(fTypeId) : nullPtr;
+                    int attrNode = ReflectAttrEncoder.GetDeclAttrListNodeId(this.mir.Arena, ms);
+                    string declAttrs = ReflectAttrEncoder.EncodeDeclaredAttributes(this.mir.Arena, this.mir.Interner, attrNode, true);
+                    string customAttrs = ReflectAttrEncoder.EncodeCustomAttributes(this.mir.Arena, this.mir.Interner, this.mir.Symbols, mid, false);
+
+                    nint[] fv = new nint[10];
+                    fv[0] = this.mapper.ConstStringLiteralPtr(mName);
+                    fv[1] = this.mapper.ConstStringLiteralPtr(fTypeName);
+                    fv[2] = fTypeRec;
+                    fv[3] = this.ctx.ConstInt(i64Ty, (ulong)(long)fOff, true);
+                    fv[4] = this.ctx.ConstInt(i32Ty, (ulong)fKind, false);
+                    fv[5] = this.ctx.ConstInt(i32Ty, (ulong)fFlags, false);
+                    fv[6] = getterThunk;
+                    fv[7] = setterThunk;
+                    fv[8] = this.mapper.ConstStringLiteralPtr(declAttrs);
+                    fv[9] = this.mapper.ConstStringLiteralPtr(customAttrs);
+                    entries.Add(this.ctx.ConstNamedStruct(this.fieldRecTy, fv));
+                }
+            }
+        }
+
+        count = entries.Count;
+        if (count == 0) { return nullPtr; }
+        nint[] arr = new nint[count];
+        for (int i = 0; i < count; i = i + 1) { arr[i] = entries[i]; }
+        nint aTy = this.ctx.ArrayType(this.fieldRecTy, (ulong)count);
+        nint glob = this.mod.AddGlobal(aTy, "zan_refl_fields_" + Convert.ToString(this.nextAuxId));
+        this.nextAuxId = this.nextAuxId + 1;
+        this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+        this.mod.SetGlobalConstant(glob, true);
+        this.mod.SetInitializer(glob, this.ctx.ConstArray(this.fieldRecTy, arr));
+        return glob;
+    }
+
+    private nint BuildMethodsTable(LlvmBuilder builder, int typeId, out int count) {
+        count = 0;
+        nint ptrTy = this.ctx.PtrType();
+        nint i32Ty = this.ctx.Int32Type();
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+
+        SemaType ti = this.mir.Types.GetType(typeId);
+        if (ti.SymId <= 0 || this.mir.Symbols == null) { return nullPtr; }
+        if (ti.Kind == TypeKind.Enum) { return nullPtr; }
+
+        List<nint> entries = new List<nint>();
+        List<int> chain = this.CollectInheritanceChain(ti.SymId);
+        for (int ci = 0; ci < chain.Count; ci = ci + 1) {
+            int ownerSym = chain[ci];
+            int mCount = this.mir.Symbols.GetMemberCount(ownerSym);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mid = this.mir.Symbols.GetMember(ownerSym, i);
+                Symbol ms = this.mir.Symbols.GetSymbol(mid);
+                if (ms.Kind != SymbolKind.Method) { continue; }
+                if (this.mir.Symbols.GetTypeParamCount(mid) > 0) { continue; }
+                string mName = ms.NameId > 0 ? this.mir.Interner.Get(ms.NameId) : "";
+                if (mName.Length == 0) { continue; }
+
+                int retTid = ms.TypeId > 0 ? ms.TypeId : this.mir.Types.TypeVoid;
+                string retName = this.mir.Types.FormatType(retTid, this.mir.Symbols, this.mir.Interner);
+                int pCount = this.mir.Symbols.GetParamCount(mid);
+                nint paramArrPtr = nullPtr;
+                if (pCount > 0) {
+                    nint[] pNames = new nint[pCount];
+                    for (int p = 0; p < pCount; p = p + 1) {
+                        int pid = this.mir.Symbols.GetParam(mid, p);
+                        Symbol ps = this.mir.Symbols.GetSymbol(pid);
+                        string ptName = ps.TypeId > 0
+                            ? this.mir.Types.FormatType(ps.TypeId, this.mir.Symbols, this.mir.Interner)
+                            : "object";
+                        pNames[p] = this.mapper.ConstStringLiteralPtr(ptName);
+                    }
+                    nint paTy = this.ctx.ArrayType(ptrTy, (ulong)pCount);
+                    nint paGlob = this.mod.AddGlobal(paTy, "zan_refl_mparams_" + Convert.ToString(this.nextAuxId));
+                    this.nextAuxId = this.nextAuxId + 1;
+                    this.mod.SetLinkage(paGlob, LlvmLinkage.Internal);
+                    this.mod.SetGlobalConstant(paGlob, true);
+                    this.mod.SetInitializer(paGlob, this.ctx.ConstArray(ptrTy, pNames));
+                    paramArrPtr = paGlob;
+                }
+
+                int mFlags = 0;
+                if (ms.IsStatic()) { mFlags = mFlags | FlagStatic; }
+                if ((ms.Flags & AstFlags.Async()) != 0 || this.mir.Types.GetType(retTid).Kind == TypeKind.Task) {
+                    mFlags = mFlags | FlagAsync;
+                }
+
+                int fid = this.mir.LookupFuncBySym(mid);
+                nint thunk = nullPtr;
+                if (fid >= 0 && fid < this.funcDecls.Count) {
+                    thunk = this.EmitMethodThunk(builder, fid, ms.IsStatic());
+                }
+
+                int attrNode = ReflectAttrEncoder.GetDeclAttrListNodeId(this.mir.Arena, ms);
+                string declAttrs = ReflectAttrEncoder.EncodeDeclaredAttributes(this.mir.Arena, this.mir.Interner, attrNode, true);
+                string customAttrs = ReflectAttrEncoder.EncodeCustomAttributes(this.mir.Arena, this.mir.Interner, this.mir.Symbols, mid, false);
+
+                nint[] mv = new nint[8];
+                mv[0] = this.mapper.ConstStringLiteralPtr(mName);
+                mv[1] = this.mapper.ConstStringLiteralPtr(retName);
+                mv[2] = this.ctx.ConstInt(i32Ty, (ulong)pCount, false);
+                mv[3] = this.ctx.ConstInt(i32Ty, (ulong)mFlags, false);
+                mv[4] = paramArrPtr;
+                mv[5] = thunk;
+                mv[6] = this.mapper.ConstStringLiteralPtr(declAttrs);
+                mv[7] = this.mapper.ConstStringLiteralPtr(customAttrs);
+                entries.Add(this.ctx.ConstNamedStruct(this.methodRecTy, mv));
+            }
+        }
+
+        count = entries.Count;
+        if (count == 0) { return nullPtr; }
+        nint[] arr = new nint[count];
+        for (int i = 0; i < count; i = i + 1) { arr[i] = entries[i]; }
+        nint aTy = this.ctx.ArrayType(this.methodRecTy, (ulong)count);
+        nint glob = this.mod.AddGlobal(aTy, "zan_refl_methods_" + Convert.ToString(this.nextAuxId));
+        this.nextAuxId = this.nextAuxId + 1;
+        this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+        this.mod.SetGlobalConstant(glob, true);
+        this.mod.SetInitializer(glob, this.ctx.ConstArray(this.methodRecTy, arr));
+        return glob;
+    }
+
+    private nint BuildCtorsTable(LlvmBuilder builder, int typeId, out int count) {
+        count = 0;
+        nint ptrTy = this.ctx.PtrType();
+        nint i32Ty = this.ctx.Int32Type();
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+
+        SemaType ti = this.mir.Types.GetType(typeId);
+        if (ti.SymId <= 0 || this.mir.Symbols == null) { return nullPtr; }
+        Symbol ts = this.mir.Symbols.GetSymbol(ti.SymId);
+        if (ts.Kind != SymbolKind.Class) { return nullPtr; }
+        if ((ts.Flags & AstFlags.Abstract()) != 0) { return nullPtr; }
+
+        List<nint> entries = new List<nint>();
+        bool hasExplicitCtor = false;
+        int mCount = this.mir.Symbols.GetMemberCount(ti.SymId);
+        for (int i = 0; i < mCount; i = i + 1) {
+            int mid = this.mir.Symbols.GetMember(ti.SymId, i);
+            Symbol cs = this.mir.Symbols.GetSymbol(mid);
+            if (cs.Kind != SymbolKind.Ctor) { continue; }
+            hasExplicitCtor = true;
+            int pCount = this.mir.Symbols.GetParamCount(mid);
+            nint paramArrPtr = nullPtr;
+            if (pCount > 0) {
+                nint[] pNames = new nint[pCount];
+                for (int p = 0; p < pCount; p = p + 1) {
+                    int pid = this.mir.Symbols.GetParam(mid, p);
+                    Symbol ps = this.mir.Symbols.GetSymbol(pid);
+                    string ptName = ps.TypeId > 0
+                        ? this.mir.Types.FormatType(ps.TypeId, this.mir.Symbols, this.mir.Interner)
+                        : "object";
+                    pNames[p] = this.mapper.ConstStringLiteralPtr(ptName);
+                }
+                nint paTy = this.ctx.ArrayType(ptrTy, (ulong)pCount);
+                nint paGlob = this.mod.AddGlobal(paTy, "zan_refl_cparams_" + Convert.ToString(this.nextAuxId));
+                this.nextAuxId = this.nextAuxId + 1;
+                this.mod.SetLinkage(paGlob, LlvmLinkage.Internal);
+                this.mod.SetGlobalConstant(paGlob, true);
+                this.mod.SetInitializer(paGlob, this.ctx.ConstArray(ptrTy, pNames));
+                paramArrPtr = paGlob;
+            }
+            int fid = this.mir.LookupFuncBySym(mid);
+            nint thunk = this.EmitCtorThunk(builder, typeId, ti.SymId, fid);
+            nint[] cv = new nint[3];
+            cv[0] = this.ctx.ConstInt(i32Ty, (ulong)pCount, false);
+            cv[1] = paramArrPtr;
+            cv[2] = thunk;
+            entries.Add(this.ctx.ConstNamedStruct(this.ctorRecTy, cv));
+        }
+
+        // Classes without explicit ctors have an implicit default 0-arg constructor.
+        if (!hasExplicitCtor) {
+            nint thunk = this.EmitCtorThunk(builder, typeId, ti.SymId, -1);
+            nint[] cv = new nint[3];
+            cv[0] = this.ctx.ConstInt(i32Ty, 0UL, false);
+            cv[1] = nullPtr;
+            cv[2] = thunk;
+            entries.Add(this.ctx.ConstNamedStruct(this.ctorRecTy, cv));
+        }
+
+        count = entries.Count;
+        if (count == 0) { return nullPtr; }
+        nint[] arr = new nint[count];
+        for (int i = 0; i < count; i = i + 1) { arr[i] = entries[i]; }
+        nint aTy = this.ctx.ArrayType(this.ctorRecTy, (ulong)count);
+        nint glob = this.mod.AddGlobal(aTy, "zan_refl_ctors_" + Convert.ToString(this.nextAuxId));
+        this.nextAuxId = this.nextAuxId + 1;
+        this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+        this.mod.SetGlobalConstant(glob, true);
+        this.mod.SetInitializer(glob, this.ctx.ConstArray(this.ctorRecTy, arr));
+        return glob;
+    }
+
+    private nint BuildStaticFieldsTable(LlvmBuilder builder, int typeId, out int count) {
+        count = 0;
+        nint ptrTy = this.ctx.PtrType();
+        nint i32Ty = this.ctx.Int32Type();
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+
+        SemaType ti = this.mir.Types.GetType(typeId);
+        if (ti.SymId <= 0 || this.mir.Symbols == null) { return nullPtr; }
+        List<nint> entries = new List<nint>();
+
+        int mCount = this.mir.Symbols.GetMemberCount(ti.SymId);
+        for (int i = 0; i < mCount; i = i + 1) {
+            int mid = this.mir.Symbols.GetMember(ti.SymId, i);
+            Symbol ms = this.mir.Symbols.GetSymbol(mid);
+            if (!ms.IsStatic() || ms.Kind != SymbolKind.Field) { continue; }
+            nint gPtr = 0;
+            if (!this.staticGlobals.TryGetValue(mid, out gPtr) || gPtr == 0) { continue; }
+
+            string fName = ms.NameId > 0 ? this.mir.Interner.Get(ms.NameId) : "";
+            int fKind = this.ClassifyFieldKind(ms.TypeId);
+            int fFlags = 0;
+            if (ms.TypeId > 0 && this.mir.Types.GetType(ms.TypeId).Kind == TypeKind.Array) {
+                fFlags = fFlags | FlagArray;
+            }
+            string fTypeName = ms.TypeId > 0
+                ? this.mir.Types.FormatType(ms.TypeId, this.mir.Symbols, this.mir.Interner)
+                : "object";
+            int attrNode = ReflectAttrEncoder.GetDeclAttrListNodeId(this.mir.Arena, ms);
+            string declAttrs = ReflectAttrEncoder.EncodeDeclaredAttributes(this.mir.Arena, this.mir.Interner, attrNode, true);
+            string customAttrs = ReflectAttrEncoder.EncodeCustomAttributes(this.mir.Arena, this.mir.Interner, this.mir.Symbols, mid, false);
+
+            nint[] sv = new nint[6];
+            sv[0] = this.mapper.ConstStringLiteralPtr(fName);
+            sv[1] = gPtr;
+            sv[2] = this.ctx.ConstInt(i32Ty, (ulong)fKind, false);
+            sv[3] = this.ctx.ConstInt(i32Ty, (ulong)fFlags, false);
+            sv[4] = this.mapper.ConstStringLiteralPtr(fTypeName);
+            sv[5] = this.mapper.ConstStringLiteralPtr(customAttrs.Length > 0 ? customAttrs : declAttrs);
+            entries.Add(this.ctx.ConstNamedStruct(this.sfieldRecTy, sv));
+        }
+
+        count = entries.Count;
+        if (count == 0) { return nullPtr; }
+        nint[] arr = new nint[count];
+        for (int i = 0; i < count; i = i + 1) { arr[i] = entries[i]; }
+        nint aTy = this.ctx.ArrayType(this.sfieldRecTy, (ulong)count);
+        nint glob = this.mod.AddGlobal(aTy, "zan_refl_sfields_" + Convert.ToString(this.nextAuxId));
+        this.nextAuxId = this.nextAuxId + 1;
+        this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+        this.mod.SetGlobalConstant(glob, true);
+        this.mod.SetInitializer(glob, this.ctx.ConstArray(this.sfieldRecTy, arr));
+        return glob;
+    }
+
+    // ---- Thunk Generators ----
+
+    // i64 thunk(ptr obj)
+    private nint EmitPropGetterThunk(LlvmBuilder builder, int funcId, int fieldTypeId) {
+        nint nullPtr = this.ctx.ConstPointerNull(this.ctx.PtrType());
+        if (funcId < 0 || funcId >= this.funcDecls.Count) { return nullPtr; }
+        FuncDeclInfo decl = this.funcDecls[funcId];
+        if (decl == null || decl.FnVal == 0 || decl.ParamTypeIds.Count != 1) { return nullPtr; }
+
+        nint ptrTy = this.ctx.PtrType();
+        nint i64Ty = this.ctx.Int64Type();
+        nint[] pTys = new nint[1];
+        pTys[0] = ptrTy;
+        nint thunkTy = this.ctx.FunctionType(i64Ty, pTys, false);
+        nint thunkFn = this.mod.AddFunction("zan_refl_pget_" + Convert.ToString(this.nextAuxId), thunkTy);
+        this.nextAuxId = this.nextAuxId + 1;
+        this.mod.SetLinkage(thunkFn, LlvmLinkage.Internal);
+
+        nint entry = this.mod.AppendBasicBlock(thunkFn, "entry");
+        builder.PositionAtEnd(entry);
+        nint[] callArgs = new nint[1];
+        callArgs[0] = this.mod.GetParam(thunkFn, 0U);
+        nint res = builder.BuildCall2(decl.FnTy, decl.FnVal, callArgs, "pg.res");
+        nint bits = this.PackValueToI64(builder, res, decl.RetTypeId > 0 ? decl.RetTypeId : fieldTypeId);
+        builder.BuildRet(bits);
+        return thunkFn;
+    }
+
+    // void thunk(ptr obj, i64 valBits)
+    private nint EmitPropSetterThunk(LlvmBuilder builder, int funcId, int fieldTypeId) {
+        nint nullPtr = this.ctx.ConstPointerNull(this.ctx.PtrType());
+        if (funcId < 0 || funcId >= this.funcDecls.Count) { return nullPtr; }
+        FuncDeclInfo decl = this.funcDecls[funcId];
+        if (decl == null || decl.FnVal == 0 || decl.ParamTypeIds.Count != 2) { return nullPtr; }
+
+        nint ptrTy = this.ctx.PtrType();
+        nint i64Ty = this.ctx.Int64Type();
+        nint[] pTys = new nint[2];
+        pTys[0] = ptrTy;
+        pTys[1] = i64Ty;
+        nint thunkTy = this.ctx.FunctionType(this.ctx.VoidType(), pTys, false);
+        nint thunkFn = this.mod.AddFunction("zan_refl_pset_" + Convert.ToString(this.nextAuxId), thunkTy);
+        this.nextAuxId = this.nextAuxId + 1;
+        this.mod.SetLinkage(thunkFn, LlvmLinkage.Internal);
+
+        nint entry = this.mod.AppendBasicBlock(thunkFn, "entry");
+        builder.PositionAtEnd(entry);
+        int valTid = decl.ParamTypeIds[1] > 0 ? decl.ParamTypeIds[1] : fieldTypeId;
+        nint unpacked = this.UnpackValueFromI64(builder, this.mod.GetParam(thunkFn, 1U), valTid);
+        nint[] callArgs = new nint[2];
+        callArgs[0] = this.mod.GetParam(thunkFn, 0U);
+        callArgs[1] = unpacked;
+        builder.BuildCall2(decl.FnTy, decl.FnVal, callArgs, "");
+        builder.BuildRetVoid();
+        return thunkFn;
+    }
+
+    // ptr ctor_thunk(ptr argsArr)
+    private nint EmitCtorThunk(LlvmBuilder builder, int typeId, int classSymId, int ctorFuncId) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i64Ty = this.ctx.Int64Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint[] pTys = new nint[1];
+        pTys[0] = ptrTy;
+        nint thunkTy = this.ctx.FunctionType(ptrTy, pTys, false);
+        nint thunkFn = this.mod.AddFunction("zan_refl_ctor_" + Convert.ToString(this.nextAuxId), thunkTy);
+        this.nextAuxId = this.nextAuxId + 1;
+        this.mod.SetLinkage(thunkFn, LlvmLinkage.Internal);
+
+        nint entry = this.mod.AppendBasicBlock(thunkFn, "entry");
+        builder.PositionAtEnd(entry);
+
+        MirGenericSpec spec = this.mir.FindGenericSpec(typeId);
+        int payloadSize = spec != null
+            ? (spec.PayloadSize > 0 ? spec.PayloadSize : 8)
+            : this.mapper.GetClassPayloadSize(typeId, classSymId);
+        uint siteId = spec != null
+            ? (uint)(spec.SiteId & 0x00FFFFFF)
+            : (classSymId > 0 ? (uint)(classSymId & 0x00FFFFFF) : 1U);
+        if (siteId == 0U) { siteId = 1U; }
+
+        nint allocTy = 0;
+        nint allocFn = this.rt.GetArcAlloc(out allocTy);
+        nint[] aArgs = new nint[3];
+        aArgs[0] = this.ctx.ConstInt(i64Ty, (ulong)payloadSize, false);
+        aArgs[1] = this.ctx.ConstInt(i32Ty, (ulong)siteId, false);
+        aArgs[2] = this.ctx.ConstInt(i32Ty, 0UL, false);
+        nint objPtr = builder.BuildCall2(allocTy, allocFn, aArgs, "refl.obj");
+
+        nint vtGlob = 0;
+        if (spec != null) {
+            if (spec.HasVptr) { vtGlob = this.vtables.GetSpecVTableGlobal(spec.SpecId); }
+        } else if (this.vtables.HasVptrAtZero(classSymId)) {
+            vtGlob = this.vtables.GetClassVTableGlobal(classSymId);
+        }
+        if (vtGlob != 0) {
+            builder.BuildStore(vtGlob, objPtr);
+        }
+
+        if (ctorFuncId >= 0 && ctorFuncId < this.funcDecls.Count) {
+            FuncDeclInfo decl = this.funcDecls[ctorFuncId];
+            if (decl != null && decl.FnVal != 0 && decl.ParamTypeIds.Count >= 1) {
+                nint argsArr = this.mod.GetParam(thunkFn, 0U);
+                int pCount = decl.ParamTypeIds.Count;
+                nint[] cArgs = new nint[pCount];
+                cArgs[0] = objPtr;
+                for (int i = 1; i < pCount; i = i + 1) {
+                    cArgs[i] = this.UnpackArgFromObjectArray(builder, thunkFn, argsArr, i - 1, decl.ParamTypeIds[i]);
+                }
+                builder.BuildCall2(decl.FnTy, decl.FnVal, cArgs, "");
+            }
+        }
+
+        builder.BuildRet(objPtr);
+        return thunkFn;
+    }
+
+    // ptr method_thunk(ptr obj, ptr argsArr)
+    private nint EmitMethodThunk(LlvmBuilder builder, int funcId, bool isStatic) {
+        nint nullPtr = this.ctx.ConstPointerNull(this.ctx.PtrType());
+        if (funcId < 0 || funcId >= this.funcDecls.Count) { return nullPtr; }
+        FuncDeclInfo decl = this.funcDecls[funcId];
+        if (decl == null || decl.FnVal == 0) { return nullPtr; }
+
+        nint ptrTy = this.ctx.PtrType();
+        nint[] pTys = new nint[2];
+        pTys[0] = ptrTy;
+        pTys[1] = ptrTy;
+        nint thunkTy = this.ctx.FunctionType(ptrTy, pTys, false);
+        nint thunkFn = this.mod.AddFunction("zan_refl_meth_" + Convert.ToString(this.nextAuxId), thunkTy);
+        this.nextAuxId = this.nextAuxId + 1;
+        this.mod.SetLinkage(thunkFn, LlvmLinkage.Internal);
+
+        nint entry = this.mod.AppendBasicBlock(thunkFn, "entry");
+        builder.PositionAtEnd(entry);
+
+        nint objParam = this.mod.GetParam(thunkFn, 0U);
+        nint argsArr = this.mod.GetParam(thunkFn, 1U);
+        int pCount = decl.ParamTypeIds.Count;
+        nint[] cArgs = new nint[pCount];
+        int startIdx = 0;
+        if (!isStatic && pCount > 0) {
+            cArgs[0] = objParam;
+            startIdx = 1;
+        }
+        for (int i = startIdx; i < pCount; i = i + 1) {
+            cArgs[i] = this.UnpackArgFromObjectArray(builder, thunkFn, argsArr, i - startIdx, decl.ParamTypeIds[i]);
+        }
+
+        if (decl.RetTypeId == this.mir.Types.TypeVoid || decl.RetTypeId <= 0) {
+            builder.BuildCall2(decl.FnTy, decl.FnVal, cArgs, "");
+            builder.BuildRet(nullPtr);
+            return thunkFn;
+        }
+
+        nint res = builder.BuildCall2(decl.FnTy, decl.FnVal, cArgs, "m.res");
+        nint retObj = this.BoxReturnToObject(builder, res, decl.RetTypeId);
+        builder.BuildRet(retObj);
+        return thunkFn;
+    }
+
+    private nint PackValueToI64(LlvmBuilder builder, nint val, int typeId) {
+        nint i64Ty = this.ctx.Int64Type();
+        if (typeId <= 0 || typeId == this.mir.Types.TypeVoid) {
+            return this.ctx.ConstInt(i64Ty, 0UL, false);
+        }
+        if (this.mapper.IsPointerLikeType(typeId)) {
+            return builder.BuildPtrToInt(val, i64Ty, "pk.p2i");
+        }
+        if (this.mapper.IsFloatType(typeId)) {
+            SemaType ti = this.mir.Types.GetType(typeId);
+            nint dVal = ti.Kind == TypeKind.F32 ? builder.BuildFPExt(val, this.ctx.DoubleType(), "pk.fpext") : val;
+            return builder.BuildBitCast(dVal, i64Ty, "pk.f2i");
+        }
+        if (this.mapper.IsIntLikeType(typeId)) {
+            int bits = this.mapper.GetIntBitWidth(typeId);
+            if (bits == 64) { return val; }
+            if (this.mapper.IsSignedIntType(typeId)) {
+                return builder.BuildSExt(val, i64Ty, "pk.sext");
+            }
+            return builder.BuildZExt(val, i64Ty, "pk.zext");
+        }
+        return this.ctx.ConstInt(i64Ty, 0UL, false);
+    }
+
+    private nint UnpackValueFromI64(LlvmBuilder builder, nint bits, int typeId) {
+        nint dstTy = this.mapper.MapType(typeId);
+        if (this.mapper.IsPointerLikeType(typeId)) {
+            return builder.BuildIntToPtr(bits, this.ctx.PtrType(), "up.i2p");
+        }
+        if (this.mapper.IsFloatType(typeId)) {
+            nint dVal = builder.BuildBitCast(bits, this.ctx.DoubleType(), "up.i2d");
+            SemaType ti = this.mir.Types.GetType(typeId);
+            if (ti.Kind == TypeKind.F32) {
+                return builder.BuildFPTrunc(dVal, this.ctx.FloatType(), "up.ftrunc");
+            }
+            return dVal;
+        }
+        if (this.mapper.IsIntLikeType(typeId)) {
+            int bw = this.mapper.GetIntBitWidth(typeId);
+            if (bw == 64) { return bits; }
+            return builder.BuildTrunc(bits, dstTy, "up.trunc");
+        }
+        return this.ctx.ConstNull(dstTy);
+    }
+
+    private nint UnpackArgFromObjectArray(LlvmBuilder builder, nint curFn, nint argsArr, int elemIdx, int paramTypeId) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i64Ty = this.ctx.Int64Type();
+        nint dstTy = this.mapper.MapType(paramTypeId);
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+
+        // Safely load argsArr[elemIdx] when argsArr != null
+        nint hasArr = builder.BuildICmp(LlvmIntPredicate.Ne, argsArr, nullPtr, "arg.has");
+        nint loadBb = this.mod.AppendBasicBlock(curFn, "arg.ld");
+        nint joinBb = this.mod.AppendBasicBlock(curFn, "arg.jn");
+        nint curBb = builder.GetInsertBlock();
+        builder.BuildCondBr(hasArr, loadBb, joinBb);
+
+        builder.PositionAtEnd(loadBb);
+        nint[] idx = new nint[1];
+        idx[0] = this.ctx.ConstInt(i64Ty, (ulong)(elemIdx * 8), false);
+        nint slotPtr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), argsArr, idx, "arg.slot");
+        nint elemObj = builder.BuildLoad2(ptrTy, slotPtr, "arg.obj");
+        builder.BuildBr(joinBb);
+
+        builder.PositionAtEnd(joinBb);
+        nint phi = builder.BuildPhi(ptrTy, "arg.val");
+        nint[] pVals = new nint[2];
+        nint[] pBbs = new nint[2];
+        pVals[0] = nullPtr; pBbs[0] = curBb;
+        pVals[1] = elemObj; pBbs[1] = loadBb;
+        builder.AddIncoming(phi, pVals, pBbs);
+
+        if (this.mapper.IsPointerLikeType(paramTypeId)) {
+            return phi;
+        }
+
+        // Unbox value type from ARC boxed cell: if phi != null, load dstTy from [phi + 0]
+        nint nn = builder.BuildICmp(LlvmIntPredicate.Ne, phi, nullPtr, "ub.nn");
+        nint ubBb = this.mod.AppendBasicBlock(curFn, "ub.ld");
+        nint ubJn = this.mod.AppendBasicBlock(curFn, "ub.jn");
+        builder.BuildCondBr(nn, ubBb, ubJn);
+
+        builder.PositionAtEnd(ubBb);
+        nint unboxed = builder.BuildLoad2(dstTy, phi, "ub.v");
+        builder.BuildBr(ubJn);
+
+        builder.PositionAtEnd(ubJn);
+        nint vPhi = builder.BuildPhi(dstTy, "ub.res");
+        nint[] vVals = new nint[2];
+        nint[] vBbs = new nint[2];
+        vVals[0] = this.ctx.ConstNull(dstTy); vBbs[0] = joinBb;
+        vVals[1] = unboxed; vBbs[1] = ubBb;
+        builder.AddIncoming(vPhi, vVals, vBbs);
+        return vPhi;
+    }
+
+    private nint BoxReturnToObject(LlvmBuilder builder, nint val, int retTypeId) {
+        if (this.mapper.IsPointerLikeType(retTypeId)) {
+            return val;
+        }
+        int sz = this.mapper.GetTypeSizeBytes(retTypeId);
+        if (sz <= 0) { sz = 8; }
+        nint allocTy = 0;
+        nint allocFn = this.rt.GetArcAlloc(out allocTy);
+        nint[] aArgs = new nint[3];
+        aArgs[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)sz, false);
+        aArgs[1] = this.ctx.ConstInt(this.ctx.Int32Type(), 1UL, false);
+        aArgs[2] = this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false);
+        nint boxPtr = builder.BuildCall2(allocTy, allocFn, aArgs, "ret.box");
+        builder.BuildStore(val, boxPtr);
+        return boxPtr;
+    }
+}

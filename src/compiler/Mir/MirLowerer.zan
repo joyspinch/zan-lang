@@ -678,6 +678,11 @@ public partial class MirLowerer {
             if (this.Arena.GetNode(n.B).Kind == AstKind.StackAllocExpr &&
                 this.IsSpanLikeType(varType, out saElem, out saRo)) {
                 initVal = this.LowerStackAllocAsSpan(n.B, varType, saElem, saRo, n.Span);
+            } else if (isRef && this.Arena.GetNode(n.B).Kind == AstKind.Call) {
+                int initCallTy = this.GetNodeTypeSubst(n.B);
+                initVal = (initCallTy > 0 && this.Sema.Types.GetType(initCallTy).Kind == TypeKind.Ref)
+                    ? this.LowerCallRaw(n.B, initCallTy)
+                    : this.LowerExpr(n.B);
             } else {
                 initVal = this.LowerExpr(n.B);
             }
@@ -1589,6 +1594,8 @@ public partial class MirLowerer {
             }
             case AstKind.SizeOf:
                 return this.LowerSizeOf(nodeId);
+            case AstKind.TypeOf:
+                return this.LowerTypeOf(nodeId, exprType);
             case AstKind.DefaultExpr:
                 return this.EmitDefaultValue(exprType, n.Span);
             case AstKind.InterpString:
@@ -1668,6 +1675,20 @@ public partial class MirLowerer {
         }
 
         Symbol s = this.Sema.Symbols.GetSymbol(symId);
+        if (s.Kind == SymbolKind.TypeParam && (s.Flags & AstFlags.Const()) != 0 &&
+            this.curTpSyms != null && this.curTpArgs != null) {
+            int limit = this.curTpSyms.Count < this.curTpArgs.Count ? this.curTpSyms.Count : this.curTpArgs.Count;
+            for (int tiIdx = 0; tiIdx < limit; tiIdx = tiIdx + 1) {
+                if (this.curTpSyms[tiIdx] == symId) {
+                    SemaType cti = this.Sema.Types.GetType(this.curTpArgs[tiIdx]);
+                    if (cti.Kind == TypeKind.ConstInt) {
+                        int dst = this.AllocTemp(exprType, n.Span);
+                        this.Emit(MirInst.MakeConstInt(dst, exprType, (long)cti.Rank, n.Span));
+                        return dst;
+                    }
+                }
+            }
+        }
         if (s.Kind == SymbolKind.EnumMember || (s.Kind == SymbolKind.Field && (s.ExtraFlags & SymExtraFlags.HasConstValue()) != 0)) {
             int dst = this.AllocTemp(exprType, n.Span);
             this.Emit(MirInst.MakeConstInt(dst, exprType, s.ConstValue, n.Span));
@@ -2062,6 +2083,24 @@ public partial class MirLowerer {
         if (target.Kind == AstKind.Unary && target.Op == TokenKind.Star) {
             int ptrLocal = this.LowerExpr(target.A);
             this.Emit(MirInst.MakeStore(ptrLocal, valLocal, valType, span));
+            return;
+        }
+
+        if (target.Kind == AstKind.Call) {
+            int callRefTy = this.GetNodeTypeSubst(targetNodeId);
+            if (callRefTy > 0 && this.Sema.Types.GetType(callRefTy).Kind == TypeKind.Ref) {
+                int refLocal = this.LowerCallRaw(targetNodeId, callRefTy);
+                int elemTy = this.Sema.Types.GetType(callRefTy).ElemTypeId;
+                if (elemTy <= 0) { elemTy = valType; }
+                if (this.NeedsArcType(elemTy)) {
+                    this.Emit(MirInst.MakeArcOp(MirOp.Retain, valLocal, elemTy, span));
+                    int oldVal = this.AllocTemp(elemTy, span);
+                    this.Emit(MirInst.MakeLoad(oldVal, elemTy, refLocal, span));
+                    this.Emit(MirInst.MakeArcOp(MirOp.Release, oldVal, elemTy, span));
+                }
+                this.Emit(MirInst.MakeStore(refLocal, valLocal, elemTy, span));
+                return;
+            }
         }
     }
 
@@ -2123,6 +2162,20 @@ public partial class MirLowerer {
     }
 
     private int LowerCall(int nodeId, int exprType) {
+        int dst = this.LowerCallRaw(nodeId, exprType);
+        if (dst >= 0 && exprType > 0 && this.Sema.Types.GetType(exprType).Kind == TypeKind.Ref) {
+            int elemTy = this.Sema.Types.GetType(exprType).ElemTypeId;
+            if (elemTy > 0) {
+                SourceSpan span = this.Arena.GetNode(nodeId).Span;
+                int valDst = this.AllocTemp(elemTy, span);
+                this.Emit(MirInst.MakeLoad(valDst, elemTy, dst, span));
+                return valDst;
+            }
+        }
+        return dst;
+    }
+
+    private int LowerCallRaw(int nodeId, int exprType) {
         AstNode n = this.Arena.GetNode(nodeId);
         AstNode callee = this.Arena.GetNode(n.A);
         if (callee.Kind == AstKind.MemberAccess && callee.Op == TokenKind.QuestionDot) {
@@ -2281,7 +2334,9 @@ public partial class MirLowerer {
                     callSymId = fwdSym;
                 }
             }
-            bool isVariadicNativeInvoke = callFull == "System.NativeMemory.Invoke" || callFull == "System.NativeMemory.InvokeVoid" || isNativeInvokeWithCC;
+            bool isVariadicNativeInvoke = callFull == "System.NativeMemory.Invoke" || callFull == "System.NativeMemory.InvokeVoid" ||
+                callFull == "System.NativeMemory.InvokeVariadic" || callFull == "System.NativeMemory.InvokeVariadicVoid" ||
+                isNativeInvokeWithCC;
             bool needsMono = !isVariadicNativeInvoke && (ownerGenericTypeId > 0 || this.Sema.Symbols.GetTypeParamCount(callSymId) > 0);
             if (needsMono) {
                 List<int> methodTypeArgs = this.ResolveCallMethodTypeArgs(n, callSymId, ownerGenericTypeId, actualArgTypes);
@@ -2670,6 +2725,26 @@ public partial class MirLowerer {
         int bytes = MirGenericBuilder.ComputeTypeSize(this.module, queriedType, ptrSize);
         int dst = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
         this.Emit(MirInst.MakeSizeOf(dst, this.Sema.Types.TypeI32, queriedType, (long)bytes, n.Span));
+        return dst;
+    }
+
+    private int LowerTypeOf(int nodeId, int exprType) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int queriedType = n.A >= 0 ? this.GetNodeTypeSubst(n.A) : this.Sema.Types.TypeObject;
+        if (queriedType <= 0 && n.A >= 0) {
+            queriedType = MirGenericBuilder.ResolveTypeAstNode(
+                this.Arena, this.Sema, this.Interner, n.A, this.curOwnerTypeSymId, this.curTpSyms, this.curTpArgs
+            );
+        }
+        if (queriedType <= 0) { queriedType = this.Sema.Types.TypeObject; }
+        if (this.curTpSyms != null && this.curTpSyms.Count > 0) {
+            queriedType = MirGenericBuilder.SubstituteType(this.Sema.Types, queriedType, this.curTpSyms, this.curTpArgs);
+        }
+        if (queriedType > 0 && this.Sema.Types.GetType(queriedType).Kind == TypeKind.GenericInst) {
+            MirGenericBuilder.EnsureGenericSpec(this.module, queriedType);
+        }
+        int dst = this.AllocTemp(exprType, n.Span);
+        this.Emit(MirInst.MakeTypeOf(dst, exprType, queriedType, n.Span));
         return dst;
     }
 

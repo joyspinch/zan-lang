@@ -302,7 +302,9 @@ public partial class MirLowerer {
         }
         if (isStruct) {
             AstNode rn = this.Arena.GetNode(recvNodeId);
-            if (rn.Kind == AstKind.Ident || rn.Kind == AstKind.MemberAccess || rn.Kind == AstKind.IndexAccess) {
+            bool isRefCall = rn.Kind == AstKind.Call && recvType > 0 &&
+                this.Sema.Types.GetType(recvType).Kind == TypeKind.Ref;
+            if (rn.Kind == AstKind.Ident || rn.Kind == AstKind.MemberAccess || rn.Kind == AstKind.IndexAccess || isRefCall) {
                 return this.LowerAddrOf(recvNodeId, this.Sema.Types.MakeRef(unwrapped), span);
             }
         }
@@ -659,6 +661,13 @@ public partial class MirLowerer {
             int dst = this.AllocTemp(ptrType, span);
             this.Emit(MirInst.MakeIndexAddr(dst, ptrType, arrLocal, idxLocal, span));
             return dst;
+        }
+
+        if (inner.Kind == AstKind.Call) {
+            int callRefTy = this.GetNodeTypeSubst(innerNodeId);
+            if (callRefTy > 0 && this.Sema.Types.GetType(callRefTy).Kind == TypeKind.Ref) {
+                return this.LowerCallRaw(innerNodeId, callRefTy);
+            }
         }
 
         int fallback = this.LowerExpr(innerNodeId);
@@ -1505,6 +1514,45 @@ public partial class MirLowerer {
                     } else {
                         this.Emit(MirInst.MakeCast(dst, this.Sema.Types.TypeString, argLoc, n.Span));
                     }
+                    this.TrackOwnedTemp(dst);
+                    return dst;
+                }
+            }
+        }
+
+        // Lower `string.Format(fmt, arg0, ...)` by converting each argument using its static type
+        // to string and invoking `System.String.FormatStrings(fmt, string[])`.
+        if (memName == "Format" && n.ListLen >= 2 && callSymId > 0) {
+            Symbol csFmt = this.Sema.Symbols.GetSymbol(callSymId);
+            string fullFmt = csFmt.FullNameId > 0 ? this.Interner.Get(csFmt.FullNameId) : "";
+            if (fullFmt == "System.String.Format") {
+                int strSym = this.Sema.Symbols.LookupFullName(this.Interner.Intern("System.String"));
+                int fmtStrSym = strSym > 0 ? this.Sema.Symbols.LookupMember(strSym, this.Interner.Intern("FormatStrings")) : -1;
+                if (fmtStrSym > 0) {
+                    int fmtLocal = this.LowerExpr(this.Arena.GetChild(nodeId, 0));
+                    int valCount = n.ListLen - 1;
+                    int strArrType = this.Sema.Types.MakeArray(this.Sema.Types.TypeString);
+                    int lenLocal = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
+                    this.Emit(MirInst.MakeConstInt(lenLocal, this.Sema.Types.TypeI32, (long)valCount, n.Span));
+                    int arrLocal = this.AllocTemp(strArrType, n.Span);
+                    this.Emit(MirInst.MakeNewArray(arrLocal, strArrType, this.Sema.Types.TypeString, lenLocal, n.Span));
+                    this.TrackOwnedTemp(arrLocal);
+                    for (int ai = 0; ai < valCount; ai = ai + 1) {
+                        int argNodeId = this.Arena.GetChild(nodeId, ai + 1);
+                        int argVal = this.LowerExpr(argNodeId);
+                        int argType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(argNodeId));
+                        int argStr = this.EnsureStringLocal(argVal, argType, n.Span);
+                        int idxLocal = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
+                        this.Emit(MirInst.MakeConstInt(idxLocal, this.Sema.Types.TypeI32, (long)ai, n.Span));
+                        this.Emit(MirInst.MakeArcOp(MirOp.Retain, argStr, this.Sema.Types.TypeString, n.Span));
+                        this.Emit(MirInst.MakeSetElem(arrLocal, idxLocal, argStr, this.Sema.Types.TypeString, n.Span));
+                    }
+                    List<int> callArgs = new List<int>();
+                    callArgs.Add(fmtLocal);
+                    callArgs.Add(arrLocal);
+                    int argStart = this.curFunc.AppendArgs(callArgs);
+                    int dst = this.AllocTemp(this.Sema.Types.TypeString, n.Span);
+                    this.Emit(MirInst.MakeCall(dst, this.Sema.Types.TypeString, fmtStrSym, argStart, 2, n.Span));
                     this.TrackOwnedTemp(dst);
                     return dst;
                 }

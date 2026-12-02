@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using Zan.Compiler.Base;
 using Zan.Compiler.Mir;
+using Zan.Compiler.Sema;
 
 namespace Zan.Compiler.Driver;
 
@@ -102,9 +103,9 @@ public class RuntimeLocator {
 
     /// <summary>
     /// Discovers non-conflicting runtime archives (libzantimer.a, libzancrash.a, libzancrypto.a)
-    /// and on-demand subsystem objects (zanrt_io, zanrt_sync, zanrt_file, zanrt_decimal,
-    /// zan_inflate, zanrt_co). Deliberately excludes zanrt_mem (overlaps libzantimer.a and
-    /// requires --wrap=malloc) and zan_embed_api (already emitted by MirCodegen).
+    /// and on-demand subsystem objects (zanrt_io_mt/zanrt_io, zanrt_sync, zanrt_file, zanrt_decimal,
+    /// zan_inflate, zanrt_co). Opt-in --fast-alloc places zanrt_mem ahead of libzantimer.a so its
+    /// strong zan_mem_slabs/zan_mem_trim definitions cleanly supersede rt_timer_misc's [Weak] fallbacks.
     /// </summary>
     public static List<string> DiscoverCompanionArtifacts(
         string coreObjPath,
@@ -142,13 +143,14 @@ public class RuntimeLocator {
             ? RuntimeLocator.CollectHostSearchDirs(coreObjPath)
             : RuntimeLocator.CollectCrossSearchDirs(effTarget, coreObjPath);
 
-        // 1. Scan MIR extern references to pull only required bare subsystem objects.
+        // 1. Scan MIR extern references and async MIR ops to pull only required subsystem objects.
         bool needsIo = false;
         bool needsSync = false;
         bool needsFile = false;
         bool needsDecimal = false;
         bool needsInflate = false;
         bool needsCo = false;
+        bool needsAsync = false;
         RuntimeLocator.ScanMirRuntimeNeeds(
             mir,
             out needsIo,
@@ -156,12 +158,23 @@ public class RuntimeLocator {
             out needsFile,
             out needsDecimal,
             out needsInflate,
-            out needsCo
+            out needsCo,
+            out needsAsync
         );
 
         string ext = effTarget.ObjectExt;
-        if (needsIo) {
-            RuntimeLocator.TryAddFirstExisting(searchDirs, "zanrt_io" + ext, seen, found);
+        if (needsIo || needsAsync) {
+            // Prefer the multi-worker M:N scheduler + IO reactor object (zanrt_io_mt,
+            // compiled with -DZAN_CO_DRIVER) which provides both zan_co_* / __zan_co_frame_*
+            // and zan_sock_* / zan_gate_* without needing separate zanrt_co.
+            int beforeCount = found.Count;
+            RuntimeLocator.TryAddFirstExisting(searchDirs, "zanrt_io_mt" + ext, seen, found);
+            if (found.Count == beforeCount) {
+                RuntimeLocator.TryAddFirstExisting(searchDirs, "zanrt_io" + ext, seen, found);
+                needsCo = true;
+            } else {
+                needsCo = false;
+            }
             if (effTarget.IsWindows) {
                 extraSysLibs.Add("ws2_32");
                 extraSysLibs.Add("bcrypt");
@@ -184,6 +197,11 @@ public class RuntimeLocator {
         }
         if (needsCo) {
             RuntimeLocator.TryAddFirstExisting(searchDirs, "zanrt_co" + ext, seen, found);
+        }
+        if (opts != null && opts.FastAlloc && !effTarget.IsApple) {
+            // Link zanrt_mem ahead of libzantimer.a so strong zan_mem_slabs/zan_mem_trim
+            // cleanly override rt_timer_misc.zan's [Weak] fallback definitions.
+            RuntimeLocator.TryAddFirstExisting(searchDirs, "zanrt_mem" + ext, seen, found);
         }
 
         // 2. Demand-loaded static archives (0 symbol overlaps with zanc2_zanrt_core.obj,
@@ -319,7 +337,8 @@ public class RuntimeLocator {
         out bool needsFile,
         out bool needsDecimal,
         out bool needsInflate,
-        out bool needsCo
+        out bool needsCo,
+        out bool needsAsync
     ) {
         needsIo = false;
         needsSync = false;
@@ -327,11 +346,43 @@ public class RuntimeLocator {
         needsDecimal = false;
         needsInflate = false;
         needsCo = false;
+        needsAsync = false;
         if (mir == null || mir.Funcs == null || mir.Interner == null) { return; }
 
         for (int i = 0; i < mir.Funcs.Count; i = i + 1) {
             MirFunc fn = mir.Funcs[i];
-            if (fn == null || !fn.IsExtern) { continue; }
+            if (fn == null || fn.IsPruned) { continue; }
+            if (!fn.IsExtern) {
+                if (fn.IsAsync) {
+                    needsAsync = true;
+                }
+                if (!needsAsync) {
+                    for (int b = 0; b < fn.Blocks.Count && !needsAsync; b = b + 1) {
+                        MirBlock blk = fn.Blocks[b];
+                        for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                            MirOp op = blk.Insts[k].Op;
+                            if (op == MirOp.Await || op == MirOp.AsyncFrameAlloc ||
+                                op == MirOp.AsyncSuspend || op == MirOp.AsyncComplete ||
+                                op == MirOp.AsyncWait) {
+                                needsAsync = true;
+                                break;
+                            }
+                            if (op == MirOp.Call && mir.Symbols != null) {
+                                MirInst ci = blk.Insts[k];
+                                if ((ci.Flags & MirInstFlags.DirectFuncId()) == 0 && ci.SymId > 0) {
+                                    Symbol cs = mir.Symbols.GetSymbol(ci.SymId);
+                                    IntrinsicKind ik = (IntrinsicKind)cs.IntrinsicId;
+                                    if (IntrinsicCatalog.IsAsyncTask(ik) || ik == IntrinsicKind.TaskCancel) {
+                                        needsAsync = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             string sym = "";
             if (fn.ExternSymbolId > 0) {
                 sym = mir.Interner.Get(fn.ExternSymbolId);

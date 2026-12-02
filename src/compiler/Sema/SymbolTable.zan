@@ -70,9 +70,10 @@ public class SymbolTable {
             }
         }
 
-        if (sym.NameId > 0 && (sym.IsTypeSymbol() || sym.Kind == SymbolKind.Namespace)) {
+        if (sym.NameId > 0 && ((sym.IsTypeSymbol() && sym.Kind != SymbolKind.TypeParam) || sym.Kind == SymbolKind.Namespace)) {
             bool isTopOrNs = sym.ParentSymId <= 0 || this.GetSymbol(sym.ParentSymId).Kind == SymbolKind.Namespace;
-            if (isTopOrNs) {
+            bool isNestedType = !isTopOrNs && sym.IsTypeSymbol() && this.GetSymbol(sym.ParentSymId).IsTypeSymbol();
+            if (isTopOrNs || isNestedType) {
                 List<int> bucket = null;
                 if (!this.GlobalByName.TryGetValue(sym.NameId, out bucket)) {
                     bucket = new List<int>();
@@ -414,7 +415,8 @@ public class SymbolTable {
             int found = this.LookupDirectMember(cur, nameId);
             if (found > 0) { return found; }
             Symbol cs = this.GetSymbol(cur);
-            if ((cs.Kind == SymbolKind.Interface || cs.Kind == SymbolKind.TypeParam) && this.BoundTypes != null) {
+            if ((cs.Kind == SymbolKind.Interface || cs.Kind == SymbolKind.TypeParam ||
+                 cs.Kind == SymbolKind.Class || cs.Kind == SymbolKind.Struct) && this.BoundTypes != null) {
                 int iCount = this.GetInterfaceCount(cur);
                 for (int i = 0; i < iCount; i = i + 1) {
                     int iSym = this.BoundTypes.GetType(this.GetInterface(cur, i)).SymId;
@@ -455,7 +457,8 @@ public class SymbolTable {
                 }
             }
             Symbol cs = this.GetSymbol(cur);
-            if ((cs.Kind == SymbolKind.Interface || cs.Kind == SymbolKind.TypeParam) && this.BoundTypes != null) {
+            if ((cs.Kind == SymbolKind.Interface || cs.Kind == SymbolKind.TypeParam ||
+                 cs.Kind == SymbolKind.Class || cs.Kind == SymbolKind.Struct) && this.BoundTypes != null) {
                 int iCount = this.GetInterfaceCount(cur);
                 for (int i = 0; i < iCount; i = i + 1) {
                     int iSym = this.BoundTypes.GetType(this.GetInterface(cur, i)).SymId;
@@ -674,8 +677,10 @@ public class SymbolTable {
                 }
             }
             Symbol cs = this.GetSymbol(cur);
-            if (cs.Kind == SymbolKind.Interface || cs.Kind == SymbolKind.TypeParam) {
+            if (cs.Kind == SymbolKind.Interface || cs.Kind == SymbolKind.TypeParam ||
+                cs.Kind == SymbolKind.Class || cs.Kind == SymbolKind.Struct) {
                 int iCount = this.GetInterfaceCount(cur);
+                int ifaceDepthBoost = (cs.Kind == SymbolKind.Class || cs.Kind == SymbolKind.Struct) ? 16 : 1;
                 for (int i = 0; i < iCount; i = i + 1) {
                     int iTypeId = this.GetInterface(cur, i);
                     if (ownerTypeParamSyms != null && ownerTypeArgs != null) {
@@ -686,7 +691,7 @@ public class SymbolTable {
                     if (iSym > 0 && iSym != cur) {
                         List<int> iTpSyms = iti.Kind == TypeKind.GenericInst ? this.GetTypeParamList(iSym) : null;
                         List<int> iTpArgs = iti.Kind == TypeKind.GenericInst ? types.GetTypeArgs(iTypeId) : null;
-                        this.ResolveOverloadDepth(iSym, nameId, argTypes, iTpSyms, iTpArgs, methodTypeArgs, types, classDepth + 1, ref bestSym, ref bestScore);
+                        this.ResolveOverloadDepth(iSym, nameId, argTypes, iTpSyms, iTpArgs, methodTypeArgs, types, classDepth + ifaceDepthBoost, ref bestSym, ref bestScore);
                     }
                 }
             }
@@ -968,8 +973,11 @@ public class SymbolTable {
             }
         }
 
+        Symbol callSym = this.GetSymbol(callableSymId);
+        bool isVariadic = (callSym.ExtraFlags & SymExtraFlags.Variadic()) != 0;
+
         int fixedCount = hasParams ? paramCount - 1 : paramCount;
-        if (!hasParams && argCount > paramCount) { return -1; }
+        if (!hasParams && !isVariadic && argCount > paramCount) { return -1; }
 
         // Check missing arguments have default values.
         for (int i = argCount; i < fixedCount; i = i + 1) {
@@ -984,7 +992,6 @@ public class SymbolTable {
             score = score + (fixedCount - argCount) * 5;
         }
 
-        Symbol callSym = this.GetSymbol(callableSymId);
         bool allowFfiPtr = (callSym.Flags & AstFlags.Extern()) != 0 ||
             (callSym.ExtraFlags & SymExtraFlags.DllImport()) != 0;
         if (!allowFfiPtr && callSym.ParentSymId > 0) {
@@ -1049,6 +1056,24 @@ public class SymbolTable {
             }
             if ((ak == TypeKind.NInt || ak == TypeKind.NUInt) && types.IsInteger(unrefParam)) {
                 return 35;
+            }
+        }
+        // Implicit single-argument converting constructor (`TakeBool(false)` -> `new Box(false)`).
+        SemaType pti = types.GetType(unrefParam);
+        if ((pti.Kind == TypeKind.Class || pti.Kind == TypeKind.Struct || pti.Kind == TypeKind.GenericInst) && pti.SymId > 0) {
+            int targetSym = pti.SymId;
+            List<int> tpSyms = pti.Kind == TypeKind.GenericInst ? this.GetTypeParamList(targetSym) : null;
+            List<int> tpArgs = pti.Kind == TypeKind.GenericInst ? types.GetTypeArgs(unrefParam) : null;
+            int mc = this.GetMemberCount(targetSym);
+            for (int i = 0; i < mc; i = i + 1) {
+                int cid = this.GetMember(targetSym, i);
+                Symbol cs = this.GetSymbol(cid);
+                if (cs.Kind != SymbolKind.Ctor || this.GetParamCount(cid) != 1) { continue; }
+                int cpTid = types.SubstituteType(this.GetSymbol(this.GetParam(cid, 0)).TypeId, tpSyms, tpArgs);
+                int unrefCp = types.UnwrapRef(cpTid);
+                if (unrefCp == unrefArg || types.CanImplicitWiden(unrefArg, unrefCp)) {
+                    return 45;
+                }
             }
         }
         return -1;
