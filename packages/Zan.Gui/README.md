@@ -63,8 +63,9 @@ roots (stdlib copies win if present):
   and `driver.manifest`; zanc bundles the driver when the image emits
   `zan_gui_*` imports.
 
-Browser components live in the separate `Zan.Gui.Browser` package (WebView /
-CefBrowser); `App` has no build-time dependency on it.
+Browser components live in separate sibling packages (`Zan.Gui.Browser` shared
+contract/base + `Zan.Gui.WebView` / `Zan.Gui.Cef` / `Zan.Gui.Firefox`); `App`
+has no build-time dependency on any of them.
 
 `Form.Create` / `Run` provide the base window and system caption buttons.
 Optional services are installed by the application before `Run` or `App.Show`:

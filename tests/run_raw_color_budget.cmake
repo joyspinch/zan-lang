@@ -33,7 +33,7 @@ set(_budget
 )
 
 set(_skip_files
-  "packages/Zan.Gui.Browser/src/Gui/Component/WebView/WebView2.zan"
+  "packages/Zan.Gui.WebView/src/Gui/Component/WebView/WebView2.zan"
   "packages/Zan.Gui.Charts/src/Gui/Component/Chart/ChartSkin.zan"
 )
 

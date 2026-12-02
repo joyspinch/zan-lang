@@ -34,8 +34,8 @@ fi
 INC=$1
 ZIG=${2:-zig}
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-SRC="$ROOT/packages/Zan.Gui.Browser/src/Gui/Component/CefBrowser/native/zan_cef.c"
-HELPER_SRC="$ROOT/packages/Zan.Gui.Browser/src/Gui/Component/CefBrowser/native/zan_cef_helper.c"
+SRC="$ROOT/packages/Zan.Gui.Cef/src/Gui/Component/CefBrowser/native/zan_cef.c"
+HELPER_SRC="$ROOT/packages/Zan.Gui.Cef/src/Gui/Component/CefBrowser/native/zan_cef_helper.c"
 
 if [ ! -f "$INC/include/cef_api_hash.h" ]; then
     echo "$INC does not look like a CEF distribution (no include/cef_api_hash.h)" >&2
@@ -52,7 +52,7 @@ fi
 for pair in arm64:aarch64 x64:x86_64; do
     sub=${pair%%:*}
     arch=${pair#*:}
-    out="$ROOT/packages/Zan.Gui.Browser/src/Gui/Component/CefBrowser/drivers/macos-$sub"
+    out="$ROOT/packages/Zan.Gui.Cef/src/Gui/Component/CefBrowser/drivers/macos-$sub"
     mkdir -p "$out"
     # .11.0 stamps LC_BUILD_VERSION minos 11.0, matching what zanc passes to
     # ld64.lld for macOS targets. -g0: DWARF would embed the build directory,

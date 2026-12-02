@@ -1363,10 +1363,10 @@ if(ZAN_BUILD_GUI)
         target_link_libraries(zan_gui PRIVATE user32 gdi32 dwmapi shcore imm32 ole32)
         zan_native_import_library(zan_gui)
         # Embedded WebView needs nothing here: the Edge WebView2 backend is
-        # written in Zan (packages/Zan.Gui.Browser/src/Gui/Component/WebView/WebView2.zan) against
+        # written in Zan (packages/Zan.Gui.WebView/src/Gui/Component/WebView/WebView2.zan) against
         # its COM interfaces, and resolves WebView2Loader.dll (shipped in the
         # WebView component's own driver bundle under
-        # packages/Zan.Gui.Browser/src/Gui/Component/WebView/drivers) at run time, so a machine
+        # packages/Zan.Gui.WebView/src/Gui/Component/WebView/drivers) at run time, so a machine
         # without the WebView2 runtime still runs GUI apps -- the widget falls
         # back to its placeholder.
         set(ZAN_GUI_AVAILABLE TRUE)
@@ -7788,7 +7788,7 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
     COMMAND ${CMAKE_COMMAND}
       -DZANC=$<TARGET_FILE:zanc>
       -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/webview_interop_test.zan
-      "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/packages/Zan.Gui.Browser/src/Gui/Component/WebView/WebView.zan;${CMAKE_SOURCE_DIR}/packages/Zan.Gui.Browser/src/Gui/Component/WebView/WebView2.zan;--auto-stdlib${_gui_driver_tail}"
+      "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/packages/Zan.Gui.WebView/src/Gui/Component/WebView/WebView.zan;${CMAKE_SOURCE_DIR}/packages/Zan.Gui.WebView/src/Gui/Component/WebView/WebView2.zan;--auto-stdlib${_gui_driver_tail}"
       -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_webview_interop.out
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_webview_interop${_exe_ext}
       -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)

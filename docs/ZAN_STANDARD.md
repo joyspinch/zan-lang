@@ -174,7 +174,7 @@ S11 + S12 预计覆盖 GUI 场景绝大部分泄漏来源（父子节点、事�
 - 控件属性经 `PropSpec` 描述，按字符串键读写
   （`packages/Zan.Gui/src/Gui/Core/PropSpec.zan`）。
 - UI 自动化经 `UiDriver` 读取 `ZAN_UI_SCRIPT` 指定的文本命令脚本
-  （`packages/Zan.Gui/src/Gui/Testing/UiDriver.zan`）。
+  （`packages/Zan.Gui.Testing/src/Gui/Testing/UiDriver.zan`）。
 - 已有主题配色/字体/帧预算等预算类测试（`tests/run_theme_color_budget.cmake`、
   `tests/run_frame_budget.cmake` 等）。
 - `docs/GUI_REFACTOR.md` 已在推进类型化与唯一事实来源，本节与之方向一致，作为其后续。

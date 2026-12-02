@@ -49,7 +49,6 @@ function Driver-Dir([string]$driver) {
 }
 function Write-Bundle([string]$driver, [string]$directory) {
     $entries = @("$driver.dll")
-    if ($driver -eq "zan_gui") { $entries += "WebView2Loader.dll if WebView" }
     if ($driver -eq "zan_game") { $entries = @("@driver/zan_gui", "@driver/zan_image", "$driver.dll") }
     $entries | Set-Content -Encoding ascii (Join-Path $directory "$driver.bundle")
 }
@@ -137,17 +136,9 @@ if ($Static) {
         Copy-Item -LiteralPath $dll -Destination $directory -Force
         if (-not $BuildLocal) { Copy-Item -LiteralPath $import -Destination $directory -Force }
         Write-Bundle $driver $directory
-        if ($BuildLocal -and $driver -eq 'zan_gui') {
-            $loader = Join-Path (Join-Path $root $owners[$driver]) "$Target\WebView2Loader.dll"
-            Copy-Item -LiteralPath $loader -Destination $directory -Force
-        }
         if ($StageRoot) {
             New-Item -ItemType Directory -Force -Path $StageRoot | Out-Null
             Copy-Item -LiteralPath $dll, $import, (Join-Path $directory "$driver.bundle") -Destination $StageRoot -Force
-            if ($driver -eq "zan_gui") {
-                $loader = Join-Path $directory "WebView2Loader.dll"
-                if (Test-Path $loader) { Copy-Item -LiteralPath $loader -Destination $StageRoot -Force }
-            }
         }
         Write-Output "NATIVE_SHARED_DRIVER_OK $driver -> $directory"
     }
