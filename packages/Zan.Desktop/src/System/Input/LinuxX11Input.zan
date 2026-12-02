@@ -1,0 +1,305 @@
+#if LINUX && !ANDROID && !OHOS
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace System.Input;
+
+internal class LinuxHotkeyEntry {
+    public int Id;
+    public int Mods;
+    public int Vk;
+    public int Keycode;
+
+    public LinuxHotkeyEntry(int id, int mods, int vk, int keycode) {
+        this.Id = id;
+        this.Mods = mods;
+        this.Vk = vk;
+        this.Keycode = keycode;
+    }
+}
+
+internal static class LinuxX11Input {
+    private static bool loaded = false;
+    private static nint x11Lib = (nint)0;
+    private static nint xtstLib = (nint)0;
+    private static nint dpy = (nint)0;
+    private static nint rootWin = (nint)0;
+
+    private static nint fnXOpenDisplay = (nint)0;
+    private static nint fnXDefaultRootWindow = (nint)0;
+    private static nint fnXKeysymToKeycode = (nint)0;
+    private static nint fnXQueryKeymap = (nint)0;
+    private static nint fnXQueryPointer = (nint)0;
+    private static nint fnXGrabKey = (nint)0;
+    private static nint fnXUngrabKey = (nint)0;
+    private static nint fnXPending = (nint)0;
+    private static nint fnXNextEvent = (nint)0;
+    private static nint fnXFlush = (nint)0;
+    private static nint fnXkbGetIndicatorState = (nint)0;
+    private static nint fnXTestFakeKeyEvent = (nint)0;
+
+    private static List<LinuxHotkeyEntry> hotkeys = null;
+    private static int hookKind = 0;
+    private static byte[] prevKeymap = null;
+    private static int prevButtons = 0;
+
+    private static bool EnsureInit() {
+        if (LinuxX11Input.loaded) { return LinuxX11Input.dpy != (nint)0; }
+        LinuxX11Input.loaded = true;
+        nint lib = Interop.Load("libX11.so.6");
+        if (lib == (nint)0) { lib = Interop.Load("libX11.so"); }
+        if (lib == (nint)0) { return false; }
+        LinuxX11Input.x11Lib = lib;
+        LinuxX11Input.fnXOpenDisplay = Interop.Symbol(lib, "XOpenDisplay");
+        LinuxX11Input.fnXDefaultRootWindow = Interop.Symbol(lib, "XDefaultRootWindow");
+        LinuxX11Input.fnXKeysymToKeycode = Interop.Symbol(lib, "XKeysymToKeycode");
+        LinuxX11Input.fnXQueryKeymap = Interop.Symbol(lib, "XQueryKeymap");
+        LinuxX11Input.fnXQueryPointer = Interop.Symbol(lib, "XQueryPointer");
+        LinuxX11Input.fnXGrabKey = Interop.Symbol(lib, "XGrabKey");
+        LinuxX11Input.fnXUngrabKey = Interop.Symbol(lib, "XUngrabKey");
+        LinuxX11Input.fnXPending = Interop.Symbol(lib, "XPending");
+        LinuxX11Input.fnXNextEvent = Interop.Symbol(lib, "XNextEvent");
+        LinuxX11Input.fnXFlush = Interop.Symbol(lib, "XFlush");
+        LinuxX11Input.fnXkbGetIndicatorState = Interop.Symbol(lib, "XkbGetIndicatorState");
+
+        nint tlib = Interop.Load("libXtst.so.6");
+        if (tlib == (nint)0) { tlib = Interop.Load("libXtst.so"); }
+        if (tlib != (nint)0) {
+            LinuxX11Input.xtstLib = tlib;
+            LinuxX11Input.fnXTestFakeKeyEvent = Interop.Symbol(tlib, "XTestFakeKeyEvent");
+        }
+
+        if (LinuxX11Input.fnXOpenDisplay == (nint)0) { return false; }
+        LinuxX11Input.dpy = NativeMemory.InvokeWithCC<nint>("c", LinuxX11Input.fnXOpenDisplay, (nint)0);
+        if (LinuxX11Input.dpy == (nint)0) { return false; }
+        if (LinuxX11Input.fnXDefaultRootWindow != (nint)0) {
+            LinuxX11Input.rootWin = NativeMemory.InvokeWithCC<nint>("c", LinuxX11Input.fnXDefaultRootWindow, LinuxX11Input.dpy);
+        }
+        return true;
+    }
+
+    private static long VkToKeysym(int vk) {
+        if (vk >= 65 && vk <= 90) { return (long)(vk + 32); }
+        if (vk >= 48 && vk <= 57) { return (long)vk; }
+        if (vk >= 112 && vk <= 123) { return 0xFFBEL + (long)(vk - 112); }
+        if (vk == 27) { return 0xFF1BL; }
+        if (vk == 13) { return 0xFF0DL; }
+        if (vk == 9) { return 0xFF09L; }
+        if (vk == 8) { return 0xFF08L; }
+        if (vk == 32) { return 0x0020L; }
+        if (vk == 46) { return 0xFFFFL; }
+        if (vk == 37) { return 0xFF51L; }
+        if (vk == 38) { return 0xFF52L; }
+        if (vk == 39) { return 0xFF53L; }
+        if (vk == 40) { return 0xFF54L; }
+        if (vk == 16 || vk == 160) { return 0xFFE1L; }
+        if (vk == 161) { return 0xFFE2L; }
+        if (vk == 17 || vk == 162) { return 0xFFE3L; }
+        if (vk == 163) { return 0xFFE4L; }
+        if (vk == 18 || vk == 164) { return 0xFFE9L; }
+        if (vk == 165) { return 0xFFEAL; }
+        return (long)vk;
+    }
+
+    private static int VkToKeycode(int vk) {
+        if (LinuxX11Input.dpy == (nint)0 || LinuxX11Input.fnXKeysymToKeycode == (nint)0) { return 0; }
+        long ks = LinuxX11Input.VkToKeysym(vk);
+        return NativeMemory.InvokeWithCC<int>("c", LinuxX11Input.fnXKeysymToKeycode, LinuxX11Input.dpy, ks) & 255;
+    }
+
+    private static uint ModsToX11(int mods) {
+        uint mask = 0U;
+        if ((mods & 1) != 0) { mask = mask | 8U; } // Alt = Mod1Mask
+        if ((mods & 2) != 0) { mask = mask | 4U; } // Ctrl = ControlMask
+        if ((mods & 4) != 0) { mask = mask | 1U; } // Shift = ShiftMask
+        if ((mods & 8) != 0) { mask = mask | 64U; } // Win = Mod4Mask
+        return mask;
+    }
+
+    public static int IsKeyDown(int vk) {
+        if (!LinuxX11Input.EnsureInit() || LinuxX11Input.fnXQueryKeymap == (nint)0) { return 0; }
+        int kc = LinuxX11Input.VkToKeycode(vk);
+        if (kc <= 0 || kc >= 256) { return 0; }
+        nint km = NativeMemory.Alloc(32);
+        if (km == (nint)0) { return 0; }
+        try {
+            NativeMemory.Fill(km, 0, 32);
+            NativeMemory.InvokeWithCC<int>("c", LinuxX11Input.fnXQueryKeymap, LinuxX11Input.dpy, km);
+            int b = Marshal.ReadByte(km, kc >> 3) & 255;
+            return ((b >> (kc & 7)) & 1) != 0 ? 1 : 0;
+        } finally {
+            NativeMemory.Free(km);
+        }
+    }
+
+    public static int IsKeyToggled(int vk) {
+        if (!LinuxX11Input.EnsureInit() || LinuxX11Input.fnXkbGetIndicatorState == (nint)0) { return 0; }
+        nint box = NativeMemory.Alloc(4);
+        if (box == (nint)0) { return 0; }
+        try {
+            Marshal.WriteInt32(box, 0, 0);
+            NativeMemory.InvokeWithCC<int>("c", LinuxX11Input.fnXkbGetIndicatorState, LinuxX11Input.dpy, 256U, box);
+            int state = Marshal.ReadInt32(box, 0);
+            if (vk == 20) { return (state & 1) != 0 ? 1 : 0; } // CapsLock
+            if (vk == 144) { return (state & 2) != 0 ? 1 : 0; } // NumLock
+            if (vk == 145) { return (state & 4) != 0 ? 1 : 0; } // ScrollLock
+            return 0;
+        } finally {
+            NativeMemory.Free(box);
+        }
+    }
+
+    public static int PostKey(int vk, int isDown) {
+        if (!LinuxX11Input.EnsureInit() || LinuxX11Input.fnXTestFakeKeyEvent == (nint)0) { return 0; }
+        int kc = LinuxX11Input.VkToKeycode(vk);
+        if (kc <= 0) { return 0; }
+        NativeMemory.InvokeWithCC<int>("c", LinuxX11Input.fnXTestFakeKeyEvent, LinuxX11Input.dpy, (uint)kc, isDown != 0 ? 1 : 0, 0L);
+        if (LinuxX11Input.fnXFlush != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", LinuxX11Input.fnXFlush, LinuxX11Input.dpy);
+        }
+        return 1;
+    }
+
+    public static int IsMouseDown(int button) {
+        if (!LinuxX11Input.EnsureInit() || LinuxX11Input.fnXQueryPointer == (nint)0 || LinuxX11Input.rootWin == (nint)0) {
+            return 0;
+        }
+        nint buf = NativeMemory.Alloc(64);
+        if (buf == (nint)0) { return 0; }
+        try {
+            NativeMemory.Fill(buf, 0, 64);
+            NativeMemory.InvokeWithCC<int>("c", LinuxX11Input.fnXQueryPointer,
+                LinuxX11Input.dpy, LinuxX11Input.rootWin,
+                buf, buf + 8, buf + 16, buf + 20, buf + 24, buf + 28, buf + 32);
+            int mask = Marshal.ReadInt32(buf, 32);
+            if (button == 0) { return (mask & 256) != 0 ? 1 : 0; } // Button1Mask
+            if (button == 1) { return (mask & 1024) != 0 ? 1 : 0; } // Button3Mask (right)
+            if (button == 2) { return (mask & 512) != 0 ? 1 : 0; } // Button2Mask (middle)
+            return 0;
+        } finally {
+            NativeMemory.Free(buf);
+        }
+    }
+
+    public static int RegisterHotkey(int id, int mods, int vk) {
+        if (!LinuxX11Input.EnsureInit() || LinuxX11Input.fnXGrabKey == (nint)0 || LinuxX11Input.rootWin == (nint)0) {
+            return 0;
+        }
+        int kc = LinuxX11Input.VkToKeycode(vk);
+        if (kc <= 0) { return 0; }
+        uint xmods = LinuxX11Input.ModsToX11(mods);
+        NativeMemory.InvokeWithCC<int>("c", LinuxX11Input.fnXGrabKey,
+            LinuxX11Input.dpy, kc, xmods, LinuxX11Input.rootWin, 1, 1, 1);
+        if (LinuxX11Input.fnXFlush != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", LinuxX11Input.fnXFlush, LinuxX11Input.dpy);
+        }
+        if (LinuxX11Input.hotkeys == null) { LinuxX11Input.hotkeys = new List<LinuxHotkeyEntry>(); }
+        LinuxX11Input.hotkeys.Add(new LinuxHotkeyEntry(id, mods, vk, kc));
+        return 1;
+    }
+
+    public static int UnregisterHotkey(int id) {
+        if (LinuxX11Input.hotkeys == null || LinuxX11Input.dpy == (nint)0) { return 0; }
+        for (int i = LinuxX11Input.hotkeys.Count - 1; i >= 0; i = i - 1) {
+            LinuxHotkeyEntry e = LinuxX11Input.hotkeys[i];
+            if (e.Id == id) {
+                if (LinuxX11Input.fnXUngrabKey != (nint)0 && LinuxX11Input.rootWin != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", LinuxX11Input.fnXUngrabKey,
+                        LinuxX11Input.dpy, e.Keycode, LinuxX11Input.ModsToX11(e.Mods), LinuxX11Input.rootWin);
+                }
+                LinuxX11Input.hotkeys.RemoveAt(i);
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    public static int NextHotkeyEvent(int timeoutMs) {
+        if (!LinuxX11Input.EnsureInit() || LinuxX11Input.fnXPending == (nint)0 || LinuxX11Input.fnXNextEvent == (nint)0) {
+            if (timeoutMs > 0) { Thread.Sleep(timeoutMs); }
+            return 0;
+        }
+        int waited = 0;
+        nint ev = NativeMemory.Alloc(192);
+        if (ev == (nint)0) { return 0; }
+        try {
+            while (waited <= timeoutMs) {
+                while (NativeMemory.InvokeWithCC<int>("c", LinuxX11Input.fnXPending, LinuxX11Input.dpy) > 0) {
+                    NativeMemory.InvokeWithCC<int>("c", LinuxX11Input.fnXNextEvent, LinuxX11Input.dpy, ev);
+                    if (Marshal.ReadInt32(ev, 0) == 2 && LinuxX11Input.hotkeys != null) {
+                        int kc = Marshal.ReadInt32(ev, 84);
+                        for (int i = 0; i < LinuxX11Input.hotkeys.Count; i = i + 1) {
+                            if (LinuxX11Input.hotkeys[i].Keycode == kc) {
+                                return LinuxX11Input.hotkeys[i].Id;
+                            }
+                        }
+                    }
+                }
+                if (waited >= timeoutMs) { break; }
+                int step = timeoutMs - waited < 15 ? timeoutMs - waited : 15;
+                if (step > 0) { Thread.Sleep(step); }
+                waited = waited + (step > 0 ? step : 1);
+            }
+            return 0;
+        } finally {
+            NativeMemory.Free(ev);
+        }
+    }
+
+    public static int HookInstall(int kind) {
+        if (!LinuxX11Input.EnsureInit()) { return 0; }
+        LinuxX11Input.hookKind = kind;
+        LinuxX11Input.prevKeymap = new byte[32];
+        LinuxX11Input.prevButtons = 0;
+        return 1;
+    }
+
+    public static int HookUninstall() {
+        LinuxX11Input.hookKind = 0;
+        LinuxX11Input.prevKeymap = null;
+        return 1;
+    }
+
+    public static int HookNextEvent(int timeoutMs, nint p1, nint p2, nint p3, nint p4, nint p5) {
+        if (LinuxX11Input.hookKind == 0 || !LinuxX11Input.EnsureInit()) {
+            if (timeoutMs > 0) { Thread.Sleep(timeoutMs); }
+            return 0;
+        }
+        int step = timeoutMs > 20 ? 20 : (timeoutMs > 0 ? timeoutMs : 1);
+        Thread.Sleep(step);
+        if ((LinuxX11Input.hookKind & 1) != 0 && LinuxX11Input.fnXQueryKeymap != (nint)0 && LinuxX11Input.prevKeymap != null) {
+            nint km = NativeMemory.Alloc(32);
+            if (km != (nint)0) {
+                try {
+                    NativeMemory.InvokeWithCC<int>("c", LinuxX11Input.fnXQueryKeymap, LinuxX11Input.dpy, km);
+                    for (int i = 0; i < 32; i = i + 1) {
+                        byte cur = Marshal.ReadByte(km, i);
+                        byte prev = LinuxX11Input.prevKeymap[i];
+                        if (cur != prev) {
+                            LinuxX11Input.prevKeymap[i] = cur;
+                            int diff = (cur ^ prev) & 255;
+                            for (int bit = 0; bit < 8; bit = bit + 1) {
+                                if (((diff >> bit) & 1) != 0) {
+                                    int kc = i * 8 + bit;
+                                    int down = ((cur >> bit) & 1) != 0 ? 1 : 0;
+                                    if (p1 != (nint)0) { Marshal.WriteInt32(p1, 0, down != 0 ? 1 : 2); }
+                                    if (p2 != (nint)0) { Marshal.WriteInt32(p2, 0, kc); }
+                                    if (p3 != (nint)0) { Marshal.WriteInt32(p3, 0, 0); }
+                                    if (p4 != (nint)0) { Marshal.WriteInt32(p4, 0, 0); }
+                                    if (p5 != (nint)0) { Marshal.WriteInt32(p5, 0, 0); }
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    NativeMemory.Free(km);
+                }
+            }
+        }
+        return 0;
+    }
+}
+#endif

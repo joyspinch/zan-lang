@@ -386,8 +386,8 @@ ARTIFACTS = [
 
 # Keep the existing `gui` policy group for all native feature drivers, while
 # tracking each driver's actual source closure instead of a unity aggregate.
-# Windows uses the pure-Zan Gui.Engine (no win-x64/win-arm64 zan_gui binary).
-for platform in ("linux", "macos", "android", "ohos"):
+# Windows and Linux use the pure-Zan Gui.Engine (no win-*/linux-* zan_gui binary).
+for platform in ("macos", "android", "ohos"):
     for arch in ("x64", "arm64"):
         target = f"{platform}-{arch}"
         for driver, owner, sources in (
