@@ -89,31 +89,10 @@ public class ContentStore {
             return "";
         }
         Lockfile.SortStringList(relFiles);
-
-        Sha256 hasher = new Sha256();
-        hasher.UpdateString("zan-pkg-tree-v1\n");
-        for (int i = 0; i < relFiles.Count; i = i + 1) {
-            string rel = relFiles[i];
-            string full = Path.Combine(dirPath, rel);
-            byte[] content = null;
-            try {
-                content = File.ReadAllBytes(full);
-            } catch (IOException ex) {
-                error = "failed to read file '" + full + "' for hashing: " + ex.Message;
-                return "";
-            }
-            hasher.UpdateString("F ");
-            hasher.UpdateString(rel);
-            hasher.UpdateByte((byte)0);
-            hasher.UpdateString(Convert.ToString(content.Length));
-            hasher.UpdateByte((byte)0);
-            if (content.Length > 0) {
-                hasher.Update(content, 0, content.Length);
-            }
-            hasher.UpdateByte((byte)10);
-        }
+        string digest = ContentStore.HashSortedFiles(dirPath, relFiles, out error);
+        if (digest.Length == 0) { return ""; }
         fileCount = relFiles.Count;
-        return "sha256:" + hasher.FinalHex();
+        return digest;
     }
 
     // Stores sourceDir into the content-addressed store atomically.
@@ -122,8 +101,17 @@ public class ContentStore {
         digest = "";
         storedPath = "";
         error = "";
-        int fileCount = 0;
-        digest = this.ComputeDirectoryDigest(sourceDir, out fileCount, out error);
+        if (sourceDir == null || sourceDir.Length == 0 || !Directory.ExistsOnDisk(sourceDir)) {
+            error = "directory does not exist: '" + (sourceDir != null ? sourceDir : "") + "'";
+            return false;
+        }
+        List<string> relFiles = new List<string>();
+        if (!ContentStore.CollectRelativeFiles(sourceDir, "", 0, relFiles, out error)) {
+            return false;
+        }
+        Lockfile.SortStringList(relFiles);
+
+        digest = ContentStore.HashSortedFiles(sourceDir, relFiles, out error);
         if (digest.Length == 0) { return false; }
 
         string targetPath = this.ObjectPath(digest);
@@ -143,14 +131,11 @@ public class ContentStore {
         string stageDir = Path.Combine(stagingRoot, ".stage-" + Guid.New());
         Directory.CreateDirectory(stageDir);
 
-        if (!ContentStore.CopyFilteredTree(sourceDir, stageDir, 0, out error)) {
+        string stagedDigest = ContentStore.StageAndHashSortedFiles(sourceDir, stageDir, relFiles, out error);
+        if (stagedDigest.Length == 0) {
             Directory.DeleteRecursive(stageDir);
             return false;
         }
-
-        int stagedCount = 0;
-        string verifyErr = "";
-        string stagedDigest = this.ComputeDirectoryDigest(stageDir, out stagedCount, out verifyErr);
         if (stagedDigest != digest) {
             Directory.DeleteRecursive(stageDir);
             error = "staged content digest mismatch (source modified during staging)";
@@ -170,7 +155,16 @@ public class ContentStore {
             Directory.CreateDirectory(parentShard);
         }
 
-        Pal.FileSystem.Move(stageDir, targetPath, false);
+        if (!ContentStore.MoveDirectoryWithRetry(stageDir, targetPath)) {
+            if (this.HasObject(digest)) {
+                Directory.DeleteRecursive(stageDir);
+                storedPath = targetPath;
+                return true;
+            }
+            Directory.DeleteRecursive(stageDir);
+            error = "failed to publish staged object to '" + targetPath + "'";
+            return false;
+        }
         if (!this.HasObject(digest)) {
             Directory.DeleteRecursive(stageDir);
             error = "failed to publish staged object to '" + targetPath + "'";
@@ -178,6 +172,77 @@ public class ContentStore {
         }
         storedPath = targetPath;
         return true;
+    }
+
+    private static string HashSortedFiles(string dirPath, List<string> relFiles, out string error) {
+        error = "";
+        Sha256 hasher = new Sha256();
+        hasher.UpdateString("zan-pkg-tree-v1\n");
+        for (int i = 0; i < relFiles.Count; i = i + 1) {
+            string rel = relFiles[i];
+            string full = Path.Combine(dirPath, rel);
+            byte[] content = null;
+            try {
+                content = File.ReadAllBytes(full);
+            } catch (IOException ex) {
+                error = "failed to read file '" + full + "' for hashing: " + ex.Message;
+                return "";
+            }
+            ContentStore.FeedFileEntry(hasher, rel, content);
+        }
+        return "sha256:" + hasher.FinalHex();
+    }
+
+    private static string StageAndHashSortedFiles(string sourceDir, string stageDir, List<string> relFiles, out string error) {
+        error = "";
+        Sha256 hasher = new Sha256();
+        hasher.UpdateString("zan-pkg-tree-v1\n");
+        HashSet<string> createdDirs = new HashSet<string>();
+        createdDirs.Add(stageDir);
+        for (int i = 0; i < relFiles.Count; i = i + 1) {
+            string rel = relFiles[i];
+            string srcFile = Path.Combine(sourceDir, rel);
+            string dstFile = Path.Combine(stageDir, rel);
+            string dstParent = Path.GetDirectoryName(dstFile);
+            if (dstParent != null && dstParent.Length > 0 && createdDirs.Add(dstParent)) {
+                if (!Directory.ExistsOnDisk(dstParent)) {
+                    Directory.CreateDirectory(dstParent);
+                }
+            }
+            byte[] content = null;
+            try {
+                content = File.ReadAllBytes(srcFile);
+                File.WriteAllBytes(dstFile, content);
+            } catch (IOException ex) {
+                error = "failed to stage file '" + srcFile + "': " + ex.Message;
+                return "";
+            }
+            ContentStore.FeedFileEntry(hasher, rel, content);
+        }
+        return "sha256:" + hasher.FinalHex();
+    }
+
+    private static void FeedFileEntry(Sha256 hasher, string rel, byte[] content) {
+        hasher.UpdateString("F ");
+        hasher.UpdateString(rel);
+        hasher.UpdateByte((byte)0);
+        hasher.UpdateString(Convert.ToString(content.Length));
+        hasher.UpdateByte((byte)0);
+        if (content.Length > 0) {
+            hasher.Update(content, 0, content.Length);
+        }
+        hasher.UpdateByte((byte)10);
+    }
+
+    private static bool MoveDirectoryWithRetry(string srcDir, string dstDir) {
+        for (int attempt = 0; attempt < 12; attempt = attempt + 1) {
+            Pal.FileSystem.Move(srcDir, dstDir, false);
+            if (Directory.ExistsOnDisk(dstDir)) {
+                return true;
+            }
+            Pal.Sleep(15 + attempt * 15);
+        }
+        return Directory.ExistsOnDisk(dstDir);
     }
 
     public static bool IsArchivePath(string path) {
@@ -299,8 +364,7 @@ public class ContentStore {
         if (Directory.ExistsOnDisk(destDir)) {
             Directory.DeleteRecursive(destDir);
         }
-        Pal.FileSystem.Move(stageDir, destDir, false);
-        if (!Directory.ExistsOnDisk(destDir)) {
+        if (!ContentStore.MoveDirectoryWithRetry(stageDir, destDir)) {
             Directory.DeleteRecursive(stageDir);
             error = "failed to materialize package '" + packageName + "' into '" + destDir + "'";
             return false;

@@ -36,6 +36,7 @@ public class DependencySolver {
     private bool includeDevDeps;
     private string rootName;
     private PackageRegistry registry;
+    private bool allowWorkspaceVersionFallback;
     private int steps;
     private int bestFailureDepth;
     private string bestError;
@@ -43,6 +44,17 @@ public class DependencySolver {
 
     public static ResolutionResult Solve(PackageManifest root, string rootDir,
                                          PackageRegistry registry, bool includeDev) {
+        return DependencySolver.SolveInternal(root, rootDir, registry, includeDev, false);
+    }
+
+    public static ResolutionResult SolveWithWorkspaceFallback(PackageManifest root, string rootDir,
+                                                              PackageRegistry registry, bool includeDev) {
+        return DependencySolver.SolveInternal(root, rootDir, registry, includeDev, true);
+    }
+
+    private static ResolutionResult SolveInternal(PackageManifest root, string rootDir,
+                                                  PackageRegistry registry, bool includeDev,
+                                                  bool workspaceFallback) {
         ResolutionResult res = new ResolutionResult();
         if (root == null) {
             res.ErrorMessage = "root manifest is null";
@@ -59,6 +71,7 @@ public class DependencySolver {
         solver.includeDevDeps = includeDev;
         solver.rootName = root.Name;
         solver.registry = registry != null ? registry : new PackageRegistry();
+        solver.allowWorkspaceVersionFallback = workspaceFallback;
         solver.steps = 0;
         solver.bestFailureDepth = -1;
         solver.bestError = "";
@@ -113,6 +126,17 @@ public class DependencySolver {
                     return false;
                 }
                 resolvedLocalDir = localRec.LocalDir;
+            } else if (spec.Source.Length > 0 && !RemoteRegistryClient.IsHttpUrl(spec.Source)) {
+                string candDir = Path.IsPathRooted(spec.Source)
+                    ? spec.Source
+                    : Path.Combine(baseDir != null && baseDir.Length > 0 ? baseDir : ".", spec.Source);
+                if (Directory.ExistsOnDisk(candDir)) {
+                    PackageRecord localRec = null;
+                    string loadErr = "";
+                    if (this.registry.RegisterLocalPath(spec.Name, baseDir, spec.Source, out localRec, out loadErr)) {
+                        resolvedLocalDir = localRec.LocalDir;
+                    }
+                }
             }
             worklist.Add(new ConstraintOrigin(spec.Name, spec.Constraint, rng, chain, spec.Path, resolvedLocalDir));
         }
@@ -159,7 +183,9 @@ public class DependencySolver {
 
         PackageRecord already = null;
         if (chosen.TryGetValue(pkg, out already)) {
-            bool ok = req.Range.Satisfies(already.Version)
+            bool verOk = req.Range.Satisfies(already.Version)
+                || (this.allowWorkspaceVersionFallback && already.FromWorkspace && already.Source.StartsWith("workspace:"));
+            bool ok = verOk
                 && (req.ResolvedLocalDir.Length == 0 || already.LocalDir == req.ResolvedLocalDir);
             if (ok) {
                 if (this.Backtrack(worklist, idx + 1, chosen, activeConstraints)) {
@@ -186,6 +212,21 @@ public class DependencySolver {
             PackageRecord cand = allCandidates[i];
             if (this.CandidateSatisfiesAll(cand, pkgConstraints)) {
                 matching.Add(cand);
+            }
+        }
+
+        if (matching.Count == 0 && this.allowWorkspaceVersionFallback) {
+            for (int i = 0; i < allCandidates.Count; i = i + 1) {
+                PackageRecord cand = allCandidates[i];
+                if (!cand.FromWorkspace) { continue; }
+                if (!this.CandidateSatisfiesLocalDir(cand, pkgConstraints)) { continue; }
+                PackageRecord wsRec = new PackageRecord(
+                    cand.Name, cand.Version, "workspace:" + cand.LocalDir, cand.LocalDir, cand.Integrity);
+                wsRec.FromWorkspace = true;
+                for (int d = 0; d < cand.Dependencies.Count; d = d + 1) {
+                    wsRec.Dependencies.Add(cand.Dependencies[d]);
+                }
+                matching.Add(wsRec);
             }
         }
 
@@ -246,6 +287,14 @@ public class DependencySolver {
         for (int i = 0; i < constraints.Count; i = i + 1) {
             ConstraintOrigin c = constraints[i];
             if (!c.Range.Satisfies(cand.Version)) { return false; }
+            if (c.ResolvedLocalDir.Length > 0 && cand.LocalDir != c.ResolvedLocalDir) { return false; }
+        }
+        return true;
+    }
+
+    private bool CandidateSatisfiesLocalDir(PackageRecord cand, List<ConstraintOrigin> constraints) {
+        for (int i = 0; i < constraints.Count; i = i + 1) {
+            ConstraintOrigin c = constraints[i];
             if (c.ResolvedLocalDir.Length > 0 && cand.LocalDir != c.ResolvedLocalDir) { return false; }
         }
         return true;

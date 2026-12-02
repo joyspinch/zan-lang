@@ -356,21 +356,59 @@ public class PackageManifest {
                 }
             }
         }
-        PackageManifest.ReadJsonDependencies(root.Get("dependencies"), false, m);
+        JsonValue depsVal = root.Get("dependencies");
+        if (depsVal == null) { depsVal = root.Get("deps"); }
+        PackageManifest.ReadJsonDependencies(depsVal, false, m);
         PackageManifest.ReadJsonDependencies(root.Get("devDependencies"), true, m);
         PackageManifest.ReadJsonDependencies(root.Get("dev_dependencies"), true, m);
         manifest = m;
         return true;
     }
 
-    private static void ReadJsonDependencies(JsonValue obj, bool isDev, PackageManifest m) {
-        if (obj == null || !obj.IsObject() || obj.ObjectEntries == null) { return; }
-        for (int i = 0; i < obj.ObjectEntries.Count; i = i + 1) {
-            JsonObjectEntry e = obj.ObjectEntries[i];
-            if (e.Key.Length > 0) {
-                m.SetDependency(DependencySpec.FromJsonValue(e.Key, e.Value, isDev));
+    private static void ReadJsonDependencies(JsonValue val, bool isDev, PackageManifest m) {
+        if (val == null) { return; }
+        if (val.IsObject() && val.ObjectEntries != null) {
+            for (int i = 0; i < val.ObjectEntries.Count; i = i + 1) {
+                JsonObjectEntry e = val.ObjectEntries[i];
+                if (e.Key.Length > 0) {
+                    m.SetDependency(DependencySpec.FromJsonValue(e.Key, e.Value, isDev));
+                }
+            }
+            return;
+        }
+        if (val.IsArray()) {
+            for (int i = 0; i < val.Count(); i = i + 1) {
+                JsonValue item = val.At(i);
+                if (item != null && item.IsString()) {
+                    DependencySpec spec = PackageManifest.ParseDepStringSpec(item.AsString(""), isDev);
+                    if (spec != null) {
+                        m.SetDependency(spec);
+                    }
+                }
             }
         }
+    }
+
+    public static DependencySpec ParseDepStringSpec(string raw, bool isDev) {
+        if (raw == null) { return null; }
+        string s = raw.Trim();
+        if (s.Length == 0) { return null; }
+        int i = 0;
+        while (i < s.Length) {
+            int c = s[i] & 255;
+            if (c == 32 || c == 9 || c == 64 || c == 61 || c == 94 || c == 126 || c == 62 || c == 60) {
+                break;
+            }
+            i = i + 1;
+        }
+        string name = s.Substring(0, i);
+        if (name.Length == 0) { return null; }
+        while (i < s.Length && ((s[i] & 255) == 32 || (s[i] & 255) == 9)) { i = i + 1; }
+        if (i < s.Length && (s[i] & 255) == 64) { i = i + 1; } // '@'
+        while (i < s.Length && ((s[i] & 255) == 32 || (s[i] & 255) == 9)) { i = i + 1; }
+        string constraint = i < s.Length ? s.Substring(i, s.Length - i).Trim() : "*";
+        if (constraint.Length == 0) { constraint = "*"; }
+        return new DependencySpec(name, constraint, "", "", isDev);
     }
 
     private static string ReadJsonString(JsonValue obj, string key) {
@@ -391,7 +429,9 @@ public class PackageManifest {
         PackageManifest m = new PackageManifest();
         string section = "package";
         bool collectingCapsArray = false;
+        bool collectingDepsArray = false;
         StringBuilder capsArrayBuf = new StringBuilder();
+        StringBuilder depsArrayBuf = new StringBuilder();
 
         string normalized = text.Replace("\r\n", "\n");
         List<string> lines = PackageManifest.SplitLines(normalized);
@@ -410,6 +450,20 @@ public class PackageManifest {
                         return false;
                     }
                     capsArrayBuf.Clear();
+                }
+                continue;
+            }
+
+            if (collectingDepsArray) {
+                depsArrayBuf.Append(" ");
+                depsArrayBuf.Append(line);
+                if (PackageManifest.ContainsUnquotedChar(line, 93)) { // ']'
+                    collectingDepsArray = false;
+                    if (!PackageManifest.AddDepStringArray(depsArrayBuf.ToString(), false, m, out error)) {
+                        error = "line " + Convert.ToString(lineNum) + ": " + error;
+                        return false;
+                    }
+                    depsArrayBuf.Clear();
                 }
                 continue;
             }
@@ -471,6 +525,30 @@ public class PackageManifest {
                     }
                     continue;
                 }
+                if (key == "deps" || key == "dependencies") {
+                    if (val.StartsWith("[")) {
+                        if (PackageManifest.ContainsUnquotedChar(val, 93)) {
+                            if (!PackageManifest.AddDepStringArray(val, false, m, out error)) {
+                                error = "line " + Convert.ToString(lineNum) + ": " + error;
+                                return false;
+                            }
+                        } else {
+                            collectingDepsArray = true;
+                            depsArrayBuf.Clear();
+                            depsArrayBuf.Append(val);
+                        }
+                        continue;
+                    }
+                }
+                if (key == "subsystem") {
+                    string subVal = "";
+                    if (!PackageManifest.ParseLeadingTomlString(val, out subVal, out error)) {
+                        error = "line " + Convert.ToString(lineNum) + ": " + error;
+                        return false;
+                    }
+                    m.Subsystem = subVal;
+                    continue;
+                }
                 string strVal = "";
                 if (!PackageManifest.ParseTomlString(val, out strVal, out error)) {
                     error = "line " + Convert.ToString(lineNum) + ": " + error;
@@ -482,7 +560,6 @@ public class PackageManifest {
                 else if (key == "author") { m.Author = strVal; }
                 else if (key == "entry") { m.Entry = strVal; }
                 else if (key == "license") { m.License = strVal; }
-                else if (key == "subsystem") { m.Subsystem = strVal; }
                 else if (key == "catalog") { m.Catalog = strVal; }
                 else if (key == "plugin_id") { m.PluginId = strVal; }
                 else if (key == "generator") { m.Generator = strVal; }
@@ -505,7 +582,51 @@ public class PackageManifest {
             error = "unterminated capabilities array";
             return false;
         }
+        if (collectingDepsArray) {
+            error = "unterminated dependencies array";
+            return false;
+        }
         manifest = m;
+        return true;
+    }
+
+    private static bool AddDepStringArray(string raw, bool isDev, PackageManifest m, out string error) {
+        List<string> items = new List<string>();
+        if (!PackageManifest.ParseStringArray(raw, items, out error)) {
+            return false;
+        }
+        for (int i = 0; i < items.Count; i = i + 1) {
+            DependencySpec spec = PackageManifest.ParseDepStringSpec(items[i], isDev);
+            if (spec != null) {
+                m.SetDependency(spec);
+            }
+        }
+        return true;
+    }
+
+    private static bool ParseLeadingTomlString(string raw, out string result, out string error) {
+        result = "";
+        error = "";
+        if (raw == null) { return true; }
+        string s = raw.Trim();
+        if (s.Length == 0) { return true; }
+        int first = s[0] & 255;
+        if (first == 34) { // '"'
+            int i = 1;
+            while (i < s.Length) {
+                int c = s[i] & 255;
+                if (c == 92 && i + 1 < s.Length) { i = i + 2; continue; }
+                if (c == 34) {
+                    return PackageManifest.ParseTomlString(s.Substring(0, i + 1), out result, out error);
+                }
+                i = i + 1;
+            }
+            error = "unterminated double-quoted string";
+            return false;
+        }
+        int sp = 0;
+        while (sp < s.Length && (s[sp] & 255) != 32 && (s[sp] & 255) != 9) { sp = sp + 1; }
+        result = s.Substring(0, sp);
         return true;
     }
 

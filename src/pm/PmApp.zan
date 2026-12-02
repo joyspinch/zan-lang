@@ -118,10 +118,12 @@ public class PmApp {
         if (opts.Command == "add") { return PmApp.CmdAdd(opts); }
         if (opts.Command == "remove") { return PmApp.CmdRemove(opts); }
         if (opts.Command == "install" || opts.Command == "restore") { return PmApp.CmdInstall(opts, false); }
+        if (opts.Command == "update") { opts.Update = true; return PmApp.CmdInstall(opts, false); }
         if (opts.Command == "lock") { return PmApp.CmdInstall(opts, true); }
         if (opts.Command == "list") { return PmApp.CmdList(opts); }
         if (opts.Command == "tree") { return PmApp.CmdTree(opts); }
         if (opts.Command == "verify" || opts.Command == "check") { return PmApp.CmdVerify(opts); }
+        if (opts.Command == "publish") { return PmApp.CmdPublish(opts); }
         if (opts.Command == "pack") { return PmApp.CmdPack(opts); }
         if (opts.Command == "clean") { return PmApp.CmdClean(opts); }
 
@@ -139,11 +141,13 @@ public class PmApp {
         Console.WriteLine("  init [name] [version]    Initialize a new package manifest (zan.pkg or zan.json)");
         Console.WriteLine("  add <name> [constraint]  Add or update a dependency in the manifest");
         Console.WriteLine("  remove <name>            Remove a dependency from the manifest");
-        Console.WriteLine("  install                  Resolve, store, materialize packages, and write zan.lock");
+        Console.WriteLine("  install / restore        Resolve, store, materialize packages, and write zan.lock");
+        Console.WriteLine("  update                   Re-solve dependencies ignoring zan.lock and materialize");
         Console.WriteLine("  lock                     Resolve dependencies and write zan.lock");
         Console.WriteLine("  list                     Display package metadata and declared dependencies");
         Console.WriteLine("  tree                     Display resolved dependency graph as a tree");
-        Console.WriteLine("  verify                   Verify manifest, zan.lock, and SHA-256 package integrity");
+        Console.WriteLine("  verify / check           Verify manifest, zan.lock, and SHA-256 package integrity");
+        Console.WriteLine("  publish                  Validate package metadata and compute release checksum");
         Console.WriteLine("  pack                     Pack project into <name>-<version>.tar.gz (or .zip via -o) with SHA-256");
         Console.WriteLine("  clean                    Remove local .zan-packages cache and stale staging dirs");
         Console.WriteLine("  help                     Display this help message");
@@ -285,6 +289,10 @@ public class PmApp {
         }
         registry.DiscoverDirectory(Path.Combine(opts.ProjectDir, "packages"));
         registry.DiscoverDirectory(Path.Combine(opts.ProjectDir, ".zan-packages"));
+        if (opts.RegistryPath.Length == 0) {
+            registry.DiscoverGlobalLegacyPackages();
+            registry.DiscoverWorkspaceAncestors(opts.ProjectDir, 8);
+        }
         registry.DiscoverContentStore(store);
         return registry;
     }
@@ -305,6 +313,7 @@ public class PmApp {
     private static bool LockSatisfiesSpec(DependencySpec spec, Lockfile lockfile) {
         LockedPackage lp = lockfile.FindPackage(spec.Name);
         if (lp == null) { return false; }
+        if (lp.Source.StartsWith("workspace:")) { return true; }
         VersionRange range = null;
         if (!VersionRange.TryParse(spec.Constraint, out range)) { return false; }
         return range.SatisfiesString(lp.Version);
@@ -364,6 +373,12 @@ public class PmApp {
         }
 
         ResolutionResult solved = DependencySolver.Solve(manifest, opts.ProjectDir, registry, opts.IsDev);
+        if (!solved.Success && opts.RegistryPath.Length == 0 && !opts.Frozen) {
+            ResolutionResult wsSolved = DependencySolver.SolveWithWorkspaceFallback(manifest, opts.ProjectDir, registry, opts.IsDev);
+            if (wsSolved.Success) {
+                solved = wsSolved;
+            }
+        }
         if (!solved.Success) {
             Console.ErrorWriteLine("error: " + solved.ErrorMessage);
             for (int i = 0; i < solved.ConflictTrace.Count; i = i + 1) {
@@ -633,11 +648,13 @@ public class PmApp {
                 allOk = false;
                 continue;
             }
-            VersionRange rng = null;
-            if (!VersionRange.TryParse(dep.Constraint, out rng) || !rng.SatisfiesString(lp.Version)) {
-                Console.ErrorWriteLine("error: locked version '" + lp.Version + "' for '" + dep.Name
-                    + "' does not satisfy manifest constraint '" + dep.Constraint + "'");
-                allOk = false;
+            if (!lp.Source.StartsWith("workspace:")) {
+                VersionRange rng = null;
+                if (!VersionRange.TryParse(dep.Constraint, out rng) || !rng.SatisfiesString(lp.Version)) {
+                    Console.ErrorWriteLine("error: locked version '" + lp.Version + "' for '" + dep.Name
+                        + "' does not satisfy manifest constraint '" + dep.Constraint + "'");
+                    allOk = false;
+                }
             }
         }
 
@@ -673,6 +690,38 @@ public class PmApp {
         }
         Console.WriteLine("Verification passed for '" + manifest.Name + "' ("
             + Convert.ToString(lockfile.Packages.Count) + " locked package(s)).");
+        return 0;
+    }
+
+    private static int CmdPublish(PmOptions opts) {
+        string manifestPath = PackageManifest.ResolveManifestPath(opts.ProjectDir);
+        PackageManifest manifest = null;
+        string err = "";
+        if (!PackageManifest.TryLoadFile(manifestPath, out manifest, out err)) {
+            Console.ErrorWriteLine("error: " + err);
+            return 1;
+        }
+        if (!manifest.Validate(out err)) {
+            Console.ErrorWriteLine("error: " + err);
+            return 1;
+        }
+
+        string shaHex = "";
+        try {
+            byte[] raw = File.ReadAllBytes(manifestPath);
+            shaHex = Sha256.HashBytes(raw);
+        } catch (IOException ex) {
+            Console.ErrorWriteLine("error: failed to read manifest '" + manifestPath + "': " + ex.Message);
+            return 1;
+        }
+
+        Console.WriteLine("Package publish check passed:");
+        Console.WriteLine("  Name:     " + manifest.Name);
+        Console.WriteLine("  Version:  " + manifest.Version);
+        if (shaHex.Length > 0) {
+            Console.WriteLine("  Checksum: " + shaHex);
+        }
+        Console.WriteLine("Package is ready for publication.");
         return 0;
     }
 
