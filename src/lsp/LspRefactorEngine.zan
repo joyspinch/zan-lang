@@ -30,9 +30,11 @@ public class LspRefactorEngine {
 
         int offset = DocumentStore.PositionToOffsetInText(sf.Text, sf.LineStarts, line, character);
         List<int> chain = analyzer.FindNodeChainAtOffset(snap, fileId, offset);
-        if (chain.Count == 0) { return arr; }
-
-        int targetSymId = analyzer.ResolveSymbolFromChain(snap, fileId, chain);
+        int targetSymId = chain.Count > 0 ? analyzer.ResolveSymbolFromChain(snap, fileId, chain) : 0;
+        if (targetSymId <= 0 && offset > 0 && offset <= sf.Text.Length && LspAnalyzer.IsIdentChar(sf.Text[offset - 1] & 255)) {
+            chain = analyzer.FindNodeChainAtOffset(snap, fileId, offset - 1);
+            targetSymId = chain.Count > 0 ? analyzer.ResolveSymbolFromChain(snap, fileId, chain) : 0;
+        }
         if (targetSymId <= 0) { return arr; }
 
         List<SourceSpan> spans = LspRefactorEngine.CollectSymbolLocations(
@@ -102,7 +104,7 @@ public class LspRefactorEngine {
             return null;
         }
         if (!LspRefactorEngine.IsValidIdentifier(newName)) {
-            return null;
+            return LspRefactorEngine.MakeRenameError(-32602, "invalid replacement identifier '" + newName + "'");
         }
         int fileId = snap.GetFileId(uri);
         if (fileId < 0) { return null; }
@@ -112,8 +114,11 @@ public class LspRefactorEngine {
         int offset = DocumentStore.PositionToOffsetInText(sf.Text, sf.LineStarts, line, character);
         SourceSpan cursorSpan = SourceSpan.Invalid();
         int targetSymId = LspRefactorEngine.ResolveRenameTarget(analyzer, snap, fileId, sf, offset, out cursorSpan);
+        if (targetSymId <= 0 && offset > 0 && offset <= sf.Text.Length && LspAnalyzer.IsIdentChar(sf.Text[offset - 1] & 255)) {
+            targetSymId = LspRefactorEngine.ResolveRenameTarget(analyzer, snap, fileId, sf, offset - 1, out cursorSpan);
+        }
         if (targetSymId <= 0) {
-            return null;
+            return LspRefactorEngine.RenameUnresolvedFallback(snap, fileId, sf, uri, offset, newName);
         }
 
         Symbol targetSym = snap.Sema.Symbols.GetSymbol(targetSymId);
@@ -126,6 +131,11 @@ public class LspRefactorEngine {
             true,
             includeCtorDtor
         );
+
+        string conflictMsg = LspRefactorEngine.CheckRenameCaptureConflict(analyzer, snap, targetSymId, newName, spans);
+        if (conflictMsg.Length > 0) {
+            return LspRefactorEngine.MakeRenameError(-32602, conflictMsg);
+        }
 
         Dictionary<string, List<SourceSpan>> byUri = new Dictionary<string, List<SourceSpan>>();
         List<string> uriOrder = new List<string>();
@@ -161,6 +171,175 @@ public class LspRefactorEngine {
         JsonValue workspaceEdit = JsonValue.Object();
         workspaceEdit.Set("changes", changes);
         return workspaceEdit;
+    }
+
+    private static JsonValue MakeRenameError(int code, string message) {
+        JsonValue err = JsonValue.Object();
+        err.SetInt("lspErrorCode", code);
+        err.SetString("lspErrorMessage", message);
+        return err;
+    }
+
+    private static JsonValue RenameUnresolvedFallback(
+        WorkspaceSnapshot snap,
+        int fileId,
+        SourceFile sf,
+        string uri,
+        int offset,
+        string newName
+    ) {
+        if (sf == null || sf.Text == null || sf.Text.Length == 0) { return null; }
+        int probe = offset;
+        if (probe >= sf.Text.Length || !LspAnalyzer.IsIdentChar(sf.Text[probe] & 255)) {
+            if (probe > 0 && LspAnalyzer.IsIdentChar(sf.Text[probe - 1] & 255)) {
+                probe = probe - 1;
+            } else {
+                return null;
+            }
+        }
+        int start = probe;
+        while (start > 0 && LspAnalyzer.IsIdentChar(sf.Text[start - 1] & 255)) {
+            start = start - 1;
+        }
+        int end = probe + 1;
+        while (end < sf.Text.Length && LspAnalyzer.IsIdentChar(sf.Text[end] & 255)) {
+            end = end + 1;
+        }
+        string word = sf.Text.Substring(start, end - start);
+        if (word.Length == 0 || word == "value" || !LspRefactorEngine.IsValidIdentifier(word)) {
+            return null;
+        }
+
+        // Only allow unresolved fallback if the AST has an Ident node at this span (not inside string/comment).
+        int nodeCount = snap.Arena.NodeCount();
+        List<SourceSpan> matched = new List<SourceSpan>();
+        HashSet<string> seen = new HashSet<string>();
+        bool cursorOnIdent = false;
+        for (int nid = 0; nid < nodeCount; nid = nid + 1) {
+            AstNode n = snap.Arena.GetNode(nid);
+            if (n.Kind != AstKind.Ident || !n.Span.IsValid() || n.Span.FileId != fileId) { continue; }
+            if (n.NameId <= 0 || snap.Interner.Get(n.NameId) != word) { continue; }
+            if (snap.Sema.GetNodeSymbol(nid) > 0) { continue; }
+            if (n.Span.Start == start && n.Span.End() == end) {
+                cursorOnIdent = true;
+            }
+            LspRefactorEngine.TryAddSpan(snap, n.Span, word, seen, matched);
+        }
+        if (!cursorOnIdent || matched.Count == 0) { return null; }
+
+        LspRefactorEngine.SortSpans(matched);
+        JsonValue edits = JsonValue.Array();
+        for (int i = 0; i < matched.Count; i = i + 1) {
+            JsonValue edit = JsonValue.Object();
+            edit.Set("range", snap.SpanToRange(matched[i]).ToJson());
+            edit.SetString("newText", newName);
+            edits.Add(edit);
+        }
+        JsonValue changes = JsonValue.Object();
+        changes.Set(uri, edits);
+        JsonValue workspaceEdit = JsonValue.Object();
+        workspaceEdit.Set("changes", changes);
+        return workspaceEdit;
+    }
+
+    private static string CheckRenameCaptureConflict(
+        LspAnalyzer analyzer,
+        WorkspaceSnapshot snap,
+        int targetSymId,
+        string newName,
+        List<SourceSpan> occurrences
+    ) {
+        Symbol targetSym = snap.Sema.Symbols.GetSymbol(targetSymId);
+        if (!targetSym.IsValid()) { return ""; }
+        string oldName = snap.Interner.Get(targetSym.NameId);
+        if (oldName == newName) { return ""; }
+
+        int newNameId = snap.Interner.Intern(newName);
+        int symCount = snap.Sema.Symbols.SymbolCount();
+        int nodeCount = snap.Arena.NodeCount();
+
+        // Member rename (Field / Property / Method): check if any unqualified Ident reference to targetSym
+        // lies inside the scope of a local or parameter named `newName` (which would capture the member use).
+        if (targetSym.Kind == SymbolKind.Field || targetSym.Kind == SymbolKind.Property || targetSym.Kind == SymbolKind.Method) {
+            for (int nid = 0; nid < nodeCount; nid = nid + 1) {
+                AstNode n = snap.Arena.GetNode(nid);
+                if (n.Kind != AstKind.Ident || !n.Span.IsValid()) { continue; }
+                if (snap.Sema.GetNodeSymbol(nid) != targetSymId) { continue; }
+                int useFileId = n.Span.FileId;
+                for (int sid = 1; sid < symCount; sid = sid + 1) {
+                    Symbol other = snap.Sema.Symbols.GetSymbol(sid);
+                    if (!other.IsValid() || other.NameId != newNameId) { continue; }
+                    if (other.Kind != SymbolKind.Local && other.Kind != SymbolKind.Param) { continue; }
+                    if (other.AstNodeId < 0 || other.AstNodeId >= nodeCount) { continue; }
+                    AstNode otherDecl = snap.Arena.GetNode(other.AstNodeId);
+                    if (!otherDecl.Span.IsValid() || otherDecl.Span.FileId != useFileId) { continue; }
+                    SourceSpan otherScope = analyzer.FindEnclosingScopeSpan(snap, useFileId, other.AstNodeId);
+                    if (otherScope.IsValid() && n.Span.Start >= otherScope.Start && n.Span.End() <= otherScope.End()) {
+                        return "rename to '" + newName + "' would be captured by local or parameter";
+                    }
+                }
+            }
+            return "";
+        }
+
+        if (targetSym.Kind != SymbolKind.Local && targetSym.Kind != SymbolKind.Param) {
+            return "";
+        }
+        if (targetSym.AstNodeId < 0 || targetSym.AstNodeId >= nodeCount) {
+            return "";
+        }
+        AstNode targetDecl = snap.Arena.GetNode(targetSym.AstNodeId);
+        if (!targetDecl.Span.IsValid()) { return ""; }
+        int targetFileId = targetDecl.Span.FileId;
+        SourceSpan targetScope = analyzer.FindEnclosingScopeSpan(snap, targetFileId, targetSym.AstNodeId);
+        if (!targetScope.IsValid()) { return ""; }
+
+        // Check A: Would another declaration of `newName` (nested local, lambda param, sibling local/param)
+        // capture any renamed occurrence of `targetSym` or collide in the same scope?
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            if (sid == targetSymId) { continue; }
+            Symbol other = snap.Sema.Symbols.GetSymbol(sid);
+            if (!other.IsValid() || other.NameId != newNameId) { continue; }
+            if (other.Kind != SymbolKind.Local && other.Kind != SymbolKind.Param) { continue; }
+            if (other.AstNodeId < 0 || other.AstNodeId >= nodeCount) { continue; }
+            AstNode otherDecl = snap.Arena.GetNode(other.AstNodeId);
+            if (!otherDecl.Span.IsValid() || otherDecl.Span.FileId != targetFileId) { continue; }
+
+            SourceSpan otherScope = analyzer.FindEnclosingScopeSpan(snap, targetFileId, other.AstNodeId);
+            if (!otherScope.IsValid()) { continue; }
+
+            // Same scope redeclaration collision.
+            if (otherScope.Start == targetScope.Start && otherScope.End() == targetScope.End()) {
+                return "rename to '" + newName + "' collides with existing symbol in the same scope";
+            }
+
+            // Inner scope declaration of `newName` capturing a renamed occurrence of `targetSym`.
+            if (otherScope.Start >= targetScope.Start && otherScope.End() <= targetScope.End()) {
+                for (int i = 0; i < occurrences.Count; i = i + 1) {
+                    SourceSpan occ = occurrences[i];
+                    if (occ.FileId != targetFileId) { continue; }
+                    if (occ.Start >= otherScope.Start && occ.End() <= otherScope.End()) {
+                        return "rename to '" + newName + "' would be captured by inner declaration";
+                    }
+                }
+            }
+        }
+
+        // Check B: Would our renamed declaration of `newName` capture any pre-existing unqualified
+        // reference to another symbol named `newName` (outer local, param, or enclosing type field/member)?
+        for (int nid = 0; nid < nodeCount; nid = nid + 1) {
+            AstNode n = snap.Arena.GetNode(nid);
+            if (n.Kind != AstKind.Ident || !n.Span.IsValid() || n.Span.FileId != targetFileId) { continue; }
+            if (n.NameId != newNameId) { continue; }
+            if (n.Span.Start < targetScope.Start || n.Span.End() > targetScope.End()) { continue; }
+
+            int refSym = snap.Sema.GetNodeSymbol(nid);
+            if (refSym > 0 && refSym != targetSymId) {
+                return "rename to '" + newName + "' would capture pre-existing reference";
+            }
+        }
+
+        return "";
     }
 
     // ---- Symbol Location Collector ----

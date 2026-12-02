@@ -1,34 +1,16 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using Zan.Common;
 using Zan.Compiler.Base;
 
 namespace Zan.Lsp;
 
 // Pure-Zan Language Server Protocol (LSP 3.17) server backed by Zan.Common.JsonRpc,
-// DocumentStore, and LspAnalyzer. Supports both stdio Content-Length framing and
+// DocumentStore, and LspAnalyzer. Supports stdio pipes, loopback TCP (--port),
+// background debounced diagnostics + manifest polling, $/cancelRequest, and
 // deterministic in-process testing via HandleRawMessage + Outbox.
 public class LspServer {
-    #if WINDOWS
-    [DllImport("crt", EntryPoint = "_setmode")]
-    private static extern int SetStreamMode(int fd, int mode);
-    [DllImport("crt", EntryPoint = "_fdopen")]
-    private static extern nint OpenStream(int fd, string mode);
-    [DllImport("crt", EntryPoint = "_read")]
-    private static extern int ReadFd(int fd, nint buf, int count);
-    #else
-    [DllImport("crt", EntryPoint = "fdopen")]
-    private static extern nint OpenStream(int fd, string mode);
-    [DllImport("crt", EntryPoint = "read")]
-    private static extern nint ReadFd(int fd, nint buf, nint count);
-    #endif
-    [DllImport("crt", EntryPoint = "fputs")]
-    private static extern int WriteStream(string text, nint stream);
-    [DllImport("crt", EntryPoint = "fflush")]
-    private static extern int FlushStream(nint stream);
-    [DllImport("crt", EntryPoint = "fclose")]
-    private static extern int CloseStream(nint stream);
-
     public DocumentStore Store;
     public LspAnalyzer Analyzer;
     public WorkspaceSnapshot Snapshot;
@@ -38,8 +20,25 @@ public class LspServer {
     public string RootPath;
     public List<string> Outbox;
 
-    private RpcDispatcher dispatcher;
-    private nint outputStream;
+    private LspTransport transport;
+    private bool asyncMode;
+    private string snapshotProjectKey;
+    private long snapshotStoreRev;
+    private int lastErrorCode;
+    private string lastErrorMessage;
+
+    private Mutex stateLock;
+    private Mutex queueLock;
+    private Semaphore queueSem;
+    private Semaphore diagSem;
+    private List<string> inboundQueue;
+    private Dictionary<string, bool> cancelledIds;
+    private string activeRequestIdKey;
+    private AtomicInt stopping;
+    private AtomicInt workerDone;
+    private AtomicInt diagDone;
+    private LspAnalyzer diagAnalyzer;
+    private long lastManifestPollMs;
 
     public LspServer() {
         this.Store = new DocumentStore();
@@ -50,55 +49,44 @@ public class LspServer {
         this.ExitRequested = false;
         this.RootPath = "";
         this.Outbox = new List<string>();
-        this.dispatcher = new RpcDispatcher();
-        this.outputStream = 0;
-        this.RegisterHandlers();
-    }
+        this.transport = null;
+        this.asyncMode = false;
+        this.snapshotProjectKey = "";
+        this.snapshotStoreRev = -1;
+        this.lastErrorCode = 0;
+        this.lastErrorMessage = "";
 
-    private void RegisterHandlers() {
-        this.dispatcher.RegisterRequest("initialize", this.HandleInitialize);
-        this.dispatcher.RegisterRequest("shutdown", this.HandleShutdown);
-        this.dispatcher.RegisterRequest("textDocument/hover", this.HandleHover);
-        this.dispatcher.RegisterRequest("textDocument/definition", this.HandleDefinition);
-        this.dispatcher.RegisterRequest("textDocument/references", this.HandleReferences);
-        this.dispatcher.RegisterRequest("textDocument/prepareRename", this.HandlePrepareRename);
-        this.dispatcher.RegisterRequest("textDocument/rename", this.HandleRename);
-        this.dispatcher.RegisterRequest("textDocument/signatureHelp", this.HandleSignatureHelp);
-        this.dispatcher.RegisterRequest("textDocument/documentSymbol", this.HandleDocumentSymbol);
-        this.dispatcher.RegisterRequest("textDocument/completion", this.HandleCompletion);
-        this.dispatcher.RegisterRequest("textDocument/codeAction", this.HandleCodeAction);
-        this.dispatcher.RegisterRequest("textDocument/inlayHint", this.HandleInlayHint);
-        this.dispatcher.RegisterRequest("textDocument/semanticTokens/full", this.HandleSemanticTokensFull);
-        this.dispatcher.RegisterRequest("workspace/symbol", this.HandleWorkspaceSymbol);
-        this.dispatcher.RegisterRequest("textDocument/formatting", this.HandleFormatting);
-
-        this.dispatcher.RegisterNotification("initialized", this.HandleInitialized);
-        this.dispatcher.RegisterNotification("exit", this.HandleExit);
-        this.dispatcher.RegisterNotification("textDocument/didOpen", this.HandleDidOpen);
-        this.dispatcher.RegisterNotification("textDocument/didChange", this.HandleDidChange);
-        this.dispatcher.RegisterNotification("textDocument/didSave", this.HandleDidSave);
-        this.dispatcher.RegisterNotification("textDocument/didClose", this.HandleDidClose);
-        this.dispatcher.RegisterNotification("$/cancelRequest", this.HandleIgnoreNotification);
-        this.dispatcher.RegisterNotification("$/setTrace", this.HandleIgnoreNotification);
+        this.stateLock = new Mutex();
+        this.queueLock = new Mutex();
+        this.queueSem = new Semaphore(0, 100000);
+        this.diagSem = new Semaphore(0, 100000);
+        this.inboundQueue = new List<string>();
+        this.cancelledIds = new Dictionary<string, bool>();
+        this.activeRequestIdKey = "";
+        this.stopping = new AtomicInt(0);
+        this.workerDone = new AtomicInt(1);
+        this.diagDone = new AtomicInt(1);
+        this.diagAnalyzer = new LspAnalyzer();
+        this.lastManifestPollMs = 0;
     }
 
     public void SetWorkspaceRoot(string rootPath) {
         if (rootPath == null || rootPath.Length == 0) { return; }
         this.RootPath = rootPath;
         this.Analyzer.SetWorkspaceRoot(rootPath);
+        this.diagAnalyzer.SetWorkspaceRoot(rootPath);
+        this.InvalidateSnapshot();
     }
 
-    // Processes one raw JSON-RPC 2.0 message string.
+    // Processes one raw JSON-RPC 2.0 message string synchronously.
     // Returns the serialized JSON response for requests (or parse/protocol errors), or null for notifications.
-    // Any triggered server notifications (e.g. publishDiagnostics) are recorded in Outbox and written to stdout if active.
     public string HandleRawMessage(string jsonPayload) {
-        JsonValue resp = this.dispatcher.Dispatch(jsonPayload);
-        if (resp != null) {
-            string respText = resp.ToJson();
-            this.EmitRawJson(respText);
-            return respText;
+        this.stateLock.WaitOne();
+        try {
+            return this.DispatchPayloadLocked(jsonPayload);
+        } finally {
+            this.stateLock.ReleaseMutex();
         }
-        return null;
     }
 
     public void ClearOutbox() {
@@ -109,11 +97,51 @@ public class LspServer {
 
     public void Reanalyze() {
         this.Snapshot = this.Analyzer.AnalyzeWorkspace(this.Store);
+        this.snapshotProjectKey = "*";
+        this.snapshotStoreRev = this.Store.CurrentRevision();
     }
 
-    private void EnsureSnapshot() {
-        if (this.Snapshot == null) {
-            this.Reanalyze();
+    private void InvalidateSnapshot() {
+        this.Snapshot = null;
+        this.snapshotProjectKey = "";
+        this.snapshotStoreRev = -1;
+    }
+
+    private void EnsureSnapshotForUri(string uri) {
+        long curRev = this.Store.CurrentRevision();
+        string projKey = "*";
+        if (uri != null && uri.Length > 0) {
+            LspDocument doc = this.Store.Get(uri);
+            string dp = (doc != null && doc.FilePath.Length > 0) ? doc.FilePath : DocumentStore.UriToPath(uri);
+            string projRoot = this.Analyzer.ProjectScope.FindProjectRoot(dp, this.Analyzer.WorkspaceRoot);
+            projKey = "P:" + LspProjectScope.CompareKey(projRoot);
+        }
+        if (this.Snapshot != null && this.snapshotStoreRev == curRev && this.snapshotProjectKey == projKey) {
+            return;
+        }
+        if (uri != null && uri.Length > 0) {
+            this.Snapshot = this.Analyzer.AnalyzeDocumentProject(this.Store, uri);
+        } else {
+            this.Snapshot = this.Analyzer.AnalyzeWorkspace(this.Store);
+        }
+        if (this.Snapshot != null) {
+            this.snapshotProjectKey = projKey;
+            this.snapshotStoreRev = curRev;
+        } else {
+            this.snapshotProjectKey = "";
+            this.snapshotStoreRev = -1;
+        }
+    }
+
+    private void EnsureWorkspaceSnapshot() {
+        long curRev = this.Store.CurrentRevision();
+        if (this.Snapshot != null && this.snapshotStoreRev == curRev && this.snapshotProjectKey == "*") {
+            return;
+        }
+        this.Snapshot = this.Analyzer.AnalyzeWorkspace(this.Store);
+        if (this.Snapshot != null) {
+            this.snapshotProjectKey = "*";
+            this.snapshotStoreRev = curRev;
         }
     }
 
@@ -122,10 +150,8 @@ public class LspServer {
         if (this.Outbox != null) {
             this.Outbox.Add(jsonText);
         }
-        if (this.outputStream != 0) {
-            string framed = RpcFramer.EncodeMessage(jsonText);
-            LspServer.WriteStream(framed, this.outputStream);
-            LspServer.FlushStream(this.outputStream);
+        if (this.transport != null) {
+            this.transport.WriteJson(jsonText);
         }
     }
 
@@ -134,22 +160,204 @@ public class LspServer {
         this.EmitRawJson(msg.ToJson());
     }
 
-    private void PublishDiagnostics(string uri) {
+    private void PublishDiagnosticsForDoc(WorkspaceSnapshot snap, LspAnalyzer analyzer, string uri, int version) {
         if (uri == null || uri.Length == 0) { return; }
-        JsonValue diags = this.Snapshot != null
-            ? this.Analyzer.GetDiagnosticsJson(this.Snapshot, uri)
+        JsonValue diags = snap != null
+            ? analyzer.GetDiagnosticsJson(snap, uri)
             : JsonValue.Array();
 
         JsonValue p = JsonValue.Object();
         p.SetString("uri", uri);
+        p.SetInt("version", version);
         p.Set("diagnostics", diags);
         this.SendNotification("textDocument/publishDiagnostics", p);
     }
 
-    private void PublishDiagnosticsForAllOpen() {
+    private void PublishDiagnosticsSync(string targetUri) {
         List<LspDocument> docs = this.Store.AllDocuments();
         for (int i = 0; i < docs.Count; i = i + 1) {
-            this.PublishDiagnostics(docs[i].Uri);
+            LspDocument d = docs[i];
+            WorkspaceSnapshot snap = this.Analyzer.AnalyzeDiagnosticsForUri(this.Store, d.Uri);
+            this.PublishDiagnosticsForDoc(snap, this.Analyzer, d.Uri, d.Version);
+        }
+    }
+
+    // ---- Core JSON-RPC Dispatch ----
+
+    private string DispatchPayloadLocked(string jsonPayload) {
+        if (jsonPayload == null || jsonPayload.Length == 0) { return null; }
+        JsonParseResult parsed = JsonParser.Parse(jsonPayload, jsonPayload.Length);
+        if (!parsed.Ok || parsed.Value == null || !parsed.Value.IsObject()) {
+            JsonValue errResp = RpcDispatcher.MakeError(JsonValue.Null(), -32700, "Parse error: " + parsed.ErrorMessage);
+            string errText = errResp.ToJson();
+            this.EmitRawJson(errText);
+            return errText;
+        }
+        JsonValue msg = parsed.Value;
+
+        string method = LspServer.GetStringField(msg, "method");
+        if (method.Length == 0) {
+            JsonValue idVal = msg.Get("id");
+            if (idVal != null && !idVal.IsNull()) {
+                JsonValue errResp = RpcDispatcher.MakeError(idVal, -32600, "Invalid Request: missing method");
+                string errText = errResp.ToJson();
+                this.EmitRawJson(errText);
+                return errText;
+            }
+            return null;
+        }
+
+        JsonValue id = msg.Get("id");
+        JsonValue parameters = msg.Get("params");
+
+        bool isKnownNotif = LspServer.IsNotificationMethod(method);
+        bool hasValidRequestId = id != null && !id.IsNull();
+        if (hasValidRequestId && isKnownNotif && id.IsNumber() && id.AsInt(0) < 0) {
+            // Compatibility with clients/tests that send notifications with synthetic negative id (-1).
+            hasValidRequestId = false;
+        }
+
+        if (!hasValidRequestId) {
+            this.DispatchNotificationLocked(method, parameters);
+            return null;
+        }
+
+        string idKey = LspServer.FormatIdKey(id);
+        if (this.BeginRequestCancelCheck(idKey)) {
+            JsonValue cancelResp = RpcDispatcher.MakeError(id, -32800, "Request cancelled");
+            string cancelText = cancelResp.ToJson();
+            this.EmitRawJson(cancelText);
+            return cancelText;
+        }
+
+        this.lastErrorCode = 0;
+        this.lastErrorMessage = "";
+        bool handled = false;
+        JsonValue result = this.DispatchRequestLocked(method, parameters, out handled);
+
+        bool wasCancelled = this.EndRequestCancelCheck(idKey);
+        if (wasCancelled) {
+            JsonValue cancelResp = RpcDispatcher.MakeError(id, -32800, "Request cancelled");
+            string cancelText = cancelResp.ToJson();
+            this.EmitRawJson(cancelText);
+            return cancelText;
+        }
+
+        JsonValue resp = null;
+        if (!handled) {
+            resp = RpcDispatcher.MakeError(id, -32601, "Method not found: " + method);
+        } else if (this.lastErrorCode != 0) {
+            resp = RpcDispatcher.MakeError(id, this.lastErrorCode, this.lastErrorMessage);
+        } else {
+            resp = RpcDispatcher.MakeResponse(id, result != null ? result : JsonValue.Null());
+        }
+
+        string respText = resp.ToJson();
+        this.EmitRawJson(respText);
+        return respText;
+    }
+
+    private static bool IsNotificationMethod(string method) {
+        return method == "initialized"
+            || method == "exit"
+            || method == "textDocument/didOpen"
+            || method == "textDocument/didChange"
+            || method == "textDocument/didSave"
+            || method == "textDocument/didClose"
+            || method == "$/cancelRequest"
+            || method == "$/setTrace";
+    }
+
+    private void DispatchNotificationLocked(string method, JsonValue parameters) {
+        if (method == "initialized") { this.HandleInitialized(parameters); }
+        else if (method == "exit") { this.HandleExit(parameters); }
+        else if (method == "textDocument/didOpen") { this.HandleDidOpen(parameters); }
+        else if (method == "textDocument/didChange") { this.HandleDidChange(parameters); }
+        else if (method == "textDocument/didSave") { this.HandleDidSave(parameters); }
+        else if (method == "textDocument/didClose") { this.HandleDidClose(parameters); }
+        else if (method == "$/cancelRequest") { this.MarkCancelledParams(parameters); }
+    }
+
+    private JsonValue DispatchRequestLocked(string method, JsonValue parameters, out bool handled) {
+        handled = true;
+        if (method == "initialize") { return this.HandleInitialize(parameters); }
+        if (method == "shutdown") { return this.HandleShutdown(parameters); }
+        if (method == "textDocument/hover") { return this.HandleHover(parameters); }
+        if (method == "textDocument/definition") { return this.HandleDefinition(parameters); }
+        if (method == "textDocument/references") { return this.HandleReferences(parameters); }
+        if (method == "textDocument/prepareRename") { return this.HandlePrepareRename(parameters); }
+        if (method == "textDocument/rename") { return this.HandleRename(parameters); }
+        if (method == "textDocument/signatureHelp") { return this.HandleSignatureHelp(parameters); }
+        if (method == "textDocument/documentSymbol") { return this.HandleDocumentSymbol(parameters); }
+        if (method == "textDocument/completion") { return this.HandleCompletion(parameters); }
+        if (method == "textDocument/codeAction") { return this.HandleCodeAction(parameters); }
+        if (method == "textDocument/inlayHint") { return this.HandleInlayHint(parameters); }
+        if (method == "textDocument/semanticTokens/full") { return this.HandleSemanticTokensFull(parameters); }
+        if (method == "workspace/symbol") { return this.HandleWorkspaceSymbol(parameters); }
+        if (method == "textDocument/formatting") { return this.HandleFormatting(parameters); }
+        if (method == "textDocument/foldingRange") { return this.HandleFoldingRange(parameters); }
+        if (method == "textDocument/documentHighlight") { return this.HandleDocumentHighlight(parameters); }
+        if (method == "textDocument/rangeFormatting") { return this.HandleRangeFormatting(parameters); }
+        handled = false;
+        return null;
+    }
+
+    // ---- Cancellation Helpers ----
+
+    private static string FormatIdKey(JsonValue id) {
+        if (id == null || id.IsNull()) { return ""; }
+        if (id.IsString()) { return "s:" + id.AsString(""); }
+        if (id.IsNumber()) { return "n:" + id.AsInt(0).ToString(); }
+        return id.ToJson();
+    }
+
+    private void MarkCancelledParams(JsonValue parameters) {
+        if (parameters == null || !parameters.IsObject()) { return; }
+        JsonValue idVal = parameters.Get("id");
+        string key = LspServer.FormatIdKey(idVal);
+        if (key.Length == 0) { return; }
+
+        this.queueLock.WaitOne();
+        try {
+            this.cancelledIds[key] = true;
+            if (this.activeRequestIdKey == key) {
+                this.Analyzer.CancelRequested.Store(1);
+            }
+        } finally {
+            this.queueLock.ReleaseMutex();
+        }
+    }
+
+    private bool BeginRequestCancelCheck(string idKey) {
+        this.queueLock.WaitOne();
+        try {
+            bool dummy = false;
+            if (idKey.Length > 0 && this.cancelledIds.TryGetValue(idKey, out dummy)) {
+                this.cancelledIds.Remove(idKey);
+                return true;
+            }
+            this.activeRequestIdKey = idKey;
+            this.Analyzer.CancelRequested.Store(0);
+            return false;
+        } finally {
+            this.queueLock.ReleaseMutex();
+        }
+    }
+
+    private bool EndRequestCancelCheck(string idKey) {
+        this.queueLock.WaitOne();
+        try {
+            this.activeRequestIdKey = "";
+            bool wasCancelled = this.Analyzer.CancelRequested.Load() != 0;
+            this.Analyzer.CancelRequested.Store(0);
+            bool dummy = false;
+            if (idKey.Length > 0 && this.cancelledIds.TryGetValue(idKey, out dummy)) {
+                this.cancelledIds.Remove(idKey);
+                wasCancelled = true;
+            }
+            return wasCancelled;
+        } finally {
+            this.queueLock.ReleaseMutex();
         }
     }
 
@@ -189,14 +397,16 @@ public class LspServer {
                 this.SetWorkspaceRoot(detectedRoot);
             } else {
                 this.Analyzer.DiscoverStdlibRoot();
+                this.diagAnalyzer.DiscoverStdlibRoot();
             }
         } else {
             this.Analyzer.DiscoverStdlibRoot();
+            this.diagAnalyzer.DiscoverStdlibRoot();
         }
 
         JsonValue sync = JsonValue.Object();
         sync.SetBool("openClose", true);
-        sync.SetInt("change", 2); // Incremental
+        sync.SetInt("change", 2);
         sync.SetBool("save", true);
 
         JsonValue triggerChars = JsonValue.Array();
@@ -233,6 +443,9 @@ public class LspServer {
         caps.Set("semanticTokensProvider", semTokens);
         caps.SetBool("workspaceSymbolProvider", true);
         caps.SetBool("documentFormattingProvider", true);
+        caps.SetBool("documentRangeFormattingProvider", true);
+        caps.SetBool("foldingRangeProvider", true);
+        caps.SetBool("documentHighlightProvider", true);
 
         JsonValue info = JsonValue.Object();
         info.SetString("name", "zan-lsp");
@@ -257,11 +470,38 @@ public class LspServer {
         this.ExitRequested = true;
     }
 
-    private void HandleIgnoreNotification(JsonValue parameters) {
-        // Intentionally no-op for optional protocol notifications like $/cancelRequest and $/setTrace.
-    }
-
     // ---- Document Synchronization Handlers ----
+
+    private void ScheduleDiagnosticsForProject(string changedUri, bool immediateForChanged) {
+        long nowMs = Environment.TickCount64;
+        LspDocument changedDoc = this.Store.Get(changedUri);
+        string changedPath = (changedDoc != null && changedDoc.FilePath.Length > 0)
+            ? changedDoc.FilePath
+            : DocumentStore.UriToPath(changedUri);
+        string changedProj = this.Analyzer.ProjectScope.FindProjectRoot(changedPath, this.Analyzer.WorkspaceRoot);
+
+        List<LspDocument> docs = this.Store.AllDocuments();
+        for (int i = 0; i < docs.Count; i = i + 1) {
+            LspDocument d = docs[i];
+            if (changedDoc != null && d == changedDoc) {
+                d.DiagPending = true;
+                d.DiagSeq = d.DiagSeq + 1;
+                if (immediateForChanged) {
+                    d.ForcePublish = true;
+                }
+                d.LastChangeMs = nowMs;
+                continue;
+            }
+            string dp = d.FilePath.Length > 0 ? d.FilePath : DocumentStore.UriToPath(d.Uri);
+            string docProj = this.Analyzer.ProjectScope.FindProjectRoot(dp, this.Analyzer.WorkspaceRoot);
+            if (LspProjectScope.PathsEqual(docProj, changedProj)) {
+                d.DiagPending = true;
+                d.DiagSeq = d.DiagSeq + 1;
+                d.LastChangeMs = nowMs;
+            }
+        }
+        this.diagSem.Release();
+    }
 
     private void HandleDidOpen(JsonValue parameters) {
         if (parameters == null || !parameters.IsObject()) { return; }
@@ -274,9 +514,14 @@ public class LspServer {
         JsonValue verVal = td.Get("version");
         int version = verVal != null ? verVal.AsInt(0) : 0;
 
-        this.Store.Open(uri, text, version);
-        this.Reanalyze();
-        this.PublishDiagnosticsForAllOpen();
+        LspDocument doc = this.Store.Open(uri, text, version);
+        this.InvalidateSnapshot();
+
+        if (this.asyncMode) {
+            this.ScheduleDiagnosticsForProject(doc.Uri, true);
+        } else {
+            this.PublishDiagnosticsSync(doc.Uri);
+        }
     }
 
     private void HandleDidChange(JsonValue parameters) {
@@ -288,7 +533,13 @@ public class LspServer {
         string uri = LspServer.GetStringField(td, "uri");
         if (uri.Length == 0) { return; }
         JsonValue verVal = td.Get("version");
-        int version = verVal != null ? verVal.AsInt(0) : 0;
+        bool hasVersion = verVal != null && verVal.IsNumber();
+        int version = hasVersion ? verVal.AsInt(0) : 0;
+
+        // Ignore stale or out-of-order version updates per LSP spec.
+        if (hasVersion && !this.Store.ShouldAcceptChangeVersion(uri, version)) {
+            return;
+        }
 
         int count = changes.Count();
         for (int i = 0; i < count; i = i + 1) {
@@ -304,8 +555,12 @@ public class LspServer {
             }
         }
 
-        this.Reanalyze();
-        this.PublishDiagnosticsForAllOpen();
+        this.InvalidateSnapshot();
+        if (this.asyncMode) {
+            this.ScheduleDiagnosticsForProject(uri, false);
+        } else {
+            this.PublishDiagnosticsSync(uri);
+        }
     }
 
     private void HandleDidSave(JsonValue parameters) {
@@ -323,8 +578,12 @@ public class LspServer {
             this.Store.UpdateFull(uri, textVal.AsString(), ver);
         }
 
-        this.Reanalyze();
-        this.PublishDiagnosticsForAllOpen();
+        this.InvalidateSnapshot();
+        if (this.asyncMode) {
+            this.ScheduleDiagnosticsForProject(uri, true);
+        } else {
+            this.PublishDiagnosticsSync(uri);
+        }
     }
 
     private void HandleDidClose(JsonValue parameters) {
@@ -335,16 +594,22 @@ public class LspServer {
         string uri = LspServer.GetStringField(td, "uri");
         if (uri.Length == 0) { return; }
 
-        this.Store.Close(uri);
+        int closedVersion = 0;
+        this.Store.CloseWithVersion(uri, out closedVersion);
+        this.InvalidateSnapshot();
 
         // Clear stale diagnostics on the closed document per LSP spec.
         JsonValue clearParams = JsonValue.Object();
         clearParams.SetString("uri", uri);
+        clearParams.SetInt("version", closedVersion);
         clearParams.Set("diagnostics", JsonValue.Array());
         this.SendNotification("textDocument/publishDiagnostics", clearParams);
 
-        this.Reanalyze();
-        this.PublishDiagnosticsForAllOpen();
+        if (this.asyncMode) {
+            this.ScheduleDiagnosticsForProject(uri, false);
+        } else {
+            this.PublishDiagnosticsSync(uri);
+        }
     }
 
     // ---- Language Feature Request Handlers ----
@@ -353,7 +618,8 @@ public class LspServer {
         string uri = LspServer.ExtractTextDocUri(parameters);
         if (uri.Length == 0) { return JsonValue.Null(); }
         LspPosition pos = LspServer.ExtractPosition(parameters);
-        this.EnsureSnapshot();
+        this.EnsureSnapshotForUri(uri);
+        if (this.Snapshot == null) { return JsonValue.Null(); }
         JsonValue res = this.Analyzer.Hover(this.Snapshot, uri, pos.Line, pos.Character);
         return res != null ? res : JsonValue.Null();
     }
@@ -362,7 +628,8 @@ public class LspServer {
         string uri = LspServer.ExtractTextDocUri(parameters);
         if (uri.Length == 0) { return JsonValue.Null(); }
         LspPosition pos = LspServer.ExtractPosition(parameters);
-        this.EnsureSnapshot();
+        this.EnsureSnapshotForUri(uri);
+        if (this.Snapshot == null) { return JsonValue.Null(); }
         JsonValue res = this.Analyzer.Definition(this.Snapshot, uri, pos.Line, pos.Character);
         return res != null ? res : JsonValue.Null();
     }
@@ -378,7 +645,8 @@ public class LspServer {
                 includeDecl = incVal.AsBool(true);
             }
         }
-        this.EnsureSnapshot();
+        this.EnsureSnapshotForUri(uri);
+        if (this.Snapshot == null) { return JsonValue.Array(); }
         return this.Analyzer.References(this.Snapshot, uri, pos.Line, pos.Character, includeDecl);
     }
 
@@ -386,7 +654,8 @@ public class LspServer {
         string uri = LspServer.ExtractTextDocUri(parameters);
         if (uri.Length == 0) { return JsonValue.Null(); }
         LspPosition pos = LspServer.ExtractPosition(parameters);
-        this.EnsureSnapshot();
+        this.EnsureSnapshotForUri(uri);
+        if (this.Snapshot == null) { return JsonValue.Null(); }
         JsonValue res = this.Analyzer.PrepareRename(this.Snapshot, uri, pos.Line, pos.Character);
         return res != null ? res : JsonValue.Null();
     }
@@ -396,9 +665,22 @@ public class LspServer {
         if (uri.Length == 0) { return JsonValue.Null(); }
         LspPosition pos = LspServer.ExtractPosition(parameters);
         string newName = LspServer.GetStringField(parameters, "newName");
-        if (newName.Length == 0) { return JsonValue.Null(); }
-        this.EnsureSnapshot();
+        if (newName.Length == 0) {
+            this.lastErrorCode = -32602;
+            this.lastErrorMessage = "newName must not be empty";
+            return JsonValue.Null();
+        }
+        this.EnsureSnapshotForUri(uri);
+        if (this.Snapshot == null) { return JsonValue.Null(); }
         JsonValue res = this.Analyzer.Rename(this.Snapshot, uri, pos.Line, pos.Character, newName);
+        if (res != null && res.IsObject()) {
+            JsonValue errCode = res.Get("lspErrorCode");
+            if (errCode != null && errCode.IsNumber()) {
+                this.lastErrorCode = errCode.AsInt(-32602);
+                this.lastErrorMessage = LspServer.GetStringField(res, "lspErrorMessage");
+                return JsonValue.Null();
+            }
+        }
         return res != null ? res : JsonValue.Null();
     }
 
@@ -406,7 +688,8 @@ public class LspServer {
         string uri = LspServer.ExtractTextDocUri(parameters);
         if (uri.Length == 0) { return JsonValue.Null(); }
         LspPosition pos = LspServer.ExtractPosition(parameters);
-        this.EnsureSnapshot();
+        this.EnsureSnapshotForUri(uri);
+        if (this.Snapshot == null) { return JsonValue.Null(); }
         JsonValue res = this.Analyzer.SignatureHelp(this.Snapshot, uri, pos.Line, pos.Character);
         return res != null ? res : JsonValue.Null();
     }
@@ -414,7 +697,8 @@ public class LspServer {
     private JsonValue HandleDocumentSymbol(JsonValue parameters) {
         string uri = LspServer.ExtractTextDocUri(parameters);
         if (uri.Length == 0) { return JsonValue.Array(); }
-        this.EnsureSnapshot();
+        this.EnsureSnapshotForUri(uri);
+        if (this.Snapshot == null) { return JsonValue.Array(); }
         return this.Analyzer.DocumentSymbols(this.Snapshot, uri);
     }
 
@@ -422,7 +706,8 @@ public class LspServer {
         string uri = LspServer.ExtractTextDocUri(parameters);
         if (uri.Length == 0) { return JsonValue.Array(); }
         LspPosition pos = LspServer.ExtractPosition(parameters);
-        this.EnsureSnapshot();
+        this.EnsureSnapshotForUri(uri);
+        if (this.Snapshot == null) { return JsonValue.Array(); }
         return this.Analyzer.Completion(this.Snapshot, uri, pos.Line, pos.Character);
     }
 
@@ -430,15 +715,21 @@ public class LspServer {
         string uri = LspServer.ExtractTextDocUri(parameters);
         if (uri.Length == 0) { return JsonValue.Array(); }
         LspRange range = LspServer.ExtractRange(parameters);
-        this.EnsureSnapshot();
-        return this.Analyzer.CodeActions(this.Snapshot, uri, range);
+        JsonValue ctxDiags = null;
+        if (parameters != null && parameters.IsObject()) {
+            ctxDiags = parameters.GetPath("context.diagnostics");
+        }
+        this.EnsureSnapshotForUri(uri);
+        if (this.Snapshot == null) { return JsonValue.Array(); }
+        return this.Analyzer.CodeActions(this.Snapshot, uri, range, ctxDiags);
     }
 
     private JsonValue HandleInlayHint(JsonValue parameters) {
         string uri = LspServer.ExtractTextDocUri(parameters);
         if (uri.Length == 0) { return JsonValue.Array(); }
         LspRange range = LspServer.ExtractRangeOrFull(parameters);
-        this.EnsureSnapshot();
+        this.EnsureSnapshotForUri(uri);
+        if (this.Snapshot == null) { return JsonValue.Array(); }
         return this.Analyzer.InlayHints(this.Snapshot, uri, range);
     }
 
@@ -449,14 +740,36 @@ public class LspServer {
             empty.Set("data", JsonValue.Array());
             return empty;
         }
-        this.EnsureSnapshot();
+        this.EnsureSnapshotForUri(uri);
+        if (this.Snapshot == null) {
+            JsonValue empty = JsonValue.Object();
+            empty.Set("data", JsonValue.Array());
+            return empty;
+        }
         return this.Analyzer.SemanticTokensFull(this.Snapshot, uri);
     }
 
     private JsonValue HandleWorkspaceSymbol(JsonValue parameters) {
         string query = LspServer.GetStringField(parameters, "query");
-        this.EnsureSnapshot();
+        this.EnsureWorkspaceSnapshot();
+        if (this.Snapshot == null) { return JsonValue.Array(); }
         return this.Analyzer.WorkspaceSymbols(this.Snapshot, query);
+    }
+
+    private LspDocument ResolveDocumentForFormat(string uri) {
+        LspDocument doc = this.Store.Get(uri);
+        if (doc != null) { return doc; }
+        this.EnsureSnapshotForUri(uri);
+        if (this.Snapshot != null && this.Snapshot.SourceMap != null) {
+            int fid = this.Snapshot.GetFileId(uri);
+            if (fid >= 0) {
+                SourceFile sf = this.Snapshot.SourceMap.GetFile(fid);
+                if (sf != null) {
+                    return new LspDocument(uri, sf.Path, sf.Text, 0);
+                }
+            }
+        }
+        return null;
     }
 
     private JsonValue HandleFormatting(JsonValue parameters) {
@@ -465,67 +778,100 @@ public class LspServer {
 
         int tabSize = 4;
         bool insertSpaces = true;
-        if (parameters != null && parameters.IsObject()) {
-            JsonValue opts = parameters.Get("options");
-            if (opts != null && opts.IsObject()) {
-                JsonValue tsVal = opts.Get("tabSize");
-                if (tsVal != null && tsVal.IsNumber()) { tabSize = tsVal.AsInt(4); }
-                JsonValue spVal = opts.Get("insertSpaces");
-                if (spVal != null && spVal.IsBool()) { insertSpaces = spVal.AsBool(true); }
-            }
-        }
-
-        LspDocument doc = this.Store.Get(uri);
-        if (doc == null) {
-            this.EnsureSnapshot();
-            if (this.Snapshot != null && this.Snapshot.SourceMap != null) {
-                int fid = this.Snapshot.GetFileId(uri);
-                if (fid >= 0) {
-                    SourceFile sf = this.Snapshot.SourceMap.GetFile(fid);
-                    if (sf != null) {
-                        doc = new LspDocument(uri, sf.Path, sf.Text, 0);
-                    }
-                }
-            }
-        }
+        LspServer.ExtractFormattingOptions(parameters, out tabSize, out insertSpaces);
+        LspDocument doc = this.ResolveDocumentForFormat(uri);
         if (doc == null) { return JsonValue.Array(); }
         return this.Analyzer.FormatDocument(doc, tabSize, insertSpaces);
     }
 
-    // ---- Stdio Event Loop ----
+    private JsonValue HandleRangeFormatting(JsonValue parameters) {
+        string uri = LspServer.ExtractTextDocUri(parameters);
+        if (uri.Length == 0) { return JsonValue.Array(); }
 
-    // Runs the LSP Content-Length JSON-RPC 2.0 event loop over stdin/stdout until exit or EOF.
-    // Returns 0 if exit followed a shutdown request, or 1 otherwise (per LSP 3.17 §3.4).
+        int tabSize = 4;
+        bool insertSpaces = true;
+        LspServer.ExtractFormattingOptions(parameters, out tabSize, out insertSpaces);
+        LspRange range = LspServer.ExtractRange(parameters);
+        LspDocument doc = this.ResolveDocumentForFormat(uri);
+        if (doc == null) { return JsonValue.Array(); }
+        return this.Analyzer.RangeFormatting(doc, range, tabSize, insertSpaces);
+    }
+
+    private JsonValue HandleFoldingRange(JsonValue parameters) {
+        string uri = LspServer.ExtractTextDocUri(parameters);
+        if (uri.Length == 0) { return JsonValue.Array(); }
+        LspDocument doc = this.ResolveDocumentForFormat(uri);
+        if (doc == null) { return JsonValue.Array(); }
+        return this.Analyzer.FoldingRanges(doc);
+    }
+
+    private JsonValue HandleDocumentHighlight(JsonValue parameters) {
+        string uri = LspServer.ExtractTextDocUri(parameters);
+        if (uri.Length == 0) { return JsonValue.Array(); }
+        LspPosition pos = LspServer.ExtractPosition(parameters);
+        this.EnsureSnapshotForUri(uri);
+        if (this.Snapshot == null) { return JsonValue.Array(); }
+        return this.Analyzer.DocumentHighlight(this.Snapshot, uri, pos.Line, pos.Character);
+    }
+
+    // ---- Stdio & TCP Event Loops ----
+
     public int RunStdio() {
-        #if WINDOWS
-        LspServer.SetStreamMode(0, 0x8000); // _O_BINARY on stdin
-        LspServer.SetStreamMode(1, 0x8000); // _O_BINARY on stdout
-        #endif
-        this.outputStream = LspServer.OpenStream(1, "wb");
-        if (this.outputStream == 0) {
+        LspTransport tr = new LspTransport();
+        if (!tr.OpenStdio()) {
             Console.ErrorWriteLine("zan-lsp: failed to open stdout stream");
             return 1;
         }
-        // In stdio mode, avoid unbounded Outbox accumulation over long editor sessions.
+        return this.RunTransportLoop(tr);
+    }
+
+    public int RunTcp(int port) {
+        LspTransport tr = new LspTransport();
+        if (!tr.ListenAndAcceptTcp(port)) {
+            return 1;
+        }
+        return this.RunTransportLoop(tr);
+    }
+
+    private int RunTransportLoop(LspTransport tr) {
+        this.transport = tr;
         this.Outbox = null;
+        this.asyncMode = true;
+        this.stopping.Store(0);
+        this.workerDone.Store(0);
+        this.diagDone.Store(0);
+
+        Thread.Start(this.WorkerLoop);
+        Thread.Start(this.DiagWorkerLoop);
 
         RpcFramer framer = new RpcFramer();
         byte[] readBuf = new byte[4096];
 
         try {
             while (!this.ExitRequested) {
-                int n = LspServer.ReadStdinChunk(readBuf);
+                int n = tr.ReadChunk(readBuf);
                 if (n <= 0) {
                     break;
                 }
                 framer.Feed(readBuf, 0, n);
+
+                int enqueuedCount = 0;
                 while (!this.ExitRequested) {
                     string payload = null;
                     string err = "";
                     RpcFrameStatus st = framer.TryReadFrame(out payload, out err);
                     if (st == RpcFrameStatus.FrameReady) {
                         if (payload != null && payload.Length > 0) {
-                            this.HandleRawMessage(payload);
+                            if (this.TryHandleControlMessageFast(payload)) {
+                                continue;
+                            }
+                            this.queueLock.WaitOne();
+                            try {
+                                this.inboundQueue.Add(payload);
+                            } finally {
+                                this.queueLock.ReleaseMutex();
+                            }
+                            enqueuedCount = enqueuedCount + 1;
                         }
                         continue;
                     }
@@ -535,22 +881,225 @@ public class LspServer {
                     }
                     break;
                 }
+
+                for (int i = 0; i < enqueuedCount; i = i + 1) {
+                    this.queueSem.Release();
+                }
             }
         } finally {
-            LspServer.CloseStream(this.outputStream);
-            this.outputStream = 0;
+            this.StopWorkersAndWait();
+            tr.Close();
+            this.transport = null;
+            this.asyncMode = false;
         }
 
         return this.ShutdownRequested ? 0 : 1;
     }
 
-    private static int ReadStdinChunk(byte[] buf) {
-        if (buf == null || buf.Length == 0) { return 0; }
-        #if WINDOWS
-        return LspServer.ReadFd(0, (nint)buf, buf.Length);
-        #else
-        return (int)LspServer.ReadFd(0, (nint)buf, (nint)buf.Length);
-        #endif
+    // Intercepts $/cancelRequest immediately on the reader thread so queued
+    // and in-flight requests cancel without waiting behind worker execution.
+    private bool TryHandleControlMessageFast(string payload) {
+        if (payload.IndexOf("$/cancelRequest") < 0) {
+            return false;
+        }
+        JsonParseResult parsed = JsonParser.Parse(payload, payload.Length);
+        if (!parsed.Ok || parsed.Value == null || !parsed.Value.IsObject()) { return false; }
+        JsonValue msg = parsed.Value;
+        string method = LspServer.GetStringField(msg, "method");
+        if (method == "$/cancelRequest") {
+            this.MarkCancelledParams(msg.Get("params"));
+            return true;
+        }
+        return false;
+    }
+
+    private void StopWorkersAndWait() {
+        this.stopping.Store(1);
+        this.Analyzer.CancelRequested.Store(1);
+        this.queueSem.Release();
+        this.diagSem.Release();
+
+        long deadline = Environment.TickCount64 + 1500;
+        while ((this.workerDone.Load() == 0 || this.diagDone.Load() == 0)
+            && Environment.TickCount64 < deadline) {
+            Thread.Sleep(5);
+        }
+    }
+
+    private void WorkerLoop() {
+        try {
+            while (this.stopping.Load() == 0 && !this.ExitRequested) {
+                this.queueSem.WaitOne(50);
+                while (this.stopping.Load() == 0 && !this.ExitRequested) {
+                    string payload = null;
+                    this.queueLock.WaitOne();
+                    try {
+                        if (this.inboundQueue.Count > 0) {
+                            payload = this.inboundQueue[0];
+                            this.inboundQueue.RemoveAt(0);
+                        }
+                    } finally {
+                        this.queueLock.ReleaseMutex();
+                    }
+                    if (payload == null) { break; }
+
+                    this.stateLock.WaitOne();
+                    try {
+                        this.DispatchPayloadLocked(payload);
+                    } finally {
+                        this.stateLock.ReleaseMutex();
+                    }
+
+                    if (this.ExitRequested) {
+                        this.stopping.Store(1);
+                        this.diagSem.Release();
+                        long exitDeadline = Environment.TickCount64 + 500;
+                        while (this.diagDone.Load() == 0 && Environment.TickCount64 < exitDeadline) {
+                            Thread.Sleep(5);
+                        }
+                        if (this.transport != null) {
+                            this.transport.Close();
+                        }
+                        Environment.Exit(this.ShutdownRequested ? 0 : 1);
+                    }
+                }
+            }
+        } finally {
+            this.workerDone.Store(1);
+        }
+    }
+
+    private void DiagWorkerLoop() {
+        try {
+            while (this.stopping.Load() == 0 && !this.ExitRequested) {
+                this.diagSem.WaitOne(25);
+                if (this.stopping.Load() != 0 || this.ExitRequested) { break; }
+
+                this.PollManifestChangesForDiag();
+                this.ProcessOnePendingDiagnostic();
+            }
+        } finally {
+            this.diagDone.Store(1);
+        }
+    }
+
+    private void PollManifestChangesForDiag() {
+        long nowMs = Environment.TickCount64;
+        if (!this.diagAnalyzer.ProjectScope.HasPendingManifestChange() && (nowMs - this.lastManifestPollMs) < 100) {
+            return;
+        }
+        this.lastManifestPollMs = nowMs;
+
+        string wsRoot = "";
+        bool hasOpen = false;
+        this.stateLock.WaitOne();
+        try {
+            wsRoot = this.Analyzer.WorkspaceRoot;
+            hasOpen = this.Store.Count() > 0;
+        } finally {
+            this.stateLock.ReleaseMutex();
+        }
+        if (!hasOpen) { return; }
+
+        if (this.diagAnalyzer.ProjectScope.PollManifestsChanged(wsRoot)) {
+            this.stateLock.WaitOne();
+            try {
+                this.InvalidateSnapshot();
+                List<LspDocument> all = this.Store.AllDocuments();
+                for (int i = 0; i < all.Count; i = i + 1) {
+                    all[i].DiagPending = true;
+                    all[i].DiagSeq = all[i].DiagSeq + 1;
+                    all[i].LastChangeMs = nowMs - 100;
+                }
+            } finally {
+                this.stateLock.ReleaseMutex();
+            }
+        }
+    }
+
+    private void ProcessOnePendingDiagnostic() {
+        long nowMs = Environment.TickCount64;
+        string targetUri = "";
+        int targetVersion = 0;
+        long targetRevision = 0;
+        long targetDiagSeq = 0;
+        bool targetForce = false;
+        DocumentStore storeCopy = null;
+
+        this.stateLock.WaitOne();
+        try {
+            List<LspDocument> all = this.Store.AllDocuments();
+            LspDocument chosen = null;
+            for (int i = 0; i < all.Count; i = i + 1) {
+                LspDocument d = all[i];
+                if (!d.DiagPending) { continue; }
+                if (!d.ForcePublish && (nowMs - d.LastChangeMs) < 60) {
+                    continue;
+                }
+                chosen = d;
+                break;
+            }
+            if (chosen != null) {
+                targetUri = chosen.Uri;
+                targetVersion = chosen.Version;
+                targetRevision = chosen.Revision;
+                targetDiagSeq = chosen.DiagSeq;
+                targetForce = chosen.ForcePublish;
+                storeCopy = new DocumentStore();
+                for (int i = 0; i < all.Count; i = i + 1) {
+                    storeCopy.Open(all[i].Uri, all[i].Text, all[i].Version);
+                }
+                // Keep diagAnalyzer roots synchronized with main Analyzer.
+                if (this.diagAnalyzer.WorkspaceRoot != this.Analyzer.WorkspaceRoot && this.Analyzer.WorkspaceRoot.Length > 0) {
+                    this.diagAnalyzer.SetWorkspaceRoot(this.Analyzer.WorkspaceRoot);
+                }
+                if (this.diagAnalyzer.StdlibRoot.Length == 0 && this.Analyzer.StdlibRoot.Length > 0) {
+                    this.diagAnalyzer.StdlibRoot = this.Analyzer.StdlibRoot;
+                }
+            }
+        } finally {
+            this.stateLock.ReleaseMutex();
+        }
+
+        if (targetUri.Length == 0 || storeCopy == null) { return; }
+
+        WorkspaceSnapshot snap = this.diagAnalyzer.AnalyzeDiagnosticsForUri(storeCopy, targetUri);
+        if (this.stopping.Load() != 0 || this.ExitRequested) { return; }
+
+        JsonValue diags = snap != null
+            ? this.diagAnalyzer.GetDiagnosticsJson(snap, targetUri)
+            : JsonValue.Array();
+        string diagsText = diags.ToJson();
+
+        bool shouldEmit = false;
+        this.stateLock.WaitOne();
+        try {
+            LspDocument live = this.Store.Get(targetUri);
+            if (live != null && live.Revision == targetRevision && live.DiagSeq == targetDiagSeq) {
+                live.DiagPending = false;
+                bool changed = live.LastPublishedDiagJson != diagsText;
+                bool versionBumped = live.LastPublishedVersion != targetVersion;
+                if (targetForce || changed || versionBumped || live.LastPublishedDiagJson.Length == 0) {
+                    live.ForcePublish = false;
+                    live.LastPublishedDiagJson = diagsText;
+                    live.LastPublishedVersion = targetVersion;
+                    shouldEmit = true;
+                }
+            }
+        } finally {
+            this.stateLock.ReleaseMutex();
+        }
+
+        if (shouldEmit) {
+            JsonValue p = JsonValue.Object();
+            p.SetString("uri", targetUri);
+            p.SetInt("version", targetVersion);
+            p.Set("diagnostics", diags);
+            this.SendNotification("textDocument/publishDiagnostics", p);
+        }
+
+        // If more docs are pending, wake immediately for the next one.
+        this.diagSem.Release();
     }
 
     // ---- JSON Param Helpers ----
@@ -589,5 +1138,19 @@ public class LspServer {
             }
         }
         return new LspRange(0, 0, 2147483647, 0);
+    }
+
+    private static void ExtractFormattingOptions(JsonValue parameters, out int tabSize, out bool insertSpaces) {
+        tabSize = 4;
+        insertSpaces = true;
+        if (parameters != null && parameters.IsObject()) {
+            JsonValue opts = parameters.Get("options");
+            if (opts != null && opts.IsObject()) {
+                JsonValue tsVal = opts.Get("tabSize");
+                if (tsVal != null && tsVal.IsNumber()) { tabSize = tsVal.AsInt(4); }
+                JsonValue spVal = opts.Get("insertSpaces");
+                if (spVal != null && spVal.IsBool()) { insertSpaces = spVal.AsBool(true); }
+            }
+        }
     }
 }

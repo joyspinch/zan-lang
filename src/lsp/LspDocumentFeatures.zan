@@ -1,0 +1,261 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Common;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Lsp;
+
+// Handles foldingRange, documentHighlight, and rangeFormatting requests.
+public static class LspDocumentFeatures {
+    // ---- textDocument/foldingRange ----
+
+    public static JsonValue FoldingRanges(LspDocument doc) {
+        JsonValue arr = JsonValue.Array();
+        if (doc == null || doc.Text == null || doc.Text.Length == 0) {
+            return arr;
+        }
+
+        string text = doc.Text;
+        int len = text.Length;
+        List<int> braceLineStack = new List<int>();
+
+        int line = 0;
+        int i = 0;
+        bool inBlockComment = false;
+        bool inVerbatimString = false;
+
+        while (i < len) {
+            int ch = text[i] & 255;
+
+            if (inVerbatimString) {
+                if (ch == 10) { line = line + 1; i = i + 1; continue; }
+                if (ch == 34) {
+                    if (i + 1 < len && (text[i + 1] & 255) == 34) {
+                        i = i + 2;
+                        continue;
+                    }
+                    inVerbatimString = false;
+                }
+                i = i + 1;
+                continue;
+            }
+
+            if (inBlockComment) {
+                if (ch == 10) { line = line + 1; i = i + 1; continue; }
+                if (ch == 42 && i + 1 < len && (text[i + 1] & 255) == 47) {
+                    inBlockComment = false;
+                    i = i + 2;
+                    continue;
+                }
+                i = i + 1;
+                continue;
+            }
+
+            if (ch == 10) {
+                line = line + 1;
+                i = i + 1;
+                continue;
+            }
+
+            // Line comment
+            if (ch == 47 && i + 1 < len && (text[i + 1] & 255) == 47) {
+                i = i + 2;
+                while (i < len && (text[i] & 255) != 10) { i = i + 1; }
+                continue;
+            }
+
+            // Block comment
+            if (ch == 47 && i + 1 < len && (text[i + 1] & 255) == 42) {
+                inBlockComment = true;
+                i = i + 2;
+                continue;
+            }
+
+            // Verbatim string `@"..."`, `$@"..."`, `@$"..."`
+            if (ch == 64 && i + 1 < len && (text[i + 1] & 255) == 34) {
+                inVerbatimString = true;
+                i = i + 2;
+                continue;
+            }
+            if ((ch == 64 && i + 2 < len && (text[i + 1] & 255) == 36 && (text[i + 2] & 255) == 34) ||
+                (ch == 36 && i + 2 < len && (text[i + 1] & 255) == 64 && (text[i + 2] & 255) == 34)) {
+                inVerbatimString = true;
+                i = i + 3;
+                continue;
+            }
+
+            // Regular string or char literal
+            if (ch == 34 || ch == 39) {
+                int quote = ch;
+                i = i + 1;
+                while (i < len) {
+                    int c = text[i] & 255;
+                    if (c == 10) { line = line + 1; i = i + 1; break; }
+                    if (c == 92) { i = i + 2; continue; }
+                    if (c == quote) { i = i + 1; break; }
+                    i = i + 1;
+                }
+                continue;
+            }
+
+            if (ch == 123) { // '{'
+                braceLineStack.Add(line);
+            } else if (ch == 125) { // '}'
+                if (braceLineStack.Count > 0) {
+                    int openLine = braceLineStack[braceLineStack.Count - 1];
+                    braceLineStack.RemoveAt(braceLineStack.Count - 1);
+                    if (line > openLine) {
+                        JsonValue fold = JsonValue.Object();
+                        fold.SetInt("startLine", openLine);
+                        fold.SetInt("endLine", line - 1);
+                        fold.SetString("kind", "region");
+                        arr.Add(fold);
+                    }
+                }
+            }
+            i = i + 1;
+        }
+
+        return arr;
+    }
+
+    // ---- textDocument/documentHighlight ----
+
+    public static JsonValue DocumentHighlight(
+        LspAnalyzer analyzer,
+        WorkspaceSnapshot snap,
+        string uri,
+        int line,
+        int character
+    ) {
+        JsonValue arr = JsonValue.Array();
+        if (analyzer == null || snap == null || snap.Sema == null || snap.SourceMap == null) {
+            return arr;
+        }
+        int fileId = snap.GetFileId(uri);
+        if (fileId < 0) { return arr; }
+        SourceFile sf = snap.SourceMap.GetFile(fileId);
+        if (sf == null) { return arr; }
+
+        int offset = DocumentStore.PositionToOffsetInText(sf.Text, sf.LineStarts, line, character);
+        List<int> chain = analyzer.FindNodeChainAtOffset(snap, fileId, offset);
+        if (chain.Count == 0) { return arr; }
+
+        int targetSymId = analyzer.ResolveSymbolFromChain(snap, fileId, chain);
+        if (targetSymId <= 0) { return arr; }
+
+        List<SourceSpan> spans = LspRefactorEngine.CollectSymbolLocations(
+            analyzer,
+            snap,
+            targetSymId,
+            true,
+            false
+        );
+
+        for (int i = 0; i < spans.Count; i = i + 1) {
+            SourceSpan sp = spans[i];
+            if (sp.FileId != fileId) { continue; }
+            JsonValue hl = JsonValue.Object();
+            hl.Set("range", snap.SpanToRange(sp).ToJson());
+            hl.SetInt("kind", 1); // Text
+            arr.Add(hl);
+        }
+        return arr;
+    }
+
+    // ---- textDocument/rangeFormatting ----
+
+    public static JsonValue RangeFormatting(
+        LspDocument doc,
+        LspRange range,
+        int tabSize,
+        bool insertSpaces
+    ) {
+        JsonValue edits = JsonValue.Array();
+        if (doc == null || doc.Text == null || doc.Text.Length == 0) {
+            return edits;
+        }
+
+        string formatted = LspWorkspaceSymbolEngine.FormatSourceText(doc.Text, tabSize, insertSpaces);
+        List<string> origLines = LspDocumentFeatures.SplitRawLines(doc.Text);
+        List<string> fmtLines = LspDocumentFeatures.SplitRawLines(formatted);
+
+        int startLine = range.Start.Line;
+        int endLine = range.End.Line;
+        if (range.End.Character == 0 && endLine > startLine) {
+            endLine = endLine - 1;
+        }
+        if (startLine < 0) { startLine = 0; }
+        if (endLine >= origLines.Count) { endLine = origLines.Count - 1; }
+        if (endLine >= fmtLines.Count) { endLine = fmtLines.Count - 1; }
+        if (endLine < startLine) { return edits; }
+
+        for (int ln = startLine; ln <= endLine; ln = ln + 1) {
+            string orig = origLines[ln];
+            string fmt = fmtLines[ln];
+            if (orig == fmt) { continue; }
+
+            int origUtf16Len = LspDocumentFeatures.Utf16Length(orig);
+            LspRange lineRange = new LspRange(ln, 0, ln, origUtf16Len);
+            JsonValue edit = JsonValue.Object();
+            edit.Set("range", lineRange.ToJson());
+            edit.SetString("newText", fmt);
+            edits.Add(edit);
+        }
+        return edits;
+    }
+
+    private static List<string> SplitRawLines(string text) {
+        List<string> lines = new List<string>();
+        int len = text.Length;
+        int start = 0;
+        for (int i = 0; i < len; i = i + 1) {
+            if ((text[i] & 255) == 10) {
+                int end = i;
+                if (end > start && (text[end - 1] & 255) == 13) {
+                    end = end - 1;
+                }
+                lines.Add(text.Substring(start, end - start));
+                start = i + 1;
+            }
+        }
+        if (start < len) {
+            int end = len;
+            if (end > start && (text[end - 1] & 255) == 13) {
+                end = end - 1;
+            }
+            lines.Add(text.Substring(start, end - start));
+        }
+        return lines;
+    }
+
+    private static int Utf16Length(string s) {
+        if (s == null || s.Length == 0) { return 0; }
+        int pos = 0;
+        int len = s.Length;
+        int utf16 = 0;
+        while (pos < len) {
+            int b = s[pos] & 255;
+            if (b < 128) {
+                pos = pos + 1;
+                utf16 = utf16 + 1;
+            } else if ((b & 224) == 192 && pos + 1 < len) {
+                pos = pos + 2;
+                utf16 = utf16 + 1;
+            } else if ((b & 240) == 224 && pos + 2 < len) {
+                pos = pos + 3;
+                utf16 = utf16 + 1;
+            } else if ((b & 248) == 240 && pos + 3 < len) {
+                pos = pos + 4;
+                utf16 = utf16 + 2;
+            } else {
+                pos = pos + 1;
+                utf16 = utf16 + 1;
+            }
+        }
+        return utf16;
+    }
+}

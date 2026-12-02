@@ -29,7 +29,43 @@ public static class LspCodeActionEngine {
         string uri,
         LspRange requestRange
     ) {
+        return LspCodeActionEngine.CodeActions(analyzer, snap, uri, requestRange, null);
+    }
+
+    public static JsonValue CodeActions(
+        LspAnalyzer analyzer,
+        WorkspaceSnapshot snap,
+        string uri,
+        LspRange requestRange,
+        JsonValue contextDiagnostics
+    ) {
         JsonValue actions = JsonValue.Array();
+        HashSet<string> emittedTitles = new HashSet<string>();
+
+        // 1. Honor compiler fix-it patches carried in context.diagnostics[i].data.fix (LSP 3.16+).
+        if (contextDiagnostics != null && contextDiagnostics.IsArray() && uri != null && uri.Length > 0) {
+            int cCount = contextDiagnostics.Count();
+            for (int i = 0; i < cCount; i = i + 1) {
+                JsonValue cd = contextDiagnostics.At(i);
+                if (cd == null || !cd.IsObject()) { continue; }
+                JsonValue fix = cd.GetPath("data.fix");
+                if (fix == null || !fix.IsObject()) { continue; }
+                JsonValue frange = fix.Get("range");
+                JsonValue ntVal = fix.Get("newText");
+                if (frange == null || !frange.IsObject() || ntVal == null || !ntVal.IsString()) { continue; }
+                LspRange fixRange = LspRange.FromJson(frange);
+                string newText = ntVal.AsString("");
+
+                JsonValue msgVal = cd.Get("message");
+                string msg = (msgVal != null && msgVal.IsString()) ? msgVal.AsString("") : "";
+                string title = LspCodeActionEngine.BuildFixItTitle(msg, fixRange, newText);
+                if (!emittedTitles.Add(title)) { continue; }
+
+                JsonValue act = LspCodeActionEngine.MakeQuickFixAction(title, uri, fixRange, newText, null, true);
+                actions.Add(act);
+            }
+        }
+
         if (analyzer == null || snap == null || snap.Diag == null || snap.SourceMap == null) {
             return actions;
         }
@@ -42,7 +78,6 @@ public static class LspCodeActionEngine {
         HashSet<string> declaredNamespaces = new HashSet<string>();
         LspRange usingInsertRange = LspCodeActionEngine.AnalyzeUnitHeader(snap, fileId, existingUsings, declaredNamespaces);
 
-        HashSet<string> emittedTitles = new HashSet<string>();
         int diagCount = snap.Diag.Count();
         for (int i = 0; i < diagCount; i = i + 1) {
             Diagnostic d = snap.Diag.Get(i);
@@ -293,12 +328,29 @@ public static class LspCodeActionEngine {
             string cand = matches[i].Name;
             string title = "Change to '" + cand + "'";
             string dedupKey = title + "@" + Convert.ToString(replaceRange.Start.Line) + ":" + Convert.ToString(replaceRange.Start.Character);
-            if (!emittedTitles.Add(dedupKey)) { continue; }
+            if (!emittedTitles.Add(title) || !emittedTitles.Add(dedupKey)) { continue; }
             JsonValue act = LspCodeActionEngine.MakeQuickFixAction(
                 title, uri, replaceRange, cand, diagJson, i == 0 && matches[i].Distance == 1
             );
             actions.Add(act);
         }
+    }
+
+    private static string BuildFixItTitle(string message, LspRange fixRange, string newText) {
+        if (message != null && message.Length > 0) {
+            int idx = message.IndexOf("did you mean '");
+            if (idx >= 0) {
+                int start = idx + 14;
+                int end = message.IndexOf("'", start);
+                if (end > start) {
+                    return "Change to '" + message.Substring(start, end - start) + "'";
+                }
+            }
+        }
+        if (fixRange.Start.Line == fixRange.End.Line && fixRange.Start.Character == fixRange.End.Character) {
+            return "Insert '" + newText + "'";
+        }
+        return "Replace with '" + newText + "'";
     }
 
     private static JsonValue MakeQuickFixAction(

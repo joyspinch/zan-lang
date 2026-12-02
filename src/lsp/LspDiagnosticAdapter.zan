@@ -1,0 +1,802 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Common;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Lsp;
+
+// Translates compiler DiagEngine entries and supplementary LSP semantic checks into
+// LSP 3.17 diagnostics with exact C-compatible diagnostic codes, messages, ranges, and data.fix patches.
+public static class LspDiagnosticAdapter {
+    public static JsonValue BuildDiagnosticsJson(WorkspaceSnapshot snap, string uri) {
+        JsonValue arr = JsonValue.Array();
+        if (snap == null || snap.Diag == null || snap.SourceMap == null) {
+            return arr;
+        }
+        int fileId = snap.GetFileId(uri);
+        if (fileId < 0) { return arr; }
+        SourceFile sf = snap.SourceMap.GetFile(fileId);
+        if (sf == null) { return arr; }
+
+        HashSet<string> emittedKeys = new HashSet<string>();
+        HashSet<int> unawaitedCallOffsets = new HashSet<int>();
+
+        // Pre-scan AST for unawaited async calls so S0110 type mismatches on them become E2116.
+        LspDiagnosticAdapter.EmitUnawaitedAsyncDiagnostics(snap, sf, fileId, emittedKeys, unawaitedCallOffsets, arr);
+
+        // Emit reserved built-in type collision diagnostics (E1009).
+        LspDiagnosticAdapter.EmitReservedTypeDiagnostics(snap, sf, fileId, emittedKeys, arr);
+
+        // Emit namespace/using visibility diagnostics for type references (E1005 / E1013).
+        LspDiagnosticAdapter.EmitNamespaceVisibilityDiagnostics(snap, sf, fileId, emittedKeys, arr);
+
+        // Emit missing interface / abstract method implementation diagnostics (E1015 / E2093).
+        LspDiagnosticAdapter.EmitMissingMemberImplementationDiagnostics(snap, sf, fileId, emittedKeys, arr);
+
+        int count = snap.Diag.Count();
+        for (int i = 0; i < count; i = i + 1) {
+            Diagnostic d = snap.Diag.Get(i);
+            if (!d.Location.IsValid() || d.Location.FileId != fileId) { continue; }
+
+            // Suppress secondary S0110 mismatch when E2116 already diagnosed the unawaited async call.
+            if (d.Code == "S0110" && unawaitedCallOffsets.Contains(d.Location.Start)) {
+                continue;
+            }
+
+            // Suppress S0001 duplicate declaration when E1009 already diagnosed a reserved built-in collision.
+            if (d.Code == "S0001" && LspDiagnosticAdapter.IsReservedTypeCollisionMessage(d.Message)) {
+                continue;
+            }
+
+            LspDiagnosticAdapter.TranslateAndEmit(snap, sf, fileId, d, emittedKeys, arr);
+        }
+
+        return arr;
+    }
+
+    private static void TranslateAndEmit(
+        WorkspaceSnapshot snap,
+        SourceFile sf,
+        int fileId,
+        Diagnostic d,
+        HashSet<string> emittedKeys,
+        JsonValue arr
+    ) {
+        int sev = 1;
+        if (d.Severity == DiagSeverity.Warning) { sev = 2; }
+        else if (d.Severity == DiagSeverity.Note) { sev = 3; }
+
+        string outCode = d.Code != null ? d.Code : "";
+        string outMsg = d.Message != null ? d.Message : "";
+        SourceSpan outSpan = d.Location;
+        JsonValue dataObj = null;
+
+        if (d.Code == "S0010") {
+            string typeName = LspDiagnosticAdapter.ExtractFirstQuoted(d.Message);
+            if (typeName.Length > 0) {
+                bool isBase = LspDiagnosticAdapter.IsBaseTypeSpan(snap, fileId, d.Location);
+                if (isBase) {
+                    outCode = "E1013";
+                    outMsg = "[E1013] undefined base type '" + typeName + "'";
+                } else {
+                    outCode = "E1005";
+                    outMsg = "[E1005] undefined type '" + typeName + "'";
+                }
+            }
+        } else if (d.Code == "S0108" || d.Code == "S0114") {
+            LspDiagnosticAdapter.TranslateMemberDiag(
+                snap, sf, fileId, d,
+                ref outCode, ref outMsg, ref outSpan, out dataObj
+            );
+        } else if (d.Code != null && (d.Code.StartsWith("P") || d.Code.StartsWith("L"))) {
+            outSpan = LspDiagnosticAdapter.NormalizeSyntaxTokenSpan(sf, d.Location);
+        }
+
+        LspRange range = snap.SpanToRange(outSpan);
+        string dedupKey = Convert.ToString(range.Start.Line) + ":" + Convert.ToString(range.Start.Character) + ":" + outCode + ":" + outMsg;
+        if (!emittedKeys.Add(dedupKey)) { return; }
+
+        JsonValue item = JsonValue.Object();
+        item.Set("range", range.ToJson());
+        item.SetInt("severity", sev);
+        if (outCode.Length > 0) {
+            item.SetString("code", outCode);
+        }
+        item.SetString("source", "zanc");
+        item.SetString("message", outMsg);
+        if (dataObj != null) {
+            item.Set("data", dataObj);
+        }
+        arr.Add(item);
+    }
+
+    private static void TranslateMemberDiag(
+        WorkspaceSnapshot snap,
+        SourceFile sf,
+        int fileId,
+        Diagnostic d,
+        ref string outCode,
+        ref string outMsg,
+        ref SourceSpan outSpan,
+        out JsonValue dataObj
+    ) {
+        dataObj = null;
+        string msg = d.Message != null ? d.Message : "";
+
+        // Find matching MemberAccess node at or inside diagnostic span.
+        int memNodeId = LspDiagnosticAdapter.FindMemberAccessAtSpan(snap, fileId, d.Location);
+        if (memNodeId < 0) {
+            // Non-member S0114 (e.g. unqualified overload error): preserve message.
+            return;
+        }
+
+        AstNode mem = snap.Arena.GetNode(memNodeId);
+        string memberName = mem.NameId > 0 ? snap.Interner.Get(mem.NameId) : "";
+        if (memberName.Length == 0) { return; }
+
+        bool isMethodCall = LspDiagnosticAdapter.IsCallTarget(snap, memNodeId);
+
+        // Determine receiver type symbol & formatted full name.
+        string typeFullName = "";
+        int recvTypeSym = 0;
+        if (mem.A >= 0 && mem.A < snap.Arena.NodeCount()) {
+            int rTypeId = snap.Sema.GetNodeType(mem.A);
+            int rSymId = snap.Sema.GetNodeSymbol(mem.A);
+            if (rSymId > 0 && snap.Sema.Symbols.GetSymbol(rSymId).IsTypeSymbol()) {
+                recvTypeSym = rSymId;
+            } else if (rTypeId > 0 && !snap.Sema.Types.IsError(rTypeId)) {
+                SemaType rti = snap.Sema.Types.GetType(rTypeId);
+                if (rti.Kind == TypeKind.Nullable || rti.Kind == TypeKind.Ref) {
+                    rti = snap.Sema.Types.GetType(rti.ElemTypeId);
+                }
+                if (rti.SymId > 0) {
+                    recvTypeSym = rti.SymId;
+                } else if (rti.Kind == TypeKind.GenericInst) {
+                    recvTypeSym = snap.Sema.Types.GetType(rti.ElemTypeId).SymId;
+                }
+            }
+            if (recvTypeSym > 0) {
+                Symbol rts = snap.Sema.Symbols.GetSymbol(recvTypeSym);
+                typeFullName = rts.FullNameId > 0 ? snap.Interner.Get(rts.FullNameId) : snap.Interner.Get(rts.NameId);
+            } else if (rTypeId > 0 && !snap.Sema.Types.IsError(rTypeId)) {
+                typeFullName = snap.Sema.Types.FormatType(rTypeId, snap.Sema.Symbols, snap.Interner);
+            }
+        }
+        if (typeFullName.Length == 0) {
+            typeFullName = LspDiagnosticAdapter.ExtractFirstQuoted(msg);
+        }
+
+        // Extract suggestion from compiler message or fix hint ("did you mean 'X'").
+        string suggestion = LspDiagnosticAdapter.ExtractDidYouMean(msg);
+        if (suggestion.Length == 0 && d.FixHint != null && d.FixHint.Length > 0) {
+            suggestion = LspDiagnosticAdapter.ExtractFirstQuoted(d.FixHint);
+        }
+        if (suggestion.Length == 0 && recvTypeSym > 0) {
+            suggestion = LspDiagnosticAdapter.FindClosestMemberSuggestion(snap, recvTypeSym, memberName, isMethodCall);
+        }
+
+        // Compute exact spans: `.MemberName` for diagnostic range, `MemberName` for fix-it range.
+        SourceSpan nameSpan = LspAnalyzer.FindMemberNameSpan(sf, snap.Arena, mem, memberName);
+        if (nameSpan.IsValid()) {
+            int dotStart = nameSpan.Start;
+            while (dotStart > mem.Span.Start && (sf.Text[dotStart - 1] & 255) != 46) {
+                dotStart = dotStart - 1;
+            }
+            if (dotStart > mem.Span.Start && (sf.Text[dotStart - 1] & 255) == 46) {
+                outSpan = new SourceSpan(fileId, dotStart - 1, nameSpan.End() - (dotStart - 1));
+            } else {
+                outSpan = nameSpan;
+            }
+        }
+
+        bool hasNamespace = typeFullName.Contains(".");
+        string kindWord = isMethodCall ? "has no method" : "has no member";
+        if (hasNamespace) {
+            outCode = "E2084";
+            outMsg = "[E2084] type '" + typeFullName + "' " + kindWord + " '" + memberName + "'";
+        } else {
+            outCode = "E2085";
+            outMsg = "[E2085] '" + typeFullName + "' " + kindWord + " '" + memberName + "'";
+        }
+        if (suggestion.Length > 0) {
+            outMsg = outMsg + " -- did you mean '" + suggestion + "'?";
+            if (nameSpan.IsValid()) {
+                dataObj = LspDiagnosticAdapter.BuildFixData(snap.SpanToRange(nameSpan), suggestion);
+            }
+        }
+    }
+
+    // ---- E2116: Unawaited async call used as value ----
+
+    private static void EmitUnawaitedAsyncDiagnostics(
+        WorkspaceSnapshot snap,
+        SourceFile sf,
+        int fileId,
+        HashSet<string> emittedKeys,
+        HashSet<int> unawaitedOffsets,
+        JsonValue arr
+    ) {
+        if (snap.Arena == null || snap.Sema == null) { return; }
+        int unitId = snap.GetUnitId(fileId);
+        if (unitId < 0) { return; }
+
+        int nodeCount = snap.Arena.NodeCount();
+        for (int nid = 0; nid < nodeCount; nid = nid + 1) {
+            AstNode n = snap.Arena.GetNode(nid);
+            if (n.Kind != AstKind.Call || !n.Span.IsValid() || n.Span.FileId != fileId) { continue; }
+            int symId = snap.Sema.GetNodeSymbol(nid);
+            if (symId <= 0 && n.A >= 0 && n.A < nodeCount) {
+                symId = snap.Sema.GetNodeSymbol(n.A);
+            }
+            if (symId <= 0) { continue; }
+            Symbol s = snap.Sema.Symbols.GetSymbol(symId);
+            if (!s.IsValid() || s.Kind != SymbolKind.Method) { continue; }
+
+            bool isAsync = (s.Flags & AstFlags.Async()) != 0;
+            if (!isAsync && s.AstNodeId >= 0 && s.AstNodeId < nodeCount) {
+                AstNode declNode = snap.Arena.GetNode(s.AstNodeId);
+                isAsync = (declNode.Flags & AstFlags.Async()) != 0;
+            }
+            if (!isAsync) { continue; }
+
+            // Check if this Call is directly awaited or returned as Task or discarded as expression statement.
+            if (LspDiagnosticAdapter.IsCallAwaitedOrTaskTarget(snap, nid)) { continue; }
+
+            string mName = snap.Interner.Get(s.NameId);
+            LspRange diagRange = snap.SpanToRange(n.Span);
+            LspPosition insertPos = diagRange.Start;
+            LspRange fixRange = new LspRange(insertPos, insertPos);
+            string msg = "[E2116] async call '" + mName + "' used as a value without 'await': write 'await " + mName + "(...)'";
+
+            string key = Convert.ToString(diagRange.Start.Line) + ":" + Convert.ToString(diagRange.Start.Character) + ":E2116:" + msg;
+            if (!emittedKeys.Add(key)) { continue; }
+            unawaitedOffsets.Add(n.Span.Start);
+
+            JsonValue item = JsonValue.Object();
+            item.Set("range", diagRange.ToJson());
+            item.SetInt("severity", 1);
+            item.SetString("code", "E2116");
+            item.SetString("source", "zanc");
+            item.SetString("message", msg);
+            item.Set("data", LspDiagnosticAdapter.BuildFixData(fixRange, "await "));
+            arr.Add(item);
+        }
+    }
+
+    private static bool IsCallAwaitedOrTaskTarget(WorkspaceSnapshot snap, int callNodeId) {
+        int nodeCount = snap.Arena.NodeCount();
+        for (int pid = 0; pid < nodeCount; pid = pid + 1) {
+            AstNode p = snap.Arena.GetNode(pid);
+            if (p.Kind == AstKind.AwaitExpr && p.A == callNodeId) {
+                return true;
+            }
+            if (p.Kind == AstKind.ExprStmt && p.A == callNodeId) {
+                return true;
+            }
+            if (p.Kind == AstKind.VarDecl && p.B == callNodeId) {
+                if (p.A < 0) { return true; }
+                int declType = snap.Sema.GetNodeType(pid);
+                if (declType > 0) {
+                    string tStr = snap.Sema.Types.FormatType(declType, snap.Sema.Symbols, snap.Interner);
+                    if (tStr == "Task" || tStr.StartsWith("Task<") || tStr == "System.Threading.Tasks.Task" || tStr.StartsWith("System.Threading.Tasks.Task<")) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (p.Kind == AstKind.Assign && p.B == callNodeId) {
+                return false;
+            }
+            if (p.Kind == AstKind.Binary && (p.A == callNodeId || p.B == callNodeId)) {
+                return false;
+            }
+            if (p.Kind == AstKind.Unary && p.A == callNodeId) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // ---- E1005 / E1013: Namespace & using visibility check ----
+
+    private static void EmitNamespaceVisibilityDiagnostics(
+        WorkspaceSnapshot snap,
+        SourceFile sf,
+        int fileId,
+        HashSet<string> emittedKeys,
+        JsonValue arr
+    ) {
+        if (snap.Arena == null || snap.Sema == null) { return; }
+        int unitId = snap.GetUnitId(fileId);
+        if (unitId < 0) { return; }
+
+        // 1. Collect declared namespace and using imports in this unit.
+        string fileNs = "";
+        HashSet<string> usings = new HashSet<string>();
+        AstNode unit = snap.Arena.GetNode(unitId);
+        for (int i = 0; i < unit.ListLen; i = i + 1) {
+            int cid = snap.Arena.GetChild(unitId, i);
+            AstNode cn = snap.Arena.GetNode(cid);
+            if (cn.Kind == AstKind.Namespace && cn.NameId > 0) {
+                fileNs = snap.Interner.Get(cn.NameId);
+            } else if (cn.Kind == AstKind.Using && cn.NameId > 0) {
+                usings.Add(snap.Interner.Get(cn.NameId));
+            }
+        }
+
+        // 2. Index all known user/stdlib type symbols by full qualified name and enclosing type path.
+        HashSet<string> allFullTypes = new HashSet<string>();
+        Dictionary<string, List<string>> simpleToFull = new Dictionary<string, List<string>>();
+        int symCount = snap.Sema.Symbols.SymbolCount();
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            Symbol s = snap.Sema.Symbols.GetSymbol(sid);
+            if (!s.IsValid() || !s.IsTypeSymbol()) { continue; }
+            string simple = s.NameId > 0 ? snap.Interner.Get(s.NameId) : "";
+            if (simple.Length == 0) { continue; }
+            string full = LspDiagnosticAdapter.ComputeFullTypeName(snap, sid);
+            if (full.Length == 0) { full = simple; }
+            allFullTypes.Add(full);
+            List<string> bucket = null;
+            if (!simpleToFull.TryGetValue(simple, out bucket)) {
+                bucket = new List<string>();
+                simpleToFull[simple] = bucket;
+            }
+            bucket.Add(full);
+        }
+
+        // 3. Collect generic type parameter names declared in this file along with their enclosing spans.
+        List<int> tpStarts = new List<int>();
+        List<int> tpEnds = new List<int>();
+        List<string> tpNames = new List<string>();
+        int nodeCount = snap.Arena.NodeCount();
+        for (int nid = 0; nid < nodeCount; nid = nid + 1) {
+            AstNode n = snap.Arena.GetNode(nid);
+            if (!n.Span.IsValid() || n.Span.FileId != fileId) { continue; }
+            int tpList = -1;
+            if (n.Kind == AstKind.ClassDecl || n.Kind == AstKind.StructDecl ||
+                n.Kind == AstKind.InterfaceDecl || n.Kind == AstKind.DelegateDecl) {
+                tpList = n.A;
+            } else if (n.Kind == AstKind.MethodDecl) {
+                tpList = n.B;
+            }
+            if (tpList >= 0 && tpList < nodeCount) {
+                AstNode tpNode = snap.Arena.GetNode(tpList);
+                for (int i = 0; i < tpNode.ListLen; i = i + 1) {
+                    AstNode tp = snap.Arena.GetNode(snap.Arena.GetChild(tpList, i));
+                    if (tp.Kind == AstKind.TypeParamDecl && tp.NameId > 0) {
+                        tpStarts.Add(n.Span.Start);
+                        tpEnds.Add(n.Span.End());
+                        tpNames.Add(snap.Interner.Get(tp.NameId));
+                    }
+                }
+            }
+        }
+
+        // 4. Validate every TypeNamed / TypeGeneric reference in this file.
+        for (int nid = 0; nid < nodeCount; nid = nid + 1) {
+            AstNode n = snap.Arena.GetNode(nid);
+            if (!n.Span.IsValid() || n.Span.FileId != fileId) { continue; }
+            if (n.Kind != AstKind.TypeNamed && n.Kind != AstKind.TypeGeneric) { continue; }
+            if (n.NameId <= 0) { continue; }
+
+            string rawName = snap.Interner.Get(n.NameId);
+            if (rawName.Length == 0 || LspDiagnosticAdapter.IsBuiltinPrimitiveType(rawName)) { continue; }
+
+            // Type parameter in enclosing generic declaration?
+            bool isTypeParam = false;
+            for (int k = 0; k < tpNames.Count; k = k + 1) {
+                if (tpNames[k] == rawName && n.Span.Start >= tpStarts[k] && n.Span.Start <= tpEnds[k]) {
+                    isTypeParam = true;
+                    break;
+                }
+            }
+            if (isTypeParam) { continue; }
+
+            if (LspDiagnosticAdapter.IsTypeNameVisible(rawName, fileNs, usings, allFullTypes, simpleToFull)) {
+                continue;
+            }
+
+            bool isBase = LspDiagnosticAdapter.IsBaseTypeSpan(snap, fileId, n.Span);
+            string code = isBase ? "E1013" : "E1005";
+            string msg = isBase
+                ? ("[E1013] undefined base type '" + rawName + "'")
+                : ("[E1005] undefined type '" + rawName + "'");
+            LspRange range = snap.SpanToRange(n.Span);
+            string key = Convert.ToString(range.Start.Line) + ":" + Convert.ToString(range.Start.Character) + ":" + code + ":" + msg;
+            if (!emittedKeys.Add(key)) { continue; }
+
+            JsonValue item = JsonValue.Object();
+            item.Set("range", range.ToJson());
+            item.SetInt("severity", 1);
+            item.SetString("code", code);
+            item.SetString("source", "zanc");
+            item.SetString("message", msg);
+            arr.Add(item);
+        }
+    }
+
+    private static string ComputeFullTypeName(WorkspaceSnapshot snap, int symId) {
+        Symbol s = snap.Sema.Symbols.GetSymbol(symId);
+        if (!s.IsValid()) { return ""; }
+        if (s.FullNameId > 0) {
+            string fn = snap.Interner.Get(s.FullNameId);
+            if (fn.Length > 0) { return fn; }
+        }
+        string name = s.NameId > 0 ? snap.Interner.Get(s.NameId) : "";
+        if (s.ParentSymId > 0) {
+            Symbol ps = snap.Sema.Symbols.GetSymbol(s.ParentSymId);
+            if (ps.IsValid() && (ps.Kind == SymbolKind.Namespace || ps.IsTypeSymbol())) {
+                string pFull = LspDiagnosticAdapter.ComputeFullTypeName(snap, s.ParentSymId);
+                if (pFull.Length > 0) { return pFull + "." + name; }
+            }
+        }
+        return name;
+    }
+
+    private static bool IsBuiltinPrimitiveType(string name) {
+        return name == "void" || name == "bool" || name == "byte" || name == "sbyte" ||
+               name == "short" || name == "ushort" || name == "int" || name == "uint" ||
+               name == "long" || name == "ulong" || name == "float" || name == "double" ||
+               name == "char" || name == "string" || name == "object" || name == "nint" ||
+               name == "nuint" || name == "var" || name == "dynamic" || name == "decimal" ||
+               name == "Task" || name == "List" || name == "Dictionary" || name == "HashSet" ||
+               name == "Span" || name == "ReadOnlySpan" || name == "Action" || name == "Func" ||
+               name == "Exception" || name == "StringBuilder";
+    }
+
+    private static bool IsTypeNameVisible(
+        string rawName,
+        string fileNs,
+        HashSet<string> usings,
+        HashSet<string> allFullTypes,
+        Dictionary<string, List<string>> simpleToFull
+    ) {
+        if (rawName.Contains(".")) {
+            // Exact fully-qualified match (e.g. App.Shared.Helper).
+            if (allFullTypes.Contains(rawName)) { return true; }
+            // Relative to current file namespace (e.g. Helper.Nested inside App.Shared).
+            if (fileNs.Length > 0 && allFullTypes.Contains(fileNs + "." + rawName)) {
+                return true;
+            }
+            // Relative to any imported namespace (e.g. Helper.Nested with `using App.Shared;`).
+            foreach (string u in usings) {
+                if (allFullTypes.Contains(u + "." + rawName)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Unqualified type name: visible if global, in current namespace, or in a `using` namespace.
+        if (allFullTypes.Contains(rawName)) { return true; }
+        if (fileNs.Length > 0 && allFullTypes.Contains(fileNs + "." + rawName)) {
+            return true;
+        }
+        foreach (string u in usings) {
+            if (allFullTypes.Contains(u + "." + rawName)) {
+                return true;
+            }
+        }
+        // Also check parent namespaces of fileNs (e.g. file in A.B can see A.Foo).
+        if (fileNs.Length > 0) {
+            string prefix = fileNs;
+            int dot = prefix.LastIndexOf(".");
+            while (dot > 0) {
+                prefix = prefix.Substring(0, dot);
+                if (allFullTypes.Contains(prefix + "." + rawName)) {
+                    return true;
+                }
+                dot = prefix.LastIndexOf(".");
+            }
+        }
+        return false;
+    }
+
+    // ---- E1009: Reserved built-in type collision ----
+
+    private static void EmitReservedTypeDiagnostics(
+        WorkspaceSnapshot snap,
+        SourceFile sf,
+        int fileId,
+        HashSet<string> emittedKeys,
+        JsonValue arr
+    ) {
+        if (snap.Arena == null) { return; }
+        int nodeCount = snap.Arena.NodeCount();
+        for (int nid = 0; nid < nodeCount; nid = nid + 1) {
+            AstNode n = snap.Arena.GetNode(nid);
+            if (!n.Span.IsValid() || n.Span.FileId != fileId) { continue; }
+            if (n.Kind != AstKind.ClassDecl && n.Kind != AstKind.StructDecl &&
+                n.Kind != AstKind.InterfaceDecl && n.Kind != AstKind.EnumDecl &&
+                n.Kind != AstKind.DelegateDecl) {
+                continue;
+            }
+            if (n.NameId <= 0) { continue; }
+            string name = snap.Interner.Get(n.NameId);
+            if (!LspDiagnosticAdapter.IsReservedBuiltinTypeName(name)) { continue; }
+
+            SourceSpan nameSpan = LspAnalyzer.FindNameSpan(sf, n.Span, name);
+            LspRange range = snap.SpanToRange(nameSpan);
+            string msg = "[E1009] type declaration '" + name + "' collides with a built-in type name";
+            string key = Convert.ToString(range.Start.Line) + ":" + Convert.ToString(range.Start.Character) + ":E1009:" + msg;
+            if (!emittedKeys.Add(key)) { continue; }
+
+            JsonValue item = JsonValue.Object();
+            item.Set("range", range.ToJson());
+            item.SetInt("severity", 1);
+            item.SetString("code", "E1009");
+            item.SetString("source", "zanc");
+            item.SetString("message", msg);
+            arr.Add(item);
+        }
+    }
+
+    private static bool IsReservedBuiltinTypeName(string name) {
+        return name == "Task" || name == "List" || name == "Dictionary" ||
+               name == "StringBuilder" || name == "Span" || name == "ReadOnlySpan" ||
+               name == "Exception" || name == "Console" || name == "Math";
+    }
+
+    private static bool IsReservedTypeCollisionMessage(string msg) {
+        if (msg == null) { return false; }
+        return msg.Contains("'Task'") || msg.Contains(".Task'");
+    }
+
+    // ---- E1015 (missing interface method) & E2093 (missing abstract override) ----
+
+    private static void EmitMissingMemberImplementationDiagnostics(
+        WorkspaceSnapshot snap,
+        SourceFile sf,
+        int fileId,
+        HashSet<string> emittedKeys,
+        JsonValue arr
+    ) {
+        if (snap.Arena == null || snap.Sema == null) { return; }
+        int nodeCount = snap.Arena.NodeCount();
+        for (int nid = 0; nid < nodeCount; nid = nid + 1) {
+            AstNode n = snap.Arena.GetNode(nid);
+            if (!n.Span.IsValid() || n.Span.FileId != fileId) { continue; }
+            if (n.Kind != AstKind.ClassDecl && n.Kind != AstKind.StructDecl) { continue; }
+            if ((n.Flags & AstFlags.Abstract()) != 0) { continue; }
+
+            int typeSymId = snap.Sema.GetNodeSymbol(nid);
+            if (typeSymId <= 0) { continue; }
+            Symbol ts = snap.Sema.Symbols.GetSymbol(typeSymId);
+            if (!ts.IsValid()) { continue; }
+            string typeName = snap.Interner.Get(ts.NameId);
+            SourceSpan nameSpan = LspAnalyzer.FindNameSpan(sf, n.Span, typeName);
+            LspRange range = snap.SpanToRange(nameSpan);
+
+            // 1. Check implemented interfaces (E1015).
+            int ifaceCount = snap.Sema.Symbols.GetInterfaceCount(typeSymId);
+            for (int i = 0; i < ifaceCount; i = i + 1) {
+                int ifaceTypeId = snap.Sema.Symbols.GetInterface(typeSymId, i);
+                int ifaceSymId = snap.Sema.Types.GetType(ifaceTypeId).SymId;
+                if (ifaceSymId <= 0) { continue; }
+                int mCount = snap.Sema.Symbols.GetMemberCount(ifaceSymId);
+                for (int m = 0; m < mCount; m = m + 1) {
+                    int mSymId = snap.Sema.Symbols.GetMember(ifaceSymId, m);
+                    Symbol ms = snap.Sema.Symbols.GetSymbol(mSymId);
+                    if (!ms.IsValid() || ms.Kind != SymbolKind.Method || ms.IsStatic()) { continue; }
+                    if (!LspDiagnosticAdapter.TypeHasConcreteMethod(snap, typeSymId, ms.NameId)) {
+                        string mName = snap.Interner.Get(ms.NameId);
+                        string msg = "[E1015] type '" + typeName + "' does not implement interface method '" + mName + "'";
+                        string key = Convert.ToString(range.Start.Line) + ":" + Convert.ToString(range.Start.Character) + ":E1015:" + msg;
+                        if (emittedKeys.Add(key)) {
+                            JsonValue item = JsonValue.Object();
+                            item.Set("range", range.ToJson());
+                            item.SetInt("severity", 1);
+                            item.SetString("code", "E1015");
+                            item.SetString("source", "zanc");
+                            item.SetString("message", msg);
+                            arr.Add(item);
+                        }
+                    }
+                }
+            }
+
+            // 2. Check inherited abstract base class methods (E2093).
+            int baseSymId = ts.BaseSymId;
+            int depth = 0;
+            while (baseSymId > 0 && depth < 16) {
+                depth = depth + 1;
+                Symbol bs = snap.Sema.Symbols.GetSymbol(baseSymId);
+                if (!bs.IsValid()) { break; }
+                string baseFull = bs.FullNameId > 0 ? snap.Interner.Get(bs.FullNameId) : snap.Interner.Get(bs.NameId);
+                int bmCount = snap.Sema.Symbols.GetMemberCount(baseSymId);
+                for (int m = 0; m < bmCount; m = m + 1) {
+                    int mSymId = snap.Sema.Symbols.GetMember(baseSymId, m);
+                    Symbol ms = snap.Sema.Symbols.GetSymbol(mSymId);
+                    if (!ms.IsValid() || ms.Kind != SymbolKind.Method) { continue; }
+                    if ((ms.Flags & AstFlags.Abstract()) == 0) { continue; }
+                    if (!LspDiagnosticAdapter.TypeHasConcreteMethod(snap, typeSymId, ms.NameId)) {
+                        string mName = snap.Interner.Get(ms.NameId);
+                        string msg = "[E2093] non-abstract class '" + typeName + "' does not implement abstract method '" + mName + "' inherited from '" + baseFull + "'";
+                        string key = Convert.ToString(range.Start.Line) + ":" + Convert.ToString(range.Start.Character) + ":E2093:" + msg;
+                        if (emittedKeys.Add(key)) {
+                            JsonValue item = JsonValue.Object();
+                            item.Set("range", range.ToJson());
+                            item.SetInt("severity", 1);
+                            item.SetString("code", "E2093");
+                            item.SetString("source", "zanc");
+                            item.SetString("message", msg);
+                            arr.Add(item);
+                        }
+                    }
+                }
+                baseSymId = bs.BaseSymId;
+            }
+        }
+    }
+
+    private static bool TypeHasConcreteMethod(WorkspaceSnapshot snap, int typeSymId, int methodNameId) {
+        int cur = typeSymId;
+        int depth = 0;
+        while (cur > 0 && depth < 16) {
+            depth = depth + 1;
+            int mCount = snap.Sema.Symbols.GetMemberCount(cur);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mid = snap.Sema.Symbols.GetMember(cur, i);
+                Symbol ms = snap.Sema.Symbols.GetSymbol(mid);
+                if (ms.IsValid() && ms.Kind == SymbolKind.Method && ms.NameId == methodNameId && (ms.Flags & AstFlags.Abstract()) == 0) {
+                    return true;
+                }
+            }
+            cur = snap.Sema.Symbols.GetSymbol(cur).BaseSymId;
+        }
+        return false;
+    }
+
+    // ---- Helpers ----
+
+    private static JsonValue BuildFixData(LspRange fixRange, string newText) {
+        JsonValue fix = JsonValue.Object();
+        fix.Set("range", fixRange.ToJson());
+        fix.SetString("newText", newText != null ? newText : "");
+        JsonValue data = JsonValue.Object();
+        data.Set("fix", fix);
+        return data;
+    }
+
+    private static bool IsBaseTypeSpan(WorkspaceSnapshot snap, int fileId, SourceSpan loc) {
+        if (snap.Arena == null) { return false; }
+        int nodeCount = snap.Arena.NodeCount();
+        for (int nid = 0; nid < nodeCount; nid = nid + 1) {
+            AstNode n = snap.Arena.GetNode(nid);
+            if (n.Kind != AstKind.ClassDecl && n.Kind != AstKind.StructDecl && n.Kind != AstKind.InterfaceDecl) {
+                continue;
+            }
+            if (!n.Span.IsValid() || n.Span.FileId != fileId) { continue; }
+            if (n.B >= 0 && n.B < nodeCount) {
+                AstNode baseList = snap.Arena.GetNode(n.B);
+                if (baseList.Kind == AstKind.NodeList) {
+                    for (int i = 0; i < baseList.ListLen; i = i + 1) {
+                        int bId = snap.Arena.GetChild(n.B, i);
+                        if (bId < 0 || bId >= nodeCount) { continue; }
+                        AstNode bn = snap.Arena.GetNode(bId);
+                        if (bn.Span.IsValid() && bn.Span.FileId == fileId &&
+                            loc.Start >= bn.Span.Start && loc.Start <= bn.Span.End()) {
+                            return true;
+                        }
+                    }
+                } else if (baseList.Span.IsValid() && baseList.Span.FileId == fileId &&
+                           loc.Start >= baseList.Span.Start && loc.Start <= baseList.Span.End()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static int FindMemberAccessAtSpan(WorkspaceSnapshot snap, int fileId, SourceSpan loc) {
+        if (snap.Arena == null) { return -1; }
+        int best = -1;
+        int bestLen = 2147483647;
+        int nodeCount = snap.Arena.NodeCount();
+        for (int nid = 0; nid < nodeCount; nid = nid + 1) {
+            AstNode n = snap.Arena.GetNode(nid);
+            if (n.Kind != AstKind.MemberAccess || !n.Span.IsValid() || n.Span.FileId != fileId) { continue; }
+            if (n.Span.Start == loc.Start && n.Span.Length == loc.Length) { return nid; }
+            if (n.Span.Start >= loc.Start && n.Span.End() <= loc.End() && n.Span.Length < bestLen) {
+                bestLen = n.Span.Length;
+                best = nid;
+            }
+        }
+        return best;
+    }
+
+    private static bool IsCallTarget(WorkspaceSnapshot snap, int memNodeId) {
+        int nodeCount = snap.Arena.NodeCount();
+        for (int nid = 0; nid < nodeCount; nid = nid + 1) {
+            AstNode n = snap.Arena.GetNode(nid);
+            if (n.Kind == AstKind.Call && n.A == memNodeId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static SourceSpan NormalizeSyntaxTokenSpan(SourceFile sf, SourceSpan loc) {
+        if (sf == null || !loc.IsValid() || loc.Start < 0 || loc.Start >= sf.Text.Length) {
+            return loc;
+        }
+        if (loc.Length > 0) { return loc; }
+        return new SourceSpan(loc.FileId, loc.Start, 1);
+    }
+
+    private static string ExtractFirstQuoted(string msg) {
+        if (msg == null || msg.Length == 0) { return ""; }
+        int q1 = msg.IndexOf("'");
+        if (q1 < 0 || q1 + 1 >= msg.Length) { return ""; }
+        int q2 = msg.IndexOf("'", q1 + 1);
+        if (q2 <= q1 + 1) { return ""; }
+        return msg.Substring(q1 + 1, q2 - q1 - 1);
+    }
+
+    private static string ExtractDidYouMean(string msg) {
+        if (msg == null || msg.Length == 0) { return ""; }
+        int idx = msg.IndexOf("did you mean '");
+        if (idx < 0) { return ""; }
+        int start = idx + 14;
+        int end = msg.IndexOf("'", start);
+        if (end <= start) { return ""; }
+        return msg.Substring(start, end - start);
+    }
+
+    private static string FindClosestMemberSuggestion(WorkspaceSnapshot snap, int typeSymId, string target, bool methodsOnly) {
+        if (typeSymId <= 0 || target == null || target.Length == 0) { return ""; }
+        string best = "";
+        int bestDist = 3;
+        int cur = typeSymId;
+        int depth = 0;
+        while (cur > 0 && depth < 16) {
+            depth = depth + 1;
+            int mCount = snap.Sema.Symbols.GetMemberCount(cur);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mid = snap.Sema.Symbols.GetMember(cur, i);
+                Symbol ms = snap.Sema.Symbols.GetSymbol(mid);
+                if (!ms.IsValid() || ms.NameId <= 0) { continue; }
+                if (ms.Kind == SymbolKind.Ctor || ms.Kind == SymbolKind.Dtor) { continue; }
+                if (methodsOnly && ms.Kind != SymbolKind.Method) { continue; }
+                string cand = snap.Interner.Get(ms.NameId);
+                if (cand.Length == 0 || cand == target) { continue; }
+                int d = LspDiagnosticAdapter.Levenshtein(target, cand);
+                if (d < bestDist || (d == bestDist && best.Length > 0 && cand.CompareTo(best) < 0)) {
+                    bestDist = d;
+                    best = cand;
+                }
+            }
+            cur = snap.Sema.Symbols.GetSymbol(cur).BaseSymId;
+        }
+        return bestDist <= 2 ? best : "";
+    }
+
+    private static int Levenshtein(string a, string b) {
+        int n = a.Length;
+        int m = b.Length;
+        if (n == 0) { return m; }
+        if (m == 0) { return n; }
+        int[] prev = new int[m + 1];
+        int[] curr = new int[m + 1];
+        for (int j = 0; j <= m; j = j + 1) { prev[j] = j; }
+        for (int i = 1; i <= n; i = i + 1) {
+            curr[0] = i;
+            int ca = a[i - 1] & 255;
+            for (int j = 1; j <= m; j = j + 1) {
+                int cb = b[j - 1] & 255;
+                int cost = ca == cb ? 0 : 1;
+                int del = prev[j] + 1;
+                int ins = curr[j - 1] + 1;
+                int sub = prev[j - 1] + cost;
+                int best = del < ins ? del : ins;
+                if (sub < best) { best = sub; }
+                curr[j] = best;
+            }
+            for (int j = 0; j <= m; j = j + 1) { prev[j] = curr[j]; }
+        }
+        return prev[m];
+    }
+}

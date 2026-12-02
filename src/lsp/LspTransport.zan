@@ -1,0 +1,186 @@
+using System;
+using System.Platform;
+using System.Threading;
+using Zan.Common;
+
+namespace Zan.Lsp;
+
+// Thread-safe Content-Length JSON-RPC 2.0 transport supporting both stdio pipes
+// and loopback TCP (--port <port>) using stdlib PAL networking.
+public class LspTransport {
+    #if WINDOWS
+    [DllImport("crt", EntryPoint = "_setmode")]
+    private static extern int SetStreamMode(int fd, int mode);
+    [DllImport("crt", EntryPoint = "_fdopen")]
+    private static extern nint OpenStream(int fd, string mode);
+    [DllImport("crt", EntryPoint = "_read")]
+    private static extern int ReadFd(int fd, nint buf, int count);
+    #else
+    [DllImport("crt", EntryPoint = "fdopen")]
+    private static extern nint OpenStream(int fd, string mode);
+    [DllImport("crt", EntryPoint = "read")]
+    private static extern nint ReadFd(int fd, nint buf, nint count);
+    #endif
+    [DllImport("crt", EntryPoint = "fputs")]
+    private static extern int WriteStream(string text, nint stream);
+    [DllImport("crt", EntryPoint = "fflush")]
+    private static extern int FlushStream(nint stream);
+    [DllImport("crt", EntryPoint = "fclose")]
+    private static extern int CloseStream(nint stream);
+
+    private bool isTcp;
+    private nint outputStream;
+    private nint listenSock;
+    private nint clientSock;
+    private Mutex writeLock;
+
+    public LspTransport() {
+        this.isTcp = false;
+        this.outputStream = 0;
+        this.listenSock = (nint)(0 - 1);
+        this.clientSock = (nint)(0 - 1);
+        this.writeLock = new Mutex();
+    }
+
+    public bool OpenStdio() {
+        this.isTcp = false;
+        #if WINDOWS
+        LspTransport.SetStreamMode(0, 0x8000); // _O_BINARY on stdin
+        LspTransport.SetStreamMode(1, 0x8000); // _O_BINARY on stdout
+        #endif
+        this.outputStream = LspTransport.OpenStream(1, "wb");
+        return this.outputStream != 0;
+    }
+
+    public bool ListenAndAcceptTcp(int port) {
+        this.isTcp = true;
+        Pal.Network.Initialize();
+
+        nint sock = Pal.Network.CreateTcpSocket(false);
+        if (!LspTransport.IsValidSocket(sock)) {
+            Console.ErrorWriteLine("zan-lsp: failed to create TCP socket");
+            return false;
+        }
+        Pal.Network.SetReuseAddress(sock, true);
+
+        // 127.0.0.1 in network byte order: 127 | (1 << 24) = 16777343
+        byte[] addr = Pal.Network.CreateSockAddrV4(16777343, port);
+        if (Pal.Network.Bind(sock, addr, addr.Length) != 0) {
+            Console.ErrorWriteLine("zan-lsp: failed to bind 127.0.0.1:" + port.ToString());
+            Pal.Network.CloseSocket(sock);
+            return false;
+        }
+        if (Pal.Network.Listen(sock, 1) != 0) {
+            Console.ErrorWriteLine("zan-lsp: failed to listen on 127.0.0.1:" + port.ToString());
+            Pal.Network.CloseSocket(sock);
+            return false;
+        }
+
+        int actualPort = Pal.Network.GetLocalPort(sock);
+        if (actualPort <= 0) { actualPort = port; }
+        this.listenSock = sock;
+
+        Console.WriteLine("zan-lsp: listening on 127.0.0.1:" + actualPort.ToString());
+        LspTransport.FlushStream(0);
+
+        byte[] clientAddr = new byte[16];
+        byte[] addrLen = new byte[4];
+        addrLen[0] = 16;
+        nint client = Pal.Network.Accept(sock, clientAddr, addrLen);
+        if (!LspTransport.IsValidSocket(client)) {
+            Console.ErrorWriteLine("zan-lsp: accept failed");
+            Pal.Network.CloseSocket(sock);
+            this.listenSock = (nint)(0 - 1);
+            return false;
+        }
+
+        Pal.Network.SetNoDelay(client, true);
+        this.clientSock = client;
+        return true;
+    }
+
+    public int ReadChunk(byte[] buf) {
+        if (buf == null || buf.Length == 0) { return 0; }
+        if (this.isTcp) {
+            if (!LspTransport.IsValidSocket(this.clientSock)) { return 0; }
+            return Pal.Network.RecvFrom(this.clientSock, buf, buf.Length, 0, null, null);
+        }
+        #if WINDOWS
+        return LspTransport.ReadFd(0, (nint)buf, buf.Length);
+        #else
+        return (int)LspTransport.ReadFd(0, (nint)buf, (nint)buf.Length);
+        #endif
+    }
+
+    public void WriteJson(string jsonText) {
+        if (jsonText == null || jsonText.Length == 0) { return; }
+        string framed = RpcFramer.EncodeMessage(jsonText);
+        this.writeLock.WaitOne();
+        try {
+            if (this.isTcp) {
+                if (LspTransport.IsValidSocket(this.clientSock)) {
+                    LspTransport.SendAllTcp(this.clientSock, framed);
+                }
+            } else if (this.outputStream != 0) {
+                LspTransport.WriteStream(framed, this.outputStream);
+                LspTransport.FlushStream(this.outputStream);
+            }
+        } finally {
+            this.writeLock.ReleaseMutex();
+        }
+    }
+
+    public void Close() {
+        if (this.isTcp) {
+            if (LspTransport.IsValidSocket(this.clientSock)) {
+                Pal.Network.Shutdown(this.clientSock, 2);
+                Pal.Network.CloseSocket(this.clientSock);
+                this.clientSock = (nint)(0 - 1);
+            }
+            if (LspTransport.IsValidSocket(this.listenSock)) {
+                Pal.Network.CloseSocket(this.listenSock);
+                this.listenSock = (nint)(0 - 1);
+            }
+        } else if (this.outputStream != 0) {
+            LspTransport.CloseStream(this.outputStream);
+            this.outputStream = 0;
+        }
+        if (this.writeLock != null) {
+            this.writeLock.Dispose();
+            this.writeLock = null;
+        }
+    }
+
+    private static bool IsValidSocket(nint s) {
+        #if WINDOWS
+        return s != (nint)(0 - 1);
+        #else
+        return s >= 0;
+        #endif
+    }
+
+    private static void SendAllTcp(nint sock, string text) {
+        if (text == null || text.Length == 0) { return; }
+        int total = text.Length;
+        byte[] data = new byte[total];
+        for (int i = 0; i < total; i = i + 1) {
+            data[i] = (byte)(text[i] & 255);
+        }
+        int sent = 0;
+        while (sent < total) {
+            int rem = total - sent;
+            int n = 0;
+            if (sent == 0) {
+                n = Pal.Network.SendTo(sock, data, rem, 0, null, 0);
+            } else {
+                byte[] slice = new byte[rem];
+                for (int i = 0; i < rem; i = i + 1) {
+                    slice[i] = data[sent + i];
+                }
+                n = Pal.Network.SendTo(sock, slice, rem, 0, null, 0);
+            }
+            if (n <= 0) { break; }
+            sent = sent + n;
+        }
+    }
+}

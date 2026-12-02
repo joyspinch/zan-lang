@@ -10,28 +10,68 @@ namespace Zan.Lsp;
 public class DocumentStore {
     private Dictionary<string, LspDocument> docs;
     private List<string> docOrder;
+    private long nextRevision;
 
     public DocumentStore() {
         this.docs = new Dictionary<string, LspDocument>();
         this.docOrder = new List<string>();
+        this.nextRevision = 1;
+    }
+
+    public long CurrentRevision() {
+        return this.nextRevision;
+    }
+
+    public static string CanonicalUriKey(string uri) {
+        if (uri == null || uri.Length == 0) { return ""; }
+        #if WINDOWS
+        return DocumentStore.NormalizeComparePath(DocumentStore.UriToPath(uri)).ToLower();
+        #else
+        return DocumentStore.NormalizeComparePath(DocumentStore.UriToPath(uri));
+        #endif
+    }
+
+    private string FindStoredUri(string uri) {
+        if (uri == null || uri.Length == 0) { return ""; }
+        if (this.docs.ContainsKey(uri)) { return uri; }
+        string key = DocumentStore.CanonicalUriKey(uri);
+        for (int i = 0; i < this.docOrder.Count; i = i + 1) {
+            string stored = this.docOrder[i];
+            if (DocumentStore.CanonicalUriKey(stored) == key) {
+                return stored;
+            }
+        }
+        return "";
     }
 
     public LspDocument Open(string uri, string text, int version) {
         if (uri == null || uri.Length == 0) { return null; }
         string safeText = text != null ? text : "";
         string filePath = DocumentStore.UriToPath(uri);
-        LspDocument existing = null;
-        if (this.docs.TryGetValue(uri, out existing) && existing != null) {
-            existing.FilePath = filePath;
-            existing.Text = safeText;
-            existing.Version = version;
-            existing.RebuildLineOffsets();
-            return existing;
+        this.nextRevision = this.nextRevision + 1;
+        string existingUri = this.FindStoredUri(uri);
+        if (existingUri.Length > 0) {
+            LspDocument existing = null;
+            if (this.docs.TryGetValue(existingUri, out existing) && existing != null) {
+                existing.FilePath = filePath;
+                existing.Text = safeText;
+                existing.Version = version;
+                existing.Revision = this.nextRevision;
+                existing.RebuildLineOffsets();
+                return existing;
+            }
         }
         LspDocument doc = new LspDocument(uri, filePath, safeText, version);
+        doc.Revision = this.nextRevision;
         this.docs[uri] = doc;
         this.docOrder.Add(uri);
         return doc;
+    }
+
+    public bool ShouldAcceptChangeVersion(string uri, int incomingVersion) {
+        LspDocument doc = this.Get(uri);
+        if (doc == null) { return true; }
+        return incomingVersion > doc.Version;
     }
 
     public LspDocument UpdateFull(string uri, string text, int version) {
@@ -40,8 +80,10 @@ public class DocumentStore {
         if (doc == null) {
             return this.Open(uri, text, version);
         }
+        this.nextRevision = this.nextRevision + 1;
         doc.Text = text != null ? text : "";
         doc.Version = version;
+        doc.Revision = this.nextRevision;
         doc.RebuildLineOffsets();
         return doc;
     }
@@ -69,18 +111,31 @@ public class DocumentStore {
         if (endOff < doc.Text.Length) {
             sb.Append(doc.Text.Substring(endOff, doc.Text.Length - endOff));
         }
+        this.nextRevision = this.nextRevision + 1;
         doc.Text = sb.ToString();
         doc.Version = version;
+        doc.Revision = this.nextRevision;
         doc.RebuildLineOffsets();
         return doc;
     }
 
     public bool Close(string uri) {
+        int ignored = 0;
+        return this.CloseWithVersion(uri, out ignored);
+    }
+
+    public bool CloseWithVersion(string uri, out int lastVersion) {
+        lastVersion = 0;
         if (uri == null || uri.Length == 0) { return false; }
-        if (!this.docs.ContainsKey(uri)) { return false; }
-        this.docs.Remove(uri);
+        string storedUri = this.FindStoredUri(uri);
+        if (storedUri.Length == 0) { return false; }
+        LspDocument doc = null;
+        if (this.docs.TryGetValue(storedUri, out doc) && doc != null) {
+            lastVersion = doc.Version;
+        }
+        this.docs.Remove(storedUri);
         for (int i = 0; i < this.docOrder.Count; i = i + 1) {
-            if (this.docOrder[i] == uri) {
+            if (this.docOrder[i] == storedUri) {
                 this.docOrder.RemoveAt(i);
                 break;
             }
@@ -94,16 +149,28 @@ public class DocumentStore {
         if (this.docs.TryGetValue(uri, out doc)) {
             return doc;
         }
+        string storedUri = this.FindStoredUri(uri);
+        if (storedUri.Length > 0 && this.docs.TryGetValue(storedUri, out doc)) {
+            return doc;
+        }
         return null;
     }
 
     public LspDocument GetByPath(string path) {
         if (path == null || path.Length == 0) { return null; }
         string norm = DocumentStore.NormalizeComparePath(path);
+        #if WINDOWS
+        string normLower = norm.ToLower();
+        #endif
         for (int i = 0; i < this.docOrder.Count; i = i + 1) {
             LspDocument doc = this.Get(this.docOrder[i]);
-            if (doc != null && DocumentStore.NormalizeComparePath(doc.FilePath) == norm) {
-                return doc;
+            if (doc != null) {
+                string dp = DocumentStore.NormalizeComparePath(doc.FilePath);
+                #if WINDOWS
+                if (dp.ToLower() == normLower) { return doc; }
+                #else
+                if (dp == norm) { return doc; }
+                #endif
             }
         }
         return null;

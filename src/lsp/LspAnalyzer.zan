@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Threading;
 using Zan.Common;
 using Zan.Compiler.Base;
 using Zan.Compiler.Frontend;
@@ -14,6 +15,8 @@ public class LspAnalyzer {
     public List<string> SearchRoots;
     public string WorkspaceRoot;
     public string StdlibRoot;
+    public LspProjectScope ProjectScope;
+    public AtomicInt CancelRequested;
 
     private string cachedStdlibRoot;
     private List<string> cachedStdlibPaths;
@@ -24,15 +27,22 @@ public class LspAnalyzer {
         this.SearchRoots = new List<string>();
         this.WorkspaceRoot = "";
         this.StdlibRoot = "";
+        this.ProjectScope = new LspProjectScope();
+        this.CancelRequested = new AtomicInt(0);
         this.cachedStdlibRoot = "";
         this.cachedStdlibPaths = new List<string>();
         this.cachedStdlibHeaders = new List<FileHeaderInfo>();
         this.cachedStdlibTypeNamespaces = new Dictionary<string, List<string>>();
     }
 
+    public bool IsCancelled() {
+        return this.CancelRequested != null && this.CancelRequested.Load() != 0;
+    }
+
     public void SetWorkspaceRoot(string rootPath) {
         if (rootPath == null || rootPath.Length == 0) { return; }
         this.WorkspaceRoot = LspAnalyzer.TrimTrailingSlash(ModuleLoader.NormalizePath(rootPath));
+        this.ProjectScope.ResetWatches();
         this.DiscoverStdlibRoot();
     }
 
@@ -89,6 +99,35 @@ public class LspAnalyzer {
     // ---- Full Workspace Analysis ----
 
     public WorkspaceSnapshot AnalyzeWorkspace(DocumentStore store) {
+        return this.AnalyzeWorkspaceInternal(store, "", false);
+    }
+
+    // Analyzes only the `zan.proj` project scope (or loose workspace group) owning targetUri.
+    public WorkspaceSnapshot AnalyzeDocumentProject(DocumentStore store, string targetUri) {
+        return this.AnalyzeWorkspaceInternal(store, targetUri != null ? targetUri : "", false);
+    }
+
+    // Analyzes diagnostics for targetUri: isolates standalone files outside WorkspaceRoot
+    // so unrelated open files never collide on top-level type declarations.
+    public WorkspaceSnapshot AnalyzeDiagnosticsForUri(DocumentStore store, string targetUri) {
+        string uri = targetUri != null ? targetUri : "";
+        bool singleFileOnly = false;
+        if (uri.Length > 0) {
+            if (this.WorkspaceRoot.Length == 0) {
+                singleFileOnly = true;
+            } else {
+                LspDocument doc = store != null ? store.Get(uri) : null;
+                string dp = (doc != null && doc.FilePath.Length > 0) ? doc.FilePath : DocumentStore.UriToPath(uri);
+                string normDp = LspProjectScope.NormPath(dp);
+                if (!LspProjectScope.PathIsUnderOrEqual(this.WorkspaceRoot, normDp)) {
+                    singleFileOnly = true;
+                }
+            }
+        }
+        return this.AnalyzeWorkspaceInternal(store, uri, singleFileOnly);
+    }
+
+    private WorkspaceSnapshot AnalyzeWorkspaceInternal(DocumentStore store, string focusUri, bool singleFileOnly) {
         this.DiscoverStdlibRoot();
 
         SourceMap sourceMap = new SourceMap();
@@ -107,13 +146,37 @@ public class LspAnalyzer {
         HashSet<string> loadedPaths = new HashSet<string>();
         List<string> entryPaths = new List<string>();
 
-        // 1. Parse all open in-memory documents (in-memory edits always take precedence over disk).
-        List<LspDocument> openDocs = store != null ? store.AllDocuments() : new List<LspDocument>();
-        for (int i = 0; i < openDocs.Count; i = i + 1) {
-            LspDocument doc = openDocs[i];
+        List<LspDocument> allOpenDocs = store != null ? store.AllDocuments() : new List<LspDocument>();
+        bool scopedToProject = focusUri.Length > 0;
+        string focusProjectRoot = "";
+        if (scopedToProject) {
+            LspDocument focusDoc = store != null ? store.Get(focusUri) : null;
+            string focusPath = (focusDoc != null && focusDoc.FilePath.Length > 0)
+                ? focusDoc.FilePath
+                : DocumentStore.UriToPath(focusUri);
+            focusProjectRoot = this.ProjectScope.FindProjectRoot(focusPath, this.WorkspaceRoot);
+        }
+
+        // 1. Parse open in-memory documents in scope (in-memory edits always take precedence over disk).
+        List<LspDocument> scopedOpenDocs = new List<LspDocument>();
+        string focusCanonKey = singleFileOnly ? DocumentStore.CanonicalUriKey(focusUri) : "";
+        for (int i = 0; i < allOpenDocs.Count; i = i + 1) {
+            LspDocument doc = allOpenDocs[i];
+            if (singleFileOnly) {
+                if (DocumentStore.CanonicalUriKey(doc.Uri) != focusCanonKey) {
+                    continue;
+                }
+            } else if (scopedToProject) {
+                string dp = doc.FilePath.Length > 0 ? doc.FilePath : DocumentStore.UriToPath(doc.Uri);
+                string docProj = this.ProjectScope.FindProjectRoot(dp, this.WorkspaceRoot);
+                if (!LspProjectScope.PathsEqual(docProj, focusProjectRoot)) {
+                    continue;
+                }
+            }
+            scopedOpenDocs.Add(doc);
             string path = doc.FilePath.Length > 0 ? doc.FilePath : doc.Uri;
-            string normPath = ModuleLoader.NormalizePath(path);
-            loadedPaths.Add(normPath);
+            string normPath = LspProjectScope.NormPath(path);
+            loadedPaths.Add(LspProjectScope.CompareKey(normPath));
             if (doc.FilePath.Length > 0) {
                 entryPaths.Add(normPath);
             }
@@ -132,12 +195,17 @@ public class LspAnalyzer {
             fileIdToUnitId[fileId] = unitId;
         }
 
-        // 2. Discover non-open workspace sibling `.zan` files (bounded so huge repos stay responsive).
-        List<string> workspaceDiskFiles = this.CollectWorkspaceZanFiles(openDocs);
+        // 2. Discover non-open workspace sibling `.zan` files within project boundary.
+        List<string> workspaceDiskFiles = singleFileOnly
+            ? new List<string>()
+            : (scopedToProject
+                ? this.ProjectScope.CollectProjectDiskFiles(focusProjectRoot, this.WorkspaceRoot, this.StdlibRoot, scopedOpenDocs, 1024)
+                : this.CollectWorkspaceZanFiles(scopedOpenDocs));
         for (int i = 0; i < workspaceDiskFiles.Count; i = i + 1) {
-            string normPath = ModuleLoader.NormalizePath(workspaceDiskFiles[i]);
+            if (this.IsCancelled()) { return null; }
+            string normPath = LspProjectScope.NormPath(workspaceDiskFiles[i]);
             if (this.IsUnderStdlib(normPath)) { continue; }
-            if (!loadedPaths.Add(normPath)) { continue; }
+            if (!loadedPaths.Add(LspProjectScope.CompareKey(normPath))) { continue; }
             if (!File.Exists(normPath)) { continue; }
 
             string text = File.ReadAllText(normPath);
@@ -155,14 +223,17 @@ public class LspAnalyzer {
             fileIdToUnitId[fileId] = unitId;
         }
 
+        if (this.IsCancelled()) { return null; }
+
         // 3. Rule-18 exact-namespace resolution across auto-discovered stdlib/ and SearchRoots.
         if ((this.StdlibRoot.Length > 0 || this.SearchRoots.Count > 0) && entryPaths.Count > 0) {
             ModuleLoader loader = new ModuleLoader();
-            NamespaceIndex nsIndex = this.BuildNamespaceIndex(loader, openDocs, workspaceDiskFiles);
+            NamespaceIndex nsIndex = this.BuildNamespaceIndex(loader, scopedOpenDocs, workspaceDiskFiles);
             List<string> reachable = loader.CollectExactReachableFiles(entryPaths, nsIndex);
             for (int i = 0; i < reachable.Count; i = i + 1) {
-                string normPath = ModuleLoader.NormalizePath(reachable[i]);
-                if (!loadedPaths.Add(normPath)) { continue; }
+                if (this.IsCancelled()) { return null; }
+                string normPath = LspProjectScope.NormPath(reachable[i]);
+                if (!loadedPaths.Add(LspProjectScope.CompareKey(normPath))) { continue; }
                 if (!File.Exists(normPath)) { continue; }
 
                 string text = File.ReadAllText(normPath);
@@ -181,6 +252,8 @@ public class LspAnalyzer {
                 fileIdToUnitId[fileId] = unitId;
             }
         }
+
+        if (this.IsCancelled()) { return null; }
 
         SemaResult sema = TypeChecker.Analyze(arena, interner, diag, target, unitIds);
 
@@ -322,9 +395,9 @@ public class LspAnalyzer {
             string srcDir = this.WorkspaceRoot + "/src";
             bool hasStdlibSibling = LspAnalyzer.LooksLikeStdlibDir(this.WorkspaceRoot + "/stdlib");
             if (Directory.Exists(srcDir) && !hasStdlibSibling) {
-                LspAnalyzer.CollectZanFilesPruned(srcDir, result, 128);
+                LspAnalyzer.CollectZanFilesPruned(srcDir, result, 1024);
             } else if (!hasStdlibSibling) {
-                LspAnalyzer.CollectZanFilesPruned(this.WorkspaceRoot, result, 128);
+                LspAnalyzer.CollectZanFilesPruned(this.WorkspaceRoot, result, 1024);
             }
             for (int i = 0; i < result.Count; i = i + 1) {
                 seen.Add(ModuleLoader.NormalizePath(result[i]));
@@ -333,14 +406,14 @@ public class LspAnalyzer {
 
         // Also include direct sibling `.zan` files in the directory of each open document (if on disk).
         for (int i = 0; i < openDocs.Count; i = i + 1) {
-            if (result.Count >= 128) { break; }
+            if (result.Count >= 1024) { break; }
             string fp = openDocs[i].FilePath;
             if (fp.Length == 0) { continue; }
             string dir = LspAnalyzer.TrimTrailingSlash(ModuleLoader.NormalizePath(Path.GetDirectoryName(fp)));
             if (dir.Length == 0 || !Directory.Exists(dir) || this.IsUnderStdlib(dir)) { continue; }
             List<string> siblings = Directory.GetFiles(dir, "*.zan", false);
             for (int j = 0; j < siblings.Count; j = j + 1) {
-                if (result.Count >= 128) { break; }
+                if (result.Count >= 1024) { break; }
                 string norm = ModuleLoader.NormalizePath(siblings[j]);
                 if (seen.Add(norm)) {
                     result.Add(norm);
@@ -434,37 +507,7 @@ public class LspAnalyzer {
     // ---- Diagnostics ----
 
     public JsonValue GetDiagnosticsJson(WorkspaceSnapshot snap, string uri) {
-        JsonValue arr = JsonValue.Array();
-        if (snap == null || snap.Diag == null) { return arr; }
-        int fileId = snap.GetFileId(uri);
-        if (fileId < 0) { return arr; }
-
-        int count = snap.Diag.Count();
-        for (int i = 0; i < count; i = i + 1) {
-            Diagnostic d = snap.Diag.Get(i);
-            if (!d.Location.IsValid() || d.Location.FileId != fileId) { continue; }
-
-            LspRange range = snap.SpanToRange(d.Location);
-            int sev = 1;
-            if (d.Severity == DiagSeverity.Warning) { sev = 2; }
-            else if (d.Severity == DiagSeverity.Note) { sev = 3; }
-
-            string msg = d.Message;
-            if (d.FixHint != null && d.FixHint.Length > 0) {
-                msg = msg + "\nHint: " + d.FixHint;
-            }
-
-            JsonValue item = JsonValue.Object();
-            item.Set("range", range.ToJson());
-            item.SetInt("severity", sev);
-            if (d.Code != null && d.Code.Length > 0) {
-                item.SetString("code", d.Code);
-            }
-            item.SetString("source", "zan-lsp");
-            item.SetString("message", msg);
-            arr.Add(item);
-        }
-        return arr;
+        return LspDiagnosticAdapter.BuildDiagnosticsJson(snap, uri);
     }
 
     // ---- AST Offset Search ----
@@ -668,7 +711,23 @@ public class LspAnalyzer {
     }
 
     public JsonValue CodeActions(WorkspaceSnapshot snap, string uri, LspRange range) {
-        return LspCodeActionEngine.CodeActions(this, snap, uri, range);
+        return LspCodeActionEngine.CodeActions(this, snap, uri, range, null);
+    }
+
+    public JsonValue CodeActions(WorkspaceSnapshot snap, string uri, LspRange range, JsonValue contextDiagnostics) {
+        return LspCodeActionEngine.CodeActions(this, snap, uri, range, contextDiagnostics);
+    }
+
+    public JsonValue FoldingRanges(LspDocument doc) {
+        return LspDocumentFeatures.FoldingRanges(doc);
+    }
+
+    public JsonValue DocumentHighlight(WorkspaceSnapshot snap, string uri, int line, int character) {
+        return LspDocumentFeatures.DocumentHighlight(this, snap, uri, line, character);
+    }
+
+    public JsonValue RangeFormatting(LspDocument doc, LspRange range, int tabSize, bool insertSpaces) {
+        return LspDocumentFeatures.RangeFormatting(doc, range, tabSize, insertSpaces);
     }
 
     public JsonValue InlayHints(WorkspaceSnapshot snap, string uri, LspRange range) {
@@ -914,11 +973,20 @@ public class LspAnalyzer {
                 }
                 recvTypeId = snap.Sema.GetNodeType(chosenNode);
                 recvSymId = snap.Sema.GetNodeSymbol(chosenNode);
-                if (recvSymId <= 0) {
-                    recvSymId = this.ResolveSymbolFromChain(snap, fileId, recvChain);
-                }
-                if ((recvTypeId <= 0 || snap.Sema.Types.IsError(recvTypeId)) && recvSymId > 0) {
-                    recvTypeId = snap.Sema.Symbols.GetSymbol(recvSymId).TypeId;
+                AstNode chosenAst = snap.Arena.GetNode(chosenNode);
+                if (chosenAst.Kind == AstKind.ThisExpr || chosenAst.Kind == AstKind.BaseExpr) {
+                    // `this.` and `base.` are always instance accesses, never static type accesses.
+                    if ((recvTypeId <= 0 || snap.Sema.Types.IsError(recvTypeId)) && recvSymId > 0) {
+                        recvTypeId = snap.Sema.Symbols.GetSymbol(recvSymId).TypeId;
+                    }
+                    recvSymId = 0;
+                } else {
+                    if (recvSymId <= 0) {
+                        recvSymId = this.ResolveSymbolFromChain(snap, fileId, recvChain);
+                    }
+                    if ((recvTypeId <= 0 || snap.Sema.Types.IsError(recvTypeId)) && recvSymId > 0) {
+                        recvTypeId = snap.Sema.Symbols.GetSymbol(recvSymId).TypeId;
+                    }
                 }
             }
         }
@@ -932,14 +1000,18 @@ public class LspAnalyzer {
             if (idStart < recvEnd) {
                 string identName = sf.Text.Substring(idStart, recvEnd - idStart);
                 if (identName == "this") {
-                    recvSymId = this.FindEnclosingTypeSym(snap, fileId, dotPos);
-                    if (recvSymId > 0) { recvTypeId = snap.Sema.Symbols.GetSymbol(recvSymId).TypeId; }
+                    int enc = this.FindEnclosingTypeSym(snap, fileId, dotPos);
+                    if (enc > 0) { recvTypeId = snap.Sema.Symbols.GetSymbol(enc).TypeId; }
+                    recvSymId = 0;
                 } else if (identName == "base") {
                     int enc = this.FindEnclosingTypeSym(snap, fileId, dotPos);
                     if (enc > 0) {
-                        recvSymId = snap.Sema.Symbols.GetSymbol(enc).BaseSymId;
                         recvTypeId = snap.Sema.Symbols.GetSymbol(enc).BaseTypeId;
+                        if (recvTypeId <= 0 && snap.Sema.Symbols.GetSymbol(enc).BaseSymId > 0) {
+                            recvTypeId = snap.Sema.Symbols.GetSymbol(snap.Sema.Symbols.GetSymbol(enc).BaseSymId).TypeId;
+                        }
                     }
+                    recvSymId = 0;
                 } else {
                     recvSymId = this.ResolveIdentifierInContext(snap, fileId, dotPos, identName);
                     if (recvSymId > 0) {
@@ -986,6 +1058,7 @@ public class LspAnalyzer {
         }
 
         if (recvTypeId <= 0 || snap.Sema.Types.IsError(recvTypeId)) {
+            this.TryEmitSyntheticBuiltinMembers(snap, fileId, sf, dotPos, prefixLower, seen, items);
             return;
         }
 
@@ -1004,12 +1077,15 @@ public class LspAnalyzer {
             ti = snap.Sema.Types.GetType(recvTypeId);
         }
 
-        // Built-in Array / String ABI properties.
-        if (ti.Kind == TypeKind.Array) {
-            this.TryAddSimpleCompletion("Length", 10, "int", prefixLower, seen, items);
-            this.TryAddSimpleCompletion("LongLength", 10, "long", prefixLower, seen, items);
-        } else if (ti.Kind == TypeKind.String) {
-            this.TryAddSimpleCompletion("Length", 10, "int", prefixLower, seen, items);
+        // Built-in Array / String / scalar primitive ABI members (available even without explicit `using System;`).
+        if (!isStaticAccess) {
+            if (ti.Kind == TypeKind.Array) {
+                this.AddBuiltinArrayMembers(prefixLower, seen, items);
+            } else if (ti.Kind == TypeKind.String) {
+                this.AddBuiltinStringMembers(prefixLower, seen, items);
+            } else if (LspAnalyzer.IsScalarPrimitiveKind(ti.Kind)) {
+                this.TryAddSimpleCompletion("ToString", 2, "string()", prefixLower, seen, items);
+            }
         }
 
         int ownerSymId = this.ResolveOwnerTypeSym(snap, recvTypeId);
@@ -1022,13 +1098,190 @@ public class LspAnalyzer {
             ownerTpArgs = snap.Sema.Types.GetTypeArgs(recvTypeId);
         }
 
+        int callerTypeSym = this.FindEnclosingTypeSym(snap, fileId, dotPos);
         // Walk owner type + inherited base classes (+ base interfaces if interface).
-        this.AddTypeMembersRecursive(snap, ownerSymId, isStaticAccess, ownerTpSyms, ownerTpArgs, prefixLower, seen, items, 0);
+        this.AddTypeMembersRecursive(snap, ownerSymId, callerTypeSym, isStaticAccess, ownerTpSyms, ownerTpArgs, prefixLower, seen, items, 0);
+    }
+
+    private void AddBuiltinArrayMembers(string prefixLower, HashSet<string> seen, JsonValue items) {
+        this.TryAddSimpleCompletion("Length", 10, "int", prefixLower, seen, items);
+        this.TryAddSimpleCompletion("LongLength", 10, "long", prefixLower, seen, items);
+    }
+
+    private void AddBuiltinStringMembers(string prefixLower, HashSet<string> seen, JsonValue items) {
+        this.TryAddSimpleCompletion("Length", 10, "int", prefixLower, seen, items);
+        this.TryAddSimpleCompletion("ToUpper", 2, "string()", prefixLower, seen, items);
+        this.TryAddSimpleCompletion("ToLower", 2, "string()", prefixLower, seen, items);
+        this.TryAddSimpleCompletion("Trim", 2, "string()", prefixLower, seen, items);
+        this.TryAddSimpleCompletion("Substring", 2, "string(int)", prefixLower, seen, items);
+        this.TryAddSimpleCompletion("Contains", 2, "bool(string)", prefixLower, seen, items);
+        this.TryAddSimpleCompletion("StartsWith", 2, "bool(string)", prefixLower, seen, items);
+        this.TryAddSimpleCompletion("EndsWith", 2, "bool(string)", prefixLower, seen, items);
+        this.TryAddSimpleCompletion("IndexOf", 2, "int(string)", prefixLower, seen, items);
+        this.TryAddSimpleCompletion("Replace", 2, "string(string, string)", prefixLower, seen, items);
+        this.TryAddSimpleCompletion("Split", 2, "string[](string)", prefixLower, seen, items);
+        this.TryAddSimpleCompletion("ToString", 2, "string()", prefixLower, seen, items);
+    }
+
+    private static bool IsScalarPrimitiveKind(TypeKind kind) {
+        return kind == TypeKind.Bool || kind == TypeKind.Char || kind == TypeKind.I8 ||
+               kind == TypeKind.U8 || kind == TypeKind.I16 || kind == TypeKind.U16 ||
+               kind == TypeKind.I32 || kind == TypeKind.U32 || kind == TypeKind.I64 ||
+               kind == TypeKind.U64 || kind == TypeKind.NInt || kind == TypeKind.NUInt ||
+               kind == TypeKind.F32 || kind == TypeKind.F64 || kind == TypeKind.Decimal ||
+               kind == TypeKind.Object;
+    }
+
+    private void TryEmitSyntheticBuiltinMembers(
+        WorkspaceSnapshot snap,
+        int fileId,
+        SourceFile sf,
+        int dotPos,
+        string prefixLower,
+        HashSet<string> seen,
+        JsonValue items
+    ) {
+        int recvEnd = dotPos;
+        while (recvEnd > 0) {
+            int b = sf.Text[recvEnd - 1] & 255;
+            if (b == 32 || b == 9 || b == 63) { recvEnd = recvEnd - 1; } else { break; }
+        }
+        if (recvEnd <= 0) { return; }
+
+        List<int> chain = this.FindNodeChainAtOffset(snap, fileId, recvEnd - 1);
+        if (chain.Count == 0) { return; }
+        int chosen = chain[chain.Count - 1];
+        for (int i = chain.Count - 1; i >= 0; i = i - 1) {
+            int nid = chain[i];
+            AstNode n = snap.Arena.GetNode(nid);
+            if (n.Kind == AstKind.MemberAccess && n.A >= 0) {
+                AstNode recv = snap.Arena.GetNode(n.A);
+                if (recv.Span.IsValid() && recv.Span.End() <= dotPos && recv.Span.End() >= recvEnd - 1) {
+                    chosen = n.A;
+                    break;
+                }
+            }
+            if (n.Span.IsValid() && n.Span.End() == recvEnd &&
+                (n.Kind == AstKind.Ident || n.Kind == AstKind.IndexAccess || n.Kind == AstKind.Call || n.Kind == AstKind.MemberAccess)) {
+                chosen = nid;
+            }
+        }
+
+        string synth = this.InferSyntheticExprType(snap, fileId, chosen, dotPos, 0);
+        if (synth.Length == 0 || synth == "void") { return; }
+        if (synth.EndsWith("[]")) {
+            this.AddBuiltinArrayMembers(prefixLower, seen, items);
+        } else if (synth == "string") {
+            this.AddBuiltinStringMembers(prefixLower, seen, items);
+        } else if (synth == "int" || synth == "long" || synth == "bool" || synth == "double" ||
+                   synth == "float" || synth == "char" || synth == "byte") {
+            this.TryAddSimpleCompletion("ToString", 2, "string()", prefixLower, seen, items);
+        }
+    }
+
+    private string InferSyntheticExprType(WorkspaceSnapshot snap, int fileId, int nodeId, int cursorOffset, int depth) {
+        if (nodeId < 0 || nodeId >= snap.Arena.NodeCount() || depth > 12) { return ""; }
+        AstNode n = snap.Arena.GetNode(nodeId);
+
+        if (n.Kind == AstKind.Ident && n.NameId > 0) {
+            string name = snap.Interner.Get(n.NameId);
+            int symId = snap.Sema.GetNodeSymbol(nodeId);
+            if (symId <= 0) {
+                symId = this.ResolveIdentifierInContext(snap, fileId, n.Span.IsValid() ? n.Span.Start : cursorOffset, name);
+            }
+            if (symId > 0) {
+                Symbol s = snap.Sema.Symbols.GetSymbol(symId);
+                if (s.IsValid() && s.AstNodeId >= 0 && s.AstNodeId < snap.Arena.NodeCount()) {
+                    AstNode dn = snap.Arena.GetNode(s.AstNodeId);
+                    if ((dn.Kind == AstKind.VarDecl || dn.Kind == AstKind.ParamDecl || dn.Kind == AstKind.FieldDecl) && dn.A >= 0) {
+                        return this.FormatAstTypeNode(snap, dn.A);
+                    }
+                }
+                if (s.IsValid() && s.TypeId > 0 && !snap.Sema.Types.IsError(s.TypeId)) {
+                    return snap.Sema.Types.FormatType(s.TypeId, snap.Sema.Symbols, snap.Interner);
+                }
+            }
+            return "";
+        }
+
+        if (n.Kind == AstKind.IndexAccess && n.A >= 0) {
+            string target = this.InferSyntheticExprType(snap, fileId, n.A, cursorOffset, depth + 1);
+            if (target.EndsWith("[]")) {
+                return target.Substring(0, target.Length - 2);
+            }
+            if (target.StartsWith("List<") && target.EndsWith(">")) {
+                return target.Substring(5, target.Length - 6);
+            }
+            if (target.StartsWith("Dictionary<") && target.EndsWith(">")) {
+                string inner = target.Substring(11, target.Length - 12);
+                int comma = LspAnalyzer.FindTopLevelComma(inner);
+                if (comma >= 0 && comma + 1 < inner.Length) {
+                    return inner.Substring(comma + 1).Trim();
+                }
+            }
+            if (target == "string") { return "char"; }
+            return "";
+        }
+
+        if (n.Kind == AstKind.Call && n.A >= 0 && n.A < snap.Arena.NodeCount()) {
+            AstNode callee = snap.Arena.GetNode(n.A);
+            if (callee.Kind == AstKind.MemberAccess && callee.A >= 0 && callee.NameId > 0) {
+                string target = this.InferSyntheticExprType(snap, fileId, callee.A, cursorOffset, depth + 1);
+                string mName = snap.Interner.Get(callee.NameId);
+                if (target.StartsWith("List<") && target.EndsWith(">") && mName == "ToArray") {
+                    return target.Substring(5, target.Length - 6) + "[]";
+                }
+                if (target == "StringBuilder") {
+                    if (mName == "ToString") { return "string"; }
+                    if (mName == "Append" || mName == "AppendLine" || mName == "Clear") { return "void"; }
+                }
+            }
+            return "";
+        }
+
+        return "";
+    }
+
+    private string FormatAstTypeNode(WorkspaceSnapshot snap, int typeNodeId) {
+        if (typeNodeId < 0 || typeNodeId >= snap.Arena.NodeCount()) { return ""; }
+        AstNode tn = snap.Arena.GetNode(typeNodeId);
+        if (tn.Kind == AstKind.TypeNamed && tn.NameId > 0) {
+            return snap.Interner.Get(tn.NameId);
+        }
+        if (tn.Kind == AstKind.TypeArray && tn.A >= 0) {
+            string elem = this.FormatAstTypeNode(snap, tn.A);
+            return elem.Length > 0 ? elem + "[]" : "";
+        }
+        if (tn.Kind == AstKind.TypeGeneric && tn.NameId > 0) {
+            string baseName = snap.Interner.Get(tn.NameId);
+            StringBuilder sb = new StringBuilder();
+            sb.Append(baseName);
+            sb.Append("<");
+            for (int i = 0; i < tn.ListLen; i = i + 1) {
+                if (i > 0) { sb.Append(","); }
+                sb.Append(this.FormatAstTypeNode(snap, snap.Arena.GetChild(typeNodeId, i)));
+            }
+            sb.Append(">");
+            return sb.ToString();
+        }
+        return "";
+    }
+
+    private static int FindTopLevelComma(string s) {
+        int depth = 0;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c == 60) { depth = depth + 1; }
+            else if (c == 62) { if (depth > 0) { depth = depth - 1; } }
+            else if (c == 44 && depth == 0) { return i; }
+        }
+        return -1;
     }
 
     private void AddTypeMembersRecursive(
         WorkspaceSnapshot snap,
         int typeSymId,
+        int callerTypeSymId,
         bool staticOnly,
         List<int> tpSyms,
         List<int> tpArgs,
@@ -1041,6 +1294,7 @@ public class LspAnalyzer {
         Symbol ts = snap.Sema.Symbols.GetSymbol(typeSymId);
         if (!ts.IsValid()) { return; }
 
+        bool sameOwner = callerTypeSymId == typeSymId;
         int mCount = snap.Sema.Symbols.GetMemberCount(typeSymId);
         for (int i = 0; i < mCount; i = i + 1) {
             int mid = snap.Sema.Symbols.GetMember(typeSymId, i);
@@ -1048,6 +1302,7 @@ public class LspAnalyzer {
             if (!ms.IsValid()) { continue; }
             if (ms.Kind == SymbolKind.Ctor || ms.Kind == SymbolKind.Dtor) { continue; }
             if (ms.NameId <= 0) { continue; }
+            if (!sameOwner && (ms.Flags & AstFlags.Private()) != 0) { continue; }
             string name = snap.Interner.Get(ms.NameId);
             if (name == "this[]" || name.Length == 0) { continue; }
 
@@ -1076,7 +1331,7 @@ public class LspAnalyzer {
         }
 
         if (ts.BaseSymId > 0) {
-            this.AddTypeMembersRecursive(snap, ts.BaseSymId, staticOnly, null, null, prefixLower, seen, items, depth + 1);
+            this.AddTypeMembersRecursive(snap, ts.BaseSymId, callerTypeSymId, staticOnly, null, null, prefixLower, seen, items, depth + 1);
         }
         if (ts.Kind == SymbolKind.Interface) {
             int iCount = snap.Sema.Symbols.GetInterfaceCount(typeSymId);
@@ -1084,7 +1339,7 @@ public class LspAnalyzer {
                 int itId = snap.Sema.Symbols.GetInterface(typeSymId, i);
                 int iSym = snap.Sema.Types.GetType(itId).SymId;
                 if (iSym > 0) {
-                    this.AddTypeMembersRecursive(snap, iSym, staticOnly, null, null, prefixLower, seen, items, depth + 1);
+                    this.AddTypeMembersRecursive(snap, iSym, callerTypeSymId, staticOnly, null, null, prefixLower, seen, items, depth + 1);
                 }
             }
         }
@@ -1108,8 +1363,8 @@ public class LspAnalyzer {
         // 2. Members of enclosing type (and base classes).
         int encTypeSym = this.FindEnclosingTypeSym(snap, fileId, offset);
         if (encTypeSym > 0) {
-            this.AddTypeMembersRecursive(snap, encTypeSym, false, null, null, prefixLower, seen, items, 0);
-            this.AddTypeMembersRecursive(snap, encTypeSym, true, null, null, prefixLower, seen, items, 0);
+            this.AddTypeMembersRecursive(snap, encTypeSym, encTypeSym, false, null, null, prefixLower, seen, items, 0);
+            this.AddTypeMembersRecursive(snap, encTypeSym, encTypeSym, true, null, null, prefixLower, seen, items, 0);
         }
 
         // 3. Workspace types and namespaces.
@@ -1357,23 +1612,44 @@ public class LspAnalyzer {
     }
 
     public int FindEnclosingTypeSym(WorkspaceSnapshot snap, int fileId, int offset) {
-        List<int> chain = this.FindNodeChainAtOffset(snap, fileId, offset);
-        for (int i = chain.Count - 1; i >= 0; i = i - 1) {
-            AstNode n = snap.Arena.GetNode(chain[i]);
-            if (n.Kind == AstKind.ClassDecl || n.Kind == AstKind.StructDecl ||
-                n.Kind == AstKind.InterfaceDecl || n.Kind == AstKind.EnumDecl) {
-                int sym = snap.Sema.GetNodeSymbol(chain[i]);
-                if (sym > 0) { return sym; }
+        if (snap == null || snap.Sema == null || snap.Arena == null) { return 0; }
+        int bestSym = 0;
+        int bestLen = 2147483647;
+        int symCount = snap.Sema.Symbols.SymbolCount();
+        int nodeCount = snap.Arena.NodeCount();
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            Symbol s = snap.Sema.Symbols.GetSymbol(sid);
+            if (!s.IsValid() || !s.IsTypeSymbol()) { continue; }
+            if (s.AstNodeId >= 0 && s.AstNodeId < nodeCount) {
+                AstNode dn = snap.Arena.GetNode(s.AstNodeId);
+                if (dn.Span.IsValid() && dn.Span.FileId == fileId &&
+                    offset >= dn.Span.Start && offset <= dn.Span.End() &&
+                    dn.Span.Length < bestLen) {
+                    bestLen = dn.Span.Length;
+                    bestSym = sid;
+                }
+            }
+            List<int> partials = snap.Sema.Symbols.GetPartialDecls(sid);
+            for (int p = 0; p < partials.Count; p = p + 1) {
+                int pid = partials[p];
+                if (pid < 0 || pid >= nodeCount) { continue; }
+                AstNode pn = snap.Arena.GetNode(pid);
+                if (pn.Span.IsValid() && pn.Span.FileId == fileId &&
+                    offset >= pn.Span.Start && offset <= pn.Span.End() &&
+                    pn.Span.Length < bestLen) {
+                    bestLen = pn.Span.Length;
+                    bestSym = sid;
+                }
             }
         }
-        return 0;
+        return bestSym;
     }
 
     public int ResolveIdentifierInContext(WorkspaceSnapshot snap, int fileId, int offset, string name) {
         int nameId = snap.Interner.Intern(name);
         if (nameId <= 0) { return 0; }
 
-        // Check local/param declarations inside the file before offset.
+        // Check local/param declarations whose enclosing scope still covers offset.
         int symCount = snap.Sema.Symbols.SymbolCount();
         int bestLocal = 0;
         int bestStart = -1;
@@ -1383,8 +1659,10 @@ public class LspAnalyzer {
             if ((s.Kind == SymbolKind.Local || s.Kind == SymbolKind.Param) && s.AstNodeId >= 0) {
                 AstNode dn = snap.Arena.GetNode(s.AstNodeId);
                 if (dn.Span.IsValid() && dn.Span.FileId == fileId && dn.Span.Start <= offset && dn.Span.Start >= bestStart) {
-                    bestStart = dn.Span.Start;
-                    bestLocal = sid;
+                    if (this.IsDeclInScopeAtOffset(snap, fileId, s.AstNodeId, offset)) {
+                        bestStart = dn.Span.Start;
+                        bestLocal = sid;
+                    }
                 }
             }
         }
@@ -1406,6 +1684,45 @@ public class LspAnalyzer {
             return nsSym;
         }
         return 0;
+    }
+
+    public bool IsDeclInScopeAtOffset(WorkspaceSnapshot snap, int fileId, int declNodeId, int offset) {
+        if (snap == null || snap.Arena == null || declNodeId < 0 || declNodeId >= snap.Arena.NodeCount()) {
+            return false;
+        }
+        SourceSpan scope = this.FindEnclosingScopeSpan(snap, fileId, declNodeId);
+        if (!scope.IsValid()) { return true; }
+        return offset >= scope.Start && offset <= scope.End();
+    }
+
+    public SourceSpan FindEnclosingScopeSpan(WorkspaceSnapshot snap, int fileId, int declNodeId) {
+        if (snap == null || snap.Arena == null || declNodeId < 0 || declNodeId >= snap.Arena.NodeCount()) {
+            return SourceSpan.Invalid();
+        }
+        AstNode dn = snap.Arena.GetNode(declNodeId);
+        if (!dn.Span.IsValid() || dn.Span.FileId != fileId) {
+            return SourceSpan.Invalid();
+        }
+        int bestLen = 2147483647;
+        SourceSpan best = SourceSpan.Invalid();
+        int nodeCount = snap.Arena.NodeCount();
+        for (int nid = 0; nid < nodeCount; nid = nid + 1) {
+            if (nid == declNodeId) { continue; }
+            AstNode n = snap.Arena.GetNode(nid);
+            if (!n.Span.IsValid() || n.Span.FileId != fileId) { continue; }
+            if (n.Kind != AstKind.Block && n.Kind != AstKind.ForStmt && n.Kind != AstKind.ForeachStmt &&
+                n.Kind != AstKind.CatchClause && n.Kind != AstKind.MethodDecl && n.Kind != AstKind.CtorDecl &&
+                n.Kind != AstKind.OperatorDecl && n.Kind != AstKind.LambdaExpr && n.Kind != AstKind.PropertyDecl) {
+                continue;
+            }
+            if (n.Span.Start <= dn.Span.Start && n.Span.End() >= dn.Span.End()) {
+                if (n.Span.Length < bestLen) {
+                    bestLen = n.Span.Length;
+                    best = n.Span;
+                }
+            }
+        }
+        return best;
     }
 
     private string FormatSymbolSignature(WorkspaceSnapshot snap, int symId) {
