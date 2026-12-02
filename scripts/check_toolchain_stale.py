@@ -384,19 +384,8 @@ ARTIFACTS = [
     ("toolchain/ohos-x64/libpthread.a", OHOS_NDK, "manual"),
 ]
 
-# Keep the existing `gui` policy group for all native feature drivers, while
-# tracking each driver's actual source closure instead of a unity aggregate.
-# Windows, Linux, and macOS use the pure-Zan Gui.Engine (no win-*/linux-*/macos-* zan_gui binary).
-for platform in ("android", "ohos"):
-    for arch in ("x64", "arm64"):
-        target = f"{platform}-{arch}"
-        for driver, owner, sources in (
-            ("zan_gui", "packages/Zan.Gui/src/Gui/drivers", GUI),
-        ):
-            suffix = ".so"
-            prefix = "lib"
-            ARTIFACTS.append((f"{owner}/{target}/{prefix}{driver}{suffix}", sources, "gui"))
-            ARTIFACTS.append((f"{owner}/{target}/static/lib{driver}.a", sources, "gui"))
+# All self-developed native feature drivers (zan_gui, zan_image, zan_audio, zan_video, zan_game)
+# have been replaced by pure-Zan implementations across all platforms.
 
 
 _commit_cache = {}
