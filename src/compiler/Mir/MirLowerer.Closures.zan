@@ -135,6 +135,10 @@ public partial class MirLowerer {
     }
 
     private int LowerLambdaExpr(int nodeId, int exprType) {
+        int exprTreeLoc = this.TryLowerExprTreeLambda(nodeId, exprType);
+        if (exprTreeLoc >= 0) {
+            return exprTreeLoc;
+        }
         AstNode n = this.Arena.GetNode(nodeId);
         MirCaptureAnalyzer analyzer = new MirCaptureAnalyzer(
             this.Arena, this.Sema, this.symToLocal, this.curCaptureOffsets,
@@ -320,6 +324,10 @@ public partial class MirLowerer {
         AstNode n = this.Arena.GetNode(nodeId);
         int taskLocal = this.LowerExpr(n.A);
         if (taskLocal < 0) { return -1; }
+        int taskTy = this.Sema.Types.UnwrapRef(this.curFunc.Locals[taskLocal].TypeId);
+        if (this.Sema.Types.GetType(taskTy).Kind != TypeKind.Task) {
+            return taskLocal;
+        }
         int dst = -1;
         if (exprType > 0 && exprType != this.Sema.Types.TypeVoid) {
             dst = this.AllocTemp(exprType, n.Span);
@@ -1021,5 +1029,254 @@ public partial class MirLowerer {
         this.SwitchToBlock(exitBB);
         this.TrackOwnedTemp(resList);
         return resList;
+    }
+
+    // ---- B-ID65: Expression-Tree Lambda Lowering (`(ExprNode x) => ...` / `(Expr<T> x) => ...`) ----
+
+    private bool IsExprTreeType(int typeId) {
+        if (typeId <= 0 || this.Sema.Types.IsError(typeId)) { return false; }
+        int unref = this.Sema.Types.UnwrapRef(typeId);
+        SemaType ti = this.Sema.Types.GetType(unref);
+        if (ti.SymId <= 0) { return false; }
+        Symbol sym = this.Sema.Symbols.GetSymbol(ti.SymId);
+        string full = sym.FullNameId > 0 ? this.Interner.Get(sym.FullNameId) : "";
+        string name = this.Interner.Get(sym.NameId);
+        if (full == "System.Linq.ExprNode" || name == "ExprNode") { return true; }
+        if (ti.Kind == TypeKind.GenericInst && (full == "System.Linq.Expr" || name == "Expr")) { return true; }
+        return false;
+    }
+
+    private int TryLowerExprTreeLambda(int nodeId, int exprType) {
+        if (!this.IsExprTreeType(exprType)) { return -1; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.ListLen != 1 || n.A < 0) { return -1; }
+        AstNode body = this.Arena.GetNode(n.A);
+        if (body.Kind == AstKind.Block) { return -1; }
+        AstNode p0 = this.Arena.GetNode(this.Arena.GetChild(nodeId, 0));
+        if (p0.A < 0) { return -1; }
+
+        int exprNodeSym = this.Sema.Symbols.LookupFullName(this.Interner.Intern("System.Linq.ExprNode"));
+        if (exprNodeSym <= 0) { return -1; }
+        int exprNodeType = this.Sema.Symbols.GetSymbol(exprNodeSym).TypeId;
+
+        int treeLocal = this.LowerExprTreeBody(n.A, p0.NameId, exprNodeSym, exprNodeType);
+        if (treeLocal < 0) {
+            return this.EmitDefaultValue(exprType, n.Span);
+        }
+
+        // If target type is Expr<T> (GenericInst), wrap via Expr<T>.From(tree).
+        SemaType eti = this.Sema.Types.GetType(this.Sema.Types.UnwrapRef(exprType));
+        if (eti.Kind == TypeKind.GenericInst && eti.SymId > 0) {
+            int fromSym = this.FindMethodByNameAndArity(eti.SymId, "From", 1);
+            if (fromSym > 0) {
+                int wrapDst = this.AllocTemp(exprType, n.Span);
+                List<int> fArgs = new List<int>();
+                fArgs.Add(treeLocal);
+                int aStart = this.curFunc.AppendArgs(fArgs);
+                int specFid = this.EnsureGenericFuncSpec(fromSym, exprType, null);
+                if (specFid >= 0) {
+                    this.Emit(MirInst.MakeCallDirectFunc(wrapDst, exprType, specFid, aStart, 1, n.Span));
+                } else {
+                    this.Emit(MirInst.MakeCall(wrapDst, exprType, fromSym, aStart, 1, n.Span));
+                }
+                if (this.NeedsArcType(exprType)) { this.TrackOwnedTemp(wrapDst); }
+                return wrapDst;
+            }
+        }
+        return treeLocal;
+    }
+
+    private int EmitExprNodeFactoryCall(int exprNodeSym, int exprNodeType, string methodName, List<int> argLocals, List<int> argTypes, SourceSpan span) {
+        int nameId = this.Interner.Intern(methodName);
+        int mSym = this.Sema.Symbols.ResolveOverload(exprNodeSym, nameId, argTypes, this.Sema.Types);
+        if (mSym <= 0) {
+            mSym = this.FindMethodByNameAndArity(exprNodeSym, methodName, argLocals.Count);
+        }
+        if (mSym <= 0) {
+            return this.EmitDefaultValue(exprNodeType, span);
+        }
+        int dst = this.AllocTemp(exprNodeType, span);
+        int aStart = this.curFunc.AppendArgs(argLocals);
+        this.Emit(MirInst.MakeCall(dst, exprNodeType, mSym, aStart, argLocals.Count, span));
+        if (this.NeedsArcType(exprNodeType)) { this.TrackOwnedTemp(dst); }
+        return dst;
+    }
+
+    private int EmitExprTreeConstString(int strId, SourceSpan span) {
+        this.module.RegisterString(strId);
+        int loc = this.AllocTemp(this.Sema.Types.TypeString, span);
+        this.Emit(MirInst.MakeConstString(loc, this.Sema.Types.TypeString, strId, span));
+        return loc;
+    }
+
+    private string MapExprTreeBinaryOp(TokenKind op) {
+        switch (op) {
+            case TokenKind.EqEq: return "==";
+            case TokenKind.BangEq: return "!=";
+            case TokenKind.Less: return "<";
+            case TokenKind.Greater: return ">";
+            case TokenKind.LessEq: return "<=";
+            case TokenKind.GreaterEq: return ">=";
+            case TokenKind.Plus: return "+";
+            case TokenKind.Minus: return "-";
+            case TokenKind.Star: return "*";
+            case TokenKind.Slash: return "/";
+            case TokenKind.Percent: return "%";
+            case TokenKind.AmpAmp: return "&&";
+            case TokenKind.PipePipe: return "||";
+            default: return "";
+        }
+    }
+
+    private int LowerExprTreeBody(int nodeId, int paramNameId, int exprNodeSym, int exprNodeType) {
+        if (nodeId < 0) { return -1; }
+        AstNode e = this.Arena.GetNode(nodeId);
+        if (e.Kind == AstKind.LitInt) {
+            bool isLong = e.IntVal > 2147483647L || e.IntVal < -2147483648L;
+            int cTy = isLong ? this.Sema.Types.TypeI64 : this.Sema.Types.TypeI32;
+            int cLoc = this.AllocTemp(cTy, e.Span);
+            this.Emit(MirInst.MakeConstInt(cLoc, cTy, e.IntVal, e.Span));
+            List<int> args = new List<int>();
+            List<int> argTys = new List<int>();
+            args.Add(cLoc);
+            argTys.Add(cTy);
+            return this.EmitExprNodeFactoryCall(exprNodeSym, exprNodeType, "Const", args, argTys, e.Span);
+        }
+        if (e.Kind == AstKind.LitFloat) {
+            int cLoc = this.AllocTemp(this.Sema.Types.TypeF64, e.Span);
+            this.Emit(MirInst.MakeConstFloat(cLoc, this.Sema.Types.TypeF64, e.FloatVal, e.Span));
+            List<int> args = new List<int>();
+            List<int> argTys = new List<int>();
+            args.Add(cLoc);
+            argTys.Add(this.Sema.Types.TypeF64);
+            return this.EmitExprNodeFactoryCall(exprNodeSym, exprNodeType, "Const", args, argTys, e.Span);
+        }
+        if (e.Kind == AstKind.LitString) {
+            int sLoc = this.EmitExprTreeConstString(e.NameId, e.Span);
+            List<int> args = new List<int>();
+            List<int> argTys = new List<int>();
+            args.Add(sLoc);
+            argTys.Add(this.Sema.Types.TypeString);
+            return this.EmitExprNodeFactoryCall(exprNodeSym, exprNodeType, "Const", args, argTys, e.Span);
+        }
+        if (e.Kind == AstKind.LitBool) {
+            int bLoc = this.AllocTemp(this.Sema.Types.TypeBool, e.Span);
+            this.Emit(MirInst.MakeConstInt(bLoc, this.Sema.Types.TypeBool, e.IntVal != 0L ? 1L : 0L, e.Span));
+            List<int> args = new List<int>();
+            List<int> argTys = new List<int>();
+            args.Add(bLoc);
+            argTys.Add(this.Sema.Types.TypeBool);
+            return this.EmitExprNodeFactoryCall(exprNodeSym, exprNodeType, "Const", args, argTys, e.Span);
+        }
+        if (e.Kind == AstKind.LitChar) {
+            string chStr = Convert.ToString((char)e.IntVal);
+            int sLoc = this.EmitExprTreeConstString(this.Interner.Intern(chStr), e.Span);
+            List<int> args = new List<int>();
+            List<int> argTys = new List<int>();
+            args.Add(sLoc);
+            argTys.Add(this.Sema.Types.TypeString);
+            return this.EmitExprNodeFactoryCall(exprNodeSym, exprNodeType, "Const", args, argTys, e.Span);
+        }
+        if (e.Kind == AstKind.LitNull) {
+            return this.EmitExprNodeFactoryCall(exprNodeSym, exprNodeType, "NullConst", new List<int>(), new List<int>(), e.Span);
+        }
+        if (e.Kind == AstKind.Unary) {
+            if (e.Op == TokenKind.Bang) {
+                int inner = this.LowerExprTreeBody(e.A, paramNameId, exprNodeSym, exprNodeType);
+                List<int> args = new List<int>();
+                List<int> argTys = new List<int>();
+                args.Add(inner);
+                argTys.Add(exprNodeType);
+                return this.EmitExprNodeFactoryCall(exprNodeSym, exprNodeType, "Not", args, argTys, e.Span);
+            }
+            if (e.Op == TokenKind.Plus) {
+                return this.LowerExprTreeBody(e.A, paramNameId, exprNodeSym, exprNodeType);
+            }
+            if (e.Op == TokenKind.Minus && e.A >= 0) {
+                AstNode opnd = this.Arena.GetNode(e.A);
+                if (opnd.Kind == AstKind.LitInt) {
+                    long negVal = 0L - opnd.IntVal;
+                    bool isLong = negVal > 2147483647L || negVal < -2147483648L;
+                    int cTy = isLong ? this.Sema.Types.TypeI64 : this.Sema.Types.TypeI32;
+                    int cLoc = this.AllocTemp(cTy, e.Span);
+                    this.Emit(MirInst.MakeConstInt(cLoc, cTy, negVal, e.Span));
+                    List<int> args = new List<int>();
+                    List<int> argTys = new List<int>();
+                    args.Add(cLoc);
+                    argTys.Add(cTy);
+                    return this.EmitExprNodeFactoryCall(exprNodeSym, exprNodeType, "Const", args, argTys, e.Span);
+                }
+                if (opnd.Kind == AstKind.LitFloat) {
+                    int cLoc = this.AllocTemp(this.Sema.Types.TypeF64, e.Span);
+                    this.Emit(MirInst.MakeConstFloat(cLoc, this.Sema.Types.TypeF64, 0.0 - opnd.FloatVal, e.Span));
+                    List<int> args = new List<int>();
+                    List<int> argTys = new List<int>();
+                    args.Add(cLoc);
+                    argTys.Add(this.Sema.Types.TypeF64);
+                    return this.EmitExprNodeFactoryCall(exprNodeSym, exprNodeType, "Const", args, argTys, e.Span);
+                }
+            }
+            return -1;
+        }
+        if (e.Kind == AstKind.Binary) {
+            string opStr = this.MapExprTreeBinaryOp(e.Op);
+            if (opStr.Length == 0) { return -1; }
+            int lhs = this.LowerExprTreeBody(e.A, paramNameId, exprNodeSym, exprNodeType);
+            int rhs = this.LowerExprTreeBody(e.B, paramNameId, exprNodeSym, exprNodeType);
+            int opLoc = this.EmitExprTreeConstString(this.Interner.Intern(opStr), e.Span);
+            List<int> args = new List<int>();
+            List<int> argTys = new List<int>();
+            args.Add(opLoc);
+            args.Add(lhs);
+            args.Add(rhs);
+            argTys.Add(this.Sema.Types.TypeString);
+            argTys.Add(exprNodeType);
+            argTys.Add(exprNodeType);
+            return this.EmitExprNodeFactoryCall(exprNodeSym, exprNodeType, "Binary", args, argTys, e.Span);
+        }
+        if (e.Kind == AstKind.MemberAccess && e.A >= 0) {
+            AstNode obj = this.Arena.GetNode(e.A);
+            if (obj.Kind == AstKind.Ident && obj.NameId == paramNameId) {
+                int nmLoc = this.EmitExprTreeConstString(e.NameId, e.Span);
+                List<int> args = new List<int>();
+                List<int> argTys = new List<int>();
+                args.Add(nmLoc);
+                argTys.Add(this.Sema.Types.TypeString);
+                return this.EmitExprNodeFactoryCall(exprNodeSym, exprNodeType, "Member", args, argTys, e.Span);
+            }
+            return -1;
+        }
+        if (e.Kind == AstKind.Call && e.A >= 0 && e.ListLen == 1) {
+            AstNode cal = this.Arena.GetNode(e.A);
+            if (cal.Kind == AstKind.MemberAccess && cal.A >= 0) {
+                AstNode fld = this.Arena.GetNode(cal.A);
+                if (fld.Kind == AstKind.MemberAccess && fld.A >= 0) {
+                    AstNode root = this.Arena.GetNode(fld.A);
+                    if (root.Kind == AstKind.Ident && root.NameId == paramNameId) {
+                        string mName = this.Interner.Get(cal.NameId);
+                        if (mName == "StartsWith" || mName == "EndsWith" || mName == "Contains") {
+                            int fnLoc = this.EmitExprTreeConstString(cal.NameId, e.Span);
+                            int recvNm = this.EmitExprTreeConstString(fld.NameId, fld.Span);
+                            List<int> rArgs = new List<int>();
+                            List<int> rTys = new List<int>();
+                            rArgs.Add(recvNm);
+                            rTys.Add(this.Sema.Types.TypeString);
+                            int recvTree = this.EmitExprNodeFactoryCall(exprNodeSym, exprNodeType, "Member", rArgs, rTys, fld.Span);
+                            int argTree = this.LowerExprTreeBody(this.Arena.GetChild(nodeId, 0), paramNameId, exprNodeSym, exprNodeType);
+                            List<int> cArgs = new List<int>();
+                            List<int> cTys = new List<int>();
+                            cArgs.Add(fnLoc);
+                            cArgs.Add(recvTree);
+                            cArgs.Add(argTree);
+                            cTys.Add(this.Sema.Types.TypeString);
+                            cTys.Add(exprNodeType);
+                            cTys.Add(exprNodeType);
+                            return this.EmitExprNodeFactoryCall(exprNodeSym, exprNodeType, "Call", cArgs, cTys, e.Span);
+                        }
+                    }
+                }
+            }
+        }
+        return -1;
     }
 }

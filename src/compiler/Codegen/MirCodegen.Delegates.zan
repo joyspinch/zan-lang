@@ -905,6 +905,29 @@ public partial class MirCodegen {
             return true;
         }
 
+        if (kind == IntrinsicKind.NativeMemRealloc && argLen >= 2) {
+            nint p = this.LoadArgAsPtr(argStart, 0);
+            nint sz = this.LoadArgAsI64(argStart, 1);
+            nint one64 = this.ctx.ConstInt(i64Ty, 1UL, false);
+            nint isSmall = this.builder.BuildICmp(LlvmIntPredicate.Sle, sz, zero64, "nm.re.sm");
+            nint safeSz = this.builder.BuildSelect(isSmall, one64, sz, "nm.re.sz");
+            nint[] pTys = new nint[2];
+            pTys[0] = ptrTy;
+            pTys[1] = i64Ty;
+            nint fnTy = 0;
+            nint fnVal = this.GetOrDeclLibcFn("realloc", ptrTy, pTys, out fnTy);
+            nint[] args = new nint[2];
+            args[0] = p;
+            args[1] = safeSz;
+            nint rawPtr = this.builder.BuildCall2(fnTy, fnVal, args, "nm.realloc");
+            nint asInt = this.builder.BuildPtrToInt(rawPtr, i64Ty, "nm.raddr");
+            if (dstLocal >= 0) {
+                int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+                this.StoreLocalRaw(dstLocal, this.CoerceValue(asInt, this.mir.Types.TypeNInt, dstTid), dstTid);
+            }
+            return true;
+        }
+
         if (kind == IntrinsicKind.NativeMemFree && argLen >= 1) {
             nint p = this.LoadArgAsPtr(argStart, 0);
             nint[] pTys = new nint[1];
@@ -1071,6 +1094,10 @@ public partial class MirCodegen {
             return true;
         }
 
+        if (this.TryEmitNativeMemoryTypedIntrinsic(dstLocal, retTypeId, kind, argStart, argLen)) {
+            return true;
+        }
+
         if (argLen >= 1 && dstLocal >= 0) {
             int aLoc = this.curFunc.ArgPool[argStart];
             int aTid = this.curFunc.Locals[aLoc].TypeId;
@@ -1088,6 +1115,182 @@ public partial class MirCodegen {
             }
             if (bc != 0) {
                 this.StoreLocalRaw(dstLocal, bc, dstTid);
+            }
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool TryEmitNativeMemoryTypedIntrinsic(int dstLocal, int retTypeId, IntrinsicKind kind, int argStart, int argLen) {
+        nint i64Ty = this.ctx.Int64Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint ptrTy = this.ctx.PtrType();
+        nint zero64 = this.ctx.ConstInt(i64Ty, 0UL, false);
+
+        if (kind == IntrinsicKind.NativeMemAlignedAlloc && argLen >= 2) {
+            nint sz = this.LoadArgAsI64(argStart, 0);
+            nint align = this.LoadArgAsI64(argStart, 1);
+            nint one64 = this.ctx.ConstInt(i64Ty, 1UL, false);
+            nint eight64 = this.ctx.ConstInt(i64Ty, 8UL, false);
+            nint badSz = this.builder.BuildICmp(LlvmIntPredicate.Slt, sz, zero64, "nma.bsz");
+            nint badAl0 = this.builder.BuildICmp(LlvmIntPredicate.Sle, align, zero64, "nma.bal0");
+            nint alM1 = this.builder.BuildSub(align, one64, "nma.am1");
+            nint badPow2 = this.builder.BuildICmp(LlvmIntPredicate.Ne, this.builder.BuildAnd(align, alM1, "nma.p2"), zero64, "nma.np2");
+            nint invalid = this.builder.BuildOr(this.builder.BuildOr(badSz, badAl0, "nma.b1"), badPow2, "nma.inv");
+            nint invBb = this.mod.AppendBasicBlock(this.curLlvmFn, "nma.inv.bb");
+            nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "nma.ok.bb");
+            nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "nma.done");
+            nint resAlloca = this.builder.BuildEntryAlloca(i64Ty, "nma.res");
+            this.builder.BuildStore(zero64, resAlloca);
+            this.builder.BuildCondBr(invalid, invBb, okBb);
+
+            this.builder.PositionAtEnd(invBb);
+            this.builder.BuildBr(doneBb);
+
+            this.builder.PositionAtEnd(okBb);
+            nint lt8 = this.builder.BuildICmp(LlvmIntPredicate.Slt, align, eight64, "nma.lt8");
+            nint eff = this.builder.BuildSelect(lt8, eight64, align, "nma.eff");
+            nint total = this.builder.BuildAdd(this.builder.BuildAdd(sz, eff, "nma.t1"), eight64, "nma.tot");
+            nint[] pTys = new nint[2];
+            pTys[0] = i64Ty;
+            pTys[1] = i64Ty;
+            nint fnTy = 0;
+            nint fnVal = this.GetOrDeclLibcFn("calloc", ptrTy, pTys, out fnTy);
+            nint[] cArgs = new nint[2];
+            cArgs[0] = total;
+            cArgs[1] = one64;
+            nint rawPtr = this.builder.BuildCall2(fnTy, fnVal, cArgs, "nma.raw");
+            nint rawInt = this.builder.BuildPtrToInt(rawPtr, i64Ty, "nma.ri");
+            nint nonNull = this.builder.BuildICmp(LlvmIntPredicate.Ne, rawInt, zero64, "nma.nn");
+            nint storeBb = this.mod.AppendBasicBlock(this.curLlvmFn, "nma.st");
+            this.builder.BuildCondBr(nonNull, storeBb, doneBb);
+
+            this.builder.PositionAtEnd(storeBb);
+            nint effM1 = this.builder.BuildSub(eff, one64, "nma.em1");
+            nint mask = this.builder.BuildXor(effM1, this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFFFUL, false), "nma.msk");
+            nint bumped = this.builder.BuildAdd(this.builder.BuildAdd(rawInt, eight64, "nma.b8"), effM1, "nma.bmp");
+            nint aligned = this.builder.BuildAnd(bumped, mask, "nma.al");
+            nint hdrPtr = this.builder.BuildIntToPtr(this.builder.BuildSub(aligned, eight64, "nma.hp"), ptrTy, "nma.hptr");
+            this.builder.BuildStore(rawInt, hdrPtr);
+            this.builder.BuildStore(aligned, resAlloca);
+            this.builder.BuildBr(doneBb);
+
+            this.builder.PositionAtEnd(doneBb);
+            if (dstLocal >= 0) {
+                int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+                nint resVal = this.builder.BuildLoad2(i64Ty, resAlloca, "nma.out");
+                this.StoreLocalRaw(dstLocal, this.CoerceValue(resVal, this.mir.Types.TypeNInt, dstTid), dstTid);
+            }
+            return true;
+        }
+
+        if (kind == IntrinsicKind.NativeMemAlignedFree && argLen >= 1) {
+            nint pInt = this.LoadArgAsI64(argStart, 0);
+            nint nonNull = this.builder.BuildICmp(LlvmIntPredicate.Ne, pInt, zero64, "nmf.nn");
+            nint runBb = this.mod.AppendBasicBlock(this.curLlvmFn, "nmf.run");
+            nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "nmf.done");
+            this.builder.BuildCondBr(nonNull, runBb, doneBb);
+            this.builder.PositionAtEnd(runBb);
+            nint hdrPtr = this.builder.BuildIntToPtr(this.builder.BuildSub(pInt, this.ctx.ConstInt(i64Ty, 8UL, false), "nmf.hp"), ptrTy, "nmf.hptr");
+            nint rawInt = this.builder.BuildLoad2(i64Ty, hdrPtr, "nmf.raw");
+            nint rawPtr = this.builder.BuildIntToPtr(rawInt, ptrTy, "nmf.rp");
+            nint[] pTys = new nint[1];
+            pTys[0] = ptrTy;
+            nint fnTy = 0;
+            nint fnVal = this.GetOrDeclLibcFn("free", this.ctx.VoidType(), pTys, out fnTy);
+            nint[] fArgs = new nint[1];
+            fArgs[0] = rawPtr;
+            this.builder.BuildCall2(fnTy, fnVal, fArgs, "");
+            this.builder.BuildBr(doneBb);
+            this.builder.PositionAtEnd(doneBb);
+            return true;
+        }
+
+        if ((kind == IntrinsicKind.NativeMemRead || kind == IntrinsicKind.NativeMemReadUnaligned) && argLen >= 1) {
+            if (dstLocal >= 0) {
+                nint p = this.LoadArgAsPtr(argStart, 0);
+                int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+                nint dstLl = this.mapper.MapType(dstTid);
+                nint ld = this.builder.BuildLoad2(dstLl, p, "nm.rd");
+                if (kind == IntrinsicKind.NativeMemReadUnaligned) {
+                    this.builder.SetAlignment(ld, 1U);
+                }
+                this.StoreLocalRaw(dstLocal, ld, dstTid);
+            }
+            return true;
+        }
+
+        if ((kind == IntrinsicKind.NativeMemWrite || kind == IntrinsicKind.NativeMemWriteUnaligned) && argLen >= 2) {
+            nint p = this.LoadArgAsPtr(argStart, 0);
+            int valLoc = this.curFunc.ArgPool[argStart + 1];
+            nint v = this.LoadLocal(valLoc);
+            nint st = this.builder.BuildStore(v, p);
+            if (kind == IntrinsicKind.NativeMemWriteUnaligned) {
+                this.builder.SetAlignment(st, 1U);
+            }
+            return true;
+        }
+
+        if (kind == IntrinsicKind.NativeMemBitCast && argLen >= 1 && dstLocal >= 0) {
+            int srcLoc = this.curFunc.ArgPool[argStart];
+            int srcTid = this.curFunc.Locals[srcLoc].TypeId;
+            int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+            nint srcVal = this.LoadLocal(srcLoc);
+            nint res = this.CoerceValue(srcVal, srcTid, dstTid);
+            this.StoreLocalRaw(dstLocal, res, dstTid);
+            return true;
+        }
+
+        if (kind == IntrinsicKind.NativeMemAsSpan && argLen >= 2 && dstLocal >= 0) {
+            int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+            nint dstLl = this.mapper.MapType(dstTid);
+            nint ptrInt = this.LoadArgAsI64(argStart, 0);
+            int lenLoc = this.curFunc.ArgPool[argStart + 1];
+            nint len32 = this.CoerceValue(this.LoadLocal(lenLoc), this.curFunc.Locals[lenLoc].TypeId, this.mir.Types.TypeI32);
+            nint agg = this.ctx.ConstNull(dstLl);
+            agg = this.builder.BuildInsertValue(agg, ptrInt, 1U, "nm.sp1");
+            agg = this.builder.BuildInsertValue(agg, this.ctx.ConstInt(i32Ty, 0UL, false), 2U, "nm.sp2");
+            agg = this.builder.BuildInsertValue(agg, len32, 3U, "nm.sp3");
+            this.StoreLocalRaw(dstLocal, agg, dstTid);
+            return true;
+        }
+
+        if (kind == IntrinsicKind.NativeMemAddressOf && argLen >= 1 && dstLocal >= 0) {
+            int aLoc = this.curFunc.ArgPool[argStart];
+            int aTid = this.curFunc.Locals[aLoc].TypeId;
+            nint aVal = this.LoadLocal(aLoc);
+            nint addrInt = this.mapper.IsPointerLikeType(aTid)
+                ? this.builder.BuildPtrToInt(aVal, i64Ty, "nm.aof")
+                : this.CoerceValue(aVal, aTid, this.mir.Types.TypeNInt);
+            int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+            this.StoreLocalRaw(dstLocal, this.CoerceValue(addrInt, this.mir.Types.TypeNInt, dstTid), dstTid);
+            return true;
+        }
+
+        if (kind == IntrinsicKind.NativeMemAsRef && argLen >= 1 && dstLocal >= 0) {
+            nint p = this.LoadArgAsPtr(argStart, 0);
+            this.StoreLocalRaw(dstLocal, p, this.curFunc.Locals[dstLocal].TypeId);
+            return true;
+        }
+
+        if ((kind == IntrinsicKind.NativeMemAt || kind == IntrinsicKind.NativeMemAdd) && argLen >= 2 && dstLocal >= 0) {
+            nint baseInt = this.LoadArgAsI64(argStart, 0);
+            nint idx = this.LoadArgAsI64(argStart, 1);
+            int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+            int elemTid = this.mir.Types.UnwrapRef(dstTid);
+            int ptrSz = this.mir.Target != null ? this.mir.Target.PointerSize() : 8;
+            int elemSz = kind == IntrinsicKind.NativeMemAt
+                ? MirGenericBuilder.ComputeTypeSize(this.mir, elemTid, ptrSz)
+                : 1;
+            if (elemSz <= 0) { elemSz = 1; }
+            nint off = this.builder.BuildMul(idx, this.ctx.ConstInt(i64Ty, (ulong)elemSz, false), "nm.off");
+            nint addr = this.builder.BuildAdd(baseInt, off, "nm.add");
+            if (kind == IntrinsicKind.NativeMemAt) {
+                nint ptrRes = this.builder.BuildIntToPtr(addr, ptrTy, "nm.atp");
+                this.StoreLocalRaw(dstLocal, ptrRes, dstTid);
+            } else {
+                this.StoreLocalRaw(dstLocal, this.CoerceValue(addr, this.mir.Types.TypeNInt, dstTid), dstTid);
             }
             return true;
         }

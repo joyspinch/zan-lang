@@ -51,6 +51,12 @@ public class AsyncCodegen {
     private nint pumpTimersTy;
     private nint waitFn;
     private nint waitTy;
+    private nint gateHeadGlobal;
+    private nint gateDrainGlobal;
+    private nint gateFiredFn;
+    private nint gateFiredTy;
+    private nint gateParkFn;
+    private nint gateParkTy;
 
     public AsyncCodegen(LlvmContext ctx, LlvmModule mod, RuntimeDeclTable rt, bool isWindows) {
         this.ctx = ctx;
@@ -61,6 +67,11 @@ public class AsyncCodegen {
         this.readyHeadGlobal = 0;
         this.readyTailGlobal = 0;
         this.timerHeadGlobal = 0;
+        this.gateHeadGlobal = 0;
+        this.gateFiredFn = 0;
+        this.gateFiredTy = 0;
+        this.gateParkFn = 0;
+        this.gateParkTy = 0;
         this.nowMsFn = 0;
         this.nowMsTy = 0;
         this.sleepMsFn = 0;
@@ -164,6 +175,136 @@ public class AsyncCodegen {
         return builder.BuildCall2(this.yieldTy, this.yieldFn, args, "task.yield");
     }
 
+    public nint EmitTaskGatePark(LlvmBuilder builder, nint handleI64, nint ticketI64, nint isTicketedI32) {
+        this.EnsureHelpers(builder);
+        this.EnsureGateParkHelper(builder);
+        nint[] args = new nint[3];
+        args[0] = handleI64;
+        args[1] = ticketI64;
+        args[2] = isTicketedI32;
+        return builder.BuildCall2(this.gateParkTy, this.gateParkFn, args, "task.gpark");
+    }
+
+    private void EnsureGateParkHelper(LlvmBuilder builder) {
+        if (this.gateParkFn != 0) { return; }
+        nint savedBb = builder.GetInsertBlock();
+        nint ptrTy = this.ctx.PtrType();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint voidTy = this.ctx.VoidType();
+
+        nint[] pFired = new nint[1];
+        pFired[0] = ptrTy;
+        this.gateFiredFn = this.AddInternalFunc("zan_task_gate_fired", voidTy, pFired, out this.gateFiredTy);
+        nint firedBb = this.mod.AppendBasicBlock(this.gateFiredFn, "entry");
+        builder.PositionAtEnd(firedBb);
+        nint fTask = this.mod.GetParam(this.gateFiredFn, 0U);
+        nint fStatePtr = this.GepByte(builder, fTask, OffState, "gf.st.p");
+        nint fStore = builder.BuildStore(this.ctx.ConstInt(i32Ty, 1UL, false), fStatePtr);
+        builder.SetVolatile(fStore, true);
+        builder.BuildRetVoid();
+
+        nint[] pPark = new nint[3];
+        pPark[0] = i64Ty;
+        pPark[1] = i64Ty;
+        pPark[2] = i32Ty;
+        this.gateParkFn = this.AddInternalFunc("zan_task_gate_park", ptrTy, pPark, out this.gateParkTy);
+
+        nint[] rtParkP = new nint[3];
+        rtParkP[0] = i64Ty;
+        rtParkP[1] = ptrTy;
+        rtParkP[2] = ptrTy;
+        nint rtParkTy = this.ctx.FunctionType(voidTy, rtParkP, false);
+        nint rtParkFn = this.mod.GetNamedFunction("zan_gate_park");
+        if (rtParkFn == 0) { rtParkFn = this.mod.AddFunction("zan_gate_park", rtParkTy); }
+
+        nint[] rtTickP = new nint[4];
+        rtTickP[0] = i64Ty;
+        rtTickP[1] = i64Ty;
+        rtTickP[2] = ptrTy;
+        rtTickP[3] = ptrTy;
+        nint rtTickTy = this.ctx.FunctionType(voidTy, rtTickP, false);
+        nint rtTickFn = this.mod.GetNamedFunction("zan_gate_park_ticket");
+        if (rtTickFn == 0) { rtTickFn = this.mod.AddFunction("zan_gate_park_ticket", rtTickTy); }
+
+        nint[] coDrainP = new nint[1];
+        coDrainP[0] = ptrTy;
+        nint coDrainTy = this.ctx.FunctionType(voidTy, coDrainP, false);
+        nint coDrainFn = this.mod.GetNamedFunction("zan_co_sched_run_until");
+        if (coDrainFn == 0) { coDrainFn = this.mod.AddFunction("zan_co_sched_run_until", coDrainTy); }
+        this.mod.SetInitializer(this.gateDrainGlobal, coDrainFn);
+
+        nint entryBb = this.mod.AppendBasicBlock(this.gateParkFn, "entry");
+        nint tickBb = this.mod.AppendBasicBlock(this.gateParkFn, "park.tick");
+        nint plainBb = this.mod.AppendBasicBlock(this.gateParkFn, "park.plain");
+        nint afterBb = this.mod.AppendBasicBlock(this.gateParkFn, "park.after");
+        nint immBb = this.mod.AppendBasicBlock(this.gateParkFn, "park.imm");
+        nint linkBb = this.mod.AppendBasicBlock(this.gateParkFn, "park.link");
+
+        builder.PositionAtEnd(entryBb);
+        nint hVal = this.mod.GetParam(this.gateParkFn, 0U);
+        nint tVal = this.mod.GetParam(this.gateParkFn, 1U);
+        nint isTick = this.mod.GetParam(this.gateParkFn, 2U);
+
+        nint allocTy = 0;
+        nint allocFn = this.rt.GetArcAlloc(out allocTy);
+        nint[] aArgs = new nint[3];
+        aArgs[0] = this.ctx.ConstInt(i64Ty, MinTaskSize, false);
+        aArgs[1] = this.ctx.ConstInt(i32Ty, 0UL, false);
+        aArgs[2] = this.ctx.ConstInt(i32Ty, 0UL, false);
+        nint task = builder.BuildCall2(allocTy, allocFn, aArgs, "gp.t");
+
+        nint retTy = 0;
+        nint retFn = this.rt.GetArcRetain(out retTy);
+        nint[] rArgs = new nint[1];
+        rArgs[0] = task;
+        builder.BuildCall2(retTy, retFn, rArgs, "");
+
+        nint hasTick = builder.BuildICmp(LlvmIntPredicate.Ne, isTick, this.ctx.ConstInt(i32Ty, 0UL, false), "has.tick");
+        builder.BuildCondBr(hasTick, tickBb, plainBb);
+
+        builder.PositionAtEnd(tickBb);
+        nint[] tkArgs = new nint[4];
+        tkArgs[0] = hVal;
+        tkArgs[1] = tVal;
+        tkArgs[2] = task;
+        tkArgs[3] = this.gateFiredFn;
+        builder.BuildCall2(rtTickTy, rtTickFn, tkArgs, "");
+        builder.BuildBr(afterBb);
+
+        builder.PositionAtEnd(plainBb);
+        nint[] plArgs = new nint[3];
+        plArgs[0] = hVal;
+        plArgs[1] = task;
+        plArgs[2] = this.gateFiredFn;
+        builder.BuildCall2(rtParkTy, rtParkFn, plArgs, "");
+        builder.BuildBr(afterBb);
+
+        builder.PositionAtEnd(afterBb);
+        nint stPtr = this.GepByte(builder, task, OffState, "gp.st.p");
+        nint stLd = builder.BuildLoad2(i32Ty, stPtr, "gp.st");
+        builder.SetVolatile(stLd, true);
+        nint already = builder.BuildICmp(LlvmIntPredicate.Ne, stLd, this.ctx.ConstInt(i32Ty, 0UL, false), "gp.imm");
+        builder.BuildCondBr(already, immBb, linkBb);
+
+        builder.PositionAtEnd(immBb);
+        builder.BuildStore(this.ctx.ConstInt(i32Ty, 0xFFFFFFFFUL, false), stPtr);
+        builder.BuildStore(this.ctx.ConstInt(i32Ty, 1UL, false), task);
+        nint relTy = 0;
+        nint relFn = this.rt.GetArcRelease(out relTy);
+        builder.BuildCall2(relTy, relFn, rArgs, "");
+        builder.BuildRet(task);
+
+        builder.PositionAtEnd(linkBb);
+        nint oldHead = builder.BuildLoad2(ptrTy, this.gateHeadGlobal, "gh.old");
+        nint nextPtr = this.GepByte(builder, task, OffWaiterNext, "gp.n.p");
+        builder.BuildStore(oldHead, nextPtr);
+        builder.BuildStore(task, this.gateHeadGlobal);
+        builder.BuildRet(task);
+
+        if (savedBb != 0) { builder.PositionAtEnd(savedBb); }
+    }
+
     public nint EmitTaskFromResult(LlvmBuilder builder, nint val, int valSize, bool valNeedsArc) {
         this.EnsureHelpers(builder);
         int total = (int)OffResult + (valSize > 8 ? valSize : 8);
@@ -243,6 +384,8 @@ public class AsyncCodegen {
         this.readyHeadGlobal = this.AddInternalGlobalPtr("zan_async_ready_head");
         this.readyTailGlobal = this.AddInternalGlobalPtr("zan_async_ready_tail");
         this.timerHeadGlobal = this.AddInternalGlobalPtr("zan_async_timer_head");
+        this.gateHeadGlobal = this.AddInternalGlobalPtr("zan_async_gate_head");
+        this.gateDrainGlobal = this.AddInternalGlobalPtr("zan_async_gate_drain");
 
         nint[] p0 = new nint[0];
         nint[] p1Ptr = new nint[1];
@@ -634,6 +777,76 @@ public class AsyncCodegen {
         builder.BuildBr(loopBb);
 
         builder.PositionAtEnd(doneBb);
+        // Pump parked Gate tasks: first drain zanrt_co ready queue if active, then complete
+        // any parked Gate tasks whose OffState was marked 1 by zan_task_gate_fired.
+        nint gDrainBb = this.mod.AppendBasicBlock(this.pumpTimersFn, "g.drain");
+        nint gLoopBb = this.mod.AppendBasicBlock(this.pumpTimersFn, "g.loop");
+        nint gCheckBb = this.mod.AppendBasicBlock(this.pumpTimersFn, "g.check");
+        nint gFireBb = this.mod.AppendBasicBlock(this.pumpTimersFn, "g.fire");
+        nint gKeepBb = this.mod.AppendBasicBlock(this.pumpTimersFn, "g.keep");
+        nint gUpdMinBb = this.mod.AppendBasicBlock(this.pumpTimersFn, "g.upd.min");
+        nint gNextKeepBb = this.mod.AppendBasicBlock(this.pumpTimersFn, "g.next.keep");
+        nint gDoneBb = this.mod.AppendBasicBlock(this.pumpTimersFn, "g.done");
+        nint drainPtr = builder.BuildLoad2(ptrTy, this.gateDrainGlobal, "g.drain.fn");
+        nint hasDrain = builder.BuildICmp(LlvmIntPredicate.Ne, drainPtr, nullPtr, "g.has.drain");
+        builder.BuildStore(this.gateHeadGlobal, prevPtrAlloca);
+        builder.BuildCondBr(hasDrain, gDrainBb, gLoopBb);
+
+        builder.PositionAtEnd(gDrainBb);
+        nint[] drP = new nint[1];
+        drP[0] = ptrTy;
+        nint drTy = this.ctx.FunctionType(this.ctx.VoidType(), drP, false);
+        nint[] drArgs = new nint[1];
+        drArgs[0] = nullPtr;
+        builder.BuildCall2(drTy, drainPtr, drArgs, "");
+        builder.BuildBr(gLoopBb);
+
+        builder.PositionAtEnd(gLoopBb);
+        nint gPrevPp = builder.BuildLoad2(ptrTy, prevPtrAlloca, "g.pp");
+        nint gCur = builder.BuildLoad2(ptrTy, gPrevPp, "g.cur");
+        nint gHasCur = builder.BuildICmp(LlvmIntPredicate.Ne, gCur, nullPtr, "g.has");
+        builder.BuildCondBr(gHasCur, gCheckBb, gDoneBb);
+
+        builder.PositionAtEnd(gCheckBb);
+        nint gNextField = this.GepByte(builder, gCur, OffWaiterNext, "g.n.p");
+        nint gNext = builder.BuildLoad2(ptrTy, gNextField, "g.n");
+        nint gStPtr = this.GepByte(builder, gCur, OffState, "g.st.p");
+        nint gSt = builder.BuildLoad2(i32Ty, gStPtr, "g.st");
+        builder.SetVolatile(gSt, true);
+        nint gReady = builder.BuildICmp(LlvmIntPredicate.Ne, gSt, this.ctx.ConstInt(i32Ty, 0UL, false), "g.rdy");
+        builder.BuildCondBr(gReady, gFireBb, gKeepBb);
+
+        builder.PositionAtEnd(gFireBb);
+        builder.BuildStore(gNext, gPrevPp);
+        builder.BuildStore(nullPtr, gNextField);
+        nint[] gcArgs = new nint[3];
+        gcArgs[0] = gCur;
+        gcArgs[1] = this.ctx.ConstInt(i32Ty, 1UL, false);
+        gcArgs[2] = nullPtr;
+        builder.BuildCall2(this.completeTy, this.completeFn, gcArgs, "");
+        nint gRelTy = 0;
+        nint gRelFn = this.rt.GetArcRelease(out gRelTy);
+        nint[] grArgs = new nint[1];
+        grArgs[0] = gCur;
+        builder.BuildCall2(gRelTy, gRelFn, grArgs, "");
+        builder.BuildBr(gLoopBb);
+
+        builder.PositionAtEnd(gKeepBb);
+        nint gCurMin = builder.BuildLoad2(i64Ty, minRemAlloca, "g.min");
+        nint gUnset = builder.BuildICmp(LlvmIntPredicate.Slt, gCurMin, this.ctx.ConstInt(i64Ty, 0UL, false), "g.unset");
+        nint gGt1 = builder.BuildICmp(LlvmIntPredicate.Sgt, gCurMin, this.ctx.ConstInt(i64Ty, 1UL, false), "g.gt1");
+        nint gNeed1 = builder.BuildOr(gUnset, gGt1, "g.need1");
+        builder.BuildCondBr(gNeed1, gUpdMinBb, gNextKeepBb);
+
+        builder.PositionAtEnd(gUpdMinBb);
+        builder.BuildStore(this.ctx.ConstInt(i64Ty, 1UL, false), minRemAlloca);
+        builder.BuildBr(gNextKeepBb);
+
+        builder.PositionAtEnd(gNextKeepBb);
+        builder.BuildStore(gNextField, prevPtrAlloca);
+        builder.BuildBr(gLoopBb);
+
+        builder.PositionAtEnd(gDoneBb);
         nint finalMin = builder.BuildLoad2(i64Ty, minRemAlloca, "ret.min");
         builder.BuildRet(finalMin);
     }

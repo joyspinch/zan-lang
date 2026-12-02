@@ -1431,8 +1431,16 @@ public partial class TypeChecker {
                         }
                         this.Diag.Error("S0105", "cannot access instance member '" + this.Interner.Get(n.NameId) + "' from a static context", n.Span);
                     }
-                    this.RecordNode(nodeId, ms.TypeId, memSymId);
-                    return ms.TypeId;
+                    int identMemType = ms.TypeId;
+                    List<int> curTpSyms = null;
+                    List<int> curTpArgs = null;
+                    int curTypeTid = this.Symbols.GetSymbol(this.curTypeSymId).TypeId;
+                    this.CollectOwnerGenericBindings(curTypeTid, this.curTypeSymId, out curTpSyms, out curTpArgs);
+                    if (curTpSyms != null && curTpArgs != null) {
+                        identMemType = this.Types.SubstituteType(identMemType, curTpSyms, curTpArgs);
+                    }
+                    this.RecordNode(nodeId, identMemType, memSymId);
+                    return identMemType;
                 }
             }
         }
@@ -1616,13 +1624,14 @@ public partial class TypeChecker {
         Symbol ms = this.Symbols.GetSymbol(memSymId);
         int memType = ms.TypeId;
 
-        // Substitute generic type arguments if target is GenericInst (e.g. List<int>.Count / Add).
-        if (ti.Kind == TypeKind.GenericInst) {
-            if (ms.Kind == SymbolKind.EnumMember && this.Symbols.GetParamCount(memSymId) == 0) {
-                memType = targetType;
-            } else {
-                List<int> tpSyms = this.Symbols.GetTypeParamList(ownerSymId);
-                List<int> tArgs = this.Types.GetTypeArgs(targetType);
+        // Substitute generic type arguments if target is GenericInst or inherits from a generic base.
+        if (ti.Kind == TypeKind.GenericInst && ms.Kind == SymbolKind.EnumMember && this.Symbols.GetParamCount(memSymId) == 0) {
+            memType = targetType;
+        } else {
+            List<int> tpSyms = null;
+            List<int> tArgs = null;
+            this.CollectOwnerGenericBindings(targetType, ownerSymId, out tpSyms, out tArgs);
+            if (tpSyms != null && tArgs != null) {
                 memType = this.Types.SubstituteType(memType, tpSyms, tArgs);
             }
         }
@@ -1701,7 +1710,11 @@ public partial class TypeChecker {
                     int fieldFnType = this.CheckExpr(n.A, this.Types.TypeError);
                     return this.CheckCallableValueInvocation(nodeId, fieldFnType);
                 }
-                return this.CheckMethodOverloadCall(nodeId, this.curTypeSymId, callee.NameId, null, null, explicitMethodTypeArgs, n.Span);
+                List<int> curTpSyms = null;
+                List<int> curTpArgs = null;
+                int curTypeTid = this.Symbols.GetSymbol(this.curTypeSymId).TypeId;
+                this.CollectOwnerGenericBindings(curTypeTid, this.curTypeSymId, out curTpSyms, out curTpArgs);
+                return this.CheckMethodOverloadCall(nodeId, this.curTypeSymId, callee.NameId, curTpSyms, curTpArgs, explicitMethodTypeArgs, n.Span);
             }
         }
 
@@ -1779,10 +1792,7 @@ public partial class TypeChecker {
 
             List<int> ownerTpSyms = null;
             List<int> ownerTpArgs = null;
-            if (rti.Kind == TypeKind.GenericInst) {
-                ownerTpSyms = this.Symbols.GetTypeParamList(ownerSymId);
-                ownerTpArgs = this.Types.GetTypeArgs(recvType);
-            }
+            this.CollectOwnerGenericBindings(recvType, ownerSymId, out ownerTpSyms, out ownerTpArgs);
 
             List<int> cands = this.Symbols.LookupMembers(ownerSymId, mem.NameId);
             if (cands.Count > 0) {
@@ -2607,6 +2617,23 @@ public partial class TypeChecker {
             paramTypes.Add(pType);
         }
 
+        AstNode body = this.Arena.GetNode(n.A);
+
+        // B-ID65: Explicit expression-tree lambda `(ExprNode x) => ...` / `(Expr<T> x) => ...`.
+        // Body member expressions (`x.age > 18`) are lowered to ExprNode factory calls in MIR,
+        // not checked against ExprNode's own fields.
+        if (n.ListLen == 1 && body.Kind != AstKind.Block && paramTypes.Count == 1) {
+            AstNode p0Node = this.Arena.GetNode(this.Arena.GetChild(nodeId, 0));
+            if (p0Node.A >= 0 && this.IsExprTreeType(paramTypes[0])) {
+                this.curScope = savedScope;
+                this.curReturnTypeId = savedRet;
+                this.curIsAsync = savedAsync;
+                this.loopDepth = savedLoop;
+                this.switchDepth = savedSwitch;
+                return paramTypes[0];
+            }
+        }
+
         bool isAsyncLambda = (n.Flags & AstFlags.Async()) != 0;
         int expRet = expectedFunc > 0 ? expFti.ElemTypeId : this.Types.TypeError;
         if (expRet > 0 && this.Types.GetType(expRet).Kind == TypeKind.TypeParam) {
@@ -2618,7 +2645,6 @@ public partial class TypeChecker {
         this.curReturnTypeId = expRet;
 
         int inferredRet = expRet;
-        AstNode body = this.Arena.GetNode(n.A);
         if (body.Kind == AstKind.Block) {
             this.CheckBlock(n.A, false);
             inferredRet = this.Types.IsError(this.curReturnTypeId) ? this.Types.TypeVoid : this.curReturnTypeId;

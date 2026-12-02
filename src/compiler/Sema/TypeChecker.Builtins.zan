@@ -91,6 +91,23 @@ public partial class TypeChecker {
             }
         }
 
+        // 1b2. Task / Task<T> built-in properties (`Result`, `IsCompleted`).
+        if (this.Types.GetType(targetType).Kind == TypeKind.Task) {
+            if (name == "Result") {
+                int elem = this.Types.GetType(targetType).ElemTypeId;
+                int resTid = elem > 0 ? elem : this.Types.TypeVoid;
+                if (isNullCond && this.Types.IsValueType(resTid) && resTid != this.Types.TypeVoid) {
+                    resTid = this.Types.MakeNullable(resTid);
+                }
+                outType = resTid;
+                return true;
+            }
+            if (name == "IsCompleted") {
+                outType = isNullCond ? this.Types.MakeNullable(this.Types.TypeBool) : this.Types.TypeBool;
+                return true;
+            }
+        }
+
         // 1c. Tuple `.Item1`..`.ItemN` access on `object` / tuple-typed expressions.
         if (this.Types.GetType(targetType).Kind == TypeKind.Object) {
             int itemIdx = TypeChecker.ParseTupleItemIndex(name);
@@ -508,10 +525,12 @@ public partial class TypeChecker {
         }
         Symbol owner = this.Symbols.GetSymbol(ownerSymId);
         string ownerFull = owner.FullNameId > 0 ? this.Interner.Get(owner.FullNameId) : this.Interner.Get(owner.NameId);
-        int fullNameId = this.Interner.Intern(ownerFull + "." + this.Interner.Get(methodNameId));
+        string fullName = ownerFull + "." + this.Interner.Get(methodNameId);
+        int fullNameId = this.Interner.Intern(fullName);
         Symbol ms = new Symbol(SymbolKind.Method, methodNameId, fullNameId, ownerSymId, -1);
         ms.Flags = AstFlags.Public() | AstFlags.Static() | AstFlags.Extern();
         ms.ExtraFlags = SymExtraFlags.IsIntrinsic();
+        ms.IntrinsicId = (int)IntrinsicCatalog.FromQualifiedFallback(fullName);
         ms.TypeId = this.Types.MakeFunc(retType, argTypes != null ? argTypes : new List<int>());
         int symId = this.Symbols.AddSymbol(ms);
         this.Symbols.AddMember(ownerSymId, symId);
@@ -617,6 +636,10 @@ public partial class TypeChecker {
             }
             if (name == "AlignedFree" && argc == 1) {
                 outType = this.Types.TypeVoid;
+                return true;
+            }
+            if (name == "Realloc" && argc == 2) {
+                outType = this.Types.TypeNInt;
                 return true;
             }
             if ((name == "Read" || name == "ReadUnaligned" || name == "StreamLoad") && argc == 1 && targc == 1) {
@@ -820,15 +843,112 @@ public partial class TypeChecker {
             expParams.Add(this.Types.GetTypeArg(expFunc, i));
         }
 
-        SemaType ti = this.Types.GetType(targetType);
-        List<int> tpSyms = ti.Kind == TypeKind.GenericInst ? this.Symbols.GetTypeParamList(ownerSymId) : null;
-        List<int> tpArgs = ti.Kind == TypeKind.GenericInst ? this.Types.GetTypeArgs(targetType) : null;
+        List<int> tpSyms = null;
+        List<int> tpArgs = null;
+        this.CollectOwnerGenericBindings(targetType, ownerSymId, out tpSyms, out tpArgs);
 
         int resolved = this.Symbols.ResolveOverloadSubst(ownerSymId, nameId, expParams, tpSyms, tpArgs, null, this.Types);
         if (resolved > 0 && this.Symbols.GetSymbol(resolved).Kind == SymbolKind.Method) {
             return resolved;
         }
         return 0;
+    }
+
+    private void CollectOwnerGenericBindings(
+        int recvType,
+        int ownerSymId,
+        out List<int> outTpSyms,
+        out List<int> outTpArgs
+    ) {
+        outTpSyms = null;
+        outTpArgs = null;
+        if (ownerSymId <= 0) { return; }
+
+        List<int> tpSyms = new List<int>();
+        List<int> tpArgs = new List<int>();
+        List<int> queueSyms = new List<int>();
+        List<List<int>> queueTpSyms = new List<List<int>>();
+        List<List<int>> queueTpArgs = new List<List<int>>();
+        Dictionary<int, bool> visited = new Dictionary<int, bool>();
+
+        List<int> initTpSyms = null;
+        List<int> initTpArgs = null;
+        if (recvType > 0 && this.Types.GetType(recvType).Kind == TypeKind.GenericInst) {
+            initTpSyms = this.Symbols.GetTypeParamList(ownerSymId);
+            initTpArgs = this.Types.GetTypeArgs(recvType);
+            int nInit = initTpSyms.Count < initTpArgs.Count ? initTpSyms.Count : initTpArgs.Count;
+            for (int i = 0; i < nInit; i = i + 1) {
+                tpSyms.Add(initTpSyms[i]);
+                tpArgs.Add(initTpArgs[i]);
+            }
+        }
+
+        queueSyms.Add(ownerSymId);
+        queueTpSyms.Add(initTpSyms);
+        queueTpArgs.Add(initTpArgs);
+        visited[ownerSymId] = true;
+
+        int head = 0;
+        while (head < queueSyms.Count && head < 64) {
+            int curSym = queueSyms[head];
+            List<int> curTpS = queueTpSyms[head];
+            List<int> curTpA = queueTpArgs[head];
+            head = head + 1;
+
+            int baseCount = this.Symbols.GetBaseCount(curSym);
+            for (int bi = 0; bi < baseCount; bi = bi + 1) {
+                int rawBaseTid = this.Symbols.GetBaseType(curSym, bi);
+                if (rawBaseTid <= 0) { continue; }
+                int substBaseTid = (curTpS != null && curTpA != null && curTpS.Count > 0)
+                    ? this.Types.SubstituteType(rawBaseTid, curTpS, curTpA)
+                    : rawBaseTid;
+                SemaType bti = this.Types.GetType(substBaseTid);
+                if (bti.SymId <= 0 || visited.ContainsKey(bti.SymId)) { continue; }
+                visited[bti.SymId] = true;
+
+                List<int> nextTpS = null;
+                List<int> nextTpA = null;
+                if (bti.Kind == TypeKind.GenericInst) {
+                    nextTpS = this.Symbols.GetTypeParamList(bti.SymId);
+                    nextTpA = this.Types.GetTypeArgs(substBaseTid);
+                    int nB = nextTpS.Count < nextTpA.Count ? nextTpS.Count : nextTpA.Count;
+                    for (int k = 0; k < nB; k = k + 1) {
+                        bool exists = false;
+                        for (int e = 0; e < tpSyms.Count; e = e + 1) {
+                            if (tpSyms[e] == nextTpS[k]) {
+                                exists = true;
+                                break;
+                            }
+                        }
+                        if (!exists) {
+                            tpSyms.Add(nextTpS[k]);
+                            tpArgs.Add(nextTpA[k]);
+                        }
+                    }
+                }
+                queueSyms.Add(bti.SymId);
+                queueTpSyms.Add(nextTpS);
+                queueTpArgs.Add(nextTpA);
+            }
+        }
+
+        if (tpSyms.Count > 0) {
+            outTpSyms = tpSyms;
+            outTpArgs = tpArgs;
+        }
+    }
+
+    private bool IsExprTreeType(int typeId) {
+        if (typeId <= 0 || this.Types.IsError(typeId)) { return false; }
+        int unref = this.Types.UnwrapRef(typeId);
+        SemaType ti = this.Types.GetType(unref);
+        if (ti.SymId <= 0) { return false; }
+        Symbol sym = this.Symbols.GetSymbol(ti.SymId);
+        string full = sym.FullNameId > 0 ? this.Interner.Get(sym.FullNameId) : "";
+        string name = this.Interner.Get(sym.NameId);
+        if (full == "System.Linq.ExprNode" || name == "ExprNode") { return true; }
+        if (ti.Kind == TypeKind.GenericInst && (full == "System.Linq.Expr" || name == "Expr")) { return true; }
+        return false;
     }
 
     private bool TryCheckDelegateMemberCall(
@@ -881,6 +1001,28 @@ public partial class TypeChecker {
                 }
             }
             outRetType = this.Types.TypeVoid;
+            return true;
+        }
+        if (name == "likely" || name == "unlikely") {
+            AstNode callNode = this.Arena.GetNode(callNodeId);
+            if (callNode.ListLen != 1) {
+                this.Diag.Error("S0114", "no matching overload for '" + name + "' with " + Convert.ToString(callNode.ListLen) + " argument(s)", callNode.Span);
+                outRetType = this.Types.TypeBool;
+                return true;
+            }
+            int condNode = this.Arena.GetChild(callNodeId, 0);
+            int condType = this.Types.UnwrapRef(this.CheckExpr(condNode, this.Types.TypeBool));
+            if (!this.Types.IsError(condType) && condType != this.Types.TypeBool) {
+                this.Diag.Error("S0112", name + "() condition must have type 'bool'", this.Arena.GetNode(condNode).Span);
+            }
+            int hintSym = this.Symbols.LookupFullName(this.Interner.Intern("System.Hint"));
+            int methSym = 0;
+            if (hintSym > 0) {
+                string targetMeth = name == "likely" ? "Likely" : "Unlikely";
+                methSym = this.Symbols.LookupMember(hintSym, this.Interner.Intern(targetMeth));
+            }
+            this.RecordNode(callNodeId, this.Types.TypeBool, methSym);
+            outRetType = this.Types.TypeBool;
             return true;
         }
         return false;
