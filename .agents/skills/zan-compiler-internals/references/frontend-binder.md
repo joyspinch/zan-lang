@@ -315,3 +315,13 @@
 - 裸字段接收者与 `this.field` 必须解析为同一实例类型，同时保留同名局部遮蔽。目标委托声明中的 `ref/out` 模式也属于签名；当前不支持该转换时应报 E2098，不能丢掉参数模式按值接受。
 
 方法组匹配不能只返回“存在兼容重载”再按名字取首方法；checker、IR 发码和 ARC 的实例接收者/临时 owner 分类统一走 binder 的 `zan_binder_method_group`，按目标委托签名及类型/值接收者形状选择实际候选，保留字段/属性遮蔽。AST 经 `zan_binder_method_group_target` / `zan_binder_set_method_group_target` 只保存目标委托类型，IR 按当前泛型环境替换后重选，不能缓存某次实例化的候选。外层重载评分仅探测，胜出后才提交实参目标；否则未选候选会污染后续发码和清理。回归用 `method_group_selected_overload`、`method_group_selected_static` 观察实际调用与接收者生命周期，配套 `method_group_selected_receiver`、`method_group_selected_signature` 锁住 E2098；宿主通过不代表自举按名 `FindMethodUp` 的转换路径也已对齐。
+
+## 6. 纯 Zan 编译器（`src/compiler/`）ModuleLoader 条件 `using` 裁剪契约（2026-12-02 实证）
+
+- **问题根因**：`CompilerPipeline.ResolveSourceFiles` 在全量 `Lexer` 之前运行 `ModuleLoader.CollectExactReachableFiles`。若 `ModuleLoader.ExtractFileHeader` 无条件跳过 `#` 预处理行，则 `#if WINDOWS using Foo.Win; #elif LINUX using Foo.Linux; #endif` 的非当前目标分支也会被拉入编译与链接（`NativeDriverLinker` 为所有 MIR `fn.IsExtern` `[DllImport]` 发射链接参数），迫使平台实现文件内部额外重复包裹 `#if <OS>`。
+- **硬性契约**：
+  1. `ModuleLoader` 必须接收 `TargetSpec` 与 `--define` 列表（`CompilerPipeline`、`PackageDiscovery.EntryFilesNeedExternalPackages` 传入；无参构造/双参 `ExtractFileHeader` 默认 `TargetSpec.Host()` 保兼容）。
+  2. `HeaderPreprocessor` 按 `Lexer` 同源规则求值 `#if`/`#elif`/`#else`/`#endif`/`#ifdef`/`#ifndef`/`#define`/`#undef`（含 `TargetSpec.DefaultDefines()`、`defined(...)`、布尔逻辑、嵌套 `#if`、`#define`/`#undef` 按文件 copy-on-write 不跨文件泄漏），并在非活跃分支跳过行（不解析其中的 `using`、`namespace`、`{`/`}` 或 `class`/`struct` 提前截断）。
+  3. 仅收集活跃分支的 `using` / `using static` / `namespace`，使各平台实现目录可只做“抽象层 `#if <OS>` 导入，平台文件自身零 `#if <OS>`”的整洁分层。
+  4. 回归门禁：`compiler_conditional_using_prune`（`tests/run_conditional_using_prune.cmake`，同时覆盖 Stage0 `zanc` 与 `zanc2`，检验未命中平台分支含裸 `[DllImport]` + `#error` 不被装载/链接、`--define`/`-D` 生效、条件 `namespace` 切换与 `#if 0` 惰性分支畸形花括号隔离）。
+

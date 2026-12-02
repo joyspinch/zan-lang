@@ -1,11 +1,11 @@
 ---
 name: zan-compiler-internals
-description: zanc 编译器内部（parser/checker/irgen/runtime/ABI）设计契约与底层不变量规范。修改 src/compiler/*、src/runtime/*、src/selfhost/*、交叉目标或 conformance 测试时使用。
+description: Zan 编译器内部（纯 Zan 主干 src/compiler/、src/runtime/、冻结 Stage0 src/compiler_c/ 与 parser/checker/mir/codegen/ABI）设计契约与底层不变量规范。修改 src/compiler/*、src/runtime/*、交叉目标、模块裁剪或 conformance 测试时使用。
 ---
 
-# zanc 编译器内部设计契约与底层不变量
+# Zan 编译器内部设计契约与底层不变量
 
-定位：`src/compiler/`、`src/runtime/` 与 `src/selfhost/` 开发和维护的架构规范与底层契约总索引。按改动子系统按需加载对应参考文档：
+定位：纯 Zan 正式编译器主干（`src/compiler/` → `zanc2` / `zanc2_stage2`）、纯 Zan 运行时（`src/runtime/`）与冻结 Stage0 C 归档（`src/compiler_c/`，仅自举维护）开发和维护的架构规范与底层契约总索引。按改动子系统按需加载对应参考文档：
 
 ## 一、专题参考索引
 
@@ -24,7 +24,8 @@ description: zanc 编译器内部（parser/checker/irgen/runtime/ABI）设计契
 
 ## 二、六大子系统铁律速览
 
-1. **前端（Parser / Binder / Checker）**：类型位节点（`AST_TYPE_REF`）与表达式标识符严格隔离；限定名必须按命名空间祖先边界解析，禁止退化猜同名类；抽象方法须在检查器与虚表记账全路径拦截；可空守卫穿透 `lock` 等复合控制流。详情见 [frontend-contracts.md](references/frontend-contracts.md) 与 [frontend-binder.md](references/frontend-binder.md)。
+0. **纯 Zan 主干与双阶自举边界（2026-12 起）**：正式编译器实现在纯 Zan `src/compiler/`（CMake 目标 `zanc2`、`zanc2_stage2`），运行时在 `src/runtime/`；`src/*_c` 为冻结 Stage0 C 归档（pre-commit 默认硬锁，正常功能与缺陷修复只改纯 Zan 主干）。验证须同时跑 `zanc2_stage2` 自举、`scripts/zanc2_diff_gate.py` 差分门与受影响 ctest；`scripts/clean_build.ps1` 的 `$keepExe` 保留 `zanc2.exe` 与 `zanc2_stage2.exe`。
+1. **前端（ModuleLoader / Lexer / Parser / Binder / Checker）**：Rule 18 精确命名空间加载（`ModuleLoader`）必须按 `TargetSpec` + `--define` 评估 `#if`/`#elif`/`#else`/`#endif`/`#ifdef`/`#ifndef`/`#define`/`#undef` 后再收集活跃分支的 `using` 与 `namespace`，严禁级联加载子命名空间或拉入非目标 OS 的 `[DllImport]` 文件；类型位节点（`AST_TYPE_REF`）与表达式标识符严格隔离；限定名必须按命名空间祖先边界解析，禁止退化猜同名类；抽象方法须在检查器与虚表记账全路径拦截；可空守卫穿透 `lock` 等复合控制流。详情见 [frontend-contracts.md](references/frontend-contracts.md) 与 [frontend-binder.md](references/frontend-binder.md)。
 2. **代码生成（IRGen / LLVM）**：调用发射严格区分静态/实例接收者槽位；结构体/值类型严守指针与边界拷贝契约；泛型方法与类按具体实参闭合实例化，禁止回退擦除桩；优化与 EH helper 防止 `-O2` 组合爆炸。详情见 [irgen-contracts.md](references/irgen-contracts.md) 与 [irgen-llvm.md](references/irgen-llvm.md)。
 3. **运行时与 ARC（Runtime / ABI）**：所有权（owned vs borrowed）在赋值、`as`/`is`、属性 setter、集合查找、接口调用与 EH unwind 路径同源判定，零泄漏且禁止 double-free；`Dict` 移除严格保插入序并清零尾部槽位；Windows TLS 重定位与栈对象同步析构不可破坏。详情见 [runtime-packaging.md](references/runtime-packaging.md) 与 [runtime-abi.md](references/runtime-abi.md)。
 4. **发布与交叉链接（Packaging & Cross-Linking）**：Windows 原生链接必须使用 bundled LLD；静态/发布模式剥离符号前须保留反射、HTML 事件处理器与入口根；驱动束产物须同步到对应包 `drivers/` 目录。详情见 [runtime-packaging.md](references/runtime-packaging.md)。

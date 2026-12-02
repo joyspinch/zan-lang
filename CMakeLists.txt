@@ -3932,6 +3932,18 @@ add_test(NAME compiler_exact_namespace_import
 set_tests_properties(compiler_exact_namespace_import PROPERTIES TIMEOUT 150
   LABELS "full;standard;smoke")
 
+add_test(NAME compiler_conditional_using_prune
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DEXE_EXT=${_exe_ext}
+    -DSTDLIB=${CMAKE_SOURCE_DIR}/stdlib
+    -DWORK=${CMAKE_BINARY_DIR}/cases/compiler_conditional_using_prune
+    -P ${CMAKE_SOURCE_DIR}/tests/run_conditional_using_prune.cmake)
+set_tests_properties(compiler_conditional_using_prune PROPERTIES TIMEOUT 150
+  LABELS "full;standard;smoke")
+
 add_test(NAME package_install_mvc
   COMMAND ${CMAKE_COMMAND}
     -DZANC=$<TARGET_FILE:zanc>
