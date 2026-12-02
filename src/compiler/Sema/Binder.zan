@@ -31,6 +31,12 @@ public class Binder {
     private int symEntryPoint;
     private int symTask;
     private int symNullable;
+    private int symStructLayout;
+    private int symFieldOffset;
+    private int symPack;
+    private int symExplicit;
+    private int symCopyable;
+    private int symInlineArray;
     private int symSystemSpan;
     private int symSystemReadOnlySpan;
     private int symSystemBinding;
@@ -62,6 +68,12 @@ public class Binder {
         this.symEntryPoint = interner.Intern("EntryPoint");
         this.symTask = interner.Intern("Task");
         this.symNullable = interner.Intern("Nullable");
+        this.symStructLayout = interner.Intern("StructLayout");
+        this.symFieldOffset = interner.Intern("FieldOffset");
+        this.symPack = interner.Intern("Pack");
+        this.symExplicit = interner.Intern("Explicit");
+        this.symCopyable = interner.Intern("Copyable");
+        this.symInlineArray = interner.Intern("InlineArray");
         this.symSystemSpan = interner.Intern("System.Span");
         this.symSystemReadOnlySpan = interner.Intern("System.ReadOnlySpan");
         this.symSystemBinding = interner.Intern("System.Binding");
@@ -667,6 +679,10 @@ public class Binder {
             AstNode baseList = this.Arena.GetNode(dn.B);
             for (int i = 0; i < baseList.ListLen; i = i + 1) {
                 int bTypeNode = this.Arena.GetChild(dn.B, i);
+                AstNode bn = this.Arena.GetNode(bTypeNode);
+                if (bn.Kind == AstKind.TypeNamed && this.StripNamespacePrefix(bn.NameId) == this.symCopyable) {
+                    continue;
+                }
                 int bTypeId = this.ResolveTypeNode(bTypeNode, nsId, typeSymId, 0, ctx);
                 if (this.Types.IsError(bTypeId)) { continue; }
 
@@ -855,7 +871,7 @@ public class Binder {
             } else if (ms.Kind == SymbolKind.Method) {
                 AstNode mn = this.Arena.GetNode(ms.AstNodeId);
                 int retTypeId = this.ResolveTypeNode(mn.A, nsId, typeSymId, mid, ctx);
-                if ((ms.Flags & AstFlags.Async()) != 0 && this.Types.GetType(retTypeId).Kind != TypeKind.Task) {
+                if ((ms.Flags & AstFlags.Async()) != 0 && this.Types.GetType(retTypeId).Kind != TypeKind.Task && !this.IsAsyncStreamType(retTypeId)) {
                     retTypeId = this.Types.MakeTask(retTypeId);
                 }
                 List<int> paramTypes = this.ResolveCallableParams(mid, nsId, typeSymId, mid, ctx);
@@ -872,6 +888,15 @@ public class Binder {
                 this.Symbols.SetSymbol(mid, ms);
             }
         }
+    }
+
+    private bool IsAsyncStreamType(int typeId) {
+        SemaType ti = this.Types.GetType(typeId);
+        if (ti.Kind == TypeKind.GenericInst && ti.SymId > 0) {
+            string n = this.Interner.Get(this.Symbols.GetSymbol(ti.SymId).NameId);
+            return n == "IAsyncEnumerable" || n == "IAsyncEnumerator";
+        }
+        return false;
     }
 
     private List<int> ResolveCallableParams(int callableSymId, int nsId, int enclosingTypeSymId, int methodSymId, UnitContext ctx) {
@@ -1034,7 +1059,21 @@ public class Binder {
 
         List<int> offsets = new List<int>();
         if (sym.Kind == SymbolKind.Struct) {
-            this.Types.ComputeStructLayout(sym.TypeId, fieldTypes, offsets);
+            bool isExplicitLayout = false;
+            int packAlign = 0;
+            this.ExtractStructLayoutAttr(symId, out isExplicitLayout, out packAlign);
+            if (isExplicitLayout || packAlign > 0) {
+                List<int> explicitOffsets = null;
+                if (isExplicitLayout) {
+                    explicitOffsets = new List<int>();
+                    for (int i = 0; i < fieldSyms.Count; i = i + 1) {
+                        explicitOffsets.Add(this.ExtractFieldOffsetAttr(fieldSyms[i]));
+                    }
+                }
+                this.Types.ComputeStructLayoutWithAttr(sym.TypeId, fieldTypes, offsets, isExplicitLayout, explicitOffsets, packAlign);
+            } else {
+                this.Types.ComputeStructLayout(sym.TypeId, fieldTypes, offsets);
+            }
         } else {
             this.Types.ComputeClassLayout(sym.TypeId, basePayload, baseAlign, hasVptr, fieldTypes, offsets);
         }
@@ -1049,6 +1088,64 @@ public class Binder {
         sym = this.Symbols.GetSymbol(symId);
         sym.ExtraFlags = (sym.ExtraFlags & (~SymExtraFlags.LayoutInProgress())) | SymExtraFlags.LayoutDone();
         this.Symbols.SetSymbol(symId, sym);
+    }
+
+    private void ExtractStructLayoutAttr(int typeSymId, out bool isExplicit, out int packAlign) {
+        isExplicit = false;
+        packAlign = 0;
+        List<int> decls = this.Symbols.GetPartialDecls(typeSymId);
+        for (int d = 0; d < decls.Count; d = d + 1) {
+            AstNode dn = this.Arena.GetNode(decls[d]);
+            if (dn.C < 0) { continue; }
+            AstNode attrList = this.Arena.GetNode(dn.C);
+            for (int i = 0; i < attrList.ListLen; i = i + 1) {
+                int aId = this.Arena.GetChild(dn.C, i);
+                AstNode an = this.Arena.GetNode(aId);
+                if (an.Kind != AstKind.AttrNode) { continue; }
+                if (this.StripNamespacePrefix(an.NameId) != this.symStructLayout) { continue; }
+                for (int k = 0; k < an.ListLen; k = k + 1) {
+                    int argId = this.Arena.GetChild(aId, k);
+                    AstNode arg = this.Arena.GetNode(argId);
+                    if (arg.Kind == AstKind.MemberAccess && arg.NameId == this.symExplicit) {
+                        isExplicit = true;
+                    } else if (arg.Kind == AstKind.Ident && arg.NameId == this.symExplicit) {
+                        isExplicit = true;
+                    } else if (arg.Kind == AstKind.LitInt && arg.IntVal == 2L && k == 0) {
+                        isExplicit = true;
+                    } else if (arg.Kind == AstKind.Assign && arg.A >= 0 && arg.B >= 0) {
+                        AstNode lhs = this.Arena.GetNode(arg.A);
+                        AstNode rhs = this.Arena.GetNode(arg.B);
+                        if (lhs.Kind == AstKind.Ident && lhs.NameId == this.symPack && rhs.Kind == AstKind.LitInt && rhs.IntVal > 0L) {
+                            packAlign = (int)rhs.IntVal;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private int ExtractFieldOffsetAttr(int fieldSymId) {
+        Symbol fs = this.Symbols.GetSymbol(fieldSymId);
+        if (fs.AstNodeId < 0) { return 0; }
+        AstNode fn = this.Arena.GetNode(fs.AstNodeId);
+        int attrListId = -1;
+        if (fn.Kind == AstKind.FieldDecl) { attrListId = fn.C; }
+        else if (fn.Kind == AstKind.PropertyDecl) { attrListId = fn.D; }
+        if (attrListId < 0) { return 0; }
+        AstNode attrList = this.Arena.GetNode(attrListId);
+        for (int i = 0; i < attrList.ListLen; i = i + 1) {
+            int aId = this.Arena.GetChild(attrListId, i);
+            AstNode an = this.Arena.GetNode(aId);
+            if (an.Kind != AstKind.AttrNode) { continue; }
+            if (this.StripNamespacePrefix(an.NameId) != this.symFieldOffset) { continue; }
+            if (an.ListLen > 0) {
+                AstNode arg = this.Arena.GetNode(this.Arena.GetChild(aId, 0));
+                if (arg.Kind == AstKind.LitInt && arg.IntVal >= 0L) {
+                    return (int)arg.IntVal;
+                }
+            }
+        }
+        return 0;
     }
 
     private int ResolveBuiltinPrimitiveAliasType(int fullNameId) {
@@ -1124,12 +1221,27 @@ public class Binder {
                 return this.Types.TypeError;
             }
             case AstKind.TypeGeneric: {
+                int shortBase = this.StripNamespacePrefix(tn.NameId);
+                string genBaseText = this.Interner.Get(shortBase);
+                if (shortBase == this.symInlineArray) {
+                    int elemNode = -1;
+                    if (tn.ListLen == 1) {
+                        elemNode = this.Arena.GetChild(typeNodeId, 0);
+                    } else if (tn.ListLen >= 2) {
+                        int c0 = this.Arena.GetChild(typeNodeId, 0);
+                        int c1 = this.Arena.GetChild(typeNodeId, 1);
+                        AstKind k0 = this.Arena.GetNode(c0).Kind;
+                        elemNode = (k0 == AstKind.LitInt || k0 == AstKind.Unary) ? c1 : c0;
+                    }
+                    int elemTy = elemNode >= 0
+                        ? this.ResolveTypeNode(elemNode, currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx)
+                        : this.Types.TypeError;
+                    return this.Types.MakeArray(elemTy, 1);
+                }
                 List<int> argTypes = new List<int>();
                 for (int i = 0; i < tn.ListLen; i = i + 1) {
                     argTypes.Add(this.ResolveTypeNode(this.Arena.GetChild(typeNodeId, i), currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx));
                 }
-                int shortBase = this.StripNamespacePrefix(tn.NameId);
-                string genBaseText = this.Interner.Get(shortBase);
                 if ((shortBase == this.symTask || genBaseText == "ValueTask") && argTypes.Count == 1) {
                     return this.Types.MakeTask(argTypes[0]);
                 }
@@ -1170,6 +1282,10 @@ public class Binder {
                 int elemType = this.ResolveTypeNode(tn.A, currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx);
                 int rank = tn.IntVal > 0L ? (int)tn.IntVal : 1;
                 return this.Types.MakeArray(elemType, rank);
+            }
+            case AstKind.TypeInlineArray: {
+                int elemType = this.ResolveTypeNode(tn.A, currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx);
+                return this.Types.MakeArray(elemType, 1);
             }
             case AstKind.TypeNullable: {
                 int inner = this.ResolveTypeNode(tn.A, currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx);

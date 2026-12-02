@@ -333,6 +333,20 @@ public partial class MirLowerer {
 
     private int LowerMethodGroup(int methodSymId, int recvLocal, int delegateTypeId, SourceSpan span) {
         Symbol ms = this.Sema.Symbols.GetSymbol(methodSymId);
+        // Static non-generic method groups lower directly to a bit0=0 function pointer
+        // (zero heap allocation, exact pointer equality, C interop & Com delegate compatible).
+        if (ms.IsStatic() && this.Sema.Symbols.GetTypeParamCount(methodSymId) == 0) {
+            int directFid = this.module.LookupFuncBySym(methodSymId);
+            if (directFid >= 0) {
+                MirClosureInfo directInfo = new MirClosureInfo(0, -1, delegateTypeId, 0);
+                directInfo.DirectFuncId = directFid;
+                int directCid = this.module.AddClosure(directInfo);
+                int directDst = this.AllocTemp(delegateTypeId, span);
+                this.Emit(MirInst.MakeClosure(directDst, delegateTypeId, directCid, 0, 0, span));
+                return directDst;
+            }
+        }
+
         SemaType fti = this.Sema.Types.GetType(ms.TypeId);
         int retType = fti.Kind == TypeKind.Func ? this.SubstType(fti.ElemTypeId) : this.Sema.Types.TypeVoid;
         int ptrSize = this.Target != null ? this.Target.PointerSize() : 8;
@@ -621,10 +635,16 @@ public partial class MirLowerer {
             bool bindIsScrutinee = false;
             int bindSym = (!isDefault && arm.A >= 0) ? this.Sema.GetNodeSymbol(arm.A) : 0;
             if (bindSym <= 0) { bindSym = this.Sema.GetNodeSymbol(armId); }
+            int adtVarSym = (!isDefault && arm.A >= 0) ? this.TryResolveAdtPatternVariantSym(arm.A, scrutType) : 0;
+            if (adtVarSym > 0) { bindSym = 0; }
             int patMatch = -1;
 
             if (!isDefault) {
-                patMatch = this.EmitSwitchPatternTest(arm.A, scrutLocal, scrutType, out bindName, out bindType, out bindIsScrutinee, arm.Span);
+                if (adtVarSym > 0) {
+                    patMatch = this.EmitAdtTagCheck(scrutLocal, adtVarSym, arm.Span);
+                } else {
+                    patMatch = this.EmitSwitchPatternTest(arm.A, scrutLocal, scrutType, out bindName, out bindType, out bindIsScrutinee, arm.Span);
+                }
             }
 
             int matchedBB = this.curFunc.AddBlock();
@@ -637,6 +657,15 @@ public partial class MirLowerer {
             this.SwitchToBlock(matchedBB);
             this.PushScope();
             List<int> savedTemps = this.SaveStmtTemps();
+            List<int> adtSyms = new List<int>();
+            List<int> adtNames = new List<int>();
+            List<bool> adtHadSyms = new List<bool>();
+            List<int> adtPrevSyms = new List<int>();
+            List<bool> adtHadNames = new List<bool>();
+            List<int> adtPrevNames = new List<int>();
+            if (adtVarSym > 0) {
+                this.BindAdtPatternPayloads(arm.A, scrutLocal, scrutType, adtVarSym, adtSyms, adtNames, adtHadSyms, adtPrevSyms, adtHadNames, adtPrevNames, arm.Span);
+            }
             bool hadPrevBind = false;
             int prevBindLocal = -1;
             bool hadPrevSymBind = false;
@@ -686,6 +715,7 @@ public partial class MirLowerer {
             }
             this.RestoreStmtTemps(savedTemps, arm.Span);
             this.PopScopeWithCleanup(arm.Span);
+            this.RestoreAdtPatternBindings(adtSyms, adtNames, adtHadSyms, adtPrevSyms, adtHadNames, adtPrevNames);
             if (bindName > 0) {
                 if (hadPrevBind) {
                     this.curExtraNameLocals[bindName] = prevBindLocal;

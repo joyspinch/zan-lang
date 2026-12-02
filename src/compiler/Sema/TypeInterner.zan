@@ -40,6 +40,7 @@ public class TypeInterner {
     public int ImplicitOpNameId;
     public int ExplicitOpNameId;
     private bool checkingUserConv;
+    private int delegateAssignDepth;
 
     private Dictionary<string, int> structuralCache;
 
@@ -62,6 +63,7 @@ public class TypeInterner {
         this.ImplicitOpNameId = 0;
         this.ExplicitOpNameId = 0;
         this.checkingUserConv = false;
+        this.delegateAssignDepth = 0;
         this.structuralCache = new Dictionary<string, int>();
 
         int valUnm = TypeFlags.IsValueType() | TypeFlags.IsUnmanaged() | TypeFlags.LayoutComputed();
@@ -363,8 +365,20 @@ public class TypeInterner {
     // Computes inline zero-boxing value struct layout.
     // Fills outOffsets with exact byte offsets for each instance field and returns total struct size.
     public int ComputeStructLayout(int structTypeId, List<int> fieldTypeIds, List<int> outOffsets) {
+        return this.ComputeStructLayoutWithAttr(structTypeId, fieldTypeIds, outOffsets, false, null, 0);
+    }
+
+    public int ComputeStructLayoutWithAttr(
+        int structTypeId,
+        List<int> fieldTypeIds,
+        List<int> outOffsets,
+        bool isExplicit,
+        List<int> explicitOffsets,
+        int pack
+    ) {
         SemaType st = this.GetType(structTypeId);
         int offset = 0;
+        int maxEnd = 0;
         int maxAlign = 1;
         bool needsArc = false;
         bool isUnmanaged = true;
@@ -373,13 +387,27 @@ public class TypeInterner {
         for (int i = 0; i < count; i = i + 1) {
             SemaType ft = this.GetType(fieldTypeIds[i]);
             int fAlign = ft.AlignBytes > 0 ? ft.AlignBytes : 1;
+            int effAlign = (pack > 0 && fAlign > pack) ? pack : fAlign;
+            if (effAlign < 1) { effAlign = 1; }
             int fSize = ft.SizeBytes > 0 ? ft.SizeBytes : 0;
-            offset = TypeInterner.AlignUp(offset, fAlign);
-            if (outOffsets != null) {
-                outOffsets.Add(offset);
+
+            int fieldOff = 0;
+            if (isExplicit) {
+                fieldOff = (explicitOffsets != null && i < explicitOffsets.Count) ? explicitOffsets[i] : 0;
+                if (fieldOff < 0) { fieldOff = 0; }
+                int end = fieldOff + fSize;
+                if (end > maxEnd) { maxEnd = end; }
+            } else {
+                offset = TypeInterner.AlignUp(offset, effAlign);
+                fieldOff = offset;
+                offset = offset + fSize;
+                if (offset > maxEnd) { maxEnd = offset; }
             }
-            offset = offset + fSize;
-            if (fAlign > maxAlign) { maxAlign = fAlign; }
+
+            if (outOffsets != null) {
+                outOffsets.Add(fieldOff);
+            }
+            if (effAlign > maxAlign) { maxAlign = effAlign; }
             if ((ft.Flags & TypeFlags.NeedsArc()) != 0) {
                 needsArc = true;
                 isUnmanaged = false;
@@ -389,7 +417,7 @@ public class TypeInterner {
             }
         }
 
-        int totalSize = count > 0 ? TypeInterner.AlignUp(offset, maxAlign) : 1;
+        int totalSize = count > 0 ? TypeInterner.AlignUp(maxEnd, maxAlign) : 1;
         if (totalSize == 0) { totalSize = 1; }
 
         st.SizeBytes = totalSize;
@@ -661,8 +689,11 @@ public class TypeInterner {
             return this.IsAssignable(targetTypeId, src.ElemTypeId, symbols);
         }
 
-        // Implicit numeric widening.
+        // Implicit numeric widening (and double -> float conversion matching C zanc0 checker_type.c:654).
         if (this.CanImplicitWiden(sourceTypeId, targetTypeId)) {
+            return true;
+        }
+        if (dst.Kind == TypeKind.F32 && src.Kind == TypeKind.F64) {
             return true;
         }
 
@@ -724,30 +755,24 @@ public class TypeInterner {
             return false;
         }
 
-        // Delegate <-> Func signature compatibility (including generic delegates like Action<T>, Func<T, R>).
-        if (dst.Kind == TypeKind.Delegate && src.Kind == TypeKind.Func && symbols != null) {
-            return this.IsFuncCompatibleWithDelegate(sourceTypeId, targetTypeId, symbols);
-        }
-        if (dst.Kind == TypeKind.Func && src.Kind == TypeKind.Delegate && symbols != null) {
-            return this.IsFuncCompatibleWithDelegate(targetTypeId, sourceTypeId, symbols);
-        }
-        if (dst.Kind == TypeKind.GenericInst && src.Kind == TypeKind.Func && symbols != null) {
-            SemaType dstDef = this.GetType(dst.ElemTypeId);
-            if (dstDef.Kind == TypeKind.Delegate && dstDef.ElemTypeId > 0) {
-                int subSig = this.SubstituteType(dstDef.ElemTypeId, symbols.GetTypeParamList(dstDef.SymId), this.GetTypeArgs(targetTypeId));
-                return this.IsAssignable(subSig, sourceTypeId, symbols);
-            }
-        }
-        if (dst.Kind == TypeKind.Func && src.Kind == TypeKind.GenericInst && symbols != null) {
-            SemaType srcDef = this.GetType(src.ElemTypeId);
-            if (srcDef.Kind == TypeKind.Delegate && srcDef.ElemTypeId > 0) {
-                int subSig = this.SubstituteType(srcDef.ElemTypeId, symbols.GetTypeParamList(srcDef.SymId), this.GetTypeArgs(sourceTypeId));
-                return this.IsAssignable(targetTypeId, subSig, symbols);
+        // Delegate <-> Func and structural Delegate <-> Delegate compatibility (including generic delegates).
+        if (symbols != null) {
+            int dstDelSig = this.ExtractDelegateFuncSig(targetTypeId, symbols);
+            int srcDelSig = this.ExtractDelegateFuncSig(sourceTypeId, symbols);
+            if ((dstDelSig > 0 || srcDelSig > 0) && (dstDelSig > 0 || dst.Kind == TypeKind.Func) &&
+                (srcDelSig > 0 || src.Kind == TypeKind.Func)) {
+                if (this.delegateAssignDepth >= 6) { return true; }
+                this.delegateAssignDepth = this.delegateAssignDepth + 1;
+                int dEff = dstDelSig > 0 ? dstDelSig : targetTypeId;
+                int sEff = srcDelSig > 0 ? srcDelSig : sourceTypeId;
+                bool ok = this.IsAssignable(dEff, sEff, symbols);
+                this.delegateAssignDepth = this.delegateAssignDepth - 1;
+                return ok;
             }
         }
         if (dst.Kind == TypeKind.Func && src.Kind == TypeKind.Func) {
             if (dst.ArgLen != src.ArgLen) { return false; }
-            if (!this.IsAssignable(dst.ElemTypeId, src.ElemTypeId, symbols)) { return false; }
+            if (dst.ElemTypeId != this.TypeVoid && !this.IsAssignable(dst.ElemTypeId, src.ElemTypeId, symbols)) { return false; }
             for (int i = 0; i < dst.ArgLen; i = i + 1) {
                 if (!this.IsAssignable(this.GetTypeArg(sourceTypeId, i), this.GetTypeArg(targetTypeId, i), symbols)) {
                     return false;
@@ -845,6 +870,28 @@ public class TypeInterner {
             }
         }
         return false;
+    }
+
+    private int ExtractDelegateFuncSig(int typeId, SymbolTable symbols) {
+        if (typeId <= 0 || symbols == null) { return 0; }
+        SemaType ti = this.GetType(typeId);
+        if (ti.Kind == TypeKind.Delegate) {
+            if (ti.ElemTypeId > 0) { return ti.ElemTypeId; }
+            if (ti.SymId > 0) {
+                Symbol ds = symbols.GetSymbol(ti.SymId);
+                if (ds.TypeId > 0 && this.GetType(ds.TypeId).ElemTypeId > 0) {
+                    return this.GetType(ds.TypeId).ElemTypeId;
+                }
+            }
+            return 0;
+        }
+        if (ti.Kind == TypeKind.GenericInst) {
+            SemaType def = this.GetType(ti.ElemTypeId);
+            if (def.Kind == TypeKind.Delegate && def.ElemTypeId > 0) {
+                return this.SubstituteType(def.ElemTypeId, symbols.GetTypeParamList(def.SymId), this.GetTypeArgs(typeId));
+            }
+        }
+        return 0;
     }
 
     private bool IsFuncCompatibleWithDelegate(int funcTypeId, int delegateTypeId, SymbolTable symbols) {

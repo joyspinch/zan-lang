@@ -1,0 +1,1108 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+using Zan.Compiler.Mir;
+using Zan.Compiler.Llvm;
+
+namespace Zan.Compiler.Codegen;
+
+// Partial MirCodegen covering:
+// 1. Unified bit0-tagged Delegate ABI (raw fn ptr bit0=0, ARC heap closure bit0=1)
+//    plus strong runtime overrides zan_backend_delegate_retain / release / invoke.
+// 2. Span<T> / ReadOnlySpan<T> struct & array coercions.
+// 3. Multi-dimensional array allocation/indexing & safe OOB read/store (soft outside try, throw inside try).
+// 4. ADT tagged-union enum allocation.
+public partial class MirCodegen {
+    private nint fnDelRetain;
+    private nint fnDelRetainTy;
+    private nint fnDelRelease;
+    private nint fnDelReleaseTy;
+    private nint fnOobCheckThrow;
+    private nint fnOobCheckThrowTy;
+
+    private bool IsDelegateType(int typeId) {
+        if (typeId <= 0 || this.mir == null || this.mir.Types == null) { return false; }
+        SemaType ti = this.mir.Types.GetType(typeId);
+        if (ti.Kind == TypeKind.Delegate || ti.Kind == TypeKind.Func) {
+            return true;
+        }
+        if (ti.Kind == TypeKind.GenericInst && ti.SymId > 0 && this.mir.Symbols != null) {
+            return this.mir.Symbols.GetSymbol(ti.SymId).Kind == SymbolKind.Delegate;
+        }
+        return false;
+    }
+
+    private void ResetWave3CodegenState() {
+        this.fnDelRetain = 0;
+        this.fnDelRetainTy = 0;
+        this.fnDelRelease = 0;
+        this.fnDelReleaseTy = 0;
+        this.fnOobCheckThrow = 0;
+        this.fnOobCheckThrowTy = 0;
+    }
+
+    // ---- Bit0-Tagged Delegate Runtime Hooks & Helpers ----
+
+    private void EmitDelegateRuntimeHooks() {
+        if (this.mir == null || this.mir.EntryFuncId < 0) { return; }
+        this.EnsureDelegateRetainFn(true);
+        this.EnsureDelegateReleaseFn(true);
+        this.EmitDelegateInvokeHook();
+    }
+
+    private nint EnsureDelegateRetainFn(bool exportPublic) {
+        if (this.fnDelRetain != 0) { return this.fnDelRetain; }
+        nint savedBb = this.builder.GetInsertBlock();
+        nint ptrTy = this.ctx.PtrType();
+        nint[] parms = new nint[1];
+        parms[0] = ptrTy;
+        this.fnDelRetainTy = this.ctx.FunctionType(this.ctx.VoidType(), parms, false);
+
+        string fnName = exportPublic ? "zan_backend_delegate_retain" : "zan_cg_delegate_retain";
+        nint existing = this.mod.GetNamedFunction(fnName);
+        if (existing != 0) {
+            this.fnDelRetain = existing;
+            return existing;
+        }
+        nint fn = this.mod.AddFunction(fnName, this.fnDelRetainTy);
+        this.mod.SetLinkage(fn, exportPublic ? LlvmLinkage.External : LlvmLinkage.Internal);
+        this.fnDelRetain = fn;
+
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint retBb = this.mod.AppendBasicBlock(fn, "do.retain");
+        nint doneBb = this.mod.AppendBasicBlock(fn, "done");
+
+        this.builder.PositionAtEnd(entryBb);
+        nint h = this.mod.GetParam(fn, 0U);
+        nint i64Ty = this.ctx.Int64Type();
+        nint bits = this.builder.BuildPtrToInt(h, i64Ty, "del.bits");
+        nint tag = this.builder.BuildAnd(bits, this.ctx.ConstInt(i64Ty, 1UL, false), "del.tag");
+        nint isClosure = this.builder.BuildICmp(LlvmIntPredicate.Ne, tag, this.ctx.ConstInt(i64Ty, 0UL, false), "del.iscls");
+        this.builder.BuildCondBr(isClosure, retBb, doneBb);
+
+        this.builder.PositionAtEnd(retBb);
+        nint rawBits = this.builder.BuildAnd(bits, this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFFEUL, true), "del.rawbits");
+        nint envPtr = this.builder.BuildIntToPtr(rawBits, ptrTy, "del.env");
+        nint rTy = 0;
+        nint rFn = this.rt.GetArcRetain(out rTy);
+        nint[] rArgs = new nint[1];
+        rArgs[0] = envPtr;
+        this.builder.BuildCall2(rTy, rFn, rArgs, "");
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(doneBb);
+        this.builder.BuildRetVoid();
+
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+        return fn;
+    }
+
+    private nint EnsureDelegateReleaseFn(bool exportPublic) {
+        if (this.fnDelRelease != 0) { return this.fnDelRelease; }
+        nint savedBb = this.builder.GetInsertBlock();
+        nint ptrTy = this.ctx.PtrType();
+        nint[] parms = new nint[1];
+        parms[0] = ptrTy;
+        this.fnDelReleaseTy = this.ctx.FunctionType(this.ctx.VoidType(), parms, false);
+
+        string fnName = exportPublic ? "zan_backend_delegate_release" : "zan_cg_delegate_release";
+        nint existing = this.mod.GetNamedFunction(fnName);
+        if (existing != 0) {
+            this.fnDelRelease = existing;
+            return existing;
+        }
+        nint fn = this.mod.AddFunction(fnName, this.fnDelReleaseTy);
+        this.mod.SetLinkage(fn, exportPublic ? LlvmLinkage.External : LlvmLinkage.Internal);
+        this.fnDelRelease = fn;
+
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint relBb = this.mod.AppendBasicBlock(fn, "do.release");
+        nint doneBb = this.mod.AppendBasicBlock(fn, "done");
+
+        this.builder.PositionAtEnd(entryBb);
+        nint h = this.mod.GetParam(fn, 0U);
+        nint i64Ty = this.ctx.Int64Type();
+        nint bits = this.builder.BuildPtrToInt(h, i64Ty, "del.bits");
+        nint tag = this.builder.BuildAnd(bits, this.ctx.ConstInt(i64Ty, 1UL, false), "del.tag");
+        nint isClosure = this.builder.BuildICmp(LlvmIntPredicate.Ne, tag, this.ctx.ConstInt(i64Ty, 0UL, false), "del.iscls");
+        this.builder.BuildCondBr(isClosure, relBb, doneBb);
+
+        this.builder.PositionAtEnd(relBb);
+        nint rawBits = this.builder.BuildAnd(bits, this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFFEUL, true), "del.rawbits");
+        nint envPtr = this.builder.BuildIntToPtr(rawBits, ptrTy, "del.env");
+        nint rTy = 0;
+        nint rFn = this.rt.GetArcRelease(out rTy);
+        nint[] rArgs = new nint[1];
+        rArgs[0] = envPtr;
+        this.builder.BuildCall2(rTy, rFn, rArgs, "");
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(doneBb);
+        this.builder.BuildRetVoid();
+
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+        return fn;
+    }
+
+    private void EmitDelegateInvokeHook() {
+        if (this.mod.GetNamedFunction("zan_backend_delegate_invoke") != 0) { return; }
+        nint savedBb = this.builder.GetInsertBlock();
+        nint ptrTy = this.ctx.PtrType();
+        nint i64Ty = this.ctx.Int64Type();
+        nint[] parms = new nint[1];
+        parms[0] = ptrTy;
+        nint hookTy = this.ctx.FunctionType(this.ctx.VoidType(), parms, false);
+        nint fn = this.mod.AddFunction("zan_backend_delegate_invoke", hookTy);
+        this.mod.SetLinkage(fn, LlvmLinkage.External);
+
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint nonNullBb = this.mod.AppendBasicBlock(fn, "nonnull");
+        nint clsBb = this.mod.AppendBasicBlock(fn, "call.cls");
+        nint rawBb = this.mod.AppendBasicBlock(fn, "call.raw");
+        nint doneBb = this.mod.AppendBasicBlock(fn, "done");
+
+        this.builder.PositionAtEnd(entryBb);
+        nint h = this.mod.GetParam(fn, 0U);
+        nint nn = this.builder.BuildICmp(LlvmIntPredicate.Ne, h, this.ctx.ConstPointerNull(ptrTy), "del.nn");
+        this.builder.BuildCondBr(nn, nonNullBb, doneBb);
+
+        this.builder.PositionAtEnd(nonNullBb);
+        nint bits = this.builder.BuildPtrToInt(h, i64Ty, "del.bits");
+        nint tag = this.builder.BuildAnd(bits, this.ctx.ConstInt(i64Ty, 1UL, false), "del.tag");
+        nint isCls = this.builder.BuildICmp(LlvmIntPredicate.Ne, tag, this.ctx.ConstInt(i64Ty, 0UL, false), "del.iscls");
+        this.builder.BuildCondBr(isCls, clsBb, rawBb);
+
+        this.builder.PositionAtEnd(clsBb);
+        nint rawBits = this.builder.BuildAnd(bits, this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFFEUL, true), "del.rawbits");
+        nint envPtr = this.builder.BuildIntToPtr(rawBits, ptrTy, "del.env");
+        nint clsFn = this.builder.BuildLoad2(ptrTy, envPtr, "del.fn");
+        nint[] clsArgs = new nint[1];
+        clsArgs[0] = envPtr;
+        this.builder.BuildCall2(hookTy, clsFn, clsArgs, "");
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(rawBb);
+        nint rawFnTy = this.ctx.FunctionType(this.ctx.VoidType(), new nint[0], false);
+        this.builder.BuildCall2(rawFnTy, h, new nint[0], "");
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(doneBb);
+        this.builder.BuildRetVoid();
+
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+    }
+
+    private void EmitDelegateRetainValue(nint delVal) {
+        if (delVal == 0) { return; }
+        nint fn = this.EnsureDelegateRetainFn(this.mir != null && this.mir.EntryFuncId >= 0);
+        nint[] args = new nint[1];
+        args[0] = delVal;
+        this.builder.BuildCall2(this.fnDelRetainTy, fn, args, "");
+    }
+
+    private void EmitDelegateReleaseValue(nint delVal) {
+        if (delVal == 0) { return; }
+        nint fn = this.EnsureDelegateReleaseFn(this.mir != null && this.mir.EntryFuncId >= 0);
+        nint[] args = new nint[1];
+        args[0] = delVal;
+        this.builder.BuildCall2(this.fnDelReleaseTy, fn, args, "");
+    }
+
+    private void EmitMakeClosureTagged(MirInst inst) {
+        MirClosureInfo ci = this.mir.GetClosure(inst.FieldIdx);
+        if (ci == null) { return; }
+
+        // Static non-capturing method group -> raw bit0=0 function pointer (zero heap alloc).
+        if (ci.DirectFuncId >= 0 && ci.DirectFuncId < this.funcDecls.Count) {
+            FuncDeclInfo dDecl = this.funcDecls[ci.DirectFuncId];
+            if (dDecl.FnVal != 0) {
+                this.StoreLocalRaw(inst.DstLocal, dDecl.FnVal, inst.TypeId);
+            }
+            return;
+        }
+
+        if (ci.WrapperFuncId < 0 || ci.WrapperFuncId >= this.funcDecls.Count) { return; }
+        FuncDeclInfo wDecl = this.funcDecls[ci.WrapperFuncId];
+
+        nint allocTy = 0;
+        nint allocFn = this.rt.GetArcAlloc(out allocTy);
+        nint[] aArgs = new nint[3];
+        aArgs[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)(ci.EnvPayloadSize > 0 ? ci.EnvPayloadSize : 8), false);
+        aArgs[1] = this.ctx.ConstInt(this.ctx.Int32Type(), (ulong)(ci.SiteId & 0x00FFFFFF), false);
+        aArgs[2] = this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false);
+        nint envPtr = this.builder.BuildCall2(allocTy, allocFn, aArgs, "cls.env");
+
+        if (wDecl.FnVal != 0) {
+            this.builder.BuildStore(wDecl.FnVal, envPtr);
+        }
+
+        int capCount = inst.ArgLen < ci.CaptureOffsets.Count ? inst.ArgLen : ci.CaptureOffsets.Count;
+        for (int i = 0; i < capCount; i = i + 1) {
+            int argLocal = this.curFunc.ArgPool[inst.ArgStart + i];
+            int srcTid = this.curFunc.Locals[argLocal].TypeId;
+            int capTid = ci.CaptureTypes[i];
+            int capOff = ci.CaptureOffsets[i];
+
+            nint rawVal = this.LoadLocal(argLocal);
+            nint capVal = this.CoerceValue(rawVal, srcTid, capTid);
+            nint[] offIdx = new nint[1];
+            offIdx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)capOff, false);
+            nint fieldPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), envPtr, offIdx, "cls.cap");
+            this.builder.BuildStore(capVal, fieldPtr);
+
+            if (this.StructHasRefFields(capTid, 0)) {
+                this.EmitStructPtrRetain(fieldPtr, capTid, 0);
+            } else {
+                this.EmitRetainCapturedValue(capVal, capTid);
+            }
+        }
+
+        // Set bit 0 = 1 to mark ARC-managed heap closure environment.
+        nint i64Ty = this.ctx.Int64Type();
+        nint envBits = this.builder.BuildPtrToInt(envPtr, i64Ty, "cls.bits");
+        nint taggedBits = this.builder.BuildOr(envBits, this.ctx.ConstInt(i64Ty, 1UL, false), "cls.tbits");
+        nint taggedPtr = this.builder.BuildIntToPtr(taggedBits, this.ctx.PtrType(), "cls.tagged");
+        this.StoreLocalRaw(inst.DstLocal, taggedPtr, inst.TypeId);
+    }
+
+    private void EmitIndirectCallTagged(MirInst inst) {
+        nint delVal = this.LoadLocal(inst.SrcA);
+        if (delVal == 0) { return; }
+
+        int calleeTid = this.curFunc.Locals[inst.SrcA].TypeId;
+        int funcTid = this.ResolveDelegateFuncType(calleeTid);
+        bool hasSig = funcTid > 0 && this.mir.Types.GetType(funcTid).Kind == TypeKind.Func;
+        SemaType fti = hasSig ? this.mir.Types.GetType(funcTid) : new SemaType(TypeKind.Error, 0, 0, 0, 0, 0, 0, 0);
+
+        int userCount = hasSig ? fti.ArgLen : inst.ArgLen;
+        nint[] userParamTys = new nint[userCount];
+        nint[] userArgVals = new nint[userCount];
+        nint[] clsParamTys = new nint[1 + userCount];
+        nint[] clsArgVals = new nint[1 + userCount];
+        clsParamTys[0] = this.ctx.PtrType();
+
+        for (int i = 0; i < userCount; i = i + 1) {
+            int pTid = hasSig
+                ? this.mir.Types.GetTypeArg(funcTid, i)
+                : (i < inst.ArgLen ? this.curFunc.Locals[this.curFunc.ArgPool[inst.ArgStart + i]].TypeId : this.mir.Types.TypeObject);
+            nint pLl = this.mapper.MapType(pTid);
+            userParamTys[i] = pLl;
+            clsParamTys[1 + i] = pLl;
+            nint aVal = i < inst.ArgLen
+                ? this.PrepareCallArg(this.curFunc.ArgPool[inst.ArgStart + i], pTid)
+                : this.ctx.ConstNull(pLl);
+            userArgVals[i] = aVal;
+            clsArgVals[1 + i] = aVal;
+        }
+
+        int retTid = hasSig ? fti.ElemTypeId : inst.TypeId;
+        nint retTy = this.mapper.MapType(retTid);
+        bool isVoid = retTy == this.ctx.VoidType();
+        nint rawFnTy = this.ctx.FunctionType(retTy, userParamTys, false);
+        nint clsFnTy = this.ctx.FunctionType(retTy, clsParamTys, false);
+
+        nint ptrTy = this.ctx.PtrType();
+        nint i64Ty = this.ctx.Int64Type();
+        nint bits = this.builder.BuildPtrToInt(delVal, i64Ty, "ic.bits");
+        nint tag = this.builder.BuildAnd(bits, this.ctx.ConstInt(i64Ty, 1UL, false), "ic.tag");
+        nint isCls = this.builder.BuildICmp(LlvmIntPredicate.Ne, tag, this.ctx.ConstInt(i64Ty, 0UL, false), "ic.iscls");
+
+        nint clsBb = this.mod.AppendBasicBlock(this.curLlvmFn, "ic.cls");
+        nint rawBb = this.mod.AppendBasicBlock(this.curLlvmFn, "ic.raw");
+        nint mergeBb = this.mod.AppendBasicBlock(this.curLlvmFn, "ic.merge");
+        this.builder.BuildCondBr(isCls, clsBb, rawBb);
+
+        // Bit 0 == 1: untag heap closure env, load wrapper fn ptr at [+0], pass (env, userArgs...).
+        this.builder.PositionAtEnd(clsBb);
+        nint rawBits = this.builder.BuildAnd(bits, this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFFEUL, true), "ic.rawbits");
+        nint envPtr = this.builder.BuildIntToPtr(rawBits, ptrTy, "ic.env");
+        nint clsFnPtr = this.builder.BuildLoad2(ptrTy, envPtr, "ic.fn");
+        clsArgVals[0] = envPtr;
+        nint clsRes = this.builder.BuildCall2(clsFnTy, clsFnPtr, clsArgVals, isVoid ? "" : "ic.cres");
+        if (!isVoid && inst.DstLocal >= 0) {
+            int dstTid = this.curFunc.Locals[inst.DstLocal].TypeId;
+            nint coercedCls = this.CoerceValue(clsRes, retTid, dstTid);
+            this.StoreLocalRaw(inst.DstLocal, coercedCls, dstTid);
+        }
+        this.builder.BuildBr(mergeBb);
+
+        // Bit 0 == 0: direct native / static function pointer call (userArgs...).
+        this.builder.PositionAtEnd(rawBb);
+        nint rawRes = this.builder.BuildCall2(rawFnTy, delVal, userArgVals, isVoid ? "" : "ic.rres");
+        if (!isVoid && inst.DstLocal >= 0) {
+            int dstTid = this.curFunc.Locals[inst.DstLocal].TypeId;
+            nint coercedRaw = this.CoerceValue(rawRes, retTid, dstTid);
+            this.StoreLocalRaw(inst.DstLocal, coercedRaw, dstTid);
+        }
+        this.builder.BuildBr(mergeBb);
+
+        this.builder.PositionAtEnd(mergeBb);
+    }
+
+    // ---- Span<T> / ReadOnlySpan<T> Value Coercions ----
+
+    private bool TryCoerceSpanValue(nint val, int srcTypeId, int dstTypeId, out nint result) {
+        result = 0;
+        if (this.mir == null || this.mir.Types == null) { return false; }
+        int dstElem = 0;
+        bool dstRo = false;
+        if (!this.mir.Types.IsSpanType(dstTypeId, out dstElem, out dstRo)) {
+            return false;
+        }
+        nint dstLl = this.mapper.MapType(dstTypeId);
+
+        int srcElem = 0;
+        bool srcRo = false;
+        if (this.mir.Types.IsSpanType(srcTypeId, out srcElem, out srcRo)) {
+            // Identical 4-field layout { T[] arr, nint ptr, int offset, int len }.
+            nint f0 = this.builder.BuildExtractValue(val, 0U, "sp.arr");
+            nint f1 = this.builder.BuildExtractValue(val, 1U, "sp.ptr");
+            nint f2 = this.builder.BuildExtractValue(val, 2U, "sp.off");
+            nint f3 = this.builder.BuildExtractValue(val, 3U, "sp.len");
+            nint agg = this.ctx.ConstNull(dstLl);
+            agg = this.builder.BuildInsertValue(agg, f0, 0U, "sp.s0");
+            agg = this.builder.BuildInsertValue(agg, f1, 1U, "sp.s1");
+            agg = this.builder.BuildInsertValue(agg, f2, 2U, "sp.s2");
+            result = this.builder.BuildInsertValue(agg, f3, 3U, "sp.s3");
+            return true;
+        }
+
+        SemaType srcTi = this.mir.Types.GetType(srcTypeId);
+        if (srcTi.Kind == TypeKind.Array) {
+            nint lenTy = 0;
+            nint lenFn = this.rt.GetArrLen(out lenTy);
+            nint[] lArgs = new nint[1];
+            lArgs[0] = val;
+            nint len64 = this.builder.BuildCall2(lenTy, lenFn, lArgs, "sp.alen");
+            nint len32 = this.builder.BuildTrunc(len64, this.ctx.Int32Type(), "sp.alen32");
+            nint agg = this.ctx.ConstNull(dstLl);
+            agg = this.builder.BuildInsertValue(agg, val, 0U, "sp.a0");
+            agg = this.builder.BuildInsertValue(agg, this.ctx.ConstInt(this.mapper.IntPtrType(), 0UL, false), 1U, "sp.a1");
+            agg = this.builder.BuildInsertValue(agg, this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false), 2U, "sp.a2");
+            result = this.builder.BuildInsertValue(agg, len32, 3U, "sp.a3");
+            return true;
+        }
+
+        if (srcTi.Kind == TypeKind.String) {
+            nint lenTy = 0;
+            nint lenFn = this.rt.GetStrLen(out lenTy);
+            nint[] lArgs = new nint[1];
+            lArgs[0] = val;
+            nint len64 = this.builder.BuildCall2(lenTy, lenFn, lArgs, "sp.slen");
+            nint len32 = this.builder.BuildTrunc(len64, this.ctx.Int32Type(), "sp.slen32");
+            nint ptrInt = this.builder.BuildPtrToInt(val, this.mapper.IntPtrType(), "sp.sptr");
+            nint agg = this.ctx.ConstNull(dstLl);
+            agg = this.builder.BuildInsertValue(agg, this.ctx.ConstPointerNull(this.ctx.PtrType()), 0U, "sp.sa0");
+            agg = this.builder.BuildInsertValue(agg, ptrInt, 1U, "sp.sa1");
+            agg = this.builder.BuildInsertValue(agg, this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false), 2U, "sp.sa2");
+            result = this.builder.BuildInsertValue(agg, len32, 3U, "sp.sa3");
+            return true;
+        }
+        return false;
+    }
+
+    // ---- ADT Allocation ----
+
+    private void EmitNewAdtObj(MirInst inst) {
+        int payloadSize = inst.FieldIdx > 0 ? inst.FieldIdx : 16;
+        uint siteId = inst.SymId > 0 ? (uint)(inst.SymId & 0x00FFFFFF) : 1U;
+        if (siteId == 0U) { siteId = 1U; }
+        nint fnTy = 0;
+        nint fnVal = this.rt.GetArcAlloc(out fnTy);
+        nint[] args = new nint[3];
+        args[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)payloadSize, false);
+        args[1] = this.ctx.ConstInt(this.ctx.Int32Type(), (ulong)siteId, false);
+        args[2] = this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false);
+        nint ptr = this.builder.BuildCall2(fnTy, fnVal, args, "newadt");
+        this.StoreLocalRaw(inst.DstLocal, ptr, inst.TypeId);
+    }
+
+    // ---- Multi-Dimensional Arrays & Safe OOB Read/Store ----
+
+    private nint GetOrCreateOobCheckThrowFn() {
+        if (this.fnOobCheckThrow != 0) { return this.fnOobCheckThrow; }
+        nint savedBb = this.builder.GetInsertBlock();
+        nint[] parms = new nint[1];
+        parms[0] = this.ctx.Int8Type();
+        this.fnOobCheckThrowTy = this.ctx.FunctionType(this.ctx.VoidType(), parms, false);
+        nint fn = this.mod.AddFunction("zan_rt_oob_check_throw", this.fnOobCheckThrowTy);
+        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.fnOobCheckThrow = fn;
+
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint throwBb = this.mod.AppendBasicBlock(fn, "in.try");
+        nint nreBb = this.mod.AppendBasicBlock(fn, "throw.nre");
+        nint iorBb = this.mod.AppendBasicBlock(fn, "throw.ior");
+        nint retBb = this.mod.AppendBasicBlock(fn, "soft.ret");
+
+        this.builder.PositionAtEnd(entryBb);
+        nint isNullArg = this.mod.GetParam(fn, 0U);
+        nint topGlob = this.eh.GetTopGlobal();
+        nint topVal = this.builder.BuildLoad2(this.ctx.PtrType(), topGlob, "oob.top");
+        nint inTry = this.builder.BuildICmp(LlvmIntPredicate.Ne, topVal, this.ctx.ConstPointerNull(this.ctx.PtrType()), "oob.intry");
+        this.builder.BuildCondBr(inTry, throwBb, retBb);
+
+        this.builder.PositionAtEnd(throwBb);
+        nint isNull = this.builder.BuildICmp(LlvmIntPredicate.Ne, isNullArg, this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false), "oob.isnull");
+        this.builder.BuildCondBr(isNull, nreBb, iorBb);
+
+        this.builder.PositionAtEnd(nreBb);
+        this.EmitThrowNamedBuiltinException("System.NullReferenceException");
+
+        this.builder.PositionAtEnd(iorBb);
+        this.EmitThrowNamedBuiltinException("System.IndexOutOfRangeException");
+
+        this.builder.PositionAtEnd(retBb);
+        this.builder.BuildRetVoid();
+
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+        return fn;
+    }
+
+    private void EmitThrowNamedBuiltinException(string fullName) {
+        int symId = 0;
+        if (this.mir != null && this.mir.Symbols != null && this.mir.Interner != null) {
+            symId = this.mir.Symbols.LookupFullName(this.mir.Interner.Intern(fullName));
+            if (symId <= 0) {
+                symId = this.mir.Symbols.LookupFullName(this.mir.Interner.Intern("System.Exception"));
+            }
+        }
+        int payloadSize = symId > 0 ? this.mapper.GetClassPayloadSize(0, symId) : 16;
+        uint siteId = symId > 0 ? (uint)(symId & 0x00FFFFFF) : 1U;
+        if (siteId == 0U) { siteId = 1U; }
+        nint allocTy = 0;
+        nint allocFn = this.rt.GetArcAlloc(out allocTy);
+        nint[] aArgs = new nint[3];
+        aArgs[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)(payloadSize > 0 ? payloadSize : 16), false);
+        aArgs[1] = this.ctx.ConstInt(this.ctx.Int32Type(), (ulong)siteId, false);
+        aArgs[2] = this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false);
+        nint excPtr = this.builder.BuildCall2(allocTy, allocFn, aArgs, "oob.exc");
+        if (symId > 0 && this.vtables != null) {
+            nint vt = this.vtables.GetClassVTableGlobal(symId);
+            if (vt != 0) {
+                this.builder.BuildStore(vt, excPtr);
+            }
+        }
+        this.eh.EmitThrow(this.builder, excPtr);
+    }
+
+    private void EmitNewMultiDimArray(MirInst inst) {
+        int rank = inst.ArgLen > 0 ? inst.ArgLen : 1;
+        int elemTid = inst.FieldIdx > 0 ? inst.FieldIdx : this.mir.Types.TypeI32;
+        int elemSize = this.mapper.GetTypeSizeBytes(elemTid);
+        if (elemSize <= 0) { elemSize = 1; }
+
+        nint i64Ty = this.ctx.Int64Type();
+        nint zero64 = this.ctx.ConstInt(i64Ty, 0UL, false);
+        nint[] dimVals = new nint[rank];
+        nint totalElems = this.ctx.ConstInt(i64Ty, 1UL, false);
+
+        for (int k = 0; k < rank; k = k + 1) {
+            int dLocal = this.curFunc.ArgPool[inst.ArgStart + k];
+            int dTid = this.curFunc.Locals[dLocal].TypeId;
+            nint dRaw = this.CoerceValue(this.LoadLocal(dLocal), dTid, this.mir.Types.TypeI64);
+            nint isNeg = this.builder.BuildICmp(LlvmIntPredicate.Slt, dRaw, zero64, "md.neg");
+            nint dClamped = this.builder.BuildSelect(isNeg, zero64, dRaw, "md.dim");
+            dimVals[k] = dClamped;
+            totalElems = this.builder.BuildMul(totalElems, dClamped, "md.tot");
+        }
+
+        nint dimsBytes = this.ctx.ConstInt(i64Ty, (ulong)(rank * 8), false);
+        nint elemBytes = this.builder.BuildMul(totalElems, this.ctx.ConstInt(i64Ty, (ulong)elemSize, false), "md.ebytes");
+        nint totalBytes = this.builder.BuildAdd(dimsBytes, elemBytes, "md.tbytes");
+
+        nint fnTy = 0;
+        nint fnVal = this.rt.GetArrNew(out fnTy);
+        nint[] args = new nint[3];
+        args[0] = totalBytes;
+        args[1] = this.ctx.ConstInt(i64Ty, 1UL, false);
+        args[2] = this.ctx.ConstInt(i64Ty, (ulong)rank, false);
+        nint arrPtr = this.builder.BuildCall2(fnTy, fnVal, args, "newmdarr");
+
+        // Overwrite canonical header count at arr - 16 with total element count.
+        nint[] offNeg16 = new nint[1];
+        offNeg16[0] = this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFF0UL, true);
+        nint countPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), arrPtr, offNeg16, "md.cntptr");
+        this.builder.BuildStore(totalElems, countPtr);
+
+        // Store i64 dims[0..rank-1] at arr + 0..8*rank-1.
+        for (int k = 0; k < rank; k = k + 1) {
+            nint[] offK = new nint[1];
+            offK[0] = this.ctx.ConstInt(i64Ty, (ulong)(k * 8), false);
+            nint dPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), arrPtr, offK, "md.dptr");
+            this.builder.BuildStore(dimVals[k], dPtr);
+        }
+
+        this.StoreLocalRaw(inst.DstLocal, arrPtr, inst.TypeId);
+    }
+
+    private void EmitSafeGetElem(MirInst inst) {
+        if ((inst.Flags & MirInstFlags.ArrayLength()) != 0 && (inst.Flags & MirInstFlags.MultiDimArray()) != 0) {
+            this.EmitMultiDimGetLength(inst);
+            return;
+        }
+        int baseTid = (inst.SrcA >= 0 && inst.SrcA < this.curFunc.Locals.Count)
+            ? this.curFunc.Locals[inst.SrcA].TypeId
+            : 0;
+        SemaType baseTi = baseTid > 0 ? this.mir.Types.GetType(baseTid) : new SemaType(TypeKind.Error, 0, 0, 0, 0, 0, 0, 0);
+
+        if (baseTi.Kind == TypeKind.String) {
+            this.EmitSafeStringGetElem(inst);
+            return;
+        }
+        if (baseTi.Kind == TypeKind.Ptr) {
+            nint ePtr = this.ComputeElemPtr(inst.SrcA, inst.SrcB, inst.TypeId);
+            nint elemTy = this.mapper.MapType(inst.TypeId);
+            nint val = this.builder.BuildLoad2(elemTy, ePtr, "ptr.ld");
+            this.StoreLocalRaw(inst.DstLocal, val, inst.TypeId);
+            return;
+        }
+
+        bool isMd = (inst.Flags & MirInstFlags.MultiDimArray()) != 0;
+        nint arrPtr = this.LoadLocal(inst.SrcA);
+        nint elemTy2 = this.mapper.MapType(inst.TypeId);
+        this.StoreLocalRaw(inst.DstLocal, this.ctx.ConstNull(elemTy2), inst.TypeId);
+
+        nint nullBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arr.rnull");
+        nint chkBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arr.rchk");
+        nint oobBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arr.roob");
+        nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arr.rok");
+        nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arr.rdone");
+
+        nint nn = this.builder.BuildICmp(LlvmIntPredicate.Ne, arrPtr, this.ctx.ConstPointerNull(this.ctx.PtrType()), "arr.nn");
+        this.builder.BuildCondBr(nn, chkBb, nullBb);
+
+        this.builder.PositionAtEnd(nullBb);
+        this.CallOobCheckThrow(true);
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(chkBb);
+        nint flatIdx = 0;
+        nint inBounds = isMd
+            ? this.EmitMultiDimBoundsAndFlatIndex(arrPtr, inst.ArgStart, inst.ArgLen, out flatIdx)
+            : this.Emit1DBoundsCheckCond(arrPtr, inst.SrcB, out flatIdx);
+        this.builder.BuildCondBr(inBounds, okBb, oobBb);
+
+        this.builder.PositionAtEnd(oobBb);
+        this.CallOobCheckThrow(false);
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(okBb);
+        nint dataPtr = arrPtr;
+        if (isMd) {
+            nint[] dOff = new nint[1];
+            dOff[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)(inst.ArgLen * 8), false);
+            dataPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), arrPtr, dOff, "md.data");
+        }
+        nint[] idxArr = new nint[1];
+        idxArr[0] = flatIdx;
+        nint ePtr2 = this.builder.BuildInBoundsGep2(elemTy2, dataPtr, idxArr, "arr.ep");
+        nint loaded = this.builder.BuildLoad2(elemTy2, ePtr2, "arr.ld");
+        if (this.tbaa != null) { this.tbaa.Attach(this.builder, loaded, inst.TypeId); }
+        this.StoreLocalRaw(inst.DstLocal, loaded, inst.TypeId);
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(doneBb);
+    }
+
+    private void EmitSafeSetElem(MirInst inst) {
+        int baseTid = (inst.SrcA >= 0 && inst.SrcA < this.curFunc.Locals.Count)
+            ? this.curFunc.Locals[inst.SrcA].TypeId
+            : 0;
+        SemaType baseTi = baseTid > 0 ? this.mir.Types.GetType(baseTid) : new SemaType(TypeKind.Error, 0, 0, 0, 0, 0, 0, 0);
+
+        if (baseTi.Kind == TypeKind.Ptr) {
+            nint ePtr = this.ComputeElemPtr(inst.SrcA, inst.SrcB, inst.TypeId);
+            nint val = this.LoadLocal(inst.SrcC);
+            if (val != 0) {
+                val = this.CoerceValue(val, this.curFunc.Locals[inst.SrcC].TypeId, inst.TypeId);
+                this.builder.BuildStore(val, ePtr);
+            }
+            return;
+        }
+
+        bool isMd = (inst.Flags & MirInstFlags.MultiDimArray()) != 0;
+        nint arrPtr = this.LoadLocal(inst.SrcA);
+        nint elemTy = this.mapper.MapType(inst.TypeId);
+
+        nint nullBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arr.wnull");
+        nint chkBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arr.wchk");
+        nint oobBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arr.woob");
+        nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arr.wok");
+        nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arr.wdone");
+
+        nint nn = this.builder.BuildICmp(LlvmIntPredicate.Ne, arrPtr, this.ctx.ConstPointerNull(this.ctx.PtrType()), "arr.nn");
+        this.builder.BuildCondBr(nn, chkBb, nullBb);
+
+        this.builder.PositionAtEnd(nullBb);
+        this.CallOobCheckThrow(true);
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(chkBb);
+        nint flatIdx = 0;
+        nint inBounds = isMd
+            ? this.EmitMultiDimBoundsAndFlatIndex(arrPtr, inst.ArgStart, inst.ArgLen, out flatIdx)
+            : this.Emit1DBoundsCheckCond(arrPtr, inst.SrcB, out flatIdx);
+        this.builder.BuildCondBr(inBounds, okBb, oobBb);
+
+        this.builder.PositionAtEnd(oobBb);
+        this.CallOobCheckThrow(false);
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(okBb);
+        nint dataPtr = arrPtr;
+        if (isMd) {
+            nint[] dOff = new nint[1];
+            dOff[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)(inst.ArgLen * 8), false);
+            dataPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), arrPtr, dOff, "md.data");
+        }
+        nint[] idxArr = new nint[1];
+        idxArr[0] = flatIdx;
+        nint ePtr2 = this.builder.BuildInBoundsGep2(elemTy, dataPtr, idxArr, "arr.ep");
+        nint newVal = this.LoadLocal(inst.SrcC);
+        if (newVal != 0) {
+            newVal = this.CoerceValue(newVal, this.curFunc.Locals[inst.SrcC].TypeId, inst.TypeId);
+            if (this.StructHasRefFields(inst.TypeId, 0)) {
+                this.EmitStructPtrRelease(ePtr2, inst.TypeId, 0);
+                this.builder.BuildStore(newVal, ePtr2);
+                this.EmitStructPtrRetain(ePtr2, inst.TypeId, 0);
+            } else if (this.IsRefArcElementType(inst.TypeId)) {
+                nint oldVal = this.builder.BuildLoad2(elemTy, ePtr2, "arr.old");
+                this.EmitRetainValueByType(newVal, inst.TypeId);
+                this.EmitReleaseValueByType(oldVal, inst.TypeId);
+                nint st = this.builder.BuildStore(newVal, ePtr2);
+                if (this.tbaa != null) { this.tbaa.Attach(this.builder, st, inst.TypeId); }
+            } else {
+                nint st = this.builder.BuildStore(newVal, ePtr2);
+                if (this.tbaa != null) { this.tbaa.Attach(this.builder, st, inst.TypeId); }
+            }
+        }
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(doneBb);
+    }
+
+    private void EmitSafeStringGetElem(MirInst inst) {
+        nint strPtr = this.LoadLocal(inst.SrcA);
+        nint dstTy = this.mapper.MapType(inst.TypeId);
+        this.StoreLocalRaw(inst.DstLocal, this.ctx.ConstNull(dstTy), inst.TypeId);
+
+        nint chkBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.chk");
+        nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.ok");
+        nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.done");
+
+        nint nn = this.builder.BuildICmp(LlvmIntPredicate.Ne, strPtr, this.ctx.ConstPointerNull(this.ctx.PtrType()), "str.nn");
+        this.builder.BuildCondBr(nn, chkBb, doneBb);
+
+        this.builder.PositionAtEnd(chkBb);
+        nint idx64 = this.CoerceValue(this.LoadLocal(inst.SrcB), this.curFunc.Locals[inst.SrcB].TypeId, this.mir.Types.TypeI64);
+        nint lenTy = 0;
+        nint lenFn = this.rt.GetStrLen(out lenTy);
+        nint[] lArgs = new nint[1];
+        lArgs[0] = strPtr;
+        nint strLen = this.builder.BuildCall2(lenTy, lenFn, lArgs, "str.len");
+        nint ok = this.builder.BuildICmp(LlvmIntPredicate.Ult, idx64, strLen, "str.ult");
+        this.builder.BuildCondBr(ok, okBb, doneBb);
+
+        this.builder.PositionAtEnd(okBb);
+        nint[] idxs = new nint[1];
+        idxs[0] = idx64;
+        nint bPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), strPtr, idxs, "str.bptr");
+        nint bVal = this.builder.BuildLoad2(this.ctx.Int8Type(), bPtr, "str.b");
+        nint val = dstTy == this.ctx.Int8Type() ? bVal : this.builder.BuildZExt(bVal, dstTy, "str.ch");
+        this.StoreLocalRaw(inst.DstLocal, val, inst.TypeId);
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(doneBb);
+    }
+
+    private void EmitMultiDimGetLength(MirInst inst) {
+        nint arrPtr = this.LoadLocal(inst.SrcA);
+        nint i64Ty = this.ctx.Int64Type();
+        nint i32Ty = this.ctx.Int32Type();
+        this.StoreLocalRaw(inst.DstLocal, this.ctx.ConstInt(i32Ty, 0UL, false), this.mir.Types.TypeI32);
+
+        nint chkBb = this.mod.AppendBasicBlock(this.curLlvmFn, "gl.chk");
+        nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "gl.ok");
+        nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "gl.done");
+
+        nint nn = this.builder.BuildICmp(LlvmIntPredicate.Ne, arrPtr, this.ctx.ConstPointerNull(this.ctx.PtrType()), "gl.nn");
+        this.builder.BuildCondBr(nn, chkBb, doneBb);
+
+        this.builder.PositionAtEnd(chkBb);
+        nint dim64 = this.CoerceValue(this.LoadLocal(inst.SrcB), this.curFunc.Locals[inst.SrcB].TypeId, this.mir.Types.TypeI64);
+        nint[] offNeg8 = new nint[1];
+        offNeg8[0] = this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFF8UL, true);
+        nint rankPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), arrPtr, offNeg8, "gl.rptr");
+        nint rankVal = this.builder.BuildLoad2(i64Ty, rankPtr, "gl.rank");
+        nint ok = this.builder.BuildICmp(LlvmIntPredicate.Ult, dim64, rankVal, "gl.ok");
+        this.builder.BuildCondBr(ok, okBb, doneBb);
+
+        this.builder.PositionAtEnd(okBb);
+        nint[] dIdx = new nint[1];
+        dIdx[0] = dim64;
+        nint dPtr = this.builder.BuildInBoundsGep2(i64Ty, arrPtr, dIdx, "gl.dptr");
+        nint dLen = this.builder.BuildLoad2(i64Ty, dPtr, "gl.dlen");
+        nint dLen32 = this.builder.BuildTrunc(dLen, i32Ty, "gl.dlen32");
+        this.StoreLocalRaw(inst.DstLocal, dLen32, this.mir.Types.TypeI32);
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(doneBb);
+    }
+
+    private nint Emit1DBoundsCheckCond(nint arrPtr, int idxLocal, out nint flatIdx) {
+        nint i64Ty = this.ctx.Int64Type();
+        int idxTid = (idxLocal >= 0 && idxLocal < this.curFunc.Locals.Count)
+            ? this.curFunc.Locals[idxLocal].TypeId
+            : this.mir.Types.TypeI64;
+        flatIdx = this.CoerceValue(this.LoadLocal(idxLocal), idxTid, this.mir.Types.TypeI64);
+        nint[] offNeg16 = new nint[1];
+        offNeg16[0] = this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFF0UL, true);
+        nint lenPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), arrPtr, offNeg16, "arr.lptr");
+        nint arrLen = this.builder.BuildLoad2(i64Ty, lenPtr, "arr.len");
+        return this.builder.BuildICmp(LlvmIntPredicate.Ult, flatIdx, arrLen, "arr.ult");
+    }
+
+    private nint EmitMultiDimBoundsAndFlatIndex(nint arrPtr, int argStart, int argLen, out nint flatIdx) {
+        nint i64Ty = this.ctx.Int64Type();
+        flatIdx = this.ctx.ConstInt(i64Ty, 0UL, false);
+        nint allOk = this.ctx.ConstInt(this.ctx.Int1Type(), 1UL, false);
+
+        for (int k = 0; k < argLen; k = k + 1) {
+            int iLoc = this.curFunc.ArgPool[argStart + k];
+            int iTid = this.curFunc.Locals[iLoc].TypeId;
+            nint idxK = this.CoerceValue(this.LoadLocal(iLoc), iTid, this.mir.Types.TypeI64);
+            nint[] offK = new nint[1];
+            offK[0] = this.ctx.ConstInt(i64Ty, (ulong)(k * 8), false);
+            nint dPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), arrPtr, offK, "md.dp");
+            nint dimK = this.builder.BuildLoad2(i64Ty, dPtr, "md.dk");
+            nint kOk = this.builder.BuildICmp(LlvmIntPredicate.Ult, idxK, dimK, "md.ok");
+            allOk = this.builder.BuildAnd(allOk, kOk, "md.and");
+            if (k == 0) {
+                flatIdx = idxK;
+            } else {
+                flatIdx = this.builder.BuildAdd(this.builder.BuildMul(flatIdx, dimK, "md.fmul"), idxK, "md.fadd");
+            }
+        }
+        return allOk;
+    }
+
+    private void CallOobCheckThrow(bool isNull) {
+        nint fn = this.GetOrCreateOobCheckThrowFn();
+        nint[] args = new nint[1];
+        args[0] = this.ctx.ConstInt(this.ctx.Int8Type(), isNull ? 1UL : 0UL, false);
+        this.builder.BuildCall2(this.fnOobCheckThrowTy, fn, args, "");
+    }
+
+    private bool IsRefArcElementType(int typeId) {
+        if (typeId <= 0 || this.mir == null || this.mir.Types == null) { return false; }
+        if (this.IsDelegateType(typeId)) { return true; }
+        SemaType ti = this.mir.Types.GetType(typeId);
+        if (ti.Kind == TypeKind.Array) { return true; }
+        if (ti.Kind == TypeKind.Enum && MirLowerHelper.IsAdtEnumSym(this.mir.Symbols, ti.SymId)) { return true; }
+        return this.IsRefArcFieldType(typeId);
+    }
+
+    private void EmitRetainValueByType(nint val, int typeId) {
+        if (val == 0 || typeId <= 0) { return; }
+        if (this.IsDelegateType(typeId)) {
+            this.EmitDelegateRetainValue(val);
+            return;
+        }
+        SemaType ti = this.mir.Types.GetType(typeId);
+        if (ti.Kind == TypeKind.Array) {
+            nint fnTy = 0;
+            nint fnVal = this.rt.GetArrRetain(out fnTy);
+            nint[] args = new nint[1];
+            args[0] = val;
+            this.builder.BuildCall2(fnTy, fnVal, args, "");
+            return;
+        }
+        nint rTy = 0;
+        nint rFn = this.rt.GetArcRetain(out rTy);
+        nint[] rArgs = new nint[1];
+        rArgs[0] = val;
+        this.builder.BuildCall2(rTy, rFn, rArgs, "");
+    }
+
+    private void EmitReleaseValueByType(nint val, int typeId) {
+        if (val == 0 || typeId <= 0) { return; }
+        if (this.IsDelegateType(typeId)) {
+            this.EmitDelegateReleaseValue(val);
+            return;
+        }
+        SemaType ti = this.mir.Types.GetType(typeId);
+        if (ti.Kind == TypeKind.Array) {
+            this.EmitArrayValueRelease(val, typeId);
+            return;
+        }
+        nint rTy = 0;
+        nint rFn = this.rt.GetArcRelease(out rTy);
+        nint[] rArgs = new nint[1];
+        rArgs[0] = val;
+        this.builder.BuildCall2(rTy, rFn, rArgs, "");
+    }
+
+    // ---- NativeMemory Core Intrinsics ----
+
+    private bool IsNativeMemoryIntrinsicName(string full) {
+        return full == "System.NativeMemory.Alloc" ||
+               full == "System.NativeMemory.Free" ||
+               full == "System.NativeMemory.Copy" ||
+               full == "System.NativeMemory.Fill" ||
+               full == "System.NativeMemory.Compare" ||
+               full == "System.NativeMemory.Find" ||
+               full == "System.NativeMemory.GetString" ||
+               full == "System.NativeMemory.PutString" ||
+               full == "System.NativeMemory.AsI32" ||
+               full == "System.NativeMemory.AsF32" ||
+               full == "System.NativeMemory.AsI64" ||
+               full == "System.NativeMemory.AsF64";
+    }
+
+    private nint GetOrDeclLibcFn(string name, nint retTy, nint[] paramTys, out nint fnTy) {
+        fnTy = this.ctx.FunctionType(retTy, paramTys, false);
+        nint fnVal = this.mod.GetNamedFunction(name);
+        if (fnVal == 0) {
+            fnVal = this.mod.AddFunction(name, fnTy);
+            this.mod.SetLinkage(fnVal, LlvmLinkage.External);
+        }
+        return fnVal;
+    }
+
+    private nint LoadArgAsI64(int argStart, int idx) {
+        int loc = this.curFunc.ArgPool[argStart + idx];
+        int tid = this.curFunc.Locals[loc].TypeId;
+        return this.CoerceValue(this.LoadLocal(loc), tid, this.mir.Types.TypeI64);
+    }
+
+    private nint LoadArgAsPtr(int argStart, int idx) {
+        int loc = this.curFunc.ArgPool[argStart + idx];
+        int tid = this.curFunc.Locals[loc].TypeId;
+        nint v = this.LoadLocal(loc);
+        if (this.mapper.IsPointerLikeType(tid)) { return v; }
+        nint asInt = this.CoerceValue(v, tid, this.mir.Types.TypeNInt);
+        return this.builder.BuildIntToPtr(asInt, this.ctx.PtrType(), "nm.p");
+    }
+
+    private bool TryEmitNativeMemoryIntrinsic(int dstLocal, int retTypeId, string full, int argStart, int argLen) {
+        if (!this.IsNativeMemoryIntrinsicName(full)) { return false; }
+        nint i64Ty = this.ctx.Int64Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint ptrTy = this.ctx.PtrType();
+        nint zero64 = this.ctx.ConstInt(i64Ty, 0UL, false);
+
+        if (full == "System.NativeMemory.Alloc" && argLen >= 1) {
+            nint sz = this.LoadArgAsI64(argStart, 0);
+            nint isNeg = this.builder.BuildICmp(LlvmIntPredicate.Slt, sz, zero64, "nm.neg");
+            nint safeSz = this.builder.BuildSelect(isNeg, zero64, sz, "nm.sz");
+            nint[] pTys = new nint[2];
+            pTys[0] = i64Ty;
+            pTys[1] = i64Ty;
+            nint fnTy = 0;
+            nint fnVal = this.GetOrDeclLibcFn("calloc", ptrTy, pTys, out fnTy);
+            nint[] args = new nint[2];
+            args[0] = safeSz;
+            args[1] = this.ctx.ConstInt(i64Ty, 1UL, false);
+            nint rawPtr = this.builder.BuildCall2(fnTy, fnVal, args, "nm.alloc");
+            nint res = this.builder.BuildSelect(isNeg, this.ctx.ConstPointerNull(ptrTy), rawPtr, "nm.ap");
+            nint asInt = this.builder.BuildPtrToInt(res, i64Ty, "nm.addr");
+            if (dstLocal >= 0) {
+                int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+                this.StoreLocalRaw(dstLocal, this.CoerceValue(asInt, this.mir.Types.TypeNInt, dstTid), dstTid);
+            }
+            return true;
+        }
+
+        if (full == "System.NativeMemory.Free" && argLen >= 1) {
+            nint p = this.LoadArgAsPtr(argStart, 0);
+            nint[] pTys = new nint[1];
+            pTys[0] = ptrTy;
+            nint fnTy = 0;
+            nint fnVal = this.GetOrDeclLibcFn("free", this.ctx.VoidType(), pTys, out fnTy);
+            nint[] args = new nint[1];
+            args[0] = p;
+            this.builder.BuildCall2(fnTy, fnVal, args, "");
+            return true;
+        }
+
+        if (full == "System.NativeMemory.Copy" && argLen >= 3) {
+            nint dst = this.LoadArgAsPtr(argStart, 0);
+            nint src = this.LoadArgAsPtr(argStart, 1);
+            nint n = this.LoadArgAsI64(argStart, 2);
+            nint isPos = this.builder.BuildICmp(LlvmIntPredicate.Sgt, n, zero64, "nm.cp.pos");
+            nint runBb = this.mod.AppendBasicBlock(this.curLlvmFn, "nm.cp.run");
+            nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "nm.cp.done");
+            this.builder.BuildCondBr(isPos, runBb, doneBb);
+            this.builder.PositionAtEnd(runBb);
+            nint[] pTys = new nint[3];
+            pTys[0] = ptrTy;
+            pTys[1] = ptrTy;
+            pTys[2] = i64Ty;
+            nint fnTy = 0;
+            nint fnVal = this.GetOrDeclLibcFn("memmove", ptrTy, pTys, out fnTy);
+            nint[] args = new nint[3];
+            args[0] = dst;
+            args[1] = src;
+            args[2] = n;
+            this.builder.BuildCall2(fnTy, fnVal, args, "nm.mv");
+            this.builder.BuildBr(doneBb);
+            this.builder.PositionAtEnd(doneBb);
+            return true;
+        }
+
+        if (full == "System.NativeMemory.Fill" && argLen >= 3) {
+            nint p = this.LoadArgAsPtr(argStart, 0);
+            int vLoc = this.curFunc.ArgPool[argStart + 1];
+            nint v32 = this.CoerceValue(this.LoadLocal(vLoc), this.curFunc.Locals[vLoc].TypeId, this.mir.Types.TypeI32);
+            nint n = this.LoadArgAsI64(argStart, 2);
+            nint isPos = this.builder.BuildICmp(LlvmIntPredicate.Sgt, n, zero64, "nm.fl.pos");
+            nint runBb = this.mod.AppendBasicBlock(this.curLlvmFn, "nm.fl.run");
+            nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "nm.fl.done");
+            this.builder.BuildCondBr(isPos, runBb, doneBb);
+            this.builder.PositionAtEnd(runBb);
+            nint[] pTys = new nint[3];
+            pTys[0] = ptrTy;
+            pTys[1] = i32Ty;
+            pTys[2] = i64Ty;
+            nint fnTy = 0;
+            nint fnVal = this.GetOrDeclLibcFn("memset", ptrTy, pTys, out fnTy);
+            nint[] args = new nint[3];
+            args[0] = p;
+            args[1] = v32;
+            args[2] = n;
+            this.builder.BuildCall2(fnTy, fnVal, args, "nm.ms");
+            this.builder.BuildBr(doneBb);
+            this.builder.PositionAtEnd(doneBb);
+            return true;
+        }
+
+        if (full == "System.NativeMemory.Compare" && argLen >= 3) {
+            nint a = this.LoadArgAsPtr(argStart, 0);
+            nint b = this.LoadArgAsPtr(argStart, 1);
+            nint n = this.LoadArgAsI64(argStart, 2);
+            nint isNeg = this.builder.BuildICmp(LlvmIntPredicate.Slt, n, zero64, "nm.cm.neg");
+            nint safeN = this.builder.BuildSelect(isNeg, zero64, n, "nm.cm.n");
+            nint[] pTys = new nint[3];
+            pTys[0] = ptrTy;
+            pTys[1] = ptrTy;
+            pTys[2] = i64Ty;
+            nint fnTy = 0;
+            nint fnVal = this.GetOrDeclLibcFn("memcmp", i32Ty, pTys, out fnTy);
+            nint[] args = new nint[3];
+            args[0] = a;
+            args[1] = b;
+            args[2] = safeN;
+            nint r = this.builder.BuildCall2(fnTy, fnVal, args, "nm.cmp");
+            if (dstLocal >= 0) {
+                int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+                this.StoreLocalRaw(dstLocal, this.CoerceValue(r, this.mir.Types.TypeI32, dstTid), dstTid);
+            }
+            return true;
+        }
+
+        if (full == "System.NativeMemory.Find" && argLen >= 4) {
+            nint baseInt = this.LoadArgAsI64(argStart, 0);
+            nint off = this.LoadArgAsI64(argStart, 1);
+            int bLoc = this.curFunc.ArgPool[argStart + 2];
+            nint b32 = this.CoerceValue(this.LoadLocal(bLoc), this.curFunc.Locals[bLoc].TypeId, this.mir.Types.TypeI32);
+            nint n = this.LoadArgAsI64(argStart, 3);
+            nint isNeg = this.builder.BuildICmp(LlvmIntPredicate.Slt, n, zero64, "nm.fn.neg");
+            nint safeN = this.builder.BuildSelect(isNeg, zero64, n, "nm.fn.n");
+            nint startPtr = this.builder.BuildIntToPtr(this.builder.BuildAdd(baseInt, off, "nm.fn.a"), ptrTy, "nm.fn.p");
+            nint[] pTys = new nint[3];
+            pTys[0] = ptrTy;
+            pTys[1] = i32Ty;
+            pTys[2] = i64Ty;
+            nint fnTy = 0;
+            nint fnVal = this.GetOrDeclLibcFn("memchr", ptrTy, pTys, out fnTy);
+            nint[] args = new nint[3];
+            args[0] = startPtr;
+            args[1] = b32;
+            args[2] = safeN;
+            nint hit = this.builder.BuildCall2(fnTy, fnVal, args, "nm.hit");
+            nint found = this.builder.BuildICmp(LlvmIntPredicate.Ne, hit, this.ctx.ConstPointerNull(ptrTy), "nm.ok");
+            nint hitInt = this.builder.BuildPtrToInt(hit, i64Ty, "nm.hi");
+            nint rel = this.builder.BuildSub(hitInt, baseInt, "nm.rel");
+            nint res = this.builder.BuildSelect(found, rel, this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFFFUL, true), "nm.fres");
+            if (dstLocal >= 0) {
+                int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+                this.StoreLocalRaw(dstLocal, this.CoerceValue(res, this.mir.Types.TypeI64, dstTid), dstTid);
+            }
+            return true;
+        }
+
+        if (full == "System.NativeMemory.GetString" && argLen >= 3) {
+            nint baseInt = this.LoadArgAsI64(argStart, 0);
+            nint off = this.LoadArgAsI64(argStart, 1);
+            nint len = this.LoadArgAsI64(argStart, 2);
+            nint isNeg = this.builder.BuildICmp(LlvmIntPredicate.Slt, len, zero64, "nm.gs.neg");
+            nint safeLen = this.builder.BuildSelect(isNeg, zero64, len, "nm.gs.len");
+            nint srcPtr = this.builder.BuildIntToPtr(this.builder.BuildAdd(baseInt, off, "nm.gs.a"), ptrTy, "nm.gs.p");
+            nint fnTy = 0;
+            nint fnVal = this.rt.GetStrNew(out fnTy);
+            nint[] args = new nint[2];
+            args[0] = srcPtr;
+            args[1] = safeLen;
+            nint strVal = this.builder.BuildCall2(fnTy, fnVal, args, "nm.gs");
+            if (dstLocal >= 0) {
+                this.StoreLocalRaw(dstLocal, strVal, this.mir.Types.TypeString);
+            }
+            return true;
+        }
+
+        if (full == "System.NativeMemory.PutString" && argLen >= 4) {
+            nint baseInt = this.LoadArgAsI64(argStart, 0);
+            nint off = this.LoadArgAsI64(argStart, 1);
+            nint sPtr = this.LoadArgAsPtr(argStart, 2);
+            nint len = this.LoadArgAsI64(argStart, 3);
+            nint isPos = this.builder.BuildICmp(LlvmIntPredicate.Sgt, len, zero64, "nm.ps.pos");
+            nint isNn = this.builder.BuildICmp(LlvmIntPredicate.Ne, sPtr, this.ctx.ConstPointerNull(ptrTy), "nm.ps.nn");
+            nint ok = this.builder.BuildAnd(isPos, isNn, "nm.ps.ok");
+            nint runBb = this.mod.AppendBasicBlock(this.curLlvmFn, "nm.ps.run");
+            nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "nm.ps.done");
+            this.builder.BuildCondBr(ok, runBb, doneBb);
+            this.builder.PositionAtEnd(runBb);
+            nint dstPtr = this.builder.BuildIntToPtr(this.builder.BuildAdd(baseInt, off, "nm.ps.a"), ptrTy, "nm.ps.p");
+            nint[] pTys = new nint[3];
+            pTys[0] = ptrTy;
+            pTys[1] = ptrTy;
+            pTys[2] = i64Ty;
+            nint fnTy = 0;
+            nint fnVal = this.GetOrDeclLibcFn("memcpy", ptrTy, pTys, out fnTy);
+            nint[] args = new nint[3];
+            args[0] = dstPtr;
+            args[1] = sPtr;
+            args[2] = len;
+            this.builder.BuildCall2(fnTy, fnVal, args, "nm.ps.cp");
+            this.builder.BuildBr(doneBb);
+            this.builder.PositionAtEnd(doneBb);
+            return true;
+        }
+
+        if (argLen >= 1 && dstLocal >= 0) {
+            int aLoc = this.curFunc.ArgPool[argStart];
+            int aTid = this.curFunc.Locals[aLoc].TypeId;
+            nint aVal = this.LoadLocal(aLoc);
+            int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+            nint bc = 0;
+            if (full == "System.NativeMemory.AsI32") {
+                bc = this.builder.BuildBitCast(this.CoerceValue(aVal, aTid, this.mir.Types.TypeF32), i32Ty, "nm.ai32");
+            } else if (full == "System.NativeMemory.AsF32") {
+                bc = this.builder.BuildBitCast(this.CoerceValue(aVal, aTid, this.mir.Types.TypeI32), this.ctx.FloatType(), "nm.af32");
+            } else if (full == "System.NativeMemory.AsI64") {
+                bc = this.builder.BuildBitCast(this.CoerceValue(aVal, aTid, this.mir.Types.TypeF64), i64Ty, "nm.ai64");
+            } else if (full == "System.NativeMemory.AsF64") {
+                bc = this.builder.BuildBitCast(this.CoerceValue(aVal, aTid, this.mir.Types.TypeI64), this.ctx.DoubleType(), "nm.af64");
+            }
+            if (bc != 0) {
+                this.StoreLocalRaw(dstLocal, bc, dstTid);
+            }
+            return true;
+        }
+
+        return false;
+    }
+}

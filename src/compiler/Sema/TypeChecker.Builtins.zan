@@ -623,12 +623,14 @@ public partial class TypeChecker {
 
         int singleCtor = 0;
         int matchCount = 0;
+        List<int> ctorCands = new List<int>();
         int mCount = this.Symbols.GetMemberCount(typeSym);
         for (int i = 0; i < mCount; i = i + 1) {
             int mid = this.Symbols.GetMember(typeSym, i);
             if (this.Symbols.GetSymbol(mid).Kind == SymbolKind.Ctor && this.Symbols.GetParamCount(mid) == n.ListLen) {
                 singleCtor = mid;
                 matchCount = matchCount + 1;
+                ctorCands.Add(mid);
             }
         }
 
@@ -639,10 +641,438 @@ public partial class TypeChecker {
             if (matchCount == 1 && singleCtor > 0) {
                 Symbol ps = this.Symbols.GetSymbol(this.Symbols.GetParam(singleCtor, i));
                 expectedArg = this.Types.SubstituteType(ps.TypeId, tpSyms, tpArgs);
+            } else if (matchCount > 1) {
+                expectedArg = this.InferExpectedArgFromCandidates(ctorCands, i, argNodeId, tpSyms, tpArgs, null);
             }
             argTypes.Add(this.CheckExpr(argNodeId, expectedArg));
         }
         return argTypes;
+    }
+
+    private int InferExpectedArgFromCandidates(
+        List<int> candidates,
+        int argIndex,
+        int argNodeId,
+        List<int> ownerTpSyms,
+        List<int> ownerTpArgs,
+        List<int> methodTypeArgs
+    ) {
+        if (candidates == null || candidates.Count == 0 || argNodeId < 0) {
+            return this.Types.TypeError;
+        }
+        AstNode argNode = this.Arena.GetNode(argNodeId);
+        if (argNode.Kind != AstKind.LambdaExpr) {
+            return this.Types.TypeError;
+        }
+
+        int lambdaArity = argNode.ListLen;
+        List<int> matchingFuncs = new List<int>();
+        int singleRawParam = 0;
+        for (int c = 0; c < candidates.Count; c = c + 1) {
+            int cid = candidates[c];
+            if (argIndex >= this.Symbols.GetParamCount(cid)) { continue; }
+            Symbol ps = this.Symbols.GetSymbol(this.Symbols.GetParam(cid, argIndex));
+            int pTid = this.Types.SubstituteType(ps.TypeId, ownerTpSyms, ownerTpArgs);
+            if (methodTypeArgs != null && methodTypeArgs.Count > 0 && this.Symbols.GetTypeParamCount(cid) == methodTypeArgs.Count) {
+                pTid = this.Types.SubstituteType(pTid, this.Symbols.GetTypeParamList(cid), methodTypeArgs);
+            }
+            int funcSig = this.ExtractFuncSignatureType(pTid);
+            if (funcSig > 0 && this.Types.GetType(funcSig).ArgLen == lambdaArity) {
+                matchingFuncs.Add(funcSig);
+                singleRawParam = pTid;
+            }
+        }
+        if (matchingFuncs.Count == 0) { return this.Types.TypeError; }
+        if (matchingFuncs.Count == 1) { return singleRawParam; }
+
+        // Multiple delegate candidates with the same arity: if all agree on parameter types,
+        // synthesize a Func<P0, ..., Error> so the lambda infers its parameters while leaving return unconstrained.
+        List<int> sharedParams = new List<int>();
+        int firstFunc = matchingFuncs[0];
+        for (int p = 0; p < lambdaArity; p = p + 1) {
+            int p0 = this.Types.GetTypeArg(firstFunc, p);
+            for (int f = 1; f < matchingFuncs.Count; f = f + 1) {
+                if (this.Types.GetTypeArg(matchingFuncs[f], p) != p0) {
+                    return this.Types.TypeError;
+                }
+            }
+            sharedParams.Add(p0);
+        }
+        return this.Types.MakeFunc(this.Types.TypeError, sharedParams);
+    }
+
+    private int ResolveMethodGroupForExpected(int ownerSymId, int targetType, int nameId, int expectedTypeId) {
+        if (ownerSymId <= 0 || nameId <= 0 || expectedTypeId <= 0) { return 0; }
+        int expFunc = this.ExtractFuncSignatureType(expectedTypeId);
+        if (expFunc <= 0) { return 0; }
+
+        SemaType fti = this.Types.GetType(expFunc);
+        List<int> expParams = new List<int>();
+        for (int i = 0; i < fti.ArgLen; i = i + 1) {
+            expParams.Add(this.Types.GetTypeArg(expFunc, i));
+        }
+
+        SemaType ti = this.Types.GetType(targetType);
+        List<int> tpSyms = ti.Kind == TypeKind.GenericInst ? this.Symbols.GetTypeParamList(ownerSymId) : null;
+        List<int> tpArgs = ti.Kind == TypeKind.GenericInst ? this.Types.GetTypeArgs(targetType) : null;
+
+        int resolved = this.Symbols.ResolveOverloadSubst(ownerSymId, nameId, expParams, tpSyms, tpArgs, null, this.Types);
+        if (resolved > 0 && this.Symbols.GetSymbol(resolved).Kind == SymbolKind.Method) {
+            return resolved;
+        }
+        return 0;
+    }
+
+    private bool TryCheckDelegateMemberCall(
+        int callNodeId,
+        int recvType,
+        int memberNameId,
+        bool isNullCond,
+        out int outRetType
+    ) {
+        outRetType = this.Types.TypeError;
+        int funcSig = this.ExtractFuncSignatureType(recvType);
+        if (funcSig <= 0) { return false; }
+
+        string name = this.Interner.Get(memberNameId);
+        if (name == "Invoke") {
+            outRetType = this.CheckCallableValueInvocation(callNodeId, recvType);
+            if (isNullCond && this.Types.IsValueType(outRetType) && outRetType != this.Types.TypeVoid) {
+                outRetType = this.Types.MakeNullable(outRetType);
+            }
+            return true;
+        }
+        if (name == "Count") {
+            this.CheckArgListSimple(callNodeId);
+            outRetType = isNullCond ? this.Types.MakeNullable(this.Types.TypeI32) : this.Types.TypeI32;
+            return true;
+        }
+        return false;
+    }
+
+    private bool TryCheckBuiltinGlobalCall(int callNodeId, int nameId, out int outRetType) {
+        outRetType = this.Types.TypeError;
+        string name = this.Interner.Get(nameId);
+        if (name == "static_assert") {
+            AstNode callNode = this.Arena.GetNode(callNodeId);
+            if (callNode.ListLen < 1 || callNode.ListLen > 2) {
+                this.Diag.Error("S0114", "static_assert expects 1 or 2 arguments", callNode.Span);
+                outRetType = this.Types.TypeVoid;
+                return true;
+            }
+            int condNode = this.Arena.GetChild(callNodeId, 0);
+            int condType = this.Types.UnwrapRef(this.CheckExpr(condNode, this.Types.TypeBool));
+            if (!this.Types.IsError(condType) && condType != this.Types.TypeBool) {
+                this.Diag.Error("S0112", "static_assert condition must have type 'bool'", this.Arena.GetNode(condNode).Span);
+            }
+            if (callNode.ListLen == 2) {
+                int msgNode = this.Arena.GetChild(callNodeId, 1);
+                int msgType = this.Types.UnwrapRef(this.CheckExpr(msgNode, this.Types.TypeString));
+                if (!this.Types.IsError(msgType) && msgType != this.Types.TypeString) {
+                    this.Diag.Error("S0110", "static_assert message must have type 'string'", this.Arena.GetNode(msgNode).Span);
+                }
+            }
+            outRetType = this.Types.TypeVoid;
+            return true;
+        }
+        return false;
+    }
+
+    private bool HasNamedArgs(int callNodeId) {
+        AstNode n = this.Arena.GetNode(callNodeId);
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            if (this.Arena.GetNode(this.Arena.GetChild(callNodeId, i)).Kind == AstKind.NamedArg) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private bool TryMapNamedArgsToCallable(int callNodeId, int callableSymId, out List<int> slotToRawArgNodeId) {
+        slotToRawArgNodeId = new List<int>();
+        int pCount = this.Symbols.GetParamCount(callableSymId);
+        for (int p = 0; p < pCount; p = p + 1) {
+            slotToRawArgNodeId.Add(-1);
+        }
+
+        AstNode callNode = this.Arena.GetNode(callNodeId);
+        bool seenNamed = false;
+        int nextPos = 0;
+        for (int i = 0; i < callNode.ListLen; i = i + 1) {
+            int cId = this.Arena.GetChild(callNodeId, i);
+            AstNode cn = this.Arena.GetNode(cId);
+            if (cn.Kind == AstKind.NamedArg) {
+                seenNamed = true;
+                int matchedSlot = -1;
+                for (int p = 0; p < pCount; p = p + 1) {
+                    if (this.Symbols.GetSymbol(this.Symbols.GetParam(callableSymId, p)).NameId == cn.NameId) {
+                        matchedSlot = p;
+                        break;
+                    }
+                }
+                if (matchedSlot < 0 || slotToRawArgNodeId[matchedSlot] >= 0) {
+                    return false;
+                }
+                slotToRawArgNodeId[matchedSlot] = cn.A;
+            } else {
+                if (seenNamed) { return false; }
+                if (nextPos >= pCount || slotToRawArgNodeId[nextPos] >= 0) { return false; }
+                slotToRawArgNodeId[nextPos] = cId;
+                nextPos = nextPos + 1;
+            }
+        }
+
+        for (int p = 0; p < pCount; p = p + 1) {
+            if (slotToRawArgNodeId[p] < 0) {
+                Symbol ps = this.Symbols.GetSymbol(this.Symbols.GetParam(callableSymId, p));
+                bool isOptional = (ps.ExtraFlags & SymExtraFlags.HasDefaultVal()) != 0 || (ps.Flags & AstFlags.Params()) != 0;
+                if (!isOptional) { return false; }
+            }
+        }
+        return true;
+    }
+
+    private void RewriteCallChildrenInOrder(int callNodeId, int callableSymId, List<int> slotMap, List<int> paramTypes) {
+        int lastFilled = -1;
+        for (int p = 0; p < slotMap.Count; p = p + 1) {
+            if (slotMap[p] >= 0) { lastFilled = p; }
+        }
+        List<int> reordered = new List<int>();
+        for (int p = 0; p <= lastFilled; p = p + 1) {
+            if (slotMap[p] >= 0) {
+                reordered.Add(slotMap[p]);
+            } else {
+                Symbol ps = this.Symbols.GetSymbol(this.Symbols.GetParam(callableSymId, p));
+                int defExpr = ps.AstNodeId >= 0 ? this.Arena.GetNode(ps.AstNodeId).B : -1;
+                if (defExpr >= 0) {
+                    int expT = p < paramTypes.Count ? paramTypes[p] : this.Types.TypeError;
+                    this.CheckExpr(defExpr, expT);
+                    reordered.Add(defExpr);
+                }
+            }
+        }
+        ChildSlice slice = this.Arena.AddChildList(reordered);
+        AstNode cn = this.Arena.GetNode(callNodeId);
+        cn.ListStart = slice.Start;
+        cn.ListLen = slice.Length;
+        this.Arena.SetNode(callNodeId, cn);
+    }
+
+    private bool TryResolveNamedCallableCandidates(
+        int callNodeId,
+        List<int> candidates,
+        List<int> ownerTpSyms,
+        List<int> ownerTpArgs,
+        List<int> methodTypeArgs,
+        out int outResolvedSym,
+        out List<int> outOrderedArgTypes
+    ) {
+        outResolvedSym = 0;
+        outOrderedArgTypes = null;
+        if (candidates == null || candidates.Count == 0) { return false; }
+
+        bool hasExplicitMethodTArgs = methodTypeArgs != null && methodTypeArgs.Count > 0;
+        List<int> matchedCands = new List<int>();
+        List<List<int>> matchedMaps = new List<List<int>>();
+
+        for (int i = 0; i < candidates.Count; i = i + 1) {
+            int cid = candidates[i];
+            if (hasExplicitMethodTArgs && this.Symbols.GetTypeParamCount(cid) != methodTypeArgs.Count) {
+                continue;
+            }
+            List<int> slotMap = null;
+            if (this.TryMapNamedArgsToCallable(callNodeId, cid, out slotMap)) {
+                matchedCands.Add(cid);
+                matchedMaps.Add(slotMap);
+            }
+        }
+        if (matchedCands.Count == 0) { return false; }
+
+        int bestIdx = -1;
+        int bestScore = 1000000;
+        List<int> bestArgTypes = null;
+        List<int> bestParamTypes = null;
+
+        if (matchedCands.Count == 1) {
+            int cid = matchedCands[0];
+            List<int> slotMap = matchedMaps[0];
+            List<int> paramTypes = new List<int>();
+            List<int> mtpSyms = hasExplicitMethodTArgs ? this.Symbols.GetTypeParamList(cid) : null;
+            int lastFilled = -1;
+            for (int p = 0; p < slotMap.Count; p = p + 1) {
+                if (slotMap[p] >= 0) { lastFilled = p; }
+                Symbol ps = this.Symbols.GetSymbol(this.Symbols.GetParam(cid, p));
+                int pt = this.Types.SubstituteType(ps.TypeId, ownerTpSyms, ownerTpArgs);
+                if (hasExplicitMethodTArgs) {
+                    pt = this.Types.SubstituteType(pt, mtpSyms, methodTypeArgs);
+                }
+                paramTypes.Add(pt);
+            }
+            List<int> orderedArgTypes = new List<int>();
+            for (int p = 0; p <= lastFilled; p = p + 1) {
+                if (slotMap[p] >= 0) {
+                    Symbol ps = this.Symbols.GetSymbol(this.Symbols.GetParam(cid, p));
+                    if (ps.Kind == SymbolKind.Param && (ps.Flags & AstFlags.Out()) != 0 && this.curScope != null) {
+                        this.MarkOutArgAssigned(slotMap[p]);
+                    }
+                    orderedArgTypes.Add(this.CheckExpr(slotMap[p], paramTypes[p]));
+                } else {
+                    orderedArgTypes.Add(paramTypes[p]);
+                }
+            }
+            List<int> effTpSyms = ownerTpSyms;
+            List<int> effTpArgs = ownerTpArgs;
+            if (hasExplicitMethodTArgs) {
+                effTpSyms = this.ConcatLists(ownerTpSyms, mtpSyms);
+                effTpArgs = this.ConcatLists(ownerTpArgs, methodTypeArgs);
+            } else if (this.Symbols.GetTypeParamCount(cid) > 0) {
+                List<int> mSyms = this.Symbols.GetTypeParamList(cid);
+                List<int> inf = this.Symbols.InferMethodTypeArgsForCall(cid, mSyms, orderedArgTypes, ownerTpSyms, ownerTpArgs, this.Types);
+                effTpSyms = this.ConcatLists(ownerTpSyms, mSyms);
+                effTpArgs = this.ConcatLists(ownerTpArgs, inf);
+            }
+            int score = this.Symbols.ScoreCallable(cid, orderedArgTypes, effTpSyms, effTpArgs, this.Types, 0);
+            if (score >= 0) {
+                bestIdx = 0;
+                bestArgTypes = orderedArgTypes;
+                bestParamTypes = paramTypes;
+            }
+        } else {
+            // Multiple candidates match the named labels: evaluate each raw argument once, then score candidates.
+            AstNode callNode = this.Arena.GetNode(callNodeId);
+            Dictionary<int, int> rawTypes = new Dictionary<int, int>();
+            for (int i = 0; i < callNode.ListLen; i = i + 1) {
+                int cId = this.Arena.GetChild(callNodeId, i);
+                AstNode cn = this.Arena.GetNode(cId);
+                int rawId = cn.Kind == AstKind.NamedArg ? cn.A : cId;
+                rawTypes[rawId] = this.CheckExpr(rawId, this.Types.TypeError);
+            }
+            for (int c = 0; c < matchedCands.Count; c = c + 1) {
+                int cid = matchedCands[c];
+                List<int> slotMap = matchedMaps[c];
+                List<int> paramTypes = new List<int>();
+                List<int> mtpSyms = hasExplicitMethodTArgs ? this.Symbols.GetTypeParamList(cid) : null;
+                int lastFilled = -1;
+                for (int p = 0; p < slotMap.Count; p = p + 1) {
+                    if (slotMap[p] >= 0) { lastFilled = p; }
+                    Symbol ps = this.Symbols.GetSymbol(this.Symbols.GetParam(cid, p));
+                    int pt = this.Types.SubstituteType(ps.TypeId, ownerTpSyms, ownerTpArgs);
+                    if (hasExplicitMethodTArgs) {
+                        pt = this.Types.SubstituteType(pt, mtpSyms, methodTypeArgs);
+                    }
+                    paramTypes.Add(pt);
+                }
+                List<int> orderedArgTypes = new List<int>();
+                for (int p = 0; p <= lastFilled; p = p + 1) {
+                    if (slotMap[p] >= 0) {
+                        int rt = this.Types.TypeError;
+                        rawTypes.TryGetValue(slotMap[p], out rt);
+                        orderedArgTypes.Add(rt);
+                    } else {
+                        orderedArgTypes.Add(paramTypes[p]);
+                    }
+                }
+                List<int> effTpSyms = ownerTpSyms;
+                List<int> effTpArgs = ownerTpArgs;
+                if (hasExplicitMethodTArgs) {
+                    effTpSyms = this.ConcatLists(ownerTpSyms, mtpSyms);
+                    effTpArgs = this.ConcatLists(ownerTpArgs, methodTypeArgs);
+                } else if (this.Symbols.GetTypeParamCount(cid) > 0) {
+                    List<int> mSyms = this.Symbols.GetTypeParamList(cid);
+                    List<int> inf = this.Symbols.InferMethodTypeArgsForCall(cid, mSyms, orderedArgTypes, ownerTpSyms, ownerTpArgs, this.Types);
+                    effTpSyms = this.ConcatLists(ownerTpSyms, mSyms);
+                    effTpArgs = this.ConcatLists(ownerTpArgs, inf);
+                }
+                int score = this.Symbols.ScoreCallable(cid, orderedArgTypes, effTpSyms, effTpArgs, this.Types, 0);
+                if (score >= 0 && score < bestScore) {
+                    bestScore = score;
+                    bestIdx = c;
+                    bestArgTypes = orderedArgTypes;
+                    bestParamTypes = paramTypes;
+                }
+            }
+        }
+
+        if (bestIdx < 0) { return false; }
+        int winSym = matchedCands[bestIdx];
+        List<int> winMap = matchedMaps[bestIdx];
+        this.RewriteCallChildrenInOrder(callNodeId, winSym, winMap, bestParamTypes);
+        outResolvedSym = winSym;
+        outOrderedArgTypes = bestArgTypes;
+        return true;
+    }
+
+    private List<int> ConcatLists(List<int> a, List<int> b) {
+        List<int> res = new List<int>();
+        if (a != null) {
+            for (int i = 0; i < a.Count; i = i + 1) { res.Add(a[i]); }
+        }
+        if (b != null) {
+            for (int i = 0; i < b.Count; i = i + 1) { res.Add(b[i]); }
+        }
+        return res;
+    }
+
+    private bool TryCheckNamedMethodCall(
+        int callNodeId,
+        int ownerSymId,
+        int methodNameId,
+        List<int> ownerTpSyms,
+        List<int> ownerTpArgs,
+        List<int> methodTypeArgs,
+        out int outRetType,
+        out List<int> outArgTypes
+    ) {
+        outRetType = this.Types.TypeError;
+        outArgTypes = null;
+        List<int> rawCands = this.Symbols.LookupMembers(ownerSymId, methodNameId);
+        List<int> callCands = new List<int>();
+        for (int i = 0; i < rawCands.Count; i = i + 1) {
+            Symbol cs = this.Symbols.GetSymbol(rawCands[i]);
+            if (cs.Kind == SymbolKind.Method || (cs.Kind == SymbolKind.EnumMember && this.Symbols.GetParamCount(rawCands[i]) > 0)) {
+                callCands.Add(rawCands[i]);
+            }
+        }
+        int resolved = 0;
+        List<int> orderedArgs = null;
+        if (!this.TryResolveNamedCallableCandidates(callNodeId, callCands, ownerTpSyms, ownerTpArgs, methodTypeArgs, out resolved, out orderedArgs)) {
+            return false;
+        }
+        outArgTypes = orderedArgs;
+        Symbol ms = this.Symbols.GetSymbol(resolved);
+        int funcType = this.Types.SubstituteType(ms.TypeId, ownerTpSyms, ownerTpArgs);
+        if (methodTypeArgs != null && methodTypeArgs.Count > 0) {
+            funcType = this.Types.SubstituteType(funcType, this.Symbols.GetTypeParamList(resolved), methodTypeArgs);
+        } else if (this.Symbols.GetTypeParamCount(resolved) > 0) {
+            List<int> mtpSyms = this.Symbols.GetTypeParamList(resolved);
+            List<int> inf = this.Symbols.InferMethodTypeArgsForCall(resolved, mtpSyms, orderedArgs, ownerTpSyms, ownerTpArgs, this.Types);
+            funcType = this.Types.SubstituteType(funcType, mtpSyms, inf);
+        }
+        int retType = this.Types.GetType(funcType).Kind == TypeKind.Func ? this.Types.GetType(funcType).ElemTypeId : this.Types.TypeError;
+        this.RecordNode(callNodeId, retType, resolved);
+        outRetType = retType;
+        return true;
+    }
+
+    private bool TryCheckNamedNewObj(int nodeId, int objType, out int outCtorSym) {
+        outCtorSym = 0;
+        if (this.Types.IsError(objType)) { return false; }
+        SemaType ti = this.Types.GetType(objType);
+        int typeSym = ti.SymId;
+        if (typeSym <= 0) { return false; }
+
+        List<int> ctorCands = new List<int>();
+        int mCount = this.Symbols.GetMemberCount(typeSym);
+        for (int i = 0; i < mCount; i = i + 1) {
+            int mid = this.Symbols.GetMember(typeSym, i);
+            if (this.Symbols.GetSymbol(mid).Kind == SymbolKind.Ctor) {
+                ctorCands.Add(mid);
+            }
+        }
+        List<int> tpSyms = ti.Kind == TypeKind.GenericInst ? this.Symbols.GetTypeParamList(typeSym) : null;
+        List<int> tpArgs = ti.Kind == TypeKind.GenericInst ? this.Types.GetTypeArgs(objType) : null;
+        List<int> orderedArgs = null;
+        return this.TryResolveNamedCallableCandidates(nodeId, ctorCands, tpSyms, tpArgs, null, out outCtorSym, out orderedArgs);
     }
 
     private void CheckObjectInitializer(int initNodeId, int objType) {
@@ -689,5 +1119,30 @@ public partial class TypeChecker {
             return;
         }
         this.CheckExpr(initNodeId, objType);
+    }
+
+    private void CheckConditionType(int condNodeId, int condType, string ctxName) {
+        if (this.Types.IsError(condType) || condType == this.Types.TypeBool) { return; }
+        SourceSpan sp = condNodeId >= 0 ? this.Arena.GetNode(condNodeId).Span : new SourceSpan();
+        if (condType == this.Types.TypeVoid) {
+            this.Diag.Error("S0112", ctxName + " condition cannot have type 'void'", sp);
+        } else {
+            this.Diag.Warning("S0112", ctxName + " condition has non-bool type '" + this.Types.FormatType(condType, this.Symbols, this.Interner) + "'", sp);
+        }
+    }
+
+    private int CheckTryPostfix(int opType, SourceSpan span) {
+        SemaType ti = this.Types.GetType(opType);
+        if (ti.Kind == TypeKind.GenericInst && ti.ArgLen >= 1 && ti.SymId > 0) {
+            string name = this.Interner.Get(this.Symbols.GetSymbol(ti.SymId).NameId);
+            if (name == "Result" || name == "Option") {
+                return this.Types.GetTypeArg(opType, 0);
+            }
+        }
+        if (ti.Kind == TypeKind.Nullable) {
+            return ti.ElemTypeId;
+        }
+        this.Diag.Error("S0116", "operator '?' requires Result<T, E> or Option<T> operand", span);
+        return this.Types.TypeError;
     }
 }
