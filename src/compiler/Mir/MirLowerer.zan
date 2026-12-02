@@ -2068,9 +2068,24 @@ public partial class MirLowerer {
             if (this.TryLowerSimdVecIndexWrite(targetNodeId, valLocal, valType, span)) {
                 return;
             }
-            int arrLocal = this.LowerExpr(target.A);
             int arrType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(target.A));
             SemaType arrTi = this.Sema.Types.GetType(arrType);
+            if (arrTi.Kind == TypeKind.InlineArray) {
+                int arrAddr = this.LowerAddrOf(target.A, this.Sema.Types.MakePtr(arrType), span);
+                int idxLocal = target.ListLen > 0 ? this.LowerExpr(this.Arena.GetChild(targetNodeId, 0)) : this.EmitDefaultValue(this.Sema.Types.TypeI32, span);
+                int elemTy = arrTi.ElemTypeId > 0 ? arrTi.ElemTypeId : valType;
+                int ePtr = this.AllocTemp(this.Sema.Types.MakePtr(elemTy), span);
+                this.Emit(MirInst.MakeIndexAddr(ePtr, this.Sema.Types.MakePtr(elemTy), arrAddr, idxLocal, span));
+                if (this.NeedsArcType(elemTy)) {
+                    this.Emit(MirInst.MakeArcOp(MirOp.Retain, valLocal, elemTy, span));
+                    int oldVal = this.AllocTemp(elemTy, span);
+                    this.Emit(MirInst.MakeLoad(oldVal, elemTy, ePtr, span));
+                    this.Emit(MirInst.MakeArcOp(MirOp.Release, oldVal, elemTy, span));
+                }
+                this.Emit(MirInst.MakeStore(ePtr, valLocal, elemTy, span));
+                return;
+            }
+            int arrLocal = this.LowerExpr(target.A);
             if (arrTi.Rank > 1 || target.ListLen > 1) {
                 this.LowerMultiDimArrayWrite(targetNodeId, arrLocal, valLocal, valType, span);
                 return;
@@ -2124,6 +2139,7 @@ public partial class MirLowerer {
             int inferred = this.InferUncheckedExprType(n.B);
             if (inferred > 0) { exprType = inferred; }
         }
+        exprType = this.Sema.Types.UnwrapRef(exprType);
         int resLocal = this.AllocTemp(exprType, n.Span);
         bool needsArc = this.NeedsArcType(exprType);
 
@@ -2469,6 +2485,16 @@ public partial class MirLowerer {
             }
         }
 
+        // Compile-time constant `InlineArray<N, T>.Length` / `.Count` / `.LongLength` (avoid by-value load).
+        int preTargetType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(n.A));
+        if (preTargetType > 0 && this.Sema.Types.GetType(preTargetType).Kind == TypeKind.InlineArray) {
+            SemaType iaTi = this.Sema.Types.GetType(preTargetType);
+            int resTid = exprType > 0 ? exprType : this.Sema.Types.TypeI32;
+            int iaLen = this.AllocTemp(resTid, n.Span);
+            this.Emit(MirInst.MakeConstInt(iaLen, resTid, (long)(iaTi.Rank > 0 ? iaTi.Rank : 1), n.Span));
+            return iaLen;
+        }
+
         // Built-in ABI properties: Array.Length / String.Length / Nullable.HasValue / Value / Span.Length / IsEmpty,
         // plus unchecked member access fallback (for SwitchExpr / QueryExpr subexpressions).
         int targetLocal = this.LowerExpr(n.A);
@@ -2542,9 +2568,21 @@ public partial class MirLowerer {
         if (vecElem >= 0) {
             return vecElem;
         }
-        int arrLocal = this.LowerExpr(n.A);
         int arrType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(n.A));
         SemaType arrTi = this.Sema.Types.GetType(arrType);
+        if (arrTi.Kind == TypeKind.InlineArray) {
+            int arrAddr = this.LowerAddrOf(n.A, this.Sema.Types.MakePtr(arrType), n.Span);
+            int idxLocal = n.ListLen > 0
+                ? this.LowerExpr(this.Arena.GetChild(nodeId, 0))
+                : this.EmitDefaultValue(this.Sema.Types.TypeI32, n.Span);
+            int elemTy = arrTi.ElemTypeId > 0 ? arrTi.ElemTypeId : exprType;
+            int ePtr = this.AllocTemp(this.Sema.Types.MakePtr(elemTy), n.Span);
+            this.Emit(MirInst.MakeIndexAddr(ePtr, this.Sema.Types.MakePtr(elemTy), arrAddr, idxLocal, n.Span));
+            int dst = this.AllocTemp(elemTy, n.Span);
+            this.Emit(MirInst.MakeLoad(dst, elemTy, ePtr, n.Span));
+            return dst;
+        }
+        int arrLocal = this.LowerExpr(n.A);
         if (arrTi.Rank > 1 || n.ListLen > 1) {
             return this.LowerMultiDimArrayRead(nodeId, arrLocal, exprType);
         }
@@ -2558,6 +2596,11 @@ public partial class MirLowerer {
         AstNode n = this.Arena.GetNode(nodeId);
         int ctorSymId = this.Sema.GetNodeSymbol(nodeId);
         SemaType objTi = this.Sema.Types.GetType(exprType);
+        if (objTi.Kind == TypeKind.InlineArray) {
+            int iaLocal = this.AllocTemp(exprType, n.Span);
+            this.Emit(MirInst.MakeNewObj(iaLocal, exprType, 0, n.Span));
+            return iaLocal;
+        }
 
         int objLocal = this.AllocTemp(exprType, n.Span);
         MirGenericSpec spec = null;

@@ -9423,3 +9423,130 @@ add_custom_command(OUTPUT "${_zanc2_stage2_exe}"
   COMMENT "Self-hosting zanc2 -> zanc2_stage2 and running Stage-2 --check-only gate")
 add_custom_target(zanc2_stage2 DEPENDS "${_zanc2_stage2_exe}")
 
+# ---- Pure-Zan Self-Hosted Runtime Bundle (built by zanc2_stage2 into build/zanc2_rt/) ----
+# Isolated from Stage-0 zanc's runtime objects so Stage-0 -> zanc2 -> zanc2_stage2 -> zanc2_runtime
+# stays strictly acyclic and RuntimeLocator automatically prefers build/zanc2_rt/ for zanc2 builds.
+if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE))
+  set(_zanc2_rt_dir "${CMAKE_BINARY_DIR}/zanc2_rt")
+  set(_zanc2_rt_ext "${CMAKE_C_OUTPUT_EXTENSION}")
+
+  set(_zanc2_rt_s2_core "${_zanc2_rt_dir}/zanc2_zanrt_core${_zanc2_rt_ext}")
+  set(_zanc2_rt_io "${_zanc2_rt_dir}/zanrt_io${_zanc2_rt_ext}")
+  set(_zanc2_rt_io_mt "${_zanc2_rt_dir}/zanrt_io_mt${_zanc2_rt_ext}")
+  set(_zanc2_rt_timer_base "${_zanc2_rt_dir}/zanrt_timer_base${_zanc2_rt_ext}")
+  set(_zanc2_rt_timer_diag "${_zanc2_rt_dir}/zanrt_timer_diag${_zanc2_rt_ext}")
+  set(_zanc2_rt_timer_sched "${_zanc2_rt_dir}/zanrt_timer_sched${_zanc2_rt_ext}")
+  set(_zanc2_rt_timer_gc "${_zanc2_rt_dir}/zanrt_timer_gc${_zanc2_rt_ext}")
+  set(_zanc2_rt_timer_dbl "${_zanc2_rt_dir}/zanrt_timer_dbl${_zanc2_rt_ext}")
+  set(_zanc2_rt_timer_a "${_zanc2_rt_dir}/libzantimer.a")
+  set(_zanc2_rt_crash "${_zanc2_rt_dir}/zanrt_crash${_zanc2_rt_ext}")
+  set(_zanc2_rt_crash_a "${_zanc2_rt_dir}/libzancrash.a")
+  set(_zanc2_rt_mem "${_zanc2_rt_dir}/zanrt_mem${_zanc2_rt_ext}")
+  set(_zanc2_rt_sync "${_zanc2_rt_dir}/zanrt_sync${_zanc2_rt_ext}")
+  set(_zanc2_rt_file "${_zanc2_rt_dir}/zanrt_file${_zanc2_rt_ext}")
+  set(_zanc2_rt_decimal "${_zanc2_rt_dir}/zanrt_decimal${_zanc2_rt_ext}")
+  set(_zanc2_rt_embed "${_zanc2_rt_dir}/zan_embed_api${_zanc2_rt_ext}")
+  set(_zanc2_rt_inflate "${_zanc2_rt_dir}/zan_inflate${_zanc2_rt_ext}")
+  set(_zanc2_rt_co "${_zanc2_rt_dir}/zanrt_co${_zanc2_rt_ext}")
+
+  add_custom_command(OUTPUT "${_zanc2_rt_s2_core}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
+    COMMAND "${_zanc2_stage2_exe}" ${_zanc2_rt_core_srcs} -c -O2 -o "${_zanc2_rt_s2_core}"
+    DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" ${_zanc2_rt_core_srcs}
+    COMMENT "Building Stage-2 pure-Zan Core runtime (zanc2_rt/zanc2_zanrt_core)")
+
+  add_custom_command(OUTPUT "${_zanc2_rt_io}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
+    COMMAND "${_zanc2_stage2_exe}" -c -O2 --no-runtime-checks ${ZAN_RT_IO_ZAN_SRCS} -o "${_zanc2_rt_io}"
+    DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" ${ZAN_RT_IO_ZAN_SRCS}
+    COMMENT "Building Stage-2 pure-Zan IO reactor (zanc2_rt/zanrt_io)")
+
+  add_custom_command(OUTPUT "${_zanc2_rt_io_mt}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
+    COMMAND "${_zanc2_stage2_exe}" -c -O2 --no-runtime-checks -DZAN_CO_DRIVER ${ZAN_RT_IO_ZAN_SRCS} -o "${_zanc2_rt_io_mt}"
+    DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" ${ZAN_RT_IO_ZAN_SRCS}
+    COMMENT "Building Stage-2 pure-Zan M:N scheduler/IO reactor (zanc2_rt/zanrt_io_mt)")
+
+  add_custom_command(
+    OUTPUT "${_zanc2_rt_timer_base}" "${_zanc2_rt_timer_diag}" "${_zanc2_rt_timer_sched}"
+           "${_zanc2_rt_timer_gc}" "${_zanc2_rt_timer_dbl}" "${_zanc2_rt_timer_a}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
+    COMMAND "${_zanc2_stage2_exe}" -c -Os --no-runtime-checks ${ZAN_RT_TIMER_BASE_ZAN_SRCS} -o "${_zanc2_rt_timer_base}"
+    COMMAND "${_zanc2_stage2_exe}" -c -Os --no-runtime-checks ${ZAN_RT_TIMER_DIAG_ZAN_SRCS} -o "${_zanc2_rt_timer_diag}"
+    COMMAND "${_zanc2_stage2_exe}" -c -Os --no-runtime-checks ${ZAN_RT_TIMER_SCHED_ZAN_SRCS} -o "${_zanc2_rt_timer_sched}"
+    COMMAND "${_zanc2_stage2_exe}" -c -Os --no-runtime-checks ${ZAN_RT_TIMER_GC_ZAN_SRCS} -o "${_zanc2_rt_timer_gc}"
+    COMMAND "${_zanc2_stage2_exe}" -c -Os --no-runtime-checks ${ZAN_RT_TIMER_DBL_ZAN_SRC} -o "${_zanc2_rt_timer_dbl}"
+    COMMAND ${CMAKE_COMMAND} -E rm -f "${_zanc2_rt_timer_a}"
+    COMMAND ${CMAKE_AR} rc "${_zanc2_rt_timer_a}"
+            "${_zanc2_rt_timer_gc}" "${_zanc2_rt_timer_sched}" "${_zanc2_rt_timer_diag}"
+            "${_zanc2_rt_timer_base}" "${_zanc2_rt_timer_dbl}"
+    COMMAND ${CMAKE_RANLIB} "${_zanc2_rt_timer_a}"
+    DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" ${ZAN_RT_TIMER_ZAN_SRCS} ${ZAN_RT_TIMER_BRIDGE_SRC} ${ZAN_RT_TIMER_DIAG_BRIDGE_SRC}
+    COMMENT "Building Stage-2 pure-Zan 5-way timer archive (zanc2_rt/libzantimer.a)")
+
+  add_custom_command(OUTPUT "${_zanc2_rt_crash}" "${_zanc2_rt_crash_a}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
+    COMMAND "${_zanc2_stage2_exe}" -c -Os --no-runtime-checks ${ZAN_RT_CRASH_ZAN_SRCS} -o "${_zanc2_rt_crash}"
+    COMMAND ${CMAKE_COMMAND} -E rm -f "${_zanc2_rt_crash_a}"
+    COMMAND ${CMAKE_AR} rc "${_zanc2_rt_crash_a}" "${_zanc2_rt_crash}"
+    COMMAND ${CMAKE_RANLIB} "${_zanc2_rt_crash_a}"
+    DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" ${ZAN_RT_CRASH_ZAN_SRCS}
+    COMMENT "Building Stage-2 pure-Zan crash runtime archive (zanc2_rt/libzancrash.a)")
+
+  add_custom_command(OUTPUT "${_zanc2_rt_mem}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
+    COMMAND "${_zanc2_stage2_exe}" -c -O2 --no-runtime-checks ${ZAN_RT_MEM_ZAN_SRCS} -o "${_zanc2_rt_mem}"
+    DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" ${ZAN_RT_MEM_ZAN_SRCS}
+    COMMENT "Building Stage-2 pure-Zan slab allocator (zanc2_rt/zanrt_mem)")
+
+  add_custom_command(OUTPUT "${_zanc2_rt_sync}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
+    COMMAND "${_zanc2_stage2_exe}" -c -Os --no-runtime-checks ${ZAN_RT_SYNC_ZAN_SRCS} -o "${_zanc2_rt_sync}"
+    DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" ${ZAN_RT_SYNC_ZAN_SRCS}
+    COMMENT "Building Stage-2 pure-Zan sync/shm runtime (zanc2_rt/zanrt_sync)")
+
+  add_custom_command(OUTPUT "${_zanc2_rt_file}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
+    COMMAND "${_zanc2_stage2_exe}" -c -Os --no-runtime-checks ${ZAN_RT_FILE_ZAN_SRCS} -o "${_zanc2_rt_file}"
+    DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" ${ZAN_RT_FILE_ZAN_SRCS}
+    COMMENT "Building Stage-2 pure-Zan file runtime (zanc2_rt/zanrt_file)")
+
+  add_custom_command(OUTPUT "${_zanc2_rt_decimal}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
+    COMMAND "${_zanc2_stage2_exe}" -c -Os --no-runtime-checks "${CMAKE_SOURCE_DIR}/src/runtime/rt_decimal.zan" -o "${_zanc2_rt_decimal}"
+    DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" "${CMAKE_SOURCE_DIR}/src/runtime/rt_decimal.zan"
+    COMMENT "Building Stage-2 pure-Zan decimal runtime (zanc2_rt/zanrt_decimal)")
+
+  add_custom_command(OUTPUT "${_zanc2_rt_embed}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
+    COMMAND "${_zanc2_stage2_exe}" -c -O2 --no-runtime-checks "${CMAKE_SOURCE_DIR}/src/runtime/zan_embed_api.zan" -o "${_zanc2_rt_embed}"
+    DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" "${CMAKE_SOURCE_DIR}/src/runtime/zan_embed_api.zan"
+    COMMENT "Building Stage-2 pure-Zan embed API runtime (zanc2_rt/zan_embed_api)")
+
+  add_custom_command(OUTPUT "${_zanc2_rt_inflate}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
+    COMMAND "${_zanc2_stage2_exe}" -c -O2 --no-runtime-checks "${CMAKE_SOURCE_DIR}/src/runtime/zan_inflate.zan" -o "${_zanc2_rt_inflate}"
+    DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" "${CMAKE_SOURCE_DIR}/src/runtime/zan_inflate.zan"
+    COMMENT "Building Stage-2 pure-Zan inflate runtime (zanc2_rt/zan_inflate)")
+
+  add_custom_command(OUTPUT "${_zanc2_rt_co}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
+    COMMAND "${_zanc2_stage2_exe}" -c -O2 --no-runtime-checks "${CMAKE_SOURCE_DIR}/src/runtime/rt_co.zan" -o "${_zanc2_rt_co}"
+    DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" "${CMAKE_SOURCE_DIR}/src/runtime/rt_co.zan"
+    COMMENT "Building Stage-2 pure-Zan stackless coroutine driver (zanc2_rt/zanrt_co)")
+
+  add_custom_target(zanc2_runtime DEPENDS
+    "${_zanc2_rt_s2_core}"
+    "${_zanc2_rt_io}"
+    "${_zanc2_rt_io_mt}"
+    "${_zanc2_rt_timer_a}"
+    "${_zanc2_rt_crash_a}"
+    "${_zanc2_rt_mem}"
+    "${_zanc2_rt_sync}"
+    "${_zanc2_rt_file}"
+    "${_zanc2_rt_decimal}"
+    "${_zanc2_rt_embed}"
+    "${_zanc2_rt_inflate}"
+    "${_zanc2_rt_co}")
+endif()
+
