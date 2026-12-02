@@ -738,31 +738,40 @@ python3 scripts/zanc2_diff_gate.py --zanc build/zanc.exe --zanc2 build/zanc2.exe
 | 参数 | 取值 / 默认 | 说明 |
 |---|---|---|
 | `-o <path>` | — | 输出文件路径 |
-| `-c` | 关 | 仅生成原生目标文件不链接（等价 `--emit obj`） |
+| `-c`, `--emit-obj` | 关 | 仅生成原生目标文件不链接（等价 `--emit obj`） |
+| `--emit-lib` | 关 | 生成库产物（`.a`/`.lib` 静态库，或当 `-o` 为 `.dll`/`.so`/`.dylib` 时生成共享库） |
 | `--emit <kind>` | `exe` | 产物类型：`exe` \| `obj` \| `ll` \| `bc` \| `lib` \| `dll` |
+| `--entry <file>` | 自动 | 显式指定入口源文件（覆盖目录 `zan.proj` 里的 `entry`） |
 | `--target <alias\|triple>` | 宿主目标 | 交叉编译目标别名或 LLVM triple（如 `win-x64`、`linux-arm64`、`macos-arm64`、`wasm32`） |
 | `--list-targets` | — | 列出全部支持的商用交叉编译目标（`win-x64`/`win-arm64`/`linux-x64`/`linux-x64-musl`/`linux-arm64`/`linux-arm64-musl`/`macos-x64`/`macos-arm64`/`wasm32`/`wasm32-wasi`/`android-arm64`/`ios-arm64`/`ohos-arm64`） |
 | `--cpu <mcpu>` | 目标默认 | 覆盖 LLVM 目标 CPU 型号（如 `generic`、`x86-64-v3`、`apple-m1`） |
 | `--sysroot <dir>` | — | 传递给链接驱动的目标 sysroot 目录 |
-| `--linker <mode>` | `auto` | 链接器驱动模式：`auto` \| `lld` \| `clang` |
+| `--linker <mode>` | `auto` | 链接器驱动模式：`auto`（Windows x64 优先捆绑 `ld.lld` + `mingw/lib`） \| `lld` \| `clang` |
+| `--link-mode <mode>` | `shared` | 原生驱动链接模式：`shared`（链接导入库并在产物旁拷入驱动 DLL / `.bundle` 伴随文件） \| `static`（链接 `static/lib<name>.a` 与 `.libs` 系统库，零 DLL 拷贝） |
 
-#### 优化、调试、资源与链接
+#### 优化、调试、包发现与链接
 | 参数 | 取值 / 默认 | 说明 |
 |---|---|---|
 | `-O0` \| `-O1` \| `-O2` \| `-O3` \| `-Os` | `-O2` | 优化级别（`--publish` 下默认 `-Os`） |
 | `--publish` | 关 | 发布构建（默认 `-Os` + 链接期死代码裁剪） |
-| `--strip` | 关 | 剥离链接产物调试符号 |
+| `--release` | 关 | 发布优化构建（默认 `-O2` + 链接期死代码裁剪 + 关闭调试信息） |
+| `--strip`, `--strip-symbols` | 关 | 剥离链接产物调试符号 |
 | `-g`, `--debug` | 关 | 通过 LLVM DIBuilder 发射 DWARF / CodeView 调试信息 |
+| `-D <SYM>`, `--define <SYM>` | 可重复 | 定义预处理器条件编译符号（支持 `-DFOO` / `-D FOO` / `--define FOO`） |
 | `--embed <path[=alias]>` | 可重复 | 将文件或目录内嵌进可执行文件 |
-| `--subsystem <kind>` | `console` | Windows PE 子系统：`console` \| `windows` |
+| `--subsystem <kind>` | `console` | Windows PE 子系统：`console` \| `windows`（目录含 `zan.proj` 时可读取 `subsystem` 默认值） |
 | `--no-runtime-checks` | 关 | 关闭可选运行时安全检查 |
 | `--unsafe-no-bounds-check` | 关 | 关闭数组越界检查（unsafe，性能关键路径专用） |
-| `--auto-stdlib` | 关 | 自动发现 `stdlib/` 并按规则 18 精确匹配命名空间加载 |
+| `--auto-stdlib` | 关 | 自动发现 `stdlib/`、`.zan-packages/*/src/` 与 `packages/*/src/` 并按规则 18 精确命名空间加载 |
+| `--no-stdlib`, `--no-auto-stdlib` | 关 | 关闭自动 stdlib 与包发现 |
+| `--stdlib-path <dir>` | 自动探测 | 显式指定 stdlib 根目录并启用按需加载 |
+| `--pkg-dir <dir>` | 可重复 | 添加包目录或包容器目录（按规则 18 精确加载） |
+| `--driver-dir <dir>` | 可重复 | 添加原生驱动覆盖搜索目录（优先于自动探测的 `drivers/<rid>/`） |
 | `--search-root <dir>` / `-I <dir>` | 可重复 | 添加精确命名空间搜索根目录 |
-| `-L <dir>` | 可重复 | 同时添加命名空间搜索根目录与原生库搜索目录 |
-| `--link-obj <path>` | 可重复 | 额外链接原生目标文件或归档（`.obj`/`.o`/`.a`/`.lib`） |
-| `-l <lib>` | 可重复 | 链接系统库或原生库 |
-| `--runtime-obj <path>` | 自动探测 | 指定预编译 Zan Core 运行时目标文件（`zanrt_core.obj`） |
+| `-L <dir>`, `--libpath <dir>` | 可重复 | 同时添加命名空间搜索根目录与原生库搜索目录 |
+| `--link-obj <path>`, `--link-input <path>` | 可重复 | 额外链接原生目标文件或归档（`.obj`/`.o`/`.a`/`.lib`） |
+| `-l <lib>`, `--link-lib <lib>` | 可重复 | 链接系统库或原生库 |
+| `--runtime-obj <path>` | 自动探测 | 覆盖自动探测的核心微运行时目标文件（默认自动定位 `zanc2_zanrt_core.obj` 及按需伴随运行库） |
 | `--clang <path>` | 自动探测 | 显式指定 clang / 链接器驱动路径 |
 | `--no-prelude` | 关 | 禁用自动注入最小内置 Core Prelude |
 
@@ -776,7 +785,8 @@ python3 scripts/zanc2_diff_gate.py --zanc build/zanc.exe --zanc2 build/zanc2.exe
 | `--cache-dir <dir>` | — | 在 `<dir>` 启用基于内容哈希的增量目标文件缓存 |
 | `--emit-mir [path]` | — | 导出可读 MIR 反汇编（默认 stdout 或写入 `<path>`） |
 | `--emit-ll <path>` | — | 写出诊断用 LLVM IR 转储 |
-| `--timings` | 关 | 打印各编译阶段耗时与输出二进制大小 |
+| `--timings`, `--time` | 关 | 打印各编译阶段耗时与输出二进制大小 |
 | `--verbose`, `-v` | 关 | 打印编译阶段、加载文件、耗时与完整链接命令行 |
+| `--quiet`, `-q` | 关 | 静默非错误进度输出（驱动拷贝提示等） |
 | `--version` / `--help`, `-h` | — | 打印编译器版本或帮助信息 |
 

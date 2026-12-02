@@ -1,0 +1,708 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Compiler.Base;
+using Zan.Compiler.Mir;
+
+namespace Zan.Compiler.Driver;
+
+/// <summary>
+/// Discovers native drivers under drivers/&lt;rid&gt;/ for [DllImport] libraries referenced
+/// by compiled MIR modules, resolves --link-mode shared (import libs + DLL bundling)
+/// vs --link-mode static (static/lib&lt;name&gt;.a + static/&lt;name&gt;.libs system libraries,
+/// zero DLLs copied), and performs lock-tolerant post-link shared driver bundling.
+/// </summary>
+public class NativeDriverLinker {
+    public List<string> LinkInputs;
+    public List<string> LinkLibDirs;
+    public List<string> LinkLibs;
+    public List<string> SystemLibs;
+    public List<string> FrameworkArgs;
+    public List<string> SharedDriverNames;
+    public List<string> SharedDriverDirs;
+    public bool HasStaticDriverArchives;
+    public int ResolvedDriverCount;
+
+    public NativeDriverLinker() {
+        this.LinkInputs = new List<string>();
+        this.LinkLibDirs = new List<string>();
+        this.LinkLibs = new List<string>();
+        this.SystemLibs = new List<string>();
+        this.FrameworkArgs = new List<string>();
+        this.SharedDriverNames = new List<string>();
+        this.SharedDriverDirs = new List<string>();
+        this.HasStaticDriverArchives = false;
+        this.ResolvedDriverCount = 0;
+    }
+
+    /// <summary>
+    /// Resolves all [DllImport] native drivers referenced in mir across loaded source dirs,
+    /// --driver-dir overrides, package trees, and build directories.
+    /// </summary>
+    public static NativeDriverLinker Resolve(
+        MirModule mir,
+        List<string> sourceFiles,
+        CompileOptions opts,
+        TargetSpec target
+    ) {
+        NativeDriverLinker plan = new NativeDriverLinker();
+        if (mir == null || mir.Funcs == null || mir.Interner == null) {
+            return plan;
+        }
+
+        TargetSpec effTarget = target != null ? target : TargetSpec.Host();
+        if (effTarget.IsWasm) {
+            return plan;
+        }
+
+        List<string> driverNames = new List<string>();
+        HashSet<string> seenDrivers = new HashSet<string>();
+        HashSet<string> seenSysLibs = new HashSet<string>();
+
+        for (int i = 0; i < mir.Funcs.Count; i = i + 1) {
+            MirFunc fn = mir.Funcs[i];
+            if (fn == null || !fn.IsExtern || fn.ExternLibId <= 0) { continue; }
+            string rawLib = mir.Interner.Get(fn.ExternLibId);
+            string normName = NativeDriverLinker.NormalizeDllImportName(rawLib);
+            if (normName.Length == 0) { continue; }
+
+            if (NativeDriverLinker.IsBuiltinOrRuntimeLib(normName)) {
+                continue;
+            }
+            if (NativeDriverLinker.IsSystemLib(normName, effTarget)) {
+                string sysKey = effTarget.IsWindows ? normName.ToLower() : normName;
+                if (seenSysLibs.Add(sysKey)) {
+                    plan.SystemLibs.Add(normName);
+                }
+                continue;
+            }
+
+            string drvKey = effTarget.IsWindows ? normName.ToLower() : normName;
+            if (seenDrivers.Add(drvKey)) {
+                driverNames.Add(normName);
+            }
+        }
+
+        if (driverNames.Count == 0) {
+            return plan;
+        }
+
+        string rid = RuntimeLocator.TargetRid(effTarget);
+        bool wantStatic = opts != null && opts.LinkMode == "static";
+        bool quiet = opts != null && (opts.Quiet || opts.IsStructuredDiag());
+        List<string> driverSearchDirs = NativeDriverLinker.CollectDriverSearchDirs(sourceFiles, opts, rid);
+
+        HashSet<string> seenDirs = new HashSet<string>();
+        HashSet<string> seenInputs = new HashSet<string>();
+        HashSet<string> seenLibs = new HashSet<string>();
+        HashSet<string> resolvedStaticDrivers = new HashSet<string>();
+
+        for (int i = 0; i < driverNames.Count; i = i + 1) {
+            string drv = driverNames[i];
+            string drvDir = NativeDriverLinker.LocateDriverDir(drv, driverSearchDirs, effTarget);
+            if (drvDir.Length == 0) {
+                // Fallback: pass -l<drv> so user -L or system paths can still satisfy it.
+                NativeDriverLinker.AddUnique(plan.LinkLibs, seenLibs, drv, effTarget.IsWindows);
+                continue;
+            }
+
+            plan.ResolvedDriverCount = plan.ResolvedDriverCount + 1;
+            bool linkedStatic = false;
+            if (wantStatic) {
+                linkedStatic = NativeDriverLinker.TryResolveStaticDriver(
+                    drv,
+                    drvDir,
+                    driverSearchDirs,
+                    effTarget,
+                    plan,
+                    seenDirs,
+                    seenInputs,
+                    seenSysLibs,
+                    resolvedStaticDrivers
+                );
+                if (!linkedStatic && !quiet) {
+                    Console.ErrorWriteLine(
+                        "note: no static archive for driver '" + drv +
+                        "' (expected '" + drvDir + "/static/lib" + drv +
+                        ".a'); falling back to shared driver"
+                    );
+                }
+            }
+
+            if (!linkedStatic) {
+                string importLib = NativeDriverLinker.FindSharedLinkInput(drvDir, drv, effTarget);
+                if (importLib.Length > 0) {
+                    NativeDriverLinker.AddUnique(plan.LinkInputs, seenInputs, importLib, effTarget.IsWindows);
+                } else {
+                    NativeDriverLinker.AddUnique(plan.LinkLibs, seenLibs, drv, effTarget.IsWindows);
+                }
+                NativeDriverLinker.AddUnique(plan.LinkLibDirs, seenDirs, drvDir, effTarget.IsWindows);
+                plan.SharedDriverNames.Add(drv);
+                plan.SharedDriverDirs.Add(drvDir);
+            }
+        }
+
+        return plan;
+    }
+
+    /// <summary>
+    /// Copies shared native driver libraries (.dll / .so / .dylib) and .bundle companion
+    /// files beside outputPath after a successful link. Emits warnings (never fails the
+    /// build) if a companion file is locked by another running process.
+    /// </summary>
+    public void BundleSharedDrivers(
+        string outputPath,
+        MirModule mir,
+        List<string> sourceFiles,
+        CompileOptions opts,
+        TargetSpec target
+    ) {
+        if (this.SharedDriverNames.Count == 0) { return; }
+        if (outputPath == null || outputPath.Length == 0) { return; }
+
+        TargetSpec effTarget = target != null ? target : TargetSpec.Host();
+        if (effTarget.IsWasm) { return; }
+
+        string outDir = Path.GetDirectoryName(outputPath);
+        if (outDir == null || outDir.Length == 0) {
+            outDir = ".";
+        } else {
+            outDir = outDir.Replace("\\", "/");
+        }
+
+        bool quiet = opts != null && (opts.Quiet || opts.IsStructuredDiag());
+        string rid = RuntimeLocator.TargetRid(effTarget);
+        List<string> allSearchDirs = NativeDriverLinker.CollectDriverSearchDirs(sourceFiles, opts, rid);
+        HashSet<string> copiedFiles = new HashSet<string>();
+        HashSet<string> visitedDrivers = new HashSet<string>();
+
+        for (int i = 0; i < this.SharedDriverNames.Count; i = i + 1) {
+            this.BundleOneDriver(
+                this.SharedDriverNames[i],
+                this.SharedDriverDirs[i],
+                outDir,
+                mir,
+                allSearchDirs,
+                effTarget,
+                quiet,
+                copiedFiles,
+                visitedDrivers
+            );
+        }
+    }
+
+    private void BundleOneDriver(
+        string drv,
+        string drvDir,
+        string outDir,
+        MirModule mir,
+        List<string> allSearchDirs,
+        TargetSpec target,
+        bool quiet,
+        HashSet<string> copiedFiles,
+        HashSet<string> visitedDrivers
+    ) {
+        string drvKey = target.IsWindows ? drv.ToLower() : drv;
+        if (!visitedDrivers.Add(drvKey)) { return; }
+        if (drvDir == null || drvDir.Length == 0 || !Directory.Exists(drvDir)) { return; }
+
+        List<string> entries = new List<string>();
+        string manifestPath = drvDir + "/" + drv + ".bundle";
+        if (File.Exists(manifestPath)) {
+            NativeDriverLinker.ReadBundleManifest(manifestPath, mir, entries);
+        } else {
+            if (target.IsWindows) {
+                entries.Add(drv + ".dll");
+                entries.Add("lib" + drv + ".dll");
+                List<string> extraDlls = Directory.GetFiles(drvDir, "*.dll", false);
+                for (int k = 0; k < extraDlls.Count; k = k + 1) {
+                    string fn = Path.GetFileName(extraDlls[k]);
+                    if (fn.Length > 0 && !NativeDriverLinker.ListContainsIgnoreCase(entries, fn)) {
+                        entries.Add(fn);
+                    }
+                }
+            } else if (target.IsApple) {
+                entries.Add("lib" + drv + ".dylib");
+            } else {
+                entries.Add("lib" + drv + ".so");
+            }
+        }
+
+        for (int i = 0; i < entries.Count; i = i + 1) {
+            string entry = entries[i];
+            if (entry.StartsWith("@driver/")) {
+                string dep = entry.Substring(8, entry.Length - 8);
+                if (NativeDriverLinker.IsSafeBundleName(dep)) {
+                    string depDir = NativeDriverLinker.LocateDriverDir(dep, allSearchDirs, target);
+                    if (depDir.Length > 0) {
+                        this.BundleOneDriver(dep, depDir, outDir, mir, allSearchDirs, target, quiet, copiedFiles, visitedDrivers);
+                    }
+                }
+                continue;
+            }
+
+            if (!NativeDriverLinker.IsSafeBundleName(entry)) { continue; }
+            string src = drvDir + "/" + entry;
+            if (!File.Exists(src)) { continue; }
+
+            string dst = outDir == "." ? entry : (outDir + "/" + entry);
+            string dstKey = NativeDriverLinker.CanonicalKey(dst);
+            if (!copiedFiles.Add(dstKey)) { continue; }
+
+            if (NativeDriverLinker.CanonicalKey(src) == dstKey) {
+                continue;
+            }
+
+            string copyErr = "";
+            if (NativeDriverLinker.TryCopyDriverFile(src, dst, out copyErr)) {
+                if (!quiet) {
+                    Console.WriteLine("  bundled driver '" + drv + "' -> " + entry);
+                }
+            } else {
+                Console.ErrorWriteLine(
+                    "warning: failed to copy driver '" + drv + "' file '" +
+                    src + "' -> '" + dst + "' (" + copyErr +
+                    "; target may be locked by another running process)"
+                );
+            }
+        }
+    }
+
+    private static bool TryCopyDriverFile(string src, string dst, out string err) {
+        err = "";
+        try {
+            File.Copy(src, dst);
+            if (!File.Exists(dst)) {
+                err = "destination file was not created";
+                return false;
+            }
+            return true;
+        } catch (Exception ex) {
+            err = (ex != null && ex.Message != null && ex.Message.Length > 0)
+                ? ex.Message
+                : "copy failed";
+            return false;
+        }
+    }
+
+    private static void ReadBundleManifest(string manifestPath, MirModule mir, List<string> outEntries) {
+        string text = File.ReadAllText(manifestPath);
+        if (text == null || text.Length == 0) { return; }
+
+        int start = 0;
+        for (int i = 0; i <= text.Length; i = i + 1) {
+            if (i < text.Length && (text[i] & 255) != 10) { continue; }
+            string line = text.Substring(start, i - start).Trim();
+            start = i + 1;
+            if (line.Length == 0 || line.StartsWith("#")) { continue; }
+
+            int hashPos = line.IndexOf("#");
+            if (hashPos >= 0) {
+                line = line.Substring(0, hashPos).Trim();
+            }
+            if (line.Length == 0) { continue; }
+
+            string condPrefix = "";
+            int ifPos = line.IndexOf(" if ");
+            if (ifPos > 0) {
+                condPrefix = line.Substring(ifPos + 4, line.Length - ifPos - 4).Trim();
+                line = line.Substring(0, ifPos).Trim();
+            }
+            if (line.Length == 0) { continue; }
+            if (condPrefix.Length > 0 && !NativeDriverLinker.MirUsesSymbolPrefix(mir, condPrefix)) {
+                continue;
+            }
+            outEntries.Add(line);
+        }
+    }
+
+    private static bool MirUsesSymbolPrefix(MirModule mir, string prefix) {
+        if (mir == null || mir.Funcs == null || mir.Interner == null || prefix.Length == 0) {
+            return false;
+        }
+        for (int i = 0; i < mir.Funcs.Count; i = i + 1) {
+            MirFunc fn = mir.Funcs[i];
+            if (fn == null) { continue; }
+            if (fn.NameId > 0) {
+                string n = mir.Interner.Get(fn.NameId);
+                if (n != null && (n.StartsWith(prefix) || n.Contains("." + prefix) || n.Contains(prefix))) {
+                    return true;
+                }
+            }
+            if (fn.ExternSymbolId > 0) {
+                string es = mir.Interner.Get(fn.ExternSymbolId);
+                if (es != null && es.StartsWith(prefix)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool TryResolveStaticDriver(
+        string drv,
+        string drvDir,
+        List<string> driverSearchDirs,
+        TargetSpec target,
+        NativeDriverLinker plan,
+        HashSet<string> seenDirs,
+        HashSet<string> seenInputs,
+        HashSet<string> seenSysLibs,
+        HashSet<string> resolvedStaticDrivers
+    ) {
+        string staticArchive = NativeDriverLinker.FindStaticArchive(drvDir, drv, target);
+        if (staticArchive.Length == 0) { return false; }
+
+        string key = target.IsWindows ? drv.ToLower() : drv;
+        if (!resolvedStaticDrivers.Add(key)) { return true; }
+
+        plan.HasStaticDriverArchives = true;
+        NativeDriverLinker.AddUnique(plan.LinkInputs, seenInputs, staticArchive, target.IsWindows);
+        NativeDriverLinker.AddUnique(plan.LinkLibDirs, seenDirs, drvDir + "/static", target.IsWindows);
+
+        string libsManifest = drvDir + "/static/" + drv + ".libs";
+        NativeDriverLinker.ParseStaticLibsManifest(
+            libsManifest,
+            driverSearchDirs,
+            target,
+            plan,
+            seenDirs,
+            seenInputs,
+            seenSysLibs,
+            resolvedStaticDrivers
+        );
+        return true;
+    }
+
+    private static void ParseStaticLibsManifest(
+        string manifestPath,
+        List<string> driverSearchDirs,
+        TargetSpec target,
+        NativeDriverLinker plan,
+        HashSet<string> seenDirs,
+        HashSet<string> seenInputs,
+        HashSet<string> seenSysLibs,
+        HashSet<string> resolvedStaticDrivers
+    ) {
+        if (!File.Exists(manifestPath)) { return; }
+        string text = File.ReadAllText(manifestPath);
+        if (text == null || text.Length == 0) { return; }
+
+        int start = 0;
+        for (int i = 0; i <= text.Length; i = i + 1) {
+            if (i < text.Length && (text[i] & 255) != 10) { continue; }
+            string line = text.Substring(start, i - start).Trim();
+            start = i + 1;
+            if (line.Length == 0 || line.StartsWith("#")) { continue; }
+
+            int hashPos = line.IndexOf("#");
+            if (hashPos >= 0) {
+                line = line.Substring(0, hashPos).Trim();
+            }
+            if (line.Length == 0) { continue; }
+
+            List<string> tokens = NativeDriverLinker.SplitWhitespace(line);
+            for (int t = 0; t < tokens.Count; t = t + 1) {
+                string tok = tokens[t];
+                if (tok.StartsWith("@framework/")) {
+                    if (!target.IsApple) { continue; }
+                    string fw = tok.Substring(11, tok.Length - 11);
+                    if (NativeDriverLinker.IsSafeBundleName(fw) && !fw.StartsWith("-")) {
+                        plan.FrameworkArgs.Add("-framework");
+                        plan.FrameworkArgs.Add(fw);
+                    }
+                    continue;
+                }
+
+                string libName = tok.StartsWith("-l") ? tok.Substring(2, tok.Length - 2) : tok;
+                if (!NativeDriverLinker.IsSafeBundleName(libName) || libName.StartsWith("-")) {
+                    continue;
+                }
+
+                // If a .libs entry names another Zan driver (e.g. zan_game.libs -> zan_gui, zan_image),
+                // resolve its static archive transitively instead of emitting a bare -l flag.
+                string depDir = NativeDriverLinker.LocateDriverDir(libName, driverSearchDirs, target);
+                if (depDir.Length > 0 &&
+                    NativeDriverLinker.TryResolveStaticDriver(
+                        libName,
+                        depDir,
+                        driverSearchDirs,
+                        target,
+                        plan,
+                        seenDirs,
+                        seenInputs,
+                        seenSysLibs,
+                        resolvedStaticDrivers
+                    )) {
+                    continue;
+                }
+
+                NativeDriverLinker.AddUnique(plan.SystemLibs, seenSysLibs, libName, target.IsWindows);
+            }
+        }
+    }
+
+    private static List<string> CollectDriverSearchDirs(
+        List<string> sourceFiles,
+        CompileOptions opts,
+        string rid
+    ) {
+        List<string> dirs = new List<string>();
+        HashSet<string> seen = new HashSet<string>();
+
+        // 1. Explicit --driver-dir overrides (highest priority)
+        if (opts != null && opts.DriverDirs != null) {
+            for (int i = 0; i < opts.DriverDirs.Count; i = i + 1) {
+                string d = opts.DriverDirs[i];
+                NativeDriverLinker.AddDirIfExists(d, seen, dirs);
+                NativeDriverLinker.AddDirIfExists(d + "/" + rid, seen, dirs);
+                NativeDriverLinker.AddDirIfExists(d + "/drivers/" + rid, seen, dirs);
+            }
+        }
+
+        // 2. Loaded source file directories and their immediate ancestor dirs
+        if (sourceFiles != null) {
+            for (int i = 0; i < sourceFiles.Count; i = i + 1) {
+                string cur = Path.GetDirectoryName(sourceFiles[i]);
+                for (int up = 0; up < 4 && cur != null && cur.Length > 0; up = up + 1) {
+                    string clean = NativeDriverLinker.TrimTrailingSlash(cur.Replace("\\", "/"));
+                    NativeDriverLinker.AddDirIfExists(clean + "/drivers/" + rid, seen, dirs);
+                    string parent = Path.GetDirectoryName(clean);
+                    if (parent == null || parent.Length == 0 || parent == clean) { break; }
+                    cur = parent;
+                }
+            }
+        }
+
+        // 3. Explicit --pkg-dir and discovered package containers + stdlib
+        List<string> trees = new List<string>();
+        HashSet<string> seenTrees = new HashSet<string>();
+        if (opts != null && opts.PkgDirs != null) {
+            for (int i = 0; i < opts.PkgDirs.Count; i = i + 1) {
+                NativeDriverLinker.AddDirIfExists(opts.PkgDirs[i], seenTrees, trees);
+            }
+        }
+        List<string> pkgContainers = PackageDiscovery.FindPackageContainers(sourceFiles);
+        for (int i = 0; i < pkgContainers.Count; i = i + 1) {
+            NativeDriverLinker.AddDirIfExists(pkgContainers[i], seenTrees, trees);
+        }
+        string stdlibDir = PackageDiscovery.FindStdlibDir();
+        if (stdlibDir.Length > 0) {
+            NativeDriverLinker.AddDirIfExists(stdlibDir, seenTrees, trees);
+        }
+
+        for (int i = 0; i < trees.Count; i = i + 1) {
+            NativeDriverLinker.ScanDriversDirsUnder(trees[i], rid, 0, seen, dirs);
+        }
+
+        // 4. Exe dir and build/ fallback
+        string procPath = Environment.ProcessPath;
+        if (procPath != null && procPath.Length > 0) {
+            string ed = Path.GetDirectoryName(procPath);
+            if (ed != null && ed.Length > 0) {
+                string cleanEd = ed.Replace("\\", "/");
+                NativeDriverLinker.AddDirIfExists(cleanEd, seen, dirs);
+                NativeDriverLinker.AddDirIfExists(cleanEd + "/../build", seen, dirs);
+                NativeDriverLinker.AddDirIfExists(cleanEd + "/../../build", seen, dirs);
+            }
+        }
+        NativeDriverLinker.AddDirIfExists("build", seen, dirs);
+        return dirs;
+    }
+
+    private static void ScanDriversDirsUnder(
+        string rootDir,
+        string rid,
+        int depth,
+        HashSet<string> seen,
+        List<string> outDirs
+    ) {
+        if (depth > 7 || rootDir == null || rootDir.Length == 0 || !Directory.Exists(rootDir)) {
+            return;
+        }
+        string direct = rootDir + "/drivers/" + rid;
+        if (Directory.Exists(direct)) {
+            NativeDriverLinker.AddDirIfExists(direct, seen, outDirs);
+        }
+
+        List<string> subs = Directory.GetDirectories(rootDir, "*", false);
+        for (int i = 0; i < subs.Count; i = i + 1) {
+            string sub = subs[i].Replace("\\", "/");
+            string name = Path.GetFileName(sub);
+            if (name.Length == 0 || name.StartsWith(".") || name == "drivers" || name == "static" ||
+                name == "build" || name == "tests" || name == "docs") {
+                continue;
+            }
+            NativeDriverLinker.ScanDriversDirsUnder(sub, rid, depth + 1, seen, outDirs);
+        }
+    }
+
+    private static string LocateDriverDir(string drv, List<string> searchDirs, TargetSpec target) {
+        for (int i = 0; i < searchDirs.Count; i = i + 1) {
+            string d = searchDirs[i];
+            if (NativeDriverLinker.DriverDirProvides(d, drv, target)) {
+                return d;
+            }
+        }
+        return "";
+    }
+
+    private static bool DriverDirProvides(string dir, string drv, TargetSpec target) {
+        if (File.Exists(dir + "/" + drv + ".bundle")) { return true; }
+        if (File.Exists(dir + "/static/lib" + drv + ".a")) { return true; }
+        if (target.IsWindows) {
+            return File.Exists(dir + "/lib" + drv + ".dll.a") ||
+                   File.Exists(dir + "/" + drv + ".lib") ||
+                   File.Exists(dir + "/" + drv + ".dll") ||
+                   File.Exists(dir + "/lib" + drv + ".dll") ||
+                   File.Exists(dir + "/static/" + drv + ".lib");
+        }
+        if (target.IsApple) {
+            return File.Exists(dir + "/lib" + drv + ".dylib") ||
+                   File.Exists(dir + "/lib" + drv + ".a");
+        }
+        return File.Exists(dir + "/lib" + drv + ".so") ||
+               File.Exists(dir + "/lib" + drv + ".a");
+    }
+
+    private static string FindStaticArchive(string drvDir, string drv, TargetSpec target) {
+        string aPath = drvDir + "/static/lib" + drv + ".a";
+        if (File.Exists(aPath)) { return aPath; }
+        if (target.IsWindows) {
+            string libPath = drvDir + "/static/" + drv + ".lib";
+            if (File.Exists(libPath)) { return libPath; }
+        }
+        return "";
+    }
+
+    private static string FindSharedLinkInput(string drvDir, string drv, TargetSpec target) {
+        if (target.IsWindows) {
+            string dlla = drvDir + "/lib" + drv + ".dll.a";
+            if (File.Exists(dlla)) { return dlla; }
+            string wlib = drvDir + "/" + drv + ".lib";
+            if (File.Exists(wlib)) { return wlib; }
+            string ar = drvDir + "/lib" + drv + ".a";
+            if (File.Exists(ar)) { return ar; }
+            return "";
+        }
+        if (target.IsApple) {
+            string dylib = drvDir + "/lib" + drv + ".dylib";
+            if (File.Exists(dylib)) { return dylib; }
+            return "";
+        }
+        string so = drvDir + "/lib" + drv + ".so";
+        if (File.Exists(so)) { return so; }
+        return "";
+    }
+
+    private static string NormalizeDllImportName(string raw) {
+        if (raw == null) { return ""; }
+        string s = raw.Trim();
+        if (s.Length == 0) { return ""; }
+        string low = s.ToLower();
+        if (low.EndsWith(".dll")) { s = s.Substring(0, s.Length - 4); }
+        else if (low.EndsWith(".dylib")) { s = s.Substring(0, s.Length - 6); }
+        else if (low.EndsWith(".so")) { s = s.Substring(0, s.Length - 3); }
+        else if (low.EndsWith(".lib")) { s = s.Substring(0, s.Length - 4); }
+        else if (low.EndsWith(".a")) { s = s.Substring(0, s.Length - 2); }
+        if (s.Length > 3 && s.Substring(0, 3).ToLower() == "lib") {
+            s = s.Substring(3, s.Length - 3);
+        }
+        return s;
+    }
+
+    private static bool IsBuiltinOrRuntimeLib(string name) {
+        string low = name.ToLower();
+        return low == "crt" || low == "msvcrt" || low == "ucrtbase" || low == "c" ||
+               low == "m" || low == "dl" || low == "pthread" ||
+               low == "zanrt_core" || low.StartsWith("zanrt_");
+    }
+
+    private static bool IsSystemLib(string name, TargetSpec target) {
+        string low = name.ToLower();
+        if (target.IsWindows) {
+            return low == "kernel32" || low == "user32" || low == "gdi32" ||
+                   low == "shell32" || low == "advapi32" || low == "ole32" ||
+                   low == "oleaut32" || low == "ws2_32" || low == "bcrypt" ||
+                   low == "ntdll" || low == "winmm" || low == "dwmapi" ||
+                   low == "imm32" || low == "shcore" || low == "rpcrt4" ||
+                   low == "version" || low == "opengl32" || low == "comdlg32" ||
+                   low == "comctl32" || low == "crypt32" || low == "secur32" ||
+                   low == "iphlpapi" || low == "psapi" || low == "dbghelp" ||
+                   low == "d2d1" || low == "dwrite" || low == "d3d11" || low == "dxgi" ||
+                   low == "uxtheme" || low == "winhttp" || low == "wininet";
+        }
+        return low == "rt" || low == "util" || low == "resolv";
+    }
+
+    private static bool IsSafeBundleName(string name) {
+        if (name == null || name.Length == 0 || name == "." || name == "..") { return false; }
+        for (int i = 0; i < name.Length; i = i + 1) {
+            int c = name[i] & 255;
+            bool ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) ||
+                      (c >= 48 && c <= 57) || c == 46 || c == 95 || c == 45 || c == 43;
+            if (!ok) { return false; }
+        }
+        return true;
+    }
+
+    private static List<string> SplitWhitespace(string line) {
+        List<string> outTokens = new List<string>();
+        int start = -1;
+        for (int i = 0; i <= line.Length; i = i + 1) {
+            bool ws = (i == line.Length) ||
+                      (line[i] & 255) == 32 || (line[i] & 255) == 9 ||
+                      (line[i] & 255) == 13 || (line[i] & 255) == 10;
+            if (ws) {
+                if (start >= 0) {
+                    outTokens.Add(line.Substring(start, i - start));
+                    start = -1;
+                }
+            } else if (start < 0) {
+                start = i;
+            }
+        }
+        return outTokens;
+    }
+
+    private static bool ListContainsIgnoreCase(List<string> list, string val) {
+        string low = val.ToLower();
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i].ToLower() == low) { return true; }
+        }
+        return false;
+    }
+
+    private static void AddDirIfExists(string rawDir, HashSet<string> seen, List<string> outDirs) {
+        if (rawDir == null || rawDir.Length == 0 || !Directory.Exists(rawDir)) { return; }
+        string clean = NativeDriverLinker.TrimTrailingSlash(Path.GetFullPath(rawDir).Replace("\\", "/"));
+        string key = OperatingSystem.IsWindows() ? clean.ToLower() : clean;
+        if (seen.Add(key)) {
+            outDirs.Add(clean);
+        }
+    }
+
+    private static void AddUnique(List<string> list, HashSet<string> seen, string val, bool caseInsensitive) {
+        if (val == null || val.Length == 0) { return; }
+        string key = caseInsensitive ? val.ToLower() : val;
+        if (seen.Add(key)) {
+            list.Add(val);
+        }
+    }
+
+    private static string CanonicalKey(string path) {
+        if (path == null || path.Length == 0) { return ""; }
+        string full = Path.GetFullPath(path).Replace("\\", "/");
+        return OperatingSystem.IsWindows() ? full.ToLower() : full;
+    }
+
+    private static string TrimTrailingSlash(string path) {
+        if (path == null || path.Length <= 1) { return path != null ? path : ""; }
+        int end = path.Length;
+        while (end > 1 && (path[end - 1] & 255) == 47) {
+            if (end == 3 && (path[1] & 255) == 58) { break; }
+            end = end - 1;
+        }
+        return end == path.Length ? path : path.Substring(0, end);
+    }
+}
