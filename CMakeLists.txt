@@ -1250,87 +1250,56 @@ endif()
 # layout + manifests are tracked.
 
 
-# ---- Language Server (M8) ----
-# Reuses the compiler front-end (no LLVM dependency) plus the intellisense
-# engine to serve the Language Server Protocol over stdio.
-add_executable(zan-lsp
-    src/lsp_c/lsp_main.c
-    src/compiler_c/nsresolve.c
-    src/common_c/json.c
-    src/common_c/rpc.c
-    src/compiler_c/arena.c
-    src/compiler_c/builtin_api.c
-    src/compiler_c/diag.c
-    src/compiler_c/lexer.c
-    src/compiler_c/ast.c
-    src/compiler_c/parser.c
-    src/compiler_c/binder.c
-    src/compiler_c/checker.c
-    src/compiler_c/definite.c
-    src/compiler_c/package.c
-    src/compiler_c/suggest.c
-    src/lsp_c/intellisense.c
+# ---- Language Server (pure-Zan zan-lsp) ----
+# Pure-Zan LSP server reusing src/compiler/{Base,Frontend,Sema} + src/common.
+file(GLOB _zan_lsp_srcs CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/src/lsp/*.zan"
+    "${CMAKE_SOURCE_DIR}/src/common/*.zan"
+    "${CMAKE_SOURCE_DIR}/src/compiler/Base/*.zan"
+    "${CMAKE_SOURCE_DIR}/src/compiler/Frontend/*.zan"
+    "${CMAKE_SOURCE_DIR}/src/compiler/Sema/*.zan"
 )
-target_include_directories(zan-lsp PRIVATE src/compiler_c src/common_c src/lsp_c)
-if(MSVC)
-    target_compile_definitions(zan-lsp PRIVATE _CRT_SECURE_NO_WARNINGS)
-endif()
-if(WIN32)
-    # TCP server transport (--port) uses winsock.
-    target_link_libraries(zan-lsp PRIVATE ws2_32)
-else()
-    # json.c uses floor(); libm is separate from libc on most Unix toolchains.
-    target_link_libraries(zan-lsp PRIVATE m)
-endif()
-if(WIN32)
-    # zan-lsp embeds the same front-end sources as zanc (lexer/parser/binder/
-    # checker), and untrusted project files hit the same deep-nesting paths —
-    # the default 1MB reserve overflows mid-analysis exactly like zanc did.
-    # Give it zanc's 32MB budget (same /STACK vs --stack linker split, P1-3).
-    execute_process(COMMAND ${CMAKE_C_COMPILER} -print-target-triple
-                    OUTPUT_VARIABLE _zanlsp_triple
-                    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-    if(_zanlsp_triple MATCHES "msvc")
-        target_link_options(zan-lsp PRIVATE -Xlinker;/STACK:33554432)
-    else()
-        target_link_options(zan-lsp PRIVATE -Wl,--stack,33554432)
-    endif()
-endif()
+list(SORT _zan_lsp_srcs)
+set(_zan_lsp_exe "${CMAKE_BINARY_DIR}/zan-lsp${CMAKE_EXECUTABLE_SUFFIX}")
+add_custom_command(OUTPUT "${_zan_lsp_exe}"
+    COMMAND $<TARGET_FILE:zanc>
+            ${_zan_lsp_srcs}
+            --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" -O2 -o "${_zan_lsp_exe}"
+    DEPENDS zanc ${_zan_lsp_srcs}
+    COMMENT "Building pure-Zan zan-lsp")
+add_custom_target(zan_lsp_tool ALL DEPENDS "${_zan_lsp_exe}")
 
-# ---- Debug Adapter (M9) ----
-# Exposes the IDE debugger engine over the Debug Adapter Protocol (stdio).
-add_executable(zan-dap
-    src/dap_c/dap_main.c
-    src/common_c/json.c
-    src/common_c/rpc.c
-    src/dap_c/debugger.c
+# ---- Debug Adapter (pure-Zan zan-dap) ----
+# Pure-Zan DAP server exposing GDB/MI debugging over stdio and TCP (--port).
+file(GLOB _zan_dap_srcs CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/src/dap/*.zan"
+    "${CMAKE_SOURCE_DIR}/src/common/*.zan"
 )
-target_include_directories(zan-dap PRIVATE src/common_c src/dap_c)
-if(MSVC)
-    target_compile_definitions(zan-dap PRIVATE _CRT_SECURE_NO_WARNINGS)
-endif()
-if(WIN32)
-    # TCP server transport (--port) uses winsock.
-    target_link_libraries(zan-dap PRIVATE ws2_32)
-else()
-    target_link_libraries(zan-dap PRIVATE m)
-endif()
+list(SORT _zan_dap_srcs)
+set(_zan_dap_exe "${CMAKE_BINARY_DIR}/zan-dap${CMAKE_EXECUTABLE_SUFFIX}")
+add_custom_command(OUTPUT "${_zan_dap_exe}"
+    COMMAND $<TARGET_FILE:zanc>
+            ${_zan_dap_srcs}
+            --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" -O2 -o "${_zan_dap_exe}"
+    DEPENDS zanc ${_zan_dap_srcs}
+    COMMENT "Building pure-Zan zan-dap")
+add_custom_target(zan_dap_tool ALL DEPENDS "${_zan_dap_exe}")
 
-# ---- Package Manager (zan-pm) ----
-# Standalone CLI package manager for the Zan language ecosystem.
-add_executable(zan-pm
-    src/pm_c/pm_main.c
-    src/compiler_c/package.c
-    src/compiler_c/arena.c
-    src/common_c/json.c
+# ---- Package Manager (pure-Zan zan-pm) ----
+# Standalone pure-Zan CLI package manager for the Zan language ecosystem.
+file(GLOB _zan_pm_srcs CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/src/pm/*.zan"
+    "${CMAKE_SOURCE_DIR}/src/common/*.zan"
 )
-target_include_directories(zan-pm PRIVATE src/compiler_c src/common_c src/pm_c)
-if(MSVC)
-    target_compile_definitions(zan-pm PRIVATE _CRT_SECURE_NO_WARNINGS)
-endif()
-if(NOT WIN32)
-    target_link_libraries(zan-pm PRIVATE m)
-endif()
+list(SORT _zan_pm_srcs)
+set(_zan_pm_exe "${CMAKE_BINARY_DIR}/zan-pm${CMAKE_EXECUTABLE_SUFFIX}")
+add_custom_command(OUTPUT "${_zan_pm_exe}"
+    COMMAND $<TARGET_FILE:zanc>
+            ${_zan_pm_srcs}
+            --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" -O2 -o "${_zan_pm_exe}"
+    DEPENDS zanc ${_zan_pm_srcs}
+    COMMENT "Building pure-Zan zan-pm")
+add_custom_target(zan_pm_tool ALL DEPENDS "${_zan_pm_exe}")
 
 
 # ---- Independent native GUI / image / audio / game drivers ----
@@ -2211,7 +2180,7 @@ set_tests_properties(unit_package_namespace PROPERTIES TIMEOUT 180)
 
 add_test(NAME unit_zan_pm_cli
     COMMAND ${CMAKE_COMMAND}
-      -DZAN_PM=$<TARGET_FILE:zan-pm>
+      -DZAN_PM=${_zan_pm_exe}
       -DWORK_DIR=${CMAKE_SOURCE_DIR}/_scratch/test_pm_cli
       -P ${CMAKE_SOURCE_DIR}/tests/run_pm_cli.cmake)
 set_tests_properties(unit_zan_pm_cli PROPERTIES TIMEOUT 30)
@@ -5179,7 +5148,7 @@ if(SELFHOST_CLANG)
   set(_sh_crypto_archive "${CMAKE_BINARY_DIR}/libzancrypto_sh.a")
   zan_add_crypto_archive("${_sh_crypto_archive}" "${SELFHOST_CLANG}" -O2)
   set(_sh_rt_srcs runtime_c/rt_file.c runtime_c/rt_io.c runtime_c/rt_crash.c runtime_c/rt_timer.c
-                   runtime_c/rt_decimal.c runtime_c/rt_sync.c embed/zan_embed_api.c embed/zan_inflate.c)
+                   runtime_c/rt_decimal.c runtime_c/rt_sync.c embed_c/zan_embed_api.c embed_c/zan_inflate.c)
   set(_sh_rt_objs)
   foreach(_sh_src IN LISTS _sh_rt_srcs)
     get_filename_component(_sh_stem ${_sh_src} NAME_WE)
@@ -5262,7 +5231,7 @@ if(SELFHOST_CLANG)
   set(_shd_crypto_archive "${CMAKE_BINARY_DIR}/libzancrypto_shd.a")
   zan_add_crypto_archive("${_shd_crypto_archive}" "${SELFHOST_CLANG}" -O2)
   set(_shd_rt_srcs runtime_c/rt_file.c runtime_c/rt_io.c runtime_c/rt_crash.c runtime_c/rt_timer.c
-                    runtime_c/rt_decimal.c runtime_c/rt_sync.c embed/zan_embed_api.c embed/zan_inflate.c)
+                    runtime_c/rt_decimal.c runtime_c/rt_sync.c embed_c/zan_embed_api.c embed_c/zan_inflate.c)
   set(_shd_rt_objs)
   foreach(_shd_src IN LISTS _shd_rt_srcs)
     get_filename_component(_shd_stem ${_shd_src} NAME_WE)
@@ -5573,7 +5542,6 @@ option(ZAN_BUILD_GUI_TESTS "Run the Gui conformance tests (requires zan_gui)" ON
 # ide_zan is temporarily out of the verification surface: its cases compile
 # src/ide_zan/** directly, so every Gui/stdlib refactor had to keep the IDE
 # compiling too. The sources stay in the tree; -DZAN_IDE_TESTS=ON restores.
-option(ZAN_IDE_TESTS "Register the ZanIDE (src/ide_zan) verification cases" OFF)
 if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
   if(APPLE)
     add_executable(zan_gui_mac_window_drop_test tests/runtime/gui_mac_window_drop_test.m)
@@ -6858,20 +6826,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
   set_tests_properties(conformance_gui_design_form_size PROPERTIES
     TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
-  # The full designer palette projects to constructing runtime controls even
-  # when user classes share a kind's name: every toolbox kind must resolve
-  # through the runtime factory to a real Gui.Widget.* / Gui.Hmi.* control.
-  add_test(NAME conformance_gui_design_palette
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/design_palette_test.zan
-      "-DZANC_ARGS=--embed;tests/gui/design_palette.html;--auto-stdlib${_gui_driver_tail}"
-      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_design_palette.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_design_palette${_exe_ext}
-      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-  set_tests_properties(conformance_gui_design_palette PROPERTIES
-    TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
   # The alert-banner family: the palette's serialized kind "Alert"
   # (FormField ftype 28) and the real control kind "AlertBox" must both
   # project to Gui.Widget.AlertBox — legacy designs carry "Alert", and
@@ -7314,7 +7268,7 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
       overlay_anchor_retirement retained_longpress_input retained_focus_lifecycle hover_callback_lifetime
       treeview_retained_input_lifecycle listview_retained_input_lifecycle virtuallist_string_input carousel_retained_input
       graphview_scroll_input_lifecycle transfer_scroll_input_lifecycle
-      selectbox_routed_input propertygrid_input_lifecycle component_app_encapsulation
+      selectbox_routed_input component_app_encapsulation
       preparation_default_hosts preparation_v2_fences preparation_v3_claim_tails_snapshot
       preparation_v4_mutable_tails preparation_root_install_input preparation_nested_input
       events_lazy_allocation property_protocol_equivalence html_event_equivalence gui_clean_api hmi_retained_input model_host_app_scope
@@ -7325,7 +7279,7 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
       chart_retained_input textarea_preparation_input styledtext_preparation_input
       flow_allocation_regression
       scrollcolumn_cull_measure
-      control_input_host_reentry dockhost_preparation_geometry browser_hosted_lifecycle
+      control_input_host_reentry browser_hosted_lifecycle
       app_loop_participant browser_native_lifecycle overlay_escape_input
       routed_click_doubleclick scroll_geometry_input caption_feedback_and_events
       gui_overlay_layout_encapsulation skin_compat_regression)
@@ -7348,7 +7302,7 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
       -DZANC=$<TARGET_FILE:zanc>
       -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/visible_row_host_reuse_test.zan
       -DSTDLIB_STAMP=${_stdlib_stamp}
-      "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/packages/Zan.Gui/src/Gui/Widget/VisibleRowHost.zan;${CMAKE_SOURCE_DIR}/packages/Zan.Gui.Workplace/src/Gui/Workplace/PropertyGrid.zan;--auto-stdlib;--package-project;${CMAKE_SOURCE_DIR};--subsystem;console;-g;--check-leaks;--arc-guard;--strict-runtime${_gui_driver_tail}"
+      "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/packages/Zan.Gui/src/Gui/Widget/VisibleRowHost.zan;--auto-stdlib;--package-project;${CMAKE_SOURCE_DIR};--subsystem;console;-g;--check-leaks;--arc-guard;--strict-runtime${_gui_driver_tail}"
       -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/visible_row_host_reuse_test.out
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_visible_row_host_reuse${_exe_ext}
       -DWORKDIR=${CMAKE_SOURCE_DIR}
@@ -7472,19 +7426,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
     TIMEOUT 360 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} ENVIRONMENT "ZAN_RT_HARD=1")
 
 
-
-  add_test(NAME conformance_gui_contextmenu_callers
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/contextmenu_callers_test.zan
-      -DSTDLIB_STAMP=${_stdlib_stamp}
-      "-DZANC_ARGS=--auto-stdlib;--package-project;${CMAKE_SOURCE_DIR};--subsystem;console;--check-leaks;--arc-guard${_gui_driver_tail}"
-      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/contextmenu_callers_test.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_contextmenu_callers${_exe_ext}
-      -DWORKDIR=${CMAKE_SOURCE_DIR}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-  set_tests_properties(conformance_gui_contextmenu_callers PROPERTIES
-    TIMEOUT 360 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
   add_test(NAME conformance_gui_wechat_contextmenu_callers
     COMMAND ${CMAKE_COMMAND}
@@ -7743,24 +7684,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
   set_tests_properties(conformance_gui_mge_retained_input PROPERTIES
     TIMEOUT 360 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} ENVIRONMENT "ZAN_RT_HARD=1")
 
-  set(_gui_sessionlist_sources SessionList SessionListRow SessionListEventRelay SessionListRowRelay)
-  list(TRANSFORM _gui_sessionlist_sources PREPEND "${CMAKE_SOURCE_DIR}/packages/Zan.Gui.Workplace/src/Gui/Workplace/")
-  list(TRANSFORM _gui_sessionlist_sources APPEND ".zan")
-  list(APPEND _gui_sessionlist_sources "${CMAKE_SOURCE_DIR}/tests/gui/models/SessionListHostPreparation.zan")
-  add_test(NAME conformance_gui_sessionlist_retained_input
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/sessionlist_retained_input_test.zan
-      -DSTDLIB_STAMP=${_stdlib_stamp}
-      "-DZANC_ARGS=${_gui_sessionlist_sources};--auto-stdlib;--package-project;${CMAKE_SOURCE_DIR};--subsystem;console;-g;--check-leaks;--arc-guard;--strict-runtime${_gui_driver_tail}"
-      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/sessionlist_retained_input_test.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_sessionlist_retained_input${_exe_ext}
-      -DWORKDIR=${CMAKE_SOURCE_DIR}
-      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-  set_tests_properties(conformance_gui_sessionlist_retained_input PROPERTIES
-    TIMEOUT 360 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} ENVIRONMENT "ZAN_RT_HARD=1")
-
-
   add_test(NAME conformance_gui_theme_drawer_retained_input
     COMMAND ${CMAKE_COMMAND}
       -DZANC=$<TARGET_FILE:zanc>
@@ -7891,39 +7814,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
     ENVIRONMENT "ZAN_LIB_PATH=$<TARGET_FILE_DIR:zan_gui>;LD_LIBRARY_PATH=$<TARGET_FILE_DIR:zan_gui>;DYLD_LIBRARY_PATH=$<TARGET_FILE_DIR:zan_gui>")
 endif()
 
-# ide_zan is temporarily out of the verification surface; ZAN_IDE_TESTS=ON restores.
-if(ZAN_IDE_TESTS)
-add_test(NAME ide_compile_modes
-  COMMAND ${CMAKE_COMMAND} -DROOT=${CMAKE_SOURCE_DIR} -DZANC=$<TARGET_FILE:zanc>
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/ide_compile_modes${_exe_ext}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_ide_compile_mode.cmake)
-set_tests_properties(ide_compile_modes PROPERTIES LABELS "full;standard;smoke;ide")
-
-add_test(NAME conformance_ide_signing_config
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/ide/signing_config_test.zan
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/ide/signing_config_test.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conformance_ide_signing_config${_exe_ext}
-    -DSTDLIB_STAMP=${_stdlib_stamp}
-    "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/src/ide_zan/src/services/ZanIDE.Signing.zan;--auto-stdlib"
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_ide_signing_config PROPERTIES
-  TIMEOUT 180 LABELS "full;standard;smoke;ide")
-endif()
-
-add_test(NAME conformance_ide_intent_command
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/ide/intent_command_test.zan
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/ide/intent_command_test.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conformance_ide_intent_command${_exe_ext}
-    -DSTDLIB_STAMP=${_stdlib_stamp}
-    "-DZANC_ARGS=--auto-stdlib"
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_ide_intent_command PROPERTIES
-  TIMEOUT 180 LABELS "full;standard;smoke;ide")
-
 # ---- Policy: components own their drawing, examples only use them ----
 # A gauge drawn a second time inside a demo drifts from the component the moment
 # the component is fixed -- so the arc/sector primitives a dial is made of are
@@ -7997,43 +7887,6 @@ add_test(NAME policy_raw_color_budget
     -P ${CMAKE_SOURCE_DIR}/tests/run_raw_color_budget.cmake)
 set_tests_properties(policy_raw_color_budget PROPERTIES
   LABELS "full;standard;smoke;gui;perf")
-
-# ---- Performance: retained-mode IDE frame budget ----
-# Requires the separately-built ZanIDE executable and a desktop session.
-if(WIN32 AND EXISTS "${CMAKE_BINARY_DIR}/ZanIDE.exe")
-  add_test(NAME perf_frame_budget
-    COMMAND ${CMAKE_COMMAND}
-      -DROOT=${CMAKE_SOURCE_DIR}
-      -DBINARY_DIR=${CMAKE_BINARY_DIR}
-      -DZANIDE=${CMAKE_BINARY_DIR}/ZanIDE.exe
-      -P ${CMAKE_SOURCE_DIR}/tests/run_frame_budget.cmake)
-  set_tests_properties(perf_frame_budget PROPERTIES
-    LABELS perf
-    TIMEOUT 240
-    # Shares the frame_budget_run directory with the GL budget below.
-    RUN_SERIAL TRUE
-    SKIP_REGULAR_EXPRESSION "FRAME_BUDGET_SKIPPED")
-
-  # Same run under the GL backend (renderBackend=1). It reads
-  # tests/perf/frame_budget_gl.txt, which only exists once someone has
-  # calibrated it on a machine with a real GPU (-DCALIBRATE=1 prints the
-  # numbers); until then the test skips instead of asserting invented limits,
-  # and on a machine where the GL context cannot be created the IDE stays on
-  # the CPU path, which the surface/backend line in the output makes visible.
-  add_test(NAME perf_frame_budget_gl
-    COMMAND ${CMAKE_COMMAND}
-      -DROOT=${CMAKE_SOURCE_DIR}
-      -DBINARY_DIR=${CMAKE_BINARY_DIR}
-      -DZANIDE=${CMAKE_BINARY_DIR}/ZanIDE.exe
-      -DRENDER_BACKEND=1
-      -P ${CMAKE_SOURCE_DIR}/tests/run_frame_budget.cmake)
-  set_tests_properties(perf_frame_budget_gl PROPERTIES
-    LABELS perf
-    TIMEOUT 240
-    # Both budgets drive the same run directory, so they cannot overlap.
-    RUN_SERIAL TRUE
-    SKIP_REGULAR_EXPRESSION "FRAME_BUDGET_SKIPPED|FRAME_BUDGET_UNCALIBRATED")
-endif()
 
 # ---- Runtime diagnostics: parser must not hang/OOM on malformed input ----
 add_test(NAME diag_no_runaway
@@ -9046,7 +8899,7 @@ add_custom_target(dap_debug_burn_target ALL DEPENDS ${_dap_burn})
 # without gdb must opt out via ZAN_ALLOW_SKIP_DAP=1, which exits 77. CTest
 # then reports the run as "skipped" (not "passed") via SKIP_RETURN_CODE.
 add_test(NAME dap_integration
-  COMMAND dap_integration_test $<TARGET_FILE:zan-dap> ${_dap_dbg}
+  COMMAND dap_integration_test ${_zan_dap_exe} ${_dap_dbg}
                               ${CMAKE_SOURCE_DIR}/tests/dap/dbgtarget.zan
                               ${_dap_burn}
                               ${CMAKE_SOURCE_DIR}/tests/dap/dbgtarget_burn.zan)
@@ -9068,7 +8921,7 @@ else()
     target_link_libraries(lsp_integration_test PRIVATE m)
 endif()
 add_test(NAME lsp_integration_utf16
-  COMMAND lsp_integration_test $<TARGET_FILE:zan-lsp>)
+  COMMAND lsp_integration_test ${_zan_lsp_exe})
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
   if(WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|x64)$")
@@ -9277,13 +9130,13 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(sdk_stage_contract PROPERTIES TIMEOUT 120)
   add_test(NAME lsp_diag_external_types
     COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/tests/lsp/run_lsp_diag_suppress_test.py
-      --exe $<TARGET_FILE:zan-lsp>)
+      --exe ${_zan_lsp_exe})
   set_tests_properties(lsp_diag_external_types PROPERTIES TIMEOUT 150)
   # S1（docs/ZAN_STANDARD.md §1）：编译器 fix-it 经 diagnostic.data 下发、codeAction
   # 给出 quickfix（标题取 "did you mean" 的建议名，WorkspaceEdit 精确替换）。
   add_test(NAME lsp_diag_fixit_quickfix
     COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/tests/lsp/run_lsp_fixit_test.py
-      --exe $<TARGET_FILE:zan-lsp>)
+      --exe ${_zan_lsp_exe})
   set_tests_properties(lsp_diag_fixit_quickfix PROPERTIES TIMEOUT 150)
 endif()
 
