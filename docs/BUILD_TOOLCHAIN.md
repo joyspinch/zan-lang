@@ -111,7 +111,6 @@ PowerShell 侧统一走 [`scripts/toolchain_paths.ps1`](../scripts/toolchain_pat
 | zan-dap 运行时找 gdb（`src/dap/debugger.c`） | `ZAN_GDB` / `ZAN_GDB_EXE`、`ZAN_GDB_DIR`、`MINGW_ROOT`、`MINGW_HOME` | zan-dap 同目录，再 PATH，再枚举标准 MinGW 根 |
 | FreeType 源码（wasm32 / OHOS 驱动） | `ZAN_FREETYPE_ROOT`、`FREETYPE_SRC`、`FREETYPE_INC` | `%USERPROFILE%\firefox\modules\freetype2` 等用户级 checkout |
 | HarmonyOS SDK（IDE 发布、`build_gui_ohos.sh`） | `ZAN_OHOS_SDK`、`DEVECO_SDK_HOME`、`ZAN_DEVECO_HOME`、`DEVECO_ROOT` | Windows `%LOCALAPPDATA%\Huawei\DevEcoStudio\sdk`、`%ProgramFiles%\Huawei\DevEco Studio\sdk`；macOS `/Applications/...`、`~/Library/Huawei/...` |
-| CEF headers（`cmake/ZanCef.cmake`） | `ZAN_CEF_CDN`（主）、`ZAN_CEF_CDN_FALLBACK`（备）、`ZAN_CEF_HEADERS_DIR`、`ZAN_CEF_API_VERSION`、`ZAN_CEF_CACHE` | 运行时缓存目录；CEF 版本仍从 `CefRuntime.zan` 的固定表解析 |
 | release.yml 的 diaguids.lib | `ZAN_DIAGUIDS` | 解压后的 LLVM 目录递归查找，再经 `vswhere` 遍历所有 VS 安装 |
 
 release.yml 的 LLVM 版本不再写在 workflow 里，而是从 `deps/checksums.txt` 中

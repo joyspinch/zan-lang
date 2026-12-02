@@ -1,0 +1,1213 @@
+using System;
+using System.IO;
+using System.Text;
+using System.Diagnostics;
+
+namespace Gui.Component.CefBrowser;
+
+// 纯 Zan 实现的 CEF C-API 原生引擎（替代原 C 驱动 zan_cef.c / zan_cef.dll）。
+// 通过 Interop / NativeMemory.InvokeWithCC / [UnmanagedCallersOnly] 直接对接
+// libcef 的 C-API 导出与回调结构体，内置 15101（当前）与 109（旧 Windows）
+// 两套 clang 实测 ABI 布局，并在加载时以 cef_api_hash 强校验内存布局对齐。
+public class CefEngine {
+    private const int MaxBrowsers = 64;
+
+    private static nint sLib = (nint)0;
+    private static CefAbiLayout sLayout;
+    private static string sLastError = "";
+    private static string sRuntimeDir = "";
+    private static string sCefVersion = "";
+    private static string sExtraSwitches = "";
+
+    private static bool sReady = false;
+    private static bool sShut = false;
+
+    // 11 个 libcef 导出符号 + cef_api_hash
+    private static nint sFnInitialize = (nint)0;
+    private static nint sFnExecuteProcess = (nint)0;
+    private static nint sFnShutdown = (nint)0;
+    private static nint sFnDoMessageLoopWork = (nint)0;
+    private static nint sFnQuitMessageLoop = (nint)0;
+    private static nint sFnCreateBrowserSync = (nint)0;
+    private static nint sFnUtf8ToUtf16 = (nint)0;
+    private static nint sFnUtf16ToUtf8 = (nint)0;
+    private static nint sFnUtf16Clear = (nint)0;
+    private static nint sFnUtf8Clear = (nint)0;
+    private static nint sFnUserfreeUtf16Free = (nint)0;
+
+    private static nint sAppPtr = (nint)0;
+    private static CefBrowserSlot[] sSlots;
+
+    // --------------------------------------------------------- 状态与错误
+
+    public static string LastError() {
+        return CefEngine.sLastError != null ? CefEngine.sLastError : "";
+    }
+
+    public static bool Ready() {
+        return CefEngine.sReady && !CefEngine.sShut;
+    }
+
+    public static string LoadedVersion() {
+        return CefEngine.sCefVersion != null ? CefEngine.sCefVersion : "";
+    }
+
+    private static void Fail(string msg) {
+        CefEngine.sLastError = msg != null ? msg : "";
+    }
+
+    private static bool LogEnabled() {
+        string v = ProcessHost.Env("ZAN_CEF_LOG");
+        return v != null && v != "" && v != "0";
+    }
+
+    // --------------------------------------------------------- 槽位管理
+
+    private static void EnsureSlots() {
+        if (CefEngine.sSlots != null) { return; }
+        CefEngine.sSlots = new CefBrowserSlot[CefEngine.MaxBrowsers];
+        for (int i = 0; i < CefEngine.MaxBrowsers; i = i + 1) {
+            CefEngine.sSlots[i] = new CefBrowserSlot(i + 1);
+        }
+    }
+
+    private static CefBrowserSlot GetSlot(int h) {
+        if (CefEngine.sSlots == null || h < 1 || h > CefEngine.MaxBrowsers) { return null; }
+        CefBrowserSlot s = CefEngine.sSlots[h - 1];
+        if (!s.Used || s.Gone) { return null; }
+        return s;
+    }
+
+    private static CefBrowserSlot SlotFromSelf(nint self, int structSize) {
+        if (self == (nint)0 || CefEngine.sSlots == null) { return null; }
+        int id = NativeMemory.Read<int>(self + (nint)structSize);
+        if (id < 1 || id > CefEngine.MaxBrowsers) { return null; }
+        return CefEngine.sSlots[id - 1];
+    }
+
+    // --------------------------------------------------------- libcef 加载与校验
+
+    private static bool EnsureLoaded(string runtimeDir, string cefVersion) {
+        if (CefEngine.sLib != (nint)0) { return true; }
+        if (runtimeDir == null || runtimeDir == "") {
+            CefEngine.Fail("cef runtime directory is empty");
+            return false;
+        }
+        string path = CefPlatform.LibCefPath(runtimeDir);
+        nint lib = CefPlatform.LoadLibraryGlobal(path);
+        if (lib == (nint)0) {
+            CefEngine.Fail("cannot load " + path + ": " + CefPlatform.LastLoadError());
+            return false;
+        }
+
+        if (!CefEngine.BindExports(lib)) { return false; }
+
+        CefAbiLayout layout = CefEngine.ResolveAndVerifyAbi(lib, cefVersion);
+        if (layout == null) { return false; }
+
+        CefEngine.sLayout = layout;
+        CefEngine.sLib = lib;
+        CefEngine.sRuntimeDir = runtimeDir;
+        CefEngine.sCefVersion = cefVersion != null ? cefVersion : "";
+        return true;
+    }
+
+    private static bool BindExports(nint lib) {
+        CefEngine.sFnInitialize = CefEngine.BindOne(lib, "cef_initialize");
+        if (CefEngine.sFnInitialize == (nint)0) { return false; }
+        CefEngine.sFnExecuteProcess = CefEngine.BindOne(lib, "cef_execute_process");
+        if (CefEngine.sFnExecuteProcess == (nint)0) { return false; }
+        CefEngine.sFnShutdown = CefEngine.BindOne(lib, "cef_shutdown");
+        if (CefEngine.sFnShutdown == (nint)0) { return false; }
+        CefEngine.sFnDoMessageLoopWork = CefEngine.BindOne(lib, "cef_do_message_loop_work");
+        if (CefEngine.sFnDoMessageLoopWork == (nint)0) { return false; }
+        CefEngine.sFnQuitMessageLoop = CefEngine.BindOne(lib, "cef_quit_message_loop");
+        if (CefEngine.sFnQuitMessageLoop == (nint)0) { return false; }
+        CefEngine.sFnCreateBrowserSync = CefEngine.BindOne(lib, "cef_browser_host_create_browser_sync");
+        if (CefEngine.sFnCreateBrowserSync == (nint)0) { return false; }
+        CefEngine.sFnUtf8ToUtf16 = CefEngine.BindOne(lib, "cef_string_utf8_to_utf16");
+        if (CefEngine.sFnUtf8ToUtf16 == (nint)0) { return false; }
+        CefEngine.sFnUtf16ToUtf8 = CefEngine.BindOne(lib, "cef_string_utf16_to_utf8");
+        if (CefEngine.sFnUtf16ToUtf8 == (nint)0) { return false; }
+        CefEngine.sFnUtf16Clear = CefEngine.BindOne(lib, "cef_string_utf16_clear");
+        if (CefEngine.sFnUtf16Clear == (nint)0) { return false; }
+        CefEngine.sFnUtf8Clear = CefEngine.BindOne(lib, "cef_string_utf8_clear");
+        if (CefEngine.sFnUtf8Clear == (nint)0) { return false; }
+        CefEngine.sFnUserfreeUtf16Free = CefEngine.BindOne(lib, "cef_string_userfree_utf16_free");
+        if (CefEngine.sFnUserfreeUtf16Free == (nint)0) { return false; }
+        return true;
+    }
+
+    private static nint BindOne(nint lib, string name) {
+        nint sym = Interop.Symbol(lib, name);
+        if (sym == (nint)0) {
+            CefEngine.Fail("libcef export missing: " + name);
+        }
+        return sym;
+    }
+
+    private static CefAbiLayout ResolveAndVerifyAbi(nint lib, string cefVersion) {
+        nint fnHash = Interop.Symbol(lib, "cef_api_hash");
+        if (fnHash == (nint)0) {
+            CefEngine.Fail("libcef export missing: cef_api_hash");
+            return null;
+        }
+        CefAbiLayout layout = CefAbiLayout.ForVersion(cefVersion);
+        if (layout.IsLegacy) {
+            nint p = NativeMemory.InvokeWithCC<nint>("c", fnHash, 0);
+            string got = CefPlatform.ReadCString(p);
+            if (got != layout.PlatformHash) {
+                CefEngine.Fail("cef api hash mismatch: runtime " + (got != "" ? got : "?") + ", driver " + layout.PlatformHash);
+                return null;
+            }
+            return layout;
+        }
+
+        nint pCur = NativeMemory.InvokeWithCC<nint>("c", fnHash, layout.ApiVersion, 0);
+        string gotCur = CefPlatform.ReadCString(pCur);
+        if (gotCur == layout.PlatformHash) {
+            return layout;
+        }
+
+        // 未指定版本号且按 15101 查不到哈希时，自动探测是否为 CEF 109 旧版运行时
+        if (cefVersion == null || cefVersion == "") {
+            CefAbiLayout legacy = CefAbiLayout.Legacy109();
+            nint pLeg = NativeMemory.InvokeWithCC<nint>("c", fnHash, 0);
+            string gotLeg = CefPlatform.ReadCString(pLeg);
+            if (gotLeg == legacy.PlatformHash) {
+                return legacy;
+            }
+        }
+
+        CefEngine.Fail("cef api hash mismatch: runtime " + (gotCur != "" ? gotCur : "?")
+            + ", driver " + layout.PlatformHash
+            + " (api version " + Convert.ToString(layout.ApiVersion) + ")");
+        return null;
+    }
+
+    // --------------------------------------------------------- cef_string_t 编解码
+
+    private static void SetCefString(nint dstPtr, string s) {
+        NativeMemory.Fill(dstPtr, 0, CefAbiLayout.SizeCefString);
+        if (s == null || s == "") { return; }
+        nint cstr = CefPlatform.AllocCString(s);
+        if (cstr == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", CefEngine.sFnUtf8ToUtf16, cstr, (long)s.Length, dstPtr);
+        NativeMemory.Free(cstr);
+    }
+
+    private static void ClearCefString(nint strPtr) {
+        if (strPtr == (nint)0 || CefEngine.sFnUtf16Clear == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<void>("c", CefEngine.sFnUtf16Clear, strPtr);
+    }
+
+    private static string ReadCefString(nint strPtr) {
+        if (strPtr == (nint)0 || CefEngine.sFnUtf16ToUtf8 == (nint)0) { return ""; }
+        nint rawStr = NativeMemory.Read<nint>(strPtr + (nint)CefAbiLayout.OffCefStringStr);
+        long rawLen = NativeMemory.Read<long>(strPtr + (nint)CefAbiLayout.OffCefStringLength);
+        if (rawStr == (nint)0 || rawLen <= 0L) { return ""; }
+
+        nint u8 = NativeMemory.Alloc(CefAbiLayout.SizeCefString);
+        if (u8 == (nint)0) { return ""; }
+        NativeMemory.Fill(u8, 0, CefAbiLayout.SizeCefString);
+        string res = "";
+        int ok = NativeMemory.InvokeWithCC<int>("c", CefEngine.sFnUtf16ToUtf8, rawStr, rawLen, u8);
+        if (ok != 0) {
+            nint u8Str = NativeMemory.Read<nint>(u8 + (nint)CefAbiLayout.OffCefStringStr);
+            long u8Len = NativeMemory.Read<long>(u8 + (nint)CefAbiLayout.OffCefStringLength);
+            if (u8Str != (nint)0 && u8Len > 0L) {
+                int n = u8Len > 1048576L ? 1048576 : (int)u8Len;
+                res = NativeMemory.GetString(u8Str, 0, n);
+            }
+        }
+        NativeMemory.InvokeWithCC<void>("c", CefEngine.sFnUtf8Clear, u8);
+        NativeMemory.Free(u8);
+        return res;
+    }
+
+    private static string ReadUserfreeCefString(nint strPtr) {
+        if (strPtr == (nint)0) { return ""; }
+        string s = CefEngine.ReadCefString(strPtr);
+        if (CefEngine.sFnUserfreeUtf16Free != (nint)0) {
+            NativeMemory.InvokeWithCC<void>("c", CefEngine.sFnUserfreeUtf16Free, strPtr);
+        }
+        return s;
+    }
+
+    // --------------------------------------------------------- 引用计数助手
+
+    private static void AddRef(nint obj) {
+        if (obj == (nint)0) { return; }
+        nint fn = NativeMemory.Read<nint>(obj + (nint)CefAbiLayout.OffBaseAddRef);
+        if (fn != (nint)0) { NativeMemory.InvokeWithCC<void>("c", fn, obj); }
+    }
+
+    private static void ReleaseRef(nint obj) {
+        if (obj == (nint)0) { return; }
+        nint fn = NativeMemory.Read<nint>(obj + (nint)CefAbiLayout.OffBaseRelease);
+        if (fn != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fn, obj); }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void CbAddRef(nint self) { }
+
+    [UnmanagedCallersOnly]
+    private static int CbRelease(nint self) { return 0; }
+
+    [UnmanagedCallersOnly]
+    private static int CbHasOneRef(nint self) { return 0; }
+
+    [UnmanagedCallersOnly]
+    private static int CbHasAtLeastOneRef(nint self) { return 1; }
+
+    private static void InitBaseRefCounted(nint basePtr, int structSize) {
+        NativeMemory.Write<long>(basePtr + (nint)CefAbiLayout.OffBaseSize, (long)structSize);
+        NativeMemory.Write<nint>(basePtr + (nint)CefAbiLayout.OffBaseAddRef, NativeMemory.FunctionPointer(CefEngine.CbAddRef));
+        NativeMemory.Write<nint>(basePtr + (nint)CefAbiLayout.OffBaseRelease, NativeMemory.FunctionPointer(CefEngine.CbRelease));
+        NativeMemory.Write<nint>(basePtr + (nint)CefAbiLayout.OffBaseHasOneRef, NativeMemory.FunctionPointer(CefEngine.CbHasOneRef));
+        NativeMemory.Write<nint>(basePtr + (nint)CefAbiLayout.OffBaseHasAtLeastOneRef, NativeMemory.FunctionPointer(CefEngine.CbHasAtLeastOneRef));
+    }
+
+    // --------------------------------------------------------- CEF 对象方法调用封装
+
+    private static nint BrowserGetHost(nint browser) {
+        if (browser == (nint)0) { return (nint)0; }
+        nint fn = NativeMemory.Read<nint>(browser + (nint)CefEngine.sLayout.OffBrowserGetHost);
+        if (fn == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", fn, browser);
+    }
+
+    private static nint BrowserGetMainFrame(nint browser) {
+        if (browser == (nint)0) { return (nint)0; }
+        nint fn = NativeMemory.Read<nint>(browser + (nint)CefEngine.sLayout.OffBrowserGetMainFrame);
+        if (fn == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", fn, browser);
+    }
+
+    private static bool FrameIsMain(nint frame) {
+        if (frame == (nint)0) { return false; }
+        nint fn = NativeMemory.Read<nint>(frame + (nint)CefEngine.sLayout.OffFrameIsMain);
+        if (fn == (nint)0) { return false; }
+        return NativeMemory.InvokeWithCC<int>("c", fn, frame) != 0;
+    }
+
+    // --------------------------------------------------------- cef_app_t 回调
+
+    private static bool IsListSwitch(string key) {
+        return key == "disable-features"
+            || key == "enable-features"
+            || key == "disable-blink-features"
+            || key == "enable-blink-features";
+    }
+
+    private static void AppendSwitch(nint cmdLine, string key, string val, bool hasVal) {
+        CefAbiLayout l = CefEngine.sLayout;
+        nint kStr = NativeMemory.Alloc(CefAbiLayout.SizeCefString);
+        if (kStr == (nint)0) { return; }
+        CefEngine.SetCefString(kStr, key);
+
+        if (!hasVal) {
+            nint fnApp = NativeMemory.Read<nint>(cmdLine + (nint)l.OffCmdAppendSwitch);
+            if (fnApp != (nint)0) {
+                NativeMemory.InvokeWithCC<void>("c", fnApp, cmdLine, kStr);
+            }
+            CefEngine.ClearCefString(kStr);
+            NativeMemory.Free(kStr);
+            return;
+        }
+
+        string outVal = val != null ? val : "";
+        if (CefEngine.IsListSwitch(key)) {
+            nint fnHas = NativeMemory.Read<nint>(cmdLine + (nint)l.OffCmdHasSwitch);
+            if (fnHas != (nint)0 && NativeMemory.InvokeWithCC<int>("c", fnHas, cmdLine, kStr) != 0) {
+                nint fnGet = NativeMemory.Read<nint>(cmdLine + (nint)l.OffCmdGetSwitchValue);
+                if (fnGet != (nint)0) {
+                    nint oldPtr = NativeMemory.InvokeWithCC<nint>("c", fnGet, cmdLine, kStr);
+                    string oldVal = CefEngine.ReadUserfreeCefString(oldPtr);
+                    if (oldVal != "") {
+                        outVal = oldVal + "," + outVal;
+                    }
+                }
+            }
+        }
+
+        nint vStr = NativeMemory.Alloc(CefAbiLayout.SizeCefString);
+        if (vStr != (nint)0) {
+            CefEngine.SetCefString(vStr, outVal);
+            nint fnAppVal = NativeMemory.Read<nint>(cmdLine + (nint)l.OffCmdAppendSwitchWithValue);
+            if (fnAppVal != (nint)0) {
+                NativeMemory.InvokeWithCC<void>("c", fnAppVal, cmdLine, kStr, vStr);
+            }
+            CefEngine.ClearCefString(vStr);
+            NativeMemory.Free(vStr);
+        }
+        CefEngine.ClearCefString(kStr);
+        NativeMemory.Free(kStr);
+    }
+
+    [UnmanagedCallersOnly]
+    private static void CbOnBeforeCommandLineProcessing(nint self, nint processType, nint commandLine) {
+        if (commandLine == (nint)0 || CefEngine.sLayout == null) { return; }
+        CefEngine.AppendSwitch(commandLine, "autoplay-policy", "no-user-gesture-required", true);
+
+        string extra = CefEngine.sExtraSwitches;
+        if (extra != null && extra != "") {
+            string sep = extra.IndexOf(";") >= 0 ? ";" : ",";
+            List<string> items = extra.Split(sep);
+            for (int i = 0; i < items.Count; i = i + 1) {
+                string item = items[i];
+                if (item == null || item == "") { continue; }
+                int eq = item.IndexOf("=");
+                if (eq > 0) {
+                    string k = item.Substring(0, eq);
+                    string v = item.Substring(eq + 1, item.Length - eq - 1);
+                    CefEngine.AppendSwitch(commandLine, k, v, true);
+                } else if (eq < 0) {
+                    CefEngine.AppendSwitch(commandLine, item, "", false);
+                }
+            }
+        }
+
+        if (CefEngine.LogEnabled()) {
+            nint fnStr = NativeMemory.Read<nint>(commandLine + (nint)CefEngine.sLayout.OffCmdGetCommandLineString);
+            string line = fnStr != (nint)0 ? CefEngine.ReadUserfreeCefString(NativeMemory.InvokeWithCC<nint>("c", fnStr, commandLine)) : "";
+            string ptype = CefEngine.ReadCefString(processType);
+            Console.WriteLine("[cmdline] type=" + (ptype != "" ? ptype : "browser")
+                + " extra=\"" + (extra != null ? extra : "") + "\" line=" + line);
+        }
+    }
+
+    private static void EnsureAppStruct() {
+        CefAbiLayout l = CefEngine.sLayout;
+        if (CefEngine.sAppPtr == (nint)0) {
+            CefEngine.sAppPtr = NativeMemory.Alloc(l.SizeApp);
+        }
+        NativeMemory.Fill(CefEngine.sAppPtr, 0, l.SizeApp);
+        CefEngine.InitBaseRefCounted(CefEngine.sAppPtr, l.SizeApp);
+        NativeMemory.Write<nint>(CefEngine.sAppPtr + (nint)l.OffAppOnBeforeCommandLineProcessing,
+            NativeMemory.FunctionPointer(CefEngine.CbOnBeforeCommandLineProcessing));
+    }
+
+    // --------------------------------------------------------- Browser 回调集合
+
+    [UnmanagedCallersOnly]
+    private static nint CbGetLifeSpanHandler(nint self) {
+        CefBrowserSlot s = CefEngine.SlotFromSelf(self, CefEngine.sLayout.SizeClient);
+        return s != null ? s.LifePtr : (nint)0;
+    }
+
+    [UnmanagedCallersOnly]
+    private static nint CbGetLoadHandler(nint self) {
+        CefBrowserSlot s = CefEngine.SlotFromSelf(self, CefEngine.sLayout.SizeClient);
+        return s != null ? s.LoadPtr : (nint)0;
+    }
+
+    [UnmanagedCallersOnly]
+    private static nint CbGetDisplayHandler(nint self) {
+        CefBrowserSlot s = CefEngine.SlotFromSelf(self, CefEngine.sLayout.SizeClient);
+        return s != null ? s.DisplayPtr : (nint)0;
+    }
+
+    [UnmanagedCallersOnly]
+    private static nint CbGetFocusHandler(nint self) {
+        CefBrowserSlot s = CefEngine.SlotFromSelf(self, CefEngine.sLayout.SizeClient);
+        return s != null ? s.FocusPtr : (nint)0;
+    }
+
+    [UnmanagedCallersOnly]
+    private static void CbOnAfterCreated(nint self, nint browser) {
+        CefBrowserSlot s = CefEngine.SlotFromSelf(self, CefEngine.sLayout.SizeLifeSpanHandler);
+        if (s == null || browser == (nint)0) { return; }
+        if (s.Browser == (nint)0) {
+            CefEngine.AddRef(browser);
+            s.Browser = browser;
+        }
+    }
+
+    private static int HandleBeforePopup(nint self, nint targetUrl) {
+        CefBrowserSlot s = CefEngine.SlotFromSelf(self, CefEngine.sLayout.SizeLifeSpanHandler);
+        if (s == null || s.PopupPolicy == 0) { return 0; }
+        if (s.PopupPolicy == 2) {
+            lock (s) {
+                if (s.PopupUrl != "") {
+                    s.PopupDropped = s.PopupDropped + 1;
+                } else {
+                    s.PopupUrl = CefEngine.ReadCefString(targetUrl);
+                }
+            }
+        }
+        return 1;
+    }
+
+    // CEF 15101: 14 参数（含 int popupId）
+    [UnmanagedCallersOnly]
+    private static int CbOnBeforePopupCurrent(
+        nint self, nint browser, nint frame, int popupId,
+        nint targetUrl, nint targetFrameName, int disposition, int userGesture,
+        nint popupFeatures, nint windowInfo, nint client, nint settings,
+        nint extraInfo, nint noJsAccess) {
+        return CefEngine.HandleBeforePopup(self, targetUrl);
+    }
+
+    // CEF 109: 13 参数（无 popupId）
+    [UnmanagedCallersOnly]
+    private static int CbOnBeforePopupLegacy(
+        nint self, nint browser, nint frame,
+        nint targetUrl, nint targetFrameName, int disposition, int userGesture,
+        nint popupFeatures, nint windowInfo, nint client, nint settings,
+        nint extraInfo, nint noJsAccess) {
+        return CefEngine.HandleBeforePopup(self, targetUrl);
+    }
+
+    [UnmanagedCallersOnly]
+    private static int CbDoClose(nint self, nint browser) {
+        CefBrowserSlot s = CefEngine.SlotFromSelf(self, CefEngine.sLayout.SizeLifeSpanHandler);
+        if (s != null) { s.Closing = true; }
+        return 0;
+    }
+
+    [UnmanagedCallersOnly]
+    private static void CbOnBeforeClose(nint self, nint browser) {
+        CefBrowserSlot s = CefEngine.SlotFromSelf(self, CefEngine.sLayout.SizeLifeSpanHandler);
+        if (s == null) { return; }
+        s.Gone = true;
+        if (s.CdpReg != (nint)0) {
+            CefEngine.ReleaseRef(s.CdpReg);
+            s.CdpReg = (nint)0;
+        }
+        if (s.Browser != (nint)0) {
+            CefEngine.ReleaseRef(s.Browser);
+            s.Browser = (nint)0;
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void CbOnLoadingStateChange(nint self, nint browser, int isLoading, int canGoBack, int canGoForward) {
+        CefBrowserSlot s = CefEngine.SlotFromSelf(self, CefEngine.sLayout.SizeLoadHandler);
+        if (s == null) { return; }
+        s.Loading = isLoading != 0;
+        s.CanBack = canGoBack != 0;
+        s.CanForward = canGoForward != 0;
+    }
+
+    [UnmanagedCallersOnly]
+    private static void CbOnLoadStart(nint self, nint browser, nint frame, int transitionType) {
+        if (!CefEngine.FrameIsMain(frame)) { return; }
+        CefBrowserSlot s = CefEngine.SlotFromSelf(self, CefEngine.sLayout.SizeLoadHandler);
+        if (s == null) { return; }
+        s.LastError = 0;
+        s.NavSeq = s.NavSeq + 1;
+    }
+
+    [UnmanagedCallersOnly]
+    private static void CbOnLoadEnd(nint self, nint browser, nint frame, int httpStatusCode) {
+        if (!CefEngine.FrameIsMain(frame)) { return; }
+        CefBrowserSlot s = CefEngine.SlotFromSelf(self, CefEngine.sLayout.SizeLoadHandler);
+        if (s == null) { return; }
+        s.LastStatus = httpStatusCode;
+        s.NavSeq = s.NavSeq + 1;
+    }
+
+    [UnmanagedCallersOnly]
+    private static void CbOnLoadError(nint self, nint browser, nint frame, int errorCode, nint errorText, nint failedUrl) {
+        if (!CefEngine.FrameIsMain(frame)) { return; }
+        CefBrowserSlot s = CefEngine.SlotFromSelf(self, CefEngine.sLayout.SizeLoadHandler);
+        if (s == null) { return; }
+        s.LastError = errorCode;
+        s.NavSeq = s.NavSeq + 1;
+    }
+
+    [UnmanagedCallersOnly]
+    private static void CbOnAddressChange(nint self, nint browser, nint frame, nint url) {
+        if (!CefEngine.FrameIsMain(frame)) { return; }
+        CefBrowserSlot s = CefEngine.SlotFromSelf(self, CefEngine.sLayout.SizeDisplayHandler);
+        if (s == null) { return; }
+        s.Url = CefEngine.ReadCefString(url);
+        s.NavSeq = s.NavSeq + 1;
+    }
+
+    [UnmanagedCallersOnly]
+    private static void CbOnTitleChange(nint self, nint browser, nint title) {
+        CefBrowserSlot s = CefEngine.SlotFromSelf(self, CefEngine.sLayout.SizeDisplayHandler);
+        if (s == null) { return; }
+        s.Title = CefEngine.ReadCefString(title);
+        s.NavSeq = s.NavSeq + 1;
+    }
+
+    [UnmanagedCallersOnly]
+    private static int CbOnSetFocus(nint self, nint browser, int source) {
+        CefBrowserSlot s = CefEngine.SlotFromSelf(self, CefEngine.sLayout.SizeFocusHandler);
+        if (s == null) { return 0; }
+        return s.HostFocus ? 1 : 0;
+    }
+
+    [UnmanagedCallersOnly]
+    private static void CbOnTakeFocus(nint self, nint browser, int next) {
+        CefBrowserSlot s = CefEngine.SlotFromSelf(self, CefEngine.sLayout.SizeFocusHandler);
+        if (s != null) { s.HostFocus = true; }
+    }
+
+    [UnmanagedCallersOnly]
+    private static int CbOnDevToolsMessage(nint self, nint browser, nint message, long messageSize) {
+        CefBrowserSlot s = CefEngine.SlotFromSelf(self, CefEngine.sLayout.SizeDevToolsObserver);
+        if (s == null || message == (nint)0 || messageSize <= 0L) { return 1; }
+        int len = messageSize > 16777216L ? 16777216 : (int)messageSize;
+        string payload = NativeMemory.GetString(message, 0, len);
+        lock (s) {
+            s.PushCdpMessage(payload);
+        }
+        return 1;
+    }
+
+    [UnmanagedCallersOnly]
+    private static void CbOnDevToolsMethodResult(nint self, nint browser, int messageId, int success, nint result, long resultSize) { }
+
+    [UnmanagedCallersOnly]
+    private static void CbOnDevToolsEvent(nint self, nint browser, nint method, nint paramsPtr, long paramsSize) { }
+
+    [UnmanagedCallersOnly]
+    private static void CbOnAgentAttached(nint self, nint browser) {
+        CefBrowserSlot s = CefEngine.SlotFromSelf(self, CefEngine.sLayout.SizeDevToolsObserver);
+        if (s != null) { s.CdpAttached = true; }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void CbOnAgentDetached(nint self, nint browser) {
+        CefBrowserSlot s = CefEngine.SlotFromSelf(self, CefEngine.sLayout.SizeDevToolsObserver);
+        if (s != null) { s.CdpAttached = false; }
+    }
+
+    private static void InitSlotHandlers(CefBrowserSlot slot) {
+        CefAbiLayout l = CefEngine.sLayout;
+        slot.EnsureNativeBlock(l);
+
+        CefEngine.InitBaseRefCounted(slot.ClientPtr, l.SizeClient);
+        NativeMemory.Write<nint>(slot.ClientPtr + (nint)l.OffClientGetLifeSpanHandler, NativeMemory.FunctionPointer(CefEngine.CbGetLifeSpanHandler));
+        NativeMemory.Write<nint>(slot.ClientPtr + (nint)l.OffClientGetLoadHandler, NativeMemory.FunctionPointer(CefEngine.CbGetLoadHandler));
+        NativeMemory.Write<nint>(slot.ClientPtr + (nint)l.OffClientGetDisplayHandler, NativeMemory.FunctionPointer(CefEngine.CbGetDisplayHandler));
+        NativeMemory.Write<nint>(slot.ClientPtr + (nint)l.OffClientGetFocusHandler, NativeMemory.FunctionPointer(CefEngine.CbGetFocusHandler));
+
+        CefEngine.InitBaseRefCounted(slot.LifePtr, l.SizeLifeSpanHandler);
+        nint popupCb = l.IsLegacy
+            ? NativeMemory.FunctionPointer(CefEngine.CbOnBeforePopupLegacy)
+            : NativeMemory.FunctionPointer(CefEngine.CbOnBeforePopupCurrent);
+        NativeMemory.Write<nint>(slot.LifePtr + (nint)l.OffLifeOnBeforePopup, popupCb);
+        NativeMemory.Write<nint>(slot.LifePtr + (nint)l.OffLifeOnAfterCreated, NativeMemory.FunctionPointer(CefEngine.CbOnAfterCreated));
+        NativeMemory.Write<nint>(slot.LifePtr + (nint)l.OffLifeDoClose, NativeMemory.FunctionPointer(CefEngine.CbDoClose));
+        NativeMemory.Write<nint>(slot.LifePtr + (nint)l.OffLifeOnBeforeClose, NativeMemory.FunctionPointer(CefEngine.CbOnBeforeClose));
+
+        CefEngine.InitBaseRefCounted(slot.LoadPtr, l.SizeLoadHandler);
+        NativeMemory.Write<nint>(slot.LoadPtr + (nint)l.OffLoadOnLoadingStateChange, NativeMemory.FunctionPointer(CefEngine.CbOnLoadingStateChange));
+        NativeMemory.Write<nint>(slot.LoadPtr + (nint)l.OffLoadOnLoadStart, NativeMemory.FunctionPointer(CefEngine.CbOnLoadStart));
+        NativeMemory.Write<nint>(slot.LoadPtr + (nint)l.OffLoadOnLoadEnd, NativeMemory.FunctionPointer(CefEngine.CbOnLoadEnd));
+        NativeMemory.Write<nint>(slot.LoadPtr + (nint)l.OffLoadOnLoadError, NativeMemory.FunctionPointer(CefEngine.CbOnLoadError));
+
+        CefEngine.InitBaseRefCounted(slot.DisplayPtr, l.SizeDisplayHandler);
+        NativeMemory.Write<nint>(slot.DisplayPtr + (nint)l.OffDisplayOnAddressChange, NativeMemory.FunctionPointer(CefEngine.CbOnAddressChange));
+        NativeMemory.Write<nint>(slot.DisplayPtr + (nint)l.OffDisplayOnTitleChange, NativeMemory.FunctionPointer(CefEngine.CbOnTitleChange));
+
+        CefEngine.InitBaseRefCounted(slot.FocusPtr, l.SizeFocusHandler);
+        NativeMemory.Write<nint>(slot.FocusPtr + (nint)l.OffFocusOnTakeFocus, NativeMemory.FunctionPointer(CefEngine.CbOnTakeFocus));
+        NativeMemory.Write<nint>(slot.FocusPtr + (nint)l.OffFocusOnSetFocus, NativeMemory.FunctionPointer(CefEngine.CbOnSetFocus));
+
+        CefEngine.InitBaseRefCounted(slot.ObserverPtr, l.SizeDevToolsObserver);
+        NativeMemory.Write<nint>(slot.ObserverPtr + (nint)l.OffObsOnMessage, NativeMemory.FunctionPointer(CefEngine.CbOnDevToolsMessage));
+        NativeMemory.Write<nint>(slot.ObserverPtr + (nint)l.OffObsOnMethodResult, NativeMemory.FunctionPointer(CefEngine.CbOnDevToolsMethodResult));
+        NativeMemory.Write<nint>(slot.ObserverPtr + (nint)l.OffObsOnEvent, NativeMemory.FunctionPointer(CefEngine.CbOnDevToolsEvent));
+        NativeMemory.Write<nint>(slot.ObserverPtr + (nint)l.OffObsOnAgentAttached, NativeMemory.FunctionPointer(CefEngine.CbOnAgentAttached));
+        NativeMemory.Write<nint>(slot.ObserverPtr + (nint)l.OffObsOnAgentDetached, NativeMemory.FunctionPointer(CefEngine.CbOnAgentDetached));
+    }
+
+    // --------------------------------------------------------- 进程级公开 API
+
+    public static int ExecuteProcess(string runtimeDir, string cefVersion, string switches) {
+        if (!CefEngine.EnsureLoaded(runtimeDir, cefVersion)) { return -1; }
+        CefEngine.sExtraSwitches = switches != null ? switches : "";
+        CefEngine.EnsureAppStruct();
+        nint argsPtr = NativeMemory.Alloc(CefEngine.sLayout.SizeMainArgs);
+        if (argsPtr == (nint)0) { return -1; }
+        CefPlatform.FillMainArgs(argsPtr, CefEngine.sLayout);
+        int code = NativeMemory.InvokeWithCC<int>("c", CefEngine.sFnExecuteProcess, argsPtr, CefEngine.sAppPtr, (nint)0);
+        NativeMemory.Free(argsPtr);
+        return code;
+    }
+
+    public static bool Init(string runtimeDir, string cefVersion, string cachePath,
+                            string helperPath, string locale, string switches, bool windowless) {
+        if (CefEngine.sReady) { return true; }
+        if (CefEngine.sShut) {
+            CefEngine.Fail("cef already shut down in this process");
+            return false;
+        }
+        if (!CefEngine.EnsureLoaded(runtimeDir, cefVersion)) { return false; }
+
+        CefEngine.sExtraSwitches = switches != null ? switches : "";
+        CefEngine.EnsureAppStruct();
+        CefEngine.EnsureSlots();
+        CefPlatform.ExportHelperEnv(runtimeDir, cefVersion, switches);
+
+        CefAbiLayout l = CefEngine.sLayout;
+        nint settingsPtr = NativeMemory.Alloc(l.SizeSettings);
+        nint argsPtr = NativeMemory.Alloc(l.SizeMainArgs);
+        if (settingsPtr == (nint)0 || argsPtr == (nint)0) {
+            if (settingsPtr != (nint)0) { NativeMemory.Free(settingsPtr); }
+            if (argsPtr != (nint)0) { NativeMemory.Free(argsPtr); }
+            CefEngine.Fail("out of memory allocating cef settings");
+            return false;
+        }
+
+        NativeMemory.Fill(settingsPtr, 0, l.SizeSettings);
+        NativeMemory.Write<long>(settingsPtr, (long)l.SizeSettings);
+        NativeMemory.Write<int>(settingsPtr + (nint)l.OffSettingsNoSandbox, 1);
+        NativeMemory.Write<int>(settingsPtr + (nint)l.OffSettingsMultiThreadedMessageLoop, 0);
+        NativeMemory.Write<int>(settingsPtr + (nint)l.OffSettingsExternalMessagePump, 0);
+        NativeMemory.Write<int>(settingsPtr + (nint)l.OffSettingsWindowlessRenderingEnabled, windowless ? 1 : 0);
+        NativeMemory.Write<int>(settingsPtr + (nint)l.OffSettingsLogSeverity, CefAbiLayout.LogSeverityWarning);
+
+        string profile = cachePath != null ? cachePath : "";
+        if (CefEngine.LogEnabled()) {
+            string lf = ProcessHost.Env("ZAN_CEF_LOG_FILE");
+            string logPath = (lf != null && lf != "") ? lf : ((profile != "" ? profile : runtimeDir) + "/cef_debug.log");
+            CefEngine.SetCefString(settingsPtr + (nint)l.OffSettingsLogFile, logPath);
+            NativeMemory.Write<int>(settingsPtr + (nint)l.OffSettingsLogSeverity, CefAbiLayout.LogSeverityVerbose);
+            Console.WriteLine("[zan_cef] cef log -> " + logPath);
+        }
+        if (helperPath != null && helperPath != "") {
+            CefEngine.SetCefString(settingsPtr + (nint)l.OffSettingsBrowserSubprocessPath, helperPath);
+        }
+        if (profile != "") {
+            CefEngine.SetCefString(settingsPtr + (nint)l.OffSettingsRootCachePath, profile);
+            CefEngine.SetCefString(settingsPtr + (nint)l.OffSettingsCachePath, profile);
+        }
+        if (locale != null && locale != "") {
+            CefEngine.SetCefString(settingsPtr + (nint)l.OffSettingsLocale, locale);
+        }
+
+        #if MACOS
+        CefEngine.SetCefString(settingsPtr + (nint)l.OffSettingsFrameworkDirPath,
+            runtimeDir + "/Release/Chromium Embedded Framework.framework");
+        #else
+        string resSub = File.Exists(runtimeDir + "/Release/icudtl.dat") ? "Release" : "Resources";
+        CefEngine.SetCefString(settingsPtr + (nint)l.OffSettingsResourcesDirPath, runtimeDir + "/" + resSub);
+        CefEngine.SetCefString(settingsPtr + (nint)l.OffSettingsLocalesDirPath, runtimeDir + "/" + resSub + "/locales");
+        #endif
+
+        CefPlatform.FillMainArgs(argsPtr, l);
+        CefPlatform.OnBeforeInitialize();
+        int ok = NativeMemory.InvokeWithCC<int>("c", CefEngine.sFnInitialize, argsPtr, settingsPtr, CefEngine.sAppPtr, (nint)0);
+
+        CefEngine.ClearCefString(settingsPtr + (nint)l.OffSettingsLogFile);
+        CefEngine.ClearCefString(settingsPtr + (nint)l.OffSettingsBrowserSubprocessPath);
+        CefEngine.ClearCefString(settingsPtr + (nint)l.OffSettingsRootCachePath);
+        CefEngine.ClearCefString(settingsPtr + (nint)l.OffSettingsCachePath);
+        CefEngine.ClearCefString(settingsPtr + (nint)l.OffSettingsLocale);
+        CefEngine.ClearCefString(settingsPtr + (nint)l.OffSettingsResourcesDirPath);
+        CefEngine.ClearCefString(settingsPtr + (nint)l.OffSettingsLocalesDirPath);
+        CefEngine.ClearCefString(settingsPtr + (nint)l.OffSettingsFrameworkDirPath);
+        NativeMemory.Free(settingsPtr);
+        NativeMemory.Free(argsPtr);
+
+        if (ok == 0) {
+            CefEngine.Fail("cef_initialize failed (profile=" + (profile != "" ? profile : "(none)") + ")");
+            return false;
+        }
+        CefEngine.sReady = true;
+        return true;
+    }
+
+    public static void Work() {
+        if (CefEngine.sReady && !CefEngine.sShut && CefEngine.sFnDoMessageLoopWork != (nint)0) {
+            NativeMemory.InvokeWithCC<void>("c", CefEngine.sFnDoMessageLoopWork);
+        }
+    }
+
+    public static void Shutdown() {
+        if (!CefEngine.sReady || CefEngine.sShut) { return; }
+        if (CefEngine.sSlots != null) {
+            for (int i = 0; i < CefEngine.MaxBrowsers; i = i + 1) {
+                CefBrowserSlot s = CefEngine.sSlots[i];
+                if (s.Used && s.Browser != (nint)0 && !s.Gone) {
+                    nint host = CefEngine.BrowserGetHost(s.Browser);
+                    if (host != (nint)0) {
+                        nint fnClose = NativeMemory.Read<nint>(host + (nint)CefEngine.sLayout.OffHostCloseBrowser);
+                        if (fnClose != (nint)0) {
+                            NativeMemory.InvokeWithCC<void>("c", fnClose, host, 1);
+                        }
+                        CefEngine.ReleaseRef(host);
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < 200; i = i + 1) {
+            NativeMemory.InvokeWithCC<void>("c", CefEngine.sFnDoMessageLoopWork);
+        }
+        NativeMemory.InvokeWithCC<void>("c", CefEngine.sFnShutdown);
+        CefEngine.sShut = true;
+        CefEngine.sReady = false;
+
+        if (CefEngine.sSlots != null) {
+            for (int i = 0; i < CefEngine.MaxBrowsers; i = i + 1) {
+                CefBrowserSlot s = CefEngine.sSlots[i];
+                s.CdpQueue.Clear();
+                s.FreeNativeBlock();
+                s.Used = false;
+            }
+        }
+        if (CefEngine.sAppPtr != (nint)0) {
+            NativeMemory.Free(CefEngine.sAppPtr);
+            CefEngine.sAppPtr = (nint)0;
+        }
+        CefPlatform.ReleaseArgvCache();
+    }
+
+    // --------------------------------------------------------- 浏览器生命周期 API
+
+    public static int Create(nint parent, int x, int y, int w, int h, string url) {
+        if (!CefEngine.Ready()) {
+            CefEngine.Fail("cef is not initialized");
+            return 0;
+        }
+        CefEngine.EnsureSlots();
+        CefBrowserSlot slot = null;
+        for (int i = 0; i < CefEngine.MaxBrowsers; i = i + 1) {
+            CefBrowserSlot cand = CefEngine.sSlots[i];
+            if (!cand.Used || cand.Gone) {
+                slot = cand;
+                break;
+            }
+        }
+        if (slot == null) {
+            CefEngine.Fail("too many open cef browsers");
+            return 0;
+        }
+
+        slot.Reset(x, y, w, h);
+        CefEngine.InitSlotHandlers(slot);
+
+        CefAbiLayout l = CefEngine.sLayout;
+        nint wiPtr = NativeMemory.Alloc(l.SizeWindowInfo);
+        nint bsPtr = NativeMemory.Alloc(l.SizeBrowserSettings);
+        nint urlPtr = NativeMemory.Alloc(CefAbiLayout.SizeCefString);
+        if (wiPtr == (nint)0 || bsPtr == (nint)0 || urlPtr == (nint)0) {
+            if (wiPtr != (nint)0) { NativeMemory.Free(wiPtr); }
+            if (bsPtr != (nint)0) { NativeMemory.Free(bsPtr); }
+            if (urlPtr != (nint)0) { NativeMemory.Free(urlPtr); }
+            slot.Used = false;
+            CefEngine.Fail("out of memory creating cef browser");
+            return 0;
+        }
+
+        CefPlatform.FillWindowInfo(wiPtr, l, parent, x, y, w, h);
+        NativeMemory.Fill(bsPtr, 0, l.SizeBrowserSettings);
+        NativeMemory.Write<long>(bsPtr, (long)l.SizeBrowserSettings);
+        CefEngine.SetCefString(urlPtr, (url != null && url != "") ? url : "about:blank");
+
+        nint browser = NativeMemory.InvokeWithCC<nint>("c", CefEngine.sFnCreateBrowserSync,
+            wiPtr, slot.ClientPtr, urlPtr, bsPtr, (nint)0, (nint)0);
+
+        CefEngine.ClearCefString(urlPtr);
+        NativeMemory.Free(urlPtr);
+        NativeMemory.Free(bsPtr);
+        NativeMemory.Free(wiPtr);
+
+        if (browser == (nint)0) {
+            slot.Used = false;
+            CefEngine.Fail("cef_browser_host_create_browser_sync failed");
+            return 0;
+        }
+
+        if (slot.Browser != browser) {
+            if (slot.Browser != (nint)0) { CefEngine.ReleaseRef(browser); }
+            else { slot.Browser = browser; }
+        } else {
+            CefEngine.ReleaseRef(browser);
+        }
+
+        nint host = CefEngine.BrowserGetHost(slot.Browser);
+        if (host != (nint)0) {
+            nint fnAddObs = NativeMemory.Read<nint>(host + (nint)l.OffHostAddDevToolsMessageObserver);
+            if (fnAddObs != (nint)0) {
+                slot.CdpReg = NativeMemory.InvokeWithCC<nint>("c", fnAddObs, host, slot.ObserverPtr);
+            }
+            CefEngine.ReleaseRef(host);
+        }
+        return slot.Id;
+    }
+
+    public static void Close(int h) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s == null || s.Browser == (nint)0) { return; }
+        CefEngine.SetVisible(h, false);
+        nint host = CefEngine.BrowserGetHost(s.Browser);
+        if (host == (nint)0) { return; }
+        nint fn = NativeMemory.Read<nint>(host + (nint)CefEngine.sLayout.OffHostCloseBrowser);
+        if (fn != (nint)0) { NativeMemory.InvokeWithCC<void>("c", fn, host, 1); }
+        CefEngine.ReleaseRef(host);
+    }
+
+    public static bool Alive(int h) {
+        return CefEngine.GetSlot(h) != null;
+    }
+
+    public static nint Window(int h) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s == null || s.Browser == (nint)0) { return (nint)0; }
+        nint host = CefEngine.BrowserGetHost(s.Browser);
+        if (host == (nint)0) { return (nint)0; }
+        nint fn = NativeMemory.Read<nint>(host + (nint)CefEngine.sLayout.OffHostGetWindowHandle);
+        nint wnd = fn != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", fn, host) : (nint)0;
+        CefEngine.ReleaseRef(host);
+        return wnd;
+    }
+
+    public static void SetBounds(int h, int x, int y, int w, int hh) {
+        nint wnd = CefEngine.Window(h);
+        if (wnd == (nint)0) { return; }
+        int bw = w < 1 ? 1 : w;
+        int bh = hh < 1 ? 1 : hh;
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s != null) {
+            s.BoundsX = x;
+            s.BoundsY = y;
+            s.BoundsW = bw;
+            s.BoundsH = bh;
+            s.ClipSpec = "";
+            s.HasClipSpec = false;
+        }
+        CefPlatform.MoveWindow(CefEngine.sLib, wnd, x, y, bw, bh);
+        if (s != null && s.Browser != (nint)0) {
+            nint host = CefEngine.BrowserGetHost(s.Browser);
+            if (host != (nint)0) {
+                nint fn = NativeMemory.Read<nint>(host + (nint)CefEngine.sLayout.OffHostWasResized);
+                if (fn != (nint)0) { NativeMemory.InvokeWithCC<void>("c", fn, host); }
+                CefEngine.ReleaseRef(host);
+            }
+        }
+    }
+
+    public static void SetVisible(int h, bool visible) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s == null || s.Browser == (nint)0) { return; }
+        int state = visible ? 1 : 0;
+        if (s.Shown == state) { return; }
+        s.Shown = state;
+        nint wnd = CefEngine.Window(h);
+        CefPlatform.ShowNativeWindow(CefEngine.sLib, wnd, visible);
+        nint host = CefEngine.BrowserGetHost(s.Browser);
+        if (host != (nint)0) {
+            nint fn = NativeMemory.Read<nint>(host + (nint)CefEngine.sLayout.OffHostWasHidden);
+            if (fn != (nint)0) { NativeMemory.InvokeWithCC<void>("c", fn, host, visible ? 0 : 1); }
+            CefEngine.ReleaseRef(host);
+        }
+    }
+
+    public static void ApplyClip(int h, string spec) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s == null || s.Browser == (nint)0) { return; }
+        bool visible = spec != null && spec != "";
+        if (visible) {
+            nint wnd = CefEngine.Window(h);
+            visible = CefPlatform.ApplyClip(s, wnd, spec);
+        }
+        CefEngine.SetVisible(h, visible);
+    }
+
+    public static void SetFocus(int h, bool focus) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s == null) { return; }
+        s.HostFocus = !focus;
+        if (s.Browser == (nint)0) { return; }
+        nint host = CefEngine.BrowserGetHost(s.Browser);
+        if (host == (nint)0) { return; }
+        nint fn = NativeMemory.Read<nint>(host + (nint)CefEngine.sLayout.OffHostSetFocus);
+        if (fn != (nint)0) { NativeMemory.InvokeWithCC<void>("c", fn, host, focus ? 1 : 0); }
+        CefEngine.ReleaseRef(host);
+    }
+
+    // --------------------------------------------------------- 导航与脚本
+
+    public static void Navigate(int h, string url) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s == null || s.Browser == (nint)0 || url == null) { return; }
+        nint frame = CefEngine.BrowserGetMainFrame(s.Browser);
+        if (frame == (nint)0) { return; }
+        nint strPtr = NativeMemory.Alloc(CefAbiLayout.SizeCefString);
+        if (strPtr != (nint)0) {
+            CefEngine.SetCefString(strPtr, url);
+            nint fn = NativeMemory.Read<nint>(frame + (nint)CefEngine.sLayout.OffFrameLoadUrl);
+            if (fn != (nint)0) { NativeMemory.InvokeWithCC<void>("c", fn, frame, strPtr); }
+            CefEngine.ClearCefString(strPtr);
+            NativeMemory.Free(strPtr);
+        }
+        CefEngine.ReleaseRef(frame);
+    }
+
+    public static void Back(int h) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s == null || s.Browser == (nint)0) { return; }
+        nint fn = NativeMemory.Read<nint>(s.Browser + (nint)CefEngine.sLayout.OffBrowserGoBack);
+        if (fn != (nint)0) { NativeMemory.InvokeWithCC<void>("c", fn, s.Browser); }
+    }
+
+    public static void Forward(int h) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s == null || s.Browser == (nint)0) { return; }
+        nint fn = NativeMemory.Read<nint>(s.Browser + (nint)CefEngine.sLayout.OffBrowserGoForward);
+        if (fn != (nint)0) { NativeMemory.InvokeWithCC<void>("c", fn, s.Browser); }
+    }
+
+    public static void Reload(int h, bool ignoreCache) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s == null || s.Browser == (nint)0) { return; }
+        int off = ignoreCache ? CefEngine.sLayout.OffBrowserReloadIgnoreCache : CefEngine.sLayout.OffBrowserReload;
+        nint fn = NativeMemory.Read<nint>(s.Browser + (nint)off);
+        if (fn != (nint)0) { NativeMemory.InvokeWithCC<void>("c", fn, s.Browser); }
+    }
+
+    public static void Stop(int h) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s == null || s.Browser == (nint)0) { return; }
+        nint fn = NativeMemory.Read<nint>(s.Browser + (nint)CefEngine.sLayout.OffBrowserStopLoad);
+        if (fn != (nint)0) { NativeMemory.InvokeWithCC<void>("c", fn, s.Browser); }
+    }
+
+    public static bool CanGoBack(int h) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        return s != null && s.CanBack;
+    }
+
+    public static bool CanGoForward(int h) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        return s != null && s.CanForward;
+    }
+
+    public static bool IsLoading(int h) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        return s != null && s.Loading;
+    }
+
+    public static int NavSeq(int h) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        return s != null ? s.NavSeq : 0;
+    }
+
+    public static int LastStatus(int h) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        return s != null ? s.LastStatus : 0;
+    }
+
+    public static int LastErrorCode(int h) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        return s != null ? s.LastError : 0;
+    }
+
+    public static string GetUrl(int h) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s == null) { return ""; }
+        if (s.Url == "" && s.Browser != (nint)0) {
+            nint frame = CefEngine.BrowserGetMainFrame(s.Browser);
+            if (frame != (nint)0) {
+                nint fn = NativeMemory.Read<nint>(frame + (nint)CefEngine.sLayout.OffFrameGetUrl);
+                if (fn != (nint)0) {
+                    s.Url = CefEngine.ReadUserfreeCefString(NativeMemory.InvokeWithCC<nint>("c", fn, frame));
+                }
+                CefEngine.ReleaseRef(frame);
+            }
+        }
+        return s.Url;
+    }
+
+    public static string GetTitle(int h) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        return s != null ? s.Title : "";
+    }
+
+    public static void ExecuteJs(int h, string code, string scriptUrl, int startLine) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s == null || s.Browser == (nint)0 || code == null) { return; }
+        nint frame = CefEngine.BrowserGetMainFrame(s.Browser);
+        if (frame == (nint)0) { return; }
+        nint cPtr = NativeMemory.Alloc(CefAbiLayout.SizeCefString);
+        nint uPtr = NativeMemory.Alloc(CefAbiLayout.SizeCefString);
+        if (cPtr != (nint)0 && uPtr != (nint)0) {
+            CefEngine.SetCefString(cPtr, code);
+            CefEngine.SetCefString(uPtr, scriptUrl != null ? scriptUrl : "");
+            nint fn = NativeMemory.Read<nint>(frame + (nint)CefEngine.sLayout.OffFrameExecuteJavaScript);
+            if (fn != (nint)0) {
+                NativeMemory.InvokeWithCC<void>("c", fn, frame, cPtr, uPtr, startLine);
+            }
+            CefEngine.ClearCefString(cPtr);
+            CefEngine.ClearCefString(uPtr);
+        }
+        if (cPtr != (nint)0) { NativeMemory.Free(cPtr); }
+        if (uPtr != (nint)0) { NativeMemory.Free(uPtr); }
+        CefEngine.ReleaseRef(frame);
+    }
+
+    // --------------------------------------------------------- CDP 与弹窗
+
+    private static string EscapeJsonString(string s) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("\"");
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c == 34) { sb.Append("\\\""); }
+            else if (c == 92) { sb.Append("\\\\"); }
+            else if (c == 10) { sb.Append("\\n"); }
+            else if (c == 13) { sb.Append("\\r"); }
+            else if (c == 9) { sb.Append("\\t"); }
+            else { sb.Append(s.Substring(i, 1)); }
+        }
+        sb.Append("\"");
+        return sb.ToString();
+    }
+
+    public static int CdpSend(int h, string method, string paramsJson) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s == null || s.Browser == (nint)0 || method == null || method == "") { return 0; }
+        nint host = CefEngine.BrowserGetHost(s.Browser);
+        if (host == (nint)0) { return 0; }
+        s.CdpId = s.CdpId + 1;
+        int id = s.CdpId;
+        string mEsc = CefEngine.EscapeJsonString(method);
+        string msg = (paramsJson != null && paramsJson != "")
+            ? "{\"id\":" + Convert.ToString(id) + ",\"method\":" + mEsc + ",\"params\":" + paramsJson + "}"
+            : "{\"id\":" + Convert.ToString(id) + ",\"method\":" + mEsc + "}";
+
+        nint buf = CefPlatform.AllocCString(msg);
+        int ok = 0;
+        if (buf != (nint)0) {
+            nint fn = NativeMemory.Read<nint>(host + (nint)CefEngine.sLayout.OffHostSendDevToolsMessage);
+            if (fn != (nint)0) {
+                ok = NativeMemory.InvokeWithCC<int>("c", fn, host, buf, (long)msg.Length);
+            }
+            NativeMemory.Free(buf);
+        }
+        CefEngine.ReleaseRef(host);
+        return ok != 0 ? id : 0;
+    }
+
+    public static int CdpPending(int h) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s == null) { return 0; }
+        lock (s) {
+            return s.CdpQueue.Count();
+        }
+    }
+
+    public static int CdpDropped(int h) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        return s != null ? s.CdpDropped : 0;
+    }
+
+    public static bool CdpAttached(int h) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        return s != null && s.CdpAttached;
+    }
+
+    public static string CdpTake(int h) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s == null) { return ""; }
+        lock (s) {
+            return s.PopCdpMessage();
+        }
+    }
+
+    public static void SetPopupPolicy(int h, int policy) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s != null) { s.PopupPolicy = policy; }
+    }
+
+    public static string TakePopupUrl(int h) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s == null) { return ""; }
+        lock (s) {
+            string u = s.PopupUrl;
+            s.PopupUrl = "";
+            return u;
+        }
+    }
+
+    // --------------------------------------------------------- 缩放 / 查找 / 打印 / DevTools
+
+    public static void SetZoom(int h, double level) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s == null || s.Browser == (nint)0) { return; }
+        nint host = CefEngine.BrowserGetHost(s.Browser);
+        if (host == (nint)0) { return; }
+        nint fn = NativeMemory.Read<nint>(host + (nint)CefEngine.sLayout.OffHostSetZoomLevel);
+        if (fn != (nint)0) { NativeMemory.InvokeWithCC<void>("c", fn, host, level); }
+        CefEngine.ReleaseRef(host);
+    }
+
+    public static double GetZoom(int h) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s == null || s.Browser == (nint)0) { return 0.0; }
+        nint host = CefEngine.BrowserGetHost(s.Browser);
+        if (host == (nint)0) { return 0.0; }
+        nint fn = NativeMemory.Read<nint>(host + (nint)CefEngine.sLayout.OffHostGetZoomLevel);
+        double level = fn != (nint)0 ? NativeMemory.InvokeWithCC<double>("c", fn, host) : 0.0;
+        CefEngine.ReleaseRef(host);
+        return level;
+    }
+
+    public static void Find(int h, string text, bool forward, bool matchCase, bool findNext) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s == null || s.Browser == (nint)0 || text == null) { return; }
+        nint host = CefEngine.BrowserGetHost(s.Browser);
+        if (host == (nint)0) { return; }
+        nint strPtr = NativeMemory.Alloc(CefAbiLayout.SizeCefString);
+        if (strPtr != (nint)0) {
+            CefEngine.SetCefString(strPtr, text);
+            nint fn = NativeMemory.Read<nint>(host + (nint)CefEngine.sLayout.OffHostFind);
+            if (fn != (nint)0) {
+                NativeMemory.InvokeWithCC<void>("c", fn, host, strPtr, forward ? 1 : 0, matchCase ? 1 : 0, findNext ? 1 : 0);
+            }
+            CefEngine.ClearCefString(strPtr);
+            NativeMemory.Free(strPtr);
+        }
+        CefEngine.ReleaseRef(host);
+    }
+
+    public static void StopFind(int h, bool clearSelection) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s == null || s.Browser == (nint)0) { return; }
+        nint host = CefEngine.BrowserGetHost(s.Browser);
+        if (host == (nint)0) { return; }
+        nint fn = NativeMemory.Read<nint>(host + (nint)CefEngine.sLayout.OffHostStopFinding);
+        if (fn != (nint)0) { NativeMemory.InvokeWithCC<void>("c", fn, host, clearSelection ? 1 : 0); }
+        CefEngine.ReleaseRef(host);
+    }
+
+    public static void Print(int h) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s == null || s.Browser == (nint)0) { return; }
+        nint host = CefEngine.BrowserGetHost(s.Browser);
+        if (host == (nint)0) { return; }
+        nint fn = NativeMemory.Read<nint>(host + (nint)CefEngine.sLayout.OffHostPrint);
+        if (fn != (nint)0) { NativeMemory.InvokeWithCC<void>("c", fn, host); }
+        CefEngine.ReleaseRef(host);
+    }
+
+    public static void ShowDevTools(int h) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s == null || s.Browser == (nint)0) { return; }
+        nint host = CefEngine.BrowserGetHost(s.Browser);
+        if (host == (nint)0) { return; }
+        nint fn = NativeMemory.Read<nint>(host + (nint)CefEngine.sLayout.OffHostShowDevTools);
+        if (fn != (nint)0) {
+            NativeMemory.InvokeWithCC<void>("c", fn, host, (nint)0, (nint)0, (nint)0, (nint)0);
+        }
+        CefEngine.ReleaseRef(host);
+    }
+
+    public static void CloseDevTools(int h) {
+        CefBrowserSlot s = CefEngine.GetSlot(h);
+        if (s == null || s.Browser == (nint)0) { return; }
+        nint host = CefEngine.BrowserGetHost(s.Browser);
+        if (host == (nint)0) { return; }
+        nint fn = NativeMemory.Read<nint>(host + (nint)CefEngine.sLayout.OffHostCloseDevTools);
+        if (fn != (nint)0) { NativeMemory.InvokeWithCC<void>("c", fn, host); }
+        CefEngine.ReleaseRef(host);
+    }
+}
