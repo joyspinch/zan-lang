@@ -1,0 +1,190 @@
+using System;
+
+namespace System.Drawing.Imaging.Codecs;
+
+// Open-addressing LRU cache pool whose unmanaged BitmapPool entries match the
+// native zan_bitmap ABI struct ({ pixels, width, height, stride, serial }) 1:1
+// so Canvas / GPU bridges can pass View(key) pointers directly to renderers.
+internal class ImageCachePool {
+    public int Capacity;
+    public int HashMask;
+    public int BitmapStrideBytes;
+    public int OffWidth;
+    public int OffHeight;
+    public int OffStride;
+    public int OffSerial;
+    public nint BitmapPool;
+    public string[] Keys;
+    public nint[] PixelPtrs;
+    public int[] Widths;
+    public int[] Heights;
+    public ulong[] Hashes;
+    public ulong[] Ticks;
+    public bool[] InUse;
+    public int[] HashTable; // 0 = empty, slot + 1 = occupied
+    public int Count;
+    public long TrackedBytes;
+
+    public ImageCachePool(int capacity, int hashCap) {
+        int ptrSize = sizeof(nint);
+        this.Capacity = capacity;
+        this.HashMask = hashCap - 1;
+        this.BitmapStrideBytes = ptrSize == 8 ? 32 : 24;
+        this.OffWidth = ptrSize;
+        this.OffHeight = ptrSize + 4;
+        this.OffStride = ptrSize + 8;
+        this.OffSerial = ptrSize == 8 ? 24 : 16;
+
+        int poolBytes = capacity * this.BitmapStrideBytes;
+        this.BitmapPool = NativeMemory.Alloc(poolBytes);
+        if (this.BitmapPool != 0) {
+            NativeMemory.Fill(this.BitmapPool, 0, poolBytes);
+        }
+
+        this.Keys = new string[capacity];
+        this.PixelPtrs = new nint[capacity];
+        this.Widths = new int[capacity];
+        this.Heights = new int[capacity];
+        this.Hashes = new ulong[capacity];
+        this.Ticks = new ulong[capacity];
+        this.InUse = new bool[capacity];
+        this.HashTable = new int[hashCap];
+        this.Count = 0;
+        this.TrackedBytes = 0L;
+    }
+
+    public nint BitmapPtr(int slot) {
+        if (this.BitmapPool == 0 || slot < 0 || slot >= this.Capacity) {
+            return 0;
+        }
+        return this.BitmapPool + (nint)(slot * this.BitmapStrideBytes);
+    }
+
+    public int FindSlot(string key, ulong hash) {
+        int mask = this.HashMask;
+        int h = (int)(hash & (ulong)mask);
+        while (true) {
+            int entry = this.HashTable[h];
+            if (entry == 0) {
+                return -1;
+            }
+            int slot = entry - 1;
+            if (this.InUse[slot] && this.Hashes[slot] == hash && this.Keys[slot] == key) {
+                return slot;
+            }
+            h = (h + 1) & mask;
+        }
+    }
+
+    public void InsertHash(ulong hash, int slot) {
+        int mask = this.HashMask;
+        int h = (int)(hash & (ulong)mask);
+        while (this.HashTable[h] != 0) {
+            h = (h + 1) & mask;
+        }
+        this.HashTable[h] = slot + 1;
+    }
+
+    public void RemoveHash(ulong hash, int slot) {
+        int mask = this.HashMask;
+        int h = (int)(hash & (ulong)mask);
+        int target = slot + 1;
+        while (this.HashTable[h] != 0) {
+            if (this.HashTable[h] == target) {
+                int hole = h;
+                while (true) {
+                    h = (h + 1) & mask;
+                    int next = this.HashTable[h];
+                    if (next == 0) {
+                        this.HashTable[hole] = 0;
+                        return;
+                    }
+                    int ideal = (int)(this.Hashes[next - 1] & (ulong)mask);
+                    if (((hole - ideal) & mask) < ((h - ideal) & mask)) {
+                        this.HashTable[hole] = next;
+                        hole = h;
+                    }
+                }
+            }
+            h = (h + 1) & mask;
+        }
+    }
+
+    public int FindFreeSlot() {
+        for (int i = 0; i < this.Capacity; i = i + 1) {
+            if (!this.InUse[i]) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    public int FindOldestSlot() {
+        int victim = -1;
+        for (int i = 0; i < this.Capacity; i = i + 1) {
+            if (!this.InUse[i]) {
+                continue;
+            }
+            if (victim < 0 || this.Ticks[i] < this.Ticks[victim]) {
+                victim = i;
+            }
+        }
+        return victim;
+    }
+
+    public void WriteBitmap(int slot, nint pixels, int w, int h, ulong serial, ulong tick) {
+        this.PixelPtrs[slot] = pixels;
+        this.Widths[slot] = w;
+        this.Heights[slot] = h;
+        this.Ticks[slot] = tick;
+
+        nint bmp = this.BitmapPtr(slot);
+        if (bmp != 0) {
+            Marshal.WriteIntPtr(bmp, 0, pixels);
+            Marshal.WriteInt32(bmp, this.OffWidth, w);
+            Marshal.WriteInt32(bmp, this.OffHeight, h);
+            Marshal.WriteInt32(bmp, this.OffStride, w);
+            Marshal.WriteInt64(bmp, this.OffSerial, (long)serial);
+        }
+    }
+
+    public void DropSlot(int slot, bool trackBytes) {
+        if (slot < 0 || slot >= this.Capacity || !this.InUse[slot]) {
+            return;
+        }
+        this.RemoveHash(this.Hashes[slot], slot);
+        if (trackBytes) {
+            long bytes = (long)this.Widths[slot] * (long)this.Heights[slot] * 4L;
+            this.TrackedBytes = this.TrackedBytes - bytes;
+            if (this.TrackedBytes < 0L) {
+                this.TrackedBytes = 0L;
+            }
+        }
+        nint oldPix = this.PixelPtrs[slot];
+        if (oldPix != 0) {
+            NativeMemory.Free(oldPix);
+        }
+        nint bmp = this.BitmapPtr(slot);
+        if (bmp != 0) {
+            NativeMemory.Fill(bmp, 0, this.BitmapStrideBytes);
+        }
+        this.PixelPtrs[slot] = 0;
+        this.Widths[slot] = 0;
+        this.Heights[slot] = 0;
+        this.Hashes[slot] = 0UL;
+        this.Ticks[slot] = 0UL;
+        this.Keys[slot] = null;
+        this.InUse[slot] = false;
+        this.Count = this.Count - 1;
+    }
+
+    public long ComputeCurrentBytes() {
+        long total = 0L;
+        for (int i = 0; i < this.Capacity; i = i + 1) {
+            if (this.InUse[i]) {
+                total = total + (long)this.Widths[i] * (long)this.Heights[i] * 4L;
+            }
+        }
+        return total;
+    }
+}

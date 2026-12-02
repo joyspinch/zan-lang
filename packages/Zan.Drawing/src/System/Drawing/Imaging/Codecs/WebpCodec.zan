@@ -1,0 +1,1068 @@
+// WebpCodec.zan: Pure-Zan RFC 9649 WebP Lossless (VP8L) decoder with RIFF and
+// VP8X extended container unwrapping.
+// Supports LSB-first bit reading, simple & normal canonical prefix codes,
+// meta-prefix Huffman groups, color cache (1..11 bits), LZ77 backward
+// references with 2D distance map, and all 4 VP8L transforms (Predictor 0..13,
+// Color cross-channel, Subtract Green, and Color Indexing 1/2/4/8-bit).
+
+using System;
+
+namespace System.Drawing.Imaging.Codecs;
+
+internal class WebpBitReader {
+    public byte[] Data;
+    public int Pos;
+    public int End;
+    public ulong BitBuf;
+    public int BitCount;
+    public bool Error;
+
+    public WebpBitReader(byte[] data, int start, int end) {
+        this.Data = data;
+        this.Pos = start;
+        this.End = end;
+        this.BitBuf = 0UL;
+        this.BitCount = 0;
+        this.Error = false;
+    }
+
+    public void FillBits() {
+        while (this.BitCount <= 56 && this.Pos < this.End) {
+            ulong b = (ulong)(this.Data[this.Pos] & 255);
+            this.BitBuf = this.BitBuf | (b << this.BitCount);
+            this.BitCount = this.BitCount + 8;
+            this.Pos = this.Pos + 1;
+        }
+    }
+
+    public int ReadBits(int n) {
+        if (n <= 0) {
+            return 0;
+        }
+        if (this.BitCount < n) {
+            this.FillBits();
+            if (this.BitCount < n) {
+                this.Error = true;
+                return 0;
+            }
+        }
+        ulong mask = (1UL << n) - 1UL;
+        int val = (int)(this.BitBuf & mask);
+        this.BitBuf = this.BitBuf >> n;
+        this.BitCount = this.BitCount - n;
+        return val;
+    }
+
+    public uint Peek15() {
+        if (this.BitCount < 15) {
+            this.FillBits();
+        }
+        return (uint)(this.BitBuf & 32767UL);
+    }
+
+    public bool DropBits(int n) {
+        if (this.BitCount < n) {
+            this.FillBits();
+            if (this.BitCount < n) {
+                this.Error = true;
+                return false;
+            }
+        }
+        this.BitBuf = this.BitBuf >> n;
+        this.BitCount = this.BitCount - n;
+        return true;
+    }
+}
+
+internal class WebpPrefixCode {
+    public const int MaxBits = 15;
+    public const int FastBits = 9;
+    public const int FastSize = 512;
+    public const int FastMask = 511;
+
+    public bool IsSingle;
+    public int SingleSym;
+    public int[] FastSym;
+    public byte[] FastLen;
+    public int[] FirstCode;
+    public int[] MaxCode;
+    public int[] FirstIndex;
+    public int[] Symbols;
+
+    public WebpPrefixCode() {
+        this.IsSingle = false;
+        this.SingleSym = 0;
+        this.FastSym = new int[0];
+        this.FastLen = new byte[0];
+        this.FirstCode = new int[0];
+        this.MaxCode = new int[0];
+        this.FirstIndex = new int[0];
+        this.Symbols = new int[0];
+    }
+
+    public static uint ReverseBits(uint val, int len) {
+        uint rev = 0U;
+        for (int i = 0; i < len; i = i + 1) {
+            rev = (rev << 1) | (val & 1U);
+            val = val >> 1;
+        }
+        return rev;
+    }
+
+    public static uint Reverse15(uint val) {
+        uint rev = 0U;
+        for (int i = 0; i < 15; i = i + 1) {
+            rev = (rev << 1) | (val & 1U);
+            val = val >> 1;
+        }
+        return rev;
+    }
+
+    public void BuildSingle(int sym) {
+        this.IsSingle = true;
+        this.SingleSym = sym;
+    }
+
+    public void BuildTwo(int sym0, int sym1) {
+        this.IsSingle = false;
+        this.FastSym = new int[WebpPrefixCode.FastSize];
+        this.FastLen = new byte[WebpPrefixCode.FastSize];
+        for (int i = 0; i < WebpPrefixCode.FastSize; i = i + 1) {
+            this.FastSym[i] = (i & 1) == 0 ? sym0 : sym1;
+            this.FastLen[i] = (byte)1;
+        }
+    }
+
+    public bool BuildFromLengths(int[] codeLengths, int alphabetSize) {
+        int[] blCount = new int[WebpPrefixCode.MaxBits + 1];
+        int totalNonZero = 0;
+        int lastSym = 0;
+        int maxLen = 0;
+
+        for (int i = 0; i < alphabetSize; i = i + 1) {
+            int len = codeLengths[i];
+            if (len < 0 || len > WebpPrefixCode.MaxBits) {
+                return false;
+            }
+            if (len > 0) {
+                blCount[len] = blCount[len] + 1;
+                totalNonZero = totalNonZero + 1;
+                lastSym = i;
+                if (len > maxLen) {
+                    maxLen = len;
+                }
+            }
+        }
+
+        if (totalNonZero == 0) {
+            return false;
+        }
+        if (totalNonZero == 1) {
+            if (codeLengths[lastSym] != 1) {
+                return false;
+            }
+            this.BuildSingle(lastSym);
+            return true;
+        }
+
+        int[] firstCode = new int[WebpPrefixCode.MaxBits + 1];
+        int[] maxCode = new int[WebpPrefixCode.MaxBits + 1];
+        int[] firstIndex = new int[WebpPrefixCode.MaxBits + 1];
+        int[] nextCode = new int[WebpPrefixCode.MaxBits + 1];
+        int[] nextIndex = new int[WebpPrefixCode.MaxBits + 1];
+
+        int code = 0;
+        int symIdx = 0;
+        for (int len = 1; len <= WebpPrefixCode.MaxBits; len = len + 1) {
+            int cnt = blCount[len];
+            firstCode[len] = code;
+            nextCode[len] = code;
+            firstIndex[len] = symIdx;
+            nextIndex[len] = symIdx;
+            if (cnt == 0) {
+                maxCode[len] = -1;
+            } else {
+                if (code + cnt > (1 << len)) {
+                    return false;
+                }
+                maxCode[len] = code + cnt - 1;
+            }
+            symIdx = symIdx + cnt;
+            code = (code + cnt) << 1;
+        }
+
+        // Complete canonical Huffman tree must fill the entire code space.
+        if (code != (1 << (WebpPrefixCode.MaxBits + 1))) {
+            return false;
+        }
+
+        int[] symbols = new int[totalNonZero];
+        int[] fastSym = new int[WebpPrefixCode.FastSize];
+        byte[] fastLen = new byte[WebpPrefixCode.FastSize];
+
+        for (int sym = 0; sym < alphabetSize; sym = sym + 1) {
+            int len = codeLengths[sym];
+            if (len == 0) {
+                continue;
+            }
+            int c = nextCode[len];
+            nextCode[len] = c + 1;
+            int idx = nextIndex[len];
+            nextIndex[len] = idx + 1;
+            symbols[idx] = sym;
+
+            if (len <= WebpPrefixCode.FastBits) {
+                int rev = (int)WebpPrefixCode.ReverseBits((uint)c, len);
+                int step = 1 << len;
+                for (int slot = rev; slot < WebpPrefixCode.FastSize; slot = slot + step) {
+                    fastSym[slot] = sym;
+                    fastLen[slot] = (byte)len;
+                }
+            }
+        }
+
+        this.IsSingle = false;
+        this.FastSym = fastSym;
+        this.FastLen = fastLen;
+        this.FirstCode = firstCode;
+        this.MaxCode = maxCode;
+        this.FirstIndex = firstIndex;
+        this.Symbols = symbols;
+        return true;
+    }
+
+    public int Decode(WebpBitReader br) {
+        if (this.IsSingle) {
+            return this.SingleSym;
+        }
+        uint peek = br.Peek15();
+        int fastSlot = (int)(peek & (uint)WebpPrefixCode.FastMask);
+        int flen = this.FastLen[fastSlot] & 255;
+        if (flen > 0) {
+            if (!br.DropBits(flen)) {
+                return -1;
+            }
+            return this.FastSym[fastSlot];
+        }
+
+        uint rev15 = WebpPrefixCode.Reverse15(peek);
+        for (int len = WebpPrefixCode.FastBits + 1; len <= WebpPrefixCode.MaxBits; len = len + 1) {
+            int mc = this.MaxCode[len];
+            if (mc < 0) {
+                continue;
+            }
+            int c = (int)(rev15 >> (WebpPrefixCode.MaxBits - len));
+            int fc = this.FirstCode[len];
+            if (c >= fc && c <= mc) {
+                if (!br.DropBits(len)) {
+                    return -1;
+                }
+                return this.Symbols[this.FirstIndex[len] + (c - fc)];
+            }
+        }
+
+        br.Error = true;
+        return -1;
+    }
+}
+
+internal class WebpHuffmanGroup {
+    public WebpPrefixCode Green;
+    public WebpPrefixCode Red;
+    public WebpPrefixCode Blue;
+    public WebpPrefixCode Alpha;
+    public WebpPrefixCode Dist;
+
+    public WebpHuffmanGroup() {
+        this.Green = new WebpPrefixCode();
+        this.Red = new WebpPrefixCode();
+        this.Blue = new WebpPrefixCode();
+        this.Alpha = new WebpPrefixCode();
+        this.Dist = new WebpPrefixCode();
+    }
+}
+
+internal class WebpTransform {
+    public const int Predictor = 0;
+    public const int Color = 1;
+    public const int SubtractGreen = 2;
+    public const int ColorIndexing = 3;
+
+    public int Type;
+    public int SizeBits;
+    public int WidthBefore;
+    public int Height;
+    public int ColorTableSize;
+    public int WidthBits;
+    public uint[] Data;
+
+    public WebpTransform() {
+        this.Type = 0;
+        this.SizeBits = 0;
+        this.WidthBefore = 0;
+        this.Height = 0;
+        this.ColorTableSize = 0;
+        this.WidthBits = 0;
+        this.Data = new uint[0];
+    }
+}
+
+public static class WebpCodec {
+    private static readonly int[] CodeLengthOrder = new int[] {
+        17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    };
+
+    // RFC 9649 Section 4.2.2 2D distance map encoded as (dy << 4) | (8 - dx).
+    private static readonly byte[] DistanceMap = new byte[] {
+        0x18, 0x07, 0x17, 0x19, 0x28, 0x06, 0x27, 0x29,
+        0x16, 0x1a, 0x26, 0x2a, 0x38, 0x05, 0x37, 0x39,
+        0x15, 0x1b, 0x36, 0x3a, 0x25, 0x2b, 0x48, 0x04,
+        0x47, 0x49, 0x14, 0x1c, 0x35, 0x3b, 0x46, 0x4a,
+        0x24, 0x2c, 0x58, 0x45, 0x4b, 0x34, 0x3c, 0x03,
+        0x57, 0x59, 0x13, 0x1d, 0x56, 0x5a, 0x23, 0x2d,
+        0x44, 0x4c, 0x55, 0x5b, 0x33, 0x3d, 0x68, 0x02,
+        0x67, 0x69, 0x12, 0x1e, 0x66, 0x6a, 0x22, 0x2e,
+        0x54, 0x5c, 0x43, 0x4d, 0x65, 0x6b, 0x32, 0x3e,
+        0x78, 0x01, 0x77, 0x79, 0x53, 0x5d, 0x11, 0x1f,
+        0x64, 0x6c, 0x42, 0x4e, 0x76, 0x7a, 0x21, 0x2f,
+        0x75, 0x7b, 0x31, 0x3f, 0x63, 0x6d, 0x52, 0x5e,
+        0x00, 0x74, 0x7c, 0x41, 0x4f, 0x10, 0x20, 0x62,
+        0x6e, 0x30, 0x73, 0x7d, 0x51, 0x5f, 0x40, 0x72,
+        0x7e, 0x61, 0x6f, 0x50, 0x71, 0x7f, 0x60, 0x70
+    };
+
+    private static uint ReadUInt32LE(byte[] data, int offset) {
+        uint b0 = (uint)(data[offset] & 255);
+        uint b1 = (uint)(data[offset + 1] & 255);
+        uint b2 = (uint)(data[offset + 2] & 255);
+        uint b3 = (uint)(data[offset + 3] & 255);
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+
+    private static bool MatchFourCC(byte[] data, int offset, byte c0, byte c1, byte c2, byte c3) {
+        if (offset + 4 > data.Length) {
+            return false;
+        }
+        return data[offset] == c0
+            && data[offset + 1] == c1
+            && data[offset + 2] == c2
+            && data[offset + 3] == c3;
+    }
+
+    private static int DivRoundUp(int num, int shift) {
+        return (num + (1 << shift) - 1) >> shift;
+    }
+
+    public static bool IsWebp(byte[] data) {
+        if (data == null || data.Length < 12) {
+            return false;
+        }
+        // "RIFF"
+        if (!WebpCodec.MatchFourCC(data, 0, (byte)82, (byte)73, (byte)70, (byte)70)) {
+            return false;
+        }
+        // "WEBP"
+        if (!WebpCodec.MatchFourCC(data, 8, (byte)87, (byte)69, (byte)66, (byte)80)) {
+            return false;
+        }
+        uint riffSize = WebpCodec.ReadUInt32LE(data, 4);
+        if (riffSize < 4U) {
+            return false;
+        }
+        return true;
+    }
+
+    private static bool LocateVp8lPayload(byte[] data, out int payloadStart, out int payloadEnd) {
+        payloadStart = 0;
+        payloadEnd = 0;
+        if (!WebpCodec.IsWebp(data)) {
+            return false;
+        }
+
+        uint riffSize = WebpCodec.ReadUInt32LE(data, 4);
+        long riffEndL = 8L + (long)riffSize;
+        int limit = riffEndL < (long)data.Length ? (int)riffEndL : data.Length;
+
+        int pos = 12;
+        bool sawVp8x = false;
+
+        while (pos + 8 <= limit) {
+            uint chunkSize = WebpCodec.ReadUInt32LE(data, pos + 4);
+            long dataStartL = (long)pos + 8L;
+            long dataEndL = dataStartL + (long)chunkSize;
+            if (dataEndL > (long)limit || dataEndL < dataStartL) {
+                return false;
+            }
+            int dataStart = (int)dataStartL;
+            int dataEnd = (int)dataEndL;
+
+            // "VP8L"
+            if (WebpCodec.MatchFourCC(data, pos, (byte)86, (byte)80, (byte)56, (byte)76)) {
+                payloadStart = dataStart;
+                payloadEnd = dataEnd;
+                return true;
+            }
+            // "VP8 " (lossy bitstream — unsupported by VP8L decoder)
+            if (WebpCodec.MatchFourCC(data, pos, (byte)86, (byte)80, (byte)56, (byte)32)) {
+                return false;
+            }
+            // "VP8X" (extended container header — validate and continue scanning for VP8L)
+            if (WebpCodec.MatchFourCC(data, pos, (byte)86, (byte)80, (byte)56, (byte)88)) {
+                if (sawVp8x || chunkSize < 10U) {
+                    return false;
+                }
+                sawVp8x = true;
+            }
+
+            long padded = (long)chunkSize + ((long)chunkSize & 1L);
+            long nextPosL = dataStartL + padded;
+            if (nextPosL <= (long)pos || nextPosL > (long)limit) {
+                break;
+            }
+            pos = (int)nextPosL;
+        }
+        return false;
+    }
+
+    private static WebpPrefixCode ReadPrefixCode(WebpBitReader br, int alphabetSize) {
+        if (alphabetSize <= 0 || br.Error) {
+            return null;
+        }
+        int isSimple = br.ReadBits(1);
+        if (br.Error) {
+            return null;
+        }
+        WebpPrefixCode table = new WebpPrefixCode();
+
+        if (isSimple == 1) {
+            int numSymbols = br.ReadBits(1) + 1;
+            int isFirst8Bits = br.ReadBits(1);
+            int sym0 = br.ReadBits(isFirst8Bits == 1 ? 8 : 1);
+            if (br.Error || sym0 >= alphabetSize) {
+                return null;
+            }
+            if (numSymbols == 1) {
+                table.BuildSingle(sym0);
+                return table;
+            }
+            int sym1 = br.ReadBits(8);
+            if (br.Error || sym1 >= alphabetSize) {
+                return null;
+            }
+            table.BuildTwo(sym0, sym1);
+            return table;
+        }
+
+        // Normal prefix code: read code-length-code lengths first.
+        int numCodeLenCodes = br.ReadBits(4) + 4;
+        if (br.Error || numCodeLenCodes > 19) {
+            return null;
+        }
+        int[] clCodeLengths = new int[19];
+        for (int i = 0; i < numCodeLenCodes; i = i + 1) {
+            clCodeLengths[WebpCodec.CodeLengthOrder[i]] = br.ReadBits(3);
+        }
+        if (br.Error) {
+            return null;
+        }
+
+        WebpPrefixCode clTable = new WebpPrefixCode();
+        if (!clTable.BuildFromLengths(clCodeLengths, 19)) {
+            return null;
+        }
+
+        int useMaxSymbol = br.ReadBits(1);
+        if (br.Error) {
+            return null;
+        }
+        int maxSymbol = alphabetSize;
+        if (useMaxSymbol == 1) {
+            int lengthNBits = 2 + 2 * br.ReadBits(3);
+            maxSymbol = 2 + br.ReadBits(lengthNBits);
+            if (br.Error || maxSymbol > alphabetSize) {
+                return null;
+            }
+        }
+
+        int[] codeLengths = new int[alphabetSize];
+        int prevCodeLen = 8;
+        int symbol = 0;
+        int remaining = maxSymbol;
+
+        while (symbol < alphabetSize) {
+            if (remaining <= 0) {
+                break;
+            }
+            remaining = remaining - 1;
+
+            int codeLen = clTable.Decode(br);
+            if (codeLen < 0 || br.Error) {
+                return null;
+            }
+            if (codeLen < 16) {
+                codeLengths[symbol] = codeLen;
+                symbol = symbol + 1;
+                if (codeLen != 0) {
+                    prevCodeLen = codeLen;
+                }
+            } else {
+                int repeat = 0;
+                int fillVal = 0;
+                if (codeLen == 16) {
+                    repeat = br.ReadBits(2) + 3;
+                    fillVal = prevCodeLen;
+                } else if (codeLen == 17) {
+                    repeat = br.ReadBits(3) + 3;
+                    fillVal = 0;
+                } else if (codeLen == 18) {
+                    repeat = br.ReadBits(7) + 11;
+                    fillVal = 0;
+                } else {
+                    return null;
+                }
+                if (br.Error || symbol + repeat > alphabetSize) {
+                    return null;
+                }
+                for (int r = 0; r < repeat; r = r + 1) {
+                    codeLengths[symbol] = fillVal;
+                    symbol = symbol + 1;
+                }
+            }
+        }
+
+        if (!table.BuildFromLengths(codeLengths, alphabetSize)) {
+            return null;
+        }
+        return table;
+    }
+
+    private static int DecodeLz77Value(WebpBitReader br, int prefixCode) {
+        if (prefixCode < 4) {
+            return prefixCode + 1;
+        }
+        int extraBits = (prefixCode - 2) >> 1;
+        int offset = (2 + (prefixCode & 1)) << extraBits;
+        int extra = br.ReadBits(extraBits);
+        return offset + extra + 1;
+    }
+
+    private static int PlaneCodeToDistance(int width, int planeCode) {
+        if (planeCode > 120) {
+            return planeCode - 120;
+        }
+        int code = WebpCodec.DistanceMap[planeCode - 1] & 255;
+        int dy = code >> 4;
+        int dx = 8 - (code & 15);
+        int dist = dy * width + dx;
+        return dist >= 1 ? dist : 1;
+    }
+
+    private static uint[] DecodeImageStream(WebpBitReader br, int width, int height, bool isMainImage) {
+        if (width <= 0 || height <= 0 || br.Error) {
+            return null;
+        }
+        long totalPixelsL = (long)width * (long)height;
+        if (totalPixelsL <= 0L || totalPixelsL > 67108864L) {
+            return null;
+        }
+        int totalPixels = (int)totalPixelsL;
+
+        // Color cache header
+        int useColorCache = br.ReadBits(1);
+        int colorCacheBits = 0;
+        int colorCacheSize = 0;
+        uint[] colorCache = new uint[0];
+        if (useColorCache == 1) {
+            colorCacheBits = br.ReadBits(4);
+            if (br.Error || colorCacheBits < 1 || colorCacheBits > 11) {
+                return null;
+            }
+            colorCacheSize = 1 << colorCacheBits;
+            colorCache = new uint[colorCacheSize];
+        }
+        if (br.Error) {
+            return null;
+        }
+
+        // Meta-prefix codes (Huffman groups), present only on the main image stream.
+        bool useMetaPrefix = false;
+        int huffmanBits = 0;
+        int huffmanW = 0;
+        uint[] entropyImg = new uint[0];
+        int numGroups = 1;
+
+        if (isMainImage) {
+            int metaFlag = br.ReadBits(1);
+            if (br.Error) {
+                return null;
+            }
+            if (metaFlag == 1) {
+                useMetaPrefix = true;
+                huffmanBits = br.ReadBits(3) + 2;
+                if (br.Error) {
+                    return null;
+                }
+                huffmanW = WebpCodec.DivRoundUp(width, huffmanBits);
+                int huffmanH = WebpCodec.DivRoundUp(height, huffmanBits);
+                entropyImg = WebpCodec.DecodeImageStream(br, huffmanW, huffmanH, false);
+                if (entropyImg == null) {
+                    return null;
+                }
+                int maxGroup = 0;
+                for (int i = 0; i < entropyImg.Length; i = i + 1) {
+                    int gIdx = (int)((entropyImg[i] >> 8) & 65535U);
+                    if (gIdx > maxGroup) {
+                        maxGroup = gIdx;
+                    }
+                }
+                numGroups = maxGroup + 1;
+                if (numGroups > 65536) {
+                    return null;
+                }
+            }
+        }
+
+        // Read all Huffman groups (5 prefix codes each).
+        int greenAlphabet = 256 + 24 + colorCacheSize;
+        WebpHuffmanGroup[] groups = new WebpHuffmanGroup[numGroups];
+        for (int g = 0; g < numGroups; g = g + 1) {
+            WebpHuffmanGroup grp = new WebpHuffmanGroup();
+            grp.Green = WebpCodec.ReadPrefixCode(br, greenAlphabet);
+            if (grp.Green == null) { return null; }
+            grp.Red = WebpCodec.ReadPrefixCode(br, 256);
+            if (grp.Red == null) { return null; }
+            grp.Blue = WebpCodec.ReadPrefixCode(br, 256);
+            if (grp.Blue == null) { return null; }
+            grp.Alpha = WebpCodec.ReadPrefixCode(br, 256);
+            if (grp.Alpha == null) { return null; }
+            grp.Dist = WebpCodec.ReadPrefixCode(br, 40);
+            if (grp.Dist == null) { return null; }
+            groups[g] = grp;
+        }
+
+        uint[] pixels = new uint[totalPixels];
+        int cacheShift = colorCacheBits > 0 ? (32 - colorCacheBits) : 0;
+        uint cacheMask = colorCacheSize > 0 ? (uint)(colorCacheSize - 1) : 0U;
+        int pos = 0;
+        int x = 0;
+        int y = 0;
+        WebpHuffmanGroup curGroup = groups[0];
+
+        while (pos < totalPixels) {
+            if (useMetaPrefix) {
+                int gIdx = (int)((entropyImg[(y >> huffmanBits) * huffmanW + (x >> huffmanBits)] >> 8) & 65535U);
+                curGroup = groups[gIdx];
+            }
+
+            int greenSym = curGroup.Green.Decode(br);
+            if (greenSym < 0 || br.Error) {
+                return null;
+            }
+
+            if (greenSym < 256) {
+                int r = curGroup.Red.Decode(br);
+                int b = curGroup.Blue.Decode(br);
+                int a = curGroup.Alpha.Decode(br);
+                if (r < 0 || b < 0 || a < 0 || br.Error) {
+                    return null;
+                }
+                uint argb = ((uint)a << 24) | ((uint)r << 16) | ((uint)greenSym << 8) | (uint)b;
+                pixels[pos] = argb;
+                if (colorCacheBits > 0) {
+                    ulong prod = (0x1e35a7bdUL * (ulong)argb) & 0xFFFFFFFFUL;
+                    int hash = (int)((prod >> cacheShift) & (ulong)cacheMask);
+                    colorCache[hash] = argb;
+                }
+                pos = pos + 1;
+                x = x + 1;
+                if (x == width) {
+                    x = 0;
+                    y = y + 1;
+                }
+            } else if (greenSym < 256 + 24) {
+                int len = WebpCodec.DecodeLz77Value(br, greenSym - 256);
+                int distPrefix = curGroup.Dist.Decode(br);
+                if (distPrefix < 0 || br.Error) {
+                    return null;
+                }
+                int distCode = WebpCodec.DecodeLz77Value(br, distPrefix);
+                if (br.Error) {
+                    return null;
+                }
+                int dist = WebpCodec.PlaneCodeToDistance(width, distCode);
+                if (dist <= 0 || dist > pos || pos + len > totalPixels) {
+                    return null;
+                }
+                for (int k = 0; k < len; k = k + 1) {
+                    uint p = pixels[pos - dist];
+                    pixels[pos] = p;
+                    if (colorCacheBits > 0) {
+                        ulong prod = (0x1e35a7bdUL * (ulong)p) & 0xFFFFFFFFUL;
+                        int hash = (int)((prod >> cacheShift) & (ulong)cacheMask);
+                        colorCache[hash] = p;
+                    }
+                    pos = pos + 1;
+                }
+                if (useMetaPrefix) {
+                    x = pos % width;
+                    y = pos / width;
+                }
+            } else {
+                int cacheIdx = greenSym - (256 + 24);
+                if (colorCacheBits <= 0 || cacheIdx >= colorCacheSize) {
+                    return null;
+                }
+                uint argb = colorCache[cacheIdx];
+                pixels[pos] = argb;
+                pos = pos + 1;
+                x = x + 1;
+                if (x == width) {
+                    x = 0;
+                    y = y + 1;
+                }
+            }
+        }
+
+        return pixels;
+    }
+
+    private static uint AddPixels(uint a, uint b) {
+        uint ca = ((a >> 24) + (b >> 24)) & 255U;
+        uint cr = (((a >> 16) & 255U) + ((b >> 16) & 255U)) & 255U;
+        uint cg = (((a >> 8) & 255U) + ((b >> 8) & 255U)) & 255U;
+        uint cb = ((a & 255U) + (b & 255U)) & 255U;
+        return (ca << 24) | (cr << 16) | (cg << 8) | cb;
+    }
+
+    private static uint Average2(uint a, uint b) {
+        uint ca = (((a >> 24) & 255U) + ((b >> 24) & 255U)) >> 1;
+        uint cr = (((a >> 16) & 255U) + ((b >> 16) & 255U)) >> 1;
+        uint cg = (((a >> 8) & 255U) + ((b >> 8) & 255U)) >> 1;
+        uint cb = ((a & 255U) + (b & 255U)) >> 1;
+        return (ca << 24) | (cr << 16) | (cg << 8) | cb;
+    }
+
+    private static int Clamp255(int v) {
+        if (v < 0) { return 0; }
+        if (v > 255) { return 255; }
+        return v;
+    }
+
+    private static int AbsInt(int v) {
+        return v < 0 ? -v : v;
+    }
+
+    private static uint PredictSelect(uint left, uint top, uint topLeft) {
+        int la = (int)((left >> 24) & 255U);
+        int lr = (int)((left >> 16) & 255U);
+        int lg = (int)((left >> 8) & 255U);
+        int lb = (int)(left & 255U);
+
+        int ta = (int)((top >> 24) & 255U);
+        int tr = (int)((top >> 16) & 255U);
+        int tg = (int)((top >> 8) & 255U);
+        int tb = (int)(top & 255U);
+
+        int tla = (int)((topLeft >> 24) & 255U);
+        int tlr = (int)((topLeft >> 16) & 255U);
+        int tlg = (int)((topLeft >> 8) & 255U);
+        int tlb = (int)(topLeft & 255U);
+
+        int pa = la + ta - tla;
+        int pr = lr + tr - tlr;
+        int pg = lg + tg - tlg;
+        int pb = lb + tb - tlb;
+
+        int distL = WebpCodec.AbsInt(pa - la) + WebpCodec.AbsInt(pr - lr)
+            + WebpCodec.AbsInt(pg - lg) + WebpCodec.AbsInt(pb - lb);
+        int distT = WebpCodec.AbsInt(pa - ta) + WebpCodec.AbsInt(pr - tr)
+            + WebpCodec.AbsInt(pg - tg) + WebpCodec.AbsInt(pb - tb);
+
+        return distL < distT ? left : top;
+    }
+
+    private static uint ClampAddSubtractFull(uint left, uint top, uint topLeft) {
+        int a = WebpCodec.Clamp255((int)((left >> 24) & 255U) + (int)((top >> 24) & 255U) - (int)((topLeft >> 24) & 255U));
+        int r = WebpCodec.Clamp255((int)((left >> 16) & 255U) + (int)((top >> 16) & 255U) - (int)((topLeft >> 16) & 255U));
+        int g = WebpCodec.Clamp255((int)((left >> 8) & 255U) + (int)((top >> 8) & 255U) - (int)((topLeft >> 8) & 255U));
+        int b = WebpCodec.Clamp255((int)(left & 255U) + (int)(top & 255U) - (int)(topLeft & 255U));
+        return ((uint)a << 24) | ((uint)r << 16) | ((uint)g << 8) | (uint)b;
+    }
+
+    private static uint ClampAddSubtractHalf(uint avg, uint topLeft) {
+        int aa = (int)((avg >> 24) & 255U);
+        int ar = (int)((avg >> 16) & 255U);
+        int ag = (int)((avg >> 8) & 255U);
+        int ab = (int)(avg & 255U);
+
+        int tla = (int)((topLeft >> 24) & 255U);
+        int tlr = (int)((topLeft >> 16) & 255U);
+        int tlg = (int)((topLeft >> 8) & 255U);
+        int tlb = (int)(topLeft & 255U);
+
+        int a = WebpCodec.Clamp255(aa + (aa - tla) / 2);
+        int r = WebpCodec.Clamp255(ar + (ar - tlr) / 2);
+        int g = WebpCodec.Clamp255(ag + (ag - tlg) / 2);
+        int b = WebpCodec.Clamp255(ab + (ab - tlb) / 2);
+        return ((uint)a << 24) | ((uint)r << 16) | ((uint)g << 8) | (uint)b;
+    }
+
+    private static uint ComputePrediction(int mode, uint left, uint top, uint topLeft, uint topRight) {
+        if (mode == 0) { return 0xFF000000U; }
+        if (mode == 1) { return left; }
+        if (mode == 2) { return top; }
+        if (mode == 3) { return topRight; }
+        if (mode == 4) { return topLeft; }
+        if (mode == 5) { return WebpCodec.Average2(WebpCodec.Average2(left, topRight), top); }
+        if (mode == 6) { return WebpCodec.Average2(left, topLeft); }
+        if (mode == 7) { return WebpCodec.Average2(left, top); }
+        if (mode == 8) { return WebpCodec.Average2(topLeft, top); }
+        if (mode == 9) { return WebpCodec.Average2(top, topRight); }
+        if (mode == 10) { return WebpCodec.Average2(WebpCodec.Average2(left, topLeft), WebpCodec.Average2(top, topRight)); }
+        if (mode == 11) { return WebpCodec.PredictSelect(left, top, topLeft); }
+        if (mode == 12) { return WebpCodec.ClampAddSubtractFull(left, top, topLeft); }
+        if (mode == 13) { return WebpCodec.ClampAddSubtractHalf(WebpCodec.Average2(left, top), topLeft); }
+        return 0xFF000000U;
+    }
+
+    private static void ApplyInversePredictor(uint[] pixels, WebpTransform tf) {
+        int w = tf.WidthBefore;
+        int h = tf.Height;
+        int sizeBits = tf.SizeBits;
+        int blockW = WebpCodec.DivRoundUp(w, sizeBits);
+        uint[] predData = tf.Data;
+
+        // Pixel (0, 0) uses opaque black prediction.
+        pixels[0] = WebpCodec.AddPixels(pixels[0], 0xFF000000U);
+
+        // First row (y = 0, x > 0) always predicts from left neighbor.
+        for (int x = 1; x < w; x = x + 1) {
+            pixels[x] = WebpCodec.AddPixels(pixels[x], pixels[x - 1]);
+        }
+
+        // Remaining rows (y > 0).
+        for (int y = 1; y < h; y = y + 1) {
+            int rowStart = y * w;
+            int prevRowStart = (y - 1) * w;
+            int predRowOff = (y >> sizeBits) * blockW;
+
+            // Leftmost column always predicts from top neighbor.
+            pixels[rowStart] = WebpCodec.AddPixels(pixels[rowStart], pixels[prevRowStart]);
+
+            for (int x = 1; x < w; x = x + 1) {
+                int mode = (int)((predData[predRowOff + (x >> sizeBits)] >> 8) & 255U);
+                uint left = pixels[rowStart + x - 1];
+                uint top = pixels[prevRowStart + x];
+                uint topLeft = pixels[prevRowStart + x - 1];
+                // RFC 9649 Section 3.1: when x == w - 1, TR wraps to (0, y).
+                uint topRight = (x + 1 < w) ? pixels[prevRowStart + x + 1] : pixels[rowStart];
+                uint pred = WebpCodec.ComputePrediction(mode, left, top, topLeft, topRight);
+                pixels[rowStart + x] = WebpCodec.AddPixels(pixels[rowStart + x], pred);
+            }
+        }
+    }
+
+    private static int Signed8(int v) {
+        return v >= 128 ? v - 256 : v;
+    }
+
+    private static void ApplyInverseColor(uint[] pixels, WebpTransform tf) {
+        int w = tf.WidthBefore;
+        int h = tf.Height;
+        int sizeBits = tf.SizeBits;
+        int blockW = WebpCodec.DivRoundUp(w, sizeBits);
+        uint[] colorData = tf.Data;
+
+        for (int y = 0; y < h; y = y + 1) {
+            int rowStart = y * w;
+            int colorRowOff = (y >> sizeBits) * blockW;
+            for (int x = 0; x < w; x = x + 1) {
+                uint m = colorData[colorRowOff + (x >> sizeBits)];
+                int greenToRed = WebpCodec.Signed8((int)(m & 255U));
+                int greenToBlue = WebpCodec.Signed8((int)((m >> 8) & 255U));
+                int redToBlue = WebpCodec.Signed8((int)((m >> 16) & 255U));
+
+                uint argb = pixels[rowStart + x];
+                uint a = (argb >> 24) & 255U;
+                int r = (int)((argb >> 16) & 255U);
+                int g = (int)((argb >> 8) & 255U);
+                int b = (int)(argb & 255U);
+
+                int sg = WebpCodec.Signed8(g);
+                int newR = (r + ((greenToRed * sg) >> 5)) & 255;
+                int newB = (b + ((greenToBlue * sg) >> 5)) & 255;
+                newB = (newB + ((redToBlue * WebpCodec.Signed8(newR)) >> 5)) & 255;
+
+                pixels[rowStart + x] = (a << 24) | ((uint)newR << 16) | ((uint)g << 8) | (uint)newB;
+            }
+        }
+    }
+
+    private static void ApplyInverseSubtractGreen(uint[] pixels) {
+        int n = pixels.Length;
+        for (int i = 0; i < n; i = i + 1) {
+            uint p = pixels[i];
+            uint a = p & 0xFF000000U;
+            uint g = (p >> 8) & 255U;
+            uint r = (((p >> 16) & 255U) + g) & 255U;
+            uint b = ((p & 255U) + g) & 255U;
+            pixels[i] = a | (r << 16) | (g << 8) | b;
+        }
+    }
+
+    private static uint[] ApplyInverseColorIndexing(uint[] packed, WebpTransform tf) {
+        int dstW = tf.WidthBefore;
+        int h = tf.Height;
+        int widthBits = tf.WidthBits;
+        int palSize = tf.ColorTableSize;
+        uint[] palette = tf.Data;
+
+        if (widthBits == 0) {
+            int n = dstW * h;
+            for (int i = 0; i < n; i = i + 1) {
+                int idx = (int)((packed[i] >> 8) & 255U);
+                packed[i] = idx < palSize ? palette[idx] : 0U;
+            }
+            return packed;
+        }
+
+        int srcW = WebpCodec.DivRoundUp(dstW, widthBits);
+        int bitsPerPixel = 8 >> widthBits;
+        int pixelMask = (1 << bitsPerPixel) - 1;
+        int pixelsPerWord = 1 << widthBits;
+        uint[] unpacked = new uint[dstW * h];
+
+        for (int y = 0; y < h; y = y + 1) {
+            int srcRow = y * srcW;
+            int dstRow = y * dstW;
+            int dstX = 0;
+            for (int sx = 0; sx < srcW; sx = sx + 1) {
+                int word = (int)((packed[srcRow + sx] >> 8) & 255U);
+                for (int k = 0; k < pixelsPerWord && dstX < dstW; k = k + 1) {
+                    int idx = word & pixelMask;
+                    unpacked[dstRow + dstX] = idx < palSize ? palette[idx] : 0U;
+                    word = word >> bitsPerPixel;
+                    dstX = dstX + 1;
+                }
+            }
+        }
+        return unpacked;
+    }
+
+    public static DecodedImage Decode(byte[] data) {
+        int payloadStart = 0;
+        int payloadEnd = 0;
+        if (!WebpCodec.LocateVp8lPayload(data, out payloadStart, out payloadEnd)) {
+            return null;
+        }
+        if (payloadEnd - payloadStart < 5) {
+            return null;
+        }
+        // VP8L signature byte 0x2F
+        if ((data[payloadStart] & 255) != 0x2F) {
+            return null;
+        }
+
+        WebpBitReader br = new WebpBitReader(data, payloadStart + 1, payloadEnd);
+        int width = br.ReadBits(14) + 1;
+        int height = br.ReadBits(14) + 1;
+        int alphaIsUsed = br.ReadBits(1);
+        int version = br.ReadBits(3);
+        if (br.Error || version != 0 || !DecodedImage.CheckDimensions(width, height)) {
+            return null;
+        }
+        // Suppress unused hint warning while documenting spec field
+        if (alphaIsUsed < 0) {
+            return null;
+        }
+
+        WebpTransform[] transforms = new WebpTransform[4];
+        bool[] seenTransform = new bool[4];
+        int transformCount = 0;
+        int curWidth = width;
+
+        while (br.ReadBits(1) == 1) {
+            if (br.Error || transformCount >= 4) {
+                return null;
+            }
+            int tfType = br.ReadBits(2);
+            if (br.Error || tfType < 0 || tfType > 3 || seenTransform[tfType]) {
+                return null;
+            }
+            seenTransform[tfType] = true;
+
+            WebpTransform tf = new WebpTransform();
+            tf.Type = tfType;
+            tf.WidthBefore = curWidth;
+            tf.Height = height;
+
+            if (tfType == WebpTransform.Predictor || tfType == WebpTransform.Color) {
+                int sizeBits = br.ReadBits(3) + 2;
+                if (br.Error) {
+                    return null;
+                }
+                tf.SizeBits = sizeBits;
+                int bw = WebpCodec.DivRoundUp(curWidth, sizeBits);
+                int bh = WebpCodec.DivRoundUp(height, sizeBits);
+                tf.Data = WebpCodec.DecodeImageStream(br, bw, bh, false);
+                if (tf.Data == null) {
+                    return null;
+                }
+            } else if (tfType == WebpTransform.ColorIndexing) {
+                int palSize = br.ReadBits(8) + 1;
+                if (br.Error || palSize <= 0 || palSize > 256) {
+                    return null;
+                }
+                uint[] pal = WebpCodec.DecodeImageStream(br, palSize, 1, false);
+                if (pal == null) {
+                    return null;
+                }
+                // Palette entries are delta-encoded modulo 256 per channel.
+                for (int i = 1; i < palSize; i = i + 1) {
+                    pal[i] = WebpCodec.AddPixels(pal[i], pal[i - 1]);
+                }
+                int widthBits = 0;
+                if (palSize <= 2) {
+                    widthBits = 3;
+                } else if (palSize <= 4) {
+                    widthBits = 2;
+                } else if (palSize <= 16) {
+                    widthBits = 1;
+                }
+                tf.ColorTableSize = palSize;
+                tf.WidthBits = widthBits;
+                tf.Data = pal;
+                if (widthBits > 0) {
+                    curWidth = WebpCodec.DivRoundUp(curWidth, widthBits);
+                }
+            }
+
+            transforms[transformCount] = tf;
+            transformCount = transformCount + 1;
+        }
+        if (br.Error) {
+            return null;
+        }
+
+        uint[] pixels = WebpCodec.DecodeImageStream(br, curWidth, height, true);
+        if (pixels == null) {
+            return null;
+        }
+
+        // Apply inverse transforms in reverse order.
+        for (int i = transformCount - 1; i >= 0; i = i - 1) {
+            WebpTransform tf = transforms[i];
+            if (tf.Type == WebpTransform.SubtractGreen) {
+                WebpCodec.ApplyInverseSubtractGreen(pixels);
+            } else if (tf.Type == WebpTransform.Color) {
+                WebpCodec.ApplyInverseColor(pixels, tf);
+            } else if (tf.Type == WebpTransform.Predictor) {
+                WebpCodec.ApplyInversePredictor(pixels, tf);
+            } else if (tf.Type == WebpTransform.ColorIndexing) {
+                pixels = WebpCodec.ApplyInverseColorIndexing(pixels, tf);
+            }
+        }
+
+        return DecodedImage.FromArgb32(width, height, pixels, width);
+    }
+}

@@ -1,0 +1,879 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+namespace System.Drawing.Imaging.Codecs;
+
+// Pure-Zan thread-safe image cache and multi-frame animation decoder engine
+// backing System.Drawing.Imaging.ImageCodec with zero native DLL dependencies.
+public static class ImageCacheEngine {
+    private const int FileCacheCap = 1024;
+    private const int FileHashCap = 2048;
+    private const int MemCacheCap = 2048;
+    private const int MemHashCap = 4096;
+    private const int BadPathCap = 256;
+    private const int MaxKeyLen = 511;
+    private const int MaxFileBytes = 268435456;
+    private const int MaxAnimFileBytes = 134217728;
+    private const long MaxAnimTotalPixels = 134217728L;
+    private const int MaxSvgBytes = 67108864;
+
+    private static int stateLock = 0;
+    private static ImageCachePool fileCache = null;
+    private static ImageCachePool memCache = null;
+    private static string[] badPaths = null;
+    private static ulong[] badHashes = null;
+    private static int badCount = 0;
+    private static int badNext = 0;
+    private static ulong tickCounter = 0UL;
+    private static ulong serialCounter = 0UL;
+
+    private static int animLock = 0;
+    private static List<ImageAnimEntry> animTable = null;
+
+    private static void AcquireStateLock() {
+        while (true) {
+            if (Atomic.Load(ref ImageCacheEngine.stateLock, MemoryOrder.Relaxed) == 0 &&
+                Atomic.CompareExchangeBool(ref ImageCacheEngine.stateLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+            Atomic.Pause();
+        }
+    }
+
+    private static void ReleaseStateLock() {
+        Atomic.Store(ref ImageCacheEngine.stateLock, 0, MemoryOrder.Release);
+    }
+
+    private static void AcquireAnimLock() {
+        while (true) {
+            if (Atomic.Load(ref ImageCacheEngine.animLock, MemoryOrder.Relaxed) == 0 &&
+                Atomic.CompareExchangeBool(ref ImageCacheEngine.animLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+            Atomic.Pause();
+        }
+    }
+
+    private static void ReleaseAnimLock() {
+        Atomic.Store(ref ImageCacheEngine.animLock, 0, MemoryOrder.Release);
+    }
+
+    private static void EnsureCacheInitialized() {
+        if (ImageCacheEngine.fileCache == null) {
+            ImageCacheEngine.fileCache = new ImageCachePool(ImageCacheEngine.FileCacheCap, ImageCacheEngine.FileHashCap);
+            ImageCacheEngine.memCache = new ImageCachePool(ImageCacheEngine.MemCacheCap, ImageCacheEngine.MemHashCap);
+            ImageCacheEngine.badPaths = new string[ImageCacheEngine.BadPathCap];
+            ImageCacheEngine.badHashes = new ulong[ImageCacheEngine.BadPathCap];
+            ImageCacheEngine.badCount = 0;
+            ImageCacheEngine.badNext = 0;
+        }
+    }
+
+    private static void EnsureAnimInitialized() {
+        if (ImageCacheEngine.animTable == null) {
+            ImageCacheEngine.animTable = new List<ImageAnimEntry>();
+        }
+    }
+
+    private static ulong NextTick() {
+        ImageCacheEngine.tickCounter = ImageCacheEngine.tickCounter + 1UL;
+        return ImageCacheEngine.tickCounter;
+    }
+
+    private static ulong NextSerial() {
+        ImageCacheEngine.serialCounter = ImageCacheEngine.serialCounter + 1UL;
+        return (1UL << 63) | ImageCacheEngine.serialCounter;
+    }
+
+    private static bool IsMemKey(string key) {
+        if (key == null || key.Length < 4) {
+            return false;
+        }
+        return (int)key[0] == 109 && (int)key[1] == 101 && (int)key[2] == 109 && (int)key[3] == 58;
+    }
+
+    private static ulong HashKey(string key) {
+        ulong h = 14695981039346656037UL;
+        int n = key.Length;
+        if (n > ImageCacheEngine.MaxKeyLen) {
+            n = ImageCacheEngine.MaxKeyLen;
+        }
+        for (int i = 0; i < n; i = i + 1) {
+            h = h ^ (ulong)((int)key[i] & 255);
+            h = h * 1099511628211UL;
+        }
+        return h != 0UL ? h : 1UL;
+    }
+
+    private static int ParseEnvDim(string envName) {
+        string val = Environment.GetEnvironmentVariable(envName);
+        if (val == null || val.Length == 0) {
+            return 0;
+        }
+        int pos = 0;
+        int len = val.Length;
+        while (pos < len && ((int)val[pos] == 32 || (int)val[pos] == 9)) {
+            pos = pos + 1;
+        }
+        long acc = 0L;
+        int digits = 0;
+        while (pos < len) {
+            int ch = (int)val[pos];
+            if (ch < 48 || ch > 57) {
+                break;
+            }
+            acc = acc * 10L + (long)(ch - 48);
+            digits = digits + 1;
+            if (acc > 100000L) {
+                break;
+            }
+            pos = pos + 1;
+        }
+        if (digits == 0 || acc < 64L || acc > 16384L) {
+            return 0;
+        }
+        return (int)acc;
+    }
+
+    private static int ResolveDimCap(int requestedMax, bool isMem) {
+        int envMax = 0;
+        if (isMem) {
+            envMax = ImageCacheEngine.ParseEnvDim("ZAN_IMG_MEM_MAX_DIM");
+            if (envMax <= 0) {
+                envMax = ImageCacheEngine.ParseEnvDim("ZAN_IMG_MAX_DIM");
+            }
+        } else {
+            envMax = ImageCacheEngine.ParseEnvDim("ZAN_IMG_MAX_DIM");
+        }
+        if (requestedMax > 0) {
+            if (envMax > 0 && envMax < requestedMax) {
+                return envMax;
+            }
+            return requestedMax;
+        }
+        return envMax;
+    }
+
+    private static bool IsBadPathLocked(string path, ulong hash) {
+        for (int i = 0; i < ImageCacheEngine.badCount; i = i + 1) {
+            if (ImageCacheEngine.badHashes[i] == hash && ImageCacheEngine.badPaths[i] == path) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void MarkBadPathLocked(string path, ulong hash) {
+        for (int i = 0; i < ImageCacheEngine.badCount; i = i + 1) {
+            if (ImageCacheEngine.badHashes[i] == hash && ImageCacheEngine.badPaths[i] == path) {
+                return;
+            }
+        }
+        int slot;
+        if (ImageCacheEngine.badCount < ImageCacheEngine.BadPathCap) {
+            slot = ImageCacheEngine.badCount;
+            ImageCacheEngine.badCount = ImageCacheEngine.badCount + 1;
+        } else {
+            slot = ImageCacheEngine.badNext;
+        }
+        ImageCacheEngine.badNext = (slot + 1) % ImageCacheEngine.BadPathCap;
+        ImageCacheEngine.badPaths[slot] = path;
+        ImageCacheEngine.badHashes[slot] = hash;
+    }
+
+    private static void ClearBadPathLocked(string path, ulong hash) {
+        for (int i = 0; i < ImageCacheEngine.badCount; i = i + 1) {
+            if (ImageCacheEngine.badHashes[i] == hash && ImageCacheEngine.badPaths[i] == path) {
+                int last = ImageCacheEngine.badCount - 1;
+                if (i < last) {
+                    ImageCacheEngine.badPaths[i] = ImageCacheEngine.badPaths[last];
+                    ImageCacheEngine.badHashes[i] = ImageCacheEngine.badHashes[last];
+                }
+                ImageCacheEngine.badPaths[last] = null;
+                ImageCacheEngine.badHashes[last] = 0UL;
+                ImageCacheEngine.badCount = last;
+                if (ImageCacheEngine.badNext >= ImageCacheEngine.badCount && ImageCacheEngine.badCount > 0) {
+                    ImageCacheEngine.badNext = 0;
+                }
+                return;
+            }
+        }
+    }
+
+    private static nint DecodedToNativeArgb(DecodedImage img, out int outW, out int outH) {
+        outW = 0;
+        outH = 0;
+        if (img == null || !img.IsValid()) {
+            return 0;
+        }
+        DecodedImage straight = img;
+        if (img.IsPremultiplied) {
+            straight = img.Clone();
+            straight.UnpremultiplyAlpha();
+        }
+        int w = straight.Width;
+        int h = straight.Height;
+        if (!DecodedImage.CheckDimensions(w, h)) {
+            return 0;
+        }
+        int count = w * h;
+        nint ptr = NativeMemory.Alloc(count * 4);
+        if (ptr == 0) {
+            return 0;
+        }
+        Span<uint> dst = new Span<uint>(ptr, count);
+        byte[] px = straight.Pixels;
+        int si = 0;
+        for (int i = 0; i < count; i = i + 1) {
+            uint r = (uint)(px[si] & 255);
+            uint g = (uint)(px[si + 1] & 255);
+            uint b = (uint)(px[si + 2] & 255);
+            uint a = (uint)(px[si + 3] & 255);
+            dst[i] = (a << 24) | (r << 16) | (g << 8) | b;
+            si = si + 4;
+        }
+        outW = w;
+        outH = h;
+        return ptr;
+    }
+
+    private static nint ClampArgbDimensions(nint pix, int w, int h, int maxDim, out int outW, out int outH) {
+        outW = w;
+        outH = h;
+        if (pix == 0 || maxDim <= 0) {
+            return pix;
+        }
+        nint cur = pix;
+        int cw = w;
+        int ch = h;
+        while (cw > maxDim || ch > maxDim) {
+            int nw = cw > 1 ? (cw / 2) : 1;
+            int nh = ch > 1 ? (ch / 2) : 1;
+            nint dstPtr = NativeMemory.Alloc(nw * nh * 4);
+            if (dstPtr == 0) {
+                break;
+            }
+            Span<uint> src = new Span<uint>(cur, cw * ch);
+            Span<uint> dst = new Span<uint>(dstPtr, nw * nh);
+            for (int y = 0; y < nh; y = y + 1) {
+                int sy0 = y * 2;
+                int sy1 = sy0 + 1 < ch ? (sy0 + 1) : sy0;
+                int r0 = sy0 * cw;
+                int r1 = sy1 * cw;
+                int dRow = y * nw;
+                for (int x = 0; x < nw; x = x + 1) {
+                    int sx0 = x * 2;
+                    int sx1 = sx0 + 1 < cw ? (sx0 + 1) : sx0;
+                    uint p0 = src[r0 + sx0];
+                    uint p1 = src[r0 + sx1];
+                    uint p2 = src[r1 + sx0];
+                    uint p3 = src[r1 + sx1];
+                    uint ag = (((p0 >> 8) & 0x00FF00FFU) + ((p1 >> 8) & 0x00FF00FFU)
+                             + ((p2 >> 8) & 0x00FF00FFU) + ((p3 >> 8) & 0x00FF00FFU)
+                             + 0x00020002U) >> 2;
+                    uint rb = ((p0 & 0x00FF00FFU) + (p1 & 0x00FF00FFU)
+                             + (p2 & 0x00FF00FFU) + (p3 & 0x00FF00FFU)
+                             + 0x00020002U) >> 2;
+                    dst[dRow + x] = ((ag & 0x00FF00FFU) << 8) | (rb & 0x00FF00FFU);
+                }
+            }
+            NativeMemory.Free(cur);
+            cur = dstPtr;
+            cw = nw;
+            ch = nh;
+        }
+        outW = cw;
+        outH = ch;
+        return cur;
+    }
+
+    private static int PutMemCacheLocked(string key, ulong hash, nint pix, int w, int h) {
+        ImageCachePool pool = ImageCacheEngine.memCache;
+        int existing = pool.FindSlot(key, hash);
+        if (existing >= 0) {
+            NativeMemory.Free(pix);
+            pool.Ticks[existing] = ImageCacheEngine.NextTick();
+            return existing;
+        }
+        int slot = pool.FindFreeSlot();
+        if (slot < 0) {
+            slot = pool.FindOldestSlot();
+            pool.DropSlot(slot, false);
+        }
+        pool.Keys[slot] = key;
+        pool.Hashes[slot] = hash;
+        pool.InUse[slot] = true;
+        pool.WriteBitmap(slot, pix, w, h, ImageCacheEngine.NextSerial(), ImageCacheEngine.NextTick());
+        pool.InsertHash(hash, slot);
+        pool.Count = pool.Count + 1;
+        return slot;
+    }
+
+    private static byte[] ReadFileBounded(string path, int maxBytes) {
+        if (path == null || path.Length == 0) {
+            return null;
+        }
+        try {
+            if (!File.Exists(path) && File.zan_embed_has(path) == 0) {
+                return null;
+            }
+            byte[] bytes = File.ReadAllBytes(path);
+            if (bytes == null || bytes.Length <= 0 || bytes.Length > maxBytes) {
+                return null;
+            }
+            return bytes;
+        } catch (Exception) {
+            return null;
+        }
+    }
+
+    public static nint GetMax(string key, int maxDim) {
+        if (key == null || key.Length == 0) {
+            return 0;
+        }
+        ulong hash = ImageCacheEngine.HashKey(key);
+
+        ImageCacheEngine.AcquireStateLock();
+        ImageCacheEngine.EnsureCacheInitialized();
+        if (ImageCacheEngine.IsMemKey(key)) {
+            int memSlot = ImageCacheEngine.memCache.FindSlot(key, hash);
+            nint memBmp = 0;
+            if (memSlot >= 0) {
+                ImageCacheEngine.memCache.Ticks[memSlot] = ImageCacheEngine.NextTick();
+                memBmp = ImageCacheEngine.memCache.BitmapPtr(memSlot);
+            }
+            ImageCacheEngine.ReleaseStateLock();
+            return memBmp;
+        }
+
+        int hitSlot = ImageCacheEngine.fileCache.FindSlot(key, hash);
+        if (hitSlot >= 0) {
+            ImageCacheEngine.fileCache.Ticks[hitSlot] = ImageCacheEngine.NextTick();
+            nint hitBmp = ImageCacheEngine.fileCache.BitmapPtr(hitSlot);
+            ImageCacheEngine.ReleaseStateLock();
+            return hitBmp;
+        }
+        if (ImageCacheEngine.IsBadPathLocked(key, hash)) {
+            ImageCacheEngine.ReleaseStateLock();
+            return 0;
+        }
+        ImageCacheEngine.ReleaseStateLock();
+
+        byte[] fileBytes = ImageCacheEngine.ReadFileBounded(key, ImageCacheEngine.MaxFileBytes);
+        if (fileBytes == null) {
+            ImageCacheEngine.AcquireStateLock();
+            ImageCacheEngine.MarkBadPathLocked(key, hash);
+            ImageCacheEngine.ReleaseStateLock();
+            return 0;
+        }
+        DecodedImage decoded = ImageDecoder.Decode(fileBytes);
+        if (decoded == null || !decoded.IsValid()) {
+            ImageCacheEngine.AcquireStateLock();
+            ImageCacheEngine.MarkBadPathLocked(key, hash);
+            ImageCacheEngine.ReleaseStateLock();
+            return 0;
+        }
+
+        int w = 0;
+        int h = 0;
+        nint pix = ImageCacheEngine.DecodedToNativeArgb(decoded, out w, out h);
+        if (pix == 0) {
+            ImageCacheEngine.AcquireStateLock();
+            ImageCacheEngine.MarkBadPathLocked(key, hash);
+            ImageCacheEngine.ReleaseStateLock();
+            return 0;
+        }
+        int cap = ImageCacheEngine.ResolveDimCap(maxDim, false);
+        pix = ImageCacheEngine.ClampArgbDimensions(pix, w, h, cap, out w, out h);
+
+        ImageCacheEngine.AcquireStateLock();
+        ImageCacheEngine.EnsureCacheInitialized();
+        int raceSlot = ImageCacheEngine.fileCache.FindSlot(key, hash);
+        if (raceSlot >= 0) {
+            NativeMemory.Free(pix);
+            ImageCacheEngine.fileCache.Ticks[raceSlot] = ImageCacheEngine.NextTick();
+            nint raceBmp = ImageCacheEngine.fileCache.BitmapPtr(raceSlot);
+            ImageCacheEngine.ReleaseStateLock();
+            return raceBmp;
+        }
+        if (ImageCacheEngine.fileCache.Count >= ImageCacheEngine.FileCacheCap) {
+            int victim = ImageCacheEngine.fileCache.FindOldestSlot();
+            if (victim >= 0) {
+                ImageCacheEngine.fileCache.DropSlot(victim, true);
+            }
+        }
+        int slot = ImageCacheEngine.fileCache.FindFreeSlot();
+        if (slot < 0) {
+            NativeMemory.Free(pix);
+            ImageCacheEngine.ReleaseStateLock();
+            return 0;
+        }
+        ImageCacheEngine.fileCache.Keys[slot] = key;
+        ImageCacheEngine.fileCache.Hashes[slot] = hash;
+        ImageCacheEngine.fileCache.InUse[slot] = true;
+        ImageCacheEngine.fileCache.WriteBitmap(slot, pix, w, h, ImageCacheEngine.NextSerial(), ImageCacheEngine.NextTick());
+        ImageCacheEngine.fileCache.InsertHash(hash, slot);
+        ImageCacheEngine.fileCache.Count = ImageCacheEngine.fileCache.Count + 1;
+        ImageCacheEngine.fileCache.TrackedBytes = ImageCacheEngine.fileCache.TrackedBytes + (long)w * (long)h * 4L;
+        nint resultBmp = ImageCacheEngine.fileCache.BitmapPtr(slot);
+        ImageCacheEngine.ReleaseStateLock();
+        return resultBmp;
+    }
+
+    public static nint Get(string key) {
+        return ImageCacheEngine.GetMax(key, 0);
+    }
+
+    public static int Width(string key) {
+        nint bmp = ImageCacheEngine.Get(key);
+        if (bmp == 0) {
+            return 0;
+        }
+        return Marshal.ReadInt32(bmp, sizeof(nint));
+    }
+
+    public static int Height(string key) {
+        nint bmp = ImageCacheEngine.Get(key);
+        if (bmp == 0) {
+            return 0;
+        }
+        return Marshal.ReadInt32(bmp, sizeof(nint) + 4);
+    }
+
+    public static void Evict(string key) {
+        if (key == null || key.Length == 0) {
+            return;
+        }
+        ulong hash = ImageCacheEngine.HashKey(key);
+        ImageCacheEngine.AcquireStateLock();
+        ImageCacheEngine.EnsureCacheInitialized();
+        ImageCacheEngine.ClearBadPathLocked(key, hash);
+
+        int memSlot = ImageCacheEngine.memCache.FindSlot(key, hash);
+        if (memSlot >= 0) {
+            ImageCacheEngine.memCache.DropSlot(memSlot, false);
+            ImageCacheEngine.ReleaseStateLock();
+            return;
+        }
+        int fileSlot = ImageCacheEngine.fileCache.FindSlot(key, hash);
+        if (fileSlot >= 0) {
+            ImageCacheEngine.fileCache.DropSlot(fileSlot, true);
+        }
+        ImageCacheEngine.ReleaseStateLock();
+    }
+
+    private static string FormatTenthsMb(long bytes) {
+        long tenths = (long)((double)bytes * 10.0 / 1048576.0 + 0.5);
+        long whole = tenths / 10L;
+        long frac = tenths % 10L;
+        return whole.ToString() + "." + frac.ToString();
+    }
+
+    public static string MemReport() {
+        ImageCacheEngine.AcquireStateLock();
+        ImageCacheEngine.EnsureCacheInitialized();
+        int imgCount = ImageCacheEngine.fileCache.Count;
+        long imgBytes = ImageCacheEngine.fileCache.TrackedBytes;
+        int memCount = ImageCacheEngine.memCache.Count;
+        long memBytes = ImageCacheEngine.memCache.ComputeCurrentBytes();
+        string text = "img " + imgCount.ToString() + "/" + ImageCacheEngine.FormatTenthsMb(imgBytes)
+            + "M mimg " + memCount.ToString() + "/" + ImageCacheEngine.FormatTenthsMb(memBytes) + "M";
+        ImageCacheEngine.ReleaseStateLock();
+        return text;
+    }
+
+    public static int LoadMemMax(string key, byte[] data, int len, int maxDim) {
+        if (key == null || key.Length == 0 || data == null || len <= 0 || len > data.Length) {
+            return 0;
+        }
+        ulong hash = ImageCacheEngine.HashKey(key);
+
+        ImageCacheEngine.AcquireStateLock();
+        ImageCacheEngine.EnsureCacheInitialized();
+        int existing = ImageCacheEngine.memCache.FindSlot(key, hash);
+        if (existing >= 0) {
+            int ew = ImageCacheEngine.memCache.Widths[existing];
+            ImageCacheEngine.memCache.Ticks[existing] = ImageCacheEngine.NextTick();
+            ImageCacheEngine.ReleaseStateLock();
+            return ew;
+        }
+        ImageCacheEngine.ReleaseStateLock();
+
+        byte[] raw = data;
+        if (len < data.Length) {
+            raw = new byte[len];
+            NativeMemory.Copy((nint)raw, (nint)data, len);
+        }
+        DecodedImage decoded = ImageDecoder.Decode(raw);
+        if (decoded == null || !decoded.IsValid()) {
+            return 0;
+        }
+        int w = 0;
+        int h = 0;
+        nint pix = ImageCacheEngine.DecodedToNativeArgb(decoded, out w, out h);
+        if (pix == 0) {
+            return 0;
+        }
+        int cap = ImageCacheEngine.ResolveDimCap(maxDim, true);
+        pix = ImageCacheEngine.ClampArgbDimensions(pix, w, h, cap, out w, out h);
+
+        ImageCacheEngine.AcquireStateLock();
+        ImageCacheEngine.EnsureCacheInitialized();
+        int slot = ImageCacheEngine.PutMemCacheLocked(key, hash, pix, w, h);
+        int outW = ImageCacheEngine.memCache.Widths[slot];
+        ImageCacheEngine.ReleaseStateLock();
+        return outW;
+    }
+
+    public static int LoadMemString(string key, string data, int len) {
+        if (key == null || key.Length == 0 || data == null || len <= 0 || len > data.Length) {
+            return 0;
+        }
+        byte[] raw = new byte[len];
+        for (int i = 0; i < len; i = i + 1) {
+            raw[i] = (byte)((int)data[i] & 255);
+        }
+        return ImageCacheEngine.LoadMemMax(key, raw, len, 0);
+    }
+
+    public static int LoadSvgText(string key, string svgText, int rasterW, int rasterH) {
+        if (key == null || key.Length == 0 || svgText == null || svgText.Length == 0 || svgText.Length > ImageCacheEngine.MaxSvgBytes) {
+            return 0;
+        }
+        ulong hash = ImageCacheEngine.HashKey(key);
+
+        ImageCacheEngine.AcquireStateLock();
+        ImageCacheEngine.EnsureCacheInitialized();
+        int existing = ImageCacheEngine.memCache.FindSlot(key, hash);
+        if (existing >= 0) {
+            int ew = ImageCacheEngine.memCache.Widths[existing];
+            ImageCacheEngine.memCache.Ticks[existing] = ImageCacheEngine.NextTick();
+            ImageCacheEngine.ReleaseStateLock();
+            return ew;
+        }
+        ImageCacheEngine.ReleaseStateLock();
+
+        DecodedImage img = SvgParser.Rasterize(svgText, rasterW, rasterH);
+        if (img == null || !img.IsValid()) {
+            return 0;
+        }
+        int w = 0;
+        int h = 0;
+        nint pix = ImageCacheEngine.DecodedToNativeArgb(img, out w, out h);
+        if (pix == 0) {
+            return 0;
+        }
+
+        ImageCacheEngine.AcquireStateLock();
+        ImageCacheEngine.EnsureCacheInitialized();
+        int slot = ImageCacheEngine.PutMemCacheLocked(key, hash, pix, w, h);
+        int outW = ImageCacheEngine.memCache.Widths[slot];
+        ImageCacheEngine.ReleaseStateLock();
+        return outW;
+    }
+
+    public static int LoadSvgBytes(string key, byte[] svg, int len, int rasterW, int rasterH) {
+        if (key == null || key.Length == 0 || svg == null || len <= 0 || len > svg.Length || len > ImageCacheEngine.MaxSvgBytes) {
+            return 0;
+        }
+        string svgText = Encoding.GetString(svg, 0, len);
+        return ImageCacheEngine.LoadSvgText(key, svgText, rasterW, rasterH);
+    }
+
+    public static int RegisterArgb(string key, nint pixels, int w, int h, int stride) {
+        if (!ImageCacheEngine.IsMemKey(key) || pixels == 0 || !DecodedImage.CheckDimensions(w, h) || stride < w) {
+            return 0;
+        }
+        long maxSrcPixels = (long)(h - 1) * (long)stride + (long)w;
+        if (maxSrcPixels <= 0L || maxSrcPixels > 536870911L) {
+            return 0;
+        }
+        int rowBytes = w * 4;
+        nint copy = NativeMemory.Alloc(w * h * 4);
+        if (copy == 0) {
+            return 0;
+        }
+        if (stride == w) {
+            NativeMemory.Copy(copy, pixels, w * h * 4);
+        } else {
+            long srcStrideBytes = (long)stride * 4L;
+            long dstStrideBytes = (long)rowBytes;
+            for (int row = 0; row < h; row = row + 1) {
+                NativeMemory.Copy(copy + (nint)((long)row * dstStrideBytes),
+                                  pixels + (nint)((long)row * srcStrideBytes),
+                                  rowBytes);
+            }
+        }
+
+        ulong hash = ImageCacheEngine.HashKey(key);
+        ImageCacheEngine.AcquireStateLock();
+        ImageCacheEngine.EnsureCacheInitialized();
+        int existing = ImageCacheEngine.memCache.FindSlot(key, hash);
+        if (existing >= 0) {
+            nint oldPix = ImageCacheEngine.memCache.PixelPtrs[existing];
+            if (oldPix != 0) {
+                NativeMemory.Free(oldPix);
+            }
+            ImageCacheEngine.memCache.WriteBitmap(existing, copy, w, h, ImageCacheEngine.NextSerial(), ImageCacheEngine.NextTick());
+        } else {
+            ImageCacheEngine.PutMemCacheLocked(key, hash, copy, w, h);
+        }
+        ImageCacheEngine.ReleaseStateLock();
+        return w;
+    }
+
+    public static int CopyArgb(string key, nint dstPtr, int maxPixels) {
+        if (key == null || key.Length == 0 || dstPtr == 0 || maxPixels <= 0) {
+            return 0;
+        }
+        nint loaded = ImageCacheEngine.Get(key);
+        if (loaded == 0) {
+            return 0;
+        }
+        ulong hash = ImageCacheEngine.HashKey(key);
+
+        ImageCacheEngine.AcquireStateLock();
+        ImageCacheEngine.EnsureCacheInitialized();
+        ImageCachePool pool = ImageCacheEngine.IsMemKey(key) ? ImageCacheEngine.memCache : ImageCacheEngine.fileCache;
+        int slot = pool.FindSlot(key, hash);
+        if (slot < 0) {
+            ImageCacheEngine.ReleaseStateLock();
+            return 0;
+        }
+        nint srcPix = pool.PixelPtrs[slot];
+        int w = pool.Widths[slot];
+        int h = pool.Heights[slot];
+        if (srcPix == 0 || w <= 0 || h <= 0) {
+            ImageCacheEngine.ReleaseStateLock();
+            return 0;
+        }
+        long total = (long)w * (long)h;
+        if (total > (long)maxPixels) {
+            total = (long)maxPixels;
+        }
+        NativeMemory.Copy(dstPtr, srcPix, (int)(total * 4L));
+        ImageCacheEngine.ReleaseStateLock();
+        return (int)total;
+    }
+
+    private static nint RegisterAnimEntry(int w, int h, int frameCount, nint pixelsPtr, int[] delays) {
+        ImageCacheEngine.AcquireAnimLock();
+        ImageCacheEngine.EnsureAnimInitialized();
+        List<ImageAnimEntry> table = ImageCacheEngine.animTable;
+        int slot = -1;
+        for (int i = 0; i < table.Count; i = i + 1) {
+            if (!table[i].InUse) {
+                slot = i;
+                break;
+            }
+        }
+        ImageAnimEntry entry;
+        if (slot >= 0) {
+            entry = table[slot];
+        } else {
+            if (table.Count >= 65535) {
+                ImageCacheEngine.ReleaseAnimLock();
+                NativeMemory.Free(pixelsPtr);
+                return 0;
+            }
+            entry = new ImageAnimEntry();
+            slot = table.Count;
+            table.Add(entry);
+        }
+        entry.Width = w;
+        entry.Height = h;
+        entry.FrameCount = frameCount;
+        entry.PixelsPtr = pixelsPtr;
+        entry.Delays = delays;
+        entry.InUse = true;
+        uint gen = entry.Generation;
+        nint handle = (nint)(((ulong)gen << 16) | (ulong)(slot + 1));
+        ImageCacheEngine.ReleaseAnimLock();
+        return handle;
+    }
+
+    private static ImageAnimEntry LookupAnimLocked(nint handle) {
+        if (handle == 0 || ImageCacheEngine.animTable == null) {
+            return null;
+        }
+        ulong raw = (ulong)handle;
+        int slot = (int)(raw & 0xFFFFUL) - 1;
+        uint gen = (uint)(raw >> 16);
+        if (slot < 0 || slot >= ImageCacheEngine.animTable.Count) {
+            return null;
+        }
+        ImageAnimEntry entry = ImageCacheEngine.animTable[slot];
+        if (!entry.InUse || entry.Generation != gen) {
+            return null;
+        }
+        return entry;
+    }
+
+    private static nint AnimOpenFromBytes(byte[] bytes) {
+        if (bytes == null || bytes.Length <= 0) {
+            return 0;
+        }
+        if (GifCodec.IsGif(bytes)) {
+            GifAnimation anim = GifCodec.DecodeAnimation(bytes);
+            if (anim != null && anim.Frames != null && anim.Frames.Count > 0
+                && DecodedImage.CheckDimensions(anim.Width, anim.Height)) {
+                int w = anim.Width;
+                int h = anim.Height;
+                int fc = anim.Frames.Count;
+                long framePx = (long)w * (long)h;
+                long totalPx = framePx * (long)fc;
+                if (totalPx > 0L && totalPx <= ImageCacheEngine.MaxAnimTotalPixels) {
+                    nint pixPtr = NativeMemory.Alloc((int)(totalPx * 4L));
+                    if (pixPtr != 0) {
+                        int[] delays = new int[fc];
+                        Span<uint> dst = new Span<uint>(pixPtr, (int)totalPx);
+                        for (int f = 0; f < fc; f = f + 1) {
+                            GifFrame frame = anim.Frames[f];
+                            int d = frame != null ? frame.DelayMs : 100;
+                            delays[f] = d <= 0 ? 100 : d;
+                            int dstOff = f * (int)framePx;
+                            if (frame != null && frame.Image != null && frame.Image.IsValid()) {
+                                DecodedImage img = frame.Image;
+                                if (img.IsPremultiplied) {
+                                    img = img.Clone();
+                                    img.UnpremultiplyAlpha();
+                                }
+                                byte[] px = img.Pixels;
+                                int copyPx = img.Width * img.Height;
+                                if (copyPx > (int)framePx) {
+                                    copyPx = (int)framePx;
+                                }
+                                int si = 0;
+                                for (int i = 0; i < copyPx; i = i + 1) {
+                                    uint r = (uint)(px[si] & 255);
+                                    uint g = (uint)(px[si + 1] & 255);
+                                    uint b = (uint)(px[si + 2] & 255);
+                                    uint a = (uint)(px[si + 3] & 255);
+                                    dst[dstOff + i] = (a << 24) | (r << 16) | (g << 8) | b;
+                                    si = si + 4;
+                                }
+                            }
+                        }
+                        return ImageCacheEngine.RegisterAnimEntry(w, h, fc, pixPtr, delays);
+                    }
+                }
+            }
+        }
+
+        DecodedImage staticImg = ImageDecoder.Decode(bytes);
+        if (staticImg == null || !staticImg.IsValid()) {
+            return 0;
+        }
+        int sw = 0;
+        int sh = 0;
+        nint spix = ImageCacheEngine.DecodedToNativeArgb(staticImg, out sw, out sh);
+        if (spix == 0) {
+            return 0;
+        }
+        int[] singleDelay = new int[1];
+        singleDelay[0] = 0;
+        return ImageCacheEngine.RegisterAnimEntry(sw, sh, 1, spix, singleDelay);
+    }
+
+    public static nint AnimOpenMem(byte[] data, int len) {
+        if (data == null || len <= 0 || len > data.Length) {
+            return 0;
+        }
+        byte[] raw = data;
+        if (len < data.Length) {
+            raw = new byte[len];
+            NativeMemory.Copy((nint)raw, (nint)data, len);
+        }
+        return ImageCacheEngine.AnimOpenFromBytes(raw);
+    }
+
+    public static nint AnimOpenFile(string path) {
+        if (path == null || path.Length == 0) {
+            return 0;
+        }
+        byte[] bytes = ImageCacheEngine.ReadFileBounded(path, ImageCacheEngine.MaxAnimFileBytes);
+        if (bytes == null) {
+            return 0;
+        }
+        return ImageCacheEngine.AnimOpenFromBytes(bytes);
+    }
+
+    public static int AnimWidth(nint handle) {
+        ImageCacheEngine.AcquireAnimLock();
+        ImageAnimEntry entry = ImageCacheEngine.LookupAnimLocked(handle);
+        int res = entry != null ? entry.Width : 0;
+        ImageCacheEngine.ReleaseAnimLock();
+        return res;
+    }
+
+    public static int AnimHeight(nint handle) {
+        ImageCacheEngine.AcquireAnimLock();
+        ImageAnimEntry entry = ImageCacheEngine.LookupAnimLocked(handle);
+        int res = entry != null ? entry.Height : 0;
+        ImageCacheEngine.ReleaseAnimLock();
+        return res;
+    }
+
+    public static int AnimFrameCount(nint handle) {
+        ImageCacheEngine.AcquireAnimLock();
+        ImageAnimEntry entry = ImageCacheEngine.LookupAnimLocked(handle);
+        int res = entry != null ? entry.FrameCount : 0;
+        ImageCacheEngine.ReleaseAnimLock();
+        return res;
+    }
+
+    public static int AnimFrameDelayMs(nint handle, int index) {
+        ImageCacheEngine.AcquireAnimLock();
+        ImageAnimEntry entry = ImageCacheEngine.LookupAnimLocked(handle);
+        int res = 0;
+        if (entry != null && index >= 0 && index < entry.FrameCount && entry.Delays != null) {
+            res = entry.Delays[index];
+        }
+        ImageCacheEngine.ReleaseAnimLock();
+        return res;
+    }
+
+    public static int AnimCopyFrame(nint handle, int index, nint dstPtr, int maxPixels) {
+        if (dstPtr == 0 || maxPixels <= 0) {
+            return 0;
+        }
+        ImageCacheEngine.AcquireAnimLock();
+        ImageAnimEntry entry = ImageCacheEngine.LookupAnimLocked(handle);
+        if (entry == null || index < 0 || index >= entry.FrameCount || entry.PixelsPtr == 0) {
+            ImageCacheEngine.ReleaseAnimLock();
+            return 0;
+        }
+        long count = (long)entry.Width * (long)entry.Height;
+        if (count <= 0L || count > (long)maxPixels) {
+            ImageCacheEngine.ReleaseAnimLock();
+            return 0;
+        }
+        nint srcFrame = entry.PixelsPtr + (nint)((long)index * count * 4L);
+        NativeMemory.Copy(dstPtr, srcFrame, (int)(count * 4L));
+        ImageCacheEngine.ReleaseAnimLock();
+        return (int)count;
+    }
+
+    public static void AnimClose(nint handle) {
+        ImageCacheEngine.AcquireAnimLock();
+        ImageAnimEntry entry = ImageCacheEngine.LookupAnimLocked(handle);
+        if (entry != null) {
+            if (entry.PixelsPtr != 0) {
+                NativeMemory.Free(entry.PixelsPtr);
+                entry.PixelsPtr = 0;
+            }
+            entry.Delays = null;
+            entry.Width = 0;
+            entry.Height = 0;
+            entry.FrameCount = 0;
+            entry.InUse = false;
+            entry.Generation = entry.Generation + 1U;
+            if (entry.Generation == 0U) {
+                entry.Generation = 1U;
+            }
+        }
+        ImageCacheEngine.ReleaseAnimLock();
+    }
+}
