@@ -71,11 +71,11 @@ foreach ($rt in (Get-ChildItem -LiteralPath $Build -File | Where-Object {
     ($_.Name -like 'zanrt_*' -or $_.Name -like 'zan_inflate*' -or $_.Name -like 'zan_embed_api*' -or $_.Name -like 'libzancrypto*' -or $_.Name -like 'libzantimer*' -or $_.Name -like 'libzancrash*') -and
     $_.Extension -in '.o', '.obj', '.a'
 })) { Add-StageInput $rt.FullName $rt.Name }
-$owners = @{
-    zan_gui = 'packages/Zan.Gui/src/Gui/drivers'
-}
+# All self-developed Windows native drivers (gui/image/audio/video/game) are
+# now pure-Zan inside packages/; nothing to stage here.
+$owners = @{}
 $driverOutput = if ($BuildLocalDrivers) { Join-Path $Build 'local-drivers' } else { $Build }
-foreach ($driver in @('zan_gui')) {
+foreach ($driver in @()) {
     Add-StageInput (Join-Path $Build "$driver.lib") "$driver.lib"
     Add-StageInput (Join-Path $driverOutput "lib$driver.dll.a") "lib$driver.dll.a" -Required:$BuildLocalDrivers
     $owner = Join-Path (Join-Path $root $owners[$driver]) 'win-x64'

@@ -386,18 +386,17 @@ ARTIFACTS = [
 
 # Keep the existing `gui` policy group for all native feature drivers, while
 # tracking each driver's actual source closure instead of a unity aggregate.
-for platform in ("win", "linux", "macos", "android", "ohos"):
+# Windows uses the pure-Zan Gui.Engine (no win-x64/win-arm64 zan_gui binary).
+for platform in ("linux", "macos", "android", "ohos"):
     for arch in ("x64", "arm64"):
         target = f"{platform}-{arch}"
         for driver, owner, sources in (
             ("zan_gui", "packages/Zan.Gui/src/Gui/drivers", GUI),
         ):
-            suffix = ".dll" if platform == "win" else ".dylib" if platform == "macos" else ".so"
-            prefix = "" if platform == "win" else "lib"
+            suffix = ".dylib" if platform == "macos" else ".so"
+            prefix = "lib"
             ARTIFACTS.append((f"{owner}/{target}/{prefix}{driver}{suffix}", sources, "gui"))
             ARTIFACTS.append((f"{owner}/{target}/static/lib{driver}.a", sources, "gui"))
-            if platform == "win":
-                ARTIFACTS.append((f"{owner}/{target}/lib{driver}.dll.a", sources, "gui"))
 
 
 _commit_cache = {}

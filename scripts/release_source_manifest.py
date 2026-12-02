@@ -60,9 +60,7 @@ def required_identity(path):
     return {"path": str(Path(path).absolute()), **identity}
 
 
-SDK_NATIVE_OWNERS = {
-    "packages/Zan.Gui/src/Gui/drivers/win-x64": "zan_gui",
-}
+SDK_NATIVE_OWNERS = {}
 
 
 def sdk_native_outputs(repo):

@@ -12,11 +12,7 @@ Set-Location $root
 # only stdlib widgets, and zanc auto-includes the Chart component sources by
 # namespace when the example `using Gui.Component.Chart;`s them.
 
-Write-Output "[1/2] Building independent native drivers (static, mingw ABI)..."
-& (Join-Path $PSScriptRoot "build_gui_driver.ps1") -Static `
-    -Drivers @("zan_gui")
-
-Write-Output "[2/2] Compiling and linking charts_test.exe..."
+Write-Output "[1/1] Compiling and linking charts_test.exe..."
 $files = @()
 $files += (Get-ChildItem packages\Zan.Gui\src\Gui\*.zan).FullName
 $files += (Get-ChildItem packages\Zan.Gui\src\Gui\Widget\*.zan).FullName

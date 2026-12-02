@@ -10,9 +10,8 @@ function Fail([string]$mark, [string]$message) {
     exit 1
 }
 
-# Each native feature gets its own owner directory/archive; compiling the game
-# driver here does not force it into a GUI application's link.
-& (Join-Path $PSScriptRoot "build_gui_driver.ps1") -Static
+# SQLite is built from the pinned amalgamation used by .github/workflows/drivers.yml.
+# All self-developed Windows drivers (gui/image/audio/video/game) are pure Zan.
 
 $sqliteDir = Join-Path $root "packages\Zan.Data\src\System\Data\Sqlite\drivers\win-x64"
 $sqliteStatic = Join-Path $sqliteDir "static"
@@ -113,4 +112,4 @@ try {
     Fail "SQLITE_LIB_FAILED" $_.Exception.Message
 }
 
-Write-Output ("WIN_STATIC_DRIVERS_OK native=zan_gui sqlite=" + $sqliteArchive)
+Write-Output ("WIN_STATIC_DRIVERS_OK sqlite=" + $sqliteArchive)

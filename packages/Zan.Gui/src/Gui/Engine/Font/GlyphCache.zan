@@ -1,0 +1,273 @@
+// GlyphCache.zan: Bounded O(1) LRU glyph bitmap cache keyed by (fontId, glyphId, sizePx)
+// backed by an ARC-cycle-free index pool with entry-count and byte-budget eviction.
+
+using System;
+using System.Collections.Generic;
+
+namespace Gui.Engine.Font;
+
+public class GlyphCache {
+    public const int DefaultMaxEntries = 1024;
+    public const int DefaultMaxBytes = 16777216;
+
+    private int capacity;
+    private long maxBytes;
+    private int count;
+    private long currentBytes;
+    private long hits;
+    private long misses;
+    private long evictions;
+
+    private Dictionary<long, int> indexByKey;
+    private long[] keys;
+    private GlyphBitmap[] values;
+    private int[] slotBytes;
+    private int[] prevSlot;
+    private int[] nextSlot;
+    private int[] freeSlots;
+    private int freeTop;
+    private int head;
+    private int tail;
+
+    public GlyphCache() {
+        this.Init(GlyphCache.DefaultMaxEntries, GlyphCache.DefaultMaxBytes);
+    }
+
+    public GlyphCache(int maxEntries) {
+        this.Init(maxEntries, GlyphCache.DefaultMaxBytes);
+    }
+
+    public GlyphCache(int maxEntries, int maxBytes) {
+        this.Init(maxEntries, maxBytes);
+    }
+
+    private void Init(int maxEntries, int maxByteBudget) {
+        this.capacity = maxEntries > 0 ? maxEntries : 1;
+        this.maxBytes = maxByteBudget > 0 ? (long)maxByteBudget : (long)GlyphCache.DefaultMaxBytes;
+        this.count = 0;
+        this.currentBytes = 0L;
+        this.hits = 0L;
+        this.misses = 0L;
+        this.evictions = 0L;
+
+        this.indexByKey = new Dictionary<long, int>();
+        this.keys = new long[this.capacity];
+        this.values = new GlyphBitmap[this.capacity];
+        this.slotBytes = new int[this.capacity];
+        this.prevSlot = new int[this.capacity];
+        this.nextSlot = new int[this.capacity];
+        this.freeSlots = new int[this.capacity];
+        for (int i = 0; i < this.capacity; i = i + 1) {
+            this.prevSlot[i] = -1;
+            this.nextSlot[i] = -1;
+            this.freeSlots[i] = this.capacity - 1 - i;
+        }
+        this.freeTop = this.capacity;
+        this.head = -1;
+        this.tail = -1;
+    }
+
+    public int Count { get { return this.count; } }
+    public int Capacity { get { return this.capacity; } }
+    public long MaxBytes { get { return this.maxBytes; } }
+    public long CurrentBytes { get { return this.currentBytes; } }
+    public long Hits { get { return this.hits; } }
+    public long Misses { get { return this.misses; } }
+    public long Evictions { get { return this.evictions; } }
+
+    public static int QuantizeSizePx(float sizePx) {
+        if (sizePx <= 0.0f) {
+            return 0;
+        }
+        int q = (int)((double)sizePx + 0.5);
+        if (q < 1) { q = 1; }
+        if (q > 65535) { q = 65535; }
+        return q;
+    }
+
+    public static long MakeKey(int fontId, int glyphId, int sizePx) {
+        long f = ((long)fontId) & 0xFFFFFFFFL;
+        long g = ((long)glyphId) & 0xFFFFL;
+        long s = ((long)sizePx) & 0xFFFFL;
+        return (f << 32) | (g << 16) | s;
+    }
+
+    public void ResetStats() {
+        this.hits = 0L;
+        this.misses = 0L;
+        this.evictions = 0L;
+    }
+
+    public void Clear() {
+        this.indexByKey.Clear();
+        for (int i = 0; i < this.capacity; i = i + 1) {
+            this.keys[i] = 0L;
+            this.values[i] = null;
+            this.slotBytes[i] = 0;
+            this.prevSlot[i] = -1;
+            this.nextSlot[i] = -1;
+            this.freeSlots[i] = this.capacity - 1 - i;
+        }
+        this.freeTop = this.capacity;
+        this.head = -1;
+        this.tail = -1;
+        this.count = 0;
+        this.currentBytes = 0L;
+    }
+
+    public GlyphBitmap TryGet(int fontId, int glyphId, int sizePx) {
+        long key = GlyphCache.MakeKey(fontId, glyphId, sizePx);
+        int slot = -1;
+        if (!this.indexByKey.TryGetValue(key, out slot)) {
+            this.misses = this.misses + 1L;
+            return null;
+        }
+        this.MoveToHead(slot);
+        this.hits = this.hits + 1L;
+        return this.values[slot];
+    }
+
+    public GlyphBitmap TryGet(int fontId, int glyphId, float sizePx) {
+        return this.TryGet(fontId, glyphId, GlyphCache.QuantizeSizePx(sizePx));
+    }
+
+    public void Put(int fontId, int glyphId, int sizePx, GlyphBitmap bitmap) {
+        if (bitmap == null) {
+            return;
+        }
+        long key = GlyphCache.MakeKey(fontId, glyphId, sizePx);
+        int bytes = bitmap.ByteSize;
+        int existing = -1;
+        if (this.indexByKey.TryGetValue(key, out existing)) {
+            this.currentBytes = this.currentBytes - (long)this.slotBytes[existing] + (long)bytes;
+            this.values[existing] = bitmap;
+            this.slotBytes[existing] = bytes;
+            this.MoveToHead(existing);
+            this.TrimByteBudget(existing);
+            return;
+        }
+
+        if (this.freeTop <= 0) {
+            this.EvictTail();
+        }
+        if (this.freeTop <= 0) {
+            return;
+        }
+
+        this.freeTop = this.freeTop - 1;
+        int slot = this.freeSlots[this.freeTop];
+        this.keys[slot] = key;
+        this.values[slot] = bitmap;
+        this.slotBytes[slot] = bytes;
+        this.indexByKey[key] = slot;
+        this.LinkToHead(slot);
+        this.count = this.count + 1;
+        this.currentBytes = this.currentBytes + (long)bytes;
+        this.TrimByteBudget(slot);
+    }
+
+    public void Put(int fontId, int glyphId, float sizePx, GlyphBitmap bitmap) {
+        this.Put(fontId, glyphId, GlyphCache.QuantizeSizePx(sizePx), bitmap);
+    }
+
+    public GlyphBitmap GetOrRasterize(
+        TrueTypeFont font,
+        int glyphId,
+        int codepoint,
+        float sizePx
+    ) {
+        if (font == null) {
+            return null;
+        }
+        int qSize = GlyphCache.QuantizeSizePx(sizePx);
+        GlyphBitmap cached = this.TryGet(font.FontId, glyphId, qSize);
+        if (cached != null) {
+            return cached;
+        }
+        GlyphBitmap bmp = GlyphRasterizer.RasterizeGlyph(font, glyphId, codepoint, (float)qSize);
+        if (bmp != null) {
+            this.Put(font.FontId, glyphId, qSize, bmp);
+        }
+        return bmp;
+    }
+
+    public bool Remove(int fontId, int glyphId, int sizePx) {
+        long key = GlyphCache.MakeKey(fontId, glyphId, sizePx);
+        int slot = -1;
+        if (!this.indexByKey.TryGetValue(key, out slot)) {
+            return false;
+        }
+        this.Unlink(slot);
+        this.indexByKey.Remove(key);
+        this.currentBytes = this.currentBytes - (long)this.slotBytes[slot];
+        this.keys[slot] = 0L;
+        this.values[slot] = null;
+        this.slotBytes[slot] = 0;
+        this.freeSlots[this.freeTop] = slot;
+        this.freeTop = this.freeTop + 1;
+        this.count = this.count - 1;
+        return true;
+    }
+
+    private void TrimByteBudget(int protectedSlot) {
+        while (this.currentBytes > this.maxBytes && this.count > 1 && this.tail >= 0) {
+            if (this.tail == protectedSlot) {
+                return;
+            }
+            this.EvictTail();
+        }
+    }
+
+    private void EvictTail() {
+        if (this.tail < 0) {
+            return;
+        }
+        int slot = this.tail;
+        this.Unlink(slot);
+        this.indexByKey.Remove(this.keys[slot]);
+        this.currentBytes = this.currentBytes - (long)this.slotBytes[slot];
+        this.keys[slot] = 0L;
+        this.values[slot] = null;
+        this.slotBytes[slot] = 0;
+        this.freeSlots[this.freeTop] = slot;
+        this.freeTop = this.freeTop + 1;
+        this.count = this.count - 1;
+        this.evictions = this.evictions + 1L;
+    }
+
+    private void LinkToHead(int slot) {
+        this.prevSlot[slot] = -1;
+        this.nextSlot[slot] = this.head;
+        if (this.head >= 0) {
+            this.prevSlot[this.head] = slot;
+        } else {
+            this.tail = slot;
+        }
+        this.head = slot;
+    }
+
+    private void Unlink(int slot) {
+        int p = this.prevSlot[slot];
+        int n = this.nextSlot[slot];
+        if (p >= 0) {
+            this.nextSlot[p] = n;
+        } else {
+            this.head = n;
+        }
+        if (n >= 0) {
+            this.prevSlot[n] = p;
+        } else {
+            this.tail = p;
+        }
+        this.prevSlot[slot] = -1;
+        this.nextSlot[slot] = -1;
+    }
+
+    private void MoveToHead(int slot) {
+        if (slot == this.head) {
+            return;
+        }
+        this.Unlink(slot);
+        this.LinkToHead(slot);
+    }
+}

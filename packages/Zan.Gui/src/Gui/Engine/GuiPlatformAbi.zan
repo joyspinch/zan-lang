@@ -1,0 +1,867 @@
+// GuiPlatformAbi.zan: Text/font metrics, Win32 GDI/layered presentation,
+// hit-guard registry, crash-guard shims, and render/text stat counters
+// for Zan.Drivers.Gui (23 zan_gui_* exports).
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Gui.Engine.Core;
+using Gui.Engine.Font;
+
+namespace Gui.Engine;
+
+internal struct GuiHitGuardRect {
+    public nint Hwnd;
+    public int X;
+    public int Y;
+    public int W;
+    public int H;
+
+    public GuiHitGuardRect(nint hwnd, int x, int y, int w, int h) {
+        this.Hwnd = hwnd;
+        this.X = x;
+        this.Y = y;
+        this.W = w;
+        this.H = h;
+    }
+}
+
+internal class GuiTextAtlasEntry {
+    public string Key;
+    public int Bytes;
+    public long Stamp;
+
+    public GuiTextAtlasEntry(string key, int bytes, long stamp) {
+        this.Key = key;
+        this.Bytes = bytes;
+        this.Stamp = stamp;
+    }
+}
+
+#if WINDOWS
+internal class GuiGdiShadow {
+    public nint Hwnd;
+    public int Width;
+    public int Height;
+    public int SurfaceId;
+    public bool Valid;
+    public nint MemDc;
+    public nint Dib;
+    public nint OldObj;
+    public nint Bits;
+
+    public GuiGdiShadow(nint hwnd) {
+        this.Hwnd = hwnd;
+        this.Width = 0;
+        this.Height = 0;
+        this.SurfaceId = -1;
+        this.Valid = false;
+        this.MemDc = (nint)0;
+        this.Dib = (nint)0;
+        this.OldObj = (nint)0;
+        this.Bits = (nint)0;
+    }
+}
+#endif
+
+public static class GuiPlatformAbi {
+    private const int MaxTextLen = 65536;
+    private const int MaxHitGuards = 256;
+    private const int DibRgbColors = 0;
+    private const int Srccopy = 0x00CC0020;
+    private const int SimpleRegion = 2;
+    private const int MaxTextAtlasEntries = 128;
+    private const int TextAtlasKeepEntries = 64;
+    private const long MaxTextAtlasBytes = 2097152L;
+
+    // Zero-init static state (no static constructor dependency).
+    private static int defaultFontId = 0;
+    private static bool defaultFontTried = false;
+    private static string activeFamily = null;
+    private static int textStatEnabled = 0;
+    private static long[] textStats = null;
+    private static Dictionary<string, GuiTextAtlasEntry> textAtlas = null;
+    private static long textAtlasBytes = 0L;
+    private static long textAtlasStores = 0L;
+    private static long textAtlasSwept = 0L;
+    private static long textAtlasTick = 0L;
+    private static int guardRecoveredFlag = 0;
+    private static List<GuiHitGuardRect> hitGuards = null;
+#if WINDOWS
+    private static List<GuiGdiShadow> gdiShadows = null;
+    private static int tileDiffChecked = -1;
+
+    [DllImport("user32")]
+    private static extern nint GetDC(nint hWnd);
+
+    [DllImport("user32")]
+    private static extern int ReleaseDC(nint hWnd, nint hDC);
+
+    [DllImport("gdi32")]
+    private static extern int StretchDIBits(
+        nint hdc,
+        int xDest,
+        int yDest,
+        int destWidth,
+        int destHeight,
+        int xSrc,
+        int ySrc,
+        int srcWidth,
+        int srcHeight,
+        nint lpBits,
+        nint lpbmi,
+        int iUsage,
+        int rop
+    );
+
+    [DllImport("gdi32")]
+    private static extern nint CreateCompatibleDC(nint hdc);
+
+    [DllImport("gdi32")]
+    private static extern nint CreateDIBSection(nint hdc, nint pbmi, int usage, ref nint ppvBits, nint hSection, int offset);
+
+    [DllImport("gdi32")]
+    private static extern nint SelectObject(nint hdc, nint h);
+
+    [DllImport("gdi32")]
+    private static extern int DeleteObject(nint ho);
+
+    [DllImport("gdi32")]
+    private static extern int DeleteDC(nint hdc);
+
+    [DllImport("gdi32")]
+    private static extern int BitBlt(nint hdc, int x, int y, int cx, int cy, nint hdcSrc, int x1, int y1, int rop);
+
+    [DllImport("gdi32")]
+    private static extern int GdiFlush();
+
+    [DllImport("gdi32")]
+    private static extern int GetClipBox(nint hdc, nint lprect);
+#endif
+
+    private static int EnsureDefaultFontLocked(GuiHost host) {
+        if (GuiPlatformAbi.defaultFontId > 0 && host.GetFont(GuiPlatformAbi.defaultFontId) != null) {
+            return GuiPlatformAbi.defaultFontId;
+        }
+        if (GuiPlatformAbi.defaultFontTried) {
+            return 0;
+        }
+        GuiPlatformAbi.defaultFontTried = true;
+        string[] candidates = new string[4];
+        candidates[0] = "C:\\Windows\\Fonts\\segoeui.ttf";
+        candidates[1] = "C:\\Windows\\Fonts\\arial.ttf";
+        candidates[2] = "C:\\Windows\\Fonts\\msyh.ttc";
+        candidates[3] = "C:\\Windows\\Fonts\\tahoma.ttf";
+        for (int i = 0; i < candidates.Length; i = i + 1) {
+            if (File.Exists(candidates[i])) {
+                int id = host.LoadFont(candidates[i], 0);
+                if (id > 0) {
+                    GuiPlatformAbi.defaultFontId = id;
+                    TrueTypeFont f = host.GetFont(id);
+                    if (f != null && f.FamilyName != null && f.FamilyName.Length > 0) {
+                        GuiPlatformAbi.activeFamily = f.FamilyName;
+                    }
+                    return id;
+                }
+            }
+        }
+        return 0;
+    }
+
+    private static int TryLoadFamilyFontLocked(GuiHost host, string family) {
+        if (family == null || family.Length == 0) {
+            return GuiPlatformAbi.EnsureDefaultFontLocked(host);
+        }
+        if (File.Exists(family)) {
+            int directId = host.LoadFont(family, 0);
+            if (directId > 0) {
+                GuiPlatformAbi.defaultFontId = directId;
+                GuiPlatformAbi.activeFamily = family;
+                return directId;
+            }
+        }
+        string lower = family.ToLower();
+        string path = null;
+        if (lower.Contains("segoe")) {
+            path = "C:\\Windows\\Fonts\\segoeui.ttf";
+        } else if (lower.Contains("consolas") || lower.Contains("mono")) {
+            path = "C:\\Windows\\Fonts\\consola.ttf";
+        } else if (lower.Contains("yahei") || lower.Contains("msyh")) {
+            path = "C:\\Windows\\Fonts\\msyh.ttc";
+        } else if (lower.Contains("arial")) {
+            path = "C:\\Windows\\Fonts\\arial.ttf";
+        } else if (lower.Contains("tahoma")) {
+            path = "C:\\Windows\\Fonts\\tahoma.ttf";
+        }
+        if (path != null && File.Exists(path)) {
+            int loaded = host.LoadFont(path, 0);
+            if (loaded > 0) {
+                GuiPlatformAbi.defaultFontId = loaded;
+                GuiPlatformAbi.activeFamily = family;
+                return loaded;
+            }
+        }
+        GuiPlatformAbi.activeFamily = family;
+        return GuiPlatformAbi.EnsureDefaultFontLocked(host);
+    }
+
+    private static void RecordTextAtlasLocked(string text, int fontSize, bool bold) {
+        if (GuiPlatformAbi.textAtlas == null) {
+            GuiPlatformAbi.textAtlas = new Dictionary<string, GuiTextAtlasEntry>();
+        }
+        GuiPlatformAbi.textAtlasTick = GuiPlatformAbi.textAtlasTick + 1L;
+        string key = Convert.ToString(fontSize) + (bold ? ":B:" : ":R:") + text;
+        GuiTextAtlasEntry existing = null;
+        if (GuiPlatformAbi.textAtlas.TryGetValue(key, out existing) && existing != null) {
+            existing.Stamp = GuiPlatformAbi.textAtlasTick;
+            return;
+        }
+        int estW = text.Length * (fontSize > 4 ? fontSize : 4);
+        int estH = fontSize > 4 ? fontSize : 4;
+        int bytes = estW * estH;
+        if (bytes < 64) { bytes = 64; }
+        GuiPlatformAbi.textAtlas[key] = new GuiTextAtlasEntry(key, bytes, GuiPlatformAbi.textAtlasTick);
+        GuiPlatformAbi.textAtlasBytes = GuiPlatformAbi.textAtlasBytes + (long)bytes;
+        GuiPlatformAbi.textAtlasStores = GuiPlatformAbi.textAtlasStores + 1L;
+        if (GuiPlatformAbi.textAtlas.Count > GuiPlatformAbi.MaxTextAtlasEntries ||
+            GuiPlatformAbi.textAtlasBytes > GuiPlatformAbi.MaxTextAtlasBytes) {
+            long cutoff = GuiPlatformAbi.textAtlasTick - (long)GuiPlatformAbi.TextAtlasKeepEntries;
+            List<string> evict = new List<string>();
+            foreach (string k in GuiPlatformAbi.textAtlas.Keys) {
+                GuiTextAtlasEntry e = GuiPlatformAbi.textAtlas[k];
+                if (e == null || e.Stamp <= cutoff) {
+                    evict.Add(k);
+                }
+            }
+            for (int i = 0; i < evict.Count; i = i + 1) {
+                string ek = evict[i];
+                GuiTextAtlasEntry e = null;
+                if (GuiPlatformAbi.textAtlas.TryGetValue(ek, out e) && e != null) {
+                    GuiPlatformAbi.textAtlasBytes = GuiPlatformAbi.textAtlasBytes - (long)e.Bytes;
+                    if (GuiPlatformAbi.textAtlasBytes < 0L) { GuiPlatformAbi.textAtlasBytes = 0L; }
+                }
+                GuiPlatformAbi.textAtlas.Remove(ek);
+                GuiPlatformAbi.textAtlasSwept = GuiPlatformAbi.textAtlasSwept + 1L;
+            }
+        }
+    }
+
+    internal static void DrawTextStyled(
+        int surfaceId,
+        int x,
+        int y,
+        string text,
+        int color,
+        int fontSize,
+        bool bold,
+        int angleDeg
+    ) {
+        if (text == null || text.Length == 0 || fontSize <= 0) {
+            return;
+        }
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            int fontId = GuiPlatformAbi.EnsureDefaultFontLocked(host);
+            if (fontId <= 0) {
+                return;
+            }
+            float sizePx = (float)fontSize;
+            host.DrawText(surfaceId, fontId, x, y, text, (uint)color, sizePx);
+            if (bold) {
+                host.DrawText(surfaceId, fontId, x + 1, y, text, (uint)color, sizePx);
+            }
+            GuiPlatformAbi.RecordTextAtlasLocked(text, fontSize, bold);
+            if (GuiPlatformAbi.textStatEnabled != 0) {
+                if (GuiPlatformAbi.textStats == null) {
+                    GuiPlatformAbi.textStats = new long[16];
+                }
+                GuiPlatformAbi.textStats[0] = GuiPlatformAbi.textStats[0] + 1L;
+                GuiPlatformAbi.textStats[1] = GuiPlatformAbi.textStats[1] + (long)text.Length;
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+#if WINDOWS
+    private static void ReleaseGdiShadowResources(GuiGdiShadow sh) {
+        if (sh == null) { return; }
+        if (sh.MemDc != (nint)0 && sh.OldObj != (nint)0) {
+            GuiPlatformAbi.SelectObject(sh.MemDc, sh.OldObj);
+        }
+        if (sh.Dib != (nint)0) {
+            GuiPlatformAbi.DeleteObject(sh.Dib);
+        }
+        if (sh.MemDc != (nint)0) {
+            GuiPlatformAbi.DeleteDC(sh.MemDc);
+        }
+        sh.MemDc = (nint)0;
+        sh.Dib = (nint)0;
+        sh.OldObj = (nint)0;
+        sh.Bits = (nint)0;
+        sh.Width = 0;
+        sh.Height = 0;
+        sh.SurfaceId = -1;
+        sh.Valid = false;
+    }
+
+    private static GuiGdiShadow EnsureGdiShadowLocked(nint hwnd, nint dc, int w, int h) {
+        if (GuiPlatformAbi.gdiShadows == null) {
+            GuiPlatformAbi.gdiShadows = new List<GuiGdiShadow>();
+        }
+        GuiGdiShadow sh = null;
+        for (int i = 0; i < GuiPlatformAbi.gdiShadows.Count; i = i + 1) {
+            if (GuiPlatformAbi.gdiShadows[i].Hwnd == hwnd) {
+                sh = GuiPlatformAbi.gdiShadows[i];
+                break;
+            }
+        }
+        if (sh == null) {
+            sh = new GuiGdiShadow(hwnd);
+            GuiPlatformAbi.gdiShadows.Add(sh);
+        }
+        if (sh.MemDc != (nint)0 && sh.Dib != (nint)0 && sh.Bits != (nint)0 && sh.Width == w && sh.Height == h) {
+            return sh;
+        }
+        GuiPlatformAbi.ReleaseGdiShadowResources(sh);
+        nint memDc = GuiPlatformAbi.CreateCompatibleDC(dc);
+        if (memDc == (nint)0) { return null; }
+        nint bmi = NativeMemory.Alloc(40);
+        if (bmi == (nint)0) {
+            GuiPlatformAbi.DeleteDC(memDc);
+            return null;
+        }
+        nint bits = (nint)0;
+        nint dib = (nint)0;
+        try {
+            NativeMemory.Fill(bmi, 0, 40);
+            Marshal.WriteInt32(bmi, 0, 40);
+            Marshal.WriteInt32(bmi, 4, w);
+            Marshal.WriteInt32(bmi, 8, -h);
+            Marshal.WriteInt16(bmi, 12, (short)1);
+            Marshal.WriteInt16(bmi, 14, (short)32);
+            dib = GuiPlatformAbi.CreateDIBSection(memDc, bmi, GuiPlatformAbi.DibRgbColors, ref bits, (nint)0, 0);
+        } finally {
+            NativeMemory.Free(bmi);
+        }
+        if (dib == (nint)0 || bits == (nint)0) {
+            if (dib != (nint)0) { GuiPlatformAbi.DeleteObject(dib); }
+            GuiPlatformAbi.DeleteDC(memDc);
+            return null;
+        }
+        sh.OldObj = GuiPlatformAbi.SelectObject(memDc, dib);
+        sh.MemDc = memDc;
+        sh.Dib = dib;
+        sh.Bits = bits;
+        sh.Width = w;
+        sh.Height = h;
+        sh.SurfaceId = -1;
+        sh.Valid = false;
+        return sh;
+    }
+
+    private static void CopySurfaceRectToShadow(GuiSurface s, GuiGdiShadow sh, int x0, int y0, int x1, int y1) {
+        int rw = x1 - x0;
+        if (rw <= 0 || y1 <= y0) { return; }
+        Span<uint> dst = new Span<uint>(sh.Bits, sh.Width * sh.Height);
+        uint[] src = s.Pixels;
+        for (int py = y0; py < y1; py = py + 1) {
+            int sRow = py * s.Stride + x0;
+            int dRow = py * sh.Width + x0;
+            for (int px = 0; px < rw; px = px + 1) {
+                dst[dRow + px] = src[sRow + px];
+            }
+        }
+    }
+
+    private static bool FindDiffBounds(GuiSurface s, GuiGdiShadow sh, out int outL, out int outT, out int outR, out int outB) {
+        int left = s.Width;
+        int top = s.Height;
+        int right = 0;
+        int bottom = 0;
+        Span<uint> prev = new Span<uint>(sh.Bits, sh.Width * sh.Height);
+        uint[] cur = s.Pixels;
+        for (int py = 0; py < s.Height; py = py + 1) {
+            int sRow = py * s.Stride;
+            int dRow = py * sh.Width;
+            bool rowDiff = false;
+            for (int px = 0; px < s.Width; px = px + 1) {
+                if (cur[sRow + px] != prev[dRow + px]) {
+                    rowDiff = true;
+                    if (px < left) { left = px; }
+                    if (px + 1 > right) { right = px + 1; }
+                }
+            }
+            if (rowDiff) {
+                if (py < top) { top = py; }
+                bottom = py + 1;
+            }
+        }
+        outL = left;
+        outT = top;
+        outR = right;
+        outB = bottom;
+        return top < bottom && left < right;
+    }
+
+    private static int GdiPresentLocked(GuiHost host, nint hwnd, int surfaceId, nint rectsPtr, int rectCount) {
+        if (hwnd == (nint)0) { return -1; }
+        GuiSurface s = host.GetSurface(surfaceId);
+        if (s == null || !s.IsValid() || (rectCount > 0 && rectsPtr == (nint)0)) { return -1; }
+        host.SyncSurfaceToCpu(s);
+        int w = s.Width;
+        int h = s.Height;
+        if (GuiPlatformAbi.tileDiffChecked < 0) {
+            string env = Environment.GetEnvironmentVariable("ZAN_TILE_DIFF");
+            GuiPlatformAbi.tileDiffChecked = (env != null && env.Length > 0 && env != "0") ? 1 : 0;
+        }
+        bool diffEnabled = GuiPlatformAbi.tileDiffChecked != 0;
+        nint dc = GuiPlatformAbi.GetDC(hwnd);
+        if (dc == (nint)0) { return -1; }
+        try {
+            GuiGdiShadow sh = GuiPlatformAbi.EnsureGdiShadowLocked(hwnd, dc, w, h);
+            nint clipBuf = NativeMemory.Alloc(16);
+            bool visible = false;
+            if (clipBuf != (nint)0) {
+                try {
+                    NativeMemory.Fill(clipBuf, 0, 16);
+                    int rgn = GuiPlatformAbi.GetClipBox(dc, clipBuf);
+                    int cl = Marshal.ReadInt32(clipBuf, 0);
+                    int ct = Marshal.ReadInt32(clipBuf, 4);
+                    int cr = Marshal.ReadInt32(clipBuf, 8);
+                    int cb = Marshal.ReadInt32(clipBuf, 12);
+                    visible = rgn == GuiPlatformAbi.SimpleRegion && cl <= 0 && ct <= 0 && cr >= w && cb >= h;
+                } finally {
+                    NativeMemory.Free(clipBuf);
+                }
+            }
+            bool forceFull = rectCount < 0 || (rectCount == 0 && !diffEnabled) || !visible ||
+                             sh == null || !sh.Valid || sh.SurfaceId != surfaceId;
+            int calls = 0;
+            if (sh != null) {
+                if (forceFull) {
+                    GuiPlatformAbi.CopySurfaceRectToShadow(s, sh, 0, 0, w, h);
+                    if (GuiPlatformAbi.BitBlt(dc, 0, 0, w, h, sh.MemDc, 0, 0, GuiPlatformAbi.Srccopy) == 0 ||
+                        GuiPlatformAbi.GdiFlush() == 0) {
+                        calls = -1;
+                    } else {
+                        calls = 1;
+                    }
+                } else if (rectCount == 0) {
+                    int dl = 0;
+                    int dt = 0;
+                    int dr = 0;
+                    int db = 0;
+                    if (GuiPlatformAbi.FindDiffBounds(s, sh, out dl, out dt, out dr, out db)) {
+                        GuiPlatformAbi.CopySurfaceRectToShadow(s, sh, dl, dt, dr, db);
+                        if (GuiPlatformAbi.BitBlt(dc, dl, dt, dr - dl, db - dt, sh.MemDc, dl, dt, GuiPlatformAbi.Srccopy) == 0 ||
+                            GuiPlatformAbi.GdiFlush() == 0) {
+                            calls = -1;
+                        } else {
+                            calls = 1;
+                        }
+                    }
+                } else {
+                    Span<int> rects = new Span<int>(rectsPtr, rectCount * 4);
+                    for (int i = 0; i < rectCount; i = i + 1) {
+                        int rx = rects[i * 4];
+                        int ry = rects[i * 4 + 1];
+                        int rw = rects[i * 4 + 2];
+                        int rh = rects[i * 4 + 3];
+                        if (rw <= 0 || rh <= 0) { continue; }
+                        int x0 = rx > 0 ? rx : 0;
+                        int y0 = ry > 0 ? ry : 0;
+                        int x1 = rx + rw < w ? rx + rw : w;
+                        int y1 = ry + rh < h ? ry + rh : h;
+                        if (x0 >= x1 || y0 >= y1) { continue; }
+                        GuiPlatformAbi.CopySurfaceRectToShadow(s, sh, x0, y0, x1, y1);
+                    }
+                    for (int i = 0; i < rectCount; i = i + 1) {
+                        int rx = rects[i * 4];
+                        int ry = rects[i * 4 + 1];
+                        int rw = rects[i * 4 + 2];
+                        int rh = rects[i * 4 + 3];
+                        if (rw <= 0 || rh <= 0) { continue; }
+                        int x0 = rx > 0 ? rx : 0;
+                        int y0 = ry > 0 ? ry : 0;
+                        int x1 = rx + rw < w ? rx + rw : w;
+                        int y1 = ry + rh < h ? ry + rh : h;
+                        if (x0 >= x1 || y0 >= y1) { continue; }
+                        if (GuiPlatformAbi.BitBlt(dc, x0, y0, x1 - x0, y1 - y0, sh.MemDc, x0, y0, GuiPlatformAbi.Srccopy) == 0) {
+                            calls = -1;
+                            break;
+                        }
+                        calls = calls + 1;
+                    }
+                    if (calls > 0 && GuiPlatformAbi.GdiFlush() == 0) {
+                        calls = -1;
+                    }
+                }
+                sh.SurfaceId = surfaceId;
+                sh.Valid = visible && calls >= 0;
+            } else {
+                calls = GuiPlatformAbi.PresentSurfaceToHwndLocked(host, hwnd, surfaceId) > 0 ? 1 : -1;
+            }
+            return calls;
+        } finally {
+            GuiPlatformAbi.ReleaseDC(hwnd, dc);
+        }
+    }
+#endif
+
+    private static int PresentSurfaceToHwndLocked(GuiHost host, nint hwnd, int surfaceId) {
+        if (hwnd == (nint)0) {
+            return 0;
+        }
+        GuiSurface s = host.GetSurface(surfaceId);
+        if (s == null || !s.IsValid()) {
+            return 0;
+        }
+        if (host.IsGpuActive && host.GpuBackend != null) {
+            if (host.GpuBackend.Present(s, hwnd)) {
+                return 1;
+            }
+        }
+#if WINDOWS
+        nint pixelPtr = GuiAbi.EnsureSurfacePixelMirrorLocked(host, surfaceId);
+        if (pixelPtr == (nint)0) {
+            return 0;
+        }
+        nint dibHeader = NativeMemory.Alloc(40);
+        if (dibHeader == (nint)0) {
+            return 0;
+        }
+        int copied = 0;
+        try {
+            NativeMemory.Fill(dibHeader, 0, 40);
+            Marshal.WriteInt32(dibHeader, 0, 40);
+            Marshal.WriteInt32(dibHeader, 4, s.Width);
+            Marshal.WriteInt32(dibHeader, 8, -s.Height);
+            Marshal.WriteInt16(dibHeader, 12, (short)1);
+            Marshal.WriteInt16(dibHeader, 14, (short)32);
+            nint hdc = GuiPlatformAbi.GetDC(hwnd);
+            if (hdc != (nint)0) {
+                copied = GuiPlatformAbi.StretchDIBits(
+                    hdc, 0, 0, s.Width, s.Height,
+                    0, 0, s.Width, s.Height,
+                    pixelPtr, dibHeader,
+                    GuiPlatformAbi.DibRgbColors, GuiPlatformAbi.Srccopy
+                );
+                GuiPlatformAbi.GdiFlush();
+                GuiPlatformAbi.ReleaseDC(hwnd, hdc);
+            }
+        } finally {
+            NativeMemory.Free(dibHeader);
+        }
+        return copied > 0 ? 1 : 0;
+#else
+        return 0;
+#endif
+    }
+
+    // =========================================================================
+    // Text, Font Metrics & Text Stats (9 exports)
+    // =========================================================================
+
+    public static void DrawTextBold(int surfaceId, int x, int y, string text, int color, int fontSize) {
+        GuiPlatformAbi.DrawTextStyled(surfaceId, x, y, text, color, fontSize, true, 0);
+    }
+
+    public static void DrawTextRot(int surfaceId, int x, int y, string text, int color, int fontSize, int angleDeg) {
+        GuiPlatformAbi.DrawTextStyled(surfaceId, x, y, text, color, fontSize, false, angleDeg);
+    }
+
+    public static int MeasureText(string text, int fontSize) {
+        if (text == null || text.Length == 0 || fontSize <= 0) {
+            return 0;
+        }
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            int fontId = GuiPlatformAbi.EnsureDefaultFontLocked(host);
+            if (fontId > 0) {
+                float w = 0.0f;
+                float h = 0.0f;
+                host.MeasureText(fontId, text, (float)fontSize, out w, out h);
+                if (w > 0.0f) {
+                    return (int)(w + 0.5f);
+                }
+            }
+            return (text.Length * fontSize * 6 + 5) / 10;
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    public static int FontHeight(int fontSize) {
+        if (fontSize <= 0) {
+            return 0;
+        }
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            int fontId = GuiPlatformAbi.EnsureDefaultFontLocked(host);
+            TrueTypeFont font = fontId > 0 ? host.GetFont(fontId) : null;
+            if (font != null) {
+                FontMetrics m = font.GetMetrics((float)fontSize);
+                if (m.IsValid && m.LineHeight > 0.0f) {
+                    return (int)(m.LineHeight + 0.5f);
+                }
+            }
+            return (fontSize * 12 + 5) / 10;
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    public static int FontAscent(int fontSize) {
+        if (fontSize <= 0) {
+            return 0;
+        }
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            int fontId = GuiPlatformAbi.EnsureDefaultFontLocked(host);
+            TrueTypeFont font = fontId > 0 ? host.GetFont(fontId) : null;
+            if (font != null) {
+                FontMetrics m = font.GetMetrics((float)fontSize);
+                if (m.IsValid && m.Ascent > 0.0f) {
+                    return (int)(m.Ascent + 0.5f);
+                }
+            }
+            return (fontSize * 8 + 5) / 10;
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    public static int SetTextFamily(string family) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            int id = GuiPlatformAbi.TryLoadFamilyFontLocked(host, family);
+            return id > 0 ? 1 : 0;
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    public static int FontFaceMatches(string family) {
+        if (family == null || family.Length == 0) {
+            return 0;
+        }
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            int fontId = GuiPlatformAbi.EnsureDefaultFontLocked(host);
+            TrueTypeFont font = fontId > 0 ? host.GetFont(fontId) : null;
+            string needle = family.ToLower();
+            if (font != null && font.FamilyName != null && font.FamilyName.ToLower().Contains(needle)) {
+                return 1;
+            }
+            if (GuiPlatformAbi.activeFamily != null && GuiPlatformAbi.activeFamily.ToLower().Contains(needle)) {
+                return 1;
+            }
+            return 0;
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    public static void TextStatEnable(int enabled) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiPlatformAbi.textStatEnabled = enabled != 0 ? 1 : 0;
+            if (GuiPlatformAbi.textStats == null) {
+                GuiPlatformAbi.textStats = new long[16];
+            }
+            if (enabled == 0) {
+                for (int i = 0; i < GuiPlatformAbi.textStats.Length; i = i + 1) {
+                    GuiPlatformAbi.textStats[i] = 0L;
+                }
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    public static long TextStatRead(int idx) {
+        GuiAbi.AcquireLock();
+        try {
+            if (idx == 76) { return GuiPlatformAbi.textAtlasBytes; }
+            if (idx == 77) { return GuiPlatformAbi.textAtlasStores; }
+            if (idx == 78) { return GuiPlatformAbi.textAtlasSwept; }
+            if (GuiPlatformAbi.textStats == null || idx < 0 || idx >= GuiPlatformAbi.textStats.Length) {
+                return 0L;
+            }
+            return GuiPlatformAbi.textStats[idx];
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    // =========================================================================
+    // Present, Hit Guards, Crash Guard & Render Stats (14 exports)
+    // =========================================================================
+
+    public static int PresentWindow(int surfaceId, nint nativeWindow) {
+        if (nativeWindow == (nint)0) {
+            return 0;
+        }
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            if (!host.IsGpuActive || host.GpuBackend == null) {
+                return 0;
+            }
+            GuiSurface s = host.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) {
+                return 0;
+            }
+            return host.GpuBackend.Present(s, nativeWindow) ? 1 : 0;
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    public static void ReleaseWindow(nint nativeWindow) {
+        if (nativeWindow == (nint)0) {
+            return;
+        }
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            if (host.GpuBackend != null) {
+                host.GpuBackend.DropWindow(nativeWindow);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    public static int GdiPresent(nint hwnd, int surfaceId, nint rectsPtr, int rectCount) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+#if WINDOWS
+            return GuiPlatformAbi.GdiPresentLocked(host, hwnd, surfaceId, rectsPtr, rectCount);
+#else
+            return -1;
+#endif
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    public static void GdiPresentDrop(nint hwnd) {
+        GuiAbi.AcquireLock();
+        try {
+#if WINDOWS
+            if (GuiPlatformAbi.gdiShadows != null) {
+                for (int i = GuiPlatformAbi.gdiShadows.Count - 1; i >= 0; i = i - 1) {
+                    if (GuiPlatformAbi.gdiShadows[i].Hwnd == hwnd) {
+                        GuiPlatformAbi.ReleaseGdiShadowResources(GuiPlatformAbi.gdiShadows[i]);
+                        GuiPlatformAbi.gdiShadows.RemoveAt(i);
+                    }
+                }
+            }
+#endif
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            if (host.GpuBackend != null && hwnd != (nint)0) {
+                host.GpuBackend.DropWindow(hwnd);
+            }
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    public static int AtomicPresent(nint hwnd, int surfaceId) {
+        GuiAbi.AcquireLock();
+        try {
+            GuiHost host = GuiAbi.EnsureHostLocked();
+            return GuiPlatformAbi.PresentSurfaceToHwndLocked(host, hwnd, surfaceId);
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    public static int AddHitGuard(nint hwnd, int x, int y, int w, int h) {
+        if (w <= 0 || h <= 0) {
+            return 0;
+        }
+        GuiAbi.AcquireLock();
+        try {
+            if (GuiPlatformAbi.hitGuards == null) {
+                GuiPlatformAbi.hitGuards = new List<GuiHitGuardRect>();
+            }
+            if (GuiPlatformAbi.hitGuards.Count < GuiPlatformAbi.MaxHitGuards) {
+                GuiPlatformAbi.hitGuards.Add(new GuiHitGuardRect(hwnd, x, y, w, h));
+            }
+            return 0;
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    public static int ClearHitGuards(nint hwnd) {
+        GuiAbi.AcquireLock();
+        try {
+            if (GuiPlatformAbi.hitGuards == null || GuiPlatformAbi.hitGuards.Count == 0) {
+                return 0;
+            }
+            List<GuiHitGuardRect> kept = new List<GuiHitGuardRect>();
+            for (int i = 0; i < GuiPlatformAbi.hitGuards.Count; i = i + 1) {
+                GuiHitGuardRect r = GuiPlatformAbi.hitGuards[i];
+                if (hwnd != (nint)0 && r.Hwnd != hwnd) {
+                    kept.Add(r);
+                }
+            }
+            GuiPlatformAbi.hitGuards = kept;
+            return 0;
+        } finally {
+            GuiAbi.ReleaseLock();
+        }
+    }
+
+    public static int GuardCall(nint fn, nint arg) {
+        if (fn == (nint)0) {
+            return 1;
+        }
+        try {
+            NativeMemory.InvokeVoid(fn, arg);
+            return 1;
+        } catch (Exception) {
+            GuiPlatformAbi.guardRecoveredFlag = 1;
+            return 0;
+        }
+    }
+
+    public static int GuardRecovered() {
+        int val = GuiPlatformAbi.guardRecoveredFlag;
+        GuiPlatformAbi.guardRecoveredFlag = 0;
+        return val;
+    }
+
+    public static nint GuardWndProc(nint proc) {
+        return proc;
+    }
+
+    public static void StatGlyphs(int n) {
+        if (n > 0) {
+            CpuGuiBackend.RecordStat(10, (long)n);
+        }
+    }
+
+    public static int StatRead(int idx, int kind) {
+        return CpuGuiBackend.ReadStat(idx, kind);
+    }
+
+    public static int StatTop(int rank, int field) {
+        return 0;
+    }
+
+    public static int StatTopFill(int rank, int field) {
+        return 0;
+    }
+}

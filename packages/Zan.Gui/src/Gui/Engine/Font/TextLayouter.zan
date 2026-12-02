@@ -1,0 +1,462 @@
+// TextLayouter.zan: UTF-8/UTF-16 codepoint decoding (with surrogate pairs),
+// kerning-aware text measurement, word-wrap line breaking, and positioned glyph layout.
+
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace Gui.Engine.Font;
+
+public static class TextLayouter {
+    public const int ReplacementCodepoint = 0xFFFD;
+    private const int TabSpaces = 4;
+
+    public static int DecodeNextUtf8(byte[] utf8, int index, out int nextIndex) {
+        if (utf8 == null || index < 0 || index >= utf8.Length) {
+            nextIndex = index;
+            return 0;
+        }
+        int len = utf8.Length;
+        int b0 = utf8[index] & 255;
+        if (b0 < 0x80) {
+            nextIndex = index + 1;
+            return b0;
+        }
+        if ((b0 & 0xE0) == 0xC0) {
+            if (index + 1 >= len) {
+                nextIndex = index + 1;
+                return TextLayouter.ReplacementCodepoint;
+            }
+            int b1 = utf8[index + 1] & 255;
+            if ((b1 & 0xC0) != 0x80) {
+                nextIndex = index + 1;
+                return TextLayouter.ReplacementCodepoint;
+            }
+            int cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F);
+            nextIndex = index + 2;
+            return cp >= 0x80 ? cp : TextLayouter.ReplacementCodepoint;
+        }
+        if ((b0 & 0xF0) == 0xE0) {
+            if (index + 2 >= len) {
+                nextIndex = index + 1;
+                return TextLayouter.ReplacementCodepoint;
+            }
+            int b1 = utf8[index + 1] & 255;
+            int b2 = utf8[index + 2] & 255;
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) {
+                nextIndex = index + 1;
+                return TextLayouter.ReplacementCodepoint;
+            }
+            int cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+            nextIndex = index + 3;
+            if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) {
+                return TextLayouter.ReplacementCodepoint;
+            }
+            return cp;
+        }
+        if ((b0 & 0xF8) == 0xF0) {
+            if (index + 3 >= len) {
+                nextIndex = index + 1;
+                return TextLayouter.ReplacementCodepoint;
+            }
+            int b1 = utf8[index + 1] & 255;
+            int b2 = utf8[index + 2] & 255;
+            int b3 = utf8[index + 3] & 255;
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) {
+                nextIndex = index + 1;
+                return TextLayouter.ReplacementCodepoint;
+            }
+            int cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F);
+            nextIndex = index + 4;
+            if (cp < 0x10000 || cp > 0x10FFFF) {
+                return TextLayouter.ReplacementCodepoint;
+            }
+            return cp;
+        }
+        nextIndex = index + 1;
+        return TextLayouter.ReplacementCodepoint;
+    }
+
+    public static List<int> DecodeUtf8Bytes(byte[] utf8) {
+        List<int> codepoints = new List<int>();
+        if (utf8 == null || utf8.Length == 0) {
+            return codepoints;
+        }
+        int idx = 0;
+        while (idx < utf8.Length) {
+            int nextIdx = idx + 1;
+            int cp = TextLayouter.DecodeNextUtf8(utf8, idx, out nextIdx);
+            codepoints.Add(cp);
+            idx = nextIdx > idx ? nextIdx : idx + 1;
+        }
+        return codepoints;
+    }
+
+    public static List<int> DecodeUtf8(string text) {
+        if (text == null || text.Length == 0) {
+            return new List<int>();
+        }
+        return TextLayouter.DecodeUtf8Bytes(Encoding.GetBytes(text));
+    }
+
+    public static int DecodeNextUtf16(ushort[] utf16, int index, out int nextIndex) {
+        if (utf16 == null || index < 0 || index >= utf16.Length) {
+            nextIndex = index;
+            return 0;
+        }
+        int u0 = (int)utf16[index];
+        if (u0 >= 0xD800 && u0 <= 0xDBFF) {
+            if (index + 1 < utf16.Length) {
+                int u1 = (int)utf16[index + 1];
+                if (u1 >= 0xDC00 && u1 <= 0xDFFF) {
+                    nextIndex = index + 2;
+                    return 0x10000 + ((u0 - 0xD800) << 10) + (u1 - 0xDC00);
+                }
+            }
+            nextIndex = index + 1;
+            return TextLayouter.ReplacementCodepoint;
+        }
+        if (u0 >= 0xDC00 && u0 <= 0xDFFF) {
+            nextIndex = index + 1;
+            return TextLayouter.ReplacementCodepoint;
+        }
+        nextIndex = index + 1;
+        return u0;
+    }
+
+    public static List<int> DecodeUtf16(ushort[] utf16) {
+        List<int> codepoints = new List<int>();
+        if (utf16 == null || utf16.Length == 0) {
+            return codepoints;
+        }
+        int idx = 0;
+        while (idx < utf16.Length) {
+            int nextIdx = idx + 1;
+            int cp = TextLayouter.DecodeNextUtf16(utf16, idx, out nextIdx);
+            codepoints.Add(cp);
+            idx = nextIdx > idx ? nextIdx : idx + 1;
+        }
+        return codepoints;
+    }
+
+    public static List<int> DecodeUtf16Bytes(byte[] data, bool bigEndian) {
+        if (data == null || data.Length < 2) {
+            return new List<int>();
+        }
+        int unitCount = data.Length / 2;
+        ushort[] units = new ushort[unitCount];
+        for (int i = 0; i < unitCount; i = i + 1) {
+            int b0 = data[i * 2] & 255;
+            int b1 = data[i * 2 + 1] & 255;
+            int v = bigEndian ? ((b0 << 8) | b1) : (b0 | (b1 << 8));
+            units[i] = (ushort)v;
+        }
+        return TextLayouter.DecodeUtf16(units);
+    }
+
+    private static bool IsWhitespace(int cp) {
+        return cp == 32 || cp == 9 || cp == 0x00A0 || cp == 0x3000;
+    }
+
+    private static bool IsCjkBreakable(int cp) {
+        return (cp >= 0x4E00 && cp <= 0x9FFF)
+            || (cp >= 0x3400 && cp <= 0x4DBF)
+            || (cp >= 0x3040 && cp <= 0x30FF)
+            || (cp >= 0xAC00 && cp <= 0xD7AF)
+            || (cp >= 0x20000 && cp <= 0x2A6DF);
+    }
+
+    private static float ResolveGlyphStep(
+        TrueTypeFont font,
+        int cp,
+        float scale,
+        float spaceAdvance,
+        int prevGlyphId,
+        out int glyphId,
+        out float kernPx
+    ) {
+        if (cp == 9) {
+            glyphId = font.FindGlyphIndex(32);
+            kernPx = 0.0f;
+            return spaceAdvance * (float)TextLayouter.TabSpaces;
+        }
+        glyphId = font.FindGlyphIndex(cp);
+        kernPx = 0.0f;
+        if (prevGlyphId >= 0) {
+            kernPx = (float)font.GetKerning(prevGlyphId, glyphId) * scale;
+        }
+        int advRaw = 0;
+        int lsbRaw = 0;
+        font.GetHorizontalMetrics(glyphId, out advRaw, out lsbRaw);
+        return (float)advRaw * scale;
+    }
+
+    private static float GetSpaceAdvance(TrueTypeFont font, float scale) {
+        int spaceGlyph = font.FindGlyphIndex(32);
+        int advRaw = 0;
+        int lsbRaw = 0;
+        font.GetHorizontalMetrics(spaceGlyph, out advRaw, out lsbRaw);
+        return (float)advRaw * scale;
+    }
+
+    public static void MeasureText(
+        TrueTypeFont font,
+        string text,
+        float sizePx,
+        out float width,
+        out float height
+    ) {
+        width = 0.0f;
+        height = 0.0f;
+        if (font == null || text == null || text.Length == 0 || sizePx <= 0.0f) {
+            return;
+        }
+        FontMetrics metrics = font.GetMetrics(sizePx);
+        if (!metrics.IsValid) {
+            return;
+        }
+        float scale = metrics.Scale;
+        float spaceAdvance = TextLayouter.GetSpaceAdvance(font, scale);
+        byte[] bytes = Encoding.GetBytes(text);
+
+        float maxWidth = 0.0f;
+        float lineWidth = 0.0f;
+        int lineCount = 1;
+        int prevGlyph = -1;
+        int idx = 0;
+        while (idx < bytes.Length) {
+            int nextIdx = idx + 1;
+            int cp = TextLayouter.DecodeNextUtf8(bytes, idx, out nextIdx);
+            idx = nextIdx > idx ? nextIdx : idx + 1;
+
+            if (cp == 13) {
+                continue;
+            }
+            if (cp == 10) {
+                if (lineWidth > maxWidth) { maxWidth = lineWidth; }
+                lineWidth = 0.0f;
+                prevGlyph = -1;
+                lineCount = lineCount + 1;
+                continue;
+            }
+            int glyphId = 0;
+            float kernPx = 0.0f;
+            float advPx = TextLayouter.ResolveGlyphStep(
+                font, cp, scale, spaceAdvance, prevGlyph, out glyphId, out kernPx
+            );
+            lineWidth = lineWidth + kernPx + advPx;
+            prevGlyph = glyphId;
+        }
+        if (lineWidth > maxWidth) { maxWidth = lineWidth; }
+        width = maxWidth;
+        height = (float)lineCount * metrics.LineHeight;
+    }
+
+    public static List<string> WrapLines(
+        TrueTypeFont font,
+        string text,
+        float sizePx,
+        float maxWidth
+    ) {
+        List<string> lines = new List<string>();
+        if (text == null || text.Length == 0) {
+            return lines;
+        }
+        if (font == null || sizePx <= 0.0f) {
+            lines.Add(text);
+            return lines;
+        }
+        FontMetrics metrics = font.GetMetrics(sizePx);
+        if (!metrics.IsValid) {
+            lines.Add(text);
+            return lines;
+        }
+        float scale = metrics.Scale;
+        float spaceAdvance = TextLayouter.GetSpaceAdvance(font, scale);
+        byte[] bytes = Encoding.GetBytes(text);
+        bool wrapEnabled = maxWidth > 0.0f;
+
+        int lineStart = 0;
+        int lastBreakEnd = -1;
+        int nextAfterBreak = -1;
+        float penX = 0.0f;
+        int prevGlyph = -1;
+        int idx = 0;
+
+        while (idx < bytes.Length) {
+            int charStart = idx;
+            int nextIdx = idx + 1;
+            int cp = TextLayouter.DecodeNextUtf8(bytes, idx, out nextIdx);
+            int charEnd = nextIdx > idx ? nextIdx : idx + 1;
+
+            if (cp == 13) {
+                if (charEnd < bytes.Length && (bytes[charEnd] & 255) == 10) {
+                    lines.Add(Encoding.GetString(bytes, lineStart, charStart - lineStart));
+                    idx = charEnd + 1;
+                } else {
+                    lines.Add(Encoding.GetString(bytes, lineStart, charStart - lineStart));
+                    idx = charEnd;
+                }
+                lineStart = idx;
+                lastBreakEnd = -1;
+                nextAfterBreak = -1;
+                penX = 0.0f;
+                prevGlyph = -1;
+                continue;
+            }
+            if (cp == 10) {
+                lines.Add(Encoding.GetString(bytes, lineStart, charStart - lineStart));
+                idx = charEnd;
+                lineStart = idx;
+                lastBreakEnd = -1;
+                nextAfterBreak = -1;
+                penX = 0.0f;
+                prevGlyph = -1;
+                continue;
+            }
+
+            int glyphId = 0;
+            float kernPx = 0.0f;
+            float advPx = TextLayouter.ResolveGlyphStep(
+                font, cp, scale, spaceAdvance, prevGlyph, out glyphId, out kernPx
+            );
+            float nextPenX = penX + kernPx + advPx;
+
+            if (wrapEnabled && nextPenX > maxWidth && charStart > lineStart) {
+                if (lastBreakEnd >= lineStart) {
+                    lines.Add(Encoding.GetString(bytes, lineStart, lastBreakEnd - lineStart));
+                    idx = nextAfterBreak;
+                } else {
+                    lines.Add(Encoding.GetString(bytes, lineStart, charStart - lineStart));
+                    idx = charStart;
+                }
+                lineStart = idx;
+                lastBreakEnd = -1;
+                nextAfterBreak = -1;
+                penX = 0.0f;
+                prevGlyph = -1;
+                continue;
+            }
+
+            if (TextLayouter.IsWhitespace(cp)) {
+                lastBreakEnd = charStart;
+                nextAfterBreak = charEnd;
+            } else if (TextLayouter.IsCjkBreakable(cp)) {
+                lastBreakEnd = charEnd;
+                nextAfterBreak = charEnd;
+            }
+
+            penX = nextPenX;
+            prevGlyph = glyphId;
+            idx = charEnd;
+        }
+
+        if (lineStart <= bytes.Length) {
+            lines.Add(Encoding.GetString(bytes, lineStart, bytes.Length - lineStart));
+        }
+        return lines;
+    }
+
+    public static void MeasureWrappedText(
+        TrueTypeFont font,
+        string text,
+        float sizePx,
+        float maxWidth,
+        out float width,
+        out float height
+    ) {
+        width = 0.0f;
+        height = 0.0f;
+        if (font == null || text == null || text.Length == 0 || sizePx <= 0.0f) {
+            return;
+        }
+        FontMetrics metrics = font.GetMetrics(sizePx);
+        if (!metrics.IsValid) {
+            return;
+        }
+        List<string> lines = TextLayouter.WrapLines(font, text, sizePx, maxWidth);
+        float widest = 0.0f;
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            float lw = 0.0f;
+            float lh = 0.0f;
+            TextLayouter.MeasureText(font, lines[i], sizePx, out lw, out lh);
+            if (lw > widest) { widest = lw; }
+        }
+        width = widest;
+        height = (float)lines.Count * metrics.LineHeight;
+    }
+
+    public static List<PositionedGlyph> LayoutText(
+        TrueTypeFont font,
+        string text,
+        float sizePx
+    ) {
+        float tw = 0.0f;
+        float th = 0.0f;
+        return TextLayouter.LayoutWrappedText(font, text, sizePx, 0.0f, out tw, out th);
+    }
+
+    public static List<PositionedGlyph> LayoutWrappedText(
+        TrueTypeFont font,
+        string text,
+        float sizePx,
+        float maxWidth,
+        out float totalWidth,
+        out float totalHeight
+    ) {
+        List<PositionedGlyph> result = new List<PositionedGlyph>();
+        totalWidth = 0.0f;
+        totalHeight = 0.0f;
+        if (font == null || text == null || text.Length == 0 || sizePx <= 0.0f) {
+            return result;
+        }
+        FontMetrics metrics = font.GetMetrics(sizePx);
+        if (!metrics.IsValid) {
+            return result;
+        }
+        float scale = metrics.Scale;
+        float spaceAdvance = TextLayouter.GetSpaceAdvance(font, scale);
+        List<string> lines = TextLayouter.WrapLines(font, text, sizePx, maxWidth);
+
+        float widest = 0.0f;
+        int globalTextOffset = 0;
+        for (int lineIdx = 0; lineIdx < lines.Count; lineIdx = lineIdx + 1) {
+            string line = lines[lineIdx];
+            byte[] bytes = Encoding.GetBytes(line);
+            float baselineY = metrics.Ascent + (float)lineIdx * metrics.LineHeight;
+            float penX = 0.0f;
+            int prevGlyph = -1;
+            int idx = 0;
+            while (idx < bytes.Length) {
+                int charStart = idx;
+                int nextIdx = idx + 1;
+                int cp = TextLayouter.DecodeNextUtf8(bytes, idx, out nextIdx);
+                idx = nextIdx > idx ? nextIdx : idx + 1;
+
+                int glyphId = 0;
+                float kernPx = 0.0f;
+                float advPx = TextLayouter.ResolveGlyphStep(
+                    font, cp, scale, spaceAdvance, prevGlyph, out glyphId, out kernPx
+                );
+                penX = penX + kernPx;
+                result.Add(new PositionedGlyph(
+                    glyphId,
+                    cp,
+                    penX,
+                    baselineY,
+                    advPx,
+                    lineIdx,
+                    globalTextOffset + charStart
+                ));
+                penX = penX + advPx;
+                prevGlyph = glyphId;
+            }
+            if (penX > widest) { widest = penX; }
+            globalTextOffset = globalTextOffset + bytes.Length + 1;
+        }
+
+        totalWidth = widest;
+        totalHeight = (float)lines.Count * metrics.LineHeight;
+        return result;
+    }
+}

@@ -17,11 +17,7 @@ $galleryComponents = "examples\gui_gallery\components"
 $failed = $false
 
 try {
-    Write-Output "[1/2] Building independent native drivers (static, mingw ABI)..."
-    & (Join-Path $PSScriptRoot "build_gui_driver.ps1") -Static `
-        -Drivers @("zan_gui")
-
-    Write-Output "[2/2] Compiling and linking gallery_test.exe..."
+    Write-Output "[1/1] Compiling and linking gallery_test.exe..."
     # 入口是 Gallery.zan（Main 在里面），实体在 GalleryModel.zan；
     # 5e8baf34 把旧的 gui_gallery.zan 拆成了这两个，脚本这里跟着改。
     # 入口必须排在命令行第一位（zanc 只给 paths[0] 生成 Main）。

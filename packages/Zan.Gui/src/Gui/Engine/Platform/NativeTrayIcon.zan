@@ -1,0 +1,350 @@
+// NativeTrayIcon.zan: Cross-platform native system tray / notification area icon.
+// Windows: Win32 Shell_NotifyIconW (NIM_ADD / NIM_MODIFY / NIM_DELETE / NIM_SETVERSION) via shell32.dll.
+// POSIX:   Clean status-tracked no-op fallback.
+
+using System;
+
+namespace Gui.Engine.Platform;
+
+public class NativeTrayIcon : IDisposable {
+    public const int DefaultCallbackMessage = 0x8001; // WM_APP + 1
+
+#if WINDOWS
+    private const int NimAdd = 0;
+    private const int NimModify = 1;
+    private const int NimDelete = 2;
+    private const int NimSetVersion = 4;
+
+    private const int NifMessage = 0x0001;
+    private const int NifIcon = 0x0002;
+    private const int NifTip = 0x0004;
+    private const int NifInfo = 0x0010;
+
+    private const int NiifNone = 0x0000;
+    private const int NiifInfo = 0x0001;
+    private const int NiifWarning = 0x0002;
+    private const int NiifError = 0x0003;
+
+    private const int NotifyIconVersion4 = 4;
+    private const int NotifyIconDataSize = 976; // x64 NOTIFYICONDATAW size
+
+    private const int ImageIcon = 1;
+    private const int LrLoadFromFile = 0x0010;
+    private const int LrDefaultSize = 0x0040;
+    private const int IdiApplication = 32512;
+
+    [DllImport("shell32", EntryPoint = "Shell_NotifyIconW")]
+    private static extern int WinShellNotifyIconW(int dwMessage, nint lpData);
+
+    [DllImport("user32", EntryPoint = "LoadIconW")]
+    private static extern nint WinLoadIconW(nint hInstance, nint lpIconName);
+
+    [DllImport("user32", EntryPoint = "LoadImageW")]
+    private static extern nint WinLoadImageW(nint hInst, nint name, uint type, int cx, int cy, uint fuLoad);
+
+    [DllImport("user32", EntryPoint = "DestroyIcon")]
+    private static extern int WinDestroyIcon(nint hIcon);
+
+    private nint iconHandle;
+    private bool iconOwned;
+#endif
+
+    private nint ownerWindow;
+    private int iconId;
+    private int callbackMessage;
+    private string tooltip;
+    private string lastError;
+    private bool isActive;
+    private bool disposed;
+
+    public bool IsActive {
+        get { return this.isActive; }
+    }
+
+    public nint OwnerWindow {
+        get { return this.ownerWindow; }
+    }
+
+    public int IconId {
+        get { return this.iconId; }
+    }
+
+    public int CallbackMessage {
+        get { return this.callbackMessage; }
+    }
+
+    public string Tooltip {
+        get { return this.tooltip; }
+    }
+
+    public string LastError {
+        get { return this.lastError; }
+    }
+
+    public NativeTrayIcon(nint ownerWindow)
+        : this(ownerWindow, 1, NativeTrayIcon.DefaultCallbackMessage) {
+    }
+
+    public NativeTrayIcon(nint ownerWindow, int iconId, int callbackMessage) {
+        this.ownerWindow = ownerWindow;
+        this.iconId = iconId > 0 ? iconId : 1;
+        this.callbackMessage = callbackMessage > 0 ? callbackMessage : NativeTrayIcon.DefaultCallbackMessage;
+        this.tooltip = "";
+        this.lastError = "";
+        this.isActive = false;
+        this.disposed = false;
+#if WINDOWS
+        this.iconHandle = (nint)0;
+        this.iconOwned = false;
+#endif
+    }
+
+    public bool Add(string tooltip) {
+        return this.Add(tooltip, "");
+    }
+
+    public bool Add(string tooltip, string iconPath) {
+        if (this.disposed) {
+            this.lastError = "NativeTrayIcon has been disposed.";
+            return false;
+        }
+        this.tooltip = tooltip != null ? tooltip : "";
+        this.lastError = "";
+#if WINDOWS
+        if (this.ownerWindow == (nint)0) {
+            this.lastError = "Win32 tray icon requires a valid owner HWND.";
+            return false;
+        }
+        this.LoadWin32Icon(iconPath);
+        int flags = NativeTrayIcon.NifMessage | NativeTrayIcon.NifIcon | NativeTrayIcon.NifTip;
+        int op = this.isActive ? NativeTrayIcon.NimModify : NativeTrayIcon.NimAdd;
+        if (!this.SendNotifyIcon(op, flags, this.tooltip, "", "", 0, 0)) {
+            this.lastError = "Shell_NotifyIconW failed while adding tray icon.";
+            return false;
+        }
+        if (!this.isActive) {
+            this.ApplyVersion4();
+        }
+        this.isActive = true;
+        return true;
+#else
+        this.lastError = "Native system tray is not supported on this platform.";
+        return false;
+#endif
+    }
+
+    public bool SetTooltip(string tooltip) {
+        if (this.disposed) {
+            this.lastError = "NativeTrayIcon has been disposed.";
+            return false;
+        }
+        this.tooltip = tooltip != null ? tooltip : "";
+        if (!this.isActive) {
+            return false;
+        }
+#if WINDOWS
+        if (!this.SendNotifyIcon(NativeTrayIcon.NimModify, NativeTrayIcon.NifTip, this.tooltip, "", "", 0, 0)) {
+            this.lastError = "Shell_NotifyIconW failed while updating tooltip.";
+            return false;
+        }
+        return true;
+#else
+        this.lastError = "Native system tray is not supported on this platform.";
+        return false;
+#endif
+    }
+
+    public bool SetIcon(string iconPath) {
+        if (this.disposed) {
+            this.lastError = "NativeTrayIcon has been disposed.";
+            return false;
+        }
+#if WINDOWS
+        this.LoadWin32Icon(iconPath);
+        if (!this.isActive) {
+            return this.iconHandle != (nint)0;
+        }
+        if (!this.SendNotifyIcon(NativeTrayIcon.NimModify, NativeTrayIcon.NifIcon, this.tooltip, "", "", 0, 0)) {
+            this.lastError = "Shell_NotifyIconW failed while updating icon.";
+            return false;
+        }
+        return true;
+#else
+        this.lastError = "Native system tray is not supported on this platform.";
+        return false;
+#endif
+    }
+
+    public bool ShowBalloon(string title, string message, int iconKind, int timeoutMs) {
+        if (this.disposed || !this.isActive) {
+            return false;
+        }
+#if WINDOWS
+        int safeTimeout = timeoutMs > 0 ? timeoutMs : 5000;
+        if (!this.SendNotifyIcon(
+                NativeTrayIcon.NimModify,
+                NativeTrayIcon.NifInfo,
+                this.tooltip,
+                title != null ? title : "",
+                message != null ? message : "",
+                iconKind,
+                safeTimeout)) {
+            this.lastError = "Shell_NotifyIconW failed while showing balloon notification.";
+            return false;
+        }
+        return true;
+#else
+        this.lastError = "Native system tray is not supported on this platform.";
+        return false;
+#endif
+    }
+
+    public bool Remove() {
+        if (!this.isActive) {
+            return true;
+        }
+#if WINDOWS
+        bool ok = this.SendNotifyIcon(NativeTrayIcon.NimDelete, 0, "", "", "", 0, 0);
+        this.isActive = false;
+        return ok;
+#else
+        this.isActive = false;
+        return true;
+#endif
+    }
+
+    public void Dispose() {
+        if (this.disposed) {
+            return;
+        }
+        this.Remove();
+#if WINDOWS
+        this.ReleaseWin32Icon();
+#endif
+        this.ownerWindow = (nint)0;
+        this.disposed = true;
+    }
+
+#if WINDOWS
+    private void ReleaseWin32Icon() {
+        if (this.iconOwned && this.iconHandle != (nint)0) {
+            NativeTrayIcon.WinDestroyIcon(this.iconHandle);
+        }
+        this.iconHandle = (nint)0;
+        this.iconOwned = false;
+    }
+
+    private void LoadWin32Icon(string iconPath) {
+        this.ReleaseWin32Icon();
+        if (iconPath != null && iconPath.Length > 0) {
+            nint widePath = Wide.Of(iconPath);
+            if (widePath != (nint)0) {
+                try {
+                    nint loaded = NativeTrayIcon.WinLoadImageW(
+                        (nint)0,
+                        widePath,
+                        (uint)NativeTrayIcon.ImageIcon,
+                        0,
+                        0,
+                        (uint)(NativeTrayIcon.LrLoadFromFile | NativeTrayIcon.LrDefaultSize));
+                    if (loaded != (nint)0) {
+                        this.iconHandle = loaded;
+                        this.iconOwned = true;
+                        return;
+                    }
+                } finally {
+                    Wide.Free(widePath);
+                }
+            }
+        }
+        this.iconHandle = NativeTrayIcon.WinLoadIconW((nint)0, (nint)NativeTrayIcon.IdiApplication);
+        this.iconOwned = false;
+    }
+
+    private void ApplyVersion4() {
+        nint data = NativeMemory.Alloc(NativeTrayIcon.NotifyIconDataSize);
+        if (data == (nint)0) {
+            return;
+        }
+        try {
+            NativeMemory.Fill(data, 0, NativeTrayIcon.NotifyIconDataSize);
+            Marshal.WriteInt32(data, 0, NativeTrayIcon.NotifyIconDataSize);
+            Marshal.WriteIntPtr(data, 8, this.ownerWindow);
+            Marshal.WriteInt32(data, 16, this.iconId);
+            Marshal.WriteInt32(data, 816, NativeTrayIcon.NotifyIconVersion4);
+            NativeTrayIcon.WinShellNotifyIconW(NativeTrayIcon.NimSetVersion, data);
+        } finally {
+            NativeMemory.Free(data);
+        }
+    }
+
+    private bool SendNotifyIcon(
+        int dwMessage,
+        int uFlags,
+        string tip,
+        string balloonTitle,
+        string balloonMessage,
+        int iconKind,
+        int timeoutMs) {
+        if (this.ownerWindow == (nint)0) {
+            return false;
+        }
+        nint data = NativeMemory.Alloc(NativeTrayIcon.NotifyIconDataSize);
+        if (data == (nint)0) {
+            return false;
+        }
+        try {
+            NativeMemory.Fill(data, 0, NativeTrayIcon.NotifyIconDataSize);
+            Marshal.WriteInt32(data, 0, NativeTrayIcon.NotifyIconDataSize);
+            Marshal.WriteIntPtr(data, 8, this.ownerWindow);
+            Marshal.WriteInt32(data, 16, this.iconId);
+            Marshal.WriteInt32(data, 20, uFlags);
+            Marshal.WriteInt32(data, 24, this.callbackMessage);
+            nint hIcon = this.iconHandle;
+            if (hIcon == (nint)0) {
+                hIcon = NativeTrayIcon.WinLoadIconW((nint)0, (nint)NativeTrayIcon.IdiApplication);
+            }
+            Marshal.WriteIntPtr(data, 32, hIcon);
+            NativeTrayIcon.WriteFixedWide(data + 40, tip, 128);
+            if ((uFlags & NativeTrayIcon.NifInfo) != 0) {
+                NativeTrayIcon.WriteFixedWide(data + 304, balloonMessage, 256);
+                Marshal.WriteInt32(data, 816, timeoutMs);
+                NativeTrayIcon.WriteFixedWide(data + 820, balloonTitle, 64);
+                Marshal.WriteInt32(data, 948, NativeTrayIcon.MapBalloonIconFlags(iconKind));
+            }
+            return NativeTrayIcon.WinShellNotifyIconW(dwMessage, data) != 0;
+        } finally {
+            NativeMemory.Free(data);
+        }
+    }
+
+    private static int MapBalloonIconFlags(int iconKind) {
+        if (iconKind <= 0) { return NativeTrayIcon.NiifNone; }
+        if (iconKind == 1) { return NativeTrayIcon.NiifInfo; }
+        if (iconKind == 2) { return NativeTrayIcon.NiifWarning; }
+        return NativeTrayIcon.NiifError;
+    }
+
+    private static void WriteFixedWide(nint dst, string text, int maxUnits) {
+        if (dst == (nint)0 || text == null || text.Length == 0 || maxUnits <= 1) {
+            return;
+        }
+        nint wide = Wide.Of(text);
+        if (wide == (nint)0) {
+            return;
+        }
+        try {
+            int units = Wide.Length(wide);
+            if (units >= maxUnits) {
+                units = maxUnits - 1;
+            }
+            if (units > 0) {
+                NativeMemory.Copy(dst, wide, units * 2);
+            }
+            Marshal.WriteInt16(dst, units * 2, (short)0);
+        } finally {
+            Wide.Free(wide);
+        }
+    }
+#endif
+}
