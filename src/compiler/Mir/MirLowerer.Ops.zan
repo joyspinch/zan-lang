@@ -689,6 +689,20 @@ public partial class MirLowerer {
             return this.TryLowerCharBuiltin(this.Arena.GetChild(nodeId, 0), memName, n.Span);
         }
 
+        // System.Convert compiler-native conversions (when stdlib/System/Convert.zan hides BuiltinPrelude.PrimitivesUnit).
+        int recvSymId = rti.SymId > 0 ? rti.SymId : this.Sema.GetNodeSymbol(callee.A);
+        if (isStaticRecv && recvSymId > 0) {
+            Symbol recvSym = this.Sema.Symbols.GetSymbol(recvSymId);
+            string ownerFull = recvSym.FullNameId > 0 ? this.Interner.Get(recvSym.FullNameId) : "";
+            string ownerShort = recvSym.NameId > 0 ? this.Interner.Get(recvSym.NameId) : "";
+            if (ownerFull == "System.Convert" || ownerShort == "Convert") {
+                int convRes = this.TryLowerConvertBuiltin(nodeId, memName, exprType, n.ListLen, n.Span);
+                if (convRes >= 0) {
+                    return convRes;
+                }
+            }
+        }
+
         // Universal instance ToString / Equals / GetHashCode / CompareTo when no symbol resolved.
         if (!isStaticRecv && memName == "ToString" && n.ListLen == 0) {
             int recvLoc = this.LowerExpr(callee.A);
@@ -893,5 +907,108 @@ public partial class MirLowerer {
             return this.EmitOperatorCall(convSym, args, ownerGen, dstType, span);
         }
         return valLocal;
+    }
+
+    private int LookupStaticUnaryMethod(string typeFullName, string methodName) {
+        int ownerSym = this.Sema.Symbols.LookupFullName(this.Interner.Intern(typeFullName));
+        if (ownerSym <= 0) { return 0; }
+        List<int> cands = this.Sema.Symbols.LookupMembers(ownerSym, this.Interner.Intern(methodName));
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            Symbol ms = this.Sema.Symbols.GetSymbol(cands[i]);
+            if (ms.Kind == SymbolKind.Method && this.Sema.Symbols.GetParamCount(cands[i]) == 1) {
+                return cands[i];
+            }
+        }
+        return 0;
+    }
+
+    private int TryLowerConvertBuiltin(int nodeId, string memName, int exprType, int argc, SourceSpan span) {
+        if (memName == "ToString" && (argc == 1 || argc == 2)) {
+            int arg0Node = this.Arena.GetChild(nodeId, 0);
+            int arg0Type = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(arg0Node));
+            int arg0Loc = this.LowerExpr(arg0Node);
+            if (argc == 2) {
+                this.LowerExpr(this.Arena.GetChild(nodeId, 1));
+            }
+            int dst = this.AllocTemp(this.Sema.Types.TypeString, span);
+            if (arg0Type == this.Sema.Types.TypeString) {
+                this.Emit(MirInst.MakeCopy(dst, this.Sema.Types.TypeString, arg0Loc, span));
+                this.Emit(MirInst.MakeArcOp(MirOp.Retain, dst, this.Sema.Types.TypeString, span));
+            } else {
+                this.Emit(MirInst.MakeCast(dst, this.Sema.Types.TypeString, arg0Loc, span));
+            }
+            this.TrackOwnedTemp(dst);
+            return dst;
+        }
+        if (memName == "FormatInt" && argc == 2) {
+            int arg0Loc = this.LowerExpr(this.Arena.GetChild(nodeId, 0));
+            this.LowerExpr(this.Arena.GetChild(nodeId, 1));
+            int dst = this.AllocTemp(this.Sema.Types.TypeString, span);
+            this.Emit(MirInst.MakeCast(dst, this.Sema.Types.TypeString, arg0Loc, span));
+            this.TrackOwnedTemp(dst);
+            return dst;
+        }
+        if (argc != 1) { return -1; }
+
+        int targetType = 0;
+        if (memName == "ToInt32") { targetType = this.Sema.Types.TypeI32; }
+        else if (memName == "ToInt64") { targetType = this.Sema.Types.TypeI64; }
+        else if (memName == "ToUInt32") { targetType = this.Sema.Types.TypeU32; }
+        else if (memName == "ToUInt64") { targetType = this.Sema.Types.TypeU64; }
+        else if (memName == "ToInt16") { targetType = this.Sema.Types.TypeI16; }
+        else if (memName == "ToUInt16") { targetType = this.Sema.Types.TypeU16; }
+        else if (memName == "ToByte") { targetType = this.Sema.Types.TypeU8; }
+        else if (memName == "ToSByte") { targetType = this.Sema.Types.TypeI8; }
+        else if (memName == "ToDouble") { targetType = this.Sema.Types.TypeF64; }
+        else if (memName == "ToSingle") { targetType = this.Sema.Types.TypeF32; }
+        else if (memName == "ToBoolean") { targetType = this.Sema.Types.TypeBool; }
+        else if (memName == "ToChar") { targetType = this.Sema.Types.TypeChar; }
+        else if (memName == "ToDecimal") { targetType = this.Sema.Types.TypeDecimal; }
+        else { return -1; }
+
+        int argNode = this.Arena.GetChild(nodeId, 0);
+        int argType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(argNode));
+        int argLoc = this.LowerExpr(argNode);
+
+        if (argType == this.Sema.Types.TypeString) {
+            if (targetType == this.Sema.Types.TypeF64 || targetType == this.Sema.Types.TypeF32) {
+                int parseSym = this.LookupStaticUnaryMethod("System.Double", "Parse");
+                if (parseSym > 0) {
+                    List<int> cArgs = new List<int>();
+                    cArgs.Add(argLoc);
+                    int f64Dst = this.AllocTemp(this.Sema.Types.TypeF64, span);
+                    this.EmitCallOrInvoke(f64Dst, this.Sema.Types.TypeF64, parseSym, cArgs, false, false, -1, span);
+                    if (targetType == this.Sema.Types.TypeF64) { return f64Dst; }
+                    int f32Dst = this.AllocTemp(this.Sema.Types.TypeF32, span);
+                    this.Emit(MirInst.MakeCast(f32Dst, this.Sema.Types.TypeF32, f64Dst, span));
+                    return f32Dst;
+                }
+            } else if (targetType == this.Sema.Types.TypeBool) {
+                int parseSym = this.LookupStaticUnaryMethod("System.Boolean", "Parse");
+                if (parseSym > 0) {
+                    List<int> cArgs = new List<int>();
+                    cArgs.Add(argLoc);
+                    int bDst = this.AllocTemp(this.Sema.Types.TypeBool, span);
+                    this.EmitCallOrInvoke(bDst, this.Sema.Types.TypeBool, parseSym, cArgs, false, false, -1, span);
+                    return bDst;
+                }
+            } else if (this.Sema.Types.IsInteger(targetType)) {
+                int parseSym = this.LookupStaticUnaryMethod("System.Int64", "Parse");
+                if (parseSym > 0) {
+                    List<int> cArgs = new List<int>();
+                    cArgs.Add(argLoc);
+                    int i64Dst = this.AllocTemp(this.Sema.Types.TypeI64, span);
+                    this.EmitCallOrInvoke(i64Dst, this.Sema.Types.TypeI64, parseSym, cArgs, false, false, -1, span);
+                    if (targetType == this.Sema.Types.TypeI64) { return i64Dst; }
+                    int iDst = this.AllocTemp(targetType, span);
+                    this.Emit(MirInst.MakeCast(iDst, targetType, i64Dst, span));
+                    return iDst;
+                }
+            }
+        }
+
+        int dstLocal = this.AllocTemp(targetType, span);
+        this.Emit(MirInst.MakeCast(dstLocal, targetType, argLoc, span));
+        return dstLocal;
     }
 }

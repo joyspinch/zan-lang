@@ -21,6 +21,8 @@ public partial class MirCodegen {
     private nint fnDelReleaseTy;
     private nint fnOobCheckThrow;
     private nint fnOobCheckThrowTy;
+    private nint mainArgcGlobal;
+    private nint mainArgvGlobal;
 
     private bool IsDelegateType(int typeId) {
         if (typeId <= 0 || this.mir == null || this.mir.Types == null) { return false; }
@@ -41,6 +43,8 @@ public partial class MirCodegen {
         this.fnDelReleaseTy = 0;
         this.fnOobCheckThrow = 0;
         this.fnOobCheckThrowTy = 0;
+        this.mainArgcGlobal = 0;
+        this.mainArgvGlobal = 0;
     }
 
     // ---- Bit0-Tagged Delegate Runtime Hooks & Helpers ----
@@ -1103,6 +1107,118 @@ public partial class MirCodegen {
             return true;
         }
 
+        return false;
+    }
+
+    private void EnsureMainArgGlobals() {
+        if (this.mainArgcGlobal == 0) {
+            nint i32Ty = this.ctx.Int32Type();
+            nint gArgc = this.mod.AddGlobal(i32Ty, "zan_main_argc");
+            this.mod.SetInitializer(gArgc, this.ctx.ConstInt(i32Ty, 0UL, false));
+            this.mod.SetLinkage(gArgc, LlvmLinkage.Internal);
+            this.mainArgcGlobal = gArgc;
+        }
+        if (this.mainArgvGlobal == 0) {
+            nint ptrTy = this.ctx.PtrType();
+            nint gArgv = this.mod.AddGlobal(ptrTy, "zan_main_argv");
+            this.mod.SetInitializer(gArgv, this.ctx.ConstPointerNull(ptrTy));
+            this.mod.SetLinkage(gArgv, LlvmLinkage.Internal);
+            this.mainArgvGlobal = gArgv;
+        }
+    }
+
+    private void EmitSaveMainArgs(nint mainFn) {
+        this.EnsureMainArgGlobals();
+        nint argcVal = this.mod.GetParam(mainFn, 0U);
+        nint argvVal = this.mod.GetParam(mainFn, 1U);
+        this.builder.BuildStore(argcVal, this.mainArgcGlobal);
+        this.builder.BuildStore(argvVal, this.mainArgvGlobal);
+    }
+
+    private bool TryEmitEnvArgIntrinsic(string full, int dstLocal, int argStart, int argLen) {
+        if (full == "System.Environment.ArgCount") {
+            this.EnsureMainArgGlobals();
+            nint i32Ty = this.ctx.Int32Type();
+            nint zero32 = this.ctx.ConstInt(i32Ty, 0UL, false);
+            nint one32 = this.ctx.ConstInt(i32Ty, 1UL, false);
+            nint rawCnt = this.builder.BuildLoad2(i32Ty, this.mainArgcGlobal, "env.argc");
+            nint sub = this.builder.BuildSub(rawCnt, one32, "env.argc.sub");
+            nint isPos = this.builder.BuildICmp(LlvmIntPredicate.Sgt, sub, zero32, "env.argc.pos");
+            nint cnt = this.builder.BuildSelect(isPos, sub, zero32, "env.nargs");
+            if (dstLocal >= 0) {
+                int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+                this.StoreLocalRaw(dstLocal, this.CoerceValue(cnt, this.mir.Types.TypeI32, dstTid), dstTid);
+            }
+            return true;
+        }
+        if (full == "System.Environment.ArgAt" && argLen >= 1) {
+            this.EnsureMainArgGlobals();
+            int idxLoc = this.curFunc.ArgPool[argStart];
+            nint idx32 = this.CoerceValue(
+                this.LoadLocal(idxLoc),
+                this.curFunc.Locals[idxLoc].TypeId,
+                this.mir.Types.TypeI32
+            );
+            nint i32Ty = this.ctx.Int32Type();
+            nint i64Ty = this.ctx.Int64Type();
+            nint ptrTy = this.ctx.PtrType();
+            nint zero32 = this.ctx.ConstInt(i32Ty, 0UL, false);
+            nint one32 = this.ctx.ConstInt(i32Ty, 1UL, false);
+            nint argcVal = this.builder.BuildLoad2(i32Ty, this.mainArgcGlobal, "env.argc");
+            nint argvVal = this.builder.BuildLoad2(ptrTy, this.mainArgvGlobal, "env.argv");
+            nint shifted32 = this.builder.BuildAdd(idx32, one32, "env.i1");
+            nint geZero = this.builder.BuildICmp(LlvmIntPredicate.Sge, idx32, zero32, "env.ge0");
+            nint ltCnt = this.builder.BuildICmp(LlvmIntPredicate.Slt, shifted32, argcVal, "env.ltc");
+            nint nonNull = this.builder.BuildICmp(LlvmIntPredicate.Ne, argvVal, this.ctx.ConstPointerNull(ptrTy), "env.nn");
+            nint ok = this.builder.BuildAnd(this.builder.BuildAnd(geZero, ltCnt, "env.inb"), nonNull, "env.ok");
+
+            nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "env.arg.ok");
+            nint badBb = this.mod.AppendBasicBlock(this.curLlvmFn, "env.arg.bad");
+            nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "env.arg.done");
+            nint resSlot = this.builder.BuildAlloca(ptrTy, "env.arg.res");
+            this.builder.BuildCondBr(ok, okBb, badBb);
+
+            this.builder.PositionAtEnd(okBb);
+            nint idx64 = this.builder.BuildSExt(shifted32, i64Ty, "env.i64");
+            nint[] gepIdx = new nint[1];
+            gepIdx[0] = idx64;
+            nint slot = this.builder.BuildInBoundsGep2(ptrTy, argvVal, gepIdx, "env.slot");
+            nint cstr = this.builder.BuildLoad2(ptrTy, slot, "env.cstr");
+            nint cstrNn = this.builder.BuildICmp(LlvmIntPredicate.Ne, cstr, this.ctx.ConstPointerNull(ptrTy), "env.cnn");
+            nint loadBb = this.mod.AppendBasicBlock(this.curLlvmFn, "env.arg.load");
+            this.builder.BuildCondBr(cstrNn, loadBb, badBb);
+
+            this.builder.PositionAtEnd(loadBb);
+            nint slenTy = 0;
+            nint slenFn = this.rt.GetCStrlen(out slenTy);
+            nint[] slenArgs = new nint[1];
+            slenArgs[0] = cstr;
+            nint slen = this.builder.BuildCall2(slenTy, slenFn, slenArgs, "env.len");
+            nint snewTy = 0;
+            nint snewFn = this.rt.GetStrNew(out snewTy);
+            nint[] snewArgs = new nint[2];
+            snewArgs[0] = cstr;
+            snewArgs[1] = slen;
+            nint zstr = this.builder.BuildCall2(snewTy, snewFn, snewArgs, "env.str");
+            this.builder.BuildStore(zstr, resSlot);
+            this.builder.BuildBr(doneBb);
+
+            this.builder.PositionAtEnd(badBb);
+            nint emptyPtr = this.builder.BuildGlobalStringPtr("", "env.empty");
+            nint[] eArgs = new nint[2];
+            eArgs[0] = emptyPtr;
+            eArgs[1] = this.ctx.ConstInt(i64Ty, 0UL, false);
+            nint emptyStr = this.builder.BuildCall2(snewTy, snewFn, eArgs, "env.estr");
+            this.builder.BuildStore(emptyStr, resSlot);
+            this.builder.BuildBr(doneBb);
+
+            this.builder.PositionAtEnd(doneBb);
+            if (dstLocal >= 0) {
+                nint outVal = this.builder.BuildLoad2(ptrTy, resSlot, "env.out");
+                this.StoreLocalRaw(dstLocal, outVal, this.mir.Types.TypeString);
+            }
+            return true;
+        }
         return false;
     }
 }

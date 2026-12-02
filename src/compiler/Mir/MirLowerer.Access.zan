@@ -1274,15 +1274,97 @@ public partial class MirLowerer {
 
     private void EmitDirectOrVirtualCall(int dst, int retType, int methodSymId, int ownerGen, List<int> args, SourceSpan span) {
         Symbol ms = this.Sema.Symbols.GetSymbol(methodSymId);
+        bool ownerIsIface = ms.ParentSymId > 0 && this.Sema.Symbols.GetSymbol(ms.ParentSymId).Kind == SymbolKind.Interface;
         if (ownerGen > 0) {
             int specFid = this.EnsureGenericFuncSpec(methodSymId, ownerGen, null);
             int argStart = this.curFunc.AppendArgs(args);
-            this.Emit(MirInst.MakeCallDirectFunc(dst, retType, specFid, argStart, args.Count, span));
+            if (ownerIsIface) {
+                MirInst icall = MirInst.MakeCallVirtual(dst, retType, methodSymId, specFid, argStart, args.Count, span);
+                icall.Flags = MirInstFlags.InterfaceCall() | MirInstFlags.DirectFuncId();
+                this.Emit(icall);
+            } else {
+                this.Emit(MirInst.MakeCallDirectFunc(dst, retType, specFid, argStart, args.Count, span));
+            }
             return;
         }
         bool polyFlags = (ms.Flags & (AstFlags.Virtual() | AstFlags.Override() | AstFlags.Abstract())) != 0;
-        bool ownerIsIface = ms.ParentSymId > 0 && this.Sema.Symbols.GetSymbol(ms.ParentSymId).Kind == SymbolKind.Interface;
         this.EmitCallOrInvoke(dst, retType, methodSymId, args, polyFlags || ownerIsIface, ownerIsIface, ms.SlotIndex, span);
+    }
+
+    private void CollectTransitiveInterfaces(int ifaceSymId, HashSet<int> seen, List<int> outIfaces) {
+        if (ifaceSymId <= 0 || !seen.Add(ifaceSymId)) { return; }
+        outIfaces.Add(ifaceSymId);
+        int subCount = this.Sema.Symbols.GetInterfaceCount(ifaceSymId);
+        for (int i = 0; i < subCount; i = i + 1) {
+            int subTid = this.Sema.Symbols.GetInterface(ifaceSymId, i);
+            int subSym = subTid > 0 ? this.Sema.Types.GetType(subTid).SymId : 0;
+            this.CollectTransitiveInterfaces(subSym, seen, outIfaces);
+        }
+    }
+
+    private int FindSpecInterfaceImplSym(int classSymId, int ifaceMethodSymId) {
+        Symbol im = this.Sema.Symbols.GetSymbol(ifaceMethodSymId);
+        int expectedParams = this.Sema.Symbols.GetParamCount(ifaceMethodSymId);
+        int cur = classSymId;
+        int guard = 0;
+        int fallback = 0;
+        while (cur > 0 && guard < 64) {
+            int mCount = this.Sema.Symbols.GetMemberCount(cur);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mid = this.Sema.Symbols.GetMember(cur, i);
+                Symbol ms = this.Sema.Symbols.GetSymbol(mid);
+                if (ms.Kind != SymbolKind.Method || ms.IsStatic()) { continue; }
+                if (ms.NameId != im.NameId) { continue; }
+                if (this.Sema.Symbols.GetParamCount(mid) == expectedParams) {
+                    return mid;
+                }
+                if (fallback == 0) { fallback = mid; }
+            }
+            cur = this.Sema.Symbols.GetSymbol(cur).BaseSymId;
+            guard = guard + 1;
+        }
+        return fallback;
+    }
+
+    private void EnsureGenericSpecInterfaceImpls(MirGenericSpec spec) {
+        if (spec == null || spec.IsStruct || spec.TemplateSymId <= 0) { return; }
+        List<int> ifaces = new List<int>();
+        HashSet<int> seen = new HashSet<int>();
+        int cur = spec.TemplateSymId;
+        int guard = 0;
+        while (cur > 0 && guard < 64) {
+            int iCount = this.Sema.Symbols.GetInterfaceCount(cur);
+            for (int i = 0; i < iCount; i = i + 1) {
+                int iTid = this.Sema.Symbols.GetInterface(cur, i);
+                int iSym = iTid > 0 ? this.Sema.Types.GetType(iTid).SymId : 0;
+                this.CollectTransitiveInterfaces(iSym, seen, ifaces);
+            }
+            cur = this.Sema.Symbols.GetSymbol(cur).BaseSymId;
+            guard = guard + 1;
+        }
+        for (int i = 0; i < ifaces.Count; i = i + 1) {
+            int ifaceSym = ifaces[i];
+            int mCount = this.Sema.Symbols.GetMemberCount(ifaceSym);
+            for (int m = 0; m < mCount; m = m + 1) {
+                int imSym = this.Sema.Symbols.GetMember(ifaceSym, m);
+                Symbol im = this.Sema.Symbols.GetSymbol(imSym);
+                if (im.Kind != SymbolKind.Method || im.IsStatic()) { continue; }
+                if (spec.InterfaceMethodFuncs.ContainsKey(imSym)) { continue; }
+                int implSym = this.FindSpecInterfaceImplSym(spec.TemplateSymId, imSym);
+                if (implSym <= 0) { continue; }
+                Symbol implS = this.Sema.Symbols.GetSymbol(implSym);
+                int ownerSym = implS.ParentSymId;
+                int implFid = -1;
+                if (ownerSym > 0 && this.Sema.Symbols.GetTypeParamCount(ownerSym) > 0) {
+                    implFid = this.EnsureGenericFuncSpec(implSym, spec.GenericTypeId, null);
+                } else {
+                    implFid = this.module.LookupFuncBySym(implSym);
+                }
+                if (implFid >= 0) {
+                    spec.InterfaceMethodFuncs[imSym] = implFid;
+                }
+            }
+        }
     }
 
     // ---- Special Builtin Member Calls (`T?.GetValueOrDefault`, `enum/decimal/char .ToString()`) ----
@@ -1370,6 +1452,19 @@ public partial class MirLowerer {
                     }
                     this.TrackOwnedTemp(dst);
                     return dst;
+                }
+            }
+        }
+
+        if (callSymId > 0) {
+            Symbol cs = this.Sema.Symbols.GetSymbol(callSymId);
+            if (cs.AstNodeId < 0 && (cs.ExtraFlags & SymExtraFlags.IsIntrinsic()) != 0) {
+                string full = cs.FullNameId > 0 ? this.Interner.Get(cs.FullNameId) : "";
+                if (full.StartsWith("System.Convert.")) {
+                    int convRes = this.TryLowerConvertBuiltin(nodeId, memName, exprType, n.ListLen, n.Span);
+                    if (convRes >= 0) {
+                        return convRes;
+                    }
                 }
             }
         }
