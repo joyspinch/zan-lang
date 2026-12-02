@@ -95,6 +95,11 @@ public partial class MirLowerer {
         s.SymToLocal = this.symToLocal;
         s.CaptureOffsets = this.curCaptureOffsets;
         s.CaptureTypes = this.curCaptureTypes;
+        s.MutableCaptureSyms = this.curMutableCaptureSyms;
+        s.CellElemTypes = this.curCellElemTypes;
+        s.CellLocalElems = this.curCellLocalElems;
+        s.CaptureIsCell = this.curCaptureIsCell;
+        s.ExtraNameLocals = this.curExtraNameLocals;
         s.Scopes = this.scopes;
         s.JumpStack = this.jumpStack;
         s.UnwindStack = this.unwindStack;
@@ -114,6 +119,11 @@ public partial class MirLowerer {
         this.symToLocal = s.SymToLocal;
         this.curCaptureOffsets = s.CaptureOffsets;
         this.curCaptureTypes = s.CaptureTypes;
+        this.curMutableCaptureSyms = s.MutableCaptureSyms;
+        this.curCellElemTypes = s.CellElemTypes;
+        this.curCellLocalElems = s.CellLocalElems;
+        this.curCaptureIsCell = s.CaptureIsCell;
+        this.curExtraNameLocals = s.ExtraNameLocals;
         this.scopes = s.Scopes;
         this.jumpStack = s.JumpStack;
         this.unwindStack = s.UnwindStack;
@@ -150,6 +160,7 @@ public partial class MirLowerer {
         List<int> captureValLocals = new List<int>();
         Dictionary<int, int> innerCapOffsets = new Dictionary<int, int>();
         Dictionary<int, int> innerCapTypes = new Dictionary<int, int>();
+        Dictionary<int, bool> innerCapIsCell = new Dictionary<int, bool>();
         int envOffset = ptrSize; // [+0..+7] holds wrapperFnPtr
         int innerThisCapOffset = -1;
 
@@ -170,9 +181,11 @@ public partial class MirLowerer {
             int capTy = this.Sema.Types.TypeI32;
 
             int outerOff = -1;
+            bool isCellCap = false;
             if (this.symToLocal.TryGetValue(capSym, out outerValLocal)) {
+                isCellCap = this.curCellElemTypes.ContainsKey(capSym);
                 MirLocal oloc = this.curFunc.Locals[outerValLocal];
-                if (oloc.IsRef && this.Sema.Types.GetType(oloc.TypeId).Kind == TypeKind.Ref) {
+                if (!isCellCap && oloc.IsRef && this.Sema.Types.GetType(oloc.TypeId).Kind == TypeKind.Ref) {
                     capTy = this.Sema.Types.GetType(oloc.TypeId).ElemTypeId;
                     int deref = this.AllocTemp(capTy, n.Span);
                     this.Emit(MirInst.MakeLoad(deref, capTy, outerValLocal, n.Span));
@@ -181,6 +194,10 @@ public partial class MirLowerer {
                     capTy = oloc.TypeId;
                 }
             } else if (this.curEnvLocal >= 0 && this.curCaptureOffsets.TryGetValue(capSym, out outerOff)) {
+                bool outerWasCell = false;
+                if (this.curCaptureIsCell.TryGetValue(capSym, out outerWasCell) && outerWasCell) {
+                    isCellCap = true;
+                }
                 capTy = this.curCaptureTypes[capSym];
                 outerValLocal = this.AllocTemp(capTy, n.Span);
                 this.Emit(MirInst.MakeGetField(outerValLocal, capTy, this.curEnvLocal, 0, outerOff, MirInstFlags.RawByteOffset(), n.Span));
@@ -194,6 +211,9 @@ public partial class MirLowerer {
 
             innerCapOffsets[capSym] = envOffset;
             innerCapTypes[capSym] = capTy;
+            if (isCellCap) {
+                innerCapIsCell[capSym] = true;
+            }
             cinfo.CaptureOffsets.Add(envOffset);
             cinfo.CaptureTypes.Add(capTy);
             captureValLocals.Add(outerValLocal);
@@ -213,6 +233,11 @@ public partial class MirLowerer {
         this.symToLocal = new Dictionary<int, int>();
         this.curCaptureOffsets = innerCapOffsets;
         this.curCaptureTypes = innerCapTypes;
+        this.curMutableCaptureSyms = null;
+        this.curCellElemTypes = new Dictionary<int, int>();
+        this.curCellLocalElems = new Dictionary<int, int>();
+        this.curCaptureIsCell = innerCapIsCell;
+        this.curExtraNameLocals = new Dictionary<int, int>();
         this.scopes = new List<CleanupScope>();
         this.jumpStack = new List<JumpTarget>();
         this.unwindStack = new List<UnwindFrame>();
@@ -223,6 +248,7 @@ public partial class MirLowerer {
         this.curEnvLocal = wrapperFn.AddLocal(envName, this.Sema.Types.TypeObject, true, false, false, false, wrapperFn.IsAsync, n.Span);
 
         // Params 1..N: lambda formal parameters.
+        List<int> lambdaParamSyms = new List<int>();
         for (int i = 0; i < n.ListLen; i = i + 1) {
             int pNodeId = this.Arena.GetChild(nodeId, i);
             AstNode pn = this.Arena.GetNode(pNodeId);
@@ -235,6 +261,7 @@ public partial class MirLowerer {
             int pLid = wrapperFn.AddLocal(pn.NameId, pType, true, false, false, true, this.NeedsArcType(pType), pn.Span);
             if (pSym > 0) {
                 this.symToLocal[pSym] = pLid;
+                lambdaParamSyms.Add(pSym);
             }
         }
 
@@ -247,6 +274,10 @@ public partial class MirLowerer {
                 }
             }
         }
+        this.curMutableCaptureSyms = MirCaptureAnalyzer.FindMutableCapturedSyms(
+            n.A, lambdaParamSyms, this.Arena, this.Sema
+        );
+        this.LiftMutableCapturedParams(lambdaParamSyms, n.Span);
         int bodyRetType = this.EffectiveBodyReturnType(wrapperFn);
         if (n.A >= 0) {
             AstNode body = this.Arena.GetNode(n.A);
@@ -342,6 +373,11 @@ public partial class MirLowerer {
         this.symToLocal = new Dictionary<int, int>();
         this.curCaptureOffsets = new Dictionary<int, int>();
         this.curCaptureTypes = new Dictionary<int, int>();
+        this.curMutableCaptureSyms = null;
+        this.curCellElemTypes = new Dictionary<int, int>();
+        this.curCellLocalElems = new Dictionary<int, int>();
+        this.curCaptureIsCell = new Dictionary<int, bool>();
+        this.curExtraNameLocals = new Dictionary<int, int>();
         this.scopes = new List<CleanupScope>();
         this.jumpStack = new List<JumpTarget>();
         this.unwindStack = new List<UnwindFrame>();
@@ -377,5 +413,582 @@ public partial class MirLowerer {
         this.Emit(MirInst.MakeClosure(closureDst, delegateTypeId, closureId, argStart, captureVals.Count, span));
         this.TrackOwnedTemp(closureDst);
         return closureDst;
+    }
+
+    // ---- Unchecked Subexpression Helpers (SwitchExpr / QueryExpr) ----
+
+    private int LookupMemberInHierarchy(int ownerSymId, int memberNameId) {
+        if (ownerSymId <= 0 || memberNameId <= 0) { return 0; }
+        int cur = ownerSymId;
+        int guard = 0;
+        while (cur > 0 && guard < 32) {
+            int found = this.Sema.Symbols.LookupMember(cur, memberNameId);
+            if (found > 0) { return found; }
+            Symbol cs = this.Sema.Symbols.GetSymbol(cur);
+            if (!cs.IsValid() || cs.BaseSymId <= 0 || cs.BaseSymId == cur) { break; }
+            cur = cs.BaseSymId;
+            guard = guard + 1;
+        }
+        return 0;
+    }
+
+    private int ResolveUncheckedIdent(int nodeId, int fallbackType) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.NameId > 0) {
+            int extraLocal = -1;
+            if (this.curExtraNameLocals != null && this.curExtraNameLocals.TryGetValue(n.NameId, out extraLocal) && extraLocal >= 0) {
+                return extraLocal;
+            }
+            // Match a named non-temp local or parameter in the current function (most recent first).
+            for (int i = this.curFunc.Locals.Count - 1; i >= 0; i = i - 1) {
+                MirLocal loc = this.curFunc.Locals[i];
+                if (loc.IsTemp || loc.NameId != n.NameId) { continue; }
+                // Check if this local is a mutable capture cell.
+                int cellElem = 0;
+                if (this.curCellLocalElems != null && this.curCellLocalElems.TryGetValue(i, out cellElem) && cellElem > 0) {
+                    return this.ReadCellLocal(i, cellElem, n.Span);
+                }
+                if (loc.IsRef && this.Sema.Types.GetType(loc.TypeId).Kind == TypeKind.Ref) {
+                    int valTy = this.Sema.Types.GetType(loc.TypeId).ElemTypeId;
+                    int deref = this.AllocTemp(valTy > 0 ? valTy : fallbackType, n.Span);
+                    this.Emit(MirInst.MakeLoad(deref, valTy > 0 ? valTy : fallbackType, i, n.Span));
+                    return deref;
+                }
+                return i;
+            }
+            if (this.curOwnerTypeSymId > 0) {
+                int memSym = this.LookupMemberInHierarchy(this.curOwnerTypeSymId, n.NameId);
+                if (memSym > 0) {
+                    Symbol ms = this.Sema.Symbols.GetSymbol(memSym);
+                    int mType = this.SubstType(ms.TypeId);
+                    if (ms.Kind == SymbolKind.Field) {
+                        int recv = ms.IsStatic() ? -1 : this.GetCurrentThisLocal(this.Sema.Types.TypeObject, n.Span);
+                        int fIdx = ms.SlotIndex;
+                        int fFlags = ms.IsStatic() ? MirInstFlags.StaticField() : MirInstFlags.None();
+                        if (!ms.IsStatic()) { this.ResolveFieldAccessLayout(this.curOwnerGenericTypeId, memSym, ref fIdx, ref fFlags); }
+                        int dst = this.AllocTemp(mType, n.Span);
+                        this.Emit(MirInst.MakeGetField(dst, mType, recv, memSym, fIdx, fFlags, n.Span));
+                        return dst;
+                    }
+                    if (ms.Kind == SymbolKind.Property) {
+                        int recv = ms.IsStatic() ? -1 : this.GetCurrentThisLocal(this.Sema.Types.TypeObject, n.Span);
+                        return this.LowerPropertyRead(memSym, recv, ms.IsStatic() ? 0 : this.curOwnerGenericTypeId, mType, n.Span);
+                    }
+                }
+            }
+        }
+        return this.EmitDefaultValue(fallbackType, n.Span);
+    }
+
+    private int TryLowerUncheckedMemberRead(int nodeId, int targetLocal, int targetType, int fallbackType) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.NameId <= 0 || targetType <= 0) { return -1; }
+        int unwrapped = this.Sema.Types.UnwrapRef(targetType);
+        SemaType ti = this.Sema.Types.GetType(unwrapped);
+        if (ti.SymId <= 0) { return -1; }
+        int memSym = this.LookupMemberInHierarchy(ti.SymId, n.NameId);
+        if (memSym <= 0) { return -1; }
+        Symbol ms = this.Sema.Symbols.GetSymbol(memSym);
+        int ownerGen = ti.Kind == TypeKind.GenericInst ? unwrapped : 0;
+        int mType = ms.TypeId;
+        if (ownerGen > 0) {
+            List<int> tpS = this.Sema.Symbols.GetTypeParamList(ti.SymId);
+            List<int> tpA = this.Sema.Types.GetTypeArgs(ownerGen);
+            mType = this.Sema.Types.SubstituteType(mType, tpS, tpA);
+        }
+        mType = this.SubstType(mType);
+        if (mType <= 0) { mType = fallbackType; }
+        if (ms.Kind == SymbolKind.Property) {
+            return this.LowerPropertyRead(memSym, targetLocal, ownerGen, mType, n.Span);
+        }
+        if (ms.Kind == SymbolKind.Field) {
+            int fIdx = ms.SlotIndex;
+            int fFlags = ms.IsStatic() ? MirInstFlags.StaticField() : MirInstFlags.None();
+            if (!ms.IsStatic()) { this.ResolveFieldAccessLayout(unwrapped, memSym, ref fIdx, ref fFlags); }
+            int dst = this.AllocTemp(mType, n.Span);
+            this.Emit(MirInst.MakeGetField(dst, mType, ms.IsStatic() ? -1 : targetLocal, memSym, fIdx, fFlags, n.Span));
+            return dst;
+        }
+        return -1;
+    }
+
+    private int InferUncheckedExprType(int nodeId) {
+        return this.InferUncheckedExprTypeBound(nodeId, 0, 0);
+    }
+
+    private int InferUncheckedExprTypeBound(int nodeId, int boundNameId, int boundTypeId) {
+        if (nodeId < 0) { return 0; }
+        int semaTy = this.GetNodeTypeSubst(nodeId);
+        if (semaTy > 0) { return semaTy; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        switch (n.Kind) {
+            case AstKind.LitInt: return (n.Flags & TokenFlags.Decimal()) != 0 ? this.Sema.Types.TypeDecimal : this.Sema.Types.TypeI32;
+            case AstKind.LitFloat: return (n.Flags & TokenFlags.Decimal()) != 0 ? this.Sema.Types.TypeDecimal : this.Sema.Types.TypeF64;
+            case AstKind.LitBool: return this.Sema.Types.TypeBool;
+            case AstKind.LitChar: return this.Sema.Types.TypeChar;
+            case AstKind.LitString:
+            case AstKind.InterpString:
+            case AstKind.NameOf:
+                return this.Sema.Types.TypeString;
+            case AstKind.Ident: {
+                if (boundNameId > 0 && n.NameId == boundNameId && boundTypeId > 0) {
+                    return boundTypeId;
+                }
+                int extraLoc = -1;
+                if (this.curExtraNameLocals != null && n.NameId > 0 && this.curExtraNameLocals.TryGetValue(n.NameId, out extraLoc) && extraLoc >= 0) {
+                    return this.curFunc.Locals[extraLoc].TypeId;
+                }
+                for (int i = this.curFunc.Locals.Count - 1; i >= 0; i = i - 1) {
+                    MirLocal loc = this.curFunc.Locals[i];
+                    if (!loc.IsTemp && loc.NameId == n.NameId) {
+                        return this.Sema.Types.UnwrapRef(loc.TypeId);
+                    }
+                }
+                return 0;
+            }
+            case AstKind.Unary:
+                return n.Op == TokenKind.Bang ? this.Sema.Types.TypeBool : this.InferUncheckedExprTypeBound(n.A, boundNameId, boundTypeId);
+            case AstKind.Binary: {
+                if (MirLowerer.IsComparisonOp(n.Op) || n.Op == TokenKind.AmpAmp || n.Op == TokenKind.PipePipe) {
+                    return this.Sema.Types.TypeBool;
+                }
+                int lt = this.InferUncheckedExprTypeBound(n.A, boundNameId, boundTypeId);
+                int rt = this.InferUncheckedExprTypeBound(n.B, boundNameId, boundTypeId);
+                if (n.Op == TokenKind.Plus && (lt == this.Sema.Types.TypeString || rt == this.Sema.Types.TypeString)) {
+                    return this.Sema.Types.TypeString;
+                }
+                return lt > 0 ? lt : rt;
+            }
+            case AstKind.Ternary: {
+                int tt = this.InferUncheckedExprTypeBound(n.B, boundNameId, boundTypeId);
+                return tt > 0 ? tt : this.InferUncheckedExprTypeBound(n.C, boundNameId, boundTypeId);
+            }
+            case AstKind.MemberAccess: {
+                int recvTy = this.InferUncheckedExprTypeBound(n.A, boundNameId, boundTypeId);
+                if (recvTy <= 0) { return 0; }
+                SemaType rti = this.Sema.Types.GetType(this.Sema.Types.UnwrapRef(recvTy));
+                if ((rti.Kind == TypeKind.String || rti.Kind == TypeKind.Array) && n.NameId > 0 && this.Interner != null && this.Interner.Get(n.NameId) == "Length") {
+                    return this.Sema.Types.TypeI32;
+                }
+                if (rti.SymId > 0 && n.NameId > 0) {
+                    int mSym = this.LookupMemberInHierarchy(rti.SymId, n.NameId);
+                    if (mSym > 0) { return this.SubstType(this.Sema.Symbols.GetSymbol(mSym).TypeId); }
+                }
+                return 0;
+            }
+            case AstKind.SwitchExpr: {
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    AstNode arm = this.Arena.GetNode(this.Arena.GetChild(nodeId, i));
+                    int at = this.InferUncheckedExprTypeBound(arm.C, boundNameId, boundTypeId);
+                    if (at > 0) { return at; }
+                }
+                return 0;
+            }
+            default:
+                return 0;
+        }
+    }
+
+    // ---- Switch Expression Lowering (`expr switch { pat [when g] => res, ... }`) ----
+
+    private int LowerSwitchExpr(int nodeId, int exprType) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int scrutLocal = this.LowerExpr(n.A);
+        int scrutType = this.GetNodeTypeSubst(n.A);
+        if (scrutType <= 0 && scrutLocal >= 0) {
+            scrutType = this.curFunc.Locals[scrutLocal].TypeId;
+        }
+
+        int resType = this.GetNodeTypeSubst(nodeId);
+        if (resType <= 0) {
+            resType = this.InferUncheckedExprType(nodeId);
+        }
+        if (resType <= 0) { resType = exprType > 0 ? exprType : this.Sema.Types.TypeI32; }
+
+        int resLocal = this.AllocTemp(resType, n.Span);
+        this.EmitDefaultInitInto(resLocal, resType, n.Span);
+        bool needsArc = this.NeedsArcType(resType);
+        int mergeBB = this.curFunc.AddBlock();
+
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int armId = this.Arena.GetChild(nodeId, i);
+            AstNode arm = this.Arena.GetNode(armId);
+            int nextArmBB = (i + 1 < n.ListLen) ? this.curFunc.AddBlock() : mergeBB;
+
+            bool isDefault = arm.IntVal != 0L || arm.A < 0;
+            int bindName = 0;
+            int bindType = 0;
+            bool bindIsScrutinee = false;
+            int bindSym = (!isDefault && arm.A >= 0) ? this.Sema.GetNodeSymbol(arm.A) : 0;
+            if (bindSym <= 0) { bindSym = this.Sema.GetNodeSymbol(armId); }
+            int patMatch = -1;
+
+            if (!isDefault) {
+                patMatch = this.EmitSwitchPatternTest(arm.A, scrutLocal, scrutType, out bindName, out bindType, out bindIsScrutinee, arm.Span);
+            }
+
+            int matchedBB = this.curFunc.AddBlock();
+            if (isDefault) {
+                this.Terminate(MirTerm.MakeGoto(matchedBB, arm.Span));
+            } else {
+                this.Terminate(MirTerm.MakeBranch(patMatch, matchedBB, nextArmBB, arm.Span));
+            }
+
+            this.SwitchToBlock(matchedBB);
+            this.PushScope();
+            List<int> savedTemps = this.SaveStmtTemps();
+            bool hadPrevBind = false;
+            int prevBindLocal = -1;
+            bool hadPrevSymBind = false;
+            int prevSymLocal = -1;
+            if (bindName > 0 || bindSym > 0) {
+                int boundLocal = scrutLocal;
+                if (!bindIsScrutinee) {
+                    int bType = bindType > 0 ? bindType : (bindSym > 0 ? this.SubstType(this.Sema.Symbols.GetSymbol(bindSym).TypeId) : scrutType);
+                    if (bType <= 0) { bType = scrutType; }
+                    bool bArc = this.NeedsArcType(bType);
+                    int bLocal = this.curFunc.AddLocal(bindName, bType, false, false, false, false, bArc, arm.Span);
+                    this.Emit(MirInst.MakeAsInst(bLocal, bType, scrutLocal, arm.Span));
+                    if (bArc) {
+                        this.Emit(MirInst.MakeArcOp(MirOp.Retain, bLocal, bType, arm.Span));
+                        this.RegisterArcLocal(bLocal);
+                    }
+                    boundLocal = bLocal;
+                }
+                if (bindName > 0) {
+                    hadPrevBind = this.curExtraNameLocals.TryGetValue(bindName, out prevBindLocal);
+                    this.curExtraNameLocals[bindName] = boundLocal;
+                }
+                if (bindSym > 0) {
+                    hadPrevSymBind = this.symToLocal.TryGetValue(bindSym, out prevSymLocal);
+                    this.symToLocal[bindSym] = boundLocal;
+                }
+            }
+
+            if (arm.B >= 0) {
+                int guardVal = this.LowerExpr(arm.B);
+                int bodyBB = this.curFunc.AddBlock();
+                int guardFailBB = this.curFunc.AddBlock();
+                this.Terminate(MirTerm.MakeBranch(guardVal, bodyBB, guardFailBB, arm.Span));
+
+                this.SwitchToBlock(guardFailBB);
+                this.RestoreStmtTemps(savedTemps, arm.Span);
+                this.EmitScopeCleanup(this.scopes[this.scopes.Count - 1], -1, arm.Span);
+                this.Terminate(MirTerm.MakeGoto(nextArmBB, arm.Span));
+
+                this.SwitchToBlock(bodyBB);
+            }
+
+            int armVal = this.BoxIfNeeded(this.LowerExpr(arm.C), resType, arm.Span);
+            this.Emit(MirInst.MakeCopy(resLocal, resType, armVal, arm.Span));
+            if (needsArc) {
+                this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, resType, arm.Span));
+            }
+            this.RestoreStmtTemps(savedTemps, arm.Span);
+            this.PopScopeWithCleanup(arm.Span);
+            if (bindName > 0) {
+                if (hadPrevBind) {
+                    this.curExtraNameLocals[bindName] = prevBindLocal;
+                } else {
+                    this.curExtraNameLocals.Remove(bindName);
+                }
+            }
+            if (bindSym > 0) {
+                if (hadPrevSymBind) {
+                    this.symToLocal[bindSym] = prevSymLocal;
+                } else {
+                    this.symToLocal.Remove(bindSym);
+                }
+            }
+            this.Terminate(MirTerm.MakeGoto(mergeBB, arm.Span));
+
+            if (nextArmBB != mergeBB) {
+                this.SwitchToBlock(nextArmBB);
+            }
+        }
+
+        this.SwitchToBlock(mergeBB);
+        if (needsArc) {
+            this.TrackOwnedTemp(resLocal);
+        }
+        return resLocal;
+    }
+
+    private int EmitSwitchPatternTest(
+        int patNodeId,
+        int scrutLocal,
+        int scrutType,
+        out int bindName,
+        out int bindType,
+        out bool bindIsScrutinee,
+        SourceSpan span
+    ) {
+        bindName = 0;
+        bindType = 0;
+        bindIsScrutinee = false;
+        AstNode pat = this.Arena.GetNode(patNodeId);
+
+        if (pat.Kind == AstKind.PatternNode) {
+            string pName = (pat.NameId > 0 && this.Interner != null) ? this.Interner.Get(pat.NameId) : "";
+            if (pName == "_") {
+                int t = this.AllocTemp(this.Sema.Types.TypeBool, span);
+                this.Emit(MirInst.MakeConstBool(t, this.Sema.Types.TypeBool, true, span));
+                return t;
+            }
+            if (pat.Op == TokenKind.KwVar) {
+                bindName = pat.NameId;
+                bindType = scrutType;
+                bindIsScrutinee = true;
+                int t = this.AllocTemp(this.Sema.Types.TypeBool, span);
+                this.Emit(MirInst.MakeConstBool(t, this.Sema.Types.TypeBool, true, span));
+                return t;
+            }
+            if (pat.Op == TokenKind.KwNot && pat.A >= 0) {
+                int tmpN = 0; int tmpT = 0; bool tmpS = false;
+                int inner = this.EmitSwitchPatternTest(pat.A, scrutLocal, scrutType, out tmpN, out tmpT, out tmpS, span);
+                int inv = this.AllocTemp(this.Sema.Types.TypeBool, span);
+                this.Emit(MirInst.MakeUnary(inv, this.Sema.Types.TypeBool, TokenKind.Bang, inner, span));
+                return inv;
+            }
+            if (pat.Op == TokenKind.Less || pat.Op == TokenKind.LessEq || pat.Op == TokenKind.Greater || pat.Op == TokenKind.GreaterEq) {
+                int rhsVal = this.LowerExpr(pat.A);
+                int cmp = this.AllocTemp(this.Sema.Types.TypeBool, span);
+                int opFlags = this.Sema.Types.IsUnsigned(scrutType) ? MirInstFlags.UnsignedOp() : MirInstFlags.None();
+                this.Emit(MirInst.MakeCmp(cmp, this.Sema.Types.TypeBool, pat.Op, scrutLocal, rhsVal, opFlags, span));
+                return cmp;
+            }
+            if ((pName == "or" || pName == "and") && pat.A >= 0 && pat.B >= 0) {
+                int n1 = 0; int t1 = 0; bool s1 = false;
+                int n2 = 0; int t2 = 0; bool s2 = false;
+                int lhs = this.EmitSwitchPatternTest(pat.A, scrutLocal, scrutType, out n1, out t1, out s1, span);
+                int rhs = this.EmitSwitchPatternTest(pat.B, scrutLocal, scrutType, out n2, out t2, out s2, span);
+                int comb = this.AllocTemp(this.Sema.Types.TypeBool, span);
+                this.Emit(MirInst.MakeBinary(comb, this.Sema.Types.TypeBool, pName == "or" ? TokenKind.Pipe : TokenKind.Amp, lhs, rhs, MirInstFlags.None(), span));
+                return comb;
+            }
+            if (pat.A >= 0) {
+                int targetTy = MirGenericBuilder.ResolveTypeAstNode(
+                    this.Arena, this.Sema, this.Interner, pat.A, this.curOwnerTypeSymId, this.curTpSyms, this.curTpArgs
+                );
+                if (targetTy <= 0) { targetTy = this.Sema.Types.TypeObject; }
+                if (this.Sema.Types.GetType(targetTy).Kind == TypeKind.GenericInst) {
+                    MirGenericBuilder.EnsureGenericSpec(this.module, targetTy);
+                }
+                bindName = pat.NameId;
+                bindType = targetTy;
+                int isRes = this.AllocTemp(this.Sema.Types.TypeBool, span);
+                this.Emit(MirInst.MakeIsInst(isRes, this.Sema.Types.TypeBool, scrutLocal, targetTy, span));
+                return isRes;
+            }
+        }
+
+        if (pat.Kind == AstKind.LitNull) {
+            int nonNull = this.EmitIsNonNullCheck(scrutLocal, scrutType, span);
+            int isNull = this.AllocTemp(this.Sema.Types.TypeBool, span);
+            this.Emit(MirInst.MakeUnary(isNull, this.Sema.Types.TypeBool, TokenKind.Bang, nonNull, span));
+            return isNull;
+        }
+
+        int patVal = this.LowerExpr(patNodeId);
+        int eqRes = this.AllocTemp(this.Sema.Types.TypeBool, span);
+        this.Emit(MirInst.MakeCmp(eqRes, this.Sema.Types.TypeBool, TokenKind.EqEq, scrutLocal, patVal, MirInstFlags.None(), span));
+        return eqRes;
+    }
+
+    // ---- LINQ Query Expression Lowering (`from x in src [where p]* select e`) ----
+
+    private int FindGenericListSymId() {
+        if (this.Interner == null) { return 0; }
+        int direct = this.Sema.Symbols.LookupFullName(this.Interner.Intern("System.Collections.Generic.List"));
+        if (direct > 0) { return direct; }
+        int listName = this.Interner.Intern("List");
+        int count = this.Sema.Symbols.SymbolCount();
+        for (int sid = 1; sid < count; sid = sid + 1) {
+            Symbol s = this.Sema.Symbols.GetSymbol(sid);
+            if (s.IsValid() && s.Kind == SymbolKind.Class && s.NameId == listName && this.Sema.Symbols.GetTypeParamCount(sid) == 1) {
+                return sid;
+            }
+        }
+        return 0;
+    }
+
+    private int LowerQueryExpr(int nodeId, int exprType) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int srcLocal = this.LowerExpr(n.A);
+        int srcType = this.GetNodeTypeSubst(n.A);
+        if (srcType <= 0 && srcLocal >= 0) {
+            srcType = this.curFunc.Locals[srcLocal].TypeId;
+        }
+        int unwrappedSrc = this.Sema.Types.UnwrapRef(srcType);
+        SemaType srcTi = this.Sema.Types.GetType(unwrappedSrc);
+
+        int srcElemType = this.Sema.Types.TypeI32;
+        bool srcIsIndexable = false;
+        int srcCountSym = 0;
+        int srcIdxPropSym = 0;
+        int srcOwnerGen = srcTi.Kind == TypeKind.GenericInst ? unwrappedSrc : 0;
+        if (srcTi.Kind == TypeKind.Array) {
+            srcElemType = srcTi.ElemTypeId;
+        } else if (srcTi.Kind == TypeKind.String) {
+            srcElemType = this.Sema.Types.TypeChar;
+        } else if (srcTi.SymId > 0 && this.Interner != null) {
+            srcCountSym = this.LookupMemberInHierarchy(srcTi.SymId, this.Interner.Intern("Count"));
+            srcIdxPropSym = this.LookupMemberInHierarchy(srcTi.SymId, this.Interner.Intern("this[]"));
+            if (srcCountSym > 0 && srcIdxPropSym > 0) {
+                srcIsIndexable = true;
+                Symbol idxS = this.Sema.Symbols.GetSymbol(srcIdxPropSym);
+                int et = idxS.TypeId;
+                if (srcOwnerGen > 0) {
+                    List<int> tpS = this.Sema.Symbols.GetTypeParamList(srcTi.SymId);
+                    List<int> tpA = this.Sema.Types.GetTypeArgs(srcOwnerGen);
+                    et = this.Sema.Types.SubstituteType(et, tpS, tpA);
+                    if ((et <= 0 || this.Sema.Types.GetType(et).Kind == TypeKind.TypeParam) && tpA.Count > 0) {
+                        et = tpA[0];
+                    }
+                }
+                srcElemType = this.SubstType(et);
+            }
+        }
+
+        int selectNode = n.ListLen > 0 ? this.Arena.GetChild(nodeId, n.ListLen - 1) : -1;
+        int outElemType = selectNode >= 0 ? this.InferUncheckedExprTypeBound(selectNode, n.NameId, srcElemType) : srcElemType;
+        if (outElemType <= 0) { outElemType = srcElemType; }
+
+        int listSymId = this.FindGenericListSymId();
+        if (listSymId <= 0) {
+            return this.EmitDefaultValue(exprType > 0 ? exprType : this.Sema.Types.TypeObject, n.Span);
+        }
+        List<int> listArgs = new List<int>();
+        listArgs.Add(outElemType);
+        int listDefType = this.Sema.Symbols.GetSymbol(listSymId).TypeId;
+        int resListType = this.Sema.Types.MakeGenericInst(listDefType, listArgs);
+        MirGenericSpec listSpec = MirGenericBuilder.EnsureGenericSpec(this.module, resListType);
+        int resList = this.AllocTemp(resListType, n.Span);
+        this.Emit(MirInst.MakeNewGenericObj(resList, resListType, listSymId, listSpec != null ? listSpec.SpecId : 0, n.Span));
+
+        int ctorSym = this.Sema.Symbols.ResolveCtorOverload(listSymId, new List<int>(), this.Sema.Types);
+        if (ctorSym > 0) {
+            int ctorFid = this.EnsureGenericFuncSpec(ctorSym, resListType, null);
+            List<int> cArgs = new List<int>();
+            cArgs.Add(resList);
+            int cStart = this.curFunc.AppendArgs(cArgs);
+            this.Emit(MirInst.MakeCallDirectFunc(-1, this.Sema.Types.TypeVoid, ctorFid, cStart, 1, n.Span));
+        } else {
+            this.EmitDefaultCtorChain(resList, listSymId, resListType, n.Span);
+        }
+
+        int addSym = this.LookupMemberInHierarchy(listSymId, this.Interner.Intern("Add"));
+        int addFid = addSym > 0 ? this.EnsureGenericFuncSpec(addSym, resListType, null) : -1;
+
+        int lenLocal = -1;
+        if (srcIsIndexable) {
+            Symbol cs = this.Sema.Symbols.GetSymbol(srcCountSym);
+            if (cs.Kind == SymbolKind.Property) {
+                lenLocal = this.LowerPropertyRead(srcCountSym, srcLocal, srcOwnerGen, this.Sema.Types.TypeI32, n.Span);
+            } else {
+                int fIdx = cs.SlotIndex;
+                int fFlags = MirInstFlags.None();
+                this.ResolveFieldAccessLayout(srcOwnerGen, srcCountSym, ref fIdx, ref fFlags);
+                lenLocal = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
+                this.Emit(MirInst.MakeGetField(lenLocal, this.Sema.Types.TypeI32, srcLocal, srcCountSym, fIdx, fFlags, n.Span));
+            }
+        } else {
+            lenLocal = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
+            int lFlags = srcTi.Kind == TypeKind.String ? MirInstFlags.StringLength() : MirInstFlags.ArrayLength();
+            this.Emit(MirInst.MakeGetField(lenLocal, this.Sema.Types.TypeI32, srcLocal, 0, -1, lFlags, n.Span));
+        }
+
+        int idxLocal = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
+        this.Emit(MirInst.MakeConstInt(idxLocal, this.Sema.Types.TypeI32, 0L, n.Span));
+
+        int condBB = this.curFunc.AddBlock();
+        int bodyBB = this.curFunc.AddBlock();
+        int stepBB = this.curFunc.AddBlock();
+        int exitBB = this.curFunc.AddBlock();
+        this.Terminate(MirTerm.MakeGoto(condBB, n.Span));
+
+        this.SwitchToBlock(condBB);
+        int cmpLocal = this.AllocTemp(this.Sema.Types.TypeBool, n.Span);
+        this.Emit(MirInst.MakeCmp(cmpLocal, this.Sema.Types.TypeBool, TokenKind.Less, idxLocal, lenLocal, MirInstFlags.None(), n.Span));
+        this.Terminate(MirTerm.MakeBranch(cmpLocal, bodyBB, exitBB, n.Span));
+
+        this.SwitchToBlock(bodyBB);
+        List<int> savedBodyTemps = this.SaveStmtTemps();
+        int elemLocal = this.AllocTemp(srcElemType, n.Span);
+        if (srcIsIndexable) {
+            int getterFid = this.ResolvePropAccessorFuncId(srcIdxPropSym, srcOwnerGen, 1);
+            List<int> gArgs = new List<int>();
+            gArgs.Add(srcLocal);
+            gArgs.Add(idxLocal);
+            int gStart = this.curFunc.AppendArgs(gArgs);
+            this.Emit(MirInst.MakeCallDirectFunc(elemLocal, srcElemType, getterFid, gStart, 2, n.Span));
+        } else {
+            this.Emit(MirInst.MakeGetElem(elemLocal, srcElemType, srcLocal, idxLocal, n.Span));
+        }
+
+        bool hadPrevRange = false;
+        int prevRangeLoc = -1;
+        int rangeSym = this.Sema.GetNodeSymbol(nodeId);
+        bool hadPrevRangeSym = false;
+        int prevRangeSymLoc = -1;
+        if (n.NameId > 0) {
+            hadPrevRange = this.curExtraNameLocals.TryGetValue(n.NameId, out prevRangeLoc);
+            this.curExtraNameLocals[n.NameId] = elemLocal;
+        }
+        if (rangeSym > 0) {
+            hadPrevRangeSym = this.symToLocal.TryGetValue(rangeSym, out prevRangeSymLoc);
+            this.symToLocal[rangeSym] = elemLocal;
+        }
+
+        for (int c = 0; c < n.ListLen - 1; c = c + 1) {
+            int predVal = this.LowerExpr(this.Arena.GetChild(nodeId, c));
+            int passBB = this.curFunc.AddBlock();
+            int skipBB = this.curFunc.AddBlock();
+            this.Terminate(MirTerm.MakeBranch(predVal, passBB, skipBB, n.Span));
+
+            this.SwitchToBlock(skipBB);
+            this.RestoreStmtTemps(savedBodyTemps, n.Span);
+            this.Terminate(MirTerm.MakeGoto(stepBB, n.Span));
+
+            this.SwitchToBlock(passBB);
+        }
+
+        int projVal = selectNode >= 0 ? this.LowerExpr(selectNode) : elemLocal;
+        if (addFid >= 0) {
+            List<int> aArgs = new List<int>();
+            aArgs.Add(resList);
+            aArgs.Add(projVal);
+            int aStart = this.curFunc.AppendArgs(aArgs);
+            this.Emit(MirInst.MakeCallDirectFunc(-1, this.Sema.Types.TypeVoid, addFid, aStart, 2, n.Span));
+        }
+
+        if (n.NameId > 0) {
+            if (hadPrevRange) {
+                this.curExtraNameLocals[n.NameId] = prevRangeLoc;
+            } else {
+                this.curExtraNameLocals.Remove(n.NameId);
+            }
+        }
+        if (rangeSym > 0) {
+            if (hadPrevRangeSym) {
+                this.symToLocal[rangeSym] = prevRangeSymLoc;
+            } else {
+                this.symToLocal.Remove(rangeSym);
+            }
+        }
+        this.RestoreStmtTemps(savedBodyTemps, n.Span);
+        this.Terminate(MirTerm.MakeGoto(stepBB, n.Span));
+
+        this.SwitchToBlock(stepBB);
+        int oneLocal = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
+        this.Emit(MirInst.MakeConstInt(oneLocal, this.Sema.Types.TypeI32, 1L, n.Span));
+        int nextIdx = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
+        this.Emit(MirInst.MakeBinary(nextIdx, this.Sema.Types.TypeI32, TokenKind.Plus, idxLocal, oneLocal, MirInstFlags.None(), n.Span));
+        this.Emit(MirInst.MakeCopy(idxLocal, this.Sema.Types.TypeI32, nextIdx, n.Span));
+        this.Terminate(MirTerm.MakeGoto(condBB, n.Span));
+
+        this.SwitchToBlock(exitBB);
+        this.TrackOwnedTemp(resList);
+        return resList;
     }
 }

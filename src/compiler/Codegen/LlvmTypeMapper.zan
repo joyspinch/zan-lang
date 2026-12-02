@@ -25,6 +25,7 @@ public class LlvmTypeMapper {
     private Dictionary<string, nint> strGlobalCache;
     private Dictionary<string, nint> strStructTyCache;
     private int nextStrId;
+    private nint decimalStructTy;
 
     public LlvmTypeMapper(
         LlvmContext ctx,
@@ -45,6 +46,7 @@ public class LlvmTypeMapper {
         this.strGlobalCache = new Dictionary<string, nint>();
         this.strStructTyCache = new Dictionary<string, nint>();
         this.nextStrId = 0;
+        this.decimalStructTy = 0;
     }
 
     public void SetMirModule(MirModule mirMod) {
@@ -106,7 +108,7 @@ public class LlvmTypeMapper {
                 mapped = this.ctx.DoubleType();
                 break;
             case TypeKind.Decimal:
-                mapped = this.ctx.Int128Type();
+                mapped = this.GetDecimalStructType();
                 break;
             case TypeKind.Enum:
                 mapped = this.MapType(ti.ElemTypeId > 0 ? ti.ElemTypeId : this.types.TypeI32);
@@ -194,6 +196,20 @@ public class LlvmTypeMapper {
         return st;
     }
 
+    public nint GetDecimalStructType() {
+        if (this.decimalStructTy != 0) {
+            return this.decimalStructTy;
+        }
+        nint st = this.ctx.NamedStructType("zan.decimal");
+        nint[] fields = new nint[3];
+        fields[0] = this.ctx.Int32Type();
+        fields[1] = this.ctx.Int32Type();
+        fields[2] = this.ctx.Int64Type();
+        this.ctx.StructSetBody(st, fields, false);
+        this.decimalStructTy = st;
+        return st;
+    }
+
     // Maps a value struct type to an exact-size LLVM named struct matching Sema's byte layout.
     // Field accesses use exact byte offsets (Symbol.SlotIndex) via opaque-pointer GEPs, so
     // matching SemaType.SizeBytes guarantees 100% layout agreement even with custom padding.
@@ -209,8 +225,10 @@ public class LlvmTypeMapper {
         this.typeCache[typeId] = st;
 
         // Collect instance fields in declaration order to build a matching LLVM body.
+        // If any fields overlap (explicit union layout), fall back to an exact byte-array body.
         List<nint> bodyFields = new List<nint>();
         int curOffset = 0;
+        bool hasOverlap = false;
         if (ti.SymId > 0 && this.symbols != null) {
             int mCount = this.symbols.GetMemberCount(ti.SymId);
             for (int i = 0; i < mCount; i = i + 1) {
@@ -218,6 +236,10 @@ public class LlvmTypeMapper {
                 Symbol ms = this.symbols.GetSymbol(mid);
                 if (ms.Kind != SymbolKind.Field || ms.IsStatic()) { continue; }
                 int fieldOff = ms.SlotIndex >= 0 ? ms.SlotIndex : curOffset;
+                if (fieldOff < curOffset) {
+                    hasOverlap = true;
+                    break;
+                }
                 if (fieldOff > curOffset) {
                     bodyFields.Add(this.ctx.ArrayType(this.ctx.Int8Type(), (ulong)(fieldOff - curOffset)));
                     curOffset = fieldOff;
@@ -230,6 +252,12 @@ public class LlvmTypeMapper {
         }
 
         int totalSize = ti.SizeBytes > 0 ? ti.SizeBytes : 1;
+        if (hasOverlap) {
+            nint[] rawArr = new nint[1];
+            rawArr[0] = this.ctx.ArrayType(this.ctx.Int8Type(), (ulong)totalSize);
+            this.ctx.StructSetBody(st, rawArr, true);
+            return st;
+        }
         if (totalSize > curOffset) {
             bodyFields.Add(this.ctx.ArrayType(this.ctx.Int8Type(), (ulong)(totalSize - curOffset)));
         }
@@ -279,6 +307,7 @@ public class LlvmTypeMapper {
         if (ti.Kind == TypeKind.Char || ti.Kind == TypeKind.I16 || ti.Kind == TypeKind.U16) { return 2; }
         if (ti.Kind == TypeKind.I32 || ti.Kind == TypeKind.U32 || ti.Kind == TypeKind.F32) { return 4; }
         if (ti.Kind == TypeKind.I64 || ti.Kind == TypeKind.U64 || ti.Kind == TypeKind.F64) { return 8; }
+        if (ti.Kind == TypeKind.Decimal) { return 16; }
         return this.PointerSizeBytes();
     }
 
@@ -321,6 +350,11 @@ public class LlvmTypeMapper {
         if (typeId <= 0 || this.types == null) { return false; }
         TypeKind k = this.types.GetType(typeId).Kind;
         return k == TypeKind.F32 || k == TypeKind.F64;
+    }
+
+    public bool IsDecimalType(int typeId) {
+        if (typeId <= 0 || this.types == null) { return false; }
+        return this.types.GetType(typeId).Kind == TypeKind.Decimal;
     }
 
     public bool IsIntLikeType(int typeId) {
@@ -374,14 +408,18 @@ public class LlvmTypeMapper {
 
     public bool IsPointerLikeType(int typeId) {
         if (typeId <= 0 || this.types == null) { return true; }
-        TypeKind k = this.types.GetType(typeId).Kind;
+        SemaType ti = this.types.GetType(typeId);
+        TypeKind k = ti.Kind;
         if (k == TypeKind.GenericInst) {
             return !this.IsStructValueType(typeId);
+        }
+        if (k == TypeKind.Nullable) {
+            return !this.types.IsValueType(ti.ElemTypeId);
         }
         return k == TypeKind.Class || k == TypeKind.String || k == TypeKind.Array ||
                k == TypeKind.Interface || k == TypeKind.Object || k == TypeKind.Delegate ||
                k == TypeKind.Ptr || k == TypeKind.Ref || k == TypeKind.Null ||
-               k == TypeKind.Func || k == TypeKind.Task;
+               k == TypeKind.Func || k == TypeKind.Task || k == TypeKind.TypeParam;
     }
 
     public bool IsStructValueType(int typeId) {

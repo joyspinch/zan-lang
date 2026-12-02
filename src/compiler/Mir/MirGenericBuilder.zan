@@ -92,12 +92,28 @@ public class MirGenericBuilder {
 
         if (!isStruct) {
             if (tmpl.BaseSymId > 0) {
-                Symbol baseSym = module.Symbols.GetSymbol(tmpl.BaseSymId);
-                SemaType baseTi = module.Types.GetType(baseSym.TypeId);
-                offset = baseTi.PayloadSize;
-                if (baseTi.AlignBytes > maxAlign) { maxAlign = baseTi.AlignBytes; }
-                if ((baseSym.ExtraFlags & SymExtraFlags.HasVptr()) != 0) {
-                    spec.HasVptr = true;
+                int baseTypeId = MirGenericBuilder.ResolveDirectBaseType(module.Arena, module.Sema, module.Interner, genericTypeId);
+                MirGenericSpec baseSpec = (baseTypeId > 0 && module.Types.GetType(baseTypeId).Kind == TypeKind.GenericInst)
+                    ? MirGenericBuilder.EnsureGenericSpec(module, baseTypeId)
+                    : null;
+                if (baseSpec != null) {
+                    offset = baseSpec.PayloadSize;
+                    if (baseSpec.AlignBytes > maxAlign) { maxAlign = baseSpec.AlignBytes; }
+                    if (baseSpec.HasVptr) { spec.HasVptr = true; }
+                    for (int bi = 0; bi < baseSpec.FieldOrder.Count; bi = bi + 1) {
+                        int bfId = baseSpec.FieldOrder[bi];
+                        spec.FieldOrder.Add(bfId);
+                        spec.FieldOffsets[bfId] = baseSpec.FieldOffsets[bfId];
+                        spec.FieldTypes[bfId] = baseSpec.FieldTypes[bfId];
+                    }
+                } else {
+                    Symbol baseSym = module.Symbols.GetSymbol(tmpl.BaseSymId);
+                    SemaType baseTi = module.Types.GetType(baseSym.TypeId);
+                    offset = baseTi.PayloadSize;
+                    if (baseTi.AlignBytes > maxAlign) { maxAlign = baseTi.AlignBytes; }
+                    if ((baseSym.ExtraFlags & SymExtraFlags.HasVptr()) != 0) {
+                        spec.HasVptr = true;
+                    }
                 }
             }
             if (offset == 0 && spec.HasVptr) {
@@ -132,6 +148,150 @@ public class MirGenericBuilder {
         spec.PayloadSize = totalSize;
         spec.AlignBytes = maxAlign;
         return spec;
+    }
+
+    // Computes and caches a concrete MirGenericSpec for a non-generic class that inherits
+    // (directly or transitively) from a generic base class (e.g. `Concrete : Validator<Pos>`).
+    public static MirGenericSpec EnsureClassSpecIfGenericBase(MirModule module, int classTypeId) {
+        if (module == null || module.Types == null || module.Symbols == null || classTypeId <= 0) {
+            return null;
+        }
+        MirGenericSpec existing = module.FindGenericSpec(classTypeId);
+        if (existing != null) {
+            return existing;
+        }
+        SemaType ti = module.Types.GetType(classTypeId);
+        if (ti.Kind != TypeKind.Class || ti.SymId <= 0) {
+            return null;
+        }
+        Symbol clsSym = module.Symbols.GetSymbol(ti.SymId);
+        if (!clsSym.IsValid() || clsSym.Kind != SymbolKind.Class || clsSym.BaseSymId <= 0) {
+            return null;
+        }
+        if (module.Symbols.GetTypeParamCount(ti.SymId) > 0) {
+            return null;
+        }
+
+        int baseTypeId = MirGenericBuilder.ResolveDirectBaseType(module.Arena, module.Sema, module.Interner, classTypeId);
+        if (baseTypeId <= 0) {
+            return null;
+        }
+        MirGenericSpec baseSpec = module.Types.GetType(baseTypeId).Kind == TypeKind.GenericInst
+            ? MirGenericBuilder.EnsureGenericSpec(module, baseTypeId)
+            : MirGenericBuilder.EnsureClassSpecIfGenericBase(module, baseTypeId);
+        if (baseSpec == null) {
+            return null;
+        }
+
+        bool hasVptr = baseSpec.HasVptr || (clsSym.ExtraFlags & SymExtraFlags.HasVptr()) != 0;
+        int siteId = ti.SymId & 0x00FFFFFF;
+        MirGenericSpec spec = new MirGenericSpec(0, classTypeId, ti.SymId, false, hasVptr, siteId);
+        module.AddGenericSpec(spec);
+
+        int ptrSize = module.Target != null ? module.Target.PointerSize() : 8;
+        int offset = baseSpec.PayloadSize;
+        int maxAlign = baseSpec.AlignBytes > 0 ? baseSpec.AlignBytes : 1;
+        for (int bi = 0; bi < baseSpec.FieldOrder.Count; bi = bi + 1) {
+            int bfId = baseSpec.FieldOrder[bi];
+            spec.FieldOrder.Add(bfId);
+            spec.FieldOffsets[bfId] = baseSpec.FieldOffsets[bfId];
+            spec.FieldTypes[bfId] = baseSpec.FieldTypes[bfId];
+        }
+
+        int mCount = module.Symbols.GetMemberCount(ti.SymId);
+        for (int i = 0; i < mCount; i = i + 1) {
+            int fid = module.Symbols.GetMember(ti.SymId, i);
+            Symbol fs = module.Symbols.GetSymbol(fid);
+            bool isField = fs.Kind == SymbolKind.Field && !fs.IsStatic();
+            bool isAutoProp = fs.Kind == SymbolKind.Property && !fs.IsStatic() && (fs.ExtraFlags & SymExtraFlags.IsIndexer()) == 0 && fs.SlotIndex >= 0;
+            if (!isField && !isAutoProp) { continue; }
+
+            int fSize = MirGenericBuilder.ComputeTypeSize(module, fs.TypeId, ptrSize);
+            int fAlign = MirGenericBuilder.ComputeTypeAlign(module, fs.TypeId, ptrSize);
+            offset = TypeInterner.AlignUp(offset, fAlign);
+
+            spec.FieldOrder.Add(fid);
+            spec.FieldOffsets[fid] = offset;
+            spec.FieldTypes[fid] = fs.TypeId;
+
+            offset = offset + fSize;
+            if (fAlign > maxAlign) { maxAlign = fAlign; }
+        }
+
+        int totalSize = offset > 0 ? TypeInterner.AlignUp(offset, maxAlign) : ptrSize;
+        if (totalSize < 1) { totalSize = 1; }
+        spec.PayloadSize = totalSize;
+        spec.AlignBytes = maxAlign;
+        return spec;
+    }
+
+    // Resolves the concrete direct base class type for `classTypeId` (handling both
+    // `Concrete : Validator<Pos>` and `Generic<Pos> : Validator<Pos>` / `MyList<string> : Store<string>`).
+    public static int ResolveDirectBaseType(
+        AstArena arena,
+        SemaResult sema,
+        StringInterner interner,
+        int classTypeId
+    ) {
+        if (sema == null || classTypeId <= 0) { return 0; }
+        int unwrapped = sema.Types.UnwrapRef(classTypeId);
+        SemaType ti = sema.Types.GetType(unwrapped);
+        if (ti.SymId <= 0) { return 0; }
+        Symbol clsSym = sema.Symbols.GetSymbol(ti.SymId);
+        if (!clsSym.IsValid() || clsSym.Kind != SymbolKind.Class || clsSym.BaseSymId <= 0) {
+            return 0;
+        }
+        Symbol baseSym = sema.Symbols.GetSymbol(clsSym.BaseSymId);
+        if (sema.Symbols.GetTypeParamCount(clsSym.BaseSymId) == 0) {
+            return baseSym.TypeId;
+        }
+        if (arena == null || clsSym.AstNodeId < 0) {
+            return baseSym.TypeId;
+        }
+        List<int> tpSyms = null;
+        List<int> tpArgs = null;
+        if (ti.Kind == TypeKind.GenericInst) {
+            tpSyms = sema.Symbols.GetTypeParamList(ti.SymId);
+            tpArgs = sema.Types.GetTypeArgs(unwrapped);
+        }
+        AstNode clsNode = arena.GetNode(clsSym.AstNodeId);
+        if (clsNode.B >= 0) {
+            AstNode baseList = arena.GetNode(clsNode.B);
+            for (int i = 0; i < baseList.ListLen; i = i + 1) {
+                int btNode = arena.GetChild(clsNode.B, i);
+                int resolved = MirGenericBuilder.ResolveTypeAstNode(
+                    arena, sema, interner, btNode, ti.SymId, tpSyms, tpArgs
+                );
+                if (resolved > 0 && sema.Types.GetType(resolved).SymId == clsSym.BaseSymId) {
+                    return resolved;
+                }
+            }
+        }
+        return baseSym.TypeId;
+    }
+
+    // Walks from a concrete derived type up its base class chain to find the concrete
+    // GenericInst type matching `targetOwnerSymId` (returns 0 if targetOwnerSymId is non-generic).
+    public static int ResolveAncestorTypeForOwner(
+        AstArena arena,
+        SemaResult sema,
+        StringInterner interner,
+        int derivedTypeId,
+        int targetOwnerSymId
+    ) {
+        if (sema == null || derivedTypeId <= 0 || targetOwnerSymId <= 0) { return 0; }
+        int curType = sema.Types.UnwrapRef(derivedTypeId);
+        for (int guard = 0; guard < 32 && curType > 0; guard = guard + 1) {
+            SemaType cti = sema.Types.GetType(curType);
+            if (cti.SymId <= 0) { break; }
+            if (cti.SymId == targetOwnerSymId) {
+                return cti.Kind == TypeKind.GenericInst ? curType : 0;
+            }
+            int nextBase = MirGenericBuilder.ResolveDirectBaseType(arena, sema, interner, curType);
+            if (nextBase <= 0 || nextBase == curType) { break; }
+            curType = nextBase;
+        }
+        return 0;
     }
 
     public static int ComputeTypeSize(MirModule module, int typeId, int ptrSize) {
@@ -267,9 +427,10 @@ public class MirGenericBuilder {
                     int primByName = MirGenericBuilder.ResolvePrimitiveName(sema.Types, name);
                     if (primByName > 0) { return primByName; }
 
-                    // Check active type parameters first.
+                    // Check active type parameters first (innermost/method params shadow outer/class params).
                     if (tpSyms != null && tpArgs != null) {
-                        for (int i = 0; i < tpSyms.Count && i < tpArgs.Count; i = i + 1) {
+                        int tpLimit = tpSyms.Count < tpArgs.Count ? tpSyms.Count : tpArgs.Count;
+                        for (int i = tpLimit - 1; i >= 0; i = i - 1) {
                             Symbol tps = sema.Symbols.GetSymbol(tpSyms[i]);
                             if (tps.NameId == tn.NameId) {
                                 return tpArgs[i];

@@ -1,0 +1,693 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Sema;
+
+// Built-in members and methods for Span<T>/ReadOnlySpan<T>, T[], string, primitives, and universal object.
+public partial class TypeChecker {
+    private bool IsStaticTypeExpr(int exprNodeId) {
+        if (exprNodeId < 0) { return false; }
+        AstNode n = this.Arena.GetNode(exprNodeId);
+        if (n.Kind == AstKind.ThisExpr || n.Kind == AstKind.BaseExpr) {
+            return false;
+        }
+        if (n.Kind == AstKind.Ident && n.Op != TokenKind.Invalid) {
+            return true;
+        }
+        int symId = this.NodeSymbols[exprNodeId];
+        if (symId > 0 && this.Symbols.GetSymbol(symId).IsTypeSymbol()) {
+            return true;
+        }
+        return false;
+    }
+
+    private bool IsPrimitiveBuiltinType(int typeId) {
+        TypeKind k = this.Types.GetType(typeId).Kind;
+        switch (k) {
+            case TypeKind.Bool:
+            case TypeKind.Char:
+            case TypeKind.I8:
+            case TypeKind.U8:
+            case TypeKind.I16:
+            case TypeKind.U16:
+            case TypeKind.I32:
+            case TypeKind.U32:
+            case TypeKind.I64:
+            case TypeKind.U64:
+            case TypeKind.NInt:
+            case TypeKind.NUInt:
+            case TypeKind.F32:
+            case TypeKind.F64:
+            case TypeKind.Decimal:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private int ResolveSystemTypeObj() {
+        int sysTypeSym = this.Symbols.LookupFullName(this.symSystemType);
+        if (sysTypeSym > 0) {
+            return this.Symbols.GetSymbol(sysTypeSym).TypeId;
+        }
+        int typeInfoSym = this.Symbols.LookupFullName(this.Interner.Intern("System.TypeInfo"));
+        if (typeInfoSym > 0) {
+            return this.Symbols.GetSymbol(typeInfoSym).TypeId;
+        }
+        return this.Types.TypeObject;
+    }
+
+    private bool TryCheckBuiltinMemberAccess(
+        int targetType,
+        int targetNodeId,
+        int memberNameId,
+        bool isNullCond,
+        out int outType
+    ) {
+        outType = this.Types.TypeError;
+        string name = this.Interner.Get(memberNameId);
+
+        // 1. Span<T> / ReadOnlySpan<T> built-in properties (`Length`, `IsEmpty`).
+        int spanElem = 0;
+        bool spanRo = false;
+        if (this.Types.IsSpanType(targetType, out spanElem, out spanRo)) {
+            if (name == "Length") {
+                outType = isNullCond ? this.Types.MakeNullable(this.Types.TypeI32) : this.Types.TypeI32;
+                return true;
+            }
+            if (name == "IsEmpty") {
+                outType = isNullCond ? this.Types.MakeNullable(this.Types.TypeBool) : this.Types.TypeBool;
+                return true;
+            }
+        }
+
+        // 2. Primitive static constants (`int.MaxValue`, `double.NaN`, `decimal.Zero`, `char.MinValue`, etc.).
+        if (this.IsPrimitiveBuiltinType(targetType)) {
+            TypeKind pk = this.Types.GetType(targetType).Kind;
+            if (this.TryCheckPrimitiveStaticMember(pk, targetType, name, out outType)) {
+                return true;
+            }
+        }
+
+        // 3. Universal `object` method-group member reference (non-call access).
+        if (name == "ToString") {
+            outType = this.Types.MakeFunc(this.Types.TypeString, new List<int>());
+            return true;
+        }
+        if (name == "GetHashCode") {
+            outType = this.Types.MakeFunc(this.Types.TypeI32, new List<int>());
+            return true;
+        }
+        if (name == "Equals") {
+            List<int> eqArgs = new List<int>();
+            eqArgs.Add(this.Types.TypeObject);
+            outType = this.Types.MakeFunc(this.Types.TypeBool, eqArgs);
+            return true;
+        }
+        if (name == "GetType") {
+            outType = this.Types.MakeFunc(this.ResolveSystemTypeObj(), new List<int>());
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool TryCheckPrimitiveStaticMember(TypeKind pk, int primTypeId, string name, out int outType) {
+        outType = this.Types.TypeError;
+        if (pk == TypeKind.Bool) {
+            return false;
+        }
+        if (name == "MaxValue" || name == "MinValue") {
+            outType = primTypeId;
+            return true;
+        }
+        if (pk == TypeKind.F32 || pk == TypeKind.F64) {
+            if (name == "NaN" || name == "PositiveInfinity" || name == "NegativeInfinity" || name == "Epsilon") {
+                outType = primTypeId;
+                return true;
+            }
+        }
+        if (pk == TypeKind.Decimal) {
+            if (name == "Zero" || name == "One" || name == "MinusOne") {
+                outType = primTypeId;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private bool TryCheckBuiltinContainerMethodCall(
+        int recvType,
+        int methodNameId,
+        List<int> argTypes,
+        out int outType
+    ) {
+        outType = this.Types.TypeError;
+        string name = this.Interner.Get(methodNameId);
+        int argc = argTypes != null ? argTypes.Count : 0;
+        SemaType rti = this.Types.GetType(recvType);
+
+        // 1. Array T[] built-in methods: AsSpan, AsReadOnlySpan, CopyTo, Clone.
+        if (rti.Kind == TypeKind.Array) {
+            if (name == "AsSpan" && argc >= 0 && argc <= 2) {
+                if (this.AllIntArgs(argTypes, 0, argc)) {
+                    outType = this.Types.MakeSpanType(rti.ElemTypeId, false, this.Symbols);
+                    return true;
+                }
+            }
+            if (name == "AsReadOnlySpan" && argc >= 0 && argc <= 2) {
+                if (this.AllIntArgs(argTypes, 0, argc)) {
+                    outType = this.Types.MakeSpanType(rti.ElemTypeId, true, this.Symbols);
+                    return true;
+                }
+            }
+            if (name == "CopyTo" && (argc == 1 || argc == 2)) {
+                outType = this.Types.TypeVoid;
+                return true;
+            }
+            if (name == "Clone" && argc == 0) {
+                outType = recvType;
+                return true;
+            }
+        }
+
+        // 2. string.AsSpan(...) / string.AsReadOnlySpan(...) -> ReadOnlySpan<char>.
+        if (rti.Kind == TypeKind.String) {
+            if ((name == "AsSpan" || name == "AsReadOnlySpan") && argc >= 0 && argc <= 2) {
+                if (this.AllIntArgs(argTypes, 0, argc)) {
+                    outType = this.Types.MakeSpanType(this.Types.TypeChar, true, this.Symbols);
+                    return true;
+                }
+            }
+        }
+
+        // 3. Span<T> / ReadOnlySpan<T> built-in methods: Slice, CopyTo, TryCopyTo, ToArray, Fill, Clear.
+        int spanElem = 0;
+        bool spanRo = false;
+        if (this.Types.IsSpanType(recvType, out spanElem, out spanRo)) {
+            if (name == "Slice" && (argc == 1 || argc == 2) && this.AllIntArgs(argTypes, 0, argc)) {
+                outType = recvType;
+                return true;
+            }
+            if (name == "CopyTo" && argc == 1) {
+                outType = this.Types.TypeVoid;
+                return true;
+            }
+            if (name == "TryCopyTo" && argc == 1) {
+                outType = this.Types.TypeBool;
+                return true;
+            }
+            if (name == "ToArray" && argc == 0) {
+                outType = this.Types.MakeArray(spanElem, 1);
+                return true;
+            }
+            if (!spanRo && name == "Clear" && argc == 0) {
+                outType = this.Types.TypeVoid;
+                return true;
+            }
+            if (!spanRo && name == "Fill" && argc == 1 && this.Types.IsAssignable(spanElem, argTypes[0], this.Symbols)) {
+                outType = this.Types.TypeVoid;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private bool AllIntArgs(List<int> argTypes, int start, int count) {
+        if (argTypes == null) { return count == 0; }
+        for (int i = start; i < start + count; i = i + 1) {
+            if (i >= argTypes.Count) { return false; }
+            int a = this.Types.UnwrapRef(argTypes[i]);
+            if (!this.Types.IsError(a) && !this.Types.IsInteger(a)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private bool TryCheckPrimitiveMethodCall(
+        int recvType,
+        int recvNodeId,
+        int methodNameId,
+        List<int> argTypes,
+        out int outType
+    ) {
+        outType = this.Types.TypeError;
+        if (!this.IsPrimitiveBuiltinType(recvType)) { return false; }
+
+        string name = this.Interner.Get(methodNameId);
+        int argc = argTypes != null ? argTypes.Count : 0;
+        TypeKind pk = this.Types.GetType(recvType).Kind;
+
+        // Static primitive methods (`int.Parse`, `double.IsNaN`, `char.IsDigit`, `bool.TryParse`, etc.).
+        if (this.IsStaticTypeExpr(recvNodeId)) {
+            if (this.TryCheckPrimitiveStaticMethod(pk, recvType, name, argTypes, argc, out outType)) {
+                return true;
+            }
+        }
+
+        // Instance primitive methods (`ToString()`, `ToString(string)`, `CompareTo(self)`, `Equals(self)`, `GetHashCode()`).
+        if (name == "ToString") {
+            if (argc == 0) {
+                outType = this.Types.TypeString;
+                return true;
+            }
+            if (argc == 1) {
+                int a0 = this.Types.UnwrapRef(argTypes[0]);
+                if (this.Types.IsError(a0) || this.Types.IsAssignable(this.Types.TypeString, a0, this.Symbols)) {
+                    outType = this.Types.TypeString;
+                    return true;
+                }
+            }
+        }
+        if (name == "CompareTo" && argc == 1) {
+            int a0 = this.Types.UnwrapRef(argTypes[0]);
+            if (this.Types.IsError(a0) || this.Types.IsAssignable(recvType, a0, this.Symbols) || a0 == this.Types.TypeObject) {
+                outType = this.Types.TypeI32;
+                return true;
+            }
+        }
+        if (name == "Equals" && argc == 1) {
+            int a0 = this.Types.UnwrapRef(argTypes[0]);
+            if (this.Types.IsError(a0) || this.Types.IsAssignable(recvType, a0, this.Symbols) || a0 == this.Types.TypeObject) {
+                outType = this.Types.TypeBool;
+                return true;
+            }
+        }
+        if (name == "GetHashCode" && argc == 0) {
+            outType = this.Types.TypeI32;
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool TryCheckPrimitiveStaticMethod(
+        TypeKind pk,
+        int primTypeId,
+        string name,
+        List<int> argTypes,
+        int argc,
+        out int outType
+    ) {
+        outType = this.Types.TypeError;
+
+        if (name == "Parse" && argc == 1) {
+            int a0 = this.Types.UnwrapRef(argTypes[0]);
+            if (this.Types.IsError(a0) || a0 == this.Types.TypeString) {
+                outType = primTypeId;
+                return true;
+            }
+        }
+        if (name == "TryParse" && argc == 2) {
+            int a0 = this.Types.UnwrapRef(argTypes[0]);
+            int a1 = this.Types.UnwrapRef(argTypes[1]);
+            if ((this.Types.IsError(a0) || a0 == this.Types.TypeString) &&
+                (this.Types.IsError(a1) || this.Types.IsAssignable(primTypeId, a1, this.Symbols))) {
+                outType = this.Types.TypeBool;
+                return true;
+            }
+        }
+
+        if ((pk == TypeKind.F32 || pk == TypeKind.F64) && argc == 1) {
+            if (name == "IsNaN" || name == "IsInfinity" || name == "IsPositiveInfinity" ||
+                name == "IsNegativeInfinity" || name == "IsFinite" || name == "IsNormal" || name == "IsSubnormal") {
+                int a0 = this.Types.UnwrapRef(argTypes[0]);
+                if (this.Types.IsError(a0) || this.Types.IsNumeric(a0)) {
+                    outType = this.Types.TypeBool;
+                    return true;
+                }
+            }
+        }
+
+        if (pk == TypeKind.Char && argc == 1) {
+            int a0 = this.Types.UnwrapRef(argTypes[0]);
+            bool validCharArg = this.Types.IsError(a0) || this.Types.IsInteger(a0);
+            if (!validCharArg) { return false; }
+            if (name == "IsDigit" || name == "IsLetter" || name == "IsWhiteSpace" ||
+                name == "IsLetterOrDigit" || name == "IsUpper" || name == "IsLower" ||
+                name == "IsPunctuation" || name == "IsControl" || name == "IsAscii" ||
+                name == "IsSymbol" || name == "IsSeparator" || name == "IsNumber") {
+                outType = this.Types.TypeBool;
+                return true;
+            }
+            if (name == "ToLower" || name == "ToUpper" || name == "ToLowerInvariant" || name == "ToUpperInvariant") {
+                outType = this.Types.TypeChar;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private bool TryCheckUniversalObjectMethodCall(
+        int recvType,
+        int recvNodeId,
+        int methodNameId,
+        List<int> argTypes,
+        out int outType
+    ) {
+        outType = this.Types.TypeError;
+        if (this.Types.IsError(recvType) || this.Types.IsVoid(recvType)) {
+            return false;
+        }
+        string name = this.Interner.Get(methodNameId);
+        int argc = argTypes != null ? argTypes.Count : 0;
+
+        if (recvType == this.Types.TypeObject && this.IsStaticTypeExpr(recvNodeId)) {
+            if ((name == "ReferenceEquals" || name == "Equals") && argc == 2) {
+                outType = this.Types.TypeBool;
+                return true;
+            }
+        }
+
+        // Universal System.Object reflection & object methods (GetField*, SetField*, Invoke*, HasMethod, HasField, etc.).
+        if (!this.IsStaticTypeExpr(recvNodeId)) {
+            int objSym = this.Symbols.LookupFullName(this.symSystemObject);
+            if (objSym > 0) {
+                int resolved = this.Symbols.ResolveOverload(objSym, methodNameId, argTypes, this.Types);
+                if (resolved > 0) {
+                    Symbol ms = this.Symbols.GetSymbol(resolved);
+                    SemaType fti = this.Types.GetType(ms.TypeId);
+                    outType = fti.Kind == TypeKind.Func ? fti.ElemTypeId : this.Types.TypeError;
+                    return true;
+                }
+            }
+        }
+
+        if (name == "ToString" && argc == 0) {
+            outType = this.Types.TypeString;
+            return true;
+        }
+        if (name == "GetHashCode" && argc == 0) {
+            outType = this.Types.TypeI32;
+            return true;
+        }
+        if (name == "Equals" && argc == 1) {
+            outType = this.Types.TypeBool;
+            return true;
+        }
+        if (name == "GetType" && argc == 0) {
+            outType = this.ResolveSystemTypeObj();
+            return true;
+        }
+
+        return false;
+    }
+
+    private int EnsureSyntheticStaticIntrinsicSym(int ownerSymId, int methodNameId, int retType, List<int> argTypes) {
+        int existing = this.Symbols.LookupMember(ownerSymId, methodNameId);
+        if (existing > 0) {
+            Symbol es = this.Symbols.GetSymbol(existing);
+            if (es.Kind == SymbolKind.Method) {
+                return existing;
+            }
+        }
+        Symbol owner = this.Symbols.GetSymbol(ownerSymId);
+        string ownerFull = owner.FullNameId > 0 ? this.Interner.Get(owner.FullNameId) : this.Interner.Get(owner.NameId);
+        int fullNameId = this.Interner.Intern(ownerFull + "." + this.Interner.Get(methodNameId));
+        Symbol ms = new Symbol(SymbolKind.Method, methodNameId, fullNameId, ownerSymId, -1);
+        ms.Flags = AstFlags.Public() | AstFlags.Static() | AstFlags.Extern();
+        ms.ExtraFlags = SymExtraFlags.IsIntrinsic();
+        ms.TypeId = this.Types.MakeFunc(retType, argTypes != null ? argTypes : new List<int>());
+        int symId = this.Symbols.AddSymbol(ms);
+        this.Symbols.AddMember(ownerSymId, symId);
+        return symId;
+    }
+
+    private bool TryCheckNativeStaticIntrinsicCall(
+        int callNodeId,
+        int memberNodeId,
+        int ownerSymId,
+        int methodNameId,
+        List<int> argTypes,
+        List<int> methodTypeArgs,
+        out int outType
+    ) {
+        outType = this.Types.TypeError;
+        if (ownerSymId <= 0) { return false; }
+        bool matched = this.ResolveNativeStaticIntrinsicReturnType(ownerSymId, methodNameId, argTypes, methodTypeArgs, out outType);
+        if (!matched) { return false; }
+        int symId = this.EnsureSyntheticStaticIntrinsicSym(ownerSymId, methodNameId, outType, argTypes);
+        this.RecordNode(callNodeId, outType, symId);
+        if (memberNodeId >= 0) {
+            this.RecordNode(memberNodeId, this.Symbols.GetSymbol(symId).TypeId, symId);
+        }
+        return true;
+    }
+
+    private bool ResolveNativeStaticIntrinsicReturnType(
+        int ownerSymId,
+        int methodNameId,
+        List<int> argTypes,
+        List<int> methodTypeArgs,
+        out int outType
+    ) {
+        outType = this.Types.TypeError;
+        if (ownerSymId <= 0) { return false; }
+        Symbol ownerSym = this.Symbols.GetSymbol(ownerSymId);
+        string ownerFull = ownerSym.FullNameId > 0 ? this.Interner.Get(ownerSym.FullNameId) : "";
+        string ownerShort = ownerSym.NameId > 0 ? this.Interner.Get(ownerSym.NameId) : "";
+        string name = this.Interner.Get(methodNameId);
+        int argc = argTypes != null ? argTypes.Count : 0;
+        int targc = methodTypeArgs != null ? methodTypeArgs.Count : 0;
+
+        // Compiler-native awaitable Gate.Park(long h, long ticket).
+        if ((ownerFull == "System.Threading.Gate" || ownerShort == "Gate") && name == "Park" && (argc == 1 || argc == 2)) {
+            outType = this.Types.MakeTask(this.Types.TypeVoid);
+            return true;
+        }
+
+        // Compiler-native async Socket reactor intrinsics (matches C builtin_api.c:795-801).
+        if (ownerShort == "Socket") {
+            if (name == "ReadReady" || name == "WriteReady" || name == "RecvOv" || name == "RecvToOv" || name == "AcceptOv" || name == "ResolveSockAddr") {
+                outType = this.Types.MakeTask(this.Types.TypeI32);
+                return true;
+            }
+            if (name == "ResolveAsync") {
+                outType = this.Types.MakeTask(this.Types.TypeString);
+                return true;
+            }
+        }
+
+        // Compiler-native System.Environment process-argument intrinsics (matches C builtin_api.c:192-196).
+        if (ownerFull == "System.Environment" || ownerShort == "Environment") {
+            if (name == "ArgCount" && argc == 0) {
+                outType = this.Types.TypeI32;
+                return true;
+            }
+            if (name == "ArgAt" && argc == 1) {
+                outType = this.Types.TypeString;
+                return true;
+            }
+            if (name == "ExeDir" && argc == 0) {
+                outType = this.Types.TypeString;
+                return true;
+            }
+        }
+
+        // System.NativeMemory compiler intrinsics (matches C builtin_api.c:210-249).
+        if (ownerFull == "System.NativeMemory" || ownerShort == "NativeMemory") {
+            if (name == "Load64" && argc == 2) {
+                outType = this.Types.TypeI64;
+                return true;
+            }
+            if (name == "Copy" && argc == 3) {
+                outType = this.Types.TypeVoid;
+                return true;
+            }
+            if (name == "Copy2D" && argc == 6) {
+                outType = this.Types.TypeVoid;
+                return true;
+            }
+            if (name == "Fill" && argc == 3) {
+                outType = this.Types.TypeVoid;
+                return true;
+            }
+            if (name == "Compare" && argc == 3) {
+                outType = this.Types.TypeI32;
+                return true;
+            }
+            if ((name == "Read" || name == "ReadUnaligned" || name == "StreamLoad") && argc == 1 && targc == 1) {
+                outType = methodTypeArgs[0];
+                return true;
+            }
+            if ((name == "Write" || name == "WriteUnaligned" || name == "StreamStore") && argc == 2 && targc == 1) {
+                outType = this.Types.TypeVoid;
+                return true;
+            }
+            if (name == "BitCast" && argc == 1 && targc == 2) {
+                outType = methodTypeArgs[1];
+                return true;
+            }
+            if (name == "AsRef" && argc == 1 && targc == 1) {
+                outType = this.Types.MakeRef(methodTypeArgs[0]);
+                return true;
+            }
+            if (name == "At" && argc == 2 && targc == 1) {
+                outType = this.Types.MakeRef(methodTypeArgs[0]);
+                return true;
+            }
+            if (name == "Add" && argc == 2 && targc == 1) {
+                outType = this.Types.TypeNInt;
+                return true;
+            }
+            if (name == "AsSpan" && argc == 2 && targc == 1) {
+                int spanSym = this.Symbols.LookupFullName(this.Interner.Intern("System.Span"));
+                outType = spanSym > 0 ? this.Types.MakeGenericInst(this.Symbols.GetSymbol(spanSym).TypeId, methodTypeArgs) : this.Types.TypeError;
+                return true;
+            }
+            if (name == "ZeroInit" && argc == 1) {
+                outType = this.Types.TypeVoid;
+                return true;
+            }
+            if (name == "ByteOffset" && argc == 2) {
+                outType = this.Types.TypeI64;
+                return true;
+            }
+            if ((name == "AddressOf" || name == "ReturnAddress" || name == "FrameAddress") && argc == 1) {
+                outType = this.Types.TypeNInt;
+                return true;
+            }
+            if ((name == "PrefetchRead" || name == "PrefetchWrite") && (argc == 1 || argc == 2)) {
+                outType = this.Types.TypeVoid;
+                return true;
+            }
+            if ((name == "ScanNotByte" || name == "ScanNotAnyOf" || name == "FindNotAnyOf") && argc == 4) {
+                outType = this.Types.TypeI64;
+                return true;
+            }
+            if (name == "IncludeBytes" && argc == 1) {
+                int spanSym = this.Symbols.LookupFullName(this.Interner.Intern("System.Span"));
+                List<int> byteArg = new List<int>();
+                byteArg.Add(this.Types.TypeU8);
+                outType = spanSym > 0 ? this.Types.MakeGenericInst(this.Symbols.GetSymbol(spanSym).TypeId, byteArg) : this.Types.MakeArray(this.Types.TypeU8, 1);
+                return true;
+            }
+            if (name == "InvokeVariadic" && argc >= 2) {
+                outType = targc > 0 ? methodTypeArgs[0] : this.Types.TypeNInt;
+                return true;
+            }
+            if (name == "InvokeVariadicVoid" && argc >= 2) {
+                outType = this.Types.TypeVoid;
+                return true;
+            }
+        }
+
+        // System.Convert compiler-native primitive conversion intrinsics (matches C builtin_api.c:142-150).
+        if (ownerFull == "System.Convert" || ownerShort == "Convert") {
+            if (name == "ToInt32" && argc == 1) { outType = this.Types.TypeI32; return true; }
+            if (name == "ToInt64" && argc == 1) { outType = this.Types.TypeI64; return true; }
+            if (name == "ToUInt32" && argc == 1) { outType = this.Types.TypeU32; return true; }
+            if (name == "ToUInt64" && argc == 1) { outType = this.Types.TypeU64; return true; }
+            if (name == "ToInt16" && argc == 1) { outType = this.Types.TypeI16; return true; }
+            if (name == "ToUInt16" && argc == 1) { outType = this.Types.TypeU16; return true; }
+            if (name == "ToByte" && argc == 1) { outType = this.Types.TypeU8; return true; }
+            if (name == "ToSByte" && argc == 1) { outType = this.Types.TypeI8; return true; }
+            if (name == "ToDouble" && argc == 1) { outType = this.Types.TypeF64; return true; }
+            if (name == "ToSingle" && argc == 1) { outType = this.Types.TypeF32; return true; }
+            if (name == "ToBoolean" && argc == 1) { outType = this.Types.TypeBool; return true; }
+            if (name == "ToChar" && argc == 1) { outType = this.Types.TypeChar; return true; }
+            if (name == "ToDecimal" && argc == 1) { outType = this.Types.TypeDecimal; return true; }
+            if (name == "ToString" && (argc == 1 || argc == 2)) { outType = this.Types.TypeString; return true; }
+            if (name == "FormatInt" && argc == 2) { outType = this.Types.TypeString; return true; }
+        }
+
+        return false;
+    }
+
+    private bool HasCallableMethodCandidate(int ownerSymId, int nameId) {
+        if (ownerSymId <= 0 || nameId <= 0) { return false; }
+        List<int> cands = this.Symbols.LookupMembers(ownerSymId, nameId);
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            Symbol ms = this.Symbols.GetSymbol(cands[i]);
+            if (ms.Kind == SymbolKind.Method || (ms.Kind == SymbolKind.EnumMember && this.Symbols.GetParamCount(cands[i]) > 0)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private List<int> CheckNewObjArgsWithExpected(int nodeId, int objType) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int typeSym = !this.Types.IsError(objType) ? this.Types.GetType(objType).SymId : 0;
+        if (typeSym <= 0 || n.ListLen == 0) {
+            return this.CheckArgListSimple(nodeId);
+        }
+        SemaType ti = this.Types.GetType(objType);
+        List<int> tpSyms = ti.Kind == TypeKind.GenericInst ? this.Symbols.GetTypeParamList(typeSym) : null;
+        List<int> tpArgs = ti.Kind == TypeKind.GenericInst ? this.Types.GetTypeArgs(objType) : null;
+
+        int singleCtor = 0;
+        int matchCount = 0;
+        int mCount = this.Symbols.GetMemberCount(typeSym);
+        for (int i = 0; i < mCount; i = i + 1) {
+            int mid = this.Symbols.GetMember(typeSym, i);
+            if (this.Symbols.GetSymbol(mid).Kind == SymbolKind.Ctor && this.Symbols.GetParamCount(mid) == n.ListLen) {
+                singleCtor = mid;
+                matchCount = matchCount + 1;
+            }
+        }
+
+        List<int> argTypes = new List<int>();
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int argNodeId = this.Arena.GetChild(nodeId, i);
+            int expectedArg = this.Types.TypeError;
+            if (matchCount == 1 && singleCtor > 0) {
+                Symbol ps = this.Symbols.GetSymbol(this.Symbols.GetParam(singleCtor, i));
+                expectedArg = this.Types.SubstituteType(ps.TypeId, tpSyms, tpArgs);
+            }
+            argTypes.Add(this.CheckExpr(argNodeId, expectedArg));
+        }
+        return argTypes;
+    }
+
+    private void CheckObjectInitializer(int initNodeId, int objType) {
+        if (initNodeId < 0) { return; }
+        AstNode initList = this.Arena.GetNode(initNodeId);
+        int ownerSym = !this.Types.IsError(objType) ? this.ResolveNominalOwnerSym(objType) : 0;
+        SemaType objTi = this.Types.GetType(objType);
+        List<int> tpSyms = (ownerSym > 0 && objTi.Kind == TypeKind.GenericInst) ? this.Symbols.GetTypeParamList(ownerSym) : null;
+        List<int> tpArgs = (ownerSym > 0 && objTi.Kind == TypeKind.GenericInst) ? this.Types.GetTypeArgs(objType) : null;
+
+        if (initList.Kind == AstKind.ArrayInit && ownerSym > 0) {
+            for (int i = 0; i < initList.ListLen; i = i + 1) {
+                int itemId = this.Arena.GetChild(initNodeId, i);
+                AstNode item = this.Arena.GetNode(itemId);
+                if (item.Kind == AstKind.Assign && item.Op == TokenKind.Eq &&
+                    item.A >= 0 && item.B >= 0 && this.Arena.GetNode(item.A).Kind == AstKind.Ident) {
+                    AstNode lhs = this.Arena.GetNode(item.A);
+                    int memSym = this.Symbols.LookupValueMember(ownerSym, lhs.NameId);
+                    if (memSym <= 0) { memSym = this.Symbols.LookupMember(ownerSym, lhs.NameId); }
+                    if (memSym > 0) {
+                        Symbol ms = this.Symbols.GetSymbol(memSym);
+                        int fType = ms.TypeId;
+                        if (tpSyms != null && tpArgs != null) {
+                            fType = this.Types.SubstituteType(fType, tpSyms, tpArgs);
+                        }
+                        this.RecordNode(item.A, fType, memSym);
+                        int valType = this.Types.UnwrapRef(this.CheckExpr(item.B, fType));
+                        if (!this.IsAssignableExpr(fType, item.B, valType)) {
+                            this.Diag.Error(
+                                "S0110",
+                                "cannot assign value of type '" + this.Types.FormatType(valType, this.Symbols, this.Interner) +
+                                "' to member '" + this.Interner.Get(lhs.NameId) + "' of type '" +
+                                this.Types.FormatType(fType, this.Symbols, this.Interner) + "'",
+                                item.Span
+                            );
+                        }
+                        this.RecordNode(itemId, fType, memSym);
+                        continue;
+                    }
+                }
+                this.CheckExpr(itemId, this.Types.TypeError);
+            }
+            this.RecordNode(initNodeId, objType, 0);
+            return;
+        }
+        this.CheckExpr(initNodeId, objType);
+    }
+}

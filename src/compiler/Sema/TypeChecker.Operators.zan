@@ -1,0 +1,256 @@
+// TypeChecker.Operators.zan - User-defined unary/binary/compound operators, callable op_call, and delegate +=/-=.
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Sema;
+
+public partial class TypeChecker {
+    private bool IsUserOperatorOwnerType(int typeId) {
+        if (typeId <= 0 || this.Types.IsError(typeId)) { return false; }
+        TypeKind k = this.Types.GetType(typeId).Kind;
+        return k == TypeKind.Class || k == TypeKind.Struct || k == TypeKind.Interface ||
+               k == TypeKind.Enum || k == TypeKind.GenericInst;
+    }
+
+    private void GetUnaryOpNames(TokenKind op, out int primaryId, out int legacyId) {
+        primaryId = this.Interner.Intern("op_" + TokenTable.KindName(op));
+        legacyId = 0;
+        switch (op) {
+            case TokenKind.Minus: legacyId = this.Interner.Intern("op_neg"); break;
+            case TokenKind.Tilde: legacyId = this.Interner.Intern("op_bitnot"); break;
+            case TokenKind.Bang: legacyId = this.Interner.Intern("op_not"); break;
+            default: break;
+        }
+    }
+
+    private void GetBinaryOpNames(TokenKind op, out int primaryId, out int legacyId) {
+        primaryId = this.Interner.Intern("op_" + TokenTable.KindName(op));
+        legacyId = 0;
+        switch (op) {
+            case TokenKind.Plus: legacyId = this.Interner.Intern("op_add"); break;
+            case TokenKind.Minus: legacyId = this.Interner.Intern("op_sub"); break;
+            case TokenKind.Star: legacyId = this.Interner.Intern("op_mul"); break;
+            case TokenKind.Slash: legacyId = this.Interner.Intern("op_div"); break;
+            case TokenKind.Percent: legacyId = this.Interner.Intern("op_mod"); break;
+            case TokenKind.EqEq: legacyId = this.Interner.Intern("op_eq"); break;
+            case TokenKind.BangEq: legacyId = this.Interner.Intern("op_ne"); break;
+            case TokenKind.Less: legacyId = this.Interner.Intern("op_lt"); break;
+            case TokenKind.LessEq: legacyId = this.Interner.Intern("op_le"); break;
+            case TokenKind.Greater: legacyId = this.Interner.Intern("op_gt"); break;
+            case TokenKind.GreaterEq: legacyId = this.Interner.Intern("op_ge"); break;
+            case TokenKind.Amp: legacyId = this.Interner.Intern("op_bitand"); break;
+            case TokenKind.Pipe: legacyId = this.Interner.Intern("op_bitor"); break;
+            case TokenKind.Caret: legacyId = this.Interner.Intern("op_bitxor"); break;
+            case TokenKind.LessLess: legacyId = this.Interner.Intern("op_shl"); break;
+            case TokenKind.GreaterGreater: legacyId = this.Interner.Intern("op_shr"); break;
+            default: break;
+        }
+    }
+
+    private TokenKind CompoundAssignToBinaryOp(TokenKind op) {
+        switch (op) {
+            case TokenKind.PlusEq: return TokenKind.Plus;
+            case TokenKind.MinusEq: return TokenKind.Minus;
+            case TokenKind.StarEq: return TokenKind.Star;
+            case TokenKind.SlashEq: return TokenKind.Slash;
+            case TokenKind.PercentEq: return TokenKind.Percent;
+            case TokenKind.AmpEq: return TokenKind.Amp;
+            case TokenKind.PipeEq: return TokenKind.Pipe;
+            case TokenKind.CaretEq: return TokenKind.Caret;
+            case TokenKind.LessLessEq: return TokenKind.LessLess;
+            case TokenKind.GreaterGreaterEq: return TokenKind.GreaterGreater;
+            case TokenKind.GreaterGreaterGreaterEq: return TokenKind.GreaterGreaterGreater;
+            default: return TokenKind.Invalid;
+        }
+    }
+
+    private bool TryResolveOpOnOwner(
+        int nodeId,
+        int ownerTypeId,
+        int primaryNameId,
+        int legacyNameId,
+        List<int> argTypes,
+        out int outRetType
+    ) {
+        outRetType = this.Types.TypeError;
+        if (!this.IsUserOperatorOwnerType(ownerTypeId)) { return false; }
+        int ownerSym = this.ResolveNominalOwnerSym(ownerTypeId);
+        if (ownerSym <= 0) { return false; }
+
+        SemaType oti = this.Types.GetType(ownerTypeId);
+        List<int> tpSyms = oti.Kind == TypeKind.GenericInst ? this.Symbols.GetTypeParamList(ownerSym) : null;
+        List<int> tpArgs = oti.Kind == TypeKind.GenericInst ? this.Types.GetTypeArgs(ownerTypeId) : null;
+
+        int resolved = 0;
+        if (primaryNameId > 0) {
+            resolved = this.Symbols.ResolveOverloadSubst(ownerSym, primaryNameId, argTypes, tpSyms, tpArgs, null, this.Types);
+        }
+        if (resolved <= 0 && legacyNameId > 0) {
+            resolved = this.Symbols.ResolveOverloadSubst(ownerSym, legacyNameId, argTypes, tpSyms, tpArgs, null, this.Types);
+        }
+        if (resolved <= 0) { return false; }
+
+        Symbol ms = this.Symbols.GetSymbol(resolved);
+        int funcType = this.Types.SubstituteType(ms.TypeId, tpSyms, tpArgs);
+        int retType = this.Types.GetType(funcType).Kind == TypeKind.Func
+            ? this.Types.GetType(funcType).ElemTypeId
+            : this.Types.TypeError;
+        this.RecordNode(nodeId, retType, resolved);
+        outRetType = retType;
+        return true;
+    }
+
+    private bool TryResolveUnaryOperator(int nodeId, TokenKind op, int operandType, out int outRetType) {
+        outRetType = this.Types.TypeError;
+        if (!this.IsUserOperatorOwnerType(operandType)) { return false; }
+        int primaryId = 0;
+        int legacyId = 0;
+        this.GetUnaryOpNames(op, out primaryId, out legacyId);
+        List<int> args = new List<int>();
+        args.Add(operandType);
+        return this.TryResolveOpOnOwner(nodeId, operandType, primaryId, legacyId, args, out outRetType);
+    }
+
+    private bool TryResolveBinaryOperator(int nodeId, TokenKind op, int lhsType, int rhsType, out int outRetType) {
+        outRetType = this.Types.TypeError;
+        if (!this.IsUserOperatorOwnerType(lhsType) && !this.IsUserOperatorOwnerType(rhsType)) {
+            return false;
+        }
+        int primaryId = 0;
+        int legacyId = 0;
+        this.GetBinaryOpNames(op, out primaryId, out legacyId);
+        List<int> args = new List<int>();
+        args.Add(lhsType);
+        args.Add(rhsType);
+
+        if (this.TryResolveOpOnOwner(nodeId, lhsType, primaryId, legacyId, args, out outRetType)) {
+            return true;
+        }
+        if (rhsType != lhsType && this.TryResolveOpOnOwner(nodeId, rhsType, primaryId, legacyId, args, out outRetType)) {
+            return true;
+        }
+        return false;
+    }
+
+    private bool TryCheckCallableOpCall(int callNodeId, int callableTypeId, out int outRetType) {
+        outRetType = this.Types.TypeError;
+        int unwrapped = this.Types.UnwrapRef(callableTypeId);
+        if (!this.IsUserOperatorOwnerType(unwrapped)) { return false; }
+        int ownerSym = this.ResolveNominalOwnerSym(unwrapped);
+        if (ownerSym <= 0) { return false; }
+
+        int opCallId = this.Interner.Intern("op_call");
+        int opParenId = this.Interner.Intern("op_(");
+        List<int> cands = this.Symbols.LookupMembers(ownerSym, opCallId);
+        int usedNameId = opCallId;
+        if (cands.Count == 0) {
+            cands = this.Symbols.LookupMembers(ownerSym, opParenId);
+            usedNameId = opParenId;
+        }
+        if (cands.Count == 0) { return false; }
+
+        List<int> argTypes = this.CheckArgListSimple(callNodeId);
+        SemaType ti = this.Types.GetType(unwrapped);
+        List<int> tpSyms = ti.Kind == TypeKind.GenericInst ? this.Symbols.GetTypeParamList(ownerSym) : null;
+        List<int> tpArgs = ti.Kind == TypeKind.GenericInst ? this.Types.GetTypeArgs(unwrapped) : null;
+
+        int resolved = this.Symbols.ResolveOpCallOverload(ownerSym, usedNameId, unwrapped, argTypes, tpSyms, tpArgs, this.Types);
+        if (resolved <= 0) {
+            AstNode callNode = this.Arena.GetNode(callNodeId);
+            this.Diag.Error(
+                "S0114",
+                "no matching 'op_call' overload on '" + this.Types.FormatType(unwrapped, this.Symbols, this.Interner) +
+                "' with " + Convert.ToString(argTypes.Count) + " argument(s)",
+                callNode.Span
+            );
+            outRetType = this.Types.TypeError;
+            return true;
+        }
+
+        Symbol ms = this.Symbols.GetSymbol(resolved);
+        int funcType = this.Types.SubstituteType(ms.TypeId, tpSyms, tpArgs);
+        int retType = this.Types.GetType(funcType).Kind == TypeKind.Func
+            ? this.Types.GetType(funcType).ElemTypeId
+            : this.Types.TypeError;
+        this.RecordNode(callNodeId, retType, resolved);
+        outRetType = retType;
+        return true;
+    }
+
+    private int InferCompoundAssignRhsExpectedType(TokenKind op, int lhsType) {
+        if (op == TokenKind.Eq || op == TokenKind.QuestionQuestionEq) { return lhsType; }
+        if ((op == TokenKind.PlusEq || op == TokenKind.MinusEq) && this.ExtractFuncSignatureType(lhsType) > 0) {
+            return lhsType;
+        }
+        TokenKind binOp = this.CompoundAssignToBinaryOp(op);
+        if (binOp == TokenKind.Invalid || !this.IsUserOperatorOwnerType(lhsType)) {
+            return lhsType;
+        }
+        int ownerSym = this.ResolveNominalOwnerSym(lhsType);
+        if (ownerSym <= 0) { return lhsType; }
+
+        int primaryId = 0;
+        int legacyId = 0;
+        this.GetBinaryOpNames(binOp, out primaryId, out legacyId);
+
+        SemaType oti = this.Types.GetType(lhsType);
+        List<int> tpSyms = oti.Kind == TypeKind.GenericInst ? this.Symbols.GetTypeParamList(ownerSym) : null;
+        List<int> tpArgs = oti.Kind == TypeKind.GenericInst ? this.Types.GetTypeArgs(lhsType) : null;
+
+        int inferred = this.FindBinaryOpSecondParamType(ownerSym, primaryId, tpSyms, tpArgs);
+        if (inferred > 0) { return inferred; }
+        inferred = this.FindBinaryOpSecondParamType(ownerSym, legacyId, tpSyms, tpArgs);
+        if (inferred > 0) { return inferred; }
+        return lhsType;
+    }
+
+    private int FindBinaryOpSecondParamType(int ownerSym, int opNameId, List<int> tpSyms, List<int> tpArgs) {
+        if (opNameId <= 0) { return 0; }
+        List<int> cands = this.Symbols.LookupMembers(ownerSym, opNameId);
+        int matchType = 0;
+        int matchCount = 0;
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            int mid = cands[i];
+            if (this.Symbols.GetSymbol(mid).Kind == SymbolKind.Method && this.Symbols.GetParamCount(mid) == 2) {
+                Symbol p1 = this.Symbols.GetSymbol(this.Symbols.GetParam(mid, 1));
+                matchType = this.Types.SubstituteType(p1.TypeId, tpSyms, tpArgs);
+                matchCount = matchCount + 1;
+            }
+        }
+        return matchCount == 1 ? matchType : 0;
+    }
+
+    private bool TryCheckCompoundAssignOperator(int nodeId, TokenKind op, int lhsType, int rhsType, int rhsNodeId) {
+        // Delegate / Func event subscription `del += handler`, `del -= handler`.
+        if ((op == TokenKind.PlusEq || op == TokenKind.MinusEq) && this.ExtractFuncSignatureType(lhsType) > 0) {
+            if (!this.IsAssignableExpr(lhsType, rhsNodeId, rhsType)) {
+                this.Diag.Error(
+                    "S0110",
+                    "cannot combine delegate of type '" + this.Types.FormatType(lhsType, this.Symbols, this.Interner) +
+                    "' with '" + this.Types.FormatType(rhsType, this.Symbols, this.Interner) + "'",
+                    this.Arena.GetNode(nodeId).Span
+                );
+            }
+            return true;
+        }
+
+        TokenKind binOp = this.CompoundAssignToBinaryOp(op);
+        if (binOp == TokenKind.Invalid) { return false; }
+
+        int opRet = this.Types.TypeError;
+        if (this.TryResolveBinaryOperator(nodeId, binOp, lhsType, rhsType, out opRet)) {
+            if (!this.Types.IsError(opRet) && !this.Types.IsAssignable(lhsType, opRet, this.Symbols)) {
+                this.Diag.Error(
+                    "S0110",
+                    "operator result type '" + this.Types.FormatType(opRet, this.Symbols, this.Interner) +
+                    "' is not assignable to '" + this.Types.FormatType(lhsType, this.Symbols, this.Interner) + "'",
+                    this.Arena.GetNode(nodeId).Span
+                );
+            }
+            return true;
+        }
+        return false;
+    }
+}

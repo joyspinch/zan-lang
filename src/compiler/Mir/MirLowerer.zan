@@ -30,6 +30,11 @@ public partial class MirLowerer {
     private Dictionary<string, int> genericFuncCache;
     private Dictionary<int, int> curCaptureOffsets;
     private Dictionary<int, int> curCaptureTypes;
+    private HashSet<int> curMutableCaptureSyms;
+    private Dictionary<int, int> curCellElemTypes;
+    private Dictionary<int, int> curCellLocalElems;
+    private Dictionary<int, bool> curCaptureIsCell;
+    private Dictionary<int, int> curExtraNameLocals;
 
     private Dictionary<int, int> symToLocal;
     private List<CleanupScope> scopes;
@@ -67,6 +72,11 @@ public partial class MirLowerer {
         this.genericFuncCache = new Dictionary<string, int>();
         this.curCaptureOffsets = new Dictionary<int, int>();
         this.curCaptureTypes = new Dictionary<int, int>();
+        this.curMutableCaptureSyms = null;
+        this.curCellElemTypes = new Dictionary<int, int>();
+        this.curCellLocalElems = new Dictionary<int, int>();
+        this.curCaptureIsCell = new Dictionary<int, bool>();
+        this.curExtraNameLocals = new Dictionary<int, int>();
         this.symToLocal = new Dictionary<int, int>();
         this.scopes = new List<CleanupScope>();
         this.jumpStack = new List<JumpTarget>();
@@ -92,6 +102,8 @@ public partial class MirLowerer {
 
     public MirModule LowerModule() {
         this.module = new MirModule(this.Sema.Types, this.Sema.Symbols, this.Interner, this.Target);
+        this.module.Arena = this.Arena;
+        this.module.Sema = this.Sema;
         this.pendingFuncs = new List<PendingFuncEntry>();
         this.genericFuncCache.Clear();
 
@@ -100,7 +112,9 @@ public partial class MirLowerer {
             Symbol s = this.Sema.Symbols.GetSymbol(sid);
             if (!s.IsValid()) { continue; }
 
-            if (s.Kind == SymbolKind.Field && s.IsStatic()) {
+            if (s.Kind == SymbolKind.Class && s.BaseSymId > 0 && this.Sema.Symbols.GetTypeParamCount(sid) == 0) {
+                MirGenericBuilder.EnsureClassSpecIfGenericBase(this.module, s.TypeId);
+            } else if (s.Kind == SymbolKind.Field && s.IsStatic()) {
                 if (!MirGenericBuilder.IsGenericTemplate(this.Sema.Symbols, sid, s.ParentSymId)) {
                     this.module.AddGlobalField(sid);
                 }
@@ -123,6 +137,7 @@ public partial class MirLowerer {
             this.LowerCallableBody(this.pendingFuncs[i]);
         }
 
+        this.EmitDecimalLinkMarkerIfNeeded();
         return this.module;
     }
 
@@ -173,6 +188,11 @@ public partial class MirLowerer {
         this.curThisCaptureOffset = -1;
         this.curCaptureOffsets.Clear();
         this.curCaptureTypes.Clear();
+        this.curMutableCaptureSyms = null;
+        this.curCellElemTypes.Clear();
+        this.curCellLocalElems.Clear();
+        this.curCaptureIsCell.Clear();
+        this.curExtraNameLocals.Clear();
         this.symToLocal.Clear();
         this.scopes.Clear();
         this.jumpStack.Clear();
@@ -202,6 +222,7 @@ public partial class MirLowerer {
         }
 
         // Declared formal parameters.
+        List<int> nonRefParamSyms = new List<int>();
         int pCount = this.Sema.Symbols.GetParamCount(entry.SymId);
         for (int i = 0; i < pCount; i = i + 1) {
             int pid = this.Sema.Symbols.GetParam(entry.SymId, i);
@@ -223,6 +244,7 @@ public partial class MirLowerer {
                 pSpan
             );
             this.symToLocal[pid] = lid;
+            if (!isRef) { nonRefParamSyms.Add(pid); }
         }
 
         // Property setter implicit `value` parameter.
@@ -233,6 +255,7 @@ public partial class MirLowerer {
             int valLid = fn.AddLocal(valName, propType, true, false, false, true, this.NeedsArcType(propType), declSpan);
             if (valSymId > 0) {
                 this.symToLocal[valSymId] = valLid;
+                nonRefParamSyms.Add(valSymId);
             }
         }
 
@@ -263,16 +286,29 @@ public partial class MirLowerer {
             }
         }
 
+        // Lift mutable captured parameters into heap cells (`T[1]`) for by-ref closure semantics.
+        this.curMutableCaptureSyms = MirCaptureAnalyzer.FindMutableCapturedSyms(
+            entry.BodyNodeId, nonRefParamSyms, this.Arena, this.Sema
+        );
+        this.LiftMutableCapturedParams(nonRefParamSyms, declSpan);
+
         // Constructor initializer chain and instance field initializers.
+        // C#/Zan spec: instance field initializers run BEFORE `: base(...)` / implicit `base()`,
+        // and are skipped on `: this(...)` because the delegated constructor runs them.
         if (sym.Kind == SymbolKind.Ctor) {
+            bool isThisChain = false;
+            if (entry.CtorChainNodeId >= 0) {
+                AstNode cn = this.Arena.GetNode(entry.CtorChainNodeId);
+                isThisChain = cn.Kind == AstKind.Call && cn.A >= 0 && this.Arena.GetNode(cn.A).Kind == AstKind.ThisExpr;
+            }
+            if (!isThisChain && !fn.IsStatic && fn.OwnerTypeSymId > 0) {
+                this.EmitInstanceFieldInitializers(fn.OwnerTypeSymId, declSpan);
+            }
             if (entry.CtorChainNodeId >= 0) {
                 this.LowerExpr(entry.CtorChainNodeId);
                 this.FlushStmtTemps(declSpan);
             } else if (!fn.IsStatic && fn.OwnerTypeSymId > 0) {
                 this.TryEmitImplicitBaseDefaultCtor(fn.OwnerTypeSymId, declSpan);
-            }
-            if (!fn.IsStatic && fn.OwnerTypeSymId > 0) {
-                this.EmitInstanceFieldInitializers(fn.OwnerTypeSymId, declSpan);
             }
         }
 
@@ -331,13 +367,22 @@ public partial class MirLowerer {
         if (this.curThisLocal < 0 || ownerTypeSymId <= 0) { return; }
         Symbol owner = this.Sema.Symbols.GetSymbol(ownerTypeSymId);
         if (owner.Kind != SymbolKind.Class || owner.BaseSymId <= 0) { return; }
+        int derivedType = this.curOwnerGenericTypeId > 0 ? this.curOwnerGenericTypeId : owner.TypeId;
+        int baseType = MirGenericBuilder.ResolveDirectBaseType(this.Arena, this.Sema, this.Interner, derivedType);
+        int baseGenType = (baseType > 0 && this.Sema.Types.GetType(baseType).Kind == TypeKind.GenericInst) ? baseType : 0;
         int baseCtor = this.Sema.Symbols.ResolveCtorOverload(owner.BaseSymId, new List<int>(), this.Sema.Types);
         if (baseCtor > 0) {
             List<int> args = new List<int>();
             args.Add(this.curThisLocal);
-            this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, baseCtor, args, false, false, -1, span);
+            if (baseGenType > 0) {
+                int specCtorFid = this.EnsureGenericFuncSpec(baseCtor, baseGenType, null);
+                int argStart = this.curFunc.AppendArgs(args);
+                this.Emit(MirInst.MakeCallDirectFunc(-1, this.Sema.Types.TypeVoid, specCtorFid, argStart, args.Count, span));
+            } else {
+                this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, baseCtor, args, false, false, -1, span);
+            }
         } else {
-            this.EmitInstanceFieldInitializers(owner.BaseSymId, span);
+            this.EmitDefaultCtorChain(this.curThisLocal, owner.BaseSymId, baseGenType, span);
         }
     }
 
@@ -481,6 +526,7 @@ public partial class MirLowerer {
     }
 
     private int PrepareReturnValue(int valLocal, int retTypeId, SourceSpan span) {
+        valLocal = this.BoxIfNeeded(valLocal, retTypeId, span);
         int retTmp = this.AllocTemp(retTypeId, span);
         this.Emit(MirInst.MakeCopy(retTmp, retTypeId, valLocal, span));
         if (this.NeedsArcType(retTypeId)) {
@@ -591,6 +637,9 @@ public partial class MirLowerer {
         bool isRef = (n.Flags & AstFlags.Ref()) != 0 || this.Sema.Types.GetType(varType).Kind == TypeKind.Ref;
         bool isWeak = (n.Flags & AstFlags.Weak()) != 0;
         bool isMut = (n.Flags & (AstFlags.Const() | AstFlags.Readonly())) == 0;
+        if (symId > 0 && !isRef && !isWeak && this.curMutableCaptureSyms != null && this.curMutableCaptureSyms.Contains(symId)) {
+            return this.LowerCellVarDecl(nodeId, symId, varType, n.NameId, n.B, n.Span);
+        }
         bool needsArc = !isRef && !isWeak && this.NeedsArcType(varType);
 
         int localId = this.curFunc.AddLocal(n.NameId, varType, false, false, isRef, isMut, needsArc, n.Span);
@@ -602,6 +651,7 @@ public partial class MirLowerer {
         if (n.B >= 0) {
             int initVal = this.LowerExpr(n.B);
             if (initVal >= 0) {
+                initVal = this.BoxIfNeeded(initVal, varType, n.Span);
                 if (isWeak) {
                     this.Emit(MirInst.MakeWeakCreate(localId, varType, initVal, n.Span));
                 } else {
@@ -794,6 +844,9 @@ public partial class MirLowerer {
 
         int iterExprLocal = this.LowerExpr(n.B);
         int iterType = this.GetNodeTypeSubst(n.B);
+        if (iterType <= 0 && iterExprLocal >= 0) {
+            iterType = this.curFunc.Locals[iterExprLocal].TypeId;
+        }
         int iterLocal = this.AllocTemp(iterType, n.Span);
         this.Emit(MirInst.MakeCopy(iterLocal, iterType, iterExprLocal, n.Span));
         if (this.NeedsArcType(iterType)) {
@@ -803,6 +856,9 @@ public partial class MirLowerer {
         this.FlushStmtTemps(n.Span);
 
         if (this.TryLowerForeachIndexable(nodeId, iterLocal, iterType)) {
+            return;
+        }
+        if (this.TryLowerForeachEnumerator(nodeId, iterLocal, iterType)) {
             return;
         }
 
@@ -1274,11 +1330,25 @@ public partial class MirLowerer {
         switch (n.Kind) {
             case AstKind.LitInt:
             case AstKind.LitChar: {
+                if ((n.Flags & TokenFlags.Decimal()) != 0 ||
+                    (this.Sema.Types.GetType(exprType).Kind == TypeKind.Decimal && n.NameId > 0)) {
+                    this.module.RegisterString(n.NameId);
+                    int dDst = this.AllocTemp(this.Sema.Types.TypeDecimal, n.Span);
+                    this.Emit(MirInst.MakeConstString(dDst, this.Sema.Types.TypeDecimal, n.NameId, n.Span));
+                    return dDst;
+                }
                 int dst = this.AllocTemp(exprType, n.Span);
                 this.Emit(MirInst.MakeConstInt(dst, exprType, n.IntVal, n.Span));
                 return dst;
             }
             case AstKind.LitFloat: {
+                if ((n.Flags & TokenFlags.Decimal()) != 0 ||
+                    (this.Sema.Types.GetType(exprType).Kind == TypeKind.Decimal && n.NameId > 0)) {
+                    this.module.RegisterString(n.NameId);
+                    int dDst = this.AllocTemp(this.Sema.Types.TypeDecimal, n.Span);
+                    this.Emit(MirInst.MakeConstString(dDst, this.Sema.Types.TypeDecimal, n.NameId, n.Span));
+                    return dDst;
+                }
                 int dst = this.AllocTemp(exprType, n.Span);
                 this.Emit(MirInst.MakeConstFloat(dst, exprType, n.FloatVal, n.Span));
                 return dst;
@@ -1332,8 +1402,18 @@ public partial class MirLowerer {
                 int src = this.LowerExpr(n.B);
                 int dst = this.AllocTemp(exprType, n.Span);
                 this.Emit(MirInst.MakeCast(dst, exprType, src, n.Span));
+                if (src >= 0 && this.Sema.Types.IsValueType(this.curFunc.Locals[src].TypeId)) {
+                    SemaType cdti = this.Sema.Types.GetType(exprType);
+                    if (cdti.Kind == TypeKind.Object || cdti.Kind == TypeKind.Interface || cdti.Kind == TypeKind.String) {
+                        this.TrackOwnedTemp(dst);
+                    }
+                }
                 return dst;
             }
+            case AstKind.SwitchExpr:
+                return this.LowerSwitchExpr(nodeId, exprType);
+            case AstKind.QueryExpr:
+                return this.LowerQueryExpr(nodeId, exprType);
             case AstKind.IsExpr:
                 return this.LowerIsExpr(nodeId);
             case AstKind.AsExpr: {
@@ -1382,7 +1462,7 @@ public partial class MirLowerer {
         AstNode n = this.Arena.GetNode(nodeId);
         int symId = this.Sema.GetNodeSymbol(nodeId);
         if (symId <= 0) {
-            return this.EmitDefaultValue(exprType, n.Span);
+            return this.ResolveUncheckedIdent(nodeId, exprType);
         }
 
         // Captured outer variable inside a lambda environment.
@@ -1395,11 +1475,20 @@ public partial class MirLowerer {
             }
             int dst = this.AllocTemp(capTy, n.Span);
             this.Emit(MirInst.MakeGetField(dst, capTy, this.curEnvLocal, 0, capOff, MirInstFlags.RawByteOffset(), n.Span));
+            bool capIsCell = false;
+            if (this.curCaptureIsCell.TryGetValue(symId, out capIsCell) && capIsCell) {
+                int cellElemTy = this.Sema.Types.GetType(capTy).ElemTypeId;
+                return this.ReadCellLocal(dst, cellElemTy > 0 ? cellElemTy : exprType, n.Span);
+            }
             return dst;
         }
 
         int mapped = -1;
         if (this.symToLocal.TryGetValue(symId, out mapped)) {
+            int cellElemTy = 0;
+            if (this.curCellElemTypes.TryGetValue(symId, out cellElemTy) && cellElemTy > 0) {
+                return this.ReadCellLocal(mapped, cellElemTy, n.Span);
+            }
             MirLocal loc = this.curFunc.Locals[mapped];
             if (loc.IsRef && this.Sema.Types.GetType(loc.TypeId).Kind == TypeKind.Ref) {
                 int valTy = this.Sema.Types.GetType(loc.TypeId).ElemTypeId;
@@ -1452,8 +1541,13 @@ public partial class MirLowerer {
     private void ResolveFieldAccessLayout(int ownerTypeId, int fieldSymId, ref int fieldIdx, ref int flags) {
         if (ownerTypeId <= 0 || fieldSymId <= 0) { return; }
         int unwrapped = this.Sema.Types.UnwrapRef(ownerTypeId);
-        if (this.Sema.Types.GetType(unwrapped).Kind != TypeKind.GenericInst) { return; }
-        MirGenericSpec spec = MirGenericBuilder.EnsureGenericSpec(this.module, unwrapped);
+        SemaType uti = this.Sema.Types.GetType(unwrapped);
+        MirGenericSpec spec = null;
+        if (uti.Kind == TypeKind.GenericInst) {
+            spec = MirGenericBuilder.EnsureGenericSpec(this.module, unwrapped);
+        } else if (uti.Kind == TypeKind.Class) {
+            spec = MirGenericBuilder.EnsureClassSpecIfGenericBase(this.module, unwrapped);
+        }
         if (spec != null) {
             int off = spec.GetFieldOffset(fieldSymId);
             if (off >= 0) {
@@ -1515,18 +1609,27 @@ public partial class MirLowerer {
 
         int lhs = this.LowerExpr(n.A);
         int rhs = this.LowerExpr(n.B);
+        int lhsType = lhs >= 0 ? this.curFunc.Locals[lhs].TypeId : this.GetNodeTypeSubst(n.A);
+        int rhsType = rhs >= 0 ? this.curFunc.Locals[rhs].TypeId : this.GetNodeTypeSubst(n.B);
+        if (this.Sema.GetNodeType(nodeId) <= 0 && !MirLowerer.IsComparisonOp(n.Op)) {
+            if (n.Op == TokenKind.Plus && (lhsType == this.Sema.Types.TypeString || rhsType == this.Sema.Types.TypeString)) {
+                exprType = this.Sema.Types.TypeString;
+            } else if (lhsType > 0) {
+                exprType = lhsType;
+            }
+        }
 
         // String concatenation via `+`.
         if (n.Op == TokenKind.Plus && exprType == this.Sema.Types.TypeString) {
-            int sLhs = this.EnsureStringLocal(lhs, this.GetNodeTypeSubst(n.A), n.Span);
-            int sRhs = this.EnsureStringLocal(rhs, this.GetNodeTypeSubst(n.B), n.Span);
+            int sLhs = this.EnsureStringLocal(lhs, lhsType, n.Span);
+            int sRhs = this.EnsureStringLocal(rhs, rhsType, n.Span);
             int dst = this.AllocTemp(this.Sema.Types.TypeString, n.Span);
             this.Emit(MirInst.MakeStrConcat(dst, this.Sema.Types.TypeString, sLhs, sRhs, n.Span));
             this.TrackOwnedTemp(dst);
             return dst;
         }
 
-        int opFlags = this.Sema.Types.IsUnsigned(this.GetNodeTypeSubst(n.A)) ? MirInstFlags.UnsignedOp() : MirInstFlags.None();
+        int opFlags = this.Sema.Types.IsUnsigned(lhsType) ? MirInstFlags.UnsignedOp() : MirInstFlags.None();
         if (MirLowerer.IsComparisonOp(n.Op)) {
             int dst = this.AllocTemp(this.Sema.Types.TypeBool, n.Span);
             this.Emit(MirInst.MakeCmp(dst, this.Sema.Types.TypeBool, n.Op, lhs, rhs, opFlags, n.Span));
@@ -1647,18 +1750,33 @@ public partial class MirLowerer {
         if (targetNodeId < 0 || valLocal < 0) { return; }
         AstNode target = this.Arena.GetNode(targetNodeId);
         valType = this.Sema.Types.UnwrapRef(valType);
+        valLocal = this.BoxIfNeeded(valLocal, valType, span);
         bool needsArc = this.NeedsArcType(valType);
 
         if (target.Kind == AstKind.Ident) {
             int symId = this.Sema.GetNodeSymbol(targetNodeId);
             int capOff = -1;
             if (symId > 0 && this.curEnvLocal >= 0 && this.curCaptureOffsets.TryGetValue(symId, out capOff)) {
+                bool capIsCell = false;
+                if (this.curCaptureIsCell.TryGetValue(symId, out capIsCell) && capIsCell) {
+                    int capTy = this.curCaptureTypes[symId];
+                    int cellLocal = this.AllocTemp(capTy, span);
+                    this.Emit(MirInst.MakeGetField(cellLocal, capTy, this.curEnvLocal, 0, capOff, MirInstFlags.RawByteOffset(), span));
+                    int cellElemTy = this.Sema.Types.GetType(capTy).ElemTypeId;
+                    this.WriteCellLocal(cellLocal, valLocal, cellElemTy > 0 ? cellElemTy : valType, span);
+                    return;
+                }
                 this.EmitArcFieldStore(this.curEnvLocal, valLocal, valType, 0, capOff, MirInstFlags.RawByteOffset(), span);
                 return;
             }
 
             int localId = -1;
             if (symId > 0 && this.symToLocal.TryGetValue(symId, out localId)) {
+                int cellElemTy = 0;
+                if (this.curCellElemTypes.TryGetValue(symId, out cellElemTy) && cellElemTy > 0) {
+                    this.WriteCellLocal(localId, valLocal, cellElemTy, span);
+                    return;
+                }
                 MirLocal loc = this.curFunc.Locals[localId];
                 if (loc.IsRef && this.Sema.Types.GetType(loc.TypeId).Kind == TypeKind.Ref) {
                     int elemTy = this.Sema.Types.GetType(loc.TypeId).ElemTypeId;
@@ -1707,7 +1825,7 @@ public partial class MirLowerer {
             int baseLoc = ms.IsValid() && ms.IsStatic() ? -1 : this.LowerStructReceiverArg(target.A, span);
             if (ms.IsValid() && ms.Kind == SymbolKind.Property) {
                 int rType = ms.IsStatic() ? 0 : this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(target.A));
-                int ownerGen = (rType > 0 && this.Sema.Types.GetType(rType).Kind == TypeKind.GenericInst) ? rType : 0;
+                int ownerGen = rType > 0 ? MirGenericBuilder.ResolveAncestorTypeForOwner(this.Arena, this.Sema, this.Interner, rType, ms.ParentSymId) : 0;
                 this.LowerPropertyWrite(memSymId, baseLoc, ownerGen, valLocal, valType, span);
                 return;
             }
@@ -1762,6 +1880,10 @@ public partial class MirLowerer {
 
     private int LowerTernary(int nodeId, int exprType) {
         AstNode n = this.Arena.GetNode(nodeId);
+        if (this.Sema.GetNodeType(nodeId) <= 0) {
+            int inferred = this.InferUncheckedExprType(n.B);
+            if (inferred > 0) { exprType = inferred; }
+        }
         int resLocal = this.AllocTemp(exprType, n.Span);
         bool needsArc = this.NeedsArcType(exprType);
 
@@ -1774,7 +1896,7 @@ public partial class MirLowerer {
 
         this.SwitchToBlock(thenBB);
         List<int> savedThen = this.SaveStmtTemps();
-        int tVal = this.LowerExpr(n.B);
+        int tVal = this.BoxIfNeeded(this.LowerExpr(n.B), exprType, n.Span);
         this.Emit(MirInst.MakeCopy(resLocal, exprType, tVal, n.Span));
         if (needsArc) {
             this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, n.Span));
@@ -1784,7 +1906,7 @@ public partial class MirLowerer {
 
         this.SwitchToBlock(elseBB);
         List<int> savedElse = this.SaveStmtTemps();
-        int eVal = this.LowerExpr(n.C);
+        int eVal = this.BoxIfNeeded(this.LowerExpr(n.C), exprType, n.Span);
         this.Emit(MirInst.MakeCopy(resLocal, exprType, eVal, n.Span));
         if (needsArc) {
             this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, n.Span));
@@ -1806,6 +1928,12 @@ public partial class MirLowerer {
             return this.LowerNullCondCall(nodeId, n.A, exprType);
         }
         int callSymId = this.Sema.GetNodeSymbol(nodeId);
+        if (callee.Kind == AstKind.MemberAccess) {
+            int specialRes = this.TryLowerSpecialMemberCall(nodeId, callee, callSymId, exprType);
+            if (specialRes >= 0) {
+                return specialRes;
+            }
+        }
 
         List<int> argLocals = new List<int>();
         List<int> actualArgTypes = new List<int>();
@@ -1822,11 +1950,16 @@ public partial class MirLowerer {
 
             if (callee.Kind == AstKind.MemberAccess) {
                 int recvType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(callee.A));
-                if (recvType > 0 && this.Sema.Types.GetType(recvType).Kind == TypeKind.GenericInst) {
-                    ownerGenericTypeId = recvType;
-                }
-            } else if (this.curOwnerGenericTypeId > 0 && cs.ParentSymId == this.curOwnerTypeSymId) {
-                ownerGenericTypeId = this.curOwnerGenericTypeId;
+                ownerGenericTypeId = MirGenericBuilder.ResolveAncestorTypeForOwner(
+                    this.Arena, this.Sema, this.Interner, recvType, cs.ParentSymId
+                );
+            } else if (this.curOwnerTypeSymId > 0) {
+                int curDerivedType = this.curOwnerGenericTypeId > 0
+                    ? this.curOwnerGenericTypeId
+                    : this.Sema.Symbols.GetSymbol(this.curOwnerTypeSymId).TypeId;
+                ownerGenericTypeId = MirGenericBuilder.ResolveAncestorTypeForOwner(
+                    this.Arena, this.Sema, this.Interner, curDerivedType, cs.ParentSymId
+                );
             }
 
             if (isInstance) {
@@ -1865,10 +1998,6 @@ public partial class MirLowerer {
         }
 
         int dst = -1;
-        if (exprType != this.Sema.Types.TypeVoid) {
-            dst = this.AllocTemp(exprType, n.Span);
-        }
-
         if (callSymId > 0) {
             Symbol callSym = this.Sema.Symbols.GetSymbol(callSymId);
             bool hasRecvArg = !callSym.IsStatic();
@@ -1879,12 +2008,27 @@ public partial class MirLowerer {
             if (needsMono) {
                 List<int> methodTypeArgs = this.ResolveCallMethodTypeArgs(n, callSymId, ownerGenericTypeId, actualArgTypes);
                 int specFid = this.EnsureGenericFuncSpec(callSymId, ownerGenericTypeId, methodTypeArgs);
+                if (specFid >= 0 && specFid < this.module.Funcs.Count) {
+                    int specRet = this.module.Funcs[specFid].ReturnTypeId;
+                    if (specRet > 0 && (exprType <= 0 || MirGenericBuilder.HasOpenTypeParam(this.Sema.Types, exprType))) {
+                        exprType = specRet;
+                    }
+                }
+                if (exprType != this.Sema.Types.TypeVoid) {
+                    dst = this.AllocTemp(exprType, n.Span);
+                }
                 int argStart = this.curFunc.AppendArgs(argLocals);
                 this.Emit(MirInst.MakeCallDirectFunc(dst, exprType, specFid, argStart, argLocals.Count, n.Span));
             } else {
+                if (exprType != this.Sema.Types.TypeVoid) {
+                    dst = this.AllocTemp(exprType, n.Span);
+                }
                 this.EmitCallOrInvoke(dst, exprType, callSymId, argLocals, isVirtual, isIfaceCall, vslot, n.Span);
             }
         } else {
+            if (exprType != this.Sema.Types.TypeVoid) {
+                dst = this.AllocTemp(exprType, n.Span);
+            }
             int argStart = this.curFunc.AppendArgs(argLocals);
             this.Emit(MirInst.MakeCallIndirect(dst, exprType, indirectCalleeLocal, argStart, argLocals.Count, n.Span));
         }
@@ -1945,7 +2089,7 @@ public partial class MirLowerer {
             if (ms.Kind == SymbolKind.Property) {
                 int pRecv = ms.IsStatic() ? -1 : this.LowerStructReceiverArg(n.A, n.Span);
                 int rType = ms.IsStatic() ? 0 : this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(n.A));
-                int ownerGen = (rType > 0 && this.Sema.Types.GetType(rType).Kind == TypeKind.GenericInst) ? rType : 0;
+                int ownerGen = rType > 0 ? MirGenericBuilder.ResolveAncestorTypeForOwner(this.Arena, this.Sema, this.Interner, rType, ms.ParentSymId) : 0;
                 return this.LowerPropertyRead(memSymId, pRecv, ownerGen, exprType, n.Span);
             }
             if (ms.IsStatic()) {
@@ -1963,15 +2107,25 @@ public partial class MirLowerer {
             return (ms.Flags & AstFlags.Weak()) != 0 ? this.EmitWeakUpgradeLocal(iDst, exprType, n.Span) : iDst;
         }
 
-        // Built-in ABI properties: Array.Length / String.Length / Nullable.HasValue / Value.
+        // Built-in ABI properties: Array.Length / String.Length / Nullable.HasValue / Value,
+        // plus unchecked member access fallback (for SwitchExpr / QueryExpr subexpressions).
         int targetLocal = this.LowerExpr(n.A);
         int targetType = this.GetNodeTypeSubst(n.A);
+        if (targetType <= 0 && targetLocal >= 0) {
+            targetType = this.curFunc.Locals[targetLocal].TypeId;
+        }
+        int uncheckedRes = this.TryLowerUncheckedMemberRead(nodeId, targetLocal, targetType, exprType);
+        if (uncheckedRes >= 0) {
+            return uncheckedRes;
+        }
         SemaType ti = this.Sema.Types.GetType(targetType);
         int flags = MirInstFlags.None();
         if (ti.Kind == TypeKind.Array) {
             flags = MirInstFlags.ArrayLength();
+            if (this.Sema.GetNodeType(nodeId) <= 0) { exprType = this.Sema.Types.TypeI32; }
         } else if (ti.Kind == TypeKind.String) {
             flags = MirInstFlags.StringLength();
+            if (this.Sema.GetNodeType(nodeId) <= 0) { exprType = this.Sema.Types.TypeI32; }
         } else if (ti.Kind == TypeKind.Nullable) {
             flags = exprType == this.Sema.Types.TypeBool ? MirInstFlags.NullableHasValue() : MirInstFlags.NullableValue();
         }
@@ -2061,7 +2215,7 @@ public partial class MirLowerer {
         this.TrackOwnedTemp(arrLocal);
 
         for (int i = 0; i < n.ListLen; i = i + 1) {
-            int elVal = this.LowerExpr(this.Arena.GetChild(nodeId, i));
+            int elVal = this.BoxIfNeeded(this.LowerExpr(this.Arena.GetChild(nodeId, i)), elemType, n.Span);
             int idxConst = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
             this.Emit(MirInst.MakeConstInt(idxConst, this.Sema.Types.TypeI32, (long)i, n.Span));
             if (this.NeedsArcType(elemType)) {
@@ -2086,7 +2240,7 @@ public partial class MirLowerer {
         this.TrackOwnedTemp(arrLocal);
 
         for (int i = 0; i < n.ListLen; i = i + 1) {
-            int elVal = this.LowerExpr(this.Arena.GetChild(nodeId, i));
+            int elVal = this.BoxIfNeeded(this.LowerExpr(this.Arena.GetChild(nodeId, i)), elemType, n.Span);
             int idxConst = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
             this.Emit(MirInst.MakeConstInt(idxConst, this.Sema.Types.TypeI32, (long)i, n.Span));
             if (this.NeedsArcType(elemType)) {

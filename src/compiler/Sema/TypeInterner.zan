@@ -33,6 +33,14 @@ public class TypeInterner {
     public int TypeObject;
     public int TypeNull;
 
+    // Cached nominal SymbolIds for System.Span<T>, System.ReadOnlySpan<T>, System.Binding<T> (set by Binder).
+    public int SpanSymId;
+    public int ReadOnlySpanSymId;
+    public int BindingSymId;
+    public int ImplicitOpNameId;
+    public int ExplicitOpNameId;
+    private bool checkingUserConv;
+
     private Dictionary<string, int> structuralCache;
 
     public TypeInterner() {
@@ -48,6 +56,12 @@ public class TypeInterner {
         this.Types = new List<SemaType>();
         this.TypeArgPool = new List<int>();
         this.PointerSize = ptrSize > 0 ? ptrSize : 8;
+        this.SpanSymId = 0;
+        this.ReadOnlySpanSymId = 0;
+        this.BindingSymId = 0;
+        this.ImplicitOpNameId = 0;
+        this.ExplicitOpNameId = 0;
+        this.checkingUserConv = false;
         this.structuralCache = new Dictionary<string, int>();
 
         int valUnm = TypeFlags.IsValueType() | TypeFlags.IsUnmanaged() | TypeFlags.LayoutComputed();
@@ -487,6 +501,36 @@ public class TypeInterner {
         return typeId;
     }
 
+    public bool IsSpanType(int typeId, out int elemTypeId, out bool isReadOnly) {
+        elemTypeId = this.TypeError;
+        isReadOnly = false;
+        SemaType ti = this.GetType(typeId);
+        if (ti.Kind == TypeKind.GenericInst && ti.ArgLen == 1) {
+            if (this.SpanSymId > 0 && ti.SymId == this.SpanSymId) {
+                elemTypeId = this.GetTypeArg(typeId, 0);
+                isReadOnly = false;
+                return true;
+            }
+            if (this.ReadOnlySpanSymId > 0 && ti.SymId == this.ReadOnlySpanSymId) {
+                elemTypeId = this.GetTypeArg(typeId, 0);
+                isReadOnly = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public int MakeSpanType(int elemTypeId, bool isReadOnly, SymbolTable symbols) {
+        int symId = isReadOnly ? this.ReadOnlySpanSymId : this.SpanSymId;
+        if (symId > 0 && symbols != null) {
+            int defTypeId = symbols.GetSymbol(symId).TypeId;
+            List<int> args = new List<int>();
+            args.Add(elemTypeId);
+            return this.MakeGenericInst(defTypeId, args);
+        }
+        return this.MakeArray(elemTypeId, 1);
+    }
+
     // ---- Numeric widening & promotion ----
 
     public bool CanImplicitWiden(int fromTypeId, int toTypeId) {
@@ -548,7 +592,7 @@ public class TypeInterner {
         if (k1 == TypeKind.F64 || k2 == TypeKind.F64) { return this.TypeF64; }
         if (k1 == TypeKind.F32 || k2 == TypeKind.F32) { return this.TypeF32; }
         if (k1 == TypeKind.U64 || k2 == TypeKind.U64) {
-            return (this.IsSigned(a) || this.IsSigned(b)) ? this.TypeI64 : this.TypeU64;
+            return this.TypeU64;
         }
         if (k1 == TypeKind.I64 || k2 == TypeKind.I64) { return this.TypeI64; }
         if (k1 == TypeKind.NUInt || k2 == TypeKind.NUInt) { return this.TypeNUInt; }
@@ -590,9 +634,18 @@ public class TypeInterner {
             return src.Kind != TypeKind.Void;
         }
 
-        // `null` is assignable to any reference type, Nullable<T>, or raw pointer.
+        // `null` is assignable to any reference type, Nullable<T>, raw pointer, or generic TypeParam.
         if (src.Kind == TypeKind.Null) {
-            return this.IsReferenceType(targetTypeId) || dst.Kind == TypeKind.Nullable || dst.Kind == TypeKind.Ptr;
+            return this.IsReferenceType(targetTypeId) || dst.Kind == TypeKind.Nullable ||
+                   dst.Kind == TypeKind.Ptr || dst.Kind == TypeKind.TypeParam;
+        }
+
+        // System.Binding<T> accepts T (or object) as an implicit binding conversion (matches C zanc0 checker_type.c:555).
+        if (dst.Kind == TypeKind.GenericInst && dst.ArgLen == 1 && this.BindingSymId > 0 && dst.SymId == this.BindingSymId) {
+            if (src.Kind == TypeKind.Object) { return true; }
+            if (this.IsAssignable(this.GetTypeArg(targetTypeId, 0), sourceTypeId, symbols)) {
+                return true;
+            }
         }
 
         // Nullable<T> target accepts T (or anything assignable to T).
@@ -613,11 +666,51 @@ public class TypeInterner {
             return true;
         }
 
-        // Pointer conversions: any T* -> void* or nint <-> T*.
+        // Integral-to-integral implicit conversion (matches C zanc0; literal range checks run in TypeChecker).
+        if (this.IsInteger(targetTypeId) && this.IsInteger(sourceTypeId)) {
+            if (src.Kind == TypeKind.NInt || src.Kind == TypeKind.NUInt) {
+                return dst.Kind == TypeKind.NInt || dst.Kind == TypeKind.NUInt ||
+                       dst.Kind == TypeKind.I64 || dst.Kind == TypeKind.U64;
+            }
+            return true;
+        }
+
+        // Span<T> / ReadOnlySpan<T> implicit conversions (Span<T> -> ReadOnlySpan<T>, T[] -> Span/ROSpan, string -> ROSpan<char/byte>).
+        int dstSpanElem = 0;
+        bool dstSpanRo = false;
+        if (this.IsSpanType(targetTypeId, out dstSpanElem, out dstSpanRo)) {
+            int srcSpanElem = 0;
+            bool srcSpanRo = false;
+            if (this.IsSpanType(sourceTypeId, out srcSpanElem, out srcSpanRo)) {
+                if (dstSpanRo || !srcSpanRo) {
+                    return dstSpanElem == srcSpanElem ||
+                           this.GetType(dstSpanElem).Kind == TypeKind.TypeParam ||
+                           this.GetType(srcSpanElem).Kind == TypeKind.TypeParam;
+                }
+                return false;
+            }
+            if (src.Kind == TypeKind.Array) {
+                return dstSpanElem == src.ElemTypeId ||
+                       this.GetType(dstSpanElem).Kind == TypeKind.TypeParam ||
+                       this.GetType(src.ElemTypeId).Kind == TypeKind.TypeParam;
+            }
+            if (dstSpanRo && src.Kind == TypeKind.String) {
+                return dstSpanElem == this.TypeChar || dstSpanElem == this.TypeU8;
+            }
+        }
+
+        // Byte/sbyte/char array buffer -> string implicit interop conversion (matches C zanc0 checker_type.c:663-664).
+        if (dst.Kind == TypeKind.String && src.Kind == TypeKind.Array) {
+            if (src.ElemTypeId == this.TypeU8 || src.ElemTypeId == this.TypeI8 || src.ElemTypeId == this.TypeChar) {
+                return true;
+            }
+        }
+
+        // Pointer conversions: any T* -> void* or nint <-> T* / string (raw UTF-8 char* ABI).
         if (dst.Kind == TypeKind.Ptr && src.Kind == TypeKind.Ptr) {
             return dst.ElemTypeId == this.TypeVoid || src.ElemTypeId == this.TypeVoid || dst.ElemTypeId == src.ElemTypeId;
         }
-        if ((dst.Kind == TypeKind.NInt || dst.Kind == TypeKind.NUInt) && src.Kind == TypeKind.Ptr) {
+        if ((dst.Kind == TypeKind.NInt || dst.Kind == TypeKind.NUInt) && (src.Kind == TypeKind.Ptr || src.Kind == TypeKind.String)) {
             return true;
         }
 
@@ -631,12 +724,26 @@ public class TypeInterner {
             return false;
         }
 
-        // Delegate <-> Func signature compatibility.
+        // Delegate <-> Func signature compatibility (including generic delegates like Action<T>, Func<T, R>).
         if (dst.Kind == TypeKind.Delegate && src.Kind == TypeKind.Func && symbols != null) {
             return this.IsFuncCompatibleWithDelegate(sourceTypeId, targetTypeId, symbols);
         }
         if (dst.Kind == TypeKind.Func && src.Kind == TypeKind.Delegate && symbols != null) {
             return this.IsFuncCompatibleWithDelegate(targetTypeId, sourceTypeId, symbols);
+        }
+        if (dst.Kind == TypeKind.GenericInst && src.Kind == TypeKind.Func && symbols != null) {
+            SemaType dstDef = this.GetType(dst.ElemTypeId);
+            if (dstDef.Kind == TypeKind.Delegate && dstDef.ElemTypeId > 0) {
+                int subSig = this.SubstituteType(dstDef.ElemTypeId, symbols.GetTypeParamList(dstDef.SymId), this.GetTypeArgs(targetTypeId));
+                return this.IsAssignable(subSig, sourceTypeId, symbols);
+            }
+        }
+        if (dst.Kind == TypeKind.Func && src.Kind == TypeKind.GenericInst && symbols != null) {
+            SemaType srcDef = this.GetType(src.ElemTypeId);
+            if (srcDef.Kind == TypeKind.Delegate && srcDef.ElemTypeId > 0) {
+                int subSig = this.SubstituteType(srcDef.ElemTypeId, symbols.GetTypeParamList(srcDef.SymId), this.GetTypeArgs(sourceTypeId));
+                return this.IsAssignable(targetTypeId, subSig, symbols);
+            }
         }
         if (dst.Kind == TypeKind.Func && src.Kind == TypeKind.Func) {
             if (dst.ArgLen != src.ArgLen) { return false; }
@@ -649,10 +756,13 @@ public class TypeInterner {
             return true;
         }
 
-        // Task<T> compatibility.
+        // Task<T> compatibility and raw Task -> long handle conversion (matches C zanc0 checker_type.c:638).
         if (dst.Kind == TypeKind.Task && src.Kind == TypeKind.Task) {
             if (dst.ElemTypeId == this.TypeVoid) { return true; }
             return this.IsAssignable(dst.ElemTypeId, src.ElemTypeId, symbols);
+        }
+        if (dst.Kind == TypeKind.I64 && src.Kind == TypeKind.Task) {
+            return true;
         }
 
         // TypeParam acts as open type during generic body checking.
@@ -674,21 +784,66 @@ public class TypeInterner {
             }
         }
 
-        // Nominal inheritance and interface implementation via SymbolTable.
+        // Nominal & generic inheritance and interface implementation via SymbolTable.
         if (symbols != null) {
             int dstSym = dst.SymId;
             int srcSym = src.SymId;
             if (dstSym > 0 && srcSym > 0) {
-                if (dstSym == srcSym) { return true; }
-                if (dst.Kind == TypeKind.Class && symbols.IsSubclassOf(srcSym, dstSym)) {
+                if (dstSym == srcSym) {
+                    if (dst.Kind != TypeKind.GenericInst || src.Kind != TypeKind.GenericInst) {
+                        return true;
+                    }
+                    return false;
+                }
+                TypeKind dstDefKind = dst.Kind == TypeKind.GenericInst ? this.GetType(dst.ElemTypeId).Kind : dst.Kind;
+                if (dstDefKind == TypeKind.Class && symbols.IsSubclassType(sourceTypeId, targetTypeId, this)) {
                     return true;
                 }
-                if (dst.Kind == TypeKind.Interface && symbols.ImplementsInterface(srcSym, dstSym, this)) {
+                if (dstDefKind == TypeKind.Interface && symbols.ImplementsInterfaceType(sourceTypeId, targetTypeId, this)) {
                     return true;
                 }
             }
+            // User-defined `public static implicit operator Dst(Src x)` conversion.
+            if (this.ImplicitOpNameId > 0 && this.HasUserConversion(targetTypeId, sourceTypeId, this.ImplicitOpNameId, symbols)) {
+                return true;
+            }
         }
 
+        return false;
+    }
+
+    private bool HasUserConversion(int targetTypeId, int sourceTypeId, int opNameId, SymbolTable symbols) {
+        if (this.checkingUserConv || symbols == null || opNameId <= 0) { return false; }
+        this.checkingUserConv = true;
+        bool matched = this.CheckUserConversionOnType(sourceTypeId, targetTypeId, sourceTypeId, opNameId, symbols) ||
+                       this.CheckUserConversionOnType(targetTypeId, targetTypeId, sourceTypeId, opNameId, symbols);
+        this.checkingUserConv = false;
+        return matched;
+    }
+
+    private bool CheckUserConversionOnType(int ownerTypeId, int targetTypeId, int sourceTypeId, int opNameId, SymbolTable symbols) {
+        SemaType oti = this.GetType(ownerTypeId);
+        int ownerSym = oti.SymId;
+        if (ownerSym <= 0) { return false; }
+        List<int> tpSyms = oti.Kind == TypeKind.GenericInst ? symbols.GetTypeParamList(ownerSym) : null;
+        List<int> tpArgs = oti.Kind == TypeKind.GenericInst ? this.GetTypeArgs(ownerTypeId) : null;
+        int mCount = symbols.GetMemberCount(ownerSym);
+        for (int i = 0; i < mCount; i = i + 1) {
+            int mid = symbols.GetMember(ownerSym, i);
+            Symbol ms = symbols.GetSymbol(mid);
+            if (ms.Kind != SymbolKind.Method || !ms.IsStatic() || ms.NameId != opNameId) { continue; }
+            int fnTid = ms.TypeId;
+            if (tpSyms != null && tpArgs != null) {
+                fnTid = this.SubstituteType(fnTid, tpSyms, tpArgs);
+            }
+            SemaType fti = this.GetType(fnTid);
+            if (fti.Kind != TypeKind.Func || fti.ArgLen != 1) { continue; }
+            int pTid = this.GetTypeArg(fnTid, 0);
+            int rTid = fti.ElemTypeId;
+            if (this.IsAssignable(pTid, sourceTypeId, symbols) && this.IsAssignable(targetTypeId, rTid, symbols)) {
+                return true;
+            }
+        }
         return false;
     }
 
@@ -731,9 +886,26 @@ public class TypeInterner {
         if (f.Kind == TypeKind.Ptr && (t.Kind == TypeKind.Ptr || this.IsInteger(toTypeId))) { return true; }
         if (t.Kind == TypeKind.Ptr && (f.Kind == TypeKind.Ptr || this.IsInteger(fromTypeId))) { return true; }
 
+        // Explicit cast to/from native integer `nint`/`nuint` (matches C zanc0 checker_type.c:1111).
+        if (f.Kind == TypeKind.NInt || t.Kind == TypeKind.NInt ||
+            f.Kind == TypeKind.NUInt || t.Kind == TypeKind.NUInt) {
+            return true;
+        }
+
         // Array / String raw data pointer cast to native integer `(nint)arr` / `(nint)str`.
         if ((f.Kind == TypeKind.Array || f.Kind == TypeKind.String) &&
             (t.Kind == TypeKind.NInt || t.Kind == TypeKind.NUInt || t.Kind == TypeKind.Ptr)) {
+            return true;
+        }
+
+        // Explicit cast between delegate/func and native/64-bit integer or pointer (interop/COM).
+        bool fCall = f.Kind == TypeKind.Delegate || f.Kind == TypeKind.Func;
+        bool tCall = t.Kind == TypeKind.Delegate || t.Kind == TypeKind.Func;
+        bool fNativeAddr = f.Kind == TypeKind.NInt || f.Kind == TypeKind.NUInt ||
+                           f.Kind == TypeKind.I64 || f.Kind == TypeKind.U64 || f.Kind == TypeKind.Ptr;
+        bool tNativeAddr = t.Kind == TypeKind.NInt || t.Kind == TypeKind.NUInt ||
+                           t.Kind == TypeKind.I64 || t.Kind == TypeKind.U64 || t.Kind == TypeKind.Ptr;
+        if ((fCall && tNativeAddr) || (tCall && fNativeAddr)) {
             return true;
         }
 
@@ -744,6 +916,16 @@ public class TypeInterner {
         // Nullable explicit unwrap `(T)nullableVal`.
         if (f.Kind == TypeKind.Nullable && this.CanExplicitCast(f.ElemTypeId, toTypeId, symbols)) { return true; }
         if (t.Kind == TypeKind.Nullable && this.CanExplicitCast(fromTypeId, t.ElemTypeId, symbols)) { return true; }
+
+        // User-defined explicit or implicit conversion operators.
+        if (symbols != null) {
+            if (this.ExplicitOpNameId > 0 && this.HasUserConversion(toTypeId, fromTypeId, this.ExplicitOpNameId, symbols)) {
+                return true;
+            }
+            if (this.ImplicitOpNameId > 0 && this.HasUserConversion(toTypeId, fromTypeId, this.ImplicitOpNameId, symbols)) {
+                return true;
+            }
+        }
 
         return false;
     }

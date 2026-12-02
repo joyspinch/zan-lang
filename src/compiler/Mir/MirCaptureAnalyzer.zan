@@ -154,4 +154,149 @@ public class MirCaptureAnalyzer {
             }
         }
     }
+
+    // Pre-scans a function or lambda body to find outer local/parameter symbols that are
+    // BOTH captured by at least one nested lambda AND written to anywhere (outer or inner).
+    // Those symbols are lifted into single-element heap cells (`T[1]`) for C# by-ref capture semantics.
+    public static HashSet<int> FindMutableCapturedSyms(
+        int bodyNodeId,
+        List<int> nonRefParamSyms,
+        AstArena arena,
+        SemaResult sema
+    ) {
+        HashSet<int> result = new HashSet<int>();
+        if (bodyNodeId < 0 || arena == null || sema == null) {
+            return result;
+        }
+        HashSet<int> declared = new HashSet<int>();
+        if (nonRefParamSyms != null) {
+            for (int i = 0; i < nonRefParamSyms.Count; i = i + 1) {
+                if (nonRefParamSyms[i] > 0) {
+                    declared.Add(nonRefParamSyms[i]);
+                }
+            }
+        }
+        HashSet<int> captured = new HashSet<int>();
+        List<int> capturedOrder = new List<int>();
+        HashSet<int> mutated = new HashSet<int>();
+        MirCaptureAnalyzer.ScanBodyForCells(bodyNodeId, arena, sema, 0, declared, captured, capturedOrder, mutated);
+        for (int i = 0; i < capturedOrder.Count; i = i + 1) {
+            int sym = capturedOrder[i];
+            if (declared.Contains(sym) && mutated.Contains(sym)) {
+                result.Add(sym);
+            }
+        }
+        return result;
+    }
+
+    private static void ScanBodyForCells(
+        int nodeId,
+        AstArena arena,
+        SemaResult sema,
+        int lambdaDepth,
+        HashSet<int> declared,
+        HashSet<int> captured,
+        List<int> capturedOrder,
+        HashSet<int> mutated
+    ) {
+        if (nodeId < 0) { return; }
+        AstNode n = arena.GetNode(nodeId);
+
+        switch (n.Kind) {
+            case AstKind.VarDecl: {
+                if (lambdaDepth == 0) {
+                    int sym = sema.GetNodeSymbol(nodeId);
+                    if (sym > 0 && (n.Flags & AstFlags.Ref()) == 0 && (n.Flags & AstFlags.Weak()) == 0) {
+                        declared.Add(sym);
+                    }
+                }
+                MirCaptureAnalyzer.ScanBodyForCells(n.B, arena, sema, lambdaDepth, declared, captured, capturedOrder, mutated);
+                return;
+            }
+            case AstKind.ForeachStmt: {
+                if (lambdaDepth == 0) {
+                    int sym = sema.GetNodeSymbol(nodeId);
+                    if (sym > 0) { declared.Add(sym); }
+                }
+                MirCaptureAnalyzer.ScanBodyForCells(n.B, arena, sema, lambdaDepth, declared, captured, capturedOrder, mutated);
+                MirCaptureAnalyzer.ScanBodyForCells(n.C, arena, sema, lambdaDepth, declared, captured, capturedOrder, mutated);
+                return;
+            }
+            case AstKind.CatchClause: {
+                if (lambdaDepth == 0) {
+                    int sym = sema.GetNodeSymbol(nodeId);
+                    if (sym > 0) { declared.Add(sym); }
+                }
+                MirCaptureAnalyzer.ScanBodyForCells(n.B, arena, sema, lambdaDepth, declared, captured, capturedOrder, mutated);
+                MirCaptureAnalyzer.ScanBodyForCells(n.C, arena, sema, lambdaDepth, declared, captured, capturedOrder, mutated);
+                return;
+            }
+            case AstKind.IsExpr: {
+                if (lambdaDepth == 0) {
+                    int sym = sema.GetNodeSymbol(nodeId);
+                    if (sym > 0) { declared.Add(sym); }
+                }
+                MirCaptureAnalyzer.ScanBodyForCells(n.A, arena, sema, lambdaDepth, declared, captured, capturedOrder, mutated);
+                return;
+            }
+            case AstKind.LambdaExpr: {
+                MirCaptureAnalyzer.ScanBodyForCells(n.A, arena, sema, lambdaDepth + 1, declared, captured, capturedOrder, mutated);
+                return;
+            }
+            case AstKind.Ident: {
+                if (lambdaDepth > 0) {
+                    int sym = sema.GetNodeSymbol(nodeId);
+                    if (sym > 0 && captured.Add(sym)) {
+                        capturedOrder.Add(sym);
+                    }
+                }
+                return;
+            }
+            case AstKind.Assign: {
+                MirCaptureAnalyzer.MarkMutationTarget(n.A, arena, sema, mutated);
+                MirCaptureAnalyzer.ScanBodyForCells(n.A, arena, sema, lambdaDepth, declared, captured, capturedOrder, mutated);
+                MirCaptureAnalyzer.ScanBodyForCells(n.B, arena, sema, lambdaDepth, declared, captured, capturedOrder, mutated);
+                return;
+            }
+            case AstKind.Unary: {
+                if (n.Op == TokenKind.PlusPlus || n.Op == TokenKind.MinusMinus) {
+                    MirCaptureAnalyzer.MarkMutationTarget(n.A, arena, sema, mutated);
+                }
+                MirCaptureAnalyzer.ScanBodyForCells(n.A, arena, sema, lambdaDepth, declared, captured, capturedOrder, mutated);
+                return;
+            }
+            case AstKind.RefExpr: {
+                MirCaptureAnalyzer.MarkMutationTarget(n.A, arena, sema, mutated);
+                MirCaptureAnalyzer.ScanBodyForCells(n.A, arena, sema, lambdaDepth, declared, captured, capturedOrder, mutated);
+                return;
+            }
+            default: {
+                MirCaptureAnalyzer.ScanBodyForCells(n.A, arena, sema, lambdaDepth, declared, captured, capturedOrder, mutated);
+                MirCaptureAnalyzer.ScanBodyForCells(n.B, arena, sema, lambdaDepth, declared, captured, capturedOrder, mutated);
+                MirCaptureAnalyzer.ScanBodyForCells(n.C, arena, sema, lambdaDepth, declared, captured, capturedOrder, mutated);
+                MirCaptureAnalyzer.ScanBodyForCells(n.D, arena, sema, lambdaDepth, declared, captured, capturedOrder, mutated);
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    MirCaptureAnalyzer.ScanBodyForCells(arena.GetChild(nodeId, i), arena, sema, lambdaDepth, declared, captured, capturedOrder, mutated);
+                }
+                return;
+            }
+        }
+    }
+
+    private static void MarkMutationTarget(int lhsNodeId, AstArena arena, SemaResult sema, HashSet<int> mutated) {
+        if (lhsNodeId < 0) { return; }
+        AstNode ln = arena.GetNode(lhsNodeId);
+        if (ln.Kind == AstKind.Ident) {
+            int sym = sema.GetNodeSymbol(lhsNodeId);
+            if (sym > 0) { mutated.Add(sym); }
+            return;
+        }
+        // Writing to a field of a value-type struct local (`cell.Text = ...`) mutates the struct local itself.
+        if (ln.Kind == AstKind.MemberAccess && ln.A >= 0) {
+            int baseTid = sema.GetNodeType(ln.A);
+            if (baseTid > 0 && sema.Types.IsValueType(baseTid)) {
+                MirCaptureAnalyzer.MarkMutationTarget(ln.A, arena, sema, mutated);
+            }
+        }
+    }
 }

@@ -31,6 +31,16 @@ public class Binder {
     private int symEntryPoint;
     private int symTask;
     private int symNullable;
+    private int symSystemSpan;
+    private int symSystemReadOnlySpan;
+    private int symSystemBinding;
+    private int symDict;
+    private int symSystemDict;
+    private int symSystemColDict;
+    private int symSystemDictionary;
+    private int controlCatalogSymId;
+    private int controlCatalogCreateSymId;
+    private int controlCatalogKindsSymId;
 
     public Binder(AstArena arena, StringInterner interner, DiagEngine diag, TypeInterner types, SymbolTable symbols) {
         this.Arena = arena;
@@ -52,6 +62,20 @@ public class Binder {
         this.symEntryPoint = interner.Intern("EntryPoint");
         this.symTask = interner.Intern("Task");
         this.symNullable = interner.Intern("Nullable");
+        this.symSystemSpan = interner.Intern("System.Span");
+        this.symSystemReadOnlySpan = interner.Intern("System.ReadOnlySpan");
+        this.symSystemBinding = interner.Intern("System.Binding");
+        this.symDict = interner.Intern("Dict");
+        this.symSystemDict = interner.Intern("System.Dict");
+        this.symSystemColDict = interner.Intern("System.Collections.Generic.Dict");
+        this.symSystemDictionary = interner.Intern("System.Collections.Generic.Dictionary");
+        this.controlCatalogSymId = 0;
+        this.controlCatalogCreateSymId = 0;
+        this.controlCatalogKindsSymId = 0;
+
+        this.Symbols.BoundTypes = types;
+        this.Types.ImplicitOpNameId = interner.Intern("implicit");
+        this.Types.ExplicitOpNameId = interner.Intern("explicit");
     }
 
     public UnitContext GetUnitContextForSym(int symId) {
@@ -72,7 +96,49 @@ public class Binder {
         for (int i = 0; i < unitRoots.Count; i = i + 1) {
             this.CollectUnit(unitRoots[i]);
         }
+        this.SynthesizeControlCatalogStub();
         this.Symbols.FinalizeMembers();
+    }
+
+    // Matches C zanc0 main_synth.c:zan_synth_control_catalog: when Gui.ControlFactory is present,
+    // synthesize the compiler-generated control catalog symbol with static Create(string) and Kinds().
+    private void SynthesizeControlCatalogStub() {
+        int factorySym = this.Symbols.LookupFullName(this.Interner.Intern("Gui.ControlFactory"));
+        if (factorySym <= 0) { return; }
+        int catalogNameId = this.Interner.Intern("_" + "_ZanControlCatalog");
+        if (this.Symbols.LookupFullName(catalogNameId) > 0) { return; }
+
+        Symbol cls = new Symbol(SymbolKind.Class, catalogNameId, catalogNameId, 0, -1);
+        cls.Flags = AstFlags.Public();
+        int clsSymId = this.Symbols.AddSymbol(cls);
+        int clsTypeId = this.Types.AllocNominalType(TypeKind.Class, clsSymId);
+        cls = this.Symbols.GetSymbol(clsSymId);
+        cls.TypeId = clsTypeId;
+        this.Symbols.SetSymbol(clsSymId, cls);
+        this.controlCatalogSymId = clsSymId;
+
+        int createNameId = this.Interner.Intern("Create");
+        int createFullId = this.QualifyName(catalogNameId, createNameId);
+        Symbol createSym = new Symbol(SymbolKind.Method, createNameId, createFullId, clsSymId, -1);
+        createSym.Flags = AstFlags.Public() | AstFlags.Static();
+        int createId = this.Symbols.AddSymbol(createSym);
+        this.Symbols.AddMember(clsSymId, createId);
+        int kindParamNameId = this.Interner.Intern("kind");
+        Symbol kindParam = new Symbol(SymbolKind.Param, kindParamNameId, kindParamNameId, createId, -1);
+        kindParam.TypeId = this.Types.TypeString;
+        int kindParamId = this.Symbols.AddSymbol(kindParam);
+        List<int> createParams = new List<int>();
+        createParams.Add(kindParamId);
+        this.Symbols.SetParams(createId, createParams);
+        this.controlCatalogCreateSymId = createId;
+
+        int kindsNameId = this.Interner.Intern("Kinds");
+        int kindsFullId = this.QualifyName(catalogNameId, kindsNameId);
+        Symbol kindsSym = new Symbol(SymbolKind.Method, kindsNameId, kindsFullId, clsSymId, -1);
+        kindsSym.Flags = AstFlags.Public() | AstFlags.Static();
+        int kindsId = this.Symbols.AddSymbol(kindsSym);
+        this.Symbols.AddMember(clsSymId, kindsId);
+        this.controlCatalogKindsSymId = kindsId;
     }
 
     private void CollectUnit(int unitNodeId) {
@@ -226,6 +292,14 @@ public class Binder {
             this.SymToUnitNode[symId] = unitNodeId;
         }
 
+        if (fullNameId == this.symSystemSpan) {
+            this.Types.SpanSymId = symId;
+        } else if (fullNameId == this.symSystemReadOnlySpan) {
+            this.Types.ReadOnlySpanSymId = symId;
+        } else if (fullNameId == this.symSystemBinding) {
+            this.Types.BindingSymId = symId;
+        }
+
         // Apply attributes from this declaration part.
         this.ApplyAttributes(n.C, symId);
 
@@ -262,6 +336,10 @@ public class Binder {
         this.SymToUnitNode[symId] = unitNodeId;
         this.ApplyAttributes(n.C, symId);
 
+        if (n.B >= 0) {
+            this.CollectTypeParams(n.B, symId, fullNameId, unitNodeId);
+        }
+
         long nextVal = 0L;
         for (int i = 0; i < n.ListLen; i = i + 1) {
             int emNodeId = this.Arena.GetChild(nodeId, i);
@@ -269,7 +347,7 @@ public class Binder {
             if (em.Kind != AstKind.EnumMember) { continue; }
             if (em.A >= 0) {
                 long explicitVal = 0L;
-                if (this.TryEvalConstInt(em.A, out explicitVal)) {
+                if (this.TryEvalConstInt(em.A, symId, out explicitVal)) {
                     nextVal = explicitVal;
                 }
             }
@@ -284,6 +362,9 @@ public class Binder {
             this.DeclNodeToSym[emNodeId] = emSymId;
             this.SymToUnitNode[emSymId] = unitNodeId;
             this.ApplyAttributes(em.C, emSymId);
+            if (em.ListLen > 0) {
+                this.CollectParamList(emNodeId, emSymId, unitNodeId);
+            }
             nextVal = nextVal + 1L;
         }
     }
@@ -407,6 +488,12 @@ public class Binder {
                     this.CollectTypeParams(m.C, id, full, unitNodeId);
                 }
                 this.CollectParamList(memNodeId, id, unitNodeId);
+                if (m.Kind == AstKind.MethodDecl && (m.Flags & AstFlags.Static()) != 0 && this.Symbols.GetParamCount(id) > 0) {
+                    Symbol p0 = this.Symbols.GetSymbol(this.Symbols.GetParam(id, 0));
+                    if ((p0.Flags & AstFlags.ThisParam()) != 0) {
+                        this.Symbols.RegisterExtensionMethod(m.NameId, id);
+                    }
+                }
                 return;
             }
             case AstKind.CtorDecl: {
@@ -468,6 +555,8 @@ public class Binder {
             Symbol s = this.Symbols.GetSymbol(symId);
 
             if (shortNameId == this.symIntrinsic) {
+                s.ExtraFlags = s.ExtraFlags | SymExtraFlags.IsIntrinsic();
+                this.Symbols.SetSymbol(symId, s);
                 int intrNameId = an.ListLen > 0 ? this.ExtractStringLitId(this.Arena.GetChild(aId, 0)) : s.FullNameId;
                 if (intrNameId > 0) {
                     this.Symbols.RegisterIntrinsic(intrNameId, symId);
@@ -538,8 +627,11 @@ public class Binder {
                 this.ResolveDelegateSignature(id);
             } else if (s.Kind == SymbolKind.Class || s.Kind == SymbolKind.Struct || s.Kind == SymbolKind.Interface) {
                 this.ResolveTypeMemberSignatures(id);
+            } else if (s.Kind == SymbolKind.Enum) {
+                this.ResolveEnumMemberSignatures(id);
             }
         }
+        this.ResolveControlCatalogSignatures();
 
         // Step 2d: Assign polymorphism flags and deterministic vtable slots.
         for (int id = 1; id < symCount; id = id + 1) {
@@ -685,6 +777,59 @@ public class Binder {
         this.Types.SetType(sym.TypeId, dti);
     }
 
+    private void ResolveEnumMemberSignatures(int enumSymId) {
+        Symbol enumSym = this.Symbols.GetSymbol(enumSymId);
+        int nsId = this.EnclosingNamespaceId(enumSymId);
+        int tpCount = this.Symbols.GetTypeParamCount(enumSymId);
+        int selfRetType = enumSym.TypeId;
+        if (tpCount > 0) {
+            List<int> tpTypes = new List<int>();
+            for (int t = 0; t < tpCount; t = t + 1) {
+                int tpSymId = this.Symbols.GetTypeParam(enumSymId, t);
+                tpTypes.Add(this.Symbols.GetSymbol(tpSymId).TypeId);
+            }
+            selfRetType = this.Types.MakeGenericInst(enumSym.TypeId, tpTypes);
+        }
+
+        int mCount = this.Symbols.GetMemberCount(enumSymId);
+        for (int i = 0; i < mCount; i = i + 1) {
+            int mid = this.Symbols.GetMember(enumSymId, i);
+            Symbol ms = this.Symbols.GetSymbol(mid);
+            if (ms.Kind != SymbolKind.EnumMember) { continue; }
+            if (this.Symbols.GetParamCount(mid) <= 0) { continue; }
+            UnitContext ctx = this.GetUnitContextForSym(mid);
+            List<int> paramTypes = this.ResolveCallableParams(mid, nsId, enumSymId, 0, ctx);
+            ms = this.Symbols.GetSymbol(mid);
+            ms.TypeId = this.Types.MakeFunc(selfRetType, paramTypes);
+            this.Symbols.SetSymbol(mid, ms);
+        }
+    }
+
+    private void ResolveControlCatalogSignatures() {
+        if (this.controlCatalogSymId <= 0) { return; }
+        int ctrlSym = this.Symbols.LookupFullName(this.Interner.Intern("Gui.Control"));
+        int ctrlType = ctrlSym > 0 ? this.Symbols.GetSymbol(ctrlSym).TypeId : this.Types.TypeObject;
+        if (this.controlCatalogCreateSymId > 0) {
+            List<int> pTypes = new List<int>();
+            pTypes.Add(this.Types.TypeString);
+            Symbol cs = this.Symbols.GetSymbol(this.controlCatalogCreateSymId);
+            cs.TypeId = this.Types.MakeFunc(ctrlType, pTypes);
+            this.Symbols.SetSymbol(this.controlCatalogCreateSymId, cs);
+        }
+        if (this.controlCatalogKindsSymId > 0) {
+            int listSym = this.Symbols.LookupFullName(this.Interner.Intern("System.Collections.Generic.List"));
+            int listStrType = this.Types.TypeObject;
+            if (listSym > 0) {
+                List<int> tArgs = new List<int>();
+                tArgs.Add(this.Types.TypeString);
+                listStrType = this.Types.MakeGenericInst(this.Symbols.GetSymbol(listSym).TypeId, tArgs);
+            }
+            Symbol ks = this.Symbols.GetSymbol(this.controlCatalogKindsSymId);
+            ks.TypeId = this.Types.MakeFunc(listStrType, new List<int>());
+            this.Symbols.SetSymbol(this.controlCatalogKindsSymId, ks);
+        }
+    }
+
     private void ResolveTypeMemberSignatures(int typeSymId) {
         int nsId = this.EnclosingNamespaceId(typeSymId);
         int mCount = this.Symbols.GetMemberCount(typeSymId);
@@ -692,6 +837,7 @@ public class Binder {
         for (int i = 0; i < mCount; i = i + 1) {
             int mid = this.Symbols.GetMember(typeSymId, i);
             Symbol ms = this.Symbols.GetSymbol(mid);
+            if (ms.AstNodeId < 0) { continue; }
             UnitContext ctx = this.GetUnitContextForSym(mid);
             if (ctx == null) { ctx = this.GetUnitContextForSym(typeSymId); }
 
@@ -954,7 +1100,9 @@ public class Binder {
                 }
                 if (namedText == "Action" || namedText == "System.Action") {
                     int actSym = this.ResolveTypeName(tn.NameId, currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx);
-                    if (actSym <= 0) { return this.Types.MakeFunc(this.Types.TypeVoid, new List<int>()); }
+                    if (actSym <= 0 || this.Symbols.GetTypeParamCount(actSym) > 0) {
+                        return this.Types.MakeFunc(this.Types.TypeVoid, new List<int>());
+                    }
                 }
 
                 int symId = this.ResolveTypeName(tn.NameId, currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx);
@@ -962,7 +1110,9 @@ public class Binder {
                     return this.Symbols.GetSymbol(symId).TypeId;
                 }
                 string badTyName = this.Interner.Get(tn.NameId);
-                string sugTy = TypoSuggester.SuggestType(badTyName, this.Symbols, this.Interner, currentNamespaceId, unitCtx);
+                string sugTy = TypoSuggester.ShouldSuggest(this.Diag)
+                    ? TypoSuggester.SuggestType(badTyName, this.Symbols, this.Interner, currentNamespaceId, unitCtx)
+                    : "";
                 TypoSuggester.EmitErrorWithSuggestion(
                     this.Diag,
                     "S0010",
@@ -1000,7 +1150,9 @@ public class Binder {
                 int baseSym = this.ResolveTypeName(tn.NameId, currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx);
                 if (baseSym <= 0) {
                     string badGenName = this.Interner.Get(tn.NameId);
-                    string sugGen = TypoSuggester.SuggestType(badGenName, this.Symbols, this.Interner, currentNamespaceId, unitCtx);
+                    string sugGen = TypoSuggester.ShouldSuggest(this.Diag)
+                        ? TypoSuggester.SuggestType(badGenName, this.Symbols, this.Interner, currentNamespaceId, unitCtx)
+                        : "";
                     TypoSuggester.EmitErrorWithSuggestion(
                         this.Diag,
                         "S0010",
@@ -1080,10 +1232,12 @@ public class Binder {
             ownerDepth = ownerDepth + 1;
         }
 
-        // 3. Direct fully-qualified lookup.
-        int direct = this.Symbols.LookupFullName(nameId);
-        if (direct > 0 && this.Symbols.GetSymbol(direct).IsTypeSymbol()) {
-            return direct;
+        // 3. Direct fully-qualified lookup (only for qualified names containing `.`; unqualified global fallback runs at step 7 after current/using namespaces).
+        if (this.Interner.Get(nameId).Contains(".")) {
+            int direct = this.Symbols.LookupFullName(nameId);
+            if (direct > 0 && this.Symbols.GetSymbol(direct).IsTypeSymbol()) {
+                return direct;
+            }
         }
 
         // 4. Using alias lookup (`using Alias = Target;`).
@@ -1126,14 +1280,22 @@ public class Binder {
             }
         }
 
-        // 7. Global single-candidate fallback (for root-level types without namespace).
+        // 7. Global single-candidate fallback: prefer root-level type; else resolve unique unambiguous cross-namespace type.
         List<int> globals = null;
         if (this.Symbols.GlobalByName.TryGetValue(nameId, out globals) && globals != null) {
+            int uniqueTypeSym = 0;
+            int typeCount = 0;
             for (int i = 0; i < globals.Count; i = i + 1) {
                 Symbol gs = this.Symbols.GetSymbol(globals[i]);
-                if (gs.IsTypeSymbol() && gs.ParentSymId <= 0) {
+                if (!gs.IsTypeSymbol()) { continue; }
+                if (gs.ParentSymId <= 0) {
                     return globals[i];
                 }
+                uniqueTypeSym = globals[i];
+                typeCount = typeCount + 1;
+            }
+            if (typeCount == 1) {
+                return uniqueTypeSym;
             }
         }
 
@@ -1150,6 +1312,47 @@ public class Binder {
             }
         }
 
+        // 9. Canonical Dict<K,V> <-> Dictionary<K,V> unification (matches C zanc0 binder_sym.c:1047).
+        if (nameId == this.symDict || nameId == this.symSystemDict || nameId == this.symSystemColDict) {
+            int dictSym = this.Symbols.LookupFullName(this.symSystemDictionary);
+            if (dictSym > 0 && this.Symbols.GetSymbol(dictSym).IsTypeSymbol()) {
+                return dictSym;
+            }
+        }
+
+        return 0;
+    }
+
+    public int ResolveNamespaceName(int nameId, int currentNamespaceId, UnitContext unitCtx) {
+        if (nameId <= 0) { return 0; }
+        int direct = this.Symbols.LookupFullName(nameId);
+        if (direct > 0 && this.Symbols.GetSymbol(direct).Kind == SymbolKind.Namespace) {
+            return direct;
+        }
+        string nameText = this.Interner.Get(nameId);
+        if (currentNamespaceId > 0) {
+            string nsText = this.Interner.Get(currentNamespaceId);
+            while (nsText.Length > 0) {
+                int candId = this.Interner.Intern(nsText + "." + nameText);
+                int found = this.Symbols.LookupFullName(candId);
+                if (found > 0 && this.Symbols.GetSymbol(found).Kind == SymbolKind.Namespace) {
+                    return found;
+                }
+                int dot = Binder.LastDotIndex(nsText);
+                nsText = dot > 0 ? nsText.Substring(0, dot) : "";
+            }
+        }
+        if (unitCtx != null) {
+            for (int i = 0; i < unitCtx.UsingNamespaces.Count; i = i + 1) {
+                string uNs = this.Interner.Get(unitCtx.UsingNamespaces[i]);
+                if (uNs.Length == 0) { continue; }
+                int candId = this.Interner.Intern(uNs + "." + nameText);
+                int found = this.Symbols.LookupFullName(candId);
+                if (found > 0 && this.Symbols.GetSymbol(found).Kind == SymbolKind.Namespace) {
+                    return found;
+                }
+            }
+        }
         return 0;
     }
 
@@ -1259,6 +1462,10 @@ public class Binder {
     }
 
     private bool TryEvalConstInt(int exprNodeId, out long value) {
+        return this.TryEvalConstInt(exprNodeId, 0, out value);
+    }
+
+    private bool TryEvalConstInt(int exprNodeId, int enumSymId, out long value) {
         value = 0L;
         if (exprNodeId < 0) { return false; }
         AstNode n = this.Arena.GetNode(exprNodeId);
@@ -1266,9 +1473,19 @@ public class Binder {
             value = n.IntVal;
             return true;
         }
+        if (n.Kind == AstKind.Ident && enumSymId > 0 && n.NameId > 0) {
+            int memSym = this.Symbols.LookupDirectMember(enumSymId, n.NameId);
+            if (memSym > 0) {
+                Symbol ms = this.Symbols.GetSymbol(memSym);
+                if ((ms.ExtraFlags & SymExtraFlags.HasConstValue()) != 0) {
+                    value = ms.ConstValue;
+                    return true;
+                }
+            }
+        }
         if (n.Kind == AstKind.Unary && n.A >= 0) {
             long inner = 0L;
-            if (!this.TryEvalConstInt(n.A, out inner)) { return false; }
+            if (!this.TryEvalConstInt(n.A, enumSymId, out inner)) { return false; }
             if (n.Op == TokenKind.Minus) { value = -inner; return true; }
             if (n.Op == TokenKind.Plus) { value = inner; return true; }
             if (n.Op == TokenKind.Tilde) { value = ~inner; return true; }
@@ -1276,10 +1493,12 @@ public class Binder {
         if (n.Kind == AstKind.Binary && n.A >= 0 && n.B >= 0) {
             long l = 0L;
             long r = 0L;
-            if (!this.TryEvalConstInt(n.A, out l) || !this.TryEvalConstInt(n.B, out r)) { return false; }
+            if (!this.TryEvalConstInt(n.A, enumSymId, out l) || !this.TryEvalConstInt(n.B, enumSymId, out r)) { return false; }
             if (n.Op == TokenKind.Plus) { value = l + r; return true; }
             if (n.Op == TokenKind.Minus) { value = l - r; return true; }
             if (n.Op == TokenKind.Star) { value = l * r; return true; }
+            if (n.Op == TokenKind.Slash && r != 0L) { value = l / r; return true; }
+            if (n.Op == TokenKind.Percent && r != 0L) { value = l % r; return true; }
             if (n.Op == TokenKind.LessLess) { value = l << (int)r; return true; }
             if (n.Op == TokenKind.GreaterGreater) { value = l >> (int)r; return true; }
             if (n.Op == TokenKind.Pipe) { value = l | r; return true; }
