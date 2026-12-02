@@ -1,0 +1,467 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+
+namespace Zan.Compiler.Frontend;
+
+// Pattern matching, switch expressions, and LINQ query expressions for Parser.
+public partial class Parser {
+
+    // ---- Patterns (used by `case`, `switch` expressions, and `is`) ----
+
+    private int ParsePattern() {
+        return this.ParseOrPattern();
+    }
+
+    private int ParseOrPattern() {
+        int lhs = this.ParseAndPattern();
+        while (this.AtIdentText(this.symOr)) {
+            this.Advance();
+            int rhs = this.ParseAndPattern();
+            AstNode n = new AstNode(AstKind.PatternNode, SourceSpan.Merge(this.Arena.GetNode(lhs).Span, this.Arena.GetNode(rhs).Span));
+            n.NameId = this.symOr;
+            n.A = lhs;
+            n.B = rhs;
+            lhs = this.Arena.AllocNode(n);
+        }
+        return lhs;
+    }
+
+    private int ParseAndPattern() {
+        int lhs = this.ParseNotPattern();
+        while (this.AtIdentText(this.symAnd)) {
+            this.Advance();
+            int rhs = this.ParseNotPattern();
+            AstNode n = new AstNode(AstKind.PatternNode, SourceSpan.Merge(this.Arena.GetNode(lhs).Span, this.Arena.GetNode(rhs).Span));
+            n.NameId = this.symAnd;
+            n.A = lhs;
+            n.B = rhs;
+            lhs = this.Arena.AllocNode(n);
+        }
+        return lhs;
+    }
+
+    private int ParseNotPattern() {
+        if (this.At(TokenKind.KwNot)) {
+            SourceSpan start = this.Advance().Location;
+            int inner = this.ParseNotPattern();
+            AstNode n = new AstNode(AstKind.PatternNode, SourceSpan.Merge(start, this.Arena.GetNode(inner).Span));
+            n.Op = TokenKind.KwNot;
+            n.A = inner;
+            return this.Arena.AllocNode(n);
+        }
+        return this.ParsePrimaryPattern();
+    }
+
+    private int ParsePrimaryPattern() {
+        Token tok = this.Peek(0);
+        TokenKind k = tok.Kind;
+
+        // Discard `_`
+        if (this.AtIdentText(this.symDiscard)) {
+            this.Advance();
+            AstNode n = new AstNode(AstKind.PatternNode, tok.Location);
+            n.NameId = this.symDiscard;
+            return this.Arena.AllocNode(n);
+        }
+
+        // `var x` or `var (a, b)`
+        if (k == TokenKind.KwVar) {
+            this.Advance();
+            if (this.At(TokenKind.LParen)) {
+                return this.ParsePositionalPattern(tok.Location, -1);
+            }
+            int vName = this.ExpectIdentName("in var pattern");
+            AstNode vn = new AstNode(AstKind.PatternNode, SourceSpan.Merge(tok.Location, this.Previous().Location));
+            vn.Op = TokenKind.KwVar;
+            vn.NameId = vName;
+            return this.Arena.AllocNode(vn);
+        }
+
+        // Relational pattern: `< 0`, `<= 10`, `> 5`, `>= 1`
+        if (k == TokenKind.Less || k == TokenKind.LessEq || k == TokenKind.Greater || k == TokenKind.GreaterEq) {
+            this.Advance();
+            int val = this.ParsePrecedence(11);
+            AstNode rn = new AstNode(AstKind.PatternNode, SourceSpan.Merge(tok.Location, this.Arena.GetNode(val).Span));
+            rn.Op = k;
+            rn.A = val;
+            return this.Arena.AllocNode(rn);
+        }
+
+        // Positional / tuple pattern `(p1, p2)` or parenthesized pattern `(pat)`
+        if (k == TokenKind.LParen) {
+            return this.ParsePositionalPattern(tok.Location, -1);
+        }
+
+        // Property pattern `{ Prop: pat, ... } [name]`
+        if (k == TokenKind.LBrace) {
+            return this.ParsePropertyPattern(tok.Location, -1);
+        }
+
+        // ADT / positional variant pattern: `Variant(x, y)` or `Enum.Variant(var x)`
+        if (this.LooksLikeAdtPattern()) {
+            return this.ParseAdtPattern();
+        }
+
+        // Type pattern: `Type varName`, `Type { ... }`, `Type(...)`, `int n`
+        if (this.LooksLikeTypePattern()) {
+            int ty = this.ParseType();
+            if (this.At(TokenKind.LParen)) {
+                return this.ParsePositionalPattern(tok.Location, ty);
+            }
+            if (this.At(TokenKind.LBrace)) {
+                return this.ParsePropertyPattern(tok.Location, ty);
+            }
+            int bindName = 0;
+            if (this.CanBindPatternName()) {
+                bindName = this.Advance().TextId;
+            }
+            AstNode tn = new AstNode(AstKind.PatternNode, SourceSpan.Merge(tok.Location, this.Previous().Location));
+            tn.A = ty;
+            tn.NameId = bindName;
+            return this.Arena.AllocNode(tn);
+        }
+
+        // Fallback: constant / value expression (stopping before `=>`, `:`, `,`, `when`, `or`, `and`)
+        return this.ParsePrecedence(4);
+    }
+
+    private bool CanBindPatternName() {
+        Token t = this.Peek(0);
+        if (!TokenTable.IsContextualIdent(t.Kind)) { return false; }
+        if (t.Kind == TokenKind.KwWhen || t.Kind == TokenKind.KwNot) { return false; }
+        if (t.Kind == TokenKind.Ident && (t.TextId == this.symAnd || t.TextId == this.symOr)) {
+            return false;
+        }
+        return true;
+    }
+
+    private int ParsePositionalPattern(SourceSpan start, int typeNode) {
+        this.Expect(TokenKind.LParen, "for positional pattern");
+        List<int> items = new List<int>();
+        if (!this.At(TokenKind.RParen)) {
+            while (!this.At(TokenKind.Eof)) {
+                if (TokenTable.IsContextualIdent(this.Peek(0).Kind) && this.Peek(1).Kind == TokenKind.Colon) {
+                    this.Advance();
+                    this.Advance();
+                }
+                items.Add(this.ParsePattern());
+                if (!this.Match(TokenKind.Comma)) { break; }
+            }
+        }
+        this.Expect(TokenKind.RParen, "after positional pattern");
+        int subProp = this.At(TokenKind.LBrace) ? this.ParsePropertyPattern(this.Peek(0).Location, -1) : -1;
+        int bindName = 0;
+        if (this.CanBindPatternName()) {
+            bindName = this.Advance().TextId;
+        }
+        AstNode pn = new AstNode(AstKind.PatternNode, SourceSpan.Merge(start, this.Previous().Location));
+        pn.Op = TokenKind.LParen;
+        pn.A = typeNode;
+        pn.B = subProp;
+        pn.NameId = bindName;
+        return this.Arena.AllocNodeWithChildren(pn, items);
+    }
+
+    private int ParsePropertyPattern(SourceSpan start, int typeNode) {
+        this.Expect(TokenKind.LBrace, "for property pattern");
+        List<int> items = new List<int>();
+        while (!this.At(TokenKind.RBrace) && !this.At(TokenKind.Eof)) {
+            SourceSpan fStart = this.Peek(0).Location;
+            int fName = this.ParseQualifiedNameId();
+            this.Expect(TokenKind.Colon, "in property pattern");
+            int subPat = this.ParsePattern();
+            AstNode fp = new AstNode(AstKind.PatternNode, SourceSpan.Merge(fStart, this.Previous().Location));
+            fp.NameId = fName;
+            fp.A = subPat;
+            items.Add(this.Arena.AllocNode(fp));
+            if (!this.Match(TokenKind.Comma)) { break; }
+        }
+        this.Expect(TokenKind.RBrace, "after property pattern");
+        int bindName = 0;
+        if (this.CanBindPatternName()) {
+            bindName = this.Advance().TextId;
+        }
+        AstNode pn = new AstNode(AstKind.PatternNode, SourceSpan.Merge(start, this.Previous().Location));
+        pn.Op = TokenKind.LBrace;
+        pn.A = typeNode;
+        pn.NameId = bindName;
+        return this.Arena.AllocNodeWithChildren(pn, items);
+    }
+
+    private bool LooksLikeAdtPattern() {
+        int i = 0;
+        if (!TokenTable.IsContextualIdent(this.Peek(0).Kind)) { return false; }
+        i = 1;
+        while (this.Peek(i).Kind == TokenKind.Dot && TokenTable.IsContextualIdent(this.Peek(i + 1).Kind)) {
+            i = i + 2;
+        }
+        if (this.Peek(i).Kind == TokenKind.Less) {
+            int closeOff = this.ScanGenericCloseOffset(i);
+            if (closeOff < 0) { return false; }
+            i = closeOff;
+            if (this.Peek(i).Kind == TokenKind.Dot && TokenTable.IsContextualIdent(this.Peek(i + 1).Kind)) {
+                i = i + 2;
+            }
+        }
+        return this.Peek(i).Kind == TokenKind.LParen;
+    }
+
+    private int ParseAdtPattern() {
+        SourceSpan start = this.Peek(0).Location;
+        int varName = this.ParseQualifiedNameId();
+        if (this.At(TokenKind.Less)) {
+            int closeOff = this.ScanGenericCloseOffset(0);
+            if (closeOff > 0) {
+                this.Advance();
+                while (!this.AtTypeClose() && !this.At(TokenKind.Eof)) {
+                    this.ParseTypeArgOrConst();
+                    if (!this.Match(TokenKind.Comma)) { break; }
+                }
+                this.MatchTypeClose();
+                if (this.Match(TokenKind.Dot)) {
+                    int sub = this.ExpectIdentName("for enum variant");
+                    if (varName > 0 && sub > 0) {
+                        varName = this.Interner.Intern(this.Interner.Get(varName) + "." + this.Interner.Get(sub));
+                    }
+                }
+            }
+        }
+        this.Expect(TokenKind.LParen, "for variant pattern bindings");
+        List<int> bindings = new List<int>();
+        if (!this.At(TokenKind.RParen)) {
+            while (!this.At(TokenKind.Eof)) {
+                bindings.Add(this.ParsePattern());
+                if (!this.Match(TokenKind.Comma)) { break; }
+            }
+        }
+        this.Expect(TokenKind.RParen, "after variant pattern bindings");
+        AstNode pn = new AstNode(AstKind.PatternNode, SourceSpan.Merge(start, this.Previous().Location));
+        pn.NameId = varName;
+        return this.Arena.AllocNodeWithChildren(pn, bindings);
+    }
+
+    private bool LooksLikeTypePattern() {
+        int i = 0;
+        TokenKind k0 = this.Peek(0).Kind;
+        bool isPrim = TokenTable.IsPrimitiveType(k0);
+        if (isPrim) {
+            i = 1;
+        } else if (k0 == TokenKind.Ident) {
+            i = 1;
+            while (this.Peek(i).Kind == TokenKind.Dot && this.Peek(i + 1).Kind == TokenKind.Ident) {
+                i = i + 2;
+            }
+        } else {
+            return false;
+        }
+
+        if (this.Peek(i).Kind == TokenKind.Less) {
+            int closeOff = this.ScanGenericCloseOffset(i);
+            if (closeOff < 0) { return false; }
+            i = closeOff;
+        }
+
+        while (true) {
+            TokenKind mk = this.Peek(i).Kind;
+            if (mk == TokenKind.Question || mk == TokenKind.Star) {
+                i = i + 1;
+            } else if (mk == TokenKind.LBracket) {
+                int j = i + 1;
+                while (this.Peek(j).Kind == TokenKind.Comma) { j = j + 1; }
+                if (this.Peek(j).Kind == TokenKind.RBracket) {
+                    i = j + 1;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        Token next = this.Peek(i);
+        if (next.Kind == TokenKind.LBrace || next.Kind == TokenKind.LParen) {
+            return true;
+        }
+        if (TokenTable.IsContextualIdent(next.Kind) && next.Kind != TokenKind.KwWhen &&
+            next.Kind != TokenKind.KwNot &&
+            !(next.Kind == TokenKind.Ident && (next.TextId == this.symAnd || next.TextId == this.symOr))) {
+            return true;
+        }
+        if (isPrim && (next.Kind == TokenKind.Colon || next.Kind == TokenKind.Arrow || next.Kind == TokenKind.KwWhen)) {
+            return true;
+        }
+        return false;
+    }
+
+    // ---- Switch Expression: `expr switch { pat [when cond] => result, ... }` ----
+
+    private int ParseSwitchExpr(int scrutinee) {
+        SourceSpan start = this.Arena.GetNode(scrutinee).Span;
+        this.Advance(); // 'switch'
+        List<int> arms = new List<int>();
+        if (this.Expect(TokenKind.LBrace, "for switch expression")) {
+            while (!this.At(TokenKind.RBrace) && !this.At(TokenKind.Eof)) {
+                int before = this.pos;
+                SourceSpan aStart = this.Peek(0).Location;
+                int pat = -1;
+                bool isDefault = false;
+                if (this.Match(TokenKind.KwDefault) || this.AtIdentText(this.symDiscard)) {
+                    if (this.Previous().Kind != TokenKind.KwDefault) { this.Advance(); }
+                    isDefault = true;
+                } else {
+                    pat = this.ParsePattern();
+                }
+                int guard = -1;
+                if (this.Match(TokenKind.KwWhen)) {
+                    guard = this.ParseExpr();
+                }
+                this.Expect(TokenKind.Arrow, "in switch expression arm");
+                int result = this.ParseExpr();
+                AstNode arm = new AstNode(AstKind.SwitchArm, SourceSpan.Merge(aStart, this.Previous().Location));
+                arm.A = pat;
+                arm.B = guard;
+                arm.C = result;
+                arm.IntVal = isDefault ? 1L : 0L;
+                arms.Add(this.Arena.AllocNode(arm));
+                if (!this.Match(TokenKind.Comma)) { break; }
+                if (this.pos == before) { this.Advance(); }
+            }
+            this.Expect(TokenKind.RBrace, "to close switch expression");
+        }
+        AstNode sw = new AstNode(AstKind.SwitchExpr, SourceSpan.Merge(start, this.Previous().Location));
+        sw.A = scrutinee;
+        return this.Arena.AllocNodeWithChildren(sw, arms);
+    }
+
+    // ---- LINQ Query Expressions: `from x in src [where|let|orderby|join]* [group|select]` ----
+
+    private bool LooksLikeQueryExpr() {
+        if (!this.AtIdentText(this.symFrom)) { return false; }
+        // `from x in ...`
+        if (TokenTable.IsContextualIdent(this.Peek(1).Kind) && this.Peek(2).Kind == TokenKind.KwIn) {
+            return true;
+        }
+        // `from Type x in ...`
+        int i = 1;
+        TokenKind k1 = this.Peek(i).Kind;
+        if (TokenTable.IsPrimitiveType(k1)) {
+            i = i + 1;
+        } else if (k1 == TokenKind.Ident) {
+            i = i + 1;
+            while (this.Peek(i).Kind == TokenKind.Dot && this.Peek(i + 1).Kind == TokenKind.Ident) {
+                i = i + 2;
+            }
+        } else {
+            return false;
+        }
+        if (this.Peek(i).Kind == TokenKind.Less) {
+            int closeOff = this.ScanGenericCloseOffset(i);
+            if (closeOff < 0) { return false; }
+            i = closeOff;
+        }
+        while (this.Peek(i).Kind == TokenKind.Question ||
+               (this.Peek(i).Kind == TokenKind.LBracket && this.Peek(i + 1).Kind == TokenKind.RBracket)) {
+            i = i + (this.Peek(i).Kind == TokenKind.Question ? 1 : 2);
+        }
+        return TokenTable.IsContextualIdent(this.Peek(i).Kind) && this.Peek(i + 1).Kind == TokenKind.KwIn;
+    }
+
+    private int ParseQueryExpr() {
+        SourceSpan start = this.Advance().Location; // 'from'
+        int varName = 0;
+        if (TokenTable.IsContextualIdent(this.Peek(0).Kind) && this.Peek(1).Kind == TokenKind.KwIn) {
+            varName = this.Advance().TextId;
+        } else {
+            this.ParseType();
+            varName = this.ExpectIdentName("in query from clause");
+        }
+        this.Expect(TokenKind.KwIn, "in query from clause");
+        int sourceExpr = this.ParseExpr();
+
+        List<int> clauses = new List<int>();
+        while (!this.At(TokenKind.Eof)) {
+            if (this.AtIdentText(this.symFrom)) {
+                this.Advance();
+                if (TokenTable.IsContextualIdent(this.Peek(0).Kind) && this.Peek(1).Kind == TokenKind.KwIn) {
+                    this.Advance();
+                } else {
+                    this.ParseType();
+                    this.ExpectIdentName("in query from clause");
+                }
+                this.Expect(TokenKind.KwIn, "in query from clause");
+                clauses.Add(this.ParseExpr());
+                continue;
+            }
+            if (this.Match(TokenKind.KwWhere)) {
+                clauses.Add(this.ParseExpr());
+                continue;
+            }
+            if (this.Match(TokenKind.KwLet)) {
+                this.ExpectIdentName("in query let clause");
+                this.Expect(TokenKind.Eq, "in query let clause");
+                clauses.Add(this.ParseExpr());
+                continue;
+            }
+            if (this.AtIdentText(this.symOrderby)) {
+                this.Advance();
+                while (!this.At(TokenKind.Eof)) {
+                    clauses.Add(this.ParseExpr());
+                    if (this.AtIdentText(this.symAscending) || this.AtIdentText(this.symDescending)) {
+                        this.Advance();
+                    }
+                    if (!this.Match(TokenKind.Comma)) { break; }
+                }
+                continue;
+            }
+            if (this.AtIdentText(this.symJoin)) {
+                this.Advance();
+                if (TokenTable.IsContextualIdent(this.Peek(0).Kind) && this.Peek(1).Kind == TokenKind.KwIn) {
+                    this.Advance();
+                } else {
+                    this.ParseType();
+                    this.ExpectIdentName("in query join clause");
+                }
+                this.Expect(TokenKind.KwIn, "in query join clause");
+                clauses.Add(this.ParseExpr());
+                if (this.AtIdentText(this.symOn)) { this.Advance(); }
+                clauses.Add(this.ParseExpr());
+                if (this.AtIdentText(this.symEquals)) { this.Advance(); }
+                clauses.Add(this.ParseExpr());
+                if (this.AtIdentText(this.symInto)) {
+                    this.Advance();
+                    this.ExpectIdentName("after 'into'");
+                }
+                continue;
+            }
+            if (this.AtIdentText(this.symGroup)) {
+                this.Advance();
+                clauses.Add(this.ParseExpr());
+                if (this.AtIdentText(this.symBy)) { this.Advance(); }
+                clauses.Add(this.ParseExpr());
+                if (this.AtIdentText(this.symInto)) {
+                    this.Advance();
+                    this.ExpectIdentName("after 'into'");
+                    continue;
+                }
+                break;
+            }
+            if (this.AtIdentText(this.symSelect)) {
+                this.Advance();
+                clauses.Add(this.ParseExpr());
+                if (this.AtIdentText(this.symInto)) {
+                    this.Advance();
+                    this.ExpectIdentName("after 'into'");
+                    continue;
+                }
+                break;
+            }
+            break;
+        }
+
+        AstNode q = new AstNode(AstKind.QueryExpr, SourceSpan.Merge(start, this.Previous().Location));
+        q.NameId = varName;
+        q.A = sourceExpr;
+        return this.Arena.AllocNodeWithChildren(q, clauses);
+    }
+}

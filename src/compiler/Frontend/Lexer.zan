@@ -11,13 +11,17 @@ internal struct InterpFrame {
     public int BracketDepth;
     public int TernaryDepth;
     public int IsVerbatim;
+    public int IsRaw;
+    public int RawStrip;
 
-    public InterpFrame(int isVerbatim) {
+    public InterpFrame(int isVerbatim, int isRaw, int rawStrip) {
         this.BraceDepth = 0;
         this.ParenDepth = 0;
         this.BracketDepth = 0;
         this.TernaryDepth = 0;
         this.IsVerbatim = isVerbatim;
+        this.IsRaw = isRaw;
+        this.RawStrip = rawStrip;
     }
 }
 
@@ -146,13 +150,13 @@ public class Lexer {
 
             int ch = this.PeekByte(0);
 
-            // Preprocessor directive at line start.
-            if (ch == 35 && this.atLineStart) {
+            // Preprocessor directive (anywhere outside strings/comments, matching Stage0 C).
+            if (ch == 35) {
                 this.HandlePreprocessorDirective();
                 continue;
             }
 
-            // Inside inactive #if branch: skip until next newline/directive.
+            // Inside inactive #if branch: skip until next newline or same-line directive.
             if (!this.IsPpActive()) {
                 this.SkipInactiveLine();
                 continue;
@@ -172,9 +176,26 @@ public class Lexer {
         return tokens;
     }
 
+    private bool IsPpConditionalAt(int idx) {
+        while (idx < this.len && ((this.src[idx] & 255) == 32 || (this.src[idx] & 255) == 9)) {
+            idx = idx + 1;
+        }
+        int ws = idx;
+        while (idx < this.len && Lexer.IsIdentPart(this.src[idx] & 255)) {
+            idx = idx + 1;
+        }
+        if (idx == ws) { return false; }
+        string w = this.src.Substring(ws, idx - ws);
+        return w == "endif" || w == "else" || w == "elif" || w == "if" || w == "ifdef" || w == "ifndef";
+    }
+
     private void SkipInactiveLine() {
         while (!this.AtEnd()) {
-            int ch = this.AdvanceByte();
+            int ch = this.PeekByte(0);
+            if (ch == 35 && this.IsPpConditionalAt(this.pos + 1)) {
+                return;
+            }
+            this.AdvanceByte();
             if (ch == 10) {
                 return;
             }
@@ -260,20 +281,30 @@ public class Lexer {
             bool cond = parentActive && this.EvalPpOr();
             int frame = (parentActive ? 1 : 0) | (cond ? 2 : 0) | (cond ? 4 : 0);
             this.condStack.Add(frame);
-            this.SkipToEol();
+            this.EndPpDirectiveLine(true);
+            return;
+        }
+        if (directive == "ifdef" || directive == "ifndef") {
+            bool parentActive = this.IsPpActive();
+            string sym = this.ReadPpIdent();
+            bool def = sym.Length > 0 && this.IsDefined(sym);
+            bool cond = parentActive && (directive == "ifdef" ? def : !def);
+            int frame = (parentActive ? 1 : 0) | (cond ? 2 : 0) | (cond ? 4 : 0);
+            this.condStack.Add(frame);
+            this.EndPpDirectiveLine(true);
             return;
         }
         if (directive == "elif") {
             if (this.condStack.Count == 0) {
                 this.diag.Error("L0011", "#elif without matching #if", this.MakeSpan(start, this.pos));
-                this.SkipToEol();
+                this.EndPpDirectiveLine(true);
                 return;
             }
             int idx = this.condStack.Count - 1;
             int frame = this.condStack[idx];
             if ((frame & 8) != 0) {
                 this.diag.Error("L0012", "#elif after #else", this.MakeSpan(start, this.pos));
-                this.SkipToEol();
+                this.EndPpDirectiveLine(true);
                 return;
             }
             bool parentActive = (frame & 1) != 0;
@@ -281,27 +312,27 @@ public class Lexer {
             bool cond = parentActive && !alreadyTaken && this.EvalPpOr();
             int nextFrame = (parentActive ? 1 : 0) | (cond ? 2 : 0) | ((alreadyTaken || cond) ? 4 : 0);
             this.condStack[idx] = nextFrame;
-            this.SkipToEol();
+            this.EndPpDirectiveLine(true);
             return;
         }
         if (directive == "else") {
             if (this.condStack.Count == 0) {
                 this.diag.Error("L0013", "#else without matching #if", this.MakeSpan(start, this.pos));
-                this.SkipToEol();
+                this.EndPpDirectiveLine(true);
                 return;
             }
             int idx = this.condStack.Count - 1;
             int frame = this.condStack[idx];
             if ((frame & 8) != 0) {
                 this.diag.Error("L0014", "duplicate #else directive", this.MakeSpan(start, this.pos));
-                this.SkipToEol();
+                this.EndPpDirectiveLine(true);
                 return;
             }
             bool parentActive = (frame & 1) != 0;
             bool alreadyTaken = (frame & 4) != 0;
             bool active = parentActive && !alreadyTaken;
             this.condStack[idx] = (parentActive ? 1 : 0) | (active ? 2 : 0) | 4 | 8;
-            this.SkipToEol();
+            this.EndPpDirectiveLine(true);
             return;
         }
         if (directive == "endif") {
@@ -310,7 +341,7 @@ public class Lexer {
             } else {
                 this.condStack.RemoveAt(this.condStack.Count - 1);
             }
-            this.SkipToEol();
+            this.EndPpDirectiveLine(true);
             return;
         }
         if (directive == "define") {
@@ -373,6 +404,38 @@ public class Lexer {
             int ch = this.AdvanceByte();
             if (ch == 10) { return; }
         }
+    }
+
+    private void EndPpDirectiveLine(bool honorConditional) {
+        if (!honorConditional) {
+            this.SkipToEol();
+            return;
+        }
+        int scan = this.pos;
+        while (scan < this.len && (this.src[scan] & 255) != 10) {
+            int c = this.src[scan] & 255;
+            if (c == 47 && scan + 1 < this.len && (this.src[scan + 1] & 255) == 47) {
+                break;
+            }
+            if (c == 47 && scan + 1 < this.len && (this.src[scan + 1] & 255) == 42) {
+                int end = scan + 2;
+                while (end + 1 < this.len && (this.src[end] & 255) != 10 &&
+                       !((this.src[end] & 255) == 42 && (this.src[end + 1] & 255) == 47)) {
+                    end = end + 1;
+                }
+                if (end + 1 < this.len && (this.src[end] & 255) == 42 && (this.src[end + 1] & 255) == 47) {
+                    scan = end + 2;
+                    continue;
+                }
+                break;
+            }
+            if (c == 35 && this.IsPpConditionalAt(scan + 1)) {
+                while (this.pos < scan) { this.AdvanceByte(); }
+                return;
+            }
+            scan = scan + 1;
+        }
+        this.SkipToEol();
     }
 
     private string ReadPpIdent() {
@@ -458,6 +521,20 @@ public class Lexer {
             string id = this.ReadPpIdent();
             if (id == "true") { return true; }
             if (id == "false") { return false; }
+            if (id == "defined") {
+                this.SkipPpSpaces();
+                bool hasParen = false;
+                if (this.PeekByte(0) == 40) {
+                    this.pos = this.pos + 1;
+                    hasParen = true;
+                }
+                string sym = this.ReadPpIdent();
+                if (hasParen) {
+                    this.SkipPpSpaces();
+                    if (this.PeekByte(0) == 41) { this.pos = this.pos + 1; }
+                }
+                return this.IsDefined(sym);
+            }
             return this.IsDefined(id);
         }
         if (Lexer.IsDigit(ch)) {
@@ -474,6 +551,15 @@ public class Lexer {
 
     private Token LexNextToken() {
         int ch = this.PeekByte(0);
+
+        // Interpolated raw strings: $"""...""", $@"""...""", @$"""..."""
+        if (ch == 36 && this.PeekByte(1) == 34 && this.PeekByte(2) == 34 && this.PeekByte(3) == 34) {
+            return this.LexInterpRawOpen(1);
+        }
+        if (((ch == 36 && this.PeekByte(1) == 64) || (ch == 64 && this.PeekByte(1) == 36)) &&
+            this.PeekByte(2) == 34 && this.PeekByte(3) == 34 && this.PeekByte(4) == 34) {
+            return this.LexInterpRawOpen(2);
+        }
 
         // Interpolated strings: $"...", $@"...", @$"..."
         if (ch == 36 && this.PeekByte(1) == 34) {
@@ -499,6 +585,11 @@ public class Lexer {
             }
             int tid = this.interner.Intern(this.src.Substring(idStart, this.pos - idStart));
             return Token.WithText(TokenKind.Ident, this.MakeSpan(start, this.pos), tid);
+        }
+
+        // Raw string literal: """..."""
+        if (ch == 34 && this.PeekByte(1) == 34 && this.PeekByte(2) == 34) {
+            return this.LexRawString();
         }
 
         // Normal string literal
@@ -570,25 +661,44 @@ public class Lexer {
             }
         }
 
-        // Fractional part: only consume '.' if followed by a digit (preserve 0..10 and 1.ToString())
-        if (this.PeekByte(0) == 46 && Lexer.IsDigit(this.PeekByte(1))) {
+        // Fractional part: keep 9.ToString() / 9.Format() / 0..10 as int,
+        // while allowing 9.5, 9., 9.e2, 9.e+2, 9.f, 9.d, 9.m (matching Stage0 C).
+        int afterDot = this.PeekByte(1);
+        int afterSuf = this.PeekByte(2);
+        bool dotMember = Lexer.IsIdentStart(afterDot);
+        if ((afterDot == 101 || afterDot == 69) &&
+            (Lexer.IsDigit(afterSuf) || afterSuf == 43 || afterSuf == 45)) {
+            dotMember = false;
+        }
+        if ((afterDot == 102 || afterDot == 70 || afterDot == 100 || afterDot == 68 ||
+             afterDot == 109 || afterDot == 77) &&
+            !Lexer.IsIdentPart(afterSuf)) {
+            dotMember = false;
+        }
+        if (this.PeekByte(0) == 46 && afterDot != 46 && !dotMember) {
             isFloat = true;
             clean.Append(".");
             this.AdvanceByte();
+            int fracDigits = 0;
             while (!this.AtEnd()) {
                 int c = this.PeekByte(0);
                 if (Lexer.IsDigit(c)) {
                     clean.Append(this.src.Substring(this.pos, 1));
                     this.AdvanceByte();
+                    fracDigits = fracDigits + 1;
                 } else if (c == 95) {
                     this.AdvanceByte();
                 } else {
                     break;
                 }
             }
+            if (fracDigits == 0) {
+                clean.Append("0");
+            }
         }
 
         // Exponent part
+        bool badFloat = false;
         int expCh = this.PeekByte(0);
         if (expCh == 101 || expCh == 69) {
             isFloat = true;
@@ -613,6 +723,7 @@ public class Lexer {
                 }
             }
             if (expDigits == 0) {
+                badFloat = true;
                 this.diag.Error("L0004", "invalid exponent in numeric literal", this.MakeSpan(start, this.pos));
             }
         }
@@ -630,7 +741,7 @@ public class Lexer {
             this.AdvanceByte();
             string numStr = clean.ToString();
             int tid = this.interner.Intern(numStr);
-            double dv = Convert.ToDouble(numStr);
+            double dv = badFloat ? 0.0 : Convert.ToDouble(numStr);
             return new Token(TokenKind.DecimalLit, this.MakeSpan(start, this.pos), tid, 0L, dv, TokenFlags.Decimal());
         } else if (!isFloat) {
             flags = flags | this.LexIntSuffix();
@@ -639,7 +750,7 @@ public class Lexer {
         string text = clean.ToString();
         int textId = this.interner.Intern(text);
         if (isFloat) {
-            double fval = Convert.ToDouble(text);
+            double fval = badFloat ? 0.0 : Convert.ToDouble(text);
             return new Token(TokenKind.FloatLit, this.MakeSpan(start, this.pos), textId, 0L, fval, flags);
         }
 
@@ -776,10 +887,48 @@ public class Lexer {
                 }
                 return val;
             }
+            case 85: {             // \UHHHHHHHH
+                int val = 0;
+                int count = 0;
+                while (count < 8 && !this.AtEnd() && Lexer.IsHexDigit(this.PeekByte(0))) {
+                    val = (val << 4) | Lexer.HexVal(this.AdvanceByte());
+                    count = count + 1;
+                }
+                if (count != 8) {
+                    this.diag.Error("L0003", "expected 8 hex digits after \\U", this.MakeSpan(escStart, this.pos));
+                }
+                return val;
+            }
             default:
                 this.diag.Error("L0003", "unrecognized escape sequence", this.MakeSpan(escStart, this.pos));
                 return c;
         }
+    }
+
+    private int ReadUtf8Codepoint() {
+        int b0 = this.AdvanceByte();
+        if (b0 < 128) {
+            return b0;
+        }
+        if ((b0 & 224) == 192 && !this.AtEnd() && (this.PeekByte(0) & 192) == 128) {
+            int b1 = this.AdvanceByte();
+            return ((b0 & 31) << 6) | (b1 & 63);
+        }
+        if ((b0 & 240) == 224 && this.pos + 1 < this.len &&
+            (this.PeekByte(0) & 192) == 128 && (this.PeekByte(1) & 192) == 128) {
+            int b1 = this.AdvanceByte();
+            int b2 = this.AdvanceByte();
+            return ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63);
+        }
+        if ((b0 & 248) == 240 && this.pos + 2 < this.len &&
+            (this.PeekByte(0) & 192) == 128 && (this.PeekByte(1) & 192) == 128 &&
+            (this.PeekByte(2) & 192) == 128) {
+            int b1 = this.AdvanceByte();
+            int b2 = this.AdvanceByte();
+            int b3 = this.AdvanceByte();
+            return ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63);
+        }
+        return b0;
     }
 
     private Token LexChar() {
@@ -799,7 +948,7 @@ public class Lexer {
             val = this.ReadEscapeSequence(escStart);
             flags = TokenFlags.HasEscapes();
         } else {
-            val = this.AdvanceByte();
+            val = this.ReadUtf8Codepoint();
         }
 
         if (this.PeekByte(0) == 39) {
@@ -901,6 +1050,226 @@ public class Lexer {
         return new Token(TokenKind.StringLit, this.MakeSpan(start, this.pos), errTid, 0L, 0.0, TokenFlags.Verbatim());
     }
 
+    // ---- Raw & Interpolated Raw strings ----
+
+    private Token LexRawString() {
+        int start = this.pos;
+        this.AdvanceByte();
+        this.AdvanceByte();
+        this.AdvanceByte();
+        StringBuilder sb = new StringBuilder();
+        int qrun = 0;
+        bool closed = false;
+        while (!this.AtEnd()) {
+            int c = this.PeekByte(0);
+            if (c == 34) {
+                qrun = qrun + 1;
+                this.AdvanceByte();
+                if (qrun >= 3) {
+                    while (!this.AtEnd() && this.PeekByte(0) == 34) {
+                        qrun = qrun + 1;
+                        this.AdvanceByte();
+                    }
+                    if (qrun > 3) {
+                        this.diag.Error("L0002", "too many closing quotes in raw string literal", this.MakeSpan(start, this.pos));
+                    }
+                    closed = true;
+                    break;
+                }
+                continue;
+            }
+            while (qrun > 0) {
+                sb.Append("\"");
+                qrun = qrun - 1;
+            }
+            int byteStart = this.pos;
+            this.AdvanceByte();
+            if (c != 13) {
+                sb.Append(this.src.Substring(byteStart, 1));
+            }
+        }
+        if (!closed) {
+            this.diag.Error("L0002", "unterminated raw string literal", this.MakeSpan(start, this.pos));
+        }
+        string raw = Lexer.StripRawIndent(sb.ToString());
+        int tid = this.interner.Intern(raw);
+        return new Token(TokenKind.StringLit, this.MakeSpan(start, this.pos), tid, 0L, 0.0, TokenFlags.Verbatim());
+    }
+
+    private static string StripRawIndent(string text) {
+        if (text.Length == 0 || (text[0] & 255) != 10) {
+            return text;
+        }
+        int bi = text.Length;
+        int end = bi;
+        while (end > 0 && ((text[end - 1] & 255) == 32 || (text[end - 1] & 255) == 9)) {
+            end = end - 1;
+        }
+        if (end > 0 && (text[end - 1] & 255) == 10) {
+            int strip = bi - end;
+            int contentEnd = end - 1;
+            if (contentEnd <= 1) { return ""; }
+            StringBuilder outSb = new StringBuilder();
+            int i = 1;
+            while (i < contentEnd) {
+                int lead = 0;
+                while (i + lead < contentEnd && lead < strip &&
+                       ((text[i + lead] & 255) == 32 || (text[i + lead] & 255) == 9)) {
+                    lead = lead + 1;
+                }
+                i = i + lead;
+                int lineStart = i;
+                while (i < contentEnd && (text[i] & 255) != 10) {
+                    i = i + 1;
+                }
+                if (i > lineStart) {
+                    outSb.Append(text.Substring(lineStart, i - lineStart));
+                }
+                if (i < contentEnd && (text[i] & 255) == 10) {
+                    outSb.Append("\n");
+                    i = i + 1;
+                }
+            }
+            return outSb.ToString();
+        }
+        int subLen = bi - 1;
+        if (subLen > 0 && (text[bi - 1] & 255) == 10) { subLen = subLen - 1; }
+        return text.Substring(1, subLen);
+    }
+
+    private int PrescanRawInterpStrip() {
+        int i = this.pos;
+        while (i < this.len) {
+            if ((this.src[i] & 255) != 34) {
+                i = i + 1;
+                continue;
+            }
+            int q = 0;
+            while (i + q < this.len && (this.src[i + q] & 255) == 34) {
+                q = q + 1;
+            }
+            if (q >= 3) {
+                int j = i;
+                while (j > 0 && (this.src[j - 1] & 255) != 10 &&
+                       ((this.src[j - 1] & 255) == 32 || (this.src[j - 1] & 255) == 9)) {
+                    j = j - 1;
+                }
+                if (j == 0 || (this.src[j - 1] & 255) == 10) {
+                    return i - j;
+                }
+                return 0;
+            }
+            i = i + q;
+        }
+        return 0;
+    }
+
+    private Token LexInterpRawOpen(int prefixLen) {
+        int start = this.pos;
+        for (int p = 0; p < prefixLen; p = p + 1) {
+            this.AdvanceByte();
+        }
+        this.AdvanceByte();
+        this.AdvanceByte();
+        this.AdvanceByte();
+        int strip = this.PrescanRawInterpStrip();
+        if (this.PeekByte(0) == 13 && this.PeekByte(1) == 10) {
+            this.AdvanceByte();
+        }
+        if (this.PeekByte(0) == 10) {
+            this.AdvanceByte();
+            int k = 0;
+            while (k < strip && (this.PeekByte(0) == 32 || this.PeekByte(0) == 9)) {
+                this.AdvanceByte();
+                k = k + 1;
+            }
+        }
+        return this.LexInterpRawChunk(start, true, strip);
+    }
+
+    private Token LexInterpRawChunk(int start, bool isStart, int strip) {
+        StringBuilder sb = new StringBuilder();
+        int flags = TokenFlags.Verbatim();
+        int qrun = 0;
+        bool hitHole = false;
+        bool closed = false;
+
+        while (!this.AtEnd()) {
+            int c = this.PeekByte(0);
+            if (c == 34) {
+                qrun = qrun + 1;
+                this.AdvanceByte();
+                if (qrun >= 3) {
+                    while (!this.AtEnd() && this.PeekByte(0) == 34) {
+                        qrun = qrun + 1;
+                        this.AdvanceByte();
+                    }
+                    if (qrun > 3) {
+                        this.diag.Error("L0002", "too many closing quotes in raw string literal", this.MakeSpan(start, this.pos));
+                    }
+                    closed = true;
+                    break;
+                }
+                continue;
+            }
+            while (qrun > 0) {
+                sb.Append("\"");
+                qrun = qrun - 1;
+            }
+            if ((c == 123 || c == 125) && this.PeekByte(1) == c) {
+                sb.Append(c == 123 ? "{" : "}");
+                this.AdvanceByte();
+                this.AdvanceByte();
+                continue;
+            }
+            if (c == 123) {
+                this.AdvanceByte();
+                hitHole = true;
+                break;
+            }
+            if (c == 13 && this.PeekByte(1) == 10) {
+                this.AdvanceByte();
+                continue;
+            }
+            if (c == 10 && strip > 0) {
+                sb.Append("\n");
+                this.AdvanceByte();
+                int k = 0;
+                while (k < strip && (this.PeekByte(0) == 32 || this.PeekByte(0) == 9)) {
+                    this.AdvanceByte();
+                    k = k + 1;
+                }
+                continue;
+            }
+            int byteStart = this.pos;
+            this.AdvanceByte();
+            sb.Append(this.src.Substring(byteStart, 1));
+        }
+
+        if (hitHole) {
+            if (isStart) {
+                this.interpStack.Add(new InterpFrame(0, 1, strip));
+            }
+            int tid = this.interner.Intern(sb.ToString());
+            TokenKind k = isStart ? TokenKind.InterpStart : TokenKind.InterpMid;
+            return new Token(k, this.MakeSpan(start, this.pos), tid, 0L, 0.0, flags);
+        }
+
+        if (!closed) {
+            this.diag.Error("L0002", "unterminated raw interpolated string literal", this.MakeSpan(start, this.pos));
+        }
+        string txt = sb.ToString();
+        if (txt.Length > 0 && (txt[txt.Length - 1] & 255) == 10) {
+            txt = txt.Substring(0, txt.Length - 1);
+        }
+        if (!isStart && this.interpStack.Count > 0) {
+            this.interpStack.RemoveAt(this.interpStack.Count - 1);
+        }
+        int endTid = this.interner.Intern(txt);
+        TokenKind endKind = isStart ? TokenKind.StringLit : TokenKind.InterpEnd;
+        return new Token(endKind, this.MakeSpan(start, this.pos), endTid, 0L, 0.0, flags);
+    }
+
     // ---- Interpolated strings ----
 
     private Token LexInterpolatedStart(bool isVerbatim) {
@@ -951,7 +1320,7 @@ public class Lexer {
                 if (this.pos > segStart) { sb.Append(this.src.Substring(segStart, this.pos - segStart)); }
                 this.AdvanceByte(); // consume '{'
                 if (isStart) {
-                    this.interpStack.Add(new InterpFrame(isVerbatim ? 1 : 0));
+                    this.interpStack.Add(new InterpFrame(isVerbatim ? 1 : 0, 0, 0));
                 }
                 int tid = this.interner.Intern(sb.ToString());
                 TokenKind k = isStart ? TokenKind.InterpStart : TokenKind.InterpMid;
@@ -1024,6 +1393,9 @@ public class Lexer {
                 frame.BracketDepth = 0;
                 frame.TernaryDepth = 0;
                 this.interpStack[topIdx] = frame;
+                if (frame.IsRaw != 0) {
+                    return this.LexInterpRawChunk(start, false, frame.RawStrip);
+                }
                 return this.LexInterpolatedChunk(start, false, frame.IsVerbatim != 0);
             }
             if (c0 == 40) { frame.ParenDepth = frame.ParenDepth + 1; this.interpStack[topIdx] = frame; }
