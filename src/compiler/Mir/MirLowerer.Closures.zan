@@ -389,12 +389,14 @@ public partial class MirLowerer {
         return dst;
     }
 
-    private int LowerMethodGroup(int methodSymId, int recvLocal, int delegateTypeId, SourceSpan span) {
+    private int LowerMethodGroup(int methodSymId, int recvLocal, int ownerGenericTypeId, int delegateTypeId, SourceSpan span) {
         Symbol ms = this.Sema.Symbols.GetSymbol(methodSymId);
-        // Static non-generic method groups lower directly to a bit0=0 function pointer
+        // Static non-generic-method groups lower directly to a bit0=0 function pointer
         // (zero heap allocation, exact pointer equality, C interop & Com delegate compatible).
         if (ms.IsStatic() && this.Sema.Symbols.GetTypeParamCount(methodSymId) == 0) {
-            int directFid = this.module.LookupFuncBySym(methodSymId);
+            int directFid = ownerGenericTypeId > 0
+                ? this.EnsureGenericFuncSpec(methodSymId, ownerGenericTypeId, null)
+                : this.module.LookupFuncBySym(methodSymId);
             if (directFid >= 0) {
                 MirClosureInfo directInfo = new MirClosureInfo(0, -1, delegateTypeId, 0);
                 directInfo.DirectFuncId = directFid;
@@ -405,8 +407,22 @@ public partial class MirLowerer {
             }
         }
 
+        List<int> ownerTpSyms = null;
+        List<int> ownerTpArgs = null;
+        if (ownerGenericTypeId > 0) {
+            SemaType ogti = this.Sema.Types.GetType(ownerGenericTypeId);
+            if (ogti.Kind == TypeKind.GenericInst && ogti.SymId > 0) {
+                ownerTpSyms = this.Sema.Symbols.GetTypeParamList(ogti.SymId);
+                ownerTpArgs = this.Sema.Types.GetTypeArgs(ownerGenericTypeId);
+            }
+        }
+
         SemaType fti = this.Sema.Types.GetType(ms.TypeId);
-        int retType = fti.Kind == TypeKind.Func ? this.SubstType(fti.ElemTypeId) : this.Sema.Types.TypeVoid;
+        int rawRet = fti.Kind == TypeKind.Func ? fti.ElemTypeId : this.Sema.Types.TypeVoid;
+        if (ownerTpSyms != null && ownerTpArgs != null) {
+            rawRet = this.Sema.Types.SubstituteType(rawRet, ownerTpSyms, ownerTpArgs);
+        }
+        int retType = this.SubstType(rawRet);
         int ptrSize = this.Target != null ? this.Target.PointerSize() : 8;
 
         bool hasRecv = !ms.IsStatic() && recvLocal >= 0;
@@ -414,7 +430,8 @@ public partial class MirLowerer {
         List<int> captureVals = new List<int>();
         if (hasRecv) { captureVals.Add(recvLocal); }
 
-        string mgKey = Convert.ToString(methodSymId) + ":" + Convert.ToString(delegateTypeId) + ":" + Convert.ToString(hasRecv ? recvType : 0);
+        string mgKey = Convert.ToString(methodSymId) + ":" + Convert.ToString(ownerGenericTypeId) + ":" +
+                       Convert.ToString(delegateTypeId) + ":" + Convert.ToString(hasRecv ? recvType : 0);
         int cachedCid = -1;
         if (this.methodGroupClosureCache != null && this.methodGroupClosureCache.TryGetValue(mgKey, out cachedCid)) {
             int cArgStart = this.curFunc.AppendArgs(captureVals);
@@ -481,7 +498,11 @@ public partial class MirLowerer {
         int pCount = this.Sema.Symbols.GetParamCount(methodSymId);
         for (int i = 0; i < pCount; i = i + 1) {
             Symbol ps = this.Sema.Symbols.GetSymbol(this.Sema.Symbols.GetParam(methodSymId, i));
-            int pType = this.SubstType(ps.TypeId);
+            int rawPt = ps.TypeId;
+            if (ownerTpSyms != null && ownerTpArgs != null) {
+                rawPt = this.Sema.Types.SubstituteType(rawPt, ownerTpSyms, ownerTpArgs);
+            }
+            int pType = this.SubstType(rawPt);
             int pLid = wrapperFn.AddLocal(ps.NameId, pType, true, false, false, true, false, span);
             callArgs.Add(pLid);
         }
@@ -489,7 +510,23 @@ public partial class MirLowerer {
         int callDst = retType != this.Sema.Types.TypeVoid ? this.AllocTemp(retType, span) : -1;
         bool polyFlags = (ms.Flags & (AstFlags.Virtual() | AstFlags.Override() | AstFlags.Abstract())) != 0;
         bool ownerIsIface = ms.ParentSymId > 0 && this.Sema.Symbols.GetSymbol(ms.ParentSymId).Kind == SymbolKind.Interface;
-        this.EmitCallOrInvoke(callDst, retType, methodSymId, callArgs, hasRecv && (polyFlags || ownerIsIface), ownerIsIface, ms.SlotIndex, span);
+        if (ownerGenericTypeId > 0) {
+            int specFid = this.EnsureGenericFuncSpec(methodSymId, ownerGenericTypeId, null);
+            int cArgStart = this.curFunc.AppendArgs(callArgs);
+            if (hasRecv && ownerIsIface) {
+                MirInst icall = MirInst.MakeCallVirtual(callDst, retType, methodSymId, specFid, cArgStart, callArgs.Count, span);
+                icall.Flags = MirInstFlags.InterfaceCall() | MirInstFlags.DirectFuncId();
+                this.Emit(icall);
+            } else if (hasRecv && polyFlags && ms.SlotIndex >= 0 && !this.Sema.Types.IsValueType(ownerGenericTypeId)) {
+                MirInst vcall = MirInst.MakeCallVirtual(callDst, retType, methodSymId, specFid, cArgStart, callArgs.Count, span);
+                vcall.Flags = MirInstFlags.DirectFuncId();
+                this.Emit(vcall);
+            } else {
+                this.Emit(MirInst.MakeCallDirectFunc(callDst, retType, specFid, cArgStart, callArgs.Count, span));
+            }
+        } else {
+            this.EmitCallOrInvoke(callDst, retType, methodSymId, callArgs, hasRecv && (polyFlags || ownerIsIface), ownerIsIface, ms.SlotIndex, span);
+        }
         this.Terminate(MirTerm.MakeReturn(callDst, span));
         this.RestoreFuncContext(saved);
 

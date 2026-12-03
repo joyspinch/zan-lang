@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using Zan.Compiler.Base;
 using Zan.Compiler.Frontend;
 using Zan.Compiler.Sema;
@@ -1588,7 +1589,127 @@ public partial class MirCodegen {
             return true;
         }
 
+        if ((kind == IntrinsicKind.NativeMemPrefetchRead || kind == IntrinsicKind.NativeMemPrefetchWrite) && argLen >= 1) {
+            nint ptr = this.LoadArgAsPtr(argStart, 0);
+            int locHint = argLen >= 2 ? this.TryResolveConstIntLocal(this.curFunc.ArgPool[argStart + 1], 3) : 3;
+            if (locHint < 0) { locHint = 0; }
+            if (locHint > 3) { locHint = 3; }
+            nint[] ov = new nint[1];
+            ov[0] = ptrTy;
+            nint fnTy = 0;
+            nint fn = this.mod.GetIntrinsic("llvm.prefetch", ov, out fnTy);
+            if (fn != 0 && fnTy != 0) {
+                nint[] pArgs = new nint[4];
+                pArgs[0] = ptr;
+                pArgs[1] = this.ctx.ConstInt(i32Ty, kind == IntrinsicKind.NativeMemPrefetchWrite ? 1UL : 0UL, false);
+                pArgs[2] = this.ctx.ConstInt(i32Ty, (ulong)locHint, false);
+                pArgs[3] = this.ctx.ConstInt(i32Ty, 1UL, false);
+                this.builder.BuildCall2(fnTy, fn, pArgs, "");
+            }
+            return true;
+        }
+
+        if ((kind == IntrinsicKind.NativeMemReturnAddress || kind == IntrinsicKind.NativeMemFrameAddress) && argLen >= 1 && dstLocal >= 0) {
+            int level = this.TryResolveConstIntLocal(this.curFunc.ArgPool[argStart], 0);
+            if (level < 0) { level = 0; }
+            nint[] ov = kind == IntrinsicKind.NativeMemFrameAddress ? new nint[1] : new nint[0];
+            if (kind == IntrinsicKind.NativeMemFrameAddress) {
+                ov[0] = ptrTy;
+            }
+            nint fnTy = 0;
+            nint fn = this.mod.GetIntrinsic(
+                kind == IntrinsicKind.NativeMemReturnAddress ? "llvm.returnaddress" : "llvm.frameaddress",
+                ov,
+                out fnTy
+            );
+            nint resPtr = this.ctx.ConstPointerNull(ptrTy);
+            if (fn != 0 && fnTy != 0) {
+                nint[] a = new nint[1];
+                a[0] = this.ctx.ConstInt(i32Ty, (ulong)level, false);
+                resPtr = this.builder.BuildCall2(fnTy, fn, a, "nm.addr");
+            }
+            nint resInt = this.builder.BuildPtrToInt(resPtr, i64Ty, "nm.addri");
+            int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+            this.StoreLocalRaw(dstLocal, this.CoerceValue(resInt, this.mir.Types.TypeNInt, dstTid), dstTid);
+            return true;
+        }
+
+        if (kind == IntrinsicKind.NativeMemByteOffset && argLen >= 2 && dstLocal >= 0) {
+            nint p0 = this.builder.BuildPtrToInt(this.LoadArgAsPtr(argStart, 0), i64Ty, "nm.bo0");
+            nint p1 = this.builder.BuildPtrToInt(this.LoadArgAsPtr(argStart, 1), i64Ty, "nm.bo1");
+            nint diff = this.builder.BuildSub(p1, p0, "nm.boff");
+            int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+            this.StoreLocalRaw(dstLocal, this.CoerceValue(diff, this.mir.Types.TypeI64, dstTid), dstTid);
+            return true;
+        }
+
+        if (kind == IntrinsicKind.NativeMemIncludeBytes && argLen >= 1 && dstLocal >= 0) {
+            string relPath = "";
+            int fileId = -1;
+            int pathLoc = this.curFunc.ArgPool[argStart];
+            this.TryResolveConstStrLocal(pathLoc, out relPath, out fileId);
+            string fullPath = relPath;
+            if (fileId >= 0 && this.opts != null && this.opts.SourceMap != null) {
+                SourceFile sf = this.opts.SourceMap.GetFile(fileId);
+                if (sf != null && sf.Path != null && sf.Path.Length > 0) {
+                    string dir = Path.GetDirectoryName(sf.Path);
+                    if (dir != null && dir.Length > 0 && !File.Exists(fullPath)) {
+                        fullPath = dir + "/" + relPath;
+                    }
+                }
+            }
+            byte[] data = File.Exists(fullPath) ? File.ReadAllBytes(fullPath) : new byte[0];
+            int len = data != null ? data.Length : 0;
+            nint i8Ty = this.ctx.Int8Type();
+            nint arrTy = this.ctx.ArrayType(i8Ty, (ulong)(len > 0 ? len : 1));
+            nint[] elemVals = new nint[len > 0 ? len : 1];
+            if (len > 0) {
+                for (int i = 0; i < len; i = i + 1) {
+                    elemVals[i] = this.ctx.ConstInt(i8Ty, (ulong)data[i], false);
+                }
+            } else {
+                elemVals[0] = this.ctx.ConstInt(i8Ty, 0UL, false);
+            }
+            nint initArr = this.ctx.ConstArray(i8Ty, elemVals);
+            string gName = "zan_incbytes_" + Convert.ToString(this.curFunc.FuncId) + "_" + Convert.ToString(dstLocal);
+            nint gBlob = this.mod.AddGlobal(arrTy, gName);
+            this.mod.SetInitializer(gBlob, initArr);
+            this.mod.SetGlobalConstant(gBlob, true);
+            this.mod.SetLinkage(gBlob, LlvmLinkage.Private);
+            nint ptrInt = this.builder.BuildPtrToInt(gBlob, i64Ty, "nm.ib.p");
+            int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+            nint dstLl = this.mapper.MapType(dstTid);
+            nint agg = this.ctx.ConstNull(dstLl);
+            agg = this.builder.BuildInsertValue(agg, ptrInt, 1U, "nm.ib1");
+            agg = this.builder.BuildInsertValue(agg, this.ctx.ConstInt(i32Ty, 0UL, false), 2U, "nm.ib2");
+            agg = this.builder.BuildInsertValue(agg, this.ctx.ConstInt(i32Ty, (ulong)len, false), 3U, "nm.ib3");
+            this.StoreLocalRaw(dstLocal, agg, dstTid);
+            return true;
+        }
+
         return false;
+    }
+
+    private bool TryResolveConstStrLocal(int localId, out string strVal, out int fileId) {
+        strVal = "";
+        fileId = -1;
+        if (this.curFunc == null || localId < 0 || this.mir == null || this.mir.Interner == null) { return false; }
+        int foundCount = 0;
+        for (int b = 0; b < this.curFunc.Blocks.Count; b = b + 1) {
+            MirBlock blk = this.curFunc.Blocks[b];
+            for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                MirInst inst = blk.Insts[k];
+                if (inst.DstLocal != localId) { continue; }
+                if (inst.Op == MirOp.ConstString && inst.StrId > 0) {
+                    strVal = this.mir.Interner.Get(inst.StrId);
+                    fileId = inst.Span.FileId;
+                    foundCount = foundCount + 1;
+                } else {
+                    return false;
+                }
+            }
+        }
+        return foundCount == 1;
     }
 
     private void EnsureMainArgGlobals() {
