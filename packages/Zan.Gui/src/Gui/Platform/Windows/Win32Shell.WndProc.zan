@@ -1,0 +1,487 @@
+#if WINDOWS
+using System;
+using System.Collections.Generic;
+using Gui;
+namespace Gui.Backend;
+public partial class Win32Shell {
+    static nint OnMessage(nint hwnd, int msg, nint wp, nint lp) {
+        Win32Shell.eventHwnd = hwnd;
+        if (msg == 0x0081) { Win32Shell.BeginWindowLifetime(hwnd); } // WM_NCCREATE
+        if (msg == 0x0082) { // WM_NCDESTROY
+            if (Win32Shell.captureHwnd == hwnd) { Win32Shell.captureHwnd = 0; }
+            if (Win32Shell.pointerLockHwnd == hwnd) {
+                Win32Shell.pointerLockHwnd = 0;
+                Win32Shell.ReleasePointerLockClip();
+            }
+            nint res = Win32Shell.DefWindowProcW(hwnd, msg, wp, lp);
+            Win32Shell.EndWindowLifetime(hwnd);
+            return res;
+        }
+        if (msg == 0x007C && wp == (nint)(0 - 20)
+                && Win32Shell.IsLayerHost(hwnd)) {
+            int exNew = Win32Shell.S32(lp, 4);          // STYLESTRUCT.styleNew
+            if ((exNew & 0x00080000) != 0) { new Span<int>(lp + 4, 1)[0] = exNew & ~0x00080000; }
+        }
+        if (msg == 0x007D && wp == (nint)(0 - 20)) { // WM_STYLECHANGED
+            if (((Win32Shell.S32(lp, 0) ^ Win32Shell.S32(lp, 4)) & 0x00080000) != 0) {
+                Win32Shell.zan_gui_gdi_present_drop(hwnd);
+            }
+        }
+        if (msg == 0x010D || msg == 0x010F || msg == 0x0281) {
+            Win32Shell.ImeReposition(hwnd);
+        } else if (msg == 2) {                     // WM_DESTROY
+            Win32Shell.ImeReleaseHwnd(hwnd);
+            if (Win32Shell.captureHwnd == hwnd) { Win32Shell.captureHwnd = 0; }
+            if (Win32Shell.pointerLockHwnd == hwnd) {
+                Win32Shell.pointerLockHwnd = 0;
+                Win32Shell.ReleasePointerLockClip();
+            }
+            bool wasMain = hwnd == Win32Shell.mainHwnd;
+            Win32Shell.CloseWindowLifetime(hwnd);
+            Win32Shell.Post(hwnd, 8, 0, 0, 0, 0, 0);
+            if (wasMain) {
+                Win32Shell.mainHwnd = 0;
+                Win32Shell.WakeClosedWindow();
+            } else if (Win32Shell.mainHwnd != 0) {
+                Win32Shell.SetForegroundWindow(Win32Shell.mainHwnd);
+                Win32Shell.SetFocus(Win32Shell.mainHwnd);
+            }
+            return 0;
+        } else if (msg == 0x0231) {                // WM_ENTERSIZEMOVE
+            Win32Shell.inSizeMove = true;
+            Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+            if (cfg.glassOn && cfg.shapeMode == 0 && !cfg.transparentOn) {
+                Win32Shell.AcrylicApply(hwnd, 3, cfg.glassTint);
+            }
+        } else if (msg == 0x0232) {                // WM_EXITSIZEMOVE
+            Win32Shell.inSizeMove = false;
+            Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+            if (cfg.glassOn && cfg.shapeMode == 0 && !cfg.transparentOn) {
+                Win32Shell.AcrylicApply(hwnd, 4, cfg.glassTint);
+            }
+            if (cfg.glassOn || cfg.transparentOn) {
+                int own = Win32Shell.SurfaceOf(hwnd);
+                if (own >= 0) { Win32Shell.PresentLayered(hwnd, own); }
+            }
+        } else if (msg == 0x007E) {                // WM_DISPLAYCHANGE
+            Win32Shell.zan_gui_gdi_present_drop(hwnd);
+            Win32Shell.displayChangeSerial++;
+            Win32Shell.Post(hwnd, 14, 0, 0, 0, 0, 0);
+        } else if (msg == 0x02E0) {                // WM_DPICHANGED
+            Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+            int oldW = Win32Shell.ClientWidth(hwnd);
+            int oldH = Win32Shell.ClientHeight(hwnd);
+            int oldBar = cfg.titlebarH;
+            int dpi = Win32Shell.LoWord(wp) & 65535;
+            if (dpi > 0 && cfg.dpi != dpi) { cfg.dpiRevision = cfg.dpiRevision + 1; }
+            Win32Shell.UpdateWindowDpi(cfg, dpi);
+            if (lp != 0) {
+                int w = Win32Shell.S32(lp, 8) - Win32Shell.S32(lp, 0);
+                int h = Win32Shell.S32(lp, 12) - Win32Shell.S32(lp, 4);
+                if (cfg.physicalStage && oldW > 0 && oldH > oldBar) {
+                    w = oldW;
+                    h = oldH - oldBar + cfg.titlebarH;
+                }
+                Win32Shell.SetWindowPos(hwnd, 0, Win32Shell.S32(lp, 0),
+                    Win32Shell.S32(lp, 4), w, h, 0x4 | 0x10);
+            }
+            int curW = Win32Shell.ClientWidth(hwnd);
+            int curH = Win32Shell.ClientHeight(hwnd);
+            if (curW == oldW && curH == oldH) { Win32Shell.Post(hwnd, 7, curW, curH, 0, 0, 0); }
+            return 0;
+        } else if (msg == 3) {                     // WM_MOVE
+            if (Win32Shell.pointerLockHwnd == hwnd && Win32Shell.pointerLockActive) {
+                Win32Shell.ApplyPointerLockClip(hwnd, false);
+            }
+        } else if (msg == 5) {                     // WM_SIZE
+            int sizeType = (int)wp;
+            if (sizeType == 1) {                   // SIZE_MINIMIZED
+                if (Win32Shell.pointerLockHwnd == hwnd && Win32Shell.pointerLockActive) {
+                    Win32Shell.ReleasePointerLockClip();
+                }
+            } else if (sizeType == 2) {
+                Win32Shell.ApplyDwmRound(hwnd, false);
+            } else if (sizeType == 0) {
+                Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+                if (cfg != null && cfg.roundCorner) { Win32Shell.ApplyDwmRound(hwnd, true); }
+            }
+            Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+            int curW = Win32Shell.LoWord(lp) & 65535;
+            int curH = (((int)lp) >> 16) & 65535;
+            cfg.windowWidth = curW;
+            cfg.windowHeight = curH;
+            if (sizeType != 1 && Win32Shell.pointerLockHwnd == hwnd && Win32Shell.pointerLockActive) {
+                Win32Shell.ApplyPointerLockClip(hwnd, false);
+            }
+            int own = Win32Shell.SurfaceOf(hwnd);
+            if (!cfg.glassOn && !cfg.transparentOn && own >= 0) { Win32Shell.Blit(hwnd, own, true); }
+            Win32Shell.Post(hwnd, 7, curW, curH,
+                0, 0, 0);
+            if (Win32Shell.inSizeMove && Win32Shell.sizePaint != null) { Win32Shell.sizePaint(); }
+            return 0;
+        } else if (msg == 0x0024 && hwnd == Win32Shell.mainHwnd
+                && Win32Shell.DpiConfigOf(hwnd).shapeMode == 0) {
+            int scale = Win32Shell.DpiScale(hwnd);
+            int mtW = Win32Shell.minTrackW;
+            int mtH = Win32Shell.minTrackH;
+            if (mtW <= 0) { mtW = 800 * scale / 100; }
+            if (mtH <= 0) { mtH = 600 * scale / 100; }
+            new Span<int>(lp + 24, 1)[0] = mtW;
+            new Span<int>(lp + 28, 1)[0] = mtH;
+            return 0;
+        } else if (msg == 0x0233) {                // WM_DROPFILES
+            Win32Shell.OnDropFiles(hwnd, wp);
+            return 0;
+        } else if (msg == 7) {                     // WM_SETFOCUS
+            Win32Shell.ImeSyncFocusHwnd(hwnd);
+            if (Win32Shell.pointerLockHwnd == hwnd) {
+                Win32Shell.ResetMouseDelta();
+                Win32Shell.ApplyPointerLockClip(hwnd, true);
+            }
+        } else if (msg == 8) {                     // WM_KILLFOCUS
+            if (Win32Shell.pointerLockHwnd == hwnd && Win32Shell.pointerLockActive) {
+                Win32Shell.ReleasePointerLockClip();
+                Win32Shell.ResetMouseDelta();
+            }
+            Win32Shell.Post(hwnd, 9, 0, 0, 0, 0, 0);
+        } else if (msg == 0x00FF) {                // WM_INPUT
+            Win32Shell.HandleRawInput(lp);
+            return Win32Shell.DefWindowProcW(hwnd, msg, wp, lp);
+        } else if (msg == 512) {                   // WM_MOUSEMOVE
+            Win32Shell.EnsureMouseLeaveTrack(hwnd);
+            Win32Shell.Post(hwnd, 1, Win32Shell.LoWord(lp), Win32Shell.HiWord(lp),
+                0, 0, 0);
+            return 0;
+        } else if (msg == 0x02A3) {                // WM_MOUSELEAVE
+            Win32Shell.ClearMouseLeaveTrack(hwnd);
+            Win32Shell.Post(hwnd, 1, -10000, -10000, 0, 0, 0);
+            return 0;
+        } else if (msg == 0x00A0) {                // WM_NCMOUSEMOVE
+            if (Win32Shell.ClearMouseLeaveTrack(hwnd)) {
+                Win32Shell.Post(hwnd, 1, -10000, -10000, 0, 0, 0);
+            }
+        } else if (msg == 513) {                   // WM_LBUTTONDOWN
+            Win32Shell.Post(hwnd, 2, Win32Shell.LoWord(lp), Win32Shell.HiWord(lp),
+                0, 0, Win32Shell.ModsNow());
+            Win32Shell.captureHwnd = hwnd;
+            Win32Shell.SetCapture(hwnd);
+            return 0;
+        } else if (msg == 515) {                   // WM_LBUTTONDBLCLK
+            Win32Shell.Post(hwnd, 2, Win32Shell.LoWord(lp), Win32Shell.HiWord(lp),
+                0, 0, Win32Shell.ModsNow());
+            Win32Shell.captureHwnd = hwnd;
+            Win32Shell.SetCapture(hwnd);
+            return 0;
+        } else if (msg == 514) {                   // WM_LBUTTONUP
+            Win32Shell.Post(hwnd, 3, Win32Shell.LoWord(lp), Win32Shell.HiWord(lp),
+                0, 0, Win32Shell.ModsNow());
+            if ((((int)wp) & 0x0013) == 0 && Win32Shell.captureHwnd == hwnd) {
+                Win32Shell.captureHwnd = 0;
+                Win32Shell.ReleaseCapture();
+            }
+            return 0;
+        } else if (msg == 516) {                   // WM_RBUTTONDOWN
+            Win32Shell.Post(hwnd, 2, Win32Shell.LoWord(lp), Win32Shell.HiWord(lp),
+                1, 0, Win32Shell.ModsNow());
+            Win32Shell.captureHwnd = hwnd;
+            Win32Shell.SetCapture(hwnd);
+            return 0;
+        } else if (msg == 518) {                   // WM_RBUTTONDBLCLK
+            Win32Shell.Post(hwnd, 2, Win32Shell.LoWord(lp), Win32Shell.HiWord(lp),
+                1, 0, Win32Shell.ModsNow());
+            Win32Shell.captureHwnd = hwnd;
+            Win32Shell.SetCapture(hwnd);
+            return 0;
+        } else if (msg == 517) {                   // WM_RBUTTONUP
+            Win32Shell.Post(hwnd, 3, Win32Shell.LoWord(lp), Win32Shell.HiWord(lp),
+                1, 0, Win32Shell.ModsNow());
+            if ((((int)wp) & 0x0013) == 0 && Win32Shell.captureHwnd == hwnd) {
+                Win32Shell.captureHwnd = 0;
+                Win32Shell.ReleaseCapture();
+            }
+            return 0;
+        } else if (msg == 519 || msg == 521) {     // WM_MBUTTONDOWN / WM_MBUTTONDBLCLK
+            Win32Shell.Post(hwnd, 2, Win32Shell.LoWord(lp), Win32Shell.HiWord(lp),
+                2, 0, Win32Shell.ModsNow());
+            Win32Shell.captureHwnd = hwnd;
+            Win32Shell.SetCapture(hwnd);
+            return 0;
+        } else if (msg == 520) {                   // WM_MBUTTONUP
+            Win32Shell.Post(hwnd, 3, Win32Shell.LoWord(lp), Win32Shell.HiWord(lp),
+                2, 0, Win32Shell.ModsNow());
+            if ((((int)wp) & 0x0013) == 0 && Win32Shell.captureHwnd == hwnd) {
+                Win32Shell.captureHwnd = 0;
+                Win32Shell.ReleaseCapture();
+            }
+            return 0;
+        } else if (msg == 0x0215) {                // WM_CAPTURECHANGED
+            if (Win32Shell.captureHwnd == hwnd && lp != hwnd) {
+                Win32Shell.captureHwnd = 0;
+                Win32Shell.Post(hwnd, 9, 0, 0, 0, 0, 0);
+            }
+            return 0;
+        } else if (msg == 0x001F) {                // WM_CANCELMODE
+            if (Win32Shell.captureHwnd == hwnd) {
+                Win32Shell.captureHwnd = 0;
+                Win32Shell.ReleaseCapture();
+            }
+            if (Win32Shell.pointerLockHwnd == hwnd && Win32Shell.pointerLockActive) {
+                Win32Shell.ReleasePointerLockClip();
+                Win32Shell.ResetMouseDelta();
+            }
+            Win32Shell.Post(hwnd, 9, 0, 0, 0, 0, 0);
+            return 0;
+        } else if (msg == 256) {                   // WM_KEYDOWN
+            Win32Shell.Post(hwnd, 4, 0, 0, 0, (int)wp, Win32Shell.ModsNow());
+            return 0;
+        } else if (msg == 257) {                   // WM_KEYUP
+            Win32Shell.Post(hwnd, 5, 0, 0, 0, (int)wp, Win32Shell.ModsNow());
+            return 0;
+        } else if (msg == 258) {                   // WM_CHAR
+            Win32Shell.Post(hwnd, 6, 0, 0, 0, (int)wp, Win32Shell.ModsNow());
+            return 0;
+        } else if (msg == 260) {                   // WM_SYSKEYDOWN
+            int mods = Win32Shell.ModsNow();
+            Win32Shell.Post(hwnd, 4, 0, 0, 0, (int)wp, mods);
+            if ((int)wp == 0x73 && ((mods & 4) != 0 || (((int)lp) & 0x20000000) != 0)) {
+                return Win32Shell.DefWindowProcW(hwnd, msg, wp, lp); // Alt+F4 仍走系统关闭
+            }
+            return 0;
+        } else if (msg == 261) {                   // WM_SYSKEYUP
+            Win32Shell.Post(hwnd, 5, 0, 0, 0, (int)wp, Win32Shell.ModsNow());
+            return 0;
+        } else if (msg == 262) {                   // WM_SYSCHAR
+            return 0;                              // 阻止 Alt+字母触发默认蜂鸣与菜单助记符
+        } else if (msg == 522) {                   // WM_MOUSEWHEEL
+            nint pt = Win32Shell.scratchRect;
+            new Span<int>(pt, 1)[0] = Win32Shell.LoWord(lp);
+            new Span<int>(pt + 4, 1)[0] = Win32Shell.HiWord(lp);
+            Win32Shell.ScreenToClient(hwnd, pt);
+            int delta = (((int)wp) >> 16) & 65535;
+            if (delta >= 32768) { delta = delta - 65536; }
+            Win32Shell.Post(hwnd, 13, Win32Shell.S32(pt, 0),
+                Win32Shell.S32(pt, 4), 0, delta, Win32Shell.ModsNow());
+            return 0;
+        } else if (msg == 526) {                   // WM_MOUSEHWHEEL
+            nint pt = Win32Shell.scratchRect;
+            new Span<int>(pt, 1)[0] = Win32Shell.LoWord(lp);
+            new Span<int>(pt + 4, 1)[0] = Win32Shell.HiWord(lp);
+            Win32Shell.ScreenToClient(hwnd, pt);
+            int delta = (((int)wp) >> 16) & 65535;
+            if (delta >= 32768) { delta = delta - 65536; }
+            Win32Shell.Post(hwnd, 13, Win32Shell.S32(pt, 0),
+                Win32Shell.S32(pt, 4), 0, delta,
+                Win32Shell.ModsNow() | 2);
+            return 0;
+        } else if (msg == 0x0083) {                // WM_NCCALCSIZE
+            Win32CaptionConfig ncCfg = Win32Shell.DpiConfigOf(hwnd);
+            if (ncCfg.chromeMode == WindowChromeMode.Native) {
+                return Win32Shell.DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            if (wp != 0) {
+                if (Win32Shell.IsMaximized(hwnd)) {
+                    int fx = Win32Shell.GetSystemMetrics(32)
+                        + Win32Shell.GetSystemMetrics(92);
+                    int fy = Win32Shell.GetSystemMetrics(33)
+                        + Win32Shell.GetSystemMetrics(92);
+                    new Span<int>(lp, 1)[0] = Win32Shell.S32(lp, 0) + fx;
+                    new Span<int>(lp + 4, 1)[0] = Win32Shell.S32(lp, 4) + fy;
+                    new Span<int>(lp + 8, 1)[0] = Win32Shell.S32(lp, 8) - fx;
+                    new Span<int>(lp + 12, 1)[0] = Win32Shell.S32(lp, 12) - fy;
+                }
+                return 0;
+            }
+        } else if (msg == 0x0084) {                // WM_NCHITTEST
+            Win32CaptionConfig htCfg = Win32Shell.DpiConfigOf(hwnd);
+            if (htCfg.chromeMode == WindowChromeMode.Native
+                && !htCfg.transparentOn
+                && !(Win32Shell.pointerLockHwnd == hwnd && Win32Shell.pointerLockActive)) {
+                return Win32Shell.DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            return Win32Shell.HitTest(hwnd, Win32Shell.LoWord(lp),
+                Win32Shell.HiWord(lp));
+        } else if (msg == 0x0085) {                // WM_NCPAINT
+            Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+            if (cfg.shapeMode != 0 || cfg.transparentOn) {
+                return 0;                          // 异形/纯透明分层窗口阻止系统绘制默认方形非客户区边框
+            }
+            return Win32Shell.DefWindowProcW(hwnd, msg, wp, lp);
+        } else if (msg == 0x0086) {                // WM_NCACTIVATE
+            Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+            if (cfg.shapeMode != 0 || cfg.transparentOn) { return 1; }
+            return Win32Shell.DefWindowProcW(hwnd, msg, wp, (nint)(0 - 1));
+        } else if (msg == 0x00A3) {                // WM_NCLBUTTONDBLCLK
+            if (!Win32Shell.ResizableOf(hwnd)) { return 0; }
+            if (!Win32Shell.MaximizableOf(hwnd)
+                && !Win32Shell.IsMaximized(hwnd)) { return 0; }
+        } else if (msg == 16) {                    // WM_CLOSE
+            if (hwnd == Win32Shell.closeInterceptHwnd) {
+                Win32Shell.Post(hwnd, 8, 0, 0, 0, 0, 0);
+                return 0;
+            }
+        } else if (msg == 0x0112) {                // WM_SYSCOMMAND
+            int cmd = ((int)wp) & 0xFFF0;
+            if (cmd == 0xF100) {
+                return 0;                          // SC_KEYMENU：阻止 Alt/F10 进入阻塞态系统菜单循环
+            }
+            if (!Win32Shell.ResizableOf(hwnd) && cmd == 0xF000) {
+                return 0;                          // SC_SIZE
+            }
+            if (cmd == 0xF030 && (!Win32Shell.ResizableOf(hwnd)
+                || !Win32Shell.MaximizableOf(hwnd))) {
+                return 0;                          // SC_MAXIMIZE
+            }
+        } else if (msg == 15) {                    // WM_PAINT
+            nint ps = Win32Shell.scratchPaint;
+            Win32Shell.BeginPaint(hwnd, ps);
+            int own = Win32Shell.SurfaceOf(hwnd);
+            Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+            if (!cfg.glassOn && !cfg.transparentOn && own >= 0) { Win32Shell.Blit(hwnd, own, true); }
+            Win32Shell.EndPaint(hwnd, ps);
+            return 0;
+        } else if (msg == 32) {                    // WM_SETCURSOR
+            int hit = ((int)lp) & 65535;
+            if (hit == 1) {                        // HTCLIENT
+                if (Win32Shell.IsCursorEffectivelyHidden()) {
+                    Win32Shell.SetCursor(0);
+                    Win32Shell.appliedCursorKind = -2;
+                    return 1;
+                }
+                int k = Win32Shell.desiredCursorKind;
+                if (k < 0) { k = 0; }
+                Win32Shell.SetCursor(Win32Shell.CursorHandleOf(k));
+                Win32Shell.appliedCursorKind = k;
+                return 1;
+            } else {
+                Win32Shell.appliedCursorKind = -1;
+            }
+        } else if (msg == 20) {                    // WM_ERASEBKGND
+            return 1;
+        }
+        return Win32Shell.DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    static nint HitTest(nint hwnd, int screenX, int screenY) {
+        if (Win32Shell.pointerLockHwnd == hwnd && Win32Shell.pointerLockActive) {
+            return 1;                              // 指针锁定期间禁用标题栏拖拽与缩放边命中
+        }
+        Win32CaptionConfig caption = Win32Shell.DpiConfigOf(hwnd);
+        if (caption.dpiRevision != caption.presentedDpiRevision) { return 1; }
+        nint rc = Win32Shell.scratchRect;
+        if (Win32Shell.GetWindowRect(hwnd, rc) == 0) { return 1; }
+        int left = Win32Shell.S32(rc, 0);
+        int top = Win32Shell.S32(rc, 4);
+        int w = Win32Shell.S32(rc, 8) - left;
+        int h = Win32Shell.S32(rc, 12) - top;
+        int x = screenX - left;
+        int y = screenY - top;
+        if (caption.transparentOn) {
+            // 透明陪伴窗口：跳过幽灵标题栏与缩放边，按像素 Alpha 做逐像素命中（alpha==0 穿透，非零交客户区处理）。
+            int surf = Win32Shell.SurfaceOf(hwnd);
+            if (surf >= 0) {
+                int sw = Win32Shell.zan_gui_surface_width(surf);
+                int sh = Win32Shell.zan_gui_surface_height(surf);
+                nint px = Win32Shell.zan_gui_get_pixels(surf);
+                if (px != 0 && sw > 0 && sh > 0) {
+                    int sx = w > 0 ? (x * sw / w) : x;
+                    int sy = h > 0 ? (y * sh / h) : y;
+                    if (sx < 0 || sy < 0 || sx >= sw || sy >= sh) {
+                        return (nint)(0 - 1);      // HTTRANSPARENT
+                    }
+                    int argb = new Span<int>(px + (nint)((sy * sw + sx) * 4), 1)[0];
+                    if (((argb >> 24) & 255) == 0) {
+                        return (nint)(0 - 1);      // HTTRANSPARENT
+                    }
+                }
+            }
+            return 1;                              // HTCLIENT
+        }
+        if (((long)Win32Shell.GetWindowLongPtrW(hwnd, 0 - 16) & 0x00C00000L) == 0) {
+            return 1;                              // 无 WS_CAPTION（无边框全屏等）：整窗均为客户区，禁止顶部拖动与边缘缩放
+        }
+        int scale = Win32Shell.DpiScale(hwnd);
+        int bar = Win32Shell.TitlebarHeight(hwnd);
+        int button = Win32Shell.CaptionButtonWidth(hwnd);
+        int b = 4 * scale / 100;
+        int cb = 12 * scale / 100;
+        bool maxed = Win32Shell.IsMaximized(hwnd);
+        int off = Win32Shell.ShapeBandPx(hwnd) * scale / 100;
+        int cx = x - off;
+        int cy = y - off;
+        int cw = w - off * 2;
+        bool borderless = caption.chromeMode == WindowChromeMode.Borderless;
+        bool inButtons = !borderless && cy >= 0 && cy < bar
+            && (cx >= cw - Win32Shell.CaptionButtonsOf(hwnd) * button
+                || cx >= cw - Win32Shell.CaptionZoneOf(hwnd));
+        if (!maxed && !inButtons && Win32Shell.ResizableOf(hwnd)) {
+            bool onLeft = x < b;
+            bool onRight = x >= w - b;
+            bool onTop = y < b;
+            bool onBottom = y >= h - b;
+            bool cLeft = x < cb;
+            bool cRight = x >= w - cb;
+            bool cTop = y < cb;
+            bool cBottom = y >= h - cb;
+            if (cTop && cLeft) { return 13; }
+            if (cTop && cRight) { return 14; }
+            if (cBottom && cLeft) { return 16; }
+            if (cBottom && cRight) { return 17; }
+            if (onLeft) { return 10; }
+            if (onRight) { return 11; }
+            if (onTop) { return 12; }
+            if (onBottom) { return 15; }
+        }
+        if (caption.chromeHitTest != null) {
+            int customRegion = caption.chromeHitTest(hwnd, x, y);
+            if (WindowHitRegion.IsOverride(customRegion)) {
+                return (nint)customRegion;
+            }
+        }
+        if (borderless || inButtons) { return 1; }
+        if (cy >= 0 && cy < bar) { return 2; }
+        return 1;
+    }
+    static int ShapeBandPx(nint hwnd) {
+        Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+        if (cfg.shapeMode == 0) { return 0; }
+        List<Win32ShapeRegion> regs = cfg.shapeRegionList;
+        if (regs == null || regs.Count < 2 || regs[0].kind != 3) { return 0; }
+        int minX = 2147483647;
+        int minY = 2147483647;
+        for (int i = 1; i < regs.Count; i = i + 1) {
+            if (regs[i].x < minX) { minX = regs[i].x; }
+            if (regs[i].y < minY) { minY = regs[i].y; }
+        }
+        if (minY < minX) { minX = minY; }
+        if (minX == 2147483647 || minX < 0) { return 0; }
+        return minX;
+    }
+    static bool IsMaximized(nint hwnd) {
+        return hwnd != 0 && Win32Shell.IsZoomed(hwnd) != 0;
+    }
+    static void ImeReposition(nint hwnd) {
+        nint imc = Win32Shell.ImmGetContext(hwnd);
+        if (imc == 0) { return; }
+        nint form = Win32Shell.scratchIme;
+        if (form != 0) {
+            NativeMemory.Fill(form, 0, 48);
+            new Span<int>(form, 1)[0] = 2;           // CFS_POINT
+            new Span<int>(form + 4, 1)[0] = Win32Shell.imeX;
+            new Span<int>(form + 8, 1)[0] = Win32Shell.imeY;
+            Win32Shell.ImmSetCompositionWindow(imc, form);
+            NativeMemory.Fill(form, 0, 48);
+            new Span<int>(form, 1)[0] = 0;           // dwIndex
+            new Span<int>(form + 4, 1)[0] = 64;          // CFS_CANDIDATEPOS
+            new Span<int>(form + 8, 1)[0] = Win32Shell.imeX;
+            new Span<int>(form + 12, 1)[0] = Win32Shell.imeY;
+            Win32Shell.ImmSetCandidateWindow(imc, form);
+        }
+        Win32Shell.ImmReleaseContext(hwnd, imc);
+    }
+    static void SetImePos(int x, int y) {
+        Win32Shell.Init();
+        Win32Shell.imeX = x;
+        Win32Shell.imeY = y;
+        if (Win32Shell.eventHwnd != 0) { Win32Shell.ImeReposition(Win32Shell.eventHwnd); }
+    }
+}
+#endif

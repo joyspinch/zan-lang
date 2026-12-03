@@ -1,0 +1,427 @@
+#if ANDROID || OHOS || IOS || (!WINDOWS && !LINUX && !MACOS)
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing.Imaging;
+using System.Threading;
+using Gui;
+using Gui.Backend;
+using Gui.Backend.Platform.Abstractions;
+using Gui.Platform.Abstractions;
+using Gui.Platform.Common;
+
+namespace Gui.Backend.Platform.Mobile;
+
+internal struct MobileEventEntry {
+    public int Kind;
+    public int X;
+    public int Y;
+    public int Button;
+    public int KeyCode;
+    public int Mods;
+    public int Flag;
+    public nint Hwnd;
+
+    public MobileEventEntry(int kind, int x, int y, int button, int keycode, int mods, int flag, nint hwnd) {
+        this.Kind = kind;
+        this.X = x;
+        this.Y = y;
+        this.Button = button;
+        this.KeyCode = keycode;
+        this.Mods = mods;
+        this.Flag = flag;
+        this.Hwnd = hwnd;
+    }
+}
+
+// Android / OHOS 共用移动端平台基类（纯 Zan 事件队列、传感器、安全区、权限、定位、生物识别、系统栏、DeepLink 状态管理）。
+public class MobileBase : IPlatformWindow, IPlatformShell {
+    protected string queueLock = "Gui.Backend.Platform.MobileBase.queue";
+    protected List<MobileEventEntry> eventQueue;
+    protected List<MobileEventEntry> injectQueue;
+    protected List<string> dropFiles;
+    protected Semaphore wakeSem;
+
+    protected nint primaryWin = (nint)1;
+    protected int clientWidth = 1080;
+    protected int clientHeight = 2340;
+    protected int dpiScale = 200;
+    protected int dpiRevision = 0;
+    protected bool visible = true;
+    protected bool focused = true;
+    protected bool cursorVisible = true;
+    protected int touchInputMode = 0;
+
+    protected int curKind = 0;
+    protected long curSeq = 0L;
+    protected int curX = 0;
+    protected int curY = 0;
+    protected int curButton = 0;
+    protected int curKeyCode = 0;
+    protected int curMods = 0;
+    protected int curFlag = 0;
+    protected nint curHwnd = (nint)0;
+
+    protected int safeTop = 0;
+    protected int safeBottom = 0;
+    protected int safeLeft = 0;
+    protected int safeRight = 0;
+    protected int keyboardHeight = 0;
+
+    protected float[] sensorValues;
+    protected int[] sensorPresent;
+    protected int networkType = 1;
+    protected bool darkMode = false;
+    protected Dict<int, int> permissions;
+    protected bool keepAwake = false;
+    protected float brightness = -1.0f;
+    protected double locLat = 0.0;
+    protected double locLon = 0.0;
+    protected double locAlt = 0.0;
+    protected float locAcc = 0.0f;
+    protected float locSpeed = 0.0f;
+    protected bool locValid = false;
+    protected Dict<int, string> deviceInfo;
+    protected bool deviceFoldable = false;
+    protected bool bioCanAuth = false;
+    protected int bioType = 0;
+    protected bool bioAuthResult = false;
+    protected bool statusBarVisible = true;
+    protected int statusBarStyle = 0;
+    protected int statusBarColor = 0;
+    protected bool navBarVisible = true;
+    protected string pendingOpenUrl = "";
+    protected string clipboardText = "";
+    protected string imeComposingText = "";
+    protected SizePaintBody sizePaintUnused;
+
+    public MobileBase() {
+        this.eventQueue = new List<MobileEventEntry>();
+        this.injectQueue = new List<MobileEventEntry>();
+        this.dropFiles = new List<string>();
+        this.wakeSem = new Semaphore(0, 1024);
+        this.sensorValues = new float[24];
+        this.sensorPresent = new int[8];
+        this.permissions = new Dict<int, int>();
+        this.deviceInfo = new Dict<int, string>();
+    }
+
+    protected void PushEvent(int kind, int x, int y, int button, int keycode, int mods, int flag, nint hwnd) {
+        lock (this.queueLock) {
+            if (this.eventQueue.Count < 512) {
+                this.eventQueue.Add(new MobileEventEntry(kind, x, y, button, keycode, mods, flag, hwnd));
+            }
+        }
+        this.wakeSem.Release();
+    }
+
+    protected bool PopNextEvent() {
+        lock (this.queueLock) {
+            if (this.injectQueue.Count > 0) {
+                MobileEventEntry e = this.injectQueue[0];
+                this.injectQueue.RemoveAt(0);
+                this.SetCurrentEvent(e);
+                return true;
+            }
+            if (this.eventQueue.Count > 0) {
+                MobileEventEntry e = this.eventQueue[0];
+                this.eventQueue.RemoveAt(0);
+                this.SetCurrentEvent(e);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    protected void SetCurrentEvent(MobileEventEntry e) {
+        this.curKind = e.Kind;
+        this.curSeq = this.curSeq + 1L;
+        this.curX = e.X;
+        this.curY = e.Y;
+        this.curButton = e.Button;
+        this.curKeyCode = e.KeyCode;
+        this.curMods = e.Mods;
+        this.curFlag = e.Flag;
+        this.curHwnd = e.Hwnd;
+    }
+
+    public virtual nint CreateWindow(string title, int width, int height) {
+        return this.CreateWindowPhysical(title, width, height);
+    }
+
+    public virtual nint CreateWindowPhysical(string title, int width, int height) {
+        if (width > 0) { this.clientWidth = width; }
+        if (height > 0) { this.clientHeight = height; }
+        this.visible = true;
+        return this.primaryWin;
+    }
+
+    public virtual void ShowWindow(nint hwnd) { this.visible = true; }
+    public virtual void SetCloseIntercept(nint hwnd, bool on) { }
+    public virtual void SetPosition(nint hwnd, int x, int y) { }
+    public virtual int DpiScale(nint hwnd) { return this.dpiScale; }
+    public virtual int DpiRevision(nint hwnd) { return this.dpiRevision; }
+    public virtual int TitlebarHeight(nint hwnd) { return 0; }
+    public virtual int CaptionButtonWidth(nint hwnd) { return 0; }
+    public virtual void ResizeClient(nint hwnd, int w, int h) { this.ResizeClientExact(hwnd, w, h); }
+    public virtual void ResizeClientExact(nint hwnd, int wDev, int hDev) {
+        if (wDev > 0) { this.clientWidth = wDev; }
+        if (hDev > 0) { this.clientHeight = hDev; }
+    }
+    public virtual void Center(nint hwnd) { }
+    public virtual double RefreshRate(nint hwnd) { return 60.0; }
+    public virtual bool RequestDisplayFrame(nint hwnd) { return false; }
+    public virtual bool TakeDisplayFrame(nint hwnd) { return false; }
+    public virtual int ClientWidth(nint hwnd) { return this.clientWidth; }
+    public virtual int ClientHeight(nint hwnd) { return this.clientHeight; }
+    public virtual void Present(nint hwnd, int surfaceId) {
+        ISurfaceHostBridge b = SurfaceBridgeRegistry.Current;
+        if (b != null) { b.TryPresentGpu(surfaceId, hwnd); }
+    }
+    public virtual bool DpiFramePending(nint hwnd) { return false; }
+    public virtual void PresentWithDpi(nint hwnd, int surfaceId, int fullFrameDpiRevision) {
+        this.Present(hwnd, surfaceId);
+    }
+    public virtual void PresentDirty(nint hwnd, int x, int y, int w, int h) { }
+    public virtual void PresentFull(nint hwnd) { }
+    public virtual void SetTitle(nint hwnd, string title) { }
+    public virtual void Minimize(nint hwnd) { }
+    public virtual void ToggleMaximize(nint hwnd) { }
+    public virtual void Close(nint hwnd) { this.PushEvent(6, 0, 0, 0, 0, 0, 0, hwnd != (nint)0 ? hwnd : this.primaryWin); }
+    public virtual void Destroy(nint hwnd) { this.visible = false; }
+    public virtual bool IsMaximized(nint hwnd) { return true; }
+    public virtual bool IsVisible(nint hwnd) { return this.visible; }
+    public virtual bool IsFocused(nint hwnd) { return this.focused; }
+    public virtual void EnableGlass(nint hwnd, int tint) { }
+    public virtual void DisableGlass(nint hwnd) { }
+    public virtual void SetOpacity(nint hwnd, int percent) { }
+    public virtual void SetShapeDescription(nint hwnd, WindowShapeDescription desc) { }
+    public virtual void SetRoundCorners(nint hwnd, bool on) { }
+    public virtual void SetTopmost(nint hwnd, bool on) { }
+    public virtual void SetMinSize(nint hwnd, int minW, int minH) { }
+    public virtual void SetResizable(nint hwnd, bool on) { }
+    public virtual void SetMaximizable(nint hwnd, bool on) { }
+    public virtual void SetToolWindow(nint hwnd, bool on) { }
+    public virtual bool ToolWindow(nint hwnd) { return false; }
+    public virtual void SetCaptionButtons(nint hwnd, int count) { }
+    public virtual void SetChromeHitTest(nint hwnd, ChromeHitTestBody body) { }
+    public virtual void SetTitlebarHeight(nint hwnd, int devicePx) { }
+    public virtual void SetCaptionZone(nint hwnd, int width) { }
+    public virtual void SetChromeMode(nint hwnd, int mode) { }
+    public virtual void SetWindowDarkMode(nint hwnd, bool dark) { }
+    public virtual void ForbidLayered(nint hwnd) { }
+    public virtual void SetForegroundWindow(nint hwnd) { }
+    public virtual void SetTransparent(nint hwnd, bool on) { }
+    public virtual void SetClickThrough(nint hwnd, bool on) { }
+    public virtual void StartWindowDrag(nint hwnd) { }
+    public virtual void SetPointerLock(nint hwnd, bool locked) { }
+    public virtual bool IsPointerLock(nint hwnd) { return false; }
+    public virtual void ConsumeMouseDelta(nint hwnd) { }
+    public virtual double MouseDeltaX(nint hwnd) { return 0.0; }
+    public virtual double MouseDeltaY(nint hwnd) { return 0.0; }
+
+    public virtual int WaitEvent() { return this.WaitEventTimeout(16); }
+
+    public virtual int WaitEventTimeout(int ms) {
+        if (this.PopNextEvent()) { return 1; }
+        if (ms > 0) { this.wakeSem.WaitOne(ms); }
+        return this.PopNextEvent() ? 1 : 0;
+    }
+
+    public virtual int PollEvent() { return this.PopNextEvent() ? 1 : 0; }
+    public virtual void Wake() { this.wakeSem.Release(); }
+
+    public int EventKind() { return this.curKind; }
+    public long EventSeq() { return this.curSeq; }
+    public int EventX() { return this.curX; }
+    public int EventY() { return this.curY; }
+    public int EventButton() { return this.curButton; }
+    public int EventKeyCode() { return this.curKeyCode; }
+    public int EventMods() { return this.curMods; }
+    public int EventFlag() { return this.curFlag; }
+    public nint EventHwnd() { return this.curHwnd; }
+    public nint SizePaintWindow() { return (nint)0; }
+    public int WindowWidth() { return this.clientWidth; }
+    public int WindowHeight() { return this.clientHeight; }
+
+    public void InjectEvent(nint hwnd, int kind, int x, int y, int button, int keycode, int mods) {
+        nint target = hwnd != (nint)0 ? hwnd : this.primaryWin;
+        lock (this.queueLock) {
+            this.injectQueue.Add(new MobileEventEntry(kind, x, y, button, keycode, mods, 0, target));
+        }
+        this.Wake();
+    }
+
+    public int InjectPending() {
+        lock (this.queueLock) { return this.injectQueue.Count; }
+    }
+
+    public List<string> TakeDroppedFiles() {
+        List<string> outList = new List<string>();
+        lock (this.queueLock) {
+            for (int i = 0; i < this.dropFiles.Count; i = i + 1) {
+                outList.Add(this.dropFiles[i]);
+            }
+            this.dropFiles.Clear();
+        }
+        return outList;
+    }
+
+    public bool DropPending() {
+        lock (this.queueLock) { return this.dropFiles.Count > 0; }
+    }
+
+    public int RawTickMs() { return (int)Stopwatch.GetMilliseconds(); }
+    public int GetTickUs() { return (int)(Stopwatch.GetMicroseconds() & 0x7FFFFFFFL); }
+    public void SleepMs(int ms) { if (ms > 0) { Thread.Sleep(ms); } }
+
+    public virtual void SetCursor(int cursorType) { }
+    public virtual void SetCursorVisible(bool visible) { this.cursorVisible = visible; }
+    public virtual bool IsCursorVisible() { return this.cursorVisible; }
+    public virtual void SetTouchInputMode(int mode) { this.touchInputMode = mode; }
+    public virtual void SetSizePaint(SizePaintBody body) { this.sizePaintUnused = body; }
+    public virtual void SetResizeBackground(int color) { }
+    public virtual int DefaultTitlebarHeight() { return 0; }
+    public virtual int DefaultCaptionButtonWidth() { return 0; }
+    public virtual int DpiScale() { return this.dpiScale; }
+
+    public virtual int SafeAreaTop() { return this.safeTop; }
+    public virtual int SafeAreaBottom() { return this.safeBottom; }
+    public virtual int SafeAreaLeft() { return this.safeLeft; }
+    public virtual int SafeAreaRight() { return this.safeRight; }
+    public virtual int KeyboardHeight() { return this.keyboardHeight; }
+    public virtual void HapticFeedback(int type) { }
+
+    public virtual int SensorGet(int sensorType, float[] outVec) {
+        if (sensorType < 0 || sensorType >= 8 || outVec == null || outVec.Length < 3) { return -1; }
+        if (this.sensorPresent[sensorType] == 0) { return -1; }
+        int b = sensorType * 3;
+        outVec[0] = this.sensorValues[b];
+        outVec[1] = this.sensorValues[b + 1];
+        outVec[2] = this.sensorValues[b + 2];
+        return 0;
+    }
+
+    public virtual int SensorSet(int sensorType, float x, float y, float z) {
+        if (sensorType < 0 || sensorType >= 8) { return -1; }
+        int b = sensorType * 3;
+        this.sensorValues[b] = x;
+        this.sensorValues[b + 1] = y;
+        this.sensorValues[b + 2] = z;
+        this.sensorPresent[sensorType] = 1;
+        return 0;
+    }
+
+    public virtual int NotificationSend(string title, string body, string action, int badge, string sound) { return 0; }
+    public virtual int NetworkType() { return this.networkType; }
+    public virtual void SetNetworkType(int type) { this.networkType = type; }
+    public virtual bool IsDarkMode() { return this.darkMode; }
+    public virtual void SetDarkMode(bool isDark) { this.darkMode = isDark; }
+    public virtual int ShareText(string text, string title) { return 0; }
+    public virtual string PickFile(string filter) { return ""; }
+
+    public virtual int PermissionCheck(int permType) {
+        return this.permissions.ContainsKey(permType) ? this.permissions[permType] : 0;
+    }
+
+    public virtual int PermissionRequest(int permType) {
+        return this.PermissionCheck(permType);
+    }
+
+    public virtual void SetPermission(int permType, int status) {
+        this.permissions[permType] = status;
+    }
+
+    public virtual void ScreenKeepAwake(bool enable) { this.keepAwake = enable; }
+    public virtual bool ScreenIsKeepAwake() { return this.keepAwake; }
+    public virtual void ScreenSetBrightness(float val) { this.brightness = val; }
+    public virtual float ScreenGetBrightness() { return this.brightness; }
+
+    public virtual int LocationGet(double[] outCoords, float[] outMetrics) {
+        if (!this.locValid) { return -1; }
+        if (outCoords != null && outCoords.Length >= 3) {
+            outCoords[0] = this.locLat;
+            outCoords[1] = this.locLon;
+            outCoords[2] = this.locAlt;
+        }
+        if (outMetrics != null && outMetrics.Length >= 2) {
+            outMetrics[0] = this.locAcc;
+            outMetrics[1] = this.locSpeed;
+        }
+        return 0;
+    }
+
+    public virtual void LocationSet(double lat, double lon, double alt, float acc, float speed) {
+        this.locLat = lat;
+        this.locLon = lon;
+        this.locAlt = alt;
+        this.locAcc = acc;
+        this.locSpeed = speed;
+        this.locValid = true;
+    }
+
+    public virtual string DeviceInfoGet(int infoKey) {
+        if (this.deviceInfo.ContainsKey(infoKey)) { return this.deviceInfo[infoKey]; }
+        if (infoKey == 3) { return OperatingSystem.Platform; }
+        return "";
+    }
+
+    public virtual bool DeviceIsFoldable() { return this.deviceFoldable; }
+    public virtual void DeviceInfoSet(int infoKey, string val) { this.deviceInfo[infoKey] = val != null ? val : ""; }
+
+    public virtual bool BiometricsCanAuthenticate() { return this.bioCanAuth; }
+    public virtual int BiometricsType() { return this.bioType; }
+    public virtual bool BiometricsAuthenticate(string title, string subtitle) { return this.bioCanAuth && this.bioAuthResult; }
+    public virtual void BiometricsSetMock(bool canAuth, int type, bool authResult) {
+        this.bioCanAuth = canAuth;
+        this.bioType = type;
+        this.bioAuthResult = authResult;
+    }
+
+    public virtual void SystemBarSetStatus(bool vis, int style, int color) {
+        this.statusBarVisible = vis;
+        this.statusBarStyle = style;
+        this.statusBarColor = color;
+    }
+
+    public virtual bool SystemBarIsStatusVisible() { return this.statusBarVisible; }
+    public virtual int SystemBarStyle() { return this.statusBarStyle; }
+    public virtual int SystemBarColor() { return this.statusBarColor; }
+    public virtual void SystemBarSetNavVisible(bool vis) { this.navBarVisible = vis; }
+    public virtual bool SystemBarIsNavVisible() { return this.navBarVisible; }
+
+    public virtual string TakeOpenUrl() {
+        string u = this.pendingOpenUrl;
+        this.pendingOpenUrl = "";
+        return u;
+    }
+
+    public virtual void InjectOpenUrl(string url) { this.pendingOpenUrl = url != null ? url : ""; }
+    public virtual bool SweepLayered() { return false; }
+
+    public virtual bool ClipboardSet(string text) {
+        this.clipboardText = text != null ? text : "";
+        return true;
+    }
+
+    public virtual string ClipboardGet() { return this.clipboardText; }
+    public virtual void ImeSetCaret(int x, int y) { }
+    public virtual void ImeSetOpen(bool on) { }
+    public virtual string ImeComposing() { return this.imeComposingText; }
+    public virtual int[] AppIconPixels() { return null; }
+    public virtual int AppIconSide() { return 0; }
+
+    public virtual string AppFilesDir() { return ""; }
+    public virtual bool PreferInlineFilePicker() { return true; }
+    public virtual bool ShouldClampDesignDpiScale() { return true; }
+    public virtual bool SupportsDynamicDpiSync() { return false; }
+    public virtual bool SupportsNativeBoldText() { return false; }
+    public virtual string ImageMemReport() { return ImageCodec.MemReport(); }
+    public virtual bool IsMobileHost() { return true; }
+
+    public virtual int GuardCall(nint fn, nint arg) { return PlatformGuard.GuardCall(fn, arg); }
+    public virtual nint GuardWndProc(nint proc) { return proc; }
+    public virtual int GuardRecovered() { return PlatformGuard.GuardRecovered(); }
+    public virtual WindowLifetime CaptureWindowLifetime(nint handle) { return null; }
+}
+#endif

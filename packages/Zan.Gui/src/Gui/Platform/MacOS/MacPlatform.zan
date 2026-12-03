@@ -1,0 +1,291 @@
+#if MACOS
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Gui;
+using Gui.Backend;
+using Gui.Platform.Abstractions;
+using Gui.Platform.Common;
+using Gui.Backend.Platform.Abstractions;
+using Gui.Backend.Platform.Desktop;
+
+namespace Gui.Platform.MacOS;
+
+internal class MacWinRecord {
+    public nint NsWindow;
+    public nint ContentView;
+    public int Width;
+    public int Height;
+    public int Scale;
+    public bool Visible;
+    public bool Maximized;
+    public bool Focused;
+    public bool Topmost;
+    public bool ToolWin;
+    public bool Resizable;
+    public bool Maximizable;
+    public int TitlebarHeight;
+    public int CaptionButtons;
+    public int CaptionZone;
+    public ChromeHitTestBody ChromeHitTest;
+
+    public MacWinRecord(nint win, nint view, int w, int h, int scale) {
+        this.NsWindow = win;
+        this.ContentView = view;
+        this.Width = w;
+        this.Height = h;
+        this.Scale = scale;
+        this.Visible = false;
+        this.Maximized = false;
+        this.Focused = false;
+        this.Topmost = false;
+        this.ToolWin = false;
+        this.Resizable = true;
+        this.Maximizable = true;
+        this.TitlebarHeight = 32;
+        this.CaptionButtons = 5;
+        this.CaptionZone = 0;
+        this.ChromeHitTest = null;
+    }
+}
+
+internal struct MacEventEntry {
+    public int Kind;
+    public int X;
+    public int Y;
+    public int Button;
+    public int KeyCode;
+    public int Mods;
+    public int Flag;
+    public nint Hwnd;
+
+    public MacEventEntry(int kind, int x, int y, int button, int keycode, int mods, int flag, nint hwnd) {
+        this.Kind = kind;
+        this.X = x;
+        this.Y = y;
+        this.Button = button;
+        this.KeyCode = keycode;
+        this.Mods = mods;
+        this.Flag = flag;
+        this.Hwnd = hwnd;
+    }
+}
+
+// macOS 纯 Zan Cocoa/AppKit 平台窗口与事件壳（动态加载 libobjc / AppKit / CoreGraphics / CoreFoundation，零 C 驱动依赖）。
+public partial class MacPlatform : DesktopBase, IPlatformWindow, IPlatformShell {
+    private static bool loaded = false;
+    private static nint objcLib = (nint)0;
+    private static nint appKitLib = (nint)0;
+    private static nint cgLib = (nint)0;
+    private static nint cfLib = (nint)0;
+    private static nint nsApp = (nint)0;
+
+    private static nint fnObjcGetClass = (nint)0;
+    private static nint fnSelRegisterName = (nint)0;
+    private static nint fnObjcMsgSend = (nint)0;
+
+    private static nint fnCfDataCreate = (nint)0;
+    private static nint fnCfRelease = (nint)0;
+
+    private static nint fnCgColorSpaceCreateDeviceRgb = (nint)0;
+    private static nint fnCgColorSpaceRelease = (nint)0;
+    private static nint fnCgDataProviderCreateWithCfData = (nint)0;
+    private static nint fnCgDataProviderRelease = (nint)0;
+    private static nint fnCgImageCreate = (nint)0;
+    private static nint fnCgImageRelease = (nint)0;
+    private static nint fnCgMainDisplayId = (nint)0;
+    private static nint fnCgDisplayCopyDisplayMode = (nint)0;
+    private static nint fnCgDisplayModeRelease = (nint)0;
+    private static nint fnCgDisplayModeGetPixelWidth = (nint)0;
+    private static nint fnCgDisplayModeGetWidth = (nint)0;
+    private static nint fnCgDisplayModeGetRefreshRate = (nint)0;
+    private static nint fnCgAssociateMouseAndCursor = (nint)0;
+    private static nint fnCgGetLastMouseDelta = (nint)0;
+    private static nint fnCgEventGetDoubleValueField = (nint)0;
+    private static nint fnCgEventGetIntegerValueField = (nint)0;
+
+    private static List<MacWinRecord> windows;
+    private static List<MacEventEntry> eventQueue;
+    private static List<MacEventEntry> injectQueue;
+    private static List<string> dropFiles;
+    private static nint primaryWin = (nint)0;
+    private static int cachedScale = 100;
+    private static int dpiRevision = 0;
+
+    private static int curKind = 0;
+    private static long curSeq = 0L;
+    private static int curX = 0;
+    private static int curY = 0;
+    private static int curButton = 0;
+    private static int curKeyCode = 0;
+    private static int curMods = 0;
+    private static int curFlag = 0;
+    private static nint curHwnd = (nint)0;
+
+    private static bool cursorVisible = true;
+    private static nint pointerLockWin = (nint)0;
+    private static double mouseDeltaX = 0.0;
+    private static double mouseDeltaY = 0.0;
+    private static nint scratchRectBuf = (nint)0;
+    private static SizePaintBody sizePaintUnused;
+
+    private static nint MacClass(string name) {
+        if (MacPlatform.fnObjcGetClass == (nint)0) { return (nint)0; }
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcGetClass, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static nint MacSel(string name) {
+        if (MacPlatform.fnSelRegisterName == (nint)0) { return (nint)0; }
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnSelRegisterName, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static nint MacNsString(string text) {
+        nint cls = MacPlatform.MacClass("NSString");
+        nint sel = MacPlatform.MacSel("stringWithUTF8String:");
+        if (cls == (nint)0 || sel == (nint)0) { return (nint)0; }
+        nint utf8 = Marshal.StringToHGlobalUtf8(text != null ? text : "");
+        if (utf8 == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, cls, sel, utf8);
+        } finally {
+            Marshal.FreeHGlobal(utf8);
+        }
+    }
+
+    private static string ReadNsString(nint nsStr) {
+        if (nsStr == (nint)0 || MacPlatform.fnObjcMsgSend == (nint)0) { return ""; }
+        nint cstr = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, nsStr, MacPlatform.MacSel("UTF8String"));
+        if (cstr == (nint)0) { return ""; }
+        string s = Marshal.PtrToStringUtf8(cstr);
+        return s != null ? s : "";
+    }
+
+    private static bool EnsureInit() {
+        if (MacPlatform.loaded) { return MacPlatform.nsApp != (nint)0; }
+        MacPlatform.loaded = true;
+        MacPlatform.windows = new List<MacWinRecord>();
+        MacPlatform.eventQueue = new List<MacEventEntry>();
+        MacPlatform.injectQueue = new List<MacEventEntry>();
+        MacPlatform.dropFiles = new List<string>();
+        MacPlatform.scratchRectBuf = NativeMemory.Alloc(32);
+
+        MacPlatform.objcLib = Interop.Load("/usr/lib/libobjc.A.dylib");
+        MacPlatform.appKitLib = Interop.Load("/System/Library/Frameworks/AppKit.framework/AppKit");
+        MacPlatform.cgLib = Interop.Load("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
+        MacPlatform.cfLib = Interop.Load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
+        if (MacPlatform.objcLib == (nint)0 || MacPlatform.appKitLib == (nint)0) {
+            return false;
+        }
+
+        MacPlatform.fnObjcGetClass = Interop.Symbol(MacPlatform.objcLib, "objc_getClass");
+        MacPlatform.fnSelRegisterName = Interop.Symbol(MacPlatform.objcLib, "sel_registerName");
+        MacPlatform.fnObjcMsgSend = Interop.Symbol(MacPlatform.objcLib, "objc_msgSend");
+        if (MacPlatform.fnObjcGetClass == (nint)0 || MacPlatform.fnSelRegisterName == (nint)0 || MacPlatform.fnObjcMsgSend == (nint)0) {
+            return false;
+        }
+
+        if (MacPlatform.cfLib != (nint)0) {
+            MacPlatform.fnCfDataCreate = Interop.Symbol(MacPlatform.cfLib, "CFDataCreate");
+            MacPlatform.fnCfRelease = Interop.Symbol(MacPlatform.cfLib, "CFRelease");
+        }
+        if (MacPlatform.cgLib != (nint)0) {
+            MacPlatform.fnCgColorSpaceCreateDeviceRgb = Interop.Symbol(MacPlatform.cgLib, "CGColorSpaceCreateDeviceRGB");
+            MacPlatform.fnCgColorSpaceRelease = Interop.Symbol(MacPlatform.cgLib, "CGColorSpaceRelease");
+            MacPlatform.fnCgDataProviderCreateWithCfData = Interop.Symbol(MacPlatform.cgLib, "CGDataProviderCreateWithCFData");
+            MacPlatform.fnCgDataProviderRelease = Interop.Symbol(MacPlatform.cgLib, "CGDataProviderRelease");
+            MacPlatform.fnCgImageCreate = Interop.Symbol(MacPlatform.cgLib, "CGImageCreate");
+            MacPlatform.fnCgImageRelease = Interop.Symbol(MacPlatform.cgLib, "CGImageRelease");
+            MacPlatform.fnCgMainDisplayId = Interop.Symbol(MacPlatform.cgLib, "CGMainDisplayID");
+            MacPlatform.fnCgDisplayCopyDisplayMode = Interop.Symbol(MacPlatform.cgLib, "CGDisplayCopyDisplayMode");
+            MacPlatform.fnCgDisplayModeRelease = Interop.Symbol(MacPlatform.cgLib, "CGDisplayModeRelease");
+            MacPlatform.fnCgDisplayModeGetPixelWidth = Interop.Symbol(MacPlatform.cgLib, "CGDisplayModeGetPixelWidth");
+            MacPlatform.fnCgDisplayModeGetWidth = Interop.Symbol(MacPlatform.cgLib, "CGDisplayModeGetWidth");
+            MacPlatform.fnCgDisplayModeGetRefreshRate = Interop.Symbol(MacPlatform.cgLib, "CGDisplayModeGetRefreshRate");
+            MacPlatform.fnCgAssociateMouseAndCursor = Interop.Symbol(MacPlatform.cgLib, "CGAssociateMouseAndMouseCursorPosition");
+            MacPlatform.fnCgGetLastMouseDelta = Interop.Symbol(MacPlatform.cgLib, "CGGetLastMouseDelta");
+            MacPlatform.fnCgEventGetDoubleValueField = Interop.Symbol(MacPlatform.cgLib, "CGEventGetDoubleValueField");
+            MacPlatform.fnCgEventGetIntegerValueField = Interop.Symbol(MacPlatform.cgLib, "CGEventGetIntegerValueField");
+        }
+
+        nint appCls = MacPlatform.MacClass("NSApplication");
+        if (appCls == (nint)0) { return false; }
+        MacPlatform.nsApp = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, appCls, MacPlatform.MacSel("sharedApplication"));
+        if (MacPlatform.nsApp != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, MacPlatform.nsApp, MacPlatform.MacSel("setActivationPolicy:"), 0L);
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, MacPlatform.nsApp, MacPlatform.MacSel("finishLaunching"));
+        }
+        MacPlatform.cachedScale = MacPlatform.QueryDisplayScale();
+        return MacPlatform.nsApp != (nint)0;
+    }
+
+    private static int QueryDisplayScale() {
+        if (MacPlatform.fnCgMainDisplayId == (nint)0 || MacPlatform.fnCgDisplayCopyDisplayMode == (nint)0
+            || MacPlatform.fnCgDisplayModeGetPixelWidth == (nint)0 || MacPlatform.fnCgDisplayModeGetWidth == (nint)0) {
+            return 100;
+        }
+        uint disp = NativeMemory.InvokeWithCC<uint>("c", MacPlatform.fnCgMainDisplayId);
+        nint mode = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnCgDisplayCopyDisplayMode, disp);
+        if (mode == (nint)0) { return 100; }
+        long pw = NativeMemory.InvokeWithCC<long>("c", MacPlatform.fnCgDisplayModeGetPixelWidth, mode);
+        long lw = NativeMemory.InvokeWithCC<long>("c", MacPlatform.fnCgDisplayModeGetWidth, mode);
+        if (MacPlatform.fnCgDisplayModeRelease != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnCgDisplayModeRelease, mode);
+        }
+        if (lw > 0L && pw > 0L) {
+            int s = (int)((pw * 100L + lw / 2L) / lw);
+            if (s >= 100 && s <= 400) { return s; }
+        }
+        return 100;
+    }
+
+    private static MacWinRecord FindWin(nint hwnd) {
+        if (MacPlatform.windows == null) { return null; }
+        for (int i = 0; i < MacPlatform.windows.Count; i = i + 1) {
+            if (MacPlatform.windows[i].NsWindow == hwnd) { return MacPlatform.windows[i]; }
+        }
+        return null;
+    }
+
+    private static bool ReadKvcPoint(nint obj, string key, out double ox, out double oy) {
+        ox = 0.0;
+        oy = 0.0;
+        if (obj == (nint)0 || MacPlatform.scratchRectBuf == (nint)0) { return false; }
+        nint nsVal = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, obj, MacPlatform.MacSel("valueForKey:"), MacPlatform.MacNsString(key));
+        if (nsVal == (nint)0) { return false; }
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, nsVal, MacPlatform.MacSel("getValue:size:"), MacPlatform.scratchRectBuf, 16L);
+        Span<double> d = new Span<double>(MacPlatform.scratchRectBuf, 2);
+        ox = d[0];
+        oy = d[1];
+        return true;
+    }
+
+    private static bool ReadKvcRect(nint obj, string key, out double ox, out double oy, out double ow, out double oh) {
+        ox = 0.0;
+        oy = 0.0;
+        ow = 0.0;
+        oh = 0.0;
+        if (obj == (nint)0 || MacPlatform.scratchRectBuf == (nint)0) { return false; }
+        nint nsVal = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, obj, MacPlatform.MacSel("valueForKey:"), MacPlatform.MacNsString(key));
+        if (nsVal == (nint)0) { return false; }
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, nsVal, MacPlatform.MacSel("getValue:size:"), MacPlatform.scratchRectBuf, 32L);
+        Span<double> d = new Span<double>(MacPlatform.scratchRectBuf, 4);
+        ox = d[0];
+        oy = d[1];
+        ow = d[2];
+        oh = d[3];
+        return true;
+    }
+}
+#endif

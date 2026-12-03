@@ -1,13 +1,12 @@
 using System;
 using System.Drawing.Imaging;
 using System.Text;
-#if !WASM
-using Gui.Engine;
-#endif
+using Gui.Graphics.Gl;
+using Gui.Graphics;
 
 namespace Game.Graphics.Gpu;
 
-// 跨平台极薄原生桥：仅对接全平台已导出的 zan_gui_gpu_* 入口；图像解码与缓存走纯 Zan ImageCodec。
+// 纯 Zan 跨平台 GPU 桥：直接对接 GuiRuntime 强类型接口；图像解码与缓存走纯 Zan ImageCodec。
 internal static class GlBridge {
     public const uint TRIANGLES = 0x0004u;
     public const uint SRC_ALPHA = 0x0302u;
@@ -55,73 +54,35 @@ internal static class GlBridge {
     public const uint CCW = 0x0901u;
     public const uint POLYGON_OFFSET_FILL = 0x8037u;
 
-#if !WASM
-    private static int zan_gui_gpu_begin(int surfaceId, nint frameOut) { return GuiAbi.GpuBegin(surfaceId, frameOut); }
-    private static void zan_gui_gpu_end(int surfaceId) { GuiAbi.GpuEnd(surfaceId); }
-    private static void zan_gui_gpu_end_opaque(int surfaceId) { GuiAbi.GpuEndOpaque(surfaceId); }
-    private static uint zan_gui_gpu_program(string vs, string fs) { return GuiAbi.GpuProgram(vs, fs); }
-    private static uint zan_gui_gpu_texture(nint bitmap) { return GuiAbi.GpuTexture(bitmap); }
-    private static int zan_gui_gpu_register_cleanup(nint callback) { return GuiAbi.GpuRegisterCleanup(callback); }
-    private static nint zan_gui_surface_bitmap(int surfaceId) { return GuiAbi.SurfaceBitmap(surfaceId); }
-    private static void zan_gui_blit_pixels_batch(int surfaceId, nint bitmap, nint quads, int count) { GuiAbi.BlitPixelsBatch(surfaceId, bitmap, quads, count); }
-#else
-    [DllImport("zan_gui")]
-    private static extern int zan_gui_gpu_begin(int surfaceId, nint frameOut);
-    [DllImport("zan_gui")]
-    private static extern void zan_gui_gpu_end(int surfaceId);
-    [DllImport("zan_gui")]
-    private static extern void zan_gui_gpu_end_opaque(int surfaceId);
-    [DllImport("zan_gui")]
-    private static extern uint zan_gui_gpu_program(string vs, string fs);
-    [DllImport("zan_gui")]
-    private static extern uint zan_gui_gpu_texture(nint bitmap);
-    [DllImport("zan_gui")]
-    private static extern int zan_gui_gpu_register_cleanup(nint callback);
-    [DllImport("zan_gui")]
-    private static extern nint zan_gui_surface_bitmap(int surfaceId);
-    [DllImport("zan_gui")]
-    private static extern void zan_gui_blit_pixels_batch(int surfaceId, nint bitmap, nint quads, int count);
-#endif
-
-    private static nint frameScratch;
     private static nint cstrScratch;
     private static nint uintScratch;
     private static nint whitePixelBuf;
     private static nint whiteBitmapBuf;
 
     public static int PtrSize() {
-#if WASM
-        return 4;
-#else
-        return 8;
-#endif
+        return sizeof(nint);
     }
 
     public static nint LoadApiSlot(nint table, int slot) {
-        int ps = PtrSize();
+        int ps = sizeof(nint);
         return new Span<nint>(table + (nint)(slot * ps), 1)[0];
     }
 
     public static bool GpuBegin(int surfaceId, out GpuFrameInfo info) {
         info = new GpuFrameInfo();
-        if (frameScratch == 0) {
-            frameScratch = NativeMemory.Alloc(64);
-        }
-        NativeMemory.Fill(frameScratch, 0, 64);
-        if (zan_gui_gpu_begin(surfaceId, frameScratch) == 0) {
+        GuiGpuFrame raw;
+        if (!GuiRuntime.TryGpuBegin(surfaceId, out raw)) {
             return false;
         }
-        int ps = PtrSize();
-        info.ApiPtr = new Span<nint>(frameScratch, 1)[0];
-        info.Framebuffer = new Span<uint>(frameScratch + (nint)ps, 1)[0];
-        info.Width = new Span<int>(frameScratch + (nint)(ps + 4), 1)[0];
-        info.Height = new Span<int>(frameScratch + (nint)(ps + 8), 1)[0];
-        info.ClipX = new Span<int>(frameScratch + (nint)(ps + 12), 1)[0];
-        info.ClipY = new Span<int>(frameScratch + (nint)(ps + 16), 1)[0];
-        info.ClipW = new Span<int>(frameScratch + (nint)(ps + 20), 1)[0];
-        info.ClipH = new Span<int>(frameScratch + (nint)(ps + 24), 1)[0];
-        int epochOff = ps == 8 ? 40 : 32;
-        info.Epoch = new Span<ulong>(frameScratch + (nint)epochOff, 1)[0];
+        info.ApiPtr = raw.ApiTable;
+        info.Framebuffer = raw.Framebuffer;
+        info.Width = raw.Width;
+        info.Height = raw.Height;
+        info.ClipX = raw.ClipX;
+        info.ClipY = raw.ClipY;
+        info.ClipW = raw.ClipWidth;
+        info.ClipH = raw.ClipHeight;
+        info.Epoch = raw.Epoch;
         return info.ApiPtr != 0;
     }
 
@@ -131,21 +92,21 @@ internal static class GlBridge {
     public static void SetOpaque(int surfaceId, bool on) { if (surfaceId >= 0 && surfaceId < 64) { GlBridge.opaqueSurface[surfaceId] = on; } }
 
     public static void GpuEnd(int surfaceId) {
-        if (surfaceId >= 0 && surfaceId < 64 && GlBridge.opaqueSurface[surfaceId]) { zan_gui_gpu_end_opaque(surfaceId); return; }
-        zan_gui_gpu_end(surfaceId);
+        if (surfaceId >= 0 && surfaceId < 64 && GlBridge.opaqueSurface[surfaceId]) { GuiRuntime.GpuEndOpaque(surfaceId); return; }
+        GuiRuntime.GpuEnd(surfaceId);
     }
 
     public static void GpuEndOpaque(int surfaceId) {
-        zan_gui_gpu_end_opaque(surfaceId);
+        GuiRuntime.GpuEndOpaque(surfaceId);
     }
 
     public static uint GpuProgram(string vs, string fs) {
-        return zan_gui_gpu_program(vs, fs);
+        return GuiRuntime.GpuProgram(vs, fs);
     }
 
     public static uint GpuTexture(nint bitmapPtr) {
         if (bitmapPtr == 0) { return 0u; }
-        return zan_gui_gpu_texture(bitmapPtr);
+        return GuiRuntime.GpuTexture(bitmapPtr);
     }
 
     public static nint WhiteBitmapPtr() {
@@ -166,16 +127,16 @@ internal static class GlBridge {
         return whiteBitmapBuf;
     }
 
-    public static int RegisterCleanup(nint callback) {
-        return zan_gui_gpu_register_cleanup(callback);
+    public static bool RegisterCleanup(Action<int> callback) {
+        return GuiRuntime.GpuRegisterCleanup(callback);
     }
 
     public static nint SurfaceBitmap(int surfaceId) {
-        return zan_gui_surface_bitmap(surfaceId);
+        return GuiRuntime.SurfaceBitmap(surfaceId);
     }
 
     public static void BlitPixelsBatch(int surfaceId, nint bitmap, nint quads, int count) {
-        zan_gui_blit_pixels_batch(surfaceId, bitmap, quads, count);
+        GuiRuntime.BlitPixelsBatch(surfaceId, bitmap, quads, count);
     }
 
     public static nint ImageGet(string key) {
@@ -275,21 +236,7 @@ internal static class GlBridge {
 #if ANDROID || OHOS
         return true;
 #else
-        if (gl == null || gl.GetString == null) { return false; }
-        nint verPtr = gl.GetString(VERSION);
-        if (verPtr == 0) { return false; }
-        // 检查前 64 字节中是否包含 "OpenGL ES"
-        Span<byte> b = new Span<byte>(verPtr, 64);
-        int len = 0;
-        while (len < 64 && b[len] != 0) { len = len + 1; }
-        for (int i = 0; i + 9 <= len; i = i + 1) {
-            if (b[i] == 79 && b[i + 1] == 112 && b[i + 2] == 101 && b[i + 3] == 110
-                && b[i + 4] == 71 && b[i + 5] == 76 && b[i + 6] == 32
-                && b[i + 7] == 69 && b[i + 8] == 83) {
-                return true;
-            }
-        }
-        return false;
+        return GuiRuntime.GpuIsGles();
 #endif
     }
 }

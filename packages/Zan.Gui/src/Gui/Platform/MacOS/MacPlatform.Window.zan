@@ -1,0 +1,395 @@
+#if MACOS
+using System;
+using System.Runtime.InteropServices;
+using Gui;
+using Gui.Backend;
+using Gui.Platform.Abstractions;
+
+namespace Gui.Platform.MacOS;
+
+// macOS 窗口生命周期、帧呈现、Chrome/外框模式与指针锁定实现。
+public partial class MacPlatform {
+    public nint CreateWindow(string title, int width, int height) {
+        return this.CreateWindowPhysical(title, width, height);
+    }
+
+    public nint CreateWindowPhysical(string title, int width, int height) {
+        if (!MacPlatform.EnsureInit()) { return (nint)0; }
+        int w = width > 0 ? width : 800;
+        int h = height > 0 ? height : 600;
+        nint winCls = MacPlatform.MacClass("NSWindow");
+        if (winCls == (nint)0) { return (nint)0; }
+        nint allocWin = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, winCls, MacPlatform.MacSel("alloc"));
+        if (allocWin == (nint)0) { return (nint)0; }
+        long styleMask = 1L | 2L | 4L | 8L; // Titled | Closable | Miniaturizable | Resizable
+        nint win = NativeMemory.InvokeWithCC<nint>(
+            "c", MacPlatform.fnObjcMsgSend, allocWin,
+            MacPlatform.MacSel("initWithContentRect:styleMask:backing:defer:"),
+            100.0, 100.0, (double)w, (double)h, styleMask, 2L, 0);
+        if (win == (nint)0) { return (nint)0; }
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, win, MacPlatform.MacSel("setReleasedWhenClosed:"), 0);
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, win, MacPlatform.MacSel("setAcceptsMouseMovedEvents:"), 1);
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, win, MacPlatform.MacSel("setTitle:"), MacPlatform.MacNsString(title != null ? title : ""));
+
+        nint contentView = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, win, MacPlatform.MacSel("contentView"));
+        if (contentView != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, contentView, MacPlatform.MacSel("setWantsLayer:"), 1);
+        }
+
+        MacWinRecord rec = new MacWinRecord(win, contentView, w, h, MacPlatform.cachedScale);
+        MacPlatform.windows.Add(rec);
+        if (MacPlatform.primaryWin == (nint)0) { MacPlatform.primaryWin = win; }
+        return win;
+    }
+
+    public void ShowWindow(nint hwnd) {
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec != null) { rec.Visible = true; }
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("makeKeyAndOrderFront:"), (nint)0);
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, MacPlatform.nsApp, MacPlatform.MacSel("activateIgnoringOtherApps:"), 1);
+    }
+
+    public void SetCloseIntercept(nint hwnd, bool on) { }
+
+    public void SetPosition(nint hwnd, int x, int y) {
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setFrameTopLeftPoint:"), (double)x, (double)y);
+    }
+
+    public int DpiScale(nint hwnd) {
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        return rec != null ? rec.Scale : MacPlatform.cachedScale;
+    }
+
+    public int DpiRevision(nint hwnd) { return MacPlatform.dpiRevision; }
+
+    public int TitlebarHeight(nint hwnd) {
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        return rec != null ? rec.TitlebarHeight : 32;
+    }
+
+    public int CaptionButtonWidth(nint hwnd) { return 46; }
+
+    public void ResizeClient(nint hwnd, int w, int h) {
+        this.ResizeClientExact(hwnd, w, h);
+    }
+
+    public void ResizeClientExact(nint hwnd, int wDev, int hDev) {
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0 || wDev <= 0 || hDev <= 0) { return; }
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec != null) {
+            rec.Width = wDev;
+            rec.Height = hDev;
+        }
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setContentSize:"), (double)wDev, (double)hDev);
+    }
+
+    public void Center(nint hwnd) {
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("center"));
+    }
+
+    public double RefreshRate(nint hwnd) {
+        if (MacPlatform.fnCgMainDisplayId != (nint)0 && MacPlatform.fnCgDisplayCopyDisplayMode != (nint)0
+            && MacPlatform.fnCgDisplayModeGetRefreshRate != (nint)0) {
+            uint disp = NativeMemory.InvokeWithCC<uint>("c", MacPlatform.fnCgMainDisplayId);
+            nint mode = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnCgDisplayCopyDisplayMode, disp);
+            if (mode != (nint)0) {
+                double hz = NativeMemory.InvokeWithCC<double>("c", MacPlatform.fnCgDisplayModeGetRefreshRate, mode);
+                if (MacPlatform.fnCgDisplayModeRelease != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnCgDisplayModeRelease, mode);
+                }
+                if (hz >= 24.0 && hz <= 480.0) { return hz; }
+            }
+        }
+        return 60.0;
+    }
+
+    public bool RequestDisplayFrame(nint hwnd) { return false; }
+    public bool TakeDisplayFrame(nint hwnd) { return false; }
+
+    public int ClientWidth(nint hwnd) {
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        return rec != null ? rec.Width : 0;
+    }
+
+    public int ClientHeight(nint hwnd) {
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        return rec != null ? rec.Height : 0;
+    }
+
+    public void Present(nint hwnd, int surfaceId) {
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0 || surfaceId <= 0) { return; }
+        ISurfaceHostBridge bridge = SurfaceBridgeRegistry.Current;
+        if (bridge == null) { return; }
+        if (bridge.TryPresentGpu(surfaceId, hwnd)) { return; }
+
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec == null || rec.ContentView == (nint)0) { return; }
+        nint pixels = bridge.GetSurfacePixelsPtr(surfaceId);
+        int sw = bridge.SurfaceWidth(surfaceId);
+        int sh = bridge.SurfaceHeight(surfaceId);
+        if (pixels == (nint)0 || sw <= 0 || sh <= 0) { return; }
+
+        if (MacPlatform.fnCfDataCreate == (nint)0 || MacPlatform.fnCgColorSpaceCreateDeviceRgb == (nint)0
+            || MacPlatform.fnCgDataProviderCreateWithCfData == (nint)0 || MacPlatform.fnCgImageCreate == (nint)0) {
+            return;
+        }
+        nint layer = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, rec.ContentView, MacPlatform.MacSel("layer"));
+        if (layer == (nint)0) { return; }
+
+        long byteCount = (long)sw * (long)sh * 4L;
+        nint cfData = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnCfDataCreate, (nint)0, pixels, byteCount);
+        if (cfData == (nint)0) { return; }
+        nint provider = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnCgDataProviderCreateWithCfData, cfData);
+        nint cs = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnCgColorSpaceCreateDeviceRgb);
+        nint cgImg = (nint)0;
+        if (provider != (nint)0 && cs != (nint)0) {
+            // kCGBitmapByteOrder32Little (2 << 12) | kCGImageAlphaPremultipliedFirst (2) = 0x2002 (BGRA/ARGB32 little-endian)
+            cgImg = NativeMemory.InvokeWithCC<nint>(
+                "c", MacPlatform.fnCgImageCreate,
+                (long)sw, (long)sh, 8L, 32L, (long)(sw * 4), cs, 0x2002U, provider, (nint)0, 0, 0);
+            if (cgImg != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, layer, MacPlatform.MacSel("setContents:"), cgImg);
+                if (MacPlatform.fnCgImageRelease != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnCgImageRelease, cgImg);
+                }
+            }
+        }
+        if (cs != (nint)0 && MacPlatform.fnCgColorSpaceRelease != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnCgColorSpaceRelease, cs);
+        }
+        if (provider != (nint)0 && MacPlatform.fnCgDataProviderRelease != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnCgDataProviderRelease, provider);
+        }
+        if (MacPlatform.fnCfRelease != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnCfRelease, cfData);
+        }
+    }
+
+    public void PresentWithDpi(nint hwnd, int surfaceId, int fullFrameDpiRevision) {
+        this.Present(hwnd, surfaceId);
+    }
+
+    public void PresentDirty(nint hwnd, int x, int y, int w, int h) { }
+    public void PresentFull(nint hwnd) { }
+
+    public void SetTitle(nint hwnd, string title) {
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setTitle:"), MacPlatform.MacNsString(title != null ? title : ""));
+    }
+
+    public void Minimize(nint hwnd) {
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("miniaturize:"), (nint)0);
+    }
+
+    public void ToggleMaximize(nint hwnd) {
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("zoom:"), (nint)0);
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec != null) {
+            rec.Maximized = NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("isZoomed")) != 0;
+        }
+    }
+
+    public void Close(nint hwnd) {
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("close"));
+        MacPlatform.eventQueue.Add(new MacEventEntry(6, 0, 0, 0, 0, 0, 0, hwnd));
+    }
+
+    public void Destroy(nint hwnd) {
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
+        ISurfaceHostBridge bridge = SurfaceBridgeRegistry.Current;
+        if (bridge != null) { bridge.DropWindow(hwnd); }
+        if (MacPlatform.windows != null) {
+            for (int i = 0; i < MacPlatform.windows.Count; i = i + 1) {
+                if (MacPlatform.windows[i].NsWindow == hwnd) {
+                    MacPlatform.windows[i].ChromeHitTest = null;
+                    MacPlatform.windows.RemoveAt(i);
+                    break;
+                }
+            }
+        }
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("orderOut:"), (nint)0);
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("close"));
+        if (MacPlatform.primaryWin == hwnd) {
+            MacPlatform.primaryWin = (MacPlatform.windows != null && MacPlatform.windows.Count > 0) ? MacPlatform.windows[0].NsWindow : (nint)0;
+        }
+    }
+
+    public bool IsMaximized(nint hwnd) {
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        return rec != null && rec.Maximized;
+    }
+
+    public bool IsVisible(nint hwnd) {
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        return rec != null && rec.Visible;
+    }
+
+    public bool IsFocused(nint hwnd) {
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        return rec != null && rec.Focused;
+    }
+
+    public void EnableGlass(nint hwnd, int tint) { }
+    public void DisableGlass(nint hwnd) { }
+
+    public void SetOpacity(nint hwnd, int percent) {
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
+        int p = percent < 0 ? 0 : (percent > 100 ? 100 : percent);
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setAlphaValue:"), (double)p / 100.0);
+    }
+
+    public void SetShapeDescription(nint hwnd, WindowShapeDescription desc) { }
+    public void SetRoundCorners(nint hwnd, bool on) { }
+
+    public void SetTopmost(nint hwnd, bool on) {
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec != null) { rec.Topmost = on; }
+        // NSFloatingWindowLevel = 3, NSNormalWindowLevel = 0
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setLevel:"), on ? 3L : 0L);
+    }
+
+    public void SetMinSize(nint hwnd, int minW, int minH) {
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setContentMinSize:"), (double)minW, (double)minH);
+    }
+
+    public void SetResizable(nint hwnd, bool on) {
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec != null) { rec.Resizable = on; }
+        long cur = NativeMemory.InvokeWithCC<long>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("styleMask"));
+        long next = on ? (cur | 8L) : (cur & (~8L));
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setStyleMask:"), next);
+    }
+
+    public void SetMaximizable(nint hwnd, bool on) {
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec != null) { rec.Maximizable = on; }
+    }
+
+    public void SetToolWindow(nint hwnd, bool on) {
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec != null) { rec.ToolWin = on; }
+    }
+
+    public bool ToolWindow(nint hwnd) {
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        return rec != null && rec.ToolWin;
+    }
+
+    public void SetCaptionButtons(nint hwnd, int count) {
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec != null) { rec.CaptionButtons = count; }
+    }
+
+    public void SetChromeHitTest(nint hwnd, ChromeHitTestBody body) {
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec != null) { rec.ChromeHitTest = body; }
+    }
+
+    public void SetTitlebarHeight(nint hwnd, int devicePx) {
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec != null && devicePx > 0) { rec.TitlebarHeight = devicePx; }
+    }
+
+    public void SetCaptionZone(nint hwnd, int width) {
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec != null) { rec.CaptionZone = width; }
+    }
+
+    public void SetChromeMode(nint hwnd, int mode) {
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
+        long baseMask = 1L | 2L | 4L | 8L; // Titled | Closable | Miniaturizable | Resizable
+        if (mode == WindowChromeMode.Native) {
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setStyleMask:"), baseMask);
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setTitlebarAppearsTransparent:"), 0);
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setTitleVisibility:"), 0);
+        } else if (mode == WindowChromeMode.Borderless) {
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setStyleMask:"), 0L);
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setTitlebarAppearsTransparent:"), 1);
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setTitleVisibility:"), 1);
+        } else {
+            // Custom: FullSizeContentView (1 << 15 = 32768) + transparent hidden titlebar，避免双标题栏
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setStyleMask:"), baseMask | 32768L);
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setTitlebarAppearsTransparent:"), 1);
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setTitleVisibility:"), 1);
+        }
+    }
+
+    public void SetWindowDarkMode(nint hwnd, bool dark) {
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
+        nint appCls = MacPlatform.MacClass("NSAppearance");
+        if (appCls == (nint)0) { return; }
+        nint nameStr = MacPlatform.MacNsString(dark ? "NSAppearanceNameDarkAqua" : "NSAppearanceNameAqua");
+        if (nameStr == (nint)0) { return; }
+        nint appearance = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, appCls,
+            MacPlatform.MacSel("appearanceNamed:"), nameStr);
+        if (appearance != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd,
+                MacPlatform.MacSel("setAppearance:"), appearance);
+        }
+    }
+
+    public void ForbidLayered(nint hwnd) { }
+
+    public void SetForegroundWindow(nint hwnd) {
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("makeKeyAndOrderFront:"), (nint)0);
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, MacPlatform.nsApp, MacPlatform.MacSel("activateIgnoringOtherApps:"), 1);
+    }
+
+    public void SetTransparent(nint hwnd, bool on) {
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setOpaque:"), on ? 0 : 1);
+        if (on) {
+            nint colorCls = MacPlatform.MacClass("NSColor");
+            if (colorCls != (nint)0) {
+                nint clear = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, colorCls, MacPlatform.MacSel("clearColor"));
+                if (clear != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setBackgroundColor:"), clear);
+                }
+            }
+        }
+    }
+
+    public void SetClickThrough(nint hwnd, bool on) {
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setIgnoresMouseEvents:"), on ? 1 : 0);
+    }
+
+    public void StartWindowDrag(nint hwnd) {
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
+        nint curEv = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, MacPlatform.nsApp, MacPlatform.MacSel("currentEvent"));
+        if (curEv != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("performWindowDragWithEvent:"), curEv);
+        }
+    }
+
+    public void SetPointerLock(nint hwnd, bool locked) {
+        MacPlatform.pointerLockWin = locked ? hwnd : (nint)0;
+        if (MacPlatform.fnCgAssociateMouseAndCursor != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnCgAssociateMouseAndCursor, locked ? 0 : 1);
+        }
+        this.SetCursorVisible(!locked);
+    }
+
+    public bool IsPointerLock(nint hwnd) {
+        return MacPlatform.pointerLockWin != (nint)0 && (hwnd == (nint)0 || MacPlatform.pointerLockWin == hwnd);
+    }
+
+    public void ConsumeMouseDelta(nint hwnd) {
+        MacPlatform.mouseDeltaX = 0.0;
+        MacPlatform.mouseDeltaY = 0.0;
+    }
+
+    public double MouseDeltaX(nint hwnd) { return MacPlatform.mouseDeltaX; }
+    public double MouseDeltaY(nint hwnd) { return MacPlatform.mouseDeltaY; }
+}
+#endif

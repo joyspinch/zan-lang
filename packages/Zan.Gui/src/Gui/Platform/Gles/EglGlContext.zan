@@ -1,0 +1,361 @@
+#if ANDROID || OHOS
+using System;
+using System.Collections.Generic;
+using Gui.Platform.Abstractions;
+using Gui.Platform.Common;
+
+namespace Gui.Platform.Gles;
+
+internal class EglPresentSlot {
+    public nint HostWindow;
+    public nint Surface;
+    public int Width;
+    public int Height;
+}
+
+// Android / OpenHarmony 原生 EGL + OpenGL ES 3.0/2.0 上下文与窗口直显实现。
+internal class EglGlContext : IGlContextPlatform {
+    private const int EglTrue = 1;
+    private const int EglDraw = 0x3059;
+    private const int EglRead = 0x305A;
+    private const int EglNone = 0x3038;
+    private const int EglAlphaSize = 0x3021;
+    private const int EglBlueSize = 0x3022;
+    private const int EglGreenSize = 0x3023;
+    private const int EglRedSize = 0x3024;
+    private const int EglSurfaceType = 0x3033;
+    private const int EglPbufferBit = 0x0001;
+    private const int EglWindowBit = 0x0004;
+    private const int EglRenderableType = 0x3040;
+    private const int EglOpenglEs2Bit = 0x0004;
+    private const int EglOpenglEs3BitKhr = 0x0040;
+    private const int EglHeight = 0x3056;
+    private const int EglWidth = 0x3057;
+    private const int EglContextClientVersion = 0x3098;
+
+    private nint eglLib;
+    private nint display;
+    private nint pbufferSurface;
+    private nint currentSurface;
+    private nint context;
+    private nint config;
+    private bool externalContext;
+
+    private nint fnEglGetCurrentDisplay;
+    private nint fnEglGetCurrentContext;
+    private nint fnEglGetCurrentSurface;
+    private nint fnEglGetDisplay;
+    private nint fnEglInitialize;
+    private nint fnEglChooseConfig;
+    private nint fnEglCreatePbufferSurface;
+    private nint fnEglCreateWindowSurface;
+    private nint fnEglCreateContext;
+    private nint fnEglMakeCurrent;
+    private nint fnEglDestroySurface;
+    private nint fnEglDestroyContext;
+    private nint fnEglTerminate;
+    private nint fnEglSwapBuffers;
+    private nint fnEglSwapInterval;
+
+    private List<EglPresentSlot> presentSlots = new List<EglPresentSlot>();
+
+    public bool CreateContext(out string error) {
+        error = "";
+        GlLoader.EnsureLoader();
+        this.eglLib = GlLoader.EglLibraryHandle;
+        if (this.eglLib == (nint)0) {
+            this.eglLib = Interop.Load("libEGL.so");
+        }
+        if (this.eglLib == (nint)0) {
+            this.eglLib = Interop.Load("libEGL.so.1");
+        }
+        if (this.eglLib == (nint)0) {
+            error = "libEGL unavailable.";
+            return false;
+        }
+
+        this.fnEglGetCurrentDisplay = Interop.Symbol(this.eglLib, "eglGetCurrentDisplay");
+        this.fnEglGetCurrentContext = Interop.Symbol(this.eglLib, "eglGetCurrentContext");
+        this.fnEglGetCurrentSurface = Interop.Symbol(this.eglLib, "eglGetCurrentSurface");
+        this.fnEglGetDisplay = Interop.Symbol(this.eglLib, "eglGetDisplay");
+        this.fnEglInitialize = Interop.Symbol(this.eglLib, "eglInitialize");
+        this.fnEglChooseConfig = Interop.Symbol(this.eglLib, "eglChooseConfig");
+        this.fnEglCreatePbufferSurface = Interop.Symbol(this.eglLib, "eglCreatePbufferSurface");
+        this.fnEglCreateWindowSurface = Interop.Symbol(this.eglLib, "eglCreateWindowSurface");
+        this.fnEglCreateContext = Interop.Symbol(this.eglLib, "eglCreateContext");
+        this.fnEglMakeCurrent = Interop.Symbol(this.eglLib, "eglMakeCurrent");
+        this.fnEglDestroySurface = Interop.Symbol(this.eglLib, "eglDestroySurface");
+        this.fnEglDestroyContext = Interop.Symbol(this.eglLib, "eglDestroyContext");
+        this.fnEglTerminate = Interop.Symbol(this.eglLib, "eglTerminate");
+        this.fnEglSwapBuffers = Interop.Symbol(this.eglLib, "eglSwapBuffers");
+        this.fnEglSwapInterval = Interop.Symbol(this.eglLib, "eglSwapInterval");
+
+        if (this.fnEglGetDisplay == (nint)0 || this.fnEglInitialize == (nint)0 ||
+            this.fnEglChooseConfig == (nint)0 || this.fnEglCreatePbufferSurface == (nint)0 ||
+            this.fnEglCreateContext == (nint)0 || this.fnEglMakeCurrent == (nint)0) {
+            error = "Required EGL symbols missing.";
+            return false;
+        }
+
+        // 1. 若宿主线程已有活跃外部 EGL 上下文，直接复用。
+        if (this.fnEglGetCurrentDisplay != (nint)0 && this.fnEglGetCurrentContext != (nint)0 &&
+            this.fnEglGetCurrentSurface != (nint)0) {
+            nint curDpy = NativeMemory.Invoke<nint>(this.fnEglGetCurrentDisplay);
+            nint curCtx = NativeMemory.Invoke<nint>(this.fnEglGetCurrentContext);
+            nint curSurf = NativeMemory.Invoke<nint>(this.fnEglGetCurrentSurface, EglDraw);
+            if (curDpy != (nint)0 && curCtx != (nint)0) {
+                this.display = curDpy;
+                this.context = curCtx;
+                this.pbufferSurface = curSurf;
+                this.currentSurface = curSurf;
+                this.externalContext = true;
+                return true;
+            }
+        }
+
+        // 2. 独立初始化 EGL 离屏上下文（兼容窗口直显）。
+        this.display = NativeMemory.Invoke<nint>(this.fnEglGetDisplay, (nint)0);
+        if (this.display == (nint)0 ||
+            NativeMemory.Invoke<int>(this.fnEglInitialize, this.display, (nint)0, (nint)0) == 0) {
+            this.DestroyContext();
+            error = "eglGetDisplay / eglInitialize failed.";
+            return false;
+        }
+
+        nint cfgBox = NativeMemory.Alloc(Marshal.SizeOf<nint>());
+        if (cfgBox == (nint)0) {
+            this.DestroyContext();
+            error = "Out of memory allocating EGLConfig box.";
+            return false;
+        }
+        try {
+            int numCfg = 0;
+            int[] cfgEs3Win = new int[] {
+                EglSurfaceType, EglPbufferBit | EglWindowBit,
+                EglRenderableType, EglOpenglEs3BitKhr,
+                EglRedSize, 8, EglGreenSize, 8, EglBlueSize, 8, EglAlphaSize, 8,
+                EglNone
+            };
+            bool chosen = this.TryChooseConfig(cfgEs3Win, cfgBox, out numCfg);
+            if (!chosen) {
+                int[] cfgEs2Win = new int[] {
+                    EglSurfaceType, EglPbufferBit | EglWindowBit,
+                    EglRenderableType, EglOpenglEs2Bit,
+                    EglRedSize, 8, EglGreenSize, 8, EglBlueSize, 8, EglAlphaSize, 8,
+                    EglNone
+                };
+                chosen = this.TryChooseConfig(cfgEs2Win, cfgBox, out numCfg);
+            }
+            if (!chosen) {
+                int[] cfgFallback = new int[] {
+                    EglSurfaceType, EglPbufferBit,
+                    EglRenderableType, EglOpenglEs2Bit,
+                    EglNone
+                };
+                chosen = this.TryChooseConfig(cfgFallback, cfgBox, out numCfg);
+            }
+            if (!chosen) {
+                this.DestroyContext();
+                error = "eglChooseConfig returned no matching GLES config.";
+                return false;
+            }
+            this.config = Marshal.ReadIntPtr(cfgBox, 0);
+        } finally {
+            NativeMemory.Free(cfgBox);
+        }
+
+        int[] pbufAttrs = new int[] { EglWidth, 1, EglHeight, 1, EglNone };
+        this.pbufferSurface = NativeMemory.Invoke<nint>(
+            this.fnEglCreatePbufferSurface, this.display, this.config, (nint)pbufAttrs
+        );
+        if (this.pbufferSurface == (nint)0) {
+            this.DestroyContext();
+            error = "eglCreatePbufferSurface failed.";
+            return false;
+        }
+
+        int[] ctxAttrsV3 = new int[] { EglContextClientVersion, 3, EglNone };
+        this.context = NativeMemory.Invoke<nint>(
+            this.fnEglCreateContext, this.display, this.config, (nint)0, (nint)ctxAttrsV3
+        );
+        if (this.context == (nint)0) {
+            int[] ctxAttrsV2 = new int[] { EglContextClientVersion, 2, EglNone };
+            this.context = NativeMemory.Invoke<nint>(
+                this.fnEglCreateContext, this.display, this.config, (nint)0, (nint)ctxAttrsV2
+            );
+        }
+        if (this.context == (nint)0) {
+            this.DestroyContext();
+            error = "eglCreateContext failed for GLES 3/2.";
+            return false;
+        }
+
+        this.currentSurface = this.pbufferSurface;
+        if (!this.MakeCurrent()) {
+            this.DestroyContext();
+            error = "eglMakeCurrent failed.";
+            return false;
+        }
+        return true;
+    }
+
+    private bool TryChooseConfig(int[] attrs, nint cfgBox, out int numCfg) {
+        numCfg = 0;
+        Marshal.WriteIntPtr(cfgBox, 0, (nint)0);
+        int ok = NativeMemory.Invoke<int>(
+            this.fnEglChooseConfig, this.display, (nint)attrs, cfgBox, 1, ref numCfg
+        );
+        return ok != 0 && numCfg >= 1 && Marshal.ReadIntPtr(cfgBox, 0) != (nint)0;
+    }
+
+    public bool MakeCurrent() {
+        if (this.display == (nint)0 || this.context == (nint)0 || this.fnEglMakeCurrent == (nint)0) {
+            return false;
+        }
+        nint target = this.currentSurface != (nint)0 ? this.currentSurface : this.pbufferSurface;
+        if (target == (nint)0) { return false; }
+
+        if (this.fnEglGetCurrentContext != (nint)0 && this.fnEglGetCurrentSurface != (nint)0) {
+            nint curCtx = NativeMemory.Invoke<nint>(this.fnEglGetCurrentContext);
+            nint curDraw = NativeMemory.Invoke<nint>(this.fnEglGetCurrentSurface, EglDraw);
+            nint curRead = NativeMemory.Invoke<nint>(this.fnEglGetCurrentSurface, EglRead);
+            if (curCtx == this.context && curDraw == target && curRead == target) {
+                this.currentSurface = target;
+                return true;
+            }
+        }
+        if (NativeMemory.Invoke<int>(this.fnEglMakeCurrent, this.display, target, target, this.context) == EglTrue) {
+            this.currentSurface = target;
+            return true;
+        }
+        if (target != this.pbufferSurface && this.pbufferSurface != (nint)0 &&
+            NativeMemory.Invoke<int>(this.fnEglMakeCurrent, this.display, this.pbufferSurface, this.pbufferSurface, this.context) == EglTrue) {
+            this.currentSurface = this.pbufferSurface;
+            return true;
+        }
+        this.currentSurface = (nint)0;
+        return false;
+    }
+
+    public void DestroyContext() {
+        while (this.presentSlots.Count > 0) {
+            this.DropWindow(this.presentSlots[this.presentSlots.Count - 1].HostWindow);
+        }
+        if (this.display != (nint)0 && !this.externalContext) {
+            if (this.fnEglMakeCurrent != (nint)0) {
+                NativeMemory.Invoke<int>(this.fnEglMakeCurrent, this.display, (nint)0, (nint)0, (nint)0);
+            }
+            if (this.pbufferSurface != (nint)0 && this.fnEglDestroySurface != (nint)0) {
+                NativeMemory.Invoke<int>(this.fnEglDestroySurface, this.display, this.pbufferSurface);
+            }
+            if (this.context != (nint)0 && this.fnEglDestroyContext != (nint)0) {
+                NativeMemory.Invoke<int>(this.fnEglDestroyContext, this.display, this.context);
+            }
+            if (this.fnEglTerminate != (nint)0) {
+                NativeMemory.Invoke<int>(this.fnEglTerminate, this.display);
+            }
+        }
+        this.display = (nint)0;
+        this.pbufferSurface = (nint)0;
+        this.currentSurface = (nint)0;
+        this.context = (nint)0;
+        this.config = (nint)0;
+        this.externalContext = false;
+    }
+
+    private EglPresentSlot FindPresentSlot(nint hostWindow) {
+        for (int i = 0; i < this.presentSlots.Count; i = i + 1) {
+            if (this.presentSlots[i].HostWindow == hostWindow) {
+                return this.presentSlots[i];
+            }
+        }
+        return null;
+    }
+
+    public bool PresentBegin(nint hostWindow, int width, int height) {
+        if (hostWindow == (nint)0 || this.display == (nint)0 || this.context == (nint)0 ||
+            width <= 0 || height <= 0) {
+            return false;
+        }
+        if (this.externalContext) {
+            return this.MakeCurrent();
+        }
+        if (this.fnEglCreateWindowSurface == (nint)0 || this.fnEglMakeCurrent == (nint)0 ||
+            this.config == (nint)0) {
+            return false;
+        }
+
+        EglPresentSlot slot = this.FindPresentSlot(hostWindow);
+        if (slot == null) {
+            nint ws = NativeMemory.Invoke<nint>(
+                this.fnEglCreateWindowSurface, this.display, this.config, hostWindow, (nint)0
+            );
+            if (ws == (nint)0) { return false; }
+            slot = new EglPresentSlot();
+            slot.HostWindow = hostWindow;
+            slot.Surface = ws;
+            slot.Width = width;
+            slot.Height = height;
+            this.presentSlots.Add(slot);
+        } else {
+            slot.Width = width;
+            slot.Height = height;
+        }
+
+        bool needBind = this.currentSurface != slot.Surface;
+        if (!needBind && this.fnEglGetCurrentContext != (nint)0 && this.fnEglGetCurrentSurface != (nint)0) {
+            nint curCtx = NativeMemory.Invoke<nint>(this.fnEglGetCurrentContext);
+            nint curDraw = NativeMemory.Invoke<nint>(this.fnEglGetCurrentSurface, EglDraw);
+            needBind = curCtx != this.context || curDraw != slot.Surface;
+        }
+        if (needBind) {
+            if (NativeMemory.Invoke<int>(this.fnEglMakeCurrent, this.display, slot.Surface, slot.Surface, this.context) != EglTrue) {
+                this.currentSurface = (nint)0;
+                this.DropWindow(hostWindow);
+                return false;
+            }
+            this.currentSurface = slot.Surface;
+            #if ANDROID
+            if (this.fnEglSwapInterval != (nint)0) {
+                NativeMemory.Invoke<int>(this.fnEglSwapInterval, this.display, 0);
+            }
+            #endif
+        }
+        return true;
+    }
+
+    public void PresentEnd(nint hostWindow) {
+        if (this.display == (nint)0 || this.fnEglSwapBuffers == (nint)0) { return; }
+        if (this.externalContext) {
+            if (this.pbufferSurface != (nint)0) {
+                NativeMemory.Invoke<int>(this.fnEglSwapBuffers, this.display, this.pbufferSurface);
+            }
+            return;
+        }
+        EglPresentSlot slot = this.FindPresentSlot(hostWindow);
+        if (slot != null && slot.Surface != (nint)0) {
+            NativeMemory.Invoke<int>(this.fnEglSwapBuffers, this.display, slot.Surface);
+        }
+    }
+
+    public void DropWindow(nint hostWindow) {
+        EglPresentSlot slot = this.FindPresentSlot(hostWindow);
+        if (slot == null) { return; }
+        if (this.currentSurface == slot.Surface) {
+            this.currentSurface = (nint)0;
+            if (this.display != (nint)0 && this.fnEglMakeCurrent != (nint)0) {
+                if (this.pbufferSurface != (nint)0 && this.context != (nint)0 &&
+                    NativeMemory.Invoke<int>(this.fnEglMakeCurrent, this.display, this.pbufferSurface, this.pbufferSurface, this.context) == EglTrue) {
+                    this.currentSurface = this.pbufferSurface;
+                } else {
+                    NativeMemory.Invoke<int>(this.fnEglMakeCurrent, this.display, (nint)0, (nint)0, (nint)0);
+                }
+            }
+        }
+        if (this.display != (nint)0 && slot.Surface != (nint)0 && this.fnEglDestroySurface != (nint)0) {
+            NativeMemory.Invoke<int>(this.fnEglDestroySurface, this.display, slot.Surface);
+        }
+        this.presentSlots.Remove(slot);
+    }
+}
+#endif

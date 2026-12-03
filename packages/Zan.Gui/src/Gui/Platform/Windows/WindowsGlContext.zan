@@ -1,0 +1,384 @@
+#if WINDOWS
+using System;
+using System.Collections.Generic;
+using Gui.Platform.Abstractions;
+using Gui.Platform.Common;
+
+namespace Gui.Platform.Windows;
+
+internal class WindowsGlContext : IGlContextPlatform {
+    private const uint WsOverlapped = 0x00000000U;
+    private const uint WsChild = 0x40000000U;
+    private const uint WsVisible = 0x10000000U;
+    private const uint WsClipSiblings = 0x04000000U;
+    private const uint CsOwnDc = 0x0020U;
+    private const uint PfdDrawToWindow = 0x00000004U;
+    private const uint PfdSupportOpenGl = 0x00000020U;
+    private const uint PfdDoubleBuffer = 0x00000001U;
+    private const int WglContextMajorVersionArb = 0x2091;
+    private const int WglContextMinorVersionArb = 0x2092;
+    private const int WglContextProfileMaskArb = 0x9126;
+    private const int WglContextCoreProfileBitArb = 0x00000001;
+    private const int WmEraseBkgnd = 0x0014;
+    private const int WmNcHitTest = 0x0084;
+    private const uint SwpNoSize = 0x0001U;
+    private const uint SwpNoMove = 0x0002U;
+    private const uint SwpNoActivate = 0x0010U;
+    private const uint GwHwndNext = 2U;
+
+    private static bool presentClassRegistered = false;
+
+    private nint platformLib;
+    private nint platformWindow;
+    private nint platformDc;
+    private nint platformCurDc;
+    private nint platformRc;
+    private int platformPixelFormat;
+    private nint fnWglCreateContext;
+    private nint fnWglDeleteContext;
+    private nint fnWglMakeCurrent;
+    private nint fnWglSwapBuffers;
+    private nint fnWglGetProcAddress;
+    private nint fnWglSwapIntervalExt;
+    private List<WindowsGlPresentSlot> presentSlots = new List<WindowsGlPresentSlot>();
+
+    [DllImport("user32", EntryPoint = "RegisterClassA")]
+    private static extern ushort WinRegisterClassA(nint lpWndClass);
+
+    [DllImport("user32", EntryPoint = "CreateWindowExA")]
+    private static extern nint WinCreateWindowExA(
+        uint exStyle, nint className, nint windowName, uint style,
+        int x, int y, int width, int height,
+        nint parent, nint menu, nint instance, nint param);
+
+    [DllImport("user32", EntryPoint = "DestroyWindow")]
+    private static extern int WinDestroyWindow(nint hwnd);
+
+    [DllImport("user32", EntryPoint = "MoveWindow")]
+    private static extern int WinMoveWindow(nint hwnd, int x, int y, int w, int h, int repaint);
+
+    [DllImport("user32", EntryPoint = "SetWindowPos")]
+    private static extern int WinSetWindowPos(nint hwnd, nint insertAfter, int x, int y, int cx, int cy, uint flags);
+
+    [DllImport("user32", EntryPoint = "GetWindow")]
+    private static extern nint WinGetWindow(nint hwnd, uint cmd);
+
+    [DllImport("user32", EntryPoint = "DefWindowProcA")]
+    private static extern nint WinDefWindowProcA(nint hwnd, int msg, nint wp, nint lp);
+
+    [DllImport("user32", EntryPoint = "GetDC")]
+    private static extern nint WinGetDC(nint hwnd);
+
+    [DllImport("user32", EntryPoint = "ReleaseDC")]
+    private static extern int WinReleaseDC(nint hwnd, nint hdc);
+
+    [DllImport("gdi32", EntryPoint = "ChoosePixelFormat")]
+    private static extern int WinChoosePixelFormat(nint hdc, nint ppfd);
+
+    [DllImport("gdi32", EntryPoint = "DescribePixelFormat")]
+    private static extern int WinDescribePixelFormat(nint hdc, int pf, uint nBytes, nint ppfd);
+
+    [DllImport("gdi32", EntryPoint = "SetPixelFormat")]
+    private static extern int WinSetPixelFormat(nint hdc, int pf, nint ppfd);
+
+    [DllImport("kernel32", EntryPoint = "GetModuleHandleA")]
+    private static extern nint WinGetModuleHandleA(nint moduleName);
+
+    public bool CreateContext(out string error) {
+        error = "";
+        if (!GlLoader.EnsureLoader()) {
+            error = "Failed to load opengl32.dll.";
+            return false;
+        }
+        this.platformLib = GlLoader.NativeLibraryHandle;
+        if (this.platformLib == (nint)0) {
+            error = "opengl32.dll handle unavailable.";
+            return false;
+        }
+        this.fnWglCreateContext = Interop.Symbol(this.platformLib, "wglCreateContext");
+        this.fnWglDeleteContext = Interop.Symbol(this.platformLib, "wglDeleteContext");
+        this.fnWglMakeCurrent = Interop.Symbol(this.platformLib, "wglMakeCurrent");
+        this.fnWglSwapBuffers = Interop.Symbol(this.platformLib, "wglSwapBuffers");
+        this.fnWglGetProcAddress = Interop.Symbol(this.platformLib, "wglGetProcAddress");
+        if (this.fnWglCreateContext == (nint)0 || this.fnWglDeleteContext == (nint)0 ||
+            this.fnWglMakeCurrent == (nint)0 || this.fnWglGetProcAddress == (nint)0) {
+            error = "Required WGL symbols missing from opengl32.dll.";
+            return false;
+        }
+
+        nint user32 = Interop.Load("user32.dll");
+        nint defWndProc = user32 != (nint)0 ? Interop.Symbol(user32, "DefWindowProcA") : (nint)0;
+        if (defWndProc == (nint)0) {
+            error = "DefWindowProcA unavailable.";
+            return false;
+        }
+
+        nint hInst = WinGetModuleHandleA((nint)0);
+        nint clsName = Marshal.StringToHGlobalUtf8("ZanGuiGlBootstrap");
+        nint emptyTitle = Marshal.StringToHGlobalUtf8("");
+        int ptrSz = Marshal.SizeOf<nint>();
+        int wcSize = ptrSz == 8 ? 72 : 40;
+        nint wcBuf = NativeMemory.Alloc(wcSize);
+        nint pfdBuf = NativeMemory.Alloc(40);
+        if (clsName == (nint)0 || emptyTitle == (nint)0 || wcBuf == (nint)0 || pfdBuf == (nint)0) {
+            if (clsName != (nint)0) { Marshal.FreeHGlobal(clsName); }
+            if (emptyTitle != (nint)0) { Marshal.FreeHGlobal(emptyTitle); }
+            if (wcBuf != (nint)0) { NativeMemory.Free(wcBuf); }
+            if (pfdBuf != (nint)0) { NativeMemory.Free(pfdBuf); }
+            error = "Out of memory during WGL bootstrap.";
+            return false;
+        }
+        try {
+            NativeMemory.Fill(wcBuf, 0, wcSize);
+            Marshal.WriteInt32(wcBuf, 0, (int)CsOwnDc);
+            Marshal.WriteIntPtr(wcBuf, ptrSz == 8 ? 8 : 4, defWndProc);
+            Marshal.WriteIntPtr(wcBuf, ptrSz == 8 ? 24 : 16, hInst);
+            Marshal.WriteIntPtr(wcBuf, ptrSz == 8 ? 64 : 36, clsName);
+            WinRegisterClassA(wcBuf);
+
+            this.platformWindow = WinCreateWindowExA(
+                0U, clsName, emptyTitle, WsOverlapped,
+                0, 0, 8, 8, (nint)0, (nint)0, hInst, (nint)0
+            );
+            if (this.platformWindow == (nint)0) {
+                error = "CreateWindowExA failed for WGL bootstrap window.";
+                return false;
+            }
+            this.platformDc = WinGetDC(this.platformWindow);
+            if (this.platformDc == (nint)0) {
+                error = "GetDC failed for WGL bootstrap window.";
+                return false;
+            }
+
+            NativeMemory.Fill(pfdBuf, 0, 40);
+            Marshal.WriteInt16(pfdBuf, 0, (short)40);
+            Marshal.WriteInt16(pfdBuf, 2, (short)1);
+            Marshal.WriteInt32(pfdBuf, 4, (int)(PfdDrawToWindow | PfdSupportOpenGl | PfdDoubleBuffer));
+            Marshal.WriteByte(pfdBuf, 8, (byte)0);
+            Marshal.WriteByte(pfdBuf, 9, (byte)32);
+            Marshal.WriteByte(pfdBuf, 16, (byte)8);
+            int pf = WinChoosePixelFormat(this.platformDc, pfdBuf);
+            if (pf == 0 || WinSetPixelFormat(this.platformDc, pf, pfdBuf) == 0) {
+                error = "ChoosePixelFormat / SetPixelFormat failed.";
+                return false;
+            }
+            this.platformPixelFormat = pf;
+
+            nint bootRc = NativeMemory.Invoke<nint>(this.fnWglCreateContext, this.platformDc);
+            if (bootRc == (nint)0) {
+                error = "wglCreateContext failed for bootstrap context.";
+                return false;
+            }
+            if (NativeMemory.Invoke<int>(this.fnWglMakeCurrent, this.platformDc, bootRc) == 0) {
+                NativeMemory.Invoke<int>(this.fnWglDeleteContext, bootRc);
+                error = "wglMakeCurrent failed for bootstrap context.";
+                return false;
+            }
+
+            nint fnCreateAttribs = GlLoader.GetProcAddress("wglCreateContextAttribsARB");
+            if (fnCreateAttribs != (nint)0) {
+                int[] attribs = new int[] {
+                    WglContextMajorVersionArb, 3,
+                    WglContextMinorVersionArb, 3,
+                    WglContextProfileMaskArb, WglContextCoreProfileBitArb,
+                    0
+                };
+                nint coreRc = NativeMemory.Invoke<nint>(
+                    fnCreateAttribs, this.platformDc, (nint)0, (nint)attribs
+                );
+                if (coreRc != (nint)0) {
+                    NativeMemory.Invoke<int>(this.fnWglMakeCurrent, (nint)0, (nint)0);
+                    NativeMemory.Invoke<int>(this.fnWglDeleteContext, bootRc);
+                    this.platformRc = coreRc;
+                    if (NativeMemory.Invoke<int>(this.fnWglMakeCurrent, this.platformDc, coreRc) == 0) {
+                        error = "wglMakeCurrent failed for GL 3.3 Core context.";
+                        return false;
+                    }
+                } else {
+                    NativeMemory.Invoke<int>(this.fnWglMakeCurrent, (nint)0, (nint)0);
+                    NativeMemory.Invoke<int>(this.fnWglDeleteContext, bootRc);
+                    error = "wglCreateContextAttribsARB failed to create GL 3.3 Core context.";
+                    return false;
+                }
+            } else {
+                this.platformRc = bootRc;
+            }
+
+            this.platformCurDc = this.platformDc;
+            this.fnWglSwapIntervalExt = GlLoader.GetProcAddress("wglSwapIntervalEXT");
+            if (this.fnWglSwapIntervalExt != (nint)0) {
+                NativeMemory.Invoke<int>(this.fnWglSwapIntervalExt, 0);
+            }
+            return true;
+        } finally {
+            NativeMemory.Free(pfdBuf);
+            NativeMemory.Free(wcBuf);
+            Marshal.FreeHGlobal(emptyTitle);
+            Marshal.FreeHGlobal(clsName);
+        }
+    }
+
+    public bool MakeCurrent() {
+        if (this.fnWglMakeCurrent == (nint)0 || this.platformRc == (nint)0) { return false; }
+        if (this.platformCurDc != (nint)0) { return true; }
+        int ok = NativeMemory.Invoke<int>(this.fnWglMakeCurrent, this.platformDc, this.platformRc);
+        if (ok == 0) { return false; }
+        this.platformCurDc = this.platformDc;
+        return true;
+    }
+
+    public void DestroyContext() {
+        while (this.presentSlots.Count > 0) {
+            this.DropWindow(this.presentSlots[this.presentSlots.Count - 1].HostWindow);
+        }
+        if (this.platformRc != (nint)0 && this.fnWglMakeCurrent != (nint)0 && this.fnWglDeleteContext != (nint)0) {
+            NativeMemory.Invoke<int>(this.fnWglMakeCurrent, (nint)0, (nint)0);
+            NativeMemory.Invoke<int>(this.fnWglDeleteContext, this.platformRc);
+        }
+        if (this.platformDc != (nint)0 && this.platformWindow != (nint)0) {
+            WinReleaseDC(this.platformWindow, this.platformDc);
+        }
+        if (this.platformWindow != (nint)0) {
+            WinDestroyWindow(this.platformWindow);
+        }
+        this.platformRc = (nint)0;
+        this.platformDc = (nint)0;
+        this.platformCurDc = (nint)0;
+        this.platformWindow = (nint)0;
+        this.platformPixelFormat = 0;
+    }
+
+    private static nint PresentWndProc(nint hwnd, int msg, nint wp, nint lp) {
+        if (msg == WmNcHitTest) { return (nint)(-1); } // HTTRANSPARENT：穿透鼠标命中到宿主窗
+        if (msg == WmEraseBkgnd) { return (nint)1; }
+        return WinDefWindowProcA(hwnd, msg, wp, lp);
+    }
+
+    private WindowsGlPresentSlot FindPresentSlot(nint hostWindow) {
+        for (int i = 0; i < this.presentSlots.Count; i = i + 1) {
+            if (this.presentSlots[i].HostWindow == hostWindow) {
+                return this.presentSlots[i];
+            }
+        }
+        return null;
+    }
+
+    public bool PresentBegin(nint hostWindow, int width, int height) {
+        if (this.platformRc == (nint)0 || this.platformPixelFormat == 0 || this.fnWglSwapBuffers == (nint)0) {
+            return false;
+        }
+        WindowsGlPresentSlot slot = this.FindPresentSlot(hostWindow);
+        bool created = false;
+        if (slot == null) {
+            nint clsName = Marshal.StringToHGlobalUtf8("ZanGuiGlPresent");
+            nint emptyTitle = Marshal.StringToHGlobalUtf8("");
+            nint pfdBuf = NativeMemory.Alloc(40);
+            if (clsName == (nint)0 || emptyTitle == (nint)0 || pfdBuf == (nint)0) {
+                if (clsName != (nint)0) { Marshal.FreeHGlobal(clsName); }
+                if (emptyTitle != (nint)0) { Marshal.FreeHGlobal(emptyTitle); }
+                if (pfdBuf != (nint)0) { NativeMemory.Free(pfdBuf); }
+                return false;
+            }
+            try {
+                nint hInst = WinGetModuleHandleA((nint)0);
+                if (!WindowsGlContext.presentClassRegistered) {
+                    int ptrSz = Marshal.SizeOf<nint>();
+                    int wcSize = ptrSz == 8 ? 72 : 40;
+                    nint wcBuf = NativeMemory.Alloc(wcSize);
+                    if (wcBuf != (nint)0) {
+                        try {
+                            NativeMemory.Fill(wcBuf, 0, wcSize);
+                            Marshal.WriteInt32(wcBuf, 0, (int)CsOwnDc);
+                            Marshal.WriteIntPtr(wcBuf, ptrSz == 8 ? 8 : 4, (nint)WindowsGlContext.PresentWndProc);
+                            Marshal.WriteIntPtr(wcBuf, ptrSz == 8 ? 24 : 16, hInst);
+                            Marshal.WriteIntPtr(wcBuf, ptrSz == 8 ? 64 : 36, clsName);
+                            WinRegisterClassA(wcBuf);
+                            WindowsGlContext.presentClassRegistered = true;
+                        } finally {
+                            NativeMemory.Free(wcBuf);
+                        }
+                    }
+                }
+                nint child = WinCreateWindowExA(
+                    0U, clsName, emptyTitle, WsChild | WsVisible | WsClipSiblings,
+                    0, 0, width, height, hostWindow, (nint)0, hInst, (nint)0
+                );
+                if (child == (nint)0) { return false; }
+                WinSetWindowPos(child, (nint)1, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate); // HWND_BOTTOM
+                nint dc = WinGetDC(child);
+                NativeMemory.Fill(pfdBuf, 0, 40);
+                if (dc == (nint)0 ||
+                    WinDescribePixelFormat(dc, this.platformPixelFormat, 40U, pfdBuf) == 0 ||
+                    WinSetPixelFormat(dc, this.platformPixelFormat, pfdBuf) == 0) {
+                    if (dc != (nint)0) { WinReleaseDC(child, dc); }
+                    WinDestroyWindow(child);
+                    return false;
+                }
+                slot = new WindowsGlPresentSlot();
+                slot.HostWindow = hostWindow;
+                slot.ChildWindow = child;
+                slot.Drawable = dc;
+                slot.Width = width;
+                slot.Height = height;
+                this.presentSlots.Add(slot);
+                created = true;
+            } finally {
+                NativeMemory.Free(pfdBuf);
+                Marshal.FreeHGlobal(emptyTitle);
+                Marshal.FreeHGlobal(clsName);
+            }
+        } else if (slot.Width != width || slot.Height != height) {
+            WinMoveWindow(slot.ChildWindow, 0, 0, width, height, 0);
+            slot.Width = width;
+            slot.Height = height;
+        }
+        // 保持 GL 呈现子窗位于 Z 序最底层，避免遮挡后创建的 WebView2/CEF/Gecko 原生子窗。
+        if (WinGetWindow(slot.ChildWindow, GwHwndNext) != (nint)0) {
+            WinSetWindowPos(slot.ChildWindow, (nint)1, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
+        }
+
+        if (this.platformCurDc != slot.Drawable) {
+            if (NativeMemory.Invoke<int>(this.fnWglMakeCurrent, slot.Drawable, this.platformRc) == 0) {
+                this.platformCurDc = (nint)0;
+                this.DropWindow(hostWindow);
+                return false;
+            }
+            this.platformCurDc = slot.Drawable;
+        }
+        if (created && this.fnWglSwapIntervalExt != (nint)0) {
+            NativeMemory.Invoke<int>(this.fnWglSwapIntervalExt, 0);
+        }
+        return true;
+    }
+
+    public void PresentEnd(nint hostWindow) {
+        WindowsGlPresentSlot slot = this.FindPresentSlot(hostWindow);
+        if (slot != null && slot.Drawable != (nint)0 && this.fnWglSwapBuffers != (nint)0) {
+            NativeMemory.Invoke<int>(this.fnWglSwapBuffers, slot.Drawable);
+        }
+    }
+
+    public void DropWindow(nint hostWindow) {
+        WindowsGlPresentSlot slot = this.FindPresentSlot(hostWindow);
+        if (slot == null) { return; }
+        if (this.platformCurDc == slot.Drawable) {
+            this.platformCurDc = (nint)0;
+            if (this.fnWglMakeCurrent != (nint)0) {
+                if (this.platformDc != (nint)0 && this.platformRc != (nint)0 &&
+                    NativeMemory.Invoke<int>(this.fnWglMakeCurrent, this.platformDc, this.platformRc) != 0) {
+                    this.platformCurDc = this.platformDc;
+                } else {
+                    NativeMemory.Invoke<int>(this.fnWglMakeCurrent, (nint)0, (nint)0);
+                }
+            }
+        }
+        if (slot.Drawable != (nint)0 && slot.ChildWindow != (nint)0) {
+            WinReleaseDC(slot.ChildWindow, slot.Drawable);
+        }
+        if (slot.ChildWindow != (nint)0) {
+            WinDestroyWindow(slot.ChildWindow);
+        }
+        this.presentSlots.Remove(slot);
+    }
+}
+#endif

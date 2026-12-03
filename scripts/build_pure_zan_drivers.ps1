@@ -5,14 +5,12 @@
     installation into packages/.
 
 .DESCRIPTION
-    Builds any or all of the 6 pure-Zan native libraries using
+    Builds any or all of the 4 pure-Zan native libraries using
     `build/zanc.exe --auto-stdlib --emit-lib --emit-obj -O2` followed by
     `clang -shared -fuse-ld=lld` and `llvm-ar rcs`:
       - zan_image     (src/drivers/Image/*.zan)
       - zan_audio     (src/drivers/Audio/*.zan)
       - zan_video     (src/drivers/Video/*.zan)
-      - zan_game      (src/drivers/Game/*.zan)
-      - zan_gui       (src/drivers/Gui/{Core,Font,Platform,Gpu,Abi}/*.zan)
       - zan_hw_accel  (src/accel/*.zan)
 
     On Windows targets, deterministic COFF export tables (.def) are generated
@@ -32,7 +30,7 @@
 
 .PARAMETER Only
     Optional list (or comma-separated string) of library names to build,
-    e.g. `-Only zan_gui` or `-Only zan_image,zan_audio`. Builds all 6 if omitted.
+    e.g. `-Only zan_image` or `-Only zan_image,zan_audio`. Builds all 4 if omitted.
 
 .PARAMETER BuildDir
     Path to the CMake build directory containing `zanc.exe` and runtime objects
@@ -248,7 +246,7 @@ if (-not $SkipStatic -and -not $arExe) {
     throw "LLVM_AR_NOT_FOUND: llvm-ar.exe required to build static archives (or pass -SkipStatic)"
 }
 
-# Declarative build matrix for all 6 pure-Zan native libraries
+# Declarative build matrix for all 4 pure-Zan native libraries
 $specs = [ordered]@{
     "zan_image" = @{
         SourceDirs      = @("src\drivers\Image")
@@ -273,28 +271,6 @@ $specs = [ordered]@{
         SysLibsWin      = @("kernel32")
         StaticLibsWin   = @("# Pure-Zan dynamic FFmpeg loader: no extra system-library dependency.")
         PackageDir      = "packages\Zan.Media\src\System\Media\Video\drivers"
-    }
-    "zan_game" = @{
-        SourceDirs      = @("src\drivers\Game")
-        RtObjects       = @("libzantimer.a", "zanrt_sync.obj")
-        StaticRtObjects = @("zanrt_sync.obj")
-        SysLibsWin      = @("kernel32", "user32", "gdi32", "opengl32")
-        StaticLibsWin   = @("zan_gui", "zan_image", "dwmapi", "gdi32", "imm32", "user32", "shcore", "ole32", "rpcrt4", "shell32", "opengl32")
-        PackageDir      = "packages\Zan.Game\src\Game\Graphics\drivers"
-    }
-    "zan_gui" = @{
-        SourceDirs      = @(
-            "src\drivers\Gui\Core",
-            "src\drivers\Gui\Font",
-            "src\drivers\Gui\Platform",
-            "src\drivers\Gui\Gpu",
-            "src\drivers\Gui\Abi"
-        )
-        RtObjects       = @("libzantimer.a", "zanrt_file.obj", "zanrt_sync.obj")
-        StaticRtObjects = @("zanrt_file.obj", "zanrt_sync.obj")
-        SysLibsWin      = @("kernel32", "user32", "gdi32", "shell32", "dwmapi", "shcore", "imm32", "ole32", "opengl32")
-        StaticLibsWin   = @("dwmapi", "gdi32", "imm32", "user32", "shcore", "ole32", "rpcrt4", "shell32")
-        PackageDir      = "packages\Zan.Gui\src\Gui\drivers"
     }
     "zan_hw_accel" = @{
         SourceDirs      = @("src\accel")
