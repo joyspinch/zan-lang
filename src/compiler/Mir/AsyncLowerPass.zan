@@ -152,9 +152,9 @@ public class AsyncLowerPass {
             }
         }
 
-        // Pre-rewrite Task.Spawn direct async call targets after lowering builds deferred launchers.
-        // Also defer async Main so it starts on a scheduler worker thread (matching Stage0 C emit_main.c)
-        // and spawned child tasks stay in that worker's LIFO slot for deterministic cancellation.
+        // Pre-allocate deferred launcher stubs for Task.Spawn targets and async Main BEFORE
+        // rewriting callers or lowering any function, so callers that are themselves deferred
+        // (e.g. async Main or nested Task.Spawn) still have intact original blocks when rewritten.
         int origEntryFid = mod.EntryFuncId;
         if (origEntryFid >= 0 && origEntryFid < origCount && isAsyncFunc[origEntryFid]) {
             needsDefer[origEntryFid] = true;
@@ -162,16 +162,10 @@ public class AsyncLowerPass {
         int[] deferredFuncIds = new int[origCount];
         for (int f = 0; f < origCount; f = f + 1) { deferredFuncIds[f] = -1; }
 
-        // First lower deferred launchers' target functions so deferredFuncIds are ready BEFORE
-        // rewriting callers (which may themselves be async functions!).
         for (int f = 0; f < origCount; f = f + 1) {
             if (needsDefer[f]) {
-                MirFunc targetFn = mod.Funcs[f];
-                deferredFuncIds[f] = AsyncLowerPass.LowerAsyncFunc(mod, targetFn, true);
+                deferredFuncIds[f] = AsyncLowerPass.PreallocateDeferredLauncher(mod, mod.Funcs[f]);
             }
-        }
-        if (origEntryFid >= 0 && origEntryFid < origCount && deferredFuncIds[origEntryFid] >= 0) {
-            mod.EntryFuncId = deferredFuncIds[origEntryFid];
         }
         for (int k = 0; k < spawnCallerFuncs.Count; k = k + 1) {
             int defFid = deferredFuncIds[spawnTargetAsyncFuncs[k]];
@@ -187,10 +181,13 @@ public class AsyncLowerPass {
             MirFunc fn = mod.Funcs[f];
             if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
             if (fn.IsAsync) {
-                AsyncLowerPass.LowerAsyncFunc(mod, fn, false);
-            } else if (!needsDefer[f]) {
+                AsyncLowerPass.LowerAsyncFunc(mod, fn, deferredFuncIds[f]);
+            } else {
                 AsyncLowerPass.LowerSyncAwaits(fn);
             }
+        }
+        if (origEntryFid >= 0 && origEntryFid < origCount && deferredFuncIds[origEntryFid] >= 0) {
+            mod.EntryFuncId = deferredFuncIds[origEntryFid];
         }
     }
 
@@ -206,7 +203,7 @@ public class AsyncLowerPass {
         }
     }
 
-    private static int LowerAsyncFunc(MirModule mod, MirFunc fn, bool buildDeferred) {
+    private static void LowerAsyncFunc(MirModule mod, MirFunc fn, int deferredFuncId) {
         int ptrSize = mod.Target != null ? mod.Target.PointerSize() : 8;
         int origEhCount = fn.EhFrameCount;
 
@@ -247,15 +244,14 @@ public class AsyncLowerPass {
         // 5. Build the `<fn>$resume(Task frame)` state-machine function.
         int resumeFuncId = AsyncLowerPass.BuildResumeFunc(mod, fn, sites, liveAcross, addrTaken, layout, origEhCount);
 
-        // 6. Optionally create a deferred launcher (`<fn>$defer`) for direct `Task.Spawn(fn(...))` calls.
-        int deferredFuncId = buildDeferred
-            ? AsyncLowerPass.BuildDeferredLauncher(mod, fn, resumeFuncId, layout)
-            : -1;
+        // 6. Populate the pre-allocated deferred launcher (`<fn>$defer`) if needed.
+        if (deferredFuncId >= 0) {
+            AsyncLowerPass.PopulateDeferredLauncher(mod, fn, resumeFuncId, layout, deferredFuncId);
+        }
 
         // 7. Rewrite `fn` into the thin launcher that allocates frame, spills params,
         //    invokes `<fn>$resume(frame)` for eager fast-path execution, and returns frame.
         AsyncLowerPass.RewriteAsLauncher(mod, fn, resumeFuncId, layout);
-        return deferredFuncId;
     }
 
     private static bool[] FindAddrTakenLocals(MirFunc fn, int nLocals) {
@@ -1178,22 +1174,27 @@ public class AsyncLowerPass {
         return copy;
     }
 
-    private static int BuildDeferredLauncher(
-        MirModule mod,
-        MirFunc origFn,
-        int resumeFuncId,
-        AsyncFrameLayout layout
-    ) {
-        SourceSpan sp = origFn.Locals.Count > 0 ? origFn.Locals[0].Span : SourceSpan.Invalid();
+    private static int PreallocateDeferredLauncher(MirModule mod, MirFunc origFn) {
         string baseName = (mod.Interner != null && origFn.NameId > 0) ? mod.Interner.Get(origFn.NameId) : ("fn" + Convert.ToString(origFn.FuncId));
         int deferNameId = mod.Interner != null
             ? mod.Interner.Intern(baseName + "_async_defer_" + Convert.ToString(origFn.FuncId))
             : 0;
-
         int taskType = origFn.ReturnTypeId > 0 ? origFn.ReturnTypeId : mod.Types.MakeTask(mod.Types.TypeVoid);
         MirFunc deferFn = new MirFunc(0, 0, deferNameId, origFn.OwnerTypeSymId, taskType);
         deferFn.IsStatic = origFn.IsStatic;
-        int deferFuncId = mod.AddFunc(deferFn);
+        return mod.AddFunc(deferFn);
+    }
+
+    private static void PopulateDeferredLauncher(
+        MirModule mod,
+        MirFunc origFn,
+        int resumeFuncId,
+        AsyncFrameLayout layout,
+        int deferFuncId
+    ) {
+        SourceSpan sp = origFn.Locals.Count > 0 ? origFn.Locals[0].Span : SourceSpan.Invalid();
+        MirFunc deferFn = mod.Funcs[deferFuncId];
+        int taskType = deferFn.ReturnTypeId;
 
         List<int> paramOffsets = new List<int>();
         for (int i = 0; i < origFn.Locals.Count; i = i + 1) {
@@ -1219,12 +1220,11 @@ public class AsyncLowerPass {
             }
             blk.Insts.Add(MirInst.MakeSetField(frameLocal, i, pl.TypeId, 0, off, MirInstFlags.RawByteOffset(), pl.Span));
         }
-        // Mark state = -2 (deferred, not yet scheduled); Task.Spawn will reset state = 0 and queue it.
+        // Mark state = -2 (deferred, not yet scheduled); Task.Spawn or async Main entry will reset state = 0 and queue it.
         blk.Insts.Add(MirInst.MakeConstInt(stateLocal, mod.Types.TypeI32, -2L, sp));
         blk.Insts.Add(MirInst.MakeSetField(frameLocal, stateLocal, mod.Types.TypeI32, 0, OffState, MirInstFlags.RawByteOffset(), sp));
         blk.Term = MirTerm.MakeReturn(frameLocal, sp);
         blk.HasTerminator = true;
-        return deferFuncId;
     }
 
     private static void RewriteAsLauncher(

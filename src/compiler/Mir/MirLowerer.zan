@@ -2911,6 +2911,7 @@ public partial class MirLowerer {
                     dst = this.AllocTemp(exprType, n.Span);
                 }
                 this.EmitCallOrInvoke(dst, exprType, callSymId, argLocals, isVirtual, isIfaceCall, vslot, n.Span);
+                this.TryInvalidateFreedStringArg(callSymId, nodeId, argLocals, n.Span);
             }
         } else {
             if (exprType != this.Sema.Types.TypeVoid) {
@@ -2924,6 +2925,75 @@ public partial class MirLowerer {
             this.TrackOwnedTemp(dst);
         }
         return dst;
+    }
+
+    private void TryInvalidateFreedStringArg(int callSymId, int callNodeId, List<int> argLocals, SourceSpan span) {
+        if (callSymId <= 0 || argLocals.Count != 1 || this.Interner == null) { return; }
+        Symbol cs = this.Sema.Symbols.GetSymbol(callSymId);
+        bool isExtern = (cs.Flags & AstFlags.Extern()) != 0 || (cs.ExtraFlags & SymExtraFlags.DllImport()) != 0;
+        if (!isExtern) { return; }
+        int linkName = cs.LinkNameId > 0 ? cs.LinkNameId : cs.NameId;
+        if (linkName <= 0 || this.Interner.Get(linkName) != "free") { return; }
+        AstNode callNode = this.Arena.GetNode(callNodeId);
+        if (callNode.ListLen != 1) { return; }
+
+        // free() consumed the raw C pointer; do not ARC-release the temporary argument.
+        this.TryTakeOwnedTemp(argLocals[0]);
+
+        int argNodeId = this.Arena.GetChild(callNodeId, 0);
+        if (argNodeId < 0) { return; }
+        int argType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(argNodeId));
+        if (argType != this.Sema.Types.TypeString) { return; }
+
+        AstNode arg = this.Arena.GetNode(argNodeId);
+        int nullLoc = this.AllocTemp(this.Sema.Types.TypeString, span);
+        this.Emit(MirInst.MakeConstNull(nullLoc, this.Sema.Types.TypeString, span));
+
+        if (arg.Kind == AstKind.Ident) {
+            int symId = this.Sema.GetNodeSymbol(argNodeId);
+            int localId = -1;
+            if (symId > 0 && this.symToLocal.TryGetValue(symId, out localId)) {
+                this.Emit(MirInst.MakeCopy(localId, this.Sema.Types.TypeString, nullLoc, span));
+                return;
+            }
+            if (symId > 0) {
+                Symbol s = this.Sema.Symbols.GetSymbol(symId);
+                if (s.Kind == SymbolKind.Field) {
+                    int baseLoc = s.IsStatic() ? -1 : this.GetCurrentThisLocal(this.Sema.Types.TypeObject, span);
+                    int fIdx = s.SlotIndex;
+                    int flags = s.IsStatic() ? MirInstFlags.StaticField() : MirInstFlags.None();
+                    if (s.IsStatic()) {
+                        this.ResolveStaticFieldLayout(this.curOwnerGenericTypeId, symId, ref fIdx, ref flags);
+                    } else {
+                        this.ResolveFieldAccessLayout(this.curOwnerGenericTypeId, symId, ref fIdx, ref flags);
+                    }
+                    this.Emit(MirInst.MakeSetField(baseLoc, nullLoc, this.Sema.Types.TypeString, symId, fIdx, flags, span));
+                }
+            }
+            return;
+        }
+
+        if (arg.Kind == AstKind.MemberAccess) {
+            int memSymId = this.Sema.GetNodeSymbol(argNodeId);
+            if (memSymId <= 0) { return; }
+            Symbol ms = this.Sema.Symbols.GetSymbol(memSymId);
+            if (ms.Kind != SymbolKind.Field) { return; }
+            int baseLoc = -1;
+            if (!ms.IsStatic()) {
+                AstNode recvNode = this.Arena.GetNode(arg.A);
+                if (recvNode.Kind != AstKind.ThisExpr && recvNode.Kind != AstKind.Ident) { return; }
+                baseLoc = this.LowerStructReceiverArg(arg.A, span);
+            }
+            int fIdx = ms.SlotIndex;
+            int flags = ms.IsStatic() ? MirInstFlags.StaticField() : MirInstFlags.None();
+            int recvType = this.GetNodeTypeSubst(arg.A);
+            if (ms.IsStatic()) {
+                this.ResolveStaticFieldLayout(recvType, memSymId, ref fIdx, ref flags);
+            } else {
+                this.ResolveFieldAccessLayout(recvType, memSymId, ref fIdx, ref flags);
+            }
+            this.Emit(MirInst.MakeSetField(baseLoc, nullLoc, this.Sema.Types.TypeString, memSymId, fIdx, flags, span));
+        }
     }
 
     private List<int> ResolveCallMethodTypeArgs(AstNode callNode, int callSymId, int ownerGenericTypeId, List<int> actualArgTypes) {
