@@ -353,10 +353,133 @@ public partial class MirCodegen {
         }
         string gName = "zan_static_" + Convert.ToString(fieldSymId);
         nint glob = this.mod.AddGlobal(llTy, gName);
-        this.mod.SetInitializer(glob, this.ctx.ConstNull(llTy));
+        nint initConst = this.TryEvalStaticGlobalConstInit(fieldSymId, typeId, llTy);
+        this.mod.SetInitializer(glob, initConst != 0 ? initConst : this.ctx.ConstNull(llTy));
         this.mod.SetLinkage(glob, LlvmLinkage.Internal);
         this.staticGlobals[fieldSymId] = glob;
         return glob;
+    }
+
+    private nint TryEvalStaticGlobalConstInit(int fieldSymId, int typeId, nint llTy) {
+        if (this.mir.Arena == null || this.mir.Symbols == null || fieldSymId <= 0) { return 0; }
+        Symbol fs = this.mir.Symbols.GetSymbol(fieldSymId);
+        if (!fs.IsValid() || fs.AstNodeId < 0) { return 0; }
+        AstNode fn = this.mir.Arena.GetNode(fs.AstNodeId);
+        if (fn.Kind != AstKind.FieldDecl || fn.B < 0) { return 0; }
+
+        int ownerSym = fs.ParentSymId;
+        if (this.mapper.IsFloatType(typeId)) {
+            double fv = 0.0;
+            if (this.TryEvalConstFloatExpr(fn.B, ownerSym, out fv)) {
+                return this.ctx.ConstReal(llTy, fv);
+            }
+            return 0;
+        }
+        if (this.mapper.IsDecimalType(typeId) || this.mapper.IsStructValueType(typeId) ||
+            this.mapper.IsPointerLikeType(typeId)) {
+            return 0;
+        }
+        SemaType ti = this.mir.Types.GetType(typeId);
+        if (ti.Kind == TypeKind.Nullable || ti.Kind == TypeKind.InlineArray || ti.Kind == TypeKind.SimdVec ||
+            ti.Kind == TypeKind.Array || ti.Kind == TypeKind.String || ti.Kind == TypeKind.Class ||
+            ti.Kind == TypeKind.Interface || ti.Kind == TypeKind.Object || ti.Kind == TypeKind.Delegate ||
+            ti.Kind == TypeKind.Func || ti.Kind == TypeKind.Task || ti.Kind == TypeKind.GenericInst) {
+            return 0;
+        }
+        long cv = 0L;
+        if (!this.TryEvalConstIntExpr(fn.B, ownerSym, 0, out cv)) { return 0; }
+        if (ti.Kind == TypeKind.Bool) {
+            return this.ctx.ConstInt(llTy, cv != 0L ? 1UL : 0UL, false);
+        }
+        return this.ctx.ConstInt(llTy, (ulong)cv, this.mapper.IsSignedIntType(typeId));
+    }
+
+    private bool TryEvalConstIntExpr(int exprNodeId, int ownerSymId, int depth, out long value) {
+        value = 0L;
+        if (exprNodeId < 0 || depth > 16) { return false; }
+        AstNode n = this.mir.Arena.GetNode(exprNodeId);
+        if (n.Kind == AstKind.LitInt || n.Kind == AstKind.LitChar) {
+            value = n.IntVal;
+            return true;
+        }
+        if (n.Kind == AstKind.LitBool) {
+            value = n.IntVal != 0L ? 1L : 0L;
+            return true;
+        }
+        if (n.Kind == AstKind.Cast && n.B >= 0) {
+            return this.TryEvalConstIntExpr(n.B, ownerSymId, depth + 1, out value);
+        }
+        if (n.Kind == AstKind.Ident || n.Kind == AstKind.MemberAccess) {
+            int sid = this.mir.Sema != null ? this.mir.Sema.GetNodeSymbol(exprNodeId) : 0;
+            if (sid <= 0 && n.Kind == AstKind.Ident && ownerSymId > 0 && n.NameId > 0) {
+                sid = this.mir.Symbols.LookupDirectMember(ownerSymId, n.NameId);
+            }
+            if (sid > 0) {
+                Symbol s = this.mir.Symbols.GetSymbol(sid);
+                if ((s.ExtraFlags & SymExtraFlags.HasConstValue()) != 0) {
+                    value = s.ConstValue;
+                    return true;
+                }
+                if (s.Kind == SymbolKind.Field && (s.Flags & AstFlags.Const()) != 0 && s.AstNodeId >= 0) {
+                    AstNode dn = this.mir.Arena.GetNode(s.AstNodeId);
+                    if (dn.Kind == AstKind.FieldDecl && dn.B >= 0) {
+                        return this.TryEvalConstIntExpr(dn.B, s.ParentSymId, depth + 1, out value);
+                    }
+                }
+            }
+            return false;
+        }
+        if (n.Kind == AstKind.Unary && n.A >= 0) {
+            long inner = 0L;
+            if (!this.TryEvalConstIntExpr(n.A, ownerSymId, depth + 1, out inner)) { return false; }
+            if (n.Op == TokenKind.Minus) { value = -inner; return true; }
+            if (n.Op == TokenKind.Plus) { value = inner; return true; }
+            if (n.Op == TokenKind.Tilde) { value = ~inner; return true; }
+            if (n.Op == TokenKind.Bang) { value = inner == 0L ? 1L : 0L; return true; }
+            return false;
+        }
+        if (n.Kind == AstKind.Binary && n.A >= 0 && n.B >= 0) {
+            long l = 0L;
+            long r = 0L;
+            if (!this.TryEvalConstIntExpr(n.A, ownerSymId, depth + 1, out l) ||
+                !this.TryEvalConstIntExpr(n.B, ownerSymId, depth + 1, out r)) {
+                return false;
+            }
+            if (n.Op == TokenKind.Plus) { value = l + r; return true; }
+            if (n.Op == TokenKind.Minus) { value = l - r; return true; }
+            if (n.Op == TokenKind.Star) { value = l * r; return true; }
+            if (n.Op == TokenKind.Slash && r != 0L) { value = l / r; return true; }
+            if (n.Op == TokenKind.Percent && r != 0L) { value = l % r; return true; }
+            if (n.Op == TokenKind.LessLess) { value = l << (int)r; return true; }
+            if (n.Op == TokenKind.GreaterGreater) { value = l >> (int)r; return true; }
+            if (n.Op == TokenKind.Pipe) { value = l | r; return true; }
+            if (n.Op == TokenKind.Amp) { value = l & r; return true; }
+            if (n.Op == TokenKind.Caret) { value = l ^ r; return true; }
+        }
+        return false;
+    }
+
+    private bool TryEvalConstFloatExpr(int exprNodeId, int ownerSymId, out double value) {
+        value = 0.0;
+        if (exprNodeId < 0) { return false; }
+        AstNode n = this.mir.Arena.GetNode(exprNodeId);
+        if (n.Kind == AstKind.LitFloat) {
+            value = n.FloatVal;
+            return true;
+        }
+        if (n.Kind == AstKind.Unary && n.A >= 0) {
+            double inner = 0.0;
+            if (!this.TryEvalConstFloatExpr(n.A, ownerSymId, out inner)) { return false; }
+            if (n.Op == TokenKind.Minus) { value = -inner; return true; }
+            if (n.Op == TokenKind.Plus) { value = inner; return true; }
+            return false;
+        }
+        long iv = 0L;
+        if (this.TryEvalConstIntExpr(exprNodeId, ownerSymId, 0, out iv)) {
+            value = (double)iv;
+            return true;
+        }
+        return false;
     }
 
     private void DeclareAllFunctions() {
@@ -1468,31 +1591,38 @@ public partial class MirCodegen {
             return;
         }
 
-        int payloadSize = spec != null
-            ? (spec.PayloadSize > 0 ? spec.PayloadSize : 8)
-            : this.mapper.GetClassPayloadSize(inst.TypeId, inst.SymId);
+        bool isRawTupleObj = (inst.Flags & MirInstFlags.RawByteOffset()) != 0;
+        int payloadSize = isRawTupleObj
+            ? (inst.IntVal > 0L ? (int)inst.IntVal : 8)
+            : (spec != null
+                ? (spec.PayloadSize > 0 ? spec.PayloadSize : 8)
+                : this.mapper.GetClassPayloadSize(inst.TypeId, inst.SymId));
         uint fallbackSiteId = (uint)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimOther);
-        uint siteId = spec != null
-            ? (uint)(spec.SiteId & 0x00FFFFFF)
-            : (inst.SymId > 0 ? (uint)(inst.SymId & 0x00FFFFFF) : 0U);
-        if (siteId == 0U && inst.TypeId == this.mir.Types.TypeObject && this.mir.Symbols != null && this.mir.Interner != null) {
+        uint siteId = isRawTupleObj
+            ? fallbackSiteId
+            : (spec != null
+                ? (uint)(spec.SiteId & 0x00FFFFFF)
+                : (inst.SymId > 0 ? (uint)(inst.SymId & 0x00FFFFFF) : 0U));
+        if (!isRawTupleObj && siteId == 0U && inst.TypeId == this.mir.Types.TypeObject && this.mir.Symbols != null && this.mir.Interner != null) {
             int objSym = this.mir.Symbols.LookupFullName(this.mir.Interner.Intern("System.Object"));
             if (objSym > 0) { siteId = (uint)(objSym & 0x00FFFFFF); }
         }
         if (siteId == 0U) { siteId = fallbackSiteId; }
 
         nint vtableGlob = 0;
-        if (spec != null) {
-            if (spec.HasVptr) {
-                vtableGlob = this.vtables.GetSpecVTableGlobal(spec.SpecId);
+        if (!isRawTupleObj) {
+            if (spec != null) {
+                if (spec.HasVptr) {
+                    vtableGlob = this.vtables.GetSpecVTableGlobal(spec.SpecId);
+                }
+            } else if (this.vtables.HasVptrAtZero(inst.SymId)) {
+                vtableGlob = this.vtables.GetClassVTableGlobal(inst.SymId);
             }
-        } else if (this.vtables.HasVptrAtZero(inst.SymId)) {
-            vtableGlob = this.vtables.GetClassVTableGlobal(inst.SymId);
         }
 
         // Stack-promoted class allocation: write canonical 8B stack header (ObjTwStack | ObjTwMark)
         // so even alias locals passing through zan_arc_retain/release skip RC in a single branch.
-        if (dstLoc.StackPromoted && this.curStackObjBufs[inst.DstLocal] != 0) {
+        if (!isRawTupleObj && dstLoc.StackPromoted && this.curStackObjBufs[inst.DstLocal] != 0) {
             nint rawPtr = this.curStackObjBufs[inst.DstLocal];
             // ObjTwStack (0x80000000) | ObjTwMark (0x40000000) | siteId in upper 32 bits, rc = 1 in lower 32 bits.
             ulong tw = 0xC0000000UL | (ulong)siteId;

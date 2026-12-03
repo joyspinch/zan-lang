@@ -1831,4 +1831,203 @@ public partial class MirLowerer {
 
         return -1;
     }
+
+    // ---- Tuple expression, `.ItemN` member read, and tuple deconstruction lowering ----
+
+    private static int ParseTupleItemIndex(string name) {
+        if (name == null || name.Length < 5) { return -1; }
+        if (name[0] != 'I' || name[1] != 't' || name[2] != 'e' || name[3] != 'm') { return -1; }
+        int val = 0;
+        for (int i = 4; i < name.Length; i = i + 1) {
+            char ch = name[i];
+            if (ch < '0' || ch > '9') { return -1; }
+            val = val * 10 + (int)(ch - '0');
+        }
+        if (val < 1 || val > 64) { return -1; }
+        return val - 1;
+    }
+
+    private List<int> TryGetTupleElemTypes(int exprNodeId) {
+        if (exprNodeId < 0 || this.Sema == null) { return null; }
+        List<int> elems = null;
+        if (this.Sema.NodeTupleElemTypes != null && this.Sema.NodeTupleElemTypes.TryGetValue(exprNodeId, out elems) && elems != null) {
+            return this.SubstTupleElemTypes(elems);
+        }
+        AstNode en = this.Arena.GetNode(exprNodeId);
+        if (en.Kind == AstKind.Ternary) {
+            List<int> te = this.TryGetTupleElemTypes(en.B);
+            return te != null ? te : this.TryGetTupleElemTypes(en.C);
+        }
+        if (en.Kind == AstKind.Binary && en.Op == TokenKind.QuestionQuestion) {
+            List<int> le = this.TryGetTupleElemTypes(en.A);
+            return le != null ? le : this.TryGetTupleElemTypes(en.B);
+        }
+        if (en.Kind == AstKind.SwitchExpr) {
+            for (int i = 0; i < en.ListLen; i = i + 1) {
+                AstNode arm = this.Arena.GetNode(this.Arena.GetChild(exprNodeId, i));
+                List<int> ae = this.TryGetTupleElemTypes(arm.C >= 0 ? arm.C : arm.B);
+                if (ae != null) { return ae; }
+            }
+        }
+        int symId = this.Sema.GetNodeSymbol(exprNodeId);
+        if (symId > 0 && this.Sema.SymTupleElemTypes != null &&
+            this.Sema.SymTupleElemTypes.TryGetValue(symId, out elems) && elems != null) {
+            return this.SubstTupleElemTypes(elems);
+        }
+        return null;
+    }
+
+    private List<int> SubstTupleElemTypes(List<int> rawElems) {
+        if (rawElems == null || this.curTpSyms == null || this.curTpSyms.Count == 0) {
+            return rawElems;
+        }
+        List<int> res = new List<int>();
+        for (int i = 0; i < rawElems.Count; i = i + 1) {
+            res.Add(this.SubstType(rawElems[i]));
+        }
+        return res;
+    }
+
+    private int ComputeTupleElemSlotBytes(int elemTypeId) {
+        int sz = MirGenericBuilder.ComputeTypeSize(this.module, elemTypeId, 8);
+        if (sz <= 8) { return 8; }
+        return ((sz + 7) / 8) * 8;
+    }
+
+    private int ComputeTupleSlotOffset(List<int> elemTypes, int itemIdx) {
+        if (elemTypes == null) { return itemIdx * 8; }
+        int off = 0;
+        for (int i = 0; i < itemIdx; i = i + 1) {
+            int tid = i < elemTypes.Count ? elemTypes[i] : this.Sema.Types.TypeObject;
+            off = off + this.ComputeTupleElemSlotBytes(tid);
+        }
+        return off;
+    }
+
+    private int ComputeTupleTotalBytes(List<int> elemTypes) {
+        if (elemTypes == null || elemTypes.Count == 0) { return 8; }
+        int total = 0;
+        for (int i = 0; i < elemTypes.Count; i = i + 1) {
+            total = total + this.ComputeTupleElemSlotBytes(elemTypes[i]);
+        }
+        return total > 0 ? total : 8;
+    }
+
+    private int LowerTupleExpr(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        List<int> elemLocs = new List<int>();
+        List<int> elemTypes = this.TryGetTupleElemTypes(nodeId);
+        List<int> concreteTypes = new List<int>();
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int childId = this.Arena.GetChild(nodeId, i);
+            int loc = this.LowerExpr(childId);
+            elemLocs.Add(loc);
+            int et = (elemTypes != null && i < elemTypes.Count && elemTypes[i] > 0)
+                ? elemTypes[i]
+                : (loc >= 0 ? this.curFunc.Locals[loc].TypeId : this.Sema.Types.TypeObject);
+            concreteTypes.Add(this.Sema.Types.UnwrapRef(et));
+        }
+
+        int totalBytes = this.ComputeTupleTotalBytes(concreteTypes);
+        int tupleLoc = this.AllocTemp(this.Sema.Types.TypeObject, n.Span);
+        MirInst allocInst = MirInst.MakeNewObj(tupleLoc, this.Sema.Types.TypeObject, 0, n.Span);
+        allocInst.Flags = MirInstFlags.RawByteOffset();
+        allocInst.IntVal = (long)totalBytes;
+        this.Emit(allocInst);
+
+        int off = 0;
+        for (int i = 0; i < elemLocs.Count; i = i + 1) {
+            int et = concreteTypes[i];
+            int valLoc = elemLocs[i];
+            if (valLoc >= 0) {
+                if (this.NeedsArcType(et)) {
+                    this.Emit(MirInst.MakeArcOp(MirOp.Retain, valLoc, et, n.Span));
+                }
+                this.Emit(MirInst.MakeSetField(tupleLoc, valLoc, et, 0, off, MirInstFlags.RawByteOffset(), n.Span));
+            }
+            off = off + this.ComputeTupleElemSlotBytes(et);
+        }
+
+        this.TrackOwnedTemp(tupleLoc);
+        return tupleLoc;
+    }
+
+    private int TryLowerTupleMemberRead(int nodeId, int targetLocal, int targetType, int exprType) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int unwrapped = this.Sema.Types.UnwrapRef(targetType);
+        if (unwrapped <= 0 || this.Sema.Types.GetType(unwrapped).Kind != TypeKind.Object) {
+            return -1;
+        }
+        string name = this.Interner != null && n.NameId > 0 ? this.Interner.Get(n.NameId) : "";
+        int itemIdx = MirLowerer.ParseTupleItemIndex(name);
+        if (itemIdx < 0) { return -1; }
+
+        List<int> elemTypes = this.TryGetTupleElemTypes(n.A);
+        int slotOff = this.ComputeTupleSlotOffset(elemTypes, itemIdx);
+        int fieldType = (elemTypes != null && itemIdx < elemTypes.Count && elemTypes[itemIdx] > 0)
+            ? elemTypes[itemIdx]
+            : (exprType > 0 ? exprType : this.Sema.Types.TypeObject);
+
+        int dst = this.AllocTemp(fieldType, n.Span);
+        this.Emit(MirInst.MakeGetField(dst, fieldType, targetLocal, 0, slotOff, MirInstFlags.RawByteOffset(), n.Span));
+        if (this.NeedsArcType(fieldType)) {
+            this.Emit(MirInst.MakeArcOp(MirOp.Retain, dst, fieldType, n.Span));
+            this.TrackOwnedTemp(dst);
+        }
+        return dst;
+    }
+
+    private int LowerTupleDeconAssign(int assignNodeId) {
+        AstNode n = this.Arena.GetNode(assignNodeId);
+        int rhsLocal = this.LowerExpr(n.B);
+        List<int> rhsElems = this.TryGetTupleElemTypes(n.B);
+        this.LowerTupleDeconTargetList(n.A, rhsLocal, rhsElems, n.Span);
+        return rhsLocal;
+    }
+
+    private void LowerTupleDeconTargetList(int listNodeId, int srcTupleLocal, List<int> srcElemTypes, SourceSpan span) {
+        if (listNodeId < 0 || srcTupleLocal < 0) { return; }
+        AstNode listNode = this.Arena.GetNode(listNodeId);
+        int off = 0;
+        for (int i = 0; i < listNode.ListLen; i = i + 1) {
+            int tId = this.Arena.GetChild(listNodeId, i);
+            AstNode tn = this.Arena.GetNode(tId);
+            int targetType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(tId));
+            int elemType = (srcElemTypes != null && i < srcElemTypes.Count && srcElemTypes[i] > 0)
+                ? this.Sema.Types.UnwrapRef(srcElemTypes[i])
+                : (targetType > 0 ? targetType : this.Sema.Types.TypeObject);
+            int slotBytes = this.ComputeTupleElemSlotBytes(elemType);
+
+            if (tn.Kind == AstKind.Ident && this.Interner != null && this.Interner.Get(tn.NameId) == "_") {
+                off = off + slotBytes;
+                continue;
+            }
+
+            int elemLoc = this.AllocTemp(elemType, tn.Span);
+            this.Emit(MirInst.MakeGetField(elemLoc, elemType, srcTupleLocal, 0, off, MirInstFlags.RawByteOffset(), tn.Span));
+
+            if (tn.Kind == AstKind.NodeList) {
+                this.LowerTupleDeconTargetList(tId, elemLoc, null, tn.Span);
+            } else {
+                int symId = this.Sema.GetNodeSymbol(tId);
+                bool isNewDecl = tn.Kind == AstKind.VarDecl ||
+                    (symId > 0 && !this.symToLocal.ContainsKey(symId) && this.Sema.Symbols.GetSymbol(symId).Kind == SymbolKind.Local);
+                if (isNewDecl && symId > 0) {
+                    int varType = targetType > 0 ? targetType : elemType;
+                    bool needsArc = this.NeedsArcType(varType);
+                    int varLoc = this.curFunc.AddLocal(tn.NameId, varType, false, false, false, true, needsArc, tn.Span);
+                    this.symToLocal[symId] = varLoc;
+                    int storeVal = this.BoxIfNeeded(elemLoc, varType, tn.Span);
+                    this.Emit(MirInst.MakeCopy(varLoc, varType, storeVal, tn.Span));
+                    if (needsArc) {
+                        this.Emit(MirInst.MakeArcOp(MirOp.Retain, varLoc, varType, tn.Span));
+                        this.RegisterArcLocal(varLoc);
+                    }
+                } else {
+                    this.StoreToLValue(tId, elemLoc, elemType, tn.Span);
+                }
+            }
+            off = off + slotBytes;
+        }
+    }
 }
