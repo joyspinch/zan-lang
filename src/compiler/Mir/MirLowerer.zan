@@ -23,6 +23,7 @@ public partial class MirLowerer {
     private int curCatchExLocal;
     private int curEnvLocal;
     private int curThisCaptureOffset;
+    private bool curChecked;
 
     private List<int> curTpSyms;
     private List<int> curTpArgs;
@@ -289,6 +290,7 @@ public partial class MirLowerer {
 
         // Create entry basic block bb0 and root lexical scope.
         this.curBlockId = fn.AddBlock();
+        this.curChecked = false;
         this.PushScope();
 
         // By-value struct/nullable parameters containing ARC fields own a copy for the
@@ -577,11 +579,18 @@ public partial class MirLowerer {
 
     private void LowerBlockContents(int blockNodeId) {
         AstNode blk = this.Arena.GetNode(blockNodeId);
+        bool savedChecked = this.curChecked;
+        if ((blk.Flags & AstFlags.Checked()) != 0) {
+            this.curChecked = true;
+        } else if ((blk.Flags & AstFlags.Unchecked()) != 0) {
+            this.curChecked = false;
+        }
         for (int i = 0; i < blk.ListLen; i = i + 1) {
             if (this.IsCurTerminated()) { break; }
             int stmtId = this.Arena.GetChild(blockNodeId, i);
             this.LowerStmt(stmtId);
         }
+        this.curChecked = savedChecked;
     }
 
     private void LowerStmt(int nodeId) {
@@ -1711,7 +1720,11 @@ public partial class MirLowerer {
                     return userCast;
                 }
                 int dst = this.AllocTemp(exprType, n.Span);
-                this.Emit(MirInst.MakeCast(dst, exprType, src, n.Span));
+                MirInst castInst = MirInst.MakeCast(dst, exprType, src, n.Span);
+                if (this.curChecked) {
+                    castInst.Flags = castInst.Flags | MirInstFlags.Checked();
+                }
+                this.Emit(castInst);
                 if (src >= 0 && this.Sema.Types.IsValueType(this.curFunc.Locals[src].TypeId)) {
                     SemaType cdti = this.Sema.Types.GetType(exprType);
                     if (cdti.Kind == TypeKind.Object || cdti.Kind == TypeKind.Interface || cdti.Kind == TypeKind.String) {
@@ -1719,6 +1732,17 @@ public partial class MirLowerer {
                     }
                 }
                 return dst;
+            }
+            case AstKind.CheckedExpr: {
+                bool savedChecked = this.curChecked;
+                if ((n.Flags & AstFlags.Checked()) != 0) {
+                    this.curChecked = true;
+                } else if ((n.Flags & AstFlags.Unchecked()) != 0) {
+                    this.curChecked = false;
+                }
+                int innerRes = this.LowerExpr(n.A);
+                this.curChecked = savedChecked;
+                return innerRes;
             }
             case AstKind.SwitchExpr:
                 return this.LowerSwitchExpr(nodeId, exprType);
@@ -1971,7 +1995,11 @@ public partial class MirLowerer {
                 this.Emit(MirInst.MakeConstInt(one, stepType, 1L, n.Span));
             }
             int updated = this.AllocTemp(exprType, n.Span);
-            this.Emit(MirInst.MakeBinary(updated, exprType, arithOp, savedOld, one, MirInstFlags.None(), n.Span));
+            int incFlags = this.Sema.Types.IsUnsigned(exprType) ? MirInstFlags.UnsignedOp() : MirInstFlags.None();
+            if (this.curChecked) {
+                incFlags = incFlags | MirInstFlags.Checked();
+            }
+            this.Emit(MirInst.MakeBinary(updated, exprType, arithOp, savedOld, one, incFlags, n.Span));
             this.StoreToLValue(n.A, updated, exprType, n.Span);
             return isPostfix ? savedOld : updated;
         }
@@ -1982,7 +2010,11 @@ public partial class MirLowerer {
         }
         int operand = this.LowerExpr(n.A);
         int dst = this.AllocTemp(exprType, n.Span);
-        this.Emit(MirInst.MakeUnary(dst, exprType, n.Op, operand, n.Span));
+        MirInst uInst = MirInst.MakeUnary(dst, exprType, n.Op, operand, n.Span);
+        if (this.curChecked && n.Op == TokenKind.Minus) {
+            uInst.Flags = uInst.Flags | MirInstFlags.Checked();
+        }
+        this.Emit(uInst);
         return dst;
     }
 
@@ -2044,6 +2076,9 @@ public partial class MirLowerer {
             int dst = this.AllocTemp(this.Sema.Types.TypeBool, n.Span);
             this.Emit(MirInst.MakeCmp(dst, this.Sema.Types.TypeBool, n.Op, lhs, rhs, opFlags, n.Span));
             return dst;
+        }
+        if (this.curChecked && (n.Op == TokenKind.Plus || n.Op == TokenKind.Minus || n.Op == TokenKind.Star || n.Op == TokenKind.Slash)) {
+            opFlags = opFlags | MirInstFlags.Checked();
         }
 
         int res = this.AllocTemp(exprType, n.Span);
@@ -2199,6 +2234,9 @@ public partial class MirLowerer {
         } else {
             TokenKind binOp = MirLowerer.CompoundAssignToBinary(n.Op);
             int opFlags = this.Sema.Types.IsUnsigned(lhsType) ? MirInstFlags.UnsignedOp() : MirInstFlags.None();
+            if (this.curChecked && (binOp == TokenKind.Plus || binOp == TokenKind.Minus || binOp == TokenKind.Star || binOp == TokenKind.Slash)) {
+                opFlags = opFlags | MirInstFlags.Checked();
+            }
             this.Emit(MirInst.MakeBinary(newVal, lhsType, binOp, curVal, rhsVal, opFlags, n.Span));
         }
 
@@ -2216,6 +2254,9 @@ public partial class MirLowerer {
         } else {
             TokenKind binOp = MirLowerer.CompoundAssignToBinary(op);
             int opFlags = this.Sema.Types.IsUnsigned(lhsType) ? MirInstFlags.UnsignedOp() : MirInstFlags.None();
+            if (this.curChecked && (binOp == TokenKind.Plus || binOp == TokenKind.Minus || binOp == TokenKind.Star || binOp == TokenKind.Slash)) {
+                opFlags = opFlags | MirInstFlags.Checked();
+            }
             this.Emit(MirInst.MakeBinary(newVal, lhsType, binOp, curVal, rhsVal, opFlags, span));
         }
         return newVal;
@@ -2599,13 +2640,27 @@ public partial class MirLowerer {
                 }
             }
         }
-        if (callee.Kind == AstKind.Ident && callSymId <= 0) {
+        if (callee.Kind == AstKind.Ident) {
             string bareName = this.Interner != null ? this.Interner.Get(callee.NameId) : "";
-            if (bareName == "static_assert") {
-                return -1;
+            if (bareName == "offsetof") {
+                int fieldOff = 0;
+                if (callSymId > 0) {
+                    Symbol fs = this.Sema.Symbols.GetSymbol(callSymId);
+                    if (fs.IsValid() && fs.SlotIndex >= 0) {
+                        fieldOff = fs.SlotIndex;
+                    }
+                }
+                int dst = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
+                this.Emit(MirInst.MakeConstInt(dst, this.Sema.Types.TypeI32, (long)fieldOff, n.Span));
+                return dst;
             }
-            if (n.ListLen == 1 && (bareName == "likely" || bareName == "unlikely" || bareName == "comptime")) {
-                return this.LowerExpr(this.Arena.GetChild(nodeId, 0));
+            if (callSymId <= 0) {
+                if (bareName == "static_assert") {
+                    return -1;
+                }
+                if (n.ListLen == 1 && (bareName == "likely" || bareName == "unlikely" || bareName == "comptime")) {
+                    return this.LowerExpr(this.Arena.GetChild(nodeId, 0));
+                }
             }
         }
 
@@ -3362,7 +3417,9 @@ public partial class MirLowerer {
         }
         if (queriedType <= 0) { queriedType = this.Sema.Types.TypeI32; }
         int ptrSize = this.Target != null ? this.Target.PointerSize() : 8;
-        int bytes = MirGenericBuilder.ComputeTypeSize(this.module, queriedType, ptrSize);
+        int bytes = n.IntVal == 1L
+            ? MirGenericBuilder.ComputeTypeAlign(this.module, queriedType, ptrSize)
+            : MirGenericBuilder.ComputeTypeSize(this.module, queriedType, ptrSize);
         int dst = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
         this.Emit(MirInst.MakeSizeOf(dst, this.Sema.Types.TypeI32, queriedType, (long)bytes, n.Span));
         return dst;

@@ -375,6 +375,7 @@ public partial class MirCodegen {
         nint initConst = this.TryEvalStaticGlobalConstInit(fieldSymId, typeId, llTy);
         this.mod.SetInitializer(glob, initConst != 0 ? initConst : this.ctx.ConstNull(llTy));
         this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+        this.ApplyFieldStaticAlignment(glob, fieldSymId, typeId);
         this.staticGlobals[fieldSymId] = glob;
         return glob;
     }
@@ -394,6 +395,7 @@ public partial class MirCodegen {
         nint initConst = this.TryEvalStaticGlobalConstInit(fieldSymId, typeId, llTy);
         this.mod.SetInitializer(glob, initConst != 0 ? initConst : this.ctx.ConstNull(llTy));
         this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+        this.ApplyFieldStaticAlignment(glob, fieldSymId, typeId);
         this.genericStaticGlobals[key] = glob;
         return glob;
     }
@@ -715,6 +717,10 @@ public partial class MirCodegen {
 
             string slotName = "loc" + Convert.ToString(i);
             nint slot = this.builder.BuildAlloca(llTy, slotName);
+            int locAlign = MirGenericBuilder.ComputeTypeAlign(this.mir, loc.TypeId, this.mir.Types.PointerSize);
+            if (locAlign > 8) {
+                this.builder.SetAlignment(slot, (uint)locAlign);
+            }
             this.curLocalPtrs[i] = slot;
 
             if (loc.IsParam) {
@@ -958,6 +964,13 @@ public partial class MirCodegen {
                          (dTi.Kind == TypeKind.GenericInst && !this.mapper.IsStructValueType(inst.TypeId)))) {
                         nint checkedVal = this.EmitCheckedRefCast(srcVal, inst.TypeId);
                         this.StoreLocalRaw(inst.DstLocal, checkedVal, inst.TypeId);
+                        return;
+                    }
+                    if ((inst.Flags & MirInstFlags.Checked()) != 0 &&
+                        this.mapper.IsIntLikeType(srcTid) && this.mapper.IsIntLikeType(inst.TypeId) &&
+                        srcTid != this.mir.Types.TypeBool && inst.TypeId != this.mir.Types.TypeBool) {
+                        nint checkedInt = this.EmitCheckedIntCast(srcVal, srcTid, inst.TypeId);
+                        this.StoreLocalRaw(inst.DstLocal, checkedInt, inst.TypeId);
                         return;
                     }
                     nint castVal = this.CoerceValue(srcVal, srcTid, inst.TypeId);
@@ -1356,7 +1369,12 @@ public partial class MirCodegen {
                 res = this.builder.BuildFNeg(fSrc, "fneg");
             } else {
                 nint iSrc = this.CoerceValue(srcVal, srcTid, inst.TypeId);
-                res = this.builder.BuildNeg(iSrc, "neg");
+                if ((inst.Flags & MirInstFlags.Checked()) != 0 && this.mapper.IsSignedIntType(inst.TypeId)) {
+                    nint zero = this.ctx.ConstInt(this.mapper.MapType(inst.TypeId), 0UL, true);
+                    res = this.EmitCheckedIntBinary(TokenKind.Minus, false, zero, iSrc, inst.TypeId);
+                } else {
+                    res = this.builder.BuildNeg(iSrc, "neg");
+                }
             }
         } else if (inst.TokenOp == TokenKind.Bang) {
             nint bSrc = this.CoerceValue(srcVal, srcTid, this.mir.Types.TypeBool);
@@ -1400,13 +1418,26 @@ public partial class MirCodegen {
             }
         } else {
             bool isUnsigned = (inst.Flags & MirInstFlags.UnsignedOp()) != 0 || !this.mapper.IsSignedIntType(inst.TypeId);
+            bool isChecked = (inst.Flags & MirInstFlags.Checked()) != 0;
             switch (inst.TokenOp) {
-                case TokenKind.Plus: res = this.builder.BuildAdd(lhs, rhs, "add"); break;
-                case TokenKind.Minus: res = this.builder.BuildSub(lhs, rhs, "sub"); break;
-                case TokenKind.Star: res = this.builder.BuildMul(lhs, rhs, "mul"); break;
+                case TokenKind.Plus:
+                    res = isChecked
+                        ? this.EmitCheckedIntBinary(TokenKind.Plus, isUnsigned, lhs, rhs, inst.TypeId)
+                        : this.builder.BuildAdd(lhs, rhs, "add");
+                    break;
+                case TokenKind.Minus:
+                    res = isChecked
+                        ? this.EmitCheckedIntBinary(TokenKind.Minus, isUnsigned, lhs, rhs, inst.TypeId)
+                        : this.builder.BuildSub(lhs, rhs, "sub");
+                    break;
+                case TokenKind.Star:
+                    res = isChecked
+                        ? this.EmitCheckedIntBinary(TokenKind.Star, isUnsigned, lhs, rhs, inst.TypeId)
+                        : this.builder.BuildMul(lhs, rhs, "mul");
+                    break;
                 case TokenKind.Slash:
                 case TokenKind.Percent:
-                    res = this.EmitSafeIntDivRem(inst.TokenOp, isUnsigned, lhs, rhs, inst.TypeId);
+                    res = this.EmitSafeIntDivRemChecked(inst.TokenOp, isUnsigned, isChecked, lhs, rhs, inst.TypeId);
                     break;
                 case TokenKind.Amp: res = this.builder.BuildAnd(lhs, rhs, "and"); break;
                 case TokenKind.Pipe: res = this.builder.BuildOr(lhs, rhs, "or"); break;

@@ -1386,6 +1386,10 @@ public partial class MirCodegen {
     // ---- Safe Integer Division / Remainder (Zero & Signed MIN/-1 Guard) ----
 
     private nint EmitSafeIntDivRem(TokenKind op, bool isUnsigned, nint lhs, nint rhs, int typeId) {
+        return this.EmitSafeIntDivRemChecked(op, isUnsigned, false, lhs, rhs, typeId);
+    }
+
+    private nint EmitSafeIntDivRemChecked(TokenKind op, bool isUnsigned, bool isChecked, nint lhs, nint rhs, int typeId) {
         nint ty = this.mapper.MapType(typeId);
         if (this.curLlvmFn == 0) {
             if (op == TokenKind.Slash) {
@@ -1410,10 +1414,11 @@ public partial class MirCodegen {
         nint zeroSoftBb = this.builder.GetInsertBlock();
         this.builder.BuildBr(doneBb);
 
-        // Non-zero path: guard signed MIN / -1 (returns 0 without trapping), then execute div/rem.
+        // Non-zero path: guard signed MIN / -1 (throws OverflowException if checked, else soft-returns 0).
         this.builder.PositionAtEnd(nonZeroBb);
         nint okBb = nonZeroBb;
         nint ovfBb = 0;
+        bool ovfFlowsToDone = false;
         if (!isUnsigned) {
             int bits = this.mapper.GetIntBitWidth(typeId);
             ulong minBits = bits >= 64 ? 0x8000000000000000UL : (1UL << (bits - 1));
@@ -1427,7 +1432,12 @@ public partial class MirCodegen {
             this.builder.BuildCondBr(isOvf, ovfBb, okBb);
 
             this.builder.PositionAtEnd(ovfBb);
-            this.builder.BuildBr(doneBb);
+            if (isChecked && op == TokenKind.Slash) {
+                this.EmitThrowOverflow();
+            } else {
+                this.builder.BuildBr(doneBb);
+                ovfFlowsToDone = true;
+            }
 
             this.builder.PositionAtEnd(okBb);
         }
@@ -1442,7 +1452,7 @@ public partial class MirCodegen {
 
         this.builder.PositionAtEnd(doneBb);
         nint phi = this.builder.BuildPhi(ty, "div.res");
-        if (ovfBb != 0) {
+        if (ovfFlowsToDone) {
             nint[] vals = new nint[3];
             nint[] bbs = new nint[3];
             vals[0] = zero; bbs[0] = zeroSoftBb;
@@ -1457,6 +1467,141 @@ public partial class MirCodegen {
             this.builder.AddIncoming(phi, vals, bbs);
         }
         return phi;
+    }
+
+    // ---- Checked Integer Arithmetic, Narrowing Casts & Static Field Alignment ----
+
+    private void EmitThrowOverflow() {
+        nint excPtr = this.AllocNamedBuiltinException(
+            "System.OverflowException",
+            "Arithmetic operation resulted in an overflow."
+        );
+        this.EmitThrowToActive(excPtr);
+    }
+
+    private nint EmitCheckedIntBinary(TokenKind op, bool isUnsigned, nint lhs, nint rhs, int typeId) {
+        if (this.curLlvmFn == 0 || !this.mapper.IsIntLikeType(typeId)) {
+            if (op == TokenKind.Plus) { return this.builder.BuildAdd(lhs, rhs, "add"); }
+            if (op == TokenKind.Minus) { return this.builder.BuildSub(lhs, rhs, "sub"); }
+            return this.builder.BuildMul(lhs, rhs, "mul");
+        }
+        int bits = this.mapper.GetIntBitWidth(typeId);
+        if (bits <= 0) { bits = 32; }
+        nint intTy = this.mapper.MapType(typeId);
+        string opName = op == TokenKind.Plus ? "add" : (op == TokenKind.Minus ? "sub" : "mul");
+        string signPrefix = isUnsigned ? "u" : "s";
+        string intrName = "llvm." + signPrefix + opName + ".with.overflow.i" + Convert.ToString(bits);
+
+        nint[] retFields = new nint[2];
+        retFields[0] = intTy;
+        retFields[1] = this.ctx.Int1Type();
+        nint retStructTy = this.ctx.StructType(retFields, false);
+        nint[] pTys = new nint[2];
+        pTys[0] = intTy;
+        pTys[1] = intTy;
+        nint fnTy = this.ctx.FunctionType(retStructTy, pTys, false);
+        nint fn = this.mod.GetNamedFunction(intrName);
+        if (fn == 0) {
+            fn = this.mod.AddFunction(intrName, fnTy);
+        }
+        nint[] args = new nint[2];
+        args[0] = lhs;
+        args[1] = rhs;
+        nint pair = this.builder.BuildCall2(fnTy, fn, args, "chk.ovf");
+        nint val = this.builder.BuildExtractValue(pair, 0U, "chk.val");
+        nint ovf = this.builder.BuildExtractValue(pair, 1U, "chk.flag");
+
+        nint ovfBb = this.mod.AppendBasicBlock(this.curLlvmFn, "chk.throw");
+        nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "chk.ok");
+        this.builder.BuildCondBr(ovf, ovfBb, okBb);
+
+        this.builder.PositionAtEnd(ovfBb);
+        this.EmitThrowOverflow();
+
+        this.builder.PositionAtEnd(okBb);
+        return val;
+    }
+
+    private nint EmitCheckedIntCast(nint srcVal, int srcTid, int dstTid) {
+        if (this.curLlvmFn != 0 && srcTid != dstTid) {
+            int srcBits = this.mapper.GetIntBitWidth(srcTid);
+            int dstBits = this.mapper.GetIntBitWidth(dstTid);
+            bool srcSigned = this.mapper.IsSignedIntType(srcTid);
+            bool dstSigned = this.mapper.IsSignedIntType(dstTid);
+            nint srcTy = this.mapper.MapType(srcTid);
+            nint ovf = 0;
+
+            if (srcSigned && !dstSigned) {
+                nint neg = this.builder.BuildICmp(LlvmIntPredicate.Slt, srcVal, this.ctx.ConstInt(srcTy, 0UL, true), "chk.neg");
+                if (srcBits > dstBits) {
+                    ulong dstMaxU = dstBits >= 64 ? 0xFFFFFFFFFFFFFFFFUL : ((1UL << dstBits) - 1UL);
+                    nint hi = this.builder.BuildICmp(LlvmIntPredicate.Sgt, srcVal, this.ctx.ConstInt(srcTy, dstMaxU, true), "chk.hi");
+                    ovf = this.builder.BuildOr(neg, hi, "chk.ovf");
+                } else {
+                    ovf = neg;
+                }
+            } else if (!srcSigned && dstSigned) {
+                if (srcBits >= dstBits) {
+                    ulong dstMaxS = dstBits >= 64 ? 0x7FFFFFFFFFFFFFFFUL : ((1UL << (dstBits - 1)) - 1UL);
+                    ovf = this.builder.BuildICmp(LlvmIntPredicate.Ugt, srcVal, this.ctx.ConstInt(srcTy, dstMaxS, false), "chk.ovf");
+                }
+            } else if (srcSigned && dstSigned) {
+                if (srcBits > dstBits) {
+                    ulong dstMaxS = (1UL << (dstBits - 1)) - 1UL;
+                    ulong dstMinS = 0UL - (1UL << (dstBits - 1));
+                    nint lo = this.builder.BuildICmp(LlvmIntPredicate.Slt, srcVal, this.ctx.ConstInt(srcTy, dstMinS, true), "chk.lo");
+                    nint hi = this.builder.BuildICmp(LlvmIntPredicate.Sgt, srcVal, this.ctx.ConstInt(srcTy, dstMaxS, true), "chk.hi");
+                    ovf = this.builder.BuildOr(lo, hi, "chk.ovf");
+                }
+            } else {
+                if (srcBits > dstBits) {
+                    ulong dstMaxU = (1UL << dstBits) - 1UL;
+                    ovf = this.builder.BuildICmp(LlvmIntPredicate.Ugt, srcVal, this.ctx.ConstInt(srcTy, dstMaxU, false), "chk.ovf");
+                }
+            }
+
+            if (ovf != 0) {
+                nint ovfBb = this.mod.AppendBasicBlock(this.curLlvmFn, "cast.ovf");
+                nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "cast.ok");
+                this.builder.BuildCondBr(ovf, ovfBb, okBb);
+
+                this.builder.PositionAtEnd(ovfBb);
+                this.EmitThrowOverflow();
+
+                this.builder.PositionAtEnd(okBb);
+            }
+        }
+        return this.CoerceValue(srcVal, srcTid, dstTid);
+    }
+
+    private void ApplyFieldStaticAlignment(nint glob, int fieldSymId, int typeId) {
+        int align = MirGenericBuilder.ComputeTypeAlign(this.mir, typeId, this.mir.Types.PointerSize);
+        if (this.mir.Arena != null && this.mir.Symbols != null && this.mir.Interner != null && fieldSymId > 0) {
+            Symbol fs = this.mir.Symbols.GetSymbol(fieldSymId);
+            if (fs.IsValid() && fs.AstNodeId >= 0) {
+                AstNode fn = this.mir.Arena.GetNode(fs.AstNodeId);
+                int attrListId = fn.Kind == AstKind.FieldDecl ? fn.C : (fn.Kind == AstKind.PropertyDecl ? fn.D : -1);
+                if (attrListId >= 0) {
+                    AstNode attrList = this.mir.Arena.GetNode(attrListId);
+                    for (int i = 0; i < attrList.ListLen; i = i + 1) {
+                        int aId = this.mir.Arena.GetChild(attrListId, i);
+                        AstNode an = this.mir.Arena.GetNode(aId);
+                        if (an.Kind != AstKind.AttrNode || an.ListLen <= 0) { continue; }
+                        string aname = this.mir.Interner.Get(an.NameId);
+                        if (aname == "Align" || aname.EndsWith(".Align")) {
+                            AstNode arg = this.mir.Arena.GetNode(this.mir.Arena.GetChild(aId, 0));
+                            if (arg.Kind == AstKind.LitInt && arg.IntVal > 0L) {
+                                int v = (int)arg.IntVal;
+                                if (v > align) { align = v; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (align > 1) {
+            this.mod.SetAlignment(glob, (uint)align);
+        }
     }
 
     // ---- Safe Saturating Float-to-Int Cast (throws OverflowException inside try) ----
