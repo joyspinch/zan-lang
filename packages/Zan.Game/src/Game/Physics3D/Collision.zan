@@ -1,8 +1,45 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Threading;
 
 namespace Game.Physics3D;
+
+internal sealed class Clip3DScratch {
+    public List<Vec3> PolyA;
+    public List<Vec3> PolyB;
+
+    private static int poolLock = 0;
+    private static Clip3DScratch cached = null;
+
+    public Clip3DScratch() {
+        this.PolyA = new List<Vec3>();
+        this.PolyB = new List<Vec3>();
+    }
+
+    public static Clip3DScratch Rent(out bool pooled) {
+        Clip3DScratch ws = null;
+        if (Atomic.CompareExchangeBool(ref Clip3DScratch.poolLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            if (Clip3DScratch.cached == null) {
+                Clip3DScratch.cached = new Clip3DScratch();
+            }
+            ws = Clip3DScratch.cached;
+            pooled = true;
+        } else {
+            ws = new Clip3DScratch();
+            pooled = false;
+        }
+        ws.PolyA.Clear();
+        ws.PolyB.Clear();
+        return ws;
+    }
+
+    public static void Return(bool pooled) {
+        if (pooled) {
+            Atomic.Store(ref Clip3DScratch.poolLock, 0, MemoryOrder.Release);
+        }
+    }
+}
 
 // 窄相：球-球、球-盒、盒-盒（SAT + 面裁剪）精确相交判定，产出接触流形。
 // 盒-盒面对面采用多接触点以抵抗倾覆力矩、保证稳定堆叠；流形法线恒定从 A 指向 B。
@@ -239,26 +276,33 @@ public class Collision {
         Vec3 it2 = Collision.BoxAxis(incRot, ia2) * Collision.BoxHalf(incBox, ia2);
         Vec3 incFaceCenter = incPos + incNormal * Collision.BoxHalf(incBox, incAxis);
 
-        List<Vec3> poly = new List<Vec3>();
-        poly.Add(incFaceCenter - it1 - it2);
-        poly.Add(incFaceCenter + it1 - it2);
-        poly.Add(incFaceCenter + it1 + it2);
-        poly.Add(incFaceCenter - it1 + it2);
+        bool pooled = false;
+        Clip3DScratch ws = Clip3DScratch.Rent(out pooled);
+        try {
+            List<Vec3> polyA = ws.PolyA;
+            List<Vec3> polyB = ws.PolyB;
+            polyA.Add(incFaceCenter - it1 - it2);
+            polyA.Add(incFaceCenter + it1 - it2);
+            polyA.Add(incFaceCenter + it1 + it2);
+            polyA.Add(incFaceCenter - it1 + it2);
 
-        // 用参考面的 4 个侧面裁剪入射面（Sutherland-Hodgman）。
-        double c1 = Vec3.Dot(refFaceCenter, tan1);
-        double c2 = Vec3.Dot(refFaceCenter, tan2);
-        poly = Collision.ClipHalfSpace(poly, tan1, c1 + tanHalf1);
-        poly = Collision.ClipHalfSpace(poly, tan1 * -1.0, tanHalf1 - c1);
-        poly = Collision.ClipHalfSpace(poly, tan2, c2 + tanHalf2);
-        poly = Collision.ClipHalfSpace(poly, tan2 * -1.0, tanHalf2 - c2);
+            // 用参考面的 4 个侧面裁剪入射面（Sutherland-Hodgman 乒乓双缓冲，零分配）。
+            double c1 = Vec3.Dot(refFaceCenter, tan1);
+            double c2 = Vec3.Dot(refFaceCenter, tan2);
+            Collision.ClipHalfSpaceInto(polyA, tan1, c1 + tanHalf1, polyB);
+            Collision.ClipHalfSpaceInto(polyB, tan1 * -1.0, tanHalf1 - c1, polyA);
+            Collision.ClipHalfSpaceInto(polyA, tan2, c2 + tanHalf2, polyB);
+            Collision.ClipHalfSpaceInto(polyB, tan2 * -1.0, tanHalf2 - c2, polyA);
 
-        for (int i = 0; i < poly.Count; i = i + 1) {
-            Vec3 v = poly[i];
-            // 分离量：相对参考面、沿参考面外法线量。正值 = 还差这么多才碰上。
-            double separation = Vec3.Dot(v - refFaceCenter, refFaceNormal);
-            if (separation > margin) { continue; }
-            manifold.AddPoint(v, separation);
+            for (int i = 0; i < polyA.Count; i = i + 1) {
+                Vec3 v = polyA[i];
+                // 分离量：相对参考面、沿参考面外法线量。正值 = 还差这么多才碰上。
+                double separation = Vec3.Dot(v - refFaceCenter, refFaceNormal);
+                if (separation > margin) { continue; }
+                manifold.AddPoint(v, separation);
+            }
+        } finally {
+            Clip3DScratch.Return(pooled);
         }
 
         if (manifold.pointCount == 0) {
@@ -322,11 +366,11 @@ public class Collision {
                    + axK * (signK * Collision.BoxHalf(box, k));
     }
 
-    // 用半空间裁剪多边形：保留 dot(p, normal) <= offset 的部分。
-    private static List<Vec3> ClipHalfSpace(List<Vec3> poly, Vec3 normal, double offset) {
-        List<Vec3> result = new List<Vec3>();
+    // 用半空间裁剪多边形到目标缓冲：保留 dot(p, normal) <= offset 的部分（零分配）。
+    private static void ClipHalfSpaceInto(List<Vec3> poly, Vec3 normal, double offset, List<Vec3> result) {
+        result.Clear();
         int n = poly.Count;
-        if (n == 0) { return result; }
+        if (n == 0) { return; }
         for (int i = 0; i < n; i = i + 1) {
             Vec3 p = poly[i];
             Vec3 q = poly[(i + 1) % n];
@@ -341,7 +385,6 @@ public class Collision {
                 result.Add(p + (q - p) * t);
             }
         }
-        return result;
     }
 
     // 两条线段的最近点（Ericson 的算法）。

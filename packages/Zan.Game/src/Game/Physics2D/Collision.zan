@@ -1,7 +1,50 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 
 namespace Game.Physics2D;
+
+internal sealed class Sat2DScratch {
+    public List<Vec2> Av;
+    public List<Vec2> An;
+    public List<Vec2> Bv;
+    public List<Vec2> Bn;
+
+    private static int poolLock = 0;
+    private static Sat2DScratch cached = null;
+
+    public Sat2DScratch() {
+        this.Av = new List<Vec2>();
+        this.An = new List<Vec2>();
+        this.Bv = new List<Vec2>();
+        this.Bn = new List<Vec2>();
+    }
+
+    public static Sat2DScratch Rent(out bool pooled) {
+        Sat2DScratch ws = null;
+        if (Atomic.CompareExchangeBool(ref Sat2DScratch.poolLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            if (Sat2DScratch.cached == null) {
+                Sat2DScratch.cached = new Sat2DScratch();
+            }
+            ws = Sat2DScratch.cached;
+            pooled = true;
+        } else {
+            ws = new Sat2DScratch();
+            pooled = false;
+        }
+        ws.Av.Clear();
+        ws.An.Clear();
+        ws.Bv.Clear();
+        ws.Bn.Clear();
+        return ws;
+    }
+
+    public static void Return(bool pooled) {
+        if (pooled) {
+            Atomic.Store(ref Sat2DScratch.poolLock, 0, MemoryOrder.Release);
+        }
+    }
+}
 
 // 2D 窄相碰撞检测（仅支持凸多边形，确定性输出）：法线始终从 A 指向 B；分离量 <= margin 也计入推测接触。
 public static class Collision {
@@ -41,49 +84,55 @@ public static class Collision {
         int n = polygon.vertices.Count;
         if (n == 0) { return Manifold.Empty(); }
 
-        List<Vec2> verts = new List<Vec2>();
-        List<Vec2> norms = new List<Vec2>();
-        Collision.TransformPolygon(polygon, pp, angle, verts, norms);
+        bool pooled = false;
+        Sat2DScratch ws = Sat2DScratch.Rent(out pooled);
+        try {
+            List<Vec2> verts = ws.Av;
+            List<Vec2> norms = ws.An;
+            Collision.TransformPolygon(polygon, pp, angle, verts, norms);
 
-        // 分离量最大的面（圆心离哪张面最远）。
-        int bestIndex = 0;
-        double bestSeparation = -1.0e300;
-        for (int i = 0; i < n; i = i + 1) {
-            double s = norms[i].Dot(cp - verts[i]);
-            if (s > bestSeparation) {
-                bestSeparation = s;
-                bestIndex = i;
+            // 分离量最大的面（圆心离哪张面最远）。
+            int bestIndex = 0;
+            double bestSeparation = -1.0e300;
+            for (int i = 0; i < n; i = i + 1) {
+                double s = norms[i].Dot(cp - verts[i]);
+                if (s > bestSeparation) {
+                    bestSeparation = s;
+                    bestIndex = i;
+                }
             }
-        }
-        if (bestSeparation > circle.radius + margin) { return Manifold.Empty(); }
+            if (bestSeparation > circle.radius + margin) { return Manifold.Empty(); }
 
-        if (bestSeparation > 0.0) {
-            // 圆心在多边形外：取该面线段上离圆心最近的点。
-            Vec2 a0 = verts[bestIndex];
-            Vec2 a1 = verts[(bestIndex + 1) % n];
-            Vec2 closest = Collision.ClosestPointOnSegment(cp, a0, a1);
-            Vec2 toCircle = cp - closest;
-            double dist = toCircle.Length();
-            if (dist > circle.radius + margin) { return Manifold.Empty(); }
-            Vec2 normal;
-            if (dist > 0.000000000001) {
-                normal = toCircle / dist;
-            } else {
-                normal = norms[bestIndex];
+            if (bestSeparation > 0.0) {
+                // 圆心在多边形外：取该面线段上离圆心最近的点。
+                Vec2 a0 = verts[bestIndex];
+                Vec2 a1 = verts[(bestIndex + 1) % n];
+                Vec2 closest = Collision.ClosestPointOnSegment(cp, a0, a1);
+                Vec2 toCircle = cp - closest;
+                double dist = toCircle.Length();
+                if (dist > circle.radius + margin) { return Manifold.Empty(); }
+                Vec2 normal;
+                if (dist > 0.000000000001) {
+                    normal = toCircle / dist;
+                } else {
+                    normal = norms[bestIndex];
+                }
+                Manifold manifold = new Manifold();
+                manifold.normal = normal;
+                manifold.AddPoint(closest, dist - circle.radius);
+                return manifold;
             }
+
+            // 圆心在多边形内：沿分离量最大的面往外推。
+            Vec2 faceNormal = norms[bestIndex];
+            Vec2 onFace = cp - faceNormal * bestSeparation;
             Manifold manifold = new Manifold();
-            manifold.normal = normal;
-            manifold.AddPoint(closest, dist - circle.radius);
+            manifold.normal = faceNormal;
+            manifold.AddPoint(onFace, -bestSeparation - circle.radius);
             return manifold;
+        } finally {
+            Sat2DScratch.Return(pooled);
         }
-
-        // 圆心在多边形内：沿分离量最大的面往外推。
-        Vec2 faceNormal = norms[bestIndex];
-        Vec2 onFace = cp - faceNormal * bestSeparation;
-        Manifold manifold = new Manifold();
-        manifold.normal = faceNormal;
-        manifold.AddPoint(onFace, -bestSeparation - circle.radius);
-        return manifold;
     }
 
     // 多边形 vs 多边形（SAT + 入射面裁剪）。
@@ -100,75 +149,81 @@ public static class Collision {
         int nb = b.vertices.Count;
         if (na < 3 || nb < 3) { return Manifold.Empty(); }
 
-        List<Vec2> av = new List<Vec2>();
-        List<Vec2> an = new List<Vec2>();
-        Collision.TransformPolygon(a, pa, aa, av, an);
-        List<Vec2> bv = new List<Vec2>();
-        List<Vec2> bn = new List<Vec2>();
-        Collision.TransformPolygon(b, pb, ab, bv, bn);
+        bool pooled = false;
+        Sat2DScratch ws = Sat2DScratch.Rent(out pooled);
+        try {
+            List<Vec2> av = ws.Av;
+            List<Vec2> an = ws.An;
+            Collision.TransformPolygon(a, pa, aa, av, an);
+            List<Vec2> bv = ws.Bv;
+            List<Vec2> bn = ws.Bn;
+            Collision.TransformPolygon(b, pb, ab, bv, bn);
 
-        // SAT：两个方向各自的最大分离量（正 = 分离，负 = 侵入）。
-        int edgeA = 0;
-        double separationA = Collision.FindMaxSeparation(av, an, bv, bn, out edgeA);
-        int edgeB = 0;
-        double separationB = Collision.FindMaxSeparation(bv, bn, av, an, out edgeB);
-        double best = separationA >= separationB ? separationA : separationB;
-        // 推测距离内仍然建接触——高速物体靠这个不被穿透。
-        if (best > margin) { return Manifold.Empty(); }
+            // SAT：两个方向各自的最大分离量（正 = 分离，负 = 侵入）。
+            int edgeA = 0;
+            double separationA = Collision.FindMaxSeparation(av, an, bv, bn, out edgeA);
+            int edgeB = 0;
+            double separationB = Collision.FindMaxSeparation(bv, bn, av, an, out edgeB);
+            double best = separationA >= separationB ? separationA : separationB;
+            // 推测距离内仍然建接触——高速物体靠这个不被穿透。
+            if (best > margin) { return Manifold.Empty(); }
 
-        // 参考面：分离量大的那个多边形（穿透最浅的那根轴）。
-        bool flip;
-        List<Vec2> refVerts;
-        List<Vec2> refNorms;
-        List<Vec2> incVerts;
-        List<Vec2> incNorms;
-        int refEdge;
-        if (separationA >= separationB) {
-            flip = false;
-            refVerts = av;
-            refNorms = an;
-            incVerts = bv;
-            incNorms = bn;
-            refEdge = edgeA;
-        } else {
-            flip = true;
-            refVerts = bv;
-            refNorms = bn;
-            incVerts = av;
-            incNorms = an;
-            refEdge = edgeB;
+            // 参考面：分离量大的那个多边形（穿透最浅的那根轴）。
+            bool flip;
+            List<Vec2> refVerts;
+            List<Vec2> refNorms;
+            List<Vec2> incVerts;
+            List<Vec2> incNorms;
+            int refEdge;
+            if (separationA >= separationB) {
+                flip = false;
+                refVerts = av;
+                refNorms = an;
+                incVerts = bv;
+                incNorms = bn;
+                refEdge = edgeA;
+            } else {
+                flip = true;
+                refVerts = bv;
+                refNorms = bn;
+                incVerts = av;
+                incNorms = an;
+                refEdge = edgeB;
+            }
+            Vec2 refNormal = refNorms[refEdge];
+            Vec2 v1 = refVerts[refEdge];
+            Vec2 v2 = refVerts[(refEdge + 1) % refVerts.Count];
+
+            int incEdge = Collision.FindIncidentEdge(incNorms, refNormal);
+            Vec2 inc0 = incVerts[incEdge];
+            Vec2 inc1 = incVerts[(incEdge + 1) % incVerts.Count];
+
+            // 把入射边裁到参考面在切向上的跨度内（带状裁剪）。
+            Vec2 tangent = refNormal.Perpendicular() * -1.0;
+            double lo = tangent.Dot(v1);
+            double hi = tangent.Dot(v2);
+            if (lo > hi) { double swap = lo; lo = hi; hi = swap; }
+            double t0 = 0.0;
+            double t1 = 0.0;
+            int clipped = Collision.ClipSegmentToBand(inc0, inc1, tangent, lo, hi, out t0, out t1);
+            Manifold manifold = new Manifold();
+            if (clipped == 0) {
+                // 入射边整个落在参考面跨度之外（角对角接触）：退化成单点接触。
+                return Collision.SpeculativeFallback(manifold, inc0, inc1, refNormal, flip, v1);
+            }
+
+            // 接触点取入射点与参考面投影的中点。
+            Collision.AddProjectedPoint(manifold, inc0 + (inc1 - inc0) * t0, refNormal, v1);
+            if (clipped == 2) {
+                Collision.AddProjectedPoint(manifold, inc0 + (inc1 - inc0) * t1, refNormal, v1);
+            }
+
+            // 法线永远从 A 指向 B。
+            manifold.normal = flip ? refNormal * -1.0 : refNormal;
+            return manifold;
+        } finally {
+            Sat2DScratch.Return(pooled);
         }
-        Vec2 refNormal = refNorms[refEdge];
-        Vec2 v1 = refVerts[refEdge];
-        Vec2 v2 = refVerts[(refEdge + 1) % refVerts.Count];
-
-        int incEdge = Collision.FindIncidentEdge(incNorms, refNormal);
-        Vec2 inc0 = incVerts[incEdge];
-        Vec2 inc1 = incVerts[(incEdge + 1) % incVerts.Count];
-
-        // 把入射边裁到参考面在切向上的跨度内（带状裁剪）。
-        Vec2 tangent = refNormal.Perpendicular() * -1.0;
-        double lo = tangent.Dot(v1);
-        double hi = tangent.Dot(v2);
-        if (lo > hi) { double swap = lo; lo = hi; hi = swap; }
-        double t0 = 0.0;
-        double t1 = 0.0;
-        int clipped = Collision.ClipSegmentToBand(inc0, inc1, tangent, lo, hi, out t0, out t1);
-        Manifold manifold = new Manifold();
-        if (clipped == 0) {
-            // 入射边整个落在参考面跨度之外（角对角接触）：退化成单点接触。
-            return Collision.SpeculativeFallback(manifold, inc0, inc1, refNormal, flip, v1);
-        }
-
-        // 接触点取入射点与参考面投影的中点。
-        Collision.AddProjectedPoint(manifold, inc0 + (inc1 - inc0) * t0, refNormal, v1);
-        if (clipped == 2) {
-            Collision.AddProjectedPoint(manifold, inc0 + (inc1 - inc0) * t1, refNormal, v1);
-        }
-
-        // 法线永远从 A 指向 B。
-        manifold.normal = flip ? refNormal * -1.0 : refNormal;
-        return manifold;
     }
 
     // 通用入口：按形状类型分派。
