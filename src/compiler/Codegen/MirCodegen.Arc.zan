@@ -1210,6 +1210,23 @@ public partial class MirCodegen {
     }
 
     private nint EmitDecimalBinary(TokenKind op, nint lhs, nint rhs) {
+        if ((op == TokenKind.Slash || op == TokenKind.Percent) && this.curLlvmFn != 0) {
+            nint hi32 = this.builder.BuildExtractValue(rhs, 1U, "dec.rhs.hi");
+            nint lo64 = this.builder.BuildExtractValue(rhs, 2U, "dec.rhs.lo");
+            nint hi64 = this.builder.BuildZExt(hi32, this.ctx.Int64Type(), "dec.rhs.hi64");
+            nint mag = this.builder.BuildOr(hi64, lo64, "dec.rhs.mag");
+            nint isZero = this.builder.BuildICmp(LlvmIntPredicate.Eq, mag, this.ctx.ConstInt(this.ctx.Int64Type(), 0UL, false), "dec.rhs.z");
+            nint zeroBb = this.mod.AppendBasicBlock(this.curLlvmFn, "dec.divz");
+            nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "dec.divok");
+            this.builder.BuildCondBr(isZero, zeroBb, okBb);
+
+            this.builder.PositionAtEnd(zeroBb);
+            string msg = op == TokenKind.Percent ? "division by zero (modulo)" : "division by zero";
+            nint excPtr = this.AllocNamedBuiltinException("System.DivideByZeroException", msg);
+            this.EmitThrowToActive(excPtr);
+
+            this.builder.PositionAtEnd(okBb);
+        }
         string suffix = "add";
         switch (op) {
             case TokenKind.Plus: suffix = "add"; break;
@@ -1602,6 +1619,152 @@ public partial class MirCodegen {
         if (align > 1) {
             this.mod.SetAlignment(glob, (uint)align);
         }
+    }
+
+    // ---- [Init(prio)], [Fini(prio)], and [Alias("target")] Module Emission ----
+
+    private void EmitLifecycleAndAliasAttrs() {
+        if (this.mir == null || this.mir.Arena == null || this.mir.Symbols == null || this.mir.Interner == null) {
+            return;
+        }
+        List<int> initPrios = new List<int>();
+        List<nint> initFns = new List<nint>();
+        List<int> finiPrios = new List<int>();
+        List<nint> finiFns = new List<nint>();
+        List<int> aliasDeclIdxs = new List<int>();
+        List<string> aliasTargets = new List<string>();
+        List<bool> aliasIsWeak = new List<bool>();
+
+        for (int f = 0; f < this.mir.Funcs.Count && f < this.funcDecls.Count; f = f + 1) {
+            MirFunc fn = this.mir.Funcs[f];
+            FuncDeclInfo decl = this.funcDecls[f];
+            if (fn == null || fn.IsPruned || decl.FnVal == 0 || fn.SymId <= 0) { continue; }
+            Symbol fs = this.mir.Symbols.GetSymbol(fn.SymId);
+            if (!fs.IsValid() || fs.AstNodeId < 0) { continue; }
+            AstNode dn = this.mir.Arena.GetNode(fs.AstNodeId);
+            int attrSlot = dn.Kind == AstKind.MethodDecl || dn.Kind == AstKind.CtorDecl || dn.Kind == AstKind.DtorDecl ? dn.D : dn.C;
+            if (attrSlot < 0) { continue; }
+            AstNode attrList = this.mir.Arena.GetNode(attrSlot);
+            bool hasWeak = (fs.ExtraFlags & SymExtraFlags.WeakExport()) != 0;
+            for (int i = 0; i < attrList.ListLen; i = i + 1) {
+                int aId = this.mir.Arena.GetChild(attrSlot, i);
+                AstNode an = this.mir.Arena.GetNode(aId);
+                if (an.Kind != AstKind.AttrNode || an.NameId <= 0) { continue; }
+                string aname = this.mir.Interner.Get(an.NameId);
+                if (aname == "Weak" || aname.EndsWith(".Weak")) {
+                    hasWeak = true;
+                } else if (aname == "Init" || aname.EndsWith(".Init")) {
+                    int prio = 65535;
+                    if (an.ListLen > 0) {
+                        AstNode arg = this.mir.Arena.GetNode(this.mir.Arena.GetChild(aId, 0));
+                        if (arg.Kind == AstKind.LitInt && arg.IntVal >= 0L) { prio = (int)arg.IntVal; }
+                    }
+                    initPrios.Add(prio);
+                    initFns.Add(decl.FnVal);
+                } else if (aname == "Fini" || aname.EndsWith(".Fini")) {
+                    int prio = 65535;
+                    if (an.ListLen > 0) {
+                        AstNode arg = this.mir.Arena.GetNode(this.mir.Arena.GetChild(aId, 0));
+                        if (arg.Kind == AstKind.LitInt && arg.IntVal >= 0L) { prio = (int)arg.IntVal; }
+                    }
+                    finiPrios.Add(prio);
+                    finiFns.Add(decl.FnVal);
+                } else if (aname == "Alias" || aname.EndsWith(".Alias")) {
+                    if (an.ListLen > 0) {
+                        AstNode arg = this.mir.Arena.GetNode(this.mir.Arena.GetChild(aId, 0));
+                        if (arg.Kind == AstKind.LitString && arg.NameId > 0) {
+                            string targetName = this.mir.Interner.Get(arg.NameId);
+                            if (targetName.Length > 0) {
+                                aliasDeclIdxs.Add(f);
+                                aliasTargets.Add(targetName);
+                                aliasIsWeak.Add(hasWeak);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (finiFns.Count > 0) {
+            bool isWinTarget = this.mir.Target != null && this.mir.Target.Os == TargetOs.Windows;
+            if (isWinTarget) {
+                for (int i = 0; i < finiPrios.Count; i = i + 1) {
+                    for (int j = i + 1; j < finiPrios.Count; j = j + 1) {
+                        if (finiPrios[j] < finiPrios[i]) {
+                            int tp = finiPrios[i];
+                            finiPrios[i] = finiPrios[j];
+                            finiPrios[j] = tp;
+                            nint tf = finiFns[i];
+                            finiFns[i] = finiFns[j];
+                            finiFns[j] = tf;
+                        }
+                    }
+                }
+                nint voidTy = this.ctx.VoidType();
+                nint regFnTy = this.ctx.FunctionType(voidTy, new nint[0], false);
+                nint regFn = this.mod.AddFunction("zan_fini_atexit_reg", regFnTy);
+                this.mod.SetLinkage(regFn, LlvmLinkage.Internal);
+                nint regBb = this.mod.AppendBasicBlock(regFn, "entry");
+                this.builder.PositionAtEnd(regBb);
+                nint[] atexitParams = new nint[1];
+                atexitParams[0] = this.ctx.PtrType();
+                nint atexitTy = 0;
+                nint atexitFn = this.GetOrDeclLibcFn("atexit", this.ctx.Int32Type(), atexitParams, out atexitTy);
+                for (int i = 0; i < finiFns.Count; i = i + 1) {
+                    nint[] callArgs = new nint[1];
+                    callArgs[0] = finiFns[i];
+                    this.builder.BuildCall2(atexitTy, atexitFn, callArgs, "");
+                }
+                this.builder.BuildRetVoid();
+                initPrios.Add(65535);
+                initFns.Add(regFn);
+            } else {
+                this.EmitGlobalCtorOrDtorArray("llvm.global_dtors", finiPrios, finiFns);
+            }
+        }
+        if (initFns.Count > 0) {
+            this.EmitGlobalCtorOrDtorArray("llvm.global_ctors", initPrios, initFns);
+        }
+
+        if (LlvmLib.FnAddAlias2 != 0 && LlvmLib.FnSetValueName2 != 0 && LlvmLib.FnReplaceAllUsesWith != 0 && LlvmLib.FnDeleteFunction != 0) {
+            for (int i = 0; i < aliasDeclIdxs.Count; i = i + 1) {
+                int fIdx = aliasDeclIdxs[i];
+                FuncDeclInfo decl = this.funcDecls[fIdx];
+                nint targetFn = this.mod.GetNamedFunction(aliasTargets[i]);
+                if (targetFn == 0 || decl.FnVal == 0 || targetFn == decl.FnVal) { continue; }
+                nint oldFn = decl.FnVal;
+                string aliasName = decl.MangledName;
+                this.mod.SetValueName2(oldFn, "");
+                nint alias = this.mod.AddAlias2(decl.FnTy, 0U, targetFn, aliasName);
+                this.mod.SetLinkage(alias, aliasIsWeak[i] ? LlvmLinkage.WeakAny : LlvmLinkage.External);
+                this.mod.ReplaceAllUsesWith(oldFn, alias);
+                this.mod.DeleteFunction(oldFn);
+                decl.FnVal = alias;
+            }
+        }
+    }
+
+    private void EmitGlobalCtorOrDtorArray(string globalName, List<int> prios, List<nint> fns) {
+        nint i32Ty = this.ctx.Int32Type();
+        nint ptrTy = this.ctx.PtrType();
+        nint[] entryFields = new nint[3];
+        entryFields[0] = i32Ty;
+        entryFields[1] = ptrTy;
+        entryFields[2] = ptrTy;
+        nint entryTy = this.ctx.StructType(entryFields, false);
+
+        nint[] records = new nint[fns.Count];
+        for (int i = 0; i < fns.Count; i = i + 1) {
+            nint[] vals = new nint[3];
+            vals[0] = this.ctx.ConstInt(i32Ty, (ulong)prios[i], false);
+            vals[1] = fns[i];
+            vals[2] = this.ctx.ConstPointerNull(ptrTy);
+            records[i] = this.ctx.ConstStruct(vals, false);
+        }
+        nint arrTy = this.ctx.ArrayType(entryTy, (ulong)fns.Count);
+        nint g = this.mod.AddGlobal(arrTy, globalName);
+        this.mod.SetLinkage(g, LlvmLinkage.Appending);
+        this.mod.SetInitializer(g, this.ctx.ConstArray(entryTy, records));
     }
 
     // ---- Safe Saturating Float-to-Int Cast (throws OverflowException inside try) ----
