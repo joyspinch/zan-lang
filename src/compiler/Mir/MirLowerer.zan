@@ -1594,6 +1594,8 @@ public partial class MirLowerer {
             }
             case AstKind.SwitchExpr:
                 return this.LowerSwitchExpr(nodeId, exprType);
+            case AstKind.WithExpr:
+                return this.LowerWithExpr(nodeId, exprType);
             case AstKind.QueryExpr:
                 return this.LowerQueryExpr(nodeId, exprType);
             case AstKind.IsExpr:
@@ -1794,6 +1796,31 @@ public partial class MirLowerer {
         }
         if (n.Op == TokenKind.PlusPlus || n.Op == TokenKind.MinusMinus) {
             bool isPostfix = (n.Flags & AstFlags.Postfix()) != 0;
+            int opSymId = this.Sema.GetNodeSymbol(nodeId);
+            if (opSymId <= 0) {
+                opSymId = this.ResolveGenericUnaryOpSym(n.Op, exprType);
+            }
+            if (opSymId > 0) {
+                Symbol os = this.Sema.Symbols.GetSymbol(opSymId);
+                if (os.IsValid() && os.Kind == SymbolKind.Method) {
+                    int oldObj = this.LowerExpr(n.A);
+                    int savedObj = this.AllocTemp(exprType, n.Span);
+                    this.Emit(MirInst.MakeCopy(savedObj, exprType, oldObj, n.Span));
+                    if (isPostfix && this.NeedsArcType(exprType)) {
+                        this.Emit(MirInst.MakeArcOp(MirOp.Retain, savedObj, exprType, n.Span));
+                        this.TrackOwnedTemp(savedObj);
+                    }
+                    int ownerGen = MirGenericBuilder.ResolveAncestorTypeForOwner(
+                        this.Arena, this.Sema, this.Interner, this.Sema.Types.UnwrapRef(exprType), os.ParentSymId
+                    );
+                    List<int> opArgs = new List<int>();
+                    opArgs.Add(savedObj);
+                    int updatedObj = this.EmitOperatorCall(opSymId, opArgs, ownerGen, exprType, n.Span);
+                    this.StoreToLValue(n.A, updatedObj, exprType, n.Span);
+                    return isPostfix ? savedObj : updatedObj;
+                }
+            }
+
             TokenKind arithOp = n.Op == TokenKind.PlusPlus ? TokenKind.Plus : TokenKind.Minus;
             int oldVal = this.LowerExpr(n.A);
             int savedOld = this.AllocTemp(exprType, n.Span);
@@ -2933,6 +2960,79 @@ public partial class MirLowerer {
         this.LowerObjectAndCollectionInit(n.B, objLocal, exprType, objTi, spec);
 
         return objLocal;
+    }
+
+    private int LowerWithExpr(int nodeId, int exprType) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int srcLocal = this.LowerExpr(n.A);
+        int objType = exprType > 0 ? exprType : (srcLocal >= 0 ? this.curFunc.Locals[srcLocal].TypeId : this.Sema.Types.TypeObject);
+        objType = this.Sema.Types.UnwrapRef(objType);
+        SemaType objTi = this.Sema.Types.GetType(objType);
+        MirGenericSpec spec = objTi.Kind == TypeKind.GenericInst ? MirGenericBuilder.EnsureGenericSpec(this.module, objType) : null;
+
+        if (this.Sema.Types.IsValueType(objType)) {
+            int copyVal = this.AllocTemp(objType, n.Span);
+            this.Emit(MirInst.MakeCopy(copyVal, objType, srcLocal, n.Span));
+            if (this.NeedsArcType(objType)) {
+                this.Emit(MirInst.MakeArcOp(MirOp.Retain, copyVal, objType, n.Span));
+                this.TrackOwnedTemp(copyVal);
+            }
+            this.LowerObjectAndCollectionInit(n.B, copyVal, objType, objTi, spec);
+            return copyVal;
+        }
+
+        int copyObj = this.AllocTemp(objType, n.Span);
+        if (objTi.Kind == TypeKind.GenericInst && spec != null) {
+            this.Emit(MirInst.MakeNewGenericObj(copyObj, objType, objTi.SymId, spec.SpecId, n.Span));
+        } else {
+            this.Emit(MirInst.MakeNewObj(copyObj, objType, objTi.SymId, n.Span));
+        }
+        this.TrackOwnedTemp(copyObj);
+
+        if (spec != null && !spec.IsStruct) {
+            for (int i = 0; i < spec.FieldOrder.Count; i = i + 1) {
+                int fSid = spec.FieldOrder[i];
+                Symbol fs = this.Sema.Symbols.GetSymbol(fSid);
+                if (fs.Kind != SymbolKind.Field || fs.IsStatic()) { continue; }
+                int fTid = spec.GetFieldType(fSid);
+                if (fTid <= 0) { fTid = fs.TypeId; }
+                int fIdx = fs.SlotIndex;
+                int fFlags = MirInstFlags.None();
+                this.ResolveFieldAccessLayout(objType, fSid, ref fIdx, ref fFlags);
+                int fTmp = this.AllocTemp(fTid, n.Span);
+                this.Emit(MirInst.MakeGetField(fTmp, fTid, srcLocal, fSid, fIdx, fFlags, n.Span));
+                if (this.NeedsArcType(fTid) && (fs.Flags & AstFlags.Weak()) == 0) {
+                    this.Emit(MirInst.MakeArcOp(MirOp.Retain, fTmp, fTid, n.Span));
+                }
+                this.Emit(MirInst.MakeSetField(copyObj, fTmp, fTid, fSid, fIdx, fFlags, n.Span));
+            }
+        } else if (objTi.SymId > 0) {
+            int cur = objTi.SymId;
+            int guard = 0;
+            while (cur > 0 && guard < 32) {
+                guard = guard + 1;
+                int mCount = this.Sema.Symbols.GetMemberCount(cur);
+                for (int i = 0; i < mCount; i = i + 1) {
+                    int fSid = this.Sema.Symbols.GetMember(cur, i);
+                    Symbol fs = this.Sema.Symbols.GetSymbol(fSid);
+                    if (fs.Kind != SymbolKind.Field || fs.IsStatic()) { continue; }
+                    int fTid = this.SubstType(fs.TypeId);
+                    int fIdx = fs.SlotIndex;
+                    int fFlags = MirInstFlags.None();
+                    this.ResolveFieldAccessLayout(objType, fSid, ref fIdx, ref fFlags);
+                    int fTmp = this.AllocTemp(fTid, n.Span);
+                    this.Emit(MirInst.MakeGetField(fTmp, fTid, srcLocal, fSid, fIdx, fFlags, n.Span));
+                    if (this.NeedsArcType(fTid) && (fs.Flags & AstFlags.Weak()) == 0) {
+                        this.Emit(MirInst.MakeArcOp(MirOp.Retain, fTmp, fTid, n.Span));
+                    }
+                    this.Emit(MirInst.MakeSetField(copyObj, fTmp, fTid, fSid, fIdx, fFlags, n.Span));
+                }
+                cur = this.Sema.Symbols.GetSymbol(cur).BaseSymId;
+            }
+        }
+
+        this.LowerObjectAndCollectionInit(n.B, copyObj, objType, objTi, spec);
+        return copyObj;
     }
 
     private int LowerNewArray(int nodeId, int exprType) {
