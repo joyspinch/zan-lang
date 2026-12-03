@@ -930,37 +930,39 @@ public partial class MirLowerer {
             }
             if (symId > 0) {
                 Symbol s = this.Sema.Symbols.GetSymbol(symId);
-                int baseLoc = s.IsStatic() ? -1 : this.GetCurrentThisLocal(this.Sema.Types.TypeObject, span);
-                int fIdx = s.SlotIndex;
-                int flags = s.IsStatic() ? MirInstFlags.StaticField() : MirInstFlags.None();
-                if (s.IsStatic()) {
-                    this.ResolveStaticFieldLayout(this.curOwnerGenericTypeId, symId, ref fIdx, ref flags);
-                } else {
-                    this.ResolveFieldAccessLayout(this.curOwnerGenericTypeId, symId, ref fIdx, ref flags);
+                if (s.IsValid() && s.Kind == SymbolKind.Field) {
+                    int baseLoc = s.IsStatic() ? -1 : this.GetCurrentThisLocal(this.Sema.Types.TypeObject, span);
+                    int fIdx = s.SlotIndex;
+                    int flags = s.IsStatic() ? MirInstFlags.StaticField() : MirInstFlags.None();
+                    if (s.IsStatic()) {
+                        this.ResolveStaticFieldLayout(this.curOwnerGenericTypeId, symId, ref fIdx, ref flags);
+                    } else {
+                        this.ResolveFieldAccessLayout(this.curOwnerGenericTypeId, symId, ref fIdx, ref flags);
+                    }
+                    int dst = this.AllocTemp(ptrType, span);
+                    this.Emit(MirInst.MakeFieldAddr(dst, ptrType, baseLoc, symId, fIdx, flags, span));
+                    return dst;
                 }
-                int dst = this.AllocTemp(ptrType, span);
-                this.Emit(MirInst.MakeFieldAddr(dst, ptrType, baseLoc, symId, fIdx, flags, span));
-                return dst;
             }
         }
 
         if (inner.Kind == AstKind.MemberAccess) {
             int memSymId = this.Sema.GetNodeSymbol(innerNodeId);
             Symbol ms = memSymId > 0 ? this.Sema.Symbols.GetSymbol(memSymId) : Symbol.InvalidSymbol();
-            int baseLoc = ms.IsValid() && ms.IsStatic() ? -1 : this.LowerStructReceiverArg(inner.A, span);
-            int fIdx = ms.SlotIndex;
-            int flags = ms.IsValid() && ms.IsStatic() ? MirInstFlags.StaticField() : MirInstFlags.None();
-            if (ms.IsValid()) {
+            if (ms.IsValid() && ms.Kind == SymbolKind.Field) {
+                int baseLoc = ms.IsStatic() ? -1 : this.LowerStructReceiverArg(inner.A, span);
+                int fIdx = ms.SlotIndex;
+                int flags = ms.IsStatic() ? MirInstFlags.StaticField() : MirInstFlags.None();
                 int rTy = this.GetNodeTypeSubst(inner.A);
                 if (ms.IsStatic()) {
                     this.ResolveStaticFieldLayout(rTy, memSymId, ref fIdx, ref flags);
                 } else {
                     this.ResolveFieldAccessLayout(rTy, memSymId, ref fIdx, ref flags);
                 }
+                int dst = this.AllocTemp(ptrType, span);
+                this.Emit(MirInst.MakeFieldAddr(dst, ptrType, baseLoc, memSymId, fIdx, flags, span));
+                return dst;
             }
-            int dst = this.AllocTemp(ptrType, span);
-            this.Emit(MirInst.MakeFieldAddr(dst, ptrType, baseLoc, memSymId, fIdx, flags, span));
-            return dst;
         }
 
         if (inner.Kind == AstKind.IndexAccess) {
@@ -2344,6 +2346,246 @@ public partial class MirLowerer {
                 }
             }
             off = off + slotBytes;
+        }
+    }
+
+    // ---- Reflection Support Synthesis (Default Ctors & Generic Spec Members) ----
+
+    private bool ModuleUsesReflection() {
+        if (this.module == null || this.module.Funcs == null) { return false; }
+        for (int f = 0; f < this.module.Funcs.Count; f = f + 1) {
+            MirFunc fn = this.module.Funcs[f];
+            if (fn == null || fn.Blocks == null) { continue; }
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                MirBlock bb = fn.Blocks[b];
+                if (bb == null || bb.Insts == null) { continue; }
+                for (int i = 0; i < bb.Insts.Count; i = i + 1) {
+                    MirInst inst = bb.Insts[i];
+                    if (inst.Op == MirOp.TypeOf) { return true; }
+                    if (inst.Op == MirOp.Call && (inst.Flags & MirInstFlags.DirectFuncId()) == 0) {
+                        IntrinsicKind ik = IntrinsicCatalog.ResolveSymbol(this.Sema.Symbols, this.Interner, inst.SymId);
+                        if (IntrinsicCatalog.IsReflect(ik)) { return true; }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private bool TypeHasExplicitCtor(int typeSymId) {
+        if (typeSymId <= 0) { return false; }
+        int mCount = this.Sema.Symbols.GetMemberCount(typeSymId);
+        for (int i = 0; i < mCount; i = i + 1) {
+            int mid = this.Sema.Symbols.GetMember(typeSymId, i);
+            Symbol ms = this.Sema.Symbols.GetSymbol(mid);
+            if (ms.Kind == SymbolKind.Ctor && !ms.IsStatic()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private bool TypeNeedsDefaultInit(int typeSymId) {
+        int cur = typeSymId;
+        int guard = 0;
+        while (cur > 0 && guard < 32) {
+            guard = guard + 1;
+            int mCount = this.Sema.Symbols.GetMemberCount(cur);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mid = this.Sema.Symbols.GetMember(cur, i);
+                Symbol fs = this.Sema.Symbols.GetSymbol(mid);
+                if (fs.IsStatic() || fs.AstNodeId < 0) { continue; }
+                AstNode declNode = this.Arena.GetNode(fs.AstNodeId);
+                if (fs.Kind == SymbolKind.Field && declNode.Kind == AstKind.FieldDecl && declNode.B >= 0) {
+                    return true;
+                }
+                if (fs.Kind == SymbolKind.Property && (fs.ExtraFlags & SymExtraFlags.IsIndexer()) == 0 &&
+                    declNode.Kind == AstKind.PropertyDecl && declNode.D >= 0) {
+                    return true;
+                }
+            }
+            Symbol cs = this.Sema.Symbols.GetSymbol(cur);
+            if (cs.Kind != SymbolKind.Class || cs.BaseSymId <= 0 || cs.BaseSymId == cur) { break; }
+            int baseCtor = this.Sema.Symbols.ResolveCtorOverload(cs.BaseSymId, new List<int>(), this.Sema.Types);
+            if (baseCtor > 0) { return true; }
+            cur = cs.BaseSymId;
+        }
+        return false;
+    }
+
+    private int SynthesizeDefaultCtorFunc(int typeSymId, int ownerGenericTypeId, int specId) {
+        Symbol ts = this.Sema.Symbols.GetSymbol(typeSymId);
+        int selfType = ownerGenericTypeId > 0 ? ownerGenericTypeId : ts.TypeId;
+        bool isStruct = ts.Kind == SymbolKind.Struct;
+        int thisType = isStruct ? this.Sema.Types.MakeRef(selfType) : selfType;
+
+        string fnNameStr = ownerGenericTypeId > 0
+            ? ("zan_def_gctor_" + Convert.ToString(specId))
+            : ("zan_def_ctor_" + Convert.ToString(typeSymId));
+        int fnName = this.Interner != null ? this.Interner.Intern(fnNameStr) : 0;
+        MirFunc fn = new MirFunc(0, 0, fnName, typeSymId, this.Sema.Types.TypeVoid);
+        fn.IsStatic = false;
+        if (ownerGenericTypeId > 0) {
+            fn.IsSpecialized = true;
+            fn.SpecTag = "defgctor_" + Convert.ToString(specId);
+        }
+        int fid = this.module.AddFunc(fn);
+
+        this.curFunc = fn;
+        this.curOwnerTypeSymId = typeSymId;
+        this.curOwnerGenericTypeId = ownerGenericTypeId;
+        if (ownerGenericTypeId > 0) {
+            this.curTpSyms = this.Sema.Symbols.GetTypeParamList(typeSymId);
+            this.curTpArgs = this.Sema.Types.GetTypeArgs(ownerGenericTypeId);
+        } else {
+            this.curTpSyms = null;
+            this.curTpArgs = null;
+        }
+        this.curCatchExLocal = -1;
+        this.curEnvLocal = -1;
+        this.curThisCaptureOffset = -1;
+        this.curCaptureOffsets.Clear();
+        this.curCaptureTypes.Clear();
+        this.curMutableCaptureSyms = null;
+        this.curCellElemTypes.Clear();
+        this.curCellLocalElems.Clear();
+        this.curCaptureIsCell.Clear();
+        this.curExtraNameLocals.Clear();
+        this.symToLocal.Clear();
+        this.scopes.Clear();
+        this.scopeLockHandles.Clear();
+        this.jumpStack.Clear();
+        this.unwindStack.Clear();
+        this.stmtOwnedTemps.Clear();
+
+        SourceSpan span = SourceSpan.Invalid();
+        int thisName = this.Interner != null ? this.Interner.Intern("this") : 0;
+        int thisLocal = fn.AddLocal(thisName, thisType, true, false, false, false, false, span);
+        this.curThisLocal = thisLocal;
+
+        this.curBlockId = fn.AddBlock();
+        this.PushScope();
+        this.EmitDefaultCtorChain(thisLocal, typeSymId, ownerGenericTypeId, span);
+        this.FlushStmtTemps(span);
+        this.PopScopeWithCleanup(span);
+        if (!this.IsCurTerminated()) {
+            this.Terminate(MirTerm.MakeReturn(-1, span));
+        }
+
+        this.curFunc = null;
+        this.curThisLocal = -1;
+        this.curOwnerTypeSymId = 0;
+        this.curOwnerGenericTypeId = 0;
+        this.curTpSyms = null;
+        this.curTpArgs = null;
+        return fid;
+    }
+
+    private bool IsBuiltinGenericListTemplate(int templateSymId) {
+        if (templateSymId <= 0 || this.Interner == null) { return false; }
+        Symbol ts = this.Sema.Symbols.GetSymbol(templateSymId);
+        if (!ts.IsValid() || this.Sema.Symbols.GetTypeParamCount(templateSymId) != 1) { return false; }
+        string full = ts.FullNameId > 0 ? this.Interner.Get(ts.FullNameId) : "";
+        return full == "System.Collections.Generic.List";
+    }
+
+    private void EmitReflectionSupportFuncs() {
+        if (!this.ModuleUsesReflection()) { return; }
+
+        // 1. Synthesize default field-init ctors for concrete non-generic classes/structs without explicit ctors.
+        int symCount = this.Sema.Symbols.SymbolCount();
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            Symbol s = this.Sema.Symbols.GetSymbol(sid);
+            if (!s.IsValid()) { continue; }
+            if (s.Kind != SymbolKind.Class && s.Kind != SymbolKind.Struct) { continue; }
+            if ((s.Flags & AstFlags.Abstract()) != 0) { continue; }
+            if (MirGenericBuilder.IsGenericTemplate(this.Sema.Symbols, sid, 0)) { continue; }
+            if (this.TypeHasExplicitCtor(sid)) { continue; }
+            if (!this.TypeNeedsDefaultInit(sid)) { continue; }
+            int dfid = this.SynthesizeDefaultCtorFunc(sid, 0, 0);
+            this.module.SetDefaultCtorFunc(sid, dfid);
+        }
+
+        // 2. Materialize ctors, methods, and property accessors for instantiated generic specs.
+        int specCount = this.module.GenericSpecs.Count;
+        for (int si = 0; si < specCount; si = si + 1) {
+            MirGenericSpec spec = this.module.GenericSpecs[si];
+            if (spec == null || spec.TemplateSymId <= 0 || spec.GenericTypeId <= 0) { continue; }
+            Symbol ts = this.Sema.Symbols.GetSymbol(spec.TemplateSymId);
+            if (!ts.IsValid() || (ts.Flags & AstFlags.Abstract()) != 0) { continue; }
+
+            if (this.IsBuiltinGenericListTemplate(spec.TemplateSymId)) {
+                int mCount = this.Sema.Symbols.GetMemberCount(spec.TemplateSymId);
+                for (int i = 0; i < mCount; i = i + 1) {
+                    int mid = this.Sema.Symbols.GetMember(spec.TemplateSymId, i);
+                    Symbol ms = this.Sema.Symbols.GetSymbol(mid);
+                    if (ms.Kind == SymbolKind.Ctor && !ms.IsStatic() && this.Sema.Symbols.GetParamCount(mid) == 0) {
+                        int cfid = this.EnsureGenericFuncSpec(mid, spec.GenericTypeId, null);
+                        if (cfid >= 0) { spec.CtorFuncs[mid] = cfid; }
+                    } else if (ms.Kind == SymbolKind.Method && !ms.IsStatic() && this.Sema.Symbols.GetParamCount(mid) == 1) {
+                        string mn = ms.NameId > 0 ? this.Interner.Get(ms.NameId) : "";
+                        if (mn == "Add") {
+                            int mfid = this.EnsureGenericFuncSpec(mid, spec.GenericTypeId, null);
+                            if (mfid >= 0) { spec.MethodFuncs[mid] = mfid; }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            string tFull = ts.FullNameId > 0 && this.Interner != null ? this.Interner.Get(ts.FullNameId) : "";
+            if (tFull.StartsWith("System.") || tFull.StartsWith("Zan.")) { continue; }
+
+            // Materialize constructors on template
+            bool hasCtor = false;
+            int tmCount = this.Sema.Symbols.GetMemberCount(spec.TemplateSymId);
+            for (int i = 0; i < tmCount; i = i + 1) {
+                int mid = this.Sema.Symbols.GetMember(spec.TemplateSymId, i);
+                Symbol ms = this.Sema.Symbols.GetSymbol(mid);
+                if (ms.Kind == SymbolKind.Ctor && !ms.IsStatic()) {
+                    hasCtor = true;
+                    int cfid = this.EnsureGenericFuncSpec(mid, spec.GenericTypeId, null);
+                    if (cfid >= 0) { spec.CtorFuncs[mid] = cfid; }
+                }
+            }
+            if (!hasCtor && this.TypeNeedsDefaultInit(spec.TemplateSymId)) {
+                spec.DefaultCtorFuncId = this.SynthesizeDefaultCtorFunc(spec.TemplateSymId, spec.GenericTypeId, spec.SpecId);
+            }
+
+            // Walk inheritance chain to materialize methods and custom property accessors.
+            int cur = spec.TemplateSymId;
+            int guard = 0;
+            while (cur > 0 && guard < 32) {
+                guard = guard + 1;
+                bool isGenOwner = this.Sema.Symbols.GetTypeParamCount(cur) > 0;
+                int ownerGenTid = isGenOwner
+                    ? MirGenericBuilder.ResolveAncestorTypeForOwner(this.Arena, this.Sema, this.Interner, spec.GenericTypeId, cur)
+                    : 0;
+                int cmCount = this.Sema.Symbols.GetMemberCount(cur);
+                for (int i = 0; i < cmCount; i = i + 1) {
+                    int mid = this.Sema.Symbols.GetMember(cur, i);
+                    Symbol ms = this.Sema.Symbols.GetSymbol(mid);
+                    if (ms.Kind == SymbolKind.Method && this.Sema.Symbols.GetTypeParamCount(mid) == 0 &&
+                        (ms.Flags & AstFlags.Abstract()) == 0 && (ms.Flags & AstFlags.Extern()) == 0) {
+                        if (isGenOwner && ownerGenTid > 0) {
+                            int mfid = this.EnsureGenericFuncSpec(mid, ownerGenTid, null);
+                            if (mfid >= 0) { spec.MethodFuncs[mid] = mfid; }
+                        }
+                    } else if (ms.Kind == SymbolKind.Property && (ms.ExtraFlags & SymExtraFlags.IsIndexer()) == 0) {
+                        if (isGenOwner && ownerGenTid > 0) {
+                            int gfid = MirLowerHelper.EnsureGenericPropAccessor(
+                                this.module, this.Arena, this.Sema, this.Interner,
+                                this.genericFuncCache, this.pendingFuncs, mid, ownerGenTid, 1);
+                            if (gfid >= 0) { spec.PropGetterFuncs[mid] = gfid; }
+                            int sfid = MirLowerHelper.EnsureGenericPropAccessor(
+                                this.module, this.Arena, this.Sema, this.Interner,
+                                this.genericFuncCache, this.pendingFuncs, mid, ownerGenTid, 2);
+                            if (sfid >= 0) { spec.PropSetterFuncs[mid] = sfid; }
+                        }
+                    }
+                }
+                cur = this.Sema.Symbols.GetSymbol(cur).BaseSymId;
+            }
         }
     }
 }

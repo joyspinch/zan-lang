@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Zan.Compiler.Llvm;
 using Zan.Compiler.Mir;
 using Zan.Compiler.Sema;
@@ -31,13 +32,37 @@ public partial class MirCodegen {
     }
 
     private nint LoadReflectArgAsPtr(int argStart, int idx) {
+        return this.LoadReflectArgAsPtrTracked(argStart, idx, null);
+    }
+
+    private nint LoadReflectArgAsPtrTracked(int argStart, int idx, List<nint> boxedTemps) {
         int loc = this.curFunc.ArgPool[argStart + idx];
         int tid = this.curFunc.Locals[loc].TypeId;
         nint v = this.LoadLocal(loc);
         if (this.mapper.IsPointerLikeType(tid)) {
             return v;
         }
-        return this.EmitBoxValue(v, tid);
+        nint boxed = this.EmitBoxValue(v, tid);
+        if (boxedTemps != null) {
+            boxedTemps.Add(boxed);
+        }
+        return boxed;
+    }
+
+    private void ReleaseReflectArcPtr(nint ptrVal) {
+        if (ptrVal == 0) { return; }
+        nint rTy = 0;
+        nint rFn = this.rt.GetArcRelease(out rTy);
+        nint[] ra = new nint[1];
+        ra[0] = ptrVal;
+        this.builder.BuildCall2(rTy, rFn, ra, "");
+    }
+
+    private void ReleaseBoxedReflectTemps(List<nint> boxedTemps) {
+        if (boxedTemps == null || boxedTemps.Count == 0) { return; }
+        for (int i = 0; i < boxedTemps.Count; i = i + 1) {
+            this.ReleaseReflectArcPtr(boxedTemps[i]);
+        }
     }
 
     private nint LoadReflectArgAsI32(int argStart, int idx) {
@@ -88,7 +113,14 @@ public partial class MirCodegen {
 
     // Packs trailing invocation/ctor args starting at `firstArgIdx` into `(argsBuf, argCount)`.
     // Handles 0 args, `params object[]` array arg, and 1..N individual object args with zero heap alloc.
-    private void PackReflectCallArgs(int argStart, int argLen, int firstArgIdx, out nint argsBuf, out nint argCount) {
+    private void PackReflectCallArgs(
+        int argStart,
+        int argLen,
+        int firstArgIdx,
+        out nint argsBuf,
+        out nint argCount,
+        List<nint> boxedTemps
+    ) {
         nint ptrTy = this.ctx.PtrType();
         nint i32Ty = this.ctx.Int32Type();
         nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
@@ -128,7 +160,7 @@ public partial class MirCodegen {
         nint arrTy = this.ctx.ArrayType(ptrTy, (ulong)extra);
         nint buf = this.builder.BuildAlloca(arrTy, "r.args");
         for (int i = 0; i < extra; i = i + 1) {
-            nint elemObj = this.LoadReflectArgAsPtr(argStart, firstArgIdx + i);
+            nint elemObj = this.LoadReflectArgAsPtrTracked(argStart, firstArgIdx + i, boxedTemps);
             nint[] gi = new nint[2];
             gi[0] = this.ctx.ConstInt(i32Ty, 0UL, false);
             gi[1] = this.ctx.ConstInt(i32Ty, (ulong)i, false);
@@ -282,25 +314,55 @@ public partial class MirCodegen {
 
     private void StoreReflectInvokeReturn(int dstLocal, nint retObjPtr, int retKind) {
         // retKind: 0=object, 1=string, 2=int, 3=long, 4=double, 5=task(long handle)
-        if (dstLocal < 0) { return; }
         if (retKind == 0) {
+            if (dstLocal < 0) {
+                this.ReleaseReflectArcPtr(retObjPtr);
+                return;
+            }
             this.StoreReflectResult(dstLocal, retObjPtr, this.mir.Types.TypeObject);
             return;
         }
         if (retKind == 1) {
-            this.StoreReflectResult(dstLocal, retObjPtr, this.mir.Types.TypeString);
+            if (dstLocal < 0) {
+                this.ReleaseReflectArcPtr(retObjPtr);
+                return;
+            }
+            nint sFnTy = 0; nint sFn = this.reflectCg.GetFnAsString(this.builder, out sFnTy);
+            nint[] sa = new nint[2]; sa[0] = retObjPtr; sa[1] = this.mapper.ConstStringLiteralPtr("");
+            nint strPtr = this.builder.BuildCall2(sFnTy, sFn, sa, "inv.str");
+            this.StoreReflectResult(dstLocal, strPtr, this.mir.Types.TypeString);
             return;
         }
         if (retKind == 5) {
+            if (dstLocal < 0) {
+                this.ReleaseReflectArcPtr(retObjPtr);
+                return;
+            }
             nint h = this.builder.BuildPtrToInt(retObjPtr, this.ctx.Int64Type(), "tsk.h");
             this.StoreReflectResult(dstLocal, h, this.mir.Types.TypeI64);
             return;
         }
-        int valTid = this.mir.Types.TypeI32;
-        if (retKind == 3) { valTid = this.mir.Types.TypeI64; }
-        else if (retKind == 4) { valTid = this.mir.Types.TypeF64; }
-        nint unboxed = this.EmitUnboxValue(retObjPtr, valTid, false, false);
-        this.StoreReflectResult(dstLocal, unboxed, valTid);
+        nint one8 = this.ctx.ConstInt(this.ctx.Int8Type(), 1UL, false);
+        if (retKind == 4) {
+            nint fnTy = 0; nint fn = this.reflectCg.GetFnUnboxF64(this.builder, out fnTy);
+            nint[] ua = new nint[2]; ua[0] = retObjPtr; ua[1] = one8;
+            nint dv = this.builder.BuildCall2(fnTy, fn, ua, "inv.f64");
+            if (dstLocal >= 0) {
+                this.StoreReflectResult(dstLocal, dv, this.mir.Types.TypeF64);
+            }
+            return;
+        }
+        nint iFnTy = 0; nint iFn = this.reflectCg.GetFnUnboxI64(this.builder, out iFnTy);
+        nint[] iua = new nint[2]; iua[0] = retObjPtr; iua[1] = one8;
+        nint iv = this.builder.BuildCall2(iFnTy, iFn, iua, "inv.i64");
+        if (dstLocal >= 0) {
+            if (retKind == 2) {
+                nint i32v = this.builder.BuildTrunc(iv, this.ctx.Int32Type(), "inv.i32");
+                this.StoreReflectResult(dstLocal, i32v, this.mir.Types.TypeI32);
+            } else {
+                this.StoreReflectResult(dstLocal, iv, this.mir.Types.TypeI64);
+            }
+        }
     }
 
     private bool EmitReflectTypeInfoIntrinsic(IntrinsicKind kind, int dstLocal, int retTypeId, int argStart, int argLen) {
@@ -469,11 +531,19 @@ public partial class MirCodegen {
                 return true;
             }
             case IntrinsicKind.ReflectTiCreateInstance: {
+                List<nint> boxedTemps = new List<nint>();
                 nint argsBuf = 0; nint argCount = 0;
-                this.PackReflectCallArgs(argStart, argLen, 1, out argsBuf, out argCount);
+                this.PackReflectCallArgs(argStart, argLen, 1, out argsBuf, out argCount, boxedTemps);
                 nint fnTy = 0; nint fn = this.reflectCg.GetFnCreateInst(this.builder, out fnTy);
                 nint[] a = new nint[3]; a[0] = tr; a[1] = argsBuf; a[2] = argCount;
-                this.StoreReflectResult(dstLocal, this.builder.BuildCall2(fnTy, fn, a, "ci"), this.mir.Types.TypeObject);
+                nint inst = this.builder.BuildCall2(fnTy, fn, a, "ci");
+                this.ReleaseBoxedReflectTemps(boxedTemps);
+                this.EmitPostCallEhCheck();
+                if (dstLocal < 0) {
+                    this.ReleaseReflectArcPtr(inst);
+                } else {
+                    this.StoreReflectResult(dstLocal, inst, this.mir.Types.TypeObject);
+                }
                 return true;
             }
             case IntrinsicKind.ReflectTiGetDeclAttrs:
@@ -514,18 +584,23 @@ public partial class MirCodegen {
             case IntrinsicKind.ReflectTiInvokeStaticObject:
             case IntrinsicKind.ReflectTiInvokeStaticTask: {
                 nint nm = argLen >= 2 ? this.LoadReflectArgAsPtr(argStart, 1) : emptyStr;
+                List<nint> boxedTemps = new List<nint>();
                 nint argsBuf = 0; nint argCount = 0;
-                this.PackReflectCallArgs(argStart, argLen, 2, out argsBuf, out argCount);
+                this.PackReflectCallArgs(argStart, argLen, 2, out argsBuf, out argCount, boxedTemps);
                 nint fmTy = 0; nint fmFn = this.reflectCg.GetFnFindMethod(this.builder, out fmTy);
                 nint[] fmArgs = new nint[4];
                 fmArgs[0] = tr; fmArgs[1] = nm; fmArgs[2] = this.ctx.ConstInt(i32Ty, 1UL, false); fmArgs[3] = argCount;
                 nint midx = this.builder.BuildCall2(fmTy, fmFn, fmArgs, "smidx");
+                nint okSlot = this.builder.BuildAlloca(this.ctx.Int8Type(), "sok.p");
                 nint invTy = 0; nint invFn = this.reflectCg.GetFnInvoke(this.builder, out invTy);
-                nint[] iArgs = new nint[4]; iArgs[0] = tr; iArgs[1] = nullPtr; iArgs[2] = midx; iArgs[3] = argsBuf;
+                nint[] iArgs = new nint[5]; iArgs[0] = tr; iArgs[1] = nullPtr; iArgs[2] = midx; iArgs[3] = argsBuf; iArgs[4] = okSlot;
                 nint resObj = this.builder.BuildCall2(invTy, invFn, iArgs, "sres");
+                this.ReleaseBoxedReflectTemps(boxedTemps);
+                this.EmitPostCallEhCheck();
                 if (kind == IntrinsicKind.ReflectTiInvokeStatic) {
-                    nint ok = this.builder.BuildICmp(LlvmIntPredicate.Sge, midx, zero32, "sok");
-                    this.StoreReflectResult(dstLocal, this.builder.BuildZExt(ok, this.ctx.Int8Type(), "b8"), this.mir.Types.TypeBool);
+                    this.ReleaseReflectArcPtr(resObj);
+                    nint ok8 = this.builder.BuildLoad2(this.ctx.Int8Type(), okSlot, "sok");
+                    this.StoreReflectResult(dstLocal, ok8, this.mir.Types.TypeBool);
                 } else {
                     int rk = 0;
                     if (kind == IntrinsicKind.ReflectTiInvokeStaticString) { rk = 1; }
@@ -544,6 +619,7 @@ public partial class MirCodegen {
                 nint fnTy = 0; nint fn = this.reflectCg.GetFnGetSFieldI64(this.builder, out fnTy);
                 nint[] a = new nint[2]; a[0] = tr; a[1] = nm;
                 nint iv = this.builder.BuildCall2(fnTy, fn, a, "gsi");
+                this.EmitPostCallEhCheck();
                 if (kind == IntrinsicKind.ReflectTiGetSFieldBool) {
                     nint b1 = this.builder.BuildICmp(LlvmIntPredicate.Ne, iv, zero64, "gsb");
                     this.StoreReflectResult(dstLocal, this.builder.BuildZExt(b1, this.ctx.Int8Type(), "b8"), this.mir.Types.TypeBool);
@@ -556,7 +632,9 @@ public partial class MirCodegen {
                 nint nm = argLen >= 2 ? this.LoadReflectArgAsPtr(argStart, 1) : emptyStr;
                 nint fnTy = 0; nint fn = this.reflectCg.GetFnGetSFieldF64(this.builder, out fnTy);
                 nint[] a = new nint[2]; a[0] = tr; a[1] = nm;
-                this.StoreReflectResult(dstLocal, this.builder.BuildCall2(fnTy, fn, a, "gsd"), this.mir.Types.TypeF64);
+                nint dv = this.builder.BuildCall2(fnTy, fn, a, "gsd");
+                this.EmitPostCallEhCheck();
+                this.StoreReflectResult(dstLocal, dv, this.mir.Types.TypeF64);
                 return true;
             }
             case IntrinsicKind.ReflectTiGetSFieldString:
@@ -565,7 +643,13 @@ public partial class MirCodegen {
                 nint fnTy = 0; nint fn = this.reflectCg.GetFnGetSFieldPtr(this.builder, out fnTy);
                 nint[] a = new nint[2]; a[0] = tr; a[1] = nm;
                 int rt = kind == IntrinsicKind.ReflectTiGetSFieldString ? this.mir.Types.TypeString : this.mir.Types.TypeObject;
-                this.StoreReflectResult(dstLocal, this.builder.BuildCall2(fnTy, fn, a, "gsp"), rt);
+                nint pv = this.builder.BuildCall2(fnTy, fn, a, "gsp");
+                this.EmitPostCallEhCheck();
+                if (dstLocal < 0) {
+                    this.ReleaseReflectArcPtr(pv);
+                } else {
+                    this.StoreReflectResult(dstLocal, pv, rt);
+                }
                 return true;
             }
             case IntrinsicKind.ReflectTiSetSFieldInt:
@@ -575,7 +659,9 @@ public partial class MirCodegen {
                 nint v = argLen >= 3 ? this.LoadReflectArgAsI64(argStart, 2) : zero64;
                 nint fnTy = 0; nint fn = this.reflectCg.GetFnSetSFieldI64(this.builder, out fnTy);
                 nint[] a = new nint[3]; a[0] = tr; a[1] = nm; a[2] = v;
-                this.StoreReflectResult(dstLocal, this.builder.BuildCall2(fnTy, fn, a, "ssi"), this.mir.Types.TypeBool);
+                nint ok = this.builder.BuildCall2(fnTy, fn, a, "ssi");
+                this.EmitPostCallEhCheck();
+                this.StoreReflectResult(dstLocal, ok, this.mir.Types.TypeBool);
                 return true;
             }
             case IntrinsicKind.ReflectTiSetSFieldDouble: {
@@ -583,16 +669,22 @@ public partial class MirCodegen {
                 nint v = argLen >= 3 ? this.LoadReflectArgAsF64(argStart, 2) : this.ctx.ConstReal(this.ctx.DoubleType(), 0.0);
                 nint fnTy = 0; nint fn = this.reflectCg.GetFnSetSFieldF64(this.builder, out fnTy);
                 nint[] a = new nint[3]; a[0] = tr; a[1] = nm; a[2] = v;
-                this.StoreReflectResult(dstLocal, this.builder.BuildCall2(fnTy, fn, a, "ssd"), this.mir.Types.TypeBool);
+                nint ok = this.builder.BuildCall2(fnTy, fn, a, "ssd");
+                this.EmitPostCallEhCheck();
+                this.StoreReflectResult(dstLocal, ok, this.mir.Types.TypeBool);
                 return true;
             }
             case IntrinsicKind.ReflectTiSetSFieldString:
             case IntrinsicKind.ReflectTiSetSFieldObject: {
                 nint nm = argLen >= 2 ? this.LoadReflectArgAsPtr(argStart, 1) : emptyStr;
-                nint v = argLen >= 3 ? this.LoadReflectArgAsPtr(argStart, 2) : nullPtr;
+                List<nint> valBoxed = new List<nint>();
+                nint v = argLen >= 3 ? this.LoadReflectArgAsPtrTracked(argStart, 2, valBoxed) : nullPtr;
                 nint fnTy = 0; nint fn = this.reflectCg.GetFnSetSFieldPtr(this.builder, out fnTy);
                 nint[] a = new nint[3]; a[0] = tr; a[1] = nm; a[2] = v;
-                this.StoreReflectResult(dstLocal, this.builder.BuildCall2(fnTy, fn, a, "ssp"), this.mir.Types.TypeBool);
+                nint ok = this.builder.BuildCall2(fnTy, fn, a, "ssp");
+                this.ReleaseBoxedReflectTemps(valBoxed);
+                this.EmitPostCallEhCheck();
+                this.StoreReflectResult(dstLocal, ok, this.mir.Types.TypeBool);
                 return true;
             }
             default:
@@ -610,10 +702,49 @@ public partial class MirCodegen {
         nint zero64 = this.ctx.ConstInt(i64Ty, 0UL, false);
 
         if (argLen < 1) { return true; }
-        nint obj = this.LoadReflectArgAsPtr(argStart, 0);
-        nint otTy = 0; nint otFn = this.reflectCg.GetFnObjType(this.builder, out otTy);
-        nint[] otArgs = new nint[1]; otArgs[0] = obj;
-        nint tr = this.builder.BuildCall2(otTy, otFn, otArgs, "obj.ti");
+        int recvLoc = this.curFunc.ArgPool[argStart];
+        int recvTid = this.mir.Types.UnwrapRef(this.curFunc.Locals[recvLoc].TypeId);
+        bool recvIsPtr = this.mapper.IsPointerLikeType(recvTid);
+        nint fallbackTr = this.reflectCg.GetOrReserveTypeRecord(recvTid);
+
+        // Value-type receiver fast path: static type IS runtime type (no temporary boxing for metadata queries).
+        if (!recvIsPtr) {
+            if (kind == IntrinsicKind.ReflectObjGetType) {
+                if (dstLocal >= 0) {
+                    int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+                    this.StoreLocalRaw(dstLocal, this.reflectCg.WrapTypeInfoStruct(this.builder, fallbackTr, dstTid), dstTid);
+                }
+                return true;
+            }
+            if (kind == IntrinsicKind.ReflectObjHasField) {
+                nint nm = argLen >= 2 ? this.LoadReflectArgAsPtr(argStart, 1) : emptyStr;
+                nint idx = this.EmitFindFieldByNameCall(fallbackTr, nm);
+                nint b1 = this.builder.BuildICmp(LlvmIntPredicate.Sge, idx, zero32, "ohf");
+                this.StoreReflectResult(dstLocal, this.builder.BuildZExt(b1, this.ctx.Int8Type(), "b8"), this.mir.Types.TypeBool);
+                return true;
+            }
+            if (kind == IntrinsicKind.ReflectObjHasMethod) {
+                nint nm = argLen >= 2 ? this.LoadReflectArgAsPtr(argStart, 1) : emptyStr;
+                nint fmTy = 0; nint fmFn = this.reflectCg.GetFnFindMethod(this.builder, out fmTy);
+                nint[] a = new nint[4];
+                a[0] = fallbackTr; a[1] = nm;
+                a[2] = zero32;
+                a[3] = this.ctx.ConstInt(i32Ty, unchecked((ulong)-1L), true);
+                nint idx = this.builder.BuildCall2(fmTy, fmFn, a, "ohm.i");
+                nint b1 = this.builder.BuildICmp(LlvmIntPredicate.Sge, idx, zero32, "ohm");
+                this.StoreReflectResult(dstLocal, this.builder.BuildZExt(b1, this.ctx.Int8Type(), "b8"), this.mir.Types.TypeBool);
+                return true;
+            }
+        }
+
+        List<nint> recvBoxed = new List<nint>();
+        nint obj = this.LoadReflectArgAsPtrTracked(argStart, 0, recvBoxed);
+        nint tr = fallbackTr;
+        if (recvIsPtr) {
+            nint otTy = 0; nint otFn = this.reflectCg.GetFnObjType(this.builder, out otTy);
+            nint[] otArgs = new nint[2]; otArgs[0] = obj; otArgs[1] = fallbackTr;
+            tr = this.builder.BuildCall2(otTy, otFn, otArgs, "obj.ti");
+        }
 
         if (kind == IntrinsicKind.ReflectObjGetType) {
             if (dstLocal >= 0) {
@@ -659,6 +790,8 @@ public partial class MirCodegen {
                 nint fnTy = 0; nint fn = this.reflectCg.GetFnGetFieldI64(this.builder, out fnTy);
                 nint[] a = new nint[3]; a[0] = obj; a[1] = tr; a[2] = idx;
                 nint iv = this.builder.BuildCall2(fnTy, fn, a, "gfi");
+                this.ReleaseBoxedReflectTemps(recvBoxed);
+                this.EmitPostCallEhCheck();
                 if (kind == IntrinsicKind.ReflectObjGetFieldBool || kind == IntrinsicKind.ReflectObjGetFieldBoolAt) {
                     nint b1 = this.builder.BuildICmp(LlvmIntPredicate.Ne, iv, zero64, "gfb");
                     this.StoreReflectResult(dstLocal, this.builder.BuildZExt(b1, this.ctx.Int8Type(), "b8"), this.mir.Types.TypeBool);
@@ -674,7 +807,10 @@ public partial class MirCodegen {
                     : this.EmitFindFieldByNameCall(tr, argLen >= 2 ? this.LoadReflectArgAsPtr(argStart, 1) : emptyStr);
                 nint fnTy = 0; nint fn = this.reflectCg.GetFnGetFieldF64(this.builder, out fnTy);
                 nint[] a = new nint[3]; a[0] = obj; a[1] = tr; a[2] = idx;
-                this.StoreReflectResult(dstLocal, this.builder.BuildCall2(fnTy, fn, a, "gfd"), this.mir.Types.TypeF64);
+                nint dv = this.builder.BuildCall2(fnTy, fn, a, "gfd");
+                this.ReleaseBoxedReflectTemps(recvBoxed);
+                this.EmitPostCallEhCheck();
+                this.StoreReflectResult(dstLocal, dv, this.mir.Types.TypeF64);
                 return true;
             }
             case IntrinsicKind.ReflectObjGetFieldString:
@@ -688,7 +824,14 @@ public partial class MirCodegen {
                 nint[] a = new nint[3]; a[0] = obj; a[1] = tr; a[2] = idx;
                 int rt = (kind == IntrinsicKind.ReflectObjGetFieldString || kind == IntrinsicKind.ReflectObjGetFieldStringAt)
                     ? this.mir.Types.TypeString : this.mir.Types.TypeObject;
-                this.StoreReflectResult(dstLocal, this.builder.BuildCall2(fnTy, fn, a, "gfp"), rt);
+                nint pv = this.builder.BuildCall2(fnTy, fn, a, "gfp");
+                this.ReleaseBoxedReflectTemps(recvBoxed);
+                this.EmitPostCallEhCheck();
+                if (dstLocal < 0) {
+                    this.ReleaseReflectArcPtr(pv);
+                } else {
+                    this.StoreReflectResult(dstLocal, pv, rt);
+                }
                 return true;
             }
             case IntrinsicKind.ReflectObjSetFieldInt:
@@ -703,7 +846,10 @@ public partial class MirCodegen {
                 nint v = argLen >= 3 ? this.LoadReflectArgAsI64(argStart, 2) : zero64;
                 nint fnTy = 0; nint fn = this.reflectCg.GetFnSetFieldI64(this.builder, out fnTy);
                 nint[] a = new nint[4]; a[0] = obj; a[1] = tr; a[2] = idx; a[3] = v;
-                this.StoreReflectResult(dstLocal, this.builder.BuildCall2(fnTy, fn, a, "sfi"), this.mir.Types.TypeBool);
+                nint ok = this.builder.BuildCall2(fnTy, fn, a, "sfi");
+                this.ReleaseBoxedReflectTemps(recvBoxed);
+                this.EmitPostCallEhCheck();
+                this.StoreReflectResult(dstLocal, ok, this.mir.Types.TypeBool);
                 return true;
             }
             case IntrinsicKind.ReflectObjSetFieldDouble:
@@ -714,7 +860,10 @@ public partial class MirCodegen {
                 nint v = argLen >= 3 ? this.LoadReflectArgAsF64(argStart, 2) : this.ctx.ConstReal(this.ctx.DoubleType(), 0.0);
                 nint fnTy = 0; nint fn = this.reflectCg.GetFnSetFieldF64(this.builder, out fnTy);
                 nint[] a = new nint[4]; a[0] = obj; a[1] = tr; a[2] = idx; a[3] = v;
-                this.StoreReflectResult(dstLocal, this.builder.BuildCall2(fnTy, fn, a, "sfd"), this.mir.Types.TypeBool);
+                nint ok = this.builder.BuildCall2(fnTy, fn, a, "sfd");
+                this.ReleaseBoxedReflectTemps(recvBoxed);
+                this.EmitPostCallEhCheck();
+                this.StoreReflectResult(dstLocal, ok, this.mir.Types.TypeBool);
                 return true;
             }
             case IntrinsicKind.ReflectObjSetFieldString:
@@ -724,10 +873,15 @@ public partial class MirCodegen {
                 nint idx = isAt
                     ? (argLen >= 2 ? this.LoadReflectArgAsI32(argStart, 1) : zero32)
                     : this.EmitFindFieldByNameCall(tr, argLen >= 2 ? this.LoadReflectArgAsPtr(argStart, 1) : emptyStr);
-                nint v = argLen >= 3 ? this.LoadReflectArgAsPtr(argStart, 2) : nullPtr;
+                List<nint> valBoxed = new List<nint>();
+                nint v = argLen >= 3 ? this.LoadReflectArgAsPtrTracked(argStart, 2, valBoxed) : nullPtr;
                 nint fnTy = 0; nint fn = this.reflectCg.GetFnSetFieldPtr(this.builder, out fnTy);
                 nint[] a = new nint[4]; a[0] = obj; a[1] = tr; a[2] = idx; a[3] = v;
-                this.StoreReflectResult(dstLocal, this.builder.BuildCall2(fnTy, fn, a, "sfp"), this.mir.Types.TypeBool);
+                nint ok = this.builder.BuildCall2(fnTy, fn, a, "sfp");
+                this.ReleaseBoxedReflectTemps(valBoxed);
+                this.ReleaseBoxedReflectTemps(recvBoxed);
+                this.EmitPostCallEhCheck();
+                this.StoreReflectResult(dstLocal, ok, this.mir.Types.TypeBool);
                 return true;
             }
             case IntrinsicKind.ReflectObjInvoke:
@@ -744,8 +898,9 @@ public partial class MirCodegen {
             case IntrinsicKind.ReflectObjInvokeStringAt:
             case IntrinsicKind.ReflectObjInvokeObjectAt:
             case IntrinsicKind.ReflectObjInvokeTaskAt: {
+                List<nint> boxedTemps = new List<nint>();
                 nint argsBuf = 0; nint argCount = 0;
-                this.PackReflectCallArgs(argStart, argLen, 2, out argsBuf, out argCount);
+                this.PackReflectCallArgs(argStart, argLen, 2, out argsBuf, out argCount, boxedTemps);
                 nint midx = 0;
                 if (isAt) {
                     midx = argLen >= 2 ? this.LoadReflectArgAsI32(argStart, 1) : zero32;
@@ -755,12 +910,17 @@ public partial class MirCodegen {
                     nint[] fmArgs = new nint[4]; fmArgs[0] = tr; fmArgs[1] = nm; fmArgs[2] = zero32; fmArgs[3] = argCount;
                     midx = this.builder.BuildCall2(fmTy, fmFn, fmArgs, "imidx");
                 }
+                nint okSlot = this.builder.BuildAlloca(this.ctx.Int8Type(), "iok.p");
                 nint invTy = 0; nint invFn = this.reflectCg.GetFnInvoke(this.builder, out invTy);
-                nint[] iArgs = new nint[4]; iArgs[0] = tr; iArgs[1] = obj; iArgs[2] = midx; iArgs[3] = argsBuf;
+                nint[] iArgs = new nint[5]; iArgs[0] = tr; iArgs[1] = obj; iArgs[2] = midx; iArgs[3] = argsBuf; iArgs[4] = okSlot;
                 nint resObj = this.builder.BuildCall2(invTy, invFn, iArgs, "ires");
+                this.ReleaseBoxedReflectTemps(boxedTemps);
+                this.ReleaseBoxedReflectTemps(recvBoxed);
+                this.EmitPostCallEhCheck();
                 if (kind == IntrinsicKind.ReflectObjInvoke || kind == IntrinsicKind.ReflectObjInvokeAt) {
-                    nint ok = this.builder.BuildICmp(LlvmIntPredicate.Sge, midx, zero32, "iok");
-                    this.StoreReflectResult(dstLocal, this.builder.BuildZExt(ok, this.ctx.Int8Type(), "b8"), this.mir.Types.TypeBool);
+                    this.ReleaseReflectArcPtr(resObj);
+                    nint ok8 = this.builder.BuildLoad2(this.ctx.Int8Type(), okSlot, "iok");
+                    this.StoreReflectResult(dstLocal, ok8, this.mir.Types.TypeBool);
                 } else {
                     int rk = 0;
                     if (kind == IntrinsicKind.ReflectObjInvokeString || kind == IntrinsicKind.ReflectObjInvokeStringAt) { rk = 1; }

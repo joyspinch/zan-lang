@@ -16,6 +16,7 @@ public class MirPrunePass {
     private HashSet<int> instantiatedTypes;
     private HashSet<int> instantiatedSpecs;
     private HashSet<int> reflectedTypes;
+    private HashSet<int> reflectedSpecs;
     private bool usesDecimal;
     private bool usesReflection;
 
@@ -26,6 +27,7 @@ public class MirPrunePass {
         this.instantiatedTypes = new HashSet<int>();
         this.instantiatedSpecs = new HashSet<int>();
         this.reflectedTypes = new HashSet<int>();
+        this.reflectedSpecs = new HashSet<int>();
         this.usesDecimal = false;
         this.usesReflection = false;
     }
@@ -51,16 +53,33 @@ public class MirPrunePass {
         this.KeepRuntimeExceptionsIfTryPresent();
         this.DrainWorklist();
         if (this.usesReflection) {
-            List<int> liveTypes = new List<int>();
-            foreach (int tSym in this.mod.ReachableTypes) {
-                if (!this.IsStdlibSymbol(tSym)) {
-                    liveTypes.Add(tSym);
+            bool changed = true;
+            while (changed) {
+                changed = false;
+                List<int> liveTypes = new List<int>();
+                foreach (int tSym in this.mod.ReachableTypes) {
+                    if (!this.IsStdlibSymbol(tSym) && !this.reflectedTypes.Contains(tSym)) {
+                        liveTypes.Add(tSym);
+                    }
+                }
+                for (int i = 0; i < liveTypes.Count; i = i + 1) {
+                    this.MarkTypeReflected(liveTypes[i]);
+                    changed = true;
+                }
+                List<int> liveSpecs = new List<int>();
+                foreach (int spId in this.mod.ReachableGenericSpecs) {
+                    if (!this.reflectedSpecs.Contains(spId)) {
+                        liveSpecs.Add(spId);
+                    }
+                }
+                for (int i = 0; i < liveSpecs.Count; i = i + 1) {
+                    this.MarkGenericSpecReflected(liveSpecs[i]);
+                    changed = true;
+                }
+                if (changed) {
+                    this.DrainWorklist();
                 }
             }
-            for (int i = 0; i < liveTypes.Count; i = i + 1) {
-                this.MarkTypeReflected(liveTypes[i]);
-            }
-            this.DrainWorklist();
         }
         this.RebuildStaticInitFunc();
         this.KeepDecimalMarkerIfUsed();
@@ -227,6 +246,10 @@ public class MirPrunePass {
         if (ts.BaseSymId > 0 && ts.BaseSymId != typeSymId) {
             this.MarkTypeReflected(ts.BaseSymId);
         }
+        int defCtorFid = this.mod.FindDefaultCtorFunc(typeSymId);
+        if (defCtorFid >= 0) {
+            this.MarkFuncReachable(defCtorFid);
+        }
         int mCount = this.mod.Symbols.GetMemberCount(typeSymId);
         for (int i = 0; i < mCount; i = i + 1) {
             int mid = this.mod.Symbols.GetMember(typeSymId, i);
@@ -245,6 +268,29 @@ public class MirPrunePass {
             } else if (ms.Kind == SymbolKind.Field && ms.IsStatic()) {
                 this.mod.ReachableStaticGlobals.Add(mid);
             }
+        }
+    }
+
+    private void MarkGenericSpecReflected(int specId) {
+        if (specId <= 0) { return; }
+        this.MarkGenericSpecReachable(specId);
+        if (!this.reflectedSpecs.Add(specId)) { return; }
+        MirGenericSpec spec = this.mod.GetGenericSpecById(specId);
+        if (spec == null) { return; }
+        if (spec.DefaultCtorFuncId >= 0) {
+            this.MarkFuncReachable(spec.DefaultCtorFuncId);
+        }
+        foreach (int fid in spec.CtorFuncs.Values) {
+            if (fid >= 0) { this.MarkFuncReachable(fid); }
+        }
+        foreach (int fid in spec.MethodFuncs.Values) {
+            if (fid >= 0) { this.MarkFuncReachable(fid); }
+        }
+        foreach (int fid in spec.PropGetterFuncs.Values) {
+            if (fid >= 0) { this.MarkFuncReachable(fid); }
+        }
+        foreach (int fid in spec.PropSetterFuncs.Values) {
+            if (fid >= 0) { this.MarkFuncReachable(fid); }
         }
     }
 
@@ -413,9 +459,9 @@ public class MirPrunePass {
         this.ScanTypeId(inst.TypeId, false);
         switch (inst.Op) {
             case MirOp.Call:
-                if ((inst.Flags & MirInstFlags.DirectFuncId()) == 0 && inst.SymId < 0) {
-                    int ik = 0 - inst.SymId;
-                    if (ik >= 900 && ik <= 960) {
+                if ((inst.Flags & MirInstFlags.DirectFuncId()) == 0) {
+                    IntrinsicKind ik = IntrinsicCatalog.ResolveSymbol(this.mod.Symbols, this.mod.Interner, inst.SymId);
+                    if (IntrinsicCatalog.IsReflect(ik)) {
                         this.usesReflection = true;
                     }
                 }
@@ -490,7 +536,12 @@ public class MirPrunePass {
                 if (inst.FieldIdx > 0 && this.mod.Types != null) {
                     this.ScanTypeId(inst.FieldIdx, true);
                     SemaType qti = this.mod.Types.GetType(inst.FieldIdx);
-                    if (qti.SymId > 0) {
+                    if (qti.Kind == TypeKind.GenericInst) {
+                        MirGenericSpec gsp = this.mod.FindGenericSpec(inst.FieldIdx);
+                        if (gsp != null) {
+                            this.MarkGenericSpecReflected(gsp.SpecId);
+                        }
+                    } else if (qti.SymId > 0) {
                         this.MarkTypeReflected(qti.SymId);
                     }
                 }

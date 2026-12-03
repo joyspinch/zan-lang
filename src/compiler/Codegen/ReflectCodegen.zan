@@ -48,6 +48,7 @@ public partial class ReflectCodegen {
     // Field/Method flags
     public const int FlagProperty = 1;
     public const int FlagArray = 2;
+    public const int FlagBoxedAccessor = 4;
     public const int FlagStatic = 1;
     public const int FlagAsync = 2;
 
@@ -82,10 +83,17 @@ public partial class ReflectCodegen {
     private nint genTypeInfoTableSlot;
     private nint genTypeInfoCountSlot;
     private nint stringTypeRecSlot;
+    private nint boxPrimTableSlot;
 
     // Inline LLVM IR helper functions (emitted lazily in ReflectCodegen.Runtime.zan)
     private nint fnObjType;
     private nint tyObjType;
+    private nint fnUnboxI64;
+    private nint tyUnboxI64;
+    private nint fnUnboxF64;
+    private nint tyUnboxF64;
+    private nint fnAsString;
+    private nint tyAsString;
     private nint fnFindField;
     private nint tyFindField;
     private nint fnFindMethod;
@@ -194,11 +202,13 @@ public partial class ReflectCodegen {
         cf[0] = i32Ty; cf[1] = ptrTy; cf[2] = ptrTy;
         this.ctx.StructSetBody(this.ctorRecTy, cf, false);
 
-        // %zan.refl.sfield (6 fields)
+        // %zan.refl.sfield (8 fields):
+        // [0] ptr name, [1] ptr globalPtr, [2] i32 kind, [3] i32 flags,
+        // [4] ptr typeName, [5] ptr attrs, [6] ptr getterThunk, [7] ptr setterThunk
         this.sfieldRecTy = this.ctx.NamedStructType("zan.refl.sfield");
-        nint[] sf = new nint[6];
+        nint[] sf = new nint[8];
         sf[0] = ptrTy; sf[1] = ptrTy; sf[2] = i32Ty; sf[3] = i32Ty;
-        sf[4] = ptrTy; sf[5] = ptrTy;
+        sf[4] = ptrTy; sf[5] = ptrTy; sf[6] = ptrTy; sf[7] = ptrTy;
         this.ctx.StructSetBody(this.sfieldRecTy, sf, false);
 
         // Global table slots updated in FinalizeModule()
@@ -207,6 +217,7 @@ public partial class ReflectCodegen {
         this.genTypeInfoTableSlot = this.AddInternalSlot(ptrTy, "zan_refl_gti_tbl_ptr");
         this.genTypeInfoCountSlot = this.AddInternalSlot(i32Ty, "zan_refl_gti_tbl_cnt");
         this.stringTypeRecSlot = this.AddInternalSlot(ptrTy, "zan_refl_str_ti_ptr");
+        this.boxPrimTableSlot = this.AddInternalSlot(ptrTy, "zan_refl_prim_ti_tbl_ptr");
     }
 
     private nint AddInternalSlot(nint ty, string name) {
@@ -251,6 +262,32 @@ public partial class ReflectCodegen {
         nint strRec = this.GetOrReserveTypeRecord(this.mir.Types.TypeString);
         this.mod.SetInitializer(this.stringTypeRecSlot, strRec);
 
+        // Boxed primitive siteId -> TypeInfo table (indexed by code 0..16 for BoxPrimSiteIdBase + code)
+        nint[] primRecs = new nint[17];
+        primRecs[0] = this.GetOrReserveTypeRecord(this.mir.Types.TypeObject);
+        primRecs[VTableBuilder.BoxPrimBool] = this.GetOrReserveTypeRecord(this.mir.Types.TypeBool);
+        primRecs[VTableBuilder.BoxPrimI8] = this.GetOrReserveTypeRecord(this.mir.Types.TypeI8);
+        primRecs[VTableBuilder.BoxPrimU8] = this.GetOrReserveTypeRecord(this.mir.Types.TypeU8);
+        primRecs[VTableBuilder.BoxPrimI16] = this.GetOrReserveTypeRecord(this.mir.Types.TypeI16);
+        primRecs[VTableBuilder.BoxPrimU16] = this.GetOrReserveTypeRecord(this.mir.Types.TypeU16);
+        primRecs[VTableBuilder.BoxPrimI32] = this.GetOrReserveTypeRecord(this.mir.Types.TypeI32);
+        primRecs[VTableBuilder.BoxPrimU32] = this.GetOrReserveTypeRecord(this.mir.Types.TypeU32);
+        primRecs[VTableBuilder.BoxPrimI64] = this.GetOrReserveTypeRecord(this.mir.Types.TypeI64);
+        primRecs[VTableBuilder.BoxPrimU64] = this.GetOrReserveTypeRecord(this.mir.Types.TypeU64);
+        primRecs[VTableBuilder.BoxPrimF32] = this.GetOrReserveTypeRecord(this.mir.Types.TypeF32);
+        primRecs[VTableBuilder.BoxPrimF64] = this.GetOrReserveTypeRecord(this.mir.Types.TypeF64);
+        primRecs[VTableBuilder.BoxPrimChar] = this.GetOrReserveTypeRecord(this.mir.Types.TypeChar);
+        primRecs[VTableBuilder.BoxPrimDecimal] = this.GetOrReserveTypeRecord(this.mir.Types.TypeDecimal);
+        primRecs[VTableBuilder.BoxPrimNInt] = this.GetOrReserveTypeRecord(this.mir.Types.TypeNInt);
+        primRecs[VTableBuilder.BoxPrimNUInt] = this.GetOrReserveTypeRecord(this.mir.Types.TypeNUInt);
+        primRecs[VTableBuilder.BoxPrimOther] = this.GetOrReserveTypeRecord(this.mir.Types.TypeObject);
+        nint pArrTy = this.ctx.ArrayType(this.ctx.PtrType(), 17UL);
+        nint pTblGlob = this.mod.AddGlobal(pArrTy, "zan_prim_typeinfo_table");
+        this.mod.SetLinkage(pTblGlob, LlvmLinkage.Internal);
+        this.mod.SetGlobalConstant(pTblGlob, true);
+        this.mod.SetInitializer(pTblGlob, this.ctx.ConstArray(this.ctx.PtrType(), primRecs));
+        this.mod.SetInitializer(this.boxPrimTableSlot, pTblGlob);
+
         Dictionary<int, nint> symToRec = new Dictionary<int, nint>();
         int maxSymId = 0;
         int symCount = this.mir.Symbols != null ? this.mir.Symbols.SymbolCount() : 0;
@@ -282,6 +319,7 @@ public partial class ReflectCodegen {
         }
 
         // Fixed-point populate all reserved TypeInfo records (populating a type may reserve field/elem/arg types).
+        this.EnsureHelpers(builder);
         int cursor = 0;
         while (cursor < this.pendingTypeIds.Count) {
             int tid = this.pendingTypeIds[cursor];

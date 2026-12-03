@@ -1,5 +1,7 @@
 using System;
 using Zan.Compiler.Llvm;
+using Zan.Compiler.Mir;
+using Zan.Compiler.Sema;
 
 namespace Zan.Compiler.Codegen;
 
@@ -17,6 +19,9 @@ public partial class ReflectCodegen {
 
         nint savedBb = builder.GetInsertBlock();
         this.EmitObjTypeHelper(builder);
+        this.EmitUnboxI64Helper(builder);
+        this.EmitUnboxF64Helper(builder);
+        this.EmitAsStringHelper(builder);
         this.EmitFindFieldHelper(builder);
         this.EmitFindMethodHelper(builder);
         this.EmitFindSFieldHelper(builder);
@@ -40,6 +45,9 @@ public partial class ReflectCodegen {
     }
 
     public nint GetFnObjType(LlvmBuilder b, out nint fnTy) { this.EnsureHelpers(b); fnTy = this.tyObjType; return this.fnObjType; }
+    public nint GetFnUnboxI64(LlvmBuilder b, out nint fnTy) { this.EnsureHelpers(b); fnTy = this.tyUnboxI64; return this.fnUnboxI64; }
+    public nint GetFnUnboxF64(LlvmBuilder b, out nint fnTy) { this.EnsureHelpers(b); fnTy = this.tyUnboxF64; return this.fnUnboxF64; }
+    public nint GetFnAsString(LlvmBuilder b, out nint fnTy) { this.EnsureHelpers(b); fnTy = this.tyAsString; return this.fnAsString; }
     public nint GetFnFindField(LlvmBuilder b, out nint fnTy) { this.EnsureHelpers(b); fnTy = this.tyFindField; return this.fnFindField; }
     public nint GetFnFindMethod(LlvmBuilder b, out nint fnTy) { this.EnsureHelpers(b); fnTy = this.tyFindMethod; return this.fnFindMethod; }
     public nint GetFnGetFieldI64(LlvmBuilder b, out nint fnTy) { this.EnsureHelpers(b); fnTy = this.tyGetFieldI64; return this.fnGetFieldI64; }
@@ -63,14 +71,37 @@ public partial class ReflectCodegen {
     public nint GetCtorRecType() { this.EnsureStructTypes(); return this.ctorRecTy; }
     public nint GetSFieldRecType() { this.EnsureStructTypes(); return this.sfieldRecTy; }
 
-    // ptr zan_refl_obj_type(ptr obj)
+    private bool ModuleUsesDecimal() {
+        if (this.mir == null || this.mir.Types == null) { return false; }
+        int markerSym = this.mir.Interner != null ? this.mir.Interner.Intern("zan_decimal_link_marker") : -1;
+        for (int f = 0; f < this.mir.Funcs.Count; f = f + 1) {
+            MirFunc fn = this.mir.Funcs[f];
+            if (fn == null || fn.IsPruned) { continue; }
+            if (fn.IsExtern && markerSym > 0 && fn.ExternSymbolId == markerSym) { return true; }
+            if (fn.ReturnTypeId > 0 && this.mir.Types.GetType(fn.ReturnTypeId).Kind == TypeKind.Decimal) { return true; }
+            for (int l = 0; l < fn.Locals.Count; l = l + 1) {
+                int lt = fn.Locals[l].TypeId;
+                if (lt > 0) {
+                    SemaType ti = this.mir.Types.GetType(lt);
+                    if (ti.Kind == TypeKind.Decimal) { return true; }
+                    if (ti.Kind == TypeKind.Nullable && ti.ElemTypeId > 0 &&
+                        this.mir.Types.GetType(ti.ElemTypeId).Kind == TypeKind.Decimal) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    // ptr zan_refl_obj_type(ptr obj, ptr fallbackTr)
     private void EmitObjTypeHelper(LlvmBuilder b) {
         nint ptrTy = this.ctx.PtrType();
         nint i32Ty = this.ctx.Int32Type();
         nint i64Ty = this.ctx.Int64Type();
         nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
 
-        nint[] p = new nint[1]; p[0] = ptrTy;
+        nint[] p = new nint[2]; p[0] = ptrTy; p[1] = ptrTy;
         this.tyObjType = this.ctx.FunctionType(ptrTy, p, false);
         this.fnObjType = this.mod.AddFunction("zan_refl_obj_type", this.tyObjType);
         this.mod.SetLinkage(this.fnObjType, LlvmLinkage.Internal);
@@ -78,13 +109,19 @@ public partial class ReflectCodegen {
         nint entry = this.mod.AppendBasicBlock(this.fnObjType, "entry");
         nint chkStr = this.mod.AppendBasicBlock(this.fnObjType, "chk.str");
         nint retStr = this.mod.AppendBasicBlock(this.fnObjType, "ret.str");
+        nint chkArr = this.mod.AppendBasicBlock(this.fnObjType, "chk.arr");
         nint chkObj = this.mod.AppendBasicBlock(this.fnObjType, "chk.obj");
+        nint dispBb = this.mod.AppendBasicBlock(this.fnObjType, "disp");
+        nint primBb = this.mod.AppendBasicBlock(this.fnObjType, "prim.tbl");
+        nint chkGenBb = this.mod.AppendBasicBlock(this.fnObjType, "chk.gen");
         nint genBb = this.mod.AppendBasicBlock(this.fnObjType, "gen.tbl");
         nint regBb = this.mod.AppendBasicBlock(this.fnObjType, "reg.tbl");
+        nint retFb = this.mod.AppendBasicBlock(this.fnObjType, "ret.fb");
         nint retNull = this.mod.AppendBasicBlock(this.fnObjType, "ret.null");
 
         b.PositionAtEnd(entry);
         nint obj = this.mod.GetParam(this.fnObjType, 0U);
+        nint fallbackTr = this.mod.GetParam(this.fnObjType, 1U);
         b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Eq, obj, nullPtr, "is.null"), retNull, chkStr);
 
         b.PositionAtEnd(chkStr);
@@ -95,21 +132,41 @@ public partial class ReflectCodegen {
             b.BuildICmp(LlvmIntPredicate.Eq, tag, this.ctx.ConstInt(i32Ty, 0x5A414E53UL, false), "is.hstr"),
             b.BuildICmp(LlvmIntPredicate.Eq, tag, this.ctx.ConstInt(i32Ty, 0xDA414E53UL, false), "is.lstr"),
             "is.str");
-        b.BuildCondBr(isStr, retStr, chkObj);
+        b.BuildCondBr(isStr, retStr, chkArr);
 
         b.PositionAtEnd(retStr);
         b.BuildRet(b.BuildLoad2(ptrTy, this.stringTypeRecSlot, "str.ti"));
+
+        // Arrays carry ArrayMagic at [-8] (whose upper 32 bits have bit 30 set); fall back to static type.
+        b.PositionAtEnd(chkArr);
+        nint[] m8 = new nint[1]; m8[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)-8L), true);
+        nint meta = b.BuildLoad2(i64Ty, b.BuildInBoundsGep2(this.ctx.Int8Type(), obj, m8, "meta.p"), "meta");
+        nint isArr = b.BuildICmp(LlvmIntPredicate.Eq, meta, this.ctx.ConstInt(i64Ty, 0x5A414E4152524159UL, false), "is.arr");
+        b.BuildCondBr(isArr, retFb, chkObj);
 
         b.PositionAtEnd(chkObj);
         nint hasMark = b.BuildICmp(LlvmIntPredicate.Ne,
             b.BuildAnd(tag, this.ctx.ConstInt(i32Ty, 0x40000000UL, false), "mk"),
             this.ctx.ConstInt(i32Ty, 0UL, false), "has.mk");
         nint site = b.BuildAnd(tag, this.ctx.ConstInt(i32Ty, 0x00FFFFFFUL, false), "site");
-        nint isGen = b.BuildICmp(LlvmIntPredicate.Uge, site, this.ctx.ConstInt(i32Ty, 1048576UL, false), "is.gen");
-        nint dispBb = this.mod.AppendBasicBlock(this.fnObjType, "disp");
-        b.BuildCondBr(hasMark, dispBb, retNull);
+        b.BuildCondBr(hasMark, dispBb, retFb);
 
         b.PositionAtEnd(dispBb);
+        nint isPrim = b.BuildAnd(
+            b.BuildICmp(LlvmIntPredicate.Uge, site, this.ctx.ConstInt(i32Ty, (ulong)VTableBuilder.BoxPrimSiteIdBase, false), "p.ge"),
+            b.BuildICmp(LlvmIntPredicate.Ult, site, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + 17), false), "p.lt"),
+            "is.prim");
+        b.BuildCondBr(isPrim, primBb, chkGenBb);
+
+        b.PositionAtEnd(primBb);
+        nint pIdx = b.BuildSub(site, this.ctx.ConstInt(i32Ty, (ulong)VTableBuilder.BoxPrimSiteIdBase, false), "pidx");
+        nint pTbl = b.BuildLoad2(ptrTy, this.boxPrimTableSlot, "ptbl");
+        nint[] pi = new nint[1]; pi[0] = b.BuildZExt(pIdx, i64Ty, "pi64");
+        nint pTi = b.BuildLoad2(ptrTy, b.BuildInBoundsGep2(ptrTy, pTbl, pi, "pslot"), "pti");
+        b.BuildRet(b.BuildSelect(b.BuildICmp(LlvmIntPredicate.Ne, pTi, nullPtr, "pnn"), pTi, fallbackTr, "pres"));
+
+        b.PositionAtEnd(chkGenBb);
+        nint isGen = b.BuildICmp(LlvmIntPredicate.Uge, site, this.ctx.ConstInt(i32Ty, 1048576UL, false), "is.gen");
         b.BuildCondBr(isGen, genBb, regBb);
 
         b.PositionAtEnd(genBb);
@@ -117,28 +174,366 @@ public partial class ReflectCodegen {
         nint gCnt = b.BuildLoad2(i32Ty, this.genTypeInfoCountSlot, "gcnt");
         nint gIn = b.BuildICmp(LlvmIntPredicate.Ult, specId, gCnt, "g.in");
         nint gLd = this.mod.AppendBasicBlock(this.fnObjType, "g.ld");
-        b.BuildCondBr(gIn, gLd, retNull);
+        b.BuildCondBr(gIn, gLd, retFb);
 
         b.PositionAtEnd(gLd);
         nint gTbl = b.BuildLoad2(ptrTy, this.genTypeInfoTableSlot, "gtbl");
         nint[] gi = new nint[1]; gi[0] = b.BuildZExt(specId, i64Ty, "gi");
         nint gSlot = b.BuildInBoundsGep2(ptrTy, gTbl, gi, "gslot");
-        b.BuildRet(b.BuildLoad2(ptrTy, gSlot, "gti"));
+        nint gTi = b.BuildLoad2(ptrTy, gSlot, "gti");
+        b.BuildRet(b.BuildSelect(b.BuildICmp(LlvmIntPredicate.Ne, gTi, nullPtr, "gnn"), gTi, fallbackTr, "gres"));
 
         b.PositionAtEnd(regBb);
         nint rCnt = b.BuildLoad2(i32Ty, this.typeInfoCountSlot, "rcnt");
         nint rIn = b.BuildICmp(LlvmIntPredicate.Ult, site, rCnt, "r.in");
         nint rLd = this.mod.AppendBasicBlock(this.fnObjType, "r.ld");
-        b.BuildCondBr(rIn, rLd, retNull);
+        b.BuildCondBr(rIn, rLd, retFb);
 
         b.PositionAtEnd(rLd);
         nint rTbl = b.BuildLoad2(ptrTy, this.typeInfoTableSlot, "rtbl");
         nint[] ri = new nint[1]; ri[0] = b.BuildZExt(site, i64Ty, "ri");
         nint rSlot = b.BuildInBoundsGep2(ptrTy, rTbl, ri, "rslot");
-        b.BuildRet(b.BuildLoad2(ptrTy, rSlot, "rti"));
+        nint rTi = b.BuildLoad2(ptrTy, rSlot, "rti");
+        b.BuildRet(b.BuildSelect(b.BuildICmp(LlvmIntPredicate.Ne, rTi, nullPtr, "rnn"), rTi, fallbackTr, "rres"));
+
+        b.PositionAtEnd(retFb);
+        b.BuildRet(fallbackTr);
 
         b.PositionAtEnd(retNull);
         b.BuildRet(nullPtr);
+    }
+
+    // i64 zan_refl_unbox_i64(ptr obj, i8 releaseObj)
+    private void EmitUnboxI64Helper(LlvmBuilder b) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i8Ty = this.ctx.Int8Type();
+        nint i16Ty = this.ctx.Int16Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+        nint zero64 = this.ctx.ConstInt(i64Ty, 0UL, false);
+
+        nint[] p = new nint[2]; p[0] = ptrTy; p[1] = i8Ty;
+        this.tyUnboxI64 = this.ctx.FunctionType(i64Ty, p, false);
+        this.fnUnboxI64 = this.mod.AddFunction("zan_refl_unbox_i64", this.tyUnboxI64);
+        this.mod.SetLinkage(this.fnUnboxI64, LlvmLinkage.Internal);
+
+        nint entry = this.mod.AppendBasicBlock(this.fnUnboxI64, "entry");
+        nint chkStr = this.mod.AppendBasicBlock(this.fnUnboxI64, "chk.str");
+        nint disp = this.mod.AppendBasicBlock(this.fnUnboxI64, "disp");
+        nint bbU8 = this.mod.AppendBasicBlock(this.fnUnboxI64, "u8");
+        nint bbI8 = this.mod.AppendBasicBlock(this.fnUnboxI64, "i8");
+        nint bbI16 = this.mod.AppendBasicBlock(this.fnUnboxI64, "i16");
+        nint bbU16 = this.mod.AppendBasicBlock(this.fnUnboxI64, "u16");
+        nint bbI32 = this.mod.AppendBasicBlock(this.fnUnboxI64, "i32");
+        nint bbU32 = this.mod.AppendBasicBlock(this.fnUnboxI64, "u32");
+        nint bbI64 = this.mod.AppendBasicBlock(this.fnUnboxI64, "i64");
+        nint bbF32 = this.mod.AppendBasicBlock(this.fnUnboxI64, "f32");
+        nint bbF64 = this.mod.AppendBasicBlock(this.fnUnboxI64, "f64");
+        nint bbDec = this.mod.AppendBasicBlock(this.fnUnboxI64, "dec");
+        nint bbNull = this.mod.AppendBasicBlock(this.fnUnboxI64, "null");
+        nint bbDef = this.mod.AppendBasicBlock(this.fnUnboxI64, "def");
+        nint done = this.mod.AppendBasicBlock(this.fnUnboxI64, "done");
+        nint relBb = this.mod.AppendBasicBlock(this.fnUnboxI64, "rel");
+        nint retBb = this.mod.AppendBasicBlock(this.fnUnboxI64, "ret");
+
+        b.PositionAtEnd(entry);
+        nint obj = this.mod.GetParam(this.fnUnboxI64, 0U);
+        nint relFlag = this.mod.GetParam(this.fnUnboxI64, 1U);
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Eq, obj, nullPtr, "is0"), bbNull, chkStr);
+
+        b.PositionAtEnd(chkStr);
+        nint[] m4 = new nint[1]; m4[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)-4L), true);
+        nint tag = b.BuildLoad2(i32Ty, b.BuildInBoundsGep2(i8Ty, obj, m4, "tp"), "tag");
+        nint mtag = b.BuildAnd(tag, this.ctx.ConstInt(i32Ty, 0x7FFFFFFFUL, false), "mt");
+        nint isStr = b.BuildICmp(LlvmIntPredicate.Eq, mtag, this.ctx.ConstInt(i32Ty, 0x5A414E53UL, false), "isstr");
+        b.BuildCondBr(isStr, bbDef, disp);
+
+        b.PositionAtEnd(disp);
+        nint site = b.BuildAnd(tag, this.ctx.ConstInt(i32Ty, 0x00FFFFFFUL, false), "site");
+        nint sw = b.BuildSwitch(site, bbDef, 15U);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimBool), false), bbU8);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimI8), false), bbI8);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimU8), false), bbU8);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimI16), false), bbI16);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimU16), false), bbU16);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimI32), false), bbI32);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimU32), false), bbU32);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimChar), false), bbU32);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimI64), false), bbI64);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimU64), false), bbI64);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimNInt), false), bbI64);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimNUInt), false), bbI64);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimF32), false), bbF32);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimF64), false), bbF64);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimDecimal), false), bbDec);
+
+        b.PositionAtEnd(bbU8); nint vU8 = b.BuildZExt(b.BuildLoad2(i8Ty, obj, "v"), i64Ty, "z"); b.BuildBr(done);
+        b.PositionAtEnd(bbI8); nint vI8 = b.BuildSExt(b.BuildLoad2(i8Ty, obj, "v"), i64Ty, "s"); b.BuildBr(done);
+        b.PositionAtEnd(bbI16); nint vI16 = b.BuildSExt(b.BuildLoad2(i16Ty, obj, "v"), i64Ty, "s"); b.BuildBr(done);
+        b.PositionAtEnd(bbU16); nint vU16 = b.BuildZExt(b.BuildLoad2(i16Ty, obj, "v"), i64Ty, "z"); b.BuildBr(done);
+        b.PositionAtEnd(bbI32); nint vI32 = b.BuildSExt(b.BuildLoad2(i32Ty, obj, "v"), i64Ty, "s"); b.BuildBr(done);
+        b.PositionAtEnd(bbU32); nint vU32 = b.BuildZExt(b.BuildLoad2(i32Ty, obj, "v"), i64Ty, "z"); b.BuildBr(done);
+        b.PositionAtEnd(bbI64); nint vI64 = b.BuildLoad2(i64Ty, obj, "v"); b.BuildBr(done);
+        b.PositionAtEnd(bbF32); nint vF32 = b.BuildFPToSI(b.BuildLoad2(this.ctx.FloatType(), obj, "v"), i64Ty, "f"); b.BuildBr(done);
+        b.PositionAtEnd(bbF64); nint vF64 = b.BuildFPToSI(b.BuildLoad2(this.ctx.DoubleType(), obj, "v"), i64Ty, "d"); b.BuildBr(done);
+        b.PositionAtEnd(bbDec);
+        nint vDec = zero64;
+        if (this.ModuleUsesDecimal()) {
+            nint dTy = 0; nint dFn = this.rt.GetDecimalToI64(out dTy);
+            nint[] da = new nint[1]; da[0] = obj;
+            vDec = b.BuildCall2(dTy, dFn, da, "di");
+        }
+        b.BuildBr(done);
+        b.PositionAtEnd(bbNull); b.BuildBr(done);
+        b.PositionAtEnd(bbDef);
+        nint vAddr = b.BuildPtrToInt(obj, i64Ty, "addr");
+        b.BuildBr(done);
+
+        b.PositionAtEnd(done);
+        nint resPhi = b.BuildPhi(i64Ty, "res");
+        nint[] pv = new nint[12]; nint[] pb = new nint[12];
+        pv[0] = vU8; pb[0] = bbU8;
+        pv[1] = vI8; pb[1] = bbI8;
+        pv[2] = vI16; pb[2] = bbI16;
+        pv[3] = vU16; pb[3] = bbU16;
+        pv[4] = vI32; pb[4] = bbI32;
+        pv[5] = vU32; pb[5] = bbU32;
+        pv[6] = vI64; pb[6] = bbI64;
+        pv[7] = vF32; pb[7] = bbF32;
+        pv[8] = vF64; pb[8] = bbF64;
+        pv[9] = vDec; pb[9] = bbDec;
+        pv[10] = zero64; pb[10] = bbNull;
+        pv[11] = vAddr; pb[11] = bbDef;
+        b.AddIncoming(resPhi, pv, pb);
+
+        nint shouldRel = b.BuildAnd(
+            b.BuildICmp(LlvmIntPredicate.Ne, obj, nullPtr, "nn"),
+            b.BuildICmp(LlvmIntPredicate.Ne, relFlag, this.ctx.ConstInt(i8Ty, 0UL, false), "rf"),
+            "dorel");
+        b.BuildCondBr(shouldRel, relBb, retBb);
+
+        b.PositionAtEnd(relBb);
+        nint rTy = 0; nint rFn = this.rt.GetArcRelease(out rTy);
+        nint[] ra = new nint[1]; ra[0] = obj;
+        b.BuildCall2(rTy, rFn, ra, "");
+        b.BuildBr(retBb);
+
+        b.PositionAtEnd(retBb);
+        b.BuildRet(resPhi);
+    }
+
+    // double zan_refl_unbox_f64(ptr obj, i8 releaseObj)
+    private void EmitUnboxF64Helper(LlvmBuilder b) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i8Ty = this.ctx.Int8Type();
+        nint i16Ty = this.ctx.Int16Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint f64Ty = this.ctx.DoubleType();
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+        nint zeroF = this.ctx.ConstReal(f64Ty, 0.0);
+
+        nint[] p = new nint[2]; p[0] = ptrTy; p[1] = i8Ty;
+        this.tyUnboxF64 = this.ctx.FunctionType(f64Ty, p, false);
+        this.fnUnboxF64 = this.mod.AddFunction("zan_refl_unbox_f64", this.tyUnboxF64);
+        this.mod.SetLinkage(this.fnUnboxF64, LlvmLinkage.Internal);
+
+        nint entry = this.mod.AppendBasicBlock(this.fnUnboxF64, "entry");
+        nint chkStr = this.mod.AppendBasicBlock(this.fnUnboxF64, "chk.str");
+        nint disp = this.mod.AppendBasicBlock(this.fnUnboxF64, "disp");
+        nint bbU8 = this.mod.AppendBasicBlock(this.fnUnboxF64, "u8");
+        nint bbI8 = this.mod.AppendBasicBlock(this.fnUnboxF64, "i8");
+        nint bbI16 = this.mod.AppendBasicBlock(this.fnUnboxF64, "i16");
+        nint bbU16 = this.mod.AppendBasicBlock(this.fnUnboxF64, "u16");
+        nint bbI32 = this.mod.AppendBasicBlock(this.fnUnboxF64, "i32");
+        nint bbU32 = this.mod.AppendBasicBlock(this.fnUnboxF64, "u32");
+        nint bbI64 = this.mod.AppendBasicBlock(this.fnUnboxF64, "i64");
+        nint bbU64 = this.mod.AppendBasicBlock(this.fnUnboxF64, "u64");
+        nint bbF32 = this.mod.AppendBasicBlock(this.fnUnboxF64, "f32");
+        nint bbF64 = this.mod.AppendBasicBlock(this.fnUnboxF64, "f64");
+        nint bbDec = this.mod.AppendBasicBlock(this.fnUnboxF64, "dec");
+        nint bbNull = this.mod.AppendBasicBlock(this.fnUnboxF64, "null");
+        nint bbDef = this.mod.AppendBasicBlock(this.fnUnboxF64, "def");
+        nint done = this.mod.AppendBasicBlock(this.fnUnboxF64, "done");
+        nint relBb = this.mod.AppendBasicBlock(this.fnUnboxF64, "rel");
+        nint retBb = this.mod.AppendBasicBlock(this.fnUnboxF64, "ret");
+
+        b.PositionAtEnd(entry);
+        nint obj = this.mod.GetParam(this.fnUnboxF64, 0U);
+        nint relFlag = this.mod.GetParam(this.fnUnboxF64, 1U);
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Eq, obj, nullPtr, "is0"), bbNull, chkStr);
+
+        b.PositionAtEnd(chkStr);
+        nint[] m4 = new nint[1]; m4[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)-4L), true);
+        nint tag = b.BuildLoad2(i32Ty, b.BuildInBoundsGep2(i8Ty, obj, m4, "tp"), "tag");
+        nint mtag = b.BuildAnd(tag, this.ctx.ConstInt(i32Ty, 0x7FFFFFFFUL, false), "mt");
+        nint isStr = b.BuildICmp(LlvmIntPredicate.Eq, mtag, this.ctx.ConstInt(i32Ty, 0x5A414E53UL, false), "isstr");
+        b.BuildCondBr(isStr, bbDef, disp);
+
+        b.PositionAtEnd(disp);
+        nint site = b.BuildAnd(tag, this.ctx.ConstInt(i32Ty, 0x00FFFFFFUL, false), "site");
+        nint sw = b.BuildSwitch(site, bbDef, 15U);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimBool), false), bbU8);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimI8), false), bbI8);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimU8), false), bbU8);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimI16), false), bbI16);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimU16), false), bbU16);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimI32), false), bbI32);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimU32), false), bbU32);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimChar), false), bbU32);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimI64), false), bbI64);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimNInt), false), bbI64);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimU64), false), bbU64);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimNUInt), false), bbU64);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimF32), false), bbF32);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimF64), false), bbF64);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimDecimal), false), bbDec);
+
+        b.PositionAtEnd(bbU8); nint vU8 = b.BuildUIToFP(b.BuildLoad2(i8Ty, obj, "v"), f64Ty, "u"); b.BuildBr(done);
+        b.PositionAtEnd(bbI8); nint vI8 = b.BuildSIToFP(b.BuildLoad2(i8Ty, obj, "v"), f64Ty, "s"); b.BuildBr(done);
+        b.PositionAtEnd(bbI16); nint vI16 = b.BuildSIToFP(b.BuildLoad2(i16Ty, obj, "v"), f64Ty, "s"); b.BuildBr(done);
+        b.PositionAtEnd(bbU16); nint vU16 = b.BuildUIToFP(b.BuildLoad2(i16Ty, obj, "v"), f64Ty, "u"); b.BuildBr(done);
+        b.PositionAtEnd(bbI32); nint vI32 = b.BuildSIToFP(b.BuildLoad2(i32Ty, obj, "v"), f64Ty, "s"); b.BuildBr(done);
+        b.PositionAtEnd(bbU32); nint vU32 = b.BuildUIToFP(b.BuildLoad2(i32Ty, obj, "v"), f64Ty, "u"); b.BuildBr(done);
+        b.PositionAtEnd(bbI64); nint vI64 = b.BuildSIToFP(b.BuildLoad2(i64Ty, obj, "v"), f64Ty, "s"); b.BuildBr(done);
+        b.PositionAtEnd(bbU64); nint vU64 = b.BuildUIToFP(b.BuildLoad2(i64Ty, obj, "v"), f64Ty, "u"); b.BuildBr(done);
+        b.PositionAtEnd(bbF32); nint vF32 = b.BuildFPExt(b.BuildLoad2(this.ctx.FloatType(), obj, "v"), f64Ty, "e"); b.BuildBr(done);
+        b.PositionAtEnd(bbF64); nint vF64 = b.BuildLoad2(f64Ty, obj, "v"); b.BuildBr(done);
+        b.PositionAtEnd(bbDec);
+        nint vDec = zeroF;
+        if (this.ModuleUsesDecimal()) {
+            nint dTy = 0; nint dFn = this.rt.GetDecimalToF64(out dTy);
+            nint[] da = new nint[1]; da[0] = obj;
+            vDec = b.BuildCall2(dTy, dFn, da, "df");
+        }
+        b.BuildBr(done);
+        b.PositionAtEnd(bbNull); b.BuildBr(done);
+        b.PositionAtEnd(bbDef);
+        nint vAddr = b.BuildSIToFP(b.BuildPtrToInt(obj, i64Ty, "addr"), f64Ty, "addrf");
+        b.BuildBr(done);
+
+        b.PositionAtEnd(done);
+        nint resPhi = b.BuildPhi(f64Ty, "res");
+        nint[] pv = new nint[13]; nint[] pb = new nint[13];
+        pv[0] = vU8; pb[0] = bbU8;
+        pv[1] = vI8; pb[1] = bbI8;
+        pv[2] = vI16; pb[2] = bbI16;
+        pv[3] = vU16; pb[3] = bbU16;
+        pv[4] = vI32; pb[4] = bbI32;
+        pv[5] = vU32; pb[5] = bbU32;
+        pv[6] = vI64; pb[6] = bbI64;
+        pv[7] = vU64; pb[7] = bbU64;
+        pv[8] = vF32; pb[8] = bbF32;
+        pv[9] = vF64; pb[9] = bbF64;
+        pv[10] = vDec; pb[10] = bbDec;
+        pv[11] = zeroF; pb[11] = bbNull;
+        pv[12] = vAddr; pb[12] = bbDef;
+        b.AddIncoming(resPhi, pv, pb);
+
+        nint shouldRel = b.BuildAnd(
+            b.BuildICmp(LlvmIntPredicate.Ne, obj, nullPtr, "nn"),
+            b.BuildICmp(LlvmIntPredicate.Ne, relFlag, this.ctx.ConstInt(i8Ty, 0UL, false), "rf"),
+            "dorel");
+        b.BuildCondBr(shouldRel, relBb, retBb);
+
+        b.PositionAtEnd(relBb);
+        nint rTy = 0; nint rFn = this.rt.GetArcRelease(out rTy);
+        nint[] ra = new nint[1]; ra[0] = obj;
+        b.BuildCall2(rTy, rFn, ra, "");
+        b.BuildBr(retBb);
+
+        b.PositionAtEnd(retBb);
+        b.BuildRet(resPhi);
+    }
+
+    // ptr zan_refl_as_string(ptr obj, ptr emptyStr)
+    // Returns obj if it is a Zan string; otherwise releases non-null obj and returns emptyStr.
+    private void EmitAsStringHelper(LlvmBuilder b) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i8Ty = this.ctx.Int8Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+
+        nint[] p = new nint[2]; p[0] = ptrTy; p[1] = ptrTy;
+        this.tyAsString = this.ctx.FunctionType(ptrTy, p, false);
+        this.fnAsString = this.mod.AddFunction("zan_refl_as_string", this.tyAsString);
+        this.mod.SetLinkage(this.fnAsString, LlvmLinkage.Internal);
+
+        nint entry = this.mod.AppendBasicBlock(this.fnAsString, "entry");
+        nint chk = this.mod.AppendBasicBlock(this.fnAsString, "chk");
+        nint okBb = this.mod.AppendBasicBlock(this.fnAsString, "ok");
+        nint dropBb = this.mod.AppendBasicBlock(this.fnAsString, "drop");
+        nint emptyBb = this.mod.AppendBasicBlock(this.fnAsString, "empty");
+
+        b.PositionAtEnd(entry);
+        nint obj = this.mod.GetParam(this.fnAsString, 0U);
+        nint emptyStr = this.mod.GetParam(this.fnAsString, 1U);
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Eq, obj, nullPtr, "is0"), emptyBb, chk);
+
+        b.PositionAtEnd(chk);
+        nint[] m4 = new nint[1]; m4[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)-4L), true);
+        nint tag = b.BuildLoad2(i32Ty, b.BuildInBoundsGep2(i8Ty, obj, m4, "tp"), "tag");
+        nint mtag = b.BuildAnd(tag, this.ctx.ConstInt(i32Ty, 0x7FFFFFFFUL, false), "mt");
+        nint isStr = b.BuildICmp(LlvmIntPredicate.Eq, mtag, this.ctx.ConstInt(i32Ty, 0x5A414E53UL, false), "isstr");
+        b.BuildCondBr(isStr, okBb, dropBb);
+
+        b.PositionAtEnd(okBb);
+        b.BuildRet(obj);
+
+        b.PositionAtEnd(dropBb);
+        nint rTy = 0; nint rFn = this.rt.GetArcRelease(out rTy);
+        nint[] ra = new nint[1]; ra[0] = obj;
+        b.BuildCall2(rTy, rFn, ra, "");
+        b.BuildBr(emptyBb);
+
+        b.PositionAtEnd(emptyBb);
+        b.BuildRet(emptyStr);
+    }
+
+    private nint EmitCallBoxedSetterI64(LlvmBuilder b, nint setter, nint obj, nint val64) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i8Ty = this.ctx.Int8Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint aTy = 0; nint aFn = this.rt.GetArcAlloc(out aTy);
+        nint[] aa = new nint[3];
+        aa[0] = this.ctx.ConstInt(i64Ty, 8UL, false);
+        aa[1] = this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimI64), false);
+        aa[2] = this.ctx.ConstInt(i32Ty, 0UL, false);
+        nint tmp = b.BuildCall2(aTy, aFn, aa, "b.i64");
+        b.BuildStore(val64, tmp);
+        nint[] sP = new nint[2]; sP[0] = ptrTy; sP[1] = ptrTy;
+        nint sTy = this.ctx.FunctionType(i8Ty, sP, false);
+        nint[] sA = new nint[2]; sA[0] = obj; sA[1] = tmp;
+        nint ok = b.BuildCall2(sTy, setter, sA, "bs.ok");
+        nint rTy = 0; nint rFn = this.rt.GetArcRelease(out rTy);
+        nint[] ra = new nint[1]; ra[0] = tmp;
+        b.BuildCall2(rTy, rFn, ra, "");
+        return ok;
+    }
+
+    private nint EmitCallBoxedSetterF64(LlvmBuilder b, nint setter, nint obj, nint valF64) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i8Ty = this.ctx.Int8Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint aTy = 0; nint aFn = this.rt.GetArcAlloc(out aTy);
+        nint[] aa = new nint[3];
+        aa[0] = this.ctx.ConstInt(i64Ty, 8UL, false);
+        aa[1] = this.ctx.ConstInt(i32Ty, (ulong)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimF64), false);
+        aa[2] = this.ctx.ConstInt(i32Ty, 0UL, false);
+        nint tmp = b.BuildCall2(aTy, aFn, aa, "b.f64");
+        b.BuildStore(valF64, tmp);
+        nint[] sP = new nint[2]; sP[0] = ptrTy; sP[1] = ptrTy;
+        nint sTy = this.ctx.FunctionType(i8Ty, sP, false);
+        nint[] sA = new nint[2]; sA[0] = obj; sA[1] = tmp;
+        nint ok = b.BuildCall2(sTy, setter, sA, "bs.ok");
+        nint rTy = 0; nint rFn = this.rt.GetArcRelease(out rTy);
+        nint[] ra = new nint[1]; ra[0] = tmp;
+        b.BuildCall2(rTy, rFn, ra, "");
+        return ok;
     }
 
     // i32 zan_refl_find_field(ptr typeRec, ptr nameStr)
@@ -485,6 +880,25 @@ public partial class ReflectCodegen {
         nint fRec = b.BuildInBoundsGep2(this.fieldRecTy, fArr, gi, "fr");
         nint fKind = b.BuildLoad2(i32Ty, b.BuildStructGep2(this.fieldRecTy, fRec, 4U, "fk.p"), "fk");
         nint fFlags = b.BuildLoad2(i32Ty, b.BuildStructGep2(this.fieldRecTy, fRec, 5U, "ff.p"), "ff");
+        nint boxBb = this.mod.AppendBasicBlock(this.fnGetFieldI64, "box");
+        nint normBb = this.mod.AppendBasicBlock(this.fnGetFieldI64, "norm");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne,
+            b.BuildAnd(fFlags, this.ctx.ConstInt(i32Ty, (ulong)FlagBoxedAccessor, false), "bm"),
+            this.ctx.ConstInt(i32Ty, 0UL, false), "isb"), boxBb, normBb);
+
+        b.PositionAtEnd(boxBb);
+        nint bGetter = b.BuildLoad2(ptrTy, b.BuildStructGep2(this.fieldRecTy, fRec, 6U, "bgt.p"), "bgt");
+        nint callBg = this.mod.AppendBasicBlock(this.fnGetFieldI64, "call.bg");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne, bGetter, nullPtr, "hbg"), callBg, retZ);
+        b.PositionAtEnd(callBg);
+        nint[] bgP = new nint[1]; bgP[0] = ptrTy;
+        nint bgTy = this.ctx.FunctionType(ptrTy, bgP, false);
+        nint[] bgA = new nint[1]; bgA[0] = obj;
+        nint bObj = b.BuildCall2(bgTy, bGetter, bgA, "b.obj");
+        nint[] ubA = new nint[2]; ubA[0] = bObj; ubA[1] = this.ctx.ConstInt(this.ctx.Int8Type(), 1UL, false);
+        b.BuildRet(b.BuildCall2(this.tyUnboxI64, this.fnUnboxI64, ubA, "b.i64"));
+
+        b.PositionAtEnd(normBb);
         b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne,
             b.BuildAnd(fFlags, this.ctx.ConstInt(i32Ty, (ulong)FlagProperty, false), "pm"),
             this.ctx.ConstInt(i32Ty, 0UL, false), "isp"), propBb, dirBb);
@@ -558,6 +972,25 @@ public partial class ReflectCodegen {
         nint fRec = b.BuildInBoundsGep2(this.fieldRecTy, fArr, gi, "fr");
         nint fKind = b.BuildLoad2(i32Ty, b.BuildStructGep2(this.fieldRecTy, fRec, 4U, "fk.p"), "fk");
         nint fFlags = b.BuildLoad2(i32Ty, b.BuildStructGep2(this.fieldRecTy, fRec, 5U, "ff.p"), "ff");
+        nint boxBb = this.mod.AppendBasicBlock(this.fnGetFieldF64, "box");
+        nint normBb = this.mod.AppendBasicBlock(this.fnGetFieldF64, "norm");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne,
+            b.BuildAnd(fFlags, this.ctx.ConstInt(i32Ty, (ulong)FlagBoxedAccessor, false), "bm"),
+            this.ctx.ConstInt(i32Ty, 0UL, false), "isb"), boxBb, normBb);
+
+        b.PositionAtEnd(boxBb);
+        nint bGetter = b.BuildLoad2(ptrTy, b.BuildStructGep2(this.fieldRecTy, fRec, 6U, "bgt.p"), "bgt");
+        nint callBg = this.mod.AppendBasicBlock(this.fnGetFieldF64, "call.bg");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne, bGetter, nullPtr, "hbg"), callBg, retZ);
+        b.PositionAtEnd(callBg);
+        nint[] bgP = new nint[1]; bgP[0] = ptrTy;
+        nint bgTy = this.ctx.FunctionType(ptrTy, bgP, false);
+        nint[] bgA = new nint[1]; bgA[0] = obj;
+        nint bObj = b.BuildCall2(bgTy, bGetter, bgA, "b.obj");
+        nint[] ubA = new nint[2]; ubA[0] = bObj; ubA[1] = this.ctx.ConstInt(this.ctx.Int8Type(), 1UL, false);
+        b.BuildRet(b.BuildCall2(this.tyUnboxF64, this.fnUnboxF64, ubA, "b.f64"));
+
+        b.PositionAtEnd(normBb);
         b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne,
             b.BuildAnd(fFlags, this.ctx.ConstInt(i32Ty, (ulong)FlagProperty, false), "pm"),
             this.ctx.ConstInt(i32Ty, 0UL, false), "isp"), propBb, dirBb);
@@ -636,6 +1069,23 @@ public partial class ReflectCodegen {
         nint[] gi = new nint[1]; gi[0] = b.BuildSExt(idx, i64Ty, "i64");
         nint fRec = b.BuildInBoundsGep2(this.fieldRecTy, fArr, gi, "fr");
         nint fFlags = b.BuildLoad2(i32Ty, b.BuildStructGep2(this.fieldRecTy, fRec, 5U, "ff.p"), "ff");
+        nint boxBb = this.mod.AppendBasicBlock(this.fnGetFieldPtr, "box");
+        nint normBb = this.mod.AppendBasicBlock(this.fnGetFieldPtr, "norm");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne,
+            b.BuildAnd(fFlags, this.ctx.ConstInt(i32Ty, (ulong)FlagBoxedAccessor, false), "bm"),
+            this.ctx.ConstInt(i32Ty, 0UL, false), "isb"), boxBb, normBb);
+
+        b.PositionAtEnd(boxBb);
+        nint bGetter = b.BuildLoad2(ptrTy, b.BuildStructGep2(this.fieldRecTy, fRec, 6U, "bgt.p"), "bgt");
+        nint callBg = this.mod.AppendBasicBlock(this.fnGetFieldPtr, "call.bg");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne, bGetter, nullPtr, "hbg"), callBg, retN);
+        b.PositionAtEnd(callBg);
+        nint[] bgP = new nint[1]; bgP[0] = ptrTy;
+        nint bgTy = this.ctx.FunctionType(ptrTy, bgP, false);
+        nint[] bgA = new nint[1]; bgA[0] = obj;
+        b.BuildRet(b.BuildCall2(bgTy, bGetter, bgA, "b.obj"));
+
+        b.PositionAtEnd(normBb);
         b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne,
             b.BuildAnd(fFlags, this.ctx.ConstInt(i32Ty, (ulong)FlagProperty, false), "pm"),
             this.ctx.ConstInt(i32Ty, 0UL, false), "isp"), propBb, dirBb);
@@ -721,6 +1171,20 @@ public partial class ReflectCodegen {
         nint fRec = b.BuildInBoundsGep2(this.fieldRecTy, fArr, gi, "fr");
         nint fKind = b.BuildLoad2(i32Ty, b.BuildStructGep2(this.fieldRecTy, fRec, 4U, "fk.p"), "fk");
         nint fFlags = b.BuildLoad2(i32Ty, b.BuildStructGep2(this.fieldRecTy, fRec, 5U, "ff.p"), "ff");
+        nint boxBb = this.mod.AppendBasicBlock(this.fnSetFieldI64, "box");
+        nint normBb = this.mod.AppendBasicBlock(this.fnSetFieldI64, "norm");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne,
+            b.BuildAnd(fFlags, this.ctx.ConstInt(i32Ty, (ulong)FlagBoxedAccessor, false), "bm"),
+            this.ctx.ConstInt(i32Ty, 0UL, false), "isb"), boxBb, normBb);
+
+        b.PositionAtEnd(boxBb);
+        nint bSetter = b.BuildLoad2(ptrTy, b.BuildStructGep2(this.fieldRecTy, fRec, 7U, "bst.p"), "bst");
+        nint callBs = this.mod.AppendBasicBlock(this.fnSetFieldI64, "call.bs");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne, bSetter, nullPtr, "hbs"), callBs, retF);
+        b.PositionAtEnd(callBs);
+        b.BuildRet(this.EmitCallBoxedSetterI64(b, bSetter, obj, val));
+
+        b.PositionAtEnd(normBb);
         b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne,
             b.BuildAnd(fFlags, this.ctx.ConstInt(i32Ty, (ulong)FlagProperty, false), "pm"),
             this.ctx.ConstInt(i32Ty, 0UL, false), "isp"), propBb, dirBb);
@@ -798,6 +1262,20 @@ public partial class ReflectCodegen {
         nint fRec = b.BuildInBoundsGep2(this.fieldRecTy, fArr, gi, "fr");
         nint fKind = b.BuildLoad2(i32Ty, b.BuildStructGep2(this.fieldRecTy, fRec, 4U, "fk.p"), "fk");
         nint fFlags = b.BuildLoad2(i32Ty, b.BuildStructGep2(this.fieldRecTy, fRec, 5U, "ff.p"), "ff");
+        nint boxBb = this.mod.AppendBasicBlock(this.fnSetFieldF64, "box");
+        nint normBb = this.mod.AppendBasicBlock(this.fnSetFieldF64, "norm");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne,
+            b.BuildAnd(fFlags, this.ctx.ConstInt(i32Ty, (ulong)FlagBoxedAccessor, false), "bm"),
+            this.ctx.ConstInt(i32Ty, 0UL, false), "isb"), boxBb, normBb);
+
+        b.PositionAtEnd(boxBb);
+        nint bSetter = b.BuildLoad2(ptrTy, b.BuildStructGep2(this.fieldRecTy, fRec, 7U, "bst.p"), "bst");
+        nint callBs = this.mod.AppendBasicBlock(this.fnSetFieldF64, "call.bs");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne, bSetter, nullPtr, "hbs"), callBs, retF);
+        b.PositionAtEnd(callBs);
+        b.BuildRet(this.EmitCallBoxedSetterF64(b, bSetter, obj, val));
+
+        b.PositionAtEnd(normBb);
         b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne,
             b.BuildAnd(fFlags, this.ctx.ConstInt(i32Ty, (ulong)FlagProperty, false), "pm"),
             this.ctx.ConstInt(i32Ty, 0UL, false), "isp"), propBb, dirBb);
@@ -880,6 +1358,23 @@ public partial class ReflectCodegen {
         nint[] gi = new nint[1]; gi[0] = b.BuildSExt(idx, i64Ty, "i64");
         nint fRec = b.BuildInBoundsGep2(this.fieldRecTy, fArr, gi, "fr");
         nint fFlags = b.BuildLoad2(i32Ty, b.BuildStructGep2(this.fieldRecTy, fRec, 5U, "ff.p"), "ff");
+        nint boxBb = this.mod.AppendBasicBlock(this.fnSetFieldPtr, "box");
+        nint normBb = this.mod.AppendBasicBlock(this.fnSetFieldPtr, "norm");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne,
+            b.BuildAnd(fFlags, this.ctx.ConstInt(i32Ty, (ulong)FlagBoxedAccessor, false), "bm"),
+            this.ctx.ConstInt(i32Ty, 0UL, false), "isb"), boxBb, normBb);
+
+        b.PositionAtEnd(boxBb);
+        nint bSetter = b.BuildLoad2(ptrTy, b.BuildStructGep2(this.fieldRecTy, fRec, 7U, "bst.p"), "bst");
+        nint callBs = this.mod.AppendBasicBlock(this.fnSetFieldPtr, "call.bs");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne, bSetter, nullPtr, "hbs"), callBs, retF);
+        b.PositionAtEnd(callBs);
+        nint[] bsP = new nint[2]; bsP[0] = ptrTy; bsP[1] = ptrTy;
+        nint bsTy = this.ctx.FunctionType(i8Ty, bsP, false);
+        nint[] bsA = new nint[2]; bsA[0] = obj; bsA[1] = val;
+        b.BuildRet(b.BuildCall2(bsTy, bSetter, bsA, "bs.ok"));
+
+        b.PositionAtEnd(normBb);
         b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne,
             b.BuildAnd(fFlags, this.ctx.ConstInt(i32Ty, (ulong)FlagProperty, false), "pm"),
             this.ctx.ConstInt(i32Ty, 0UL, false), "isp"), propBb, dirBb);
@@ -996,19 +1491,22 @@ public partial class ReflectCodegen {
         b.BuildRet(nullPtr);
     }
 
-    // ptr zan_refl_invoke(ptr typeRec, ptr obj, i32 midx, ptr argsBuf)
+    // ptr zan_refl_invoke(ptr typeRec, ptr obj, i32 midx, ptr argsBuf, ptr okOut)
     private void EmitInvokeHelper(LlvmBuilder b) {
         nint ptrTy = this.ctx.PtrType();
+        nint i8Ty = this.ctx.Int8Type();
         nint i32Ty = this.ctx.Int32Type();
         nint i64Ty = this.ctx.Int64Type();
         nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
 
-        nint[] p = new nint[4]; p[0] = ptrTy; p[1] = ptrTy; p[2] = i32Ty; p[3] = ptrTy;
+        nint[] p = new nint[5]; p[0] = ptrTy; p[1] = ptrTy; p[2] = i32Ty; p[3] = ptrTy; p[4] = ptrTy;
         this.tyInvoke = this.ctx.FunctionType(ptrTy, p, false);
         this.fnInvoke = this.mod.AddFunction("zan_refl_invoke", this.tyInvoke);
         this.mod.SetLinkage(this.fnInvoke, LlvmLinkage.Internal);
 
         nint entry = this.mod.AppendBasicBlock(this.fnInvoke, "entry");
+        nint initOk = this.mod.AppendBasicBlock(this.fnInvoke, "init.ok");
+        nint chkArg = this.mod.AppendBasicBlock(this.fnInvoke, "chk.arg");
         nint chk = this.mod.AppendBasicBlock(this.fnInvoke, "chk");
         nint doCall = this.mod.AppendBasicBlock(this.fnInvoke, "call");
         nint retN = this.mod.AppendBasicBlock(this.fnInvoke, "retn");
@@ -1018,6 +1516,14 @@ public partial class ReflectCodegen {
         nint obj = this.mod.GetParam(this.fnInvoke, 1U);
         nint midx = this.mod.GetParam(this.fnInvoke, 2U);
         nint argsBuf = this.mod.GetParam(this.fnInvoke, 3U);
+        nint okOut = this.mod.GetParam(this.fnInvoke, 4U);
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne, okOut, nullPtr, "hok"), initOk, chkArg);
+
+        b.PositionAtEnd(initOk);
+        b.BuildStore(this.ctx.ConstInt(i8Ty, 0UL, false), okOut);
+        b.BuildBr(chkArg);
+
+        b.PositionAtEnd(chkArg);
         b.BuildCondBr(b.BuildOr(
             b.BuildICmp(LlvmIntPredicate.Eq, tr, nullPtr, "t0"),
             b.BuildICmp(LlvmIntPredicate.Slt, midx, this.ctx.ConstInt(i32Ty, 0UL, false), "neg"), "bad"), retN, chk);
@@ -1036,9 +1542,9 @@ public partial class ReflectCodegen {
         b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne, thunk, nullPtr, "tnn"), doCall, retN);
 
         b.PositionAtEnd(doCall);
-        nint[] tP = new nint[2]; tP[0] = ptrTy; tP[1] = ptrTy;
+        nint[] tP = new nint[3]; tP[0] = ptrTy; tP[1] = ptrTy; tP[2] = ptrTy;
         nint tTy = this.ctx.FunctionType(ptrTy, tP, false);
-        nint[] tArgs = new nint[2]; tArgs[0] = obj; tArgs[1] = argsBuf;
+        nint[] tArgs = new nint[3]; tArgs[0] = obj; tArgs[1] = argsBuf; tArgs[2] = okOut;
         b.BuildRet(b.BuildCall2(tTy, thunk, tArgs, "res"));
 
         b.PositionAtEnd(retN);
@@ -1074,6 +1580,26 @@ public partial class ReflectCodegen {
         nint sr = b.BuildInBoundsGep2(this.sfieldRecTy, arr, gi, "sr");
         nint gPtr = b.BuildLoad2(ptrTy, b.BuildStructGep2(this.sfieldRecTy, sr, 1U, "gp.p"), "gp");
         nint kind = b.BuildLoad2(i32Ty, b.BuildStructGep2(this.sfieldRecTy, sr, 2U, "sk.p"), "sk");
+        nint flags = b.BuildLoad2(i32Ty, b.BuildStructGep2(this.sfieldRecTy, sr, 3U, "sf.p"), "sf");
+        nint boxBb = this.mod.AppendBasicBlock(this.fnGetSFieldI64, "box");
+        nint dirBb = this.mod.AppendBasicBlock(this.fnGetSFieldI64, "dir");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne,
+            b.BuildAnd(flags, this.ctx.ConstInt(i32Ty, (ulong)FlagBoxedAccessor, false), "bm"),
+            this.ctx.ConstInt(i32Ty, 0UL, false), "isb"), boxBb, dirBb);
+
+        b.PositionAtEnd(boxBb);
+        nint bGetter = b.BuildLoad2(ptrTy, b.BuildStructGep2(this.sfieldRecTy, sr, 6U, "bgt.p"), "bgt");
+        nint callBg = this.mod.AppendBasicBlock(this.fnGetSFieldI64, "call.bg");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne, bGetter, this.ctx.ConstPointerNull(ptrTy), "hbg"), callBg, retZ);
+        b.PositionAtEnd(callBg);
+        nint[] bgP = new nint[1]; bgP[0] = ptrTy;
+        nint bgTy = this.ctx.FunctionType(ptrTy, bgP, false);
+        nint[] bgA = new nint[1]; bgA[0] = this.ctx.ConstPointerNull(ptrTy);
+        nint bObj = b.BuildCall2(bgTy, bGetter, bgA, "b.obj");
+        nint[] ubA = new nint[2]; ubA[0] = bObj; ubA[1] = this.ctx.ConstInt(this.ctx.Int8Type(), 1UL, false);
+        b.BuildRet(b.BuildCall2(this.tyUnboxI64, this.fnUnboxI64, ubA, "b.i64"));
+
+        b.PositionAtEnd(dirBb);
         this.EmitReadScalarAsI64Switch(b, this.fnGetSFieldI64, gPtr, kind, retZ);
 
         b.PositionAtEnd(retZ);
@@ -1111,6 +1637,26 @@ public partial class ReflectCodegen {
         nint sr = b.BuildInBoundsGep2(this.sfieldRecTy, arr, gi, "sr");
         nint gPtr = b.BuildLoad2(ptrTy, b.BuildStructGep2(this.sfieldRecTy, sr, 1U, "gp.p"), "gp");
         nint kind = b.BuildLoad2(i32Ty, b.BuildStructGep2(this.sfieldRecTy, sr, 2U, "sk.p"), "sk");
+        nint flags = b.BuildLoad2(i32Ty, b.BuildStructGep2(this.sfieldRecTy, sr, 3U, "sf.p"), "sf");
+        nint boxBb = this.mod.AppendBasicBlock(this.fnGetSFieldF64, "box");
+        nint dirBb = this.mod.AppendBasicBlock(this.fnGetSFieldF64, "dir");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne,
+            b.BuildAnd(flags, this.ctx.ConstInt(i32Ty, (ulong)FlagBoxedAccessor, false), "bm"),
+            this.ctx.ConstInt(i32Ty, 0UL, false), "isb"), boxBb, dirBb);
+
+        b.PositionAtEnd(boxBb);
+        nint bGetter = b.BuildLoad2(ptrTy, b.BuildStructGep2(this.sfieldRecTy, sr, 6U, "bgt.p"), "bgt");
+        nint callBg = this.mod.AppendBasicBlock(this.fnGetSFieldF64, "call.bg");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne, bGetter, this.ctx.ConstPointerNull(ptrTy), "hbg"), callBg, retZ);
+        b.PositionAtEnd(callBg);
+        nint[] bgP = new nint[1]; bgP[0] = ptrTy;
+        nint bgTy = this.ctx.FunctionType(ptrTy, bgP, false);
+        nint[] bgA = new nint[1]; bgA[0] = this.ctx.ConstPointerNull(ptrTy);
+        nint bObj = b.BuildCall2(bgTy, bGetter, bgA, "b.obj");
+        nint[] ubA = new nint[2]; ubA[0] = bObj; ubA[1] = this.ctx.ConstInt(this.ctx.Int8Type(), 1UL, false);
+        b.BuildRet(b.BuildCall2(this.tyUnboxF64, this.fnUnboxF64, ubA, "b.f64"));
+
+        b.PositionAtEnd(dirBb);
         nint sw = b.BuildSwitch(kind, intBb, 2U);
         b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)FkF32, false), f32Bb);
         b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)FkF64, false), f64Bb);
@@ -1149,6 +1695,23 @@ public partial class ReflectCodegen {
         nint sr = b.BuildInBoundsGep2(this.sfieldRecTy, arr, gi, "sr");
         nint gPtr = b.BuildLoad2(ptrTy, b.BuildStructGep2(this.sfieldRecTy, sr, 1U, "gp.p"), "gp");
         nint flags = b.BuildLoad2(i32Ty, b.BuildStructGep2(this.sfieldRecTy, sr, 3U, "sf.p"), "sf");
+        nint boxBb = this.mod.AppendBasicBlock(this.fnGetSFieldPtr, "box");
+        nint dirBb = this.mod.AppendBasicBlock(this.fnGetSFieldPtr, "dir");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne,
+            b.BuildAnd(flags, this.ctx.ConstInt(i32Ty, (ulong)FlagBoxedAccessor, false), "bm"),
+            this.ctx.ConstInt(i32Ty, 0UL, false), "isb"), boxBb, dirBb);
+
+        b.PositionAtEnd(boxBb);
+        nint bGetter = b.BuildLoad2(ptrTy, b.BuildStructGep2(this.sfieldRecTy, sr, 6U, "bgt.p"), "bgt");
+        nint callBg = this.mod.AppendBasicBlock(this.fnGetSFieldPtr, "call.bg");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne, bGetter, nullPtr, "hbg"), callBg, retN);
+        b.PositionAtEnd(callBg);
+        nint[] bgP = new nint[1]; bgP[0] = ptrTy;
+        nint bgTy = this.ctx.FunctionType(ptrTy, bgP, false);
+        nint[] bgA = new nint[1]; bgA[0] = nullPtr;
+        b.BuildRet(b.BuildCall2(bgTy, bGetter, bgA, "b.obj"));
+
+        b.PositionAtEnd(dirBb);
         nint val = b.BuildLoad2(ptrTy, gPtr, "pv");
         nint isArr = b.BuildICmp(LlvmIntPredicate.Ne,
             b.BuildAnd(flags, this.ctx.ConstInt(i32Ty, (ulong)FlagArray, false), "am"),
@@ -1202,6 +1765,21 @@ public partial class ReflectCodegen {
         nint sr = b.BuildInBoundsGep2(this.sfieldRecTy, arr, gi, "sr");
         nint gPtr = b.BuildLoad2(ptrTy, b.BuildStructGep2(this.sfieldRecTy, sr, 1U, "gp.p"), "gp");
         nint kind = b.BuildLoad2(i32Ty, b.BuildStructGep2(this.sfieldRecTy, sr, 2U, "sk.p"), "sk");
+        nint flags = b.BuildLoad2(i32Ty, b.BuildStructGep2(this.sfieldRecTy, sr, 3U, "sf.p"), "sf");
+        nint boxBb = this.mod.AppendBasicBlock(this.fnSetSFieldI64, "box");
+        nint dirBb = this.mod.AppendBasicBlock(this.fnSetSFieldI64, "dir");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne,
+            b.BuildAnd(flags, this.ctx.ConstInt(i32Ty, (ulong)FlagBoxedAccessor, false), "bm"),
+            this.ctx.ConstInt(i32Ty, 0UL, false), "isb"), boxBb, dirBb);
+
+        b.PositionAtEnd(boxBb);
+        nint bSetter = b.BuildLoad2(ptrTy, b.BuildStructGep2(this.sfieldRecTy, sr, 7U, "bst.p"), "bst");
+        nint callBs = this.mod.AppendBasicBlock(this.fnSetSFieldI64, "call.bs");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne, bSetter, this.ctx.ConstPointerNull(ptrTy), "hbs"), callBs, retF);
+        b.PositionAtEnd(callBs);
+        b.BuildRet(this.EmitCallBoxedSetterI64(b, bSetter, this.ctx.ConstPointerNull(ptrTy), val));
+
+        b.PositionAtEnd(dirBb);
         this.EmitWriteScalarFromI64Switch(b, this.fnSetSFieldI64, gPtr, kind, val, retF);
 
         b.PositionAtEnd(retF);
@@ -1242,6 +1820,21 @@ public partial class ReflectCodegen {
         nint sr = b.BuildInBoundsGep2(this.sfieldRecTy, arr, gi, "sr");
         nint gPtr = b.BuildLoad2(ptrTy, b.BuildStructGep2(this.sfieldRecTy, sr, 1U, "gp.p"), "gp");
         nint kind = b.BuildLoad2(i32Ty, b.BuildStructGep2(this.sfieldRecTy, sr, 2U, "sk.p"), "sk");
+        nint flags = b.BuildLoad2(i32Ty, b.BuildStructGep2(this.sfieldRecTy, sr, 3U, "sf.p"), "sf");
+        nint boxBb = this.mod.AppendBasicBlock(this.fnSetSFieldF64, "box");
+        nint dirBb = this.mod.AppendBasicBlock(this.fnSetSFieldF64, "dir");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne,
+            b.BuildAnd(flags, this.ctx.ConstInt(i32Ty, (ulong)FlagBoxedAccessor, false), "bm"),
+            this.ctx.ConstInt(i32Ty, 0UL, false), "isb"), boxBb, dirBb);
+
+        b.PositionAtEnd(boxBb);
+        nint bSetter = b.BuildLoad2(ptrTy, b.BuildStructGep2(this.sfieldRecTy, sr, 7U, "bst.p"), "bst");
+        nint callBs = this.mod.AppendBasicBlock(this.fnSetSFieldF64, "call.bs");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne, bSetter, this.ctx.ConstPointerNull(ptrTy), "hbs"), callBs, retF);
+        b.PositionAtEnd(callBs);
+        b.BuildRet(this.EmitCallBoxedSetterF64(b, bSetter, this.ctx.ConstPointerNull(ptrTy), val));
+
+        b.PositionAtEnd(dirBb);
         nint sw = b.BuildSwitch(kind, intBb, 2U);
         b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)FkF32, false), f32Bb);
         b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)FkF64, false), f64Bb);
@@ -1285,6 +1878,23 @@ public partial class ReflectCodegen {
         nint sr = b.BuildInBoundsGep2(this.sfieldRecTy, arr, gi, "sr");
         nint gPtr = b.BuildLoad2(ptrTy, b.BuildStructGep2(this.sfieldRecTy, sr, 1U, "gp.p"), "gp");
         nint flags = b.BuildLoad2(i32Ty, b.BuildStructGep2(this.sfieldRecTy, sr, 3U, "sf.p"), "sf");
+        nint boxBb = this.mod.AppendBasicBlock(this.fnSetSFieldPtr, "box");
+        nint dirBb = this.mod.AppendBasicBlock(this.fnSetSFieldPtr, "dir");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne,
+            b.BuildAnd(flags, this.ctx.ConstInt(i32Ty, (ulong)FlagBoxedAccessor, false), "bm"),
+            this.ctx.ConstInt(i32Ty, 0UL, false), "isb"), boxBb, dirBb);
+
+        b.PositionAtEnd(boxBb);
+        nint bSetter = b.BuildLoad2(ptrTy, b.BuildStructGep2(this.sfieldRecTy, sr, 7U, "bst.p"), "bst");
+        nint callBs = this.mod.AppendBasicBlock(this.fnSetSFieldPtr, "call.bs");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne, bSetter, nullPtr, "hbs"), callBs, retF);
+        b.PositionAtEnd(callBs);
+        nint[] bsP = new nint[2]; bsP[0] = ptrTy; bsP[1] = ptrTy;
+        nint bsTy = this.ctx.FunctionType(i8Ty, bsP, false);
+        nint[] bsA = new nint[2]; bsA[0] = nullPtr; bsA[1] = val;
+        b.BuildRet(b.BuildCall2(bsTy, bSetter, bsA, "bs.ok"));
+
+        b.PositionAtEnd(dirBb);
         nint oldVal = b.BuildLoad2(ptrTy, gPtr, "old");
         nint isArr = b.BuildICmp(LlvmIntPredicate.Ne,
             b.BuildAnd(flags, this.ctx.ConstInt(i32Ty, (ulong)FlagArray, false), "am"),
