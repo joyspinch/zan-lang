@@ -21,6 +21,10 @@ public partial class MirCodegen {
     private nint fnDelReleaseTy;
     private nint fnOobCheckThrow;
     private nint fnOobCheckThrowTy;
+    private nint fnDivZeroCheckThrow;
+    private nint fnDivZeroCheckThrowTy;
+    private nint fnFp2IntOvfCheckThrow;
+    private nint fnFp2IntOvfCheckThrowTy;
     private nint mainArgcGlobal;
     private nint mainArgvGlobal;
 
@@ -43,6 +47,10 @@ public partial class MirCodegen {
         this.fnDelReleaseTy = 0;
         this.fnOobCheckThrow = 0;
         this.fnOobCheckThrowTy = 0;
+        this.fnDivZeroCheckThrow = 0;
+        this.fnDivZeroCheckThrowTy = 0;
+        this.fnFp2IntOvfCheckThrow = 0;
+        this.fnFp2IntOvfCheckThrowTy = 0;
         this.mainArgcGlobal = 0;
         this.mainArgvGlobal = 0;
     }
@@ -452,10 +460,10 @@ public partial class MirCodegen {
         this.builder.BuildCondBr(isNull, nreBb, iorBb);
 
         this.builder.PositionAtEnd(nreBb);
-        this.EmitThrowNamedBuiltinException("System.NullReferenceException");
+        this.EmitThrowNamedBuiltinException("System.NullReferenceException", "Object reference not set to an instance of an object.");
 
         this.builder.PositionAtEnd(iorBb);
-        this.EmitThrowNamedBuiltinException("System.IndexOutOfRangeException");
+        this.EmitThrowNamedBuiltinException("System.IndexOutOfRangeException", "array index out of bounds");
 
         this.builder.PositionAtEnd(retBb);
         nint guardTy = 0;
@@ -469,15 +477,22 @@ public partial class MirCodegen {
         return fn;
     }
 
-    private void EmitThrowNamedBuiltinException(string fullName) {
+    private nint AllocNamedBuiltinException(string fullName, string message) {
         int symId = 0;
+        int excBaseSym = 0;
         if (this.mir != null && this.mir.Symbols != null && this.mir.Interner != null) {
+            excBaseSym = this.mir.Symbols.LookupFullName(this.mir.Interner.Intern("System.Exception"));
             symId = this.mir.Symbols.LookupFullName(this.mir.Interner.Intern(fullName));
             if (symId <= 0) {
-                symId = this.mir.Symbols.LookupFullName(this.mir.Interner.Intern("System.Exception"));
+                symId = excBaseSym;
             }
         }
         int payloadSize = symId > 0 ? this.mapper.GetClassPayloadSize(0, symId) : 16;
+        if (excBaseSym > 0) {
+            int baseSz = this.mapper.GetClassPayloadSize(0, excBaseSym);
+            if (baseSz > payloadSize) { payloadSize = baseSz; }
+        }
+        if (payloadSize < 16) { payloadSize = 16; }
         uint siteId = symId > 0 ? (uint)(symId & 0x00FFFFFF) : 0U;
         if (siteId == 0U) { siteId = (uint)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimOther); }
         nint allocTy = 0;
@@ -486,15 +501,88 @@ public partial class MirCodegen {
         aArgs[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)(payloadSize > 0 ? payloadSize : 16), false);
         aArgs[1] = this.ctx.ConstInt(this.ctx.Int32Type(), (ulong)siteId, false);
         aArgs[2] = this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false);
-        nint excPtr = this.builder.BuildCall2(allocTy, allocFn, aArgs, "oob.exc");
+        nint excPtr = this.builder.BuildCall2(allocTy, allocFn, aArgs, "rt.exc");
         if (symId > 0 && this.vtables != null) {
             nint vt = this.vtables.GetClassVTableGlobal(symId);
             if (vt != 0) {
                 this.builder.BuildStore(vt, excPtr);
             }
         }
+        if (message != null && payloadSize >= 16) {
+            int msgOff = 8;
+            if (excBaseSym > 0 && this.mir.Symbols != null && this.mir.Interner != null) {
+                int msgSym = this.mir.Symbols.LookupMember(excBaseSym, this.mir.Interner.Intern("Message"));
+                if (msgSym > 0) {
+                    int off = this.mapper.GetFieldByteOffset(msgSym, 0);
+                    if (off >= 8 && off + 8 <= payloadSize) { msgOff = off; }
+                }
+            }
+            nint msgLit = this.mapper.EmitStringLiteralPtr(this.builder, message);
+            nint[] idx = new nint[1];
+            idx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)msgOff, false);
+            nint msgPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), excPtr, idx, "exc.msg.ptr");
+            this.builder.BuildStore(msgLit, msgPtr);
+        }
+        return excPtr;
+    }
+
+    private void EmitThrowNamedBuiltinException(string fullName, string message) {
+        nint excPtr = this.AllocNamedBuiltinException(fullName, message);
         this.eh.EmitSetPending(this.builder, excPtr);
         this.builder.BuildRetVoid();
+    }
+
+    private nint GetOrCreateZeroArgGuardThrowFn(string fnName, string excFullName, string excMsg, ref nint cachedFn, ref nint cachedTy) {
+        if (cachedFn != 0) { return cachedFn; }
+        nint savedBb = this.builder.GetInsertBlock();
+        nint[] parms = new nint[0];
+        cachedTy = this.ctx.FunctionType(this.ctx.VoidType(), parms, false);
+        nint fn = this.mod.AddFunction(fnName, cachedTy);
+        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        cachedFn = fn;
+
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint throwBb = this.mod.AppendBasicBlock(fn, "in.try");
+        nint retBb = this.mod.AppendBasicBlock(fn, "soft.ret");
+
+        this.builder.PositionAtEnd(entryBb);
+        nint inTry = this.eh.EmitCheckInTry(this.builder);
+        this.builder.BuildCondBr(inTry, throwBb, retBb);
+
+        this.builder.PositionAtEnd(throwBb);
+        this.EmitThrowNamedBuiltinException(excFullName, excMsg);
+
+        this.builder.PositionAtEnd(retBb);
+        this.builder.BuildRetVoid();
+
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+        return fn;
+    }
+
+    private void CallDivZeroCheckThrow() {
+        nint fn = this.GetOrCreateZeroArgGuardThrowFn(
+            "zan_rt_div_zero_check_throw",
+            "System.DivideByZeroException",
+            "division by zero",
+            ref this.fnDivZeroCheckThrow,
+            ref this.fnDivZeroCheckThrowTy
+        );
+        nint[] args = new nint[0];
+        this.builder.BuildCall2(this.fnDivZeroCheckThrowTy, fn, args, "");
+        this.EmitPostCallEhCheck();
+    }
+
+    private void CallFp2IntOvfCheckThrow() {
+        nint fn = this.GetOrCreateZeroArgGuardThrowFn(
+            "zan_rt_fp2int_ovf_check_throw",
+            "System.OverflowException",
+            "Arithmetic operation resulted in an overflow.",
+            ref this.fnFp2IntOvfCheckThrow,
+            ref this.fnFp2IntOvfCheckThrowTy
+        );
+        nint[] args = new nint[0];
+        this.builder.BuildCall2(this.fnFp2IntOvfCheckThrowTy, fn, args, "");
+        this.EmitPostCallEhCheck();
     }
 
     private void EmitNewMultiDimArray(MirInst inst) {

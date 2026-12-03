@@ -1140,7 +1140,25 @@ public partial class MirCodegen {
         }
 
         nint zero = this.ctx.ConstInt(ty, 0UL, false);
-        nint isBad = this.builder.BuildICmp(LlvmIntPredicate.Eq, rhs, zero, "div.z");
+        nint isZero = this.builder.BuildICmp(LlvmIntPredicate.Eq, rhs, zero, "div.z");
+
+        nint zeroBb = this.mod.AppendBasicBlock(this.curLlvmFn, "div.zero");
+        nint nonZeroBb = this.mod.AppendBasicBlock(this.curLlvmFn, "div.nz");
+        nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "div.done");
+        this.builder.BuildCondBr(isZero, zeroBb, nonZeroBb);
+
+        // Zero divisor path: inside `try`, throw DivideByZeroException via outline helper; outside `try`, soft-return 0.
+        this.builder.PositionAtEnd(zeroBb);
+        if (this.curEhTlsPtr != 0) {
+            this.CallDivZeroCheckThrow();
+        }
+        nint zeroSoftBb = this.builder.GetInsertBlock();
+        this.builder.BuildBr(doneBb);
+
+        // Non-zero path: guard signed MIN / -1 (returns 0 without trapping), then execute div/rem.
+        this.builder.PositionAtEnd(nonZeroBb);
+        nint okBb = nonZeroBb;
+        nint ovfBb = 0;
         if (!isUnsigned) {
             int bits = this.mapper.GetIntBitWidth(typeId);
             ulong minBits = bits >= 64 ? 0x8000000000000000UL : (1UL << (bits - 1));
@@ -1149,18 +1167,16 @@ public partial class MirCodegen {
             nint isMin = this.builder.BuildICmp(LlvmIntPredicate.Eq, lhs, minVal, "div.min");
             nint isM1 = this.builder.BuildICmp(LlvmIntPredicate.Eq, rhs, negOne, "div.m1");
             nint isOvf = this.builder.BuildAnd(isMin, isM1, "div.ovf");
-            isBad = this.builder.BuildOr(isBad, isOvf, "div.bad");
+            ovfBb = this.mod.AppendBasicBlock(this.curLlvmFn, "div.minovf");
+            okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "div.ok");
+            this.builder.BuildCondBr(isOvf, ovfBb, okBb);
+
+            this.builder.PositionAtEnd(ovfBb);
+            this.builder.BuildBr(doneBb);
+
+            this.builder.PositionAtEnd(okBb);
         }
 
-        nint badBb = this.mod.AppendBasicBlock(this.curLlvmFn, "div.zero");
-        nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "div.ok");
-        nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "div.done");
-        this.builder.BuildCondBr(isBad, badBb, okBb);
-
-        this.builder.PositionAtEnd(badBb);
-        this.builder.BuildBr(doneBb);
-
-        this.builder.PositionAtEnd(okBb);
         nint q = 0;
         if (op == TokenKind.Slash) {
             q = isUnsigned ? this.builder.BuildUDiv(lhs, rhs, "udiv") : this.builder.BuildSDiv(lhs, rhs, "sdiv");
@@ -1171,11 +1187,79 @@ public partial class MirCodegen {
 
         this.builder.PositionAtEnd(doneBb);
         nint phi = this.builder.BuildPhi(ty, "div.res");
-        nint[] vals = new nint[2];
-        nint[] bbs = new nint[2];
-        vals[0] = zero; bbs[0] = badBb;
-        vals[1] = q; bbs[1] = okBb;
-        this.builder.AddIncoming(phi, vals, bbs);
+        if (ovfBb != 0) {
+            nint[] vals = new nint[3];
+            nint[] bbs = new nint[3];
+            vals[0] = zero; bbs[0] = zeroSoftBb;
+            vals[1] = zero; bbs[1] = ovfBb;
+            vals[2] = q; bbs[2] = okBb;
+            this.builder.AddIncoming(phi, vals, bbs);
+        } else {
+            nint[] vals = new nint[2];
+            nint[] bbs = new nint[2];
+            vals[0] = zero; bbs[0] = zeroSoftBb;
+            vals[1] = q; bbs[1] = okBb;
+            this.builder.AddIncoming(phi, vals, bbs);
+        }
         return phi;
+    }
+
+    // ---- Safe Saturating Float-to-Int Cast (throws OverflowException inside try) ----
+
+    private nint EmitSafeFloatToInt(nint val, int srcTypeId, int dstTypeId) {
+        nint srcLl = this.mapper.MapType(srcTypeId);
+        nint dstLl = this.mapper.MapType(dstTypeId);
+        bool isSigned = this.mapper.IsSignedIntType(dstTypeId);
+
+        nint[] ov = new nint[2];
+        ov[0] = dstLl;
+        ov[1] = srcLl;
+        nint satFnTy = 0;
+        nint satFn = this.mod.GetIntrinsic(isSigned ? "llvm.fptosi.sat" : "llvm.fptoui.sat", ov, out satFnTy);
+        nint[] satArgs = new nint[1];
+        satArgs[0] = val;
+        nint satRes = this.builder.BuildCall2(satFnTy, satFn, satArgs, "fp2i.sat");
+
+        if (this.curLlvmFn == 0 || this.curEhTlsPtr == 0) {
+            return satRes;
+        }
+
+        // Compare in f64 so bounds are exact for all integer widths (i8..i64/u8..u64).
+        nint f64Ty = this.ctx.DoubleType();
+        nint dv = srcLl == f64Ty ? val : this.builder.BuildFPExt(val, f64Ty, "fp2i.d");
+        int bits = this.mapper.GetIntBitWidth(dstTypeId);
+        nint loOk = 0;
+        nint hiOk = 0;
+        if (isSigned) {
+            if (bits <= 8) {
+                loOk = this.builder.BuildFCmp(LlvmRealPredicate.Ogt, dv, this.ctx.ConstReal(f64Ty, -129.0), "fp2i.lo");
+                hiOk = this.builder.BuildFCmp(LlvmRealPredicate.Olt, dv, this.ctx.ConstReal(f64Ty, 128.0), "fp2i.hi");
+            } else if (bits <= 16) {
+                loOk = this.builder.BuildFCmp(LlvmRealPredicate.Ogt, dv, this.ctx.ConstReal(f64Ty, -32769.0), "fp2i.lo");
+                hiOk = this.builder.BuildFCmp(LlvmRealPredicate.Olt, dv, this.ctx.ConstReal(f64Ty, 32768.0), "fp2i.hi");
+            } else if (bits <= 32) {
+                loOk = this.builder.BuildFCmp(LlvmRealPredicate.Ogt, dv, this.ctx.ConstReal(f64Ty, -2147483649.0), "fp2i.lo");
+                hiOk = this.builder.BuildFCmp(LlvmRealPredicate.Olt, dv, this.ctx.ConstReal(f64Ty, 2147483648.0), "fp2i.hi");
+            } else {
+                loOk = this.builder.BuildFCmp(LlvmRealPredicate.Oge, dv, this.ctx.ConstReal(f64Ty, -9223372036854775808.0), "fp2i.lo");
+                hiOk = this.builder.BuildFCmp(LlvmRealPredicate.Olt, dv, this.ctx.ConstReal(f64Ty, 9223372036854775808.0), "fp2i.hi");
+            }
+        } else {
+            double hiBound = bits <= 8 ? 256.0 : (bits <= 16 ? 65536.0 : (bits <= 32 ? 4294967296.0 : 18446744073709551616.0));
+            loOk = this.builder.BuildFCmp(LlvmRealPredicate.Ogt, dv, this.ctx.ConstReal(f64Ty, -1.0), "fp2i.lo");
+            hiOk = this.builder.BuildFCmp(LlvmRealPredicate.Olt, dv, this.ctx.ConstReal(f64Ty, hiBound), "fp2i.hi");
+        }
+        nint inRange = this.builder.BuildAnd(loOk, hiOk, "fp2i.ok");
+
+        nint ovfBb = this.mod.AppendBasicBlock(this.curLlvmFn, "fp2i.ovf");
+        nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "fp2i.done");
+        this.builder.BuildCondBr(inRange, doneBb, ovfBb);
+
+        this.builder.PositionAtEnd(ovfBb);
+        this.CallFp2IntOvfCheckThrow();
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(doneBb);
+        return satRes;
     }
 }

@@ -53,6 +53,7 @@ public partial class MirCodegen {
 
     private List<FuncDeclInfo> funcDecls;
     private Dictionary<int, nint> staticGlobals;
+    private Dictionary<string, nint> genericStaticGlobals;
 
     // Active function lowering state.
     private MirFunc curFunc;
@@ -80,6 +81,7 @@ public partial class MirCodegen {
         this.reflectCg = null;
         this.funcDecls = new List<FuncDeclInfo>();
         this.staticGlobals = new Dictionary<int, nint>();
+        this.genericStaticGlobals = new Dictionary<string, nint>();
         this.structArrRelFns = new Dictionary<int, nint>();
         this.nestedArrRelFns = new Dictionary<int, nint>();
         this.dtorTableGlobal = 0;
@@ -357,6 +359,25 @@ public partial class MirCodegen {
         this.mod.SetInitializer(glob, initConst != 0 ? initConst : this.ctx.ConstNull(llTy));
         this.mod.SetLinkage(glob, LlvmLinkage.Internal);
         this.staticGlobals[fieldSymId] = glob;
+        return glob;
+    }
+
+    private nint GetOrCreateGenericStaticGlobal(int specId, int fieldSymId, int typeId) {
+        string key = Convert.ToString(specId) + ":" + Convert.ToString(fieldSymId);
+        nint existing = 0;
+        if (this.genericStaticGlobals.TryGetValue(key, out existing)) {
+            return existing;
+        }
+        nint llTy = this.mapper.MapType(typeId);
+        if (llTy == this.ctx.VoidType()) {
+            llTy = this.ctx.Int8Type();
+        }
+        string gName = "zan_spec_static_" + Convert.ToString(specId) + "_" + Convert.ToString(fieldSymId);
+        nint glob = this.mod.AddGlobal(llTy, gName);
+        nint initConst = this.TryEvalStaticGlobalConstInit(fieldSymId, typeId, llTy);
+        this.mod.SetInitializer(glob, initConst != 0 ? initConst : this.ctx.ConstNull(llTy));
+        this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+        this.genericStaticGlobals[key] = glob;
         return glob;
     }
 
@@ -1103,6 +1124,9 @@ public partial class MirCodegen {
 
     private nint ComputeFieldPtr(int baseLocal, int fieldSymId, int fieldIdx, int flags, int fieldTypeId) {
         if ((flags & MirInstFlags.StaticField()) != 0) {
+            if ((flags & MirInstFlags.GenericSpecObj()) != 0 && fieldIdx > 0) {
+                return this.GetOrCreateGenericStaticGlobal(fieldIdx, fieldSymId, fieldTypeId);
+            }
             return this.GetOrCreateStaticGlobal(fieldSymId, fieldTypeId);
         }
 
@@ -1350,13 +1374,22 @@ public partial class MirCodegen {
                 case TokenKind.Amp: res = this.builder.BuildAnd(lhs, rhs, "and"); break;
                 case TokenKind.Pipe: res = this.builder.BuildOr(lhs, rhs, "or"); break;
                 case TokenKind.Caret: res = this.builder.BuildXor(lhs, rhs, "xor"); break;
-                case TokenKind.LessLess: res = this.builder.BuildShl(lhs, rhs, "shl"); break;
+                case TokenKind.LessLess:
                 case TokenKind.GreaterGreater:
-                    res = isUnsigned ? this.builder.BuildLShr(lhs, rhs, "lshr") : this.builder.BuildAShr(lhs, rhs, "ashr");
+                case TokenKind.GreaterGreaterGreater: {
+                    int sBits = this.mapper.GetIntBitWidth(inst.TypeId);
+                    ulong sMask = sBits > 0 ? (ulong)(sBits - 1) : 63UL;
+                    nint sTy = this.mapper.MapType(inst.TypeId);
+                    nint maskedRhs = this.builder.BuildAnd(rhs, this.ctx.ConstInt(sTy, sMask, false), "sh.mask");
+                    if (inst.TokenOp == TokenKind.LessLess) {
+                        res = this.builder.BuildShl(lhs, maskedRhs, "shl");
+                    } else if (inst.TokenOp == TokenKind.GreaterGreaterGreater || isUnsigned) {
+                        res = this.builder.BuildLShr(lhs, maskedRhs, "lshr");
+                    } else {
+                        res = this.builder.BuildAShr(lhs, maskedRhs, "ashr");
+                    }
                     break;
-                case TokenKind.GreaterGreaterGreater:
-                    res = this.builder.BuildLShr(lhs, rhs, "ushr");
-                    break;
+                }
                 default: res = lhs; break;
             }
         }
@@ -2248,7 +2281,7 @@ public partial class MirCodegen {
             return;
         }
 
-        if (this.mapper.IsFloatType(argTid) && isLine) {
+        if (argTi.Kind == TypeKind.F64 && isLine) {
             nint dVal = this.CoerceValue(val, argTid, this.mir.Types.TypeF64);
             nint fnTy = 0;
             nint fnVal = this.rt.GetIoPrintlnF64(out fnTy);
@@ -2695,6 +2728,13 @@ public partial class MirCodegen {
                 return this.builder.BuildCall2(fnTy, fnVal, args, "b2s");
             }
             if (srcFloat) {
+                if (srcTi.Kind == TypeKind.F32) {
+                    nint f32FnTy = 0;
+                    nint f32FnVal = this.rt.GetStrFromF32(out f32FnTy);
+                    nint[] f32Args = new nint[1];
+                    f32Args[0] = val;
+                    return this.builder.BuildCall2(f32FnTy, f32FnVal, f32Args, "f32s");
+                }
                 nint dVal = this.CoerceValue(val, srcTypeId, this.mir.Types.TypeF64);
                 nint fnTy = 0;
                 nint fnVal = this.rt.GetStrFromF64(out fnTy);
@@ -2800,10 +2840,7 @@ public partial class MirCodegen {
         }
 
         if (srcFloat && dstInt) {
-            if (this.mapper.IsSignedIntType(dstTypeId)) {
-                return this.builder.BuildFPToSI(val, dstLl, "fptosi");
-            }
-            return this.builder.BuildFPToUI(val, dstLl, "fptoui");
+            return this.EmitSafeFloatToInt(val, srcTypeId, dstTypeId);
         }
 
         if (srcPtr && dstInt) {

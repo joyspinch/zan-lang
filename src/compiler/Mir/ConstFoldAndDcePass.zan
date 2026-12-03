@@ -15,14 +15,14 @@ public class ConstFoldAndDcePass {
         for (int i = 0; i < mod.Funcs.Count; i = i + 1) {
             MirFunc fn = mod.Funcs[i];
             if (fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
-            stats.ConstsFolded = stats.ConstsFolded + ConstFoldAndDcePass.FoldFunc(fn);
+            stats.ConstsFolded = stats.ConstsFolded + ConstFoldAndDcePass.FoldFunc(fn, mod.Types);
             stats.BlocksPruned = stats.BlocksPruned + ConstFoldAndDcePass.PruneUnreachableBlocks(fn);
             stats.DeadInstsRemoved = stats.DeadInstsRemoved + ConstFoldAndDcePass.EliminateDeadInsts(fn);
         }
         return stats;
     }
 
-    private static int FoldFunc(MirFunc fn) {
+    private static int FoldFunc(MirFunc fn, TypeInterner types) {
         int folded = 0;
         int nLocals = fn.Locals.Count;
         int[] defCount = MirCfgUtil.CountDefs(fn);
@@ -51,7 +51,10 @@ public class ConstFoldAndDcePass {
                 if (d < 0 || d >= nLocals || defCount[d] != 1 || addrTaken[d]) { continue; }
                 if (inst.Op == MirOp.ConstInt) { globalKind[d] = 1; globalInt[d] = inst.IntVal; }
                 else if (inst.Op == MirOp.ConstBool) { globalKind[d] = 2; globalInt[d] = inst.IntVal; }
-                else if (inst.Op == MirOp.ConstFloat) { globalKind[d] = 3; globalFloat[d] = inst.FloatVal; }
+                else if (inst.Op == MirOp.ConstFloat) {
+                    globalKind[d] = 3;
+                    globalFloat[d] = (types != null && inst.TypeId == types.TypeF32) ? (double)(float)inst.FloatVal : inst.FloatVal;
+                }
                 else if (inst.Op == MirOp.ConstNull) { globalKind[d] = 4; }
             }
         }
@@ -76,7 +79,8 @@ public class ConstFoldAndDcePass {
                 } else if (inst.Op == MirOp.ConstBool && dst >= 0 && !addrTaken[dst]) {
                     cKind[dst] = 2; cInt[dst] = inst.IntVal;
                 } else if (inst.Op == MirOp.ConstFloat && dst >= 0 && !addrTaken[dst]) {
-                    cKind[dst] = 3; cFloat[dst] = inst.FloatVal;
+                    cKind[dst] = 3;
+                    cFloat[dst] = (types != null && inst.TypeId == types.TypeF32) ? (double)(float)inst.FloatVal : inst.FloatVal;
                 } else if (inst.Op == MirOp.ConstNull && dst >= 0 && !addrTaken[dst]) {
                     cKind[dst] = 4;
                 } else if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) && dst >= 0 && inst.SrcA >= 0) {
@@ -102,13 +106,13 @@ public class ConstFoldAndDcePass {
                         cKind[dst] = 0;
                     }
                 } else if (inst.Op == MirOp.Unary && dst >= 0 && inst.SrcA >= 0) {
-                    if (ConstFoldAndDcePass.TryFoldUnary(blk, i, inst, cKind, cInt, cFloat, addrTaken)) {
+                    if (ConstFoldAndDcePass.TryFoldUnary(blk, i, inst, cKind, cInt, cFloat, addrTaken, types)) {
                         folded = folded + 1;
                     } else {
                         cKind[dst] = 0;
                     }
                 } else if (inst.Op == MirOp.Binary && dst >= 0 && inst.SrcA >= 0 && inst.SrcB >= 0) {
-                    if (ConstFoldAndDcePass.TryFoldBinary(blk, i, inst, cKind, cInt, cFloat, addrTaken)) {
+                    if (ConstFoldAndDcePass.TryFoldBinary(blk, i, inst, cKind, cInt, cFloat, addrTaken, types)) {
                         folded = folded + 1;
                     } else {
                         cKind[dst] = 0;
@@ -136,7 +140,7 @@ public class ConstFoldAndDcePass {
         return folded;
     }
 
-    private static bool TryFoldUnary(MirBlock blk, int idx, MirInst inst, int[] cKind, long[] cInt, double[] cFloat, bool[] addrTaken) {
+    private static bool TryFoldUnary(MirBlock blk, int idx, MirInst inst, int[] cKind, long[] cInt, double[] cFloat, bool[] addrTaken, TypeInterner types) {
         int dst = inst.DstLocal;
         int ak = cKind[inst.SrcA];
         if (ak == 1) {
@@ -158,9 +162,10 @@ public class ConstFoldAndDcePass {
         }
         if (ak == 3) {
             double v = cFloat[inst.SrcA];
+            bool isF32 = types != null && inst.TypeId == types.TypeF32;
             double r = v;
-            if (inst.TokenOp == TokenKind.Minus) { r = -v; }
-            else if (inst.TokenOp == TokenKind.Plus) { r = v; }
+            if (inst.TokenOp == TokenKind.Minus) { r = isF32 ? (double)(-(float)v) : -v; }
+            else if (inst.TokenOp == TokenKind.Plus) { r = isF32 ? (double)(float)v : v; }
             else { return false; }
             blk.Insts[idx] = MirInst.MakeConstFloat(dst, inst.TypeId, r, inst.Span);
             if (!addrTaken[dst]) { cKind[dst] = 3; cFloat[dst] = r; }
@@ -169,7 +174,7 @@ public class ConstFoldAndDcePass {
         return false;
     }
 
-    private static bool TryFoldBinary(MirBlock blk, int idx, MirInst inst, int[] cKind, long[] cInt, double[] cFloat, bool[] addrTaken) {
+    private static bool TryFoldBinary(MirBlock blk, int idx, MirInst inst, int[] cKind, long[] cInt, double[] cFloat, bool[] addrTaken, TypeInterner types) {
         int dst = inst.DstLocal;
         int ak = cKind[inst.SrcA];
         int bk = cKind[inst.SrcB];
@@ -178,6 +183,10 @@ public class ConstFoldAndDcePass {
             long a = cInt[inst.SrcA];
             long b = cInt[inst.SrcB];
             long r = 0L;
+            bool is64 = types != null && (inst.TypeId == types.TypeI64 || inst.TypeId == types.TypeU64 ||
+                                          inst.TypeId == types.TypeNInt || inst.TypeId == types.TypeNUInt);
+            bool isUns = (inst.Flags & MirInstFlags.UnsignedOp()) != 0 ||
+                         (types != null && types.IsUnsigned(inst.TypeId));
             switch (inst.TokenOp) {
                 case TokenKind.Plus: r = a + b; break;
                 case TokenKind.Minus: r = a - b; break;
@@ -193,8 +202,17 @@ public class ConstFoldAndDcePass {
                 case TokenKind.Amp: r = a & b; break;
                 case TokenKind.Pipe: r = a | b; break;
                 case TokenKind.Caret: r = a ^ b; break;
-                case TokenKind.LessLess: r = a << (int)b; break;
-                case TokenKind.GreaterGreater: r = a >> (int)b; break;
+                case TokenKind.LessLess:
+                    if (is64) { r = a << ((int)b & 63); }
+                    else { r = (long)((int)a << ((int)b & 31)); }
+                    break;
+                case TokenKind.GreaterGreater:
+                    if (is64) {
+                        r = isUns ? (long)((ulong)a >> ((int)b & 63)) : (a >> ((int)b & 63));
+                    } else {
+                        r = isUns ? (long)((uint)a >> ((int)b & 31)) : (long)((int)a >> ((int)b & 31));
+                    }
+                    break;
                 default: return false;
             }
             blk.Insts[idx] = MirInst.MakeConstInt(dst, inst.TypeId, r, inst.Span);
@@ -205,16 +223,34 @@ public class ConstFoldAndDcePass {
         if (ak == 3 && bk == 3) {
             double a = cFloat[inst.SrcA];
             double b = cFloat[inst.SrcB];
+            bool isF32 = types != null && inst.TypeId == types.TypeF32;
             double r = 0.0;
-            switch (inst.TokenOp) {
-                case TokenKind.Plus: r = a + b; break;
-                case TokenKind.Minus: r = a - b; break;
-                case TokenKind.Star: r = a * b; break;
-                case TokenKind.Slash:
-                    if (b == 0.0) { return false; }
-                    r = a / b;
-                    break;
-                default: return false;
+            if (isF32) {
+                float fa = (float)a;
+                float fb = (float)b;
+                float fr = 0.0f;
+                switch (inst.TokenOp) {
+                    case TokenKind.Plus: fr = fa + fb; break;
+                    case TokenKind.Minus: fr = fa - fb; break;
+                    case TokenKind.Star: fr = fa * fb; break;
+                    case TokenKind.Slash:
+                        if (fb == 0.0f) { return false; }
+                        fr = fa / fb;
+                        break;
+                    default: return false;
+                }
+                r = (double)fr;
+            } else {
+                switch (inst.TokenOp) {
+                    case TokenKind.Plus: r = a + b; break;
+                    case TokenKind.Minus: r = a - b; break;
+                    case TokenKind.Star: r = a * b; break;
+                    case TokenKind.Slash:
+                        if (b == 0.0) { return false; }
+                        r = a / b;
+                        break;
+                    default: return false;
+                }
             }
             blk.Insts[idx] = MirInst.MakeConstFloat(dst, inst.TypeId, r, inst.Span);
             if (!addrTaken[dst]) { cKind[dst] = 3; cFloat[dst] = r; }
