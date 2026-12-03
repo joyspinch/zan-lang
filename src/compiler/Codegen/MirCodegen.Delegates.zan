@@ -19,6 +19,8 @@ public partial class MirCodegen {
     private nint fnDelRetainTy;
     private nint fnDelRelease;
     private nint fnDelReleaseTy;
+    private nint fnDelEq;
+    private nint fnDelEqTy;
     private nint fnOobCheckThrow;
     private nint fnOobCheckThrowTy;
     private nint fnDivZeroCheckThrow;
@@ -45,6 +47,8 @@ public partial class MirCodegen {
         this.fnDelRetainTy = 0;
         this.fnDelRelease = 0;
         this.fnDelReleaseTy = 0;
+        this.fnDelEq = 0;
+        this.fnDelEqTy = 0;
         this.fnOobCheckThrow = 0;
         this.fnOobCheckThrowTy = 0;
         this.fnDivZeroCheckThrow = 0;
@@ -222,6 +226,85 @@ public partial class MirCodegen {
         this.builder.BuildCall2(this.fnDelReleaseTy, fn, args, "");
     }
 
+    private nint EnsureDelegateEqFn() {
+        if (this.fnDelEq != 0) { return this.fnDelEq; }
+        nint savedBb = this.builder.GetInsertBlock();
+        nint ptrTy = this.ctx.PtrType();
+        nint i8Ty = this.ctx.Int8Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint[] parms = new nint[2];
+        parms[0] = ptrTy;
+        parms[1] = ptrTy;
+        this.fnDelEqTy = this.ctx.FunctionType(i8Ty, parms, false);
+
+        string fnName = "zan_cg_delegate_eq";
+        nint existing = this.mod.GetNamedFunction(fnName);
+        if (existing != 0) {
+            this.fnDelEq = existing;
+            return existing;
+        }
+        nint fn = this.mod.AddFunction(fnName, this.fnDelEqTy);
+        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.fnDelEq = fn;
+
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint checkClsBb = this.mod.AppendBasicBlock(fn, "chk.cls");
+        nint cmpClsBb = this.mod.AppendBasicBlock(fn, "cmp.cls");
+        nint cmpEnvBb = this.mod.AppendBasicBlock(fn, "cmp.env");
+        nint retTrueBb = this.mod.AppendBasicBlock(fn, "ret.true");
+        nint retFalseBb = this.mod.AppendBasicBlock(fn, "ret.false");
+
+        this.builder.PositionAtEnd(entryBb);
+        nint a = this.mod.GetParam(fn, 0U);
+        nint b = this.mod.GetParam(fn, 1U);
+        nint samePtr = this.builder.BuildICmp(LlvmIntPredicate.Eq, a, b, "deq.same");
+        this.builder.BuildCondBr(samePtr, retTrueBb, checkClsBb);
+
+        this.builder.PositionAtEnd(checkClsBb);
+        nint aBits = this.builder.BuildPtrToInt(a, i64Ty, "deq.ab");
+        nint bBits = this.builder.BuildPtrToInt(b, i64Ty, "deq.bb");
+        nint bothClsBits = this.builder.BuildAnd(this.builder.BuildAnd(aBits, bBits, "deq.ab.and"), this.ctx.ConstInt(i64Ty, 1UL, false), "deq.tag");
+        nint bothCls = this.builder.BuildICmp(LlvmIntPredicate.Ne, bothClsBits, this.ctx.ConstInt(i64Ty, 0UL, false), "deq.both");
+        this.builder.BuildCondBr(bothCls, cmpClsBb, retFalseBb);
+
+        this.builder.PositionAtEnd(cmpClsBb);
+        nint mask = this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFFEUL, true);
+        nint envA = this.builder.BuildIntToPtr(this.builder.BuildAnd(aBits, mask, "deq.ea.b"), ptrTy, "deq.ea");
+        nint envB = this.builder.BuildIntToPtr(this.builder.BuildAnd(bBits, mask, "deq.eb.b"), ptrTy, "deq.eb");
+        nint fnA = this.builder.BuildLoad2(ptrTy, envA, "deq.fna");
+        nint fnB = this.builder.BuildLoad2(ptrTy, envB, "deq.fnb");
+        nint sameFn = this.builder.BuildICmp(LlvmIntPredicate.Eq, fnA, fnB, "deq.sfn");
+        this.builder.BuildCondBr(sameFn, cmpEnvBb, retFalseBb);
+
+        this.builder.PositionAtEnd(cmpEnvBb);
+        nint[] off8 = new nint[1];
+        off8[0] = this.ctx.ConstInt(i64Ty, 8UL, false);
+        nint rA = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, envA, off8, "deq.ra.p"), "deq.ra");
+        nint rB = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, envB, off8, "deq.rb.p"), "deq.rb");
+        nint sameRecv = this.builder.BuildICmp(LlvmIntPredicate.Eq, rA, rB, "deq.sr");
+        this.builder.BuildCondBr(sameRecv, retTrueBb, retFalseBb);
+
+        this.builder.PositionAtEnd(retTrueBb);
+        this.builder.BuildRet(this.ctx.ConstInt(i8Ty, 1UL, false));
+
+        this.builder.PositionAtEnd(retFalseBb);
+        this.builder.BuildRet(this.ctx.ConstInt(i8Ty, 0UL, false));
+
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+        return fn;
+    }
+
+    private nint EmitDelegateEq(nint lhs, nint rhs, bool negate) {
+        nint fn = this.EnsureDelegateEqFn();
+        nint[] args = new nint[2];
+        args[0] = lhs;
+        args[1] = rhs;
+        nint eq8 = this.builder.BuildCall2(this.fnDelEqTy, fn, args, "del.eq");
+        if (!negate) { return eq8; }
+        nint isZero = this.builder.BuildICmp(LlvmIntPredicate.Eq, eq8, this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false), "del.ne");
+        return this.builder.BuildZExt(isZero, this.ctx.Int8Type(), "del.ne.i8");
+    }
+
     private void EmitMakeClosureTagged(MirInst inst) {
         MirClosureInfo ci = this.mir.GetClosure(inst.FieldIdx);
         if (ci == null) { return; }
@@ -241,7 +324,8 @@ public partial class MirCodegen {
         nint allocTy = 0;
         nint allocFn = this.rt.GetArcAlloc(out allocTy);
         nint[] aArgs = new nint[3];
-        aArgs[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)(ci.EnvPayloadSize > 0 ? ci.EnvPayloadSize : 8), false);
+        int envAllocSz = ci.EnvPayloadSize >= 16 ? ci.EnvPayloadSize : 16;
+        aArgs[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)envAllocSz, false);
         aArgs[1] = this.ctx.ConstInt(this.ctx.Int32Type(), (ulong)(ci.SiteId & 0x00FFFFFF), false);
         aArgs[2] = this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false);
         nint envPtr = this.builder.BuildCall2(allocTy, allocFn, aArgs, "cls.env");
@@ -786,12 +870,19 @@ public partial class MirCodegen {
         nint dstTy = this.mapper.MapType(inst.TypeId);
         this.StoreLocalRaw(inst.DstLocal, this.ctx.ConstNull(dstTy), inst.TypeId);
 
+        nint nullBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.null");
         nint chkBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.chk");
+        nint oobBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.oob");
+        nint clampBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.clamp");
         nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.ok");
         nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.done");
 
         nint nn = this.builder.BuildICmp(LlvmIntPredicate.Ne, strPtr, this.ctx.ConstPointerNull(this.ctx.PtrType()), "str.nn");
-        this.builder.BuildCondBr(nn, chkBb, doneBb);
+        this.builder.BuildCondBr(nn, chkBb, nullBb);
+
+        this.builder.PositionAtEnd(nullBb);
+        this.CallOobCheckThrow(true);
+        this.builder.BuildBr(doneBb);
 
         this.builder.PositionAtEnd(chkBb);
         nint idx64 = this.CoerceValue(this.LoadLocal(inst.SrcB), this.curFunc.Locals[inst.SrcB].TypeId, this.mir.Types.TypeI64);
@@ -801,7 +892,18 @@ public partial class MirCodegen {
         lArgs[0] = strPtr;
         nint strLen = this.builder.BuildCall2(lenTy, lenFn, lArgs, "str.len");
         nint ok = this.builder.BuildICmp(LlvmIntPredicate.Ult, idx64, strLen, "str.ult");
-        this.builder.BuildCondBr(ok, okBb, doneBb);
+        this.builder.BuildCondBr(ok, okBb, oobBb);
+
+        this.builder.PositionAtEnd(oobBb);
+        this.CallOobCheckThrow(false);
+        nint hasChars = this.builder.BuildICmp(LlvmIntPredicate.Sgt, strLen, this.ctx.ConstInt(this.ctx.Int64Type(), 0UL, false), "str.ne");
+        this.builder.BuildCondBr(hasChars, clampBb, doneBb);
+
+        this.builder.PositionAtEnd(clampBb);
+        nint b0 = this.builder.BuildLoad2(this.ctx.Int8Type(), strPtr, "str.b0");
+        nint c0 = dstTy == this.ctx.Int8Type() ? b0 : this.builder.BuildZExt(b0, dstTy, "str.ch0");
+        this.StoreLocalRaw(inst.DstLocal, c0, inst.TypeId);
+        this.builder.BuildBr(doneBb);
 
         this.builder.PositionAtEnd(okBb);
         nint[] idxs = new nint[1];

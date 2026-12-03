@@ -15,14 +15,71 @@ public class ConstFoldAndDcePass {
         for (int i = 0; i < mod.Funcs.Count; i = i + 1) {
             MirFunc fn = mod.Funcs[i];
             if (fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
-            stats.ConstsFolded = stats.ConstsFolded + ConstFoldAndDcePass.FoldFunc(fn, mod.Types);
+            stats.ConstsFolded = stats.ConstsFolded + ConstFoldAndDcePass.FoldFunc(mod, fn);
             stats.BlocksPruned = stats.BlocksPruned + ConstFoldAndDcePass.PruneUnreachableBlocks(fn);
             stats.DeadInstsRemoved = stats.DeadInstsRemoved + ConstFoldAndDcePass.EliminateDeadInsts(fn);
         }
         return stats;
     }
 
-    private static int FoldFunc(MirFunc fn, TypeInterner types) {
+    private static void MarkRefCallArgs(MirModule mod, MirFunc fn, MirOp op, int symId, int flags, int srcA, int argStart, int argLen, bool[] addrTaken) {
+        if (argLen <= 0 || argStart < 0 || mod == null || mod.Types == null) { return; }
+        int nLocals = addrTaken.Length;
+        if (op == MirOp.Call) {
+            bool isDirect = (flags & MirInstFlags.DirectFuncId()) != 0;
+            int calleeFid = isDirect ? symId : mod.LookupFuncBySym(symId);
+            if (calleeFid >= 0 && calleeFid < mod.Funcs.Count) {
+                MirFunc callee = mod.Funcs[calleeFid];
+                int lim = argLen < callee.Locals.Count ? argLen : callee.Locals.Count;
+                for (int k = 0; k < lim; k = k + 1) {
+                    if (!callee.Locals[k].IsParam) { break; }
+                    if (mod.Types.GetType(callee.Locals[k].TypeId).Kind == TypeKind.Ref) {
+                        int al = fn.ArgPool[argStart + k];
+                        if (al >= 0 && al < nLocals) { addrTaken[al] = true; }
+                    }
+                }
+                return;
+            }
+        }
+        if ((op == MirOp.Call || op == MirOp.CallVirtual) && symId > 0 && mod.Symbols != null) {
+            Symbol cs = mod.Symbols.GetSymbol(symId);
+            if (cs.IsValid()) {
+                int pOff = cs.IsStatic() ? 0 : 1;
+                int pCount = mod.Symbols.GetParamCount(symId);
+                for (int p = 0; p < pCount; p = p + 1) {
+                    int argIdx = p + pOff;
+                    if (argIdx >= argLen) { break; }
+                    int pid = mod.Symbols.GetParam(symId, p);
+                    Symbol ps = mod.Symbols.GetSymbol(pid);
+                    if (ps.TypeId > 0 && mod.Types.GetType(ps.TypeId).Kind == TypeKind.Ref) {
+                        int al = fn.ArgPool[argStart + argIdx];
+                        if (al >= 0 && al < nLocals) { addrTaken[al] = true; }
+                    }
+                }
+            }
+            return;
+        }
+        if (op == MirOp.CallIndirect && srcA >= 0 && srcA < fn.Locals.Count) {
+            SemaType dt = mod.Types.GetType(fn.Locals[srcA].TypeId);
+            for (int k = 0; k < argLen; k = k + 1) {
+                bool isRefParam = false;
+                if (k < dt.ArgLen && dt.ArgStart + k < mod.Types.TypeArgPool.Count) {
+                    isRefParam = mod.Types.GetType(mod.Types.TypeArgPool[dt.ArgStart + k]).Kind == TypeKind.Ref;
+                } else if (dt.SymId > 0 && mod.Symbols != null && k < mod.Symbols.GetParamCount(dt.SymId)) {
+                    int pid = mod.Symbols.GetParam(dt.SymId, k);
+                    int pTid = mod.Symbols.GetSymbol(pid).TypeId;
+                    if (pTid > 0) { isRefParam = mod.Types.GetType(pTid).Kind == TypeKind.Ref; }
+                }
+                if (isRefParam) {
+                    int al = fn.ArgPool[argStart + k];
+                    if (al >= 0 && al < nLocals) { addrTaken[al] = true; }
+                }
+            }
+        }
+    }
+
+    private static int FoldFunc(MirModule mod, MirFunc fn) {
+        TypeInterner types = mod.Types;
         int folded = 0;
         int nLocals = fn.Locals.Count;
         int[] defCount = MirCfgUtil.CountDefs(fn);
@@ -39,7 +96,12 @@ public class ConstFoldAndDcePass {
                 MirInst inst = blk.Insts[i];
                 if (inst.Op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < nLocals) {
                     addrTaken[inst.SrcA] = true;
+                } else if (inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect) {
+                    ConstFoldAndDcePass.MarkRefCallArgs(mod, fn, inst.Op, inst.SymId, inst.Flags, inst.SrcA, inst.ArgStart, inst.ArgLen, addrTaken);
                 }
+            }
+            if (blk.Term.Kind == MirTermKind.Invoke) {
+                ConstFoldAndDcePass.MarkRefCallArgs(mod, fn, MirOp.Call, blk.Term.CallSymId, blk.Term.Flags, -1, blk.Term.ArgStart, blk.Term.ArgLen, addrTaken);
             }
         }
 
@@ -118,7 +180,7 @@ public class ConstFoldAndDcePass {
                         cKind[dst] = 0;
                     }
                 } else if (inst.Op == MirOp.Cmp && dst >= 0 && inst.SrcA >= 0 && inst.SrcB >= 0) {
-                    if (ConstFoldAndDcePass.TryFoldCmp(blk, i, inst, cKind, cInt, cFloat, addrTaken)) {
+                    if (ConstFoldAndDcePass.TryFoldCmp(fn, blk, i, inst, cKind, cInt, cFloat, addrTaken, types)) {
                         folded = folded + 1;
                     } else {
                         cKind[dst] = 0;
@@ -192,12 +254,32 @@ public class ConstFoldAndDcePass {
                 case TokenKind.Minus: r = a - b; break;
                 case TokenKind.Star: r = a * b; break;
                 case TokenKind.Slash:
-                    if (b == 0L || (b == -1L && (a == (-9223372036854775807L - 1L) || a == -2147483648L))) { return false; }
-                    r = a / b;
+                    if (b == 0L) { return false; }
+                    if (isUns) {
+                        if (is64) { r = (long)((ulong)a / (ulong)b); }
+                        else {
+                            uint ub = (uint)b;
+                            if (ub == 0U) { return false; }
+                            r = (long)((uint)a / ub);
+                        }
+                    } else {
+                        if (b == -1L && (a == (-9223372036854775807L - 1L) || a == -2147483648L)) { return false; }
+                        r = a / b;
+                    }
                     break;
                 case TokenKind.Percent:
-                    if (b == 0L || (b == -1L && (a == (-9223372036854775807L - 1L) || a == -2147483648L))) { return false; }
-                    r = a % b;
+                    if (b == 0L) { return false; }
+                    if (isUns) {
+                        if (is64) { r = (long)((ulong)a % (ulong)b); }
+                        else {
+                            uint ub = (uint)b;
+                            if (ub == 0U) { return false; }
+                            r = (long)((uint)a % ub);
+                        }
+                    } else {
+                        if (b == -1L && (a == (-9223372036854775807L - 1L) || a == -2147483648L)) { return false; }
+                        r = a % b;
+                    }
                     break;
                 case TokenKind.Amp: r = a & b; break;
                 case TokenKind.Pipe: r = a | b; break;
@@ -273,7 +355,7 @@ public class ConstFoldAndDcePass {
         return false;
     }
 
-    private static bool TryFoldCmp(MirBlock blk, int idx, MirInst inst, int[] cKind, long[] cInt, double[] cFloat, bool[] addrTaken) {
+    private static bool TryFoldCmp(MirFunc fn, MirBlock blk, int idx, MirInst inst, int[] cKind, long[] cInt, double[] cFloat, bool[] addrTaken, TypeInterner types) {
         int dst = inst.DstLocal;
         int ak = cKind[inst.SrcA];
         int bk = cKind[inst.SrcB];
@@ -282,13 +364,19 @@ public class ConstFoldAndDcePass {
         if (ak == 1 && bk == 1) {
             long a = cInt[inst.SrcA];
             long b = cInt[inst.SrcB];
+            bool isUns = (inst.Flags & MirInstFlags.UnsignedOp()) != 0;
+            if (!isUns && types != null && inst.SrcA >= 0 && inst.SrcA < fn.Locals.Count) {
+                SemaType st = types.GetType(fn.Locals[inst.SrcA].TypeId);
+                isUns = st.Kind == TypeKind.U8 || st.Kind == TypeKind.U16 || st.Kind == TypeKind.U32 ||
+                        st.Kind == TypeKind.U64 || st.Kind == TypeKind.NUInt || st.Kind == TypeKind.Char || st.Kind == TypeKind.Bool;
+            }
             switch (inst.TokenOp) {
                 case TokenKind.EqEq: res = a == b; break;
                 case TokenKind.BangEq: res = a != b; break;
-                case TokenKind.Less: res = a < b; break;
-                case TokenKind.LessEq: res = a <= b; break;
-                case TokenKind.Greater: res = a > b; break;
-                case TokenKind.GreaterEq: res = a >= b; break;
+                case TokenKind.Less: res = isUns ? ((ulong)a < (ulong)b) : (a < b); break;
+                case TokenKind.LessEq: res = isUns ? ((ulong)a <= (ulong)b) : (a <= b); break;
+                case TokenKind.Greater: res = isUns ? ((ulong)a > (ulong)b) : (a > b); break;
+                case TokenKind.GreaterEq: res = isUns ? ((ulong)a >= (ulong)b) : (a >= b); break;
                 default: return false;
             }
         } else if (ak == 3 && bk == 3) {

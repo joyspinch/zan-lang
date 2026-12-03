@@ -690,34 +690,75 @@ public partial class MirCodegen {
     }
 
     private void EmitThrowInvalidCast() {
-        nint ptrTy = this.ctx.PtrType();
-        nint excPtr = this.ctx.ConstPointerNull(ptrTy);
-        if (this.mir.Symbols != null && this.mir.Interner != null) {
-            int excSym = this.mir.Symbols.LookupFullName(this.mir.Interner.Intern("System.Exception"));
-            if (excSym <= 0) {
-                excSym = this.mir.Symbols.LookupFullName(this.mir.Interner.Intern("Exception"));
-            }
-            if (excSym > 0) {
-                Symbol es = this.mir.Symbols.GetSymbol(excSym);
-                int pSize = this.mapper.GetClassPayloadSize(es.TypeId, excSym);
-                uint sid = (uint)(excSym & 0x00FFFFFF);
-                if (sid == 0U) { sid = (uint)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimOther); }
-                nint allocTy = 0;
-                nint allocFn = this.rt.GetArcAlloc(out allocTy);
-                nint[] aArgs = new nint[3];
-                aArgs[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)(pSize > 0 ? pSize : 8), false);
-                aArgs[1] = this.ctx.ConstInt(this.ctx.Int32Type(), (ulong)sid, false);
-                aArgs[2] = this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false);
-                excPtr = this.builder.BuildCall2(allocTy, allocFn, aArgs, "cast.exc");
-                if (this.vtables != null && this.vtables.HasVptrAtZero(excSym)) {
-                    nint vt = this.vtables.GetClassVTableGlobal(excSym);
-                    if (vt != 0) {
-                        this.builder.BuildStore(vt, excPtr);
-                    }
-                }
-            }
-        }
+        nint excPtr = this.AllocNamedBuiltinException(
+            "System.InvalidCastException",
+            "Specified cast is not valid."
+        );
         this.EmitThrowToActive(excPtr);
+    }
+
+    private nint EmitCheckedRefCast(nint srcVal, int targetTypeId) {
+        nint ptrTy = this.ctx.PtrType();
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+        nint isNull = this.builder.BuildICmp(LlvmIntPredicate.Eq, srcVal, nullPtr, "cast.null");
+        nint chkBb = this.mod.AppendBasicBlock(this.curLlvmFn, "cast.chk");
+        nint badBb = this.mod.AppendBasicBlock(this.curLlvmFn, "cast.bad");
+        nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "cast.ok");
+        this.builder.BuildCondBr(isNull, okBb, chkBb);
+
+        this.builder.PositionAtEnd(chkBb);
+        nint okI8 = this.vtables.EmitIsInst(this.builder, srcVal, targetTypeId);
+        nint okI1 = this.builder.BuildICmp(
+            LlvmIntPredicate.Ne,
+            okI8,
+            this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false),
+            "cast.isok"
+        );
+        this.builder.BuildCondBr(okI1, okBb, badBb);
+
+        this.builder.PositionAtEnd(badBb);
+        this.EmitThrowInvalidCast();
+
+        this.builder.PositionAtEnd(okBb);
+        return srcVal;
+    }
+
+    private nint EmitBoxPrimSiteMatches(nint boxPtr, uint expectedSiteId) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i8Ty = this.ctx.Int8Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint nn = this.builder.BuildICmp(LlvmIntPredicate.Ne, boxPtr, this.ctx.ConstPointerNull(ptrTy), "unbox.nn");
+        nint hdrBb = this.mod.AppendBasicBlock(this.curLlvmFn, "unbox.hdr");
+        nint nullBb = this.mod.AppendBasicBlock(this.curLlvmFn, "unbox.null");
+        nint joinBb = this.mod.AppendBasicBlock(this.curLlvmFn, "unbox.chk");
+        this.builder.BuildCondBr(nn, hdrBb, nullBb);
+
+        this.builder.PositionAtEnd(hdrBb);
+        nint[] off = new nint[1];
+        off[0] = this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFFCUL, true); // -4
+        nint twPtr = this.builder.BuildInBoundsGep2(i8Ty, boxPtr, off, "unbox.twp");
+        nint tw = this.builder.BuildLoad2(i32Ty, twPtr, "unbox.tw");
+        nint maskedTag = this.builder.BuildAnd(tw, this.ctx.ConstInt(i32Ty, 0x7FFFFFFFUL, false), "unbox.tag");
+        nint notStr = this.builder.BuildICmp(LlvmIntPredicate.Ne, maskedTag, this.ctx.ConstInt(i32Ty, 0x5A414E53UL, false), "unbox.nstr");
+        nint site = this.builder.BuildAnd(tw, this.ctx.ConstInt(i32Ty, 0x00FFFFFFUL, false), "unbox.sid");
+        nint siteEq = this.builder.BuildICmp(LlvmIntPredicate.Eq, site, this.ctx.ConstInt(i32Ty, (ulong)expectedSiteId, false), "unbox.seq");
+        nint hdrOk = this.builder.BuildAnd(notStr, siteEq, "unbox.hok");
+        nint hdrEndBb = this.builder.GetInsertBlock();
+        this.builder.BuildBr(joinBb);
+
+        this.builder.PositionAtEnd(nullBb);
+        nint i1False = this.ctx.ConstInt(this.ctx.Int1Type(), 0UL, false);
+        this.builder.BuildBr(joinBb);
+
+        this.builder.PositionAtEnd(joinBb);
+        nint phi = this.builder.BuildPhi(this.ctx.Int1Type(), "unbox.pok");
+        nint[] pVals = new nint[2];
+        nint[] pBbs = new nint[2];
+        pVals[0] = hdrOk; pBbs[0] = hdrEndBb;
+        pVals[1] = i1False; pBbs[1] = nullBb;
+        this.builder.AddIncoming(phi, pVals, pBbs);
+        return phi;
     }
 
     private nint EmitUnboxValue(nint boxPtr, int valueTypeId, bool checkedThrow, bool checkIsInst) {
@@ -735,6 +776,8 @@ public partial class MirCodegen {
                 this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false),
                 "unbox.ok"
             );
+        } else if (checkIsInst) {
+            okI1 = this.EmitBoxPrimSiteMatches(boxPtr, this.GetBoxSiteId(valueTypeId));
         } else {
             okI1 = this.builder.BuildICmp(
                 LlvmIntPredicate.Ne,

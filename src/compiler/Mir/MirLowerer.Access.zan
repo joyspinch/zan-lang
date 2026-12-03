@@ -9,11 +9,59 @@ namespace Zan.Compiler.Mir;
 // Property/indexer accessor dispatch, static field/ctor initialization,
 // null-conditional (?.), nullable coalescing (??), indexable foreach, and struct receiver addressing.
 public partial class MirLowerer {
+    private void CollectAstStaticOwnerDeps(int nodeId, HashSet<int> ownerSet, int selfOwner, HashSet<int> deps) {
+        if (nodeId < 0 || nodeId >= this.Arena.NodeCount()) { return; }
+        int symId = this.Sema.GetNodeSymbol(nodeId);
+        if (symId > 0) {
+            Symbol s = this.Sema.Symbols.GetSymbol(symId);
+            if (s.IsValid()) {
+                int targetOwner = 0;
+                if (s.Kind == SymbolKind.Class || s.Kind == SymbolKind.Struct) {
+                    targetOwner = symId;
+                } else if (s.ParentSymId > 0) {
+                    targetOwner = s.ParentSymId;
+                }
+                if (targetOwner > 0 && targetOwner != selfOwner && ownerSet.Contains(targetOwner)) {
+                    deps.Add(targetOwner);
+                }
+            }
+        }
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.A >= 0) { this.CollectAstStaticOwnerDeps(n.A, ownerSet, selfOwner, deps); }
+        if (n.B >= 0) { this.CollectAstStaticOwnerDeps(n.B, ownerSet, selfOwner, deps); }
+        if (n.C >= 0) { this.CollectAstStaticOwnerDeps(n.C, ownerSet, selfOwner, deps); }
+        if (n.D >= 0) { this.CollectAstStaticOwnerDeps(n.D, ownerSet, selfOwner, deps); }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.CollectAstStaticOwnerDeps(this.Arena.GetChild(nodeId, i), ownerSet, selfOwner, deps);
+        }
+    }
+
+    private void TopoVisitStaticOwner(
+        int owner,
+        Dictionary<int, List<int>> depMap,
+        HashSet<int> visited,
+        HashSet<int> visiting,
+        List<int> sorted
+    ) {
+        if (visited.Contains(owner) || visiting.Contains(owner)) { return; }
+        visiting.Add(owner);
+        List<int> deps = null;
+        if (depMap.TryGetValue(owner, out deps) && deps != null) {
+            for (int i = 0; i < deps.Count; i = i + 1) {
+                this.TopoVisitStaticOwner(deps[i], depMap, visited, visiting, sorted);
+            }
+        }
+        visiting.Remove(owner);
+        visited.Add(owner);
+        sorted.Add(owner);
+    }
+
     private void EmitStaticInitFunc() {
         List<int> ownerOrder = new List<int>();
         Dictionary<int, List<int>> fieldsByOwner = new Dictionary<int, List<int>>();
         Dictionary<int, List<int>> propsByOwner = new Dictionary<int, List<int>>();
         Dictionary<int, List<int>> ctorsByOwner = new Dictionary<int, List<int>>();
+        List<int> moduleInitSyms = new List<int>();
 
         int symCount = this.Sema.Symbols.SymbolCount();
         for (int sid = 1; sid < symCount; sid = sid + 1) {
@@ -21,6 +69,13 @@ public partial class MirLowerer {
             if (!s.IsValid() || !s.IsStatic()) { continue; }
             if (MirGenericBuilder.IsGenericTemplate(this.Sema.Symbols, sid, s.ParentSymId)) { continue; }
             int owner = s.ParentSymId > 0 ? s.ParentSymId : 1;
+
+            if (s.Kind == SymbolKind.Method &&
+                (s.ExtraFlags & SymExtraFlags.ModuleInitializer()) != 0 &&
+                this.Sema.Symbols.GetParamCount(sid) == 0) {
+                moduleInitSyms.Add(sid);
+                continue;
+            }
 
             if (s.Kind == SymbolKind.Field && (s.ExtraFlags & SymExtraFlags.HasConstValue()) == 0) {
                 if (s.AstNodeId >= 0) {
@@ -65,8 +120,59 @@ public partial class MirLowerer {
             }
         }
 
-        if (ownerOrder.Count == 0) {
+        if (ownerOrder.Count == 0 && moduleInitSyms.Count == 0) {
             return;
+        }
+
+        if (ownerOrder.Count > 1) {
+            HashSet<int> ownerSet = new HashSet<int>();
+            for (int i = 0; i < ownerOrder.Count; i = i + 1) { ownerSet.Add(ownerOrder[i]); }
+            Dictionary<int, List<int>> depMap = new Dictionary<int, List<int>>();
+            for (int i = 0; i < ownerOrder.Count; i = i + 1) {
+                int owner = ownerOrder[i];
+                HashSet<int> depSet = new HashSet<int>();
+                List<int> fl = null;
+                if (fieldsByOwner.TryGetValue(owner, out fl) && fl != null) {
+                    for (int k = 0; k < fl.Count; k = k + 1) {
+                        Symbol fs = this.Sema.Symbols.GetSymbol(fl[k]);
+                        if (fs.AstNodeId >= 0) {
+                            this.CollectAstStaticOwnerDeps(this.Arena.GetNode(fs.AstNodeId).B, ownerSet, owner, depSet);
+                        }
+                    }
+                }
+                List<int> pl = null;
+                if (propsByOwner.TryGetValue(owner, out pl) && pl != null) {
+                    for (int k = 0; k < pl.Count; k = k + 1) {
+                        Symbol ps = this.Sema.Symbols.GetSymbol(pl[k]);
+                        if (ps.AstNodeId >= 0) {
+                            this.CollectAstStaticOwnerDeps(this.Arena.GetNode(ps.AstNodeId).D, ownerSet, owner, depSet);
+                        }
+                    }
+                }
+                List<int> cl = null;
+                if (ctorsByOwner.TryGetValue(owner, out cl) && cl != null) {
+                    for (int k = 0; k < cl.Count; k = k + 1) {
+                        Symbol cs = this.Sema.Symbols.GetSymbol(cl[k]);
+                        if (cs.AstNodeId >= 0) {
+                            this.CollectAstStaticOwnerDeps(this.Arena.GetNode(cs.AstNodeId).B, ownerSet, owner, depSet);
+                        }
+                    }
+                }
+                List<int> depList = new List<int>();
+                for (int j = 0; j < ownerOrder.Count; j = j + 1) {
+                    if (depSet.Contains(ownerOrder[j])) { depList.Add(ownerOrder[j]); }
+                }
+                if (depList.Count > 0) {
+                    depMap[owner] = depList;
+                }
+            }
+            List<int> sortedOwners = new List<int>();
+            HashSet<int> visited = new HashSet<int>();
+            HashSet<int> visiting = new HashSet<int>();
+            for (int i = 0; i < ownerOrder.Count; i = i + 1) {
+                this.TopoVisitStaticOwner(ownerOrder[i], depMap, visited, visiting, sortedOwners);
+            }
+            ownerOrder = sortedOwners;
         }
 
         List<int> typeInitFids = new List<int>();
@@ -94,6 +200,9 @@ public partial class MirLowerer {
         MirBlock blk = initFn.Blocks[entryBb];
         for (int i = 0; i < typeInitFids.Count; i = i + 1) {
             blk.AddInst(MirInst.MakeCallDirectFunc(-1, this.Sema.Types.TypeVoid, typeInitFids[i], 0, 0, SourceSpan.Invalid()));
+        }
+        for (int i = 0; i < moduleInitSyms.Count; i = i + 1) {
+            blk.AddInst(MirInst.MakeCall(-1, this.Sema.Types.TypeVoid, moduleInitSyms[i], 0, 0, SourceSpan.Invalid()));
         }
         blk.SetTerm(MirTerm.MakeReturn(-1, SourceSpan.Invalid()));
     }

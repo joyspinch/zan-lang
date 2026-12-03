@@ -244,7 +244,7 @@ public partial class MirLowerer {
         for (int i = 0; i < mCount; i = i + 1) {
             int mid = this.Sema.Symbols.GetMember(typeSymId, i);
             Symbol ms = this.Sema.Symbols.GetSymbol(mid);
-            if (ms.Kind == SymbolKind.Ctor && this.Sema.Symbols.GetParamCount(mid) == arity) {
+            if (ms.Kind == SymbolKind.Ctor && !ms.IsStatic() && this.Sema.Symbols.GetParamCount(mid) == arity) {
                 return mid;
             }
         }
@@ -1001,13 +1001,89 @@ public partial class MirLowerer {
         return dst;
     }
 
+    private int ResolveGenericUnaryOpSym(TokenKind op, int opType) {
+        if (this.Interner == null || opType <= 0) { return 0; }
+        SemaType ti = this.Sema.Types.GetType(this.Sema.Types.UnwrapRef(opType));
+        if (ti.SymId <= 0 || (ti.Kind != TypeKind.Struct && ti.Kind != TypeKind.Class && ti.Kind != TypeKind.GenericInst)) {
+            return 0;
+        }
+        int primaryId = this.Interner.Intern("op_" + TokenTable.KindName(op));
+        string legacy = "";
+        if (op == TokenKind.Minus) { legacy = "op_neg"; }
+        else if (op == TokenKind.Tilde) { legacy = "op_bitnot"; }
+        else if (op == TokenKind.Bang) { legacy = "op_not"; }
+        int legacyId = legacy.Length > 0 ? this.Interner.Intern(legacy) : 0;
+        int mCount = this.Sema.Symbols.GetMemberCount(ti.SymId);
+        for (int i = 0; i < mCount; i = i + 1) {
+            int mid = this.Sema.Symbols.GetMember(ti.SymId, i);
+            Symbol ms = this.Sema.Symbols.GetSymbol(mid);
+            if (ms.Kind == SymbolKind.Method && ms.IsStatic() &&
+                (ms.NameId == primaryId || (legacyId > 0 && ms.NameId == legacyId)) &&
+                this.Sema.Symbols.GetParamCount(mid) == 1) {
+                return mid;
+            }
+        }
+        return 0;
+    }
+
+    private int ResolveGenericBinaryOpSym(TokenKind op, int lhsType, int rhsType) {
+        if (this.Interner == null) { return 0; }
+        int primaryId = this.Interner.Intern("op_" + TokenTable.KindName(op));
+        string legacy = "";
+        switch (op) {
+            case TokenKind.Plus: legacy = "op_add"; break;
+            case TokenKind.Minus: legacy = "op_sub"; break;
+            case TokenKind.Star: legacy = "op_mul"; break;
+            case TokenKind.Slash: legacy = "op_div"; break;
+            case TokenKind.Percent: legacy = "op_mod"; break;
+            case TokenKind.Amp: legacy = "op_bitand"; break;
+            case TokenKind.Pipe: legacy = "op_bitor"; break;
+            case TokenKind.Caret: legacy = "op_bitxor"; break;
+            case TokenKind.LessLess: legacy = "op_shl"; break;
+            case TokenKind.GreaterGreater: legacy = "op_shr"; break;
+            case TokenKind.EqEq: legacy = "op_eq"; break;
+            case TokenKind.BangEq: legacy = "op_ne"; break;
+            case TokenKind.Less: legacy = "op_lt"; break;
+            case TokenKind.Greater: legacy = "op_gt"; break;
+            case TokenKind.LessEq: legacy = "op_le"; break;
+            case TokenKind.GreaterEq: legacy = "op_ge"; break;
+            default: break;
+        }
+        int legacyId = legacy.Length > 0 ? this.Interner.Intern(legacy) : 0;
+        int[] typesToCheck = new int[2];
+        typesToCheck[0] = lhsType;
+        typesToCheck[1] = rhsType;
+        for (int t = 0; t < 2; t = t + 1) {
+            int tid = typesToCheck[t];
+            if (tid <= 0) { continue; }
+            SemaType ti = this.Sema.Types.GetType(this.Sema.Types.UnwrapRef(tid));
+            if (ti.SymId <= 0 || (ti.Kind != TypeKind.Struct && ti.Kind != TypeKind.Class && ti.Kind != TypeKind.GenericInst)) {
+                continue;
+            }
+            int mCount = this.Sema.Symbols.GetMemberCount(ti.SymId);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mid = this.Sema.Symbols.GetMember(ti.SymId, i);
+                Symbol ms = this.Sema.Symbols.GetSymbol(mid);
+                if (ms.Kind == SymbolKind.Method && ms.IsStatic() &&
+                    (ms.NameId == primaryId || (legacyId > 0 && ms.NameId == legacyId)) &&
+                    this.Sema.Symbols.GetParamCount(mid) == 2) {
+                    return mid;
+                }
+            }
+        }
+        return 0;
+    }
+
     private int TryLowerUserUnaryOp(int nodeId, int exprType) {
         int opSymId = this.Sema.GetNodeSymbol(nodeId);
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (opSymId <= 0 && this.curTpSyms != null && this.curTpSyms.Count > 0) {
+            opSymId = this.ResolveGenericUnaryOpSym(n.Op, this.GetNodeTypeSubst(n.A));
+        }
         if (opSymId <= 0) { return -1; }
         Symbol os = this.Sema.Symbols.GetSymbol(opSymId);
         if (!os.IsValid() || os.Kind != SymbolKind.Method) { return -1; }
 
-        AstNode n = this.Arena.GetNode(nodeId);
         int operand = this.LowerExpr(n.A);
         int opType = operand >= 0 ? this.curFunc.Locals[operand].TypeId : this.GetNodeTypeSubst(n.A);
         int ownerGen = MirGenericBuilder.ResolveAncestorTypeForOwner(
@@ -1020,11 +1096,14 @@ public partial class MirLowerer {
 
     private int TryLowerUserBinaryOp(int nodeId, int exprType) {
         int opSymId = this.Sema.GetNodeSymbol(nodeId);
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (opSymId <= 0 && this.curTpSyms != null && this.curTpSyms.Count > 0) {
+            opSymId = this.ResolveGenericBinaryOpSym(n.Op, this.GetNodeTypeSubst(n.A), this.GetNodeTypeSubst(n.B));
+        }
         if (opSymId <= 0) { return -1; }
         Symbol os = this.Sema.Symbols.GetSymbol(opSymId);
         if (!os.IsValid() || os.Kind != SymbolKind.Method) { return -1; }
 
-        AstNode n = this.Arena.GetNode(nodeId);
         int lhs = this.LowerExpr(n.A);
         int rhs = this.LowerExpr(n.B);
         int lhsType = lhs >= 0 ? this.curFunc.Locals[lhs].TypeId : this.GetNodeTypeSubst(n.A);

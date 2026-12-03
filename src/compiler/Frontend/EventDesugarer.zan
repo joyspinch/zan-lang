@@ -1,0 +1,354 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+
+namespace Zan.Compiler.Frontend;
+
+// Desugars `event D E;` fields into synthesized multicast holder classes (`ZanEvent_<D>`)
+// with `op_add`, `op_sub`, `Count()`, `Invoke(...)`, and `op_call(...)` matching Stage0 C.
+public class EventDesugarer {
+    public static void DesugarAll(
+        AstArena arena,
+        StringInterner interner,
+        DiagEngine diag,
+        TargetSpec target,
+        SourceMap sourceMap,
+        Parser parser,
+        List<int> unitRoots
+    ) {
+        if (arena == null || interner == null || unitRoots == null || unitRoots.Count == 0) {
+            return;
+        }
+
+        // 1. Index all DelegateDecl nodes by short name and qualified name, plus their unit & namespace.
+        Dictionary<string, int> delegateByQual = new Dictionary<string, int>();
+        Dictionary<string, int> delegateByShort = new Dictionary<string, int>();
+        Dictionary<int, string> delegateNs = new Dictionary<int, string>();
+        Dictionary<int, int> delegateUnit = new Dictionary<int, int>();
+
+        int initialUnits = unitRoots.Count;
+        for (int u = 0; u < initialUnits; u = u + 1) {
+            int rootId = unitRoots[u];
+            EventDesugarer.CollectDelegates(arena, interner, rootId, rootId, "", delegateByQual, delegateByShort, delegateNs, delegateUnit);
+        }
+
+        if (delegateByShort.Count == 0) {
+            return;
+        }
+
+        // 2. Scan all classes/structs for `event D E;` fields and rewrite them to `ZanEvent_<D>`.
+        HashSet<string> generated = new HashSet<string>();
+        for (int u = 0; u < initialUnits; u = u + 1) {
+            int rootId = unitRoots[u];
+            EventDesugarer.RewriteUnitEvents(
+                arena,
+                interner,
+                diag,
+                target,
+                sourceMap,
+                parser,
+                unitRoots,
+                rootId,
+                "",
+                delegateByQual,
+                delegateByShort,
+                delegateNs,
+                delegateUnit,
+                generated
+            );
+        }
+    }
+
+    private static void CollectDelegates(
+        AstArena arena,
+        StringInterner interner,
+        int unitRootId,
+        int nodeId,
+        string curNs,
+        Dictionary<string, int> byQual,
+        Dictionary<string, int> byShort,
+        Dictionary<int, string> nsMap,
+        Dictionary<int, int> unitMap
+    ) {
+        if (nodeId < 0) { return; }
+        AstNode n = arena.GetNode(nodeId);
+        if (n.Kind == AstKind.DelegateDecl && n.NameId > 0) {
+            string sname = interner.Get(n.NameId);
+            string qname = curNs.Length > 0 ? (curNs + "." + sname) : sname;
+            if (!byQual.ContainsKey(qname)) { byQual[qname] = nodeId; }
+            if (!byShort.ContainsKey(sname)) { byShort[sname] = nodeId; }
+            nsMap[nodeId] = curNs;
+            unitMap[nodeId] = unitRootId;
+            return;
+        }
+        if (n.Kind == AstKind.Unit || n.Kind == AstKind.Namespace) {
+            string activeNs = curNs;
+            if (n.Kind == AstKind.Namespace && n.NameId > 0) {
+                string nsPart = interner.Get(n.NameId);
+                activeNs = curNs.Length > 0 ? (curNs + "." + nsPart) : nsPart;
+            }
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                int cid = arena.GetChild(nodeId, i);
+                AstNode cn = arena.GetNode(cid);
+                if (cn.Kind == AstKind.Namespace && cn.ListLen == 0 && cn.NameId > 0) {
+                    string nsPart = interner.Get(cn.NameId);
+                    activeNs = curNs.Length > 0 ? (curNs + "." + nsPart) : nsPart;
+                    continue;
+                }
+                EventDesugarer.CollectDelegates(arena, interner, unitRootId, cid, activeNs, byQual, byShort, nsMap, unitMap);
+            }
+        }
+    }
+
+    private static void RewriteUnitEvents(
+        AstArena arena,
+        StringInterner interner,
+        DiagEngine diag,
+        TargetSpec target,
+        SourceMap sourceMap,
+        Parser parser,
+        List<int> unitRoots,
+        int nodeId,
+        string curNs,
+        Dictionary<string, int> delegateByQual,
+        Dictionary<string, int> delegateByShort,
+        Dictionary<int, string> delegateNs,
+        Dictionary<int, int> delegateUnit,
+        HashSet<string> generated
+    ) {
+        if (nodeId < 0) { return; }
+        AstNode n = arena.GetNode(nodeId);
+        if (n.Kind == AstKind.Unit || n.Kind == AstKind.Namespace) {
+            string activeNs = curNs;
+            if (n.Kind == AstKind.Namespace && n.NameId > 0) {
+                string nsPart = interner.Get(n.NameId);
+                activeNs = curNs.Length > 0 ? (curNs + "." + nsPart) : nsPart;
+            }
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                int cid = arena.GetChild(nodeId, i);
+                AstNode cn = arena.GetNode(cid);
+                if (cn.Kind == AstKind.Namespace && cn.ListLen == 0 && cn.NameId > 0) {
+                    string nsPart = interner.Get(cn.NameId);
+                    activeNs = curNs.Length > 0 ? (curNs + "." + nsPart) : nsPart;
+                    continue;
+                }
+                EventDesugarer.RewriteUnitEvents(
+                    arena, interner, diag, target, sourceMap, parser, unitRoots,
+                    cid, activeNs, delegateByQual, delegateByShort, delegateNs, delegateUnit, generated
+                );
+            }
+            return;
+        }
+
+        if (n.Kind != AstKind.ClassDecl && n.Kind != AstKind.StructDecl) {
+            return;
+        }
+
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int memId = arena.GetChild(nodeId, i);
+            AstNode mem = arena.GetNode(memId);
+            if (mem.Kind == AstKind.ClassDecl || mem.Kind == AstKind.StructDecl) {
+                EventDesugarer.RewriteUnitEvents(
+                    arena, interner, diag, target, sourceMap, parser, unitRoots,
+                    memId, curNs, delegateByQual, delegateByShort, delegateNs, delegateUnit, generated
+                );
+                continue;
+            }
+            if (mem.Kind != AstKind.FieldDecl || (mem.Flags & AstFlags.Event()) == 0 || mem.A < 0) {
+                continue;
+            }
+            AstNode typeNode = arena.GetNode(mem.A);
+            if (typeNode.Kind != AstKind.TypeNamed || typeNode.NameId <= 0) {
+                continue;
+            }
+            string rawTypeName = interner.Get(typeNode.NameId);
+            if (rawTypeName.StartsWith("ZanEvent_")) {
+                continue;
+            }
+
+            int dNodeId = -1;
+            if (curNs.Length > 0 && delegateByQual.TryGetValue(curNs + "." + rawTypeName, out dNodeId)) {
+            } else if (delegateByQual.TryGetValue(rawTypeName, out dNodeId)) {
+            } else if (delegateByShort.TryGetValue(rawTypeName, out dNodeId)) {
+            } else {
+                continue;
+            }
+
+            AstNode dNode = arena.GetNode(dNodeId);
+            if (dNode.B >= 0) {
+                // Skip generic delegates for now (matching Stage0 C non-generic event constraint).
+                continue;
+            }
+
+            string dShort = interner.Get(dNode.NameId);
+            string dNs = "";
+            delegateNs.TryGetValue(dNodeId, out dNs);
+            string holderShort = "ZanEvent_" + dShort;
+            string holderKey = dNs.Length > 0 ? (dNs + "." + holderShort) : holderShort;
+
+            if (!generated.Contains(holderKey)) {
+                generated.Add(holderKey);
+                int dUnitId = -1;
+                delegateUnit.TryGetValue(dNodeId, out dUnitId);
+                string src = EventDesugarer.BuildHolderSource(arena, interner, dNodeId, dUnitId, dNs, dShort, holderShort);
+                int fileId = sourceMap.AddFile("<event:" + holderKey + ">", src);
+                Lexer lexer = new Lexer(fileId, src, interner, diag, target);
+                List<Token> tokens = lexer.Tokenize();
+                int genUnit = parser.ParseUnit(fileId, tokens);
+                unitRoots.Add(genUnit);
+            }
+
+            string rewrittenType = holderShort;
+            int lastDot = rawTypeName.LastIndexOf(".");
+            if (lastDot >= 0) {
+                rewrittenType = rawTypeName.Substring(0, lastDot + 1) + holderShort;
+            }
+            typeNode.NameId = interner.Intern(rewrittenType);
+            arena.SetNode(mem.A, typeNode);
+        }
+    }
+
+    private static string BuildHolderSource(
+        AstArena arena,
+        StringInterner interner,
+        int dNodeId,
+        int dUnitId,
+        string dNs,
+        string dShort,
+        string holderShort
+    ) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("using System;\n");
+        sb.Append("using System.Collections.Generic;\n");
+        if (dUnitId >= 0) {
+            AstNode u = arena.GetNode(dUnitId);
+            for (int i = 0; i < u.ListLen; i = i + 1) {
+                AstNode cn = arena.GetNode(arena.GetChild(dUnitId, i));
+                if (cn.Kind == AstKind.Using && cn.NameId > 0) {
+                    string us = interner.Get(cn.NameId);
+                    if (us != "System" && us != "System.Collections.Generic") {
+                        sb.Append("using ");
+                        sb.Append(us);
+                        sb.Append(";\n");
+                    }
+                }
+            }
+        }
+        if (dNs.Length > 0) {
+            sb.Append("namespace ");
+            sb.Append(dNs);
+            sb.Append(";\n");
+        }
+
+        AstNode dNode = arena.GetNode(dNodeId);
+        StringBuilder paramDecl = new StringBuilder();
+        StringBuilder argPass = new StringBuilder();
+        for (int i = 0; i < dNode.ListLen; i = i + 1) {
+            int pId = arena.GetChild(dNodeId, i);
+            AstNode pn = arena.GetNode(pId);
+            if (i > 0) {
+                paramDecl.Append(", ");
+                argPass.Append(", ");
+            }
+            string pType = EventDesugarer.FormatTypeNode(arena, interner, pn.A);
+            paramDecl.Append(pType);
+            paramDecl.Append(" a");
+            paramDecl.Append(Convert.ToString(i));
+            argPass.Append("a");
+            argPass.Append(Convert.ToString(i));
+        }
+        string paramsStr = paramDecl.ToString();
+        string argsStr = argPass.ToString();
+
+        sb.Append("public class "); sb.Append(holderShort); sb.Append(" {\n");
+        sb.Append("    public List<"); sb.Append(dShort); sb.Append("> hs;\n");
+        sb.Append("    public static "); sb.Append(holderShort); sb.Append(" op_add(");
+        sb.Append(holderShort); sb.Append(" self, "); sb.Append(dShort); sb.Append(" h) {\n");
+        sb.Append("        "); sb.Append(holderShort); sb.Append(" r = self;\n");
+        sb.Append("        if (r == null) { r = new "); sb.Append(holderShort); sb.Append("(); r.hs = new List<"); sb.Append(dShort); sb.Append(">(); }\n");
+        sb.Append("        r.hs.Add(h);\n");
+        sb.Append("        return r;\n");
+        sb.Append("    }\n");
+        sb.Append("    public static "); sb.Append(holderShort); sb.Append(" op_sub(");
+        sb.Append(holderShort); sb.Append(" self, "); sb.Append(dShort); sb.Append(" h) {\n");
+        sb.Append("        if (self == null) { return self; }\n");
+        sb.Append("        int i = self.hs.Count - 1;\n");
+        sb.Append("        while (i >= 0) {\n");
+        sb.Append("            if (self.hs[i] == h) { self.hs.RemoveAt(i); return self; }\n");
+        sb.Append("            i = i - 1;\n");
+        sb.Append("        }\n");
+        sb.Append("        return self;\n");
+        sb.Append("    }\n");
+        sb.Append("    public int Count() { if (this.hs == null) { return 0; } return this.hs.Count; }\n");
+        sb.Append("    public void Invoke("); sb.Append(paramsStr); sb.Append(") {\n");
+        sb.Append("        if (this.hs == null) { return; }\n");
+        sb.Append("        int i = 0;\n");
+        sb.Append("        while (i < this.hs.Count) {\n");
+        sb.Append("            "); sb.Append(dShort); sb.Append(" d = this.hs[i];\n");
+        sb.Append("            d("); sb.Append(argsStr); sb.Append(");\n");
+        sb.Append("            i = i + 1;\n");
+        sb.Append("        }\n");
+        sb.Append("    }\n");
+        sb.Append("    public static void op_call("); sb.Append(holderShort); sb.Append(" self");
+        if (paramsStr.Length > 0) {
+            sb.Append(", ");
+            sb.Append(paramsStr);
+        }
+        sb.Append(") {\n");
+        sb.Append("        if (self == null) { return; }\n");
+        sb.Append("        self.Invoke("); sb.Append(argsStr); sb.Append(");\n");
+        sb.Append("    }\n");
+        sb.Append("}\n");
+        return sb.ToString();
+    }
+
+    private static string FormatTypeNode(AstArena arena, StringInterner interner, int typeNodeId) {
+        if (typeNodeId < 0) { return "object"; }
+        AstNode t = arena.GetNode(typeNodeId);
+        if (t.Kind == AstKind.TypeNamed) {
+            if (t.NameId > 0) { return interner.Get(t.NameId); }
+            return "object";
+        }
+        if (t.Kind == AstKind.TypeArray) {
+            string elem = EventDesugarer.FormatTypeNode(arena, interner, t.A);
+            long rank = t.IntVal > 1L ? t.IntVal : 1L;
+            StringBuilder sb = new StringBuilder();
+            sb.Append(elem);
+            sb.Append("[");
+            for (long r = 1L; r < rank; r = r + 1L) { sb.Append(","); }
+            sb.Append("]");
+            return sb.ToString();
+        }
+        if (t.Kind == AstKind.TypeNullable) {
+            return EventDesugarer.FormatTypeNode(arena, interner, t.A) + "?";
+        }
+        if (t.Kind == AstKind.TypePtr) {
+            return EventDesugarer.FormatTypeNode(arena, interner, t.A) + "*";
+        }
+        if (t.Kind == AstKind.TypeRef) {
+            return "ref " + EventDesugarer.FormatTypeNode(arena, interner, t.A);
+        }
+        if (t.Kind == AstKind.TypeGeneric) {
+            StringBuilder sb = new StringBuilder();
+            sb.Append(t.NameId > 0 ? interner.Get(t.NameId) : EventDesugarer.FormatTypeNode(arena, interner, t.A));
+            sb.Append("<");
+            for (int i = 0; i < t.ListLen; i = i + 1) {
+                if (i > 0) { sb.Append(", "); }
+                sb.Append(EventDesugarer.FormatTypeNode(arena, interner, arena.GetChild(typeNodeId, i)));
+            }
+            sb.Append(">");
+            return sb.ToString();
+        }
+        if (t.Kind == AstKind.TypeTuple) {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("(");
+            for (int i = 0; i < t.ListLen; i = i + 1) {
+                if (i > 0) { sb.Append(", "); }
+                sb.Append(EventDesugarer.FormatTypeNode(arena, interner, arena.GetChild(typeNodeId, i)));
+            }
+            sb.Append(")");
+            return sb.ToString();
+        }
+        return "object";
+    }
+}

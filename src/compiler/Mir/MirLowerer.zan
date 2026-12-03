@@ -28,6 +28,7 @@ public partial class MirLowerer {
     private List<int> curTpArgs;
     private List<PendingFuncEntry> pendingFuncs;
     private Dictionary<string, int> genericFuncCache;
+    private Dictionary<string, int> methodGroupClosureCache;
     private Dictionary<int, int> curCaptureOffsets;
     private Dictionary<int, int> curCaptureTypes;
     private HashSet<int> curMutableCaptureSyms;
@@ -74,6 +75,7 @@ public partial class MirLowerer {
         this.curTpArgs = null;
         this.pendingFuncs = new List<PendingFuncEntry>();
         this.genericFuncCache = new Dictionary<string, int>();
+        this.methodGroupClosureCache = new Dictionary<string, int>();
         this.curCaptureOffsets = new Dictionary<int, int>();
         this.curCaptureTypes = new Dictionary<int, int>();
         this.curMutableCaptureSyms = null;
@@ -1507,7 +1509,11 @@ public partial class MirLowerer {
                     return dDst;
                 }
                 int dst = this.AllocTemp(exprType, n.Span);
-                this.Emit(MirInst.MakeConstInt(dst, exprType, n.IntVal, n.Span));
+                long litVal = n.IntVal;
+                if (exprType == this.Sema.Types.TypeI32) {
+                    litVal = (long)(int)litVal;
+                }
+                this.Emit(MirInst.MakeConstInt(dst, exprType, litVal, n.Span));
                 return dst;
             }
             case AstKind.LitFloat: {
@@ -1983,6 +1989,10 @@ public partial class MirLowerer {
         if (userComp >= 0) {
             return userComp;
         }
+        int singleComp = this.TryLowerSingleEvalCompoundAssign(nodeId, lhsType);
+        if (singleComp >= 0) {
+            return singleComp;
+        }
         int curVal = this.LowerExpr(n.A);
         int rhsVal = this.LowerExpr(n.B);
         int newVal = this.AllocTemp(lhsType, n.Span);
@@ -2000,6 +2010,104 @@ public partial class MirLowerer {
 
         this.StoreToLValue(n.A, newVal, lhsType, n.Span);
         return newVal;
+    }
+
+    private int EmitCompoundOpValue(TokenKind op, int curVal, int rhsVal, int lhsType, int rhsNodeId, SourceSpan span) {
+        int newVal = this.AllocTemp(lhsType, span);
+        if (op == TokenKind.PlusEq && lhsType == this.Sema.Types.TypeString) {
+            int sLhs = this.EnsureStringLocal(curVal, lhsType, span);
+            int sRhs = this.EnsureStringLocal(rhsVal, this.GetNodeTypeSubst(rhsNodeId), span);
+            this.Emit(MirInst.MakeStrConcat(newVal, this.Sema.Types.TypeString, sLhs, sRhs, span));
+            this.TrackOwnedTemp(newVal);
+        } else {
+            TokenKind binOp = MirLowerer.CompoundAssignToBinary(op);
+            int opFlags = this.Sema.Types.IsUnsigned(lhsType) ? MirInstFlags.UnsignedOp() : MirInstFlags.None();
+            this.Emit(MirInst.MakeBinary(newVal, lhsType, binOp, curVal, rhsVal, opFlags, span));
+        }
+        return newVal;
+    }
+
+    private int TryLowerSingleEvalCompoundAssign(int nodeId, int lhsType) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.A < 0) { return -1; }
+        AstNode target = this.Arena.GetNode(n.A);
+        if (target.Kind == AstKind.IndexAccess) {
+            int idxPropSym = this.Sema.GetNodeSymbol(n.A);
+            if (idxPropSym > 0 && this.Sema.Symbols.GetSymbol(idxPropSym).Kind == SymbolKind.Property) {
+                int recvType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(target.A));
+                int ownerGen = (recvType > 0 && this.Sema.Types.GetType(recvType).Kind == TypeKind.GenericInst) ? recvType : 0;
+                int getterFid = this.ResolvePropAccessorFuncId(idxPropSym, ownerGen, 1);
+                int setterFid = this.ResolvePropAccessorFuncId(idxPropSym, ownerGen, 2);
+                if (getterFid < 0 || setterFid < 0) { return -1; }
+
+                int recvLocal = this.LowerStructReceiverArg(target.A, n.Span);
+                List<int> getArgs = new List<int>();
+                getArgs.Add(recvLocal);
+                for (int i = 0; i < target.ListLen; i = i + 1) {
+                    getArgs.Add(this.LowerExpr(this.Arena.GetChild(n.A, i)));
+                }
+                int curVal = this.AllocTemp(lhsType, n.Span);
+                int gStart = this.curFunc.AppendArgs(getArgs);
+                this.Emit(MirInst.MakeCallDirectFunc(curVal, lhsType, getterFid, gStart, getArgs.Count, n.Span));
+                if (this.NeedsArcType(lhsType)) { this.TrackOwnedTemp(curVal); }
+
+                int rhsVal = this.LowerExpr(n.B);
+                int newVal = this.EmitCompoundOpValue(n.Op, curVal, rhsVal, lhsType, n.B, n.Span);
+
+                List<int> setArgs = new List<int>();
+                for (int i = 0; i < getArgs.Count; i = i + 1) { setArgs.Add(getArgs[i]); }
+                setArgs.Add(newVal);
+                int sStart = this.curFunc.AppendArgs(setArgs);
+                this.Emit(MirInst.MakeCallDirectFunc(-1, this.Sema.Types.TypeVoid, setterFid, sStart, setArgs.Count, n.Span));
+                return newVal;
+            }
+            int arrType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(target.A));
+            SemaType arrTi = this.Sema.Types.GetType(arrType);
+            if (arrTi.Kind != TypeKind.Array && arrTi.Kind != TypeKind.Ptr) { return -1; }
+            if (arrTi.Rank > 1 || target.ListLen != 1) { return -1; }
+
+            int arrLocal = this.LowerExpr(target.A);
+            int idxLocal = this.LowerExpr(this.Arena.GetChild(n.A, 0));
+            int curVal = this.AllocTemp(lhsType, n.Span);
+            MirInst getInst = MirInst.MakeGetElem(curVal, lhsType, arrLocal, idxLocal, n.Span);
+            if (arrTi.Kind == TypeKind.Array) {
+                getInst.Flags = getInst.Flags | MirInstFlags.SoftBoundsCheck();
+            }
+            this.Emit(getInst);
+            int rhsVal = this.LowerExpr(n.B);
+            int newVal = this.EmitCompoundOpValue(n.Op, curVal, rhsVal, lhsType, n.B, n.Span);
+            this.LowerSafe1DArrayWrite(arrLocal, idxLocal, newVal, lhsType, n.Span);
+            return newVal;
+        }
+        if (target.Kind == AstKind.MemberAccess) {
+            int memSymId = this.Sema.GetNodeSymbol(n.A);
+            if (memSymId <= 0) { return -1; }
+            Symbol ms = this.Sema.Symbols.GetSymbol(memSymId);
+            if (!ms.IsValid() || ms.IsStatic()) { return -1; }
+            int recvType = this.GetNodeTypeSubst(target.A);
+            int recvUnwrapped = this.Sema.Types.UnwrapRef(recvType);
+            int baseLoc = this.LowerStructReceiverArg(target.A, n.Span);
+            if (ms.Kind == SymbolKind.Property) {
+                int ownerGen = recvUnwrapped > 0 ? MirGenericBuilder.ResolveAncestorTypeForOwner(this.Arena, this.Sema, this.Interner, recvUnwrapped, ms.ParentSymId) : 0;
+                int curVal = this.LowerPropertyRead(memSymId, baseLoc, ownerGen, lhsType, n.Span);
+                int rhsVal = this.LowerExpr(n.B);
+                int newVal = this.EmitCompoundOpValue(n.Op, curVal, rhsVal, lhsType, n.B, n.Span);
+                this.LowerPropertyWrite(memSymId, baseLoc, ownerGen, newVal, lhsType, n.Span);
+                return newVal;
+            }
+            if (ms.Kind == SymbolKind.Field) {
+                int fIdx = ms.SlotIndex;
+                int flags = MirInstFlags.None();
+                this.ResolveFieldAccessLayout(recvType, memSymId, ref fIdx, ref flags);
+                int curVal = this.AllocTemp(lhsType, n.Span);
+                this.Emit(MirInst.MakeGetField(curVal, lhsType, baseLoc, memSymId, fIdx, flags, n.Span));
+                int rhsVal = this.LowerExpr(n.B);
+                int newVal = this.EmitCompoundOpValue(n.Op, curVal, rhsVal, lhsType, n.B, n.Span);
+                this.EmitArcFieldStore(baseLoc, newVal, lhsType, memSymId, fIdx, flags, n.Span);
+                return newVal;
+            }
+        }
+        return -1;
     }
 
     private void StoreToLValue(int targetNodeId, int valLocal, int valType, SourceSpan span) {
