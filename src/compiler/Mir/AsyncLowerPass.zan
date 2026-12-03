@@ -565,9 +565,27 @@ public class AsyncLowerPass {
         int resumeOkBb = resumeFn.AddBlock();
 
         // Guard null awaited task -> treat as immediately completed with default value.
+        // For `await Task.Yield()`, never take the synchronous fast-path: per C# / Zan semantics
+        // Yield must always suspend and reschedule onto the worker pool (otherwise a fast worker
+        // completing the yield helper before the status check would run the continuation inline).
+        bool forceSuspend = false;
+        if (site.AwaitBlock >= 0 && site.AwaitBlock < origFn.Blocks.Count && mod.Symbols != null && mod.Interner != null) {
+            MirBlock origBlk = origFn.Blocks[site.AwaitBlock];
+            int srcLocal = site.AwaitInst.SrcA;
+            for (int ii = origBlk.Insts.Count - 2; ii >= 0; ii = ii - 1) {
+                MirInst defInst = origBlk.Insts[ii];
+                if (defInst.DstLocal == srcLocal) {
+                    if (defInst.Op == MirOp.Call &&
+                        IntrinsicCatalog.ResolveSymbol(mod.Symbols, mod.Interner, defInst.SymId) == IntrinsicKind.TaskYield) {
+                        forceSuspend = true;
+                    }
+                    break;
+                }
+            }
+        }
         awaitBlk.Insts.Add(MirInst.MakeConstNull(nullTask, taskVoidType, sp));
         awaitBlk.Insts.Add(MirInst.MakeCmp(condLocal, mod.Types.TypeBool, TokenKind.BangEq, childL, nullTask, MirInstFlags.None(), sp));
-        awaitBlk.Term = MirTerm.MakeBranch(condLocal, checkStatusBb, remappedContBb, sp);
+        awaitBlk.Term = MirTerm.MakeBranch(condLocal, forceSuspend ? suspendBb : checkStatusBb, remappedContBb, sp);
         awaitBlk.HasTerminator = true;
 
         // Check fast-path: child.status != 0 -> already completed/faulted.

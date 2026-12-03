@@ -49,6 +49,8 @@ public class AsyncCodegen {
     private nint suspendTy;
     private nint waitFn;
     private nint waitTy;
+    private nint waitDrainFn;
+    private nint waitDrainTy;
     private nint delayFn;
     private nint delayTy;
     private nint yieldFn;
@@ -75,6 +77,8 @@ public class AsyncCodegen {
         this.suspendTy = 0;
         this.waitFn = 0;
         this.waitTy = 0;
+        this.waitDrainFn = 0;
+        this.waitDrainTy = 0;
         this.delayFn = 0;
         this.delayTy = 0;
         this.yieldFn = 0;
@@ -97,6 +101,7 @@ public class AsyncCodegen {
         this.EmitCompleteOkBody(builder);
         this.EmitSuspendBody(builder);
         this.EmitWaitBody(builder);
+        this.EmitWaitDrainBody(builder);
         this.EmitDelayBody(builder);
         this.EmitYieldBody(builder);
 
@@ -153,6 +158,13 @@ public class AsyncCodegen {
         nint[] args = new nint[1];
         args[0] = taskPtr;
         builder.BuildCall2(this.waitTy, this.waitFn, args, "");
+    }
+
+    public void EmitWaitDrain(LlvmBuilder builder, nint taskPtr) {
+        this.EnsureHelpers(builder);
+        nint[] args = new nint[1];
+        args[0] = taskPtr;
+        builder.BuildCall2(this.waitDrainTy, this.waitDrainFn, args, "");
     }
 
     public nint EmitTaskDelay(LlvmBuilder builder, nint msI32) {
@@ -380,6 +392,7 @@ public class AsyncCodegen {
         this.completeFn = this.AddInternalFunc("zan_task_complete", voidTy, pComp, out this.completeTy);
         this.suspendFn = this.AddInternalFunc("zan_task_suspend", voidTy, p2Ptr, out this.suspendTy);
         this.waitFn = this.AddInternalFunc("zan_task_wait", voidTy, p1Ptr, out this.waitTy);
+        this.waitDrainFn = this.AddInternalFunc("zan_task_wait_drain", voidTy, p1Ptr, out this.waitDrainTy);
         this.delayFn = this.AddInternalFunc("zan_task_delay", ptrTy, p1I32, out this.delayTy);
         this.yieldFn = this.AddInternalFunc("zan_task_yield", ptrTy, p0, out this.yieldTy);
     }
@@ -692,6 +705,43 @@ public class AsyncCodegen {
         rArgs[0] = donePtr;
         builder.BuildCall2(runTy, runFn, rArgs, "");
         builder.BuildBr(doneBb);
+
+        builder.PositionAtEnd(doneBb);
+        builder.BuildRetVoid();
+    }
+
+    // Synchronous Task.Wait() / Task.Result driver (matches Stage0 C emit_task_member):
+    // loops atomic Acquire load of task->done (+20); if 0, runs zan_co_sched_run() to drain.
+    private void EmitWaitDrainBody(LlvmBuilder builder) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i32Ty = this.ctx.Int32Type();
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+
+        nint entryBb = this.mod.AppendBasicBlock(this.waitDrainFn, "entry");
+        nint checkBb = this.mod.AppendBasicBlock(this.waitDrainFn, "check");
+        nint runBb = this.mod.AppendBasicBlock(this.waitDrainFn, "sched.run");
+        nint doneBb = this.mod.AppendBasicBlock(this.waitDrainFn, "done");
+
+        builder.PositionAtEnd(entryBb);
+        nint task = this.mod.GetParam(this.waitDrainFn, 0U);
+        nint isNull = builder.BuildICmp(LlvmIntPredicate.Eq, task, nullPtr, "td.null");
+        builder.BuildCondBr(isNull, doneBb, checkBb);
+
+        builder.PositionAtEnd(checkBb);
+        nint donePtr = this.GepByte(builder, task, OffStatus, "td.done.p");
+        nint st = builder.BuildLoad2(i32Ty, donePtr, "td.done");
+        builder.SetAlignment(st, 4U);
+        builder.SetOrdering(st, LlvmAtomicOrdering.Acquire);
+        nint isDone = builder.BuildICmp(LlvmIntPredicate.Ne, st, this.ctx.ConstInt(i32Ty, 0UL, false), "td.isdone");
+        builder.BuildCondBr(isDone, doneBb, runBb);
+
+        builder.PositionAtEnd(runBb);
+        nint[] noArgs = new nint[0];
+        builder.BuildCall2(this.ensureInitTy, this.ensureInitFn, noArgs, "");
+        nint runTy = 0;
+        nint runFn = this.rt.GetCoSchedRun(out runTy);
+        builder.BuildCall2(runTy, runFn, noArgs, "");
+        builder.BuildBr(checkBb);
 
         builder.PositionAtEnd(doneBb);
         builder.BuildRetVoid();

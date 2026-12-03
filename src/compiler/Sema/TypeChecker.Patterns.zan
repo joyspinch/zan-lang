@@ -413,6 +413,30 @@ public partial class TypeChecker {
         return this.Types.TypeObject;
     }
 
+    private int ResolveQueryGroupingGenericSym() {
+        int sym = this.Symbols.LookupFullName(this.Interner.Intern("System.Linq.Grouping"));
+        if (sym > 0) { return sym; }
+        int grpName = this.Interner.Intern("Grouping");
+        int symCount = this.Symbols.SymbolCount();
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            Symbol s = this.Symbols.GetSymbol(sid);
+            if (s.IsValid() && s.Kind == SymbolKind.Class && s.NameId == grpName && this.Symbols.GetTypeParamCount(sid) == 1) {
+                return sid;
+            }
+        }
+        return 0;
+    }
+
+    private int MakeQueryListType(int elemType) {
+        int listSym = this.ResolveQueryListGenericSym();
+        if (listSym > 0) {
+            List<int> tArgs = new List<int>();
+            tArgs.Add(elemType);
+            return this.Types.MakeGenericInst(this.Symbols.GetSymbol(listSym).TypeId, tArgs);
+        }
+        return this.Types.TypeObject;
+    }
+
     private int CheckQueryExpr(int nodeId, int expectedTypeId) {
         AstNode n = this.Arena.GetNode(nodeId);
         int srcType = n.A >= 0 ? this.Types.UnwrapRef(this.CheckExpr(n.A, this.Types.TypeError)) : this.Types.TypeError;
@@ -430,9 +454,114 @@ public partial class TypeChecker {
         int outElemType = elemType;
         for (int i = 0; i < n.ListLen; i = i + 1) {
             int cid = this.Arena.GetChild(nodeId, i);
-            int ct = this.Types.UnwrapRef(this.CheckExpr(cid, this.Types.TypeError));
-            if (i == n.ListLen - 1 && ct > 0 && !this.Types.IsError(ct)) {
-                outElemType = ct;
+            AstNode c = this.Arena.GetNode(cid);
+            if (c.Kind != AstKind.QueryClause) {
+                int ct = this.Types.UnwrapRef(this.CheckExpr(cid, this.Types.TypeError));
+                if (i == n.ListLen - 1 && ct > 0 && !this.Types.IsError(ct)) {
+                    outElemType = ct;
+                }
+                continue;
+            }
+            if (c.Flags == 0) {
+                // Secondary `from y in expr`
+                int subSrc = c.A >= 0 ? this.Types.UnwrapRef(this.CheckExpr(c.A, this.Types.TypeError)) : this.Types.TypeError;
+                int subElem = this.DeduceQuerySourceElemType(subSrc);
+                if (c.NameId > 0) {
+                    int sSym = this.DeclarePatternBinding(c.NameId, subElem, cid);
+                    if (sSym > 0 && cid >= 0 && cid < this.NodeSymbols.Length) {
+                        this.NodeSymbols[cid] = sSym;
+                    }
+                }
+                outElemType = subElem;
+            } else if (c.Flags == 1) {
+                // `where pred`
+                if (c.A >= 0) {
+                    this.CheckExpr(c.A, this.Types.TypeBool);
+                }
+            } else if (c.Flags == 2) {
+                // `let y = expr`
+                int vt = c.A >= 0 ? this.Types.UnwrapRef(this.CheckExpr(c.A, this.Types.TypeError)) : this.Types.TypeObject;
+                if (vt <= 0 || this.Types.IsError(vt)) { vt = this.Types.TypeObject; }
+                if (c.NameId > 0) {
+                    int lSym = this.DeclarePatternBinding(c.NameId, vt, cid);
+                    if (lSym > 0 && cid >= 0 && cid < this.NodeSymbols.Length) {
+                        this.NodeSymbols[cid] = lSym;
+                    }
+                }
+            } else if (c.Flags == 3) {
+                // `orderby k1 [asc|desc], ...`
+                for (int k = 0; k < c.ListLen; k = k + 1) {
+                    int kid = this.Arena.GetChild(cid, k);
+                    AstNode kn = this.Arena.GetNode(kid);
+                    if (kn.A >= 0) {
+                        this.CheckExpr(kn.A, this.Types.TypeError);
+                    }
+                }
+            } else if (c.Flags == 4) {
+                // `join y in innerSrc on outerKey equals innerKey [into g]`
+                Scope queryScope = this.curScope;
+                this.curScope = saved;
+                int innerSrcTy = c.A >= 0 ? this.Types.UnwrapRef(this.CheckExpr(c.A, this.Types.TypeError)) : this.Types.TypeError;
+                int innerElem = this.DeduceQuerySourceElemType(innerSrcTy);
+                this.curScope = queryScope;
+                if (c.B >= 0) {
+                    this.CheckExpr(c.B, this.Types.TypeError);
+                }
+                Scope innerKeyScope = new Scope(saved, this.curMethodSymId);
+                this.curScope = innerKeyScope;
+                int joinSym = c.NameId > 0 ? this.DeclarePatternBinding(c.NameId, innerElem, cid) : 0;
+                if (joinSym > 0 && cid >= 0 && cid < this.NodeSymbols.Length) {
+                    this.NodeSymbols[cid] = joinSym;
+                }
+                if (c.C >= 0) {
+                    this.CheckExpr(c.C, this.Types.TypeError);
+                }
+                this.curScope = queryScope;
+                if (c.D >= 0) {
+                    AstNode intoN = this.Arena.GetNode(c.D);
+                    int groupListTy = this.MakeQueryListType(innerElem);
+                    int intoSym = intoN.NameId > 0 ? this.DeclarePatternBinding(intoN.NameId, groupListTy, c.D) : 0;
+                    if (intoSym > 0 && c.D < this.NodeSymbols.Length) {
+                        this.NodeSymbols[c.D] = intoSym;
+                    }
+                } else if (joinSym > 0) {
+                    this.curScope.Declare(c.NameId, joinSym);
+                }
+            } else if (c.Flags == 5) {
+                // `group elemExpr by keyExpr [into g]`
+                int elTy = c.A >= 0 ? this.Types.UnwrapRef(this.CheckExpr(c.A, this.Types.TypeError)) : elemType;
+                if (elTy <= 0 || this.Types.IsError(elTy)) { elTy = this.Types.TypeObject; }
+                if (c.B >= 0) {
+                    this.CheckExpr(c.B, this.Types.TypeError);
+                }
+                int grpSym = this.ResolveQueryGroupingGenericSym();
+                int grpTy = this.Types.TypeObject;
+                if (grpSym > 0) {
+                    List<int> gArgs = new List<int>();
+                    gArgs.Add(elTy);
+                    grpTy = this.Types.MakeGenericInst(this.Symbols.GetSymbol(grpSym).TypeId, gArgs);
+                }
+                outElemType = grpTy;
+                if (c.NameId > 0) {
+                    this.curScope = new Scope(saved, this.curMethodSymId);
+                    int intoSym = this.DeclarePatternBinding(c.NameId, grpTy, cid);
+                    if (intoSym > 0 && cid >= 0 && cid < this.NodeSymbols.Length) {
+                        this.NodeSymbols[cid] = intoSym;
+                    }
+                }
+            } else if (c.Flags == 6) {
+                // `select projExpr [into g]`
+                int pt = c.A >= 0 ? this.Types.UnwrapRef(this.CheckExpr(c.A, this.Types.TypeError)) : outElemType;
+                if (pt > 0 && !this.Types.IsError(pt)) {
+                    outElemType = pt;
+                }
+                if (c.NameId > 0) {
+                    this.curScope = new Scope(saved, this.curMethodSymId);
+                    int intoSym = this.DeclarePatternBinding(c.NameId, outElemType, cid);
+                    if (intoSym > 0 && cid >= 0 && cid < this.NodeSymbols.Length) {
+                        this.NodeSymbols[cid] = intoSym;
+                    }
+                }
             }
         }
 
