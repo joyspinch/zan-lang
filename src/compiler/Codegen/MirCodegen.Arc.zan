@@ -23,6 +23,15 @@ public partial class MirCodegen {
     private int genDtorTableCount;
     private nint clsDtorTableGlobal;
     private int clsDtorTableCount;
+    private bool needsAllocMetrics;
+    private bool needsHeapDiag;
+    private nint fgTableGlobal;
+    private int fgTableCount;
+    private nint fgNamesGlobal;
+    private nint genFgTableGlobal;
+    private int genFgTableCount;
+    private nint clsFgTableGlobal;
+    private int clsFgTableCount;
 
     // ---- Capability 4: Inline Unsigned Array Bounds Check Lowering ----
 
@@ -447,6 +456,13 @@ public partial class MirCodegen {
         this.genDtorTableCount = 0;
         this.clsDtorTableGlobal = 0;
         this.clsDtorTableCount = 0;
+        this.fgTableGlobal = 0;
+        this.fgTableCount = 0;
+        this.fgNamesGlobal = 0;
+        this.genFgTableGlobal = 0;
+        this.genFgTableCount = 0;
+        this.clsFgTableGlobal = 0;
+        this.clsFgTableCount = 0;
         if (this.mir.Symbols == null) { return; }
 
         int symCount = this.mir.Symbols.SymbolCount();
@@ -562,6 +578,291 @@ public partial class MirCodegen {
                 this.mod.SetInitializer(cGlob, this.ctx.ConstArray(ptrTy, cEntries));
                 this.clsDtorTableGlobal = cGlob;
                 this.clsDtorTableCount = cLen;
+            }
+        }
+
+        if (this.needsHeapDiag) {
+            this.BuildFieldGraphTables();
+        }
+    }
+
+    private void ScanGcTelemetryNeeds() {
+        this.needsAllocMetrics = false;
+        this.needsHeapDiag = false;
+        if (this.mir == null || this.mir.Funcs == null || this.mir.Interner == null) { return; }
+        for (int i = 0; i < this.mir.Funcs.Count; i = i + 1) {
+            MirFunc fn = this.mir.Funcs[i];
+            if (fn == null || fn.IsPruned || !fn.IsExtern) { continue; }
+            string sym = "";
+            if (fn.ExternSymbolId > 0) { sym = this.mir.Interner.Get(fn.ExternSymbolId); }
+            if ((sym == null || sym.Length == 0) && fn.NameId > 0) { sym = this.mir.Interner.Get(fn.NameId); }
+            if (sym == null || sym.Length == 0) { continue; }
+            if (sym == "zan_rt_alloc_bytes_thread" || sym == "zan_rt_alloc_bytes_total") {
+                this.needsAllocMetrics = true;
+            } else if (sym == "zan_gc_detect_cycles" || sym == "zan_gc_collect_cycles" ||
+                       sym == "zan_gc_write_heap_snapshot" || sym == "zan_rt_heap_diagnostics_enable") {
+                this.needsHeapDiag = true;
+            }
+        }
+    }
+
+    private bool IsStrongRefFieldForGc(int typeId) {
+        if (typeId <= 0 || this.mir.Types == null) { return false; }
+        SemaType ti = this.mir.Types.GetType(typeId);
+        if (ti.Kind == TypeKind.Class || ti.Kind == TypeKind.Interface ||
+            ti.Kind == TypeKind.Object || ti.Kind == TypeKind.Delegate ||
+            ti.Kind == TypeKind.String || ti.Kind == TypeKind.Array) {
+            return true;
+        }
+        if (ti.Kind == TypeKind.GenericInst) {
+            MirGenericSpec spec = this.mir.FindGenericSpec(typeId);
+            return spec == null || !spec.IsStruct;
+        }
+        return false;
+    }
+
+    private nint EmitFieldGraphGlobal(string gName, uint kind, uint refCount, uint instSize, uint[] pairs) {
+        nint i32Ty = this.ctx.Int32Type();
+        int pairCount = pairs != null ? (pairs.Length / 2) : 0;
+        int totalI32 = 4 + pairCount * 2;
+        nint[] vals = new nint[totalI32];
+        vals[0] = this.ctx.ConstInt(i32Ty, (ulong)kind, false);
+        vals[1] = this.ctx.ConstInt(i32Ty, (ulong)refCount, false);
+        vals[2] = this.ctx.ConstInt(i32Ty, (ulong)instSize, false);
+        vals[3] = this.ctx.ConstInt(i32Ty, 0UL, false);
+        for (int i = 0; i < pairCount; i = i + 1) {
+            vals[4 + i * 2] = this.ctx.ConstInt(i32Ty, (ulong)pairs[i * 2], false);
+            vals[4 + i * 2 + 1] = this.ctx.ConstInt(i32Ty, (ulong)pairs[i * 2 + 1], false);
+        }
+        nint arrTy = this.ctx.ArrayType(i32Ty, (ulong)totalI32);
+        nint glob = this.mod.AddGlobal(arrTy, gName);
+        this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+        this.mod.SetGlobalConstant(glob, true);
+        this.mod.SetInitializer(glob, this.ctx.ConstArray(i32Ty, vals));
+        return glob;
+    }
+
+    private nint EmitSiteTynameEntry(string gName, string typeName) {
+        nint ptrTy = this.ctx.PtrType();
+        nint[] elems = new nint[1];
+        elems[0] = this.mapper.ConstStringLiteralPtr(typeName);
+        nint arrTy = this.ctx.ArrayType(ptrTy, 1UL);
+        nint glob = this.mod.AddGlobal(arrTy, gName);
+        this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+        this.mod.SetGlobalConstant(glob, true);
+        this.mod.SetInitializer(glob, this.ctx.ConstArray(ptrTy, elems));
+        return glob;
+    }
+
+    private void BuildFieldGraphTables() {
+        nint ptrTy = this.ctx.PtrType();
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+        int symCount = this.mir.Symbols.SymbolCount();
+        Dictionary<int, nint> fgBySite = new Dictionary<int, nint>();
+        Dictionary<int, nint> nameBySite = new Dictionary<int, nint>();
+        int maxSiteId = 0;
+
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            if (this.mir.HasReachabilityInfo && !this.mir.IsTypeReachable(sid)) { continue; }
+            Symbol s = this.mir.Symbols.GetSymbol(sid);
+            if (!s.IsValid() || s.Kind != SymbolKind.Class) { continue; }
+            if (this.mir.Symbols.GetTypeParamCount(sid) > 0) { continue; }
+
+            List<uint> offs = new List<uint>();
+            int cur = sid;
+            int guard = 0;
+            while (cur > 0 && guard < 32) {
+                guard = guard + 1;
+                int mLen = this.mir.Symbols.GetMemberCount(cur);
+                for (int i = 0; i < mLen; i = i + 1) {
+                    int fSid = this.mir.Symbols.GetMember(cur, i);
+                    Symbol ms = this.mir.Symbols.GetSymbol(fSid);
+                    if (ms.Kind != SymbolKind.Field || ms.IsStatic()) { continue; }
+                    if ((ms.Flags & AstFlags.Weak()) != 0) { continue; }
+                    if (!this.IsStrongRefFieldForGc(ms.TypeId)) { continue; }
+                    int off = this.mapper.GetFieldByteOffset(fSid, ms.SlotIndex);
+                    if (off >= 0) { offs.Add((uint)off); }
+                }
+                cur = this.mir.Symbols.GetSymbol(cur).BaseSymId;
+            }
+            int payloadBytes = this.mapper.GetClassPayloadSize(s.TypeId, sid);
+            uint[] pairs = new uint[offs.Count * 2];
+            for (int k = 0; k < offs.Count; k = k + 1) {
+                pairs[k * 2] = offs[k];
+                pairs[k * 2 + 1] = 1U;
+            }
+            uint fgKind = offs.Count > 0 ? 0U : 3U;
+            fgBySite[sid] = this.EmitFieldGraphGlobal(
+                "zan_fg_c" + Convert.ToString(sid),
+                fgKind,
+                (uint)offs.Count,
+                (uint)(payloadBytes > 0 ? payloadBytes : 0),
+                pairs
+            );
+            string cname = this.mir.Interner.Get(s.NameId);
+            if (cname != null && cname.Length > 0) {
+                nameBySite[sid] = this.EmitSiteTynameEntry("zan_fgn_c" + Convert.ToString(sid), cname);
+            }
+            if (sid > maxSiteId) { maxSiteId = sid; }
+        }
+
+        if (maxSiteId > 0) {
+            int tableLen = maxSiteId + 1;
+            nint[] fgEntries = new nint[tableLen];
+            nint[] nameEntries = new nint[tableLen];
+            for (int i = 0; i < tableLen; i = i + 1) {
+                nint g = 0;
+                fgEntries[i] = fgBySite.TryGetValue(i, out g) ? g : nullPtr;
+                nint nm = 0;
+                nameEntries[i] = nameBySite.TryGetValue(i, out nm) ? nm : nullPtr;
+            }
+            nint arrTy = this.ctx.ArrayType(ptrTy, (ulong)tableLen);
+            nint fgGlob = this.mod.AddGlobal(arrTy, "zan_fg_table");
+            this.mod.SetLinkage(fgGlob, LlvmLinkage.Internal);
+            this.mod.SetGlobalConstant(fgGlob, true);
+            this.mod.SetInitializer(fgGlob, this.ctx.ConstArray(ptrTy, fgEntries));
+            this.fgTableGlobal = fgGlob;
+            this.fgTableCount = tableLen;
+
+            nint nmGlob = this.mod.AddGlobal(arrTy, "zan_fgn_table");
+            this.mod.SetLinkage(nmGlob, LlvmLinkage.Internal);
+            this.mod.SetGlobalConstant(nmGlob, true);
+            this.mod.SetInitializer(nmGlob, this.ctx.ConstArray(ptrTy, nameEntries));
+            this.fgNamesGlobal = nmGlob;
+        }
+
+        // Generic instantiations (siteId in [0x00100001 .. 0x001FFFFF]).
+        if (this.mir.GenericSpecs != null && this.mir.GenericSpecs.Count > 0) {
+            Dictionary<int, nint> genFgByIdx = new Dictionary<int, nint>();
+            int maxGenIdx = 0;
+            for (int gi = 0; gi < this.mir.GenericSpecs.Count; gi = gi + 1) {
+                MirGenericSpec spec = this.mir.GenericSpecs[gi];
+                if (spec == null || spec.IsStruct || spec.SiteId <= MirGenericBuilder.GenericSiteIdBase) { continue; }
+                if (this.mir.HasReachabilityInfo && !this.mir.IsGenericSpecReachable(spec.SpecId)) { continue; }
+                int idx = spec.SiteId - MirGenericBuilder.GenericSiteIdBase;
+
+                bool emittedListFg = false;
+                string tmplName = "";
+                if (spec.TemplateSymId > 0) {
+                    Symbol tmplSym = this.mir.Symbols.GetSymbol(spec.TemplateSymId);
+                    if (tmplSym.IsValid()) { tmplName = this.mir.Interner.Get(tmplSym.NameId); }
+                }
+                if (tmplName == "List" && spec.TypeArgIds != null && spec.TypeArgIds.Count == 1 &&
+                    this.IsStrongRefFieldForGc(spec.TypeArgIds[0])) {
+                    int itemsOff = -1;
+                    int countOff = -1;
+                    for (int fi = 0; fi < spec.FieldOrder.Count; fi = fi + 1) {
+                        int fSid = spec.FieldOrder[fi];
+                        Symbol ms = this.mir.Symbols.GetSymbol(fSid);
+                        string fnm = this.mir.Interner.Get(ms.NameId);
+                        int off = spec.GetFieldOffset(fSid);
+                        if (off < 0) { off = this.mapper.GetFieldByteOffset(fSid, ms.SlotIndex); }
+                        if (fnm == "items") { itemsOff = off; }
+                        else if (fnm == "count") { countOff = off; }
+                    }
+                    if (itemsOff >= 0 && countOff >= 0) {
+                        uint[] lPairs = new uint[2];
+                        lPairs[0] = (uint)itemsOff;
+                        lPairs[1] = (uint)countOff;
+                        genFgByIdx[idx] = this.EmitFieldGraphGlobal(
+                            "zan_fg_g" + Convert.ToString(gi),
+                            4U,
+                            1U,
+                            (uint)(spec.PayloadSize > 0 ? spec.PayloadSize : 0),
+                            lPairs
+                        );
+                        emittedListFg = true;
+                    }
+                }
+
+                if (!emittedListFg) {
+                    List<uint> offs = new List<uint>();
+                    for (int fi = 0; fi < spec.FieldOrder.Count; fi = fi + 1) {
+                        int fSid = spec.FieldOrder[fi];
+                        Symbol ms = this.mir.Symbols.GetSymbol(fSid);
+                        if (ms.IsStatic() || (ms.Flags & AstFlags.Weak()) != 0) { continue; }
+                        int fTid = spec.GetFieldType(fSid);
+                        if (fTid <= 0) { fTid = ms.TypeId; }
+                        if (!this.IsStrongRefFieldForGc(fTid)) { continue; }
+                        int off = spec.GetFieldOffset(fSid);
+                        if (off < 0) { off = this.mapper.GetFieldByteOffset(fSid, ms.SlotIndex); }
+                        if (off >= 0) { offs.Add((uint)off); }
+                    }
+                    uint[] pairs = new uint[offs.Count * 2];
+                    for (int k = 0; k < offs.Count; k = k + 1) {
+                        pairs[k * 2] = offs[k];
+                        pairs[k * 2 + 1] = 1U;
+                    }
+                    genFgByIdx[idx] = this.EmitFieldGraphGlobal(
+                        "zan_fg_g" + Convert.ToString(gi),
+                        offs.Count > 0 ? 0U : 3U,
+                        (uint)offs.Count,
+                        (uint)(spec.PayloadSize > 0 ? spec.PayloadSize : 0),
+                        pairs
+                    );
+                }
+                if (idx > maxGenIdx) { maxGenIdx = idx; }
+            }
+            if (maxGenIdx > 0) {
+                int gLen = maxGenIdx + 1;
+                nint[] gEntries = new nint[gLen];
+                for (int i = 0; i < gLen; i = i + 1) {
+                    nint g = 0;
+                    gEntries[i] = genFgByIdx.TryGetValue(i, out g) ? g : nullPtr;
+                }
+                nint gArrTy = this.ctx.ArrayType(ptrTy, (ulong)gLen);
+                nint gGlob = this.mod.AddGlobal(gArrTy, "zan_gen_fg_table");
+                this.mod.SetLinkage(gGlob, LlvmLinkage.Internal);
+                this.mod.SetGlobalConstant(gGlob, true);
+                this.mod.SetInitializer(gGlob, this.ctx.ConstArray(ptrTy, gEntries));
+                this.genFgTableGlobal = gGlob;
+                this.genFgTableCount = gLen;
+            }
+        }
+
+        // Heap closures (siteId in [0x00200001 .. 0x002FFFFF]).
+        if (this.mir.Closures != null && this.mir.Closures.Count > 0) {
+            Dictionary<int, nint> clsFgByIdx = new Dictionary<int, nint>();
+            int maxClsIdx = 0;
+            for (int ciIdx = 0; ciIdx < this.mir.Closures.Count; ciIdx = ciIdx + 1) {
+                MirClosureInfo ci = this.mir.Closures[ciIdx];
+                if (ci == null || ci.DirectFuncId >= 0 || ci.SiteId <= 0x00200000) { continue; }
+                List<uint> offs = new List<uint>();
+                int capCount = ci.CaptureOffsets.Count < ci.CaptureTypes.Count ? ci.CaptureOffsets.Count : ci.CaptureTypes.Count;
+                for (int k = 0; k < capCount; k = k + 1) {
+                    if (this.IsStrongRefFieldForGc(ci.CaptureTypes[k])) {
+                        offs.Add((uint)ci.CaptureOffsets[k]);
+                    }
+                }
+                uint[] pairs = new uint[offs.Count * 2];
+                for (int k = 0; k < offs.Count; k = k + 1) {
+                    pairs[k * 2] = offs[k];
+                    pairs[k * 2 + 1] = 1U;
+                }
+                int idx = ci.SiteId - 0x00200000;
+                clsFgByIdx[idx] = this.EmitFieldGraphGlobal(
+                    "zan_fg_cls" + Convert.ToString(ciIdx),
+                    offs.Count > 0 ? 0U : 3U,
+                    (uint)offs.Count,
+                    (uint)(ci.EnvPayloadSize > 0 ? ci.EnvPayloadSize : 24),
+                    pairs
+                );
+                if (idx > maxClsIdx) { maxClsIdx = idx; }
+            }
+            if (maxClsIdx > 0) {
+                int cLen = maxClsIdx + 1;
+                nint[] cEntries = new nint[cLen];
+                for (int i = 0; i < cLen; i = i + 1) {
+                    nint g = 0;
+                    cEntries[i] = clsFgByIdx.TryGetValue(i, out g) ? g : nullPtr;
+                }
+                nint cArrTy = this.ctx.ArrayType(ptrTy, (ulong)cLen);
+                nint cGlob = this.mod.AddGlobal(cArrTy, "zan_cls_fg_table");
+                this.mod.SetLinkage(cGlob, LlvmLinkage.Internal);
+                this.mod.SetGlobalConstant(cGlob, true);
+                this.mod.SetInitializer(cGlob, this.ctx.ConstArray(ptrTy, cEntries));
+                this.clsFgTableGlobal = cGlob;
+                this.clsFgTableCount = cLen;
             }
         }
     }
@@ -854,6 +1155,51 @@ public partial class MirCodegen {
             exArgs[2] = this.clsDtorTableGlobal != 0 ? this.clsDtorTableGlobal : this.ctx.ConstPointerNull(ptrTy);
             exArgs[3] = this.ctx.ConstInt(i64Ty, (ulong)this.clsDtorTableCount, false);
             this.builder.BuildCall2(regExTy, regExFn, exArgs, "");
+        }
+        if (this.needsAllocMetrics) {
+            nint hookTy = 0;
+            nint hookFn = this.rt.GetCoreSetAllocHook(out hookTy);
+            nint addTy = 0;
+            nint addFn = this.rt.GetRtAllocAdd(out addTy);
+            nint[] aArgs = new nint[1];
+            aArgs[0] = addFn;
+            this.builder.BuildCall2(hookTy, hookFn, aArgs, "");
+        }
+        if (this.needsHeapDiag) {
+            nint ptrTy = this.ctx.PtrType();
+            nint i64Ty = this.ctx.Int64Type();
+            nint setLiveTy = 0;
+            nint setLiveFn = this.rt.GetCoreSetLiveHooks(out setLiveTy);
+            nint liveRegTy = 0;
+            nint liveRegFn = this.rt.GetRtLiveRegister(out liveRegTy);
+            nint liveUnregTy = 0;
+            nint liveUnregFn = this.rt.GetRtLiveUnregister(out liveUnregTy);
+            nint[] lArgs = new nint[2];
+            lArgs[0] = liveRegFn;
+            lArgs[1] = liveUnregFn;
+            this.builder.BuildCall2(setLiveTy, setLiveFn, lArgs, "");
+
+            if (this.fgTableGlobal != 0 && this.fgTableCount > 0) {
+                nint regFgTy = 0;
+                nint regFgFn = this.rt.GetRtRegisterSiteFieldGraphs(out regFgTy);
+                nint[] fArgs = new nint[3];
+                fArgs[0] = this.fgTableGlobal;
+                fArgs[1] = this.fgNamesGlobal != 0 ? this.fgNamesGlobal : this.ctx.ConstPointerNull(ptrTy);
+                fArgs[2] = this.ctx.ConstInt(i64Ty, (ulong)this.fgTableCount, false);
+                this.builder.BuildCall2(regFgTy, regFgFn, fArgs, "");
+            }
+
+            nint regFgExTy = 0;
+            nint regFgExFn = this.rt.GetRtRegisterSiteFieldGraphsEx(out regFgExTy);
+            nint arcRelTy = 0;
+            nint arcRelFn = this.rt.GetArcRelease(out arcRelTy);
+            nint[] fxArgs = new nint[5];
+            fxArgs[0] = this.genFgTableGlobal != 0 ? this.genFgTableGlobal : this.ctx.ConstPointerNull(ptrTy);
+            fxArgs[1] = this.ctx.ConstInt(i64Ty, (ulong)this.genFgTableCount, false);
+            fxArgs[2] = this.clsFgTableGlobal != 0 ? this.clsFgTableGlobal : this.ctx.ConstPointerNull(ptrTy);
+            fxArgs[3] = this.ctx.ConstInt(i64Ty, (ulong)this.clsFgTableCount, false);
+            fxArgs[4] = arcRelFn;
+            this.builder.BuildCall2(regFgExTy, regFgExFn, fxArgs, "");
         }
     }
 
