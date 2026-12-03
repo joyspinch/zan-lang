@@ -176,7 +176,7 @@ public partial class MirCodegen {
                 fnVals[f] = this.funcDecls[f].FnVal;
             }
             this.vtables = new VTableBuilder(this.ctx, this.mod, this.mir, this.mapper, fnVals);
-            this.vtables.BuildAll(this.builder);
+            this.vtables.BuildAll(this.builder, this.rt);
             this.reflectCg = new ReflectCodegen(
                 this.ctx,
                 this.mod,
@@ -1471,10 +1471,15 @@ public partial class MirCodegen {
         int payloadSize = spec != null
             ? (spec.PayloadSize > 0 ? spec.PayloadSize : 8)
             : this.mapper.GetClassPayloadSize(inst.TypeId, inst.SymId);
+        uint fallbackSiteId = (uint)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimOther);
         uint siteId = spec != null
             ? (uint)(spec.SiteId & 0x00FFFFFF)
-            : (inst.SymId > 0 ? (uint)(inst.SymId & 0x00FFFFFF) : 1U);
-        if (siteId == 0U) { siteId = 1U; }
+            : (inst.SymId > 0 ? (uint)(inst.SymId & 0x00FFFFFF) : 0U);
+        if (siteId == 0U && inst.TypeId == this.mir.Types.TypeObject && this.mir.Symbols != null && this.mir.Interner != null) {
+            int objSym = this.mir.Symbols.LookupFullName(this.mir.Interner.Intern("System.Object"));
+            if (objSym > 0) { siteId = (uint)(objSym & 0x00FFFFFF); }
+        }
+        if (siteId == 0U) { siteId = fallbackSiteId; }
 
         nint vtableGlob = 0;
         if (spec != null) {
@@ -1722,6 +1727,9 @@ public partial class MirCodegen {
         int recvLocal = this.curFunc.ArgPool[inst.ArgStart];
         Symbol ms = this.mir.Symbols.GetSymbol(inst.SymId);
         if (this.TryEmitNonObjectVirtualCall(inst, recvLocal, ms)) {
+            return;
+        }
+        if (this.TryEmitObjectVirtualCall(inst, recvLocal, ms)) {
             return;
         }
         nint objPtr = this.LoadLocal(recvLocal);
@@ -2132,9 +2140,41 @@ public partial class MirCodegen {
             this.builder.BuildCall2(pTy, pFn, pArgs, "");
 
             nint relTy = 0;
-            nint relFn = this.rt.GetArcRelease(out relTy);
+            nint relFn = this.rt.GetStrRelease(out relTy);
             nint[] relArgs = new nint[1];
             relArgs[0] = tmpStr;
+            this.builder.BuildCall2(relTy, relFn, relArgs, "");
+            return;
+        }
+
+        if (argTi.Kind == TypeKind.Null) {
+            if (isLine) {
+                nint emptyStr = this.mapper.EmitStringLiteralPtr(this.builder, "");
+                nint pTy = 0;
+                nint pFn = this.rt.GetIoPrintlnStr(out pTy);
+                nint[] pArgs = new nint[1];
+                pArgs[0] = emptyStr;
+                this.builder.BuildCall2(pTy, pFn, pArgs, "");
+            }
+            return;
+        }
+
+        if (argTi.Kind == TypeKind.Object || argTi.Kind == TypeKind.Class ||
+            argTi.Kind == TypeKind.Interface ||
+            (argTi.Kind == TypeKind.GenericInst && !this.mapper.IsStructValueType(argTid))) {
+            nint objStr = this.vtables != null
+                ? this.vtables.EmitCallObjectToString(this.builder, val)
+                : this.mapper.EmitStringLiteralPtr(this.builder, "");
+            nint pTy = 0;
+            nint pFn = isLine ? this.rt.GetIoPrintlnStr(out pTy) : this.rt.GetIoPrintStr(out pTy);
+            nint[] pArgs = new nint[1];
+            pArgs[0] = objStr;
+            this.builder.BuildCall2(pTy, pFn, pArgs, "");
+
+            nint relTy = 0;
+            nint relFn = this.rt.GetStrRelease(out relTy);
+            nint[] relArgs = new nint[1];
+            relArgs[0] = objStr;
             this.builder.BuildCall2(relTy, relFn, relArgs, "");
             return;
         }
@@ -2549,10 +2589,13 @@ public partial class MirCodegen {
             }
         }
 
-        // Nullable value-type wrapping/unwrapping (`T -> T?`, `null -> T?`, `T? -> T`).
+        // Nullable value-type wrapping/unwrapping (`T -> T?`, `null -> T?`, `object -> T?`, `T? -> T`, `T? -> object`).
         if (dstTi.Kind == TypeKind.Nullable && this.mir.Types.IsValueType(dstTi.ElemTypeId)) {
             if (srcTi.Kind == TypeKind.Null) {
                 return this.ctx.ConstNull(dstLl);
+            }
+            if (srcPtr && this.curLlvmFn != 0) {
+                return this.EmitNullableFromPtr(val, srcTypeId, dstTypeId);
             }
             nint innerVal = this.CoerceValue(val, srcTypeId, dstTi.ElemTypeId);
             nint agg = this.ctx.ConstNull(dstLl);
@@ -2560,6 +2603,9 @@ public partial class MirCodegen {
             return this.builder.BuildInsertValue(agg, innerVal, 1U, "nul.setval");
         }
         if (srcTi.Kind == TypeKind.Nullable && this.mir.Types.IsValueType(srcTi.ElemTypeId) && dstTi.Kind != TypeKind.Nullable) {
+            if (dstPtr && this.curLlvmFn != 0) {
+                return this.EmitNullableToPtr(val, srcTypeId, dstTypeId);
+            }
             nint innerVal = this.builder.BuildExtractValue(val, 1U, "nul.getval");
             return this.CoerceValue(innerVal, srcTi.ElemTypeId, dstTypeId);
         }

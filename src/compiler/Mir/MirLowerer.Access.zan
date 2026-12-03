@@ -1409,6 +1409,60 @@ public partial class MirLowerer {
         }
     }
 
+    private void EnsureGenericSpecVirtualImpls(MirGenericSpec spec) {
+        if (spec == null || spec.TemplateSymId <= 0) { return; }
+        int symToString = this.Interner != null ? this.Interner.Intern("ToString") : -1;
+        int symObj = this.Interner != null ? this.Sema.Symbols.LookupFullName(this.Interner.Intern("System.Object")) : 0;
+
+        // Collect class hierarchy from derived up to root, then iterate root -> derived so overrides win.
+        List<int> chain = new List<int>();
+        int cur = spec.TemplateSymId;
+        int guard = 0;
+        while (cur > 0 && guard < 64) {
+            chain.Add(cur);
+            cur = this.Sema.Symbols.GetSymbol(cur).BaseSymId;
+            guard = guard + 1;
+        }
+
+        for (int c = chain.Count - 1; c >= 0; c = c - 1) {
+            int cid = chain[c];
+            bool isGenericOwner = this.Sema.Symbols.GetTypeParamCount(cid) > 0;
+            int ownerGenTid = isGenericOwner
+                ? MirGenericBuilder.ResolveAncestorTypeForOwner(this.Arena, this.Sema, this.Interner, spec.GenericTypeId, cid)
+                : 0;
+            int mCount = this.Sema.Symbols.GetMemberCount(cid);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mid = this.Sema.Symbols.GetMember(cid, i);
+                Symbol ms = this.Sema.Symbols.GetSymbol(mid);
+                if (ms.Kind != SymbolKind.Method || ms.IsStatic()) { continue; }
+                if ((ms.Flags & AstFlags.Abstract()) != 0) { continue; }
+                if (this.Sema.Symbols.GetTypeParamCount(mid) > 0) { continue; }
+
+                bool isVirtualSlot = !spec.IsStruct && ms.SlotIndex >= 0;
+                bool isToString = symToString > 0 && ms.NameId == symToString &&
+                                  this.Sema.Symbols.GetParamCount(mid) == 0 && cid != symObj;
+                if (!isVirtualSlot && !isToString) { continue; }
+
+                int implFid = -1;
+                if (isGenericOwner) {
+                    if (ownerGenTid > 0) {
+                        implFid = this.EnsureGenericFuncSpec(mid, ownerGenTid, null);
+                    }
+                } else {
+                    implFid = this.module.LookupFuncBySym(mid);
+                }
+                if (implFid >= 0) {
+                    if (isVirtualSlot) {
+                        spec.VirtualMethodFuncs[ms.SlotIndex] = implFid;
+                    }
+                    if (isToString) {
+                        spec.ToStringFuncId = implFid;
+                    }
+                }
+            }
+        }
+    }
+
     // ---- Special Builtin Member Calls (`T?.GetValueOrDefault`, `enum/decimal/char .ToString()`) ----
 
     private int TryLowerSpecialMemberCall(int nodeId, AstNode callee, int callSymId, int exprType) {
