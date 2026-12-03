@@ -15,7 +15,9 @@ public class MirPrunePass {
     private List<int> worklist;
     private HashSet<int> instantiatedTypes;
     private HashSet<int> instantiatedSpecs;
+    private HashSet<int> reflectedTypes;
     private bool usesDecimal;
+    private bool usesReflection;
 
     private MirPrunePass(MirModule mod) {
         this.mod = mod;
@@ -23,7 +25,9 @@ public class MirPrunePass {
         this.worklist = new List<int>();
         this.instantiatedTypes = new HashSet<int>();
         this.instantiatedSpecs = new HashSet<int>();
+        this.reflectedTypes = new HashSet<int>();
         this.usesDecimal = false;
+        this.usesReflection = false;
     }
 
     public static void Run(MirModule mod) {
@@ -44,6 +48,18 @@ public class MirPrunePass {
 
         this.SeedRoots();
         this.DrainWorklist();
+        if (this.usesReflection) {
+            List<int> liveTypes = new List<int>();
+            foreach (int tSym in this.mod.ReachableTypes) {
+                if (!this.IsStdlibSymbol(tSym)) {
+                    liveTypes.Add(tSym);
+                }
+            }
+            for (int i = 0; i < liveTypes.Count; i = i + 1) {
+                this.MarkTypeReflected(liveTypes[i]);
+            }
+            this.DrainWorklist();
+        }
         this.RebuildStaticInitFunc();
         this.KeepDecimalMarkerIfUsed();
         this.ApplyPrunedFlags();
@@ -191,6 +207,36 @@ public class MirPrunePass {
         }
     }
 
+    private void MarkTypeReflected(int typeSymId) {
+        if (typeSymId <= 0 || this.mod.Symbols == null) { return; }
+        this.MarkTypeInstantiated(typeSymId);
+        if (!this.reflectedTypes.Add(typeSymId)) { return; }
+        Symbol ts = this.mod.Symbols.GetSymbol(typeSymId);
+        if (!ts.IsValid()) { return; }
+        if (ts.BaseSymId > 0 && ts.BaseSymId != typeSymId) {
+            this.MarkTypeReflected(ts.BaseSymId);
+        }
+        int mCount = this.mod.Symbols.GetMemberCount(typeSymId);
+        for (int i = 0; i < mCount; i = i + 1) {
+            int mid = this.mod.Symbols.GetMember(typeSymId, i);
+            Symbol ms = this.mod.Symbols.GetSymbol(mid);
+            if (!ms.IsValid()) { continue; }
+            if (ms.Kind == SymbolKind.Method || ms.Kind == SymbolKind.Ctor) {
+                if (this.mod.Symbols.GetTypeParamCount(mid) == 0) {
+                    int mfid = this.mod.LookupFuncBySym(mid);
+                    if (mfid >= 0) { this.MarkFuncReachable(mfid); }
+                }
+            } else if (ms.Kind == SymbolKind.Property) {
+                int gfid = this.mod.FindPropGetterFunc(mid);
+                if (gfid >= 0) { this.MarkFuncReachable(gfid); }
+                int sfid = this.mod.FindPropSetterFunc(mid);
+                if (sfid >= 0) { this.MarkFuncReachable(sfid); }
+            } else if (ms.Kind == SymbolKind.Field && ms.IsStatic()) {
+                this.mod.ReachableStaticGlobals.Add(mid);
+            }
+        }
+    }
+
     private bool TypeImplementsAnyInterface(int typeSymId) {
         int cur = typeSymId;
         int guard = 0;
@@ -331,6 +377,12 @@ public class MirPrunePass {
         this.ScanTypeId(inst.TypeId, false);
         switch (inst.Op) {
             case MirOp.Call:
+                if ((inst.Flags & MirInstFlags.DirectFuncId()) == 0 && inst.SymId < 0) {
+                    int ik = 0 - inst.SymId;
+                    if (ik >= 900 && ik <= 960) {
+                        this.usesReflection = true;
+                    }
+                }
                 this.ScanCallTarget(inst.SymId, (inst.Flags & MirInstFlags.DirectFuncId()) != 0);
                 break;
 
@@ -381,6 +433,17 @@ public class MirPrunePass {
             case MirOp.IsInst:
             case MirOp.AsInst:
                 this.ScanTypeId(inst.TypeId, true);
+                break;
+
+            case MirOp.TypeOf:
+                this.usesReflection = true;
+                if (inst.FieldIdx > 0 && this.mod.Types != null) {
+                    this.ScanTypeId(inst.FieldIdx, true);
+                    SemaType qti = this.mod.Types.GetType(inst.FieldIdx);
+                    if (qti.SymId > 0) {
+                        this.MarkTypeReflected(qti.SymId);
+                    }
+                }
                 break;
 
             default:
