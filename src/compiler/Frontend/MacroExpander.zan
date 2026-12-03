@@ -1,0 +1,689 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+
+namespace Zan.Compiler.Frontend;
+
+// Compile-time AST metaprogramming pass (Pillar 9):
+//   1. Expands [Derive(Debug, Equatable, Clone, Hash, Default)] into real AST method bodies.
+//   2. Expands hygienic statement macros (`macro Name(a, b) { ... }`), expression macros
+//      (`macro Name(a, b) => expr;`), and built-in macros (`stringify!`, `concat!`, `file!`, `line!`).
+// Runs before Binder/TypeChecker so every expanded AST node is type-checked and lowered uniformly.
+public class MacroExpander {
+    private AstArena arena;
+    private StringInterner interner;
+    private DiagEngine diag;
+    private TargetSpec target;
+    private SourceMap sourceMap;
+    private Parser parser;
+    private Dictionary<int, int> macros;
+    private int hygieneSeq;
+    private int symDerive;
+    private int symStringify;
+    private int symConcat;
+    private int symFile;
+    private int symLine;
+    private int symStaticAssert;
+
+    public static void ExpandAll(
+        AstArena arena,
+        StringInterner interner,
+        DiagEngine diag,
+        TargetSpec target,
+        SourceMap sourceMap,
+        Parser parser,
+        List<int> unitRoots
+    ) {
+        if (arena == null || interner == null || unitRoots == null || unitRoots.Count == 0) {
+            return;
+        }
+        int symDerive = interner.Intern("Derive");
+        int symStringify = interner.Intern("stringify");
+        int symConcat = interner.Intern("concat");
+        int symFile = interner.Intern("file");
+        int symLine = interner.Intern("line");
+        int symStaticAssert = interner.Intern("static_assert");
+
+        // Fast linear O(N) gate: skip entirely when no macros, macro calls, or [Derive] exist.
+        bool hasWork = false;
+        int nCount = arena.NodeCount();
+        for (int i = 0; i < nCount; i = i + 1) {
+            AstNode n = arena.GetNode(i);
+            if (n.Kind == AstKind.MacroDecl) {
+                hasWork = true;
+                break;
+            }
+            if (n.Kind == AstKind.AttrNode && n.NameId == symDerive) {
+                hasWork = true;
+                break;
+            }
+            if (n.Kind == AstKind.Call && (n.Flags & AstFlags.Postfix()) != 0) {
+                hasWork = true;
+                break;
+            }
+        }
+        if (!hasWork) { return; }
+
+        MacroExpander exp = new MacroExpander(
+            arena, interner, diag, target, sourceMap, parser,
+            symDerive, symStringify, symConcat, symFile, symLine, symStaticAssert
+        );
+        exp.Run(unitRoots);
+    }
+
+    private MacroExpander(
+        AstArena arena,
+        StringInterner interner,
+        DiagEngine diag,
+        TargetSpec target,
+        SourceMap sourceMap,
+        Parser parser,
+        int symDerive,
+        int symStringify,
+        int symConcat,
+        int symFile,
+        int symLine,
+        int symStaticAssert
+    ) {
+        this.arena = arena;
+        this.interner = interner;
+        this.diag = diag;
+        this.target = target;
+        this.sourceMap = sourceMap;
+        this.parser = parser;
+        this.macros = new Dictionary<int, int>();
+        this.hygieneSeq = 0;
+        this.symDerive = symDerive;
+        this.symStringify = symStringify;
+        this.symConcat = symConcat;
+        this.symFile = symFile;
+        this.symLine = symLine;
+        this.symStaticAssert = symStaticAssert;
+    }
+
+    private void Run(List<int> unitRoots) {
+        // Pass 1: collect all macro declarations across units.
+        for (int u = 0; u < unitRoots.Count; u = u + 1) {
+            this.CollectMacros(unitRoots[u]);
+        }
+
+        // Pass 2: expand [Derive(...)] on classes/structs.
+        for (int u = 0; u < unitRoots.Count; u = u + 1) {
+            this.ExpandDerivesInNode(unitRoots[u]);
+        }
+
+        // Pass 3: expand macro invocations across all units.
+        for (int u = 0; u < unitRoots.Count; u = u + 1) {
+            this.ExpandNode(unitRoots[u], 0);
+        }
+    }
+
+    private void CollectMacros(int nodeId) {
+        if (nodeId < 0) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.MacroDecl && n.NameId > 0) {
+            this.macros[n.NameId] = nodeId;
+            return;
+        }
+        if (n.Kind == AstKind.Unit || n.Kind == AstKind.Namespace ||
+            n.Kind == AstKind.ClassDecl || n.Kind == AstKind.StructDecl) {
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                this.CollectMacros(this.arena.GetChild(nodeId, i));
+            }
+        }
+    }
+
+    // ---- Part 1: [Derive(Debug, Equatable, Clone, Hash, Default)] ----
+
+    private void ExpandDerivesInNode(int nodeId) {
+        if (nodeId < 0) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.ClassDecl || n.Kind == AstKind.StructDecl) {
+            this.ExpandDerivesOnType(nodeId);
+        }
+        if (n.Kind == AstKind.Unit || n.Kind == AstKind.Namespace ||
+            n.Kind == AstKind.ClassDecl || n.Kind == AstKind.StructDecl) {
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                this.ExpandDerivesInNode(this.arena.GetChild(nodeId, i));
+            }
+        }
+    }
+
+    private void ExpandDerivesOnType(int declId) {
+        AstNode decl = this.arena.GetNode(declId);
+        if (decl.C < 0 || decl.NameId <= 0) { return; }
+        AstNode attrList = this.arena.GetNode(decl.C);
+        if (attrList.Kind != AstKind.NodeList) { return; }
+
+        bool wantDebug = false;
+        bool wantEq = false;
+        bool wantClone = false;
+        bool wantHash = false;
+        bool wantDefault = false;
+        for (int i = 0; i < attrList.ListLen; i = i + 1) {
+            int aId = this.arena.GetChild(decl.C, i);
+            AstNode an = this.arena.GetNode(aId);
+            if (an.Kind != AstKind.AttrNode) { continue; }
+            string aName = an.NameId > 0 ? this.interner.Get(an.NameId) : "";
+            int dot = aName.LastIndexOf(".");
+            if (dot >= 0) { aName = aName.Substring(dot + 1); }
+            if (aName != "Derive") { continue; }
+            for (int j = 0; j < an.ListLen; j = j + 1) {
+                int argId = this.arena.GetChild(aId, j);
+                AstNode arg = this.arena.GetNode(argId);
+                string tr = "";
+                if (arg.Kind == AstKind.Ident && arg.NameId > 0) {
+                    tr = this.interner.Get(arg.NameId);
+                } else if (arg.Kind == AstKind.LitString && arg.NameId > 0) {
+                    tr = this.interner.Get(arg.NameId);
+                }
+                if (tr == "Debug") { wantDebug = true; }
+                else if (tr == "Equatable" || tr == "Eq") { wantEq = true; }
+                else if (tr == "Clone") { wantClone = true; }
+                else if (tr == "Hash") { wantHash = true; }
+                else if (tr == "Default") { wantDefault = true; }
+            }
+        }
+        if (!wantDebug && !wantEq && !wantClone && !wantHash && !wantDefault) { return; }
+
+        bool isClass = decl.Kind == AstKind.ClassDecl;
+        string tname = this.interner.Get(decl.NameId);
+
+        List<int> fields = new List<int>();
+        bool hasToString = false;
+        bool hasEquals = false;
+        bool hasOpEq = false;
+        bool hasOpNe = false;
+        bool hasClone = false;
+        bool hasGetHashCode = false;
+        bool hasDefault = false;
+        bool anyCtor = false;
+        bool hasZeroCtor = false;
+
+        for (int i = 0; i < decl.ListLen; i = i + 1) {
+            int mid = this.arena.GetChild(declId, i);
+            AstNode m = this.arena.GetNode(mid);
+            if (m.Kind == AstKind.FieldDecl && (m.Flags & AstFlags.Static()) == 0 && m.NameId > 0) {
+                fields.Add(mid);
+            } else if (m.Kind == AstKind.MethodDecl && m.NameId > 0) {
+                string mn = this.interner.Get(m.NameId);
+                if (mn == "ToString" && m.ListLen == 0) { hasToString = true; }
+                else if (mn == "Equals" && m.ListLen == 1) { hasEquals = true; }
+                else if (mn == "Clone" && m.ListLen == 0) { hasClone = true; }
+                else if (mn == "GetHashCode" && m.ListLen == 0) { hasGetHashCode = true; }
+                else if (mn == "Default" && m.ListLen == 0) { hasDefault = true; }
+            } else if (m.Kind == AstKind.OperatorDecl) {
+                if (m.Op == TokenKind.EqEq) { hasOpEq = true; }
+                else if (m.Op == TokenKind.BangEq) { hasOpNe = true; }
+            } else if (m.Kind == AstKind.CtorDecl && (m.Flags & AstFlags.Static()) == 0) {
+                anyCtor = true;
+                if (m.ListLen == 0) { hasZeroCtor = true; }
+            }
+        }
+        bool hasDefaultCtor = !anyCtor || hasZeroCtor;
+
+        StringBuilder sb = new StringBuilder();
+        sb.Append(isClass ? "class " : "struct ");
+        sb.Append(tname);
+        sb.Append(" {\n");
+
+        if (wantDebug && !hasToString) {
+            sb.Append("    public ");
+            if (isClass) { sb.Append("override "); }
+            sb.Append("string ToString() {\n");
+            if (fields.Count == 0) {
+                sb.Append("        return \""); sb.Append(tname); sb.Append(" { }\";\n");
+            } else {
+                sb.Append("        return \""); sb.Append(tname); sb.Append(" { \"");
+                for (int i = 0; i < fields.Count; i = i + 1) {
+                    AstNode f = this.arena.GetNode(fields[i]);
+                    string fn = this.interner.Get(f.NameId);
+                    if (i > 0) {
+                        sb.Append(" + \", ");
+                    } else {
+                        sb.Append(" + \"");
+                    }
+                    sb.Append(fn); sb.Append(" = \" + ");
+                    if (this.IsPrimitiveOrStringType(f.A)) {
+                        sb.Append("this."); sb.Append(fn);
+                    } else {
+                        sb.Append("this."); sb.Append(fn); sb.Append(".ToString()");
+                    }
+                }
+                sb.Append(" + \" }\";\n");
+            }
+            sb.Append("    }\n");
+        }
+
+        if (wantEq) {
+            if (!hasEquals) {
+                sb.Append("    public bool Equals("); sb.Append(tname); sb.Append(" other) {\n");
+                if (isClass) {
+                    sb.Append("        if ((object)other == null) { return false; }\n");
+                }
+                if (fields.Count == 0) {
+                    sb.Append("        return true;\n");
+                } else {
+                    sb.Append("        return ");
+                    for (int i = 0; i < fields.Count; i = i + 1) {
+                        AstNode f = this.arena.GetNode(fields[i]);
+                        string fn = this.interner.Get(f.NameId);
+                        if (i > 0) { sb.Append(" && "); }
+                        if (this.IsPrimitiveOrStringType(f.A)) {
+                            sb.Append("(this."); sb.Append(fn); sb.Append(" == other."); sb.Append(fn); sb.Append(")");
+                        } else {
+                            sb.Append("this."); sb.Append(fn); sb.Append(".Equals(other."); sb.Append(fn); sb.Append(")");
+                        }
+                    }
+                    sb.Append(";\n");
+                }
+                sb.Append("    }\n");
+            }
+            if (!hasOpEq) {
+                sb.Append("    public static bool operator ==("); sb.Append(tname); sb.Append(" a, "); sb.Append(tname); sb.Append(" b) {\n");
+                if (isClass) {
+                    sb.Append("        if ((object)a == null) { return (object)b == null; }\n");
+                }
+                sb.Append("        return a.Equals(b);\n    }\n");
+            }
+            if (!hasOpNe) {
+                sb.Append("    public static bool operator !=("); sb.Append(tname); sb.Append(" a, "); sb.Append(tname); sb.Append(" b) {\n");
+                sb.Append("        return !(a == b);\n    }\n");
+            }
+        }
+
+        if (wantClone && !hasClone) {
+            sb.Append("    public "); sb.Append(tname); sb.Append(" Clone() {\n");
+            if (!isClass || hasDefaultCtor) {
+                sb.Append("        "); sb.Append(tname); sb.Append(" cVal = new "); sb.Append(tname); sb.Append("();\n");
+                for (int i = 0; i < fields.Count; i = i + 1) {
+                    string fn = this.interner.Get(this.arena.GetNode(fields[i]).NameId);
+                    sb.Append("        cVal."); sb.Append(fn); sb.Append(" = this."); sb.Append(fn); sb.Append(";\n");
+                }
+                sb.Append("        return cVal;\n");
+            } else {
+                sb.Append("        return new "); sb.Append(tname); sb.Append("(");
+                for (int i = 0; i < fields.Count; i = i + 1) {
+                    string fn = this.interner.Get(this.arena.GetNode(fields[i]).NameId);
+                    if (i > 0) { sb.Append(", "); }
+                    sb.Append("this."); sb.Append(fn);
+                }
+                sb.Append(");\n");
+            }
+            sb.Append("    }\n");
+        }
+
+        if (wantHash && !hasGetHashCode) {
+            sb.Append("    public ");
+            if (isClass) { sb.Append("override "); }
+            sb.Append("int GetHashCode() {\n");
+            sb.Append("        int hVal = 17;\n");
+            for (int i = 0; i < fields.Count; i = i + 1) {
+                AstNode f = this.arena.GetNode(fields[i]);
+                string fn = this.interner.Get(f.NameId);
+                string ftName = this.SimpleTypeName(f.A);
+                if (ftName == "int" || ftName == "uint" || ftName == "short" || ftName == "ushort" ||
+                    ftName == "byte" || ftName == "sbyte" || ftName == "char") {
+                    sb.Append("        hVal = hVal * 31 + (int)this."); sb.Append(fn); sb.Append(";\n");
+                } else if (ftName == "long" || ftName == "ulong" || ftName == "nint" || ftName == "nuint") {
+                    sb.Append("        hVal = hVal * 31 + (int)(this."); sb.Append(fn); sb.Append(" ^ (this."); sb.Append(fn); sb.Append(" >> 32));\n");
+                } else if (ftName == "bool") {
+                    sb.Append("        hVal = hVal * 31 + (this."); sb.Append(fn); sb.Append(" ? 1231 : 1237);\n");
+                } else if (ftName == "float" || ftName == "double") {
+                    sb.Append("        hVal = hVal * 31 + (int)(this."); sb.Append(fn); sb.Append(" * 1000.0);\n");
+                } else if (ftName == "string") {
+                    sb.Append("        hVal = hVal * 31 + (this."); sb.Append(fn); sb.Append(" != null ? this."); sb.Append(fn); sb.Append(".Length : 0);\n");
+                } else {
+                    sb.Append("        hVal = hVal * 31 + this."); sb.Append(fn); sb.Append(".GetHashCode();\n");
+                }
+            }
+            sb.Append("        return hVal;\n    }\n");
+        }
+
+        if (wantDefault && !hasDefault) {
+            sb.Append("    public static "); sb.Append(tname); sb.Append(" Default() {\n");
+            if (!isClass || hasDefaultCtor) {
+                sb.Append("        return new "); sb.Append(tname); sb.Append("();\n");
+            } else {
+                sb.Append("        return null;\n");
+            }
+            sb.Append("    }\n");
+        }
+
+        sb.Append("}\n");
+
+        string src = sb.ToString();
+        int fileId = this.sourceMap.AddFile("<derive:" + tname + ">", src);
+        Lexer lexer = new Lexer(fileId, src, this.interner, this.diag, this.target);
+        List<Token> tokens = lexer.Tokenize();
+        int genUnit = this.parser.ParseUnit(fileId, tokens);
+        if (genUnit < 0) { return; }
+        AstNode gu = this.arena.GetNode(genUnit);
+        if (gu.ListLen <= 0) { return; }
+        int genTypeId = this.arena.GetChild(genUnit, 0);
+        AstNode genType = this.arena.GetNode(genTypeId);
+        if (genType.ListLen <= 0) { return; }
+
+        List<int> merged = new List<int>();
+        for (int i = 0; i < decl.ListLen; i = i + 1) {
+            merged.Add(this.arena.GetChild(declId, i));
+        }
+        for (int i = 0; i < genType.ListLen; i = i + 1) {
+            merged.Add(this.arena.GetChild(genTypeId, i));
+        }
+        ChildSlice slice = this.arena.AddChildList(merged);
+        decl = this.arena.GetNode(declId);
+        decl.ListStart = slice.Start;
+        decl.ListLen = slice.Length;
+        this.arena.SetNode(declId, decl);
+    }
+
+    private string SimpleTypeName(int typeNodeId) {
+        if (typeNodeId < 0) { return ""; }
+        AstNode tn = this.arena.GetNode(typeNodeId);
+        if (tn.Kind != AstKind.TypeNamed || tn.NameId <= 0) { return ""; }
+        return this.interner.Get(tn.NameId);
+    }
+
+    private bool IsPrimitiveOrStringType(int typeNodeId) {
+        if (typeNodeId < 0) { return false; }
+        AstNode tn = this.arena.GetNode(typeNodeId);
+        if (tn.Kind == AstKind.TypeArray || tn.Kind == AstKind.TypeNullable) { return true; }
+        string nm = this.SimpleTypeName(typeNodeId);
+        return nm == "int" || nm == "uint" || nm == "long" || nm == "ulong" ||
+               nm == "short" || nm == "ushort" || nm == "byte" || nm == "sbyte" ||
+               nm == "float" || nm == "double" || nm == "bool" || nm == "char" ||
+               nm == "string" || nm == "nint" || nm == "nuint" || nm == "decimal";
+    }
+
+    // ---- Part 2: Hygienic Expression & Statement Macro Expansion ----
+
+    private int ExpandNode(int nodeId, int depth) {
+        if (nodeId < 0) { return -1; }
+        if (depth > 32) { return nodeId; }
+
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.MacroDecl) { return nodeId; }
+
+        // Block: splice statement macro expansions inline so hygiene & multi-statement bodies work cleanly.
+        if (n.Kind == AstKind.Block) {
+            bool changed = false;
+            List<int> outStmts = new List<int>();
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                int sId = this.arena.GetChild(nodeId, i);
+                List<int> spliced = this.TryExpandStmtMacro(sId, depth);
+                if (spliced != null) {
+                    changed = true;
+                    for (int k = 0; k < spliced.Count; k = k + 1) {
+                        outStmts.Add(this.ExpandNode(spliced[k], depth + 1));
+                    }
+                } else {
+                    int ns = this.ExpandNode(sId, depth);
+                    if (ns != sId) { changed = true; }
+                    outStmts.Add(ns);
+                }
+            }
+            if (changed) {
+                ChildSlice slice = this.arena.AddChildList(outStmts);
+                n = this.arena.GetNode(nodeId);
+                n.ListStart = slice.Start;
+                n.ListLen = slice.Length;
+                this.arena.SetNode(nodeId, n);
+            }
+            return nodeId;
+        }
+
+        // Macro call expression: `name!(args...)`
+        if (n.Kind == AstKind.Call && (n.Flags & AstFlags.Postfix()) != 0 && n.A >= 0) {
+            AstNode callee = this.arena.GetNode(n.A);
+            if (callee.Kind == AstKind.Ident && callee.NameId > 0) {
+                int expanded = this.TryExpandExprMacro(nodeId, callee.NameId, depth);
+                if (expanded >= 0) {
+                    return this.ExpandNode(expanded, depth + 1);
+                }
+            }
+        }
+
+        // Recurse into fixed slots A, B, C, D and variable children list.
+        int nA = this.ExpandNode(n.A, depth);
+        int nB = this.ExpandNode(n.B, depth);
+        int nC = this.ExpandNode(n.C, depth);
+        int nD = this.ExpandNode(n.D, depth);
+        bool slotChanged = (nA != n.A) || (nB != n.B) || (nC != n.C) || (nD != n.D);
+
+        bool listChanged = false;
+        List<int> newChildren = null;
+        if (n.ListLen > 0) {
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                int cid = this.arena.GetChild(nodeId, i);
+                int ncid = this.ExpandNode(cid, depth);
+                if (ncid != cid && !listChanged) {
+                    listChanged = true;
+                    newChildren = new List<int>();
+                    for (int j = 0; j < i; j = j + 1) {
+                        newChildren.Add(this.arena.GetChild(nodeId, j));
+                    }
+                }
+                if (listChanged) {
+                    newChildren.Add(ncid);
+                }
+            }
+        }
+
+        if (slotChanged || listChanged) {
+            n = this.arena.GetNode(nodeId);
+            n.A = nA;
+            n.B = nB;
+            n.C = nC;
+            n.D = nD;
+            if (listChanged && newChildren != null) {
+                ChildSlice slice = this.arena.AddChildList(newChildren);
+                n.ListStart = slice.Start;
+                n.ListLen = slice.Length;
+            }
+            this.arena.SetNode(nodeId, n);
+        }
+        return nodeId;
+    }
+
+    private List<int> TryExpandStmtMacro(int stmtId, int depth) {
+        if (stmtId < 0 || depth > 32) { return null; }
+        AstNode st = this.arena.GetNode(stmtId);
+        if (st.Kind != AstKind.ExprStmt || st.A < 0) { return null; }
+        AstNode call = this.arena.GetNode(st.A);
+        if (call.Kind != AstKind.Call || (call.Flags & AstFlags.Postfix()) == 0 || call.A < 0) { return null; }
+        AstNode callee = this.arena.GetNode(call.A);
+        if (callee.Kind != AstKind.Ident || callee.NameId <= 0) { return null; }
+
+        int mNodeId = -1;
+        if (!this.macros.TryGetValue(callee.NameId, out mNodeId) || mNodeId < 0) { return null; }
+        AstNode mDecl = this.arena.GetNode(mNodeId);
+        if (mDecl.B < 0 || this.arena.GetNode(mDecl.B).Kind != AstKind.Block) { return null; }
+
+        Dictionary<int, int> paramMap = this.BuildParamMap(mNodeId, st.A);
+        Dictionary<int, int> hygMap = new Dictionary<int, int>();
+        this.hygieneSeq = this.hygieneSeq + 1;
+        this.CollectHygieneLocals(mDecl.B, this.hygieneSeq, hygMap);
+
+        AstNode bodyBlk = this.arena.GetNode(mDecl.B);
+        List<int> result = new List<int>();
+        for (int i = 0; i < bodyBlk.ListLen; i = i + 1) {
+            result.Add(this.CloneAndSubst(this.arena.GetChild(mDecl.B, i), paramMap, hygMap, call.Span));
+        }
+        return result;
+    }
+
+    private int TryExpandExprMacro(int callId, int nameId, int depth) {
+        if (depth > 32) { return -1; }
+        AstNode call = this.arena.GetNode(callId);
+
+        if (nameId == this.symStaticAssert) {
+            return -1;
+        }
+        if (nameId == this.symStringify) {
+            string text = "";
+            if (call.ListLen > 0) {
+                AstNode arg0 = this.arena.GetNode(this.arena.GetChild(callId, 0));
+                text = this.ExtractSourceText(arg0.Span);
+            }
+            return this.MakeStringLit(text, call.Span);
+        }
+        if (nameId == this.symConcat) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < call.ListLen; i = i + 1) {
+                int cid = this.ExpandNode(this.arena.GetChild(callId, i), depth + 1);
+                AstNode cn = this.arena.GetNode(cid);
+                if (cn.Kind == AstKind.LitString && cn.NameId > 0) {
+                    sb.Append(this.interner.Get(cn.NameId));
+                } else if (cn.Kind == AstKind.LitInt) {
+                    sb.Append(Convert.ToString(cn.IntVal));
+                } else if (cn.Kind == AstKind.LitBool) {
+                    sb.Append(cn.IntVal != 0L ? "true" : "false");
+                } else if (cn.Kind == AstKind.LitFloat) {
+                    sb.Append(Convert.ToString(cn.FloatVal));
+                } else if (cn.Kind == AstKind.LitChar) {
+                    sb.Append(Convert.ToString((char)cn.IntVal));
+                } else {
+                    sb.Append(this.ExtractSourceText(cn.Span));
+                }
+            }
+            return this.MakeStringLit(sb.ToString(), call.Span);
+        }
+        if (nameId == this.symFile) {
+            string fname = "<unknown>";
+            SourceFile sf = this.sourceMap != null ? this.sourceMap.GetFile(call.Span.FileId) : null;
+            if (sf != null && sf.Path != null && sf.Path.Length > 0) {
+                string p = sf.Path.Replace("\\", "/");
+                int slash = p.LastIndexOf("/");
+                fname = slash >= 0 ? p.Substring(slash + 1) : p;
+            }
+            return this.MakeStringLit(fname, call.Span);
+        }
+        if (nameId == this.symLine) {
+            int lineNo = 0;
+            if (this.sourceMap != null) {
+                SourceLineCol lc = this.sourceMap.ResolveSpan(call.Span);
+                lineNo = lc.Line;
+            }
+            AstNode li = new AstNode(AstKind.LitInt, call.Span);
+            li.IntVal = (long)lineNo;
+            return this.arena.AllocNode(li);
+        }
+
+        int mNodeId = -1;
+        if (!this.macros.TryGetValue(nameId, out mNodeId) || mNodeId < 0) { return -1; }
+        AstNode mDecl = this.arena.GetNode(mNodeId);
+        if (mDecl.B < 0 || this.arena.GetNode(mDecl.B).Kind == AstKind.Block) { return -1; }
+
+        Dictionary<int, int> paramMap = this.BuildParamMap(mNodeId, callId);
+        Dictionary<int, int> emptyHyg = new Dictionary<int, int>();
+        return this.CloneAndSubst(mDecl.B, paramMap, emptyHyg, call.Span);
+    }
+
+    private Dictionary<int, int> BuildParamMap(int macroNodeId, int callNodeId) {
+        Dictionary<int, int> map = new Dictionary<int, int>();
+        AstNode mDecl = this.arena.GetNode(macroNodeId);
+        AstNode call = this.arena.GetNode(callNodeId);
+        int count = mDecl.ListLen < call.ListLen ? mDecl.ListLen : call.ListLen;
+        for (int i = 0; i < count; i = i + 1) {
+            AstNode pn = this.arena.GetNode(this.arena.GetChild(macroNodeId, i));
+            if (pn.NameId > 0) {
+                map[pn.NameId] = this.arena.GetChild(callNodeId, i);
+            }
+        }
+        return map;
+    }
+
+    private void CollectHygieneLocals(int nodeId, int seq, Dictionary<int, int> hygMap) {
+        if (nodeId < 0) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.VarDecl && n.NameId > 0 && !hygMap.ContainsKey(n.NameId)) {
+            string orig = this.interner.Get(n.NameId);
+            hygMap[n.NameId] = this.interner.Intern(orig + "_mhyg_" + Convert.ToString(seq));
+        }
+        this.CollectHygieneLocals(n.A, seq, hygMap);
+        this.CollectHygieneLocals(n.B, seq, hygMap);
+        this.CollectHygieneLocals(n.C, seq, hygMap);
+        this.CollectHygieneLocals(n.D, seq, hygMap);
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.CollectHygieneLocals(this.arena.GetChild(nodeId, i), seq, hygMap);
+        }
+    }
+
+    private int CloneAndSubst(int nodeId, Dictionary<int, int> paramMap, Dictionary<int, int> hygMap, SourceSpan callSpan) {
+        if (nodeId < 0) { return -1; }
+        AstNode n = this.arena.GetNode(nodeId);
+
+        if (n.Kind == AstKind.Ident && n.NameId > 0) {
+            int argNodeId = -1;
+            if (paramMap != null && paramMap.TryGetValue(n.NameId, out argNodeId) && argNodeId >= 0) {
+                return this.CloneTree(argNodeId);
+            }
+            int renamed = 0;
+            if (hygMap != null && hygMap.TryGetValue(n.NameId, out renamed) && renamed > 0) {
+                AstNode rn = n;
+                rn.NameId = renamed;
+                rn.Span = callSpan;
+                return this.arena.AllocNode(rn);
+            }
+        }
+
+        AstNode copy = n;
+        copy.Span = callSpan;
+        if (n.Kind == AstKind.VarDecl && n.NameId > 0 && hygMap != null) {
+            int renamed = 0;
+            if (hygMap.TryGetValue(n.NameId, out renamed) && renamed > 0) {
+                copy.NameId = renamed;
+            }
+        }
+        copy.A = this.CloneAndSubst(n.A, paramMap, hygMap, callSpan);
+        copy.B = this.CloneAndSubst(n.B, paramMap, hygMap, callSpan);
+        copy.C = this.CloneAndSubst(n.C, paramMap, hygMap, callSpan);
+        copy.D = this.CloneAndSubst(n.D, paramMap, hygMap, callSpan);
+
+        if (n.ListLen > 0) {
+            List<int> ch = new List<int>();
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                ch.Add(this.CloneAndSubst(this.arena.GetChild(nodeId, i), paramMap, hygMap, callSpan));
+            }
+            return this.arena.AllocNodeWithChildren(copy, ch);
+        }
+        return this.arena.AllocNode(copy);
+    }
+
+    private int CloneTree(int nodeId) {
+        if (nodeId < 0) { return -1; }
+        AstNode n = this.arena.GetNode(nodeId);
+        AstNode copy = n;
+        copy.A = this.CloneTree(n.A);
+        copy.B = this.CloneTree(n.B);
+        copy.C = this.CloneTree(n.C);
+        copy.D = this.CloneTree(n.D);
+        if (n.ListLen > 0) {
+            List<int> ch = new List<int>();
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                ch.Add(this.CloneTree(this.arena.GetChild(nodeId, i)));
+            }
+            return this.arena.AllocNodeWithChildren(copy, ch);
+        }
+        return this.arena.AllocNode(copy);
+    }
+
+    private int MakeStringLit(string val, SourceSpan span) {
+        AstNode lit = new AstNode(AstKind.LitString, span);
+        lit.NameId = this.interner.Intern(val != null ? val : "");
+        return this.arena.AllocNode(lit);
+    }
+
+    private string ExtractSourceText(SourceSpan span) {
+        if (this.sourceMap == null) { return ""; }
+        SourceFile sf = this.sourceMap.GetFile(span.FileId);
+        if (sf == null || sf.Text == null) { return ""; }
+        int s = span.Start;
+        int e = span.End();
+        if (s < 0) { s = 0; }
+        if (e > sf.Text.Length) { e = sf.Text.Length; }
+        if (e <= s) { return ""; }
+        return sf.Text.Substring(s, e - s);
+    }
+}
