@@ -1512,4 +1512,396 @@ public partial class MirCodegen {
         }
         return false;
     }
+
+    // ---- Lifted Nullable Value-Type Operations (`T? op T?`, `T? op T`, `op T?`) ----
+
+    private bool IsValueNullableType(int tid, out int elemTid) {
+        elemTid = 0;
+        if (tid <= 0 || this.mir == null || this.mir.Types == null) { return false; }
+        SemaType ti = this.mir.Types.GetType(tid);
+        if (ti.Kind == TypeKind.Nullable && ti.ElemTypeId > 0 && this.mir.Types.IsValueType(ti.ElemTypeId)) {
+            elemTid = ti.ElemTypeId;
+            return true;
+        }
+        return false;
+    }
+
+    private void ExtractNullableParts(int localIdx, int tid, out nint hasI1, out nint val, out int elemTid) {
+        if (this.IsValueNullableType(tid, out elemTid)) {
+            nint stTy = this.mapper.MapType(tid);
+            nint hasPtr = this.builder.BuildStructGep2(stTy, this.curLocalPtrs[localIdx], 0U, "nl.hp");
+            nint has8 = this.builder.BuildLoad2(this.ctx.Int8Type(), hasPtr, "nl.h8");
+            hasI1 = this.builder.BuildICmp(LlvmIntPredicate.Ne, has8, this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false), "nl.has");
+            nint valPtr = this.builder.BuildStructGep2(stTy, this.curLocalPtrs[localIdx], 1U, "nl.vp");
+            val = this.builder.BuildLoad2(this.mapper.MapType(elemTid), valPtr, "nl.val");
+            return;
+        }
+        elemTid = tid;
+        if (tid > 0 && this.mir.Types.GetType(tid).Kind == TypeKind.Null) {
+            hasI1 = this.ctx.ConstInt(this.ctx.Int1Type(), 0UL, false);
+            val = 0;
+            return;
+        }
+        hasI1 = this.ctx.ConstInt(this.ctx.Int1Type(), 1UL, false);
+        val = this.LoadLocal(localIdx);
+    }
+
+    private void StoreNullablePack(int dstLocal, int dstTid, int dstElemTid, nint innerVal) {
+        if (dstLocal < 0) { return; }
+        nint stTy = this.mapper.MapType(dstTid);
+        nint dstPtr = this.curLocalPtrs[dstLocal];
+        nint hp = this.builder.BuildStructGep2(stTy, dstPtr, 0U, "nl.shp");
+        this.builder.BuildStore(this.ctx.ConstInt(this.ctx.Int8Type(), 1UL, false), hp);
+        nint vp = this.builder.BuildStructGep2(stTy, dstPtr, 1U, "nl.svp");
+        this.builder.BuildStore(innerVal, vp);
+    }
+
+    private nint EmitInnerBinaryValue(TokenKind op, int flags, nint lhs, nint rhs, int elemTid) {
+        if (this.mapper.IsDecimalType(elemTid)) {
+            return this.EmitDecimalBinary(op, lhs, rhs);
+        }
+        if (this.mapper.IsFloatType(elemTid)) {
+            switch (op) {
+                case TokenKind.Plus: return this.builder.BuildFAdd(lhs, rhs, "nl.fadd");
+                case TokenKind.Minus: return this.builder.BuildFSub(lhs, rhs, "nl.fsub");
+                case TokenKind.Star: return this.builder.BuildFMul(lhs, rhs, "nl.fmul");
+                case TokenKind.Slash: return this.builder.BuildFDiv(lhs, rhs, "nl.fdiv");
+                case TokenKind.Percent: return this.builder.BuildFRem(lhs, rhs, "nl.frem");
+                default: return lhs;
+            }
+        }
+        bool isUnsigned = (flags & MirInstFlags.UnsignedOp()) != 0 || !this.mapper.IsSignedIntType(elemTid);
+        switch (op) {
+            case TokenKind.Plus: return this.builder.BuildAdd(lhs, rhs, "nl.add");
+            case TokenKind.Minus: return this.builder.BuildSub(lhs, rhs, "nl.sub");
+            case TokenKind.Star: return this.builder.BuildMul(lhs, rhs, "nl.mul");
+            case TokenKind.Slash:
+            case TokenKind.Percent:
+                return this.EmitSafeIntDivRem(op, isUnsigned, lhs, rhs, elemTid);
+            case TokenKind.Amp: return this.builder.BuildAnd(lhs, rhs, "nl.and");
+            case TokenKind.Pipe: return this.builder.BuildOr(lhs, rhs, "nl.or");
+            case TokenKind.Caret: return this.builder.BuildXor(lhs, rhs, "nl.xor");
+            case TokenKind.LessLess: return this.builder.BuildShl(lhs, rhs, "nl.shl");
+            case TokenKind.GreaterGreater:
+                return isUnsigned ? this.builder.BuildLShr(lhs, rhs, "nl.lshr") : this.builder.BuildAShr(lhs, rhs, "nl.ashr");
+            case TokenKind.GreaterGreaterGreater:
+                return this.builder.BuildLShr(lhs, rhs, "nl.ushr");
+            default: return lhs;
+        }
+    }
+
+    private bool TryEmitNullableUnary(MirInst inst, int srcTid) {
+        int srcElem = 0;
+        int dstElem = 0;
+        bool srcNul = this.IsValueNullableType(srcTid, out srcElem);
+        bool dstNul = this.IsValueNullableType(inst.TypeId, out dstElem);
+        if (!srcNul && !dstNul) { return false; }
+
+        nint hasA = 0;
+        nint valA = 0;
+        int elemA = 0;
+        this.ExtractNullableParts(inst.SrcA, srcTid, out hasA, out valA, out elemA);
+        int opElemTid = dstNul ? dstElem : (srcNul ? srcElem : inst.TypeId);
+
+        nint setBb = this.mod.AppendBasicBlock(this.curLlvmFn, "nlu.set");
+        nint nullBb = this.mod.AppendBasicBlock(this.curLlvmFn, "nlu.null");
+        nint mergeBb = this.mod.AppendBasicBlock(this.curLlvmFn, "nlu.merge");
+        this.builder.BuildCondBr(hasA, setBb, nullBb);
+
+        this.builder.PositionAtEnd(setBb);
+        nint res = valA;
+        if (inst.TokenOp == TokenKind.Minus) {
+            nint c = this.CoerceValue(valA, elemA, opElemTid);
+            if (this.mapper.IsDecimalType(opElemTid)) {
+                res = this.EmitDecimalNeg(c);
+            } else if (this.mapper.IsFloatType(opElemTid)) {
+                res = this.builder.BuildFNeg(c, "nlu.fneg");
+            } else {
+                res = this.builder.BuildNeg(c, "nlu.neg");
+            }
+        } else if (inst.TokenOp == TokenKind.Bang) {
+            nint bSrc = this.CoerceValue(valA, elemA, this.mir.Types.TypeBool);
+            nint eq0 = this.builder.BuildICmp(LlvmIntPredicate.Eq, bSrc, this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false), "nlu.not");
+            res = this.builder.BuildZExt(eq0, this.ctx.Int8Type(), "nlu.notb");
+        } else if (inst.TokenOp == TokenKind.Tilde) {
+            res = this.builder.BuildNot(this.CoerceValue(valA, elemA, opElemTid), "nlu.bnot");
+        } else {
+            res = this.CoerceValue(valA, elemA, opElemTid);
+        }
+        if (dstNul) {
+            this.StoreNullablePack(inst.DstLocal, inst.TypeId, dstElem, res);
+        } else {
+            this.StoreLocalRaw(inst.DstLocal, res, inst.TypeId);
+        }
+        this.builder.BuildBr(mergeBb);
+
+        this.builder.PositionAtEnd(nullBb);
+        if (inst.DstLocal >= 0) {
+            nint dstLl = this.mapper.MapType(inst.TypeId);
+            this.builder.BuildStore(this.ctx.ConstNull(dstLl), this.curLocalPtrs[inst.DstLocal]);
+        }
+        this.builder.BuildBr(mergeBb);
+
+        this.builder.PositionAtEnd(mergeBb);
+        return true;
+    }
+
+    private bool TryEmitNullableBinary(MirInst inst, int lhsTid, int rhsTid) {
+        int lhsElem = 0;
+        int rhsElem = 0;
+        int dstElem = 0;
+        bool lhsNul = this.IsValueNullableType(lhsTid, out lhsElem);
+        bool rhsNul = this.IsValueNullableType(rhsTid, out rhsElem);
+        bool dstNul = this.IsValueNullableType(inst.TypeId, out dstElem);
+        if (!lhsNul && !rhsNul && !dstNul) { return false; }
+
+        bool lhsIsNullLit = lhsTid > 0 && this.mir.Types.GetType(lhsTid).Kind == TypeKind.Null;
+        bool rhsIsNullLit = rhsTid > 0 && this.mir.Types.GetType(rhsTid).Kind == TypeKind.Null;
+        if (lhsIsNullLit || rhsIsNullLit) {
+            if (inst.DstLocal >= 0) {
+                nint dstLl = this.mapper.MapType(inst.TypeId);
+                this.builder.BuildStore(this.ctx.ConstNull(dstLl), this.curLocalPtrs[inst.DstLocal]);
+            }
+            return true;
+        }
+
+        nint hasA = 0;
+        nint valA = 0;
+        int elemA = 0;
+        this.ExtractNullableParts(inst.SrcA, lhsTid, out hasA, out valA, out elemA);
+
+        nint hasB = 0;
+        nint valB = 0;
+        int elemB = 0;
+        this.ExtractNullableParts(inst.SrcB, rhsTid, out hasB, out valB, out elemB);
+
+        int opElemTid = dstNul ? dstElem : this.PickCompareType(elemA, elemB);
+        nint bothHas = this.builder.BuildAnd(hasA, hasB, "nlb.both");
+
+        nint bothBb = this.mod.AppendBasicBlock(this.curLlvmFn, "nlb.both");
+        nint nullBb = this.mod.AppendBasicBlock(this.curLlvmFn, "nlb.null");
+        nint mergeBb = this.mod.AppendBasicBlock(this.curLlvmFn, "nlb.merge");
+        this.builder.BuildCondBr(bothHas, bothBb, nullBb);
+
+        this.builder.PositionAtEnd(bothBb);
+        nint cA = this.CoerceValue(valA, elemA, opElemTid);
+        nint cB = this.CoerceValue(valB, elemB, opElemTid);
+        nint innerRes = this.EmitInnerBinaryValue(inst.TokenOp, inst.Flags, cA, cB, opElemTid);
+        if (dstNul) {
+            this.StoreNullablePack(inst.DstLocal, inst.TypeId, dstElem, innerRes);
+        } else {
+            this.StoreLocalRaw(inst.DstLocal, this.CoerceValue(innerRes, opElemTid, inst.TypeId), inst.TypeId);
+        }
+        this.builder.BuildBr(mergeBb);
+
+        this.builder.PositionAtEnd(nullBb);
+        if (inst.DstLocal >= 0) {
+            nint dstLl = this.mapper.MapType(inst.TypeId);
+            this.builder.BuildStore(this.ctx.ConstNull(dstLl), this.curLocalPtrs[inst.DstLocal]);
+        }
+        this.builder.BuildBr(mergeBb);
+
+        this.builder.PositionAtEnd(mergeBb);
+        return true;
+    }
+
+    private bool TryEmitNullableCmp(MirInst inst, int lhsTid, int rhsTid) {
+        int lhsElem = 0;
+        int rhsElem = 0;
+        bool lhsNul = this.IsValueNullableType(lhsTid, out lhsElem);
+        bool rhsNul = this.IsValueNullableType(rhsTid, out rhsElem);
+        if (!lhsNul && !rhsNul) { return false; }
+
+        nint hasA = 0;
+        nint valA = 0;
+        int elemA = 0;
+        this.ExtractNullableParts(inst.SrcA, lhsTid, out hasA, out valA, out elemA);
+
+        nint hasB = 0;
+        nint valB = 0;
+        int elemB = 0;
+        this.ExtractNullableParts(inst.SrcB, rhsTid, out hasB, out valB, out elemB);
+
+        nint bothHas = this.builder.BuildAnd(hasA, hasB, "nlc.both");
+        nint setBb = this.mod.AppendBasicBlock(this.curLlvmFn, "nlc.set");
+        nint notSetBb = this.mod.AppendBasicBlock(this.curLlvmFn, "nlc.notset");
+        nint mergeBb = this.mod.AppendBasicBlock(this.curLlvmFn, "nlc.merge");
+        this.builder.BuildCondBr(bothHas, setBb, notSetBb);
+
+        this.builder.PositionAtEnd(setBb);
+        nint innerI1 = this.ctx.ConstInt(this.ctx.Int1Type(), 0UL, false);
+        if (this.mapper.IsStructValueType(elemA) && elemA == elemB &&
+            (inst.TokenOp == TokenKind.EqEq || inst.TokenOp == TokenKind.BangEq)) {
+            nint ptrA = lhsNul
+                ? this.builder.BuildStructGep2(this.mapper.MapType(lhsTid), this.curLocalPtrs[inst.SrcA], 1U, "nlc.sa")
+                : this.curLocalPtrs[inst.SrcA];
+            nint ptrB = rhsNul
+                ? this.builder.BuildStructGep2(this.mapper.MapType(rhsTid), this.curLocalPtrs[inst.SrcB], 1U, "nlc.sb")
+                : this.curLocalPtrs[inst.SrcB];
+            innerI1 = this.EmitStructEqPtr(ptrA, ptrB, elemA, 0);
+            if (inst.TokenOp == TokenKind.BangEq) {
+                innerI1 = this.builder.BuildXor(innerI1, this.ctx.ConstInt(this.ctx.Int1Type(), 1UL, false), "nlc.sne");
+            }
+        } else {
+            int commonTid = this.PickCompareType(elemA, elemB);
+            nint cA = this.CoerceValue(valA, elemA, commonTid);
+            nint cB = this.CoerceValue(valB, elemB, commonTid);
+            if (this.mapper.IsDecimalType(commonTid)) {
+                innerI1 = this.EmitDecimalCmp(inst.TokenOp, cA, cB);
+            } else if (this.mapper.IsFloatType(commonTid)) {
+                int fpred = LlvmRealPredicate.Oeq;
+                switch (inst.TokenOp) {
+                    case TokenKind.EqEq: fpred = LlvmRealPredicate.Oeq; break;
+                    case TokenKind.BangEq: fpred = LlvmRealPredicate.Une; break;
+                    case TokenKind.Less: fpred = LlvmRealPredicate.Olt; break;
+                    case TokenKind.LessEq: fpred = LlvmRealPredicate.Ole; break;
+                    case TokenKind.Greater: fpred = LlvmRealPredicate.Ogt; break;
+                    case TokenKind.GreaterEq: fpred = LlvmRealPredicate.Oge; break;
+                    default: break;
+                }
+                innerI1 = this.builder.BuildFCmp(fpred, cA, cB, "nlc.fcmp");
+            } else {
+                bool isUnsigned = (inst.Flags & MirInstFlags.UnsignedOp()) != 0 || !this.mapper.IsSignedIntType(commonTid);
+                int ipred = LlvmIntPredicate.Eq;
+                switch (inst.TokenOp) {
+                    case TokenKind.EqEq: ipred = LlvmIntPredicate.Eq; break;
+                    case TokenKind.BangEq: ipred = LlvmIntPredicate.Ne; break;
+                    case TokenKind.Less: ipred = isUnsigned ? LlvmIntPredicate.Ult : LlvmIntPredicate.Slt; break;
+                    case TokenKind.LessEq: ipred = isUnsigned ? LlvmIntPredicate.Ule : LlvmIntPredicate.Sle; break;
+                    case TokenKind.Greater: ipred = isUnsigned ? LlvmIntPredicate.Ugt : LlvmIntPredicate.Sgt; break;
+                    case TokenKind.GreaterEq: ipred = isUnsigned ? LlvmIntPredicate.Uge : LlvmIntPredicate.Sge; break;
+                    default: break;
+                }
+                innerI1 = this.builder.BuildICmp(ipred, cA, cB, "nlc.icmp");
+            }
+        }
+        this.StoreLocalRaw(inst.DstLocal, this.builder.BuildZExt(innerI1, this.ctx.Int8Type(), "nlc.sb"), this.mir.Types.TypeBool);
+        this.builder.BuildBr(mergeBb);
+
+        this.builder.PositionAtEnd(notSetBb);
+        nint fallbackI8 = this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false);
+        if (inst.TokenOp == TokenKind.EqEq) {
+            nint anyHas = this.builder.BuildOr(hasA, hasB, "nlc.any");
+            nint bothNull = this.builder.BuildXor(anyHas, this.ctx.ConstInt(this.ctx.Int1Type(), 1UL, false), "nlc.bnul");
+            fallbackI8 = this.builder.BuildZExt(bothNull, this.ctx.Int8Type(), "nlc.eb");
+        } else if (inst.TokenOp == TokenKind.BangEq) {
+            nint diff = this.builder.BuildXor(hasA, hasB, "nlc.diff");
+            fallbackI8 = this.builder.BuildZExt(diff, this.ctx.Int8Type(), "nlc.nb");
+        }
+        this.StoreLocalRaw(inst.DstLocal, fallbackI8, this.mir.Types.TypeBool);
+        this.builder.BuildBr(mergeBb);
+
+        this.builder.PositionAtEnd(mergeBb);
+        return true;
+    }
+
+    // ---- Virtual/Object Dispatch Guard for Monomorphized Value Types & String ----
+
+    private bool TryEmitNonObjectVirtualCall(MirInst inst, int recvLocal, Symbol ms) {
+        int recvTid = this.curFunc.Locals[recvLocal].TypeId;
+        bool isPtrLike = this.mapper.IsPointerLikeType(recvTid);
+        bool isString = recvTid == this.mir.Types.TypeString;
+        if (isPtrLike && !isString) {
+            return false;
+        }
+        string mName = (this.mir.Interner != null && ms.NameId > 0) ? this.mir.Interner.Get(ms.NameId) : "";
+
+        if (mName == "ToString" && inst.ArgLen == 1) {
+            nint val = this.LoadLocal(recvLocal);
+            nint sVal = 0;
+            if (isString) {
+                sVal = val;
+                nint rTy = 0;
+                nint rFn = this.rt.GetStrRetain(out rTy);
+                nint[] rArgs = new nint[1];
+                rArgs[0] = sVal;
+                this.builder.BuildCall2(rTy, rFn, rArgs, "");
+            } else {
+                sVal = this.CoerceValue(val, recvTid, this.mir.Types.TypeString);
+            }
+            if (inst.DstLocal >= 0) {
+                int dstTid = this.curFunc.Locals[inst.DstLocal].TypeId;
+                this.StoreLocalRaw(inst.DstLocal, this.CoerceValue(sVal, this.mir.Types.TypeString, dstTid), dstTid);
+            }
+            return true;
+        }
+
+        if (mName == "GetHashCode" && inst.ArgLen == 1) {
+            nint val = this.LoadLocal(recvLocal);
+            nint h32 = this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false);
+            if (isString) {
+                nint hTy = 0;
+                nint hFn = this.rt.GetStrHash(out hTy);
+                nint[] hArgs = new nint[1];
+                hArgs[0] = val;
+                nint h64 = this.builder.BuildCall2(hTy, hFn, hArgs, "v.sh64");
+                nint hi = this.builder.BuildLShr(h64, this.ctx.ConstInt(this.ctx.Int64Type(), 32UL, false), "v.shi");
+                h32 = this.builder.BuildTrunc(this.builder.BuildXor(h64, hi, "v.sx"), this.ctx.Int32Type(), "v.sh32");
+            } else if (this.mapper.IsIntLikeType(recvTid)) {
+                int bw = this.mapper.GetIntBitWidth(recvTid);
+                if (bw <= 32) {
+                    h32 = this.CoerceValue(val, recvTid, this.mir.Types.TypeI32);
+                } else {
+                    nint u64 = this.CoerceValue(val, recvTid, this.mir.Types.TypeU64);
+                    nint hi = this.builder.BuildLShr(u64, this.ctx.ConstInt(this.ctx.Int64Type(), 32UL, false), "v.ihi");
+                    h32 = this.builder.BuildTrunc(this.builder.BuildXor(u64, hi, "v.ix"), this.ctx.Int32Type(), "v.ih32");
+                }
+            } else if (this.mapper.IsFloatType(recvTid)) {
+                nint dVal = this.CoerceValue(val, recvTid, this.mir.Types.TypeF64);
+                nint u64 = this.builder.BuildBitCast(dVal, this.ctx.Int64Type(), "v.f64i");
+                nint hi = this.builder.BuildLShr(u64, this.ctx.ConstInt(this.ctx.Int64Type(), 32UL, false), "v.fhi");
+                h32 = this.builder.BuildTrunc(this.builder.BuildXor(u64, hi, "v.fx"), this.ctx.Int32Type(), "v.fh32");
+            }
+            if (inst.DstLocal >= 0) {
+                int dstTid = this.curFunc.Locals[inst.DstLocal].TypeId;
+                this.StoreLocalRaw(inst.DstLocal, this.CoerceValue(h32, this.mir.Types.TypeI32, dstTid), dstTid);
+            }
+            return true;
+        }
+
+        if (mName == "Equals" && inst.ArgLen == 2) {
+            int rhsLocal = this.curFunc.ArgPool[inst.ArgStart + 1];
+            int rhsTid = this.curFunc.Locals[rhsLocal].TypeId;
+            nint lhs = this.LoadLocal(recvLocal);
+            nint rhs = this.LoadLocal(rhsLocal);
+            nint eqI8 = this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false);
+            if (isString && rhsTid == this.mir.Types.TypeString) {
+                nint eqTy = 0;
+                nint eqFn = this.rt.GetStrEq(out eqTy);
+                nint[] eqArgs = new nint[2];
+                eqArgs[0] = lhs;
+                eqArgs[1] = rhs;
+                nint eq32 = this.builder.BuildCall2(eqTy, eqFn, eqArgs, "v.seq");
+                nint eq1 = this.builder.BuildICmp(LlvmIntPredicate.Ne, eq32, this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false), "v.seq1");
+                eqI8 = this.builder.BuildZExt(eq1, this.ctx.Int8Type(), "v.seq8");
+            } else if (!isString && !this.mapper.IsPointerLikeType(rhsTid)) {
+                int commonTid = this.PickCompareType(recvTid, rhsTid);
+                nint cL = this.CoerceValue(lhs, recvTid, commonTid);
+                nint cR = this.CoerceValue(rhs, rhsTid, commonTid);
+                nint eq1 = this.mapper.IsFloatType(commonTid)
+                    ? this.builder.BuildFCmp(LlvmRealPredicate.Oeq, cL, cR, "v.feq")
+                    : (this.mapper.IsDecimalType(commonTid)
+                        ? this.EmitDecimalCmp(TokenKind.EqEq, cL, cR)
+                        : this.builder.BuildICmp(LlvmIntPredicate.Eq, cL, cR, "v.ieq"));
+                eqI8 = this.builder.BuildZExt(eq1, this.ctx.Int8Type(), "v.eq8");
+            }
+            if (inst.DstLocal >= 0) {
+                this.StoreLocalRaw(inst.DstLocal, eqI8, this.mir.Types.TypeBool);
+            }
+            return true;
+        }
+
+        if (!isPtrLike) {
+            // Never pass a non-pointer value type into zan_rt_get_vtable(ptr).
+            if (inst.DstLocal >= 0) {
+                int dstTid = this.curFunc.Locals[inst.DstLocal].TypeId;
+                nint dstLl = this.mapper.MapType(dstTid);
+                if (dstLl != this.ctx.VoidType()) {
+                    this.builder.BuildStore(this.ctx.ConstNull(dstLl), this.curLocalPtrs[inst.DstLocal]);
+                }
+            }
+            return true;
+        }
+        return false;
+    }
 }

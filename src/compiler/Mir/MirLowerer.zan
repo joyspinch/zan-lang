@@ -2218,13 +2218,55 @@ public partial class MirLowerer {
             if (specialRes >= 0) {
                 return specialRes;
             }
+            if (callSymId <= 0 && callee.NameId > 0) {
+                int rType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(callee.A));
+                SemaType rTi = rType > 0 ? this.Sema.Types.GetType(rType) : new SemaType(TypeKind.Error, 0, 0, 0, 0, 0, 0, 0);
+                int rSym = rTi.SymId;
+                if (rSym <= 0 && rType > 0) {
+                    if (rTi.Kind == TypeKind.String && this.Interner != null) {
+                        rSym = this.Sema.Symbols.LookupFullName(this.Interner.Intern("System.String"));
+                    } else if (rTi.Kind == TypeKind.Object && this.Interner != null) {
+                        rSym = this.Sema.Symbols.LookupFullName(this.Interner.Intern("System.Object"));
+                    }
+                }
+                int dynSym = rSym > 0 ? this.FindMethodInHierarchyByArity(rSym, callee.NameId, n.ListLen) : 0;
+                if (dynSym > 0) {
+                    callSymId = dynSym;
+                    Symbol dms = this.Sema.Symbols.GetSymbol(dynSym);
+                    int dynRet = this.ExtractFuncRetType(dms.TypeId);
+                    if (rTi.Kind == TypeKind.GenericInst && dms.ParentSymId > 0) {
+                        int ancGen = MirGenericBuilder.ResolveAncestorTypeForOwner(this.Arena, this.Sema, this.Interner, rType, dms.ParentSymId);
+                        if (ancGen > 0) {
+                            List<int> tpS = this.Sema.Symbols.GetTypeParamList(dms.ParentSymId);
+                            List<int> tpA = this.Sema.Types.GetTypeArgs(ancGen);
+                            dynRet = this.Sema.Types.SubstituteType(dynRet, tpS, tpA);
+                        }
+                    }
+                    dynRet = this.SubstType(dynRet);
+                    if (dynRet > 0 && (exprType <= 0 || this.Sema.Types.IsError(exprType) ||
+                        MirGenericBuilder.HasOpenTypeParam(this.Sema.Types, exprType) ||
+                        this.Sema.GetNodeType(nodeId) <= 0)) {
+                        exprType = dynRet;
+                    }
+                } else if (this.curTpSyms != null && this.curTpSyms.Count > 0 &&
+                           rTi.Kind != TypeKind.Delegate && rTi.Kind != TypeKind.Func &&
+                           (rSym <= 0 || this.LookupMemberInHierarchy(rSym, callee.NameId) <= 0) &&
+                           (this.Interner == null || this.Interner.Get(callee.NameId) != "Invoke")) {
+                    // Open-generic template forward stub: unresolved member call on concrete T
+                    // evaluates arguments and returns default(exprType) cleanly.
+                    for (int ai = 0; ai < n.ListLen; ai = ai + 1) {
+                        this.LowerExpr(this.Arena.GetChild(nodeId, ai));
+                    }
+                    return exprType == this.Sema.Types.TypeVoid ? -1 : this.EmitDefaultValue(exprType, n.Span);
+                }
+            }
         }
         if (callee.Kind == AstKind.Ident && callSymId <= 0) {
             string bareName = this.Interner != null ? this.Interner.Get(callee.NameId) : "";
             if (bareName == "static_assert") {
                 return -1;
             }
-            if (n.ListLen == 1 && (bareName == "likely" || bareName == "unlikely")) {
+            if (n.ListLen == 1 && (bareName == "likely" || bareName == "unlikely" || bareName == "comptime")) {
                 return this.LowerExpr(this.Arena.GetChild(nodeId, 0));
             }
         }
@@ -2563,7 +2605,14 @@ public partial class MirLowerer {
         if (uncheckedRes >= 0) {
             return uncheckedRes;
         }
-        SemaType ti = this.Sema.Types.GetType(targetType);
+        int actualTargetType = targetType;
+        if (targetLocal >= 0 && targetLocal < this.curFunc.Locals.Count) {
+            int locTy = this.Sema.Types.UnwrapRef(this.curFunc.Locals[targetLocal].TypeId);
+            if (locTy > 0 && this.Sema.Types.GetType(locTy).Kind == TypeKind.Nullable) {
+                actualTargetType = locTy;
+            }
+        }
+        SemaType ti = this.Sema.Types.GetType(actualTargetType);
         int flags = MirInstFlags.None();
         if (ti.Kind == TypeKind.Array) {
             flags = MirInstFlags.ArrayLength();
@@ -2572,11 +2621,42 @@ public partial class MirLowerer {
             flags = MirInstFlags.StringLength();
             if (this.Sema.GetNodeType(nodeId) <= 0) { exprType = this.Sema.Types.TypeI32; }
         } else if (ti.Kind == TypeKind.Nullable) {
-            flags = exprType == this.Sema.Types.TypeBool ? MirInstFlags.NullableHasValue() : MirInstFlags.NullableValue();
+            string nulMem = this.Interner != null && n.NameId > 0 ? this.Interner.Get(n.NameId) : "";
+            if (nulMem == "HasValue") {
+                flags = MirInstFlags.NullableHasValue();
+            } else if (nulMem == "Value") {
+                flags = MirInstFlags.NullableValue();
+            } else {
+                flags = exprType == this.Sema.Types.TypeBool ? MirInstFlags.NullableHasValue() : MirInstFlags.NullableValue();
+            }
         }
         int dst = this.AllocTemp(exprType, n.Span);
         this.Emit(MirInst.MakeGetField(dst, exprType, targetLocal, 0, -1, flags, n.Span));
         return dst;
+    }
+
+    private int FindMethodInHierarchyByArity(int ownerSymId, int memberNameId, int arity) {
+        if (ownerSymId <= 0 || memberNameId <= 0) { return 0; }
+        int cur = ownerSymId;
+        int guard = 0;
+        int fallback = 0;
+        while (cur > 0 && guard < 32) {
+            int mCount = this.Sema.Symbols.GetMemberCount(cur);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mid = this.Sema.Symbols.GetMember(cur, i);
+                Symbol ms = this.Sema.Symbols.GetSymbol(mid);
+                if (ms.Kind == SymbolKind.Method && ms.NameId == memberNameId) {
+                    int pCount = this.Sema.Symbols.GetParamCount(mid);
+                    if (pCount == arity) { return mid; }
+                    if (fallback == 0 && arity <= pCount) { fallback = mid; }
+                }
+            }
+            Symbol cs = this.Sema.Symbols.GetSymbol(cur);
+            if (!cs.IsValid() || cs.BaseSymId <= 0 || cs.BaseSymId == cur) { break; }
+            cur = cs.BaseSymId;
+            guard = guard + 1;
+        }
+        return fallback;
     }
 
     private int LowerIndexAccess(int nodeId, int exprType) {
