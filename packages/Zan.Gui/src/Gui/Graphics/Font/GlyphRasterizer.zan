@@ -3,8 +3,63 @@
 
 using System;
 using System.Collections.Generic;
+using System.Threading;
 
 namespace Gui.Engine.Font;
+
+internal sealed class GlyphRasterScratch {
+    private const int MaxPooledArea = 262144;
+    private const int MaxPooledDelta = 266240;
+
+    public double[] Area;
+    public double[] Delta;
+
+    private static int poolLock = 0;
+    private static GlyphRasterScratch cached = null;
+
+    public GlyphRasterScratch() {
+        this.Area = new double[0];
+        this.Delta = new double[0];
+    }
+
+    public static GlyphRasterScratch Rent(int areaLen, int deltaLen, out bool pooled) {
+        if (areaLen <= GlyphRasterScratch.MaxPooledArea
+            && deltaLen <= GlyphRasterScratch.MaxPooledDelta
+            && Atomic.CompareExchangeBool(ref GlyphRasterScratch.poolLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            if (GlyphRasterScratch.cached == null) {
+                GlyphRasterScratch.cached = new GlyphRasterScratch();
+            }
+            GlyphRasterScratch ws = GlyphRasterScratch.cached;
+            ws.Prepare(areaLen, deltaLen);
+            pooled = true;
+            return ws;
+        }
+        GlyphRasterScratch local = new GlyphRasterScratch();
+        local.Area = new double[areaLen];
+        local.Delta = new double[deltaLen];
+        pooled = false;
+        return local;
+    }
+
+    public static void Return(bool pooled) {
+        if (pooled) {
+            Atomic.Store(ref GlyphRasterScratch.poolLock, 0, MemoryOrder.Release);
+        }
+    }
+
+    private void Prepare(int areaLen, int deltaLen) {
+        if (this.Area.Length < areaLen) {
+            this.Area = new double[areaLen];
+        } else {
+            for (int i = 0; i < areaLen; i = i + 1) { this.Area[i] = 0.0; }
+        }
+        if (this.Delta.Length < deltaLen) {
+            this.Delta = new double[deltaLen];
+        } else {
+            for (int i = 0; i < deltaLen; i = i + 1) { this.Delta[i] = 0.0; }
+        }
+    }
+}
 
 public static class GlyphRasterizer {
     private const int MaxBitmapDimension = 4096;
@@ -56,38 +111,46 @@ public static class GlyphRasterizer {
             return new GlyphBitmap(glyphId, codepoint, pixelHeight, 0, 0, ix0, iyTop, advanceX, new byte[0]);
         }
 
-        double[] area = new double[width * height];
-        double[] delta = new double[(width + 1) * height];
-        double offsetX = (double)ix0;
-        double offsetY = (double)iyTop;
+        int areaLen = width * height;
+        int deltaLen = (width + 1) * height;
+        bool pooled = false;
+        GlyphRasterScratch ws = GlyphRasterScratch.Rent(areaLen, deltaLen, out pooled);
+        try {
+            double[] area = ws.Area;
+            double[] delta = ws.Delta;
+            double offsetX = (double)ix0;
+            double offsetY = (double)iyTop;
 
-        double curX = 0.0;
-        double curY = 0.0;
-        List<OutlineCommand> cmds = outline.Commands;
-        for (int i = 0; i < cmds.Count; i = i + 1) {
-            OutlineCommand cmd = cmds[i];
-            double tx = cmd.X * scale - offsetX;
-            double ty = offsetY - cmd.Y * scale;
-            if (cmd.Kind == OutlineCommand.MoveTo) {
-                curX = tx;
-                curY = ty;
-            } else if (cmd.Kind == OutlineCommand.LineTo) {
-                GlyphRasterizer.AccumulateEdge(curX, curY, tx, ty, width, height, area, delta);
-                curX = tx;
-                curY = ty;
-            } else if (cmd.Kind == OutlineCommand.QuadTo) {
-                double cx = cmd.Cx * scale - offsetX;
-                double cy = offsetY - cmd.Cy * scale;
-                GlyphRasterizer.FlattenQuadratic(
-                    curX, curY, cx, cy, tx, ty, 0, width, height, area, delta
-                );
-                curX = tx;
-                curY = ty;
+            double curX = 0.0;
+            double curY = 0.0;
+            List<OutlineCommand> cmds = outline.Commands;
+            for (int i = 0; i < cmds.Count; i = i + 1) {
+                OutlineCommand cmd = cmds[i];
+                double tx = cmd.X * scale - offsetX;
+                double ty = offsetY - cmd.Y * scale;
+                if (cmd.Kind == OutlineCommand.MoveTo) {
+                    curX = tx;
+                    curY = ty;
+                } else if (cmd.Kind == OutlineCommand.LineTo) {
+                    GlyphRasterizer.AccumulateEdge(curX, curY, tx, ty, width, height, area, delta);
+                    curX = tx;
+                    curY = ty;
+                } else if (cmd.Kind == OutlineCommand.QuadTo) {
+                    double cx = cmd.Cx * scale - offsetX;
+                    double cy = offsetY - cmd.Cy * scale;
+                    GlyphRasterizer.FlattenQuadratic(
+                        curX, curY, cx, cy, tx, ty, 0, width, height, area, delta
+                    );
+                    curX = tx;
+                    curY = ty;
+                }
             }
-        }
 
-        byte[] coverage = GlyphRasterizer.ResolveCoverage(width, height, area, delta);
-        return new GlyphBitmap(glyphId, codepoint, pixelHeight, width, height, ix0, iyTop, advanceX, coverage);
+            byte[] coverage = GlyphRasterizer.ResolveCoverage(width, height, area, delta);
+            return new GlyphBitmap(glyphId, codepoint, pixelHeight, width, height, ix0, iyTop, advanceX, coverage);
+        } finally {
+            GlyphRasterScratch.Return(pooled);
+        }
     }
 
     private static void FlattenQuadratic(
