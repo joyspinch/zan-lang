@@ -1,7 +1,72 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 
 namespace Game.Pathfinding;
+
+internal sealed class GridSearchScratch {
+    public int[] Stamps;
+    public int CurStamp;
+    public double[] G;
+    public int[] CameFrom;
+    public byte[] Closed;
+    public double[] ClosedCost;
+    public OpenHeap Open;
+
+    private static int poolLock = 0;
+    private static GridSearchScratch cached = null;
+
+    public GridSearchScratch() {
+        this.Stamps = new int[0];
+        this.CurStamp = 0;
+        this.G = new double[0];
+        this.CameFrom = new int[0];
+        this.Closed = new byte[0];
+        this.ClosedCost = new double[0];
+        this.Open = new OpenHeap(64);
+    }
+
+    public static GridSearchScratch Rent(int total, bool needClosedCost, out bool pooled) {
+        GridSearchScratch ws = null;
+        if (Atomic.CompareExchangeBool(ref GridSearchScratch.poolLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            if (GridSearchScratch.cached == null) {
+                GridSearchScratch.cached = new GridSearchScratch();
+            }
+            ws = GridSearchScratch.cached;
+            pooled = true;
+        } else {
+            ws = new GridSearchScratch();
+            pooled = false;
+        }
+        ws.Prepare(total, needClosedCost);
+        return ws;
+    }
+
+    public static void Return(bool pooled) {
+        if (pooled) {
+            Atomic.Store(ref GridSearchScratch.poolLock, 0, MemoryOrder.Release);
+        }
+    }
+
+    private void Prepare(int total, bool needClosedCost) {
+        if (this.Stamps.Length < total) {
+            this.Stamps = new int[total];
+            this.CurStamp = 0;
+            this.G = new double[total];
+            this.CameFrom = new int[total];
+            this.Closed = new byte[total];
+        }
+        if (needClosedCost && this.ClosedCost.Length < total) {
+            this.ClosedCost = new double[total];
+        }
+        this.Open.Clear();
+        this.CurStamp = this.CurStamp + 1;
+        if (this.CurStamp <= 0) {
+            for (int i = 0; i < this.Stamps.Length; i = i + 1) { this.Stamps[i] = 0; }
+            this.CurStamp = 1;
+        }
+    }
+}
 
 // A*：网格上的最短路（欧氏代价模型——对角一步算 √2 倍）。
 //
@@ -21,69 +86,83 @@ public class AStar {
         if (!map.IsWalkable(goal.x, goal.y)) { return empty; }
 
         int total = (int)totalL;
-        double[] g = new double[total];
-        for (int i = 0; i < total; i = i + 1) { g[i] = 1e300; }
-        int[] cameFrom = new int[total];
-        for (int i = 0; i < total; i = i + 1) { cameFrom[i] = -1; }
-        bool[] closed = new bool[total];
-        double[] closedCost = new double[total];
-        for (int i = 0; i < total; i = i + 1) { closedCost[i] = 1e300; }
+        bool pooled = false;
+        GridSearchScratch ws = GridSearchScratch.Rent(total, true, out pooled);
+        try {
+            int stamp = ws.CurStamp;
+            int[] stamps = ws.Stamps;
+            double[] g = ws.G;
+            int[] cameFrom = ws.CameFrom;
+            byte[] closed = ws.Closed;
+            double[] closedCost = ws.ClosedCost;
+            OpenHeap open = ws.Open;
 
-        double minCost = map.MinCost();
-        int startIndex = map.Index(start.x, start.y);
-        int goalIndex = map.Index(goal.x, goal.y);
-        g[startIndex] = 0.0;
-        cameFrom[startIndex] = startIndex;
+            double minCost = map.MinCost();
+            int startIndex = map.Index(start.x, start.y);
+            int goalIndex = map.Index(goal.x, goal.y);
+            stamps[startIndex] = stamp;
+            g[startIndex] = 0.0;
+            cameFrom[startIndex] = startIndex;
+            closed[startIndex] = (byte)0;
+            closedCost[startIndex] = 1e300;
 
-        OpenHeap open = new OpenHeap(64);
-        double startH = AStar.HeuristicCoords(start.x, start.y, goal.x, goal.y, options, minCost);
-        open.Push(startIndex, startH * options.heuristicWeight, startH);
+            double startH = AStar.HeuristicCoords(start.x, start.y, goal.x, goal.y, options, minCost);
+            open.Push(startIndex, startH * options.heuristicWeight, startH);
 
-        int expansions = 0;
-        while (!open.IsEmpty()) {
-            int current = open.Pop();
-            if (closed[current] && g[current] >= closedCost[current] - 0.000000000001) {
-                continue;
-            }
-            closed[current] = true;
-            closedCost[current] = g[current];
-            expansions = expansions + 1;
+            int expansions = 0;
+            while (!open.IsEmpty()) {
+                int current = open.Pop();
+                if (closed[current] != (byte)0 && g[current] >= closedCost[current] - 0.000000000001) {
+                    continue;
+                }
+                closed[current] = (byte)1;
+                closedCost[current] = g[current];
+                expansions = expansions + 1;
 
-            if (current == goalIndex) {
-                CellPath found = AStar.Reconstruct(cameFrom, current, map.width);
-                found.expandedNodes = expansions;
-                return found;
-            }
-
-            if (options.maxExpansions > 0 && expansions > options.maxExpansions) {
-                break;
-            }
-
-            int cx = current % map.width;
-            int cy = current / map.width;
-            for (int d = 0; d < 8; d = d + 1) {
-                bool diagonal = d >= 4;
-                if (diagonal && !options.allowDiagonal) { continue; }
-                int nx = cx + AStar.s_dx[d];
-                int ny = cy + AStar.s_dy[d];
-                if (!map.IsWalkable(nx, ny)) { continue; }
-                if (diagonal && !options.allowCornerCutting) {
-                    if (!map.IsWalkable(cx + AStar.s_dx[d], cy)) { continue; }
-                    if (!map.IsWalkable(cx, cy + AStar.s_dy[d])) { continue; }
+                if (current == goalIndex) {
+                    CellPath found = AStar.Reconstruct(cameFrom, current, map.width);
+                    found.expandedNodes = expansions;
+                    return found;
                 }
 
-                double step = CellPath.StepCostCoords(map, cx, cy, nx, ny, options.uniformStepCost);
-                double next = g[current] + step;
-                int nextIndex = map.Index(nx, ny);
-                if (next < g[nextIndex] - 0.000000000001) {
-                    g[nextIndex] = next;
-                    cameFrom[nextIndex] = current;
-                    double h = AStar.HeuristicCoords(nx, ny, goal.x, goal.y, options, minCost);
-                    open.Push(nextIndex, next + h * options.heuristicWeight, h);
+                if (options.maxExpansions > 0 && expansions > options.maxExpansions) {
+                    break;
+                }
+
+                int cx = current % map.width;
+                int cy = current / map.width;
+                for (int d = 0; d < 8; d = d + 1) {
+                    bool diagonal = d >= 4;
+                    if (diagonal && !options.allowDiagonal) { continue; }
+                    int nx = cx + AStar.s_dx[d];
+                    int ny = cy + AStar.s_dy[d];
+                    if (!map.IsWalkable(nx, ny)) { continue; }
+                    if (diagonal && !options.allowCornerCutting) {
+                        if (!map.IsWalkable(cx + AStar.s_dx[d], cy)) { continue; }
+                        if (!map.IsWalkable(cx, cy + AStar.s_dy[d])) { continue; }
+                    }
+
+                    double step = CellPath.StepCostCoords(map, cx, cy, nx, ny, options.uniformStepCost);
+                    double next = g[current] + step;
+                    int nextIndex = map.Index(nx, ny);
+                    bool vis = stamps[nextIndex] == stamp;
+                    if (!vis || next < g[nextIndex] - 0.000000000001) {
+                        if (!vis) {
+                            stamps[nextIndex] = stamp;
+                            closed[nextIndex] = (byte)0;
+                            closedCost[nextIndex] = 1e300;
+                        }
+                        g[nextIndex] = next;
+                        cameFrom[nextIndex] = current;
+                        double h = AStar.HeuristicCoords(nx, ny, goal.x, goal.y, options, minCost);
+                        open.Push(nextIndex, next + h * options.heuristicWeight, h);
+                    }
                 }
             }
+            return empty;
+        } finally {
+            GridSearchScratch.Return(pooled);
         }
-        return empty;
     }
 
     // 启发式：八分距离（允许对角）或曼哈顿距离（只走正交），乘最小代价。

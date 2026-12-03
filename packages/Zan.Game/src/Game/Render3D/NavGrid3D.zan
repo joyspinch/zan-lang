@@ -16,8 +16,20 @@ public class NavGrid3D {
     public float OriginZ;
     public float MaxStepHeight;
 
+    private static int[] Dx8 = new int[] { 1, -1, 0, 0, 1, 1, -1, -1 };
+    private static int[] Dz8 = new int[] { 0, 0, 1, -1, 1, -1, 1, -1 };
+
     private bool[] walkable;
     private float[] heights;
+    private int[] searchStamp;
+    private int curStamp;
+    private float[] gScoreBuf;
+    private float[] fScoreBuf;
+    private int[] parentBuf;
+    private byte[] stateBuf;
+    private int[] heapBuf;
+    private int[] heapPosBuf;
+    private List<int> revScratch;
 
     public NavGrid3D(int width, int depth, float cellSize, float originX, float originZ) {
         this.Width = width > 0 ? width : 1;
@@ -30,9 +42,41 @@ public class NavGrid3D {
         int total = this.Width * this.Depth;
         this.walkable = new bool[total];
         this.heights = new float[total];
+        this.searchStamp = null;
+        this.curStamp = 0;
+        this.gScoreBuf = null;
+        this.fScoreBuf = null;
+        this.parentBuf = null;
+        this.stateBuf = null;
+        this.heapBuf = null;
+        this.heapPosBuf = null;
+        this.revScratch = null;
         for (int i = 0; i < total; i = i + 1) {
             this.walkable[i] = true;
             this.heights[i] = 0.0f;
+        }
+    }
+
+    private void EnsureSearchBuffers(int total) {
+        if (this.searchStamp == null || this.searchStamp.Length < total) {
+            this.searchStamp = new int[total];
+            this.curStamp = 0;
+            this.gScoreBuf = new float[total];
+            this.fScoreBuf = new float[total];
+            this.parentBuf = new int[total];
+            this.stateBuf = new byte[total];
+            this.heapBuf = new int[total];
+            this.heapPosBuf = new int[total];
+        }
+        if (this.revScratch == null) {
+            this.revScratch = new List<int>();
+        }
+        this.curStamp = this.curStamp + 1;
+        if (this.curStamp <= 0) {
+            for (int i = 0; i < this.searchStamp.Length; i = i + 1) {
+                this.searchStamp[i] = 0;
+            }
+            this.curStamp = 1;
         }
     }
 
@@ -123,16 +167,17 @@ public class NavGrid3D {
         return (float)mn * 1.4142135f + (float)(mx - mn);
     }
 
-    private static void HeapPush(int[] heap, ref int size, int node, float[] fScore) {
-        int i = size;
-        heap[i] = node;
-        size = size + 1;
+    private static void HeapSiftUp(int[] heap, int[] heapPos, int idx, float[] fScore) {
+        int i = idx;
         while (i > 0) {
             int p = (i - 1) / 2;
-            if (fScore[heap[i]] < fScore[heap[p]]) {
-                int tmp = heap[p];
-                heap[p] = heap[i];
-                heap[i] = tmp;
+            int nodeI = heap[i];
+            int nodeP = heap[p];
+            if (fScore[nodeI] < fScore[nodeP]) {
+                heap[p] = nodeI;
+                heap[i] = nodeP;
+                heapPos[nodeI] = p;
+                heapPos[nodeP] = i;
                 i = p;
             } else {
                 break;
@@ -140,11 +185,22 @@ public class NavGrid3D {
         }
     }
 
-    private static int HeapPop(int[] heap, ref int size, float[] fScore) {
+    private static void HeapPush(int[] heap, int[] heapPos, ref int size, int node, float[] fScore) {
+        int i = size;
+        heap[i] = node;
+        heapPos[node] = i;
+        size = size + 1;
+        NavGrid3D.HeapSiftUp(heap, heapPos, i, fScore);
+    }
+
+    private static int HeapPop(int[] heap, int[] heapPos, ref int size, float[] fScore) {
         int top = heap[0];
+        heapPos[top] = -1;
         size = size - 1;
         if (size > 0) {
-            heap[0] = heap[size];
+            int last = heap[size];
+            heap[0] = last;
+            heapPos[last] = 0;
             int i = 0;
             while (true) {
                 int l = i * 2 + 1;
@@ -153,9 +209,12 @@ public class NavGrid3D {
                 if (l < size && fScore[heap[l]] < fScore[heap[best]]) { best = l; }
                 if (r < size && fScore[heap[r]] < fScore[heap[best]]) { best = r; }
                 if (best == i) { break; }
-                int tmp = heap[i];
-                heap[i] = heap[best];
-                heap[best] = tmp;
+                int nodeI = heap[i];
+                int nodeB = heap[best];
+                heap[i] = nodeB;
+                heap[best] = nodeI;
+                heapPos[nodeB] = i;
+                heapPos[nodeI] = best;
                 i = best;
             }
         }
@@ -164,56 +223,53 @@ public class NavGrid3D {
 
     public List<Vector3> FindPath(Vector3 startWorld, Vector3 goalWorld) {
         List<Vector3> path = new List<Vector3>();
+        this.FindPathInto(startWorld, goalWorld, path);
+        return path;
+    }
+
+    public bool FindPathInto(Vector3 startWorld, Vector3 goalWorld, List<Vector3> outPath) {
+        if (outPath == null) { return false; }
+        outPath.Clear();
         int sx;
         int sz;
         int gx;
         int gz;
         this.WorldToGrid(startWorld, out sx, out sz);
         this.WorldToGrid(goalWorld, out gx, out gz);
-        if (!this.IsWalkable(sx, sz) || !this.IsWalkable(gx, gz)) { return path; }
+        if (!this.IsWalkable(sx, sz) || !this.IsWalkable(gx, gz)) { return false; }
         if (sx == gx && sz == gz) {
-            path.Add(this.GridToWorld(sx, sz));
-            return path;
+            outPath.Add(this.GridToWorld(sx, sz));
+            return true;
         }
 
         int total = this.Width * this.Depth;
-        float[] gScore = new float[total];
-        float[] fScore = new float[total];
-        int[] parent = new int[total];
-        int[] state = new int[total]; // 0=unvisited, 1=open, 2=closed
-        int[] heap = new int[total * 2 + 8];
+        this.EnsureSearchBuffers(total);
+        int stamp = this.curStamp;
+        int[] stamps = this.searchStamp;
+        float[] gScore = this.gScoreBuf;
+        float[] fScore = this.fScoreBuf;
+        int[] parent = this.parentBuf;
+        byte[] state = this.stateBuf;
+        int[] heap = this.heapBuf;
+        int[] heapPos = this.heapPosBuf;
         int heapSize = 0;
-
-        for (int i = 0; i < total; i = i + 1) {
-            gScore[i] = 1e30f;
-            fScore[i] = 1e30f;
-            parent[i] = -1;
-            state[i] = 0;
-        }
 
         int startIdx = this.CellIndex(sx, sz);
         int goalIdx = this.CellIndex(gx, gz);
+        stamps[startIdx] = stamp;
         gScore[startIdx] = 0.0f;
         fScore[startIdx] = OctileHeuristic(sx, sz, gx, gz);
-        state[startIdx] = 1;
-        HeapPush(heap, ref heapSize, startIdx, fScore);
+        parent[startIdx] = -1;
+        state[startIdx] = (byte)1;
+        NavGrid3D.HeapPush(heap, heapPos, ref heapSize, startIdx, fScore);
 
-        int[] dxArr = new int[8];
-        int[] dzArr = new int[8];
-        dxArr[0] = 1;  dzArr[0] = 0;
-        dxArr[1] = -1; dzArr[1] = 0;
-        dxArr[2] = 0;  dzArr[2] = 1;
-        dxArr[3] = 0;  dzArr[3] = -1;
-        dxArr[4] = 1;  dzArr[4] = 1;
-        dxArr[5] = 1;  dzArr[5] = -1;
-        dxArr[6] = -1; dzArr[6] = 1;
-        dxArr[7] = -1; dzArr[7] = -1;
+        int[] dxArr = NavGrid3D.Dx8;
+        int[] dzArr = NavGrid3D.Dz8;
 
         bool found = false;
         while (heapSize > 0) {
-            int cur = HeapPop(heap, ref heapSize, fScore);
-            if (state[cur] == 2) { continue; }
-            state[cur] = 2;
+            int cur = NavGrid3D.HeapPop(heap, heapPos, ref heapSize, fScore);
+            state[cur] = (byte)2;
             if (cur == goalIdx) {
                 found = true;
                 break;
@@ -226,27 +282,32 @@ public class NavGrid3D {
                 int nz = cz + dzArr[d];
                 if (!this.CanTraverse(cx, cz, nx, nz)) { continue; }
                 int nIdx = this.CellIndex(nx, nz);
-                if (state[nIdx] == 2) { continue; }
+                bool visited = stamps[nIdx] == stamp;
+                if (visited && state[nIdx] == (byte)2) { continue; }
 
                 float stepCost = (dxArr[d] != 0 && dzArr[d] != 0) ? 1.4142135f : 1.0f;
                 float dh = this.heights[nIdx] - this.heights[cur];
                 if (dh < 0.0f) { dh = 0.0f - dh; }
                 float candG = gScore[cur] + stepCost + dh * 0.25f;
-                if (candG < gScore[nIdx]) {
+                if (!visited || candG < gScore[nIdx]) {
                     gScore[nIdx] = candG;
                     fScore[nIdx] = candG + OctileHeuristic(nx, nz, gx, gz);
                     parent[nIdx] = cur;
-                    state[nIdx] = 1;
-                    if (heapSize < heap.Length) {
-                        HeapPush(heap, ref heapSize, nIdx, fScore);
+                    if (!visited) {
+                        stamps[nIdx] = stamp;
+                        state[nIdx] = (byte)1;
+                        NavGrid3D.HeapPush(heap, heapPos, ref heapSize, nIdx, fScore);
+                    } else {
+                        NavGrid3D.HeapSiftUp(heap, heapPos, heapPos[nIdx], fScore);
                     }
                 }
             }
         }
 
-        if (!found) { return path; }
+        if (!found) { return false; }
 
-        List<int> rev = new List<int>();
+        List<int> rev = this.revScratch;
+        rev.Clear();
         int walk = goalIdx;
         while (walk >= 0) {
             rev.Add(walk);
@@ -255,9 +316,9 @@ public class NavGrid3D {
         }
         for (int i = rev.Count - 1; i >= 0; i = i - 1) {
             int idx = rev[i];
-            path.Add(this.GridToWorld(idx % this.Width, idx / this.Width));
+            outPath.Add(this.GridToWorld(idx % this.Width, idx / this.Width));
         }
-        return path;
+        return true;
     }
 
     // 网格视线检查：沿超覆盖步进检查两格之间是否可无阻碍直连。
@@ -288,13 +349,20 @@ public class NavGrid3D {
     // 路径字符串拉直平滑（String-Pulling），在保持无碰撞的前提下移除冗余中间拐点。
     public List<Vector3> SmoothPath(List<Vector3> rawPath) {
         List<Vector3> result = new List<Vector3>();
-        if (rawPath == null || rawPath.Count == 0) { return result; }
+        this.SmoothPathInto(rawPath, result);
+        return result;
+    }
+
+    public void SmoothPathInto(List<Vector3> rawPath, List<Vector3> outPath) {
+        if (outPath == null) { return; }
+        outPath.Clear();
+        if (rawPath == null || rawPath.Count == 0) { return; }
         if (rawPath.Count <= 2) {
-            for (int i = 0; i < rawPath.Count; i = i + 1) { result.Add(rawPath[i]); }
-            return result;
+            for (int i = 0; i < rawPath.Count; i = i + 1) { outPath.Add(rawPath[i]); }
+            return;
         }
         int anchor = 0;
-        result.Add(rawPath[0]);
+        outPath.Add(rawPath[0]);
         while (anchor < rawPath.Count - 1) {
             int ax;
             int az;
@@ -309,9 +377,8 @@ public class NavGrid3D {
                     break;
                 }
             }
-            result.Add(rawPath[furthest]);
+            outPath.Add(rawPath[furthest]);
             anchor = furthest;
         }
-        return result;
     }
 }
