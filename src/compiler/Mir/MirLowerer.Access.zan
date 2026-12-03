@@ -207,6 +207,89 @@ public partial class MirLowerer {
         blk.SetTerm(MirTerm.MakeReturn(-1, SourceSpan.Invalid()));
     }
 
+    private void EmitGenericStaticInitFuncs() {
+        if (this.module.GenericSpecs == null || this.module.GenericSpecs.Count == 0) {
+            return;
+        }
+        Dictionary<int, List<int>> genFieldsByTemplate = new Dictionary<int, List<int>>();
+        Dictionary<int, List<int>> genPropsByTemplate = new Dictionary<int, List<int>>();
+        Dictionary<int, List<int>> genCtorsByTemplate = new Dictionary<int, List<int>>();
+
+        int symCount = this.Sema.Symbols.SymbolCount();
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            Symbol s = this.Sema.Symbols.GetSymbol(sid);
+            if (!s.IsValid() || !s.IsStatic() || s.ParentSymId <= 0) { continue; }
+            if (this.Sema.Symbols.GetTypeParamCount(s.ParentSymId) <= 0) { continue; }
+            int owner = s.ParentSymId;
+            if (s.Kind == SymbolKind.Field && (s.ExtraFlags & SymExtraFlags.HasConstValue()) == 0 && s.AstNodeId >= 0) {
+                AstNode gfn = this.Arena.GetNode(s.AstNodeId);
+                if (gfn.Kind == AstKind.FieldDecl && gfn.B >= 0) {
+                    List<int> gfl = null;
+                    if (!genFieldsByTemplate.TryGetValue(owner, out gfl)) {
+                        gfl = new List<int>();
+                        genFieldsByTemplate[owner] = gfl;
+                    }
+                    gfl.Add(sid);
+                }
+            } else if (s.Kind == SymbolKind.Property && (s.ExtraFlags & SymExtraFlags.IsIndexer()) == 0 && s.AstNodeId >= 0) {
+                AstNode gpn = this.Arena.GetNode(s.AstNodeId);
+                if (gpn.Kind == AstKind.PropertyDecl && gpn.D >= 0) {
+                    List<int> gpl = null;
+                    if (!genPropsByTemplate.TryGetValue(owner, out gpl)) {
+                        gpl = new List<int>();
+                        genPropsByTemplate[owner] = gpl;
+                    }
+                    gpl.Add(sid);
+                }
+            } else if (s.Kind == SymbolKind.Ctor) {
+                List<int> gcl = null;
+                if (!genCtorsByTemplate.TryGetValue(owner, out gcl)) {
+                    gcl = new List<int>();
+                    genCtorsByTemplate[owner] = gcl;
+                }
+                gcl.Add(sid);
+            }
+        }
+
+        if (genFieldsByTemplate.Count == 0 && genPropsByTemplate.Count == 0 && genCtorsByTemplate.Count == 0) {
+            return;
+        }
+
+        List<int> genInitFids = new List<int>();
+        for (int gi = 0; gi < this.module.GenericSpecs.Count; gi = gi + 1) {
+            MirGenericSpec sp = this.module.GenericSpecs[gi];
+            if (sp == null || sp.SpecId <= 0 || sp.TemplateSymId <= 0) { continue; }
+            List<int> gfl = null;
+            List<int> gpl = null;
+            List<int> gcl = null;
+            genFieldsByTemplate.TryGetValue(sp.TemplateSymId, out gfl);
+            genPropsByTemplate.TryGetValue(sp.TemplateSymId, out gpl);
+            genCtorsByTemplate.TryGetValue(sp.TemplateSymId, out gcl);
+            if (gfl == null && gpl == null && gcl == null) { continue; }
+            int gFid = this.EmitSingleGenericSpecStaticInit(sp, gfl, gpl, gcl);
+            this.module.RegisterGenericStaticInit(sp.SpecId, gFid);
+            genInitFids.Add(gFid);
+        }
+
+        if (genInitFids.Count == 0) { return; }
+
+        if (this.module.StaticInitFuncId < 0) {
+            int initName = this.Interner != null ? this.Interner.Intern("zan_module_static_init") : 0;
+            MirFunc initFn = new MirFunc(0, 0, initName, 0, this.Sema.Types.TypeVoid);
+            initFn.IsStatic = true;
+            initFn.IsStaticInit = true;
+            int initFid = this.module.AddFunc(initFn);
+            this.module.StaticInitFuncId = initFid;
+            int entryBb = initFn.AddBlock();
+            initFn.Blocks[entryBb].SetTerm(MirTerm.MakeReturn(-1, SourceSpan.Invalid()));
+        }
+
+        MirBlock initBlk = this.module.Funcs[this.module.StaticInitFuncId].Blocks[0];
+        for (int i = 0; i < genInitFids.Count; i = i + 1) {
+            initBlk.AddInst(MirInst.MakeCallDirectFunc(-1, this.Sema.Types.TypeVoid, genInitFids[i], 0, 0, SourceSpan.Invalid()));
+        }
+    }
+
     private int EmitSingleTypeStaticInit(int ownerSymId, List<int> initFields, List<int> initProps, List<int> staticCtors) {
         int tName = this.Interner != null ? this.Interner.Intern("zan_type_cctor_" + Convert.ToString(ownerSymId)) : 0;
         MirFunc initFn = new MirFunc(0, 0, tName, ownerSymId, this.Sema.Types.TypeVoid);
@@ -279,6 +362,92 @@ public partial class MirLowerer {
         }
 
         this.PopScopeOnly();
+        this.curFunc = null;
+        return initFid;
+    }
+
+    private int EmitSingleGenericSpecStaticInit(MirGenericSpec spec, List<int> initFields, List<int> initProps, List<int> staticCtors) {
+        int tName = this.Interner != null ? this.Interner.Intern("zan_gen_cctor_" + Convert.ToString(spec.SpecId)) : 0;
+        MirFunc initFn = new MirFunc(0, 0, tName, spec.TemplateSymId, this.Sema.Types.TypeVoid);
+        initFn.IsStatic = true;
+        initFn.IsStaticInit = true;
+        int initFid = this.module.AddFunc(initFn);
+
+        this.curFunc = initFn;
+        this.curOwnerTypeSymId = spec.TemplateSymId;
+        this.curOwnerGenericTypeId = spec.GenericTypeId;
+        this.curTpSyms = this.Sema.Symbols.GetTypeParamList(spec.TemplateSymId);
+        this.curTpArgs = this.Sema.Types.GetTypeArgs(spec.GenericTypeId);
+        this.curThisLocal = -1;
+        this.curCatchExLocal = -1;
+        this.curEnvLocal = -1;
+        this.curThisCaptureOffset = -1;
+        this.curCaptureOffsets.Clear();
+        this.curCaptureTypes.Clear();
+        this.curMutableCaptureSyms = null;
+        this.curCellElemTypes.Clear();
+        this.curCellLocalElems.Clear();
+        this.curCaptureIsCell.Clear();
+        this.curExtraNameLocals.Clear();
+        this.symToLocal.Clear();
+        this.scopes.Clear();
+        this.scopeLockHandles.Clear();
+        this.jumpStack.Clear();
+        this.unwindStack.Clear();
+        this.stmtOwnedTemps.Clear();
+
+        this.curBlockId = initFn.AddBlock();
+        this.PushScope();
+
+        if (initFields != null) {
+            for (int i = 0; i < initFields.Count; i = i + 1) {
+                int fid = initFields[i];
+                Symbol fs = this.Sema.Symbols.GetSymbol(fid);
+                AstNode fn = this.Arena.GetNode(fs.AstNodeId);
+                int fTid = this.SubstType(fs.TypeId);
+                int val = this.LowerExpr(fn.B);
+                int sfIdx = fs.SlotIndex;
+                int sfFlags = MirInstFlags.StaticField();
+                this.ResolveStaticFieldLayout(spec.GenericTypeId, fid, ref sfIdx, ref sfFlags);
+                this.EmitArcFieldStore(-1, val, fTid, fid, sfIdx, sfFlags, fn.Span);
+                this.FlushStmtTemps(fn.Span);
+            }
+        }
+
+        if (initProps != null) {
+            for (int i = 0; i < initProps.Count; i = i + 1) {
+                int pid = initProps[i];
+                Symbol ps = this.Sema.Symbols.GetSymbol(pid);
+                AstNode pn = this.Arena.GetNode(ps.AstNodeId);
+                int pTid = this.SubstType(ps.TypeId);
+                int val = this.LowerExpr(pn.D);
+                this.LowerPropertyWrite(pid, -1, spec.GenericTypeId, val, pTid, pn.Span);
+                this.FlushStmtTemps(pn.Span);
+            }
+        }
+
+        if (staticCtors != null) {
+            for (int i = 0; i < staticCtors.Count; i = i + 1) {
+                int csid = staticCtors[i];
+                Symbol cs = this.Sema.Symbols.GetSymbol(csid);
+                SourceSpan sp = cs.AstNodeId >= 0 ? this.Arena.GetNode(cs.AstNodeId).Span : SourceSpan.Invalid();
+                int cctorFid = this.EnsureGenericFuncSpec(csid, spec.GenericTypeId, null);
+                if (cctorFid >= 0) {
+                    this.Emit(MirInst.MakeCallDirectFunc(-1, this.Sema.Types.TypeVoid, cctorFid, 0, 0, sp));
+                }
+                this.FlushStmtTemps(sp);
+            }
+        }
+
+        if (!this.IsCurTerminated()) {
+            this.EmitCleanupToDepth(0, -1, SourceSpan.Invalid());
+            this.Terminate(MirTerm.MakeReturn(-1, SourceSpan.Invalid()));
+        }
+
+        this.PopScopeOnly();
+        this.curOwnerGenericTypeId = 0;
+        this.curTpSyms = null;
+        this.curTpArgs = null;
         this.curFunc = null;
         return initFid;
     }
