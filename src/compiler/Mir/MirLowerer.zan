@@ -44,6 +44,8 @@ public partial class MirLowerer {
     private List<JumpTarget> jumpStack;
     private List<UnwindFrame> unwindStack;
     private List<int> stmtOwnedTemps;
+    private Dictionary<int, int> curLabelBlocks;
+    private Dictionary<int, int> curLabelScopeDepths;
     private int symDispose;
     private int fnMonitorEnterId;
     private int fnMonitorExitId;
@@ -90,6 +92,8 @@ public partial class MirLowerer {
         this.jumpStack = new List<JumpTarget>();
         this.unwindStack = new List<UnwindFrame>();
         this.stmtOwnedTemps = new List<int>();
+        this.curLabelBlocks = new Dictionary<int, int>();
+        this.curLabelScopeDepths = new Dictionary<int, int>();
         this.symDispose = interner != null ? interner.Intern("Dispose") : 0;
         this.fnMonitorEnterId = -1;
         this.fnMonitorExitId = -1;
@@ -229,6 +233,8 @@ public partial class MirLowerer {
         this.jumpStack.Clear();
         this.unwindStack.Clear();
         this.stmtOwnedTemps.Clear();
+        this.curLabelBlocks.Clear();
+        this.curLabelScopeDepths.Clear();
 
         SourceSpan declSpan = sym.AstNodeId >= 0 ? this.Arena.GetNode(sym.AstNodeId).Span : SourceSpan.Invalid();
 
@@ -347,6 +353,9 @@ public partial class MirLowerer {
         int bodyRetType = this.EffectiveBodyReturnType(fn);
         if (entry.BodyNodeId >= 0) {
             AstNode body = this.Arena.GetNode(entry.BodyNodeId);
+            if (body.Kind == AstKind.Block) {
+                this.PrescanLabelDepths(entry.BodyNodeId, 0);
+            }
             if (body.Kind == AstKind.Block) {
                 this.LowerBlockContents(entry.BodyNodeId);
             } else {
@@ -604,16 +613,17 @@ public partial class MirLowerer {
             this.curChecked = false;
         }
         for (int i = 0; i < blk.ListLen; i = i + 1) {
-            if (this.IsCurTerminated()) { break; }
             int stmtId = this.Arena.GetChild(blockNodeId, i);
+            if (this.IsCurTerminated() && !this.StmtHasLabel(stmtId)) { continue; }
             this.LowerStmt(stmtId);
         }
         this.curChecked = savedChecked;
     }
 
     private void LowerStmt(int nodeId) {
-        if (nodeId < 0 || this.IsCurTerminated()) { return; }
+        if (nodeId < 0) { return; }
         AstNode n = this.Arena.GetNode(nodeId);
+        if (this.IsCurTerminated() && !this.StmtHasLabel(nodeId)) { return; }
 
         switch (n.Kind) {
             case AstKind.Block:
@@ -654,6 +664,12 @@ public partial class MirLowerer {
                 break;
             case AstKind.ContinueStmt:
                 this.LowerContinueStmt(n.Span);
+                break;
+            case AstKind.LabelStmt:
+                this.LowerLabelStmt(nodeId);
+                break;
+            case AstKind.GotoStmt:
+                this.LowerGotoStmt(nodeId);
                 break;
             case AstKind.ThrowStmt:
                 this.LowerThrowStmt(nodeId);
@@ -986,7 +1002,15 @@ public partial class MirLowerer {
         if (varSymId > 0) {
             this.symToLocal[varSymId] = elemLocal;
         }
-        this.Emit(MirInst.MakeGetElem(elemLocal, varType, iterLocal, idxLocal, n.Span));
+        SemaType iterTi = this.Sema.Types.GetType(this.Sema.Types.UnwrapRef(iterType));
+        int srcElemType = (iterTi.Kind == TypeKind.Array && iterTi.ElemTypeId > 0) ? iterTi.ElemTypeId : varType;
+        if (srcElemType != varType) {
+            int rawElem = this.AllocTemp(srcElemType, n.Span);
+            this.Emit(MirInst.MakeGetElem(rawElem, srcElemType, iterLocal, idxLocal, n.Span));
+            this.Emit(MirInst.MakeCast(elemLocal, varType, rawElem, n.Span));
+        } else {
+            this.Emit(MirInst.MakeGetElem(elemLocal, varType, iterLocal, idxLocal, n.Span));
+        }
         if (varArc) {
             this.Emit(MirInst.MakeArcOp(MirOp.Retain, elemLocal, varType, n.Span));
             this.RegisterArcLocal(elemLocal);
@@ -1333,6 +1357,151 @@ public partial class MirLowerer {
                 return;
             }
         }
+    }
+
+    private int GetOrCreateLabelBlock(int labelNameId) {
+        int bb = -1;
+        if (this.curLabelBlocks.TryGetValue(labelNameId, out bb)) {
+            return bb;
+        }
+        bb = this.curFunc.AddBlock();
+        this.curLabelBlocks[labelNameId] = bb;
+        return bb;
+    }
+
+    private void PrescanLabelDepths(int nodeId, int depth) {
+        if (nodeId < 0) { return; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        switch (n.Kind) {
+            case AstKind.LabelStmt:
+                if (n.NameId > 0) {
+                    this.curLabelScopeDepths[n.NameId] = depth;
+                }
+                this.PrescanLabelDepths(n.A, depth);
+                break;
+            case AstKind.Block: {
+                int innerDepth = depth + 1;
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    this.PrescanLabelDepths(this.Arena.GetChild(nodeId, i), innerDepth);
+                }
+                break;
+            }
+            case AstKind.IfStmt:
+                this.PrescanLabelDepths(n.B, depth);
+                this.PrescanLabelDepths(n.C, depth);
+                break;
+            case AstKind.WhileStmt:
+            case AstKind.DoWhileStmt:
+                this.PrescanLabelDepths(n.B, depth);
+                break;
+            case AstKind.ForStmt:
+                this.PrescanLabelDepths(n.D, depth + 1);
+                break;
+            case AstKind.ForeachStmt:
+                this.PrescanLabelDepths(n.C, depth + 2);
+                break;
+            case AstKind.UsingStmt:
+            case AstKind.FixedStmt:
+                this.PrescanLabelDepths(n.B, depth + 1);
+                break;
+            case AstKind.LockStmt:
+                this.PrescanLabelDepths(n.B, depth + 1);
+                break;
+            case AstKind.UnsafeStmt:
+                this.PrescanLabelDepths(n.A, depth);
+                break;
+            case AstKind.TryStmt:
+                this.PrescanLabelDepths(n.A, depth);
+                this.PrescanLabelDepths(n.B, depth);
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    int ccId = this.Arena.GetChild(nodeId, i);
+                    if (ccId >= 0) {
+                        this.PrescanLabelDepths(this.Arena.GetNode(ccId).B, depth + 1);
+                    }
+                }
+                break;
+            case AstKind.SwitchStmt:
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    int scId = this.Arena.GetChild(nodeId, i);
+                    if (scId >= 0) {
+                        AstNode sc = this.Arena.GetNode(scId);
+                        for (int j = 0; j < sc.ListLen; j = j + 1) {
+                            this.PrescanLabelDepths(this.Arena.GetChild(scId, j), depth);
+                        }
+                    }
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    private bool StmtHasLabel(int nodeId) {
+        if (nodeId < 0) { return false; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Kind == AstKind.LabelStmt) { return true; }
+        switch (n.Kind) {
+            case AstKind.Block:
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    if (this.StmtHasLabel(this.Arena.GetChild(nodeId, i))) { return true; }
+                }
+                return false;
+            case AstKind.IfStmt:
+                return this.StmtHasLabel(n.B) || this.StmtHasLabel(n.C);
+            case AstKind.WhileStmt:
+            case AstKind.DoWhileStmt:
+                return this.StmtHasLabel(n.B);
+            case AstKind.ForStmt:
+                return this.StmtHasLabel(n.D);
+            case AstKind.ForeachStmt:
+                return this.StmtHasLabel(n.C);
+            case AstKind.UsingStmt:
+            case AstKind.FixedStmt:
+            case AstKind.LockStmt:
+                return this.StmtHasLabel(n.B);
+            case AstKind.UnsafeStmt:
+                return this.StmtHasLabel(n.A);
+            case AstKind.TryStmt:
+                if (this.StmtHasLabel(n.A) || this.StmtHasLabel(n.B)) { return true; }
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    int ccId = this.Arena.GetChild(nodeId, i);
+                    if (ccId >= 0 && this.StmtHasLabel(this.Arena.GetNode(ccId).B)) { return true; }
+                }
+                return false;
+            default:
+                return false;
+        }
+    }
+
+    private void LowerLabelStmt(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.NameId > 0) {
+            int lblBB = this.GetOrCreateLabelBlock(n.NameId);
+            if (!this.IsCurTerminated()) {
+                this.Terminate(MirTerm.MakeGoto(lblBB, n.Span));
+            }
+            this.SwitchToBlock(lblBB);
+            this.curLabelScopeDepths[n.NameId] = this.scopes.Count;
+        }
+        if (n.A >= 0) {
+            this.LowerStmt(n.A);
+        }
+    }
+
+    private void LowerGotoStmt(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.A >= 0 || n.NameId <= 0) { return; }
+        int lblBB = this.GetOrCreateLabelBlock(n.NameId);
+        int targetDepth = this.scopes.Count;
+        int scannedDepth = 0;
+        if (this.curLabelScopeDepths.TryGetValue(n.NameId, out scannedDepth)) {
+            targetDepth = scannedDepth;
+        }
+        int cleanupDepth = targetDepth < this.scopes.Count ? targetDepth : this.scopes.Count;
+        this.FlushStmtTemps(n.Span);
+        this.EmitUnwindExitToDepth(cleanupDepth, n.Span);
+        this.EmitCleanupToDepth(cleanupDepth, -1, n.Span);
+        this.Terminate(MirTerm.MakeGoto(lblBB, n.Span));
     }
 
     private void LowerThrowStmt(int nodeId) {
@@ -2814,7 +2983,29 @@ public partial class MirLowerer {
                     if (callee.Kind == AstKind.MemberAccess) {
                         AstNode recvNode = this.Arena.GetNode(callee.A);
                         isBaseDispatch = recvNode.Kind == AstKind.BaseExpr;
-                        argLocals.Add(this.LowerStructReceiverArg(callee.A, n.Span));
+                        int recvLoc = this.LowerStructReceiverArg(callee.A, n.Span);
+                        if (recvLoc >= 0 && recvLoc < this.curFunc.Locals.Count && !isBaseDispatch) {
+                            int recvLocTy = this.curFunc.Locals[recvLoc].TypeId;
+                            bool shouldPin = false;
+                            if (this.NeedsArcType(recvLocTy)) {
+                                if (recvNode.Kind == AstKind.MemberAccess || recvNode.Kind == AstKind.IndexAccess) {
+                                    shouldPin = true;
+                                } else if (recvNode.Kind == AstKind.Ident) {
+                                    int rSym = this.Sema.GetNodeSymbol(callee.A);
+                                    if (rSym > 0 && this.Sema.Symbols.GetSymbol(rSym).Kind == SymbolKind.Field) {
+                                        shouldPin = true;
+                                    }
+                                }
+                            }
+                            if (shouldPin) {
+                                int pinLoc = this.AllocTemp(recvLocTy, n.Span);
+                                this.Emit(MirInst.MakeCopy(pinLoc, recvLocTy, recvLoc, n.Span));
+                                this.Emit(MirInst.MakeArcOp(MirOp.Retain, pinLoc, recvLocTy, n.Span));
+                                this.TrackOwnedTemp(pinLoc);
+                                recvLoc = pinLoc;
+                            }
+                        }
+                        argLocals.Add(recvLoc);
                     } else {
                         argLocals.Add(this.GetCurrentThisLocal(this.Sema.Types.TypeObject, n.Span));
                     }

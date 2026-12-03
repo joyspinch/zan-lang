@@ -960,7 +960,34 @@ public partial class MirCodegen {
         this.builder.BuildBr(doneBb);
 
         this.builder.PositionAtEnd(chkBb);
+        nint i64Ty = this.ctx.Int64Type();
+        nint i8Ty = this.ctx.Int8Type();
         nint idx64 = this.CoerceValue(this.LoadLocal(inst.SrcB), this.curFunc.Locals[inst.SrcB].TypeId, this.mir.Types.TypeI64);
+        nint nonNeg = this.builder.BuildICmp(LlvmIntPredicate.Sge, idx64, this.ctx.ConstInt(i64Ty, 0UL, false), "str.ge0");
+        nint zansProbeBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.zprobe");
+        nint zansTagBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.ztag");
+        nint zansLenBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.zlen");
+        this.builder.BuildCondBr(nonNeg, zansProbeBb, oobBb);
+
+        // Page-safe probe for ZANS header magic (0x5A414E53 at strPtr[-4]).
+        // Zan strings enforce `idx < len`; raw extern C byte buffers allow reading NUL / raw bytes.
+        this.builder.PositionAtEnd(zansProbeBb);
+        nint addr = this.builder.BuildPtrToInt(strPtr, i64Ty, "str.raddr");
+        nint pageOff = this.builder.BuildAnd(addr, this.ctx.ConstInt(i64Ty, 4095UL, false), "str.rpoff");
+        nint hdrSafe = this.builder.BuildICmp(LlvmIntPredicate.Uge, pageOff, this.ctx.ConstInt(i64Ty, 8UL, false), "str.rhdrsafe");
+        this.builder.BuildCondBr(hdrSafe, zansTagBb, okBb);
+
+        this.builder.PositionAtEnd(zansTagBb);
+        nint[] hIdx = new nint[1];
+        hIdx[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)(-8L)), true);
+        nint hdrPtr = this.builder.BuildGep2(i8Ty, strPtr, hIdx, "str.rhdrp");
+        nint hdrWord = this.builder.BuildLoad2(i64Ty, hdrPtr, "str.rhdr");
+        nint tag = this.builder.BuildLShr(hdrWord, this.ctx.ConstInt(i64Ty, 32UL, false), "str.rtag");
+        nint maskedTag = this.builder.BuildAnd(tag, this.ctx.ConstInt(i64Ty, 0x7FFFFFFFUL, false), "str.rmtag");
+        nint isZans = this.builder.BuildICmp(LlvmIntPredicate.Eq, maskedTag, this.ctx.ConstInt(i64Ty, 0x5A414E53UL, false), "str.rzans");
+        this.builder.BuildCondBr(isZans, zansLenBb, okBb);
+
+        this.builder.PositionAtEnd(zansLenBb);
         nint lenTy = 0;
         nint lenFn = this.rt.GetStrLen(out lenTy);
         nint[] lArgs = new nint[1];
@@ -971,7 +998,12 @@ public partial class MirCodegen {
 
         this.builder.PositionAtEnd(oobBb);
         this.CallOobCheckThrow(false);
-        nint hasChars = this.builder.BuildICmp(LlvmIntPredicate.Sgt, strLen, this.ctx.ConstInt(this.ctx.Int64Type(), 0UL, false), "str.ne");
+        nint oobLenTy = 0;
+        nint oobLenFn = this.rt.GetStrLen(out oobLenTy);
+        nint[] oobLArgs = new nint[1];
+        oobLArgs[0] = strPtr;
+        nint oobStrLen = this.builder.BuildCall2(oobLenTy, oobLenFn, oobLArgs, "str.ooblen");
+        nint hasChars = this.builder.BuildICmp(LlvmIntPredicate.Sgt, oobStrLen, this.ctx.ConstInt(i64Ty, 0UL, false), "str.ne");
         this.builder.BuildCondBr(hasChars, clampBb, doneBb);
 
         this.builder.PositionAtEnd(clampBb);
