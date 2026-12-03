@@ -408,7 +408,8 @@ public partial class ReflectCodegen {
         List<nint> entries = new List<nint>();
         Dictionary<string, int> sigToIdx = new Dictionary<string, int>();
         List<int> chain = this.CollectInheritanceChain(ti.SymId);
-        for (int ci = 0; ci < chain.Count; ci = ci + 1) {
+        // Derived-to-base order: derived own methods and overrides appear first and shadow base methods.
+        for (int ci = chain.Count - 1; ci >= 0; ci = ci - 1) {
             int ownerSym = chain[ci];
             int mCount = this.mir.Symbols.GetMemberCount(ownerSym);
             for (int i = 0; i < mCount; i = i + 1) {
@@ -436,16 +437,13 @@ public partial class ReflectCodegen {
                     if (gFid >= 0 && gFid < this.funcDecls.Count) {
                         string gName = "get_" + pName;
                         string gKey = (ms.IsStatic() ? "S:" : "I:") + gName + "()";
-                        int gFlags = accFlags;
-                        if (pTid > 0 && this.mir.Types.GetType(pTid).Kind == TypeKind.Task) {
-                            gFlags = gFlags | FlagAsync;
-                        }
-                        nint gThunk = this.EmitMethodThunk(builder, gFid, ms.IsStatic());
-                        nint gRec = this.MakeMethodRecConst(gName, pTypeName, null, gFlags, gThunk, "", "");
-                        int exIdx = -1;
-                        if (sigToIdx.TryGetValue(gKey, out exIdx)) {
-                            entries[exIdx] = gRec;
-                        } else {
+                        if (!sigToIdx.ContainsKey(gKey)) {
+                            int gFlags = accFlags;
+                            if (pTid > 0 && this.mir.Types.GetType(pTid).Kind == TypeKind.Task) {
+                                gFlags = gFlags | FlagAsync;
+                            }
+                            nint gThunk = this.EmitMethodThunk(builder, gFid, ms.IsStatic());
+                            nint gRec = this.MakeMethodRecConst(gName, pTypeName, null, gFlags, gThunk, "", "");
                             sigToIdx[gKey] = entries.Count;
                             entries.Add(gRec);
                         }
@@ -453,14 +451,11 @@ public partial class ReflectCodegen {
                     if (sFid >= 0 && sFid < this.funcDecls.Count) {
                         string sName = "set_" + pName;
                         string sKey = (ms.IsStatic() ? "S:" : "I:") + sName + "(" + pTypeName + ")";
-                        List<string> spList = new List<string>();
-                        spList.Add(pTypeName);
-                        nint sThunk = this.EmitMethodThunk(builder, sFid, ms.IsStatic());
-                        nint sRec = this.MakeMethodRecConst(sName, "void", spList, accFlags, sThunk, "", "");
-                        int exIdx = -1;
-                        if (sigToIdx.TryGetValue(sKey, out exIdx)) {
-                            entries[exIdx] = sRec;
-                        } else {
+                        if (!sigToIdx.ContainsKey(sKey)) {
+                            List<string> spList = new List<string>();
+                            spList.Add(pTypeName);
+                            nint sThunk = this.EmitMethodThunk(builder, sFid, ms.IsStatic());
+                            nint sRec = this.MakeMethodRecConst(sName, "void", spList, accFlags, sThunk, "", "");
                             sigToIdx[sKey] = entries.Count;
                             entries.Add(sRec);
                         }
@@ -469,6 +464,7 @@ public partial class ReflectCodegen {
                 }
 
                 if (ms.Kind != SymbolKind.Method) { continue; }
+                if ((ms.Flags & AstFlags.Extern()) != 0) { continue; }
                 if (this.mir.Symbols.GetTypeParamCount(mid) > 0) { continue; }
                 string mName = ms.NameId > 0 ? this.mir.Interner.Get(ms.NameId) : "";
                 if (mName.Length == 0) { continue; }
@@ -495,6 +491,7 @@ public partial class ReflectCodegen {
                     sigKey = sigKey + ptName;
                 }
                 sigKey = sigKey + ")";
+                if (sigToIdx.ContainsKey(sigKey)) { continue; }
 
                 int mFlags = 0;
                 if (ms.IsStatic()) { mFlags = mFlags | FlagStatic; }
@@ -507,6 +504,9 @@ public partial class ReflectCodegen {
                     if (!spec.MethodFuncs.TryGetValue(mid, out fid)) { fid = -1; }
                 }
                 if (fid < 0) { fid = this.mir.LookupFuncBySym(mid); }
+                if (fid >= 0 && fid < this.mir.Funcs.Count && this.mir.Funcs[fid] != null && this.mir.Funcs[fid].IsExtern) {
+                    continue;
+                }
                 nint thunk = nullPtr;
                 if (fid >= 0 && fid < this.funcDecls.Count) {
                     thunk = this.EmitMethodThunk(builder, fid, ms.IsStatic());
@@ -517,13 +517,8 @@ public partial class ReflectCodegen {
                 string customAttrs = ReflectAttrEncoder.EncodeCustomAttributes(this.mir.Arena, this.mir.Interner, this.mir.Symbols, mid, false);
 
                 nint mRec = this.MakeMethodRecConst(mName, retName, pList, mFlags, thunk, declAttrs, customAttrs);
-                int existingIdx = -1;
-                if (sigToIdx.TryGetValue(sigKey, out existingIdx)) {
-                    entries[existingIdx] = mRec;
-                } else {
-                    sigToIdx[sigKey] = entries.Count;
-                    entries.Add(mRec);
-                }
+                sigToIdx[sigKey] = entries.Count;
+                entries.Add(mRec);
             }
         }
 
@@ -552,6 +547,7 @@ public partial class ReflectCodegen {
         if (ts.Kind != SymbolKind.Class && ts.Kind != SymbolKind.Struct) { return nullPtr; }
         if ((ts.Flags & AstFlags.Abstract()) != 0) { return nullPtr; }
 
+        bool allowCtorThunk = !this.mir.HasReachabilityInfo || this.mir.UsesReflectCreateInstance;
         int listElemTid = 0;
         MirGenericSpec listSpec = null;
         if (this.IsBuiltinGenericListType(typeId, out listElemTid, out listSpec)) {
@@ -564,7 +560,9 @@ public partial class ReflectCodegen {
                     if (listSpec.CtorFuncs.TryGetValue(mid, out ctorFid)) { break; }
                 }
             }
-            nint thunk = this.EmitCtorThunk(builder, typeId, ti.SymId, ctorFid);
+            nint thunk = (allowCtorThunk && (ctorFid < 0 || (ctorFid < this.funcDecls.Count && this.funcDecls[ctorFid].FnVal != 0)))
+                ? this.EmitCtorThunk(builder, typeId, ti.SymId, ctorFid)
+                : nullPtr;
             nint[] cv = new nint[3];
             cv[0] = this.ctx.ConstInt(i32Ty, 0UL, false);
             cv[1] = nullPtr;
@@ -618,7 +616,9 @@ public partial class ReflectCodegen {
                 if (!spec.CtorFuncs.TryGetValue(mid, out fid)) { fid = -1; }
             }
             if (fid < 0) { fid = this.mir.LookupFuncBySym(mid); }
-            nint thunk = this.EmitCtorThunk(builder, typeId, ti.SymId, fid);
+            nint thunk = (allowCtorThunk && fid >= 0 && fid < this.funcDecls.Count && this.funcDecls[fid].FnVal != 0)
+                ? this.EmitCtorThunk(builder, typeId, ti.SymId, fid)
+                : nullPtr;
             nint[] cv = new nint[3];
             cv[0] = this.ctx.ConstInt(i32Ty, (ulong)pCount, false);
             cv[1] = paramArrPtr;
@@ -632,7 +632,9 @@ public partial class ReflectCodegen {
             if (!hasExplicitCtor) {
                 defFid = spec != null ? spec.DefaultCtorFuncId : this.mir.FindDefaultCtorFunc(ti.SymId);
             }
-            nint thunk = this.EmitCtorThunk(builder, typeId, ti.SymId, defFid);
+            nint thunk = (allowCtorThunk && (defFid < 0 || (defFid < this.funcDecls.Count && this.funcDecls[defFid].FnVal != 0)))
+                ? this.EmitCtorThunk(builder, typeId, ti.SymId, defFid)
+                : nullPtr;
             nint[] cv = new nint[3];
             cv[0] = this.ctx.ConstInt(i32Ty, 0UL, false);
             cv[1] = nullPtr;
