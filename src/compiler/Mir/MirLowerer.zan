@@ -526,6 +526,17 @@ public partial class MirLowerer {
         }
     }
 
+    private bool TryTakeOwnedTemp(int tempLocal) {
+        if (tempLocal < 0) { return false; }
+        for (int i = this.stmtOwnedTemps.Count - 1; i >= 0; i = i - 1) {
+            if (this.stmtOwnedTemps[i] == tempLocal) {
+                this.stmtOwnedTemps.RemoveAt(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void FlushStmtTemps(SourceSpan span) {
         if (this.stmtOwnedTemps.Count == 0) { return; }
         if (!this.IsCurTerminated()) {
@@ -1327,15 +1338,24 @@ public partial class MirLowerer {
     private void LowerThrowStmt(int nodeId) {
         AstNode n = this.Arena.GetNode(nodeId);
         int exLocal = this.curCatchExLocal;
+        int exType = this.Sema.Types.TypeObject;
+        bool releaseOwnedTemp = false;
         if (n.A >= 0) {
             int rawEx = this.LowerExpr(n.A);
-            int exType = this.GetNodeTypeSubst(n.A);
+            exType = this.GetNodeTypeSubst(n.A);
             if (exType <= 0) { exType = this.Sema.Types.TypeObject; }
             exLocal = this.PrepareReturnValue(rawEx, exType, n.Span);
             this.FlushStmtTemps(n.Span);
+            releaseOwnedTemp = this.NeedsArcType(exType);
         }
         int targetDepth = this.unwindStack.Count > 0 ? this.unwindStack[this.unwindStack.Count - 1].ScopeDepth : 0;
-        this.EmitCleanupToDepth(targetDepth, exLocal, n.Span);
+        if (exLocal >= 0) {
+            this.Emit(MirInst.MakeEhSetCurrent(exLocal, n.Span));
+        }
+        this.EmitCleanupToDepth(targetDepth, -1, n.Span);
+        if (releaseOwnedTemp) {
+            this.Emit(MirInst.MakeArcOp(MirOp.Release, exLocal, exType, n.Span));
+        }
         this.Terminate(MirTerm.MakeThrow(exLocal, n.Span));
     }
 
@@ -1410,21 +1430,32 @@ public partial class MirLowerer {
             }
 
             this.SwitchToBlock(catchBodyBB);
+            int catchScopeDepth = this.scopes.Count;
             this.PushScope();
+            int catchKeep = -1;
             if (cc.NameId > 0 && ccSymId > 0) {
                 int boundLocal = this.BindCatchLocal(ccSymId, cc.NameId, ccType, exLocal, cc.Span);
                 if (this.NeedsArcType(ccType)) {
                     this.RegisterArcLocal(boundLocal);
                 }
+                catchKeep = boundLocal;
+            } else {
+                catchKeep = this.AllocTemp(this.Sema.Types.TypeObject, cc.Span);
+                this.Emit(MirInst.MakeCopy(catchKeep, this.Sema.Types.TypeObject, exLocal, cc.Span));
+                this.Emit(MirInst.MakeArcOp(MirOp.Retain, catchKeep, this.Sema.Types.TypeObject, cc.Span));
+                this.RegisterArcLocal(catchKeep);
             }
+            this.Emit(MirInst.MakeEhSetCurrent(-1, cc.Span));
+            this.curCatchExLocal = catchKeep;
             if (n.B >= 0) {
-                this.unwindStack.Add(new UnwindFrame(catchUnwindBB, this.scopes.Count, catchFinSlot, n.B, catchFinSlot >= 0));
+                this.unwindStack.Add(new UnwindFrame(catchUnwindBB, catchScopeDepth, catchFinSlot, n.B, catchFinSlot >= 0));
             }
             this.LowerStmt(cc.C);
             if (n.B >= 0) {
                 this.unwindStack.RemoveAt(this.unwindStack.Count - 1);
             }
             this.PopScopeWithCleanup(cc.Span);
+            this.curCatchExLocal = exLocal;
             if (!this.IsCurTerminated()) {
                 if (catchFinSlot >= 0) {
                     this.Emit(MirInst.MakeEhPop(catchFinSlot, cc.Span));

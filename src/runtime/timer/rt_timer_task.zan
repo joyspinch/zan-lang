@@ -876,9 +876,8 @@ static class RtTimerTask {
             FrameConfig(frame, done, cancel);
             return;
         }
-        uint cls = NativeMemory.Read<uint>(frame - (nint)12);
-        if ((cls & ZAN_CO_FRAME_TRACKED) == 0U) {
-            NativeMemory.Write<uint>(frame - (nint)12, cls | ZAN_CO_FRAME_TRACKED);
+        uint prev = Atomic.FetchOrAt<uint>(frame - (nint)12, ZAN_CO_FRAME_TRACKED, MemoryOrder.AcqRel);
+        if ((prev & ZAN_CO_FRAME_TRACKED) == 0U) {
             FrameConfig(frame, done, cancel);
         }
     }
@@ -915,6 +914,37 @@ static class RtTimerTask {
     public static ulong CoTaskRegister(nint frame, nint done, nint cancel) {
         FrameEnsureTracked(frame, done, cancel);
         return TaskRegister(frame, done);
+    }
+
+    // Idempotent generational token lookup/registration for Task -> long handles.
+    // Returns existing live token if already registered, 0 if null or retiring,
+    // otherwise allocates a fresh monotonic generational token and marks PFX_TRACKED.
+    [Export("zan_co_task_token")]
+    public static ulong CoTaskToken(nint frame, nint done, nint cancel) {
+        if (frame == (nint)0 || done == (nint)0) return 0UL;
+        FrameEnsureTracked(frame, done, cancel);
+        nint sh = ShardOf(frame);
+        TaskLock(sh);
+        nint entry = TaskSlot(sh, frame);
+        if (NativeMemory.Read<nint>(entry + (nint)TaskOff.E_RETIRE) != (nint)0) {
+            TaskUnlock(sh);
+            return 0UL;
+        }
+        ulong existing = NativeMemory.Read<ulong>(entry + (nint)TaskOff.E_GEN);
+        if (existing != 0UL) {
+            TaskUnlock(sh);
+            return existing;
+        }
+        ulong seq = Atomic.FetchAdd(ref s_generation, 1UL, MemoryOrder.Relaxed) + 1UL;
+        if (seq >= (ulong)RtAbi.LLONG_MAX_I64 / TASK_SHARDS) {
+            TaskUnlock(sh);
+            RtPlat.CAbort();
+        }
+        ulong token = seq * TASK_SHARDS + ShardIndexOf(sh);
+        NativeMemory.Write<ulong>(entry + (nint)TaskOff.E_GEN, token);
+        NativeMemory.Write<nint>(entry + (nint)TaskOff.E_DONE, done);
+        TaskUnlock(sh);
+        return token;
     }
 
     [Export("zan_co_task_inherit")]

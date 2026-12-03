@@ -804,6 +804,10 @@ public partial class MirCodegen {
             }
             return;
         }
+        if (baseTi.Kind == TypeKind.String) {
+            this.EmitSafeStringSetElem(inst);
+            return;
+        }
 
         bool isMd = (inst.Flags & MirInstFlags.MultiDimArray()) != 0;
         nint arrPtr = this.LoadLocal(inst.SrcA);
@@ -861,6 +865,76 @@ public partial class MirCodegen {
                 if (this.tbaa != null) { this.tbaa.Attach(this.builder, st, inst.TypeId); }
             }
         }
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(doneBb);
+    }
+
+    // Mutable byte-buffer string index write (`buf[i] = b`):
+    // stores a single truncated byte at `strPtr + idx64` and invalidates the
+    // 12-byte heap-string length cache (`strPtr[-12] = StrLenUnknown`) when
+    // `strPtr` is a writable heap string (page-safe header probe).
+    private void EmitSafeStringSetElem(MirInst inst) {
+        nint strPtr = this.LoadLocal(inst.SrcA);
+        nint i8Ty = this.ctx.Int8Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+
+        nint nullBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.wnull");
+        nint chkBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.wchk");
+        nint oobBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.woob");
+        nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.wok");
+        nint invProbeBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.winvp");
+        nint invStoreBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.winvs");
+        nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.wdone");
+
+        nint nn = this.builder.BuildICmp(LlvmIntPredicate.Ne, strPtr, this.ctx.ConstPointerNull(this.ctx.PtrType()), "str.wnn");
+        this.builder.BuildCondBr(nn, chkBb, nullBb);
+
+        this.builder.PositionAtEnd(nullBb);
+        this.CallOobCheckThrow(true);
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(chkBb);
+        nint idx64 = this.CoerceValue(this.LoadLocal(inst.SrcB), this.curFunc.Locals[inst.SrcB].TypeId, this.mir.Types.TypeI64);
+        nint nonNeg = this.builder.BuildICmp(LlvmIntPredicate.Sge, idx64, this.ctx.ConstInt(i64Ty, 0UL, false), "str.wge0");
+        this.builder.BuildCondBr(nonNeg, okBb, oobBb);
+
+        this.builder.PositionAtEnd(oobBb);
+        this.CallOobCheckThrow(false);
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(okBb);
+        nint[] idxs = new nint[1];
+        idxs[0] = idx64;
+        nint bPtr = this.builder.BuildInBoundsGep2(i8Ty, strPtr, idxs, "str.wbp");
+        nint rawVal = this.LoadLocal(inst.SrcC);
+        if (rawVal != 0) {
+            nint val8 = this.CoerceValue(rawVal, this.curFunc.Locals[inst.SrcC].TypeId, this.mir.Types.TypeU8);
+            this.builder.BuildStore(val8, bPtr);
+        }
+        nint addr = this.builder.BuildPtrToInt(strPtr, i64Ty, "str.waddr");
+        nint pageOff = this.builder.BuildAnd(addr, this.ctx.ConstInt(i64Ty, 4095UL, false), "str.wpoff");
+        nint hdrSafe = this.builder.BuildICmp(LlvmIntPredicate.Uge, pageOff, this.ctx.ConstInt(i64Ty, 12UL, false), "str.whdrsafe");
+        this.builder.BuildCondBr(hdrSafe, invProbeBb, doneBb);
+
+        this.builder.PositionAtEnd(invProbeBb);
+        nint[] hIdx = new nint[1];
+        hIdx[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)(-8L)), true);
+        nint hdrPtr = this.builder.BuildGep2(i8Ty, strPtr, hIdx, "str.whdrp");
+        nint hdrWord = this.builder.BuildLoad2(i64Ty, hdrPtr, "str.whdr");
+        nint tag = this.builder.BuildLShr(hdrWord, this.ctx.ConstInt(i64Ty, 32UL, false), "str.wtag");
+        nint isZans = this.builder.BuildICmp(LlvmIntPredicate.Eq, tag, this.ctx.ConstInt(i64Ty, 0x5A414E53UL, false), "str.wzans");
+        nint rc = this.builder.BuildTrunc(hdrWord, i32Ty, "str.wrc");
+        nint notImm = this.builder.BuildICmp(LlvmIntPredicate.Ne, rc, this.ctx.ConstInt(i32Ty, 0xFFFFFFFFUL, false), "str.wmut");
+        nint canInv = this.builder.BuildAnd(isZans, notImm, "str.wcaninv");
+        this.builder.BuildCondBr(canInv, invStoreBb, doneBb);
+
+        this.builder.PositionAtEnd(invStoreBb);
+        nint[] lIdx = new nint[1];
+        lIdx[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)(-12L)), true);
+        nint lenPtr = this.builder.BuildGep2(i8Ty, strPtr, lIdx, "str.wlenp");
+        this.builder.BuildStore(this.ctx.ConstInt(i32Ty, 0x54524D47UL, false), lenPtr);
         this.builder.BuildBr(doneBb);
 
         this.builder.PositionAtEnd(doneBb);

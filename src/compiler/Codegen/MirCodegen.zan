@@ -763,6 +763,16 @@ public partial class MirCodegen {
                 continue;
             }
 
+            if (loc.AsyncFrameOffset >= 0 && !loc.IsParam) {
+                nint frameParam = this.mod.GetParam(this.curLlvmFn, 0U);
+                nint[] offIdx = new nint[1];
+                offIdx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)loc.AsyncFrameOffset, false);
+                this.curLocalPtrs[i] = this.builder.BuildInBoundsGep2(
+                    this.ctx.Int8Type(), frameParam, offIdx, "floc" + Convert.ToString(i)
+                );
+                continue;
+            }
+
             string slotName = "loc" + Convert.ToString(i);
             nint slot = this.builder.BuildAlloca(llTy, slotName);
             int locAlign = MirGenericBuilder.ComputeTypeAlign(this.mir, loc.TypeId, this.mir.Types.PointerSize);
@@ -1215,6 +1225,28 @@ public partial class MirCodegen {
             case MirOp.AsyncWait:
                 this.EmitAsyncWaitInst(inst);
                 return;
+
+            case MirOp.AsyncPreemptPoll: {
+                nint pollTy = 0;
+                nint pollFn = this.rt.GetCoPoll(out pollTy);
+                nint[] noArgs = new nint[0];
+                nint res = this.builder.BuildCall2(pollTy, pollFn, noArgs, "co.poll");
+                if (inst.DstLocal >= 0) {
+                    this.StoreLocalRaw(inst.DstLocal, res, this.curFunc.Locals[inst.DstLocal].TypeId);
+                }
+                return;
+            }
+
+            case MirOp.EhSetCurrent: {
+                nint setTy = 0;
+                nint setFn = this.rt.GetEhCurrentSet(out setTy);
+                nint[] setArgs = new nint[1];
+                setArgs[0] = inst.SrcA >= 0
+                    ? this.LoadLocal(inst.SrcA)
+                    : this.ctx.ConstPointerNull(this.ctx.PtrType());
+                this.builder.BuildCall2(setTy, setFn, setArgs, "");
+                return;
+            }
         }
     }
 
@@ -1411,6 +1443,13 @@ public partial class MirCodegen {
     }
 
     private void EmitSetElem(MirInst inst) {
+        int baseTid = (inst.SrcA >= 0 && inst.SrcA < this.curFunc.Locals.Count)
+            ? this.curFunc.Locals[inst.SrcA].TypeId
+            : 0;
+        if (baseTid > 0 && this.mir.Types.GetType(baseTid).Kind == TypeKind.String) {
+            this.EmitSafeStringSetElem(inst);
+            return;
+        }
         if ((inst.Flags & (MirInstFlags.SoftBoundsCheck() | MirInstFlags.MultiDimArray())) != 0) {
             this.EmitSafeSetElem(inst);
             return;
@@ -2710,6 +2749,7 @@ public partial class MirCodegen {
         if (entryRetTi.Kind == TypeKind.Task) {
             nint mainTask = this.builder.BuildCall2(entry.FnTy, entry.FnVal, args, "main.task");
             this.eh.EmitCheckPendingAndPanic(this.builder, mainFn);
+            this.EmitAsyncEntryStart(mainFn, mainTask);
             this.EmitAsyncEntryFinish(mainFn, mainTask, entryRetTi.ElemTypeId);
             return;
         }
@@ -3038,6 +3078,10 @@ public partial class MirCodegen {
         }
 
         if (srcPtr && dstInt) {
+            if (srcTi.Kind == TypeKind.Task && dstTi.Kind != TypeKind.NInt && dstTi.Kind != TypeKind.NUInt && this.asyncCg != null) {
+                nint tok = this.asyncCg.EmitTaskToken(this.builder, val);
+                return dstLl == this.ctx.Int64Type() ? tok : this.CoerceValue(tok, this.mir.Types.TypeI64, dstTypeId);
+            }
             if ((srcTi.Kind == TypeKind.Object || srcTi.Kind == TypeKind.Interface) &&
                 dstTi.Kind != TypeKind.NInt && dstTi.Kind != TypeKind.NUInt) {
                 return this.EmitUnboxValue(val, dstTypeId, false, false);
