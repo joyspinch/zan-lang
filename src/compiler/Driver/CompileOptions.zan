@@ -28,6 +28,11 @@ public class CompileOptions {
     public bool EmitDebugInfo;
     public string Subsystem;
     public bool NoRuntimeChecks;
+    public bool CheckLeaks;
+    public bool CheckLeaksSet;
+    public bool ArcGuard;
+    public bool ArcGuardSet;
+    public bool StrictRuntime;
     public bool AutoStdlib;
     public bool NoStdlib;
     public bool EmitMir;
@@ -78,6 +83,11 @@ public class CompileOptions {
         this.EmitDebugInfo = false;
         this.Subsystem = "";
         this.NoRuntimeChecks = false;
+        this.CheckLeaks = false;
+        this.CheckLeaksSet = false;
+        this.ArcGuard = false;
+        this.ArcGuardSet = false;
+        this.StrictRuntime = false;
         this.AutoStdlib = false;
         this.NoStdlib = false;
         this.EmitMir = false;
@@ -105,9 +115,9 @@ public class CompileOptions {
         this.FastAlloc = false;
     }
 
-    /// <summary>Returns true when structured machine-readable diagnostics (json or sarif) are active.</summary>
+    /// <summary>Returns true when structured machine-readable diagnostics (json, jsonl, or sarif) are active.</summary>
     public bool IsStructuredDiag() {
-        return this.DiagFormat == "json" || this.DiagFormat == "sarif";
+        return this.DiagFormat == "json" || this.DiagFormat == "jsonl" || this.DiagFormat == "sarif";
     }
 
     public static CompileOptions Parse(string[] args, out string error) {
@@ -172,6 +182,20 @@ public class CompileOptions {
             opts.OptimizeForSize = !opts.ReleaseMode;
         }
 
+        // Per docs/ZANC_CLI.md §2.3: -g forces -O0 (unless explicit -O*) and, when not
+        // combined with --publish, enables --check-leaks and --arc-guard unless overridden.
+        // -g never auto-enables --strict-runtime.
+        if (opts.EmitDebugInfo) {
+            if (!opts.OptExplicitlySet) {
+                opts.OptLevel = 0;
+                opts.OptimizeForSize = false;
+            }
+            if (!opts.Publish) {
+                if (!opts.CheckLeaksSet) { opts.CheckLeaks = true; }
+                if (!opts.ArcGuardSet) { opts.ArcGuard = true; }
+            }
+        }
+
         if (opts.InputFiles.Count == 0 && !opts.ShowHelp && !opts.ShowVersion && !opts.ListTargets) {
             error = "no input .zan files specified";
             return null;
@@ -206,6 +230,13 @@ public class CompileOptions {
         }
         if (arg == "--strip" || arg == "--strip-symbols") { opts.Strip = true; return true; }
         if (arg == "-g" || arg == "--debug") { opts.EmitDebugInfo = true; return true; }
+        if (arg == "--check-leaks") { opts.CheckLeaks = true; opts.CheckLeaksSet = true; return true; }
+        if (arg == "--no-check-leaks") { opts.CheckLeaks = false; opts.CheckLeaksSet = true; return true; }
+        if (arg == "--arc-guard") { opts.ArcGuard = true; opts.ArcGuardSet = true; return true; }
+        if (arg == "--no-arc-guard") { opts.ArcGuard = false; opts.ArcGuardSet = true; return true; }
+        if (arg == "--strict-runtime") { opts.StrictRuntime = true; return true; }
+        if (arg == "--no-strict-runtime") { opts.StrictRuntime = false; return true; }
+        if (arg == "--runtime-checks") { opts.NoRuntimeChecks = false; return true; }
         if (arg == "--no-runtime-checks" || arg == "--unsafe-no-bounds-check") { opts.NoRuntimeChecks = true; return true; }
         if (arg == "--fast-alloc") { opts.FastAlloc = true; return true; }
         if (arg == "--no-fast-alloc") { opts.FastAlloc = false; return true; }
@@ -456,12 +487,27 @@ public class CompileOptions {
             matched = true;
             return true;
         }
+        if (arg == "--diag" || arg.StartsWith("--diag=")) {
+            string val = "";
+            if (!CompileOptions.ReadFlagValue(args, ref i, arg, "--diag", out val, out error)) { return false; }
+            string low = val.ToLower();
+            if (low == "json") {
+                opts.DiagFormat = "jsonl";
+            } else if (low == "text" || low == "jsonl" || low == "sarif") {
+                opts.DiagFormat = low;
+            } else {
+                error = "invalid --diag value '" + val + "' (expected text, json, or sarif)";
+                return false;
+            }
+            matched = true;
+            return true;
+        }
         if (arg == "--diag-format" || arg.StartsWith("--diag-format=")) {
             string val = "";
             if (!CompileOptions.ReadFlagValue(args, ref i, arg, "--diag-format", out val, out error)) { return false; }
             string low = val.ToLower();
-            if (low != "text" && low != "json" && low != "sarif") {
-                error = "invalid --diag-format value '" + val + "' (expected text, json, or sarif)";
+            if (low != "text" && low != "json" && low != "jsonl" && low != "sarif") {
+                error = "invalid --diag-format value '" + val + "' (expected text, json, jsonl, or sarif)";
                 return false;
             }
             opts.DiagFormat = low;
@@ -592,10 +638,16 @@ public class CompileOptions {
             "  --publish               Release build (-Os default + link-time dead-stripping)\n" +
             "  --release               Optimized release build (-O2 default + dead-stripping)\n" +
             "  --strip                 Strip debug symbols from linked output\n" +
-            "  -g, --debug             Emit DWARF/CodeView LLVM DIBuilder debug information\n" +
+            "  -g, --debug             Emit DWARF/CodeView debug info (-O0; auto-enables --check-leaks & --arc-guard unless --publish)\n" +
+            "  --check-leaks           Track heap allocations during Main and report unfreed objects at exit\n" +
+            "  --no-check-leaks        Disable exit leak reporting (overrides -g default)\n" +
+            "  --arc-guard             Quarantine freed ARC blocks and detect retain/release after free\n" +
+            "  --no-arc-guard          Disable ARC quarantine guard (overrides -g default)\n" +
+            "  --strict-runtime        Exit with code 70 on runtime guard failures (overridable via ZAN_RT_HARD=0)\n" +
             "  -D <SYM>, --define <SYM> Define preprocessor conditional symbol (repeatable)\n" +
             "  --embed <path[=alias]>  Embed file or directory into executable (repeatable)\n" +
             "  --subsystem <kind>      Windows PE subsystem: console | windows (default: console)\n" +
+            "  --runtime-checks        Enable optional runtime safety checks (default)\n" +
             "  --no-runtime-checks     Disable optional runtime safety checks\n" +
             "  --unsafe-no-bounds-check Disable array bounds checks (unsafe)\n" +
             "  --fast-alloc            Link pure-Zan slab allocator (zanrt_mem) via --wrap=malloc/free/calloc/realloc\n" +
@@ -613,7 +665,8 @@ public class CompileOptions {
             "  --no-prelude            Disable automatic minimal built-in core prelude\n" +
             "\n" +
             "AI-Native DX & Tooling Options:\n" +
-            "  --diag-format <fmt>     Diagnostic output format: text | json | sarif (default: text)\n" +
+            "  --diag <fmt>            Diagnostic output format: text | json (S1 JSONL on stderr) | sarif\n" +
+            "  --diag-format <fmt>     Diagnostic output format: text | json | jsonl | sarif (default: text)\n" +
             "  --check-only            Run Lex+Parse+Sema+MIR verify only (skip LLVM codegen & link)\n" +
             "  --emit-api-json <path>  Emit deterministic JSON API & dependency graph ('-' for stdout)\n" +
             "  --strict-ai             Enforce compile-time AI code-quality & architecture gate (A9001-A9006)\n" +

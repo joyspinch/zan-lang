@@ -2051,13 +2051,14 @@ public partial class MirCodegen {
 
     private void EmitBuiltinConsoleCall(int symId, int argStart, int argLen) {
         IntrinsicKind kind = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, symId);
-        bool isLine = kind == IntrinsicKind.ConsoleWriteLine || kind == IntrinsicKind.ConsoleErrorWriteLine;
+        bool isErr = kind == IntrinsicKind.ConsoleErrorWriteLine;
+        bool isLine = kind == IntrinsicKind.ConsoleWriteLine || isErr;
 
         if (argLen <= 0) {
             if (isLine) {
                 nint emptyStr = this.mapper.EmitStringLiteralPtr(this.builder, "");
                 nint fnTy = 0;
-                nint fnVal = this.rt.GetIoPrintlnStr(out fnTy);
+                nint fnVal = isErr ? this.rt.GetIoEprintlnStr(out fnTy) : this.rt.GetIoPrintlnStr(out fnTy);
                 nint[] args = new nint[1];
                 args[0] = emptyStr;
                 this.builder.BuildCall2(fnTy, fnVal, args, "");
@@ -2072,10 +2073,27 @@ public partial class MirCodegen {
 
         if (argTi.Kind == TypeKind.String) {
             nint fnTy = 0;
-            nint fnVal = isLine ? this.rt.GetIoPrintlnStr(out fnTy) : this.rt.GetIoPrintStr(out fnTy);
+            nint fnVal = isErr
+                ? this.rt.GetIoEprintlnStr(out fnTy)
+                : (isLine ? this.rt.GetIoPrintlnStr(out fnTy) : this.rt.GetIoPrintStr(out fnTy));
             nint[] args = new nint[1];
             args[0] = val;
             this.builder.BuildCall2(fnTy, fnVal, args, "");
+            return;
+        }
+
+        if (isErr) {
+            nint tmpErrStr = this.CoerceValue(val, argTid, this.mir.Types.TypeString);
+            nint eTy = 0;
+            nint eFn = this.rt.GetIoEprintlnStr(out eTy);
+            nint[] eArgs = new nint[1];
+            eArgs[0] = tmpErrStr;
+            this.builder.BuildCall2(eTy, eFn, eArgs, "");
+            nint eRelTy = 0;
+            nint eRelFn = this.rt.GetStrRelease(out eRelTy);
+            nint[] eRelArgs = new nint[1];
+            eRelArgs[0] = tmpErrStr;
+            this.builder.BuildCall2(eRelTy, eRelFn, eRelArgs, "");
             return;
         }
 
@@ -2261,6 +2279,7 @@ public partial class MirCodegen {
         this.builder.PositionAtEnd(entryBb);
         this.EmitSaveMainArgs(mainFn);
         this.EmitRegisterClassDtors();
+        this.EmitSafetyPrologue();
 
         if (this.mir.StaticInitFuncId >= 0 && this.mir.StaticInitFuncId < this.funcDecls.Count) {
             FuncDeclInfo initDecl = this.funcDecls[this.mir.StaticInitFuncId];
@@ -2284,6 +2303,10 @@ public partial class MirCodegen {
             }
         }
 
+        // Enable --check-leaks after runtime startup, static initializers, and argv array setup
+        // so only user allocations performed during Main are tracked and checked at exit.
+        this.EmitEnableLeakCheck();
+
         SemaType entryRetTi = this.mir.Types.GetType(entry.RetTypeId);
         if (entryRetTi.Kind == TypeKind.Task) {
             nint mainTask = this.builder.BuildCall2(entry.FnTy, entry.FnVal, args, "main.task");
@@ -2296,13 +2319,52 @@ public partial class MirCodegen {
         if (isVoid) {
             this.builder.BuildCall2(entry.FnTy, entry.FnVal, args, "");
             this.eh.EmitCheckPendingAndPanic(this.builder, mainFn);
+            this.EmitReportLeaks();
             this.builder.BuildRet(this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false));
         } else {
             nint rc = this.builder.BuildCall2(entry.FnTy, entry.FnVal, args, "main.rc");
             this.eh.EmitCheckPendingAndPanic(this.builder, mainFn);
             nint rc32 = this.CoerceValue(rc, entry.RetTypeId, this.mir.Types.TypeI32);
+            this.EmitReportLeaks();
             this.builder.BuildRet(rc32);
         }
+    }
+
+    private void EmitSafetyPrologue() {
+        if (this.opts == null) { return; }
+        nint i32Ty = this.ctx.Int32Type();
+        nint one32 = this.ctx.ConstInt(i32Ty, 1UL, false);
+        if (this.opts.StrictRuntime) {
+            nint fnTy = 0;
+            nint fnVal = this.rt.GetCoreSetStrict(out fnTy);
+            nint[] callArgs = new nint[1];
+            callArgs[0] = one32;
+            this.builder.BuildCall2(fnTy, fnVal, callArgs, "");
+        }
+        if (this.opts.ArcGuard) {
+            nint fnTy = 0;
+            nint fnVal = this.rt.GetCoreEnableArcGuard(out fnTy);
+            nint[] callArgs = new nint[1];
+            callArgs[0] = one32;
+            this.builder.BuildCall2(fnTy, fnVal, callArgs, "");
+        }
+    }
+
+    private void EmitEnableLeakCheck() {
+        if (this.opts == null || !this.opts.CheckLeaks) { return; }
+        nint fnTy = 0;
+        nint fnVal = this.rt.GetCoreEnableLeakCheck(out fnTy);
+        nint[] callArgs = new nint[1];
+        callArgs[0] = this.ctx.ConstInt(this.ctx.Int32Type(), 1UL, false);
+        this.builder.BuildCall2(fnTy, fnVal, callArgs, "");
+    }
+
+    private void EmitReportLeaks() {
+        if (this.opts == null || !this.opts.CheckLeaks) { return; }
+        nint fnTy = 0;
+        nint fnVal = this.rt.GetCoreReportLeaks(out fnTy);
+        nint[] noArgs = new nint[0];
+        this.builder.BuildCall2(fnTy, fnVal, noArgs, "");
     }
 
     private nint EmitBuildMainArgsArray(nint mainFn, nint argcVal, nint argvVal) {

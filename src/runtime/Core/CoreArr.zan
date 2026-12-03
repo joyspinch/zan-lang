@@ -35,6 +35,9 @@ public static class CoreArr {
         NativeMemory.Write<long>(arr + (nint)CoreAbi.ArrCountOff, count);
         ulong metaVal = (meta != 0L) ? (ulong)meta : CoreAbi.ArrayMagic;
         NativeMemory.Write<ulong>(arr + (nint)CoreAbi.ArrMetaOff, metaVal);
+        if (CoreArc.IsLeakCheckEnabled()) {
+            CoreArc.TrackAlloc(arr, total, 0U, 1U);
+        }
         return arr;
     }
 
@@ -44,6 +47,10 @@ public static class CoreArr {
         if (arr == (nint)0) return;
         long rc = Atomic.LoadAt<long>(arr + (nint)CoreAbi.ArrRcOff, MemoryOrder.Relaxed);
         if (rc < 0L) return; // immortal / static array sentinel
+        if (rc == 0L) {
+            CoreMem.GuardFail((nint)"arc-guard", (nint)"retain on freed array");
+            return;
+        }
         Atomic.FetchAddAt<long>(arr + (nint)CoreAbi.ArrRcOff, 1L, MemoryOrder.Relaxed);
     }
 
@@ -53,10 +60,21 @@ public static class CoreArr {
         if (arr == (nint)0) return;
         long rc = Atomic.LoadAt<long>(arr + (nint)CoreAbi.ArrRcOff, MemoryOrder.Relaxed);
         if (rc < 0L) return; // immortal / static array sentinel
+        if (rc == 0L) {
+            CoreMem.GuardFail((nint)"arc-guard", (nint)"over-release / double-free on array");
+            return;
+        }
         long old = Atomic.FetchSubAt<long>(arr + (nint)CoreAbi.ArrRcOff, 1L, MemoryOrder.AcqRel);
+        if (old <= 0L) {
+            CoreMem.GuardFail((nint)"arc-guard", (nint)"concurrent over-release on array");
+            return;
+        }
         if (old != 1L) return;
 
         Atomic.Fence(MemoryOrder.Acquire);
+        if (CoreArc.IsLeakCheckEnabled()) {
+            CoreArc.TrackFree(arr);
+        }
         if (elemReleaseFn != (nint)0) {
             long count = NativeMemory.Read<long>(arr + (nint)CoreAbi.ArrCountOff);
             for (long i = 0L; i < count; i++) {
@@ -65,6 +83,11 @@ public static class CoreArr {
                     NativeMemory.InvokeVoidWithCC<nint>("c", elemReleaseFn, elem);
                 }
             }
+        }
+        if (CoreArc.IsArcGuardEnabled()) {
+            // Quarantine freed array block so dangling retain/release sees rc == 0.
+            Atomic.StoreAt<long>(arr + (nint)CoreAbi.ArrRcOff, 0L, MemoryOrder.Release);
+            return;
         }
         CoreMem.FreeRaw(arr - (nint)CoreAbi.ArrHdrSize);
     }
