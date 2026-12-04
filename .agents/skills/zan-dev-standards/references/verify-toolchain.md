@@ -344,4 +344,36 @@
   的判据都会误报。判据要落在**内容**上（谁的腿负责、源码变没变），不落在
   **时间**上。
 
+### 生成程序链接运行时对象：构建图必须显式排序（Windows 并发覆写竞态）
+
+- **现象**：整档构建挂在 `could not open build/zanrt_file.obj: no such file or
+  directory`（zan-pm / zan-lsp / zan-dap 同时挂），但真正的首个错误在更早的一行：
+  `[E3092] failed to emit object file: The requested operation cannot be performed
+  on a file with a user-mapped section open`。**先找最早那条错误**——"缺文件"
+  只是下游症状。
+- **根因**：编译器把运行时对象的 basename 烘焙进它生成的每个程序的链接行
+  （`src/compiler_c/driver/linker_setup.c` 的 `ZAN_RT_*_OBJ` / `ZAN_RT_*_ARCHIVE`），
+  生成程序在链接期从 build/ 读这些产物；而这些产物由 CMake 自定义命令**原地覆写**
+  重生成。ld.lld 会 mmap 它的输入对象 ⇒ Windows 上覆写带 user-mapped section 的文件
+  必然失败，失败还会把对象一起弄没 ⇒ 同时在跑的所有链接一起报 "no such file"。
+- **这不是偶发环境问题，是构建图缺顺序**：运行时对象的自定义命令 DEPENDS `zanc`，
+  所以**zanc.exe 一旦重链，这条竞态必现**。
+- **修法（不动冻结的 C 归档）**：加聚合目标 `zan_runtime_objs` 依赖全部被烘焙的运行时
+  产物（IO / IO_MT / SYNC / FILE / DECIMAL / EMBED / INFLATE / MEM / TIMER obj+archive /
+  CRASH obj+archive / CRYPTO archive），凡是通过 zanc 链接出 exe 的构建目标一律
+  `add_dependencies(<t> zan_runtime_objs)`。
+- **核验闸门真的落在边上**：`build.ninja` 里它必须出现在生产者 **CUSTOM_COMMAND 边的
+  order-only 依赖**（`|| ... zan_runtime_objs ...`），只挂在 phony 边上等于没排序——
+  `add_dependencies` 挂到 custom target 时，CMake 会把该依赖同时下推到产出它的
+  CUSTOM_COMMAND 边（实测有效），但必须看生成的 ninja 才能确认。
+- **验收必须让 obj 真的重跑**：obj 已是最新时 ninja 会跳过生成，此时"构建绿"不证明
+  修复有效——要 touch 一个 zanc 源（**只改 mtime、不改内容**）迫使 zanc.exe 重链、
+  运行时对象重新生成，再跑整档构建，并核对日志里运行时对象步骤**全部早于** exe 生产者。
+- **确定性复现探针**：用 mmap 持有对象文件的视图，再跑一次生成命令，就报同一个
+  E3092——不用等并发窗口，秒级复现。
+- 坑出处（2026-12-04 旧自举链退役轮）：整档构建首跑挂在三个纯 Zan 工具的链接上，
+  表面像"链接缺 obj"，实则是 25 秒前 zanrt_file 的生成被并发链接顶掉；归因时一度
+  怀疑是本次 CMake 切除误删了依赖行，**核下来 HEAD 的 zanrt_file 块与改动逐字相同**
+  ——先证明"我的改动之前就有这个行为"，再谈修法，否则会把既有缺陷记到自己账上。
+
 
