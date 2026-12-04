@@ -44,6 +44,7 @@ public partial class MirLowerer {
     private List<JumpTarget> jumpStack;
     private List<UnwindFrame> unwindStack;
     private List<int> stmtOwnedTemps;
+    private List<PendingExceptionKeep> pendingExceptionKeeps;
     private Dictionary<int, int> curLabelBlocks;
     private Dictionary<int, int> curLabelScopeDepths;
     private int symDispose;
@@ -92,6 +93,7 @@ public partial class MirLowerer {
         this.jumpStack = new List<JumpTarget>();
         this.unwindStack = new List<UnwindFrame>();
         this.stmtOwnedTemps = new List<int>();
+        this.pendingExceptionKeeps = new List<PendingExceptionKeep>();
         this.curLabelBlocks = new Dictionary<int, int>();
         this.curLabelScopeDepths = new Dictionary<int, int>();
         this.symDispose = interner != null ? interner.Intern("Dispose") : 0;
@@ -1332,6 +1334,9 @@ public partial class MirLowerer {
             }
         }
         this.FlushStmtTemps(n.Span);
+        // A return always leaves every finally region: a pending exception it carried
+        // is discarded, so the keeps taken for it are released here.
+        this.ReleasePendingExceptionKeeps(true, -1, n.Span);
         this.EmitUnwindExitToDepth(0, n.Span);
         this.EmitCleanupToDepth(0, retLocal, n.Span);
         this.Terminate(MirTerm.MakeReturn(retLocal, n.Span));
@@ -1341,6 +1346,7 @@ public partial class MirLowerer {
         if (this.jumpStack.Count == 0) { return; }
         JumpTarget target = this.jumpStack[this.jumpStack.Count - 1];
         this.FlushStmtTemps(span);
+        this.ReleasePendingExceptionKeeps(false, target.ScopeDepth, span);
         this.EmitUnwindExitToDepth(target.ScopeDepth, span);
         this.EmitCleanupToDepth(target.ScopeDepth, -1, span);
         this.Terminate(MirTerm.MakeGoto(target.BreakBlock, span));
@@ -1351,6 +1357,7 @@ public partial class MirLowerer {
             JumpTarget target = this.jumpStack[i];
             if (target.IsLoop && target.ContinueBlock >= 0) {
                 this.FlushStmtTemps(span);
+                this.ReleasePendingExceptionKeeps(false, target.ScopeDepth, span);
                 this.EmitUnwindExitToDepth(target.ScopeDepth, span);
                 this.EmitCleanupToDepth(target.ScopeDepth, -1, span);
                 this.Terminate(MirTerm.MakeGoto(target.ContinueBlock, span));
@@ -1499,9 +1506,50 @@ public partial class MirLowerer {
         }
         int cleanupDepth = targetDepth < this.scopes.Count ? targetDepth : this.scopes.Count;
         this.FlushStmtTemps(n.Span);
+        this.ReleasePendingExceptionKeeps(false, cleanupDepth, n.Span);
         this.EmitUnwindExitToDepth(cleanupDepth, n.Span);
         this.EmitCleanupToDepth(cleanupDepth, -1, n.Span);
         this.Terminate(MirTerm.MakeGoto(lblBB, n.Span));
+    }
+
+    // Emits the release of the pending-exception keeps that a control transfer invalidates.
+    //
+    // A transfer that leaves the finally region discards the pending exception, so the
+    // reference kept for it must go; a transfer that stays inside the region leaves the
+    // exception pending and the keep alive.
+    //
+    // escapesAll - true for a plain return: it always leaves every region.
+    // jumpDepth  - scope depth of a break/continue/goto target, or -1 to compare the
+    //              unwind stack depth instead (throw).
+    //
+    // The keeps stay on the stack: every path that leaves a region needs its own
+    // release, and those paths are lowered at different points. A region drops its
+    // own keep when its lowering completes.
+    private void ReleasePendingExceptionKeeps(bool escapesAll, int jumpDepth, SourceSpan span) {
+        if (this.pendingExceptionKeeps.Count == 0) { return; }
+        for (int i = this.pendingExceptionKeeps.Count - 1; i >= 0; i--) {
+            PendingExceptionKeep keep = this.pendingExceptionKeeps[i];
+            // A nested function has its own local index space: never touch an
+            // outer function's keep from here.
+            if (keep.Owner != this.curFunc) { continue; }
+            bool escapes = escapesAll;
+            if (!escapes) {
+                if (jumpDepth >= 0) {
+                    escapes = jumpDepth <= keep.ScopeDepth;
+                } else {
+                    escapes = this.unwindStack.Count <= keep.UnwindDepth;
+                }
+            }
+            if (!escapes) { continue; }
+            this.Emit(MirInst.MakeArcOp(MirOp.Release, keep.Local, this.Sema.Types.TypeObject, span));
+        }
+    }
+
+    // Drops the keep entries a region pushed, once its lowering is complete.
+    private void DropPendingExceptionKeeps(int mark) {
+        while (this.pendingExceptionKeeps.Count > mark) {
+            this.pendingExceptionKeeps.RemoveAt(this.pendingExceptionKeeps.Count - 1);
+        }
     }
 
     private void LowerThrowStmt(int nodeId) {
@@ -1509,6 +1557,9 @@ public partial class MirLowerer {
         int exLocal = this.curCatchExLocal;
         int exType = this.Sema.Types.TypeObject;
         bool releaseOwnedTemp = false;
+        // A throw that leaves the finally region discards the pending exception that
+        // region was carrying; a throw that stays inside it (an inner try) does not.
+        this.ReleasePendingExceptionKeeps(false, -1, n.Span);
         if (n.A >= 0) {
             int rawEx = this.LowerExpr(n.A);
             exType = this.GetNodeTypeSubst(n.A);
@@ -1640,10 +1691,35 @@ public partial class MirLowerer {
             if (catchFinSlot >= 0) {
                 this.Emit(MirInst.MakeEhPop(catchFinSlot, n.Span));
             }
+            // The exception we are about to re-throw is only borrowed from the TLS
+            // CurrentExc slot. A finally block may raise a new exception, which
+            // replaces that slot and releases the object it held -- the borrowed
+            // pointer would dangle and the later retain would hit freed memory.
+            // Keep our own reference across the finally and hand it back when the
+            // finally completes normally.
+            int keepMark = this.pendingExceptionKeeps.Count;
+            bool kept = false;
             if (n.B >= 0) {
+                this.Emit(MirInst.MakeArcOp(MirOp.Retain, exLocal, this.Sema.Types.TypeObject, n.Span));
+                this.pendingExceptionKeeps.Add(new PendingExceptionKeep(this.curFunc, exLocal, this.unwindStack.Count, this.scopes.Count));
+                kept = true;
                 this.LowerStmt(n.B);
             }
-            if (!this.IsCurTerminated()) {
+            if (this.IsCurTerminated()) {
+                // The finally left the region (return/throw/break): the terminal path
+                // already released the keep it invalidated, so only drop the entry.
+                this.DropPendingExceptionKeeps(keepMark);
+            } else {
+                // The finally ran to completion: hand the exception back to the runtime
+                // (the TLS slot owns it again) and drop the reference we kept for it.
+                // The hand-back must precede the release, otherwise the object could
+                // die between them.
+                if (kept) {
+                    this.Emit(MirInst.MakeEhSetCurrent(exLocal, n.Span));
+                    this.Emit(MirInst.MakeArcOp(MirOp.Release, exLocal, this.Sema.Types.TypeObject, n.Span));
+                }
+                this.DropPendingExceptionKeeps(keepMark);
+                this.ReleasePendingExceptionKeeps(false, -1, n.Span);
                 this.Terminate(MirTerm.MakeThrow(exLocal, n.Span));
             }
         }
@@ -1654,8 +1730,19 @@ public partial class MirLowerer {
             this.Emit(MirInst.MakeLandingPad(n.Span));
             int newExLocal = this.AllocTemp(this.Sema.Types.TypeObject, n.Span);
             this.Emit(MirInst.MakeGetException(newExLocal, this.Sema.Types.TypeObject, n.Span));
+            // Same borrowing hazard as the unmatched re-throw path above: the finally
+            // block may raise and replace the TLS CurrentExc slot.
+            int keepMark = this.pendingExceptionKeeps.Count;
+            this.Emit(MirInst.MakeArcOp(MirOp.Retain, newExLocal, this.Sema.Types.TypeObject, n.Span));
+            this.pendingExceptionKeeps.Add(new PendingExceptionKeep(this.curFunc, newExLocal, this.unwindStack.Count, this.scopes.Count));
             this.LowerStmt(n.B);
-            if (!this.IsCurTerminated()) {
+            if (this.IsCurTerminated()) {
+                this.DropPendingExceptionKeeps(keepMark);
+            } else {
+                this.Emit(MirInst.MakeEhSetCurrent(newExLocal, n.Span));
+                this.Emit(MirInst.MakeArcOp(MirOp.Release, newExLocal, this.Sema.Types.TypeObject, n.Span));
+                this.DropPendingExceptionKeeps(keepMark);
+                this.ReleasePendingExceptionKeeps(false, -1, n.Span);
                 this.Terminate(MirTerm.MakeThrow(newExLocal, n.Span));
             }
         }
