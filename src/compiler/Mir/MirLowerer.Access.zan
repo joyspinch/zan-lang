@@ -732,6 +732,10 @@ public partial class MirLowerer {
         AstNode n = this.Arena.GetNode(nodeId);
         int recvLocal = this.LowerExpr(n.A);
         int recvType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(n.A));
+        if (this.TryEnterNullChainKey(nodeId, recvLocal, recvType, n.Span)) {
+            int chainT = this.Sema.Types.UnwrapNullable(exprType);
+            return this.LowerMemberReadFromRecv(nodeId, recvLocal, this.Sema.Types.UnwrapNullable(recvType), chainT);
+        }
 
         int resLocal = this.AllocTemp(exprType, n.Span);
         this.EmitDefaultInitInto(resLocal, exprType, n.Span);
@@ -814,11 +818,14 @@ public partial class MirLowerer {
     private int LowerNullCondCall(int nodeId, int memberNodeId, int exprType) {
         AstNode n = this.Arena.GetNode(nodeId);
         AstNode mem = this.Arena.GetNode(memberNodeId);
-        int callSymId = this.Sema.GetNodeSymbol(nodeId);
         int recvLocal = this.LowerExpr(mem.A);
         int recvType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(mem.A));
 
         bool isVoid = exprType == this.Sema.Types.TypeVoid;
+        int callRetType = isVoid ? this.Sema.Types.TypeVoid : this.Sema.Types.UnwrapNullable(exprType);
+        if (this.TryEnterNullChainKey(nodeId, recvLocal, recvType, n.Span)) {
+            return this.EmitNullCondCallBody(nodeId, recvLocal, recvType, callRetType);
+        }
         int resLocal = -1;
         bool needsArc = !isVoid && this.NeedsArcType(exprType);
         if (!isVoid) {
@@ -833,6 +840,26 @@ public partial class MirLowerer {
 
         this.SwitchToBlock(nonNullBB);
         List<int> savedTemps = this.SaveStmtTemps();
+        int callDst = this.EmitNullCondCallBody(nodeId, recvLocal, recvType, callRetType);
+        if (!isVoid && callDst >= 0) {
+            this.EmitWrapOrCopyResult(resLocal, exprType, callDst, callRetType, needsArc, n.Span);
+        }
+        this.RestoreStmtTemps(savedTemps, n.Span);
+        this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
+
+        this.SwitchToBlock(mergeBB);
+        if (needsArc && resLocal >= 0) {
+            this.TrackOwnedTemp(resLocal);
+        }
+        return resLocal;
+    }
+
+    // Arguments + the call itself on a receiver known non-null; returns the
+    // result local (-1 for void).
+    private int EmitNullCondCallBody(int nodeId, int recvLocal, int recvType, int callRetType) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int callSymId = this.Sema.GetNodeSymbol(nodeId);
+        bool isVoid = callRetType == this.Sema.Types.TypeVoid;
         int unwrappedRecvType = this.Sema.Types.UnwrapNullable(recvType);
         int ownerGenericTypeId = (unwrappedRecvType > 0 && this.Sema.Types.GetType(unwrappedRecvType).Kind == TypeKind.GenericInst) ? unwrappedRecvType : 0;
         List<int> argLocals = new List<int>();
@@ -846,7 +873,6 @@ public partial class MirLowerer {
             actualArgTypes.Add(at);
         }
 
-        int callRetType = isVoid ? this.Sema.Types.TypeVoid : this.Sema.Types.UnwrapNullable(exprType);
         int callDst = isVoid ? -1 : this.AllocTemp(callRetType, n.Span);
         if (callSymId > 0) {
             Symbol cs = this.Sema.Symbols.GetSymbol(callSymId);
@@ -862,18 +888,7 @@ public partial class MirLowerer {
                 this.EmitCallOrInvoke(callDst, callRetType, callSymId, argLocals, polyFlags || ownerIsIface, ownerIsIface, cs.SlotIndex, n.Span);
             }
         }
-
-        if (!isVoid && callDst >= 0) {
-            this.EmitWrapOrCopyResult(resLocal, exprType, callDst, callRetType, needsArc, n.Span);
-        }
-        this.RestoreStmtTemps(savedTemps, n.Span);
-        this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
-
-        this.SwitchToBlock(mergeBB);
-        if (needsArc && resLocal >= 0) {
-            this.TrackOwnedTemp(resLocal);
-        }
-        return resLocal;
+        return callDst;
     }
 
     private int LowerAddrOf(int innerNodeId, int ptrType, SourceSpan span) {

@@ -515,9 +515,14 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
 - **null string 接收者**：字符串方法没有接收者守卫，`this` 为 null 直接进运行时；
   宿主按 `""` 处理。`Contains` 已在未命中路径补 `this == null && value == ""` → true
   （wave15 的 `ns.Contains("")`）；其余字符串方法靠运行时对 null 返回 -1/false 碰巧同口径。
-- **`a?.B.C` 的 MIR 不短路整条链**（`?.` 只包住紧邻的一级）：链上剩余访问靠软失败
-  得到默认值；链里有副作用的实参仍会被求值。守卫上线前它靠 O1 把空指针读优化掉
-  "通过"（`arc_null_cond_call_member`）。
+- **`?.` 短路整条链（C# 语义，SPEC §2.6"与 C# 一致"；宿主 Stage0 不短路，不以它为准）**：
+  解析器把 `a?.B.C(x).D` 嵌成 `((a?.B).C(x)).D`，原先 `?.` 只包住紧邻一级，链上其余访问
+  落到空接收者守卫——try 内直接抛 NRE，实参照样求值。现在 `MirLowerer.NullChain.zan`
+  在 LowerExpr 入口识别**链根**（接收者脊柱上有 `?.` 的最外层 MemberAccess/Call/Index），
+  链根持有结果临时量与出口块，脊柱上每个 `?.`（key）空时直跳出口；脊柱外的实参自成一链。
+  类型是可空值类型的 key（`a?.Count`）截断脊柱——类型检查器逐节点定型，其后访问看到的
+  是 `int?`。临时量：每个 key 进入非空块时 SaveStmtTemps，链根在非空路径上按逆序
+  RestoreStmtTemps（这些临时量只在非空路径上定义）。`case_null_cond_chain` 守住。
 - **内建异常对象没有载荷内 vptr**：类对象经 ARC 头 site id 找 vtable，仅
   `HasVptrAtZero` 的类在 0 号槽放 vptr（与 NewObj 同规则）。`AllocNamedBuiltinException`
   曾无条件把 vtable 写进 0 号槽、消息写进 8 号槽——盖掉 `Message`、写进

@@ -1,0 +1,155 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+// Whole-chain short-circuit for `?.` (C# semantics): in `a?.B.C(x).D` a null `a`
+// skips `.B`, `.C(x)` (its arguments are not evaluated) and `.D`, and the whole
+// expression yields its default. The parser nests the chain outward
+// (`((a?.B).C(x)).D`), so the outermost access of a chain whose receiver spine
+// holds a `?.` is the chain root: it owns a result temp and an exit block, and
+// every spine `?.` ("key") branches its null case straight to that exit instead
+// of merging locally. Arguments and other non-spine children form their own
+// chains. A key whose own type is a nullable value (`a?.Count`) ends the spine:
+// accesses applied to it see `int?`, exactly as the type checker typed them.
+public partial class MirLowerer {
+    // Spine `?.` node -> exit block of its chain root.
+    private Dictionary<int, int> nullChainKeyExit;
+    // Root + spine nodes currently being lowered as part of a chain.
+    private HashSet<int> nullChainInner;
+    // Statement-temp lists saved at each key, restored (flushed) by the root
+    // on the non-null path, where those temps were defined.
+    private List<List<int>> nullChainSaved;
+
+    private static bool IsNullChainKind(AstKind k) {
+        return k == AstKind.MemberAccess || k == AstKind.Call || k == AstKind.IndexAccess;
+    }
+
+    // The receiver child continuing the spine below a chain node, or -1.
+    private int NullChainRecv(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Kind == AstKind.MemberAccess || n.Kind == AstKind.IndexAccess) { return n.A; }
+        if (n.Kind == AstKind.Call && n.A >= 0) {
+            AstNode callee = this.Arena.GetNode(n.A);
+            if (callee.Kind == AstKind.MemberAccess) { return callee.A; }
+        }
+        return -1;
+    }
+
+    // A spine node lowered by LowerNullCondMemberRead / LowerNullCondCall.
+    private bool IsNullChainKeyNode(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Kind == AstKind.MemberAccess) { return n.Op == TokenKind.QuestionDot; }
+        if (n.Kind == AstKind.Call && n.A >= 0) {
+            AstNode callee = this.Arena.GetNode(n.A);
+            return callee.Kind == AstKind.MemberAccess && callee.Op == TokenKind.QuestionDot;
+        }
+        return false;
+    }
+
+    // A key can hand its unwrapped value to the rest of the chain only when its
+    // type is not a nullable value type (that wrapper is visible to the parent).
+    private bool NullChainKeyQualifies(int nodeId) {
+        int t = this.GetNodeTypeSubst(nodeId);
+        return t > 0 && this.Sema.Types.UnwrapNullable(t) == t;
+    }
+
+    // Spine nodes strictly below <paramref name="rootId"/> down to (and
+    // including) the deepest qualifying key; empty when the spine has no key.
+    private List<int> CollectNullChainSpine(int rootId) {
+        List<int> spine = new List<int>();
+        int lastKey = -1;
+        int cur = this.NullChainRecv(rootId);
+        while (cur >= 0) {
+            AstNode c = this.Arena.GetNode(cur);
+            if (!MirLowerer.IsNullChainKind(c.Kind)) { break; }
+            if (this.IsNullChainKeyNode(cur)) {
+                if (!this.NullChainKeyQualifies(cur)) { break; }
+                spine.Add(cur);
+                lastKey = spine.Count;
+            } else {
+                spine.Add(cur);
+            }
+            cur = this.NullChainRecv(cur);
+        }
+        if (lastKey < 0) { return null; }
+        while (spine.Count > lastKey) { spine.RemoveAt(spine.Count - 1); }
+        return spine;
+    }
+
+    private bool IsNullChainRoot(int nodeId, out List<int> spine) {
+        spine = null;
+        if (this.nullChainInner != null && this.nullChainInner.Contains(nodeId)) { return false; }
+        spine = this.CollectNullChainSpine(nodeId);
+        return spine != null;
+    }
+
+    private int LowerNullChainRoot(int nodeId, int exprType, List<int> spine, SourceSpan span) {
+        if (this.nullChainKeyExit == null) {
+            this.nullChainKeyExit = new Dictionary<int, int>();
+            this.nullChainInner = new HashSet<int>();
+            this.nullChainSaved = new List<List<int>>();
+        }
+        bool isVoid = exprType == this.Sema.Types.TypeVoid;
+        bool needsArc = !isVoid && this.NeedsArcType(exprType);
+        int resLocal = -1;
+        if (!isVoid) {
+            resLocal = this.AllocTemp(exprType, span);
+            this.EmitDefaultInitInto(resLocal, exprType, span);
+        }
+        int exitBB = this.curFunc.AddBlock();
+        this.nullChainInner.Add(nodeId);
+        for (int i = 0; i < spine.Count; i = i + 1) {
+            this.nullChainInner.Add(spine[i]);
+            if (this.IsNullChainKeyNode(spine[i])) { this.nullChainKeyExit[spine[i]] = exitBB; }
+        }
+        int savedDepth = this.nullChainSaved.Count;
+
+        int v = this.LowerExpr(nodeId);
+
+        if (!this.IsCurTerminated()) {
+            if (!isVoid && v >= 0) {
+                int vType = this.curFunc.Locals[v].TypeId;
+                this.EmitWrapOrCopyResult(resLocal, exprType, v, vType, needsArc, span);
+            }
+            while (this.nullChainSaved.Count > savedDepth) {
+                List<int> saved = this.nullChainSaved[this.nullChainSaved.Count - 1];
+                this.nullChainSaved.RemoveAt(this.nullChainSaved.Count - 1);
+                this.RestoreStmtTemps(saved, span);
+            }
+            this.Terminate(MirTerm.MakeGoto(exitBB, span));
+        } else {
+            while (this.nullChainSaved.Count > savedDepth) {
+                this.nullChainSaved.RemoveAt(this.nullChainSaved.Count - 1);
+            }
+        }
+
+        this.nullChainInner.Remove(nodeId);
+        for (int i = 0; i < spine.Count; i = i + 1) {
+            this.nullChainInner.Remove(spine[i]);
+            this.nullChainKeyExit.Remove(spine[i]);
+        }
+        this.SwitchToBlock(exitBB);
+        if (needsArc) {
+            this.TrackOwnedTemp(resLocal);
+        }
+        return resLocal;
+    }
+
+    // Inside a chain: branch a null receiver of key <paramref name="nodeId"/> to
+    // the root's exit and continue in the non-null block (returns false when the
+    // key is not part of an active chain and must merge locally).
+    private bool TryEnterNullChainKey(int nodeId, int recvLocal, int recvType, SourceSpan span) {
+        int exitBB = -1;
+        if (this.nullChainKeyExit == null || !this.nullChainKeyExit.TryGetValue(nodeId, out exitBB)) { return false; }
+        int isNonNull = this.EmitIsNonNullCheck(recvLocal, recvType, span);
+        int nonNullBB = this.curFunc.AddBlock();
+        this.Terminate(MirTerm.MakeBranch(isNonNull, nonNullBB, exitBB, span));
+        this.SwitchToBlock(nonNullBB);
+        this.nullChainSaved.Add(this.SaveStmtTemps());
+        return true;
+    }
+}

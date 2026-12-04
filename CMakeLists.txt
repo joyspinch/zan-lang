@@ -4072,6 +4072,20 @@ add_test(NAME case_index_addr_guard
 set_tests_properties(case_index_addr_guard PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# `?.` short-circuits the whole member chain (C# semantics, docs/SPEC.md §2.6):
+# a null receiver skips every later access/call, arguments included.
+add_test(NAME case_null_cond_chain
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/null_cond_chain.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/null_cond_chain.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/null_cond_chain${_exe_ext}
+    "-DEXTRA_FLAGS=-O2"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_null_cond_chain PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
 add_test(NAME package_install_mvc
   COMMAND ${CMAKE_COMMAND}
     -DZANC=$<TARGET_FILE:zanc>
