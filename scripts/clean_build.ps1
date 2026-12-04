@@ -70,7 +70,7 @@ if (-not (Test-Path -LiteralPath $buildFull)) {
 # build\ 根里必须留下的东西。分类写清楚，改的人能一眼看出为什么。
 $keepExe = @(
     # 真产物（编译器 / 语言服务 / 调试适配器 / IDE）
-    'zanc.exe', 'zanc2.exe', 'zanc2_stage2.exe', 'zanc-selfhost.exe', 'zan-mvc.exe', 'zan-lsp.exe', 'zan-dap.exe', 'zan-pm.exe', 'ZanIDE.exe',
+    'zanc.exe', 'zanc2.exe', 'zanc2_stage2.exe', 'zan-mvc.exe', 'zan-lsp.exe', 'zan-dap.exe', 'zan-pm.exe', 'ZanIDE.exe',
     # 工具链：publish_ide.ps1 / stage_dev_toolchain.ps1 要往 dist 里拷
     'ld.lld.exe', 'ld.exe', 'llvm-nm.exe', 'opt.exe', 'llc.exe', 'llvm-ar.exe',
     # 脚本产出的工具（build_repomap / gen_knowledge / build_mge / ...）
@@ -80,8 +80,8 @@ $keepExe = @(
     'dbgtarget.exe', 'dbgtarget_burn.exe',
     # 图表演示程序（build_gallery.ps1 / build_charts.ps1 产出，正在跑的时候别删）
     'gallery_test.exe', 'charts_test.exe',
-    # 自举测试/门禁目标程序（run_selfhost_diff / run_fixedpoint 运行期间不可删）
-    'selfhost_diff_gen1.exe', 'selfhost_gen1.exe', 'gen1.exe', 'gen2.exe'
+    # 自举测试/门禁目标程序（差分门 / 固定点运行期间不可删）
+    'zanc2.exe', 'zanc2_stage2.exe', 'gen1.exe', 'gen2.exe'
 )
 
 $plan = [ordered]@{}

@@ -4,10 +4,12 @@
 
 解析 docs/DIAGNOSTIC_CODES.md 中的 Markdown 编号表，同源生成：
   1. src/compiler_c/diag_codes.h        (C11 枚举常量与级别查询)
-  2. src/selfhost/frontend/diag_codes.zan (自举编译器 DiagCodes 常量与前缀格式化)
+
+（第二个产物 src/selfhost/frontend/diag_codes.zan 随旧自举链 src/selfhost/
+退役而删除；新链路 src/compiler/ 的诊断码归位是独立议题，见 TASKS.md。）
 
 用法：
-  python scripts/gen_diag_codes.py           # 生成/覆盖两个产物
+  python scripts/gen_diag_codes.py           # 生成/覆盖产物
   python scripts/gen_diag_codes.py --check   # 校验表完整性与产物零漂移（CI/CTest 门禁）
 """
 import argparse
@@ -113,6 +115,9 @@ def render_c_header(entries):
 
 
 def render_zan_source(entries):
+    # 保留：诊断码归位（TASKS.md B-ID251）要用它生成纯 Zan 侧产物——当前纯 Zan
+    # 主干 src/compiler/ 的诊断码与本表零交集，该产物是归位后的落点。旧链的
+    # src/selfhost/frontend/diag_codes.zan 已随旧链退役删除，故 main() 暂不写它。
     warnings = [e for e in entries if e[1] == "W"]
     out = [
         "// AUTO-GENERATED from docs/DIAGNOSTIC_CODES.md by scripts/gen_diag_codes.py.",
@@ -181,21 +186,18 @@ def main():
 
     root = args.root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     md_path = os.path.join(root, "docs", "DIAGNOSTIC_CODES.md")
-    c_path = os.path.join(root, "src", "compiler", "diag_codes.h")
-    zan_path = os.path.join(root, "src", "selfhost", "frontend", "diag_codes.zan")
+    c_path = os.path.join(root, "src", "compiler_c", "diag_codes.h")
 
     entries = parse_table(md_path)
     c_text = render_c_header(entries)
-    zan_text = render_zan_source(entries)
 
     ok_c = write_or_check(c_path, c_text, args.check)
-    ok_zan = write_or_check(zan_path, zan_text, args.check)
     if args.check:
-        if not (ok_c and ok_zan):
+        if not ok_c:
             raise SystemExit(1)
-        print(f"[PASS] diag_codes sync check ({len(entries)} codes: docs/DIAGNOSTIC_CODES.md == diag_codes.h == diag_codes.zan)")
+        print(f"[PASS] diag_codes sync check ({len(entries)} codes: docs/DIAGNOSTIC_CODES.md == diag_codes.h)")
     else:
-        print(f"[OK] generated {c_path} and {zan_path} ({len(entries)} codes)")
+        print(f"[OK] generated {c_path} ({len(entries)} codes)")
 
 
 if __name__ == "__main__":

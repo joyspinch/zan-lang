@@ -118,8 +118,11 @@ release.yml 的 LLVM 版本不再写在 workflow 里，而是从 `deps/checksums
 
 ## 自举与交叉链接
 
-- 自举闭环（gen0→gen3 字节一致）用 `scripts\bootstrap.bat`，其中 gen2 由 **clang**
-  链接 LLVM IR，同样要求 clang 在 PATH 上。
+- 自举闭环由 CMake 目标 `zanc2_stage2` 驱动（`zanc` 编出 gen1=`zanc2`，gen1 再编出
+  gen2=`zanc2_stage2` 并跑 `--check-only` 门）。**字节级固定点（gen1/gen2 产出逐字节一致）
+  尚未成立**：当前实测两者 IR 差 17,462 行 / 91,895 字节、17/161 类的符号 ID 漂移，
+  归零工作见 TASKS.md `B-ID249`。旧链的 `scripts\bootstrap.*`（以 clang 链接 IR 做
+  gen0→gen3 字节比对）随 `src/selfhost/` 退役一并删除。
 - zanc 自己的链接 ABI 是 `x86_64-w64-windows-gnu`（自带 mingw 工具链包），
   所以给 IDE 编译的原生运行时也用
   `clang --target=x86_64-w64-windows-gnu`（见 `scripts\build_ide.ps1`），

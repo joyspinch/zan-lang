@@ -13,7 +13,7 @@ Guidance for humans and AI agents working in this repo. **本文件只是一行�
 |---|---|
 | `src/compiler` `src/runtime` `src/drivers` `src/lsp` `src/dap` `src/pm` | 纯 Zan 正式主干：编译器前后端 / 核心语言微运行时（ARC、IO、调度、同步）/ 平台原生驱动 / 语言服务器 / 调试适配器 / 包管理 |
 | `src/*_c`（`compiler_c` `runtime_c` `drivers_c` `accel_c` `embed_c` `common_c` `third_party_c` `lsp_c` `dap_c` `pm_c`） | 冻结的 Stage0 C 归档（pre-commit 硬锁，仅自举致命维护用 `ZAN_ALLOW_STAGE0_C=1` 放行） |
-| `src/fmt` `src/doc` `src/check` `src/selfhost` | 格式化 / 文档生成 / 静态检查 / 旧版自举编译器参考（.zan） |
+| `src/fmt` `src/doc` `src/check` | 格式化 / 文档生成 / 静态检查 |
 | `stdlib` `packages` | 标准库（.zan + 原生驱动束）/ 可复用包 Zan.* |
 | `examples` `templates` `tests` `docs` | 示例 / 项目模板 / 测试 / 文档 |
 | `cmake` `scripts` | 构建系统与维护脚本 |

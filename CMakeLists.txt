@@ -637,7 +637,7 @@ set(ZAN_RT_CRYPTO_SOURCES
     ${CMAKE_SOURCE_DIR}/src/accel_c/zan_hw_accel.c
     ${ZAN_RT_CRYPTO_HEADERS} ${ZAN_RT_CRYPTO_TUS})
 
-# Selfhost bundles use the same member boundaries with their own compiler/ABI.
+# Bundled runtime archives use the same member boundaries with their own compiler/ABI.
 function(zan_add_crypto_archive archive compiler)
     set(_crypto_extra_flags ${ARGN})
     get_filename_component(_crypto_archive_stem "${archive}" NAME_WE)
@@ -1058,7 +1058,7 @@ if(WIN32)
             HINTS "${LLVM_TOOLS_BINARY_DIR}" "${LLVM_DIR}/../../../bin")
         find_program(ZAN_LLVM_AR_EXECUTABLE NAMES llvm-ar.exe llvm-ar
             HINTS "${LLVM_TOOLS_BINARY_DIR}" "${LLVM_DIR}/../../../bin")
-        set(_selfhost_llvm_tools)
+        set(_bundled_llvm_tools)
         foreach(_llvm_tool llvm-nm opt llc llvm-ar)
             if(_llvm_tool STREQUAL "llvm-nm")
                 set(_llvm_key NM)
@@ -1074,12 +1074,12 @@ if(WIN32)
                     COMMAND ${CMAKE_COMMAND} -E copy "${_llvm_source}" "${_llvm_output}"
                     DEPENDS "${_llvm_source}"
                     VERBATIM)
-                list(APPEND _selfhost_llvm_tools "${_llvm_output}")
+                list(APPEND _bundled_llvm_tools "${_llvm_output}")
             endif()
         endforeach()
-        if(_selfhost_llvm_tools)
-            add_custom_target(bundled_selfhost_llvm DEPENDS ${_selfhost_llvm_tools})
-            add_dependencies(zanc bundled_selfhost_llvm)
+        if(_bundled_llvm_tools)
+            add_custom_target(bundled_llvm_tools DEPENDS ${_bundled_llvm_tools})
+            add_dependencies(zanc bundled_llvm_tools)
         endif()
         add_custom_command(TARGET zanc POST_BUILD
             COMMAND ${CMAKE_COMMAND}
@@ -3359,7 +3359,7 @@ set_tests_properties(diag_access_internal_module PROPERTIES TIMEOUT 60)
 add_test(NAME diag_goto_into_try
   COMMAND ${CMAKE_COMMAND}
     -DZANC=$<TARGET_FILE:zanc>
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/selfhost/reject/goto_into_try.zan
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/goto_into_try.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_goto_into_try${_exe_ext}
     "-DEXPECT_REGEX=jumps into a try/catch/finally or lock block"
     -DEXPECT_ERROR_COUNT=7
@@ -4378,7 +4378,7 @@ foreach(_src ${_conf_srcs})
     # (llvm.returnaddress must carry its overload suffix on LLVM >= 23).
     set(_extra_args "-g")
   elseif(_name STREQUAL "gc_cycle_detector")
-    # The host runtime appends the source table. The selfhost differential
+    # The host runtime appends the source table. The runtime differential
     # runner still exercises the shared snapshot format without this define.
     set(_extra_args "-DHEAP_SNAPSHOT_SOURCES")
   elseif(_name STREQUAL "opt_arc_field_reload")
@@ -5071,419 +5071,6 @@ add_test(NAME emit_lib_macos_dylib
     -P ${CMAKE_SOURCE_DIR}/tests/run_emit_lib.cmake)
 set_tests_properties(emit_lib_macos_dylib PROPERTIES TIMEOUT 120)
 
-# ---- Self-hosting: build gen1 with the C host, emit IR for a real program,
-#      clang-compile + run + diff stdout, and verify malformed input fails
-#      closed (non-zero, no .ll). clang is optional -- without it the stdout
-#      stage is skipped and the harness still proves gen1 builds and emits IR. ----
-find_program(SELFHOST_CLANG NAMES clang)
-# ---- Self-hosting source list: ONE file, every consumer ----
-# scripts/selfhost_sources.txt is the canonical list of the self-hosted
-# compiler's sources; the ctest harnesses and scripts/bootstrap.* all read it.
-# Previously the harnesses carried their own copy and the bootstrap scripts
-# still listed a 9-file subset -- a source added to one place was silently
-# missing from the closure, which is how the fixed point rotted unnoticed.
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-  ${CMAKE_SOURCE_DIR}/scripts/selfhost_sources.txt)
-file(STRINGS ${CMAKE_SOURCE_DIR}/scripts/selfhost_sources.txt _sh_lines)
-set(SELFHOST_SOURCES)
-foreach(_sh_line IN LISTS _sh_lines)
-  string(STRIP "${_sh_line}" _sh_line)
-  if(_sh_line STREQUAL "")
-    continue()
-  endif()
-  list(APPEND SELFHOST_SOURCES ${CMAKE_SOURCE_DIR}/src/${_sh_line}.zan)
-endforeach()
-
-if(WIN32 AND ZAN_BUNDLE_TOOLCHAIN AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|x64)$")
-  set(_selfhost_compiler "${CMAKE_BINARY_DIR}/zanc-selfhost.exe")
-  add_custom_command(OUTPUT "${_selfhost_compiler}"
-    COMMAND $<TARGET_FILE:zanc> ${SELFHOST_SOURCES} --auto-stdlib -O0 -o "${_selfhost_compiler}"
-    DEPENDS zanc ${SELFHOST_SOURCES} ${_stdlib_stamp}
-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-    COMMENT "Building the self-hosted SDK compiler"
-    VERBATIM)
-  add_custom_target(selfhost_compiler DEPENDS "${_selfhost_compiler}" ${_selfhost_llvm_tools})
-endif()
-
-# The selfhost_gen1 test is registered further
-# down, right after the zanrt_selfhost_bundle block: their stage 3 links the
-# emitted IR against the C runtime, so they need the bundle's objects
-# (RT_OBJS/SYSLIBS) -- the same link set the differential gate uses.
-# Registered up here they could not pass them (the bundle is defined below)
-# and therefore always failed to link.
-
-# ---- Self-hosting fixed point: full gen0->gen1->gen2->gen3 closure, asserting
-#      g2.ll == g3.ll byte-for-byte. Requires clang to link the emitted IR, so
-#      it is only registered when clang is found; the Windows link step needs a
-#      large stack reservation (matching what the host bakes into its own link).
-#      Skipped automatically wherever clang is absent. ----
-if(SELFHOST_CLANG)
-  # gen2 links the same runtime the host links for an ordinary program: the
-  # self-hosted compiler's own sources reach for the file/io/sync/decimal/embed
-  # runtime (FileStream, Environment, embedded resources). The objects are built
-  # with SELFHOST_CLANG -- the same linker the test drives -- so the C runtime
-  # matches (the host-toolchain object may target a different C runtime, e.g.
-  # mingw vs MSVC). rt_co.c is deliberately absent: rt_io.c is built in its
-  # ZAN_CO_DRIVER flavour -- the M:N worker-pool scheduler the host links into
-  # every desktop program (zanrt_io_mt) -- and its strong co/timer/io entry
-  # points override the weak fallback the self-host emits (mirroring the
-  # host's zan_runtime_fallback). Same runtime, same scheduling semantics: a
-  # spawned coroutine that blocks (accept, Thread.Sleep) runs on a worker
-  # instead of freezing the program.
-  # NativeMemory's zan_hw_* references need an archive built with this clang's
-  # ABI, which may differ from the host runtime compiler. Keep the same feature
-  # members here instead of bare-linking the old aggregate object.
-  set(_sh_crypto_archive "${CMAKE_BINARY_DIR}/libzancrypto_sh.a")
-  zan_add_crypto_archive("${_sh_crypto_archive}" "${SELFHOST_CLANG}" -O2)
-  set(_sh_rt_srcs runtime_c/rt_file.c runtime_c/rt_io.c runtime_c/rt_crash.c runtime_c/rt_timer.c
-                   runtime_c/rt_decimal.c runtime_c/rt_sync.c embed_c/zan_embed_api.c embed_c/zan_inflate.c)
-  set(_sh_rt_objs)
-  foreach(_sh_src IN LISTS _sh_rt_srcs)
-    get_filename_component(_sh_stem ${_sh_src} NAME_WE)
-    set(_sh_obj "${CMAKE_BINARY_DIR}/zanrt_sh_${_sh_stem}${CMAKE_C_OUTPUT_EXTENSION}")
-    set(_sh_flavour)
-    if(_sh_stem STREQUAL "rt_io")
-      set(_sh_flavour -DZAN_IO_STACKLESS_ONLY -DZAN_CO_DRIVER -DZAN_IO_NO_WEAK_EH_RELEASE)
-    elseif(_sh_stem STREQUAL "zan_inflate")
-      set(_sh_flavour -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO
-                      -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS -I ${CMAKE_SOURCE_DIR}/src/common_c)
-    endif()
-    add_custom_command(
-      OUTPUT ${_sh_obj}
-      COMMAND ${SELFHOST_CLANG} ${ZAN_RT_OBJ_DEFS} ${_sh_flavour} -I ${CMAKE_SOURCE_DIR}/src/runtime_c -I ${CMAKE_SOURCE_DIR}/src/accel_c -I ${CMAKE_SOURCE_DIR}/src/embed_c -O2 -c ${CMAKE_SOURCE_DIR}/src/${_sh_src}
-              -MMD -MF "${_sh_obj}.d" -MT "${_sh_obj}" -o ${_sh_obj}
-      DEPENDS ${CMAKE_SOURCE_DIR}/src/${_sh_src}
-      DEPFILE "${_sh_obj}.d"
-      VERBATIM
-      COMMENT "Building ${_sh_src} for the selfhost fixed point")
-    list(APPEND _sh_rt_objs ${_sh_obj})
-  endforeach()
-  list(APPEND _sh_rt_objs ${_sh_crypto_archive})
-  add_custom_target(zanrt_selfhost_bundle ALL DEPENDS ${_sh_rt_objs})
-  # Windows system libraries the pulled-in stdlib calls into (CommandLineToArgvW
-  # / SHGetFileInfoW -> shell32, DestroyIcon -> user32, the version API ->
-  # version). POSIX needs libdl/libpthread for the same stdlib surface.
-  if(WIN32)
-    set(_sh_syslibs "-lkernel32;-lshell32;-luser32;-lgdi32;-ladvapi32;-lversion;-lws2_32;-lbcrypt;-lpsapi;-lsetupapi;-liphlpapi;-lwinspool;-lodbc32")
-  else()
-    set(_sh_syslibs "-ldl;-lpthread;-lm")
-  endif()
-  if(WIN32)
-    # Reserve a large stack so gen2 (which self-compiles into g3.ll) does not
-    # overflow. The flag depends on the linker clang drives: MSVC-targeting
-    # clang uses lld-link (/STACK:N); mingw clang uses GNU ld (--stack N).
-    execute_process(COMMAND ${SELFHOST_CLANG} -print-target-triple
-                    OUTPUT_VARIABLE _clang_triple
-                    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-    if(_clang_triple MATCHES "msvc")
-      set(_fixedpoint_stack "-Xlinker;/STACK:268435456")
-    else()
-      set(_fixedpoint_stack "-Wl,--stack,268435456")
-    endif()
-  else()
-    set(_fixedpoint_stack "")
-  endif()
-  add_test(NAME selfhost_fixed_point
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DSELFHOST_DIR=${CMAKE_SOURCE_DIR}/src/selfhost
-      "-DSELFHOST_SOURCES=${SELFHOST_SOURCES}"
-      -DCLANG=${SELFHOST_CLANG}
-      -DGEN1=${CMAKE_BINARY_DIR}/fixedpoint_gen1${_exe_ext}
-      -DGEN2=${CMAKE_BINARY_DIR}/fixedpoint_gen2${_exe_ext}
-      -DG2LL=${CMAKE_BINARY_DIR}/fixedpoint_g2.ll
-      -DG3LL=${CMAKE_BINARY_DIR}/fixedpoint_g3.ll
-      "-DSTACK_ARGS=${_fixedpoint_stack}"
-      "-DRT_OBJS=${_sh_rt_objs}"
-      "-DSYSLIBS=${_sh_syslibs}"
-      -P ${CMAKE_SOURCE_DIR}/tests/run_fixedpoint.cmake)
-  set_tests_properties(selfhost_fixed_point PROPERTIES TIMEOUT 1200)
-
-  # ---- Self-hosting differential gate: gen1 must agree with the C host ----
-  # The fixed-point gate proves gen2 == g3 -- the self-hosted compiler agrees
-  # with *itself*. It says nothing about whether gen1 compiles a program the
-  # way the C host does. This gate closes that hole: every case in
-  # tests/selfhost/diff_cases.txt is compiled by gen1, linked with the same
-  # runtime the host links, run, and its stdout is compared with the C
-  # host's golden file. Cases that still differ are listed in
-  # tests/selfhost/diff_known_gaps.txt (reported, not failed) until fixed.
-  #
-  # The link set is the fixed point's runtime, deliberately WITHOUT rt_co.c
-  # (its ready queue is a plain FIFO with no timer wait: a program awaiting
-  # Task.Delay would park forever). rt_io.c is built in its ZAN_CO_DRIVER
-  # flavour, the same M:N scheduler the C host links (zanrt_io_mt), so both
-  # sides of the comparison run one co runtime and the self-host's emitted
-  # weak fallback is fully overridden. With the single-thread fallback a
-  # spawned coroutine that blocked (accept, Thread.Sleep) froze the whole
-  # program -- the network-hang cluster of B-ID199 round 6.
-  set(_shd_crypto_archive "${CMAKE_BINARY_DIR}/libzancrypto_shd.a")
-  zan_add_crypto_archive("${_shd_crypto_archive}" "${SELFHOST_CLANG}" -O2)
-  set(_shd_rt_srcs runtime_c/rt_file.c runtime_c/rt_io.c runtime_c/rt_crash.c runtime_c/rt_timer.c
-                    runtime_c/rt_decimal.c runtime_c/rt_sync.c embed_c/zan_embed_api.c embed_c/zan_inflate.c)
-  set(_shd_rt_objs)
-  foreach(_shd_src IN LISTS _shd_rt_srcs)
-    get_filename_component(_shd_stem ${_shd_src} NAME_WE)
-    set(_shd_obj "${CMAKE_BINARY_DIR}/zanrt_shd_${_shd_stem}${CMAKE_C_OUTPUT_EXTENSION}")
-    set(_shd_flavour)
-    if(_shd_stem STREQUAL "rt_io")
-      set(_shd_flavour -DZAN_IO_STACKLESS_ONLY -DZAN_CO_DRIVER -DZAN_IO_NO_WEAK_EH_RELEASE)
-    elseif(_shd_stem STREQUAL "zan_inflate")
-      set(_shd_flavour -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO
-                       -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS -I ${CMAKE_SOURCE_DIR}/src/common_c)
-    endif()
-    add_custom_command(
-      OUTPUT ${_shd_obj}
-      COMMAND ${SELFHOST_CLANG} ${ZAN_RT_OBJ_DEFS} ${_shd_flavour} -I ${CMAKE_SOURCE_DIR}/src/runtime_c -I ${CMAKE_SOURCE_DIR}/src/accel_c -I ${CMAKE_SOURCE_DIR}/src/embed_c -O2 -c ${CMAKE_SOURCE_DIR}/src/${_shd_src}
-              -MMD -MF "${_shd_obj}.d" -MT "${_shd_obj}" -o ${_shd_obj}
-      DEPENDS ${CMAKE_SOURCE_DIR}/src/${_shd_src}
-      DEPFILE "${_shd_obj}.d"
-      VERBATIM
-      COMMENT "Building ${_shd_src} for the selfhost differential gate")
-    list(APPEND _shd_rt_objs ${_shd_obj})
-  endforeach()
-  list(APPEND _shd_rt_objs ${_shd_crypto_archive})
-  add_custom_target(zanrt_selfhost_diff_bundle ALL DEPENDS ${_shd_rt_objs})
-  add_test(NAME selfhost_diff
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DSELFHOST_DIR=${CMAKE_SOURCE_DIR}/src/selfhost
-      "-DSELFHOST_SOURCES=${SELFHOST_SOURCES}"
-      -DCLANG=${SELFHOST_CLANG}
-      -DGEN1=${CMAKE_BINARY_DIR}/selfhost_diff_gen1${_exe_ext}
-      -DOUTDIR=${CMAKE_BINARY_DIR}/selfhost_diff
-      -DCASE_DIR=${CMAKE_SOURCE_DIR}/tests/conformance
-      -DCASES=${CMAKE_SOURCE_DIR}/tests/selfhost/diff_cases.txt
-      -DGAPS=${CMAKE_SOURCE_DIR}/tests/selfhost/diff_known_gaps.txt
-      -DREJECTS=${CMAKE_SOURCE_DIR}/tests/selfhost/reject_cases.txt
-      -DREJECT_DIR=${CMAKE_SOURCE_DIR}/tests/selfhost/reject
-      "-DRTOBJS=${_shd_rt_objs}"
-      "-DSYSLIBS=${_sh_syslibs}"
-      -P ${CMAKE_SOURCE_DIR}/tests/run_selfhost_diff.cmake)
-  set_tests_properties(selfhost_diff PROPERTIES TIMEOUT 3600)
-  # Consume the existing gen1 and differential runtime bundle; this focused
-  # driver never rebuilds either compiler or copies runtime DLLs/stdlib.
-  add_test(NAME selfhost_entry_format
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DGEN1=${CMAKE_BINARY_DIR}/selfhost_gen1${_exe_ext}
-      -DCLANG=${SELFHOST_CLANG}
-      -DBUILD_DIR=${CMAKE_BINARY_DIR}
-      -DSTDLIB_STAMP=${_stdlib_stamp}
-      "-DRT_OBJS=${_shd_rt_objs}"
-      "-DSYSLIBS=${_sh_syslibs}"
-      -P ${CMAKE_SOURCE_DIR}/tests/run_selfhost_entry_format.cmake)
-  set_tests_properties(selfhost_entry_format PROPERTIES
-    FIXTURES_REQUIRED selfhost_gen1_diagnostics
-    TIMEOUT 300 RESOURCE_LOCK selfhost_entry_format)
-  add_test(NAME selfhost_production_diff
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DSELFHOST_DIR=${CMAKE_SOURCE_DIR}/src/selfhost
-      "-DSELFHOST_SOURCES=${SELFHOST_SOURCES}"
-      -DCLANG=${SELFHOST_CLANG}
-      -DGEN1=${CMAKE_BINARY_DIR}/selfhost_production_gen1${_exe_ext}
-      -DOUTDIR=${CMAKE_BINARY_DIR}/selfhost_production_diff
-      -DCASE_DIR=${CMAKE_SOURCE_DIR}/tests/conformance
-      -DCASES=${CMAKE_SOURCE_DIR}/tests/selfhost/production_cases.txt
-      -DREJECTS=${CMAKE_SOURCE_DIR}/tests/selfhost/erased_array_reject_cases.txt
-      -DREJECT_DIR=${CMAKE_SOURCE_DIR}/tests/selfhost/reject
-      "-DRTOBJS=${_shd_rt_objs}"
-      "-DSYSLIBS=${_sh_syslibs}"
-      -P ${CMAKE_SOURCE_DIR}/tests/run_selfhost_diff.cmake)
-  set_tests_properties(selfhost_production_diff PROPERTIES TIMEOUT 600)
-  # ---- Self-hosting: a self-hosted program must run on the SHIPPED runtime ----
-  # The differential gate above links the self-host's own weak coroutine
-  # runtime; the shipped multi-worker runtime (zanrt_io_mt.o) instead drives
-  # the frames the C host laid out. The self-host's frames now start with the
-  # same scheduler header (zan_co_fhdr: the CO_* bits and the pending step),
-  # so a self-hosted program can be linked against the shipped runtime and
-  # still print exactly what the host prints. Windows only: the shipped
-  # objects are a MinGW build and the link needs ld.lld.
-  if(WIN32)
-    find_program(SELFHOST_LLD NAMES ld.lld.exe ld.lld lld.exe lld
-        HINTS "${LLVM_TOOLS_BINARY_DIR}" "${LLVM_DIR}/../../../bin")
-    # Only CRT/system libraries come from the cross-toolchain sysroot. Runtime
-    # objects must come from this build, including the split crash reporter.
-    set(_sh_mt_lib "${CMAKE_SOURCE_DIR}/toolchain/win-x64/mingw/lib")
-    set(_sh_mt_objs ${ZAN_RT_TIMER_OBJ} ${ZAN_RT_IO_MT_OBJ} ${ZAN_RT_CRASH_OBJ}
-        ${ZAN_RT_SYNC_OBJ} ${ZAN_RT_FILE_OBJ} ${ZAN_RT_DECIMAL_OBJ}
-        ${ZAN_INFLATE_OBJ} ${ZAN_EMBED_OBJ} ${ZAN_RT_CRYPTO_ARCHIVE})
-    add_test(NAME selfhost_shipped_runtime
-      COMMAND ${CMAKE_COMMAND}
-        -DZANC=$<TARGET_FILE:zanc>
-        -DSELFHOST_DIR=${CMAKE_SOURCE_DIR}/src/selfhost
-        "-DSELFHOST_SOURCES=${SELFHOST_SOURCES}"
-        -DCLANG=${SELFHOST_CLANG}
-        -DLLD=${SELFHOST_LLD}
-        -DGEN1=${CMAKE_BINARY_DIR}/selfhost_mt_gen1${_exe_ext}
-        -DOUTDIR=${CMAKE_BINARY_DIR}/selfhost_mt
-        "-DRTOBJS=${_sh_mt_objs}"
-        -DMINGW_LIB=${_sh_mt_lib}
-        -DCASE_DIR=${CMAKE_SOURCE_DIR}/tests/selfhost/mt
-        -DCASES=${CMAKE_SOURCE_DIR}/tests/selfhost/mt/cases.txt
-        -P ${CMAKE_SOURCE_DIR}/tests/run_selfhost_mt.cmake)
-    set_tests_properties(selfhost_shipped_runtime PROPERTIES TIMEOUT 900)
-  endif()
-
-endif()
-
-# ---- Self-hosting: build gen1 with the C host, emit IR for a real program,
-#      clang-compile + run + diff stdout, and verify malformed input fails
-#      closed (non-zero, no .ll). clang is optional -- without it the stdout
-#      stage is skipped and the harness still proves gen1 builds and emits IR.
-#
-# Registered here (not next to the other self-host tests further up) because
-# stage 3 links the emitted IR against the C runtime and therefore needs the
-# bundle's objects -- the same link set the differential gate uses. Without
-# them the link failed with "unresolved external symbol zan_rt_dbl_str" and
-# the test stayed red for a reason unrelated to the self-hosted compiler.
-add_test(NAME selfhost_gen1
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
-    -DSELFHOST_DIR=${CMAKE_SOURCE_DIR}/src/selfhost
-    "-DSELFHOST_SOURCES=${SELFHOST_SOURCES}"
-    -DPROG=${CMAKE_SOURCE_DIR}/tests/selfhost/prog1.zan
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/selfhost/prog1.out
-    -DGEN1=${CMAKE_BINARY_DIR}/selfhost_gen1${_exe_ext}
-    -DOUTLL=${CMAKE_BINARY_DIR}/selfhost_gen1.ll
-    -DCLANG=${SELFHOST_CLANG}
-    -DBADPROG=${CMAKE_SOURCE_DIR}/tests/selfhost/bad_unknown_type.zan
-    -DBADLL=${CMAKE_BINARY_DIR}/selfhost_bad.ll
-    "-DRT_OBJS=${_sh_rt_objs}"
-    "-DSYSLIBS=${_sh_syslibs}"
-    -P ${CMAKE_SOURCE_DIR}/tests/run_selfhost.cmake)
-set_tests_properties(selfhost_gen1 PROPERTIES
-  FIXTURES_SETUP selfhost_gen1_diagnostics
-  TIMEOUT 600)
-
-# The gen1 twin of diag_method_group_this_return: the self-hosted checker
-# must emit the same W2072 return-escape warning, and --deny-warnings must
-# fail the compilation (the driver reports the warning lines, then refuses).
-# Consumes the gen1 built by the selfhost_gen1 test above; never rebuilds it.
-add_test(NAME selfhost_method_group_this_return
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${CMAKE_BINARY_DIR}/selfhost_gen1${_exe_ext}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/method_group_this_return.zan
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/selfhost_method_group_this_return${_exe_ext}
-    "-DZANC_ARGS=--auto-stdlib;--deny-warnings"
-    "-DEXPECT_REGEX=\\[W2072\\] returned closure captures 'this' and escapes method scope"
-    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
-set_tests_properties(selfhost_method_group_this_return PROPERTIES
-  FIXTURES_REQUIRED selfhost_gen1_diagnostics
-  TIMEOUT 120)
-
-# A semantic ownership gate needs the LLVM verifier as well as a linker;
-# clang alone can accept malformed textual IR without running the verifier.
-find_program(SELFHOST_LLVM_AS NAMES llvm-as
-  HINTS "${LLVM_TOOLS_BINARY_DIR}" "$ENV{MOZBUILD_STATE_PATH}/clang/bin"
-        "$ENV{USERPROFILE}/.mozbuild/clang/bin")
-if(SELFHOST_CLANG AND _shd_rt_objs)
-  # An exact manifest whitelist using existing compilers/runtime; never rebuild
-  # gen1 as a side effect of the focused test. FOCUS_CASES can narrow a direct
-  # script invocation further without changing the full differential gate.
-  add_test(NAME selfhost_method_group
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DGEN1=${CMAKE_BINARY_DIR}/selfhost_gen1${_exe_ext}
-      -DEXISTING_GEN1=ON
-      -DCLANG=${SELFHOST_CLANG}
-      -DLLVM_AS=${SELFHOST_LLVM_AS}
-      -DOUTDIR=${CMAKE_BINARY_DIR}/cases/selfhost_method_group
-      -DLOG_DIR=${CMAKE_BINARY_DIR}/test-out/selfhost-method-group/focused
-      -DCASE_DIR=${CMAKE_SOURCE_DIR}/tests/conformance
-      -DREJECT_DIR=${CMAKE_SOURCE_DIR}/tests/diag
-      -DFOCUS=${CMAKE_SOURCE_DIR}/tests/selfhost/method_group_focus.txt
-      -DSTDLIB_STAMP=${_stdlib_stamp}
-      -DJOBS=1
-      "-DRTOBJS=${_shd_rt_objs}"
-      -P ${CMAKE_SOURCE_DIR}/tests/run_selfhost_diff.cmake)
-  set_tests_properties(selfhost_method_group PROPERTIES
-    FIXTURES_REQUIRED selfhost_gen1_diagnostics
-    TIMEOUT 600 LABELS "full" RESOURCE_LOCK selfhost_method_group)
-endif()
-if(SELFHOST_CLANG AND SELFHOST_LLVM_AS)
-  add_test(NAME selfhost_exception_ownership
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DCLANG=${SELFHOST_CLANG}
-      -DLLVM_AS=${SELFHOST_LLVM_AS}
-      -DOUTDIR=${CMAKE_BINARY_DIR}/cases/selfhost_exception_ownership
-      "-DRT_OBJS=${_sh_rt_objs}"
-      "-DSYSLIBS=${_sh_syslibs}"
-      -P ${CMAKE_SOURCE_DIR}/tests/selfhost/run_exception_ownership_suite.cmake)
-  set_tests_properties(selfhost_exception_ownership PROPERTIES
-    TIMEOUT 1200 LABELS "full")
-else()
-  message(STATUS "Selfhost exception ownership gate unavailable: clang and llvm-as are required")
-endif()
-
-# ---- Self-hosting repo-wide compile gate ----
-# The differential gate proves gen1 agrees with the C host on 230 curated
-# cases; the repo gate widens the compile surface to what the repo actually
-# ships: the stdlib, every project under examples/ and templates/ (one unit
-# per first-level directory, discovered at gate time), and -- in the opt-in
-# packages tier -- every package. A unit gen1 cannot lower yet is listed in
-# tests/selfhost/repo_known_gaps.txt and reported as a GAP; anything else
-# that fails is a regression. The light tier is bounded (worst units are
-# ~1 min); the packages tier walks every package incl. the 23MB Zan.Gui and
-# is registered separately so the default targeted runs stay cheap.
-add_test(NAME selfhost_repo
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
-    "-DSELFHOST_SOURCES=${SELFHOST_SOURCES}"
-    -DGEN1=${CMAKE_BINARY_DIR}/selfhost_repo/gen1${_exe_ext}
-    -DOUTDIR=${CMAKE_BINARY_DIR}/selfhost_repo
-    -DTIER_ROOTS=stdlib,examples,templates
-    -DGAPS=${CMAKE_SOURCE_DIR}/tests/selfhost/repo_known_gaps.txt
-    -P ${CMAKE_SOURCE_DIR}/tests/run_selfhost_repo.cmake)
-set_tests_properties(selfhost_repo PROPERTIES TIMEOUT 3600)
-
-# Opt-in heavy tier: every package as one unit. Registered only when the
-# packages tree exists (it always does in-tree; guards a packaged-source
-# export where it may be absent).
-if(EXISTS ${CMAKE_SOURCE_DIR}/packages)
-  add_test(NAME selfhost_repo_packages
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      "-DSELFHOST_SOURCES=${SELFHOST_SOURCES}"
-      -DGEN1=${CMAKE_BINARY_DIR}/selfhost_repo_packages/gen1${_exe_ext}
-      -DOUTDIR=${CMAKE_BINARY_DIR}/selfhost_repo_packages
-      -DTIER_ROOTS=packages
-      -DGAPS=${CMAKE_SOURCE_DIR}/tests/selfhost/repo_known_gaps.txt
-      -P ${CMAKE_SOURCE_DIR}/tests/run_selfhost_repo.cmake)
-  set_tests_properties(selfhost_repo_packages PROPERTIES TIMEOUT 7200)
-endif()
-
-# ---- Self-hosting golden-IR regression gate ----
-# Pins gen1's raw function fingerprints per differential case
-# (scripts/normalize_ir.py --fnhash). Names and whitespace remain sensitive;
-# module-level globals, types, declarations and attributes are not covered.
-# Textual emission changes show up even when every stdout still matches.
-# These fingerprints do not establish semantic equivalence. Bless
-# deliberately in the same commit as the emitter change:
-#   cmake -D... -DBLESS=1 -P tests/run_selfhost_ir_golden.cmake
-add_test(NAME selfhost_ir_golden
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
-    "-DSELFHOST_SOURCES=${SELFHOST_SOURCES}"
-    -DGEN1=${CMAKE_BINARY_DIR}/selfhost_ir_golden/gen1${_exe_ext}
-    -DOUTDIR=${CMAKE_BINARY_DIR}/selfhost_ir_golden
-    -DCASE_DIR=${CMAKE_SOURCE_DIR}/tests/conformance
-    -DCASES=${CMAKE_SOURCE_DIR}/tests/selfhost/diff_cases.txt
-    -DGOLDEN_DIR=${CMAKE_SOURCE_DIR}/tests/selfhost/ir_golden
-    -DNORM=${CMAKE_SOURCE_DIR}/scripts/normalize_ir.py
-    -P ${CMAKE_SOURCE_DIR}/tests/run_selfhost_ir_golden.cmake)
-set_tests_properties(selfhost_ir_golden PROPERTIES TIMEOUT 2400)
-add_test(NAME selfhost_ir_golden_preflight
-  COMMAND ${CMAKE_COMMAND}
-    -DTEST_DIR=${CMAKE_BINARY_DIR}/test-out/selfhost-ir-golden-preflight
-    -P ${CMAKE_SOURCE_DIR}/tests/selfhost_ir_golden_preflight_test.cmake)
-set_tests_properties(selfhost_ir_golden_preflight PROPERTIES TIMEOUT 30)
-add_test(NAME selfhost_exception_ownership_provenance
-  COMMAND ${CMAKE_COMMAND}
-    -DTEST_DIR=${CMAKE_BINARY_DIR}/test-out/selfhost-exception-ownership-provenance
-    -P ${CMAKE_SOURCE_DIR}/tests/selfhost/exception_ownership_provenance_test.cmake)
-set_tests_properties(selfhost_exception_ownership_provenance PROPERTIES TIMEOUT 30)
 
 # ---- Gui conformance: headless layout/text math (needs the zan_gui lib) ----
 # These programs import Gui modules that reference [DllImport("zan_gui")], so the
@@ -9092,12 +8679,9 @@ if(Python3_Interpreter_FOUND)
     COMMAND ${Python3_EXECUTABLE} -I -B -X utf8 ${CMAKE_SOURCE_DIR}/tests/test_frame_log_parser.py
       --output ${CMAKE_BINARY_DIR}/test-out/frame-log-parser)
   set_tests_properties(frame_log_parser PROPERTIES TIMEOUT 60 LABELS "gui;perf;parser")
-  add_test(NAME selfhost_ir_fingerprint_protocol
+  add_test(NAME ir_fingerprint_protocol
     COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/tests/test_normalize_ir.py -v)
-  set_tests_properties(selfhost_ir_fingerprint_protocol PROPERTIES TIMEOUT 30)
-  add_test(NAME selfhost_ir_golden_audit_protocol
-    COMMAND ${Python3_EXECUTABLE} -I -B ${CMAKE_SOURCE_DIR}/tests/test_selfhost_ir_golden_audit.py)
-  set_tests_properties(selfhost_ir_golden_audit_protocol PROPERTIES TIMEOUT 30)
+  set_tests_properties(ir_fingerprint_protocol PROPERTIES TIMEOUT 30)
   add_test(NAME spec_anchors_protocol
     COMMAND ${Python3_EXECUTABLE} -I -B ${CMAKE_SOURCE_DIR}/tests/test_spec_anchors.py)
   set_tests_properties(spec_anchors_protocol PROPERTIES TIMEOUT 30)
@@ -9194,95 +8778,8 @@ add_test(NAME tool_zandoc
     -DOUTFILE=${CMAKE_BINARY_DIR}/zandoc_out.md
     -P ${CMAKE_SOURCE_DIR}/tests/run_zandoc.cmake)
 
-# ---- lsp.zan (pure-Zan LSP server, B-ID200 first slice) ----
-# Frontend list mirrors scripts/selfhost_sources.txt (selfhost/frontend/* +
-# selfhost/tools/lsp); keep the two in sync when the frontend grows files.
-# The entry file comes first: zanc only generates Main for paths[0].
-set(_lspzan_srcs
-  ${CMAKE_SOURCE_DIR}/tests/selfhost/lsp_zan_session_entry.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/token.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/ast.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/diag.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/diag_codes.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/lexer.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/parser.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/parser_scan.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/parser_synth.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/parser_decl.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/parser_member.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/parser_stmt.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/parser_expr.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/parser_query.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/parser_desugar.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/parser_resolve.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/binder.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/checker.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/checker_type.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/checker_expr.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/checker_inheritance.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/frontend/checker_ownership.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/tools/lsp.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/tools/lsp_workspace.zan
-)
-set(_lspzan_exe ${CMAKE_BINARY_DIR}/cases/tool_lsp_zan_session${_exe_ext})
-add_custom_command(OUTPUT ${_lspzan_exe}
-  COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/cases
-  COMMAND $<TARGET_FILE:zanc>
-          ${_lspzan_srcs}
-          --auto-stdlib -o ${_lspzan_exe}
-  DEPENDS zanc ${_lspzan_srcs}
-  COMMENT "Building the pure-Zan LSP server test binary")
-add_custom_target(lsp_zan_tool ALL DEPENDS ${_lspzan_exe})
-
-# Build gate: binary exists and exits cleanly on EOF stdin.
-add_test(NAME tool_lsp_zan
-  COMMAND ${CMAKE_COMMAND}
-    -DEXE=${_lspzan_exe}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_lsp_zan_build.cmake)
-set_tests_properties(tool_lsp_zan PROPERTIES TIMEOUT 60)
-
-# Behavior gate: one full stdio session (diagnostics/symbols/definition/
-# references/hover/completion/didClose/exit).
-if(Python3_Interpreter_FOUND)
-  add_test(NAME tool_lsp_zan_session
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/lsp/run_lsp_zan_session_test.py
-      --exe ${_lspzan_exe})
-  set_tests_properties(tool_lsp_zan_session PROPERTIES TIMEOUT 120)
-endif()
-
-# ---- Pure-Zan DAP server (B-ID201) ----
-set(_dapzan_srcs
-  ${CMAKE_SOURCE_DIR}/tests/selfhost/dap_zan_session_entry.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/tools/dap_gdb.zan
-  ${CMAKE_SOURCE_DIR}/src/selfhost/tools/dap.zan
-)
-set(_dapzan_exe ${CMAKE_BINARY_DIR}/cases/tool_dap_zan_session${_exe_ext})
-add_custom_command(OUTPUT ${_dapzan_exe}
-  COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/cases
-  COMMAND $<TARGET_FILE:zanc>
-          ${_dapzan_srcs}
-          --auto-stdlib -o ${_dapzan_exe}
-  DEPENDS zanc ${_dapzan_srcs}
-  COMMENT "Building the pure-Zan DAP server test binary")
-add_custom_target(dap_zan_tool ALL DEPENDS ${_dapzan_exe})
-
-add_test(NAME tool_dap_zan
-  COMMAND ${CMAKE_COMMAND}
-    -DEXE=${_dapzan_exe}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_lsp_zan_build.cmake)
-set_tests_properties(tool_dap_zan PROPERTIES TIMEOUT 60)
 
 if(Python3_Interpreter_FOUND)
-  add_test(NAME tool_dap_zan_session
-    COMMAND ${Python3_EXECUTABLE} -I -B ${CMAKE_SOURCE_DIR}/tests/dap/run_dap_zan_session_test.py
-      --exe ${_dapzan_exe}
-      --integration-exe $<TARGET_FILE:dap_integration_test>
-      --target-exe ${_dap_dbg}
-      --target-src ${CMAKE_SOURCE_DIR}/tests/dap/dbgtarget.zan
-      --burn-exe ${_dap_burn}
-      --burn-src ${CMAKE_SOURCE_DIR}/tests/dap/dbgtarget_burn.zan)
-  set_tests_properties(tool_dap_zan_session PROPERTIES TIMEOUT 300)
-
   add_test(NAME policy_diag_codes_sync
     COMMAND ${Python3_EXECUTABLE} -I -B ${CMAKE_SOURCE_DIR}/scripts/gen_diag_codes.py --check)
   set_tests_properties(policy_diag_codes_sync PROPERTIES TIMEOUT 30 LABELS "full;standard;smoke")
@@ -9301,12 +8798,6 @@ if(Python3_Interpreter_FOUND)
     COMMAND ${Python3_EXECUTABLE} -I -B ${CMAKE_SOURCE_DIR}/tests/run_zanc_diagnostics.py
       $<TARGET_FILE:zanc>)
   set_tests_properties(tool_zanc_diagnostics_jsonl PROPERTIES TIMEOUT 120)
-
-  add_test(NAME tool_selfhost_diagnostics_jsonl
-    COMMAND ${Python3_EXECUTABLE} -I -B ${CMAKE_SOURCE_DIR}/tests/run_selfhost_diagnostics.py
-      ${CMAKE_BINARY_DIR}/selfhost_gen1${_exe_ext})
-  set_tests_properties(tool_selfhost_diagnostics_jsonl PROPERTIES
-    FIXTURES_REQUIRED selfhost_gen1_diagnostics TIMEOUT 120)
 
   add_test(NAME tool_zanc_semantic_refs
     COMMAND ${Python3_EXECUTABLE} -I -B ${CMAKE_SOURCE_DIR}/tests/run_zanc_semantic_refs.py

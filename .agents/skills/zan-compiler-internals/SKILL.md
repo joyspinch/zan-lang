@@ -15,12 +15,18 @@ description: Zan 编译器内部（纯 Zan 主干 src/compiler/、src/runtime/�
 | LLVM IRGen / 泛型 / 向量 / 优化 | [irgen-contracts.md](references/irgen-contracts.md) | [irgen-llvm.md](references/irgen-llvm.md) |
 | Runtime / ARC / 发布与交叉链接 | [runtime-packaging.md](references/runtime-packaging.md) | [runtime-abi.md](references/runtime-abi.md) |
 | 内建成员表 / await / 协程调度 | [builtins-async.md](references/builtins-async.md) | — |
-| 自举编译器（`src/selfhost/`）总索引与门禁 | [selfhost-closure.md](references/selfhost-closure.md) | [selfhost-string.md](references/selfhost-string.md)、[selfhost-classid.md](references/selfhost-classid.md) |
+| 旧自举链（`src/selfhost/`，2026-12 已退役）总索引与历史门禁 | [selfhost-closure.md](references/selfhost-closure.md) | [selfhost-string.md](references/selfhost-string.md)、[selfhost-classid.md](references/selfhost-classid.md) |
 | 自举专题（一）：闭包 / 异步 / 帧头（§12–§39） | [selfhost-closures-async.md](references/selfhost-closures-async.md) | — |
 | 自举专题（二）：值类型 / 重载 / 单态化（§40–§75） | [selfhost-types-overloads.md](references/selfhost-types-overloads.md) | — |
 | 自举专题（三）：泛型特化 / 委托 / 插值（§76–§114） | [selfhost-generics-lowering.md](references/selfhost-generics-lowering.md) | — |
 | 自举专题（四）：宽度 / 所有权 / 容器（§115–§148） | [selfhost-ownership-containers.md](references/selfhost-ownership-containers.md) | — |
 | 自举专题（五）：能力对齐复核轮次（§149–§164+） | [selfhost-parity-rounds.md](references/selfhost-parity-rounds.md) | — |
+
+> **旧链说明**：上表 `selfhost-*.md` 各篇是**已退役链**（`src/selfhost/`，2026-12 删除；其门禁
+> `selfhost_fixed_point` / `selfhost_diff` / `selfhost_repo` 等同时退役）的历史设计记录，
+> 其中的文件路径引用仅供追溯，**不是当前契约**。活契约以本表其它行与 `src/compiler/` 现状
+> 为准；新链的门禁是 `zanc2_stage2` 自举 `--check-only`、`scripts/zanc2_diff_gate.py` 差分门
+> 与字节级固定点（建设中）。
 
 ## 二、六大子系统铁律速览
 

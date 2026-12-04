@@ -307,7 +307,7 @@ description: 版本提交与任务管理规范——提交信息格式（scope: 
   随后 `git commit -- <同一 pathspec>` 也因 "did not match" 失败。大批量收口前
   先在 `git status` 里确认每个通配符有命中，宁可改用目录前缀或精确文件清单。
 - **改编译器对必须带 `selfhost-verified:` 标记**（commit-msg 钩子硬拦截）：
-  跑过档写 `selfhost-verified: selfhost_gen1 selfhost_fixed_point selfhost_diff`；
+  跑过档写 `selfhost-verified: zanc2_stage2 zanc2_diff_gate`；
   未经本轮重验的转库提交如实写 `selfhost-verified: none -- <原因>`，不要编造测试名。
 - **分层棘轮（B-ID171~179）按 HEAD 已提交基线比对**：同一提交里"改基线 + 改代码"
   无效。正确顺序：先单独提交基线（`python scripts/gui_layer_rules.py --update <文件>`
@@ -321,7 +321,7 @@ description: 版本提交与任务管理规范——提交信息格式（scope: 
   `HtmlDocs.Read/Find`（原 `Form.ReadDoc/FindDoc`）。挪文件后对新旧路径一起 `--update` 重键基线；
   先用依赖闭包算"移过去零新增违规"的最大集合再动手。
 - **PascalCase 门禁对 `op_*` 是已证实误报**：`op_add/op_sub` 是编译器脱糖生成的
-  运算符重载固定命名（`src/selfhost/frontend/parser_desugar.zan:175-181` 由编译器
+  运算符重载固定命名（由编译器
   自己生成同名方法），`check_code_standards.py` 豁免表只有 `operator` 关键字。
   此类经证实的误报按规则 0 用 `--no-verify`，并在提交说明写明证据与"其余检查
   已在前次尝试机检通过"。

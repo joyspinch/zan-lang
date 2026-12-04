@@ -1,7 +1,7 @@
 # Zan 统一对象 ABI 规范（全仓唯一二进制宪法）
 
 > **生效范围**：纯 Zan 运行时（`src/runtime/`）与纯 Zan 生产编译器主干（`src/compiler/` → `zanc2` / `zanc2_stage2`）。  
-> **替代说明**：本规范正式定案全仓唯一二进制布局，彻底终结历史旧自举参考（`src/selfhost/`）上的 24B 类头 / 32B `"ZNST"` 串头 / 倒置数组头 / 40B `List<T>` / 20-word 协程帧 / SJLJ 异常分叉；Stage0 C 归档（`src/compiler_c/`、`src/runtime_c/`）已冻结，不再跟进演进。
+> **替代说明**：本规范正式定案全仓唯一二进制布局，彻底终结历史旧自举参考链上的 24B 类头 / 32B `"ZNST"` 串头 / 倒置数组头 / 40B `List<T>` / 20-word 协程帧 / SJLJ 异常分叉；Stage0 C 归档（`src/compiler_c/`、`src/runtime_c/`）已冻结，不再跟进演进。
 
 ---
 

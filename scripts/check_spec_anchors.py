@@ -83,8 +83,12 @@ def companion_oracle_path(root, rel_zan):
     stem = rel_zan[:-4]
     if rel_zan.startswith("tests/conformance/"):
         return os.path.join(root, stem + ".out"), stem + ".out"
-    if rel_zan.startswith("tests/selfhost/reject/"):
-        return os.path.join(root, stem + ".stderr"), stem + ".stderr"
+    # A reject case carries its expected stderr next to the source. The old
+    # tests/selfhost/reject/ tree is retired, so the oracle is recognized by its
+    # presence rather than by a directory prefix.
+    stderr_abs = os.path.join(root, stem + ".stderr")
+    if os.path.isfile(stderr_abs):
+        return stderr_abs, stem + ".stderr"
     return None, None
 
 
@@ -147,8 +151,8 @@ def check_repo(root):
                     f"rule {rid}: missing companion oracle {oracle_rel} for {rel_zan}"
                 )
             elif (
-                rel_zan.startswith("tests/selfhost/reject/")
-                and oracle_abs is not None
+                oracle_rel is not None
+                and oracle_rel.endswith(".stderr")
                 and en_meta["diagnostics"]
             ):
                 with open(oracle_abs, "r", encoding="utf-8") as sf:

@@ -38,12 +38,15 @@ function Add-StageInput([string]$Source, [string]$Name, [switch]$Directory, [swi
     $actions.Add([pscustomobject]@{ source = $full; name = $Name; directory = [bool]$Directory })
 }
 if ($SelfhostDefault -and -not $IncludeSelfhost) { throw 'STAGE_FAILED: SelfhostDefault requires IncludeSelfhost' }
+# The staged "selfhost" compiler is the pure-Zan chain (build/zanc2.exe): the old
+# src/selfhost compiler was retired, so zanc-selfhost.exe no longer exists. The
+# staged file names stay as they are -- they are the SDK layout contract.
 if ($SelfhostDefault) {
-    Add-StageInput (Join-Path $Build 'zanc-selfhost.exe') 'zanc.exe' -Required
+    Add-StageInput (Join-Path $Build 'zanc2.exe') 'zanc.exe' -Required
     Add-StageInput (Join-Path $Build 'zanc.exe') 'zanc-seed.exe' -Required
 } else {
     Add-StageInput (Join-Path $Build 'zanc.exe') 'zanc.exe' -Required
-    if ($IncludeSelfhost) { Add-StageInput (Join-Path $Build 'zanc-selfhost.exe') 'zanc-selfhost.exe' -Required }
+    if ($IncludeSelfhost) { Add-StageInput (Join-Path $Build 'zanc2.exe') 'zanc-selfhost.exe' -Required }
 }
 foreach ($exe in @('zan-mvc.exe', 'zan-lsp.exe', 'zan-dap.exe', 'zanfmt.exe', 'zandoc.exe', 'zan-check.exe', 'ld.exe', 'ld.lld.exe')) {
     Add-StageInput (Join-Path $Build $exe) $exe -Required

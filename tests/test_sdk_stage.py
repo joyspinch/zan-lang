@@ -49,7 +49,7 @@ class SdkStageTests(unittest.TestCase):
 
     def stage_fixture(self):
         build = self.base / "build"
-        names = ["zanc.exe", "zanc-selfhost.exe", "zan-mvc.exe", "zan-lsp.exe", "zan-dap.exe", "zanfmt.exe", "zandoc.exe",
+        names = ["zanc.exe", "zanc2.exe", "zan-mvc.exe", "zan-lsp.exe", "zan-dap.exe", "zanfmt.exe", "zandoc.exe",
                  "ld.exe", "ld.lld.exe", "llvm-ar.exe", "llvm-nm.exe", "opt.exe", "llc.exe",
                  "zanrt_timer.obj", "zanrt_io.obj", "zanrt_io_mt.obj", "zanrt_sync.obj", "zanrt_file.obj", "zanrt_decimal.obj",
                  "zan_embed_api.obj", "zan_inflate.obj", "zanrt_crash.obj", "libzancrypto.a"]
@@ -68,15 +68,19 @@ class SdkStageTests(unittest.TestCase):
         build = self.stage_fixture()
         dest = self.base / "stage"
         marker = self.write(dest / "marker", "preserve")
-        for name in ("zan-lsp.exe", "zanc-selfhost.exe", "llvm-nm.exe", "opt.exe", "llc.exe"):
-            with self.subTest(name=name):
-                (build / name).unlink()
+        # The staged "selfhost" compiler comes from build/zanc2.exe (the pure-Zan
+        # chain) but is staged under the SDK layout name zanc-selfhost.exe, so the
+        # missing-input report names the staged name.
+        for source, reported in (("zan-lsp.exe", "zan-lsp.exe"), ("zanc2.exe", "zanc-selfhost.exe"),
+                                 ("llvm-nm.exe", "llvm-nm.exe"), ("opt.exe", "opt.exe"), ("llc.exe", "llc.exe")):
+            with self.subTest(name=source):
+                (build / source).unlink()
                 result = self.call(POWERSHELL, "-NoProfile", "-File", ROOT / "scripts/stage_dev_toolchain.ps1",
                                    "-Build", build, "-Dest", dest, "-IncludeSelfhost", success=False)
-                self.assertIn(name, result.stdout + result.stderr)
+                self.assertIn(reported, result.stdout + result.stderr)
                 self.assertEqual(marker.read_text(), "preserve")
                 self.assertFalse((dest / "zanc.exe").exists())
-                self.write(build / name, "current " + name)
+                self.write(build / source, "current " + source)
 
     @unittest.skipUnless(POWERSHELL and os.name == "nt", "Windows PowerShell staging contract")
     def test_future_mtime_stale_cli_is_replaced_by_content(self):
@@ -97,10 +101,11 @@ class SdkStageTests(unittest.TestCase):
                   "-Dest", dest, "-IncludeSelfhost", "-InputList", inputs, env=env)
         self.assertEqual(old.read_bytes(), (build / "zan-lsp.exe").read_bytes())
         mappings = {row["destination"]: Path(row["source"]) for row in SDK.load(inputs)}
-        for name in ("zanc-selfhost.exe", "llvm-nm.exe", "opt.exe", "llc.exe"):
+        for name, source in (("zanc-selfhost.exe", "zanc2.exe"), ("llvm-nm.exe", "llvm-nm.exe"),
+                             ("opt.exe", "opt.exe"), ("llc.exe", "llc.exe")):
             with self.subTest(name=name):
-                self.assertEqual(mappings[name].resolve(), (build / name).resolve())
-                self.assertEqual((dest / name).read_bytes(), (build / name).read_bytes())
+                self.assertEqual(mappings[name].resolve(), (build / source).resolve())
+                self.assertEqual((dest / name).read_bytes(), (build / source).read_bytes())
 
     @unittest.skipUnless(POWERSHELL and os.name == "nt", "Windows PowerShell staging contract")
     def test_selfhost_default_maps_compiler_and_seed_in_plan_and_stage(self):
@@ -109,7 +114,7 @@ class SdkStageTests(unittest.TestCase):
         inputs = self.base / "inputs.json"
         command = (POWERSHELL, "-NoProfile", "-File", ROOT / "scripts/stage_dev_toolchain.ps1",
                    "-Build", build, "-Dest", dest, "-IncludeSelfhost", "-SelfhostDefault")
-        expected = {"zanc.exe": (build / "zanc-selfhost.exe").resolve(),
+        expected = {"zanc.exe": (build / "zanc2.exe").resolve(),
                     "zanc-seed.exe": (build / "zanc.exe").resolve()}
 
         self.call(*command, "-PreflightOnly", "-InputList", inputs)
@@ -515,8 +520,11 @@ class SdkStageTests(unittest.TestCase):
             self.assertEqual(disabled_seed.read_text(), "C bootstrap seed")
             artifact = work / "probe.exe"
             if command[1:] == ["--version"]:
-                self.assertIn(Path(command[0]), (gen2, gen3))
-                return subprocess.CompletedProcess(command, 0, "zanc 1.2.3 (gen1)\n", "")
+                if Path(command[0]) in (gen2, gen3):
+                    return subprocess.CompletedProcess(command, 0, "zanc 1.2.3 (gen1)\n", "")
+                # The seed compiler's own version: the manifest compares identities
+                # with the "(genN)" suffix stripped.
+                return subprocess.CompletedProcess(command, 0, "zanc 1.2.3 (gen0)\n", "")
             if command[0] in (str(compiler), str(gen2)):
                 target = gen2 if command[0] == str(compiler) else gen3
                 response = work / "bootstrap sources.rsp"
@@ -938,17 +946,13 @@ fi
         self.assertNotIn("if: always()", windows[windows.rindex("      - uses:", 0, upload):upload])
 
     def test_skip_build_has_no_compilation_calls_after_preparation(self):
-        text = (ROOT / "scripts/publish_ide.ps1").read_text(encoding="utf-8-sig")
-        preparation = text.index("if (-not $SkipBuild) {")
-        end = text.index("# ---- complete preflight", preparation)
-        self.assertIn("gen_knowledge.ps1", text[preparation:end])
-        self.assertIn("Start-Process", text[preparation:end])
-        self.assertIn("--target selfhost_compiler", text[preparation:end])
-        for prohibited in ("gen_knowledge.ps1", "Start-Process", "build_ide.ps1", "--target selfhost_compiler"):
-            self.assertNotIn(prohibited, text[end:])
-        self.assertEqual(text[end:].count("-IncludeSelfhost"), 2)
-        self.assertNotIn("PUBLISH_WARN", text)
-        self.assertNotIn("STAGE_WARN", (ROOT / "scripts/stage_dev_toolchain.ps1").read_text(encoding="utf-8-sig"))
+        # scripts/publish_ide.ps1 was removed together with the pure IDE tree
+        # (commit 4aecc9994); the IDE publish pipeline no longer exists, so there is
+        # no preparation/build split left to police here.
+        self.assertFalse((ROOT / "scripts/publish_ide.ps1").exists())
+        stage = (ROOT / "scripts/stage_dev_toolchain.ps1").read_text(encoding="utf-8-sig")
+        self.assertNotIn("PUBLISH_WARN", stage)
+        self.assertNotIn("STAGE_WARN", stage)
 
 
 if __name__ == "__main__":

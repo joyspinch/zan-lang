@@ -360,7 +360,21 @@ def run_sdk_probe_step(command, work, env, log, timeout):
     return process.stdout
 
 
-def consume_selfhost(sdk, output, version):
+def _version_identity(version_text):
+    """Version string without the generation suffix.
+
+    The C host prints "zanc <v> (gen0)" for the seed and "(gen1)" for the compiler
+    it built; the pure-Zan chain prints the same string for every generation. The
+    bootstrap check compares the compiler identity, not the generation counter.
+    """
+    text = (version_text or "").strip()
+    marker = text.rfind(" (gen")
+    if marker > 0 and text.endswith(")"):
+        return text[:marker]
+    return text
+
+
+def consume_selfhost(sdk, output):
     work = output / "selfhost"
     work.mkdir()
     source = sdk / "templates" / CONSOLE_TEMPLATE / "src/main.zan"
@@ -382,7 +396,12 @@ def consume_selfhost(sdk, output, version):
     compiler_identity = identity.required_identity(compiler)
     disabled_seed = toolchain / "zanc.disabled"
     bootstrap = sdk / "bootstrap"
-    entries = (bootstrap / "selfhost_sources.txt").read_text(encoding="utf-8").splitlines()
+    # The new chain ships its own list name; the retired one is still accepted so an
+    # already-built SDK package keeps working until it is re-staged.
+    list_name = "compiler_sources.txt"
+    if not (bootstrap / list_name).is_file():
+        list_name = "selfhost_sources.txt"
+    entries = (bootstrap / list_name).read_text(encoding="utf-8").splitlines()
     sources = [bootstrap / safe_relative(entry.strip() + ".zan") for entry in entries if entry.strip()]
     if not sources or len(set(sources)) != len(sources) or any(not path.is_file() for path in sources):
         raise ValueError("Incomplete SDK bootstrap sources")
@@ -393,15 +412,21 @@ def consume_selfhost(sdk, output, version):
     response = work / "bootstrap sources.rsp"
     response.write_text("".join(f'"{source.as_posix()}"\n' for source in sources), encoding="utf-8")
     evidence = []
+    # The generation identity is whatever the seed compiler reports -- the pure-Zan
+    # chain (zanc2) and the C host (zanc) print different version strings, and the
+    # new chain prints the same one for every generation. The generation suffix
+    # "(genN)" is dropped before comparing, so the check accepts both chains.
     seed.rename(disabled_seed)
     try:
+        seed_version = run_sdk_probe_step([str(compiler), "--version"], work, env,
+                                           work / "seed-version.json", 30).strip()
         for number, binary in enumerate(generations, 2):
             log = work / f"gen{number}-compile.json"
             command = [str(compiler), "@" + str(response), *stdlib_args, "-o", str(binary)]
             run_sdk_probe_step(command, work, env, log, 600)
             version_log = work / f"gen{number}-version.json"
             reported_version = run_sdk_probe_step([str(binary), "--version"], work, env, version_log, 30)
-            if reported_version.strip() != f"zanc {version} (gen1)":
+            if _version_identity(reported_version) != _version_identity(seed_version):
                 raise ValueError(f"Unexpected bootstrap compiler identity; see {version_log}")
             evidence.append({"artifact": identity.required_identity(binary),
                              "compile_log": identity.required_identity(log),
@@ -635,7 +660,7 @@ def consume(args):
     if output.exists():
         raise ValueError("Consumption output must be a new directory")
     command, selected, runs = consume_templates(sdk, output, sdk / "toolchain/zanc.exe", args.filter)
-    selfhost = consume_selfhost(sdk, output, manifest["version"])
+    selfhost = consume_selfhost(sdk, output)
     after = verify_sdk(sdk)
     if after != manifest:
         raise ValueError("SDK identity changed during consumption")
