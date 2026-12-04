@@ -1,0 +1,301 @@
+using System;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Mir;
+
+/// <summary>
+/// Compile-time static array bounds diagnostic.
+///
+/// Reports an array access whose index is a compile-time constant that provably
+/// falls outside the array's compile-time known element count -- for example
+/// <c>int[] a = new int[5]; a[7]</c>.
+///
+/// Severity: a WARNING by default (S0204); an ERROR (S0205) under
+/// <c>--strict-bounds</c>.
+///
+/// Soundness contract -- a report is emitted only when the program is provably
+/// wrong, never when the facts are merely incomplete:
+///   * the array local must have exactly ONE definition, so its element count is
+///     the one from its `new T[N]` allocation;
+///   * the array local must never be handed to a call: MIR records arguments as
+///     plain local ids, so a `ref`/`out` parameter could rebind the local to a
+///     different array of a different length;
+///   * the array local must never have its address taken;
+///   * the index must be a compile-time constant that fits the index local's
+///     declared integer type -- a narrowing cast changes the value, so
+///     `(byte)300` is 44 at runtime and never 300;
+///   * multi-dimensional arrays are skipped: their allocation records only the
+///     first dimension, and their flat index semantics differ.
+///
+/// The three element-access opcodes are all covered: GetElem / SetElem (a
+/// value read/write) and IndexAddr (`&a[i]`, an element address).  IndexAddr
+/// matters most: the backend lowers it to an LLVM `inbounds` GEP with NO
+/// runtime bounds check at all, so an out-of-range element address is silent
+/// undefined behaviour rather than a caught exception.
+///
+/// Position in the pipeline: it runs BEFORE constant folding and DCE, so an
+/// element access whose result is unused (an `int* p = &a[9];` nobody
+/// dereferences) is still visible -- the DCE would delete exactly the accesses
+/// that have no runtime guard.  To keep that promise the pass evaluates the
+/// index expression itself instead of waiting for the folder to turn it into a
+/// single `const_int`.
+///
+/// The runtime guard stays in place: this pass diagnoses the bug, it does not
+/// replace the emitted bounds check.
+/// </summary>
+public class StaticBoundsPass {
+    public static MirOptStats Run(MirModule mod, DiagEngine diag, bool strict) {
+        MirOptStats stats = MirOptStats.Zero();
+        if (mod == null || diag == null) { return stats; }
+
+        for (int f = 0; f < mod.Funcs.Count; f = f + 1) {
+            MirFunc fn = mod.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fn.Locals.Count == 0) {
+                continue;
+            }
+            StaticBoundsPass.AnalyzeFunc(mod, fn, diag, strict, ref stats);
+        }
+        return stats;
+    }
+
+    private static void AnalyzeFunc(MirModule mod, MirFunc fn, DiagEngine diag, bool strict, ref MirOptStats stats) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        bool[] reachable = MirCfgUtil.ComputeReachability(fn);
+        int[] defs = MirCfgUtil.CountDefs(fn);
+
+        bool[] hasConstInt = new bool[nLocals];
+        long[] constIntVal = new long[nLocals];
+        long[] newArrLen = new long[nLocals];
+        int[] arrLenOf = new int[nLocals];
+        for (int l = 0; l < nLocals; l = l + 1) {
+            newArrLen[l] = -1L;
+            arrLenOf[l] = -1;
+        }
+        MirCfgUtil.CollectValueFacts(mod, fn, reachable, defs, hasConstInt, constIntVal, newArrLen, arrLenOf);
+
+        // Where each single-definition local is defined, so a constant index
+        // expression can be evaluated without waiting for the folder.
+        // Only REACHABLE blocks count: the shared value facts are collected over
+        // reachable blocks only, so a definition sitting in a dead block must
+        // not become a "constant" for a live access (the value there is
+        // uninitialized at runtime, not the literal it was assigned).
+        int[] defBlk = new int[nLocals];
+        int[] defPos = new int[nLocals];
+        for (int l = 0; l < nLocals; l = l + 1) {
+            defBlk[l] = -1;
+            defPos[l] = -1;
+        }
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (!reachable[b]) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                int d = blk.Insts[i].DstLocal;
+                if (d < 0 || d >= nLocals || defs[d] != 1 || defBlk[d] >= 0) { continue; }
+                defBlk[d] = b;
+                defPos[d] = i;
+            }
+        }
+
+        // A local whose element count can still be trusted: one definition, never
+        // address-taken, never handed to a call.
+        bool[] escaped = new bool[nLocals];
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.Op == MirOp.AddrOfLocal) {
+                    if (inst.SrcA >= 0 && inst.SrcA < nLocals) { escaped[inst.SrcA] = true; }
+                    continue;
+                }
+                if (inst.ArgLen > 0 && MirCfgUtil.OpTakesCallArgs(inst.Op)) {
+                    for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                        int al = fn.ArgPool[inst.ArgStart + a];
+                        if (al >= 0 && al < nLocals) { escaped[al] = true; }
+                    }
+                }
+            }
+            MirTerm t = blk.Term;
+            if (t.Kind == MirTermKind.Invoke && t.ArgLen > 0) {
+                for (int a = 0; a < t.ArgLen; a = a + 1) {
+                    int al = fn.ArgPool[t.ArgStart + a];
+                    if (al >= 0 && al < nLocals) { escaped[al] = true; }
+                }
+            }
+        }
+
+        bool[] trusted = new bool[nLocals];
+        for (int l = 0; l < nLocals; l = l + 1) {
+            if (defs[l] != 1) { continue; }
+            if (escaped[l]) { continue; }
+            trusted[l] = true;
+        }
+
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (!reachable[b]) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.Op != MirOp.GetElem && inst.Op != MirOp.SetElem &&
+                    inst.Op != MirOp.IndexAddr) { continue; }
+                if ((inst.Flags & MirInstFlags.MultiDimArray()) != 0) { continue; }
+
+                int arr = inst.SrcA;
+                int idx = inst.SrcB;
+                if (arr < 0 || arr >= nLocals || idx < 0 || idx >= nLocals) { continue; }
+                if (!trusted[arr]) { continue; }
+
+                long k = 0L;
+                if (!StaticBoundsPass.TryEvalConstInt(mod, fn, hasConstInt, constIntVal,
+                                                     defBlk, defPos, idx, 0, out k)) { continue; }
+                // The constant must be the value the program really uses: it has to
+                // fit the index local's declared type without truncation.
+                if (!MirCfgUtil.LocalIntValueFits(mod, fn, idx, k)) { continue; }
+
+                long len = 0L;
+                if (!StaticBoundsPass.TryResolveArrLen(mod, fn, hasConstInt, constIntVal,
+                                                       defBlk, defPos, arr, 0, out len)) { continue; }
+                if (k >= 0L && k < len) { continue; }
+
+                if (StaticBoundsPass.Report(diag, strict, k, len, inst.Span)) {
+                    stats.StaticBoundsReported = stats.StaticBoundsReported + 1;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Resolves the compile-time element count of an array local.
+    ///
+    /// The local must have a single definition; that definition is either the
+    /// `new T[N]` allocation itself or a copy / move / cast of another array
+    /// local (a cast never changes an object's element count).  N is evaluated
+    /// with the same constant evaluator the index side uses, so `new int[2 + 3]`
+    /// is as provable as `new int[5]`.
+    /// </summary>
+    private static bool TryResolveArrLen(MirModule mod, MirFunc fn, bool[] hasConstInt, long[] constIntVal,
+                                         int[] defBlk, int[] defPos, int local, int depth, out long length) {
+        length = -1L;
+        if (local < 0 || local >= fn.Locals.Count) { return false; }
+        if (depth > 4) { return false; }
+        int blkIdx = defBlk[local];
+        if (blkIdx < 0) { return false; }
+        MirBlock blk = fn.Blocks[blkIdx];
+        int pos = defPos[local];
+        if (pos < 0 || pos >= blk.Insts.Count) { return false; }
+        MirInst inst = blk.Insts[pos];
+
+        if (inst.Op == MirOp.NewArray) {
+            // A multi-dimensional array records only its FIRST dimension here,
+            // so it is not an element count and must not be used as one (its flat
+            // index semantics differ as well).
+            if ((inst.Flags & MirInstFlags.MultiDimArray()) != 0) { return false; }
+            long n = 0L;
+            if (!StaticBoundsPass.TryEvalConstInt(mod, fn, hasConstInt, constIntVal,
+                                                  defBlk, defPos, inst.SrcA, depth + 1, out n)) { return false; }
+            if (n < 0L) { return false; }
+            length = n;
+            return true;
+        }
+        if (inst.Op == MirOp.Copy || inst.Op == MirOp.Move || inst.Op == MirOp.Cast) {
+            return StaticBoundsPass.TryResolveArrLen(mod, fn, hasConstInt, constIntVal,
+                                                     defBlk, defPos, inst.SrcA, depth + 1, out length);
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Evaluates a local's compile-time integer value.
+    ///
+    /// Besides the values the shared fact collector already knows (a `const_int`
+    /// and the copies/casts of one), this evaluates the constant arithmetic the
+    /// folder would later fold -- `unary -`, `unary +` and `binary +` /
+    /// `binary -` over constants.  That is what makes `a[-1]` visible before
+    /// the folding pass runs: the negative literal is still a `unary_minus`
+    /// over a `const_int` at this point.
+    ///
+    /// Every step is validated against the local's own declared integer type,
+    /// so a value that the runtime would have truncated (a `byte` holding 300)
+    /// is rejected instead of being carried forward.  The same holds for the
+    /// narrowing casts the fact collector already guards.
+    /// </summary>
+    private static bool TryEvalConstInt(MirModule mod, MirFunc fn, bool[] hasConstInt, long[] constIntVal,
+                                         int[] defBlk, int[] defPos, int local, int depth, out long value) {
+        value = 0L;
+        if (local < 0 || local >= fn.Locals.Count) { return false; }
+        if (hasConstInt[local]) {
+            // The stored value must be the constant itself: a local whose declared
+            // type is narrower would hold a truncated value at runtime.
+            if (!MirCfgUtil.LocalIntValueFits(mod, fn, local, constIntVal[local])) { return false; }
+            value = constIntVal[local];
+            return true;
+        }
+        if (depth > 4) { return false; }
+
+        int blkIdx = defBlk[local];
+        if (blkIdx < 0) { return false; }
+        MirBlock blk = fn.Blocks[blkIdx];
+        int pos = defPos[local];
+        if (pos < 0 || pos >= blk.Insts.Count) { return false; }
+        MirInst inst = blk.Insts[pos];
+
+        long lmax = 9223372036854775807L;
+        long lmin = 0L - 9223372036854775807L - 1L;
+
+        if (inst.Op == MirOp.Unary) {
+            long a = 0L;
+            if (!StaticBoundsPass.TryEvalConstInt(mod, fn, hasConstInt, constIntVal,
+                                                  defBlk, defPos, inst.SrcA, depth + 1, out a)) { return false; }
+            long r = 0L;
+            if (inst.TokenOp == TokenKind.Minus) {
+                if (a == lmin) { return false; }
+                r = 0L - a;
+            } else if (inst.TokenOp == TokenKind.Plus) {
+                r = a;
+            } else {
+                return false;
+            }
+            if (!MirCfgUtil.LocalIntValueFits(mod, fn, local, r)) { return false; }
+            value = r;
+            return true;
+        }
+
+        if (inst.Op == MirOp.Binary &&
+            (inst.TokenOp == TokenKind.Plus || inst.TokenOp == TokenKind.Minus)) {
+            long a = 0L;
+            long b = 0L;
+            if (!StaticBoundsPass.TryEvalConstInt(mod, fn, hasConstInt, constIntVal,
+                                                  defBlk, defPos, inst.SrcA, depth + 1, out a)) { return false; }
+            if (!StaticBoundsPass.TryEvalConstInt(mod, fn, hasConstInt, constIntVal,
+                                                  defBlk, defPos, inst.SrcB, depth + 1, out b)) { return false; }
+            long r = 0L;
+            if (inst.TokenOp == TokenKind.Plus) {
+                if ((b > 0L && a > lmax - b) || (b < 0L && a < lmin - b)) { return false; }
+                r = a + b;
+            } else {
+                if ((b < 0L && a > lmax + b) || (b > 0L && a < lmin + b)) { return false; }
+                r = a - b;
+            }
+            if (!MirCfgUtil.LocalIntValueFits(mod, fn, local, r)) { return false; }
+            value = r;
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>Emits the diagnostic; false when the span is unusable and nothing was reported.</summary>
+    private static bool Report(DiagEngine diag, bool strict, long index, long length, SourceSpan span) {
+        if (!span.IsValid()) { return false; }
+        string detail = "index " + Convert.ToString(index) + " is not in [0, " + Convert.ToString(length) + ")";
+        if (strict) {
+            diag.Error("S0205",
+                "array index is provably out of bounds (--strict-bounds): " + detail, span);
+        } else {
+            diag.Warning("S0204",
+                "array index is provably out of bounds: " + detail, span);
+        }
+        return true;
+    }
+}

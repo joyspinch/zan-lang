@@ -505,6 +505,23 @@ N 节点互引，报文为 "mutual strong-reference cycle detected"）；纯 Zan
 | S0201 | W | use of possibly unassigned local variable |
 | S0202 | W | dereference of a possibly null value |
 | S0203 | W | possible null reference assignment to non-nullable variable |
+| S0204 | W | array index is provably out of bounds |
+| S0205 | E | array index is provably out of bounds (--strict-bounds) |
 | W2201 | W | use of a potentially uninitialized local variable |
 | W2202 | W | definite null dereference |
 | W2209 | W | collection strong-reference cycle through a container edge; mark the container edge weak |
+
+### 编译期静态越界诊断为什么是两个号（S0204 / S0205）
+
+`S0204`（W）与 `S0205`（E）是**同一条语义**（编译期可证明的数组下标越界）在**两种
+模式**下的两个编号，而不是两条语义：
+
+- 默认模式（无 `--strict-bounds`）：发 `S0204`，**告警**——编译照常产出二进制，
+  程序里的运行期边界检查仍然保留。
+- `--strict-bounds` 模式：发 `S0205`，**错误**——编译直接失败。
+
+分成两个号而不是"一个号 + 升级严重性"（C 宿主 `-Werror` 的做法），是为了让编号
+登记表 `DiagCodes.IsWarningCode` / `IsErrorCode` 与实际发出的严重性**永远一致**：
+`S0204` 永远是告警码，`S0205` 永远是错误码，工具（LSP / 编辑器 / CI）按编号
+分流时不需要知道当前编译开了哪个模式。
+

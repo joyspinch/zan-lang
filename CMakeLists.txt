@@ -3971,6 +3971,21 @@ add_test(NAME compiler_conditional_using_prune
 set_tests_properties(compiler_conditional_using_prune PROPERTIES TIMEOUT 150
   LABELS "full;standard;smoke")
 
+# Compile-time static array bounds diagnostic of the pure-Zan compiler:
+# a provably out-of-range constant index is a warning (S0204) by default and a
+# hard error (S0205) under --strict-bounds.  The legal near-miss case in the
+# same test guards the false-positive side: narrowing-cast indices, non-constant
+# indices, arrays handed to a call and multi-dimensional arrays must stay quiet.
+add_test(NAME compiler_static_bounds
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DOOB_SRC=${CMAKE_SOURCE_DIR}/tests/diag/static_bounds_oob.zan
+    -DOK_SRC=${CMAKE_SOURCE_DIR}/tests/diag/static_bounds_ok.zan
+    -DOUT_DIR=${CMAKE_BINARY_DIR}/cases
+    -P ${CMAKE_SOURCE_DIR}/tests/run_static_bounds.cmake)
+set_tests_properties(compiler_static_bounds PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
 add_test(NAME package_install_mvc
   COMMAND ${CMAKE_COMMAND}
     -DZANC=$<TARGET_FILE:zanc>

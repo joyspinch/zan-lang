@@ -783,6 +783,7 @@ python3 scripts/zanc2_diff_gate.py --zanc build/zanc.exe --zanc2 build/zanc2.exe
 | `--check-only` | 关 | 仅运行词法 + 语法 + 语义 + MIR 校验（跳过 LLVM 出码与链接） |
 | `--emit-api-json <path>` | — | 输出确定性 JSON API 与依赖图（`-` 输出到 stdout） |
 | `--strict-ai` | 关 | 开启编译期 AI 代码质量与架构门禁（`A9001`–`A9006`） |
+| `--strict-bounds` | 关 | 把**编译期可证明**的数组越界从告警升级为错误：默认发 `S0204`（告警，编译照常产出，运行期边界检查仍在），加此旗标改发 `S0205`（错误，编译直接失败）。只报"可证明"的：常量下标落在编译期已知长度的数组之外（含负下标）；窄化转型后的下标（`(byte)300` 运行期是 44）、非常量下标、传给调用的数组、多维数组一律不报——宁可漏报不可误报 |
 | `--cache-dir <dir>` | — | 在 `<dir>` 启用基于内容哈希的增量目标文件缓存 |
 | `--emit-mir [path]` | — | 导出可读 MIR 反汇编（默认 stdout 或写入 `<path>`） |
 | `--emit-ll <path>` | — | 写出诊断用 LLVM IR 转储 |

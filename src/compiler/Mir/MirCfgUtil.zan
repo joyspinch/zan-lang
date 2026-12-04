@@ -129,6 +129,165 @@ public class MirCfgUtil {
         return false;
     }
 
+    /// <summary>
+    /// True when the constant <paramref name="v"/> is representable in the integer
+    /// type <paramref name="kind"/> without truncation -- i.e. a value stored in that
+    /// type is exactly <paramref name="v"/>.
+    ///
+    /// <paramref name="pointerSize"/> matters for the pointer-sized integers:
+    /// `nint`/`nuint` are 32-bit on a 32-bit target (wasm32), so a constant outside
+    /// the 32-bit range does NOT survive a cast to them there.
+    /// </summary>
+    public static bool IntValueFitsKind(TypeKind kind, long v, int pointerSize) {
+        switch (kind) {
+            case TypeKind.I8:    return v >= -128L && v <= 127L;
+            case TypeKind.U8:    return v >= 0L && v <= 255L;
+            case TypeKind.I16:   return v >= -32768L && v <= 32767L;
+            case TypeKind.U16:   return v >= 0L && v <= 65535L;
+            case TypeKind.Char:  return v >= 0L && v <= 1114111L;
+            case TypeKind.I32:   return v >= -2147483648L && v <= 2147483647L;
+            case TypeKind.U32:   return v >= 0L && v <= 4294967295L;
+            case TypeKind.I64:   return true;
+            case TypeKind.NInt:
+                if (pointerSize == 4) { return v >= -2147483648L && v <= 2147483647L; }
+                return true;
+            case TypeKind.U64:
+            case TypeKind.NUInt:
+                if (pointerSize == 4) { return v >= 0L && v <= 4294967295L; }
+                return v >= 0L;
+            default:             return false;
+        }
+    }
+
+    /// <summary>
+    /// True when the instruction's ArgPool slice holds real call arguments --
+    /// i.e. locals handed to a callee, which a `ref`/`out` parameter could rebind.
+    ///
+    /// The other ArgPool users are NOT calls: NewArray holds the dimension
+    /// lengths, GetElem/SetElem/IndexAddr hold the element indices.  Those slots
+    /// never carry the array itself, so they cannot rebind it.
+    /// </summary>
+    public static bool OpTakesCallArgs(MirOp op) {
+        return op == MirOp.Call || op == MirOp.CallVirtual ||
+               op == MirOp.CallIndirect || op == MirOp.MakeClosure;
+    }
+
+    /// <summary>The declared type kind of a MIR local (TypeKind.Error when unknown).</summary>
+    public static TypeKind LocalTypeKind(MirModule mod, MirFunc fn, int local) {
+        if (mod == null || mod.Types == null || fn == null) { return TypeKind.Error; }
+        if (local < 0 || local >= fn.Locals.Count) { return TypeKind.Error; }
+        int typeId = fn.Locals[local].TypeId;
+        if (typeId <= 0 || typeId >= mod.Types.TypeCount()) { return TypeKind.Error; }
+        return mod.Types.GetType(typeId).Kind;
+    }
+
+    /// <summary>
+    /// True when the constant stored in <paramref name="local"/> is exactly
+    /// <paramref name="v"/> -- i.e. the value fits the local's declared type
+    /// without truncation.
+    /// </summary>
+    public static bool LocalIntValueFits(MirModule mod, MirFunc fn, int local, long v) {
+        if (mod == null || mod.Types == null) { return false; }
+        return MirCfgUtil.IntValueFitsKind(
+            MirCfgUtil.LocalTypeKind(mod, fn, local), v, mod.Types.PointerSize);
+    }
+
+    /// <summary>
+    /// True when a `cast` to <paramref name="targetTypeId"/> keeps the constant
+    /// <paramref name="v"/> unchanged.  A narrowing cast changes the value at
+    /// runtime -- `(byte)300` is 44 -- so carrying the pre-cast constant forward
+    /// would make the compiler reason about a number the program never uses.
+    /// </summary>
+    private static bool CastKeepsIntValue(MirModule mod, int targetTypeId, long v) {
+        if (mod == null || mod.Types == null) { return false; }
+        if (targetTypeId <= 0 || targetTypeId >= mod.Types.TypeCount()) { return false; }
+        return MirCfgUtil.IntValueFitsKind(
+            mod.Types.GetType(targetTypeId).Kind, v, mod.Types.PointerSize);
+    }
+
+    /// <summary>
+    /// Collects the per-local value facts shared by the bounds-check elimination
+    /// pass and the static bounds diagnostic pass:
+    ///   * <paramref name="hasConstInt"/> / <paramref name="constIntVal"/> -- the
+    ///     local holds a compile-time constant integer.
+    ///   * <paramref name="newArrLen"/> -- the local holds an array whose element
+    ///     count is known at compile time (-1 when unknown).
+    ///   * <paramref name="arrLenOf"/> -- the local holds `arr.Length` of another local.
+    ///
+    /// Constant propagation is deliberately conservative about casts: a cast only
+    /// carries the constant forward when the value survives the conversion
+    /// unchanged.  Without that guard `(byte)300` would be tracked as 300 and both
+    /// passes would reason about an out-of-range index the program never uses.
+    /// </summary>
+    public static void CollectValueFacts(
+        MirModule mod,
+        MirFunc fn,
+        bool[] reachable,
+        int[] defs,
+        bool[] hasConstInt,
+        long[] constIntVal,
+        long[] newArrLen,
+        int[] arrLenOf
+    ) {
+        int nLocals = fn.Locals.Count;
+        for (int pass = 0; pass < 3; pass = pass + 1) {
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                if (!reachable[b]) { continue; }
+                MirBlock blk = fn.Blocks[b];
+                for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                    MirInst inst = blk.Insts[i];
+                    int dst = inst.DstLocal;
+                    if (dst < 0 || dst >= nLocals || defs[dst] != 1) { continue; }
+
+                    if (inst.Op == MirOp.ConstInt) {
+                        hasConstInt[dst] = true;
+                        constIntVal[dst] = inst.IntVal;
+                    } else if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) &&
+                               inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                        if (hasConstInt[inst.SrcA]) {
+                            hasConstInt[dst] = true;
+                            constIntVal[dst] = constIntVal[inst.SrcA];
+                        }
+                        if (newArrLen[inst.SrcA] >= 0L) {
+                            newArrLen[dst] = newArrLen[inst.SrcA];
+                        }
+                        if (arrLenOf[inst.SrcA] >= 0) {
+                            arrLenOf[dst] = arrLenOf[inst.SrcA];
+                        }
+                    } else if (inst.Op == MirOp.Cast &&
+                               inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                        if (hasConstInt[inst.SrcA] &&
+                            MirCfgUtil.CastKeepsIntValue(mod, inst.TypeId, constIntVal[inst.SrcA])) {
+                            hasConstInt[dst] = true;
+                            constIntVal[dst] = constIntVal[inst.SrcA];
+                        }
+                        // A cast never changes an object's element count, so the
+                        // array length and length-of facts carry over unchanged.
+                        if (newArrLen[inst.SrcA] >= 0L) {
+                            newArrLen[dst] = newArrLen[inst.SrcA];
+                        }
+                        if (arrLenOf[inst.SrcA] >= 0) {
+                            arrLenOf[dst] = arrLenOf[inst.SrcA];
+                        }
+                    } else if (inst.Op == MirOp.NewArray &&
+                               inst.SrcA >= 0 && inst.SrcA < nLocals &&
+                               (inst.Flags & MirInstFlags.MultiDimArray()) == 0) {
+                        // A multi-dimensional array records only its FIRST dimension
+                        // here, so it is not an element count and must not be used as
+                        // one (its flat index semantics differ as well).
+                        if (hasConstInt[inst.SrcA] && constIntVal[inst.SrcA] >= 0L &&
+                            MirCfgUtil.LocalIntValueFits(mod, fn, inst.SrcA, constIntVal[inst.SrcA])) {
+                            newArrLen[dst] = constIntVal[inst.SrcA];
+                        }
+                    } else if (inst.Op == MirOp.GetField && (inst.Flags & MirInstFlags.ArrayLength()) != 0 &&
+                               inst.SrcA >= 0 && inst.SrcA < nLocals && defs[inst.SrcA] <= 1) {
+                        arrLenOf[dst] = inst.SrcA;
+                    }
+                }
+            }
+        }
+    }
+
     public static bool TermUsesLocal(MirFunc fn, MirTerm t, int targetLocal) {
         if ((t.Kind == MirTermKind.Branch || t.Kind == MirTermKind.Switch) && t.CondLocal == targetLocal) {
             return true;

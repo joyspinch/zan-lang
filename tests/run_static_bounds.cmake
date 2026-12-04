@@ -1,0 +1,87 @@
+# Compile-time static array bounds diagnostic (S0204 warning / S0205 error).
+#
+#   1. default mode    -> the OOB case warns (S0204) and still compiles
+#   2. --strict-bounds -> the OOB case fails (S0205)
+#   3. default mode    -> the legal near-miss case compiles clean
+#   4. --strict-bounds -> the legal near-miss case still compiles clean
+#
+# The legal case is the false-positive guard: the diagnostic must stay quiet on
+# a narrowing-cast index (`(byte)300` is 44 at runtime), on a non-constant
+# index, on an array handed to a call (MIR cannot tell by-value from ref/out),
+# and on multi-dimensional arrays (their allocation records only the first
+# dimension).
+if(NOT DEFINED ZANC2 OR NOT DEFINED OOB_SRC OR NOT DEFINED OK_SRC OR NOT DEFINED OUT_DIR)
+  message(FATAL_ERROR "ZANC2, OOB_SRC, OK_SRC and OUT_DIR are required")
+endif()
+
+file(MAKE_DIRECTORY "${OUT_DIR}")
+
+function(zanc2_bounds_compile src out_exe strict out_rc_var out_log_var)
+  set(_cmd "${ZANC2}" "${src}" --auto-stdlib -O1 -o "${out_exe}")
+  if(strict)
+    list(APPEND _cmd --strict-bounds)
+  endif()
+  execute_process(
+    COMMAND ${_cmd}
+    WORKING_DIRECTORY "${OUT_DIR}"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE outp ERROR_VARIABLE errp TIMEOUT 300)
+  set(${out_rc_var} "${rc}" PARENT_SCOPE)
+  set(${out_log_var} "${outp}\n${errp}" PARENT_SCOPE)
+endfunction()
+
+# ---- 1. default mode: warn, keep compiling ----
+zanc2_bounds_compile("${OOB_SRC}" "${OUT_DIR}/static_bounds_oob_default.exe" 0 rc log)
+if(NOT "${rc}" STREQUAL "0")
+  message(FATAL_ERROR "default mode must still compile the OOB case (rc=${rc}):\n${log}")
+endif()
+foreach(_expected "index 7 is not in \\[0, 5\\)" "index 5 is not in \\[0, 5\\)"
+                   "index 0 is not in \\[0, 0\\)" "index -1 is not in \\[0, 5\\)"
+                   "index 9 is not in \\[0, 5\\)")
+  if(NOT "${log}" MATCHES "${_expected}")
+    message(FATAL_ERROR "default mode must report '${_expected}' on the OOB case:\n${log}")
+  endif()
+endforeach()
+# Six findings: four plain accesses, one element address (`&five[9]`) and one
+# access on an array whose length is a computed expression (`new int[2 + 3]`).
+string(REGEX MATCHALL "S0204" _hits "${log}")
+list(LENGTH _hits _hit_count)
+if(NOT _hit_count EQUAL 6)
+  message(FATAL_ERROR "expected 6 S0204 diagnostics, got ${_hit_count}:\n${log}")
+endif()
+if(NOT "${log}" MATCHES "S0204")
+  message(FATAL_ERROR "default mode must report S0204 on the OOB case:\n${log}")
+endif()
+if("${log}" MATCHES "S0205")
+  message(FATAL_ERROR "default mode must not report S0205 (that is the --strict-bounds code):\n${log}")
+endif()
+
+# ---- 2. --strict-bounds: the same case is a hard error ----
+zanc2_bounds_compile("${OOB_SRC}" "${OUT_DIR}/static_bounds_oob_strict.exe" 1 rc log)
+if("${rc}" STREQUAL "0")
+  message(FATAL_ERROR "--strict-bounds must fail the OOB case:\n${log}")
+endif()
+if(NOT "${log}" MATCHES "S0205")
+  message(FATAL_ERROR "--strict-bounds must report S0205 on the OOB case:\n${log}")
+endif()
+if("${log}" MATCHES "S0204")
+  message(FATAL_ERROR "--strict-bounds must report S0205, not S0204:\n${log}")
+endif()
+
+# ---- 3 & 4. the legal near-miss case must stay clean in both modes ----
+zanc2_bounds_compile("${OK_SRC}" "${OUT_DIR}/static_bounds_ok_default.exe" 0 rc log)
+if(NOT "${rc}" STREQUAL "0")
+  message(FATAL_ERROR "the legal case must compile in default mode (rc=${rc}):\n${log}")
+endif()
+if("${log}" MATCHES "S0204" OR "${log}" MATCHES "S0205")
+  message(FATAL_ERROR "the legal case must not trigger the static bounds diagnostic:\n${log}")
+endif()
+
+zanc2_bounds_compile("${OK_SRC}" "${OUT_DIR}/static_bounds_ok_strict.exe" 1 rc log)
+if(NOT "${rc}" STREQUAL "0")
+  message(FATAL_ERROR "the legal case must compile under --strict-bounds (rc=${rc}):\n${log}")
+endif()
+if("${log}" MATCHES "S0204" OR "${log}" MATCHES "S0205")
+  message(FATAL_ERROR "the legal case must not trigger the static bounds diagnostic:\n${log}")
+endif()
+
+message(STATUS "static bounds diagnostic contract verified (S0204 warning / S0205 error)")
