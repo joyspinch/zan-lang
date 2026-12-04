@@ -504,9 +504,17 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
   （`FuncHasNullGuardSite`）标记，否则 try 内抛出后调用方没有调用后检查。
 - **暂存对象跨类型复用**：不同类经空接收者写同一偏移会互相看到（与宿主同险），
   ARC 字段写会对上次写入的值做 release——只在 try 外的空访问路径上发生。
-- **`index_addr`（`arr[i].X = v` 的结构元素取址）没有任何运行期界/空检查**
-  （StaticBoundsPass 注释已记），空数组上取址写直接 SIGTRAP/SIGSEGV，
-  `selfhost_wave15_…` 仍红，另立任务。
+- **`index_addr`（`arr[i].X = v`、`ref arr[i]` 的结构元素取址）同口径**：降级在
+  1-D 数组（含 List 的 items）取址上打 `SoftBoundsCheck`（ComputeFuncCanThrow
+  已按该旗标标 can-throw，DCE 不删带旗标的取址）；codegen `TryEmitGuardedIndexAddr`
+  热路径只有 null 测试 + 长度装载 + 一次无符号比较（两条冷边 `!prof` 标冷）+ GEP，
+  冷侧一次调用模块内 `zan_rt_index_addr_soft(isNull)`（复用 `zan_rt_oob_check_throw`：
+  try 内抛 NRE/IndexOutOfRange 返回 null → 跳 unwind；try 外报告并返回暂存对象
+  payload，写落在暂存区）+ phi。元素大于 64 KiB 暂存区时退回硬陷阱。指针/内联数组/
+  span 与内部取址（stackalloc、SIMD、cell）仍是裸 GEP。`case_index_addr_guard` 守住。
+- **null string 接收者**：字符串方法没有接收者守卫，`this` 为 null 直接进运行时；
+  宿主按 `""` 处理。`Contains` 已在未命中路径补 `this == null && value == ""` → true
+  （wave15 的 `ns.Contains("")`）；其余字符串方法靠运行时对 null 返回 -1/false 碰巧同口径。
 - **`a?.B.C` 的 MIR 不短路整条链**（`?.` 只包住紧邻的一级）：链上剩余访问靠软失败
   得到默认值；链里有副作用的实参仍会被求值。守卫上线前它靠 O1 把空指针读优化掉
   "通过"（`arc_null_cond_call_member`）。

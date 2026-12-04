@@ -4057,6 +4057,21 @@ add_test(NAME case_null_receiver_soft
 set_tests_properties(case_null_receiver_soft PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# Struct element places (`arr[i].X = v`, `ref arr[i]`) lower to index_addr:
+# null array / out-of-range index throw inside a try and soft-fail (write to
+# the per-thread scratch) outside one. -g so a leaked builtin exception shows.
+add_test(NAME case_index_addr_guard
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/index_addr_guard.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/index_addr_guard.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/index_addr_guard${_exe_ext}
+    "-DEXTRA_FLAGS=-O2;-g"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_index_addr_guard PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
 add_test(NAME package_install_mvc
   COMMAND ${CMAKE_COMMAND}
     -DZANC=$<TARGET_FILE:zanc>

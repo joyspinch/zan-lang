@@ -45,6 +45,8 @@ public partial class MirCodegen {
     private nint fnNullRecvSoft;
     private nint fnNullRecvSoftTy;
     private nint softScratchGlobal;
+    private nint fnIndexAddrSoft;
+    private nint fnIndexAddrSoftTy;
     private nint mdUnlikelyBranch;
     // Guarded receiver pointer ComputeFieldPtr uses instead of reloading the local.
     private int curRecvOverrideLocal = -1;
@@ -497,5 +499,116 @@ public partial class MirCodegen {
         }
         this.builder.BuildBr(joinBb);
         this.builder.PositionAtEnd(joinBb);
+    }
+
+    /// Module-internal cold `ptr zan_rt_index_addr_soft(i8 isNull)`: raises or
+    /// reports through zan_rt_oob_check_throw (NullReference / IndexOutOfRange
+    /// inside a try, zan_core_guard_oob outside), then returns null when an
+    /// exception is pending, else this thread's soft-fail scratch payload.
+    private nint GetOrCreateIndexAddrSoftFn() {
+        if (this.fnIndexAddrSoft != 0) { return this.fnIndexAddrSoft; }
+        nint oobFn = this.GetOrCreateOobCheckThrowFn();
+        nint savedBb = this.builder.GetInsertBlock();
+        nint ptrTy = this.ctx.PtrType();
+        nint[] parms = new nint[1];
+        parms[0] = this.ctx.Int8Type();
+        this.fnIndexAddrSoftTy = this.ctx.FunctionType(ptrTy, parms, false);
+        nint fn = this.mod.AddFunction("zan_rt_index_addr_soft", this.fnIndexAddrSoftTy);
+        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.fnIndexAddrSoft = fn;
+
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint throwBb = this.mod.AppendBasicBlock(fn, "in.try");
+        nint softBb = this.mod.AppendBasicBlock(fn, "soft");
+        this.builder.PositionAtEnd(entryBb);
+        nint[] oArgs = new nint[1];
+        oArgs[0] = this.mod.GetParam(fn, 0U);
+        this.builder.BuildCall2(this.fnOobCheckThrowTy, oobFn, oArgs, "");
+        nint inTry = this.eh.EmitCheckInTry(this.builder);
+        this.builder.BuildCondBr(inTry, throwBb, softBb);
+        this.builder.PositionAtEnd(throwBb);
+        this.builder.BuildRet(this.ctx.ConstPointerNull(ptrTy));
+        this.builder.PositionAtEnd(softBb);
+        this.builder.BuildRet(this.GetSoftScratchPayload());
+
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+        return fn;
+    }
+
+    /// Element address `&arr[i]` of a 1-D array (struct element places such as
+    /// `arr[i].X = v`, `ref arr[i]`), flagged SoftBoundsCheck by the lowerer.
+    /// A null array or an out-of-range index follows the array soft-fail
+    /// contract: inside a try it throws NullReference / IndexOutOfRange, outside
+    /// one the address is the per-thread scratch payload (writes land there).
+    /// Hot path: null test + length load + one unsigned compare, both cold edges
+    /// weighted unlikely, one GEP; the cold side is one zan_rt_index_addr_soft
+    /// call and a phi. Elements larger than the scratch keep a hard trap.
+    /// Returns false when the plain GEP path must run (after any hard trap).
+    private bool TryEmitGuardedIndexAddr(MirInst inst, int elemTid) {
+        if (this.curLlvmFn == 0 || this.curEhTlsPtr == 0 || this.curNullGuardOff) { return false; }
+        if (inst.SrcA < 0 || inst.SrcA >= this.curFunc.Locals.Count ||
+            inst.SrcB < 0 || inst.SrcB >= this.curFunc.Locals.Count) { return false; }
+        if (this.mir.Types.GetType(this.curFunc.Locals[inst.SrcA].TypeId).Kind != TypeKind.Array) { return false; }
+        if (this.mapper.GetTypeSizeBytes(elemTid) > SoftScratchPayload) {
+            this.EmitBoundsCheck(inst);
+            return false;
+        }
+        nint ptrTy = this.ctx.PtrType();
+        nint i8 = this.ctx.Int8Type();
+        nint arrPtr = this.LoadLocal(inst.SrcA);
+        nint chkBb = this.mod.AppendBasicBlock(this.curLlvmFn, "ia.chk");
+        nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "ia.ok");
+        nint coldBb = this.mod.AppendBasicBlock(this.curLlvmFn, "ia.cold");
+        nint softBb = this.mod.AppendBasicBlock(this.curLlvmFn, "ia.soft");
+        nint joinBb = this.mod.AppendBasicBlock(this.curLlvmFn, "ia.join");
+
+        nint isNull = this.builder.BuildICmp(LlvmIntPredicate.Eq, arrPtr, this.ctx.ConstPointerNull(ptrTy), "ia.null");
+        nint nullFrom = this.builder.GetInsertBlock();
+        this.MarkUnlikelyTrue(this.builder.BuildCondBr(isNull, coldBb, chkBb));
+
+        this.builder.PositionAtEnd(chkBb);
+        nint flatIdx = 0;
+        nint inBounds = this.Emit1DBoundsCheckCond(arrPtr, inst.SrcB, out flatIdx);
+        nint oob = this.builder.BuildNot(inBounds, "ia.oob");
+        nint oobFrom = this.builder.GetInsertBlock();
+        this.MarkUnlikelyTrue(this.builder.BuildCondBr(oob, coldBb, okBb));
+
+        this.builder.PositionAtEnd(okBb);
+        nint elemTy = this.mapper.MapType(elemTid);
+        if (elemTy == this.ctx.VoidType()) { elemTy = i8; }
+        nint[] gIdx = new nint[1];
+        gIdx[0] = flatIdx;
+        nint ePtr = this.builder.BuildInBoundsGep2(elemTy, arrPtr, gIdx, "ia.ep");
+        this.builder.BuildBr(joinBb);
+
+        this.builder.PositionAtEnd(coldBb);
+        nint kind = this.builder.BuildPhi(i8, "ia.isnull");
+        nint[] kVals = new nint[2];
+        nint[] kBbs = new nint[2];
+        kVals[0] = this.ctx.ConstInt(i8, 1UL, false);
+        kBbs[0] = nullFrom;
+        kVals[1] = this.ctx.ConstInt(i8, 0UL, false);
+        kBbs[1] = oobFrom;
+        this.builder.AddIncoming(kind, kVals, kBbs);
+        nint fn = this.GetOrCreateIndexAddrSoftFn();
+        nint[] args = new nint[1];
+        args[0] = kind;
+        nint stand = this.builder.BuildCall2(this.fnIndexAddrSoftTy, fn, args, "ia.stand");
+        nint thrown = this.builder.BuildICmp(LlvmIntPredicate.Eq, stand, this.ctx.ConstPointerNull(ptrTy), "ia.thrown");
+        this.builder.BuildCondBr(thrown, this.GetActiveUnwindLlvmBb(), softBb);
+        this.builder.PositionAtEnd(softBb);
+        this.builder.BuildBr(joinBb);
+
+        this.builder.PositionAtEnd(joinBb);
+        nint phi = this.builder.BuildPhi(ptrTy, "ia.addr");
+        nint[] vals = new nint[2];
+        nint[] bbs = new nint[2];
+        vals[0] = ePtr;
+        bbs[0] = okBb;
+        vals[1] = stand;
+        bbs[1] = softBb;
+        this.builder.AddIncoming(phi, vals, bbs);
+        this.StoreLocalRaw(inst.DstLocal, phi, inst.TypeId);
+        return true;
     }
 }
