@@ -19,11 +19,6 @@ public partial class MirCodegen {
     private bool[] curBlockIsTryTarget;
     private List<int> curActiveUnwindSlots;
     private List<int> curActiveUnwindBbs;
-    // Per-function cache of cold null-reference throw blocks, keyed by
-    // (message, active unwind target).  A throw block depends on nothing else,
-    // so every field-access null check with the same key branches to one block
-    // instead of building its own allocation + vtable/message stores + throw.
-    private Dictionary<string, nint> curNreBlocks;
 
     private void ResetEhCodegenState() {
         this.funcCanThrow = new bool[0];
@@ -96,6 +91,9 @@ public partial class MirCodegen {
     private void ComputeFuncCanThrow() {
         int n = this.mir != null && this.mir.Funcs != null ? this.mir.Funcs.Count : 0;
         this.funcCanThrow = new bool[n];
+        this.nullFactsNonNull = new bool[n][];
+        this.nullFactsCopySrc = new int[n][];
+        this.nullFactsAddrTaken = new bool[n][];
 
         for (int f = 0; f < n; f = f + 1) {
             MirFunc fn = this.mir.Funcs[f];
@@ -130,6 +128,9 @@ public partial class MirCodegen {
                         }
                     }
                 }
+            }
+            if (!direct && this.FuncHasNullGuardSite(f, fn)) {
+                direct = true;
             }
             this.funcCanThrow[f] = direct;
         }
@@ -330,6 +331,28 @@ public partial class MirCodegen {
         }
         nint unwindBb = this.GetActiveUnwindLlvmBb();
         this.eh.EmitPendingCheck(this.builder, this.curEhTlsPtr, this.curLlvmFn, unwindBb);
+    }
+
+    // Records a freshly allocated (owned, rc 1) exception as pending and drops
+    // the allocation reference: zan_eh_pending_set retains it for CurrentExc,
+    // so keeping ours would leak one object per caught builtin exception.
+    private void EmitSetPendingOwned(nint excPtr) {
+        this.eh.EmitSetPending(this.builder, excPtr);
+        nint relTy = 0;
+        nint relFn = this.rt.GetArcRelease(out relTy);
+        nint[] rArgs = new nint[1];
+        rArgs[0] = excPtr;
+        this.builder.BuildCall2(relTy, relFn, rArgs, "");
+    }
+
+    // Throws a freshly allocated builtin exception (see EmitSetPendingOwned).
+    private void EmitThrowOwnedToActive(nint excPtr) {
+        if (this.curEhTlsPtr == 0 || this.curLlvmFn == 0) {
+            this.eh.EmitPanicUnhandled(this.builder, excPtr);
+            return;
+        }
+        this.EmitSetPendingOwned(excPtr);
+        this.builder.BuildBr(this.GetActiveUnwindLlvmBb());
     }
 
     // Emits a throw: records excPtr in CoreEhTls and branches directly to active unwindBb / eh.prop

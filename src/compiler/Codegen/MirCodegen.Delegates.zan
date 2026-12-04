@@ -56,6 +56,10 @@ public partial class MirCodegen {
         this.fnDivZeroCheckThrowTy = 0;
         this.fnFp2IntOvfCheckThrow = 0;
         this.fnFp2IntOvfCheckThrowTy = 0;
+        this.fnNullRecvSoft = 0;
+        this.fnNullRecvSoftTy = 0;
+        this.softScratchGlobal = 0;
+        this.mdUnlikelyBranch = 0;
         this.mainArgcGlobal = 0;
         this.mainArgvGlobal = 0;
     }
@@ -563,6 +567,13 @@ public partial class MirCodegen {
     }
 
     private nint AllocNamedBuiltinException(string fullName, string message) {
+        nint msgVal = message != null ? this.mapper.EmitStringLiteralPtr(this.builder, message) : 0;
+        return this.AllocNamedBuiltinExceptionMsg(fullName, msgVal);
+    }
+
+    /// Allocates a builtin exception object; <paramref name="msgVal"/> is a string
+    /// value (0 = leave Message empty).
+    private nint AllocNamedBuiltinExceptionMsg(string fullName, nint msgVal) {
         int symId = 0;
         int excBaseSym = 0;
         if (this.mir != null && this.mir.Symbols != null && this.mir.Interner != null) {
@@ -587,33 +598,36 @@ public partial class MirCodegen {
         aArgs[1] = this.ctx.ConstInt(this.ctx.Int32Type(), (ulong)siteId, false);
         aArgs[2] = this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false);
         nint excPtr = this.builder.BuildCall2(allocTy, allocFn, aArgs, "rt.exc");
-        if (symId > 0 && this.vtables != null) {
+        // Same layout as NewObj: a vptr only when the class reserves bytes 0..7
+        // for it; otherwise RTTI goes through the ARC header site id and
+        // `Message` sits at its own field offset (usually 0).
+        if (symId > 0 && this.vtables != null && this.vtables.HasVptrAtZero(symId)) {
             nint vt = this.vtables.GetClassVTableGlobal(symId);
             if (vt != 0) {
                 this.builder.BuildStore(vt, excPtr);
             }
         }
-        if (message != null && payloadSize >= 16) {
-            int msgOff = 8;
+        if (msgVal != 0) {
+            int msgOff = -1;
             if (excBaseSym > 0 && this.mir.Symbols != null && this.mir.Interner != null) {
                 int msgSym = this.mir.Symbols.LookupMember(excBaseSym, this.mir.Interner.Intern("Message"));
                 if (msgSym > 0) {
                     int off = this.mapper.GetFieldByteOffset(msgSym, 0);
-                    if (off >= 8 && off + 8 <= payloadSize) { msgOff = off; }
+                    if (off >= 0 && off + 8 <= payloadSize) { msgOff = off; }
                 }
             }
-            nint msgLit = this.mapper.EmitStringLiteralPtr(this.builder, message);
+            if (msgOff < 0) { return excPtr; }
             nint[] idx = new nint[1];
             idx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)msgOff, false);
             nint msgPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), excPtr, idx, "exc.msg.ptr");
-            this.builder.BuildStore(msgLit, msgPtr);
+            this.builder.BuildStore(msgVal, msgPtr);
         }
         return excPtr;
     }
 
     private void EmitThrowNamedBuiltinException(string fullName, string message) {
         nint excPtr = this.AllocNamedBuiltinException(fullName, message);
-        this.eh.EmitSetPending(this.builder, excPtr);
+        this.EmitSetPendingOwned(excPtr);
         this.builder.BuildRetVoid();
     }
 

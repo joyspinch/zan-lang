@@ -4029,6 +4029,34 @@ add_test(NAME case_codegen_units_split
 set_tests_properties(case_codegen_units_split PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# Null receivers: field read/write/address and direct/virtual/interface calls
+# throw NullReferenceException inside a try (guard) and soft-fail outside one
+# (soft: continue against the per-thread scratch object) at every -O level.
+# guard builds with -g so a leaked builtin exception shows up as a leak report.
+add_test(NAME case_null_receiver_guard
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/null_receiver_guard.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/null_receiver_guard.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/null_receiver_guard${_exe_ext}
+    "-DEXTRA_FLAGS=-g"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_null_receiver_guard PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
+add_test(NAME case_null_receiver_soft
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/null_receiver_soft.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/null_receiver_soft.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/null_receiver_soft${_exe_ext}
+    "-DEXTRA_FLAGS=-O2"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_null_receiver_soft PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
 add_test(NAME package_install_mvc
   COMMAND ${CMAKE_COMMAND}
     -DZANC=$<TARGET_FILE:zanc>

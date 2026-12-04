@@ -466,3 +466,54 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
   `public H State = new H();` 都多一个引用。
 - 归因法：weak 字段观察释放点 + 宿主/旧 gen1 对照（gen1_rN）——每案先判
   "本轮引入 / 存量 / 宿主同红"再动手。
+
+## zanc2 空接收者：try 内抛 NRE、try 外软失败（2026-12-04 macOS 验证）
+
+- **契约与宿主、除零/越界同口径**（`null_receiver_store_soft`、
+  `this_nonnull_and_op_call_null`、`local_guard_reuse_contract` 等 golden 是规范）：
+  try 内（TryDepth > 0）抛 `System.NullReferenceException`（消息
+  `null reference: receiver 'x' is null`，临时量沿唯一拷贝源找回变量名）；try 外
+  对**每线程暂存对象**继续跑——模块内 thread_local `zan_soft_scratch`（64 KiB、
+  零初始化、不朽、永不释放）：字段读/写/取址落在它上面（写入对之后经任何空接收者的读可见，
+  `nullBox.Outer.Inner.Value = 31` 再读得 31），普通非抽象类接收者的调用以它为
+  `this` 照常执行（头部写入静态类 site id，vptr 布局的类另写 vptr，虚派发可用），
+  接口/泛型/抽象接收者的调用跳过、结果 0/null；接收者变量本身仍是 null。
+  `ZAN_RT_HARD` 严格模式经 `zan_core_guard_oob(2)` 报告并 exit 70。守卫在
+  `MirCodegen.NullGuard.zan`，字段偏移超出暂存区时退化为跳过。旧实现只在函数**恰好**已是
+  can-throw 时才守字段读且无条件抛出，其余全是裸指针：读写 SIGSEGV、非虚调用拿
+  null `this` 照跑方法、O2 下 UB 被优化成"读到 0 继续"。
+- **先试过"总是抛"再退回**：一律抛出可以做块内消重、共享冷块，但违背上面的
+  golden（十余个 conformance 用例按软失败写）。软失败继续执行，所以**守过一次
+  不等于后面非空**，不能按块消重。仍可免检的只有：实例方法的 `this`（调用点已守，
+  软失败时传入的是暂存对象，`this` 永不为 null）与所有定义都是 NewObj/NewArray/串常量/闭包或其拷贝的局部；
+  被取址的局部（AddrOfLocal、ref 实参、间接调用实参）一律不免检。
+- **性能形状（实测：编译器自编译 `--codegen-units 1`，无守卫 15.7 s / 3.71 MB）**：
+  每个点只剩 `icmp null` + 带 `!prof 1:1048575` 的条件跳 + 冷侧**一次**调用模块内
+  `zan_rt_null_recv_soft(msg, header, vt)`（try 内建 NRE 并返回 null → 跳 unwind；
+  try 外报告、盖头、返回暂存对象）+ phi 合流，同块内同一未取址局部复用 phi。
+  终版 18.9 s / 4.59 MB（约 +20%）。反例：冷侧内联盖头/取 TLS 地址 22 s / 4.98 MB；
+  热路径上 select + TLS 地址（Mach-O 上 TLS 取址是一次 `__tlv_get_addr` 调用）
+  21.8 s / 5.0 MB；总是抛约 17.2 s。剩余开销是软失败合流点本身
+  （irgen-contracts #35），根治要像宿主那样做 guard-versioning 的 LLVM pass。
+- **内建异常要交出分配引用**：`zan_eh_pending_set` 会 retain 进 CurrentExc，
+  编译器生成的 DivideByZero/Overflow/InvalidCast/NRE 若只 set 不 release，每次被
+  catch 都漏一个对象（`-g` 下泄漏报告可见，`case_null_receiver_guard` 以 `-g`
+  构建守住）。用 `EmitSetPendingOwned` / `EmitThrowOwnedToActive`；用户 `throw`
+  与 async 故障是借用，仍走 `EmitThrowToActive`。
+- **有守卫点的函数必须进 can-throw**：`ComputeFuncCanThrow` 用与降级同一谓词
+  （`FuncHasNullGuardSite`）标记，否则 try 内抛出后调用方没有调用后检查。
+- **暂存对象跨类型复用**：不同类经空接收者写同一偏移会互相看到（与宿主同险），
+  ARC 字段写会对上次写入的值做 release——只在 try 外的空访问路径上发生。
+- **`index_addr`（`arr[i].X = v` 的结构元素取址）没有任何运行期界/空检查**
+  （StaticBoundsPass 注释已记），空数组上取址写直接 SIGTRAP/SIGSEGV，
+  `selfhost_wave15_…` 仍红，另立任务。
+- **`a?.B.C` 的 MIR 不短路整条链**（`?.` 只包住紧邻的一级）：链上剩余访问靠软失败
+  得到默认值；链里有副作用的实参仍会被求值。守卫上线前它靠 O1 把空指针读优化掉
+  "通过"（`arc_null_cond_call_member`）。
+- **内建异常对象没有载荷内 vptr**：类对象经 ARC 头 site id 找 vtable，仅
+  `HasVptrAtZero` 的类在 0 号槽放 vptr（与 NewObj 同规则）。`AllocNamedBuiltinException`
+  曾无条件把 vtable 写进 0 号槽、消息写进 8 号槽——盖掉 `Message`、写进
+  `InnerException`，`catch (DivideByZeroException e)` 的 `e.Message` 是乱码。
+  未处理异常报告同理：类对象的 `Message` 读载荷 0 号槽；RTTI 被裁掉的类对象也按
+  类对象读；只有 `zan_eh_alloc_exception` 的旧记录（site == ExcSiteId）才读
+  `ExcMsgOff`/code。
