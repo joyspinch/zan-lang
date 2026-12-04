@@ -40,7 +40,14 @@ def collect() -> list[str]:
     for sub in SUBDIRS:
         for path in sorted((SRC / "compiler" / sub).glob("*.zan")):
             entries.append(str(path.relative_to(SRC).with_suffix("")).replace("\\", "/"))
-    return sorted(entries)
+    # Sort by the path WITH the .zan suffix, i.e. exactly what the CMake
+    # list(SORT) over the glob sees.  Sorting the suffix-stripped names
+    # differs: "X" is a prefix of "X.Y", so the stripped order puts "X" first
+    # while the suffixed order puts "X.Y" first ('.' < 'z' at the differing
+    # byte).  The two orders disagree from the first such name on, and a
+    # different source order shifts symbol IDs and literal indices -- which
+    # makes the byte-level fixed-point comparison compare different inputs.
+    return sorted(entries, key=lambda e: e + ".zan")
 
 
 def render(entries: list[str]) -> str:
