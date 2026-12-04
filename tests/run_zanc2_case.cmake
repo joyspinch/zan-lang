@@ -31,7 +31,14 @@ endif()
 execute_process(COMMAND "${OUT_EXE}"
   WORKING_DIRECTORY "${_out_dir}"
   RESULT_VARIABLE rc OUTPUT_VARIABLE actual ERROR_VARIABLE errp TIMEOUT 120)
-if(NOT rc EQUAL 0)
+# Optional -DEXPECT_RC=<n>: the program must exit with <n>, and stderr is
+# appended to stdout before comparing (unhandled-exception reports).
+if(DEFINED EXPECT_RC)
+  if(NOT rc EQUAL EXPECT_RC)
+    message(FATAL_ERROR "${OUT_EXE} exited with ${rc}, expected ${EXPECT_RC}:\n${actual}\n${errp}")
+  endif()
+  set(actual "${actual}${errp}")
+elseif(NOT rc EQUAL 0)
   message(FATAL_ERROR "${OUT_EXE} exited with ${rc}:\n${actual}\n${errp}")
 endif()
 

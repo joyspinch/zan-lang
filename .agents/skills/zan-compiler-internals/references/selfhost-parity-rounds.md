@@ -594,3 +594,31 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
   用 zanc2 跑会报 "factory: null"，不是控件问题。
 - 输入是保留式视觉树路由：立即模式 `RenderTree(app)` 不再让控件可被命中，注入事件的
   用例必须 `app.SetRootControl(ctrl)`（App 级 HitTest 为 null 即此因）。
+
+## 可变参 libc extern 必须声明 Variadic（2026-12-04）
+
+- **症状**：zanc2 扫描里 112 个网络/异步用例超时（rc=142），26 个 ZanDB 用例报
+  "store is locked or its lock file cannot be opened"，锁文件权限是 `---------x` 之类的随机值。
+- **根因**：`open/openat/fcntl/ioctl/shm_open/sem_open/prctl/syscall` 在 C 里是可变参。
+  Apple arm64 的可变参走栈、固定参走寄存器；运行时把它们声明成固定 3 参 extern，
+  `open` 读到栈上垃圾 mode（锁文件建成不可读，Unlock 后再 TryLock 失败），
+  `fcntl(F_SETFL, O_NONBLOCK)` 读到垃圾 flags（socket 仍阻塞，回环收发卡死）。
+  Linux/x86 上可变参与固定参 ABI 相同，所以只在 Mac 上炸。
+- **修法**：`[DllImport("crt", EntryPoint = "open", Variadic = true)]`，签名只写固定参
+  （open 2、openat 3、fcntl 2、ioctl 2、prctl/syscall 1），调用点照旧多传实参——
+  检查器接受、codegen 把超出部分按可变参传。新增可变参 C 函数一律照此声明。
+  修复后 112 个超时剩 4。`case_variadic_libc_extern` 守住。
+- 修复前建坏的 `.lock` 会一直失败：清 `find . -name '*.lock' -not -perm -0600`。
+
+## 顶层未处理异常打印乱码
+
+- `EhPanicUnhandledVt` 认定类异常的 Message 在 `[+0]`，但多态类（Exception 都是）
+  `[+0]` 是 vptr，Message 在 `[+8]`——打印出 vptr 字节。修法：`[+0] == vt` 时取 `[+8]`。
+  乱码会掩盖所有 rc=1 用例的真实原因，分诊前先修它。`case_unhandled_exception_message`
+  守住（`run_zanc2_case.cmake` 新增 `-DEXPECT_RC=<n>`：校验退出码并把 stderr 并入比对）。
+
+## zanc2 没有迭代器（yield）
+
+- 解析器认 `yield return/break`，但 Sema/MIR 没有任何处理：`IEnumerable<T>` 迭代器方法
+  静默编成空序列（foreach 零次）。Stage0 有急切 List 改写与惰性状态机类合成
+  （`parser_type_decl.c` `iter_desugar_method`）。仓内只有 3 个用例用到。

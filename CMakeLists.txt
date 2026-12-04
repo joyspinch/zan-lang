@@ -4129,6 +4129,33 @@ add_test(NAME case_extern_cstr_return
 set_tests_properties(case_extern_cstr_return PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# Unhandled-exception report prints Message from the right field (vptr at [+0]).
+add_test(NAME case_unhandled_exception_message
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/unhandled_exception_message.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/unhandled_exception_message.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/unhandled_exception_message${_exe_ext}
+    -DEXPECT_RC=1
+    "-DEXTRA_FLAGS=-O1"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_unhandled_exception_message PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
+# Variadic libc externs (open/fcntl) must use the variadic call ABI (Apple arm64).
+add_test(NAME case_variadic_libc_extern
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/variadic_libc_extern.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/variadic_libc_extern.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/variadic_libc_extern${_exe_ext}
+    "-DEXTRA_FLAGS=-O1"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_variadic_libc_extern PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
 # String ==/!= null-as-empty parity with Stage0 (ops_binary.c emit_str_nonnull):
 # two string values compare null as ""; a `null` literal operand stays an identity test.
 add_test(NAME case_str_value_eq_null
