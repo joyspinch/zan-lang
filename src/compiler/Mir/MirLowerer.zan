@@ -21,6 +21,16 @@ public partial class MirLowerer {
     private int curOwnerTypeSymId;
     private int curOwnerGenericTypeId;
     private int curCatchExLocal;
+    // Scope depth at which the innermost enclosing catch clause body starts, or -1
+    // while the lowering position is not inside a catch body. An exception that
+    // propagates out of a catch body leaves that body's region (the body block and
+    // the catch clause scope the caught exception is registered in), so the
+    // propagation paths release every scope from this depth upwards.
+    private int curCatchEntryDepth;
+    // Function the entry depth above belongs to. A nested function (lambda body)
+    // lowers with its own local index space and its own scope stack, so a depth
+    // recorded for an outer function must never drive cleanup inside it.
+    private MirFunc curCatchEntryFunc;
     private int curEnvLocal;
     private int curThisCaptureOffset;
     private bool curChecked;
@@ -73,6 +83,8 @@ public partial class MirLowerer {
         this.curOwnerTypeSymId = 0;
         this.curOwnerGenericTypeId = 0;
         this.curCatchExLocal = -1;
+        this.curCatchEntryDepth = -1;
+        this.curCatchEntryFunc = null;
         this.curEnvLocal = -1;
         this.curThisCaptureOffset = -1;
         this.curTpSyms = null;
@@ -220,6 +232,8 @@ public partial class MirLowerer {
         this.curTpArgs = entry.TpArgs;
         this.curThisLocal = -1;
         this.curCatchExLocal = -1;
+        this.curCatchEntryDepth = -1;
+        this.curCatchEntryFunc = null;
         this.curEnvLocal = -1;
         this.curThisCaptureOffset = -1;
         this.curCaptureOffsets.Clear();
@@ -517,6 +531,31 @@ public partial class MirLowerer {
             int lockHandle = d < this.scopeLockHandles.Count ? this.scopeLockHandles[d] : -1;
             this.EmitScopeCleanup(this.scopes[d], lockHandle, skipLocal, span);
         }
+    }
+
+    // Releases the scopes that an exception leaving a catch clause body owns: the
+    // body block itself and the catch clause scope the caught exception is registered
+    // in. `LowerThrowStmt` cannot cover them because its target depth is the innermost
+    // unwind frame's scope depth, and any frame nested inside the catch body (a nested
+    // try, for instance) shadows the catch scopes from it. Only the region the
+    // exception really leaves is released, so a finally that still uses those locals
+    // keeps seeing them (this runs after the finally of this region completed).
+    private void EmitCatchExitCleanup(int skipLocal, SourceSpan span) {
+        if (this.curCatchEntryDepth < 0) { return; }
+        // A nested function has its own scope stack: never apply an outer function's
+        // recorded depth to it.
+        if (this.curCatchEntryFunc != this.curFunc) { return; }
+        // Only the propagation that really leaves the catch clause body releases what
+        // that body owns. While a frame opened inside the body (a nested try, say) still
+        // sits between this point and the clause, the exception has not left it yet: an
+        // outer propagation path does the release, and doing it here as well would run
+        // the same release twice on one path (an over-release, not just a leak).
+        int outerDepth = this.unwindStack.Count > 0 ? this.unwindStack[this.unwindStack.Count - 1].ScopeDepth : -1;
+        if (outerDepth > this.curCatchEntryDepth) { return; }
+        int depth = this.curCatchEntryDepth;
+        if (depth > this.scopes.Count) { depth = this.scopes.Count; }
+        if (depth >= this.scopes.Count) { return; }
+        this.EmitCleanupToDepth(depth, skipLocal, span);
     }
 
     private void PopScopeWithCleanup(SourceSpan span) {
@@ -1656,6 +1695,13 @@ public partial class MirLowerer {
 
             this.SwitchToBlock(catchBodyBB);
             int catchScopeDepth = this.scopes.Count;
+            // The catch body below opens its own region: remember where it starts so
+            // that an exception propagating out of it (through a nested try frame that
+            // would otherwise mask this depth) still releases what the region owns.
+            int savedCatchEntryDepth = this.curCatchEntryDepth;
+            MirFunc savedCatchEntryFunc = this.curCatchEntryFunc;
+            this.curCatchEntryDepth = catchScopeDepth;
+            this.curCatchEntryFunc = this.curFunc;
             this.PushScope();
             int catchKeep = -1;
             if (cc.NameId > 0 && ccSymId > 0) {
@@ -1681,6 +1727,8 @@ public partial class MirLowerer {
             }
             this.PopScopeWithCleanup(cc.Span);
             this.curCatchExLocal = exLocal;
+            this.curCatchEntryDepth = savedCatchEntryDepth;
+            this.curCatchEntryFunc = savedCatchEntryFunc;
             if (!this.IsCurTerminated()) {
                 if (catchFinSlot >= 0) {
                     this.Emit(MirInst.MakeEhPop(catchFinSlot, cc.Span));
@@ -1725,6 +1773,12 @@ public partial class MirLowerer {
                 }
                 this.DropPendingExceptionKeeps(keepMark);
                 this.ReleasePendingExceptionKeeps(false, -1, n.Span);
+                // The exception is leaving this region for good: whatever a catch body
+                // we are nested in owns is dead now, so release it here. Doing it at the
+                // throw site instead is not enough -- the innermost unwind frame only
+                // covers the scopes opened inside it, which is exactly what masked the
+                // enclosing catch scopes and leaked them.
+                this.EmitCatchExitCleanup(exLocal, n.Span);
                 this.Terminate(MirTerm.MakeThrow(exLocal, n.Span));
             }
         }
@@ -1748,6 +1802,10 @@ public partial class MirLowerer {
                 this.Emit(MirInst.MakeArcOp(MirOp.Release, newExLocal, this.Sema.Types.TypeObject, n.Span));
                 this.DropPendingExceptionKeeps(keepMark);
                 this.ReleasePendingExceptionKeeps(false, -1, n.Span);
+                // Leaving the catch clause body the new exception was raised in: release
+                // what that body (and the catch scope holding the previous exception)
+                // owns before propagating. See the unmatched re-throw path above.
+                this.EmitCatchExitCleanup(newExLocal, n.Span);
                 this.Terminate(MirTerm.MakeThrow(newExLocal, n.Span));
             }
         }
