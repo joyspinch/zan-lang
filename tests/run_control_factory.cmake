@@ -6,7 +6,7 @@ file(TO_CMAKE_PATH "${ROOT}" ROOT)
 # Legacy bootstrap files and Html.Standard must stay deleted.
 foreach(legacy IN ITEMS
     "${ROOT}/packages/Zan.Gui/src/Gui/Core/Control/ControlBootstrap.zan"
-    "${ROOT}/packages/Zan.Gui/src/Gui/Markup/Html/Html.Standard.zan")
+    "${ROOT}/packages/Zan.Gui.Markup/src/Gui/Markup/Html/Html.Standard.zan")
   if(EXISTS "${legacy}")
     message(FATAL_ERROR "Legacy bootstrap artifact still exists: ${legacy}")
   endif()

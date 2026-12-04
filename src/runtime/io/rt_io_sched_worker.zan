@@ -588,12 +588,72 @@ static partial class IoSched {
     }
 
     static void PoolEnsure() {
+        if (Atomic.Load(ref s_driveMode, MemoryOrder.Acquire) != 0) {
+            // 确定性驱动模式：后台池由测试驱动函数取而代之。
+            return;
+        }
         if (Atomic.Load(ref s_poolLive, MemoryOrder.SeqCst) != 0 ||
             Atomic.Load(ref s_poolFg, MemoryOrder.SeqCst) != 0)
             return;
         if (Atomic.CompareExchange(ref s_poolLive, 0, 1, MemoryOrder.AcqRel, MemoryOrder.Acquire) == 0) {
             PoolStartBackground();
         }
+    }
+
+    // ---- S18 单线程确定性驱动（B-ID239(6)）----
+
+    // 进入确定性驱动：只保留 1 个 worker、不起任何后台线程，调度顺序完全由
+    // 驱动方的调用序列决定（配合虚拟时钟可重放）。返回 1 = 已进入。
+    [Export("zan_co_drive_init")]
+    public static int CoDriveInit() {
+        if (Atomic.Load(ref s_poolLive, MemoryOrder.SeqCst) != 0 ||
+            Atomic.Load(ref s_poolFg, MemoryOrder.SeqCst) != 0) {
+            return 0; // 已有活跃池，拒绝切换（避免与真实 worker 竞争）
+        }
+        if (Atomic.CompareExchange(ref s_driveMode, 0, 1, MemoryOrder.AcqRel, MemoryOrder.Acquire) != 0) {
+            return 1;
+        }
+        CoSchedInit();
+        s_coWorkers = 1;
+        IoReactor.IoInit();
+        if (IoReactor.s_shardsLive == 0) {
+            IoReactor.ShardsStart(1);
+            IoReactor.s_shardsLive = 1;
+        }
+        return 1;
+    }
+
+    // 在调用线程上替调度器跑至多 maxSteps 个协程步（含定时器派发）。
+    // 返回实际执行的步数；0 = 当前没有可运行的协程（交由驱动方推进虚拟时钟）。
+    [Export("zan_co_drive")]
+    public static int CoDrive(int maxSteps) {
+        if (maxSteps <= 0 || Atomic.Load(ref s_driveMode, MemoryOrder.Acquire) == 0) return 0;
+        nint w = WorkerAt(0);
+        SetCoSelf(w);
+        int steps = 0;
+        for (int i = 0; i < maxSteps; i++) {
+            if (IoPlat.TimerPending() > 0) PumpTimers();
+            nint frame = (nint)0;
+            nint step = (nint)0;
+            if (!CoNextTask(w, ref frame, ref step)) {
+                SetCoSelf((nint)0);
+                return steps;
+            }
+            SearchEnd(w, true);
+            CoRun(w, frame, step);
+            steps++;
+        }
+        SetCoSelf((nint)0);
+        return steps;
+    }
+
+    // 退出确定性驱动模式（测试收尾用）。
+    [Export("zan_co_drive_fini")]
+    public static void CoDriveFini() {
+        Atomic.Store(ref s_driveMode, 0, MemoryOrder.Release);
+        Atomic.Store(ref s_coStop, 1, MemoryOrder.Release);
+        for (int i = 0; i < s_coWorkers; i++) WakeShard(WorkerShard(i));
+        SetCoSelf((nint)0);
     }
 
     [Export("zan_co_sched_run")]

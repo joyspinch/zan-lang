@@ -21,8 +21,8 @@
 cmake_policy(SET CMP0007 NEW)
 
 set(_budget
-  "packages/Zan.Gui/src/Gui/Styling/Style/Style.Defaults.zan=15"
-  "packages/Zan.Gui/src/Gui/Styling/Theme.zan=15"
+  "packages/Zan.Gui/src/Gui/Core/Styling/Style/Style.Defaults.zan=15"
+  "packages/Zan.Gui/src/Gui/Core/Styling/Theme.zan=15"
   "packages/Zan.Gui.Testing/src/Gui/Testing/UiDriver.zan=5"
   "packages/Zan.Gui.Charts/src/Gui/Component/Chart/Models/ResolvedSeries.zan=1"
 )
@@ -56,7 +56,7 @@ foreach(_f ${_sources})
   math(EXPR _total "${_total} + ${_n}")
   get_filename_component(_dir "${_rel}" DIRECTORY)
   list(APPEND _dir_names "${_dir}")
-  if(_rel MATCHES "^packages/Zan.Gui/src/Gui/Widget/")
+  if(_rel MATCHES "^packages/Zan.Gui/src/Gui/Widgets/")
     math(EXPR _widget_total "${_widget_total} + ${_n}")
   endif()
   set(_allowed 0)

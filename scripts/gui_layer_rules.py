@@ -54,16 +54,13 @@ CATEGORY_DESC = {
 # 同级之间允许互相引用；Testing 是旁路层：它可以依赖任何层，任何层都不得依赖它。
 LAYER_LEVELS = {
     "Gui": 0,
-    "Backend": 1,
-    "Rendering": 2, "Text": 2, "Media": 2,
-    "Styling": 3, "Layout": 3,
-    "Core": 4, "Diagnostics": 4,
-    "Binding": 5, "Animation": 5,
-    "Widget": 6,
-    "Component": 7, "Theme": 7, "Http": 7, "Barcode": 7,
-    "Markup": 8,
-    "Forms": 9,
-    "Navigation": 10,
+    "Math": 0,
+    "Platform": 1,
+    "Graphics": 2,
+    "Core/Styling": 3, "Core/Layout": 3,
+    "Core": 4, "Core/Diagnostics": 4,
+    "Core/Binding": 5, "Core/Animation": 5,
+    "Widgets": 6,
 }
 TESTING = "Testing"
 EXTERNAL = "External"
@@ -84,7 +81,7 @@ LEGACY_ATTR_RE = re.compile(r"\b(data-(?:dock|fx|fy|fw|fh|span))\s*=")
 # 静态可变字段（B-ID171 ④）：static 修饰、无 const/readonly 的字段声明。
 # 判定在 strip_code 后逐行做：行尾分号收尾、行内无括号（方法/属性/事件不命中）、
 # 无 `=>`（表达式体成员），`static` 为独立 token。只对 Core/Widget/Component 层计数。
-STATIC_FIELD_LAYERS = ("Core", "Widget", "Component")
+STATIC_FIELD_LAYERS = ("Core", "Widgets")
 
 
 def count_static_mutable_fields(code: str) -> int:
@@ -222,9 +219,14 @@ def gui_layer_of(rel: str) -> Optional[str]:
     if not rel.startswith(GUI_ROOT) or not rel.endswith(".zan"):
         return None
     rest = rel[len(GUI_ROOT):]
-    seg = rest.split("/", 1)[0] if "/" in rest else ""
+    parts = rest.split("/")
+    seg = parts[0] if len(parts) > 1 else ""
     if seg == "":
         return "Gui"
+    if seg == "Core" and len(parts) > 2:
+        sub = "Core/" + parts[1]
+        if sub in LAYER_LEVELS:
+            return sub
     if seg == TESTING or seg in LAYER_LEVELS:
         return seg
     return None
@@ -340,7 +342,7 @@ def file_metrics(rel: str, text: str, table: Optional[TypeTable]) -> Dict[str, C
 
     if layer is None:
         return metrics
-    if layer in ("Widget", "Component"):
+    if layer in ("Widgets",):
         count = len(RENDER_ENTRY_RE.findall(code))
         if count:
             metrics["render_entry"]["Render(App"] += count

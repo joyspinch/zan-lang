@@ -32,11 +32,11 @@ file(GLOB_RECURSE _sources "${ROOT}/packages/Zan.Gui*/src/Gui/*.zan")
 set(_fail "")
 foreach(_f ${_sources})
   file(RELATIVE_PATH _rel "${ROOT}" "${_f}")
-  if(_rel STREQUAL "packages/Zan.Gui/src/Gui/Styling/Theme.zan"
-     OR _rel STREQUAL "packages/Zan.Gui/src/Gui/Styling/Style/Style.zan"
-     OR _rel STREQUAL "packages/Zan.Gui/src/Gui/Styling/Style/Style.Defaults.zan"
-     OR _rel STREQUAL "packages/Zan.Gui/src/Gui/Styling/StyleBox/StyleBox.zan"
-     OR _rel STREQUAL "packages/Zan.Gui/src/Gui/Rendering/Fx.zan")
+  if(_rel STREQUAL "packages/Zan.Gui/src/Gui/Core/Styling/Theme.zan"
+     OR _rel STREQUAL "packages/Zan.Gui/src/Gui/Core/Styling/Style/Style.zan"
+     OR _rel STREQUAL "packages/Zan.Gui/src/Gui/Core/Styling/Style/Style.Defaults.zan"
+     OR _rel STREQUAL "packages/Zan.Gui/src/Gui/Core/Styling/StyleBox/StyleBox.zan"
+     OR _rel STREQUAL "packages/Zan.Gui/src/Gui/Graphics/Fx.zan")
     continue()
   endif()
   file(STRINGS "${_f}" _lines ENCODING UTF-8)

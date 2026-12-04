@@ -14,6 +14,7 @@ param(
   [Parameter(Mandatory=$true)][string]$Zanc,
   [Parameter(Mandatory=$true)][string]$Stdlib,
   [Parameter(Mandatory=$true)][string]$OutDir,
+  [string]$Packages,
   [string]$RepomapSrc,
   [string]$GallerySrc,
   [string]$WorkDir
@@ -22,6 +23,7 @@ param(
 # A compiler warning on stderr must not abort generation; only exit codes decide.
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $PSScriptRoot
+if (-not $Packages)   { $Packages   = Join-Path $root 'packages' }
 if (-not $RepomapSrc) { $RepomapSrc = Join-Path $root 'tools\repomap\RepoMap.zan' }
 if (-not $GallerySrc) { $GallerySrc = Join-Path $root 'tools\mcp_server\gallery.json' }
 $genKnowledgeSources = @(
@@ -33,23 +35,36 @@ $genKnowledgeSources = @(
 # Everything past a Push-Location must be an absolute path.
 $Zanc   = (Resolve-Path $Zanc).Path
 $Stdlib = (Resolve-Path $Stdlib).Path
+if (Test-Path $Packages) { $Packages = (Resolve-Path $Packages).Path } else { $Packages = '' }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $OutDir = (Resolve-Path $OutDir).Path
 $toolDir = Split-Path -Parent $Zanc
 if (-not $WorkDir) { $WorkDir = Join-Path $toolDir '_knowledge_work' }
 
-# ---- API index (symbols.json) via RepoMap over the shipped stdlib ----------
+# ---- API index (symbols.json) via RepoMap over stdlib + packages/*/src ----
 if (Test-Path $RepomapSrc) {
   $repomapExe = Join-Path $toolDir 'repomap.exe'
   $repomapSources = @(Get-ChildItem -Path (Split-Path -Parent $RepomapSrc) -Filter *.zan -Recurse | Select-Object -ExpandProperty FullName)
   & $Zanc $repomapSources --auto-stdlib -o $repomapExe
   if ($LASTEXITCODE -eq 0 -and (Test-Path $repomapExe)) {
-    # RepoMap writes <cwd>\.zanmap\symbols.json; run it against the shipped
-    # stdlib from a scratch cwd, then lift the index into knowledge\.
+    # RepoMap writes <cwd>\.zanmap\symbols.json; scan stdlib and every package's
+    # src/ directory with canonical repo-relative prefixes so MCP/IDE lookup works
+    # uniformly across core stdlib and all official Zan.* packages.
     if (Test-Path $WorkDir) { Remove-Item $WorkDir -Recurse -Force -ErrorAction SilentlyContinue }
     New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+    $scanSpecs = New-Object System.Collections.Generic.List[string]
+    $scanSpecs.Add("stdlib=$($Stdlib -replace '\\', '/')")
+    if ($Packages -and (Test-Path $Packages)) {
+      $pkgDirs = @(Get-ChildItem -Path $Packages -Directory | Sort-Object Name)
+      foreach ($pkgDir in $pkgDirs) {
+        $srcDir = Join-Path $pkgDir.FullName 'src'
+        if (Test-Path $srcDir) {
+          $scanSpecs.Add("packages/$($pkgDir.Name)/src=$($srcDir -replace '\\', '/')")
+        }
+      }
+    }
     Push-Location $WorkDir
-    & $repomapExe $Stdlib | Out-Null
+    & $repomapExe --no-refs @scanSpecs | Out-Null
     Pop-Location
     $sym = Join-Path $WorkDir '.zanmap\symbols.json'
     if (Test-Path $sym) {

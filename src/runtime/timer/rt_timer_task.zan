@@ -52,8 +52,10 @@ static class TaskOff {
     internal const int MAX_EXECUTION = 64;
     internal const int MAX_STAGES = 48;
 
-    // TaskEntry (120 bytes)
-    internal const long E_SIZE = 120L;
+    // TaskEntry (168 bytes)
+    //   0..119: 既有字段（handle / generation / await 边 / retire 票据 / profile）
+    //   120..167: B-ID239(6) 侵入式任务树子链表（1-to-N children）
+    internal const long E_SIZE = 168L;
     internal const long E_GEN = 0L;
     internal const long E_INC = 8L;
     internal const long E_FRAME = 16L;
@@ -70,6 +72,18 @@ static class TaskOff {
     internal const long E_CONFIGURED = 100L;
     internal const long E_INHERITED_STAGE = 104L;
     internal const long E_OPEN_STAGES = 112L;
+
+    // ---- 侵入式任务树子链表（B-ID239(6)，建在 TaskEntry 自身之上，无额外堆分配）----
+    // E_LIST_HEAD/E_LIST_INC：父任务 entry 里的子链表头（frame + incarnation）。
+    // E_NEXT/E_NEXT_INC：子节点在自己 entry 里的"下一兄弟"链（frame + incarnation）。
+    // E_PARENT/E_PARENT_INC：子节点记录的父亲（frame + incarnation），用于 O(1) 摘除。
+    // 单链 + (frame, incarnation) 双要素校验：退化的陈旧节点由遍历方惰性摘除。
+    internal const long E_LIST_HEAD = 120L;
+    internal const long E_LIST_INC = 128L;
+    internal const long E_NEXT = 136L;
+    internal const long E_NEXT_INC = 144L;
+    internal const long E_PARENT = 152L;
+    internal const long E_PARENT_INC = 160L;
 
     // TaskProfile (120 bytes)
     internal const long P_SIZE = 120L;
@@ -148,6 +162,17 @@ static class RtTimerTask {
         }
         nint tls2 = RtPlat.TimerTlsGet();
         if (tls2 != (nint)0) NativeMemory.AsRef<TimerTls>(tls2).ProfileSlice = sp;
+    }
+
+    // 记录本线程正在执行的协程帧（每个调度步都会经过 RunProfiled）。
+    static void SetCurrentFrame(nint frame) {
+        nint tls = RtPlat.TimerTlsPeek();
+        if (tls != (nint)0) {
+            NativeMemory.AsRef<TimerTls>(tls).CurrentFrame = frame;
+            return;
+        }
+        nint tls2 = RtPlat.TimerTlsGet();
+        if (tls2 != (nint)0) NativeMemory.AsRef<TimerTls>(tls2).CurrentFrame = frame;
     }
 
     static void ProfileLock() { RtPlat.SpinLockWord(NativeMemory.AddressOf(ref s_profileLockLine)); }
@@ -459,6 +484,7 @@ static class RtTimerTask {
 
     [Export("zan_task_run_profiled")]
     public static void RunProfiled(nint frame, nint step) {
+        SetCurrentFrame(frame);
         if (Atomic.Load(ref s_profileEnabled, MemoryOrder.Relaxed) == 0) {
             NativeMemory.InvokeVoidWithCC<nint>("c", step, frame);
             return;
@@ -971,6 +997,50 @@ static class RtTimerTask {
         TaskChild(parent, (nint)0);
     }
 
+    // 本线程当前正在执行的协程帧（task.current 的来源）。
+    [Export("zan_task_current_frame")]
+    public static nint CurrentFrame() {
+        nint tls = RtPlat.TimerTlsPeek();
+        return tls != (nint)0 ? NativeMemory.AsRef<TimerTls>(tls).CurrentFrame : (nint)0;
+    }
+
+    // 当前协程的任务句柄（token）；不在协程内或任务已退役时返回 0。
+    // 帧的既有句柄已被 await 消费掉时（E_GEN 清零），就地补发一个新的世代句柄，
+    // 让"当前作用域"始终可寻址——任务树挂接依赖这一点。
+    [Export("zan_task_current_token")]
+    public static ulong CurrentToken() {
+        nint frame = CurrentFrame();
+        if (frame == (nint)0) return 0UL;
+        nint sh = ShardOf(frame);
+        TaskLock(sh);
+        nint entry = TaskFrame(sh, frame);
+        if (entry == (nint)0 || NativeMemory.Read<nint>(entry + (nint)TaskOff.E_RETIRE) != (nint)0) {
+            TaskUnlock(sh);
+            return 0UL;
+        }
+        ulong token = NativeMemory.Read<ulong>(entry + (nint)TaskOff.E_GEN);
+        if (token == 0UL) {
+            nint done = NativeMemory.Read<nint>(entry + (nint)TaskOff.E_DONE);
+            if (done == (nint)0) {
+                if (!FrameHasPrefix(frame)) {
+                    TaskUnlock(sh);
+                    return 0UL;
+                }
+                done = frame + (nint)CO_HDR_DONE;
+                NativeMemory.Write<nint>(entry + (nint)TaskOff.E_DONE, done);
+            }
+            ulong seq = Atomic.FetchAdd(ref s_generation, 1UL, MemoryOrder.Relaxed) + 1UL;
+            if (seq >= (ulong)RtAbi.LLONG_MAX_I64 / TASK_SHARDS) {
+                TaskUnlock(sh);
+                RtPlat.CAbort();
+            }
+            token = seq * TASK_SHARDS + ShardIndexOf(sh);
+            NativeMemory.Write<ulong>(entry + (nint)TaskOff.E_GEN, token);
+        }
+        TaskUnlock(sh);
+        return token;
+    }
+
     [Export("zan_task_register")]
     public static ulong TaskRegister(nint frame, nint done) {
         if (frame == (nint)0 || done == (nint)0) RtPlat.CAbort();
@@ -1045,28 +1115,115 @@ static class RtTimerTask {
         }
     }
 
-    static void CancelChainLocked(nint sh, nint entry) {
-        ulong remaining = TaskCapacityBound();
-        while (true) {
-            if (entry == (nint)0 || NativeMemory.Read<nint>(entry + (nint)TaskOff.E_RETIRE) != (nint)0) {
-                TaskUnlock(sh);
+    // ---- 侵入式任务树（B-ID239(6)）----
+    // TaskEntry 自身即链表节点：父 entry 持有子链表头（E_LIST_HEAD/INC），
+    // 每个子 entry 持有下一兄弟（E_NEXT/INC）与父亲（E_PARENT/INC）。
+    // 全部链接以 (frame, incarnation) 双要素校验，退化节点由遍历方惰性摘除。
+
+    // 结构化取消传播的最大树深度（防护；超出即停止下行，本层照样取消）。
+    const int CANCEL_MAX_DEPTH = 64;
+    // 单层兄弟展开上限（防护，避免病态环把传播拖死）。
+    const int CANCEL_MAX_SIBLINGS = 256;
+
+    // 取消一棵子树：调用方持 entry 所在分片的 TaskLock；返回前释放。
+    // 覆盖 await 单边（E_CHILD）与 1-to-N 子链表（E_LIST_HEAD）两条边。
+    static void CancelTreeLocked(nint sh, nint entry, int depth) {
+        if (entry == (nint)0) {
+            TaskUnlock(sh);
+            return;
+        }
+        if (NativeMemory.Read<nint>(entry + (nint)TaskOff.E_RETIRE) != (nint)0) {
+            TaskUnlock(sh);
+            return;
+        }
+        nint cancelPtr = NativeMemory.Read<nint>(entry + (nint)TaskOff.E_CANCEL);
+        if (cancelPtr != (nint)0) {
+            Atomic.StoreAt<int>(cancelPtr, 1, MemoryOrder.Release);
+        }
+        nint edgeChild = NativeMemory.Read<nint>(entry + (nint)TaskOff.E_CHILD);
+        ulong edgeInc = NativeMemory.Read<ulong>(entry + (nint)TaskOff.E_CHILD_INC);
+        nint head = NativeMemory.Read<nint>(entry + (nint)TaskOff.E_LIST_HEAD);
+        ulong headInc = NativeMemory.Read<ulong>(entry + (nint)TaskOff.E_LIST_INC);
+        TaskUnlock(sh);
+        CancelEdgeChild(edgeChild, edgeInc, depth);
+        CancelListChildren(head, headInc, depth);
+    }
+
+    // 取消一条 await 子边指向的子树。
+    static void CancelEdgeChild(nint child, ulong inc, int depth) {
+        if (child == (nint)0 || depth >= CANCEL_MAX_DEPTH) return;
+        nint csh = ShardOf(child);
+        TaskLock(csh);
+        nint c = TaskFrame(csh, child);
+        if (c == (nint)0 || NativeMemory.Read<ulong>(c + (nint)TaskOff.E_INC) != inc) {
+            TaskUnlock(csh);
+            return;
+        }
+        CancelTreeLocked(csh, c, depth + 1);
+    }
+
+    // 沿兄弟子链表下行取消，并惰性摘除陈旧节点（保持链表有界）。
+    static void CancelListChildren(nint head, ulong headInc, int depth) {
+        int budget = CANCEL_MAX_SIBLINGS;
+        while (head != (nint)0 && budget > 0) {
+            budget--;
+            if (depth >= CANCEL_MAX_DEPTH) return;
+            nint hsh = ShardOf(head);
+            TaskLock(hsh);
+            nint h = TaskFrame(hsh, head);
+            if (h == (nint)0 || NativeMemory.Read<ulong>(h + (nint)TaskOff.E_INC) != headInc) {
+                TaskUnlock(hsh);
                 return;
             }
-            nint cancelPtr = NativeMemory.Read<nint>(entry + (nint)TaskOff.E_CANCEL);
-            if (cancelPtr != (nint)0) {
-                Atomic.StoreAt<int>(cancelPtr, 1, MemoryOrder.Release);
+            nint next = NativeMemory.Read<nint>(h + (nint)TaskOff.E_NEXT);
+            ulong nextInc = NativeMemory.Read<ulong>(h + (nint)TaskOff.E_NEXT_INC);
+            CancelTreeLocked(hsh, h, depth + 1);
+            head = next;
+            headInc = nextInc;
+        }
+    }
+
+    // 从父 entry 的子链表里摘除指定子帧（调用方持父分片锁）。
+    // 惰性清理：同时把沿途遇到的陈旧节点一起摘掉。
+    static void ListRemoveLocked(nint p, nint childFrame) {
+        if (p == (nint)0 || childFrame == (nint)0) return;
+        nint cur = NativeMemory.Read<nint>(p + (nint)TaskOff.E_LIST_HEAD);
+        ulong curInc = NativeMemory.Read<ulong>(p + (nint)TaskOff.E_LIST_INC);
+        nint prev = (nint)0;
+        int guard = 0;
+        while (cur != (nint)0 && guard < CANCEL_MAX_SIBLINGS) {
+            guard++;
+            nint csh = ShardOf(cur);
+            TaskLock(csh);
+            nint c = TaskFrame(csh, cur);
+            if (c == (nint)0 || NativeMemory.Read<ulong>(c + (nint)TaskOff.E_INC) != curInc) {
+                // 陈旧节点：其 entry 已灭或 incarnation 已变，E_NEXT 不可信 -> 就地截断。
+                TaskUnlock(csh);
+                if (prev != (nint)0) {
+                    NativeMemory.Write<nint>(prev + (nint)TaskOff.E_NEXT, (nint)0);
+                    NativeMemory.Write<ulong>(prev + (nint)TaskOff.E_NEXT_INC, 0UL);
+                } else {
+                    NativeMemory.Write<nint>(p + (nint)TaskOff.E_LIST_HEAD, (nint)0);
+                    NativeMemory.Write<ulong>(p + (nint)TaskOff.E_LIST_INC, 0UL);
+                }
+                return;
             }
-            nint child = NativeMemory.Read<nint>(entry + (nint)TaskOff.E_CHILD);
-            ulong inc = NativeMemory.Read<ulong>(entry + (nint)TaskOff.E_CHILD_INC);
-            TaskUnlock(sh);
-            if (child == (nint)0 || remaining == 0UL) return;
-            remaining--;
-            sh = ShardOf(child);
-            TaskLock(sh);
-            entry = TaskFrame(sh, child);
-            if (entry != (nint)0 && NativeMemory.Read<ulong>(entry + (nint)TaskOff.E_INC) != inc) {
-                entry = (nint)0;
+            nint nx = NativeMemory.Read<nint>(c + (nint)TaskOff.E_NEXT);
+            ulong nxInc = NativeMemory.Read<ulong>(c + (nint)TaskOff.E_NEXT_INC);
+            TaskUnlock(csh);
+            if (cur == childFrame) {
+                if (prev != (nint)0) {
+                    NativeMemory.Write<nint>(prev + (nint)TaskOff.E_NEXT, nx);
+                    NativeMemory.Write<ulong>(prev + (nint)TaskOff.E_NEXT_INC, nxInc);
+                } else {
+                    NativeMemory.Write<nint>(p + (nint)TaskOff.E_LIST_HEAD, nx);
+                    NativeMemory.Write<ulong>(p + (nint)TaskOff.E_LIST_INC, nxInc);
+                }
+                return;
             }
+            prev = cur;
+            cur = nx;
+            curInc = nxInc;
         }
     }
 
@@ -1075,7 +1232,7 @@ static class RtTimerTask {
         if (token == 0UL) return;
         nint sh = ShardOfToken(token);
         TaskLock(sh);
-        CancelChainLocked(sh, TaskFind(sh, token));
+        CancelTreeLocked(sh, TaskFind(sh, token), 0);
     }
 
     [Export("zan_task_frame_cancel")]
@@ -1083,7 +1240,7 @@ static class RtTimerTask {
         if (frame == (nint)0) return;
         nint sh = ShardOf(frame);
         TaskLock(sh);
-        CancelChainLocked(sh, TaskFrame(sh, frame));
+        CancelTreeLocked(sh, TaskFrame(sh, frame), 0);
     }
 
     [Export("zan_task_child")]
@@ -1119,13 +1276,244 @@ static class RtTimerTask {
             if (c != (nint)0 && NativeMemory.Read<ulong>(c + (nint)TaskOff.E_INC) != inc) {
                 c = (nint)0;
             }
-            CancelChainLocked(cs, c);
+            CancelTreeLocked(cs, c, 0);
         }
+    }
+
+    // ---- 1-to-N 子任务登记（stdlib opt-in：TaskGroup / TaskTree）----
+
+    // 由 token 解析 (frame, incarnation)；失败时 frame 置 0。不持锁返回。
+    static void TokenResolve(ulong token, ref nint frame, ref ulong inc) {
+        frame = (nint)0;
+        inc = 0UL;
+        if (token == 0UL) return;
+        nint sh = ShardOfToken(token);
+        TaskLock(sh);
+        nint entry = TaskFind(sh, token);
+        if (entry != (nint)0 && NativeMemory.Read<nint>(entry + (nint)TaskOff.E_RETIRE) == (nint)0) {
+            frame = NativeMemory.Read<nint>(entry + (nint)TaskOff.E_FRAME);
+            inc = NativeMemory.Read<ulong>(entry + (nint)TaskOff.E_INC);
+        }
+        TaskUnlock(sh);
+    }
+
+    // 把 childToken 登记为 parentToken 的子任务（侵入式兄弟链表 push-front）。
+    // 幂等：同一对 (parent, child) 重复登记只保留一条边。返回 1 = 已登记/已取消传播。
+    [Export("zan_task_child_add")]
+    public static int TaskChildAdd(ulong parentToken, ulong childToken) {
+        if (parentToken == 0UL || childToken == 0UL) return 0;
+        nint pFrame = (nint)0;
+        ulong pInc = 0UL;
+        TokenResolve(parentToken, ref pFrame, ref pInc);
+        if (pFrame == (nint)0) return 0;
+        nint cFrame = (nint)0;
+        ulong cInc = 0UL;
+        TokenResolve(childToken, ref cFrame, ref cInc);
+        if (cFrame == (nint)0) return 0;
+
+        // 子侧记录父边，便于退役时自我摘除。
+        nint csh = ShardOf(cFrame);
+        TaskLock(csh);
+        nint c = TaskFrame(csh, cFrame);
+        if (c == (nint)0 || NativeMemory.Read<ulong>(c + (nint)TaskOff.E_INC) != cInc ||
+            NativeMemory.Read<nint>(c + (nint)TaskOff.E_RETIRE) != (nint)0) {
+            TaskUnlock(csh);
+            return 0;
+        }
+        NativeMemory.Write<nint>(c + (nint)TaskOff.E_PARENT, pFrame);
+        NativeMemory.Write<ulong>(c + (nint)TaskOff.E_PARENT_INC, pInc);
+        NativeMemory.Write<nint>(c + (nint)TaskOff.E_NEXT, (nint)0);
+        NativeMemory.Write<ulong>(c + (nint)TaskOff.E_NEXT_INC, 0UL);
+        TaskUnlock(csh);
+
+        nint psh = ShardOf(pFrame);
+        TaskLock(psh);
+        nint p = TaskFrame(psh, pFrame);
+        if (p == (nint)0 || NativeMemory.Read<ulong>(p + (nint)TaskOff.E_INC) != pInc ||
+            NativeMemory.Read<nint>(p + (nint)TaskOff.E_RETIRE) != (nint)0) {
+            TaskUnlock(psh);
+            return 0;
+        }
+        nint cancelPtr = NativeMemory.Read<nint>(p + (nint)TaskOff.E_CANCEL);
+        bool cancelled = cancelPtr != (nint)0 && Atomic.LoadAt<int>(cancelPtr, MemoryOrder.Acquire) != 0;
+        if (cancelled) {
+            TaskUnlock(psh);
+            TaskLock(csh);
+            CancelTreeLocked(csh, TaskFrame(csh, cFrame), 0);
+            return 1;
+        }
+        // 去重：父链上已有同一 (frame, incarnation) 时不重复压入。
+        bool dup = false;
+        nint cur = NativeMemory.Read<nint>(p + (nint)TaskOff.E_LIST_HEAD);
+        ulong curInc = NativeMemory.Read<ulong>(p + (nint)TaskOff.E_LIST_INC);
+        for (int guard = 0; cur != (nint)0 && guard < CANCEL_MAX_SIBLINGS; guard++) {
+            if (cur == cFrame && curInc == cInc) { dup = true; break; }
+            nint nsh = ShardOf(cur);
+            TaskLock(nsh);
+            nint ne = TaskFrame(nsh, cur);
+            if (ne == (nint)0 || NativeMemory.Read<ulong>(ne + (nint)TaskOff.E_INC) != curInc) {
+                TaskUnlock(nsh);
+                break;
+            }
+            cur = NativeMemory.Read<nint>(ne + (nint)TaskOff.E_NEXT);
+            curInc = NativeMemory.Read<ulong>(ne + (nint)TaskOff.E_NEXT_INC);
+            TaskUnlock(nsh);
+        }
+        if (!dup) {
+            nint oldHead = NativeMemory.Read<nint>(p + (nint)TaskOff.E_LIST_HEAD);
+            ulong oldHeadInc = NativeMemory.Read<ulong>(p + (nint)TaskOff.E_LIST_INC);
+            NativeMemory.Write<nint>(p + (nint)TaskOff.E_LIST_HEAD, cFrame);
+            NativeMemory.Write<ulong>(p + (nint)TaskOff.E_LIST_INC, cInc);
+            TaskUnlock(psh);
+            // 补链：把新头的 E_NEXT 指回旧头（父锁已放，改持子锁，避免双锁嵌套）。
+            TaskLock(csh);
+            nint c2 = TaskFrame(csh, cFrame);
+            if (c2 != (nint)0 && NativeMemory.Read<ulong>(c2 + (nint)TaskOff.E_INC) == cInc &&
+                NativeMemory.Read<nint>(c2 + (nint)TaskOff.E_PARENT) == pFrame) {
+                NativeMemory.Write<nint>(c2 + (nint)TaskOff.E_NEXT, oldHead);
+                NativeMemory.Write<ulong>(c2 + (nint)TaskOff.E_NEXT_INC, oldHeadInc);
+            }
+            TaskUnlock(csh);
+            return 1;
+        }
+        TaskUnlock(psh);
+        return 0;
+    }
+
+    // 把 childToken 从 parentToken 的子链表摘除（幂等）。
+    [Export("zan_task_child_remove")]
+    public static int TaskChildRemove(ulong parentToken, ulong childToken) {
+        if (parentToken == 0UL || childToken == 0UL) return 0;
+        nint cFrame = (nint)0;
+        ulong cInc = 0UL;
+        TokenResolve(childToken, ref cFrame, ref cInc);
+        if (cFrame == (nint)0) return 0;
+        nint pFrame = (nint)0;
+        ulong pInc = 0UL;
+        TokenResolve(parentToken, ref pFrame, ref pInc);
+        if (pFrame == (nint)0) return 0;
+        nint psh = ShardOf(pFrame);
+        TaskLock(psh);
+        nint p = TaskFrame(psh, pFrame);
+        if (p == (nint)0 || NativeMemory.Read<ulong>(p + (nint)TaskOff.E_INC) != pInc) {
+            TaskUnlock(psh);
+            return 0;
+        }
+        ListRemoveLocked(p, cFrame);
+        TaskUnlock(psh);
+        nint csh = ShardOf(cFrame);
+        TaskLock(csh);
+        nint c = TaskFrame(csh, cFrame);
+        if (c != (nint)0 && NativeMemory.Read<ulong>(c + (nint)TaskOff.E_INC) == cInc) {
+            if (NativeMemory.Read<nint>(c + (nint)TaskOff.E_PARENT) == pFrame) {
+                NativeMemory.Write<nint>(c + (nint)TaskOff.E_PARENT, (nint)0);
+                NativeMemory.Write<ulong>(c + (nint)TaskOff.E_PARENT_INC, 0UL);
+            }
+            NativeMemory.Write<nint>(c + (nint)TaskOff.E_NEXT, (nint)0);
+            NativeMemory.Write<ulong>(c + (nint)TaskOff.E_NEXT_INC, 0UL);
+        }
+        TaskUnlock(csh);
+        return 1;
+    }
+
+    // 父任务当前挂接的存活子任务数（任务树监控 / 结构化诊断）。
+    [Export("zan_task_child_count")]
+    public static int TaskChildCount(ulong token) {
+        if (token == 0UL) return 0;
+        nint pFrame = (nint)0;
+        ulong pInc = 0UL;
+        TokenResolve(token, ref pFrame, ref pInc);
+        if (pFrame == (nint)0) return 0;
+        int count = 0;
+        nint psh = ShardOf(pFrame);
+        TaskLock(psh);
+        nint p = TaskFrame(psh, pFrame);
+        if (p == (nint)0 || NativeMemory.Read<ulong>(p + (nint)TaskOff.E_INC) != pInc) {
+            TaskUnlock(psh);
+            return 0;
+        }
+        nint cur = NativeMemory.Read<nint>(p + (nint)TaskOff.E_LIST_HEAD);
+        ulong curInc = NativeMemory.Read<ulong>(p + (nint)TaskOff.E_LIST_INC);
+        for (int guard = 0; cur != (nint)0 && guard < CANCEL_MAX_SIBLINGS; guard++) {
+            nint csh = ShardOf(cur);
+            TaskLock(csh);
+            nint c = TaskFrame(csh, cur);
+            bool live = c != (nint)0 && NativeMemory.Read<ulong>(c + (nint)TaskOff.E_INC) == curInc &&
+                        NativeMemory.Read<nint>(c + (nint)TaskOff.E_RETIRE) == (nint)0;
+            nint nx = (nint)0;
+            ulong nxInc = 0UL;
+            if (c != (nint)0 && NativeMemory.Read<ulong>(c + (nint)TaskOff.E_INC) == curInc) {
+                nx = NativeMemory.Read<nint>(c + (nint)TaskOff.E_NEXT);
+                nxInc = NativeMemory.Read<ulong>(c + (nint)TaskOff.E_NEXT_INC);
+            }
+            TaskUnlock(csh);
+            if (live) count++;
+            cur = nx;
+            curInc = nxInc;
+        }
+        TaskUnlock(psh);
+        return count;
+    }
+
+    // 子任务退役前自我摘除：先从父链表退出，再走原有 retire 流程。
+    // 绝不同时持有父/子两把分片锁（先子后父、逐段释放），避免锁序倒置。
+    static void TaskDetachFromParent(nint frame) {
+        nint parent = (nint)0;
+        ulong pInc = 0UL;
+        nint sh = ShardOf(frame);
+        TaskLock(sh);
+        nint entry = TaskFrame(sh, frame);
+        if (entry != (nint)0) {
+            parent = NativeMemory.Read<nint>(entry + (nint)TaskOff.E_PARENT);
+            pInc = NativeMemory.Read<ulong>(entry + (nint)TaskOff.E_PARENT_INC);
+            if (parent != (nint)0) {
+                NativeMemory.Write<nint>(entry + (nint)TaskOff.E_PARENT, (nint)0);
+                NativeMemory.Write<ulong>(entry + (nint)TaskOff.E_PARENT_INC, 0UL);
+            }
+        }
+        TaskUnlock(sh);
+        if (parent == (nint)0) return;
+        nint psh = ShardOf(parent);
+        TaskLock(psh);
+        nint p = TaskFrame(psh, parent);
+        if (p != (nint)0 && NativeMemory.Read<ulong>(p + (nint)TaskOff.E_INC) == pInc) {
+            ListRemoveLocked(p, frame);
+        }
+        TaskUnlock(psh);
+    }
+
+    // 父任务收尾策略（docs/ZAN_STANDARD.md §4.2 S17“无孤儿任务”）：
+    // 父任务退役即取消全部尚未完成的后代，然后才清空自己的子链表。
+    static void TaskRetireChildren(nint frame) {
+        nint edgeChild = (nint)0;
+        ulong edgeInc = 0UL;
+        nint head = (nint)0;
+        ulong headInc = 0UL;
+        nint sh = ShardOf(frame);
+        TaskLock(sh);
+        nint entry = TaskFrame(sh, frame);
+        if (entry != (nint)0) {
+            edgeChild = NativeMemory.Read<nint>(entry + (nint)TaskOff.E_CHILD);
+            edgeInc = NativeMemory.Read<ulong>(entry + (nint)TaskOff.E_CHILD_INC);
+            head = NativeMemory.Read<nint>(entry + (nint)TaskOff.E_LIST_HEAD);
+            headInc = NativeMemory.Read<ulong>(entry + (nint)TaskOff.E_LIST_INC);
+            NativeMemory.Write<nint>(entry + (nint)TaskOff.E_CHILD, (nint)0);
+            NativeMemory.Write<ulong>(entry + (nint)TaskOff.E_CHILD_INC, 0UL);
+            NativeMemory.Write<nint>(entry + (nint)TaskOff.E_LIST_HEAD, (nint)0);
+            NativeMemory.Write<ulong>(entry + (nint)TaskOff.E_LIST_INC, 0UL);
+        }
+        TaskUnlock(sh);
+        CancelEdgeChild(edgeChild, edgeInc, 0);
+        CancelListChildren(head, headInc, 0);
     }
 
     [Export("zan_task_retire")]
     public static void TaskRetire(nint frame, nint release) {
         if (frame == (nint)0) return;
+        // 1) 子任务侧：先从父任务树摘除自己，不留孤儿边。
+        TaskDetachFromParent(frame);
+        // 2) 父任务侧：取消剩余后代（结构化取消传播），再走原退役流程。
+        TaskRetireChildren(frame);
         bool deferred = false;
         nint sh = ShardOf(frame);
         TaskLock(sh);

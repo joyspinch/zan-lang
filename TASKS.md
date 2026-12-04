@@ -1,16 +1,7 @@
 # zan-lang 全仓根治 · 可执行任务清单（2026-12-01 架构重置）
 
 > 维护原则：本清单只记当前欠账（未修缺陷与未开工任务）；闭账即移出台账，结论、测试证据与过程由 git 历史承担。**编号稳定不复用**（本重置自 `B-ID228` 起顺延）。
->
-> **2026-12-01 战略重置（全仓深度审计定案）**：移出并归档历史分散台账（`B-ID170`~`B-ID227`，完整历史留存 git）；同日闭账移出 `B-ID228`（OHOS `zan_gui_present` GPU 直呈/回读修复与自举 `LinkExe` 非 MSVC `--icf=safe -O2 -s` 补齐）、`B-ID230`（`benchmarks/` 跨平台商用红线基准套件与首轮实测基线）、`B-ID231`（全仓唯一纯 Zan 对象/8B 静态串/数组/协程帧 ABI 定案 + `src/runtime/zan/` 落地 + `src/selfhost/irgen/irgen_abi.zan` + `pre-commit` C 宿主/旧 C 运行时硬锁）。即日起执行四大不可动摇的工程宪法：
-> 1. **Stage0 C 宿主正式冻结（`src/compiler_c/`、`src/runtime_c/` 等 `src/*_c/`）**：进入严格只读维护态（pre-commit 硬锁），**禁止新增任何语法、标准特性、包钩子或新优化**，仅保留修复阻断自举编译致命缺陷的最小维护；全部新能力与架构重建均以纯 Zan 正式编译器（`src/compiler/` → `zanc2` / `zanc2_stage2`）与纯 Zan 运行时（`src/runtime/`）为唯一主干；旧版自举参考链 `src/selfhost/` 已于 2026-12 退役删除（其门禁 `selfhost_fixed_point` / `selfhost_diff` / `selfhost_repo` 等同时退役，新链门禁见 B-ID249），`src/*_c/` 的归档删除待自举达标后执行。
-> 2. **跨平台一等公民**：**Tier 1** = Windows (x64/arm64) + macOS (arm64/x64) + Linux (x64/arm64)；**Tier 2** = Android (arm64) + iOS (arm64) + OHOS (arm64/x64) + WASM/WebGL2。所有核心改建不得以“仅 Windows 通过”验收。
-> 3. **AI 时代高性能商用红线**（按平台物理约束与测试前提分口径）：
->    - **体积门（`--publish`）**：最小零反射/零网络 CLI（动态系统库）**Windows / Linux ≤ 20 KB、macOS arm64 ≤ 64 KB**（受 Mach-O 16 KB 页对齐物理下限约束）；最小 HTTP ≤ **500 KB**；最小 GUI ≤ **1.5 MB**；IDE ≤ **3.5 MB**。
->    - **性能门**：HTTP 热路径 **0 临时分配**（依托 `IoPipe` 零拷贝 + 协程同步完成快路径/帧池化，对标 Go & Kestrel）；2D 1,000 控件 **< 4 ms** 且 0 `glReadPixels`；3D 1,000 物体每帧托管分配 **= 0 B**（基于纯值类型与合批数据路径）。
->    - **正确性门**：`zan check` 零泄漏 + `ZAN_STANDARD` S1~S33 机器可证明闭环。
-> 4. **C 驱动极薄化 + 分阶段推进**：C/ObjC 层收口为 ~10~15K LOC 刀片级 OS/SDK 胶水；先冻结 **1.0 编译器+运行时内核（B-ID232~235、237~241）**，待值类型零装箱、错误返回 ABI 与原生 SIMD 稳定后，再于 **1.x 扩展阶段**落地全套高级静态证明（B-ID236）并将纯算法三方 C 库（`nanosvg`、`stb_image`、`stb_vorbis`、`libwebp`）迁为按需裁剪的纯 Zan 包（B-ID245）。
->
+
 > 领账纪律：按批次自底向上推进，绝不在错位地基上继续叠包。领账改同路径前先 `git status` 查并发会话在飞文件，严禁触碰他人未提交路径。
 
 ---

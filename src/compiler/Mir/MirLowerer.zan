@@ -1374,8 +1374,14 @@ public partial class MirLowerer {
         }
         this.FlushStmtTemps(n.Span);
         // A return always leaves every finally region: a pending exception it carried
-        // is discarded, so the keeps taken for it are released here.
-        this.ReleasePendingExceptionKeeps(true, -1, n.Span);
+        // is discarded, so the keeps taken for it are released here. The reference the
+        // TLS CurrentExc slot holds for that same exception goes with it: the slot keeps
+        // an owned reference while an exception is in flight, and a discarded one must
+        // be emptied here rather than lingering until the next throw on this thread or
+        // thread exit (which is a leak, not a deferred release).
+        if (this.ReleasePendingExceptionKeeps(true, -1, n.Span)) {
+            this.Emit(MirInst.MakeEhSetCurrent(-1, n.Span));
+        }
         this.EmitUnwindExitToDepth(0, n.Span);
         this.EmitCleanupToDepth(0, retLocal, n.Span);
         this.Terminate(MirTerm.MakeReturn(retLocal, n.Span));
@@ -1385,7 +1391,7 @@ public partial class MirLowerer {
         if (this.jumpStack.Count == 0) { return; }
         JumpTarget target = this.jumpStack[this.jumpStack.Count - 1];
         this.FlushStmtTemps(span);
-        this.ReleasePendingExceptionKeeps(false, target.ScopeDepth, span);
+        this.DiscardPendingExceptionForJump(target.ScopeDepth, span);
         this.EmitUnwindExitToDepth(target.ScopeDepth, span);
         this.EmitCleanupToDepth(target.ScopeDepth, -1, span);
         this.Terminate(MirTerm.MakeGoto(target.BreakBlock, span));
@@ -1396,7 +1402,7 @@ public partial class MirLowerer {
             JumpTarget target = this.jumpStack[i];
             if (target.IsLoop && target.ContinueBlock >= 0) {
                 this.FlushStmtTemps(span);
-                this.ReleasePendingExceptionKeeps(false, target.ScopeDepth, span);
+                this.DiscardPendingExceptionForJump(target.ScopeDepth, span);
                 this.EmitUnwindExitToDepth(target.ScopeDepth, span);
                 this.EmitCleanupToDepth(target.ScopeDepth, -1, span);
                 this.Terminate(MirTerm.MakeGoto(target.ContinueBlock, span));
@@ -1545,10 +1551,19 @@ public partial class MirLowerer {
         }
         int cleanupDepth = targetDepth < this.scopes.Count ? targetDepth : this.scopes.Count;
         this.FlushStmtTemps(n.Span);
-        this.ReleasePendingExceptionKeeps(false, cleanupDepth, n.Span);
+        this.DiscardPendingExceptionForJump(cleanupDepth, n.Span);
         this.EmitUnwindExitToDepth(cleanupDepth, n.Span);
         this.EmitCleanupToDepth(cleanupDepth, -1, n.Span);
         this.Terminate(MirTerm.MakeGoto(lblBB, n.Span));
+    }
+
+    // Releases the pending-exception keeps a break/continue/goto invalidates and, when
+    // that transfer really discarded an in-flight exception, empties the TLS CurrentExc
+    // slot for it (see LowerReturnStmt and ReleasePendingExceptionKeeps).
+    private void DiscardPendingExceptionForJump(int jumpDepth, SourceSpan span) {
+        if (this.ReleasePendingExceptionKeeps(false, jumpDepth, span)) {
+            this.Emit(MirInst.MakeEhSetCurrent(-1, span));
+        }
     }
 
     // Emits the release of the pending-exception keeps that a control transfer invalidates.
@@ -1564,8 +1579,33 @@ public partial class MirLowerer {
     // The keeps stay on the stack: every path that leaves a region needs its own
     // release, and those paths are lowered at different points. A region drops its
     // own keep when its lowering completes.
-    private void ReleasePendingExceptionKeeps(bool escapesAll, int jumpDepth, SourceSpan span) {
-        if (this.pendingExceptionKeeps.Count == 0) { return; }
+    //
+    // Returns true when at least one keep of the current function was released, i.e.
+    // the transfer really discarded an in-flight pending exception. The CoreEhTls
+    // CurrentExc slot holds a retained reference to that same exception, so a caller
+    // that discards it (return / break / continue / goto) must empty the slot too;
+    // a throw does not need that because handing the slot to the new exception
+    // already releases the previous occupant.
+    //
+    // Ownership of CoreEhTls.CurrentExc, as the lowering side of the model (the slot
+    // itself lives in CoreEh.zan and holds exactly one owned reference):
+    //   set       - a throw site (zan_eh_pending_set) retains the new exception and
+    //               releases whatever the slot held before;
+    //   transport - while unwinding the slot is the hand-off from the throw site to
+    //               the landing pad (zan_eh_current_get), which borrows the pointer;
+    //   claim     - a catch entry retains the caught object into its own local and
+    //               then empties the slot (MakeEhSetCurrent(-1)): the local owns it;
+    //   hand back - a re-throw whose finally ran to completion puts the exception back
+    //               into the slot before dropping the local reference it kept;
+    //   discard   - a transfer that throws the in-flight exception away empties the
+    //               slot at the transfer itself. Skipping that is what leaked: a
+    //               discarded exception left in the slot is unreachable garbage that
+    //               only dies at the next throw on the thread or at thread exit.
+    // Discarding is safe in every case: a nested catch that swallowed its own
+    // exception already emptied the slot, and an empty slot makes the clear a no-op.
+    private bool ReleasePendingExceptionKeeps(bool escapesAll, int jumpDepth, SourceSpan span) {
+        if (this.pendingExceptionKeeps.Count == 0) { return false; }
+        bool released = false;
         for (int i = this.pendingExceptionKeeps.Count - 1; i >= 0; i--) {
             PendingExceptionKeep keep = this.pendingExceptionKeeps[i];
             // A nested function has its own local index space: never touch an
@@ -1581,7 +1621,9 @@ public partial class MirLowerer {
             }
             if (!escapes) { continue; }
             this.Emit(MirInst.MakeArcOp(MirOp.Release, keep.Local, this.Sema.Types.TypeObject, span));
+            released = true;
         }
+        return released;
     }
 
     // Drops the keep entries a region pushed, once its lowering is complete.

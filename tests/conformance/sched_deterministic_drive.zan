@@ -1,0 +1,74 @@
+using System;
+using System.Runtime.InteropServices;
+
+// B-ID239(6) S18：单线程确定性驱动。
+// zan_co_drive_* 把调度收拢到调用线程（1 个 worker、无后台池、无偷取），
+// 配合虚拟时钟由驱动方显式推进时间——同一个程序重复运行必须给出同一条调度序列。
+class Program {
+    [DllImport("crt", EntryPoint = "zan_co_drive_init")]
+    static extern int DriveInit();
+
+    [DllImport("crt", EntryPoint = "zan_co_drive")]
+    static extern int Drive(int maxSteps);
+
+    [DllImport("crt", EntryPoint = "zan_co_drive_fini")]
+    static extern void DriveFini();
+
+    [DllImport("crt", EntryPoint = "zan_timer_virtual_enable")]
+    static extern void VirtualEnable(long startUs);
+
+    [DllImport("crt", EntryPoint = "zan_timer_virtual_advance_us")]
+    static extern long VirtualAdvance(long deltaUs);
+
+    [DllImport("crt", EntryPoint = "zan_timer_virtual_disable")]
+    static extern void VirtualDisable();
+
+    [DllImport("crt", EntryPoint = "zan_timer_pending")]
+    static extern long TimerPending();
+
+    [DllImport("crt", EntryPoint = "zan_co_pending")]
+    static extern long CoPending();
+
+    static long s_order = 0L;
+    static int s_done = 0;
+    static int s_totalSteps = 0;
+
+    static async int Worker(int id, int delayMs) {
+        await Task.Delay(delayMs);
+        s_order = s_order * 31L + (long)id;
+        s_done = s_done + 1;
+        return id;
+    }
+
+    static void Main() {
+        int mode = DriveInit();
+        Console.WriteLine("drive_mode=" + Convert.ToString(mode));
+        VirtualEnable(0L);
+
+        // 三个不同延时的子协程；谁先到期完全由虚拟时钟推进量决定。
+        long h1 = Task.Spawn(Program.Worker(1, 30));
+        long h2 = Task.Spawn(Program.Worker(2, 10));
+        long h3 = Task.Spawn(Program.Worker(3, 20));
+
+        int guard = 0;
+        while (guard < 200000) {
+            guard = guard + 1;
+            int n = Drive(64);
+            s_totalSteps = s_totalSteps + n;
+            if (s_done == 3 && CoPending() == 0 && TimerPending() == 0) break;
+            if (n == 0) {
+                // 没有可运行的协程：按固定步长显式推进虚拟时钟（时间回溯可复现）。
+                VirtualAdvance(1000L);
+                if (TimerPending() == 0 && CoPending() == 0) break;
+            }
+        }
+        VirtualDisable();
+        DriveFini();
+        Console.WriteLine("done=" + Convert.ToString(s_done));
+        Console.WriteLine("order=" + Convert.ToString(s_order));
+        Console.WriteLine("clock_steps=" + Convert.ToString(guard));
+        Task.Cancel(h1);
+        Task.Cancel(h2);
+        Task.Cancel(h3);
+    }
+}

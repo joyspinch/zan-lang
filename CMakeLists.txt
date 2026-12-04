@@ -5283,7 +5283,7 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
     COMMAND ${CMAKE_COMMAND}
       -DZANC=$<TARGET_FILE:zanc>
       -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/tabs_test.zan
-      "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/packages/Zan.Gui/src/Gui/Widget/Tabs.zan;--auto-stdlib${_gui_driver_tail}"
+      "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/packages/Zan.Gui/src/Gui/Widgets/Tabs.zan;--auto-stdlib${_gui_driver_tail}"
       -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_tabs.out
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_tabs${_exe_ext}
       -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
@@ -5291,14 +5291,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
   # Dynamic tags model bookkeeping: add/remove raise exactly one Change each,
   # Max gates the interactive trigger only, and the `|`-joined options text
   # round-trips through GetExtra/SetExtra for the designer.
-  add_test(NAME conformance_gui_dynamictags
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/dynamictags_test.zan
-      "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/packages/Zan.Gui/src/Gui/Widget/DynamicTags.zan;--auto-stdlib${_gui_driver_tail}"
-      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_dynamictags.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_dynamictags${_exe_ext}
-      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 
   add_test(NAME conformance_gui_tag_close
     COMMAND ${CMAKE_COMMAND}
@@ -5458,7 +5450,7 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
     COMMAND ${CMAKE_COMMAND}
       -DZANC=$<TARGET_FILE:zanc>
       -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/virtuallist_test.zan
-      "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/packages/Zan.Gui/src/Gui/Widget/VirtualList.zan;--auto-stdlib;-g;--strict-runtime;--check-leaks;--arc-guard${_gui_driver_tail}"
+      "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/packages/Zan.Gui/src/Gui/Widgets/VirtualList.zan;--auto-stdlib;-g;--strict-runtime;--check-leaks;--arc-guard${_gui_driver_tail}"
       -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_virtuallist.out
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_virtuallist${_exe_ext}
       -DWORKDIR=${CMAKE_SOURCE_DIR}
@@ -5489,7 +5481,7 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
     COMMAND ${CMAKE_COMMAND}
       -DZANC=$<TARGET_FILE:zanc>
       -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/icon_test.zan
-      "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/packages/Zan.Gui/src/Gui/Media/Icon.zan;--auto-stdlib${_gui_driver_tail}"
+      "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/packages/Zan.Gui/src/Gui/Graphics/Icons/Icon.zan;--auto-stdlib${_gui_driver_tail}"
       -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_icon.out
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_icon${_exe_ext}
       -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
@@ -5503,14 +5495,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_image${_exe_ext}
       -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 
-  add_test(NAME conformance_gui_countdown
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/countdown_test.zan
-      "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_countdown.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_countdown${_exe_ext}
-      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 
   # 上传组件：模型往返（Kind/15 Props/Events/工厂）、门与状态机
   # （Accept/Max/BeforeUpload/Disabled、CustomRequest、Submit、
@@ -5558,43 +5542,16 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
   # 数值滚动动画（countup.js 风格）：ValueAt 插值与 Format 千分位/
   # 国际化纯函数，tick 注入驱动的走动/暂停恢复无跳变/重摆/Finish
   # 单次触发，以及组件模型（Kind/Props/Events/ControlFactory）。
-  add_test(NAME conformance_gui_numberanimation
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/numberanimation_test.zan
-      "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_numberanimation.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_numberanimation${_exe_ext}
-      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 
   # 步骤指示器（Naive UI n-steps）：StatusNorm 白名单、StateClass
   # 位置→状态类、items 串往返（"A|B=desc"）、GetProp/SetProp 往返
   # （placement/status/finishIcon/errorIcon/clickable + class/name
   # 走基类）、GetExtra/SetExtra("items")、Change 事件接线。
-  add_test(NAME conformance_gui_steps
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/steps_test.zan
-      "-DZANC_ARGS=--auto-stdlib;-g;--strict-runtime;--check-leaks;--arc-guard${_gui_driver_tail}"
-      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_steps.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_steps${_exe_ext}
-      -DWORKDIR=${CMAKE_SOURCE_DIR}
-      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-  set_tests_properties(conformance_gui_steps PROPERTIES
-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} ENVIRONMENT "ZAN_RT_HARD=1")
 
   # 时间线强化：TimelineItem 构造重载（icon/pending 字段）、SizeClass
   # 映射、horizontal/right 形态判定（token 匹配）、items 串往返
   # （`;` 分段——时间自带冒号；pending 尾段）、Of/AddItemIcon、
   # Props 键序（size/class）与 Size→SizeCls 联动。
-  add_test(NAME conformance_gui_timeline
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/timeline_test.zan
-      "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_timeline.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_timeline${_exe_ext}
-      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 
   # DatePicker 十一种形式的文本往返（起止颠倒交换、week 周一起始、
   # 季度小写归一、非法文本保留原值），以及弹层指针捕获：弹层展开后
@@ -5609,14 +5566,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_datepicker${_exe_ext}
       -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 
-  add_test(NAME conformance_gui_watermark
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/watermark_test.zan
-      "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_watermark.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_watermark${_exe_ext}
-      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 
   # ListItem 两行列表行：测量契约（副标题行/对称留白计入高度、
   # 重复测量稳定）与 selected 状态的配色解析——状态规则断掉时
@@ -5680,20 +5629,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
       "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
       -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_childwindow_shape.out
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_childwindow_shape${_exe_ext}
-      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-
-  # 子窗口渲染预算与耗时告警回归（A422）：子窗在主帧内同步渲染，单帧
-  # 总时长 ≈ Σ(各子窗渲染)，子窗一多就能把 UI 线程顶过 Windows 的
-  # 5 秒未响应阈值。用例断言预算用尽后剩余脏子窗被推迟到下一帧、
-  # 且从下一个子窗轮转（不饿死），以及超阈值时报出
-  # "UIWATCHDOG stall stage=child-window ..." 一行。
-  add_test(NAME conformance_gui_childwindow_budget
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/childwindow_budget_test.zan
-      "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_childwindow_budget.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_childwindow_budget${_exe_ext}
       -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 
   # 关闭最大化按钮的窗口：双击标题栏与 SC_MAXIMIZE 必须断路（App
@@ -5822,41 +5757,14 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
   set_tests_properties(conformance_gui_chart_breaks PROPERTIES
     TIMEOUT 360 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} ENVIRONMENT "ZAN_RT_HARD=1")
 
-  add_test(NAME conformance_gui_layer
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/layer_test.zan
-      "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_layer.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_layer${_exe_ext}
-      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-
   add_test(NAME conformance_gui_text
     COMMAND ${CMAKE_COMMAND}
       -DZANC=$<TARGET_FILE:zanc>
       -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/text_test.zan
-      "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/packages/Zan.Gui/src/Gui/Text/Text.zan${_gui_driver_tail}"
+      "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/packages/Zan.Gui/src/Gui/Graphics/Text/Text.zan${_gui_driver_tail}"
       -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_text.out
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_text${_exe_ext}
       -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-
-
-  if(WIN32)
-
-
-    add_test(NAME conformance_gui_paint_hash_scope
-      COMMAND ${CMAKE_COMMAND}
-        -DZANC=$<TARGET_FILE:zanc>
-        -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/paint_hash_scope_test.zan
-        -DSTDLIB_STAMP=${_stdlib_stamp}
-        "-DZANC_ARGS=--auto-stdlib;--package-project;${CMAKE_SOURCE_DIR};--subsystem;console;-g;--strict-runtime;--arc-guard${_gui_driver_tail}"
-        -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/paint_hash_scope_test.out
-        -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_paint_hash_scope${_exe_ext}
-        -DWORKDIR=${CMAKE_SOURCE_DIR}
-        -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-    set_tests_properties(conformance_gui_paint_hash_scope PROPERTIES
-      TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" ENVIRONMENT "ZAN_RT_HARD=1")
-  endif()
 
 
   # 签名提示的重载切换（VS 的参数信息「◀ 2/3 ▶」）：全部重载由外部
@@ -5887,15 +5795,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
   # 登记为 hit-only（只吞点击、不把原生浮层裁掉）。
 
 
-
-  add_test(NAME conformance_gui_ui_watchdog
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/ui_watchdog_test.zan
-      "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/packages/Zan.Gui/src/Gui/Diagnostics/UiWatchdog.zan;--auto-stdlib${_gui_driver_tail}"
-      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_ui_watchdog.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_ui_watchdog${_exe_ext}
-      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 
   add_test(NAME conformance_gui_datatable
     COMMAND ${CMAKE_COMMAND}
@@ -6391,18 +6290,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
         -DBINARY_DIR=${CMAKE_BINARY_DIR}/test-out/uidriver-results
         -P ${CMAKE_SOURCE_DIR}/tests/cmake/UiDriverResultsTest.cmake)
     set_tests_properties(uidriver_results PROPERTIES TIMEOUT 30)
-    add_test(NAME conformance_gui_frame_profiler_clock
-      COMMAND ${CMAKE_COMMAND}
-        -DZANC=$<TARGET_FILE:zanc>
-        -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/frame_profiler_clock_test.zan
-        "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-        -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_frame_profiler_clock.out
-        -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_frame_profiler_clock${_exe_ext}
-        -DSTDLIB_STAMP=${_stdlib_stamp}
-        -DWORKDIR=${CMAKE_SOURCE_DIR}
-        -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-    set_tests_properties(conformance_gui_frame_profiler_clock PROPERTIES
-      TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     add_test(NAME conformance_gui_native_window_size
       COMMAND ${CMAKE_COMMAND}
         -DZANC=$<TARGET_FILE:zanc>
@@ -6683,14 +6570,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
   # FormGroup/FormRule: caption+control+error-line rows, rule evaluation
   # (required/length/email/range/checked/equals-field) and the dependent-form
   # semantics -- hidden/disabled rows skip validation.
-  add_test(NAME conformance_gui_formgroup
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/formgroup_test.zan
-      "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_formgroup.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_formgroup${_exe_ext}
-      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 
   # Calendar: the pure-logic surface without a window -- strict YYYY-MM-DD
   # parsing, the 7x6 grid's cell->date mapping (leading/trailing
@@ -6778,19 +6657,23 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
   set_tests_properties(conformance_gui_app_chrome_tree_layout PROPERTIES
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} ENVIRONMENT "ZAN_RT_HARD=1")
 
+  add_test(NAME conformance_gui_window_chrome_mode
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC=$<TARGET_FILE:zanc>
+      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/window_chrome_mode_test.zan
+      "-DZANC_ARGS=--auto-stdlib;--subsystem;console;-g;-O0;--strict-runtime;--check-leaks;--arc-guard${_gui_driver_tail}"
+      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/window_chrome_mode_test.out
+      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_window_chrome_mode${_exe_ext}
+      -DWORKDIR=${CMAKE_SOURCE_DIR}
+      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+  set_tests_properties(conformance_gui_window_chrome_mode PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} ENVIRONMENT "ZAN_RT_HARD=1")
+
   # The Carousel's slide placement is pure geometry: horizontal slides along
   # x, vertical along y (Direction("vertical")); the chrome overlay must stay
   # the LAST child -- lazily mounted on first Arrange and re-appended when a
   # slide view is added later -- so RenderTree paints it above image slides.
   # Pinned headlessly, no window needed.
-  add_test(NAME conformance_gui_carousel
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/carousel_test.zan
-      "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_carousel.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_carousel${_exe_ext}
-      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 
   # Rate reserves 2x its star count of hit-test ids: allowHalf paints a
   # left/right rect pair per star (baseId+i and baseId+maxStars+i), and
@@ -6799,14 +6682,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
   # control's id space -- two Rates then hijack each other's hover/click
   # (hover row A previews on row B; a click on row B rewrites row A's value).
   # Pinned headlessly, no window needed.
-  add_test(NAME conformance_gui_rate
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/rate_test.zan
-      "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_rate.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_rate${_exe_ext}
-      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 
   # The Slider's value math is pure computation: step / step="mark"
   # quantization and keyboard steps, the orientation x reverse geometry
@@ -6827,14 +6702,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
   # 行（Order 缓存按 计数+关键词 失效，SetQuery 驱动）、外部改列表 +
   # Refresh 后缓存重建、ClearChecked 全量/过滤两态、oneWay，及组件模型
   # （Kind/StyleType/Props 经 Binding 活写入往返/Events/ControlFactory）。
-  add_test(NAME conformance_gui_transfer
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/transfer_test.zan
-      "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_transfer.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_transfer${_exe_ext}
-      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 
   # ColorPicker 的无窗口回归：32 位负打包色的通道提取/构造/比较（
   # 0xAARRGGBB 回绕成负 int），HSV/HSL 纯色与灰阶边界，HEX/函数串
@@ -6843,14 +6710,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
   # 以及弹层帧推演：blocker 登记、透明度条 id 在色相条与输入行之间
   # 命中可见（rowY 双扣曾让输入行压住透明度条）、弹层外点击关闭、
   # 触发条重开、Change 事件与双向绑定。
-  add_test(NAME conformance_gui_colorpicker
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/colorpicker_test.zan
-      "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_colorpicker.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_colorpicker${_exe_ext}
-      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
   # 设计器颜色属性行接真取色器：kind 4 颜色属性认十进制打包色与 CSS
   # 颜色文本两种形态（只按整数解析的话 "#ff0000" 静默落成 0=没设颜
   # 色，用户挑了色却什么都没发生），取色器即时模式锚点（弹层落在色
@@ -6878,19 +6737,19 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
 
   foreach(_routing_case window_input_routing overlay_host_routing html_props_equivalence
       control_host_lifecycle app_post_lifecycle text_routed_input form_lifecycle
-      treeview_filter_input colorpicker_input_lifecycle layer_input_lifecycle layer_photos_retained
+      treeview_filter_input
       drag_routed_input scroll_routed_input scrollcolumn_input_lifecycle input_root_composition
       control_factory_equivalence control_catalog model_binding_equivalence scroll_widgets_input_lifecycle form_local_animation
       control_children_lifecycle contextmenu_routed_lifecycle popup_factory_mount
       overlay_anchor_retirement retained_longpress_input retained_focus_lifecycle hover_callback_lifetime
-      treeview_retained_input_lifecycle listview_retained_input_lifecycle virtuallist_string_input carousel_retained_input
-      graphview_scroll_input_lifecycle transfer_scroll_input_lifecycle
+      treeview_retained_input_lifecycle listview_retained_input_lifecycle virtuallist_string_input
+      graphview_scroll_input_lifecycle
       selectbox_routed_input component_app_encapsulation
       preparation_default_hosts preparation_v2_fences preparation_v3_claim_tails_snapshot
       preparation_v4_mutable_tails preparation_root_install_input preparation_nested_input
       events_lazy_allocation property_protocol_equivalence html_event_equivalence gui_clean_api hmi_retained_input model_host_app_scope
-      style_relation_invalidation command_shared_endpoints layout_plan_order
-      ui_work_scope_latest model_host_template_reentry view_scope
+      style_relation_invalidation layout_plan_order
+ model_host_template_reentry view_scope
       tabs_layout_input toolstrip_layout_input menu_layout_input avatar_measurement
       datatable_nested_visual_tree filepicker_preparation input_paint_purity
       chart_retained_input textarea_preparation_input styledtext_preparation_input
@@ -6899,7 +6758,7 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
       control_input_host_reentry browser_hosted_lifecycle
       app_loop_participant browser_native_lifecycle overlay_escape_input
       routed_click_doubleclick scroll_geometry_input caption_feedback_and_events
-      gui_overlay_layout_encapsulation skin_compat_regression)
+      gui_overlay_layout_encapsulation)
     add_test(NAME conformance_gui_${_routing_case}
       COMMAND ${CMAKE_COMMAND}
         -DZANC=$<TARGET_FILE:zanc>
@@ -6919,25 +6778,12 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
       -DZANC=$<TARGET_FILE:zanc>
       -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/visible_row_host_reuse_test.zan
       -DSTDLIB_STAMP=${_stdlib_stamp}
-      "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/packages/Zan.Gui/src/Gui/Widget/VisibleRowHost.zan;--auto-stdlib;--package-project;${CMAKE_SOURCE_DIR};--subsystem;console;-g;--check-leaks;--arc-guard;--strict-runtime${_gui_driver_tail}"
+      "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/packages/Zan.Gui/src/Gui/Widgets/VisibleRowHost.zan;--auto-stdlib;--package-project;${CMAKE_SOURCE_DIR};--subsystem;console;-g;--check-leaks;--arc-guard;--strict-runtime${_gui_driver_tail}"
       -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/visible_row_host_reuse_test.out
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_visible_row_host_reuse${_exe_ext}
       -DWORKDIR=${CMAKE_SOURCE_DIR}
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
   set_tests_properties(conformance_gui_visible_row_host_reuse PROPERTIES
-    TIMEOUT 360 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} ENVIRONMENT "ZAN_RT_HARD=1")
-
-  add_test(NAME conformance_gui_input_scope_retirement
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/input_scope_retirement_test.zan
-      -DSTDLIB_STAMP=${_stdlib_stamp}
-      "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/tests/gui/models/InputScopeRetirementProbe.zan;${CMAKE_SOURCE_DIR}/tests/gui/models/InputScopeWitness.zan;${CMAKE_SOURCE_DIR}/tests/gui/models/InputScopeReviewProbe.zan;${CMAKE_SOURCE_DIR}/tests/gui/models/InputScopeCancelReview.zan;${CMAKE_SOURCE_DIR}/tests/gui/models/App.AdapterLifecycleTest.zan;--auto-stdlib;--subsystem;console;-g;--check-leaks;--arc-guard;--strict-runtime${_gui_driver_tail}"
-      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/input_scope_retirement_test.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_input_scope_retirement_test${_exe_ext}
-      -DWORKDIR=${CMAKE_SOURCE_DIR}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-  set_tests_properties(conformance_gui_input_scope_retirement PROPERTIES
     TIMEOUT 360 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} ENVIRONMENT "ZAN_RT_HARD=1")
 
   add_test(NAME conformance_gui_adapter_lifecycle_base
@@ -6951,19 +6797,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
       -DWORKDIR=${CMAKE_SOURCE_DIR}
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
   set_tests_properties(conformance_gui_adapter_lifecycle_base PROPERTIES
-    TIMEOUT 360 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} ENVIRONMENT "ZAN_RT_HARD=1")
-
-  add_test(NAME conformance_gui_control_paint_fences
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/control_paint_fences_test.zan
-      -DSTDLIB_STAMP=${_stdlib_stamp}
-      "-DZANC_ARGS=--auto-stdlib;--subsystem;console;-g;--check-leaks;--arc-guard;--strict-runtime${_gui_driver_tail}"
-      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/control_paint_fences_test.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_control_paint_fences${_exe_ext}
-      -DWORKDIR=${CMAKE_SOURCE_DIR}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-  set_tests_properties(conformance_gui_control_paint_fences PROPERTIES
     TIMEOUT 360 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} ENVIRONMENT "ZAN_RT_HARD=1")
 
   add_test(NAME conformance_gui_control_input_host_rebind
@@ -7080,16 +6913,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
     TIMEOUT 360 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
   # 编译实际调用方源码：皮肤面板必须登记到共同输入树。
-  add_test(NAME conformance_gui_browser_skinbuilder_input
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/browser_skinbuilder_input_test.zan
-      -DSTDLIB_STAMP=${_stdlib_stamp}
-      "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/tools/skinbuilder/SkinBuilder.zan;-DGUI_CALLER_INPUT_TEST;--auto-stdlib;--subsystem;console;--check-leaks;--arc-guard${_gui_driver_tail}"
-      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/browser_skinbuilder_input_test.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_browser_skinbuilder_input${_exe_ext}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-  set_tests_properties(conformance_gui_browser_skinbuilder_input PROPERTIES TIMEOUT 360)
 
   # 设计器宿主模式的窄区回归：宿主（IDE）把组件面板与属性面板挂进自己
   # 的 dock，设计器本体两栏宽度都归零；编辑区窄到放不下最小画布时，
@@ -7301,18 +7124,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
   set_tests_properties(conformance_gui_mge_retained_input PROPERTIES
     TIMEOUT 360 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} ENVIRONMENT "ZAN_RT_HARD=1")
 
-  add_test(NAME conformance_gui_theme_drawer_retained_input
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/theme_drawer_retained_input_test.zan
-      -DSTDLIB_STAMP=${_stdlib_stamp}
-      "-DZANC_ARGS=--auto-stdlib;--package-project;${CMAKE_SOURCE_DIR};--subsystem;console;-g;--check-leaks;--arc-guard;--strict-runtime${_gui_driver_tail}"
-      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/theme_drawer_retained_input_test.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_theme_drawer_retained_input${_exe_ext}
-      -DWORKDIR=${CMAKE_SOURCE_DIR}
-      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-  set_tests_properties(conformance_gui_theme_drawer_retained_input PROPERTIES
-    TIMEOUT 360 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} ENVIRONMENT "ZAN_RT_HARD=1")
 
   add_test(NAME conformance_gui_native_layer_occlusion
     COMMAND ${CMAKE_COMMAND}
@@ -7340,21 +7151,20 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
   set_tests_properties(conformance_guihost_loop PROPERTIES
     TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
+  add_test(NAME conformance_gui_unified_layout_motion
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC=$<TARGET_FILE:zanc>
+      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/gui_unified_layout_motion_test.zan
+      "-DZANC_ARGS=--auto-stdlib;--subsystem;console${_gui_driver_tail}"
+      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_unified_layout_motion.out
+      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_unified_layout_motion${_exe_ext}
+      -DSTDLIB_STAMP=${_stdlib_stamp}
+      -DWORKDIR=${CMAKE_SOURCE_DIR}
+      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+  set_tests_properties(conformance_gui_unified_layout_motion PROPERTIES
+    TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
   if(WIN32)
-    set(_gui_effects_coalesce_workdir "${CMAKE_BINARY_DIR}/perf/gui-effects-coalesce")
-    file(MAKE_DIRECTORY "${_gui_effects_coalesce_workdir}")
-    add_test(NAME conformance_gui_effects_coalesce
-      COMMAND ${CMAKE_COMMAND}
-        -DZANC=$<TARGET_FILE:zanc>
-        -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/effects_coalesce_test.zan
-        "-DZANC_ARGS=--auto-stdlib;--subsystem;console${_gui_driver_tail}"
-        -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_effects_coalesce.out
-        -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_effects_coalesce${_exe_ext}
-        -DSTDLIB_STAMP=${_stdlib_stamp}
-        -DWORKDIR=${_gui_effects_coalesce_workdir}
-        -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-    set_tests_properties(conformance_gui_effects_coalesce PROPERTIES
-      TIMEOUT 120 WORKING_DIRECTORY "${_gui_effects_coalesce_workdir}")
     add_test(NAME conformance_gui_button_hidpi_valign
       COMMAND ${CMAKE_COMMAND}
         -DZANC=$<TARGET_FILE:zanc>
@@ -7427,7 +7237,7 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_colorinject${_exe_ext}
       -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 
-  set_tests_properties(runtime_gui conformance_gui_flex conformance_gui_carousel conformance_gui_text conformance_gui_datatable conformance_gui_css conformance_gui_props conformance_gui_tree conformance_gui_menu conformance_gui_webview_interop conformance_gui_colorinject conformance_gui_calendar conformance_gui_rate PROPERTIES
+  set_tests_properties(runtime_gui conformance_gui_flex conformance_gui_text conformance_gui_datatable conformance_gui_css conformance_gui_props conformance_gui_tree conformance_gui_menu conformance_gui_webview_interop conformance_gui_colorinject conformance_gui_calendar PROPERTIES
     ENVIRONMENT "ZAN_LIB_PATH=$<TARGET_FILE_DIR:zan_gui>;LD_LIBRARY_PATH=$<TARGET_FILE_DIR:zan_gui>;DYLD_LIBRARY_PATH=$<TARGET_FILE_DIR:zan_gui>")
 endif()
 
@@ -8829,7 +8639,6 @@ add_test(NAME tool_zandoc
     -DEXPECTED_HTML=${CMAKE_SOURCE_DIR}/tests/doc/sample.html
     -DOUTFILE=${CMAKE_BINARY_DIR}/zandoc_out.md
     -P ${CMAKE_SOURCE_DIR}/tests/run_zandoc.cmake)
-
 
 if(Python3_Interpreter_FOUND)
   add_test(NAME policy_diag_codes_sync

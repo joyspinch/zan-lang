@@ -24,9 +24,9 @@ set(_budget
   "packages/Zan.Gui/src/Gui/Core/FocusManager.zan=1"                   # FNV-1a 32-bit hash offset basis (0x811C9DC5)
   "packages/Zan.Gui/src/Gui/Core/IdHash.zan=2"                         # FNV-1a 32-bit hash offset basis (0x811C9DC5)
   "packages/Zan.Gui/src/Gui/Core/WidgetId.zan=1"                       # FNV-1a 32-bit hash offset basis (0x811C9DC5)
-  "packages/Zan.Gui/src/Gui/Rendering/Canvas.zan=1"                    # RGB 24-bit channel mask (0x00FFFFFF)
-  "packages/Zan.Gui/src/Gui/Rendering/Canvas.Text.zan=2"               # RGB 24-bit channel mask (0x00FFFFFF)
-  "packages/Zan.Gui/src/Gui/Text/RichTextParser.zan=6"                 # inline rich-text #R/#Y/#B/#G/#H/#L shortcut tags
+  "packages/Zan.Gui/src/Gui/Graphics/Canvas.zan=1"                   # RGB 24-bit channel mask (0x00FFFFFF)
+  "packages/Zan.Gui/src/Gui/Graphics/Canvas.Text.zan=2"              # RGB 24-bit channel mask (0x00FFFFFF)
+  "packages/Zan.Gui/src/Gui/Graphics/Text/RichTextParser.zan=6"      # inline rich-text #R/#Y/#B/#G/#H/#L shortcut tags
   "packages/Zan.Gui.DataTable/src/Gui/Component/DataTable/Features/Sort.zan=1"          # FNV-1a hash offset basis (0x811C9DC5)
   "packages/Zan.Gui.DataTable/src/Gui/Component/DataTable/Models/QueryDescriptor.zan=2" # FNV-1a hash offset basis (0x811C9DC5)
   "packages/Zan.Gui.DataTable/src/Gui/Component/DataTable/Models/RowStyle.zan=8"        # RowStyle.Warning/Danger/Success/Muted model presets
@@ -42,17 +42,17 @@ file(GLOB_RECURSE _sources "${ROOT}/packages/Zan.Gui*/src/Gui/*.zan")
 set(_fail "")
 foreach(_f ${_sources})
   file(RELATIVE_PATH _rel "${ROOT}" "${_f}")
-  if(_rel MATCHES "^packages/Zan.Gui[^/]*/src/Gui/Backend/")
+  if(_rel MATCHES "^packages/Zan.Gui[^/]*/src/Gui/Platform/")
     continue()
   endif()
   if(_rel IN_LIST _skip_files)
     continue()
   endif()
-  if(_rel STREQUAL "packages/Zan.Gui/src/Gui/Styling/Theme.zan"
-     OR _rel STREQUAL "packages/Zan.Gui/src/Gui/Styling/Style/Style.zan"
-     OR _rel STREQUAL "packages/Zan.Gui/src/Gui/Styling/Style/Style.Defaults.zan"
-     OR _rel STREQUAL "packages/Zan.Gui/src/Gui/Styling/StyleBox/StyleBox.zan"
-     OR _rel STREQUAL "packages/Zan.Gui/src/Gui/Rendering/Fx.zan")
+  if(_rel STREQUAL "packages/Zan.Gui/src/Gui/Core/Styling/Theme.zan"
+     OR _rel STREQUAL "packages/Zan.Gui/src/Gui/Core/Styling/Style/Style.zan"
+     OR _rel STREQUAL "packages/Zan.Gui/src/Gui/Core/Styling/Style/Style.Defaults.zan"
+     OR _rel STREQUAL "packages/Zan.Gui/src/Gui/Core/Styling/StyleBox/StyleBox.zan"
+     OR _rel STREQUAL "packages/Zan.Gui/src/Gui/Graphics/Fx.zan")
     continue()
   endif()
   file(STRINGS "${_f}" _lines ENCODING UTF-8)

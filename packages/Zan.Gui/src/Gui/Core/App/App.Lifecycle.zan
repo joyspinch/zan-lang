@@ -1,5 +1,6 @@
 using System;
 using Gui.Backend;
+using Gui.Math;
 namespace Gui;
 public partial class App {
     public void Show() {
@@ -8,21 +9,21 @@ public partial class App {
         int realH = window.ClientHeight();
         if (realW != canvas.Width() || realH != canvas.Height()) { this.SwapCanvas(realW, realH); }
         dpiScale = window.GetDpiScale();
-        #if ANDROID || OHOS || IOS
-        if (realW > 0 && realH > 0 && designW > 0 && designH > 0) {
-            int wantW = designW * dpiScale / 100;
-            int wantH = designH * dpiScale / 100;
-            if (wantW > realW || wantH > realH) {
-                int fitX = realW * 100 / designW;
-                int fitY = realH * 100 / designH;
-                int fit = fitX < fitY ? fitX : fitY;
-                if (fit < 50) { fit = 50; }
-                if (fit > 400) { fit = 400; }
-                if (fit < dpiScale) { fit = dpiScale; }
-                if (fit < dpiScale) { dpiScale = fit; }
+        if (Platform.Host().ShouldClampDesignDpiScale()) {
+            if (realW > 0 && realH > 0 && designW > 0 && designH > 0) {
+                int wantW = designW * dpiScale / 100;
+                int wantH = designH * dpiScale / 100;
+                if (wantW > realW || wantH > realH) {
+                    int fitX = realW * 100 / designW;
+                    int fitY = realH * 100 / designH;
+                    int fit = fitX < fitY ? fitX : fitY;
+                    if (fit < 50) { fit = 50; }
+                    if (fit > 400) { fit = 400; }
+                    if (fit < dpiScale) { fit = dpiScale; }
+                    if (fit < dpiScale) { dpiScale = fit; }
+                }
             }
         }
-        #endif
         if (physicalStage) { dpiScale = window.GetDpiScale(); }
         this.ScaleThemeMetrics();
         scrollSpeed = 40 * dpiScale / 100;
@@ -41,7 +42,7 @@ public partial class App {
     private int nativeDpiRevision;
     private int frameDpiRevision;
     void SyncNativeDpi() {
-        #if WINDOWS || MACOS
+        if (!Platform.Host().SupportsDynamicDpiSync()) { return; }
         if (window.GetHandle() == 0) { return; }
         int scale = window.GetDpiScale();
         int bar = window.GetTitlebarHeight();
@@ -50,7 +51,6 @@ public partial class App {
         bool metricsChanged = dpiScale != scale;
         if (!metricsChanged && nativeDpiRevision == revision && titlebarH == bar && captionBtnW == button) { return; }
         nativeDpiRevision = revision;
-        this.InvalidateFormPaint();
         dpiScale = scale;
         titlebarH = bar;
         captionBtnW = button;
@@ -61,12 +61,9 @@ public partial class App {
             bgThemeGen = bgThemeGen + 1;
         }
         backdropDirty = true;
-        fxSnapValid = false;
         Damage.partialPending = false;
         Damage.forceFullNext = true;
-        this.Stats.NoteRedrawWhy("SyncNativeDpi");
         needsRedraw = true;
-        #endif
     }
     void SyncSurface() {
         this.SyncNativeDpi();
@@ -106,12 +103,9 @@ public partial class App {
         }
         if (curW == canvas.Width() && curH == canvas.Height()) { return; }
         this.SwapCanvas(curW, curH);
-        this.Stats.NoteRedrawWhy("SyncSurface");
         needsRedraw = true;
     }
     public void SetFrameBody(FrameBody body) {
-        this.ResetFormRegion();
-        this.InvalidateFormPaint();
         frameBody = body;
         App.SetFrameApp(this);
         Window.SetSizePaint(() => { App.PaintFromWndProc(); });
@@ -201,7 +195,6 @@ public partial class App {
         try {
             this.TraceFullPresent(13, true);
             this.SyncSurface();
-            this.BeginFormPaint(formPaintTicket);
             this.TraceFullPresent(13, false);
             this.TraceFullPresent(14, true);
             BeginFrame();
@@ -226,20 +219,14 @@ public partial class App {
                 this.TraceFullPresent(18, false);
                 return false;
             }
-            if (formPaintTicket != null) { this.CommitFormPaintGeometry(formPaintTicket); }
             return true;
         } catch (Exception ex) {
             this.TraceFullPresent(20, true);
             this.AbortPreparationFrame();
             this.NoteFrameError("frame", ex.Message);
-            // 这一帧残缺：丢掉那个脏区裁剪，下一帧全重绘。
             this.Damage.CancelPartialFrame();
             this.RequestRedraw();
             return false;
-        } finally {
-            formPaintFrame = false;
-            drawerOpaquePartial = false;
-            paintingSteadyDrawer = false;
         }
     }
     void RefreshScrollHover() {
@@ -264,13 +251,12 @@ public partial class App {
         }
         Control hoverFocus = this.HoverFocusTarget(next);
         focus.SetHovered(hoverFocus != null ? hoverFocus.WidgetId() : -1);
-        this.Stats.NoteRedrawWhy("scroll-hover");
         if (!needsRedraw) { this.Damage.NoteHoverDamage(previous, next); }
         needsRedraw = true;
     }
     void NoteFrameError(string origin, string message) {
         lastFrameError = origin + ": " + message;
-        frameErrors = UiErrorLog.Record(origin, message);
+        frameErrors = frameErrors + 1;
     }
     int FrameErrorCount() { return frameErrors; }
     string LastFrameError() { return lastFrameError; }
@@ -288,7 +274,6 @@ public partial class App {
         if (h < 0) { h = 0; }
         if (simulatedKeyboardHeight != h) {
             simulatedKeyboardHeight = h;
-            this.Stats.NoteRedrawWhy("KeyboardHeightChanged");
             this.RequestRedraw();
         }
     }
@@ -301,12 +286,8 @@ public partial class App {
     // 自定义标题栏占用的高度；内容应从其下方开始。
     // 边框隐藏时：移动端自动返回安全区顶部边距（避开刘海/灵动岛），桌面返回 0。
     int ContentTop() {
-        if (!showChrome) {
-            #if ANDROID || OHOS || IOS
-            return this.SafeAreaTop();
-            #else
-            return 0;
-            #endif
+        if (!showChrome || chromeMode != WindowChromeMode.Custom) {
+            return Platform.Host().IsMobileHost() ? this.SafeAreaTop() : 0;
         }
         return titlebarH;
     }
@@ -329,26 +310,14 @@ public partial class App {
         int scale = dpiScale > 0 ? dpiScale : 100;
         return (this.ClientHeight() * 100 + scale / 2) / scale;
     }
-    // 获取整窗重绘原因（分析器与测试使用）。
-    public string RedrawWhy() { return Stats.RedrawWhy; }
     public void RequestRedraw() {
         cleanHostLayoutValid = false;
         this.RequestHoverFullRedraw();
     }
     public void RequestHoverFullRedraw() {
-        this.InvalidateFormPaint();
-        if (App.PerfOn()) {
-            string why = Stats.MarkNow;
-            if (why == "") { why = "ev@" + Convert.ToString(Stats.ScopeId); }
-            this.Stats.NoteRedrawWhy(why);
-        }
         Damage.partialBlocked = true;
-        // 由状态（而非单纯悬停移动）请求的重绘可能触及任意
-        // 像素，因此它会取消悬停移动在同一事件处理中
-        // 早些时候武装的损伤裁剪帧。
         Damage.partialPending = false;
         needsRedraw = true;
-        fxSnapValid = false;
     }
     int DisplayFrameDueMs() {
         if (window.RequestDisplayFrame()) {
@@ -522,7 +491,6 @@ public partial class App {
         if (run && handler != null) {
             handler();
             cleanHostLayoutValid = false;
-            this.Stats.NoteRedrawWhy("handler");
             needsRedraw = true;
         }
     }
@@ -591,7 +559,6 @@ public partial class App {
         while (handler != null) {
             handler();
             cleanHostLayoutValid = false;
-            this.Stats.NoteRedrawWhy("handler");
             needsRedraw = true;
             handler = Dispatcher.Take();
         }
@@ -643,27 +610,16 @@ public partial class App {
         }
     }
     bool TakeDueFrame(int now) {
-        bool fxOnly = animNextMs < 0 || now < animNextMs;
-        bool fxDue = fxNextMs >= 0 && now >= fxNextMs;
+        bool animDue = animNextMs >= 0 && now >= animNextMs;
         bool serviceDue = wakeNextMs >= 0 && now >= wakeNextMs;
         if (serviceDue) { wakeNextMs = -1; }
         bool frameWakeDue = wakeFrameNextMs >= 0 && now >= wakeFrameNextMs;
-        bool pageDue = !fxOnly || needsRedraw || this.inputNeedsFrame || frameWakeDue;
-        if (fxDue && !pageDue && this.FxPresent()) { return false; }
-        if (serviceDue && !pageDue && !fxDue) { return false; }
-        if (this.QueueFormRegion(!fxOnly, frameWakeDue, fxDue)) { return false; }
-        if (!pageDue && fxOnly && animNextMs >= 0
-            && animNextMs - now <= this.FxIntervalMs()
-            && (this.ForceFullFrames() || !animRectValid || animRectAll
-                || this.HasOverlays() || blocksInputBelow)) {
-            return false;
-        }
-        this.QueueFormPaint(!fxOnly, frameWakeDue || fxDue || serviceDue);
-        if (!fxOnly || frameWakeDue || serviceDue) { cleanHostLayoutValid = false; }
+        bool pageDue = animDue || needsRedraw || this.inputNeedsFrame || frameWakeDue;
+        if (serviceDue && !pageDue) { return false; }
+        if (animDue || frameWakeDue || serviceDue) { cleanHostLayoutValid = false; }
         if (frameWakeDue) { wakeFrameNextMs = -1; }
-        this.Stats.NoteRedrawWhy(fxOnly && frameWakeDue ? "wake" : "ProcessEvent");
         needsRedraw = true;
-        if (!fxOnly && animRectValid && !animRectAll
+        if (animDue && animRectValid && !animRectAll
             && !this.inputNeedsFrame
             && !this.ForceFullFrames()
             && !this.HasOverlays() && !blocksInputBelow) {
@@ -681,22 +637,12 @@ public partial class App {
             Damage.dmgY = adY;
             Damage.dmgW = adR - adX;
             Damage.dmgH = adB - adY;
-            // 记下的是这一帧*声明*的范围，不是刚算出的并集。存并集会
-            // 让「上一帧画过的」逐帧吞进更早各帧的范围而永不收缩：几十
-            // 帧之后裁剪矩形就是全窗，于是每个动画帧都整窗光栅一遍 ——
-            // 名义上是局部帧，代价却是整窗帧。
             animPrevValid = true;
             animPX = animRX;
             animPY = animRY;
             animPW = animRW;
             animPH = animRH;
             Damage.partialPending = true;
-        }
-        // 整窗页在 PresentFrame 直接合成当前 Fx；局部页先推进条带外，
-        // 只声明损伤，页面帧尾合成条带并呈现一次。快照失效时重建整页。
-        if (fxDue && Damage.partialPending && !Damage.forceFullNext
-            && !this.inputNeedsFrame && !fxPagePending) {
-            if (!this.FxPresent(false)) { Damage.partialPending = false; }
         }
         return true;
     }
@@ -709,7 +655,6 @@ public partial class App {
             || (wakeFrameNextMs >= 0 && wakeFrameNextMs < deadline)) {
             deadline = wakeFrameNextMs;
         }
-        if (deadline < 0 || (fxNextMs >= 0 && fxNextMs < deadline)) { deadline = fxNextMs; }
         if (deadline < 0 || now < deadline) { return; }
         this.TakeDueFrame(now);
     }

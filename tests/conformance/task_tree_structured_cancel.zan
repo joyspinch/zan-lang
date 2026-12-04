@@ -1,0 +1,98 @@
+using System;
+using System.Threading;
+
+// B-ID239(6)：1-to-N 侵入式任务树 + 结构化取消传播 + 父任务收尾策略。
+// 场景 A：显式挂接，取消父作用域 => 整棵子树收到取消（结构化传播）。
+// 场景 B：父作用域先于子任务收尾 => 剩余子任务同样被取消，不留下孤儿任务。
+// 场景 C：TaskGroup 隐式挂接到当前协程作用域，取消传播同样成立。
+class TreeState {
+    public int started;
+    public int cancelled;
+    public int finished;
+}
+
+class Program {
+    static async int Leaf(TreeState s, int delayMs) {
+        s.started = s.started + 1;
+        await Task.Delay(delayMs);
+        if (Task.IsCancellationRequested() != 0) {
+            s.cancelled = s.cancelled + 1;
+            return -1;
+        }
+        s.finished = s.finished + 1;
+        return 0;
+    }
+
+    static async int Scope(TreeState s, int delayMs) {
+        await Task.Delay(delayMs);
+        return 0;
+    }
+
+    // 场景 C：在自己的协程作用域里开任务组（TaskGroup.Add 自动挂到当前任务树下）。
+    static async int ScopeWithGroup(TreeState s) {
+        TaskGroup g = new TaskGroup();
+        g.Add(Task.Spawn(Program.Leaf(s, 150)));
+        g.Add(Task.Spawn(Program.Leaf(s, 150)));
+        await Task.Delay(400);
+        g.Dispose();
+        return 0;
+    }
+
+    static void Report(string tag, TreeState s) {
+        Console.WriteLine(tag + "_started=" + Convert.ToString(s.started) +
+                           " " + tag + "_cancelled=" + Convert.ToString(s.cancelled) +
+                           " " + tag + "_finished=" + Convert.ToString(s.finished));
+    }
+
+    static async int Run() {
+        // ---- 场景 A：结构化取消传播 ----
+        TreeState a = new TreeState();
+        long scopeA = Task.Spawn(Program.Scope(a, 400));
+        long leafA1 = Task.Spawn(Program.Leaf(a, 200));
+        long leafA2 = Task.Spawn(Program.Leaf(a, 200));
+        long leafA3 = Task.Spawn(Program.Leaf(a, 200));
+        TaskTree.RegisterChild(scopeA, leafA1);
+        TaskTree.RegisterChild(scopeA, leafA2);
+        TaskTree.RegisterChild(scopeA, leafA3);
+        await Task.Delay(40);
+        Console.WriteLine("scope_children=" + Convert.ToString(TaskTree.ChildCount(scopeA)));
+        TaskTree.CancelTree(scopeA);
+        await Task.Delay(300);
+        Report("propagate", a);
+        List<long> leavesA = new List<long>();
+        leavesA.Add(leafA1);
+        leavesA.Add(leafA2);
+        leavesA.Add(leafA3);
+        Console.WriteLine("propagate_active=" + Convert.ToString(TaskTree.CountActive(leavesA)));
+
+        // ---- 场景 B：父任务收尾策略（无孤儿）----
+        TreeState b = new TreeState();
+        long scopeB = Task.Spawn(Program.Scope(b, 50));
+        long leafB1 = Task.Spawn(Program.Leaf(b, 120));
+        long leafB2 = Task.Spawn(Program.Leaf(b, 120));
+        TaskTree.RegisterChild(scopeB, leafB1);
+        TaskTree.RegisterChild(scopeB, leafB2);
+        await Task.Delay(300);
+        Report("retire", b);
+        List<long> leavesB = new List<long>();
+        leavesB.Add(leafB1);
+        leavesB.Add(leafB2);
+        Console.WriteLine("retire_active=" + Convert.ToString(TaskTree.CountActive(leavesB)));
+
+        // ---- 场景 C：TaskGroup 隐式挂接 ----
+        TreeState c = new TreeState();
+        long scopeC = Task.Spawn(Program.ScopeWithGroup(c));
+        await Task.Delay(40);
+        Console.WriteLine("group_children=" + Convert.ToString(TaskTree.ChildCount(scopeC)));
+        TaskTree.CancelTree(scopeC);
+        await Task.Delay(300);
+        Report("group", c);
+
+        Console.WriteLine("ok");
+        return 0;
+    }
+
+    static async void Main() {
+        await Program.Run();
+    }
+}

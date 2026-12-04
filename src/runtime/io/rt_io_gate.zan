@@ -28,10 +28,51 @@ static class IoGate {
     const long G_REFCNT = 24L;
     const long G_CLOSED = 28L;
     const long G_LOCK = 32L;
-    const ulong G_SIZE = 96UL;
+    // B-ID240：等待节点内嵌在门对象自身里——常用并发度下"零堆分配"等待。
+    // G_POOL_FREE：空闲节点下标链头（-1 = 空池）；空闲节点的 W_NEXT 存下一个空闲下标。
+    const long G_POOL_FREE = 96L;
+    const long G_WAITERS = 104L;
+    const int GATE_POOL_N = 8;
+    const ulong G_SIZE = 104UL + W_SIZE * (ulong)GATE_POOL_N;
+    const nint GATE_POOL_EMPTY = -1;
 
     static void Lock(nint g) { IoPlat.MutexLock(g + (nint)G_LOCK); }
     static void Unlock(nint g) { IoPlat.MutexUnlock(g + (nint)G_LOCK); }
+
+    // ---- 内嵌等待节点池（无堆分配的侵入式 waiter）----
+
+    static bool WaiterIsInline(nint g, nint w) {
+        return w >= g + (nint)G_WAITERS && w < g + (nint)G_WAITERS + (nint)((long)GATE_POOL_N * (long)W_SIZE);
+    }
+
+    // 取一个等待节点：先用内嵌池，池空才回落堆分配（并发度超过 GATE_POOL_N 时）。
+    // 调用方持门锁。空闲链的"下一跳"存放在空闲节点自己的 W_NEXT 域（-1 收尾）。
+    static nint WaiterTake(nint g) {
+        long idx = NativeMemory.AsRef<long>((g) + (nint)(G_POOL_FREE));
+        if (idx >= 0L && idx < (long)GATE_POOL_N) {
+            nint w = g + (nint)G_WAITERS + (nint)(idx * (long)W_SIZE);
+            long nextIdx = NativeMemory.AsRef<long>(w + (nint)(W_NEXT));
+            NativeMemory.AsRef<long>((g) + (nint)(G_POOL_FREE)) = nextIdx;
+            IoPlat.CMemset(w, 0, W_SIZE);
+            return w;
+        }
+        return IoPlat.CCalloc(1UL, W_SIZE);
+    }
+
+    // 归还等待节点：内嵌节点清零后回池，堆节点才 CFree。调用方持门锁。
+    static void WaiterPut(nint g, nint w) {
+        if (w == (nint)0) return;
+        if (!WaiterIsInline(g, w)) {
+            IoPlat.CFree(w);
+            return;
+        }
+        long idx = (long)((w - (g + (nint)G_WAITERS)) / (nint)((long)W_SIZE));
+        if (idx < 0L || idx >= (long)GATE_POOL_N) return;
+        IoPlat.CMemset(w, 0, W_SIZE);
+        long head = NativeMemory.AsRef<long>((g) + (nint)(G_POOL_FREE));
+        NativeMemory.AsRef<long>(w + (nint)(W_NEXT)) = head;
+        NativeMemory.AsRef<long>((g) + (nint)(G_POOL_FREE)) = idx;
+    }
 
     static void Destroy(nint g) {
         IoPlat.MutexDestroy(g + (nint)G_LOCK);
@@ -89,7 +130,7 @@ static class IoGate {
             NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) = NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) - 1;
         }
         NativeMemory.AsRef<nint>((w) + (nint)(W_GATE)) = (nint)0;
-        IoPlat.CFree(w);
+        WaiterPut(g, w);
     }
 
     static void Complete(nint g, nint w, ref nint ready) {
@@ -137,6 +178,8 @@ static class IoGate {
         nint g = IoPlat.CCalloc(1UL, G_SIZE);
         if (g == (nint)0) return 0L;
         NativeMemory.AsRef<int>((g) + (nint)(G_REFCNT)) = 1;
+        // 内嵌等待节点池：空闲链初始为"空"（-1 收尾）。
+        NativeMemory.AsRef<long>((g) + (nint)(G_POOL_FREE)) = (long)GATE_POOL_EMPTY;
         IoPlat.MutexInit(g + (nint)G_LOCK);
         return (long)g;
     }
@@ -144,12 +187,14 @@ static class IoGate {
     static long PrepareInternal(long handle, int timed) {
         nint g = (nint)handle;
         if (g == (nint)0) return 0L;
-        nint w = IoPlat.CCalloc(1UL, W_SIZE);
-        if (w == (nint)0) return 0L;
         Lock(g);
         if (NativeMemory.AsRef<int>((g) + (nint)(G_CLOSED)) != 0) {
             Unlock(g);
-            IoPlat.CFree(w);
+            return 0L;
+        }
+        nint w = WaiterTake(g);
+        if (w == (nint)0) {
+            Unlock(g);
             return 0L;
         }
         NativeMemory.AsRef<nint>((w) + (nint)(W_GATE)) = g;
@@ -282,7 +327,7 @@ static class IoGate {
             IoPlat.WakeCo(frame, step);
             return;
         }
-        nint w = IoPlat.CCalloc(1UL, W_SIZE);
+        nint w = WaiterTake(g);
         if (w == (nint)0) {
             Unlock(g);
             IoPlat.WakeCo(frame, step);
