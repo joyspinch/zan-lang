@@ -3,9 +3,11 @@
 
 The linker stamps the current time into the PE header (and into the CodeView
 debug directory), so two builds of the same sources differ in exactly those
-bytes even when the compiler output is identical.  This gate therefore
-compares artifacts with the build-time stamps normalized away, and reports
-what remains.
+bytes even when the compiler output is identical.  On macOS the same role is
+played by the Mach-O LC_UUID and the ad-hoc code signature (whose identifier
+is the output file name, so even its length changes with the name).  This
+gate therefore compares artifacts with those build stamps normalized away,
+and reports what remains.
 
 Modes
 -----
@@ -58,6 +60,51 @@ def _rva_to_offset(out: bytes, e_lfanew: int, rva: int):
     return None
 
 
+# Mach-O (64-bit, little-endian) load commands touched by normalization.
+MH_MAGIC_64_LE = b"\xcf\xfa\xed\xfe"
+LC_SEGMENT_64 = 0x19
+LC_UUID = 0x1B
+LC_CODE_SIGNATURE = 0x1D
+
+
+def normalize_macho(blob: bytes) -> bytes:
+    """Strip the Mach-O build identity so two links of the same content compare equal.
+
+    - LC_UUID: zeroed (ld derives it per link, not from the compiler output).
+    - LC_CODE_SIGNATURE: the signature blob is cut off (it hashes the header,
+      which holds the UUID, and embeds the output file name as identifier) and
+      its datasize field is zeroed.
+    - __LINKEDIT filesize/vmsize: zeroed, since they include the signature.
+    Everything before the signature -- all code, data, symbols and the rest of
+    the link-edit data -- is still compared byte for byte.
+    """
+    out = bytearray(blob)
+    if len(out) < 32:
+        return bytes(out)
+    ncmds, sizeofcmds = struct.unpack_from("<II", out, 16)
+    off, end = 32, 32 + sizeofcmds
+    sig_off = None
+    for _ in range(ncmds):
+        if off + 8 > min(end, len(out)):
+            break
+        cmd, cmdsize = struct.unpack_from("<II", out, off)
+        if cmdsize < 8:
+            break
+        if cmd == LC_UUID and off + 24 <= len(out):
+            out[off + 8:off + 24] = b"\0" * 16
+        elif cmd == LC_CODE_SIGNATURE and off + 16 <= len(out):
+            sig_off = struct.unpack_from("<I", out, off + 8)[0]
+            out[off + 12:off + 16] = b"\0" * 4
+        elif cmd == LC_SEGMENT_64 and off + 56 <= len(out):
+            if bytes(out[off + 8:off + 24]).rstrip(b"\0") == b"__LINKEDIT":
+                out[off + 32:off + 40] = b"\0" * 8  # vmsize
+                out[off + 48:off + 56] = b"\0" * 8  # filesize
+        off += cmdsize
+    if sig_off is not None and 0 < sig_off <= len(out):
+        del out[sig_off:]
+    return bytes(out)
+
+
 def normalize(blob: bytes) -> bytes:
     """Zero the build-time stamps so two builds of the same content compare equal.
 
@@ -65,6 +112,8 @@ def normalize(blob: bytes) -> bytes:
     IMAGE_DEBUG_DIRECTORY entry (the linker repeats the stamp there; the RSDS
     payload itself is left untouched).
     """
+    if blob[:4] == MH_MAGIC_64_LE:
+        return normalize_macho(blob)
     out = bytearray(blob)
     if out[:2] != b"MZ" or len(out) < 0x40:
         return bytes(out)
