@@ -571,3 +571,26 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
 - 扫描脚本要点：用例名跨目录会重名（conformance/golden/diag），只扫带 `.out` 的
   `tests/conformance/*.zan`，输出按名字分文件；判"新失败"前先单跑复现（并行负载下
   `log_structured` 偶发 SIGBUS、`process_control_smoke` 偶发失败）。
+
+## extern string 返回的裸 char* 与对齐（2026-12-04）
+
+- **症状**：zanc2 编的 GUI 程序大面积 SIGBUS（rc=138）且 stderr 为空；崩溃报告
+  （`~/Library/Logs/DiagnosticReports/*.ips`，lldb 附加失败时用它）栈顶是
+  `zan_str_retain` ← `PosixLibraryLoader.GetSymbol`。
+- **根因**：`[DllImport] extern string dlerror()` 返回 C 缓冲区指针，运行时按设计
+  "容忍外来指针"（读 `p-8` 头字，标签不是 `ZANS` 就跳过），但读头用的是原子加载；
+  外来指针不 8 对齐时这次加载跨 16 字节粒度，Apple ARM 直接 SIGBUS。Stage0 的 C 运行时
+  非原子读，所以 Stage0 编同一程序不崩——"Stage0 过 zanc2 崩"先查运行时 ABI 假设。
+- **修法**：`StrRetain/StrRelease` 对未 8 对齐指针直接返回（Zan 堆串与字面量恒 8 对齐），
+  `CaptureExcStr` 未对齐则克隆。不在编译器侧复制返回值：原生驱动也用 `extern string`
+  返回真正的 Zan 串，复制会泄漏。`case_extern_cstr_return` 守住（strchr 取偏移 1..15）。
+- 顺带：同一 conformance 扫描里 90 个 SIGBUS 用例有 69 个因此转绿。
+
+## GUI 用例跑法（易误判）
+
+- `tests/gui/*` 官方用 **Stage0 zanc** + `--package-project <root> --subsystem console
+  -g --check-leaks --arc-guard --strict-runtime --driver-dir build`。zanc2 只合成了
+  `__ZanControlCatalog` 的签名、没有函数体，`ControlFactory.Create(kind)` 恒返回 null——
+  用 zanc2 跑会报 "factory: null"，不是控件问题。
+- 输入是保留式视觉树路由：立即模式 `RenderTree(app)` 不再让控件可被命中，注入事件的
+  用例必须 `app.SetRootControl(ctrl)`（App 级 HitTest 为 null 即此因）。

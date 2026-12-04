@@ -4115,6 +4115,20 @@ add_test(NAME case_package_discovery_cwd
 set_tests_properties(case_package_discovery_cwd PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# `extern string` returns a raw char*: ARC on an unaligned foreign pointer must be a
+# no-op (atomic header read straddling a granule used to SIGBUS in dlerror paths).
+add_test(NAME case_extern_cstr_return
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/extern_cstr_return.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/extern_cstr_return.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/extern_cstr_return${_exe_ext}
+    "-DEXTRA_FLAGS=-O2"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_extern_cstr_return PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
 add_test(NAME package_install_mvc
   COMMAND ${CMAKE_COMMAND}
     -DZANC=$<TARGET_FILE:zanc>
