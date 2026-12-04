@@ -8752,15 +8752,26 @@ if(_zanc2_src_count EQUAL 0)
 endif()
 
 set(_zanc2_exe "${CMAKE_BINARY_DIR}/zanc2${CMAKE_EXECUTABLE_SUFFIX}")
+# Where executables have no suffix (macOS/Linux) the output file is literally
+# build/zanc2, and Ninja rejects a custom target of the same name ("multiple
+# rules generate zanc2"), which breaks the whole build tree.  Keep the
+# historical target names on Windows and use *_bin elsewhere.
+if(CMAKE_EXECUTABLE_SUFFIX STREQUAL "")
+  set(_zanc2_tgt zanc2_bin)
+  set(_zanc2_s2_tgt zanc2_stage2_bin)
+else()
+  set(_zanc2_tgt zanc2)
+  set(_zanc2_s2_tgt zanc2_stage2)
+endif()
 add_custom_command(OUTPUT "${_zanc2_exe}"
   COMMAND $<TARGET_FILE:zanc>
           ${_zanc2_srcs}
           --auto-stdlib -O2 -o "${_zanc2_exe}"
   DEPENDS zanc ${_zanc2_srcs}
   COMMENT "Building pure-Zan Stage-2 compiler (zanc2)")
-add_custom_target(zanc2 ALL DEPENDS "${_zanc2_exe}")
+add_custom_target(${_zanc2_tgt} ALL DEPENDS "${_zanc2_exe}")
 # Link-time consumption of the runtime objects: see the zan_runtime_objs gate.
-add_dependencies(zanc2 zan_runtime_objs)
+add_dependencies(${_zanc2_tgt} zan_runtime_objs)
 
 file(GLOB _zanc2_rt_core_srcs CONFIGURE_DEPENDS
   "${CMAKE_SOURCE_DIR}/src/runtime/Core/*.zan"
@@ -8771,7 +8782,7 @@ add_custom_command(OUTPUT "${_zanc2_rt_core_obj}"
   COMMAND "${_zanc2_exe}"
           ${_zanc2_rt_core_srcs}
           -c -O2 -o "${_zanc2_rt_core_obj}"
-  DEPENDS zanc2 "${_zanc2_exe}" ${_zanc2_rt_core_srcs}
+  DEPENDS ${_zanc2_tgt} "${_zanc2_exe}" ${_zanc2_rt_core_srcs}
   COMMENT "Building pure-Zan Core micro-runtime (zanc2_zanrt_core) via zanc2")
 
 set(_zanc2_stage2_exe "${CMAKE_BINARY_DIR}/zanc2_stage2${CMAKE_EXECUTABLE_SUFFIX}")
@@ -8783,9 +8794,9 @@ add_custom_command(OUTPUT "${_zanc2_stage2_exe}"
   COMMAND "${_zanc2_stage2_exe}"
           --check-only
           ${_zanc2_srcs}
-  DEPENDS zanc2 "${_zanc2_exe}" "${_zanc2_rt_core_obj}" ${_zanc2_srcs}
+  DEPENDS ${_zanc2_tgt} "${_zanc2_exe}" "${_zanc2_rt_core_obj}" ${_zanc2_srcs}
   COMMENT "Self-hosting zanc2 -> zanc2_stage2 and running Stage-2 --check-only gate")
-add_custom_target(zanc2_stage2 ALL DEPENDS "${_zanc2_stage2_exe}")
+add_custom_target(${_zanc2_s2_tgt} ALL DEPENDS "${_zanc2_stage2_exe}")
 
 # ---- Self-host gates: stdout differential + byte-level fixed point ----
 # Both gates are opt-in ctest tiers (WC §8: the whole ctest tier is opt-in),
@@ -8847,19 +8858,19 @@ if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_
   add_custom_command(OUTPUT "${_zanc2_rt_s2_core}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
     COMMAND "${_zanc2_stage2_exe}" ${_zanc2_rt_core_srcs} -c -O2 -o "${_zanc2_rt_s2_core}"
-    DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" ${_zanc2_rt_core_srcs}
+    DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}" ${_zanc2_rt_core_srcs}
     COMMENT "Building Stage-2 pure-Zan Core runtime (zanc2_rt/zanc2_zanrt_core)")
 
   add_custom_command(OUTPUT "${_zanc2_rt_io}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
     COMMAND "${_zanc2_stage2_exe}" -c -O2 --no-runtime-checks ${ZAN_RT_IO_ZAN_SRCS} -o "${_zanc2_rt_io}"
-    DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" ${ZAN_RT_IO_ZAN_SRCS}
+    DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}" ${ZAN_RT_IO_ZAN_SRCS}
     COMMENT "Building Stage-2 pure-Zan IO reactor (zanc2_rt/zanrt_io)")
 
   add_custom_command(OUTPUT "${_zanc2_rt_io_mt}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
     COMMAND "${_zanc2_stage2_exe}" -c -O2 --no-runtime-checks -DZAN_CO_DRIVER ${ZAN_RT_IO_ZAN_SRCS} -o "${_zanc2_rt_io_mt}"
-    DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" ${ZAN_RT_IO_ZAN_SRCS}
+    DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}" ${ZAN_RT_IO_ZAN_SRCS}
     COMMENT "Building Stage-2 pure-Zan M:N scheduler/IO reactor (zanc2_rt/zanrt_io_mt)")
 
   add_custom_command(
@@ -8876,7 +8887,7 @@ if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_
             "${_zanc2_rt_timer_gc}" "${_zanc2_rt_timer_sched}" "${_zanc2_rt_timer_diag}"
             "${_zanc2_rt_timer_base}" "${_zanc2_rt_timer_dbl}"
     COMMAND ${CMAKE_RANLIB} "${_zanc2_rt_timer_a}"
-    DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" ${ZAN_RT_TIMER_ZAN_SRCS} ${ZAN_RT_TIMER_BRIDGE_SRC} ${ZAN_RT_TIMER_DIAG_BRIDGE_SRC}
+    DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}" ${ZAN_RT_TIMER_ZAN_SRCS} ${ZAN_RT_TIMER_BRIDGE_SRC} ${ZAN_RT_TIMER_DIAG_BRIDGE_SRC}
     COMMENT "Building Stage-2 pure-Zan 5-way timer archive (zanc2_rt/libzantimer.a)")
 
   add_custom_command(OUTPUT "${_zanc2_rt_crash}" "${_zanc2_rt_crash_a}"
@@ -8885,49 +8896,49 @@ if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_
     COMMAND ${CMAKE_COMMAND} -E rm -f "${_zanc2_rt_crash_a}"
     COMMAND ${CMAKE_AR} rc "${_zanc2_rt_crash_a}" "${_zanc2_rt_crash}"
     COMMAND ${CMAKE_RANLIB} "${_zanc2_rt_crash_a}"
-    DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" ${ZAN_RT_CRASH_ZAN_SRCS}
+    DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}" ${ZAN_RT_CRASH_ZAN_SRCS}
     COMMENT "Building Stage-2 pure-Zan crash runtime archive (zanc2_rt/libzancrash.a)")
 
   add_custom_command(OUTPUT "${_zanc2_rt_mem}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
     COMMAND "${_zanc2_stage2_exe}" -c -O2 --no-runtime-checks ${ZAN_RT_MEM_ZAN_SRCS} -o "${_zanc2_rt_mem}"
-    DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" ${ZAN_RT_MEM_ZAN_SRCS}
+    DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}" ${ZAN_RT_MEM_ZAN_SRCS}
     COMMENT "Building Stage-2 pure-Zan slab allocator (zanc2_rt/zanrt_mem)")
 
   add_custom_command(OUTPUT "${_zanc2_rt_sync}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
     COMMAND "${_zanc2_stage2_exe}" -c -Os --no-runtime-checks ${ZAN_RT_SYNC_ZAN_SRCS} -o "${_zanc2_rt_sync}"
-    DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" ${ZAN_RT_SYNC_ZAN_SRCS}
+    DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}" ${ZAN_RT_SYNC_ZAN_SRCS}
     COMMENT "Building Stage-2 pure-Zan sync/shm runtime (zanc2_rt/zanrt_sync)")
 
   add_custom_command(OUTPUT "${_zanc2_rt_file}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
     COMMAND "${_zanc2_stage2_exe}" -c -Os --no-runtime-checks ${ZAN_RT_FILE_ZAN_SRCS} -o "${_zanc2_rt_file}"
-    DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" ${ZAN_RT_FILE_ZAN_SRCS}
+    DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}" ${ZAN_RT_FILE_ZAN_SRCS}
     COMMENT "Building Stage-2 pure-Zan file runtime (zanc2_rt/zanrt_file)")
 
   add_custom_command(OUTPUT "${_zanc2_rt_decimal}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
     COMMAND "${_zanc2_stage2_exe}" -c -Os --no-runtime-checks "${CMAKE_SOURCE_DIR}/src/runtime/rt_decimal.zan" -o "${_zanc2_rt_decimal}"
-    DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" "${CMAKE_SOURCE_DIR}/src/runtime/rt_decimal.zan"
+    DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}" "${CMAKE_SOURCE_DIR}/src/runtime/rt_decimal.zan"
     COMMENT "Building Stage-2 pure-Zan decimal runtime (zanc2_rt/zanrt_decimal)")
 
   add_custom_command(OUTPUT "${_zanc2_rt_embed}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
     COMMAND "${_zanc2_stage2_exe}" -c -O2 --no-runtime-checks "${CMAKE_SOURCE_DIR}/src/runtime/zan_embed_api.zan" -o "${_zanc2_rt_embed}"
-    DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" "${CMAKE_SOURCE_DIR}/src/runtime/zan_embed_api.zan"
+    DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}" "${CMAKE_SOURCE_DIR}/src/runtime/zan_embed_api.zan"
     COMMENT "Building Stage-2 pure-Zan embed API runtime (zanc2_rt/zan_embed_api)")
 
   add_custom_command(OUTPUT "${_zanc2_rt_inflate}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
     COMMAND "${_zanc2_stage2_exe}" -c -O2 --no-runtime-checks "${CMAKE_SOURCE_DIR}/src/runtime/zan_inflate.zan" -o "${_zanc2_rt_inflate}"
-    DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" "${CMAKE_SOURCE_DIR}/src/runtime/zan_inflate.zan"
+    DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}" "${CMAKE_SOURCE_DIR}/src/runtime/zan_inflate.zan"
     COMMENT "Building Stage-2 pure-Zan inflate runtime (zanc2_rt/zan_inflate)")
 
   add_custom_command(OUTPUT "${_zanc2_rt_co}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
     COMMAND "${_zanc2_stage2_exe}" -c -O2 --no-runtime-checks "${CMAKE_SOURCE_DIR}/src/runtime/rt_co.zan" -o "${_zanc2_rt_co}"
-    DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" "${CMAKE_SOURCE_DIR}/src/runtime/rt_co.zan"
+    DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}" "${CMAKE_SOURCE_DIR}/src/runtime/rt_co.zan"
     COMMENT "Building Stage-2 pure-Zan stackless coroutine driver (zanc2_rt/zanrt_co)")
 
   # ALL: the pure-Zan runtime bundle must be part of the DEFAULT build, otherwise

@@ -330,7 +330,7 @@ LLVMValueRef emit_typed_equality(zan_irgen_t *g, zan_type_t *type,
 }
 
 /* 双操作数就绪后发射对应二元运算符指令 */
-static LLVMValueRef emit_binary_op_values(zan_irgen_t *g, zan_ast_node_t *expr,
+LLVMValueRef emit_binary_op_values(zan_irgen_t *g, zan_ast_node_t *expr,
                                           LLVMValueRef left, LLVMValueRef right,
                                           local_scope_t *locals);
 
