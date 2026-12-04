@@ -552,3 +552,22 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
   若 q 变 0，就是线程时序而非语义缺陷。
 - 写这类用例要用闸门把"工作项完成"钉在观测之后（工作项 `while (gate == 0) await
   Task.Yield();`，观测后再开闸），不能依赖单线程协作运行时的执行顺序。
+
+## "上千 conformance 编不过"多半是发现/链接环境，不是语义（2026-12-04 macOS）
+
+- **stdlib 发现依赖 CWD**：stdlib 的 `Directory.Exists` 对相对路径还会按**可执行文件
+  目录**再试一次（资源查找回退），`PackageDiscovery.FindStdlibDir` 先用它判
+  `"../stdlib"` 存在，再用 `Path.GetFullPath`（按 CWD）规整——从 `tests/conformance`、
+  `build/cases`、`/tmp` 运行 gen1 时得到一个不存在的目录，stdlib 整个静默丢失，
+  报 `unknown type 'Mutex'/'ThreadLocal'/'CancellationToken'` 一大片。修法：先
+  GetFullPath 再判存在（`PackageDiscovery.DirExists`；`PackageGeneratorRunner` 同理）。
+  stage2 不受影响，只有 Stage0 运行时编出的 gen1 中招——而 ctest 与手写扫描都用 gen1。
+- **被裁剪的 `[DllImport]` extern 不该贡献链接库**：`NativeDriverLinker.Resolve` 原先
+  遍历全部 extern，`using` 了 Zan.Data 就链 `-lodbc`，本机没装 unixODBC 时 181 个用例
+  链接失败。跳过 `fn.IsPruned`。
+- 扫描结果：修复前 661 过（约 1040 个"编不过"），修复后 1335 过、25 编不过；剩下的
+  17 个语义错误在宿主上同样失败（用例与库漂移：已删除的 GUI 组件、限定名退化等），
+  其余是真实环境依赖（ODBC、dummy_ssl、C++ 辅助对象）。`case_package_discovery_cwd` 守住。
+- 扫描脚本要点：用例名跨目录会重名（conformance/golden/diag），只扫带 `.out` 的
+  `tests/conformance/*.zan`，输出按名字分文件；判"新失败"前先单跑复现（并行负载下
+  `log_structured` 偶发 SIGBUS、`process_control_smoke` 偶发失败）。
