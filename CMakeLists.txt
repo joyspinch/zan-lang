@@ -6886,7 +6886,7 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
       control_children_lifecycle contextmenu_routed_lifecycle popup_factory_mount
       overlay_anchor_retirement retained_longpress_input retained_focus_lifecycle hover_callback_lifetime
       treeview_retained_input_lifecycle listview_retained_input_lifecycle virtuallist_string_input
-      graphview_scroll_input_lifecycle
+      graphview_scroll_input_lifecycle carousel_retained_input colorpicker_input_lifecycle transfer_scroll_input_lifecycle
       selectbox_routed_input component_app_encapsulation
       preparation_default_hosts preparation_v2_fences preparation_v3_claim_tails_snapshot
       preparation_v4_mutable_tails preparation_root_install_input preparation_nested_input
@@ -6913,6 +6913,23 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
         -DWORKDIR=${CMAKE_SOURCE_DIR}
       -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
     set_tests_properties(conformance_gui_${_routing_case} PROPERTIES
+      TIMEOUT 360 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} ENVIRONMENT "ZAN_RT_HARD=1")
+  endforeach()
+
+  # Zan.Gui 常用控件（3f7ec50fd 拆包时误删后恢复）：控件单测，基准在 tests/conformance/gui_<name>.out。
+  foreach(_widget_case carousel childwindow_budget colorpicker countdown dynamictags formgroup
+      numberanimation rate steps timeline transfer watermark)
+    add_test(NAME conformance_gui_${_widget_case}
+      COMMAND ${CMAKE_COMMAND}
+        -DZANC=$<TARGET_FILE:zanc>
+        -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/${_widget_case}_test.zan
+        -DSTDLIB_STAMP=${_stdlib_stamp}
+        "-DZANC_ARGS=--auto-stdlib;--package-project;${CMAKE_SOURCE_DIR};--subsystem;console;-g;--check-leaks;--arc-guard;--strict-runtime${_gui_driver_tail}"
+        -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_${_widget_case}.out
+        -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_${_widget_case}${_exe_ext}
+        -DWORKDIR=${CMAKE_SOURCE_DIR}
+      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+    set_tests_properties(conformance_gui_${_widget_case} PROPERTIES
       TIMEOUT 360 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} ENVIRONMENT "ZAN_RT_HARD=1")
   endforeach()
 

@@ -16,6 +16,7 @@ public class GuiHost : IDisposable {
     private Dictionary<int, TrueTypeFont> fonts;
     private GlyphCache glyphCache;
     private Dictionary<long, GuiGlyphTile> glyphTileCache;
+    private Dictionary<string, RotatedTextTile> rotTextCache;
     private List<PositionedGlyph> layoutScratch;
     private GuiGlyphItem[] glyphItemScratch;
     private GuiGlyphRun glyphRunScratch;
@@ -357,6 +358,136 @@ public class GuiHost : IDisposable {
         return true;
     }
 
+    // Rotated text (watermarks, vertical labels): rasterize the laid-out run into one
+    // coverage buffer, rotate it about the pen origin (x, y) by angleDeg (clockwise on
+    // screen, CSS rotate) with bilinear sampling, and submit it as a single synthetic
+    // glyph tile so every backend draws it through the ordinary GlyphRun path.
+    // Tiles are cached per (font, size, angle, text) so redraws reuse one atlas slot.
+    public bool DrawTextRotated(int surfaceId, int fontId, int x, int y, string text, uint color, float sizePx, int angleDeg) {
+        int a = angleDeg % 360;
+        if (a < 0) { a = a + 360; }
+        if (a == 0) { return this.DrawText(surfaceId, fontId, x, y, text, color, sizePx); }
+        GuiSurface surface = this.GetSurface(surfaceId);
+        TrueTypeFont font = this.GetFont(fontId);
+        if (surface == null || !surface.IsValid() || font == null || sizePx <= 0.0f) { return false; }
+        if (text == null || text.Length == 0) { return true; }
+        string key = Convert.ToString(fontId) + "|" + Convert.ToString(GlyphCache.QuantizeSizePx(sizePx)) + "|"
+            + Convert.ToString(a) + "|" + text;
+        RotatedTextTile entry = null;
+        if (this.rotTextCache == null) { this.rotTextCache = new Dictionary<string, RotatedTextTile>(); }
+        if (!this.rotTextCache.TryGetValue(key, out entry) || entry == null) {
+            entry = this.BuildRotatedTextTile(font, text, sizePx, a);
+            if (entry == null) { return true; }
+            if (this.rotTextCache.Count >= 64) { this.rotTextCache.Clear(); }
+            this.rotTextCache[key] = entry;
+        }
+        GuiGlyphItem[] items = new GuiGlyphItem[1];
+        items[0] = new GuiGlyphItem(entry.Tile, x + entry.OffsetX, y + entry.OffsetY);
+        this.ActiveBackend.GlyphRun(surface, new GuiGlyphRun(color, items, 1));
+        items[0].Tile = null;
+        return true;
+    }
+
+    private RotatedTextTile BuildRotatedTextTile(TrueTypeFont font, string text, float sizePx, int angleDeg) {
+        List<PositionedGlyph> layout = new List<PositionedGlyph>();
+        float lw = 0.0f;
+        float lh = 0.0f;
+        TextLayouter.LayoutTextInto(font, text, sizePx, layout, out lw, out lh);
+        List<GlyphBitmap> bmps = new List<GlyphBitmap>();
+        int minX = 0; int minY = 0; int maxX = 0; int maxY = 0;
+        bool any = false;
+        for (int i = 0; i < layout.Count; i = i + 1) {
+            PositionedGlyph pg = layout[i];
+            GlyphBitmap bmp = this.glyphCache.GetOrRasterize(font, pg.GlyphId, pg.Codepoint, sizePx);
+            bmps.Add(bmp);
+            if (bmp == null || !bmp.IsValid()) { continue; }
+            int gx = (int)Math.Round((double)pg.X) + bmp.Left;
+            int gy = (int)Math.Round((double)pg.Y) - bmp.Top;
+            if (!any || gx < minX) { minX = gx; }
+            if (!any || gy < minY) { minY = gy; }
+            if (!any || gx + bmp.Width > maxX) { maxX = gx + bmp.Width; }
+            if (!any || gy + bmp.Height > maxY) { maxY = gy + bmp.Height; }
+            any = true;
+        }
+        if (!any || maxX <= minX || maxY <= minY) { return null; }
+        int sw = maxX - minX;
+        int sh = maxY - minY;
+        byte[] src = new byte[sw * sh];
+        for (int i = 0; i < layout.Count; i = i + 1) {
+            GlyphBitmap bmp = bmps[i];
+            if (bmp == null || !bmp.IsValid()) { continue; }
+            PositionedGlyph pg = layout[i];
+            int ox = (int)Math.Round((double)pg.X) + bmp.Left - minX;
+            int oy = (int)Math.Round((double)pg.Y) - bmp.Top - minY;
+            for (int r = 0; r < bmp.Height; r = r + 1) {
+                for (int c = 0; c < bmp.Width; c = c + 1) {
+                    int v = (int)bmp.Coverage[r * bmp.Width + c];
+                    int di = (oy + r) * sw + ox + c;
+                    if (v > (int)src[di]) { src[di] = (byte)v; }
+                }
+            }
+        }
+        double rad = (double)angleDeg * Math.PI / 180.0;
+        double cs = Math.Cos(rad);
+        double sn = Math.Sin(rad);
+        // Rotated bounds of the source rect (pen-origin space).
+        double[] xs = new double[4];
+        double[] ys = new double[4];
+        xs[0] = (double)minX; ys[0] = (double)minY;
+        xs[1] = (double)maxX; ys[1] = (double)minY;
+        xs[2] = (double)minX; ys[2] = (double)maxY;
+        xs[3] = (double)maxX; ys[3] = (double)maxY;
+        double rx0 = 0.0; double ry0 = 0.0; double rx1 = 0.0; double ry1 = 0.0;
+        for (int k = 0; k < 4; k = k + 1) {
+            double rx = xs[k] * cs - ys[k] * sn;
+            double ry = xs[k] * sn + ys[k] * cs;
+            if (k == 0 || rx < rx0) { rx0 = rx; }
+            if (k == 0 || ry < ry0) { ry0 = ry; }
+            if (k == 0 || rx > rx1) { rx1 = rx; }
+            if (k == 0 || ry > ry1) { ry1 = ry; }
+        }
+        int left = (int)Math.Floor(rx0);
+        int top = (int)Math.Floor(ry0);
+        int dw = (int)Math.Ceiling(rx1) - left;
+        int dh = (int)Math.Ceiling(ry1) - top;
+        if (dw <= 0 || dh <= 0) { return null; }
+        byte[] dst = new byte[dw * dh];
+        for (int r = 0; r < dh; r = r + 1) {
+            for (int c = 0; c < dw; c = c + 1) {
+                // Inverse-rotate the destination pixel centre into source space.
+                double px = (double)(left + c) + 0.5;
+                double py = (double)(top + r) + 0.5;
+                double sx = px * cs + py * sn - (double)minX - 0.5;
+                double sy = -px * sn + py * cs - (double)minY - 0.5;
+                int x0 = (int)Math.Floor(sx);
+                int y0 = (int)Math.Floor(sy);
+                if (x0 < -1 || y0 < -1 || x0 >= sw || y0 >= sh) { continue; }
+                double fx = sx - (double)x0;
+                double fy = sy - (double)y0;
+                double v00 = GuiHost.CovAt(src, sw, sh, x0, y0);
+                double v10 = GuiHost.CovAt(src, sw, sh, x0 + 1, y0);
+                double v01 = GuiHost.CovAt(src, sw, sh, x0, y0 + 1);
+                double v11 = GuiHost.CovAt(src, sw, sh, x0 + 1, y0 + 1);
+                double v = (v00 * (1.0 - fx) + v10 * fx) * (1.0 - fy) + (v01 * (1.0 - fx) + v11 * fx) * fy;
+                int iv = (int)(v + 0.5);
+                dst[r * dw + c] = (byte)(iv > 255 ? 255 : iv);
+            }
+        }
+        uint tileId = this.nextGlyphTileId;
+        this.nextGlyphTileId = this.nextGlyphTileId + 1U;
+        if (this.nextGlyphTileId == 0U) { this.nextGlyphTileId = 1U; }
+        RotatedTextTile entry = new RotatedTextTile();
+        entry.Tile = new GuiGlyphTile(tileId, 1U, dw, dh, 0, 0, 0, 1, 0, dst);
+        entry.OffsetX = left;
+        entry.OffsetY = top;
+        return entry;
+    }
+
+    private static double CovAt(byte[] buf, int w, int h, int x, int y) {
+        if (x < 0 || y < 0 || x >= w || y >= h) { return 0.0; }
+        return (double)buf[y * w + x];
+    }
+
     // ---- High-Level 2D Drawing & Blitting ----
 
     public void Clear(int surfaceId, uint color) {
@@ -601,4 +732,12 @@ public class GuiHost : IDisposable {
             this.gpuBackend = null;
         }
     }
+}
+
+// Cached rotated text run: the tile plus its offset from the pen origin (kept out of
+// GuiGlyphTile.Left/Top, which the GL backend already adds to the item position).
+internal class RotatedTextTile {
+    public GuiGlyphTile Tile;
+    public int OffsetX;
+    public int OffsetY;
 }
