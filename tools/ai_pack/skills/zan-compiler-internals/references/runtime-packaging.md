@@ -265,3 +265,47 @@ LSP 用例必须用**新编**的 zan-lsp 跑——旧产物照样"通过"，什�
 入口时同样要进这张保留表。探针写法注意：探针里顺手写一句 `obj.Invoke("名字")` 会
 让该名字静态可见、问题消失——复现要去掉一切同名字面量。
 
+## 五、自举链运行时束的链接契约（纯 Zan 运行时，2026-12-04 实测）
+
+纯 Zan 编译器有**自己的一套运行时**，与 Stage0 C 宿主编译出的 `build/` 根运行时
+对象物理隔离：
+
+| 位置 | 内容 | 构建者 |
+|---|---|---|
+| `build/zanc2_rt/` | `zanc2_zanrt_core` / `zanrt_io` / `zanrt_io_mt` / `libzantimer.a`（内含计时器 5 成员）/ `libzancrash.a` / `zanrt_mem` / `zanrt_sync` / `zanrt_file` / `zanrt_decimal` / `zan_embed_api` / `zan_inflate` / `zanrt_co` | 纯 Zan 自举产物（`zanc2_stage2`） |
+| `build/` 根 | Stage0 宿主产的 `zanrt_*.obj` / `libzantimer.a` / `libzancrash.a` / `libzancrypto.a` | Stage0 `zanc` |
+
+- **默认构建必须产出该束**：`add_custom_target(zanc2_runtime ALL ...)`——目标不带 `ALL`
+  且无依赖者时，**干净构建树根本不产 `build/zanc2_rt/`**，而运行时查找器
+  （`src/compiler/Driver/RuntimeLocator.zan`）会静默回退到 `build/` 根的 Stage0 对象，
+  "摆脱对 Stage0 宿主的运行时编译依赖"在干净树上并不成立。
+  核实法：把 `build/zanc2_rt/` 改名移走，跑默认构建，看是否重新产出——
+  留在树里的旧产物可能只是历史上显式跑过目标的遗留，不能当证据。
+- **查找顺序**：`RuntimeLocator.CollectHostSearchDirs` 先找 `<exeDir>/zanc2_rt`，再退到
+  `<exeDir>` 与 `build/`。束在位时，纯 Zan 编译器编出的程序链的是纯 Zan 运行时。
+  `zanc2 --fast-alloc --verbose` 会打印完整 linker 命令行，是核对链了什么的最快路径。
+- **弱/强覆盖约定**：`zan_mem_slabs` / `zan_mem_trim` 在 `src/runtime/mem/rt_mem_alloc.zan`
+  是**强**定义，在 `src/runtime/timer/rt_timer_misc.zan` 是 `[Weak]` 回退（timer 归档自带，
+  便于不链 slab 分配器时符号仍能解析）。两者共存**没有 strong-strong 硬重复**，
+  靠**链接顺序**决定谁生效——查找器把 `zanrt_mem` 排在 `libzantimer.a` 之前。
+  顺序被改坏时程序照跑，只是 GC 统计静默失真（见上文"恒 0 弱桩"条目）。
+- **`libzancrypto.a` 仍是混合归档**：仅 `rt_hw_asym` 走纯 Zan，其余成员是 `src/accel_c`
+  的 C SIMD 实现，不在纯 Zan 束内。
+
+## 六、纯 Zan 侧 EH 与 async 的底层不变量（2026-12-04 实测）
+
+- **EH 是零 SJLJ 的错误返回通道**：`src/compiler/Codegen/EhCodegen.zan` 发射的异常路径
+  基于 `src/runtime/Core/CoreEh.zan` 的 TLS `CoreEhTls`（`CurrentExc` / `PendingExc` /
+  `TryDepth`），运行时用 FLS / `pthread_key`，无 `_setjmp` / `longjmp`、无模块级
+  `@zan_eh_top`、无 volatile alloca。`src/runtime/**` 全库 `longjmp` 与 `zan_eh_throw_impl`
+  均为 0 处，`_setjmp` 只剩 wasm 兼容桩与注释。读旧代码时注意 `src/compiler/Mir/MirLowerer.zan`
+  曾有描述 SJLJ 的过期注释（2026-12-04 已订正）。目标形态是 `docs/OBJECT_LAYOUT.md §5.2`
+  的 `swifterror` / 隐式错误返回通道 ABI，**尚未落地**。
+- **async 走多 worker work-stealing 调度器，不是内联私有调度器**：
+  `src/compiler/Codegen/AsyncCodegen.zan` 发射 `"ZCOF"` 挂起帧
+  （`OffSelfStep = 64` 是**帧内字段偏移**，不是调度器体积），
+  直连 `src/runtime/io/rt_io_sched.zan` 的多 worker work-stealing 调度器
+  （`zan_co_sched_init` / `zan_co_sched_run_until` / `zan_co_sched_run` / `zan_co_ready`）；
+  延时经 `zan_co_delay` → `IoPlat.TimerDelay` → `src/runtime/timer/rt_timer_core.zan`
+  的分层时间轮。
+
