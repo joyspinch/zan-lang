@@ -295,6 +295,7 @@ def main() -> int:
     parser.add_argument("--opt", default="-O2")
     parser.add_argument("--tests", default="", help="Comma-separated conformance filenames (default: curated 130-test suite)")
     parser.add_argument("--keep-artifacts", action="store_true")
+    parser.add_argument("--report", default="", help="write the gate report to this file")
     args = parser.parse_args()
 
     zanc0 = Path(args.zanc0).resolve()
@@ -331,6 +332,7 @@ def main() -> int:
         test_paths.append(p)
 
     results: List[CaseResult] = []
+    report_lines: List[str] = []
     print(f"Running differential gate: {len(test_paths)} conformance tests ({args.opt})")
     print(f"  zanc0: {zanc0}")
     print(f"  zanc2: {zanc2}")
@@ -338,16 +340,27 @@ def main() -> int:
     print(f"{'Test':<38} {'Status':<18} {'z0 (ms)':>9} {'z2 (ms)':>9} {'Ratio':>8}")
     print("-" * 88)
 
+    report_lines.append(f"zanc2 differential gate")
+    report_lines.append(f"  zanc0: {zanc0}")
+    report_lines.append(f"  zanc2: {zanc2}")
+    report_lines.append(f"  opt  : {args.opt}")
+    report_lines.append(f"  cases: {len(test_paths)}")
+    report_lines.append("")
+
     try:
         for tp in test_paths:
             res = run_single_test(tp, zanc0, zanc2, rt_obj, work_dir, args.opt)
             results.append(res)
             ratio = (res.zanc2_compile_ms / res.zanc0_compile_ms) if res.zanc0_compile_ms > 0 else 0.0
-            print(
-                f"{res.name:<38} {res.status:<18} {res.zanc0_compile_ms:>9.1f} {res.zanc2_compile_ms:>9.1f} {ratio:>7.2f}x"
+            line = (
+                f"{res.name:<38} {res.status:<18} {res.zanc0_compile_ms:>9.1f} "
+                f"{res.zanc2_compile_ms:>9.1f} {ratio:>7.2f}x"
             )
+            print(line)
+            report_lines.append(line)
             if res.detail:
                 print(f"    -> {res.detail}")
+                report_lines.append(f"    -> {res.detail}")
     finally:
         if not args.keep_artifacts and work_dir.exists():
             shutil.rmtree(work_dir, ignore_errors=True)
@@ -358,14 +371,27 @@ def main() -> int:
 
     print("-" * 88)
     print(f"Summary: {len(passed)}/{len(results)} PASS, {len(failed)} FAIL, {len(skipped)} SKIP")
+    report_lines.append("")
+    report_lines.append(f"Summary: {len(passed)}/{len(results)} PASS, {len(failed)} FAIL, {len(skipped)} SKIP")
     if passed:
         z0_times = [r.zanc0_compile_ms for r in passed]
         z2_times = [r.zanc2_compile_ms for r in passed]
-        print(
+        latency = (
             f"Compile latency (PASS): "
             f"zanc0 median={statistics.median(z0_times):.1f}ms mean={statistics.mean(z0_times):.1f}ms | "
             f"zanc2 median={statistics.median(z2_times):.1f}ms mean={statistics.mean(z2_times):.1f}ms"
         )
+        print(latency)
+        report_lines.append(latency)
+
+    if args.report:
+        # The report path must stay OUTSIDE --work-dir: the gate wipes the work
+        # dir when it finishes, so a report written inside it only survives by
+        # accident of statement ordering.
+        report_path = Path(args.report)
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
+        print(f"report: {report_path}")
 
     return 0 if not failed and len(passed) > 0 else 1
 

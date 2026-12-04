@@ -8906,16 +8906,26 @@ foreach(_t ${_all_tests})
 endforeach()
 
 # ---- Pure-Zan Stage-2 Compiler (zanc2) & Self-Host Verification ----
-file(GLOB _zanc2_srcs CONFIGURE_DEPENDS
-  "${CMAKE_SOURCE_DIR}/src/compiler/Base/*.zan"
-  "${CMAKE_SOURCE_DIR}/src/compiler/Frontend/*.zan"
-  "${CMAKE_SOURCE_DIR}/src/compiler/Sema/*.zan"
-  "${CMAKE_SOURCE_DIR}/src/compiler/Mir/*.zan"
-  "${CMAKE_SOURCE_DIR}/src/compiler/Llvm/*.zan"
-  "${CMAKE_SOURCE_DIR}/src/compiler/Codegen/*.zan"
-  "${CMAKE_SOURCE_DIR}/src/compiler/Driver/*.zan"
-)
-list(SORT _zanc2_srcs)
+# Source list single source of truth: scripts/compiler_sources.txt (the SDK
+# staging and the byte-level fixed-point gate read the SAME file).  This used
+# to be a glob + list(SORT), while the gate read the file -- and the two
+# orders disagree from the first "X.zan" / "X.Y.zan" name pair on (the
+# suffix-stripped sort puts "X" first, the suffixed sort puts "X.Y" first).
+# A different source order shifts symbol IDs and literal indices, so the
+# comparison would have compared different inputs instead of the compiler.
+file(STRINGS "${CMAKE_SOURCE_DIR}/scripts/compiler_sources.txt" _zanc2_src_lines)
+set(_zanc2_srcs)
+foreach(_zanc2_line IN LISTS _zanc2_src_lines)
+  string(STRIP "${_zanc2_line}" _zanc2_line)
+  if(_zanc2_line STREQUAL "" OR _zanc2_line MATCHES "^#")
+    continue()
+  endif()
+  list(APPEND _zanc2_srcs "${CMAKE_SOURCE_DIR}/src/${_zanc2_line}.zan")
+endforeach()
+list(LENGTH _zanc2_srcs _zanc2_src_count)
+if(_zanc2_src_count EQUAL 0)
+  message(FATAL_ERROR "scripts/compiler_sources.txt yielded no sources")
+endif()
 
 set(_zanc2_exe "${CMAKE_BINARY_DIR}/zanc2${CMAKE_EXECUTABLE_SUFFIX}")
 add_custom_command(OUTPUT "${_zanc2_exe}"
@@ -8924,7 +8934,7 @@ add_custom_command(OUTPUT "${_zanc2_exe}"
           --auto-stdlib -O2 -o "${_zanc2_exe}"
   DEPENDS zanc ${_zanc2_srcs}
   COMMENT "Building pure-Zan Stage-2 compiler (zanc2)")
-add_custom_target(zanc2 DEPENDS "${_zanc2_exe}")
+add_custom_target(zanc2 ALL DEPENDS "${_zanc2_exe}")
 # Link-time consumption of the runtime objects: see the zan_runtime_objs gate.
 add_dependencies(zanc2 zan_runtime_objs)
 
@@ -8951,7 +8961,38 @@ add_custom_command(OUTPUT "${_zanc2_stage2_exe}"
           ${_zanc2_srcs}
   DEPENDS zanc2 "${_zanc2_exe}" "${_zanc2_rt_core_obj}" ${_zanc2_srcs}
   COMMENT "Self-hosting zanc2 -> zanc2_stage2 and running Stage-2 --check-only gate")
-add_custom_target(zanc2_stage2 DEPENDS "${_zanc2_stage2_exe}")
+add_custom_target(zanc2_stage2 ALL DEPENDS "${_zanc2_stage2_exe}")
+
+# ---- Self-host gates: stdout differential + byte-level fixed point ----
+# Both gates are opt-in ctest tiers (WC §8: the whole ctest tier is opt-in),
+# but the artifacts they need (zanc2 / zanc2_stage2 / the one runtime object)
+# are now part of the default build, so a targeted run costs one compile.
+if(ZAN_PYTHON_EXE)
+  # NOTE: zanc2 / zanc2_stage2 are custom targets, not executable targets,
+  # so $<TARGET_FILE:...> does not apply to them (CMake rejects it with
+  # "Target ... is not an executable or library"). Use the explicit output
+  # paths that the custom commands write to.
+  add_test(NAME selfhost_diff_gate
+    COMMAND ${ZAN_PYTHON_EXE} ${CMAKE_SOURCE_DIR}/scripts/zanc2_diff_gate.py
+            --zanc $<TARGET_FILE:zanc>
+            --zanc2 "${_zanc2_exe}"
+            --runtime-obj "${_zanc2_rt_core_obj}"
+            --work-dir ${CMAKE_BINARY_DIR}/test-out/zanc2_diff_gate/work
+            --report ${CMAKE_BINARY_DIR}/test-out/zanc2_diff_gate/report.txt)
+  set_tests_properties(selfhost_diff_gate PROPERTIES TIMEOUT 1800)
+
+  # Byte-level fixed point: gen2 (zanc2_stage2) must reproduce itself
+  # byte-for-byte once the build stamps (PE timestamp) are normalized away.
+  add_test(NAME selfhost_fixed_point
+    COMMAND ${ZAN_PYTHON_EXE} ${CMAKE_SOURCE_DIR}/scripts/zanc2_fixedpoint.py
+            --gen2 "${_zanc2_stage2_exe}"
+            --gen1 "${_zanc2_exe}"
+            --runtime-obj "${_zanc2_rt_core_obj}"
+            --sources ${CMAKE_SOURCE_DIR}/scripts/compiler_sources.txt
+            --work ${CMAKE_BINARY_DIR}/test-out/zanc2_fixedpoint
+            --json ${CMAKE_BINARY_DIR}/test-out/zanc2_fixedpoint/report.json)
+  set_tests_properties(selfhost_fixed_point PROPERTIES TIMEOUT 1800)
+endif()
 
 # ---- Pure-Zan Self-Hosted Runtime Bundle (built by zanc2_stage2 into build/zanc2_rt/) ----
 # Isolated from Stage-0 zanc's runtime objects so Stage-0 -> zanc2 -> zanc2_stage2 -> zanc2_runtime
