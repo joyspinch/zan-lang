@@ -336,3 +336,27 @@ description: 版本提交与任务管理规范——提交信息格式（scope: 
 - **并行会话在持续提交的共享工作树上做批量收口**：按域分批 pathspec 提交，
   每批先 `git diff --cached --name-only` 复核构成；并行会话正在编辑的文件按
   "在途快照"收口并在提交说明如实标注归属，不当作自己验证过的工作。
+
+## 八、自证纪律：断言落地前必须能复现（2026-12-04 实测）
+
+- **自定义构建目标不带 `ALL` = 默认构建不产出**：CMake 的 `add_custom_target(<name> ...)`
+  不带 `ALL` 且无任何依赖者时，它不在默认目标里——**干净构建树不会有它的产物**，
+  而树里既存的同名产物可能只是历史上显式跑过该目标的遗留。核实法：把产物目录
+  **改名移走**（`Rename-Item`，非删除），跑一次默认构建，看它是否被重新产出；
+  光看"产物在不在"证明不了任何事。`scripts/build.ps1` 走的是 `cmake --build <dir>`
+  （无 `--target`），默认目标 `all` 才会带上 `ALL` 目标。
+- **符号冲突判定必须分 strong/weak 与 local/global**：`llvm-nm --defined-only` 的类型字母
+  `T D R B C G` = 全局强，`V W` = 全局弱，`t d r b` = **局部**（文件作用域，永不冲突）。
+  只筛 `TDRBCGS` 会漏掉弱回退覆盖；PowerShell 的 `-match` **默认大小写不敏感**，
+  `[TDRBCGS]` 会把 `t`/`r` 误判成全局——用 `-cmatch` 或显式列举大小写。
+  结论要写成"无 strong-strong 硬重复"还是"有硬重复"，别把弱/强覆盖说成冲突。
+- **台账里的"待办"必须实测复核再排期**：B-ID235 的 ①（废 SJLJ）与 ②（退役内联调度器）
+  在台账里长期记为未做，实测早已落地（EH 走 `CoreEh.zan` TLS 错误返回通道；async 走
+  `rt_io_sched.zan` 多 worker 调度器）。按台账排期会把工时投给已完成项——
+  复核的最小代价是全库 grep 关键词 + 读实现头注释 + 追一条调用链。
+- **编译器源码改动（含注释）必须重跑自举门**：改 `src/compiler/**` 就触发 `zanc2` 重建，
+  固定点门（`selfhost_fixed_point`）与差分门（`selfhost_diff_gate`）都要重跑，
+  提交说明按 commit-msg 钩子要求带 `selfhost-verified:` 标记。
+- **共享工作树上 CMakeLists.txt 的改动按 hunk 定点暂存**：`git apply --cached` 打补丁，
+  提交**不带 pathspec**；暂存后用 `git show :CMakeLists.txt | Select-String '<新行>'`
+  确认**索引版**含该改动——工作树版本可能混着并行会话的其它 hunk，不能当证据。

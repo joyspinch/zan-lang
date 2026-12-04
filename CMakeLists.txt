@@ -9106,7 +9106,11 @@ if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_
     DEPENDS zanc2_stage2 "${_zanc2_stage2_exe}" "${CMAKE_SOURCE_DIR}/src/runtime/rt_co.zan"
     COMMENT "Building Stage-2 pure-Zan stackless coroutine driver (zanc2_rt/zanrt_co)")
 
-  add_custom_target(zanc2_runtime DEPENDS
+  # ALL: the pure-Zan runtime bundle must be part of the DEFAULT build, otherwise
+  # a clean build tree has no build/zanc2_rt/ and RuntimeLocator silently falls back
+  # to the Stage-0 zanc runtime objects in build/ -- i.e. B-ID234(c) "摆脱对 Stage0
+  # zanc 的运行时编译依赖" would not hold on a clean tree.
+  add_custom_target(zanc2_runtime ALL DEPENDS
     "${_zanc2_rt_s2_core}"
     "${_zanc2_rt_io}"
     "${_zanc2_rt_io_mt}"
