@@ -31,7 +31,46 @@ if(LLD_EXECUTABLE AND EXISTS "${LLD_EXECUTABLE}")
     configure_file("${LLD_EXECUTABLE}" "${DEST}/ld.lld.exe" COPYONLY)
 endif()
 
-if(EXISTS "${DEST}/ld.exe" AND EXISTS "${LIBDST}/crt2.o" AND EXISTS "${LIBDST}/libgcc.a")
+# The archives the generated programs link against.  -lgcc_eh and -lsupc++
+# are requested by the pure-Zan tool links (zan-lsp / zan-dap / zan-pm /
+# zan-check / zanfmt / ...); the old script copied only libgcc.a, so a FRESH
+# build directory produced a bundle that could not link any pure-Zan tool --
+# the repo's own build/ survived only because it still holds a bundle
+# assembled years ago by an older script that happened to include them.
+set(_zan_gcc_libs libgcc.a crtbegin.o crtend.o libgcc_eh.a libsupc++.a)
+
+# Which of them this toolchain actually ships (not every MinGW layout has
+# libsupc++).  Resolved before the "already present" check so the check can be
+# self-repairing.
+set(_zan_required_libs ${_zan_gcc_libs})
+if(EXISTS "${MINGW_ROOT}/lib/gcc/x86_64-w64-mingw32")
+    file(GLOB GCCDIRS "${MINGW_ROOT}/lib/gcc/x86_64-w64-mingw32/*")
+    if(GCCDIRS)
+        list(GET GCCDIRS 0 GCCDIR)
+        set(_zan_gcc_present "")
+        foreach(_l IN LISTS _zan_gcc_libs)
+            if(EXISTS "${GCCDIR}/${_l}")
+                list(APPEND _zan_gcc_present "${_l}")
+            endif()
+        endforeach()
+        if(_zan_gcc_present)
+            set(_zan_required_libs "${_zan_gcc_present}")
+        endif()
+    endif()
+endif()
+
+# Idempotent AND self-repairing: skip only when the bundle already carries
+# every required archive.  The old guard tested ld.exe + crt2.o + libgcc.a
+# only, so a bundle missing libgcc_eh.a/libsupc++.a was kept forever and every
+# clean build died with "unable to find library -lgcc_eh" -- pulling the fix
+# would not repair it without a manual rm -rf of the bundle directory.
+set(_zan_bundle_complete TRUE)
+foreach(_l IN LISTS _zan_required_libs)
+    if(NOT EXISTS "${LIBDST}/${_l}")
+        set(_zan_bundle_complete FALSE)
+    endif()
+endforeach()
+if(EXISTS "${DEST}/ld.exe" AND EXISTS "${LIBDST}/crt2.o" AND _zan_bundle_complete)
     message(STATUS "toolchain bundle already present at ${DEST}; skipping")
     return()
 endif()
@@ -57,13 +96,9 @@ file(COPY "${MINGW_ROOT}/bin/ld.exe" DESTINATION "${DEST}")
 file(GLOB SYSLIB "${MINGW_ROOT}/x86_64-w64-mingw32/lib/*")
 file(COPY ${SYSLIB} DESTINATION "${LIBDST}")
 
-# 3) libgcc + gcc's CRT objects (the gcc version dir varies, so glob it).
-file(GLOB GCCDIRS "${MINGW_ROOT}/lib/gcc/x86_64-w64-mingw32/*")
-list(GET GCCDIRS 0 GCCDIR)
-file(COPY
-    "${GCCDIR}/libgcc.a"
-    "${GCCDIR}/crtbegin.o"
-    "${GCCDIR}/crtend.o"
-    DESTINATION "${LIBDST}")
+# 3) libgcc + the CRT objects + the archives the pure-Zan links ask for.
+foreach(_l IN LISTS _zan_required_libs)
+    file(COPY "${GCCDIR}/${_l}" DESTINATION "${LIBDST}")
+endforeach()
 
 message(STATUS "assembled self-contained MinGW linking toolchain at ${DEST}")
