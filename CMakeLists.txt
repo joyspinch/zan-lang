@@ -4129,6 +4129,19 @@ add_test(NAME case_extern_cstr_return
 set_tests_properties(case_extern_cstr_return PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# String ==/!= null-as-empty parity with Stage0 (ops_binary.c emit_str_nonnull):
+# two string values compare null as ""; a `null` literal operand stays an identity test.
+add_test(NAME case_str_value_eq_null
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/str_value_eq_null.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/str_value_eq_null.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/str_value_eq_null${_exe_ext}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_str_value_eq_null PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
 add_test(NAME package_install_mvc
   COMMAND ${CMAKE_COMMAND}
     -DZANC=$<TARGET_FILE:zanc>
@@ -6931,6 +6944,24 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
       -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
     set_tests_properties(conformance_gui_${_widget_case} PROPERTIES
       TIMEOUT 360 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} ENVIRONMENT "ZAN_RT_HARD=1")
+  endforeach()
+
+  # The control catalog under the pure-Zan compiler (docs/GUI_CONTROL_CATALOG.md):
+  # ControlCatalogSynth generates __ZanControlCatalog and ModuleLoader honours the
+  # zan.pkg `catalog` pull-in; same programs and goldens as the Stage0 GUI cases.
+  # (No --check-leaks yet: zanc2-built GUI programs still report leaks generally.)
+  foreach(_catalog_case control_catalog html_props_equivalence)
+    add_test(NAME case_zanc2_gui_${_catalog_case}
+      COMMAND ${CMAKE_COMMAND}
+        -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+        -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+        -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/${_catalog_case}_test.zan
+        -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/${_catalog_case}_test.out
+        -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/zanc2_gui_${_catalog_case}${_exe_ext}
+        "-DEXTRA_FLAGS=--package-project;${CMAKE_SOURCE_DIR};--subsystem;console${_gui_driver_tail}"
+      -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+    set_tests_properties(case_zanc2_gui_${_catalog_case} PROPERTIES
+      TIMEOUT 600 LABELS "full;standard")
   endforeach()
 
   add_test(NAME conformance_gui_visible_row_host_reuse

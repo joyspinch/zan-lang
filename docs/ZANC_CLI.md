@@ -531,7 +531,7 @@ C 宿主的 `-ferror-limit` 与单行限额仍生效。
 | `--package-install <dir>` | — | 本地包安装；必须配 `--package-name`（内部/未稳定） |
 | `--package-name <name>` | — | 安装包名（内部/未稳定） |
 | `--package-scope <project\|global>` | `project` | 安装作用域（内部/未稳定） |
-| `--package-project <dir>` | `.` | 包发现/项目级安装的工程根（内部/未稳定）；不改变默认业务资源的归属 |
+| `--package-project <dir>` | `.` | 包发现/项目级安装的工程根（内部/未稳定）；不改变默认业务资源的归属。zanc2 把 `<dir>/.zan-packages`、`<dir>/packages` 作为包容器（同 `--pkg-dir`），各包 `zan.pkg` 的 `catalog` 拉入据此生效 |
 | `--no-pkg-gen` | 关 | 跳过 `zan.pkg` 的 `generator` 自动生成钩子（供外层包装器调用时防重入）（内部/未稳定） |
 
 默认 `assets/` 归第一个用户输入所属工程：从入口目录向上找到最近的 `zan.proj`，遇到 SDK 的 `packages/` 边界即停止；没有工程清单时只取入口同目录的 `assets/`。自动引入的包源码目录和包搜索根不作为业务资源候选，因此包内 `Game/Assets/*.zan` 或 SDK 根目录的图片不会自动混入应用。需要其他目录时显式使用 `--embed <目录>=assets`；显式 `assets` 别名优先，包清单声明的资源和 Gui 皮肤仍按各自契约内嵌。

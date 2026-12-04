@@ -1,0 +1,325 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Driver;
+
+// One top-level class declaration seen while scanning the parsed units.
+internal class CatalogDecl {
+    public int NodeId;
+    public string Ns;
+    public string Name;
+    public string FullName;
+    public List<string> Usings;
+
+    public CatalogDecl(int nodeId, string ns, string name, List<string> usings) {
+        this.NodeId = nodeId;
+        this.Ns = ns;
+        this.Name = name;
+        this.FullName = ns.Length > 0 ? ns + "." + name : name;
+        this.Usings = usings;
+    }
+}
+
+// Compiler-synthesized control catalog (docs/GUI_CONTROL_CATALOG.md), the zanc2 port of
+// Stage0 main_synth.c:zan_synth_control_catalog. When the compilation contains
+// Gui.ControlFactory, every public, non-abstract, non-static class that derives from
+// Gui.Control and has an accessible parameterless constructor is listed by class name;
+// [ControlKind(Name, Factory, Of)] adds aliases, static factories and closed generics.
+// The result is parsed as an extra unit declaring the catalog class with Create(kind)
+// (string dispatch) and Kinds(). Binder's signature-only stub stays as the fallback for
+// hosts that analyze without this pipeline step (LSP).
+public static class ControlCatalogSynth {
+    public static void Synthesize(
+        AstArena arena,
+        StringInterner interner,
+        DiagEngine diag,
+        TargetSpec target,
+        SourceMap sourceMap,
+        Parser parser,
+        List<int> unitRoots
+    ) {
+        string catalogName = "_" + "_ZanControlCatalog";
+        List<CatalogDecl> decls = new List<CatalogDecl>();
+        for (int i = 0; i < unitRoots.Count; i = i + 1) {
+            ControlCatalogSynth.CollectUnit(arena, interner, unitRoots[i], decls);
+        }
+        Dictionary<string, List<int>> byFull = new Dictionary<string, List<int>>();
+        Dictionary<string, List<int>> bySimple = new Dictionary<string, List<int>>();
+        List<string> fullOrder = new List<string>();
+        for (int i = 0; i < decls.Count; i = i + 1) {
+            CatalogDecl d = decls[i];
+            if (d.FullName == catalogName) { return; }
+            List<int> fl = null;
+            if (!byFull.TryGetValue(d.FullName, out fl)) {
+                fl = new List<int>();
+                byFull[d.FullName] = fl;
+                fullOrder.Add(d.FullName);
+            }
+            fl.Add(i);
+            List<int> sl = null;
+            if (!bySimple.TryGetValue(d.Name, out sl)) {
+                sl = new List<int>();
+                bySimple[d.Name] = sl;
+            }
+            sl.Add(i);
+        }
+        if (!byFull.ContainsKey("Gui.ControlFactory")) { return; }
+
+        Dictionary<string, int> controlMemo = new Dictionary<string, int>();
+        HashSet<string> seenKinds = new HashSet<string>();
+        HashSet<string> extraUsings = new HashSet<string>();
+        List<string> extraUsingOrder = new List<string>();
+        StringBuilder create = new StringBuilder();
+        StringBuilder kinds = new StringBuilder();
+
+        for (int f = 0; f < fullOrder.Count; f = f + 1) {
+            string full = fullOrder[f];
+            List<int> parts = byFull[full];
+            bool excluded = false;
+            bool generic = false;
+            bool anyCtor = false;
+            bool defaultCtor = false;
+            for (int p = 0; p < parts.Count; p = p + 1) {
+                AstNode n = arena.GetNode(decls[parts[p]].NodeId);
+                int bad = AstFlags.Abstract() | AstFlags.Static() | AstFlags.Internal() | AstFlags.Private();
+                if ((n.Flags & bad) != 0) { excluded = true; }
+                if (n.A >= 0 && arena.GetNode(n.A).ListLen > 0) { generic = true; }
+                ControlCatalogSynth.ScanCtors(arena, decls[parts[p]].NodeId, ref anyCtor, ref defaultCtor);
+            }
+            if (excluded) { continue; }
+            if (!ControlCatalogSynth.IsControl(arena, interner, full, decls, byFull, bySimple, controlMemo, 0)) { continue; }
+            bool constructible = defaultCtor || !anyCtor;
+            string simple = decls[parts[0]].Name;
+            bool declaredDefault = false;
+
+            for (int p = 0; p < parts.Count; p = p + 1) {
+                CatalogDecl cd = decls[parts[p]];
+                AstNode n = arena.GetNode(cd.NodeId);
+                if (n.C < 0) { continue; }
+                AstNode attrList = arena.GetNode(n.C);
+                for (int a = 0; a < attrList.ListLen; a = a + 1) {
+                    int attrId = arena.GetChild(n.C, a);
+                    AstNode an = arena.GetNode(attrId);
+                    if (an.Kind != AstKind.AttrNode) { continue; }
+                    string aname = ControlCatalogSynth.AfterLastDot(interner.Get(an.NameId));
+                    if (aname != "ControlKind" && aname != "ControlKindAttribute") { continue; }
+                    string name = ControlCatalogSynth.AttrArg(arena, interner, attrId, "Name");
+                    if (name.Length == 0) { name = simple; }
+                    string fac = ControlCatalogSynth.AttrArg(arena, interner, attrId, "Factory");
+                    string of = ControlCatalogSynth.AttrArg(arena, interner, attrId, "Of");
+                    if (seenKinds.Contains(name)) { continue; }
+                    string expr = "";
+                    if (fac.Length > 0) {
+                        expr = full + "." + fac + "()";
+                    } else if (generic && of.Length > 0) {
+                        expr = "new " + full + "<" + of + ">()";
+                        if (cd.Ns.Length > 0 && extraUsings.Add(cd.Ns)) { extraUsingOrder.Add(cd.Ns); }
+                    } else if (!generic && constructible) {
+                        expr = "new " + full + "()";
+                    } else {
+                        continue;
+                    }
+                    seenKinds.Add(name);
+                    ControlCatalogSynth.EmitKind(create, kinds, name, expr);
+                    if (name == simple) { declaredDefault = true; }
+                }
+            }
+            if (generic || !constructible || declaredDefault) { continue; }
+            if (!seenKinds.Add(simple)) { continue; }
+            ControlCatalogSynth.EmitKind(create, kinds, simple, "new " + full + "()");
+        }
+
+        StringBuilder src = new StringBuilder();
+        src.Append("// Compiler-synthesized control catalog (do not edit); see docs/GUI_CONTROL_CATALOG.md.\n");
+        for (int i = 0; i < extraUsingOrder.Count; i = i + 1) {
+            src.Append("using ");
+            src.Append(extraUsingOrder[i]);
+            src.Append(";\n");
+        }
+        src.Append("class ");
+        src.Append(catalogName);
+        src.Append(" {\n    public static Gui.Control Create(string kind) {\n");
+        src.Append(create.ToString());
+        src.Append("        return null;\n    }\n");
+        src.Append("    public static System.Collections.Generic.List<string> Kinds() {\n");
+        src.Append("        System.Collections.Generic.List<string> k = new System.Collections.Generic.List<string>();\n");
+        src.Append(kinds.ToString());
+        src.Append("        return k;\n    }\n}\n");
+
+        string text = src.ToString();
+        int fileId = sourceMap.AddFile("<control-catalog>", text);
+        Lexer lexer = new Lexer(fileId, text, interner, diag, target);
+        List<Token> tokens = lexer.Tokenize();
+        unitRoots.Add(parser.ParseUnit(fileId, tokens));
+    }
+
+    private static void EmitKind(StringBuilder create, StringBuilder kinds, string name, string expr) {
+        create.Append("        if (kind == \"");
+        create.Append(name);
+        create.Append("\") { return ");
+        create.Append(expr);
+        create.Append("; }\n");
+        kinds.Append("        k.Add(\"");
+        kinds.Append(name);
+        kinds.Append("\");\n");
+    }
+
+    private static void CollectUnit(AstArena arena, StringInterner interner, int unitId, List<CatalogDecl> decls) {
+        if (unitId < 0) { return; }
+        AstNode unit = arena.GetNode(unitId);
+        if (unit.Kind != AstKind.Unit) { return; }
+        List<string> usings = new List<string>();
+        for (int i = 0; i < unit.ListLen; i = i + 1) {
+            AstNode cn = arena.GetNode(arena.GetChild(unitId, i));
+            if (cn.Kind == AstKind.Using && (cn.Flags & AstFlags.Static()) == 0 && cn.IntVal == 0L) {
+                usings.Add(interner.Get(cn.NameId));
+            }
+        }
+        ControlCatalogSynth.CollectChildren(arena, interner, unitId, "", usings, decls);
+    }
+
+    private static void CollectChildren(
+        AstArena arena,
+        StringInterner interner,
+        int parentId,
+        string ns,
+        List<string> usings,
+        List<CatalogDecl> decls
+    ) {
+        AstNode parent = arena.GetNode(parentId);
+        string cur = ns;
+        for (int i = 0; i < parent.ListLen; i = i + 1) {
+            int cid = arena.GetChild(parentId, i);
+            AstNode cn = arena.GetNode(cid);
+            if (cn.Kind == AstKind.Namespace) {
+                string inner = interner.Get(cn.NameId);
+                string q = ns.Length > 0 ? ns + "." + inner : inner;
+                if ((cn.Flags & AstFlags.FileScoped()) != 0) {
+                    cur = q;
+                } else {
+                    ControlCatalogSynth.CollectChildren(arena, interner, cid, q, usings, decls);
+                }
+            } else if (cn.Kind == AstKind.ClassDecl && cn.NameId > 0) {
+                decls.Add(new CatalogDecl(cid, cur, interner.Get(cn.NameId), usings));
+            }
+        }
+    }
+
+    private static void ScanCtors(AstArena arena, int classId, ref bool anyCtor, ref bool defaultCtor) {
+        AstNode cls = arena.GetNode(classId);
+        int hidden = AstFlags.Private() | AstFlags.Protected() | AstFlags.Internal();
+        for (int m = 0; m < cls.ListLen; m = m + 1) {
+            AstNode mn = arena.GetNode(arena.GetChild(classId, m));
+            if (mn.Kind != AstKind.CtorDecl) { continue; }
+            if ((mn.Flags & AstFlags.Static()) != 0) { continue; }
+            anyCtor = true;
+            if ((mn.Flags & hidden) != 0) { continue; }
+            if (mn.ListLen == 0) { defaultCtor = true; }
+        }
+    }
+
+    // Inheritance chain reaches Gui.Control (memo: 1 = yes, 2 = no, 3 = in progress).
+    private static bool IsControl(
+        AstArena arena,
+        StringInterner interner,
+        string full,
+        List<CatalogDecl> decls,
+        Dictionary<string, List<int>> byFull,
+        Dictionary<string, List<int>> bySimple,
+        Dictionary<string, int> memo,
+        int depth
+    ) {
+        if (full == "Gui.Control") { return true; }
+        int state = 0;
+        if (memo.TryGetValue(full, out state)) { return state == 1; }
+        if (depth > 32) { return false; }
+        List<int> parts = null;
+        if (!byFull.TryGetValue(full, out parts)) { return false; }
+        memo[full] = 3;
+        bool result = false;
+        for (int p = 0; p < parts.Count && !result; p = p + 1) {
+            CatalogDecl d = decls[parts[p]];
+            AstNode n = arena.GetNode(d.NodeId);
+            if (n.B < 0) { continue; }
+            AstNode bl = arena.GetNode(n.B);
+            for (int b = 0; b < bl.ListLen && !result; b = b + 1) {
+                AstNode bt = arena.GetNode(arena.GetChild(n.B, b));
+                if (bt.Kind != AstKind.TypeNamed && bt.Kind != AstKind.TypeGeneric) { continue; }
+                if (bt.NameId <= 0) { continue; }
+                string baseFull = ControlCatalogSynth.ResolveBase(interner.Get(bt.NameId), d, decls, byFull, bySimple);
+                if (baseFull.Length == 0) { continue; }
+                result = ControlCatalogSynth.IsControl(arena, interner, baseFull, decls, byFull, bySimple, memo, depth + 1);
+            }
+        }
+        memo[full] = result ? 1 : 2;
+        return result;
+    }
+
+    // Resolves a base type name the way the binder would for this decl: qualified names
+    // exactly, simple names by the declaring namespace (and its enclosing namespaces),
+    // then the file's usings, then any declaration of that name.
+    private static string ResolveBase(
+        string name,
+        CatalogDecl d,
+        List<CatalogDecl> decls,
+        Dictionary<string, List<int>> byFull,
+        Dictionary<string, List<int>> bySimple
+    ) {
+        if (name.Contains(".")) {
+            if (byFull.ContainsKey(name)) { return name; }
+            if (d.Ns.Length > 0 && byFull.ContainsKey(d.Ns + "." + name)) { return d.Ns + "." + name; }
+            return "";
+        }
+        string ns = d.Ns;
+        while (ns.Length > 0) {
+            string cand = ns + "." + name;
+            if (byFull.ContainsKey(cand)) { return cand; }
+            int dot = ControlCatalogSynth.LastDot(ns);
+            ns = dot > 0 ? ns.Substring(0, dot) : "";
+        }
+        if (byFull.ContainsKey(name)) { return name; }
+        for (int u = 0; u < d.Usings.Count; u = u + 1) {
+            string cand = d.Usings[u] + "." + name;
+            if (byFull.ContainsKey(cand)) { return cand; }
+        }
+        List<int> sl = null;
+        if (bySimple.TryGetValue(name, out sl) && sl.Count > 0) {
+            return decls[sl[0]].FullName;
+        }
+        return "";
+    }
+
+    // [ControlKind] argument by key (Name/Factory/Of); the first positional argument is Name.
+    private static string AttrArg(AstArena arena, StringInterner interner, int attrId, string key) {
+        AstNode an = arena.GetNode(attrId);
+        for (int j = 0; j < an.ListLen; j = j + 1) {
+            AstNode arg = arena.GetNode(arena.GetChild(attrId, j));
+            int valId = -1;
+            if (arg.Kind == AstKind.Assign && arg.A >= 0) {
+                AstNode lhs = arena.GetNode(arg.A);
+                if (lhs.Kind == AstKind.Ident && interner.Get(lhs.NameId) == key) { valId = arg.B; }
+            } else if (j == 0 && key == "Name") {
+                valId = arena.GetChild(attrId, j);
+            }
+            if (valId < 0) { continue; }
+            AstNode v = arena.GetNode(valId);
+            if (v.Kind == AstKind.LitString) { return interner.Get(v.NameId); }
+        }
+        return "";
+    }
+
+    private static string AfterLastDot(string s) {
+        int dot = ControlCatalogSynth.LastDot(s);
+        return dot >= 0 ? s.Substring(dot + 1) : s;
+    }
+
+    private static int LastDot(string s) {
+        for (int i = s.Length - 1; i >= 0; i = i - 1) {
+            if ((s[i] & 255) == 46) { return i; }
+        }
+        return -1;
+    }
+}
