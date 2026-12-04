@@ -1039,6 +1039,25 @@ if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING)
     add_custom_target(zanrt_co ALL DEPENDS ${ZAN_RT_CO_OBJ})
 endif()
 
+# ---- Runtime-object ordering gate (link-time consumption of runtime objects) ----
+# zanc bakes the runtime object names into the link line of every program it
+# generates (the ZAN_RT_*_OBJ defines reach src/compiler_c/driver/linker_setup.c),
+# so the generated program reads e.g. build/zanrt_file.obj at link time. Those
+# objects are regenerated IN PLACE by the custom commands above, and ld.lld
+# mmaps its input objects. On Windows, overwriting a file that still has a
+# user-mapped section fails with ERROR_USER_MAPPED_FILE, and the failed write
+# takes the object down as well -- so every link running concurrently reports
+# "no such file or directory" and the whole build dies.
+# Fix: every build target that links an executable through zanc is ordered
+# AFTER the runtime objects (add_dependencies), instead of being left to
+# ninja's parallel scheduling.
+add_custom_target(zan_runtime_objs DEPENDS
+    ${ZAN_RT_IO_OBJ} ${ZAN_RT_IO_MT_OBJ} ${ZAN_RT_SYNC_OBJ} ${ZAN_RT_FILE_OBJ}
+    ${ZAN_RT_DECIMAL_OBJ} ${ZAN_EMBED_OBJ} ${ZAN_INFLATE_OBJ} ${ZAN_RT_MEM_OBJ}
+    ${ZAN_RT_TIMER_OBJ} ${ZAN_RT_TIMER_ARCHIVE}
+    ${ZAN_RT_CRASH_OBJ} ${ZAN_RT_CRASH_ARCHIVE}
+    ${ZAN_RT_CRYPTO_ARCHIVE})
+
 # ---- Self-contained linking toolchain (Windows) ----
 # Bundle a small GNU ld + the redistributable MinGW-w64 runtime next to zanc so
 # that `zanc app.zan -o app.exe` needs only zan: no external clang / gcc / MSVC /
@@ -1268,6 +1287,8 @@ add_custom_command(OUTPUT "${_zan_lsp_exe}"
     DEPENDS zanc ${_zan_lsp_srcs}
     COMMENT "Building pure-Zan zan-lsp")
 add_custom_target(zan_lsp_tool ALL DEPENDS "${_zan_lsp_exe}")
+# Link-time consumption of the runtime objects: see the zan_runtime_objs gate.
+add_dependencies(zan_lsp_tool zan_runtime_objs)
 
 # ---- Debug Adapter (pure-Zan zan-dap) ----
 # Pure-Zan DAP server exposing GDB/MI debugging over stdio and TCP (--port).
@@ -1284,6 +1305,8 @@ add_custom_command(OUTPUT "${_zan_dap_exe}"
     DEPENDS zanc ${_zan_dap_srcs}
     COMMENT "Building pure-Zan zan-dap")
 add_custom_target(zan_dap_tool ALL DEPENDS "${_zan_dap_exe}")
+# Link-time consumption of the runtime objects: see the zan_runtime_objs gate.
+add_dependencies(zan_dap_tool zan_runtime_objs)
 
 # ---- Package Manager (pure-Zan zan-pm) ----
 # Standalone pure-Zan CLI package manager for the Zan language ecosystem.
@@ -1300,6 +1323,8 @@ add_custom_command(OUTPUT "${_zan_pm_exe}"
     DEPENDS zanc ${_zan_pm_srcs}
     COMMENT "Building pure-Zan zan-pm")
 add_custom_target(zan_pm_tool ALL DEPENDS "${_zan_pm_exe}")
+# Link-time consumption of the runtime objects: see the zan_runtime_objs gate.
+add_dependencies(zan_pm_tool zan_runtime_objs)
 
 
 # ---- Independent native GUI / image / audio / game drivers ----
@@ -3815,6 +3840,8 @@ add_custom_command(OUTPUT ${_mvc_tool}
   WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
   VERBATIM)
 add_custom_target(zan_mvc_tool ALL DEPENDS ${_mvc_tool})
+# Link-time consumption of the runtime objects: see the zan_runtime_objs gate.
+add_dependencies(zan_mvc_tool zan_runtime_objs)
 
 # AI outbound targets are an exact allowlist, not an arbitrary URL setting.
 # Keep this policy test independent of GUI availability and real providers.
@@ -8461,6 +8488,8 @@ add_custom_command(OUTPUT ${_dap_dbg}
 # suffix that collides with the custom command's output file (see the zanfmt
 # comment above).
 add_custom_target(dap_debug_target ALL DEPENDS ${_dap_dbg})
+# Link-time consumption of the runtime objects: see the zan_runtime_objs gate.
+add_dependencies(dap_debug_target zan_runtime_objs)
 # Second target for the pause / hit-count / logpoint scenarios: one function
 # burns CPU for a few seconds so `pause` has a real window, and a loop with a
 # known crossing count anchors the hit-count assertion.
@@ -8470,6 +8499,8 @@ add_custom_command(OUTPUT ${_dap_burn}
             -g --auto-stdlib -o ${_dap_burn}
     DEPENDS zanc ${CMAKE_SOURCE_DIR}/tests/dap/dbgtarget_burn.zan)
 add_custom_target(dap_debug_burn_target ALL DEPENDS ${_dap_burn})
+# Link-time consumption of the runtime objects: see the zan_runtime_objs gate.
+add_dependencies(dap_debug_burn_target zan_runtime_objs)
 # The harness FAILS unless a real gdb debug session happens; environments
 # without gdb must opt out via ZAN_ALLOW_SKIP_DAP=1, which exits 77. CTest
 # then reports the run as "skipped" (not "passed") via SKIP_RETURN_CODE.
@@ -8724,6 +8755,8 @@ add_custom_command(OUTPUT ${_zanfmt_exe}
 # has two rules generating `zanfmt` ("multiple rules generate zanfmt", which
 # stops generation before any target builds).
 add_custom_target(zanfmt_tool ALL DEPENDS ${_zanfmt_exe})
+# Link-time consumption of the runtime objects: see the zan_runtime_objs gate.
+add_dependencies(zanfmt_tool zan_runtime_objs)
 
 add_test(NAME tool_zanfmt
   COMMAND ${CMAKE_COMMAND}
@@ -8741,6 +8774,8 @@ add_custom_command(OUTPUT ${_zandoc_exe}
     DEPENDS zanc ${CMAKE_SOURCE_DIR}/src/doc/ZanDoc.zan ${CMAKE_SOURCE_DIR}/src/doc/DocMember.zan
     COMMENT "Building zandoc from Zan source")
 add_custom_target(zandoc_tool ALL DEPENDS ${_zandoc_exe})
+# Link-time consumption of the runtime objects: see the zan_runtime_objs gate.
+add_dependencies(zandoc_tool zan_runtime_objs)
 
 # ---- zan-check (S5 one-command check report, written in Zan) ----
 # 编译诊断（--diag=json）+ 运行期泄漏门禁合成单份 JSON 报告；随工具链发布，
@@ -8752,6 +8787,8 @@ add_custom_command(OUTPUT ${_zancheck_exe}
     DEPENDS zanc ${CMAKE_SOURCE_DIR}/src/check/ZanCheck.zan
     COMMENT "Building zan-check from Zan source")
 add_custom_target(zancheck_tool ALL DEPENDS ${_zancheck_exe})
+# Link-time consumption of the runtime objects: see the zan_runtime_objs gate.
+add_dependencies(zancheck_tool zan_runtime_objs)
 
 # ---- GenIndex (project semantic index, written in Zan) ----
 # The .zanmap index is what AI clients query instead of reading source, so its
@@ -8888,6 +8925,8 @@ add_custom_command(OUTPUT "${_zanc2_exe}"
   DEPENDS zanc ${_zanc2_srcs}
   COMMENT "Building pure-Zan Stage-2 compiler (zanc2)")
 add_custom_target(zanc2 DEPENDS "${_zanc2_exe}")
+# Link-time consumption of the runtime objects: see the zan_runtime_objs gate.
+add_dependencies(zanc2 zan_runtime_objs)
 
 file(GLOB _zanc2_rt_core_srcs CONFIGURE_DEPENDS
   "${CMAKE_SOURCE_DIR}/src/runtime/Core/*.zan"
