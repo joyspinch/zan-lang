@@ -387,3 +387,31 @@ asyncchain（2M 次 await 一个不挂起的 `Step`）3.3 s 墙钟 / 5.3 s sys �
   已取消时先把取消写进子帧再内联（等价旧路径 `zan_task_child` 先传播）。
   `Task.Spawn` / `Task.Run` / 非 async 调用方的根 await 不变（仍并发 / 根驱动）。
   回归：`tests/conformance/async_inline_start.zan`。
+
+## 17. 待传播异常的所有权契约：跨 finally 必须自持保活份（2026-12-04 验证）
+
+纯运行时 EH 模型（`src/runtime/Core/CoreEh.zan`）：TLS `CoreEhTls.CurrentExc` 槽**持有**
+一个 retain 引用，而 `zan_eh_current_get()` 只**借用**指针（不 retain）。`zan_eh_pending_set(exc)`
+会 retain 新对象、把槽换成它、并 release 槽里原来的那个 —— 也就是旧对象在「新异常顶替」
+的那一刻就被释放了。由此得到三条硬约束：
+
+- **借来的异常不能跨 finally**：`try { throw E; } finally { ... }` 的 finally 里若再抛 F，
+  `pending_set(F)` 会 release 掉 E；若 E 的指针还挂在 MIR 局部变量上（编译器按 borrowed 用），
+  后续对 E 的 `retain` 就打在已释放对象上 → `[zan-rt] guard (arc-guard): retain on freed object`
+  + 0xC0000005。Stage0 走 SJLJ、异常由栈帧持有，所以同源码在 Stage0 正常。
+- **跨 finally 必须自持保活份**：编译器在进 finally 前 `retain` 一份；finally 正常结束时按
+  「先 `eh_set_current` 把异常交还运行时槽、再 `release` 保活份」的顺序归还——顺序反了对象
+  会在两者之间析构。
+- **保活份按「每条离开路径各自释放」记账**：一个 `retain` 对应多条离开路径（finally 正常完成 /
+  内部嵌套重抛 / return / break / continue / goto），每条路径都要有自己的 `release`；释放只发射
+  指令、**不摘除**记账条目，条目由该区域降级完成时统一摘除。若在第一条离开路径上就摘除，后续
+  路径会丢失「交还 + 释放」两段——症状从崩溃变成泄漏，更难查。
+
+诊断要点：`MirLowerer.Emit` 在**已终结块**里静默丢弃指令（`IsCurTerminated()` 为真直接 return），
+所以往终结块里补 `release` 是补不进去的——必须让终结路径自己在 `Terminate` 之前发射。验证手段：
+`--emit-mir` 看 `bb` 里 `retain` / `release` / `eh_set_current` 三件套是否落在正确的块上，
+`--emit ll` 确认 `zan_eh_current_set` 真的进了 IR（MIR 有、IR 没有 = 被优化掉了）。
+回归用例：`tests/conformance/sync_catch_cleanup_finally.zan`；差分门 `scripts/zanc2_diff_gate.py`。
+
+**已知缺口**：catch 体抛出时，作用域清理（catch 局部变量的 release）落在已终结块被丢弃 →
+每个这类用例漏 1 个对象（Stage0 SJLJ 无此泄漏）。属 EH 所有权建模缺口，待立项。
