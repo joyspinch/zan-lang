@@ -4014,6 +4014,21 @@ add_test(NAME case_arc_borrowed_field_arg_pin
 set_tests_properties(case_arc_borrowed_field_arg_pin PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# Parallel codegen units: forcing 4 units splits even this small program, so
+# cross-unit calls, vtables, statics, closures, EH and string constants must all
+# link up and behave exactly as the single-unit build.
+add_test(NAME case_codegen_units_split
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/codegen_units_split.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/codegen_units_split.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/codegen_units_split${_exe_ext}
+    "-DEXTRA_FLAGS=--codegen-units;4"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_codegen_units_split PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
 add_test(NAME package_install_mvc
   COMMAND ${CMAKE_COMMAND}
     -DZANC=$<TARGET_FILE:zanc>

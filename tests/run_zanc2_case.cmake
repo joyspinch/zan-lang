@@ -6,7 +6,7 @@
 # which every Stage0 run globs.
 #
 #   -DZANC2=<zanc2>  -DSRC=<case.zan>  -DEXPECTED=<case.out>  -DOUT_EXE=<exe>
-#   [-DZANC2_RT=<zanc2_zanrt_core object>]
+#   [-DZANC2_RT=<zanc2_zanrt_core object>]  [-DEXTRA_FLAGS=<;-list of extra zanc2 flags>]
 if(NOT DEFINED ZANC2 OR NOT DEFINED SRC OR NOT DEFINED EXPECTED OR NOT DEFINED OUT_EXE)
   message(FATAL_ERROR "ZANC2, SRC, EXPECTED and OUT_EXE are required")
 endif()
@@ -17,6 +17,9 @@ file(MAKE_DIRECTORY "${_out_dir}")
 set(_cmd "${ZANC2}" "${SRC}" --auto-stdlib -O1 -o "${OUT_EXE}")
 if(DEFINED ZANC2_RT AND EXISTS "${ZANC2_RT}")
   list(APPEND _cmd --runtime-obj "${ZANC2_RT}")
+endif()
+if(DEFINED EXTRA_FLAGS)
+  list(APPEND _cmd ${EXTRA_FLAGS})
 endif()
 execute_process(COMMAND ${_cmd}
   WORKING_DIRECTORY "${_out_dir}"

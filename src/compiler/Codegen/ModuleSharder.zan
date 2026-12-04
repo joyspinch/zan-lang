@@ -1,0 +1,442 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Compiler.Mir;
+using Zan.Compiler.Llvm;
+
+namespace Zan.Compiler.Codegen;
+
+/// <summary>
+/// Parallel codegen units. Once every function is declared (before any body is
+/// lowered) the compiler forks N children. Each child lowers the whole program
+/// exactly as a single-unit build would — so every lowering side effect (lazy
+/// helpers, type/dtor/reflection tables) is identical in all children — but
+/// deletes the bodies of functions it does not own right after lowering them.
+/// It then optimizes and emits only its own unit; the parent links all N objects.
+/// Children never share a big module, so memory per child tracks its own 1/N.
+///
+/// Split contract:
+///   - Each defined function has exactly one owner unit: MIR functions by a size-
+///     balanced partition computed in the parent, codegen helpers round-robin.
+///     Local-linkage symbols are renamed with a ".zs" suffix and externalized as
+///     hidden so other units can reference them.
+///   - Non-owned functions become declarations; small ones are kept as
+///     available_externally copies so the inliner still sees them (the O2 pipeline's
+///     elim-avail-extern drops them after inlining).
+///   - Unit 0 owns all global variables; private/internal unnamed_addr constants
+///     (string literals etc.) are duplicated into every unit since their identity
+///     is unobservable. Other units see owned globals as available_externally so
+///     constant tables (vtables) still fold. llvm.* globals live in unit 0 only.
+/// Output is a pure function of the program and the unit count, so builds stay
+/// reproducible regardless of host core count.
+/// </summary>
+public class ModuleSharder {
+    private const int LinkExternal = 0;
+    private const int LinkAvailableExternally = 1;
+    private const int LinkAppending = 7;
+    private const int LinkInternal = 8;
+    private const int LinkPrivate = 9;
+    private const int VisHidden = 1;
+
+    /// MIR instructions per automatic codegen unit; smaller programs stay single-unit.
+    private const int AutoUnitMirInsts = 40000;
+    private const int AutoMaxUnits = 8;
+    /// Non-owned functions at or below this LLVM instruction count keep an inlinable copy.
+    private const int InlineCopyMaxInsts = 24;
+    /// Dropped bodies are reclaimed in batches of this many functions.
+    private const int DropBatch = 128;
+
+    private int units = 1;
+    private int unit = -1;
+    private bool keepCopies;
+    private LlvmModule unitMod;
+    private LlvmTargetMachine unitTm;
+
+    // MIR-function partition (index = MIR function index; -1 = no body).
+    private int[] mirOwner;
+    private Dictionary<long, int> ownerByFn = new Dictionary<long, int>();
+    private List<nint> smallCopies = new List<nint>();
+    private int pendingDrops;
+
+    public int Unit {
+        get { return this.unit; }
+    }
+
+    public int UnitCount {
+        get { return this.units; }
+    }
+
+    /// <summary>
+    /// Plans units from MIR size (an explicit request &gt; 0 wins; 0 = auto) and
+    /// partitions the MIR functions. <paramref name="fnVals"/>[i] is the declared
+    /// LLVM function of MIR function i (0 if none). Returns the unit count.
+    /// </summary>
+    public int Plan(MirModule mir, nint[] fnVals, string[] fnNames, int requested) {
+        if (requested == 1 || !LlvmLib.HasShardingSymbols() || mir == null) { return 1; }
+        int nf = mir.Funcs.Count;
+        List<int> idx = new List<int>();
+        List<long> size = new List<long>();
+        List<string> keys = new List<string>();
+        long total = 0L;
+        for (int f = 0; f < nf && f < fnVals.Length; f = f + 1) {
+            MirFunc fn = mir.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fnVals[f] == 0) { continue; }
+            long n = 1L;
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                n = n + (long)fn.Blocks[b].Insts.Count + 1L;
+            }
+            idx.Add(f);
+            size.Add(n);
+            keys.Add(ModuleSharder.GroupKey(fnNames[f]));
+            total = total + n;
+        }
+        int u = requested;
+        if (u <= 0) {
+            u = (int)(total / (long)AutoUnitMirInsts);
+            if (u > AutoMaxUnits) { u = AutoMaxUnits; }
+        }
+        if (u > idx.Count) { u = idx.Count; }
+        if (u < 2) { return 1; }
+        this.units = u;
+        int[] owner = ModuleSharder.Partition(keys, size, total, u);
+        this.mirOwner = new int[nf];
+        for (int f = 0; f < nf; f = f + 1) { this.mirOwner[f] = -1; }
+        for (int i = 0; i < idx.Count; i = i + 1) {
+            this.mirOwner[idx[i]] = owner[i];
+            this.ownerByFn[(long)fnVals[idx[i]]] = owner[i];
+        }
+        return u;
+    }
+
+    /// <summary>
+    /// Parent, before forking: give every declared local-linkage MIR function a
+    /// unit-independent external hidden name, so a body dropped in one unit and
+    /// defined in another still links up.
+    /// </summary>
+    public void ExternalizeDecls(nint[] fnVals) {
+        for (int f = 0; f < fnVals.Length; f = f + 1) {
+            if (fnVals[f] == 0) { continue; }
+            ModuleSharder.ExternalizeValue(fnVals[f], "zan.cu.f" + f.ToString());
+        }
+    }
+
+    /// <summary>
+    /// Forks one child per unit. Returns the unit index (&gt;= 0) inside a child, which
+    /// must go on to lower the module and finish via FinishUnit + ShardProcess.Exit.
+    /// In the parent it waits for every child and returns -1, setting
+    /// <paramref name="rc"/> (0 = all units succeeded).
+    /// </summary>
+    public int ForkUnits(LlvmModule mod, LlvmTargetMachine tm, bool keepInlineCopies, out int rc) {
+        rc = 0;
+        this.unitMod = mod;
+        this.unitTm = tm;
+        this.keepCopies = keepInlineCopies;
+        List<int> pids = new List<int>();
+        for (int k = 0; k < this.units; k = k + 1) {
+            int pid = ShardProcess.Fork();
+            if (pid == 0) {
+                this.unit = k;
+                return k;
+            }
+            if (pid < 0) {
+                rc = 125;
+                break;
+            }
+            pids.Add(pid);
+        }
+        for (int k = 0; k < pids.Count; k = k + 1) {
+            int r = ShardProcess.Wait(pids[k]);
+            if (r != 0 && rc == 0) { rc = r; }
+        }
+        return -1;
+    }
+
+    /// <summary>Object path of unit <paramref name="k"/> for base object <paramref name="objPath"/>.</summary>
+    public static string UnitObjPath(string objPath, int k) {
+        return k == 0 ? objPath : (objPath + ".cu" + k.ToString() + ".o");
+    }
+
+    /// <summary>
+    /// Child, right after MIR function <paramref name="f"/> was lowered into
+    /// <paramref name="fnVal"/>: drop its body unless this unit owns it (small
+    /// bodies stay as inline-only copies).
+    /// </summary>
+    public void AfterLower(int f, nint fnVal) {
+        if (this.unit < 0 || f < 0 || f >= this.mirOwner.Length || this.mirOwner[f] == this.unit || fnVal == 0) {
+            return;
+        }
+        if (this.keepCopies && ModuleSharder.CountInsts(fnVal) <= InlineCopyMaxInsts) {
+            this.smallCopies.Add(fnVal);
+            return;
+        }
+        NativeMemory.InvokeVoid(LlvmLib.FnSetLinkage, fnVal, LinkAvailableExternally);
+        this.pendingDrops = this.pendingDrops + 1;
+        if (this.pendingDrops >= DropBatch) {
+            this.FlushDrops();
+        }
+    }
+
+    private bool FlushDrops() {
+        if (this.pendingDrops == 0) { return true; }
+        this.pendingDrops = 0;
+        string err = "";
+        return this.unitTm.RunPasses(this.unitMod, "elim-avail-extern", out err);
+    }
+
+    /// <summary>
+    /// Child, once the module is complete and verified: settle helper ownership,
+    /// strip everything this unit does not own, optimize and emit
+    /// <paramref name="objPath"/>. Returns the child's exit code.
+    /// </summary>
+    public int FinishUnit(string pipeline, string objPath) {
+        string err = "";
+        nint m = this.unitMod.Handle;
+        string tag = "zanc2: codegen unit " + this.unit.ToString() + ": ";
+        if (NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstGlobalAlias, m) != 0 ||
+            NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstGlobalIFunc, m) != 0) {
+            Console.ErrorWriteLine(tag + "module grew aliases after planning");
+            return 1;
+        }
+        // Codegen helpers (thunks, release fns, entry wrapper, ...) exist with
+        // bodies in every unit; give them unit-independent names, then split them
+        // round-robin in module order (identical in all units).
+        List<nint> defs = new List<nint>();
+        nint fv = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstFunction, m);
+        while (fv != 0) {
+            if (NativeMemory.Invoke<int>(LlvmLib.FnIsDeclaration, fv) == 0) { defs.Add(fv); }
+            fv = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextFunction, fv);
+        }
+        int helperIdx = 0;
+        for (int i = 0; i < defs.Count; i = i + 1) {
+            nint f = defs[i];
+            int owner = 0;
+            if (this.ownerByFn.TryGetValue((long)f, out owner)) { continue; }
+            ModuleSharder.ExternalizeValue(f, "zan.cu.h" + helperIdx.ToString());
+            owner = helperIdx % this.units;
+            helperIdx = helperIdx + 1;
+            if (owner == this.unit) { continue; }
+            if (this.keepCopies && ModuleSharder.CountInsts(f) <= InlineCopyMaxInsts) {
+                this.smallCopies.Add(f);
+            } else {
+                NativeMemory.InvokeVoid(LlvmLib.FnSetLinkage, f, LinkAvailableExternally);
+                this.pendingDrops = this.pendingDrops + 1;
+            }
+        }
+        int gIdx = 0;
+        nint g = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstGlobal, m);
+        while (g != 0) {
+            if (NativeMemory.Invoke<nint>(LlvmLib.FnGetInitializer, g) != 0) {
+                int linkage = NativeMemory.Invoke<int>(LlvmLib.FnGetLinkage, g);
+                if (!ModuleSharder.IsDuplicableConstant(g, linkage) && !ModuleSharder.IsLlvmReserved(g, linkage)) {
+                    ModuleSharder.ExternalizeValue(g, "zan.cu.g" + gIdx.ToString());
+                }
+            }
+            gIdx = gIdx + 1;
+            g = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextGlobal, g);
+        }
+        if (!this.FlushDrops()) {
+            Console.ErrorWriteLine(tag + "elim-avail-extern failed");
+            return 1;
+        }
+        for (int i = 0; i < this.smallCopies.Count; i = i + 1) {
+            NativeMemory.InvokeVoid(LlvmLib.FnSetLinkage, this.smallCopies[i], LinkAvailableExternally);
+        }
+        if (this.unit != 0) {
+            ModuleSharder.DemoteGlobals(m);
+        }
+        if (pipeline.Length > 0 && !this.unitTm.RunPasses(this.unitMod, pipeline, out err)) {
+            Console.ErrorWriteLine(tag + err);
+            return 1;
+        }
+        if (!this.unitTm.EmitToFile(this.unitMod, objPath, LlvmCodeGenFileType.ObjectFile, out err)) {
+            Console.ErrorWriteLine(tag + err);
+            return 1;
+        }
+        return 0;
+    }
+
+    /// Units other than 0 see globals as available_externally and drop llvm.* globals.
+    private static void DemoteGlobals(nint m) {
+        List<nint> doomed = new List<nint>();
+        nint g = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstGlobal, m);
+        while (g != 0) {
+            if (NativeMemory.Invoke<nint>(LlvmLib.FnGetInitializer, g) != 0) {
+                int linkage = NativeMemory.Invoke<int>(LlvmLib.FnGetLinkage, g);
+                if (ModuleSharder.IsLlvmReserved(g, linkage)) {
+                    doomed.Add(g);
+                } else if (!ModuleSharder.IsDuplicableConstant(g, linkage)) {
+                    NativeMemory.InvokeVoid(LlvmLib.FnSetLinkage, g, LinkAvailableExternally);
+                }
+            }
+            g = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextGlobal, g);
+        }
+        for (int i = 0; i < doomed.Count; i = i + 1) {
+            NativeMemory.InvokeVoid(LlvmLib.FnDeleteGlobal, doomed[i]);
+        }
+    }
+
+    /// <summary>Parses a small non-negative decimal integer; -1 when malformed.</summary>
+    public static int ParseUnitCount(string s) {
+        if (s == null || s.Length == 0 || s.Length > 6) { return -1; }
+        int v = 0;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            char c = s[i];
+            if (c < '0' || c > '9') { return -1; }
+            v = v * 10 + (int)(c - '0');
+        }
+        return v;
+    }
+
+    // ---- helpers ----
+
+    /// LLVM instruction count, saturating just above the inline-copy threshold.
+    private static int CountInsts(nint fn) {
+        int n = 0;
+        nint bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstBasicBlock, fn);
+        while (bb != 0) {
+            nint ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstInstruction, bb);
+            while (ins != 0) {
+                n = n + 1;
+                if (n > InlineCopyMaxInsts) { return n; }
+                ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextInstruction, ins);
+            }
+            bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextBasicBlock, bb);
+        }
+        return n;
+    }
+
+    private static string ValueName(nint v) {
+        ulong len = 0UL;
+        nint p = NativeMemory.Invoke<nint>(LlvmLib.FnGetValueName2, v, ref len);
+        if (p == 0 || len == 0UL) { return ""; }
+        return LlvmLib.ReadCString(p);
+    }
+
+    /// Local-linkage symbol → external hidden with a ".zs" suffix (unnamed ones get
+    /// <paramref name="fallback"/>), so units can reference it without clashing with
+    /// symbols from other objects.
+    private static void ExternalizeValue(nint v, string fallback) {
+        int linkage = NativeMemory.Invoke<int>(LlvmLib.FnGetLinkage, v);
+        if (!ModuleSharder.IsLocalLinkage(linkage)) { return; }
+        string name = ModuleSharder.ValueName(v);
+        name = (name.Length > 0 ? name : fallback) + ".zs";
+        nint p = LlvmLib.AllocCString(name);
+        try {
+            NativeMemory.InvokeVoid(LlvmLib.FnSetValueName2, v, p, (ulong)name.Length);
+        } finally {
+            LlvmLib.FreeCString(p);
+        }
+        NativeMemory.InvokeVoid(LlvmLib.FnSetLinkage, v, LinkExternal);
+        NativeMemory.InvokeVoid(LlvmLib.FnSetVisibility, v, VisHidden);
+    }
+
+    /// Methods of one class usually call each other; keep them in one unit.
+    /// `zan_fn_<id>_<Ns_Class_Method>` → `Ns_Class`; other names group alone.
+    private static string GroupKey(string name) {
+        if (name == null) { return ""; }
+        if (!name.StartsWith("zan_fn_")) { return name; }
+        int p = 7;
+        while (p < name.Length && name[p] >= '0' && name[p] <= '9') { p = p + 1; }
+        if (p >= name.Length || name[p] != '_') { return name; }
+        string rest = name.Substring(p + 1, name.Length - p - 1);
+        int cut = rest.LastIndexOf('_');
+        return cut > 0 ? rest.Substring(0, cut) : rest;
+    }
+
+    /// Greedy longest-processing-time bin packing of class groups; groups larger
+    /// than half a unit are split into consecutive chunks first. Deterministic:
+    /// ties break on first appearance order.
+    private static int[] Partition(List<string> keys, List<long> size, long total, int units) {
+        int nf = keys.Count;
+        int[] owner = new int[nf];
+        Dictionary<string, int> groupOf = new Dictionary<string, int>();
+        List<List<int>> groups = new List<List<int>>();
+        for (int i = 0; i < nf; i = i + 1) {
+            int gi = 0;
+            if (!groupOf.TryGetValue(keys[i], out gi)) {
+                gi = groups.Count;
+                groupOf[keys[i]] = gi;
+                groups.Add(new List<int>());
+            }
+            groups[gi].Add(i);
+        }
+        long cap = total / (long)(units * 2) + 1L;
+        List<List<int>> pieces = new List<List<int>>();
+        List<long> pieceSize = new List<long>();
+        for (int g = 0; g < groups.Count; g = g + 1) {
+            List<int> cur = new List<int>();
+            long curSize = 0L;
+            List<int> members = groups[g];
+            for (int j = 0; j < members.Count; j = j + 1) {
+                long sz = size[members[j]];
+                if (cur.Count > 0 && curSize + sz > cap) {
+                    pieces.Add(cur);
+                    pieceSize.Add(curSize);
+                    cur = new List<int>();
+                    curSize = 0L;
+                }
+                cur.Add(members[j]);
+                curSize = curSize + sz;
+            }
+            if (cur.Count > 0) {
+                pieces.Add(cur);
+                pieceSize.Add(curSize);
+            }
+        }
+        int np = pieces.Count;
+        int[] order = new int[np];
+        for (int i = 0; i < np; i = i + 1) { order[i] = i; }
+        ModuleSharder.SortBySizeDesc(order, pieceSize);
+        long[] load = new long[units];
+        for (int oi = 0; oi < np; oi = oi + 1) {
+            int pi = order[oi];
+            int best = 0;
+            for (int u = 1; u < units; u = u + 1) {
+                if (load[u] < load[best]) { best = u; }
+            }
+            load[best] = load[best] + pieceSize[pi];
+            List<int> members = pieces[pi];
+            for (int j = 0; j < members.Count; j = j + 1) {
+                owner[members[j]] = best;
+            }
+        }
+        return owner;
+    }
+
+    /// Stable bottom-up merge sort of indices by size, descending.
+    private static void SortBySizeDesc(int[] order, List<long> size) {
+        int n = order.Length;
+        int[] tmp = new int[n];
+        for (int width = 1; width < n; width = width * 2) {
+            for (int lo = 0; lo < n; lo = lo + width * 2) {
+                int mid = lo + width < n ? lo + width : n;
+                int hi = lo + width * 2 < n ? lo + width * 2 : n;
+                int a = lo;
+                int b = mid;
+                int k = lo;
+                while (a < mid && b < hi) {
+                    if (size[order[b]] > size[order[a]]) { tmp[k] = order[b]; b = b + 1; }
+                    else { tmp[k] = order[a]; a = a + 1; }
+                    k = k + 1;
+                }
+                while (a < mid) { tmp[k] = order[a]; a = a + 1; k = k + 1; }
+                while (b < hi) { tmp[k] = order[b]; b = b + 1; k = k + 1; }
+            }
+            for (int i = 0; i < n; i = i + 1) { order[i] = tmp[i]; }
+        }
+    }
+
+    private static bool IsLocalLinkage(int linkage) {
+        return linkage == LinkInternal || linkage == LinkPrivate;
+    }
+
+    private static bool IsDuplicableConstant(nint g, int linkage) {
+        return ModuleSharder.IsLocalLinkage(linkage) &&
+            NativeMemory.Invoke<int>(LlvmLib.FnIsGlobalConstant, g) != 0 &&
+            NativeMemory.Invoke<int>(LlvmLib.FnGetUnnamedAddress, g) != 0;
+    }
+
+    private static bool IsLlvmReserved(nint g, int linkage) {
+        return linkage == LinkAppending || ModuleSharder.ValueName(g).StartsWith("llvm.");
+    }
+}

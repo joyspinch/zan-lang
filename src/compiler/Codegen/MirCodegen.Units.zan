@@ -1,0 +1,144 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Mir;
+using Zan.Compiler.Sema;
+using Zan.Compiler.Llvm;
+
+namespace Zan.Compiler.Codegen;
+
+// Parallel codegen units glue (see ModuleSharder for the split contract).
+public partial class MirCodegen {
+    /// Non-null only inside a forked codegen-unit child.
+    private ModuleSharder unitSharder;
+    private ModuleSharder plannedSharder;
+
+    /// <summary>
+    /// After every function is declared and before any body is lowered: plan
+    /// codegen units and fork. Returns -2 when the build stays single-unit, -1 in
+    /// the parent once all units finished (<paramref name="rc"/> = first failing
+    /// exit code or 0), and the unit index inside a child.
+    /// </summary>
+    private int TryForkCodegenUnits(out int rc) {
+        rc = 0;
+        if (this.opts.EmitDebugInfo || !ShardProcess.Supported() ||
+            (this.opts.EmbedSpecs != null && this.opts.EmbedSpecs.Count > 0) || this.HasAliasAttrs()) {
+            return -2;
+        }
+        int nf = this.funcDecls.Count;
+        nint[] fnVals = new nint[nf];
+        string[] names = new string[nf];
+        for (int f = 0; f < nf; f = f + 1) {
+            fnVals[f] = this.funcDecls[f].FnVal;
+            names[f] = this.funcDecls[f].MangledName;
+        }
+        ModuleSharder sharder = new ModuleSharder();
+        if (sharder.Plan(this.mir, fnVals, names, this.opts.CodegenUnits) < 2) {
+            return -2;
+        }
+        sharder.ExternalizeDecls(fnVals);
+        this.plannedSharder = sharder;
+        bool keepInlineCopies = this.opts.OptLevel > 0 || this.opts.OptimizeForSize;
+        int unit = sharder.ForkUnits(this.mod, this.tm, keepInlineCopies, out rc);
+        if (unit >= 0) {
+            this.unitSharder = sharder;
+        }
+        return unit;
+    }
+
+    /// Parent: report unit failures or hand the extra unit objects to the linker.
+    private bool CollectUnitObjects(int rc) {
+        string objPath = this.opts.EmitObjPath;
+        int units = this.plannedSharder.UnitCount;
+        if (rc != 0) {
+            for (int k = 1; k < units; k = k + 1) {
+                string p = ModuleSharder.UnitObjPath(objPath, k);
+                if (File.Exists(p)) { File.Delete(p); }
+            }
+            this.ReportError("C0007", "parallel codegen failed (unit exit code " + rc.ToString() + ")");
+            return false;
+        }
+        for (int k = 1; k < units; k = k + 1) {
+            this.opts.ShardObjPaths.Add(ModuleSharder.UnitObjPath(objPath, k));
+        }
+        return true;
+    }
+
+    /// Child: lower everything (dropping non-owned bodies as it goes), finish the
+    /// module, optimize + emit this unit, and leave the process. Never returns.
+    private void RunCodegenUnitAndExit(string passPipeline) {
+        int code = 1;
+        try {
+            if (this.BuildModuleBodies()) {
+                code = this.unitSharder.FinishUnit(
+                    passPipeline, ModuleSharder.UnitObjPath(this.opts.EmitObjPath, this.unitSharder.Unit));
+            } else {
+                Console.ErrorWriteLine("zanc2: codegen unit " + this.unitSharder.Unit.ToString() + ": module construction failed");
+            }
+        } catch (Exception ex) {
+            Console.ErrorWriteLine("zanc2: codegen unit " + this.unitSharder.Unit.ToString() + ": " + ex.Message);
+            code = 1;
+        }
+        ShardProcess.Exit(code);
+    }
+
+    /// Lowers every function body and finishes module-level emission + verification.
+    private bool BuildModuleBodies() {
+        this.LowerAllFunctions();
+        this.EmitLifecycleAndAliasAttrs();
+        this.debugInfo.ClearLocation(this.builder);
+        this.reflectCg.FinalizeModule(this.builder);
+        this.BuildClassDestructorTable();
+        this.EmitEntryWrapper();
+
+        EmbedPacker embedPacker = new EmbedPacker(
+            this.ctx,
+            this.mod,
+            this.builder,
+            this.mapper.IntPtrType(),
+            this.diag);
+        if (!embedPacker.Emit(this.opts.EmbedSpecs)) {
+            return false;
+        }
+
+        this.debugInfo.Finalize();
+
+        if (this.opts.VerifyModule) {
+            string verifyErr = "";
+            if (!this.mod.Verify(out verifyErr)) {
+                this.ReportError("C0005", "LLVM module verification failed:\n" + verifyErr);
+                if (this.unitSharder != null) {
+                    Console.ErrorWriteLine("zanc2: LLVM module verification failed:\n" + verifyErr);
+                }
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// True when any function carries [Alias(...)]; aliases bind two symbols to
+    /// one body, which the unit split does not model, so such programs stay single-unit.
+    private bool HasAliasAttrs() {
+        if (this.mir == null || this.mir.Arena == null || this.mir.Symbols == null || this.mir.Interner == null) {
+            return false;
+        }
+        for (int f = 0; f < this.mir.Funcs.Count; f = f + 1) {
+            MirFunc fn = this.mir.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.SymId <= 0) { continue; }
+            Symbol fs = this.mir.Symbols.GetSymbol(fn.SymId);
+            if (!fs.IsValid() || fs.AstNodeId < 0) { continue; }
+            AstNode dn = this.mir.Arena.GetNode(fs.AstNodeId);
+            int attrSlot = dn.Kind == AstKind.MethodDecl || dn.Kind == AstKind.CtorDecl || dn.Kind == AstKind.DtorDecl ? dn.D : dn.C;
+            if (attrSlot < 0) { continue; }
+            AstNode attrList = this.mir.Arena.GetNode(attrSlot);
+            for (int i = 0; i < attrList.ListLen; i = i + 1) {
+                AstNode an = this.mir.Arena.GetNode(this.mir.Arena.GetChild(attrSlot, i));
+                if (an.Kind != AstKind.AttrNode || an.NameId <= 0) { continue; }
+                string aname = this.mir.Interner.Get(an.NameId);
+                if (aname == "Alias" || aname.EndsWith(".Alias")) { return true; }
+            }
+        }
+        return false;
+    }
+}
