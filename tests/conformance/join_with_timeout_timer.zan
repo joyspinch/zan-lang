@@ -1,0 +1,85 @@
+using System;
+using System.Threading;
+
+// B-ID240：TaskJoin.WithTimeout 行为契约钉子。
+// 按父会话裁决（用户拍板选项 c）："超时直挂 join entry 时间轮"快路径已回滚
+// （成果存档 _scratch/w3_bid240_timerwheel.patch，待 B-ID234 运行时收纯后重落地），
+// 本用例只钉 HEAD 既有实现：DelayHelper 辅助协程 + TaskJoin.WhenAny 竞速。
+// 钉住的行为契约：慢任务→false 且级联取消生效；快任务/已完成任务→true；
+// 永久等待不退化；子任务异常不被超时吞掉；连续 arm/disarm 不泄漏。
+class ProbeState {
+    public int slowFinished;
+    public int fastFinished;
+}
+
+class Program {
+    static async int SlowWorker(ProbeState s, int delayMs) {
+        await Task.Delay(delayMs);
+        s.slowFinished = s.slowFinished + 1;
+        return 7;
+    }
+
+    static async int FastWorker(ProbeState s) {
+        await Task.Delay(5);
+        s.fastFinished = s.fastFinished + 1;
+        return 1;
+    }
+
+    static async int Thrower() {
+        await Task.Delay(5);
+        throw new Exception("child boom");
+    }
+
+    static async void Main() {
+        ProbeState s = new ProbeState();
+
+        // 1. 超时路径：慢任务未完成 → false，且级联取消生效（后续体不执行）。
+        long hSlow = Task.Spawn(Program.SlowWorker(s, 300));
+        bool slowOk = await TaskJoin.WithTimeout(hSlow, 20);
+        await Task.Delay(60);
+        Console.WriteLine("slow_ok=" + (slowOk ? "true" : "false"));
+        Console.WriteLine("slow_finished=" + Convert.ToString(s.slowFinished));
+
+        // 2. 快路径：任务先完成 → true。
+        long hFast = Task.Spawn(Program.FastWorker(s));
+        bool fastOk = await TaskJoin.WithTimeout(hFast, 200);
+        await Task.Delay(20);
+        Console.WriteLine("fast_ok=" + (fastOk ? "true" : "false"));
+        Console.WriteLine("fast_finished=" + Convert.ToString(s.fastFinished));
+
+        // 3. 已完成任务：立即 true（不 arm 定时器）。
+        long hDone = Task.Spawn(Program.FastWorker(s));
+        await Task.Delay(30);
+        bool doneOk = await TaskJoin.WithTimeout(hDone, 10);
+        Console.WriteLine("done_ok=" + (doneOk ? "true" : "false"));
+        Console.WriteLine("done_finished=" + Convert.ToString(s.fastFinished));
+
+        // 4. timeoutMs <= 0：退化为永久等待。
+        long hPerm = Task.Spawn(Program.FastWorker(s));
+        bool permOk = await TaskJoin.WithTimeout(hPerm, 0);
+        Console.WriteLine("perm_ok=" + (permOk ? "true" : "false"));
+
+        // 5. 子任务异常仍沿 await 传播，不被超时吞掉。
+        bool caught = false;
+        long hErr = Task.Spawn(Program.Thrower());
+        try {
+            bool errOk = await TaskJoin.WithTimeout(hErr, 300);
+            Console.WriteLine("err_ok=" + (errOk ? "true" : "false"));
+        } catch (Exception e) {
+            caught = true;
+        }
+        Console.WriteLine("err_propagated=" + (caught ? "true" : "false"));
+
+        // 6. 连续 arm/disarm：20 轮超时，每轮都取消一条慢任务。
+        int falseCount = 0;
+        for (int i = 0; i < 20; i = i + 1) {
+            long h = Task.Spawn(Program.SlowWorker(s, 400));
+            bool ok = await TaskJoin.WithTimeout(h, 5);
+            if (!ok) { falseCount = falseCount + 1; }
+        }
+        Console.WriteLine("batch_false=" + Convert.ToString(falseCount));
+        await Task.Delay(80);
+        Console.WriteLine("batch_slow_finished=" + Convert.ToString(s.slowFinished));
+        Console.WriteLine("ok");
+    }
+}

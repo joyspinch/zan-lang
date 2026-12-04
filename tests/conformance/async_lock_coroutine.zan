@@ -1,0 +1,69 @@
+using System;
+using System.Threading;
+
+// B-ID240：协程感知互斥锁 AsyncLock。
+// 关键不变式：等待方**真正挂起**在调度器上（运行时 Gate 事件驱动唤醒），
+// 因此持锁协程可以安全地跨 await——同样的代码换成 OS Mutex 会把 worker 线程
+// 钉死（p3 探针在 S18 单线程驱动下可确定性复现）。本用例同时钉住互斥性
+// （任意时刻 inside 至多 1）、推进性（24 个跨 await 持锁的协程全部跑完）、
+// Close 语义与零泄漏。
+class LockState {
+    public AsyncLock lk;
+    public int inside;
+    public int maxInside;
+    public int completed;
+}
+
+class Program {
+    static async void Holder(LockState st, int holdMs) {
+        await st.lk.Enter();
+        st.inside = st.inside + 1;
+        if (st.inside > st.maxInside) {
+            st.maxInside = st.inside;
+        }
+        // 持锁跨 await：协程挂起期间不占 worker 线程，其他协程照常推进。
+        await Task.Delay(holdMs);
+        st.inside = st.inside - 1;
+        st.lk.Exit();
+        st.completed = st.completed + 1;
+    }
+
+    static async void Main() {
+        // 1. 快速路径与互斥性
+        AsyncLock quick = new AsyncLock();
+        bool first = quick.TryEnter();
+        bool second = quick.TryEnter();
+        quick.Exit();
+        bool third = quick.TryEnter();
+        Console.WriteLine("try_first=" + (first ? "true" : "false"));
+        Console.WriteLine("try_second=" + (second ? "true" : "false"));
+        Console.WriteLine("try_third=" + (third ? "true" : "false"));
+        Console.WriteLine("held_after_exit=" + (quick.IsHeld() ? "true" : "false"));
+        quick.Close();
+
+        // 2. 竞争：24 个协程排他进入，各自持锁跨 await
+        LockState st = new LockState();
+        st.lk = new AsyncLock();
+        for (int i = 0; i < 24; i = i + 1) {
+            Program.Holder(st, 2);
+        }
+        await Task.Delay(400);
+        Console.WriteLine("max_inside=" + Convert.ToString(st.maxInside));
+        Console.WriteLine("completed=" + Convert.ToString(st.completed));
+        Console.WriteLine("held_after_all=" + (st.lk.IsHeld() ? "true" : "false"));
+        Console.WriteLine("waiters_left=" + Convert.ToString(st.lk.WaiterCount()));
+        st.lk.Close();
+
+        // 3. Close 之后 Enter 抛 ObjectDisposedException
+        AsyncLock dead = new AsyncLock();
+        dead.Close();
+        bool disposed = false;
+        try {
+            await dead.Enter();
+        } catch (ObjectDisposedException e) {
+            disposed = true;
+        }
+        Console.WriteLine("enter_after_close_throws=" + (disposed ? "true" : "false"));
+        Console.WriteLine("ok");
+    }
+}

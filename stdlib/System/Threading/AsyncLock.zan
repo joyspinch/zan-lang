@@ -1,0 +1,146 @@
+using System;
+
+namespace System.Threading;
+
+// 协程感知互斥锁（B-ID240）。
+//
+// 为什么不能用 OS Mutex 写协程互斥：OS 互斥锁（System.Threading.Mutex）
+// 的等待是**线程级阻塞**——等待方会把执行协程的 worker 线程一起钉死。
+// 一旦持锁协程在锁内 await（哪怕只是 Task.Yield），持有者被挂起、
+// 后续等待方却占着 worker 同步死等：worker 数量被锁外的同步等待吃光，
+// 调度器整体停摆（p3 探针在 S18 单线程驱动下可确定性复现：进程直接钉死）。
+// 更糟的是这类死锁无法靠"换个时间点重试"自愈，也不抛异常，只是静默挂起。
+//
+// AsyncLock 的等待方**真正挂起在调度器上**（底层是运行时 Gate 的
+// zan_gate_park，事件驱动唤醒，无 Task.Delay 轮询、无辅助协程）：
+//   * 等待期间不占 worker 线程，其他协程照常推进；
+//   * 全部临界区都短到"只改几个字段"，锁对象自身只做轻量互斥，
+//     且**临界区内绝无 await**（这正是护栏要守的不变式）；
+//   * 退出采用接力补发（baton passing）：解锁时唤醒一个等待者，
+//     被唤醒者若发现还有排队者，再替后面补发一次信号——既不会丢唤醒，
+//     也不会在并发入队窗口出现幽灵盈余。
+public class AsyncLock : IDisposable {
+    // 运行时协程门：等待/通知全部由调度器事件驱动。
+    public AsyncGate gate;
+    // 1 = 已持有；0 = 空闲。只在轻量临界区内读写。
+    public int held;
+    // 正在排队（含已被唤醒、尚未重新抢到的）等待者数量。
+    public int waiters;
+    private bool closed;
+
+    public AsyncLock() {
+        this.gate = new AsyncGate();
+        this.held = 0;
+        this.waiters = 0;
+        this.closed = false;
+    }
+
+    // 当前是否被持有（仅供诊断/测试观测，不参与正确性）。
+    public bool IsHeld() {
+        lock (this) {
+            return this.held != 0;
+        }
+    }
+
+    // 当前排队的等待者数量（含刚被唤醒、尚未重新抢到的）。
+    public int WaiterCount() {
+        lock (this) {
+            return this.waiters;
+        }
+    }
+
+    // 获取互斥访问。已在持有时直接返回；否则挂起等待，绝不占 worker 线程。
+    public async void Enter() {
+        while (true) {
+            AsyncGate wake = null;
+            bool acquired = false;
+            lock (this) {
+                if (this.closed) {
+                    throw new ObjectDisposedException("AsyncLock");
+                }
+                if (this.held == 0) {
+                    this.held = 1;
+                    acquired = true;
+                    if (this.waiters > 0) {
+                        wake = this.gate;
+                    }
+                } else {
+                    this.waiters = this.waiters + 1;
+                }
+            }
+            if (acquired) {
+                // 仍有排队者：接力补发一次信号，防 SignalAll 前后并发入队丢唤醒。
+                if (wake != null) {
+                    wake.Signal();
+                }
+                return;
+            }
+            bool ok = false;
+            try {
+                ok = await this.gate.Wait();
+            } finally {
+                lock (this) {
+                    if (this.waiters > 0) {
+                        this.waiters = this.waiters - 1;
+                    }
+                }
+            }
+            if (!ok) {
+                throw new ObjectDisposedException("AsyncLock");
+            }
+        }
+    }
+
+    // 非阻塞尝试：空闲立即获取并返回 true；忙则返回 false（不挂起、不排队）。
+    public bool TryEnter() {
+        lock (this) {
+            if (this.closed) {
+                throw new ObjectDisposedException("AsyncLock");
+            }
+            if (this.held == 0) {
+                this.held = 1;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    // 释放互斥访问；有排队等待者时唤醒其中一个（接力由其继续）。
+    public void Exit() {
+        AsyncGate wake = null;
+        lock (this) {
+            if (this.closed) {
+                return;
+            }
+            if (this.held == 1) {
+                this.held = 0;
+                if (this.waiters > 0) {
+                    wake = this.gate;
+                }
+            }
+        }
+        if (wake != null) {
+            wake.Signal();
+        }
+    }
+
+    // 关闭并释放底层运行时门；此后 Enter 立即抛 ObjectDisposedException。
+    public void Close() {
+        AsyncGate g = null;
+        lock (this) {
+            if (this.closed) {
+                return;
+            }
+            this.closed = true;
+            g = this.gate;
+        }
+        if (g != null) {
+            g.Close();
+        }
+    }
+
+    // 实现 IDisposable 接口，与 Close 语义对齐。
+    public void Dispose() {
+        this.Close();
+    }
+}
