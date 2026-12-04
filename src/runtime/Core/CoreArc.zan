@@ -489,13 +489,35 @@ public static class CoreArc {
         return obj;
     }
 
+    // Stack-promoted class objects (escape analysis: never leave their frame or
+    // thread) count references like heap objects, non-atomically; reaching zero
+    // runs the class destructor (ARC field releases, user ~T) but frees nothing --
+    // the frame owns the storage. Skipping RC entirely leaked every ARC field
+    // stored into such an object (`b.Next = new M()` on a promoted `b`).
+    static void StackObjRetain(nint obj, ulong hdr) {
+        uint rc = (uint)hdr;
+        if (rc == 0U || rc >= CoreAbi.RcSaturateThreshold) return;
+        NativeMemory.Write<uint>(obj + (nint)CoreAbi.RcOff, rc + 1U);
+    }
+
+    static void StackObjRelease(nint obj, ulong hdr) {
+        uint rc = (uint)hdr;
+        if (rc == 0U || rc >= CoreAbi.RcSaturateThreshold) return;
+        NativeMemory.Write<uint>(obj + (nint)CoreAbi.RcOff, rc - 1U);
+        if (rc != 1U) return;
+        InvokeDtor((uint)(hdr >> 32) & CoreAbi.ObjTwSiteMask, obj);
+    }
+
     [Export("zan_arc_retain")]
     [NoAlloc]
     public static void ArcRetain(nint obj) {
         if (obj == (nint)0) return;
         ulong hdr = Atomic.LoadAt<ulong>(obj + (nint)CoreAbi.HdrWordOff, MemoryOrder.Relaxed);
-        // Single-branch skip for stack objects (ObjTwStack) and compact static string literals (StrLitTag)
-        if ((long)hdr < 0L) return;
+        // One branch for stack objects (ObjTwStack) and compact static string literals (StrLitTag)
+        if ((long)hdr < 0L) {
+            if ((uint)(hdr >> 32) != CoreAbi.StrLitTagU32) StackObjRetain(obj, hdr);
+            return;
+        }
         if (hdr == CoreAbi.ArrayMagic) {
             CoreArr.ArrRetain(obj);
             return;
@@ -545,8 +567,11 @@ public static class CoreArc {
     public static void ArcRelease(nint obj) {
         if (obj == (nint)0) return;
         ulong hdr = Atomic.LoadAt<ulong>(obj + (nint)CoreAbi.HdrWordOff, MemoryOrder.Relaxed);
-        // Single-branch skip for stack objects (ObjTwStack) and compact static string literals (StrLitTag)
-        if ((long)hdr < 0L) return;
+        // One branch for stack objects (ObjTwStack) and compact static string literals (StrLitTag)
+        if ((long)hdr < 0L) {
+            if ((uint)(hdr >> 32) != CoreAbi.StrLitTagU32) StackObjRelease(obj, hdr);
+            return;
+        }
         if (hdr == CoreAbi.ArrayMagic) {
             CoreArr.ArrRelease(obj, (nint)0);
             return;

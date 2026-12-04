@@ -4086,6 +4086,20 @@ add_test(NAME case_null_cond_chain
 set_tests_properties(case_null_cond_chain PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# Stack-promoted objects release their ARC fields when their last reference
+# goes away (-g: a leaked field object fails the case via the leak report).
+add_test(NAME case_stack_obj_field_release
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/stack_obj_field_release.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/stack_obj_field_release.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/stack_obj_field_release${_exe_ext}
+    "-DEXTRA_FLAGS=-O2;-g"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_stack_obj_field_release PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
 add_test(NAME package_install_mvc
   COMMAND ${CMAKE_COMMAND}
     -DZANC=$<TARGET_FILE:zanc>

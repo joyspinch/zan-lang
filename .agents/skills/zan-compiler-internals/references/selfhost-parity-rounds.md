@@ -530,3 +530,16 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
   未处理异常报告同理：类对象的 `Message` 读载荷 0 号槽；RTTI 被裁掉的类对象也按
   类对象读；只有 `zan_eh_alloc_exception` 的旧记录（site == ExcSiteId）才读
   `ExcMsgOff`/code。
+
+## zanc2 栈提升对象必须参与 RC（2026-12-04 macOS 验证）
+
+- 逃逸分析把不逃逸的 `new T()` 放进入口块的栈缓冲（头 `ObjTwStack|Mark|site`，rc=1）。
+  旧实现让 `zan_arc_retain/release` 对 `hdr < 0` 一律跳过、codegen 对 `StackPromoted`
+  局部也不发 RC——对象本身不用 free 没错，但**它的 ARC 字段永远不释放**：
+  `N b = new N(); b.Next = new M();` 每次漏一个 M（`-g` 泄漏报告可见，宿主无此泄漏；
+  宿主做法是把最后一次 release 换成逐字段 release）。
+- 现在栈对象与堆对象同口径计数（非原子：不逃逸即不跨线程），归零时 `InvokeDtor`
+  （字段 release、用户析构）但不 free；`StrLitTag` 仍走同一个 `hdr < 0` 分支直接返回。
+  循环里重新执行 NewObj 时上一轮对象已在平衡的 MIR 下归零，可直接覆盖缓冲。
+- 判别回归时用"只回退本改动两个文件 → 重建 → 只重跑失败集"的基线法：72 个失败用例
+  在基线上同样失败且退出码一致，才算无回归。`case_stack_obj_field_release`（-O2 -g）守住。
