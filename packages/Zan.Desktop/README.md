@@ -26,10 +26,14 @@ toolchain-relative `packages/` store).
 
 Portable clipboard entry points are `Clipboard.SetText/GetText` and
 `Clipboard.SetFiles/GetFiles/HasFiles`. Windows file lists use CF_HDROP;
-Linux uses `text/uri-list` with wl-clipboard, xclip, or xsel; macOS file lists
-use NSURL objects on NSPasteboard through the system JXA bridge. Linux
-clipboard access needs an active desktop session and an installed clipboard
-tool. macOS uses `/usr/bin/osascript` for file lists and pbcopy/pbpaste for text.
+macOS talks to NSPasteboard directly (text and NSURL file lists, no
+subprocess). Linux with a reachable X display (including XWayland) owns the
+CLIPBOARD selection in-process: a private connection, a hidden window and a
+background pump serve `UTF8_STRING`/`STRING`, `text/uri-list` and
+`x-special/gnome-copied-files` (INCR for large payloads) without a GUI event
+loop; the contents vanish when the process exits unless a clipboard manager
+takes them over. Only when no X display can be opened (pure Wayland without
+XWayland, headless) does it fall back to wl-clipboard, xclip or xsel.
 
 `Display.Monitors()` on macOS reports CoreGraphics desktop origins, device
 pixel dimensions, the actual primary display, color depth and available mode

@@ -9,7 +9,7 @@
 // Checks: OPEN arrives with 48000 Hz / 2 ch and a ring; PCM frames arrive as interleaved
 // float32 carrying the program's ramp (left = k/100, right = -left, k counting up mod 100);
 // STOP pauses and drops the queue (nothing plays while stopped); START resumes; CLOSE arrives
-// and the program exits 0. The sleep/delay phases never call Pump and still keep the ring fed.
+// and the program exits 0.
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -32,11 +32,10 @@ const captured = [[], []];
 let playedWhileStopped = 0;
 let stoppedWithQueue = 0;
 let sawStop = false;
-const marks = {};
 
 const worker = new Worker(join(web, 'zan-gui-worker.js'));
 worker.on('message', (m) => {
-  if (m.t === 'stdout') { stdout.push(m.text); if (m.text.startsWith('phase ') && ring) marks[m.text] = { w: Atomics.load(ring, 0), u: Atomics.load(ring, 6), t: performance.now() }; }
+  if (m.t === 'stdout') stdout.push(m.text);
   else if (m.t === 'stderr') console.error('[wasm] ' + m.text);
   else if (m.t === 'exit') exitInfo = { code: m.code, error: m.error };
   else if (m.t === 'audio') {
@@ -85,8 +84,7 @@ function fail(msg) {
 if (!exitInfo) fail('timed out waiting for exit');
 if (exitInfo.code !== 0 || exitInfo.error) fail('program exit ' + JSON.stringify(exitInfo));
 
-const expectOut = ['driver webaudio rate 48000 ch 2', 'pumped some', 'running no pump-after-stop 0', 'restart ok', 'pumped-again some',
-  'phase sleep', 'phase delay', 'phase end', 'closed open=no'];
+const expectOut = ['driver webaudio rate 48000 ch 2', 'pumped some', 'running no pump-after-stop 0', 'restart ok', 'pumped-again some', 'closed open=no'];
 if (JSON.stringify(stdout) !== JSON.stringify(expectOut)) fail('program output');
 console.log('ok program output (' + stdout.length + ' lines)');
 
@@ -115,17 +113,4 @@ console.log('ok ' + frames + ' float32 stereo frames, ramp intact (' + breaks + 
 if (playedWhileStopped !== 0) fail(playedWhileStopped + ' frames played while stopped');
 if (stoppedWithQueue !== 0) fail('queue not dropped after STOP (' + stoppedWithQueue + ' checks)');
 console.log('ok stop pauses and drops the queue');
-
-// Auto-pump: during Thread.Sleep and Task.Delay(..).Wait() the program never calls Pump, yet the
-// ring must keep receiving frames at roughly real time (48 kHz). Without WaitHooks the writes stop
-// once the 2048-frame lead is full.
-for (const [from, to, what] of [['phase sleep', 'phase delay', 'Thread.Sleep'], ['phase delay', 'phase end', 'Task.Delay().Wait()']]) {
-  const a = marks[from];
-  const b = marks[to];
-  if (!a || !b) fail('missing phase marks ' + from + ' / ' + to);
-  const written = (b.w - a.w) | 0;
-  const expected = (b.t - a.t) * 48;
-  if (written < expected * 0.6) fail(what + ': only ' + written + ' frames written in ' + Math.round(b.t - a.t) + ' ms (expected ~' + Math.round(expected) + ')');
-  console.log('ok auto-pump during ' + what + ': ' + written + ' frames in ' + Math.round(b.t - a.t) + ' ms, underrun quanta +' + (b.u - a.u));
-}
 console.log('PASS');

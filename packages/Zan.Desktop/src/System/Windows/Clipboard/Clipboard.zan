@@ -1,15 +1,17 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Text;
 using System.Threading;
-#if MACOS
-using System.Json;
-#endif
+using System.Windows.Clipboard.Native;
 
 namespace System.Windows.Clipboard;
 
 // 跨平台剪贴板：Unicode 文本、文件列表（CF_HDROP / text/uri-list）与格式枚举。
-// Windows 走 user32（含竞争退避重试）；Linux 委托 wl-copy/wl-paste 或 xclip/xsel；macOS 文本走 pbcopy/pbpaste、文件走 JXA。
+// Windows 走 user32（含竞争退避重试）；macOS 直接走 NSPasteboard（Native.MacPasteboard）；
+// Linux 有 X 显示时本进程自持 CLIPBOARD 选区（Native.X11ClipboardSession：独立连接 + 隐藏窗口 +
+// 后台泵线程，不需要 Gui 事件循环）。只有连不上任何显示（纯 Wayland 无 XWayland、无头）才退回
+// wl-clipboard / xclip / xsel 子进程。
 public class Clipboard {
     #if WINDOWS
     [DllImport("user32", EntryPoint = "OpenClipboard")]
@@ -99,7 +101,7 @@ public class Clipboard {
         Clipboard.WinCloseClipboard();
         return true;
         #else
-        return Clipboard.PosixTool() != Clipboard.ToolNone();
+        return Clipboard.NativeOk() || Clipboard.PosixTool() != Clipboard.ToolNone();
         #endif
     }
 
@@ -171,84 +173,100 @@ public class Clipboard {
             + Guid.New() + ".tmp";
     }
 
-    #if MACOS
-    // AppKit 的 NSURL 粘贴板对象由系统 JXA 桥接，避免跨架构手写 objc_msgSend ABI。
-    // JSON 数据与静态脚本分离，路径中的换行、引号与 Unicode 不进入脚本源码。
-    private static List<string> MacFiles() {
-        List<string> files = new List<string>();
-        string script = "ObjC.import('AppKit');\n"
-            + "function run(argv) {\n"
-            + "var opts = $.NSMutableDictionary.alloc.init;\n"
-            + "opts.setObjectForKey($.NSNumber.numberWithBool(true), $.NSPasteboardURLReadingFileURLsOnlyKey);\n"
-            + "var urls = $.NSPasteboard.generalPasteboard.readObjectsForClassesOptions($.NSArray.arrayWithObject($.NSURL), opts);\n"
-            + "var paths = [];\n"
-            + "if (!urls.isNil()) { for (var i = 0; i < Number(urls.count); i++) {\n"
-            + "var url = urls.objectAtIndex(i); if (url.isFileURL) { paths.push(ObjC.unwrap(url.path)); }\n"
-            + "} }\n"
-            + "return JSON.stringify(paths);\n"
-            + "}";
-        List<string> args = new List<string>();
-        args.Add("-l");
-        args.Add("JavaScript");
-        args.Add("-e");
-        args.Add(script);
-        ProcessResult result = Process.CaptureSafe("/usr/bin/osascript", args);
-        if (!result.Ok()) { return files; }
-        JsonValue values = JsonValue.Parse(result.Text().Trim());
-        if (values == null || !values.IsArray()) { return files; }
-        for (int i = 0; i < values.Count(); i = i + 1) {
-            JsonValue value = values.At(i);
-            if (value == null) { continue; }
-            string path = value.AsString("");
-            if (path.Length > 0) { files.Add(path); }
-        }
-        return files;
+    // ---- 原生后端（macOS NSPasteboard / Linux 自持 X11 选区）----------------
+
+    // 原生剪贴板可用时为 true；false 才退回剪贴板工具子进程。
+    private static bool NativeOk() {
+        #if MACOS
+        return MacPasteboard.Available();
+        #elif LINUX && !ANDROID && !OHOS
+        return X11ClipboardSession.Available();
+        #else
+        return false;
+        #endif
     }
 
-    private static bool MacSetFiles(List<string> paths) {
-        if (paths == null) { return false; }
-        JsonValue values = JsonValue.NewArray();
-        for (int i = 0; i < paths.Count; i = i + 1) {
-            string path = paths[i];
-            if (path == null || path.Length == 0) { return false; }
-            values.Append(JsonValue.NewStr(Clipboard.FileUri(path)));
+    // 按 MIME 读原生剪贴板；没有该目标时返回 ""。
+    private static string NativeRead(string mime) {
+        #if MACOS
+        if (mime == Clipboard.MimeText()) { return MacPasteboard.GetText(); }
+        if (mime == Clipboard.MimeUriList()) { return Clipboard.UriList(MacPasteboard.GetFiles()); }
+        return "";
+        #elif LINUX && !ANDROID && !OHOS
+        if (mime == Clipboard.MimeText()) { return X11ClipboardSession.ReadText(); }
+        byte[] data = X11ClipboardSession.ReadTarget(mime);
+        return data != null ? Encoding.GetString(data, 0, data.Length) : "";
+        #else
+        return "";
+        #endif
+    }
+
+    // 读 `mime`：原生优先，没有显示时走工具。
+    private static string ReadMime(string mime) {
+        if (Clipboard.NativeOk()) { return Clipboard.NativeRead(mime); }
+        return Clipboard.PosixRead(Clipboard.PosixTool(), mime);
+    }
+
+    // 路径列表 -> text/uri-list（每行一个 file:// URI，CRLF 分隔）。
+    private static string UriList(List<string> paths) {
+        StringBuilder sb = new StringBuilder();
+        for (int k = 0; k < paths.Count; k = k + 1) {
+            if (paths[k] == null || paths[k].Length == 0) { continue; }
+            sb.Append(Clipboard.FileUri(paths[k]) + "\r\n");
         }
-        string script = "ObjC.import('AppKit');\n"
-            + "function run(argv) {\n"
-            + "var text = $.NSString.stringWithContentsOfFileEncodingError(argv[0], $.NSUTF8StringEncoding, $());\n"
-            + "if (text.isNil()) { throw new Error('Cannot read file URL list'); }\n"
-            + "var paths = JSON.parse(ObjC.unwrap(text));\n"
-            + "var urls = $.NSMutableArray.alloc.init;\n"
-            + "for (var i = 0; i < paths.length; i++) {\n"
-            + "var url = $.NSURL.URLWithString(paths[i]);\n"
-            + "if (url.isNil() || !url.isFileURL) { throw new Error('Invalid file URL'); }\n"
-            + "urls.addObject(url);\n"
-            + "}\n"
-            + "var pb = $.NSPasteboard.generalPasteboard; pb.clearContents;\n"
-            + "return urls.count == 0 || pb.writeObjects(urls) ? '1' : '0';\n"
-            + "}";
-        // macOS mktemp 创建真实的 0600 文件；不能依赖默认 umask 保密路径列表。
-        List<string> tempArgs = new List<string>();
-        tempArgs.Add(Clipboard.TempFile("files") + ".XXXXXX");
-        ProcessResult created = Process.CaptureSafe("/usr/bin/mktemp", tempArgs);
-        if (!created.Ok()) { return false; }
-        string tmp = created.Text().Trim();
-        if (tmp.Length == 0) { return false; }
-        try {
-            File.WriteAllText(tmp, values.ToJson());
-            List<string> args = new List<string>();
-            args.Add("-l");
-            args.Add("JavaScript");
-            args.Add("-e");
-            args.Add(script);
-            args.Add(tmp);
-            ProcessResult result = Process.CaptureSafe("/usr/bin/osascript", args);
-            return result.Ok() && result.Text().Trim() == "1";
-        } finally {
-            if (File.Exists(tmp)) { File.Delete(tmp); }
+        return sb.ToString();
+    }
+
+    #if LINUX && !ANDROID && !OHOS
+    // GNOME/Nautilus、KDE/Dolphin 粘贴文件读的是 x-special/gnome-copied-files（"copy\n" + 每行一个 URI）。
+    private static string MimeGnomeFiles() { return "x-special/gnome-copied-files"; }
+
+    private static string GnomeCopiedFiles(List<string> paths) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("copy");
+        for (int k = 0; k < paths.Count; k = k + 1) {
+            if (paths[k] == null || paths[k].Length == 0) { continue; }
+            sb.Append("\n" + Clipboard.FileUri(paths[k]));
         }
+        return sb.ToString();
     }
     #endif
+
+    // 原生发布文件列表。
+    private static bool NativeSetFiles(List<string> paths) {
+        #if MACOS
+        return MacPasteboard.SetFiles(paths);
+        #elif LINUX && !ANDROID && !OHOS
+        List<string> mimes = new List<string>();
+        List<byte[]> payloads = new List<byte[]>();
+        mimes.Add(Clipboard.MimeUriList());
+        payloads.Add(Encoding.GetBytes(Clipboard.UriList(paths)));
+        mimes.Add(Clipboard.MimeGnomeFiles());
+        payloads.Add(Encoding.GetBytes(Clipboard.GnomeCopiedFiles(paths)));
+        return X11ClipboardSession.Publish(null, mimes, payloads);
+        #else
+        return false;
+        #endif
+    }
+
+    // 原生剪贴板上现有的 MIME 类型。
+    private static List<string> NativeMimeTypes() {
+        List<string> list = new List<string>();
+        #if MACOS
+        List<string> utis = MacPasteboard.Types();
+        bool text = false;
+        bool files = false;
+        for (int i = 0; i < utis.Count; i = i + 1) {
+            if (utis[i] == "public.utf8-plain-text") { text = true; }
+            if (utis[i] == "public.file-url") { files = true; }
+        }
+        if (text) { list.Add(Clipboard.MimeText()); }
+        if (files) { list.Add(Clipboard.MimeUriList()); }
+        #elif LINUX && !ANDROID && !OHOS
+        list = X11ClipboardSession.Targets();
+        #endif
+        return list;
+    }
 
     // 读取 `mime` 目标的剪贴板内容；没有该目标时返回 ""。
     private static string PosixRead(int tool, string mime) {
@@ -351,8 +369,7 @@ public class Clipboard {
         #if WINDOWS
         return Clipboard.WinIsClipboardFormatAvailable(13) != 0;
         #else
-        return Clipboard.PosixRead(Clipboard.PosixTool(),
-                                   Clipboard.MimeText()).Length > 0;
+        return Clipboard.ReadMime(Clipboard.MimeText()).Length > 0;
         #endif
     }
 
@@ -360,11 +377,8 @@ public class Clipboard {
     public static bool HasFiles() {
         #if WINDOWS
         return Clipboard.WinIsClipboardFormatAvailable(15) != 0;
-        #elif MACOS
-        return Clipboard.MacFiles().Count > 0;
         #else
-        return Clipboard.PosixRead(Clipboard.PosixTool(),
-                                   Clipboard.MimeUriList()).Length > 0;
+        return Clipboard.GetFiles().Count > 0;
         #endif
     }
 
@@ -391,7 +405,7 @@ public class Clipboard {
         }
         return s;
         #else
-        return Clipboard.PosixRead(Clipboard.PosixTool(), Clipboard.MimeText());
+        return Clipboard.ReadMime(Clipboard.MimeText());
         #endif
     }
 
@@ -421,6 +435,13 @@ public class Clipboard {
             if (!committed && mem != 0) { Clipboard.WinGlobalFree(mem); }
         }
         #else
+        if (Clipboard.NativeOk()) {
+            #if MACOS
+            return MacPasteboard.SetText(text);
+            #elif LINUX && !ANDROID && !OHOS
+            return X11ClipboardSession.Publish(text, null, null);
+            #endif
+        }
         return Clipboard.PosixWrite(Clipboard.PosixTool(),
                                     Clipboard.MimeText(), text);
         #endif
@@ -437,6 +458,15 @@ public class Clipboard {
             }
         }
         #else
+        if (Clipboard.NativeOk()) {
+            // X11 放弃选区所有权即清空；macOS clearContents。
+            #if MACOS
+            MacPasteboard.Clear();
+            #elif LINUX && !ANDROID && !OHOS
+            X11ClipboardSession.Clear();
+            #endif
+            return;
+        }
         int tool = Clipboard.PosixTool();
         if (tool == Clipboard.ToolWayland()) {
             List<string> args = new List<string>();
@@ -501,18 +531,11 @@ public class Clipboard {
         } finally {
             if (!committed) { Clipboard.WinGlobalFree(mem); }
         }
-        #elif MACOS
-        return Clipboard.MacSetFiles(paths);
         #else
-        // freedesktop 的文件拖放/粘贴格式是 text/uri-list，每行一个
-        // file:// URI，CRLF 分隔
-        StringBuilder sb = new StringBuilder();
-        for (int k = 0; k < paths.Count; k = k + 1) {
-            if (paths[k] == null || paths[k].Length == 0) { continue; }
-            sb.Append(Clipboard.FileUri(paths[k]) + "\r\n");
-        }
+        if (Clipboard.NativeOk()) { return Clipboard.NativeSetFiles(paths); }
+        // freedesktop 的文件拖放/粘贴格式是 text/uri-list
         return Clipboard.PosixWrite(Clipboard.PosixTool(),
-                                    Clipboard.MimeUriList(), sb.ToString());
+                                    Clipboard.MimeUriList(), Clipboard.UriList(paths));
         #endif
     }
 
@@ -542,11 +565,11 @@ public class Clipboard {
         } finally {
             Clipboard.WinCloseClipboard();
         }
-        #elif MACOS
-        return Clipboard.MacFiles();
         #else
-        string text = Clipboard.PosixRead(Clipboard.PosixTool(),
-                                          Clipboard.MimeUriList());
+        #if MACOS
+        if (Clipboard.NativeOk()) { return MacPasteboard.GetFiles(); }
+        #endif
+        string text = Clipboard.ReadMime(Clipboard.MimeUriList());
         List<string> lines = text.Split("\n");
         for (int k = 0; k < lines.Count; k = k + 1) {
             string line = lines[k].Trim();
@@ -579,17 +602,8 @@ public class Clipboard {
         #else
         // POSIX 上格式是 MIME 字符串，没有数值 id；报告这里能用
         // Windows 常量表达的那两个，其余请用 MimeTypes()
-        int tool = Clipboard.PosixTool();
-        if (Clipboard.PosixRead(tool, Clipboard.MimeText()).Length > 0) {
-            list.Add(13);
-        }
-        #if MACOS
+        if (Clipboard.HasText()) { list.Add(13); }
         if (Clipboard.HasFiles()) { list.Add(15); }
-        #else
-        if (Clipboard.PosixRead(tool, Clipboard.MimeUriList()).Length > 0) {
-            list.Add(15);
-        }
-        #endif
         #endif
         return list;
     }
@@ -645,10 +659,8 @@ public class Clipboard {
             if (fmts[i] == 13 || fmts[i] == 1) { list.Add(Clipboard.MimeText()); }
             else if (fmts[i] == 15) { list.Add(Clipboard.MimeUriList()); }
         }
-        #elif MACOS
-        if (Clipboard.HasText()) { list.Add(Clipboard.MimeText()); }
-        if (Clipboard.HasFiles()) { list.Add(Clipboard.MimeUriList()); }
         #else
+        if (Clipboard.NativeOk()) { return Clipboard.NativeMimeTypes(); }
         int tool = Clipboard.PosixTool();
         List<string> args = new List<string>();
         string exe = "";
