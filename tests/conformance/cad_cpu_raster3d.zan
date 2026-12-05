@@ -1,0 +1,206 @@
+using System;
+using System.Collections.Generic;
+using Gui.Cad;
+using Gui.Graphics;
+
+// CAD 在 GL 不可用（CPU 表面 / iOS / WASM / 无头）时的 3D 软光栅回退：
+// 深度遮挡、三点光照明暗、锐边线框、剖切面、CPU 3D / 2D 拾取、相机平移与鼠标交互。
+class Program {
+    static int fails = 0;
+
+    static void Check(bool ok, string name) {
+        if (!ok) {
+            fails = fails + 1;
+            Console.WriteLine("FAIL " + name);
+        }
+    }
+
+    static int R(int c) { return (c >> 16) & 255; }
+    static int G(int c) { return (c >> 8) & 255; }
+    static int B(int c) { return c & 255; }
+    static int Luma(int c) { return R(c) * 3 + G(c) * 6 + B(c); }
+
+    static int Px(int sid, int x, int y) { return GuiRuntime.ReadPixel(sid, x, y); }
+
+    static int Main() {
+        GuiRuntime.SetRenderBackend(0);
+        int w = 320;
+        int h = 240;
+        int sid = GuiRuntime.CreateSurface(w, h);
+        Check(!CadViewport.IsGpuAccelerated(sid), "cpu-surface");
+        int bg = unchecked((int)0xFF111827);
+
+        CadMesh3D boxA = new CadMesh3D();
+        boxA.AddBox(0.0f, 0.0f, 0.0f, 36.0f, 36.0f, 36.0f, unchecked((int)0xFFC0C0C0), unchecked((int)0xFF000000));
+        CadMesh3D boxB = new CadMesh3D();
+        boxB.AddBox(0.0f, 0.0f, 0.0f, 32.0f, 32.0f, 32.0f, unchecked((int)0xFF2060FF), unchecked((int)0xFF000000));
+        CadMesh3D redNear = new CadMesh3D();
+        redNear.AddBox(0.0f, 0.0f, 0.0f, 20.0f, 20.0f, 4.0f, unchecked((int)0xFFFF2020), unchecked((int)0xFF000000));
+
+        nint matA = NativeMemory.Alloc(64);
+        nint matB = NativeMemory.Alloc(64);
+        nint matNear = NativeMemory.Alloc(64);
+        CadMat4.SetTranslation(matA, -32.0f, 0.0f, 0.0f);
+        CadMat4.SetTranslation(matB, 32.0f, 0.0f, 0.0f);
+        CadMat4.SetTranslation(matNear, 32.0f, 0.0f, 30.0f);
+
+        CadCamera3D cam = new CadCamera3D();
+        cam.Orthographic = true;
+        cam.OrthoHeight = 120.0;
+        cam.SetFrontView();
+        double ppu = (double)h / cam.OrthoHeight;
+        int sxA = w / 2 - (int)(32.0 * ppu);
+        int sxB = w / 2 + (int)(32.0 * ppu);
+        int cy = h / 2;
+
+        /* 1. 软光栅帧 + 深度：近处红块先画、远处蓝盒后画，红块仍然在前 */
+        bool began = CadViewport.Begin3D(sid, 0, 0, w, h, bg, 4, cam);
+        Check(began, "begin3d-cpu");
+        Check(CadViewport.LastFrame3DWasSoftware(), "software-flag");
+        CadViewport.DrawMesh3D(redNear, matNear, -1, -1, CadMeshFlags.Faces(), 3);
+        CadViewport.DrawMesh3D(boxA, matA, -1, -1, CadMeshFlags.FacesAndEdges(), 1);
+        CadViewport.DrawMesh3D(boxB, matB, -1, -1, CadMeshFlags.FacesAndEdges(), 2);
+        CadViewport.End3D(sid);
+        int pA = Px(sid, sxA, cy);
+        int pB = Px(sid, sxB + (int)(13.0 * ppu), cy);
+        int pNear = Px(sid, sxB, cy);
+        int pBg = Px(sid, 4, 4);
+        Check(pBg == bg, "clear-color");
+        Check(pA != bg && R(pA) > 40 && Math.Abs(R(pA) - B(pA)) < 24, "box-a-gray");
+        Check(B(pB) > R(pB) + 40, "box-b-blue");
+        Check(R(pNear) > B(pNear) + 60, "depth-near-wins");
+
+        /* 2. 锐边线框：盒子左边缘一列为深色线 */
+        int edgeX = sxA - (int)(18.0 * ppu);
+        bool edgeDark = false;
+        for (int dx = -1; dx <= 1; dx = dx + 1) {
+            int c = Px(sid, edgeX + dx, cy);
+            if (Luma(c) < Luma(pA) / 2) { edgeDark = true; }
+        }
+        Check(edgeDark, "edge-wireframe");
+
+        /* 3. 三点光照：等轴测下顶面与正面亮度不同 */
+        CadCamera3D iso = new CadCamera3D();
+        iso.Orthographic = true;
+        iso.OrthoHeight = 80.0;
+        iso.SetIsometric();
+        nint ident = NativeMemory.Alloc(64);
+        CadMat4.SetIdentity(ident);
+        CadViewport.Begin3D(sid, 0, 0, w, h, bg, 0, iso);
+        CadViewport.DrawMesh3D(boxA, ident, -1, -1, CadMeshFlags.Faces(), 1);
+        CadViewport.End3D(sid);
+        int top = Px(sid, w / 2, cy - (int)(16.0 * (double)h / 80.0));
+        int side = Px(sid, w / 2 - (int)(10.0 * (double)h / 80.0), cy + (int)(10.0 * (double)h / 80.0));
+        Check(top != bg && side != bg, "iso-covered");
+        Check(Math.Abs(Luma(top) - Luma(side)) > 60, "lambert-faces-differ");
+
+        /* 4. 剖切面 x >= 0：左盒被剖掉，右盒保留；CPU 拾取同样遵守剖切 */
+        CadViewport.Begin3D(sid, 0, 0, w, h, bg, 0, cam);
+        CadViewport.SetClipPlane(1.0f, 0.0f, 0.0f, 0.0f);
+        CadViewport.DrawMesh3D(boxA, matA, -1, -1, CadMeshFlags.FacesAndEdges(), 1);
+        CadViewport.DrawMesh3D(boxB, matB, -1, -1, CadMeshFlags.FacesAndEdges(), 2);
+        CadViewport.End3D(sid);
+        Check(Px(sid, sxA, cy) == bg, "clip-removes-a");
+        Check(Px(sid, sxB, cy) != bg, "clip-keeps-b");
+
+        int pickA = -1;
+        if (CadViewport.PickBegin(sid, sxA, cy, 3)) {
+            CadViewport.PickBegin3D(0, 0, w, h, cam);
+            CadViewport.PickMesh3D(boxA, matA, 5001);
+            CadViewport.PickMesh3D(boxB, matB, 5002);
+            pickA = CadViewport.PickEnd();
+        }
+        int pickB = 0;
+        if (CadViewport.PickBegin(sid, sxB, cy, 3)) {
+            CadViewport.PickBegin3D(0, 0, w, h, cam);
+            CadViewport.PickMesh3D(boxA, matA, 5001);
+            CadViewport.PickMesh3D(boxB, matB, 5002);
+            pickB = CadViewport.PickEnd();
+        }
+        CadViewport.ClearClipPlanes();
+        Check(pickA == 0 && pickB == 5002, $"pick3d-clip a={pickA} b={pickB}");
+
+        int pickNear = 0;
+        if (CadViewport.PickBegin(sid, sxB, cy, 2)) {
+            CadViewport.PickBegin3D(0, 0, w, h, cam);
+            CadViewport.PickMesh3D(boxB, matB, 5002);
+            CadViewport.PickMesh3D(redNear, matNear, 5003);
+            pickNear = CadViewport.PickEnd();
+        }
+        Check(pickNear == 5003, $"pick3d-depth {pickNear}");
+
+        /* 5. CPU 2D 解析拾取：线 / 圆 / 填充 */
+        CadLayer2D layer = new CadLayer2D();
+        layer.AddLine(-60.0, 0.0, 60.0, 0.0, unchecked((int)0xFF38BDF8), 2.0f, false, CadLineType.Solid(), CadLineCap.Round(), 12.0f, 1001);
+        layer.AddCircle(100.0, 0.0, 20.0, unchecked((int)0xFF22C55E), 2.0f, false, false, 2002);
+        List<double> fx = new List<double>();
+        List<double> fy = new List<double>();
+        fx.Add(-140.0); fy.Add(-30.0);
+        fx.Add(-90.0); fy.Add(-30.0);
+        fx.Add(-90.0); fy.Add(30.0);
+        fx.Add(-140.0); fy.Add(30.0);
+        layer.AddConvexPolygonFill(fx, fy, unchecked((int)0xCC60A5FA), CadHatchMode.Diag45(), 3003);
+        layer.Upload();
+        CadCamera2D cam2 = new CadCamera2D(0.0, 0.0, 1.0);
+        int hLine = 0; int hCircle = 0; int hFill = 0; int hMiss = -1;
+        if (CadViewport.PickBegin(sid, w / 2 + 10, cy + 2, 3)) { CadViewport.PickLayer2D(layer, cam2); hLine = CadViewport.PickEnd(); }
+        if (CadViewport.PickBegin(sid, w / 2 + 120, cy, 3)) { CadViewport.PickLayer2D(layer, cam2); hCircle = CadViewport.PickEnd(); }
+        if (CadViewport.PickBegin(sid, w / 2 - 115, cy, 3)) { CadViewport.PickLayer2D(layer, cam2); hFill = CadViewport.PickEnd(); }
+        if (CadViewport.PickBegin(sid, w / 2 + 100, cy, 3)) { CadViewport.PickLayer2D(layer, cam2); hMiss = CadViewport.PickEnd(); }
+        Check(hLine == 1001 && hCircle == 2002 && hFill == 3003 && hMiss == 0,
+              $"pick2d line={hLine} circle={hCircle} fill={hFill} miss={hMiss}");
+        layer.Dispose();
+
+        /* 6. 平移：Pan(+40px) 后右盒在屏幕上右移 40px，视角不变 */
+        double yaw0 = cam.YawRad;
+        cam.Pan(40.0, 0.0, h);
+        Check(Math.Abs(cam.YawRad - yaw0) < 1e-12, "pan-keeps-yaw");
+        Check(cam.TargetX < -1.0, "pan-moves-target");
+        CadViewport.Begin3D(sid, 0, 0, w, h, bg, 0, cam);
+        CadViewport.DrawMesh3D(boxB, matB, -1, -1, CadMeshFlags.Faces(), 2);
+        CadViewport.End3D(sid);
+        int edgeRight = sxB + (int)(16.0 * ppu);
+        Check(Px(sid, edgeRight + 30, cy) != bg, "pan-content-follows");
+        Check(Px(sid, edgeRight + 50, cy) == bg, "pan-exact");
+
+        /* 7. 鼠标交互：中键 / Shift+左键 = 平移，左键 = 环绕，滚轮缩放 */
+        CadCamera3D ic = new CadCamera3D();
+        CadCamera3DController ctl = new CadCamera3DController(ic);
+        Check(ctl.PointerDown(CadCamera3DController.ButtonMiddle, false, 10.0, 10.0) == CadCamera3DController.ModePan, "mid-pan");
+        double tx0 = ic.TargetX; double ty0 = ic.TargetY; double tz0 = ic.TargetZ;
+        double yawI = ic.YawRad;
+        ctl.PointerMove(30.0, 25.0, w, h);
+        ctl.PointerUp(CadCamera3DController.ButtonMiddle);
+        bool moved = Math.Abs(ic.TargetX - tx0) + Math.Abs(ic.TargetY - ty0) + Math.Abs(ic.TargetZ - tz0) > 1e-6;
+        Check(moved && Math.Abs(ic.YawRad - yawI) < 1e-12, "mid-drag-pans");
+        Check(ctl.PointerDown(CadCamera3DController.ButtonLeft, true, 0.0, 0.0) == CadCamera3DController.ModePan, "shift-left-pan");
+        ctl.PointerUp(CadCamera3DController.ButtonLeft);
+        Check(ctl.PointerDown(CadCamera3DController.ButtonLeft, false, 0.0, 0.0) == CadCamera3DController.ModeOrbit, "left-orbit");
+        ctl.PointerMove(50.0, 0.0, w, h);
+        ctl.PointerUp(CadCamera3DController.ButtonLeft);
+        Check(Math.Abs(ic.YawRad - yawI) > 0.1, "left-drag-orbits");
+        Check(ctl.Mode == CadCamera3DController.ModeIdle, "released-idle");
+        double d0 = ic.Distance;
+        ctl.Wheel(1.0);
+        Check(ic.Distance < d0, "wheel-zoom-in");
+
+        /* 8. 透视 + 近平面裁剪：相机贴近穿过盒子不崩溃、仍有像素 */
+        CadCamera3D persp = new CadCamera3D();
+        persp.Orthographic = false;
+        persp.Distance = 10.0;
+        persp.SetFrontView();
+        CadViewport.Begin3D(sid, 0, 0, w, h, bg, 0, persp);
+        CadViewport.DrawMesh3D(boxA, ident, -1, -1, CadMeshFlags.FacesAndEdges(), 1);
+        CadViewport.End3D(sid);
+        Check(Px(sid, w / 2, cy) != bg, "near-clip-inside");
+
+        boxA.Dispose(); boxB.Dispose(); redNear.Dispose();
+        NativeMemory.Free(matA); NativeMemory.Free(matB); NativeMemory.Free(matNear); NativeMemory.Free(ident);
+        GuiRuntime.DestroySurface(sid);
+        if (fails == 0) {
+            Console.WriteLine("PASS cad_cpu_raster3d");
+            return 0;
+        }
+        return 1;
+    }
+}

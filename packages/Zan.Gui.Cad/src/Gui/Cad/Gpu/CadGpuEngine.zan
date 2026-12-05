@@ -2,7 +2,7 @@ using System;
 
 namespace Gui.Cad.Gpu;
 
-// 纯 Zan 跨平台 2D/3D CAD GPU 渲染引擎（GL 3.3 Core / GLES 3.0 / WebGL 2.0 + CPU 回退）
+// 纯 Zan 跨平台 2D/3D CAD 渲染引擎（GL 3.3 Core / GLES 3.0 / WebGL 2.0；GL 不可用时 3D 与拾取走 CadSoftEngine 软光栅）
 internal static class CadGpuEngine {
     // 3D 帧状态
     private static bool in3D;
@@ -20,6 +20,7 @@ internal static class CadGpuEngine {
     private static int vp3DW;
     private static int vp3DH;
     private static int clipCount;
+    private static bool cpu3D;
 
     // 拾取帧状态
     private static bool inPick;
@@ -32,8 +33,13 @@ internal static class CadGpuEngine {
     private static int pickSw;
     private static int pickSh;
     private static bool pick3DActive;
+    private static bool cpuPick;
 
     // --- 能力查询 ---
+
+    internal static int ClipCount() {
+        return CadGpuEngine.clipCount;
+    }
 
     public static int IsGpu(int surfaceId) {
         CadGpuFrame frame;
@@ -471,15 +477,15 @@ internal static class CadGpuEngine {
         int surfaceId, int x, int y, int w, int h,
         int clearArgb, int msaaSamples, nint viewProj16) {
         if (w <= 0 || h <= 0 || viewProj16 == 0) { return 0; }
+        CadGpuState.EnsureTables();
         CadGpuFrame frame;
         if (!CadGlBridge.GpuBegin(surfaceId, out frame)) {
-            CadGlBridge.CpuFillRect(surfaceId, x, y, w, h, clearArgb);
-            return 0;
+            return CadGpuEngine.Begin3DCpu(surfaceId, x, y, w, h, clearArgb, viewProj16);
         }
         CadGlApi gl = CadGlBridge.Bind(frame.ApiPtr);
         if (!CadGpuState.EnsureInit(gl, frame.Epoch) || !CadGpuState.EnsureFbo3D(gl, w, h, msaaSamples)) {
             CadGlBridge.GpuEnd(surfaceId);
-            return 0;
+            return CadGpuEngine.Begin3DCpu(surfaceId, x, y, w, h, clearArgb, viewProj16);
         }
 
         gl.BindFramebuffer(CadGlConst.Framebuffer, CadGpuState.Fbo3D);
@@ -494,6 +500,7 @@ internal static class CadGpuEngine {
         gl.Clear(CadGlConst.ColorBufferBit | CadGlConst.DepthBufferBit | CadGlConst.StencilBufferBit);
 
         CadGpuEngine.in3D = true;
+        CadGpuEngine.cpu3D = false;
         CadGpuEngine.active3DGl = gl;
         CadGpuEngine.vp3DSid = surfaceId;
         CadGpuEngine.vp3DTargetFbo = frame.Framebuffer;
@@ -512,6 +519,30 @@ internal static class CadGpuEngine {
         return 1;
     }
 
+    // GL 不可用：CPU 软光栅 3D 帧（深度缓冲 + 三点光照 + 线框 + 剖切面），End3D 时贴回表面。
+    private static int Begin3DCpu(int surfaceId, int x, int y, int w, int h, int clearArgb, nint viewProj16) {
+        if (!CadSoftEngine.Begin3D(w, h, clearArgb, viewProj16)) {
+            CadGlBridge.CpuFillRect(surfaceId, x, y, w, h, clearArgb);
+            return 0;
+        }
+        CadGpuEngine.in3D = true;
+        CadGpuEngine.cpu3D = true;
+        CadGpuEngine.active3DGl = null;
+        CadGpuEngine.vp3DSid = surfaceId;
+        CadGpuEngine.vp3DX = x;
+        CadGpuEngine.vp3DY = y;
+        CadGpuEngine.vp3DW = w;
+        CadGpuEngine.vp3DH = h;
+        NativeMemory.Copy(CadGpuState.Vp3DMatBuf, viewProj16, 64);
+        CadGpuEngine.clipCount = 0;
+        CadSoftEngine.SetClipPlanes(0, 0);
+        return 1;
+    }
+
+    public static bool LastFrameWasCpu() {
+        return CadGpuEngine.cpu3D;
+    }
+
     public static void SetClipPlanes3D(nint planes4f, int count) {
         CadGpuState.EnsureTables();
         if (count < 0) { count = 0; }
@@ -519,6 +550,9 @@ internal static class CadGpuEngine {
         CadGpuEngine.clipCount = count;
         if (count > 0 && planes4f != 0) {
             NativeMemory.Copy(CadGpuState.ClipPlanesBuf, planes4f, (nint)(count * 16));
+        }
+        if (CadGpuEngine.in3D && CadGpuEngine.cpu3D) {
+            CadSoftEngine.SetClipPlanes(count > 0 ? CadGpuState.ClipPlanesBuf : 0, count);
         }
     }
 
@@ -604,9 +638,14 @@ internal static class CadGpuEngine {
 
     public static void DrawMesh3D(
         int meshId, nint model16, int faceTintArgb, int edgeArgb, int flags, int entityId) {
-        if (!CadGpuEngine.in3D || CadGpuEngine.active3DGl == null) { return; }
+        if (!CadGpuEngine.in3D) { return; }
         CadMeshSlot slot = CadGpuState.GetMesh(meshId);
         if (slot == null) { return; }
+        if (CadGpuEngine.cpu3D) {
+            CadSoftEngine.DrawMesh(slot, model16, faceTintArgb, edgeArgb, flags, entityId);
+            return;
+        }
+        if (CadGpuEngine.active3DGl == null) { return; }
         CadGpuEngine.DrawMesh3DInternal(
             CadGpuEngine.active3DGl, slot, CadGpuState.Vp3DMatBuf, model16,
             faceTintArgb, edgeArgb, flags, entityId, 0);
@@ -615,6 +654,10 @@ internal static class CadGpuEngine {
     public static void End3D(int surfaceId) {
         if (!CadGpuEngine.in3D || CadGpuEngine.vp3DSid != surfaceId) { return; }
         CadGpuEngine.in3D = false;
+        if (CadGpuEngine.cpu3D) {
+            CadSoftEngine.End3D(surfaceId, CadGpuEngine.vp3DX, CadGpuEngine.vp3DY, CadGpuEngine.vp3DW, CadGpuEngine.vp3DH);
+            return;
+        }
         CadGlApi gl = CadGpuEngine.active3DGl;
         CadGpuEngine.active3DGl = null;
         if (gl == null) { return; }
@@ -652,11 +695,20 @@ internal static class CadGpuEngine {
         CadGlBridge.GpuEnd(surfaceId);
     }
 
-    // --- 统一 GPU 硬件 Object-ID 拾取（2D + 3D，Scissor 局部窗口） ---
+    // --- 统一 Object-ID 拾取（2D + 3D；GPU 走 Scissor 局部窗口 ID 缓冲，GL 不可用走 CadSoftEngine） ---
 
     public static int PickBegin(int surfaceId, int px, int py, int radiusPx) {
+        CadGpuState.EnsureTables();
         CadGpuFrame frame;
-        if (!CadGlBridge.GpuBegin(surfaceId, out frame)) { return 0; }
+        if (!CadGlBridge.GpuBegin(surfaceId, out frame)) {
+            if (!CadSoftEngine.PickBegin(surfaceId, px, py, radiusPx)) { return 0; }
+            CadGpuEngine.inPick = true;
+            CadGpuEngine.cpuPick = true;
+            CadGpuEngine.activePickGl = null;
+            CadGpuEngine.pickSid = surfaceId;
+            CadGpuEngine.pick3DActive = false;
+            return 1;
+        }
         if (px < 0 || py < 0 || px >= frame.Width || py >= frame.Height) {
             CadGlBridge.GpuEnd(surfaceId);
             return 0;
@@ -697,6 +749,7 @@ internal static class CadGpuEngine {
         gl.Clear(CadGlConst.ColorBufferBit | CadGlConst.DepthBufferBit);
 
         CadGpuEngine.inPick = true;
+        CadGpuEngine.cpuPick = false;
         CadGpuEngine.activePickGl = gl;
         CadGpuEngine.pickSid = surfaceId;
         CadGpuEngine.pickPx = px;
@@ -710,9 +763,14 @@ internal static class CadGpuEngine {
     }
 
     public static void PickLayer2D(int layerId, double camX, double camY, double zoom, double rotRad) {
-        if (!CadGpuEngine.inPick || CadGpuEngine.activePickGl == null) { return; }
+        if (!CadGpuEngine.inPick) { return; }
         CadLayerSlot slot = CadGpuState.GetLayer(layerId);
         if (slot == null) { return; }
+        if (CadGpuEngine.cpuPick) {
+            CadSoftEngine.PickLayer2D(slot, camX, camY, zoom, rotRad);
+            return;
+        }
+        if (CadGpuEngine.activePickGl == null) { return; }
         CadGpuEngine.activePickGl.Viewport(0, 0, CadGpuState.PickW, CadGpuState.PickH);
         CadGpuEngine.DrawLayer2DGl(
             CadGpuEngine.activePickGl, slot, CadGpuState.PickW, CadGpuState.PickH,
@@ -721,6 +779,12 @@ internal static class CadGpuEngine {
     }
 
     public static void PickBegin3D(int vx, int vy, int vw, int vh, nint viewProj16) {
+        if (CadGpuEngine.inPick && CadGpuEngine.cpuPick) {
+            if (vw <= 0 || vh <= 0 || viewProj16 == 0) { return; }
+            CadSoftEngine.PickBegin3D(vx, vy, vw, vh, viewProj16);
+            CadGpuEngine.pick3DActive = true;
+            return;
+        }
         if (!CadGpuEngine.inPick || CadGpuEngine.activePickGl == null || vw <= 0 || vh <= 0 || viewProj16 == 0) {
             return;
         }
@@ -735,11 +799,16 @@ internal static class CadGpuEngine {
     }
 
     public static void PickMesh3D(int meshId, nint model16, int entityId) {
-        if (!CadGpuEngine.inPick || !CadGpuEngine.pick3DActive || entityId <= 0 || CadGpuEngine.activePickGl == null) {
+        if (!CadGpuEngine.inPick || !CadGpuEngine.pick3DActive || entityId <= 0) {
             return;
         }
         CadMeshSlot slot = CadGpuState.GetMesh(meshId);
         if (slot == null) { return; }
+        if (CadGpuEngine.cpuPick) {
+            CadSoftEngine.PickMesh3D(slot, model16, entityId);
+            return;
+        }
+        if (CadGpuEngine.activePickGl == null) { return; }
         CadGpuEngine.DrawMesh3DInternal(
             CadGpuEngine.activePickGl, slot, CadGpuState.PickVpMatBuf, model16,
             unchecked((int)0xFFFFFFFF), unchecked((int)0xFFFFFFFF), 1, entityId, 1);
@@ -748,6 +817,11 @@ internal static class CadGpuEngine {
     public static int PickEnd() {
         if (!CadGpuEngine.inPick) { return 0; }
         CadGpuEngine.inPick = false;
+        if (CadGpuEngine.cpuPick) {
+            CadGpuEngine.cpuPick = false;
+            CadGpuEngine.pick3DActive = false;
+            return CadSoftEngine.PickEnd();
+        }
         CadGlApi gl = CadGpuEngine.activePickGl;
         CadGpuEngine.activePickGl = null;
         int sid = CadGpuEngine.pickSid;
