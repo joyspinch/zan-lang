@@ -286,19 +286,16 @@ Report what you observed — the diagnostic text, the leak report, the variable
 value. A hypothesis you did not check is a hypothesis, and must be labelled as
 one.
 
-## GUI 程序挂死在事件泵里：先核对 exe 与 zan_gui.dll 的代际配对（chatview 回归实测）
+## GUI 程序挂死在事件泵里：先排除运行时对象代际错配（chatview 回归实测）
 
 - 症状：窗口创建成功且"已响应"，stdout 零输出、UiErrorLog 无异常
   （异常被 PumpSafe 吞进内存环），进程停在 `App.PumpGuarded` 内部。
-- 先做一步：用**当前** `build/zan_gui.dll` 覆盖 exe 旁的
-  `zan_gui.dll` 重跑。zanc 会把 `packages/Zan.Gui/src/Gui/drivers/<plat>/zan_gui.dll`
-  （提交版二进制）暂存到 exe 旁；src/runtime 重编后若这批提交版驱动
-  没跟着刷新，新编译的 exe 配旧驱动就挂在泵里——与用户代码、与
-  stdlib/包布局全都无关（实测 HEAD 布局与拆包布局同样复现，
-  换新 dll 双双 PASS）。
-- 为什么：exe 的运行时对象与驱动 dll 必须同一代际（运行时帧布局/
-  协程约定的改动会进 dll ABI）；ctest/conformance 编译产物旁边落的
-  是 stdlib 里那份静态驱动，它是最容易过期的一环。
+- 当年的根因是 exe 配了过期的提交版 C 驱动 `zan_gui.dll`。GUI/图像/音频
+  现已全部是 `packages/` 里的纯 Zan 源码、随程序一同编译，**不再有任何
+  驱动 dll/静态库可以错配**；同类问题如今只剩一处来源：交叉目标的预编译
+  运行时对象 `toolchain/<target>/*.o` 落后于 `src/runtime_c`（运行时帧布局/
+  协程约定的改动会进对象 ABI）。先跑 `python3 scripts/check_toolchain_stale.py`
+  排除这一环，再怀疑用户代码或 stdlib/包布局。
 
 ## 协议双端联调挂死：服务器先证伪、客户端文件级打点、警惕僵尸监听进程（协议驱动联调实测）
 

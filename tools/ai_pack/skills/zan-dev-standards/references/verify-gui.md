@@ -485,10 +485,9 @@
      绕过 `PeekMessageW`，超过 5 秒即被 Windows 判为 Ghost Window（未响应）。
      入口须无条件先做有界 `PeekMessageW(..., PM_REMOVE)`（如上限 64 条，见 `WM_NULL`
      返 1 防唤醒丢失）。
-  2. **改 `src/drivers/gui/*.c` 后必须经 `scripts/build_gui_driver.ps1` 同步驱动束**：
-     `zanc` 实际链接 `packages/Zan.Gui/src/Gui/drivers/win-x64/{zan_gui.dll,static/libzan_gui.a}`
-     而非 `build/zan_gui.dll`；只跑 CMake 构建不跑驱动打包脚本，ctest 与 `--publish`
-     测到的仍是旧驱动。
+  2. **GUI 驱动是纯 Zan，不存在要同步的驱动束**：`src/drivers_c/gui` 已冻结、CMake
+     不再构建 `zan_gui` 库、`packages/Zan.Gui` 下也没有 `drivers/` 目录；改 GUI 行为
+     只改 `packages/Zan.Gui` 的 Zan 源码，ctest 与 `--publish` 直接编进程序。
   3. **局部裁剪下 `cpu_blur` 圆角缓存恢复必须按裁剪盒夹紧左右端点**：
      `mid_x0` 须 `<= cx1`、`mid_x1` 须 `>= cx0`，否则局部裁剪块（如 `conformance_gui_static_glass_cache`
      的 8×8 圆角区）会越过 `cx1` 污染右侧像素。

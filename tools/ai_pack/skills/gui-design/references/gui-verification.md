@@ -35,7 +35,7 @@
   配置；UI 脚本指向脚本**文件**路径、输出目录指到临时目录。命中区的
   **id 每帧都在变**（每帧重新分配），要判断"视图换没换"只能比**几何**
   （矩形集合），不能比 id。
-- 编译:`zanc <file>.zan --auto-stdlib -o out.exe`(GUI 程序自动带 zan_gui 驱动)。
+- 编译:`zanc <file>.zan --auto-stdlib -o out.exe`(GUI 是 `packages/Zan.Gui` 纯 Zan 源码，随程序编入，没有外部驱动库)。
 - 跑起来真实看一眼,截图对照自查清单(截图必须锚定被调试窗口的 PID、按窗口
   截取并先验证再判断);交互(点击/拖拽/键盘)用
   `ZAN_UI_SCRIPT` UiDriver 驱动做可重复流程,不要手点一次就算完。
