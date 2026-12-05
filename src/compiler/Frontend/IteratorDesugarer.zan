@@ -38,6 +38,15 @@ public class IteratorDesugarer {
     private int symGetEnumerator;
     private int symIEnumerator;
     private int symIEnumerable;
+    private int symVoid;
+    private int symMoveNextAsync;
+    private int symGetAsyncEnumerator;
+    private int symDispose;
+    private int symIAsyncEnumerator;
+    private int symIAsyncEnumerable;
+    // True while synthesizing an async iterator (IAsyncEnumerable<T>): a finished or
+    // disposed state machine parks in state -1 so later MoveNextAsync calls return false.
+    private bool asyncIter;
 
     // Per-method state of the lazy rewrite.
     private SourceSpan span;
@@ -65,6 +74,13 @@ public class IteratorDesugarer {
         this.symGetEnumerator = interner.Intern("GetEnumerator");
         this.symIEnumerator = interner.Intern("System.Collections.Generic.IEnumerator");
         this.symIEnumerable = interner.Intern("System.Collections.Generic.IEnumerable");
+        this.symVoid = interner.Intern("void");
+        this.symMoveNextAsync = interner.Intern("MoveNextAsync");
+        this.symGetAsyncEnumerator = interner.Intern("GetAsyncEnumerator");
+        this.symDispose = interner.Intern("Dispose");
+        this.symIAsyncEnumerator = interner.Intern("System.Collections.Generic.IAsyncEnumerator");
+        this.symIAsyncEnumerable = interner.Intern("System.Collections.Generic.IAsyncEnumerable");
+        this.asyncIter = false;
         this.classMembers = new List<int>();
         this.hoisted = new HashSet<int>();
         this.encMembers = new HashSet<int>();
@@ -78,6 +94,62 @@ public class IteratorDesugarer {
         IteratorDesugarer d = new IteratorDesugarer(arena, interner, diag);
         for (int u = 0; u < unitRoots.Count; u = u + 1) {
             d.VisitContainer(unitRoots[u]);
+        }
+        d.DesugarAwaitForeach();
+    }
+
+    // `await foreach (T x in e) body` ->
+    //   { var __aeN = e.GetAsyncEnumerator();
+    //     try { while (await __aeN.MoveNextAsync()) { T x = __aeN.Current(); body } }
+    //     finally { __aeN.Dispose(); } }
+    // Rewritten in place (same node id), so every parent keeps pointing at it.
+    private void DesugarAwaitForeach() {
+        int count = this.arena.NodeCount();
+        for (int id = 0; id < count; id = id + 1) {
+            AstNode n = this.arena.GetNode(id);
+            if (n.Kind != AstKind.ForeachStmt || (n.Flags & AstFlags.Async()) == 0) { continue; }
+            this.span = n.Span;
+            int enName = this.interner.Intern("_" + "_ae" + Convert.ToString(this.synthCounter));
+            this.synthCounter = this.synthCounter + 1;
+
+            AstNode enDecl = new AstNode(AstKind.VarDecl, this.span);
+            enDecl.NameId = enName;
+            enDecl.A = -1;
+            enDecl.B = this.MakeCall(this.MakeMember(n.B, this.symGetAsyncEnumerator));
+            int enDeclId = this.arena.AllocNode(enDecl);
+
+            AstNode itemDecl = new AstNode(AstKind.VarDecl, this.span);
+            itemDecl.NameId = n.NameId;
+            itemDecl.A = n.A;
+            itemDecl.B = this.MakeCall(this.MakeMember(this.MakeIdent(enName), this.symCurrent));
+            List<int> loopStmts = new List<int>();
+            loopStmts.Add(this.arena.AllocNode(itemDecl));
+            if (n.C >= 0) { loopStmts.Add(n.C); }
+
+            AstNode aw = new AstNode(AstKind.AwaitExpr, this.span);
+            aw.A = this.MakeCall(this.MakeMember(this.MakeIdent(enName), this.symMoveNextAsync));
+            aw.B = -1;
+            AstNode wh = new AstNode(AstKind.WhileStmt, this.span);
+            wh.A = this.arena.AllocNode(aw);
+            wh.B = this.MakeBlock(loopStmts);
+            List<int> tryStmts = new List<int>();
+            tryStmts.Add(this.arena.AllocNode(wh));
+
+            List<int> finStmts = new List<int>();
+            finStmts.Add(this.MakeExprStmt(this.MakeCall(this.MakeMember(this.MakeIdent(enName), this.symDispose))));
+            AstNode tr = new AstNode(AstKind.TryStmt, this.span);
+            tr.A = this.MakeBlock(tryStmts);
+            tr.B = this.MakeBlock(finStmts);
+            int trId = this.arena.AllocNodeWithChildren(tr, new List<int>());
+
+            List<int> outer = new List<int>();
+            outer.Add(enDeclId);
+            outer.Add(trId);
+            AstNode blk = new AstNode(AstKind.Block, this.span);
+            ChildSlice slice = this.arena.AddChildList(outer);
+            blk.ListStart = slice.Start;
+            blk.ListLen = slice.Length;
+            this.arena.SetNode(id, blk);
         }
     }
 
@@ -150,11 +222,8 @@ public class IteratorDesugarer {
             return -1;
         }
         string rtName = IteratorDesugarer.ShortName(this.interner.Get(rt.NameId));
-        if (rtName == "IAsyncEnumerable") {
-            // Async iterators are not synthesized by zanc2; the TypeChecker rejects the yields.
-            return -1;
-        }
-        if (rtName != "IEnumerable") {
+        bool isAsyncIter = rtName == "IAsyncEnumerable";
+        if (rtName != "IEnumerable" && !isAsyncIter) {
             this.DesugarEager(methodId);
             return -1;
         }
@@ -162,7 +231,10 @@ public class IteratorDesugarer {
             this.diag.Error(DiagCodes.E0060, "iterator method '" + mname + "' must be static in this release (instance iterators are not synthesized yet)", m.Span);
             return -1;
         }
-        return this.DesugarLazy(methodId, encId);
+        this.asyncIter = isAsyncIter;
+        int cls = this.DesugarLazy(methodId, encId);
+        this.asyncIter = false;
+        return cls;
     }
 
     private static string ShortName(string name) {
@@ -389,6 +461,19 @@ public class IteratorDesugarer {
         this.RewriteStmt(m.B);
         AstNode body = this.arena.GetNode(m.B);
         List<int> mnStmts = new List<int>();
+        if (this.asyncIter) {
+            AstNode doneCond = new AstNode(AstKind.Binary, this.span);
+            doneCond.Op = TokenKind.EqEq;
+            doneCond.A = this.MakeIdent(this.symState);
+            doneCond.B = this.MakeMinusOne();
+            List<int> doneList = new List<int>();
+            doneList.Add(this.MakeReturn(this.MakeBoolLit(false)));
+            AstNode doneIf = new AstNode(AstKind.IfStmt, this.span);
+            doneIf.A = this.arena.AllocNode(doneCond);
+            doneIf.B = this.MakeBlock(doneList);
+            doneIf.C = -1;
+            mnStmts.Add(this.arena.AllocNode(doneIf));
+        }
         for (int st = 1; st <= this.nextState; st = st + 1) {
             AstNode cond = new AstNode(AstKind.Binary, this.span);
             cond.Op = TokenKind.EqEq;
@@ -406,8 +491,21 @@ public class IteratorDesugarer {
         for (int i = 0; i < body.ListLen; i = i + 1) {
             mnStmts.Add(this.arena.GetChild(m.B, i));
         }
-        mnStmts.Add(this.MakeReturn(this.MakeBoolLit(false)));
-        this.AddMethod(this.symMoveNext, this.MakePrimType(this.symBool, TokenKind.KwBool), mnStmts);
+        if (this.asyncIter) {
+            mnStmts.Add(this.MakeFinishStmt(this.span));
+        } else {
+            mnStmts.Add(this.MakeReturn(this.MakeBoolLit(false)));
+        }
+        int mnRet = this.MakePrimType(this.symBool, TokenKind.KwBool);
+        if (this.asyncIter) { mnRet = this.MakeGenericType(this.interner.Intern("Task"), mnRet); }
+        this.AddMethod(this.asyncIter ? this.symMoveNextAsync : this.symMoveNext, mnRet, mnStmts);
+        if (this.asyncIter) {
+            // `async Task<bool> MoveNextAsync()`; awaits in the body suspend it.
+            int mnId = this.classMembers[this.classMembers.Count - 1];
+            AstNode mn = this.arena.GetNode(mnId);
+            mn.Flags = mn.Flags | AstFlags.Async();
+            this.arena.SetNode(mnId, mn);
+        }
 
         List<int> curStmts = new List<int>();
         curStmts.Add(this.MakeReturn(this.MakeIdent(this.symCur)));
@@ -415,11 +513,21 @@ public class IteratorDesugarer {
 
         List<int> geStmts = new List<int>();
         geStmts.Add(this.MakeReturn(this.arena.AllocNode(AstKind.ThisExpr, this.span)));
-        this.AddMethod(this.symGetEnumerator, this.MakeGenericType(this.symIEnumerator, elemTy), geStmts);
-
         List<int> bases = new List<int>();
-        bases.Add(this.MakeGenericType(this.symIEnumerator, elemTy));
-        bases.Add(this.MakeGenericType(this.symIEnumerable, elemTy));
+        if (this.asyncIter) {
+            this.AddMethod(this.symGetAsyncEnumerator, this.MakeGenericType(this.symIAsyncEnumerator, elemTy), geStmts);
+            List<int> dispStmts = new List<int>();
+            dispStmts.Add(this.MakeExprStmt(this.MakeAssign(this.MakeIdent(this.symState), this.MakeMinusOne())));
+            this.AddMethod(this.symDispose, this.MakePrimType(this.symVoid, TokenKind.KwVoid), dispStmts);
+            bases.Add(this.MakeGenericType(this.symIAsyncEnumerator, elemTy));
+            bases.Add(this.MakeGenericType(this.symIAsyncEnumerable, elemTy));
+            // The iterator method itself only builds the state machine.
+            m.Flags = m.Flags & ~AstFlags.Async();
+        } else {
+            this.AddMethod(this.symGetEnumerator, this.MakeGenericType(this.symIEnumerator, elemTy), geStmts);
+            bases.Add(this.MakeGenericType(this.symIEnumerator, elemTy));
+            bases.Add(this.MakeGenericType(this.symIEnumerable, elemTy));
+        }
         AstNode cls = new AstNode(AstKind.ClassDecl, this.span);
         cls.NameId = clsNameId;
         cls.A = m.C;
@@ -586,6 +694,10 @@ public class IteratorDesugarer {
     }
 
     private void RewriteYield(int id, AstNode n) {
+        if (n.A < 0 && this.asyncIter) {
+            this.arena.SetNode(id, this.arena.GetNode(this.MakeFinishStmt(n.Span)));
+            return;
+        }
         if (n.A < 0) {
             AstNode ret = new AstNode(AstKind.ReturnStmt, n.Span);
             ret.A = this.MakeBoolLit(false);
@@ -692,6 +804,31 @@ public class IteratorDesugarer {
     }
 
     // ---- AST builders ----
+
+    // `{ __state = -1; return false; }`: the async iterator finished.
+    private int MakeFinishStmt(SourceSpan sp) {
+        List<int> stmts = new List<int>();
+        stmts.Add(this.MakeExprStmt(this.MakeAssign(this.MakeIdent(this.symState), this.MakeMinusOne())));
+        AstNode r = new AstNode(AstKind.ReturnStmt, sp);
+        r.A = this.MakeBoolLit(false);
+        stmts.Add(this.arena.AllocNode(r));
+        return this.MakeBlock(stmts);
+    }
+
+    // Integer literals are unsigned in the AST; a negative constant is `-(1)`.
+    private int MakeMinusOne() {
+        AstNode u = new AstNode(AstKind.Unary, this.span);
+        u.Op = TokenKind.Minus;
+        u.A = this.MakeIntLit(1);
+        return this.arena.AllocNode(u);
+    }
+
+    private int MakeCall(int callee) {
+        AstNode c = new AstNode(AstKind.Call, this.span);
+        c.A = callee;
+        c.B = -1;
+        return this.arena.AllocNodeWithChildren(c, new List<int>());
+    }
 
     private int ResumeLabel(int st) {
         return this.interner.Intern("_" + "_R" + Convert.ToString(st));

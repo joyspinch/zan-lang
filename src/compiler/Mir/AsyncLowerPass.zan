@@ -197,7 +197,9 @@ public class AsyncLowerPass {
             for (int i = 0; i < blk.Insts.Count; i = i + 1) {
                 MirInst inst = blk.Insts[i];
                 if (inst.Op == MirOp.Await) {
-                    blk.Insts[i] = MirInst.MakeAsyncWait(inst.DstLocal, inst.TypeId, inst.SrcA, inst.Span);
+                    MirInst wait = MirInst.MakeAsyncWait(inst.DstLocal, inst.TypeId, inst.SrcA, inst.Span);
+                    wait.EhCleanup = inst.EhCleanup;
+                    blk.Insts[i] = wait;
                 }
             }
         }
@@ -440,8 +442,19 @@ public class AsyncLowerPass {
                     liveAcross[kRow + l] = true;
                 }
             }
+            // The await's fault path releases its exceptional-exit list after resumption.
+            int[] eh = AsyncLowerPass.EhCleanupItems(fn, site.AwaitInst);
+            for (int e = 0; eh != null && e < eh.Length; e = e + 1) {
+                int l = eh[e] >= 0 ? eh[e] : -(eh[e] + 1);
+                if (l >= 0 && l < nLocals && l != awaitDst) { liveAcross[kRow + l] = true; }
+            }
         }
         return liveAcross;
+    }
+
+    private static int[] EhCleanupItems(MirFunc fn, MirInst inst) {
+        if (inst.EhCleanup <= 0 || fn.EhCleanups == null || inst.EhCleanup > fn.EhCleanups.Count) { return null; }
+        return fn.EhCleanups[inst.EhCleanup - 1];
     }
 
     private static void RecordUse(bool[] use, bool[] def, int row, int nLocals, int localId) {
@@ -454,6 +467,15 @@ public class AsyncLowerPass {
         AsyncLowerPass.RecordUse(use, def, row, nLocals, inst.SrcA);
         AsyncLowerPass.RecordUse(use, def, row, nLocals, inst.SrcB);
         AsyncLowerPass.RecordUse(use, def, row, nLocals, inst.SrcC);
+        // Exceptional-exit cleanup of a call reads (releases) its listed locals. An await's
+        // list is read on its fault path after resumption: handled per site, not here.
+        if (inst.Op != MirOp.Await) {
+            int[] eh = AsyncLowerPass.EhCleanupItems(fn, inst);
+            for (int e = 0; eh != null && e < eh.Length; e = e + 1) {
+                int it = eh[e];
+                AsyncLowerPass.RecordUse(use, def, row, nLocals, it >= 0 ? it : -(it + 1));
+            }
+        }
         if (inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect || inst.Op == MirOp.MakeClosure) {
             for (int a = 0; a < inst.ArgLen; a = a + 1) {
                 int al = fn.ArgPool[inst.ArgStart + a];
@@ -591,9 +613,25 @@ public class AsyncLowerPass {
             }
         }
 
+        // Exceptional-exit cleanup lists (MirInst.EhCleanup) follow the 1:1 local shift.
+        if (fn.EhCleanups != null) {
+            for (int c = 0; c < fn.EhCleanups.Count; c = c + 1) {
+                int[] src = fn.EhCleanups[c];
+                int[] dst = new int[src.Length];
+                for (int e = 0; e < src.Length; e = e + 1) {
+                    dst[e] = src[e] >= 0 ? (src[e] + 1) : (src[e] - 1);
+                }
+                resumeFn.EhCleanups.Add(dst);
+            }
+        }
+
         // Helper locals for state machine dispatch, await, and EH.
         int stateLocal = resumeFn.AddTemp(mod.Types.TypeI32, false, fnSpan);
-        int childTaskLocal = resumeFn.AddTemp(taskVoidType, false, fnSpan);
+        // Owns the awaited child taken from the awaiting slot (AsyncSuspend retained it) until
+        // the resume path releases it: it must be an ARC local, or ArcOpt drops that release
+        // as a no-op on a plain value and every suspended await leaks the child frame (and
+        // with it the result the frame owns).
+        int childTaskLocal = resumeFn.AddTemp(taskVoidType, true, fnSpan);
         int childStatusLocal = resumeFn.AddTemp(mod.Types.TypeI32, false, fnSpan);
         int childExLocal = resumeFn.AddTemp(mod.Types.TypeObject, false, fnSpan);
         int condLocal = resumeFn.AddTemp(mod.Types.TypeBool, false, fnSpan);
@@ -812,8 +850,13 @@ public class AsyncLowerPass {
         int resTy = site.AwaitInst.TypeId;
         int taskVoidType = mod.Types.MakeTask(mod.Types.TypeVoid);
         bool ownsTask = (site.AwaitInst.Flags & MirInstFlags.AwaitOwnsTask()) != 0;
+        // The awaited frame owns an ARC result (codegen sets the result-owned flag and the
+        // frame's free releases it), so the awaiter takes its own reference. The destination
+        // local's NeedsArc is the lowering's verdict (pointer-like generic instances such as
+        // ADT unions are ARC even when the type table does not flag them).
         bool resNeedsArc = resTy > 0 && resTy != mod.Types.TypeVoid &&
-            (mod.Types.NeedsArc(resTy) || (mod.Types.GetType(resTy).Flags & TypeFlags.NeedsArc()) != 0);
+            (mod.Types.NeedsArc(resTy) || (mod.Types.GetType(resTy).Flags & TypeFlags.NeedsArc()) != 0 ||
+             (site.AwaitInst.DstLocal >= 0 && origFn.Locals[site.AwaitInst.DstLocal].NeedsArc));
 
         int checkStatusBb = resumeFn.AddBlock();
         int fastCompleteBb = resumeFn.AddBlock();
@@ -865,6 +908,7 @@ public class AsyncLowerPass {
         MirBlock ffBlk = resumeFn.Blocks[fastFaultBb];
         ffBlk.Insts.Add(MirInst.MakeGetField(childExLocal, mod.Types.TypeObject, childL, 0, OffException, MirInstFlags.RawByteOffset(), sp));
         ffBlk.Insts.Add(MirInst.MakeEhSetCurrent(childExLocal, sp));
+        AsyncLowerPass.EmitAwaitFaultCleanup(mod, origFn, ffBlk, site.AwaitInst, sp);
         if (ownsTask) {
             ffBlk.Insts.Add(MirInst.MakeArcOp(MirOp.Release, childL, taskVoidType, sp));
         }
@@ -954,6 +998,7 @@ public class AsyncLowerPass {
         MirBlock rfBlk = resumeFn.Blocks[resumeFaultBb];
         rfBlk.Insts.Add(MirInst.MakeGetField(childExLocal, mod.Types.TypeObject, childTaskLocal, 0, OffException, MirInstFlags.RawByteOffset(), sp));
         rfBlk.Insts.Add(MirInst.MakeEhSetCurrent(childExLocal, sp));
+        AsyncLowerPass.EmitAwaitFaultCleanup(mod, origFn, rfBlk, site.AwaitInst, sp);
         rfBlk.Insts.Add(MirInst.MakeArcOp(MirOp.Release, childTaskLocal, taskVoidType, sp));
         rfBlk.Term = MirTerm.MakeThrow(childExLocal, sp);
         rfBlk.HasTerminator = true;
@@ -991,6 +1036,21 @@ public class AsyncLowerPass {
         rcBlk.Insts.Add(MirInst.MakeAsyncComplete(frameLocal, 1, -1, mod.Types.TypeVoid, sp));
         rcBlk.Term = MirTerm.MakeReturn(-1, sp);
         rcBlk.HasTerminator = true;
+    }
+
+    // A faulted await rethrows like a throwing call: release (in resume-function local ids)
+    // what the statement and the scopes inside the innermost try own.
+    private static void EmitAwaitFaultCleanup(MirModule mod, MirFunc origFn, MirBlock blk, MirInst awaitInst, SourceSpan sp) {
+        int[] eh = AsyncLowerPass.EhCleanupItems(origFn, awaitInst);
+        for (int e = 0; eh != null && e < eh.Length; e = e + 1) {
+            int it = eh[e];
+            if (it >= 0) {
+                blk.Insts.Add(MirInst.MakeArcOp(MirOp.Release, it + 1, origFn.Locals[it].TypeId, sp));
+            } else {
+                int wl = -(it + 1);
+                blk.Insts.Add(MirInst.MakeArcOp(MirOp.WeakRelease, wl + 1, origFn.Locals[wl].TypeId, sp));
+            }
+        }
     }
 
     private static void RemapTerminator(
@@ -1162,6 +1222,7 @@ public class AsyncLowerPass {
         copy.FieldIdx = src.FieldIdx;
         copy.TokenOp = src.TokenOp;
         copy.Flags = src.Flags;
+        copy.EhCleanup = src.EhCleanup;
 
         if (src.Op == MirOp.Call || src.Op == MirOp.CallVirtual || src.Op == MirOp.CallIndirect || src.Op == MirOp.MakeClosure) {
             List<int> remappedArgs = new List<int>();

@@ -99,6 +99,78 @@ public partial class MirLowerer {
         return objLocal;
     }
 
+    // Postfix `expr?` on Result<T, E> / Option<T>: the failure variant (Err / None) returns
+    // early from the enclosing function as that variant of its own return type (running
+    // finally bodies and releasing scope owners like `return`); otherwise the expression is
+    // the success payload. Statement temporaries are released on the early exit but stay
+    // tracked for the fall-through path.
+    private int LowerTryPostfix(int nodeId, int exprType) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int opLocal = this.LowerExpr(n.A);
+        if (opLocal < 0) { return -1; }
+        int opType = this.Sema.Types.UnwrapRef(this.curFunc.Locals[opLocal].TypeId);
+        int enumSym = 0;
+        if (!this.IsAdtEnumType(opType, out enumSym)) { return opLocal; }
+        bool isResult = this.Interner.Get(this.Sema.Symbols.GetSymbol(enumSym).NameId) == "Result";
+        int failName = this.Interner.Intern(isResult ? "Err" : "None");
+        int failVariant = this.Sema.Symbols.LookupMember(enumSym, failName);
+        int okVariant = this.Sema.Symbols.LookupMember(enumSym, this.Interner.Intern(isResult ? "Ok" : "Some"));
+        int retType = this.Sema.Types.UnwrapRef(this.EffectiveBodyReturnType(this.curFunc));
+        int retEnum = 0;
+        if (failVariant <= 0 || okVariant <= 0 || !this.IsAdtEnumType(retType, out retEnum)) { return opLocal; }
+        int retFail = this.Sema.Symbols.LookupMember(retEnum, failName);
+        if (retFail <= 0) { return opLocal; }
+
+        int isFail = this.EmitAdtTagCheck(opLocal, failVariant, n.Span);
+        int failBB = this.curFunc.AddBlock();
+        int okBB = this.curFunc.AddBlock();
+        this.Terminate(MirTerm.MakeBranch(isFail, failBB, okBB, n.Span));
+
+        this.SwitchToBlock(failBB);
+        List<int> payload = new List<int>();
+        if (isResult) {
+            List<int> eTypes = null;
+            List<int> eOffs = null;
+            this.ComputeAdtPayloadLayout(opType, failVariant, out eTypes, out eOffs);
+            if (eTypes.Count > 0) {
+                int eLocal = this.AllocTemp(eTypes[0], n.Span);
+                this.Emit(MirInst.MakeGetField(eLocal, eTypes[0], opLocal, 0, eOffs[0], MirInstFlags.RawByteOffset(), n.Span));
+                payload.Add(eLocal);
+            }
+        }
+        int retObj = this.LowerAdtConstruct(retFail, retType, payload, n.Span);
+        this.TryTakeOwnedTemp(retObj);
+        for (int i = this.stmtOwnedTemps.Count - 1; i >= 0; i = i - 1) {
+            int lid = this.stmtOwnedTemps[i];
+            if (this.curFunc.Locals[lid].NeedsArc) {
+                this.Emit(MirInst.MakeArcOp(MirOp.Release, lid, this.curFunc.Locals[lid].TypeId, n.Span));
+            }
+        }
+        if (this.ReleasePendingExceptionKeeps(true, -1, n.Span)) {
+            this.Emit(MirInst.MakeEhSetCurrent(-1, n.Span));
+        }
+        // The fall-through path still owns the temps: lower the exits with an empty list.
+        List<int> savedTemps = this.SaveStmtTemps();
+        this.EmitUnwindExitToDepth(0, retObj, n.Span);
+        this.EmitCleanupToDepth(0, retObj, n.Span);
+        this.Terminate(MirTerm.MakeReturn(retObj, n.Span));
+        this.stmtOwnedTemps = savedTemps;
+
+        this.SwitchToBlock(okBB);
+        List<int> vTypes = null;
+        List<int> vOffs = null;
+        this.ComputeAdtPayloadLayout(opType, okVariant, out vTypes, out vOffs);
+        if (vTypes.Count == 0) { return -1; }
+        int vType = vTypes[0];
+        int dst = this.AllocTemp(vType, n.Span);
+        this.Emit(MirInst.MakeGetField(dst, vType, opLocal, 0, vOffs[0], MirInstFlags.RawByteOffset(), n.Span));
+        if (this.NeedsArcType(vType)) {
+            this.Emit(MirInst.MakeArcOp(MirOp.Retain, dst, vType, n.Span));
+            this.TrackOwnedTemp(dst);
+        }
+        return dst;
+    }
+
     private int TryResolveAdtPatternVariantSym(int patNodeId, int scrutType) {
         if (patNodeId < 0) { return 0; }
         int symId = this.Sema.GetNodeSymbol(patNodeId);

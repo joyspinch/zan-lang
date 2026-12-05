@@ -811,3 +811,48 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
 - **已知缺口**：元组类型经泛型实参被擦成 object——`foreach (var it in List<(string,int)>)`
   的 `it.Item2` 是 object（S0116）。需要真正的元组类型（TypeKind.Tuple），另行处理。
 - `case_tuple_arc_ownership`（leakcheck/arc-guard，仅 zanc2：Stage0 不支持解构赋值）守住。
+
+## 异步异常路径所有权、finally 实例化、异步流与 Result `?`（2026-12-04）
+
+- **async 体也记调用异常出口清理**：AsyncLowerPass 把原局部 1:1（+1）映射进
+  `<fn>_async_resume_N`，所以 `MirInst.EhCleanup` 照抄、`MirFunc.EhCleanups` 逐项 +1（弱局部
+  `-(l+1)` → `-(l+2)`）即可；清单里的局部算作调用点的"使用"，跨 await 才会被溢出/重载。
+  `await` 自身也记清单（`Emit` 对 `MirOp.Await` 同样计算）：resume 的 fast/slow fault 块在
+  `EhSetCurrent` 之后逐个 release 再 `throw`，并把这些局部强制标为该 await 点 liveAcross；
+  同步函数里的 `AsyncWait` 失败路径改走 `GetCallUnwindLlvmBb`。async 根作用域登记了参数
+  （帧拥有），所以无 try 的 async 函数抛出时参数也随之释放。
+- **resume 路径的 `childTaskLocal` 必须是 ARC 局部**：它持有 AsyncSuspend 存进 awaiting 槽的
+  引用，原先 `AddTemp(..., false)` 让 ArcOpt 规则 1 把恢复路径的 release 当非 ARC 删掉——
+  **每个真正挂起过的 await 都泄漏子帧及其结果**（`await` 返回对象永不释放）。修完后又暴露
+  `resNeedsArc` 漏判泛型 ADT 结果（`Select2Result<…>`：帧释放时按 result-owned 释放，awaiter
+  却没 retain → 双释放）：以目标局部的 NeedsArc 兜底。教训：一处泄漏常在掩盖另一处过度释放。
+- **pending return 是 keep**：`return v` 先内联各 finally；finally 里的 continue/break/goto/throw/
+  另一个 return 会丢弃 v，必须释放它。`EmitUnwindExitToDepth(depth, retLocal, …)` 把 retLocal 作为
+  `PendingExceptionKeep{IsReturnValue}` 压栈（UnwindDepth/ScopeDepth 取内联点），沿用逃逸判定；
+  且 `LowerReturnStmt` 改为**先跑 finally、再释放 keep**——内层 finally 的 goto 可能推翻内层
+  return，提前按 escapesAll 释放外层 keep 会让外层返回值悬空。调用的异常出口清单也带上
+  这类 keep（异常离开 finally 区时 pending 异常/返回值都作废）。
+- **finally 体按出口路径各降级一份，标签要按实例重绑**：`LowerFinallyBody` 收集体内标签名，
+  暂存并移除其块/深度绑定，以当前 `scopes.Count` 重新 prescan，降级后恢复。否则 goto 跳到
+  上一份实例的块、清理深度按词法深度算得过浅（把 try 体局部提前释放 → 双释放）。同理 catch
+  变量：`symToLocal` 按符号缓存，第二份实例直接复用第一份的局部（从未赋值 → `throw;` 抛 null，
+  "Unhandled exception: <null>"），进 catch 子句前先 `symToLocal.Remove(ccSymId)`。
+- **async 的 finally 可能换线程恢复**：pending-exception keep 已持有一份引用，进入 finally 前
+  `EhSetCurrent(-1)` 清空本线程 CurrentExc（结束时 hand-back 会重新装回），否则挂起线程的
+  TLS 槽永久持有该异常。
+- **Task.Cancel 要走任务树**：只沿 awaiting 链置位不够，`TaskTree.RegisterChild`/TaskGroup 的
+  子任务收不到取消；与 Stage0 一样再调 `zan_task_frame_cancel(frame)`（CancelTreeLocked 覆盖
+  await 边与 1-to-N 子链）。
+- **接收者先于实参求值**：`r.M(r = other)` 的局部接收者若被实参赋值（`FindReassignedSyms`），
+  先钉成 owned 临时量。
+- **异步迭代器 / await foreach**：IteratorDesugarer 对 `async IAsyncEnumerable<T>` 合成同一套状态机，
+  方法为 `async Task<bool> MoveNextAsync()`，外加 `GetAsyncEnumerator`/`Dispose`；结束或 Dispose
+  进入状态 -1（之后恒 false）。`await foreach` 在同一 pass 原地改写为
+  `var e = x.GetAsyncEnumerator(); try { while (await e.MoveNextAsync()) { T v = e.Current(); … } }
+  finally { e.Dispose(); }`。AST 里整数字面量无符号，负常量要写成 `Unary(-, 1)`。
+- **Result/Option 的后缀 `?`**（`LowerTryPostfix`）：标签判 Err/None → 以本函数返回类型的同名
+  变体提前返回（跑 finally、释放作用域与语句临时但不清空临时表），否则取 Ok/Some 载荷。
+  **已知缺口**：ADT 对象释放时不释放 ARC 载荷（`Result<int,string>.Err("x")` 泄漏串），需按
+  变体建析构，另行处理。
+- `case_async_eh_cleanup_parity`（leakcheck/arc-guard，仅 zanc2：Stage0 不解析
+  `(s = new Sink(..)).Name`）守住。

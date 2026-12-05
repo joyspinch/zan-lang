@@ -482,7 +482,8 @@ public partial class MirLowerer {
 
     private void Emit(MirInst inst) {
         if (this.IsCurTerminated()) { return; }
-        if ((inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect) &&
+        if ((inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect ||
+             inst.Op == MirOp.Await) &&
             this.ehCleanupSuppress == 0) {
             inst.EhCleanup = this.ComputeCallEhCleanup(inst.DstLocal);
         }
@@ -493,9 +494,11 @@ public partial class MirLowerer {
     // innermost try frame (or out of the function): owned ARC/weak locals of the scopes
     // opened inside that frame and the statement's owned temporaries. Mirrors what a
     // `throw` at this point releases (LowerThrowStmt), minus defer/using/lock which have
-    // their own frames. Async bodies are re-laid out by AsyncLowerPass and keep none.
+    // their own frames. Async bodies keep the lists too: AsyncLowerPass maps locals 1:1
+    // (+1) into the resume function, remaps the lists, keeps listed locals live across
+    // awaits, and releases an await's list on its fault (rethrow) path.
     private int ComputeCallEhCleanup(int callDst) {
-        if (this.curFunc == null || this.curFunc.IsAsync) { return 0; }
+        if (this.curFunc == null) { return 0; }
         int frameDepth = this.unwindStack.Count > 0 ? this.unwindStack[this.unwindStack.Count - 1].ScopeDepth : 0;
         if (frameDepth < 0) { frameDepth = 0; }
         List<int> items = new List<int>();
@@ -513,6 +516,15 @@ public partial class MirLowerer {
                 int wl = sc.WeakLocals[i];
                 if (wl >= 0 && wl != callDst) { items.Add(-(wl + 1)); }
             }
+        }
+        // Keeps (a pending exception or pending return value carried through a finally)
+        // that an exception leaving this call's region discards: the same set a `throw`
+        // here releases (ReleasePendingExceptionKeeps with jumpDepth -1).
+        for (int i = this.pendingExceptionKeeps.Count - 1; i >= 0; i = i - 1) {
+            PendingExceptionKeep keep = this.pendingExceptionKeeps[i];
+            if (keep.Owner != this.curFunc || this.unwindStack.Count > keep.UnwindDepth) { continue; }
+            int kl = keep.Local;
+            if (kl >= 0 && kl != callDst && this.curFunc.Locals[kl].NeedsArc && !items.Contains(kl)) { items.Add(kl); }
         }
         if (items.Count == 0) { return 0; }
         List<int[]> lists = this.curFunc.EhCleanups;
@@ -1430,6 +1442,14 @@ public partial class MirLowerer {
     }
 
     private void EmitUnwindExitToDepth(int targetScopeDepth, SourceSpan span) {
+        this.EmitUnwindExitToDepth(targetScopeDepth, -1, span);
+    }
+
+    // retLocal: the owned pending return value of a `return` (or -1). While the finally
+    // bodies run it is a keep: a break/continue/goto/throw/return that leaves a finally
+    // discards the pending return and must release it (C#: the transfer wins).
+    private void EmitUnwindExitToDepth(int targetScopeDepth, int retLocal, SourceSpan span) {
+        int retKeepMark = -1;
         for (int i = this.unwindStack.Count - 1; i >= 0; i = i - 1) {
             UnwindFrame uf = this.unwindStack[i];
             if (uf.ScopeDepth < targetScopeDepth) { break; }
@@ -1443,11 +1463,61 @@ public partial class MirLowerer {
                     savedTail.Add(this.unwindStack[this.unwindStack.Count - 1]);
                     this.unwindStack.RemoveAt(this.unwindStack.Count - 1);
                 }
-                this.LowerStmt(finNode);
+                if (retKeepMark < 0 && retLocal >= 0 && this.curFunc.Locals[retLocal].NeedsArc) {
+                    retKeepMark = this.pendingExceptionKeeps.Count;
+                    PendingExceptionKeep rk = new PendingExceptionKeep(this.curFunc, retLocal, this.unwindStack.Count, this.scopes.Count);
+                    rk.IsReturnValue = true;
+                    this.pendingExceptionKeeps.Add(rk);
+                }
+                this.LowerFinallyBody(finNode);
                 for (int k = savedTail.Count - 1; k >= 0; k = k - 1) {
                     this.unwindStack.Add(savedTail[k]);
                 }
             }
+        }
+        if (retKeepMark >= 0) { this.DropPendingExceptionKeeps(retKeepMark); }
+    }
+
+    // A finally body is lowered once per exit path (normal, exception, and every
+    // return/break/continue/goto that leaves its try), each time at that path's scope depth.
+    // Labels declared inside it belong to that instance: give them fresh blocks and depths
+    // measured from where this copy is lowered, then restore the outer bindings.
+    private void LowerFinallyBody(int finNode) {
+        List<int> names = new List<int>();
+        this.CollectLabelNames(finNode, names);
+        if (names.Count == 0) {
+            this.LowerStmt(finNode);
+            return;
+        }
+        List<int> savedBlocks = new List<int>();
+        List<int> savedDepths = new List<int>();
+        for (int i = 0; i < names.Count; i = i + 1) {
+            int bb = -1;
+            int dp = -1;
+            if (this.curLabelBlocks.TryGetValue(names[i], out bb)) { this.curLabelBlocks.Remove(names[i]); } else { bb = -1; }
+            if (this.curLabelScopeDepths.TryGetValue(names[i], out dp)) { this.curLabelScopeDepths.Remove(names[i]); } else { dp = -1; }
+            savedBlocks.Add(bb);
+            savedDepths.Add(dp);
+        }
+        this.PrescanLabelDepths(finNode, this.scopes.Count);
+        this.LowerStmt(finNode);
+        for (int i = 0; i < names.Count; i = i + 1) {
+            if (savedBlocks[i] >= 0) { this.curLabelBlocks[names[i]] = savedBlocks[i]; } else { this.curLabelBlocks.Remove(names[i]); }
+            if (savedDepths[i] >= 0) { this.curLabelScopeDepths[names[i]] = savedDepths[i]; } else { this.curLabelScopeDepths.Remove(names[i]); }
+        }
+    }
+
+    private void CollectLabelNames(int nodeId, List<int> names) {
+        if (nodeId < 0) { return; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Kind == AstKind.LambdaExpr || n.Kind == AstKind.MethodDecl) { return; }
+        if (n.Kind == AstKind.LabelStmt && n.NameId > 0 && !names.Contains(n.NameId)) { names.Add(n.NameId); }
+        this.CollectLabelNames(n.A, names);
+        this.CollectLabelNames(n.B, names);
+        this.CollectLabelNames(n.C, names);
+        this.CollectLabelNames(n.D, names);
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.CollectLabelNames(this.Arena.GetChild(nodeId, i), names);
         }
     }
 
@@ -1469,16 +1539,19 @@ public partial class MirLowerer {
             }
         }
         this.FlushStmtTemps(n.Span);
-        // A return always leaves every finally region: a pending exception it carried
-        // is discarded, so the keeps taken for it are released here. The reference the
-        // TLS CurrentExc slot holds for that same exception goes with it: the slot keeps
-        // an owned reference while an exception is in flight, and a discarded one must
-        // be emptied here rather than lingering until the next throw on this thread or
-        // thread exit (which is a leak, not a deferred release).
+        // Run the finally bodies this return leaves first: one of them may still transfer
+        // elsewhere (goto/break/continue/throw/its own return) and discard this return.
+        this.EmitUnwindExitToDepth(0, retLocal, n.Span);
+        // A return that completes leaves every finally region: a pending exception (or an
+        // outer pending return) it carried is discarded, so the keeps taken for it are
+        // released here. The reference the TLS CurrentExc slot holds for that same
+        // exception goes with it: the slot keeps an owned reference while an exception is
+        // in flight, and a discarded one must be emptied here rather than lingering until
+        // the next throw on this thread or thread exit (which is a leak, not a deferred
+        // release).
         if (this.ReleasePendingExceptionKeeps(true, -1, n.Span)) {
             this.Emit(MirInst.MakeEhSetCurrent(-1, n.Span));
         }
-        this.EmitUnwindExitToDepth(0, n.Span);
         this.EmitCleanupToDepth(0, retLocal, n.Span);
         this.Terminate(MirTerm.MakeReturn(retLocal, n.Span));
     }
@@ -1716,10 +1789,24 @@ public partial class MirLowerer {
                 }
             }
             if (!escapes) { continue; }
+            if (keep.IsReturnValue) {
+                this.Emit(MirInst.MakeArcOp(MirOp.Release, keep.Local, this.curFunc.Locals[keep.Local].TypeId, span));
+                continue;
+            }
             this.Emit(MirInst.MakeArcOp(MirOp.Release, keep.Local, this.Sema.Types.TypeObject, span));
             released = true;
         }
         return released;
+    }
+
+    // In an async body the finally may suspend and resume on another worker thread: the
+    // TLS CurrentExc slot of the suspending thread would keep its reference to the pending
+    // exception forever. The keep already owns one, and the hand-back after the finally
+    // re-installs it, so the slot is emptied up front (a claim, like a catch entry).
+    private void EmitAsyncKeepClaim(SourceSpan span) {
+        if (this.curFunc != null && this.curFunc.IsAsync) {
+            this.Emit(MirInst.MakeEhSetCurrent(-1, span));
+        }
     }
 
     // Drops the keep entries a region pushed, once its lowering is complete.
@@ -1812,6 +1899,10 @@ public partial class MirLowerer {
 
             int ccSymId = this.Sema.GetNodeSymbol(ccId);
             int ccType = this.ResolveCatchType(ccId, ccSymId, cc);
+            // A try nested in a finally body is lowered once per exit path of the outer try;
+            // each copy binds its own catch variable (the `when` filter and the body of one
+            // copy share it). Reusing another copy's local would read an unset slot.
+            if (ccSymId > 0) { this.symToLocal.Remove(ccSymId); }
 
             if (cc.A >= 0 && ccType != this.Sema.Types.TypeObject) {
                 int isMatch = this.AllocTemp(this.Sema.Types.TypeBool, cc.Span);
@@ -1893,8 +1984,9 @@ public partial class MirLowerer {
             if (n.B >= 0) {
                 this.Emit(MirInst.MakeArcOp(MirOp.Retain, exLocal, this.Sema.Types.TypeObject, n.Span));
                 this.pendingExceptionKeeps.Add(new PendingExceptionKeep(this.curFunc, exLocal, this.unwindStack.Count, this.scopes.Count));
+                this.EmitAsyncKeepClaim(n.Span);
                 kept = true;
-                this.LowerStmt(n.B);
+                this.LowerFinallyBody(n.B);
             }
             if (this.IsCurTerminated()) {
                 // The finally left the region (return/throw/break): the terminal path
@@ -1932,7 +2024,8 @@ public partial class MirLowerer {
             int keepMark = this.pendingExceptionKeeps.Count;
             this.Emit(MirInst.MakeArcOp(MirOp.Retain, newExLocal, this.Sema.Types.TypeObject, n.Span));
             this.pendingExceptionKeeps.Add(new PendingExceptionKeep(this.curFunc, newExLocal, this.unwindStack.Count, this.scopes.Count));
-            this.LowerStmt(n.B);
+            this.EmitAsyncKeepClaim(n.Span);
+            this.LowerFinallyBody(n.B);
             if (this.IsCurTerminated()) {
                 this.DropPendingExceptionKeeps(keepMark);
             } else {
@@ -1953,7 +2046,7 @@ public partial class MirLowerer {
         // Normal finally block.
         if (n.B >= 0) {
             this.SwitchToBlock(finallyBB);
-            this.LowerStmt(n.B);
+            this.LowerFinallyBody(n.B);
             if (!this.IsCurTerminated()) {
                 this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
             }
@@ -2478,6 +2571,9 @@ public partial class MirLowerer {
 
     private int LowerUnary(int nodeId, int exprType) {
         AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Op == TokenKind.Question && (n.Flags & AstFlags.Postfix()) != 0) {
+            return this.LowerTryPostfix(nodeId, exprType);
+        }
         if (n.Op == TokenKind.Amp) {
             return this.LowerAddrOf(n.A, exprType, n.Span);
         }
@@ -3127,6 +3223,17 @@ public partial class MirLowerer {
         return resLocal;
     }
 
+    // True when an argument of call `callNodeId` assigns the variable `symId`.
+    private bool ArgsReassignSym(int callNodeId, int symId) {
+        AstNode n = this.Arena.GetNode(callNodeId);
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int argNodeId = this.Arena.GetChild(callNodeId, i);
+            if (argNodeId < 0) { continue; }
+            if (MirCaptureAnalyzer.FindReassignedSyms(argNodeId, this.Arena, this.Sema).Contains(symId)) { return true; }
+        }
+        return false;
+    }
+
     private int LowerCall(int nodeId, int exprType) {
         int dst = this.LowerCallRaw(nodeId, exprType);
         if (dst >= 0 && exprType > 0 && this.Sema.Types.GetType(exprType).Kind == TypeKind.Ref) {
@@ -3319,6 +3426,10 @@ public partial class MirLowerer {
                                 } else if (recvNode.Kind == AstKind.Ident) {
                                     int rSym = this.Sema.GetNodeSymbol(callee.A);
                                     if (rSym > 0 && this.Sema.Symbols.GetSymbol(rSym).Kind == SymbolKind.Field) {
+                                        shouldPin = true;
+                                    } else if (rSym > 0 && this.ArgsReassignSym(nodeId, rSym)) {
+                                        // C# evaluates the receiver before the arguments:
+                                        // `r.M(r = other)` calls M on the old r.
                                         shouldPin = true;
                                     }
                                 }
