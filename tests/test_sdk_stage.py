@@ -58,9 +58,6 @@ class SdkStageTests(unittest.TestCase):
                   "zanrt_io_mt.o", "zanrt_sync.o", "zanrt_file.o", "zanrt_decimal.o", "zan_embed_api.o", "zan_inflate.o", "libzancrypto.a")]
         for name in names:
             self.write(build / name, "current " + name)
-        for driver in ("zan_gui",):
-            self.write(build / (driver + ".bundle"), driver + ".dll\n")
-            self.write(build / (driver + ".dll"), "synthetic native DLL")
         return build
 
     @unittest.skipUnless(POWERSHELL and os.name == "nt", "Windows PowerShell staging contract")
@@ -148,49 +145,6 @@ class SdkStageTests(unittest.TestCase):
                   "-Build", build, "-Dest", junction, success=False)
         self.assertEqual(marker.read_text(), "preserve")
         self.assertTrue(junction.exists())
-
-    @unittest.skipUnless(POWERSHELL and os.name == "nt", "Windows bundle payload contract")
-    def test_unconditional_bundle_payload_is_required_before_staging(self):
-        build = self.stage_fixture()
-        self.write(build / "zan_gui.bundle", "zan_gui.dll\nmissing-required.dll\n")
-        dest = self.base / "stage"
-        marker = self.write(dest / "marker", "preserve")
-        result = self.call(POWERSHELL, "-NoProfile", "-File", ROOT / "scripts/stage_dev_toolchain.ps1",
-                           "-Build", build, "-Dest", dest, success=False)
-        self.assertIn("missing-required.dll", result.stdout + result.stderr)
-        self.assertEqual(marker.read_text(), "preserve")
-        self.assertFalse((dest / "zanc.exe").exists())
-
-    def test_generated_owner_native_is_artifact_and_third_party_remains_input(self):
-        repo = self.base
-        owner = repo / "packages/Zan.Gui/src/Gui/drivers/win-x64"
-        for name in ("static/libzan_gui.a", "static/zan_gui.libs", "zan_gui.dll", "libzan_gui.dll.a", "zan_gui.bundle", "zan_gui.def"):
-            self.assertTrue(SDK.generated_native(owner / name, repo), name)
-        for name in ("WebView2Loader.dll", "libcrypto.dll", "static/libfreetype.a"):
-            self.assertFalse(SDK.generated_native(owner / name, repo), name)
-
-    def test_build_local_drivers_replace_only_generated_package_files(self):
-        repo = self.base.resolve()
-        build = repo / "build"
-        owner = repo / "packages/Zan.Gui/src/Gui/drivers/win-x64"
-        old_driver = self.write(owner / "zan_gui.dll", "existing DLL")
-        loader = self.write(owner / "WebView2Loader.dll", "third-party input")
-        plan = {"repo": str(repo), "copies": [{"source": str(repo / "packages"),
-                "destination": "packages", "tree": True}]}
-        for name in SDK.identity.sdk_native_outputs(repo):
-            path = Path(name)
-            relative = Path("static") / path.name if path.parent.name == "static" else Path(path.name)
-            self.write(build / "local-drivers" / relative, path.name)
-
-        SDK.add_build_local_drivers(plan, build)
-        mappings = {row["destination"]: Path(row["source"]) for row in SDK.expand_plan(plan)}
-        self.assertEqual(mappings[old_driver.relative_to(repo).as_posix()],
-                         build / "local-drivers/zan_gui.dll")
-        self.assertEqual(mappings[loader.relative_to(repo).as_posix()], loader)
-        self.assertEqual(old_driver.read_text(), "existing DLL")
-        (build / "local-drivers/static/libzan_gui.a").unlink()
-        with self.assertRaisesRegex(ValueError, "Required input is missing"):
-            SDK.add_build_local_drivers(plan, build)
 
     def gallery_fixture(self):
         source = self.base / "gallery-repo"
@@ -308,32 +262,6 @@ class SdkStageTests(unittest.TestCase):
         SDK.identity.atomic_json(paths, {"not": "an array"})
         result = self.call(*common, "capture", *tail, "--native-input-list", paths, success=False)
         self.assertIn("JSON array", result.stderr)
-
-    def test_declared_tracked_native_rebuild_is_artifact_but_real_source_drift_fails(self):
-        repo, build, plan = self.observed_fixture()
-        outputs = SDK.identity.sdk_native_outputs(repo)
-        for path in outputs:
-            self.write(Path(path), "old generated native")
-        self.call("git", "-C", repo, "add", "packages")
-        self.call("git", "-C", repo, "-c", "user.name=SDK contract", "-c", "user.email=sdk@example.invalid", "commit", "-qm", "tracked generated fixtures")
-        helper = ROOT / "scripts/release_source_manifest.py"
-        common = [sys.executable, "-I", "-B", helper]
-        tail = ["--repo", repo, "--build", build]
-        self.call(*common, "capture", *tail, "--sdk-native-outputs")
-        for path in outputs:
-            Path(path).write_text("fresh rebuilt native")
-        self.call(*common, "seal", *tail)
-        record = SDK.load(build / "test-out/release-build-identity.json")
-        self.assertEqual(record["generated_outputs"], outputs)
-        self.assertTrue(set(outputs).issubset({a["path"] for a in record["artifacts"]}))
-        self.call(*common, "verify", *tail)
-        Path(outputs[0]).write_text("tampered after seal")
-        self.call(*common, "verify", *tail, success=False)
-        self.call(*common, "capture", *tail, "--sdk-native-outputs")
-        self.write(repo / "templates/console/source.zan", "real source drift")
-        result = self.call(*common, "seal", *tail, success=False)
-        self.assertIn("input drift", result.stderr)
-        self.assertFalse((build / "test-out/release-build-identity.json").exists())
 
     def test_preflight_requires_identity_and_exact_receipts(self):
         repo, build, plan = self.observed_fixture()

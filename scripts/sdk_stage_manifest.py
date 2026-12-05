@@ -29,19 +29,11 @@ EXCLUDED_SUFFIXES = {".log", ".tmp", ".bak", ".swp", ".pdb", ".ilk", ".exp", ".p
 
 
 POSIX_SOURCE_DIRS = ("stdlib", "templates", "examples")
-POSIX_COMMANDS = ("zanc", "zan-mvc", "zan-lsp", "zan-dap", "zanfmt", "zandoc", "llvm-ar")
+POSIX_COMMANDS = ("zanc", "zan-mvc", "zan-lsp", "zan-dap", "zanfmt", "zandoc", "zan-check", "llvm-ar")
 POSIX_RUNTIME = ("zanrt_timer.o", "zanrt_io.o", "zanrt_io_mt.o", "zanrt_sync.o", "zanrt_file.o",
                  "zanrt_decimal.o", "zanrt_crash.o", "zanrt_mem.o", "zan_embed_api.o", "zan_inflate.o",
                  "libzancrypto.a")
 CONSOLE_TEMPLATE = "console/console-args"
-
-GENERATED_DRIVERS = identity.SDK_NATIVE_OWNERS
-
-
-def generated_native(path, repo):
-    """Exact outputs of build_gui_driver.ps1; third-party DLLs stay inputs."""
-    return str(Path(path).resolve()) in identity.sdk_native_outputs(repo)
-
 
 def load(path):
     return json.loads(Path(path).read_text(encoding="utf-8-sig"))
@@ -119,17 +111,6 @@ def expand_plan(plan):
         # in-tree CLI (tools/zan-mcp.exe); only the final source is consumed.
         result[name] = source
     return [{"source": source, "destination": name} for name, source in sorted(result.items())]
-
-
-def add_build_local_drivers(plan, build):
-    repo = Path(plan["repo"]).resolve()
-    output = build / "local-drivers"
-    for path in identity.sdk_native_outputs(repo):
-        destination = Path(path).relative_to(repo)
-        suffix = destination.parts[-2:] if destination.parent.name == "static" else destination.parts[-1:]
-        source = output.joinpath(*suffix)
-        identity.required_identity(source)
-        plan["copies"].append({"source": str(source), "destination": destination.as_posix(), "tree": False})
 
 
 def gallery_refs(gallery):
@@ -684,7 +665,6 @@ def main():
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--archiver", type=Path)
     parser.add_argument("--local-stage", action="store_true")
-    parser.add_argument("--build-local-drivers", action="store_true")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--filter", default="^console/console-args$")
     parser.add_argument("--native-dir", action="append", type=Path, default=[])
@@ -695,21 +675,15 @@ def main():
         if not args.plan:
             parser.error("gallery-plan requires --plan")
         plan = load(args.plan)
-        if args.build_local_drivers:
-            if not args.build:
-                parser.error("--build-local-drivers requires --build")
-            add_build_local_drivers(plan, args.build.resolve())
         identity.atomic_json(args.plan, gallery_plan(plan, complete=True))
     elif args.mode == "native-inputs":
         repo = args.repo.resolve()
         known = {str((repo / os.fsdecode(p)).resolve()) for p in identity.git(repo, "ls-files", "--cached", "--others", "--exclude-standard", "-z").split(b"\0") if p}
         paths = {str(p.resolve()) for directory in args.native_dir for p in files(directory.resolve(), filtered=True)
-                 if str(p.resolve()) not in known and not generated_native(p, repo)}
+                 if str(p.resolve()) not in known}
         paths.update(str(p.resolve()) for directory in args.payload_native_dir for p in files(directory.resolve())
-                     if str(p.resolve()) not in known and not generated_native(p, repo))
+                     if str(p.resolve()) not in known)
         paths.update(str(p.resolve()) for p in args.native_input)
-        if any(generated_native(p, repo) for p in paths):
-            raise ValueError("Project-generated native outputs must be sealed as artifacts, not captured as inputs")
         for path in paths:
             identity.required_identity(path)
         identity.atomic_json(args.output, {"native_inputs": sorted(paths)})
@@ -728,7 +702,7 @@ def main():
         native, artifacts = set(), set()
         for row in expand_plan(load(args.plan)):
             path = Path(row["source"]).resolve()
-            if path.is_relative_to(build) or generated_native(path, repo):
+            if path.is_relative_to(build):
                 artifacts.add(str(path))
             elif str(path) not in tracked:
                 native.add(str(path))

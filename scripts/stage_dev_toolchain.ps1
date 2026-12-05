@@ -7,8 +7,7 @@ param(
     [switch]$PreflightOnly,
     [string]$InputList = '',
     [switch]$IncludeSelfhost,
-    [switch]$SelfhostDefault,
-    [switch]$BuildLocalDrivers
+    [switch]$SelfhostDefault
 )
 $ErrorActionPreference = 'Stop'
 # pwsh -> Python -> Windows PowerShell can inherit pwsh's incompatible Utility
@@ -76,32 +75,6 @@ foreach ($rt in (Get-ChildItem -LiteralPath $Build -File | Where-Object {
 })) { Add-StageInput $rt.FullName $rt.Name }
 # All self-developed Windows native drivers (gui/image/audio/video/game) are
 # now pure-Zan inside packages/; nothing to stage here.
-$owners = @{}
-$driverOutput = if ($BuildLocalDrivers) { Join-Path $Build 'local-drivers' } else { $Build }
-foreach ($driver in @()) {
-    Add-StageInput (Join-Path $Build "$driver.lib") "$driver.lib"
-    Add-StageInput (Join-Path $driverOutput "lib$driver.dll.a") "lib$driver.dll.a" -Required:$BuildLocalDrivers
-    $owner = Join-Path (Join-Path $root $owners[$driver]) 'win-x64'
-    $fallback = if ($BuildLocalDrivers) { $driverOutput } else { $owner }
-    $name = "$driver.bundle"
-    $bundle = Join-Path $driverOutput $name
-    if (-not (Test-Path -LiteralPath $bundle -PathType Leaf)) { $bundle = Join-Path $fallback $name }
-    Add-StageInput $bundle $name -Required
-    $runtimeDll = Join-Path $driverOutput "$driver.dll"
-    if (-not (Test-Path -LiteralPath $runtimeDll -PathType Leaf)) { $runtimeDll = Join-Path $fallback "$driver.dll" }
-    Add-StageInput $runtimeDll "$driver.dll" -Required
-    if (Test-Path -LiteralPath $bundle -PathType Leaf) {
-        foreach ($entry in (Get-Content -LiteralPath $bundle)) {
-            if ($entry -match '^\s*([^#@\s]+)(?:\s+if\s+\S+)?\s*$') {
-                $payloadName = $Matches[1]
-                if ([IO.Path]::GetFileName($payloadName) -ne $payloadName) { throw "STAGE_FAILED: unsafe bundle payload: $payloadName" }
-                $payload = Join-Path $driverOutput $payloadName
-                if (-not (Test-Path -LiteralPath $payload -PathType Leaf)) { $payload = Join-Path $fallback $payloadName }
-                Add-StageInput $payload $payloadName -Required
-            }
-        }
-    }
-}
 if ($IncludeDebugger) {
     $gdb = Resolve-SdkGdb
     Add-StageInput $gdb 'debugger\bin\gdb.exe' -Required

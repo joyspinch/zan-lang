@@ -60,18 +60,6 @@ def required_identity(path):
     return {"path": str(Path(path).absolute()), **identity}
 
 
-SDK_NATIVE_OWNERS = {}
-
-
-def sdk_native_outputs(repo):
-    # Exact products of scripts/build_gui_driver.ps1, never caller-selected
-    # source exclusions. Third-party payloads (e.g. WebView2Loader) stay inputs.
-    return sorted(str((repo / parent / name).resolve())
-                  for parent, driver in SDK_NATIVE_OWNERS.items()
-                  for name in (driver + ".dll", "lib" + driver + ".dll.a", driver + ".bundle", driver + ".def",
-                               "static/lib" + driver + ".a", "static/" + driver + ".libs"))
-
-
 def source_snapshot(repo, generated=()):
     actual = Path(os.fsdecode(git(repo, "rev-parse", "--show-toplevel")).strip()).resolve()
     if actual != repo:
@@ -152,8 +140,6 @@ def main():
     parser.add_argument("--native-input-list", type=Path)
     parser.add_argument("--artifact-list", type=Path)
     parser.add_argument("--receipt", type=Path)
-    parser.add_argument("--sdk-native-outputs", action="store_true",
-                        help="Capture the fixed repo-defined native driver outputs as artifacts, including tracked ones")
     args = parser.parse_args()
     repo, build = args.repo.resolve(), args.build.resolve()
     pending = build / "test-out/release-build-pending.json"
@@ -172,9 +158,9 @@ def main():
             destination.extend(Path(p) for p in values)
     if args.mode == "capture":
         native = sorted({str(p.resolve()) for p in args.native_input})
-        generated = sdk_native_outputs(repo) if args.sdk_native_outputs else []
-        if set(native) & set(generated):
-            raise ValueError("Generated SDK outputs cannot also be native inputs")
+        # The SDK no longer ships repo-built native driver outputs (GUI/image/
+        # audio are pure Zan), so nothing tracked is re-declared as an artifact.
+        generated = []
         record = {"schema": SCHEMA, "phase": "before-build", "build": str(build),
                   "native_paths": native, "generated_outputs": generated,
                   "inputs": inputs(repo, build, native, generated)}
@@ -185,10 +171,8 @@ def main():
         if record.get("phase") != expected_phase or record.get("build") != str(build):
             raise ValueError("Build identity phase or build directory mismatch")
         generated = record.get("generated_outputs", [])
-        if generated and generated != sdk_native_outputs(repo):
-            raise ValueError("Generated SDK output declaration differs from the fixed repository rules")
-        if args.sdk_native_outputs and generated != sdk_native_outputs(repo):
-            raise ValueError("Generated SDK outputs were not declared before build")
+        if generated:
+            raise ValueError("Build identity declares retired native driver outputs; capture again")
         current = inputs(repo, build, record["native_paths"], generated)
         if current != record["inputs"]:
             raise ValueError("Release source/cache/tool/native input drift; fresh observed build required")

@@ -6,14 +6,12 @@ param(
     [string]$SourceRoot = (Split-Path -Parent $PSScriptRoot),
     [string[]]$NativeInput = @(),
     [string[]]$Artifact = @(),
-    [switch]$SdkNativeOutputs,
     [string]$Python = 'python'
 )
 $ErrorActionPreference = 'Stop'
 $arguments = @('-I', '-B', (Join-Path $PSScriptRoot 'release_source_manifest.py'),
     $Action.ToLowerInvariant(), '--repo', [IO.Path]::GetFullPath($SourceRoot),
     '--build', [IO.Path]::GetFullPath($Build))
-if ($SdkNativeOutputs) { $arguments += '--sdk-native-outputs' }
 $lists = @()
 try {
     # A complete SDK closure exceeds Windows' process command-line limit.

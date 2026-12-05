@@ -133,8 +133,8 @@ release.yml 的 LLVM 版本不再写在 workflow 里，而是从 `deps/checksums
   一起更新，只有新的 zanc.exe 而沿用旧工具链并不能修复这类链接失败。
 
 GUI/图像/音频/视频/游戏驱动均为纯 Zan、随程序一起编译，不再有 C 驱动库要构建或
-打包（原 `build_gui_driver.ps1` 已移除）。`stage_dev_toolchain.ps1 -BuildLocalDrivers`
-与 `sdk_stage_manifest.py --build-local-drivers` 的本地驱动分支是遗留路径，待清理。
+打包（原 `build_gui_driver.ps1`、SDK 暂存的本地驱动分支与发布身份的
+`--sdk-native-outputs` 均已移除）。
 
 ## Linux / macOS
 
