@@ -66,6 +66,14 @@ internal class GuiSurfaceBitmapSlot {
     }
 }
 
+internal class GuiNativeBitmapEntry {
+    public nint PixelsPtr;
+    public int Width;
+    public int Height;
+    public int Stride;
+    public GuiBitmap Bitmap;
+}
+
 internal class GuiTextAtlasEntry {
     public string Key;
     public int Bytes;
@@ -286,6 +294,41 @@ public static class GuiRuntime {
         if (pixelsPtr == (nint)0 || !GuiBitmap.CheckDimensions(width, height) || stridePx < width) { return false; }
         long spanPx = (long)(height - 1) * (long)stridePx + (long)width;
         return spanPx > 0L && spanPx <= 268435456L;
+    }
+
+    // CPU 后端的原生图像副本缓存：旧路径每次 BlitImage 都把整张图拷成新 GuiBitmap（逐帧
+    // w*h*4 字节分配），缩放结果也就无从缓存。序号（ImageCacheEngine / 像素镜像）全局唯一且
+    // 像素变化必换序号，按序号 + 指针/尺寸核对取用。
+    private const long MaxNativeBitmapCacheBytes = 128L * 1024L * 1024L;
+    private static Dictionary<ulong, GuiNativeBitmapEntry> nativeBitmapCache = null;
+    private static long nativeBitmapCacheBytes = 0L;
+
+    private static GuiBitmap CachedNativeBitmapLocked(nint bitmapPtr, nint pixelsPtr, int width, int height, int stridePx, ulong serial) {
+        if (serial == 0UL) { return GuiRuntime.ReadNativeBitmap(bitmapPtr); }
+        if (GuiRuntime.nativeBitmapCache == null) { GuiRuntime.nativeBitmapCache = new Dictionary<ulong, GuiNativeBitmapEntry>(); }
+        GuiNativeBitmapEntry e = null;
+        if (GuiRuntime.nativeBitmapCache.TryGetValue(serial, out e) && e != null && e.PixelsPtr == pixelsPtr
+            && e.Width == width && e.Height == height && e.Stride == stridePx && e.Bitmap != null) {
+            return e.Bitmap;
+        }
+        GuiBitmap bmp = GuiRuntime.ReadNativeBitmap(bitmapPtr);
+        if (bmp == null) { return null; }
+        long bytes = (long)width * (long)height * 4L;
+        if (bytes > GuiRuntime.MaxNativeBitmapCacheBytes / 4L) { return bmp; }
+        if (GuiRuntime.nativeBitmapCacheBytes + bytes > GuiRuntime.MaxNativeBitmapCacheBytes) {
+            GuiRuntime.nativeBitmapCache.Clear();
+            GuiRuntime.nativeBitmapCacheBytes = 0L;
+        }
+        bmp.ScaleCacheable = true;
+        GuiNativeBitmapEntry ne = new GuiNativeBitmapEntry();
+        ne.PixelsPtr = pixelsPtr;
+        ne.Width = width;
+        ne.Height = height;
+        ne.Stride = stridePx;
+        ne.Bitmap = bmp;
+        GuiRuntime.nativeBitmapCache[serial] = ne;
+        GuiRuntime.nativeBitmapCacheBytes = GuiRuntime.nativeBitmapCacheBytes + bytes;
+        return bmp;
     }
 
     private static GuiBitmap ReadNativeBitmap(nint bitmapPtr) {
@@ -1057,7 +1100,7 @@ public static class GuiRuntime {
             if (hostInst.TryBlitNativePixels(surfaceId, pixelsPtr, width, height, stridePx, serial, dx, dy, dw, dh, sx, sy, sw, sh)) {
                 return;
             }
-            GuiBitmap bmp = GuiRuntime.ReadNativeBitmap(bitmapPtr);
+            GuiBitmap bmp = GuiRuntime.CachedNativeBitmapLocked(bitmapPtr, pixelsPtr, width, height, stridePx, serial);
             if (bmp != null) {
                 hostInst.BlitPixels(surfaceId, bmp, dx, dy, dw, dh, sx, sy, sw, sh);
             }
@@ -1082,7 +1125,7 @@ public static class GuiRuntime {
             if (hostInst.TryBlitNativePixelsBatch(surfaceId, pixelsPtr, width, height, stridePx, serial, quadsPtr, count)) {
                 return;
             }
-            GuiBitmap bmp = GuiRuntime.ReadNativeBitmap(bitmapPtr);
+            GuiBitmap bmp = GuiRuntime.CachedNativeBitmapLocked(bitmapPtr, pixelsPtr, width, height, stridePx, serial);
             if (bmp == null) { return; }
             int floatCount = count * 10;
             float[] quads = new float[floatCount];
@@ -1302,8 +1345,9 @@ public static class GuiRuntime {
     public static int BlurPartialMissTake() {
         GuiRuntime.AcquireLock();
         try {
-            int n = GuiRuntime.blurPartialMissCount;
+            int n = GuiRuntime.blurPartialMissCount + CpuGuiBackend.BlurPartialMisses + GuiGlBackend.TakeBlurPartialMisses();
             GuiRuntime.blurPartialMissCount = 0;
+            CpuGuiBackend.BlurPartialMisses = 0;
             return n;
         } finally {
             GuiRuntime.ReleaseLock();
@@ -1475,8 +1519,10 @@ public static class GuiRuntime {
                 hostInst.DrawText(surfaceId, fontId, x, y, text, (uint)color, sizePx);
                 if (bold) { hostInst.DrawText(surfaceId, fontId, x + 1, y, text, (uint)color, sizePx); }
             }
-            GuiRuntime.RecordTextAtlasLocked(text, fontSize, bold);
             if (GuiRuntime.textStatEnabled != 0) {
+                // 图集键表只为统计（TextStat 76-78）而存在：拼键+查表每次 DrawText
+                // 都分配字符串，只在统计开启时记账。
+                GuiRuntime.RecordTextAtlasLocked(text, fontSize, bold);
                 if (GuiRuntime.textStats == null) { GuiRuntime.textStats = new long[16]; }
                 GuiRuntime.textStats[0] = GuiRuntime.textStats[0] + 1L;
                 GuiRuntime.textStats[1] = GuiRuntime.textStats[1] + (long)text.Length;

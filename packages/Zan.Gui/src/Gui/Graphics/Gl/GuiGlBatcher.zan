@@ -66,6 +66,11 @@ public class GuiGlBatcher : IDisposable {
 
     // Straight-alpha shader-over destination snapshot tracking
     private bool hasShaderOver;
+    // 本批已入队的 shader-over 四边形（像素对齐矩形）。只有真正相交才需要 Flush 换快照；
+    // 旧实现拿全部四边形的并集包围盒判相交，网格状的半透明小块几乎每块都触发一次 Flush。
+    private const int MaxOverRects = 128;
+    private int[] overRects = new int[MaxOverRects * 4];
+    private int overRectCount;
     private float overX0;
     private float overY0;
     private float overX1;
@@ -284,6 +289,7 @@ public class GuiGlBatcher : IDisposable {
     public void DiscardPendingForSurface(GuiSurface surface) {
         if (this.targetSurface == surface) {
             this.floatCount = 0;
+            this.pendAny = false;
             this.hasShaderOver = false;
             this.boundTarget = null;
         } else if (this.floatCount > 0) {
@@ -364,6 +370,19 @@ public class GuiGlBatcher : IDisposable {
         if (this.floatCount + FloatsPerQuad > this.verts.Length) {
             Flush();
         }
+        // 待画四边形的包围盒：Flush 时报给目标的 GPU 脏区（回读只取这块）。
+        if (this.pendAny) {
+            if (x0 < this.pendX0) { this.pendX0 = x0; }
+            if (y0 < this.pendY0) { this.pendY0 = y0; }
+            if (x1 > this.pendX1) { this.pendX1 = x1; }
+            if (y1 > this.pendY1) { this.pendY1 = y1; }
+        } else {
+            this.pendAny = true;
+            this.pendX0 = x0;
+            this.pendY0 = y0;
+            this.pendX1 = x1;
+            this.pendY1 = y1;
+        }
 
         // Check straight-alpha shader-over requirement on translucent targets
         if (this.IsGlReady && this.mode == ModeBlend) {
@@ -373,11 +392,22 @@ public class GuiGlBatcher : IDisposable {
                 this.boundTarget = t;
             }
             if (t != null && !t.OpaqueDst && kind != KindUnion) {
-                if (this.hasShaderOver) {
-                    if (x0 < this.overX1 && x1 > this.overX0 && y0 < this.overY1 && y1 > this.overY0) {
-                        Flush();
-                    }
+                int qx0 = (int)Math.Floor((double)x0);
+                int qy0 = (int)Math.Floor((double)y0);
+                int qx1 = (int)Math.Ceiling((double)x1);
+                int qy1 = (int)Math.Ceiling((double)y1);
+                if (this.hasShaderOver && this.OverlapsPendingOver(qx0, qy0, qx1, qy1)) {
+                    Flush();
                 }
+                if (!this.hasShaderOver) { this.overRectCount = 0; }
+                if (this.overRectCount < MaxOverRects) {
+                    int ro = this.overRectCount * 4;
+                    this.overRects[ro] = qx0;
+                    this.overRects[ro + 1] = qy0;
+                    this.overRects[ro + 2] = qx1;
+                    this.overRects[ro + 3] = qy1;
+                }
+                this.overRectCount = this.overRectCount + 1;
                 if (!this.hasShaderOver) {
                     this.hasShaderOver = true;
                     this.overX0 = x0;
@@ -400,6 +430,22 @@ public class GuiGlBatcher : IDisposable {
         int baseOff = this.floatCount;
         this.floatCount = this.floatCount + FloatsPerQuad;
         return baseOff;
+    }
+
+    // 与本批已入队的 shader-over 四边形是否有共同像素。超过记录上限后退回并集包围盒判定。
+    private bool OverlapsPendingOver(int qx0, int qy0, int qx1, int qy1) {
+        if (this.overRectCount > MaxOverRects) {
+            return (float)qx0 < this.overX1 && (float)qx1 > this.overX0 &&
+                   (float)qy0 < this.overY1 && (float)qy1 > this.overY0;
+        }
+        for (int i = 0; i < this.overRectCount; i = i + 1) {
+            int ro = i * 4;
+            if (qx0 < this.overRects[ro + 2] && qx1 > this.overRects[ro] &&
+                qy0 < this.overRects[ro + 3] && qy1 > this.overRects[ro + 1]) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // ---- High-level primitive quad pushers ----
@@ -883,9 +929,16 @@ public class GuiGlBatcher : IDisposable {
 
     // ---- Flush staging buffer to GPU (or commit counters in offline mode) ----
 
+    private bool pendAny;
+    private float pendX0;
+    private float pendY0;
+    private float pendX1;
+    private float pendY1;
+
     public void Flush() {
         int quadCount = this.floatCount / FloatsPerQuad;
         if (quadCount <= 0) {
+            this.pendAny = false;
             this.floatCount = 0;
             this.hasShaderOver = false;
             return;
@@ -998,11 +1051,16 @@ public class GuiGlBatcher : IDisposable {
         GuiGlBindings.DrawArraysInstanced(GuiGlBindings.GlTriangleStrip, 0, 4, quadCount);
 
         if (this.mode != ModeUnion) {
+            if (this.pendAny) {
+                t.NoteGpuWrite((int)Math.Floor((double)this.pendX0), (int)Math.Floor((double)this.pendY0),
+                               (int)Math.Ceiling((double)this.pendX1), (int)Math.Ceiling((double)this.pendY1));
+            }
             t.GpuAhead = true;
             this.targetSurface.Painted = true;
         }
         this.floatCount = 0;
         this.hasShaderOver = false;
+        this.pendAny = false;
     }
 
     private void ApplyBlendState(bool straightOver) {

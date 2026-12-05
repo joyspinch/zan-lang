@@ -77,6 +77,55 @@ public static class TextLayouter {
         return TextLayouter.ReplacementCodepoint;
     }
 
+    // 直接按字节解码 string（Zan 字符串内部即 UTF-8，s[i] 取字节）：排版热路径
+    // 不再为每次 DrawText/MeasureText 分配一份 Encoding.GetBytes 拷贝。
+    public static int DecodeNextUtf8(string s, int index, out int nextIndex) {
+        int len = s != null ? s.Length : 0;
+        if (index < 0 || index >= len) {
+            nextIndex = index;
+            return 0;
+        }
+        int b0 = s[index] & 255;
+        if (b0 < 0x80) {
+            nextIndex = index + 1;
+            return b0;
+        }
+        if ((b0 & 0xE0) == 0xC0) {
+            if (index + 1 >= len) { nextIndex = index + 1; return TextLayouter.ReplacementCodepoint; }
+            int b1 = s[index + 1] & 255;
+            if ((b1 & 0xC0) != 0x80) { nextIndex = index + 1; return TextLayouter.ReplacementCodepoint; }
+            int cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F);
+            nextIndex = index + 2;
+            return cp >= 0x80 ? cp : TextLayouter.ReplacementCodepoint;
+        }
+        if ((b0 & 0xF0) == 0xE0) {
+            if (index + 2 >= len) { nextIndex = index + 1; return TextLayouter.ReplacementCodepoint; }
+            int b1 = s[index + 1] & 255;
+            int b2 = s[index + 2] & 255;
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) { nextIndex = index + 1; return TextLayouter.ReplacementCodepoint; }
+            int cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+            nextIndex = index + 3;
+            if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) { return TextLayouter.ReplacementCodepoint; }
+            return cp;
+        }
+        if ((b0 & 0xF8) == 0xF0) {
+            if (index + 3 >= len) { nextIndex = index + 1; return TextLayouter.ReplacementCodepoint; }
+            int b1 = s[index + 1] & 255;
+            int b2 = s[index + 2] & 255;
+            int b3 = s[index + 3] & 255;
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) {
+                nextIndex = index + 1;
+                return TextLayouter.ReplacementCodepoint;
+            }
+            int cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F);
+            nextIndex = index + 4;
+            if (cp < 0x10000 || cp > 0x10FFFF) { return TextLayouter.ReplacementCodepoint; }
+            return cp;
+        }
+        nextIndex = index + 1;
+        return TextLayouter.ReplacementCodepoint;
+    }
+
     public static List<int> DecodeUtf8Bytes(byte[] utf8) {
         List<int> codepoints = new List<int>();
         if (utf8 == null || utf8.Length == 0) {
@@ -176,26 +225,23 @@ public static class TextLayouter {
         out float kernPx
     ) {
         if (cp == 9) {
-            glyphId = font.FindGlyphIndex(32);
+            int tabAdv = 0;
+            glyphId = font.GlyphAndAdvance(32, out tabAdv);
             kernPx = 0.0f;
             return spaceAdvance * (float)TextLayouter.TabSpaces;
         }
-        glyphId = font.FindGlyphIndex(cp);
+        int advRaw = 0;
+        glyphId = font.GlyphAndAdvance(cp, out advRaw);
         kernPx = 0.0f;
-        if (prevGlyphId >= 0) {
+        if (prevGlyphId >= 0 && font.HasKerning) {
             kernPx = (float)font.GetKerning(prevGlyphId, glyphId) * scale;
         }
-        int advRaw = 0;
-        int lsbRaw = 0;
-        font.GetHorizontalMetrics(glyphId, out advRaw, out lsbRaw);
         return (float)advRaw * scale;
     }
 
     private static float GetSpaceAdvance(TrueTypeFont font, float scale) {
-        int spaceGlyph = font.FindGlyphIndex(32);
         int advRaw = 0;
-        int lsbRaw = 0;
-        font.GetHorizontalMetrics(spaceGlyph, out advRaw, out lsbRaw);
+        font.GlyphAndAdvance(32, out advRaw);
         return (float)advRaw * scale;
     }
 
@@ -217,16 +263,15 @@ public static class TextLayouter {
         }
         float scale = metrics.Scale;
         float spaceAdvance = TextLayouter.GetSpaceAdvance(font, scale);
-        byte[] bytes = Encoding.GetBytes(text);
 
         float maxWidth = 0.0f;
         float lineWidth = 0.0f;
         int lineCount = 1;
         int prevGlyph = -1;
         int idx = 0;
-        while (idx < bytes.Length) {
+        while (idx < text.Length) {
             int nextIdx = idx + 1;
-            int cp = TextLayouter.DecodeNextUtf8(bytes, idx, out nextIdx);
+            int cp = TextLayouter.DecodeNextUtf8(text, idx, out nextIdx);
             idx = nextIdx > idx ? nextIdx : idx + 1;
 
             if (cp == 13) {
@@ -273,7 +318,6 @@ public static class TextLayouter {
         }
         float scale = metrics.Scale;
         float spaceAdvance = TextLayouter.GetSpaceAdvance(font, scale);
-        byte[] bytes = Encoding.GetBytes(text);
         bool wrapEnabled = maxWidth > 0.0f;
 
         int lineStart = 0;
@@ -283,18 +327,18 @@ public static class TextLayouter {
         int prevGlyph = -1;
         int idx = 0;
 
-        while (idx < bytes.Length) {
+        while (idx < text.Length) {
             int charStart = idx;
             int nextIdx = idx + 1;
-            int cp = TextLayouter.DecodeNextUtf8(bytes, idx, out nextIdx);
+            int cp = TextLayouter.DecodeNextUtf8(text, idx, out nextIdx);
             int charEnd = nextIdx > idx ? nextIdx : idx + 1;
 
             if (cp == 13) {
-                if (charEnd < bytes.Length && (bytes[charEnd] & 255) == 10) {
-                    lines.Add(Encoding.GetString(bytes, lineStart, charStart - lineStart));
+                if (charEnd < text.Length && (text[charEnd] & 255) == 10) {
+                    lines.Add(text.Substring(lineStart, charStart - lineStart));
                     idx = charEnd + 1;
                 } else {
-                    lines.Add(Encoding.GetString(bytes, lineStart, charStart - lineStart));
+                    lines.Add(text.Substring(lineStart, charStart - lineStart));
                     idx = charEnd;
                 }
                 lineStart = idx;
@@ -305,7 +349,7 @@ public static class TextLayouter {
                 continue;
             }
             if (cp == 10) {
-                lines.Add(Encoding.GetString(bytes, lineStart, charStart - lineStart));
+                lines.Add(text.Substring(lineStart, charStart - lineStart));
                 idx = charEnd;
                 lineStart = idx;
                 lastBreakEnd = -1;
@@ -324,10 +368,10 @@ public static class TextLayouter {
 
             if (wrapEnabled && nextPenX > maxWidth && charStart > lineStart) {
                 if (lastBreakEnd >= lineStart) {
-                    lines.Add(Encoding.GetString(bytes, lineStart, lastBreakEnd - lineStart));
+                    lines.Add(text.Substring(lineStart, lastBreakEnd - lineStart));
                     idx = nextAfterBreak;
                 } else {
-                    lines.Add(Encoding.GetString(bytes, lineStart, charStart - lineStart));
+                    lines.Add(text.Substring(lineStart, charStart - lineStart));
                     idx = charStart;
                 }
                 lineStart = idx;
@@ -351,8 +395,8 @@ public static class TextLayouter {
             idx = charEnd;
         }
 
-        if (lineStart <= bytes.Length) {
-            lines.Add(Encoding.GetString(bytes, lineStart, bytes.Length - lineStart));
+        if (lineStart <= text.Length) {
+            lines.Add(text.Substring(lineStart, text.Length - lineStart));
         }
         return lines;
     }
@@ -376,7 +420,6 @@ public static class TextLayouter {
         }
         float scale = metrics.Scale;
         float spaceAdvance = TextLayouter.GetSpaceAdvance(font, scale);
-        byte[] bytes = Encoding.GetBytes(text);
         bool wrapEnabled = maxWidth > 0.0f;
 
         float widest = 0.0f;
@@ -389,16 +432,16 @@ public static class TextLayouter {
         int prevGlyph = -1;
         int idx = 0;
 
-        while (idx < bytes.Length) {
+        while (idx < text.Length) {
             int charStart = idx;
             int nextIdx = idx + 1;
-            int cp = TextLayouter.DecodeNextUtf8(bytes, idx, out nextIdx);
+            int cp = TextLayouter.DecodeNextUtf8(text, idx, out nextIdx);
             int charEnd = nextIdx > idx ? nextIdx : idx + 1;
 
             if (cp == 13) {
                 if (penX > widest) { widest = penX; }
                 lineCount = lineCount + 1;
-                if (charEnd < bytes.Length && (bytes[charEnd] & 255) == 10) {
+                if (charEnd < text.Length && (text[charEnd] & 255) == 10) {
                     idx = charEnd + 1;
                 } else {
                     idx = charEnd;
@@ -464,7 +507,7 @@ public static class TextLayouter {
             idx = charEnd;
         }
 
-        if (lineStart <= bytes.Length) {
+        if (lineStart <= text.Length) {
             if (penX > widest) { widest = penX; }
             lineCount = lineCount + 1;
         }
@@ -494,7 +537,6 @@ public static class TextLayouter {
         }
         float scale = metrics.Scale;
         float spaceAdvance = TextLayouter.GetSpaceAdvance(font, scale);
-        byte[] bytes = Encoding.GetBytes(text);
 
         float widest = 0.0f;
         float penX = 0.0f;
@@ -502,10 +544,10 @@ public static class TextLayouter {
         float baselineY = metrics.Ascent;
         int prevGlyph = -1;
         int idx = 0;
-        while (idx < bytes.Length) {
+        while (idx < text.Length) {
             int charStart = idx;
             int nextIdx = idx + 1;
-            int cp = TextLayouter.DecodeNextUtf8(bytes, idx, out nextIdx);
+            int cp = TextLayouter.DecodeNextUtf8(text, idx, out nextIdx);
             int charEnd = nextIdx > idx ? nextIdx : idx + 1;
 
             if (cp == 13) {
@@ -514,7 +556,7 @@ public static class TextLayouter {
                 baselineY = metrics.Ascent + (float)lineIdx * metrics.LineHeight;
                 penX = 0.0f;
                 prevGlyph = -1;
-                if (charEnd < bytes.Length && (bytes[charEnd] & 255) == 10) {
+                if (charEnd < text.Length && (text[charEnd] & 255) == 10) {
                     idx = charEnd + 1;
                 } else {
                     idx = charEnd;
@@ -594,7 +636,6 @@ public static class TextLayouter {
         }
         float scale = metrics.Scale;
         float spaceAdvance = TextLayouter.GetSpaceAdvance(font, scale);
-        byte[] bytes = Encoding.GetBytes(text);
 
         float widest = 0.0f;
         int lineIdx = 0;
@@ -608,17 +649,17 @@ public static class TextLayouter {
         int prevGlyph = -1;
         int idx = 0;
 
-        while (idx < bytes.Length) {
+        while (idx < text.Length) {
             int charStart = idx;
             int nextIdx = idx + 1;
-            int cp = TextLayouter.DecodeNextUtf8(bytes, idx, out nextIdx);
+            int cp = TextLayouter.DecodeNextUtf8(text, idx, out nextIdx);
             int charEnd = nextIdx > idx ? nextIdx : idx + 1;
 
             if (cp == 13) {
                 if (penX > widest) { widest = penX; }
                 lineIdx = lineIdx + 1;
                 baselineY = metrics.Ascent + (float)lineIdx * metrics.LineHeight;
-                if (charEnd < bytes.Length && (bytes[charEnd] & 255) == 10) {
+                if (charEnd < text.Length && (text[charEnd] & 255) == 10) {
                     idx = charEnd + 1;
                 } else {
                     idx = charEnd;
@@ -710,7 +751,7 @@ public static class TextLayouter {
             idx = charEnd;
         }
 
-        if (lineStart <= bytes.Length) {
+        if (lineStart <= text.Length) {
             if (penX > widest) { widest = penX; }
             lineIdx = lineIdx + 1;
         }

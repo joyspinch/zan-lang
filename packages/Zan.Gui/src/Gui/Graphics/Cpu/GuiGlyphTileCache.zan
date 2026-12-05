@@ -1,0 +1,143 @@
+// GuiGlyphTileCache.zan: 有界 LRU 字形 tile 缓存（键 = GlyphCache.MakeKey(font, glyph, size)）。
+//
+// 旧实现是满 2048 项整表清空的 Dictionary：清空后每个字形都换一个新 tile id，
+// GL 图集按 id 认 tile，于是一次清空 = 全部字形重新光栅 + 重新上传。这里按最近使用
+// 淘汰，常驻 tile 的 id 在其生命期内稳定；被淘汰的 tile 若仍被文字串缓存引用，对象本身
+// 依旧有效（覆盖率数组随 tile 存活），只是不再能被新的查找命中。
+
+using System;
+using System.Collections.Generic;
+using Gui.Engine.Core;
+
+namespace Gui.Graphics.Cpu;
+
+public class GuiGlyphTileCache {
+    public const int DefaultCapacity = 4096;
+
+    private int capacity;
+    private int count;
+    private long evictions;
+    private Dictionary<long, int> indexByKey;
+    private long[] keys;
+    private GuiGlyphTile[] tiles;
+    private int[] lefts;
+    private int[] tops;
+    private int[] prevSlot;
+    private int[] nextSlot;
+    private int[] freeSlots;
+    private int freeTop;
+    private int head;
+    private int tail;
+
+    public GuiGlyphTileCache() { this.Init(GuiGlyphTileCache.DefaultCapacity); }
+    public GuiGlyphTileCache(int capacity) { this.Init(capacity); }
+
+    private void Init(int cap) {
+        this.capacity = cap > 0 ? cap : 1;
+        this.indexByKey = new Dictionary<long, int>();
+        this.keys = new long[this.capacity];
+        this.tiles = new GuiGlyphTile[this.capacity];
+        this.lefts = new int[this.capacity];
+        this.tops = new int[this.capacity];
+        this.prevSlot = new int[this.capacity];
+        this.nextSlot = new int[this.capacity];
+        this.freeSlots = new int[this.capacity];
+        this.Clear();
+        this.evictions = 0L;
+    }
+
+    public int Count { get { return this.count; } }
+    public int Capacity { get { return this.capacity; } }
+    public long Evictions { get { return this.evictions; } }
+
+    public void Clear() {
+        this.indexByKey.Clear();
+        for (int i = 0; i < this.capacity; i = i + 1) {
+            this.keys[i] = 0L;
+            this.tiles[i] = null;
+            this.prevSlot[i] = -1;
+            this.nextSlot[i] = -1;
+            this.freeSlots[i] = this.capacity - 1 - i;
+        }
+        this.freeTop = this.capacity;
+        this.head = -1;
+        this.tail = -1;
+        this.count = 0;
+    }
+
+    // 命中返回 tile 并把它移到表头；left/top 为字形位图相对笔位的偏移。
+    public GuiGlyphTile TryGet(long key, out int left, out int top) {
+        int slot = -1;
+        if (!this.indexByKey.TryGetValue(key, out slot)) {
+            left = 0;
+            top = 0;
+            return null;
+        }
+        if (slot != this.head) {
+            this.Unlink(slot);
+            this.LinkToHead(slot);
+        }
+        left = this.lefts[slot];
+        top = this.tops[slot];
+        return this.tiles[slot];
+    }
+
+    public void Put(long key, GuiGlyphTile tile, int left, int top) {
+        if (tile == null) { return; }
+        int slot = -1;
+        if (this.indexByKey.TryGetValue(key, out slot)) {
+            this.tiles[slot] = tile;
+            this.lefts[slot] = left;
+            this.tops[slot] = top;
+            if (slot != this.head) {
+                this.Unlink(slot);
+                this.LinkToHead(slot);
+            }
+            return;
+        }
+        if (this.freeTop <= 0) { this.EvictTail(); }
+        if (this.freeTop <= 0) { return; }
+        this.freeTop = this.freeTop - 1;
+        slot = this.freeSlots[this.freeTop];
+        this.keys[slot] = key;
+        this.tiles[slot] = tile;
+        this.lefts[slot] = left;
+        this.tops[slot] = top;
+        this.indexByKey[key] = slot;
+        this.LinkToHead(slot);
+        this.count = this.count + 1;
+    }
+
+    private void EvictTail() {
+        int slot = this.tail;
+        if (slot < 0) { return; }
+        this.Unlink(slot);
+        this.indexByKey.Remove(this.keys[slot]);
+        this.keys[slot] = 0L;
+        this.tiles[slot] = null;
+        this.freeSlots[this.freeTop] = slot;
+        this.freeTop = this.freeTop + 1;
+        this.count = this.count - 1;
+        this.evictions = this.evictions + 1L;
+    }
+
+    private void LinkToHead(int slot) {
+        this.prevSlot[slot] = -1;
+        this.nextSlot[slot] = this.head;
+        if (this.head >= 0) {
+            this.prevSlot[this.head] = slot;
+        } else {
+            this.tail = slot;
+        }
+        this.head = slot;
+    }
+
+    private void Unlink(int slot) {
+        int p = this.prevSlot[slot];
+        int n = this.nextSlot[slot];
+        if (p >= 0) { this.nextSlot[p] = n; } else { this.head = n; }
+        if (n >= 0) { this.prevSlot[n] = p; } else { this.tail = p; }
+        this.prevSlot[slot] = -1;
+        this.nextSlot[slot] = -1;
+    }
+}

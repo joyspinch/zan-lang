@@ -5,6 +5,8 @@ using System;
 using System.Collections.Generic;
 using Gui.Engine.Core;
 using Gui.Engine.Font;
+using Gui.Graphics;
+using Gui.Graphics.Cpu;
 using Gui.Graphics.Gl;
 
 namespace Gui.Engine;
@@ -15,7 +17,8 @@ public class GuiHost : IDisposable {
     private Dictionary<int, GuiSurface> surfaces;
     private Dictionary<int, TrueTypeFont> fonts;
     private GlyphCache glyphCache;
-    private Dictionary<long, GuiGlyphTile> glyphTileCache;
+    private GuiGlyphTileCache glyphTileCache;
+    private GuiTextRunCache textRunCache;
     private Dictionary<string, RotatedTextTile> rotTextCache;
     private List<PositionedGlyph> layoutScratch;
     private GuiGlyphItem[] glyphItemScratch;
@@ -39,7 +42,8 @@ public class GuiHost : IDisposable {
         this.surfaces = new Dictionary<int, GuiSurface>();
         this.fonts = new Dictionary<int, TrueTypeFont>();
         this.glyphCache = new GlyphCache();
-        this.glyphTileCache = new Dictionary<long, GuiGlyphTile>();
+        this.glyphTileCache = new GuiGlyphTileCache();
+        this.textRunCache = new GuiTextRunCache();
         this.layoutScratch = new List<PositionedGlyph>();
         this.glyphItemScratch = new GuiGlyphItem[64];
         this.glyphRunScratch = new GuiGlyphRun(0U, this.glyphItemScratch, 0);
@@ -267,21 +271,41 @@ public class GuiHost : IDisposable {
         if (font == null || text == null || text.Length == 0 || sizePx <= 0.0f) {
             return;
         }
+        // 测量结果与绘制共用一张缓存（variant 1 = 只存宽高）：布局每帧对同一批标签
+        // 反复 MeasureText，逐字查 cmap/hmtx 是 Measure 阶段的主要成本。
+        this.textRunCache.SyncGeneration(TrueTypeFont.FallbackGeneration);
+        long key = GuiTextRunCache.MakeKey(fontId, sizePx, 1);
+        GuiTextRun hit = this.textRunCache.TryGet(key, text);
+        if (hit != null) {
+            width = hit.Width;
+            height = hit.Height;
+            return;
+        }
         TextLayouter.MeasureText(font, text, sizePx, out width, out height);
+        if (key >= 0L) {
+            GuiTextRun m = new GuiTextRun(text, 0);
+            m.Width = width;
+            m.Height = height;
+            this.textRunCache.Put(key, m);
+        }
     }
 
-    private GuiGlyphTile GetOrCreateGlyphTile(TrueTypeFont font, int glyphId, int codepoint, float sizePx, out GlyphBitmap bmp) {
-        bmp = this.glyphCache.GetOrRasterize(font, glyphId, codepoint, sizePx);
-        if (bmp == null || !bmp.IsValid()) {
-            return null;
-        }
+    public GuiTextRunCache TextRuns { get { return this.textRunCache; } }
+    public GuiGlyphTileCache GlyphTiles { get { return this.glyphTileCache; } }
+
+    // tile 缓存在前：命中时不再碰 GlyphCache（省一次字典查找 + LRU 链表维护）。
+    private GuiGlyphTile GetOrCreateGlyphTile(TrueTypeFont font, int glyphId, int codepoint, float sizePx, out int left, out int top) {
         int qSize = GlyphCache.QuantizeSizePx(sizePx);
         long key = GlyphCache.MakeKey(font.FontId, glyphId, qSize);
-        GuiGlyphTile existing = null;
-        if (this.glyphTileCache.TryGetValue(key, out existing) && existing != null) {
-            if (existing.Width == bmp.Width && existing.Height == bmp.Height && existing.Coverage == bmp.Coverage) {
-                return existing;
-            }
+        GuiGlyphTile existing = this.glyphTileCache.TryGet(key, out left, out top);
+        if (existing != null) {
+            return existing;
+        }
+        GlyphBitmap bmp = this.glyphCache.GetOrRasterize(font, glyphId, codepoint, sizePx);
+        if (bmp == null || !bmp.IsValid()) {
+            left = 0;
+            top = 0;
+            return null;
         }
         uint tileId = this.nextGlyphTileId;
         this.nextGlyphTileId = this.nextGlyphTileId + 1U;
@@ -293,11 +317,41 @@ public class GuiHost : IDisposable {
         GuiGlyphTile tile = new GuiGlyphTile(
             tileId, 1U, bmp.Width, bmp.Height, 0, 0, advance, 1, 0, bmp.Coverage
         );
-        if (this.glyphTileCache.Count >= GlyphCache.DefaultMaxEntries * 2) {
-            this.glyphTileCache.Clear();
-        }
-        this.glyphTileCache[key] = tile;
+        left = bmp.Left;
+        top = bmp.Top;
+        this.glyphTileCache.Put(key, tile, left, top);
         return tile;
+    }
+
+    // 排版 + 取 tile，产出相对笔位 (x, y) 的 (tile, dx, dy) 序列。
+    private GuiTextRun BuildTextRun(TrueTypeFont font, string text, float sizePx) {
+        if (this.layoutScratch == null) {
+            this.layoutScratch = new List<PositionedGlyph>();
+        } else {
+            this.layoutScratch.Clear();
+        }
+        float layoutW = 0.0f;
+        float layoutH = 0.0f;
+        TextLayouter.LayoutTextInto(font, text, sizePx, this.layoutScratch, out layoutW, out layoutH);
+        List<PositionedGlyph> layout = this.layoutScratch;
+        GuiTextRun run = new GuiTextRun(text, layout.Count);
+        int count = 0;
+        for (int i = 0; i < layout.Count; i = i + 1) {
+            PositionedGlyph pg = layout[i];
+            int left = 0;
+            int top = 0;
+            GuiGlyphTile tile = this.GetOrCreateGlyphTile(font, pg.GlyphId, pg.Codepoint, sizePx, out left, out top);
+            if (tile == null) {
+                continue;
+            }
+            run.Tiles[count] = tile;
+            run.Dx[count] = (int)Math.Round((double)pg.X) + left;
+            run.Dy[count] = (int)Math.Round((double)pg.Y) - top;
+            count = count + 1;
+        }
+        run.Count = count;
+        this.layoutScratch.Clear();
+        return run;
     }
 
     public bool DrawText(int surfaceId, int fontId, int x, int y, string text, uint color, float sizePx) {
@@ -309,52 +363,41 @@ public class GuiHost : IDisposable {
         if (text == null || text.Length == 0) {
             return true;
         }
-        if (this.layoutScratch == null) {
-            this.layoutScratch = new List<PositionedGlyph>();
-        } else {
-            this.layoutScratch.Clear();
+        this.textRunCache.SyncGeneration(TrueTypeFont.FallbackGeneration);
+        long runKey = GuiTextRunCache.MakeKey(fontId, sizePx, 0);
+        GuiTextRun run = this.textRunCache.TryGet(runKey, text);
+        if (run == null) {
+            run = this.BuildTextRun(font, text, sizePx);
+            this.textRunCache.Put(runKey, run);
         }
-        float layoutW = 0.0f;
-        float layoutH = 0.0f;
-        TextLayouter.LayoutTextInto(font, text, sizePx, this.layoutScratch, out layoutW, out layoutH);
-        List<PositionedGlyph> layout = this.layoutScratch;
-        if (layout.Count == 0) {
+        int n = run.Count;
+        if (n <= 0) {
             return true;
         }
-
-        if (this.glyphItemScratch == null || this.glyphItemScratch.Length < layout.Count) {
+        if (this.glyphItemScratch == null || this.glyphItemScratch.Length < n) {
             int newCap = this.glyphItemScratch != null && this.glyphItemScratch.Length > 0 ? this.glyphItemScratch.Length : 64;
-            while (newCap < layout.Count) { newCap = newCap * 2; }
+            while (newCap < n) { newCap = newCap * 2; }
             this.glyphItemScratch = new GuiGlyphItem[newCap];
         }
         GuiGlyphItem[] items = this.glyphItemScratch;
-        int count = 0;
-        for (int i = 0; i < layout.Count; i = i + 1) {
-            PositionedGlyph pg = layout[i];
-            GlyphBitmap bmp = null;
-            GuiGlyphTile tile = this.GetOrCreateGlyphTile(font, pg.GlyphId, pg.Codepoint, sizePx, out bmp);
-            if (tile == null || bmp == null) {
-                continue;
-            }
-            int gx = x + (int)Math.Round((double)pg.X) + bmp.Left;
-            int gy = y + (int)Math.Round((double)pg.Y) - bmp.Top;
-            items[count] = new GuiGlyphItem(tile, gx, gy);
-            count = count + 1;
+        GuiGlyphTile[] tiles = run.Tiles;
+        int[] dxs = run.Dx;
+        int[] dys = run.Dy;
+        for (int i = 0; i < n; i = i + 1) {
+            items[i] = new GuiGlyphItem(tiles[i], x + dxs[i], y + dys[i]);
         }
-        if (count > 0) {
-            if (this.glyphRunScratch == null) {
-                this.glyphRunScratch = new GuiGlyphRun(color, items, count);
-            } else {
-                this.glyphRunScratch.Color = color;
-                this.glyphRunScratch.Items = items;
-                this.glyphRunScratch.Count = count;
-            }
-            this.ActiveBackend.GlyphRun(surface, this.glyphRunScratch);
-            for (int i = 0; i < count; i = i + 1) {
-                items[i].Tile = null;
-            }
-            this.glyphRunScratch.Count = 0;
+        if (this.glyphRunScratch == null) {
+            this.glyphRunScratch = new GuiGlyphRun(color, items, n);
+        } else {
+            this.glyphRunScratch.Color = color;
+            this.glyphRunScratch.Items = items;
+            this.glyphRunScratch.Count = n;
         }
+        this.ActiveBackend.GlyphRun(surface, this.glyphRunScratch);
+        for (int i = 0; i < n; i = i + 1) {
+            items[i].Tile = null;
+        }
+        this.glyphRunScratch.Count = 0;
         return true;
     }
 

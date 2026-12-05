@@ -1,0 +1,129 @@
+// GuiTextRunCache.zan: 按 (字体, 字号, 文本) 缓存排版 + 字形 tile 查找的结果。
+//
+// 界面文字绝大多数逐帧不变：每次 DrawText 重新解码、查 cmap、读 hmtx、字距二分、
+// 两次字典查 tile，只为得到同一组 (tile, dx, dy)。命中后只剩一次字符串哈希查表；
+// 条目带使用时间戳，超过上限时一次清掉较旧的一半（摊还 O(1)，无逐帧分配）。
+
+using System;
+using System.Collections.Generic;
+using Gui.Engine.Core;
+
+namespace Gui.Graphics;
+
+public class GuiTextRun {
+    public string Text;
+    public int Count;
+    public GuiGlyphTile[] Tiles;
+    public int[] Dx;
+    public int[] Dy;
+    public long Stamp;
+    public float Width;
+    public float Height;
+
+    public GuiTextRun(string text, int count) {
+        this.Text = text;
+        this.Count = count;
+        int cap = count > 0 ? count : 1;
+        this.Tiles = new GuiGlyphTile[cap];
+        this.Dx = new int[cap];
+        this.Dy = new int[cap];
+        this.Stamp = 0L;
+    }
+}
+
+public class GuiTextRunCache {
+    public const int MaxEntries = 2048;
+    public const int MaxTextBytes = 512;
+
+    private Dictionary<long, Dictionary<string, GuiTextRun>> buckets;
+    private int count;
+    private long tick;
+    private long hits;
+    private long misses;
+    private int generation;
+
+    public GuiTextRunCache() {
+        this.buckets = new Dictionary<long, Dictionary<string, GuiTextRun>>();
+        this.count = 0;
+        this.tick = 0L;
+        this.generation = -1;
+    }
+
+    public int Count { get { return this.count; } }
+    public long Hits { get { return this.hits; } }
+    public long Misses { get { return this.misses; } }
+
+    // 字号按 1/64 px 量化进键；非整 1/64 的字号（动画缩放中的字）不进缓存。
+    public static long MakeKey(int fontId, float sizePx, int variant) {
+        float q = sizePx * 64.0f;
+        int qi = (int)q;
+        if ((float)qi != q || qi <= 0 || qi > 0xFFFFFF) { return -1L; }
+        return (((long)fontId & 0xFFFFFFL) << 32) | (((long)variant & 0xFFL) << 24) | (long)qi;
+    }
+
+    public void Clear() {
+        this.buckets.Clear();
+        this.count = 0;
+    }
+
+    // 字形 id 会随回退字体链变化（TrueTypeFont.FallbackGeneration），代号不符时整体作废。
+    public void SyncGeneration(int gen) {
+        if (gen != this.generation) {
+            this.Clear();
+            this.generation = gen;
+        }
+    }
+
+    public GuiTextRun TryGet(long key, string text) {
+        if (key < 0L || text == null || text.Length > GuiTextRunCache.MaxTextBytes) { return null; }
+        Dictionary<string, GuiTextRun> bucket = null;
+        if (!this.buckets.TryGetValue(key, out bucket) || bucket == null) {
+            this.misses = this.misses + 1L;
+            return null;
+        }
+        GuiTextRun run = null;
+        if (!bucket.TryGetValue(text, out run) || run == null) {
+            this.misses = this.misses + 1L;
+            return null;
+        }
+        this.tick = this.tick + 1L;
+        run.Stamp = this.tick;
+        this.hits = this.hits + 1L;
+        return run;
+    }
+
+    public void Put(long key, GuiTextRun run) {
+        if (key < 0L || run == null || run.Text == null || run.Text.Length > GuiTextRunCache.MaxTextBytes) { return; }
+        if (this.count >= GuiTextRunCache.MaxEntries) { this.SweepOlderHalf(); }
+        Dictionary<string, GuiTextRun> bucket = null;
+        if (!this.buckets.TryGetValue(key, out bucket) || bucket == null) {
+            bucket = new Dictionary<string, GuiTextRun>();
+            this.buckets[key] = bucket;
+        }
+        if (!bucket.ContainsKey(run.Text)) { this.count = this.count + 1; }
+        this.tick = this.tick + 1L;
+        run.Stamp = this.tick;
+        bucket[run.Text] = run;
+    }
+
+    private void SweepOlderHalf() {
+        long cutoff = this.tick - (long)(GuiTextRunCache.MaxEntries / 2);
+        List<long> emptyBuckets = new List<long>();
+        List<string> drop = new List<string>();
+        foreach (long bk in this.buckets.Keys) {
+            Dictionary<string, GuiTextRun> bucket = this.buckets[bk];
+            drop.Clear();
+            foreach (string k in bucket.Keys) {
+                GuiTextRun r = bucket[k];
+                if (r == null || r.Stamp <= cutoff) { drop.Add(k); }
+            }
+            for (int i = 0; i < drop.Count; i = i + 1) {
+                bucket.Remove(drop[i]);
+                this.count = this.count - 1;
+            }
+            if (bucket.Count == 0) { emptyBuckets.Add(bk); }
+        }
+        for (int i = 0; i < emptyBuckets.Count; i = i + 1) { this.buckets.Remove(emptyBuckets[i]); }
+        if (this.count < 0) { this.count = 0; }
+    }
+}

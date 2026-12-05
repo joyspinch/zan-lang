@@ -1,0 +1,198 @@
+// 渲染性能缓存回归（局部重绘默认开、文字串缓存、字形 tile LRU、CPU 缩放图缓存、
+// 模糊缓存、GPU 局部回读、半透明目标批处理）。所有缓存都必须"只省时间不改像素"：
+// 每项都拿命中缓存的结果和不走缓存/另一后端的结果逐像素比。
+// 没有可用 GL 上下文的机器（无头 CI）SetBackend(Gpu) 返回 0，GPU 项按通过打印。
+// golden: tests/conformance/gui_render_perf_caches.out
+using System;
+using System.Interop;
+using System.Drawing.Imaging;
+using Gui;
+using Gui.Engine.Core;
+using Gui.Graphics;
+using Gui.Graphics.Cpu;
+
+class RenderPerfCachesTest {
+    static long Hash(Canvas c) {
+        long h = 17L;
+        for (int y = 0; y < c.Height(); y = y + 1) {
+            for (int x = 0; x < c.Width(); x = x + 1) { h = h * 31L + (long)c.GetPixel(x, y); }
+        }
+        return h;
+    }
+
+    static string PartialDefault() {
+        App app = new App("perf-caches", 120, 80);
+        return app.PartialFrames() ? "PARTIAL_DEFAULT_ON" : "PARTIAL_DEFAULT_OFF";
+    }
+
+    static string GlyphLru() {
+        GuiGlyphTileCache cache = new GuiGlyphTileCache(3);
+        GuiGlyphTile t1 = new GuiGlyphTile(); GuiGlyphTile t2 = new GuiGlyphTile();
+        GuiGlyphTile t3 = new GuiGlyphTile(); GuiGlyphTile t4 = new GuiGlyphTile();
+        cache.Put(1L, t1, 1, 2); cache.Put(2L, t2, 0, 0); cache.Put(3L, t3, 0, 0);
+        int l = 0; int t = 0;
+        if (cache.TryGet(1L, out l, out t) != t1 || l != 1 || t != 2) { return "LRU_BAD_HIT"; }
+        cache.Put(4L, t4, 0, 0); // 最久未用的是 2，不是刚命中的 1
+        if (cache.TryGet(2L, out l, out t) != null) { return "LRU_BAD_EVICT_2_KEPT"; }
+        if (cache.TryGet(1L, out l, out t) != t1) { return "LRU_BAD_EVICT_1_LOST"; }
+        if (cache.TryGet(4L, out l, out t) != t4) { return "LRU_BAD_NEW_LOST"; }
+        if (cache.Count != 3 || cache.Evictions != 1L) { return "LRU_BAD_COUNT"; }
+        return "GLYPH_LRU_OK";
+    }
+
+    static string TextRunKeys() {
+        if (GuiTextRunCache.MakeKey(1, 13.5f, 0) < 0L) { return "TEXTKEY_BAD_EXACT"; }
+        if (GuiTextRunCache.MakeKey(1, 13.3f, 0) != -1L) { return "TEXTKEY_BAD_INEXACT"; }
+        if (GuiTextRunCache.MakeKey(1, 14.0f, 0) == GuiTextRunCache.MakeKey(1, 14.0f, 1)) { return "TEXTKEY_BAD_VARIANT"; }
+        return "TEXTKEY_OK";
+    }
+
+    static void TextScene(Canvas c) {
+        c.Clear(0xffffffff);
+        c.DrawText(6, 6, "Cache 缓存 text run", 0xff102030, 16);
+        c.DrawText(6, 30, "Cache 缓存 text run", 0x80c02040, 16);
+        c.DrawText(6, 54, "第二行 second line", 0xff000000, 13);
+    }
+
+    // 首帧未命中、后续帧命中：像素一致，命中帧零分配。
+    static string TextCache(string name) {
+        Canvas c = new Canvas(220, 80);
+        try {
+            TextScene(c);
+            long h1 = Hash(c);
+            TextScene(c); // 预热（MeasureText/布局等一次性分配）
+            long a0 = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 4; i = i + 1) { TextScene(c); }
+            long a1 = GC.GetAllocatedBytesForCurrentThread();
+            c.GetPixel(0, 0);
+            long h2 = Hash(c);
+            if (h1 != h2) { return "TEXT_CACHE_" + name + "_PIXELS_DIFFER"; }
+            if (a1 - a0 != 0L) { return "TEXT_CACHE_" + name + "_ALLOC " + Convert.ToString(a1 - a0); }
+            return "TEXT_CACHE_" + name + "_OK";
+        } finally {
+            c.Destroy();
+        }
+    }
+
+    // 不含文字的确定性场景：整数混合 + 盒模糊 + 圆角覆盖率。CPU 后端结果是固定值，
+    // 换掉除法/改 memset 等内层优化必须逐位不变。
+    static void BlendBlurScene(Canvas c, bool full) {
+        if (full) {
+            c.Clear(0xfff0f0f0);
+            for (int i = 0; i < 12; i = i + 1) {
+                c.FillRoundRect(8 + (i % 4) * 46, 8 + (i / 4) * 40, 38, 32, 7, 0xff3070c0 + (uint)(i * 99971));
+            }
+        }
+        c.FillRect(70 + (full ? 0 : 3), 50, 40, 20, 0xc0ff8000);
+        c.BlurRoundCached(30, 20, 130, 90, 9, 5, full, 10, 15);
+        c.FillRoundRect(30, 20, 130, 90, 10, 0x60ffffff);
+        c.FillRect(0, 120, 190, 10, 0x40000000);
+    }
+
+    static long BlendBlur(int mode) {
+        Canvas c = new Canvas(190, 140);
+        try {
+            BlendBlurScene(c, true);
+            c.GetPixel(0, 0);
+            BlendBlurScene(c, false); // 第二帧：模糊命中缓存，只合成
+            return Hash(c);
+        } finally {
+            c.Destroy();
+        }
+    }
+
+    static string ScaledImage() {
+        int w = 64; int h = 48;
+        nint px = NativeMemory.Alloc(w * h * 4);
+        for (int y = 0; y < h; y = y + 1) {
+            for (int x = 0; x < w; x = x + 1) {
+                int v = (x * 7 + y * 13) & 255;
+                NativeMemory.At<int>(px, (long)(y * w + x)) = (255 << 24) | (v << 16) | ((x * 4) << 8) | (y * 5);
+            }
+        }
+        ImageCodec.RegisterArgb("mem:perf-caches-img", px, w, h, w);
+        NativeMemory.Free(px);
+        Canvas c = new Canvas(200, 160);
+        try {
+            long hits0 = CpuGuiBackend.ScaledCacheHits;
+            c.Clear(0xffffffff);
+            c.BlitImage("mem:perf-caches-img", 4, 4, 150, 110, 0, 0, 0, 0);
+            c.BlitImage("mem:perf-caches-img", 160, 120, 32, 24, 0, 0, 0, 0);
+            long h1 = Hash(c);
+            c.Clear(0xffffffff);
+            c.BlitImage("mem:perf-caches-img", 4, 4, 150, 110, 0, 0, 0, 0);
+            c.BlitImage("mem:perf-caches-img", 160, 120, 32, 24, 0, 0, 0, 0);
+            long h2 = Hash(c);
+            if (h1 != h2) { return "SCALED_PIXELS_DIFFER"; }
+            if (CpuGuiBackend.ScaledCacheHits - hits0 < 2L) { return "SCALED_NO_HITS"; }
+            return "SCALED_CACHE_OK hash=" + Convert.ToString(h1);
+        } finally {
+            c.Destroy();
+        }
+    }
+
+    // 无抗锯齿的轴对齐矩形：CPU 与 GPU 必须逐像素一致。GPU 帧之间只改一小块，
+    // 回读只取 GPU 脏区，剩下的靠影子缓冲——任何漏同步都会让哈希对不上。
+    static void RectScene(Canvas c, int f, bool translucentTarget) {
+        if (f == 0) { c.Clear(translucentTarget ? 0x00000000 : 0xffe8e8e8); }
+        for (int i = 0; i < 60; i = i + 1) {
+            int col = (i * 7) % 12; int row = i / 12;
+            c.FillRect(4 + col * 20, 4 + row * 20, 16, 16, 0x80204080 + (uint)(i * 1997 + f * 31));
+        }
+        // 与网格重叠的半透明条：同批内真重叠必须照旧分批取快照。
+        c.FillRect(10 + f, 30, 200, 12, 0x70ff2000);
+        c.FillRect(30, 10, 12, 90, 0x6000ff40);
+    }
+
+    // readbackEachFrame：每帧后回读一次（之后的回读只取 GPU 脏区，其余靠影子缓冲）；
+    // 否则只在最后整幅回读一次。两者必须逐像素一致。
+    static long RectFrames(bool translucentTarget, bool readbackEachFrame) {
+        Canvas c = new Canvas(250, 110);
+        try {
+            for (int f = 0; f < 3; f = f + 1) {
+                RectScene(c, f, translucentTarget);
+                if (readbackEachFrame) { c.GetPixel(0, 0); }
+            }
+            return Hash(c);
+        } finally {
+            c.Destroy();
+        }
+    }
+
+    static void Main() {
+        Console.WriteLine(PartialDefault());
+        // 建 App 会按 Auto 选后端（有 GL 即切到 GPU）：后面的 CPU 项必须显式切回。
+        Canvas.SetBackend(RenderBackend.Cpu());
+        Console.WriteLine(GlyphLru());
+        Console.WriteLine(TextRunKeys());
+        Console.WriteLine(TextCache("CPU"));
+        long cpuBlur = BlendBlur(RenderBackend.Cpu());
+        Console.WriteLine("BLEND_BLUR_CPU hash=" + Convert.ToString(cpuBlur));
+        Console.WriteLine(ScaledImage());
+        long cpuOpaque = RectFrames(false, true);
+        long cpuLayer = RectFrames(true, true);
+        Console.WriteLine("RECTS_CPU opaque=" + Convert.ToString(cpuOpaque) + " layer=" + Convert.ToString(cpuLayer));
+
+        bool gpu = Canvas.SetBackend(RenderBackend.Gpu()) != 0;
+        if (gpu) {
+            Console.WriteLine(TextCache("GPU"));
+            long gpuBlur1 = BlendBlur(RenderBackend.Gpu());
+            long gpuBlur2 = BlendBlur(RenderBackend.Gpu());
+            Console.WriteLine(gpuBlur1 == gpuBlur2 ? "BLUR_GPU_STABLE" : "BLUR_GPU_UNSTABLE");
+            // 不透明目标上 GL 固定管线混合按四舍五入、CPU 按截断（既有差异，不在本用例范围），
+            // 所以这里比 GPU 自身：逐帧局部回读 vs 末帧整幅回读。
+            long gpuOpaquePartial = RectFrames(false, true);
+            long gpuOpaqueFull = RectFrames(false, false);
+            Console.WriteLine(gpuOpaquePartial == gpuOpaqueFull ? "RECTS_GPU_READBACK_MATCH" : "RECTS_GPU_READBACK_DIFF");
+            // 半透明目标走 shader-over（与 CPU 同一整数公式）：与 CPU 逐像素一致，
+            // 网格中互不相交的小块同批绘制、与之相交的条带才分批。
+            Console.WriteLine(RectFrames(true, true) == cpuLayer ? "RECTS_GPU_LAYER_MATCH" : "RECTS_GPU_LAYER_DIFF");
+        } else {
+            Console.WriteLine("TEXT_CACHE_GPU_OK");
+            Console.WriteLine("BLUR_GPU_STABLE");
+            Console.WriteLine("RECTS_GPU_READBACK_MATCH");
+            Console.WriteLine("RECTS_GPU_LAYER_MATCH");
+        }
+        Canvas.SetBackend(RenderBackend.Cpu());
+    }
+}

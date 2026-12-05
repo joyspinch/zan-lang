@@ -2,6 +2,7 @@
 // 3-stop gradient interpolation, SDF rounded-rect coverage, and layered ARGB preparation.
 
 using System;
+using System.Interop;
 
 namespace Gui.Engine.Core;
 
@@ -16,6 +17,47 @@ public static class GuiColorOps {
     public const int GradHorizontal = 1;
     public const int GradToBottomRight = 2;
     public const int GradToBottomLeft = 3;
+
+    // ---- 像素块内存操作（memmove / memset / memcmp），越界即不做 ----
+
+    public static void CopyPx(uint[] src, int si, uint[] dst, int di, int n) {
+        if (n <= 0 || src == null || dst == null || si < 0 || di < 0
+            || si > src.Length - n || di > dst.Length - n) { return; }
+        NativeMemory.Copy((nint)dst + (nint)di * 4, (nint)src + (nint)si * 4, n * 4);
+    }
+
+    public static void CopyPx2D(uint[] src, int si, int srcStride, uint[] dst, int di, int dstStride, int w, int h) {
+        if (w <= 0 || h <= 0 || src == null || dst == null || si < 0 || di < 0) { return; }
+        if ((long)si + (long)(h - 1) * (long)srcStride + (long)w > (long)src.Length) { return; }
+        if ((long)di + (long)(h - 1) * (long)dstStride + (long)w > (long)dst.Length) { return; }
+        NativeMemory.Copy2D((nint)dst + (nint)di * 4, dstStride * 4, (nint)src + (nint)si * 4, srcStride * 4, w * 4, h);
+    }
+
+    public static bool EqualPx(uint[] a, int ai, uint[] b, int bi, int n) {
+        if (n <= 0) { return true; }
+        if (a == null || b == null || ai < 0 || bi < 0 || ai > a.Length - n || bi > b.Length - n) { return false; }
+        return NativeMemory.Compare((nint)a + (nint)ai * 4, (nint)b + (nint)bi * 4, n * 4) == 0;
+    }
+
+    // 以 color 填 dst[off, off+n)：四字节相同的颜色（0 / 0xFFFFFFFF）直接 memset，
+    // 其余先写 16 个再按 2 倍增长 memcpy 自身。
+    public static void FillPx(uint[] dst, int off, int n, uint color) {
+        if (n <= 0 || dst == null || off < 0 || off > dst.Length - n) { return; }
+        uint b = color & 255U;
+        if (color == (b | (b << 8) | (b << 16) | (b << 24))) {
+            NativeMemory.Fill((nint)dst + (nint)off * 4, (int)b, n * 4);
+            return;
+        }
+        int head = n < 16 ? n : 16;
+        for (int i = 0; i < head; i = i + 1) { dst[off + i] = color; }
+        int done = head;
+        nint basePtr = (nint)dst + (nint)off * 4;
+        while (done < n) {
+            int chunk = done < n - done ? done : n - done;
+            NativeMemory.Copy(basePtr + (nint)done * 4, basePtr, chunk * 4);
+            done = done + chunk;
+        }
+    }
 
     public static int ClampInt(int v, int lo, int hi) {
         if (v < lo) {
@@ -61,6 +103,11 @@ public static class GuiColorOps {
         return color & 255U;
     }
 
+    // 精确 x / 255（x ≤ 65534，即两个字节之积或其加权和）：乘移位代替整除，逐位一致。
+    public static uint Div255(uint x) {
+        return (x + 1U + (x >>> 8)) >>> 8;
+    }
+
     // Straight-alpha Porter-Duff Source-Over blending matching gui_runtime.c blend_over.
     public static uint BlendOver(uint dst, uint src) {
         uint sa = (src >> 24) & 255U;
@@ -79,12 +126,10 @@ public static class GuiColorOps {
         uint da = (dst >> 24) & 255U;
         uint invSa = 255U - sa;
         if (da == 255U) {
-            uint orC = (sr * sa + dr * invSa) / 255U;
-            uint ogC = (sg * sa + dg * invSa) / 255U;
-            uint obC = (sb * sa + db * invSa) / 255U;
-            return 0xFF000000U | (orC << 16) | (ogC << 8) | obC;
+            return GuiColorOps.BlendOverOpaqueFast(dst, sr, sg, sb, sa);
         }
-        uint da2 = (da * invSa) / 255U;
+        uint dx = da * invSa;
+        uint da2 = (dx + 1U + (dx >>> 8)) >>> 8;
         uint oa = sa + da2;
         if (oa == 0U) {
             return 0U;
@@ -118,7 +163,7 @@ public static class GuiColorOps {
         if (coverage >= 255) {
             return color;
         }
-        uint a = (((color >> 24) & 255U) * (uint)coverage) / 255U;
+        uint a = GuiColorOps.Div255(((color >> 24) & 255U) * (uint)coverage);
         return (a << 24) | (color & 0x00FFFFFFU);
     }
 
@@ -141,9 +186,9 @@ public static class GuiColorOps {
         if (alpha == 0U) {
             return 0U;
         }
-        uint r = (((pixel >> 16) & 255U) * alpha) / 255U;
-        uint g = (((pixel >> 8) & 255U) * alpha) / 255U;
-        uint b = ((pixel & 255U) * alpha) / 255U;
+        uint r = GuiColorOps.Div255(((pixel >> 16) & 255U) * alpha);
+        uint g = GuiColorOps.Div255(((pixel >> 8) & 255U) * alpha);
+        uint b = GuiColorOps.Div255((pixel & 255U) * alpha);
         return (alpha << 24) | (r << 16) | (g << 8) | b;
     }
 
@@ -324,10 +369,10 @@ public static class GuiColorOps {
         if (tint == 0xFFFFFFFFU) {
             return sp;
         }
-        uint a = (((sp >> 24) & 255U) * ((tint >> 24) & 255U)) / 255U;
-        uint r = (((sp >> 16) & 255U) * ((tint >> 16) & 255U)) / 255U;
-        uint g = (((sp >> 8) & 255U) * ((tint >> 8) & 255U)) / 255U;
-        uint b = ((sp & 255U) * (tint & 255U)) / 255U;
+        uint a = GuiColorOps.Div255(((sp >> 24) & 255U) * ((tint >> 24) & 255U));
+        uint r = GuiColorOps.Div255(((sp >> 16) & 255U) * ((tint >> 16) & 255U));
+        uint g = GuiColorOps.Div255(((sp >> 8) & 255U) * ((tint >> 8) & 255U));
+        uint b = GuiColorOps.Div255((sp & 255U) * (tint & 255U));
         return (a << 24) | (r << 16) | (g << 8) | b;
     }
 
@@ -456,7 +501,7 @@ public static class GuiColorOps {
                             a = 0U;
                         }
                     } else if (cov != 255U) {
-                        a = (a * cov) / 255U;
+                        a = GuiColorOps.Div255(a * cov);
                     }
                     dst[dstIdx + x] = GuiColorOps.PremultiplyArgb(p, a);
                 }

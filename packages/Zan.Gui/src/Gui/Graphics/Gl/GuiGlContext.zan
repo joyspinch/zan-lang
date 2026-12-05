@@ -20,8 +20,59 @@ internal class GuiGlSurfaceTarget {
     public uint DepthStencilRbo;
     public int Width;
     public int Height;
-    public bool GpuAhead;
+    // GPU 侧自上次回读以来写过的包围盒：回读只取这块（旧实现每次 glReadPixels 整帧 +
+    // 翻转 + 整帧再拷影子）。给 GpuAhead 置 true 的写入点先 NoteGpuWrite 报区域；没报区域
+    // 就置位的写入点（外部 GPU 帧等）保守地按整帧算。
+    private bool gpuAhead;
+    private bool gpuRegionNoted;
+    public bool GpuDirtyAll;
+    public bool GpuDirtyAny;
+    public int GpuDirtyX0;
+    public int GpuDirtyY0;
+    public int GpuDirtyX1;
+    public int GpuDirtyY1;
+    // CPU 侧：上次同步后 surface.DirtyRect 被清零，CpuDirtyTrusted 表示其后所有 CPU 写入都经
+    // MarkDirty 记了账，上传只比对/上传与之相交的瓦片；否则（新建目标）全面比对影子。
+    public bool CpuDirtyTrusted;
     public bool CpuAhead;
+
+    public bool GpuAhead {
+        get { return this.gpuAhead; }
+        set {
+            this.gpuAhead = value;
+            if (value) {
+                if (!this.gpuRegionNoted) { this.GpuDirtyAll = true; }
+                this.gpuRegionNoted = false;
+            }
+        }
+    }
+
+    public void NoteGpuWrite(int x0, int y0, int x1, int y1) {
+        if (x0 < 0) { x0 = 0; }
+        if (y0 < 0) { y0 = 0; }
+        if (x1 > this.Width) { x1 = this.Width; }
+        if (y1 > this.Height) { y1 = this.Height; }
+        this.gpuRegionNoted = true;
+        if (x1 <= x0 || y1 <= y0) { return; }
+        if (!this.GpuDirtyAny) {
+            this.GpuDirtyX0 = x0;
+            this.GpuDirtyY0 = y0;
+            this.GpuDirtyX1 = x1;
+            this.GpuDirtyY1 = y1;
+            this.GpuDirtyAny = true;
+            return;
+        }
+        if (x0 < this.GpuDirtyX0) { this.GpuDirtyX0 = x0; }
+        if (y0 < this.GpuDirtyY0) { this.GpuDirtyY0 = y0; }
+        if (x1 > this.GpuDirtyX1) { this.GpuDirtyX1 = x1; }
+        if (y1 > this.GpuDirtyY1) { this.GpuDirtyY1 = y1; }
+    }
+
+    public void ResetGpuDirty() {
+        this.GpuDirtyAll = false;
+        this.GpuDirtyAny = false;
+        this.gpuRegionNoted = false;
+    }
     public bool OpaqueDst;
     public uint[] ShadowPixels;
     public bool ShadowValid;
@@ -155,7 +206,11 @@ internal class GuiGlGlyphSlot {
 }
 
 internal class GuiGlGlyphAtlas {
-    public const int Dim = 1024;
+    // A8 文字图集 2048²（4 MiB，旧 1024² 在 CJK 多字号界面上几屏就写满、整页重置后全部重传）；
+    // RGBA 彩色图集只给彩色 emoji 用，保持 1024²（4 MiB）。
+    public const int Dim = 2048;
+    public const int RgbaDim = 1024;
+    public int Size;
     public uint TextureId;
     public int PenX;
     public int PenY;
@@ -165,6 +220,7 @@ internal class GuiGlGlyphAtlas {
 
     public GuiGlGlyphAtlas(bool isRgba) {
         this.IsRgba = isRgba;
+        this.Size = isRgba ? GuiGlGlyphAtlas.RgbaDim : GuiGlGlyphAtlas.Dim;
         this.Slots = new Dictionary<ulong, GuiGlGlyphSlot>();
     }
 
@@ -315,9 +371,9 @@ public class GuiGlContext : IDisposable {
 
     private void InitAtlases() {
         uint colorFmt = this.isGles ? GuiGlBindings.GlRgba : GuiGlBindings.GlBgra;
-        this.atlas1.TextureId = CreateAtlasTexture(GuiGlBindings.GlR8, GuiGlBindings.GlRed, GuiGlGlyphAtlas.Dim);
+        this.atlas1.TextureId = CreateAtlasTexture(GuiGlBindings.GlR8, GuiGlBindings.GlRed, this.atlas1.Size);
         this.atlas1.ResetPacking();
-        this.atlas4.TextureId = CreateAtlasTexture(GuiGlBindings.GlRgba8, colorFmt, GuiGlGlyphAtlas.Dim);
+        this.atlas4.TextureId = CreateAtlasTexture(GuiGlBindings.GlRgba8, colorFmt, this.atlas4.Size);
         if (this.isGles && this.atlas4.TextureId != 0U) {
             GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, this.atlas4.TextureId);
             GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureSwizzleR, (int)GuiGlBindings.GlBlue);
@@ -421,6 +477,8 @@ public class GuiGlContext : IDisposable {
         t.ShadowPixels = null;
         t.ShadowValid = false;
         t.GpuAhead = false;
+        t.GpuDirtyAll = true;
+        t.CpuDirtyTrusted = false;
         t.OpaqueDst = false;
         t.InvalidateBase();
         if (surface.Painted) {
@@ -591,6 +649,11 @@ public class GuiGlContext : IDisposable {
             );
         }
         GuiGlBindings.PixelStorei(GuiGlBindings.GlUnpackRowLength, 0);
+        // 常驻图片（有序号的缓存纹理）建 mipmap：缩略图/图标缩小绘制时不再出现双线性的锯齿与闪烁。
+        if (serial != 0UL && GuiGlBindings.HasGenerateMipmap && (width > 1 || height > 1)) {
+            GuiGlBindings.GenerateMipmap(GuiGlBindings.GlTexture2D);
+            GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMinFilter, GuiGlBindings.GlLinearMipmapLinear);
+        }
         if (GuiGlBindings.GetError() != GuiGlBindings.GlNoError) {
             if (!reuseTransient) {
                 GuiGlBindings.DeleteTexture(tex);
@@ -599,6 +662,7 @@ public class GuiGlContext : IDisposable {
         }
 
         if (serial != 0UL) {
+            if (GuiGlBindings.HasGenerateMipmap) { bytes = bytes + bytes / 3L; }
             this.bitmapTick = this.bitmapTick + 1UL;
             GuiGlBitmapCacheEntry entry = new GuiGlBitmapCacheEntry();
             entry.Serial = serial;
@@ -670,7 +734,8 @@ public class GuiGlContext : IDisposable {
         if (!this.IsReady || tile == null || !tile.IsValid()) {
             return false;
         }
-        if (tile.Width > GuiGlGlyphAtlas.Dim - 2 || tile.Height > GuiGlGlyphAtlas.Dim - 2) {
+        int maxTile = (tile.IsRgba || tile.Bpp == 4) ? GuiGlGlyphAtlas.RgbaDim : GuiGlGlyphAtlas.Dim;
+        if (tile.Width > maxTile - 2 || tile.Height > maxTile - 2) {
             return false;
         }
         bool useRgbaAtlas = tile.IsRgba || tile.Bpp == 4;
@@ -685,10 +750,10 @@ public class GuiGlContext : IDisposable {
             }
         }
         int penY = atlas.PenY;
-        if (atlas.PenX + tile.Width + 1 > GuiGlGlyphAtlas.Dim) {
+        if (atlas.PenX + tile.Width + 1 > atlas.Size) {
             penY = penY + atlas.RowHeight + 1;
         }
-        return penY + tile.Height + 1 > GuiGlGlyphAtlas.Dim;
+        return penY + tile.Height + 1 > atlas.Size;
     }
 
     internal bool UploadGlyphTile(
@@ -707,7 +772,8 @@ public class GuiGlContext : IDisposable {
         if (!this.IsReady || tile == null || !tile.IsValid()) {
             return false;
         }
-        if (tile.Width > GuiGlGlyphAtlas.Dim - 2 || tile.Height > GuiGlGlyphAtlas.Dim - 2) {
+        int maxTile = (tile.IsRgba || tile.Bpp == 4) ? GuiGlGlyphAtlas.RgbaDim : GuiGlGlyphAtlas.Dim;
+        if (tile.Width > maxTile - 2 || tile.Height > maxTile - 2) {
             return false;
         }
 
@@ -726,12 +792,12 @@ public class GuiGlContext : IDisposable {
         }
 
         if (slot == null) {
-            if (atlas.PenX + tile.Width + 1 > GuiGlGlyphAtlas.Dim) {
+            if (atlas.PenX + tile.Width + 1 > atlas.Size) {
                 atlas.PenX = 1;
                 atlas.PenY = atlas.PenY + atlas.RowHeight + 1;
                 atlas.RowHeight = 0;
             }
-            if (atlas.PenY + tile.Height + 1 > GuiGlGlyphAtlas.Dim) {
+            if (atlas.PenY + tile.Height + 1 > atlas.Size) {
                 atlas.ResetPacking();
             }
             slot = new GuiGlGlyphSlot();
@@ -765,7 +831,7 @@ public class GuiGlContext : IDisposable {
             }
         }
 
-        float inv = 1.0f / (float)GuiGlGlyphAtlas.Dim;
+        float inv = 1.0f / (float)atlas.Size;
         u0 = (float)slot.X * inv;
         v0 = (float)slot.Y * inv;
         u1 = (float)(slot.X + slot.Width) * inv;
@@ -782,30 +848,23 @@ public class GuiGlContext : IDisposable {
 
     private static void CopyShadowRegion(GuiSurface surface, GuiGlSurfaceTarget t, int x, int y, int tw, int th) {
         if (t.ShadowPixels == null) { return; }
-        for (int r = 0; r < th; r = r + 1) {
-            int srcBase = (y + r) * surface.Stride + x;
-            int dstBase = (y + r) * surface.Width + x;
-            for (int c = 0; c < tw; c = c + 1) {
-                t.ShadowPixels[dstBase + c] = surface.Pixels[srcBase + c];
-            }
-        }
+        GuiColorOps.CopyPx2D(surface.Pixels, y * surface.Stride + x, surface.Stride,
+            t.ShadowPixels, y * surface.Width + x, surface.Width, tw, th);
     }
 
     private static bool IsShadowTileDirty(GuiSurface surface, GuiGlSurfaceTarget t, int x, int y, int tw, int th) {
         if (t.ShadowPixels == null || !t.ShadowValid) { return true; }
         for (int r = 0; r < th; r = r + 1) {
-            int srcBase = (y + r) * surface.Stride + x;
-            int dstBase = (y + r) * surface.Width + x;
-            for (int c = 0; c < tw; c = c + 1) {
-                if (t.ShadowPixels[dstBase + c] != surface.Pixels[srcBase + c]) {
-                    return true;
-                }
+            if (!GuiColorOps.EqualPx(t.ShadowPixels, (y + r) * surface.Width + x, surface.Pixels, (y + r) * surface.Stride + x, tw)) {
+                return true;
             }
         }
         return false;
     }
 
     // Uploads dirty CPU pixels from GuiSurface into its GPU texture via 64x64 tiled glTexSubImage2D.
+    // 可信 CPU 脏区（见 CpuDirtyTrusted）时只比对/上传与 surface.DirtyRect 相交的瓦片；
+    // 脏区为空直接跳过整帧比对。
     public void SyncFromCpu(GuiSurface surface) {
         if (!this.IsReady || surface == null || !surface.IsValid()) { return; }
         GuiGlSurfaceTarget t = EnsureTarget(surface);
@@ -814,28 +873,55 @@ public class GuiGlContext : IDisposable {
             t.ShadowPixels = new uint[surface.Width * surface.Height];
             t.ShadowValid = false;
         }
+        int rx0 = 0;
+        int ry0 = 0;
+        int rx1 = surface.Width;
+        int ry1 = surface.Height;
+        if (t.CpuDirtyTrusted && t.ShadowValid) {
+            if (!surface.IsDirty) {
+                t.CpuAhead = false;
+                return;
+            }
+            GuiRect d = surface.DirtyRect;
+            rx0 = d.X < 0 ? 0 : d.X;
+            ry0 = d.Y < 0 ? 0 : d.Y;
+            rx1 = d.X + d.Width > surface.Width ? surface.Width : d.X + d.Width;
+            ry1 = d.Y + d.Height > surface.Height ? surface.Height : d.Y + d.Height;
+            rx0 = (rx0 / SyncTileSize) * SyncTileSize;
+            ry0 = (ry0 / SyncTileSize) * SyncTileSize;
+        }
         GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, t.ColorTex);
         GuiGlBindings.PixelStorei(GuiGlBindings.GlUnpackRowLength, 0);
         uint colorFmt = this.isGles ? GuiGlBindings.GlRgba : GuiGlBindings.GlBgra;
+        uint[] src = surface.Pixels;
+        int stride = surface.Stride;
+        // 目标原本整幅不透明时，只要本次上传的瓦片也全不透明就保持 OpaqueDst：未上传的瓦片
+        // 与影子一致即 GPU 内容未变。旧实现上传后一律清掉，于是一次回读之后的半透明绘制
+        // 从固定管线混合换成 shader-over，同一场景的像素随回读时机而变。
+        bool keepOpaque = t.OpaqueDst;
 
-        for (int y = 0; y < surface.Height; y = y + SyncTileSize) {
+        for (int y = ry0; y < ry1; y = y + SyncTileSize) {
             int th = surface.Height - y < SyncTileSize ? surface.Height - y : SyncTileSize;
-            for (int x = 0; x < surface.Width; x = x + SyncTileSize) {
+            for (int x = rx0; x < rx1; x = x + SyncTileSize) {
                 int tw = surface.Width - x < SyncTileSize ? surface.Width - x : SyncTileSize;
                 if (t.ShadowValid && !IsShadowTileDirty(surface, t, x, y, tw, th)) {
                     continue;
                 }
+                uint[] up = this.uploadTileScratch;
                 for (int row = 0; row < th; row = row + 1) {
-                    int srcOff = (y + th - 1 - row) * surface.Stride + x;
+                    int srcOff = (y + th - 1 - row) * stride + x;
                     int dstOff = row * tw;
+                    if (keepOpaque) {
+                        uint andA = 0xFF000000U;
+                        for (int col = 0; col < tw; col = col + 1) { andA = andA & src[srcOff + col]; }
+                        if (andA != 0xFF000000U) { keepOpaque = false; }
+                    }
                     if (this.isGles) {
                         for (int col = 0; col < tw; col = col + 1) {
-                            this.uploadTileScratch[dstOff + col] = SwizzleRb(surface.Pixels[srcOff + col]);
+                            up[dstOff + col] = SwizzleRb(src[srcOff + col]);
                         }
                     } else {
-                        for (int col = 0; col < tw; col = col + 1) {
-                            this.uploadTileScratch[dstOff + col] = surface.Pixels[srcOff + col];
-                        }
+                        GuiColorOps.CopyPx(src, srcOff, up, dstOff, tw);
                     }
                 }
                 GuiGlBindings.TexSubImage2D(
@@ -848,8 +934,10 @@ public class GuiGlContext : IDisposable {
         }
         t.ShadowValid = true;
         t.CpuAhead = false;
-        t.OpaqueDst = false;
+        t.OpaqueDst = keepOpaque;
         t.InvalidateBase();
+        surface.ClearDirty();
+        t.CpuDirtyTrusted = true;
     }
 
     // Reads back GPU FBO pixels into GuiSurface.Pixels via glReadPixels (with Y-flip).
@@ -860,40 +948,74 @@ public class GuiGlContext : IDisposable {
         if (t.GpuAhead) {
             ReadbackTarget(surface, t);
         }
+        if (!t.CpuAhead) {
+            // CPU 从这里开始领先：之后的 CPU 写入都记进 surface.DirtyRect，SyncFromCpu 只看那块。
+            surface.ClearDirty();
+            t.CpuDirtyTrusted = t.ShadowValid;
+        }
         t.CpuAhead = true;
     }
 
+    public long ReadbackPixels;
+
     internal void ReadbackTarget(GuiSurface surface, GuiGlSurfaceTarget t) {
         if (!this.IsReady || surface == null || t == null || !t.GpuAhead) { return; }
-        int total = surface.Width * surface.Height;
-        if (total <= 0) { return; }
+        int rx0 = 0;
+        int ry0 = 0;
+        int rx1 = surface.Width;
+        int ry1 = surface.Height;
+        if (!t.GpuDirtyAll && t.ShadowValid) {
+            if (!t.GpuDirtyAny) {
+                t.GpuAhead = false;
+                t.ResetGpuDirty();
+                return;
+            }
+            rx0 = t.GpuDirtyX0;
+            ry0 = t.GpuDirtyY0;
+            rx1 = t.GpuDirtyX1;
+            ry1 = t.GpuDirtyY1;
+        }
+        int rw = rx1 - rx0;
+        int rh = ry1 - ry0;
+        if (rw <= 0 || rh <= 0) {
+            t.GpuAhead = false;
+            t.ResetGpuDirty();
+            return;
+        }
+        int total = rw * rh;
         if (this.readbackScratch.Length < total) {
             this.readbackScratch = new uint[total];
         }
         GuiGlBindings.BindFramebuffer(GuiGlBindings.GlFramebuffer, t.Fbo);
+        GuiGlBindings.PixelStorei(GuiGlBindings.GlPackAlignment, 4);
         uint colorFmt = this.isGles ? GuiGlBindings.GlRgba : GuiGlBindings.GlBgra;
         GuiGlBindings.ReadPixels(
-            0, 0, surface.Width, surface.Height,
+            rx0, surface.Height - ry1, rw, rh,
             colorFmt, GuiGlBindings.GlUnsignedByte, (nint)this.readbackScratch
         );
-        for (int y = 0; y < surface.Height; y = y + 1) {
-            int srcOff = (surface.Height - 1 - y) * surface.Width;
-            int dstOff = y * surface.Stride;
+        this.ReadbackPixels = this.ReadbackPixels + (long)total;
+        uint[] dst = surface.Pixels;
+        uint[] rb = this.readbackScratch;
+        uint[] shadow = t.ShadowPixels;
+        for (int r = 0; r < rh; r = r + 1) {
+            int srcOff = (rh - 1 - r) * rw;
+            int dstOff = (ry0 + r) * surface.Stride + rx0;
             if (this.isGles) {
-                for (int x = 0; x < surface.Width; x = x + 1) {
-                    surface.Pixels[dstOff + x] = SwizzleRb(this.readbackScratch[srcOff + x]);
+                for (int x = 0; x < rw; x = x + 1) {
+                    dst[dstOff + x] = SwizzleRb(rb[srcOff + x]);
                 }
             } else {
-                for (int x = 0; x < surface.Width; x = x + 1) {
-                    surface.Pixels[dstOff + x] = this.readbackScratch[srcOff + x];
-                }
+                GuiColorOps.CopyPx(rb, srcOff, dst, dstOff, rw);
+            }
+            if (shadow != null) {
+                GuiColorOps.CopyPx(dst, dstOff, shadow, (ry0 + r) * surface.Width + rx0, rw);
             }
         }
-        if (t.ShadowPixels != null) {
-            CopyShadowRegion(surface, t, 0, 0, surface.Width, surface.Height);
+        if (shadow != null && rx0 == 0 && ry0 == 0 && rw == surface.Width && rh == surface.Height) {
             t.ShadowValid = true;
         }
         t.GpuAhead = false;
+        t.ResetGpuDirty();
     }
 
     // ---- GPU snapshot FBO slots ----
@@ -1063,6 +1185,7 @@ public class GuiGlContext : IDisposable {
             t.OpaqueDst = true;
         }
         t.ResetBaseSnapshot(slot, c.Gen, x0, y0, x1, y1);
+        t.NoteGpuWrite(x0, y0, x1, y1);
         t.GpuAhead = true;
         t.CpuAhead = false;
         return true;
@@ -1102,6 +1225,12 @@ public class GuiGlContext : IDisposable {
             return false;
         }
         return this.platform.PresentBegin(hostWindow, width, height);
+    }
+
+    // PresentBegin 之后应 blit 进的绘制帧缓冲：默认 0（窗口默认帧缓冲），平台可经 IGlPresentTarget 改为离屏上屏目标。
+    public uint PresentFramebuffer(nint hostWindow) {
+        IGlPresentTarget target = this.platform as IGlPresentTarget;
+        return target != null ? target.PresentFramebuffer(hostWindow) : 0U;
     }
 
     public void PresentEnd(nint hostWindow) {

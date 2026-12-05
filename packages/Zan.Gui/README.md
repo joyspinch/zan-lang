@@ -169,9 +169,9 @@ stripe use the ordinary Form frame. For custom paint, keep state changes outside
 paint callbacks and request a redraw when state changes. The option defaults to
 false and can be turned off with `form.SetLocalAnimation(false)`.
 
-Enable ordinary partial frames with `form.GetApp().SetPartialFrames(true)` and
-call `form.SetReusePaintLayout(true)` to reuse committed layout when only a
-paint animation is due. A processing Progress with
+Ordinary partial frames are on by default (`form.GetApp().SetPartialFrames(false)`
+turns them off), and a Form reuses committed layout when only a paint animation
+is due (`form.SetReusePaintLayout(false)` turns that off). A processing Progress with
 a non-live value can use this path. The Form composites the damage rectangle in
 paint order, including any overlapping translucent controls. The paint clip and
 native dirty rectangle use the same client device pixels. Input, scroll and DPI
@@ -180,7 +180,7 @@ changes use normal layout and input preparation.
 Request a redraw after changing layout or style through public fields or after
 changing custom paint state. Keep paint callbacks free of layout mutations. A
 custom leaf can opt in to culling through `PaintWithinBounds()` if its paint is
-confined to its arranged box. Layout reuse defaults to off and can be disabled
+confined to its arranged box. Layout reuse defaults to on and can be disabled
 with `form.SetReusePaintLayout(false)`.
 
 ## Native platform contracts

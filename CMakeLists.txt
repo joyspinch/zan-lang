@@ -4488,6 +4488,19 @@ add_test(NAME conformance_gui_text_gpu_backend
 set_tests_properties(conformance_gui_text_gpu_backend PROPERTIES
     TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
+# 渲染性能缓存回归：局部重绘默认开、文字串/字形 LRU/缩放图/模糊缓存只省时不改像素，
+# CPU 内层整数优化逐位不变，GPU 局部回读与整幅回读一致、半透明目标与 CPU 一致。
+add_test(NAME conformance_gui_render_perf_caches
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=$<TARGET_FILE:zanc>
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/render_perf_caches_test.zan
+    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_render_perf_caches.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_render_perf_caches${_exe_ext}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+set_tests_properties(conformance_gui_render_perf_caches PROPERTIES
+    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
 # 标记 p/h1–h6（Typography）正文在 items：须经 AddDocumentText 接上，
 # 否则标题/段落整段空白；label/button 正文不得重复。
 add_test(NAME conformance_gui_markup_typography_text

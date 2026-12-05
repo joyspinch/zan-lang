@@ -107,10 +107,14 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
         return true;
     }
 
+    // 失败时调用方转 CPU 后备直接写 surface.Pixels：先把 GPU 领先的像素回读并标记 CPU 领先，
+    // 否则后备画在过期像素上，且下一次 GPU 绘制前不会上传——这一笔就丢了（下一次回读还会盖掉它）。
     private bool BeginGpuBatch(GuiSurface surface, int mode) {
         if (surface == null || !surface.IsValid()) { return false; }
         if (!this.IsGpuActive) { return false; }
-        return this.batcher.Begin(surface, mode);
+        if (this.batcher.Begin(surface, mode)) { return true; }
+        this.SyncToCpu(surface);
+        return false;
     }
 
     private static bool CoversFullSurface(GuiSurface s, int x, int y, int w, int h) {
@@ -575,6 +579,65 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
         return true;
     }
 
+    // 每槽一份半分辨率模糊结果（与 CPU 后端 blurCache 同一份 slot/dirty 契约）：dirty==0
+    // 且几何不变时跳过下采样与 Kawase 各趟，只做一次合成。裁剪未盖住整块区域
+    // （损伤帧里条带只切到面板一部分）时，源区收窄到 裁剪∩区域 外扩采样半径，结果不入缓存，
+    // 并记一次 partial miss，让 App 把下一帧损伤扩到整块玻璃。
+    private Dictionary<int, GuiGlBlurSlot> blurSlots;
+    public static int BlurPartialMisses;
+    public int BlurCacheHits;
+    public int BlurPassRuns;
+
+    public static int TakeBlurPartialMisses() {
+        int n = GuiGlBackend.BlurPartialMisses;
+        GuiGlBackend.BlurPartialMisses = 0;
+        return n;
+    }
+
+    private GuiGlBlurSlot EnsureBlurSlotTexture(int slot, int bw, int bh) {
+        if (this.blurSlots == null) { this.blurSlots = new Dictionary<int, GuiGlBlurSlot>(); }
+        GuiGlBlurSlot cs = null;
+        if (!this.blurSlots.TryGetValue(slot, out cs) || cs == null) {
+            cs = new GuiGlBlurSlot();
+            this.blurSlots[slot] = cs;
+        }
+        if (cs.Tex != 0U && cs.TexW == bw && cs.TexH == bh) { return cs; }
+        if (cs.Fbo != 0U) { GuiGlBindings.DeleteFramebuffer(cs.Fbo); cs.Fbo = 0U; }
+        if (cs.Tex != 0U) { GuiGlBindings.DeleteTexture(cs.Tex); cs.Tex = 0U; }
+        cs.Valid = false;
+        uint tex = GuiGlBindings.GenTexture();
+        GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, tex);
+        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMinFilter, GuiGlBindings.GlLinear);
+        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMagFilter, GuiGlBindings.GlLinear);
+        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureWrapS, GuiGlBindings.GlClampToEdge);
+        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureWrapT, GuiGlBindings.GlClampToEdge);
+        uint fmt = this.context.IsGles ? GuiGlBindings.GlRgba : GuiGlBindings.GlBgra;
+        GuiGlBindings.TexImage2D(GuiGlBindings.GlTexture2D, 0, GuiGlBindings.GlRgba8, bw, bh, 0, fmt, GuiGlBindings.GlUnsignedByte, (nint)0);
+        uint fbo = GuiGlBindings.GenFramebuffer();
+        GuiGlBindings.BindFramebuffer(GuiGlBindings.GlFramebuffer, fbo);
+        GuiGlBindings.FramebufferTexture2D(GuiGlBindings.GlFramebuffer, GuiGlBindings.GlColorAttachment0, GuiGlBindings.GlTexture2D, tex, 0);
+        if (GuiGlBindings.CheckFramebufferStatus(GuiGlBindings.GlFramebuffer) != GuiGlBindings.GlFramebufferComplete) {
+            GuiGlBindings.DeleteFramebuffer(fbo);
+            GuiGlBindings.DeleteTexture(tex);
+            return null;
+        }
+        cs.Tex = tex;
+        cs.Fbo = fbo;
+        cs.TexW = bw;
+        cs.TexH = bh;
+        return cs;
+    }
+
+    private void ReleaseBlurSlots() {
+        if (this.blurSlots == null) { return; }
+        foreach (GuiGlBlurSlot cs in this.blurSlots.Values) {
+            if (cs == null) { continue; }
+            if (cs.Fbo != 0U) { GuiGlBindings.DeleteFramebuffer(cs.Fbo); cs.Fbo = 0U; }
+            if (cs.Tex != 0U) { GuiGlBindings.DeleteTexture(cs.Tex); cs.Tex = 0U; }
+        }
+        this.blurSlots.Clear();
+    }
+
     public void Blur(
         GuiSurface surface,
         int x,
@@ -600,15 +663,48 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
             return;
         }
         if (t.CpuAhead) { this.context.SyncFromCpu(surface); }
+        if (!surface.ClipHits(x, y, x + w, y + h)) { return; }
 
         int pad = radius * 2;
         int sx0 = x - pad < 0 ? 0 : x - pad;
         int sy0 = y - pad < 0 ? 0 : y - pad;
         int sx1 = x + w + pad > t.Width ? t.Width : x + w + pad;
         int sy1 = y + h + pad > t.Height ? t.Height : y + h + pad;
+        if (sx1 - sx0 <= 0 || sy1 - sy0 <= 0) { return; }
+
+        bool useCache = slot >= 0 && slot < 64;
+        bool covers = surface.ClipCovers(x < 0 ? 0 : x, y < 0 ? 0 : y,
+            x + w > t.Width ? t.Width : x + w, y + h > t.Height ? t.Height : y + h);
+        GuiGlBlurSlot cs = null;
+        if (useCache && this.blurSlots != null) { this.blurSlots.TryGetValue(slot, out cs); }
+        bool geomOk = cs != null && cs.Valid && cs.Tex != 0U && cs.SurfaceId == surface.Id && cs.TargetGen == t.ColorTex
+            && cs.X == x && cs.Y == y && cs.W == w && cs.H == h && cs.Radius == radius
+            && cs.Sx0 == sx0 && cs.Sy0 == sy0 && cs.Sx1 == sx1 && cs.Sy1 == sy1;
+        if (geomOk && dirty == 0) {
+            this.BlurCacheHits = this.BlurCacheHits + 1;
+            float hu0 = (float)(x - sx0) / (float)(sx1 - sx0);
+            float hu1 = (float)(x + w - sx0) / (float)(sx1 - sx0);
+            float hv0 = (float)(sy1 - (y + h)) / (float)(sy1 - sy0);
+            float hv1 = (float)(sy1 - y) / (float)(sy1 - sy0);
+            this.CompositeBlurred(surface, t, cs.Tex, x, y, w, h, hu0, hv0, hu1, hv1, cornerRadius, cornerMask);
+            return;
+        }
+        if (!covers) {
+            // 只算裁剪内实际要合成的那部分：源区 = (区域 ∩ 裁剪) 外扩 pad，再夹回整块源区。
+            int cx0 = surface.ClipX0 > x ? surface.ClipX0 : x;
+            int cy0 = surface.ClipY0 > y ? surface.ClipY0 : y;
+            int cx1 = surface.ClipX1 < x + w ? surface.ClipX1 : x + w;
+            int cy1 = surface.ClipY1 < y + h ? surface.ClipY1 : y + h;
+            if (cx0 - pad > sx0) { sx0 = cx0 - pad; }
+            if (cy0 - pad > sy0) { sy0 = cy0 - pad; }
+            if (cx1 + pad < sx1) { sx1 = cx1 + pad; }
+            if (cy1 + pad < sy1) { sy1 = cy1 + pad; }
+            if (sx1 - sx0 <= 0 || sy1 - sy0 <= 0) { return; }
+            GuiGlBackend.BlurPartialMisses = GuiGlBackend.BlurPartialMisses + 1;
+            if (cs != null) { cs.Valid = false; }
+        }
         int sw = sx1 - sx0;
         int sh = sy1 - sy0;
-        if (sw <= 0 || sh <= 0) { return; }
 
         int bw = (sw + 1) / 2;
         int bh = (sh + 1) / 2;
@@ -619,6 +715,7 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
             this.cpuFallback.Blur(surface, x, y, w, h, radius, slot, dirty, cornerRadius, cornerMask);
             return;
         }
+        this.BlurPassRuns = this.BlurPassRuns + 1;
 
         GuiGlBindings.Disable(GuiGlBindings.GlScissorTest);
         GuiGlBindings.Disable(GuiGlBindings.GlBlend);
@@ -662,18 +759,45 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
             cur = nxt;
         }
 
-        // Composite blurred region back onto target FBO with SDF rounded corners & clip
         float cu0 = ((float)(x - sx0) / (float)sw) * maxU;
         float cu1 = ((float)(x + w - sx0) / (float)sw) * maxU;
         float cv0 = ((float)(sy1 - (y + h)) / (float)sh) * maxV;
         float cv1 = ((float)(sy1 - y) / (float)sh) * maxV;
+        uint compTex = this.blurTex[cur];
+        if (useCache && covers) {
+            GuiGlBlurSlot dst = this.EnsureBlurSlotTexture(slot, bw, bh);
+            if (dst != null) {
+                GuiGlBindings.BindFramebuffer(GuiGlBindings.GlReadFramebuffer, this.blurFbo[cur]);
+                GuiGlBindings.BindFramebuffer(GuiGlBindings.GlDrawFramebuffer, dst.Fbo);
+                GuiGlBindings.BlitFramebuffer(0, 0, bw, bh, 0, 0, bw, bh,
+                    GuiGlBindings.GlColorBufferBit, (uint)GuiGlBindings.GlNearest);
+                dst.Valid = true;
+                dst.SurfaceId = surface.Id;
+                dst.TargetGen = t.ColorTex;
+                dst.X = x; dst.Y = y; dst.W = w; dst.H = h; dst.Radius = radius;
+                dst.Sx0 = sx0; dst.Sy0 = sy0; dst.Sx1 = sx1; dst.Sy1 = sy1;
+                compTex = dst.Tex;
+                cu0 = (float)(x - sx0) / (float)sw;
+                cu1 = (float)(x + w - sx0) / (float)sw;
+                cv0 = (float)(sy1 - (y + h)) / (float)sh;
+                cv1 = (float)(sy1 - y) / (float)sh;
+            }
+        }
+        this.CompositeBlurred(surface, t, compTex, x, y, w, h, cu0, cv0, cu1, cv1, cornerRadius, cornerMask);
+    }
 
+    // Composite blurred region back onto target FBO with SDF rounded corners & clip
+    private void CompositeBlurred(GuiSurface surface, GuiGlSurfaceTarget t, uint tex, int x, int y, int w, int h,
+                                  float cu0, float cv0, float cu1, float cv1, int cornerRadius, int cornerMask) {
+        GuiGlBindings.Disable(GuiGlBindings.GlScissorTest);
+        GuiGlBindings.BindVertexArray(this.blurVao);
+        GuiGlBindings.ActiveTexture(GuiGlBindings.GlTexture0);
         GuiGlBindings.BindFramebuffer(GuiGlBindings.GlFramebuffer, t.Fbo);
         GuiGlBindings.Viewport(0, 0, t.Width, t.Height);
         GuiGlBindings.Enable(GuiGlBindings.GlBlend);
         GuiGlBindings.BlendFunc(GuiGlBindings.GlSrcAlpha, GuiGlBindings.GlOneMinusSrcAlpha);
         GuiGlBindings.UseProgram(this.progBlurComp);
-        GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, this.blurTex[cur]);
+        GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, tex);
         GuiGlBindings.Uniform1i(this.uBcompTex, 0);
         GuiGlBindings.Uniform2f(this.uBcompVp, (float)t.Width, (float)t.Height);
         GuiGlBindings.Uniform4f(this.uBcompRect, (float)x, (float)y, (float)w, (float)h);
@@ -688,6 +812,7 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
 
         this.batcher.InvalidateState();
         t.MarkDirty(x, y, x + w, y + h);
+        t.NoteGpuWrite(x, y, x + w, y + h);
         t.GpuAhead = true;
         surface.Painted = true;
     }
@@ -975,6 +1100,7 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
         );
         this.batcher.InvalidateState();
         dstT.MarkDirty(dx, dy, dx + cw, dy + ch);
+        dstT.NoteGpuWrite(dx, dy, dx + cw, dy + ch);
         dstT.GpuAhead = true;
         dstT.OpaqueDst = false;
         dst.Painted = true;
@@ -1167,7 +1293,7 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
         if (!this.context.PresentBegin(nativeWindow, t.Width, t.Height)) { return false; }
         GuiGlBindings.Disable(GuiGlBindings.GlScissorTest);
         GuiGlBindings.BindFramebuffer(GuiGlBindings.GlReadFramebuffer, t.Fbo);
-        GuiGlBindings.BindFramebuffer(GuiGlBindings.GlDrawFramebuffer, 0U);
+        GuiGlBindings.BindFramebuffer(GuiGlBindings.GlDrawFramebuffer, this.context.PresentFramebuffer(nativeWindow));
         GuiGlBindings.BlitFramebuffer(
             0, 0, t.Width, t.Height, 0, 0, t.Width, t.Height,
             GuiGlBindings.GlColorBufferBit, (uint)GuiGlBindings.GlNearest
@@ -1291,6 +1417,7 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
         InvokeCleanupHooks(-1);
 
         if (this.IsGpuActive) {
+            this.ReleaseBlurSlots();
             if (this.blurVao != 0U) { GuiGlBindings.DeleteVertexArray(this.blurVao); this.blurVao = 0U; }
             for (int i = 0; i < 2; i = i + 1) {
                 if (this.blurFbo[i] != 0U) { GuiGlBindings.DeleteFramebuffer(this.blurFbo[i]); this.blurFbo[i] = 0U; }
@@ -1302,4 +1429,23 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
         this.context.Dispose();
         this.disposed = true;
     }
+}
+
+internal class GuiGlBlurSlot {
+    public uint Tex;
+    public uint Fbo;
+    public int TexW;
+    public int TexH;
+    public bool Valid;
+    public int SurfaceId;
+    public uint TargetGen;
+    public int X;
+    public int Y;
+    public int W;
+    public int H;
+    public int Radius;
+    public int Sx0;
+    public int Sy0;
+    public int Sx1;
+    public int Sy1;
 }
