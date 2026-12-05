@@ -9,9 +9,9 @@
   `src/ide_zan/src/IdeForm.html @build/ide_files.rsp`，即可在命令行无头驱动
   IDE 内部任何静态方法（CreateProjectT / WizTemplates 这类），不必起窗口；
   ide_files.rsp 已含 packages/Zan.Gui 源码，改 Gui 包组件同样被这把编译覆盖。
-- **链接集照抄 scripts/build_ide.ps1**：`--no-arc-guard --no-check-leaks
-  --libpath build --link-lib zan_gui_ide_gnu --link-input build/embed_gen.o`
-  + ws2_32/mswsock/psapi/advapi32/dwmapi/gdi32/imm32/ole32/user32/rpcrt4；
+- **链接集**：`src/ide_zan` 与 `scripts/build_ide.ps1` 已于 4aecc9994 删除，
+  GUI 是纯 Zan 包，不再有 `zan_gui*` 链接库要 `--link-lib`；同类宿主应用的
+  探针只需 `--auto-stdlib`（必要时 `--no-arc-guard --no-check-leaks`）。
   探针不要 `--subsystem windows`——console 子系统才吃得到 println 断言输出。
 - **夹具走真文件，断言读回盘上字节**：给 CreateProjectT 这类有文件副作用的
   函数喂 _scratch 下的真模板目录（template.manifest + src/），事后把脚手架
