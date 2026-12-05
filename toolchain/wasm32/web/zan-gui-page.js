@@ -1,5 +1,7 @@
 // zan-gui-page.js — page (main thread) side of the Zan wasm32 GUI host.
 //
+//   build/zanc2 app.zan --auto-stdlib --target wasm32 -o app.wasm   (pure-Zan compiler; not Stage0 build/zanc)
+//
 //   import { startZanGui } from './zan-gui-page.js';
 //   const app = await startZanGui({ canvas, wasm: 'app.wasm' });
 //

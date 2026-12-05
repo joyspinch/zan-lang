@@ -2,7 +2,9 @@
 // tests/wasm32/gui_present_smoke.zan in a Node worker_thread through the real worker
 // runtime and the real page-side ZanGuiHost, with a stub canvas and a setTimeout rAF.
 //
-//   node tests/wasm32/gui_present_smoke.mjs <smoke.wasm>
+//   build/zanc2 tests/wasm32/gui_present_smoke.zan --auto-stdlib --target wasm32 -o smoke.wasm
+//   node tests/wasm32/gui_present_smoke.mjs smoke.wasm
+// (registered as ctest case_zanc2_wasm32_gui_present_smoke)
 //
 // Checks: first frame presents full-surface RGBA at the seeded size; a resize re-presents at
 // the new size; a key reaches the program through the shared ring; a focus record changes
