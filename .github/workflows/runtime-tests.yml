@@ -1,9 +1,15 @@
 name: runtime-tests
 
-# Cross-platform tests for the async runtime (rt_sched + rt_io).
-# These build only the standalone C runtime + test suite -- no LLVM, no
-# compiler -- so they run in seconds on every hosted runner and give real
-# execution coverage on Linux (epoll), Windows (IOCP) and macOS (kqueue).
+# Cross-platform tests for the production runtime. The runtime is pure Zan
+# (src/runtime/**/*.zan): CMake compiles it into zanrt_*.o objects with
+# `zanc -c`, and the C contract/stress harnesses in tests/runtime/*.c link
+# against those objects (ZAN_PURE_ZAN_CTEST_LINK). So the job builds zanc,
+# then exactly the runtime test executables, then runs the `runtime_*` ctest
+# cases: real execution coverage of kqueue (macOS), epoll (Linux) and IOCP
+# (Windows) through the same objects zanc links into user programs.
+#
+# The frozen Stage0 archive (src/runtime_c/) is not built here; the bounded
+# multiworker sanitizer soak below is the one job that still drives it.
 
 on:
   push:
@@ -30,38 +36,97 @@ jobs:
   runtime-tests:
     name: runtime-tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      # -D_GNU_SOURCE: accept4 (rt_io.c) lives on glibc's __USE_GNU tier, which
-      # even the default gnu dialect does not expose; gcc14+/clang16+ turn the
-      # implicit declaration into a hard error (same reason CMake carries
-      # ZAN_RT_OBJ_DEFS and the GUI step below already sets it).
-      # rt_timer.c 随行：A52-8 起 rt_sched/rt_io/rt_mem/rt_sync 经
-      # host_oom.h 调 zan_rt_fatal，其定义在 rt_timer.c（zanc 原生链接无条件
-      # 注入 zanrt_timer，这里的裸 cc 子集得自己带上）。
-      - name: Build & run (POSIX)
-        if: runner.os != 'Windows'
-        run: |
-          cc -O2 -Wall -Wextra -D_GNU_SOURCE -I. \
-            tests/runtime/rt_io_addr_test.c src/runtime/rt_io.c \
-            src/runtime/rt_co.c src/runtime/rt_crash.c src/runtime/rt_timer.c \
-            -o rt_io_addr_test -lpthread
-          ./rt_io_addr_test
+      - name: Install LLVM (Linux)
+        if: runner.os == 'Linux'
+        uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2
+        with:
+          version: "17.0"
+          cached: true
 
-      - name: Build & run (Windows / MinGW)
-        if: runner.os == 'Windows'
-        shell: cmd
+      - name: Set LLVM_DIR (Linux)
+        if: runner.os == 'Linux'
         run: |
-          gcc -O2 -Wall -Wextra -I. tests\runtime\rt_io_addr_test.c src\runtime\rt_io.c src\runtime\rt_co.c src\runtime\rt_crash.c src\runtime\rt_timer.c -o rt_io_addr_test.exe -lws2_32 -lmswsock
-          rt_io_addr_test.exe
+          echo "LLVM_DIR=$LLVM_PATH/lib/cmake/llvm" >> "$GITHUB_ENV"
+          sudo apt-get install -y ninja-build
+
+      - name: Install LLVM (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm@17 ninja
+          echo "LLVM_DIR=$(brew --prefix llvm@17)/lib/cmake/llvm" >> "$GITHUB_ENV"
+
+      - name: Configure
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLVM_DIR="$LLVM_DIR" -DZAN_BUILD_GUI_TESTS=OFF
+
+      - name: Build zanc + runtime test executables
+        run: |
+          cmake --build build --target zanc
+          targets=$(ninja -C build -t targets all \
+            | grep -oE '^((zanrt|zan_rt)_[a-z0-9_]+_test|zan_embed_string_abi_test)' | sort -u)
+          echo "runtime test targets:" $targets
+          cmake --build build --target $targets
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -j "$(getconf _NPROCESSORS_ONLN)" -R '^runtime_'
+
+  # Windows: MSYS2 ships LLVM (with its CMake package), clang and lld. The C
+  # harnesses must be built by clang: ZAN_PURE_ZAN_CTEST_LINK only links them
+  # against the pure-Zan zanrt_* objects on Windows when the C compiler is
+  # Clang (otherwise CMake falls back to the frozen src/runtime_c sources).
+  runtime-tests-windows:
+    name: runtime-tests (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-llvm
+            mingw-w64-x86_64-clang
+            mingw-w64-x86_64-lld
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-python
+
+      - name: Configure
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DLLVM_DIR="/mingw64/lib/cmake/llvm" -DZAN_BUILD_GUI_TESTS=OFF
+
+      - name: Build zanc + runtime test executables
+        run: |
+          cmake --build build --target zanc
+          targets=$(ninja -C build -t targets all \
+            | grep -oE '^((zanrt|zan_rt)_[a-z0-9_]+_test|zan_embed_string_abi_test)' | sort -u)
+          echo "runtime test targets:" $targets
+          cmake --build build --target $targets
+
+      - name: Test
+        # zanc 找 MinGW 系统库默认看 <zanc 目录>\mingw\lib（发布包自带）；CI 用
+        # MSYS2 的 MinGW，经 ZAN_LIB_PATH（; 分隔、Windows 路径）指过去。
+        run: |
+          export ZAN_LIB_PATH="$(cygpath -m /mingw64/lib);$(cygpath -m /mingw64/x86_64-w64-mingw32/lib);$(cygpath -m "$(dirname "$(gcc -print-libgcc-file-name)")")"
+          ctest --test-dir build --output-on-failure -j "$(nproc)" -R '^runtime_'
 
   # Separate instrumented executions of the real multiworker driver. Any
   # sanitizer finding or watchdog timeout fails the job; no suppressions.
+  # run_multiworker_soak.sh builds the harness with plain cc so ASan/TSan can
+  # instrument the reactor itself; zanc-emitted objects carry no sanitizer
+  # instrumentation, so this is the one job that compiles src/runtime_c.
   runtime-multiworker:
     name: runtime-multiworker (${{ matrix.sanitizer }})
     runs-on: ubuntu-latest
@@ -78,64 +143,3 @@ jobs:
           SANITIZER: ${{ matrix.sanitizer }}
           CC: gcc
         run: bash tests/runtime/run_multiworker_soak.sh "$SOAK_MODE" "$SANITIZER"
-
-  # Same runtime suite under AddressSanitizer + UndefinedBehaviorSanitizer on
-  # Linux. Catches memory errors (use-after-free, OOB, leaks) and UB in the
-  # reactor that plain execution silently tolerates.
-  runtime-sanitizers:
-    name: runtime-sanitizers (asan+ubsan)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Build & run with ASan + UBSan (rt_io, rt_co)
-        run: |
-          cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -Wall -Wextra -D_GNU_SOURCE -I. \
-            tests/runtime/rt_io_addr_test.c src/runtime/rt_io.c \
-            src/runtime/rt_co.c src/runtime/rt_crash.c src/runtime/rt_timer.c \
-            -o rt_io_addr_san -lpthread
-          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 ./rt_io_addr_san
-
-      # The three modules below were outside sanitizer coverage. Each is built
-      # from the test program CMake already registers for it, rather than by
-      # adding sources to rt_test.c -- that harness has no cases for them, so
-      # linking it against them would have compiled the code without ever
-      # running it.
-      - name: Build & run with ASan + UBSan (rt_sync, rt_file)
-        run: |
-          cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -Wall -Wextra -D_GNU_SOURCE -I. \
-            tests/runtime/rt_sync_test.c src/runtime/rt_sync.c \
-            src/runtime/rt_file.c src/runtime/rt_timer.c \
-            -o rt_sync_san -lpthread -lrt
-          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 ./rt_sync_san
-
-      - name: Build & run with ASan + UBSan (rt_timer)
-        run: |
-          cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -Wall -Wextra -D_GNU_SOURCE -I. -DZAN_IO_STACKLESS_ONLY \
-            tests/runtime/rt_sigpipe_test.c src/runtime/rt_io.c \
-            src/runtime/rt_co.c src/runtime/rt_timer.c \
-            -o rt_timer_san -lpthread
-          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 ./rt_timer_san
-
-      # rt_mem gets UBSan but NOT ASan, deliberately. It is linked with
-      # `ld --wrap=malloc,free,calloc,realloc` and calls `__real_malloc`, so
-      # under ASan the wrap and ASan's own allocator interceptors would both
-      # claim the same symbols -- and ASan cannot see slab blocks anyway, since
-      # a freed block stays mapped on a free list. UBSan needs no interception
-      # and is what pays off here: the allocator is a mass of atomics, pointer
-      # arithmetic and alignment masking.
-      - name: Build & run with UBSan (rt_mem)
-        run: |
-          for t in dblfree remote; do
-            cc -O1 -g -fsanitize=undefined -fno-sanitize-recover=all \
-              -Wall -Wextra -D_GNU_SOURCE -I. \
-              tests/runtime/rt_mem_${t}_test.c src/runtime/rt_mem.c \
-              src/runtime/rt_timer.c \
-              -o rt_mem_${t}_san -lpthread \
-              -Wl,--wrap=malloc -Wl,--wrap=free \
-              -Wl,--wrap=calloc -Wl,--wrap=realloc
-            UBSAN_OPTIONS=print_stacktrace=1 ./rt_mem_${t}_san
-          done
