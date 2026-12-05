@@ -12,6 +12,8 @@
 #         [-DTARGET=<cross target name>]
 #         [-DCONSUMER=<consumer.zan> -DEXPECTED=<expected.out>]   (dll mode)
 #         [-DSTDLIB_STAMP=<stamp>]
+#         [-DZANC_ARGS=<extra;flags>]           (e.g. --emit-lib)
+#         [-DNM=<nm> -DEXPORTS=<sym;...> -DNOT_EXPORTS=<sym;...>]
 #         -P run_emit_lib.cmake
 #
 # The consumer round-trip (dll mode) compiles a program that links the library
@@ -51,7 +53,7 @@ if(NOT _current OR ZAN_REQUIRE_CROSS_RUNTIME)
   if(TARGET)
     list(APPEND _args --target ${TARGET})
   endif()
-  list(APPEND _args -o ${OUT})
+  list(APPEND _args -o ${OUT} ${ZANC_ARGS})
   execute_process(
     COMMAND ${_args}
     RESULT_VARIABLE compile_rc
@@ -96,6 +98,33 @@ elseif(MODE STREQUAL "static")
   endif()
 else()
   message(FATAL_ERROR "run_emit_lib.cmake: unknown MODE '${MODE}'")
+endif()
+
+
+# ---- export table (so/dylib): names a C caller links against ----
+# A shared library that links but exports nothing is the failure this guards: the
+# public static methods must be defined global symbols, the non-public ones must not.
+if(NM AND (EXPORTS OR NOT_EXPORTS))
+  if(MODE STREQUAL "dylib")
+    set(_nm_args -gU)
+  else()
+    set(_nm_args -D --defined-only)
+  endif()
+  execute_process(COMMAND ${NM} ${_nm_args} ${OUT}
+    RESULT_VARIABLE nm_rc OUTPUT_VARIABLE nm_out ERROR_VARIABLE nm_err)
+  if(NOT nm_rc EQUAL 0)
+    message(FATAL_ERROR "${NM} failed on ${OUT} (rc=${nm_rc})\n${nm_err}")
+  endif()
+  foreach(_sym IN LISTS EXPORTS)
+    if(NOT nm_out MATCHES "[ \t]_?${_sym}\n")
+      message(FATAL_ERROR "${OUT} does not export ${_sym}\n--- exported ---\n${nm_out}")
+    endif()
+  endforeach()
+  foreach(_sym IN LISTS NOT_EXPORTS)
+    if(nm_out MATCHES "[ \t]_?${_sym}\n")
+      message(FATAL_ERROR "${OUT} exports non-public ${_sym}")
+    endif()
+  endforeach()
 endif()
 
 

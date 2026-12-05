@@ -5571,6 +5571,30 @@ add_test(NAME emit_lib_macos_dylib
     -P ${CMAKE_SOURCE_DIR}/tests/run_emit_lib.cmake)
 set_tests_properties(emit_lib_macos_dylib PROPERTIES TIMEOUT 120)
 
+# zanc2 --emit-lib on the host: the shared library links its split runtime archives and
+# exports the user's public static methods as Type_Method (EmitLib_Add), not the private ones.
+if((APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux") AND CMAKE_NM)
+  if(APPLE)
+    set(_emitlib_host_ext dylib)
+  else()
+    set(_emitlib_host_ext so)
+  endif()
+  add_test(NAME emit_lib_zanc2_host_exports
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+      -DSRC=${_emitlib_src}
+      -DOUT=${CMAKE_BINARY_DIR}/cases/emitlib_zanc2.${_emitlib_host_ext}
+      -DMODE=${_emitlib_host_ext}
+      -DZANC_ARGS=--emit-lib
+      -DNM=${CMAKE_NM}
+      -DEXPORTS=EmitLib_Add
+      -DNOT_EXPORTS=EmitLib_Mul
+      -DSTDLIB_STAMP=${_stdlib_stamp}
+      -P ${CMAKE_SOURCE_DIR}/tests/run_emit_lib.cmake)
+  set_tests_properties(emit_lib_zanc2_host_exports PROPERTIES TIMEOUT 300
+    LABELS "full;standard")
+endif()
+
 
 # Publish liveness exercises both unsharded and sharded package builds.
 add_test(NAME compiler_driver_liveness

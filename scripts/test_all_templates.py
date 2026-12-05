@@ -19,6 +19,7 @@ library to link and no separate HTML code generator step.
   python3 scripts/test_all_templates.py                    # all templates
   python3 scripts/test_all_templates.py --filter 'gui/*'   # glob subset
   python3 scripts/test_all_templates.py --dry-run          # list commands only
+  python3 scripts/test_all_templates.py --zanc build/zanc2 # pick the compiler
 
 Scratch output goes to build/test_all_templates/<category>_<name>/.
 """
@@ -41,7 +42,7 @@ if not sys.platform.startswith("darwin"):
         res = subprocess.run([pwsh, "-File", ps1] + sys.argv[1:])
         sys.exit(res.returncode)
 
-ZANC = os.path.join(ROOT, "build", "zanc")
+ZANC = os.path.join(ROOT, "build", "zanc2")
 ZAN_MVC = os.path.join(ROOT, "build", "zan-mvc")
 WORK = os.path.join(ROOT, "build", "test_all_templates")
 NAME = "TplProbe"
@@ -116,11 +117,14 @@ def build_command(proj_text, out_dir):
 
 
 def main():
+    global ZANC
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[1])
     ap.add_argument("--filter", default="", help="glob on <category>/<name>, e.g. 'gui/*'")
     ap.add_argument("--dry-run", action="store_true", help="scaffold and print commands only")
     ap.add_argument("--timeout", type=int, default=600, help="seconds per compile")
+    ap.add_argument("--zanc", default=ZANC, help="compiler to build with (default: build/zanc2)")
     opts = ap.parse_args()
+    ZANC = os.path.abspath(opts.zanc)
 
     if not os.path.exists(ZANC):
         print(f"Error: {ZANC} not found (build zanc first)")

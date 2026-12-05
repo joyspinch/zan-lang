@@ -35,6 +35,7 @@ internal class FuncDeclInfo {
 // In-process MIR -> LLVM IR -> Native Object File backend built exclusively on Zan.Compiler.Llvm.
 public partial class MirCodegen {
     private MirModule mir;
+    private Dictionary<int, string> libExports;
     private CodegenOptions opts;
     private DiagEngine diag;
 
@@ -598,6 +599,7 @@ public partial class MirCodegen {
                 if (fnVal == 0) {
                     fnVal = this.mod.AddFunction(mangled, fnTy);
                     this.mod.SetLinkage(fnVal, this.DefinitionLinkage(fn, isStubbedExtern, rtFlags));
+                    if (this.isWindowsTarget && this.opts.EmitLib && this.IsLibExport(fn)) { this.mod.SetDllExport(fnVal); }
                     if (isStubbedExtern) {
                         nint stubBb = this.mod.AppendBasicBlock(fnVal, "stub.entry");
                         this.builder.PositionAtEnd(stubBb);
@@ -672,7 +674,56 @@ public partial class MirCodegen {
         return res;
     }
 
+    /// --emit-lib export table: FuncId -> C symbol (Type_Method) for the public static methods
+    /// of the user's non-generic classes/structs (see CodegenOptions.LibExportSources).
+    /// Built once; a name already taken (an overload, or the same type name in two
+    /// namespaces) keeps the first definition.
+    private Dictionary<int, string> LibExportNames() {
+        if (this.libExports != null) { return this.libExports; }
+        this.libExports = new Dictionary<int, string>();
+        if (this.opts == null || this.opts.LibExportSources == null || this.opts.LibExportSources.Count == 0 ||
+            this.opts.SourceMap == null || this.mir.Symbols == null || this.mir.Arena == null || this.mir.Interner == null) {
+            return this.libExports;
+        }
+        HashSet<string> sources = new HashSet<string>();
+        for (int i = 0; i < this.opts.LibExportSources.Count; i = i + 1) {
+            sources.Add(Path.GetFullPath(this.opts.LibExportSources[i]));
+        }
+        HashSet<int> files = new HashSet<int>();
+        for (int i = 0; i < this.opts.SourceMap.FileCount(); i = i + 1) {
+            SourceFile sf = this.opts.SourceMap.GetFile(i);
+            if (sf != null && sources.Contains(Path.GetFullPath(sf.Path))) { files.Add(i); }
+        }
+        HashSet<string> taken = new HashSet<string>();
+        for (int f = 0; f < this.mir.Funcs.Count; f = f + 1) {
+            MirFunc fn = this.mir.Funcs[f];
+            if (fn == null || fn.IsExtern || fn.IsClosure || fn.IsSpecialized || fn.IsEntry ||
+                fn.ExternSymbolId > 0 || fn.Blocks.Count == 0 || fn.SymId <= 0) {
+                continue;
+            }
+            Symbol s = this.mir.Symbols.GetSymbol(fn.SymId);
+            if (!s.IsValid() || s.Kind != SymbolKind.Method || s.AstNodeId < 0 || s.TypeParamLen > 0 ||
+                (s.Flags & AstFlags.Public()) == 0 || (s.Flags & AstFlags.Static()) == 0 || s.ParentSymId <= 0) {
+                continue;
+            }
+            Symbol owner = this.mir.Symbols.GetSymbol(s.ParentSymId);
+            if (!owner.IsValid() || (owner.Kind != SymbolKind.Class && owner.Kind != SymbolKind.Struct) ||
+                owner.TypeParamLen > 0) {
+                continue;
+            }
+            if (!files.Contains(this.mir.Arena.GetNode(s.AstNodeId).Span.FileId)) { continue; }
+            string name = this.mir.Interner.Get(owner.NameId) + "_" + this.mir.Interner.Get(s.NameId);
+            if (taken.Add(name)) { this.libExports[fn.FuncId] = name; }
+        }
+        return this.libExports;
+    }
+
+    private bool IsLibExport(MirFunc fn) {
+        return fn != null && this.LibExportNames().ContainsKey(fn.FuncId);
+    }
+
     private int DefinitionLinkage(MirFunc fn, bool isStubbedExtern, int rtFlags) {
+        if (this.IsLibExport(fn)) { return LlvmLinkage.External; }
         bool isExportAttr = false;
         bool isWeakExport = false;
         if (fn.SymId > 0 && this.mir.Symbols != null) {
@@ -716,6 +767,8 @@ public partial class MirCodegen {
     }
 
     private string ComputeMangledName(MirFunc fn) {
+        string libName = null;
+        if (this.LibExportNames().TryGetValue(fn.FuncId, out libName)) { return libName; }
         if (fn.ExternSymbolId > 0 && this.mir.Interner != null) {
             string ext = this.mir.Interner.Get(fn.ExternSymbolId);
             if (ext.Length > 0) {
