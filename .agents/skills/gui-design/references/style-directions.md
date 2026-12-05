@@ -6,17 +6,17 @@
 ## 用法
 
 1. **选卡**:按下面的选型三问挑一张最贴近题材的;先对照 `references/skin-materials.md`
-   的 16 套内置皮肤目录,已有贴近风格直接复用或作基线——所有卡都是可粘贴的起点,不是标准答案。
+   的内置结构皮肤目录与色系预设,已有贴近风格直接复用或叠加色系(`App.SetPalette`)作基线——所有卡都是可粘贴的起点,不是标准答案。
 2. **落地**:皮肤包 = 一个目录一个 `skin.css`(以 `:root` 令牌为主,按需补少量受限选择器规则),零业务代码。
    两条路:
    - 随应用发布(推荐给用户):在应用工程根放 `skins/<风格名>/skin.css`
      (应用自带皮肤优先于内置皮肤,按 `Skin.zan` 的 Roots 顺序)。
    - 作为 Zan 内置皮肤贡献(在 zan-lang 仓库内):需四处同步——新建
      `packages/Zan.Gui/skins/<风格名>/skin.css`、登记到
-     `packages/Zan.Gui/src/Gui/Styling/Skin.zan`(`BuiltInNames`)与
+     `packages/Zan.Gui/src/Gui/Core/Styling/Skin.zan`(`BuiltInNames`)与
      `packages/Zan.Gui/zan.pkg`(`baseline=`),并补齐契约/抽屉像素测试(详见 `skin-materials.md` §8)。
 3. **验收**:每张卡末尾 2-3 条 + SKILL.md 自查 + `composed.Lint() == 0`;在 zan-lang 仓库内
-   用 gallery 深链 `./gui_gallery <组件名> <皮肤名>` 或 16 皮肤样板逐张肉眼验收。
+   用 gallery 深链 `./gui_gallery <组件名> <皮肤名>` 或内置皮肤样板逐张肉眼验收。
 
 ## 选型三问(决定风格方向前先回答)
 
@@ -52,7 +52,7 @@
 | 场景类别 | 推荐风格基线 | 密度与留白 | 边界与投影策略 | 动效克制度 |
 |---|---|---|---|---|
 | **高密度工程/效率台**<br>IDE、调试器、节点编辑 | `obsidian` / `graphite` / `porcelain` | 紧凑/标准档（`padding-small/medium`）；信息紧凑但块间留呼吸 | 明度阶梯 + 1px 淡边界或极细白光棱；仅浮层带阴影，列表行零阴影 | 高频工具栏与表格行**零位移/零弹跳**；仅开关与折叠保留 `--anim-fast` |
-| **常规业务与配置应用**<br>表单、管理后台、阅读工具 | `porcelain` / `paper` / `sage` / `clay` | 标准/舒适档；标签列等宽、长正文限制行宽 | 卡片轻 Contact+Ambient 影；主从结构用底色阶梯代替框套框 | 按钮按压微缩 + 表单校验淡入；不堆砌装饰循环动画 |
+| **常规业务与配置应用**<br>表单、管理后台、阅读工具 | `porcelain` / `linen` / `clay`（可叠 `sage`/`amber` 色系） | 标准/舒适档；标签列等宽、长正文限制行宽 | 卡片轻 Contact+Ambient 影（`linen` 走零阴影纸墨）；主从结构用底色阶梯代替框套框 | 按钮按压微缩 + 表单校验淡入；不堆砌装饰循环动画 |
 | **展示/消费端精致外壳**<br>启动器、控制中心、创作台 | `liquid` / `frosted` / `aurora` / `luxe` | 舒适档；全屏明确 1 处大标题或核心视口锚点 | 开 `--glass: 1`/`-zan-sheen` 双沿折光棱，抽屉与弹层保持实底高对比 | 抽屉/弹层走 `--anim-medium spring-smooth` 入场、`--anim-fast` 退场 |
 | **实时图形游戏 UI / HUD**<br>配合 `game-dev` 落地 | 游戏专属 `skin.css` + 素材 | 边缘贴靠紧凑，中心场景完全让位 | 材质剪影与游戏画风统一，禁止直接交付默认桌面灰白表单风 | 仅给交互确认与数值反馈加干脆弹簧节奏，不抢帧率预算 |
 
@@ -147,7 +147,7 @@
 宣纸底 + 朱砂 + 黛青,大留白多分隔线。文化/茶饮/中式品牌。
 
 ```css
-/* 参考内置皮肤: paper / terracotta */
+/* 参考内置结构: linen + amber 色系 */
 --dark: 0; --base: light;
 --primary: #b03a2e; --primary-hover: #c1483c; --primary-pressed: #8f2e24;
 --info: #34557a; --success: #4a7c59; --warning: #c98a1b; --error: #b03a2e;
@@ -169,7 +169,7 @@
 灰阶 + 一点朱红,大留白,无阴影无动效。阅读/笔记/专注工具。
 
 ```css
-/* 参考内置皮肤: paper / sage —— 这张卡展示皮肤连间距档都能整体换 */
+/* 参考内置结构: linen + sage 色系 —— 这张卡展示皮肤连间距档都能整体换 */
 --dark: 0; --base: light;
 --primary: #c92a2a; --primary-hover: #d63c3c; --primary-pressed: #a81f1f;
 --text-primary: #1c1c1c; --text-secondary: #555555; --text-tertiary: #9a9a9a;

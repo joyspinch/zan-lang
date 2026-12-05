@@ -145,7 +145,7 @@ g.Add(new Card("卡片3"));
 gallery 支持深链直达任一演示页 + 指定皮肤/语言/玻璃:
 
 ```bash
-./gui_gallery Slider liquid zh          # 组件名 皮肤(16套之一) 语言
+./gui_gallery Slider liquid zh          # 组件名 皮肤(如 porcelain/obsidian/liquid) 语言
 ```
 
 构建与启动注意本机环境差异(Linux 的显示/依赖坑)。改完先过自查清单,

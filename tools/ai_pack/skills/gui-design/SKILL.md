@@ -13,7 +13,7 @@ description: Zan GUI（Zan.Gui 包）审美与排版规范——统一尺寸阶�
 |---|---|
 | 光学几何 / 排版降噪 / 弹簧微交互 / 空状态 | `references/aesthetic-craft.md` |
 | 选风格方向 / 13 张视觉配方卡 / 场景节奏 | `references/style-directions.md` |
-| 16 套内置皮肤 / 材质原语 / 两阶段级联红线 | `references/skin-materials.md` |
+| 11 套内置皮肤 / 正交色系 / 两阶段级联红线 | `references/skin-materials.md` |
 | 页面搭配模式与审美反模式 | `references/composition.md` |
 | 按截图严格还原界面 / 交互闭环基线 | `references/screenshot-restore.md` |
 | CSS 方言支持矩阵与解析坑 | `references/css-dialect.md` |
@@ -64,7 +64,7 @@ description: Zan GUI（Zan.Gui 包）审美与排版规范——统一尺寸阶�
    - 文档 Tab、Dock Tab、Ribbon Tab 激活态统一为“**亮面与内容区衔接 + 2px 主色指示线**”，未激活退回次级色；禁止同屏出现 3+ 种 Tab 样式、激活态反相变暗，或鼠标点击后残留硬焦点框。
 8. **Ribbon 与状态栏呼吸留白**：
    - Ribbon 大按钮与三行小按钮上下对齐，组内列宽有最小槽宽约束，组间用等高淡分隔线切分，单组跨度克制；
-   - `StatusBar` 默认高 `--height-medium`（28px），内部按钮自动带 `.statusbar-btn`、高 `--height-micro-small`（20px），上下保留 4px 呼吸空间，跨 16 套皮肤不被皮肤按钮规则覆盖。
+   - `StatusBar` 默认高 `--height-medium`（28px），内部按钮自动带 `.statusbar-btn`、高 `--height-micro-small`（20px），上下保留 4px 呼吸空间，跨内置皮肤不被皮肤按钮规则覆盖。
 9. **大纲树、空状态与表单排版克制**：
    - 树节点正文用 Regular（400），禁止全树加粗或单节点双图标挤排；计数/副文案用 `--text-tertiary`。
    - 同类行高严格一致（常规 28px / 紧凑 24px / 舒适 34px），Y 轴步进必含标准间隙，严禁 0px 挤压；行内右侧小操作按钮统一 22×22px 且左侧文本预留宽度并 `Ellipsis.Fit`，杜绝穿透重叠。
