@@ -8,66 +8,205 @@
 // component's own ceil(SampleWidth/8) x ceil(SampleHeight/8) block grid.
 
 using System;
+using System.Threading;
 
 namespace System.Drawing.Imaging.Codecs;
 
 internal static class JpegProgressive {
+    // The block decoders below keep the bit reader state in locals (refilled up
+    // to 57 bits per probe, the same stuffing / marker / zero-pad rules as
+    // JpegBitReader.FillBits) and address coefficients through raw pointers:
+    // cf points at the block's 64 zigzag-ordered shorts.
+
     // DC first pass: Huffman-coded difference, scaled by 2^Al.
-    private static bool DecodeDcFirst(JpegBitReader reader, JpegComponent comp, JpegHuffTable dcTbl, short[] coeffs, int off, int al) {
-        int t = reader.DecodeHuff(dcTbl);
-        if (t < 0 || t > 15) {
+    private static bool DcFirst(JpegBitReader rd, nint tab, nint pred, nint cf, int al) {
+        nint data = rd.DataPtr;
+        int pos = rd.Pos;
+        int lim = rd.HitMarker ? 0 : rd.End;
+        ulong buf = rd.BitBuf;
+        int cnt = rd.BitCount;
+        int zpb = rd.ZeroPadBits;
+        if (cnt < 32) {
+            while (cnt <= 56 && pos < lim) {
+                int b = NativeMemory.At<byte>(data, (long)pos) & 255;
+                if (b == 255) {
+                    break;
+                }
+                buf = (buf << 8) | (ulong)b;
+                cnt = cnt + 8;
+                pos = pos + 1;
+            }
+            if (cnt < 32) {
+                rd.Pos = pos;
+                rd.BitBuf = buf;
+                rd.BitCount = cnt;
+                rd.FillBits(57);
+                pos = rd.Pos;
+                buf = rd.BitBuf;
+                cnt = rd.BitCount;
+                zpb = rd.ZeroPadBits;
+                lim = rd.HitMarker ? 0 : rd.End;
+            }
+        }
+        int t = NativeMemory.At<int>(tab, (long)((int)(buf >> (cnt - 9)) & 511));
+        if (t == 0) {
+            t = JpegHuffTable.DecodeSlowPacked(tab, (int)(buf >> (cnt - 16)) & 65535);
+            if (t < 0) {
+                return false;
+            }
+        }
+        cnt = cnt - (t >> 8);
+        if (cnt < zpb) {
+            return false;
+        }
+        t = t & 255;
+        if (t > 15) {
             return false;
         }
         int diff = 0;
         if (t > 0) {
-            int raw = reader.ReadBits(t);
-            if (raw < 0) {
+            cnt = cnt - t;
+            if (cnt < zpb) {
                 return false;
             }
-            diff = JpegDecoderState.ExtendSign(raw, t);
+            int raw = (int)(buf >> cnt) & ((1 << t) - 1);
+            diff = raw < (1 << (t - 1)) ? raw - ((1 << t) - 1) : raw;
         }
-        comp.DcPred = comp.DcPred + diff;
-        coeffs[off] = (short)(comp.DcPred << al);
+        int p = NativeMemory.At<int>(pred, 0L) + diff;
+        NativeMemory.At<int>(pred, 0L) = p;
+        NativeMemory.At<short>(cf, 0L) = (short)(p << al);
+        rd.Pos = pos;
+        rd.BitBuf = buf;
+        rd.BitCount = cnt;
         return true;
     }
 
     // DC refinement: one raw correction bit per block.
-    private static bool DecodeDcRefine(JpegBitReader reader, short[] coeffs, int off, int al) {
-        int bit = reader.ReadBits(1);
-        if (bit < 0) {
+    private static bool DcRefine(JpegBitReader rd, nint cf, int al) {
+        nint data = rd.DataPtr;
+        int pos = rd.Pos;
+        int lim = rd.HitMarker ? 0 : rd.End;
+        ulong buf = rd.BitBuf;
+        int cnt = rd.BitCount;
+        int zpb = rd.ZeroPadBits;
+        if (cnt < 32) {
+            while (cnt <= 56 && pos < lim) {
+                int b = NativeMemory.At<byte>(data, (long)pos) & 255;
+                if (b == 255) {
+                    break;
+                }
+                buf = (buf << 8) | (ulong)b;
+                cnt = cnt + 8;
+                pos = pos + 1;
+            }
+            if (cnt < 32) {
+                rd.Pos = pos;
+                rd.BitBuf = buf;
+                rd.BitCount = cnt;
+                rd.FillBits(57);
+                pos = rd.Pos;
+                buf = rd.BitBuf;
+                cnt = rd.BitCount;
+                zpb = rd.ZeroPadBits;
+                lim = rd.HitMarker ? 0 : rd.End;
+            }
+        }
+        cnt = cnt - 1;
+        if (cnt < zpb) {
             return false;
         }
+        int bit = (int)(buf >> cnt) & ((1 << 1) - 1);
         if (bit != 0) {
-            coeffs[off] = (short)(coeffs[off] | (1 << al));
+            NativeMemory.At<short>(cf, 0L) = (short)(NativeMemory.At<short>(cf, 0L) | (1 << al));
         }
+        rd.Pos = pos;
+        rd.BitBuf = buf;
+        rd.BitCount = cnt;
         return true;
     }
 
     // AC first pass over zigzag band ss..se with EOB runs.
-    private static bool DecodeAcFirst(JpegDecoderState st, JpegBitReader reader, JpegHuffTable acTbl, short[] coeffs, int off, int ss, int se, int al) {
-        if (st.EobRun > 0) {
-            st.EobRun = st.EobRun - 1;
+    private static bool AcFirst(JpegBitReader rd, nint tab, nint cf, int ss, int se, int al, nint eob) {
+        int eobRun = NativeMemory.At<int>(eob, 0L);
+        if (eobRun > 0) {
+            NativeMemory.At<int>(eob, 0L) = eobRun - 1;
             return true;
         }
+        nint data = rd.DataPtr;
+        int pos = rd.Pos;
+        int lim = rd.HitMarker ? 0 : rd.End;
+        ulong buf = rd.BitBuf;
+        int cnt = rd.BitCount;
+        int zpb = rd.ZeroPadBits;
+        nint fastAc = tab + (nint)2048;
         int k = ss;
         while (k <= se) {
-            int rs = reader.DecodeHuff(acTbl);
-            if (rs < 0) {
+            if (cnt < 32) {
+                while (cnt <= 56 && pos < lim) {
+                    int b = NativeMemory.At<byte>(data, (long)pos) & 255;
+                    if (b == 255) {
+                        break;
+                    }
+                    buf = (buf << 8) | (ulong)b;
+                    cnt = cnt + 8;
+                    pos = pos + 1;
+                }
+                if (cnt < 32) {
+                    rd.Pos = pos;
+                    rd.BitBuf = buf;
+                    rd.BitCount = cnt;
+                    rd.FillBits(57);
+                    pos = rd.Pos;
+                    buf = rd.BitBuf;
+                    cnt = rd.BitCount;
+                    zpb = rd.ZeroPadBits;
+                    lim = rd.HitMarker ? 0 : rd.End;
+                }
+            }
+            int peek = (int)(buf >> (cnt - 9)) & 511;
+            int f = NativeMemory.At<int>(fastAc, (long)peek);
+            if (f != 0) {
+                cnt = cnt - (f & 255);
+                if (cnt < zpb) {
+                    return false;
+                }
+                k = k + ((f >> 8) & 255);
+                if (k > se) {
+                    return false;
+                }
+                NativeMemory.At<short>(cf, (long)k) = (short)((f >> 16) * (1 << al));
+                k = k + 1;
+                continue;
+            }
+            int rs = NativeMemory.At<int>(tab, (long)((int)(buf >> (cnt - 9)) & 511));
+            if (rs == 0) {
+                rs = JpegHuffTable.DecodeSlowPacked(tab, (int)(buf >> (cnt - 16)) & 65535);
+                if (rs < 0) {
+                    return false;
+                }
+            }
+            cnt = cnt - (rs >> 8);
+            if (cnt < zpb) {
                 return false;
             }
+            rs = rs & 255;
             int r = rs >> 4;
             int s = rs & 15;
             if (s == 0) {
                 if (r < 15) {
                     int run = 1 << r;
                     if (r > 0) {
-                        int extra = reader.ReadBits(r);
-                        if (extra < 0) {
+                        cnt = cnt - r;
+                        if (cnt < zpb) {
                             return false;
                         }
+                        int extra = (int)(buf >> cnt) & ((1 << r) - 1);
                         run = run + extra;
                     }
-                    st.EobRun = run - 1;
+                    NativeMemory.At<int>(eob, 0L) = run - 1;
+                    rd.Pos = pos;
+                    rd.BitBuf = buf;
+                    rd.BitCount = cnt;
                     return true;
                 }
                 k = k + 16;
@@ -77,29 +216,71 @@ internal static class JpegProgressive {
             if (k > se) {
                 return false;
             }
-            int raw = reader.ReadBits(s);
-            if (raw < 0) {
+            cnt = cnt - s;
+            if (cnt < zpb) {
                 return false;
             }
-            coeffs[off + k] = (short)(JpegDecoderState.ExtendSign(raw, s) * (1 << al));
+            int raw = (int)(buf >> cnt) & ((1 << s) - 1);
+            int val = raw < (1 << (s - 1)) ? raw - ((1 << s) - 1) : raw;
+            NativeMemory.At<short>(cf, (long)k) = (short)(val * (1 << al));
             k = k + 1;
         }
+        rd.Pos = pos;
+        rd.BitBuf = buf;
+        rd.BitCount = cnt;
         return true;
     }
 
     // AC refinement (libjpeg decode_mcu_AC_refine semantics): newly significant
     // coefficients get +/-2^Al, already nonzero ones in the band receive one
     // correction bit each, zero runs skip only zero-history coefficients.
-    private static bool DecodeAcRefine(JpegDecoderState st, JpegBitReader reader, JpegHuffTable acTbl, short[] coeffs, int off, int ss, int se, int al) {
+    private static bool AcRefine(JpegBitReader rd, nint tab, nint cf, int ss, int se, int al, nint eob) {
+        nint data = rd.DataPtr;
+        int pos = rd.Pos;
+        int lim = rd.HitMarker ? 0 : rd.End;
+        ulong buf = rd.BitBuf;
+        int cnt = rd.BitCount;
+        int zpb = rd.ZeroPadBits;
         int p1 = 1 << al;
         int m1 = -p1;
         int k = ss;
-        if (st.EobRun == 0) {
+        int eobRun = NativeMemory.At<int>(eob, 0L);
+        if (eobRun == 0) {
             while (k <= se) {
-                int rs = reader.DecodeHuff(acTbl);
-                if (rs < 0) {
+                if (cnt < 32) {
+                    while (cnt <= 56 && pos < lim) {
+                        int b = NativeMemory.At<byte>(data, (long)pos) & 255;
+                        if (b == 255) {
+                            break;
+                        }
+                        buf = (buf << 8) | (ulong)b;
+                        cnt = cnt + 8;
+                        pos = pos + 1;
+                    }
+                    if (cnt < 32) {
+                        rd.Pos = pos;
+                        rd.BitBuf = buf;
+                        rd.BitCount = cnt;
+                        rd.FillBits(57);
+                        pos = rd.Pos;
+                        buf = rd.BitBuf;
+                        cnt = rd.BitCount;
+                        zpb = rd.ZeroPadBits;
+                        lim = rd.HitMarker ? 0 : rd.End;
+                    }
+                }
+                int rs = NativeMemory.At<int>(tab, (long)((int)(buf >> (cnt - 9)) & 511));
+                if (rs == 0) {
+                    rs = JpegHuffTable.DecodeSlowPacked(tab, (int)(buf >> (cnt - 16)) & 65535);
+                    if (rs < 0) {
+                        return false;
+                    }
+                }
+                cnt = cnt - (rs >> 8);
+                if (cnt < zpb) {
                     return false;
                 }
+                rs = rs & 255;
                 int r = rs >> 4;
                 int s = rs & 15;
                 int newVal = 0;
@@ -107,33 +288,57 @@ internal static class JpegProgressive {
                     if (s != 1) {
                         return false;
                     }
-                    int sign = reader.ReadBits(1);
-                    if (sign < 0) {
+                    cnt = cnt - 1;
+                    if (cnt < zpb) {
                         return false;
                     }
+                    int sign = (int)(buf >> cnt) & ((1 << 1) - 1);
                     newVal = sign != 0 ? p1 : m1;
                 } else if (r != 15) {
                     int run = 1 << r;
                     if (r > 0) {
-                        int extra = reader.ReadBits(r);
-                        if (extra < 0) {
+                        cnt = cnt - r;
+                        if (cnt < zpb) {
                             return false;
                         }
+                        int extra = (int)(buf >> cnt) & ((1 << r) - 1);
                         run = run + extra;
                     }
-                    st.EobRun = run;
+                    eobRun = run;
                     break;
                 }
                 while (k <= se) {
-                    int idx = off + k;
-                    int coef = coeffs[idx];
+                    int coef = NativeMemory.At<short>(cf, (long)k);
                     if (coef != 0) {
-                        int bit = reader.ReadBits(1);
-                        if (bit < 0) {
+                        if (cnt < 32) {
+                            while (cnt <= 56 && pos < lim) {
+                                int b = NativeMemory.At<byte>(data, (long)pos) & 255;
+                                if (b == 255) {
+                                    break;
+                                }
+                                buf = (buf << 8) | (ulong)b;
+                                cnt = cnt + 8;
+                                pos = pos + 1;
+                            }
+                            if (cnt < 32) {
+                                rd.Pos = pos;
+                                rd.BitBuf = buf;
+                                rd.BitCount = cnt;
+                                rd.FillBits(57);
+                                pos = rd.Pos;
+                                buf = rd.BitBuf;
+                                cnt = rd.BitCount;
+                                zpb = rd.ZeroPadBits;
+                                lim = rd.HitMarker ? 0 : rd.End;
+                            }
+                        }
+                        cnt = cnt - 1;
+                        if (cnt < zpb) {
                             return false;
                         }
+                        int bit = (int)(buf >> cnt) & ((1 << 1) - 1);
                         if (bit != 0 && (coef & p1) == 0) {
-                            coeffs[idx] = (short)(coef >= 0 ? coef + p1 : coef + m1);
+                            NativeMemory.At<short>(cf, (long)k) = (short)(coef >= 0 ? coef + p1 : coef + m1);
                         }
                     } else {
                         r = r - 1;
@@ -147,51 +352,76 @@ internal static class JpegProgressive {
                     if (k > se) {
                         return false;
                     }
-                    coeffs[off + k] = (short)newVal;
+                    NativeMemory.At<short>(cf, (long)k) = (short)newVal;
                 }
                 k = k + 1;
             }
         }
-        if (st.EobRun > 0) {
+        if (eobRun > 0) {
             while (k <= se) {
-                int idx = off + k;
-                int coef = coeffs[idx];
+                int coef = NativeMemory.At<short>(cf, (long)k);
                 if (coef != 0) {
-                    int bit = reader.ReadBits(1);
-                    if (bit < 0) {
+                    if (cnt < 32) {
+                        while (cnt <= 56 && pos < lim) {
+                            int b = NativeMemory.At<byte>(data, (long)pos) & 255;
+                            if (b == 255) {
+                                break;
+                            }
+                            buf = (buf << 8) | (ulong)b;
+                            cnt = cnt + 8;
+                            pos = pos + 1;
+                        }
+                        if (cnt < 32) {
+                            rd.Pos = pos;
+                            rd.BitBuf = buf;
+                            rd.BitCount = cnt;
+                            rd.FillBits(57);
+                            pos = rd.Pos;
+                            buf = rd.BitBuf;
+                            cnt = rd.BitCount;
+                            zpb = rd.ZeroPadBits;
+                            lim = rd.HitMarker ? 0 : rd.End;
+                        }
+                    }
+                    cnt = cnt - 1;
+                    if (cnt < zpb) {
                         return false;
                     }
+                    int bit = (int)(buf >> cnt) & ((1 << 1) - 1);
                     if (bit != 0 && (coef & p1) == 0) {
-                        coeffs[idx] = (short)(coef >= 0 ? coef + p1 : coef + m1);
+                        NativeMemory.At<short>(cf, (long)k) = (short)(coef >= 0 ? coef + p1 : coef + m1);
                     }
                 }
                 k = k + 1;
             }
-            st.EobRun = st.EobRun - 1;
+            eobRun = eobRun - 1;
         }
+        NativeMemory.At<int>(eob, 0L) = eobRun;
+        rd.Pos = pos;
+        rd.BitBuf = buf;
+        rd.BitCount = cnt;
         return true;
     }
 
-    private static bool DecodeOneBlock(JpegDecoderState st, JpegBitReader reader, JpegComponent comp, int blockIndex, int kind, int ss, int se, int al) {
-        short[] coeffs = comp.Coeffs;
-        int off = blockIndex * 64;
+    private static bool DecodeOneBlock(JpegBitReader rd, int kind, nint dcTab, nint acTab, nint pred, nint cf, int ss, int se, int al, nint eob) {
         if (kind == 0) {
-            return JpegProgressive.DecodeDcFirst(reader, comp, st.DcTables[comp.DcTableId], coeffs, off, al);
+            return JpegProgressive.DcFirst(rd, dcTab, pred, cf, al);
         }
         if (kind == 1) {
-            return JpegProgressive.DecodeDcRefine(reader, coeffs, off, al);
+            return JpegProgressive.DcRefine(rd, cf, al);
         }
         if (kind == 2) {
-            return JpegProgressive.DecodeAcFirst(st, reader, st.AcTables[comp.AcTableId], coeffs, off, ss, se, al);
+            return JpegProgressive.AcFirst(rd, acTab, cf, ss, se, al, eob);
         }
-        return JpegProgressive.DecodeAcRefine(st, reader, st.AcTables[comp.AcTableId], coeffs, off, ss, se, al);
+        return JpegProgressive.AcRefine(rd, acTab, cf, ss, se, al, eob);
     }
 
-    private static bool HandleRestart(JpegDecoderState st, JpegBitReader reader, int[] scanCompIdx, int ns, ref int expectedRst) {
-        for (int si = 0; si < ns; si = si + 1) {
-            st.Components[scanCompIdx[si]].DcPred = 0;
-        }
-        st.EobRun = 0;
+    private static bool HandleRestart(JpegBitReader reader, int[] preds, int[] eob, ref int expectedRst) {
+        preds[0] = 0;
+        preds[1] = 0;
+        preds[2] = 0;
+        preds[3] = 0;
+        eob[0] = 0;
         if (!reader.ConsumeRestartMarker(expectedRst)) {
             return false;
         }
@@ -259,8 +489,11 @@ internal static class JpegProgressive {
             scanCompIdx[i] = found;
         }
 
-        st.EobRun = 0;
         JpegBitReader reader = new JpegBitReader(data, segEnd, data.Length);
+        int[] preds = new int[4];
+        int[] eob = new int[1];
+        nint predP = (nint)preds;
+        nint eobP = (nint)eob;
         int rstInterval = st.RestartInterval;
         int sinceRst = 0;
         int expectedRst = 0;
@@ -268,6 +501,9 @@ internal static class JpegProgressive {
 
         if (ns == 1) {
             JpegComponent comp = st.Components[scanCompIdx[0]];
+            nint dcTab = st.DcTables[comp.DcTableId].PackedPtr;
+            nint acTab = st.AcTables[comp.AcTableId].PackedPtr;
+            nint coefP = (nint)comp.Coeffs;
             int blocksPerLine = comp.PlaneWidth >> 3;
             int blockCols = (comp.SampleWidth + 7) >> 3;
             int blockRows = (comp.SampleHeight + 7) >> 3;
@@ -276,7 +512,7 @@ internal static class JpegProgressive {
             for (int by = 0; by < blockRows && ok; by = by + 1) {
                 int rowBase = by * blocksPerLine;
                 for (int bx = 0; bx < blockCols; bx = bx + 1) {
-                    if (!JpegProgressive.DecodeOneBlock(st, reader, comp, rowBase + bx, kind, ss, se, al)) {
+                    if (!JpegProgressive.DecodeOneBlock(reader, kind, dcTab, acTab, predP, coefP + (nint)((rowBase + bx) * 128), ss, se, al, eobP)) {
                         ok = false;
                         break;
                     }
@@ -284,7 +520,7 @@ internal static class JpegProgressive {
                     if (rstInterval > 0) {
                         sinceRst = sinceRst + 1;
                         if (sinceRst == rstInterval && done < total) {
-                            if (!JpegProgressive.HandleRestart(st, reader, scanCompIdx, ns, ref expectedRst)) {
+                            if (!JpegProgressive.HandleRestart(reader, preds, eob, ref expectedRst)) {
                                 ok = false;
                                 break;
                             }
@@ -300,13 +536,17 @@ internal static class JpegProgressive {
                 for (int mx = 0; mx < st.McuCols && ok; mx = mx + 1) {
                     for (int si = 0; si < ns && ok; si = si + 1) {
                         JpegComponent comp = st.Components[scanCompIdx[si]];
+                        nint dcTab = st.DcTables[comp.DcTableId].PackedPtr;
+                        nint acTab = st.AcTables[comp.AcTableId].PackedPtr;
+                        nint coefP = (nint)comp.Coeffs;
+                        nint pred = predP + (nint)(si * 4);
                         int blocksPerLine = comp.PlaneWidth >> 3;
                         int baseBx = mx * comp.H;
                         int baseBy = my * comp.V;
                         for (int vy = 0; vy < comp.V && ok; vy = vy + 1) {
                             int rowBase = (baseBy + vy) * blocksPerLine + baseBx;
                             for (int vx = 0; vx < comp.H; vx = vx + 1) {
-                                if (!JpegProgressive.DecodeOneBlock(st, reader, comp, rowBase + vx, kind, ss, se, al)) {
+                                if (!JpegProgressive.DecodeOneBlock(reader, kind, dcTab, acTab, pred, coefP + (nint)((rowBase + vx) * 128), ss, se, al, eobP)) {
                                     ok = false;
                                     break;
                                 }
@@ -320,7 +560,7 @@ internal static class JpegProgressive {
                     if (rstInterval > 0) {
                         sinceRst = sinceRst + 1;
                         if (sinceRst == rstInterval && doneMcus < totalMcus) {
-                            if (!JpegProgressive.HandleRestart(st, reader, scanCompIdx, ns, ref expectedRst)) {
+                            if (!JpegProgressive.HandleRestart(reader, preds, eob, ref expectedRst)) {
                                 ok = false;
                                 break;
                             }
@@ -343,30 +583,50 @@ internal static class JpegProgressive {
         return ok;
     }
 
-    // Dequantizes and inverse-transforms every accumulated block into the planes.
+    // Dequantizes and inverse-transforms every accumulated block into the
+    // planes; block rows are independent, so they run in parallel.
     public static void Finish(JpegDecoderState st) {
-        int[] qt = st.QuantTables;
-        int[] zz = st.Zigzag;
-        int[] blk = st.BlockCoeffs;
         for (int c = 0; c < st.NumComponents; c = c + 1) {
             JpegComponent comp = st.Components[c];
-            short[] coeffs = comp.Coeffs;
-            int qtOff = comp.QuantId * 64;
-            int blocksPerLine = comp.PlaneWidth >> 3;
             int blockRows = comp.PlaneHeight >> 3;
-            int blockCols = (comp.SampleWidth + 7) >> 3;
             int usedRows = (comp.SampleHeight + 7) >> 3;
             if (blockRows > usedRows) {
                 blockRows = usedRows;
             }
-            for (int by = 0; by < blockRows; by = by + 1) {
-                for (int bx = 0; bx < blockCols; bx = bx + 1) {
-                    int off = (by * blocksPerLine + bx) * 64;
-                    for (int k = 0; k < 64; k = k + 1) {
-                        blk[zz[k]] = JpegDecoderState.ClampCoeff(coeffs[off + k] * qt[qtOff + k]);
+            Parallel.ForRange(0, blockRows, (int r0, int r1) => {
+                JpegProgressive.FinishRows(st, comp, r0, r1);
+            });
+        }
+    }
+
+    private static void FinishRows(JpegDecoderState st, JpegComponent comp, int r0, int r1) {
+        int[] blkArr = new int[64];
+        int[] tmpArr = new int[64];
+        nint blk = (nint)blkArr;
+        nint tmp = (nint)tmpArr;
+        nint qt = (nint)st.QuantTables + (nint)(comp.QuantId * 256);
+        nint zz = (nint)st.Zigzag;
+        nint coeffs = (nint)comp.Coeffs;
+        nint plane = (nint)comp.Plane;
+        int stride = comp.PlaneWidth;
+        int blocksPerLine = stride >> 3;
+        int blockCols = (comp.SampleWidth + 7) >> 3;
+        for (int by = r0; by < r1; by = by + 1) {
+            nint rowP = plane + (nint)(by * 8 * stride);
+            for (int bx = 0; bx < blockCols; bx = bx + 1) {
+                nint cb = coeffs + (nint)((by * blocksPerLine + bx) * 128);
+                int dq = NativeMemory.At<short>(cb, 0L) * NativeMemory.At<int>(qt, 0L);
+                NativeMemory.At<int>(blk, 0L) = dq < -32768 ? -32768 : (dq > 32767 ? 32767 : dq);
+                int kind = 0;
+                for (int k = 1; k < 64; k = k + 1) {
+                    int q = NativeMemory.At<short>(cb, (long)k);
+                    if (q != 0) {
+                        int v = q * NativeMemory.At<int>(qt, (long)k);
+                        NativeMemory.At<int>(blk, (long)NativeMemory.At<int>(zz, (long)k)) = v < -32768 ? -32768 : (v > 32767 ? 32767 : v);
+                        kind = 1;
                     }
-                    st.IdctBlockToPlane(comp.Plane, comp.PlaneWidth, bx * 8, by * 8);
                 }
+                JpegBaseline.Idct(blk, tmp, rowP + (nint)(bx * 8), stride, kind);
             }
         }
     }

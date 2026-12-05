@@ -8,6 +8,7 @@
 // All buffers are allocated once per frame; the inner loops are integer-only.
 
 using System;
+using System.Threading;
 
 namespace System.Drawing.Imaging.Codecs;
 
@@ -82,10 +83,23 @@ internal class WebpVp8Decoder {
     private int[] fsLimit;
     private int[] fsILevel;
     private int[] fsHev;
-    private int[] rowLimit;
-    private int[] rowILevel;
-    private int[] rowHev;
-    private bool[] rowInner;
+
+    // Producer -> reconstruction ring of MB rows: dequantized coefficients
+    // (384 ints per MB) and per-MB info records (InfoSize ints, see Info*).
+    private const int InfoSize = 24;
+    private const int InfoNzY = 0;
+    private const int InfoNzUv = 1;
+    private const int InfoI4x4 = 2;
+    private const int InfoUvMode = 3;
+    private const int InfoLimit = 4;
+    private const int InfoILevel = 5;
+    private const int InfoHev = 6;
+    private const int InfoInner = 7;
+    private const int InfoModes = 8;
+    private int ringRows;
+    private int coeffsBase;
+    private int[] ringInfo;
+    private int[] reconTmp;
 
     // Reconstruction scratch
     private int[] coeffs;
@@ -115,7 +129,6 @@ internal class WebpVp8Decoder {
         this.fsLimit = new int[8];
         this.fsILevel = new int[8];
         this.fsHev = new int[8];
-        this.coeffs = new int[384];
         this.dcTmp = new int[16];
         this.tmp16 = new int[16];
         this.yuvB = new byte[WebpVp8Decoder.YuvSize];
@@ -395,10 +408,10 @@ internal class WebpVp8Decoder {
         this.mbUvMode = new int[mbW];
         this.nzTop = new int[mbW];
         this.nzDcTop = new int[mbW];
-        this.rowLimit = new int[mbW];
-        this.rowILevel = new int[mbW];
-        this.rowHev = new int[mbW];
-        this.rowInner = new bool[mbW];
+        this.ringRows = mbH < 16 ? mbH : 16;
+        this.coeffs = new int[this.ringRows * mbW * 384];
+        this.ringInfo = new int[this.ringRows * mbW * WebpVp8Decoder.InfoSize];
+        this.reconTmp = new int[16];
         this.topY = new byte[mbW * 16];
         this.topU = new byte[mbW * 8];
         this.topV = new byte[mbW * 8];
@@ -406,7 +419,63 @@ internal class WebpVp8Decoder {
             this.PrecomputeFilterStrengths();
         }
 
+        // Token parsing (this thread) runs one ring of MB rows ahead of
+        // reconstruction + deblocking (worker thread); prediction reads only
+        // the unfiltered work area / top samples, so the split is exact.
+        bool threaded = mbH > 2 && Parallel.ProcessorCount > 1;
+        nint slotFree = (nint)0;
+        nint rowReady = (nint)0;
+        nint done = (nint)0;
+        int[] abort = new int[1];
+        if (threaded) {
+            slotFree = Semaphore.Create(this.ringRows, this.ringRows);
+            rowReady = Semaphore.Create(0, mbH + 1);
+            done = Semaphore.Create(0, 1);
+            if (slotFree == (nint)0 || rowReady == (nint)0 || done == (nint)0) {
+                threaded = false;
+            } else if (!Thread.Start(() => {
+                for (int y = 0; y < mbH; y = y + 1) {
+                    Semaphore.Wait(rowReady);
+                    if (abort[0] != 0) {
+                        break;
+                    }
+                    this.ConsumeRow(y);
+                    Semaphore.Release(slotFree);
+                }
+                Semaphore.Release(done);
+            })) {
+                threaded = false;
+            }
+        }
+        bool ok = this.ProduceRows(threaded, slotFree, rowReady);
+        if (threaded) {
+            if (!ok) {
+                abort[0] = 1;
+                Semaphore.Release(rowReady);
+            }
+            Semaphore.Wait(done);
+        }
+        if (slotFree != (nint)0) {
+            Semaphore.Destroy(slotFree);
+        }
+        if (rowReady != (nint)0) {
+            Semaphore.Destroy(rowReady);
+        }
+        if (done != (nint)0) {
+            Semaphore.Destroy(done);
+        }
+        return ok;
+    }
+
+    private bool ProduceRows(bool threaded, nint slotFree, nint rowReady) {
+        int mbW = this.MbW;
+        int mbH = this.MbH;
+        int[] info = this.ringInfo;
         for (int mbY = 0; mbY < mbH; mbY = mbY + 1) {
+            if (threaded) {
+                Semaphore.Wait(slotFree);
+            }
+            int slot = mbY % this.ringRows;
             WebpVp8BoolReader tokenBr = this.parts[mbY & this.numPartsMinusOne];
             this.ParseIntraModeRow();
             if (this.br.Eof) {
@@ -415,6 +484,8 @@ internal class WebpVp8Decoder {
             this.nzLeft = 0;
             this.nzDcLeft = 0;
             for (int mbX = 0; mbX < mbW; mbX = mbX + 1) {
+                int rec = slot * mbW + mbX;
+                this.coeffsBase = rec * 384;
                 bool skip = this.useSkipProba && this.mbSkip[mbX] != 0;
                 int nonZeroY = 0;
                 int nonZeroUv = 0;
@@ -431,26 +502,46 @@ internal class WebpVp8Decoder {
                         this.nzDcLeft = 0;
                     }
                 }
+                int io = rec * WebpVp8Decoder.InfoSize;
+                info[io + WebpVp8Decoder.InfoNzY] = nonZeroY;
+                info[io + WebpVp8Decoder.InfoNzUv] = nonZeroUv;
+                info[io + WebpVp8Decoder.InfoI4x4] = this.mbIsI4x4[mbX] ? 1 : 0;
+                info[io + WebpVp8Decoder.InfoUvMode] = this.mbUvMode[mbX];
+                for (int i = 0; i < 16; i = i + 1) {
+                    info[io + WebpVp8Decoder.InfoModes + i] = this.mbImodes[mbX * 16 + i];
+                }
                 if (this.filterType > 0) {
                     int fi = this.mbSegment[mbX] * 2 + (this.mbIsI4x4[mbX] ? 1 : 0);
-                    this.rowLimit[mbX] = this.fsLimit[fi];
-                    this.rowILevel[mbX] = this.fsILevel[fi];
-                    this.rowHev[mbX] = this.fsHev[fi];
-                    this.rowInner[mbX] = this.mbIsI4x4[mbX] || !skip;
+                    info[io + WebpVp8Decoder.InfoLimit] = this.fsLimit[fi];
+                    info[io + WebpVp8Decoder.InfoILevel] = this.fsILevel[fi];
+                    info[io + WebpVp8Decoder.InfoHev] = this.fsHev[fi];
+                    info[io + WebpVp8Decoder.InfoInner] = this.mbIsI4x4[mbX] || !skip ? 1 : 0;
                 }
                 if (tokenBr.Eof) {
                     return false;
                 }
-                this.ReconstructMb(mbX, mbY, nonZeroY, nonZeroUv);
             }
             for (int i = 0; i < 4; i = i + 1) {
                 this.intraL[i] = 0;
             }
-            if (this.filterType > 0) {
-                this.FilterRow(mbY);
+            if (threaded) {
+                Semaphore.Release(rowReady);
+            } else {
+                this.ConsumeRow(mbY);
             }
         }
         return true;
+    }
+
+    // Reconstructs and deblocks MB row mbY from its ring slot.
+    private void ConsumeRow(int mbY) {
+        int slot = mbY % this.ringRows;
+        for (int mbX = 0; mbX < this.MbW; mbX = mbX + 1) {
+            this.ReconstructMb(mbX, mbY, slot * this.MbW + mbX);
+        }
+        if (this.filterType > 0) {
+            this.FilterRow(mbY, slot * this.MbW);
+        }
     }
 
     // ---- residual hand-off (filled by WebpVp8Residuals.Parse) ----
@@ -458,6 +549,7 @@ internal class WebpVp8Decoder {
     public int ResultNonZeroUv;
 
     public int[] Coeffs() { return this.coeffs; }
+    public int CoeffsBase() { return this.coeffsBase; }
     public int[] DcScratch() { return this.dcTmp; }
     public int[] WhtScratch() { return this.tmp16; }
     public int[] Proba() { return this.proba; }
@@ -482,8 +574,11 @@ internal class WebpVp8Decoder {
     private void ParseIntraModeRow() {
         WebpVp8BoolReader b = this.br;
         int[] bmp = WebpVp8Tables.BModesProba;
+        nint bmpPtr = (nint)bmp;
         int[] left = this.intraL;
+        nint leftPtr = (nint)left;
         int[] top = this.intraT;
+        nint topPtr = (nint)top;
         for (int mbX = 0; mbX < this.MbW; mbX = mbX + 1) {
             int tOff = mbX * 4;
             if (this.updateMap) {
@@ -505,39 +600,39 @@ internal class WebpVp8Decoder {
                     : (b.GetBit(163) != 0 ? 2 : 0);
                 this.mbImodes[mOff] = ymode;
                 for (int i = 0; i < 4; i = i + 1) {
-                    top[tOff + i] = ymode;
-                    left[i] = ymode;
+                    NativeMemory.At<int>(topPtr, (long)(tOff + i)) = ymode;
+                    NativeMemory.At<int>(leftPtr, (long)(i)) = ymode;
                 }
             } else {
                 for (int y = 0; y < 4; y = y + 1) {
-                    int ymode = left[y];
+                    int ymode = NativeMemory.At<int>(leftPtr, (long)(y));
                     for (int x = 0; x < 4; x = x + 1) {
-                        int pb = (top[tOff + x] * 10 + ymode) * 9;
-                        if (b.GetBit(bmp[pb]) == 0) {
+                        int pb = (NativeMemory.At<int>(topPtr, (long)(tOff + x)) * 10 + ymode) * 9;
+                        if (b.GetBit(NativeMemory.At<int>(bmpPtr, (long)(pb))) == 0) {
                             ymode = 0;
-                        } else if (b.GetBit(bmp[pb + 1]) == 0) {
+                        } else if (b.GetBit(NativeMemory.At<int>(bmpPtr, (long)(pb + 1))) == 0) {
                             ymode = 1;
-                        } else if (b.GetBit(bmp[pb + 2]) == 0) {
+                        } else if (b.GetBit(NativeMemory.At<int>(bmpPtr, (long)(pb + 2))) == 0) {
                             ymode = 2;
-                        } else if (b.GetBit(bmp[pb + 3]) == 0) {
-                            if (b.GetBit(bmp[pb + 4]) == 0) {
+                        } else if (b.GetBit(NativeMemory.At<int>(bmpPtr, (long)(pb + 3))) == 0) {
+                            if (b.GetBit(NativeMemory.At<int>(bmpPtr, (long)(pb + 4))) == 0) {
                                 ymode = 3;
                             } else {
-                                ymode = b.GetBit(bmp[pb + 5]) == 0 ? 4 : 5;
+                                ymode = b.GetBit(NativeMemory.At<int>(bmpPtr, (long)(pb + 5))) == 0 ? 4 : 5;
                             }
-                        } else if (b.GetBit(bmp[pb + 6]) == 0) {
+                        } else if (b.GetBit(NativeMemory.At<int>(bmpPtr, (long)(pb + 6))) == 0) {
                             ymode = 6;
-                        } else if (b.GetBit(bmp[pb + 7]) == 0) {
+                        } else if (b.GetBit(NativeMemory.At<int>(bmpPtr, (long)(pb + 7))) == 0) {
                             ymode = 7;
                         } else {
-                            ymode = b.GetBit(bmp[pb + 8]) == 0 ? 8 : 9;
+                            ymode = b.GetBit(NativeMemory.At<int>(bmpPtr, (long)(pb + 8))) == 0 ? 8 : 9;
                         }
-                        top[tOff + x] = ymode;
+                        NativeMemory.At<int>(topPtr, (long)(tOff + x)) = ymode;
                     }
                     for (int x = 0; x < 4; x = x + 1) {
-                        this.mbImodes[mOff + y * 4 + x] = top[tOff + x];
+                        this.mbImodes[mOff + y * 4 + x] = NativeMemory.At<int>(topPtr, (long)(tOff + x));
                     }
-                    left[y] = ymode;
+                    NativeMemory.At<int>(leftPtr, (long)(y)) = ymode;
                 }
             }
             this.mbUvMode[mbX] = b.GetBit(142) == 0 ? 0
@@ -555,133 +650,146 @@ internal class WebpVp8Decoder {
         return mode;
     }
 
-    private void ReconstructMb(int mbX, int mbY, int nonZeroY, int nonZeroUv) {
+    private void ReconstructMb(int mbX, int mbY, int rec) {
+        int[] info = this.ringInfo;
+        int io = rec * WebpVp8Decoder.InfoSize;
+        int nonZeroY = info[io + WebpVp8Decoder.InfoNzY];
+        int nonZeroUv = info[io + WebpVp8Decoder.InfoNzUv];
+        int cb = rec * 384;
         byte[] yb = this.yuvB;
+
+        nint ybPtr = (nint)yb;
         int bps = WebpVp8Decoder.Bps;
         int yo = WebpVp8Decoder.YOff;
         int uo = WebpVp8Decoder.UOff;
         int vo = WebpVp8Decoder.VOff;
         int[] coeffs = this.coeffs;
-        int[] tmp = this.tmp16;
+        nint coeffsPtr = (nint)coeffs;
+        int[] tmp = this.reconTmp;
+        nint tmpPtr = (nint)tmp;
 
         if (mbX == 0) {
             for (int j = 0; j < 16; j = j + 1) {
-                yb[yo + j * bps - 1] = (byte)129;
+                NativeMemory.At<byte>(ybPtr, (long)(yo + j * bps - 1)) = (byte)129;
             }
             for (int j = 0; j < 8; j = j + 1) {
-                yb[uo + j * bps - 1] = (byte)129;
-                yb[vo + j * bps - 1] = (byte)129;
+                NativeMemory.At<byte>(ybPtr, (long)(uo + j * bps - 1)) = (byte)129;
+                NativeMemory.At<byte>(ybPtr, (long)(vo + j * bps - 1)) = (byte)129;
             }
             if (mbY > 0) {
-                yb[yo - bps - 1] = (byte)129;
-                yb[uo - bps - 1] = (byte)129;
-                yb[vo - bps - 1] = (byte)129;
+                NativeMemory.At<byte>(ybPtr, (long)(yo - bps - 1)) = (byte)129;
+                NativeMemory.At<byte>(ybPtr, (long)(uo - bps - 1)) = (byte)129;
+                NativeMemory.At<byte>(ybPtr, (long)(vo - bps - 1)) = (byte)129;
             } else {
                 for (int i = -1; i < 20; i = i + 1) {
-                    yb[yo - bps + i] = (byte)127;
+                    NativeMemory.At<byte>(ybPtr, (long)(yo - bps + i)) = (byte)127;
                 }
                 for (int i = -1; i < 8; i = i + 1) {
-                    yb[uo - bps + i] = (byte)127;
-                    yb[vo - bps + i] = (byte)127;
+                    NativeMemory.At<byte>(ybPtr, (long)(uo - bps + i)) = (byte)127;
+                    NativeMemory.At<byte>(ybPtr, (long)(vo - bps + i)) = (byte)127;
                 }
             }
         } else {
             // Rotate in the left samples (and top-left) from the previous block.
             for (int j = -1; j < 16; j = j + 1) {
                 int r = yo + j * bps;
-                yb[r - 4] = yb[r + 12];
-                yb[r - 3] = yb[r + 13];
-                yb[r - 2] = yb[r + 14];
-                yb[r - 1] = yb[r + 15];
+                NativeMemory.At<byte>(ybPtr, (long)(r - 4)) = NativeMemory.At<byte>(ybPtr, (long)(r + 12));
+                NativeMemory.At<byte>(ybPtr, (long)(r - 3)) = NativeMemory.At<byte>(ybPtr, (long)(r + 13));
+                NativeMemory.At<byte>(ybPtr, (long)(r - 2)) = NativeMemory.At<byte>(ybPtr, (long)(r + 14));
+                NativeMemory.At<byte>(ybPtr, (long)(r - 1)) = NativeMemory.At<byte>(ybPtr, (long)(r + 15));
             }
             for (int j = -1; j < 8; j = j + 1) {
                 int ru = uo + j * bps;
                 int rv = vo + j * bps;
-                yb[ru - 4] = yb[ru + 4];
-                yb[ru - 3] = yb[ru + 5];
-                yb[ru - 2] = yb[ru + 6];
-                yb[ru - 1] = yb[ru + 7];
-                yb[rv - 4] = yb[rv + 4];
-                yb[rv - 3] = yb[rv + 5];
-                yb[rv - 2] = yb[rv + 6];
-                yb[rv - 1] = yb[rv + 7];
+                NativeMemory.At<byte>(ybPtr, (long)(ru - 4)) = NativeMemory.At<byte>(ybPtr, (long)(ru + 4));
+                NativeMemory.At<byte>(ybPtr, (long)(ru - 3)) = NativeMemory.At<byte>(ybPtr, (long)(ru + 5));
+                NativeMemory.At<byte>(ybPtr, (long)(ru - 2)) = NativeMemory.At<byte>(ybPtr, (long)(ru + 6));
+                NativeMemory.At<byte>(ybPtr, (long)(ru - 1)) = NativeMemory.At<byte>(ybPtr, (long)(ru + 7));
+                NativeMemory.At<byte>(ybPtr, (long)(rv - 4)) = NativeMemory.At<byte>(ybPtr, (long)(rv + 4));
+                NativeMemory.At<byte>(ybPtr, (long)(rv - 3)) = NativeMemory.At<byte>(ybPtr, (long)(rv + 5));
+                NativeMemory.At<byte>(ybPtr, (long)(rv - 2)) = NativeMemory.At<byte>(ybPtr, (long)(rv + 6));
+                NativeMemory.At<byte>(ybPtr, (long)(rv - 1)) = NativeMemory.At<byte>(ybPtr, (long)(rv + 7));
             }
         }
 
         byte[] ty = this.topY;
+
+        nint tyPtr = (nint)ty;
         byte[] tu = this.topU;
+        nint tuPtr = (nint)tu;
         byte[] tv = this.topV;
+        nint tvPtr = (nint)tv;
         int ty0 = mbX * 16;
         int tuv0 = mbX * 8;
         if (mbY > 0) {
             for (int i = 0; i < 16; i = i + 1) {
-                yb[yo - bps + i] = ty[ty0 + i];
+                NativeMemory.At<byte>(ybPtr, (long)(yo - bps + i)) = NativeMemory.At<byte>(tyPtr, (long)(ty0 + i));
             }
             for (int i = 0; i < 8; i = i + 1) {
-                yb[uo - bps + i] = tu[tuv0 + i];
-                yb[vo - bps + i] = tv[tuv0 + i];
+                NativeMemory.At<byte>(ybPtr, (long)(uo - bps + i)) = NativeMemory.At<byte>(tuPtr, (long)(tuv0 + i));
+                NativeMemory.At<byte>(ybPtr, (long)(vo - bps + i)) = NativeMemory.At<byte>(tvPtr, (long)(tuv0 + i));
             }
         }
 
         int bits = nonZeroY;
-        if (this.mbIsI4x4[mbX]) {
+        if (info[io + WebpVp8Decoder.InfoI4x4] != 0) {
             int tr = yo - bps + 16;
             if (mbY > 0) {
                 if (mbX >= this.MbW - 1) {
-                    byte v = ty[ty0 + 15];
-                    yb[tr] = v;
-                    yb[tr + 1] = v;
-                    yb[tr + 2] = v;
-                    yb[tr + 3] = v;
+                    byte v = NativeMemory.At<byte>(tyPtr, (long)(ty0 + 15));
+                    NativeMemory.At<byte>(ybPtr, (long)(tr)) = v;
+                    NativeMemory.At<byte>(ybPtr, (long)(tr + 1)) = v;
+                    NativeMemory.At<byte>(ybPtr, (long)(tr + 2)) = v;
+                    NativeMemory.At<byte>(ybPtr, (long)(tr + 3)) = v;
                 } else {
-                    yb[tr] = ty[ty0 + 16];
-                    yb[tr + 1] = ty[ty0 + 17];
-                    yb[tr + 2] = ty[ty0 + 18];
-                    yb[tr + 3] = ty[ty0 + 19];
+                    NativeMemory.At<byte>(ybPtr, (long)(tr)) = NativeMemory.At<byte>(tyPtr, (long)(ty0 + 16));
+                    NativeMemory.At<byte>(ybPtr, (long)(tr + 1)) = NativeMemory.At<byte>(tyPtr, (long)(ty0 + 17));
+                    NativeMemory.At<byte>(ybPtr, (long)(tr + 2)) = NativeMemory.At<byte>(tyPtr, (long)(ty0 + 18));
+                    NativeMemory.At<byte>(ybPtr, (long)(tr + 3)) = NativeMemory.At<byte>(tyPtr, (long)(ty0 + 19));
                 }
             }
             for (int k = 1; k <= 3; k = k + 1) {
                 int r = tr + k * 4 * bps;
-                yb[r] = yb[tr];
-                yb[r + 1] = yb[tr + 1];
-                yb[r + 2] = yb[tr + 2];
-                yb[r + 3] = yb[tr + 3];
+                NativeMemory.At<byte>(ybPtr, (long)(r)) = NativeMemory.At<byte>(ybPtr, (long)(tr));
+                NativeMemory.At<byte>(ybPtr, (long)(r + 1)) = NativeMemory.At<byte>(ybPtr, (long)(tr + 1));
+                NativeMemory.At<byte>(ybPtr, (long)(r + 2)) = NativeMemory.At<byte>(ybPtr, (long)(tr + 2));
+                NativeMemory.At<byte>(ybPtr, (long)(r + 3)) = NativeMemory.At<byte>(ybPtr, (long)(tr + 3));
             }
             int mOff = mbX * 16;
             for (int n = 0; n < 16; n = n + 1) {
                 int dst = yo + (n & 3) * 4 + (n >> 2) * 4 * bps;
-                WebpVp8Dsp.Predict4(this.mbImodes[mOff + n], yb, dst);
-                WebpVp8Dsp.DoTransform((bits >> 30) & 3, coeffs, n * 16, yb, dst, tmp);
+                WebpVp8Dsp.Predict4(info[io + WebpVp8Decoder.InfoModes + n], yb, dst);
+                WebpVp8Dsp.DoTransform((bits >> 30) & 3, coeffs, cb + n * 16, yb, dst, tmp);
                 bits = bits << 2;
             }
         } else {
-            int predFunc = WebpVp8Decoder.CheckMode(mbX, mbY, this.mbImodes[mbX * 16]);
+            int predFunc = WebpVp8Decoder.CheckMode(mbX, mbY, info[io + WebpVp8Decoder.InfoModes]);
             WebpVp8Dsp.PredictBlock(predFunc, yb, yo, 16);
             if (bits != 0) {
                 for (int n = 0; n < 16; n = n + 1) {
                     int dst = yo + (n & 3) * 4 + (n >> 2) * 4 * bps;
-                    WebpVp8Dsp.DoTransform((bits >> 30) & 3, coeffs, n * 16, yb, dst, tmp);
+                    WebpVp8Dsp.DoTransform((bits >> 30) & 3, coeffs, cb + n * 16, yb, dst, tmp);
                     bits = bits << 2;
                 }
             }
         }
 
-        int uvPred = WebpVp8Decoder.CheckMode(mbX, mbY, this.mbUvMode[mbX]);
+        int uvPred = WebpVp8Decoder.CheckMode(mbX, mbY, info[io + WebpVp8Decoder.InfoUvMode]);
         WebpVp8Dsp.PredictBlock(uvPred, yb, uo, 8);
         WebpVp8Dsp.PredictBlock(uvPred, yb, vo, 8);
-        WebpVp8Dsp.DoUvTransform(nonZeroUv, coeffs, 256, yb, uo, tmp);
-        WebpVp8Dsp.DoUvTransform(nonZeroUv >> 8, coeffs, 320, yb, vo, tmp);
+        WebpVp8Dsp.DoUvTransform(nonZeroUv, coeffs, cb + 256, yb, uo, tmp);
+        WebpVp8Dsp.DoUvTransform(nonZeroUv >> 8, coeffs, cb + 320, yb, vo, tmp);
 
         // Stash unfiltered bottom samples as the next row's top context.
         int yBottom = yo + 15 * bps;
         for (int i = 0; i < 16; i = i + 1) {
-            ty[ty0 + i] = yb[yBottom + i];
+            NativeMemory.At<byte>(tyPtr, (long)(ty0 + i)) = NativeMemory.At<byte>(ybPtr, (long)(yBottom + i));
         }
         int uBottom = uo + 7 * bps;
         int vBottom = vo + 7 * bps;
         for (int i = 0; i < 8; i = i + 1) {
-            tu[tuv0 + i] = yb[uBottom + i];
-            tv[tuv0 + i] = yb[vBottom + i];
+            NativeMemory.At<byte>(tuPtr, (long)(tuv0 + i)) = NativeMemory.At<byte>(ybPtr, (long)(uBottom + i));
+            NativeMemory.At<byte>(tvPtr, (long)(tuv0 + i)) = NativeMemory.At<byte>(ybPtr, (long)(vBottom + i));
         }
 
         // Transfer into the frame planes.
@@ -698,19 +806,24 @@ internal class WebpVp8Decoder {
         }
     }
 
-    private void FilterRow(int mbY) {
+    private void FilterRow(int mbY, int recBase) {
+        int[] info = this.ringInfo;
         int ys = this.YStride;
         int uvs = this.UvStride;
         byte[] yp = this.YPlane;
+        nint ypPtr = (nint)yp;
         byte[] up = this.UPlane;
+        nint upPtr = (nint)up;
         byte[] vp = this.VPlane;
+        nint vpPtr = (nint)vp;
         for (int mbX = 0; mbX < this.MbW; mbX = mbX + 1) {
-            int limit = this.rowLimit[mbX];
+            int io = (recBase + mbX) * WebpVp8Decoder.InfoSize;
+            int limit = info[io + WebpVp8Decoder.InfoLimit];
             if (limit == 0) {
                 continue;
             }
-            int ilevel = this.rowILevel[mbX];
-            bool inner = this.rowInner[mbX];
+            int ilevel = info[io + WebpVp8Decoder.InfoILevel];
+            bool inner = info[io + WebpVp8Decoder.InfoInner] != 0;
             int yDst = mbY * 16 * ys + mbX * 16;
             if (this.filterType == 1) {
                 if (mbX > 0) {
@@ -727,7 +840,7 @@ internal class WebpVp8Decoder {
                 }
                 continue;
             }
-            int hev = this.rowHev[mbX];
+            int hev = info[io + WebpVp8Decoder.InfoHev];
             int uvDst = mbY * 8 * uvs + mbX * 8;
             if (mbX > 0) {
                 WebpVp8Filter.FilterLoop26(yp, yDst, 1, ys, 16, limit + 4, ilevel, hev);

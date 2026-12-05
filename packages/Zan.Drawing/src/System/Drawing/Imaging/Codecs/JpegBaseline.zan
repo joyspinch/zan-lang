@@ -1,0 +1,487 @@
+// JpegBaseline.zan: hot paths of the sequential (SOF0/SOF1) JPEG decoder.
+// - DecodeBlock: Huffman DC + AC of one 8x8 block with the bit reader state
+//   held in locals, a 9-bit lookahead table and a combined run/value table for
+//   short AC codes; refills up to 57 bits per probe from the byte-stuffed stream.
+// - Idct: the same separable fixed-point Loeffler IDCT as before over raw
+//   pointers (identical arithmetic, no per-element bounds checks).
+// - Restart intervals are independent, so when the scan has DRI and every RST
+//   marker is where it should be, intervals decode in parallel; otherwise the
+//   serial path runs. Both give bit-identical planes.
+
+using System;
+using System.Threading;
+
+namespace System.Drawing.Imaging.Codecs;
+
+internal static class JpegBaseline {
+    // Decodes one block into blk (natural order, dequantized, 64 ints that are
+    // zero on entry). dcPred points at the component's DC predictor slot.
+    // Returns -1 on a stream error, 0 if only the DC term was written, else 1.
+    public static int DecodeBlock(JpegBitReader rd, nint dcTab, nint acTab, nint dcPred, nint qt, nint zz, nint blk) {
+        nint data = rd.DataPtr;
+        int pos = rd.Pos;
+        int lim = rd.HitMarker ? 0 : rd.End;
+        ulong buf = rd.BitBuf;
+        int cnt = rd.BitCount;
+        int zpb = rd.ZeroPadBits;
+        nint dcLook = dcTab;
+        nint acLook = acTab;
+        nint acFast = acTab + (nint)2048;
+        int result = 0;
+
+        while (cnt <= 56 && pos < lim) {
+            int b = NativeMemory.At<byte>(data, (long)pos) & 255;
+            if (b == 255) {
+                break;
+            }
+            buf = (buf << 8) | (ulong)b;
+            cnt = cnt + 8;
+            pos = pos + 1;
+        }
+        if (cnt < 32) {
+            rd.Pos = pos;
+            rd.BitBuf = buf;
+            rd.BitCount = cnt;
+            rd.FillBits(57);
+            pos = rd.Pos;
+            buf = rd.BitBuf;
+            cnt = rd.BitCount;
+            zpb = rd.ZeroPadBits;
+            lim = rd.HitMarker ? 0 : rd.End;
+        }
+
+        // DC: category code then `cat` raw bits.
+        int e = NativeMemory.At<int>(dcLook, (long)((int)(buf >> (cnt - 9)) & 511));
+        if (e == 0) {
+            e = JpegHuffTable.DecodeSlowPacked(dcTab, (int)(buf >> (cnt - 16)) & 65535);
+            if (e < 0) {
+                return -1;
+            }
+        }
+        cnt = cnt - (e >> 8);
+        if (cnt < zpb) {
+            return -1;
+        }
+        int dcCat = e & 255;
+        if (dcCat > 15) {
+            return -1;
+        }
+        int diff = 0;
+        if (dcCat > 0) {
+            cnt = cnt - dcCat;
+            if (cnt < zpb) {
+                return -1;
+            }
+            int raw = (int)(buf >> cnt) & ((1 << dcCat) - 1);
+            diff = raw < (1 << (dcCat - 1)) ? raw - ((1 << dcCat) - 1) : raw;
+        }
+        int pred = NativeMemory.At<int>(dcPred, 0L) + diff;
+        NativeMemory.At<int>(dcPred, 0L) = pred;
+        int dcv = pred * NativeMemory.At<int>(qt, 0L);
+        NativeMemory.At<int>(blk, 0L) = dcv < -32768 ? -32768 : (dcv > 32767 ? 32767 : dcv);
+
+        int k = 1;
+        while (k < 64) {
+            if (cnt < 32) {
+                while (cnt <= 56 && pos < lim) {
+                    int b = NativeMemory.At<byte>(data, (long)pos) & 255;
+                    if (b == 255) {
+                        break;
+                    }
+                    buf = (buf << 8) | (ulong)b;
+                    cnt = cnt + 8;
+                    pos = pos + 1;
+                }
+                if (cnt < 32) {
+                    rd.Pos = pos;
+                    rd.BitBuf = buf;
+                    rd.BitCount = cnt;
+                    rd.FillBits(57);
+                    pos = rd.Pos;
+                    buf = rd.BitBuf;
+                    cnt = rd.BitCount;
+                    zpb = rd.ZeroPadBits;
+                    lim = rd.HitMarker ? 0 : rd.End;
+                }
+            }
+            int peek = (int)(buf >> (cnt - 9)) & 511;
+            int f = NativeMemory.At<int>(acFast, (long)peek);
+            if (f != 0) {
+                cnt = cnt - (f & 255);
+                if (cnt < zpb) {
+                    return -1;
+                }
+                k = k + ((f >> 8) & 255);
+                if (k >= 64) {
+                    return -1;
+                }
+                int v = (f >> 16) * NativeMemory.At<int>(qt, (long)k);
+                NativeMemory.At<int>(blk, (long)NativeMemory.At<int>(zz, (long)k)) = v < -32768 ? -32768 : (v > 32767 ? 32767 : v);
+                result = 1;
+                k = k + 1;
+                continue;
+            }
+            int a = NativeMemory.At<int>(acLook, (long)peek);
+            if (a == 0) {
+                a = JpegHuffTable.DecodeSlowPacked(acTab, (int)(buf >> (cnt - 16)) & 65535);
+                if (a < 0) {
+                    return -1;
+                }
+            }
+            cnt = cnt - (a >> 8);
+            if (cnt < zpb) {
+                return -1;
+            }
+            int s = a & 15;
+            int r = (a >> 4) & 15;
+            if (s == 0) {
+                if (r == 15) {
+                    k = k + 16;
+                    continue;
+                }
+                break;
+            }
+            k = k + r;
+            if (k >= 64) {
+                return -1;
+            }
+            cnt = cnt - s;
+            if (cnt < zpb) {
+                return -1;
+            }
+            int rawAc = (int)(buf >> cnt) & ((1 << s) - 1);
+            int val = rawAc < (1 << (s - 1)) ? rawAc - ((1 << s) - 1) : rawAc;
+            int vq = val * NativeMemory.At<int>(qt, (long)k);
+            NativeMemory.At<int>(blk, (long)NativeMemory.At<int>(zz, (long)k)) = vq < -32768 ? -32768 : (vq > 32767 ? 32767 : vq);
+            result = 1;
+            k = k + 1;
+        }
+        rd.Pos = pos;
+        rd.BitBuf = buf;
+        rd.BitCount = cnt;
+        return result;
+    }
+
+    private static byte Clamp(int v) {
+        return (byte)(v < 0 ? 0 : (v > 255 ? 255 : v));
+    }
+
+    // IDCT of blk (natural order) into dst (row stride `stride`), then clears blk.
+    // kind 0 = DC only (the full transform reduces to one value), else general.
+    public static void Idct(nint blk, nint tmp, nint dst, int stride, int kind) {
+        int bias = 16842752; // (128 << 17) + (1 << 16)
+        if (kind == 0) {
+            int d0 = NativeMemory.At<int>(blk, 0L);
+            NativeMemory.At<int>(blk, 0L) = 0;
+            byte dv = JpegBaseline.Clamp((((d0 << 2) << 12) + bias) >> 17);
+            long fill = (long)(dv & 255) * 72340172838076673L; // 0x0101010101010101
+            for (int row = 0; row < 8; row = row + 1) {
+                NativeMemory.At<long>(dst + (nint)(row * stride), 0L) = fill;
+            }
+            return;
+        }
+
+        // Pass 1: columns (output scaled by 4 = 1 << 2)
+        for (int col = 0; col < 8; col = col + 1) {
+            int d0 = NativeMemory.At<int>(blk, (long)col);
+            int d1 = NativeMemory.At<int>(blk, (long)(col + 8));
+            int d2 = NativeMemory.At<int>(blk, (long)(col + 16));
+            int d3 = NativeMemory.At<int>(blk, (long)(col + 24));
+            int d4 = NativeMemory.At<int>(blk, (long)(col + 32));
+            int d5 = NativeMemory.At<int>(blk, (long)(col + 40));
+            int d6 = NativeMemory.At<int>(blk, (long)(col + 48));
+            int d7 = NativeMemory.At<int>(blk, (long)(col + 56));
+
+            if ((d1 | d2 | d3 | d4 | d5 | d6 | d7) == 0) {
+                int dc = d0 << 2;
+                NativeMemory.At<int>(tmp, (long)col) = dc;
+                NativeMemory.At<int>(tmp, (long)(col + 8)) = dc;
+                NativeMemory.At<int>(tmp, (long)(col + 16)) = dc;
+                NativeMemory.At<int>(tmp, (long)(col + 24)) = dc;
+                NativeMemory.At<int>(tmp, (long)(col + 32)) = dc;
+                NativeMemory.At<int>(tmp, (long)(col + 40)) = dc;
+                NativeMemory.At<int>(tmp, (long)(col + 48)) = dc;
+                NativeMemory.At<int>(tmp, (long)(col + 56)) = dc;
+                continue;
+            }
+
+            int p1 = (d2 + d6) * 2217;
+            int t2 = p1 + d6 * -7568;
+            int t3 = p1 + d2 * 3135;
+            int t0 = (d0 + d4) << 12;
+            int t1 = (d0 - d4) << 12;
+
+            int x0 = t0 + t3 + 512;
+            int x3 = t0 - t3 + 512;
+            int x1 = t1 + t2 + 512;
+            int x2 = t1 - t2 + 512;
+
+            int o0 = d7;
+            int o1 = d5;
+            int o2 = d3;
+            int o3 = d1;
+            int p3 = o0 + o2;
+            int p4 = o1 + o3;
+            int op1 = o0 + o3;
+            int op2 = o1 + o2;
+            int p5 = (p3 + p4) * 4816;
+
+            o0 = o0 * 1223;
+            o1 = o1 * 8410;
+            o2 = o2 * 12586;
+            o3 = o3 * 6149;
+
+            op1 = p5 + op1 * -3686;
+            op2 = p5 + op2 * -10498;
+            p3 = p3 * -8035;
+            p4 = p4 * -1598;
+
+            o3 = o3 + op1 + p4;
+            o2 = o2 + op2 + p3;
+            o1 = o1 + op2 + p4;
+            o0 = o0 + op1 + p3;
+
+            NativeMemory.At<int>(tmp, (long)col) = (x0 + o3) >> 10;
+            NativeMemory.At<int>(tmp, (long)(col + 56)) = (x0 - o3) >> 10;
+            NativeMemory.At<int>(tmp, (long)(col + 8)) = (x1 + o2) >> 10;
+            NativeMemory.At<int>(tmp, (long)(col + 48)) = (x1 - o2) >> 10;
+            NativeMemory.At<int>(tmp, (long)(col + 16)) = (x2 + o1) >> 10;
+            NativeMemory.At<int>(tmp, (long)(col + 40)) = (x2 - o1) >> 10;
+            NativeMemory.At<int>(tmp, (long)(col + 24)) = (x3 + o0) >> 10;
+            NativeMemory.At<int>(tmp, (long)(col + 32)) = (x3 - o0) >> 10;
+        }
+        for (int i = 0; i < 32; i = i + 1) {
+            NativeMemory.At<long>(blk, (long)i) = 0L;
+        }
+
+        // Pass 2: rows (adds +128 level shift + 0.5 rounding, >> 17, clamp 0..255)
+        for (int row = 0; row < 8; row = row + 1) {
+            int rOff = row * 8;
+            int v0 = NativeMemory.At<int>(tmp, (long)rOff);
+            int v1 = NativeMemory.At<int>(tmp, (long)(rOff + 1));
+            int v2 = NativeMemory.At<int>(tmp, (long)(rOff + 2));
+            int v3 = NativeMemory.At<int>(tmp, (long)(rOff + 3));
+            int v4 = NativeMemory.At<int>(tmp, (long)(rOff + 4));
+            int v5 = NativeMemory.At<int>(tmp, (long)(rOff + 5));
+            int v6 = NativeMemory.At<int>(tmp, (long)(rOff + 6));
+            int v7 = NativeMemory.At<int>(tmp, (long)(rOff + 7));
+            nint o = dst + (nint)(row * stride);
+
+            if ((v1 | v2 | v3 | v4 | v5 | v6 | v7) == 0) {
+                byte val = JpegBaseline.Clamp(((v0 << 12) + bias) >> 17);
+                NativeMemory.At<long>(o, 0L) = (long)(val & 255) * 72340172838076673L;
+                continue;
+            }
+
+            int p1 = (v2 + v6) * 2217;
+            int t2 = p1 + v6 * -7568;
+            int t3 = p1 + v2 * 3135;
+            int t0 = (v0 + v4) << 12;
+            int t1 = (v0 - v4) << 12;
+
+            int x0 = t0 + t3 + bias;
+            int x3 = t0 - t3 + bias;
+            int x1 = t1 + t2 + bias;
+            int x2 = t1 - t2 + bias;
+
+            int o0 = v7;
+            int o1 = v5;
+            int o2 = v3;
+            int o3 = v1;
+            int p3 = o0 + o2;
+            int p4 = o1 + o3;
+            int op1 = o0 + o3;
+            int op2 = o1 + o2;
+            int p5 = (p3 + p4) * 4816;
+
+            o0 = o0 * 1223;
+            o1 = o1 * 8410;
+            o2 = o2 * 12586;
+            o3 = o3 * 6149;
+
+            op1 = p5 + op1 * -3686;
+            op2 = p5 + op2 * -10498;
+            p3 = p3 * -8035;
+            p4 = p4 * -1598;
+
+            o3 = o3 + op1 + p4;
+            o2 = o2 + op2 + p3;
+            o1 = o1 + op2 + p4;
+            o0 = o0 + op1 + p3;
+
+            NativeMemory.At<byte>(o, 0L) = JpegBaseline.Clamp((x0 + o3) >> 17);
+            NativeMemory.At<byte>(o, 7L) = JpegBaseline.Clamp((x0 - o3) >> 17);
+            NativeMemory.At<byte>(o, 1L) = JpegBaseline.Clamp((x1 + o2) >> 17);
+            NativeMemory.At<byte>(o, 6L) = JpegBaseline.Clamp((x1 - o2) >> 17);
+            NativeMemory.At<byte>(o, 2L) = JpegBaseline.Clamp((x2 + o1) >> 17);
+            NativeMemory.At<byte>(o, 5L) = JpegBaseline.Clamp((x2 - o1) >> 17);
+            NativeMemory.At<byte>(o, 3L) = JpegBaseline.Clamp((x3 + o0) >> 17);
+            NativeMemory.At<byte>(o, 4L) = JpegBaseline.Clamp((x3 - o0) >> 17);
+        }
+    }
+
+        // Per scan component: plane pointer, plane stride, H, V, quant table
+    // pointer, packed DC table pointer, packed AC table pointer — gathered once
+    // so the MCU loop (and its worker threads) touch no shared objects.
+    public static long[] BuildPlan(JpegDecoderState st, int[] scanCompIdx, int ns) {
+        long[] plan = new long[ns * 8];
+        for (int si = 0; si < ns; si = si + 1) {
+            JpegComponent comp = st.Components[scanCompIdx[si]];
+            plan[si * 8] = (long)(nint)comp.Plane;
+            plan[si * 8 + 1] = (long)comp.PlaneWidth;
+            plan[si * 8 + 2] = (long)comp.H;
+            plan[si * 8 + 3] = (long)comp.V;
+            plan[si * 8 + 4] = (long)((nint)st.QuantTables + (nint)(comp.QuantId * 256));
+            plan[si * 8 + 5] = (long)st.DcTables[comp.DcTableId].PackedPtr;
+            plan[si * 8 + 6] = (long)st.AcTables[comp.AcTableId].PackedPtr;
+        }
+        return plan;
+    }
+
+    // Decodes MCUs [mcuFirst, mcuEnd) of an interleaved scan straight into the
+    // planes. preds holds one DC predictor per scan component.
+    public static bool DecodeMcus(JpegBitReader rd, long[] plan, int ns, int mcuCols, nint zz, int mcuFirst, int mcuEnd, int[] preds, int[] blk, int[] tmp) {
+        nint blkP = (nint)blk;
+        nint tmpP = (nint)tmp;
+        nint predP = (nint)preds;
+        nint pl = (nint)plan;
+        for (int m = mcuFirst; m < mcuEnd; m = m + 1) {
+            int my = m / mcuCols;
+            int mx = m - my * mcuCols;
+            for (int si = 0; si < ns; si = si + 1) {
+                nint rec = pl + (nint)(si * 64);
+                nint plane = (nint)NativeMemory.At<long>(rec, 0L);
+                int stride = (int)NativeMemory.At<long>(rec, 1L);
+                int ch = (int)NativeMemory.At<long>(rec, 2L);
+                int cv = (int)NativeMemory.At<long>(rec, 3L);
+                nint qt = (nint)NativeMemory.At<long>(rec, 4L);
+                nint dcTab = (nint)NativeMemory.At<long>(rec, 5L);
+                nint acTab = (nint)NativeMemory.At<long>(rec, 6L);
+                nint pred = predP + (nint)(si * 4);
+                for (int vy = 0; vy < cv; vy = vy + 1) {
+                    nint rowP = plane + (nint)(((my * cv + vy) * 8) * stride);
+                    for (int vx = 0; vx < ch; vx = vx + 1) {
+                        int kind = JpegBaseline.DecodeBlock(rd, dcTab, acTab, pred, qt, zz, blkP);
+                        if (kind < 0) {
+                            return false;
+                        }
+                        JpegBaseline.Idct(blkP, tmpP, rowP + (nint)((mx * ch + vx) * 8), stride, kind);
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    // Finds the start offset of every restart interval after the first: each
+    // interval ends at the first marker after its start (the bit reader never
+    // reads past one), which must be an RST. Returns false on any other marker
+    // or when the data ends first, leaving the scan to the serial path.
+    private static bool FindIntervals(byte[] data, int start, int[] starts, int count) {
+        nint d = (nint)data;
+        int len = data.Length;
+        int p = start;
+        starts[0] = start;
+        for (int i = 1; i < count; i = i + 1) {
+            bool found = false;
+            while (p < len) {
+                int b = NativeMemory.At<byte>(d, (long)p) & 255;
+                p = p + 1;
+                if (b != 255) {
+                    continue;
+                }
+                int next = 0;
+                while (p < len) {
+                    next = NativeMemory.At<byte>(d, (long)p) & 255;
+                    p = p + 1;
+                    if (next != 255) {
+                        break;
+                    }
+                }
+                if (next == 0) {
+                    continue;
+                }
+                if (next >= 0xD0 && next <= 0xD7) {
+                    found = true;
+                    break;
+                }
+                return false;
+            }
+            if (!found) {
+                return false;
+            }
+            starts[i] = p;
+        }
+        return true;
+    }
+
+    // Parallel decode of an interleaved scan with restart intervals. Returns
+    // 1 on success, 0 on a decode error, -1 when not applicable (serial path).
+    public static int TryDecodeParallel(JpegDecoderState st, int[] scanCompIdx, int ns, int dataStart) {
+        int interval = st.RestartInterval;
+        int totalMcus = st.McuCols * st.McuRows;
+        if (interval <= 0 || totalMcus <= interval || Parallel.ProcessorCount < 2) {
+            return -1;
+        }
+        int count = (totalMcus + interval - 1) / interval;
+        if (count < 4) {
+            return -1;
+        }
+        int[] starts = new int[count];
+        if (!JpegBaseline.FindIntervals(st.Data, dataStart, starts, count)) {
+            return -1;
+        }
+        long[] plan = JpegBaseline.BuildPlan(st, scanCompIdx, ns);
+        int mcuCols = st.McuCols;
+        nint zz = (nint)st.Zigzag;
+        int[] failed = new int[1];
+        int[] tail = new int[3]; // last interval: Pos, HitMarker, Marker
+        byte[] data = st.Data;
+        // ~4 intervals per task keeps scheduling cheap; ForRange splits [0, groups).
+        int per = 4;
+        int groups = (count + per - 1) / per;
+        Parallel.ForRange(0, groups, (int g0, int g1) => {
+            int[] preds = new int[4];
+            int[] blk = new int[64];
+            int[] tmp = new int[64];
+            for (int g = g0; g < g1; g = g + 1) {
+                int iEnd = (g + 1) * per;
+                if (iEnd > count) {
+                    iEnd = count;
+                }
+                for (int i = g * per; i < iEnd; i = i + 1) {
+                    if (failed[0] != 0) {
+                        return;
+                    }
+                    JpegBitReader rd = new JpegBitReader(data, starts[i], data.Length);
+                    preds[0] = 0;
+                    preds[1] = 0;
+                    preds[2] = 0;
+                    preds[3] = 0;
+                    int m0 = i * interval;
+                    int m1 = m0 + interval;
+                    if (m1 > totalMcus) {
+                        m1 = totalMcus;
+                    }
+                    if (!JpegBaseline.DecodeMcus(rd, plan, ns, mcuCols, zz, m0, m1, preds, blk, tmp)) {
+                        failed[0] = 1;
+                        return;
+                    }
+                    if (i == count - 1) {
+                        tail[0] = rd.Pos;
+                        tail[1] = rd.HitMarker ? 1 : 0;
+                        tail[2] = rd.Marker;
+                    }
+                }
+            }
+        });
+        if (failed[0] != 0) {
+            return 0;
+        }
+        st.Pos = tail[0];
+        if (tail[1] != 0) {
+            st.PendingMarker = tail[2];
+        }
+        return 1;
+    }
+}

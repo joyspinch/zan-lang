@@ -11,11 +11,22 @@ using System;
 namespace System.Drawing.Imaging.Codecs;
 
 internal class JpegHuffTable {
-    public const int FastBits = 8;
-    public const int FastSize = 256;
+    public const int FastBits = 9;
+    public const int FastSize = 512;
 
     public bool Defined;
-    public int[] Fast;       // (len << 8) | sym; 0 means > FastBits or invalid
+    public int[] Fast;       // (len << 8) | sym for codes of <= FastBits bits; 0 = longer/invalid
+    // AC run/value shortcut: when code length + magnitude bits <= FastBits the
+    // whole coefficient decodes in one probe: (value << 16) | (run << 8) | totalBits.
+    public int[] AcFast;
+    // Packed copy for the pointer-based hot paths (JpegBaseline): Fast[512] |
+    // AcFast[512] | MaxCode[17] | FirstIndex[17] | FirstCode[17] | SymbolCount |
+    // Symbols[256], all ints.
+    public const int PackedSize = 1333;
+    public int[] Packed;
+    public nint FastPtr;
+    public nint AcFastPtr;
+    public nint PackedPtr;
     public int[] FirstCode;  // indexed 1..16
     public int[] MaxCode;    // indexed 1..16 (-1 if count == 0)
     public int[] FirstIndex; // indexed 1..16
@@ -25,6 +36,11 @@ internal class JpegHuffTable {
     public JpegHuffTable() {
         this.Defined = false;
         this.Fast = new int[JpegHuffTable.FastSize];
+        this.AcFast = new int[JpegHuffTable.FastSize];
+        this.Packed = new int[JpegHuffTable.PackedSize];
+        this.FastPtr = (nint)this.Packed;
+        this.AcFastPtr = (nint)this.Packed + (nint)2048;
+        this.PackedPtr = (nint)this.Packed;
         this.FirstCode = new int[17];
         this.MaxCode = new int[17];
         this.FirstIndex = new int[17];
@@ -76,8 +92,65 @@ internal class JpegHuffTable {
             code = (code + cnt) << 1;
         }
 
+        int[] acFast = this.AcFast;
+        for (int i = 0; i < JpegHuffTable.FastSize; i = i + 1) {
+            acFast[i] = 0;
+            int e = fast[i];
+            if (e == 0) {
+                continue;
+            }
+            int len = e >> 8;
+            int rs = e & 255;
+            int run = rs >> 4;
+            int mag = rs & 15;
+            if (mag == 0 || len + mag > JpegHuffTable.FastBits) {
+                continue;
+            }
+            int raw = (i >> (JpegHuffTable.FastBits - len - mag)) & ((1 << mag) - 1);
+            int val = JpegDecoderState.ExtendSign(raw, mag);
+            acFast[i] = (val << 16) | (run << 8) | (len + mag);
+        }
+        int[] pk = this.Packed;
+        for (int i = 0; i < 512; i = i + 1) {
+            pk[i] = fast[i];
+            pk[512 + i] = acFast[i];
+        }
+        for (int i = 0; i < 17; i = i + 1) {
+            pk[1024 + i] = this.MaxCode[i];
+            pk[1041 + i] = this.FirstIndex[i];
+            pk[1058 + i] = this.FirstCode[i];
+        }
+        pk[1075] = this.SymbolCount;
+        for (int i = 0; i < 256; i = i + 1) {
+            pk[1076 + i] = this.Symbols[i] & 255;
+        }
+
         this.Defined = true;
         return true;
+    }
+
+    // Codes longer than FastBits: canonical search; code16 holds the next 16
+    // stream bits. Returns (len << 8) | sym, or -1 for an invalid code.
+    public int DecodeSlow(int code16) {
+        return JpegHuffTable.DecodeSlowPacked(this.PackedPtr, code16);
+    }
+
+    public static int DecodeSlowPacked(nint pk, int code16) {
+        for (int len = JpegHuffTable.FastBits + 1; len <= 16; len = len + 1) {
+            int maxC = NativeMemory.At<int>(pk, (long)(1024 + len));
+            if (maxC < 0) {
+                continue;
+            }
+            int bits = code16 >> (16 - len);
+            if (bits <= maxC) {
+                int idx = NativeMemory.At<int>(pk, (long)(1041 + len)) + (bits - NativeMemory.At<int>(pk, (long)(1058 + len)));
+                if (idx < 0 || idx >= NativeMemory.At<int>(pk, 1075L)) {
+                    return -1;
+                }
+                return (len << 8) | NativeMemory.At<int>(pk, (long)(1076 + idx));
+            }
+        }
+        return -1;
     }
 }
 
@@ -123,8 +196,11 @@ internal class JpegBitReader {
     public bool HitMarker;
     public int Marker;
 
+    public nint DataPtr;
+
     public JpegBitReader(byte[] data, int start, int end) {
         this.Data = data;
+        this.DataPtr = (nint)data;
         this.Pos = start;
         this.End = end;
         this.BitBuf = 0UL;
@@ -182,37 +258,19 @@ internal class JpegBitReader {
         if (this.BitCount < 16) {
             this.FillBits(16);
         }
-        int peek8 = (int)((this.BitBuf >> (this.BitCount - 8)) & 255UL);
-        int entry = table.Fast[peek8];
-        if (entry != 0) {
-            int len = entry >> 8;
-            this.BitCount = this.BitCount - len;
-            if (this.BitCount < this.ZeroPadBits) {
+        int peek = (int)((this.BitBuf >> (this.BitCount - JpegHuffTable.FastBits)) & 511UL);
+        int entry = NativeMemory.At<int>(table.FastPtr, (long)peek);
+        if (entry == 0) {
+            entry = table.DecodeSlow((int)((this.BitBuf >> (this.BitCount - 16)) & 65535UL));
+            if (entry < 0) {
                 return -1;
             }
-            return entry & 255;
         }
-
-        int code16 = (int)((this.BitBuf >> (this.BitCount - 16)) & 65535UL);
-        for (int len = JpegHuffTable.FastBits + 1; len <= 16; len = len + 1) {
-            int maxC = table.MaxCode[len];
-            if (maxC < 0) {
-                continue;
-            }
-            int bits = code16 >> (16 - len);
-            if (bits <= maxC) {
-                int idx = table.FirstIndex[len] + (bits - table.FirstCode[len]);
-                if (idx < 0 || idx >= table.SymbolCount) {
-                    return -1;
-                }
-                this.BitCount = this.BitCount - len;
-                if (this.BitCount < this.ZeroPadBits) {
-                    return -1;
-                }
-                return table.Symbols[idx] & 255;
-            }
+        this.BitCount = this.BitCount - (entry >> 8);
+        if (this.BitCount < this.ZeroPadBits) {
+            return -1;
         }
-        return -1;
+        return entry & 255;
     }
 
     public int ReadBits(int n) {
@@ -566,209 +624,6 @@ internal class JpegDecoderState {
         return v;
     }
 
-    private bool DecodeBlock(JpegBitReader reader, JpegComponent comp, JpegHuffTable dcTbl, JpegHuffTable acTbl, int qtOff) {
-        int[] coeffs = this.BlockCoeffs;
-        int[] qt = this.QuantTables;
-        int[] zz = this.Zigzag;
-        for (int i = 0; i < 64; i = i + 1) {
-            coeffs[i] = 0;
-        }
-
-        int dcCat = reader.DecodeHuff(dcTbl);
-        if (dcCat < 0 || dcCat > 15) {
-            return false;
-        }
-        int diff = 0;
-        if (dcCat > 0) {
-            int raw = reader.ReadBits(dcCat);
-            if (raw < 0) {
-                return false;
-            }
-            diff = JpegDecoderState.ExtendSign(raw, dcCat);
-        }
-        comp.DcPred = comp.DcPred + diff;
-        coeffs[0] = JpegDecoderState.ClampCoeff(comp.DcPred * qt[qtOff]);
-
-        int k = 1;
-        while (k < 64) {
-            int rs = reader.DecodeHuff(acTbl);
-            if (rs < 0) {
-                return false;
-            }
-            int s = rs & 15;
-            int r = (rs >> 4) & 15;
-            if (s == 0) {
-                if (r == 15) {
-                    k = k + 16;
-                    continue;
-                }
-                break;
-            }
-            k = k + r;
-            if (k >= 64) {
-                return false;
-            }
-            int rawAc = reader.ReadBits(s);
-            if (rawAc < 0) {
-                return false;
-            }
-            int val = JpegDecoderState.ExtendSign(rawAc, s);
-            coeffs[zz[k]] = JpegDecoderState.ClampCoeff(val * qt[qtOff + k]);
-            k = k + 1;
-        }
-        return true;
-    }
-
-    // Separable 2-pass integer fixed-point 8x8 Loeffler/IJG IDCT (12-bit precision).
-    // Writes clamped 8-bit sample values into dstPlane at (dstX, dstY).
-    public void IdctBlockToPlane(byte[] dstPlane, int stride, int dstX, int dstY) {
-        int[] d = this.BlockCoeffs;
-        int[] tmp = this.IdctTemp;
-
-        // Pass 1: columns (output scaled by 4 = 1 << 2)
-        for (int col = 0; col < 8; col = col + 1) {
-            int d0 = d[col];
-            int d1 = d[col + 8];
-            int d2 = d[col + 16];
-            int d3 = d[col + 24];
-            int d4 = d[col + 32];
-            int d5 = d[col + 40];
-            int d6 = d[col + 48];
-            int d7 = d[col + 56];
-
-            if (d1 == 0 && d2 == 0 && d3 == 0 && d4 == 0 && d5 == 0 && d6 == 0 && d7 == 0) {
-                int dc = d0 << 2;
-                tmp[col] = dc;
-                tmp[col + 8] = dc;
-                tmp[col + 16] = dc;
-                tmp[col + 24] = dc;
-                tmp[col + 32] = dc;
-                tmp[col + 40] = dc;
-                tmp[col + 48] = dc;
-                tmp[col + 56] = dc;
-                continue;
-            }
-
-            int p1 = (d2 + d6) * 2217;
-            int t2 = p1 + d6 * -7568;
-            int t3 = p1 + d2 * 3135;
-            int t0 = (d0 + d4) << 12;
-            int t1 = (d0 - d4) << 12;
-
-            int x0 = t0 + t3 + 512;
-            int x3 = t0 - t3 + 512;
-            int x1 = t1 + t2 + 512;
-            int x2 = t1 - t2 + 512;
-
-            int o0 = d7;
-            int o1 = d5;
-            int o2 = d3;
-            int o3 = d1;
-            int p3 = o0 + o2;
-            int p4 = o1 + o3;
-            int op1 = o0 + o3;
-            int op2 = o1 + o2;
-            int p5 = (p3 + p4) * 4816;
-
-            o0 = o0 * 1223;
-            o1 = o1 * 8410;
-            o2 = o2 * 12586;
-            o3 = o3 * 6149;
-
-            op1 = p5 + op1 * -3686;
-            op2 = p5 + op2 * -10498;
-            p3 = p3 * -8035;
-            p4 = p4 * -1598;
-
-            o3 = o3 + op1 + p4;
-            o2 = o2 + op2 + p3;
-            o1 = o1 + op2 + p4;
-            o0 = o0 + op1 + p3;
-
-            tmp[col] = (x0 + o3) >> 10;
-            tmp[col + 56] = (x0 - o3) >> 10;
-            tmp[col + 8] = (x1 + o2) >> 10;
-            tmp[col + 48] = (x1 - o2) >> 10;
-            tmp[col + 16] = (x2 + o1) >> 10;
-            tmp[col + 40] = (x2 - o1) >> 10;
-            tmp[col + 24] = (x3 + o0) >> 10;
-            tmp[col + 32] = (x3 - o0) >> 10;
-        }
-
-        // Pass 2: rows (adds +128 level shift + 0.5 rounding, >> 17, clamp 0..255)
-        int bias = 16842752; // (128 << 17) + (1 << 16)
-        for (int row = 0; row < 8; row = row + 1) {
-            int rOff = row * 8;
-            int v0 = tmp[rOff];
-            int v1 = tmp[rOff + 1];
-            int v2 = tmp[rOff + 2];
-            int v3 = tmp[rOff + 3];
-            int v4 = tmp[rOff + 4];
-            int v5 = tmp[rOff + 5];
-            int v6 = tmp[rOff + 6];
-            int v7 = tmp[rOff + 7];
-
-            int dstOff = (dstY + row) * stride + dstX;
-            if (v1 == 0 && v2 == 0 && v3 == 0 && v4 == 0 && v5 == 0 && v6 == 0 && v7 == 0) {
-                byte val = DecodedImage.ClampByte(((v0 << 12) + bias) >> 17);
-                dstPlane[dstOff] = val;
-                dstPlane[dstOff + 1] = val;
-                dstPlane[dstOff + 2] = val;
-                dstPlane[dstOff + 3] = val;
-                dstPlane[dstOff + 4] = val;
-                dstPlane[dstOff + 5] = val;
-                dstPlane[dstOff + 6] = val;
-                dstPlane[dstOff + 7] = val;
-                continue;
-            }
-
-            int p1 = (v2 + v6) * 2217;
-            int t2 = p1 + v6 * -7568;
-            int t3 = p1 + v2 * 3135;
-            int t0 = (v0 + v4) << 12;
-            int t1 = (v0 - v4) << 12;
-
-            int x0 = t0 + t3 + bias;
-            int x3 = t0 - t3 + bias;
-            int x1 = t1 + t2 + bias;
-            int x2 = t1 - t2 + bias;
-
-            int o0 = v7;
-            int o1 = v5;
-            int o2 = v3;
-            int o3 = v1;
-            int p3 = o0 + o2;
-            int p4 = o1 + o3;
-            int op1 = o0 + o3;
-            int op2 = o1 + o2;
-            int p5 = (p3 + p4) * 4816;
-
-            o0 = o0 * 1223;
-            o1 = o1 * 8410;
-            o2 = o2 * 12586;
-            o3 = o3 * 6149;
-
-            op1 = p5 + op1 * -3686;
-            op2 = p5 + op2 * -10498;
-            p3 = p3 * -8035;
-            p4 = p4 * -1598;
-
-            o3 = o3 + op1 + p4;
-            o2 = o2 + op2 + p3;
-            o1 = o1 + op2 + p4;
-            o0 = o0 + op1 + p3;
-
-            dstPlane[dstOff] = DecodedImage.ClampByte((x0 + o3) >> 17);
-            dstPlane[dstOff + 7] = DecodedImage.ClampByte((x0 - o3) >> 17);
-            dstPlane[dstOff + 1] = DecodedImage.ClampByte((x1 + o2) >> 17);
-            dstPlane[dstOff + 6] = DecodedImage.ClampByte((x1 - o2) >> 17);
-            dstPlane[dstOff + 2] = DecodedImage.ClampByte((x2 + o1) >> 17);
-            dstPlane[dstOff + 5] = DecodedImage.ClampByte((x2 - o1) >> 17);
-            dstPlane[dstOff + 3] = DecodedImage.ClampByte((x3 + o0) >> 17);
-            dstPlane[dstOff + 4] = DecodedImage.ClampByte((x3 - o0) >> 17);
-        }
-    }
-
     public bool ParseAndDecodeSos(int segStart, int segEnd) {
         if (!this.HasFrame || segEnd - segStart < 6) {
             return false;
@@ -817,84 +672,87 @@ internal class JpegDecoderState {
             return false;
         }
 
-        JpegBitReader reader = new JpegBitReader(this.Data, segEnd, this.Data.Length);
         int rstInterval = this.RestartInterval;
-        int mcuSinceRst = 0;
-        int expectedRst = 0;
+        if (ns > 1 && rstInterval > 0) {
+            int par = JpegBaseline.TryDecodeParallel(this, scanCompIdx, ns, segEnd);
+            if (par == 0) {
+                return false;
+            }
+            if (par > 0) {
+                this.DecodedAnyScan = true;
+                return true;
+            }
+        }
+
+        JpegBitReader reader = new JpegBitReader(this.Data, segEnd, this.Data.Length);
+        int[] preds = new int[4];
+        int[] blk = this.BlockCoeffs;
+        int[] tmp = this.IdctTemp;
+        for (int i = 0; i < 64; i = i + 1) {
+            blk[i] = 0;
+        }
 
         if (ns == 1) {
             // Non-interleaved scan (single component): row-major 8x8 blocks
             JpegComponent comp = this.Components[scanCompIdx[0]];
-            JpegHuffTable dcTbl = this.DcTables[comp.DcTableId];
-            JpegHuffTable acTbl = this.AcTables[comp.AcTableId];
-            int qtOff = comp.QuantId * 64;
+            nint dcTab = this.DcTables[comp.DcTableId].PackedPtr;
+            nint acTab = this.AcTables[comp.AcTableId].PackedPtr;
+            nint qt = (nint)this.QuantTables + (nint)(comp.QuantId * 256);
+            nint zz = (nint)this.Zigzag;
+            nint blkP = (nint)blk;
+            nint tmpP = (nint)tmp;
+            nint predP = (nint)preds;
+            nint plane = (nint)comp.Plane;
+            int stride = comp.PlaneWidth;
             int blockCols = (comp.SampleWidth + 7) / 8;
             int blockRows = (comp.SampleHeight + 7) / 8;
             int totalBlocks = blockCols * blockRows;
             int doneBlocks = 0;
+            int sinceRst = 0;
 
             for (int by = 0; by < blockRows; by = by + 1) {
+                nint rowP = plane + (nint)(by * 8 * stride);
                 for (int bx = 0; bx < blockCols; bx = bx + 1) {
-                    if (!this.DecodeBlock(reader, comp, dcTbl, acTbl, qtOff)) {
+                    int kind = JpegBaseline.DecodeBlock(reader, dcTab, acTab, predP, qt, zz, blkP);
+                    if (kind < 0) {
                         return false;
                     }
-                    this.IdctBlockToPlane(comp.Plane, comp.PlaneWidth, bx * 8, by * 8);
+                    JpegBaseline.Idct(blkP, tmpP, rowP + (nint)(bx * 8), stride, kind);
                     doneBlocks = doneBlocks + 1;
                     if (rstInterval > 0) {
-                        mcuSinceRst = mcuSinceRst + 1;
-                        if (mcuSinceRst == rstInterval && doneBlocks < totalBlocks) {
-                            comp.DcPred = 0;
-                            if (!reader.ConsumeRestartMarker(expectedRst)) {
+                        sinceRst = sinceRst + 1;
+                        if (sinceRst == rstInterval && doneBlocks < totalBlocks) {
+                            preds[0] = 0;
+                            if (!reader.ConsumeRestartMarker(0)) {
                                 return false;
                             }
-                            expectedRst = (expectedRst + 1) & 7;
-                            mcuSinceRst = 0;
+                            sinceRst = 0;
                         }
                     }
                 }
             }
         } else {
-            // Interleaved scan: MCU grid
+            // Interleaved scan: MCU grid, one restart interval (or the whole scan) at a time.
             int totalMcus = this.McuCols * this.McuRows;
-            int doneMcus = 0;
-
-            for (int my = 0; my < this.McuRows; my = my + 1) {
-                for (int mx = 0; mx < this.McuCols; mx = mx + 1) {
-                    for (int si = 0; si < ns; si = si + 1) {
-                        JpegComponent comp = this.Components[scanCompIdx[si]];
-                        JpegHuffTable dcTbl = this.DcTables[comp.DcTableId];
-                        JpegHuffTable acTbl = this.AcTables[comp.AcTableId];
-                        int qtOff = comp.QuantId * 64;
-                        int baseBx = mx * comp.H;
-                        int baseBy = my * comp.V;
-                        for (int vy = 0; vy < comp.V; vy = vy + 1) {
-                            for (int vx = 0; vx < comp.H; vx = vx + 1) {
-                                if (!this.DecodeBlock(reader, comp, dcTbl, acTbl, qtOff)) {
-                                    return false;
-                                }
-                                this.IdctBlockToPlane(
-                                    comp.Plane,
-                                    comp.PlaneWidth,
-                                    (baseBx + vx) * 8,
-                                    (baseBy + vy) * 8
-                                );
-                            }
-                        }
+            long[] plan = JpegBaseline.BuildPlan(this, scanCompIdx, ns);
+            nint zzP = (nint)this.Zigzag;
+            int step = rstInterval > 0 ? rstInterval : totalMcus;
+            for (int m0 = 0; m0 < totalMcus; m0 = m0 + step) {
+                if (m0 > 0) {
+                    preds[0] = 0;
+                    preds[1] = 0;
+                    preds[2] = 0;
+                    preds[3] = 0;
+                    if (!reader.ConsumeRestartMarker(0)) {
+                        return false;
                     }
-                    doneMcus = doneMcus + 1;
-                    if (rstInterval > 0) {
-                        mcuSinceRst = mcuSinceRst + 1;
-                        if (mcuSinceRst == rstInterval && doneMcus < totalMcus) {
-                            for (int si = 0; si < ns; si = si + 1) {
-                                this.Components[scanCompIdx[si]].DcPred = 0;
-                            }
-                            if (!reader.ConsumeRestartMarker(expectedRst)) {
-                                return false;
-                            }
-                            expectedRst = (expectedRst + 1) & 7;
-                            mcuSinceRst = 0;
-                        }
-                    }
+                }
+                int m1 = m0 + step;
+                if (m1 > totalMcus) {
+                    m1 = totalMcus;
+                }
+                if (!JpegBaseline.DecodeMcus(reader, plan, ns, this.McuCols, zzP, m0, m1, preds, blk, tmp)) {
+                    return false;
                 }
             }
         }
@@ -907,190 +765,8 @@ internal class JpegDecoderState {
         return true;
     }
 
-    // Produces output row y of one component, upsampled to full resolution
-    // (fancy triangle filter for 2x horizontal / vertical / both, nearest for
-    // other ratios), into row[0..w). Integer only, no allocation.
-    private static void UpsampleRow(JpegComponent comp, int y, int w, int maxH, int maxV, byte[] row, int[] acc) {
-        byte[] plane = comp.Plane;
-        int stride = comp.PlaneWidth;
-        int sw = comp.SampleWidth;
-        int sh = comp.SampleHeight;
-        int h = comp.H;
-        int v = comp.V;
-
-        if (h == maxH && v == maxV) {
-            NativeMemory.Copy((nint)row, (nint)plane + (nint)(y * stride), w);
-            return;
-        }
-
-        if (h * 2 == maxH && v == maxV) {
-            int rowOff = y * stride;
-            for (int x = 0; x < w; x = x + 1) {
-                int cx = x >> 1;
-                int nx = (x & 1) == 0 ? (cx > 0 ? cx - 1 : 0) : (cx + 1 < sw ? cx + 1 : sw - 1);
-                row[x] = (byte)((3 * (plane[rowOff + cx] & 255) + (plane[rowOff + nx] & 255) + 2) >> 2);
-            }
-            return;
-        }
-
-        if (h == maxH && v * 2 == maxV) {
-            int cy = y >> 1;
-            int ny = (y & 1) == 0 ? (cy > 0 ? cy - 1 : 0) : (cy + 1 < sh ? cy + 1 : sh - 1);
-            int r0 = cy * stride;
-            int r1 = ny * stride;
-            for (int x = 0; x < w; x = x + 1) {
-                row[x] = (byte)((3 * (plane[r0 + x] & 255) + (plane[r1 + x] & 255) + 2) >> 2);
-            }
-            return;
-        }
-
-        if (h * 2 == maxH && v * 2 == maxV) {
-            int cy = y >> 1;
-            int ny = (y & 1) == 0 ? (cy > 0 ? cy - 1 : 0) : (cy + 1 < sh ? cy + 1 : sh - 1);
-            int r0 = cy * stride;
-            int r1 = ny * stride;
-            int cw = ((w + 1) >> 1) + 1;
-            if (cw > sw) {
-                cw = sw;
-            }
-            // Vertical 3:1 pass once per chroma column, then the horizontal 3:1 pass:
-            // 3*(3*p00 + p10) + (3*p01 + p11) == 9*p00 + 3*p01 + 3*p10 + p11.
-            for (int cx = 0; cx < cw; cx = cx + 1) {
-                acc[cx] = 3 * (plane[r0 + cx] & 255) + (plane[r1 + cx] & 255);
-            }
-            for (int x = 0; x < w; x = x + 1) {
-                int cx = x >> 1;
-                int nx = (x & 1) == 0 ? (cx > 0 ? cx - 1 : 0) : (cx + 1 < sw ? cx + 1 : sw - 1);
-                row[x] = (byte)((3 * acc[cx] + acc[nx] + 8) >> 4);
-            }
-            return;
-        }
-
-        // General arbitrary H/V sampling factors 1..4: nearest sample.
-        int sy = (y * v) / maxV;
-        if (sy >= sh) { sy = sh - 1; }
-        int rOff = sy * stride;
-        for (int x = 0; x < w; x = x + 1) {
-            int sx = (x * h) / maxH;
-            if (sx >= sw) { sx = sw - 1; }
-            row[x] = plane[rOff + sx];
-        }
-    }
-
     public DecodedImage AssembleImage() {
-        if (!this.HasFrame || !this.DecodedAnyScan) {
-            return null;
-        }
-        int w = this.Width;
-        int h = this.Height;
-        DecodedImage img = new DecodedImage(w, h);
-        if (!img.IsValid()) {
-            return null;
-        }
-        byte[] dst = img.Pixels;
-        int maxH = this.MaxH;
-        int maxV = this.MaxV;
-        int nc = this.NumComponents;
-
-        if (nc == 1) {
-            JpegComponent c0 = this.Components[0];
-            byte[] p0 = c0.Plane;
-            int s0 = c0.PlaneWidth;
-            int di = 0;
-            for (int y = 0; y < h; y = y + 1) {
-                int rOff = y * s0;
-                for (int x = 0; x < w; x = x + 1) {
-                    byte lum = p0[rOff + x];
-                    dst[di] = lum;
-                    dst[di + 1] = lum;
-                    dst[di + 2] = lum;
-                    dst[di + 3] = (byte)255;
-                    di = di + 4;
-                }
-            }
-            return img;
-        }
-
-        JpegComponent comp0 = this.Components[0];
-        JpegComponent comp1 = this.Components[1];
-        JpegComponent comp2 = this.Components[2];
-        byte[] row0 = new byte[w];
-        byte[] row1 = new byte[w];
-        byte[] row2 = new byte[w];
-        int[] acc = new int[(w >> 1) + 2];
-
-        if (nc == 3) {
-            bool isRgb = this.AdobeTransform == 0 ||
-                (this.AdobeTransform == -1 && comp0.Id == 82 && comp1.Id == 71 && comp2.Id == 66);
-            int di = 0;
-            for (int y = 0; y < h; y = y + 1) {
-                JpegDecoderState.UpsampleRow(comp0, y, w, maxH, maxV, row0, acc);
-                JpegDecoderState.UpsampleRow(comp1, y, w, maxH, maxV, row1, acc);
-                JpegDecoderState.UpsampleRow(comp2, y, w, maxH, maxV, row2, acc);
-                if (isRgb) {
-                    for (int x = 0; x < w; x = x + 1) {
-                        dst[di] = row0[x];
-                        dst[di + 1] = row1[x];
-                        dst[di + 2] = row2[x];
-                        dst[di + 3] = (byte)255;
-                        di = di + 4;
-                    }
-                    continue;
-                }
-                for (int x = 0; x < w; x = x + 1) {
-                    int yv = row0[x] & 255;
-                    int cb = (row1[x] & 255) - 128;
-                    int cr = (row2[x] & 255) - 128;
-                    int r = yv + ((91881 * cr + 32768) >> 16);
-                    int g = yv + ((-22554 * cb - 46802 * cr + 32768) >> 16);
-                    int b = yv + ((116130 * cb + 32768) >> 16);
-                    dst[di] = (byte)(r < 0 ? 0 : (r > 255 ? 255 : r));
-                    dst[di + 1] = (byte)(g < 0 ? 0 : (g > 255 ? 255 : g));
-                    dst[di + 2] = (byte)(b < 0 ? 0 : (b > 255 ? 255 : b));
-                    dst[di + 3] = (byte)255;
-                    di = di + 4;
-                }
-            }
-            return img;
-        }
-
-        // 4-component Adobe CMYK or YCCK
-        JpegComponent comp3 = this.Components[3];
-        byte[] row3 = new byte[w];
-        bool isYcck = this.AdobeTransform == 2;
-        int d4 = 0;
-        for (int y = 0; y < h; y = y + 1) {
-            JpegDecoderState.UpsampleRow(comp0, y, w, maxH, maxV, row0, acc);
-            JpegDecoderState.UpsampleRow(comp1, y, w, maxH, maxV, row1, acc);
-            JpegDecoderState.UpsampleRow(comp2, y, w, maxH, maxV, row2, acc);
-            JpegDecoderState.UpsampleRow(comp3, y, w, maxH, maxV, row3, acc);
-            for (int x = 0; x < w; x = x + 1) {
-                int c0 = row0[x] & 255;
-                int c1 = row1[x] & 255;
-                int c2 = row2[x] & 255;
-                int k = row3[x] & 255;
-                int cr0 = c0;
-                int cg0 = c1;
-                int cb0 = c2;
-                if (isYcck) {
-                    int cb = c1 - 128;
-                    int cr = c2 - 128;
-                    cr0 = DecodedImage.ClampByte(c0 + ((91881 * cr + 32768) >> 16)) & 255;
-                    cg0 = DecodedImage.ClampByte(c0 + ((-22554 * cb - 46802 * cr + 32768) >> 16)) & 255;
-                    cb0 = DecodedImage.ClampByte(c0 + ((116130 * cb + 32768) >> 16)) & 255;
-                    // YCCK stores inverted CMY in YCbCr
-                    cr0 = 255 - cr0;
-                    cg0 = 255 - cg0;
-                    cb0 = 255 - cb0;
-                }
-                dst[d4] = DecodedImage.ClampByte((cr0 * k + 127) / 255);
-                dst[d4 + 1] = DecodedImage.ClampByte((cg0 * k + 127) / 255);
-                dst[d4 + 2] = DecodedImage.ClampByte((cb0 * k + 127) / 255);
-                dst[d4 + 3] = (byte)255;
-                d4 = d4 + 4;
-            }
-        }
-        return img;
+        return JpegColor.Assemble(this);
     }
 }
 
