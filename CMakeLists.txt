@@ -7053,6 +7053,20 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
   set_tests_properties(case_gui_x11_input_decode PROPERTIES TIMEOUT 180 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
+  # 纯 Zan X11 剪贴板选区纯逻辑（目标协商、STRING/UTF8_STRING 编解码、INCR 分块）；任意宿主可跑。
+  add_test(NAME case_gui_x11_selection
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC=$<TARGET_FILE:zanc>
+      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/x11_selection_test.zan
+      -DSTDLIB_STAMP=${_stdlib_stamp}
+      "-DZANC_ARGS=--auto-stdlib;--package-project;${CMAKE_SOURCE_DIR};--subsystem;console"
+      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/x11_selection_test.out
+      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_gui_x11_selection${_exe_ext}
+      -DWORKDIR=${CMAKE_SOURCE_DIR}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+  set_tests_properties(case_gui_x11_selection PROPERTIES TIMEOUT 180 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+
   # macOS 原生剪贴板（NSPasteboard 经 ObjC 运行时）文本往返；会读写真实系统剪贴板（用例自行保存/恢复），仅 macOS 主机。
   if(APPLE)
     add_test(NAME case_gui_mac_clipboard_roundtrip
