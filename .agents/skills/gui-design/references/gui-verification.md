@@ -263,3 +263,13 @@
   SW_HIDE 会传给子进程,Zan 窗口创建即隐藏、事件循环立刻返回,症状像
   "窗口创建失败/进程秒退";这次被它带偏,顺着去查机器环境半小时。直接
   `Start-Process exe` 本体,要静默就最小化到任务栏。
+
+- **离屏像素用例与开合动效（2026-12 起）**：弹层（popover/datepicker/colorpicker/select/`.menu-pop`）、
+  `card.modal-surface`、`panel.drawer-surface.from-*`、`message` 轻提示带 CSS 入场关键帧（150–240ms，
+  不透明度从 0 起），Tooltip 120ms 淡入、CollapseItem 200ms 高度展开、Input 光标 530ms 闪烁。
+  冻结时钟后**打开当帧取样会拿到透明/未展开**：要么 `FreezeAnimClock(t + 400)` 再渲一帧，要么只验几何时
+  `app.reducedMotion = true`（一律直接落终态、光标常亮）。逐帧断言中间帧的写法见
+  `tests/gui/overlay_motion_test.zan`、`tests/gui/visual_transitions_test.zan`。
+- **控件样式类型看 `StyleType()`，不是构造参数**：`base("message")` / `InitControl(n)` 的字符串是控件
+  `name`；样式选择器类型名来自 `StyleType()`（默认取类名小写）。自定义 Control 想吃 `message {}` 规则
+  必须 `override string StyleType() { return "message"; }`，否则 `Box(app).bg == 0`、表面什么都不画。
