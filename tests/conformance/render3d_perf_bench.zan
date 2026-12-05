@@ -443,6 +443,21 @@ class Program {
     }
 
     static void RunCad(int backend, string tag, int solids, int w, int h) {
+        RunCadMode(backend, tag, solids, w, h, 1);
+    }
+
+    // CPU 回退的内部分辨率模式：0 原生（关像素预算）、1 默认（1080p 像素预算）、2 动态分辨率 60 Hz。
+    static void RunCadMode(int backend, string tag, int solids, int w, int h, int scaleMode) {
+        //@new-begin
+        RenderScaleController3D sc = CadViewport.SoftwareRenderScale();
+        sc.DisableDynamic();
+        sc.RenderScale = 1.0f;
+        sc.MaxPixels = scaleMode == 0 ? 0 : 1920 * 1080;
+        if (scaleMode == 2) {
+            sc.EnableDynamic(RenderDeviceTier3D.Software, 60.0f);
+            sc.MaxPixels = 1920 * 1080;
+        }
+        //@new-end
         GuiRuntime.SetRenderBackend(backend);
         backendGpu = backend == 1;
         int sid = GuiRuntime.CreateSurface(w, h);
@@ -456,6 +471,11 @@ class Program {
         MeasureCad(sid, w, h, "cad-" + tag + "-pan " + solids.ToString(), meshes, mats, cam, 1);
         Row pick = MeasureCad(sid, w, h, "cad-" + tag + "-pick " + solids.ToString(), meshes, mats, cam, 2);
         Check(orbit.Items == solids && pick.Items == solids, "cad-" + tag);
+        //@new-begin
+        orbit.Scale = sc.LastScale;
+        sc.DisableDynamic();
+        sc.MaxPixels = 1920 * 1080;
+        //@new-end
         for (int i = 0; i < meshes.Count; i = i + 1) {
             meshes[i].Dispose();
             NativeMemory.Free(mats[i]);
@@ -466,6 +486,11 @@ class Program {
     //@new-begin
     // ---- 4. 软光栅回退 ----
     static void RunSoftGame(int n, int w, int h) {
+        RunSoftGameMode(n, w, h, 1, "");
+    }
+
+    // 模式：0 原生、1 默认（1080p 像素预算）、2 动态分辨率 60 Hz、3 原生 + 串行光栅（对照多核收益）。
+    static void RunSoftGameMode(int n, int w, int h, int scaleMode, string suffix) {
         GuiRuntime.SetRenderBackend(0);
         int sid = GuiRuntime.CreateSurface(w, h);
         SoftRenderer3D soft = new SoftRenderer3D();
@@ -482,7 +507,11 @@ class Program {
         RenderPlan plan = new RenderPlan(cam);
         plan.Lights.Add(Light.DirectionalLight(1.0f, 0.97f, 0.9f, 0.9f, new Vector3(-0.4f, -1.0f, -0.3f)));
         Row row = new Row();
-        row.Name = "soft-game " + n.ToString() + " " + w.ToString() + "x" + h.ToString();
+        row.Name = "soft-game " + n.ToString() + " " + w.ToString() + "x" + h.ToString() + suffix;
+        //@new-begin
+        soft.Scale.MaxPixels = scaleMode == 1 || scaleMode == 2 ? 1920 * 1080 : 0;
+        if (scaleMode == 2) { soft.EnableDynamicResolution(60.0f); }
+        //@new-end
         double bsum = 0.0;
         double dsum = 0.0;
         long asum = 0L;
@@ -493,6 +522,9 @@ class Program {
             plan.Build(root);
             long t1 = Stopwatch.GetMicroseconds();
             drawn = soft.Render(plan, sid, 0, 0, w, h, unchecked((int)0xFF101418));
+            //@new-begin
+            if (scaleMode == 3 && soft.Target != null) { soft.Target.ParallelRaster = false; }
+            //@new-end
             long t2 = Stopwatch.GetMicroseconds();
             long a1 = GC.GetAllocatedBytesForCurrentThread();
             if (f >= warmup) {
@@ -506,6 +538,9 @@ class Program {
         row.BuildMs = bsum / (double)frames / 1000.0;
         row.DrawMs = dsum / (double)frames / 1000.0;
         row.AllocBytes = asum / (long)frames;
+        //@new-begin
+        row.Scale = soft.LastRenderScale;
+        //@new-end
         rows.Add(row);
         Check(drawn > 0, "soft-game");
         soft.Dispose();
@@ -556,9 +591,69 @@ class Program {
         RunCad(1, "gpu" + tag, full ? 2000 : 60, w, h);
     }
 
+    // ZAN_BENCH3D=cpu：只跑 CPU 回退（1080p / 4K），附一行纯上屏（BlitPixels 1:1）耗时作对照。
+    static void RunCpuSuite() {
+        int[] ws = new int[] { 1920, 3840 };
+        int[] hs = new int[] { 1080, 2160 };
+        for (int i = 0; i < 2; i = i + 1) {
+            int w = ws[i];
+            int h = hs[i];
+            string tag = w >= 3840 ? "@4K" : "@1080p";
+            RunBlitOnly(w, h, tag);
+            //@new-begin
+            RunCadMode(0, "cpu-native" + tag, 300, w, h, 0);
+            if (w >= 3840) { RunCadMode(0, "cpu-auto" + tag, 300, w, h, 1); }
+            RunCadMode(0, "cpu-drs60" + tag, 300, w, h, 2);
+            RunSoftGameMode(1000, w, h, 3, " serial");
+            RunSoftGameMode(1000, w, h, 0, " native");
+            if (w >= 3840) { RunSoftGameMode(1000, w, h, 1, " auto"); }
+            RunSoftGameMode(1000, w, h, 2, " drs60");
+            //@new-end
+        }
+    }
+
+    static void RunBlitOnly(int w, int h, string tag) {
+        GuiRuntime.SetRenderBackend(0);
+        int sid = GuiRuntime.CreateSurface(w, h);
+        SoftRaster3D r = new SoftRaster3D();
+        r.Resize(w, h);
+        Row row = new Row();
+        row.Name = "blit-only " + tag;
+        double dsum = 0.0;
+        long asum = 0L;
+        for (int f = 0; f < warmup + frames; f = f + 1) {
+            r.Clear(unchecked((int)0xFF000000) | f);
+            long a0 = GC.GetAllocatedBytesForCurrentThread();
+            long t0 = Stopwatch.GetMicroseconds();
+            GuiRuntime.BlitPixels(sid, r.NativeBitmapPtr(), 0, 0, w, h, 0, 0, 0, 0);
+            long t1 = Stopwatch.GetMicroseconds();
+            long a1 = GC.GetAllocatedBytesForCurrentThread();
+            if (f >= warmup) {
+                dsum = dsum + (double)(t1 - t0);
+                asum = asum + (a1 - a0);
+            }
+        }
+        row.DrawMs = dsum / (double)frames / 1000.0;
+        row.AllocBytes = asum / (long)frames;
+        rows.Add(row);
+        r.Dispose();
+        GuiRuntime.DestroySurface(sid);
+    }
+
     static int Main() {
         string env = Environment.GetEnvironmentVariable("ZAN_BENCH3D");
         full = env != null && env == "1";
+        if (env != null && env == "cpu") {
+            frames = 10;
+            warmup = 2;
+            RunCpuSuite();
+            PrintTable();
+            if (fails == 0) {
+                Console.WriteLine("PASS render3d_perf_bench");
+                return 0;
+            }
+            return 1;
+        }
         if (full) {
             frames = 20;
             warmup = 3;

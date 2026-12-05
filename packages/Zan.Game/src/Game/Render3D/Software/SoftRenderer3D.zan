@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Gui.Graphics;
 using Game.Render3D;
+using Render3D.Quality;
 using Render3D.Software;
 
 namespace Game.Render3D.Software;
@@ -10,7 +11,11 @@ namespace Game.Render3D.Software;
 // 覆盖：深度缓冲、Lambert 顶点光照（环境光 + 至多 3 盏方向光）、反照率 / 顶点色、材质剔除模式、透明层混合。
 // 不覆盖：纹理、阴影、点光 / 聚光、PBR 高光与材质特效、蒙皮（这些需要 GPU 管线）。
 // 网格需另行登记 CPU 副本（GPU 句柄在 CPU 表面上拿不到）：RegisterMesh 返回的键直接用作 SceneNode.MeshKey。
+// 内部分辨率：Scale 控制器（与 GPU Renderer3D 同一套规则）默认像素预算 1920x1080——4K 目标自动按 0.5 渲染、
+// 并行双线性放大后上屏；EnableDynamicResolution 按帧时先降比例、到底再加 LOD 偏置。光栅化本身按行带多核并行。
 public sealed class SoftRenderer3D {
+    public const int DefaultMaxPixels = 1920 * 1080;
+
     Dictionary<int, SoftMeshData> meshes;
     SoftRaster3D raster;
     Mat4 vp;
@@ -18,8 +23,11 @@ public sealed class SoftRenderer3D {
     int nextKey;
     // 每帧统计
     int drawnItems;
+    RenderScaleController3D scaleCtl;
 
     public SoftRenderer3D() {
+        this.scaleCtl = new RenderScaleController3D();
+        this.scaleCtl.MaxPixels = DefaultMaxPixels;
         this.meshes = new Dictionary<int, SoftMeshData>();
         this.raster = null;
         this.vp = new Mat4();
@@ -29,6 +37,21 @@ public sealed class SoftRenderer3D {
     }
 
     public int DrawnItems { get { return this.drawnItems; } }
+    // 内部比例控制（固定比例 RenderScale / 像素预算 MaxPixels / 动态分辨率）。
+    public RenderScaleController3D Scale { get { return this.scaleCtl; } }
+    // 最近一次 Render 实际使用的内部比例（1 = 原生）。
+    public float LastRenderScale { get { return this.scaleCtl.LastScale; } }
+
+    // 开启动态分辨率：目标帧时 1000 / refreshHz；像素预算保持当前值（默认 1080p），比例乘子区间取 Software 档。
+    public void EnableDynamicResolution(float refreshHz) {
+        int keep = this.scaleCtl.MaxPixels;
+        this.scaleCtl.EnableDynamic(RenderDeviceTier3D.Software, refreshHz);
+        this.scaleCtl.MaxPixels = keep;
+    }
+
+    public void DisableDynamicResolution() {
+        this.scaleCtl.DisableDynamic();
+    }
     public SoftRaster3D Target { get { return this.raster; } }
 
     // 登记网格 CPU 副本，返回新的网格键。
@@ -61,13 +84,23 @@ public sealed class SoftRenderer3D {
     public int MeshCount() { return this.meshes.Count; }
 
     // 渲染计划 → 表面 (x,y,w,h)。返回绘制的项数。
+    // 内部比例 < 1 时在缩小的目标里光栅化，再放大到 w x h 上屏；动态分辨率开启时同时更新 plan.LodBias（下一帧 Build 生效）。
     public int Render(RenderPlan plan, int surfaceId, int x, int y, int w, int h, int clearArgb) {
         if (w <= 0 || h <= 0) { return 0; }
         if (this.raster == null) { this.raster = new SoftRaster3D(); }
-        if (!this.raster.Resize(w, h)) { return 0; }
+        if (this.scaleCtl.DynamicEnabled) {
+            this.scaleCtl.TickFrame();
+            if (plan != null) { plan.LodBias = this.scaleCtl.LodBias(plan.LodBias); }
+        }
+        float scale = this.scaleCtl.EffectiveScale(w, h);
+        int sw;
+        int sh;
+        RenderScaleController3D.ScaledSize(w, h, scale, out sw, out sh);
+        if (!this.raster.Resize(sw, sh)) { return 0; }
+        this.scaleCtl.LastScale = sw < w || sh < h ? scale : 1.0f;
         this.raster.Clear(clearArgb);
         int n = this.RenderInto(plan, this.raster);
-        GuiRuntime.BlitPixels(surfaceId, this.raster.NativeBitmapPtr(), x, y, w, h, 0, 0, 0, 0);
+        GuiRuntime.BlitPixels(surfaceId, this.raster.PresentScaled(w, h), x, y, w, h, 0, 0, 0, 0);
         return n;
     }
 

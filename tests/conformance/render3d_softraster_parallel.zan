@@ -1,0 +1,199 @@
+using System;
+using System.Numerics;
+using Gui.Graphics;
+using Game.Render3D;
+using Game.Render3D.Software;
+using Render3D.Quality;
+using Render3D.Software;
+
+// CPU 软光栅并行化与内部分辨率：命令缓冲 + 按行带并行光栅化与串行逐位一致（颜色 / 深度 / ID / 写像素计数，
+// 含混合、线框、剪裁窗口与命令缓冲满溢中途 Flush）；PresentScaled 双线性放大；SoftRenderer3D 像素预算
+// 与动态分辨率（先降比例、到底再加 LOD 偏置）。
+class Program {
+    static int fails = 0;
+
+    static void Check(bool ok, string name) {
+        if (!ok) {
+            fails = fails + 1;
+            Console.WriteLine("FAIL " + name);
+        }
+    }
+
+    static uint seed = 12345U;
+
+    static float Rnd() {
+        seed = seed * 1664525U + 1013904223U;
+        return (float)((seed >> 8) & 0xFFFFU) / 65535.0f;
+    }
+
+    // 随机三角形 + 线段：位置 [-1.2, 1.2]³（部分出视口 / 跨近平面），颜色带 alpha。
+    static void DrawScene(SoftRaster3D r, int tris, int lines) {
+        seed = 777U;
+        r.ResetState();
+        r.ZeroToOneDepth = false;
+        r.ShadeMode = SoftRaster3D.ShadeLambert;
+        r.Clear(unchecked((int)0xFF202020));
+        int vs = 10;
+        nint verts = NativeMemory.Alloc((nint)(3 * vs * 4));
+        Span<float> v = new Span<float>(verts, 3 * vs);
+        for (int t = 0; t < tris; t = t + 1) {
+            for (int k = 0; k < 3; k = k + 1) {
+                int o = k * vs;
+                v[o] = Rnd() * 2.4f - 1.2f;
+                v[o + 1] = Rnd() * 2.4f - 1.2f;
+                v[o + 2] = Rnd() * 2.4f - 1.2f;
+                v[o + 3] = 0.0f; v[o + 4] = 0.0f; v[o + 5] = 1.0f;
+                v[o + 6] = Rnd(); v[o + 7] = Rnd(); v[o + 8] = Rnd(); v[o + 9] = 0.4f + 0.6f * Rnd();
+            }
+            r.Blend = (t % 3) == 0;
+            r.DepthWrite = !r.Blend;
+            r.WriteIds = (t % 7) == 0;
+            r.EntityId = t + 1;
+            r.CullMode = (t % 5) == 0 ? SoftRaster3D.CullBack : SoftRaster3D.CullNone;
+            if ((t % 97) == 0) { r.SetScissor(20, 10, r.Width - 30, r.Height - 15); }
+            if ((t % 97) == 50) { r.ResetScissor(); }
+            r.DrawTriangles(verts, 3, vs, 0, 3, 6, 0, 0);
+        }
+        r.WriteIds = false;
+        r.Blend = true;
+        nint lv = NativeMemory.Alloc((nint)(2 * 7 * 4));
+        Span<float> l = new Span<float>(lv, 14);
+        for (int i = 0; i < lines; i = i + 1) {
+            for (int k = 0; k < 2; k = k + 1) {
+                int o = k * 7;
+                l[o] = Rnd() * 2.4f - 1.2f; l[o + 1] = Rnd() * 2.4f - 1.2f; l[o + 2] = Rnd() * 1.6f - 0.8f;
+                l[o + 3] = Rnd(); l[o + 4] = Rnd(); l[o + 5] = Rnd(); l[o + 6] = 1.0f;
+            }
+            r.LineWidth = 1 + (i % 3);
+            r.DrawLines(lv, 2, 7, 0, 3, 0, 0);
+        }
+        NativeMemory.Free(verts);
+        NativeMemory.Free(lv);
+    }
+
+    static void ParallelMatchesSerial(int tris, int lines, string tag) {
+        SoftRaster3D a = new SoftRaster3D();
+        SoftRaster3D b = new SoftRaster3D();
+        a.Resize(640, 360);
+        b.Resize(640, 360);
+        a.ParallelRaster = true;
+        b.ParallelRaster = false;
+        DrawScene(a, tris, lines);
+        DrawScene(b, tris, lines);
+        Check(a.PixelsWritten == b.PixelsWritten && a.PixelsWritten > 0L, "written-equal " + tag);
+        int diffC = 0;
+        int diffD = 0;
+        int diffI = 0;
+        for (int y = 0; y < 360; y = y + 1) {
+            for (int x = 0; x < 640; x = x + 1) {
+                if (a.ReadPixel(x, y) != b.ReadPixel(x, y)) { diffC = diffC + 1; }
+                if (a.ReadDepth(x, y) != b.ReadDepth(x, y)) { diffD = diffD + 1; }
+                if (a.ReadId(x, y) != b.ReadId(x, y)) { diffI = diffI + 1; }
+            }
+        }
+        Check(diffC == 0 && diffD == 0 && diffI == 0,
+              "bit-identical " + tag + " c=" + diffC.ToString() + " d=" + diffD.ToString() + " i=" + diffI.ToString());
+        a.Dispose();
+        b.Dispose();
+    }
+
+    static void Upscale() {
+        SoftRaster3D r = new SoftRaster3D();
+        r.Resize(100, 64);
+        r.Clear(unchecked((int)0xFF3366CC));
+        Check(r.PresentScaled(100, 64) == r.NativeBitmapPtr() || r.PresentScaled(100, 64) != 0, "present-native");
+        nint bmp = r.PresentScaled(200, 128);
+        Check(bmp != 0, "present-scaled");
+        nint px = new Span<nint>(bmp, 1)[0];
+        int w = new Span<int>(bmp + (nint)sizeof(nint), 1)[0];
+        int h = new Span<int>(bmp + (nint)(sizeof(nint) + 4), 1)[0];
+        Check(w == 200 && h == 128, "present-size");
+        Span<uint> p = new Span<uint>(px, w * h);
+        bool flat = true;
+        for (int i = 0; i < w * h; i = i + 1) { if (p[i] != 0xFF3366CCU) { flat = false; } }
+        Check(flat, "upscale-flat-exact");
+        // 左黑右白：放大后中缝处是过渡灰，两端保持纯色
+        r.SetScissor(0, 0, 50, 64);
+        r.Clear(unchecked((int)0xFF000000));
+        r.SetScissor(50, 0, 100, 64);
+        r.Clear(unchecked((int)0xFFFFFFFF));
+        r.ResetScissor();
+        bmp = r.PresentScaled(200, 128);
+        px = new Span<nint>(bmp, 1)[0];
+        p = new Span<uint>(px, 200 * 128);
+        uint left = p[60 * 200 + 2];
+        uint right = p[60 * 200 + 197];
+        uint mid = p[60 * 200 + 99] & 255U;
+        Check(left == 0xFF000000U && right == 0xFFFFFFFFU, "upscale-ends");
+        Check(mid > 40U && mid < 215U, "upscale-mid-blend " + mid.ToString());
+        r.Dispose();
+    }
+
+    static Mesh3D Cube() {
+        Mesh3D m = new Mesh3D();
+        m.AddCube();
+        return m;
+    }
+
+    static void RendererScale() {
+        Check(new SoftRenderer3D().Scale.MaxPixels == 1920 * 1080, "soft-default-budget");
+        GuiRuntime.SetRenderBackend(0);
+        int sid = GuiRuntime.CreateSurface(320, 180);
+        SoftRenderer3D soft = new SoftRenderer3D();
+        int cube = soft.RegisterMesh(Cube());
+        SceneNode root = new SceneNode("root");
+        SceneNode c = new SceneNode("c");
+        c.MeshKey = cube;
+        c.BoundsRadius = 1.0f;
+        c.Material = Material.Solid(0.9f, 0.2f, 0.2f);
+        root.AddChild(c);
+        Camera3D cam = new Camera3D();
+        cam.Position = new Vector3(0.0f, 0.0f, 3.0f);
+        cam.Target = new Vector3(0.0f, 0.0f, 0.0f);
+        cam.SetViewport(320, 180);
+        RenderPlan plan = new RenderPlan(cam);
+        plan.Build(root);
+        // 原生：比例 1
+        Check(soft.Render(plan, sid, 0, 0, 320, 180, unchecked((int)0xFF000000)) == 1, "soft-native-drawn");
+        Check(soft.LastRenderScale == 1.0f && soft.Target.Width == 320, "soft-native-scale");
+        int nativeCenter = GuiRuntime.ReadPixel(sid, 160, 90);
+        // 像素预算 = 1/4 面积 → 比例 0.5，内部 160x90，上屏仍覆盖整个 320x180
+        soft.Scale.MaxPixels = 160 * 90;
+        GuiRuntime.FillRect(sid, 0, 0, 320, 180, unchecked((int)0xFF00FF00));
+        soft.Render(plan, sid, 0, 0, 320, 180, unchecked((int)0xFF000000));
+        Check(soft.LastRenderScale > 0.49f && soft.LastRenderScale < 0.51f && soft.Target.Width == 160, "soft-budget-scale");
+        int scaledCenter = GuiRuntime.ReadPixel(sid, 160, 90);
+        Check(scaledCenter == nativeCenter, "soft-scaled-center");
+        Check(GuiRuntime.ReadPixel(sid, 319, 179) == unchecked((int)0xFF000000), "soft-scaled-covers");
+        // 动态分辨率：持续超时先降比例，到底再加 LOD 偏置
+        soft.Scale.MaxPixels = 0;
+        soft.EnableDynamicResolution(60.0f);
+        Check(soft.Scale.MaxPixels == 0, "soft-drs-keeps-budget");
+        RenderQualityBudget3D b = soft.Scale.DynamicBudget();
+        float baseLod = b.LodBias;
+        bool lodEarly = false;
+        for (int i = 0; i < 40; i = i + 1) {
+            soft.Scale.SampleFrameMs(40.0f);
+            if (b.RenderScale > b.MinRenderScale + 0.001f && b.LodBias > baseLod + 0.001f) { lodEarly = true; }
+        }
+        Check(!lodEarly && b.LodBias > baseLod, "soft-drs-order");
+        soft.Render(plan, sid, 0, 0, 320, 180, unchecked((int)0xFF000000));
+        Check(plan.LodBias == b.LodBias, "soft-drs-lod-to-plan");
+        Check(soft.LastRenderScale == RenderScaleController3D.MinScale, "soft-drs-floor");
+        soft.Dispose();
+        GuiRuntime.DestroySurface(sid);
+    }
+
+    static int Main() {
+        ParallelMatchesSerial(3000, 400, "small");
+        // > 16384 条命令：中途满溢 Flush 后仍逐位一致
+        ParallelMatchesSerial(20000, 2000, "overflow");
+        Upscale();
+        RendererScale();
+        if (fails == 0) {
+            Console.WriteLine("PASS render3d_softraster_parallel");
+            return 0;
+        }
+        return 1;
+    }
+}

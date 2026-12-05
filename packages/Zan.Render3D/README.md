@@ -99,4 +99,23 @@ Mechanisms:
 
 Measured conclusions:
 - On M-series machines the item fields are mainly limited by vertex and instancing work. The reduced path also has a fixed 4K overhead of about 0.2–0.5 ms (the background copy plus the upscale blit), so a fixed 0.75 scale gives little gain when the scene is not fill-bound. Dynamic resolution plus LOD is the real lever for 20k.
-- The CPU fallbacks cost 68–85 ms at 4K, so they suit only small viewports or static frames. `Software` tier's pixel budget is 640×360, but SoftRenderer3D / CadSoftEngine do not yet read `MaxPixels`.
+- The CPU fallbacks were 68–85 ms at 4K before the next section (now 13–17 ms).
+
+### CPU fallback: parallel raster + internal resolution
+
+`ZAN_BENCH3D=cpu` runs only the CPU fallback (1080p / 4K, median of 3; the first row of each resolution is a 1:1 `BlitPixels` blit for reference; that is the Gui layer's cost and is included in every total).
+
+| Scene | Before | Now | Internal scale | 60 Hz |
+|---|---|---|---|---|
+| CAD 300 solids orbit @1080p | 26.7 | 5.8 | 1.0 | ok |
+| SoftRenderer3D 1000 items @1080p | 26.0 | 11.4 (serial 24.3) | 1.0 | ok |
+| SoftRenderer3D 1000 items @1080p, dynamic resolution at 60 Hz | — | 8.4 | 1.0 + LOD | ok |
+| CAD 300 solids orbit @4K | 89.1 | 13.4 | 0.5 (default budget) | ok |
+| SoftRenderer3D 1000 items @4K | 69.2 | 16.5 | 0.5 (default budget) | ok |
+| SoftRenderer3D 1000 items @4K, dynamic resolution at 60 Hz | — | 13.5 | 0.5 + LOD | ok |
+
+The before column was measured on the Gui of the time; its 1:1 blit took 3.2 / 14.4 ms. Today's Gui blit takes 1.2 / 4.5 ms (that change came from the 2D session). Raster-only time (total minus blit): CAD 1080p 23.5 → 4.6, CAD 4K 74.7 → about 9.
+
+- **Parallel rasterisation (SoftRaster3D).** Triangles and lines are clipped, projected and shaded, then recorded as fixed-length commands in native memory. `Flush` hands the commands to the `Parallel.ForRange` worker pool in row bands; each band runs all commands in submission order, so blend and depth order is unchanged. Per-pixel results depend only on pixel coordinates, so parallel and serial output are bit-identical: colour, depth, IDs and pixel counts (`tests/conformance/render3d_softraster_parallel.zan`, including the mid-frame flush when the 16384-command buffer overflows). Buffer reads, clears, bitmap fetches and resizes flush automatically. Clears and upscaling are also parallel by rows. `ParallelRaster = false` falls back to serial, and single-core / WASM machines are serial automatically.
+- **Internal resolution.** `Render3D.Quality.RenderScaleController3D` is the same set of rules as the GPU `Renderer3D` (fixed scale / pixel budget / dynamic resolution that lowers scale first, then raises LOD bias). `SoftRenderer3D.Scale` and `CadViewport.SoftwareRenderScale()` default to a 1920×1080 pixel budget, so a 4K target automatically rasterises at 0.5. `SoftRaster3D.PresentScaled(w, h)` upscales bilinearly in parallel inside its own output buffer and the caller still blits 1:1, so nothing depends on the Gui layer's scaled blit. `SoftRenderer3D.EnableDynamicResolution(hz)` writes LOD bias into `plan.LodBias` (effective from the next frame's Build). CAD meshes have no LOD, so dynamic resolution there only adjusts scale. Picking always runs at native resolution.
+- **Remaining bottleneck.** The per-triangle front end (transform / clip / shade) is still serial on the calling thread, and is now the main cost: at 1080p with 1000 items, about 390k triangles, it is about 7 ms. A 0.5 scale at 4K therefore saves only the fill part. Making the front end parallel needs a geometry phase per draw call with per-thread scratch buffers; that is the next step.
