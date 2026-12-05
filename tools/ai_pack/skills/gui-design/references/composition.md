@@ -78,6 +78,29 @@ g.Add(new Card("卡片3"));
 `var(--gap-large)`,脚部自身 `padding: var(--padding-medium)`。弹层底色不透明(`select::popup` 先例),
 不要在弹层里再垫一层不透明底。
 
+### 高密度工作台三区式(左导航 / 中画布 / 右 Inspector)
+
+- 导航侧栏与工具条全部用 `.text`/`.ghost` 无框动作,选中态走 `--primary-soft-bg`,把高对比度留给中间主画布;
+- 右侧属性面板(Inspector)用**两列对齐表单 + `Collapse` 渐进披露**:高频属性置顶,低频高级参数折叠收纳,禁止把几十个带框小按钮或裸文本框一口气摊满全栏。
+
+### 指标卡(Eyebrow + 核心数 + 弱化趋势)
+
+```html
+<card style="display: flex; flex-direction: column; gap: var(--gap-small); padding: var(--padding-medium);">
+  <label style="font-size: var(--font-size-tiny); color: var(--text-tertiary);">ACTIVE NODES</label>
+  <div style="display: flex; flex-direction: row; align-items: baseline; gap: var(--gap-small);">
+    <label style="font-size: var(--font-size-huge); font-weight: 600; color: var(--text-primary);">1,284</label>
+    <label style="font-size: var(--font-size-small); color: var(--text-tertiary);">/ 1,500</label>
+  </div>
+</card>
+```
+
+表格与列表中的数值列统一右对齐,避免小数点左右漂移。
+
+### 空状态与就近引导
+
+列表或搜索无结果时使用标准 `Empty` 组件(`empty-icon` + 明确原因 `empty-title` + 限宽 1 行引导 `empty-desc` + `extra` 槽至多 1 个主动作按钮);狭小侧栏或卡片内使用 `empty.small` / `empty.tiny`。
+
 ## 密度三档(同画面取一档)
 
 | 档   | 卡片内边距 | 区块间隙     | 控件档  | 适用               |
@@ -88,6 +111,13 @@ g.Add(new Card("卡片3"));
 
 密度混用只允许发生在"主从"结构(紧凑列表 + 标准详情),不允许发生在
 同级卡片之间。
+
+## 审美反模式(精致感头号杀手)
+
+- **同心圆角打架**:`padding: var(--padding-medium)` 的大圆角卡片里又放 `--radius-large` 子框,角落挤出月牙黑隙 → 遵循 `外圆角 = 内圆角 + padding`,内层退回 `--radius-small` 或直角。
+- **彩色胶囊海(Pill Soup)**:每行列表挂 3–5 个高饱和实底 `Tag` 抢走主按钮焦点 → 常规状态改用 `6–8px` 语义小圆点 + 中性文字,每行保留 ≤ 1–2 个高价值标签。
+- **全屏等权重卡片墙**:所有卡片同色同框同投影同字号,看不出先看哪 → 全屏只留 1 处主焦点,次级块退到明度阶梯或无框列表。
+- **超宽正文单行扫视**:在 1200px 宽弹窗/空状态里不限行宽直接铺说明文本 → 引导与说明正文加 `max-width: 520` 保持舒适扫视节奏。
 
 ## 反模式(每条都是真实修过的 bug)
 
@@ -115,7 +145,7 @@ g.Add(new Card("卡片3"));
 gallery 支持深链直达任一演示页 + 指定皮肤/语言/玻璃:
 
 ```bash
-./gui_gallery Slider liquid zh          # 组件名 皮肤(16套之一) 语言
+./gui_gallery Slider liquid zh          # 组件名 皮肤(如 porcelain/obsidian/liquid) 语言
 ```
 
 构建与启动注意本机环境差异(Linux 的显示/依赖坑)。改完先过自查清单,
