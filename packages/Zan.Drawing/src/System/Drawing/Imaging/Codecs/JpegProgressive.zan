@@ -1,0 +1,373 @@
+// JpegProgressive.zan: ITU-T T.81 Annex G progressive DCT (SOF2, 8-bit Huffman)
+// scan decoding for JpegCodec. Coefficients of every block are accumulated in a
+// per-component preallocated short[] (zigzag order, not yet dequantized) across
+// all scans — spectral selection (Ss..Se), successive approximation (Ah/Al) for
+// DC and AC first/refinement passes, EOB runs, and DRI/RST restart intervals —
+// then dequantized and IDCT'd once into the component planes at end of image.
+// Interleaved scans (DC only) walk the MCU grid; single-component scans walk the
+// component's own ceil(SampleWidth/8) x ceil(SampleHeight/8) block grid.
+
+using System;
+
+namespace System.Drawing.Imaging.Codecs;
+
+internal static class JpegProgressive {
+    // DC first pass: Huffman-coded difference, scaled by 2^Al.
+    private static bool DecodeDcFirst(JpegBitReader reader, JpegComponent comp, JpegHuffTable dcTbl, short[] coeffs, int off, int al) {
+        int t = reader.DecodeHuff(dcTbl);
+        if (t < 0 || t > 15) {
+            return false;
+        }
+        int diff = 0;
+        if (t > 0) {
+            int raw = reader.ReadBits(t);
+            if (raw < 0) {
+                return false;
+            }
+            diff = JpegDecoderState.ExtendSign(raw, t);
+        }
+        comp.DcPred = comp.DcPred + diff;
+        coeffs[off] = (short)(comp.DcPred << al);
+        return true;
+    }
+
+    // DC refinement: one raw correction bit per block.
+    private static bool DecodeDcRefine(JpegBitReader reader, short[] coeffs, int off, int al) {
+        int bit = reader.ReadBits(1);
+        if (bit < 0) {
+            return false;
+        }
+        if (bit != 0) {
+            coeffs[off] = (short)(coeffs[off] | (1 << al));
+        }
+        return true;
+    }
+
+    // AC first pass over zigzag band ss..se with EOB runs.
+    private static bool DecodeAcFirst(JpegDecoderState st, JpegBitReader reader, JpegHuffTable acTbl, short[] coeffs, int off, int ss, int se, int al) {
+        if (st.EobRun > 0) {
+            st.EobRun = st.EobRun - 1;
+            return true;
+        }
+        int k = ss;
+        while (k <= se) {
+            int rs = reader.DecodeHuff(acTbl);
+            if (rs < 0) {
+                return false;
+            }
+            int r = rs >> 4;
+            int s = rs & 15;
+            if (s == 0) {
+                if (r < 15) {
+                    int run = 1 << r;
+                    if (r > 0) {
+                        int extra = reader.ReadBits(r);
+                        if (extra < 0) {
+                            return false;
+                        }
+                        run = run + extra;
+                    }
+                    st.EobRun = run - 1;
+                    return true;
+                }
+                k = k + 16;
+                continue;
+            }
+            k = k + r;
+            if (k > se) {
+                return false;
+            }
+            int raw = reader.ReadBits(s);
+            if (raw < 0) {
+                return false;
+            }
+            coeffs[off + k] = (short)(JpegDecoderState.ExtendSign(raw, s) * (1 << al));
+            k = k + 1;
+        }
+        return true;
+    }
+
+    // AC refinement (libjpeg decode_mcu_AC_refine semantics): newly significant
+    // coefficients get +/-2^Al, already nonzero ones in the band receive one
+    // correction bit each, zero runs skip only zero-history coefficients.
+    private static bool DecodeAcRefine(JpegDecoderState st, JpegBitReader reader, JpegHuffTable acTbl, short[] coeffs, int off, int ss, int se, int al) {
+        int p1 = 1 << al;
+        int m1 = -p1;
+        int k = ss;
+        if (st.EobRun == 0) {
+            while (k <= se) {
+                int rs = reader.DecodeHuff(acTbl);
+                if (rs < 0) {
+                    return false;
+                }
+                int r = rs >> 4;
+                int s = rs & 15;
+                int newVal = 0;
+                if (s != 0) {
+                    if (s != 1) {
+                        return false;
+                    }
+                    int sign = reader.ReadBits(1);
+                    if (sign < 0) {
+                        return false;
+                    }
+                    newVal = sign != 0 ? p1 : m1;
+                } else if (r != 15) {
+                    int run = 1 << r;
+                    if (r > 0) {
+                        int extra = reader.ReadBits(r);
+                        if (extra < 0) {
+                            return false;
+                        }
+                        run = run + extra;
+                    }
+                    st.EobRun = run;
+                    break;
+                }
+                while (k <= se) {
+                    int idx = off + k;
+                    int coef = coeffs[idx];
+                    if (coef != 0) {
+                        int bit = reader.ReadBits(1);
+                        if (bit < 0) {
+                            return false;
+                        }
+                        if (bit != 0 && (coef & p1) == 0) {
+                            coeffs[idx] = (short)(coef >= 0 ? coef + p1 : coef + m1);
+                        }
+                    } else {
+                        r = r - 1;
+                        if (r < 0) {
+                            break;
+                        }
+                    }
+                    k = k + 1;
+                }
+                if (newVal != 0) {
+                    if (k > se) {
+                        return false;
+                    }
+                    coeffs[off + k] = (short)newVal;
+                }
+                k = k + 1;
+            }
+        }
+        if (st.EobRun > 0) {
+            while (k <= se) {
+                int idx = off + k;
+                int coef = coeffs[idx];
+                if (coef != 0) {
+                    int bit = reader.ReadBits(1);
+                    if (bit < 0) {
+                        return false;
+                    }
+                    if (bit != 0 && (coef & p1) == 0) {
+                        coeffs[idx] = (short)(coef >= 0 ? coef + p1 : coef + m1);
+                    }
+                }
+                k = k + 1;
+            }
+            st.EobRun = st.EobRun - 1;
+        }
+        return true;
+    }
+
+    private static bool DecodeOneBlock(JpegDecoderState st, JpegBitReader reader, JpegComponent comp, int blockIndex, int kind, int ss, int se, int al) {
+        short[] coeffs = comp.Coeffs;
+        int off = blockIndex * 64;
+        if (kind == 0) {
+            return JpegProgressive.DecodeDcFirst(reader, comp, st.DcTables[comp.DcTableId], coeffs, off, al);
+        }
+        if (kind == 1) {
+            return JpegProgressive.DecodeDcRefine(reader, coeffs, off, al);
+        }
+        if (kind == 2) {
+            return JpegProgressive.DecodeAcFirst(st, reader, st.AcTables[comp.AcTableId], coeffs, off, ss, se, al);
+        }
+        return JpegProgressive.DecodeAcRefine(st, reader, st.AcTables[comp.AcTableId], coeffs, off, ss, se, al);
+    }
+
+    private static bool HandleRestart(JpegDecoderState st, JpegBitReader reader, int[] scanCompIdx, int ns, ref int expectedRst) {
+        for (int si = 0; si < ns; si = si + 1) {
+            st.Components[scanCompIdx[si]].DcPred = 0;
+        }
+        st.EobRun = 0;
+        if (!reader.ConsumeRestartMarker(expectedRst)) {
+            return false;
+        }
+        expectedRst = (expectedRst + 1) & 7;
+        return true;
+    }
+
+    // Parses one progressive SOS header and decodes its entropy-coded segment.
+    public static bool DecodeScan(JpegDecoderState st, int segStart, int segEnd) {
+        byte[] data = st.Data;
+        int ns = data[segStart] & 255;
+        if (ns < 1 || ns > st.NumComponents || segEnd - segStart != 4 + ns * 2) {
+            return false;
+        }
+        int ss = data[segStart + 1 + ns * 2] & 255;
+        int se = data[segStart + 2 + ns * 2] & 255;
+        int ahAl = data[segStart + 3 + ns * 2] & 255;
+        int ah = (ahAl >> 4) & 15;
+        int al = ahAl & 15;
+        // Annex G.1.1.1.1: DC scans carry Ss = Se = 0 and may interleave; AC
+        // scans cover a band inside 1..63 of exactly one component.
+        if (ss > 63 || se > 63 || ss > se || al > 13 || ah > 13) {
+            return false;
+        }
+        if (ss == 0 && se != 0) {
+            return false;
+        }
+        if (ss != 0 && ns != 1) {
+            return false;
+        }
+        if (ah != 0 && ah != al + 1) {
+            return false;
+        }
+        int kind = ss == 0 ? (ah == 0 ? 0 : 1) : (ah == 0 ? 2 : 3);
+
+        int[] scanCompIdx = st.ScanCompIdx;
+        for (int i = 0; i < ns; i = i + 1) {
+            int cs = data[segStart + 1 + i * 2] & 255;
+            int tdTa = data[segStart + 2 + i * 2] & 255;
+            int td = (tdTa >> 4) & 15;
+            int ta = tdTa & 15;
+            if (td > 3 || ta > 3) {
+                return false;
+            }
+            int found = -1;
+            for (int c = 0; c < st.NumComponents; c = c + 1) {
+                if (st.Components[c].Id == cs) {
+                    found = c;
+                    break;
+                }
+            }
+            if (found < 0) {
+                return false;
+            }
+            JpegComponent comp = st.Components[found];
+            if (kind == 0 && !st.DcTables[td].Defined) {
+                return false;
+            }
+            if (kind >= 2 && !st.AcTables[ta].Defined) {
+                return false;
+            }
+            comp.DcTableId = td;
+            comp.AcTableId = ta;
+            comp.DcPred = 0;
+            scanCompIdx[i] = found;
+        }
+
+        st.EobRun = 0;
+        JpegBitReader reader = new JpegBitReader(data, segEnd, data.Length);
+        int rstInterval = st.RestartInterval;
+        int sinceRst = 0;
+        int expectedRst = 0;
+        bool ok = true;
+
+        if (ns == 1) {
+            JpegComponent comp = st.Components[scanCompIdx[0]];
+            int blocksPerLine = comp.PlaneWidth >> 3;
+            int blockCols = (comp.SampleWidth + 7) >> 3;
+            int blockRows = (comp.SampleHeight + 7) >> 3;
+            int total = blockCols * blockRows;
+            int done = 0;
+            for (int by = 0; by < blockRows && ok; by = by + 1) {
+                int rowBase = by * blocksPerLine;
+                for (int bx = 0; bx < blockCols; bx = bx + 1) {
+                    if (!JpegProgressive.DecodeOneBlock(st, reader, comp, rowBase + bx, kind, ss, se, al)) {
+                        ok = false;
+                        break;
+                    }
+                    done = done + 1;
+                    if (rstInterval > 0) {
+                        sinceRst = sinceRst + 1;
+                        if (sinceRst == rstInterval && done < total) {
+                            if (!JpegProgressive.HandleRestart(st, reader, scanCompIdx, ns, ref expectedRst)) {
+                                ok = false;
+                                break;
+                            }
+                            sinceRst = 0;
+                        }
+                    }
+                }
+            }
+        } else {
+            int totalMcus = st.McuCols * st.McuRows;
+            int doneMcus = 0;
+            for (int my = 0; my < st.McuRows && ok; my = my + 1) {
+                for (int mx = 0; mx < st.McuCols && ok; mx = mx + 1) {
+                    for (int si = 0; si < ns && ok; si = si + 1) {
+                        JpegComponent comp = st.Components[scanCompIdx[si]];
+                        int blocksPerLine = comp.PlaneWidth >> 3;
+                        int baseBx = mx * comp.H;
+                        int baseBy = my * comp.V;
+                        for (int vy = 0; vy < comp.V && ok; vy = vy + 1) {
+                            int rowBase = (baseBy + vy) * blocksPerLine + baseBx;
+                            for (int vx = 0; vx < comp.H; vx = vx + 1) {
+                                if (!JpegProgressive.DecodeOneBlock(st, reader, comp, rowBase + vx, kind, ss, se, al)) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!ok) {
+                        break;
+                    }
+                    doneMcus = doneMcus + 1;
+                    if (rstInterval > 0) {
+                        sinceRst = sinceRst + 1;
+                        if (sinceRst == rstInterval && doneMcus < totalMcus) {
+                            if (!JpegProgressive.HandleRestart(st, reader, scanCompIdx, ns, ref expectedRst)) {
+                                ok = false;
+                                break;
+                            }
+                            sinceRst = 0;
+                        }
+                    }
+                }
+            }
+        }
+
+        st.Pos = reader.Pos;
+        if (reader.HitMarker) {
+            st.PendingMarker = reader.Marker;
+        }
+        if (kind == 0 || st.DecodedAnyScan) {
+            // Coefficients written so far stay usable: a truncated tail still
+            // renders like a partially downloaded progressive image.
+            st.DecodedAnyScan = true;
+        }
+        return ok;
+    }
+
+    // Dequantizes and inverse-transforms every accumulated block into the planes.
+    public static void Finish(JpegDecoderState st) {
+        int[] qt = st.QuantTables;
+        int[] zz = st.Zigzag;
+        int[] blk = st.BlockCoeffs;
+        for (int c = 0; c < st.NumComponents; c = c + 1) {
+            JpegComponent comp = st.Components[c];
+            short[] coeffs = comp.Coeffs;
+            int qtOff = comp.QuantId * 64;
+            int blocksPerLine = comp.PlaneWidth >> 3;
+            int blockRows = comp.PlaneHeight >> 3;
+            int blockCols = (comp.SampleWidth + 7) >> 3;
+            int usedRows = (comp.SampleHeight + 7) >> 3;
+            if (blockRows > usedRows) {
+                blockRows = usedRows;
+            }
+            for (int by = 0; by < blockRows; by = by + 1) {
+                for (int bx = 0; bx < blockCols; bx = bx + 1) {
+                    int off = (by * blocksPerLine + bx) * 64;
+                    for (int k = 0; k < 64; k = k + 1) {
+                        blk[zz[k]] = JpegDecoderState.ClampCoeff(coeffs[off + k] * qt[qtOff + k]);
+                    }
+                    st.IdctBlockToPlane(comp.Plane, comp.PlaneWidth, bx * 8, by * 8);
+                }
+            }
+        }
+    }
+}

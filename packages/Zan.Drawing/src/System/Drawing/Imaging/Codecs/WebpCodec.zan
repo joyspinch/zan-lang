@@ -1,5 +1,6 @@
-// WebpCodec.zan: Pure-Zan RFC 9649 WebP Lossless (VP8L) decoder with RIFF and
-// VP8X extended container unwrapping.
+// WebpCodec.zan: Pure-Zan RFC 9649 WebP decoder facade and lossless (VP8L)
+// bitstream decoder. Container parsing (VP8X / ALPH / ANIM / ANMF) lives in
+// WebpContainer.zan and lossy VP8 in WebpVp8*.zan.
 // Supports LSB-first bit reading, simple & normal canonical prefix codes,
 // meta-prefix Huffman groups, color cache (1..11 bits), LZ77 backward
 // references with 2D distance map, and all 4 VP8L transforms (Predictor 0..13,
@@ -331,7 +332,7 @@ public static class WebpCodec {
         0x7e, 0x61, 0x6f, 0x50, 0x71, 0x7f, 0x60, 0x70
     };
 
-    private static uint ReadUInt32LE(byte[] data, int offset) {
+    internal static uint ReadUInt32LE(byte[] data, int offset) {
         uint b0 = (uint)(data[offset] & 255);
         uint b1 = (uint)(data[offset + 1] & 255);
         uint b2 = (uint)(data[offset + 2] & 255);
@@ -339,7 +340,7 @@ public static class WebpCodec {
         return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
     }
 
-    private static bool MatchFourCC(byte[] data, int offset, byte c0, byte c1, byte c2, byte c3) {
+    internal static bool MatchFourCC(byte[] data, int offset, byte c0, byte c1, byte c2, byte c3) {
         if (offset + 4 > data.Length) {
             return false;
         }
@@ -370,58 +371,6 @@ public static class WebpCodec {
             return false;
         }
         return true;
-    }
-
-    private static bool LocateVp8lPayload(byte[] data, out int payloadStart, out int payloadEnd) {
-        payloadStart = 0;
-        payloadEnd = 0;
-        if (!WebpCodec.IsWebp(data)) {
-            return false;
-        }
-
-        uint riffSize = WebpCodec.ReadUInt32LE(data, 4);
-        long riffEndL = 8L + (long)riffSize;
-        int limit = riffEndL < (long)data.Length ? (int)riffEndL : data.Length;
-
-        int pos = 12;
-        bool sawVp8x = false;
-
-        while (pos + 8 <= limit) {
-            uint chunkSize = WebpCodec.ReadUInt32LE(data, pos + 4);
-            long dataStartL = (long)pos + 8L;
-            long dataEndL = dataStartL + (long)chunkSize;
-            if (dataEndL > (long)limit || dataEndL < dataStartL) {
-                return false;
-            }
-            int dataStart = (int)dataStartL;
-            int dataEnd = (int)dataEndL;
-
-            // "VP8L"
-            if (WebpCodec.MatchFourCC(data, pos, (byte)86, (byte)80, (byte)56, (byte)76)) {
-                payloadStart = dataStart;
-                payloadEnd = dataEnd;
-                return true;
-            }
-            // "VP8 " (lossy bitstream — unsupported by VP8L decoder)
-            if (WebpCodec.MatchFourCC(data, pos, (byte)86, (byte)80, (byte)56, (byte)32)) {
-                return false;
-            }
-            // "VP8X" (extended container header — validate and continue scanning for VP8L)
-            if (WebpCodec.MatchFourCC(data, pos, (byte)86, (byte)80, (byte)56, (byte)88)) {
-                if (sawVp8x || chunkSize < 10U) {
-                    return false;
-                }
-                sawVp8x = true;
-            }
-
-            long padded = (long)chunkSize + ((long)chunkSize & 1L);
-            long nextPosL = dataStartL + padded;
-            if (nextPosL <= (long)pos || nextPosL > (long)limit) {
-                break;
-            }
-            pos = (int)nextPosL;
-        }
-        return false;
     }
 
     private static WebpPrefixCode ReadPrefixCode(WebpBitReader br, int alphabetSize) {
@@ -949,30 +898,31 @@ public static class WebpCodec {
         return unpacked;
     }
 
-    public static DecodedImage Decode(byte[] data) {
-        int payloadStart = 0;
-        int payloadEnd = 0;
-        if (!WebpCodec.LocateVp8lPayload(data, out payloadStart, out payloadEnd)) {
+    // Decodes a VP8L bitstream in data[start..end) into ARGB pixels. A full
+    // VP8L chunk carries the 0x2F signature and a 14+14+1+3-bit header; the
+    // ALPH chunk's lossless payload is header-less (dimensions come from the
+    // enclosing frame and are passed in).
+    internal static uint[] DecodeVp8lArgb(byte[] data, int start, int end, bool headerless, ref int width, ref int height) {
+        if (data == null || start < 0 || end > data.Length || end - start < 1) {
             return null;
         }
-        if (payloadEnd - payloadStart < 5) {
-            return null;
+        WebpBitReader br = null;
+        if (headerless) {
+            br = new WebpBitReader(data, start, end);
+        } else {
+            if (end - start < 5 || (data[start] & 255) != 0x2F) {
+                return null;
+            }
+            br = new WebpBitReader(data, start + 1, end);
+            width = br.ReadBits(14) + 1;
+            height = br.ReadBits(14) + 1;
+            br.ReadBits(1); // alpha_is_used: a hint only
+            int version = br.ReadBits(3);
+            if (br.Error || version != 0) {
+                return null;
+            }
         }
-        // VP8L signature byte 0x2F
-        if ((data[payloadStart] & 255) != 0x2F) {
-            return null;
-        }
-
-        WebpBitReader br = new WebpBitReader(data, payloadStart + 1, payloadEnd);
-        int width = br.ReadBits(14) + 1;
-        int height = br.ReadBits(14) + 1;
-        int alphaIsUsed = br.ReadBits(1);
-        int version = br.ReadBits(3);
-        if (br.Error || version != 0 || !DecodedImage.CheckDimensions(width, height)) {
-            return null;
-        }
-        // Suppress unused hint warning while documenting spec field
-        if (alphaIsUsed < 0) {
+        if (!DecodedImage.CheckDimensions(width, height)) {
             return null;
         }
 
@@ -1063,6 +1013,16 @@ public static class WebpCodec {
             }
         }
 
-        return DecodedImage.FromArgb32(width, height, pixels, width);
+        return pixels;
+    }
+
+    public static DecodedImage Decode(byte[] data) {
+        return WebpContainer.DecodeStill(data);
+    }
+
+    // Composited full-canvas frames of an animated WebP (ANIM/ANMF); a still
+    // WebP yields a single frame.
+    public static GifAnimation DecodeAnimation(byte[] data) {
+        return WebpContainer.DecodeAnimation(data);
     }
 }

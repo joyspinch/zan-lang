@@ -1,0 +1,754 @@
+// WebpVp8Decoder.zan: Pure-Zan VP8 key-frame decoder for lossy WebP (RFC 6386),
+// bit-exact with libwebp 1.6.0's C reference paths. Parses the frame header,
+// segment / loop-filter / quantizer headers and coefficient probabilities from
+// partition 0, intra modes per macroblock row, tokens from up to 8 DCT
+// partitions, then reconstructs each macroblock in a 32-byte-stride work area
+// (dequantized WHT + 4x4 IDCT on top of intra prediction), copies it into
+// full-frame Y/U/V planes and deblocks the row (simple or normal filter).
+// All buffers are allocated once per frame; the inner loops are integer-only.
+
+using System;
+
+namespace System.Drawing.Imaging.Codecs;
+
+internal class WebpVp8Decoder {
+    private const int Bps = 32;
+    private const int YOff = 32 + 8;                 // BPS * 1 + 8
+    private const int UOff = 32 + 8 + 32 * 16 + 32;  // Y_OFF + BPS * 16 + BPS
+    private const int VOff = 32 + 8 + 32 * 16 + 32 + 16;
+    private const int YuvSize = 32 * 17 + 32 * 9;
+
+    public int Width;
+    public int Height;
+    public int MbW;
+    public int MbH;
+    public byte[] YPlane;
+    public byte[] UPlane;
+    public byte[] VPlane;
+    public int YStride;
+    public int UvStride;
+
+    private byte[] data;
+    private int[] normShift;
+    private WebpVp8BoolReader br;
+    private WebpVp8BoolReader[] parts;
+    private int numPartsMinusOne;
+
+    // Segment header
+    private bool useSegment;
+    private bool updateMap;
+    private bool absoluteDelta;
+    private int[] quantizer;
+    private int[] filterStrength;
+    private int[] segProba;
+
+    // Filter header
+    private bool simpleFilter;
+    private int filterLevel;
+    private int sharpness;
+    private bool useLfDelta;
+    private int[] refLfDelta;
+    private int[] modeLfDelta;
+    private int filterType; // 0 off, 1 simple, 2 normal
+
+    // Dequantization factors per segment
+    private int[] y1Dc;
+    private int[] y1Ac;
+    private int[] y2Dc;
+    private int[] y2Ac;
+    private int[] uvDc;
+    private int[] uvAc;
+
+    // Coefficient probabilities [t][b][c][p] flattened, plus band offsets per (t, n)
+    private int[] proba;
+    private int[] bandOff;
+    private bool useSkipProba;
+    private int skipP;
+
+    // Per-row macroblock info
+    private int[] intraT;
+    private int[] intraL;
+    private int[] mbSegment;
+    private int[] mbSkip;
+    private bool[] mbIsI4x4;
+    private int[] mbImodes;
+    private int[] mbUvMode;
+    private int[] nzTop;
+    private int[] nzDcTop;
+    private int nzLeft;
+    private int nzDcLeft;
+
+    // Filter strengths [segment * 2 + i4x4] and per-MB values of the current row
+    private int[] fsLimit;
+    private int[] fsILevel;
+    private int[] fsHev;
+    private int[] rowLimit;
+    private int[] rowILevel;
+    private int[] rowHev;
+    private bool[] rowInner;
+
+    // Reconstruction scratch
+    private int[] coeffs;
+    private int[] dcTmp;
+    private int[] tmp16;
+    private byte[] yuvB;
+    private byte[] topY;
+    private byte[] topU;
+    private byte[] topV;
+
+    public WebpVp8Decoder() {
+        this.normShift = WebpVp8BoolReader.BuildNormShift();
+        this.quantizer = new int[4];
+        this.filterStrength = new int[4];
+        this.segProba = new int[3];
+        this.refLfDelta = new int[4];
+        this.modeLfDelta = new int[4];
+        this.y1Dc = new int[4];
+        this.y1Ac = new int[4];
+        this.y2Dc = new int[4];
+        this.y2Ac = new int[4];
+        this.uvDc = new int[4];
+        this.uvAc = new int[4];
+        this.proba = new int[1056];
+        this.bandOff = new int[4 * 17];
+        this.intraL = new int[4];
+        this.fsLimit = new int[8];
+        this.fsILevel = new int[8];
+        this.fsHev = new int[8];
+        this.coeffs = new int[384];
+        this.dcTmp = new int[16];
+        this.tmp16 = new int[16];
+        this.yuvB = new byte[WebpVp8Decoder.YuvSize];
+        this.parts = new WebpVp8BoolReader[8];
+    }
+
+    // Reads only the frame tag and dimensions (no allocation).
+    public static bool GetInfo(byte[] data, int start, int end, out int width, out int height) {
+        width = 0;
+        height = 0;
+        if (end - start < 10) {
+            return false;
+        }
+        int bits = (data[start] & 255) | ((data[start + 1] & 255) << 8) | ((data[start + 2] & 255) << 16);
+        bool keyFrame = (bits & 1) == 0;
+        if (!keyFrame || ((bits >> 1) & 7) > 3 || ((bits >> 4) & 1) == 0) {
+            return false;
+        }
+        if ((data[start + 3] & 255) != 0x9d || (data[start + 4] & 255) != 0x01 || (data[start + 5] & 255) != 0x2a) {
+            return false;
+        }
+        if ((bits >> 5) >= end - start) {
+            return false;
+        }
+        width = ((data[start + 7] & 255) << 8 | (data[start + 6] & 255)) & 0x3fff;
+        height = ((data[start + 9] & 255) << 8 | (data[start + 8] & 255)) & 0x3fff;
+        return width > 0 && height > 0;
+    }
+
+    public bool Decode(byte[] data, int start, int end) {
+        if (!this.ParseHeaders(data, start, end)) {
+            return false;
+        }
+        return this.DecodeFrame();
+    }
+
+    private bool ParseHeaders(byte[] data, int start, int end) {
+        this.data = data;
+        int w = 0;
+        int h = 0;
+        if (!WebpVp8Decoder.GetInfo(data, start, end, out w, out h)) {
+            return false;
+        }
+        if (!DecodedImage.CheckDimensions(w, h)) {
+            return false;
+        }
+        int bits = (data[start] & 255) | ((data[start + 1] & 255) << 8) | ((data[start + 2] & 255) << 16);
+        int partitionLength = bits >> 5;
+        this.Width = w;
+        this.Height = h;
+        this.MbW = (w + 15) >> 4;
+        this.MbH = (h + 15) >> 4;
+
+        int p = start + 10;
+        int remain = end - p;
+        if (partitionLength > remain) {
+            return false;
+        }
+        WebpVp8BoolReader b = new WebpVp8BoolReader(data, p, p + partitionLength, this.normShift);
+        this.br = b;
+        p = p + partitionLength;
+
+        b.GetBit(128); // color space
+        b.GetBit(128); // clamping type
+
+        // Segment header
+        this.useSegment = b.GetBit(128) != 0;
+        this.updateMap = false;
+        this.absoluteDelta = true;
+        for (int s = 0; s < 4; s = s + 1) {
+            this.quantizer[s] = 0;
+            this.filterStrength[s] = 0;
+        }
+        for (int s = 0; s < 3; s = s + 1) {
+            this.segProba[s] = 255;
+        }
+        if (this.useSegment) {
+            this.updateMap = b.GetBit(128) != 0;
+            if (b.GetBit(128) != 0) {
+                this.absoluteDelta = b.GetBit(128) != 0;
+                for (int s = 0; s < 4; s = s + 1) {
+                    this.quantizer[s] = b.GetBit(128) != 0 ? b.GetSignedValue(7) : 0;
+                }
+                for (int s = 0; s < 4; s = s + 1) {
+                    this.filterStrength[s] = b.GetBit(128) != 0 ? b.GetSignedValue(6) : 0;
+                }
+            }
+            if (this.updateMap) {
+                for (int s = 0; s < 3; s = s + 1) {
+                    this.segProba[s] = b.GetBit(128) != 0 ? b.GetValue(8) : 255;
+                }
+            }
+        }
+        if (b.Eof) {
+            return false;
+        }
+
+        // Filter header
+        this.simpleFilter = b.GetBit(128) != 0;
+        this.filterLevel = b.GetValue(6);
+        this.sharpness = b.GetValue(3);
+        this.useLfDelta = b.GetBit(128) != 0;
+        for (int i = 0; i < 4; i = i + 1) {
+            this.refLfDelta[i] = 0;
+            this.modeLfDelta[i] = 0;
+        }
+        if (this.useLfDelta) {
+            if (b.GetBit(128) != 0) {
+                for (int i = 0; i < 4; i = i + 1) {
+                    if (b.GetBit(128) != 0) {
+                        this.refLfDelta[i] = b.GetSignedValue(6);
+                    }
+                }
+                for (int i = 0; i < 4; i = i + 1) {
+                    if (b.GetBit(128) != 0) {
+                        this.modeLfDelta[i] = b.GetSignedValue(6);
+                    }
+                }
+            }
+        }
+        this.filterType = this.filterLevel == 0 ? 0 : (this.simpleFilter ? 1 : 2);
+        if (b.Eof) {
+            return false;
+        }
+
+        // Token partitions
+        this.numPartsMinusOne = (1 << b.GetValue(2)) - 1;
+        int lastPart = this.numPartsMinusOne;
+        if (end - p < 3 * lastPart) {
+            return false;
+        }
+        int sz = p;
+        int partStart = p + lastPart * 3;
+        int sizeLeft = end - partStart;
+        for (int i = 0; i < lastPart; i = i + 1) {
+            int psize = (data[sz] & 255) | ((data[sz + 1] & 255) << 8) | ((data[sz + 2] & 255) << 16);
+            if (psize > sizeLeft) {
+                psize = sizeLeft;
+            }
+            this.parts[i] = new WebpVp8BoolReader(data, partStart, partStart + psize, this.normShift);
+            partStart = partStart + psize;
+            sizeLeft = sizeLeft - psize;
+            sz = sz + 3;
+        }
+        this.parts[lastPart] = new WebpVp8BoolReader(data, partStart, end, this.normShift);
+        if (partStart >= end) {
+            return false;
+        }
+
+        this.ParseQuant(b);
+        b.GetBit(128); // update_proba (ignored for key frames)
+        this.ParseProba(b);
+        return !b.Eof;
+    }
+
+    private static int Clip(int v, int m) {
+        return v < 0 ? 0 : (v > m ? m : v);
+    }
+
+    private void ParseQuant(WebpVp8BoolReader b) {
+        int baseQ0 = b.GetValue(7);
+        int dqy1Dc = b.GetBit(128) != 0 ? b.GetSignedValue(4) : 0;
+        int dqy2Dc = b.GetBit(128) != 0 ? b.GetSignedValue(4) : 0;
+        int dqy2Ac = b.GetBit(128) != 0 ? b.GetSignedValue(4) : 0;
+        int dquvDc = b.GetBit(128) != 0 ? b.GetSignedValue(4) : 0;
+        int dquvAc = b.GetBit(128) != 0 ? b.GetSignedValue(4) : 0;
+        int[] dcT = WebpVp8Tables.DcTable;
+        int[] acT = WebpVp8Tables.AcTable;
+        for (int i = 0; i < 4; i = i + 1) {
+            int q = 0;
+            if (this.useSegment) {
+                q = this.quantizer[i];
+                if (!this.absoluteDelta) {
+                    q = q + baseQ0;
+                }
+            } else if (i > 0) {
+                this.y1Dc[i] = this.y1Dc[0];
+                this.y1Ac[i] = this.y1Ac[0];
+                this.y2Dc[i] = this.y2Dc[0];
+                this.y2Ac[i] = this.y2Ac[0];
+                this.uvDc[i] = this.uvDc[0];
+                this.uvAc[i] = this.uvAc[0];
+                continue;
+            } else {
+                q = baseQ0;
+            }
+            this.y1Dc[i] = dcT[WebpVp8Decoder.Clip(q + dqy1Dc, 127)];
+            this.y1Ac[i] = acT[WebpVp8Decoder.Clip(q, 127)];
+            this.y2Dc[i] = dcT[WebpVp8Decoder.Clip(q + dqy2Dc, 127)] * 2;
+            int y2ac = (acT[WebpVp8Decoder.Clip(q + dqy2Ac, 127)] * 101581) >> 16;
+            this.y2Ac[i] = y2ac < 8 ? 8 : y2ac;
+            this.uvDc[i] = dcT[WebpVp8Decoder.Clip(q + dquvDc, 117)];
+            this.uvAc[i] = acT[WebpVp8Decoder.Clip(q + dquvAc, 127)];
+        }
+    }
+
+    private void ParseProba(WebpVp8BoolReader b) {
+        int[] upd = WebpVp8Tables.CoeffsUpdateProba;
+        int[] def = WebpVp8Tables.CoeffsProba0;
+        int[] pr = this.proba;
+        for (int i = 0; i < 1056; i = i + 1) {
+            pr[i] = b.GetBit(upd[i]) != 0 ? b.GetValue(8) : def[i];
+        }
+        int[] bands = WebpVp8Tables.Bands;
+        for (int t = 0; t < 4; t = t + 1) {
+            for (int n = 0; n < 17; n = n + 1) {
+                this.bandOff[t * 17 + n] = (t * 8 + bands[n]) * 33;
+            }
+        }
+        this.useSkipProba = b.GetBit(128) != 0;
+        this.skipP = this.useSkipProba ? b.GetValue(8) : 0;
+    }
+
+    private void PrecomputeFilterStrengths() {
+        for (int s = 0; s < 4; s = s + 1) {
+            int baseLevel = this.filterLevel;
+            if (this.useSegment) {
+                baseLevel = this.filterStrength[s];
+                if (!this.absoluteDelta) {
+                    baseLevel = baseLevel + this.filterLevel;
+                }
+            }
+            for (int i4 = 0; i4 <= 1; i4 = i4 + 1) {
+                int idx = s * 2 + i4;
+                int level = baseLevel;
+                if (this.useLfDelta) {
+                    level = level + this.refLfDelta[0];
+                    if (i4 != 0) {
+                        level = level + this.modeLfDelta[0];
+                    }
+                }
+                level = level < 0 ? 0 : (level > 63 ? 63 : level);
+                if (level > 0) {
+                    int ilevel = level;
+                    if (this.sharpness > 0) {
+                        if (this.sharpness > 4) {
+                            ilevel = ilevel >> 2;
+                        } else {
+                            ilevel = ilevel >> 1;
+                        }
+                        if (ilevel > 9 - this.sharpness) {
+                            ilevel = 9 - this.sharpness;
+                        }
+                    }
+                    if (ilevel < 1) {
+                        ilevel = 1;
+                    }
+                    this.fsILevel[idx] = ilevel;
+                    this.fsLimit[idx] = 2 * level + ilevel;
+                    this.fsHev[idx] = level >= 40 ? 2 : (level >= 15 ? 1 : 0);
+                } else {
+                    this.fsLimit[idx] = 0;
+                    this.fsILevel[idx] = 0;
+                    this.fsHev[idx] = 0;
+                }
+            }
+        }
+    }
+
+    private bool DecodeFrame() {
+        int mbW = this.MbW;
+        int mbH = this.MbH;
+        long yBytes = (long)mbW * 16L * (long)mbH * 16L;
+        if (yBytes + yBytes / 2L > DecodedImage.MaxPixelBytes) {
+            return false;
+        }
+        this.YStride = mbW * 16;
+        this.UvStride = mbW * 8;
+        this.YPlane = new byte[(int)yBytes];
+        this.UPlane = new byte[(int)(yBytes / 4L)];
+        this.VPlane = new byte[(int)(yBytes / 4L)];
+        this.intraT = new int[mbW * 4];
+        this.mbSegment = new int[mbW];
+        this.mbSkip = new int[mbW];
+        this.mbIsI4x4 = new bool[mbW];
+        this.mbImodes = new int[mbW * 16];
+        this.mbUvMode = new int[mbW];
+        this.nzTop = new int[mbW];
+        this.nzDcTop = new int[mbW];
+        this.rowLimit = new int[mbW];
+        this.rowILevel = new int[mbW];
+        this.rowHev = new int[mbW];
+        this.rowInner = new bool[mbW];
+        this.topY = new byte[mbW * 16];
+        this.topU = new byte[mbW * 8];
+        this.topV = new byte[mbW * 8];
+        if (this.filterType > 0) {
+            this.PrecomputeFilterStrengths();
+        }
+
+        for (int mbY = 0; mbY < mbH; mbY = mbY + 1) {
+            WebpVp8BoolReader tokenBr = this.parts[mbY & this.numPartsMinusOne];
+            this.ParseIntraModeRow();
+            if (this.br.Eof) {
+                return false;
+            }
+            this.nzLeft = 0;
+            this.nzDcLeft = 0;
+            for (int mbX = 0; mbX < mbW; mbX = mbX + 1) {
+                bool skip = this.useSkipProba && this.mbSkip[mbX] != 0;
+                int nonZeroY = 0;
+                int nonZeroUv = 0;
+                if (!skip) {
+                    WebpVp8Residuals.Parse(this, tokenBr, mbX);
+                    nonZeroY = this.ResultNonZeroY;
+                    nonZeroUv = this.ResultNonZeroUv;
+                    skip = (nonZeroY | nonZeroUv) == 0;
+                } else {
+                    this.nzTop[mbX] = 0;
+                    this.nzLeft = 0;
+                    if (!this.mbIsI4x4[mbX]) {
+                        this.nzDcTop[mbX] = 0;
+                        this.nzDcLeft = 0;
+                    }
+                }
+                if (this.filterType > 0) {
+                    int fi = this.mbSegment[mbX] * 2 + (this.mbIsI4x4[mbX] ? 1 : 0);
+                    this.rowLimit[mbX] = this.fsLimit[fi];
+                    this.rowILevel[mbX] = this.fsILevel[fi];
+                    this.rowHev[mbX] = this.fsHev[fi];
+                    this.rowInner[mbX] = this.mbIsI4x4[mbX] || !skip;
+                }
+                if (tokenBr.Eof) {
+                    return false;
+                }
+                this.ReconstructMb(mbX, mbY, nonZeroY, nonZeroUv);
+            }
+            for (int i = 0; i < 4; i = i + 1) {
+                this.intraL[i] = 0;
+            }
+            if (this.filterType > 0) {
+                this.FilterRow(mbY);
+            }
+        }
+        return true;
+    }
+
+    // ---- residual hand-off (filled by WebpVp8Residuals.Parse) ----
+    public int ResultNonZeroY;
+    public int ResultNonZeroUv;
+
+    public int[] Coeffs() { return this.coeffs; }
+    public int[] DcScratch() { return this.dcTmp; }
+    public int[] WhtScratch() { return this.tmp16; }
+    public int[] Proba() { return this.proba; }
+    public int[] BandOffsets() { return this.bandOff; }
+    public bool IsI4x4(int mbX) { return this.mbIsI4x4[mbX]; }
+    public int Segment(int mbX) { return this.mbSegment[mbX]; }
+    public int Y1Dc(int s) { return this.y1Dc[s]; }
+    public int Y1Ac(int s) { return this.y1Ac[s]; }
+    public int Y2Dc(int s) { return this.y2Dc[s]; }
+    public int Y2Ac(int s) { return this.y2Ac[s]; }
+    public int UvDc(int s) { return this.uvDc[s]; }
+    public int UvAc(int s) { return this.uvAc[s]; }
+    public int NzTop(int mbX) { return this.nzTop[mbX]; }
+    public void SetNzTop(int mbX, int v) { this.nzTop[mbX] = v; }
+    public int NzDcTop(int mbX) { return this.nzDcTop[mbX]; }
+    public void SetNzDcTop(int mbX, int v) { this.nzDcTop[mbX] = v; }
+    public int NzLeft() { return this.nzLeft; }
+    public void SetNzLeft(int v) { this.nzLeft = v; }
+    public int NzDcLeft() { return this.nzDcLeft; }
+    public void SetNzDcLeft(int v) { this.nzDcLeft = v; }
+
+    private void ParseIntraModeRow() {
+        WebpVp8BoolReader b = this.br;
+        int[] bmp = WebpVp8Tables.BModesProba;
+        int[] left = this.intraL;
+        int[] top = this.intraT;
+        for (int mbX = 0; mbX < this.MbW; mbX = mbX + 1) {
+            int tOff = mbX * 4;
+            if (this.updateMap) {
+                this.mbSegment[mbX] = b.GetBit(this.segProba[0]) == 0
+                    ? b.GetBit(this.segProba[1])
+                    : b.GetBit(this.segProba[2]) + 2;
+            } else {
+                this.mbSegment[mbX] = 0;
+            }
+            if (this.useSkipProba) {
+                this.mbSkip[mbX] = b.GetBit(this.skipP);
+            }
+            bool isI4x4 = b.GetBit(145) == 0;
+            this.mbIsI4x4[mbX] = isI4x4;
+            int mOff = mbX * 16;
+            if (!isI4x4) {
+                int ymode = b.GetBit(156) != 0
+                    ? (b.GetBit(128) != 0 ? 1 : 3)
+                    : (b.GetBit(163) != 0 ? 2 : 0);
+                this.mbImodes[mOff] = ymode;
+                for (int i = 0; i < 4; i = i + 1) {
+                    top[tOff + i] = ymode;
+                    left[i] = ymode;
+                }
+            } else {
+                for (int y = 0; y < 4; y = y + 1) {
+                    int ymode = left[y];
+                    for (int x = 0; x < 4; x = x + 1) {
+                        int pb = (top[tOff + x] * 10 + ymode) * 9;
+                        if (b.GetBit(bmp[pb]) == 0) {
+                            ymode = 0;
+                        } else if (b.GetBit(bmp[pb + 1]) == 0) {
+                            ymode = 1;
+                        } else if (b.GetBit(bmp[pb + 2]) == 0) {
+                            ymode = 2;
+                        } else if (b.GetBit(bmp[pb + 3]) == 0) {
+                            if (b.GetBit(bmp[pb + 4]) == 0) {
+                                ymode = 3;
+                            } else {
+                                ymode = b.GetBit(bmp[pb + 5]) == 0 ? 4 : 5;
+                            }
+                        } else if (b.GetBit(bmp[pb + 6]) == 0) {
+                            ymode = 6;
+                        } else if (b.GetBit(bmp[pb + 7]) == 0) {
+                            ymode = 7;
+                        } else {
+                            ymode = b.GetBit(bmp[pb + 8]) == 0 ? 8 : 9;
+                        }
+                        top[tOff + x] = ymode;
+                    }
+                    for (int x = 0; x < 4; x = x + 1) {
+                        this.mbImodes[mOff + y * 4 + x] = top[tOff + x];
+                    }
+                    left[y] = ymode;
+                }
+            }
+            this.mbUvMode[mbX] = b.GetBit(142) == 0 ? 0
+                : (b.GetBit(114) == 0 ? 2 : (b.GetBit(183) != 0 ? 1 : 3));
+        }
+    }
+
+    private static int CheckMode(int mbX, int mbY, int mode) {
+        if (mode == 0) {
+            if (mbX == 0) {
+                return mbY == 0 ? 6 : 5;
+            }
+            return mbY == 0 ? 4 : 0;
+        }
+        return mode;
+    }
+
+    private void ReconstructMb(int mbX, int mbY, int nonZeroY, int nonZeroUv) {
+        byte[] yb = this.yuvB;
+        int bps = WebpVp8Decoder.Bps;
+        int yo = WebpVp8Decoder.YOff;
+        int uo = WebpVp8Decoder.UOff;
+        int vo = WebpVp8Decoder.VOff;
+        int[] coeffs = this.coeffs;
+        int[] tmp = this.tmp16;
+
+        if (mbX == 0) {
+            for (int j = 0; j < 16; j = j + 1) {
+                yb[yo + j * bps - 1] = (byte)129;
+            }
+            for (int j = 0; j < 8; j = j + 1) {
+                yb[uo + j * bps - 1] = (byte)129;
+                yb[vo + j * bps - 1] = (byte)129;
+            }
+            if (mbY > 0) {
+                yb[yo - bps - 1] = (byte)129;
+                yb[uo - bps - 1] = (byte)129;
+                yb[vo - bps - 1] = (byte)129;
+            } else {
+                for (int i = -1; i < 20; i = i + 1) {
+                    yb[yo - bps + i] = (byte)127;
+                }
+                for (int i = -1; i < 8; i = i + 1) {
+                    yb[uo - bps + i] = (byte)127;
+                    yb[vo - bps + i] = (byte)127;
+                }
+            }
+        } else {
+            // Rotate in the left samples (and top-left) from the previous block.
+            for (int j = -1; j < 16; j = j + 1) {
+                int r = yo + j * bps;
+                yb[r - 4] = yb[r + 12];
+                yb[r - 3] = yb[r + 13];
+                yb[r - 2] = yb[r + 14];
+                yb[r - 1] = yb[r + 15];
+            }
+            for (int j = -1; j < 8; j = j + 1) {
+                int ru = uo + j * bps;
+                int rv = vo + j * bps;
+                yb[ru - 4] = yb[ru + 4];
+                yb[ru - 3] = yb[ru + 5];
+                yb[ru - 2] = yb[ru + 6];
+                yb[ru - 1] = yb[ru + 7];
+                yb[rv - 4] = yb[rv + 4];
+                yb[rv - 3] = yb[rv + 5];
+                yb[rv - 2] = yb[rv + 6];
+                yb[rv - 1] = yb[rv + 7];
+            }
+        }
+
+        byte[] ty = this.topY;
+        byte[] tu = this.topU;
+        byte[] tv = this.topV;
+        int ty0 = mbX * 16;
+        int tuv0 = mbX * 8;
+        if (mbY > 0) {
+            for (int i = 0; i < 16; i = i + 1) {
+                yb[yo - bps + i] = ty[ty0 + i];
+            }
+            for (int i = 0; i < 8; i = i + 1) {
+                yb[uo - bps + i] = tu[tuv0 + i];
+                yb[vo - bps + i] = tv[tuv0 + i];
+            }
+        }
+
+        int bits = nonZeroY;
+        if (this.mbIsI4x4[mbX]) {
+            int tr = yo - bps + 16;
+            if (mbY > 0) {
+                if (mbX >= this.MbW - 1) {
+                    byte v = ty[ty0 + 15];
+                    yb[tr] = v;
+                    yb[tr + 1] = v;
+                    yb[tr + 2] = v;
+                    yb[tr + 3] = v;
+                } else {
+                    yb[tr] = ty[ty0 + 16];
+                    yb[tr + 1] = ty[ty0 + 17];
+                    yb[tr + 2] = ty[ty0 + 18];
+                    yb[tr + 3] = ty[ty0 + 19];
+                }
+            }
+            for (int k = 1; k <= 3; k = k + 1) {
+                int r = tr + k * 4 * bps;
+                yb[r] = yb[tr];
+                yb[r + 1] = yb[tr + 1];
+                yb[r + 2] = yb[tr + 2];
+                yb[r + 3] = yb[tr + 3];
+            }
+            int mOff = mbX * 16;
+            for (int n = 0; n < 16; n = n + 1) {
+                int dst = yo + (n & 3) * 4 + (n >> 2) * 4 * bps;
+                WebpVp8Dsp.Predict4(this.mbImodes[mOff + n], yb, dst);
+                WebpVp8Dsp.DoTransform((bits >> 30) & 3, coeffs, n * 16, yb, dst, tmp);
+                bits = bits << 2;
+            }
+        } else {
+            int predFunc = WebpVp8Decoder.CheckMode(mbX, mbY, this.mbImodes[mbX * 16]);
+            WebpVp8Dsp.PredictBlock(predFunc, yb, yo, 16);
+            if (bits != 0) {
+                for (int n = 0; n < 16; n = n + 1) {
+                    int dst = yo + (n & 3) * 4 + (n >> 2) * 4 * bps;
+                    WebpVp8Dsp.DoTransform((bits >> 30) & 3, coeffs, n * 16, yb, dst, tmp);
+                    bits = bits << 2;
+                }
+            }
+        }
+
+        int uvPred = WebpVp8Decoder.CheckMode(mbX, mbY, this.mbUvMode[mbX]);
+        WebpVp8Dsp.PredictBlock(uvPred, yb, uo, 8);
+        WebpVp8Dsp.PredictBlock(uvPred, yb, vo, 8);
+        WebpVp8Dsp.DoUvTransform(nonZeroUv, coeffs, 256, yb, uo, tmp);
+        WebpVp8Dsp.DoUvTransform(nonZeroUv >> 8, coeffs, 320, yb, vo, tmp);
+
+        // Stash unfiltered bottom samples as the next row's top context.
+        int yBottom = yo + 15 * bps;
+        for (int i = 0; i < 16; i = i + 1) {
+            ty[ty0 + i] = yb[yBottom + i];
+        }
+        int uBottom = uo + 7 * bps;
+        int vBottom = vo + 7 * bps;
+        for (int i = 0; i < 8; i = i + 1) {
+            tu[tuv0 + i] = yb[uBottom + i];
+            tv[tuv0 + i] = yb[vBottom + i];
+        }
+
+        // Transfer into the frame planes.
+        int ys = this.YStride;
+        int uvs = this.UvStride;
+        int yDst = mbY * 16 * ys + mbX * 16;
+        for (int j = 0; j < 16; j = j + 1) {
+            NativeMemory.Copy((nint)this.YPlane + (nint)(yDst + j * ys), (nint)yb + (nint)(yo + j * bps), 16);
+        }
+        int uvDst = mbY * 8 * uvs + mbX * 8;
+        for (int j = 0; j < 8; j = j + 1) {
+            NativeMemory.Copy((nint)this.UPlane + (nint)(uvDst + j * uvs), (nint)yb + (nint)(uo + j * bps), 8);
+            NativeMemory.Copy((nint)this.VPlane + (nint)(uvDst + j * uvs), (nint)yb + (nint)(vo + j * bps), 8);
+        }
+    }
+
+    private void FilterRow(int mbY) {
+        int ys = this.YStride;
+        int uvs = this.UvStride;
+        byte[] yp = this.YPlane;
+        byte[] up = this.UPlane;
+        byte[] vp = this.VPlane;
+        for (int mbX = 0; mbX < this.MbW; mbX = mbX + 1) {
+            int limit = this.rowLimit[mbX];
+            if (limit == 0) {
+                continue;
+            }
+            int ilevel = this.rowILevel[mbX];
+            bool inner = this.rowInner[mbX];
+            int yDst = mbY * 16 * ys + mbX * 16;
+            if (this.filterType == 1) {
+                if (mbX > 0) {
+                    WebpVp8Filter.SimpleHFilter16(yp, yDst, ys, limit + 4);
+                }
+                if (inner) {
+                    WebpVp8Filter.SimpleHFilter16i(yp, yDst, ys, limit);
+                }
+                if (mbY > 0) {
+                    WebpVp8Filter.SimpleVFilter16(yp, yDst, ys, limit + 4);
+                }
+                if (inner) {
+                    WebpVp8Filter.SimpleVFilter16i(yp, yDst, ys, limit);
+                }
+                continue;
+            }
+            int hev = this.rowHev[mbX];
+            int uvDst = mbY * 8 * uvs + mbX * 8;
+            if (mbX > 0) {
+                WebpVp8Filter.FilterLoop26(yp, yDst, 1, ys, 16, limit + 4, ilevel, hev);
+                WebpVp8Filter.FilterLoop26(up, uvDst, 1, uvs, 8, limit + 4, ilevel, hev);
+                WebpVp8Filter.FilterLoop26(vp, uvDst, 1, uvs, 8, limit + 4, ilevel, hev);
+            }
+            if (inner) {
+                WebpVp8Filter.HFilter16i(yp, yDst, ys, limit, ilevel, hev);
+                WebpVp8Filter.FilterLoop24(up, uvDst + 4, 1, uvs, 8, limit, ilevel, hev);
+                WebpVp8Filter.FilterLoop24(vp, uvDst + 4, 1, uvs, 8, limit, ilevel, hev);
+            }
+            if (mbY > 0) {
+                WebpVp8Filter.FilterLoop26(yp, yDst, ys, 1, 16, limit + 4, ilevel, hev);
+                WebpVp8Filter.FilterLoop26(up, uvDst, uvs, 1, 8, limit + 4, ilevel, hev);
+                WebpVp8Filter.FilterLoop26(vp, uvDst, uvs, 1, 8, limit + 4, ilevel, hev);
+            }
+            if (inner) {
+                WebpVp8Filter.VFilter16i(yp, yDst, ys, limit, ilevel, hev);
+                WebpVp8Filter.FilterLoop24(up, uvDst + 4 * uvs, uvs, 1, 8, limit, ilevel, hev);
+                WebpVp8Filter.FilterLoop24(vp, uvDst + 4 * uvs, uvs, 1, 8, limit, ilevel, hev);
+            }
+        }
+    }
+}

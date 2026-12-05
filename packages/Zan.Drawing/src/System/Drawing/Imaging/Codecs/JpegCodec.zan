@@ -1,5 +1,6 @@
 // JpegCodec.zan: Spec-compliant pure-Zan ITU-T T.81 Baseline Sequential DCT
-// (SOF0) and Extended Sequential 8-bit Huffman (SOF1) JPEG decoder.
+// (SOF0), Extended Sequential 8-bit Huffman (SOF1) and Progressive DCT (SOF2,
+// see JpegProgressive.zan) JPEG decoder.
 // Supports 8-bit & 16-bit DQT, up to 4 DC + 4 AC canonical Huffman tables,
 // DRI/RST0..RST7 restart intervals, byte-stuffed entropy streams, separable
 // fixed-point 8x8 Loeffler IDCT, arbitrary H/V sampling factors 1..4 (grayscale,
@@ -93,6 +94,7 @@ internal class JpegComponent {
     public int SampleWidth;
     public int SampleHeight;
     public byte[] Plane;
+    public short[] Coeffs; // progressive only: (PlaneWidth/8)*(PlaneHeight/8)*64, zigzag order
 
     public JpegComponent() {
         this.Id = 0;
@@ -107,6 +109,7 @@ internal class JpegComponent {
         this.SampleWidth = 0;
         this.SampleHeight = 0;
         this.Plane = new byte[0];
+        this.Coeffs = new short[0];
     }
 }
 
@@ -281,6 +284,9 @@ internal class JpegDecoderState {
     public int RestartInterval;
     public int AdobeTransform; // -1 = none, 0 = RGB/CMYK, 1 = YCbCr, 2 = YCCK
     public bool DecodedAnyScan;
+    public bool IsProgressive;
+    public int EobRun;
+    public int[] ScanCompIdx;
 
     public JpegComponent[] Components;
     public int[] QuantTables;      // 4 * 64 entries in zigzag order
@@ -306,6 +312,9 @@ internal class JpegDecoderState {
         this.RestartInterval = 0;
         this.AdobeTransform = -1;
         this.DecodedAnyScan = false;
+        this.IsProgressive = false;
+        this.EobRun = 0;
+        this.ScanCompIdx = new int[4];
 
         this.Components = new JpegComponent[4];
         this.QuantTables = new int[256];
@@ -452,7 +461,7 @@ internal class JpegDecoderState {
         }
     }
 
-    public bool ParseSof(int segStart, int segEnd) {
+    public bool ParseSof(int segStart, int segEnd, bool progressive) {
         if (this.HasFrame || segEnd - segStart < 6) {
             return false;
         }
@@ -517,7 +526,16 @@ internal class JpegDecoderState {
             comp.SampleWidth = (width * comp.H + maxH - 1) / maxH;
             comp.SampleHeight = (height * comp.V + maxV - 1) / maxV;
             comp.Plane = new byte[(int)bytesL];
+            if (progressive) {
+                // 64 coefficients per 8x8 block, 2 bytes each = 2 bytes per plane sample.
+                totalPlaneBytes = totalPlaneBytes + bytesL * 2L;
+                if (totalPlaneBytes > DecodedImage.MaxPixelBytes) {
+                    return false;
+                }
+                comp.Coeffs = new short[(int)bytesL];
+            }
         }
+        this.IsProgressive = progressive;
 
         this.Width = width;
         this.Height = height;
@@ -530,7 +548,7 @@ internal class JpegDecoderState {
         return true;
     }
 
-    private static int ExtendSign(int v, int bits) {
+    public static int ExtendSign(int v, int bits) {
         int threshold = 1 << (bits - 1);
         if (v < threshold) {
             return v - ((1 << bits) - 1);
@@ -538,7 +556,7 @@ internal class JpegDecoderState {
         return v;
     }
 
-    private static int ClampCoeff(int v) {
+    public static int ClampCoeff(int v) {
         if (v < -32768) {
             return -32768;
         }
@@ -603,7 +621,7 @@ internal class JpegDecoderState {
 
     // Separable 2-pass integer fixed-point 8x8 Loeffler/IJG IDCT (12-bit precision).
     // Writes clamped 8-bit sample values into dstPlane at (dstX, dstY).
-    private void IdctBlockToPlane(byte[] dstPlane, int stride, int dstX, int dstY) {
+    public void IdctBlockToPlane(byte[] dstPlane, int stride, int dstX, int dstY) {
         int[] d = this.BlockCoeffs;
         int[] tmp = this.IdctTemp;
 
@@ -755,12 +773,15 @@ internal class JpegDecoderState {
         if (!this.HasFrame || segEnd - segStart < 6) {
             return false;
         }
+        if (this.IsProgressive) {
+            return JpegProgressive.DecodeScan(this, segStart, segEnd);
+        }
         int ns = this.Data[segStart] & 255;
         if (ns < 1 || ns > this.NumComponents || segEnd - segStart != 4 + ns * 2) {
             return false;
         }
 
-        int[] scanCompIdx = new int[4];
+        int[] scanCompIdx = this.ScanCompIdx;
         for (int i = 0; i < ns; i = i + 1) {
             int cs = this.Data[segStart + 1 + i * 2] & 255;
             int tdTa = this.Data[segStart + 2 + i * 2] & 255;
@@ -886,7 +907,10 @@ internal class JpegDecoderState {
         return true;
     }
 
-    private static int SamplePlaneUpsampled(JpegComponent comp, int x, int y, int maxH, int maxV) {
+    // Produces output row y of one component, upsampled to full resolution
+    // (fancy triangle filter for 2x horizontal / vertical / both, nearest for
+    // other ratios), into row[0..w). Integer only, no allocation.
+    private static void UpsampleRow(JpegComponent comp, int y, int w, int maxH, int maxV, byte[] row, int[] acc) {
         byte[] plane = comp.Plane;
         int stride = comp.PlaneWidth;
         int sw = comp.SampleWidth;
@@ -895,47 +919,62 @@ internal class JpegDecoderState {
         int v = comp.V;
 
         if (h == maxH && v == maxV) {
-            return plane[y * stride + x] & 255;
+            NativeMemory.Copy((nint)row, (nint)plane + (nint)(y * stride), w);
+            return;
         }
 
-        // Fast fancy triangle upsampling for common 2x1 (4:2:2), 1x2, and 2x2 (4:2:0) ratios
         if (h * 2 == maxH && v == maxV) {
-            int cx = x >> 1;
-            int nx = (x & 1) == 0 ? (cx > 0 ? cx - 1 : 0) : (cx + 1 < sw ? cx + 1 : sw - 1);
             int rowOff = y * stride;
-            int a = plane[rowOff + cx] & 255;
-            int b = plane[rowOff + nx] & 255;
-            return (3 * a + b + 2) >> 2;
+            for (int x = 0; x < w; x = x + 1) {
+                int cx = x >> 1;
+                int nx = (x & 1) == 0 ? (cx > 0 ? cx - 1 : 0) : (cx + 1 < sw ? cx + 1 : sw - 1);
+                row[x] = (byte)((3 * (plane[rowOff + cx] & 255) + (plane[rowOff + nx] & 255) + 2) >> 2);
+            }
+            return;
         }
 
         if (h == maxH && v * 2 == maxV) {
             int cy = y >> 1;
             int ny = (y & 1) == 0 ? (cy > 0 ? cy - 1 : 0) : (cy + 1 < sh ? cy + 1 : sh - 1);
-            int a = plane[cy * stride + x] & 255;
-            int b = plane[ny * stride + x] & 255;
-            return (3 * a + b + 2) >> 2;
+            int r0 = cy * stride;
+            int r1 = ny * stride;
+            for (int x = 0; x < w; x = x + 1) {
+                row[x] = (byte)((3 * (plane[r0 + x] & 255) + (plane[r1 + x] & 255) + 2) >> 2);
+            }
+            return;
         }
 
         if (h * 2 == maxH && v * 2 == maxV) {
-            int cx = x >> 1;
             int cy = y >> 1;
-            int nx = (x & 1) == 0 ? (cx > 0 ? cx - 1 : 0) : (cx + 1 < sw ? cx + 1 : sw - 1);
             int ny = (y & 1) == 0 ? (cy > 0 ? cy - 1 : 0) : (cy + 1 < sh ? cy + 1 : sh - 1);
             int r0 = cy * stride;
             int r1 = ny * stride;
-            int p00 = plane[r0 + cx] & 255;
-            int p01 = plane[r0 + nx] & 255;
-            int p10 = plane[r1 + cx] & 255;
-            int p11 = plane[r1 + nx] & 255;
-            return (9 * p00 + 3 * p01 + 3 * p10 + p11 + 8) >> 4;
+            int cw = ((w + 1) >> 1) + 1;
+            if (cw > sw) {
+                cw = sw;
+            }
+            // Vertical 3:1 pass once per chroma column, then the horizontal 3:1 pass:
+            // 3*(3*p00 + p10) + (3*p01 + p11) == 9*p00 + 3*p01 + 3*p10 + p11.
+            for (int cx = 0; cx < cw; cx = cx + 1) {
+                acc[cx] = 3 * (plane[r0 + cx] & 255) + (plane[r1 + cx] & 255);
+            }
+            for (int x = 0; x < w; x = x + 1) {
+                int cx = x >> 1;
+                int nx = (x & 1) == 0 ? (cx > 0 ? cx - 1 : 0) : (cx + 1 < sw ? cx + 1 : sw - 1);
+                row[x] = (byte)((3 * acc[cx] + acc[nx] + 8) >> 4);
+            }
+            return;
         }
 
-        // General arbitrary H/V sampling factors 1..4
-        int sx = (x * h) / maxH;
+        // General arbitrary H/V sampling factors 1..4: nearest sample.
         int sy = (y * v) / maxV;
-        if (sx >= sw) { sx = sw - 1; }
         if (sy >= sh) { sy = sh - 1; }
-        return plane[sy * stride + sx] & 255;
+        int rOff = sy * stride;
+        for (int x = 0; x < w; x = x + 1) {
+            int sx = (x * h) / maxH;
+            if (sx >= sw) { sx = sw - 1; }
+            row[x] = plane[rOff + sx];
+        }
     }
 
     public DecodedImage AssembleImage() {
@@ -951,8 +990,9 @@ internal class JpegDecoderState {
         byte[] dst = img.Pixels;
         int maxH = this.MaxH;
         int maxV = this.MaxV;
+        int nc = this.NumComponents;
 
-        if (this.NumComponents == 1) {
+        if (nc == 1) {
             JpegComponent c0 = this.Components[0];
             byte[] p0 = c0.Plane;
             int s0 = c0.PlaneWidth;
@@ -974,67 +1014,39 @@ internal class JpegDecoderState {
         JpegComponent comp0 = this.Components[0];
         JpegComponent comp1 = this.Components[1];
         JpegComponent comp2 = this.Components[2];
+        byte[] row0 = new byte[w];
+        byte[] row1 = new byte[w];
+        byte[] row2 = new byte[w];
+        int[] acc = new int[(w >> 1) + 2];
 
-        if (this.NumComponents == 3) {
+        if (nc == 3) {
             bool isRgb = this.AdobeTransform == 0 ||
                 (this.AdobeTransform == -1 && comp0.Id == 82 && comp1.Id == 71 && comp2.Id == 66);
-            bool allFull = comp0.H == maxH && comp0.V == maxV &&
-                comp1.H == maxH && comp1.V == maxV &&
-                comp2.H == maxH && comp2.V == maxV;
-
             int di = 0;
-            if (isRgb) {
-                for (int y = 0; y < h; y = y + 1) {
-                    for (int x = 0; x < w; x = x + 1) {
-                        dst[di] = (byte)JpegDecoderState.SamplePlaneUpsampled(comp0, x, y, maxH, maxV);
-                        dst[di + 1] = (byte)JpegDecoderState.SamplePlaneUpsampled(comp1, x, y, maxH, maxV);
-                        dst[di + 2] = (byte)JpegDecoderState.SamplePlaneUpsampled(comp2, x, y, maxH, maxV);
-                        dst[di + 3] = (byte)255;
-                        di = di + 4;
-                    }
-                }
-                return img;
-            }
-
-            if (allFull) {
-                byte[] py = comp0.Plane;
-                byte[] pcb = comp1.Plane;
-                byte[] pcr = comp2.Plane;
-                int sy0 = comp0.PlaneWidth;
-                int sy1 = comp1.PlaneWidth;
-                int sy2 = comp2.PlaneWidth;
-                for (int y = 0; y < h; y = y + 1) {
-                    int r0 = y * sy0;
-                    int r1 = y * sy1;
-                    int r2 = y * sy2;
-                    for (int x = 0; x < w; x = x + 1) {
-                        int yv = py[r0 + x] & 255;
-                        int cb = (pcb[r1 + x] & 255) - 128;
-                        int cr = (pcr[r2 + x] & 255) - 128;
-                        int r = yv + ((91881 * cr + 32768) >> 16);
-                        int g = yv + ((-22554 * cb - 46802 * cr + 32768) >> 16);
-                        int b = yv + ((116130 * cb + 32768) >> 16);
-                        dst[di] = DecodedImage.ClampByte(r);
-                        dst[di + 1] = DecodedImage.ClampByte(g);
-                        dst[di + 2] = DecodedImage.ClampByte(b);
-                        dst[di + 3] = (byte)255;
-                        di = di + 4;
-                    }
-                }
-                return img;
-            }
-
             for (int y = 0; y < h; y = y + 1) {
+                JpegDecoderState.UpsampleRow(comp0, y, w, maxH, maxV, row0, acc);
+                JpegDecoderState.UpsampleRow(comp1, y, w, maxH, maxV, row1, acc);
+                JpegDecoderState.UpsampleRow(comp2, y, w, maxH, maxV, row2, acc);
+                if (isRgb) {
+                    for (int x = 0; x < w; x = x + 1) {
+                        dst[di] = row0[x];
+                        dst[di + 1] = row1[x];
+                        dst[di + 2] = row2[x];
+                        dst[di + 3] = (byte)255;
+                        di = di + 4;
+                    }
+                    continue;
+                }
                 for (int x = 0; x < w; x = x + 1) {
-                    int yv = JpegDecoderState.SamplePlaneUpsampled(comp0, x, y, maxH, maxV);
-                    int cb = JpegDecoderState.SamplePlaneUpsampled(comp1, x, y, maxH, maxV) - 128;
-                    int cr = JpegDecoderState.SamplePlaneUpsampled(comp2, x, y, maxH, maxV) - 128;
+                    int yv = row0[x] & 255;
+                    int cb = (row1[x] & 255) - 128;
+                    int cr = (row2[x] & 255) - 128;
                     int r = yv + ((91881 * cr + 32768) >> 16);
                     int g = yv + ((-22554 * cb - 46802 * cr + 32768) >> 16);
                     int b = yv + ((116130 * cb + 32768) >> 16);
-                    dst[di] = DecodedImage.ClampByte(r);
-                    dst[di + 1] = DecodedImage.ClampByte(g);
-                    dst[di + 2] = DecodedImage.ClampByte(b);
+                    dst[di] = (byte)(r < 0 ? 0 : (r > 255 ? 255 : r));
+                    dst[di + 1] = (byte)(g < 0 ? 0 : (g > 255 ? 255 : g));
+                    dst[di + 2] = (byte)(b < 0 ? 0 : (b > 255 ? 255 : b));
                     dst[di + 3] = (byte)255;
                     di = di + 4;
                 }
@@ -1044,14 +1056,19 @@ internal class JpegDecoderState {
 
         // 4-component Adobe CMYK or YCCK
         JpegComponent comp3 = this.Components[3];
+        byte[] row3 = new byte[w];
         bool isYcck = this.AdobeTransform == 2;
         int d4 = 0;
         for (int y = 0; y < h; y = y + 1) {
+            JpegDecoderState.UpsampleRow(comp0, y, w, maxH, maxV, row0, acc);
+            JpegDecoderState.UpsampleRow(comp1, y, w, maxH, maxV, row1, acc);
+            JpegDecoderState.UpsampleRow(comp2, y, w, maxH, maxV, row2, acc);
+            JpegDecoderState.UpsampleRow(comp3, y, w, maxH, maxV, row3, acc);
             for (int x = 0; x < w; x = x + 1) {
-                int c0 = JpegDecoderState.SamplePlaneUpsampled(comp0, x, y, maxH, maxV);
-                int c1 = JpegDecoderState.SamplePlaneUpsampled(comp1, x, y, maxH, maxV);
-                int c2 = JpegDecoderState.SamplePlaneUpsampled(comp2, x, y, maxH, maxV);
-                int k = JpegDecoderState.SamplePlaneUpsampled(comp3, x, y, maxH, maxV);
+                int c0 = row0[x] & 255;
+                int c1 = row1[x] & 255;
+                int c2 = row2[x] & 255;
+                int k = row3[x] & 255;
                 int cr0 = c0;
                 int cg0 = c1;
                 int cb0 = c2;
@@ -1131,18 +1148,22 @@ public static class JpegCodec {
                 if (!st.ParseDri(segStart, segEnd)) {
                     return null;
                 }
-            } else if (marker == 0xC0 || marker == 0xC1) {
-                // SOF0 (Baseline DCT) / SOF1 (Extended Sequential DCT, 8-bit Huffman)
-                if (!st.ParseSof(segStart, segEnd)) {
+            } else if (marker == 0xC0 || marker == 0xC1 || marker == 0xC2) {
+                // SOF0 (Baseline DCT) / SOF1 (Extended Sequential DCT) / SOF2 (Progressive DCT), 8-bit Huffman
+                if (!st.ParseSof(segStart, segEnd, marker == 0xC2)) {
                     return null;
                 }
-            } else if ((marker >= 0xC2 && marker <= 0xCF) && marker != 0xC4 && marker != 0xC8 && marker != 0xCC) {
-                // Progressive / lossless / arithmetic SOF markers are unsupported in baseline decoder
+            } else if ((marker >= 0xC3 && marker <= 0xCF) && marker != 0xC4 && marker != 0xC8 && marker != 0xCC) {
+                // Lossless / hierarchical / arithmetic-coded SOF markers are unsupported
                 return null;
             } else if (marker == 0xDA) {
                 // SOS
                 if (!st.ParseAndDecodeSos(segStart, segEnd)) {
-                    return null;
+                    if (!st.IsProgressive || !st.DecodedAnyScan) {
+                        return null;
+                    }
+                    // Truncated/corrupt later progressive scan: keep the refinement reached so far.
+                    break;
                 }
             } else if (marker == 0xEE) {
                 // APP14 (Adobe color transform metadata)
@@ -1151,6 +1172,9 @@ public static class JpegCodec {
             // APP0..APP13, APP15, COM (0xFE), DNL, DAC, etc. are skipped safely
         }
 
+        if (st.IsProgressive && st.DecodedAnyScan) {
+            JpegProgressive.Finish(st);
+        }
         return st.AssembleImage();
     }
 }
