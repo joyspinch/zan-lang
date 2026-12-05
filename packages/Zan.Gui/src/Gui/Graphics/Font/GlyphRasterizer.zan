@@ -80,6 +80,18 @@ public static class GlyphRasterizer {
         int codepoint,
         float pixelHeight
     ) {
+        return GlyphRasterizer.RasterizeGlyph(font, glyphId, codepoint, pixelHeight, false);
+    }
+
+    // bold=true：真粗体——轮廓沿顶点法线平分线外扩（同 FreeType FT_Outline_Embolden），
+    // 总加粗 em/24；整体右移半个加粗量，左缘与常规字形对齐、步进不变（排版宽度与常规体一致）。
+    public static GlyphBitmap RasterizeGlyph(
+        TrueTypeFont font,
+        int glyphId,
+        int codepoint,
+        float pixelHeight,
+        bool bold
+    ) {
         if (font == null || pixelHeight <= 0.0f) {
             return new GlyphBitmap(glyphId, codepoint, pixelHeight, 0, 0, 0, 0, 0.0f, new byte[0]);
         }
@@ -96,6 +108,10 @@ public static class GlyphRasterizer {
         GlyphOutline outline = font.ExtractGlyphOutline(glyphId);
         if (outline == null || !outline.HasBounds || outline.Commands.Count == 0) {
             return new GlyphBitmap(glyphId, codepoint, pixelHeight, 0, 0, 0, 0, advanceX, new byte[0]);
+        }
+        if (bold) {
+            // 半个加粗量 = em/48 = pixelHeight/48 像素，换算回本字形（可能来自回退字体）的轮廓单位。
+            outline = GlyphRasterizer.Embolden(outline, (double)pixelHeight / 48.0 / scale);
         }
 
         int ix0 = (int)Math.Floor(outline.MinX * scale);
@@ -151,6 +167,82 @@ public static class GlyphRasterizer {
         } finally {
             GlyphRasterScratch.Return(pooled);
         }
+    }
+
+    // 每个轮廓（含二次曲线控制点构成的多边形）按外法线平分线把每个点外推 half（字体单位），
+    // 再整体右移 half。外法线方向由轮廓绕向决定，故内轮廓（孔）同样被"加粗"（孔变小）。
+    private static GlyphOutline Embolden(GlyphOutline src, double half) {
+        List<OutlineCommand> cmds = src.Commands;
+        GlyphOutline dst = new GlyphOutline();
+        int i = 0;
+        while (i < cmds.Count) {
+            if (cmds[i].Kind != OutlineCommand.MoveTo) { i = i + 1; continue; }
+            int start = i;
+            int end = i + 1;
+            while (end < cmds.Count && cmds[end].Kind != OutlineCommand.MoveTo) { end = end + 1; }
+            // 展开成点序列：MoveTo 点、每条命令的（控制点）+ 终点；末点与起点重合（显式闭合）时去掉。
+            List<double> xs = new List<double>();
+            List<double> ys = new List<double>();
+            xs.Add(cmds[start].X); ys.Add(cmds[start].Y);
+            for (int k = start + 1; k < end; k = k + 1) {
+                if (cmds[k].Kind == OutlineCommand.QuadTo) { xs.Add(cmds[k].Cx); ys.Add(cmds[k].Cy); }
+                xs.Add(cmds[k].X); ys.Add(cmds[k].Y);
+            }
+            int n = xs.Count;
+            bool closedDup = n > 1 && xs[n - 1] == xs[0] && ys[n - 1] == ys[0];
+            int m = closedDup ? n - 1 : n;
+            double area = 0.0;
+            for (int k = 0; k < m; k = k + 1) {
+                int j = k + 1 < m ? k + 1 : 0;
+                area = area + xs[k] * ys[j] - xs[j] * ys[k];
+            }
+            double sign = area >= 0.0 ? 1.0 : -1.0;    // y 向上：正面积 = 逆时针，外法线在右侧
+            double[] nx = new double[m];
+            double[] ny = new double[m];
+            for (int k = 0; k < m && m >= 3; k = k + 1) {
+                int pk = GlyphRasterizer.DistinctNeighbor(xs, ys, m, k, -1);
+                int nk = GlyphRasterizer.DistinctNeighbor(xs, ys, m, k, 1);
+                if (pk < 0 || nk < 0) { continue; }
+                double ix = xs[k] - xs[pk]; double iy = ys[k] - ys[pk];
+                double ox = xs[nk] - xs[k]; double oy = ys[nk] - ys[k];
+                double il = Math.Sqrt(ix * ix + iy * iy); double ol = Math.Sqrt(ox * ox + oy * oy);
+                ix = ix / il; iy = iy / il; ox = ox / ol; oy = oy / ol;
+                double n0x = iy * sign; double n0y = -ix * sign;
+                double n1x = oy * sign; double n1y = -ox * sign;
+                double d = 1.0 + n0x * n1x + n0y * n1y;
+                if (d < 0.25) { d = 0.25; }                 // 极尖角限制外推长度（≤ 4·half）
+                nx[k] = (n0x + n1x) * half / d;
+                ny[k] = (n0y + n1y) * half / d;
+            }
+            int p = 0;
+            for (int k = start; k < end; k = k + 1) {
+                OutlineCommand c = cmds[k];
+                double cx = 0.0; double cy = 0.0;
+                if (c.Kind == OutlineCommand.QuadTo) {
+                    int qi = p % m;
+                    cx = c.Cx + nx[qi] + half; cy = c.Cy + ny[qi];
+                    p = p + 1;
+                }
+                int pi = p % m;
+                double x = c.X + nx[pi] + half;
+                double y = c.Y + ny[pi];
+                p = p + 1;
+                dst.Commands.Add(new OutlineCommand(c.Kind, x, y, cx, cy));
+                dst.ExpandBounds(x, y);
+                if (c.Kind == OutlineCommand.QuadTo) { dst.ExpandBounds(cx, cy); }
+            }
+            i = end;
+        }
+        return dst;
+    }
+
+    // 沿 dir（±1）找第一个与 k 不重合的邻点下标；全部重合返回 -1。
+    private static int DistinctNeighbor(List<double> xs, List<double> ys, int m, int k, int dir) {
+        for (int step = 1; step < m; step = step + 1) {
+            int j = ((k + dir * step) % m + m) % m;
+            if (xs[j] != xs[k] || ys[j] != ys[k]) { return j; }
+        }
+        return -1;
     }
 
     private static void FlattenQuadratic(

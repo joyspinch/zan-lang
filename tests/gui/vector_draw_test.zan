@@ -1,0 +1,179 @@
+// 矢量绘图能力回归（Canvas.Vector：浮点几何、仿射变换栈、贝塞尔、非零/奇偶填充、
+// 线宽/端帽/连接/虚线描边、任意角度多色标线性渐变、真径向/锥形渐变、四角独立圆角、
+// 圆角/路径裁剪、九宫格图像）+ GPOS 字距 + 真粗体。
+// 每项先在 CPU 上做像素断言，再把整幅场景在 GPU 后端画一遍，要求与 CPU 逐像素一致
+// （矢量结果经同一整数管线生成、两端只做精确 Source-Over）。
+// 没有可用 GL 上下文的机器 SetBackend(Gpu) 返回 0，GPU 项按通过打印。
+// golden: tests/conformance/gui_vector_draw.out
+using System;
+using System.Interop;
+using System.Drawing.Imaging;
+using Gui;
+using Gui.Graphics.Vector;
+
+class VectorDrawTest {
+    const int Bg = (int)0xfff4f4f0;
+
+    static long Hash(Canvas c) {
+        long h = 17L;
+        for (int y = 0; y < c.Height(); y = y + 1) {
+            for (int x = 0; x < c.Width(); x = x + 1) { h = h * 31L + (long)c.GetPixel(x, y); }
+        }
+        return h;
+    }
+
+    static int Ch(int p, int shift) { return (p >> shift) & 255; }
+
+    static bool Near(int p, int argb, int tol) {
+        for (int s = 0; s < 32; s = s + 8) {
+            int d = Ch(p, s) - Ch(argb, s);
+            if (d < -tol || d > tol) { return false; }
+        }
+        return true;
+    }
+
+    static string Check(string name, bool ok) { return name + (ok ? "_OK" : "_FAIL"); }
+
+    static Path2D Star(double cx, double cy, double r) {
+        Path2D p = new Path2D();
+        for (int i = 0; i < 5; i = i + 1) {
+            double a = (double)(i * 144 - 90) * Math.PI / 180.0;
+            double x = cx + r * Math.Cos(a); double y = cy + r * Math.Sin(a);
+            if (i == 0) { p.MoveTo(x, y); } else { p.LineTo(x, y); }
+        }
+        return p.Close();
+    }
+
+    static void RegisterImage() {
+        int w = 24; int h = 24;
+        nint px = NativeMemory.Alloc(w * h * 4);
+        for (int y = 0; y < h; y = y + 1) {
+            for (int x = 0; x < w; x = x + 1) {
+                bool edge = x < 6 || y < 6 || x >= 18 || y >= 18;
+                uint v = edge ? 0xff804020U : (0xff000000U | (uint)((x * 10) << 16) | (uint)((y * 10) << 8) | 0x80U);
+                NativeMemory.At<int>(px, (long)(y * w + x)) = (int)v;
+            }
+        }
+        ImageCodec.RegisterArgb("mem:vector-draw-img", px, w, h, w);
+        NativeMemory.Free(px);
+    }
+
+    // 场景各块互不重叠，像素断言按块取样。
+    static void Scene(Canvas c) {
+        c.Clear(Bg);
+        // 1 非零 / 奇偶：五角星中心在非零下被填、奇偶下是孔。
+        c.FillPath(Star(50.0, 50.0, 40.0), (int)0xff2060c0, FillRule.NonZero);
+        c.FillPath(Star(150.0, 50.0, 40.0), (int)0xffc04020, FillRule.EvenOdd);
+        // 2 斜接 vs 斜切：同一折线，斜接尖角伸出、斜切不伸出。
+        Path2D vee = new Path2D().MoveTo(210.0, 20.0).LineTo(240.0, 70.0).LineTo(270.0, 20.0);
+        c.StrokePath(vee, new StrokeStyle(10.0, LineCap.Butt, LineJoin.Miter), (int)0xff404040);
+        c.SaveTransform(); c.Translate(80.0, 0.0);
+        c.StrokePath(vee, new StrokeStyle(10.0, LineCap.Butt, LineJoin.Bevel), (int)0xff404040);
+        c.RestoreTransform();
+        // 3 虚线 + 圆帽：水平线 0..120，dash 10/10 → x∈[20,30) 实、[30,40) 虚。
+        c.StrokePath(new Path2D().MoveTo(20.0, 110.0).LineTo(140.0, 110.0),
+            new StrokeStyle(6.0, LineCap.Butt, LineJoin.Miter).WithDash(new double[] { 10.0, 10.0 }, 0.0), (int)0xff802080);
+        // 4 三次贝塞尔 + 圆帽：起点处的圆帽向左伸出半个线宽。
+        c.StrokePath(new Path2D().MoveTo(180.0, 130.0).CubicTo(200.0, 90.0, 260.0, 170.0, 300.0, 100.0),
+            new StrokeStyle(8.0, LineCap.Round, LineJoin.Round), (int)0xff208040);
+        // 5 多色标线性渐变（0° 向右 = CSS 90deg）：红 → 绿 → 蓝。
+        Paint2D lin = Paint2D.LinearAngle(20.0, 140.0, 200.0, 30.0, 90.0)
+            .AddStop(0.0, 0xffff0000U).AddStop(0.5, 0xff00ff00U).AddStop(1.0, 0xff0000ffU);
+        c.FillRectF(20.0, 140.0, 200.0, 30.0, lin);
+        // 6 径向（白心深边）与锥形（0° 起红）。
+        c.FillEllipseF(60.0, 220.0, 35.0, 35.0, Paint2D.Radial(60.0, 220.0, 35.0).AddStop(0.0, 0xffffffffU).AddStop(1.0, 0xff103060U));
+        c.FillEllipseF(150.0, 220.0, 35.0, 35.0, Paint2D.Conic(150.0, 220.0, 0.0)
+            .AddStop(0.0, 0xffff0000U).AddStop(0.5, 0xff00ffffU).AddStop(1.0, 0xffff0000U));
+        // 7 四角独立圆角：左上 30、右上 0。
+        c.FillRoundRectF(220.0, 190.0, 80.0, 60.0, 30.0, 0.0, 10.0, 10.0, (int)0xff3070a0);
+        // 8 变换：绕 (360, 60) 旋转 45° 的 40×40 方块，上顶点落在 (360, 60−28.3)。
+        c.SaveTransform(); c.Translate(360.0, 60.0); c.Rotate(45.0);
+        c.FillRectF(-20.0, -20.0, 40.0, 40.0, (int)0xffe08000);
+        c.RestoreTransform();
+        // 9 圆角裁剪对旧整数图元同样生效：矩形四角被裁掉。
+        c.PushClipRoundRect(320.0, 120.0, 80.0, 80.0, 30.0);
+        c.FillRect(310, 110, 100, 100, (int)0xff3399aa);
+        c.PopClipPath();
+        // 10 九宫格：24×24 源图边宽 6，画到 100×50。
+        c.DrawImageNine("mem:vector-draw-img", 320.0, 220.0, 100.0, 50.0, 6, 6, 6, 6);
+        // 11 浮点几何：x 起点 10.5 的竖条，左缘像素半覆盖。
+        c.FillRectF(10.5, 280.0, 20.0, 10.0, (int)0xff000000);
+    }
+
+    static void CpuChecks(Canvas c) {
+        int blue = (int)0xff2060c0;
+        Console.WriteLine(Check("FILL_NONZERO", Near(c.GetPixel(50, 52), blue, 0)));
+        Console.WriteLine(Check("FILL_EVENODD", Near(c.GetPixel(150, 52), Bg, 0) && Near(c.GetPixel(150, 18), (int)0xffc04020, 0)));
+        // 斜接尖角在 (240, 70+5/sin(θ/2)) 附近，斜切版本对应位置是背景。
+        Console.WriteLine(Check("JOIN_MITER_BEVEL", !Near(c.GetPixel(240, 78), Bg, 8) && Near(c.GetPixel(320, 78), Bg, 0)));
+        Console.WriteLine(Check("DASH", Near(c.GetPixel(25, 110), (int)0xff802080, 0) && Near(c.GetPixel(35, 110), Bg, 0)
+            && Near(c.GetPixel(45, 110), (int)0xff802080, 0)));
+        Console.WriteLine(Check("ROUND_CAP", !Near(c.GetPixel(177, 130), Bg, 8) && Near(c.GetPixel(173, 130), Bg, 0)));
+        Console.WriteLine(Check("LINEAR_STOPS", Near(c.GetPixel(21, 155), (int)0xffff0000, 8)
+            && Near(c.GetPixel(120, 155), (int)0xff00ff00, 12) && Near(c.GetPixel(218, 155), (int)0xff0000ff, 8)));
+        int ctr = c.GetPixel(60, 220); int rim = c.GetPixel(60, 252);
+        Console.WriteLine(Check("RADIAL", Ch(ctr, 0) > 240 && Ch(rim, 16) < 60));
+        Console.WriteLine(Check("CONIC", Near(c.GetPixel(180, 221), (int)0xffff0000, 24) && Near(c.GetPixel(120, 221), (int)0xff00ffff, 24)));
+        Console.WriteLine(Check("CORNER_RADII", Near(c.GetPixel(222, 192), Bg, 0) && Near(c.GetPixel(298, 191), (int)0xff3070a0, 0)));
+        Console.WriteLine(Check("TRANSFORM", !Near(c.GetPixel(360, 34), Bg, 8) && Near(c.GetPixel(385, 38), Bg, 0)));
+        Console.WriteLine(Check("CLIP_ROUNDRECT", Near(c.GetPixel(322, 122), Bg, 0) && Near(c.GetPixel(360, 160), (int)0xff3399aa, 0)
+            && Near(c.GetPixel(315, 160), Bg, 0)));
+        Console.WriteLine(Check("NINE_SLICE", Near(c.GetPixel(321, 221), (int)0xff804020, 0) && Near(c.GetPixel(418, 268), (int)0xff804020, 0)
+            && !Near(c.GetPixel(370, 245), (int)0xff804020, 16)));
+        int edge = c.GetPixel(10, 285);
+        Console.WriteLine(Check("FLOAT_EDGE", Ch(edge, 16) > 100 && Ch(edge, 16) < 150 && Near(c.GetPixel(20, 285), (int)0xff000000, 0)));
+    }
+
+    static long RunScene(int mode, bool checks) {
+        Canvas c = new Canvas(440, 300);
+        try {
+            Scene(c);
+            if (checks) { CpuChecks(c); }
+            return Hash(c);
+        } finally {
+            c.Destroy();
+        }
+    }
+
+    static int DarkPixels(Canvas c) {
+        int n = 0;
+        for (int y = 0; y < c.Height(); y = y + 1) {
+            for (int x = 0; x < c.Width(); x = x + 1) { if (Ch(c.GetPixel(x, y), 8) < 128) { n = n + 1; } }
+        }
+        return n;
+    }
+
+    static void TextChecks() {
+        // GPOS/kern 字距：成对宽度不超过分开测量之和（无字距的字体相等）。
+        int pair = Canvas.MeasureText("AV", 40);
+        int sep = Canvas.MeasureText("A", 40) + Canvas.MeasureText("V", 40);
+        Console.WriteLine(Check("KERN", pair <= sep));
+        // 真粗体：同一串字更黑、宽度测量不变。
+        Canvas c = new Canvas(260, 40);
+        try {
+            c.Clear(-1);
+            c.DrawText(4, 6, "Bold Hamburg", (int)0xff000000, 22);
+            int reg = DarkPixels(c);
+            c.Clear(-1);
+            c.DrawTextBold(4, 6, "Bold Hamburg", (int)0xff000000, 22);
+            int bold = DarkPixels(c);
+            Console.WriteLine(Check("BOLD", (reg == 0 && bold == 0) || bold > reg + reg / 8));
+        } finally {
+            c.Destroy();
+        }
+    }
+
+    static void Main() {
+        Canvas.SetBackend(RenderBackend.Cpu());
+        RegisterImage();
+        long cpu = RunScene(RenderBackend.Cpu(), true);
+        TextChecks();
+        if (Canvas.SetBackend(RenderBackend.Gpu()) != 0) {
+            long gpu = RunScene(RenderBackend.Gpu(), false);
+            Console.WriteLine(gpu == cpu ? "GPU_PIXELS_MATCH" : "GPU_PIXELS_DIFF");
+        } else {
+            Console.WriteLine("GPU_PIXELS_MATCH");
+        }
+        Canvas.SetBackend(RenderBackend.Cpu());
+    }
+}

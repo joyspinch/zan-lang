@@ -1,0 +1,306 @@
+// Paint2D.zan: 填充/描边的着色——纯色、任意角度线性渐变、真径向渐变（可带焦点）、锥形渐变。
+//
+// 渐变坐标在用户空间（绘制时随 Canvas 当前变换）。色标在预乘空间插值（与 CSS 一致，透明端
+// 不会泛灰），烘焙成 1024 级查找表；逐像素只算参数 t 再查表，整数输出确定、两个后端共享同一结果。
+
+using System;
+using System.Collections.Generic;
+
+namespace Gui.Graphics.Vector;
+
+public static class GradientSpread {
+    public const int Pad = 0;
+    public const int Repeat = 1;
+    public const int Reflect = 2;
+}
+
+public class Paint2D {
+    internal const int KindSolid = 0;
+    internal const int KindLinear = 1;
+    internal const int KindRadial = 2;
+    internal const int KindConic = 3;
+    internal const int KindImage = 4;
+    private const int LutSize = 1024;
+
+    internal int Kind;
+    internal uint Color;
+    internal double X0;
+    internal double Y0;
+    internal double X1;
+    internal double Y1;
+    internal double R;
+    internal double StartAngle;
+    public int Spread;
+    private List<double> stopOffsets;
+    private List<uint> stopColors;
+    private uint[] lut;
+    // 图像着色：用户空间 → 图像像素坐标的映射，采样限定在源子矩形内（九宫格各块互不渗色）。
+    private uint[] imgPx;
+    private int imgW;
+    private int imgH;
+    private Matrix2D imgMap;
+    private int imgSx0;
+    private int imgSy0;
+    private int imgSx1;
+    private int imgSy1;
+    private bool imgBilinear;
+
+    private Paint2D(int kind) {
+        this.Kind = kind;
+        this.Color = 0xFF000000U;
+        this.Spread = GradientSpread.Pad;
+        this.stopOffsets = new List<double>();
+        this.stopColors = new List<uint>();
+        this.lut = null;
+    }
+
+    public static Paint2D Solid(uint argb) {
+        Paint2D p = new Paint2D(Paint2D.KindSolid);
+        p.Color = argb;
+        return p;
+    }
+
+    // 从 (x0, y0) 到 (x1, y1) 的线性渐变：任意角度。
+    public static Paint2D Linear(double x0, double y0, double x1, double y1) {
+        Paint2D p = new Paint2D(Paint2D.KindLinear);
+        p.X0 = x0; p.Y0 = y0; p.X1 = x1; p.Y1 = y1;
+        return p;
+    }
+
+    // 按 CSS linear-gradient 角度（0° 向上、顺时针）铺满矩形的线性渐变。
+    public static Paint2D LinearAngle(double x, double y, double w, double h, double degrees) {
+        double r = degrees * Math.PI / 180.0;
+        double dx = Math.Sin(r);
+        double dy = -Math.Cos(r);
+        double half = (Math.Abs(w * dx) + Math.Abs(h * dy)) * 0.5;
+        double cx = x + w * 0.5;
+        double cy = y + h * 0.5;
+        return Paint2D.Linear(cx - dx * half, cy - dy * half, cx + dx * half, cy + dy * half);
+    }
+
+    // 圆心 (cx, cy)、半径 r 的径向渐变。
+    public static Paint2D Radial(double cx, double cy, double r) {
+        Paint2D p = new Paint2D(Paint2D.KindRadial);
+        p.X0 = cx; p.Y0 = cy; p.X1 = cx; p.Y1 = cy; p.R = r;
+        return p;
+    }
+
+    // 带焦点 (fx, fy) 的径向渐变：t=0 在焦点，t=1 在以 (cx, cy) 为心、r 为半径的圆上。
+    public static Paint2D RadialFocal(double cx, double cy, double r, double fx, double fy) {
+        Paint2D p = new Paint2D(Paint2D.KindRadial);
+        p.X0 = cx; p.Y0 = cy; p.X1 = fx; p.Y1 = fy; p.R = r;
+        return p;
+    }
+
+    // 锥形（扫描）渐变：绕 (cx, cy) 一周，startDeg 处 t=0，顺时针增大到 360° 处 t=1。
+    public static Paint2D Conic(double cx, double cy, double startDeg) {
+        Paint2D p = new Paint2D(Paint2D.KindConic);
+        p.X0 = cx; p.Y0 = cy; p.StartAngle = startDeg;
+        return p;
+    }
+
+    // 图像着色：把源子矩形 (sx, sy, sw, sh) 映射到用户空间矩形 (dx, dy, dw, dh)。
+    // pixels 为直通 alpha ARGB、行宽 = width。bilinear=false 时最近邻。
+    public static Paint2D Image(uint[] pixels, int width, int height,
+                                double sx, double sy, double sw, double sh,
+                                double dx, double dy, double dw, double dh, bool bilinear) {
+        Paint2D p = new Paint2D(Paint2D.KindImage);
+        p.imgPx = pixels;
+        p.imgW = width;
+        p.imgH = height;
+        double kx = dw != 0.0 ? sw / dw : 1.0;
+        double ky = dh != 0.0 ? sh / dh : 1.0;
+        p.imgMap = new Matrix2D(kx, 0.0, 0.0, ky, sx - dx * kx, sy - dy * ky);
+        p.imgSx0 = (int)Math.Floor(sx);
+        p.imgSy0 = (int)Math.Floor(sy);
+        p.imgSx1 = (int)Math.Ceiling(sx + sw);
+        p.imgSy1 = (int)Math.Ceiling(sy + sh);
+        if (p.imgSx0 < 0) { p.imgSx0 = 0; }
+        if (p.imgSy0 < 0) { p.imgSy0 = 0; }
+        if (p.imgSx1 > width) { p.imgSx1 = width; }
+        if (p.imgSy1 > height) { p.imgSy1 = height; }
+        p.imgBilinear = bilinear;
+        return p;
+    }
+
+    private uint ImageTexel(int ix, int iy) {
+        int x = ix < this.imgSx0 ? this.imgSx0 : (ix >= this.imgSx1 ? this.imgSx1 - 1 : ix);
+        int y = iy < this.imgSy0 ? this.imgSy0 : (iy >= this.imgSy1 ? this.imgSy1 - 1 : iy);
+        return this.imgPx[y * this.imgW + x];
+    }
+
+    private uint ImageColorAt(double ux, double uy) {
+        if (this.imgPx == null || this.imgSx1 <= this.imgSx0 || this.imgSy1 <= this.imgSy0) { return 0U; }
+        double sx = this.imgMap.MapX(ux, uy);
+        double sy = this.imgMap.MapY(ux, uy);
+        if (!this.imgBilinear) {
+            return this.ImageTexel((int)Math.Floor(sx), (int)Math.Floor(sy));
+        }
+        // 预乘空间双线性（避免透明像素的颜色渗入）；权重量化到 1/256 保证整数确定性。
+        double fx = sx - 0.5; double fy = sy - 0.5;
+        int x0 = (int)Math.Floor(fx); int y0 = (int)Math.Floor(fy);
+        int wx = (int)Math.Floor((fx - (double)x0) * 256.0 + 0.5);
+        int wy = (int)Math.Floor((fy - (double)y0) * 256.0 + 0.5);
+        uint c00 = this.ImageTexel(x0, y0); uint c10 = this.ImageTexel(x0 + 1, y0);
+        uint c01 = this.ImageTexel(x0, y0 + 1); uint c11 = this.ImageTexel(x0 + 1, y0 + 1);
+        long w00 = (long)((256 - wx) * (256 - wy)); long w10 = (long)(wx * (256 - wy));
+        long w01 = (long)((256 - wx) * wy); long w11 = (long)(wx * wy);
+        long a00 = (long)(c00 >> 24); long a10 = (long)(c10 >> 24); long a01 = (long)(c01 >> 24); long a11 = (long)(c11 >> 24);
+        long aSum = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;          // ×65536
+        if (aSum <= 0L) { return 0U; }
+        long rS = (long)((c00 >> 16) & 255U) * a00 * w00 + (long)((c10 >> 16) & 255U) * a10 * w10
+                + (long)((c01 >> 16) & 255U) * a01 * w01 + (long)((c11 >> 16) & 255U) * a11 * w11;
+        long gS = (long)((c00 >> 8) & 255U) * a00 * w00 + (long)((c10 >> 8) & 255U) * a10 * w10
+                + (long)((c01 >> 8) & 255U) * a01 * w01 + (long)((c11 >> 8) & 255U) * a11 * w11;
+        long bS = (long)(c00 & 255U) * a00 * w00 + (long)(c10 & 255U) * a10 * w10
+                + (long)(c01 & 255U) * a01 * w01 + (long)(c11 & 255U) * a11 * w11;
+        long a = (aSum + 32768L) >> 16;
+        long r = (rS + aSum / 2L) / aSum;
+        long g = (gS + aSum / 2L) / aSum;
+        long b = (bS + aSum / 2L) / aSum;
+        if (a > 255L) { a = 255L; }
+        if (r > 255L) { r = 255L; }
+        if (g > 255L) { g = 255L; }
+        if (b > 255L) { b = 255L; }
+        return ((uint)a << 24) | ((uint)r << 16) | ((uint)g << 8) | (uint)b;
+    }
+
+    public Paint2D AddStop(double offset, uint argb) {
+        double o = offset < 0.0 ? 0.0 : (offset > 1.0 ? 1.0 : offset);
+        // 保持升序；相同 offset 按加入顺序排列（形成硬边）。
+        int at = this.stopOffsets.Count;
+        while (at > 0 && this.stopOffsets[at - 1] > o) { at = at - 1; }
+        this.stopOffsets.Insert(at, o);
+        this.stopColors.Insert(at, argb);
+        this.lut = null;
+        return this;
+    }
+
+    public Paint2D WithSpread(int spread) {
+        this.Spread = spread;
+        return this;
+    }
+
+    internal bool IsSolid {
+        get { return this.Kind == Paint2D.KindSolid || (this.Kind != Paint2D.KindImage && this.stopColors.Count == 0); }
+    }
+
+    internal uint SolidColor() {
+        if (this.Kind == Paint2D.KindSolid) { return this.Color; }
+        return this.stopColors.Count > 0 ? this.stopColors[0] : 0U;
+    }
+
+    internal bool SingleColor() {
+        return this.Kind == Paint2D.KindSolid || (this.Kind != Paint2D.KindImage && this.stopColors.Count <= 1);
+    }
+
+    private uint[] Lut() {
+        if (this.lut != null) { return this.lut; }
+        uint[] t = new uint[Paint2D.LutSize];
+        int n = this.stopColors.Count;
+        for (int i = 0; i < Paint2D.LutSize; i = i + 1) {
+            double pos = (double)i / (double)(Paint2D.LutSize - 1);
+            if (n == 0) { t[i] = 0U; continue; }
+            if (pos <= this.stopOffsets[0]) { t[i] = this.stopColors[0]; continue; }
+            if (pos >= this.stopOffsets[n - 1]) { t[i] = this.stopColors[n - 1]; continue; }
+            int k = 1;
+            while (k < n && this.stopOffsets[k] < pos) { k = k + 1; }
+            double o0 = this.stopOffsets[k - 1];
+            double o1 = this.stopOffsets[k];
+            double f = o1 > o0 ? (pos - o0) / (o1 - o0) : 1.0;
+            t[i] = Paint2D.LerpPremul(this.stopColors[k - 1], this.stopColors[k], f);
+        }
+        this.lut = t;
+        return t;
+    }
+
+    // 预乘空间插值后还原成直通 alpha，四舍五入到整数通道。
+    private static uint LerpPremul(uint c0, uint c1, double f) {
+        double a0 = (double)((c0 >> 24) & 255U); double a1 = (double)((c1 >> 24) & 255U);
+        double a = a0 + (a1 - a0) * f;
+        if (a <= 0.0) { return 0U; }
+        double r = ((double)((c0 >> 16) & 255U) * a0 + ((double)((c1 >> 16) & 255U) * a1 - (double)((c0 >> 16) & 255U) * a0) * f) / a;
+        double g = ((double)((c0 >> 8) & 255U) * a0 + ((double)((c1 >> 8) & 255U) * a1 - (double)((c0 >> 8) & 255U) * a0) * f) / a;
+        double b = ((double)(c0 & 255U) * a0 + ((double)(c1 & 255U) * a1 - (double)(c0 & 255U) * a0) * f) / a;
+        uint ia = Paint2D.Round255(a); uint ir = Paint2D.Round255(r);
+        uint ig = Paint2D.Round255(g); uint ib = Paint2D.Round255(b);
+        return (ia << 24) | (ir << 16) | (ig << 8) | ib;
+    }
+
+    private static uint Round255(double v) {
+        int i = (int)Math.Floor(v + 0.5);
+        if (i < 0) { i = 0; }
+        if (i > 255) { i = 255; }
+        return (uint)i;
+    }
+
+    private double ApplySpread(double t) {
+        if (this.Spread == GradientSpread.Repeat) {
+            double f = t - Math.Floor(t);
+            return f;
+        }
+        if (this.Spread == GradientSpread.Reflect) {
+            double m = t - 2.0 * Math.Floor(t * 0.5);
+            return m > 1.0 ? 2.0 - m : m;
+        }
+        return t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+    }
+
+    // 用户空间点 (ux, uy) 处的参数 t；径向渐变在焦点圆锥外（无解）时返回 NaN。
+    private double ParamAt(double ux, double uy) {
+        if (this.Kind == Paint2D.KindLinear) {
+            double dx = this.X1 - this.X0; double dy = this.Y1 - this.Y0;
+            double dd = dx * dx + dy * dy;
+            if (dd <= 1e-18) { return 1.0; }
+            return ((ux - this.X0) * dx + (uy - this.Y0) * dy) / dd;
+        }
+        if (this.Kind == Paint2D.KindRadial) {
+            if (!(this.R > 0.0)) { return 1.0; }
+            double fx = this.X1; double fy = this.Y1;
+            double cdx = this.X0 - fx; double cdy = this.Y0 - fy;
+            if (Math.Abs(cdx) < 1e-12 && Math.Abs(cdy) < 1e-12) {
+                double ex = ux - this.X0; double ey = uy - this.Y0;
+                return Math.Sqrt(ex * ex + ey * ey) / this.R;
+            }
+            // 焦点 F、圆心 C、半径 r：求 t 使 P 落在以 F + t(C−F) 为心、半径 t·r 的圆上。
+            double px = ux - fx; double py = uy - fy;
+            double a = cdx * cdx + cdy * cdy - this.R * this.R;
+            double b = px * cdx + py * cdy;
+            double c = px * px + py * py;
+            if (Math.Abs(a) < 1e-12) {
+                if (Math.Abs(b) < 1e-12) { return 0.0; }
+                return c / (2.0 * b);
+            }
+            double disc = b * b - a * c;
+            if (disc < 0.0) { return Math.Sqrt(-1.0); }   // NaN：该点不在渐变定义域内
+            double sq = Math.Sqrt(disc);
+            double t1 = (b - sq) / a;
+            double t2 = (b + sq) / a;
+            double t = t1 > t2 ? t1 : t2;
+            if (t < 0.0) { t = t1 < t2 ? t1 : t2; }
+            return t;
+        }
+        if (this.Kind == Paint2D.KindConic) {
+            double ang = Math.Atan2(uy - this.Y0, ux - this.X0) * 180.0 / Math.PI - this.StartAngle;
+            double t = ang / 360.0;
+            return t - Math.Floor(t);
+        }
+        return 0.0;
+    }
+
+    // 直通 alpha 颜色；inv 把设备像素中心映射回用户空间（null 表示恒等）。
+    internal uint ColorAt(double dx, double dy, Matrix2D inv) {
+        if (this.IsSolid) { return this.SolidColor(); }
+        double ux = dx; double uy = dy;
+        if (inv != null) { ux = inv.MapX(dx, dy); uy = inv.MapY(dx, dy); }
+        if (this.Kind == Paint2D.KindImage) { return this.ImageColorAt(ux, uy); }
+        double t = this.ParamAt(ux, uy);
+        if (t != t) { return 0U; }
+        double s = this.Kind == Paint2D.KindConic ? t : this.ApplySpread(t);
+        uint[] l = this.Lut();
+        int idx = (int)Math.Floor(s * (double)(Paint2D.LutSize - 1) + 0.5);
+        if (idx < 0) { idx = 0; }
+        if (idx >= Paint2D.LutSize) { idx = Paint2D.LutSize - 1; }
+        return l[idx];
+    }
+}

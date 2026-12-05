@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using Gui.Backend;
 using Gui.Graphics;
+using Gui.Graphics.Vector;
+using System.Drawing.Imaging;
 namespace Gui;
 public partial class Canvas {
     static int SetBackend(int mode) { return GuiRuntime.SetRenderBackend(mode); }
@@ -324,5 +326,213 @@ public partial class Canvas {
         int s0 = r1 - thickness;
         if (s0 < r0) { s0 = r0; }
         GuiRuntime.FillSector(surfaceId, cx, cy, s0, r1, a0Deg, a1Deg, color);
+    }
+}
+
+// Canvas.Vector.zan: 浮点矢量绘图 API——变换栈、路径填充/描边、渐变与图像着色、
+// 四角独立圆角、圆角/任意路径裁剪、九宫格图像。
+//
+// 旧的整数图元（FillRect/FillRoundRect/DrawLine…）行为不变。本文件的方法全部经
+// VectorRenderer 光栅化后走 IGuiBackend.BlendTile，CPU 与 GL 后端像素逐位一致。
+// 变换只作用于本文件的矢量方法。路径裁剪对所有绘制（含旧整数图元、文字、图像）生效：
+// 压栈时保存裁剪包围盒内的像素并把矩形裁剪收到包围盒，出栈时按路径覆盖率把路径外的
+// 部分还原——边缘按覆盖率混合，抗锯齿的圆角/任意形状裁剪。GL 后端在压/出栈时各回读一次。
+
+public partial class Canvas {
+    private Matrix2D vecTransform;
+    private List<Matrix2D> vecTransformStack;
+    private List<VectorClipRegion> vecClipStack;
+
+    // ---- 变换 ----
+
+    public Matrix2D GetTransform() { return this.vecTransform != null ? this.vecTransform.Clone() : new Matrix2D(); }
+
+    public void SetTransform(Matrix2D m) {
+        this.vecTransform = (m == null || m.IsIdentity()) ? null : m.Clone();
+    }
+
+    public void ResetTransform() { this.vecTransform = null; }
+
+    // 当前变换右乘 m（先做 m 再做原变换），与 Canvas2D transform() 一致。
+    public void Transform(Matrix2D m) {
+        if (m == null) { return; }
+        Matrix2D cur = this.vecTransform != null ? this.vecTransform : new Matrix2D();
+        this.SetTransform(cur.Multiply(m));
+    }
+
+    public void Translate(double tx, double ty) { this.Transform(Matrix2D.Translation(tx, ty)); }
+    public void Scale(double sx, double sy) { this.Transform(Matrix2D.Scaling(sx, sy)); }
+    public void Rotate(double degrees) { this.Transform(Matrix2D.Rotation(degrees)); }
+
+    public void SaveTransform() {
+        if (this.vecTransformStack == null) { this.vecTransformStack = new List<Matrix2D>(); }
+        this.vecTransformStack.Add(this.vecTransform);
+    }
+
+    public void RestoreTransform() {
+        if (this.vecTransformStack == null || this.vecTransformStack.Count == 0) { return; }
+        int last = this.vecTransformStack.Count - 1;
+        this.vecTransform = this.vecTransformStack[last];
+        this.vecTransformStack.RemoveAt(last);
+    }
+
+    // ---- 路径填充 / 描边 ----
+
+    public void FillPath(Path2D path, int color) { this.FillPath(path, Paint2D.Solid((uint)color), FillRule.NonZero); }
+    public void FillPath(Path2D path, int color, int fillRule) { this.FillPath(path, Paint2D.Solid((uint)color), fillRule); }
+    public void FillPath(Path2D path, Paint2D paint) { this.FillPath(path, paint, FillRule.NonZero); }
+
+    public void FillPath(Path2D path, Paint2D paint, int fillRule) {
+        int bx0 = 0; int by0 = 0; int bx1 = 0; int by1 = 0;
+        if (!this.VectorBounds(out bx0, out by0, out bx1, out by1)) { return; }
+        VectorDraw.Fill(this.surfaceId, path, paint, fillRule, this.vecTransform, this.opacityPm, bx0, by0, bx1, by1);
+    }
+
+    public void StrokePath(Path2D path, StrokeStyle style, int color) {
+        this.StrokePath(path, style, Paint2D.Solid((uint)color));
+    }
+
+    public void StrokePath(Path2D path, StrokeStyle style, Paint2D paint) {
+        int bx0 = 0; int by0 = 0; int bx1 = 0; int by1 = 0;
+        if (!this.VectorBounds(out bx0, out by0, out bx1, out by1)) { return; }
+        VectorDraw.Stroke(this.surfaceId, path, style, paint, this.vecTransform, this.opacityPm, bx0, by0, bx1, by1);
+    }
+
+    // 矢量光栅范围：表面 ∩ 当前矩形裁剪（图层内由后端裁剪兜底）。
+    private bool VectorBounds(out int bx0, out int by0, out int bx1, out int by1) {
+        bx0 = 0; by0 = 0;
+        bx1 = GuiRuntime.SurfaceWidth(this.surfaceId);
+        by1 = GuiRuntime.SurfaceHeight(this.surfaceId);
+        if (this.clipActive && (this.layerStack == null || this.layerStack.Count == 0)) {
+            if (this.clipX0 > bx0) { bx0 = this.clipX0; }
+            if (this.clipY0 > by0) { by0 = this.clipY0; }
+            if (this.clipX1 < bx1) { bx1 = this.clipX1; }
+            if (this.clipY1 < by1) { by1 = this.clipY1; }
+        }
+        return bx1 > bx0 && by1 > by0;
+    }
+
+    // ---- 浮点形状便捷方法 ----
+
+    public void FillRectF(double x, double y, double w, double h, int color) {
+        this.FillPath(new Path2D().AddRect(x, y, w, h), color);
+    }
+
+    public void FillRectF(double x, double y, double w, double h, Paint2D paint) {
+        this.FillPath(new Path2D().AddRect(x, y, w, h), paint);
+    }
+
+    // 四角独立半径：左上、右上、右下、左下。
+    public void FillRoundRectF(double x, double y, double w, double h,
+                               double rtl, double rtr, double rbr, double rbl, int color) {
+        this.FillPath(new Path2D().AddRoundRect(x, y, w, h, rtl, rtr, rbr, rbl), color);
+    }
+
+    public void FillRoundRectF(double x, double y, double w, double h,
+                               double rtl, double rtr, double rbr, double rbl, Paint2D paint) {
+        this.FillPath(new Path2D().AddRoundRect(x, y, w, h, rtl, rtr, rbr, rbl), paint);
+    }
+
+    public void StrokeRoundRectF(double x, double y, double w, double h,
+                                 double rtl, double rtr, double rbr, double rbl, StrokeStyle style, int color) {
+        this.StrokePath(new Path2D().AddRoundRect(x, y, w, h, rtl, rtr, rbr, rbl), style, color);
+    }
+
+    public void FillEllipseF(double cx, double cy, double rx, double ry, int color) {
+        this.FillPath(new Path2D().AddEllipse(cx, cy, rx, ry), color);
+    }
+
+    public void FillEllipseF(double cx, double cy, double rx, double ry, Paint2D paint) {
+        this.FillPath(new Path2D().AddEllipse(cx, cy, rx, ry), paint);
+    }
+
+    public void StrokeEllipseF(double cx, double cy, double rx, double ry, StrokeStyle style, int color) {
+        this.StrokePath(new Path2D().AddEllipse(cx, cy, rx, ry), style, color);
+    }
+
+    public void DrawLineF(double x0, double y0, double x1, double y1, StrokeStyle style, int color) {
+        this.StrokePath(new Path2D().MoveTo(x0, y0).LineTo(x1, y1), style, color);
+    }
+
+    // ---- 路径裁剪 ----
+
+    // 压入一层路径裁剪（与外层裁剪相交）：之后的所有绘制都只在路径内可见。必须与 PopClipPath 成对调用。
+    public void PushClipPath(Path2D path, int fillRule) {
+        int bx0 = 0; int by0 = 0; int bx1 = 0; int by1 = 0;
+        this.VectorBounds(out bx0, out by0, out bx1, out by1);
+        VectorClipRegion r = VectorDraw.BeginClip(this.surfaceId, path, fillRule, this.vecTransform, bx0, by0, bx1, by1);
+        if (this.vecClipStack == null) { this.vecClipStack = new List<VectorClipRegion>(); }
+        this.vecClipStack.Add(r);
+        this.PushClip(r.X, r.Y, r.Width, r.Height);
+    }
+
+    public void PushClipPath(Path2D path) { this.PushClipPath(path, FillRule.NonZero); }
+
+    public void PushClipRoundRect(double x, double y, double w, double h, double rtl, double rtr, double rbr, double rbl) {
+        this.PushClipPath(new Path2D().AddRoundRect(x, y, w, h, rtl, rtr, rbr, rbl), FillRule.NonZero);
+    }
+
+    public void PushClipRoundRect(double x, double y, double w, double h, double r) {
+        this.PushClipRoundRect(x, y, w, h, r, r, r, r);
+    }
+
+    public void PopClipPath() {
+        if (this.vecClipStack == null || this.vecClipStack.Count == 0) { return; }
+        VectorClipRegion r = this.vecClipStack[this.vecClipStack.Count - 1];
+        this.vecClipStack.RemoveAt(this.vecClipStack.Count - 1);
+        r.Restore();
+        this.PopClip();
+    }
+
+    // ---- 图像 ----
+
+    // 把图像源子矩形 (sx, sy, sw, sh)（sw/sh ≤ 0 表示整图）画进浮点目标矩形，随当前变换与路径裁剪。
+    public void DrawImageF(string path, double dx, double dy, double dw, double dh,
+                           double sx, double sy, double sw, double sh, bool smooth) {
+        int iw = 0; int ih = 0;
+        uint[] px = this.ImageSource(path, out iw, out ih);
+        if (px == null) { return; }
+        double fsx = sw > 0.0 ? sx : 0.0; double fsy = sh > 0.0 ? sy : 0.0;
+        double fsw = sw > 0.0 ? sw : (double)iw; double fsh = sh > 0.0 ? sh : (double)ih;
+        Paint2D p = Paint2D.Image(px, iw, ih, fsx, fsy, fsw, fsh, dx, dy, dw, dh, smooth);
+        this.FillPath(new Path2D().AddRect(dx, dy, dw, dh), p);
+    }
+
+    // 九宫格：源图四边各留 left/top/right/bottom 像素不缩放，四边条带单向拉伸，中心双向拉伸。
+    public void DrawImageNine(string path, double dx, double dy, double dw, double dh,
+                              int left, int top, int right, int bottom) {
+        int iw = 0; int ih = 0;
+        uint[] px = this.ImageSource(path, out iw, out ih);
+        if (px == null || dw <= 0.0 || dh <= 0.0) { return; }
+        int l = left < 0 ? 0 : left; int t = top < 0 ? 0 : top;
+        int r = right < 0 ? 0 : right; int b = bottom < 0 ? 0 : bottom;
+        if (l + r > iw) { l = iw / 2; r = iw - l; }
+        if (t + b > ih) { t = ih / 2; b = ih - t; }
+        // 目标四边若装不下，按比例压缩（同 CSS border-image）。
+        double fl = (double)l; double fr = (double)r; double ft = (double)t; double fb = (double)b;
+        if (fl + fr > dw) { double k = dw / (fl + fr); fl = fl * k; fr = fr * k; }
+        if (ft + fb > dh) { double k = dh / (ft + fb); ft = ft * k; fb = fb * k; }
+        double[] sxs = new double[] { 0.0, (double)l, (double)(iw - r), (double)iw };
+        double[] sys = new double[] { 0.0, (double)t, (double)(ih - b), (double)ih };
+        double[] dxs = new double[] { dx, dx + fl, dx + dw - fr, dx + dw };
+        double[] dys = new double[] { dy, dy + ft, dy + dh - fb, dy + dh };
+        for (int j = 0; j < 3; j = j + 1) {
+            for (int i = 0; i < 3; i = i + 1) {
+                double sw = sxs[i + 1] - sxs[i]; double sh = sys[j + 1] - sys[j];
+                double ddw = dxs[i + 1] - dxs[i]; double ddh = dys[j + 1] - dys[j];
+                if (sw <= 0.0 || sh <= 0.0 || ddw <= 0.0 || ddh <= 0.0) { continue; }
+                bool scaled = sw != ddw || sh != ddh;
+                Paint2D p = Paint2D.Image(px, iw, ih, sxs[i], sys[j], sw, sh, dxs[i], dys[j], ddw, ddh, scaled);
+                this.FillPath(new Path2D().AddRect(dxs[i], dys[j], ddw, ddh), p);
+            }
+        }
+    }
+
+    private uint[] ImageSource(string path, out int w, out int h) {
+        w = 0; h = 0;
+        if (path == null || path == "") { return null; }
+        nint view = ImageCodec.View(path);
+        if (view == 0) { return null; }
+        return GuiRuntime.ImagePixels(view, out w, out h);
     }
 }

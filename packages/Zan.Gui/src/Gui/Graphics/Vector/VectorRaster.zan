@@ -1,0 +1,188 @@
+// VectorRaster.zan: 多边形扫描线覆盖率光栅化（非零 / 奇偶规则）与覆盖率遮罩。
+//
+// 每像素行取 16 条子扫描线，每条子扫描线上按绕数求"内部"区间、区间端点在 1/256 像素
+// 定点精度上精确计入部分覆盖——即竖向 16 级、横向 256 级的解析抗锯齿。全程定点整数，
+// 结果与平台无关；CPU 与 GL 后端共用同一份遮罩，两端像素逐位一致。
+
+using System;
+using System.Collections.Generic;
+
+namespace Gui.Graphics.Vector;
+
+internal class CoverageMask {
+    internal int X;
+    internal int Y;
+    internal int W;
+    internal int H;
+    internal byte[] Cov;
+
+    internal CoverageMask(int x, int y, int w, int h) {
+        this.X = x; this.Y = y; this.W = w; this.H = h;
+        this.Cov = new byte[w * h > 0 ? w * h : 1];
+    }
+
+    // 设备像素 (px, py) 的覆盖率，遮罩外为 0。
+    internal int At(int px, int py) {
+        int ix = px - this.X; int iy = py - this.Y;
+        if (ix < 0 || iy < 0 || ix >= this.W || iy >= this.H) { return 0; }
+        return (int)this.Cov[iy * this.W + ix];
+    }
+}
+
+internal static class VectorRaster {
+    private const int Sub = 16;          // 每像素子扫描线数
+    private const int SubShift = 4;
+    private const int Fix = 256;         // 横向定点精度
+    private const int MaxDim = 16384;
+
+    // 在设备裁剪矩形 [cx0, cx1) × [cy0, cy1) 内光栅化（所有子路径自动闭合）。全空返回 null。
+    internal static CoverageMask Rasterize(VectorContours c, int fillRule, int cx0, int cy0, int cx1, int cy1) {
+        if (c == null || c.Count == 0 || cx1 <= cx0 || cy1 <= cy0) { return null; }
+        // 边表（定点 24.8），按上端 y 升序。
+        List<long> ex0 = new List<long>();
+        List<long> ey0 = new List<long>();
+        List<long> ex1 = new List<long>();
+        List<long> ey1 = new List<long>();
+        List<int> edir = new List<int>();
+        double minX = 1e300; double minY = 1e300; double maxX = -1e300; double maxY = -1e300;
+        for (int ci = 0; ci < c.Count; ci = ci + 1) {
+            int s = c.StartOf(ci); int e = c.EndOf(ci);
+            if (e - s < 2) { continue; }
+            for (int i = s; i < e; i = i + 1) {
+                int j = i + 1 < e ? i + 1 : s;
+                double ax = c.Xs[i]; double ay = c.Ys[i];
+                double bx = c.Xs[j]; double by = c.Ys[j];
+                if (!(ax - ax == 0.0) || !(ay - ay == 0.0)) { continue; }   // NaN/∞ 点直接丢弃
+                if (ax < minX) { minX = ax; } if (ax > maxX) { maxX = ax; }
+                if (ay < minY) { minY = ay; } if (ay > maxY) { maxY = ay; }
+                long fax = VectorRaster.ToFix(ax); long fay = VectorRaster.ToFix(ay);
+                long fbx = VectorRaster.ToFix(bx); long fby = VectorRaster.ToFix(by);
+                if (fay == fby) { continue; }
+                if (fay < fby) { ex0.Add(fax); ey0.Add(fay); ex1.Add(fbx); ey1.Add(fby); edir.Add(1); }
+                else { ex0.Add(fbx); ey0.Add(fby); ex1.Add(fax); ey1.Add(fay); edir.Add(-1); }
+            }
+        }
+        int ne = edir.Count;
+        if (ne == 0) { return null; }
+        int bx0 = (int)Math.Floor(minX); int by0 = (int)Math.Floor(minY);
+        int bx1 = (int)Math.Ceiling(maxX) + 1; int by1 = (int)Math.Ceiling(maxY) + 1;
+        if (bx0 < cx0) { bx0 = cx0; } if (by0 < cy0) { by0 = cy0; }
+        if (bx1 > cx1) { bx1 = cx1; } if (by1 > cy1) { by1 = cy1; }
+        if (bx1 <= bx0 || by1 <= by0) { return null; }
+        if (bx1 - bx0 > VectorRaster.MaxDim || by1 - by0 > VectorRaster.MaxDim) { return null; }
+
+        // 按上端排序的边下标。
+        int[] order = new int[ne];
+        for (int i = 0; i < ne; i = i + 1) { order[i] = i; }
+        VectorRaster.SortByKey(order, ey0);
+
+        int w = bx1 - bx0;
+        int h = by1 - by0;
+        CoverageMask mask = new CoverageMask(bx0, by0, w, h);
+        int[] part = new int[w + 2];
+        int[] full = new int[w + 2];
+        int[] active = new int[ne];
+        int activeN = 0;
+        long[] xs = new long[ne];
+        int[] ds = new int[ne];
+        int next = 0;
+        long clipL = (long)bx0 * (long)VectorRaster.Fix;
+        long clipR = (long)bx1 * (long)VectorRaster.Fix;
+        bool evenOdd = fillRule == FillRule.EvenOdd;
+
+        for (int row = by0; row < by1; row = row + 1) {
+            bool any = false;
+            for (int sub = 0; sub < VectorRaster.Sub; sub = sub + 1) {
+                long ys = (long)row * 256L + (long)(sub * (256 / VectorRaster.Sub) + 256 / VectorRaster.Sub / 2);
+                // 激活上端 ≤ ys 的边，剔除下端 ≤ ys 的边。
+                while (next < ne && ey0[order[next]] <= ys) { active[activeN] = order[next]; activeN = activeN + 1; next = next + 1; }
+                int k = 0;
+                for (int a = 0; a < activeN; a = a + 1) {
+                    int ei = active[a];
+                    if (ey1[ei] > ys) { active[k] = ei; k = k + 1; }
+                }
+                activeN = k;
+                if (activeN == 0) { continue; }
+                // 交点（按 x 插入排序）。
+                int nx = 0;
+                for (int a = 0; a < activeN; a = a + 1) {
+                    int ei = active[a];
+                    if (ey0[ei] > ys) { continue; }
+                    long dy = ey1[ei] - ey0[ei];
+                    long x = ex0[ei] + (ys - ey0[ei]) * (ex1[ei] - ex0[ei]) / dy;
+                    int d = edir[ei];
+                    int p = nx;
+                    while (p > 0 && xs[p - 1] > x) { xs[p] = xs[p - 1]; ds[p] = ds[p - 1]; p = p - 1; }
+                    xs[p] = x; ds[p] = d;
+                    nx = nx + 1;
+                }
+                int wind = 0;
+                for (int q = 0; q + 1 < nx; q = q + 1) {
+                    wind = wind + ds[q];
+                    bool inside = evenOdd ? (wind & 1) != 0 : wind != 0;
+                    if (!inside) { continue; }
+                    long xa = xs[q]; long xb = xs[q + 1];
+                    if (xa < clipL) { xa = clipL; }
+                    if (xb > clipR) { xb = clipR; }
+                    if (xb <= xa) { continue; }
+                    xa = xa - clipL; xb = xb - clipL;
+                    int ia = (int)(xa >> 8); int fa = (int)(xa & 255L);
+                    int ib = (int)(xb >> 8); int fb = (int)(xb & 255L);
+                    if (ia == ib) {
+                        part[ia] = part[ia] + (fb - fa);
+                    } else {
+                        part[ia] = part[ia] + (256 - fa);
+                        full[ia + 1] = full[ia + 1] + 256;
+                        full[ib] = full[ib] - 256;
+                        part[ib] = part[ib] + fb;
+                    }
+                    any = true;
+                }
+            }
+            if (!any) { continue; }
+            int run = 0;
+            int rowOff = (row - by0) * w;
+            for (int x = 0; x < w; x = x + 1) {
+                run = run + full[x];
+                int total = run + part[x];
+                // total ∈ [0, 16·256]；换算到 0..255 并四舍五入。
+                int v = (total * 255 + 2048) >> 12;
+                if (v > 255) { v = 255; }
+                if (v < 0) { v = 0; }
+                mask.Cov[rowOff + x] = (byte)v;
+                part[x] = 0;
+                full[x] = 0;
+            }
+            part[w] = 0; full[w] = 0; part[w + 1] = 0; full[w + 1] = 0;
+        }
+        return mask;
+    }
+
+    private static long ToFix(double v) {
+        double s = v * 256.0;
+        if (s > 4.0e15) { s = 4.0e15; }
+        if (s < -4.0e15) { s = -4.0e15; }
+        return (long)Math.Floor(s + 0.5);
+    }
+
+    // 按 key[idx] 升序的稳定排序（自底向上归并）。
+    private static void SortByKey(int[] idx, List<long> key) {
+        int n = idx.Length;
+        int[] tmp = new int[n];
+        for (int width = 1; width < n; width = width * 2) {
+            for (int lo = 0; lo < n; lo = lo + 2 * width) {
+                int mid = lo + width < n ? lo + width : n;
+                int hi = lo + 2 * width < n ? lo + 2 * width : n;
+                int i = lo; int j = mid; int k = lo;
+                while (i < mid && j < hi) {
+                    if (key[idx[j]] < key[idx[i]]) { tmp[k] = idx[j]; j = j + 1; }
+                    else { tmp[k] = idx[i]; i = i + 1; }
+                    k = k + 1;
+                }
+                while (i < mid) { tmp[k] = idx[i]; i = i + 1; k = k + 1; }
+                while (j < hi) { tmp[k] = idx[j]; j = j + 1; k = k + 1; }
+            }
+            for (int q = 0; q < n; q = q + 1) { idx[q] = tmp[q]; }
+        }
+    }
+}

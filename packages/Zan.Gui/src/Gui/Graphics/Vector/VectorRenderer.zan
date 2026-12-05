@@ -1,0 +1,119 @@
+// VectorRenderer.zan: 覆盖率遮罩 × 着色 → 直通 alpha 图块 → 后端精确叠加。
+//
+// 光栅化、着色、乘覆盖率都在这里用整数完成，后端只做 Source-Over（IGuiBackend.BlendTile），
+// 所以 CPU 与 GL 两端对同一次矢量绘制产出逐位相同的像素。
+
+using System;
+using Gui.Graphics;
+
+namespace Gui.Graphics.Vector;
+
+internal static class VectorRenderer {
+    // dev：设备坐标折线；inv：设备 → 用户空间（渐变/图像着色用，可为 null）；[bx0, bx1) × [by0, by1)：光栅范围。
+    internal static void Fill(int surfaceId, VectorContours dev, int fillRule, Paint2D paint, Matrix2D inv,
+                              int opacityPm, int bx0, int by0, int bx1, int by1) {
+        if (dev == null || paint == null || opacityPm <= 0 || bx1 <= bx0 || by1 <= by0) { return; }
+        CoverageMask m = VectorRaster.Rasterize(dev, fillRule, bx0, by0, bx1, by1);
+        if (m == null) { return; }
+        VectorRenderer.Composite(surfaceId, m, paint, inv, opacityPm);
+    }
+
+    internal static void Composite(int surfaceId, CoverageMask m, Paint2D paint, Matrix2D inv, int opacityPm) {
+        int w = m.W; int h = m.H;
+        if (w <= 0 || h <= 0) { return; }
+        uint[] tile = new uint[w * h];
+        bool solid = paint.SingleColor();
+        uint solidColor = solid ? paint.SolidColor() : 0U;
+        int op = opacityPm > 1000 ? 1000 : opacityPm;
+        bool anyInk = false;
+        for (int j = 0; j < h; j = j + 1) {
+            int py = m.Y + j;
+            int row = j * w;
+            for (int i = 0; i < w; i = i + 1) {
+                uint cov = (uint)m.Cov[row + i];
+                if (cov == 0U) { continue; }
+                int px = m.X + i;
+                uint c = solid ? solidColor : paint.ColorAt((double)px + 0.5, (double)py + 0.5, inv);
+                uint ca = c >> 24;
+                if (op < 1000) { ca = (ca * (uint)op) / 1000U; }
+                uint x = ca * cov;
+                uint a = (x + 1U + (x >>> 8)) >>> 8;
+                if (a == 0U) { continue; }
+                tile[row + i] = (a << 24) | (c & 0x00FFFFFFU);
+                anyInk = true;
+            }
+        }
+        if (!anyInk) { return; }
+        GuiRuntime.BlendTile(surfaceId, tile, m.X, m.Y, w, h);
+    }
+}
+
+// Canvas（命名空间 Gui）调用矢量引擎的公开入口；光栅化、描边、遮罩等内部类型不外露。
+public static class VectorDraw {
+    // transform：用户 → 设备（null = 恒等）；[bx0, bx1) × [by0, by1)：光栅范围（通常为表面 ∩ 矩形裁剪）。
+    public static void Fill(int surfaceId, Path2D path, Paint2D paint, int fillRule, Matrix2D transform,
+                            int opacityPm, int bx0, int by0, int bx1, int by1) {
+        if (path == null || path.IsEmpty || paint == null) { return; }
+        VectorContours dev = path.Flatten(transform, Path2D.FlattenTolerance);
+        VectorDraw.FillDevice(surfaceId, dev, fillRule, paint, transform, opacityPm, bx0, by0, bx1, by1);
+    }
+
+    public static void Stroke(int surfaceId, Path2D path, StrokeStyle style, Paint2D paint, Matrix2D transform,
+                              int opacityPm, int bx0, int by0, int bx1, int by1) {
+        if (path == null || path.IsEmpty || style == null || paint == null || !(style.Width > 0.0)) { return; }
+        Matrix2D m = transform != null ? transform : new Matrix2D();
+        double tolUser = Path2D.FlattenTolerance / m.MeanScale();
+        VectorContours user = path.Flatten(null, tolUser);
+        VectorContours outline = VectorStroker.Stroke(user, style, tolUser);
+        VectorContours dev = transform != null ? outline.Transformed(transform) : outline;
+        VectorDraw.FillDevice(surfaceId, dev, FillRule.NonZero, paint, transform, opacityPm, bx0, by0, bx1, by1);
+    }
+
+    private static void FillDevice(int surfaceId, VectorContours dev, int fillRule, Paint2D paint, Matrix2D transform,
+                                   int opacityPm, int bx0, int by0, int bx1, int by1) {
+        if (dev == null || dev.Count == 0) { return; }
+        Matrix2D inv = null;
+        if (!paint.SingleColor() && transform != null) {
+            inv = transform.Invert();
+            if (inv == null) { return; }
+        }
+        VectorRenderer.Fill(surfaceId, dev, fillRule, paint, inv, opacityPm, bx0, by0, bx1, by1);
+    }
+
+    // 路径裁剪区域：压栈时读出包围盒内像素，Restore 时按覆盖率把路径外的部分还原。
+    public static VectorClipRegion BeginClip(int surfaceId, Path2D path, int fillRule, Matrix2D transform,
+                                             int bx0, int by0, int bx1, int by1) {
+        CoverageMask m = null;
+        if (path != null && !path.IsEmpty && bx1 > bx0 && by1 > by0) {
+            m = VectorRaster.Rasterize(path.Flatten(transform, Path2D.FlattenTolerance), fillRule, bx0, by0, bx1, by1);
+        }
+        if (m == null) { m = new CoverageMask(0, 0, 0, 0); }
+        uint[] saved = m.W > 0 && m.H > 0 ? GuiRuntime.ReadRegion(surfaceId, m.X, m.Y, m.W, m.H) : null;
+        return new VectorClipRegion(surfaceId, m, saved);
+    }
+}
+
+public class VectorClipRegion {
+    private int surfaceId;
+    private CoverageMask mask;
+    private uint[] saved;
+
+    internal VectorClipRegion(int surfaceId, CoverageMask mask, uint[] saved) {
+        this.surfaceId = surfaceId;
+        this.mask = mask;
+        this.saved = saved;
+    }
+
+    public int SurfaceId { get { return this.surfaceId; } }
+    public int X { get { return this.mask.X; } }
+    public int Y { get { return this.mask.Y; } }
+    public int Width { get { return this.mask.W; } }
+    public int Height { get { return this.mask.H; } }
+
+    public void Restore() {
+        if (this.saved != null && this.mask.W > 0 && this.mask.H > 0) {
+            GuiRuntime.RestoreMasked(this.surfaceId, this.saved, this.mask.Cov, this.mask.X, this.mask.Y, this.mask.W, this.mask.H);
+        }
+        this.saved = null;
+    }
+}

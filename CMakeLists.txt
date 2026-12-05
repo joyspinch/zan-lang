@@ -4500,6 +4500,18 @@ add_test(NAME conformance_gui_render_perf_caches
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 set_tests_properties(conformance_gui_render_perf_caches PROPERTIES
     TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+# 矢量绘图回归：浮点几何/仿射变换/贝塞尔/非零奇偶/描边端帽连接虚线/多色标线性、径向、锥形渐变/
+# 四角圆角/路径裁剪/九宫格 + GPOS 字距 + 真粗体；GPU 后端整幅与 CPU 逐像素一致。
+add_test(NAME conformance_gui_vector_draw
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=$<TARGET_FILE:zanc>
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/vector_draw_test.zan
+    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_vector_draw.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_vector_draw${_exe_ext}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+set_tests_properties(conformance_gui_vector_draw PROPERTIES
+    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
 # 标记 p/h1–h6（Typography）正文在 items：须经 AddDocumentText 接上，
 # 否则标题/段落整段空白；label/button 正文不得重复。

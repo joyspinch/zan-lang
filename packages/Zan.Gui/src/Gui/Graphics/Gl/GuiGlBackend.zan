@@ -1248,6 +1248,112 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
         this.batcher.SetBoundTexture(0U);
     }
 
+    // ---- Vector tiles (exact Source-Over) ----
+
+    private uint tileTex;
+    private int tileTexW;
+    private int tileTexH;
+    private uint[] tileUpload;
+
+    // 图块上传到一张复用的纹理（行倒序，与 FBO 的自下而上一致），再以 KindLayer 精确取texel 的
+    // 四边形强制走 shader-over 画上去：与 CPU 的 BlendOver 同一整数公式，两端逐位一致。
+    public void BlendTile(GuiSurface surface, uint[] pixels, int x, int y, int w, int h) {
+        if (surface == null || !surface.IsValid() || pixels == null || w <= 0 || h <= 0 || pixels.Length < w * h) { return; }
+        int x0 = x > surface.ClipX0 ? x : surface.ClipX0;
+        int y0 = y > surface.ClipY0 ? y : surface.ClipY0;
+        int x1 = x + w < surface.ClipX1 ? x + w : surface.ClipX1;
+        int y1 = y + h < surface.ClipY1 ? y + h : surface.ClipY1;
+        if (x1 <= x0 || y1 <= y0) { return; }
+        if (!this.IsGpuActive || !this.context.MakeCurrent()) {
+            SyncToCpu(surface);
+            this.cpuFallback.BlendTile(surface, pixels, x, y, w, h);
+            return;
+        }
+        this.batcher.Flush();
+        if (!this.UploadTile(pixels, w, h) || !BeginGpuBatch(surface, GuiGlBatcher.ModeBlend)) {
+            SyncToCpu(surface);
+            this.cpuFallback.BlendTile(surface, pixels, x, y, w, h);
+            return;
+        }
+        float hw = (float)w * 0.5f;
+        float hh = (float)h * 0.5f;
+        this.batcher.SetBoundTexture(this.tileTex);
+        this.batcher.ForceShaderOver = true;
+        this.batcher.PushLayerQuad(
+            surface,
+            (float)x, (float)y, (float)(x + w), (float)(y + h),
+            (float)x + hw, (float)y + hh, hw, hh, w, h, this.tileTexH,
+            1.0f, true,
+            1.0f, 0.0f, 0.0f, 1.0f
+        );
+        this.batcher.Flush();
+        this.batcher.ForceShaderOver = false;
+        this.batcher.SetBoundTexture(0U);
+    }
+
+    // 路径裁剪的保存/还原在 CPU 像素上做（两端同一份整数公式）：先回读到 CPU，
+    // 改写后由下一次 GPU 绘制按脏区瓦片上传。
+    public uint[] ReadRegion(GuiSurface surface, int x, int y, int w, int h) {
+        if (surface == null || !surface.IsValid()) { return null; }
+        this.batcher.Flush();
+        SyncToCpu(surface);
+        return this.cpuFallback.ReadRegion(surface, x, y, w, h);
+    }
+
+    public void RestoreMasked(GuiSurface surface, uint[] saved, byte[] mask, int x, int y, int w, int h) {
+        if (surface == null || !surface.IsValid()) { return; }
+        this.batcher.Flush();
+        SyncToCpu(surface);
+        this.cpuFallback.RestoreMasked(surface, saved, mask, x, y, w, h);
+    }
+
+    private bool UploadTile(uint[] pixels, int w, int h) {
+        if (this.tileTex == 0U || this.tileTexW < w || this.tileTexH < h) {
+            int nw = this.tileTexW > w ? this.tileTexW : w;
+            int nh = this.tileTexH > h ? this.tileTexH : h;
+            nw = (nw + 63) & ~63;
+            nh = (nh + 63) & ~63;
+            if (this.tileTex != 0U) { GuiGlBindings.DeleteTexture(this.tileTex); this.tileTex = 0U; }
+            uint tex = GuiGlBindings.GenTexture();
+            if (tex == 0U) { return false; }
+            GuiGlBindings.ActiveTexture(GuiGlBindings.GlTexture2);
+            GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, tex);
+            GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMinFilter, GuiGlBindings.GlNearest);
+            GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMagFilter, GuiGlBindings.GlNearest);
+            GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureWrapS, GuiGlBindings.GlClampToEdge);
+            GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureWrapT, GuiGlBindings.GlClampToEdge);
+            uint allocFmt = this.context.IsGles ? GuiGlBindings.GlRgba : GuiGlBindings.GlBgra;
+            GuiGlBindings.TexImage2D(GuiGlBindings.GlTexture2D, 0, GuiGlBindings.GlRgba8, nw, nh, 0,
+                                     allocFmt, GuiGlBindings.GlUnsignedByte, (nint)0);
+            this.tileTex = tex;
+            this.tileTexW = nw;
+            this.tileTexH = nh;
+        }
+        if (this.tileUpload == null || this.tileUpload.Length < w * h) { this.tileUpload = new uint[w * h]; }
+        uint[] up = this.tileUpload;
+        bool gles = this.context.IsGles;
+        for (int r = 0; r < h; r = r + 1) {
+            int src = (h - 1 - r) * w;
+            int dst = r * w;
+            if (gles) {
+                for (int c = 0; c < w; c = c + 1) {
+                    uint px = pixels[src + c];
+                    up[dst + c] = (px & 0xFF00FF00U) | ((px & 0x00FF0000U) >>> 16) | ((px & 0x000000FFU) << 16);
+                }
+            } else {
+                GuiColorOps.CopyPx(pixels, src, up, dst, w);
+            }
+        }
+        GuiGlBindings.ActiveTexture(GuiGlBindings.GlTexture2);
+        GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, this.tileTex);
+        GuiGlBindings.PixelStorei(GuiGlBindings.GlUnpackRowLength, 0);
+        uint fmt = gles ? GuiGlBindings.GlRgba : GuiGlBindings.GlBgra;
+        GuiGlBindings.TexSubImage2D(GuiGlBindings.GlTexture2D, 0, 0, this.tileTexH - h, w, h,
+                                    fmt, GuiGlBindings.GlUnsignedByte, (nint)up);
+        this.batcher.InvalidateState();
+        return true;
+    }
+
     public void SetClip(GuiSurface surface, int x0, int y0, int x1, int y1) {
         if (surface == null) { return; }
         surface.SetClip(x0, y0, x1, y1);
@@ -1418,6 +1524,7 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
 
         if (this.IsGpuActive) {
             this.ReleaseBlurSlots();
+            if (this.tileTex != 0U) { GuiGlBindings.DeleteTexture(this.tileTex); this.tileTex = 0U; }
             if (this.blurVao != 0U) { GuiGlBindings.DeleteVertexArray(this.blurVao); this.blurVao = 0U; }
             for (int i = 0; i < 2; i = i + 1) {
                 if (this.blurFbo[i] != 0U) { GuiGlBindings.DeleteFramebuffer(this.blurFbo[i]); this.blurFbo[i] = 0U; }
