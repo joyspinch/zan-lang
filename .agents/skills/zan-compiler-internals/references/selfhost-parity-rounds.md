@@ -877,6 +877,11 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
   赋值是初始化，不 drop 旧（零）值。`PinBorrowedFieldArg` 不钉 `~Copyable`（钉住的副本会被 drop）。
 - **drop 顺序**：`EmitStructPtrRelease` 先调用户析构（传结构指针），再逆序 drop 字段；
   `EmitStructPtrRetain` 对 `~Copyable` 为空操作。MirPrunePass 在类型被引用时保活其析构。
+- **异常出口上的析构要藏起 pending 异常**：drop 也在调用异常出口清单/throw 路径上跑，此时
+  PendingExc 已置位；析构体里每个调用的 post-call 检查都会看到它并半路退出（lpad_prefix_chain_lifo
+  d11：第 9 个 `~Track` 里 `List.Add` 扩容→返回检查→`Add` 没写入）。用户析构一律经
+  `zan_sdrop_<sym>` 包装调用：取出并清 pending、retain 钉住、调析构、再 `zan_eh_pending_set`
+  装回并 release（析构里逃逸的新异常让位于原异常）。
 - **临时量寿命**：按 C++/Rust 语义活到整条语句结束（Stage0 在借用调用后立刻 drop，顺序差异
   不进测试）。
 - **顺带修复（progressive_ownership 的段错误）**：结构字段是泛型结构值（`Span<int> Data`）时，

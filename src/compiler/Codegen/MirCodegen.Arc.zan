@@ -17,6 +17,7 @@ namespace Zan.Compiler.Codegen;
 public partial class MirCodegen {
     private Dictionary<int, nint> structArrRelFns;
     private Dictionary<int, nint> nestedArrRelFns;
+    private Dictionary<int, nint> structDropFns;
     private nint dtorTableGlobal;
     private int dtorTableCount;
     private nint genDtorTableGlobal;
@@ -260,15 +261,76 @@ public partial class MirCodegen {
     }
 
     private void EmitStructUserDtorCall(nint structPtr, int structSymId) {
-        int dtorSym = MirLowerHelper.FindStructDtor(this.mir.Symbols, structSymId);
-        if (dtorSym <= 0) { return; }
-        int fid = this.mir.LookupFuncBySym(dtorSym);
-        if (fid < 0 || fid >= this.funcDecls.Count) { return; }
-        FuncDeclInfo decl = this.funcDecls[fid];
-        if (decl.FnVal == 0 || decl.ParamTypeIds.Count != 1) { return; }
+        nint dropFn = this.GetOrCreateStructDropFn(structSymId);
+        if (dropFn == 0) { return; }
+        nint[] pTys = new nint[1];
+        pTys[0] = this.ctx.PtrType();
+        nint dropTy = this.ctx.FunctionType(this.ctx.VoidType(), pTys, false);
         nint[] dArgs = new nint[1];
         dArgs[0] = structPtr;
+        this.builder.BuildCall2(dropTy, dropFn, dArgs, "");
+    }
+
+    // `zan_sdrop_<sym>(ptr)`: runs a `~Copyable` struct's user destructor with the thread's
+    // pending exception stashed. Drops also run on exceptional exits (call cleanup lists,
+    // throw paths), where PendingExc is set: without stashing it, every call inside the
+    // destructor would see the pending flag on its post-call check and unwind out of the
+    // destructor half-way (`Log.Add(Id)` returning before the store when the list grows).
+    // The exception is pinned across the call (a throw/catch inside the destructor replaces
+    // CurrentExc, which owns it) and re-installed afterwards; an exception escaping the
+    // destructor while another is in flight is dropped in favour of the original.
+    private nint GetOrCreateStructDropFn(int structSymId) {
+        if (this.structDropFns == null) { this.structDropFns = new Dictionary<int, nint>(); }
+        nint cached = 0;
+        if (this.structDropFns.TryGetValue(structSymId, out cached)) { return cached; }
+        int dtorSym = MirLowerHelper.FindStructDtor(this.mir.Symbols, structSymId);
+        int fid = dtorSym > 0 ? this.mir.LookupFuncBySym(dtorSym) : -1;
+        if (fid < 0 || fid >= this.funcDecls.Count || this.funcDecls[fid].FnVal == 0 || this.funcDecls[fid].ParamTypeIds.Count != 1) {
+            this.structDropFns[structSymId] = 0;
+            return 0;
+        }
+        FuncDeclInfo decl = this.funcDecls[fid];
+        nint ptrTy = this.ctx.PtrType();
+        nint[] pTys = new nint[1];
+        pTys[0] = ptrTy;
+        nint fnTy = this.ctx.FunctionType(this.ctx.VoidType(), pTys, false);
+        nint fnVal = this.mod.AddFunction("zan_sdrop_" + Convert.ToString(structSymId), fnTy);
+        this.mod.SetLinkage(fnVal, LlvmLinkage.Internal);
+        this.structDropFns[structSymId] = fnVal;
+
+        nint savedBb = this.builder.GetInsertBlock();
+        nint entryBb = this.mod.AppendBasicBlock(fnVal, "entry");
+        nint restoreBb = this.mod.AppendBasicBlock(fnVal, "restore");
+        nint retBb = this.mod.AppendBasicBlock(fnVal, "ret");
+        this.builder.PositionAtEnd(entryBb);
+        nint getTy = 0;
+        nint getFn = this.rt.GetEhPendingGet(out getTy);
+        nint pending = this.builder.BuildCall2(getTy, getFn, new nint[0], "pend");
+        nint clrTy = 0;
+        nint clrFn = this.rt.GetEhPendingClear(out clrTy);
+        this.builder.BuildCall2(clrTy, clrFn, new nint[0], "");
+        nint[] one = new nint[1];
+        one[0] = pending;
+        nint retTy = 0;
+        nint retFn = this.rt.GetArcRetain(out retTy);
+        this.builder.BuildCall2(retTy, retFn, one, "");
+        nint[] dArgs = new nint[1];
+        dArgs[0] = this.mod.GetParam(fnVal, 0U);
         this.builder.BuildCall2(decl.FnTy, decl.FnVal, dArgs, "");
+        nint had = this.builder.BuildICmp(LlvmIntPredicate.Ne, pending, this.ctx.ConstPointerNull(ptrTy), "had.pend");
+        this.builder.BuildCondBr(had, restoreBb, retBb);
+        this.builder.PositionAtEnd(restoreBb);
+        nint setTy = 0;
+        nint setFn = this.rt.GetEhPendingSet(out setTy);
+        this.builder.BuildCall2(setTy, setFn, one, "");
+        nint relTy = 0;
+        nint relFn = this.rt.GetArcRelease(out relTy);
+        this.builder.BuildCall2(relTy, relFn, one, "");
+        this.builder.BuildBr(retBb);
+        this.builder.PositionAtEnd(retBb);
+        this.builder.BuildRetVoid();
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+        return fnVal;
     }
 
     private void EmitFieldSlotRelease(nint fieldPtr, int fieldTypeId, bool isWeak, int depth) {
