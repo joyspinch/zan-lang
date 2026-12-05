@@ -4378,6 +4378,18 @@ add_test(NAME conformance_gui_text_gpu_backend
 set_tests_properties(conformance_gui_text_gpu_backend PROPERTIES
     TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
+# GSUB 最小整形：emoji ZWJ/旗帜/肤色连字、扩展查找、阿拉伯连写形与 lam-alef 连字。
+add_test(NAME conformance_gui_gsub_shaping
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=$<TARGET_FILE:zanc>
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/gsub_shaping_test.zan
+    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_gsub_shaping.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_gsub_shaping${_exe_ext}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+set_tests_properties(conformance_gui_gsub_shaping PROPERTIES
+    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
 # 渲染性能缓存回归：局部重绘默认开、文字串/字形 LRU/缩放图/模糊缓存只省时不改像素，
 # CPU 内层整数优化逐位不变，GPU 局部回读与整幅回读一致、半透明目标与 CPU 一致。
 add_test(NAME conformance_gui_render_perf_caches

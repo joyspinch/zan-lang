@@ -1,0 +1,138 @@
+using System;
+using Gui.Engine.Font;
+using Gui.Graphics.Font;
+
+// GSUB 最小整形：合成 GSUB 表（ccmp 连字 + init 扩展包单替换）验证 emoji ZWJ 序列/旗帜对的
+// 最长连字与回退、单替换、畸形表不越界；阿拉伯连接类型与 isol/init/medi/fina 判定。
+// 本机有 Arial（带阿拉伯 GSUB）时再对真实字体验证连写形与 lam-alef 连字，缺字体静默跳过。
+class GsubShapingTest {
+    static void Check(string label, bool ok) {
+        if (!ok) { throw new Exception("gsub: " + label); }
+        Console.WriteLine(label);
+    }
+
+    static byte[] BuildGsub() {
+        int[] w = new int[] {
+            1, 0, 10, 12, 38,
+            0,
+            2, 0x6363, 0x6D70, 14, 0x696E, 0x6974, 20,
+            0, 1, 0,
+            0, 1, 1,
+            2, 6, 68,
+            4, 0, 1, 8,
+            1, 10, 2, 18, 44,
+            1, 2, 10, 30,
+            2, 6, 18,
+            100, 5, 99, 11, 99, 12,
+            101, 3, 99, 11,
+            1, 4,
+            102, 2, 31,
+            7, 0, 1, 8,
+            1, 1, 0, 8,
+            2, 8, 1, 50,
+            1, 1, 40
+        };
+        byte[] b = new byte[w.Length * 2];
+        for (int i = 0; i < w.Length; i = i + 1) {
+            b[i * 2] = (byte)((w[i] >> 8) & 255);
+            b[i * 2 + 1] = (byte)(w[i] & 255);
+        }
+        return b;
+    }
+
+    static string Run(GsubTable t, int[] lookups, int[] glyphs) {
+        int[] g = new int[glyphs.Length];
+        for (int i = 0; i < glyphs.Length; i = i + 1) { g[i] = glyphs[i]; }
+        int n = t.Apply(lookups, g, g.Length);
+        string s = "";
+        for (int i = 0; i < n; i = i + 1) { s = s + (i > 0 ? "," : "") + g[i]; }
+        return s;
+    }
+
+    static string Forms(string text) {
+        string s = "";
+        int idx = 0;
+        while (idx < text.Length) {
+            int next = idx;
+            int cp = TextLayouter.DecodeNextUtf8(text, idx, out next);
+            int jt = GsubShaper.JoiningType(cp);
+            if (jt == GsubShaper.JoinRight || jt == GsubShaper.JoinDual) {
+                int f = GsubShaper.ArabicForm(text, idx, next, jt);
+                s = s + (s.Length > 0 ? " " : "") + (f == 0 ? "isol" : (f == 1 ? "init" : (f == 2 ? "medi" : "fina")));
+            }
+            idx = next;
+        }
+        return s;
+    }
+
+    static void ArialCheck() {
+        string[] paths = new string[] {
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "C:/Windows/Fonts/arial.ttf",
+            "/usr/share/fonts/truetype/msttcorefonts/Arial.ttf"
+        };
+        TrueTypeFont font = null;
+        for (int i = 0; i < paths.Length && font == null; i = i + 1) {
+            if (System.IO.File.Exists(paths[i])) { font = TrueTypeFont.LoadFromFile(paths[i], 0); }
+        }
+        if (font == null || font.Gsub == null || !font.Gsub.HasJoiningForms) { return; }
+        // ب ي ت：首/中字形换成连写形（异于 cmap 独立形），末字取 fina 替换结果（Arial 的 beh 族末形与独立形同字形）。
+        string word = "\u0628\u064A\u062A";
+        var glyphs = TextLayouter.LayoutText(font, word, 32.0f);
+        if (glyphs.Count != 3) { throw new Exception("arial: word glyph count " + glyphs.Count); }
+        int[] cps = new int[] { 0x0628, 0x064A, 0x062A };
+        for (int i = 0; i < 2; i = i + 1) {
+            if (glyphs[i].GlyphId == font.FindLocalGlyphIndex(cps[i])) { throw new Exception("arial: form not applied at " + i); }
+        }
+        GsubTable gs = font.Gsub;
+        if (glyphs[1].GlyphId != gs.ApplySingle(gs.FormLookups(GsubTable.FormMedi), font.FindLocalGlyphIndex(0x064A))
+            || glyphs[2].GlyphId != gs.ApplySingle(gs.FormLookups(GsubTable.FormFina), font.FindLocalGlyphIndex(0x062A))) {
+            throw new Exception("arial: medi/fina mismatch");
+        }
+        // ل ا：rlig 连成一个字形，消费两个码点。
+        var la = TextLayouter.LayoutText(font, "\u0644\u0627", 32.0f);
+        if (la.Count != 1) { throw new Exception("arial: lam-alef glyph count " + la.Count); }
+        // 独立字母保持 cmap 字形；拉丁文本不受影响。
+        var alone = TextLayouter.LayoutText(font, "\u0628 fi", 32.0f);
+        if (alone.Count != 4 || alone[0].GlyphId != font.FindLocalGlyphIndex(0x0628)) { throw new Exception("arial: isolated/latin changed"); }
+    }
+
+    static void Main() {
+        byte[] data = BuildGsub();
+        GsubTable t = GsubTable.FromBytes(data);
+        Check("parse", t != null && t.FeatureCount == 2 && t.LookupCount == 2);
+        Check("ligature lookups " + t.LigatureLookups.Length + ":" + t.LigatureLookups[0], t.LigatureLookups.Length == 1);
+        Check("init lookups " + t.FormLookups(GsubTable.FormInit).Length + ":" + t.FormLookups(GsubTable.FormInit)[0], t.HasJoiningForms);
+        int[] lig = t.LigatureLookups;
+        Check("zwj family -> " + Run(t, lig, new int[] { 10, 99, 11, 99, 12 }), Run(t, lig, new int[] { 10, 99, 11, 99, 12 }) == "100");
+        Check("zwj pair -> " + Run(t, lig, new int[] { 10, 99, 11 }), Run(t, lig, new int[] { 10, 99, 11 }) == "101");
+        Check("zwj unknown -> " + Run(t, lig, new int[] { 10, 99, 13 }), Run(t, lig, new int[] { 10, 99, 13 }) == "10,99,13");
+        Check("flag -> " + Run(t, lig, new int[] { 30, 31 }), Run(t, lig, new int[] { 30, 31 }) == "102");
+        Check("embedded -> " + Run(t, lig, new int[] { 5, 10, 99, 11, 7 }), Run(t, lig, new int[] { 5, 10, 99, 11, 7 }) == "5,101,7");
+        int[] init = t.FormLookups(GsubTable.FormInit);
+        Check("ext single 40 -> " + t.ApplySingle(init, 40) + ", 41 -> " + t.ApplySingle(init, 41),
+              t.ApplySingle(init, 40) == 50 && t.ApplySingle(init, 41) == 41);
+        Check("isol lookups " + t.FormLookups(GsubTable.FormIsol).Length, t.FormLookups(GsubTable.FormIsol).Length == 0);
+
+        // 畸形：截断到 80 字节后照样解析/套用，不越界不抛。
+        byte[] cut = new byte[80];
+        Array.Copy(data, 0, cut, 0, 80);
+        GsubTable tc = GsubTable.FromBytes(cut);
+        string rc = tc != null ? Run(tc, tc.LigatureLookups, new int[] { 10, 99, 11, 99, 12 }) : "null";
+        Check("truncated ok", rc.Length > 0);
+
+        Check("emoji extenders", GsubShaper.IsEmojiExtender(0xFE0F) && GsubShaper.IsEmojiExtender(0x1F3FD)
+              && GsubShaper.IsEmojiExtender(0xE0067) && !GsubShaper.IsEmojiExtender(0x200D)
+              && GsubShaper.IsRegionalIndicator(0x1F1E8) && !GsubShaper.IsRegionalIndicator(0x1F600));
+        Check("join types " + GsubShaper.JoiningType(0x0628) + GsubShaper.JoiningType(0x0627) + GsubShaper.JoiningType(0x064E)
+              + GsubShaper.JoiningType(0x0640) + GsubShaper.JoiningType(0x0621) + GsubShaper.JoiningType(0x0041), true);
+        Check("forms beyt: " + Forms("\u0628\u064A\u062A"), true);
+        Check("forms lam-alef: " + Forms("\u0644\u0627"), true);
+        Check("forms dal-beh: " + Forms("\u062F\u0628"), true);
+        Check("forms harakat: " + Forms("\u0628\u064E\u0628"), true);
+        Check("forms tatweel: " + Forms("\u0640\u0628\u0640"), true);
+        Check("forms alone: " + Forms("\u0628 \u0628"), true);
+        ArialCheck();
+        Console.WriteLine("done");
+    }
+}

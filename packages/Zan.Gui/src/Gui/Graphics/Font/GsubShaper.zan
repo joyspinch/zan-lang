@@ -1,0 +1,460 @@
+// GsubShaper.zan: OpenType GSUB 最小整形——emoji 序列连字与阿拉伯字母连写形。
+//
+// 覆盖：
+//   查找类型 1（单替换，格式 1/2）、4（连字）、7（扩展，包 1/4）；其余类型（2/3/5/6/8）跳过。
+//   emoji：ZWJ 序列（👨‍👩‍👧）、肤色修饰（👍🏽）、旗帜区域指示符对（🇨🇳）、键帽（1️⃣）、子区域标签旗，
+//          特性 ccmp/liga/clig/rlig 里的连字整段折成一个字形；最长匹配，失败按 ZWJ 边界逐段缩短。
+//   阿拉伯：按 Unicode 连接类型（R/D/T/C）判定 isol/init/medi/fina，单替换取形；
+//          紧邻的下一个阿拉伯字母再试 rlig/liga 连字（lam-alef 等）。
+// 不做：脚本/语言系统挑选（同 GposKerning，取全部同名特性的并集）、上下文/链式上下文查找、
+// 印度系文字重排（半形/前置元音/reph）、双向重排；拉丁 liga 不在普通文本上启用以免改变既有排版。
+// 苹果系统 emoji/阿拉伯字体（Apple Color Emoji、Geeza Pro）只有 AAT morx，不在此覆盖。
+
+using System;
+using System.Collections.Generic;
+using Gui.Engine.Font;
+
+namespace Gui.Graphics.Font;
+
+public class GsubTable {
+    public const uint FeatCcmp = 0x63636D70U;
+    public const uint FeatLiga = 0x6C696761U;
+    public const uint FeatClig = 0x636C6967U;
+    public const uint FeatRlig = 0x726C6967U;
+    public const uint FeatIsol = 0x69736F6CU;
+    public const uint FeatInit = 0x696E6974U;
+    public const uint FeatMedi = 0x6D656469U;
+    public const uint FeatFina = 0x66696E61U;
+
+    public const int FormIsol = 0;
+    public const int FormInit = 1;
+    public const int FormMedi = 2;
+    public const int FormFina = 3;
+
+    private byte[] data;
+    private int lookupList;
+    private int lookupCount;
+    private uint[] featTags;
+    private int[][] featLookups;
+    private int[] ligatureLookups;
+    private int[][] formLookups;
+
+    private GsubTable() {
+    }
+
+    public static GsubTable Parse(byte[] data, int off, int len) {
+        if (data == null || off < 0 || len < 10 || (long)off + (long)len > (long)data.Length) { return null; }
+        GsubTable t = new GsubTable();
+        t.data = data;
+        int major = GsubTable.U16(data, off);
+        if (major != 1) { return null; }
+        int featureList = off + GsubTable.U16(data, off + 6);
+        t.lookupList = off + GsubTable.U16(data, off + 8);
+        t.lookupCount = GsubTable.U16(data, t.lookupList);
+        int fc = GsubTable.U16(data, featureList);
+        t.featTags = new uint[fc];
+        t.featLookups = new int[fc][];
+        for (int i = 0; i < fc; i = i + 1) {
+            int rec = featureList + 2 + i * 6;
+            t.featTags[i] = GsubTable.U32(data, rec);
+            int ft = featureList + GsubTable.U16(data, rec + 4);
+            int n = GsubTable.U16(data, ft + 2);
+            int[] idx = new int[n];
+            for (int k = 0; k < n; k = k + 1) { idx[k] = GsubTable.U16(data, ft + 4 + k * 2); }
+            t.featLookups[i] = idx;
+        }
+        t.ligatureLookups = t.CollectLookups(GsubTable.FeatCcmp, GsubTable.FeatLiga, GsubTable.FeatClig, GsubTable.FeatRlig);
+        t.formLookups = new int[4][];
+        t.formLookups[GsubTable.FormIsol] = t.CollectLookups(GsubTable.FeatIsol, 0U, 0U, 0U);
+        t.formLookups[GsubTable.FormInit] = t.CollectLookups(GsubTable.FeatInit, 0U, 0U, 0U);
+        t.formLookups[GsubTable.FormMedi] = t.CollectLookups(GsubTable.FeatMedi, 0U, 0U, 0U);
+        t.formLookups[GsubTable.FormFina] = t.CollectLookups(GsubTable.FeatFina, 0U, 0U, 0U);
+        return t;
+    }
+
+    public static GsubTable FromBytes(byte[] gsub) {
+        return gsub != null ? GsubTable.Parse(gsub, 0, gsub.Length) : null;
+    }
+
+    public int FeatureCount { get { return this.featTags.Length; } }
+    public int LookupCount { get { return this.lookupCount; } }
+    public int[] LigatureLookups { get { return this.ligatureLookups; } }
+    public bool HasLigatures { get { return this.ligatureLookups.Length > 0; } }
+    public bool HasJoiningForms {
+        get { return this.formLookups[GsubTable.FormInit].Length > 0 || this.formLookups[GsubTable.FormFina].Length > 0; }
+    }
+
+    public int[] FormLookups(int form) {
+        return form >= 0 && form < 4 ? this.formLookups[form] : new int[0];
+    }
+
+    // 指定特性（最多 4 个，0 = 空位）引用的查找序号并集，升序去重。
+    public int[] CollectLookups(uint a, uint b, uint c, uint d) {
+        List<int> acc = new List<int>();
+        for (int i = 0; i < this.featTags.Length; i = i + 1) {
+            uint tag = this.featTags[i];
+            if (tag == 0U || (tag != a && tag != b && tag != c && tag != d)) { continue; }
+            int[] ls = this.featLookups[i];
+            for (int k = 0; k < ls.Length; k = k + 1) {
+                if (ls[k] < this.lookupCount && !acc.Contains(ls[k])) { acc.Add(ls[k]); }
+            }
+        }
+        acc.Sort();
+        return acc.ToArray();
+    }
+
+    // 对单个字形依次套用查找里的单替换（类型 1/7→1）。
+    public int ApplySingle(int[] lookups, int glyph) {
+        int g = glyph;
+        for (int i = 0; i < lookups.Length; i = i + 1) {
+            int lt = this.lookupList + GsubTable.U16(this.data, this.lookupList + 2 + lookups[i] * 2);
+            int type = GsubTable.U16(this.data, lt);
+            int subCount = GsubTable.U16(this.data, lt + 4);
+            for (int s = 0; s < subCount; s = s + 1) {
+                int st = lt + GsubTable.U16(this.data, lt + 6 + s * 2);
+                int realType = type;
+                if (type == 7) {
+                    realType = GsubTable.U16(this.data, st + 2);
+                    st = st + (int)GsubTable.U32(this.data, st + 4);
+                }
+                if (realType != 1) { break; }
+                int r = this.Single(st, g);
+                if (r >= 0) { g = r; break; }
+            }
+        }
+        return g;
+    }
+
+    // 按查找顺序对 glyphs[0..n) 套用单替换与连字（就地），返回新长度。
+    public int Apply(int[] lookups, int[] glyphs, int n) {
+        for (int i = 0; i < lookups.Length; i = i + 1) {
+            int lt = this.lookupList + GsubTable.U16(this.data, this.lookupList + 2 + lookups[i] * 2);
+            int type = GsubTable.U16(this.data, lt);
+            int subCount = GsubTable.U16(this.data, lt + 4);
+            int pos = 0;
+            while (pos < n) {
+                for (int s = 0; s < subCount; s = s + 1) {
+                    int st = lt + GsubTable.U16(this.data, lt + 6 + s * 2);
+                    int realType = type;
+                    if (type == 7) {
+                        realType = GsubTable.U16(this.data, st + 2);
+                        st = st + (int)GsubTable.U32(this.data, st + 4);
+                    }
+                    if (realType == 1) {
+                        int r = this.Single(st, glyphs[pos]);
+                        if (r >= 0) { glyphs[pos] = r; break; }
+                    } else if (realType == 4) {
+                        int lig = 0;
+                        int used = 0;
+                        if (this.Ligature(st, glyphs, pos, n, out lig, out used)) {
+                            glyphs[pos] = lig;
+                            for (int k = pos + 1; k + used - 1 < n; k = k + 1) { glyphs[k] = glyphs[k + used - 1]; }
+                            n = n - (used - 1);
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                pos = pos + 1;
+            }
+        }
+        return n;
+    }
+
+    private int Single(int st, int glyph) {
+        int format = GsubTable.U16(this.data, st);
+        int ci = this.Coverage(st + GsubTable.U16(this.data, st + 2), glyph);
+        if (ci < 0) { return -1; }
+        if (format == 1) {
+            int delta = GsubTable.U16(this.data, st + 4);
+            return (glyph + delta) & 0xFFFF;
+        }
+        if (format == 2) {
+            int count = GsubTable.U16(this.data, st + 4);
+            return ci < count ? GsubTable.U16(this.data, st + 6 + ci * 2) : -1;
+        }
+        return -1;
+    }
+
+    private bool Ligature(int st, int[] glyphs, int pos, int n, out int lig, out int used) {
+        lig = 0;
+        used = 0;
+        if (GsubTable.U16(this.data, st) != 1) { return false; }
+        int ci = this.Coverage(st + GsubTable.U16(this.data, st + 2), glyphs[pos]);
+        if (ci < 0 || ci >= GsubTable.U16(this.data, st + 4)) { return false; }
+        int ls = st + GsubTable.U16(this.data, st + 6 + ci * 2);
+        int ligCount = GsubTable.U16(this.data, ls);
+        for (int i = 0; i < ligCount; i = i + 1) {
+            int lo = ls + GsubTable.U16(this.data, ls + 2 + i * 2);
+            int comp = GsubTable.U16(this.data, lo + 2);
+            if (comp < 1 || pos + comp > n) { continue; }
+            bool ok = true;
+            for (int k = 1; k < comp; k = k + 1) {
+                if (glyphs[pos + k] != GsubTable.U16(this.data, lo + 4 + (k - 1) * 2)) { ok = false; break; }
+            }
+            if (ok) {
+                lig = GsubTable.U16(this.data, lo);
+                used = comp;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Coverage 表：字形 → 覆盖序号，不在表内返回 -1。
+    private int Coverage(int cov, int glyph) {
+        int format = GsubTable.U16(this.data, cov);
+        if (format == 1) {
+            int lo = 0;
+            int hi = GsubTable.U16(this.data, cov + 2) - 1;
+            while (lo <= hi) {
+                int mid = (lo + hi) >> 1;
+                int g = GsubTable.U16(this.data, cov + 4 + mid * 2);
+                if (g == glyph) { return mid; }
+                if (g < glyph) { lo = mid + 1; } else { hi = mid - 1; }
+            }
+            return -1;
+        }
+        if (format == 2) {
+            int lo = 0;
+            int hi = GsubTable.U16(this.data, cov + 2) - 1;
+            while (lo <= hi) {
+                int mid = (lo + hi) >> 1;
+                int rec = cov + 4 + mid * 6;
+                int start = GsubTable.U16(this.data, rec);
+                int end = GsubTable.U16(this.data, rec + 2);
+                if (glyph < start) { hi = mid - 1; }
+                else if (glyph > end) { lo = mid + 1; }
+                else { return GsubTable.U16(this.data, rec + 4) + glyph - start; }
+            }
+        }
+        return -1;
+    }
+
+    // 越界读返回 0（畸形表不抛异常、不出界）。
+    private static int U16(byte[] d, int o) {
+        if (o < 0 || o + 1 >= d.Length) { return 0; }
+        return ((int)d[o] << 8) | (int)d[o + 1];
+    }
+
+    private static uint U32(byte[] d, int o) {
+        return ((uint)GsubTable.U16(d, o) << 16) | (uint)GsubTable.U16(d, o + 2);
+    }
+}
+
+public static class GsubShaper {
+    public const int MaxSequence = 24;
+
+    public const int JoinNone = 0;
+    public const int JoinRight = 1;
+    public const int JoinDual = 2;
+    public const int JoinTransparent = 3;
+    public const int JoinCausing = 4;
+
+    // 排版热路径入口：cp 起于 text[charStart..charEnd)，glyphId 是常规 cmap（含回退链编码）结果。
+    // 命中整形时返回 true：outGlyph 为替换后的字形（同编码约定），outEnd 为本步消费到的字节位置。
+    public static bool TryShape(TrueTypeFont font, string text, int charStart, int charEnd, int cp, int glyphId,
+                                out int outGlyph, out int outEnd) {
+        outGlyph = glyphId;
+        outEnd = charEnd;
+        if (glyphId <= 0 || cp < 0x600) { return false; }
+        bool arabic = cp <= 0x8FF;
+        if (!arabic && !GsubShaper.EmojiFollows(text, charEnd, cp)) { return false; }
+        int slot = -1;
+        int local = glyphId;
+        TrueTypeFont owner = font;
+        if (glyphId >= TrueTypeFont.FallbackGlyphBase) {
+            slot = FontFallbackChain.SlotOfGlyph(glyphId);
+            local = FontFallbackChain.LocalGlyph(glyphId);
+            owner = FontFallbackChain.FontForSlot(slot);
+        }
+        if (owner == null) { return false; }
+        GsubTable gs = owner.Gsub;
+        if (gs == null) { return false; }
+        int shaped = local;
+        bool hit = false;
+        if (arabic) {
+            hit = GsubShaper.ShapeArabic(owner, gs, text, charStart, charEnd, cp, local, out shaped, out outEnd);
+        } else {
+            hit = GsubShaper.ShapeEmoji(owner, gs, text, charEnd, cp, local, out shaped, out outEnd);
+        }
+        if (!hit) { outEnd = charEnd; return false; }
+        outGlyph = slot >= 0 ? FontFallbackChain.EncodeGlyph(slot, shaped) : shaped;
+        return true;
+    }
+
+    public static bool IsRegionalIndicator(int cp) {
+        return cp >= 0x1F1E6 && cp <= 0x1F1FF;
+    }
+
+    // 跟在 emoji 基字后面、属于同一序列的修饰码点（不含 ZWJ）。
+    public static bool IsEmojiExtender(int cp) {
+        return cp == 0xFE0F || cp == 0xFE0E || cp == 0x20E3
+            || (cp >= 0x1F3FB && cp <= 0x1F3FF) || (cp >= 0xE0020 && cp <= 0xE007F);
+    }
+
+    // 快速前瞻：只看下一个码点的首字节，CJK/普通文本一次比较就退出。
+    private static bool EmojiFollows(string text, int pos, int cp) {
+        if (text == null || pos >= text.Length) { return false; }
+        int b0 = text[pos] & 255;
+        if (b0 != 0xE2 && b0 != 0xEF && b0 != 0xF0 && b0 != 0xF3) { return false; }
+        int np = pos;
+        int c = TextLayouter.DecodeNextUtf8(text, pos, out np);
+        if (c == 0x200D || GsubShaper.IsEmojiExtender(c)) { return true; }
+        return GsubShaper.IsRegionalIndicator(cp) && GsubShaper.IsRegionalIndicator(c);
+    }
+
+    private static bool ShapeEmoji(TrueTypeFont owner, GsubTable gs, string text, int charEnd, int cp, int local,
+                                   out int shaped, out int outEnd) {
+        shaped = local;
+        outEnd = charEnd;
+        if (!gs.HasLigatures) { return false; }
+        int[] cps = new int[GsubShaper.MaxSequence];
+        int[] ends = new int[GsubShaper.MaxSequence];
+        int[] cuts = new int[GsubShaper.MaxSequence];
+        int n = 1;
+        int nc = 0;
+        cps[0] = cp;
+        ends[0] = charEnd;
+        int pos = charEnd;
+        bool ri = GsubShaper.IsRegionalIndicator(cp);
+        while (n < GsubShaper.MaxSequence - 1 && pos < text.Length) {
+            int np = pos;
+            int c = TextLayouter.DecodeNextUtf8(text, pos, out np);
+            if (np <= pos) { break; }
+            if (ri && n == 1 && GsubShaper.IsRegionalIndicator(c)) {
+                cps[n] = c; ends[n] = np; n = n + 1; pos = np;
+                break;
+            }
+            if (GsubShaper.IsEmojiExtender(c)) {
+                cps[n] = c; ends[n] = np; n = n + 1; pos = np;
+                continue;
+            }
+            if (c == 0x200D) {
+                int np2 = np;
+                int c2 = TextLayouter.DecodeNextUtf8(text, np, out np2);
+                if (np2 <= np || c2 < 0x20 || c2 == 0x200D) { break; }
+                cuts[nc] = n; nc = nc + 1;
+                cps[n] = c; ends[n] = np; n = n + 1;
+                cps[n] = c2; ends[n] = np2; n = n + 1;
+                pos = np2;
+                continue;
+            }
+            break;
+        }
+        cuts[nc] = n;
+        nc = nc + 1;
+        int[] gl = new int[GsubShaper.MaxSequence];
+        for (int ci = nc - 1; ci >= 0; ci = ci - 1) {
+            int len = cuts[ci];
+            if (len < 2) { continue; }
+            int m = 1;
+            gl[0] = local;
+            for (int k = 1; k < len; k = k + 1) {
+                int g = owner.FindLocalGlyphIndex(cps[k]);
+                if (g > 0) { gl[m] = g; m = m + 1; }
+            }
+            if (m < 2) { continue; }
+            int r = gs.Apply(gs.LigatureLookups, gl, m);
+            if (r == 1) {
+                shaped = gl[0];
+                outEnd = ends[len - 1];
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool ShapeArabic(TrueTypeFont owner, GsubTable gs, string text, int charStart, int charEnd, int cp,
+                                    int local, out int shaped, out int outEnd) {
+        shaped = local;
+        outEnd = charEnd;
+        int jt = GsubShaper.JoiningType(cp);
+        if (jt != GsubShaper.JoinRight && jt != GsubShaper.JoinDual) { return false; }
+        if (!gs.HasJoiningForms && !gs.HasLigatures) { return false; }
+        int form = GsubShaper.ArabicForm(text, charStart, charEnd, jt);
+        int g1 = gs.ApplySingle(gs.FormLookups(form), local);
+        if (gs.HasLigatures && charEnd < text.Length) {
+            int np = charEnd;
+            int c2 = TextLayouter.DecodeNextUtf8(text, charEnd, out np);
+            int jt2 = GsubShaper.JoiningType(c2);
+            if (np > charEnd && (jt2 == GsubShaper.JoinRight || jt2 == GsubShaper.JoinDual)) {
+                int l2 = owner.FindLocalGlyphIndex(c2);
+                if (l2 > 0) {
+                    int[] pair = new int[2];
+                    pair[0] = g1;
+                    pair[1] = gs.ApplySingle(gs.FormLookups(GsubShaper.ArabicForm(text, charEnd, np, jt2)), l2);
+                    if (gs.Apply(gs.LigatureLookups, pair, 2) == 1) {
+                        shaped = pair[0];
+                        outEnd = np;
+                        return true;
+                    }
+                }
+            }
+        }
+        if (g1 == local) { return false; }
+        shaped = g1;
+        return true;
+    }
+
+    // 由前后（跳过透明标记）字母的连接能力定形。
+    public static int ArabicForm(string text, int charStart, int charEnd, int jt) {
+        bool prevJoins = false;
+        int p = charStart;
+        while (p > 0) {
+            int q = p - 1;
+            while (q > 0 && (text[q] & 0xC0) == 0x80) { q = q - 1; }
+            int np = q;
+            int pt = GsubShaper.JoiningType(TextLayouter.DecodeNextUtf8(text, q, out np));
+            if (pt == GsubShaper.JoinTransparent) { p = q; continue; }
+            prevJoins = pt == GsubShaper.JoinDual || pt == GsubShaper.JoinCausing;
+            break;
+        }
+        bool nextJoins = false;
+        if (jt == GsubShaper.JoinDual) {
+            int f = charEnd;
+            while (f < text.Length) {
+                int nf = f;
+                int nt = GsubShaper.JoiningType(TextLayouter.DecodeNextUtf8(text, f, out nf));
+                if (nf <= f) { break; }
+                if (nt == GsubShaper.JoinTransparent) { f = nf; continue; }
+                nextJoins = nt == GsubShaper.JoinDual || nt == GsubShaper.JoinRight || nt == GsubShaper.JoinCausing;
+                break;
+            }
+        }
+        if (jt == GsubShaper.JoinRight) { return prevJoins ? GsubTable.FormFina : GsubTable.FormIsol; }
+        if (prevJoins && nextJoins) { return GsubTable.FormMedi; }
+        if (prevJoins) { return GsubTable.FormFina; }
+        if (nextJoins) { return GsubTable.FormInit; }
+        return GsubTable.FormIsol;
+    }
+
+    // Unicode ArabicShaping 连接类型（阿拉伯、阿拉伯补充、扩展-A 的常用子集）。
+    public static int JoiningType(int cp) {
+        if (cp == 0x200D || cp == 0x0640) { return GsubShaper.JoinCausing; }
+        if (cp < 0x0610 || cp > 0x08FF) { return GsubShaper.JoinNone; }
+        if ((cp >= 0x0610 && cp <= 0x061A) || (cp >= 0x064B && cp <= 0x065F) || cp == 0x0670
+            || (cp >= 0x06D6 && cp <= 0x06DC) || (cp >= 0x06DF && cp <= 0x06E4) || cp == 0x06E7 || cp == 0x06E8
+            || (cp >= 0x06EA && cp <= 0x06ED) || (cp >= 0x08D3 && cp <= 0x08FF && cp != 0x08E2)) {
+            return GsubShaper.JoinTransparent;
+        }
+        if ((cp >= 0x0622 && cp <= 0x0625) || cp == 0x0627 || cp == 0x0629 || (cp >= 0x062F && cp <= 0x0632)
+            || cp == 0x0648 || (cp >= 0x0671 && cp <= 0x0673) || (cp >= 0x0675 && cp <= 0x0677)
+            || (cp >= 0x0688 && cp <= 0x0699) || cp == 0x06C0 || (cp >= 0x06C3 && cp <= 0x06CB) || cp == 0x06CD
+            || cp == 0x06CF || cp == 0x06D2 || cp == 0x06D3 || cp == 0x06D5 || cp == 0x06EE || cp == 0x06EF
+            || (cp >= 0x0759 && cp <= 0x075B) || cp == 0x076B || cp == 0x076C || cp == 0x0771 || cp == 0x0773
+            || cp == 0x0774 || cp == 0x0778 || cp == 0x0779 || (cp >= 0x08AA && cp <= 0x08AC) || cp == 0x08AE
+            || cp == 0x08B1 || cp == 0x08B2 || cp == 0x08B9) {
+            return GsubShaper.JoinRight;
+        }
+        if (cp == 0x0620 || cp == 0x0626 || cp == 0x0628 || (cp >= 0x062A && cp <= 0x062E) || (cp >= 0x0633 && cp <= 0x063F)
+            || (cp >= 0x0641 && cp <= 0x0647) || cp == 0x0649 || cp == 0x064A || cp == 0x066E || cp == 0x066F
+            || (cp >= 0x0678 && cp <= 0x0687) || (cp >= 0x069A && cp <= 0x06BF) || cp == 0x06C1 || cp == 0x06C2
+            || cp == 0x06CC || cp == 0x06CE || cp == 0x06D0 || cp == 0x06D1 || (cp >= 0x06FA && cp <= 0x06FC)
+            || cp == 0x06FF || (cp >= 0x0750 && cp <= 0x077F) || (cp >= 0x08A0 && cp <= 0x08C7)) {
+            return GsubShaper.JoinDual;
+        }
+        return GsubShaper.JoinNone;
+    }
+}
