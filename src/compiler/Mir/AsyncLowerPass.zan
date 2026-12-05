@@ -225,6 +225,12 @@ public class AsyncLowerPass {
         // 3. Compute backward liveness across await boundaries (conservatively preserving
         //    locals read in catch/finally blocks when EH frames exist).
         bool[] liveAcross = AsyncLowerPass.ComputeLiveAcrossAwait(fn, sites, origEhCount > 0);
+        // Cancellation releases what the frame owns at the suspension point. The EH-conservative
+        // set above also keeps locals a landing pad merely reads (a `lock` temp already released
+        // on the normal path before the await), so ownership uses normal-flow liveness plus the
+        // await's own exceptional-exit list. It is a subset of liveAcross, so every local it
+        // names is reloaded from the frame.
+        bool[] ownedAcross = origEhCount > 0 ? AsyncLowerPass.ComputeLiveAcrossAwait(fn, sites, false) : liveAcross;
         bool[] needsSlot = new bool[nLocals];
         for (int l = 0; l < nLocals; l = l + 1) {
             if (fn.Locals[l].IsParam || addrTaken[l]) {
@@ -244,7 +250,7 @@ public class AsyncLowerPass {
         AsyncFrameLayout layout = AsyncLowerPass.ComputeFrameLayout(mod, fn, needsSlot, origEhCount, ptrSize);
 
         // 5. Build the `<fn>$resume(Task frame)` state-machine function.
-        int resumeFuncId = AsyncLowerPass.BuildResumeFunc(mod, fn, sites, liveAcross, addrTaken, layout, origEhCount);
+        int resumeFuncId = AsyncLowerPass.BuildResumeFunc(mod, fn, sites, liveAcross, ownedAcross, addrTaken, layout, origEhCount);
 
         // 6. Populate the pre-allocated deferred launcher (`<fn>$defer`) if needed.
         if (deferredFuncId >= 0) {
@@ -578,6 +584,7 @@ public class AsyncLowerPass {
         MirFunc fn,
         List<AsyncAwaitSite> sites,
         bool[] liveAcross,
+        bool[] ownedAcross,
         bool[] addrTaken,
         AsyncFrameLayout layout,
         int origEhCount
@@ -753,7 +760,7 @@ public class AsyncLowerPass {
 
             if (siteIdx >= 0) {
                 AsyncLowerPass.EmitAwaitSiteLowering(
-                    mod, fn, resumeFn, dst, sites[siteIdx], siteIdx, liveAcross, addrTaken, layout,
+                    mod, fn, resumeFn, dst, sites[siteIdx], siteIdx, liveAcross, ownedAcross, addrTaken, layout,
                     frameLocal, resumeBbs[siteIdx], blockMap[sites[siteIdx].ContBlock],
                     childTaskLocal, childStatusLocal, childExLocal, condLocal, zeroI32, twoI32, nullTask, tmpI32
                 );
@@ -782,6 +789,7 @@ public class AsyncLowerPass {
         AsyncAwaitSite site,
         int siteIdx,
         bool[] liveAcross,
+        bool[] ownedAcross,
         bool[] addrTaken,
         AsyncFrameLayout layout,
         int frameLocal,
@@ -820,7 +828,7 @@ public class AsyncLowerPass {
             MirBlock pcBlk = resumeFn.Blocks[preemptCancelBb];
             for (int l = 0; l < nLocals; l = l + 1) {
                 MirLocal orig = origFn.Locals[l];
-                if (liveAcross[rowBase + l] && !orig.IsRef && orig.NeedsArc) {
+                if (ownedAcross[rowBase + l] && !orig.IsRef && orig.NeedsArc) {
                     pcBlk.Insts.Add(MirInst.MakeArcOp(MirOp.Release, l + 1, orig.TypeId, sp));
                 }
             }
@@ -931,12 +939,12 @@ public class AsyncLowerPass {
         foBlk.HasTerminator = true;
 
         MirBlock fcBlk = resumeFn.Blocks[fastCancelBb];
-        if (ownsTask && !(site.AwaitInst.SrcA >= 0 && site.AwaitInst.SrcA < nLocals && liveAcross[rowBase + site.AwaitInst.SrcA])) {
+        if (ownsTask && !(site.AwaitInst.SrcA >= 0 && site.AwaitInst.SrcA < nLocals && ownedAcross[rowBase + site.AwaitInst.SrcA])) {
             fcBlk.Insts.Add(MirInst.MakeArcOp(MirOp.Release, childL, taskVoidType, sp));
         }
         for (int l = 0; l < nLocals; l = l + 1) {
             MirLocal orig = origFn.Locals[l];
-            if (liveAcross[rowBase + l] && !orig.IsRef && orig.NeedsArc) {
+            if (ownedAcross[rowBase + l] && !orig.IsRef && orig.NeedsArc) {
                 fcBlk.Insts.Add(MirInst.MakeArcOp(MirOp.Release, l + 1, orig.TypeId, sp));
             }
         }
@@ -1028,7 +1036,7 @@ public class AsyncLowerPass {
         rcBlk.Insts.Add(MirInst.MakeArcOp(MirOp.Release, childTaskLocal, taskVoidType, sp));
         for (int l = 0; l < nLocals; l = l + 1) {
             MirLocal orig = origFn.Locals[l];
-            if (liveAcross[rowBase + l] && !orig.IsRef && orig.NeedsArc) {
+            if (ownedAcross[rowBase + l] && !orig.IsRef && orig.NeedsArc) {
                 rcBlk.Insts.Add(MirInst.MakeArcOp(MirOp.Release, l + 1, orig.TypeId, sp));
             }
         }

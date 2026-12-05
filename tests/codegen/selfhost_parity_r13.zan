@@ -1,0 +1,86 @@
+using System;
+using System.Threading;
+
+// zanc2 round-13 parity: cancelling an async method suspended at an await releases exactly what
+// its frame owns there. Locals only a landing pad reads (the `lock (this)` temp, released before
+// the await on the normal path) are not released again; values owned inside try/finally, after a
+// lock region, in a loop and the awaited child task itself are released once. Checked under
+// --check-leaks --arc-guard.
+class Box { public int V; public Box(int v) { V = v; } }
+
+class Waiter {
+    public AsyncGate Gate = new AsyncGate();
+    public int Hits;
+
+    public async bool LockedWait() {
+        long h = 0;
+        lock (this) { h = Gate.handle; Hits++; }
+        Box keep = new Box(3);
+        bool r = await Gate.Wait();
+        Hits += keep.V;
+        return r;
+    }
+}
+
+class Program {
+    static int finallyRuns;
+
+    static async void InTry(AsyncGate g, Box b) {
+        Box local = new Box(b.V + 1);
+        try {
+            string s = "t" + local.V;
+            await g.Wait();
+            b.V = s.Length + local.V;
+        } finally {
+            finallyRuns++;
+        }
+    }
+
+    static async void InLoop(AsyncGate g, Box b) {
+        for (int i = 0; i < 3; i++) {
+            Box tmp = new Box(i);
+            lock (b) { b.V += tmp.V; }
+            await g.Wait();
+        }
+    }
+
+    static async void Outer(Waiter w) {
+        bool r = await w.LockedWait();
+        w.Hits += 100;
+    }
+
+    static async void Cancel(long task, AsyncGate g) {
+        await Task.Delay(5);
+        Task.Cancel(task);
+        g.Close();
+        while (Task.IsDone(task) == 0) { await Task.Delay(1); }
+        Task.Release(task);
+    }
+
+    static async void Run() {
+        AsyncGate g1 = new AsyncGate();
+        Box b1 = new Box(1);
+        await Program.Cancel(Task.Spawn(InTry(g1, b1)), g1);
+
+        AsyncGate g2 = new AsyncGate();
+        Box b2 = new Box(10);
+        await Program.Cancel(Task.Spawn(InLoop(g2, b2)), g2);
+
+        Waiter w = new Waiter();
+        await Program.Cancel(Task.Spawn(Outer(w)), w.Gate);
+
+        AsyncGate g3 = new AsyncGate();
+        Box b3 = new Box(5);
+        long done = Task.Spawn(InTry(g3, b3));
+        g3.Signal();
+        while (Task.IsDone(done) == 0) { await Task.Delay(1); }
+        Task.Release(done);
+        g3.Close();
+
+        Console.WriteLine("try b=" + b1.V + " loop b=" + b2.V + " locked hits=" + w.Hits + " signalled b=" + b3.V);
+    }
+
+    static void Main() {
+        await Program.Run();
+    }
+}

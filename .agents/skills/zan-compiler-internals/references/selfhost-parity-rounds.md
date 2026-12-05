@@ -1058,3 +1058,11 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
 - **降序之后要扫并发用例**：194 个 thread/async/task/atomic/channel conformance 经 zanc2 跑完，190 通过；余下 Windows 专属 1、`.out` 无尾换行 1、`task_action_selected_public` 本来就不编译 1，以及 `async_gate_lifetime` 退出时 arc-guard 报重复释放——把 order 强制回 seq_cst、关掉借用返回/三段拼接/恒等哈希都照样复现，是既有 zanc2 ARC 缺陷，另立题。
 - **`[NoInline]` / `[Cold]`**（Rust `#[inline(never)]` / `#[cold]`、Go `//go:noinline`）：Binder 记 `SymExtraFlags.NoInline/Cold`（Cold 隐含 NoInline），codegen 发 LLVM `noinline` / `cold`。运行时慢路径（`CacheGetSlow`、`SmallSlow`、`FatalBlock` 标 Cold，`DrainRemote` 标 NoInline）原先被内联进 `SmallCls`，快路径每次保存 12 个寄存器；现在只剩 3 对。Stage0 忽略未知特性，同一份运行时源码两边都能编。
 - `case_selfhost_parity_r12`（`-O1 --check-leaks --arc-guard`，真工作线程）守住以上各条。
+
+## 第 15 轮：取消路径只放掉帧真正拥有的局部（2026-12-05）
+
+- **`async_gate_lifetime` 的重复释放根因**：`AsyncGate.Wait` 里 `lock (this)` 把 `this` 复制成临时并 retain，锁区结束（await 之前）就 release。AsyncLowerPass 的 `liveAcross` 为了 EH 保守地把“任何落地块读到的局部”视为处处活跃（`unwindUnion`），锁临时因此被当成跨 await 存活；取消分支（await 恢复后 `#92` 置位、快路径取消、抢占点取消）按 `liveAcross` 逐个 release，于是锁临时被第二次释放——外层协程被 `Task.Cancel` 后经子边传播取消、再 `Close` 唤醒时触发，Run 结尾释放 gate 时 arc-guard 报错。故障路径用 await 自己的 `EhCleanup` 清单，一直是对的。
+- **修法**：帧保存/重载仍用 EH 保守的 `liveAcross`；取消分支改用 `ownedAcross` = 不并入 `unwindUnion` 的普通流活跃性 ∪ await 自身异常出口清单（`ComputeLiveAcrossAwait(fn, sites, false)`，无 EH 时与 `liveAcross` 同一数组）。它是 `liveAcross` 的子集，名单里的局部都已从帧重载；拥有的值在正常路径上总有一次作用域末 release（或转移），所以普通流活跃性不会漏放。子任务是否单独 release 的判断也随之改用 `ownedAcross`，保持与局部循环一致。
+- **“活跃”≠“拥有”**：任何按活跃集合发 release 的地方都要先问这个集合是否被保守放大过。
+- **扫描口径**：带 `--check-leaks` 跑 thread/async/task/channel 一类 conformance 时，zanc2 有 44 个用例报既有泄漏（新旧取消降级逐一对比输出相同；常见“6 objects 216 bytes”一类线程/调度器形状），与本轮无关，另立题。
+- `case_selfhost_parity_r13`（`-O1 --check-leaks --arc-guard`：try/finally 内、锁区之后、循环内、经子边传播的取消，以及正常唤醒）守住以上各条。
