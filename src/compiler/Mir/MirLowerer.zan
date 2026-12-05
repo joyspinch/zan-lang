@@ -287,6 +287,8 @@ public partial class MirLowerer {
             if (isRef && this.Sema.Types.GetType(pType).Kind != TypeKind.Ref) {
                 pType = this.Sema.Types.MakeRef(pType);
             }
+            // An `in` parameter of a `~Copyable` type borrows the caller's value: never an owner.
+            bool inBorrow = (ps.Flags & AstFlags.In()) != 0 && this.IsDropStructType(pType);
             int lid = fn.AddLocal(
                 ps.NameId,
                 pType,
@@ -294,7 +296,7 @@ public partial class MirLowerer {
                 false,
                 isRef,
                 true,
-                !isRef && this.NeedsArcType(pType),
+                !isRef && !inBorrow && this.NeedsArcType(pType),
                 pSpan
             );
             this.symToLocal[pid] = lid;
@@ -331,6 +333,11 @@ public partial class MirLowerer {
             MirLocal pl = fn.Locals[i];
             if (!pl.IsParam || pl.IsRef || !pl.NeedsArc) { continue; }
             if (fn.IsAsync) {
+                this.scopes[this.scopes.Count - 1].ArcLocals.Add(i);
+            } else if (this.IsDropStructType(pl.TypeId)) {
+                // A by-value `~Copyable` parameter was moved in: the callee owns and drops it.
+                int pFlag = this.EnsureDropFlag(i, pl.Span);
+                this.Emit(MirInst.MakeConstBool(pFlag, this.Sema.Types.TypeBool, true, pl.Span));
                 this.scopes[this.scopes.Count - 1].ArcLocals.Add(i);
             } else {
                 SemaType pti = this.Sema.Types.GetType(pl.TypeId);
@@ -482,12 +489,82 @@ public partial class MirLowerer {
 
     private void Emit(MirInst inst) {
         if (this.IsCurTerminated()) { return; }
+        // `~Copyable` values are moved, never duplicated: a retain that would create a second
+        // owner instead transfers ownership from where the value came from.
+        if (inst.Op == MirOp.Retain && this.IsDropStructType(inst.TypeId)) {
+            this.TransferNoncopyable(inst.SrcA, inst.Span);
+            return;
+        }
         if ((inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect ||
              inst.Op == MirOp.Await) &&
             this.ehCleanupSuppress == 0) {
             inst.EhCleanup = this.ComputeCallEhCleanup(inst.DstLocal);
         }
         this.curFunc.Blocks[this.curBlockId].AddInst(inst);
+        // A store into a drop-flagged owner makes it own a live value.
+        if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) && inst.DstLocal >= 0 &&
+            this.curFunc.Locals[inst.DstLocal].DropFlag >= 0 && this.IsDropStructType(inst.TypeId)) {
+            this.curFunc.Blocks[this.curBlockId].AddInst(
+                MirInst.MakeConstBool(this.curFunc.Locals[inst.DstLocal].DropFlag, this.Sema.Types.TypeBool, true, inst.Span));
+        }
+    }
+
+    // ---- `~Copyable` ownership ----
+
+    private bool IsDropStructType(int typeId) {
+        return MirLowerHelper.IsDropStructType(this.Sema, typeId);
+    }
+
+    // Gives `localId` (a user variable or by-value parameter of a `~Copyable` type) a drop
+    // flag: a bool that is set while the local owns a live value and cleared when it is
+    // moved from. Its release (scope exit, exceptional exit, overwrite) only drops while
+    // set, which makes conditional moves (`if (c) Consume(h);`) drop exactly once.
+    private int EnsureDropFlag(int localId, SourceSpan span) {
+        MirLocal loc = this.curFunc.Locals[localId];
+        if (loc.DropFlag >= 0) { return loc.DropFlag; }
+        int flag = this.curFunc.AddTemp(this.Sema.Types.TypeBool, false, span);
+        loc = this.curFunc.Locals[localId];
+        loc.DropFlag = flag;
+        this.curFunc.Locals[localId] = loc;
+        // Defined (not owning) on every path: entry block, ahead of everything else.
+        if (this.curFunc.Blocks.Count > 0) {
+            this.curFunc.Blocks[0].Insts.Insert(0, MirInst.MakeConstBool(flag, this.Sema.Types.TypeBool, false, span));
+        }
+        return flag;
+    }
+
+    // `src` gives up ownership of its `~Copyable` value (moved into a by-value parameter,
+    // a variable, a field, a return slot). An owned statement temporary stops being
+    // released at statement end; a flagged owner clears its drop flag. Returns false when
+    // `src` owns nothing (a borrow such as a field read or an `in` parameter).
+    private bool ConsumeNoncopyable(int src, SourceSpan span) {
+        if (src < 0 || src >= this.curFunc.Locals.Count) { return false; }
+        if (this.TryTakeOwnedTemp(src)) { return true; }
+        int flag = this.curFunc.Locals[src].DropFlag;
+        if (flag >= 0) {
+            this.Emit(MirInst.MakeConstBool(flag, this.Sema.Types.TypeBool, false, span));
+            return true;
+        }
+        return false;
+    }
+
+    // Retain of a `~Copyable` value: `Copy dst <- src; Retain dst` moves `src` into `dst`
+    // (a plain `Retain v` moves out of `v` itself). Copying out of a borrow cannot create
+    // an owner, so such a destination is demoted to a non-owning view.
+    private void TransferNoncopyable(int target, SourceSpan span) {
+        if (target < 0 || target >= this.curFunc.Locals.Count) { return; }
+        int src = target;
+        List<MirInst> insts = this.CurBlock().Insts;
+        int k = insts.Count - 1;
+        int targetFlag = this.curFunc.Locals[target].DropFlag;
+        if (k >= 0 && targetFlag >= 0 && insts[k].Op == MirOp.ConstBool && insts[k].DstLocal == targetFlag) { k = k - 1; }
+        if (k >= 0 && (insts[k].Op == MirOp.Copy || insts[k].Op == MirOp.Move) && insts[k].DstLocal == target && insts[k].SrcA >= 0) {
+            src = insts[k].SrcA;
+        }
+        if (this.ConsumeNoncopyable(src, span) || src == target) { return; }
+        MirLocal tl = this.curFunc.Locals[target];
+        tl.NeedsArc = false;
+        this.curFunc.Locals[target] = tl;
     }
 
     // What an exception leaving the call being emitted must release on its way to the
@@ -668,7 +745,7 @@ public partial class MirLowerer {
     private int PinBorrowedFieldArg(int argNodeId, int argLoc, SourceSpan span) {
         if (argLoc < 0 || argLoc >= this.curFunc.Locals.Count || argNodeId < 0) { return argLoc; }
         int ty = this.curFunc.Locals[argLoc].TypeId;
-        if (!this.NeedsArcType(ty)) { return argLoc; }
+        if (!this.NeedsArcType(ty) || this.IsDropStructType(ty)) { return argLoc; }
         AstNode an = this.Arena.GetNode(argNodeId);
         if (an.Kind != AstKind.MemberAccess && an.Kind != AstKind.Ident) { return argLoc; }
         int aSym = this.Sema.GetNodeSymbol(argNodeId);
@@ -869,6 +946,7 @@ public partial class MirLowerer {
 
         int localId = this.curFunc.AddLocal(n.NameId, varType, false, false, isRef, isMut, needsArc, n.Span);
         if (isWeak) { this.curFunc.MarkLocalWeak(localId); }
+        if (needsArc && this.IsDropStructType(varType)) { this.EnsureDropFlag(localId, n.Span); }
         if (symId > 0) {
             this.symToLocal[symId] = localId;
         }
@@ -914,11 +992,16 @@ public partial class MirLowerer {
             this.FlushStmtTemps(n.Span);
         } else {
             this.EmitImplicitDefaultInitInto(localId, varType, n.Span);
+            // A declared-but-unassigned `~Copyable` variable owns nothing until assigned.
+            int unsetFlag = this.curFunc.Locals[localId].DropFlag;
+            if (unsetFlag >= 0) {
+                this.Emit(MirInst.MakeConstBool(unsetFlag, this.Sema.Types.TypeBool, false, n.Span));
+            }
         }
 
         if (isWeak) {
             this.RegisterWeakLocal(localId);
-        } else if (needsArc) {
+        } else if (this.curFunc.Locals[localId].NeedsArc) {
             this.RegisterArcLocal(localId);
         }
         return localId;
@@ -3171,10 +3254,17 @@ public partial class MirLowerer {
         }
         // Binding<T>.target is a borrowed slot: neither acquire the new owner nor release the old.
         if (this.NeedsArcType(valType) && !this.IsBindingTargetFieldSym(fieldSymId)) {
-            int oldVal = this.AllocTemp(valType, span);
-            this.Emit(MirInst.MakeGetField(oldVal, valType, baseLoc, fieldSymId, fieldIdx, flags, span));
+            // A constructor initializes its own `~Copyable` fields: the slot holds no value
+            // yet (zeroed), so there is nothing to drop.
+            bool initOnly = this.IsDropStructType(valType) && baseLoc >= 0 && baseLoc == this.curThisLocal &&
+                            this.curFunc.SymId > 0 && this.Sema.Symbols.GetSymbol(this.curFunc.SymId).Kind == SymbolKind.Ctor;
+            int oldVal = -1;
+            if (!initOnly) {
+                oldVal = this.AllocTemp(valType, span);
+                this.Emit(MirInst.MakeGetField(oldVal, valType, baseLoc, fieldSymId, fieldIdx, flags, span));
+            }
             this.Emit(MirInst.MakeArcOp(MirOp.Retain, valLocal, valType, span));
-            this.Emit(MirInst.MakeArcOp(MirOp.Release, oldVal, valType, span));
+            if (oldVal >= 0) { this.Emit(MirInst.MakeArcOp(MirOp.Release, oldVal, valType, span)); }
         }
         this.Emit(MirInst.MakeSetField(baseLoc, valLocal, valType, fieldSymId, fieldIdx, flags, span));
     }

@@ -856,3 +856,34 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
   变体建析构，另行处理。
 - `case_async_eh_cleanup_parity`（leakcheck/arc-guard，仅 zanc2：Stage0 不解析
   `(s = new Sink(..)).Name`）守住。
+
+## `~Copyable`（move-only struct）所有权
+
+- **标记与判定**：Binder 把 `struct S : ~Copyable` 记成 `SymExtraFlags.NonCopyable`。
+  `MirLowerHelper.FindStructDtor` 取 `~S()`/`deinit`；有析构的 `~Copyable` 结构即使没有引用字段
+  也算 "需要 ARC"（`StructTypeHasRefFields` 与 codegen 同名谓词同步），于是作用域登记、语句临时、
+  调用异常出口清单、类字段/数组元素析构全部复用 ARC 管线——release 即 drop。
+- **drop flag 而非引用计数**：用户变量与按值参数各配一个 bool 局部（`MirLocal.DropFlag`，
+  `EnsureDropFlag` 在入口块头插 `false`）；codegen 的 `EmitArcRelease` 只在标志为真时先清标志
+  再 drop，所以条件 move（`if (c) Consume(h);`）、异常出口后再到作用域出口都恰好一次。
+  `CountUses` 把标志算作被其 owner 使用，否则 DCE 删掉标志的常量存储。
+- **retain 即 move**：`Emit` 拦截 `~Copyable` 类型的 `Retain`：`Copy dst <- src; Retain dst`
+  （或单独 `Retain v`）改为从源转移——语句临时 `TryTakeOwnedTemp`、有标志的局部清标志；
+  源是借用（字段读取、`in` 形参）时把目标降为非 owner（`NeedsArc=false`）。往有标志的局部
+  `Copy/Move` 自动补 `flag=true`。这样 var 初始化、赋值、return、三元、字段存储一处搞定。
+- **调用边界**：`FinalizeCallArgs` 对按值形参（非 ref/out/in）消费实参；callee 的按值参数是
+  owner（入口置标志、根作用域登记，不再 retain）；`in` 形参在 MIR 里是值类型局部，必须显式
+  标为非 owner，否则 callee 出口把调用方的值 drop 掉。构造函数里对 `this` 的 `~Copyable` 字段
+  赋值是初始化，不 drop 旧（零）值。`PinBorrowedFieldArg` 不钉 `~Copyable`（钉住的副本会被 drop）。
+- **drop 顺序**：`EmitStructPtrRelease` 先调用户析构（传结构指针），再逆序 drop 字段；
+  `EmitStructPtrRetain` 对 `~Copyable` 为空操作。MirPrunePass 在类型被引用时保活其析构。
+- **临时量寿命**：按 C++/Rust 语义活到整条语句结束（Stage0 在借用调用后立刻 drop，顺序差异
+  不进测试）。
+- **顺带修复（progressive_ownership 的段错误）**：结构字段是泛型结构值（`Span<int> Data`）时，
+  实例化类型的 SizeBytes 取自泛型定义（定义布局前为 0），后续字段偏移全叠在 0 上——写
+  `Offset` 覆盖 `Data.arr` 指针，析构时崩。`Binder.EnsureGenericStructInstLayout` 按代换后的
+  字段类型给实例化单独布局。
+- **已知缺口**：async 函数里的 drop flag 未跨 await 保存（AsyncLowerPass 不重映射 `DropFlag`）；
+  Stage0 的所有权诊断（E2151 类不能含 `~Copyable` 字段、E2152 use-after-move、E2153 逃逸闭包捕获、
+  E2154 装箱）尚未移植；从字段/数组元素 move 出（部分 move）未建模；泛型 `~Copyable` 结构未处理。
+- `case_noncopyable_ownership`（leakcheck/arc-guard，Stage0 输出一致）守住。

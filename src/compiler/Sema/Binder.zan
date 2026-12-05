@@ -56,6 +56,7 @@ public class Binder {
     private int controlCatalogCreateSymId;
     private int controlCatalogKindsSymId;
     private Dictionary<int, List<UnitContext>> partialTypeUnits;
+    private HashSet<int> genericInstLayoutDone = new HashSet<int>();
 
     public Binder(AstArena arena, StringInterner interner, DiagEngine diag, TypeInterner types, SymbolTable symbols) {
         this.Arena = arena;
@@ -910,6 +911,13 @@ public class Binder {
                 int bTypeNode = this.Arena.GetChild(dn.B, i);
                 AstNode bn = this.Arena.GetNode(bTypeNode);
                 if (bn.Kind == AstKind.TypeNamed && this.StripNamespacePrefix(bn.NameId) == this.symCopyable) {
+                    // `~Copyable` (the only meaningful use of the marker): a move-only struct.
+                    if (sym.Kind == SymbolKind.Struct) {
+                        Symbol ncs = this.Symbols.GetSymbol(typeSymId);
+                        ncs.ExtraFlags = ncs.ExtraFlags | SymExtraFlags.NonCopyable();
+                        this.Symbols.SetSymbol(typeSymId, ncs);
+                        sym = ncs;
+                    }
                     continue;
                 }
                 int bTypeId = this.ResolveTypeNode(bTypeNode, nsId, typeSymId, 0, ctx);
@@ -1348,6 +1356,8 @@ public class Binder {
                     this.EnsureLayoutComputed(inner.SymId);
                 }
                 this.Types.RefreshNullableLayout(ms.TypeId);
+            } else if (fti.Kind == TypeKind.GenericInst) {
+                this.EnsureGenericStructInstLayout(ms.TypeId, 0);
             }
             fieldSyms.Add(mid);
             fieldTypes.Add(ms.TypeId);
@@ -1385,6 +1395,47 @@ public class Binder {
         sym = this.Symbols.GetSymbol(symId);
         sym.ExtraFlags = (sym.ExtraFlags & (~SymExtraFlags.LayoutInProgress())) | SymExtraFlags.LayoutDone();
         this.Symbols.SetSymbol(symId, sym);
+    }
+
+    // A generic struct instantiation used by value as a field (`Span<int> Data;`) needs its own
+    // size/alignment: the instantiation copies the generic definition's size when it is
+    // interned, which is 0 before that definition's layout ran and is wrong anyway for
+    // T-sized fields. Lays the instantiation out from its substituted field types so the
+    // enclosing struct/class places the fields after it at the right offsets.
+    private void EnsureGenericStructInstLayout(int instTypeId, int depth) {
+        if (instTypeId <= 0 || depth > 8) { return; }
+        SemaType ti = this.Types.GetType(instTypeId);
+        if (ti.Kind != TypeKind.GenericInst || ti.SymId <= 0) { return; }
+        Symbol defSym = this.Symbols.GetSymbol(ti.SymId);
+        if (defSym.Kind != SymbolKind.Struct) { return; }
+        if (this.genericInstLayoutDone.Contains(instTypeId)) { return; }
+        this.genericInstLayoutDone.Add(instTypeId);
+        List<int> tpSyms = this.Symbols.GetTypeParamList(ti.SymId);
+        List<int> tpArgs = this.Types.GetTypeArgs(instTypeId);
+        List<int> fieldTypes = new List<int>();
+        int mCount = this.Symbols.GetMemberCount(ti.SymId);
+        for (int i = 0; i < mCount; i = i + 1) {
+            Symbol ms = this.Symbols.GetSymbol(this.Symbols.GetMember(ti.SymId, i));
+            bool isInstanceField = ms.Kind == SymbolKind.Field && !ms.IsStatic();
+            bool isAutoProp = ms.Kind == SymbolKind.Property && !ms.IsStatic() && this.IsAutoProperty(ms);
+            if (!isInstanceField && !isAutoProp) { continue; }
+            int fType = ms.TypeId;
+            if (tpSyms != null && tpArgs != null && tpSyms.Count > 0) {
+                fType = this.Types.SubstituteType(fType, tpSyms, tpArgs);
+            }
+            SemaType fti = this.Types.GetType(fType);
+            if (fti.Kind == TypeKind.Struct && fti.SymId > 0) {
+                this.EnsureLayoutComputed(fti.SymId);
+            } else if (fti.Kind == TypeKind.GenericInst) {
+                this.EnsureGenericStructInstLayout(fType, depth + 1);
+            }
+            fieldTypes.Add(fType);
+        }
+        int keepFlags = this.Types.GetType(instTypeId).Flags & ~(TypeFlags.NeedsArc() | TypeFlags.IsUnmanaged());
+        this.Types.ComputeStructLayout(instTypeId, fieldTypes, null);
+        SemaType laid = this.Types.GetType(instTypeId);
+        laid.Flags = laid.Flags | keepFlags;
+        this.Types.SetType(instTypeId, laid);
     }
 
     private void ExtractStructLayoutAttr(int typeSymId, out bool isExplicit, out int packAlign, out int minAlign) {

@@ -4232,6 +4232,21 @@ add_test(NAME case_call_unwind_delegate_parity
 set_tests_properties(case_call_unwind_delegate_parity PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# `~Copyable` structs: by-value pass/assign/return move the value (drop flags), the
+# destructor runs once in the final owner (scope exit, overwrite, consuming callee,
+# statement-end temporaries, exceptional exits), fields drop in reverse, `in`/`ref` borrow.
+add_test(NAME case_noncopyable_ownership
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/noncopyable_ownership.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/noncopyable_ownership.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/noncopyable_ownership${_exe_ext}
+    "-DEXTRA_FLAGS=-O1;--check-leaks;--arc-guard"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_noncopyable_ownership PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
 # Tuples own their ARC slots: construction retains, a per-shape destructor releases; `.ItemN`,
 # tuple params/returns, deconstruction into new/existing targets (swaps, nested), tuples in
 # fields/lists/dictionaries, and `var t = nested.ItemN` keeping the inner tuple's slot types.
