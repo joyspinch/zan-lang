@@ -438,6 +438,7 @@ N 节点互引，报文为 "mutual strong-reference cycle detected"）；纯 Zan
 | D0020 | W | `--runtime-from-source`: runtime sources not found; the prebuilt runtime is linked |
 | D0021 | W | `--runtime-from-source`: a global program type shadows a name the runtime sources use; the prebuilt runtime is linked |
 | K0001 | E | native linking failed |
+| K0002 | E | mobile packaging failed (`--emit-apk` / `--emit-ipa`: shell assets, manifest patch, zip, signing) |
 | L0001 | E | unterminated block comment |
 | L0002 | E | unterminated literal or escape sequence |
 | L0003 | E | invalid escape sequence |
