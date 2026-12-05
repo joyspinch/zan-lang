@@ -3950,6 +3950,43 @@ add_test(NAME case_zanc2_console_env
 set_tests_properties(case_zanc2_console_env PROPERTIES TIMEOUT 300
   LABELS "full;standard")
 
+# [UnmanagedCallersOnly(EntryPoint = "x")] names a native export with no call site (android_main
+# for the NDK glue): the binder takes the link name and MirPrunePass keeps it as a root.
+add_test(NAME case_uco_entry_root
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/uco_entry_root.zan
+    -DOUT_DIR=${CMAKE_BINARY_DIR}/test-out
+    -P ${CMAKE_SOURCE_DIR}/tests/run_uco_entry_root.cmake)
+set_tests_properties(case_uco_entry_root PROPERTIES TIMEOUT 120
+  LABELS "full;standard")
+
+# MIR constant folding wraps 32-bit and narrower results to the result type (uint products,
+# ~0U, int overflow), so later folds see the run-time value.
+add_test(NAME case_constfold_int_wrap
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/constfold_int_wrap.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/constfold_int_wrap.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/constfold_int_wrap${_exe_ext}
+    "-DEXTRA_FLAGS=-O2"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_constfold_int_wrap PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
+# Android thread-locals lower to emutls before emission (ELF TLS needs API 29+ and, on x86-64,
+# __tls_get_addr); other targets keep native TLS.
+add_test(NAME case_android_emutls
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/android_emutls.zan
+    -DOUT_DIR=${CMAKE_BINARY_DIR}/test-out
+    -P ${CMAKE_SOURCE_DIR}/tests/run_android_emutls.cmake)
+set_tests_properties(case_android_emutls PROPERTIES TIMEOUT 300
+  LABELS "full;standard")
+
+
 # [Init]/[Fini] on ELF targets go straight into .init_array/.fini_array (lld never runs
 # .ctors and the cross/shared links carry no crtbegin); Apple keeps llvm.global_ctors.
 add_test(NAME case_elf_init_array

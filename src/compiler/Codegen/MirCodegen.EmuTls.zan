@@ -1,0 +1,73 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Llvm;
+
+namespace Zan.Compiler.Codegen;
+
+// Emulated TLS for Android (as Stage0 and LLVM's own default for API < 29): a thread-local
+// global becomes an ordinary internal global used as the per-thread initial-value template,
+// plus a compiler-rt control variable __emutls_v.<name> = { size, align, index, template }.
+// Every access goes through __emutls_get_address(&__emutls_v.<name>), which returns this
+// thread's copy. ELF TLS in a shared library needs bionic API 29+ (and __tls_get_addr on
+// x86-64, which the NDK libc stubs do not export); the LLVM C API cannot turn on
+// TargetOptions.EmulatedTLS, so the lowering happens here, at the IR the codegen emits.
+public partial class MirCodegen {
+    private Dictionary<long, nint> emuTlsControls;
+    private nint emuTlsGetAddr;
+    private nint emuTlsGetAddrTy;
+
+    private void ResetEmuTls() {
+        this.emuTlsControls = null;
+        this.emuTlsGetAddr = 0;
+        this.emuTlsGetAddrTy = 0;
+    }
+
+    /// <summary>Makes glob thread-local: native TLS, or an emutls control variable on Android.</summary>
+    private void MarkThreadLocal(nint glob, string name, nint llTy, int align) {
+        if (this.tm == null || !this.tm.UsesEmulatedTls()) {
+            this.mod.SetThreadLocal(glob, true);
+            return;
+        }
+        if (this.emuTlsControls == null) { this.emuTlsControls = new Dictionary<long, nint>(); }
+        long size = this.tm.AbiSizeOf(llTy);
+        nint i64 = this.ctx.Int64Type();
+        nint ptrTy = this.ctx.PtrType();
+        nint[] fields = new nint[4];
+        fields[0] = i64;
+        fields[1] = i64;
+        fields[2] = ptrTy;
+        fields[3] = ptrTy;
+        nint ctlTy = this.ctx.StructType(fields, false);
+        nint ctl = this.mod.AddGlobal(ctlTy, "__emutls_v." + name);
+        nint[] vals = new nint[4];
+        vals[0] = this.ctx.ConstInt(i64, (ulong)(size > 0L ? size : 1L), false);
+        vals[1] = this.ctx.ConstInt(i64, (ulong)(align > 0 ? align : 1), false);
+        vals[2] = this.ctx.ConstPointerNull(ptrTy);
+        vals[3] = glob;
+        this.mod.SetInitializer(ctl, this.ctx.ConstStruct(vals, false));
+        this.mod.SetLinkage(ctl, LlvmLinkage.Internal);
+        this.mod.SetAlignment(ctl, 8U);
+        this.emuTlsControls[(long)glob] = ctl;
+    }
+
+    /// <summary>Address of this thread's copy of glob (glob itself unless it is emulated TLS).</summary>
+    private nint TlsAddress(nint glob) {
+        nint ctl = 0;
+        if (this.emuTlsControls == null || !this.emuTlsControls.TryGetValue((long)glob, out ctl)) {
+            return glob;
+        }
+        if (this.emuTlsGetAddr == 0) {
+            nint ptrTy = this.ctx.PtrType();
+            nint[] ps = new nint[1];
+            ps[0] = ptrTy;
+            this.emuTlsGetAddrTy = this.ctx.FunctionType(ptrTy, ps, false);
+            this.emuTlsGetAddr = this.mod.GetNamedFunction("__emutls_get_address");
+            if (this.emuTlsGetAddr == 0) {
+                this.emuTlsGetAddr = this.mod.AddFunction("__emutls_get_address", this.emuTlsGetAddrTy);
+            }
+        }
+        nint[] args = new nint[1];
+        args[0] = ctl;
+        return this.builder.BuildCall2(this.emuTlsGetAddrTy, this.emuTlsGetAddr, args, "tls");
+    }
+}
