@@ -3953,6 +3953,16 @@ add_test(NAME case_ios_host_entry
 set_tests_properties(case_ios_host_entry PROPERTIES TIMEOUT 120
   LABELS "full;standard")
 
+# zanc2 --gen-meta (zan-mvc's metadata pass): declarations.json written, no codegen/link.
+add_test(NAME case_zanc2_gen_meta
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/zanc2_gen_meta.zan
+    -DOUT_DIR=${CMAKE_BINARY_DIR}/test-out
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_gen_meta.cmake)
+set_tests_properties(case_zanc2_gen_meta PROPERTIES TIMEOUT 300
+  LABELS "full;standard")
+
 # Console/Environment surface of the console template on zanc2: Environment.ExeDir() links the
 # sync runtime (zan_exe_dir_into) and Console.ReadKey(bool) resolves.
 add_test(NAME case_zanc2_console_env
