@@ -1,0 +1,36 @@
+# Checks the iOS host-handoff entry (MirCodegen.EmitHostHandoff) in emitted IR:
+# ios-arm64 + exported zan_ios_host_main => main calls the host with the user-main thunk;
+# macos-arm64 with the same source => plain main that calls Main directly.
+file(MAKE_DIRECTORY "${OUT_DIR}")
+foreach(_t ios-arm64 macos-arm64)
+  set(_ll "${OUT_DIR}/ios_host_entry_${_t}.ll")
+  execute_process(
+    COMMAND "${ZANC2}" "${SRC}" --auto-stdlib --target ${_t} -O0 --emit ll -o "${_ll}"
+    RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+  if(NOT _rc EQUAL 0 OR NOT EXISTS "${_ll}")
+    message(FATAL_ERROR "ios_host_entry: ${_t} IR emit failed (${_rc})\n${_out}\n${_err}")
+  endif()
+  file(READ "${_ll}" _ir)
+  # main 的函数体：从 "@main(" 所在的 define 行到其后第一个单独成行的 "}"。
+  string(REGEX MATCH "define[^\n]*@main\\(" _head "${_ir}")
+  if(_head STREQUAL "")
+    message(FATAL_ERROR "ios_host_entry: ${_t} has no main definition")
+  endif()
+  string(FIND "${_ir}" "${_head}" _pos)
+  string(SUBSTRING "${_ir}" ${_pos} -1 _rest)
+  string(FIND "${_rest}" "\n}\n" _end)
+  string(SUBSTRING "${_rest}" 0 ${_end} _main)
+  if(_t STREQUAL "ios-arm64")
+    if(NOT _main MATCHES "call i32 @zan_ios_host_main\\(" OR NOT _main MATCHES "@zan\\.host\\.user_main")
+      message(FATAL_ERROR "ios_host_entry: ios main does not hand off to zan_ios_host_main\n${_main}")
+    endif()
+    if(NOT _ir MATCHES "define internal i32 @zan\\.host\\.user_main\\(\\)")
+      message(FATAL_ERROR "ios_host_entry: internal user-main thunk missing")
+    endif()
+  else()
+    if(_main MATCHES "zan_ios_host_main" OR _ir MATCHES "zan\\.host\\.user_main")
+      message(FATAL_ERROR "ios_host_entry: ${_t} must not hand off\n${_main}")
+    endif()
+  endif()
+endforeach()
+message(STATUS "ios_host_entry: iOS main hands off to the UIKit host; other targets unchanged")

@@ -1,0 +1,311 @@
+#if IOS
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Gui;
+using Gui.Backend;
+using Gui.Platform.Abstractions;
+using Gui.Platform.Common;
+
+namespace Gui.Platform.Ios;
+
+// iOS 上屏与 vsync：
+//   CPU：宿主线程把像素按损伤矩形写进双缓冲 IOSurface，主线程让呈现子图层引用它（IOSurface 不可用或
+//        ZAN_IOS_PRESENT=cgimage 时回退为拷贝像素建 CGImage）。
+//   GPU：IosGlContext 把表面 FBO blit 进 IOSurface 纹理，PresentEnd 后同一子图层引用之（GL 行序自下而上，图层竖直翻转）。
+//   vsync：CADisplayLink（主 run loop 公共模式，preferredFramesPerSecond = 屏幕最高刷新率，ProMotion 120 Hz）驱动
+//          RequestDisplayFrame / TakeDisplayFrame；空转 4 帧后暂停链路，再次请求时恢复。
+public partial class IosPlatform {
+    private static int presentMode = -1; // 0 = IOSurface，1 = CGImage
+    private static nint presentLayer = (nint)0;
+    private static int layerFlip = -1;
+    private static nint cpuSurf0 = (nint)0;
+    private static nint cpuSurf1 = (nint)0;
+    private static int cpuSurfW = 0;
+    private static int cpuSurfH = 0;
+    private static int cpuIdx = 0;
+    private static int cpuFullFrames = 2;
+    private static bool prevFull = true;
+    private static bool dirtyFull = true;
+    private static List<int> dirtyRects = new List<int>();
+    private static List<int> prevRects = new List<int>();
+    private static int[] rectScratch = new int[64];
+    private static nint cachedColorSpace = (nint)0;
+
+    private static string linkLock = "Gui.Platform.Ios.link";
+    private static nint displayLink = (nint)0;
+    private static bool linkPaused = true;
+    private static bool linkResumeQueued = false;
+    private static bool frameArmed = false;
+    private static bool frameReady = false;
+    private static int idleTicks = 0;
+
+    internal static bool UseIoSurfacePresent() {
+        if (IosPlatform.presentMode < 0) {
+            string env = Environment.GetEnvironmentVariable("ZAN_IOS_PRESENT");
+            bool forceCg = env != null && env.ToLower() == "cgimage";
+            IosPlatform.presentMode = (!forceCg && IosIoSurface.Available()) ? 0 : 1;
+        }
+        return IosPlatform.presentMode == 0;
+    }
+
+    // GPU 直接上屏的前提：窗口已建、在前台、未强制 CGImage 回退。
+    internal static bool CanPresentGpu(nint hwnd) {
+        IosPlatform p = IosPlatform.shared;
+        return IosPlatform.attached && p != null && p.visible && IosPlatform.UseIoSurfacePresent();
+    }
+
+    // 主线程：在 ZanView 图层里挂一个专用呈现子图层（便于 GPU 帧竖直翻转而不动视图本身）。
+    internal static void EnsurePresentLayer() {
+        if (IosPlatform.presentLayer != (nint)0 || IosPlatform.uiView == (nint)0) { return; }
+        nint root = IosPlatform.Send(IosPlatform.uiView, "layer");
+        nint layer = IosPlatform.Send(IosPlatform.Send(IosPlatform.Cls("CALayer"), "alloc"), "init");
+        if (root == (nint)0 || layer == (nint)0) { return; }
+        IosPlatform.SendBool(layer, "setOpaque:", true);
+        IosPlatform.Send1(layer, "setContentsGravity:", IosPlatform.NsStr("resize"));
+        IosPlatform.Send1(root, "addSublayer:", layer);
+        IosPlatform.presentLayer = layer;
+    }
+
+    // 主线程（layoutSubviews）：子图层铺满视图，内容比例 = 屏幕比例；关掉隐式动画。
+    internal static void LayoutPresentLayer(double wPt, double hPt, double scale) {
+        nint layer = IosPlatform.presentLayer;
+        if (layer == (nint)0) { return; }
+        nint tx = IosPlatform.Cls("CATransaction");
+        IosPlatform.Send(tx, "begin");
+        IosPlatform.SendBool(tx, "setDisableActions:", true);
+        IosRect r;
+        r.X = 0.0;
+        r.Y = 0.0;
+        r.W = wPt;
+        r.H = hPt;
+        NativeMemory.InvokeWithCC<int>("c", IosPlatform.fnObjcMsgSend, layer, IosPlatform.Sel("setFrame:"), r);
+        IosPlatform.SendDouble(layer, "setContentsScale:", scale);
+        IosPlatform.Send(tx, "commit");
+    }
+
+    // 主线程：换图层内容（GPU 帧绕中心竖直翻转），立即提交。
+    internal static void SetLayerContents(nint contents, bool flip) {
+        IosPlatform.EnsurePresentLayer();
+        nint layer = IosPlatform.presentLayer;
+        if (layer == (nint)0) { return; }
+        nint tx = IosPlatform.Cls("CATransaction");
+        IosPlatform.Send(tx, "begin");
+        IosPlatform.SendBool(tx, "setDisableActions:", true);
+        int wantFlip = flip ? 1 : 0;
+        if (IosPlatform.layerFlip != wantFlip) {
+            nint num = NativeMemory.InvokeWithCC<nint>("c", IosPlatform.fnObjcMsgSend, IosPlatform.Cls("NSNumber"), IosPlatform.Sel("numberWithDouble:"), flip ? -1.0 : 1.0);
+            NativeMemory.InvokeWithCC<int>("c", IosPlatform.fnObjcMsgSend, layer, IosPlatform.Sel("setValue:forKeyPath:"), num, IosPlatform.NsStr("transform.scale.y"));
+            IosPlatform.layerFlip = wantFlip;
+        }
+        IosPlatform.Send1(layer, "setContents:", contents);
+        IosPlatform.Send(tx, "commit");
+    }
+
+    // IosGlContext.PresentEnd：GL 已把帧写进 IOSurface。CPU 双缓冲随之作废（下两帧整帧写）。
+    internal static void ShowGpuSurface(nint hwnd, nint surf) {
+        if (surf == (nint)0) { return; }
+        IosPlatform.OnMain(IosPlatform.OpShowGpu, surf, 0, 0, "");
+        IosPlatform.cpuFullFrames = 2;
+        IosPlatform.dirtyRects.Clear();
+        IosPlatform.dirtyFull = false;
+    }
+
+    public override void Present(nint hwnd, int surfaceId) {
+        if (surfaceId <= 0) { return; }
+        ISurfaceHostBridge bridge = SurfaceBridgeRegistry.Current;
+        if (bridge == null) { return; }
+        if (!IosPlatform.attached || !this.visible) { return; }
+        if (bridge.TryPresentGpu(surfaceId, hwnd)) { return; }
+        nint pixels = bridge.GetSurfacePixelsPtr(surfaceId);
+        int sw = bridge.SurfaceWidth(surfaceId);
+        int sh = bridge.SurfaceHeight(surfaceId);
+        if (pixels == (nint)0 || sw <= 0 || sh <= 0) { return; }
+        if (!IosPlatform.UseIoSurfacePresent() || !IosPlatform.PresentIoSurface(pixels, sw, sh)) {
+            IosPlatform.PresentCgImage(pixels, sw, sh);
+        }
+        IosPlatform.dirtyRects.Clear();
+        IosPlatform.dirtyFull = false;
+    }
+
+    // 双缓冲：后台表面上次写入在两帧前，补写本帧与上一帧的损伤并集；任一帧整帧/未申报则整帧拷贝。
+    private static bool PresentIoSurface(nint pixels, int sw, int sh) {
+        if (IosPlatform.cpuSurf0 == (nint)0 || IosPlatform.cpuSurfW != sw || IosPlatform.cpuSurfH != sh) {
+            IosIoSurface.Release(IosPlatform.cpuSurf0);
+            IosIoSurface.Release(IosPlatform.cpuSurf1);
+            IosPlatform.cpuSurf0 = IosIoSurface.Create(sw, sh);
+            IosPlatform.cpuSurf1 = IosIoSurface.Create(sw, sh);
+            if (IosPlatform.cpuSurf0 == (nint)0 || IosPlatform.cpuSurf1 == (nint)0) {
+                IosIoSurface.Release(IosPlatform.cpuSurf0);
+                IosIoSurface.Release(IosPlatform.cpuSurf1);
+                IosPlatform.cpuSurf0 = (nint)0;
+                IosPlatform.cpuSurf1 = (nint)0;
+                return false;
+            }
+            IosPlatform.cpuSurfW = sw;
+            IosPlatform.cpuSurfH = sh;
+            IosPlatform.cpuIdx = 0;
+            IosPlatform.cpuFullFrames = 2;
+        }
+        bool thisFull = IosPlatform.dirtyFull || IosPlatform.dirtyRects.Count == 0;
+        bool full = thisFull || IosPlatform.prevFull || IosPlatform.cpuFullFrames > 0;
+        IosPlatform.cpuIdx = 1 - IosPlatform.cpuIdx;
+        nint surf = IosPlatform.cpuIdx == 0 ? IosPlatform.cpuSurf0 : IosPlatform.cpuSurf1;
+        if (full) {
+            IosIoSurface.Upload(surf, pixels, sw * 4, sw, sh, null, 0);
+        } else {
+            int n = (IosPlatform.dirtyRects.Count + IosPlatform.prevRects.Count) / 4;
+            if (IosPlatform.rectScratch.Length < n * 4) { IosPlatform.rectScratch = new int[n * 4]; }
+            int k = 0;
+            for (int i = 0; i < IosPlatform.dirtyRects.Count; i = i + 1) { IosPlatform.rectScratch[k] = IosPlatform.dirtyRects[i]; k = k + 1; }
+            for (int i = 0; i < IosPlatform.prevRects.Count; i = i + 1) { IosPlatform.rectScratch[k] = IosPlatform.prevRects[i]; k = k + 1; }
+            IosIoSurface.Upload(surf, pixels, sw * 4, sw, sh, IosPlatform.rectScratch, n);
+        }
+        if (IosPlatform.cpuFullFrames > 0) { IosPlatform.cpuFullFrames = IosPlatform.cpuFullFrames - 1; }
+        IosPlatform.prevFull = thisFull;
+        IosPlatform.prevRects.Clear();
+        if (!thisFull) {
+            for (int i = 0; i < IosPlatform.dirtyRects.Count; i = i + 1) { IosPlatform.prevRects.Add(IosPlatform.dirtyRects[i]); }
+        }
+        IosPlatform.OnMain(IosPlatform.OpShowCpu, surf, 0, 0, "");
+        return true;
+    }
+
+    // 回退：像素拷进 CFData 建 CGImage（BGRA 小端、预乘 alpha），图层持有它；本地引用随即释放。
+    private static void PresentCgImage(nint pixels, int sw, int sh) {
+        if (IosPlatform.cgLib == (nint)0 || IosPlatform.cfLib == (nint)0) { return; }
+        nint fnDataCreate = Interop.Symbol(IosPlatform.cfLib, "CFDataCreate");
+        nint fnCsCreate = Interop.Symbol(IosPlatform.cgLib, "CGColorSpaceCreateDeviceRGB");
+        nint fnProvider = Interop.Symbol(IosPlatform.cgLib, "CGDataProviderCreateWithCFData");
+        nint fnProviderRelease = Interop.Symbol(IosPlatform.cgLib, "CGDataProviderRelease");
+        nint fnImage = Interop.Symbol(IosPlatform.cgLib, "CGImageCreate");
+        nint fnImageRelease = Interop.Symbol(IosPlatform.cgLib, "CGImageRelease");
+        if (fnDataCreate == (nint)0 || fnCsCreate == (nint)0 || fnProvider == (nint)0 || fnImage == (nint)0) { return; }
+        if (IosPlatform.cachedColorSpace == (nint)0) {
+            IosPlatform.cachedColorSpace = NativeMemory.InvokeWithCC<nint>("c", fnCsCreate);
+        }
+        nint cfData = NativeMemory.InvokeWithCC<nint>("c", fnDataCreate, (nint)0, pixels, (long)sw * (long)sh * 4L);
+        if (cfData == (nint)0) { return; }
+        nint provider = NativeMemory.InvokeWithCC<nint>("c", fnProvider, cfData);
+        if (provider != (nint)0 && IosPlatform.cachedColorSpace != (nint)0) {
+            // kCGBitmapByteOrder32Little (2 << 12) | kCGImageAlphaPremultipliedFirst (2)
+            nint img = NativeMemory.InvokeWithCC<nint>("c", fnImage,
+                (long)sw, (long)sh, 8L, 32L, (long)(sw * 4), IosPlatform.cachedColorSpace, 0x2002U, provider, (nint)0, 0, 0);
+            if (img != (nint)0) {
+                IosPlatform.OnMain(IosPlatform.OpShowCpu, img, 0, 0, "");
+                if (fnImageRelease != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnImageRelease, img); }
+            }
+        }
+        if (provider != (nint)0 && fnProviderRelease != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", fnProviderRelease, provider);
+        }
+        IosPlatform.CfRelease(cfData);
+    }
+
+    public override void PresentWithDpi(nint hwnd, int surfaceId, int fullFrameDpiRevision) {
+        this.Present(hwnd, surfaceId);
+    }
+
+    // 向下一次 Present 申报损伤矩形（物理像素）；过多时按整帧处理。
+    public override void PresentDirty(nint hwnd, int x, int y, int w, int h) {
+        if (w <= 0 || h <= 0) { return; }
+        if (IosPlatform.dirtyRects.Count >= 1024) {
+            IosPlatform.dirtyFull = true;
+            return;
+        }
+        IosPlatform.dirtyRects.Add(x);
+        IosPlatform.dirtyRects.Add(y);
+        IosPlatform.dirtyRects.Add(w);
+        IosPlatform.dirtyRects.Add(h);
+    }
+
+    public override void PresentFull(nint hwnd) {
+        IosPlatform.dirtyFull = true;
+    }
+
+    // ---- vsync ----
+    public override bool RequestDisplayFrame(nint hwnd) {
+        if (!IosPlatform.attached || IosPlatform.linkTarget == (nint)0 || !this.visible) { return false; }
+        bool resume = false;
+        lock (IosPlatform.linkLock) {
+            IosPlatform.frameArmed = true;
+            IosPlatform.idleTicks = 0;
+            if ((IosPlatform.displayLink == (nint)0 || IosPlatform.linkPaused) && !IosPlatform.linkResumeQueued) {
+                IosPlatform.linkResumeQueued = true;
+                resume = true;
+            }
+        }
+        if (resume) { IosPlatform.OnMainAsync(IosPlatform.OpLinkResume); }
+        return true;
+    }
+
+    public override bool TakeDisplayFrame(nint hwnd) {
+        lock (IosPlatform.linkLock) {
+            if (!IosPlatform.frameReady) { return false; }
+            IosPlatform.frameReady = false;
+            return true;
+        }
+    }
+
+    // 主线程：首次请求时建链路并挂到主 run loop 公共模式；之后只取消暂停。
+    private static void MainLinkResume() {
+        lock (IosPlatform.linkLock) { IosPlatform.linkResumeQueued = false; }
+        if (IosPlatform.displayLink == (nint)0) {
+            nint link = NativeMemory.InvokeWithCC<nint>("c", IosPlatform.fnObjcMsgSend, IosPlatform.Cls("CADisplayLink"),
+                IosPlatform.Sel("displayLinkWithTarget:selector:"), IosPlatform.linkTarget, IosPlatform.Sel("zanDisplayTick:"));
+            if (link == (nint)0) { return; }
+            IosPlatform.Send(link, "retain");
+            if (IosPlatform.Responds(link, "setPreferredFramesPerSecond:")) {
+                IosPlatform.SendLong(link, "setPreferredFramesPerSecond:", (long)IosPlatform.maxFps);
+            }
+            nint runLoop = IosPlatform.Send(IosPlatform.Cls("NSRunLoop"), "mainRunLoop");
+            NativeMemory.InvokeWithCC<int>("c", IosPlatform.fnObjcMsgSend, link, IosPlatform.Sel("addToRunLoop:forMode:"),
+                runLoop, IosPlatform.NsStr("kCFRunLoopCommonModes"));
+            IosPlatform.displayLink = link;
+        }
+        bool unpause = false;
+        lock (IosPlatform.linkLock) {
+            if (IosPlatform.linkPaused) {
+                IosPlatform.linkPaused = false;
+                unpause = true;
+            }
+        }
+        if (unpause) { IosPlatform.SendBool(IosPlatform.displayLink, "setPaused:", false); }
+    }
+
+    private static void RegisterLinkTargetClass() {
+        nint cls = IosPlatform.AllocateClass("NSObject", "ZanDisplayLinkTarget");
+        if (cls != (nint)0) {
+            IosPlatform.AddMethod(cls, "zanDisplayTick:", NativeMemory.FunctionPointer(IosPlatform.LinkTick), "v@:@");
+            IosPlatform.RegisterClassPair(cls);
+        }
+        nint tcls = IosPlatform.Cls("ZanDisplayLinkTarget");
+        if (tcls != (nint)0 && IosPlatform.linkTarget == (nint)0) {
+            IosPlatform.linkTarget = IosPlatform.Send(IosPlatform.Send(tcls, "alloc"), "init");
+        }
+    }
+
+    // 链路回调（主线程）：被请求过则置就绪并唤醒宿主线程；连续空转 4 帧后暂停（省电）。
+    [UnmanagedCallersOnly]
+    private static void LinkTick(nint self, nint cmd, nint link) {
+        bool wake = false;
+        bool pause = false;
+        lock (IosPlatform.linkLock) {
+            if (IosPlatform.frameArmed) {
+                IosPlatform.frameArmed = false;
+                IosPlatform.frameReady = true;
+                IosPlatform.idleTicks = 0;
+                wake = true;
+            } else {
+                IosPlatform.idleTicks = IosPlatform.idleTicks + 1;
+                if (IosPlatform.idleTicks >= 4 && !IosPlatform.linkPaused) {
+                    IosPlatform.linkPaused = true;
+                    pause = true;
+                }
+            }
+        }
+        if (pause) { IosPlatform.SendBool(link, "setPaused:", true); }
+        if (wake && IosPlatform.shared != null) { IosPlatform.shared.Wake(); }
+    }
+}
+#endif

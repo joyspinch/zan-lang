@@ -2921,6 +2921,9 @@ public partial class MirCodegen {
             }
         }
 
+        // iOS UIKit 宿主：主线程交给平台层的 UIApplicationMain，Main 改在宿主起的线程里跑（见 EmitHostHandoff）。
+        mainFn = this.EmitHostHandoff(mainFn);
+
         nint[] args = new nint[pCount];
         for (int i = 0; i < pCount; i = i + 1) {
             SemaType pTi = this.mir.Types.GetType(entry.ParamTypeIds[i]);
@@ -2959,6 +2962,38 @@ public partial class MirCodegen {
             this.EmitReportLeaks();
             this.builder.BuildRet(rc32);
         }
+    }
+
+    // 宿主接管入口：模块里有平台层导出的 zan_ios_host_main（Gui.Platform.Ios）且目标为 iOS 时，
+    // main 做完运行时/静态初始化后调用 zan_ios_host_main(argc, argv, &zan.host.user_main) 并返回其结果；
+    // 原入口后半段（argv 数组、泄漏检查、调用 Main）落进内部函数 zan.host.user_main，由宿主在工作线程调用。
+    // 返回之后的发射目标函数：未接管时就是 mainFn 本身（构建器位置不变）。
+    private nint EmitHostHandoff(nint mainFn) {
+        nint hostFn = this.mod.GetNamedFunction("zan_ios_host_main");
+        if (hostFn == 0 || this.ResolveTargetTriple().ToLower().IndexOf("-ios") < 0) {
+            return mainFn;
+        }
+        nint i32Ty = this.ctx.Int32Type();
+        nint ipTy = this.mapper.IntPtrType();
+        nint thunkTy = this.ctx.FunctionType(i32Ty, new nint[0], false);
+        nint thunkFn = this.mod.AddFunction("zan.host.user_main", thunkTy);
+        this.mod.SetLinkage(thunkFn, LlvmLinkage.Internal);
+
+        nint[] hostParams = new nint[3];
+        hostParams[0] = i32Ty;
+        hostParams[1] = ipTy;
+        hostParams[2] = ipTy;
+        nint hostTy = this.ctx.FunctionType(i32Ty, hostParams, false);
+        nint[] hostArgs = new nint[3];
+        hostArgs[0] = this.mod.GetParam(mainFn, 0U);
+        hostArgs[1] = this.builder.BuildPtrToInt(this.mod.GetParam(mainFn, 1U), ipTy, "main.argv.int");
+        hostArgs[2] = this.builder.BuildPtrToInt(thunkFn, ipTy, "main.thunk.int");
+        nint rc = this.builder.BuildCall2(hostTy, hostFn, hostArgs, "main.host.rc");
+        this.builder.BuildRet(rc);
+
+        nint thunkBb = this.mod.AppendBasicBlock(thunkFn, "entry");
+        this.builder.PositionAtEnd(thunkBb);
+        return thunkFn;
     }
 
     private void EmitSafetyPrologue() {

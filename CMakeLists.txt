@@ -3870,6 +3870,17 @@ add_test(NAME case_runtime_from_source
 set_tests_properties(case_runtime_from_source PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# iOS UIKit host handoff: with zan_ios_host_main exported (Gui.Platform.Ios), the iOS main
+# calls the host with the user-main thunk; other targets keep the direct Main call.
+add_test(NAME case_ios_host_entry
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/ios_host_entry.zan
+    -DOUT_DIR=${CMAKE_BINARY_DIR}/test-out
+    -P ${CMAKE_SOURCE_DIR}/tests/run_ios_host_entry.cmake)
+set_tests_properties(case_ios_host_entry PROPERTIES TIMEOUT 120
+  LABELS "full;standard")
+
 # [Init]/[Fini] on ELF targets go straight into .init_array/.fini_array (lld never runs
 # .ctors and the cross/shared links carry no crtbegin); Apple keeps llvm.global_ctors.
 add_test(NAME case_elf_init_array

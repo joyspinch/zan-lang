@@ -1,0 +1,114 @@
+#if IOS
+using System;
+using System.Runtime.InteropServices;
+
+namespace Gui.Platform.Ios;
+
+// IOSurface 薄封装（iOS 11+ 公开框架）：BGRA 32 位共享表面，CALayer.contents 直接引用（合成器零转换），
+// EAGLContext texImageIOSurface 可把它绑成 GL_TEXTURE_2D 供 GLES 直接渲染上屏。
+internal static class IosIoSurface {
+    private static bool resolved = false;
+    private static nint lib = (nint)0;
+    private static nint fnCreate = (nint)0;
+    private static nint fnLock = (nint)0;
+    private static nint fnUnlock = (nint)0;
+    private static nint fnBase = (nint)0;
+    private static nint fnBytesPerRow = (nint)0;
+    private static nint fnInUse = (nint)0;
+    private static nint keyWidth = (nint)0;
+    private static nint keyHeight = (nint)0;
+    private static nint keyBpe = (nint)0;
+    private static nint keyFormat = (nint)0;
+
+    public static bool Available() {
+        if (IosIoSurface.resolved) { return IosIoSurface.fnCreate != (nint)0; }
+        IosIoSurface.resolved = true;
+        IosIoSurface.lib = Interop.Load("/System/Library/Frameworks/IOSurface.framework/IOSurface");
+        if (IosIoSurface.lib == (nint)0) { return false; }
+        nint create = Interop.Symbol(IosIoSurface.lib, "IOSurfaceCreate");
+        IosIoSurface.fnLock = Interop.Symbol(IosIoSurface.lib, "IOSurfaceLock");
+        IosIoSurface.fnUnlock = Interop.Symbol(IosIoSurface.lib, "IOSurfaceUnlock");
+        IosIoSurface.fnBase = Interop.Symbol(IosIoSurface.lib, "IOSurfaceGetBaseAddress");
+        IosIoSurface.fnBytesPerRow = Interop.Symbol(IosIoSurface.lib, "IOSurfaceGetBytesPerRow");
+        IosIoSurface.fnInUse = Interop.Symbol(IosIoSurface.lib, "IOSurfaceIsInUse");
+        IosIoSurface.keyWidth = IosIoSurface.ReadKey("kIOSurfaceWidth");
+        IosIoSurface.keyHeight = IosIoSurface.ReadKey("kIOSurfaceHeight");
+        IosIoSurface.keyBpe = IosIoSurface.ReadKey("kIOSurfaceBytesPerElement");
+        IosIoSurface.keyFormat = IosIoSurface.ReadKey("kIOSurfacePixelFormat");
+        if (IosIoSurface.fnLock == (nint)0 || IosIoSurface.fnUnlock == (nint)0 || IosIoSurface.fnBase == (nint)0
+            || IosIoSurface.fnBytesPerRow == (nint)0 || IosIoSurface.keyWidth == (nint)0 || IosIoSurface.keyHeight == (nint)0
+            || IosIoSurface.keyBpe == (nint)0 || IosIoSurface.keyFormat == (nint)0) {
+            return false;
+        }
+        IosIoSurface.fnCreate = create;
+        return create != (nint)0;
+    }
+
+    private static nint ReadKey(string name) {
+        nint slot = Interop.Symbol(IosIoSurface.lib, name);
+        return slot != (nint)0 ? Marshal.ReadIntPtr(slot, 0) : (nint)0;
+    }
+
+    private static nint NewDictionary() {
+        if (!IosPlatform.EnsureObjc()) { return (nint)0; }
+        return IosPlatform.Send(IosPlatform.Send(IosPlatform.Cls("NSMutableDictionary"), "alloc"), "init");
+    }
+
+    private static void DictSetInt(nint dict, nint key, long value) {
+        nint num = NativeMemory.InvokeWithCC<nint>("c", IosPlatform.fnObjcMsgSend, IosPlatform.Cls("NSNumber"), IosPlatform.Sel("numberWithLongLong:"), value);
+        NativeMemory.InvokeWithCC<int>("c", IosPlatform.fnObjcMsgSend, dict, IosPlatform.Sel("setObject:forKey:"), num, key);
+    }
+
+    // 新建 w×h 的 'BGRA' 表面（+1 引用，调用方以 CFRelease 释放）。
+    public static nint Create(int w, int h) {
+        if (!IosIoSurface.Available() || w <= 0 || h <= 0) { return (nint)0; }
+        nint dict = IosIoSurface.NewDictionary();
+        if (dict == (nint)0) { return (nint)0; }
+        IosIoSurface.DictSetInt(dict, IosIoSurface.keyWidth, (long)w);
+        IosIoSurface.DictSetInt(dict, IosIoSurface.keyHeight, (long)h);
+        IosIoSurface.DictSetInt(dict, IosIoSurface.keyBpe, 4L);
+        IosIoSurface.DictSetInt(dict, IosIoSurface.keyFormat, 0x42475241L); // 'BGRA'
+        nint surf = NativeMemory.InvokeWithCC<nint>("c", IosIoSurface.fnCreate, dict);
+        IosPlatform.Release(dict);
+        return surf;
+    }
+
+    public static bool InUse(nint surf) {
+        if (surf == (nint)0 || IosIoSurface.fnInUse == (nint)0) { return false; }
+        return (NativeMemory.InvokeWithCC<int>("c", IosIoSurface.fnInUse, surf) & 255) != 0;
+    }
+
+    // 将 BGRA 像素（行距 srcStride）按矩形写入表面；rects 为 null 时整面拷贝。
+    public static void Upload(nint surf, nint src, int srcStride, int w, int h, int[] rects, int rectCount) {
+        if (surf == (nint)0 || src == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", IosIoSurface.fnLock, surf, 0U, (nint)0);
+        nint dst = NativeMemory.InvokeWithCC<nint>("c", IosIoSurface.fnBase, surf);
+        int dstStride = (int)NativeMemory.InvokeWithCC<long>("c", IosIoSurface.fnBytesPerRow, surf);
+        if (dst != (nint)0 && dstStride > 0) {
+            if (rects == null || rectCount <= 0) {
+                NativeMemory.Copy2D(dst, dstStride, src, srcStride, w * 4, h);
+            } else {
+                for (int i = 0; i < rectCount; i = i + 1) {
+                    int rx = rects[i * 4];
+                    int ry = rects[i * 4 + 1];
+                    int rw = rects[i * 4 + 2];
+                    int rh = rects[i * 4 + 3];
+                    if (rx < 0) { rw = rw + rx; rx = 0; }
+                    if (ry < 0) { rh = rh + ry; ry = 0; }
+                    if (rx + rw > w) { rw = w - rx; }
+                    if (ry + rh > h) { rh = h - ry; }
+                    if (rw <= 0 || rh <= 0) { continue; }
+                    nint off = (nint)((long)ry * (long)dstStride + (long)rx * 4L);
+                    nint soff = (nint)((long)ry * (long)srcStride + (long)rx * 4L);
+                    NativeMemory.Copy2D(dst + off, dstStride, src + soff, srcStride, rw * 4, rh);
+                }
+            }
+        }
+        NativeMemory.InvokeWithCC<int>("c", IosIoSurface.fnUnlock, surf, 0U, (nint)0);
+    }
+
+    public static void Release(nint surf) {
+        if (surf != (nint)0) { IosPlatform.CfRelease(surf); }
+    }
+}
+#endif
