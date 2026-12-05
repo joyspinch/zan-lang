@@ -139,9 +139,11 @@ public partial class MacPlatform {
     private static void DrainCocoaEvents(int timeoutMs) {
         if (!MacPlatform.EnsureInit()) { return; }
         nint nsDateCls = MacPlatform.MacClass("NSDate");
+        nint pool = MacPlatform.AutoreleasePush();
+        // timeoutMs < 0：无限期阻塞到下一个系统事件（空闲时零轮询）。
         nint untilDate = timeoutMs > 0
             ? NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, nsDateCls, MacPlatform.MacSel("dateWithTimeIntervalSinceNow:"), (double)timeoutMs / 1000.0)
-            : NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, nsDateCls, MacPlatform.MacSel("distantPast"));
+            : NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, nsDateCls, MacPlatform.MacSel(timeoutMs < 0 ? "distantFuture" : "distantPast"));
         nint mode = MacPlatform.MacNsString("kCFRunLoopDefaultMode");
         nint selNext = MacPlatform.MacSel("nextEventMatchingMask:untilDate:inMode:dequeue:");
         nint selSend = MacPlatform.MacSel("sendEvent:");
@@ -201,6 +203,14 @@ public partial class MacPlatform {
                     MacPlatform.mouseDeltaY = MacPlatform.mouseDeltaY + (double)Marshal.ReadInt32(MacPlatform.scratchRectBuf, 4);
                 }
                 MacPlatform.eventQueue.Add(new MacEventEntry(1, px, py, 0, 0, mods, 0, win));
+            } else if (evType == 9L) {
+                // 鼠标离开内容区（跟踪区 mouseExited）：与 Win32 WM_MOUSELEAVE 一致，发移到 (-10000,-10000)；按住拖出时不发。
+                // 只认内容视图自己的跟踪区（标题栏按钮等系统跟踪区的离开不算离开窗口）。
+                long pressed = NativeMemory.InvokeWithCC<long>("c", MacPlatform.fnObjcMsgSend, MacPlatform.MacClass("NSEvent"), MacPlatform.MacSel("pressedMouseButtons"));
+                nint area = MacPlatform.ObjcSend(evObj, "trackingArea");
+                if (rec != null && pressed == 0L && area != (nint)0 && MacPlatform.ObjcSend(area, "owner") == rec.ContentView) {
+                    MacPlatform.eventQueue.Add(new MacEventEntry(1, -10000, -10000, 0, 0, mods, 0, win));
+                }
             } else if (evType == 22L) {
                 // 共享 ABI：kind 13，增量放 keycode 字段；横向滚动带 Shift 位（与 Win32/X11 约定一致）。
                 bool precise = (NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, evObj, selPrecise) & 255) != 0;
@@ -212,7 +222,8 @@ public partial class MacPlatform {
                 if (dx != 0) {
                     MacPlatform.eventQueue.Add(new MacEventEntry(13, px, py, 0, dx, mods | 2, 0, win));
                 }
-            } else if (evType == 10L) {
+            } else if (evType == 10L && MacPlatform.imeMarked.Length == 0) {
+                // 组字期间输入法独占键盘（编辑/提交组字串），控件不收原始按键。
                 int rawKc = NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, evObj, selKeyCode);
                 int vk = MacPlatform.MapMacKeyCode(rawKc);
                 MacPlatform.eventQueue.Add(new MacEventEntry(4, 0, 0, 0, vk, mods, 0, win));
@@ -223,37 +234,37 @@ public partial class MacPlatform {
                 } else if (vk == 8 || vk == 9 || vk == 13) {
                     // Backspace/Tab/Enter 与 Win32 一样也以字符事件送达（Cocoa 的 Backspace 报 0x7F）。
                     MacPlatform.eventQueue.Add(new MacEventEntry(6, 0, 0, 0, vk, mods, 0, win));
-                } else {
-                    nint charsObj = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, evObj, selChars);
-                    string chars = MacPlatform.ReadNsString(charsObj);
-                    // NSString 经 UTF8String 读出的是 UTF-8 字节串，逐码点解码后再以码点送达（与 Gui.Text.CharStr 约定一致）。
-                    int ci = 0;
-                    while (ci < chars.Length) {
-                        long dec = Encoding.DecodeCodePointFast(chars, ci);
-                        int used = (int)(dec >> 32);
-                        if (used <= 0) { break; }
-                        int ch = (int)(dec & 0xFFFFFFFFL);
-                        ci = ci + used;
-                        // 跳过控制字符与 Cocoa 功能键私用区（方向键/F 键等报 U+F700..U+F8FF）。
-                        if (ch >= 32 && ch != 127 && (ch < 0xF700 || ch > 0xF8FF)) {
-                            MacPlatform.eventQueue.Add(new MacEventEntry(6, 0, 0, 0, ch, mods, 0, win));
-                        }
-                    }
+                } else if (rec == null || MacPlatform.ObjcSend(win, "firstResponder") != rec.ContentView) {
+                    // 首响应者不是 Zan 内容视图（无输入上下文）时直接按 characters 送字符。
+                    MacPlatform.EnqueueText(MacPlatform.ReadNsString(NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, evObj, selChars)), mods, win);
                 }
-            } else if (evType == 11L) {
+                // 可打印文本由内容视图 keyDown: 经 NSTextInputContext 走 insertText:（含 IME 提交）送达。
+            } else if (evType == 11L && MacPlatform.imeMarked.Length == 0) {
                 int rawKc = NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, evObj, selKeyCode);
                 int vk = MacPlatform.MapMacKeyCode(rawKc);
                 MacPlatform.eventQueue.Add(new MacEventEntry(5, 0, 0, 0, vk, mods, 0, win));
             } else if (evType == 15L) {
                 // App-defined Wake() event; don't forward to sendEvent.
+                MacPlatform.wakeHit = true;
                 untilDate = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, nsDateCls, selDistantPast);
                 continue;
             }
 
+            if ((evType == 10L || evType == 11L) && rec != null && (mods & 1) == 0
+                && MacPlatform.ObjcSend(win, "firstResponder") == rec.ContentView) {
+                // 无 Cmd/Ctrl 的按键直接交内容视图（输入上下文/IME），不依赖 NSApp 按 keyWindow 路由：
+                // 应用未激活（后台运行、自动化）时也能稳定收到字符。
+                if (evType == 10L) { MacPlatform.HandleViewKeyDown(rec.ContentView, evObj); }
+                untilDate = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, nsDateCls, selDistantPast);
+                continue;
+            }
+            MacPlatform.sendEventDepth = MacPlatform.sendEventDepth + 1;
             NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, MacPlatform.nsApp, selSend, evObj);
+            MacPlatform.sendEventDepth = MacPlatform.sendEventDepth - 1;
             untilDate = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, nsDateCls, selDistantPast);
         }
         MacPlatform.SyncWindowStates();
+        MacPlatform.AutoreleasePop(pool);
     }
 
     private static bool PopQueuedEvent() {
@@ -284,7 +295,19 @@ public partial class MacPlatform {
         MacPlatform.curHwnd = e.Hwnd;
     }
 
-    public int WaitEvent() { return this.WaitEventTimeout(16); }
+    // 空闲时真正阻塞：nextEventMatchingMask 以 distantFuture 等待，直到解码出事件或被 Wake()/显示链路唤醒。
+    public int WaitEvent() {
+        if (MacPlatform.PopQueuedEvent()) { return 1; }
+        if (!MacPlatform.EnsureInit()) { return 0; }
+        while (true) {
+            MacPlatform.wakeHit = false;
+            // 没有窗口时不做无限期等待（无窗口事件可等），退化为短超时轮询。
+            MacPlatform.DrainCocoaEvents(MacPlatform.windows.Count > 0 ? -1 : 16);
+            if (MacPlatform.PopQueuedEvent()) { return 1; }
+            if (MacPlatform.wakeHit || MacPlatform.windows.Count == 0) { return 0; }
+        }
+        return 0;
+    }
 
     public int WaitEventTimeout(int ms) {
         if (MacPlatform.PopQueuedEvent()) { return 1; }
@@ -303,7 +326,9 @@ public partial class MacPlatform {
         return MacPlatform.PopQueuedEvent() ? 1 : 0;
     }
 
-    public void Wake() {
+    public void Wake() { MacPlatform.PostWake(); }
+
+    internal static void PostWake() {
         if (!MacPlatform.EnsureInit()) { return; }
         nint evCls = MacPlatform.MacClass("NSEvent");
         if (evCls == (nint)0) { return; }
@@ -325,7 +350,7 @@ public partial class MacPlatform {
     public int EventMods() { return MacPlatform.curMods; }
     public int EventFlag() { return MacPlatform.curFlag; }
     public nint EventHwnd() { return MacPlatform.curHwnd; }
-    public nint SizePaintWindow() { return (nint)0; }
+    public nint SizePaintWindow() { return MacPlatform.sizePaintHwnd; }
 
     public int WindowWidth() {
         MacWinRecord rec = MacPlatform.FindWin(MacPlatform.primaryWin);
@@ -396,7 +421,7 @@ public partial class MacPlatform {
     }
 
     public bool IsCursorVisible() { return MacPlatform.cursorVisible; }
-    public void SetSizePaint(SizePaintBody body) { MacPlatform.sizePaintUnused = body; }
+    public void SetSizePaint(SizePaintBody body) { MacPlatform.sizePaint = body; }
     public void SetResizeBackground(int color) { }
     public int DefaultTitlebarHeight() { return 32 * MacPlatform.cachedScale / 100; }
     public int DefaultCaptionButtonWidth() { return 46 * MacPlatform.cachedScale / 100; }
@@ -426,9 +451,31 @@ public partial class MacPlatform {
     public bool SweepLayered() { return false; }
     public bool ClipboardSet(string text) { return NativeClipboard.SetText(text != null ? text : ""); }
     public string ClipboardGet() { return NativeClipboard.GetText(); }
-    public void ImeSetCaret(int x, int y) { }
-    public void ImeSetOpen(bool on) { }
-    public string ImeComposing() { return ""; }
+    // 光标位置（客户区物理像素，y 为光标底边）；位置变化时让输入上下文重新查询 firstRectForCharacterRange:。
+    public void ImeSetCaret(int x, int y) {
+        if (x == MacPlatform.imeCaretX && y == MacPlatform.imeCaretY) { return; }
+        MacPlatform.imeCaretX = x;
+        MacPlatform.imeCaretY = y;
+        if (MacPlatform.imeMarked.Length > 0 && MacPlatform.nsApp != (nint)0) {
+            nint key = MacPlatform.ObjcSend(MacPlatform.nsApp, "keyWindow");
+            nint ic = MacPlatform.ObjcSend(MacPlatform.ObjcSend(key, "firstResponder"), "inputContext");
+            if (ic != (nint)0) { MacPlatform.ObjcSend(ic, "invalidateCharacterCoordinates"); }
+        }
+    }
+
+    // 关闭时按键不经输入法、直接送字符，并丢弃进行中的组字。
+    public void ImeSetOpen(bool on) {
+        if (MacPlatform.imeOpen == on) { return; }
+        MacPlatform.imeOpen = on;
+        if (!on && MacPlatform.imeMarked.Length > 0 && MacPlatform.nsApp != (nint)0) {
+            nint key = MacPlatform.ObjcSend(MacPlatform.nsApp, "keyWindow");
+            nint ic = MacPlatform.ObjcSend(MacPlatform.ObjcSend(key, "firstResponder"), "inputContext");
+            if (ic != (nint)0) { MacPlatform.ObjcSend(ic, "discardMarkedText"); }
+            MacPlatform.imeMarked = "";
+        }
+    }
+
+    public string ImeComposing() { return MacPlatform.imeMarked; }
     public int[] AppIconPixels() { return null; }
     public int AppIconSide() { return 0; }
     public override bool SupportsDynamicDpiSync() { return true; }

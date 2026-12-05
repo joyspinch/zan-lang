@@ -1,0 +1,352 @@
+#if MACOS
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Gui;
+using Gui.Backend;
+using Gui.Platform.Abstractions;
+
+namespace Gui.Platform.MacOS;
+
+// macOS 上屏、局部上屏、vsync 显示链路、毛玻璃与圆角。
+//   GPU：AppleGlContext 把表面 FBO 直接 blit 进 IOSurface 纹理，图层引用该 IOSurface（零回读）。
+//   CPU：像素按损伤矩形写进双缓冲 IOSurface，图层直接引用；IOSurface 不可用（或 ZAN_MAC_PRESENT=cgimage）时回退 CGImage。
+public partial class MacPlatform {
+    private static int presentMode = -1; // 0 = IOSurface，1 = CGImage 回退
+    private static nint cachedColorSpace = (nint)0;
+    private static int[] rectScratch = new int[64];
+
+    internal static bool UseIoSurfacePresent() {
+        if (MacPlatform.presentMode < 0) {
+            string env = Environment.GetEnvironmentVariable("ZAN_MAC_PRESENT");
+            bool forceCg = env != null && env.ToLower() == "cgimage";
+            MacPlatform.presentMode = (!forceCg && MacIoSurface.Available()) ? 0 : 1;
+        }
+        return MacPlatform.presentMode == 0;
+    }
+
+    // 可供 GPU 直接上屏的窗口：平台层已登记且未强制 CGImage 回退。
+    internal static bool CanPresentGpu(nint hwnd) {
+        return MacPlatform.FindWin(hwnd) != null && MacPlatform.UseIoSurfacePresent();
+    }
+
+    private static nint CaTransactionClass() { return MacPlatform.MacClass("CATransaction"); }
+
+    // 专用呈现子图层（位于内容视图图层内、毛玻璃视图之上）；几何与比例只在变化时更新，且关闭隐式动画。
+    private static nint EnsurePresentLayer(MacWinRecord rec) {
+        if (rec.PresentLayer != (nint)0) { return rec.PresentLayer; }
+        nint root = MacPlatform.ObjcSend(rec.ContentView, "layer");
+        if (root == (nint)0) { return (nint)0; }
+        nint layer = MacPlatform.ObjcSend(MacPlatform.ObjcSend(MacPlatform.MacClass("CALayer"), "alloc"), "init");
+        if (layer == (nint)0) { return (nint)0; }
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, layer, MacPlatform.MacSel("setZPosition:"), 10.0);
+        MacPlatform.ObjcSend1(root, "addSublayer:", layer);
+        rec.PresentLayer = layer;
+        rec.LayerW = 0;
+        rec.LayerH = 0;
+        rec.LayerScale = 0;
+        rec.LayerFlip = -1;
+        return layer;
+    }
+
+    private static void SetLayerContents(MacWinRecord rec, nint contents, bool flip) {
+        nint layer = MacPlatform.EnsurePresentLayer(rec);
+        if (layer == (nint)0) { return; }
+        nint tx = MacPlatform.CaTransactionClass();
+        MacPlatform.ObjcSend(tx, "begin");
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, tx, MacPlatform.MacSel("setDisableActions:"), 1);
+        int scale = rec.Scale > 0 ? rec.Scale : 100;
+        if (rec.LayerW != rec.Width || rec.LayerH != rec.Height || rec.LayerScale != scale) {
+            double wPt = MacPlatform.PixelsToPoints(rec.Width, scale);
+            double hPt = MacPlatform.PixelsToPoints(rec.Height, scale);
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, layer, MacPlatform.MacSel("setBounds:"), 0.0, 0.0, wPt, hPt);
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, layer, MacPlatform.MacSel("setPosition:"), wPt * 0.5, hPt * 0.5);
+            // 表面是物理像素位图；contentsScale 把像素映射到点，Retina 上不再二次拉伸发糊。
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, layer, MacPlatform.MacSel("setContentsScale:"), (double)scale / 100.0);
+            rec.LayerW = rec.Width;
+            rec.LayerH = rec.Height;
+            rec.LayerScale = scale;
+        }
+        int wantFlip = flip ? 1 : 0;
+        if (rec.LayerFlip != wantFlip) {
+            // GL 帧缓冲行序自下而上，IOSurface 作为图层内容按自上而下显示：GPU 路径绕中心竖直翻转。
+            nint num = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, MacPlatform.MacClass("NSNumber"), MacPlatform.MacSel("numberWithDouble:"), flip ? -1.0 : 1.0);
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, layer, MacPlatform.MacSel("setValue:forKeyPath:"), num, MacPlatform.MacNsString("transform.scale.y"));
+            rec.LayerFlip = wantFlip;
+        }
+        MacPlatform.ObjcSend1(layer, "setContents:", contents);
+        MacPlatform.ObjcSend(tx, "commit");
+    }
+
+    // AppleGlContext.PresentEnd：GL 已把帧写入 IOSurface，图层改引用之。CPU 双缓冲随之作废（下两帧整帧写）。
+    internal static void ShowGpuSurface(nint hwnd, nint surf) {
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec == null || surf == (nint)0) { return; }
+        nint pool = MacPlatform.AutoreleasePush();
+        MacPlatform.SetLayerContents(rec, surf, true);
+        MacPlatform.AutoreleasePop(pool);
+        rec.CpuFullFrames = 2;
+        rec.DirtyRects.Clear();
+        rec.DirtyFull = false;
+    }
+
+    public void Present(nint hwnd, int surfaceId) {
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0 || surfaceId <= 0) { return; }
+        ISurfaceHostBridge bridge = SurfaceBridgeRegistry.Current;
+        if (bridge == null) { return; }
+        if (bridge.TryPresentGpu(surfaceId, hwnd)) { return; }
+
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec == null || rec.ContentView == (nint)0) { return; }
+        nint pixels = bridge.GetSurfacePixelsPtr(surfaceId);
+        int sw = bridge.SurfaceWidth(surfaceId);
+        int sh = bridge.SurfaceHeight(surfaceId);
+        if (pixels == (nint)0 || sw <= 0 || sh <= 0) { return; }
+        nint pool = MacPlatform.AutoreleasePush();
+        if (!MacPlatform.UseIoSurfacePresent() || !MacPlatform.PresentIoSurface(rec, pixels, sw, sh)) {
+            MacPlatform.PresentCgImage(rec, pixels, sw, sh);
+        }
+        MacPlatform.AutoreleasePop(pool);
+        rec.DirtyRects.Clear();
+        rec.DirtyFull = false;
+    }
+
+    // 双缓冲：后台表面上次写入在两帧前，需补写本帧与上一帧的损伤并集；任一帧整帧/未申报则整帧拷贝。
+    private static bool PresentIoSurface(MacWinRecord rec, nint pixels, int sw, int sh) {
+        if (rec.CpuSurf0 == (nint)0 || rec.CpuSurfW != sw || rec.CpuSurfH != sh) {
+            MacIoSurface.Release(rec.CpuSurf0);
+            MacIoSurface.Release(rec.CpuSurf1);
+            rec.CpuSurf0 = MacIoSurface.Create(sw, sh);
+            rec.CpuSurf1 = MacIoSurface.Create(sw, sh);
+            if (rec.CpuSurf0 == (nint)0 || rec.CpuSurf1 == (nint)0) {
+                MacIoSurface.Release(rec.CpuSurf0);
+                MacIoSurface.Release(rec.CpuSurf1);
+                rec.CpuSurf0 = (nint)0;
+                rec.CpuSurf1 = (nint)0;
+                return false;
+            }
+            rec.CpuSurfW = sw;
+            rec.CpuSurfH = sh;
+            rec.CpuIdx = 0;
+            rec.CpuFullFrames = 2;
+        }
+        bool thisFull = rec.DirtyFull || rec.DirtyRects.Count == 0;
+        bool full = thisFull || rec.PrevFull || rec.CpuFullFrames > 0;
+        rec.CpuIdx = 1 - rec.CpuIdx;
+        nint surf = rec.CpuIdx == 0 ? rec.CpuSurf0 : rec.CpuSurf1;
+        if (full) {
+            MacIoSurface.Upload(surf, pixels, sw * 4, sw, sh, null, 0);
+        } else {
+            int n = (rec.DirtyRects.Count + rec.PrevRects.Count) / 4;
+            if (MacPlatform.rectScratch.Length < n * 4) { MacPlatform.rectScratch = new int[n * 4]; }
+            int k = 0;
+            for (int i = 0; i < rec.DirtyRects.Count; i = i + 1) { MacPlatform.rectScratch[k] = rec.DirtyRects[i]; k = k + 1; }
+            for (int i = 0; i < rec.PrevRects.Count; i = i + 1) { MacPlatform.rectScratch[k] = rec.PrevRects[i]; k = k + 1; }
+            MacIoSurface.Upload(surf, pixels, sw * 4, sw, sh, MacPlatform.rectScratch, n);
+        }
+        if (rec.CpuFullFrames > 0) { rec.CpuFullFrames = rec.CpuFullFrames - 1; }
+        rec.PrevFull = thisFull;
+        rec.PrevRects.Clear();
+        if (!thisFull) {
+            for (int i = 0; i < rec.DirtyRects.Count; i = i + 1) { rec.PrevRects.Add(rec.DirtyRects[i]); }
+        }
+        rec.LastPartial = !full;
+        MacPlatform.SetLayerContents(rec, surf, false);
+        return true;
+    }
+
+    private static void PresentCgImage(MacWinRecord rec, nint pixels, int sw, int sh) {
+        if (MacPlatform.fnCfDataCreate == (nint)0 || MacPlatform.fnCgColorSpaceCreateDeviceRgb == (nint)0
+            || MacPlatform.fnCgDataProviderCreateWithCfData == (nint)0 || MacPlatform.fnCgImageCreate == (nint)0) {
+            return;
+        }
+        if (MacPlatform.cachedColorSpace == (nint)0) {
+            MacPlatform.cachedColorSpace = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnCgColorSpaceCreateDeviceRgb);
+        }
+        nint cs = MacPlatform.cachedColorSpace;
+        long byteCount = (long)sw * (long)sh * 4L;
+        nint cfData = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnCfDataCreate, (nint)0, pixels, byteCount);
+        if (cfData == (nint)0) { return; }
+        nint provider = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnCgDataProviderCreateWithCfData, cfData);
+        if (provider != (nint)0 && cs != (nint)0) {
+            // kCGBitmapByteOrder32Little (2 << 12) | kCGImageAlphaPremultipliedFirst (2) = 0x2002 (BGRA/ARGB32 little-endian)
+            nint cgImg = NativeMemory.InvokeWithCC<nint>(
+                "c", MacPlatform.fnCgImageCreate,
+                (long)sw, (long)sh, 8L, 32L, (long)(sw * 4), cs, 0x2002U, provider, (nint)0, 0, 0);
+            if (cgImg != (nint)0) {
+                MacPlatform.SetLayerContents(rec, cgImg, false);
+                if (MacPlatform.fnCgImageRelease != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnCgImageRelease, cgImg);
+                }
+            }
+        }
+        if (provider != (nint)0 && MacPlatform.fnCgDataProviderRelease != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnCgDataProviderRelease, provider);
+        }
+        MacPlatform.CfRelease(cfData);
+    }
+
+    public void PresentWithDpi(nint hwnd, int surfaceId, int fullFrameDpiRevision) {
+        this.Present(hwnd, surfaceId);
+    }
+
+    // 向下一次 Present 申报损伤矩形（物理像素）；超过 256 个按整帧处理。
+    public void PresentDirty(nint hwnd, int x, int y, int w, int h) {
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec == null || w <= 0 || h <= 0) { return; }
+        if (rec.DirtyRects.Count >= 1024) {
+            rec.DirtyFull = true;
+            return;
+        }
+        rec.DirtyRects.Add(x);
+        rec.DirtyRects.Add(y);
+        rec.DirtyRects.Add(w);
+        rec.DirtyRects.Add(h);
+    }
+
+    public void PresentFull(nint hwnd) {
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec != null) { rec.DirtyFull = true; }
+    }
+
+    // 诊断：上一次 CPU 上屏是否只写了损伤区域、当前图层内容。供回归用例核对。
+    internal static bool LastPresentWasPartial(nint hwnd) {
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        return rec != null && rec.LastPartial;
+    }
+
+    internal static nint PresentLayerOf(nint hwnd) {
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        return rec != null ? rec.PresentLayer : (nint)0;
+    }
+
+    private static void ReleasePresentResources(MacWinRecord rec) {
+        if (rec.DisplayLink != (nint)0) {
+            MacPlatform.ObjcSend(rec.DisplayLink, "invalidate");
+            MacPlatform.ObjcRelease(rec.DisplayLink);
+            rec.DisplayLink = (nint)0;
+        }
+        if (rec.PresentLayer != (nint)0) {
+            MacPlatform.ObjcSend1(rec.PresentLayer, "setContents:", (nint)0);
+            MacPlatform.ObjcSend(rec.PresentLayer, "removeFromSuperlayer");
+            MacPlatform.ObjcRelease(rec.PresentLayer);
+            rec.PresentLayer = (nint)0;
+        }
+        MacIoSurface.Release(rec.CpuSurf0);
+        MacIoSurface.Release(rec.CpuSurf1);
+        rec.CpuSurf0 = (nint)0;
+        rec.CpuSurf1 = (nint)0;
+    }
+
+    // ---- vsync：NSView 显示链路（macOS 14+，主线程 run loop 回调，跟随窗口所在屏幕刷新率） ----
+    public bool RequestDisplayFrame(nint hwnd) {
+        if (!MacPlatform.EnsureInit()) { return false; }
+        MacWinRecord rec = MacPlatform.FindWin(hwnd != (nint)0 ? hwnd : MacPlatform.primaryWin);
+        if (rec == null || rec.ContentView == (nint)0 || MacPlatform.delegateObj == (nint)0) { return false; }
+        if (rec.DisplayLink == (nint)0) {
+            if (!MacPlatform.ObjcResponds(rec.ContentView, "displayLinkWithTarget:selector:")) { return false; }
+            nint link = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, rec.ContentView,
+                MacPlatform.MacSel("displayLinkWithTarget:selector:"), MacPlatform.delegateObj, MacPlatform.MacSel("zanDisplayTick:"));
+            if (link == (nint)0) { return false; }
+            MacPlatform.ObjcRetain(link);
+            nint runLoop = MacPlatform.ObjcSend(MacPlatform.MacClass("NSRunLoop"), "mainRunLoop");
+            // 公共模式：AppKit 拖拽缩放的跟踪循环里也照常出帧。
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, link, MacPlatform.MacSel("addToRunLoop:forMode:"),
+                runLoop, MacPlatform.MacNsString("kCFRunLoopCommonModes"));
+            rec.DisplayLink = link;
+            rec.LinkPaused = false;
+        }
+        rec.FrameArmed = true;
+        rec.IdleTicks = 0;
+        if (rec.LinkPaused) {
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, rec.DisplayLink, MacPlatform.MacSel("setPaused:"), 0);
+            rec.LinkPaused = false;
+        }
+        return true;
+    }
+
+    public bool TakeDisplayFrame(nint hwnd) {
+        MacWinRecord rec = MacPlatform.FindWin(hwnd != (nint)0 ? hwnd : MacPlatform.primaryWin);
+        if (rec == null || !rec.FrameReady) { return false; }
+        rec.FrameReady = false;
+        return true;
+    }
+
+    // ---- 毛玻璃：内容视图最底层插 NSVisualEffectView（窗口后方模糊），呈现图层背景色作色调 ----
+    public void EnableGlass(nint hwnd, int tint) {
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec == null || rec.ContentView == (nint)0) { return; }
+        if (rec.GlassView == (nint)0) {
+            nint cls = MacPlatform.MacClass("NSVisualEffectView");
+            if (cls == (nint)0) { return; }
+            double wPt = MacPlatform.PixelsToPoints(rec.Width, rec.Scale);
+            double hPt = MacPlatform.PixelsToPoints(rec.Height, rec.Scale);
+            nint fx = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, MacPlatform.ObjcSend(cls, "alloc"),
+                MacPlatform.MacSel("initWithFrame:"), 0.0, 0.0, wPt, hPt);
+            if (fx == (nint)0) { return; }
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, fx, MacPlatform.MacSel("setAutoresizingMask:"), 18L); // 宽高随父视图
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, fx, MacPlatform.MacSel("setBlendingMode:"), 0L);     // behindWindow
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, fx, MacPlatform.MacSel("setMaterial:"), 21L);        // underWindowBackground
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, fx, MacPlatform.MacSel("setState:"), 1L);            // active
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, rec.ContentView, MacPlatform.MacSel("addSubview:positioned:relativeTo:"), fx, -1L, (nint)0);
+            MacPlatform.ObjcRelease(fx);
+            rec.GlassView = fx;
+        }
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setOpaque:"), 0);
+        nint clear = MacPlatform.ObjcSend(MacPlatform.MacClass("NSColor"), "clearColor");
+        MacPlatform.ObjcSend1(hwnd, "setBackgroundColor:", clear);
+        nint layer = MacPlatform.EnsurePresentLayer(rec);
+        nint fnColor = MacPlatform.cgLib != (nint)0 ? Interop.Symbol(MacPlatform.cgLib, "CGColorCreateSRGB") : (nint)0;
+        if (layer != (nint)0 && fnColor != (nint)0) {
+            double a = (double)((tint >> 24) & 255) / 255.0;
+            double r = (double)((tint >> 16) & 255) / 255.0;
+            double g = (double)((tint >> 8) & 255) / 255.0;
+            double b = (double)(tint & 255) / 255.0;
+            nint color = NativeMemory.InvokeWithCC<nint>("c", fnColor, r, g, b, a);
+            MacPlatform.ObjcSend1(layer, "setBackgroundColor:", color);
+            MacPlatform.CfRelease(color);
+        }
+    }
+
+    public void DisableGlass(nint hwnd) {
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec == null || rec.GlassView == (nint)0) { return; }
+        MacPlatform.ObjcSend(rec.GlassView, "removeFromSuperview");
+        rec.GlassView = (nint)0;
+        if (rec.PresentLayer != (nint)0) { MacPlatform.ObjcSend1(rec.PresentLayer, "setBackgroundColor:", (nint)0); }
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setOpaque:"), 1);
+        MacPlatform.ObjcSend1(hwnd, "setBackgroundColor:", MacPlatform.ObjcSend(MacPlatform.MacClass("NSColor"), "windowBackgroundColor"));
+    }
+
+    internal static bool GlassActive(nint hwnd) {
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        return rec != null && rec.GlassView != (nint)0;
+    }
+
+    // 圆角：有标题栏的窗口由系统圆角；无边框窗口以内容图层圆角裁剪并透明化窗口背景、重算阴影。
+    public void SetRoundCorners(nint hwnd, bool on) {
+        if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec == null || rec.ContentView == (nint)0) { return; }
+        long mask = NativeMemory.InvokeWithCC<long>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("styleMask"));
+        bool apply = on && (mask & 1L) == 0L;
+        nint root = MacPlatform.ObjcSend(rec.ContentView, "layer");
+        if (root == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, root, MacPlatform.MacSel("setCornerRadius:"), apply ? 10.0 : 0.0);
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, root, MacPlatform.MacSel("setMasksToBounds:"), apply ? 1 : 0);
+        rec.RoundCorners = apply;
+        if (apply) {
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setOpaque:"), 0);
+            MacPlatform.ObjcSend1(hwnd, "setBackgroundColor:", MacPlatform.ObjcSend(MacPlatform.MacClass("NSColor"), "clearColor"));
+        }
+        MacPlatform.ObjcSend(hwnd, "invalidateShadow");
+    }
+
+    internal static double ContentCornerRadius(nint hwnd) {
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec == null) { return 0.0; }
+        return NativeMemory.InvokeWithCC<double>("c", MacPlatform.fnObjcMsgSend, MacPlatform.ObjcSend(rec.ContentView, "layer"), MacPlatform.MacSel("cornerRadius"));
+    }
+}
+#endif
