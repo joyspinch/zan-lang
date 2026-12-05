@@ -3593,6 +3593,14 @@ add_test(NAME diag_unassigned_out_param
     "-DEXPECT_REGEX=out parameter .v. must be assigned before control leaves"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_unassigned_out_param PROPERTIES TIMEOUT 60)
+add_test(NAME diag_zanc2_unassigned_out_param
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/unassigned_out_param.zan
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_zanc2_unassigned_out_param${_exe_ext}
+    "-DEXPECT_REGEX=out parameter .v. must be assigned before control leaves"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
+set_tests_properties(diag_zanc2_unassigned_out_param PROPERTIES TIMEOUT 60)
 
 # Capturing a ref/out parameter is illegal in C#: the closure cannot extend a
 # caller-owned alias whose lifetime ends when the call returns.
@@ -4236,6 +4244,21 @@ add_test(NAME case_selfhost_parity_r7
     "-DEXTRA_FLAGS=-O1;--check-leaks;--arc-guard"
     -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
 set_tests_properties(case_selfhost_parity_r7 PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
+# object.Equals/GetHashCode vtable dispatch, duck foreach in generic classes, TryGetValue miss
+# default, out-param definite assignment, deconstruction onto existing targets, nullable
+# reference printing, `is <primitive>` on boxes, List range checks, generic field initializers.
+add_test(NAME case_selfhost_parity_r8
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/selfhost_parity_r8.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/selfhost_parity_r8.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/selfhost_parity_r8${_exe_ext}
+    "-DEXTRA_FLAGS=-O1;--check-leaks;--arc-guard"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_selfhost_parity_r8 PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
 # Native C++ exceptions crossing Zan frames (Itanium ABI targets): every [DllImport] call

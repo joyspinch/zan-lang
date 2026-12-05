@@ -33,6 +33,7 @@ public partial class TypeChecker {
     // Basic definite-assignment & nullability flow state for the active callable body.
     private List<int> trackedLocals;
     private Dictionary<int, bool> assignedLocals;
+    private List<int> curOutParams;
     private Dictionary<int, bool> nonNullLocals;
     private SourceMap sourceMap;
     private Dictionary<int, List<int>> nodeTupleElemTypes;
@@ -539,6 +540,8 @@ public partial class TypeChecker {
         this.nextLocalSlot = 0;
         this.curScope = new Scope(null, symId);
         this.ResetFlowState();
+        List<int> savedOuts = this.curOutParams;
+        this.curOutParams = this.CollectOutParams(symId);
 
         // Bind all formal parameters into method root scope.
         int pCount = this.Symbols.GetParamCount(symId);
@@ -548,7 +551,11 @@ public partial class TypeChecker {
             if (!this.curScope.Declare(ps.NameId, pid)) {
                 this.Diag.Error("S0102", "duplicate parameter '" + this.Interner.Get(ps.NameId) + "'", this.Arena.GetNode(ps.AstNodeId).Span);
             }
-            this.MarkAssigned(pid, true);
+            if ((ps.Flags & AstFlags.Out()) != 0) {
+                this.TrackLocal(pid, false);
+            } else {
+                this.MarkAssigned(pid, true);
+            }
             this.nextLocalSlot = this.nextLocalSlot + 1;
 
             // Check optional default parameter expression.
@@ -570,12 +577,14 @@ public partial class TypeChecker {
             AstNode body = this.Arena.GetNode(bodyNodeId);
             if (body.Kind == AstKind.Block) {
                 bool defRet = this.CheckBlock(bodyNodeId, false);
+                if (!defRet) { this.CheckOutParamsAssigned(body.Span); }
                 if (retTypeId != this.Types.TypeVoid && !this.Types.IsError(retTypeId) && !defRet) {
                     Symbol ms = this.Symbols.GetSymbol(symId);
                     this.Diag.Warning("S0100", "not all code paths return a value in '" + this.Interner.Get(ms.NameId) + "'", body.Span);
                 }
             } else {
                 int exprType = this.CheckExpr(bodyNodeId, retTypeId);
+                this.CheckOutParamsAssigned(body.Span);
                 if (retTypeId != this.Types.TypeVoid && !this.IsAssignableExpr(retTypeId, bodyNodeId, exprType)) {
                     this.Diag.Error(
                         "S0111",
@@ -594,6 +603,7 @@ public partial class TypeChecker {
         this.curIsStatic = savedStatic;
         this.loopDepth = savedLoop;
         this.switchDepth = savedSwitch;
+        this.curOutParams = savedOuts;
     }
 
     private void ConsiderEntryPoint(int symId, Symbol ms) {
@@ -634,6 +644,50 @@ public partial class TypeChecker {
         this.assignedLocals[symId] = isAssigned;
     }
 
+    private bool IsFlowTrackedKind(int symId) {
+        SymbolKind k = this.Symbols.GetSymbol(symId).Kind;
+        return k == SymbolKind.Local || k == SymbolKind.Param;
+    }
+
+    // `out` parameters of the callable being checked start unassigned and must be definitely
+    // assigned at every `return` and at a reachable end of the body (C# CS0177).
+    private List<int> CollectOutParams(int symId) {
+        List<int> outs = null;
+        int pCount = this.Symbols.GetParamCount(symId);
+        for (int i = 0; i < pCount; i = i + 1) {
+            int pid = this.Symbols.GetParam(symId, i);
+            if ((this.Symbols.GetSymbol(pid).Flags & AstFlags.Out()) == 0) { continue; }
+            if (outs == null) { outs = new List<int>(); }
+            outs.Add(pid);
+        }
+        return outs;
+    }
+
+    private void CheckOutParamsAssigned(SourceSpan span) {
+        if (this.curOutParams == null) { return; }
+        for (int i = 0; i < this.curOutParams.Count; i = i + 1) {
+            int pid = this.curOutParams[i];
+            if (!this.IsDefinitelyAssigned(pid)) {
+                this.Diag.Error("S0130", "the out parameter '" + this.Interner.Get(this.Symbols.GetSymbol(pid).NameId) +
+                    "' must be assigned before control leaves the method", span);
+            }
+        }
+    }
+
+    private void MarkTupleTargetsAssigned(int tupleNodeId) {
+        AstNode t = this.Arena.GetNode(tupleNodeId);
+        for (int i = 0; i < t.ListLen; i = i + 1) {
+            int el = this.Arena.GetChild(tupleNodeId, i);
+            AstNode en = this.Arena.GetNode(el);
+            if (en.Kind == AstKind.TupleExpr) {
+                this.MarkTupleTargetsAssigned(el);
+            } else if (en.Kind == AstKind.Ident && this.curScope != null) {
+                int sym = this.curScope.LookupChain(en.NameId);
+                if (sym > 0 && this.IsFlowTrackedKind(sym)) { this.MarkAssigned(sym, true); }
+            }
+        }
+    }
+
     private void MarkAssigned(int symId, bool isAssigned) {
         this.assignedLocals[symId] = isAssigned;
     }
@@ -659,6 +713,16 @@ public partial class TypeChecker {
         for (int i = 0; i < limit; i = i + 1) {
             this.assignedLocals[this.trackedLocals[i]] = snap[i];
         }
+    }
+
+    // Pointwise AND of two flow snapshots (null = unreachable, the identity element).
+    private List<bool> AndAssigned(List<bool> a, List<bool> b) {
+        if (a == null) { return b; }
+        if (b == null) { return a; }
+        List<bool> r = new List<bool>();
+        int limit = a.Count < b.Count ? a.Count : b.Count;
+        for (int i = 0; i < limit; i = i + 1) { r.Add(a[i] && b[i]); }
+        return r;
     }
 
     private void IntersectAssigned(List<bool> branchA, List<bool> branchB) {
@@ -807,20 +871,23 @@ public partial class TypeChecker {
         this.curScope = new Scope(savedScope, symId);
         this.loopDepth = 0;
         this.switchDepth = 0;
+        List<int> savedLocalOuts = this.curOutParams;
+        this.curOutParams = this.CollectOutParams(symId);
 
         int pCount = this.Symbols.GetParamCount(symId);
         for (int i = 0; i < pCount; i = i + 1) {
             int pid = this.Symbols.GetParam(symId, i);
             Symbol ps = this.Symbols.GetSymbol(pid);
             if (ps.NameId > 0) { this.curScope.Declare(ps.NameId, pid); }
-            this.TrackLocal(pid, true);
+            this.TrackLocal(pid, (ps.Flags & AstFlags.Out()) == 0);
         }
 
         AstNode body = this.Arena.GetNode(mn.B);
         if (body.Kind == AstKind.Block) {
-            this.CheckBlock(mn.B, false);
+            if (!this.CheckBlock(mn.B, false)) { this.CheckOutParamsAssigned(body.Span); }
         } else {
             this.CheckExpr(mn.B, effectiveRet);
+            this.CheckOutParamsAssigned(body.Span);
         }
 
         this.curMethodSymId = savedMeth;
@@ -829,6 +896,7 @@ public partial class TypeChecker {
         this.curScope = savedScope;
         this.loopDepth = savedLoop;
         this.switchDepth = savedSwitch;
+        this.curOutParams = savedLocalOuts;
     }
 
     private bool CheckStmt(int nodeId) {
@@ -861,6 +929,7 @@ public partial class TypeChecker {
                 return this.CheckSwitchStmt(nodeId);
             case AstKind.ReturnStmt:
                 this.CheckReturnStmt(nodeId);
+                this.CheckOutParamsAssigned(n.Span);
                 return true;
             case AstKind.BreakStmt:
                 if (this.loopDepth <= 0 && this.switchDepth <= 0) {
@@ -1170,23 +1239,37 @@ public partial class TypeChecker {
             if (getEnum > 0) {
                 SemaType fti = this.Types.GetType(this.Symbols.GetSymbol(getEnum).TypeId);
                 if (fti.Kind == TypeKind.Func) {
-                    int enumType = fti.ElemTypeId;
+                    // Duck-typed enumerators are usually generic (`En<T> GetEnumerator()` returning
+                    // `T Current`): substitute the iterable's type arguments into the enumerator
+                    // type, then the enumerator's into Current — inside a generic class `this`
+                    // iterates `En<Bag.T>`, whose Current must read as Bag.T, not En.T.
+                    int enumType = this.SubstOwnerTypeArgs(fti.ElemTypeId, symId, iterTypeId);
                     int enumSym = this.Types.GetType(enumType).SymId;
                     if (enumSym > 0) {
                         int curMem = this.Symbols.LookupMember(enumSym, this.symCurrent);
                         if (curMem > 0) {
                             Symbol curS = this.Symbols.GetSymbol(curMem);
                             SemaType curTi = this.Types.GetType(curS.TypeId);
-                            if (curS.Kind == SymbolKind.Method && curTi.Kind == TypeKind.Func) {
-                                return curTi.ElemTypeId;
-                            }
-                            return curS.TypeId;
+                            int curType = curS.Kind == SymbolKind.Method && curTi.Kind == TypeKind.Func
+                                ? curTi.ElemTypeId : curS.TypeId;
+                            return this.SubstOwnerTypeArgs(curType, curS.ParentSymId > 0 ? curS.ParentSymId : enumSym, enumType);
                         }
                     }
                 }
             }
         }
         return this.Types.TypeObject;
+    }
+
+    // Member type declared on `ownerSym` seen through `viewType` (a GenericInst of it): replace the
+    // owner's type parameters with the view's type arguments.
+    private int SubstOwnerTypeArgs(int memberType, int ownerSym, int viewType) {
+        if (memberType <= 0 || ownerSym <= 0 || viewType <= 0) { return memberType; }
+        if (this.Types.GetType(viewType).Kind != TypeKind.GenericInst) { return memberType; }
+        List<int> tps = this.Symbols.GetTypeParamList(ownerSym);
+        List<int> args = this.Types.GetTypeArgs(viewType);
+        if (tps == null || args == null || tps.Count == 0 || tps.Count != args.Count) { return memberType; }
+        return this.Types.SubstituteType(memberType, tps, args);
     }
 
     private bool CheckSwitchStmt(int nodeId) {
@@ -1196,6 +1279,7 @@ public partial class TypeChecker {
         bool hasDefault = false;
         bool allCasesReturn = true;
         List<bool> before = this.SnapshotAssigned();
+        List<bool> exitState = null;
 
         this.switchDepth = this.switchDepth + 1;
         for (int i = 0; i < n.ListLen; i = i + 1) {
@@ -1227,10 +1311,16 @@ public partial class TypeChecker {
                 }
             }
             this.curScope = saved;
-            if (!caseReturns) { allCasesReturn = false; }
+            if (!caseReturns) {
+                allCasesReturn = false;
+                exitState = this.AndAssigned(exitState, this.SnapshotAssigned());
+            }
         }
         this.switchDepth = this.switchDepth - 1;
+        // With a default section, a variable is assigned after the switch when every section that
+        // completes normally assigned it; without one, control can skip all sections.
         this.RestoreAssigned(before);
+        if (hasDefault && exitState != null) { this.RestoreAssigned(exitState); }
         return hasDefault && allCasesReturn && n.ListLen > 0;
     }
 
@@ -1268,6 +1358,7 @@ public partial class TypeChecker {
         List<bool> before = this.SnapshotAssigned();
         bool tryRet = this.CheckStmt(n.A);
         bool allCatchesRet = true;
+        List<bool> exitState = tryRet ? null : this.SnapshotAssigned();
 
         for (int i = 0; i < n.ListLen; i = i + 1) {
             int ccId = this.Arena.GetChild(nodeId, i);
@@ -1296,14 +1387,27 @@ public partial class TypeChecker {
                     this.Diag.Error("S0112", "catch 'when' filter must have type 'bool'", this.Arena.GetNode(cc.B).Span);
                 }
             }
-            if (!this.CheckStmt(cc.C)) { allCatchesRet = false; }
+            if (!this.CheckStmt(cc.C)) {
+                allCatchesRet = false;
+                exitState = this.AndAssigned(exitState, this.SnapshotAssigned());
+            }
             this.curScope = saved;
         }
 
+        // After the statement: assigned at the end of the try block and of every catch that
+        // completes normally, or assigned by the finally block.
         bool finRet = false;
         if (n.B >= 0) {
             this.RestoreAssigned(before);
             finRet = this.CheckStmt(n.B);
+            List<bool> finState = this.SnapshotAssigned();
+            if (exitState != null) {
+                int limit = exitState.Count < finState.Count ? exitState.Count : finState.Count;
+                for (int i = 0; i < limit; i = i + 1) { finState[i] = finState[i] || exitState[i]; }
+                this.RestoreAssigned(finState);
+            }
+        } else {
+            this.RestoreAssigned(exitState != null ? exitState : before);
         }
         return finRet || (tryRet && (n.ListLen == 0 || allCatchesRet));
     }
@@ -1472,7 +1576,7 @@ public partial class TypeChecker {
                 // Passing `out x` initializes x; mark assigned BEFORE checking operand to avoid false S0201!
                 if (isOut && n.A >= 0 && this.Arena.GetNode(n.A).Kind == AstKind.Ident && this.curScope != null) {
                     int preSym = this.curScope.LookupChain(this.Arena.GetNode(n.A).NameId);
-                    if (preSym > 0 && this.Symbols.GetSymbol(preSym).Kind == SymbolKind.Local) {
+                    if (preSym > 0 && this.IsFlowTrackedKind(preSym)) {
                         this.MarkAssigned(preSym, true);
                     }
                 }
@@ -2646,13 +2750,17 @@ public partial class TypeChecker {
         if (n.Op == TokenKind.Eq && n.A >= 0 && this.Arena.GetNode(n.A).Kind == AstKind.Ident && this.curScope != null) {
             int preSym = this.curScope.LookupChain(this.Arena.GetNode(n.A).NameId);
             if (preSym > 0) {
-                if (this.Symbols.GetSymbol(preSym).Kind == SymbolKind.Local) {
+                if (this.IsFlowTrackedKind(preSym)) {
                     this.MarkAssigned(preSym, true);
                 }
                 this.nonNullLocals[preSym] = false;
             }
         }
 
+        // Deconstruction `(a, b) = ...` assigns every identifier element.
+        if (n.Op == TokenKind.Eq && n.A >= 0 && this.Arena.GetNode(n.A).Kind == AstKind.TupleExpr) {
+            this.MarkTupleTargetsAssigned(n.A);
+        }
         int lhsType = this.Types.UnwrapRef(this.CheckExpr(n.A, this.Types.TypeError));
         this.CheckSpanIndexWriteGuard(n.A, n.Span);
         int rhsExpected = n.Op == TokenKind.Eq ? lhsType : this.InferCompoundAssignRhsExpectedType(n.Op, lhsType);
@@ -2991,6 +3099,8 @@ public partial class TypeChecker {
         bool savedAsync = this.curIsAsync;
         int savedLoop = this.loopDepth;
         int savedSwitch = this.switchDepth;
+        List<int> savedLambdaOuts = this.curOutParams;
+        this.curOutParams = null;
 
         this.curScope = new Scope(savedScope, this.curMethodSymId);
         this.curIsAsync = (n.Flags & AstFlags.Async()) != 0;
@@ -3033,6 +3143,7 @@ public partial class TypeChecker {
                 this.curIsAsync = savedAsync;
                 this.loopDepth = savedLoop;
                 this.switchDepth = savedSwitch;
+                this.curOutParams = savedLambdaOuts;
                 return paramTypes[0];
             }
         }
@@ -3060,6 +3171,7 @@ public partial class TypeChecker {
         this.curIsAsync = savedAsync;
         this.loopDepth = savedLoop;
         this.switchDepth = savedSwitch;
+        this.curOutParams = savedLambdaOuts;
 
         if (isAsyncLambda && this.Types.GetType(inferredRet).Kind != TypeKind.Task) {
             inferredRet = this.Types.MakeTask(inferredRet);

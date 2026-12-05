@@ -755,3 +755,40 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
 - 不改：`string_scan_fastpaths` 中 zanc2 抛 OverflowException/FormatException（prelude 正确语义），
   Stage0 抛裸 Exception——这是 Stage0 的偏差，不照抄。
 - `case_selfhost_parity_r7`（leakcheck/arc-guard，Stage0 同输出）守住。
+
+## 第 8 轮：object 方法族分派、泛型上下文、out 参数确定赋值、解构赋值、List 边界
+
+- **`object.Equals/GetHashCode` 要走覆写**：vtable 头只有 `tostring_fn`(+32)，`object x;
+  x.Equals(y)` 落到引用相等。现布局 `[+48] equals_fn` `[+56] hash_fn`，虚方法表移到 **+64**
+  （`VMethodTableOffset`；运行时只读 +0..+40，CoreEh 读 +40 类型名）。`FindClassObjectOverride`
+  沿基类链取最派生覆写，形状由 `MirGenericSpec.IsObjectOverrideShape` 判（Equals：1 个引用形参
+  返回 bool；GetHashCode：无参返回 int）；泛型 spec 在 `EnsureGenericSpecVirtualImpls` 记
+  `EqualsFuncId/HashFuncId`，MirPrunePass 保活。调用经内部助手 `zan_rt_object_equals/hash`：
+  字符串按内容、槽非空调覆写、否则引用相等/指针混排；调用后要 `EmitPostCallEhCheck`。
+  结构体箱槽位留空。
+- **鸭子 foreach 的元素类型要过两次代换**：`foreach (var x in this)` 在 `Bag<T>` 里，
+  `GetEnumerator()` 返回 `En<Bag.T>`，`Current` 声明为 `En.T`——不代换就落成未绑定类型形参，
+  `x == item` 比错。`SubstOwnerTypeArgs`：先用可迭代对象的类型实参代换枚举器类型，再用
+  枚举器的类型实参代换 Current。
+- **生成在 new 点的字段初始化器要切到宿主泛型上下文**：`EmitInstanceFieldInitializersOnTarget`
+  在调用者函数里 LowerExpr，`List<T> l = new List<T>()` 分配出模板 `List<Bag.T>`——该站点
+  无析构表项，对象释放时内部数组泄漏。降级期间临时换 `curTpSyms/curTpArgs/curOwner*`。
+- **out 参数确定赋值（S0130，Stage0 E2099）**：out 形参入口 `TrackLocal(pid,false)`，每个
+  `return` 后、可达的体末尾检查；lambda 清空 `curOutParams`，局部函数用自己的。赋值标记要
+  覆盖 Param（`IsFlowTrackedKind`）、解构目标（`MarkTupleTargetsAssigned`）。为不误报补了
+  流合并：switch 有 default 时取各正常结束 section 的交；try 取 try 末与各正常结束 catch 的交，
+  再并上 finally。
+- **解构赋值到已有目标**：`(a, b) = rhs` 解析成 TupleExpr（`var (a,b)` 才是 NodeList），
+  降级只认 NodeList，写入全部丢失（Stage0 直接报 E3007 不支持）。现两者都走
+  `LowerTupleDeconAssign`，先建 rhs 元组再逐个 StoreToLValue，swap 正确。
+  **已知缺口**：元组是无类型堆对象（`new_obj object` RawByteOffset），释放时不 release ARC
+  元素——`var t = (s1, s2)` 就泄漏两个串，需要按元组形状建析构表，单独处理。
+- **`Dict.TryGetValue` 未命中要把 out 置 default**（prelude 原来不写）。
+- **`Console.WriteLine(string?)`**：可空引用与引用同表示，codegen 按元素类型走；原来落进
+  整数分支打印指针值。
+- **`o is int` 读箱子的分配站点标签**：原实现对任意非空对象返回 true。`zan_rt_is_box_prim`：
+  非空、非字符串、头部 `(tw & 0xFFFFFF) == GetBoxPrimitiveSiteId(kind)`。
+- **prelude `List` 按 Count 检查边界**：索引器只靠数组按容量检查（越过 Count 读到陈旧值），
+  `RemoveAt/RemoveRange` 越界静默返回、`Insert` 越界写坏。现统一抛 IndexOutOfRangeException
+  （Stage0 契约；C# 为 ArgumentOutOfRange）。
+- `case_selfhost_parity_r8`（leakcheck/arc-guard）与 `diag_zanc2_unassigned_out_param` 守住。

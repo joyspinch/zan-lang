@@ -1205,6 +1205,21 @@ public partial class MirLowerer {
             : null;
         List<int> tpSyms = ownerGenericTypeId > 0 ? this.Sema.Symbols.GetTypeParamList(ownerTypeSymId) : null;
         List<int> tpArgs = ownerGenericTypeId > 0 ? this.Sema.Types.GetTypeArgs(ownerGenericTypeId) : null;
+        // Initializers inlined at a `new Bag<int>()` site are lowered in the owner's generic
+        // context: `List<T> l = new List<T>()` must allocate List<int>, not the template List<T>
+        // (whose objects have no destructor entry and leak their contents).
+        List<int> savedTpSyms = this.curTpSyms;
+        List<int> savedTpArgs = this.curTpArgs;
+        int savedOwnerGen = this.curOwnerGenericTypeId;
+        int savedOwnerSym = this.curOwnerTypeSymId;
+        bool switchCtx = ownerGenericTypeId > 0 && tpSyms != null && tpArgs != null &&
+                         (ownerGenericTypeId != this.curOwnerGenericTypeId || ownerTypeSymId != this.curOwnerTypeSymId);
+        if (switchCtx) {
+            this.curTpSyms = tpSyms;
+            this.curTpArgs = tpArgs;
+            this.curOwnerGenericTypeId = ownerGenericTypeId;
+            this.curOwnerTypeSymId = ownerTypeSymId;
+        }
         int mCount = this.Sema.Symbols.GetMemberCount(ownerTypeSymId);
         for (int i = 0; i < mCount; i = i + 1) {
             int mid = this.Sema.Symbols.GetMember(ownerTypeSymId, i);
@@ -1243,6 +1258,12 @@ public partial class MirLowerer {
             if (flushTemps) {
                 this.FlushStmtTemps(fallbackSpan);
             }
+        }
+        if (switchCtx) {
+            this.curTpSyms = savedTpSyms;
+            this.curTpArgs = savedTpArgs;
+            this.curOwnerGenericTypeId = savedOwnerGen;
+            this.curOwnerTypeSymId = savedOwnerSym;
         }
     }
 
@@ -1957,6 +1978,8 @@ public partial class MirLowerer {
         if (spec == null || spec.TemplateSymId <= 0) { return; }
         int symToString = this.Interner != null ? this.Interner.Intern("ToString") : -1;
         int symObj = this.Interner != null ? this.Sema.Symbols.LookupFullName(this.Interner.Intern("System.Object")) : 0;
+        int symEquals = this.Interner != null ? this.Interner.Intern("Equals") : -1;
+        int symHash = this.Interner != null ? this.Interner.Intern("GetHashCode") : -1;
 
         // Collect class hierarchy from derived up to root, then iterate root -> derived so overrides win.
         List<int> chain = new List<int>();
@@ -1985,7 +2008,10 @@ public partial class MirLowerer {
                 bool isVirtualSlot = !spec.IsStruct && ms.SlotIndex >= 0;
                 bool isToString = symToString > 0 && ms.NameId == symToString &&
                                   this.Sema.Symbols.GetParamCount(mid) == 0 && cid != symObj;
-                if (!isVirtualSlot && !isToString) { continue; }
+                int pc = this.Sema.Symbols.GetParamCount(mid);
+                bool isEquals = !spec.IsStruct && symEquals > 0 && ms.NameId == symEquals && pc == 1 && cid != symObj;
+                bool isHash = !spec.IsStruct && symHash > 0 && ms.NameId == symHash && pc == 0 && cid != symObj;
+                if (!isVirtualSlot && !isToString && !isEquals && !isHash) { continue; }
 
                 int implFid = -1;
                 if (isGenericOwner) {
@@ -2001,6 +2027,11 @@ public partial class MirLowerer {
                     }
                     if (isToString) {
                         spec.ToStringFuncId = implFid;
+                    }
+                    if ((isEquals || isHash) && implFid < this.module.Funcs.Count &&
+                        MirGenericSpec.IsObjectOverrideShape(this.Sema.Symbols, this.Sema.Types, mid,
+                            this.module.Funcs[implFid].ReturnTypeId, pc)) {
+                        if (isEquals) { spec.EqualsFuncId = implFid; } else { spec.HashFuncId = implFid; }
                     }
                 }
             }
@@ -2550,7 +2581,7 @@ public partial class MirLowerer {
             int elemLoc = this.AllocTemp(elemType, tn.Span);
             this.Emit(MirInst.MakeGetField(elemLoc, elemType, srcTupleLocal, 0, off, MirInstFlags.RawByteOffset(), tn.Span));
 
-            if (tn.Kind == AstKind.NodeList) {
+            if (tn.Kind == AstKind.NodeList || tn.Kind == AstKind.TupleExpr) {
                 this.LowerTupleDeconTargetList(tId, elemLoc, null, tn.Span);
             } else {
                 int symId = this.Sema.GetNodeSymbol(tId);

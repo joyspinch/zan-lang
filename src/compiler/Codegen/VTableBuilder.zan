@@ -18,9 +18,11 @@ namespace Zan.Compiler.Codegen;
 //   [+24]  ptr iface_table_ptr  (pointer to [iface_count x { i64 iface_id, ptr itable_ptr }])
 //   [+32]  ptr tostring_fn      (class/spec ToString() override pointer, or null if using default type name)
 //   [+40]  ptr type_name_str    (constant Zan string literal pointer for type display name)
-//   [+48+] [N x ptr] vmethods   (virtual method function pointers indexed by SlotIndex)
+//   [+48]  ptr equals_fn        (class Equals(object) override, or null = reference equality)
+//   [+56]  ptr hash_fn          (class GetHashCode() override, or null = identity hash)
+//   [+64+] [N x ptr] vmethods   (virtual method function pointers indexed by SlotIndex)
 public class VTableBuilder {
-    private const ulong VMethodTableOffset = 48UL;
+    private const ulong VMethodTableOffset = 64UL;
     public const int BoxPrimSiteIdBase = 0x00300000;
     public const int BoxPrimBool = 1;
     public const int BoxPrimI8 = 2;
@@ -97,8 +99,16 @@ public class VTableBuilder {
     private nint fnIsArrayTy;
     private nint fnObjectToString;
     private nint fnObjectToStringTy;
+    private nint fnIsBoxPrim;
+    private nint fnIsBoxPrimTy;
+    private nint fnObjectEquals;
+    private nint fnObjectEqualsTy;
+    private nint fnObjectHash;
+    private nint fnObjectHashTy;
     private int symSystemObject;
     private int symToString;
+    private int symEquals;
+    private int symGetHashCode;
 
     public VTableBuilder(
         LlvmContext ctx,
@@ -142,6 +152,14 @@ public class VTableBuilder {
         this.fnIsArrayTy = 0;
         this.fnObjectToString = 0;
         this.fnObjectToStringTy = 0;
+        this.fnIsBoxPrim = 0;
+        this.fnIsBoxPrimTy = 0;
+        this.fnObjectEquals = 0;
+        this.fnObjectEqualsTy = 0;
+        this.fnObjectHash = 0;
+        this.fnObjectHashTy = 0;
+        this.symEquals = -1;
+        this.symGetHashCode = -1;
         this.symSystemObject = 0;
         this.symToString = -1;
     }
@@ -153,6 +171,8 @@ public class VTableBuilder {
         if (this.mir.Interner != null) {
             this.symSystemObject = this.mir.Symbols.LookupFullName(this.mir.Interner.Intern("System.Object"));
             this.symToString = this.mir.Interner.Intern("ToString");
+            this.symEquals = this.mir.Interner.Intern("Equals");
+            this.symGetHashCode = this.mir.Interner.Intern("GetHashCode");
         }
 
         // Phase 1: Declare all class, struct (for boxing RTTI/interfaces), & generic-spec VTable globals.
@@ -210,7 +230,35 @@ public class VTableBuilder {
         this.EmitHelperFunctions(builder);
         this.EmitIsStringHelper(builder);
         this.EmitIsArrayHelper(builder);
+        this.EmitIsBoxPrimHelper(builder);
         this.EmitObjectToStringHelper(builder, rt);
+        if (rt != null) {
+            this.EmitObjectEqualsHelper(builder, rt);
+            this.EmitObjectHashHelper(builder, rt);
+        }
+    }
+
+    // object.Equals(rhs) with runtime dispatch: string content equality, else the class's
+    // Equals(object) override from vtable [+48], else reference equality. Returns i8.
+    public nint EmitCallObjectEquals(LlvmBuilder builder, nint objPtr, nint rhsPtr) {
+        if (this.fnObjectEquals == 0) {
+            return builder.BuildZExt(builder.BuildICmp(LlvmIntPredicate.Eq, objPtr, rhsPtr, "obj.peq"), this.ctx.Int8Type(), "obj.peq8");
+        }
+        nint[] args = new nint[2];
+        args[0] = objPtr;
+        args[1] = rhsPtr;
+        return builder.BuildCall2(this.fnObjectEqualsTy, this.fnObjectEquals, args, "obj.eq");
+    }
+
+    // object.GetHashCode() with runtime dispatch: string hash, else vtable [+56] override,
+    // else identity hash. Returns i32.
+    public nint EmitCallObjectHash(LlvmBuilder builder, nint objPtr) {
+        if (this.fnObjectHash == 0) {
+            return builder.BuildTrunc(builder.BuildPtrToInt(objPtr, this.ctx.Int64Type(), "obj.pi"), this.ctx.Int32Type(), "obj.ph");
+        }
+        nint[] args = new nint[1];
+        args[0] = objPtr;
+        return builder.BuildCall2(this.fnObjectHashTy, this.fnObjectHash, args, "obj.hc");
     }
 
     public nint EmitCallObjectToString(LlvmBuilder builder, nint objPtr) {
@@ -471,6 +519,14 @@ public class VTableBuilder {
         if (ti.Kind == TypeKind.Array) {
             return this.EmitIsArrayCheck(builder, objPtr, ti.Rank);
         }
+        // `o is int` / `o is double`: the box's allocation-site tag names the primitive kind.
+        uint primSite = VTableBuilder.GetBoxPrimitiveSiteId(ti.Kind);
+        if (primSite != (uint)(BoxPrimSiteIdBase + BoxPrimOther) && this.fnIsBoxPrim != 0) {
+            nint[] args = new nint[2];
+            args[0] = objPtr;
+            args[1] = this.ctx.ConstInt(this.ctx.Int32Type(), (ulong)primSite, false);
+            return builder.BuildCall2(this.fnIsBoxPrimTy, this.fnIsBoxPrim, args, "is.prim");
+        }
 
         nint nonNull = builder.BuildICmp(
             LlvmIntPredicate.Ne,
@@ -510,7 +566,7 @@ public class VTableBuilder {
     // ---- Internal VTable Construction ----
 
     private nint MakeVTableStructType(int numSlots) {
-        int fieldCount = numSlots > 0 ? 7 : 6;
+        int fieldCount = numSlots > 0 ? 9 : 8;
         nint[] fields = new nint[fieldCount];
         fields[0] = this.ctx.Int64Type();
         fields[1] = this.ctx.PtrType();
@@ -518,8 +574,10 @@ public class VTableBuilder {
         fields[3] = this.ctx.PtrType();
         fields[4] = this.ctx.PtrType();
         fields[5] = this.ctx.PtrType();
+        fields[6] = this.ctx.PtrType();
+        fields[7] = this.ctx.PtrType();
         if (numSlots > 0) {
-            fields[6] = this.ctx.ArrayType(this.ctx.PtrType(), (ulong)numSlots);
+            fields[8] = this.ctx.ArrayType(this.ctx.PtrType(), (ulong)numSlots);
         }
         return this.ctx.StructType(fields, false);
     }
@@ -597,6 +655,41 @@ public class VTableBuilder {
         return nullPtr;
     }
 
+    private nint SpecFuncOr(int fid, nint fallback) {
+        if (fid >= 0 && fid < this.funcVals.Length && this.funcVals[fid] != 0) {
+            return this.funcVals[fid];
+        }
+        return fallback;
+    }
+
+    // Most-derived non-generic override of System.Object.Equals(object) (paramCount 1, reference
+    // parameter, bool result) or GetHashCode() (paramCount 0, int result) along the base chain.
+    private nint FindClassObjectOverride(int classSymId, int nameId, int paramCount) {
+        nint nullPtr = this.ctx.ConstPointerNull(this.ctx.PtrType());
+        if (classSymId <= 0 || nameId <= 0 || this.mir.Symbols == null) { return nullPtr; }
+        int cur = classSymId;
+        int guard = 0;
+        while (cur > 0 && guard < 64) {
+            if (cur == this.symSystemObject) { break; }
+            int mCount = this.mir.Symbols.GetMemberCount(cur);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mid = this.mir.Symbols.GetMember(cur, i);
+                Symbol ms = this.mir.Symbols.GetSymbol(mid);
+                if (ms.Kind != SymbolKind.Method || ms.IsStatic() || ms.NameId != nameId) { continue; }
+                if (this.mir.Symbols.GetParamCount(mid) != paramCount) { continue; }
+                if (this.mir.Symbols.GetTypeParamCount(mid) > 0) { continue; }
+                int fid = this.mir.LookupFuncBySym(mid);
+                if (fid >= 0 && fid < this.funcVals.Length && this.funcVals[fid] != 0 &&
+                    MirGenericSpec.IsObjectOverrideShape(this.mir.Symbols, this.mir.Types, mid, this.mir.Funcs[fid].ReturnTypeId, paramCount)) {
+                    return this.funcVals[fid];
+                }
+            }
+            cur = this.mir.Symbols.GetSymbol(cur).BaseSymId;
+            guard = guard + 1;
+        }
+        return nullPtr;
+    }
+
     private nint ResolveBaseVTablePtr(int derivedTypeId, int baseSymId) {
         nint baseVt = this.ctx.ConstPointerNull(this.ctx.PtrType());
         if (baseSymId <= 0) { return baseVt; }
@@ -653,7 +746,15 @@ public class VTableBuilder {
         int numSlots = 0;
         this.classSlotCounts.TryGetValue(classSymId, out numSlots);
 
-        int fieldCount = numSlots > 0 ? 7 : 6;
+        bool isStructVt = cls.Kind == SymbolKind.Struct;
+        nint equalsFn = isStructVt ? this.ctx.ConstPointerNull(this.ctx.PtrType()) : this.FindClassObjectOverride(classSymId, this.symEquals, 1);
+        nint hashFn = isStructVt ? this.ctx.ConstPointerNull(this.ctx.PtrType()) : this.FindClassObjectOverride(classSymId, this.symGetHashCode, 0);
+        if (clsSpec != null && !clsSpec.IsStruct) {
+            equalsFn = this.SpecFuncOr(clsSpec.EqualsFuncId, equalsFn);
+            hashFn = this.SpecFuncOr(clsSpec.HashFuncId, hashFn);
+        }
+
+        int fieldCount = numSlots > 0 ? 9 : 8;
         nint[] fields = new nint[fieldCount];
         fields[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)classSymId, false);
         fields[1] = baseVt;
@@ -661,6 +762,8 @@ public class VTableBuilder {
         fields[3] = ifaceTablePtr;
         fields[4] = toStringFn;
         fields[5] = typeNameStr;
+        fields[6] = equalsFn;
+        fields[7] = hashFn;
 
         if (numSlots > 0) {
             nint[] slotFns = this.BuildVirtualSlotArray(classSymId, numSlots);
@@ -674,7 +777,7 @@ public class VTableBuilder {
                     }
                 }
             }
-            fields[6] = this.ctx.ConstArray(this.ctx.PtrType(), slotFns);
+            fields[8] = this.ctx.ConstArray(this.ctx.PtrType(), slotFns);
         }
 
         nint init = this.ctx.ConstStruct(fields, false);
@@ -708,7 +811,18 @@ public class VTableBuilder {
         int numSlots = 0;
         this.specSlotCounts.TryGetValue(spec.SpecId, out numSlots);
 
-        int fieldCount = numSlots > 0 ? 7 : 6;
+        nint equalsFn = this.ctx.ConstPointerNull(this.ctx.PtrType());
+        nint hashFn = this.ctx.ConstPointerNull(this.ctx.PtrType());
+        if (!spec.IsStruct) {
+            if (spec.TemplateSymId > 0) {
+                equalsFn = this.FindClassObjectOverride(spec.TemplateSymId, this.symEquals, 1);
+                hashFn = this.FindClassObjectOverride(spec.TemplateSymId, this.symGetHashCode, 0);
+            }
+            equalsFn = this.SpecFuncOr(spec.EqualsFuncId, equalsFn);
+            hashFn = this.SpecFuncOr(spec.HashFuncId, hashFn);
+        }
+
+        int fieldCount = numSlots > 0 ? 9 : 8;
         nint[] fields = new nint[fieldCount];
         fields[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)spec.SiteId, false);
         fields[1] = baseVt;
@@ -716,6 +830,8 @@ public class VTableBuilder {
         fields[3] = ifaceTablePtr;
         fields[4] = toStringFn;
         fields[5] = typeNameStr;
+        fields[6] = equalsFn;
+        fields[7] = hashFn;
 
         if (numSlots > 0) {
             nint[] slotFns = this.BuildVirtualSlotArray(spec.TemplateSymId, numSlots);
@@ -729,7 +845,7 @@ public class VTableBuilder {
                     }
                 }
             }
-            fields[6] = this.ctx.ConstArray(this.ctx.PtrType(), slotFns);
+            fields[8] = this.ctx.ConstArray(this.ctx.PtrType(), slotFns);
         }
 
         nint init = this.ctx.ConstStruct(fields, false);
@@ -1525,6 +1641,203 @@ public class VTableBuilder {
         nint nmNull = builder.BuildICmp(LlvmIntPredicate.Eq, nmStr, nullPtr, "nm.null");
         nint finalNm = builder.BuildSelect(nmNull, emptyStr, nmStr, "nm.res");
         builder.BuildRet(finalNm);
+    }
+
+    // zan_rt_is_box_prim(obj, site) -> i8: non-null, not a string, and the header's
+    // allocation-site tag equals the boxed primitive's site id.
+    private void EmitIsBoxPrimHelper(LlvmBuilder builder) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i8Ty = this.ctx.Int8Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint[] parms = new nint[2];
+        parms[0] = ptrTy;
+        parms[1] = i32Ty;
+        this.fnIsBoxPrimTy = this.ctx.FunctionType(i8Ty, parms, false);
+        this.fnIsBoxPrim = this.mod.AddFunction("zan_rt_is_box_prim", this.fnIsBoxPrimTy);
+        this.mod.SetLinkage(this.fnIsBoxPrim, LlvmLinkage.Internal);
+        nint fn = this.fnIsBoxPrim;
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint noBb = this.mod.AppendBasicBlock(fn, "no");
+        nint chkStrBb = this.mod.AppendBasicBlock(fn, "chk.str");
+        nint tagBb = this.mod.AppendBasicBlock(fn, "tag");
+
+        builder.PositionAtEnd(entryBb);
+        nint obj = this.mod.GetParam(fn, 0U);
+        nint site = this.mod.GetParam(fn, 1U);
+        builder.BuildCondBr(builder.BuildICmp(LlvmIntPredicate.Eq, obj, this.ctx.ConstPointerNull(ptrTy), "null"), noBb, chkStrBb);
+
+        builder.PositionAtEnd(noBb);
+        builder.BuildRet(this.ctx.ConstInt(i8Ty, 0UL, false));
+
+        builder.PositionAtEnd(chkStrBb);
+        nint[] sArgs = new nint[1];
+        sArgs[0] = obj;
+        nint isStr = builder.BuildCall2(this.fnIsStringTy, this.fnIsString, sArgs, "is.str");
+        builder.BuildCondBr(builder.BuildICmp(LlvmIntPredicate.Ne, isStr, this.ctx.ConstInt(i8Ty, 0UL, false), "is.str1"), noBb, tagBb);
+
+        builder.PositionAtEnd(tagBb);
+        nint[] twOff = new nint[1];
+        twOff[0] = this.ctx.ConstInt(i64Ty, (ulong)(-4L), true);
+        nint tw = builder.BuildLoad2(i32Ty, builder.BuildInBoundsGep2(i8Ty, obj, twOff, "tw.ptr"), "tw");
+        nint tag = builder.BuildAnd(tw, this.ctx.ConstInt(i32Ty, 0x00FFFFFFUL, false), "site");
+        builder.BuildRet(builder.BuildZExt(builder.BuildICmp(LlvmIntPredicate.Eq, tag, site, "eq"), i8Ty, "eq8"));
+    }
+
+    private nint EmitVtLoad(LlvmBuilder builder, nint obj, string name) {
+        nint[] vtArgs = new nint[1];
+        vtArgs[0] = obj;
+        return builder.BuildCall2(this.fnGetVTableTy, this.fnGetVTable, vtArgs, name + ".vt");
+    }
+
+    // zan_rt_object_equals(obj, rhs) -> i8. A Zan exception thrown by the override travels
+    // through the pending-exception slot; the caller's post-call check sees it.
+    private void EmitObjectEqualsHelper(LlvmBuilder builder, RuntimeDeclTable rt) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i8Ty = this.ctx.Int8Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+        nint zero8 = this.ctx.ConstInt(i8Ty, 0UL, false);
+
+        nint[] parms = new nint[2];
+        parms[0] = ptrTy;
+        parms[1] = ptrTy;
+        this.fnObjectEqualsTy = this.ctx.FunctionType(i8Ty, parms, false);
+        this.fnObjectEquals = this.mod.AddFunction("zan_rt_object_equals", this.fnObjectEqualsTy);
+        this.mod.SetLinkage(this.fnObjectEquals, LlvmLinkage.Internal);
+        nint fn = this.fnObjectEquals;
+
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint nullBb = this.mod.AppendBasicBlock(fn, "lhs.null");
+        nint chkStrBb = this.mod.AppendBasicBlock(fn, "chk.str");
+        nint strBb = this.mod.AppendBasicBlock(fn, "str");
+        nint chkVtBb = this.mod.AppendBasicBlock(fn, "chk.vt");
+        nint vtOkBb = this.mod.AppendBasicBlock(fn, "vt.ok");
+        nint callBb = this.mod.AppendBasicBlock(fn, "vt.call");
+        nint refBb = this.mod.AppendBasicBlock(fn, "ref.eq");
+
+        builder.PositionAtEnd(entryBb);
+        nint obj = this.mod.GetParam(fn, 0U);
+        nint rhs = this.mod.GetParam(fn, 1U);
+        builder.BuildCondBr(builder.BuildICmp(LlvmIntPredicate.Eq, obj, nullPtr, "l.null"), nullBb, chkStrBb);
+
+        builder.PositionAtEnd(nullBb);
+        builder.BuildRet(builder.BuildZExt(builder.BuildICmp(LlvmIntPredicate.Eq, rhs, nullPtr, "r.null"), i8Ty, "nn"));
+
+        builder.PositionAtEnd(chkStrBb);
+        nint[] sArgs = new nint[1];
+        sArgs[0] = obj;
+        nint lStr = builder.BuildCall2(this.fnIsStringTy, this.fnIsString, sArgs, "l.str");
+        builder.BuildCondBr(builder.BuildICmp(LlvmIntPredicate.Ne, lStr, zero8, "l.str1"), strBb, chkVtBb);
+
+        builder.PositionAtEnd(strBb);
+        nint rNullS = builder.BuildICmp(LlvmIntPredicate.Eq, rhs, nullPtr, "rs.null");
+        nint strCmpBb = this.mod.AppendBasicBlock(fn, "str.cmp");
+        nint strFalseBb = this.mod.AppendBasicBlock(fn, "str.false");
+        builder.BuildCondBr(rNullS, strFalseBb, strCmpBb);
+        builder.PositionAtEnd(strFalseBb);
+        builder.BuildRet(zero8);
+        builder.PositionAtEnd(strCmpBb);
+        nint[] rsArgs = new nint[1];
+        rsArgs[0] = rhs;
+        nint rStr = builder.BuildCall2(this.fnIsStringTy, this.fnIsString, rsArgs, "r.str");
+        nint strEqBb = this.mod.AppendBasicBlock(fn, "str.eq");
+        builder.BuildCondBr(builder.BuildICmp(LlvmIntPredicate.Ne, rStr, zero8, "r.str1"), strEqBb, strFalseBb);
+        builder.PositionAtEnd(strEqBb);
+        nint eqTy = 0;
+        nint eqFn = rt.GetStrEq(out eqTy);
+        nint[] eqArgs = new nint[2];
+        eqArgs[0] = obj;
+        eqArgs[1] = rhs;
+        nint eq32 = builder.BuildCall2(eqTy, eqFn, eqArgs, "s.eq");
+        builder.BuildRet(builder.BuildZExt(builder.BuildICmp(LlvmIntPredicate.Ne, eq32, this.ctx.ConstInt(i32Ty, 0UL, false), "s.eq1"), i8Ty, "s.eq8"));
+
+        builder.PositionAtEnd(chkVtBb);
+        nint vt = this.EmitVtLoad(builder, obj, "eq");
+        builder.BuildCondBr(builder.BuildICmp(LlvmIntPredicate.Eq, vt, nullPtr, "vt.null"), refBb, vtOkBb);
+
+        builder.PositionAtEnd(vtOkBb);
+        nint[] off = new nint[1];
+        off[0] = this.ctx.ConstInt(i64Ty, 48UL, false);
+        nint slot = builder.BuildLoad2(ptrTy, builder.BuildInBoundsGep2(i8Ty, vt, off, "eq.slot"), "eq.fn");
+        builder.BuildCondBr(builder.BuildICmp(LlvmIntPredicate.Ne, slot, nullPtr, "has.eq"), callBb, refBb);
+
+        builder.PositionAtEnd(callBb);
+        nint[] cArgs = new nint[2];
+        cArgs[0] = obj;
+        cArgs[1] = rhs;
+        builder.BuildRet(builder.BuildCall2(this.fnObjectEqualsTy, slot, cArgs, "eq.res"));
+
+        builder.PositionAtEnd(refBb);
+        builder.BuildRet(builder.BuildZExt(builder.BuildICmp(LlvmIntPredicate.Eq, obj, rhs, "p.eq"), i8Ty, "p.eq8"));
+    }
+
+    // zan_rt_object_hash(obj) -> i32.
+    private void EmitObjectHashHelper(LlvmBuilder builder, RuntimeDeclTable rt) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i8Ty = this.ctx.Int8Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+
+        nint[] parms = new nint[1];
+        parms[0] = ptrTy;
+        this.fnObjectHashTy = this.ctx.FunctionType(i32Ty, parms, false);
+        this.fnObjectHash = this.mod.AddFunction("zan_rt_object_hash", this.fnObjectHashTy);
+        this.mod.SetLinkage(this.fnObjectHash, LlvmLinkage.Internal);
+        nint fn = this.fnObjectHash;
+
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint nullBb = this.mod.AppendBasicBlock(fn, "null");
+        nint chkStrBb = this.mod.AppendBasicBlock(fn, "chk.str");
+        nint strBb = this.mod.AppendBasicBlock(fn, "str");
+        nint chkVtBb = this.mod.AppendBasicBlock(fn, "chk.vt");
+        nint vtOkBb = this.mod.AppendBasicBlock(fn, "vt.ok");
+        nint callBb = this.mod.AppendBasicBlock(fn, "vt.call");
+        nint idBb = this.mod.AppendBasicBlock(fn, "identity");
+
+        builder.PositionAtEnd(entryBb);
+        nint obj = this.mod.GetParam(fn, 0U);
+        builder.BuildCondBr(builder.BuildICmp(LlvmIntPredicate.Eq, obj, nullPtr, "is.null"), nullBb, chkStrBb);
+
+        builder.PositionAtEnd(nullBb);
+        builder.BuildRet(this.ctx.ConstInt(i32Ty, 0UL, false));
+
+        builder.PositionAtEnd(chkStrBb);
+        nint[] sArgs = new nint[1];
+        sArgs[0] = obj;
+        nint isStr = builder.BuildCall2(this.fnIsStringTy, this.fnIsString, sArgs, "is.str");
+        builder.BuildCondBr(builder.BuildICmp(LlvmIntPredicate.Ne, isStr, this.ctx.ConstInt(i8Ty, 0UL, false), "is.str1"), strBb, chkVtBb);
+
+        builder.PositionAtEnd(strBb);
+        nint hTy = 0;
+        nint hFn = rt.GetStrHash(out hTy);
+        nint[] hArgs = new nint[1];
+        hArgs[0] = obj;
+        nint h64 = builder.BuildCall2(hTy, hFn, hArgs, "s.h64");
+        nint hHi = builder.BuildLShr(h64, this.ctx.ConstInt(i64Ty, 32UL, false), "s.hhi");
+        builder.BuildRet(builder.BuildTrunc(builder.BuildXor(h64, hHi, "s.hx"), i32Ty, "s.h32"));
+
+        builder.PositionAtEnd(chkVtBb);
+        nint vt = this.EmitVtLoad(builder, obj, "hc");
+        builder.BuildCondBr(builder.BuildICmp(LlvmIntPredicate.Eq, vt, nullPtr, "vt.null"), idBb, vtOkBb);
+
+        builder.PositionAtEnd(vtOkBb);
+        nint[] off = new nint[1];
+        off[0] = this.ctx.ConstInt(i64Ty, 56UL, false);
+        nint slot = builder.BuildLoad2(ptrTy, builder.BuildInBoundsGep2(i8Ty, vt, off, "hc.slot"), "hc.fn");
+        builder.BuildCondBr(builder.BuildICmp(LlvmIntPredicate.Ne, slot, nullPtr, "has.hc"), callBb, idBb);
+
+        builder.PositionAtEnd(callBb);
+        nint[] cArgs = new nint[1];
+        cArgs[0] = obj;
+        builder.BuildRet(builder.BuildCall2(this.fnObjectHashTy, slot, cArgs, "hc.res"));
+
+        builder.PositionAtEnd(idBb);
+        nint pBits = builder.BuildPtrToInt(obj, i64Ty, "p.bits");
+        nint pHi = builder.BuildLShr(pBits, this.ctx.ConstInt(i64Ty, 32UL, false), "p.hi");
+        builder.BuildRet(builder.BuildTrunc(builder.BuildXor(pBits, pHi, "p.x"), i32Ty, "p.h32"));
     }
 
     private bool MirUsesDecimal() {
