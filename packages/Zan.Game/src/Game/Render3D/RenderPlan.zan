@@ -37,14 +37,23 @@ public class RenderPlan {
     Mat4 identity;
     int[] idxA;
     int[] idxB;
+    long[] keyA;
+    long[] keyB;
+    string lastTexKey;
+    int lastTexGroup;
+    bool keysValid;
     int poolCursor;
     int nextTexGroup;
     int considered;
     int culled;
     int frameStamp;
     Mat4 frameVp;
+    Frustum frameFrustum;
     // LOD 距离偏置（画质分级经 Renderer3D.ApplyQuality 写入）：>1 更早降级。
     public float LodBias;
+    // 是否逐项做 CPU 光照着色写 Tint（缺省 true）。Renderer3D.Draw 按自身 UseCpuLighting 回写：
+    // GPU 光照时 Tint 无人读取，下一帧起跳过 Lighting.Shade / Post.Apply，Tint 退化为 Albedo。
+    public bool CpuShading;
 
     public RenderPlan(Camera3D camera) {
         this.Camera = camera;
@@ -65,7 +74,11 @@ public class RenderPlan {
         this.culled = 0;
         this.frameStamp = 0;
         this.frameVp = new Mat4();
+        this.frameFrustum = new Frustum();
         this.LodBias = 1.0f;
+        this.CpuShading = true;
+        this.lastTexKey = null;
+        this.lastTexGroup = 0;
     }
 
     // 重建一帧的计划。root 为空或没有相机时清空计划。
@@ -78,6 +91,8 @@ public class RenderPlan {
         this.poolCursor = 0;
         this.texGroups.Clear();
         this.nextTexGroup = 0;
+        this.lastTexKey = null;
+        this.keysValid = true;
         this.considered = 0;
         this.culled = 0;
         this.frameStamp = this.frameStamp + 1;
@@ -85,23 +100,32 @@ public class RenderPlan {
         if (root == null || this.Camera == null) { return; }
 
         Mat4 vp = this.Camera.ViewProjectionInto(this.frameVp);
-        Frustum frustum = Frustum.FromViewProjection(vp);
+        Frustum frustum = Frustum.FromViewProjectionInto(vp, this.frameFrustum);
         Vector3 camPos = this.Camera.Position;
         Vector3 fwd = this.Camera.Forward();
-        this.Collect(root, this.identity, Quaternion.Identity,
+        this.Collect(root, this.identity, true, Quaternion.Identity,
                     frustum, camPos, fwd, 0);
         this.SortItems();
     }
 
-    // 遍历场景树。parentWorld / parentRot 是父级的世界变换与旋转。
-    void Collect(SceneNode node, Mat4 parentWorld, Quaternion parentRot,
+    // 遍历场景树。parentWorld / parentRot 是父级的世界变换与旋转；parentIdentity 为父级世界阵恒等
+    // （根与挂在恒等节点下的子树）时直接把局部变换写进世界阵，省掉一次 4x4 乘。
+    void Collect(SceneNode node, Mat4 parentWorld, bool parentIdentity, Quaternion parentRot,
                  Frustum frustum, Vector3 camPos, Vector3 fwd, int depth) {
         if (node == null || !node.Visible) { return; }
-        Mat4 local = this.MatrixAt(depth * 2);
         Mat4 world = this.MatrixAt(depth * 2 + 1);
-        RenderTransform.WriteModelMatrix(local, node.Local);
-        RenderTransform.MulInto(world, parentWorld, local);
-        Quaternion worldRot = Quaternion.Multiply(parentRot, node.Local.Rotation);
+        bool localIdentity = IsIdentityTransform(node.Local);
+        if (parentIdentity) {
+            RenderTransform.WriteModelMatrix(world, node.Local);
+        } else if (localIdentity) {
+            RenderTransform.Copy(world, parentWorld);
+        } else {
+            Mat4 local = this.MatrixAt(depth * 2);
+            RenderTransform.WriteModelMatrix(local, node.Local);
+            RenderTransform.MulInto(world, parentWorld, local);
+        }
+        bool worldIdentity = parentIdentity && localIdentity;
+        Quaternion worldRot = localIdentity ? parentRot : Quaternion.Multiply(parentRot, node.Local.Rotation);
 
         if (node.MeshKey > 0 || node.Lod != null) {
             this.considered = this.considered + 1;
@@ -134,25 +158,30 @@ public class RenderPlan {
                 it.Skeleton = node.Skeleton;
                 float viewDepth = Vector3.Dot(Vector3.Subtract(pos, camPos), fwd);
                 it.Depth = viewDepth;
-                Vector3 normal = Quaternion.Rotate(node.Normal, worldRot);
-                float r;
-                float g;
-                float b;
-                Lighting.Shade(mat, pos, normal, this.Lights, camPos,
-                               this.AmbientRed, this.AmbientGreen, this.AmbientBlue,
-                               out r, out g, out b);
-                float pr = 0.0f;
-                float pg = 0.0f;
-                float pb = 0.0f;
-                if (this.Post != null) {
-                    this.Post.Apply(r, g, b, viewDepth, out pr, out pg, out pb);
-                } else {
-                    pr = r;
-                    pg = g;
-                    pb = b;
-                }
-                it.Tint = Lighting.PackArgb(pr, pg, pb, mat.Alpha);
                 it.Albedo = Lighting.PackArgb(mat.Red, mat.Green, mat.Blue, mat.Alpha);
+                if (this.CpuShading) {
+                    Vector3 normal = Quaternion.Rotate(node.Normal, worldRot);
+                    float r;
+                    float g;
+                    float b;
+                    Lighting.Shade(mat, pos, normal, this.Lights, camPos,
+                                   this.AmbientRed, this.AmbientGreen, this.AmbientBlue,
+                                   out r, out g, out b);
+                    float pr = 0.0f;
+                    float pg = 0.0f;
+                    float pb = 0.0f;
+                    if (this.Post != null) {
+                        this.Post.Apply(r, g, b, viewDepth, out pr, out pg, out pb);
+                    } else {
+                        pr = r;
+                        pg = g;
+                        pb = b;
+                    }
+                    it.Tint = Lighting.PackArgb(pr, pg, pb, mat.Alpha);
+                } else {
+                    it.Tint = it.Albedo;
+                }
+                this.PushKey(it, this.items.Count);
                 this.items.Add(it);
             } else {
                 this.culled = this.culled + 1;
@@ -161,17 +190,132 @@ public class RenderPlan {
 
         int n = node.Children.Count;
         for (int i = 0; i < n; i = i + 1) {
-            this.Collect(node.Children[i], world, worldRot,
+            this.Collect(node.Children[i], world, worldIdentity, worldRot,
                          frustum, camPos, fwd, depth + 1);
         }
     }
 
     // 排序：不透明项按 (网格, 纹理分组, 材质 id) 升序——同组相邻，批次能连成
     // 一段实例化绘制；透明项按视深从远到近。
+    // 快路径：每项压成一个 64 位排序键（层 | 网格 | 纹理组 | 材质 id 低 16 位，透明层为降序视深），
+    // 低 20 位放项序号，于是键比较即全序且天然稳定；对 long[] 做归并（已有序时 O(n) 直接返回，
+    // 静态场景逐帧几乎都命中）。字段超出位宽（网格键 ≥ 32768、纹理组 ≥ 2048、层号非 0/1、
+    // 项数 ≥ 2^20）时退回逐对象比较的慢路径。
     private void SortItems() {
         int n = this.items.Count;
         this.ordered.Clear();
         if (n == 0) { return; }
+        if (this.keysValid && n < 1048576) {
+            this.SortKeys(n);
+            long[] keys = this.keyA;
+            for (int i = 0; i < n; i = i + 1) {
+                this.ordered.Add(this.items[(int)(keys[i] & 1048575L)]);
+            }
+            return;
+        }
+        this.SortByCompare(n);
+    }
+
+    // 收集时就地生成第 index 项的排序键（省掉排序前再遍历一遍列表）；字段越界则整帧退回慢路径。
+    private void PushKey(RenderItem it, int index) {
+        if (!this.keysValid) { return; }
+        if (this.keyA == null || this.keyA.Length <= index) {
+            int cap = index < 48 ? 64 : index + index / 2 + 16;
+            long[] na = new long[cap];
+            if (this.keyA != null) { Array.Copy(this.keyA, 0, na, 0, index); }
+            this.keyA = na;
+            this.keyB = new long[cap];
+        }
+        long k;
+        if (index >= 1048576) {
+            this.keysValid = false;
+            return;
+        }
+        if (it.Layer == 0) {
+            if (it.MeshKey < 0 || it.MeshKey >= 32768 || it.TexGroup >= 2048) {
+                this.keysValid = false;
+                return;
+            }
+            k = ((long)it.MeshKey << 47) | ((long)it.TexGroup << 36) | ((long)(it.MaterialId & 65535) << 20);
+        } else if (it.Layer == 1) {
+            // 透明：视深大（远）的在前 → 用可排序位模式取反（升序键 = 降序视深）
+            int bits = BitConverter.SingleToInt32Bits(it.Depth);
+            long ord = bits >= 0 ? ((long)bits | 2147483648L) : (long)(~bits) & 4294967295L;
+            long desc = 4294967295L - ord;
+            k = (1L << 62) | (desc << 20);
+        } else {
+            this.keysValid = false;
+            return;
+        }
+        this.keyA[index] = k | (long)index;
+    }
+
+    // 对 keyA[0..n) 升序归并；结果留在 keyA。
+    private void SortKeys(int n) {
+        long[] a = this.keyA;
+        bool sorted = true;
+        for (int i = 1; i < n; i = i + 1) {
+            if (a[i - 1] > a[i]) { sorted = false; break; }
+        }
+        if (sorted) { return; }
+        long[] b = this.keyB;
+        // 先用插入排序把 16 个一组排好，减少归并趟数
+        int run = 16;
+        int lo0 = 0;
+        while (lo0 < n) {
+            int hi0 = lo0 + run;
+            if (hi0 > n) { hi0 = n; }
+            for (int i = lo0 + 1; i < hi0; i = i + 1) {
+                long v = a[i];
+                int j = i - 1;
+                while (j >= lo0 && a[j] > v) {
+                    a[j + 1] = a[j];
+                    j = j - 1;
+                }
+                a[j + 1] = v;
+            }
+            lo0 = hi0;
+        }
+        int width = run;
+        while (width < n) {
+            int lo = 0;
+            while (lo < n) {
+                int mid = lo + width;
+                if (mid > n) { mid = n; }
+                int hi = lo + width + width;
+                if (hi > n) { hi = n; }
+                if (mid >= hi || a[mid - 1] <= a[mid]) {
+                    for (int c = lo; c < hi; c = c + 1) { b[c] = a[c]; }
+                } else {
+                    int i = lo;
+                    int j = mid;
+                    int o = lo;
+                    while (i < mid && j < hi) {
+                        if (a[i] <= a[j]) {
+                            b[o] = a[i];
+                            i = i + 1;
+                        } else {
+                            b[o] = a[j];
+                            j = j + 1;
+                        }
+                        o = o + 1;
+                    }
+                    while (i < mid) { b[o] = a[i]; i = i + 1; o = o + 1; }
+                    while (j < hi) { b[o] = a[j]; j = j + 1; o = o + 1; }
+                }
+                lo = hi;
+            }
+            long[] swap = a;
+            a = b;
+            b = swap;
+            width = width + width;
+        }
+        this.keyA = a;
+        this.keyB = b;
+    }
+
+    // 慢路径：逐对象比较的稳定归并。
+    private void SortByCompare(int n) {
         if (this.idxA == null || this.idxA.Length < n) {
             this.idxA = new int[n];
             this.idxB = new int[n];
@@ -256,12 +400,23 @@ public class RenderPlan {
 
     // 纹理分组号：同一个纹理键共用一个号。
     private int TextureGroup(string key) {
+        // 相邻节点多共用同一纹理键：先比上一次的键，省掉字符串哈希
+        if (this.lastTexKey != null && (object)this.lastTexKey == (object)key) { return this.lastTexGroup; }
         int group;
-        if (this.texGroups.TryGetValue(key, out group)) { return group; }
-        group = this.nextTexGroup;
-        this.nextTexGroup = this.nextTexGroup + 1;
-        this.texGroups.Add(key, group);
+        if (!this.texGroups.TryGetValue(key, out group)) {
+            group = this.nextTexGroup;
+            this.nextTexGroup = this.nextTexGroup + 1;
+            this.texGroups.Add(key, group);
+        }
+        this.lastTexKey = key;
+        this.lastTexGroup = group;
         return group;
+    }
+
+    private static bool IsIdentityTransform(Transform3D t) {
+        return t.Position.X == 0.0f && t.Position.Y == 0.0f && t.Position.Z == 0.0f
+            && t.Rotation.X == 0.0f && t.Rotation.Y == 0.0f && t.Rotation.Z == 0.0f && t.Rotation.W == 1.0f
+            && t.Scale.X == 1.0f && t.Scale.Y == 1.0f && t.Scale.Z == 1.0f;
     }
 
     private static float MaxAbsScale(Vector3 scale) {
@@ -276,6 +431,9 @@ public class RenderPlan {
 
     // 计划里的绘制项数（已排序）。
     public int Count() { return this.ordered.Count; }
+
+    // 已排序绘制项列表（只读借用，供 Renderer3D 热循环免去逐项方法调用与越界检查）。
+    internal List<RenderItem> OrderedItems() { return this.ordered; }
 
     // 取第 i 个绘制项（越界返回 null）。
     public RenderItem ItemAt(int index) {

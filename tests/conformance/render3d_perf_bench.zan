@@ -1,0 +1,545 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Numerics;
+using Gui;
+using Gui.Graphics;
+using Gui.Cad;
+using Game.Animation;
+using Game.Graphics;
+using Game.Graphics.Gpu;
+using Game.Render3D;
+//@new-begin
+using Game.Render3D.Software;
+using Render3D.Quality;
+//@new-end
+
+// 3D 性能基准：大量物体（混合材质 / 阴影 / 画质档 / LOD）、蒙皮角色、CAD 大模型（环绕 / 平移 / 拾取）、
+// 1280x720 CPU 软光栅回退（SoftRenderer3D / CadSoftEngine）。
+// 每帧拆分：Build（遍历 + 剔除 + 排序）/ Draw（提交 + uniform 上传，CPU 侧）/ GPU 等待（ReadPixel 同步 = glFinish）、
+// 每帧分配字节、GL 绘制调用 / 实例 / 程序 / 纹理 / 状态切换 / 材质应用与 uniform 组重传。
+// stdout 只打稳定的 PASS 行（ctest 对账）；耗时表打到 stderr。
+// ZAN_BENCH3D=1 跑完整规模（1k/5k/20k、10/50 角色、整套 CAD），否则跑 ctest 用的小规模冒烟。
+class Row {
+    public string Name;
+    public int Items;
+    public double BuildMs;
+    public double DrawMs;
+    public double GpuMs;
+    public long AllocBytes;
+    public int Draws;
+    public int Instances;
+    public int Programs;
+    public int Textures;
+    public int States;
+    public int MatApplies;
+    public int MatUploads;
+    public int VfxUploads;
+}
+
+class Program {
+    static bool full = false;
+    static int frames = 3;
+    static int warmup = 1;
+    static List<Row> rows = new List<Row>();
+    static int fails = 0;
+
+    static void Check(bool ok, string name) {
+        if (!ok) {
+            fails = fails + 1;
+            Console.WriteLine("FAIL " + name);
+        }
+    }
+
+    static string F2(double v) {
+        long x = (long)(v * 100.0 + 0.5);
+        long ip = x / 100L;
+        long fp = x % 100L;
+        return ip.ToString() + "." + (fp < 10L ? "0" : "") + fp.ToString();
+    }
+
+    static string Pad(string s, int w) {
+        string r = s;
+        while (r.Length < w) { r = r + " "; }
+        return r;
+    }
+
+    static string PadL(string s, int w) {
+        string r = s;
+        while (r.Length < w) { r = " " + r; }
+        return r;
+    }
+
+    static void PrintTable() {
+        Console.ErrorWriteLine("");
+        Console.ErrorWriteLine(Pad("scene", 34) + PadL("items", 7) + PadL("build", 8) + PadL("draw", 8) + PadL("gpu", 8)
+            + PadL("total", 8) + PadL("allocB", 9) + PadL("draws", 7) + PadL("inst", 7) + PadL("prog", 6)
+            + PadL("tex", 6) + PadL("state", 6) + PadL("matAp", 6) + PadL("matUp", 6) + PadL("vfxUp", 6));
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            Row r = rows[i];
+            Console.ErrorWriteLine(Pad(r.Name, 34) + PadL(r.Items.ToString(), 7) + PadL(F2(r.BuildMs), 8)
+                + PadL(F2(r.DrawMs), 8) + PadL(F2(r.GpuMs), 8) + PadL(F2(r.BuildMs + r.DrawMs + r.GpuMs), 8)
+                + PadL(r.AllocBytes.ToString(), 9) + PadL(r.Draws.ToString(), 7) + PadL(r.Instances.ToString(), 7)
+                + PadL(r.Programs.ToString(), 6) + PadL(r.Textures.ToString(), 6) + PadL(r.States.ToString(), 6)
+                + PadL(r.MatApplies.ToString(), 6) + PadL(r.MatUploads.ToString(), 6) + PadL(r.VfxUploads.ToString(), 6));
+        }
+    }
+
+    static void CaptureStats(Row r) {
+        r.Draws = GameGpuFrameStats.Draws;
+        r.Instances = GameGpuFrameStats.Instances;
+        r.Programs = GameGpuFrameStats.ProgramSwitches;
+        r.Textures = GameGpuFrameStats.TextureBinds;
+        r.States = GameGpuFrameStats.StateChanges;
+        r.MatApplies = GameGpuFrameStats.MaterialApplies;
+        r.MatUploads = GameGpuFrameStats.MaterialUploads;
+        r.VfxUploads = GameGpuFrameStats.VfxUploads;
+    }
+
+    // UV 球（seg 经向段 × ring 纬向段），给 LOD 准备高 / 中 / 低三档。
+    static Mesh3D Sphere(int seg, int ring) {
+        Mesh3D m = new Mesh3D();
+        for (int r = 0; r <= ring; r = r + 1) {
+            float phi = (float)Math.PI * (float)r / (float)ring;
+            float sp = (float)Math.Sin((double)phi);
+            float cp = (float)Math.Cos((double)phi);
+            for (int s = 0; s <= seg; s = s + 1) {
+                float th = 2.0f * (float)Math.PI * (float)s / (float)seg;
+                float x = sp * (float)Math.Cos((double)th);
+                float z = sp * (float)Math.Sin((double)th);
+                m.Vertex(x * 0.5f, cp * 0.5f, z * 0.5f, x, cp, z, (float)s / (float)seg, (float)r / (float)ring);
+            }
+        }
+        for (int r = 0; r < ring; r = r + 1) {
+            for (int s = 0; s < seg; s = s + 1) {
+                int a = r * (seg + 1) + s;
+                int b = a + seg + 1;
+                m.Triangle(a, b, a + 1);
+                m.Triangle(a + 1, b, b + 1);
+            }
+        }
+        return m;
+    }
+
+    static Camera3D OverviewCamera(int side, int w, int h) {
+        Camera3D cam = new Camera3D();
+        float half = (float)side * 0.8f;
+        cam.Position = new Vector3(0.0f, half * 0.55f + 4.0f, half + 6.0f);
+        cam.Target = new Vector3(0.0f, 0.0f, -half * 0.25f);
+        cam.FarPlane = 400.0f;
+        cam.SetViewport(w, h);
+        return cam;
+    }
+
+    // ---- 1. 大量物体 ----
+
+    static SceneNode BuildField(int n, int sphereHi, int sphereMid, int sphereLo, int cube, bool lod, List<Material> mats) {
+        SceneNode root = new SceneNode("root");
+        int side = (int)Math.Ceiling(Math.Sqrt((double)n));
+        float off = (float)side * 0.8f;
+        for (int i = 0; i < n; i = i + 1) {
+            SceneNode c = new SceneNode("o");
+            int gx = i % side;
+            int gz = i / side;
+            c.SetPosition((float)gx * 1.6f - off, 0.0f, (float)gz * 1.6f - off * 1.5f);
+            c.BoundsRadius = 0.9f;
+            c.Material = mats[(i * 7) % mats.Count];
+            c.CastShadow = true;
+            c.ReceiveShadow = true;
+            if ((i & 1) == 0) {
+                c.MeshKey = cube;
+            } else {
+                c.MeshKey = sphereHi;
+                //@new-begin
+                if (lod) {
+                    LodGroup3D g = new LodGroup3D(0.5f, 140.0f);
+                    g.AddLevel(14.0f, sphereHi);
+                    g.AddLevel(40.0f, sphereMid);
+                    g.AddLevel(140.0f, sphereLo);
+                    c.Lod = g;
+                }
+                //@new-end
+            }
+            root.AddChild(c);
+        }
+        return root;
+    }
+
+    static List<Material> MakeMaterials(int count) {
+        List<Material> mats = new List<Material>();
+        for (int i = 0; i < count; i = i + 1) {
+            float t = (float)i / (float)count;
+            Material m = Material.Solid(0.3f + 0.7f * t, 0.9f - 0.6f * t, 0.4f + 0.3f * (float)(i % 3) / 2.0f);
+            if ((i & 1) == 1) {
+                m.Metallic = 0.6f;
+                m.Roughness = 0.35f;
+            }
+            mats.Add(m);
+        }
+        return mats;
+    }
+
+    static Row RunField(Canvas cv, string name, int n, bool shadows, int tier, bool lod) {
+        int w = cv.Width();
+        int h = cv.Height();
+        int sphereHi = cv.MeshUpload(Sphere(24, 16));
+        int sphereMid = cv.MeshUpload(Sphere(12, 8));
+        int sphereLo = cv.MeshUpload(Sphere(6, 4));
+        Mesh3D cubeMesh = new Mesh3D();
+        cubeMesh.AddCube();
+        int cube = cv.MeshUpload(cubeMesh);
+        List<Material> mats = MakeMaterials(16);
+        SceneNode root = BuildField(n, sphereHi, sphereMid, sphereLo, cube, lod, mats);
+        int side = (int)Math.Ceiling(Math.Sqrt((double)n));
+        Camera3D cam = OverviewCamera(side, w, h);
+        RenderPlan plan = new RenderPlan(cam);
+        plan.Lights.Add(Light.DirectionalLight(1.0f, 0.97f, 0.9f, 0.9f, new Vector3(-0.4f, -1.0f, -0.3f)));
+        Renderer3D r = new Renderer3D(512);
+        r.EnableShadows = shadows;
+        r.ShadowMapSize = 2048;
+        //@new-begin
+        if (tier >= 0) {
+            r.ApplyQuality(RenderQualityProfile3D.BuildPreset((RenderDeviceTier3D)tier), plan);
+            r.EnableShadows = r.EnableShadows && shadows;
+        }
+        //@new-end
+        Row row = MeasureGame(cv, name, root, plan, r, cam, false, null, null);
+        r.Dispose();
+        return row;
+    }
+
+    static Row MeasureGame(Canvas cv, string name, SceneNode root, RenderPlan plan, Renderer3D r, Camera3D cam,
+                           bool animate, List<Skeleton> skels, List<SceneNode> nodes) {
+        Row row = new Row();
+        row.Name = name;
+        double bsum = 0.0;
+        double dsum = 0.0;
+        double gsum = 0.0;
+        long asum = 0L;
+        int sid = cv.SurfaceId();
+        Vector3 basePos = cam.Position;
+        for (int f = 0; f < warmup + frames; f = f + 1) {
+            float a = (float)f * 0.01f;
+            cam.Position = new Vector3(basePos.X + (float)Math.Sin((double)a) * 2.0f, basePos.Y, basePos.Z);
+            if (animate) { AnimateSkeletons(skels, (float)f * 0.05f); }
+            cv.Clear(unchecked((int)0xFF101418));
+            GuiRuntime.ReadPixel(sid, 1, 1);
+            GameGpuFrameStats.Reset();
+            long a0 = GC.GetAllocatedBytesForCurrentThread();
+            long t0 = Stopwatch.GetMicroseconds();
+            plan.Build(root);
+            long t1 = Stopwatch.GetMicroseconds();
+            r.Draw(cv, plan);
+            long t2 = Stopwatch.GetMicroseconds();
+            long a1 = GC.GetAllocatedBytesForCurrentThread();
+            GuiRuntime.ReadPixel(sid, cv.Width() / 2, cv.Height() / 2);
+            long t3 = Stopwatch.GetMicroseconds();
+            if (f >= warmup) {
+                bsum = bsum + (double)(t1 - t0);
+                dsum = dsum + (double)(t2 - t1);
+                gsum = gsum + (double)(t3 - t2);
+                asum = asum + (a1 - a0);
+                CaptureStats(row);
+                row.Items = plan.Count();
+            }
+        }
+        row.BuildMs = bsum / (double)frames / 1000.0;
+        row.DrawMs = dsum / (double)frames / 1000.0;
+        row.GpuMs = gsum / (double)frames / 1000.0;
+        row.AllocBytes = asum / (long)frames;
+        rows.Add(row);
+        return row;
+    }
+
+    // ---- 2. 蒙皮角色 ----
+
+    static SkinnedMesh3D SkinnedTube(int bones, int seg) {
+        SkinnedMesh3D m = new SkinnedMesh3D();
+        int rings = bones * 4;
+        float len = 1.8f;
+        for (int r = 0; r <= rings; r = r + 1) {
+            float y = len * (float)r / (float)rings;
+            float bf = (float)r / 4.0f;
+            int j0 = (int)bf;
+            if (j0 >= bones) { j0 = bones - 1; }
+            int j1 = j0 + 1 < bones ? j0 + 1 : j0;
+            float t = bf - (float)j0;
+            if (t > 1.0f) { t = 1.0f; }
+            for (int s = 0; s <= seg; s = s + 1) {
+                float th = 2.0f * (float)Math.PI * (float)s / (float)seg;
+                float cx = (float)Math.Cos((double)th);
+                float cz = (float)Math.Sin((double)th);
+                m.Vertex(cx * 0.2f, y, cz * 0.2f, cx, 0.0f, cz, (float)s / (float)seg, y / len,
+                         j0, j1, 0, 0, 1.0f - t, t, 0.0f, 0.0f);
+            }
+        }
+        for (int r = 0; r < rings; r = r + 1) {
+            for (int s = 0; s < seg; s = s + 1) {
+                int a = r * (seg + 1) + s;
+                int b = a + seg + 1;
+                m.Triangle(a, b, a + 1);
+                m.Triangle(a + 1, b, b + 1);
+            }
+        }
+        return m;
+    }
+
+    static Skeleton MakeSkeleton(int bones) {
+        Skeleton sk = new Skeleton();
+        float step = 1.8f / (float)bones;
+        for (int i = 0; i < bones; i = i + 1) {
+            Transform3D t = new Transform3D(new Vector3(0.0f, i == 0 ? 0.0f : step, 0.0f), Quaternion.Identity, Vector3.One);
+            sk.AddBone("b" + i.ToString(), i - 1, t);
+        }
+        return sk;
+    }
+
+    static void AnimateSkeletons(List<Skeleton> skels, float time) {
+        for (int s = 0; s < skels.Count; s = s + 1) {
+            Skeleton sk = skels[s];
+            int nb = sk.Count();
+            float step = 1.8f / (float)nb;
+            for (int i = 1; i < nb; i = i + 1) {
+                float ang = (float)Math.Sin((double)(time + (float)s * 0.3f + (float)i * 0.5f)) * 0.25f;
+                Transform3D t = new Transform3D(new Vector3(0.0f, step, 0.0f),
+                    Quaternion.FromAxisAngle(new Vector3(0.0f, 0.0f, 1.0f), ang), Vector3.One);
+                sk.SetLocalPose(i, t);
+            }
+        }
+    }
+
+    static Row RunSkinned(Canvas cv, string name, int count) {
+        int bones = 16;
+        int mesh = cv.MeshUploadSkinned(SkinnedTube(bones, 16));
+        Mesh3D groundMesh = new Mesh3D();
+        groundMesh.AddGroundDisc(32, 20.0f);
+        int ground = cv.MeshUpload(groundMesh);
+        SceneNode root = new SceneNode("root");
+        SceneNode g = new SceneNode("ground");
+        g.MeshKey = ground;
+        g.BoundsRadius = 20.0f;
+        g.Material = Material.Solid(0.5f, 0.5f, 0.5f);
+        g.ReceiveShadow = true;
+        root.AddChild(g);
+        List<Skeleton> skels = new List<Skeleton>();
+        List<SceneNode> nodes = new List<SceneNode>();
+        Material skin = Material.Solid(0.9f, 0.7f, 0.6f);
+        int side = (int)Math.Ceiling(Math.Sqrt((double)count));
+        for (int i = 0; i < count; i = i + 1) {
+            Skeleton sk = MakeSkeleton(bones);
+            skels.Add(sk);
+            SceneNode c = new SceneNode("ch");
+            c.MeshKey = mesh;
+            c.IsSkinned = true;
+            c.Skeleton = sk;
+            c.BoundsRadius = 1.5f;
+            c.Material = skin;
+            c.CastShadow = true;
+            c.ReceiveShadow = true;
+            c.SetPosition((float)(i % side) * 1.4f - (float)side * 0.7f, 0.0f, -(float)(i / side) * 1.4f);
+            root.AddChild(c);
+            nodes.Add(c);
+        }
+        Camera3D cam = new Camera3D();
+        cam.Position = new Vector3(0.0f, 4.0f, 9.0f);
+        cam.Target = new Vector3(0.0f, 0.8f, -(float)side * 0.6f);
+        cam.SetViewport(cv.Width(), cv.Height());
+        RenderPlan plan = new RenderPlan(cam);
+        plan.Lights.Add(Light.DirectionalLight(1.0f, 1.0f, 1.0f, 0.9f, new Vector3(-0.3f, -1.0f, -0.4f)));
+        Renderer3D r = new Renderer3D(512);
+        r.EnableShadows = true;
+        r.ShadowMapSize = 2048;
+        Row row = MeasureGame(cv, name, root, plan, r, cam, true, skels, nodes);
+        r.Dispose();
+        return row;
+    }
+
+    // ---- 3. CAD 大模型 ----
+
+    static List<CadMesh3D> BuildCadModel(int solids, List<nint> mats) {
+        List<CadMesh3D> meshes = new List<CadMesh3D>();
+        int side = (int)Math.Ceiling(Math.Sqrt((double)solids));
+        for (int i = 0; i < solids; i = i + 1) {
+            CadMesh3D m = new CadMesh3D();
+            int face = unchecked((int)0xFF000000) | ((80 + (i * 37) % 160) << 16) | ((90 + (i * 53) % 150) << 8) | (120 + (i * 29) % 130);
+            if (i % 3 == 0) {
+                m.AddCylinder(0.0f, 0.0f, 0.0f, 6.0f, 18.0f, 32, face, unchecked((int)0xFF000000));
+            } else {
+                m.AddBox(0.0f, 0.0f, 0.0f, 12.0f, 9.0f + (float)(i % 5) * 3.0f, 10.0f, face, unchecked((int)0xFF000000));
+            }
+            meshes.Add(m);
+            nint mat = NativeMemory.Alloc(64);
+            CadMat4.SetTranslation(mat, (float)(i % side) * 20.0f - (float)side * 10.0f, 0.0f, (float)(i / side) * 20.0f - (float)side * 10.0f);
+            mats.Add(mat);
+        }
+        return meshes;
+    }
+
+    static Row MeasureCad(int sid, int w, int h, string name, List<CadMesh3D> meshes, List<nint> mats,
+                          CadCamera3D cam, int mode) {
+        Row row = new Row();
+        row.Name = name;
+        double dsum = 0.0;
+        double gsum = 0.0;
+        long asum = 0L;
+        int tris = 0;
+        for (int i = 0; i < meshes.Count; i = i + 1) { tris = tris + meshes[i].TriangleCount(); }
+        for (int f = 0; f < warmup + frames; f = f + 1) {
+            if (mode == 0) { cam.Orbit(0.02, 0.0); }
+            if (mode == 1) { cam.TargetX = cam.TargetX + 0.6; cam.TargetZ = cam.TargetZ + 0.2; }
+            long a0 = GC.GetAllocatedBytesForCurrentThread();
+            long t0 = Stopwatch.GetMicroseconds();
+            if (mode == 2) {
+                int px = w / 4 + (f * 37) % (w / 2);
+                int py = h / 4 + (f * 23) % (h / 2);
+                if (CadViewport.PickBegin(sid, px, py, 3)) {
+                    CadViewport.PickBegin3D(0, 0, w, h, cam);
+                    for (int i = 0; i < meshes.Count; i = i + 1) { CadViewport.PickMesh3D(meshes[i], mats[i], 1000 + i); }
+                    CadViewport.PickEnd();
+                }
+            } else if (CadViewport.Begin3D(sid, 0, 0, w, h, unchecked((int)0xFF111827), 4, cam)) {
+                for (int i = 0; i < meshes.Count; i = i + 1) {
+                    CadViewport.DrawMesh3D(meshes[i], mats[i], -1, -1, CadMeshFlags.FacesAndEdges(), 1000 + i);
+                }
+                CadViewport.End3D(sid);
+            }
+            long t1 = Stopwatch.GetMicroseconds();
+            long a1 = GC.GetAllocatedBytesForCurrentThread();
+            GuiRuntime.ReadPixel(sid, w / 2, h / 2);
+            long t2 = Stopwatch.GetMicroseconds();
+            if (f >= warmup) {
+                dsum = dsum + (double)(t1 - t0);
+                gsum = gsum + (double)(t2 - t1);
+                asum = asum + (a1 - a0);
+            }
+        }
+        row.Items = meshes.Count;
+        row.Draws = mode == 2 ? 0 : meshes.Count * 2;
+        row.Instances = tris;
+        row.DrawMs = dsum / (double)frames / 1000.0;
+        row.GpuMs = gsum / (double)frames / 1000.0;
+        row.AllocBytes = asum / (long)frames;
+        rows.Add(row);
+        return row;
+    }
+
+    static void RunCad(int backend, string tag, int solids, int w, int h) {
+        GuiRuntime.SetRenderBackend(backend);
+        int sid = GuiRuntime.CreateSurface(w, h);
+        List<nint> mats = new List<nint>();
+        List<CadMesh3D> meshes = BuildCadModel(solids, mats);
+        CadCamera3D cam = new CadCamera3D();
+        cam.SetIsometric();
+        cam.Distance = (double)solids * 1.2 + 200.0;
+        cam.FarPlane = cam.Distance * 4.0;
+        Row orbit = MeasureCad(sid, w, h, "cad-" + tag + "-orbit " + solids.ToString(), meshes, mats, cam, 0);
+        MeasureCad(sid, w, h, "cad-" + tag + "-pan " + solids.ToString(), meshes, mats, cam, 1);
+        Row pick = MeasureCad(sid, w, h, "cad-" + tag + "-pick " + solids.ToString(), meshes, mats, cam, 2);
+        Check(orbit.Items == solids && pick.Items == solids, "cad-" + tag);
+        for (int i = 0; i < meshes.Count; i = i + 1) {
+            meshes[i].Dispose();
+            NativeMemory.Free(mats[i]);
+        }
+        GuiRuntime.DestroySurface(sid);
+    }
+
+    //@new-begin
+    // ---- 4. 软光栅回退 ----
+    static void RunSoftGame(int n, int w, int h) {
+        GuiRuntime.SetRenderBackend(0);
+        int sid = GuiRuntime.CreateSurface(w, h);
+        SoftRenderer3D soft = new SoftRenderer3D();
+        int sphereHi = soft.RegisterMesh(Sphere(24, 16));
+        int sphereMid = soft.RegisterMesh(Sphere(12, 8));
+        int sphereLo = soft.RegisterMesh(Sphere(6, 4));
+        Mesh3D cubeMesh = new Mesh3D();
+        cubeMesh.AddCube();
+        int cube = soft.RegisterMesh(cubeMesh);
+        List<Material> mats = MakeMaterials(16);
+        SceneNode root = BuildField(n, sphereHi, sphereMid, sphereLo, cube, true, mats);
+        int side = (int)Math.Ceiling(Math.Sqrt((double)n));
+        Camera3D cam = OverviewCamera(side, w, h);
+        RenderPlan plan = new RenderPlan(cam);
+        plan.Lights.Add(Light.DirectionalLight(1.0f, 0.97f, 0.9f, 0.9f, new Vector3(-0.4f, -1.0f, -0.3f)));
+        Row row = new Row();
+        row.Name = "soft-game " + n.ToString() + " " + w.ToString() + "x" + h.ToString();
+        double bsum = 0.0;
+        double dsum = 0.0;
+        long asum = 0L;
+        int drawn = 0;
+        for (int f = 0; f < warmup + frames; f = f + 1) {
+            long a0 = GC.GetAllocatedBytesForCurrentThread();
+            long t0 = Stopwatch.GetMicroseconds();
+            plan.Build(root);
+            long t1 = Stopwatch.GetMicroseconds();
+            drawn = soft.Render(plan, sid, 0, 0, w, h, unchecked((int)0xFF101418));
+            long t2 = Stopwatch.GetMicroseconds();
+            long a1 = GC.GetAllocatedBytesForCurrentThread();
+            if (f >= warmup) {
+                bsum = bsum + (double)(t1 - t0);
+                dsum = dsum + (double)(t2 - t1);
+                asum = asum + (a1 - a0);
+            }
+        }
+        row.Items = plan.Count();
+        row.Draws = drawn;
+        row.BuildMs = bsum / (double)frames / 1000.0;
+        row.DrawMs = dsum / (double)frames / 1000.0;
+        row.AllocBytes = asum / (long)frames;
+        rows.Add(row);
+        Check(drawn > 0, "soft-game");
+        soft.Dispose();
+        GuiRuntime.DestroySurface(sid);
+    }
+    //@new-end
+
+    static int Main() {
+        string env = Environment.GetEnvironmentVariable("ZAN_BENCH3D");
+        full = env != null && env == "1";
+        if (full) {
+            frames = 20;
+            warmup = 3;
+        }
+        int w = full ? 1280 : 320;
+        int h = full ? 720 : 180;
+
+        Canvas.SetBackend(1);
+        Canvas cv = new Canvas(w, h);
+        bool gpu = GuiRuntime.RenderBackend() == "gl";
+        Console.ErrorWriteLine("render3d_perf_bench gpu=" + (gpu ? "1" : "0") + " full=" + (full ? "1" : "0")
+            + " frames=" + frames.ToString() + " " + w.ToString() + "x" + h.ToString());
+
+        int[] sizes = full ? new int[] { 1000, 5000, 20000 } : new int[] { 400 };
+        for (int i = 0; i < sizes.Length; i = i + 1) {
+            int n = sizes[i];
+            RunField(cv, "field " + n.ToString() + " shadow-off", n, false, -1, false);
+            RunField(cv, "field " + n.ToString() + " shadow-on", n, true, -1, false);
+        }
+        int qn = full ? 5000 : 400;
+        //@new-begin
+        RunField(cv, "field " + qn.ToString() + " lod-on shadow-on", qn, true, -1, true);
+        RunField(cv, "field " + qn.ToString() + " tier-low (MobileLow)", qn, true, (int)RenderDeviceTier3D.MobileLow, true);
+        RunField(cv, "field " + qn.ToString() + " tier-med (Balanced)", qn, true, (int)RenderDeviceTier3D.DesktopBalanced, true);
+        RunField(cv, "field " + qn.ToString() + " tier-high (Desktop)", qn, true, (int)RenderDeviceTier3D.DesktopHigh, true);
+        //@new-end
+        int[] chars = full ? new int[] { 10, 50 } : new int[] { 4 };
+        for (int i = 0; i < chars.Length; i = i + 1) {
+            RunSkinned(cv, "skinned " + chars[i].ToString() + " chars", chars[i]);
+        }
+        Check(rows.Count > 0 && rows[0].Items > 0, "field-drawn");
+        cv.Destroy();
+
+        RunCad(1, "gpu", full ? 2000 : 60, w, h);
+        //@new-begin
+        RunCad(0, "cpu", full ? 300 : 30, w, h);
+        RunSoftGame(full ? 1000 : 200, w, h);
+        //@new-end
+
+        PrintTable();
+        if (fails == 0) {
+            Console.WriteLine("PASS render3d_perf_bench");
+            return 0;
+        }
+        return 1;
+    }
+}

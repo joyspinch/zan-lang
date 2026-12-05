@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using Gui;
 using Game.Graphics;
@@ -102,8 +103,13 @@ public class Renderer3D {
     // 逐像素动态光源上限（点光 + 聚光合计，各自硬上限 4；画质分级经 ApplyQuality 设置，默认 8 = 不限）。
     public int MaxDynamicLights;
 
+    // 合批缓冲下限（= 单次 GL 实例化绘制上限）。capacity 只是提示：每次批满冲刷都要一次实例缓冲上传
+    // 和一次绘制，Apple GL-on-Metal 上每次上传还会打断渲染通道（重开 render pass + 附件读写），
+    // 批小于一个实例化块会把同一段实例拆成多次上传。下限的代价是每个渲染器约 320 KB 原生缓冲。
+    public const int MinBatchInstances = 4096;
+
     public Renderer3D(int capacity) {
-        this.batch = MeshBatch.Create(capacity);
+        this.batch = MeshBatch.Create(capacity < MinBatchInstances ? MinBatchInstances : capacity);
         this.scratch = new Mat4();
         this.frameVp = new Mat4();
         this.shadowView = new Mat4();
@@ -413,7 +419,10 @@ public class Renderer3D {
             || plan.Camera == null) {
             return 0;
         }
+        // GPU 光照时计划里的 CPU 着色结果（Tint）无人读取：下一帧 Build 起跳过逐项 Lighting.Shade
+        plan.CpuShading = this.UseCpuLighting;
         int n = plan.Count();
+        List<RenderItem> items = plan.OrderedItems();
         if (n <= 0) {
             if (this.Skybox != null) {
                 int skyOk = canvas.DrawSkybox3D(plan.Camera, this.Skybox);
@@ -441,7 +450,7 @@ public class Renderer3D {
             || pointLightCount > 0 || spotLightCount > 0;
         if (!needMultiPass) {
             for (int i = 0; i < n; i = i + 1) {
-                RenderItem it = plan.ItemAt(i);
+                RenderItem it = items[i];
                 if (it == null) { continue; }
                 if (it.IsSkinned || it.Layer == 1 || it.NeedsMultiPass) {
                     needMultiPass = true;
@@ -457,7 +466,7 @@ public class Renderer3D {
             if (n <= cap) {
                 this.batch.Begin();
                 for (int i = 0; i < n; i = i + 1) {
-                    RenderItem it = plan.ItemAt(i);
+                    RenderItem it = items[i];
                     if (it == null || it.MeshKey <= 0) { continue; }
                     int tint = this.UseCpuLighting ? it.Tint : it.Albedo;
                     this.batch.Add(it.MeshKey, it.TextureKey, it.Model, tint);
@@ -472,7 +481,7 @@ public class Renderer3D {
             int batchDrawn = 0;
             this.batch.Begin();
             for (int i = 0; i < n; i = i + 1) {
-                RenderItem it = plan.ItemAt(i);
+                RenderItem it = items[i];
                 if (it == null || it.MeshKey <= 0) { continue; }
                 int tint = this.UseCpuLighting ? it.Tint : it.Albedo;
                 this.batch.Add(it.MeshKey, it.TextureKey, it.Model, tint);
@@ -516,7 +525,7 @@ public class Renderer3D {
                 RenderItem lastShadowWind = null;
                 int si = 0;
                 while (si < n) {
-                    RenderItem it = plan.ItemAt(si);
+                    RenderItem it = items[si];
                     if (it == null || it.MeshKey <= 0 || !it.CastShadow || it.Layer == 1) {
                         si = si + 1;
                         continue;
@@ -533,20 +542,24 @@ public class Renderer3D {
                         continue;
                     }
                     int sj = si + 1;
+                    Material shadowPrevMat = it.Material;
                     while (sj < n) {
-                        RenderItem nxt = plan.ItemAt(sj);
+                        RenderItem nxt = items[sj];
                         if (nxt == null || nxt.MeshKey <= 0 || !nxt.CastShadow || nxt.Layer == 1) {
                             break;
                         }
-                        if (nxt.IsSkinned || nxt.MeshKey != it.MeshKey || !SameWindSway(it, nxt)) {
-                            break;
+                        if (nxt.IsSkinned || nxt.MeshKey != it.MeshKey) { break; }
+                        // 与上一项同材质对象 → 必与段首风摆一致（上一项已比过），免逐项比字段
+                        if (nxt.Material != shadowPrevMat) {
+                            if (!SameWindSway(it, nxt)) { break; }
+                            shadowPrevMat = nxt.Material;
                         }
                         sj = sj + 1;
                     }
                     if (sj - si >= 2) {
                         this.batch.Begin();
                         for (int k = si; k < sj; k = k + 1) {
-                            RenderItem cur = plan.ItemAt(k);
+                            RenderItem cur = items[k];
                             this.batch.Add(cur.MeshKey, "", cur.Model, -1);
                             if (this.batch.Count() >= batchCap) {
                                 this.batch.DrawShadow(canvas);
@@ -583,7 +596,7 @@ public class Renderer3D {
         canvas.SetBlend3D(false, true);
         int oi = 0;
         while (oi < n) {
-            RenderItem it = plan.ItemAt(oi);
+            RenderItem it = items[oi];
             if (it == null || it.MeshKey <= 0 || it.Layer != 0) {
                 oi = oi + 1;
                 continue;
@@ -592,21 +605,26 @@ public class Renderer3D {
             lastMat = it;
             if (!it.IsSkinned && (!shadowActive || it.ReceiveShadow)) {
                 int oj = oi + 1;
+                Material runPrevMat = it.Material;
                 while (oj < n) {
-                    RenderItem nxt = plan.ItemAt(oj);
+                    RenderItem nxt = items[oj];
                     if (nxt == null || nxt.MeshKey <= 0 || nxt.Layer != 0 || nxt.IsSkinned) {
                         break;
                     }
                     if (shadowActive && !nxt.ReceiveShadow) { break; }
-                    if (nxt.MeshKey != it.MeshKey || nxt.TextureKey != it.TextureKey) { break; }
-                    if (!SameMaterial(it, nxt)) { break; }
+                    if (nxt.MeshKey != it.MeshKey || nxt.TexGroup != it.TexGroup) { break; }
+                    // 与上一项同材质对象 → 上一项已证明与段首着色一致，免逐项 ~60 字段比较
+                    if (nxt.Material != runPrevMat) {
+                        if (!SameMaterial(it, nxt)) { break; }
+                        runPrevMat = nxt.Material;
+                    }
                     oj = oj + 1;
                 }
                 if (oj - oi >= 2) {
                     this.batch.Begin();
                     int runOk = 0;
                     for (int k = oi; k < oj; k = k + 1) {
-                        RenderItem cur = plan.ItemAt(k);
+                        RenderItem cur = items[k];
                         int curTint = this.UseCpuLighting ? cur.Tint : cur.Albedo;
                         this.batch.Add(cur.MeshKey, cur.TextureKey, cur.Model, curTint);
                         if (this.batch.Count() >= batchCap) {
@@ -639,7 +657,7 @@ public class Renderer3D {
         // Pass 3：透明与加法辉光层（Layer == 1，RenderPlan 已按视深从远到近排序；支持标准 Alpha 与 Additive 混合且禁写深度）
         bool hasTransparent = false;
         for (int i = 0; i < n; i = i + 1) {
-            RenderItem it = plan.ItemAt(i);
+            RenderItem it = items[i];
             if (it != null && it.MeshKey > 0 && it.Layer == 1) {
                 hasTransparent = true;
                 canvas.SetBlendMode3D(it.Material.AdditiveBlend ? 2 : 1, false);
@@ -720,6 +738,7 @@ public class Renderer3D {
 
     private static void ApplyMaterial(Canvas canvas, RenderItem it, RenderItem prev) {
         if (prev != null && SameMaterial(prev, it)) { return; }
+        GameGpuFrameStats.MaterialApplies = GameGpuFrameStats.MaterialApplies + 1;
         canvas.SetMaterial3D(it.Material.Metallic, it.Material.Roughness,
                              it.Material.EmissiveRed, it.Material.EmissiveGreen, it.Material.EmissiveBlue);
         canvas.SetNormalMap3D(it.Material.NormalMapKey, it.Material.NormalScale);
