@@ -752,7 +752,7 @@ python3 scripts/zanc2_diff_gate.py --zanc build/zanc.exe --zanc2 build/zanc2.exe
 #### 优化、调试、包发现与链接
 | 参数 | 取值 / 默认 | 说明 |
 |---|---|---|
-| `-O0` \| `-O1` \| `-O2` \| `-O3` \| `-Os` | `-O2` | 优化级别（`--publish` 下默认 `-Os`） |
+| `-O0` \| `-O1` \| `-O2` \| `-O3` \| `-Os` | `-O2` | 优化级别（`--publish` 下默认 `-Os`）。zanc2 的 `-Os` 为 O2 pass 管线 + 每个函数打 `optsize` 属性（LLVM 23 已不接受 `default<Os>`） |
 | `--publish` | 关 | 发布构建（默认 `-Os` + 链接期死代码裁剪） |
 | `--release` | 关 | 发布优化构建（默认 `-O2` + 链接期死代码裁剪 + 关闭调试信息） |
 | `--strip`, `--strip-symbols` | 关 | 剥离链接产物调试符号 |
@@ -773,6 +773,7 @@ python3 scripts/zanc2_diff_gate.py --zanc build/zanc.exe --zanc2 build/zanc2.exe
 | `-l <lib>`, `--link-lib <lib>` | 可重复 | 链接系统库或原生库 |
 | `--runtime-obj <path>` | 自动探测 | 覆盖自动探测的核心微运行时目标文件（默认自动定位 `zanc2_zanrt_core.obj` 及按需伴随运行库） |
 | `--fast-alloc` / `--no-fast-alloc` | 关 | 可选启用纯 Zan slab 分配器（`zanrt_mem`，通过 `--wrap=malloc/free/calloc/realloc` 覆写标准分配器，非 Apple 目标可用） |
+| `--runtime-from-source` / `--no-runtime-from-source` | 关 | 闭世界运行时：不再链接预编译的 `zanc2_zanrt_core` / `libzantimer.a` / `libzancrash.a` / `zanrt_*` 对象，而是把纯 Zan 运行时源码（`$ZAN_RUNTIME_SRC`，否则编译器旁的 `runtime/`、`../src/runtime`、`../../src/runtime`，再否则 `./src/runtime`）与程序编成**同一个模块**，LLVM 可把 ARC/字符串等运行时调用内联进程序代码，并丢弃用不到的部分。按 CMake 规则分组取文件：Core（`-O2`，保留运行时检查）、IO 反应器的多 worker 版（`-O2 -DZAN_CO_DRIVER`）、timer/crash/sync/file/decimal（`-Os`）、inflate（`-O2`）；slab 分配器只在 `--fast-alloc` 会链 `zanrt_mem` 时加入；除 Core 外各组按文件保持 `--no-runtime-checks`。优化档按函数生效：运行时函数沿用其预编译对象的档位（`-Os` 组打 `optsize`，`-O2` 组不打），不随模块整体变化。运行时导出改为内部链接；同名 `[Weak]` 回退让位给强定义（含 codegen 自发射的 `zan_backend_delegate_invoke`）。运行时类型不出 vtable/反射记录。crash 的 `[ModuleInitializer]` 只在程序本身需要 IO/async 时保留（与预编译归档的按需拉入一致）。只作用于原生可执行文件：`-c`、`--emit ll/bc/lib/dll`、wasm 与显式 `--runtime-obj` 仍走预编译路径；找不到源码时告警（`D0020`）并回退；程序在全局命名空间声明了运行时源码按类型使用的同名类型（如自定义 `NativeMemory`，会遮蔽运行时经隐式 `System` 导入找到的那个）时告警（`D0021`）并回退。`libzancrypto.a`（C SIMD 成员）照常链接。单模块出码（不分 codegen unit），每次构建多约 1.5 s 编译时间 |
 | `--clang <path>` | 自动探测 | 显式指定 clang / 链接器驱动路径 |
 | `--no-prelude` | 关 | 禁用自动注入最小内置 Core Prelude |
 

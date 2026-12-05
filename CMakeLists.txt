@@ -4008,6 +4008,20 @@ add_test(NAME case_ptr_deref_field_place
 set_tests_properties(case_ptr_deref_field_place PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# --publish --runtime-from-source: the pure-Zan runtime (src/runtime) is compiled into the
+# program as one closed-world module (no prebuilt zanc2_zanrt_core / libzantimer / ...);
+# the program touches ARC, strings, arrays, EH, decimal, closures and the async scheduler.
+add_test(NAME case_runtime_from_source
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/runtime_from_source.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/runtime_from_source.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/runtime_from_source${_exe_ext}
+    "-DEXTRA_FLAGS=--publish;-Os;--runtime-from-source"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_runtime_from_source PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
 # Borrowed (+0) ARC arguments read from a field must be pinned by the caller:
 # the callee may overwrite that field and free the object mid-call.  Stage0
 # also gets the static-field form wrong, so this is a zanc2-only case.

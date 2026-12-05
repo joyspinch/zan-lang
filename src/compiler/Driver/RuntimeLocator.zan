@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
 using Zan.Compiler.Mir;
 using Zan.Compiler.Sema;
 
@@ -162,6 +163,17 @@ public class RuntimeLocator {
             out needsAsync
         );
 
+        if (opts != null && opts.RuntimeFromSourceActive) {
+            // The pure-Zan runtime was compiled into the program object (--runtime-from-source):
+            // only the system libraries and the C SIMD crypto archive are still linked.
+            if (effTarget.IsWindows) {
+                if (needsIo || needsAsync) { extraSysLibs.Add("ws2_32"); extraSysLibs.Add("bcrypt"); }
+                if (needsSync) { extraSysLibs.Add("advapi32"); }
+            }
+            RuntimeLocator.TryAddFirstExisting(searchDirs, "libzancrypto.a", seen, found);
+            return found;
+        }
+
         string ext = effTarget.ObjectExt;
         if (needsIo || needsAsync) {
             // Prefer the multi-worker M:N scheduler + IO reactor object (zanrt_io_mt,
@@ -226,6 +238,211 @@ public class RuntimeLocator {
         }
 
         return found;
+    }
+
+    /// <summary>
+    /// Locates the pure-Zan runtime source tree (the directory holding Core/CoreArc.zan) for
+    /// --runtime-from-source: $ZAN_RUNTIME_SRC, then next to the compiler (exeDir/runtime,
+    /// exeDir/../src/runtime, exeDir/../../src/runtime), then ./src/runtime. "" when absent.
+    /// </summary>
+    public static string FindRuntimeSourceDir() {
+        List<string> cands = new List<string>();
+        string env = Environment.GetEnvironmentVariable("ZAN_RUNTIME_SRC");
+        if (env != null && env.Length > 0) { cands.Add(env); }
+        string procPath = Environment.ProcessPath;
+        if (procPath != null && procPath.Length > 0) {
+            string exeDir = Path.GetDirectoryName(procPath);
+            if (exeDir != null && exeDir.Length > 0) {
+                string ed = exeDir.Replace("\\", "/");
+                cands.Add(ed + "/runtime");
+                cands.Add(ed + "/../src/runtime");
+                cands.Add(ed + "/../../src/runtime");
+            }
+        }
+        cands.Add("src/runtime");
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            string d = RuntimeLocator.TrimTrailingSlash(cands[i].Replace("\\", "/"));
+            if (File.Exists(d + "/Core/CoreArc.zan")) {
+                return Path.GetFullPath(d).Replace("\\", "/");
+            }
+        }
+        return "";
+    }
+
+    /// <summary>
+    /// Returns the first type the program declares in the global namespace whose name the
+    /// runtime sources use as a type (`Name.`, `Name<`, `Name(`), or "" when none does. Runtime
+    /// files resolve such names through the implicit System import, and a global program type
+    /// would win that lookup (C# scoping), so a runtime compiled into the program would bind to
+    /// the program's type. The caller links the prebuilt runtime instead.
+    /// </summary>
+    public static string FindRuntimeShadowingType(
+        AstArena arena,
+        StringInterner interner,
+        List<int> programUnits,
+        List<string> rtPaths,
+        int rtStart
+    ) {
+        List<string> globals = new List<string>();
+        for (int i = 0; i < programUnits.Count; i = i + 1) {
+            RuntimeLocator.CollectGlobalTypeNames(arena, interner, programUnits[i], false, globals);
+        }
+        if (globals.Count == 0) { return ""; }
+        for (int f = rtStart; f < rtPaths.Count; f = f + 1) {
+            string text = File.ReadAllText(rtPaths[f]);
+            for (int g = 0; g < globals.Count; g = g + 1) {
+                if (RuntimeLocator.UsesTypeName(text, globals[g])) { return globals[g]; }
+            }
+        }
+        return "";
+    }
+
+    private static void CollectGlobalTypeNames(AstArena arena, StringInterner interner, int nodeId, bool inNamespace, List<string> outNames) {
+        if (nodeId < 0) { return; }
+        AstNode n = arena.GetNode(nodeId);
+        if (!inNamespace &&
+            (n.Kind == AstKind.ClassDecl || n.Kind == AstKind.StructDecl ||
+             n.Kind == AstKind.InterfaceDecl || n.Kind == AstKind.EnumDecl) &&
+            n.NameId > 0) {
+            outNames.Add(interner.Get(n.NameId));
+            return;
+        }
+        if (n.Kind == AstKind.Unit || (n.Kind == AstKind.Namespace && !inNamespace)) {
+            bool curInNs = inNamespace || (n.Kind == AstKind.Namespace && n.NameId > 0);
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                int cid = arena.GetChild(nodeId, i);
+                AstNode cn = arena.GetNode(cid);
+                // File-scoped `namespace Foo;` is a childless sibling preceding the declarations.
+                if (cn.Kind == AstKind.Namespace && cn.ListLen == 0 && cn.NameId > 0) {
+                    curInNs = true;
+                    continue;
+                }
+                RuntimeLocator.CollectGlobalTypeNames(arena, interner, cid, curInNs, outNames);
+            }
+        }
+    }
+
+    private static bool UsesTypeName(string text, string name) {
+        int from = 0;
+        while (true) {
+            int at = text.IndexOf(name, from);
+            if (at < 0) { return false; }
+            int end = at + name.Length;
+            bool startOk = at == 0 || !RuntimeLocator.IsIdentChar(text[at - 1]);
+            if (startOk && end < text.Length) {
+                char c = text[end];
+                if (c == '.' || c == '<' || c == '(') { return true; }
+            }
+            from = at + 1;
+        }
+    }
+
+    private static bool IsIdentChar(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    }
+
+    /// <summary>
+    /// Selects the runtime sources a closed-world program build compiles in place of the
+    /// prebuilt objects, grouped and flagged exactly like the CMake runtime rules: Core (-O2,
+    /// checks on), IO reactor in its multi-worker form (-O2, -DZAN_CO_DRIVER, the zanrt_io_mt
+    /// variant), timer/crash/sync/file/decimal (-Os), inflate (-O2), and the slab allocator
+    /// (-O2) only where --fast-alloc links zanrt_mem. Every group except Core is built with
+    /// --no-runtime-checks. rt_co.zan is left out: zanrt_io_mt already supplies the driver.
+    /// libzancrypto stays a prebuilt archive (its SIMD members are C).
+    /// </summary>
+    public static void CollectRuntimeSources(
+        string rtDir,
+        CompileOptions opts,
+        TargetSpec target,
+        List<string> paths,
+        List<int> flags,
+        List<string> fileDefines
+    ) {
+        TargetSpec t = target != null ? target : TargetSpec.Host();
+        int speedNoChecks = RuntimeSourceFlags.Runtime | RuntimeSourceFlags.SpeedOpt | RuntimeSourceFlags.NoChecks;
+        int sizeNoChecks = RuntimeSourceFlags.Runtime | RuntimeSourceFlags.NoChecks;
+
+        List<string> core = new List<string>();
+        List<string> coreFiles = Directory.GetFiles(rtDir + "/Core");
+        for (int i = 0; i < coreFiles.Count; i = i + 1) {
+            if (coreFiles[i].EndsWith(".zan")) { core.Add(coreFiles[i].Replace("\\", "/")); }
+        }
+        core.Sort();
+        for (int i = 0; i < core.Count; i = i + 1) {
+            RuntimeLocator.AddRtSource(core[i], RuntimeSourceFlags.Runtime | RuntimeSourceFlags.SpeedOpt, "", paths, flags, fileDefines);
+        }
+
+        string[] io = new string[8];
+        io[0] = "io/rt_io_plat.zan";
+        io[1] = "io/rt_io_addr.zan";
+        io[2] = "io/rt_io_gate.zan";
+        io[3] = "io/rt_io_dns.zan";
+        io[4] = "io/rt_io_reactor.zan";
+        io[5] = "io/rt_io_reactor_posix.zan";
+        io[6] = "io/rt_io_sched.zan";
+        io[7] = "io/rt_io_sched_worker.zan";
+        for (int i = 0; i < io.Length; i = i + 1) {
+            RuntimeLocator.AddRtSource(rtDir + "/" + io[i], speedNoChecks, "ZAN_CO_DRIVER", paths, flags, fileDefines);
+        }
+
+        string[] timer = new string[12];
+        timer[0] = "timer/rt_timer_abi.zan";
+        timer[1] = "timer/rt_timer_plat.zan";
+        timer[2] = "timer/rt_timer_defer.zan";
+        timer[3] = "timer/rt_timer_diag.zan";
+        timer[4] = "timer/rt_timer_core.zan";
+        timer[5] = "timer/rt_timer_co.zan";
+        timer[6] = "timer/rt_timer_misc.zan";
+        timer[7] = "timer/rt_timer_task.zan";
+        timer[8] = "timer/rt_timer_gc.zan";
+        timer[9] = "timer/rt_timer_gc_collect.zan";
+        timer[10] = "timer/rt_timer_leak.zan";
+        timer[11] = "timer/rt_timer_dbl.zan";
+        for (int i = 0; i < timer.Length; i = i + 1) {
+            RuntimeLocator.AddRtSource(rtDir + "/" + timer[i], sizeNoChecks, "", paths, flags, fileDefines);
+        }
+
+        RuntimeLocator.AddRtSource(rtDir + "/crash/rt_crash_win_io.zan", sizeNoChecks, "", paths, flags, fileDefines);
+        RuntimeLocator.AddRtSource(rtDir + "/crash/rt_crash_win_guard.zan", sizeNoChecks, "", paths, flags, fileDefines);
+        RuntimeLocator.AddRtSource(rtDir + "/crash/rt_crash_posix.zan", sizeNoChecks, "", paths, flags, fileDefines);
+
+        if (opts != null && opts.FastAlloc && (!t.IsApple || opts.EmitKind == "exe" || opts.EmitKind.Length == 0)) {
+            RuntimeLocator.AddRtSource(rtDir + "/mem/rt_mem_slab.zan", speedNoChecks, "", paths, flags, fileDefines);
+            RuntimeLocator.AddRtSource(rtDir + "/mem/rt_mem_alloc.zan", speedNoChecks, "", paths, flags, fileDefines);
+        }
+
+        string[] sync = new string[9];
+        sync[0] = "sync/rt_sync_plat.zan";
+        sync[1] = "sync/rt_sync_time.zan";
+        sync[2] = "sync/rt_sync_shm.zan";
+        sync[3] = "sync/rt_sync_thread.zan";
+        sync[4] = "sync/rt_sync_table.zan";
+        sync[5] = "sync/rt_sync_table_life.zan";
+        sync[6] = "sync/rt_sync_table_ops.zan";
+        sync[7] = "sync/rt_sync_net_sandbox.zan";
+        sync[8] = "sync/rt_sync_proc.zan";
+        for (int i = 0; i < sync.Length; i = i + 1) {
+            RuntimeLocator.AddRtSource(rtDir + "/" + sync[i], sizeNoChecks, "", paths, flags, fileDefines);
+        }
+
+        RuntimeLocator.AddRtSource(rtDir + "/file/rt_file_plat.zan", sizeNoChecks, "", paths, flags, fileDefines);
+        RuntimeLocator.AddRtSource(rtDir + "/file/rt_file_api.zan", sizeNoChecks, "", paths, flags, fileDefines);
+        RuntimeLocator.AddRtSource(rtDir + "/rt_decimal.zan", sizeNoChecks, "", paths, flags, fileDefines);
+        RuntimeLocator.AddRtSource(rtDir + "/zan_inflate.zan", speedNoChecks, "", paths, flags, fileDefines);
+    }
+
+    private static void AddRtSource(
+        string path,
+        int flag,
+        string define,
+        List<string> paths,
+        List<int> flags,
+        List<string> fileDefines
+    ) {
+        if (!File.Exists(path)) { return; }
+        paths.Add(path);
+        flags.Add(flag);
+        fileDefines.Add(define);
     }
 
     /// <summary>
@@ -339,6 +556,32 @@ public class RuntimeLocator {
         return dirs;
     }
 
+    /// <summary>
+    /// --runtime-from-source: true when the program itself (runtime sources excluded) needs
+    /// the IO reactor/async driver -- the condition under which the prebuilt link pulls
+    /// zanrt_io_mt and, through its zan__crash_install import, the crash reporter.
+    /// </summary>
+    public static bool ProgramNeedsIoRuntime(MirModule mir) {
+        bool needsIo = false;
+        bool needsSync = false;
+        bool needsFile = false;
+        bool needsDecimal = false;
+        bool needsInflate = false;
+        bool needsCo = false;
+        bool needsAsync = false;
+        RuntimeLocator.ScanMirRuntimeNeeds(
+            mir,
+            out needsIo,
+            out needsSync,
+            out needsFile,
+            out needsDecimal,
+            out needsInflate,
+            out needsCo,
+            out needsAsync
+        );
+        return needsIo || needsAsync;
+    }
+
     private static void ScanMirRuntimeNeeds(
         MirModule mir,
         out bool needsIo,
@@ -361,6 +604,7 @@ public class RuntimeLocator {
         for (int i = 0; i < mir.Funcs.Count; i = i + 1) {
             MirFunc fn = mir.Funcs[i];
             if (fn == null || fn.IsPruned) { continue; }
+            if (mir.RuntimeSourceFlagsOf(fn) != 0) { continue; }
             if (!fn.IsExtern) {
                 if (fn.IsAsync) {
                     needsAsync = true;

@@ -526,8 +526,21 @@ public partial class MirCodegen {
     }
 
     private void DeclareAllFunctions() {
+        // Runtime compiled into the module: exported definitions are created first, so an
+        // extern declaration of the same symbol (a cross-file [DllImport] with a looser
+        // signature) resolves to the definition's LLVM function and type.
+        if (this.mir.RuntimeSourceFiles.Count > 0) {
+            this.DeclareFunctionsPass(true);
+        }
+        this.DeclareFunctionsPass(false);
+    }
+
+    private void DeclareFunctionsPass(bool exportedDefsOnly) {
         for (int f = 0; f < this.mir.Funcs.Count; f = f + 1) {
             MirFunc fn = this.mir.Funcs[f];
+            if (exportedDefsOnly && (fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fn.ExternSymbolId <= 0)) {
+                continue;
+            }
             if (fn.IsPruned) {
                 this.funcDecls.Add(new FuncDeclInfo(f, fn.SymId, "", (nint)0, (nint)0, fn.ReturnTypeId, new List<int>(), fn.IsExtern));
                 continue;
@@ -556,21 +569,16 @@ public partial class MirCodegen {
             if (shouldDeclare) {
                 bool isStubbedExtern = this.IsStubbedExternFunc(fn);
                 fnVal = this.mod.GetNamedFunction(mangled);
+                bool isDefinition = !fn.IsExtern && fn.Blocks.Count > 0;
+                int rtFlags = this.mir.RuntimeSourceFlagsOf(fn);
+                if (fnVal != 0 && isDefinition && this.mod.IsDeclaration(fnVal)) {
+                    // A runtime definition following an extern declaration of the same symbol
+                    // (closed-world runtime): the definition decides the linkage.
+                    this.mod.SetLinkage(fnVal, this.DefinitionLinkage(fn, isStubbedExtern, rtFlags));
+                }
                 if (fnVal == 0) {
                     fnVal = this.mod.AddFunction(mangled, fnTy);
-                    bool isExportAttr = false;
-                    bool isWeakExport = false;
-                    if (fn.SymId > 0 && this.mir.Symbols != null) {
-                        Symbol fs = this.mir.Symbols.GetSymbol(fn.SymId);
-                        isExportAttr = (fs.ExtraFlags & SymExtraFlags.Export()) != 0;
-                        isWeakExport = (fs.ExtraFlags & SymExtraFlags.WeakExport()) != 0;
-                    }
-                    bool isExported = !isStubbedExtern && (fn.IsExtern || fn.ExternSymbolId > 0 || fn.IsEntry || isExportAttr);
-                    int linkage = isExported ? LlvmLinkage.External : LlvmLinkage.Internal;
-                    if (isWeakExport && !fn.IsExtern) {
-                        linkage = LlvmLinkage.WeakAny;
-                    }
-                    this.mod.SetLinkage(fnVal, linkage);
+                    this.mod.SetLinkage(fnVal, this.DefinitionLinkage(fn, isStubbedExtern, rtFlags));
                     if (isStubbedExtern) {
                         nint stubBb = this.mod.AppendBasicBlock(fnVal, "stub.entry");
                         this.builder.PositionAtEnd(stubBb);
@@ -583,8 +591,45 @@ public partial class MirCodegen {
                 }
             }
 
+            if (exportedDefsOnly) { continue; }
+            if (fnVal != 0 && !fn.IsExtern && fn.Blocks.Count > 0 && this.WantsOptSizeAttr(fn)) {
+                this.mod.AddFunctionAttr(fnVal, "optsize");
+            }
+
             this.funcDecls.Add(new FuncDeclInfo(f, fn.SymId, mangled, fnVal, fnTy, fn.ReturnTypeId, paramTypeIds, fn.IsExtern));
         }
+    }
+
+    // Per-function optimization level for runtime sources compiled into the program: runtime
+    // code keeps the -O2/-Os level its prebuilt object is built with, whatever the module's.
+    private bool WantsOptSizeAttr(MirFunc fn) {
+        int rtFlags = this.mir.RuntimeSourceFlagsOf(fn);
+        if (this.opts.OptimizeForSize) {
+            return (rtFlags & RuntimeSourceFlags.SpeedOpt) == 0;
+        }
+        return rtFlags != 0 && (rtFlags & RuntimeSourceFlags.SpeedOpt) == 0 &&
+            !this.opts.OptimizeForSize && this.opts.OptLevel > 0;
+    }
+
+    private int DefinitionLinkage(MirFunc fn, bool isStubbedExtern, int rtFlags) {
+        bool isExportAttr = false;
+        bool isWeakExport = false;
+        if (fn.SymId > 0 && this.mir.Symbols != null) {
+            Symbol fs = this.mir.Symbols.GetSymbol(fn.SymId);
+            isExportAttr = (fs.ExtraFlags & SymExtraFlags.Export()) != 0;
+            isWeakExport = (fs.ExtraFlags & SymExtraFlags.WeakExport()) != 0;
+        }
+        bool isExported = !isStubbedExtern && (fn.IsExtern || fn.ExternSymbolId > 0 || fn.IsEntry || isExportAttr);
+        if (isExported && !fn.IsExtern && !fn.IsEntry && rtFlags != 0) {
+            // Closed world: runtime exports are only reached from this module, so LLVM may
+            // inline them across the runtime/program boundary and drop the unused ones.
+            return LlvmLinkage.Internal;
+        }
+        int linkage = isExported ? LlvmLinkage.External : LlvmLinkage.Internal;
+        if (isWeakExport && !fn.IsExtern) {
+            linkage = LlvmLinkage.WeakAny;
+        }
+        return linkage;
     }
 
     private bool IsStubbedExternFunc(MirFunc fn) {
@@ -2848,6 +2893,13 @@ public partial class MirCodegen {
         nint entryBb = this.mod.AppendBasicBlock(mainFn, "entry");
         this.builder.PositionAtEnd(entryBb);
         this.EmitSaveMainArgs(mainFn, needsMainArgs);
+        // A runtime compiled into the module (--runtime-from-source) initializes its statics
+        // before the registrations below write into them.
+        int rtInitFid = this.mir.RuntimeStaticInitFuncId;
+        if (rtInitFid >= 0 && rtInitFid < this.funcDecls.Count && this.funcDecls[rtInitFid].FnVal != 0) {
+            FuncDeclInfo rtInitDecl = this.funcDecls[rtInitFid];
+            this.builder.BuildCall2(rtInitDecl.FnTy, rtInitDecl.FnVal, new nint[0], "");
+        }
         this.EmitRegisterClassDtors();
         this.EmitSafetyPrologue();
 

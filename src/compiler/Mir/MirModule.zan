@@ -31,6 +31,11 @@ public class MirModule {
     public HashSet<int> ReachableTypes;
     public HashSet<int> ReachableGenericSpecs;
     public HashSet<int> ReachableStaticGlobals;
+    /// fileId -> RuntimeSourceFlags of the pure-Zan runtime sources compiled into this
+    /// module (--runtime-from-source); empty for ordinary builds.
+    public Dictionary<int, int> RuntimeSourceFiles;
+    /// <summary>Static initializer of the runtime sources compiled into the module, or -1.</summary>
+    public int RuntimeStaticInitFuncId;
 
     private Dictionary<int, int> symToFuncId;
     private Dictionary<int, int> propGetterFuncId;
@@ -65,6 +70,8 @@ public class MirModule {
         this.ReachableTypes = new HashSet<int>();
         this.ReachableGenericSpecs = new HashSet<int>();
         this.ReachableStaticGlobals = new HashSet<int>();
+        this.RuntimeSourceFiles = new Dictionary<int, int>();
+        this.RuntimeStaticInitFuncId = -1;
         this.symToFuncId = new Dictionary<int, int>();
         this.propGetterFuncId = new Dictionary<int, int>();
         this.propSetterFuncId = new Dictionary<int, int>();
@@ -140,6 +147,141 @@ public class MirModule {
         int fid = accessorKind == 1 ? this.FindPropGetterFunc(propSymId) : this.FindPropSetterFunc(propSymId);
         if (fid >= 0) { return fid; }
         return this.FindPropAutoAccessorFunc(propSymId, accessorKind);
+    }
+
+    /// <summary>RuntimeSourceFlags of the runtime source file declaring fn, or 0 for program code.</summary>
+    public int RuntimeSourceFlagsOf(MirFunc fn) {
+        if (fn == null) { return 0; }
+        return this.RuntimeSourceFlagsOfSym(fn.SymId);
+    }
+
+    /// <summary>RuntimeSourceFlags of the runtime source file declaring symbol symId, or 0.</summary>
+    public int RuntimeSourceFlagsOfSym(int symId) {
+        if (this.RuntimeSourceFiles.Count == 0 || symId <= 0 || this.Symbols == null || this.Arena == null) {
+            return 0;
+        }
+        Symbol s = this.Symbols.GetSymbol(symId);
+        if (!s.IsValid() || s.AstNodeId < 0) { return 0; }
+        int fileId = this.Arena.GetNode(s.AstNodeId).Span.FileId;
+        int flags = 0;
+        if (this.RuntimeSourceFiles.TryGetValue(fileId, out flags)) { return flags; }
+        return 0;
+    }
+
+    /// <summary>
+    /// Closed-world link resolution for runtime sources compiled into the module: when several
+    /// definitions export the same symbol, a strong [Export] supersedes [Weak] fallbacks, which
+    /// become plain extern declarations of the winning definition (the linker's weak/strong rule).
+    /// Names in externallyDefined (strong definitions codegen emits itself) supersede weak ones too.
+    /// Returns the number of demoted weak definitions.
+    /// </summary>
+    public int ResolveWeakExportDefinitions(HashSet<string> externallyDefined) {
+        if (this.Symbols == null) { return 0; }
+        Dictionary<int, int> winner = new Dictionary<int, int>();
+        for (int f = 0; f < this.Funcs.Count; f = f + 1) {
+            MirFunc fn = this.Funcs[f];
+            if (fn == null || fn.IsExtern || fn.ExternSymbolId <= 0 || fn.SymId <= 0 || fn.Blocks.Count == 0) { continue; }
+            int prev = -1;
+            if (!winner.TryGetValue(fn.ExternSymbolId, out prev)) {
+                winner[fn.ExternSymbolId] = f;
+            } else if (this.IsWeakExportFunc(this.Funcs[prev]) && !this.IsWeakExportFunc(fn)) {
+                winner[fn.ExternSymbolId] = f;
+            }
+        }
+        int demoted = 0;
+        for (int f = 0; f < this.Funcs.Count; f = f + 1) {
+            MirFunc fn = this.Funcs[f];
+            if (fn == null || fn.IsExtern || fn.ExternSymbolId <= 0 || fn.SymId <= 0 || fn.Blocks.Count == 0) { continue; }
+            int w = -1;
+            bool superseded = winner.TryGetValue(fn.ExternSymbolId, out w) && w != f;
+            if (!superseded && externallyDefined != null && this.Interner != null) {
+                superseded = externallyDefined.Contains(this.Interner.Get(fn.ExternSymbolId));
+            }
+            if (superseded && this.IsWeakExportFunc(fn)) {
+                fn.IsExtern = true;
+                fn.Blocks.Clear();
+                demoted = demoted + 1;
+            }
+        }
+        return demoted;
+    }
+
+    /// <summary>
+    /// Removes runtime-source [ModuleInitializer] calls from the static initializer and prunes
+    /// those initializers (a runtime object the prebuilt link would not have pulled in must
+    /// not install itself). Returns the number of dropped initializers.
+    /// </summary>
+    public int DropRuntimeModuleInitializers() {
+        if (this.Symbols == null || this.StaticInitFuncId < 0 || this.StaticInitFuncId >= this.Funcs.Count) { return 0; }
+        HashSet<int> dropped = new HashSet<int>();
+        int droppedCount = 0;
+        for (int f = 0; f < this.Funcs.Count; f = f + 1) {
+            MirFunc fn = this.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.SymId <= 0 || this.RuntimeSourceFlagsOf(fn) == 0) { continue; }
+            Symbol s = this.Symbols.GetSymbol(fn.SymId);
+            if (s.IsValid() && (s.ExtraFlags & SymExtraFlags.ModuleInitializer()) != 0) {
+                dropped.Add(f);
+                droppedCount = droppedCount + 1;
+                fn.IsPruned = true;
+            }
+        }
+        if (droppedCount == 0) { return 0; }
+        MirFunc init = this.Funcs[this.StaticInitFuncId];
+        for (int b = 0; b < init.Blocks.Count; b = b + 1) {
+            MirBlock blk = init.Blocks[b];
+            for (int k = blk.Insts.Count - 1; k >= 0; k = k - 1) {
+                MirInst inst = blk.Insts[k];
+                if (inst.Op == MirOp.Call && (inst.Flags & MirInstFlags.DirectFuncId()) != 0 && dropped.Contains(inst.SymId)) {
+                    blk.Insts.RemoveAt(k);
+                }
+            }
+        }
+        return droppedCount;
+    }
+
+    /// <summary>
+    /// Moves the runtime sources' type initializers out of the program's static initializer
+    /// into their own function (RuntimeStaticInitFuncId), which main calls before it registers
+    /// the dtor/field-graph tables with the runtime. A prebuilt runtime has its statics set
+    /// before main; compiled in, its `s_dtorTable = 0`-style initializers would otherwise run
+    /// after the registration and wipe it. Returns the number of moved initializers.
+    /// </summary>
+    public int HoistRuntimeStaticInits() {
+        if (this.StaticInitFuncId < 0 || this.StaticInitFuncId >= this.Funcs.Count) { return 0; }
+        MirFunc init = this.Funcs[this.StaticInitFuncId];
+        if (init == null || init.Blocks.Count == 0) { return 0; }
+        MirBlock blk = init.Blocks[0];
+        List<MirInst> moved = new List<MirInst>();
+        for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+            MirInst inst = blk.Insts[k];
+            if (inst.Op != MirOp.Call || (inst.Flags & MirInstFlags.DirectFuncId()) == 0) { continue; }
+            if (inst.SymId < 0 || inst.SymId >= this.Funcs.Count) { continue; }
+            MirFunc callee = this.Funcs[inst.SymId];
+            if (callee == null || !callee.IsStaticInit) { continue; }
+            if (this.RuntimeSourceFlagsOfSym(callee.OwnerTypeSymId) == 0) { continue; }
+            moved.Add(inst);
+        }
+        if (moved.Count == 0) { return 0; }
+        for (int k = blk.Insts.Count - 1; k >= 0; k = k - 1) {
+            if (moved.Contains(blk.Insts[k])) { blk.Insts.RemoveAt(k); }
+        }
+        int nameId = this.Interner != null ? this.Interner.Intern("zan_runtime_static_init") : 0;
+        MirFunc rtInit = new MirFunc(0, 0, nameId, 0, this.Types.TypeVoid);
+        rtInit.IsStatic = true;
+        rtInit.IsStaticInit = true;
+        int fid = this.AddFunc(rtInit);
+        int bb = rtInit.AddBlock();
+        MirBlock rtBlk = rtInit.Blocks[bb];
+        for (int k = 0; k < moved.Count; k = k + 1) { rtBlk.AddInst(moved[k]); }
+        rtBlk.SetTerm(MirTerm.MakeReturn(-1, SourceSpan.Invalid()));
+        this.RuntimeStaticInitFuncId = fid;
+        return moved.Count;
+    }
+
+    private bool IsWeakExportFunc(MirFunc fn) {
+        if (fn == null || fn.SymId <= 0) { return false; }
+        Symbol s = this.Symbols.GetSymbol(fn.SymId);
+        return s.IsValid() && (s.ExtraFlags & SymExtraFlags.WeakExport()) != 0;
     }
 
     public int AddFunc(MirFunc fn) {
@@ -756,4 +898,15 @@ public class MirModule {
             default: return "op#" + Convert.ToString((int)op);
         }
     }
+}
+
+/// Per-file flags of pure-Zan runtime sources compiled into a program (--runtime-from-source),
+/// mirroring how CMake builds each prebuilt runtime object.
+public static class RuntimeSourceFlags {
+    /// The file is a runtime source (its exports are closed-world: internal linkage).
+    public const int Runtime = 1;
+    /// The prebuilt object is built at -O2; otherwise -Os (functions get `optsize`).
+    public const int SpeedOpt = 2;
+    /// The prebuilt object is built with --no-runtime-checks.
+    public const int NoChecks = 4;
 }

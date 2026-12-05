@@ -81,9 +81,29 @@ public class CompilerPipeline {
             return CompileResult.Fail(1, diag.ErrorCount(), diag.WarningCount(), metrics);
         }
 
+        // 1a. --runtime-from-source: the pure-Zan runtime joins the program as one closed world.
+        int programFileCount = sourceFiles.Count;
+        List<int> rtFlags = new List<int>();
+        List<string> rtDefines = new List<string>();
+        opts.RuntimeFromSourceActive = false;
+        if (CompilerPipeline.WantsRuntimeFromSource(opts, target)) {
+            string rtDir = RuntimeLocator.FindRuntimeSourceDir();
+            if (rtDir.Length == 0) {
+                diag.Warning("D0020", "--runtime-from-source: runtime sources (src/runtime) not found; linking the prebuilt runtime", SourceSpan.Invalid());
+            } else {
+                RuntimeLocator.CollectRuntimeSources(rtDir, opts, target, sourceFiles, rtFlags, rtDefines);
+                opts.RuntimeFromSourceActive = true;
+                if (logVerbose) {
+                    Console.WriteLine("[runtime] compiling " + Convert.ToString(rtFlags.Count) + " runtime source(s) from " + rtDir);
+                }
+            }
+        }
+        Dictionary<int, int> rtFileFlags = new Dictionary<int, int>();
+        HashSet<int> noCheckFileIds = new HashSet<int>();
+
         // 2. Read, lex, and parse all resolved .zan files.
         phaseStart = Stopwatch.GetTimestamp();
-        for (int i = 0; i < sourceFiles.Count; i = i + 1) {
+        for (int i = 0; i < programFileCount; i = i + 1) {
             string path = sourceFiles[i];
             if (!File.Exists(path)) {
                 diag.Error("D0001", "input file not found: " + path, SourceSpan.Invalid());
@@ -145,8 +165,54 @@ public class CompilerPipeline {
         }
         ControlCatalogSynth.Synthesize(arena, interner, diag, target, sourceMap, parser, unitRoots);
 
+        if (sourceFiles.Count > programFileCount) {
+            string shadow = RuntimeLocator.FindRuntimeShadowingType(arena, interner, unitRoots, sourceFiles, programFileCount);
+            if (shadow.Length > 0) {
+                diag.Warning("D0021", "--runtime-from-source: global type '" + shadow + "' shadows a name the runtime sources use; linking the prebuilt runtime", SourceSpan.Invalid());
+                while (sourceFiles.Count > programFileCount) { sourceFiles.RemoveAt(sourceFiles.Count - 1); }
+                rtFlags.Clear();
+                rtDefines.Clear();
+                opts.RuntimeFromSourceActive = false;
+            }
+        }
+
         if (!opts.NoPrelude) {
             BuiltinPrelude.InjectCorePrelude(arena, interner, diag, target, sourceMap, parser, unitRoots);
+        }
+
+        // 2b. Runtime sources parse after the program and the prelude: their many symbols get
+        //     the highest ids (symbol-indexed tables such as zan_rtti_direct stay as short as
+        //     the program's), and prelude injection only sees the program's own type names.
+        if (sourceFiles.Count > programFileCount) {
+            List<int> rtUnits = new List<int>();
+            for (int i = programFileCount; i < sourceFiles.Count; i = i + 1) {
+                string path = sourceFiles[i];
+                string text = File.ReadAllText(path);
+                int fileId = sourceMap.AddFile(path, text);
+                int rf = rtFlags[i - programFileCount];
+                rtFileFlags[fileId] = rf;
+                if ((rf & RuntimeSourceFlags.NoChecks) != 0) { noCheckFileIds.Add(fileId); }
+                Lexer lexer = new Lexer(fileId, text, interner, diag, target);
+                if (opts.Defines != null) {
+                    for (int d = 0; d < opts.Defines.Count; d = d + 1) {
+                        lexer.Define(opts.Defines[d]);
+                    }
+                }
+                string rd = rtDefines[i - programFileCount];
+                if (rd.Length > 0) { lexer.Define(rd); }
+                List<Token> tokens = lexer.Tokenize();
+                rtUnits.Add(parser.ParseUnit(fileId, tokens));
+            }
+            MacroExpander.ExpandAll(arena, interner, diag, target, sourceMap, parser, rtUnits);
+            for (int i = 0; i < rtUnits.Count; i = i + 1) {
+                unitRoots.Add(rtUnits[i]);
+            }
+            if (diag.HasErrors()) {
+                metrics.ParseMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
+                metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
+                DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, false, target, metrics);
+                return CompileResult.Fail(1, diag.ErrorCount(), diag.WarningCount(), metrics);
+            }
         }
         metrics.ParseMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
 
@@ -187,7 +253,19 @@ public class CompilerPipeline {
             Console.WriteLine("[mir] lowering and verifying");
         }
         phaseStart = Stopwatch.GetTimestamp();
-        MirModule mir = MirLowerer.Lower(arena, sema, interner, target, !opts.NoRuntimeChecks);
+        MirModule mir = MirLowerer.Lower(arena, sema, interner, target, !opts.NoRuntimeChecks, noCheckFileIds);
+        if (opts.RuntimeFromSourceActive) {
+            mir.RuntimeSourceFiles = rtFileFlags;
+            // Weak fallbacks lose to strong definitions inside the one module, and to the
+            // delegate retain/release/invoke hooks codegen emits for every executable.
+            HashSet<string> cgStrong = new HashSet<string>();
+            if (mir.EntryFuncId >= 0) {
+                cgStrong.Add("zan_backend_delegate_retain");
+                cgStrong.Add("zan_backend_delegate_release");
+                cgStrong.Add("zan_backend_delegate_invoke");
+            }
+            mir.ResolveWeakExportDefinitions(cgStrong);
+        }
         metrics.MirLowerMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
 
         phaseStart = Stopwatch.GetTimestamp();
@@ -201,6 +279,14 @@ public class CompilerPipeline {
             }
         } else {
             stats = MirPassRunner.RunAll(mir, diag, opts.StrictBounds);
+            if (opts.RuntimeFromSourceActive && !RuntimeLocator.ProgramNeedsIoRuntime(mir)) {
+                // Archive-pull parity: the crash reporter only installs itself when the
+                // prebuilt link would have pulled it (via the IO reactor).
+                mir.DropRuntimeModuleInitializers();
+            }
+        }
+        if (opts.RuntimeFromSourceActive) {
+            mir.HoistRuntimeStaticInits();
         }
         metrics.MirOptMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
         if (diag.HasErrors()) {
@@ -311,7 +397,8 @@ public class CompilerPipeline {
             cgOpts.SourceMap = sourceMap;
             // Parallel codegen units only for linked executables: the linker takes the
             // extra objects, while -c/-o x.o and the object cache expect exactly one file.
-            if (emitKind == "exe" && !cacheEligible && !target.IsWasm && !target.IsWindows) {
+            // A runtime compiled from source stays one module so LLVM inlines across it.
+            if (emitKind == "exe" && !cacheEligible && !target.IsWasm && !target.IsWindows && !opts.RuntimeFromSourceActive) {
                 cgOpts.CodegenUnits = opts.CodegenUnits;
             }
 
@@ -397,6 +484,15 @@ public class CompilerPipeline {
             metrics.PrintTimings(true);
         }
         return CompileResult.Ok(outPath, objPath, mirDump, stats, diag.WarningCount(), metrics);
+    }
+
+    // Closed-world runtime only for linked native executables with the default runtime
+    // (an explicit --runtime-obj, -c/--emit-obj/ll/bc/lib/dll and wasm keep the prebuilt path).
+    private static bool WantsRuntimeFromSource(CompileOptions opts, TargetSpec target) {
+        if (!opts.RuntimeFromSource || opts.CheckOnly || opts.CompileOnly || target.IsWasm) { return false; }
+        if (opts.RuntimeObjPath != null && opts.RuntimeObjPath.Length > 0) { return false; }
+        string kind = (opts.EmitKind != null && opts.EmitKind.Length > 0) ? opts.EmitKind : "exe";
+        return kind == "exe";
     }
 
     private static List<string> ExpandInputFiles(CompileOptions opts, DiagEngine diag) {
