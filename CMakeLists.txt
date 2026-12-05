@@ -4169,6 +4169,32 @@ add_test(NAME case_variadic_libc_extern
 set_tests_properties(case_variadic_libc_extern PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# Initializer Binding/collection lowering, reassigned-param ownership, type-param overload rank.
+add_test(NAME case_init_ownership_overload_parity
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/init_ownership_overload_parity.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/init_ownership_overload_parity.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/init_ownership_overload_parity${_exe_ext}
+    "-DEXTRA_FLAGS=-O1;--check-leaks;--arc-guard"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_init_ownership_overload_parity PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
+# Foreign char* at a page start (previous page PROT_NONE): runtime must not read [p-16, p).
+add_test(NAME case_zanc2_extern_string_page_start
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/extern_string_page_start.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/extern_string_page_start.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/zanc2_extern_string_page_start${_exe_ext}
+    "-DEXTRA_FLAGS=-O1"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_zanc2_extern_string_page_start PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
 # String ==/!= null-as-empty parity with Stage0 (ops_binary.c emit_str_nonnull):
 # two string values compare null as ""; a `null` literal operand stays an identity test.
 add_test(NAME case_str_value_eq_null

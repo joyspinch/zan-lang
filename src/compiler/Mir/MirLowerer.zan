@@ -344,6 +344,24 @@ public partial class MirLowerer {
         this.curMutableCaptureSyms = MirCaptureAnalyzer.FindMutableCapturedSyms(
             entry.BodyNodeId, nonRefParamSyms, this.Arena, this.Sema
         );
+        // A reassigned borrowed ARC parameter becomes an owned local (Stage0 parity): retain
+        // the caller's reference on entry and release whatever it holds at scope exit, so
+        // `t = p; p = q; q = t;` never frees the caller's object.
+        if (!fn.IsAsync) {
+            HashSet<int> reassigned = MirCaptureAnalyzer.FindReassignedSyms(entry.BodyNodeId, this.Arena, this.Sema);
+            for (int i = 0; i < nonRefParamSyms.Count; i = i + 1) {
+                int pid = nonRefParamSyms[i];
+                if (!reassigned.Contains(pid) || this.curMutableCaptureSyms.Contains(pid)) { continue; }
+                if (!this.symToLocal.ContainsKey(pid)) { continue; }
+                int lid = this.symToLocal[pid];
+                MirLocal pl = fn.Locals[lid];
+                if (!pl.IsParam || pl.IsRef || !pl.NeedsArc) { continue; }
+                SemaType pti = this.Sema.Types.GetType(pl.TypeId);
+                if (pti.Kind == TypeKind.Struct || pti.Kind == TypeKind.Nullable) { continue; }
+                this.Emit(MirInst.MakeArcOp(MirOp.Retain, lid, pl.TypeId, pl.Span));
+                this.scopes[this.scopes.Count - 1].ArcLocals.Add(lid);
+            }
+        }
         this.LiftMutableCapturedParams(nonRefParamSyms, declSpan);
 
         // Constructor initializer chain and instance field initializers.
@@ -3701,6 +3719,48 @@ public partial class MirLowerer {
         return this.LowerSafe1DArrayRead(arrLocal, idxLocal, exprType, n.Span);
     }
 
+    // `new T()` for a class or generic class with its parameterless constructor.
+    private int LowerNewDefaultObj(int exprType, SourceSpan span, out MirGenericSpec spec) {
+        SemaType objTi = this.Sema.Types.GetType(exprType);
+        int objLocal = this.AllocTemp(exprType, span);
+        spec = null;
+        if (objTi.Kind == TypeKind.GenericInst) {
+            spec = MirGenericBuilder.EnsureGenericSpec(this.module, exprType);
+            if (spec != null) {
+                if (!spec.IsStruct) { this.EnsureGenericSpecInterfaceImpls(spec); }
+                this.EnsureGenericSpecVirtualImpls(spec);
+            }
+            int specId = spec != null ? spec.SpecId : 0;
+            this.Emit(MirInst.MakeNewGenericObj(objLocal, exprType, objTi.SymId, specId, span));
+        } else {
+            spec = MirGenericBuilder.EnsureClassSpecIfGenericBase(this.module, exprType);
+            if (spec != null) {
+                if (!spec.IsStruct) { this.EnsureGenericSpecInterfaceImpls(spec); }
+                this.EnsureGenericSpecVirtualImpls(spec);
+            }
+            this.Emit(MirInst.MakeNewObj(objLocal, exprType, objTi.SymId, span));
+        }
+        this.TrackOwnedTemp(objLocal);
+        List<int> tpSyms = objTi.Kind == TypeKind.GenericInst ? this.Sema.Symbols.GetTypeParamList(objTi.SymId) : null;
+        List<int> tpArgs = objTi.Kind == TypeKind.GenericInst ? this.Sema.Types.GetTypeArgs(exprType) : null;
+        int ctorSymId = this.Sema.Symbols.ResolveCtorOverloadSubst(objTi.SymId, new List<int>(), tpSyms, tpArgs, this.Sema.Types);
+        int genOwner = objTi.Kind == TypeKind.GenericInst ? exprType : 0;
+        if (ctorSymId > 0) {
+            List<int> ctorArgs = new List<int>();
+            ctorArgs.Add(objLocal);
+            if (genOwner > 0) {
+                int specCtorFid = this.EnsureGenericFuncSpec(ctorSymId, exprType, null);
+                int argStart = this.curFunc.AppendArgs(ctorArgs);
+                this.Emit(MirInst.MakeCallDirectFunc(-1, this.Sema.Types.TypeVoid, specCtorFid, argStart, ctorArgs.Count, span));
+            } else {
+                this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, ctorSymId, ctorArgs, false, false, -1, span);
+            }
+        } else {
+            this.EmitDefaultCtorChain(objLocal, objTi.SymId, genOwner, span);
+        }
+        return objLocal;
+    }
+
     private int LowerNewObj(int nodeId, int exprType) {
         AstNode n = this.Arena.GetNode(nodeId);
         int ctorSymId = this.Sema.GetNodeSymbol(nodeId);
@@ -3895,6 +3955,15 @@ public partial class MirLowerer {
     private int LowerArrayInit(int nodeId, int exprType) {
         AstNode n = this.Arena.GetNode(nodeId);
         SemaType arrTi = this.Sema.Types.GetType(exprType);
+        // `List<T> x = [a, b]` / `{a, b}` typed as a collection (the checker keeps the
+        // expected type): build the collection and Add each item. Allocating an array
+        // and typing it as the List was memory-unsafe (Count 0, crashes).
+        if ((arrTi.Kind == TypeKind.Class || arrTi.Kind == TypeKind.GenericInst) && arrTi.SymId > 0) {
+            MirGenericSpec cSpec = null;
+            int coll = this.LowerNewDefaultObj(exprType, n.Span, out cSpec);
+            this.LowerObjectAndCollectionInit(nodeId, coll, exprType, arrTi, cSpec);
+            return coll;
+        }
         int elemType = arrTi.Kind == TypeKind.Array ? arrTi.ElemTypeId : this.Sema.Types.TypeI32;
 
         int lenLocal = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);

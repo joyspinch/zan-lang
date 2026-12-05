@@ -622,3 +622,28 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
 - 解析器认 `yield return/break`，但 Sema/MIR 没有任何处理：`IEnumerable<T>` 迭代器方法
   静默编成空序列（foreach 零次）。Stage0 有急切 List 改写与惰性状态机类合成
   （`parser_type_decl.c` `iter_desugar_method`）。仓内只有 3 个用例用到。
+
+## 分诊第 3 轮：初始化器、改写参数所有权、类型形参重载、页首外来串（2026-12-04）
+
+- **页首外来 char\***：`extern string` 返回的指针可能恰在页首、前一页不可读；`StrLen`/
+  `StrRetain`/`StrRelease` 读 `[p-8]` 就 SIGSEGV。不能用"页对齐即外来"判定——16 对齐的小
+  数组可以正好落在页首、头在前一页。照 Stage0 `zan_hdr_read_ok`：页内偏移 ≥16 走快路，
+  否则问 `zan_rt_hdr_readable(p, 16)`（Core 经 `DllImport("zantimer")` 调，同 `zan_rt_dbl_str`），
+  不可读则当外来串（strlen / 跳过 RC）。`case_zanc2_extern_string_page_start` 守住。
+- **对象初始化器给 `Binding<T>` 字段赋值**：`new Card { title = "x" }` 走
+  `LowerObjectAndCollectionInit` 的 Assign 分支，漏了普通赋值处的
+  `ShouldSynthesizeBinding`/`LowerBindingValue`——存进去的是裸串，`Get()` 读空、后续崩。
+  所有"按目标类型赋值"的入口（声明、赋值、实参、返回、初始化器）都要过同一合成。
+- **集合初始化器**：Dict 平铺对 `{ k1, v1, k2, v2 }`（单参 Add 解析不到就与下一项配对）、
+  成员集合初始化 `ages = { k, v }`（读出成员再递归 Add，不是赋值）、目标为类的 `[ ... ]`
+  （先默认构造再逐项 Add）。漏掉时表现为 `get_this___prop` 递归/空指针。
+- **被改写的借用参数**：参数默认借用；`t = p; p = q; q = t;` 会 `move` 出参数并在作用域末
+  释放调用方对象（调用方看到字段变 2 之类的垃圾）。修法：函数体内被赋值/`ref` 的 ARC 参数
+  入口 retain、挂进根作用域 ArcLocals（与结构体参数同机制，捕获成 cell 的除外）。
+  扫描用 `MirCaptureAnalyzer.FindReassignedSyms`。
+- **类型形参实参的重载排名**：`ScoreCallable` 给裸方法类型形参参数 +30（让 `List<T>` 胜过
+  `T` 接真 List）。但实参本身是开放类型形参 `X` 时，`IsAssignable(List<X>, X)` 因宽松检查为真
+  得 25，`Ins<T>(List<T>)` 反胜 `Ins<T>(T)`——ORM `this.db.Insert<T>(entity)` 把实体当 List
+  读，崩在 `get_this[]`，`items` 读到实体的 `id`。修法：开放类型形参实参对具体参数类型记 50。
+  症状线索：崩溃地址 = 小整数 − 16（把对象首字段当数组指针读计数）。
+- 以上由 `case_init_ownership_overload_parity`（含 leakcheck/arc-guard）守住。

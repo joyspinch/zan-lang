@@ -1382,8 +1382,12 @@ public partial class MirLowerer {
                 item.A >= 0 && item.B >= 0 && this.Arena.GetNode(item.A).Kind == AstKind.Ident) {
                 AstNode lhs = this.Arena.GetNode(item.A);
                 int fieldSym = objTi.SymId > 0 ? this.Sema.Symbols.LookupMember(objTi.SymId, lhs.NameId) : 0;
-                int val = this.LowerExpr(item.B);
+                if (fieldSym > 0 && this.TryLowerMemberCollectionInit(item, fieldSym, objLocal, ownerGen)) { continue; }
                 int fType = fieldSym > 0 ? this.SubstType(this.Sema.Symbols.GetSymbol(fieldSym).TypeId) : this.GetNodeTypeSubst(item.B);
+                int bindElem = 0;
+                int val = fieldSym > 0 && this.ShouldSynthesizeBinding(fType, item.B, out bindElem)
+                    ? this.LowerBindingValue(fType, bindElem, item.B, item.Span)
+                    : this.LowerExpr(item.B);
                 val = this.BoxIfNeeded(val, fType, item.Span);
                 if (fieldSym > 0 && this.Sema.Symbols.GetSymbol(fieldSym).Kind == SymbolKind.Property) {
                     this.LowerPropertyWrite(fieldSym, objLocal, ownerGen, val, fType, item.Span);
@@ -1420,6 +1424,19 @@ public partial class MirLowerer {
                 int addSym = this.Sema.Symbols.ResolveOverloadSubst(
                     objTi.SymId, addNameId, addArgTypes, ownerTpSyms, ownerTpArgs, this.Sema.Types
                 );
+                // Flat key/value items (`new Dict<K, V> { k1, v1, k2, v2 }`, Stage0 semantics):
+                // no single-argument Add, so the item pairs with the next one.
+                if (addSym <= 0 && addArgTypes.Count == 1 && i + 1 < initList.ListLen
+                    && this.Arena.GetNode(this.Arena.GetChild(initNodeId, i + 1)).Kind != AstKind.Assign) {
+                    int nextId = this.Arena.GetChild(initNodeId, i + 1);
+                    int nextLoc = this.LowerExpr(nextId);
+                    addCallArgs.Add(nextLoc);
+                    addArgTypes.Add(nextLoc >= 0 ? this.curFunc.Locals[nextLoc].TypeId : this.GetNodeTypeSubst(nextId));
+                    addSym = this.Sema.Symbols.ResolveOverloadSubst(
+                        objTi.SymId, addNameId, addArgTypes, ownerTpSyms, ownerTpArgs, this.Sema.Types
+                    );
+                    i = i + 1;
+                }
                 if (addSym > 0) {
                     if (ownerGen > 0) {
                         int specAddFid = this.EnsureGenericFuncSpec(addSym, exprType, null);
@@ -1431,6 +1448,38 @@ public partial class MirLowerer {
                 }
             }
         }
+    }
+
+    // `Member = { a, b }` / `Member = [ a, b ]` inside an object initializer, where the
+    // member is a non-array collection: C# collection-initializer semantics add each
+    // item to the member's existing collection (works for getter-only properties).
+    // Lowering the list as an array and storing it into a List-typed field crashed.
+    private bool TryLowerMemberCollectionInit(AstNode item, int memberSym, int objLocal, int ownerGen) {
+        AstNode rhs = this.Arena.GetNode(item.B);
+        if (rhs.Kind != AstKind.ArrayInit) { return false; }
+        Symbol ms = this.Sema.Symbols.GetSymbol(memberSym);
+        if (ms.Kind != SymbolKind.Field && ms.Kind != SymbolKind.Property) { return false; }
+        int mType = this.SubstType(ms.TypeId);
+        if (ownerGen > 0) {
+            List<int> tps = this.Sema.Symbols.GetTypeParamList(this.Sema.Types.GetType(ownerGen).SymId);
+            List<int> targs = this.Sema.Types.GetTypeArgs(ownerGen);
+            if (tps != null && targs != null) { mType = this.Sema.Types.SubstituteType(mType, tps, targs); }
+        }
+        SemaType mTi = this.Sema.Types.GetType(mType);
+        if (mTi.Kind == TypeKind.Array || mTi.SymId <= 0) { return false; }
+        if (mTi.Kind != TypeKind.Class && mTi.Kind != TypeKind.GenericInst) { return false; }
+        int cur = -1;
+        if (ms.Kind == SymbolKind.Property) {
+            cur = this.LowerPropertyRead(memberSym, objLocal, ownerGen, mType, item.Span);
+        } else {
+            int fIdx = ms.SlotIndex;
+            int fFlags = MirInstFlags.None();
+            if (ownerGen > 0) { this.ResolveFieldAccessLayout(ownerGen, memberSym, ref fIdx, ref fFlags); }
+            cur = this.AllocTemp(mType, item.Span);
+            this.Emit(MirInst.MakeGetField(cur, mType, objLocal, memberSym, fIdx, fFlags, item.Span));
+        }
+        this.LowerObjectAndCollectionInit(item.B, cur, mType, mTi, null);
+        return true;
     }
 
     // ---- Decimal Runtime Link Marker & Boxing Helpers ----
