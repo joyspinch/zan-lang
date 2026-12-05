@@ -36,6 +36,13 @@ public partial class AndroidPlatform {
     private long frameToken = 0L;
     private long pendingToken = 0L;
 
+    // ANativeWindow_setFrameRate（API30）：动画期间请求面板最高刷新率，空闲约 1 s 后回落 60 Hz 省电。
+    private static nint fnSetFrameRate = (nint)0;
+    private double maxPanelHz = -1.0;        // <0 未查询
+    private double appliedFrameRate = 0.0;   // 当前 Surface 上已请求的帧率（0 = 未设置）
+    private long lastFrameRequestMs = 0L;
+    private const long IdleFrameRateMs = 1000L;
+
     internal long refreshCheckedMs = 0L;
     private double refreshHz = 60.0;
     private double refreshCallbackHz = 0.0;
@@ -49,6 +56,7 @@ public partial class AndroidPlatform {
         AndroidPlatform.fnChoreoPost = Interop.Symbol(lib, "AChoreographer_postFrameCallback");
         AndroidPlatform.fnChoreoPost64 = Interop.Symbol(lib, "AChoreographer_postFrameCallback64");
         AndroidPlatform.fnChoreoRegisterRefresh = Interop.Symbol(lib, "AChoreographer_registerRefreshRateCallback");
+        AndroidPlatform.fnSetFrameRate = Interop.Symbol(lib, "ANativeWindow_setFrameRate");
     }
 
     // 必须在应用线程（有 Looper）调用：实例绑定到调用线程的 Looper。
@@ -71,10 +79,53 @@ public partial class AndroidPlatform {
         this.frameReady = false;
     }
 
+    // 新 Surface（附着/重建）上的帧率偏好需重新设置。
+    internal void ResetFrameRate() {
+        this.appliedFrameRate = 0.0;
+        this.maxPanelHz = -1.0;
+    }
+
+    private void ApplyFrameRate(double hz) {
+        nint anw = this.nativeWindow;
+        if (anw == (nint)0 || AndroidPlatform.fnSetFrameRate == (nint)0) { return; }
+        float f = (float)hz;
+        // compatibility = ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT(0)
+        if (NativeMemory.InvokeWithCC<int>("c", AndroidPlatform.fnSetFrameRate, anw, f, 0) == 0) {
+            this.appliedFrameRate = hz;
+        }
+    }
+
+    // 动画在跑（请求了显示帧）：把 Surface 帧率抬到面板最高档（仅 >60 Hz 面板）。
+    private void BoostFrameRate() {
+        this.lastFrameRequestMs = Stopwatch.GetMilliseconds();
+        AndroidPlatform.ResolveChoreographer();
+        if (AndroidPlatform.fnSetFrameRate == (nint)0) { return; }
+        if (this.maxPanelHz < 0.0) {
+            this.maxPanelHz = AndroidJni.DisplayMaxRefreshRate(this.activity);
+        }
+        if (this.maxPanelHz <= 60.5) { return; }
+        if (this.appliedFrameRate < this.maxPanelHz - 0.5) { this.ApplyFrameRate(this.maxPanelHz); }
+    }
+
+    // 等待循环在阻塞前调用：返回值为允许阻塞的上限（毫秒，-1 = 不限）。
+    // 高帧率空闲满 1 s 回落 60 Hz；未满则把阻塞截到到期点，保证能按时回落。
+    internal int IdleFrameRate(int wait) {
+        if (this.appliedFrameRate <= 60.5) { return wait; }
+        long idle = Stopwatch.GetMilliseconds() - this.lastFrameRequestMs;
+        if (idle >= IdleFrameRateMs) {
+            this.ApplyFrameRate(60.0);
+            return wait;
+        }
+        int left = (int)(IdleFrameRateMs - idle) + 1;
+        if (wait < 0 || wait > left) { return left; }
+        return wait;
+    }
+
     public override bool RequestDisplayFrame(nint hwnd) {
         if (this.app == (nint)0 || this.nativeWindow == (nint)0 || this.closed || this.paused) { return false; }
         if (this.framePending || this.frameReady) { return true; }
         if (!this.EnsureChoreographer()) { return false; }
+        this.BoostFrameRate();
         nint post = AndroidPlatform.fnChoreoPost64 != (nint)0 ? AndroidPlatform.fnChoreoPost64 : AndroidPlatform.fnChoreoPost;
         if (post == (nint)0) { return false; }
         this.frameToken = this.frameToken + 1L;

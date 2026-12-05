@@ -1,6 +1,7 @@
 #if ANDROID
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 using Gui.Backend;
 
 namespace Gui.Platform.Android;
@@ -9,6 +10,7 @@ namespace Gui.Platform.Android;
 // 应用线程的 env 在首次使用时 AttachCurrentThread，android_main 收尾时 Detach（ART 要求线程退出前分离）。
 internal static class AndroidJni {
     // JNINativeInterface 槽位
+    private const int SlotFindClass = 6;
     private const int SlotExceptionClear = 17;
     private const int SlotPushLocalFrame = 19;
     private const int SlotPopLocalFrame = 20;
@@ -17,15 +19,21 @@ internal static class AndroidJni {
     private const int SlotGetObjectClass = 31;
     private const int SlotGetMethodId = 33;
     private const int SlotCallObjectMethodA = 36;
+    private const int SlotCallBooleanMethodA = 39;
     private const int SlotCallFloatMethodA = 57;
+    private const int SlotCallVoidMethodA = 63;
+    private const int SlotGetFieldId = 94;
+    private const int SlotSetIntField = 109;
     private const int SlotGetStaticMethodId = 113;
+    private const int SlotCallStaticObjectMethodA = 116;
     private const int SlotCallStaticVoidMethodA = 143;
+    private const int SlotNewString = 163;
     private const int SlotGetStringLength = 164;
     private const int SlotGetStringChars = 165;
     private const int SlotReleaseStringChars = 166;
     private const int SlotNewStringUtf = 167;
-    private const int SlotGetStringUtfChars = 169;
-    private const int SlotReleaseStringUtfChars = 170;
+    private const int SlotGetArrayLength = 171;
+    private const int SlotGetObjectArrayElement = 173;
     private const int SlotRegisterNatives = 215;
     private const int SlotExceptionCheck = 228;
     // JNIInvokeInterface 槽位
@@ -56,9 +64,11 @@ internal static class AndroidJni {
         return false;
     }
 
-    // 只能在应用线程调用。
+    // 当前线程的 JNIEnv。只有 glue 应用线程会被 AttachCurrentThread（并在 android_main 收尾分离）；
+    // 其它未附着的线程拿不到 env（返回 0）——附着了不分离的线程退出时 ART 会直接中止进程。
     internal static nint AppEnv(nint activity) {
-        if (AndroidJni.appEnv != (nint)0) { return AndroidJni.appEnv; }
+        bool onApp = AndroidNative.PthreadSelf() == AndroidGlue.appThread;
+        if (onApp && AndroidJni.appEnv != (nint)0) { return AndroidJni.appEnv; }
         if (activity == (nint)0) { return (nint)0; }
         nint vm = Marshal.ReadIntPtr(activity, AndroidNative.ActivityVm);
         if (vm == (nint)0) { return (nint)0; }
@@ -67,13 +77,13 @@ internal static class AndroidJni {
         Marshal.WriteIntPtr(slot, 0, (nint)0);
         nint vmTable = Marshal.ReadIntPtr(vm, 0);
         int rc = NativeMemory.InvokeWithCC<int>("c", Marshal.ReadIntPtr(vmTable, VmGetEnv * 8), vm, slot, JniVersion16);
-        if (rc != 0) {
+        if (rc != 0 && onApp) {
             rc = NativeMemory.InvokeWithCC<int>("c", Marshal.ReadIntPtr(vmTable, VmAttachCurrentThread * 8), vm, slot, (nint)0);
             if (rc == 0) { AndroidJni.appEnvAttached = 1; }
         }
         nint env = rc == 0 ? Marshal.ReadIntPtr(slot, 0) : (nint)0;
         NativeMemory.Free(slot);
-        AndroidJni.appEnv = env;
+        if (onApp) { AndroidJni.appEnv = env; }
         return env;
     }
 
@@ -90,7 +100,7 @@ internal static class AndroidJni {
         NativeMemory.InvokeWithCC<int>("c", Marshal.ReadIntPtr(vmTable, VmDetachCurrentThread * 8), vm);
     }
 
-    private static nint MethodId(nint env, nint cls, string name, string sig, bool isStatic) {
+    internal static nint MethodId(nint env, nint cls, string name, string sig, bool isStatic) {
         nint cn = Marshal.StringToHGlobalUtf8(name);
         nint cs = Marshal.StringToHGlobalUtf8(sig);
         nint mid = (nint)0;
@@ -104,7 +114,7 @@ internal static class AndroidJni {
         return mid;
     }
 
-    private static nint CallObject(nint env, nint obj, string name, string sig, nint args) {
+    internal static nint CallObject(nint env, nint obj, string name, string sig, nint args) {
         if (obj == (nint)0) { return (nint)0; }
         nint cls = NativeMemory.InvokeWithCC<nint>("c", AndroidJni.Fn(env, SlotGetObjectClass), env, obj);
         if (cls == (nint)0) { return (nint)0; }
@@ -113,6 +123,183 @@ internal static class AndroidJni {
         nint r = NativeMemory.InvokeWithCC<nint>("c", AndroidJni.Fn(env, SlotCallObjectMethodA), env, obj, mid, args);
         if (AndroidJni.CheckClear(env)) { return (nint)0; }
         return r;
+    }
+
+    internal static void DeleteLocal(nint env, nint obj) {
+        if (obj != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", AndroidJni.Fn(env, SlotDeleteLocalRef), env, obj);
+        }
+    }
+
+    internal static bool PushFrame(nint env, int capacity) {
+        if (NativeMemory.InvokeWithCC<int>("c", AndroidJni.Fn(env, SlotPushLocalFrame), env, capacity) != 0) {
+            AndroidJni.CheckClear(env);
+            return false;
+        }
+        return true;
+    }
+
+    internal static void PopFrame(nint env) {
+        AndroidJni.CheckClear(env);
+        NativeMemory.InvokeWithCC<nint>("c", AndroidJni.Fn(env, SlotPopLocalFrame), env, (nint)0);
+    }
+
+    // 实例 void 方法；args 为 jvalue 数组（每项 8 字节）或 0。返回是否无异常调用成功。
+    internal static bool CallVoid(nint env, nint obj, string name, string sig, nint args) {
+        if (obj == (nint)0) { return false; }
+        nint cls = NativeMemory.InvokeWithCC<nint>("c", AndroidJni.Fn(env, SlotGetObjectClass), env, obj);
+        if (cls == (nint)0) { return false; }
+        nint mid = AndroidJni.MethodId(env, cls, name, sig, false);
+        AndroidJni.DeleteLocal(env, cls);
+        if (mid == (nint)0) { return false; }
+        NativeMemory.InvokeWithCC<int>("c", AndroidJni.Fn(env, SlotCallVoidMethodA), env, obj, mid, args);
+        return !AndroidJni.CheckClear(env);
+    }
+
+    internal static bool CallBool(nint env, nint obj, string name, string sig, nint args) {
+        if (obj == (nint)0) { return false; }
+        nint cls = NativeMemory.InvokeWithCC<nint>("c", AndroidJni.Fn(env, SlotGetObjectClass), env, obj);
+        if (cls == (nint)0) { return false; }
+        nint mid = AndroidJni.MethodId(env, cls, name, sig, false);
+        AndroidJni.DeleteLocal(env, cls);
+        if (mid == (nint)0) { return false; }
+        int r = NativeMemory.InvokeWithCC<int>("c", AndroidJni.Fn(env, SlotCallBooleanMethodA), env, obj, mid, args) & 0xFF;
+        if (AndroidJni.CheckClear(env)) { return false; }
+        return r != 0;
+    }
+
+    internal static float CallFloat(nint env, nint obj, string name) {
+        if (obj == (nint)0) { return 0.0f; }
+        nint cls = NativeMemory.InvokeWithCC<nint>("c", AndroidJni.Fn(env, SlotGetObjectClass), env, obj);
+        if (cls == (nint)0) { return 0.0f; }
+        nint mid = AndroidJni.MethodId(env, cls, name, "()F", false);
+        AndroidJni.DeleteLocal(env, cls);
+        if (mid == (nint)0) { return 0.0f; }
+        float f = NativeMemory.InvokeWithCC<float>("c", AndroidJni.Fn(env, SlotCallFloatMethodA), env, obj, mid, (nint)0);
+        if (AndroidJni.CheckClear(env)) { return 0.0f; }
+        return f;
+    }
+
+    internal static nint FindClass(nint env, string name) {
+        nint cn = Marshal.StringToHGlobalUtf8(name);
+        if (cn == (nint)0) { return (nint)0; }
+        nint cls = NativeMemory.InvokeWithCC<nint>("c", AndroidJni.Fn(env, SlotFindClass), env, cn);
+        Marshal.FreeHGlobal(cn);
+        if (AndroidJni.CheckClear(env)) { return (nint)0; }
+        return cls;
+    }
+
+    internal static nint CallStaticObject(nint env, nint cls, string name, string sig, nint args) {
+        if (cls == (nint)0) { return (nint)0; }
+        nint mid = AndroidJni.MethodId(env, cls, name, sig, true);
+        if (mid == (nint)0) { return (nint)0; }
+        nint r = NativeMemory.InvokeWithCC<nint>("c", AndroidJni.Fn(env, SlotCallStaticObjectMethodA), env, cls, mid, args);
+        if (AndroidJni.CheckClear(env)) { return (nint)0; }
+        return r;
+    }
+
+    internal static bool SetIntField(nint env, nint obj, string name, int value) {
+        if (obj == (nint)0) { return false; }
+        nint cls = NativeMemory.InvokeWithCC<nint>("c", AndroidJni.Fn(env, SlotGetObjectClass), env, obj);
+        if (cls == (nint)0) { return false; }
+        nint cn = Marshal.StringToHGlobalUtf8(name);
+        nint cs = Marshal.StringToHGlobalUtf8("I");
+        nint fid = NativeMemory.InvokeWithCC<nint>("c", AndroidJni.Fn(env, SlotGetFieldId), env, cls, cn, cs);
+        Marshal.FreeHGlobal(cn);
+        Marshal.FreeHGlobal(cs);
+        AndroidJni.DeleteLocal(env, cls);
+        if (AndroidJni.CheckClear(env) || fid == (nint)0) { return false; }
+        NativeMemory.InvokeWithCC<int>("c", AndroidJni.Fn(env, SlotSetIntField), env, obj, fid, value);
+        return !AndroidJni.CheckClear(env);
+    }
+
+    internal static int ArrayLength(nint env, nint arr) {
+        if (arr == (nint)0) { return 0; }
+        return NativeMemory.InvokeWithCC<int>("c", AndroidJni.Fn(env, SlotGetArrayLength), env, arr);
+    }
+
+    internal static nint ArrayElement(nint env, nint arr, int index) {
+        nint e = NativeMemory.InvokeWithCC<nint>("c", AndroidJni.Fn(env, SlotGetObjectArrayElement), env, arr, index);
+        if (AndroidJni.CheckClear(env)) { return (nint)0; }
+        return e;
+    }
+
+    // Zan 字符串 → java.lang.String（UTF-8 自行解码成 UTF-16，含代理对；不走修订版 UTF-8）。
+    internal static nint NewJString(nint env, string text) {
+        byte[] b = Encoding.GetBytes(text != null ? text : "");
+        int n = b.Length;
+        nint u16 = NativeMemory.Alloc(n * 4 + 4);
+        if (u16 == (nint)0) { return (nint)0; }
+        int count = 0;
+        int i = 0;
+        while (i < n) {
+            int c = (int)b[i];
+            int cp = 0xFFFD;
+            int need = 0;
+            if (c < 0x80) { cp = c; } else if (c >= 0xF0) { cp = c & 0x07; need = 3; } else if (c >= 0xE0) { cp = c & 0x0F; need = 2; } else if (c >= 0xC0) { cp = c & 0x1F; need = 1; }
+            i = i + 1;
+            for (int k = 0; k < need && i < n; k = k + 1) {
+                cp = (cp << 6) | ((int)b[i] & 0x3F);
+                i = i + 1;
+            }
+            if (cp >= 0x10000) {
+                cp = cp - 0x10000;
+                Marshal.WriteInt16(u16, count * 2, (short)(0xD800 + (cp >> 10)));
+                Marshal.WriteInt16(u16, count * 2 + 2, (short)(0xDC00 + (cp & 0x3FF)));
+                count = count + 2;
+            } else {
+                Marshal.WriteInt16(u16, count * 2, (short)cp);
+                count = count + 1;
+            }
+        }
+        nint js = NativeMemory.InvokeWithCC<nint>("c", AndroidJni.Fn(env, SlotNewString), env, u16, count);
+        NativeMemory.Free(u16);
+        if (AndroidJni.CheckClear(env)) { return (nint)0; }
+        return js;
+    }
+
+    // java.lang.String → Zan 字符串（UTF-16 → UTF-8，合并代理对）。
+    internal static string ReadJString(nint env, nint jstr) {
+        if (jstr == (nint)0) { return ""; }
+        int n = NativeMemory.InvokeWithCC<int>("c", AndroidJni.Fn(env, SlotGetStringLength), env, jstr);
+        if (n <= 0) { return ""; }
+        nint chars = NativeMemory.InvokeWithCC<nint>("c", AndroidJni.Fn(env, SlotGetStringChars), env, jstr, (nint)0);
+        if (chars == (nint)0) { AndroidJni.CheckClear(env); return ""; }
+        byte[] outBytes = new byte[n * 3];
+        int o = 0;
+        int i = 0;
+        while (i < n) {
+            int cp = (int)Marshal.ReadInt16(chars, i * 2) & 0xFFFF;
+            i = i + 1;
+            if (cp >= 0xD800 && cp <= 0xDBFF && i < n) {
+                int lo = (int)Marshal.ReadInt16(chars, i * 2) & 0xFFFF;
+                if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    i = i + 1;
+                }
+            }
+            if (cp < 0x80) {
+                outBytes[o] = (byte)cp;
+                o = o + 1;
+            } else if (cp < 0x800) {
+                outBytes[o] = (byte)(0xC0 | (cp >> 6));
+                outBytes[o + 1] = (byte)(0x80 | (cp & 0x3F));
+                o = o + 2;
+            } else if (cp < 0x10000) {
+                outBytes[o] = (byte)(0xE0 | (cp >> 12));
+                outBytes[o + 1] = (byte)(0x80 | ((cp >> 6) & 0x3F));
+                outBytes[o + 2] = (byte)(0x80 | (cp & 0x3F));
+                o = o + 3;
+            } else {
+                outBytes[o] = (byte)(0xF0 | (cp >> 18));
+                outBytes[o + 1] = (byte)(0x80 | ((cp >> 12) & 0x3F));
+                outBytes[o + 2] = (byte)(0x80 | ((cp >> 6) & 0x3F));
+                outBytes[o + 3] = (byte)(0x80 | (cp & 0x3F));
+                o = o + 4;
+            }
+        }
+        NativeMemory.InvokeWithCC<int>("c", AndroidJni.Fn(env, SlotReleaseStringChars), env, jstr, chars);
+        return Encoding.GetString(outBytes, 0, o);
     }
 
     // Activity.getWindowManager().getDefaultDisplay().getRefreshRate()；失败回 0。
@@ -139,6 +326,28 @@ internal static class AndroidJni {
         AndroidJni.CheckClear(env);
         NativeMemory.InvokeWithCC<nint>("c", AndroidJni.Fn(env, SlotPopLocalFrame), env, (nint)0);
         return hz;
+    }
+
+    // Display.getSupportedModes() 里最高的刷新率（应用线程）；失败回 0。
+    internal static double DisplayMaxRefreshRate(nint activity) {
+        nint env = AndroidJni.AppEnv(activity);
+        nint act = activity != (nint)0 ? Marshal.ReadIntPtr(activity, AndroidNative.ActivityClazz) : (nint)0;
+        if (env == (nint)0 || act == (nint)0) { return 0.0; }
+        if (!AndroidJni.PushFrame(env, 16)) { return 0.0; }
+        double best = 0.0;
+        nint wm = AndroidJni.CallObject(env, act, "getWindowManager", "()Landroid/view/WindowManager;", (nint)0);
+        nint display = AndroidJni.CallObject(env, wm, "getDefaultDisplay", "()Landroid/view/Display;", (nint)0);
+        nint modes = AndroidJni.CallObject(env, display, "getSupportedModes", "()[Landroid/view/Display$Mode;", (nint)0);
+        int n = AndroidJni.ArrayLength(env, modes);
+        for (int i = 0; i < n && i < 64; i = i + 1) {
+            nint mode = AndroidJni.ArrayElement(env, modes, i);
+            if (mode == (nint)0) { continue; }
+            float hz = AndroidJni.CallFloat(env, mode, "getRefreshRate");
+            if (hz > 1.0f && hz <= 1000.0f && (double)hz > best) { best = (double)hz; }
+            AndroidJni.DeleteLocal(env, mode);
+        }
+        AndroidJni.PopFrame(env);
+        return best;
     }
 
     // 壳内 dev.zan.app.ZanIme：NativeActivity 的 dlopen 不进类加载器的库表，Java 侧 native 方法
@@ -244,14 +453,7 @@ internal static class AndroidJni {
     internal static void ImeSetComposing(nint env, nint text) {
         AndroidPlatform p = AndroidPlatform.current;
         if (env == (nint)0 || p == null) { return; }
-        string s = "";
-        if (text != (nint)0) {
-            nint utf = NativeMemory.InvokeWithCC<nint>("c", AndroidJni.Fn(env, SlotGetStringUtfChars), env, text, (nint)0);
-            if (utf != (nint)0) {
-                s = Marshal.PtrToStringUtf8(utf);
-                NativeMemory.InvokeWithCC<int>("c", AndroidJni.Fn(env, SlotReleaseStringUtfChars), env, text, utf);
-            }
-        }
+        string s = AndroidJni.ReadJString(env, text);
         p.SetImeComposing(s != null ? s : "");
     }
 }

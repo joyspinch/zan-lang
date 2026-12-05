@@ -24,10 +24,14 @@ public partial class AndroidPlatform : MobileBase {
     private bool closed = false;
     private bool backAsEscape = false;
     private AndroidInput input;
+    private int uiPending = 0; // 待 UI 线程执行的工作位：1 = 系统栏
 
     public AndroidPlatform() {
         this.input = new AndroidInput(this);
         this.focused = false;
+        // 默认沉浸式（与旧 C 壳一致）：状态栏、导航栏都隐藏，首次获得焦点时生效。
+        this.statusBarVisible = false;
+        this.navBarVisible = false;
         AndroidPlatform.current = this;
         this.AttachGlue();
     }
@@ -149,6 +153,59 @@ public partial class AndroidPlatform : MobileBase {
         }
     }
 
+    // ---- 系统栏 / 剪贴板（JNI）----
+    private void RequestUiWork(int bits) {
+        if (this.app == (nint)0) { return; }
+        lock (this.queueLock) { this.uiPending = this.uiPending | bits; }
+        AndroidUiPost.Post();
+    }
+
+    // Java UI 线程（AndroidGlue.ZanAndroidUiPipe）。
+    internal void RunUiWork() {
+        int bits = 0;
+        bool sv = false;
+        bool nv = false;
+        int style = 0;
+        int color = 0;
+        lock (this.queueLock) {
+            bits = this.uiPending;
+            this.uiPending = 0;
+            sv = this.statusBarVisible;
+            nv = this.navBarVisible;
+            style = this.statusBarStyle;
+            color = this.statusBarColor;
+        }
+        if ((bits & 1) != 0) { AndroidSystemUi.Apply(this.activity, sv, nv, style, color); }
+    }
+
+    public override void SystemBarSetStatus(bool vis, int style, int color) {
+        lock (this.queueLock) {
+            this.statusBarVisible = vis;
+            this.statusBarStyle = style;
+            this.statusBarColor = color;
+        }
+        this.RequestUiWork(1);
+    }
+
+    public override void SystemBarSetNavVisible(bool vis) {
+        lock (this.queueLock) { this.navBarVisible = vis; }
+        this.RequestUiWork(1);
+    }
+
+    public override bool ClipboardSet(string text) {
+        string t = text != null ? text : "";
+        this.clipboardText = t;
+        if (this.activity == (nint)0) { return true; }
+        AndroidSystemUi.ClipboardSet(this.activity, t);
+        return true;
+    }
+
+    public override string ClipboardGet() {
+        if (this.activity == (nint)0) { return this.clipboardText; }
+        string s = AndroidSystemUi.ClipboardGet(this.activity);
+        return s != null ? s : this.clipboardText;
+    }
+
     // ---- glue 命令（应用线程，glue 在 pre/post 里已同步 app->window 等字段）----
     internal void HandleAppCmd(int cmd) {
         if (cmd == 1) { // INIT_WINDOW
@@ -167,6 +224,7 @@ public partial class AndroidPlatform : MobileBase {
             this.ContentRectChanged();
         } else if (cmd == 6) { // GAINED_FOCUS
             this.focused = true;
+            this.RequestUiWork(1);
             this.refreshCheckedMs = 0L;
             this.PushInput(14, 0, 0, 0, 0, 0, 0);
         } else if (cmd == 7) { // LOST_FOCUS
@@ -200,6 +258,7 @@ public partial class AndroidPlatform : MobileBase {
         this.visible = true;
         this.cpuFullNext = true;
         this.InvalidateDisplayFrame();
+        this.ResetFrameRate();
         this.refreshCheckedMs = 0L;
         if (w > 0 && h > 0) {
             this.clientWidth = w;
@@ -230,6 +289,7 @@ public partial class AndroidPlatform : MobileBase {
         if (w <= 0 || h <= 0) { return; }
         // 原地尺寸变更：重建 EGL 表面以适配新几何。
         this.DropSurface(anw);
+        this.appliedFrameRate = 0.0;
         this.cpuFullNext = true;
         this.clientWidth = w;
         this.clientHeight = h;
@@ -320,6 +380,7 @@ public partial class AndroidPlatform : MobileBase {
         if (ms == 0 || this.frameReady) { return 0; }
         int wait = ms;
         if (this.input.FlingActive() && (wait < 0 || wait > 16)) { wait = 16; }
+        wait = this.IdleFrameRate(wait);
         this.PollLooper(wait);
         this.PumpLooper();
         this.input.TickFling();

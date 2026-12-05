@@ -17,6 +17,11 @@ internal static class AndroidGlue {
     // 以下两字段在 Zan 静态初始化之前写入：不得带初始化器，否则 main 里的静态初始化会把它们清零。
     internal static nint app;
     internal static nint scratch;
+    internal static nint appThread;
+    // Java UI 线程的 ALooper 与被包住的 glue 原回调（UI 线程写，同样不得带初始化器）。
+    internal static nint uiLooper;
+    internal static nint origFocusChanged;
+    internal static int mainDone;
 
     // 应用线程入口（Zan 运行时尚未初始化）：只做原生调用，不碰托管对象与字符串。
     // 生成的 main 经 dladdr(本库) + dlopen(NOLOAD) + dlsym 取得：同模块里声明名为 main 的
@@ -24,6 +29,8 @@ internal static class AndroidGlue {
     [UnmanagedCallersOnly(EntryPoint = "android_main")]
     public static void AndroidMain(nint appPtr) {
         AndroidGlue.app = appPtr;
+        AndroidGlue.appThread = AndroidNative.PthreadSelf();
+        AndroidGlue.HookUiThread(appPtr);
         // scratch：argv[2](0..16) "zan\0"(16..20) "main\0"(20..25) pollOnce 出参 events(32..36) data(40..48) Dl_info(48..80)
         nint block = AndroidNative.Malloc(96L);
         if (block == (nint)0) { return; }
@@ -44,9 +51,47 @@ internal static class AndroidGlue {
         AndroidGlue.DrainUntilDestroyed(appPtr, block);
     }
 
+    // 包住 glue 的 onWindowFocusChanged：它在 Java UI 线程执行，借机记下 UI 线程 ALooper，
+    // 之后应用线程经管道把 View/Window 操作投递过去（这些 API 只认 UI 线程）。
+    // 焦点变化总在 glue 发 GAINED_FOCUS 之前经过这里，所以 GAINED_FOCUS 处理时 uiLooper 必已就绪。
+    private static void HookUiThread(nint appPtr) {
+        nint activity = Marshal.ReadIntPtr(appPtr, AndroidNative.AppActivity);
+        if (activity == (nint)0) { return; }
+        nint callbacks = Marshal.ReadIntPtr(activity, 0);
+        if (callbacks == (nint)0) { return; }
+        AndroidGlue.origFocusChanged = Marshal.ReadIntPtr(callbacks, AndroidNative.CallbacksOnWindowFocusChanged);
+        Marshal.WriteIntPtr(callbacks, AndroidNative.CallbacksOnWindowFocusChanged,
+            NativeMemory.FunctionPointer(AndroidGlue.ZanAndroidUiFocusChanged));
+    }
+
+    // UI 线程；可能早于 Zan 静态初始化：只做原生调用。
+    [UnmanagedCallersOnly]
+    public static void ZanAndroidUiFocusChanged(nint activity, int focused) {
+        if (AndroidGlue.uiLooper == (nint)0) {
+            nint l = AndroidNative.LooperForThread();
+            if (l != (nint)0) {
+                AndroidNative.LooperAcquire(l);
+                AndroidGlue.uiLooper = l;
+            }
+        }
+        nint orig = AndroidGlue.origFocusChanged;
+        if (orig != (nint)0) { NativeMemory.InvokeWithCC<int>("c", orig, activity, focused); }
+    }
+
+    // UI 线程 ALooper 的管道回调：执行应用线程投递的 UI 工作。返回 1 保持注册。
+    [UnmanagedCallersOnly]
+    public static int ZanAndroidUiPipe(int fd, int events, nint data) {
+        AndroidUiPost.Drain(fd);
+        if (AndroidGlue.mainDone != 0) { return 1; }
+        AndroidPlatform p = AndroidPlatform.current;
+        if (p != null) { p.RunUiWork(); }
+        return 1;
+    }
+
     // main 返回后静态字段可能已释放：只用原生调用。先摘掉 Zan 回调，再请求结束并把
     // glue 命令泵到 destroyRequested，glue 才会在本线程返回后回收 android_app。
     private static void DrainUntilDestroyed(nint appPtr, nint block) {
+        AndroidGlue.mainDone = 1;
         Marshal.WriteIntPtr(appPtr, AndroidNative.AppOnAppCmd, (nint)0);
         Marshal.WriteIntPtr(appPtr, AndroidNative.AppOnInputEvent, (nint)0);
         AndroidJni.DetachAppThread(appPtr);
