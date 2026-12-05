@@ -734,3 +734,24 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
   `new T(arg)`（`FinalizeCallArgs` → `TryLowerImplicitCtorArg`，泛型类同）。Sema 早已接受，
   降级缺失时把裸值当指针传。
 - `case_call_unwind_delegate_parity`（leakcheck/arc-guard，Stage0 同输出）守住。
+
+## 第 7 轮：工厂调用初始化器、逐标签 switch 守卫、enum 数值语义、索引器重载
+
+- **初始化器作用在工厂调用结果上**：`Box.Make() { Size = 3 }` 被当成 `new_obj` 再以新对象为
+  `this` 调 `Make`。`LowerNewObj` 先看 `n.A` 的节点符号：是 Method 就照常 `LowerExpr` 调用，
+  初始化器作用在返回值上。`new List<int> { … }` 解析到的是构造器，仍走 new_obj 路径——
+  **判据只能是 SymbolKind.Method**，不能按"有调用节点"判。
+- **`when` 守卫只属于它自己那个 case 标签**：`case null: case "x" when g: case "a":` 共用一个
+  section，守卫原先套到全部标签上（null 也要过 g）。Parser 在 `AstNode.C` 记守卫所属标签下标
+  （默认 -1 = 旧 AST 全部标签），`EmitSwitchBranchChain` 只在 `sc.C < 0 || sc.C == l` 时求值。
+- **enum 在字符串上下文按数值格式化**（Stage0 契约）：WriteLine、`+`、插值、
+  `Convert.ToString` 输出底层整数，只有 `.ToString()` 给名字。`EnsureStringLocal` 先 Cast 到
+  `EnumUnderlyingType`（ElemTypeId，缺省 I32）。
+- **enum 实参传整型形参**：`ScoreArgConversion` 底层类型精确 11、可拓宽 14、char 38；降级在
+  `FinalizeCallArgs` 补 Cast 到形参类型。
+- **索引器重载**：`this[int]`/`this[string]` 同名 `this[]`，Sema 用 `LookupMember` 取第一个。
+  `ResolveIndexerOverload` 按索引实参类型给 `LookupMembers` 打分（精确 0、可赋值 1，泛型宿主先
+  替换类型形参），首个声明作兜底。降级用节点记录的符号，不再按名查。
+- 不改：`string_scan_fastpaths` 中 zanc2 抛 OverflowException/FormatException（prelude 正确语义），
+  Stage0 抛裸 Exception——这是 Stage0 的偏差，不照抄。
+- `case_selfhost_parity_r7`（leakcheck/arc-guard，Stage0 同输出）守住。
