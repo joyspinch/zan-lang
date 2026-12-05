@@ -3046,6 +3046,57 @@ public partial class MirLowerer {
         return dst;
     }
 
+    // Built-in string `+` (no user operator): a link of a left-associated concatenation chain.
+    private bool IsStringConcatNode(int nodeId) {
+        if (nodeId < 0) { return false; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Kind != AstKind.Binary || n.Op != TokenKind.Plus) { return false; }
+        if (this.Sema.GetNodeSymbol(nodeId) > 0) { return false; }
+        return this.Sema.GetNodeType(nodeId) == this.Sema.Types.TypeString;
+    }
+
+    // `a + b + c + …` lowers its operands left to right (the order the nested form evaluates
+    // them in) and joins them three at a time, so `a + "x" + b` allocates one string instead of
+    // an intermediate per `+` (Stage0 emit_str_concat_n).
+    private int LowerStringConcatChain(int nodeId) {
+        List<int> leaves = new List<int>();
+        int cur = nodeId;
+        while (this.IsStringConcatNode(cur)) {
+            AstNode cn = this.Arena.GetNode(cur);
+            leaves.Add(cn.B);
+            cur = cn.A;
+        }
+        leaves.Add(cur);
+        SourceSpan span = this.Arena.GetNode(nodeId).Span;
+        List<int> parts = new List<int>();
+        for (int i = leaves.Count - 1; i >= 0; i = i - 1) {
+            int leaf = leaves[i];
+            int v = this.LowerExpr(leaf);
+            int t = v >= 0 ? this.curFunc.Locals[v].TypeId : this.GetNodeTypeSubst(leaf);
+            parts.Add(this.EnsureStringLocal(v, t, span));
+        }
+        return this.EmitStringConcatParts(parts, span);
+    }
+
+    private int EmitStringConcatParts(List<int> parts, SourceSpan span) {
+        int strTy = this.Sema.Types.TypeString;
+        int acc = parts[0];
+        int i = 1;
+        while (i < parts.Count) {
+            int dst = this.AllocTemp(strTy, span);
+            if (i + 1 < parts.Count) {
+                this.Emit(MirInst.MakeStrConcat3(dst, strTy, acc, parts[i], parts[i + 1], span));
+                i = i + 2;
+            } else {
+                this.Emit(MirInst.MakeStrConcat(dst, strTy, acc, parts[i], span));
+                i = i + 1;
+            }
+            this.TrackOwnedTemp(dst);
+            acc = dst;
+        }
+        return acc;
+    }
+
     private int LowerBinary(int nodeId, int exprType) {
         AstNode n = this.Arena.GetNode(nodeId);
 
@@ -3057,6 +3108,10 @@ public partial class MirLowerer {
         // Null-coalescing `a ?? b`.
         if (n.Op == TokenKind.QuestionQuestion) {
             return this.LowerNullCoalesce(nodeId, exprType);
+        }
+
+        if (this.IsStringConcatNode(nodeId) && this.IsStringConcatNode(n.A)) {
+            return this.LowerStringConcatChain(nodeId);
         }
 
         int userBinary = this.TryLowerUserBinaryOp(nodeId, exprType);

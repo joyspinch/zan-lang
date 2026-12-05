@@ -157,6 +157,7 @@ public static partial class BuiltinPrelude {
         "    [DllImport(\"zanrt_core\", EntryPoint = \"zan_str_new\")]\n" +
         "    public static extern string StrNew(nint bytes, long len);\n" +
         "    public static extern ulong HashKey<T>(T key);\n" +
+        "    public static extern ulong HashKeyFast<T>(T key);\n" +
         "    public static extern string BytesToStr(byte[] buf, int start, int len);\n" +
         "    public static extern byte ReadByte(nint ptr, long offset);\n" +
         "    public static extern void WriteByte(nint ptr, long offset, byte val);\n" +
@@ -1540,6 +1541,8 @@ public static partial class BuiltinPrelude {
         "    private int tombstones;\n" +
         "    private int bucketCap;\n" +
         "    private int version;\n" +
+        "    private bool mixed;\n" +
+        "    private int maxProbe;\n" +
         "    public Dictionary() {\n" +
         "        this.bucketCap = 16;\n" +
         "        this.buckets = new int[16];\n" +
@@ -1575,10 +1578,16 @@ public static partial class BuiltinPrelude {
         "            this.SetValue(key, value);\n" +
         "        }\n" +
         "    }\n" +
+        "    // Integer keys hash to themselves, so neighbouring keys share cache lines; an insert\n" +
+        "    // displaced more than 32 slots switches this table to the mixed hash for good.\n" +
+        "    private int Home(TKey key, int mask) {\n" +
+        "        ulong h = this.mixed ? ZanCoreRt.HashKey<TKey>(key) : ZanCoreRt.HashKeyFast<TKey>(key);\n" +
+        "        return (int)(h & (ulong)mask);\n" +
+        "    }\n" +
         "    private int FindBucket(TKey key) {\n" +
         "        int mask = this.bucketCap - 1;\n" +
-        "        int b = (int)(ZanCoreRt.HashKey<TKey>(key) & (ulong)mask);\n" +
-        "        for (int step = 0; step < this.bucketCap; step = step + 1) {\n" +
+        "        int b = this.Home(key, mask);\n" +
+        "        for (int step = 0; step <= this.maxProbe; step = step + 1) {\n" +
         "            int slot = this.buckets[b];\n" +
         "            if (slot == 0) { return -1; }\n" +
         "            if (slot > 0 && this.keys[slot - 1] == key) { return b; }\n" +
@@ -1601,12 +1610,21 @@ public static partial class BuiltinPrelude {
         "    private void RebuildBuckets(int newBucketCap) {\n" +
         "        int[] nb = new int[newBucketCap];\n" +
         "        int mask = newBucketCap - 1;\n" +
+        "        int mp = 0;\n" +
         "        for (int i = 0; i < this.count; i = i + 1) {\n" +
-        "            int b = (int)(ZanCoreRt.HashKey<TKey>(this.keys[i]) & (ulong)mask);\n" +
-        "            while (nb[b] != 0) { b = (b + 1) & mask; }\n" +
+        "            int b = this.Home(this.keys[i], mask);\n" +
+        "            int d = 0;\n" +
+        "            while (nb[b] != 0) { b = (b + 1) & mask; d = d + 1; }\n" +
+        "            if (d > 32 && !this.mixed) {\n" +
+        "                this.mixed = true;\n" +
+        "                this.RebuildBuckets(newBucketCap);\n" +
+        "                return;\n" +
+        "            }\n" +
         "            nb[b] = i + 1;\n" +
+        "            if (d > mp) { mp = d; }\n" +
         "        }\n" +
         "        this.buckets = nb;\n" +
+        "        this.maxProbe = mp;\n" +
         "        this.bucketCap = newBucketCap;\n" +
         "        this.tombstones = 0;\n" +
         "    }\n" +
@@ -1616,11 +1634,20 @@ public static partial class BuiltinPrelude {
         "            this.RebuildBuckets(nextCap);\n" +
         "        }\n" +
         "        int mask = this.bucketCap - 1;\n" +
-        "        int b = (int)(ZanCoreRt.HashKey<TKey>(key) & (ulong)mask);\n" +
+        "        int b = this.Home(key, mask);\n" +
         "        int firstTomb = -1;\n" +
+        "        int tombStep = 0;\n" +
         "        for (int step = 0; step < this.bucketCap; step = step + 1) {\n" +
         "            int slot = this.buckets[b];\n" +
         "            if (slot == 0) {\n" +
+        "                int disp = firstTomb >= 0 ? tombStep : step;\n" +
+        "                if (disp > 32 && !this.mixed) {\n" +
+        "                    this.mixed = true;\n" +
+        "                    this.RebuildBuckets(this.bucketCap);\n" +
+        "                    this.SetValue(key, val);\n" +
+        "                    return;\n" +
+        "                }\n" +
+        "                if (disp > this.maxProbe) { this.maxProbe = disp; }\n" +
         "                int dstB = firstTomb >= 0 ? firstTomb : b;\n" +
         "                if (firstTomb >= 0) { this.tombstones = this.tombstones - 1; }\n" +
         "                if (this.count >= this.keys.Length) { this.GrowEntries(this.count + 1); }\n" +
@@ -1636,7 +1663,7 @@ public static partial class BuiltinPrelude {
         "                this.vals[slot - 1] = val;\n" +
         "                return;\n" +
         "            }\n" +
-        "            if (slot == -1 && firstTomb < 0) { firstTomb = b; }\n" +
+        "            if (slot == -1 && firstTomb < 0) { firstTomb = b; tombStep = step; }\n" +
         "            b = (b + 1) & mask;\n" +
         "        }\n" +
         "    }\n" +
@@ -1684,6 +1711,7 @@ public static partial class BuiltinPrelude {
         "        }\n" +
         "        this.count = 0;\n" +
         "        this.tombstones = 0;\n" +
+        "        this.maxProbe = 0;\n" +
         "        this.version = this.version + 1;\n" +
         "    }\n" +
         "    public void Compact() {\n" +
@@ -1748,6 +1776,8 @@ public static partial class BuiltinPrelude {
         "    private int tombstones;\n" +
         "    private int bucketCap;\n" +
         "    private int version;\n" +
+        "    private bool mixed;\n" +
+        "    private int maxProbe;\n" +
         "    public HashSet() {\n" +
         "        this.bucketCap = 16;\n" +
         "        this.buckets = new int[16];\n" +
@@ -1759,10 +1789,16 @@ public static partial class BuiltinPrelude {
         "    public int Count { get { return this.count; } }\n" +
         "    public bool IsEmpty() { return this.count == 0; }\n" +
         "    public int GetVersion() { return this.version; }\n" +
+        "    // Integer keys hash to themselves, so neighbouring keys share cache lines; an insert\n" +
+        "    // displaced more than 32 slots switches this table to the mixed hash for good.\n" +
+        "    private int Home(T key, int mask) {\n" +
+        "        ulong h = this.mixed ? ZanCoreRt.HashKey<T>(key) : ZanCoreRt.HashKeyFast<T>(key);\n" +
+        "        return (int)(h & (ulong)mask);\n" +
+        "    }\n" +
         "    private int FindBucket(T key) {\n" +
         "        int mask = this.bucketCap - 1;\n" +
-        "        int b = (int)(ZanCoreRt.HashKey<T>(key) & (ulong)mask);\n" +
-        "        for (int step = 0; step < this.bucketCap; step = step + 1) {\n" +
+        "        int b = this.Home(key, mask);\n" +
+        "        for (int step = 0; step <= this.maxProbe; step = step + 1) {\n" +
         "            int slot = this.buckets[b];\n" +
         "            if (slot == 0) { return -1; }\n" +
         "            if (slot > 0 && this.keys[slot - 1] == key) { return b; }\n" +
@@ -1780,12 +1816,21 @@ public static partial class BuiltinPrelude {
         "    private void RebuildBuckets(int newBucketCap) {\n" +
         "        int[] nb = new int[newBucketCap];\n" +
         "        int mask = newBucketCap - 1;\n" +
+        "        int mp = 0;\n" +
         "        for (int i = 0; i < this.count; i = i + 1) {\n" +
-        "            int b = (int)(ZanCoreRt.HashKey<T>(this.keys[i]) & (ulong)mask);\n" +
-        "            while (nb[b] != 0) { b = (b + 1) & mask; }\n" +
+        "            int b = this.Home(this.keys[i], mask);\n" +
+        "            int d = 0;\n" +
+        "            while (nb[b] != 0) { b = (b + 1) & mask; d = d + 1; }\n" +
+        "            if (d > 32 && !this.mixed) {\n" +
+        "                this.mixed = true;\n" +
+        "                this.RebuildBuckets(newBucketCap);\n" +
+        "                return;\n" +
+        "            }\n" +
         "            nb[b] = i + 1;\n" +
+        "            if (d > mp) { mp = d; }\n" +
         "        }\n" +
         "        this.buckets = nb;\n" +
+        "        this.maxProbe = mp;\n" +
         "        this.bucketCap = newBucketCap;\n" +
         "        this.tombstones = 0;\n" +
         "    }\n" +
@@ -1795,11 +1840,19 @@ public static partial class BuiltinPrelude {
         "            this.RebuildBuckets(nextCap);\n" +
         "        }\n" +
         "        int mask = this.bucketCap - 1;\n" +
-        "        int b = (int)(ZanCoreRt.HashKey<T>(key) & (ulong)mask);\n" +
+        "        int b = this.Home(key, mask);\n" +
         "        int firstTomb = -1;\n" +
+        "        int tombStep = 0;\n" +
         "        for (int step = 0; step < this.bucketCap; step = step + 1) {\n" +
         "            int slot = this.buckets[b];\n" +
         "            if (slot == 0) {\n" +
+        "                int disp = firstTomb >= 0 ? tombStep : step;\n" +
+        "                if (disp > 32 && !this.mixed) {\n" +
+        "                    this.mixed = true;\n" +
+        "                    this.RebuildBuckets(this.bucketCap);\n" +
+        "                    return this.Add(key);\n" +
+        "                }\n" +
+        "                if (disp > this.maxProbe) { this.maxProbe = disp; }\n" +
         "                int dstB = firstTomb >= 0 ? firstTomb : b;\n" +
         "                if (firstTomb >= 0) { this.tombstones = this.tombstones - 1; }\n" +
         "                if (this.count >= this.keys.Length) { this.GrowEntries(this.count + 1); }\n" +
@@ -1811,7 +1864,7 @@ public static partial class BuiltinPrelude {
         "                return true;\n" +
         "            }\n" +
         "            if (slot > 0 && this.keys[slot - 1] == key) { return false; }\n" +
-        "            if (slot == -1 && firstTomb < 0) { firstTomb = b; }\n" +
+        "            if (slot == -1 && firstTomb < 0) { firstTomb = b; tombStep = step; }\n" +
         "            b = (b + 1) & mask;\n" +
         "        }\n" +
         "        return false;\n" +
@@ -1838,6 +1891,7 @@ public static partial class BuiltinPrelude {
         "        for (int i = 0; i < this.count; i = i + 1) { this.keys[i] = default(T); }\n" +
         "        this.count = 0;\n" +
         "        this.tombstones = 0;\n" +
+        "        this.maxProbe = 0;\n" +
         "        this.version = this.version + 1;\n" +
         "    }\n" +
         "    public T ElementAt(int index) {\n" +

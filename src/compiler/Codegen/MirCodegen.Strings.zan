@@ -137,6 +137,139 @@ public partial class MirCodegen {
         return this.builder.BuildCall2(this.arrLenFastTy, this.arrLenFastFn, args, name);
     }
 
+    // `a + b + c` in one allocation: lengths through the inline header probe, one
+    // zan_str_alloc(total) (null and "" operands contribute nothing), then llvm.memcpy per
+    // part, which LLVM expands inline for short constant pieces.
+    private nint strConcat3Fn;
+    private nint strConcat3Ty;
+
+    private nint EmitStrConcat3(nint a, nint b, nint c) {
+        if (this.strConcat3Fn == 0) {
+            nint ptrTy = this.ctx.PtrType();
+            nint i64Ty = this.ctx.Int64Type();
+            nint[] parms = new nint[3];
+            parms[0] = ptrTy; parms[1] = ptrTy; parms[2] = ptrTy;
+            nint ty = this.ctx.FunctionType(ptrTy, parms, false);
+            nint fn = this.mod.AddFunction("zan_str_concat3", ty);
+            this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+            this.mod.AddFunctionAttr(fn, "nounwind");
+            nint savedBb = this.builder.GetInsertBlock();
+            nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+            this.builder.PositionAtEnd(entryBb);
+            nint[] ps = new nint[3];
+            nint[] ls = new nint[3];
+            nint total = this.ctx.ConstInt(i64Ty, 0UL, false);
+            for (int i = 0; i < 3; i = i + 1) {
+                ps[i] = this.mod.GetParam(fn, (uint)i);
+                ls[i] = this.EmitStrLenCall(ps[i], "cat.l");
+                total = this.builder.BuildAdd(total, ls[i], "cat.t");
+            }
+            nint newTy = 0;
+            nint newFn = this.rt.GetStrAlloc(out newTy);
+            nint[] nArgs = new nint[1];
+            nArgs[0] = total;
+            nint res = this.builder.BuildCall2(newTy, newFn, nArgs, "cat.s");
+            nint off = this.ctx.ConstInt(i64Ty, 0UL, false);
+            for (int i = 0; i < 3; i = i + 1) {
+                nint[] gi = new nint[1];
+                gi[0] = off;
+                nint dst = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), res, gi, "cat.d");
+                this.EmitShortCopy(fn, dst, ps[i], ls[i]);
+                off = this.builder.BuildAdd(off, ls[i], "cat.o");
+            }
+            this.builder.BuildRet(res);
+            if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+            this.strConcat3Fn = fn;
+            this.strConcat3Ty = ty;
+        }
+        nint[] args = new nint[3];
+        args[0] = a; args[1] = b; args[2] = c;
+        return this.builder.BuildCall2(this.strConcat3Ty, this.strConcat3Fn, args, "str.cat3");
+    }
+
+    // memcpy(dst, src, len) with len <= 16 done inline by two overlapping loads/stores, so
+    // typical short concatenation parts never pay a libc call.
+    private void EmitShortCopy(nint fn, nint dst, nint src, nint len) {
+        nint i64Ty = this.ctx.Int64Type();
+        nint bigBb = this.mod.AppendBasicBlock(fn, "cp.big");
+        nint smallBb = this.mod.AppendBasicBlock(fn, "cp.small");
+        nint w8Bb = this.mod.AppendBasicBlock(fn, "cp.w8");
+        nint lt8Bb = this.mod.AppendBasicBlock(fn, "cp.lt8");
+        nint w4Bb = this.mod.AppendBasicBlock(fn, "cp.w4");
+        nint lt4Bb = this.mod.AppendBasicBlock(fn, "cp.lt4");
+        nint w1Bb = this.mod.AppendBasicBlock(fn, "cp.w1");
+        nint doneBb = this.mod.AppendBasicBlock(fn, "cp.done");
+        this.builder.BuildCondBr(this.builder.BuildICmp(LlvmIntPredicate.Ugt, len, this.ctx.ConstInt(i64Ty, 16UL, false), "cp.isbig"), bigBb, smallBb);
+
+        this.builder.PositionAtEnd(bigBb);
+        this.builder.BuildMemCpy(dst, 1U, src, 1U, len);
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(smallBb);
+        this.builder.BuildCondBr(this.builder.BuildICmp(LlvmIntPredicate.Uge, len, this.ctx.ConstInt(i64Ty, 8UL, false), "cp.ge8"), w8Bb, lt8Bb);
+
+        this.builder.PositionAtEnd(w8Bb);
+        this.EmitOverlapPair(dst, src, len, this.ctx.Int64Type(), 8UL);
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(lt8Bb);
+        this.builder.BuildCondBr(this.builder.BuildICmp(LlvmIntPredicate.Uge, len, this.ctx.ConstInt(i64Ty, 4UL, false), "cp.ge4"), w4Bb, lt4Bb);
+
+        this.builder.PositionAtEnd(w4Bb);
+        this.EmitOverlapPair(dst, src, len, this.ctx.Int32Type(), 4UL);
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(lt4Bb);
+        this.builder.BuildCondBr(this.builder.BuildICmp(LlvmIntPredicate.Eq, len, this.ctx.ConstInt(i64Ty, 0UL, false), "cp.z"), doneBb, w1Bb);
+
+        // 1..3 bytes: first, middle and last byte cover every length.
+        this.builder.PositionAtEnd(w1Bb);
+        nint i8Ty = this.ctx.Int8Type();
+        nint mid = this.builder.BuildLShr(len, this.ctx.ConstInt(i64Ty, 1UL, false), "cp.mid");
+        nint last = this.builder.BuildSub(len, this.ctx.ConstInt(i64Ty, 1UL, false), "cp.last");
+        nint[] offs = new nint[3];
+        offs[0] = this.ctx.ConstInt(i64Ty, 0UL, false);
+        offs[1] = mid;
+        offs[2] = last;
+        nint[] vals = new nint[3];
+        for (int k = 0; k < 3; k = k + 1) {
+            nint[] gi = new nint[1];
+            gi[0] = offs[k];
+            nint sp = this.builder.BuildInBoundsGep2(i8Ty, src, gi, "cp.sp");
+            vals[k] = this.builder.BuildLoad2(i8Ty, sp, "cp.b");
+        }
+        for (int k = 0; k < 3; k = k + 1) {
+            nint[] gi = new nint[1];
+            gi[0] = offs[k];
+            nint dp = this.builder.BuildInBoundsGep2(i8Ty, dst, gi, "cp.dp");
+            this.builder.BuildStore(vals[k], dp);
+        }
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(doneBb);
+    }
+
+    // Copies [0, w) and [len-w, len) (w <= len <= 2w); loads before stores.
+    private void EmitOverlapPair(nint dst, nint src, nint len, nint wTy, ulong w) {
+        nint i64Ty = this.ctx.Int64Type();
+        nint i8Ty = this.ctx.Int8Type();
+        nint tailOff = this.builder.BuildSub(len, this.ctx.ConstInt(i64Ty, w, false), "cp.toff");
+        nint[] gi = new nint[1];
+        gi[0] = tailOff;
+        nint srcTail = this.builder.BuildInBoundsGep2(i8Ty, src, gi, "cp.st");
+        nint head = this.builder.BuildLoad2(wTy, src, "cp.h");
+        this.builder.SetAlignment(head, 1U);
+        nint tail = this.builder.BuildLoad2(wTy, srcTail, "cp.t");
+        this.builder.SetAlignment(tail, 1U);
+        nint[] gd = new nint[1];
+        gd[0] = tailOff;
+        nint dstTail = this.builder.BuildInBoundsGep2(i8Ty, dst, gd, "cp.dt");
+        nint s1 = this.builder.BuildStore(head, dst);
+        this.builder.SetAlignment(s1, 1U);
+        nint s2 = this.builder.BuildStore(tail, dstTail);
+        this.builder.SetAlignment(s2, 1U);
+    }
+
     private void TagStrLenAttrs(nint fn) {
         this.mod.AddFunctionAttr(fn, "nounwind");
         this.mod.AddFunctionAttr(fn, "willreturn");

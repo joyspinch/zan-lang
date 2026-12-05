@@ -1,0 +1,314 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+/// <summary>
+/// Fluent `return this` without a retain/release pair per call.
+///
+/// A method that only ever returns its first argument (`sb.Append(c)` returning `this`, or the
+/// result of another such call on that same argument) hands back a reference the caller
+/// already holds. Normally the callee retains it and the caller releases the discarded result:
+/// two opaque runtime calls per `Append`. This pass switches those methods to a borrowed (+0)
+/// return: the callee's final `retain` goes away, and every call site gets `retain dst` right
+/// after the call. ArcOptPass then cancels that retain against the caller's `release dst`
+/// whenever the result is dropped, leaving no ARC traffic at all.
+///
+/// The convention change is closed-world and must reach every caller, so a method qualifies
+/// only when all of its uses are plain direct MIR calls: never virtual/override/abstract, no
+/// interface on its owner chain, not exported, not a property accessor, never turned into a
+/// delegate, never the target of an Invoke terminator. Codegen's reflection thunks read
+/// <see cref="MirFunc.ReturnsBorrowedArg0"/> and retain the result themselves.
+/// </summary>
+public class ReturnBorrowPass {
+    public static MirOptStats Run(MirModule mod) {
+        MirOptStats stats = MirOptStats.Zero();
+        if (mod == null || mod.Symbols == null) { return stats; }
+        int n = mod.Funcs.Count;
+        bool[] cand = new bool[n];
+        for (int i = 0; i < n; i = i + 1) {
+            cand[i] = ReturnBorrowPass.IsStructuralCandidate(mod, mod.Funcs[i]);
+        }
+        ReturnBorrowPass.DisqualifyIndirectUses(mod, cand);
+
+        // Fixpoint: a return through another candidate's call stays valid only while that
+        // candidate does.
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (int i = 0; i < n; i = i + 1) {
+                if (cand[i] && !ReturnBorrowPass.AllReturnsBorrowArg0(mod, mod.Funcs[i], cand)) {
+                    cand[i] = false;
+                    changed = true;
+                }
+            }
+        }
+
+        // Callee side: drop the final `retain` of `copy %0` before each return.
+        for (int i = 0; i < n; i = i + 1) {
+            if (!cand[i]) { continue; }
+            MirFunc fn = mod.Funcs[i];
+            fn.ReturnsBorrowedArg0 = true;
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                MirBlock blk = fn.Blocks[b];
+                if (blk.Term.Kind != MirTermKind.Return) { continue; }
+                int r = blk.Term.RetLocal;
+                int defIdx = ReturnBorrowPass.FindDefInBlock(blk, r);
+                if (defIdx < 0 || blk.Insts[defIdx].Op != MirOp.Copy) { continue; }
+                for (int k = defIdx + 1; k < blk.Insts.Count; k = k + 1) {
+                    if (blk.Insts[k].Op == MirOp.Retain && blk.Insts[k].SrcA == r) {
+                        blk.Insts[k] = MirInst.MakeNop(blk.Insts[k].Span);
+                        stats.RetainsElided = stats.RetainsElided + 1;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Caller side: every call to a borrowed-return method takes its own reference, except
+        // a borrowed-return method passing such a call straight through as its own result.
+        for (int f = 0; f < n; f = f + 1) {
+            MirFunc fn = mod.Funcs[f];
+            if (fn == null || fn.IsExtern || fn.IsPruned || fn.Blocks.Count == 0) { continue; }
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                MirBlock blk = fn.Blocks[b];
+                int passThroughCall = fn.ReturnsBorrowedArg0 ? ReturnBorrowPass.PassThroughCallIndex(mod, fn, blk, cand) : -1;
+                List<MirInst> outInsts = null;
+                for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                    MirInst inst = blk.Insts[k];
+                    bool needRetain = inst.Op == MirOp.Call && inst.DstLocal >= 0 && k != passThroughCall &&
+                        ReturnBorrowPass.CalleeIndex(mod, inst.SymId, inst.Flags, cand) >= 0;
+                    if (needRetain && outInsts == null) {
+                        outInsts = new List<MirInst>();
+                        for (int c = 0; c < k; c = c + 1) { outInsts.Add(blk.Insts[c]); }
+                    }
+                    if (outInsts != null) {
+                        outInsts.Add(inst);
+                        if (needRetain) {
+                            MirInst ret = new MirInst(MirOp.Retain, inst.Span);
+                            ret.SrcA = inst.DstLocal;
+                            outInsts.Add(ret);
+                        }
+                    }
+                }
+                if (outInsts != null) { blk.Insts = outInsts; }
+            }
+        }
+        return stats;
+    }
+
+    private static bool IsStructuralCandidate(MirModule mod, MirFunc fn) {
+        if (fn == null || fn.IsExtern || fn.IsPruned || fn.IsAsync || fn.IsEntry || fn.IsClosure ||
+            fn.IsStaticInit || fn.Blocks.Count == 0 || fn.SymId <= 0) {
+            return false;
+        }
+        if (fn.Locals.Count == 0 || !fn.Locals[0].IsParam || !fn.Locals[0].NeedsArc || fn.Locals[0].IsRef) { return false; }
+        if (mod.Types.GetType(fn.Locals[0].TypeId).Kind != TypeKind.Class) { return false; }
+        Symbol s = mod.Symbols.GetSymbol(fn.SymId);
+        if (!s.IsValid() || s.Kind != SymbolKind.Method) { return false; }
+        int vflags = AstFlags.Virtual() | AstFlags.Override() | AstFlags.Abstract() | AstFlags.Extern() | AstFlags.Async();
+        if ((s.Flags & vflags) != 0) { return false; }
+        if ((s.ExtraFlags & (SymExtraFlags.Export() | SymExtraFlags.WeakExport())) != 0) { return false; }
+        if (fn.ExternSymbolId > 0) { return false; }
+        // Interface dispatch reaches implementations by name: keep the owned convention there.
+        int owner = s.ParentSymId;
+        int depth = 0;
+        while (owner > 0 && depth < 64) {
+            Symbol os = mod.Symbols.GetSymbol(owner);
+            if (!os.IsValid()) { break; }
+            if (os.IfaceLen > 0 || os.Kind == SymbolKind.Interface) { return false; }
+            owner = os.BaseSymId;
+            depth = depth + 1;
+        }
+        // Param 0 must keep its incoming value.
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                MirInst inst = blk.Insts[k];
+                if (inst.DstLocal == 0) { return false; }
+                if (inst.Op == MirOp.AddrOfLocal && inst.SrcA == 0) { return false; }
+                if ((inst.Op == MirOp.Release || inst.Op == MirOp.Drop) && inst.SrcA == 0) { return false; }
+            }
+            if (blk.Term.Kind == MirTermKind.Invoke && blk.Term.RetLocal == 0) { return false; }
+        }
+        return true;
+    }
+
+    // Delegates, Invoke terminators and anything else that is not a direct Call instruction.
+    private static void DisqualifyIndirectUses(MirModule mod, bool[] cand) {
+        for (int f = 0; f < mod.Funcs.Count; f = f + 1) {
+            MirFunc fn = mod.Funcs[f];
+            if (fn == null || fn.Blocks.Count == 0) { continue; }
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                MirBlock blk = fn.Blocks[b];
+                for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                    MirInst inst = blk.Insts[k];
+                    if (inst.Op == MirOp.MakeClosure) {
+                        ReturnBorrowPass.Disqualify(mod, inst.SymId, inst.Flags, cand);
+                        ReturnBorrowPass.Disqualify(mod, inst.SymId, MirInstFlags.DirectFuncId(), cand);
+                    } else if (inst.Op == MirOp.Call && inst.DstLocal < 0) {
+                        // Result dropped without a local: the old +1 was leaked; keep it that way.
+                        ReturnBorrowPass.Disqualify(mod, inst.SymId, inst.Flags, cand);
+                    }
+                }
+                if (blk.Term.Kind == MirTermKind.Invoke) {
+                    ReturnBorrowPass.Disqualify(mod, blk.Term.CallSymId, blk.Term.Flags, cand);
+                }
+            }
+        }
+    }
+
+    private static void Disqualify(MirModule mod, int symId, int flags, bool[] cand) {
+        int fid = ReturnBorrowPass.ResolveFid(mod, symId, flags);
+        if (fid >= 0 && fid < cand.Length) { cand[fid] = false; }
+        // A method symbol shared by several specializations: disqualify them all.
+        if ((flags & MirInstFlags.DirectFuncId()) == 0 && symId > 0) {
+            for (int i = 0; i < mod.Funcs.Count; i = i + 1) {
+                if (mod.Funcs[i] != null && mod.Funcs[i].SymId == symId) { cand[i] = false; }
+            }
+        }
+    }
+
+    private static int ResolveFid(MirModule mod, int symId, int flags) {
+        if ((flags & MirInstFlags.DirectFuncId()) != 0) {
+            return (symId >= 0 && symId < mod.Funcs.Count) ? symId : -1;
+        }
+        return mod.LookupFuncBySym(symId);
+    }
+
+    private static int CalleeIndex(MirModule mod, int symId, int flags, bool[] cand) {
+        int fid = ReturnBorrowPass.ResolveFid(mod, symId, flags);
+        if (fid < 0 || fid >= cand.Length || !cand[fid]) { return -1; }
+        return fid;
+    }
+
+    private static int FindDefInBlock(MirBlock blk, int local) {
+        if (local < 0) { return -1; }
+        int idx = -1;
+        for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+            if (blk.Insts[k].DstLocal == local) { idx = k; }
+        }
+        return idx;
+    }
+
+    private static int CountDefs(MirFunc fn, int local) {
+        int c = 0;
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                if (blk.Insts[k].DstLocal == local) { c = c + 1; }
+            }
+            if (blk.Term.Kind == MirTermKind.Invoke && blk.Term.RetLocal == local) { c = c + 1; }
+        }
+        return c;
+    }
+
+    // Every read of `local`, terminators included.
+    private static int CountUses(MirFunc fn, int local) {
+        int c = 0;
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                if (MirCfgUtil.InstUsesLocal(fn, blk.Insts[k], local)) { c = c + 1; }
+            }
+            MirTerm t = blk.Term;
+            if (t.CondLocal == local || t.RetLocal == local) { c = c + 1; }
+            for (int a = 0; a < t.ArgLen; a = a + 1) {
+                if (fn.ArgPool[t.ArgStart + a] == local) { c = c + 1; }
+            }
+        }
+        return c;
+    }
+
+    private static bool AllReturnsBorrowArg0(MirModule mod, MirFunc fn, bool[] cand) {
+        bool any = false;
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            if (blk.Term.Kind != MirTermKind.Return) { continue; }
+            any = true;
+            if (!ReturnBorrowPass.IsRetainedThisReturn(fn, blk) &&
+                ReturnBorrowPass.PassThroughCallIndex(mod, fn, blk, cand) < 0) {
+                return false;
+            }
+        }
+        return any;
+    }
+
+    // `r = copy %0; …; retain r; return r` with r used nowhere else.
+    private static bool IsRetainedThisReturn(MirFunc fn, MirBlock blk) {
+        int r = blk.Term.RetLocal;
+        if (r <= 0 || r >= fn.Locals.Count) { return false; }
+        int defIdx = ReturnBorrowPass.FindDefInBlock(blk, r);
+        if (defIdx < 0) { return false; }
+        MirInst def = blk.Insts[defIdx];
+        if (def.Op != MirOp.Copy || def.SrcA != 0) { return false; }
+        if (ReturnBorrowPass.CountDefs(fn, r) != 1) { return false; }
+        int retainIdx = -1;
+        for (int k = defIdx + 1; k < blk.Insts.Count; k = k + 1) {
+            MirInst inst = blk.Insts[k];
+            if (inst.Op == MirOp.Retain && inst.SrcA == r) {
+                if (retainIdx >= 0) { return false; }
+                retainIdx = k;
+            } else if (MirCfgUtil.InstUsesLocal(fn, inst, r)) {
+                return false;
+            }
+        }
+        if (retainIdx < 0) { return false; }
+        // Uses: the retain and the return only.
+        return ReturnBorrowPass.CountUses(fn, r) == 2;
+    }
+
+    // `t = call G(%0, …)` with G a candidate, then `r = move t` / `r = copy t` (or r == t) and
+    // `return r`, where t and r are used only by that copy and by retains/releases that balance
+    // out. Under either convention the pair nets to zero, so the result keeps G's +0/+1.
+    // Returns the call's index, or -1.
+    private static int PassThroughCallIndex(MirModule mod, MirFunc fn, MirBlock blk, bool[] cand) {
+        if (blk.Term.Kind != MirTermKind.Return) { return -1; }
+        int r = blk.Term.RetLocal;
+        if (r <= 0 || r >= fn.Locals.Count) { return -1; }
+        int rDef = ReturnBorrowPass.FindDefInBlock(blk, r);
+        if (rDef < 0 || ReturnBorrowPass.CountDefs(fn, r) != 1) { return -1; }
+        int t = r;
+        int callIdx = rDef;
+        MirInst d = blk.Insts[rDef];
+        if (d.Op == MirOp.Move || d.Op == MirOp.Copy) {
+            t = d.SrcA;
+            if (t <= 0 || t >= fn.Locals.Count) { return -1; }
+            callIdx = ReturnBorrowPass.FindDefInBlock(blk, t);
+            if (callIdx < 0 || callIdx > rDef || ReturnBorrowPass.CountDefs(fn, t) != 1) { return -1; }
+        }
+        MirInst call = blk.Insts[callIdx];
+        if (call.Op != MirOp.Call || call.ArgLen < 1 || fn.ArgPool[call.ArgStart] != 0) { return -1; }
+        if (ReturnBorrowPass.CalleeIndex(mod, call.SymId, call.Flags, cand) < 0) { return -1; }
+        int balance = 0;
+        int tUses = 0;
+        int rUses = 1; // the return
+        for (int k = callIdx + 1; k < blk.Insts.Count; k = k + 1) {
+            MirInst inst = blk.Insts[k];
+            bool onT = t != r && inst.SrcA == t;
+            bool onR = inst.SrcA == r;
+            if (inst.Op == MirOp.Retain && (onT || onR)) {
+                balance = balance + 1;
+            } else if (inst.Op == MirOp.Release && (onT || onR)) {
+                balance = balance - 1;
+                // At +0 a release before its retain could free the caller's object.
+                if (balance < 0) { return -1; }
+            } else if (k == rDef && t != r) {
+                tUses = tUses + 1;
+                continue;
+            } else if (MirCfgUtil.InstUsesLocal(fn, inst, t) || MirCfgUtil.InstUsesLocal(fn, inst, r)) {
+                return -1;
+            } else {
+                continue;
+            }
+            if (onT) { tUses = tUses + 1; } else { rUses = rUses + 1; }
+        }
+        if (balance != 0) { return -1; }
+        if (ReturnBorrowPass.CountUses(fn, r) != rUses) { return -1; }
+        if (t != r && ReturnBorrowPass.CountUses(fn, t) != tUses) { return -1; }
+        return callIdx;
+    }
+}

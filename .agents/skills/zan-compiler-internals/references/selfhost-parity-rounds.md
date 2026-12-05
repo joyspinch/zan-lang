@@ -1042,3 +1042,12 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
 - **`s == null` 不走值比较**：一侧类型是 TypeNull 且无 `StrValueEq` 旗标时直接指针 icmp。
 - **反射方法 thunk 必须按需**（编译耗时离群的根因）：`BuildMethodsTable` 原先给每个可达类型的每个方法都发 `zan_refl_meth_*` thunk，把本来不可达的方法全部钉活——game_ctext_draw 28k thunk、LLVM 后端 40s/43s、二进制 18.7MB。thunk 唯一读者是 `zan_refl_invoke`，于是照 Stage0 `refl_method_needs_thunk`（`ReflectCodegen.Demand.zan`）：没有任何反射 invoke 就全空；否则只保留 字面量 invoke 名 ∪ `PropSpec.Accessor/Setter` 字面名（PropSpec 内部 invoke 是封闭派发）∪ 带用户特性的方法 ∪（存在计算名/按下标 invoke 时）同元数且名字出现在程序字面量池、内联 HTML 事件处理器、`.html` 设计文档或 `On*` 钩子里的方法。dll 输出全保留。方法记录本身（名字/签名/特性）照旧，HasMethod/枚举不受影响。结果：game_ctext_draw 37→16s、18.8→10.0MB；cef_browser_model 100→34s、50.9→23.9MB。
 - **按下标 invoke 不等于“全部”**：`InvokeAt` 的下标来自 FindMethod/枚举，按 Stage0 记成该元数的计算名即可；ModelBinder 的 `MethodCount`/`GetMethodName` 枚举只读名字，不能因此退回全量。
+
+## 第 13 轮：拼接融合、流式 `return this` 借用返回、整数键恒等哈希（2026-12-05）
+
+- **`a + b + c` / 插值一次分配**：左脊上全是字符串 `+` 的链（`IsStringConcatNode`：Plus、无用户运算符、结果类型 string）与 `$"…"` 的各段收集后按三段一组发 `StrConcat`（`SrcC` 为第三操作数），codegen 走内部 `zan_str_concat3`：头部探针取长度 → `zan_str_alloc(total)`（不清零；`zan_str_new(null, n)` 会 memset，白付一遍）→ 每段 ≤16 字节用两次重叠的定宽读写内联拷贝，长段才 memcpy。str_concat 30→16ms。
+- **流式方法的 +1 返回是纯开销**：`sb.Append(c)` 返回 `this`，被调方 retain、调用方丢弃再 release，两次不透明原子调用。`ReturnBorrowPass`（ArcOptPass 之前）把“所有返回都是 `copy %0`+retain，或把同一 `%0` 转交给另一个此类方法”的方法改成 +0 返回：删被调方的 retain、`MirFunc.ReturnsBorrowedArg0` 置位，每个直接调用点后插 `retain dst`，ArcOptPass 再与随后的 `release dst` 对消。约定变化必须封闭：virtual/override/abstract、所属链上有接口、导出、属性访问器、被做成委托（MakeClosure）、Invoke 终结子目标、无目的局部的调用一律排除；`%0` 必须是类类型且从不被改写/释放。转交形状允许 `t` 与 `r` 上 retain/release 平衡，但不允许先 release（+0 时可能放掉调用方的对象）。反射方法 thunk 读该旗标自己 retain。sb_append 11→7ms、sb_chain 5→2ms。
+- **整数键字典别用 SplitMix 定位**：顺序键被打散到 8MB 表里随机访问，每次查找一次缓存缺失。照 Stage0 `ZAN_DICT_KEY_INT`：`ZanCoreRt.HashKeyFast<T>` 对整数类直接返回键值，Dictionary/HashSet 按 `mixed` 选哈希；插入或重建时位移超过 32 即整表切回 `HashKey`。`maxProbe` 记录最大位移，查找最多探 `maxProbe+1` 格——否则稠密段里的缺失键（如 `i + 2^17`）要扫完整段。dict_set 11→3ms、dict_get 17→4ms。
+- **评测别信首跑**：macOS 首次执行新二进制约多 0.36s（首执行扫描），计时取第二次。
+- **未追的差距**：`i.ToString()`（Stage0 计时 0ms，疑似整段被优化掉）与短串分配——纯 Zan 分配器（`WrapFreeImpl`/`SmallCls`/`pthread_getspecific`）在拼接剖面里占大头；List 是前奏类、Stage0 是内建融合布局。
+- `case_selfhost_parity_r11`（`-O1 --check-leaks --arc-guard`）守住以上各条。
