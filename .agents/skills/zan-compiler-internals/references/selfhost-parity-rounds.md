@@ -782,7 +782,7 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
   降级只认 NodeList，写入全部丢失（Stage0 直接报 E3007 不支持）。现两者都走
   `LowerTupleDeconAssign`，先建 rhs 元组再逐个 StoreToLValue，swap 正确。
   **已知缺口**：元组是无类型堆对象（`new_obj object` RawByteOffset），释放时不 release ARC
-  元素——`var t = (s1, s2)` 就泄漏两个串，需要按元组形状建析构表，单独处理。
+  元素——`var t = (s1, s2)` 就泄漏两个串，需要按元组形状建析构表——已修，见「元组 ARC 所有权」。
 - **`Dict.TryGetValue` 未命中要把 out 置 default**（prelude 原来不写）。
 - **`Console.WriteLine(string?)`**：可空引用与引用同表示，codegen 按元素类型走；原来落进
   整数分支打印指针值。
@@ -792,3 +792,22 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
   `RemoveAt/RemoveRange` 越界静默返回、`Insert` 越界写坏。现统一抛 IndexOutOfRangeException
   （Stage0 契约；C# 为 ArgumentOutOfRange）。
 - `case_selfhost_parity_r8`（leakcheck/arc-guard）与 `diag_zanc2_unassigned_out_param` 守住。
+
+## 元组 ARC 所有权
+
+- **元组拥有 ARC 槽位**：元组仍是无类型堆对象（`new_obj object` + RawByteOffset，槽按 8B 对齐），
+  构造时 retain 引用槽，`.ItemN`/解构读出再 retain。原来分配站点固定 BoxPrimOther、无析构表项，
+  释放元组不 release 元素（`var t = (s1, s2)` 漏两个串）。现含 ARC 槽的元组按**形状**
+  （总字节 + 各 ARC 槽偏移:类型）复用闭包 env 的布局：`MirModule.GetOrAddTupleShapeSite`
+  建一条 `MirClosureInfo`（`WrapperFuncId = -1`，Capture* = ARC 槽），站点 id 落在
+  0x002xxxxx 闭包段，记在 new_obj 的 `FieldIdx`（不用 `SymId`：PrunePass 会把 SymId 当类型
+  标记实例化）。`zan_dtor_cls*` 释放这些槽，字段图表同时给环检测器描述它们。纯值元组仍是
+  BoxPrimOther、无表项，零开销。只登记 `NeedsArcType` 的槽——与构造时 retain 的集合严格一致。
+- **元组形状随初始化式传递**：Sema 按 AST 形状追元组元素类型。`var inn = nest.Item1`
+  （初始化式不是元组字面量）原来丢形状，`inn.Item2`（int）被当 object 读并 retain → SIGBUS。
+  `TryGetTupleAstNode` 对 VarDecl 递归初始化式；解构 `var (inner, n) = F()` 的目标按
+  `TryGetTupleItemAstNode` 取签名里的子元组类型（`TupleShapeElemTypes`），嵌套目标
+  `((s, k), z) = F()` 把子形状记到 NodeList 节点上，降级不再传 null。
+- **已知缺口**：元组类型经泛型实参被擦成 object——`foreach (var it in List<(string,int)>)`
+  的 `it.Item2` 是 object（S0116）。需要真正的元组类型（TypeKind.Tuple），另行处理。
+- `case_tuple_arc_ownership`（leakcheck/arc-guard，仅 zanc2：Stage0 不支持解构赋值）守住。
