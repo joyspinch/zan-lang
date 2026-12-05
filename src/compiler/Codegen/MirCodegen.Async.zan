@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Zan.Compiler.Base;
 using Zan.Compiler.Llvm;
 using Zan.Compiler.Mir;
@@ -387,11 +388,106 @@ public partial class MirCodegen {
     private void EmitAsyncSuspendInst(MirInst inst) {
         nint parent = this.LoadLocal(inst.SrcA);
         if (inst.SrcB < 0) {
+            this.EmitProfileWait(parent, inst.Span, "yield");
             this.asyncCg.EmitRequeue(this.builder, parent);
         } else {
             nint child = this.LoadLocal(inst.SrcB);
+            this.EmitProfileWait(parent, inst.Span, this.ProfileWaitKind(inst.SrcB));
             this.asyncCg.EmitSuspend(this.builder, parent, child);
         }
+    }
+
+    // Request profiling: a fresh frame's first step runs under zan_task_run_profiled (Stage0
+    // construct_await), so allocations and waits inside it land in the request's profile.
+    private bool TryEmitProfiledAsyncStart(MirInst inst) {
+        if (!this.needsRequestProfile || (this.mir.Target != null && this.mir.Target.IsWasm) || inst.ArgLen != 1) { return false; }
+        if (inst.SymId < 0 || inst.SymId >= this.funcDecls.Count) { return false; }
+        nint stepFn = this.funcDecls[inst.SymId].FnVal;
+        if (stepFn == 0) { return false; }
+        nint ptrTy = this.ctx.PtrType();
+        nint[] parms = new nint[2];
+        parms[0] = ptrTy;
+        parms[1] = ptrTy;
+        nint fnTy = 0;
+        nint fn = this.rt.GetExternFn("zan_task_run_profiled", this.ctx.VoidType(), parms, out fnTy);
+        nint[] args = new nint[2];
+        args[0] = this.LoadLocal(this.curFunc.ArgPool[inst.ArgStart]);
+        args[1] = stepFn;
+        this.builder.BuildCall2(fnTy, fn, args, "");
+        return true;
+    }
+
+    // Request profiling: record the await site; the executor closes the observation (elapsed
+    // time) when the frame next runs (zan_task_run_profiled). Stage0 emit_await_profile_wait.
+    private void EmitProfileWait(nint frame, SourceSpan span, string kind) {
+        if (!this.needsRequestProfile || this.opts.SourceMap == null || span.FileId < 0) { return; }
+        SourceFile sf = this.opts.SourceMap.GetFile(span.FileId);
+        if (sf == null || sf.Path == null || sf.Path.Length == 0) { return; }
+        SourceLineCol lc = this.opts.SourceMap.ResolveSpan(span);
+        if (lc.Line <= 0) { return; }
+        nint i32Ty = this.ctx.Int32Type();
+        nint fnTy = 0;
+        nint fn = this.rt.GetTaskProfileWait(out fnTy);
+        nint[] args = new nint[5];
+        args[0] = frame;
+        args[1] = this.ProfileCString(sf.Path);
+        args[2] = this.ctx.ConstInt(i32Ty, (ulong)lc.Line, false);
+        args[3] = this.ctx.ConstInt(i32Ty, (ulong)lc.Column, false);
+        args[4] = this.ProfileCString(kind);
+        this.builder.BuildCall2(fnTy, fn, args, "");
+    }
+
+    private nint ProfileCString(string s) {
+        nint g = 0;
+        if (this.profileStrs == null) { this.profileStrs = new Dictionary<string, nint>(); }
+        if (this.profileStrs.TryGetValue(s, out g)) { return g; }
+        g = this.builder.BuildGlobalStringPtr(s, "prof.str");
+        this.profileStrs[s] = g;
+        return g;
+    }
+
+    // Wait kind of an awaited task: the Task intrinsic that produced it (through plain copies),
+    // otherwise an awaited async call ("child").
+    private string ProfileWaitKind(int local) {
+        int cur = local;
+        for (int hop = 0; hop < 4 && cur >= 0; hop = hop + 1) {
+            MirInst def;
+            if (!this.FindDefInst(cur, out def)) { break; }
+            if (def.Op == MirOp.Copy) { cur = def.SrcA; continue; }
+            if (def.Op != MirOp.Call) { break; }
+            IntrinsicKind k = IntrinsicKind.None;
+            if (def.SymId < 0 && (def.Flags & MirInstFlags.DirectFuncId()) == 0) {
+                k = (IntrinsicKind)(0 - def.SymId);
+            } else if (def.SymId > 0 && (def.Flags & MirInstFlags.DirectFuncId()) == 0) {
+                k = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, def.SymId);
+            }
+            switch (k) {
+                case IntrinsicKind.TaskDelay: return "timer";
+                case IntrinsicKind.TaskYield: return "yield";
+                case IntrinsicKind.TaskGatePark: return "gate";
+                case IntrinsicKind.TaskJoinWait:
+                case IntrinsicKind.TaskJoinWaitOwned: return "join";
+                case IntrinsicKind.TaskSocketWait:
+                case IntrinsicKind.TaskSocketRecvOv:
+                case IntrinsicKind.TaskSocketRecvToOv: return "socket_recv";
+                case IntrinsicKind.TaskSocketAcceptOv: return "socket_accept";
+                case IntrinsicKind.TaskSocketResolveAsync:
+                case IntrinsicKind.TaskSocketResolveSockAddr: return "dns";
+                default: return "child";
+            }
+        }
+        return "child";
+    }
+
+    private bool FindDefInst(int local, out MirInst def) {
+        for (int b = 0; b < this.curFunc.Blocks.Count; b = b + 1) {
+            List<MirInst> insts = this.curFunc.Blocks[b].Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                if (insts[i].DstLocal == local) { def = insts[i]; return true; }
+            }
+        }
+        def = new MirInst(MirOp.Nop, SourceSpan.Invalid());
+        return false;
     }
 
     private bool IsTaskArcResultType(int tid) {

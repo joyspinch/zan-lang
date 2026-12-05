@@ -54,6 +54,7 @@ public partial class MirCodegen {
     private List<FuncDeclInfo> funcDecls;
     private Dictionary<int, nint> staticGlobals;
     private Dictionary<string, nint> genericStaticGlobals;
+    private Dictionary<string, nint> profileStrs;
 
     // Active function lowering state.
     private MirFunc curFunc;
@@ -199,9 +200,14 @@ public partial class MirCodegen {
                 this.vtables,
                 this.funcDecls,
                 this.staticGlobals);
+            this.reflectCg.EmbedSpecs = this.opts.EmbedSpecs;
+            this.reflectCg.DesignScanDirs = this.opts.DesignScanDirs;
+            this.reflectCg.DesignScanTrees = this.opts.DesignScanTrees;
+            this.reflectCg.KeepAllMethodThunks = this.opts.EmitLib;
             this.eh.EnsureGlobalsAndHelpers(this.builder);
             this.EmitDelegateRuntimeHooks();
             this.ScanGcTelemetryNeeds();
+            this.asyncCg.RequestProfile = this.needsRequestProfile;
 
             string passPipeline = this.opts.GetPassPipeline();
             if (hasObj && !hasIr && !hasBc && this.opts.CodegenUnits != 1) {
@@ -1155,6 +1161,9 @@ public partial class MirCodegen {
 
             case MirOp.Call: {
                 bool isDirectFid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0;
+                if (isDirectFid && (inst.Flags & MirInstFlags.AsyncStartCall()) != 0 && this.TryEmitProfiledAsyncStart(inst)) {
+                    return;
+                }
                 this.EmitDirectCall(inst.DstLocal, inst.TypeId, inst.SymId, isDirectFid, inst.ArgStart, inst.ArgLen);
                 return;
             }
@@ -1351,22 +1360,14 @@ public partial class MirCodegen {
     private void EmitGetField(MirInst inst) {
         if ((inst.Flags & MirInstFlags.ArrayLength()) != 0) {
             nint arrPtr = this.LoadLocal(inst.SrcA);
-            nint fnTy = 0;
-            nint fnVal = this.rt.GetArrLen(out fnTy);
-            nint[] args = new nint[1];
-            args[0] = arrPtr;
-            nint len64 = this.builder.BuildCall2(fnTy, fnVal, args, "arr.len");
+            nint len64 = this.EmitArrLenCall(arrPtr, "arr.len");
             nint coerced = this.CoerceValue(len64, this.mir.Types.TypeI64, inst.TypeId);
             this.StoreLocalRaw(inst.DstLocal, coerced, inst.TypeId);
             return;
         }
         if ((inst.Flags & MirInstFlags.StringLength()) != 0) {
             nint strPtr = this.LoadLocal(inst.SrcA);
-            nint fnTy = 0;
-            nint fnVal = this.rt.GetStrLen(out fnTy);
-            nint[] args = new nint[1];
-            args[0] = strPtr;
-            nint len64 = this.builder.BuildCall2(fnTy, fnVal, args, "str.len");
+            nint len64 = this.EmitStrLenCall(strPtr, "str.len");
             nint coerced = this.CoerceValue(len64, this.mir.Types.TypeI64, inst.TypeId);
             this.StoreLocalRaw(inst.DstLocal, coerced, inst.TypeId);
             return;
@@ -1706,6 +1707,14 @@ public partial class MirCodegen {
         // String equality/inequality & relational compare via zan_str_eq / zan_str_cmp.
         if (lhsTid == this.mir.Types.TypeString || rhsTid == this.mir.Types.TypeString) {
             if (inst.TokenOp == TokenKind.EqEq || inst.TokenOp == TokenKind.BangEq) {
+                // `s == null` / `s != null` (reference semantics): a pointer test, not a runtime call.
+                if ((inst.Flags & MirInstFlags.StrValueEq()) == 0 &&
+                    (lhsTid == this.mir.Types.TypeNull || rhsTid == this.mir.Types.TypeNull)) {
+                    int npred = inst.TokenOp == TokenKind.EqEq ? LlvmIntPredicate.Eq : LlvmIntPredicate.Ne;
+                    nint nullCmp = this.builder.BuildICmp(npred, lhs, rhs, "strnull.b");
+                    this.StoreLocalRaw(inst.DstLocal, this.builder.BuildZExt(nullCmp, this.ctx.Int8Type(), "strnull.i8"), this.mir.Types.TypeBool);
+                    return;
+                }
                 nint fnTy = 0;
                 nint fnVal = this.rt.GetStrEq(out fnTy);
                 if ((inst.Flags & MirInstFlags.StrValueEq()) != 0) {
@@ -1931,9 +1940,9 @@ public partial class MirCodegen {
             if (vtableGlob != 0) {
                 this.builder.BuildStore(vtableGlob, objPtr);
             }
-            if (this.needsAllocMetrics) {
+            if (this.needsAllocMetrics || this.needsRequestProfile) {
                 nint addTy = 0;
-                nint addFn = this.rt.GetRtAllocAdd(out addTy);
+                nint addFn = this.AllocCounterFn(out addTy);
                 nint[] mArgs = new nint[1];
                 mArgs[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)(payloadSize + 8), false);
                 this.builder.BuildCall2(addTy, addFn, mArgs, "");

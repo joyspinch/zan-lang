@@ -1,0 +1,315 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Mir;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Codegen;
+
+// Partial extension of ReflectCodegen: which method-record thunks a closed-world program can
+// actually reach (Stage0 refl_method_needs_thunk). A thunk is only ever called through
+// zan_refl_invoke, which looks a row up by name (or index), so a method needs one only if some
+// reflective invoke can name it:
+//   - a literal name passed to Invoke*/InvokeStatic* or to Gui `PropSpec.Accessor/Setter`
+//     (PropSpec's own ReadFrom/WriteTo invokes only those registered names: closed dispatch);
+//   - a computed name (any other non-literal invoke) can only spell a name that appears as a
+//     string literal somewhere in the program, an inline-HTML event handler (`@click="Foo"`),
+//     or a framework `On*` hook — restricted to the arities such invokes pass;
+//     (DocWireRelay's handler names come from markup: literals and .html design documents);
+//   - an index-based InvokeAt row comes from FindMethod/enumeration, so it is treated like a
+//     computed name of that arity;
+//   - methods carrying user attributes stay invocable (frameworks discover them by attribute).
+// Names assembled purely at runtime are unsupported for plain methods: give them an attribute.
+public partial class ReflectCodegen {
+    private bool demandScanned;
+    private bool invokeAnyName;
+    private HashSet<string> invokeNames;
+    private HashSet<string> literalNames;
+    private ulong unknownInstArities;
+    private ulong unknownStaticArities;
+    /// Main-input directories (scanned one level deep) and project `src/` trees (recursive) whose
+    /// .html/.htm design documents name event handlers; set by MirCodegen from CodegenOptions.
+    public List<string> DesignScanDirs;
+    public List<string> DesignScanTrees;
+    /// --embed / package [embed] specs ("path" or "path=alias"); .html/.htm files and directories.
+    public List<string> EmbedSpecs;
+    /// Library (dll) output: callers outside this module may invoke anything.
+    public bool KeepAllMethodThunks;
+
+    private const ulong AllArities = 0xFFFFFFFFFFFFFFFFUL;
+
+    private bool MethodThunkDemanded(string name, bool isStatic, int paramCount, int attrNode) {
+        if (!this.invokeDemanded) { return false; }
+        if (this.KeepAllMethodThunks) { return true; }
+        this.EnsureDemandScan();
+        if (this.invokeAnyName) { return true; }
+        if (this.invokeNames.Contains(name)) { return true; }
+        if (ReflectCodegen.HasUserAttrs(this.mir.Arena, this.mir.Interner, attrNode)) { return true; }
+        ulong bit = (paramCount >= 0 && paramCount < 63) ? (1UL << paramCount) : AllArities;
+        ulong mask = isStatic ? this.unknownStaticArities : this.unknownInstArities;
+        if ((mask & bit) == 0) { return false; }
+        return ReflectCodegen.IsFrameworkHookName(name) || this.literalNames.Contains(name);
+    }
+
+    private static bool IsFrameworkHookName(string s) {
+        return s.Length >= 3 && s[0] == 'O' && s[1] == 'n' && s[2] >= 'A' && s[2] <= 'Z';
+    }
+
+    private static bool IsCompilerAttrName(string n) {
+        return n == "DllImport" || n == "DllImportAttribute" || n == "MethodImpl" ||
+            n == "MethodImplAttribute" || n == "Export" || n == "UnmanagedCallersOnly" ||
+            n == "Intrinsic" || n == "IntrinsicAttribute";
+    }
+
+    private static bool HasUserAttrs(AstArena arena, StringInterner interner, int attrListNodeId) {
+        if (arena == null || interner == null || attrListNodeId < 0) { return false; }
+        AstNode listNode = arena.GetNode(attrListNodeId);
+        for (int i = 0; i < listNode.ListLen; i = i + 1) {
+            AstNode an = arena.GetNode(arena.GetChild(attrListNodeId, i));
+            if (an.Kind != AstKind.AttrNode || an.NameId <= 0) { continue; }
+            if (!ReflectCodegen.IsCompilerAttrName(interner.Get(an.NameId))) { return true; }
+        }
+        return false;
+    }
+
+    private void EnsureDemandScan() {
+        if (this.demandScanned) { return; }
+        this.demandScanned = true;
+        this.invokeNames = new HashSet<string>();
+        this.literalNames = new HashSet<string>();
+
+        if (this.mir.Symbols == null || this.mir.Interner == null) {
+            this.invokeAnyName = true;
+            return;
+        }
+        for (int fi = 0; fi < this.mir.Funcs.Count; fi = fi + 1) {
+            MirFunc f = this.mir.Funcs[fi];
+            if (f == null || f.IsExtern || f.Blocks == null) { continue; }
+            for (int bi = 0; bi < f.Blocks.Count; bi = bi + 1) {
+                MirBlock blk = f.Blocks[bi];
+                for (int ii = 0; ii < blk.Insts.Count; ii = ii + 1) {
+                    MirInst inst = blk.Insts[ii];
+                    if (inst.Op == MirOp.ConstString) {
+                        if (inst.StrId > 0) { this.NoteLiteral(this.mir.Interner.Get(inst.StrId)); }
+                    } else if (inst.Op == MirOp.Call) {
+                        this.NoteDemandCall(f, inst);
+                    }
+                }
+            }
+        }
+        if (!this.invokeAnyName && (this.unknownInstArities != 0UL || this.unknownStaticArities != 0UL)) {
+            this.ScanDesignDocuments();
+        }
+    }
+
+    private void NoteLiteral(string text) {
+        if (ReflectCodegen.IsIdentifierText(text)) {
+            this.literalNames.Add(text);
+            return;
+        }
+        this.CollectInlineHtmlHandlers(text);
+    }
+
+    private static bool IsIdentChar(char c, bool first) {
+        return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (!first && c >= '0' && c <= '9') || (int)c >= 0x80;
+    }
+
+    private static bool IsIdentifierText(string s) {
+        if (s.Length == 0 || s.Length > 255) { return false; }
+        for (int i = 0; i < s.Length; i = i + 1) {
+            if (!ReflectCodegen.IsIdentChar(s[i], i == 0)) { return false; }
+        }
+        return true;
+    }
+
+    private static bool IsEventAttrName(string s) {
+        if (s.Length > 1 && s[0] == '@') { return true; }
+        if (s.Length > 5 && (s.StartsWith("v-on:") || s.StartsWith("z-on:"))) { return true; }
+        if (s.Length > 8 && s.StartsWith("data-on-")) { return true; }
+        if (s.Length > 2 && s[0] == 'o' && s[1] == 'n') {
+            for (int i = 2; i < s.Length; i = i + 1) {
+                if (s[i] < 'a' || s[i] > 'z') { return false; }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    // `@click="Save"` / `onclick='Save(1)'` inside markup literals name invocable handlers.
+    private void CollectInlineHtmlHandlers(string t) {
+        int len = t.Length;
+        if (len < 5 || t.IndexOf('=') < 0) { return; }
+        for (int i = 1; i + 1 < len; i = i + 1) {
+            char q = t[i + 1];
+            if (t[i] != '=' || (q != '"' && q != '\'')) { continue; }
+            int a = i;
+            while (a > 0) {
+                char c = t[a - 1];
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                    c == '-' || c == '_' || c == ':' || c == '@') {
+                    a = a - 1;
+                } else {
+                    break;
+                }
+            }
+            if (!ReflectCodegen.IsEventAttrName(t.Substring(a, i - a))) { continue; }
+            int v = i + 2;
+            int e = v;
+            while (e < len && ReflectCodegen.IsIdentChar(t[e], e == v) && (int)t[e] < 128) { e = e + 1; }
+            if (e > v && e < len && (t[e] == q || t[e] == '(')) {
+                this.literalNames.Add(t.Substring(v, e - v));
+            }
+        }
+    }
+
+    private void NoteDemandCall(MirFunc f, MirInst inst) {
+        int symId = inst.SymId;
+        if ((inst.Flags & MirInstFlags.DirectFuncId()) != 0) {
+            if (symId < 0 || symId >= this.mir.Funcs.Count || this.mir.Funcs[symId] == null) { return; }
+            symId = this.mir.Funcs[symId].SymId;
+        }
+        if (symId <= 0) { return; }
+        Symbol cs = this.mir.Symbols.GetSymbol(symId);
+        IntrinsicKind kind = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, symId);
+        if (kind != IntrinsicKind.None) {
+            this.NoteInvokeIntrinsic(f, inst, kind);
+            return;
+        }
+        // Gui PropSpec.Accessor(getter, setter) / Setter(setter): the names PropSpec later invokes.
+        if (cs.ParentSymId <= 0 || cs.NameId <= 0) { return; }
+        Symbol owner = this.mir.Symbols.GetSymbol(cs.ParentSymId);
+        if (owner.NameId <= 0 || this.mir.Interner.Get(owner.NameId) != "PropSpec") { return; }
+        string mName = this.mir.Interner.Get(cs.NameId);
+        int skip = cs.IsStatic() ? 0 : 1;
+        if (mName == "Accessor") {
+            this.NoteNameArg(f, inst, skip, 0, false);
+            this.NoteNameArg(f, inst, skip + 1, 1, false);
+        } else if (mName == "Setter") {
+            this.NoteNameArg(f, inst, skip, 1, false);
+        }
+    }
+
+    private void NoteInvokeIntrinsic(MirFunc f, MirInst inst, IntrinsicKind kind) {
+        int k = (int)kind;
+        bool isStatic = k >= (int)IntrinsicKind.ReflectTiInvokeStatic && k <= (int)IntrinsicKind.ReflectTiInvokeStaticTask;
+        bool byName = k >= (int)IntrinsicKind.ReflectObjInvoke && k <= (int)IntrinsicKind.ReflectObjInvokeTask;
+        bool byIndex = k >= (int)IntrinsicKind.ReflectObjInvokeAt && k <= (int)IntrinsicKind.ReflectObjInvokeTaskAt;
+        if (!isStatic && !byName && !byIndex) { return; }
+        int arity = inst.ArgLen - 2;
+        if (arity == 1) {
+            int a0 = f.ArgPool[inst.ArgStart + 2];
+            if (this.mir.Types.GetType(f.Locals[a0].TypeId).Kind == TypeKind.Array) { arity = -1; }
+        }
+        string ownerName = this.FuncOwnerName(f);
+        if (ownerName == "PropSpec") {
+            // Closed dispatch: PropSpec invokes only names registered via Accessor/Setter.
+            return;
+        }
+        if (byIndex) {
+            // The row index came from FindMethod/enumeration over names: any same-arity method
+            // whose name the program spells (Stage0 refl_note_invoke_unknown_arity).
+            this.unknownInstArities = this.unknownInstArities | ReflectCodegen.ArityBit(arity);
+            return;
+        }
+        this.NoteNameArg(f, inst, 1, arity, isStatic);
+    }
+
+    private static ulong ArityBit(int arity) {
+        return (arity >= 0 && arity < 63) ? (1UL << arity) : AllArities;
+    }
+
+    private void NoteNameArg(MirFunc f, MirInst inst, int argIdx, int arity, bool isStatic) {
+        if (argIdx >= inst.ArgLen) { return; }
+        string lit = this.ResolveConstStr(f, f.ArgPool[inst.ArgStart + argIdx], 0);
+        if (lit != null) {
+            if (lit.Length > 0) { this.invokeNames.Add(lit); }
+            return;
+        }
+        ulong bit = ReflectCodegen.ArityBit(arity);
+        if (isStatic) {
+            this.unknownStaticArities = this.unknownStaticArities | bit;
+        } else {
+            this.unknownInstArities = this.unknownInstArities | bit;
+        }
+    }
+
+    private string FuncOwnerName(MirFunc f) {
+        if (f.SymId <= 0) { return ""; }
+        Symbol s = this.mir.Symbols.GetSymbol(f.SymId);
+        if (s.ParentSymId <= 0) { return ""; }
+        Symbol o = this.mir.Symbols.GetSymbol(s.ParentSymId);
+        return o.NameId > 0 ? this.mir.Interner.Get(o.NameId) : "";
+    }
+
+    // The literal a local holds, when its only definition is a string constant (through at most
+    // a few copies); null when computed or multiply defined.
+    private string ResolveConstStr(MirFunc f, int local, int depth) {
+        if (local < 0 || depth > 4) { return null; }
+        int defs = 0;
+        MirInst def = new MirInst(MirOp.Nop, SourceSpan.Invalid());
+        for (int bi = 0; bi < f.Blocks.Count; bi = bi + 1) {
+            MirBlock blk = f.Blocks[bi];
+            for (int ii = 0; ii < blk.Insts.Count; ii = ii + 1) {
+                if (blk.Insts[ii].DstLocal == local) {
+                    defs = defs + 1;
+                    def = blk.Insts[ii];
+                }
+            }
+        }
+        if (defs != 1) { return null; }
+        if (def.Op == MirOp.ConstString) {
+            return def.StrId > 0 ? this.mir.Interner.Get(def.StrId) : "";
+        }
+        if (def.Op == MirOp.Copy || def.Op == MirOp.Move) {
+            return this.ResolveConstStr(f, def.SrcA, depth + 1);
+        }
+        return null;
+    }
+
+    // Stage0 zan_embed_collect_html_handlers_with_embeds: design documents next to the input,
+    // under the project's src/, and every embedded .html/.htm resource.
+    private void ScanDesignDocuments() {
+        if (this.DesignScanDirs != null) {
+            for (int i = 0; i < this.DesignScanDirs.Count; i = i + 1) { this.ScanDesignDir(this.DesignScanDirs[i], 1); }
+        }
+        if (this.DesignScanTrees != null) {
+            for (int i = 0; i < this.DesignScanTrees.Count; i = i + 1) { this.ScanDesignDir(this.DesignScanTrees[i], 8); }
+        }
+        if (this.EmbedSpecs != null) {
+            for (int i = 0; i < this.EmbedSpecs.Count; i = i + 1) {
+                string sp = this.EmbedSpecs[i];
+                int eq = sp.LastIndexOf('=');
+                string path = eq > 0 ? sp.Substring(0, eq) : sp;
+                if (path.Length == 0) { continue; }
+                if (Directory.Exists(path)) {
+                    this.ScanDesignDir(path, 8);
+                } else {
+                    this.ScanDesignFile(path);
+                }
+            }
+        }
+    }
+
+    private void ScanDesignDir(string dir, int depth) {
+        if (depth <= 0 || dir == null || dir.Length == 0 || !Directory.Exists(dir)) { return; }
+        List<string> files = Directory.GetFiles(dir);
+        for (int i = 0; i < files.Count; i = i + 1) { this.ScanDesignFile(files[i]); }
+        if (depth <= 1) { return; }
+        List<string> subs = Directory.GetDirectories(dir);
+        for (int i = 0; i < subs.Count; i = i + 1) {
+            string leaf = Path.GetFileName(subs[i]);
+            if (leaf.StartsWith(".") || leaf == "build" || leaf == "dist" || leaf == "node_modules") { continue; }
+            this.ScanDesignDir(subs[i], depth - 1);
+        }
+    }
+
+    private void ScanDesignFile(string path) {
+        string lower = path.ToLower();
+        if (!lower.EndsWith(".html") && !lower.EndsWith(".htm")) { return; }
+        if (!File.Exists(path)) { return; }
+        this.CollectInlineHtmlHandlers(File.ReadAllText(path));
+    }
+}

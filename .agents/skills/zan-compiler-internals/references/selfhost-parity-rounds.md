@@ -1034,3 +1034,11 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
 - **深层释放链防爆栈**：一次放掉 20 万节点链表时，ArcRelease→析构→ArcRelease 每层递归一次。纯 Zan 运行时照 Stage0 的 `arc_defer_depth`：线程局部深度超过 100 时把对象挂到 `CoreEhTls.ArcDeferHead` 链，由最外层释放迭代排空（含排空过程中析构新挂入的）。
 - **自举语义更正确但用例钉着 Stage0 的**（不改用例、也不迁就）：`int.Parse` 溢出 zanc2 抛 `OverflowException`（Stage0 抛裸 `Exception`）；arm64 上 `Cpu.HasNeon` zanc2 报真。
 - **尚缺能力**：请求剖析钩子——Stage0 在每个 await 发 `zan_task_profile_wait(self, file, line, col, kind)`、经 `zan_task_run_profiled` 驱动任务步、把 `zan_rt_alloc_add` 改接 `zan_task_profile_alloc_add`（`construct_await.c` / `emit_target.c`）；zanc2 未发，`web_request_profile` 等资源/等待归因用例失败。
+
+## 第 12 轮：请求剖析钩子、热路径内联探针、反射方法 thunk 按需（2026-12-05）
+
+- **请求剖析钩子补齐**：`ScanGcTelemetryNeeds` 见到 `zan_task_profile_begin` 即开 `needsRequestProfile`——分配计数改接 `zan_task_profile_alloc_add`（`AllocCounterFn`），每个挂起点发 `zan_task_profile_wait(self, file, line, col, kind)`（kind 按产出挂起的内建判：timer/yield/gate/join/socket_recv/socket_accept/dns/child），`AsyncStartCall` 旗标的启动调用走 `zan_task_run_profiled`，完成体在写 done 前发 `zan_task_profile_checkpoint`。wasm 不发。
+- **`s.Length` / `arr.Length` 不要每次 opaque 调用**：`zan_str_len_fast`（alwaysinline）在同页时直接读头部缓存长度（堆串 [-12]、字面量头字低半），否则才调 `zan_str_len`；`zan_arr_len_fast` 读 [-16]。两者与 `zan_str_len` 都标 `memory(argmem: read)` + nounwind + willreturn，LLVM 才能把循环条件/越界检查里的重复读 CSE 掉。`zan_eh_tls_get` 标 `memory(none)` 同理。
+- **`s == null` 不走值比较**：一侧类型是 TypeNull 且无 `StrValueEq` 旗标时直接指针 icmp。
+- **反射方法 thunk 必须按需**（编译耗时离群的根因）：`BuildMethodsTable` 原先给每个可达类型的每个方法都发 `zan_refl_meth_*` thunk，把本来不可达的方法全部钉活——game_ctext_draw 28k thunk、LLVM 后端 40s/43s、二进制 18.7MB。thunk 唯一读者是 `zan_refl_invoke`，于是照 Stage0 `refl_method_needs_thunk`（`ReflectCodegen.Demand.zan`）：没有任何反射 invoke 就全空；否则只保留 字面量 invoke 名 ∪ `PropSpec.Accessor/Setter` 字面名（PropSpec 内部 invoke 是封闭派发）∪ 带用户特性的方法 ∪（存在计算名/按下标 invoke 时）同元数且名字出现在程序字面量池、内联 HTML 事件处理器、`.html` 设计文档或 `On*` 钩子里的方法。dll 输出全保留。方法记录本身（名字/签名/特性）照旧，HasMethod/枚举不受影响。结果：game_ctext_draw 37→16s、18.8→10.0MB；cef_browser_model 100→34s、50.9→23.9MB。
+- **按下标 invoke 不等于“全部”**：`InvokeAt` 的下标来自 FindMethod/枚举，按 Stage0 记成该元数的计算名即可；ModelBinder 的 `MethodCount`/`GetMethodName` 枚举只读名字，不能因此退回全量。
