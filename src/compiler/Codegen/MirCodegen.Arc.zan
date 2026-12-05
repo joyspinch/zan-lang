@@ -2354,6 +2354,7 @@ public partial class MirCodegen {
     }
 
     private void EmitGlobalCtorOrDtorArray(string globalName, List<int> prios, List<nint> fns) {
+        if (this.EmitElfInitArraySections(globalName == "llvm.global_ctors", prios, fns)) { return; }
         nint i32Ty = this.ctx.Int32Type();
         nint ptrTy = this.ctx.PtrType();
         nint[] entryFields = new nint[3];
@@ -2374,6 +2375,57 @@ public partial class MirCodegen {
         nint g = this.mod.AddGlobal(arrTy, globalName);
         this.mod.SetLinkage(g, LlvmLinkage.Appending);
         this.mod.SetInitializer(g, this.ctx.ConstArray(entryTy, records));
+    }
+
+    // ELF targets: a TargetMachine created through LLVM-C keeps UseInitArray off, so
+    // llvm.global_ctors/dtors are lowered into .ctors/.dtors. lld does not fold those into
+    // .init_array/.fini_array, and our shared-library and cross links carry no crtbegin, while
+    // musl, bionic and the OHOS loader only run DT_INIT_ARRAY. [Init]/[Fini] therefore never ran
+    // in ELF outputs. Emit the function pointers straight into .init_array[.NNNNN] /
+    // .fini_array[.NNNNN] instead. lld sorts by the priority suffix and keeps these sections as
+    // GC roots. llvm.used (ctors) / llvm.compiler.used (dtors) keep the internal arrays alive
+    // through optimization; each is created once per module, one per call.
+    private bool EmitElfInitArraySections(bool isInit, List<int> prios, List<nint> fns) {
+        TargetSpec t = this.mir.Target;
+        if (t == null || t.IsApple || t.IsWindows || t.IsWasm || fns.Count == 0) { return false; }
+        string usedName = isInit ? "llvm.used" : "llvm.compiler.used";
+        if (LlvmLib.LibHandle == 0 || this.mod.GetNamedGlobal(usedName) != 0) { return false; }
+        nint setSection = Interop.Symbol(LlvmLib.LibHandle, "LLVMSetSection");
+        if (setSection == 0) { return false; }
+        nint ptrTy = this.ctx.PtrType();
+        nint oneTy = this.ctx.ArrayType(ptrTy, 1UL);
+        string baseSection = isInit ? ".init_array" : ".fini_array";
+        nint[] used = new nint[fns.Count];
+        for (int i = 0; i < fns.Count; i = i + 1) {
+            nint[] one = new nint[1];
+            one[0] = fns[i];
+            nint g = this.mod.AddGlobal(oneTy, (isInit ? "zan.init_array." : "zan.fini_array.") + i.ToString());
+            this.mod.SetLinkage(g, LlvmLinkage.Internal);
+            this.mod.SetInitializer(g, this.ctx.ConstArray(ptrTy, one));
+            string section = baseSection;
+            int prio = prios[i];
+            if (prio >= 0 && prio < 65535) {
+                string digits = prio.ToString();
+                while (digits.Length < 5) { digits = "0" + digits; }
+                section = baseSection + "." + digits;
+            }
+            this.SetGlobalSection(setSection, g, section);
+            used[i] = g;
+        }
+        nint usedGlobal = this.mod.AddGlobal(this.ctx.ArrayType(ptrTy, (ulong)fns.Count), usedName);
+        this.mod.SetLinkage(usedGlobal, LlvmLinkage.Appending);
+        this.mod.SetInitializer(usedGlobal, this.ctx.ConstArray(ptrTy, used));
+        this.SetGlobalSection(setSection, usedGlobal, "llvm.metadata");
+        return true;
+    }
+
+    private void SetGlobalSection(nint setSection, nint g, string section) {
+        nint s = LlvmLib.AllocCString(section);
+        try {
+            NativeMemory.InvokeVoid(setSection, g, s);
+        } finally {
+            LlvmLib.FreeCString(s);
+        }
     }
 
     // ---- Safe Saturating Float-to-Int Cast (throws OverflowException inside try) ----

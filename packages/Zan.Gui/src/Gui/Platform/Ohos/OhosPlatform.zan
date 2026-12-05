@@ -9,30 +9,31 @@ using Gui.Platform.Common;
 
 namespace Gui.Platform.Ohos;
 
-// OpenHarmony 纯 Zan NDK 平台窗口与呈现壳（动态解析 libnative_window.so，零 C 驱动依赖）。
+// OpenHarmony 纯 Zan 平台窗口与呈现壳（零 C 驱动依赖）。
+// 宿主侧（XComponent 回调 / zan_gui_ohos_* 导出）在 ArkTS UI 线程写 OhosHost 原生状态与事件环；
+// 本类跑在应用 Main 线程上，等待唤醒管道、取事件、同步 DPI/安全区/焦点/可见性并呈现。
+// 窗口句柄恒为 MobileBase 的 primaryWin(1)：surface 重建换 NativeWindow 不改变 App 看到的句柄，
+// 真实 OHNativeWindow* 只在呈现时从 OhosHost 取。
 public class OhosPlatform : MobileBase {
-    private static bool ndkLoaded = false;
-    private static nint nwLib = (nint)0;
-    private static nint fnRequestBuffer = (nint)0;
-    private static nint fnFlushBuffer = (nint)0;
-    private static nint fnGetBufferHandle = (nint)0;
-    private static nint fnHandleOpt = (nint)0;
-
-    private static nint activeNativeWindow = (nint)0;
     private static string appFilesDir = "";
 
-    private static void EnsureNdk() {
-        if (OhosPlatform.ndkLoaded) { return; }
-        OhosPlatform.ndkLoaded = true;
-        OhosPlatform.nwLib = Interop.Load("libnative_window.so");
-        if (OhosPlatform.nwLib == (nint)0) {
-            OhosPlatform.nwLib = Interop.PosixLoad(null, Interop.RtldNowLocal());
+    private int[] evBuf;
+    private nint mainScratch = (nint)0;   // Main 线程独占：pollfd(8) | 读缓冲(64) | timespec(16)
+    private int lastHostRev = -1;
+
+    public OhosPlatform() : base() {
+        this.evBuf = new int[8];
+        OhosHostExports.Link();
+        this.mainScratch = NativeMemory.Alloc(96);
+        if (OhosHost.Ready()) {
+            // 不论 Main 由谁启动（NapiInit 或旧式壳的 zan_hap_main），此后 Detach 都等 GPU 资源释放。
+            OhosHost.SetFlag(OhosHost.OffMainStarted, 1, -1);
+            OhosHost.Lock();
+            bool noDpi = OhosHost.GetI(OhosHost.OffDensityDpi) == 0;
+            OhosHost.Unlock();
+            if (noDpi) { OhosDisplay.QueryDensityInto(); }
         }
-        if (OhosPlatform.nwLib == (nint)0) { return; }
-        OhosPlatform.fnRequestBuffer = Interop.Symbol(OhosPlatform.nwLib, "OH_NativeWindow_NativeWindowRequestBuffer");
-        OhosPlatform.fnFlushBuffer = Interop.Symbol(OhosPlatform.nwLib, "OH_NativeWindow_NativeWindowFlushBuffer");
-        OhosPlatform.fnGetBufferHandle = Interop.Symbol(OhosPlatform.nwLib, "OH_NativeWindow_GetBufferHandleFromNative");
-        OhosPlatform.fnHandleOpt = Interop.Symbol(OhosPlatform.nwLib, "OH_NativeWindow_NativeWindowHandleOpt");
+        this.SyncHost();
     }
 
     public static void SetFilesDir(string dir) {
@@ -42,6 +43,13 @@ public class OhosPlatform : MobileBase {
     public static string FilesDir() {
         if (OhosPlatform.appFilesDir != null && OhosPlatform.appFilesDir.Length > 0) {
             return OhosPlatform.appFilesDir;
+        }
+        if (OhosHost.Ready()) {
+            OhosHost.Lock();
+            nint p = OhosHost.GetP(OhosHost.OffFilesDir);
+            string hostDir = p != (nint)0 ? Marshal.PtrToStringUtf8(p) : "";
+            OhosHost.Unlock();
+            if (hostDir != null && hostDir.Length > 0) { return hostDir; }
         }
         string env = Environment.GetEnvironmentVariable("ZAN_OHOS_FILES_DIR");
         if (env != null && env.Length > 0) { return env; }
@@ -54,87 +62,162 @@ public class OhosPlatform : MobileBase {
         return OhosPlatform.FilesDir();
     }
 
-    public void AttachNativeWindow(nint nw, int w, int h) {
-        OhosPlatform.EnsureNdk();
-        OhosPlatform.activeNativeWindow = nw;
-        if (nw != (nint)0) {
-            this.primaryWin = nw;
-            if (w > 0 && h > 0) {
-                this.clientWidth = w;
-                this.clientHeight = h;
-                if (OhosPlatform.fnHandleOpt != (nint)0) {
-                    // SET_BUFFER_GEOMETRY = 0, SET_FORMAT = 3 (NATIVEBUFFER_PIXEL_FMT_BGRA_8888 = 2)
-                    NativeMemory.InvokeWithCC<int>("c", OhosPlatform.fnHandleOpt, nw, 0, w, h);
-                    NativeMemory.InvokeWithCC<int>("c", OhosPlatform.fnHandleOpt, nw, 3, 2);
+    // 进程内宿主直接递交 NativeWindow（等价于 zan_gui_ohos_attach）。
+    public void AttachNativeWindow(nint nw, int w, int h) { OhosHost.Attach(nw, w, h); }
+
+    public void DetachNativeWindow() { OhosHost.Detach(); }
+
+    // ---- 宿主状态同步（Main 线程） ----
+    private void SyncHost() {
+        if (!OhosHost.Ready()) { return; }
+        OhosHost.Lock();
+        int rev = OhosHost.GetI(OhosHost.OffHostRev);
+        if (rev != this.lastHostRev) {
+            this.lastHostRev = rev;
+            int dpi = OhosHost.GetI(OhosHost.OffDensityDpi);
+            if (dpi > 0) {
+                int scale = dpi * 100 / 160;
+                if (scale < 50) { scale = 50; }
+                if (scale != this.dpiScale) {
+                    this.dpiScale = scale;
+                    this.dpiRevision = this.dpiRevision + 1;
                 }
-                this.PushEvent(5, w, h, 0, 0, 0, 0, nw);
             }
+            this.safeTop = OhosHost.GetI(OhosHost.OffSafeTop);
+            this.safeBottom = OhosHost.GetI(OhosHost.OffSafeBottom);
+            this.safeLeft = OhosHost.GetI(OhosHost.OffSafeLeft);
+            this.safeRight = OhosHost.GetI(OhosHost.OffSafeRight);
+            this.keyboardHeight = OhosHost.GetI(OhosHost.OffKeyboardH);
+            this.focused = OhosHost.GetI(OhosHost.OffFocused) != 0;
+            this.visible = OhosHost.GetI(OhosHost.OffVisible) != 0;
+            if (OhosHost.GetI(OhosHost.OffAttached) != 0) {
+                this.clientWidth = OhosHost.GetI(OhosHost.OffWidth);
+                this.clientHeight = OhosHost.GetI(OhosHost.OffHeight);
+            }
+        }
+        OhosHost.Unlock();
+    }
+
+    // 释放已销毁 surface 上的 GPU 资源、推进惯性滚动、同步宿主状态。返回惯性是否进行中。
+    private bool Service() {
+        nint drop = OhosHost.TakePendingDrop();
+        if (drop != (nint)0) {
+            ISurfaceHostBridge bridge = SurfaceBridgeRegistry.Current;
+            if (bridge != null) { bridge.DropWindow(drop); }
+            OhosHost.AckDrop();
+        }
+        bool fling = this.mainScratch != (nint)0 && OhosTouch.StepFling(this.mainScratch + (nint)72);
+        this.SyncHost();
+        return fling;
+    }
+
+    private bool PopAny() {
+        if (this.PopNextEvent()) { return true; }
+        if (!OhosHost.Pop(this.evBuf)) { return false; }
+        int kind = this.evBuf[0];
+        if (kind == 7 && this.evBuf[1] > 0 && this.evBuf[2] > 0) {
+            this.clientWidth = this.evBuf[1];
+            this.clientHeight = this.evBuf[2];
+        }
+        this.SetCurrentEvent(new MobileEventEntry(kind, this.evBuf[1], this.evBuf[2], this.evBuf[3],
+            this.evBuf[4], this.evBuf[5], this.evBuf[6], this.primaryWin));
+        return true;
+    }
+
+    // 读空唤醒管道；读到过字节返回 true。
+    private bool DrainWake() {
+        int fd = OhosHost.Ready() ? OhosHost.GetI(OhosHost.OffWakeRead) : -1;
+        if (fd < 0 || this.mainScratch == (nint)0) { return false; }
+        bool any = false;
+        while (OhosNative.Read(fd, this.mainScratch + (nint)8, 64L) > 0L) { any = true; }
+        return any;
+    }
+
+    // 空闲时无限期阻塞在唤醒管道上（原 MobileBase 每 16 ms 醒一次）。
+    public override int WaitEvent() { return this.WaitEventTimeout(-1); }
+
+    public override int WaitEventTimeout(int ms) {
+        bool fling = this.Service();
+        if (this.PopAny()) { return 1; }
+        if (ms == 0) { return 0; }
+        int fd = OhosHost.Ready() ? OhosHost.GetI(OhosHost.OffWakeRead) : -1;
+        if (fd < 0 || this.mainScratch == (nint)0) {
+            // 唤醒管道不可用：退回基类的信号量定时等待。
+            return base.WaitEventTimeout(ms < 0 || ms > 16 ? 16 : ms);
+        }
+        long deadline = ms > 0 ? (long)this.RawTickMs() + (long)ms : -1L;
+        while (true) {
+            if (OhosDisplay.FramePending()) { return 0; }
+            int wait = -1;
+            if (deadline >= 0L) {
+                long left = deadline - (long)this.RawTickMs();
+                wait = left > 0L ? (int)left : 0;
+            }
+            if (fling && (wait < 0 || wait > 16)) { wait = 16; }
+            nint pfd = this.mainScratch;
+            Marshal.WriteInt32(pfd, 0, fd);
+            Marshal.WriteInt32(pfd, 4, 1);   // POLLIN
+            OhosNative.Poll(pfd, 1L, wait);
+            bool woke = this.DrainWake();
+            fling = this.Service();
+            if (this.PopAny()) { return 1; }
+            if (woke) { return 0; }
+            if (deadline >= 0L && (long)this.RawTickMs() >= deadline) { return 0; }
         }
     }
 
-    public void DetachNativeWindow() {
-        OhosPlatform.activeNativeWindow = (nint)0;
+    public override int PollEvent() {
+        this.DrainWake();
+        this.Service();
+        return this.PopAny() ? 1 : 0;
     }
+
+    public override void Wake() { OhosHost.Wake(); }
+
+    public override void Close(nint hwnd) { OhosHost.Push(8, 0, 0, 0, 0, 0); }
 
     public override nint CreateWindowPhysical(string title, int width, int height) {
-        OhosPlatform.EnsureNdk();
-        if (OhosPlatform.activeNativeWindow != (nint)0) {
-            this.primaryWin = OhosPlatform.activeNativeWindow;
-        }
-        return base.CreateWindowPhysical(title, width, height);
+        nint h = base.CreateWindowPhysical(title, width, height);
+        // 移动端 surface 尺寸由宿主布局决定；已附着时以宿主为准。
+        this.lastHostRev = -1;
+        this.SyncHost();
+        return h;
     }
 
-    public override void Present(nint hwnd, int surfaceId) {
-        if (surfaceId <= 0) { return; }
-        ISurfaceHostBridge bridge = SurfaceBridgeRegistry.Current;
-        if (bridge == null) { return; }
-        if (bridge.TryPresentGpu(surfaceId, hwnd)) { return; }
-        OhosPlatform.EnsureNdk();
-        nint nw = OhosPlatform.activeNativeWindow;
-        if (nw == (nint)0 || OhosPlatform.fnRequestBuffer == (nint)0
-            || OhosPlatform.fnFlushBuffer == (nint)0 || OhosPlatform.fnGetBufferHandle == (nint)0) {
-            return;
-        }
-        nint srcPixels = bridge.GetSurfacePixelsPtr(surfaceId);
-        int sw = bridge.SurfaceWidth(surfaceId);
-        int sh = bridge.SurfaceHeight(surfaceId);
-        if (srcPixels == (nint)0 || sw <= 0 || sh <= 0) { return; }
+    // 可见性跟随宿主 surface（附着/显隐回调），App 的 ShowWindow 不能把没有 surface 的窗口标成可见。
+    public override void ShowWindow(nint hwnd) {
+        this.lastHostRev = -1;
+        this.SyncHost();
+    }
 
-        nint outBufPtr = NativeMemory.Alloc(16);
-        if (outBufPtr == (nint)0) { return; }
-        try {
-            NativeMemory.Fill(outBufPtr, 0, 16);
-            int rc = NativeMemory.InvokeWithCC<int>("c", OhosPlatform.fnRequestBuffer, nw, outBufPtr, outBufPtr + (nint)8);
-            nint nwBuf = Marshal.ReadIntPtr(outBufPtr, 0);
-            int fenceFd = Marshal.ReadInt32(outBufPtr, 8);
-            if (rc == 0 && nwBuf != (nint)0) {
-                nint bh = NativeMemory.InvokeWithCC<nint>("c", OhosPlatform.fnGetBufferHandle, nwBuf);
-                if (bh != (nint)0) {
-                    // BufferHandle layout (OHOS): int32 fd(0), width(4), stride(8), height(12), size(16), format(20), uint64 usage(24), void* virAddr(32)
-                    int bw = Marshal.ReadInt32(bh, 4);
-                    int strideBytes = Marshal.ReadInt32(bh, 8);
-                    int bhH = Marshal.ReadInt32(bh, 12);
-                    nint virAddr = Marshal.ReadIntPtr(bh, 32);
-                    if (virAddr != (nint)0 && bw > 0 && bhH > 0 && strideBytes >= 4) {
-                        int cw = sw < bw ? sw : bw;
-                        int ch = sh < bhH ? sh : bhH;
-                        int rowBytes = cw * 4;
-                        for (int y = 0; y < ch; y = y + 1) {
-                            NativeMemory.Copy(virAddr + (nint)(y * strideBytes), srcPixels + (nint)(y * sw * 4), rowBytes);
-                        }
-                    }
-                }
-                // Region { rects=NULL, rectNumber=0 }
-                nint reg = NativeMemory.Alloc(16);
-                if (reg != (nint)0) {
-                    NativeMemory.Fill(reg, 0, 16);
-                    NativeMemory.InvokeWithCC<int>("c", OhosPlatform.fnFlushBuffer, nw, nwBuf, fenceFd, reg);
-                    NativeMemory.Free(reg);
-                }
-            }
-        } finally {
-            NativeMemory.Free(outBufPtr);
-        }
+    public override bool IsVisible(nint hwnd) { return this.visible; }
+    public override bool IsFocused(nint hwnd) { return this.focused; }
+
+    // ---- 呈现 ----
+    public override void Present(nint hwnd, int surfaceId) { OhosPresent.Present(surfaceId); }
+    public override void PresentDirty(nint hwnd, int x, int y, int w, int h) { OhosPresent.AddDirty(x, y, w, h); }
+    public override void PresentFull(nint hwnd) { OhosPresent.MarkFull(); }
+
+    public override double RefreshRate(nint hwnd) { return OhosDisplay.RefreshRate(); }
+    public override bool RequestDisplayFrame(nint hwnd) { return OhosDisplay.RequestFrame(); }
+    public override bool TakeDisplayFrame(nint hwnd) { return OhosDisplay.TakeFrame(); }
+
+    // ---- 输入 ----
+    public override void SetTouchInputMode(int mode) {
+        base.SetTouchInputMode(mode);
+        OhosTouch.SetMode(mode);
+    }
+
+    public override bool ClipboardSet(string text) { return OhosClipboard.SetText(text != null ? text : ""); }
+    public override string ClipboardGet() { return OhosClipboard.GetText(); }
+
+    // 原生输入法会话（TextEditorProxy）尚未移植：只记录光标位置，供以后的候选框定位使用。
+    public override void ImeSetCaret(int x, int y) {
+        if (!OhosHost.Ready()) { return; }
+        OhosHost.Lock();
+        OhosHost.SetI(OhosHost.OffImeX, x);
+        OhosHost.SetI(OhosHost.OffImeY, y);
+        OhosHost.Unlock();
     }
 }
 #endif

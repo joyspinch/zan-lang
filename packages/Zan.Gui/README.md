@@ -208,13 +208,44 @@ native UI behavior on that platform.
   empty composition string. iOS keeps marked text in a UIKit text-input proxy;
   this interface does not provide the application's full document context or
   promise grapheme-cluster deletion.
-- OHOS clipboard reads and writes use the system Pasteboard/UDMF services.
-  Missing services, denied access and other failures return a nonzero write
-  status or an empty read result. The driver loads these services dynamically;
-  it does not substitute a process-local clipboard.
+- OHOS clipboard reads and writes use the system Pasteboard/UDMF services
+  (API 13). Missing services, denied access and other failures return a
+  failed write or an empty read result. The platform layer loads these
+  services dynamically and does not substitute a process-local clipboard.
 
-An OHOS host must call this native bridge after every surface attach and when
-its screen position, layout or transform changes:
+### OHOS host integration
+
+The OHOS platform layer is pure Zan (`src/Gui/Platform/Ohos/`). Build the app as
+a shared library, for example
+`zanc app.zan --auto-stdlib --target ohos-arm64 --emit-lib -o libmain.so`,
+and package it in a HAP. There are two ways to host it:
+
+1. **XComponent only.** When the library loads, it registers a NAPI module
+   named after its file (`libmain.so` registers `main`). An ArkTS page with
+   `XComponent({ id: 'zan', type: XComponentType.SURFACE, libraryname: 'main' })`
+   needs no native shim. The library binds the surface, touch, key, focus,
+   blur and surface show/hide callbacks, then runs the Zan `Main` on its own
+   thread with a 16 MB stack. Touch coordinates are surface pixels.
+2. **Existing native shim.** A HAP shell with its own NAPI module calls
+   `zan_gui_ohos_xcomponent_init(env, exports)` to bind the callbacks, then
+   either `zan_gui_ohos_start()` or its own worker thread calling
+   `zan_hap_main()`. It can also drive the flat bridge instead of the
+   XComponent callbacks: `zan_gui_ohos_attach/detach/touch/touch_pointer/key/
+   set_focus/set_visible/set_dpi/set_safe_area/set_keyboard_height/
+   set_files_dir`. The signatures are listed in `OhosHostExports.zan`.
+
+Every bridge call is thread-safe and may arrive before `Main` has started.
+When the host does not report a density, the library reads the default
+display's `densityDpi`. The refresh rate comes from `OH_NativeVSync_GetPeriod`,
+falling back to the display manager and then to 60 Hz. Animation frames are
+paced by `OH_NativeVSync_RequestFrame`. The CPU present path copies only the
+damage each BufferQueue buffer has missed since it was last written, and
+submits the frame's damage rectangle. Set `ZAN_OHOS_FULL_COPY=1` to force
+full-frame copies when diagnosing.
+
+After every surface attach, and whenever the surface's screen position, layout
+or transform changes, the host should report the surface geometry for
+input-method candidate positioning:
 
 ```c
 int32_t zan_gui_ohos_set_geometry(double surfaceScreenLeftPx,
@@ -225,11 +256,11 @@ int32_t zan_gui_ohos_set_geometry(double surfaceScreenLeftPx,
 The origin is the surface's absolute position in physical screen pixels,
 including window and content offsets. Convert ArkUI `vp` coordinates first;
 parent-relative XComponent offsets alone are insufficient. An untransformed
-surface uses scale 1. Scale 0 invalidates the geometry and returns -1; valid
-geometry returns 0. The driver withholds cursor-position notifications until
-valid geometry is supplied. This repository currently has no ETS/NAPI host
-calling the bridge, so a host integration is still required for candidate
-positioning.
+surface uses scale 1. A non-positive or non-finite scale invalidates the
+geometry and returns -1; valid geometry returns 0. The native input-method
+session (`TextEditorProxy`) has not been ported to the pure-Zan layer yet. Text
+entry therefore currently works only from a hardware keyboard (US layout).
+The geometry is stored for that session.
 
 The focused regressions are `conformance_gui_capi_platform` and the
 `case_gui_mac_*` cases. They do not replace system keyboard, permissions or

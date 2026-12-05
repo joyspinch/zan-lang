@@ -1,0 +1,291 @@
+#if OHOS
+using System;
+using System.Runtime.InteropServices;
+using Gui.Platform.Abstractions;
+using Gui.Platform.Common;
+
+namespace Gui.Platform.Ohos;
+
+// CPU 呈现：把 Gui 的 BGRA 表面拷进 NativeWindow 的 BufferQueue 缓冲并带损伤区提交。
+//
+// 局部拷贝策略（"缓冲年龄"）：BufferQueue 里的几块缓冲轮转复用，内容停留在上次
+// 写入时的那一帧。为每块缓冲（按 BufferHandle 指针 + virAddr + fd 识别）记下它最后
+// 写入的帧号，再保留最近 HistoryCap 帧各自的损伤并集；拿到一块缓冲时只拷
+// "它上次写入之后所有帧损伤的并集"。新缓冲、帧龄超出历史、窗口/尺寸/格式变了、
+// 或设置 ZAN_OHOS_FULL_COPY=1，都退回整帧拷贝——正确性不依赖缓冲个数猜测。
+// 提交时的 Region 只报本帧损伤，合成器可以只重合成这一块。
+internal static class OhosPresent {
+    private const int HistoryCap = 8;
+    private const int SlotCap = 8;
+
+    private static bool ndkLoaded = false;
+    private static nint fnRequestBuffer = (nint)0;
+    private static nint fnFlushBuffer = (nint)0;
+    private static nint fnGetBufferHandle = (nint)0;
+    private static nint fnHandleOpt = (nint)0;
+    private static nint fnCancelBuffer = (nint)0;
+
+    // 常驻暂存：outBuf(16) | Region(16) | Rect(16) | pollfd(8)
+    private static nint scratch = (nint)0;
+
+    private static int configuredGen = -1;
+    private static int configuredW = 0;
+    private static int configuredH = 0;
+    private static bool forceFull = false;
+
+    // 本帧损伤（PresentDirty 累加，PresentFull 置整帧）
+    private static bool frameHasDirty = false;
+    private static bool frameFull = true;
+    private static int dx0 = 0;
+    private static int dy0 = 0;
+    private static int dx1 = 0;
+    private static int dy1 = 0;
+
+    // 历史：帧号 f 的损伤存在 f % HistoryCap；整帧记为 0,0,w,h。
+    private static long frameNo = 0L;
+    private static int[] histRects = null;
+    private static long[] slotKeyA = null;
+    private static long[] slotKeyB = null;
+    private static long[] slotFrame = null;
+    private static long[] slotUse = null;
+
+    private static void EnsureNdk() {
+        if (OhosPresent.ndkLoaded) { return; }
+        OhosPresent.ndkLoaded = true;
+        nint lib = OhosNative.OpenLib("libnative_window.so");
+        OhosPresent.fnRequestBuffer = OhosNative.Sym(lib, "OH_NativeWindow_NativeWindowRequestBuffer");
+        OhosPresent.fnFlushBuffer = OhosNative.Sym(lib, "OH_NativeWindow_NativeWindowFlushBuffer");
+        OhosPresent.fnGetBufferHandle = OhosNative.Sym(lib, "OH_NativeWindow_GetBufferHandleFromNative");
+        OhosPresent.fnHandleOpt = OhosNative.Sym(lib, "OH_NativeWindow_NativeWindowHandleOpt");
+        OhosPresent.fnCancelBuffer = OhosNative.Sym(lib, "OH_NativeWindow_NativeWindowAbortBuffer");
+        OhosPresent.scratch = NativeMemory.Alloc(64);
+        OhosPresent.histRects = new int[OhosPresent.HistoryCap * 4];
+        OhosPresent.slotKeyA = new long[OhosPresent.SlotCap];
+        OhosPresent.slotKeyB = new long[OhosPresent.SlotCap];
+        OhosPresent.slotFrame = new long[OhosPresent.SlotCap];
+        OhosPresent.slotUse = new long[OhosPresent.SlotCap];
+        OhosPresent.forceFull = OhosNative.EnvIs("ZAN_OHOS_FULL_COPY", "1");
+        OhosPresent.ResetHistory();
+    }
+
+    internal static void AddDirty(int x, int y, int w, int h) {
+        if (w <= 0 || h <= 0) { return; }
+        if (!OhosPresent.frameHasDirty) {
+            OhosPresent.dx0 = x;
+            OhosPresent.dy0 = y;
+            OhosPresent.dx1 = x + w;
+            OhosPresent.dy1 = y + h;
+            OhosPresent.frameHasDirty = true;
+            OhosPresent.frameFull = false;
+            return;
+        }
+        if (x < OhosPresent.dx0) { OhosPresent.dx0 = x; }
+        if (y < OhosPresent.dy0) { OhosPresent.dy0 = y; }
+        if (x + w > OhosPresent.dx1) { OhosPresent.dx1 = x + w; }
+        if (y + h > OhosPresent.dy1) { OhosPresent.dy1 = y + h; }
+    }
+
+    internal static void MarkFull() {
+        OhosPresent.frameFull = true;
+        OhosPresent.frameHasDirty = false;
+    }
+
+    private static void ResetFrameDamage() {
+        OhosPresent.frameHasDirty = false;
+        OhosPresent.frameFull = true;
+    }
+
+    private static void ResetHistory() {
+        if (OhosPresent.slotKeyA == null) { return; }
+        for (int i = 0; i < OhosPresent.SlotCap; i = i + 1) {
+            OhosPresent.slotKeyA[i] = 0L;
+            OhosPresent.slotKeyB[i] = 0L;
+            OhosPresent.slotFrame[i] = -1L;
+            OhosPresent.slotUse[i] = 0L;
+        }
+    }
+
+    // Main 线程。返回 true 表示已呈现（GPU 或 CPU）。
+    internal static bool Present(int surfaceId) {
+        if (surfaceId <= 0 || !OhosHost.Ready()) { return false; }
+        ISurfaceHostBridge bridge = SurfaceBridgeRegistry.Current;
+        if (bridge == null) { return false; }
+        bool done = false;
+        OhosHost.LockPresent();
+        nint nw = OhosHost.GetP(OhosHost.OffWindow);
+        if (nw != (nint)0) {
+            if (bridge.TryPresentGpu(surfaceId, nw)) {
+                OhosHost.SetI(OhosHost.OffGpuUsed, 1);
+                done = true;
+            } else {
+                done = OhosPresent.PresentCpu(bridge, surfaceId, nw);
+            }
+        }
+        OhosHost.UnlockPresent();
+        OhosPresent.ResetFrameDamage();
+        return done;
+    }
+
+    private static void Configure(nint nw, int gen, int sw, int sh) {
+        if (gen == OhosPresent.configuredGen && sw == OhosPresent.configuredW && sh == OhosPresent.configuredH) { return; }
+        OhosPresent.configuredGen = gen;
+        OhosPresent.configuredW = sw;
+        OhosPresent.configuredH = sh;
+        OhosPresent.ResetHistory();
+        if (OhosPresent.fnHandleOpt == (nint)0) { return; }
+        // NativeWindowOperation：SET_BUFFER_GEOMETRY 0、SET_FORMAT 3、SET_USAGE 5。
+        // NATIVEBUFFER_PIXEL_FMT_BGRA_8888 = 20（Gui 表面内存序即 B,G,R,A）。
+        // 用途 = CPU_READ(1) | CPU_WRITE(2) | MEM_DMA(8)：要 virAddr 可写映射。
+        NativeMemory.InvokeWithCC<int>("c", OhosPresent.fnHandleOpt, nw, 0, sw, sh);
+        NativeMemory.InvokeWithCC<int>("c", OhosPresent.fnHandleOpt, nw, 3, 20);
+        NativeMemory.InvokeWithCC<int>("c", OhosPresent.fnHandleOpt, nw, 5, 11L);
+    }
+
+    // 等 RequestBuffer 给出的获取栅栏（CPU 写之前必须等，最多 1 s），然后关掉它。
+    private static void WaitFence(int fd) {
+        if (fd < 0) { return; }
+        nint pfd = OhosPresent.scratch + (nint)48;
+        Marshal.WriteInt32(pfd, 0, fd);
+        Marshal.WriteInt32(pfd, 4, 1);   // events = POLLIN
+        OhosNative.Poll(pfd, 1L, 1000);
+        OhosNative.Close(fd);
+    }
+
+    private static bool PresentCpu(ISurfaceHostBridge bridge, int surfaceId, nint nw) {
+        OhosPresent.EnsureNdk();
+        if (OhosPresent.fnRequestBuffer == (nint)0 || OhosPresent.fnFlushBuffer == (nint)0
+            || OhosPresent.fnGetBufferHandle == (nint)0 || OhosPresent.scratch == (nint)0) {
+            return false;
+        }
+        nint src = bridge.GetSurfacePixelsPtr(surfaceId);
+        int sw = bridge.SurfaceWidth(surfaceId);
+        int sh = bridge.SurfaceHeight(surfaceId);
+        if (src == (nint)0 || sw <= 0 || sh <= 0) { return false; }
+        OhosPresent.Configure(nw, OhosHost.GetI(OhosHost.OffSurfaceGen), sw, sh);
+
+        nint sc = OhosPresent.scratch;
+        Marshal.WriteIntPtr(sc, 0, (nint)0);
+        Marshal.WriteInt32(sc, 8, -1);
+        int rc = NativeMemory.InvokeWithCC<int>("c", OhosPresent.fnRequestBuffer, nw, sc, sc + (nint)8);
+        nint buf = Marshal.ReadIntPtr(sc, 0);
+        if (rc != 0 || buf == (nint)0) { return false; }
+        OhosPresent.WaitFence(Marshal.ReadInt32(sc, 8));
+
+        nint bh = NativeMemory.InvokeWithCC<nint>("c", OhosPresent.fnGetBufferHandle, buf);
+        // BufferHandle：int32 fd@0 width@4 stride(字节)@8 height@12 size@16 format@20 uint64 usage@24 void* virAddr@32
+        nint vir = bh != (nint)0 ? Marshal.ReadIntPtr(bh, 32) : (nint)0;
+        int bw = bh != (nint)0 ? Marshal.ReadInt32(bh, 4) : 0;
+        int stride = bh != (nint)0 ? Marshal.ReadInt32(bh, 8) : 0;
+        int bhh = bh != (nint)0 ? Marshal.ReadInt32(bh, 12) : 0;
+        if (vir == (nint)0 || bw <= 0 || bhh <= 0 || stride < bw * 4) {
+            if (OhosPresent.fnCancelBuffer != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", OhosPresent.fnCancelBuffer, nw, buf);
+            }
+            return false;
+        }
+        int cw = sw < bw ? sw : bw;
+        int ch = sh < bhh ? sh : bhh;
+
+        // 本帧损伤（裁到缓冲内）
+        int fx0 = 0;
+        int fy0 = 0;
+        int fx1 = cw;
+        int fy1 = ch;
+        if (!OhosPresent.frameFull && OhosPresent.frameHasDirty) {
+            fx0 = OhosPresent.dx0 > 0 ? OhosPresent.dx0 : 0;
+            fy0 = OhosPresent.dy0 > 0 ? OhosPresent.dy0 : 0;
+            fx1 = OhosPresent.dx1 < cw ? OhosPresent.dx1 : cw;
+            fy1 = OhosPresent.dy1 < ch ? OhosPresent.dy1 : ch;
+            if (fx1 <= fx0 || fy1 <= fy0) {
+                fx0 = 0;
+                fy0 = 0;
+                fx1 = 0;
+                fy1 = 0;
+            }
+        }
+        OhosPresent.frameNo = OhosPresent.frameNo + 1L;
+        long cur = OhosPresent.frameNo;
+        int hb = (int)(cur % (long)OhosPresent.HistoryCap) * 4;
+        OhosPresent.histRects[hb] = fx0;
+        OhosPresent.histRects[hb + 1] = fy0;
+        OhosPresent.histRects[hb + 2] = fx1;
+        OhosPresent.histRects[hb + 3] = fy1;
+
+        // 这块缓冲需要补的区域 = 它上次写入之后各帧损伤的并集
+        long keyA = (long)bh ^ ((long)Marshal.ReadInt32(bh, 0) << 48);
+        long keyB = (long)vir;
+        int slot = OhosPresent.FindSlot(keyA, keyB);
+        int ux0 = 0;
+        int uy0 = 0;
+        int ux1 = cw;
+        int uy1 = ch;
+        if (slot >= 0 && !OhosPresent.forceFull) {
+            long last = OhosPresent.slotFrame[slot];
+            if (last >= 0L && cur - last <= (long)OhosPresent.HistoryCap) {
+                ux0 = cw;
+                uy0 = ch;
+                ux1 = 0;
+                uy1 = 0;
+                for (long f = last + 1L; f <= cur; f = f + 1L) {
+                    int b = (int)(f % (long)OhosPresent.HistoryCap) * 4;
+                    if (OhosPresent.histRects[b + 2] <= OhosPresent.histRects[b]) { continue; }
+                    if (OhosPresent.histRects[b] < ux0) { ux0 = OhosPresent.histRects[b]; }
+                    if (OhosPresent.histRects[b + 1] < uy0) { uy0 = OhosPresent.histRects[b + 1]; }
+                    if (OhosPresent.histRects[b + 2] > ux1) { ux1 = OhosPresent.histRects[b + 2]; }
+                    if (OhosPresent.histRects[b + 3] > uy1) { uy1 = OhosPresent.histRects[b + 3]; }
+                }
+            }
+        } else {
+            slot = OhosPresent.ClaimSlot(keyA, keyB);
+        }
+        if (ux1 > ux0 && uy1 > uy0) {
+            NativeMemory.Copy2D(vir + (nint)((long)uy0 * (long)stride + (long)ux0 * 4L), stride,
+                src + (nint)(((long)uy0 * (long)sw + (long)ux0) * 4L), sw * 4, (ux1 - ux0) * 4, uy1 - uy0);
+        }
+        if (slot >= 0) {
+            OhosPresent.slotFrame[slot] = cur;
+            OhosPresent.slotUse[slot] = cur;
+        }
+
+        // Region { Rect* rects; int32 rectNumber; }，Rect { int32 x, y; uint32 w, h; }（左上原点）。
+        // 本帧无变化时仍提交（保持队列节拍），损伤报 1×1 以免合成器整屏重合成。
+        nint region = sc + (nint)16;
+        nint rect = sc + (nint)32;
+        int rw = fx1 - fx0;
+        int rh = fy1 - fy0;
+        if (rw <= 0 || rh <= 0) {
+            fx0 = 0;
+            fy0 = 0;
+            rw = 1;
+            rh = 1;
+        }
+        Marshal.WriteInt32(rect, 0, fx0);
+        Marshal.WriteInt32(rect, 4, fy0);
+        Marshal.WriteInt32(rect, 8, rw);
+        Marshal.WriteInt32(rect, 12, rh);
+        Marshal.WriteIntPtr(region, 0, rect);
+        Marshal.WriteInt64(region, 8, 1L);
+        NativeMemory.InvokeWithCC<int>("c", OhosPresent.fnFlushBuffer, nw, buf, -1, region);
+        return true;
+    }
+
+    private static int FindSlot(long a, long b) {
+        for (int i = 0; i < OhosPresent.SlotCap; i = i + 1) {
+            if (OhosPresent.slotFrame[i] >= 0L && OhosPresent.slotKeyA[i] == a && OhosPresent.slotKeyB[i] == b) { return i; }
+        }
+        return -1;
+    }
+
+    private static int ClaimSlot(long a, long b) {
+        int pick = 0;
+        for (int i = 0; i < OhosPresent.SlotCap; i = i + 1) {
+            if (OhosPresent.slotFrame[i] < 0L) { pick = i; break; }
+            if (OhosPresent.slotUse[i] < OhosPresent.slotUse[pick]) { pick = i; }
+        }
+        OhosPresent.slotKeyA[pick] = a;
+        OhosPresent.slotKeyB[pick] = b;
+        OhosPresent.slotFrame[pick] = -1L;
+        return pick;
+    }
+}
+#endif

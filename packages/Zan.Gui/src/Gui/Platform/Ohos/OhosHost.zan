@@ -1,0 +1,332 @@
+#if OHOS
+using System;
+using System.Runtime.InteropServices;
+
+namespace Gui.Platform.Ohos;
+
+// OHOS 宿主桥共享状态：一块原生内存 + 两把 pthread 互斥 + 一个唤醒管道。
+// 写入方有三类线程：ArkTS UI 线程（XComponent 回调 / 旧式 zan_gui_ohos_* 导出）、
+// vsync 线程、Zan Main 线程。宿主回调可能早于 Main 的静态初始化发生，所以：
+//   * 状态块在 [Init] 构造器（dlopen 期、单线程）里一次分配，之后指针只读；
+//   * 本类静态字段一律不写初值——带初值的静态会被 Main 的静态初始化重新赋值，
+//     把构造器里建好的指针清零。
+internal static class OhosHost {
+    // ---- 状态块布局（字节偏移） ----
+    internal const int OffLock = 0;          // pthread_mutex_t：事件环与窗口状态
+    internal const int OffPresentLock = 64;  // pthread_mutex_t：呈现与 surface 销毁互斥
+    internal const int OffHead = 128;
+    internal const int OffTail = 132;
+    internal const int OffWakeRead = 136;
+    internal const int OffWakeWrite = 140;
+    internal const int OffWindow = 144;      // OHNativeWindow*
+    internal const int OffWidth = 152;
+    internal const int OffHeight = 156;
+    internal const int OffAttached = 160;
+    internal const int OffSurfaceGen = 164;  // 每次换 NativeWindow 递增
+    internal const int OffDensityDpi = 168;  // 0 = 未知
+    internal const int OffFocused = 172;
+    internal const int OffVisible = 176;
+    internal const int OffHostRev = 180;     // DPI/安全区/键盘高度/焦点/可见性变化计数
+    internal const int OffSafeTop = 184;
+    internal const int OffSafeBottom = 188;
+    internal const int OffSafeLeft = 192;
+    internal const int OffSafeRight = 196;
+    internal const int OffKeyboardH = 200;
+    internal const int OffGeomLeft = 208;    // double
+    internal const int OffGeomTop = 216;     // double
+    internal const int OffGeomScale = 224;   // double
+    internal const int OffGeomValid = 232;
+    internal const int OffTouchMode = 236;   // -1 未解析；0 手势；1 游戏；2 原始多点
+    internal const int OffPrimaryId = 240;   // 手势层跟踪的主指针，-1 = 无
+    internal const int OffGestureDown = 244;
+    internal const int OffGestureDrag = 248;
+    internal const int OffGestureAx = 252;   // float
+    internal const int OffGestureAy = 256;
+    internal const int OffGestureX = 260;
+    internal const int OffGestureY = 264;
+    internal const int OffGestureAcc = 268;
+    internal const int OffHistCount = 272;
+    internal const int OffHistIndex = 276;
+    internal const int OffHistTime = 280;    // long[8]
+    internal const int OffHistY = 344;       // float[8]
+    internal const int OffFlingActive = 376;
+    internal const int OffFlingV = 380;      // float
+    internal const int OffFlingAcc = 384;    // float
+    internal const int OffFlingX = 388;
+    internal const int OffFlingY = 392;
+    internal const int OffFlingLast = 400;   // long
+    internal const int OffPendingDrop = 408; // nint：待主线程释放 GPU 资源的旧窗口
+    internal const int OffDropAck = 416;
+    internal const int OffMainStarted = 420;
+    internal const int OffXComponent = 424;  // OH_NativeXComponent*
+    internal const int OffVsyncReady = 432;
+    internal const int OffVsyncPending = 436;
+    internal const int OffLastTouchX = 440;
+    internal const int OffLastTouchY = 444;
+    internal const int OffFilesDir = 448;    // char*（malloc）
+    internal const int OffKeyMods = 456;
+    internal const int OffGpuUsed = 460;
+    internal const int OffImeX = 464;
+    internal const int OffImeY = 468;
+    internal const int OffRing = 512;
+    internal const int RingCap = 512;
+    internal const int EntrySize = 32;       // kind,x,y,button,code,mods,flag,pad
+    internal const int StateSize = 512 + 512 * 32;
+
+    // 指针在 Boot 之后不再变化。
+    internal static nint St;
+    internal static nint UiScratch;   // UI 线程独占暂存（触摸事件、尺寸输出、时钟）
+    internal static nint WakeByte;    // 1 字节，写唤醒管道
+
+    // dlopen 期构造器：分配状态块并注册 NAPI 模块。只有 zanc2 把 [Init] 发进
+    // .init_array；gen0（Stage0 C，冻结）把它发进 .ctors，lld 链接的 ELF 里永不执行，
+    // 所以每个入口都经 Ready() 懒初始化兜底（NAPI 自注册只能在构造器里做，gen0 产物
+    // 需由宿主壳调 zan_gui_ohos_xcomponent_init）。
+    [Init(60000)]
+    private static void Boot() {
+        if (OhosHost.Ready()) { OhosXComponent.RegisterNapiModule(); }
+    }
+
+    private static void BootLocked() {
+        nint st = NativeMemory.Alloc(OhosHost.StateSize);
+        if (st == (nint)0) { return; }
+        NativeMemory.Fill(st, 0, OhosHost.StateSize);
+        Marshal.WriteInt32(st, OhosHost.OffWakeRead, -1);
+        Marshal.WriteInt32(st, OhosHost.OffWakeWrite, -1);
+        Marshal.WriteInt32(st, OhosHost.OffTouchMode, -1);
+        Marshal.WriteInt32(st, OhosHost.OffPrimaryId, -1);
+        Marshal.WriteInt32(st, OhosHost.OffFocused, 1);
+        nint fds = NativeMemory.Alloc(8);
+        if (fds != (nint)0) {
+            if (OhosNative.Pipe2(fds, OhosNative.PipeFlags) == 0) {
+                Marshal.WriteInt32(st, OhosHost.OffWakeRead, Marshal.ReadInt32(fds, 0));
+                Marshal.WriteInt32(st, OhosHost.OffWakeWrite, Marshal.ReadInt32(fds, 4));
+            }
+            NativeMemory.Free(fds);
+        }
+        OhosHost.UiScratch = NativeMemory.Alloc(1024);
+        OhosHost.WakeByte = NativeMemory.Alloc(8);
+        if (OhosHost.UiScratch == (nint)0 || OhosHost.WakeByte == (nint)0) { return; }
+        NativeMemory.Fill(OhosHost.UiScratch, 0, 1024);
+        Marshal.WriteInt64(OhosHost.WakeByte, 0, 1L);
+        // 最后发布指针：其它线程看到非零 St 时块已完整。
+        OhosHost.St = st;
+    }
+
+    // 快路径只读一次指针；首次由持字面量监视器的线程初始化（监视器桶是运行时静态数组，
+    // 不依赖 Main 的静态初始化）。
+    internal static bool Ready() {
+        if (OhosHost.St != (nint)0) { return true; }
+        lock ("Gui.Platform.Ohos.OhosHost.Boot") {
+            if (OhosHost.St == (nint)0) { OhosHost.BootLocked(); }
+        }
+        return OhosHost.St != (nint)0;
+    }
+
+
+    internal static void Lock() { OhosNative.MutexLock(OhosHost.St + (nint)OhosHost.OffLock); }
+    internal static void Unlock() { OhosNative.MutexUnlock(OhosHost.St + (nint)OhosHost.OffLock); }
+    internal static void LockPresent() { OhosNative.MutexLock(OhosHost.St + (nint)OhosHost.OffPresentLock); }
+    internal static void UnlockPresent() { OhosNative.MutexUnlock(OhosHost.St + (nint)OhosHost.OffPresentLock); }
+
+    internal static int GetI(int ofs) { return Marshal.ReadInt32(OhosHost.St, ofs); }
+    internal static void SetI(int ofs, int v) { Marshal.WriteInt32(OhosHost.St, ofs, v); }
+    internal static nint GetP(int ofs) { return Marshal.ReadIntPtr(OhosHost.St, ofs); }
+    internal static void SetP(int ofs, nint v) { Marshal.WriteIntPtr(OhosHost.St, ofs, v); }
+    internal static float GetF(int ofs) { return OhosNative.ReadF32(OhosHost.St, ofs); }
+    internal static void SetF(int ofs, float v) { OhosNative.WriteF32(OhosHost.St, ofs, v); }
+
+    internal static void BumpHostRev() {
+        OhosHost.SetI(OhosHost.OffHostRev, OhosHost.GetI(OhosHost.OffHostRev) + 1);
+    }
+
+    // 任意线程：唤醒阻塞在 Wait 的 Main 线程（非阻塞写；管道满说明已有待处理唤醒）。
+    internal static void Wake() {
+        if (!OhosHost.Ready()) { return; }
+        int fd = Marshal.ReadInt32(OhosHost.St, OhosHost.OffWakeWrite);
+        if (fd >= 0 && OhosHost.WakeByte != (nint)0) { OhosNative.Write(fd, OhosHost.WakeByte, 1L); }
+    }
+
+    // ---- 事件环（调用方持有 Lock） ----
+    // 与原 C 驱动同一合并规则：连续移动合并为一条、同一指针的原始移动合并、滚轮增量累加。
+    internal static bool PushLocked(int kind, int x, int y, int button, int code, int mods, int flag) {
+        nint st = OhosHost.St;
+        int head = Marshal.ReadInt32(st, OhosHost.OffHead);
+        int tail = Marshal.ReadInt32(st, OhosHost.OffTail);
+        if (head != tail) {
+            int last = (tail + OhosHost.RingCap - 1) % OhosHost.RingCap;
+            nint le = st + (nint)(OhosHost.OffRing + last * OhosHost.EntrySize);
+            int lk = Marshal.ReadInt32(le, 0);
+            if (kind == lk && (kind == 1 || (kind == 16 && Marshal.ReadInt32(le, 12) == button))) {
+                Marshal.WriteInt32(le, 4, x);
+                Marshal.WriteInt32(le, 8, y);
+                if (flag != 0) { Marshal.WriteInt32(le, 24, flag); }
+                return true;
+            }
+            if (kind == 13 && lk == 13) {
+                Marshal.WriteInt32(le, 4, x);
+                Marshal.WriteInt32(le, 8, y);
+                Marshal.WriteInt32(le, 16, Marshal.ReadInt32(le, 16) + code);
+                return true;
+            }
+        }
+        int next = (tail + 1) % OhosHost.RingCap;
+        if (next == head) { return false; }
+        nint e = st + (nint)(OhosHost.OffRing + tail * OhosHost.EntrySize);
+        Marshal.WriteInt32(e, 0, kind);
+        Marshal.WriteInt32(e, 4, x);
+        Marshal.WriteInt32(e, 8, y);
+        Marshal.WriteInt32(e, 12, button);
+        Marshal.WriteInt32(e, 16, code);
+        Marshal.WriteInt32(e, 20, mods);
+        Marshal.WriteInt32(e, 24, flag);
+        Marshal.WriteInt32(e, 28, 0);
+        Marshal.WriteInt32(st, OhosHost.OffTail, next);
+        return true;
+    }
+
+    internal static void Push(int kind, int x, int y, int button, int code, int mods) {
+        if (!OhosHost.Ready()) { return; }
+        OhosHost.Lock();
+        OhosHost.PushLocked(kind, x, y, button, code, mods, 0);
+        OhosHost.Unlock();
+        OhosHost.Wake();
+    }
+
+    // Main 线程：取一条事件写入 outEv[0..6]。
+    internal static bool Pop(int[] outEv) {
+        if (!OhosHost.Ready()) { return false; }
+        bool got = false;
+        OhosHost.Lock();
+        nint st = OhosHost.St;
+        int head = Marshal.ReadInt32(st, OhosHost.OffHead);
+        int tail = Marshal.ReadInt32(st, OhosHost.OffTail);
+        if (head != tail) {
+            nint e = st + (nint)(OhosHost.OffRing + head * OhosHost.EntrySize);
+            for (int i = 0; i < 7; i = i + 1) { outEv[i] = Marshal.ReadInt32(e, i * 4); }
+            Marshal.WriteInt32(st, OhosHost.OffHead, (head + 1) % OhosHost.RingCap);
+            got = true;
+        }
+        OhosHost.Unlock();
+        return got;
+    }
+
+    internal static int Pending() {
+        if (!OhosHost.Ready()) { return 0; }
+        OhosHost.Lock();
+        int n = (OhosHost.GetI(OhosHost.OffTail) - OhosHost.GetI(OhosHost.OffHead) + OhosHost.RingCap) % OhosHost.RingCap;
+        OhosHost.Unlock();
+        return n;
+    }
+
+    // ---- surface 生命周期（UI 线程或旧式宿主导出） ----
+    internal static void Attach(nint nw, int w, int h) {
+        if (!OhosHost.Ready() || nw == (nint)0 || w <= 0 || h <= 0) { return; }
+        OhosHost.LockPresent();
+        nint old = OhosHost.GetP(OhosHost.OffWindow);
+        OhosHost.Lock();
+        OhosHost.SetP(OhosHost.OffWindow, nw);
+        if (old != nw) {
+            OhosHost.SetI(OhosHost.OffSurfaceGen, OhosHost.GetI(OhosHost.OffSurfaceGen) + 1);
+            // 新 surface 的屏幕位置未知，宿主须重报 zan_gui_ohos_set_geometry。
+            OhosHost.SetI(OhosHost.OffGeomValid, 0);
+            if (old != (nint)0 && OhosHost.GetI(OhosHost.OffGpuUsed) != 0) {
+                OhosHost.SetP(OhosHost.OffPendingDrop, old);
+            }
+        }
+        OhosHost.SetI(OhosHost.OffWidth, w);
+        OhosHost.SetI(OhosHost.OffHeight, h);
+        OhosHost.SetI(OhosHost.OffAttached, 1);
+        OhosHost.SetI(OhosHost.OffVisible, 1);
+        OhosHost.BumpHostRev();
+        OhosHost.PushLocked(7, w, h, 0, 0, 0, 0);
+        OhosHost.PushLocked(14, 0, 0, 0, 0, 0, 0);
+        OhosHost.Unlock();
+        OhosHost.UnlockPresent();
+        OhosHost.Wake();
+    }
+
+    // surface 销毁：先在呈现锁下摘掉窗口（之后不会再有 Present 碰它），
+    // 用过 GPU 路径时再给 Main 线程最多 300 ms 释放绑定在这个窗口上的 EGL surface。
+    internal static void Detach() {
+        if (!OhosHost.Ready()) { return; }
+        OhosHost.LockPresent();
+        nint old = OhosHost.GetP(OhosHost.OffWindow);
+        OhosHost.Lock();
+        OhosHost.SetP(OhosHost.OffWindow, (nint)0);
+        OhosHost.SetI(OhosHost.OffAttached, 0);
+        OhosHost.SetI(OhosHost.OffVisible, 0);
+        OhosHost.SetI(OhosHost.OffGeomValid, 0);
+        OhosHost.SetI(OhosHost.OffVsyncReady, 0);
+        bool waitDrop = old != (nint)0 && OhosHost.GetI(OhosHost.OffGpuUsed) != 0;
+        if (waitDrop) {
+            OhosHost.SetP(OhosHost.OffPendingDrop, old);
+            OhosHost.SetI(OhosHost.OffDropAck, 0);
+        }
+        OhosHost.BumpHostRev();
+        OhosHost.Unlock();
+        OhosHost.UnlockPresent();
+        OhosHost.Wake();
+        if (!waitDrop || OhosHost.GetI(OhosHost.OffMainStarted) == 0) { return; }
+        nint ts = OhosHost.UiScratch + (nint)1000;
+        long deadline = OhosNative.MonoMs(ts) + 300L;
+        nint pfd = OhosHost.UiScratch + (nint)992;
+        while (OhosNative.MonoMs(ts) < deadline) {
+            OhosHost.Lock();
+            int ack = OhosHost.GetI(OhosHost.OffDropAck);
+            OhosHost.Unlock();
+            if (ack != 0) { return; }
+            // 2 ms 小睡：对一个永远不就绪的空描述符集合 poll。
+            OhosNative.Poll(pfd, 0L, 2);
+        }
+    }
+
+    // Main 线程：取走待释放的旧窗口（没有返回 0）。
+    internal static nint TakePendingDrop() {
+        if (!OhosHost.Ready()) { return (nint)0; }
+        OhosHost.Lock();
+        nint p = OhosHost.GetP(OhosHost.OffPendingDrop);
+        OhosHost.SetP(OhosHost.OffPendingDrop, (nint)0);
+        OhosHost.Unlock();
+        return p;
+    }
+
+    internal static void AckDrop() {
+        OhosHost.Lock();
+        OhosHost.SetI(OhosHost.OffDropAck, 1);
+        OhosHost.Unlock();
+    }
+
+    internal static void SetFlag(int ofs, int v, int pushKind) {
+        if (!OhosHost.Ready()) { return; }
+        OhosHost.Lock();
+        int was = OhosHost.GetI(ofs);
+        OhosHost.SetI(ofs, v);
+        if (was != v) {
+            OhosHost.BumpHostRev();
+            if (pushKind >= 0) { OhosHost.PushLocked(pushKind, 0, 0, 0, 0, 0, 0); }
+        }
+        OhosHost.Unlock();
+        OhosHost.Wake();
+    }
+
+    internal static void SetDensityDpi(int dpi) {
+        if (!OhosHost.Ready() || dpi < 48 || dpi > 960) { return; }
+        OhosHost.Lock();
+        if (OhosHost.GetI(OhosHost.OffDensityDpi) != dpi) {
+            OhosHost.SetI(OhosHost.OffDensityDpi, dpi);
+            OhosHost.BumpHostRev();
+            OhosHost.PushLocked(14, 0, 0, 0, 0, 0, 0);
+        }
+        OhosHost.Unlock();
+        OhosHost.Wake();
+    }
+
+    // 旧驱动的滚轮换算基准：96 等效 DPI（未知时按 160dpi 设备算）。
+    internal static float WheelDpiLocked() {
+        int dpi = OhosHost.GetI(OhosHost.OffDensityDpi);
+        if (dpi <= 0) { return 96.0f; }
+        return (float)dpi * 96.0f / 160.0f;
+    }
+}
+#endif

@@ -1,0 +1,279 @@
+#if OHOS
+using System;
+using System.Runtime.InteropServices;
+
+namespace Gui.Platform.Ohos;
+
+// XComponent 宿主集成（纯 Zan）：
+//   * dlopen 期由 OhosHost.Boot 调 RegisterNapiModule，以本 .so 的文件名（libmain.so → "main"）
+//     注册 NAPI 模块；ArkTS 页面 `XComponent({ type: 'surface', libraryname: 'main' })`
+//     加载本库时 ArkUI 调 OhosNapiInit(env, exports)。
+//   * OhosNapiInit 从 exports 取 OH_NativeXComponent，注册 surface/触摸/按键/焦点/显隐回调，
+//     并在独立线程（16 MB 栈）跑应用的 Zan Main（toolchain zap_main.o 的 zan_hap_main）。
+//   * 自带 NAPI 模块的旧式 HAP 壳可改调导出 zan_gui_ohos_xcomponent_init(env, exports)
+//     只绑定回调，Main 仍由壳自己起线程调 zan_hap_main。
+// 所有回调都跑在 ArkTS UI 线程，只写 OhosHost 原生状态并唤醒 Main 线程。
+internal static class OhosXComponent {
+    // 无初值静态（见 OhosHost 说明）。
+    private static nint napiLib;
+    private static nint aceLib;
+    private static nint fnGetNamedProperty;
+    private static nint fnUnwrap;
+    private static nint fnGetSize;
+    private static nint fnGetTouchEvent;
+    private static nint fnGetKeyEvent;
+    private static nint fnGetKeyAction;
+    private static nint fnGetKeyCode;
+    private static nint callbackBlock;   // OH_NativeXComponent_Callback（4 个函数指针），常驻
+    private static nint moduleBlock;     // napi_module，常驻
+
+    internal static void RegisterNapiModule() {
+        nint napi = OhosNative.OpenLib("libace_napi.z.so");
+        if (napi == (nint)0) { return; }
+        OhosXComponent.napiLib = napi;
+        nint fnRegister = OhosNative.Sym(napi, "napi_module_register");
+        if (fnRegister == (nint)0) { return; }
+        nint name = OhosXComponent.SelfModuleName();
+        if (name == (nint)0) { return; }
+        // napi_module：int nm_version; uint nm_flags; char* nm_filename;
+        //   napi_addon_register_func nm_register_func; char* nm_modname; void* nm_priv; void* reserved[4]
+        nint m = NativeMemory.Alloc(72);
+        if (m == (nint)0) { return; }
+        NativeMemory.Fill(m, 0, 72);
+        Marshal.WriteInt32(m, 0, 1);
+        Marshal.WriteIntPtr(m, 8, name);
+        Marshal.WriteIntPtr(m, 16, NativeMemory.FunctionPointer(OhosXComponent.OhosNapiInit));
+        Marshal.WriteIntPtr(m, 24, name);
+        OhosXComponent.moduleBlock = m;
+        NativeMemory.InvokeWithCC<int>("c", fnRegister, m);
+    }
+
+    // 本 .so 的模块名：dladdr 得到路径，取文件名去掉 "lib" 前缀与 ".so" 后缀。
+    private static nint SelfModuleName() {
+        nint info = NativeMemory.Alloc(32);
+        if (info == (nint)0) { return (nint)0; }
+        nint result = (nint)0;
+        if (OhosNative.Dladdr(NativeMemory.FunctionPointer(OhosXComponent.OhosNapiInit), info) != 0) {
+            nint path = Marshal.ReadIntPtr(info, 0);
+            if (path != (nint)0) {
+                int n = (int)OhosNative.StrLen(path);
+                int start = 0;
+                for (int i = 0; i < n; i = i + 1) {
+                    if (Marshal.ReadByte(path, i) == (byte)47) { start = i + 1; }
+                }
+                int end = n;
+                if (end - start > 3 && Marshal.ReadByte(path, end - 3) == (byte)46
+                    && Marshal.ReadByte(path, end - 2) == (byte)115 && Marshal.ReadByte(path, end - 1) == (byte)111) {
+                    end = end - 3;
+                }
+                if (end - start > 3 && Marshal.ReadByte(path, start) == (byte)108
+                    && Marshal.ReadByte(path, start + 1) == (byte)105 && Marshal.ReadByte(path, start + 2) == (byte)98) {
+                    start = start + 3;
+                }
+                if (end > start) {
+                    result = NativeMemory.Alloc(end - start + 1);
+                    if (result != (nint)0) {
+                        NativeMemory.Copy(result, path + (nint)start, end - start);
+                        Marshal.WriteByte(result, end - start, (byte)0);
+                    }
+                }
+            }
+        }
+        NativeMemory.Free(info);
+        return result;
+    }
+
+    [UnmanagedCallersOnly]
+    private static nint OhosNapiInit(nint env, nint exports) {
+        OhosXComponent.BindFromExports(env, exports);
+        OhosXComponent.StartMain();
+        return exports;
+    }
+
+    internal static void BindFromExports(nint env, nint exports) {
+        if (!OhosHost.Ready() || env == (nint)0 || exports == (nint)0) { return; }
+        if (OhosXComponent.napiLib == (nint)0) { OhosXComponent.napiLib = OhosNative.OpenLib("libace_napi.z.so"); }
+        if (OhosXComponent.fnGetNamedProperty == (nint)0) {
+            OhosXComponent.fnGetNamedProperty = OhosNative.Sym(OhosXComponent.napiLib, "napi_get_named_property");
+            OhosXComponent.fnUnwrap = OhosNative.Sym(OhosXComponent.napiLib, "napi_unwrap");
+        }
+        if (OhosXComponent.fnGetNamedProperty == (nint)0 || OhosXComponent.fnUnwrap == (nint)0) { return; }
+        nint key = OhosNative.CStr("__NATIVE_XCOMPONENT_OBJ__");
+        nint box = NativeMemory.Alloc(16);
+        if (key == (nint)0 || box == (nint)0) {
+            if (key != (nint)0) { NativeMemory.Free(key); }
+            if (box != (nint)0) { NativeMemory.Free(box); }
+            return;
+        }
+        NativeMemory.Fill(box, 0, 16);
+        int rc = NativeMemory.InvokeWithCC<int>("c", OhosXComponent.fnGetNamedProperty, env, exports, key, box);
+        nint obj = Marshal.ReadIntPtr(box, 0);
+        nint comp = (nint)0;
+        if (rc == 0 && obj != (nint)0) {
+            rc = NativeMemory.InvokeWithCC<int>("c", OhosXComponent.fnUnwrap, env, obj, box + (nint)8);
+            if (rc == 0) { comp = Marshal.ReadIntPtr(box, 8); }
+        }
+        NativeMemory.Free(key);
+        NativeMemory.Free(box);
+        if (comp != (nint)0) { OhosXComponent.Bind(comp); }
+    }
+
+    private static void Bind(nint comp) {
+        if (OhosXComponent.aceLib == (nint)0) { OhosXComponent.aceLib = OhosNative.OpenLib("libace_ndk.z.so"); }
+        nint ace = OhosXComponent.aceLib;
+        if (ace == (nint)0) { return; }
+        nint fnRegister = OhosNative.Sym(ace, "OH_NativeXComponent_RegisterCallback");
+        OhosXComponent.fnGetSize = OhosNative.Sym(ace, "OH_NativeXComponent_GetXComponentSize");
+        OhosXComponent.fnGetTouchEvent = OhosNative.Sym(ace, "OH_NativeXComponent_GetTouchEvent");
+        OhosXComponent.fnGetKeyEvent = OhosNative.Sym(ace, "OH_NativeXComponent_GetKeyEvent");
+        OhosXComponent.fnGetKeyAction = OhosNative.Sym(ace, "OH_NativeXComponent_GetKeyEventAction");
+        OhosXComponent.fnGetKeyCode = OhosNative.Sym(ace, "OH_NativeXComponent_GetKeyEventCode");
+        if (fnRegister == (nint)0) { return; }
+        if (OhosXComponent.callbackBlock == (nint)0) {
+            nint cb = NativeMemory.Alloc(32);
+            if (cb == (nint)0) { return; }
+            Marshal.WriteIntPtr(cb, 0, NativeMemory.FunctionPointer(OhosXComponent.OhosSurfaceCreated));
+            Marshal.WriteIntPtr(cb, 8, NativeMemory.FunctionPointer(OhosXComponent.OhosSurfaceChanged));
+            Marshal.WriteIntPtr(cb, 16, NativeMemory.FunctionPointer(OhosXComponent.OhosSurfaceDestroyed));
+            Marshal.WriteIntPtr(cb, 24, NativeMemory.FunctionPointer(OhosXComponent.OhosTouchEvent));
+            OhosXComponent.callbackBlock = cb;
+        }
+        OhosHost.SetP(OhosHost.OffXComponent, comp);
+        NativeMemory.InvokeWithCC<int>("c", fnRegister, comp, OhosXComponent.callbackBlock);
+        // 以下 API 10/12 才有：缺了就少一项能力，不影响主流程。
+        OhosXComponent.RegisterOptional(ace, comp, "OH_NativeXComponent_RegisterKeyEventCallback",
+            NativeMemory.FunctionPointer(OhosXComponent.OhosKeyEvent));
+        OhosXComponent.RegisterOptional(ace, comp, "OH_NativeXComponent_RegisterFocusEventCallback",
+            NativeMemory.FunctionPointer(OhosXComponent.OhosFocusEvent));
+        OhosXComponent.RegisterOptional(ace, comp, "OH_NativeXComponent_RegisterBlurEventCallback",
+            NativeMemory.FunctionPointer(OhosXComponent.OhosBlurEvent));
+        OhosXComponent.RegisterOptional(ace, comp, "OH_NativeXComponent_RegisterSurfaceShowCallback",
+            NativeMemory.FunctionPointer(OhosXComponent.OhosSurfaceShow));
+        OhosXComponent.RegisterOptional(ace, comp, "OH_NativeXComponent_RegisterSurfaceHideCallback",
+            NativeMemory.FunctionPointer(OhosXComponent.OhosSurfaceHide));
+        OhosDisplay.QueryDensityInto();
+    }
+
+    private static void RegisterOptional(nint ace, nint comp, string api, nint fn) {
+        nint reg = OhosNative.Sym(ace, api);
+        if (reg != (nint)0) { NativeMemory.InvokeWithCC<int>("c", reg, comp, fn); }
+    }
+
+    private static void AttachFrom(nint comp, nint window) {
+        if (OhosXComponent.fnGetSize == (nint)0 || window == (nint)0 || !OhosHost.Ready()) { return; }
+        nint box = OhosHost.UiScratch + (nint)544;
+        NativeMemory.Fill(box, 0, 16);
+        int rc = NativeMemory.InvokeWithCC<int>("c", OhosXComponent.fnGetSize, comp, window, box, box + (nint)8);
+        if (rc != 0) { return; }
+        long w = Marshal.ReadInt64(box, 0);
+        long h = Marshal.ReadInt64(box, 8);
+        if (w > 0L && h > 0L && w < 65536L && h < 65536L) { OhosHost.Attach(window, (int)w, (int)h); }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OhosSurfaceCreated(nint comp, nint window) {
+        OhosXComponent.AttachFrom(comp, window);
+        OhosXComponent.StartMain();
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OhosSurfaceChanged(nint comp, nint window) { OhosXComponent.AttachFrom(comp, window); }
+
+    [UnmanagedCallersOnly]
+    private static void OhosSurfaceDestroyed(nint comp, nint window) { OhosHost.Detach(); }
+
+    [UnmanagedCallersOnly]
+    private static void OhosTouchEvent(nint comp, nint window) {
+        if (OhosXComponent.fnGetTouchEvent == (nint)0 || !OhosHost.Ready()) { return; }
+        nint ev = OhosHost.UiScratch;
+        NativeMemory.Fill(ev, 0, OhosTouch.TouchEventSize);
+        if (NativeMemory.InvokeWithCC<int>("c", OhosXComponent.fnGetTouchEvent, comp, window, ev) == 0) {
+            OhosTouch.DispatchXComponent(ev);
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OhosKeyEvent(nint comp, nint window) {
+        if (OhosXComponent.fnGetKeyEvent == (nint)0 || OhosXComponent.fnGetKeyAction == (nint)0
+            || OhosXComponent.fnGetKeyCode == (nint)0 || !OhosHost.Ready()) { return; }
+        nint box = OhosHost.UiScratch + (nint)560;
+        NativeMemory.Fill(box, 0, 16);
+        if (NativeMemory.InvokeWithCC<int>("c", OhosXComponent.fnGetKeyEvent, comp, box) != 0) { return; }
+        nint keyEvent = Marshal.ReadIntPtr(box, 0);
+        if (keyEvent == (nint)0) { return; }
+        if (NativeMemory.InvokeWithCC<int>("c", OhosXComponent.fnGetKeyAction, keyEvent, box + (nint)8) != 0) { return; }
+        if (NativeMemory.InvokeWithCC<int>("c", OhosXComponent.fnGetKeyCode, keyEvent, box + (nint)12) != 0) { return; }
+        OhosKeys.Key(Marshal.ReadInt32(box, 8), Marshal.ReadInt32(box, 12));
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OhosFocusEvent(nint comp, nint window) { OhosHost.SetFlag(OhosHost.OffFocused, 1, -1); }
+
+    [UnmanagedCallersOnly]
+    private static void OhosBlurEvent(nint comp, nint window) {
+        if (!OhosHost.Ready()) { return; }
+        OhosHost.Lock();
+        OhosHost.SetI(OhosHost.OffKeyMods, 0);
+        OhosHost.Unlock();
+        OhosHost.SetFlag(OhosHost.OffFocused, 0, 9);
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OhosSurfaceShow(nint comp, nint window) { OhosHost.SetFlag(OhosHost.OffVisible, 1, 14); }
+
+    [UnmanagedCallersOnly]
+    private static void OhosSurfaceHide(nint comp, nint window) { OhosHost.SetFlag(OhosHost.OffVisible, 0, -1); }
+
+    // ---- 应用 Main 线程 ----
+    // 与 HAP 壳约定一致：zap_main.o 的 zan_hap_main() → 生成的 main（静态初始化 + Main）。
+    // musl 默认线程栈只有 128 KB，这里显式给 16 MB（与 Windows 主线程栈同量级）。
+    internal static bool StartMain() {
+        if (!OhosHost.Ready()) { return false; }
+        OhosHost.Lock();
+        bool already = OhosHost.GetI(OhosHost.OffMainStarted) != 0;
+        if (!already) { OhosHost.SetI(OhosHost.OffMainStarted, 1); }
+        OhosHost.Unlock();
+        if (already) { return true; }
+        nint attr = NativeMemory.Alloc(128);
+        nint tid = NativeMemory.Alloc(16);
+        bool ok = false;
+        if (attr != (nint)0 && tid != (nint)0) {
+            NativeMemory.Fill(attr, 0, 128);
+            if (OhosNative.AttrInit(attr) == 0) {
+                OhosNative.AttrSetStackSize(attr, 16L * 1024L * 1024L);
+                OhosNative.AttrSetDetachState(attr, 1);   // PTHREAD_CREATE_DETACHED
+                ok = OhosNative.ThreadCreate(tid, attr, NativeMemory.FunctionPointer(OhosXComponent.OhosMainThread), (nint)0) == 0;
+                OhosNative.AttrDestroy(attr);
+            }
+        }
+        if (attr != (nint)0) { NativeMemory.Free(attr); }
+        if (tid != (nint)0) { NativeMemory.Free(tid); }
+        if (!ok) { OhosHost.SetFlag(OhosHost.OffMainStarted, 0, -1); }
+        return ok;
+    }
+
+    [UnmanagedCallersOnly]
+    private static nint OhosMainThread(nint arg) {
+        nint entry = OhosXComponent.ResolveSelf("zan_hap_main");
+        if (entry == (nint)0) { return (nint)0; }
+        NativeMemory.InvokeWithCC<int>("c", entry);
+        return (nint)0;
+    }
+
+    // 只在本 .so 内解析（dlopen 自身路径 + RTLD_NOLOAD），不会落到宿主进程的同名符号。
+    private static nint ResolveSelf(string name) {
+        nint info = NativeMemory.Alloc(32);
+        if (info == (nint)0) { return (nint)0; }
+        nint fn = (nint)0;
+        if (OhosNative.Dladdr(NativeMemory.FunctionPointer(OhosXComponent.OhosMainThread), info) != 0) {
+            nint path = Marshal.ReadIntPtr(info, 0);
+            if (path != (nint)0) {
+                nint self = OhosNative.Dlopen(path, OhosNative.RtldNow | OhosNative.RtldNoLoad);
+                if (self != (nint)0) { fn = OhosNative.Sym(self, name); }
+            }
+        }
+        NativeMemory.Free(info);
+        return fn;
+    }
+}
+#endif
