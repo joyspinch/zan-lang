@@ -624,7 +624,48 @@ public static class CoreArc {
         }
 
         if (oldRc != 1U) return;
+        ArcReleaseGuarded(obj);
+    }
 
+    // Destructor cascades (a 200k-node list dropped at once) recurse once per level. Past
+    // ArcDeferDepthLimit nested final releases on this thread, the object is queued instead;
+    // the outermost release drains the queue iteratively, including work its destructors add.
+    const int ArcDeferDepthLimit = 100;
+
+    [NoAlloc]
+    static void ArcReleaseGuarded(nint obj) {
+        nint tlsp = CoreEh.ArcReleaseTls();
+        if (tlsp == (nint)0) {
+            ArcFinalize(obj);
+            return;
+        }
+        ref CoreEhTls tls = ref NativeMemory.AsRef<CoreEhTls>(tlsp);
+        if (tls.ArcReleaseDepth >= ArcDeferDepthLimit) {
+            nint node = CoreMem.AllocRaw(16UL);
+            if (node != (nint)0) {
+                NativeMemory.Write<nint>(node, tls.ArcDeferHead);
+                NativeMemory.Write<nint>(node + (nint)8, obj);
+                tls.ArcDeferHead = node;
+                return;
+            }
+        }
+        tls.ArcReleaseDepth = tls.ArcReleaseDepth + 1;
+        ArcFinalize(obj);
+        if (tls.ArcReleaseDepth == 1) {
+            while (tls.ArcDeferHead != (nint)0) {
+                nint n = tls.ArcDeferHead;
+                tls.ArcDeferHead = NativeMemory.Read<nint>(n);
+                nint deferred = NativeMemory.Read<nint>(n + (nint)8);
+                CoreMem.FreeRaw(n);
+                ArcFinalize(deferred);
+            }
+        }
+        tls.ArcReleaseDepth = tls.ArcReleaseDepth - 1;
+    }
+
+    // The last reference is gone: clear weak refs, run the destructor, free the block.
+    [NoAlloc]
+    static void ArcFinalize(nint obj) {
         // Re-read tw with Acquire in case a weak ref was attached before RC hit 0
         uint finalTw = Atomic.LoadAt<uint>(obj + (nint)CoreAbi.ObjTwOff, MemoryOrder.Acquire);
         if ((finalTw & CoreAbi.ObjTwHasWeak) != 0U) {

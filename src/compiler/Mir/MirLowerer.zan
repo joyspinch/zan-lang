@@ -258,6 +258,19 @@ public partial class MirLowerer {
         return t;
     }
 
+    // Static type of a member-access / call / index receiver. A nullable reference `C?` is the
+    // same pointer as `C` and sema resolves its members through `C`, so generic owner and
+    // property/method resolution must see `C` too (else `p.Count` on `Dictionary<K, V>?`
+    // degrades to a raw field load). Nullable value types keep their wrapper.
+    private int RecvTypeSubst(int nodeId) {
+        int t = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(nodeId));
+        SemaType ti = this.Sema.Types.GetType(t);
+        if (ti.Kind == TypeKind.Nullable && ti.ElemTypeId > 0 && !this.Sema.Types.IsValueType(ti.ElemTypeId)) {
+            return ti.ElemTypeId;
+        }
+        return t;
+    }
+
     // `box.Unbox()` typed by the interface's associated type `IBox.Item`: map it through the
     // receiver's own binding (`IntBox.Item = int`), or to the projection `T.Item` for an open T.
     private int ResolveIfaceAssocResult(int nodeId, int typeId) {
@@ -1409,6 +1422,11 @@ public partial class MirLowerer {
         int iterType = this.GetNodeTypeSubst(n.B);
         if (iterType <= 0 && iterExprLocal >= 0) {
             iterType = this.curFunc.Locals[iterExprLocal].TypeId;
+        }
+        // `foreach (x in list)` over a nullable reference `List<T>?` iterates the List itself.
+        SemaType iterTi = this.Sema.Types.GetType(iterType);
+        if (iterTi.Kind == TypeKind.Nullable && iterTi.ElemTypeId > 0 && !this.Sema.Types.IsValueType(iterTi.ElemTypeId)) {
+            iterType = iterTi.ElemTypeId;
         }
         int iterLocal = this.AllocTemp(iterType, n.Span);
         this.Emit(MirInst.MakeCopy(iterLocal, iterType, iterExprLocal, n.Span));
@@ -3217,7 +3235,7 @@ public partial class MirLowerer {
                 if (opSetSym > 0 && this.Sema.Symbols.GetSymbol(opSetSym).Kind == SymbolKind.Method) {
                     AstNode idxNode = this.Arena.GetNode(n.A);
                     int recvLocal = this.LowerExpr(idxNode.A);
-                    int recvType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(idxNode.A));
+                    int recvType = this.RecvTypeSubst(idxNode.A);
                     Symbol opSetMs = this.Sema.Symbols.GetSymbol(opSetSym);
                     int ownerGen = MirGenericBuilder.ResolveAncestorTypeForOwner(this.Arena, this.Sema, this.Interner, recvType, opSetMs.ParentSymId);
                     List<int> setArgs = new List<int>();
@@ -3384,7 +3402,7 @@ public partial class MirLowerer {
         if (target.Kind == AstKind.IndexAccess) {
             int idxPropSym = this.Sema.GetNodeSymbol(n.A);
             if (idxPropSym > 0 && this.Sema.Symbols.GetSymbol(idxPropSym).Kind == SymbolKind.Property) {
-                int recvType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(target.A));
+                int recvType = this.RecvTypeSubst(target.A);
                 int ownerGen = (recvType > 0 && this.Sema.Types.GetType(recvType).Kind == TypeKind.GenericInst) ? recvType : 0;
                 int getterFid = this.ResolvePropAccessorFuncId(idxPropSym, ownerGen, 1);
                 int setterFid = this.ResolvePropAccessorFuncId(idxPropSym, ownerGen, 2);
@@ -3410,7 +3428,7 @@ public partial class MirLowerer {
                 this.Emit(MirInst.MakeCallDirectFunc(-1, this.Sema.Types.TypeVoid, setterFid, sStart, setArgs.Count, n.Span));
                 return newVal;
             }
-            int arrType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(target.A));
+            int arrType = this.RecvTypeSubst(target.A);
             SemaType arrTi = this.Sema.Types.GetType(arrType);
             if (arrTi.Kind != TypeKind.Array && arrTi.Kind != TypeKind.Ptr) { return -1; }
             if (arrTi.Rank > 1 || target.ListLen != 1) { return -1; }
@@ -3538,7 +3556,7 @@ public partial class MirLowerer {
             Symbol ms = memSymId > 0 ? this.Sema.Symbols.GetSymbol(memSymId) : Symbol.InvalidSymbol();
             int baseLoc = ms.IsValid() && ms.IsStatic() ? -1 : this.LowerStructReceiverArg(target.A, span);
             if (ms.IsValid() && ms.Kind == SymbolKind.Property) {
-                int rType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(target.A));
+                int rType = this.RecvTypeSubst(target.A);
                 int ownerGen = rType > 0 ? MirGenericBuilder.ResolveAncestorTypeForOwner(this.Arena, this.Sema, this.Interner, rType, ms.ParentSymId) : 0;
                 this.propBaseRecv = this.IsBaseExprNode(target.A);
                 this.LowerPropertyWrite(memSymId, baseLoc, ownerGen, valLocal, valType, span);
@@ -3570,7 +3588,7 @@ public partial class MirLowerer {
             if (this.TryLowerSimdVecIndexWrite(targetNodeId, valLocal, valType, span)) {
                 return;
             }
-            int arrType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(target.A));
+            int arrType = this.RecvTypeSubst(target.A);
             SemaType arrTi = this.Sema.Types.GetType(arrType);
             if (arrTi.Kind == TypeKind.InlineArray) {
                 int arrAddr = this.LowerAddrOf(target.A, this.Sema.Types.MakePtr(arrType), span);
@@ -3735,7 +3753,7 @@ public partial class MirLowerer {
                 return specialRes;
             }
             if (callSymId <= 0 && callee.NameId > 0) {
-                int rType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(callee.A));
+                int rType = this.RecvTypeSubst(callee.A);
                 SemaType rTi = rType > 0 ? this.Sema.Types.GetType(rType) : new SemaType(TypeKind.Error, 0, 0, 0, 0, 0, 0, 0);
                 int rSym = rTi.SymId;
                 if (rSym <= 0 && rType > 0) {
@@ -3856,7 +3874,7 @@ public partial class MirLowerer {
             bool isOpCall = this.IsOpCallSym(callSymId);
 
             if (isOpCall) {
-                int targetType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(n.A));
+                int targetType = this.RecvTypeSubst(n.A);
                 ownerGenericTypeId = MirGenericBuilder.ResolveAncestorTypeForOwner(
                     this.Arena, this.Sema, this.Interner, targetType, cs.ParentSymId
                 );
@@ -3868,7 +3886,7 @@ public partial class MirLowerer {
                 }
             } else {
                 if (callee.Kind == AstKind.MemberAccess) {
-                    int recvType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(callee.A));
+                    int recvType = this.RecvTypeSubst(callee.A);
                     ownerGenericTypeId = MirGenericBuilder.ResolveAncestorTypeForOwner(
                         this.Arena, this.Sema, this.Interner, recvType, cs.ParentSymId
                     );
@@ -3950,7 +3968,7 @@ public partial class MirLowerer {
                     cs = this.Sema.Symbols.GetSymbol(valueImpl);
                     ownerGenericTypeId = MirGenericBuilder.ResolveAncestorTypeForOwner(
                         this.Arena, this.Sema, this.Interner,
-                        this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(callee.A)), cs.ParentSymId
+                        this.RecvTypeSubst(callee.A), cs.ParentSymId
                     );
                 }
             }
@@ -3966,7 +3984,7 @@ public partial class MirLowerer {
         } else {
             bool isDelegateInvoke = false;
             if (callee.Kind == AstKind.MemberAccess && this.Interner != null && this.Interner.Get(callee.NameId) == "Invoke") {
-                int rTy = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(callee.A));
+                int rTy = this.RecvTypeSubst(callee.A);
                 SemaType rTi = this.Sema.Types.GetType(rTy);
                 if (rTi.Kind == TypeKind.Func || rTi.Kind == TypeKind.Delegate ||
                     (rTi.Kind == TypeKind.GenericInst && rTi.SymId > 0 && this.Sema.Symbols.GetSymbol(rTi.SymId).Kind == SymbolKind.Delegate)) {
@@ -4256,13 +4274,13 @@ public partial class MirLowerer {
             }
             if (ms.Kind == SymbolKind.Method) {
                 int recvLoc = ms.IsStatic() ? -1 : this.LowerExpr(n.A);
-                int rType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(n.A));
+                int rType = this.RecvTypeSubst(n.A);
                 int ownerGen = rType > 0 ? MirGenericBuilder.ResolveAncestorTypeForOwner(this.Arena, this.Sema, this.Interner, rType, ms.ParentSymId) : 0;
                 return this.LowerMethodGroup(memSymId, recvLoc, ownerGen, exprType, n.Span);
             }
             if (ms.Kind == SymbolKind.Property) {
                 int pRecv = ms.IsStatic() ? -1 : this.LowerStructReceiverArg(n.A, n.Span);
-                int rType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(n.A));
+                int rType = this.RecvTypeSubst(n.A);
                 int ownerGen = rType > 0 ? MirGenericBuilder.ResolveAncestorTypeForOwner(this.Arena, this.Sema, this.Interner, rType, ms.ParentSymId) : 0;
                 this.propBaseRecv = this.IsBaseExprNode(n.A);
                 return this.LowerPropertyRead(memSymId, pRecv, ownerGen, exprType, n.Span);
@@ -4278,7 +4296,7 @@ public partial class MirLowerer {
             int recv = this.LowerExpr(n.A);
             int fIdx = ms.SlotIndex;
             int fFlags = MirInstFlags.None();
-            int recvType = this.GetNodeTypeSubst(n.A);
+            int recvType = this.RecvTypeSubst(n.A);
             this.ResolveFieldAccessLayout(recvType, memSymId, ref fIdx, ref fFlags);
             int iDst = this.AllocTemp(exprType, n.Span);
             this.Emit(MirInst.MakeGetField(iDst, exprType, recv, memSymId, fIdx, fFlags, n.Span));
@@ -4300,7 +4318,7 @@ public partial class MirLowerer {
         }
 
         // Compile-time constant `InlineArray<N, T>.Length` / `.Count` / `.LongLength` (avoid by-value load).
-        int preTargetType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(n.A));
+        int preTargetType = this.RecvTypeSubst(n.A);
         if (preTargetType > 0 && this.Sema.Types.GetType(preTargetType).Kind == TypeKind.InlineArray) {
             SemaType iaTi = this.Sema.Types.GetType(preTargetType);
             int resTid = exprType > 0 ? exprType : this.Sema.Types.TypeI32;
@@ -4422,7 +4440,7 @@ public partial class MirLowerer {
             }
             if (idxMs.Kind == SymbolKind.Method) {
                 int recvLocal = this.LowerExpr(n.A);
-                int recvType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(n.A));
+                int recvType = this.RecvTypeSubst(n.A);
                 int ownerGen = MirGenericBuilder.ResolveAncestorTypeForOwner(this.Arena, this.Sema, this.Interner, recvType, idxMs.ParentSymId);
                 List<int> opArgs = new List<int>();
                 opArgs.Add(recvLocal);
@@ -4443,7 +4461,7 @@ public partial class MirLowerer {
         if (vecElem >= 0) {
             return vecElem;
         }
-        int arrType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(n.A));
+        int arrType = this.RecvTypeSubst(n.A);
         SemaType arrTi = this.Sema.Types.GetType(arrType);
         if (arrTi.Kind == TypeKind.InlineArray) {
             int arrAddr = this.LowerAddrOf(n.A, this.Sema.Types.MakePtr(arrType), n.Span);

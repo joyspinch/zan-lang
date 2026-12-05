@@ -1025,3 +1025,12 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
   空接收者的软失败口径不同（非本轮 5 例）。`event Action E` 形式的事件 `+=` zanc2 生成整数加（Stage0
   会合成 `__Event_Action`），另立题。
 - `case_selfhost_parity_r10`（`-O1 --check-leaks --arc-guard`）守住以上各条。
+
+## 第 11 轮：全量 conformance 复扫、可空引用接收者、深层释放防爆栈（2026-12-05）
+
+- **复扫先查环境再查编译器**：1777 例 zanc2 扫出 90 例失败，逐例用 Stage0 重跑并比对实际输出——输出逐字相同或 Stage0 同样失败的（仓根相对路径、CMake 专属旗标/辅助文件/TZ、Windows 专属、`.out` 无尾换行）都不是自举缺陷，最后只剩个位数真差异。
+- **`build/zanc2_rt/` 会陈旧**：RuntimeLocator 优先这里，但只有 `zanc2_runtime` 目标才会重建整束（core/mem/io/timer…）。只建 `zanc2` 时该目录可能只有一个旧 core.o——缺 `zanrt_mem.o`（`gc_fast_alloc_linked` 退回弱桩）、带旧 Console 刷新语义（`dllimport_variadic` 行序错乱）。扫描前先 `cmake --build build --target zanc2_runtime`。
+- **可空引用接收者 `C?` 必须按 `C` 解析成员**：sema 对 `Dictionary<K,V>?` 已剥掉 `?` 再查成员，MIR 却把 Nullable 类型直接交给 `ResolveAncestorTypeForOwner`/`ResolveFieldAccessLayout`，泛型 owner 解析失败，`p.Count` 退化成按名 `get_field`（读出指针值当计数），`foreach` 一次都不迭代。真实后果：淘宝 SDK 把空 `files?` 字典判成非空、表单请求被发成 multipart、签名不匹配。统一走 `RecvTypeSubst`（仅剥引用元素的 Nullable，值类型 `S?` 保留包装）；foreach 的可迭代类型同样剥。Stage0 对未判空的可空解引用直接报 E2109，回归用例须先判空。
+- **深层释放链防爆栈**：一次放掉 20 万节点链表时，ArcRelease→析构→ArcRelease 每层递归一次。纯 Zan 运行时照 Stage0 的 `arc_defer_depth`：线程局部深度超过 100 时把对象挂到 `CoreEhTls.ArcDeferHead` 链，由最外层释放迭代排空（含排空过程中析构新挂入的）。
+- **自举语义更正确但用例钉着 Stage0 的**（不改用例、也不迁就）：`int.Parse` 溢出 zanc2 抛 `OverflowException`（Stage0 抛裸 `Exception`）；arm64 上 `Cpu.HasNeon` zanc2 报真。
+- **尚缺能力**：请求剖析钩子——Stage0 在每个 await 发 `zan_task_profile_wait(self, file, line, col, kind)`、经 `zan_task_run_profiled` 驱动任务步、把 `zan_rt_alloc_add` 改接 `zan_task_profile_alloc_add`（`construct_await.c` / `emit_target.c`）；zanc2 未发，`web_request_profile` 等资源/等待归因用例失败。
