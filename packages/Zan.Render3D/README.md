@@ -13,7 +13,9 @@ Implementations: `Game.Graphics.Gpu.GameGpuViewport` and `Gui.Cad.Gpu.CadGpuView
 
 ## Platforms without a GPU and the CPU fallback
 
-iOS, WASM and headless targets currently get `FallbackGlContext` (no GL), and so does any CPU surface. On these:
+iOS now gets `Gui.Platform.Ios.IosGlContext`: EAGL (system GLES 3.0, falling back to 2.0) rendering into an IOSurface-backed FBO that the view's CALayer shows directly, with no `CAEAGLLayer` and no readback. It has not yet been verified on a device.
+
+WASM and headless targets currently get `FallbackGlContext` (no GL), and so does any CPU surface. On these:
 
 - CAD 3D (solids, sharp edges, clip planes, selection highlight, X-ray) and 3D picking go through `SoftRaster3D`. Its lighting matches the GPU shader `FsSolid3D` (three-point lighting with a half-Lambert wrap term). 2D picking uses geometric hit tests on lines, arcs and fills. 2D drawing still uses the GuiRuntime CPU line and circle routines (no fills or line types).
 - Game: `SoftRenderer3D` covers depth, Lambert vertex lighting (ambient plus up to 3 directional lights), albedo and vertex colors, culling modes, and blending for the transparent layer. Textures, shadows, point and spot lights, PBR / material effects and skinning still need the GPU pipeline.

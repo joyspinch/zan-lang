@@ -448,7 +448,7 @@ int zan_ipa_build(const char *ipa_path, const char *binary_path,
     version = "1.0.0";
   }
 
-  char plist[4096];
+  char plist[8192];
   if (zan_fmt_checked(
           plist, sizeof(plist), "Info.plist",
           "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -475,6 +475,9 @@ int zan_ipa_build(const char *ipa_path, const char *binary_path,
           "    <key>CFBundleVersion</key>\n"
           "    <string>1</string>\n"
           "    <key>LSRequiresIPhoneOS</key>\n"
+          "    <true/>\n"
+          /* ProMotion: without this key iPhone CADisplayLink is capped at 60 Hz. */
+          "    <key>CADisableMinimumFrameDurationOnPhone</key>\n"
           "    <true/>\n"
           "    <key>MinimumOSVersion</key>\n"
           "    <string>14.0</string>\n"
