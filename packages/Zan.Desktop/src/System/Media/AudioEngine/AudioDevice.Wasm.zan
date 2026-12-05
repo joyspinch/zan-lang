@@ -1,6 +1,7 @@
 #if WASM32
 using System;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace System.Media.AudioEngine;
 
@@ -8,8 +9,9 @@ namespace System.Media.AudioEngine;
 // 设备句柄通信（与 /dev/zan-gui 同一套路，宿主见 toolchain/wasm32/web/zan-gui-worker.js 的
 // zan-audio 段与 zan-audio-worklet.js）。wasm32 单线程、Thread.Start 同步执行，没有泵线程，
 // 所以是“按需泵”：Pump() 读宿主缓冲余量，渲染到目标提前量（BufferFrames * BufferCount）
-// 为止，再以 float32 交错 PCM 写出。AudioEngine 在 Play/Stream* 等调用里顺带泵一次；帧循环
-// 每帧调 AudioEngine.Pump() 保证连续出声。无宿主（node WASI、wasmtime）时 Open 失败。
+// 为止，再以 float32 交错 PCM 写出。Start 时向 System.Threading.WaitHooks 登记每个缓冲周期一次
+// 的泵回调（Stop/Close 注销），由 Thread.Sleep、协程调度器空闲等待与 GUI 事件等待按期驱动——
+// 应用不需要自己调 Pump。无宿主（node WASI、wasmtime）时 Open 失败。
 //
 // 协议（32 字节头 = 8 个 int32 LE，负载紧随其后）：
 //   1 OPEN   a=采样率 b=声道 c=格式(1=f32) d=BufferFrames e=BufferCount
@@ -40,6 +42,7 @@ public partial class AudioDevice {
     nint wasmHeader;   // 32-byte command header / status record
     nint wasmScratch;  // iovecs + result counters, 32 bytes
     int wasmRingFrames;
+    int wasmHookId;
 
     static int FindWasmAudioFd() {
         nint pre = NativeMemory.Alloc(8);
@@ -140,6 +143,11 @@ public partial class AudioDevice {
         }
         Atomic.Store(ref this.runningFlag, 1, MemoryOrder.Release);
         this.PumpWasm();
+        if (this.wasmHookId == 0) {
+            // One buffer period: the queue holds BufferCount periods, so it never drains between pumps.
+            int periodMs = (int)((long)this.config.BufferFrames * 1000L / (long)this.config.SampleRate);
+            this.wasmHookId = WaitHooks.Register(() => { this.PumpWasm(); }, periodMs < 1 ? 1 : periodMs);
+        }
         return true;
     }
 
@@ -170,14 +178,23 @@ public partial class AudioDevice {
         return written;
     }
 
+    void UnregisterWasmHook() {
+        if (this.wasmHookId != 0) {
+            WaitHooks.Unregister(this.wasmHookId);
+            this.wasmHookId = 0;
+        }
+    }
+
     void StopWasm() {
         Atomic.Store(ref this.runningFlag, 0, MemoryOrder.Release);
+        this.UnregisterWasmHook();
         if (this.wasmFd >= 0) {
             this.WasmSend(AudioDevice.WasmOpStop, 0, 0, 0, 0, 0, (nint)0, 0);
         }
     }
 
     void CloseWasm() {
+        this.UnregisterWasmHook();
         if (this.wasmFd >= 0 && this.wasmHeader != (nint)0 && this.wasmScratch != (nint)0) {
             this.WasmSend(AudioDevice.WasmOpClose, 0, 0, 0, 0, 0, (nint)0, 0);
         }
