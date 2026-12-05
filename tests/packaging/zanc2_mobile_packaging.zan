@@ -1,0 +1,352 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using Zan.Compiler.Packaging;
+
+// zanc2 mobile packaging units (src/compiler/Packaging): CRC-32, SHA-256/HMAC, P-256 ECDSA
+// (RFC 6979 vectors), DEFLATE round trip, zip alignment, binary AndroidManifest patching,
+// APK Signature Scheme v2 block, Info.plist. Built with the packaging sources as extra
+// inputs and the NativeActivity shell embedded under shell/ (see CMakeLists.txt).
+class MobilePackagingTest {
+    static int failures = 0;
+
+    static void Check(string what, bool ok) {
+        Console.WriteLine((ok ? "ok   " : "FAIL ") + what);
+        if (!ok) { failures = failures + 1; }
+    }
+
+    static void Main() {
+        HashTests();
+        EcdsaTests();
+        DeflateTests();
+        ZipTests();
+        ManifestTests();
+        ApkTests();
+        PlistTests();
+        Console.WriteLine("failures=" + Convert.ToString(failures));
+    }
+
+    static void HashTests() {
+        Check("crc32 123456789", Zan.Compiler.Packaging.Crc32.Compute(ByteBuf.FromString("123456789")) == 0xCBF43926U);
+        Check("sha256 empty", ByteBuf.Hex(Zan.Compiler.Packaging.Sha256.Hash(new byte[0])) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        Check("sha256 abc", ByteBuf.Hex(Zan.Compiler.Packaging.Sha256.Hash(ByteBuf.FromString("abc"))) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        Check("sha256 448-bit", ByteBuf.Hex(Zan.Compiler.Packaging.Sha256.Hash(ByteBuf.FromString("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))) ==
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+        // Incremental updates across block boundaries match one-shot hashing.
+        byte[] big = new byte[200000];
+        for (int i = 0; i < big.Length; i = i + 1) { big[i] = (byte)((i * 31 + (i >> 7)) & 255); }
+        Zan.Compiler.Packaging.Sha256 inc = new Zan.Compiler.Packaging.Sha256();
+        int pos = 0;
+        int step = 1;
+        while (pos < big.Length) {
+            int n = big.Length - pos < step ? big.Length - pos : step;
+            inc.Update(big, pos, n);
+            pos = pos + n;
+            step = step * 3 + 1;
+        }
+        Check("sha256 incremental", ByteBuf.Equal(inc.Final(), Zan.Compiler.Packaging.Sha256.Hash(big)));
+        Check("hmac rfc4231 #2", ByteBuf.Hex(Zan.Compiler.Packaging.Sha256.Hmac(ByteBuf.FromString("Jefe"), ByteBuf.FromString("what do ya want for nothing?"), null, null)) ==
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    }
+
+    static void EcdsaTests() {
+        // RFC 6979 A.2.5 (P-256, SHA-256, message "sample").
+        byte[] d = ByteBuf.FromHex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
+        byte[] pub = P256.PublicKey(d);
+        Check("p256 public key", ByteBuf.Hex(pub) ==
+            "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299");
+        byte[] msg = ByteBuf.FromString("sample");
+        uint[] k = P256.Rfc6979Nonce(d, Zan.Compiler.Packaging.Sha256.Hash(msg));
+        Check("rfc6979 nonce", ByteBuf.Hex(ModField.ToBytesBE(k)) == "a6e3c57dd01abe90086538398355dd4c3b17aa873382b0f24d6129493d8aad60");
+        byte[] rs = P256.SignRaw(d, msg);
+        Check("ecdsa r", ByteBuf.Hex(ByteBuf.Slice(rs, 0, 32)) == "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716");
+        Check("ecdsa s", ByteBuf.Hex(ByteBuf.Slice(rs, 32, 32)) == "f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8");
+        Check("ecdsa verify", P256.VerifyRaw(pub, msg, rs));
+        Check("ecdsa verify rejects other message", !P256.VerifyRaw(pub, ByteBuf.FromString("samplf"), rs));
+        rs[40] = (byte)((int)rs[40] ^ 1);
+        Check("ecdsa verify rejects tampered s", !P256.VerifyRaw(pub, msg, rs));
+        Check("scalar range", P256.ValidScalar(d) && !P256.ValidScalar(new byte[32]));
+    }
+
+    static void DeflateTests() {
+        ByteBuf text = new ByteBuf(1 << 16);
+        for (int i = 0; i < 2000; i = i + 1) {
+            text.AddString("line " + Convert.ToString(i % 97) + ": the quick brown fox jumps over the lazy dog\n");
+        }
+        byte[] plain = text.ToArray();
+        byte[] noise = new byte[70000];
+        uint x = 2463534242U;
+        for (int i = 0; i < noise.Length; i = i + 1) {
+            x = x ^ (x << 13);
+            x = x ^ (x >> 17);
+            x = x ^ (x << 5);
+            noise[i] = (byte)(x & 255U);
+        }
+        RoundTrip("deflate text", plain);
+        RoundTrip("deflate noise", noise);
+        RoundTrip("deflate empty", new byte[0]);
+        byte[] runs = new byte[300000];
+        RoundTrip("deflate long zero run", runs);
+        byte[] packed = DeflateEncoder.Compress(plain, plain.Length, 48);
+        Check("deflate text shrinks below 1/4", packed.Length * 4 < plain.Length);
+    }
+
+    static void RoundTrip(string what, byte[] data) {
+        byte[] packed = DeflateEncoder.Compress(data, data.Length, 48);
+        byte[] back = Deflate.Inflate(packed, 0, packed.Length, data.Length + 16);
+        Check(what + " round trip", back != null && ByteBuf.Equal(back, data));
+    }
+
+    static void ZipTests() {
+        Zan.Compiler.Packaging.ZipWriter z = new Zan.Compiler.Packaging.ZipWriter(20);
+        byte[] a = ByteBuf.FromString("hello hello hello hello hello hello hello hello");
+        byte[] lib = new byte[5000];
+        for (int i = 0; i < lib.Length; i = i + 1) { lib[i] = (byte)(i & 255); }
+        z.Add("a.txt", a, ZipMethod.Deflate, 4);
+        z.Add("lib/arm64-v8a/libx.so", lib, ZipMethod.Store, 16384);
+        z.Add("odd/name.bin", a, ZipMethod.Store, 4);
+        byte[] zip = z.Finish();
+        Check("zip entry count", z.Entries.Count == 3);
+        for (int i = 0; i < z.Entries.Count; i = i + 1) {
+            ZipEntryRecord e = z.Entries[i];
+            int lh = e.Offset;
+            int dataOff = lh + 30 + ByteBuf.ReadU16(zip, lh + 26) + ByteBuf.ReadU16(zip, lh + 28);
+            string line = e.Name + " method=" + Convert.ToString(e.Method) + " size=" + Convert.ToString(e.Size);
+            if (e.Method == 0) {
+                int align = i == 1 ? 16384 : 4;
+                line = line + " aligned=" + (dataOff % align == 0 ? "yes" : "no");
+                line = line + " crc=" + (Zan.Compiler.Packaging.Crc32.Compute(zip, dataOff, e.Size) == e.Crc ? "ok" : "bad");
+            } else {
+                byte[] back = Deflate.Inflate(zip, dataOff, e.CompressedSize, e.Size + 16);
+                line = line + " inflate=" + (back != null && ByteBuf.Equal(back, a) ? "ok" : "bad");
+            }
+            Console.WriteLine("  " + line);
+        }
+        int cd = Zan.Compiler.Packaging.ZipWriter.CentralDirOffset(zip);
+        Check("zip central directory signature", ByteBuf.ReadU32(zip, cd) == 0x02014B50U);
+        Check("zip eocd", ByteBuf.ReadU32(zip, zip.Length - 22) == 0x06054B50U && ByteBuf.ReadU16(zip, zip.Length - 12) == 3);
+    }
+
+    static void ManifestTests() {
+        byte[] tpl = File.ReadAllBytes("shell/AndroidManifest.xml.bin");
+        Check("manifest template embedded", tpl.Length > 100);
+        AxmlPatchOptions o = new AxmlPatchOptions();
+        o.Package = "com.example.hello";
+        o.Label = "你好 Zan";
+        o.Permissions.Add("android.permission.CAMERA");
+        o.Permissions.Add("android.permission.VIBRATE");
+        o.VersionCode = 7;
+        o.VersionName = "2.5.1";
+        o.MinSdk = 29;
+        string err = "";
+        byte[] m = AxmlPatcher.Patch(tpl, o, out err);
+        Check("manifest patch " + err, m != null);
+        if (m == null) { return; }
+        Check("manifest size field", (int)ByteBuf.ReadU32(m, 4) == m.Length);
+        DumpAxml(m);
+        AxmlPatchOptions bad = new AxmlPatchOptions();
+        bad.Package = "x";
+        byte[] notXml = ByteBuf.FromString("not a manifest, just some bytes padding padding padding");
+        Check("manifest rejects garbage", AxmlPatcher.Patch(notXml, bad, out err) == null && err.Length > 0);
+    }
+
+    // Prints the element tree with android attribute values, like `aapt dump xmltree`.
+    static void DumpAxml(byte[] d) {
+        int poolSize = (int)ByteBuf.ReadU32(d, 12);
+        int count = (int)ByteBuf.ReadU32(d, 16);
+        int strStart = (int)ByteBuf.ReadU32(d, 28);
+        List<string> strs = new List<string>();
+        for (int i = 0; i < count; i = i + 1) {
+            int p = 8 + strStart + (int)ByteBuf.ReadU32(d, 8 + 28 + i * 4);
+            int n = ByteBuf.ReadU16(d, p);
+            ByteBuf utf8 = new ByteBuf(n * 3 + 1);
+            int c = 0;
+            while (c < n) {
+                int u = ByteBuf.ReadU16(d, p + 2 + c * 2);
+                c = c + 1;
+                if (u >= 0xD800 && u < 0xDC00 && c < n) {
+                    int lo = ByteBuf.ReadU16(d, p + 2 + c * 2);
+                    c = c + 1;
+                    u = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
+                }
+                AppendUtf8(utf8, u);
+            }
+            strs.Add(Utf8(utf8));
+        }
+        int o = 8 + poolSize;
+        string indent = "  ";
+        while (o + 8 <= d.Length) {
+            int ct = ByteBuf.ReadU16(d, o);
+            int cs = (int)ByteBuf.ReadU32(d, o + 4);
+            if (ct == 0x0102) {
+                string line = indent + "E: " + strs[(int)ByteBuf.ReadU32(d, o + 20)];
+                int ast = ByteBuf.ReadU16(d, o + 24);
+                int asz = ByteBuf.ReadU16(d, o + 26);
+                int ac = ByteBuf.ReadU16(d, o + 28);
+                for (int a = 0; a < ac; a = a + 1) {
+                    int ap = o + 16 + ast + a * asz;
+                    string an = strs[(int)ByteBuf.ReadU32(d, ap + 4)];
+                    int dt = (int)d[ap + 15];
+                    uint dv = ByteBuf.ReadU32(d, ap + 16);
+                    string v = dt == 3 ? ("\"" + strs[(int)dv] + "\"") : (dt == 0x10 ? Convert.ToString((int)dv) : ("0x" + ApkBuilder.Hex16((ulong)dv).Substring(8, 8)));
+                    line = line + " " + an + "=" + v;
+                }
+                Console.WriteLine(line);
+                indent = indent + "  ";
+            } else if (ct == 0x0103) {
+                indent = indent.Substring(0, indent.Length - 2);
+            }
+            o = o + cs;
+        }
+    }
+
+    static void AppendUtf8(ByteBuf b, int cp) {
+        if (cp < 0x80) { b.AddByte(cp); }
+        else if (cp < 0x800) { b.AddByte(0xC0 | (cp >> 6)); b.AddByte(0x80 | (cp & 0x3F)); }
+        else if (cp < 0x10000) { b.AddByte(0xE0 | (cp >> 12)); b.AddByte(0x80 | ((cp >> 6) & 0x3F)); b.AddByte(0x80 | (cp & 0x3F)); }
+        else { b.AddByte(0xF0 | (cp >> 18)); b.AddByte(0x80 | ((cp >> 12) & 0x3F)); b.AddByte(0x80 | ((cp >> 6) & 0x3F)); b.AddByte(0x80 | (cp & 0x3F)); }
+    }
+
+    static string Utf8(ByteBuf b) {
+        return System.Text.Encoding.UTF8.GetString(b.Data, 0, b.Length);
+    }
+
+    static void ApkTests() {
+        byte[] libBytes = new byte[100000];
+        for (int i = 0; i < libBytes.Length; i = i + 1) { libBytes[i] = (byte)((i * 7) & 255); }
+        PkgFile.WriteAllBytes("zanc2_mobile_libmain.so", libBytes);
+        ApkBuildOptions o = new ApkBuildOptions();
+        o.LibMainPath = "zanc2_mobile_libmain.so";
+        o.Abi = "arm64-v8a";
+        o.ShellDir = "shell";
+        o.Manifest.Package = "dev.zan.hello";
+        o.Manifest.Label = "hello";
+        string err = "";
+        byte[] zip = ApkBuilder.BuildUnsigned(o, out err);
+        File.Delete("zanc2_mobile_libmain.so");
+        Check("apk unsigned build " + err, zip != null);
+        if (zip == null) { return; }
+        int cd = Zan.Compiler.Packaging.ZipWriter.CentralDirOffset(zip);
+        int n = ByteBuf.ReadU16(zip, zip.Length - 12);
+        int p = cd;
+        for (int i = 0; i < n; i = i + 1) {
+            int method = ByteBuf.ReadU16(zip, p + 10);
+            int nameLen = ByteBuf.ReadU16(zip, p + 28);
+            int extraLen = ByteBuf.ReadU16(zip, p + 30);
+            int commentLen = ByteBuf.ReadU16(zip, p + 32);
+            int lh = (int)ByteBuf.ReadU32(zip, p + 42);
+            string name = AsciiAt(zip, p + 46, nameLen);
+            int dataOff = lh + 30 + ByteBuf.ReadU16(zip, lh + 26) + ByteBuf.ReadU16(zip, lh + 28);
+            string line = "  " + name + (method == 0 ? " stored" : " deflated");
+            if (method == 0) {
+                int align = name.StartsWith("lib/") ? 16384 : 4;
+                line = line + " align" + Convert.ToString(align) + "=" + (dataOff % align == 0 ? "yes" : "no");
+            }
+            Console.WriteLine(line);
+            p = p + 46 + nameLen + extraLen + commentLen;
+        }
+
+        ApkSigningKey key = ApkSigner.FromScalar(ByteBuf.FromHex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"));
+        Check("debug key PEM round trip", ByteBuf.Equal(ApkSigner.DecodePrivateKey(Der.FromPem(Der.Pem("EC PRIVATE KEY", ApkSigner.EncodePrivateKey(key)), "EC PRIVATE KEY")), key.D));
+        byte[] signedApk = ApkSigner.SignV2(zip, key, out err);
+        Check("apk v2 sign " + err, signedApk != null);
+        if (signedApk == null) { return; }
+        VerifyV2(signedApk, zip, key);
+    }
+
+    static string AsciiAt(byte[] d, int off, int len) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < len; i = i + 1) { sb.Append((char)d[off + i]); }
+        return sb.ToString();
+    }
+
+    // Independent re-parse of the signing block (the layout apksigner verifies).
+    static void VerifyV2(byte[] apk, byte[] unsignedZip, ApkSigningKey key) {
+        int eocd = apk.Length - 22;
+        int cdOff = (int)ByteBuf.ReadU32(apk, eocd + 16);
+        Check("v2 magic before central directory", AsciiAt(apk, cdOff - 16, 16) == "APK Sig Block 42");
+        ulong size2 = (ulong)ByteBuf.ReadU32(apk, cdOff - 24) | ((ulong)ByteBuf.ReadU32(apk, cdOff - 20) << 32);
+        int blockStart = cdOff - (int)size2 - 8;
+        ulong size1 = (ulong)ByteBuf.ReadU32(apk, blockStart) | ((ulong)ByteBuf.ReadU32(apk, blockStart + 4) << 32);
+        Check("v2 block sizes agree", size1 == size2 && blockStart == Zan.Compiler.Packaging.ZipWriter.CentralDirOffset(unsignedZip));
+        int pair = blockStart + 8;
+        uint id = ByteBuf.ReadU32(apk, pair + 8);
+        Check("v2 pair id 0x7109871a", id == 0x7109871AU);
+        int v = pair + 12;
+        int signersLen = (int)ByteBuf.ReadU32(apk, v);
+        int signerLen = (int)ByteBuf.ReadU32(apk, v + 4);
+        int s = v + 8;
+        int sdLen = (int)ByteBuf.ReadU32(apk, s);
+        byte[] signedData = ByteBuf.Slice(apk, s + 4, sdLen);
+        int sigs = s + 4 + sdLen;
+        int sigsLen = (int)ByteBuf.ReadU32(apk, sigs);
+        int sigAlg = (int)ByteBuf.ReadU32(apk, sigs + 8);
+        int sigLen = (int)ByteBuf.ReadU32(apk, sigs + 12);
+        byte[] sigDer = ByteBuf.Slice(apk, sigs + 16, sigLen);
+        int pk = sigs + 4 + sigsLen;
+        int pkLen = (int)ByteBuf.ReadU32(apk, pk);
+        Check("v2 lengths consistent", signersLen == signerLen + 4 && 4 + sdLen + 4 + sigsLen + 4 + pkLen == signerLen);
+        Check("v2 signature algorithm ECDSA_SHA256", sigAlg == 0x0201);
+        Check("v2 public key is the SPKI", ByteBuf.Equal(ByteBuf.Slice(apk, pk + 4, pkLen), key.SubjectPublicKeyInfo));
+        Check("v2 signature verifies", P256.VerifyRaw(key.PublicKey, signedData, DerToRaw(sigDer)));
+        // signed data: digests[0] = (alg, digest); recompute the chunked digest over the unsigned layout.
+        int dg = 4 + 4;
+        int dAlg = (int)ByteBuf.ReadU32(signedData, dg);
+        int dLen = (int)ByteBuf.ReadU32(signedData, dg + 4);
+        byte[] digest = ByteBuf.Slice(signedData, dg + 8, dLen);
+        int ucd = Zan.Compiler.Packaging.ZipWriter.CentralDirOffset(unsignedZip);
+        Check("v2 content digest", dAlg == 0x0201 && ByteBuf.Equal(digest, ApkSigner.ContentDigest(unsignedZip, ucd, unsignedZip.Length - 22)));
+        Check("v2 certificate in signed data", IndexOf(signedData, key.Certificate) > 0);
+        Console.WriteLine("  certificate bytes=" + Convert.ToString(key.Certificate.Length) + " spki=" + ByteBuf.Hex(Zan.Compiler.Packaging.Sha256.Hash(key.SubjectPublicKeyInfo)).Substring(0, 16));
+    }
+
+    static byte[] DerToRaw(byte[] der) {
+        int tag = 0;
+        int len = 0;
+        int p = Der.Read(der, 0, out tag, out len);
+        byte[] outRs = new byte[64];
+        for (int part = 0; part < 2; part = part + 1) {
+            int q = Der.Read(der, p, out tag, out len);
+            int skip = len > 32 ? len - 32 : 0;
+            int pad = len < 32 ? 32 - len : 0;
+            for (int i = 0; i < len - skip; i = i + 1) { outRs[part * 32 + pad + i] = der[q + skip + i]; }
+            p = q + len;
+        }
+        return outRs;
+    }
+
+    static int IndexOf(byte[] hay, byte[] needle) {
+        for (int i = 0; i + needle.Length <= hay.Length; i = i + 1) {
+            bool hit = true;
+            for (int j = 0; j < needle.Length && hit; j = j + 1) { hit = hay[i + j] == needle[j]; }
+            if (hit) { return i; }
+        }
+        return -1;
+    }
+
+    static void PlistTests() {
+        string plist = IpaBuilder.InfoPlist("Hello", "com.example.hello", "Hi <&>", "1.2.3");
+        Check("plist ProMotion key", plist.IndexOf("<key>CADisableMinimumFrameDurationOnPhone</key>\n    <true/>") > 0);
+        Check("plist executable", plist.IndexOf("<key>CFBundleExecutable</key>\n    <string>Hello</string>") > 0);
+        Check("plist escapes display name", plist.IndexOf("<string>Hi &lt;&amp;&gt;</string>") > 0);
+        Check("plist ends", plist.EndsWith("</dict>\n</plist>\n"));
+        Console.WriteLine("  plist bytes=" + Convert.ToString(plist.Length) + " sha256=" + ByteBuf.Hex(Zan.Compiler.Packaging.Sha256.Hash(ByteBuf.FromString(plist))).Substring(0, 16));
+        byte[] ico = new byte[6 + 16 * 2 + 16 + 24];
+        ico[2] = (byte)1;
+        ico[4] = (byte)2;
+        // entry 0: 16px, BMP-ish payload; entry 1: 64px PNG.
+        ico[6] = (byte)16;
+        ByteBuf.WriteU32(ico, 6 + 8, 16U);
+        ByteBuf.WriteU32(ico, 6 + 12, 38U);
+        ico[22] = (byte)64;
+        ByteBuf.WriteU32(ico, 22 + 8, 24U);
+        ByteBuf.WriteU32(ico, 22 + 12, 54U);
+        byte[] sig = ByteBuf.FromHex("89504e470d0a1a0a");
+        for (int i = 0; i < 8; i = i + 1) { ico[54 + i] = sig[i]; }
+        byte[] png = IpaBuilder.ExtractPng(ico);
+        Check("ico -> embedded png", png != null && png.Length == 24 && png[1] == (byte)0x50);
+        Check("png passes through", IpaBuilder.ExtractPng(png) != null);
+        Check("other formats rejected", IpaBuilder.ExtractPng(ByteBuf.FromString("GIF89a....")) == null);
+    }
+}

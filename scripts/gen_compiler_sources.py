@@ -21,7 +21,7 @@ LIST = ROOT / "scripts" / "compiler_sources.txt"
 SRC = ROOT / "src"
 
 # Same subdirectories the CMake zanc2 target globs (CMakeLists.txt).
-SUBDIRS = ("Base", "Frontend", "Sema", "Mir", "Llvm", "Codegen", "Driver")
+SUBDIRS = ("Base", "Frontend", "Sema", "Mir", "Llvm", "Codegen", "Driver", "Packaging")
 
 HEADER = """# Canonical source list of the pure-Zan compiler chain (src/compiler/).
 # Paths are relative to src/ and carry no .zan suffix, exactly like the

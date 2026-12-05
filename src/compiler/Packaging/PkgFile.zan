@@ -1,0 +1,132 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+
+namespace Zan.Compiler.Packaging;
+
+/// <summary>
+/// Binary file output and OS randomness for the packagers. The compiler builds against both
+/// the real stdlib (Stage0 -> zanc2) and the minimal built-in prelude (zanc2 -> zanc2_stage2),
+/// and only the intersection of the two is usable; byte[] writes and random bytes are not in
+/// it, so they go straight to the C runtime.
+/// </summary>
+public class PkgFile {
+    [DllImport("crt", EntryPoint = "fopen")]
+    private static extern nint CFopen(string path, string mode);
+    [DllImport("crt", EntryPoint = "fclose")]
+    private static extern int CFclose(nint fp);
+    [DllImport("crt", EntryPoint = "fwrite")]
+    private static extern ulong CFwrite(byte[] buf, ulong size, ulong count, nint fp);
+    [DllImport("crt", EntryPoint = "fread")]
+    private static extern ulong CFread(byte[] buf, ulong size, ulong count, nint fp);
+    [DllImport("crt", EntryPoint = "rename")]
+    private static extern int CRename(string from, string to);
+#if WINDOWS
+    [DllImport("advapi32", EntryPoint = "SystemFunction036")]
+    private static extern int WinRtlGenRandom(byte[] buf, uint len);
+#endif
+
+    /// <summary>Writes <paramref name="count"/> bytes of <paramref name="data"/>; false on any I/O failure.</summary>
+    public static bool WriteAllBytes(string path, byte[] data, int count) {
+        if (path == null || path.Length == 0) { return false; }
+        nint fp = PkgFile.CFopen(path, "wb");
+        if (fp == 0) { return false; }
+        bool ok = true;
+        if (count > 0) {
+            ok = PkgFile.CFwrite(data, 1UL, (ulong)count, fp) == (ulong)count;
+        }
+        if (PkgFile.CFclose(fp) != 0) { ok = false; }
+        if (!ok) { File.Delete(path); }
+        return ok;
+    }
+
+    public static bool WriteAllBytes(string path, byte[] data) {
+        return PkgFile.WriteAllBytes(path, data, data != null ? data.Length : 0);
+    }
+
+    public static bool Rename(string from, string to) {
+        if (File.Exists(to)) { File.Delete(to); }
+        return PkgFile.CRename(from, to) == 0;
+    }
+
+    /// <summary>Cryptographically secure random bytes (/dev/urandom, RtlGenRandom on Windows).</summary>
+    public static bool RandomBytes(byte[] buf) {
+#if WINDOWS
+        return PkgFile.WinRtlGenRandom(buf, (uint)buf.Length) != 0;
+#else
+        nint fp = PkgFile.CFopen("/dev/urandom", "rb");
+        if (fp == 0) { return false; }
+        ulong got = PkgFile.CFread(buf, 1UL, (ulong)buf.Length, fp);
+        PkgFile.CFclose(fp);
+        return got == (ulong)buf.Length;
+#endif
+    }
+
+    /// <summary>Regular files under <paramref name="root"/> as '/'-separated relative paths, sorted per directory, files before subdirectories.</summary>
+    public static List<string> ListTree(string root) {
+        List<string> outRel = new List<string>();
+        PkgFile.ListTreeInto(root, "", outRel);
+        return outRel;
+    }
+
+    private static void ListTreeInto(string root, string rel, List<string> outRel) {
+        string dir = rel.Length > 0 ? (root + "/" + rel) : root;
+        List<string> files = Directory.GetFiles(dir, "*", false);
+        List<string> names = new List<string>();
+        for (int i = 0; i < files.Count; i = i + 1) { names.Add(Path.GetFileName(files[i])); }
+        PkgFile.SortOrdinal(names);
+        for (int i = 0; i < names.Count; i = i + 1) {
+            outRel.Add(rel.Length > 0 ? (rel + "/" + names[i]) : names[i]);
+        }
+        List<string> dirs = Directory.GetDirectories(dir, "*", false);
+        List<string> dnames = new List<string>();
+        for (int i = 0; i < dirs.Count; i = i + 1) { dnames.Add(Path.GetFileName(dirs[i])); }
+        PkgFile.SortOrdinal(dnames);
+        for (int i = 0; i < dnames.Count; i = i + 1) {
+            if (dnames[i] == "." || dnames[i] == "..") { continue; }
+            PkgFile.ListTreeInto(root, rel.Length > 0 ? (rel + "/" + dnames[i]) : dnames[i], outRel);
+        }
+    }
+
+    /// <summary>Byte-wise ordinal insertion sort (directory listings are small).</summary>
+    public static void SortOrdinal(List<string> items) {
+        for (int i = 1; i < items.Count; i = i + 1) {
+            string cur = items[i];
+            int j = i - 1;
+            while (j >= 0 && PkgFile.CompareOrdinal(items[j], cur) > 0) {
+                items[j + 1] = items[j];
+                j = j - 1;
+            }
+            items[j + 1] = cur;
+        }
+    }
+
+    public static int CompareOrdinal(string a, string b) {
+        int n = a.Length < b.Length ? a.Length : b.Length;
+        for (int i = 0; i < n; i = i + 1) {
+            int ca = (int)a[i] & 255;
+            int cb = (int)b[i] & 255;
+            if (ca != cb) { return ca - cb; }
+        }
+        return a.Length - b.Length;
+    }
+
+    public static string BaseName(string path) {
+        if (path == null) { return ""; }
+        int cut = -1;
+        for (int i = 0; i < path.Length; i = i + 1) {
+            if (path[i] == '/' || path[i] == '\\') { cut = i; }
+        }
+        return cut >= 0 ? path.Substring(cut + 1, path.Length - cut - 1) : path;
+    }
+
+    /// <summary>Directory part of <paramref name="path"/> ("" when it has no separator).</summary>
+    public static string DirName(string path) {
+        if (path == null) { return ""; }
+        int cut = -1;
+        for (int i = 0; i < path.Length; i = i + 1) {
+            if (path[i] == '/' || path[i] == '\\') { cut = i; }
+        }
+        return cut >= 0 ? path.Substring(0, cut) : "";
+    }
+}

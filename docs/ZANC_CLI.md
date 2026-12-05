@@ -74,7 +74,10 @@ build/zanc src/main.zan --auto-stdlib --target ios-arm64 --emit-ipa app.ipa \
 ```
 
 `--emit-apk` 一条命令完成 编译→打包 NativeActivity 壳→二进制 AXML→签名
-（需要 JAVA_HOME 指向 JDK；`--apk-package`/`--apk-label` 定应用 ID 与名称）。
+（`--apk-package`/`--apk-label` 定应用 ID 与名称）。Stage0 `zanc` 签名需要
+JAVA_HOME 指向 JDK；`zanc2` 原生完成 APK Signature Scheme v2（ECDSA P-256，
+调试密钥见 §8.2 移动端打包表），只有设置 `ZAN_ANDROID_KEYSTORE` 时才走 Java
+apksigner。zanc2 同样支持 `--emit-ipa` / `-o x.ipa`（见 §8.2）。
 
 **工程键（zan.proj）在所有构建路径一致生效**：`androidPackage`/
 `androidLabel`/`androidPermissions`（逗号分隔，裸名自动补
@@ -600,6 +603,9 @@ GUI 窗口 HTML 与片段在发布时逐项声明。直接调用 zanc 时传入
 | `ZAN_OBF` / `ZAN_NO_OBF` | `=1` 时默认开/关字符串混淆；CLI `--obfuscate-strings`/`--no-obfuscate-strings` 优先 |
 | `ZAN_RT_HARD` | 非空且非 `0`：守卫失败硬退出；`=0`：强制软模式（可覆盖 `--strict-runtime`） |
 | `JAVA_HOME` | --emit-apk 签名用 JDK |
+| `ZAN_ANDROID_SIGNING_KEY` | zanc2 `--emit-apk` 原生 v2 签名的 P-256 调试私钥路径（PEM `EC PRIVATE KEY`，不存在则生成；缺省 `~/.zan/zanc2-debug-p256.pem`） |
+| `ZAN_ANDROID_KEYSTORE` / `ZAN_ANDROID_KEYSTORE_PASS` / `ZAN_ANDROID_KEY_ALIAS` | zanc2 `--emit-apk` 改用 Java apksigner 按此 keystore 签名（需 `JAVA_HOME` 或 PATH 上的 java，`apksigner.jar` 取自 apk-shell 目录） |
+| `ZAN_APK_SHELL` | 覆盖 zanc2 `--emit-apk` 的 NativeActivity 壳目录（缺省依次探测编译器旁 `apk-shell/`、`../toolchain/apk-shell`、`../../toolchain/apk-shell`、`build/apk-shell`、`toolchain/apk-shell`） |
 | `ZAN_GENMETA_DUMP` / `ZAN_GEN_REPLY` | genrun 代码生成器调试 |
 
 ### 运行期（编译产物读；exe 已定型，env 是唯一现成通道）
@@ -776,6 +782,21 @@ python3 scripts/zanc2_diff_gate.py --zanc build/zanc.exe --zanc2 build/zanc2.exe
 | `--runtime-from-source` / `--no-runtime-from-source` | 关 | 闭世界运行时：不再链接预编译的 `zanc2_zanrt_core` / `libzantimer.a` / `libzancrash.a` / `zanrt_*` 对象，而是把纯 Zan 运行时源码（`$ZAN_RUNTIME_SRC`，否则编译器旁的 `runtime/`、`../src/runtime`、`../../src/runtime`，再否则 `./src/runtime`）与程序编成**同一个模块**，LLVM 可把 ARC/字符串等运行时调用内联进程序代码，并丢弃用不到的部分。按 CMake 规则分组取文件：Core（`-O2`，保留运行时检查）、IO 反应器的多 worker 版（`-O2 -DZAN_CO_DRIVER`）、timer/crash/sync/file/decimal（`-Os`）、inflate（`-O2`）；slab 分配器只在 `--fast-alloc` 会链 `zanrt_mem` 时加入；除 Core 外各组按文件保持 `--no-runtime-checks`。优化档按函数生效：运行时函数沿用其预编译对象的档位（`-Os` 组打 `optsize`，`-O2` 组不打），不随模块整体变化。运行时导出改为内部链接；同名 `[Weak]` 回退让位给强定义（含 codegen 自发射的 `zan_backend_delegate_invoke`）。运行时类型不出 vtable/反射记录。crash 的 `[ModuleInitializer]` 只在程序本身需要 IO/async 时保留（与预编译归档的按需拉入一致）。只作用于可执行文件：`-c`、`--emit ll/bc/lib/dll` 与显式 `--runtime-obj` 仍走预编译路径；`--target wasm32` 的可执行文件没有预编译纯 Zan 运行时，**总是**按此方式编入运行时（WASI 单线程子集：Core、timer、crash、`rt_sync_wasm`、`rt_co`、file、decimal、inflate），并对 `toolchain/wasm32`（crt1.o + wasi-libc）链成 WASI 命令模块（`_start` 入口），可直接 `node` WASI 或 `toolchain/wasm32/web` 宿主运行；找不到源码时告警（`D0020`）并回退；程序在全局命名空间声明了运行时源码按类型使用的同名类型（如自定义 `NativeMemory`，会遮蔽运行时经隐式 `System` 导入找到的那个）时告警（`D0021`）并回退。`libzancrypto.a`（C SIMD 成员）照常链接。单模块出码（不分 codegen unit），每次构建多约 1.5 s 编译时间 |
 | `--clang <path>` | 自动探测 | 显式指定 clang / 链接器驱动路径 |
 | `--no-prelude` | 关 | 禁用自动注入最小内置 Core Prelude |
+
+#### 移动端打包（APK / IPA，纯 Zan 实现于 `src/compiler/Packaging`）
+| 参数 | 取值 / 默认 | 说明 |
+|---|---|---|
+| `--emit-apk <f>` | — | 要求 `--target android-x64`/`android-arm64`；按共享库链接（ld.lld：`crtbegin_so` + 程序 + `android_native_app_glue.o` + bionic/NDK 系统库，`main` 保持动态导出），运行时从源码编入；写 `lib/<abi>/libmain.so`（STORE，16 KiB 对齐）、二进制 AXML 补丁后的 `AndroidManifest.xml`、`resources.arsc`（STORE，4 字节对齐）、`classes.dex`、图标、`assets/`；原生 APK Signature Scheme v2（ECDSA P-256 + SHA-256，自签 `CN=Zan Debug` 证书）；签名失败保留 `<f>.unsigned` 并报 `K0002` |
+| `--target android-arm64\|android-x64`（不带 `--emit-apk`） | — | 可执行文件同样由 ld.lld 对 `toolchain/android-*` 链接（运行时从源码编入）：没有原生库导入时静态链接（`crtbegin_static.o` + `libc.a`），否则动态 PIE（`crtbegin_dynamic.o`，解释器 `/system/bin/linker64`）；`--emit-lib -o x.so` 链共享库。Android 上线程局部变量一律走 emutls（`__emutls_get_address`，与 Stage0 一致），不依赖 API 29+ 的 ELF TLS |
+| `--apk-package <id>` | `zan.proj` `androidPackage`，否则 `dev.zan.<名>` | 应用 ID |
+| `--apk-label <name>` | `zan.proj` `androidLabel`，否则入口名 | 应用名称（UTF-8） |
+| `--android-permission <p>` | 可重复；并入 `zan.proj` `androidPermissions` | 权限（裸名自动补 `android.permission.`） |
+| `--apk-assets <dir>` | 无 | 打进 `assets/` 的目录（附 `.zan_apk_assets.lst` / `.zan_apk_stamp`） |
+| `zan.proj` `androidVersionCode` / `androidVersionName` / `androidMinSdk` | 壳默认 | 改写清单 `versionCode`/`versionName`/`minSdkVersion`（minSdk ≥ 24） |
+| `--emit-ipa <f>` / `-o <f>.ipa` | — | 要求 `--target ios-arm64`、可执行文件；写 `Payload/<名>.app/`：二进制（0755）、`Info.plist`（含 `CADisableMinimumFrameDurationOnPhone`）、`PkgInfo`、12 个图标名 + `iTunesArtwork`、`assets/`；不签名（与 Stage0 一致，需自行 codesign / 重签） |
+| `--ipa-bundle-id <id>` | `dev.zan.<名>` | CFBundleIdentifier |
+| `--ipa-name <name>` | 输出文件名 | `.app` 名与显示名 |
+| `--icon <png\|ico>` | `assets/icon.png`、`assets/icon.ico`、`icon.png`、`icon.ico`，再内建图标 | IPA 图标（ICO 取最宽的 PNG 帧） |
 
 #### AI 原生开发体验与诊断工具
 | 参数 | 取值 / 默认 | 说明 |

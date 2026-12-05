@@ -1,0 +1,164 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+
+namespace Zan.Compiler.Packaging;
+
+/// <summary>Inputs of one APK build (Stage0 zan_apk_build parity).</summary>
+public class ApkBuildOptions {
+    /// <summary>Linked native library, stored as lib/&lt;abi&gt;/libmain.so.</summary>
+    public string LibMainPath;
+    /// <summary>"arm64-v8a" or "x86_64".</summary>
+    public string Abi;
+    /// <summary>NativeActivity shell: AndroidManifest.xml.bin, resources.arsc, classes.dex, res/mipmap-*/ic_launcher.png.</summary>
+    public string ShellDir;
+    public AxmlPatchOptions Manifest;
+    /// <summary>Driver shared libraries added next to libmain.so.</summary>
+    public List<string> ExtraLibs;
+    /// <summary>Launcher icon: one PNG for every density, or a directory of mipmap-*/ic_launcher.png; "" uses the shell's.</summary>
+    public string IconPath;
+    /// <summary>Directory copied under assets/ plus the .zan_apk_assets.lst / .zan_apk_stamp index; "" for none.</summary>
+    public string AssetsDir;
+    /// <summary>Alignment of the stored lib/*.so payloads (16 KiB covers 4 KiB and 16 KiB page devices).</summary>
+    public int LibAlign;
+
+    public ApkBuildOptions() {
+        this.LibMainPath = "";
+        this.Abi = "arm64-v8a";
+        this.ShellDir = "";
+        this.Manifest = new AxmlPatchOptions();
+        this.ExtraLibs = new List<string>();
+        this.IconPath = "";
+        this.AssetsDir = "";
+        this.LibAlign = 16384;
+    }
+}
+
+/// <summary>
+/// Assembles the unsigned NativeActivity APK in Stage0's entry order: AndroidManifest.xml,
+/// resources.arsc (stored, 4-aligned as Android R+ requires), classes.dex, launcher icons,
+/// lib/&lt;abi&gt;/libmain.so and driver libraries (stored, page-aligned), then assets.
+/// </summary>
+public class ApkBuilder {
+    public static byte[] BuildUnsigned(ApkBuildOptions o, out string error) {
+        error = "";
+        string shell = o.ShellDir;
+        byte[] manifest = ApkBuilder.ReadRequired(shell + "/AndroidManifest.xml.bin");
+        byte[] arsc = ApkBuilder.ReadRequired(shell + "/resources.arsc");
+        byte[] dex = ApkBuilder.ReadRequired(shell + "/classes.dex");
+        byte[] lib = ApkBuilder.ReadRequired(o.LibMainPath);
+        if (manifest == null || arsc == null || dex == null || lib == null) {
+            error = "APK shell assets missing in '" + shell + "' (manifest/arsc/dex) or library '" + o.LibMainPath + "' unreadable";
+            return null;
+        }
+        string perr = "";
+        byte[] man2 = AxmlPatcher.Patch(manifest, o.Manifest, out perr);
+        if (man2 == null) {
+            error = "manifest patch failed: " + perr;
+            return null;
+        }
+
+        ZipWriter z = new ZipWriter(20);
+        if (!z.Add("AndroidManifest.xml", man2, ZipMethod.Auto, 4) ||
+            !z.Add("resources.arsc", arsc, ZipMethod.Store, 4) ||
+            !z.Add("classes.dex", dex, ZipMethod.Auto, 4)) {
+            error = z.Error;
+            return null;
+        }
+
+        string[] dpis = new string[] { "mipmap-mdpi", "mipmap-hdpi", "mipmap-xhdpi", "mipmap-xxhdpi", "mipmap-xxxhdpi" };
+        bool iconIsDir = o.IconPath.Length > 0 && Directory.Exists(o.IconPath);
+        for (int i = 0; i < dpis.Length; i = i + 1) {
+            string path = shell + "/res/" + dpis[i] + "/ic_launcher.png";
+            if (o.IconPath.Length > 0) {
+                path = iconIsDir ? (o.IconPath + "/" + dpis[i] + "/ic_launcher.png") : o.IconPath;
+            }
+            if (!File.Exists(path) && iconIsDir) {
+                path = shell + "/res/" + dpis[i] + "/ic_launcher.png";
+            }
+            if (!File.Exists(path)) { continue; }
+            if (!z.Add("res/" + dpis[i] + "-v4/ic_launcher.png", File.ReadAllBytes(path), ZipMethod.Auto, 4)) {
+                error = z.Error;
+                return null;
+            }
+        }
+
+        if (!z.Add("lib/" + o.Abi + "/libmain.so", lib, ZipMethod.Store, o.LibAlign)) {
+            error = z.Error;
+            return null;
+        }
+        for (int i = 0; i < o.ExtraLibs.Count; i = i + 1) {
+            byte[] extra = ApkBuilder.ReadRequired(o.ExtraLibs[i]);
+            if (extra == null) {
+                error = "cannot read bundled library '" + o.ExtraLibs[i] + "'";
+                return null;
+            }
+            if (!z.Add("lib/" + o.Abi + "/" + PkgFile.BaseName(o.ExtraLibs[i]), extra, ZipMethod.Store, o.LibAlign)) {
+                error = z.Error;
+                return null;
+            }
+        }
+
+        if (o.AssetsDir.Length > 0) {
+            if (!Directory.Exists(o.AssetsDir)) {
+                error = "--apk-assets directory not found: '" + o.AssetsDir + "'";
+                return null;
+            }
+            if (!ApkBuilder.AddAssets(z, o.AssetsDir, out error)) { return null; }
+        }
+        return z.Finish();
+    }
+
+    /// <summary>
+    /// assets/&lt;rel&gt; for every file, then assets/.zan_apk_assets.lst (one relative path per
+    /// line) and assets/.zan_apk_stamp ("count:bytes:fnv1a64-hex\n" over path bytes and sizes),
+    /// which the Android runtime uses to decide whether its extracted copy is stale.
+    /// </summary>
+    private static bool AddAssets(ZipWriter z, string root, out string error) {
+        error = "";
+        List<string> rels = PkgFile.ListTree(root);
+        ByteBuf lst = new ByteBuf(1024);
+        ulong hash = 1469598103934665603UL;
+        long total = 0L;
+        for (int i = 0; i < rels.Count; i = i + 1) {
+            string rel = rels[i];
+            byte[] data = ApkBuilder.ReadRequired(root + "/" + rel);
+            if (data == null) {
+                error = "cannot read APK asset '" + root + "/" + rel + "'";
+                return false;
+            }
+            if (!z.Add("assets/" + rel, data, ZipMethod.Store, 4)) {
+                error = z.Error;
+                return false;
+            }
+            for (int c = 0; c < rel.Length; c = c + 1) {
+                hash = hash ^ (ulong)((int)rel[c] & 255);
+                hash = hash * 1099511628211UL;
+            }
+            hash = hash ^ (ulong)data.Length;
+            hash = hash * 1099511628211UL;
+            total = total + (long)data.Length;
+            lst.AddString(rel);
+            lst.AddByte(10);
+        }
+        string stamp = Convert.ToString(rels.Count) + ":" + Convert.ToString(total) + ":" + ApkBuilder.Hex16(hash) + "\n";
+        if (!z.Add("assets/.zan_apk_assets.lst", lst.ToArray(), ZipMethod.Store, 4) ||
+            !z.Add("assets/.zan_apk_stamp", ByteBuf.FromString(stamp), ZipMethod.Store, 4)) {
+            error = z.Error;
+            return false;
+        }
+        return true;
+    }
+
+    public static string Hex16(ulong v) {
+        byte[] b = new byte[8];
+        for (int i = 0; i < 8; i = i + 1) { b[i] = (byte)((v >> (56 - i * 8)) & 255UL); }
+        return ByteBuf.Hex(b);
+    }
+
+    /// <summary>File bytes, or null when the file is missing (an empty existing file reads as empty).</summary>
+    public static byte[] ReadRequired(string path) {
+        if (path == null || path.Length == 0 || !File.Exists(path)) { return null; }
+        return File.ReadAllBytes(path);
+    }
+}

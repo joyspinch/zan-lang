@@ -1,0 +1,159 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Compiler.Packaging;
+
+/// <summary>How a zip entry's payload is stored.</summary>
+public enum ZipMethod {
+    Store,
+    Deflate,
+    /// <summary>DEFLATE when it comes out smaller than the input, otherwise STORE.</summary>
+    Auto
+}
+
+/// <summary>Central-directory record of one written entry.</summary>
+public class ZipEntryRecord {
+    public string Name;
+    public int Offset;
+    public uint Crc;
+    public int CompressedSize;
+    public int Size;
+    public int Method;
+    public uint UnixMode;
+}
+
+/// <summary>
+/// In-memory zip writer for APK/IPA packages: STORE and DEFLATE entries, per-entry payload
+/// alignment (STORE only, padded through an Android 0xD935 alignment extra field the way
+/// zipalign/apksigner do, so no gap bytes sit between entries), optional Unix modes in the
+/// external attributes (IPA executables), fixed 1980-01-01 timestamps so output is
+/// reproducible. No zip64: an archive is capped at 4 GiB / 65535 entries.
+/// </summary>
+public class ZipWriter {
+    public ByteBuf Out;
+    public List<ZipEntryRecord> Entries;
+    /// <summary>"version made by" for the central directory: 20 (APK, like Stage0) or 0x0314 (Unix, IPA).</summary>
+    public int VersionMadeBy;
+    /// <summary>Match-search depth for DEFLATE entries.</summary>
+    public int DeflateChain;
+    public string Error;
+
+    public ZipWriter(int versionMadeBy) {
+        this.Out = new ByteBuf(1 << 16);
+        this.Entries = new List<ZipEntryRecord>();
+        this.VersionMadeBy = versionMadeBy;
+        this.DeflateChain = 48;
+        this.Error = "";
+    }
+
+    public bool Add(string name, byte[] data, ZipMethod method, int align) {
+        return this.Add(name, data, data != null ? data.Length : 0, method, align, 0U);
+    }
+
+    public bool Add(string name, byte[] data, int count, ZipMethod method, int align, uint unixMode) {
+        if (this.Entries.Count >= 65535) {
+            this.Error = "zip: too many entries (max 65535)";
+            return false;
+        }
+        if (data == null) { data = new byte[0]; count = 0; }
+        ZipEntryRecord e = new ZipEntryRecord();
+        e.Name = name;
+        e.Size = count;
+        e.Crc = Crc32.Compute(data, 0, count);
+        e.UnixMode = unixMode;
+
+        byte[] payload = data;
+        int payloadLen = count;
+        e.Method = 0;
+        if (method != ZipMethod.Store) {
+            byte[] packed = DeflateEncoder.Compress(data, count, this.DeflateChain);
+            if (method == ZipMethod.Deflate || packed.Length < count) {
+                payload = packed;
+                payloadLen = packed.Length;
+                e.Method = 8;
+            }
+        }
+        e.CompressedSize = payloadLen;
+
+        int nameLen = name.Length;
+        int extraLen = 0;
+        if (e.Method == 0 && align > 1) {
+            // Payload starts at offset + 30 + nameLen + extraLen; the 0xD935 extra holds
+            // u16 id, u16 size, u16 alignment, then zero padding (minimum 6 bytes).
+            int dataStart = this.Out.Length + 30 + nameLen + 6;
+            int pad = (align - (dataStart % align)) % align;
+            extraLen = 6 + pad;
+        }
+        long end = (long)this.Out.Length + 30L + (long)nameLen + (long)extraLen + (long)payloadLen;
+        if (end > 0x7FFFFFF0L) {
+            this.Error = "zip: archive exceeds 2 GiB (zip64 is not supported)";
+            return false;
+        }
+
+        e.Offset = this.Out.Length;
+        ByteBuf o = this.Out;
+        o.AddU32(0x04034B50U);
+        o.AddU16(20);
+        o.AddU16(0);
+        o.AddU16(e.Method);
+        o.AddU16(0);
+        o.AddU16(0x21);
+        o.AddU32(e.Crc);
+        o.AddU32((uint)payloadLen);
+        o.AddU32((uint)count);
+        o.AddU16(nameLen);
+        o.AddU16(extraLen);
+        o.AddString(name);
+        if (extraLen > 0) {
+            o.AddU16(0xD935);
+            o.AddU16(extraLen - 4);
+            o.AddU16(align);
+            o.AddZeros(extraLen - 6);
+        }
+        o.AddRange(payload, 0, payloadLen);
+        this.Entries.Add(e);
+        return true;
+    }
+
+    /// <summary>Appends the central directory and EOCD; returns the whole archive.</summary>
+    public byte[] Finish() {
+        ByteBuf o = this.Out;
+        int cen = o.Length;
+        for (int i = 0; i < this.Entries.Count; i = i + 1) {
+            ZipEntryRecord e = this.Entries[i];
+            o.AddU32(0x02014B50U);
+            o.AddU16(this.VersionMadeBy);
+            o.AddU16(20);
+            o.AddU16(0);
+            o.AddU16(e.Method);
+            o.AddU16(0);
+            o.AddU16(0x21);
+            o.AddU32(e.Crc);
+            o.AddU32((uint)e.CompressedSize);
+            o.AddU32((uint)e.Size);
+            o.AddU16(e.Name.Length);
+            o.AddU16(0);
+            o.AddU16(0);
+            o.AddU16(0);
+            o.AddU16(0);
+            o.AddU32(e.UnixMode << 16);
+            o.AddU32((uint)e.Offset);
+            o.AddString(e.Name);
+        }
+        int cenSize = o.Length - cen;
+        o.AddU32(0x06054B50U);
+        o.AddU16(0);
+        o.AddU16(0);
+        o.AddU16(this.Entries.Count);
+        o.AddU16(this.Entries.Count);
+        o.AddU32((uint)cenSize);
+        o.AddU32((uint)cen);
+        o.AddU16(0);
+        return o.ToArray();
+    }
+
+    /// <summary>Offset of the central directory inside a finished archive (from its EOCD).</summary>
+    public static int CentralDirOffset(byte[] zip) {
+        return (int)ByteBuf.ReadU32(zip, zip.Length - 22 + 16);
+    }
+}

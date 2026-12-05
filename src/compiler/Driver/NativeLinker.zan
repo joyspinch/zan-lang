@@ -166,12 +166,132 @@ public class NativeLinker {
             }
         }
 
+        // Android shared libraries (APK libmain.so) and executables: bundled bionic subset
+        // (toolchain/android-*) driven through ld.lld, like Stage0.
+        if (effTarget.Os == TargetOs.Android && (emitKind == "dll" || emitKind == "exe") && !RuntimeLocator.IsHostTarget(effTarget) && opts.Linker != "clang") {
+            return NativeLinker.LinkAndroid(inputObjs, opts, outputPath, effTarget, emitKind, mir, driverPlan, extraSysLibs, out error);
+        }
+
         bool directLld = opts.Linker == "lld" ||
             (opts.Linker == "auto" && effTarget.IsWasm && (opts.Sysroot == null || opts.Sysroot.Length == 0));
         if (directLld) {
             return NativeLinker.LinkDirectLld(inputObjs, opts, outputPath, effTarget, emitKind, driverPlan, extraSysLibs, out error);
         }
         return NativeLinker.LinkViaClang(inputObjs, opts, outputPath, effTarget, emitKind, driverPlan, extraSysLibs, out error);
+    }
+
+    /// <summary>
+    /// Stage0's Android links against the bundled bionic subset (toolchain/android-*) with ld.lld.
+    /// Shared library (linker_host.c): -shared with crtbegin_so/crtend_so, the platform libraries
+    /// a NativeActivity app uses, and the NDK android_native_app_glue.o
+    /// (ANativeActivity_onCreate -> android_main) whenever an APK is built or the program exports
+    /// android_main. Executable (linker_cross.c): a dynamic PIE (crtbegin_dynamic.o, linker64)
+    /// when anything links a native library, otherwise a static executable (crtbegin_static.o,
+    /// libc.a/libm.a/libdl.a).
+    /// </summary>
+    private static bool LinkAndroid(
+        List<string> objs,
+        CompileOptions opts,
+        string outputPath,
+        TargetSpec target,
+        string emitKind,
+        MirModule mir,
+        NativeDriverLinker driverPlan,
+        List<string> extraSysLibs,
+        out string error
+    ) {
+        error = "";
+        bool shared = emitKind == "dll";
+        string sys = RuntimeLocator.FindAndroidSysroot(target);
+        string sub = target.Arch == TargetArch.Arm64 ? "android-arm64" : "android-x64";
+        bool needsGlue = shared && (opts.EmitApkPath.Length > 0 || NativeLinker.DefinesExport(mir, "android_main"));
+        string glue = sys + "/android_native_app_glue.o";
+        if (sys.Length == 0 || (needsGlue && !File.Exists(glue))) {
+            error = "bundled " + sub + " sysroot subset not found (libc.so" + (needsGlue ? " + android_native_app_glue.o" : "") +
+                "); reinstall zan or rebuild with toolchain/" + sub + " present";
+            return false;
+        }
+        // bionic folds pthread/m/dl/rt/log into the explicit platform libraries below; the C++
+        // ABI (native-exception interop) comes from the bundled libc++abi.a.
+        HashSet<string> addedLibs = new HashSet<string>();
+        addedLibs.Add("pthread");
+        addedLibs.Add("m");
+        addedLibs.Add("dl");
+        addedLibs.Add("c");
+        addedLibs.Add("rt");
+        addedLibs.Add("log");
+        addedLibs.Add("stdc++");
+        addedLibs.Add("c++");
+        List<string> libArgs = new List<string>();
+        NativeLinker.AppendDriverAndUserPosixLibs(libArgs, addedLibs, driverPlan, extraSysLibs, opts);
+        bool dynamic = shared || libArgs.Count > 0 || (driverPlan != null && driverPlan.HasStaticDriverArchives);
+
+        string driver = NativeLinker.FindTool("ld.lld", opts.ClangPath);
+        List<string> args = new List<string>();
+        if (shared) {
+            args.Add("-shared");
+            args.Add("--no-undefined");
+        } else {
+            args.Add(dynamic ? "-pie" : "-static");
+            args.Add("-z");
+            args.Add("relro");
+            args.Add("-z");
+            args.Add("now");
+            args.Add("-z");
+            args.Add("noexecstack");
+            if (dynamic) {
+                args.Add(target.Arch == TargetArch.Arm64 || target.Arch == TargetArch.X64 ? "--dynamic-linker=/system/bin/linker64" : "--dynamic-linker=/system/bin/linker");
+            }
+        }
+        args.Add("--eh-frame-hdr");
+        args.Add("--gc-sections");
+        if (opts.Publish || opts.Strip) {
+            args.Add("-s");
+            args.Add("--icf=all");
+            args.Add("-O2");
+        }
+        if (driverPlan != null && driverPlan.HasStaticDriverArchives) { args.Add("--allow-multiple-definition"); }
+        args.Add("-o");
+        args.Add(outputPath);
+        string crtBegin = shared ? "crtbegin_so.o" : (dynamic ? "crtbegin_dynamic.o" : "crtbegin_static.o");
+        if (File.Exists(sys + "/" + crtBegin)) { args.Add(sys + "/" + crtBegin); }
+        for (int i = 0; i < objs.Count; i = i + 1) { args.Add(objs[i]); }
+        if (needsGlue) { args.Add(glue); }
+        HashSet<string> seenDirs = new HashSet<string>();
+        for (int i = 0; i < opts.LibSearchDirs.Count; i = i + 1) { NativeLinker.AppendLibDir(args, seenDirs, opts.LibSearchDirs[i], "-L"); }
+        if (driverPlan != null) {
+            for (int i = 0; i < driverPlan.LinkLibDirs.Count; i = i + 1) { NativeLinker.AppendLibDir(args, seenDirs, driverPlan.LinkLibDirs[i], "-L"); }
+        }
+        NativeLinker.AppendLibDir(args, seenDirs, sys, "-L");
+        if (dynamic) {
+            for (int i = 0; i < libArgs.Count; i = i + 1) { args.Add(libArgs[i]); }
+            string[] sysLibs = new string[] { "libc.so", "libm.so", "liblog.so", "libdl.so", "libandroid.so", "libEGL.so",
+                "libGLESv2.so", "libaaudio.so", "libc++abi.a", "libunwind.a", "libclang_rt.builtins.a" };
+            for (int i = 0; i < sysLibs.Length; i = i + 1) { args.Add(sys + "/" + sysLibs[i]); }
+        } else {
+            args.Add("--start-group");
+            args.Add(sys + "/libc.a");
+            args.Add(sys + "/libm.a");
+            args.Add(sys + "/libc++abi.a");
+            args.Add(sys + "/libunwind.a");
+            args.Add("--end-group");
+            args.Add(sys + "/libdl.a");
+            args.Add(sys + "/libclang_rt.builtins.a");
+        }
+        string crtEnd = shared ? "crtend_so.o" : "crtend_android.o";
+        if (File.Exists(sys + "/" + crtEnd)) { args.Add(sys + "/" + crtEnd); }
+        return NativeLinker.InvokeDriver(driver, args, opts.Verbose && !opts.IsStructuredDiag(), out error);
+    }
+
+    /// <summary>True when the program defines (not imports) an exported native symbol <paramref name="symbol"/>.</summary>
+    private static bool DefinesExport(MirModule mir, string symbol) {
+        if (mir == null || mir.Funcs == null || mir.Interner == null) { return false; }
+        for (int i = 0; i < mir.Funcs.Count; i = i + 1) {
+            MirFunc fn = mir.Funcs[i];
+            if (fn == null || fn.IsExtern || fn.IsPruned || fn.Blocks.Count == 0 || fn.ExternSymbolId <= 0) { continue; }
+            if (mir.Interner.Get(fn.ExternSymbolId) == symbol) { return true; }
+        }
+        return false;
     }
 
     private static bool ArchiveStaticLib(string objPath, CompileOptions opts, string outputPath, out string error) {

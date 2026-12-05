@@ -39,6 +39,17 @@ public class CompilerPipeline {
         if (opts.TargetCpu != null && opts.TargetCpu.Length > 0) {
             target = target.WithCpu(opts.TargetCpu);
         }
+        bool mobilePackage = MobilePostLink.Wanted(opts);
+        if (mobilePackage) {
+            string mobileErr = "";
+            if (!MobilePostLink.Validate(opts, target, out mobileErr)) {
+                DiagEngine mobileDiag = new DiagEngine();
+                mobileDiag.Error("D0005", mobileErr, SourceSpan.Invalid());
+                metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
+                DiagnosticRenderer.Render(mobileDiag, null, opts.DiagFormat, false, target, metrics);
+                return CompileResult.Fail(1, 1, 0, metrics);
+            }
+        }
 
         bool quietStdout = opts.Quiet || opts.IsStructuredDiag() || opts.EmitApiJsonPath == "-";
         bool logVerbose = opts.Verbose && !quietStdout;
@@ -131,7 +142,21 @@ public class CompilerPipeline {
 
         // 2a. Execute package-declared compile-time source generators before Binder.CollectAll.
         List<PackageGeneratorEntry> pkgGenerators = PackageDiscovery.DiscoverActiveGenerators(sourceFiles, searchRoots);
-        if (pkgGenerators.Count > 0) {
+        // --gen-meta: the parsed declarations are the whole product (zan-mvc's metadata pass).
+        if (opts.GenMetaPath.Length > 0) {
+            string metaJson = PackageGeneratorRunner.ExportDeclarationsJson(
+                arena, interner, sourceMap, unitRoots, pkgGenerators, PackageDiscovery.FindStdlibDir()
+            );
+            File.WriteAllText(opts.GenMetaPath, metaJson);
+            metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
+            if (!File.Exists(opts.GenMetaPath)) {
+                diag.Error("D0010", "cannot write metadata '" + opts.GenMetaPath + "'", SourceSpan.Invalid());
+                DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, false, target, metrics);
+                return CompileResult.Fail(1, diag.ErrorCount(), diag.WarningCount(), metrics);
+            }
+            return CompileResult.Ok("", "", "", MirOptStats.Zero(), diag.WarningCount(), metrics);
+        }
+        if (pkgGenerators.Count > 0 && !opts.NoPkgGen) {
             PackageGeneratorRunner.RunAll(
                 pkgGenerators,
                 arena,
@@ -454,7 +479,9 @@ public class CompilerPipeline {
         for (int si = 0; si < shardObjs.Count; si = si + 1) {
             opts.LinkObjects.Add(shardObjs[si]);
         }
-        bool linkOk = NativeLinker.Link(objPath, opts, outPath, target, mir, driverPlan, out linkErr);
+        // Mobile packages link the native binary to a staging path and package it afterwards.
+        string linkOut = mobilePackage ? MobilePostLink.LinkedPath(opts) : outPath;
+        bool linkOk = NativeLinker.Link(objPath, opts, linkOut, target, mir, driverPlan, out linkErr);
         metrics.LinkMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
         while (opts.LinkObjects.Count > linkObjBase) {
             opts.LinkObjects.RemoveAt(opts.LinkObjects.Count - 1);
@@ -474,7 +501,17 @@ public class CompilerPipeline {
             return CompileResult.Fail(1, diag.ErrorCount(), diag.WarningCount(), metrics);
         }
 
-        if (emitKind != "lib" && driverPlan != null) {
+        if (mobilePackage) {
+            // Driver libraries travel inside the package instead of next to the output.
+            string pkgErr = "";
+            if (!MobilePostLink.Run(opts, target, linkOut, entryFiles.Count > 0 ? entryFiles[0] : "", driverPlan, quietStdout, out pkgErr)) {
+                metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
+                diag.Error("K0002", pkgErr, SourceSpan.Invalid());
+                DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, false, target, metrics);
+                return CompileResult.Fail(1, diag.ErrorCount(), diag.WarningCount(), metrics);
+            }
+            outPath = opts.EmitApkPath.Length > 0 ? opts.EmitApkPath : opts.EmitIpaPath;
+        } else if (emitKind != "lib" && driverPlan != null) {
             driverPlan.BundleSharedDrivers(outPath, mir, sourceFiles, opts, target);
         }
 
@@ -497,9 +534,16 @@ public class CompilerPipeline {
     // prebuilt pure-Zan runtime objects, so a wasm executable always compiles the runtime in.
     private static bool WantsRuntimeFromSource(CompileOptions opts, TargetSpec target) {
         if (opts.CheckOnly || opts.CompileOnly) { return false; }
-        if (!opts.RuntimeFromSource && !target.IsWasm) { return false; }
         if (opts.RuntimeObjPath != null && opts.RuntimeObjPath.Length > 0) { return false; }
         string kind = (opts.EmitKind != null && opts.EmitKind.Length > 0) ? opts.EmitKind : "exe";
+        // Mobile packages (APK libmain.so / IPA executable) and Android programs are whole
+        // programs: when no prebuilt core runtime exists for the cross target (toolchain/android-*,
+        // ios/arm64 ship none for zanc2), the runtime is compiled in like wasm32.
+        if ((MobilePostLink.Wanted(opts) || target.Os == TargetOs.Android) && (kind == "exe" || kind == "dll") &&
+            RuntimeLocator.FindCoreRuntimeObj("", target).Length == 0) {
+            return true;
+        }
+        if (!opts.RuntimeFromSource && !target.IsWasm) { return false; }
         return kind == "exe";
     }
 

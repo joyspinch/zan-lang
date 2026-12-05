@@ -1,0 +1,395 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Compiler.Base;
+using Zan.Compiler.Packaging;
+
+namespace Zan.Compiler.Driver;
+
+/// <summary>
+/// --emit-apk / --emit-ipa post-link step (Stage0 src/packaging/mobile_postlink.c parity):
+/// resolves package/label/bundle defaults, zan.proj android* keys, driver libraries, icon and
+/// assets, then builds the package with the pure-Zan writers in Zan.Compiler.Packaging and
+/// signs APKs natively (APK Signature Scheme v2, ECDSA P-256 debug key). Only an explicit
+/// ZAN_ANDROID_KEYSTORE (a JKS/PKCS#12 keystore) still goes through Java apksigner.
+/// </summary>
+public class MobilePostLink {
+    public static bool Wanted(CompileOptions opts) {
+        return opts.EmitApkPath.Length > 0 || opts.EmitIpaPath.Length > 0;
+    }
+
+    /// <summary>Target checks done before compiling; false with <paramref name="error"/> set on mismatch.</summary>
+    public static bool Validate(CompileOptions opts, TargetSpec target, out string error) {
+        error = "";
+        if (opts.EmitApkPath.Length > 0 && opts.EmitIpaPath.Length > 0) {
+            error = "--emit-apk and --emit-ipa cannot be combined";
+            return false;
+        }
+        if (opts.EmitApkPath.Length > 0 && target.Os != TargetOs.Android) {
+            error = "--emit-apk requires --target android-x64 or android-arm64";
+            return false;
+        }
+        if (opts.EmitIpaPath.Length > 0 && target.Os != TargetOs.IOS) {
+            error = "--emit-ipa requires --target ios-arm64";
+            return false;
+        }
+        if (opts.EmitIpaPath.Length > 0 && opts.EmitKind != "exe") {
+            error = "--emit-ipa packages an executable; drop --emit/--emit-lib";
+            return false;
+        }
+        return true;
+    }
+
+    /// <summary>Where the linker writes the native binary before packaging (removed afterwards).</summary>
+    public static string LinkedPath(CompileOptions opts) {
+        string pkg = opts.EmitApkPath.Length > 0 ? opts.EmitApkPath : opts.EmitIpaPath;
+        return pkg + (opts.EmitApkPath.Length > 0 ? ".libmain.so" : ".bin");
+    }
+
+    /// <summary>
+    /// Packages <paramref name="linkedPath"/> into the requested APK/IPA, then deletes it.
+    /// <paramref name="entryFile"/> is the first user input (defaults for names and assets).
+    /// </summary>
+    public static bool Run(
+        CompileOptions opts,
+        TargetSpec target,
+        string linkedPath,
+        string entryFile,
+        NativeDriverLinker driverPlan,
+        bool quiet,
+        out string error
+    ) {
+        error = "";
+        bool ok = opts.EmitApkPath.Length > 0
+            ? MobilePostLink.BuildApk(opts, target, linkedPath, entryFile, driverPlan, quiet, out error)
+            : MobilePostLink.BuildIpa(opts, linkedPath, entryFile, quiet, out error);
+        if (File.Exists(linkedPath)) { File.Delete(linkedPath); }
+        return ok;
+    }
+
+    private static string StripZan(string name) {
+        return name.EndsWith(".zan") ? name.Substring(0, name.Length - 4) : name;
+    }
+
+    /// <summary>"dev.zan." + entry base name, characters outside [A-Za-z0-9_.] mapped to '_' (Stage0).</summary>
+    public static string DefaultPackage(string entryFile) {
+        string raw = "dev.zan." + MobilePostLink.StripZan(PkgFile.BaseName(entryFile));
+        ByteBuf b = new ByteBuf(raw.Length);
+        for (int i = 0; i < raw.Length; i = i + 1) {
+            int c = (int)raw[i] & 255;
+            bool keep = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 46;
+            b.AddByte(keep ? c : 95);
+        }
+        return MobilePostLink.Ascii(b);
+    }
+
+    private static string Ascii(ByteBuf b) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < b.Length; i = i + 1) { sb.Append((char)b.Data[i]); }
+        return sb.ToString();
+    }
+
+    public static string NormalizePermission(string p) {
+        string t = p.Trim();
+        return t.StartsWith("android.permission.") ? t : ("android.permission." + t);
+    }
+
+    private static Dictionary<string, string> ProjectKeys(CompileOptions opts, string entryFile) {
+        Dictionary<string, string> kv = new Dictionary<string, string>();
+        string root = opts.PackageProject.Length > 0 ? opts.PackageProject : PackageDiscovery.FindProjectRootForPath(entryFile);
+        if (root.Length == 0 || !File.Exists(root + "/zan.proj")) { return kv; }
+        string text = File.ReadAllText(root + "/zan.proj");
+        int start = 0;
+        for (int i = 0; i <= text.Length; i = i + 1) {
+            if (i < text.Length && ((int)text[i] & 255) != 10) { continue; }
+            string line = text.Substring(start, i - start);
+            start = i + 1;
+            int eq = line.IndexOf("=");
+            if (eq < 0) { continue; }
+            string key = line.Substring(0, eq).Trim();
+            if (key.Length > 0) { kv[key] = line.Substring(eq + 1, line.Length - eq - 1).Trim(); }
+        }
+        return kv;
+    }
+
+    private static string Key(Dictionary<string, string> kv, string key) {
+        return kv.ContainsKey(key) ? kv[key] : "";
+    }
+
+    private static bool ParseNonNegative(string s, out int v) {
+        v = 0;
+        if (s.Length == 0 || s.Length > 9) { return false; }
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = (int)s[i] & 255;
+            if (c < 48 || c > 57) { return false; }
+            v = v * 10 + (c - 48);
+        }
+        return true;
+    }
+
+    /// <summary>First existing directory among the compiler-relative and working-tree shell locations.</summary>
+    public static string FindApkShell() {
+        List<string> cands = new List<string>();
+        string env = Environment.GetEnvironmentVariable("ZAN_APK_SHELL");
+        if (env != null && env.Length > 0) { cands.Add(env); }
+        string exe = Environment.ProcessPath;
+        string exeDir = exe != null && exe.Length > 0 ? PkgFile.DirName(exe.Replace("\\", "/")) : "";
+        if (exeDir.Length > 0) {
+            cands.Add(exeDir + "/apk-shell");
+            cands.Add(exeDir + "/../toolchain/apk-shell");
+            cands.Add(exeDir + "/../../toolchain/apk-shell");
+        }
+        cands.Add("build/apk-shell");
+        cands.Add("toolchain/apk-shell");
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            if (File.Exists(cands[i] + "/AndroidManifest.xml.bin")) { return cands[i]; }
+        }
+        return "";
+    }
+
+    private static string FindDefaultIosIcon() {
+        string exe = Environment.ProcessPath;
+        string exeDir = exe != null && exe.Length > 0 ? PkgFile.DirName(exe.Replace("\\", "/")) : "";
+        List<string> cands = new List<string>();
+        if (exeDir.Length > 0) {
+            cands.Add(exeDir + "/zan_ios_icon.png");
+            cands.Add(exeDir + "/../assets/zan_ios_icon.png");
+            cands.Add(exeDir + "/../../assets/zan_ios_icon.png");
+            cands.Add(exeDir + "/../assets/zan.ico");
+            cands.Add(exeDir + "/../../assets/zan.ico");
+        }
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            if (File.Exists(cands[i])) { return cands[i]; }
+        }
+        return "";
+    }
+
+    /// <summary>Driver shared libraries named by the used drivers' .bundle manifests (lines containing ".so").</summary>
+    private static List<string> DriverLibraries(NativeDriverLinker plan) {
+        List<string> libs = new List<string>();
+        if (plan == null) { return libs; }
+        for (int d = 0; d < plan.SharedDriverNames.Count && d < plan.SharedDriverDirs.Count; d = d + 1) {
+            string dir = plan.SharedDriverDirs[d];
+            string manifest = dir + "/" + plan.SharedDriverNames[d] + ".bundle";
+            if (dir.Length == 0 || !File.Exists(manifest)) { continue; }
+            List<string> lines = File.ReadAllText(manifest).Split("\n");
+            for (int i = 0; i < lines.Count; i = i + 1) {
+                string line = lines[i].Trim();
+                if (line.IndexOf(".so") < 0) { continue; }
+                string path = dir + "/" + line;
+                if (!libs.Contains(path)) { libs.Add(path); }
+            }
+        }
+        return libs;
+    }
+
+    private static bool BuildApk(
+        CompileOptions opts,
+        TargetSpec target,
+        string linkedPath,
+        string entryFile,
+        NativeDriverLinker driverPlan,
+        bool quiet,
+        out string error
+    ) {
+        error = "";
+        Dictionary<string, string> proj = MobilePostLink.ProjectKeys(opts, entryFile);
+        ApkBuildOptions o = new ApkBuildOptions();
+        o.LibMainPath = linkedPath;
+        o.Abi = target.Arch == TargetArch.Arm64 ? "arm64-v8a" : "x86_64";
+        o.ShellDir = MobilePostLink.FindApkShell();
+        if (o.ShellDir.Length == 0) {
+            error = "APK shell (apk-shell/AndroidManifest.xml.bin) not found next to the compiler or under toolchain/";
+            return false;
+        }
+        string pkg = opts.ApkPackage.Length > 0 ? opts.ApkPackage : MobilePostLink.Key(proj, "androidPackage");
+        string label = opts.ApkLabel.Length > 0 ? opts.ApkLabel : MobilePostLink.Key(proj, "androidLabel");
+        if (pkg.Length == 0) { pkg = MobilePostLink.DefaultPackage(entryFile); }
+        if (label.Length == 0) { label = MobilePostLink.StripZan(PkgFile.BaseName(entryFile)); }
+        if (pkg.Length >= 256 || label.Length >= 256) {
+            error = (pkg.Length >= 256 ? "--apk-package" : "--apk-label") + " exceeds 255 bytes";
+            return false;
+        }
+        o.Manifest.Package = pkg;
+        o.Manifest.Label = label;
+        for (int i = 0; i < opts.AndroidPermissions.Count; i = i + 1) {
+            o.Manifest.Permissions.Add(MobilePostLink.NormalizePermission(opts.AndroidPermissions[i]));
+        }
+        string projPerms = MobilePostLink.Key(proj, "androidPermissions");
+        if (projPerms.Length > 0) {
+            List<string> parts = projPerms.Split(",");
+            for (int i = 0; i < parts.Count; i = i + 1) {
+                if (parts[i].Trim().Length > 0) { o.Manifest.Permissions.Add(MobilePostLink.NormalizePermission(parts[i])); }
+            }
+        }
+        if (!MobilePostLink.ApplyVersionKeys(proj, o.Manifest, out error)) { return false; }
+        o.ExtraLibs = MobilePostLink.DriverLibraries(driverPlan);
+        o.IconPath = opts.IconPath;
+        o.AssetsDir = opts.ApkAssetsDir;
+
+        if (!quiet) { Console.WriteLine("  packaging APK -> " + opts.EmitApkPath); }
+        byte[] zip = ApkBuilder.BuildUnsigned(o, out error);
+        if (zip == null) { return false; }
+        return MobilePostLink.SignAndPublish(zip, opts.EmitApkPath, o.ShellDir, quiet, out error);
+    }
+
+    /// <summary>zan.proj androidVersionCode / androidVersionName / androidMinSdk (zanc2 additions).</summary>
+    private static bool ApplyVersionKeys(Dictionary<string, string> proj, AxmlPatchOptions m, out string error) {
+        error = "";
+        string vc = MobilePostLink.Key(proj, "androidVersionCode");
+        string vn = MobilePostLink.Key(proj, "androidVersionName");
+        string ms = MobilePostLink.Key(proj, "androidMinSdk");
+        int v = 0;
+        if (vc.Length > 0) {
+            if (!MobilePostLink.ParseNonNegative(vc, out v) || v < 1) {
+                error = "zan.proj androidVersionCode must be a positive integer, got '" + vc + "'";
+                return false;
+            }
+            m.VersionCode = v;
+        }
+        if (vn.Length > 0) { m.VersionName = vn; }
+        if (ms.Length > 0) {
+            if (!MobilePostLink.ParseNonNegative(ms, out v) || v < 24) {
+                error = "zan.proj androidMinSdk must be an integer >= 24 (APK Signature Scheme v2 and the android24 ABI), got '" + ms + "'";
+                return false;
+            }
+            m.MinSdk = v;
+        }
+        return true;
+    }
+
+    private static bool SignAndPublish(byte[] zip, string apkPath, string shellDir, bool quiet, out string error) {
+        error = "";
+        string tmp = apkPath + ".tmp";
+        string ks = Environment.GetEnvironmentVariable("ZAN_ANDROID_KEYSTORE");
+        if (ks != null && ks.Length > 0) {
+            if (!PkgFile.WriteAllBytes(tmp, zip)) {
+                error = "cannot write '" + tmp + "'";
+                return false;
+            }
+            bool javaOk = MobilePostLink.SignWithApksigner(tmp, apkPath, ks, shellDir, out error);
+            if (!javaOk) {
+                PkgFile.Rename(tmp, apkPath + ".unsigned");
+                Console.ErrorWriteLine("  (unsigned package kept at " + apkPath + ".unsigned)");
+                return false;
+            }
+            File.Delete(tmp);
+            return true;
+        }
+
+        string keyPath = ApkSigner.DefaultKeyPath();
+        if (keyPath.Length == 0) {
+            error = "cannot place the debug signing key (set HOME or ZAN_ANDROID_SIGNING_KEY)";
+            return false;
+        }
+        bool existed = File.Exists(keyPath);
+        ApkSigningKey key = ApkSigner.LoadOrCreate(keyPath, out error);
+        if (key == null) {
+            PkgFile.WriteAllBytes(apkPath + ".unsigned", zip);
+            return false;
+        }
+        if (!existed && !quiet) { Console.WriteLine("  generated debug signing key -> " + keyPath); }
+        byte[] signedApk = ApkSigner.SignV2(zip, key, out error);
+        if (signedApk == null) {
+            PkgFile.WriteAllBytes(apkPath + ".unsigned", zip);
+            return false;
+        }
+        if (!PkgFile.WriteAllBytes(tmp, signedApk) || !PkgFile.Rename(tmp, apkPath)) {
+            File.Delete(tmp);
+            error = "cannot write '" + apkPath + "'";
+            return false;
+        }
+        return true;
+    }
+
+    /// <summary>Java fallback for a user keystore: java -jar apksigner.jar sign --ks ... (Stage0 command line).</summary>
+    private static bool SignWithApksigner(string unsignedApk, string apkPath, string ks, string shellDir, out string error) {
+        error = "";
+        string java = "";
+        string home = Environment.GetEnvironmentVariable("JAVA_HOME");
+        string exeSuffix = OperatingSystem.IsWindows() ? ".exe" : "";
+        if (home != null && home.Length > 0 && File.Exists(home + "/bin/java" + exeSuffix)) {
+            java = home + "/bin/java" + exeSuffix;
+        } else {
+            java = "java" + exeSuffix;
+        }
+        string signer = shellDir + "/apksigner.jar";
+        if (!File.Exists(signer)) {
+            error = "apksigner.jar not found in '" + shellDir + "' (needed for ZAN_ANDROID_KEYSTORE signing)";
+            return false;
+        }
+        string pass = Environment.GetEnvironmentVariable("ZAN_ANDROID_KEYSTORE_PASS");
+        if (pass == null || pass.Length == 0) { pass = "android"; }
+        List<string> args = new List<string>();
+        args.Add("-jar");
+        args.Add(signer);
+        args.Add("sign");
+        args.Add("--ks");
+        args.Add(ks);
+        args.Add("--ks-pass");
+        args.Add("pass:" + pass);
+        string alias = Environment.GetEnvironmentVariable("ZAN_ANDROID_KEY_ALIAS");
+        if (alias != null && alias.Length > 0) {
+            args.Add("--ks-key-alias");
+            args.Add(alias);
+        }
+        args.Add("--out");
+        args.Add(apkPath);
+        args.Add(unsignedApk);
+        int rc = Process.RunWithStandardStreams(java, args);
+        if (rc != 0) {
+            error = "APK signing failed (java -jar " + signer + " sign --ks " + ks + "; exit " + Convert.ToString(rc) + "). Unset ZAN_ANDROID_KEYSTORE to sign natively with the debug key.";
+            return false;
+        }
+        return true;
+    }
+
+    private static string DefaultIpaName(string ipaPath, string entryFile) {
+        string b = PkgFile.BaseName(ipaPath);
+        if (b.Length == 0 || b == "out.exe" || b == "main") { b = PkgFile.BaseName(entryFile); }
+        if (b.Length > 4 && (b.EndsWith(".ipa") || b.EndsWith(".exe") || b.EndsWith(".zan"))) {
+            b = b.Substring(0, b.Length - 4);
+        }
+        return b;
+    }
+
+    /// <summary>Stage0 find_ipa_assets: entry dir/assets, its parent's assets, then ./assets.</summary>
+    private static string FindIpaAssets(string entryFile) {
+        string dir = entryFile.Replace("\\", "/");
+        for (int level = 0; level < 2; level = level + 1) {
+            dir = PkgFile.DirName(dir);
+            if (dir.Length == 0) { break; }
+            if (Directory.Exists(dir + "/assets")) { return dir + "/assets"; }
+        }
+        return Directory.Exists("assets") ? "assets" : "";
+    }
+
+    private static bool BuildIpa(CompileOptions opts, string linkedPath, string entryFile, bool quiet, out string error) {
+        error = "";
+        IpaBuildOptions o = new IpaBuildOptions();
+        o.BinaryPath = linkedPath;
+        o.AppName = opts.IpaName.Length > 0 ? opts.IpaName : MobilePostLink.DefaultIpaName(opts.EmitIpaPath, entryFile);
+        o.BundleId = opts.IpaBundleId.Length > 0 ? opts.IpaBundleId : ("dev.zan." + o.AppName);
+        o.DisplayName = o.AppName;
+        o.Version = "1.0.0";
+        o.IconPath = opts.IconPath;
+        if (o.IconPath.Length == 0) {
+            string[] cands = new string[] { "assets/icon.png", "assets/icon.ico", "icon.png", "icon.ico" };
+            for (int i = 0; i < cands.Length; i = i + 1) {
+                if (File.Exists(cands[i])) { o.IconPath = cands[i]; break; }
+            }
+        }
+        o.DefaultIconPath = MobilePostLink.FindDefaultIosIcon();
+        o.AssetsDir = MobilePostLink.FindIpaAssets(entryFile);
+        if (!quiet) { Console.WriteLine("  packaging IPA -> " + opts.EmitIpaPath); }
+        byte[] ipa = IpaBuilder.Build(o, out error);
+        if (ipa == null) { return false; }
+        string tmp = opts.EmitIpaPath + ".tmp";
+        if (!PkgFile.WriteAllBytes(tmp, ipa) || !PkgFile.Rename(tmp, opts.EmitIpaPath)) {
+            File.Delete(tmp);
+            error = "failed to write complete IPA file to '" + opts.EmitIpaPath + "'";
+            return false;
+        }
+        return true;
+    }
+}

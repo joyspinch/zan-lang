@@ -3856,6 +3856,21 @@ add_test(NAME case_ptr_deref_field_place
 set_tests_properties(case_ptr_deref_field_place PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# zanc2 mobile packaging library (src/compiler/Packaging): CRC-32, SHA-256/HMAC, RFC 6979
+# P-256 vectors, DEFLATE round trip, zip alignment, binary AndroidManifest patch, unsigned
+# APK layout, APK Signature Scheme v2 block re-verify, Info.plist and ICO->PNG for IPA.
+add_test(NAME case_zanc2_mobile_packaging
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/packaging/zanc2_mobile_packaging.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/packaging/zanc2_mobile_packaging.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/zanc2_mobile_packaging${_exe_ext}
+    "-DEXTRA_FLAGS=${CMAKE_SOURCE_DIR}/src/compiler/Packaging/ApkBuilder.zan;${CMAKE_SOURCE_DIR}/src/compiler/Packaging/ApkSigner.zan;${CMAKE_SOURCE_DIR}/src/compiler/Packaging/AxmlPatcher.zan;${CMAKE_SOURCE_DIR}/src/compiler/Packaging/ByteBuf.zan;${CMAKE_SOURCE_DIR}/src/compiler/Packaging/Crc32.zan;${CMAKE_SOURCE_DIR}/src/compiler/Packaging/DeflateEncoder.zan;${CMAKE_SOURCE_DIR}/src/compiler/Packaging/Der.zan;${CMAKE_SOURCE_DIR}/src/compiler/Packaging/IpaBuilder.zan;${CMAKE_SOURCE_DIR}/src/compiler/Packaging/P256.zan;${CMAKE_SOURCE_DIR}/src/compiler/Packaging/PkgFile.zan;${CMAKE_SOURCE_DIR}/src/compiler/Packaging/Sha256.zan;${CMAKE_SOURCE_DIR}/src/compiler/Packaging/ZipWriter.zan;--embed;${CMAKE_SOURCE_DIR}/toolchain/apk-shell=shell"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_zanc2_mobile_packaging PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
 # --publish --runtime-from-source: the pure-Zan runtime (src/runtime) is compiled into the
 # program as one closed-world module (no prebuilt zanc2_zanrt_core / libzantimer / ...);
 # the program touches ARC, strings, arrays, EH, decimal, closures and the async scheduler.
@@ -3986,6 +4001,21 @@ add_test(NAME case_android_emutls
 set_tests_properties(case_android_emutls PROPERTIES TIMEOUT 300
   LABELS "full;standard")
 
+# Plain Android executables (no --emit-apk) link against the bundled bionic subset with
+# ld.lld: static without native imports, dynamic PIE (linker64) for a GUI program.
+find_program(ZAN_LLVM_READELF_EXECUTABLE NAMES llvm-readelf
+  HINTS "${LLVM_TOOLS_BINARY_DIR}" "$ENV{ZAN_LLVM_ROOT}/bin")
+if(ZAN_LLVM_READELF_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/toolchain/android-arm64/libc.so")
+  add_test(NAME case_android_exe_link
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+      -DREADELF=${ZAN_LLVM_READELF_EXECUTABLE}
+      -DSRC_DIR=${CMAKE_SOURCE_DIR}/tests/android
+      -DOUT_DIR=${CMAKE_BINARY_DIR}/test-out
+      -P ${CMAKE_SOURCE_DIR}/tests/run_android_exe_link.cmake)
+  set_tests_properties(case_android_exe_link PROPERTIES TIMEOUT 600
+    LABELS "full;standard")
+endif()
 
 # [Init]/[Fini] on ELF targets go straight into .init_array/.fini_array (lld never runs
 # .ctors and the cross/shared links carry no crtbegin); Apple keeps llvm.global_ctors.

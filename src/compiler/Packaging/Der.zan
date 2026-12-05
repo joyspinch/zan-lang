@@ -1,0 +1,183 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace Zan.Compiler.Packaging;
+
+/// <summary>Minimal DER encoder/decoder and Base64/PEM for the APK signing certificate and key file.</summary>
+public class Der {
+    public static byte[] Tlv(int tag, byte[] content) {
+        int n = content != null ? content.Length : 0;
+        ByteBuf b = new ByteBuf(n + 6);
+        b.AddByte(tag);
+        if (n < 128) {
+            b.AddByte(n);
+        } else if (n < 256) {
+            b.AddByte(0x81);
+            b.AddByte(n);
+        } else if (n < 65536) {
+            b.AddByte(0x82);
+            b.AddByte(n >> 8);
+            b.AddByte(n & 255);
+        } else {
+            b.AddByte(0x83);
+            b.AddByte(n >> 16);
+            b.AddByte((n >> 8) & 255);
+            b.AddByte(n & 255);
+        }
+        if (n > 0) { b.AddBytes(content); }
+        return b.ToArray();
+    }
+
+    public static byte[] Concat(List<byte[]> parts) {
+        ByteBuf b = new ByteBuf(256);
+        for (int i = 0; i < parts.Count; i = i + 1) { b.AddBytes(parts[i]); }
+        return b.ToArray();
+    }
+
+    public static byte[] Sequence(List<byte[]> parts) {
+        return Der.Tlv(0x30, Der.Concat(parts));
+    }
+
+    public static byte[] Set(List<byte[]> parts) {
+        return Der.Tlv(0x31, Der.Concat(parts));
+    }
+
+    /// <summary>INTEGER from an unsigned big-endian magnitude (leading zeros stripped, 0x00 added when the top bit is set).</summary>
+    public static byte[] UnsignedInteger(byte[] mag) {
+        int start = 0;
+        while (start < mag.Length - 1 && mag[start] == (byte)0) { start = start + 1; }
+        ByteBuf b = new ByteBuf(mag.Length + 1);
+        if (((int)mag[start] & 0x80) != 0) { b.AddByte(0); }
+        b.AddRange(mag, start, mag.Length - start);
+        return Der.Tlv(0x02, b.ToArray());
+    }
+
+    public static byte[] SmallInteger(int v) {
+        byte[] one = new byte[1];
+        one[0] = (byte)v;
+        return Der.Tlv(0x02, one);
+    }
+
+    public static byte[] Hex(string hex) {
+        return ByteBuf.FromHex(hex);
+    }
+
+    public static byte[] BitString(byte[] content) {
+        ByteBuf b = new ByteBuf(content.Length + 1);
+        b.AddByte(0);
+        b.AddBytes(content);
+        return Der.Tlv(0x03, b.ToArray());
+    }
+
+    public static byte[] Ascii(int tag, string s) {
+        return Der.Tlv(tag, ByteBuf.FromString(s));
+    }
+
+    /// <summary>Reads the TLV at <paramref name="off"/>: returns the content offset and sets tag/length; -1 when malformed.</summary>
+    public static int Read(byte[] d, int off, out int tag, out int length) {
+        tag = 0;
+        length = 0;
+        if (off + 2 > d.Length) { return -1; }
+        tag = (int)d[off];
+        int l = (int)d[off + 1];
+        int p = off + 2;
+        if ((l & 0x80) != 0) {
+            int nb = l & 0x7F;
+            if (nb < 1 || nb > 3 || p + nb > d.Length) { return -1; }
+            l = 0;
+            for (int i = 0; i < nb; i = i + 1) { l = (l << 8) | (int)d[p + i]; }
+            p = p + nb;
+        }
+        if (p + l > d.Length) { return -1; }
+        length = l;
+        return p;
+    }
+
+    public static string Base64(byte[] d) {
+        string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        ByteBuf o = new ByteBuf(d.Length * 4 / 3 + 4);
+        int i = 0;
+        while (i + 3 <= d.Length) {
+            int v = ((int)d[i] << 16) | ((int)d[i + 1] << 8) | (int)d[i + 2];
+            o.AddByte((int)alphabet[(v >> 18) & 63]);
+            o.AddByte((int)alphabet[(v >> 12) & 63]);
+            o.AddByte((int)alphabet[(v >> 6) & 63]);
+            o.AddByte((int)alphabet[v & 63]);
+            i = i + 3;
+        }
+        int rem = d.Length - i;
+        if (rem == 1) {
+            int v = (int)d[i] << 16;
+            o.AddByte((int)alphabet[(v >> 18) & 63]);
+            o.AddByte((int)alphabet[(v >> 12) & 63]);
+            o.AddByte(61);
+            o.AddByte(61);
+        } else if (rem == 2) {
+            int v = ((int)d[i] << 16) | ((int)d[i + 1] << 8);
+            o.AddByte((int)alphabet[(v >> 18) & 63]);
+            o.AddByte((int)alphabet[(v >> 12) & 63]);
+            o.AddByte((int)alphabet[(v >> 6) & 63]);
+            o.AddByte(61);
+        }
+        return Der.BytesToAscii(o);
+    }
+
+    public static byte[] FromBase64(string s) {
+        ByteBuf o = new ByteBuf(s.Length);
+        int acc = 0;
+        int bits = 0;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = (int)s[i] & 255;
+            int v = -1;
+            if (c >= 65 && c <= 90) { v = c - 65; }
+            else if (c >= 97 && c <= 122) { v = c - 71; }
+            else if (c >= 48 && c <= 57) { v = c + 4; }
+            else if (c == 43) { v = 62; }
+            else if (c == 47) { v = 63; }
+            if (v < 0) { continue; }
+            acc = (acc << 6) | v;
+            bits = bits + 6;
+            if (bits >= 8) {
+                bits = bits - 8;
+                o.AddByte((acc >> bits) & 255);
+                acc = acc & ((1 << bits) - 1);
+            }
+        }
+        return o.ToArray();
+    }
+
+    /// <summary>PEM armour with 64-column lines.</summary>
+    public static string Pem(string label, byte[] der) {
+        string b64 = Der.Base64(der);
+        StringBuilder sb = new StringBuilder();
+        sb.Append("-----BEGIN " + label + "-----\n");
+        int i = 0;
+        while (i < b64.Length) {
+            int n = b64.Length - i < 64 ? b64.Length - i : 64;
+            sb.Append(b64.Substring(i, n));
+            sb.Append("\n");
+            i = i + n;
+        }
+        sb.Append("-----END " + label + "-----\n");
+        return sb.ToString();
+    }
+
+    /// <summary>Body of the first PEM block with the given label; null when absent.</summary>
+    public static byte[] FromPem(string text, string label) {
+        string begin = "-----BEGIN " + label + "-----";
+        string end = "-----END " + label + "-----";
+        int b = text.IndexOf(begin);
+        if (b < 0) { return null; }
+        int start = b + begin.Length;
+        int e = text.IndexOf(end);
+        if (e < start) { return null; }
+        return Der.FromBase64(text.Substring(start, e - start));
+    }
+
+    private static string BytesToAscii(ByteBuf o) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < o.Length; i = i + 1) { sb.Append((char)o.Data[i]); }
+        return sb.ToString();
+    }
+}

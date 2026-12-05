@@ -1,0 +1,225 @@
+using System;
+
+namespace Zan.Compiler.Packaging;
+
+/// <summary>
+/// Raw DEFLATE (RFC 1951) encoder for zip entries: greedy LZ77 over a 32 KiB window with
+/// 3-byte hash chains, emitted as fixed-Huffman blocks. Output is a complete raw stream
+/// (no zlib header); callers keep the stored form when this does not come out smaller.
+/// </summary>
+public class DeflateEncoder {
+    private const int WindowSize = 32768;
+    private const int WindowMask = 32767;
+    private const int HashSize = 65536;
+    private const int MinMatch = 3;
+    private const int MaxMatch = 258;
+    private const int BlockSymbols = 65536;
+
+    static int[] litCode;
+    static int[] litBits;
+    static int[] distCode;
+    static int[] lenSym;
+    static int[] lenExtraBits;
+    static int[] lenBase;
+    static int[] distBase;
+    static int[] distExtraBits;
+
+    private ByteBuf output;
+    private uint bitBuf;
+    private int bitCount;
+    private bool lastFinal;
+
+    private DeflateEncoder(int capacity) {
+        this.output = new ByteBuf(capacity);
+        this.bitBuf = 0U;
+        this.bitCount = 0;
+        this.lastFinal = true;
+    }
+
+    private static int Reverse(int code, int len) {
+        int r = 0;
+        for (int i = 0; i < len; i = i + 1) {
+            r = (r << 1) | (code & 1);
+            code = code >> 1;
+        }
+        return r;
+    }
+
+    private static void Init() {
+        if (DeflateEncoder.litCode != null) { return; }
+        int[] lc = new int[288];
+        int[] lb = new int[288];
+        for (int v = 0; v < 288; v = v + 1) {
+            int code = 0;
+            int bits = 0;
+            if (v < 144) { code = 0x30 + v; bits = 8; }
+            else if (v < 256) { code = 0x190 + (v - 144); bits = 9; }
+            else if (v < 280) { code = v - 256; bits = 7; }
+            else { code = 0xC0 + (v - 280); bits = 8; }
+            lc[v] = DeflateEncoder.Reverse(code, bits);
+            lb[v] = bits;
+        }
+        int[] dc = new int[30];
+        for (int d = 0; d < 30; d = d + 1) { dc[d] = DeflateEncoder.Reverse(d, 5); }
+
+        int[] lbase = new int[] { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+            35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
+        int[] lextra = new int[] { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+            3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
+        int[] dbase = new int[] { 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+            257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 };
+        int[] dextra = new int[] { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+            7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
+        int[] ls = new int[MaxMatch + 1];
+        for (int s = 0; s < 29; s = s + 1) {
+            int hi = s == 28 ? 258 : (lbase[s + 1] - 1);
+            if (s == 27) { hi = 257; }
+            for (int len = lbase[s]; len <= hi; len = len + 1) { ls[len] = s; }
+        }
+        ls[258] = 28;
+
+        DeflateEncoder.lenBase = lbase;
+        DeflateEncoder.lenExtraBits = lextra;
+        DeflateEncoder.distBase = dbase;
+        DeflateEncoder.distExtraBits = dextra;
+        DeflateEncoder.lenSym = ls;
+        DeflateEncoder.distCode = dc;
+        DeflateEncoder.litBits = lb;
+        DeflateEncoder.litCode = lc;
+    }
+
+    private void PutBits(int value, int n) {
+        this.bitBuf = this.bitBuf | ((uint)value << this.bitCount);
+        this.bitCount = this.bitCount + n;
+        while (this.bitCount >= 8) {
+            this.output.AddByte((int)(this.bitBuf & 255U));
+            this.bitBuf = this.bitBuf >> 8;
+            this.bitCount = this.bitCount - 8;
+        }
+    }
+
+    private void FlushBits() {
+        if (this.bitCount > 0) {
+            this.output.AddByte((int)(this.bitBuf & 255U));
+        }
+        this.bitBuf = 0U;
+        this.bitCount = 0;
+    }
+
+    private void PutLiteral(int v) {
+        this.PutBits(DeflateEncoder.litCode[v], DeflateEncoder.litBits[v]);
+    }
+
+    private void PutMatch(int len, int dist) {
+        int s = DeflateEncoder.lenSym[len];
+        this.PutLiteral(257 + s);
+        int eb = DeflateEncoder.lenExtraBits[s];
+        if (eb > 0) { this.PutBits(len - DeflateEncoder.lenBase[s], eb); }
+        int d = DeflateEncoder.DistSymbol(dist);
+        this.PutBits(DeflateEncoder.distCode[d], 5);
+        int db = DeflateEncoder.distExtraBits[d];
+        if (db > 0) { this.PutBits(dist - DeflateEncoder.distBase[d], db); }
+    }
+
+    private static int DistSymbol(int dist) {
+        int[] b = DeflateEncoder.distBase;
+        int lo = 0;
+        int hi = 29;
+        while (lo < hi) {
+            int mid = (lo + hi + 1) >> 1;
+            if (b[mid] <= dist) { lo = mid; } else { hi = mid - 1; }
+        }
+        return lo;
+    }
+
+    /// <summary>Compresses data[0..count) into a raw DEFLATE stream; maxChain bounds the match search (0 = literals only).</summary>
+    public static byte[] Compress(byte[] data, int count, int maxChain) {
+        DeflateEncoder.Init();
+        DeflateEncoder enc = new DeflateEncoder(count / 2 + 64);
+        if (count <= 0) {
+            enc.PutBits(1, 1);
+            enc.PutBits(1, 2);
+            enc.PutLiteral(256);
+            enc.FlushBits();
+            return enc.output.ToArray();
+        }
+        int[] head = new int[HashSize];
+        int[] prev = new int[WindowSize];
+        for (int i = 0; i < HashSize; i = i + 1) { head[i] = -1; }
+
+        int pos = 0;
+        int symbols = 0;
+        enc.StartBlock(count);
+        while (pos < count) {
+            if (symbols >= BlockSymbols) {
+                enc.PutLiteral(256);
+                enc.StartBlock(count - pos);
+                symbols = 0;
+            }
+            int bestLen = 0;
+            int bestDist = 0;
+            if (pos + MinMatch <= count) {
+                int h = DeflateEncoder.Hash3(data, pos);
+                int cand = head[h];
+                int chain = maxChain;
+                int limit = pos - WindowSize;
+                int maxLen = count - pos;
+                if (maxLen > MaxMatch) { maxLen = MaxMatch; }
+                while (cand >= 0 && cand > limit && chain > 0) {
+                    if (data[cand + bestLen] == data[pos + bestLen] && data[cand] == data[pos]) {
+                        int l = 0;
+                        while (l < maxLen && data[cand + l] == data[pos + l]) { l = l + 1; }
+                        if (l > bestLen) {
+                            bestLen = l;
+                            bestDist = pos - cand;
+                            if (l >= maxLen) { break; }
+                        }
+                    }
+                    cand = prev[cand & WindowMask];
+                    chain = chain - 1;
+                }
+                prev[pos & WindowMask] = head[h];
+                head[h] = pos;
+            }
+            if (bestLen >= MinMatch) {
+                enc.PutMatch(bestLen, bestDist);
+                int end = pos + bestLen;
+                pos = pos + 1;
+                while (pos < end) {
+                    if (pos + MinMatch <= count) {
+                        int h2 = DeflateEncoder.Hash3(data, pos);
+                        prev[pos & WindowMask] = head[h2];
+                        head[h2] = pos;
+                    }
+                    pos = pos + 1;
+                }
+            } else {
+                enc.PutLiteral((int)data[pos]);
+                pos = pos + 1;
+            }
+            symbols = symbols + 1;
+        }
+        enc.PutLiteral(256);
+        if (!enc.lastFinal) {
+            // Matches finished the input inside a block opened as non-final: close the stream
+            // with an empty final block.
+            enc.PutBits(1, 1);
+            enc.PutBits(1, 2);
+            enc.PutLiteral(256);
+        }
+        enc.FlushBits();
+        return enc.output.ToArray();
+    }
+
+    private void StartBlock(int remaining) {
+        // Fixed-Huffman block header: BFINAL (last block only when the rest fits), BTYPE=01.
+        this.lastFinal = remaining <= BlockSymbols;
+        this.PutBits(this.lastFinal ? 1 : 0, 1);
+        this.PutBits(1, 2);
+    }
+
+    private static int Hash3(byte[] d, int p) {
+        uint v = ((uint)d[p] << 16) | ((uint)d[p + 1] << 8) | (uint)d[p + 2];
+        return (int)(((v * 0x9E3779B1U) >> 16) & (uint)(HashSize - 1));
+    }
+}
