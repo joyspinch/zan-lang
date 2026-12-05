@@ -43,6 +43,7 @@ public class GuiGlBatcher : IDisposable {
     public const int KindShadow = 11;
     public const int KindSurfaceFast = 12;
     public const int KindLayer = 13;
+    public const int KindMaskRestore = 14;
 
     private GuiGlContext context;
     private bool glReady;
@@ -74,6 +75,13 @@ public class GuiGlBatcher : IDisposable {
     // 为 true 时，本批四边形即使画在不透明目标上也走 shader-over（与 CPU 同一整数公式）。
     // 矢量图块要求两端逐位一致，固定管线混合按四舍五入、CPU 按截断，不能混用。
     public bool ForceShaderOver;
+    // 矢量图块共享图集：绑定纹理是它时，Flush 先把脏区上传。
+    public GuiGlTileAtlas TileAtlas;
+    // 调用方已逐像素证明新的强制 shader-over 四边形与本批所有 shader-over 四边形无共同
+    // 落墨像素时置位，跳过矩形重叠判定（本批若有固定功能四边形仍会先提交）。
+    public bool SkipOverOverlapCheck;
+    // 本批是否已有固定功能混合的四边形（需要 shader-over 的四边形入队前先提交它们）。
+    private bool hasNonOver;
     private float overX0;
     private float overY0;
     private float overX1;
@@ -149,6 +157,17 @@ public class GuiGlBatcher : IDisposable {
 
     public int MaxQuadsPerBatch {
         get { return this.maxQuadsPerBatch; }
+    }
+
+    // 本批已入队的 shader-over 四边形个数。
+    public int PendingOverCount {
+        get { return this.hasShaderOver ? this.overRectCount : 0; }
+    }
+
+    // 本批待画四边形的包围盒是否与 [x0, x1) × [y0, y1) 相交。
+    public bool PendingIntersects(int x0, int y0, int x1, int y1) {
+        if (!this.pendAny || this.floatCount == 0) { return false; }
+        return (float)x0 < this.pendX1 && (float)x1 > this.pendX0 && (float)y0 < this.pendY1 && (float)y1 > this.pendY0;
     }
 
     public int PendingQuadCount {
@@ -294,6 +313,7 @@ public class GuiGlBatcher : IDisposable {
             this.floatCount = 0;
             this.pendAny = false;
             this.hasShaderOver = false;
+            this.hasNonOver = false;
             this.boundTarget = null;
         } else if (this.floatCount > 0) {
             Flush();
@@ -373,7 +393,67 @@ public class GuiGlBatcher : IDisposable {
         if (this.floatCount + FloatsPerQuad > this.verts.Length) {
             Flush();
         }
-        // 待画四边形的包围盒：Flush 时报给目标的 GPU 脏区（回读只取这块）。
+        // shader-over 批次（着色器读目标快照、关混合）里每个四边形都按 over() 合成，快照只含
+        // 批次开始前的像素：
+        //   - 需要 shader-over 的四边形（半透明目标或 ForceShaderOver）遇到本批已有固定功能
+        //     四边形时先提交，让 shader-over 批次从干净的快照开始；
+        //   - 已进入 shader-over 的批次里，后续任何四边形都按 shader-over 记录并做重叠判定，
+        //     与本批已入队的有共同像素就先提交。
+        if (this.IsGlReady && this.mode == ModeBlend) {
+            GuiGlSurfaceTarget t = this.boundTarget;
+            if (t == null || t.SurfaceId != surface.Id) {
+                t = this.context.EnsureTarget(surface);
+                this.boundTarget = t;
+            }
+            if (t != null && kind != KindUnion) {
+                bool forced = !t.OpaqueDst || this.ForceShaderOver;
+                int qx0 = (int)Math.Floor((double)x0);
+                int qy0 = (int)Math.Floor((double)y0);
+                int qx1 = (int)Math.Ceiling((double)x1);
+                int qy1 = (int)Math.Ceiling((double)y1);
+                if (forced && this.hasNonOver) {
+                    Flush();
+                }
+                bool overQuad = forced || this.hasShaderOver;
+                if (overQuad && this.hasShaderOver && !(forced && this.SkipOverOverlapCheck) &&
+                    this.OverlapsPendingOver(qx0, qy0, qx1, qy1)) {
+                    Flush();
+                    overQuad = forced;
+                }
+                if (overQuad) {
+                    if (!this.hasShaderOver) { this.overRectCount = 0; }
+                    if (this.overRectCount < MaxOverRects) {
+                        int ro = this.overRectCount * 4;
+                        this.overRects[ro] = qx0;
+                        this.overRects[ro + 1] = qy0;
+                        this.overRects[ro + 2] = qx1;
+                        this.overRects[ro + 3] = qy1;
+                    }
+                    this.overRectCount = this.overRectCount + 1;
+                    if (!this.hasShaderOver) {
+                        this.hasShaderOver = true;
+                        this.overX0 = x0;
+                        this.overY0 = y0;
+                        this.overX1 = x1;
+                        this.overY1 = y1;
+                    } else {
+                        if (x0 < this.overX0) { this.overX0 = x0; }
+                        if (y0 < this.overY0) { this.overY0 = y0; }
+                        if (x1 > this.overX1) { this.overX1 = x1; }
+                        if (y1 > this.overY1) { this.overY1 = y1; }
+                    }
+                } else {
+                    this.hasNonOver = true;
+                }
+            }
+            if (t != null) {
+                t.MarkDirty((int)Math.Floor((double)x0), (int)Math.Floor((double)y0),
+                            (int)Math.Ceiling((double)x1), (int)Math.Ceiling((double)y1));
+            }
+        }
+
+        // 待画四边形的包围盒：Flush 时报给目标的 GPU 脏区（回读只取这块）。放在上面可能的
+        // 提前提交之后，免得本四边形被算进已提交的那批而漏报。
         if (this.pendAny) {
             if (x0 < this.pendX0) { this.pendX0 = x0; }
             if (y0 < this.pendY0) { this.pendY0 = y0; }
@@ -385,49 +465,6 @@ public class GuiGlBatcher : IDisposable {
             this.pendY0 = y0;
             this.pendX1 = x1;
             this.pendY1 = y1;
-        }
-
-        // Check straight-alpha shader-over requirement on translucent targets
-        if (this.IsGlReady && this.mode == ModeBlend) {
-            GuiGlSurfaceTarget t = this.boundTarget;
-            if (t == null || t.SurfaceId != surface.Id) {
-                t = this.context.EnsureTarget(surface);
-                this.boundTarget = t;
-            }
-            if (t != null && (!t.OpaqueDst || this.ForceShaderOver) && kind != KindUnion) {
-                int qx0 = (int)Math.Floor((double)x0);
-                int qy0 = (int)Math.Floor((double)y0);
-                int qx1 = (int)Math.Ceiling((double)x1);
-                int qy1 = (int)Math.Ceiling((double)y1);
-                if (this.hasShaderOver && this.OverlapsPendingOver(qx0, qy0, qx1, qy1)) {
-                    Flush();
-                }
-                if (!this.hasShaderOver) { this.overRectCount = 0; }
-                if (this.overRectCount < MaxOverRects) {
-                    int ro = this.overRectCount * 4;
-                    this.overRects[ro] = qx0;
-                    this.overRects[ro + 1] = qy0;
-                    this.overRects[ro + 2] = qx1;
-                    this.overRects[ro + 3] = qy1;
-                }
-                this.overRectCount = this.overRectCount + 1;
-                if (!this.hasShaderOver) {
-                    this.hasShaderOver = true;
-                    this.overX0 = x0;
-                    this.overY0 = y0;
-                    this.overX1 = x1;
-                    this.overY1 = y1;
-                } else {
-                    if (x0 < this.overX0) { this.overX0 = x0; }
-                    if (y0 < this.overY0) { this.overY0 = y0; }
-                    if (x1 > this.overX1) { this.overX1 = x1; }
-                    if (y1 > this.overY1) { this.overY1 = y1; }
-                }
-            }
-            if (t != null) {
-                t.MarkDirty((int)Math.Floor((double)x0), (int)Math.Floor((double)y0),
-                            (int)Math.Ceiling((double)x1), (int)Math.Ceiling((double)y1));
-            }
         }
 
         int baseOff = this.floatCount;
@@ -930,6 +967,49 @@ public class GuiGlBatcher : IDisposable {
         return true;
     }
 
+    // 图集里的矢量图块：(x, y, w, h) 目标矩形，(ox, oy) 图块在图集里的左上角；精确取texel、
+    // 强制 shader-over（调用方设 ForceShaderOver），与 CPU BlendOver 逐位一致。
+    public bool PushTileQuad(GuiSurface dst, int x, int y, int w, int h, int ox, int oy, int texH) {
+        float hw = (float)w * 0.5f;
+        float hh = (float)h * 0.5f;
+        int before = this.floatCount;
+        if (!this.PushLayerQuad(dst, (float)x, (float)y, (float)(x + w), (float)(y + h),
+                                (float)x + hw, (float)y + hh, hw, hh, w, h, texH,
+                                1.0f, true, 1.0f, 0.0f, 0.0f, 1.0f)) {
+            return false;
+        }
+        int off = this.floatCount - FloatsPerQuad;
+        this.verts[off + 22] = (float)ox;
+        this.verts[off + 23] = (float)oy;
+        return true;
+    }
+
+    // 路径裁剪出栈：绑定纹理上半 h 行是压栈时的像素、下半 h 行是遮罩；与当前目标快照按
+    // 遮罩在预乘空间整数插值（与 CpuGuiBackend.LerpPremul 同式）。需 ForceShaderOver。
+    public bool PushMaskRestoreQuad(GuiSurface dst, int x, int y, int w, int h) {
+        if (dst == null) { return false; }
+        float x0 = (float)x;
+        float y0 = (float)y;
+        float x1 = (float)(x + w);
+        float y1 = (float)(y + h);
+        float cx0 = 0.0f;
+        float cy0 = 0.0f;
+        float cx1 = 0.0f;
+        float cy1 = 0.0f;
+        int off = AllocQuadSlot(dst, KindMaskRestore, ref x0, ref y0, ref x1, ref y1,
+                                out cx0, out cy0, out cx1, out cy1);
+        if (off < 0) { return false; }
+        float[] v = this.verts;
+        v[off + 0] = x0; v[off + 1] = y0; v[off + 2] = x1; v[off + 3] = y1;
+        for (int i = 4; i < 30; i = i + 1) { v[off + i] = 0.0f; }
+        v[off + 10] = (float)x; v[off + 11] = (float)y;
+        v[off + 12] = (float)w; v[off + 13] = (float)h;
+        v[off + 14] = (float)KindMaskRestore;
+        v[off + 30] = cx0; v[off + 31] = cy0; v[off + 32] = cx1; v[off + 33] = cy1;
+        v[off + 34] = 1.0f; v[off + 35] = 0.0f; v[off + 36] = 0.0f; v[off + 37] = 1.0f;
+        return true;
+    }
+
     // ---- Flush staging buffer to GPU (or commit counters in offline mode) ----
 
     private bool pendAny;
@@ -944,6 +1024,7 @@ public class GuiGlBatcher : IDisposable {
             this.pendAny = false;
             this.floatCount = 0;
             this.hasShaderOver = false;
+            this.hasNonOver = false;
             return;
         }
         this.flushCount = this.flushCount + 1L;
@@ -952,6 +1033,7 @@ public class GuiGlBatcher : IDisposable {
         if (!this.IsGlReady || this.targetSurface == null) {
             this.floatCount = 0;
             this.hasShaderOver = false;
+            this.hasNonOver = false;
             return;
         }
 
@@ -964,6 +1046,7 @@ public class GuiGlBatcher : IDisposable {
         if (t == null) {
             this.floatCount = 0;
             this.hasShaderOver = false;
+            this.hasNonOver = false;
             return;
         }
 
@@ -1022,6 +1105,10 @@ public class GuiGlBatcher : IDisposable {
             this.stAtlasesBound = true;
         }
 
+        if (this.TileAtlas != null && this.boundTexture != 0U && this.boundTexture == this.TileAtlas.Texture) {
+            this.TileAtlas.UploadDirty();
+        }
+
         // Bind coverage / destination / bitmap texture units
         int wantStraightOver = 0;
         if (this.mode == ModeUnion) {
@@ -1063,6 +1150,7 @@ public class GuiGlBatcher : IDisposable {
         }
         this.floatCount = 0;
         this.hasShaderOver = false;
+            this.hasNonOver = false;
         this.pendAny = false;
     }
 

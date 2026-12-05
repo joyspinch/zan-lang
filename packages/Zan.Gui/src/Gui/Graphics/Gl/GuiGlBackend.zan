@@ -1255,8 +1255,21 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
     private int tileTexH;
     private uint[] tileUpload;
 
-    // 图块上传到一张复用的纹理（行倒序，与 FBO 的自下而上一致），再以 KindLayer 精确取texel 的
-    // 四边形强制走 shader-over 画上去：与 CPU 的 BlendOver 同一整数公式，两端逐位一致。
+    private GuiGlTileAtlas tileAtlas;
+    // 本批已入队图块的 (x, y, w, h, ox, oy)；batcher.FlushCount 变了就作废。
+    private int[] pendTiles = new int[6 * 128];
+    private int pendTileCount;
+    private long pendTileFlush = -1L;
+    private List<GuiSavedRegion> savedPool;
+    // 已还原但还原四边形可能仍在批次里的纹理：批次提交（FlushCount 变化）后才回到池子。
+    private List<GuiSavedRegion> savedRetired;
+    private long savedRetiredFlush = -1L;
+    private uint[] maskUpload;
+
+    // 矢量图块：摆进共享图集（GuiGlTileAtlas），以 KindLayer 精确取texel 的四边形强制走
+    // shader-over 入批——与 CPU 的 BlendOver 同一整数公式，两端逐位一致。连续的图块共用
+    // 一次上传、一次绘制；只有与本批已入队四边形相交时批次才提前提交（目标快照需要新像素）。
+    // 超过图集尺寸的大图块走单独上传的旧路径。
     public void BlendTile(GuiSurface surface, uint[] pixels, int x, int y, int w, int h) {
         if (surface == null || !surface.IsValid() || pixels == null || w <= 0 || h <= 0 || pixels.Length < w * h) { return; }
         int x0 = x > surface.ClipX0 ? x : surface.ClipX0;
@@ -1269,6 +1282,77 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
             this.cpuFallback.BlendTile(surface, pixels, x, y, w, h);
             return;
         }
+        if (w > GuiGlTileAtlas.Size || h > GuiGlTileAtlas.Size) {
+            this.BlendTileDirect(surface, pixels, x, y, w, h);
+            return;
+        }
+        if (this.tileAtlas == null) { this.tileAtlas = new GuiGlTileAtlas(); }
+        if (!this.tileAtlas.Ensure(this.context.IsGles) || !BeginGpuBatch(surface, GuiGlBatcher.ModeBlend)) {
+            SyncToCpu(surface);
+            this.cpuFallback.BlendTile(surface, pixels, x, y, w, h);
+            return;
+        }
+        this.batcher.TileAtlas = this.tileAtlas;
+        this.batcher.SetBoundTexture(this.tileAtlas.Texture);
+        if (this.batcher.PendingQuadCount == 0) { this.tileAtlas.Reset(); }
+        int ox = 0;
+        int oy = 0;
+        if (!this.tileAtlas.TryPlace(pixels, w, h, out ox, out oy)) {
+            this.batcher.Flush();
+            this.tileAtlas.Reset();
+            if (!this.tileAtlas.TryPlace(pixels, w, h, out ox, out oy)) { return; }
+        }
+        if (this.pendTileFlush != this.batcher.FlushCount) {
+            this.pendTileCount = 0;
+            this.pendTileFlush = this.batcher.FlushCount;
+        }
+        // 本批的 shader-over 四边形全是已记录的图块时，逐像素查真实重叠：包围盒相交但落墨
+        // 像素不相交的图块可以留在同一批（各像素仍只被一个图块写，结果与逐个提交相同）。
+        bool skip = this.pendTileCount > 0 && this.pendTileCount < 128 &&
+                    this.batcher.PendingOverCount == this.pendTileCount &&
+                    !this.TileInkOverlapsPending(pixels, x, y, w, h);
+        this.batcher.ForceShaderOver = true;
+        this.batcher.SkipOverOverlapCheck = skip;
+        bool pushed = this.batcher.PushTileQuad(surface, x, y, w, h, ox, oy, GuiGlTileAtlas.Size);
+        this.batcher.SkipOverOverlapCheck = false;
+        this.batcher.ForceShaderOver = false;
+        if (this.pendTileFlush != this.batcher.FlushCount) {
+            this.pendTileCount = 0;
+            this.pendTileFlush = this.batcher.FlushCount;
+        }
+        if (pushed && this.pendTileCount < 128) {
+            int o = this.pendTileCount * 6;
+            this.pendTiles[o] = x; this.pendTiles[o + 1] = y;
+            this.pendTiles[o + 2] = w; this.pendTiles[o + 3] = h;
+            this.pendTiles[o + 4] = ox; this.pendTiles[o + 5] = oy;
+            this.pendTileCount = this.pendTileCount + 1;
+        }
+    }
+
+    private bool TileInkOverlapsPending(uint[] pixels, int x, int y, int w, int h) {
+        for (int k = 0; k < this.pendTileCount; k = k + 1) {
+            int o = k * 6;
+            int px = this.pendTiles[o]; int py = this.pendTiles[o + 1];
+            int pw = this.pendTiles[o + 2]; int ph = this.pendTiles[o + 3];
+            int ix0 = x > px ? x : px;
+            int iy0 = y > py ? y : py;
+            int ix1 = x + w < px + pw ? x + w : px + pw;
+            int iy1 = y + h < py + ph ? y + h : py + ph;
+            if (ix1 <= ix0 || iy1 <= iy0) { continue; }
+            int pox = this.pendTiles[o + 4]; int poy = this.pendTiles[o + 5];
+            for (int yy = iy0; yy < iy1; yy = yy + 1) {
+                int row = (yy - y) * w - x;
+                for (int xx = ix0; xx < ix1; xx = xx + 1) {
+                    if ((pixels[row + xx] >> 24) != 0U && this.tileAtlas.AlphaAt(pox, poy, xx - px, yy - py) != 0U) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private void BlendTileDirect(GuiSurface surface, uint[] pixels, int x, int y, int w, int h) {
         this.batcher.Flush();
         if (!this.UploadTile(pixels, w, h) || !BeginGpuBatch(surface, GuiGlBatcher.ModeBlend)) {
             SyncToCpu(surface);
@@ -1291,20 +1375,126 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
         this.batcher.SetBoundTexture(0U);
     }
 
-    // 路径裁剪的保存/还原在 CPU 像素上做（两端同一份整数公式）：先回读到 CPU，
-    // 改写后由下一次 GPU 绘制按脏区瓦片上传。
-    public uint[] ReadRegion(GuiSurface surface, int x, int y, int w, int h) {
-        if (surface == null || !surface.IsValid()) { return null; }
-        this.batcher.Flush();
-        SyncToCpu(surface);
-        return this.cpuFallback.ReadRegion(surface, x, y, w, h);
+    // 路径裁剪压栈：把目标区域在显存里复制到一张池化纹理的上半部（BlitFramebuffer，不回读）。
+    public GuiSavedRegion SaveRegion(GuiSurface surface, int x, int y, int w, int h) {
+        if (surface == null || !surface.IsValid() || w <= 0 || h <= 0) { return null; }
+        bool inside = x >= 0 && y >= 0 && x + w <= surface.Width && y + h <= surface.Height;
+        if (!inside || !this.IsGpuActive || !this.context.MakeCurrent() || !GuiGlBindings.HasBlitFramebuffer ||
+            !BeginGpuBatch(surface, GuiGlBatcher.ModeBlend)) {
+            this.batcher.Flush();
+            SyncToCpu(surface);
+            return this.cpuFallback.SaveRegion(surface, x, y, w, h);
+        }
+        // 待画四边形碰不到这块区域时不必先提交：复制出的像素与提交后相同，而这些四边形
+        // （尤其需要目标快照的图块）可以继续与后面的绘制合批。
+        if (this.batcher.TargetSurface != surface || this.batcher.PendingIntersects(x, y, x + w, y + h)) {
+            this.batcher.Flush();
+        }
+        GuiGlSurfaceTarget t = this.context.EnsureTarget(surface);
+        GuiSavedRegion r = t != null ? this.AcquireSavedRegion(w, h * 2) : null;
+        if (r == null) {
+            SyncToCpu(surface);
+            return this.cpuFallback.SaveRegion(surface, x, y, w, h);
+        }
+        int gy0 = t.Height - (y + h);
+        GuiGlBindings.Disable(GuiGlBindings.GlScissorTest);
+        GuiGlBindings.BindFramebuffer(GuiGlBindings.GlReadFramebuffer, t.Fbo);
+        GuiGlBindings.BindFramebuffer(GuiGlBindings.GlDrawFramebuffer, r.Fbo);
+        GuiGlBindings.BlitFramebuffer(x, gy0, x + w, gy0 + h, 0, 0, w, h,
+                                      GuiGlBindings.GlColorBufferBit, (uint)GuiGlBindings.GlNearest);
+        this.batcher.InvalidateState();
+        return r;
     }
 
-    public void RestoreMasked(GuiSurface surface, uint[] saved, byte[] mask, int x, int y, int w, int h) {
-        if (surface == null || !surface.IsValid()) { return; }
-        this.batcher.Flush();
-        SyncToCpu(surface);
-        this.cpuFallback.RestoreMasked(surface, saved, mask, x, y, w, h);
+    // 路径裁剪出栈：遮罩传到同一纹理的下半部，再以 KindMaskRestore 四边形按遮罩把当前像素与
+    // 保存像素插值（着色器里用无符号整数复现 LerpPremul）。纹理先进退役表，批次提交后才可复用。
+    public void RestoreMasked(GuiSurface surface, GuiSavedRegion saved, byte[] mask, int x, int y, int w, int h) {
+        if (surface == null || !surface.IsValid() || saved == null || mask == null) { return; }
+        if (saved.Texture == 0U) {
+            this.batcher.Flush();
+            SyncToCpu(surface);
+            this.cpuFallback.RestoreMasked(surface, saved, mask, x, y, w, h);
+            return;
+        }
+        if (this.IsGpuActive && this.context.MakeCurrent() && BeginGpuBatch(surface, GuiGlBatcher.ModeBlend)) {
+            this.UploadMask(saved, mask, w, h);
+            this.batcher.SetBoundTexture(saved.Texture);
+            this.batcher.ForceShaderOver = true;
+            this.batcher.PushMaskRestoreQuad(surface, x, y, w, h);
+            this.batcher.ForceShaderOver = false;
+        }
+        this.RecycleRetired();
+        if (this.savedRetired == null) { this.savedRetired = new List<GuiSavedRegion>(); }
+        this.savedRetired.Add(saved);
+        this.savedRetiredFlush = this.batcher.FlushCount;
+    }
+
+    private void RecycleRetired() {
+        if (this.savedRetired == null || this.savedRetired.Count == 0 ||
+            this.savedRetiredFlush == this.batcher.FlushCount) { return; }
+        if (this.savedPool == null) { this.savedPool = new List<GuiSavedRegion>(); }
+        for (int i = 0; i < this.savedRetired.Count; i = i + 1) { this.savedPool.Add(this.savedRetired[i]); }
+        this.savedRetired.Clear();
+    }
+
+    private GuiSavedRegion AcquireSavedRegion(int w, int h) {
+        this.RecycleRetired();
+        if (this.savedPool != null) {
+            for (int i = this.savedPool.Count - 1; i >= 0; i = i - 1) {
+                GuiSavedRegion c = this.savedPool[i];
+                if (c.TexW >= w && c.TexH >= h) {
+                    this.savedPool.RemoveAt(i);
+                    return c;
+                }
+            }
+        }
+        int tw = (w + 63) & ~63;
+        int th = (h + 63) & ~63;
+        uint tex = GuiGlBindings.GenTexture();
+        if (tex == 0U) { return null; }
+        GuiGlBindings.ActiveTexture(GuiGlBindings.GlTexture2);
+        GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, tex);
+        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMinFilter, GuiGlBindings.GlNearest);
+        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMagFilter, GuiGlBindings.GlNearest);
+        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureWrapS, GuiGlBindings.GlClampToEdge);
+        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureWrapT, GuiGlBindings.GlClampToEdge);
+        uint fmt = this.context.IsGles ? GuiGlBindings.GlRgba : GuiGlBindings.GlBgra;
+        GuiGlBindings.TexImage2D(GuiGlBindings.GlTexture2D, 0, GuiGlBindings.GlRgba8, tw, th, 0,
+                                 fmt, GuiGlBindings.GlUnsignedByte, (nint)0);
+        uint fbo = GuiGlBindings.GenFramebuffer();
+        GuiGlBindings.BindFramebuffer(GuiGlBindings.GlFramebuffer, fbo);
+        GuiGlBindings.FramebufferTexture2D(GuiGlBindings.GlFramebuffer, GuiGlBindings.GlColorAttachment0,
+                                           GuiGlBindings.GlTexture2D, tex, 0);
+        bool ok = GuiGlBindings.CheckFramebufferStatus(GuiGlBindings.GlFramebuffer) == GuiGlBindings.GlFramebufferComplete;
+        this.batcher.InvalidateState();
+        if (!ok) {
+            GuiGlBindings.DeleteFramebuffer(fbo);
+            GuiGlBindings.DeleteTexture(tex);
+            return null;
+        }
+        GuiSavedRegion r = new GuiSavedRegion();
+        r.Texture = tex;
+        r.Fbo = fbo;
+        r.TexW = tw;
+        r.TexH = th;
+        return r;
+    }
+
+    // 遮罩按行倒序写到纹理第 h..2h-1 行；四个通道同值，GLES/桌面通道顺序都不受影响。
+    private void UploadMask(GuiSavedRegion r, byte[] mask, int w, int h) {
+        if (this.maskUpload == null || this.maskUpload.Length < w * h) { this.maskUpload = new uint[w * h]; }
+        uint[] up = this.maskUpload;
+        for (int row = 0; row < h; row = row + 1) {
+            int src = (h - 1 - row) * w;
+            int dst = row * w;
+            for (int c = 0; c < w; c = c + 1) { up[dst + c] = (uint)mask[src + c] * 0x01010101U; }
+        }
+        GuiGlBindings.ActiveTexture(GuiGlBindings.GlTexture2);
+        GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, r.Texture);
+        GuiGlBindings.PixelStorei(GuiGlBindings.GlUnpackRowLength, 0);
+        uint fmt = this.context.IsGles ? GuiGlBindings.GlRgba : GuiGlBindings.GlBgra;
+        GuiGlBindings.TexSubImage2D(GuiGlBindings.GlTexture2D, 0, 0, h, w, h, fmt, GuiGlBindings.GlUnsignedByte, (nint)up);
+        this.batcher.InvalidateState();
     }
 
     private bool UploadTile(uint[] pixels, int w, int h) {
@@ -1525,6 +1715,20 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
         if (this.IsGpuActive) {
             this.ReleaseBlurSlots();
             if (this.tileTex != 0U) { GuiGlBindings.DeleteTexture(this.tileTex); this.tileTex = 0U; }
+            if (this.tileAtlas != null) { this.tileAtlas.Dispose(); this.tileAtlas = null; }
+            if (this.savedRetired != null) {
+                this.savedRetiredFlush = -1L;
+                this.RecycleRetired();
+                this.savedRetired = null;
+            }
+            if (this.savedPool != null) {
+                for (int i = 0; i < this.savedPool.Count; i = i + 1) {
+                    GuiSavedRegion r = this.savedPool[i];
+                    if (r.Fbo != 0U) { GuiGlBindings.DeleteFramebuffer(r.Fbo); }
+                    if (r.Texture != 0U) { GuiGlBindings.DeleteTexture(r.Texture); }
+                }
+                this.savedPool = null;
+            }
             if (this.blurVao != 0U) { GuiGlBindings.DeleteVertexArray(this.blurVao); this.blurVao = 0U; }
             for (int i = 0; i < 2; i = i + 1) {
                 if (this.blurFbo[i] != 0U) { GuiGlBindings.DeleteFramebuffer(this.blurFbo[i]); this.blurFbo[i] = 0U; }
