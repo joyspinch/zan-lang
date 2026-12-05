@@ -888,6 +888,32 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
   E2154 装箱）尚未移植；从字段/数组元素 move 出（部分 move）未建模；泛型 `~Copyable` 结构未处理。
 - `case_noncopyable_ownership`（leakcheck/arc-guard，Stage0 输出一致）守住。
 
+## GUI 组：包清单 `[embed]`、初始化器成员查找、反射 GetFieldString
+
+- **症状先查资源，别先怀疑 CSS 算法**：Tag 高度 0、输入框 -1、皮肤包 "not found"、图表主题
+  不切换——全是 `skins/base.css`/皮肤包/`chartthemes` 没进可执行文件。手动
+  `--embed <pkg>/skins=skins` 一试即知。zanc2 只认命令行 `--embed`，从未实现 Stage0
+  `main_codegen.c` 的"包清单 [embed] 声明式资源扫描"。
+- **`Driver/PackageEmbeds`**：对每个已加载源文件向上找最近的 `zan.pkg`，解析 `[embed]`
+  （`mount = "rel" [if Sym_] [filter=k] [gate=k] [baseline=a,b]`）。`if Sym_` 的活性按
+  Stage0 符号口径 `<所属类短名>_<方法>` 前缀匹配**未被裁剪**的 MIR 函数（`Skin_` = Skin 类在用；
+  `NativeDriverLinker.MirUsesSymbolPrefix` 的 `Contains` 太松，别复用）。filter/baseline 只
+  限制目录顶层子目录（顶层文件总保留），`gate` 键为 "1" 时才并入 `zan.proj` 的 filter 列表。
+  显式 `--embed` 同 mount 优先。结果走 `CodegenOptions.EmbedSpecs/EmbedFilters`；有资源时
+  对象缓存与分片照旧关闭（缓存键不含资源内容）。**新源文件要进 `scripts/compiler_sources.txt`
+  并重跑 cmake 配置**（列表在配置期读入，不会自动重配）。
+- **初始化器 `Name = v` 先找值成员**：Sema（`CheckObjectInitializer`）先 `LookupValueMember`
+  再 `LookupMember`，MIR 降级却直接 `LookupMember`——派生类同名方法（`Column Gap(int)` 遮住
+  `Flex.Gap` 属性）被选中，方法符号 slot = -1 → 写到偏移 0 覆盖 vtable → 段错误
+  （gui_declarative_html_modern_test）。没有 vtable 的探针里偏移 0 恰好是字段，结果"看起来对"，
+  回归用例要给基类加虚方法。
+- **`GetFieldString` 只读字符串字段**：与 `GetFieldObject` 共用无类型指针 getter，`List<string>`
+  字段被当串返回（乱码，且按串 release 漏掉对象）。新增 `zan_refl_get_field_str` 先查字段记录
+  [4] kind == FkString，否则返回 ""（Stage0 `__zan_refl_get_str`）。
+- `case_gui_parity_embed_init_reflect`（leakcheck/arc-guard）守住三处。注意 `Pinyin` 静态表
+  在 `--check-leaks` 下报 405 对象泄漏（旧编译器 + 手动 --embed 同样），属另一问题，用例只让
+  Pinyin 类存活、不建表。
+
 ## ORM / 运行时组：匿名键、Apple 分配器、静态抽象与关联类型、单次求值自增、循环内 alloca（2026-12-04）
 
 - **匿名对象 `new { a, b }` 是字符串**（Stage0 契约，`parser_expr_primary.c`）：解析期脱糖为

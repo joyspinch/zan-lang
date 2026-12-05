@@ -1,0 +1,257 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Compiler.Base;
+using Zan.Compiler.Mir;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Driver;
+
+/// <summary>
+/// Declarative package resources: the `[embed]` section of every loaded package's
+/// `zan.pkg` (Stage0 main_codegen.c "包清单 [embed] 声明式资源扫描").
+///
+///   mount = "rel/path" [if Sym_] [filter=projKey] [gate=projKey] [baseline=a,b]
+///
+/// An entry is baked into the executable (as `--embed <pkgDir>/<rel>=<mount>`) when
+/// its `if` prefix names live code: a non-pruned function whose Stage0-style symbol
+/// `<OwnerClass>_<Method>` starts with the prefix (`Skin_` = class Skin is used).
+/// gate/filter/baseline narrow a directory to some top-level subdirectories: the
+/// baseline list always, plus the comma list in `zan.proj` key `filter` when the
+/// `gate` key is "1" (or no gate is declared). Top-level files are always kept.
+/// </summary>
+public class PackageEmbeds {
+    /// <summary>
+    /// Appends the live package resources to <paramref name="specs"/> /
+    /// <paramref name="filters"/> (parallel lists; filter "" = whole directory).
+    /// A mount already staged by an explicit --embed wins.
+    /// </summary>
+    public static void Collect(MirModule mir, List<string> sourceFiles, List<string> specs, List<string> filters) {
+        if (mir == null || sourceFiles == null || specs == null || filters == null) { return; }
+        while (filters.Count < specs.Count) { filters.Add(""); }
+        List<string> pkgDirs = PackageEmbeds.LoadedPackageDirs(sourceFiles);
+        Dictionary<string, string> proj = null;
+        Dictionary<string, bool> liveCache = new Dictionary<string, bool>();
+        List<string> livePrefixSyms = null;
+        for (int p = 0; p < pkgDirs.Count; p = p + 1) {
+            string manifest = pkgDirs[p] + "/zan.pkg";
+            if (!File.Exists(manifest)) { continue; }
+            string text = File.ReadAllText(manifest);
+            if (text == null || text.Length == 0) { continue; }
+            bool inEmbed = false;
+            int start = 0;
+            for (int i = 0; i <= text.Length; i = i + 1) {
+                if (i < text.Length && (text[i] & 255) != 10) { continue; }
+                string line = text.Substring(start, i - start).Trim();
+                start = i + 1;
+                if (line.Length == 0 || line.StartsWith("#")) { continue; }
+                if (line.StartsWith("[")) {
+                    inEmbed = line.StartsWith("[embed]") || line.StartsWith("[embeds]");
+                    continue;
+                }
+                if (!inEmbed) { continue; }
+                int eq = line.IndexOf("=");
+                if (eq <= 0) { continue; }
+                string mount = line.Substring(0, eq).Trim();
+                string rest = line.Substring(eq + 1, line.Length - eq - 1).Trim();
+                string rel = "";
+                int pos = 0;
+                if (rest.Length > 0 && (rest[0] & 255) == 34) {
+                    int endQ = rest.IndexOf("\"", 1);
+                    if (endQ < 0) { continue; }
+                    rel = rest.Substring(1, endQ - 1);
+                    pos = endQ + 1;
+                } else {
+                    pos = PackageEmbeds.TokenEnd(rest, 0);
+                    rel = rest.Substring(0, pos);
+                }
+                if (mount.Length == 0 || rel.Length == 0) { continue; }
+                string symPrefix = "";
+                string filterKey = "";
+                string gateKey = "";
+                string baseline = "";
+                List<string> toks = PackageEmbeds.Tokens(rest.Substring(pos, rest.Length - pos));
+                for (int t = 0; t < toks.Count; t = t + 1) {
+                    string tok = toks[t];
+                    if (tok == "if" && t + 1 < toks.Count) {
+                        symPrefix = toks[t + 1];
+                        t = t + 1;
+                    } else if (tok.StartsWith("filter=")) {
+                        filterKey = tok.Substring(7, tok.Length - 7);
+                    } else if (tok.StartsWith("gate=")) {
+                        gateKey = tok.Substring(5, tok.Length - 5);
+                    } else if (tok.StartsWith("baseline=")) {
+                        baseline = tok.Substring(9, tok.Length - 9);
+                    }
+                }
+                if (symPrefix.Length > 0) {
+                    if (livePrefixSyms == null) { livePrefixSyms = PackageEmbeds.LiveSymbols(mir); }
+                    if (!PackageEmbeds.PrefixLive(livePrefixSyms, liveCache, symPrefix)) { continue; }
+                }
+                if (PackageEmbeds.MountStaged(specs, mount)) { continue; }
+                string resPath = pkgDirs[p] + "/" + rel;
+                if (!File.Exists(resPath) && !Directory.Exists(resPath)) { continue; }
+
+                List<string> keep = new List<string>();
+                if (gateKey.Length > 0 || filterKey.Length > 0 || baseline.Length > 0) {
+                    PackageEmbeds.AddCsv(keep, baseline);
+                    if (proj == null) { proj = PackageEmbeds.ReadProjectKeys(sourceFiles); }
+                    bool gateOn = gateKey.Length == 0 || (proj.ContainsKey(gateKey) && proj[gateKey] == "1");
+                    if (gateOn && filterKey.Length > 0 && proj.ContainsKey(filterKey)) {
+                        PackageEmbeds.AddCsv(keep, proj[filterKey]);
+                    }
+                }
+                specs.Add(resPath + "=" + mount);
+                filters.Add(PackageEmbeds.JoinCsv(keep));
+            }
+        }
+    }
+
+    /// Package roots (nearest enclosing directory holding zan.pkg) of every loaded file.
+    private static List<string> LoadedPackageDirs(List<string> sourceFiles) {
+        List<string> dirs = new List<string>();
+        HashSet<string> seenDirs = new HashSet<string>();
+        HashSet<string> visited = new HashSet<string>();
+        for (int i = 0; i < sourceFiles.Count; i = i + 1) {
+            string sf = sourceFiles[i];
+            if (sf == null || sf.Length == 0) { continue; }
+            string cur = Path.GetDirectoryName(Path.GetFullPath(sf).Replace("\\", "/"));
+            for (int depth = 0; depth < 12 && cur != null && cur.Length > 0; depth = depth + 1) {
+                cur = cur.Replace("\\", "/");
+                if (!visited.Add(cur)) { break; }
+                if (File.Exists(cur + "/zan.pkg")) {
+                    if (seenDirs.Add(cur)) { dirs.Add(cur); }
+                    break;
+                }
+                string parent = Path.GetDirectoryName(cur);
+                if (parent == null || parent.Length == 0 || parent == cur) { break; }
+                cur = parent;
+            }
+        }
+        return dirs;
+    }
+
+    /// Stage0-style `<OwnerClass>_<Method>` names of every live (emitted) function,
+    /// plus raw extern symbols.
+    private static List<string> LiveSymbols(MirModule mir) {
+        List<string> syms = new List<string>();
+        HashSet<string> seen = new HashSet<string>();
+        if (mir.Funcs == null || mir.Interner == null) { return syms; }
+        for (int i = 0; i < mir.Funcs.Count; i = i + 1) {
+            MirFunc fn = mir.Funcs[i];
+            if (fn == null || fn.IsPruned) { continue; }
+            if (fn.IsExtern) {
+                if (fn.ExternSymbolId > 0) {
+                    string es = mir.Interner.Get(fn.ExternSymbolId);
+                    if (seen.Add(es)) { syms.Add(es); }
+                }
+                continue;
+            }
+            if (fn.NameId <= 0) { continue; }
+            string method = PackageEmbeds.LastSegment(mir.Interner.Get(fn.NameId));
+            string owner = "";
+            if (fn.OwnerTypeSymId > 0 && mir.Symbols != null) {
+                Symbol os = mir.Symbols.GetSymbol(fn.OwnerTypeSymId);
+                if (os.NameId > 0) { owner = PackageEmbeds.LastSegment(mir.Interner.Get(os.NameId)); }
+            }
+            string sym = owner.Length > 0 ? owner + "_" + method : method;
+            if (seen.Add(sym)) { syms.Add(sym); }
+        }
+        return syms;
+    }
+
+    private static bool PrefixLive(List<string> syms, Dictionary<string, bool> cache, string prefix) {
+        if (cache.ContainsKey(prefix)) { return cache[prefix]; }
+        bool live = false;
+        for (int i = 0; i < syms.Count; i = i + 1) {
+            string s = syms[i];
+            if (s != null && s.StartsWith(prefix)) {
+                live = true;
+                break;
+            }
+        }
+        cache[prefix] = live;
+        return live;
+    }
+
+    private static string LastSegment(string name) {
+        if (name == null) { return ""; }
+        int lt = name.IndexOf("<");
+        string head = lt >= 0 ? name.Substring(0, lt) : name;
+        int dot = -1;
+        for (int i = 0; i < head.Length; i = i + 1) {
+            if ((head[i] & 255) == 46) { dot = i; }
+        }
+        return dot >= 0 ? head.Substring(dot + 1, head.Length - dot - 1) : head;
+    }
+
+    private static bool MountStaged(List<string> specs, string mount) {
+        for (int i = 0; i < specs.Count; i = i + 1) {
+            string s = specs[i];
+            if (s == null) { continue; }
+            int eq = s.LastIndexOf("=");
+            if (eq >= 0 && s.Substring(eq + 1, s.Length - eq - 1) == mount) { return true; }
+        }
+        return false;
+    }
+
+    /// `key = value` pairs of the project's zan.proj (Stage0 load_proj_android_keys).
+    private static Dictionary<string, string> ReadProjectKeys(List<string> sourceFiles) {
+        Dictionary<string, string> kv = new Dictionary<string, string>();
+        if (sourceFiles.Count == 0) { return kv; }
+        string root = PackageDiscovery.FindProjectRootForPath(sourceFiles[0]);
+        if (root.Length == 0 || !File.Exists(root + "/zan.proj")) { return kv; }
+        string text = File.ReadAllText(root + "/zan.proj");
+        if (text == null) { return kv; }
+        int start = 0;
+        for (int i = 0; i <= text.Length; i = i + 1) {
+            if (i < text.Length && (text[i] & 255) != 10) { continue; }
+            string line = text.Substring(start, i - start);
+            start = i + 1;
+            int eq = line.IndexOf("=");
+            if (eq < 0) { continue; }
+            string key = line.Substring(0, eq).Trim();
+            if (key.Length > 0) { kv[key] = line.Substring(eq + 1, line.Length - eq - 1).Trim(); }
+        }
+        return kv;
+    }
+
+    private static void AddCsv(List<string> into, string csv) {
+        if (csv == null || csv.Length == 0) { return; }
+        List<string> parts = csv.Split(",");
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            string v = parts[i].Trim();
+            if (v.Length == 0 || v == "-" || into.Contains(v)) { continue; }
+            into.Add(v);
+        }
+    }
+
+    private static string JoinCsv(List<string> items) {
+        string s = "";
+        for (int i = 0; i < items.Count; i = i + 1) {
+            s = i == 0 ? items[i] : s + "," + items[i];
+        }
+        return s;
+    }
+
+    private static int TokenEnd(string s, int from) {
+        int i = from;
+        while (i < s.Length && !PackageEmbeds.IsSpace(s[i] & 255)) { i = i + 1; }
+        return i;
+    }
+
+    private static bool IsSpace(int c) { return c == 32 || c == 9 || c == 13; }
+
+    private static List<string> Tokens(string s) {
+        List<string> toks = new List<string>();
+        int i = 0;
+        while (i < s.Length) {
+            while (i < s.Length && PackageEmbeds.IsSpace(s[i] & 255)) { i = i + 1; }
+            if (i >= s.Length) { break; }
+            int end = PackageEmbeds.TokenEnd(s, i);
+            toks.Add(s.Substring(i, end - i));
+            i = end;
+        }
+        return toks;
+    }
+}

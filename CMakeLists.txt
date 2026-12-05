@@ -4247,6 +4247,21 @@ add_test(NAME case_call_unwind_delegate_parity
 set_tests_properties(case_call_unwind_delegate_parity PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# zanc2 GUI parity group: package zan.pkg [embed] resources baked in when their `if Sym_`
+# class is live, object-initializer value members beating a same-named hiding method, and
+# GetFieldString reading only string-kind fields.
+add_test(NAME case_gui_parity_embed_init_reflect
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/gui_parity_embed_init_reflect.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/gui_parity_embed_init_reflect.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/gui_parity_embed_init_reflect${_exe_ext}
+    "-DEXTRA_FLAGS=-O1;--check-leaks;--arc-guard"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_gui_parity_embed_init_reflect PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
 # `~Copyable` structs: by-value pass/assign/return move the value (drop flags), the
 # destructor runs once in the final owner (scope exit, overwrite, consuming callee,
 # statement-end temporaries, exceptional exits), fields drop in reverse, `in`/`ref` borrow.
