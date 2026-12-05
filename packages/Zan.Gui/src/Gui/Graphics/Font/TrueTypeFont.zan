@@ -83,6 +83,15 @@ public class TrueTypeFont {
 
     private static int nextFontId = 1;
 
+    // 系统回退字体：主字体缺字时按码点改查回退字体。回退字形 id 编码为 FallbackGlyphBase + 本地 id，
+    // 度量与轮廓按两字体 unitsPerEm 之比换算到主字体的 em 空间，排版器、光栅器与字形缓存无需感知。
+    // 回退字体在首次缺字时才加载（CJK 字体动辄数十 MB，纯 ASCII 界面不付这笔内存）。
+    public const int FallbackGlyphBase = 0x10000;
+    private static string[] fallbackCandidates;
+    private static TrueTypeFont fallbackFont;
+    private static bool fallbackTried;
+    private bool isFallback;
+
     private byte[] data;
     private int fontId;
     private int fontIndex;
@@ -581,7 +590,55 @@ public class TrueTypeFont {
         return new FontMetrics(asc, desc, gap, this.unitsPerEm, scale, lineHeight);
     }
 
+    // 设置回退字体候选路径（按优先级）；取第一个存在且含 TrueType 轮廓的字体。
+    public static void SetFallbackCandidates(string[] paths) {
+        TrueTypeFont.fallbackCandidates = paths;
+        TrueTypeFont.fallbackFont = null;
+        TrueTypeFont.fallbackTried = false;
+    }
+
+    private static TrueTypeFont SystemFallback() {
+        if (TrueTypeFont.fallbackTried) { return TrueTypeFont.fallbackFont; }
+        TrueTypeFont.fallbackTried = true;
+        string[] paths = TrueTypeFont.fallbackCandidates;
+        if (paths == null) { return null; }
+        for (int i = 0; i < paths.Length; i = i + 1) {
+            if (paths[i] == null || !File.Exists(paths[i])) { continue; }
+            TrueTypeFont f = TrueTypeFont.LoadFromFile(paths[i], 0);
+            if (f != null && f.HasOutlines) {
+                f.isFallback = true;
+                TrueTypeFont.fallbackFont = f;
+                return f;
+            }
+        }
+        return null;
+    }
+
+    // 回退字形所属字体（非回退 id 或无回退字体时为 null）。
+    private TrueTypeFont FallbackFor(int glyphId) {
+        if (glyphId < TrueTypeFont.FallbackGlyphBase || this.isFallback) { return null; }
+        TrueTypeFont fb = TrueTypeFont.fallbackFont;
+        return fb != null && fb != this ? fb : null;
+    }
+
+    private double FallbackEmRatio(TrueTypeFont fb) {
+        return fb.unitsPerEm > 0 && this.unitsPerEm > 0 ? (double)this.unitsPerEm / (double)fb.unitsPerEm : 1.0;
+    }
+
+    private static int RoundUnits(double v) {
+        return (int)(v >= 0.0 ? v + 0.5 : v - 0.5);
+    }
+
     public int FindGlyphIndex(int codepoint) {
+        int g = this.FindLocalGlyphIndex(codepoint);
+        if (g > 0 || this.isFallback || codepoint < 32) { return g; }
+        TrueTypeFont fb = TrueTypeFont.SystemFallback();
+        if (fb == null || fb == this) { return g; }
+        int fg = fb.FindLocalGlyphIndex(codepoint);
+        return fg > 0 ? TrueTypeFont.FallbackGlyphBase + fg : g;
+    }
+
+    private int FindLocalGlyphIndex(int codepoint) {
         if (codepoint < 0 || codepoint > 0x10FFFF) {
             return 0;
         }
@@ -693,6 +750,16 @@ public class TrueTypeFont {
     }
 
     public void GetHorizontalMetrics(int glyphId, out int advanceWidth, out int leftSideBearing) {
+        TrueTypeFont fb = this.FallbackFor(glyphId);
+        if (fb != null) {
+            int fa = 0;
+            int fl = 0;
+            fb.GetHorizontalMetrics(glyphId - TrueTypeFont.FallbackGlyphBase, out fa, out fl);
+            double r = this.FallbackEmRatio(fb);
+            advanceWidth = TrueTypeFont.RoundUnits((double)fa * r);
+            leftSideBearing = TrueTypeFont.RoundUnits((double)fl * r);
+            return;
+        }
         if (glyphId < 0 || glyphId >= this.numGlyphs || this.hmtxOffset < 0) {
             advanceWidth = 0;
             leftSideBearing = 0;
@@ -754,6 +821,20 @@ public class TrueTypeFont {
         yMin = 0;
         xMax = 0;
         yMax = 0;
+        TrueTypeFont fb = this.FallbackFor(glyphId);
+        if (fb != null) {
+            int a = 0;
+            int b = 0;
+            int c = 0;
+            int d = 0;
+            if (!fb.GetGlyphBoundingBox(glyphId - TrueTypeFont.FallbackGlyphBase, out a, out b, out c, out d)) { return false; }
+            double r = this.FallbackEmRatio(fb);
+            xMin = TrueTypeFont.RoundUnits((double)a * r);
+            yMin = TrueTypeFont.RoundUnits((double)b * r);
+            xMax = TrueTypeFont.RoundUnits((double)c * r);
+            yMax = TrueTypeFont.RoundUnits((double)d * r);
+            return true;
+        }
         int off = 0;
         int len = 0;
         if (!this.GetGlyphDataRange(glyphId, out off, out len) || len < 10) {
@@ -801,6 +882,12 @@ public class TrueTypeFont {
 
     internal GlyphOutline ExtractGlyphOutline(int glyphId) {
         GlyphOutline outline = new GlyphOutline();
+        TrueTypeFont fb = this.FallbackFor(glyphId);
+        if (fb != null) {
+            double r = this.FallbackEmRatio(fb);
+            fb.AppendGlyphOutline(glyphId - TrueTypeFont.FallbackGlyphBase, r, 0.0, 0.0, r, 0.0, 0.0, 0, outline);
+            return outline;
+        }
         this.AppendGlyphOutline(glyphId, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0, outline);
         return outline;
     }

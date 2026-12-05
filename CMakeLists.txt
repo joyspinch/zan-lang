@@ -5581,6 +5581,18 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
         -DWORKDIR=${CMAKE_SOURCE_DIR}
         -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
     set_tests_properties(case_gui_mac_event_abi PROPERTIES TIMEOUT 120)
+    # macOS 默认字体缺中日韩字形时经 TrueType 回退链补齐。
+    add_test(NAME case_gui_mac_cjk_fallback
+      COMMAND ${CMAKE_COMMAND}
+        -DZANC=$<TARGET_FILE:zanc>
+        -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/mac_cjk_fallback_test.zan
+        "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+        -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/mac_cjk_fallback_test.out
+        -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_gui_mac_cjk_fallback${_exe_ext}
+        -DSTDLIB_STAMP=${_stdlib_stamp}
+        -DWORKDIR=${CMAKE_SOURCE_DIR}
+        -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+    set_tests_properties(case_gui_mac_cjk_fallback PROPERTIES TIMEOUT 120)
   endif()
 
   add_executable(zan_gui_runtime_test tests/runtime/gui_runtime_test.c)

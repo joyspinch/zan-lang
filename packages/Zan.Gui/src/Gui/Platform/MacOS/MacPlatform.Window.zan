@@ -10,14 +10,22 @@ namespace Gui.Platform.MacOS;
 
 // macOS 窗口生命周期、帧呈现、Chrome/外框模式与指针锁定实现。
 public partial class MacPlatform {
+    // 逻辑尺寸：macOS 的点即逻辑像素，直接作为内容区点尺寸。
     public nint CreateWindow(string title, int width, int height) {
-        return this.CreateWindowPhysical(title, width, height);
+        if (!MacPlatform.EnsureInit()) { return (nint)0; }
+        return MacPlatform.CreateNsWindow(title, width > 0 ? (double)width : 800.0, height > 0 ? (double)height : 600.0);
     }
 
+    // 物理像素尺寸：按主屏 backing 比例折算为点。
     public nint CreateWindowPhysical(string title, int width, int height) {
         if (!MacPlatform.EnsureInit()) { return (nint)0; }
-        int w = width > 0 ? width : 800;
-        int h = height > 0 ? height : 600;
+        int scale = MacPlatform.cachedScale;
+        double w = width > 0 ? MacPlatform.PixelsToPoints(width, scale) : 800.0;
+        double h = height > 0 ? MacPlatform.PixelsToPoints(height, scale) : 600.0;
+        return MacPlatform.CreateNsWindow(title, w, h);
+    }
+
+    private static nint CreateNsWindow(string title, double w, double h) {
         nint winCls = MacPlatform.MacClass("NSWindow");
         if (winCls == (nint)0) { return (nint)0; }
         nint allocWin = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, winCls, MacPlatform.MacSel("alloc"));
@@ -26,7 +34,7 @@ public partial class MacPlatform {
         nint win = NativeMemory.InvokeWithCC<nint>(
             "c", MacPlatform.fnObjcMsgSend, allocWin,
             MacPlatform.MacSel("initWithContentRect:styleMask:backing:defer:"),
-            100.0, 100.0, (double)w, (double)h, styleMask, 2L, 0);
+            100.0, 100.0, w, h, styleMask, 2L, 0);
         if (win == (nint)0) { return (nint)0; }
         NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, win, MacPlatform.MacSel("setReleasedWhenClosed:"), 0);
         NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, win, MacPlatform.MacSel("setAcceptsMouseMovedEvents:"), 1);
@@ -37,7 +45,9 @@ public partial class MacPlatform {
             NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, contentView, MacPlatform.MacSel("setWantsLayer:"), 1);
         }
 
-        MacWinRecord rec = new MacWinRecord(win, contentView, w, h, MacPlatform.cachedScale);
+        int scale = MacPlatform.WindowScale(win);
+        MacWinRecord rec = new MacWinRecord(win, contentView, MacPlatform.PointsToPixels(w, scale), MacPlatform.PointsToPixels(h, scale), scale);
+        MacPlatform.RefreshGeometry(rec);
         MacPlatform.windows.Add(rec);
         if (MacPlatform.primaryWin == (nint)0) { MacPlatform.primaryWin = win; }
         return win;
@@ -67,10 +77,13 @@ public partial class MacPlatform {
 
     public int TitlebarHeight(nint hwnd) {
         MacWinRecord rec = MacPlatform.FindWin(hwnd);
-        return rec != null ? rec.TitlebarHeight : 32;
+        return rec != null ? rec.TitlebarHeight : 32 * MacPlatform.cachedScale / 100;
     }
 
-    public int CaptionButtonWidth(nint hwnd) { return 46; }
+    public int CaptionButtonWidth(nint hwnd) {
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        return 46 * (rec != null ? rec.Scale : MacPlatform.cachedScale) / 100;
+    }
 
     public void ResizeClient(nint hwnd, int w, int h) {
         this.ResizeClientExact(hwnd, w, h);
@@ -79,11 +92,14 @@ public partial class MacPlatform {
     public void ResizeClientExact(nint hwnd, int wDev, int hDev) {
         if (!MacPlatform.EnsureInit() || hwnd == (nint)0 || wDev <= 0 || hDev <= 0) { return; }
         MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        int scale = rec != null ? rec.Scale : MacPlatform.WindowScale(hwnd);
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setContentSize:"),
+            MacPlatform.PixelsToPoints(wDev, scale), MacPlatform.PixelsToPoints(hDev, scale));
         if (rec != null) {
             rec.Width = wDev;
             rec.Height = hDev;
+            MacPlatform.RefreshGeometry(rec);
         }
-        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setContentSize:"), (double)wDev, (double)hDev);
     }
 
     public void Center(nint hwnd) {
@@ -139,6 +155,8 @@ public partial class MacPlatform {
         }
         nint layer = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, rec.ContentView, MacPlatform.MacSel("layer"));
         if (layer == (nint)0) { return; }
+        // 表面是物理像素位图；contentsScale 把像素映射到点，Retina 上不再二次拉伸发糊。
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, layer, MacPlatform.MacSel("setContentsScale:"), (double)rec.Scale / 100.0);
 
         long byteCount = (long)sw * (long)sh * 4L;
         nint cfData = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnCfDataCreate, (nint)0, pixels, byteCount);
@@ -299,7 +317,10 @@ public partial class MacPlatform {
 
     public void SetTitlebarHeight(nint hwnd, int devicePx) {
         MacWinRecord rec = MacPlatform.FindWin(hwnd);
-        if (rec != null && devicePx > 0) { rec.TitlebarHeight = devicePx; }
+        if (rec != null && devicePx > 0) {
+            rec.TitlebarHeight = devicePx;
+            rec.TitlebarCustom = true;
+        }
     }
 
     public void SetCaptionZone(nint hwnd, int width) {
