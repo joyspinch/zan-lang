@@ -1,0 +1,123 @@
+#if !WINDOWS && !LINUX && !MACOS && !ANDROID && !OHOS && !IOS
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using Gui.Backend.Platform.Mobile;
+
+namespace Gui.Platform.Wasm;
+
+// 宿主记录解码：窗口事件进 MobileBase 队列，宿主状态（帧节拍、DPI、焦点、剪贴板……）就地生效。
+public partial class WasmPlatform {
+    private const int ReadBufBytes = 65536;
+    private nint readBuf = (nint)0;
+
+    // 非阻塞地把宿主排好的记录全部读完。
+    private void PumpHost() {
+        if (this.readBuf == (nint)0) {
+            this.readBuf = NativeMemory.Alloc(WasmPlatform.ReadBufBytes);
+            if (this.readBuf == (nint)0) { return; }
+        }
+        for (int round = 0; round < 64; round = round + 1) {
+            int n = WasiGuiDevice.Read(this.readBuf, WasmPlatform.ReadBufBytes);
+            if (n <= 0) { return; }
+            this.DecodeRecords(this.readBuf, n);
+            // 宿主一次只交完整记录；没塞满说明队列已空。
+            if (n < WasmPlatform.ReadBufBytes / 2) { return; }
+        }
+    }
+
+    private void DecodeRecords(nint buf, int len) {
+        int off = 0;
+        while (off + WasmHostProtocol.HeaderBytes <= len) {
+            int kind = Marshal.ReadInt32(buf, off);
+            int x = Marshal.ReadInt32(buf, off + 4);
+            int y = Marshal.ReadInt32(buf, off + 8);
+            int button = Marshal.ReadInt32(buf, off + 12);
+            int code = Marshal.ReadInt32(buf, off + 16);
+            int mods = Marshal.ReadInt32(buf, off + 20);
+            int flag = Marshal.ReadInt32(buf, off + 24);
+            int payloadLen = Marshal.ReadInt32(buf, off + 28);
+            if (payloadLen < 0) { return; }
+            int payloadOff = off + WasmHostProtocol.HeaderBytes;
+            int padded = (payloadLen + 3) & ~3;
+            if (payloadOff + padded > len) { return; }
+            string text = payloadLen > 0 ? Marshal.PtrToStringUtf8(buf + (nint)payloadOff, payloadLen) : "";
+            if (kind >= 1000) {
+                this.ApplyHostState(kind, x, y, button, code, text);
+            } else {
+                this.ApplyWindowEvent(kind, x, y, button, code, mods, flag);
+            }
+            off = payloadOff + padded;
+        }
+    }
+
+    private void ApplyWindowEvent(int kind, int x, int y, int button, int code, int mods, int flag) {
+        if (kind == 7) {
+            if (x <= 0 || y <= 0) { return; }
+            this.hostSized = true;
+            if (x == this.clientWidth && y == this.clientHeight) { return; }
+            this.clientWidth = x;
+            this.clientHeight = y;
+        }
+        if (kind == 9) { this.focused = false; }
+        this.PushEvent(kind, x, y, button, code, mods, flag, this.primaryWin);
+    }
+
+    private void ApplyHostState(int kind, int x, int y, int button, int code, string text) {
+        if (kind == WasmHostProtocol.RecFrame) {
+            this.frameRequested = false;
+            this.frameReady = true;
+            if (code > 0) { this.refreshHz = (double)code / 100.0; }
+        } else if (kind == WasmHostProtocol.RecDpi) {
+            if (code > 0 && code != this.dpiScale) {
+                this.dpiScale = code;
+                this.dpiRevision = this.dpiRevision + 1;
+            }
+        } else if (kind == WasmHostProtocol.RecFocus) {
+            bool now = code != 0;
+            if (this.focused && !now) {
+                this.PushEvent(9, 0, 0, 0, 0, 0, 0, this.primaryWin);
+            }
+            this.focused = now;
+        } else if (kind == WasmHostProtocol.RecVisibility) {
+            this.visible = code != 0;
+            if (!this.visible) { this.frameRequested = false; }
+        } else if (kind == WasmHostProtocol.RecClipboard) {
+            this.clipboardText = text;
+        } else if (kind == WasmHostProtocol.RecComposition) {
+            this.imeComposingText = text;
+        } else if (kind == WasmHostProtocol.RecMouseDelta) {
+            this.mouseDeltaX = this.mouseDeltaX + (double)x;
+            this.mouseDeltaY = this.mouseDeltaY + (double)y;
+        } else if (kind == WasmHostProtocol.RecPointerLock) {
+            this.pointerLocked = code != 0;
+        } else if (kind == WasmHostProtocol.RecSafeArea) {
+            this.safeLeft = x;
+            this.safeTop = y;
+            this.safeRight = button;
+            this.safeBottom = code;
+        } else if (kind == WasmHostProtocol.RecTheme) {
+            this.darkMode = code != 0;
+        } else if (kind == WasmHostProtocol.RecText) {
+            this.PushText(text);
+        }
+    }
+
+    // 提交文本逐码点转字符事件（kind 6）；控制字符与 DEL 不进字符流（与 X11 路径一致）。
+    private void PushText(string text) {
+        if (text == null) { return; }
+        int i = 0;
+        while (i < text.Length) {
+            long dec = Encoding.DecodeCodePointFast(text, i);
+            int used = (int)(dec >> 32);
+            if (used <= 0) { break; }
+            int cp = (int)(dec & 0xFFFFFFFFL);
+            i = i + used;
+            if (cp == 65533 && used == 1) { continue; }
+            if (cp >= 32 && cp != 127) {
+                this.PushEvent(6, 0, 0, 0, cp, 0, 0, this.primaryWin);
+            }
+        }
+    }
+}
+#endif
