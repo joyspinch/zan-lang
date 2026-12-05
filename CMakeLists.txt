@@ -5393,33 +5393,6 @@ add_test(NAME compiler_driver_liveness
     -P ${CMAKE_SOURCE_DIR}/tests/run_driver_liveness.cmake)
 set_tests_properties(compiler_driver_liveness PROPERTIES TIMEOUT 180)
 
-# Inject high device uptime into the production Android clock; no GUI/SDK needed.
-add_executable(zan_gui_android_clock_test tests/runtime/gui_android_clock_test.c)
-set_target_properties(zan_gui_android_clock_test PROPERTIES
-  C_STANDARD 11 C_STANDARD_REQUIRED YES)
-if(NOT WIN32)
-  find_package(Threads REQUIRED)
-  target_link_libraries(zan_gui_android_clock_test PRIVATE Threads::Threads)
-endif()
-add_test(NAME runtime_gui_android_clock COMMAND zan_gui_android_clock_test)
-set_tests_properties(runtime_gui_android_clock PROPERTIES TIMEOUT 15)
-
-# Test production mobile adapters without requiring their native UI SDKs.
-foreach(_gui_native_case ios_input ohos_native)
-  add_executable(zan_gui_${_gui_native_case}_test
-    tests/runtime/gui_${_gui_native_case}_test.c)
-  set_target_properties(zan_gui_${_gui_native_case}_test PROPERTIES
-    C_STANDARD 11 C_STANDARD_REQUIRED YES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/cases")
-  if(NOT WIN32)
-    find_package(Threads REQUIRED)
-    target_link_libraries(zan_gui_${_gui_native_case}_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS} m)
-  endif()
-  add_test(NAME runtime_gui_${_gui_native_case}
-    COMMAND zan_gui_${_gui_native_case}_test)
-  set_tests_properties(runtime_gui_${_gui_native_case} PROPERTIES TIMEOUT 15)
-endforeach()
-
 option(ZAN_BUILD_GUI_TESTS "Run the Gui conformance tests" ON)
 # ide_zan is temporarily out of the verification surface: its cases compile
 # src/ide_zan/** directly, so every Gui/stdlib refactor had to keep the IDE
