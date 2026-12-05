@@ -17,7 +17,7 @@ public class ConstFoldAndDcePass {
             if (fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
             stats.ConstsFolded = stats.ConstsFolded + ConstFoldAndDcePass.FoldFunc(mod, fn);
             stats.BlocksPruned = stats.BlocksPruned + ConstFoldAndDcePass.PruneUnreachableBlocks(fn);
-            stats.DeadInstsRemoved = stats.DeadInstsRemoved + ConstFoldAndDcePass.EliminateDeadInsts(fn);
+            stats.DeadInstsRemoved = stats.DeadInstsRemoved + ConstFoldAndDcePass.EliminateDeadInsts(fn, mod.Types);
         }
         return stats;
     }
@@ -463,7 +463,7 @@ public class ConstFoldAndDcePass {
         return pruned;
     }
 
-    private static int EliminateDeadInsts(MirFunc fn) {
+    private static int EliminateDeadInsts(MirFunc fn, TypeInterner types) {
         int removedTotal = 0;
         for (int iter = 0; iter < 8; iter = iter + 1) {
             int[] uses = MirCfgUtil.CountUses(fn);
@@ -478,7 +478,8 @@ public class ConstFoldAndDcePass {
                     if (inst.Op == MirOp.Nop) {
                         isDead = true;
                     } else if (ConstFoldAndDcePass.IsPureDeadCandidate(inst.Op) && inst.DstLocal >= 0 && uses[inst.DstLocal] == 0 &&
-                               (inst.Flags & MirInstFlags.SoftBoundsCheck()) == 0) {
+                               (inst.Flags & MirInstFlags.SoftBoundsCheck()) == 0 &&
+                               !ConstFoldAndDcePass.ArithMayThrow(fn, inst, types)) {
                         isDead = true;
                     }
                     if (isDead) {
@@ -496,6 +497,22 @@ public class ConstFoldAndDcePass {
             if (removedThisIter == 0) { break; }
         }
         return removedTotal;
+    }
+
+    // An unused result does not make an operation dead when the operation itself can throw:
+    // `x / z;` must still raise DivideByZeroException and `checked(a + b);` OverflowException.
+    private static bool ArithMayThrow(MirFunc fn, MirInst inst, TypeInterner types) {
+        if (inst.Op != MirOp.Unary && inst.Op != MirOp.Binary) { return false; }
+        bool isFloat = false;
+        if (types != null && inst.DstLocal >= 0 && inst.DstLocal < fn.Locals.Count) {
+            TypeKind k = types.GetType(fn.Locals[inst.DstLocal].TypeId).Kind;
+            isFloat = k == TypeKind.F32 || k == TypeKind.F64;
+        }
+        if (isFloat) { return false; }
+        if ((inst.Flags & MirInstFlags.Checked()) != 0) {
+            return inst.TokenOp == TokenKind.Plus || inst.TokenOp == TokenKind.Minus || inst.TokenOp == TokenKind.Star;
+        }
+        return inst.Op == MirOp.Binary && (inst.TokenOp == TokenKind.Slash || inst.TokenOp == TokenKind.Percent);
     }
 
     private static bool IsPureDeadCandidate(MirOp op) {

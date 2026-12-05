@@ -493,8 +493,58 @@ public partial class MirLowerer {
             : this.module.FindPropSetterFunc(propSymId);
     }
 
+    private bool IsBaseExprNode(int nodeId) {
+        return nodeId >= 0 && this.Arena.GetNode(nodeId).Kind == AstKind.BaseExpr;
+    }
+
+    // Emits a vtable/itable dispatched accessor call when the property is polymorphic (or an
+    // interface member) and the receiver is not `base`; returns false for a static binding.
+    private bool TryEmitPropertyDispatch(int propSymId, int recvLocal, int ownerGenericTypeId, int accessorKind,
+                                         int exprType, int valLocal, SourceSpan span, bool baseRecv, out int dst) {
+        dst = -1;
+        if (baseRecv || recvLocal < 0) { return false; }
+        Symbol ps = this.Sema.Symbols.GetSymbol(propSymId);
+        if (ps.IsStatic() || (ps.ExtraFlags & SymExtraFlags.IsIndexer()) != 0) { return false; }
+        bool isIface = ps.ParentSymId > 0 && this.Sema.Symbols.GetSymbol(ps.ParentSymId).Kind == SymbolKind.Interface;
+        if (isIface) {
+            int has = accessorKind == 1 ? SymExtraFlags.HasGetter() : SymExtraFlags.HasSetter();
+            if ((ps.ExtraFlags & has) == 0) { return false; }
+        } else if (this.Sema.Symbols.GetPropAccessorSlot(propSymId, accessorKind) < 0) {
+            return false;
+        }
+        int propTy = ps.TypeId;
+        if (ownerGenericTypeId > 0) {
+            SemaType ogti = this.Sema.Types.GetType(ownerGenericTypeId);
+            if (ogti.Kind == TypeKind.GenericInst && ogti.SymId > 0) {
+                propTy = this.Sema.Types.SubstituteType(propTy, this.Sema.Symbols.GetTypeParamList(ogti.SymId),
+                    this.Sema.Types.GetTypeArgs(ownerGenericTypeId));
+            }
+        }
+        propTy = this.SubstType(propTy);
+        List<int> args = new List<int>();
+        args.Add(recvLocal);
+        if (accessorKind == 2) { args.Add(valLocal); }
+        int argStart = this.curFunc.AppendArgs(args);
+        int retTy = accessorKind == 1 ? exprType : this.Sema.Types.TypeVoid;
+        if (accessorKind == 1) { dst = this.AllocTemp(exprType, span); }
+        MirInst call = MirInst.MakeCallVirtual(accessorKind == 1 ? dst : -1, retTy, propSymId, propTy, argStart, args.Count, span);
+        call.Flags = (accessorKind == 1 ? MirInstFlags.PropGetterCall() : MirInstFlags.PropSetterCall()) |
+            (isIface ? MirInstFlags.InterfaceCall() : MirInstFlags.None());
+        this.Emit(call);
+        return true;
+    }
+
     private int LowerPropertyRead(int propSymId, int recvLocal, int ownerGenericTypeId, int exprType, SourceSpan span) {
         Symbol ps = this.Sema.Symbols.GetSymbol(propSymId);
+        bool baseRecv = this.propBaseRecv;
+        this.propBaseRecv = false;
+        int vDst = -1;
+        if (this.TryEmitPropertyDispatch(propSymId, recvLocal, ownerGenericTypeId, 1, exprType, -1, span, baseRecv, out vDst)) {
+            if (this.NeedsArcType(exprType)) {
+                this.TrackOwnedTemp(vDst);
+            }
+            return vDst;
+        }
         int getterFid = this.ResolvePropAccessorFuncId(propSymId, ownerGenericTypeId, 1);
         if (getterFid >= 0) {
             List<int> args = new List<int>();
@@ -525,6 +575,12 @@ public partial class MirLowerer {
 
     private void LowerPropertyWrite(int propSymId, int recvLocal, int ownerGenericTypeId, int valLocal, int valType, SourceSpan span) {
         Symbol ps = this.Sema.Symbols.GetSymbol(propSymId);
+        bool baseRecv = this.propBaseRecv;
+        this.propBaseRecv = false;
+        int unusedDst = -1;
+        if (this.TryEmitPropertyDispatch(propSymId, recvLocal, ownerGenericTypeId, 2, valType, valLocal, span, baseRecv, out unusedDst)) {
+            return;
+        }
         int setterFid = this.ResolvePropAccessorFuncId(propSymId, ownerGenericTypeId, 2);
         if (setterFid >= 0) {
             List<int> args = new List<int>();
@@ -793,6 +849,7 @@ public partial class MirLowerer {
             Symbol ms = this.Sema.Symbols.GetSymbol(memSymId);
             int ownerGeneric = (recvType > 0 && this.Sema.Types.GetType(recvType).Kind == TypeKind.GenericInst) ? recvType : 0;
             if (ms.Kind == SymbolKind.Property) {
+                this.propBaseRecv = this.IsBaseExprNode(n.A);
                 return this.LowerPropertyRead(memSymId, recvLocal, ownerGeneric, valType, n.Span);
             }
             int fIdx = ms.SlotIndex;
@@ -1970,6 +2027,10 @@ public partial class MirLowerer {
             for (int m = 0; m < mCount; m = m + 1) {
                 int imSym = this.Sema.Symbols.GetMember(ifaceSym, m);
                 Symbol im = this.Sema.Symbols.GetSymbol(imSym);
+                if (im.Kind == SymbolKind.Property && !im.IsStatic() && (im.ExtraFlags & SymExtraFlags.IsIndexer()) == 0) {
+                    this.EnsureGenericSpecInterfacePropImpl(spec, imSym, im);
+                    continue;
+                }
                 if (im.Kind != SymbolKind.Method || im.IsStatic()) { continue; }
                 if (spec.InterfaceMethodFuncs.ContainsKey(imSym)) { continue; }
                 int implSym = this.FindSpecInterfaceImplSym(spec.TemplateSymId, imSym);
@@ -1986,6 +2047,36 @@ public partial class MirLowerer {
                     spec.InterfaceMethodFuncs[imSym] = implFid;
                 }
             }
+        }
+    }
+
+    // Itable entries of interface property `ip` for a generic class spec: the same-named
+    // instance property nearest in the template's class chain, specialized for its owner.
+    private void EnsureGenericSpecInterfacePropImpl(MirGenericSpec spec, int ipSym, Symbol ip) {
+        int cur = spec.TemplateSymId;
+        int guard = 0;
+        while (cur > 0 && guard < 64) {
+            int mCount = this.Sema.Symbols.GetMemberCount(cur);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mid = this.Sema.Symbols.GetMember(cur, i);
+                Symbol ms = this.Sema.Symbols.GetSymbol(mid);
+                if (ms.Kind != SymbolKind.Property || ms.IsStatic() || ms.NameId != ip.NameId) { continue; }
+                bool isGenericOwner = this.Sema.Symbols.GetTypeParamCount(cur) > 0;
+                int ownerGenTid = isGenericOwner
+                    ? MirGenericBuilder.ResolveAncestorTypeForOwner(this.Arena, this.Sema, this.Interner, spec.GenericTypeId, cur)
+                    : 0;
+                for (int kind = 1; kind <= 2; kind = kind + 1) {
+                    int key = MirModule.EncodeIfacePropAccessor(ipSym, kind);
+                    if (spec.InterfaceMethodFuncs.ContainsKey(key)) { continue; }
+                    int fid = isGenericOwner
+                        ? (ownerGenTid > 0 ? this.ResolvePropAccessorFuncId(mid, ownerGenTid, kind) : -1)
+                        : this.module.FindPropSlotFunc(mid, kind);
+                    if (fid >= 0) { spec.InterfaceMethodFuncs[key] = fid; }
+                }
+                return;
+            }
+            cur = this.Sema.Symbols.GetSymbol(cur).BaseSymId;
+            guard = guard + 1;
         }
     }
 
@@ -2016,6 +2107,17 @@ public partial class MirLowerer {
             for (int i = 0; i < mCount; i = i + 1) {
                 int mid = this.Sema.Symbols.GetMember(cid, i);
                 Symbol ms = this.Sema.Symbols.GetSymbol(mid);
+                if (ms.Kind == SymbolKind.Property && !ms.IsStatic() && !spec.IsStruct) {
+                    for (int kind = 1; kind <= 2; kind = kind + 1) {
+                        int pslot = this.Sema.Symbols.GetPropAccessorSlot(mid, kind);
+                        if (pslot < 0) { continue; }
+                        int pfid = isGenericOwner
+                            ? (ownerGenTid > 0 ? this.ResolvePropAccessorFuncId(mid, ownerGenTid, kind) : -1)
+                            : this.module.FindPropSlotFunc(mid, kind);
+                        if (pfid >= 0) { spec.VirtualMethodFuncs[pslot] = pfid; }
+                    }
+                    continue;
+                }
                 if (ms.Kind != SymbolKind.Method || ms.IsStatic()) { continue; }
                 if ((ms.Flags & AstFlags.Abstract()) != 0) { continue; }
                 if (this.Sema.Symbols.GetTypeParamCount(mid) > 0) { continue; }

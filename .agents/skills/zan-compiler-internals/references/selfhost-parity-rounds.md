@@ -991,3 +991,37 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
   try 自己的未匹配异常），finally 里的 break/continue 指向包住 try 的循环（而不是 return 所在的内层循环）
   （finally_lexical_context）。
 - `case_selfhost_parity_r9`（`-O1 --check-leaks --arc-guard`）守住以上各条。
+
+## 第 10 轮：属性多态派发、内联抛出的临时清理、接收者及时退役、S12 弱 this、委托调用的 Binding 实参（2026-12-05）
+
+- **属性没有 vtable 槽**：`Symbol.SlotIndex` 对属性是幕后字段下标，原来 virtual/abstract/接口属性一律
+  直调本类 getter 或读幕后字段（`base view = new D(); view.V` 读到基类值，接口属性读出垃圾）。现在
+  Binder `ResolveVtableAndPolymorphism` 在方法之后给多态属性的每个访问器分槽，存 `SymbolTable` 旁表
+  `GetPropAccessorSlot(prop, 1|2)`（override 按名复用基类槽）；`MaxDeclaredVtableSlot` 统一 Binder 与
+  VTableBuilder 的槽计数。MIR 发 `CallVirtual` + `PropGetterCall/PropSetterCall`（SymId=属性，
+  FieldIdx=代入后的属性类型），codegen 按 `(this[, value]) -> T` 自建函数类型；`base.P`（含
+  `Binding<T> b = base.P`）通过 `propBaseRecv` / `bindingBaseTarget` 静态绑定。接口 itable 在方法之后
+  追加属性访问器，条目 id 为负（`MirModule.EncodeIfacePropAccessor`）。
+- **自动属性要填槽**：virtual 自动属性、或与所实现接口属性同名的自动属性，另合成幕后字段访问器
+  （`AccessorKind` 3/4，`propAutoAccessorFuncId`），只用于填 vtable/itable 与 prune 保活；
+  直接访问照旧读写字段。**已知缺口**：泛型类的自动属性实现接口/虚属性仍无合成访问器（槽为空）；
+  索引器不参与多态派发。
+- **内联抛出必须带 EH 清理**：Cast/除零/checked/越界由 codegen 直接跳 unwind 块，原来只有调用带
+  `EhCleanup`，于是 `(IC)MakeObj()` 抛 InvalidCast 时语句临时和作用域局部全漏。`InstMayRaiseInline`
+  的指令也算清理表，`EmitThrowOwnedToActive` 与空接收者冷路径改走 `GetCallUnwindLlvmBb`。
+- **接收者临时在消费它的调用返回后立即退役**：调用产生的接收者（`a.ReturnThis().Observe()`）与
+  接收者钉住临时（字段/元素/被捕获格局部）在该调用后马上 release，而不是语句末——同一表达式里
+  后续求值要看到它已死（Stage0 口径）。ref 返回与 async 方法除外。钉住只针对闭包格局部
+  （`IsCellCapturedSym`），普通局部不能在调用中被改写，不付 retain/release。
+- **DCE 不能删会抛的算术**：`int u = x / z;`、`checked(a + b)` 结果没人用也要保留（`ArithMayThrow`）。
+- **S12**：`+=` 右侧 lambda 且订阅目标以 this 为根时弱捕获 this（`MirClosureInfo.WeakCaptureIndex`：
+  闭包构造不 retain、GC 遍历跳过、析构 `WeakRelease`），包装函数入口升级弱引用，已死则直接返回。
+- **委托调用的实参转换**：`sink("owned", …)` 的形参类型来自委托签名（`ExtractDelegateFuncSig`），
+  原来没有 callSymId 就跳过 Binding 合成，把 string 当 Binding 传进去（总线错误）。
+- **测试口径修正**：arc_callback_receiver_lifetime 的“闭包强转接口”段原断言实参先执行——那依赖 Stage0
+  不检查该强转（Stage0 上 `o is IC` 直接段错误）。按接收者先求值，受检强转先抛 InvalidCast；断言放宽为
+  只查捕获并释放，两种编译器都成立。
+- **未修的同组差异**：selfhost_wave14_null_method_group_vcall_refl——空接收者异常消息文本与反射调用
+  空接收者的软失败口径不同（非本轮 5 例）。`event Action E` 形式的事件 `+=` zanc2 生成整数加（Stage0
+  会合成 `__Event_Action`），另立题。
+- `case_selfhost_parity_r10`（`-O1 --check-leaks --arc-guard`）守住以上各条。

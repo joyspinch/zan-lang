@@ -97,7 +97,7 @@ internal struct PendingFuncEntry {
     public int SymId;
     public int BodyNodeId;
     public int CtorChainNodeId;
-    public int AccessorKind; // 0 = normal callable, 1 = prop getter, 2 = prop setter
+    public int AccessorKind; // 0 = normal callable, 1 = prop getter, 2 = prop setter, 3/4 = synthesized auto getter/setter
     public int OwnerGenericTypeId;
     public List<int> TpSyms;
     public List<int> TpArgs;
@@ -203,6 +203,23 @@ public class MirLowerHelper {
             module.AddGlobalField(propSymId);
             return;
         }
+        if (!hasGetBody && !hasSetBody && MirLowerHelper.NeedsAutoSlotAccessors(sema, propSymId, ps)) {
+            // A virtual auto-property, or one implementing an interface property, fills its
+            // vtable/itable slots with synthesized backing-field accessors (kinds 3 and 4).
+            for (int kind = 1; kind <= 2; kind = kind + 1) {
+                int has = kind == 1 ? SymExtraFlags.HasGetter() : SymExtraFlags.HasSetter();
+                if ((ps.ExtraFlags & has) == 0) { continue; }
+                int accName = ps.NameId;
+                if (interner != null && ps.NameId > 0) {
+                    accName = interner.Intern((kind == 1 ? "get_" : "set_") + interner.Get(ps.NameId));
+                }
+                MirFunc afn = new MirFunc(0, 0, accName, ps.ParentSymId, kind == 1 ? ps.TypeId : sema.Types.TypeVoid);
+                int afid = module.AddFunc(afn);
+                module.SetPropAutoAccessorFunc(propSymId, kind, afid);
+                pending.Add(new PendingFuncEntry(afid, propSymId, -1, -1, kind + 2));
+            }
+            return;
+        }
 
         if (hasGetBody) {
             AstNode gm = arena.GetNode(pn.B);
@@ -232,6 +249,48 @@ public class MirLowerHelper {
             module.SetPropSetterFunc(propSymId, fid);
             pending.Add(new PendingFuncEntry(fid, propSymId, sm.B, -1, 2));
         }
+    }
+
+    // Instance auto-property of a non-generic class that is polymorphic or shares its name with a
+    // property of an interface the class (or a base) implements.
+    internal static bool NeedsAutoSlotAccessors(SemaResult sema, int propSymId, Symbol ps) {
+        if (ps.IsStatic() || (ps.ExtraFlags & SymExtraFlags.IsIndexer()) != 0 || ps.ParentSymId <= 0) { return false; }
+        if ((ps.Flags & AstFlags.Abstract()) != 0) { return false; }
+        Symbol owner = sema.Symbols.GetSymbol(ps.ParentSymId);
+        if (owner.Kind != SymbolKind.Class || sema.Symbols.GetTypeParamCount(ps.ParentSymId) > 0) { return false; }
+        if (sema.Symbols.GetPropAccessorSlot(propSymId, 1) >= 0 || sema.Symbols.GetPropAccessorSlot(propSymId, 2) >= 0) {
+            return true;
+        }
+        HashSet<int> seen = new HashSet<int>();
+        int cur = ps.ParentSymId;
+        int guard = 0;
+        while (cur > 0 && guard < 64) {
+            int iCount = sema.Symbols.GetInterfaceCount(cur);
+            for (int i = 0; i < iCount; i = i + 1) {
+                int iTid = sema.Symbols.GetInterface(cur, i);
+                int iSym = iTid > 0 ? sema.Types.GetType(iTid).SymId : 0;
+                if (MirLowerHelper.IfaceDeclaresProperty(sema, iSym, ps.NameId, seen)) { return true; }
+            }
+            cur = sema.Symbols.GetSymbol(cur).BaseSymId;
+            guard = guard + 1;
+        }
+        return false;
+    }
+
+    private static bool IfaceDeclaresProperty(SemaResult sema, int ifaceSymId, int nameId, HashSet<int> seen) {
+        if (ifaceSymId <= 0 || !seen.Add(ifaceSymId)) { return false; }
+        int mCount = sema.Symbols.GetMemberCount(ifaceSymId);
+        for (int i = 0; i < mCount; i = i + 1) {
+            Symbol ms = sema.Symbols.GetSymbol(sema.Symbols.GetMember(ifaceSymId, i));
+            if (ms.Kind == SymbolKind.Property && ms.NameId == nameId && !ms.IsStatic()) { return true; }
+        }
+        int subCount = sema.Symbols.GetInterfaceCount(ifaceSymId);
+        for (int i = 0; i < subCount; i = i + 1) {
+            int subTid = sema.Symbols.GetInterface(ifaceSymId, i);
+            int subSym = subTid > 0 ? sema.Types.GetType(subTid).SymId : 0;
+            if (MirLowerHelper.IfaceDeclaresProperty(sema, subSym, nameId, seen)) { return true; }
+        }
+        return false;
     }
 
     public static bool IsAdtEnumSym(SymbolTable symbols, int enumSymId) {

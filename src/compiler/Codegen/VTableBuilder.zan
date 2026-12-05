@@ -411,7 +411,7 @@ public class VTableBuilder {
 
     // Returns deterministic 0-based method slot index inside an interface declaration.
     public int GetInterfaceMethodSlot(int ifaceSymId, int methodSymId) {
-        if (ifaceSymId <= 0 || methodSymId <= 0 || this.mir.Symbols == null) {
+        if (ifaceSymId <= 0 || methodSymId == 0 || this.mir.Symbols == null) {
             return 0;
         }
         List<int> methods = this.CollectInterfaceMethods(ifaceSymId);
@@ -615,13 +615,8 @@ public class VTableBuilder {
         int cur = classSymId;
         int guard = 0;
         while (cur > 0 && guard < 64) {
-            int mCount = this.mir.Symbols.GetMemberCount(cur);
-            for (int i = 0; i < mCount; i = i + 1) {
-                Symbol ms = this.mir.Symbols.GetSymbol(this.mir.Symbols.GetMember(cur, i));
-                if (ms.Kind == SymbolKind.Method && ms.SlotIndex > maxSlot) {
-                    maxSlot = ms.SlotIndex;
-                }
-            }
+            int declMax = this.mir.Symbols.MaxDeclaredVtableSlot(cur);
+            if (declMax > maxSlot) { maxSlot = declMax; }
             cur = this.mir.Symbols.GetSymbol(cur).BaseSymId;
             guard = guard + 1;
         }
@@ -895,7 +890,10 @@ public class VTableBuilder {
                     fnVal = this.funcVals[fid];
                 }
             }
-            if (fnVal == nullPtr && spec.TemplateSymId > 0) {
+            if (fnVal == nullPtr && spec.TemplateSymId > 0 && imSymId < 0) {
+                int pfid = this.FindInterfacePropImplFunc(spec.TemplateSymId, (-imSymId) / 4, (-imSymId) % 4);
+                if (pfid >= 0) { fnVal = this.funcVals[pfid]; }
+            } else if (fnVal == nullPtr && spec.TemplateSymId > 0) {
                 int implSym = this.FindInterfaceMethodImpl(spec.TemplateSymId, imSymId);
                 if (implSym > 0) {
                     int nonGenFid = this.mir.LookupFuncBySym(implSym);
@@ -940,6 +938,17 @@ public class VTableBuilder {
             for (int i = 0; i < mCount; i = i + 1) {
                 int mid = this.mir.Symbols.GetMember(cid, i);
                 Symbol ms = this.mir.Symbols.GetSymbol(mid);
+                if (ms.Kind == SymbolKind.Property && !ms.IsStatic()) {
+                    for (int kind = 1; kind <= 2; kind = kind + 1) {
+                        int pslot = this.mir.Symbols.GetPropAccessorSlot(mid, kind);
+                        if (pslot < 0 || pslot >= numSlots) { continue; }
+                        int pfid = this.mir.FindPropSlotFunc(mid, kind);
+                        if (pfid >= 0 && pfid < this.funcVals.Length && this.funcVals[pfid] != 0) {
+                            slotFns[pslot] = this.funcVals[pfid];
+                        }
+                    }
+                    continue;
+                }
                 if (ms.Kind != SymbolKind.Method || ms.SlotIndex < 0 || ms.SlotIndex >= numSlots) {
                     continue;
                 }
@@ -996,7 +1005,43 @@ public class VTableBuilder {
                 methods.Add(mid);
             }
         }
+        // Property accessors follow the methods, encoded as negative ids (see EncodeIfacePropAccessor).
+        for (int i = 0; i < mCount; i = i + 1) {
+            int mid = this.mir.Symbols.GetMember(ifaceSymId, i);
+            Symbol ms = this.mir.Symbols.GetSymbol(mid);
+            if (ms.Kind != SymbolKind.Property || ms.IsStatic() || (ms.ExtraFlags & SymExtraFlags.IsIndexer()) != 0) { continue; }
+            if ((ms.ExtraFlags & SymExtraFlags.HasGetter()) != 0) { methods.Add(VTableBuilder.EncodeIfacePropAccessor(mid, 1)); }
+            if ((ms.ExtraFlags & SymExtraFlags.HasSetter()) != 0) { methods.Add(VTableBuilder.EncodeIfacePropAccessor(mid, 2)); }
+        }
         return methods;
+    }
+
+    /// <summary>Itable entry id of an interface property accessor (kind 1 = get, 2 = set): always negative.</summary>
+    public static int EncodeIfacePropAccessor(int propSymId, int accessorKind) {
+        return MirModule.EncodeIfacePropAccessor(propSymId, accessorKind);
+    }
+
+    // Implementation of interface property accessor (propSymId, kind) on classSymId: the nearest
+    // same-named instance property in the class chain that has a slot function.
+    private int FindInterfacePropImplFunc(int classSymId, int propSymId, int accessorKind) {
+        Symbol ip = this.mir.Symbols.GetSymbol(propSymId);
+        int cur = classSymId;
+        int guard = 0;
+        while (cur > 0 && guard < 64) {
+            int mCount = this.mir.Symbols.GetMemberCount(cur);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mid = this.mir.Symbols.GetMember(cur, i);
+                Symbol ms = this.mir.Symbols.GetSymbol(mid);
+                if (ms.Kind != SymbolKind.Property || ms.IsStatic() || ms.NameId != ip.NameId) { continue; }
+                int fid = this.mir.FindPropSlotFunc(mid, accessorKind);
+                if (fid >= 0 && fid < this.funcVals.Length && this.funcVals[fid] != 0) {
+                    return fid;
+                }
+            }
+            cur = this.mir.Symbols.GetSymbol(cur).BaseSymId;
+            guard = guard + 1;
+        }
+        return -1;
     }
 
     private nint EmitInterfaceTableForClass(int classSymId, List<int> ifaces) {
@@ -1035,8 +1080,14 @@ public class VTableBuilder {
         nint[] fnPtrs = new nint[imethods.Count];
         for (int i = 0; i < imethods.Count; i = i + 1) {
             int imSymId = imethods[i];
-            int implSym = this.FindInterfaceMethodImpl(classSymId, imSymId);
             nint fnVal = nullPtr;
+            if (imSymId < 0) {
+                int pfid = this.FindInterfacePropImplFunc(classSymId, (-imSymId) / 4, (-imSymId) % 4);
+                if (pfid >= 0) { fnVal = this.funcVals[pfid]; }
+                fnPtrs[i] = fnVal;
+                continue;
+            }
+            int implSym = this.FindInterfaceMethodImpl(classSymId, imSymId);
             if (implSym > 0) {
                 int fid = this.mir.LookupFuncBySym(implSym);
                 if (fid >= 0 && fid < this.funcVals.Length && this.funcVals[fid] != 0) {
@@ -1098,7 +1149,14 @@ public class VTableBuilder {
 
     private void EmitRttiTables(int symCount) {
         nint nullPtr = this.ctx.ConstPointerNull(this.ctx.PtrType());
-        this.directTableLen = symCount > 0 ? symCount : 1;
+        // Indexed by class symbol id up to the last class that has a vtable: ids past the end
+        // already resolve to null in zan_rt_get_vtable, so unreachable trailing classes (e.g. a
+        // runtime compiled into the program) cost no table slots.
+        int maxVtSym = 0;
+        for (int i = 0; i < symCount; i = i + 1) {
+            if (this.classVTables.ContainsKey(i)) { maxVtSym = i; }
+        }
+        this.directTableLen = maxVtSym + 1;
         nint[] directEntries = new nint[this.directTableLen];
         for (int i = 0; i < this.directTableLen; i = i + 1) {
             nint vt = 0;

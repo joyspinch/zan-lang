@@ -240,6 +240,14 @@ public partial class MirLowerer {
         int envOffset = ptrSize; // [+0..+7] holds wrapperFnPtr
         int innerThisCapOffset = -1;
 
+        // S12: a void event-subscription lambda rooted at a class `this` holds `this` weakly; the
+        // subscription dies with the subscriber instead of keeping it alive through the publisher.
+        bool weakThis = this.weakThisLambdaNode == nodeId;
+        if (weakThis) { this.weakThisLambdaNode = -1; }
+        weakThis = weakThis && analyzer.CapturesThis && (n.Flags & AstFlags.Async()) == 0 &&
+            (retType <= 0 || retType == this.Sema.Types.TypeVoid) &&
+            this.curOwnerTypeSymId > 0 && this.Sema.Symbols.GetSymbol(this.curOwnerTypeSymId).Kind == SymbolKind.Class;
+        int weakThisTy = 0;
         if (analyzer.CapturesThis) {
             int thisLocalVal = this.GetCurrentThisLocal(this.Sema.Types.TypeObject, n.Span);
             int thisTy = thisLocalVal >= 0 ? this.curFunc.Locals[thisLocalVal].TypeId : this.Sema.Types.TypeObject;
@@ -247,7 +255,17 @@ public partial class MirLowerer {
             innerThisCapOffset = envOffset;
             cinfo.CaptureOffsets.Add(envOffset);
             cinfo.CaptureTypes.Add(thisTy);
-            captureValLocals.Add(thisLocalVal);
+            if (weakThis && thisLocalVal >= 0) {
+                // The fresh weak handle is moved into the environment (its +1 weak count).
+                int handle = this.curFunc.AddTemp(thisTy, false, n.Span);
+                this.curFunc.MarkLocalWeak(handle);
+                this.Emit(MirInst.MakeWeakCreate(handle, thisTy, thisLocalVal, n.Span));
+                cinfo.WeakCaptureIndex = cinfo.CaptureOffsets.Count - 1;
+                captureValLocals.Add(handle);
+                weakThisTy = thisTy;
+            } else {
+                captureValLocals.Add(thisLocalVal);
+            }
             envOffset = envOffset + ptrSize;
         }
 
@@ -356,6 +374,24 @@ public partial class MirLowerer {
                     this.scopes[this.scopes.Count - 1].ArcLocals.Add(i);
                 }
             }
+        }
+        if (weakThisTy > 0) {
+            // Upgrade the weak `this` once: a released subscriber makes the handler a no-op;
+            // otherwise the upgraded reference is an owned local for the whole body.
+            int handleLoc = this.AllocTemp(weakThisTy, n.Span);
+            this.Emit(MirInst.MakeGetField(handleLoc, weakThisTy, this.curEnvLocal, 0, innerThisCapOffset, MirInstFlags.RawByteOffset(), n.Span));
+            int selfLoc = wrapperFn.AddLocal(0, weakThisTy, false, false, false, false, true, n.Span);
+            this.Emit(MirInst.MakeWeakLoad(selfLoc, weakThisTy, handleLoc, n.Span));
+            this.RegisterArcLocal(selfLoc);
+            int liveFlag = this.EmitIsNonNullCheck(selfLoc, weakThisTy, n.Span);
+            int deadBB = wrapperFn.AddBlock();
+            int liveBB = wrapperFn.AddBlock();
+            this.Terminate(MirTerm.MakeBranch(liveFlag, liveBB, deadBB, n.Span));
+            this.SwitchToBlock(deadBB);
+            this.Terminate(MirTerm.MakeReturn(-1, n.Span));
+            this.SwitchToBlock(liveBB);
+            this.curThisLocal = selfLoc;
+            this.curThisCaptureOffset = -1;
         }
         this.curMutableCaptureSyms = MirCaptureAnalyzer.FindMutableCapturedSyms(
             n.A, lambdaParamSyms, this.Arena, this.Sema
@@ -2266,8 +2302,11 @@ public partial class MirLowerer {
                 this.Emit(MirInst.MakeCast(targetObj, this.Sema.Types.TypeObject, targetLoc, span));
             }
 
+            // `base.P` binds the base accessors statically; any other receiver dispatches.
+            this.bindingBaseTarget = this.IsBaseExprNode(targetObjNode);
             int getFid = this.SynthesizeBindingGetter(ownerTypeId, ownerSymId, memberSymId, isProp, elemTypeId, span);
             int setFid = this.SynthesizeBindingSetter(ownerTypeId, ownerSymId, memberSymId, isProp, elemTypeId, span);
+            this.bindingBaseTarget = false;
 
             List<int> getParms = new List<int>();
             getParms.Add(this.Sema.Types.TypeObject);
@@ -2360,7 +2399,9 @@ public partial class MirLowerer {
 
         int resLoc = -1;
         if (isProp) {
-            bool hasCustomGetter = this.ResolvePropAccessorFuncId(memberSymId, this.curOwnerGenericTypeId, 1) >= 0;
+            bool hasCustomGetter = this.ResolvePropAccessorFuncId(memberSymId, this.curOwnerGenericTypeId, 1) >= 0 ||
+                (!this.bindingBaseTarget && this.Sema.Symbols.GetPropAccessorSlot(memberSymId, 1) >= 0);
+            this.propBaseRecv = this.bindingBaseTarget;
             resLoc = this.LowerPropertyRead(memberSymId, typedObj, this.curOwnerGenericTypeId, elemTypeId, span);
             if (!hasCustomGetter && resLoc >= 0 && this.NeedsArcType(elemTypeId)) {
                 this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLoc, elemTypeId, span));
@@ -2418,6 +2459,7 @@ public partial class MirLowerer {
         this.Emit(MirInst.MakeCast(typedObj, ownerTypeId, pTarget, span));
 
         if (isProp) {
+            this.propBaseRecv = this.bindingBaseTarget;
             this.LowerPropertyWrite(memberSymId, typedObj, this.curOwnerGenericTypeId, pVal, elemTypeId, span);
         } else {
             Symbol ms = this.Sema.Symbols.GetSymbol(memberSymId);

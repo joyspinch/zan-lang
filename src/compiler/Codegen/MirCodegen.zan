@@ -1010,12 +1010,22 @@ public partial class MirCodegen {
                         this.StoreLocalRaw(inst.DstLocal, unboxedPrim, inst.TypeId);
                         return;
                     }
+                    // Array -> different array type: arrays are invariant, so a non-null source whose
+                    // static element type or rank differs can never be an instance of the target.
+                    if (this.curLlvmFn != 0 && sTi.Kind == TypeKind.Array && dTi.Kind == TypeKind.Array &&
+                        srcTid != inst.TypeId &&
+                        (sTi.Rank != dTi.Rank || sTi.ElemTypeId != dTi.ElemTypeId)) {
+                        this.EmitInvalidCastUnlessNull(srcVal);
+                        this.StoreLocalRaw(inst.DstLocal, srcVal, inst.TypeId);
+                        return;
+                    }
                     if (this.curLlvmFn != 0 && this.vtables != null &&
                         this.mapper.IsPointerLikeType(srcTid) && this.mapper.IsPointerLikeType(inst.TypeId) &&
                         srcTid != inst.TypeId &&
                         sTi.Kind != TypeKind.Null && sTi.Kind != TypeKind.Ptr && dTi.Kind != TypeKind.Ptr &&
                         inst.TypeId != this.mir.Types.TypeObject &&
                         (dTi.Kind == TypeKind.Class || dTi.Kind == TypeKind.Interface || dTi.Kind == TypeKind.String ||
+                         (dTi.Kind == TypeKind.Array && sTi.Kind != TypeKind.Array) ||
                          (dTi.Kind == TypeKind.GenericInst && !this.mapper.IsStructValueType(inst.TypeId)))) {
                         nint checkedVal = this.EmitCheckedRefCast(srcVal, inst.TypeId);
                         this.StoreLocalRaw(inst.DstLocal, checkedVal, inst.TypeId);
@@ -1055,22 +1065,12 @@ public partial class MirCodegen {
 
             case MirOp.TypeOf:
                 this.EmitTypeOf(inst);
-                    // Array -> different array type: arrays are invariant, so a non-null source whose
-                    // static element type or rank differs can never be an instance of the target.
-                    if (this.curLlvmFn != 0 && sTi.Kind == TypeKind.Array && dTi.Kind == TypeKind.Array &&
-                        srcTid != inst.TypeId &&
-                        (sTi.Rank != dTi.Rank || sTi.ElemTypeId != dTi.ElemTypeId)) {
-                        this.EmitInvalidCastUnlessNull(srcVal);
-                        this.StoreLocalRaw(inst.DstLocal, srcVal, inst.TypeId);
-                        return;
-                    }
                 return;
 
             case MirOp.IsInst: {
                 nint srcVal = this.LoadLocal(inst.SrcA);
                 int srcTid = (inst.SrcA >= 0 && inst.SrcA < this.curFunc.Locals.Count)
                     ? this.curFunc.Locals[inst.SrcA].TypeId : 0;
-                         (dTi.Kind == TypeKind.Array && sTi.Kind != TypeKind.Array) ||
                 SemaType sTi = this.mir.Types.GetType(srcTid);
                 nint isRes = 0;
                 if (sTi.Kind == TypeKind.Nullable && this.mir.Types.IsValueType(sTi.ElemTypeId)) {
@@ -2141,7 +2141,52 @@ public partial class MirCodegen {
         this.EmitNullGuardEnd(soft, isVoid ? -1 : dstLocal, (!isVoid && dstLocal >= 0) ? this.curFunc.Locals[dstLocal].TypeId : 0);
     }
 
+    // Dispatched property accessor (MirInstFlags.PropGetterCall/PropSetterCall): the slot is the
+    // accessor's vtable slot or its itable entry; the signature is (this[, value]) -> T | void
+    // with T = inst.FieldIdx, the property type substituted for the receiver.
+    private void EmitVirtualPropertyCall(MirInst inst) {
+        bool isSetter = (inst.Flags & MirInstFlags.PropSetterCall()) != 0;
+        int kind = isSetter ? 2 : 1;
+        bool isIface = (inst.Flags & MirInstFlags.InterfaceCall()) != 0;
+        int recvLocal = this.curFunc.ArgPool[inst.ArgStart];
+        Symbol ps = this.mir.Symbols.GetSymbol(inst.SymId);
+        int propTy = inst.FieldIdx;
+        int slot = isIface ? 0 : this.mir.Symbols.GetPropAccessorSlot(inst.SymId, kind);
+        if (!isIface && slot < 0) { return; }
+
+        nint soft = this.EmitNullGuardBegin(recvLocal);
+        nint objPtr = this.LoadLocal(recvLocal);
+        nint fnPtr = isIface
+            ? this.vtables.EmitLoadInterfaceMethodPtr(this.builder, objPtr, ps.ParentSymId, MirModule.EncodeIfacePropAccessor(inst.SymId, kind))
+            : this.vtables.EmitLoadVirtualMethodPtr(this.builder, objPtr, this.curFunc.Locals[recvLocal].TypeId, slot);
+
+        nint propLlTy = this.mapper.MapType(propTy);
+        nint[] paramTys = new nint[isSetter ? 2 : 1];
+        nint[] callArgs = new nint[isSetter ? 2 : 1];
+        paramTys[0] = this.ctx.PtrType();
+        callArgs[0] = objPtr;
+        if (isSetter) {
+            paramTys[1] = propLlTy;
+            callArgs[1] = this.PrepareCallArg(this.curFunc.ArgPool[inst.ArgStart + 1], propTy);
+        }
+        nint retTy = isSetter ? this.ctx.VoidType() : propLlTy;
+        nint fnTy = this.ctx.FunctionType(retTy, paramTys, false);
+        nint res = this.builder.BuildCall2(fnTy, fnPtr, callArgs, isSetter ? "" : "pcall");
+        this.EmitPostCallEhCheck();
+        int dstTid = 0;
+        if (!isSetter && inst.DstLocal >= 0) {
+            dstTid = this.curFunc.Locals[inst.DstLocal].TypeId;
+            this.StoreLocalRaw(inst.DstLocal, this.CoerceValue(res, propTy, dstTid), dstTid);
+        }
+        this.EmitNullGuardEnd(soft, isSetter ? -1 : inst.DstLocal, dstTid);
+    }
+
     private void EmitVirtualOrInterfaceCall(MirInst inst) {
+        if ((inst.Flags & (MirInstFlags.PropGetterCall() | MirInstFlags.PropSetterCall())) != 0 &&
+            inst.ArgLen > 0 && this.mir.Symbols != null) {
+            this.EmitVirtualPropertyCall(inst);
+            return;
+        }
         if (inst.ArgLen <= 0 || this.mir.Symbols == null) {
             this.EmitDirectCall(inst.DstLocal, inst.TypeId, inst.SymId, false, inst.ArgStart, inst.ArgLen);
             return;

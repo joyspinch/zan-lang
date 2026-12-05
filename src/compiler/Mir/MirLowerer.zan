@@ -58,15 +58,21 @@ public partial class MirLowerer {
     private List<PendingExceptionKeep> pendingExceptionKeeps;
     private Dictionary<int, int> curLabelBlocks;
     private Dictionary<int, int> curLabelScopeDepths;
-    private int symDispose;
-    private int fnMonitorEnterId;
-    private int fnMonitorExitId;
     // Label block id -> ArcLocals count of the label's own scope when the label was lowered.
     // A backward goto releases the owned locals registered after that mark: their declarations
     // run again after the jump, so the values they still hold are dead.
     private Dictionary<int, int> curLabelArcMarks;
     private List<List<int>> savedStmtTemps;
+    // S12: the lambda node of `publisher.Event += lambda` whose publisher is rooted at `this`.
+    private int weakThisLambdaNode = -1;
+    // Set right before LowerPropertyRead/Write when the receiver is `base`: the accessor is
+    // bound statically instead of dispatched through the vtable. Consumed by the callee.
+    private bool propBaseRecv = false;
+    private bool bindingBaseTarget = false;
     private List<MirFunc> savedStmtTempOwners;
+    private int symDispose;
+    private int fnMonitorEnterId;
+    private int fnMonitorExitId;
     private Dictionary<string, int> simdVecIntrinsicSyms;
 
     public MirLowerer(AstArena arena, SemaResult sema, TargetSpec target) {
@@ -115,12 +121,12 @@ public partial class MirLowerer {
         this.pendingExceptionKeeps = new List<PendingExceptionKeep>();
         this.curLabelBlocks = new Dictionary<int, int>();
         this.curLabelScopeDepths = new Dictionary<int, int>();
-        this.symDispose = interner != null ? interner.Intern("Dispose") : 0;
-        this.fnMonitorEnterId = -1;
-        this.fnMonitorExitId = -1;
         this.curLabelArcMarks = new Dictionary<int, int>();
         this.savedStmtTemps = new List<List<int>>();
         this.savedStmtTempOwners = new List<MirFunc>();
+        this.symDispose = interner != null ? interner.Intern("Dispose") : 0;
+        this.fnMonitorEnterId = -1;
+        this.fnMonitorExitId = -1;
         this.simdVecIntrinsicSyms = new Dictionary<string, int>();
     }
 
@@ -201,6 +207,32 @@ public partial class MirLowerer {
 
     private void RegisterCallable(int symId, Symbol s, List<PendingFuncEntry> pending) {
         MirLowerHelper.RegisterCallable(this.module, this.Arena, this.Sema, symId, s, pending);
+    }
+
+    // Body of a synthesized auto-property accessor filling a vtable/itable slot: reads or
+    // stores the backing field of `this` (params: this, and `value` for the setter).
+    private void LowerAutoSlotAccessorBody(PendingFuncEntry entry, Symbol ps, SourceSpan span) {
+        MirFunc fn = this.curFunc;
+        this.curBlockId = fn.AddBlock();
+        this.curChecked = false;
+        this.PushScope();
+        int fIdx = ps.SlotIndex;
+        int fFlags = MirInstFlags.None();
+        int propTy = ps.TypeId;
+        if (entry.AccessorKind == 3) {
+            int val = this.AllocTemp(propTy, span);
+            this.Emit(MirInst.MakeGetField(val, propTy, this.curThisLocal, entry.SymId, fIdx, fFlags, span));
+            int retTmp = this.PrepareReturnValue(val, propTy, span);
+            this.EmitCleanupToDepth(0, retTmp, span);
+            this.Terminate(MirTerm.MakeReturn(retTmp, span));
+        } else {
+            int valLocal = fn.Locals.Count - 1;
+            this.EmitArcFieldStore(this.curThisLocal, valLocal, propTy, entry.SymId, fIdx, fFlags, span);
+            this.EmitCleanupToDepth(0, -1, span);
+            this.Terminate(MirTerm.MakeReturn(-1, span));
+        }
+        this.PopScopeOnly();
+        this.curFunc = null;
     }
 
     private void RegisterPropertyAccessors(int propSymId, Symbol ps, List<PendingFuncEntry> pending) {
@@ -291,6 +323,7 @@ public partial class MirLowerer {
         this.stmtOwnedTemps.Clear();
         this.curLabelBlocks.Clear();
         this.curLabelScopeDepths.Clear();
+        this.curLabelArcMarks.Clear();
 
         SourceSpan declSpan = sym.AstNodeId >= 0 ? this.Arena.GetNode(sym.AstNodeId).Span : SourceSpan.Invalid();
 
@@ -301,7 +334,6 @@ public partial class MirLowerer {
             if (ownerSym.Kind == SymbolKind.Struct) {
                 thisType = this.Sema.Types.MakeRef(thisType);
             }
-        this.curLabelArcMarks.Clear();
             int thisName = this.Interner != null ? this.Interner.Intern("this") : 0;
             this.curThisLocal = fn.AddLocal(
                 thisName,
@@ -344,7 +376,7 @@ public partial class MirLowerer {
         }
 
         // Property setter implicit `value` parameter.
-        if (entry.AccessorKind == 2) {
+        if (entry.AccessorKind == 2 || entry.AccessorKind == 4) {
             int valSymId = this.FindSyntheticSetterValueSym(entry.SymId);
             int valName = this.Interner != null ? this.Interner.Intern("value") : 0;
             int propType = this.SubstType(sym.TypeId);
@@ -355,6 +387,10 @@ public partial class MirLowerer {
             }
         }
 
+        if (entry.AccessorKind == 3 || entry.AccessorKind == 4) {
+            this.LowerAutoSlotAccessorBody(entry, sym, declSpan);
+            return;
+        }
         if (fn.IsExtern || (entry.BodyNodeId < 0 && entry.CtorChainNodeId < 0)) {
             this.curFunc = null;
             return;
@@ -536,7 +572,7 @@ public partial class MirLowerer {
             return;
         }
         if ((inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect ||
-             inst.Op == MirOp.Await) &&
+             inst.Op == MirOp.Await || this.InstMayRaiseInline(inst)) &&
             this.ehCleanupSuppress == 0) {
             inst.EhCleanup = this.ComputeCallEhCleanup(inst.DstLocal);
         }
@@ -546,6 +582,27 @@ public partial class MirLowerer {
             this.curFunc.Locals[inst.DstLocal].DropFlag >= 0 && this.IsDropStructType(inst.TypeId)) {
             this.curFunc.Blocks[this.curBlockId].AddInst(
                 MirInst.MakeConstBool(this.curFunc.Locals[inst.DstLocal].DropFlag, this.Sema.Types.TypeBool, true, inst.Span));
+        }
+    }
+
+    // Instructions whose codegen raises a builtin exception inline (InvalidCast, DivideByZero,
+    // Overflow, IndexOutOfRange): like calls they carry the statement's EH cleanup list so
+    // the owned temporaries and scope locals are released on that unwind edge.
+    private bool InstMayRaiseInline(MirInst inst) {
+        switch (inst.Op) {
+            case MirOp.Cast:
+            case MirOp.GetElem:
+            case MirOp.SetElem:
+            case MirOp.IndexAddr:
+            case MirOp.BoundsCheck:
+                return true;
+            case MirOp.Unary:
+                return (inst.Flags & MirInstFlags.Checked()) != 0;
+            case MirOp.Binary:
+                return (inst.Flags & MirInstFlags.Checked()) != 0 ||
+                    inst.TokenOp == TokenKind.Slash || inst.TokenOp == TokenKind.Percent;
+            default:
+                return false;
         }
     }
 
@@ -623,6 +680,14 @@ public partial class MirLowerer {
             int t = this.stmtOwnedTemps[i];
             if (t != callDst && t >= 0 && this.curFunc.Locals[t].NeedsArc && !items.Contains(t)) { items.Add(t); }
         }
+        for (int s = this.savedStmtTemps.Count - 1; s >= 0; s = s - 1) {
+            if (this.savedStmtTempOwners[s] != this.curFunc) { continue; }
+            List<int> outer = this.savedStmtTemps[s];
+            for (int i = outer.Count - 1; i >= 0; i = i - 1) {
+                int t = outer[i];
+                if (t != callDst && t >= 0 && this.curFunc.Locals[t].NeedsArc && !items.Contains(t)) { items.Add(t); }
+            }
+        }
         for (int d = this.scopes.Count - 1; d >= frameDepth; d = d - 1) {
             CleanupScope sc = this.scopes[d];
             for (int i = sc.ArcLocals.Count - 1; i >= 0; i = i - 1) {
@@ -633,14 +698,6 @@ public partial class MirLowerer {
                 int wl = sc.WeakLocals[i];
                 if (wl >= 0 && wl != callDst) { items.Add(-(wl + 1)); }
             }
-        for (int s = this.savedStmtTemps.Count - 1; s >= 0; s = s - 1) {
-            if (this.savedStmtTempOwners[s] != this.curFunc) { continue; }
-            List<int> outer = this.savedStmtTemps[s];
-            for (int i = outer.Count - 1; i >= 0; i = i - 1) {
-                int t = outer[i];
-                if (t != callDst && t >= 0 && this.curFunc.Locals[t].NeedsArc && !items.Contains(t)) { items.Add(t); }
-            }
-        }
         }
         // Keeps (a pending exception or pending return value carried through a finally)
         // that an exception leaving this call's region discards: the same set a `throw`
@@ -728,6 +785,9 @@ public partial class MirLowerer {
             MirLocal loc = this.curFunc.Locals[lid];
             if (loc.NeedsArc) {
                 this.Emit(MirInst.MakeArcOp(MirOp.Release, lid, loc.TypeId, span));
+                if (sc.NullAfterRelease) {
+                    this.Emit(MirInst.MakeConstNull(lid, loc.TypeId, span));
+                }
             }
         }
         this.EmitWeakScopeCleanup(sc, skipLocal, span);
@@ -738,9 +798,6 @@ public partial class MirLowerer {
             int lockHandle = d < this.scopeLockHandles.Count ? this.scopeLockHandles[d] : -1;
             this.EmitScopeCleanup(this.scopes[d], lockHandle, skipLocal, span);
         }
-                if (sc.NullAfterRelease) {
-                    this.Emit(MirInst.MakeConstNull(lid, loc.TypeId, span));
-                }
     }
 
     // Releases the scopes that an exception leaving a catch clause body owns: the
@@ -768,16 +825,6 @@ public partial class MirLowerer {
         this.EmitCleanupToDepth(depth, skipLocal, span);
     }
 
-    private void PopScopeWithCleanup(SourceSpan span) {
-        if (this.scopes.Count == 0) { return; }
-        CleanupScope top = this.scopes[this.scopes.Count - 1];
-        this.scopes.RemoveAt(this.scopes.Count - 1);
-        int lockHandle = -1;
-        if (this.scopeLockHandles.Count > 0) {
-            lockHandle = this.scopeLockHandles[this.scopeLockHandles.Count - 1];
-            this.scopeLockHandles.RemoveAt(this.scopeLockHandles.Count - 1);
-        }
-        this.EmitScopeCleanup(top, lockHandle, -1, span);
     // The exception re-raised after a finally leaves every scope down to the enclosing unwind
     // frame (or the whole function), like a `throw` statement there: release them all. This
     // covers what EmitCatchExitCleanup releases (the enclosing catch scopes are a suffix of
@@ -788,6 +835,16 @@ public partial class MirLowerer {
         this.EmitCleanupToDepth(outerDepth, exLocal, span);
     }
 
+    private void PopScopeWithCleanup(SourceSpan span) {
+        if (this.scopes.Count == 0) { return; }
+        CleanupScope top = this.scopes[this.scopes.Count - 1];
+        this.scopes.RemoveAt(this.scopes.Count - 1);
+        int lockHandle = -1;
+        if (this.scopeLockHandles.Count > 0) {
+            lockHandle = this.scopeLockHandles[this.scopeLockHandles.Count - 1];
+            this.scopeLockHandles.RemoveAt(this.scopeLockHandles.Count - 1);
+        }
+        this.EmitScopeCleanup(top, lockHandle, -1, span);
     }
 
     private void TrackOwnedTemp(int tempLocal) {
@@ -846,29 +903,19 @@ public partial class MirLowerer {
         this.stmtOwnedTemps.Clear();
     }
 
+    // A branch-local temp list hides the enclosing statement's temps from FlushStmtTemps, but
+    // they stay live there: a call that throws inside the branch must still release them, so
+    // ComputeCallEhCleanup also walks the saved lists of the current function.
     private List<int> SaveStmtTemps() {
         List<int> saved = this.stmtOwnedTemps;
+        this.savedStmtTemps.Add(saved);
+        this.savedStmtTempOwners.Add(this.curFunc);
         this.stmtOwnedTemps = new List<int>();
         return saved;
     }
 
     private void RestoreStmtTemps(List<int> saved, SourceSpan span) {
         this.FlushStmtTemps(span);
-        this.stmtOwnedTemps = saved;
-    }
-    // A branch-local temp list hides the enclosing statement's temps from FlushStmtTemps, but
-    // they stay live there: a call that throws inside the branch must still release them, so
-    // ComputeCallEhCleanup also walks the saved lists of the current function.
-
-    private void TryEmitDisposeCall(int resLocal, SourceSpan span) {
-        this.savedStmtTemps.Add(saved);
-        this.savedStmtTempOwners.Add(this.curFunc);
-        if (resLocal < 0 || this.symDispose <= 0) { return; }
-        int tid = this.curFunc.Locals[resLocal].TypeId;
-        SemaType ti = this.Sema.Types.GetType(tid);
-        if (ti.SymId <= 0) { return; }
-        int disposeSym = this.FindDisposeSym(ti.SymId, 0);
-        if (disposeSym <= 0) { return; }
         this.PopSavedStmtTemps(saved);
     }
 
@@ -883,6 +930,16 @@ public partial class MirLowerer {
             }
             break;
         }
+        this.stmtOwnedTemps = saved;
+    }
+
+    private void TryEmitDisposeCall(int resLocal, SourceSpan span) {
+        if (resLocal < 0 || this.symDispose <= 0) { return; }
+        int tid = this.curFunc.Locals[resLocal].TypeId;
+        SemaType ti = this.Sema.Types.GetType(tid);
+        if (ti.SymId <= 0) { return; }
+        int disposeSym = this.FindDisposeSym(ti.SymId, 0);
+        if (disposeSym <= 0) { return; }
         List<int> args = new List<int>();
         args.Add(resLocal);
         // The resource may be typed as an interface (`using (IDbConnection c = …)`, Dispose
@@ -1126,16 +1183,6 @@ public partial class MirLowerer {
         return localId;
     }
 
-    private void LowerIfStmt(int nodeId) {
-        AstNode n = this.Arena.GetNode(nodeId);
-        int condLocal = this.LowerExpr(n.A);
-        this.FlushStmtTemps(n.Span);
-
-        int thenBB = this.curFunc.AddBlock();
-        int mergeBB = this.curFunc.AddBlock();
-        int elseBB = n.C >= 0 ? this.curFunc.AddBlock() : mergeBB;
-
-        this.Terminate(MirTerm.MakeBranch(condLocal, thenBB, elseBB, n.Span));
     // True when a statement condition declares `is T name` bindings (lambda bodies excluded).
     // Those bindings live for the statement only: the statement opens a condition scope.
     private bool CondHasPatternBinding(int nodeId) {
@@ -1166,10 +1213,20 @@ public partial class MirLowerer {
         this.EmitScopeCleanup(this.scopes[d], lockHandle, -1, span);
     }
 
-
-        // Then branch
+    private void LowerIfStmt(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
         bool condScope = this.CondHasPatternBinding(n.A);
         if (condScope) { this.PushCondScope(); }
+        int condLocal = this.LowerExpr(n.A);
+        this.FlushStmtTemps(n.Span);
+
+        int thenBB = this.curFunc.AddBlock();
+        int mergeBB = this.curFunc.AddBlock();
+        int elseBB = n.C >= 0 ? this.curFunc.AddBlock() : mergeBB;
+
+        this.Terminate(MirTerm.MakeBranch(condLocal, thenBB, elseBB, n.Span));
+
+        // Then branch
         this.SwitchToBlock(thenBB);
         this.PushScope();
         this.LowerStmt(n.B);
@@ -1190,6 +1247,7 @@ public partial class MirLowerer {
         }
 
         this.SwitchToBlock(mergeBB);
+        if (condScope) { this.PopScopeWithCleanup(n.Span); }
     }
 
     private void LowerWhileStmt(int nodeId) {
@@ -1200,8 +1258,10 @@ public partial class MirLowerer {
 
         this.Terminate(MirTerm.MakeGoto(condBB, n.Span));
 
-        if (condScope) { this.PopScopeWithCleanup(n.Span); }
         this.SwitchToBlock(condBB);
+        int loopScopeDepth = this.scopes.Count;
+        bool condScope = this.CondHasPatternBinding(n.A);
+        if (condScope) { this.PushCondScope(); }
         int condLocal = this.LowerExpr(n.A);
         this.FlushStmtTemps(n.Span);
         int falseBB = condScope ? this.curFunc.AddBlock() : exitBB;
@@ -1212,13 +1272,17 @@ public partial class MirLowerer {
         this.PushScope();
         this.LowerStmt(n.B);
         this.PopScopeWithCleanup(n.Span);
-        int loopScopeDepth = this.scopes.Count;
-        bool condScope = this.CondHasPatternBinding(n.A);
-        if (condScope) { this.PushCondScope(); }
         this.jumpStack.RemoveAt(this.jumpStack.Count - 1);
 
         if (!this.IsCurTerminated()) {
+            if (condScope) { this.EmitTopScopeCleanup(n.Span); }
             this.Terminate(MirTerm.MakeGoto(condBB, n.Span));
+        }
+        if (condScope) {
+            this.SwitchToBlock(falseBB);
+            this.EmitTopScopeCleanup(n.Span);
+            this.Terminate(MirTerm.MakeGoto(exitBB, n.Span));
+            this.PopScopeOnly();
         }
 
         this.SwitchToBlock(exitBB);
@@ -1228,15 +1292,8 @@ public partial class MirLowerer {
         AstNode n = this.Arena.GetNode(nodeId);
         int bodyBB = this.curFunc.AddBlock();
         int condBB = this.curFunc.AddBlock();
-            if (condScope) { this.EmitTopScopeCleanup(n.Span); }
         int exitBB = this.curFunc.AddBlock();
 
-        if (condScope) {
-            this.SwitchToBlock(falseBB);
-            this.EmitTopScopeCleanup(n.Span);
-            this.Terminate(MirTerm.MakeGoto(exitBB, n.Span));
-            this.PopScopeOnly();
-        }
         this.Terminate(MirTerm.MakeGoto(bodyBB, n.Span));
 
         this.SwitchToBlock(bodyBB);
@@ -1292,6 +1349,10 @@ public partial class MirLowerer {
 
         // Condition block
         this.SwitchToBlock(condBB);
+        int loopScopeDepth = this.scopes.Count;
+        bool condScope = n.B >= 0 && this.CondHasPatternBinding(n.B);
+        if (condScope) { this.PushCondScope(); }
+        int falseBB = exitBB;
         if (n.B >= 0) {
             int condLocal = this.LowerExpr(n.B);
             this.FlushStmtTemps(n.Span);
@@ -1303,10 +1364,6 @@ public partial class MirLowerer {
 
         // Body block
         this.SwitchToBlock(bodyBB);
-        int loopScopeDepth = this.scopes.Count;
-        bool condScope = n.B >= 0 && this.CondHasPatternBinding(n.B);
-        if (condScope) { this.PushCondScope(); }
-        int falseBB = exitBB;
         this.jumpStack.Add(new JumpTarget(exitBB, stepBB, loopScopeDepth, true));
         this.PushScope();
         this.LowerStmt(n.D);
@@ -1314,7 +1371,14 @@ public partial class MirLowerer {
         this.jumpStack.RemoveAt(this.jumpStack.Count - 1);
 
         if (!this.IsCurTerminated()) {
+            if (condScope) { this.EmitTopScopeCleanup(n.Span); }
             this.Terminate(MirTerm.MakeGoto(stepBB, n.Span));
+        }
+        if (condScope) {
+            this.SwitchToBlock(falseBB);
+            this.EmitTopScopeCleanup(n.Span);
+            this.Terminate(MirTerm.MakeGoto(exitBB, n.Span));
+            this.PopScopeOnly();
         }
 
         // Increment step block
@@ -1324,15 +1388,8 @@ public partial class MirLowerer {
             if (inc.Kind == AstKind.NodeList) {
                 for (int i = 0; i < inc.ListLen; i = i + 1) {
                     this.LowerExpr(this.Arena.GetChild(n.C, i));
-            if (condScope) { this.EmitTopScopeCleanup(n.Span); }
                     this.FlushStmtTemps(n.Span);
                 }
-        if (condScope) {
-            this.SwitchToBlock(falseBB);
-            this.EmitTopScopeCleanup(n.Span);
-            this.Terminate(MirTerm.MakeGoto(exitBB, n.Span));
-            this.PopScopeOnly();
-        }
             } else {
                 this.LowerExpr(n.C);
                 this.FlushStmtTemps(n.Span);
@@ -1746,6 +1803,13 @@ public partial class MirLowerer {
     // return/break/continue/goto that leaves its try), each time at that path's scope depth.
     // Labels declared inside it belong to that instance: give them fresh blocks and depths
     // measured from where this copy is lowered, then restore the outer bindings.
+    private void LowerFinallyBodyIn(int finNode, int catchExLocal) {
+        int saved = this.curCatchExLocal;
+        this.curCatchExLocal = catchExLocal;
+        this.LowerFinallyBody(finNode);
+        this.curCatchExLocal = saved;
+    }
+
     private void LowerFinallyBody(int finNode) {
         List<int> names = new List<int>();
         this.CollectLabelNames(finNode, names);
@@ -1756,13 +1820,6 @@ public partial class MirLowerer {
         List<int> savedBlocks = new List<int>();
         List<int> savedDepths = new List<int>();
         for (int i = 0; i < names.Count; i = i + 1) {
-    private void LowerFinallyBodyIn(int finNode, int catchExLocal) {
-        int saved = this.curCatchExLocal;
-        this.curCatchExLocal = catchExLocal;
-        this.LowerFinallyBody(finNode);
-        this.curCatchExLocal = saved;
-    }
-
             int bb = -1;
             int dp = -1;
             if (this.curLabelBlocks.TryGetValue(names[i], out bb)) { this.curLabelBlocks.Remove(names[i]); } else { bb = -1; }
@@ -1974,6 +2031,7 @@ public partial class MirLowerer {
             }
             this.SwitchToBlock(lblBB);
             this.curLabelScopeDepths[n.NameId] = this.scopes.Count;
+            this.curLabelArcMarks[lblBB] = this.scopes.Count > 0 ? this.scopes[this.scopes.Count - 1].ArcLocals.Count : 0;
         }
         if (n.A >= 0) {
             this.LowerStmt(n.A);
@@ -1984,7 +2042,6 @@ public partial class MirLowerer {
         AstNode n = this.Arena.GetNode(nodeId);
         if (n.A >= 0 || n.NameId <= 0) { return; }
         int lblBB = this.GetOrCreateLabelBlock(n.NameId);
-            this.curLabelArcMarks[lblBB] = this.scopes.Count > 0 ? this.scopes[this.scopes.Count - 1].ArcLocals.Count : 0;
         int targetDepth = this.scopes.Count;
         int scannedDepth = 0;
         if (this.curLabelScopeDepths.TryGetValue(n.NameId, out scannedDepth)) {
@@ -1995,20 +2052,10 @@ public partial class MirLowerer {
         this.DiscardPendingExceptionForJump(cleanupDepth, n.Span);
         this.EmitUnwindExitToDepth(cleanupDepth, n.Span);
         this.EmitCleanupToDepth(cleanupDepth, -1, n.Span);
+        this.EmitBackwardGotoRedeclCleanup(lblBB, targetDepth, n.Span);
         this.Terminate(MirTerm.MakeGoto(lblBB, n.Span));
     }
 
-    // Releases the pending-exception keeps a break/continue/goto invalidates and, when
-    // that transfer really discarded an in-flight exception, empties the TLS CurrentExc
-    // slot for it (see LowerReturnStmt and ReleasePendingExceptionKeeps).
-    private void DiscardPendingExceptionForJump(int jumpDepth, SourceSpan span) {
-        if (this.ReleasePendingExceptionKeeps(false, jumpDepth, span)) {
-            this.Emit(MirInst.MakeEhSetCurrent(-1, span));
-        }
-        this.EmitBackwardGotoRedeclCleanup(lblBB, targetDepth, n.Span);
-    }
-
-    // Emits the release of the pending-exception keeps that a control transfer invalidates.
     // Backward goto inside the label's own scope: owned locals declared after the label are
     // re-declared once control comes back, so release them now and null the slots (a later
     // exit path still runs the scope cleanup on them).
@@ -2026,6 +2073,16 @@ public partial class MirLowerer {
         }
     }
 
+    // Releases the pending-exception keeps a break/continue/goto invalidates and, when
+    // that transfer really discarded an in-flight exception, empties the TLS CurrentExc
+    // slot for it (see LowerReturnStmt and ReleasePendingExceptionKeeps).
+    private void DiscardPendingExceptionForJump(int jumpDepth, SourceSpan span) {
+        if (this.ReleasePendingExceptionKeeps(false, jumpDepth, span)) {
+            this.Emit(MirInst.MakeEhSetCurrent(-1, span));
+        }
+    }
+
+    // Emits the release of the pending-exception keeps that a control transfer invalidates.
     //
     // A transfer that leaves the finally region discards the pending exception, so the
     // reference kept for it must go; a transfer that stays inside the region leaves the
@@ -2701,6 +2758,14 @@ public partial class MirLowerer {
     // True when the delegate read by `nodeId` comes from a slot no callee can reassign while
     // the call runs (non-captured local/param), or is already an owned temporary (call
     // result, new lambda). Borrowed reads of cells, fields, statics and elements are not.
+    // A local/parameter living in a heap cell shared with closures: a callback can reassign it
+    // while a call on it is running.
+    private bool IsCellCapturedSym(int symId) {
+        if (this.curMutableCaptureSyms != null && this.curMutableCaptureSyms.Contains(symId)) { return true; }
+        bool isCell = false;
+        return this.curCaptureIsCell.TryGetValue(symId, out isCell) && isCell;
+    }
+
     private bool IsCallStableDelegateSlot(int nodeId) {
         AstNode n = this.Arena.GetNode(nodeId);
         if (n.Kind == AstKind.Ident) {
@@ -3100,8 +3165,36 @@ public partial class MirLowerer {
         return resLocal;
     }
 
+    // S12 (docs/SPEC.md §6.4): a subscription target reached from `this` (`Click`, `this.x.Click`,
+    // `x.Click` with x an instance member) is owned by the subscriber itself.
+    private bool SubscriptionRootedAtThis(int nodeId) {
+        int cur = nodeId;
+        int guard = 0;
+        while (cur >= 0 && guard < 64) {
+            guard = guard + 1;
+            AstNode e = this.Arena.GetNode(cur);
+            if (e.Kind == AstKind.ThisExpr) { return true; }
+            if (e.Kind == AstKind.Ident) {
+                int sym = this.Sema.GetNodeSymbol(cur);
+                if (sym <= 0) { return false; }
+                Symbol s = this.Sema.Symbols.GetSymbol(sym);
+                return (s.Kind == SymbolKind.Field || s.Kind == SymbolKind.Property) && !s.IsStatic();
+            }
+            if (e.Kind == AstKind.MemberAccess || e.Kind == AstKind.IndexAccess) {
+                cur = e.A;
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+
     private int LowerAssign(int nodeId, int exprType) {
         AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Op == TokenKind.PlusEq && n.B >= 0 && this.Arena.GetNode(n.B).Kind == AstKind.LambdaExpr &&
+            (this.curThisLocal >= 0 || this.curThisCaptureOffset >= 0) && this.SubscriptionRootedAtThis(n.A)) {
+            this.weakThisLambdaNode = n.B;
+        }
         int lhsType = this.GetNodeTypeSubst(n.A);
         if (lhsType <= 0) { lhsType = exprType; }
         lhsType = this.Sema.Types.UnwrapRef(lhsType);
@@ -3344,8 +3437,10 @@ public partial class MirLowerer {
             int baseLoc = this.LowerStructReceiverArg(target.A, n.Span);
             if (ms.Kind == SymbolKind.Property) {
                 int ownerGen = recvUnwrapped > 0 ? MirGenericBuilder.ResolveAncestorTypeForOwner(this.Arena, this.Sema, this.Interner, recvUnwrapped, ms.ParentSymId) : 0;
+                this.propBaseRecv = this.IsBaseExprNode(target.A);
                 int curVal = this.LowerPropertyRead(memSymId, baseLoc, ownerGen, lhsType, n.Span);
                 int newVal = this.EmitSingleEvalNewValue(nodeId, curVal, lhsType);
+                this.propBaseRecv = this.IsBaseExprNode(target.A);
                 this.LowerPropertyWrite(memSymId, baseLoc, ownerGen, newVal, lhsType, n.Span);
                 return newVal;
             }
@@ -3445,6 +3540,7 @@ public partial class MirLowerer {
             if (ms.IsValid() && ms.Kind == SymbolKind.Property) {
                 int rType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(target.A));
                 int ownerGen = rType > 0 ? MirGenericBuilder.ResolveAncestorTypeForOwner(this.Arena, this.Sema, this.Interner, rType, ms.ParentSymId) : 0;
+                this.propBaseRecv = this.IsBaseExprNode(target.A);
                 this.LowerPropertyWrite(memSymId, baseLoc, ownerGen, valLocal, valType, span);
                 return;
             }
@@ -3711,6 +3807,7 @@ public partial class MirLowerer {
         bool isIfaceCall = false;
         int vslot = -1;
         int indirectCalleeLocal = -1;
+        int retireRecvTemp = -1;
         int ownerGenericTypeId = 0;
 
         if (callSymId > 0) {
@@ -3803,8 +3900,23 @@ public partial class MirLowerer {
                                         // C# evaluates the receiver before the arguments:
                                         // `r.M(r = other)` calls M on the old r.
                                         shouldPin = true;
+                                    } else if (rSym > 0 && this.IsCellCapturedSym(rSym) &&
+                                               !this.IsCallStableDelegateSlot(callee.A)) {
+                                        // A captured (cell) local can be overwritten by a callback the
+                                        // method runs: `r.Fire()` whose callback does `r = null`.
+                                        shouldPin = true;
                                     }
                                 }
+                            }
+                            // A receiver produced by a call (`a.ReturnThis().Observe()`) is retired as
+                            // soon as the call consuming it returns, not at the end of the statement.
+                            if (recvNode.Kind == AstKind.Call && this.NeedsArcType(recvLocTy) &&
+                                !this.Sema.Types.IsValueType(recvLocTy) &&
+                                this.Sema.Types.GetType(recvLocTy).Kind != TypeKind.Ref &&
+                                (cs.Flags & AstFlags.Async()) == 0 &&
+                                this.Sema.Types.GetType(this.ExtractFuncRetType(cs.TypeId)).Kind != TypeKind.Ref &&
+                                this.stmtOwnedTemps.Contains(recvLoc)) {
+                                retireRecvTemp = recvLoc;
                             }
                             if (shouldPin) {
                                 int pinLoc = this.AllocTemp(recvLocTy, n.Span);
@@ -3812,6 +3924,11 @@ public partial class MirLowerer {
                                 this.Emit(MirInst.MakeArcOp(MirOp.Retain, pinLoc, recvLocTy, n.Span));
                                 this.TrackOwnedTemp(pinLoc);
                                 recvLoc = pinLoc;
+                                // The pin only has to outlive the call it guards.
+                                if ((cs.Flags & AstFlags.Async()) == 0 &&
+                                    this.Sema.Types.GetType(this.ExtractFuncRetType(cs.TypeId)).Kind != TypeKind.Ref) {
+                                    retireRecvTemp = pinLoc;
+                                }
                             }
                         }
                         argLocals.Add(recvLoc);
@@ -3873,9 +3990,25 @@ public partial class MirLowerer {
             }
         }
 
+        // Delegate invocation: parameter types come from the delegate's signature.
+        List<int> indirectParamTypes = null;
+        if (callSymId <= 0 && indirectCalleeLocal >= 0) {
+            int dTy = this.Sema.Types.UnwrapRef(this.curFunc.Locals[indirectCalleeLocal].TypeId);
+            int dSig = this.Sema.Types.GetType(dTy).Kind == TypeKind.Func ? dTy : this.Sema.Types.ExtractDelegateFuncSig(dTy, this.Sema.Symbols);
+            if (dSig > 0 && this.Sema.Types.GetType(dSig).Kind == TypeKind.Func) {
+                indirectParamTypes = this.Sema.Types.GetTypeArgs(dSig);
+            }
+        }
         for (int i = 0; i < n.ListLen; i = i + 1) {
             int argNodeId = this.Arena.GetChild(nodeId, i);
             int argLoc = -1;
+            if (indirectParamTypes != null && i < indirectParamTypes.Count && argNodeId >= 0) {
+                int pType = this.SubstType(indirectParamTypes[i]);
+                int bindElem = 0;
+                if (this.ShouldSynthesizeBinding(pType, argNodeId, out bindElem)) {
+                    argLoc = this.LowerBindingValue(pType, bindElem, argNodeId, n.Span);
+                }
+            }
             if (callSymId > 0 && argNodeId >= 0) {
                 int pCount = this.Sema.Symbols.GetParamCount(callSymId);
                 if (i < pCount) {
@@ -3967,6 +4100,9 @@ public partial class MirLowerer {
             this.Emit(MirInst.MakeCallIndirect(dst, exprType, indirectCalleeLocal, argStart, argLocals.Count, n.Span));
         }
 
+        if (retireRecvTemp >= 0 && retireRecvTemp != dst && !this.IsCurTerminated() && this.TryTakeOwnedTemp(retireRecvTemp)) {
+            this.Emit(MirInst.MakeArcOp(MirOp.Release, retireRecvTemp, this.curFunc.Locals[retireRecvTemp].TypeId, n.Span));
+        }
         if (dst >= 0 && this.NeedsArcType(exprType)) {
             this.TrackOwnedTemp(dst);
         }
@@ -4128,6 +4264,7 @@ public partial class MirLowerer {
                 int pRecv = ms.IsStatic() ? -1 : this.LowerStructReceiverArg(n.A, n.Span);
                 int rType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(n.A));
                 int ownerGen = rType > 0 ? MirGenericBuilder.ResolveAncestorTypeForOwner(this.Arena, this.Sema, this.Interner, rType, ms.ParentSymId) : 0;
+                this.propBaseRecv = this.IsBaseExprNode(n.A);
                 return this.LowerPropertyRead(memSymId, pRecv, ownerGen, exprType, n.Span);
             }
             if (ms.IsStatic()) {

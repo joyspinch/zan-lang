@@ -4345,6 +4345,17 @@ add_test(NAME case_selfhost_parity_r9
     -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
 set_tests_properties(case_selfhost_parity_r9 PROPERTIES TIMEOUT 600
   LABELS "full;standard")
+add_test(NAME case_selfhost_parity_r10
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/selfhost_parity_r10.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/selfhost_parity_r10.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/selfhost_parity_r10${_exe_ext}
+    "-DEXTRA_FLAGS=-O1;--check-leaks;--arc-guard"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_selfhost_parity_r10 PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
   LABELS "full;standard")
 
 # Native C++ exceptions crossing Zan frames (Itanium ABI targets): every [DllImport] call
