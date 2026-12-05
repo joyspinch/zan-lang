@@ -7,6 +7,33 @@ namespace Zan.Compiler.Codegen;
 
 // Atomic & Volatile hardware intrinsic lowering dispatched by IntrinsicKind.
 public partial class IntrinsicCodegen {
+    /// <summary>Per-call constant argument values set by MirCodegen (long.MinValue = not constant).</summary>
+    public long[] ArgConsts;
+    private int curOrder = LlvmAtomicOrdering.SequentiallyConsistent;
+
+    // System.MemoryOrder argument `idx` -> LLVM ordering, legal for the access kind
+    // (0 load, 1 store, 2 read-modify-write / CAS success, 3 CAS failure). A missing or
+    // non-constant order stays sequentially consistent.
+    private int OrderArg(int idx, int access) {
+        if (this.ArgConsts == null || idx >= this.ArgConsts.Length || this.ArgConsts[idx] == long.MinValue) {
+            return LlvmAtomicOrdering.SequentiallyConsistent;
+        }
+        long mo = this.ArgConsts[idx];
+        int o = LlvmAtomicOrdering.SequentiallyConsistent;
+        if (mo == 0L) { o = LlvmAtomicOrdering.Monotonic; }
+        else if (mo == 1L || mo == 2L) { o = LlvmAtomicOrdering.Acquire; }
+        else if (mo == 3L) { o = LlvmAtomicOrdering.Release; }
+        else if (mo == 4L) { o = LlvmAtomicOrdering.AcquireRelease; }
+        if (access == 0 || access == 3) {
+            if (o == LlvmAtomicOrdering.Release) { return access == 0 ? LlvmAtomicOrdering.SequentiallyConsistent : LlvmAtomicOrdering.Monotonic; }
+            if (o == LlvmAtomicOrdering.AcquireRelease) { return LlvmAtomicOrdering.Acquire; }
+        } else if (access == 1) {
+            if (o == LlvmAtomicOrdering.Acquire) { return LlvmAtomicOrdering.SequentiallyConsistent; }
+            if (o == LlvmAtomicOrdering.AcquireRelease) { return LlvmAtomicOrdering.Release; }
+        }
+        return o;
+    }
+
     private bool TryEmitAtomicOrVolatileIntrinsic(
         IntrinsicKind kind,
         nint[] argVals,
@@ -23,9 +50,12 @@ public partial class IntrinsicCodegen {
         int argc = argVals != null ? argVals.Length : 0;
 
         switch (kind) {
-            case IntrinsicKind.AtomicFence:
-                this.builder.BuildFence(LlvmAtomicOrdering.SequentiallyConsistent, false, "");
+            case IntrinsicKind.AtomicFence: {
+                int fo = this.OrderArg(0, 2);
+                // A relaxed fence orders nothing (and is not valid LLVM).
+                if (fo != LlvmAtomicOrdering.Monotonic) { this.builder.BuildFence(fo, false, ""); }
                 return true;
+            }
             case IntrinsicKind.AtomicCompilerFence:
             case IntrinsicKind.AtomicPause:
                 this.builder.BuildFence(LlvmAtomicOrdering.SequentiallyConsistent, true, "");
@@ -45,16 +75,16 @@ public partial class IntrinsicCodegen {
                 return false;
 
             case IntrinsicKind.AtomicLoad:
-                if (argc >= 1) { return this.EmitAtomicLoadCore(argVals[0], false, retTypeId, false, out outVal, out outTypeId); }
+                if (argc >= 1) { this.curOrder = this.OrderArg(1, 0); return this.EmitAtomicLoadCore(argVals[0], false, retTypeId, false, out outVal, out outTypeId); }
                 return false;
             case IntrinsicKind.AtomicLoadAt:
-                if (argc >= 1) { return this.EmitAtomicLoadCore(argVals[0], true, retTypeId, false, out outVal, out outTypeId); }
+                if (argc >= 1) { this.curOrder = this.OrderArg(1, 0); return this.EmitAtomicLoadCore(argVals[0], true, retTypeId, false, out outVal, out outTypeId); }
                 return false;
             case IntrinsicKind.AtomicStore:
-                if (argc >= 2) { return this.EmitAtomicStoreCore(argVals[0], false, argVals[1], argTids[1], false); }
+                if (argc >= 2) { this.curOrder = this.OrderArg(2, 1); return this.EmitAtomicStoreCore(argVals[0], false, argVals[1], argTids[1], false); }
                 return false;
             case IntrinsicKind.AtomicStoreAt:
-                if (argc >= 2) { return this.EmitAtomicStoreCore(argVals[0], true, argVals[1], argTids[1], false); }
+                if (argc >= 2) { this.curOrder = this.OrderArg(2, 1); return this.EmitAtomicStoreCore(argVals[0], true, argVals[1], argTids[1], false); }
                 return false;
             case IntrinsicKind.AtomicExchange:
                 if (argc >= 2) { return this.EmitAtomicRmwCore(LlvmAtomicRmwBinOp.Xchg, argVals[0], false, argVals[1], argTids[1], retTypeId, out outVal, out outTypeId); }
@@ -234,7 +264,7 @@ public partial class IntrinsicCodegen {
         if (isVolatileOnly) {
             this.builder.SetVolatile(ld, true);
         } else {
-            this.builder.SetOrdering(ld, LlvmAtomicOrdering.SequentiallyConsistent);
+            this.builder.SetOrdering(ld, this.curOrder);
         }
         outVal = this.AtomicFromIntBits(ld, retTypeId, convKind);
         outTypeId = retTypeId;
@@ -258,7 +288,7 @@ public partial class IntrinsicCodegen {
         if (isVolatileOnly) {
             this.builder.SetVolatile(st, true);
         } else {
-            this.builder.SetOrdering(st, LlvmAtomicOrdering.SequentiallyConsistent);
+            this.builder.SetOrdering(st, this.curOrder);
         }
         return true;
     }
@@ -279,7 +309,7 @@ public partial class IntrinsicCodegen {
         nint intTy = this.AtomicIntTypeForElem(effTid, out alignBytes, out convKind);
         nint ptr = this.AtomicTargetPtr(addrVal, isRawAddr);
         nint bits = this.AtomicToIntBits(val, intTy, convKind);
-        nint oldBits = this.builder.BuildAtomicRmw(rmwOp, ptr, bits, LlvmAtomicOrdering.SequentiallyConsistent, false);
+        nint oldBits = this.builder.BuildAtomicRmw(rmwOp, ptr, bits, this.OrderArg(2, 2), false);
         this.builder.SetAlignment(oldBits, alignBytes);
         outVal = this.AtomicFromIntBits(oldBits, effTid, convKind);
         outTypeId = effTid;
@@ -308,8 +338,8 @@ public partial class IntrinsicCodegen {
             ptr,
             expBits,
             desBits,
-            LlvmAtomicOrdering.SequentiallyConsistent,
-            LlvmAtomicOrdering.Acquire,
+            this.OrderArg(3, 2),
+            this.OrderArg(4, 3),
             false
         );
         this.builder.SetAlignment(pair, alignBytes);

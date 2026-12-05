@@ -614,6 +614,11 @@ public partial class MirCodegen {
             if (fnVal != 0 && !fn.IsExtern && fn.Blocks.Count > 0 && this.WantsOptSizeAttr(fn)) {
                 this.mod.AddFunctionAttr(fnVal, "optsize");
             }
+            if (fnVal != 0 && !fn.IsExtern && fn.Blocks.Count > 0 && fn.SymId > 0 && this.mir.Symbols != null) {
+                int xf = this.mir.Symbols.GetSymbol(fn.SymId).ExtraFlags;
+                if ((xf & SymExtraFlags.NoInline()) != 0) { this.mod.AddFunctionAttr(fnVal, "noinline"); }
+                if ((xf & SymExtraFlags.Cold()) != 0) { this.mod.AddFunctionAttr(fnVal, "cold"); }
+            }
 
             this.funcDecls.Add(new FuncDeclInfo(f, fn.SymId, mangled, fnVal, fnTy, fn.ReturnTypeId, paramTypeIds, fn.IsExtern));
         }
@@ -628,6 +633,43 @@ public partial class MirCodegen {
         }
         return rtFlags != 0 && (rtFlags & RuntimeSourceFlags.SpeedOpt) == 0 &&
             !this.opts.OptimizeForSize && this.opts.OptLevel > 0;
+    }
+
+    // Compile-time integer value of each call argument (long.MinValue when not a constant):
+    // a single-definition `const_int` local in the current function.
+    private MirFunc constDefsFunc;
+    private long[] constDefs;
+
+    private long[] ConstArgsOf(int argStart, int argLen) {
+        if (this.constDefsFunc != this.curFunc) {
+            int n = this.curFunc.Locals.Count;
+            long[] vals = new long[n];
+            int[] defs = new int[n];
+            for (int i = 0; i < n; i = i + 1) { vals[i] = long.MinValue; }
+            for (int b = 0; b < this.curFunc.Blocks.Count; b = b + 1) {
+                MirBlock blk = this.curFunc.Blocks[b];
+                for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                    MirInst inst = blk.Insts[k];
+                    int d = inst.DstLocal;
+                    if (d < 0 || d >= n) { continue; }
+                    defs[d] = defs[d] + 1;
+                    vals[d] = inst.Op == MirOp.ConstInt ? inst.IntVal : long.MinValue;
+                }
+                int tr = blk.Term.RetLocal;
+                if (blk.Term.Kind == MirTermKind.Invoke && tr >= 0 && tr < n) { defs[tr] = defs[tr] + 2; }
+            }
+            for (int i = 0; i < n; i = i + 1) {
+                if (defs[i] != 1 || this.curFunc.Locals[i].IsParam) { vals[i] = long.MinValue; }
+            }
+            this.constDefs = vals;
+            this.constDefsFunc = this.curFunc;
+        }
+        long[] res = new long[argLen];
+        for (int i = 0; i < argLen; i = i + 1) {
+            int l = this.curFunc.ArgPool[argStart + i];
+            res[i] = (l >= 0 && l < this.constDefs.Length) ? this.constDefs[l] : long.MinValue;
+        }
+        return res;
     }
 
     private int DefinitionLinkage(MirFunc fn, bool isStubbedExtern, int rtFlags) {
@@ -2423,6 +2465,7 @@ public partial class MirCodegen {
             }
             nint outVal = 0;
             int outTid = effRetTid;
+            this.intrinsics.ArgConsts = IntrinsicCatalog.IsAtomicOrVolatile(kind) ? this.ConstArgsOf(argStart, argLen) : null;
             if (this.intrinsics.TryEmit(kind, argVals, argTids, effRetTid, out outVal, out outTid)) {
                 if (outVal != 0 && dstLocal >= 0 && outTid != this.mir.Types.TypeVoid) {
                     int dstTid = this.curFunc.Locals[dstLocal].TypeId;

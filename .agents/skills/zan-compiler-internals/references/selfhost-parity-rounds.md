@@ -1051,3 +1051,10 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
 - **评测别信首跑**：macOS 首次执行新二进制约多 0.36s（首执行扫描），计时取第二次。
 - **未追的差距**：`i.ToString()`（Stage0 计时 0ms，疑似整段被优化掉）与短串分配——纯 Zan 分配器（`WrapFreeImpl`/`SmallCls`/`pthread_getspecific`）在拼接剖面里占大头；List 是前奏类、Stage0 是内建融合布局。
 - `case_selfhost_parity_r11`（`-O1 --check-leaks --arc-guard`）守住以上各条。
+
+## 第 14 轮：MemoryOrder 真正生效、`[NoInline]` / `[Cold]`（2026-12-05）
+
+- **两个编译器都把 `Atomic.*(…, MemoryOrder.X)` 一律发成 seq_cst**：order 实参被忽略，arm64 上每个 Relaxed 读都是 `ldar`、每个 RMW 都是 `*al`。纯 Zan 运行时（分配器、ARC 头部、调度器）照 C 运行时标注了 Relaxed/Acquire/Release，却全付了顺序一致的代价。zanc2 现在按常量实参映射（`IntrinsicCodegen.OrderArg`；MirCodegen 先用 `ConstArgsOf` 取单定义 `const_int` 局部）：Relaxed→monotonic、Consume/Acquire→acquire、Release→release、AcqRel→acq_rel；对访问种类非法的组合向强处收（load 的 Release→seq_cst、store 的 Acquire→seq_cst、CAS 失败序 Release→monotonic、AcqRel→acquire），非常量或缺省仍 seq_cst；`Fence(Relaxed)` 不发指令。WrapFreeImpl 的 acquire/release 指令 18→3，拼接基准再快 ~11%。Stage0 仍是 seq_cst（更强，结果一致）。
+- **降序之后要扫并发用例**：194 个 thread/async/task/atomic/channel conformance 经 zanc2 跑完，190 通过；余下 Windows 专属 1、`.out` 无尾换行 1、`task_action_selected_public` 本来就不编译 1，以及 `async_gate_lifetime` 退出时 arc-guard 报重复释放——把 order 强制回 seq_cst、关掉借用返回/三段拼接/恒等哈希都照样复现，是既有 zanc2 ARC 缺陷，另立题。
+- **`[NoInline]` / `[Cold]`**（Rust `#[inline(never)]` / `#[cold]`、Go `//go:noinline`）：Binder 记 `SymExtraFlags.NoInline/Cold`（Cold 隐含 NoInline），codegen 发 LLVM `noinline` / `cold`。运行时慢路径（`CacheGetSlow`、`SmallSlow`、`FatalBlock` 标 Cold，`DrainRemote` 标 NoInline）原先被内联进 `SmallCls`，快路径每次保存 12 个寄存器；现在只剩 3 对。Stage0 忽略未知特性，同一份运行时源码两边都能编。
+- `case_selfhost_parity_r12`（`-O1 --check-leaks --arc-guard`，真工作线程）守住以上各条。
