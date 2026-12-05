@@ -551,7 +551,7 @@ GUI 窗口 HTML 与片段在发布时逐项声明。直接调用 zanc 时传入
 | linux-riscv64（别名 riscv64） | musl 静态 | RISC-V 64 |
 | riscv32（别名 esp32c3） | bare-metal | ESP32-C3/C6；仅 .o 输出 |
 | macos-x64 / macos-arm64 | Apple | macOS |
-| wasm32 | WASI | 浏览器/Node；EH 已支持；socket 不支持（清晰报错） |
+| wasm32 | WASI | 浏览器/Node；EH 已支持；socket 不支持（清晰报错）；zanc2：`zanc2 app.zan --auto-stdlib --target wasm32 -o app.wasm`（别名即 `wasm32-wasi`，运行时自动从源码编入） |
 | android-x64 / android-arm64 | bionic API 28+ | 配 --emit-apk 出 APK |
 | ios-arm64 | Apple iOS | iPhone/iPad；配 --emit-ipa 或 -o <app.ipa> 出免证书 Ad-hoc 签名 IPA |
 | ohos-x64 / ohos-arm64 | musl 静态 | OpenHarmony |
@@ -773,7 +773,7 @@ python3 scripts/zanc2_diff_gate.py --zanc build/zanc.exe --zanc2 build/zanc2.exe
 | `-l <lib>`, `--link-lib <lib>` | 可重复 | 链接系统库或原生库 |
 | `--runtime-obj <path>` | 自动探测 | 覆盖自动探测的核心微运行时目标文件（默认自动定位 `zanc2_zanrt_core.obj` 及按需伴随运行库） |
 | `--fast-alloc` / `--no-fast-alloc` | 关 | 可选启用纯 Zan slab 分配器（`zanrt_mem`，通过 `--wrap=malloc/free/calloc/realloc` 覆写标准分配器，非 Apple 目标可用） |
-| `--runtime-from-source` / `--no-runtime-from-source` | 关 | 闭世界运行时：不再链接预编译的 `zanc2_zanrt_core` / `libzantimer.a` / `libzancrash.a` / `zanrt_*` 对象，而是把纯 Zan 运行时源码（`$ZAN_RUNTIME_SRC`，否则编译器旁的 `runtime/`、`../src/runtime`、`../../src/runtime`，再否则 `./src/runtime`）与程序编成**同一个模块**，LLVM 可把 ARC/字符串等运行时调用内联进程序代码，并丢弃用不到的部分。按 CMake 规则分组取文件：Core（`-O2`，保留运行时检查）、IO 反应器的多 worker 版（`-O2 -DZAN_CO_DRIVER`）、timer/crash/sync/file/decimal（`-Os`）、inflate（`-O2`）；slab 分配器只在 `--fast-alloc` 会链 `zanrt_mem` 时加入；除 Core 外各组按文件保持 `--no-runtime-checks`。优化档按函数生效：运行时函数沿用其预编译对象的档位（`-Os` 组打 `optsize`，`-O2` 组不打），不随模块整体变化。运行时导出改为内部链接；同名 `[Weak]` 回退让位给强定义（含 codegen 自发射的 `zan_backend_delegate_invoke`）。运行时类型不出 vtable/反射记录。crash 的 `[ModuleInitializer]` 只在程序本身需要 IO/async 时保留（与预编译归档的按需拉入一致）。只作用于原生可执行文件：`-c`、`--emit ll/bc/lib/dll`、wasm 与显式 `--runtime-obj` 仍走预编译路径；找不到源码时告警（`D0020`）并回退；程序在全局命名空间声明了运行时源码按类型使用的同名类型（如自定义 `NativeMemory`，会遮蔽运行时经隐式 `System` 导入找到的那个）时告警（`D0021`）并回退。`libzancrypto.a`（C SIMD 成员）照常链接。单模块出码（不分 codegen unit），每次构建多约 1.5 s 编译时间 |
+| `--runtime-from-source` / `--no-runtime-from-source` | 关 | 闭世界运行时：不再链接预编译的 `zanc2_zanrt_core` / `libzantimer.a` / `libzancrash.a` / `zanrt_*` 对象，而是把纯 Zan 运行时源码（`$ZAN_RUNTIME_SRC`，否则编译器旁的 `runtime/`、`../src/runtime`、`../../src/runtime`，再否则 `./src/runtime`）与程序编成**同一个模块**，LLVM 可把 ARC/字符串等运行时调用内联进程序代码，并丢弃用不到的部分。按 CMake 规则分组取文件：Core（`-O2`，保留运行时检查）、IO 反应器的多 worker 版（`-O2 -DZAN_CO_DRIVER`）、timer/crash/sync/file/decimal（`-Os`）、inflate（`-O2`）；slab 分配器只在 `--fast-alloc` 会链 `zanrt_mem` 时加入；除 Core 外各组按文件保持 `--no-runtime-checks`。优化档按函数生效：运行时函数沿用其预编译对象的档位（`-Os` 组打 `optsize`，`-O2` 组不打），不随模块整体变化。运行时导出改为内部链接；同名 `[Weak]` 回退让位给强定义（含 codegen 自发射的 `zan_backend_delegate_invoke`）。运行时类型不出 vtable/反射记录。crash 的 `[ModuleInitializer]` 只在程序本身需要 IO/async 时保留（与预编译归档的按需拉入一致）。只作用于可执行文件：`-c`、`--emit ll/bc/lib/dll` 与显式 `--runtime-obj` 仍走预编译路径；`--target wasm32` 的可执行文件没有预编译纯 Zan 运行时，**总是**按此方式编入运行时（WASI 单线程子集：Core、timer、crash、`rt_sync_wasm`、`rt_co`、file、decimal、inflate），并对 `toolchain/wasm32`（crt1.o + wasi-libc）链成 WASI 命令模块（`_start` 入口），可直接 `node` WASI 或 `toolchain/wasm32/web` 宿主运行；找不到源码时告警（`D0020`）并回退；程序在全局命名空间声明了运行时源码按类型使用的同名类型（如自定义 `NativeMemory`，会遮蔽运行时经隐式 `System` 导入找到的那个）时告警（`D0021`）并回退。`libzancrypto.a`（C SIMD 成员）照常链接。单模块出码（不分 codegen unit），每次构建多约 1.5 s 编译时间 |
 | `--clang <path>` | 自动探测 | 显式指定 clang / 链接器驱动路径 |
 | `--no-prelude` | 关 | 禁用自动注入最小内置 Core Prelude |
 

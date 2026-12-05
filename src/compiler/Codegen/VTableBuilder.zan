@@ -11,7 +11,9 @@ namespace Zan.Compiler.Codegen;
 // Builds read-only global VTable & Interface Dispatch Tables and emits O(1) RTTI
 // lookup helpers for virtual dispatch, interface calls, and runtime `is`/`as` checks.
 //
-// Global VTable struct layout (naturally 8-byte aligned):
+// Global VTable struct layout (offsets shown for 64-bit targets; the record is an LLVM struct
+// with natural alignment, so on wasm32 the pointer fields shrink to 4 bytes and fields [4..8]
+// sit at +28/+32/+36/+40/+44 -- read fields through VtFieldPtr/VtSlotPtr, never byte offsets):
 //   [+0]   i64 type_id          (SymId for regular classes; 0x00100000 + SpecId for generic specs)
 //   [+8]   ptr base_vtable_ptr  (pointer to parent class VTable global, or null)
 //   [+16]  i64 iface_count      (number of implemented interfaces)
@@ -22,7 +24,6 @@ namespace Zan.Compiler.Codegen;
 //   [+56]  ptr hash_fn          (class GetHashCode() override, or null = identity hash)
 //   [+64+] [N x ptr] vmethods   (virtual method function pointers indexed by SlotIndex)
 public class VTableBuilder {
-    private const ulong VMethodTableOffset = 64UL;
     public const int BoxPrimSiteIdBase = 0x00300000;
     public const int BoxPrimBool = 1;
     public const int BoxPrimI8 = 2;
@@ -86,6 +87,7 @@ public class VTableBuilder {
     private nint genericRttiTy;
 
     private nint fnGetVTable;
+    private nint vtAccessTy;
     private nint fnGetVTableTy;
     private nint fnIsClass;
     private nint fnIsClassTy;
@@ -139,6 +141,7 @@ public class VTableBuilder {
         this.genericRttiTy = 0;
 
         this.fnGetVTable = 0;
+        this.vtAccessTy = 0;
         this.fnGetVTableTy = 0;
         this.fnIsClass = 0;
         this.fnIsClassTy = 0;
@@ -443,10 +446,7 @@ public class VTableBuilder {
             vtPtr = builder.BuildCall2(this.fnGetVTableTy, this.fnGetVTable, args, "vt.hdr");
         }
 
-        ulong byteOff = VMethodTableOffset + ((ulong)vtableSlot * 8UL);
-        nint[] idx = new nint[1];
-        idx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), byteOff, false);
-        nint slotPtr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), vtPtr, idx, "vslot.ptr");
+        nint slotPtr = this.VtSlotPtr(builder, vtPtr, this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)vtableSlot, false), "vslot.ptr");
         return builder.BuildLoad2(this.ctx.PtrType(), slotPtr, "vfn");
     }
 
@@ -583,6 +583,21 @@ public class VTableBuilder {
             fields[8] = this.ctx.ArrayType(this.ctx.PtrType(), (ulong)numSlots);
         }
         return this.ctx.StructType(fields, false);
+    }
+
+    // Address of VTable header field `field` (0..7) through the struct type, so the offset
+    // follows the target's pointer size and i64 alignment.
+    private nint VtFieldPtr(LlvmBuilder builder, nint vt, uint field, string name) {
+        if (this.vtAccessTy == 0) { this.vtAccessTy = this.MakeVTableStructType(1); }
+        return builder.BuildStructGep2(this.vtAccessTy, vt, field, name);
+    }
+
+    // Address of virtual method slot `slot` (i64 index) in the trailing [N x ptr] array.
+    private nint VtSlotPtr(LlvmBuilder builder, nint vt, nint slot, string name) {
+        nint arr = this.VtFieldPtr(builder, vt, 8U, name + ".arr");
+        nint[] idx = new nint[1];
+        idx[0] = slot;
+        return builder.BuildInBoundsGep2(this.ctx.PtrType(), arr, idx, name);
     }
 
     private bool ComputeHasVptrAtZero(int classSymId) {
@@ -1319,9 +1334,7 @@ public class VTableBuilder {
         builder.BuildCondBr(eq, retTrueBb, stepBb);
 
         builder.PositionAtEnd(stepBb);
-        nint[] bIdx = new nint[1];
-        bIdx[0] = this.ctx.ConstInt(i64Ty, 8UL, false);
-        nint baseFieldPtr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), curVt, bIdx, "base.fld");
+        nint baseFieldPtr = this.VtFieldPtr(builder, curVt, 1U, "base.fld");
         nint nextVt = builder.BuildLoad2(this.ctx.PtrType(), baseFieldPtr, "next.vt");
         builder.BuildBr(loopBb);
 
@@ -1369,14 +1382,10 @@ public class VTableBuilder {
         builder.BuildCondBr(vtNull, retFalseBb, hasVtBb);
 
         builder.PositionAtEnd(hasVtBb);
-        nint[] cIdx = new nint[1];
-        cIdx[0] = this.ctx.ConstInt(i64Ty, 16UL, false);
-        nint cntPtr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), vt, cIdx, "cnt.ptr");
+        nint cntPtr = this.VtFieldPtr(builder, vt, 2U, "cnt.ptr");
         nint cnt = builder.BuildLoad2(i64Ty, cntPtr, "cnt");
 
-        nint[] tIdx = new nint[1];
-        tIdx[0] = this.ctx.ConstInt(i64Ty, 24UL, false);
-        nint tblPtrAddr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), vt, tIdx, "tbl.addr");
+        nint tblPtrAddr = this.VtFieldPtr(builder, vt, 3U, "tbl.addr");
         nint tbl = builder.BuildLoad2(this.ctx.PtrType(), tblPtrAddr, "tbl");
         builder.BuildBr(loopBb);
 
@@ -1444,14 +1453,10 @@ public class VTableBuilder {
         builder.BuildCondBr(vtNull, retNullBb, hasVtBb);
 
         builder.PositionAtEnd(hasVtBb);
-        nint[] cIdx = new nint[1];
-        cIdx[0] = this.ctx.ConstInt(i64Ty, 16UL, false);
-        nint cntPtr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), vt, cIdx, "cnt.ptr");
+        nint cntPtr = this.VtFieldPtr(builder, vt, 2U, "cnt.ptr");
         nint cnt = builder.BuildLoad2(i64Ty, cntPtr, "cnt");
 
-        nint[] tIdx = new nint[1];
-        tIdx[0] = this.ctx.ConstInt(i64Ty, 24UL, false);
-        nint tblPtrAddr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), vt, tIdx, "tbl.addr");
+        nint tblPtrAddr = this.VtFieldPtr(builder, vt, 3U, "tbl.addr");
         nint tbl = builder.BuildLoad2(this.ctx.PtrType(), tblPtrAddr, "tbl");
         builder.BuildBr(loopBb);
 
@@ -1474,10 +1479,9 @@ public class VTableBuilder {
         itIdx[0] = this.ctx.ConstInt(i64Ty, 8UL, false);
         nint itAddr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), entryPtr, itIdx, "it.addr");
         nint itable = builder.BuildLoad2(this.ctx.PtrType(), itAddr, "itable");
-        nint mOff = builder.BuildMul(methodSlot, this.ctx.ConstInt(i64Ty, 8UL, false), "m.off");
         nint[] mIdx = new nint[1];
-        mIdx[0] = mOff;
-        nint mAddr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), itable, mIdx, "m.addr");
+        mIdx[0] = methodSlot;
+        nint mAddr = builder.BuildInBoundsGep2(this.ctx.PtrType(), itable, mIdx, "m.addr");
         nint mFn = builder.BuildLoad2(this.ctx.PtrType(), mAddr, "m.fn");
         builder.BuildRet(mFn);
 
@@ -1681,9 +1685,7 @@ public class VTableBuilder {
         builder.BuildCondBr(vtNull, retEmptyBb, vtOkBb);
 
         builder.PositionAtEnd(vtOkBb);
-        nint[] tsOff = new nint[1];
-        tsOff[0] = this.ctx.ConstInt(i64Ty, 32UL, false);
-        nint tsPtr = builder.BuildInBoundsGep2(i8Ty, vt, tsOff, "ts.ptr");
+        nint tsPtr = this.VtFieldPtr(builder, vt, 4U, "ts.ptr");
         nint tsFn = builder.BuildLoad2(ptrTy, tsPtr, "ts.fn");
         nint hasTs = builder.BuildICmp(LlvmIntPredicate.Ne, tsFn, nullPtr, "has.ts");
         builder.BuildCondBr(hasTs, callTsBb, retNameBb);
@@ -1695,9 +1697,7 @@ public class VTableBuilder {
         builder.BuildRet(cRes);
 
         builder.PositionAtEnd(retNameBb);
-        nint[] nmOff = new nint[1];
-        nmOff[0] = this.ctx.ConstInt(i64Ty, 40UL, false);
-        nint nmPtr = builder.BuildInBoundsGep2(i8Ty, vt, nmOff, "nm.ptr");
+        nint nmPtr = this.VtFieldPtr(builder, vt, 5U, "nm.ptr");
         nint nmStr = builder.BuildLoad2(ptrTy, nmPtr, "nm.str");
         nint nmNull = builder.BuildICmp(LlvmIntPredicate.Eq, nmStr, nullPtr, "nm.null");
         nint finalNm = builder.BuildSelect(nmNull, emptyStr, nmStr, "nm.res");
@@ -1819,9 +1819,7 @@ public class VTableBuilder {
         builder.BuildCondBr(builder.BuildICmp(LlvmIntPredicate.Eq, vt, nullPtr, "vt.null"), refBb, vtOkBb);
 
         builder.PositionAtEnd(vtOkBb);
-        nint[] off = new nint[1];
-        off[0] = this.ctx.ConstInt(i64Ty, 48UL, false);
-        nint slot = builder.BuildLoad2(ptrTy, builder.BuildInBoundsGep2(i8Ty, vt, off, "eq.slot"), "eq.fn");
+        nint slot = builder.BuildLoad2(ptrTy, this.VtFieldPtr(builder, vt, 6U, "eq.slot"), "eq.fn");
         builder.BuildCondBr(builder.BuildICmp(LlvmIntPredicate.Ne, slot, nullPtr, "has.eq"), callBb, refBb);
 
         builder.PositionAtEnd(callBb);
@@ -1885,9 +1883,7 @@ public class VTableBuilder {
         builder.BuildCondBr(builder.BuildICmp(LlvmIntPredicate.Eq, vt, nullPtr, "vt.null"), idBb, vtOkBb);
 
         builder.PositionAtEnd(vtOkBb);
-        nint[] off = new nint[1];
-        off[0] = this.ctx.ConstInt(i64Ty, 56UL, false);
-        nint slot = builder.BuildLoad2(ptrTy, builder.BuildInBoundsGep2(i8Ty, vt, off, "hc.slot"), "hc.fn");
+        nint slot = builder.BuildLoad2(ptrTy, this.VtFieldPtr(builder, vt, 7U, "hc.slot"), "hc.fn");
         builder.BuildCondBr(builder.BuildICmp(LlvmIntPredicate.Ne, slot, nullPtr, "has.hc"), callBb, idBb);
 
         builder.PositionAtEnd(callBb);

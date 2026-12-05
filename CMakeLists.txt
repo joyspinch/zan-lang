@@ -3870,6 +3870,30 @@ add_test(NAME case_runtime_from_source
 set_tests_properties(case_runtime_from_source PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# `(Interface)null` casts in argument / ctor-initializer / return / lambda positions. The
+# frozen Stage0 parser rejects the argument form (E0032), so this is a zanc2-only case.
+add_test(NAME case_zanc2_cast_null_interface
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/cast_null_interface.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/cast_null_interface.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/cast_null_interface${_exe_ext}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_zanc2_cast_null_interface PROPERTIES TIMEOUT 300)
+
+# [DllImport(EntryPoint = "main")] must not suppress the generated entry wrapper (the link
+# failed with "undefined symbol: main"); the binding resolves to the wrapper.
+add_test(NAME case_zanc2_dllimport_main_entry
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/dllimport_main_entry.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/dllimport_main_entry.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/dllimport_main_entry${_exe_ext}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_zanc2_dllimport_main_entry PROPERTIES TIMEOUT 300)
+
 # iOS UIKit host handoff: with zan_ios_host_main exported (Gui.Platform.Ios), the iOS main
 # calls the host with the user-main thunk; other targets keep the direct Main call.
 add_test(NAME case_ios_host_entry
@@ -5108,6 +5132,35 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/toolchain/wasm32/libc.a"
             -o ${CMAKE_BINARY_DIR}/conf_wasm32_async_yield.wasm
             ${CMAKE_SOURCE_DIR}/tests/conformance/task_yield.zan)
   set_tests_properties(conformance_wasm32_async_yield PROPERTIES TIMEOUT 120)
+endif()
+
+# ---- wasm32 under the self-hosted compiler: build with zanc2, RUN under node --------
+# zanc2 compiles the pure-Zan runtime into every wasm32 executable and links a WASI
+# command module against toolchain/wasm32 (wasi-libc). cast_rtti reads the 32-bit object
+# layouts (VTable header fields, interface slots, CoreEhTls, libc size_t ABI, AddressOf)
+# through casts / is / RTTI names / EH; the GUI smoke drives the browser GUI host
+# (toolchain/wasm32/web) headless. Guarded on node and the WASI sysroot.
+find_program(ZAN_NODE_EXECUTABLE node)
+if(ZAN_NODE_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/toolchain/wasm32/libc.a"
+   AND EXISTS "${CMAKE_SOURCE_DIR}/toolchain/wasm32/crt1.o")
+  add_test(NAME case_zanc2_wasm32_cast_rtti
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+      -DNODE=${ZAN_NODE_EXECUTABLE}
+      -DSRC=${CMAKE_SOURCE_DIR}/tests/wasm32/cast_rtti.zan
+      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/wasm32/cast_rtti.out
+      -DOUT_WASM=${CMAKE_BINARY_DIR}/cases/case_zanc2_wasm32_cast_rtti.wasm
+      -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_wasm_case.cmake)
+  set_tests_properties(case_zanc2_wasm32_cast_rtti PROPERTIES TIMEOUT 300)
+  add_test(NAME case_zanc2_wasm32_gui_present_smoke
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+      -DNODE=${ZAN_NODE_EXECUTABLE}
+      -DSRC=${CMAKE_SOURCE_DIR}/tests/wasm32/gui_present_smoke.zan
+      -DRUNNER=${CMAKE_SOURCE_DIR}/tests/wasm32/gui_present_smoke.mjs
+      -DOUT_WASM=${CMAKE_BINARY_DIR}/cases/case_zanc2_wasm32_gui_present_smoke.wasm
+      -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_wasm_case.cmake)
+  set_tests_properties(case_zanc2_wasm32_gui_present_smoke PROPERTIES TIMEOUT 600)
 endif()
 
 # ---- Android: cross-compile + static bionic link ---------------------------

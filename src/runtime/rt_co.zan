@@ -34,6 +34,34 @@ static class CoRuntime {
     [DllImport("zanrt", EntryPoint = "zan_task_retire")]
     static extern void TaskRetire(nint frame, nint release);
 
+#if WASM32
+    [DllImport("zanrt", EntryPoint = "zan_timer_delay")]
+    static extern void TimerDelay(long ms, nint frame, nint step);
+
+    [DllImport("zanrt", EntryPoint = "zan_timer_next_timeout")]
+    static extern long TimerNextTimeout();
+
+    [DllImport("zanrt", EntryPoint = "zan_timer_dispatch_due")]
+    static extern long TimerDispatchDue();
+
+    [DllImport("crt", EntryPoint = "usleep")]
+    static extern int CUsleep(uint us);
+
+    // Single-threaded WASI driver: Task.Delay parks the frame on the timer wheel, which
+    // CoSchedRunUntil pumps once the ready queue drains (the multi-worker IO scheduler
+    // provides these on native targets).
+    [Export("zan_co_delay")]
+    public static void CoDelay(long ms, nint frame, nint step) {
+        TimerDelay(ms, frame, step);
+    }
+
+    // Cooperative preemption poll: one thread, no time slices to yield.
+    [Export("zan_co_poll")]
+    public static int CoPoll() {
+        return 0;
+    }
+#endif
+
     [Export("__zan_co_free_prefixed_frame")]
     [Visibility("hidden")]
     static void FreePrefixedFrame(nint frame) {
@@ -195,6 +223,17 @@ static class CoRuntime {
                 NativeMemory.InvokeVoidWithCC<nint>("c", step, frame);
             }
             if (done != (nint)0 && Atomic.LoadAt<int>(done, MemoryOrder.Acquire) != 0) return;
+#if WASM32
+            // No IO reactor on WASI: the timer wheel is the only idle source. Sleep until the
+            // next delay is due and resume it; nothing pending means nothing can make progress.
+            if (g_idle == (nint)0) {
+                long wait = TimerNextTimeout();
+                if (wait < 0L) return;
+                if (wait > 0L) CUsleep((uint)(wait > 2000000L ? 2000000000L : wait * 1000L));
+                TimerDispatchDue();
+                continue;
+            }
+#endif
             if (g_idle == (nint)0) return;
             if (NativeMemory.InvokeWithCC<int>("c", g_idle) <= 0) return;
         }
@@ -236,21 +275,8 @@ static class CoRuntime {
         }
     }
 
-#if WASM32
-    [Export("__zan_co_frame_alloc_fast")]
-    public static nint CoFrameAllocFast(uint size) {
-        ulong req = size != 0U ? (ulong)size : 1UL;
-        nint raw = CCalloc(1UL, 16UL + req);
-        if (raw == (nint)0) return (nint)0;
-        NativeMemory.Write<uint>(raw, 0x5A434F46U);
-        nint frame = raw + (nint)16;
-        if (TaskProfileActive() != 0) {
-            NativeMemory.Write<uint>(raw + (nint)4, 0x80000000U);
-            TaskFrameConfig(frame, frame + (nint)20, frame + (nint)64);
-        }
-        return frame;
-    }
-#else
+    // Called by compiler-emitted coroutine starts with an i64 size and the one frame header
+    // layout of every target (done at +20, cancel flag at +92).
     [Export("__zan_co_frame_alloc_fast")]
     public static nint CoFrameAllocFast(ulong size) {
         ulong req = size != 0UL ? size : 1UL;
@@ -264,7 +290,6 @@ static class CoRuntime {
         }
         return frame;
     }
-#endif
 
     [Export("__zan_co_frame_free_fast")]
     public static void CoFrameFreeFast(nint frame) {
