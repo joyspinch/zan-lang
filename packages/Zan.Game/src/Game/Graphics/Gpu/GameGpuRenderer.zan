@@ -243,24 +243,40 @@ internal static class GameGpuRenderer {
         if (!GlBridge.GpuBegin(surfaceId, out frame)) { return false; }
         if (GameGpuState.ScaledActive && GameGpuState.ScaledSurface == surfaceId && GameGpuState.ScaledFbo != 0u
             && frame.Width > 0 && frame.Height > 0) {
-            int nw = frame.Width;
-            int nh = frame.Height;
-            int sw = GameGpuState.ScaledW;
-            int sh = GameGpuState.ScaledH;
-            frame.Framebuffer = GameGpuState.ScaledFbo;
-            frame.Width = sw;
-            frame.Height = sh;
-            if (frame.ClipX == 0 && frame.ClipY == 0 && frame.ClipW == nw && frame.ClipH == nh) {
-                frame.ClipW = sw;
-                frame.ClipH = sh;
-            } else {
-                frame.ClipX = (frame.ClipX * sw) / nw;
-                frame.ClipY = (frame.ClipY * sh) / nh;
-                frame.ClipW = (frame.ClipW * sw) / nw;
-                frame.ClipH = (frame.ClipH * sh) / nh;
-            }
+            MapToScaled(ref frame);
         }
         return true;
+    }
+
+    // 原生表面帧 → 缩小目标帧：帧缓冲换成 ScaledFbo，裁剪矩形按比例缩放。
+    private static void MapToScaled(ref GpuFrameInfo frame) {
+        int nw = frame.Width;
+        int nh = frame.Height;
+        int sw = GameGpuState.ScaledW;
+        int sh = GameGpuState.ScaledH;
+        frame.Framebuffer = GameGpuState.ScaledFbo;
+        frame.Width = sw;
+        frame.Height = sh;
+        if (frame.ClipX == 0 && frame.ClipY == 0 && frame.ClipW == nw && frame.ClipH == nh) {
+            frame.ClipW = sw;
+            frame.ClipH = sh;
+        } else {
+            frame.ClipX = (frame.ClipX * sw) / nw;
+            frame.ClipY = (frame.ClipY * sh) / nh;
+            frame.ClipW = (frame.ClipW * sw) / nw;
+            frame.ClipH = (frame.ClipH * sh) / nh;
+        }
+    }
+
+    // 缩小目标与原生表面之间拷贝时只碰当前裁剪区（3D 视口），视口外的 2D 界面保持原生分辨率不被重采样。
+    // 输出均为 GL 自下而上坐标；裁剪为空时返回 false。
+    private static bool ScaledBlitRects(GpuFrameInfo nativeFrame, out int dx, out int dy, out int dw, out int dh,
+                                        out int sx, out int sy, out int sw, out int sh) {
+        ComputeClip(nativeFrame, out dx, out dy, out dw, out dh);
+        GpuFrameInfo sf = nativeFrame;
+        MapToScaled(ref sf);
+        ComputeClip(sf, out sx, out sy, out sw, out sh);
+        return dw > 0 && dh > 0 && sw > 0 && sh > 0;
     }
 
     public static int BeginScaled3D(int surfaceId, float scale) {
@@ -293,6 +309,30 @@ internal static class GameGpuRenderer {
         return result;
     }
 
+    // 同 BeginScaled3D，但先把表面现有内容（3D 视口下面的 2D 背景）缩小拷进离屏目标，
+    // 上屏放大时背景不丢；有全屏天空盒等会覆盖整幅画面时用 BeginScaled3D（只清不拷，省一次全屏读）。
+    public static int BeginScaled3DPreserve(int surfaceId, float scale) {
+        int r = BeginScaled3D(surfaceId, scale);
+        if (r != 1) { return r; }
+        GpuFrameInfo frame;
+        if (!GlBridge.GpuBegin(surfaceId, out frame)) { return r; }
+        GlApi gl = GameGpuState.Gl;
+        if (gl != null && gl.HasBlitFramebuffer && GameGpuState.ScaledFbo != 0u && GameGpuResources.Prepare(frame)) {
+            int dx; int dy; int dw; int dh; int sx; int sy; int sw; int sh;
+            if (ScaledBlitRects(frame, out dx, out dy, out dw, out dh, out sx, out sy, out sw, out sh)) {
+                gl.Disable(GlBridge.SCISSOR_TEST);
+                gl.BindFramebuffer(GlBridge.READ_FRAMEBUFFER, frame.Framebuffer);
+                gl.BindFramebuffer(GlBridge.DRAW_FRAMEBUFFER, GameGpuState.ScaledFbo);
+                gl.BlitFramebuffer(dx, dy, dx + dw, dy + dh, sx, sy, sx + sw, sy + sh,
+                                   GlBridge.COLOR_BUFFER_BIT, GlBridge.LINEAR);
+                GameGpuState.ScaledNeedsClear = false;
+            }
+        }
+        GameGpuState.InvalidateGlCache();
+        GlBridge.GpuEnd(surfaceId);
+        return r;
+    }
+
     // 开启全分辨率 3D 离屏目标（用于 PostProcess3D 直出目标画布，省去一次全屏 PostFbo Blit）。
     public static int BeginOffscreen3D(int surfaceId) {
         GameGpuState.EnsureInit();
@@ -314,6 +354,11 @@ internal static class GameGpuRenderer {
         return result;
     }
 
+    // 该表面是否已有缩小 / 离屏 3D 目标（调用方为后处理自行开启的）。
+    public static bool ScaledTargetActive(int surfaceId) {
+        return GameGpuState.ScaledActive && GameGpuState.ScaledSurface == surfaceId;
+    }
+
     public static void EndScaled3D(int surfaceId) {
         if (!GameGpuState.ScaledActive || GameGpuState.ScaledSurface != surfaceId) { return; }
         if (GameGpuState.FrameSurface == surfaceId) { EndFrame3D(); }
@@ -326,7 +371,10 @@ internal static class GameGpuRenderer {
                 gl.Disable(GlBridge.BLEND);
                 gl.BindFramebuffer(GlBridge.READ_FRAMEBUFFER, GameGpuState.ScaledFbo);
                 gl.BindFramebuffer(GlBridge.DRAW_FRAMEBUFFER, frame.Framebuffer);
-                gl.BlitFramebuffer(0, 0, GameGpuState.ScaledW, GameGpuState.ScaledH, 0, 0, frame.Width, frame.Height, GlBridge.COLOR_BUFFER_BIT, GlBridge.LINEAR);
+                int dx; int dy; int dw; int dh; int sx; int sy; int sw; int sh;
+                if (ScaledBlitRects(frame, out dx, out dy, out dw, out dh, out sx, out sy, out sw, out sh)) {
+                    gl.BlitFramebuffer(sx, sy, sx + sw, sy + sh, dx, dy, dx + dw, dy + dh, GlBridge.COLOR_BUFFER_BIT, GlBridge.LINEAR);
+                }
             }
             GameGpuState.ScaledActive = false;
             GameGpuState.ScaledSurface = -1;

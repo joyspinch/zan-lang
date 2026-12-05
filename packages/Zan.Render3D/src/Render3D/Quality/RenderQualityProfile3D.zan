@@ -14,7 +14,16 @@ public sealed class RenderQualityProfile3D {
     int downFrames;
     int upFrames;
     float scaleStep;
+    float baseLodBias;
+    int baseUpFrames;
+    int recentDown;
     public int DegradedFeatureCount;
+    // 渲染比例降到下限仍过载时才放大 LOD 偏置（先降分辨率、后降 LOD），上限 = 档位偏置 × LodBoostMax；
+    // 回升时先把 LOD 偏置收回档位值，再升分辨率。
+    public float LodBoostMax;
+    // 自适应回升退避（缺省关）：刚降过档又回升会在垂直同步锁帧下来回振荡，开启后每次「升后又降」
+    // 把回升所需的宽裕帧数翻倍（最多 8 倍），稳定 600 帧后复位。
+    public bool AdaptiveBackoff;
 
     public RenderQualityProfile3D(RenderDeviceTier3D tier) {
         this.budget = BuildPreset(tier);
@@ -24,6 +33,31 @@ public sealed class RenderQualityProfile3D {
         this.upFrames = 3;
         this.scaleStep = 0.10f;
         this.DegradedFeatureCount = 0;
+        this.baseLodBias = this.budget.LodBias;
+        this.baseUpFrames = this.upFrames;
+        this.recentDown = 0;
+        this.LodBoostMax = 2.0f;
+        this.AdaptiveBackoff = false;
+    }
+
+    // 按显示刷新率设目标帧时（120 Hz → 8.33 ms，144 Hz → 6.94 ms）。
+    public void SetTargetRefreshHz(float hz) {
+        if (hz >= 10.0f) { this.budget.TargetFrameMs = 1000.0f / hz; }
+    }
+
+    // 分辨率感知的内部渲染比例：min(当前比例, sqrt(MaxPixels / (w*h)))，下限 0.35（离屏目标最小比例）。
+    public static float ScaleForResolution(RenderQualityBudget3D b, int width, int height) {
+        float scale = b.RenderScale;
+        if (b.MaxPixels > 0 && width > 0 && height > 0) {
+            double px = (double)width * (double)height;
+            if (px > (double)b.MaxPixels) {
+                float fit = (float)Math.Sqrt((double)b.MaxPixels / px);
+                if (fit < scale) { scale = fit; }
+            }
+        }
+        if (scale < 0.35f) { scale = 0.35f; }
+        if (scale > 1.0f) { scale = 1.0f; }
+        return scale;
     }
 
     public RenderQualityBudget3D Budget { get { return this.budget; } }
@@ -31,6 +65,7 @@ public sealed class RenderQualityProfile3D {
     public void SetHysteresis(int downFramesCount, int upFramesCount) {
         this.downFrames = downFramesCount > 0 ? downFramesCount : 1;
         this.upFrames = upFramesCount > 0 ? upFramesCount : 1;
+        this.baseUpFrames = this.upFrames;
     }
 
     // 运行平台的默认档位；hasGpu=false（GL 上下文不可用、iOS/WASM 软渲染）一律 Software。
@@ -80,6 +115,20 @@ public sealed class RenderQualityProfile3D {
         b.LodBias = lodBias;
         b.TargetFrameMs = targetMs;
         b.PostProcessEnabled = post;
+        b.MaxPixels = PixelBudget(b.Tier);
+    }
+
+    // 各档 3D 内部像素预算：桌面高档 ≈ 2880x1620、均衡（Apple M 系列默认）≈ 2560x1440、
+    // 笔记本核显 / 移动 ≈ 1080p 及以下；4K（Retina 2x 的 1080p 逻辑窗口同理）时对应内部比例
+    // 约 0.75 / 0.67 / 0.5。
+    static int PixelBudget(RenderDeviceTier3D tier) {
+        if (tier == RenderDeviceTier3D.DesktopHigh) { return 2880 * 1620; }
+        if (tier == RenderDeviceTier3D.DesktopBalanced) { return 2560 * 1440; }
+        if (tier == RenderDeviceTier3D.LaptopIntegrated) { return 1920 * 1080; }
+        if (tier == RenderDeviceTier3D.MobileHigh) { return 1600 * 900; }
+        if (tier == RenderDeviceTier3D.HarmonyHandheld) { return 1440 * 810; }
+        if (tier == RenderDeviceTier3D.MobileLow) { return 1280 * 720; }
+        return 640 * 360;
     }
 
     // 着色器方言头。
@@ -98,23 +147,43 @@ public sealed class RenderQualityProfile3D {
             this.overBudget = this.overBudget + 1;
             this.headroom = 0;
             if (this.overBudget >= this.downFrames) {
-                float next = this.budget.RenderScale - this.scaleStep;
-                if (next < this.budget.MinRenderScale) { next = this.budget.MinRenderScale; }
-                this.budget.RenderScale = next;
+                if (this.budget.RenderScale <= this.budget.MinRenderScale + 0.0001f) {
+                    float lodCap = this.baseLodBias * this.LodBoostMax;
+                    float nl = this.budget.LodBias + 0.25f;
+                    this.budget.LodBias = nl > lodCap ? lodCap : nl;
+                } else {
+                    float next = this.budget.RenderScale - this.scaleStep;
+                    if (next < this.budget.MinRenderScale) { next = this.budget.MinRenderScale; }
+                    this.budget.RenderScale = next;
+                }
+                if (this.AdaptiveBackoff && this.recentDown > 0) {
+                    int nu = this.upFrames * 2;
+                    this.upFrames = nu > this.baseUpFrames * 8 ? this.baseUpFrames * 8 : nu;
+                }
+                this.recentDown = 600;
                 this.overBudget = 0;
             }
         } else if (frameMs < target * 0.72f) {
             this.headroom = this.headroom + 1;
             this.overBudget = 0;
             if (this.headroom >= this.upFrames) {
-                float next = this.budget.RenderScale + this.scaleStep;
-                if (next > this.budget.MaxRenderScale) { next = this.budget.MaxRenderScale; }
-                this.budget.RenderScale = next;
+                if (this.budget.LodBias > this.baseLodBias + 0.0001f) {
+                    float nl = this.budget.LodBias - 0.25f;
+                    this.budget.LodBias = nl < this.baseLodBias ? this.baseLodBias : nl;
+                } else {
+                    float next = this.budget.RenderScale + this.scaleStep;
+                    if (next > this.budget.MaxRenderScale) { next = this.budget.MaxRenderScale; }
+                    this.budget.RenderScale = next;
+                }
                 this.headroom = 0;
             }
         } else {
             this.overBudget = 0;
             this.headroom = 0;
+        }
+        if (this.recentDown > 0) {
+            this.recentDown = this.recentDown - 1;
+            if (this.recentDown == 0) { this.upFrames = this.baseUpFrames; }
         }
         return this.budget.RenderScale;
     }

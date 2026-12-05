@@ -1,0 +1,150 @@
+using System;
+using System.Numerics;
+using Gui;
+using Gui.Graphics;
+using Game.Graphics;
+using Game.Graphics.Gpu;
+using Game.Render3D;
+using Render3D.Quality;
+
+// 3D 内部渲染比例（4K / Retina 填充率）：档位像素预算、固定比例、动态分辨率（先降比例、到底再加 LOD 偏置，
+// 回升时先还 LOD 再升比例）；GL 下缩小目标只重采样 3D 视口裁剪区，视口外 2D 内容逐像素不变。
+public class Program {
+    static int fails = 0;
+
+    static void Check(bool ok, string label) {
+        if (!ok) {
+            fails = fails + 1;
+            Console.WriteLine("FAIL " + label);
+        }
+    }
+
+    static bool Near(float a, float b, float eps) {
+        return Math.Abs(a - b) <= eps;
+    }
+
+    static void TestBudgets() {
+        RenderQualityBudget3D bal = RenderQualityProfile3D.BuildPreset(RenderDeviceTier3D.DesktopBalanced);
+        RenderQualityBudget3D high = RenderQualityProfile3D.BuildPreset(RenderDeviceTier3D.DesktopHigh);
+        float s4k = RenderQualityProfile3D.ScaleForResolution(bal, 3840, 2160);
+        Check(Near(s4k, 0.6667f, 0.01f), "balanced-4k-scale");
+        Check(Near(RenderQualityProfile3D.ScaleForResolution(high, 3840, 2160), 0.75f, 0.01f), "high-4k-scale");
+        Check(RenderQualityProfile3D.ScaleForResolution(bal, 1920, 1080) == 1.0f, "balanced-1080p-native");
+
+        Renderer3D r = new Renderer3D(64);
+        RenderPlan plan = new RenderPlan(new Camera3D());
+        r.ApplyQuality(bal, plan);
+        Check(Near(r.EffectiveRenderScale(3840, 2160), 0.6667f, 0.01f), "renderer-4k-budget");
+        Check(r.EffectiveRenderScale(1920, 1080) == 1.0f, "renderer-1080p-native");
+        r.RenderScale = 0.5f;
+        Check(Near(r.EffectiveRenderScale(1920, 1080), 0.5f, 0.001f), "fixed-scale");
+        r.RenderScale = 0.1f;
+        Check(Near(r.EffectiveRenderScale(1920, 1080), 0.35f, 0.001f), "scale-floor");
+        r.Dispose();
+    }
+
+    static void TestDynamic() {
+        Renderer3D r = new Renderer3D(64);
+        r.EnableDynamicResolution(RenderDeviceTier3D.DesktopBalanced, 120.0f);
+        RenderQualityBudget3D b = r.DynamicBudget();
+        Check(b != null && Near(b.TargetFrameMs, 8.333f, 0.01f), "drs-target-120hz");
+        float baseLod = b.LodBias;
+        float start = r.EffectiveRenderScale(3840, 2160);
+        Check(Near(start, 0.6667f, 0.01f), "drs-start-at-budget");
+        // 持续超预算：比例先降到底，LOD 偏置此前不动
+        bool lodBeforeFloor = false;
+        for (int i = 0; i < 30; i = i + 1) {
+            r.SampleFrameMs(14.0f);
+            if (b.RenderScale > b.MinRenderScale + 0.001f && b.LodBias > baseLod + 0.001f) { lodBeforeFloor = true; }
+        }
+        Check(!lodBeforeFloor, "drs-scale-before-lod");
+        Check(Near(b.RenderScale, b.MinRenderScale, 0.001f), "drs-scale-floor");
+        float low = r.EffectiveRenderScale(3840, 2160);
+        Check(low < 0.5f && low >= 0.35f, "drs-4k-low " + low.ToString());
+        Check(b.LodBias > baseLod + 0.001f, "drs-lod-after-floor");
+        // 余量充足：先还 LOD，再升比例
+        bool scaleBeforeLod = false;
+        for (int i = 0; i < 4000; i = i + 1) {
+            r.SampleFrameMs(3.0f);
+            if (b.LodBias > baseLod + 0.001f && b.RenderScale > b.MinRenderScale + 0.001f) { scaleBeforeLod = true; }
+        }
+        Check(!scaleBeforeLod, "drs-lod-before-scale");
+        Check(Near(b.LodBias, baseLod, 0.001f) && Near(b.RenderScale, 1.0f, 0.001f), "drs-recovered");
+        r.DisableDynamicResolution();
+        Check(r.DynamicBudget() == null, "drs-off");
+        r.Dispose();
+    }
+
+    static int Argb(int r, int g, int b) {
+        return unchecked((int)0xFF000000) | (r << 16) | (g << 8) | b;
+    }
+
+    static bool IsRed(int px) {
+        int r = (px >> 16) & 255;
+        int g = (px >> 8) & 255;
+        int b = px & 255;
+        return r >= 240 && g <= 12 && b <= 12;
+    }
+
+    static void TestGpuViewport() {
+        Canvas.SetBackend(1);
+        Canvas cv = new Canvas(320, 180);
+        if (GuiRuntime.RenderBackend() != "gl") {
+            cv.Destroy();
+            return;
+        }
+        int sid = cv.SurfaceId();
+        Mesh3D cubeMesh = new Mesh3D();
+        cubeMesh.AddCube();
+        int cube = cv.MeshUpload(cubeMesh);
+        SceneNode root = new SceneNode("root");
+        SceneNode c = new SceneNode("cube");
+        c.MeshKey = cube;
+        c.BoundsRadius = 1.0f;
+        c.Material = Material.Solid(0.2f, 0.9f, 0.3f);
+        root.AddChild(c);
+        Camera3D cam = new Camera3D();
+        cam.Position = new Vector3(0.0f, 0.0f, 3.2f);
+        cam.Target = new Vector3(0.0f, 0.0f, 0.0f);
+        cam.SetViewport(160, 180);
+        RenderPlan plan = new RenderPlan(cam);
+        plan.Lights.Add(Light.DirectionalLight(1.0f, 1.0f, 1.0f, 1.0f, new Vector3(-0.3f, -0.5f, -1.0f)));
+        Renderer3D r = new Renderer3D(64);
+        r.EnableShadows = false;
+        r.RenderScale = 0.5f;
+
+        for (int pass = 0; pass < 2; pass = pass + 1) {
+            r.KeepScaledTarget = pass == 1;
+            cv.Clear(Argb(255, 0, 0));
+            cv.PushClipRect(160, 0, 160, 180);
+            plan.Build(root);
+            r.Draw(cv, plan);
+            if (pass == 1) {
+                Check(GameGpuRenderer.ScaledTargetActive(sid), "keep-scaled-target");
+                GameGpuRenderer.EndScaled3D(sid);
+            }
+            cv.PopClipRect();
+            Check(!GameGpuRenderer.ScaledTargetActive(sid), "scaled-target-closed " + pass.ToString());
+            Check(Near(r.LastRenderScale, 0.5f, 0.001f), "last-scale " + pass.ToString());
+            // 视口外 2D 内容不经重采样、逐像素不变（含紧贴视口边的一列）
+            Check(GuiRuntime.ReadPixel(sid, 10, 90) == Argb(255, 0, 0), "outside-untouched " + pass.ToString());
+            Check(GuiRuntime.ReadPixel(sid, 158, 30) == Argb(255, 0, 0), "outside-edge-untouched " + pass.ToString());
+            // 视口内：背景保留（缩小再放大的纯色仍是红），中心是立方体
+            Check(IsRed(GuiRuntime.ReadPixel(sid, 166, 6)), "inside-background-kept " + pass.ToString());
+            Check(!IsRed(GuiRuntime.ReadPixel(sid, 240, 90)), "inside-cube-drawn " + pass.ToString());
+        }
+        r.Dispose();
+        cv.Destroy();
+    }
+
+    static int Main() {
+        TestBudgets();
+        TestDynamic();
+        TestGpuViewport();
+        if (fails == 0) {
+            Console.WriteLine("PASS game_3d_render_scale");
+            return 0;
+        }
+        return 1;
+    }
+}

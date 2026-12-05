@@ -48,15 +48,15 @@ All GL shaders already switch to `#version 300 es` via `GuiRuntime.GpuIsGles()` 
 
 ## Performance benchmark
 
-`tests/conformance/render3d_perf_bench.zan`: under ctest it runs a small-scale smoke test, and stdout prints only the PASS line. Set `ZAN_BENCH3D=1` to run the full set at 1280×720 with 20 frames after warm-up; the timing table goes to stderr:
+`tests/conformance/render3d_perf_bench.zan`: under ctest it runs a small-scale smoke test, and stdout prints only the PASS line. Set `ZAN_BENCH3D=1` to run the full set at 1920×1080 and 3840×2160 (the physical framebuffer of a 1080p logical window at Retina 2×) with 20 frames after warm-up; the timing table goes to stderr, with the internal scale and ok/MISS against the 120 Hz (8.33 ms) and 144 Hz (6.94 ms) budgets:
 
 ```
 build/zanc tests/conformance/render3d_perf_bench.zan --auto-stdlib -o _scratch/bench && ZAN_BENCH3D=1 _scratch/bench
 ```
 
-Columns: build = `RenderPlan.Build` (traversal + culling + LOD + sorting); draw = `Renderer3D.Draw` (CPU submission + uniforms + instance upload); gpu = the wait on the following `ReadPixel` sync (equivalent to glFinish); allocB = bytes allocated per frame; draws/inst/prog/tex/state = actual GL draw calls / instances / program, texture and render-state switches (`Game.Graphics.Gpu.GameGpuFrameStats`); matAp/matUp/vfxUp = material applies and uniform-group re-uploads.
+Columns: build = `RenderPlan.Build` (traversal + culling + LOD + sorting); draw = `Renderer3D.Draw` (CPU submission + uniforms + instance upload); gpu = the wait on the following `GameGpuFrameStats.FinishGpu` (glFinish, no pixel readback); allocB = bytes allocated per frame; draws/inst/prog/tex/state = actual GL draw calls / instances / program, texture and render-state switches (`Game.Graphics.Gpu.GameGpuFrameStats`); matAp/matUp/vfxUp = material applies and uniform-group re-uploads.
 
-Measured on an Apple M-series machine with GL 4.1 on Metal, as the median of 3 interleaved runs ("before" = HEAD with the four 3D commits starting at 2abe8892f reverted; total in ms):
+Round one was at 1280×720. Measured on an Apple M-series machine with GL 4.1 on Metal, as the median of 3 interleaved runs ("before" = HEAD with the four 3D commits starting at 2abe8892f reverted; total in ms):
 
 | Scene | Before | Now | Main reason |
 |---|---|---|---|
@@ -69,3 +69,34 @@ Measured on an Apple M-series machine with GL 4.1 on Metal, as the median of 3 i
 | SoftRenderer3D 1000 items | 20.5 (first version) | 16.0 | Same |
 
 Known remaining bottleneck: on the CPU backend, `GuiRuntime.BlitPixels` copies a native bitmap into a new `GuiBitmap` every time the serial changes (3.6 MB per frame at 1280×720). Fixing that requires a direct native-pixel path in the Gui Graphics layer.
+
+### 4K / high refresh rate
+
+Apple M4 Pro, GL 4.1 on Metal, median of 4–5 interleaved runs. total = build + draw + gpu (serial upper bound; in a real pipelined frame CPU and GPU overlap, so the frame time is close to max(CPU, GPU)). "Before" is the same baseline as above.
+
+| Scene @ 3840×2160 | Before | Now | Internal scale | 120 / 144 Hz |
+|---|---|---|---|---|
+| 1k items + shadows | 2.72 | 2.21 | 1.0 | ok / ok |
+| 5k items + shadows | 6.16 | 4.65 | 1.0 | ok / ok |
+| 5k + LOD, Balanced tier (auto pixel budget) | — | 2.46 | 0.67 | ok / ok |
+| 20k items + shadows, native | 18.35 | 9.70 | 1.0 | MISS / MISS |
+| 20k + LOD, fixed 0.5 | — | 6.27 | 0.5 | ok / ok |
+| 20k + LOD, dynamic resolution at 120 Hz | — | 6.17 | settles at 0.53–0.67 | ok / ok |
+| 50 skinned characters | 2.08 | 2.20 | 1.0 | ok / ok |
+| CAD GPU 2000 solids, orbit | 3.32 | 2.62 | MSAA 2× | ok / ok |
+| CAD GPU 2000 solids, pan | 3.45 | 2.61 | MSAA 2× | ok / ok |
+| CAD CPU 300 solids, orbit | — | 84.7 | — | MISS (CPU fallback) |
+| SoftRenderer3D 1000 items | — | 68.4 | — | MISS (CPU fallback) |
+
+At 1920×1080 everything except 20k items + shadows (8.62) fits 120 Hz. The 20k row was 18.49 before.
+
+Mechanisms:
+- **Resolution scaling tied to quality tiers.** `RenderQualityBudget3D.MaxPixels` sets each tier's internal pixel budget: DesktopHigh ≈ 2880×1620, Balanced ≈ 2560×1440, LaptopIntegrated 1080p, mobile lower. At 4K that is an internal scale of 0.75 / 0.67 / 0.5; at 1080p it stays native. `Renderer3D.ApplyQuality` writes `RenderScale` / `MaxRenderPixels`. `Draw` draws the whole 3D frame into a reduced target, then a linear upscale brings it back to the canvas, while the 2D HUD stays at native resolution.
+- **Dynamic resolution.** `Renderer3D.EnableDynamicResolution(tier, refreshHz)`: the frame-time target comes from the refresh rate. Under sustained overload it lowers resolution first (a relative factor between [MinRenderScale, 1]); once at the floor it adds LOD bias (capped at base × `LodBoostMax`). With headroom it gives back LOD first, then raises resolution. Repeated oscillation doubles the up-step wait (`AdaptiveBackoff`).
+- **Only the 3D viewport is resampled.** The background copy into the reduced target and the upscale both touch only the current clip region, so 2D content outside the viewport is unchanged pixel for pixel (`tests/conformance/game_3d_render_scale.zan`). If the caller has already opened a reduced or offscreen target for post-processing, `Draw` reuses it. With `KeepScaledTarget`, `PostProcess3D` does the upscale as part of post-processing.
+- **CAD MSAA.** Above 2560×1440, CAD caps the 3D FBO's MSAA at 2×. At 4K, 4× doubles fill and resolve bandwidth while the pixels are already fine; GPU time dropped from 3.6–5.2 ms to about 1.1 ms.
+- **No CPU round trip.** Game 3D and CAD draw straight into the surface FBO. On macOS the display-link vsync plus IOSurface blit path (f16066c5e) presents it with zero `glReadPixels`. The only readback is CAD picking, which reads only the pick region.
+
+Measured conclusions:
+- On M-series machines the item fields are mainly limited by vertex and instancing work. The reduced path also has a fixed 4K overhead of about 0.2–0.5 ms (the background copy plus the upscale blit), so a fixed 0.75 scale gives little gain when the scene is not fill-bound. Dynamic resolution plus LOD is the real lever for 20k.
+- The CPU fallbacks cost 68–85 ms at 4K, so they suit only small viewports or static frames. `Software` tier's pixel budget is 640×360, but SoftRenderer3D / CadSoftEngine do not yet read `MaxPixels`.

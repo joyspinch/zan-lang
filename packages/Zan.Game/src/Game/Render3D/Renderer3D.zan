@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Numerics;
 using Gui;
 using Game.Graphics;
@@ -190,6 +191,8 @@ public class Renderer3D {
             this.ShadowMapSize = budget.ShadowMapSize;
         }
         this.MaxDynamicLights = budget.MaxDynamicLights < 0 ? 0 : budget.MaxDynamicLights;
+        this.RenderScale = budget.RenderScale > 0.0f ? budget.RenderScale : 1.0f;
+        this.MaxRenderPixels = budget.MaxPixels;
         if (!budget.PostProcessEnabled) { this.PostProcess = null; }
         if (plan != null) { plan.LodBias = budget.LodBias > 0.05f ? budget.LodBias : 1.0f; }
         // 纹理流送预算：辅助贴图（法线 / ORM / 自发光）按档位降采样解码，取 MaxTextureDim/4 ∈ [128, 1024]
@@ -413,8 +416,98 @@ public class Renderer3D {
         return sCount;
     }
 
-    // 提交一帧。
+    // ---- 内部渲染分辨率（4K / Retina 高刷屏） ----
+    // 固定内部渲染比例（1 = 原生；<0.99 时在缩小的离屏目标里画 3D，上屏时 GPU 双线性放大，2D HUD 仍全分辨率）。
+    public float RenderScale = 1.0f;
+    // 内部像素预算（0 = 不限）：物理像素超出时自动再降比例（ApplyQuality 按档位写入）。
+    public int MaxRenderPixels;
+    // 动态分辨率（EnableDynamicResolution 开启）：按相邻两帧间隔调比例，降到下限仍超时再放大 LOD 偏置。
+    RenderQualityProfile3D dynamicProfile;
+    long lastDrawMicros;
+    // 最近一帧实际使用的内部比例（1 = 未缩放）。
+    // true：Draw 自己开的缩小目标留给随后的 PostProcess3D 一并后处理 + 放大（省一次全屏放大）；
+    // 否则 Draw 结束即放大回画布。
+    public bool KeepScaledTarget;
+    public float LastRenderScale = 1.0f;
+
+    // 开启动态分辨率：目标帧时 = 1000 / refreshHz（如 120 → 8.33 ms），从 tier 档的比例区间里自适应。
+    public void EnableDynamicResolution(RenderDeviceTier3D tier, float refreshHz) {
+        RenderQualityProfile3D prof = new RenderQualityProfile3D(tier);
+        prof.SetTargetRefreshHz(refreshHz);
+        prof.SetHysteresis(3, 45);
+        prof.AdaptiveBackoff = true;
+        // 动态比例作为乘子从 1 起步（档位固定比例与像素预算已在 RenderScale / MaxRenderPixels 里）
+        prof.Budget.RenderScale = 1.0f;
+        prof.Budget.MaxRenderScale = 1.0f;
+        this.dynamicProfile = prof;
+        this.MaxRenderPixels = prof.Budget.MaxPixels;
+        this.lastDrawMicros = 0L;
+    }
+
+    public void DisableDynamicResolution() {
+        this.dynamicProfile = null;
+    }
+
+    // 动态分辨率的当前预算（未开启为 null）。
+    public RenderQualityBudget3D DynamicBudget() {
+        return this.dynamicProfile != null ? this.dynamicProfile.Budget : null;
+    }
+
+    // 喂一帧耗时给动态分辨率（未开启时忽略）。Draw 内部按相邻两帧间隔自动调用；
+    // 有 GPU 计时或自定节拍的调用方也可以直接喂。
+    public void SampleFrameMs(float frameMs) {
+        if (this.dynamicProfile != null) { this.dynamicProfile.SampleFrameMs(frameMs); }
+    }
+
+    // 本帧内部比例：固定比例与像素预算取小，再乘动态比例（动态比例在 [MinRenderScale, 1] 内相对浮动，
+    // 4K 下先由像素预算降到 0.67~0.75，掉帧时再往下压到 ~0.45~0.5）；下限 0.35。
+    public float EffectiveRenderScale(int width, int height) {
+        float scale = this.RenderScale;
+        if (this.MaxRenderPixels > 0 && width > 0 && height > 0) {
+            double px = (double)width * (double)height;
+            if (px > (double)this.MaxRenderPixels) {
+                float fit = (float)Math.Sqrt((double)this.MaxRenderPixels / px);
+                if (fit < scale) { scale = fit; }
+            }
+        }
+        if (this.dynamicProfile != null) {
+            scale = scale * this.dynamicProfile.Budget.RenderScale;
+        }
+        if (scale < 0.35f) { scale = 0.35f; }
+        return scale > 1.0f ? 1.0f : scale;
+    }
+
+    // 提交一帧。内部比例 < 0.99 时整帧 3D（天空盒 / 阴影接收 / 透明层）画进缩小目标，
+    // 由 PostProcess3D（有 GPU 后处理时一并完成放大）或 EndScaled3D 放大回画布。
     public int Draw(Canvas canvas, RenderPlan plan) {
+        if (canvas == null || plan == null) { return this.DrawFrame(canvas, plan); }
+        if (this.dynamicProfile != null) {
+            long now = Stopwatch.GetMicroseconds();
+            if (this.lastDrawMicros > 0L) {
+                float dtMs = (float)(now - this.lastDrawMicros) / 1000.0f;
+                // 超过 250 ms 视为停顿（切后台 / 断点），不计入
+                if (dtMs < 250.0f) { this.dynamicProfile.SampleFrameMs(dtMs); }
+            }
+            this.lastDrawMicros = now;
+            plan.LodBias = this.dynamicProfile.Budget.LodBias;
+        }
+        int sid = canvas.SurfaceId();
+        float scale = this.EffectiveRenderScale(canvas.Width(), canvas.Height());
+        bool scaled = false;
+        // 调用方已为后处理开了缩小 / 离屏目标：沿用它，放大交给 PostProcess3D
+        if (scale < 0.99f && !GameGpuRenderer.ScaledTargetActive(sid)) {
+            int began = this.Skybox != null
+                ? GameGpuRenderer.BeginScaled3D(sid, scale)
+                : GameGpuRenderer.BeginScaled3DPreserve(sid, scale);
+            scaled = began == 1;
+        }
+        this.LastRenderScale = scaled ? scale : 1.0f;
+        int r = this.DrawFrame(canvas, plan);
+        if (scaled && !this.KeepScaledTarget) { GameGpuRenderer.EndScaled3D(sid); }
+        return r;
+    }
+
+    int DrawFrame(Canvas canvas, RenderPlan plan) {
         if (this.batch == null || canvas == null || plan == null
             || plan.Camera == null) {
             return 0;

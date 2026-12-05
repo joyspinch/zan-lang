@@ -14,9 +14,10 @@ using Game.Render3D.Software;
 using Render3D.Quality;
 //@new-end
 
-// 3D 性能基准：大量物体（混合材质 / 阴影 / 画质档 / LOD）、蒙皮角色、CAD 大模型（环绕 / 平移 / 拾取）、
-// 1280x720 CPU 软光栅回退（SoftRenderer3D / CadSoftEngine）。
-// 每帧拆分：Build（遍历 + 剔除 + 排序）/ Draw（提交 + uniform 上传，CPU 侧）/ GPU 等待（ReadPixel 同步 = glFinish）、
+// 3D 性能基准：大量物体（混合材质 / 阴影 / 画质档 / LOD / 内部渲染比例）、蒙皮角色、CAD 大模型（环绕 / 平移 / 拾取）、
+// CPU 软光栅回退（SoftRenderer3D / CadSoftEngine）；完整档在 1920x1080 与 3840x2160（= Retina 2x 下 1080p 逻辑窗口的
+// 物理帧缓冲）各跑一遍，并对照 120 Hz（8.33 ms）/ 144 Hz（6.94 ms）预算。
+// 每帧拆分：Build（遍历 + 剔除 + 排序）/ Draw（提交 + uniform 上传，CPU 侧）/ GPU 等待（glFinish，无像素回读）、
 // 每帧分配字节、GL 绘制调用 / 实例 / 程序 / 纹理 / 状态切换 / 材质应用与 uniform 组重传。
 // stdout 只打稳定的 PASS 行（ctest 对账）；耗时表打到 stderr。
 // ZAN_BENCH3D=1 跑完整规模（1k/5k/20k、10/50 角色、整套 CAD），否则跑 ctest 用的小规模冒烟。
@@ -35,6 +36,7 @@ class Row {
     public int MatApplies;
     public int MatUploads;
     public int VfxUploads;
+    public float Scale = 1.0f;
 }
 
 class Program {
@@ -74,15 +76,21 @@ class Program {
         Console.ErrorWriteLine("");
         Console.ErrorWriteLine(Pad("scene", 34) + PadL("items", 7) + PadL("build", 8) + PadL("draw", 8) + PadL("gpu", 8)
             + PadL("total", 8) + PadL("allocB", 9) + PadL("draws", 7) + PadL("inst", 7) + PadL("prog", 6)
-            + PadL("tex", 6) + PadL("state", 6) + PadL("matAp", 6) + PadL("matUp", 6) + PadL("vfxUp", 6));
+            + PadL("tex", 6) + PadL("state", 6) + PadL("matAp", 6) + PadL("matUp", 6) + PadL("vfxUp", 6)
+            + PadL("scale", 6) + PadL("120Hz", 6) + PadL("144Hz", 6));
         for (int i = 0; i < rows.Count; i = i + 1) {
             Row r = rows[i];
             Console.ErrorWriteLine(Pad(r.Name, 34) + PadL(r.Items.ToString(), 7) + PadL(F2(r.BuildMs), 8)
                 + PadL(F2(r.DrawMs), 8) + PadL(F2(r.GpuMs), 8) + PadL(F2(r.BuildMs + r.DrawMs + r.GpuMs), 8)
                 + PadL(r.AllocBytes.ToString(), 9) + PadL(r.Draws.ToString(), 7) + PadL(r.Instances.ToString(), 7)
                 + PadL(r.Programs.ToString(), 6) + PadL(r.Textures.ToString(), 6) + PadL(r.States.ToString(), 6)
-                + PadL(r.MatApplies.ToString(), 6) + PadL(r.MatUploads.ToString(), 6) + PadL(r.VfxUploads.ToString(), 6));
+                + PadL(r.MatApplies.ToString(), 6) + PadL(r.MatUploads.ToString(), 6) + PadL(r.VfxUploads.ToString(), 6)
+                + PadL(F2((double)r.Scale), 6) + PadL(Budget(r, 8.333), 6) + PadL(Budget(r, 6.944), 6));
         }
+    }
+
+    static string Budget(Row r, double ms) {
+        return r.BuildMs + r.DrawMs + r.GpuMs <= ms ? "ok" : "MISS";
     }
 
     static void CaptureStats(Row r) {
@@ -180,6 +188,10 @@ class Program {
     }
 
     static Row RunField(Canvas cv, string name, int n, bool shadows, int tier, bool lod) {
+        return RunFieldScaled(cv, name, n, shadows, tier, lod, 1.0f, false);
+    }
+
+    static Row RunFieldScaled(Canvas cv, string name, int n, bool shadows, int tier, bool lod, float scale, bool dynamic) {
         int w = cv.Width();
         int h = cv.Height();
         int sphereHi = cv.MeshUpload(Sphere(24, 16));
@@ -202,8 +214,13 @@ class Program {
             r.ApplyQuality(RenderQualityProfile3D.BuildPreset((RenderDeviceTier3D)tier), plan);
             r.EnableShadows = r.EnableShadows && shadows;
         }
+        if (scale < 0.99f) { r.RenderScale = scale; }
+        if (dynamic) { r.EnableDynamicResolution(RenderDeviceTier3D.DesktopBalanced, 120.0f); }
         //@new-end
         Row row = MeasureGame(cv, name, root, plan, r, cam, false, null, null);
+        //@new-begin
+        row.Scale = r.LastRenderScale;
+        //@new-end
         r.Dispose();
         return row;
     }
@@ -223,7 +240,7 @@ class Program {
             cam.Position = new Vector3(basePos.X + (float)Math.Sin((double)a) * 2.0f, basePos.Y, basePos.Z);
             if (animate) { AnimateSkeletons(skels, (float)f * 0.05f); }
             cv.Clear(unchecked((int)0xFF101418));
-            GuiRuntime.ReadPixel(sid, 1, 1);
+            GameGpuFrameStats.FinishGpu(sid);
             GameGpuFrameStats.Reset();
             long a0 = GC.GetAllocatedBytesForCurrentThread();
             long t0 = Stopwatch.GetMicroseconds();
@@ -232,7 +249,7 @@ class Program {
             r.Draw(cv, plan);
             long t2 = Stopwatch.GetMicroseconds();
             long a1 = GC.GetAllocatedBytesForCurrentThread();
-            GuiRuntime.ReadPixel(sid, cv.Width() / 2, cv.Height() / 2);
+            GameGpuFrameStats.FinishGpu(sid);
             long t3 = Stopwatch.GetMicroseconds();
             if (f >= warmup) {
                 bsum = bsum + (double)(t1 - t0);
@@ -375,6 +392,8 @@ class Program {
         return meshes;
     }
 
+    static bool backendGpu = false;
+
     static Row MeasureCad(int sid, int w, int h, string name, List<CadMesh3D> meshes, List<nint> mats,
                           CadCamera3D cam, int mode) {
         Row row = new Row();
@@ -405,7 +424,7 @@ class Program {
             }
             long t1 = Stopwatch.GetMicroseconds();
             long a1 = GC.GetAllocatedBytesForCurrentThread();
-            GuiRuntime.ReadPixel(sid, w / 2, h / 2);
+            if (backendGpu) { GameGpuFrameStats.FinishGpu(sid); }
             long t2 = Stopwatch.GetMicroseconds();
             if (f >= warmup) {
                 dsum = dsum + (double)(t1 - t0);
@@ -425,6 +444,7 @@ class Program {
 
     static void RunCad(int backend, string tag, int solids, int w, int h) {
         GuiRuntime.SetRenderBackend(backend);
+        backendGpu = backend == 1;
         int sid = GuiRuntime.CreateSurface(w, h);
         List<nint> mats = new List<nint>();
         List<CadMesh3D> meshes = BuildCadModel(solids, mats);
@@ -493,6 +513,49 @@ class Program {
     }
     //@new-end
 
+    static string ResTag(int w, int h) {
+        if (w >= 3840) { return "@4K"; }
+        if (w >= 1920) { return "@1080p"; }
+        return "@" + w.ToString() + "x" + h.ToString();
+    }
+
+    static void RunGpuSuite(int w, int h) {
+        string tag = ResTag(w, h);
+        Canvas.SetBackend(1);
+        Canvas cv = new Canvas(w, h);
+        int[] sizes = full ? new int[] { 1000, 5000, 20000 } : new int[] { 400 };
+        for (int i = 0; i < sizes.Length; i = i + 1) {
+            int n = sizes[i];
+            RunField(cv, "field " + n.ToString() + " shadow-off " + tag, n, false, -1, false);
+            RunField(cv, "field " + n.ToString() + " shadow-on " + tag, n, true, -1, false);
+        }
+        int qn = full ? 5000 : 400;
+        //@new-begin
+        RunField(cv, "field " + qn.ToString() + " lod-on " + tag, qn, true, -1, true);
+        RunField(cv, "field " + qn.ToString() + " tier-low " + tag, qn, true, (int)RenderDeviceTier3D.MobileLow, true);
+        RunField(cv, "field " + qn.ToString() + " tier-med " + tag, qn, true, (int)RenderDeviceTier3D.DesktopBalanced, true);
+        RunField(cv, "field " + qn.ToString() + " tier-high " + tag, qn, true, (int)RenderDeviceTier3D.DesktopHigh, true);
+        if (w >= 3840 || !full) {
+            RunFieldScaled(cv, "field " + qn.ToString() + " scale0.75 " + tag, qn, true, -1, true, 0.75f, false);
+            RunFieldScaled(cv, "field " + qn.ToString() + " scale0.5 " + tag, qn, true, -1, true, 0.5f, false);
+            Row dyn = RunFieldScaled(cv, "field " + qn.ToString() + " drs120 " + tag, qn, true, -1, true, 1.0f, true);
+            Check(dyn.Scale <= 1.0f && dyn.Items > 0, "drs-runs");
+            if (full) {
+                RunField(cv, "field 20000 lod-on " + tag, 20000, true, -1, true);
+                RunFieldScaled(cv, "field 20000 scale0.5 " + tag, 20000, true, -1, true, 0.5f, false);
+                RunField(cv, "field 20000 tier-high " + tag, 20000, true, (int)RenderDeviceTier3D.DesktopHigh, true);
+                RunFieldScaled(cv, "field 20000 drs120 " + tag, 20000, true, -1, true, 1.0f, true);
+            }
+        }
+        //@new-end
+        int[] chars = full ? new int[] { 10, 50 } : new int[] { 4 };
+        for (int i = 0; i < chars.Length; i = i + 1) {
+            RunSkinned(cv, "skinned " + chars[i].ToString() + " " + tag, chars[i]);
+        }
+        cv.Destroy();
+        RunCad(1, "gpu" + tag, full ? 2000 : 60, w, h);
+    }
+
     static int Main() {
         string env = Environment.GetEnvironmentVariable("ZAN_BENCH3D");
         full = env != null && env == "1";
@@ -500,39 +563,33 @@ class Program {
             frames = 20;
             warmup = 3;
         }
-        int w = full ? 1280 : 320;
-        int h = full ? 720 : 180;
-
         Canvas.SetBackend(1);
-        Canvas cv = new Canvas(w, h);
+        Canvas probe = new Canvas(64, 64);
         bool gpu = GuiRuntime.RenderBackend() == "gl";
+        probe.Destroy();
         Console.ErrorWriteLine("render3d_perf_bench gpu=" + (gpu ? "1" : "0") + " full=" + (full ? "1" : "0")
-            + " frames=" + frames.ToString() + " " + w.ToString() + "x" + h.ToString());
-
-        int[] sizes = full ? new int[] { 1000, 5000, 20000 } : new int[] { 400 };
-        for (int i = 0; i < sizes.Length; i = i + 1) {
-            int n = sizes[i];
-            RunField(cv, "field " + n.ToString() + " shadow-off", n, false, -1, false);
-            RunField(cv, "field " + n.ToString() + " shadow-on", n, true, -1, false);
+            + " frames=" + frames.ToString() + " (total = build + draw + gpu, serial; budgets 120Hz 8.33ms / 144Hz 6.94ms)");
+        int rows0 = rows.Count;
+        if (full) {
+            RunGpuSuite(1920, 1080);
+            RunGpuSuite(3840, 2160);
+        } else {
+            RunGpuSuite(320, 180);
         }
-        int qn = full ? 5000 : 400;
+        Check(rows.Count > rows0 && rows[rows0].Items > 0, "field-drawn");
         //@new-begin
-        RunField(cv, "field " + qn.ToString() + " lod-on shadow-on", qn, true, -1, true);
-        RunField(cv, "field " + qn.ToString() + " tier-low (MobileLow)", qn, true, (int)RenderDeviceTier3D.MobileLow, true);
-        RunField(cv, "field " + qn.ToString() + " tier-med (Balanced)", qn, true, (int)RenderDeviceTier3D.DesktopBalanced, true);
-        RunField(cv, "field " + qn.ToString() + " tier-high (Desktop)", qn, true, (int)RenderDeviceTier3D.DesktopHigh, true);
-        //@new-end
-        int[] chars = full ? new int[] { 10, 50 } : new int[] { 4 };
-        for (int i = 0; i < chars.Length; i = i + 1) {
-            RunSkinned(cv, "skinned " + chars[i].ToString() + " chars", chars[i]);
+        if (full) {
+            int saveF = frames;
+            RunCad(0, "cpu@1080p", 300, 1920, 1080);
+            RunSoftGame(1000, 1920, 1080);
+            frames = 5;
+            RunCad(0, "cpu@4K", 300, 3840, 2160);
+            RunSoftGame(1000, 3840, 2160);
+            frames = saveF;
+        } else {
+            RunCad(0, "cpu", 30, 320, 180);
+            RunSoftGame(200, 320, 180);
         }
-        Check(rows.Count > 0 && rows[0].Items > 0, "field-drawn");
-        cv.Destroy();
-
-        RunCad(1, "gpu", full ? 2000 : 60, w, h);
-        //@new-begin
-        RunCad(0, "cpu", full ? 300 : 30, w, h);
-        RunSoftGame(full ? 1000 : 200, w, h);
         //@new-end
 
         PrintTable();
