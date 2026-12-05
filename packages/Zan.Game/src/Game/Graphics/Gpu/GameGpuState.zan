@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Render3D.Quality;
 
 namespace Game.Graphics.Gpu;
 
@@ -8,6 +9,10 @@ internal static class GameGpuState {
     public const int MaxLights = 4;
     public const int MaxPointLights = 16;   // 点光单独扩到 16（室内灯带）
     public const int MaxBones = 64;
+    // 当前上下文实际可用的骨骼数（≤ MaxBones）：按 GL_MAX_VERTEX_UNIFORM_VECTORS 收缩，
+    // 保证蒙皮着色器在 GL 3.3 / GLES 3.0 / WebGL2 的 256 vec4 规范下限上也能链接（Apple GL 4.1 实报 1024 vec4，保持 64）。
+    public static int SkinBoneLimit = MaxBones;
+    static ulong skinLimitEpoch;
     public const int SurfaceCap = 64;
     public const int InstanceCap = 4096;
     public const int InstanceFloats = 20;
@@ -458,6 +463,35 @@ internal static class GameGpuState {
         fc[0] = r; fc[1] = g; fc[2] = b;
         fp[0] = on; fp[1] = startDist; fp[2] = invSpan;
         LightVersion = LightVersion + 1u;
+    }
+
+    // 查询驱动顶点 uniform 预算并换算骨骼上限（每个 GL 上下文纪元查一次）。
+    public static int ResolveSkinBoneLimit(GlApi gl) {
+        if (gl == null || !gl.HasGetIntegerv) { return SkinBoneLimit; }
+        ulong epoch = FrameGpu.Epoch;
+        if (skinLimitEpoch != 0UL && skinLimitEpoch == epoch) { return SkinBoneLimit; }
+        nint buf = NativeMemory.Alloc(16);
+        Span<int> v = new Span<int>(buf, 1);
+        v[0] = 0;
+        gl.GetIntegerv(0x8DFBu, buf); // GL_MAX_VERTEX_UNIFORM_VECTORS（GL 4.1 / GLES / WebGL2）
+        int vectors = v[0];
+        if (vectors <= 0) {
+            v[0] = 0;
+            gl.GetIntegerv(0x8B4Au, buf); // GL_MAX_VERTEX_UNIFORM_COMPONENTS（GL 3.3 core）
+            vectors = v[0] / 4;
+        }
+        NativeMemory.Free(buf);
+        gl.GetError();
+        SkinBoneLimit = SkinningLimits3D.BonesForVertexUniformVectors(vectors);
+        skinLimitEpoch = epoch;
+        return SkinBoneLimit;
+    }
+
+    // 本次蒙皮绘制应上传的骨骼矩阵数（≥1，≤ 着色器数组长度）。
+    public static int BoneUploadCount() {
+        int n = BoneCount > 0 ? BoneCount : 1;
+        if (n > SkinBoneLimit) { n = SkinBoneLimit; }
+        return n;
     }
 
     public static int SetBones3D(int count, nint matrices16) {

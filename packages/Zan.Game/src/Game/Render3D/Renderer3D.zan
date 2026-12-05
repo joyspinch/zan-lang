@@ -2,6 +2,8 @@ using System;
 using System.Numerics;
 using Gui;
 using Game.Graphics;
+using Game.Graphics.Gpu;
+using Render3D.Quality;
 
 namespace Game.Render3D;
 
@@ -16,6 +18,10 @@ namespace Game.Render3D;
 public class Renderer3D {
     MeshBatch batch;
     Mat4 scratch;
+    Mat4 frameVp;
+    Mat4 shadowView;
+    Mat4 shadowProj;
+    Mat4 shadowVp;
     float[] lightAmbient;
     float[] dirs1;
     float[] dirs2;
@@ -93,10 +99,17 @@ public class Renderer3D {
     public float HeightFogRed;
     public float HeightFogGreen;
     public float HeightFogBlue;
+    // 逐像素动态光源上限（点光 + 聚光合计，各自硬上限 4；画质分级经 ApplyQuality 设置，默认 8 = 不限）。
+    public int MaxDynamicLights;
 
     public Renderer3D(int capacity) {
         this.batch = MeshBatch.Create(capacity);
         this.scratch = new Mat4();
+        this.frameVp = new Mat4();
+        this.shadowView = new Mat4();
+        this.shadowProj = Mat4.Identity();
+        this.shadowVp = new Mat4();
+        this.MaxDynamicLights = 8;
         this.lightAmbient = new float[3];
         this.dirs1 = new float[3];
         this.dirs2 = new float[6];
@@ -162,6 +175,24 @@ public class Renderer3D {
         this.HeightFogBlue = 0.85f;
     }
 
+    // 应用画质预算（Render3D.Quality）：阴影贴图尺寸 / 开关、动态光源上限、后处理开关、LOD 偏置（写入 plan）、辅助贴图解码上限。
+    public void ApplyQuality(RenderQualityBudget3D budget, RenderPlan plan) {
+        if (budget == null) { return; }
+        if (budget.ShadowMapSize <= 0) {
+            this.EnableShadows = false;
+        } else {
+            this.ShadowMapSize = budget.ShadowMapSize;
+        }
+        this.MaxDynamicLights = budget.MaxDynamicLights < 0 ? 0 : budget.MaxDynamicLights;
+        if (!budget.PostProcessEnabled) { this.PostProcess = null; }
+        if (plan != null) { plan.LodBias = budget.LodBias > 0.05f ? budget.LodBias : 1.0f; }
+        // 纹理流送预算：辅助贴图（法线 / ORM / 自发光）按档位降采样解码，取 MaxTextureDim/4 ∈ [128, 1024]
+        int aux = budget.MaxTextureDim / 4;
+        if (aux < 128) { aux = 128; }
+        if (aux > 1024) { aux = 1024; }
+        GameGpuResources.AuxTexMaxDim = aux;
+    }
+
     // 便捷：直接从当前 Skybox 同步天顶/地面颜色作为半球 IBL 环境光并开启。
     public void SyncHemisphereFromSkybox(float intensity) {
         if (this.Skybox == null) { return; }
@@ -175,9 +206,10 @@ public class Renderer3D {
         this.HemiGroundBlue = this.Skybox.GroundBlue * s;
     }
 
-    private static Mat4 BuildOrthoGl(float left, float right, float bottom, float top,
-                                     float nearZ, float farZ) {
-        Mat4 r = Mat4.Identity();
+    private static void BuildOrthoGlInto(Mat4 r, float left, float right, float bottom, float top,
+                                         float nearZ, float farZ) {
+        for (int i = 0; i < 16; i = i + 1) { r.m[i] = 0.0f; }
+        r.m[15] = 1.0f;
         float invW = 1.0f / (right - left);
         float invH = 1.0f / (top - bottom);
         float invD = 1.0f / (farZ - nearZ);
@@ -187,12 +219,13 @@ public class Renderer3D {
         r.m[3] = -(right + left) * invW;
         r.m[7] = -(top + bottom) * invH;
         r.m[11] = -(farZ + nearZ) * invD;
-        return r;
     }
+
+    static Vector3 ShadowFallbackDir = new Vector3(0.0f, -1.0f, -0.3f);
 
     private Mat4 ResolveShadowLightVp(RenderPlan plan) {
         if (this.ShadowLightVp != null) { return this.ShadowLightVp; }
-        Vector3 lightDir = new Vector3(0.0f, -1.0f, -0.3f);
+        Vector3 lightDir = ShadowFallbackDir;
         if (plan.Lights != null) {
             for (int i = 0; i < plan.Lights.Count; i = i + 1) {
                 Light lt = plan.Lights[i];
@@ -204,7 +237,7 @@ public class Renderer3D {
         }
         float len = (float)Math.Sqrt((double)(lightDir.X * lightDir.X + lightDir.Y * lightDir.Y + lightDir.Z * lightDir.Z));
         if (len < 1e-5f) {
-            lightDir = new Vector3(0.0f, -1.0f, -0.3f);
+            lightDir = ShadowFallbackDir;
             len = (float)Math.Sqrt((double)(lightDir.X * lightDir.X + lightDir.Y * lightDir.Y + lightDir.Z * lightDir.Z));
         }
         float dx = lightDir.X / len;
@@ -222,10 +255,12 @@ public class Renderer3D {
             uy = 0.0f;
             uz = 1.0f;
         }
-        Mat4 view = Mat4.LookAt(ex, ey, ez, this.ShadowFocus.X, this.ShadowFocus.Y, this.ShadowFocus.Z, ux, uy, uz);
+        // 帧内零分配：光源视图 / 投影 / 乘积全部写进渲染器持有的矩阵
+        Mat4.LookAtInto(this.shadowView, ex, ey, ez, this.ShadowFocus.X, this.ShadowFocus.Y, this.ShadowFocus.Z, ux, uy, uz);
         float half = this.ShadowBounds > 0.1f ? this.ShadowBounds : 12.0f;
-        Mat4 proj = BuildOrthoGl(0.0f - half, half, 0.0f - half, half, 0.5f, dist * 2.5f);
-        return Mat4.Mul(proj, view);
+        BuildOrthoGlInto(this.shadowProj, 0.0f - half, half, 0.0f - half, half, 0.5f, dist * 2.5f);
+        RenderTransform.MulInto(this.shadowVp, this.shadowProj, this.shadowView);
+        return this.shadowVp;
     }
 
     private void ApplyLights(Canvas canvas, RenderPlan plan) {
@@ -271,14 +306,20 @@ public class Renderer3D {
         canvas.SetLights3D(d, c, this.lightAmbient);
     }
 
+    private int PointLightCap() {
+        int cap = this.MaxDynamicLights;
+        if (cap > 4) { cap = 4; }
+        return cap < 0 ? 0 : cap;
+    }
+
     private int ApplyPointLights(Canvas canvas, RenderPlan plan) {
         int pCount = 0;
-        if (plan.Lights != null) {
+        if (plan.Lights != null && this.PointLightCap() > 0) {
             for (int i = 0; i < plan.Lights.Count; i = i + 1) {
                 Light lt = plan.Lights[i];
                 if (lt != null && lt.Enabled && lt.Kind == LightKind.Point) {
                     pCount = pCount + 1;
-                    if (pCount == 4) { break; }
+                    if (pCount == this.PointLightCap()) { break; }
                 }
             }
         }
@@ -310,14 +351,16 @@ public class Renderer3D {
         return pCount;
     }
 
-    private int ApplySpotLights(Canvas canvas, RenderPlan plan) {
+    private int ApplySpotLights(Canvas canvas, RenderPlan plan, int pointCount) {
         int sCount = 0;
-        if (plan.Lights != null) {
+        int sCap = this.MaxDynamicLights - pointCount;
+        if (sCap > 4) { sCap = 4; }
+        if (plan.Lights != null && sCap > 0) {
             for (int i = 0; i < plan.Lights.Count; i = i + 1) {
                 Light lt = plan.Lights[i];
                 if (lt != null && lt.Enabled && lt.Kind == LightKind.Spot) {
                     sCount = sCount + 1;
-                    if (sCount == 4) { break; }
+                    if (sCount == sCap) { break; }
                 }
             }
         }
@@ -389,7 +432,7 @@ public class Renderer3D {
         if (!this.UseCpuLighting) {
             this.ApplyLights(canvas, plan);
             pointLightCount = this.ApplyPointLights(canvas, plan);
-            spotLightCount = this.ApplySpotLights(canvas, plan);
+            spotLightCount = this.ApplySpotLights(canvas, plan, pointLightCount);
         }
 
         // 检查本帧是否需要高级多 Pass（阴影 / 蒙皮 / 透明层 / 点光源 / 聚光灯 / 半球 IBL / 距离雾 / 高度雾 / PBR 高光、自发光或法线贴图）
@@ -400,61 +443,14 @@ public class Renderer3D {
             for (int i = 0; i < n; i = i + 1) {
                 RenderItem it = plan.ItemAt(i);
                 if (it == null) { continue; }
-                bool hasNormalMap = it.NormalMapKey != null && it.NormalMapKey != "" && it.NormalScale > 0.001f;
-                bool hasOrmMap = it.OrmMapKey != null && it.OrmMapKey != "";
-                bool hasEmissiveMap = it.EmissiveMapKey != null && it.EmissiveMapKey != "";
-                bool hasAlphaCutoff = it.AlphaCutoff > 0.0001f;
-                bool hasUvTransform = it.UvScaleU != 1.0f || it.UvScaleV != 1.0f
-                    || it.UvOffsetU != 0.0f || it.UvOffsetV != 0.0f;
-                bool hasRimLight = it.RimRed > 0.001f || it.RimGreen > 0.001f || it.RimBlue > 0.001f;
-                bool hasToon = it.ToonBands >= 2.0f;
-                bool hasDissolve = it.DissolveThreshold > 0.0001f;
-                bool hasPbrOrEmissive = it.Metallic > 0.01f
-                    || it.Roughness < 0.79f
-                    || it.EmissiveRed > 0.001f
-                    || it.EmissiveGreen > 0.001f
-                    || it.EmissiveBlue > 0.001f
-                    || hasNormalMap
-                    || hasOrmMap
-                    || hasEmissiveMap
-                    || hasAlphaCutoff
-                    || hasUvTransform
-                    || hasRimLight
-                    || hasToon
-                    || hasDissolve
-                    || it.TriplanarEnabled
-                    || it.HitFlashAmount > 0.0001f
-                    || (it.HoloScanEnabled && it.HoloScanStrength > 0.0001f)
-                    || (it.TopCoverEnabled && it.TopCoverAmount > 0.0001f)
-                    || (it.WindSwayEnabled && it.WindSwayAmplitude > 0.0001f)
-                    || it.DistanceFadeEnabled
-                    || (it.WorldGridEnabled && it.WorldGridStrength > 0.0005f)
-                    || (it.WaterCausticsEnabled && it.WaterCausticsStrength > 0.0005f)
-                    || (it.IceFrostEnabled && it.IceFrostGlintStrength > 0.0005f)
-                    || (it.LavaCrustEnabled && it.LavaCrustStrength > 0.0005f)
-                    || (it.IridescenceEnabled && it.IridescenceStrength > 0.0005f)
-                    || (it.SonarPulseEnabled && it.SonarStrength > 0.0005f)
-                    || (it.ForceFieldEnabled && it.ForceFieldStrength > 0.0005f)
-                    || (it.RainRipplesEnabled && it.RainRipplesStrength > 0.0005f)
-                    || (it.XraySilhouetteEnabled && it.XraySilhouetteStrength > 0.0005f)
-                    || (it.PortalVortexEnabled && it.PortalVortexStrength > 0.0005f)
-                    || (it.BlueprintWireEnabled && it.BlueprintWireStrength > 0.0005f)
-                    || (it.HeatHazeEnabled && it.HeatHazeStrength > 0.0005f)
-                    || it.PixelDitherEnabled
-                    || (it.CrosshatchEnabled && it.CrosshatchStrength > 0.0005f)
-                    || (it.AnisoBrushedEnabled && it.AnisoBrushedStrength > 0.0005f)
-                    || (it.VelvetSheenEnabled && it.VelvetSheenStrength > 0.0005f)
-                    || (it.SubsurfaceEnabled && (it.SubsurfaceWrap > 0.0005f || it.SubsurfaceTranslucency > 0.0005f))
-                    || it.CullMode != 0
-                    || it.AdditiveBlend;
-                if (it.IsSkinned || it.Layer == 1 || hasPbrOrEmissive) {
+                if (it.IsSkinned || it.Layer == 1 || it.NeedsMultiPass) {
                     needMultiPass = true;
                     break;
                 }
             }
         }
 
-        Mat4 vp = plan.Camera.ViewProjectionMatrix();
+        Mat4 vp = plan.Camera.ViewProjectionInto(this.frameVp);
         if (!needMultiPass) {
             int cap = this.batch.Capacity();
             if (cap <= 0) { cap = 1; }
@@ -526,8 +522,8 @@ public class Renderer3D {
                         continue;
                     }
                     if (lastShadowWind == null || !SameWindSway(lastShadowWind, it)) {
-                        canvas.SetWindSway3D(it.WindSwayEnabled, it.WindSwayAmplitude,
-                            it.WindSwayFrequency, it.WindSwayPhase, it.WindSwayHeightScale);
+                        canvas.SetWindSway3D(it.Material.WindSwayEnabled, it.Material.WindSwayAmplitude,
+                            it.Material.WindSwayFrequency, it.Material.WindSwayPhase, it.Material.WindSwayHeightScale);
                         lastShadowWind = it;
                     }
                     if (it.IsSkinned) {
@@ -646,7 +642,7 @@ public class Renderer3D {
             RenderItem it = plan.ItemAt(i);
             if (it != null && it.MeshKey > 0 && it.Layer == 1) {
                 hasTransparent = true;
-                canvas.SetBlendMode3D(it.AdditiveBlend ? 2 : 1, false);
+                canvas.SetBlendMode3D(it.Material.AdditiveBlend ? 2 : 1, false);
                 ApplyMaterial(canvas, it, lastMat);
                 lastMat = it;
                 RenderTransform.MulInto(this.scratch, vp, it.Model);
@@ -712,212 +708,87 @@ public class Renderer3D {
         return drawn > 0 ? 1 : 0;
     }
 
-    private static bool SameKey(string a, string b) {
-        string sa = a == null ? "" : a;
-        string sb = b == null ? "" : b;
-        return sa == sb;
-    }
-
     private static bool SameWindSway(RenderItem a, RenderItem b) {
-        if (a.WindSwayEnabled != b.WindSwayEnabled) { return false; }
-        if (!a.WindSwayEnabled) { return true; }
-        return a.WindSwayAmplitude == b.WindSwayAmplitude
-            && a.WindSwayFrequency == b.WindSwayFrequency
-            && a.WindSwayPhase == b.WindSwayPhase
-            && a.WindSwayHeightScale == b.WindSwayHeightScale;
+        if (a.Material == b.Material) { return true; }
+        return a.Material.SameWindSway(b.Material);
     }
 
     private static bool SameMaterial(RenderItem a, RenderItem b) {
-        if (a == b) { return true; }
-        if (a.Metallic != b.Metallic || a.Roughness != b.Roughness
-            || a.EmissiveRed != b.EmissiveRed || a.EmissiveGreen != b.EmissiveGreen
-            || a.EmissiveBlue != b.EmissiveBlue || a.CullMode != b.CullMode
-            || a.AlphaCutoff != b.AlphaCutoff) { return false; }
-        if (!SameKey(a.NormalMapKey, b.NormalMapKey) || a.NormalScale != b.NormalScale) { return false; }
-        if (!SameKey(a.OrmMapKey, b.OrmMapKey) || a.AoStrength != b.AoStrength) { return false; }
-        if (!SameKey(a.EmissiveMapKey, b.EmissiveMapKey)) { return false; }
-        if (a.UvScaleU != b.UvScaleU || a.UvScaleV != b.UvScaleV
-            || a.UvOffsetU != b.UvOffsetU || a.UvOffsetV != b.UvOffsetV) { return false; }
-        if (a.RimRed != b.RimRed || a.RimGreen != b.RimGreen
-            || a.RimBlue != b.RimBlue || a.RimPower != b.RimPower) { return false; }
-        if (a.ToonBands != b.ToonBands || a.ToonSpecularStep != b.ToonSpecularStep) { return false; }
-        if (a.DissolveThreshold != b.DissolveThreshold) { return false; }
-        if (a.DissolveThreshold > 0.0f && (a.DissolveEdgeWidth != b.DissolveEdgeWidth
-            || a.DissolveEdgeRed != b.DissolveEdgeRed || a.DissolveEdgeGreen != b.DissolveEdgeGreen
-            || a.DissolveEdgeBlue != b.DissolveEdgeBlue)) { return false; }
-        if (a.TriplanarEnabled != b.TriplanarEnabled) { return false; }
-        if (a.TriplanarEnabled && (a.TriplanarScale != b.TriplanarScale
-            || a.TriplanarSharpness != b.TriplanarSharpness)) { return false; }
-        if (a.HitFlashAmount != b.HitFlashAmount) { return false; }
-        if (a.HitFlashAmount > 0.0f && (a.HitFlashRed != b.HitFlashRed
-            || a.HitFlashGreen != b.HitFlashGreen || a.HitFlashBlue != b.HitFlashBlue)) { return false; }
-        if (a.HoloScanEnabled != b.HoloScanEnabled) { return false; }
-        if (a.HoloScanEnabled && (a.HoloScanFrequency != b.HoloScanFrequency
-            || a.HoloScanPhase != b.HoloScanPhase || a.HoloScanStrength != b.HoloScanStrength
-            || a.HoloScanRed != b.HoloScanRed || a.HoloScanGreen != b.HoloScanGreen
-            || a.HoloScanBlue != b.HoloScanBlue)) { return false; }
-        if (a.TopCoverEnabled != b.TopCoverEnabled) { return false; }
-        if (a.TopCoverEnabled && (a.TopCoverThreshold != b.TopCoverThreshold
-            || a.TopCoverSharpness != b.TopCoverSharpness || a.TopCoverAmount != b.TopCoverAmount
-            || a.TopCoverRed != b.TopCoverRed || a.TopCoverGreen != b.TopCoverGreen
-            || a.TopCoverBlue != b.TopCoverBlue)) { return false; }
-        if (!SameWindSway(a, b)) { return false; }
-        if (a.DistanceFadeEnabled != b.DistanceFadeEnabled) { return false; }
-        if (a.DistanceFadeEnabled && (a.DistanceFadeStart != b.DistanceFadeStart
-            || a.DistanceFadeEnd != b.DistanceFadeEnd)) { return false; }
-        if (a.WorldGridEnabled != b.WorldGridEnabled) { return false; }
-        if (a.WorldGridEnabled && (a.WorldGridCellSize != b.WorldGridCellSize
-            || a.WorldGridLineWidth != b.WorldGridLineWidth || a.WorldGridStrength != b.WorldGridStrength
-            || a.WorldGridRed != b.WorldGridRed || a.WorldGridGreen != b.WorldGridGreen
-            || a.WorldGridBlue != b.WorldGridBlue)) { return false; }
-        if (a.WaterCausticsEnabled != b.WaterCausticsEnabled) { return false; }
-        if (a.WaterCausticsEnabled && (a.WaterCausticsScale != b.WaterCausticsScale
-            || a.WaterCausticsPhase != b.WaterCausticsPhase || a.WaterCausticsStrength != b.WaterCausticsStrength
-            || a.WaterCausticsRed != b.WaterCausticsRed || a.WaterCausticsGreen != b.WaterCausticsGreen
-            || a.WaterCausticsBlue != b.WaterCausticsBlue)) { return false; }
-        if (a.IceFrostEnabled != b.IceFrostEnabled) { return false; }
-        if (a.IceFrostEnabled && (a.IceFrostScale != b.IceFrostScale
-            || a.IceFrostGlintStrength != b.IceFrostGlintStrength || a.IceFrostFresnelPower != b.IceFrostFresnelPower
-            || a.IceFrostRed != b.IceFrostRed || a.IceFrostGreen != b.IceFrostGreen
-            || a.IceFrostBlue != b.IceFrostBlue)) { return false; }
-        if (a.LavaCrustEnabled != b.LavaCrustEnabled) { return false; }
-        if (a.LavaCrustEnabled && (a.LavaCrustScale != b.LavaCrustScale
-            || a.LavaCrustPhase != b.LavaCrustPhase || a.LavaCrustCrackWidth != b.LavaCrustCrackWidth
-            || a.LavaCrustStrength != b.LavaCrustStrength || a.LavaCrustRed != b.LavaCrustRed
-            || a.LavaCrustGreen != b.LavaCrustGreen || a.LavaCrustBlue != b.LavaCrustBlue)) { return false; }
-        if (a.IridescenceEnabled != b.IridescenceEnabled) { return false; }
-        if (a.IridescenceEnabled && (a.IridescenceFilmThickness != b.IridescenceFilmThickness
-            || a.IridescencePhaseShift != b.IridescencePhaseShift
-            || a.IridescenceStrength != b.IridescenceStrength)) { return false; }
-        if (a.SonarPulseEnabled != b.SonarPulseEnabled) { return false; }
-        if (a.SonarPulseEnabled && (a.SonarOriginX != b.SonarOriginX || a.SonarOriginY != b.SonarOriginY
-            || a.SonarOriginZ != b.SonarOriginZ || a.SonarRadius != b.SonarRadius
-            || a.SonarRingWidth != b.SonarRingWidth || a.SonarStrength != b.SonarStrength
-            || a.SonarRed != b.SonarRed || a.SonarGreen != b.SonarGreen || a.SonarBlue != b.SonarBlue)) { return false; }
-        if (a.ForceFieldEnabled != b.ForceFieldEnabled) { return false; }
-        if (a.ForceFieldEnabled && (a.ForceFieldScale != b.ForceFieldScale
-            || a.ForceFieldPhase != b.ForceFieldPhase || a.ForceFieldEdgeWidth != b.ForceFieldEdgeWidth
-            || a.ForceFieldStrength != b.ForceFieldStrength || a.ForceFieldRed != b.ForceFieldRed
-            || a.ForceFieldGreen != b.ForceFieldGreen || a.ForceFieldBlue != b.ForceFieldBlue)) { return false; }
-        if (a.RainRipplesEnabled != b.RainRipplesEnabled) { return false; }
-        if (a.RainRipplesEnabled && (a.RainRipplesScale != b.RainRipplesScale
-            || a.RainRipplesPhase != b.RainRipplesPhase || a.RainRipplesStrength != b.RainRipplesStrength
-            || a.RainRipplesRed != b.RainRipplesRed || a.RainRipplesGreen != b.RainRipplesGreen
-            || a.RainRipplesBlue != b.RainRipplesBlue)) { return false; }
-        if (a.XraySilhouetteEnabled != b.XraySilhouetteEnabled) { return false; }
-        if (a.XraySilhouetteEnabled && (a.XraySilhouettePower != b.XraySilhouettePower
-            || a.XraySilhouetteStrength != b.XraySilhouetteStrength || a.XraySilhouetteRed != b.XraySilhouetteRed
-            || a.XraySilhouetteGreen != b.XraySilhouetteGreen || a.XraySilhouetteBlue != b.XraySilhouetteBlue)) { return false; }
-        if (a.PortalVortexEnabled != b.PortalVortexEnabled) { return false; }
-        if (a.PortalVortexEnabled && (a.PortalVortexSwirlTurns != b.PortalVortexSwirlTurns
-            || a.PortalVortexPhase != b.PortalVortexPhase || a.PortalVortexStrength != b.PortalVortexStrength
-            || a.PortalVortexRed != b.PortalVortexRed || a.PortalVortexGreen != b.PortalVortexGreen
-            || a.PortalVortexBlue != b.PortalVortexBlue)) { return false; }
-        if (a.BlueprintWireEnabled != b.BlueprintWireEnabled) { return false; }
-        if (a.BlueprintWireEnabled && (a.BlueprintWireDensity != b.BlueprintWireDensity
-            || a.BlueprintWireLineWidth != b.BlueprintWireLineWidth || a.BlueprintWireStrength != b.BlueprintWireStrength
-            || a.BlueprintWireRed != b.BlueprintWireRed || a.BlueprintWireGreen != b.BlueprintWireGreen
-            || a.BlueprintWireBlue != b.BlueprintWireBlue)) { return false; }
-        if (a.HeatHazeEnabled != b.HeatHazeEnabled) { return false; }
-        if (a.HeatHazeEnabled && (a.HeatHazeFreq != b.HeatHazeFreq || a.HeatHazePhase != b.HeatHazePhase
-            || a.HeatHazeStrength != b.HeatHazeStrength || a.HeatHazeRed != b.HeatHazeRed
-            || a.HeatHazeGreen != b.HeatHazeGreen || a.HeatHazeBlue != b.HeatHazeBlue)) { return false; }
-        if (a.PixelDitherEnabled != b.PixelDitherEnabled) { return false; }
-        if (a.PixelDitherEnabled && (a.PixelDitherOpacity != b.PixelDitherOpacity
-            || a.PixelDitherScale != b.PixelDitherScale)) { return false; }
-        if (a.CrosshatchEnabled != b.CrosshatchEnabled) { return false; }
-        if (a.CrosshatchEnabled && (a.CrosshatchDensity != b.CrosshatchDensity
-            || a.CrosshatchStrength != b.CrosshatchStrength || a.CrosshatchRed != b.CrosshatchRed
-            || a.CrosshatchGreen != b.CrosshatchGreen || a.CrosshatchBlue != b.CrosshatchBlue)) { return false; }
-        if (a.AnisoBrushedEnabled != b.AnisoBrushedEnabled) { return false; }
-        if (a.AnisoBrushedEnabled && (a.AnisoBrushedGrainFreq != b.AnisoBrushedGrainFreq
-            || a.AnisoBrushedAnisotropy != b.AnisoBrushedAnisotropy || a.AnisoBrushedStrength != b.AnisoBrushedStrength
-            || a.AnisoBrushedRed != b.AnisoBrushedRed || a.AnisoBrushedGreen != b.AnisoBrushedGreen
-            || a.AnisoBrushedBlue != b.AnisoBrushedBlue)) { return false; }
-        if (a.VelvetSheenEnabled != b.VelvetSheenEnabled) { return false; }
-        if (a.VelvetSheenEnabled && (a.VelvetSheenRoughness != b.VelvetSheenRoughness
-            || a.VelvetSheenWeaveFreq != b.VelvetSheenWeaveFreq || a.VelvetSheenStrength != b.VelvetSheenStrength
-            || a.VelvetSheenRed != b.VelvetSheenRed || a.VelvetSheenGreen != b.VelvetSheenGreen
-            || a.VelvetSheenBlue != b.VelvetSheenBlue)) { return false; }
-        if (a.SubsurfaceEnabled != b.SubsurfaceEnabled) { return false; }
-        if (a.SubsurfaceEnabled && (a.SubsurfaceWrap != b.SubsurfaceWrap
-            || a.SubsurfaceTranslucency != b.SubsurfaceTranslucency || a.SubsurfacePower != b.SubsurfacePower
-            || a.SubsurfaceRed != b.SubsurfaceRed || a.SubsurfaceGreen != b.SubsurfaceGreen
-            || a.SubsurfaceBlue != b.SubsurfaceBlue)) { return false; }
-        return true;
+        if (a == b || a.Material == b.Material) { return true; }
+        return a.Material.ShadingEquals(b.Material);
     }
 
     private static void ApplyMaterial(Canvas canvas, RenderItem it, RenderItem prev) {
         if (prev != null && SameMaterial(prev, it)) { return; }
-        canvas.SetMaterial3D(it.Metallic, it.Roughness,
-                             it.EmissiveRed, it.EmissiveGreen, it.EmissiveBlue);
-        canvas.SetNormalMap3D(it.NormalMapKey, it.NormalScale);
-        canvas.SetPbrMaps3D(it.OrmMapKey, it.AoStrength);
-        canvas.SetAlphaCutoff3D(it.AlphaCutoff);
-        canvas.SetEmissiveMap3D(it.EmissiveMapKey);
-        canvas.SetUvTransform3D(it.UvScaleU, it.UvScaleV, it.UvOffsetU, it.UvOffsetV);
-        canvas.SetRimLight3D(it.RimRed, it.RimGreen, it.RimBlue, it.RimPower);
-        canvas.SetToonShading3D(it.ToonBands, it.ToonSpecularStep);
-        canvas.SetDissolve3D(it.DissolveThreshold, it.DissolveEdgeWidth,
-            it.DissolveEdgeRed, it.DissolveEdgeGreen, it.DissolveEdgeBlue);
-        canvas.SetTriplanar3D(it.TriplanarEnabled, it.TriplanarScale, it.TriplanarSharpness);
-        canvas.SetHitFlash3D(it.HitFlashRed, it.HitFlashGreen, it.HitFlashBlue, it.HitFlashAmount);
-        canvas.SetHoloScan3D(it.HoloScanEnabled, it.HoloScanFrequency, it.HoloScanPhase,
-            it.HoloScanStrength, it.HoloScanRed, it.HoloScanGreen, it.HoloScanBlue);
-        canvas.SetTopCover3D(it.TopCoverEnabled, it.TopCoverThreshold, it.TopCoverSharpness,
-            it.TopCoverAmount, it.TopCoverRed, it.TopCoverGreen, it.TopCoverBlue);
-        canvas.SetWindSway3D(it.WindSwayEnabled, it.WindSwayAmplitude,
-            it.WindSwayFrequency, it.WindSwayPhase, it.WindSwayHeightScale);
-        canvas.SetDistanceFade3D(it.DistanceFadeEnabled, it.DistanceFadeStart, it.DistanceFadeEnd);
-        canvas.SetWorldGrid3D(it.WorldGridEnabled, it.WorldGridCellSize, it.WorldGridLineWidth,
-            it.WorldGridStrength, it.WorldGridRed, it.WorldGridGreen, it.WorldGridBlue);
-        canvas.SetWaterCaustics3D(it.WaterCausticsEnabled, it.WaterCausticsScale,
-            it.WaterCausticsPhase, it.WaterCausticsStrength,
-            it.WaterCausticsRed, it.WaterCausticsGreen, it.WaterCausticsBlue);
-        canvas.SetIceFrost3D(it.IceFrostEnabled, it.IceFrostScale,
-            it.IceFrostGlintStrength, it.IceFrostFresnelPower,
-            it.IceFrostRed, it.IceFrostGreen, it.IceFrostBlue);
-        canvas.SetLavaCrust3D(it.LavaCrustEnabled, it.LavaCrustScale,
-            it.LavaCrustPhase, it.LavaCrustCrackWidth, it.LavaCrustStrength,
-            it.LavaCrustRed, it.LavaCrustGreen, it.LavaCrustBlue);
-        canvas.SetIridescence3D(it.IridescenceEnabled, it.IridescenceFilmThickness,
-            it.IridescencePhaseShift, it.IridescenceStrength);
-        canvas.SetSonarPulse3D(it.SonarPulseEnabled,
-            it.SonarOriginX, it.SonarOriginY, it.SonarOriginZ,
-            it.SonarRadius, it.SonarRingWidth, it.SonarStrength,
-            it.SonarRed, it.SonarGreen, it.SonarBlue);
-        canvas.SetForceFieldHex3D(it.ForceFieldEnabled, it.ForceFieldScale,
-            it.ForceFieldPhase, it.ForceFieldEdgeWidth, it.ForceFieldStrength,
-            it.ForceFieldRed, it.ForceFieldGreen, it.ForceFieldBlue);
-        canvas.SetRainRipples3D(it.RainRipplesEnabled, it.RainRipplesScale,
-            it.RainRipplesPhase, it.RainRipplesStrength,
-            it.RainRipplesRed, it.RainRipplesGreen, it.RainRipplesBlue);
-        canvas.SetXraySilhouette3D(it.XraySilhouetteEnabled, it.XraySilhouettePower,
-            it.XraySilhouetteStrength, it.XraySilhouetteRed,
-            it.XraySilhouetteGreen, it.XraySilhouetteBlue);
-        canvas.SetPortalVortex3D(it.PortalVortexEnabled, it.PortalVortexSwirlTurns,
-            it.PortalVortexPhase, it.PortalVortexStrength,
-            it.PortalVortexRed, it.PortalVortexGreen, it.PortalVortexBlue);
-        canvas.SetBlueprintWire3D(it.BlueprintWireEnabled, it.BlueprintWireDensity,
-            it.BlueprintWireLineWidth, it.BlueprintWireStrength,
-            it.BlueprintWireRed, it.BlueprintWireGreen, it.BlueprintWireBlue);
-        canvas.SetHeatHazeShimmer3D(it.HeatHazeEnabled, it.HeatHazeFreq,
-            it.HeatHazePhase, it.HeatHazeStrength,
-            it.HeatHazeRed, it.HeatHazeGreen, it.HeatHazeBlue);
-        canvas.SetPixelDitherFade3D(it.PixelDitherEnabled, it.PixelDitherOpacity,
-            it.PixelDitherScale);
-        canvas.SetCrosshatchInk3D(it.CrosshatchEnabled, it.CrosshatchDensity,
-            it.CrosshatchStrength, it.CrosshatchRed, it.CrosshatchGreen, it.CrosshatchBlue);
-        canvas.SetAnisoBrushed3D(it.AnisoBrushedEnabled, it.AnisoBrushedGrainFreq,
-            it.AnisoBrushedAnisotropy, it.AnisoBrushedStrength,
-            it.AnisoBrushedRed, it.AnisoBrushedGreen, it.AnisoBrushedBlue);
-        canvas.SetVelvetSheen3D(it.VelvetSheenEnabled, it.VelvetSheenRoughness,
-            it.VelvetSheenWeaveFreq, it.VelvetSheenStrength,
-            it.VelvetSheenRed, it.VelvetSheenGreen, it.VelvetSheenBlue);
-        canvas.SetSubsurfaceWrap3D(it.SubsurfaceEnabled, it.SubsurfaceWrap,
-            it.SubsurfaceTranslucency, it.SubsurfacePower,
-            it.SubsurfaceRed, it.SubsurfaceGreen, it.SubsurfaceBlue);
-        canvas.SetCull3D(it.CullMode);
+        canvas.SetMaterial3D(it.Material.Metallic, it.Material.Roughness,
+                             it.Material.EmissiveRed, it.Material.EmissiveGreen, it.Material.EmissiveBlue);
+        canvas.SetNormalMap3D(it.Material.NormalMapKey, it.Material.NormalScale);
+        canvas.SetPbrMaps3D(it.Material.OrmMapKey, it.Material.AoStrength);
+        canvas.SetAlphaCutoff3D(it.Material.AlphaCutoff);
+        canvas.SetEmissiveMap3D(it.Material.EmissiveMapKey);
+        canvas.SetUvTransform3D(it.Material.UvScaleU, it.Material.UvScaleV, it.Material.UvOffsetU, it.Material.UvOffsetV);
+        canvas.SetRimLight3D(it.Material.RimRed, it.Material.RimGreen, it.Material.RimBlue, it.Material.RimPower);
+        canvas.SetToonShading3D(it.Material.ToonBands, it.Material.ToonSpecularStep);
+        canvas.SetDissolve3D(it.Material.DissolveThreshold, it.Material.DissolveEdgeWidth,
+            it.Material.DissolveEdgeRed, it.Material.DissolveEdgeGreen, it.Material.DissolveEdgeBlue);
+        canvas.SetTriplanar3D(it.Material.TriplanarEnabled, it.Material.TriplanarScale, it.Material.TriplanarSharpness);
+        canvas.SetHitFlash3D(it.Material.HitFlashRed, it.Material.HitFlashGreen, it.Material.HitFlashBlue, it.Material.HitFlashAmount);
+        canvas.SetHoloScan3D(it.Material.HoloScanEnabled, it.Material.HoloScanFrequency, it.Material.HoloScanPhase,
+            it.Material.HoloScanStrength, it.Material.HoloScanRed, it.Material.HoloScanGreen, it.Material.HoloScanBlue);
+        canvas.SetTopCover3D(it.Material.TopCoverEnabled, it.Material.TopCoverThreshold, it.Material.TopCoverSharpness,
+            it.Material.TopCoverAmount, it.Material.TopCoverRed, it.Material.TopCoverGreen, it.Material.TopCoverBlue);
+        canvas.SetWindSway3D(it.Material.WindSwayEnabled, it.Material.WindSwayAmplitude,
+            it.Material.WindSwayFrequency, it.Material.WindSwayPhase, it.Material.WindSwayHeightScale);
+        canvas.SetDistanceFade3D(it.Material.DistanceFadeEnabled, it.Material.DistanceFadeStart, it.Material.DistanceFadeEnd);
+        canvas.SetWorldGrid3D(it.Material.WorldGridEnabled, it.Material.WorldGridCellSize, it.Material.WorldGridLineWidth,
+            it.Material.WorldGridStrength, it.Material.WorldGridRed, it.Material.WorldGridGreen, it.Material.WorldGridBlue);
+        canvas.SetWaterCaustics3D(it.Material.WaterCausticsEnabled, it.Material.WaterCausticsScale,
+            it.Material.WaterCausticsPhase, it.Material.WaterCausticsStrength,
+            it.Material.WaterCausticsRed, it.Material.WaterCausticsGreen, it.Material.WaterCausticsBlue);
+        canvas.SetIceFrost3D(it.Material.IceFrostEnabled, it.Material.IceFrostScale,
+            it.Material.IceFrostGlintStrength, it.Material.IceFrostFresnelPower,
+            it.Material.IceFrostRed, it.Material.IceFrostGreen, it.Material.IceFrostBlue);
+        canvas.SetLavaCrust3D(it.Material.LavaCrustEnabled, it.Material.LavaCrustScale,
+            it.Material.LavaCrustPhase, it.Material.LavaCrustCrackWidth, it.Material.LavaCrustStrength,
+            it.Material.LavaCrustRed, it.Material.LavaCrustGreen, it.Material.LavaCrustBlue);
+        canvas.SetIridescence3D(it.Material.IridescenceEnabled, it.Material.IridescenceFilmThickness,
+            it.Material.IridescencePhaseShift, it.Material.IridescenceStrength);
+        canvas.SetSonarPulse3D(it.Material.SonarPulseEnabled,
+            it.Material.SonarOriginX, it.Material.SonarOriginY, it.Material.SonarOriginZ,
+            it.Material.SonarRadius, it.Material.SonarRingWidth, it.Material.SonarStrength,
+            it.Material.SonarRed, it.Material.SonarGreen, it.Material.SonarBlue);
+        canvas.SetForceFieldHex3D(it.Material.ForceFieldEnabled, it.Material.ForceFieldScale,
+            it.Material.ForceFieldPhase, it.Material.ForceFieldEdgeWidth, it.Material.ForceFieldStrength,
+            it.Material.ForceFieldRed, it.Material.ForceFieldGreen, it.Material.ForceFieldBlue);
+        canvas.SetRainRipples3D(it.Material.RainRipplesEnabled, it.Material.RainRipplesScale,
+            it.Material.RainRipplesPhase, it.Material.RainRipplesStrength,
+            it.Material.RainRipplesRed, it.Material.RainRipplesGreen, it.Material.RainRipplesBlue);
+        canvas.SetXraySilhouette3D(it.Material.XraySilhouetteEnabled, it.Material.XraySilhouettePower,
+            it.Material.XraySilhouetteStrength, it.Material.XraySilhouetteRed,
+            it.Material.XraySilhouetteGreen, it.Material.XraySilhouetteBlue);
+        canvas.SetPortalVortex3D(it.Material.PortalVortexEnabled, it.Material.PortalVortexSwirlTurns,
+            it.Material.PortalVortexPhase, it.Material.PortalVortexStrength,
+            it.Material.PortalVortexRed, it.Material.PortalVortexGreen, it.Material.PortalVortexBlue);
+        canvas.SetBlueprintWire3D(it.Material.BlueprintWireEnabled, it.Material.BlueprintWireDensity,
+            it.Material.BlueprintWireLineWidth, it.Material.BlueprintWireStrength,
+            it.Material.BlueprintWireRed, it.Material.BlueprintWireGreen, it.Material.BlueprintWireBlue);
+        canvas.SetHeatHazeShimmer3D(it.Material.HeatHazeEnabled, it.Material.HeatHazeFreq,
+            it.Material.HeatHazePhase, it.Material.HeatHazeStrength,
+            it.Material.HeatHazeRed, it.Material.HeatHazeGreen, it.Material.HeatHazeBlue);
+        canvas.SetPixelDitherFade3D(it.Material.PixelDitherEnabled, it.Material.PixelDitherOpacity,
+            it.Material.PixelDitherScale);
+        canvas.SetCrosshatchInk3D(it.Material.CrosshatchEnabled, it.Material.CrosshatchDensity,
+            it.Material.CrosshatchStrength, it.Material.CrosshatchRed, it.Material.CrosshatchGreen, it.Material.CrosshatchBlue);
+        canvas.SetAnisoBrushed3D(it.Material.AnisoBrushedEnabled, it.Material.AnisoBrushedGrainFreq,
+            it.Material.AnisoBrushedAnisotropy, it.Material.AnisoBrushedStrength,
+            it.Material.AnisoBrushedRed, it.Material.AnisoBrushedGreen, it.Material.AnisoBrushedBlue);
+        canvas.SetVelvetSheen3D(it.Material.VelvetSheenEnabled, it.Material.VelvetSheenRoughness,
+            it.Material.VelvetSheenWeaveFreq, it.Material.VelvetSheenStrength,
+            it.Material.VelvetSheenRed, it.Material.VelvetSheenGreen, it.Material.VelvetSheenBlue);
+        canvas.SetSubsurfaceWrap3D(it.Material.SubsurfaceEnabled, it.Material.SubsurfaceWrap,
+            it.Material.SubsurfaceTranslucency, it.Material.SubsurfacePower,
+            it.Material.SubsurfaceRed, it.Material.SubsurfaceGreen, it.Material.SubsurfaceBlue);
+        canvas.SetCull3D(it.Material.CullMode);
     }
 
     // 释放批次缓冲。此后本对象不可再用。

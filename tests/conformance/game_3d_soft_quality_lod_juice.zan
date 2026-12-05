@@ -1,0 +1,237 @@
+using System;
+using System.Numerics;
+using Gui.Graphics;
+using Game.Render3D;
+using Game.Render3D.Software;
+using Game.Graphics.Gpu;
+using Render3D.Abstractions;
+using Render3D.Embedding;
+using Render3D.Quality;
+using Render3D.Software;
+
+// Game 3D：渲染计划材质按引用 + 排序键含材质 id + 派生标志缓存、距离 LOD 接入计划（画质 LodBias）、
+// 画质预算接入 Renderer3D、镜头打击感（震屏 / 顿帧 / FOV）、无 GPU 软光栅回退与统一 3D 视口（Viewport3DHost）。
+class TwoCubeScene : IViewportScene3D {
+    public SoftRenderer3D Soft;
+    public RenderPlan Plan;
+    public int GpuCalls;
+    public int SoftCalls;
+
+    public bool RenderGpu(GpuViewportFrame frame) {
+        this.GpuCalls = this.GpuCalls + 1;
+        return false;
+    }
+
+    public void RenderSoftware(SoftRaster3D target) {
+        this.SoftCalls = this.SoftCalls + 1;
+        this.Soft.RenderInto(this.Plan, target);
+    }
+}
+
+class Program {
+    static int fails = 0;
+
+    static void Check(bool ok, string name) {
+        if (!ok) {
+            fails = fails + 1;
+            Console.WriteLine("FAIL " + name);
+        }
+    }
+
+    static int R(int c) { return (c >> 16) & 255; }
+    static int G(int c) { return (c >> 8) & 255; }
+    static int B(int c) { return c & 255; }
+
+    static Camera3D MakeCamera() {
+        Camera3D cam = new Camera3D();
+        cam.Position = new Vector3(0.0f, 0.0f, 10.0f);
+        cam.Target = Vector3.Zero;
+        cam.SetViewport(320, 240);
+        return cam;
+    }
+
+    static void PlanMaterials() {
+        Material ma = Material.Solid(1.0f, 0.0f, 0.0f);
+        Material mb = Material.Solid(0.0f, 0.0f, 1.0f);
+        SceneNode root = new SceneNode("root");
+        for (int i = 0; i < 4; i = i + 1) {
+            SceneNode n = new SceneNode("n" + i);
+            n.MeshKey = 7;
+            n.Material = (i % 2 == 0) ? ma : mb;
+            n.SetPosition((float)i - 1.5f, 0.0f, 0.0f);
+            root.AddChild(n);
+        }
+        SceneNode bare = new SceneNode("bare");
+        bare.MeshKey = 9;
+        bare.Material = null;
+        root.AddChild(bare);
+        SceneNode bare2 = new SceneNode("bare2");
+        bare2.MeshKey = 9;
+        bare2.Material = null;
+        root.AddChild(bare2);
+
+        RenderPlan plan = new RenderPlan(MakeCamera());
+        plan.Build(root);
+        Check(plan.Count() == 6, "plan-count");
+        // 同网格的项按材质 id 相邻：A A B B（交错插入也能连成两段实例化）
+        RenderItem i0 = plan.ItemAt(0);
+        RenderItem i1 = plan.ItemAt(1);
+        RenderItem i2 = plan.ItemAt(2);
+        RenderItem i3 = plan.ItemAt(3);
+        Check(i0.Material == i1.Material && i2.Material == i3.Material && i1.Material != i2.Material, "sort-groups-material");
+        Check(i0.MaterialId == i0.Material.Id && ma.Id != mb.Id, "material-id");
+        // 材质按引用，不再拷贝
+        Check(i0.Material == ma || i0.Material == mb, "material-by-reference");
+        // 无材质节点共享静态空材质（不逐帧 new）
+        RenderItem b0 = plan.ItemAt(4);
+        RenderItem b1 = plan.ItemAt(5);
+        Check(b0.Material == Material.Default && b1.Material == Material.Default, "default-material-shared");
+        Check(b0.Albedo == b1.Albedo, "default-material-albedo");
+        // 派生标志：纯色材质不需多 Pass；改金属度后下一帧重算
+        Check(!i0.NeedsMultiPass, "derived-flag-plain");
+        ma.Metallic = 0.8f;
+        plan.Build(root);
+        bool anyMulti = false;
+        for (int i = 0; i < plan.Count(); i = i + 1) {
+            RenderItem it = plan.ItemAt(i);
+            if (it.Material == ma && it.NeedsMultiPass) { anyMulti = true; }
+        }
+        Check(anyMulti, "derived-flag-recomputed");
+        Check(ma.ShadingEquals(ma) && !ma.ShadingEquals(mb), "shading-equals");
+        mb.Metallic = 0.8f;
+        Check(ma.ShadingEquals(mb), "shading-equals-ignores-albedo");
+        // 稳定场景多帧 Build 不增长池
+        int pooled = plan.PooledItemCount();
+        for (int f = 0; f < 5; f = f + 1) { plan.Build(root); }
+        Check(plan.PooledItemCount() == pooled, "pool-stable");
+    }
+
+    static void Lod() {
+        SceneNode root = new SceneNode("root");
+        SceneNode n = new SceneNode("lod");
+        LodGroup3D lod = new LodGroup3D(0.5f, 60.0f);
+        lod.AddLevel(12.0f, 101);
+        lod.AddLevel(40.0f, 102);
+        n.Lod = lod;
+        root.AddChild(n);
+        RenderPlan plan = new RenderPlan(MakeCamera());
+        plan.Build(root);
+        Check(plan.Count() == 1 && plan.ItemAt(0)?.MeshKey == 101, "lod-near");
+        plan.LodBias = 2.0f;
+        plan.Build(root);
+        Check(plan.Count() == 1 && plan.ItemAt(0)?.MeshKey == 102, "lod-bias-degrades");
+        plan.LodBias = 10.0f;
+        plan.Build(root);
+        Check(plan.Count() == 0 && plan.Culled() == 1, "lod-cull-distance");
+
+        Renderer3D r = new Renderer3D(16);
+        r.EnableShadows = true;
+        r.ApplyQuality(RenderQualityProfile3D.BuildPreset(RenderDeviceTier3D.Software), plan);
+        Check(!r.EnableShadows && r.MaxDynamicLights == 1 && r.PostProcess == null, "apply-quality-software");
+        Check(plan.LodBias > 2.0f, "apply-quality-lod-bias");
+        r.ApplyQuality(RenderQualityProfile3D.BuildPreset(RenderDeviceTier3D.DesktopHigh), plan);
+        Check(r.ShadowMapSize == 2048 && r.MaxDynamicLights == 16 && plan.LodBias == 1.0f, "apply-quality-desktop");
+        r.Dispose();
+    }
+
+    static void Juice() {
+        CameraJuice3D j = new CameraJuice3D(1.0f);
+        Check(j.SampleShakeOffset().X == 0.0f, "no-trauma-no-shake");
+        j.AddTrauma(0.6f);
+        j.AddTrauma(0.6f);
+        Check(j.Trauma == 1.0f, "trauma-clamped");
+        j.StepRawDelta(0.01f);
+        Vector3 o = j.SampleShakeOffset();
+        Check(Math.Abs(o.X) + Math.Abs(o.Y) + Math.Abs(o.Z) > 0.001f, "shake-offset");
+        j.ShakeScale = 0.0f;
+        Check(j.SampleShakeOffset().X == 0.0f, "shake-scale-off");
+        j.ShakeScale = 1.0f;
+        for (int i = 0; i < 100; i = i + 1) { j.StepRawDelta(0.016f); }
+        Check(j.Trauma == 0.0f, "trauma-decays");
+        j.TriggerHitStop(0.1f);
+        j.TriggerHitStop(0.02f);
+        Check(j.StepRawDelta(0.05f) == 0.0f && j.InHitStop, "hitstop-freezes");
+        Check(j.StepRawDelta(0.06f) == 0.0f && !j.InHitStop, "hitstop-ends");
+        Check(j.StepRawDelta(0.016f) == 0.016f, "hitstop-resumes");
+        j.SetFovKick(0.2f);
+        for (int i = 0; i < 120; i = i + 1) { j.StepRawDelta(0.016f); }
+        Check(Math.Abs(j.EffectiveFovRad - 1.2f) < 0.01f, "fov-kick-converges");
+        Camera3D cam = MakeCamera();
+        j.AddTrauma(1.0f);
+        j.StepRawDelta(0.013f);
+        j.ApplyToCamera(cam, new Vector3(0.0f, 0.0f, 10.0f), Vector3.Zero);
+        Check(Math.Abs(cam.FieldOfView - j.EffectiveFovRad) < 1e-6f, "apply-fov");
+        Check(cam.Position.X != 0.0f || cam.Position.Y != 0.0f, "apply-shake-position");
+    }
+
+    static void SoftFallback() {
+        GuiRuntime.SetRenderBackend(0);
+        int w = 160;
+        int h = 120;
+        int sid = GuiRuntime.CreateSurface(w, h);
+        SoftRenderer3D soft = new SoftRenderer3D();
+        Mesh3D cube = new Mesh3D();
+        cube.AddCube();
+        int key = soft.RegisterMesh(cube);
+        Check(key > 0 && soft.MeshCount() == 1, "soft-register");
+
+        SceneNode root = new SceneNode("root");
+        SceneNode near = new SceneNode("near");
+        near.MeshKey = key;
+        near.Material = Material.Solid(1.0f, 0.1f, 0.1f);
+        near.SetPosition(0.0f, 0.0f, 2.0f);
+        near.SetScale(0.5f, 0.5f, 0.5f);
+        SceneNode far = new SceneNode("far");
+        far.MeshKey = key;
+        far.Material = Material.Solid(0.1f, 0.2f, 1.0f);
+        far.SetPosition(0.0f, 0.0f, -2.0f);
+        far.SetScale(2.0f, 2.0f, 2.0f);
+        root.AddChild(far);
+        root.AddChild(near);
+        Camera3D cam = MakeCamera();
+        RenderPlan plan = new RenderPlan(cam);
+        plan.Lights.Add(Light.DirectionalLight(1.0f, 1.0f, 1.0f, 0.9f, new Vector3(-0.3f, -0.5f, -1.0f)));
+        plan.Build(root);
+        int bg = unchecked((int)0xFF202020);
+        int drawn = soft.Render(plan, sid, 0, 0, w, h, bg);
+        Check(drawn == 2, "soft-drawn-items");
+        int c = GuiRuntime.ReadPixel(sid, w / 2, h / 2);
+        int edge = GuiRuntime.ReadPixel(sid, w / 2 + 12, h / 2);
+        int corner = GuiRuntime.ReadPixel(sid, 2, 2);
+        Check(corner == bg, "soft-clear");
+        Check(R(c) > B(c) + 60, "soft-depth-near-red");
+        Check(B(edge) > R(edge) + 60, "soft-far-blue-around");
+
+        // 统一视口：CPU 表面上 GameGpuViewport 取不到 GL 帧 → Viewport3DHost 自动走软件路径并贴到 (x,y,w,h)
+        TwoCubeScene scene = new TwoCubeScene();
+        scene.Soft = soft;
+        scene.Plan = plan;
+        Viewport3DHost host = new Viewport3DHost(new GameGpuViewport());
+        host.ClearArgb = unchecked((int)0xFF000040);
+        GuiRuntime.FillRect(sid, 0, 0, w, h, unchecked((int)0xFF00FF00));
+        int mode = host.Render(sid, 40, 30, 80, 60, scene);
+        Check(mode == Viewport3DHost.ModeSoftware && scene.SoftCalls == 1 && scene.GpuCalls == 0, "viewport-host-software");
+        Check(GuiRuntime.ReadPixel(sid, 5, 5) == unchecked((int)0xFF00FF00), "viewport-outside-untouched");
+        int vc = GuiRuntime.ReadPixel(sid, 80, 60);
+        Check(R(vc) > B(vc), "viewport-scene-visible");
+        Check(GuiRuntime.ReadPixel(sid, 42, 32) == unchecked((int)0xFF000040), "viewport-clear");
+        host.SoftwareScale = 0.5f;
+        host.Render(sid, 40, 30, 80, 60, scene);
+        Check(host.SoftwareTarget.Width == 40 && host.LastMode == Viewport3DHost.ModeSoftware, "viewport-software-scale");
+        host.Dispose();
+        soft.Dispose();
+        GuiRuntime.DestroySurface(sid);
+    }
+
+    static int Main() {
+        PlanMaterials();
+        Lod();
+        Juice();
+        SoftFallback();
+        if (fails == 0) {
+            Console.WriteLine("PASS game_3d_soft_quality_lod_juice");
+            return 0;
+        }
+        return 1;
+    }
+}
