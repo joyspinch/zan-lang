@@ -887,3 +887,40 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
   Stage0 的所有权诊断（E2151 类不能含 `~Copyable` 字段、E2152 use-after-move、E2153 逃逸闭包捕获、
   E2154 装箱）尚未移植；从字段/数组元素 move 出（部分 move）未建模；泛型 `~Copyable` 结构未处理。
 - `case_noncopyable_ownership`（leakcheck/arc-guard，Stage0 输出一致）守住。
+
+## ORM / 运行时组：匿名键、Apple 分配器、静态抽象与关联类型、单次求值自增、循环内 alloca（2026-12-04）
+
+- **匿名对象 `new { a, b }` 是字符串**（Stage0 契约，`parser_expr_primary.c`）：解析期脱糖为
+  `Convert.ToString(a) + "\t" + Convert.ToString(b)`，`Name = v` 取右值，`new {}` 为 `""`。
+  ORM 的 `GroupBy` / `OnConflict(Func<T,string>)` 依赖这个复合键；zanc2 旧实现生成 A=-1 的
+  NewObj，键全部相同（orm_group_aggregate / orm_upsert / orm_execution_snapshot）。
+- **Apple ld64 没有 `--wrap=malloc`**：核心运行时 `CoreCrt` 在 `#if APPLE` 下按名调用
+  `zan_mem_malloc/calloc/realloc/free`；`--fast-alloc` 的 exe 链入 zanrt_mem.o（强定义），其余由
+  `rt_timer_misc.zan` 的 `[Weak]` 转发到 libc。`RuntimeLocator` 只对 exe 链 zanrt_mem
+  （gc_fast_alloc_linked）。
+- **POSIX `WriteStdoutBytes` 先 `fflush(NULL)`**：Console 直接 write(2)，用户 `[DllImport] printf`
+  进 stdio 缓冲，不冲刷则顺序颠倒（dllimport_variadic）。
+- **`using` 的 Dispose 按静态类型找不到时沿基类/基接口找**（`FindDisposeSym`；`GetInterface`
+  返回**类型 id**，要 `Types.GetType(t).SymId`）；接口/虚方法走 vtable 分派并加空值守卫
+  （`using (IConn c = null) {}` 合法）（system_contract_v3）。
+- **静态抽象成员经 `T.` 访问**：Sema 绑到接口成员，MIR 在特化时按实参类型重定向到同名静态实现
+  （属性可匹配字段）；数值原语的 `Zero/One` 直接折叠常量。
+- **关联类型**（接口 `type Item;`，实现 `type Item = int;`）：Binder 把实现的绑定登记到
+  `TypeInterner.SetAssocBinding`，`T.Item` 建投影类型，`SubstituteType` 替换基后解析；接口调用结果
+  类型为接口关联形参时按接收者映射（`ResolveIfaceAssocResult`）。
+- **值类型接收者去虚化**：从类型形参特化成 struct 的接口/虚调用必须直接调 struct 方法——struct
+  没有 vtable，`call_virtual` 读的是字段（static_abstract_inumber_assoc_types 打印指针）。
+- **`a[i()]++` / `++d[i()]` 单次求值**：Unary ±± 对非标识符目标复用
+  `TryLowerSingleEvalCompoundAssign`，新值经 `EmitSingleEvalNewValue`（decimal/可空走运算符符号），
+  后缀返回 `singleEvalOld`（selfhost_nullable_decimal_lifted）。
+- **codegen 临时槽必须进入口块**：`IntrinsicCodegen.Vectors` 的 `.Low/.High` 溢出槽、decimal
+  运行时调用槽、Reflect/Delegates 辅助槽原来 `BuildAlloca` 在当前插入点——在循环里就是每轮
+  动态 alloca，栈线性增长。JsonScan.SkipWhitespace 栈溢出（json_scoped_scratch），WebSocket
+  4 MiB 帧掩码在协程小栈上 SIGBUS（ws_reader_close，rc=138）。一律用 `BuildEntryAlloca`
+  （codegen 内无 `PositionBefore`，其 `PositionAtEnd(curBb)` 复位安全）；函数序言里的局部与
+  运行时辅助函数体内的 alloca 不受影响。
+- **math_pi_cpu_builtin 是 Stage0 错**：Stage0 本机三元组为空串，`__zan_cpu_feature` 恒 0
+  （dd30daefb 刻意复刻）；zanc2 走真实探测报 neon=true，正确，不改。
+- **陈旧核心陷阱**：build/zanc2 优先找 `build/zanc2_rt/zanc2_zanrt_core.o`（stage2 目标产物，可能
+  旧），ctest 传的是 `build/zanc2_zanrt_core.o`。探针务必 `export ZAN_RUNTIME_OBJ=$PWD/build/zanc2_zanrt_core.o`。
+- `case_selfhost_parity_orm_group`（leakcheck/arc-guard）守住以上各条（含百万次循环的向量/decimal 临时槽）。

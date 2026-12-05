@@ -1857,4 +1857,110 @@ public partial class MirLowerer {
         this.Emit(MirInst.MakeCast(dstLocal, targetType, argLoc, span));
         return dstLocal;
     }
+
+    // ---- Static abstract interface members reached through a type parameter ----
+    // `T.Zero` / `T.One` / `T.Combine(a, b)` with `where T : INumber<T>` / `IMonoid<T>`:
+    // Sema binds the interface's static abstract member (it has no body). After
+    // substitution dispatch statically to the concrete type argument (Stage0
+    // access_member.c): class/struct call their own static member of the same
+    // name/kind/arity; numeric primitives fold Zero/One to constants.
+    private bool IsStaticAbstractIfaceMember(int symId) {
+        if (symId <= 0) { return false; }
+        Symbol ms = this.Sema.Symbols.GetSymbol(symId);
+        if (!ms.IsValid() || !ms.IsStatic() || ms.ParentSymId <= 0) { return false; }
+        if (ms.Kind != SymbolKind.Method && ms.Kind != SymbolKind.Property && ms.Kind != SymbolKind.Field) { return false; }
+        return this.Sema.Symbols.GetSymbol(ms.ParentSymId).Kind == SymbolKind.Interface;
+    }
+
+    private int ResolveStaticAbstractImpl(int memSymId, int recvNodeId) {
+        if (recvNodeId < 0 || !this.IsStaticAbstractIfaceMember(memSymId)) { return 0; }
+        int concrete = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(recvNodeId));
+        if (concrete <= 0) { return 0; }
+        SemaType ti = this.Sema.Types.GetType(concrete);
+        if (ti.SymId <= 0 || (ti.Kind != TypeKind.Struct && ti.Kind != TypeKind.Class && ti.Kind != TypeKind.GenericInst)) {
+            return 0;
+        }
+        Symbol ms = this.Sema.Symbols.GetSymbol(memSymId);
+        int arity = ms.Kind == SymbolKind.Method ? this.Sema.Symbols.GetParamCount(memSymId) : -1;
+        int cur = ti.SymId;
+        int guard = 0;
+        while (cur > 0 && guard < 32) {
+            int mCount = this.Sema.Symbols.GetMemberCount(cur);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mid = this.Sema.Symbols.GetMember(cur, i);
+                Symbol cand = this.Sema.Symbols.GetSymbol(mid);
+                if (cand.NameId != ms.NameId || !cand.IsStatic() || (cand.Flags & AstFlags.Abstract()) != 0) { continue; }
+                bool kindOk = cand.Kind == ms.Kind ||
+                    (ms.Kind == SymbolKind.Property && cand.Kind == SymbolKind.Field);
+                if (!kindOk) { continue; }
+                if (arity >= 0 && this.Sema.Symbols.GetParamCount(mid) != arity) { continue; }
+                return mid;
+            }
+            Symbol cs = this.Sema.Symbols.GetSymbol(cur);
+            if (!cs.IsValid() || cs.BaseSymId <= 0 || cs.BaseSymId == cur) { break; }
+            cur = cs.BaseSymId;
+            guard = guard + 1;
+        }
+        return 0;
+    }
+
+    private int TryLowerStaticAbstractPrimitiveConst(int memSymId, int recvNodeId, SourceSpan span) {
+        if (recvNodeId < 0 || this.Interner == null || !this.IsStaticAbstractIfaceMember(memSymId)) { return -1; }
+        Symbol ms = this.Sema.Symbols.GetSymbol(memSymId);
+        string name = this.Interner.Get(ms.NameId);
+        if (name != "Zero" && name != "One") { return -1; }
+        int concrete = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(recvNodeId));
+        if (concrete <= 0) { return -1; }
+        TypeKind k = this.Sema.Types.GetType(concrete).Kind;
+        long iv = name == "One" ? 1L : 0L;
+        if (k == TypeKind.F32 || k == TypeKind.F64) {
+            int fDst = this.AllocTemp(concrete, span);
+            this.Emit(MirInst.MakeConstFloat(fDst, concrete, (double)iv, span));
+            return fDst;
+        }
+        if (k == TypeKind.Decimal) {
+            int iSrc = this.AllocTemp(this.Sema.Types.TypeI32, span);
+            this.Emit(MirInst.MakeConstInt(iSrc, this.Sema.Types.TypeI32, iv, span));
+            int dDst = this.AllocTemp(concrete, span);
+            this.Emit(MirInst.MakeCast(dDst, concrete, iSrc, span));
+            return dDst;
+        }
+        bool isInt = k == TypeKind.I8 || k == TypeKind.U8 || k == TypeKind.I16 || k == TypeKind.U16 ||
+            k == TypeKind.I32 || k == TypeKind.U32 || k == TypeKind.I64 || k == TypeKind.U64 ||
+            k == TypeKind.NInt || k == TypeKind.NUInt || k == TypeKind.Char;
+        if (!isInt) { return -1; }
+        int dst = this.AllocTemp(concrete, span);
+        this.Emit(MirInst.MakeConstInt(dst, concrete, iv, span));
+        return dst;
+    }
+
+    // `box.Unbox()` with `where T : IBox` specialized to a struct: the receiver is a value with
+    // no vtable, so an interface/virtual dispatch would read garbage. Call the struct's own
+    // implementation (same name/arity, instance, non-abstract) directly.
+    private int ResolveValueTypeIfaceImpl(int methodSymId, int recvNodeId, int arity) {
+        if (methodSymId <= 0 || recvNodeId < 0) { return 0; }
+        Symbol ms = this.Sema.Symbols.GetSymbol(methodSymId);
+        if (!ms.IsValid() || ms.Kind != SymbolKind.Method || ms.IsStatic() || ms.ParentSymId <= 0) { return 0; }
+        Symbol owner = this.Sema.Symbols.GetSymbol(ms.ParentSymId);
+        bool poly = (ms.Flags & (AstFlags.Virtual() | AstFlags.Override() | AstFlags.Abstract())) != 0;
+        if (owner.Kind != SymbolKind.Interface && !poly) { return 0; }
+        int recvType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(recvNodeId));
+        if (recvType <= 0) { return 0; }
+        SemaType rti = this.Sema.Types.GetType(recvType);
+        int structSym = rti.SymId;
+        if (rti.Kind == TypeKind.GenericInst && structSym <= 0) { structSym = this.Sema.Types.GetType(rti.ElemTypeId).SymId; }
+        if (structSym <= 0 || structSym == ms.ParentSymId || this.Sema.Symbols.GetSymbol(structSym).Kind != SymbolKind.Struct) {
+            return 0;
+        }
+        int mCount = this.Sema.Symbols.GetMemberCount(structSym);
+        for (int i = 0; i < mCount; i = i + 1) {
+            int mid = this.Sema.Symbols.GetMember(structSym, i);
+            Symbol cand = this.Sema.Symbols.GetSymbol(mid);
+            if (cand.Kind == SymbolKind.Method && cand.NameId == ms.NameId && !cand.IsStatic() &&
+                (cand.Flags & AstFlags.Abstract()) == 0 && this.Sema.Symbols.GetParamCount(mid) == arity) {
+                return mid;
+            }
+        }
+        return 0;
+    }
 }

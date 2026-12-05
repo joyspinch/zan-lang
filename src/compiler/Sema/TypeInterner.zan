@@ -49,6 +49,13 @@ public class TypeInterner {
     private int delegateAssignDepth;
 
     private Dictionary<string, int> structuralCache;
+    // Associated types. `T.Item` with T a generic parameter is a projection: a TypeParam type
+    // whose base (T) and member name are recorded here; substitution rewrites T and, once T is
+    // a concrete type, looks up that type's `type Item = …;` binding (ownerSym<<32 | nameId).
+    private Dictionary<int, int> assocProjBase;
+    private Dictionary<int, int> assocProjName;
+    private Dictionary<long, int> assocProjCache;
+    private Dictionary<long, int> assocBindings;
 
     public TypeInterner() {
         this.Init(8);
@@ -75,6 +82,10 @@ public class TypeInterner {
         this.checkingUserConv = false;
         this.delegateAssignDepth = 0;
         this.structuralCache = new Dictionary<string, int>();
+        this.assocProjBase = new Dictionary<int, int>();
+        this.assocProjName = new Dictionary<int, int>();
+        this.assocProjCache = new Dictionary<long, int>();
+        this.assocBindings = new Dictionary<long, int>();
 
         int valUnm = TypeFlags.IsValueType() | TypeFlags.IsUnmanaged() | TypeFlags.LayoutComputed();
         int signedInt = valUnm | TypeFlags.IsNumeric() | TypeFlags.IsSigned();
@@ -1225,11 +1236,72 @@ public class TypeInterner {
     }
 
     // Substitutes TypeParam symbols according to parallel lists (typeParamSymIds -> argTypeIds).
+    // ---- Associated types ----
+
+    private static long AssocKey(int a, int nameId) {
+        return ((long)a << 32) | (long)nameId;
+    }
+
+    // `type Item = int;` declared (or inherited) by a concrete class/struct.
+    public void SetAssocBinding(int ownerSymId, int nameId, int boundTypeId) {
+        if (ownerSymId <= 0 || nameId <= 0 || boundTypeId <= 0) { return; }
+        this.assocBindings[TypeInterner.AssocKey(ownerSymId, nameId)] = boundTypeId;
+    }
+
+    public int GetAssocBinding(int ownerSymId, int nameId) {
+        int bound = 0;
+        if (ownerSymId > 0 && this.assocBindings.TryGetValue(TypeInterner.AssocKey(ownerSymId, nameId), out bound)) {
+            return bound;
+        }
+        return 0;
+    }
+
+    // Projection `base.Item` (base an open TypeParam type). projSymId names it for diagnostics.
+    public int MakeAssocProjection(int baseTypeId, int nameId, int projSymId) {
+        long key = TypeInterner.AssocKey(baseTypeId, nameId);
+        int existing = 0;
+        if (this.assocProjCache.TryGetValue(key, out existing)) { return existing; }
+        int tid = this.AllocNominalType(TypeKind.TypeParam, projSymId);
+        this.assocProjCache[key] = tid;
+        this.assocProjBase[tid] = baseTypeId;
+        this.assocProjName[tid] = nameId;
+        return tid;
+    }
+
+    public int FindAssocProjection(int baseTypeId, int nameId) {
+        int existing = 0;
+        return this.assocProjCache.TryGetValue(TypeInterner.AssocKey(baseTypeId, nameId), out existing) ? existing : 0;
+    }
+
+    public bool IsAssocProjection(int typeId) {
+        return this.assocProjBase.ContainsKey(typeId);
+    }
+
+    // Resolves `base.Item` once base is known: a concrete owner's binding, a new projection if
+    // base is still open, otherwise the projection unchanged.
+    public int ResolveAssocProjection(int projTypeId, int newBaseTypeId) {
+        int name = 0;
+        if (!this.assocProjName.TryGetValue(projTypeId, out name)) { return projTypeId; }
+        SemaType bti = this.GetType(newBaseTypeId);
+        if (bti.Kind == TypeKind.TypeParam) {
+            return this.MakeAssocProjection(newBaseTypeId, name, this.GetType(projTypeId).SymId);
+        }
+        int owner = bti.SymId;
+        if (bti.Kind == TypeKind.GenericInst && owner <= 0) { owner = this.GetType(bti.ElemTypeId).SymId; }
+        int bound = this.GetAssocBinding(owner, name);
+        return bound > 0 ? bound : projTypeId;
+    }
+
     public int SubstituteType(int typeId, List<int> typeParamSymIds, List<int> argTypeIds) {
         if (typeParamSymIds == null || argTypeIds == null || typeParamSymIds.Count == 0) {
             return typeId;
         }
         SemaType ti = this.GetType(typeId);
+        int projBase = 0;
+        if (ti.Kind == TypeKind.TypeParam && this.assocProjBase.TryGetValue(typeId, out projBase)) {
+            int newBase = this.SubstituteType(projBase, typeParamSymIds, argTypeIds);
+            return newBase == projBase ? typeId : this.ResolveAssocProjection(typeId, newBase);
+        }
         if (ti.Kind == TypeKind.TypeParam) {
             int limit = typeParamSymIds.Count < argTypeIds.Count ? typeParamSymIds.Count : argTypeIds.Count;
             for (int i = 0; i < limit; i = i + 1) {

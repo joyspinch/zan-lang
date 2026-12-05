@@ -210,7 +210,37 @@ public partial class MirLowerer {
     }
 
     private int GetNodeTypeSubst(int nodeId) {
-        return this.SubstType(this.Sema.GetNodeType(nodeId));
+        int t = this.SubstType(this.Sema.GetNodeType(nodeId));
+        if (t > 0 && this.Sema.Types.GetType(t).Kind == TypeKind.TypeParam) {
+            return this.ResolveIfaceAssocResult(nodeId, t);
+        }
+        return t;
+    }
+
+    // `box.Unbox()` typed by the interface's associated type `IBox.Item`: map it through the
+    // receiver's own binding (`IntBox.Item = int`), or to the projection `T.Item` for an open T.
+    private int ResolveIfaceAssocResult(int nodeId, int typeId) {
+        SemaType ti = this.Sema.Types.GetType(typeId);
+        if (ti.SymId <= 0 || this.Sema.Types.IsAssocProjection(typeId)) { return typeId; }
+        Symbol ts = this.Sema.Symbols.GetSymbol(ti.SymId);
+        if (ts.ParentSymId <= 0 || this.Sema.Symbols.GetSymbol(ts.ParentSymId).Kind != SymbolKind.Interface) { return typeId; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        int recvNode = -1;
+        if (n.Kind == AstKind.MemberAccess) {
+            recvNode = n.A;
+        } else if (n.Kind == AstKind.Call && n.A >= 0 && this.Arena.GetNode(n.A).Kind == AstKind.MemberAccess) {
+            recvNode = this.Arena.GetNode(n.A).A;
+        }
+        if (recvNode < 0) { return typeId; }
+        int recvType = this.Sema.Types.UnwrapRef(this.SubstType(this.Sema.GetNodeType(recvNode)));
+        if (recvType <= 0) { return typeId; }
+        SemaType rti = this.Sema.Types.GetType(recvType);
+        if (rti.Kind == TypeKind.TypeParam) {
+            return this.Sema.Types.MakeAssocProjection(recvType, ts.NameId, ti.SymId);
+        }
+        int owner = rti.Kind == TypeKind.GenericInst && rti.SymId <= 0 ? this.Sema.Types.GetType(rti.ElemTypeId).SymId : rti.SymId;
+        int bound = this.Sema.Types.GetAssocBinding(owner, ts.NameId);
+        return bound > 0 ? bound : typeId;
     }
 
     private int EnsureGenericFuncSpec(int symId, int ownerGenericTypeId, List<int> methodTypeArgs) {
@@ -801,11 +831,50 @@ public partial class MirLowerer {
         int tid = this.curFunc.Locals[resLocal].TypeId;
         SemaType ti = this.Sema.Types.GetType(tid);
         if (ti.SymId <= 0) { return; }
-        int disposeSym = this.Sema.Symbols.ResolveOverload(ti.SymId, this.symDispose, new List<int>(), this.Sema.Types);
+        int disposeSym = this.FindDisposeSym(ti.SymId, 0);
         if (disposeSym <= 0) { return; }
         List<int> args = new List<int>();
         args.Add(resLocal);
-        this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, disposeSym, args, false, false, -1, span);
+        // The resource may be typed as an interface (`using (IDbConnection c = …)`, Dispose
+        // inherited from IDisposable) or a base class with a virtual Dispose: dispatch dynamically.
+        Symbol ds = this.Sema.Symbols.GetSymbol(disposeSym);
+        bool ownerIsIface = ds.ParentSymId > 0 && this.Sema.Symbols.GetSymbol(ds.ParentSymId).Kind == SymbolKind.Interface;
+        bool polyFlags = (ds.Flags & (AstFlags.Virtual() | AstFlags.Override() | AstFlags.Abstract())) != 0;
+        if (!polyFlags && !ownerIsIface) {
+            this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, disposeSym, args, false, false, -1, span);
+            return;
+        }
+        // Dynamic dispatch reads the vtable: a null resource skips Dispose (C# using semantics).
+        int isNonNull = this.EmitIsNonNullCheck(resLocal, tid, span);
+        int callBB = this.curFunc.AddBlock();
+        int doneBB = this.curFunc.AddBlock();
+        this.Terminate(MirTerm.MakeBranch(isNonNull, callBB, doneBB, span));
+        this.SwitchToBlock(callBB);
+        this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, disposeSym, args, true, ownerIsIface, ds.SlotIndex, span);
+        this.Terminate(MirTerm.MakeGoto(doneBB, span));
+        this.SwitchToBlock(doneBB);
+    }
+
+    // Parameterless Dispose() on the type, its base classes, then (for interfaces) its base interfaces.
+    private int FindDisposeSym(int typeSymId, int depth) {
+        if (typeSymId <= 0 || depth > 32) { return 0; }
+        int found = this.Sema.Symbols.ResolveOverload(typeSymId, this.symDispose, new List<int>(), this.Sema.Types);
+        if (found > 0) { return found; }
+        Symbol ts = this.Sema.Symbols.GetSymbol(typeSymId);
+        if (ts.BaseSymId > 0 && ts.BaseSymId != typeSymId) {
+            found = this.FindDisposeSym(ts.BaseSymId, depth + 1);
+            if (found > 0) { return found; }
+        }
+        if (ts.Kind == SymbolKind.Interface) {
+            int ic = this.Sema.Symbols.GetInterfaceCount(typeSymId);
+            for (int i = 0; i < ic; i = i + 1) {
+                int baseIfaceType = this.Sema.Symbols.GetInterface(typeSymId, i);
+                int baseIfaceSym = baseIfaceType > 0 ? this.Sema.Types.GetType(baseIfaceType).SymId : 0;
+                found = this.FindDisposeSym(baseIfaceSym, depth + 1);
+                if (found > 0) { return found; }
+            }
+        }
+        return 0;
     }
 
     private bool NeedsArcType(int typeId) {
@@ -2668,6 +2737,17 @@ public partial class MirLowerer {
         }
         if (n.Op == TokenKind.PlusPlus || n.Op == TokenKind.MinusMinus) {
             bool isPostfix = (n.Flags & AstFlags.Postfix()) != 0;
+            // Element/member/ref-call targets: evaluate `a[Index()]` once (Stage0 contract).
+            if (n.A >= 0 && this.Arena.GetNode(n.A).Kind != AstKind.Ident) {
+                int savedSingleOld = this.singleEvalOld;
+                this.singleEvalOld = -1;
+                int singleNew = this.TryLowerSingleEvalCompoundAssign(nodeId, exprType);
+                int singleOld = this.singleEvalOld;
+                this.singleEvalOld = savedSingleOld;
+                if (singleNew >= 0 && singleOld >= 0) {
+                    return isPostfix ? singleOld : singleNew;
+                }
+            }
             int opSymId = this.Sema.GetNodeSymbol(nodeId);
             if (opSymId <= 0) {
                 opSymId = this.ResolveGenericUnaryOpSym(n.Op, exprType);
@@ -2982,6 +3062,65 @@ public partial class MirLowerer {
         return newVal;
     }
 
+    // Shared by compound assignment (`a[i()] += v`) and `++`/`--` (`a[i()]++`): the target's
+    // receiver/index subexpressions are evaluated once. For a Unary node the pre-update value is
+    // left in singleEvalOld (the postfix result).
+    private int singleEvalOld = -1;
+
+    private int EmitSingleEvalNewValue(int nodeId, int curVal, int valType) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Kind != AstKind.Unary) {
+            int rhsVal = this.LowerExpr(n.B);
+            return this.EmitCompoundOpValue(n.Op, curVal, rhsVal, valType, n.B, n.Span);
+        }
+        return this.EmitIncDecValue(nodeId, curVal, valType);
+    }
+
+    private int EmitIncDecValue(int nodeId, int curVal, int exprType) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        bool isPostfix = (n.Flags & AstFlags.Postfix()) != 0;
+        int opSymId = this.Sema.GetNodeSymbol(nodeId);
+        if (opSymId <= 0) {
+            opSymId = this.ResolveGenericUnaryOpSym(n.Op, exprType);
+        }
+        if (opSymId > 0) {
+            Symbol os = this.Sema.Symbols.GetSymbol(opSymId);
+            if (os.IsValid() && os.Kind == SymbolKind.Method) {
+                int savedObj = this.AllocTemp(exprType, n.Span);
+                this.Emit(MirInst.MakeCopy(savedObj, exprType, curVal, n.Span));
+                if (isPostfix && this.NeedsArcType(exprType)) {
+                    this.Emit(MirInst.MakeArcOp(MirOp.Retain, savedObj, exprType, n.Span));
+                    this.TrackOwnedTemp(savedObj);
+                }
+                int ownerGen = MirGenericBuilder.ResolveAncestorTypeForOwner(
+                    this.Arena, this.Sema, this.Interner, this.Sema.Types.UnwrapRef(exprType), os.ParentSymId
+                );
+                List<int> opArgs = new List<int>();
+                opArgs.Add(savedObj);
+                this.singleEvalOld = savedObj;
+                return this.EmitOperatorCall(opSymId, opArgs, ownerGen, exprType, n.Span);
+            }
+        }
+        TokenKind arithOp = n.Op == TokenKind.PlusPlus ? TokenKind.Plus : TokenKind.Minus;
+        int savedOld = this.AllocTemp(exprType, n.Span);
+        this.Emit(MirInst.MakeCopy(savedOld, exprType, curVal, n.Span));
+        int stepType = this.Sema.Types.GetType(exprType).Kind == TypeKind.Ptr ? this.Sema.Types.TypeI64 : exprType;
+        int one = this.AllocTemp(stepType, n.Span);
+        if (this.Sema.Types.IsFloat(stepType)) {
+            this.Emit(MirInst.MakeConstFloat(one, stepType, 1.0, n.Span));
+        } else {
+            this.Emit(MirInst.MakeConstInt(one, stepType, 1L, n.Span));
+        }
+        int updated = this.AllocTemp(exprType, n.Span);
+        int incFlags = this.Sema.Types.IsUnsigned(exprType) ? MirInstFlags.UnsignedOp() : MirInstFlags.None();
+        if (this.curChecked) {
+            incFlags = incFlags | MirInstFlags.Checked();
+        }
+        this.Emit(MirInst.MakeBinary(updated, exprType, arithOp, savedOld, one, incFlags, n.Span));
+        this.singleEvalOld = savedOld;
+        return updated;
+    }
+
     private int TryLowerSingleEvalCompoundAssign(int nodeId, int lhsType) {
         AstNode n = this.Arena.GetNode(nodeId);
         if (n.A < 0) { return -1; }
@@ -2994,8 +3133,7 @@ public partial class MirLowerer {
                 if (elemTy <= 0) { elemTy = lhsType; }
                 int curVal = this.AllocTemp(elemTy, n.Span);
                 this.Emit(MirInst.MakeLoad(curVal, elemTy, refLocal, n.Span));
-                int rhsVal = this.LowerExpr(n.B);
-                int newVal = this.EmitCompoundOpValue(n.Op, curVal, rhsVal, elemTy, n.B, n.Span);
+                int newVal = this.EmitSingleEvalNewValue(nodeId, curVal, elemTy);
                 if (this.NeedsArcType(elemTy)) {
                     this.Emit(MirInst.MakeArcOp(MirOp.Retain, newVal, elemTy, n.Span));
                     int oldVal = this.AllocTemp(elemTy, n.Span);
@@ -3026,8 +3164,7 @@ public partial class MirLowerer {
                 this.Emit(MirInst.MakeCallDirectFunc(curVal, lhsType, getterFid, gStart, getArgs.Count, n.Span));
                 if (this.NeedsArcType(lhsType)) { this.TrackOwnedTemp(curVal); }
 
-                int rhsVal = this.LowerExpr(n.B);
-                int newVal = this.EmitCompoundOpValue(n.Op, curVal, rhsVal, lhsType, n.B, n.Span);
+                int newVal = this.EmitSingleEvalNewValue(nodeId, curVal, lhsType);
 
                 List<int> setArgs = new List<int>();
                 for (int i = 0; i < getArgs.Count; i = i + 1) { setArgs.Add(getArgs[i]); }
@@ -3049,8 +3186,7 @@ public partial class MirLowerer {
                 getInst.Flags = getInst.Flags | MirInstFlags.SoftBoundsCheck();
             }
             this.Emit(getInst);
-            int rhsVal = this.LowerExpr(n.B);
-            int newVal = this.EmitCompoundOpValue(n.Op, curVal, rhsVal, lhsType, n.B, n.Span);
+            int newVal = this.EmitSingleEvalNewValue(nodeId, curVal, lhsType);
             this.LowerSafe1DArrayWrite(arrLocal, idxLocal, newVal, lhsType, n.Span);
             return newVal;
         }
@@ -3065,8 +3201,7 @@ public partial class MirLowerer {
             if (ms.Kind == SymbolKind.Property) {
                 int ownerGen = recvUnwrapped > 0 ? MirGenericBuilder.ResolveAncestorTypeForOwner(this.Arena, this.Sema, this.Interner, recvUnwrapped, ms.ParentSymId) : 0;
                 int curVal = this.LowerPropertyRead(memSymId, baseLoc, ownerGen, lhsType, n.Span);
-                int rhsVal = this.LowerExpr(n.B);
-                int newVal = this.EmitCompoundOpValue(n.Op, curVal, rhsVal, lhsType, n.B, n.Span);
+                int newVal = this.EmitSingleEvalNewValue(nodeId, curVal, lhsType);
                 this.LowerPropertyWrite(memSymId, baseLoc, ownerGen, newVal, lhsType, n.Span);
                 return newVal;
             }
@@ -3076,8 +3211,7 @@ public partial class MirLowerer {
                 this.ResolveFieldAccessLayout(recvType, memSymId, ref fIdx, ref flags);
                 int curVal = this.AllocTemp(lhsType, n.Span);
                 this.Emit(MirInst.MakeGetField(curVal, lhsType, baseLoc, memSymId, fIdx, flags, n.Span));
-                int rhsVal = this.LowerExpr(n.B);
-                int newVal = this.EmitCompoundOpValue(n.Op, curVal, rhsVal, lhsType, n.B, n.Span);
+                int newVal = this.EmitSingleEvalNewValue(nodeId, curVal, lhsType);
                 this.EmitArcFieldStore(baseLoc, newVal, lhsType, memSymId, fIdx, flags, n.Span);
                 return newVal;
             }
@@ -3351,6 +3485,10 @@ public partial class MirLowerer {
                 callSymId = calleeSym;
             }
         }
+        if (callee.Kind == AstKind.MemberAccess && this.IsStaticAbstractIfaceMember(callSymId)) {
+            int saImpl = this.ResolveStaticAbstractImpl(callSymId, callee.A);
+            if (saImpl > 0) { callSymId = saImpl; }
+        }
         if (callee.Kind == AstKind.MemberAccess) {
             int specialRes = this.TryLowerSpecialMemberCall(nodeId, callee, callSymId, exprType);
             if (specialRes >= 0) {
@@ -3544,6 +3682,17 @@ public partial class MirLowerer {
                 }
             }
 
+            if (!isBaseDispatch && isInstance && callee.Kind == AstKind.MemberAccess) {
+                int valueImpl = this.ResolveValueTypeIfaceImpl(callSymId, callee.A, n.ListLen);
+                if (valueImpl > 0) {
+                    callSymId = valueImpl;
+                    cs = this.Sema.Symbols.GetSymbol(valueImpl);
+                    ownerGenericTypeId = MirGenericBuilder.ResolveAncestorTypeForOwner(
+                        this.Arena, this.Sema, this.Interner,
+                        this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(callee.A)), cs.ParentSymId
+                    );
+                }
+            }
             if (!isBaseDispatch && cs.Kind == SymbolKind.Method) {
                 bool polyFlags = (cs.Flags & (AstFlags.Virtual() | AstFlags.Override() | AstFlags.Abstract())) != 0;
                 bool ownerIsIface = cs.ParentSymId > 0 && this.Sema.Symbols.GetSymbol(cs.ParentSymId).Kind == SymbolKind.Interface;
@@ -3801,6 +3950,13 @@ public partial class MirLowerer {
             return this.LowerNullCondMemberRead(nodeId, exprType);
         }
         int memSymId = this.Sema.GetNodeSymbol(nodeId);
+
+        if (memSymId > 0 && this.IsStaticAbstractIfaceMember(memSymId)) {
+            int saConst = this.TryLowerStaticAbstractPrimitiveConst(memSymId, n.A, n.Span);
+            if (saConst >= 0) { return saConst; }
+            int saImpl = this.ResolveStaticAbstractImpl(memSymId, n.A);
+            if (saImpl > 0) { memSymId = saImpl; }
+        }
 
         if (memSymId > 0) {
             Symbol ms = this.Sema.Symbols.GetSymbol(memSymId);

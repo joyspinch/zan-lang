@@ -636,13 +636,41 @@ public partial class Parser {
             return this.Arena.AllocNodeWithChildren(obj, args);
         }
 
-        // Anonymous object: `new { A = 1, B = 2 }`
+        // Anonymous object: `new { a.X, B = e }` is a composite *key*, not an
+        // object (Stage0 contract, parser_expr_primary.c): it desugars to
+        // `Convert.ToString(a.X) + "\t" + Convert.ToString(e)` — `Name = e`
+        // keeps only `e`, `new { }` is "". Typed ORM queries consume it as a
+        // string key (GroupBy / OnConflict probe Func<T, string>).
         if (this.At(TokenKind.LBrace)) {
-            int anonInit = this.ParseBraceInit();
-            AstNode anon = new AstNode(AstKind.NewObj, SourceSpan.Merge(start, this.Previous().Location));
-            anon.A = -1;
-            anon.B = anonInit;
-            return this.Arena.AllocNode(anon);
+            List<int> members = this.ParseBraceInitList();
+            SourceSpan anonSpan = SourceSpan.Merge(start, this.Previous().Location);
+            int convertId = this.Interner.Intern("Convert");
+            int toStringId = this.Interner.Intern("ToString");
+            int keyExpr = -1;
+            for (int i = 0; i < members.Count; i = i + 1) {
+                int member = members[i];
+                AstNode mn = this.Arena.GetNode(member);
+                if (mn.Kind == AstKind.Assign && mn.Op == TokenKind.Eq && mn.B >= 0) {
+                    member = mn.B;
+                }
+                SourceSpan mSpan = this.Arena.GetNode(member).Span;
+                int callee = this.MakeSynthMemberRead(this.MakeSynthIdent(convertId, mSpan), toStringId, mSpan);
+                AstNode call = new AstNode(AstKind.Call, mSpan);
+                call.A = callee;
+                List<int> callArgs = new List<int>();
+                callArgs.Add(member);
+                int part = this.Arena.AllocNodeWithChildren(call, callArgs);
+                if (keyExpr < 0) {
+                    keyExpr = part;
+                } else {
+                    int withTab = this.AllocOpNode(AstKind.Binary, anonSpan, TokenKind.Plus, keyExpr, this.MakeSynthStringLit("\t", anonSpan));
+                    keyExpr = this.AllocOpNode(AstKind.Binary, anonSpan, TokenKind.Plus, withTab, part);
+                }
+            }
+            if (keyExpr < 0) {
+                keyExpr = this.MakeSynthStringLit("", anonSpan);
+            }
+            return keyExpr;
         }
 
         // Parse base type + optional generic args + optional nullable/ptr modifiers before `[`

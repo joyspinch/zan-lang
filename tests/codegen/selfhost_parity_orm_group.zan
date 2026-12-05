@@ -1,0 +1,184 @@
+using System;
+using System.Numerics;
+using System.Runtime.Intrinsics;
+
+// zanc2 parity (ORM/runtime group): anonymous-object keys, interface-typed `using`,
+// static abstract members through type parameters, associated types, entry-block codegen
+// temporaries in hot loops, single evaluation of
+// `a[i()]++`, and [DllImport] printf interleaving with Console output.
+
+interface IConn : IDisposable {
+    bool IsConnected();
+}
+
+class Conn : IConn {
+    public bool Disposed;
+    public bool IsConnected() { return !this.Disposed; }
+    public void Dispose() { this.Disposed = true; }
+}
+
+class BaseRes : IDisposable {
+    public int Count;
+    public virtual void Dispose() { this.Count = this.Count + 1; }
+}
+
+class DerivedRes : BaseRes {
+    public override void Dispose() { this.Count = this.Count + 10; }
+}
+
+struct Fixed : INumber<Fixed> {
+    public int Raw;
+    public Fixed(int raw) { this.Raw = raw; }
+    public static Fixed Zero => new Fixed(0);
+    public static Fixed One => new Fixed(10);
+    public static Fixed operator +(Fixed a, Fixed b) => new Fixed(a.Raw + b.Raw);
+    public static Fixed operator -(Fixed a, Fixed b) => new Fixed(a.Raw - b.Raw);
+    public static Fixed operator *(Fixed a, Fixed b) => new Fixed((a.Raw * b.Raw) / 10);
+    public static Fixed operator /(Fixed a, Fixed b) => new Fixed((a.Raw * 10) / b.Raw);
+    public static Fixed operator -(Fixed a) => new Fixed(-a.Raw);
+    public static bool operator ==(Fixed a, Fixed b) => a.Raw == b.Raw;
+    public static bool operator !=(Fixed a, Fixed b) => a.Raw != b.Raw;
+    public static bool operator <(Fixed a, Fixed b) => a.Raw < b.Raw;
+    public static bool operator >(Fixed a, Fixed b) => a.Raw > b.Raw;
+    public static bool operator <=(Fixed a, Fixed b) => a.Raw <= b.Raw;
+    public static bool operator >=(Fixed a, Fixed b) => a.Raw >= b.Raw;
+}
+
+interface IMonoid<TSelf> {
+    static abstract TSelf Identity { get; }
+    static abstract TSelf Combine(TSelf a, TSelf b);
+}
+
+class Words : IMonoid<Words> {
+    public string Text;
+    public Words(string t) { this.Text = t; }
+    public static Words Identity => new Words("");
+    public static Words Combine(Words a, Words b) {
+        if (a.Text.Length == 0) { return new Words(b.Text); }
+        return new Words(a.Text + "-" + b.Text);
+    }
+}
+
+interface IBox {
+    type Item;
+    Item Unbox();
+}
+
+struct IntBox : IBox {
+    type Item = int;
+    public int Val;
+    public IntBox(int v) { this.Val = v; }
+    public int Unbox() => this.Val;
+}
+
+class StrBox : IBox {
+    type Item = string;
+    public string Val;
+    public StrBox(string v) { this.Val = v; }
+    public string Unbox() => this.Val;
+}
+
+class Program {
+    [DllImport("crt", Variadic = true)]
+    static extern int printf(string fmt);
+
+    static int calls;
+    static int Index() { calls = calls + 1; return 0; }
+
+    static string Key(string method, string path, long minute) {
+        Func<string, string> k = (m) => new { m, path, minute };
+        return k(method);
+    }
+
+    static T Product<T>(T[] items) where T : INumber<T> {
+        T acc = T.One;
+        for (int i = 0; i < items.Length; i++) { acc = acc * items[i]; }
+        return acc;
+    }
+
+    static T Fold<T>(T[] items) where T : IMonoid<T> {
+        T acc = T.Identity;
+        for (int i = 0; i < items.Length; i++) { acc = T.Combine(acc, items[i]); }
+        return acc;
+    }
+
+    static T.Item Extract<T>(T box) where T : IBox {
+        T.Item v = box.Unbox();
+        return v;
+    }
+
+    static T.Item ExtractDirect<T>(T box) where T : IBox {
+        return box.Unbox();
+    }
+
+    static void Main() {
+        // Anonymous object = tab-joined composite key (Stage0 contract).
+        string key = Key("GET", "/a", 100L);
+        Console.WriteLine(key.Replace("\t", "|"));
+        string named = new { Name = "x", Size = 3 };
+        Console.WriteLine(named.Replace("\t", "|") + " empty=[" + new { } + "]");
+
+        // using over an interface-typed / base-typed resource dispatches Dispose dynamically.
+        Conn c = new Conn();
+        using (IConn ic = c) {
+            Console.WriteLine("connected " + ic.IsConnected());
+        }
+        Console.WriteLine("iface disposed " + c.Disposed);
+        DerivedRes d = new DerivedRes();
+        using (BaseRes b = d) { }
+        Console.WriteLine("virtual dispose " + d.Count);
+        IConn none = null;
+        using (IConn n = none) { }
+        Console.WriteLine("null resource ok");
+
+        // Static abstract members reached through T.
+        int[] ints = new int[] { 2, 3, 4 };
+        double[] dbls = new double[] { 1.5, 2.0 };
+        Fixed[] fx = new Fixed[] { new Fixed(15), new Fixed(20) };
+        Console.WriteLine("product " + Product<int>(ints) + " " + Product<double>(dbls) + " " + Product<Fixed>(fx).Raw);
+        Words[] ws = new Words[] { new Words("a"), new Words("b"), new Words("c") };
+        Console.WriteLine("fold " + Fold<Words>(ws).Text);
+
+        // Associated types resolve per instantiation.
+        int iv = Extract<IntBox>(new IntBox(99));
+        IntBox.Item iv2 = ExtractDirect<IntBox>(new IntBox(98));
+        StrBox.Item sv = Extract<StrBox>(new StrBox("assoc_" + "ok"));
+        Console.WriteLine("assoc " + iv + " " + iv2 + " " + sv);
+
+        // Codegen temporaries (vector lane spills, decimal call slots) live in the entry block:
+        // a per-iteration alloca would overflow the stack over a million iterations.
+        Vector128 ones = Vector128.Create((byte)255);
+        long lanes = 0L;
+        decimal total = 0m;
+        for (int i = 0; i < 1000000; i++) {
+            if (ones.Low == -1L && ones.High == -1L) { lanes = lanes + 1L; }
+            total = total + 1m;
+        }
+        Console.WriteLine("loop " + lanes + " " + total);
+
+        // `a[i()]++` evaluates the element target once.
+        int[] a = new int[] { 1 };
+        calls = 0;
+        int o1 = a[Index()]++;
+        Console.WriteLine("int " + calls + " " + o1 + " " + a[0]);
+        decimal?[] slots = new decimal?[] { 5.5m };
+        calls = 0;
+        decimal? o2 = slots[Index()]++;
+        Console.WriteLine("decimal? " + calls + " " + o2 + " " + slots[0]);
+        decimal[] ds = new decimal[] { 1.5m };
+        calls = 0;
+        ++ds[Index()];
+        Console.WriteLine("decimal " + calls + " " + ds[0]);
+        Conn[] holders = new Conn[] { c };
+        calls = 0;
+        long[] counts = new long[] { 7L };
+        counts[Index()]--;
+        Console.WriteLine("long " + calls + " " + counts[0] + " " + holders.Length);
+
+        // printf writes into libc's stdout buffer; Console output must stay in program order.
+        printf("printf %d %s\n", 1, "first");
+        Console.WriteLine("console second");
+        printf("printf %d %s\n", 3, "third");
+        Console.WriteLine("console fourth");
+    }
+}

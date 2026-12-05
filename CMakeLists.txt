@@ -4217,6 +4217,21 @@ add_test(NAME case_zanc2_extern_string_page_start
 set_tests_properties(case_zanc2_extern_string_page_start PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# Anonymous-object composite keys, `using` over interface/base-typed resources (dynamic
+# Dispose + null guard), static abstract members and associated types through T (value-type
+# receivers devirtualized), single-evaluation `a[i()]++`, printf/Console stdout ordering.
+add_test(NAME case_selfhost_parity_orm_group
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/selfhost_parity_orm_group.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/selfhost_parity_orm_group.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/selfhost_parity_orm_group${_exe_ext}
+    "-DEXTRA_FLAGS=-O1;--check-leaks;--arc-guard"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_selfhost_parity_orm_group PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
 # Implicit ctor arguments, delegates pinned while their slot is replaced mid-call, structural
 # delegate inference/overload ranking, Binding target/setter ownership, and owned locals/temps
 # released on a call's exceptional exit.
