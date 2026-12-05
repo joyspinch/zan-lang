@@ -1,0 +1,185 @@
+#if LINUX && !ANDROID && !OHOS
+using System;
+using System.Threading;
+
+namespace System.Media.AudioEngine;
+
+// ALSA 后端（桌面 Linux）：libasound 动态绑定，s16le 工作线程泵 + xrun 恢复。
+public partial class AudioDevice {
+    const int AlsaStreamPlayback = 0;
+    const int AlsaFormatS16Le = 2;
+    const int AlsaAccessRwInterleaved = 3;
+
+    nint alsaLib;
+    nint fnSndPcmOpen;
+    nint fnSndPcmSetParams;
+    nint fnSndPcmWritei;
+    nint fnSndPcmRecover;
+    nint fnSndPcmDrop;
+    nint fnSndPcmClose;
+    nint alsaPcmHandle;
+    nint alsaPcmBufPtr;
+
+    bool OpenLinux() {
+        nint lib = Interop.Load("libasound.so.2");
+        if (lib == (nint)0) {
+            lib = Interop.Load("libasound.so");
+        }
+        if (lib == (nint)0) {
+            this.lastError = "ALSA: libasound.so.2 not found.";
+            return false;
+        }
+        this.alsaLib = lib;
+        this.fnSndPcmOpen = Interop.Symbol(lib, "snd_pcm_open");
+        this.fnSndPcmSetParams = Interop.Symbol(lib, "snd_pcm_set_params");
+        this.fnSndPcmWritei = Interop.Symbol(lib, "snd_pcm_writei");
+        this.fnSndPcmRecover = Interop.Symbol(lib, "snd_pcm_recover");
+        this.fnSndPcmDrop = Interop.Symbol(lib, "snd_pcm_drop");
+        this.fnSndPcmClose = Interop.Symbol(lib, "snd_pcm_close");
+
+        if (this.fnSndPcmOpen == (nint)0 || this.fnSndPcmSetParams == (nint)0
+            || this.fnSndPcmWritei == (nint)0 || this.fnSndPcmRecover == (nint)0
+            || this.fnSndPcmClose == (nint)0) {
+            this.lastError = "ALSA: missing required snd_pcm symbols in libasound.";
+            this.CloseLinux();
+            return false;
+        }
+
+        nint nameBuf = NativeMemory.Alloc(8);
+        nint outPcmBox = NativeMemory.Alloc(8);
+        if (nameBuf == (nint)0 || outPcmBox == (nint)0) {
+            if (nameBuf != (nint)0) { NativeMemory.Free(nameBuf); }
+            if (outPcmBox != (nint)0) { NativeMemory.Free(outPcmBox); }
+            this.lastError = "ALSA: out of memory allocating open parameters.";
+            this.CloseLinux();
+            return false;
+        }
+        NativeMemory.PutString(nameBuf, 0, "default", 7);
+        Marshal.WriteByte(nameBuf, 7, 0);
+        Marshal.WriteIntPtr(outPcmBox, 0, (nint)0);
+
+        int err = NativeMemory.InvokeWithCC<int>(
+            "c",
+            this.fnSndPcmOpen,
+            outPcmBox,
+            nameBuf,
+            AudioDevice.AlsaStreamPlayback,
+            0);
+
+        nint pcm = Marshal.ReadIntPtr(outPcmBox, 0);
+        NativeMemory.Free(nameBuf);
+        NativeMemory.Free(outPcmBox);
+
+        if (err < 0 || pcm == (nint)0) {
+            this.lastError = "ALSA: snd_pcm_open failed on default device.";
+            this.CloseLinux();
+            return false;
+        }
+        this.alsaPcmHandle = pcm;
+
+        uint latencyUs = (uint)(((long)this.config.BufferFrames * (long)this.config.BufferCount * 1000000L) / (long)this.config.SampleRate);
+        if (latencyUs < 20000U) { latencyUs = 20000U; }
+
+        err = NativeMemory.InvokeWithCC<int>(
+            "c",
+            this.fnSndPcmSetParams,
+            pcm,
+            AudioDevice.AlsaFormatS16Le,
+            AudioDevice.AlsaAccessRwInterleaved,
+            (uint)this.config.Channels,
+            (uint)this.config.SampleRate,
+            1,
+            latencyUs);
+
+        if (err < 0) {
+            int fallbackRate = this.config.SampleRate == 48000 ? 44100 : 48000;
+            err = NativeMemory.InvokeWithCC<int>(
+                "c",
+                this.fnSndPcmSetParams,
+                pcm,
+                AudioDevice.AlsaFormatS16Le,
+                AudioDevice.AlsaAccessRwInterleaved,
+                (uint)this.config.Channels,
+                (uint)fallbackRate,
+                1,
+                latencyUs);
+            if (err >= 0) {
+                this.config.SampleRate = fallbackRate;
+            }
+        }
+
+        if (err < 0) {
+            this.lastError = "ALSA: snd_pcm_set_params failed.";
+            this.CloseLinux();
+            return false;
+        }
+
+        int pcmBytes = this.config.BufferFrames * this.config.Channels * 2;
+        this.alsaPcmBufPtr = NativeMemory.Alloc(pcmBytes);
+        if (this.alsaPcmBufPtr == (nint)0) {
+            this.lastError = "ALSA: out of memory allocating PCM output buffer.";
+            this.CloseLinux();
+            return false;
+        }
+
+        this.isOpen = true;
+        return true;
+    }
+
+    bool StartLinux() {
+        Atomic.Store(ref this.runningFlag, 1, MemoryOrder.Release);
+        Atomic.Store(ref this.workerExited, 0, MemoryOrder.Release);
+        bool started = Thread.Start(() => { this.LinuxPumpLoop(); });
+        if (!started) {
+            Atomic.Store(ref this.runningFlag, 0, MemoryOrder.Release);
+            Atomic.Store(ref this.workerExited, 1, MemoryOrder.Release);
+            this.lastError = "ALSA: failed to start audio pump thread.";
+            return false;
+        }
+        return true;
+    }
+
+    void LinuxPumpLoop() {
+        int frames = this.config.BufferFrames;
+        int ch = this.config.Channels;
+        int totalSamples = frames * ch;
+
+        while (Atomic.Load(ref this.runningFlag, MemoryOrder.Acquire) != 0) {
+            this.RenderInto(this.scratchFloat, frames, ch);
+            AudioDevice.ConvertFloatToInt16(this.scratchFloat, 0, this.alsaPcmBufPtr, totalSamples);
+            long written = NativeMemory.InvokeWithCC<long>("c", this.fnSndPcmWritei, this.alsaPcmHandle, this.alsaPcmBufPtr, (ulong)frames);
+            if (written < 0L) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnSndPcmRecover, this.alsaPcmHandle, (int)written, 1);
+            }
+        }
+        Atomic.Store(ref this.workerExited, 1, MemoryOrder.Release);
+    }
+
+    void StopLinux() {
+        Atomic.Store(ref this.runningFlag, 0, MemoryOrder.Release);
+        if (this.alsaPcmHandle != (nint)0 && this.fnSndPcmDrop != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnSndPcmDrop, this.alsaPcmHandle);
+        }
+        int spins = 0;
+        while (Atomic.Load(ref this.workerExited, MemoryOrder.Acquire) == 0 && spins < 200) {
+            Thread.Sleep(5);
+            spins = spins + 1;
+        }
+    }
+
+    void CloseLinux() {
+        if (this.alsaPcmBufPtr != (nint)0) {
+            NativeMemory.Free(this.alsaPcmBufPtr);
+            this.alsaPcmBufPtr = (nint)0;
+        }
+        if (this.alsaPcmHandle != (nint)0 && this.fnSndPcmClose != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnSndPcmClose, this.alsaPcmHandle);
+            this.alsaPcmHandle = (nint)0;
+        }
+        if (this.alsaLib != (nint)0) {
+            Interop.Unload(this.alsaLib);
+            this.alsaLib = (nint)0;
+        }
+    }
+}
+#endif

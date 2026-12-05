@@ -1327,169 +1327,17 @@ add_custom_target(zan_pm_tool ALL DEPENDS "${_zan_pm_exe}")
 add_dependencies(zan_pm_tool zan_runtime_objs)
 
 
-# ---- Independent native GUI / image / audio / game drivers ----
-# GUI owns the windowing shell and base drawing context. Image decoding/cache
-# and audio have no GUI dependency; game rendering shares GUI's drawing context
-# and consumes the image cache through the two shared libraries.
-option(ZAN_BUILD_GUI "Build the native zan_gui runtime library" ON)
-option(ZAN_BUILD_IMAGE "Build the independent zan_image decoder/cache library" ON)
-option(ZAN_BUILD_AUDIO "Build the independent zan_audio runtime library" ON)
-option(ZAN_BUILD_VIDEO "Build the independent zan_video FFmpeg dynamic driver" ON)
-option(ZAN_BUILD_GAME "Build zan_game (requires zan_gui and zan_image)" ON)
-set(ZAN_GUI_AVAILABLE FALSE)
-set(ZAN_IMAGE_AVAILABLE FALSE)
-set(ZAN_AUDIO_AVAILABLE FALSE)
-set(ZAN_VIDEO_AVAILABLE FALSE)
-set(ZAN_GAME_AVAILABLE FALSE)
-
-# GNU ld cannot consume an MSVC .lib. Keep a GNU import archive next to each
-# freshly linked Windows DLL, using its own export table as the source of truth.
-if(WIN32)
-    find_program(ZAN_LLVM_DLLTOOL llvm-dlltool)
-    find_program(ZAN_LLVM_OBJDUMP llvm-objdump)
-endif()
-function(zan_native_import_library driver)
-    if(WIN32 AND ZAN_LLVM_DLLTOOL AND ZAN_LLVM_OBJDUMP)
-        add_custom_command(TARGET ${driver} POST_BUILD
-            COMMAND ${CMAKE_COMMAND}
-                    -DZAN_OBJDUMP=${ZAN_LLVM_OBJDUMP}
-                    -DDLL=$<TARGET_FILE:${driver}>
-                    -DOUT=$<TARGET_FILE_DIR:${driver}>/lib${driver}.dll.a
-                    -P ${CMAKE_SOURCE_DIR}/cmake/zan_dll_import_lib.cmake
-            VERBATIM)
-    endif()
-endfunction()
-if(ZAN_BUILD_GUI)
-    # B-ID23: gui_runtime.c mirrors ABI decisions that live in zanc's emission
-    # logic (object/string layout, calling conventions, reflection protocol),
-    # not in any C header ninja could track. A zanc-only rebuild therefore
-    # used to leave a stale-generation zan_gui.dll in build/ (GUI exes hung in
-    # App.PumpGuarded). The compile dependency must be a FILE, but pinning the
-    # zanc executable itself breaks the Makefile generator: the per-target
-    # submake has no rule for it ("No rule to make target 'zanc'"), and even
-    # where it resolves, a pure relink bumps the mtime and recompiles even
-    # when the binary bytes are unchanged. So zanc's POST_BUILD publishes a
-    # content probe (copy_if_different: new mtime only when bytes change) and
-    # the sources pin the probe; add_dependencies orders zan_gui after zanc so
-    # the probe always exists before the staleness check reads it.
-    set(ZAN_ABI_PROBE "${CMAKE_BINARY_DIR}/zanc_abi_probe.bin")
-    add_custom_command(TARGET zanc POST_BUILD
-        BYPRODUCTS "${ZAN_ABI_PROBE}"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                $<TARGET_FILE:zanc> ${ZAN_ABI_PROBE}
-        VERBATIM)
-    set_source_files_properties(src/drivers_c/gui/gui_runtime.c src/drivers_c/gui/gui_runtime_dwrite.cpp
-        PROPERTIES OBJECT_DEPENDS "${ZAN_ABI_PROBE}")
-    if(WIN32)
-        # gui_runtime_dwrite.cpp: DirectWrite glyph fallback (color emoji).
-        # C++ because the SDK's dwrite.h only parses as C++; the rest of the
-        # runtime stays C and calls it through the zan_dw_* extern "C" ABI.
-        add_library(zan_gui SHARED src/drivers_c/gui/gui_runtime.c src/runtime_c/rt_crash.c src/drivers_c/gui/gui_runtime_dwrite.cpp)
-        target_link_libraries(zan_gui PRIVATE user32 gdi32 dwmapi shcore imm32 ole32)
-        zan_native_import_library(zan_gui)
-        # Embedded WebView needs nothing here: the Edge WebView2 backend is
-        # written in Zan (packages/Zan.Gui.WebView/src/Gui/Component/WebView/WebView2.zan) against
-        # its COM interfaces, and resolves WebView2Loader.dll (shipped in the
-        # WebView component's own driver bundle under
-        # packages/Zan.Gui.WebView/src/Gui/Component/WebView/drivers) at run time, so a machine
-        # without the WebView2 runtime still runs GUI apps -- the widget falls
-        # back to its placeholder.
-        set(ZAN_GUI_AVAILABLE TRUE)
-    elseif(APPLE)
-        # Real Cocoa backend (Objective-C) + shared renderer + Metal GPU pipeline. The C file
-        # is compiled with ZAN_GUI_COCOA so its macOS stub branch is disabled and
-        # gui_runtime_mac.m supplies the native windowing/window-management ABI.
-        add_library(zan_gui SHARED src/drivers_c/gui/gui_runtime.c src/runtime_c/rt_crash.c src/drivers_c/gui/gui_runtime_mac.m src/drivers_c/gui/gui_metal_backend.m)
-        set_source_files_properties(src/drivers_c/gui/gui_runtime.c
-            PROPERTIES COMPILE_DEFINITIONS ZAN_GUI_COCOA)
-        target_link_libraries(zan_gui PRIVATE m "-framework Cocoa" "-framework CoreText" "-framework QuartzCore" "-framework IOSurface" "-framework WebKit" "-framework Metal")
-        set(ZAN_GUI_AVAILABLE TRUE)
-    else()
-        find_package(X11)
-        if(X11_FOUND)
-            add_library(zan_gui SHARED src/drivers_c/gui/gui_runtime.c src/runtime_c/rt_crash.c)
-            target_include_directories(zan_gui PRIVATE ${X11_INCLUDE_DIR})
-            target_link_libraries(zan_gui PRIVATE ${X11_LIBRARIES} m)
-            find_package(Freetype QUIET)
-            find_package(Fontconfig QUIET)
-            if(Freetype_FOUND AND Fontconfig_FOUND)
-                target_compile_definitions(zan_gui PRIVATE ZAN_GUI_FREETYPE)
-                target_link_libraries(zan_gui PRIVATE
-                    Freetype::Freetype Fontconfig::Fontconfig)
-            endif()
-            set(ZAN_GUI_AVAILABLE TRUE)
-        else()
-            message(WARNING "libX11 not found; skipping zan_gui (Gui conformance tests will be disabled)")
-        endif()
-    endif()
-    if(ZAN_GUI_AVAILABLE)
-        target_include_directories(zan_gui PRIVATE ${CMAKE_SOURCE_DIR}/src/drivers_c ${CMAKE_SOURCE_DIR}/src/third_party_c ${CMAKE_SOURCE_DIR}/src/runtime_c)
-        # Order-only edge: zanc (and its POST_BUILD probe refresh) before the
-        # zan_gui submake reads the probe. See the B-ID23 comment above.
-        add_dependencies(zan_gui zanc)
-    endif()
-endif()
-
-if(ZAN_BUILD_IMAGE)
-    add_library(zan_image SHARED src/drivers_c/image/zan_image.c)
-    target_include_directories(zan_image PRIVATE ${CMAKE_SOURCE_DIR}/src/drivers_c ${CMAKE_SOURCE_DIR}/src/third_party_c ${CMAKE_SOURCE_DIR}/src/runtime_c)
-    if(NOT WIN32)
-        target_link_libraries(zan_image PRIVATE m)
-    endif()
-    zan_native_import_library(zan_image)
-    set(ZAN_IMAGE_AVAILABLE TRUE)
-endif()
-
-if(ZAN_BUILD_AUDIO)
-    add_library(zan_audio SHARED
-        src/drivers_c/audio/zan_audio.c)
-    target_include_directories(zan_audio PRIVATE ${CMAKE_SOURCE_DIR}/src/drivers_c ${CMAKE_SOURCE_DIR}/src/third_party_c ${CMAKE_SOURCE_DIR}/src/runtime_c)
-    if(WIN32)
-        target_link_libraries(zan_audio PRIVATE ole32)
-    else()
-        # ALSA/CoreAudio/OH Audio are loaded dynamically; the mixer uses pthreads.
-        find_package(Threads REQUIRED)
-        target_link_libraries(zan_audio PRIVATE ${CMAKE_DL_LIBS} Threads::Threads m)
-        if(ANDROID)
-            target_link_libraries(zan_audio PRIVATE aaudio)
-        endif()
-    endif()
-    zan_native_import_library(zan_audio)
-    set(ZAN_AUDIO_AVAILABLE TRUE)
-endif()
-
-if(ZAN_BUILD_VIDEO)
-    add_library(zan_video SHARED src/drivers_c/video/zan_video.c)
-    target_include_directories(zan_video PRIVATE ${CMAKE_SOURCE_DIR}/src/drivers_c ${CMAKE_SOURCE_DIR}/src/runtime_c)
-    if(NOT WIN32)
-        find_package(Threads REQUIRED)
-        target_link_libraries(zan_video PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
-    endif()
-    zan_native_import_library(zan_video)
-    set(ZAN_VIDEO_AVAILABLE TRUE)
-endif()
-
-if(ZAN_BUILD_GAME)
-    if(TARGET zan_gui AND TARGET zan_image)
-        add_library(zan_game SHARED src/drivers_c/game/zan_game.c)
-        target_include_directories(zan_game PRIVATE ${CMAKE_SOURCE_DIR}/src/drivers_c ${CMAKE_SOURCE_DIR}/src/runtime_c)
-        target_link_libraries(zan_game PRIVATE zan_gui zan_image)
-        if(WIN32)
-            target_link_libraries(zan_game PRIVATE user32 gdi32)
-        else()
-            target_link_libraries(zan_game PRIVATE ${CMAKE_DL_LIBS} m)
-        endif()
-        if(APPLE)
-            target_compile_definitions(zan_game PRIVATE ZAN_GUI_COCOA)
-        elseif(UNIX AND NOT ANDROID)
-            target_include_directories(zan_game PRIVATE ${X11_INCLUDE_DIR})
-            target_link_libraries(zan_game PRIVATE ${X11_LIBRARIES})
-        endif()
-        zan_native_import_library(zan_game)
-        set(ZAN_GAME_AVAILABLE TRUE)
-    else()
-        message(STATUS "Skipping zan_game: enable/build both zan_gui and zan_image")
-    endif()
+# ---- GUI / image / audio / video / game drivers ----
+# All self-developed drivers are pure Zan (packages/Zan.Gui, src/drivers, ...)
+# and compile into each program; the frozen C sources under src/drivers_c are
+# reference only and no longer build a zan_gui/zan_image/zan_audio/zan_video/
+# zan_game library. ZAN_GUI_AVAILABLE only gates the Gui conformance tests on
+# hosts that have a windowing system.
+if(WIN32 OR APPLE)
+    set(ZAN_GUI_AVAILABLE TRUE)
+else()
+    find_package(X11)
+    set(ZAN_GUI_AVAILABLE ${X11_FOUND})
 endif()
 
 # CEF (Zan.Gui.Cef) uses a pure-Zan C-API engine built directly into the package
@@ -4465,29 +4313,11 @@ add_test(NAME policy_sdk_wechat
 set_tests_properties(policy_sdk_wechat PROPERTIES TIMEOUT 120)
 
 
-# A conformance case that uses the Gui namespace reaches the
-# [DllImport("zan_gui")] exports, so it must link the library this build just
-# produced: the driver bundle committed under packages/Zan.Gui/src/Gui/drivers/ lags behind
-# newly added exports (the tests/gui/* cases below pass --driver-dir for the
-# same reason). Which cases those are is read from the sources rather than
-# guessed from their names, because Gui.Component.Chart and friends link the
-# same exports without a gui_ prefix.
-#
-# Only where the build output is what the linker consumes: on Windows that is
-# the GNU import library (libzan_gui.dll.a), which scripts/build_gui_driver.ps1
-# generates into packages/Zan.Gui/src/Gui/drivers/win-x64 -- the build tree holds the MSVC
-# zan_gui.lib, which zanc's bundled GNU ld cannot read. So Windows keeps the
-# bundled lookup and the driver script stays the step that refreshes it.
+# Gui cases used to pass --driver-dir at the C zan_gui build output; the GUI
+# runtime is pure Zan now, so both spellings stay empty (kept so call sites
+# that append them need no change).
 set(_gui_driver_args "")
-if(TARGET zan_gui AND NOT WIN32)
-  set(_gui_driver_args "--driver-dir;$<TARGET_FILE_DIR:zan_gui>")
-endif()
-# Same override, spelled as a tail to append to a ZANC_ARGS string (an empty
-# list element would reach zanc as an empty argument).
 set(_gui_driver_tail "")
-if(_gui_driver_args)
-  set(_gui_driver_tail ";--driver-dir;$<TARGET_FILE_DIR:zan_gui>")
-endif()
 
 # GPU 后端文字回归：macOS CoreText 文字曾绕过后端直写 CPU 像素，Auto(GL)
 # 下整片空白。文字后再做一次 GPU 绘制并回读，CPU/GPU 两种后端都要见字。
@@ -5555,12 +5385,6 @@ add_test(NAME emit_lib_macos_dylib
 set_tests_properties(emit_lib_macos_dylib PROPERTIES TIMEOUT 120)
 
 
-# ---- Gui conformance: headless layout/text math (needs the zan_gui lib) ----
-# These programs import Gui modules that reference [DllImport("zan_gui")], so the
-# produced executable must link zan_gui. zanc resolves [DllImport] libs against
-# $ZAN_LIB_PATH, so the tests point that (and the OS loader path) at the freshly
-# built zan_gui. Enabled wherever zan_gui is available; the Windows CI job builds
-# only zanc, so it passes -DZAN_BUILD_GUI_TESTS=OFF.
 # Publish liveness exercises both unsharded and sharded package builds.
 add_test(NAME compiler_driver_liveness
   COMMAND ${CMAKE_COMMAND}
@@ -5596,19 +5420,12 @@ foreach(_gui_native_case ios_input ohos_native)
   set_tests_properties(runtime_gui_${_gui_native_case} PROPERTIES TIMEOUT 15)
 endforeach()
 
-option(ZAN_BUILD_GUI_TESTS "Run the Gui conformance tests (requires zan_gui)" ON)
+option(ZAN_BUILD_GUI_TESTS "Run the Gui conformance tests" ON)
 # ide_zan is temporarily out of the verification surface: its cases compile
 # src/ide_zan/** directly, so every Gui/stdlib refactor had to keep the IDE
 # compiling too. The sources stay in the tree; -DZAN_IDE_TESTS=ON restores.
 if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
   if(APPLE)
-    add_executable(zan_gui_mac_window_drop_test tests/runtime/gui_mac_window_drop_test.m)
-    set_target_properties(zan_gui_mac_window_drop_test PROPERTIES
-      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/cases")
-    target_link_libraries(zan_gui_mac_window_drop_test PRIVATE zan_gui "-framework Cocoa")
-    add_test(NAME runtime_gui_mac_window_drop COMMAND zan_gui_mac_window_drop_test)
-    set_tests_properties(runtime_gui_mac_window_drop PROPERTIES
-      TIMEOUT 30 SKIP_RETURN_CODE 77)
     add_test(NAME conformance_gui_capi_platform
       COMMAND ${CMAKE_COMMAND}
         -DZANC=$<TARGET_FILE:zanc>
@@ -5681,72 +5498,9 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
     set_tests_properties(case_gui_mac_input PROPERTIES TIMEOUT 120)
   endif()
 
-  add_executable(zan_gui_runtime_test tests/runtime/gui_runtime_test.c)
-  target_link_libraries(zan_gui_runtime_test PRIVATE zan_gui)
-  add_test(NAME runtime_gui COMMAND zan_gui_runtime_test)
-
-  if(ZAN_GAME_AVAILABLE)
-    add_executable(zan_render_modules_test tests/runtime/render_modules_test.c)
-    if(NOT WIN32)
-      target_link_libraries(zan_render_modules_test PRIVATE ${CMAKE_DL_LIBS})
-    endif()
-    add_dependencies(zan_render_modules_test zan_gui zan_game zan_image)
-    add_test(NAME runtime_render_modules COMMAND zan_render_modules_test
-      $<TARGET_FILE:zan_gui> $<TARGET_FILE:zan_game> $<TARGET_FILE:zan_image>)
-  endif()
-
-  # Combined rounded fill+border coverage (CPU primitive, no window needed).
-  add_executable(zan_gui_surface_round_test tests/runtime/gui_surface_round_test.c)
-  target_link_libraries(zan_gui_surface_round_test PRIVATE zan_gui)
-  if(UNIX)
-    target_link_libraries(zan_gui_surface_round_test PRIVATE m) # test calls sqrt directly
-  endif()
-  add_test(NAME runtime_gui_surface_round COMMAND zan_gui_surface_round_test)
-
-  # Real GL context, not a CPU substitute. Headless/unsupported hosts skip.
-  if(WIN32 OR (UNIX AND NOT APPLE))
-    add_executable(zan_gui_gl_aa_test tests/runtime/gui_gl_aa_test.c)
-    target_link_libraries(zan_gui_gl_aa_test PRIVATE ${CMAKE_DL_LIBS})
-    add_dependencies(zan_gui_gl_aa_test zan_gui)
-    add_test(NAME runtime_gui_gl_aa COMMAND zan_gui_gl_aa_test $<TARGET_FILE:zan_gui>)
-    set_tests_properties(runtime_gui_gl_aa PROPERTIES SKIP_RETURN_CODE 77)
-
-    if(ZAN_GAME_AVAILABLE)
-      add_executable(zan_gui_gl_3d_test tests/runtime/gui_gl_3d_test.c)
-      target_link_libraries(zan_gui_gl_3d_test PRIVATE ${CMAKE_DL_LIBS})
-      if(UNIX)
-        target_link_libraries(zan_gui_gl_3d_test PRIVATE m) # cos/sin
-      endif()
-      add_dependencies(zan_gui_gl_3d_test zan_gui zan_game zan_image)
-      add_test(NAME runtime_gui_gl_3d COMMAND zan_gui_gl_3d_test
-        $<TARGET_FILE:zan_gui> $<TARGET_FILE:zan_game> $<TARGET_FILE:zan_image>)
-      set_tests_properties(runtime_gui_gl_3d PROPERTIES SKIP_RETURN_CODE 77)
-    endif()
-  endif()
-
-  # A4: surface dimension validation -- rejects non-positive / oversize dims.
-  add_executable(zan_gui_surface_dims_test tests/runtime/gui_surface_dims_test.c)
-  target_link_libraries(zan_gui_surface_dims_test PRIVATE zan_gui)
-  add_test(NAME runtime_gui_surface_dims COMMAND zan_gui_surface_dims_test)
-
   if(UNIX AND NOT APPLE)
     find_program(XVFB_RUN_EXECUTABLE xvfb-run)
     if(XVFB_RUN_EXECUTABLE)
-      add_executable(zan_gui_x11_test tests/runtime/gui_x11_test.c)
-      target_link_libraries(zan_gui_x11_test PRIVATE zan_gui ${X11_LIBRARIES})
-      add_test(NAME runtime_gui_x11
-        COMMAND ${XVFB_RUN_EXECUTABLE} -a $<TARGET_FILE:zan_gui_x11_test>)
-      set_tests_properties(runtime_gui_x11 PROPERTIES TIMEOUT 15)
-
-      add_executable(zan_gui_x11_platform_test tests/runtime/gui_x11_platform_test.c)
-      set_target_properties(zan_gui_x11_platform_test PROPERTIES
-        C_STANDARD 11 C_STANDARD_REQUIRED YES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/cases")
-      target_link_libraries(zan_gui_x11_platform_test PRIVATE zan_gui ${X11_LIBRARIES} ${CMAKE_DL_LIBS})
-      add_test(NAME runtime_gui_x11_platform
-        COMMAND ${XVFB_RUN_EXECUTABLE} -a $<TARGET_FILE:zan_gui_x11_platform_test>)
-      set_tests_properties(runtime_gui_x11_platform PROPERTIES TIMEOUT 30)
-
       add_test(NAME conformance_gui_capi_platform
         COMMAND ${XVFB_RUN_EXECUTABLE} -a ${CMAKE_COMMAND}
           -DZANC=$<TARGET_FILE:zanc>
@@ -5757,24 +5511,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
           -DSTDLIB_STAMP=${_stdlib_stamp}
           -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
       set_tests_properties(conformance_gui_capi_platform PROPERTIES TIMEOUT 180)
-
-      # Borderless-window caption hit-testing needs synthetic pointer events.
-      if(X11_XTest_FOUND)
-        add_executable(zan_gui_titlebar_test tests/runtime/gui_titlebar_test.c)
-        target_link_libraries(zan_gui_titlebar_test
-          PRIVATE zan_gui ${X11_LIBRARIES} ${X11_XTest_LIB})
-        add_test(NAME runtime_gui_titlebar
-          COMMAND ${XVFB_RUN_EXECUTABLE} -a $<TARGET_FILE:zan_gui_titlebar_test>)
-        set_tests_properties(runtime_gui_titlebar PROPERTIES TIMEOUT 20)
-
-        # Multi-window event routing also drives synthetic pointer events.
-        add_executable(zan_gui_multiwindow_test tests/runtime/gui_multiwindow_test.c)
-        target_link_libraries(zan_gui_multiwindow_test
-          PRIVATE zan_gui ${X11_LIBRARIES} ${X11_XTest_LIB})
-        add_test(NAME runtime_gui_multiwindow
-          COMMAND ${XVFB_RUN_EXECUTABLE} -a $<TARGET_FILE:zan_gui_multiwindow_test>)
-        set_tests_properties(runtime_gui_multiwindow PROPERTIES TIMEOUT 20)
-      endif()
     endif()
   endif()
 
@@ -5971,7 +5707,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
       -DZANC=$<TARGET_FILE:zanc>
       -DTEMPLATES=${CMAKE_SOURCE_DIR}/templates
       -DSTDLIB=${CMAKE_SOURCE_DIR}/stdlib
-      -DDRIVER_DIR=$<TARGET_FILE_DIR:zan_gui>
       -DWORK=${CMAKE_BINARY_DIR}/templates_build
       -DEXE_EXT=${_exe_ext}
       -P ${CMAKE_SOURCE_DIR}/tests/run_templates.cmake)
@@ -7786,8 +7521,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_colorinject${_exe_ext}
       -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 
-  set_tests_properties(runtime_gui conformance_gui_flex conformance_gui_text conformance_gui_datatable conformance_gui_css conformance_gui_props conformance_gui_tree conformance_gui_menu conformance_gui_webview_interop conformance_gui_colorinject conformance_gui_calendar PROPERTIES
-    ENVIRONMENT "ZAN_LIB_PATH=$<TARGET_FILE_DIR:zan_gui>;LD_LIBRARY_PATH=$<TARGET_FILE_DIR:zan_gui>;DYLD_LIBRARY_PATH=$<TARGET_FILE_DIR:zan_gui>")
 endif()
 
 # ---- Policy: components own their drawing, examples only use them ----

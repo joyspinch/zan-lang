@@ -1,0 +1,251 @@
+#if WINDOWS
+using System;
+using System.Threading;
+
+namespace System.Media.AudioEngine;
+
+// WinMM waveOut 后端：事件驱动三缓冲泵，零 COM vtable 依赖。
+public partial class AudioDevice {
+    const uint WaveMapper = 0xFFFFFFFFU;
+    const uint CallbackEvent = 0x00050000U;
+    const uint WaveFormatPcm = 1U;
+    const uint WhdrDone = 0x00000001U;
+    const uint WhdrPrepared = 0x00000002U;
+    const int WaveFormatExSize = 18;
+    const int WaveHdrSize = 48;
+
+    [DllImport("winmm", EntryPoint = "waveOutOpen")]
+    static extern uint WaveOutOpen(nint phwo, uint deviceId, nint pwfx, nint callback, nint instance, uint flags);
+
+    [DllImport("winmm", EntryPoint = "waveOutClose")]
+    static extern uint WaveOutClose(nint hwo);
+
+    [DllImport("winmm", EntryPoint = "waveOutPrepareHeader")]
+    static extern uint WaveOutPrepareHeader(nint hwo, nint pwh, uint cbwh);
+
+    [DllImport("winmm", EntryPoint = "waveOutUnprepareHeader")]
+    static extern uint WaveOutUnprepareHeader(nint hwo, nint pwh, uint cbwh);
+
+    [DllImport("winmm", EntryPoint = "waveOutWrite")]
+    static extern uint WaveOutWrite(nint hwo, nint pwh, uint cbwh);
+
+    [DllImport("winmm", EntryPoint = "waveOutReset")]
+    static extern uint WaveOutReset(nint hwo);
+
+    [DllImport("kernel32", EntryPoint = "CreateEventW")]
+    static extern nint WinCreateEvent(nint secAttrs, int manualReset, int initialState, nint name);
+
+    [DllImport("kernel32", EntryPoint = "SetEvent")]
+    static extern int WinSetEvent(nint handle);
+
+    [DllImport("kernel32", EntryPoint = "WaitForSingleObject")]
+    static extern uint WinWaitForSingleObject(nint handle, uint timeoutMs);
+
+    [DllImport("kernel32", EntryPoint = "CloseHandle")]
+    static extern int WinCloseHandle(nint handle);
+
+    nint waveOutHandle;
+    nint waitEventHandle;
+    nint[] headerPtrs;
+    nint[] pcmBufferPtrs;
+    int pcmBufferBytes;
+
+    bool OpenWindows() {
+        nint ev = AudioDevice.WinCreateEvent((nint)0, 0, 0, (nint)0);
+        if (ev == (nint)0) {
+            this.lastError = "WinMM: CreateEventW failed.";
+            return false;
+        }
+
+        int channels = this.config.Channels;
+        int sampleRate = this.config.SampleRate;
+        int blockAlign = channels * 2;
+        int byteRate = sampleRate * blockAlign;
+
+        nint wfx = NativeMemory.Alloc(AudioDevice.WaveFormatExSize);
+        if (wfx == (nint)0) {
+            AudioDevice.WinCloseHandle(ev);
+            this.lastError = "WinMM: out of memory allocating WAVEFORMATEX.";
+            return false;
+        }
+        NativeMemory.Fill(wfx, 0, AudioDevice.WaveFormatExSize);
+        Marshal.WriteInt16(wfx, 0, (short)AudioDevice.WaveFormatPcm);
+        Marshal.WriteInt16(wfx, 2, (short)channels);
+        Marshal.WriteInt32(wfx, 4, sampleRate);
+        Marshal.WriteInt32(wfx, 8, byteRate);
+        Marshal.WriteInt16(wfx, 12, (short)blockAlign);
+        Marshal.WriteInt16(wfx, 14, 16);
+        Marshal.WriteInt16(wfx, 16, 0);
+
+        nint outHandleBox = NativeMemory.Alloc(8);
+        if (outHandleBox == (nint)0) {
+            NativeMemory.Free(wfx);
+            AudioDevice.WinCloseHandle(ev);
+            this.lastError = "WinMM: out of memory allocating handle storage.";
+            return false;
+        }
+        Marshal.WriteIntPtr(outHandleBox, 0, (nint)0);
+
+        uint openRes = AudioDevice.WaveOutOpen(
+            outHandleBox,
+            AudioDevice.WaveMapper,
+            wfx,
+            ev,
+            (nint)0,
+            AudioDevice.CallbackEvent);
+
+        nint hwo = Marshal.ReadIntPtr(outHandleBox, 0);
+        NativeMemory.Free(outHandleBox);
+        NativeMemory.Free(wfx);
+
+        if (openRes != 0U || hwo == (nint)0) {
+            AudioDevice.WinCloseHandle(ev);
+            this.lastError = "WinMM: waveOutOpen failed.";
+            return false;
+        }
+
+        int bufCount = this.config.BufferCount;
+        int bufBytes = this.config.BufferFrames * channels * 2;
+        this.headerPtrs = new nint[bufCount];
+        this.pcmBufferPtrs = new nint[bufCount];
+        this.pcmBufferBytes = bufBytes;
+        this.waveOutHandle = hwo;
+        this.waitEventHandle = ev;
+
+        for (int i = 0; i < bufCount; i++) {
+            nint hdr = NativeMemory.Alloc(AudioDevice.WaveHdrSize);
+            nint pcm = NativeMemory.Alloc(bufBytes);
+            if (hdr == (nint)0 || pcm == (nint)0) {
+                if (hdr != (nint)0) { NativeMemory.Free(hdr); }
+                if (pcm != (nint)0) { NativeMemory.Free(pcm); }
+                this.lastError = "WinMM: out of memory allocating audio buffers.";
+                this.CloseWindows();
+                return false;
+            }
+            NativeMemory.Fill(hdr, 0, AudioDevice.WaveHdrSize);
+            NativeMemory.Fill(pcm, 0, bufBytes);
+            Marshal.WriteIntPtr(hdr, 0, pcm);
+            Marshal.WriteInt32(hdr, 8, bufBytes);
+            uint prepRes = AudioDevice.WaveOutPrepareHeader(hwo, hdr, (uint)AudioDevice.WaveHdrSize);
+            if (prepRes != 0U) {
+                NativeMemory.Free(hdr);
+                NativeMemory.Free(pcm);
+                this.lastError = "WinMM: waveOutPrepareHeader failed.";
+                this.CloseWindows();
+                return false;
+            }
+            this.headerPtrs[i] = hdr;
+            this.pcmBufferPtrs[i] = pcm;
+        }
+
+        this.isOpen = true;
+        return true;
+    }
+
+    void SubmitWinBuffer(int index) {
+        nint hdr = this.headerPtrs[index];
+        nint pcm = this.pcmBufferPtrs[index];
+        if (hdr == (nint)0 || pcm == (nint)0) {
+            return;
+        }
+        int frames = this.config.BufferFrames;
+        int ch = this.config.Channels;
+        this.RenderInto(this.scratchFloat, frames, ch);
+        AudioDevice.ConvertFloatToInt16(this.scratchFloat, 0, pcm, frames * ch);
+
+        int flags = Marshal.ReadInt32(hdr, 24);
+        flags = flags & (~(int)AudioDevice.WhdrDone);
+        Marshal.WriteInt32(hdr, 24, flags);
+        AudioDevice.WaveOutWrite(this.waveOutHandle, hdr, (uint)AudioDevice.WaveHdrSize);
+    }
+
+    bool StartWindows() {
+        Atomic.Store(ref this.runningFlag, 1, MemoryOrder.Release);
+        Atomic.Store(ref this.workerExited, 0, MemoryOrder.Release);
+
+        for (int i = 0; i < this.headerPtrs.Length; i++) {
+            this.SubmitWinBuffer(i);
+        }
+
+        bool started = Thread.Start(() => { this.WinPumpLoop(); });
+        if (!started) {
+            Atomic.Store(ref this.runningFlag, 0, MemoryOrder.Release);
+            Atomic.Store(ref this.workerExited, 1, MemoryOrder.Release);
+            AudioDevice.WaveOutReset(this.waveOutHandle);
+            this.lastError = "WinMM: failed to start audio pump thread.";
+            return false;
+        }
+        return true;
+    }
+
+    void WinPumpLoop() {
+        while (Atomic.Load(ref this.runningFlag, MemoryOrder.Acquire) != 0) {
+            AudioDevice.WinWaitForSingleObject(this.waitEventHandle, 50U);
+            if (Atomic.Load(ref this.runningFlag, MemoryOrder.Acquire) == 0) {
+                break;
+            }
+            for (int i = 0; i < this.headerPtrs.Length; i++) {
+                nint hdr = this.headerPtrs[i];
+                if (hdr == (nint)0) { continue; }
+                uint flags = (uint)Marshal.ReadInt32(hdr, 24);
+                if ((flags & AudioDevice.WhdrDone) != 0U) {
+                    this.SubmitWinBuffer(i);
+                }
+            }
+        }
+        Atomic.Store(ref this.workerExited, 1, MemoryOrder.Release);
+    }
+
+    void StopWindows() {
+        Atomic.Store(ref this.runningFlag, 0, MemoryOrder.Release);
+        if (this.waitEventHandle != (nint)0) {
+            AudioDevice.WinSetEvent(this.waitEventHandle);
+        }
+        if (this.waveOutHandle != (nint)0) {
+            AudioDevice.WaveOutReset(this.waveOutHandle);
+        }
+        int spins = 0;
+        while (Atomic.Load(ref this.workerExited, MemoryOrder.Acquire) == 0 && spins < 200) {
+            Thread.Sleep(5);
+            spins = spins + 1;
+        }
+    }
+
+    void CloseWindows() {
+        if (this.headerPtrs != null) {
+            for (int i = 0; i < this.headerPtrs.Length; i++) {
+                nint hdr = this.headerPtrs[i];
+                if (hdr != (nint)0) {
+                    if (this.waveOutHandle != (nint)0) {
+                        uint flags = (uint)Marshal.ReadInt32(hdr, 24);
+                        if ((flags & AudioDevice.WhdrPrepared) != 0U) {
+                            AudioDevice.WaveOutUnprepareHeader(this.waveOutHandle, hdr, (uint)AudioDevice.WaveHdrSize);
+                        }
+                    }
+                    NativeMemory.Free(hdr);
+                    this.headerPtrs[i] = (nint)0;
+                }
+            }
+            this.headerPtrs = null;
+        }
+        if (this.pcmBufferPtrs != null) {
+            for (int i = 0; i < this.pcmBufferPtrs.Length; i++) {
+                nint pcm = this.pcmBufferPtrs[i];
+                if (pcm != (nint)0) {
+                    NativeMemory.Free(pcm);
+                    this.pcmBufferPtrs[i] = (nint)0;
+                }
+            }
+            this.pcmBufferPtrs = null;
+        }
+        if (this.waveOutHandle != (nint)0) {
+            AudioDevice.WaveOutClose(this.waveOutHandle);
+            this.waveOutHandle = (nint)0;
+        }
+        if (this.waitEventHandle != (nint)0) {
+            AudioDevice.WinCloseHandle(this.waitEventHandle);
+            this.waitEventHandle = (nint)0;
+        }
+    }
+}
+#endif

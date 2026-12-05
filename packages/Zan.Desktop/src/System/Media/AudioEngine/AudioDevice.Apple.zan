@@ -1,0 +1,256 @@
+#if APPLE
+using System;
+
+namespace System.Media.AudioEngine;
+
+// CoreAudio AudioQueue 后端（macOS + iOS）：AudioToolbox 动态绑定，float32 原生回调。
+public partial class AudioDevice {
+    const uint FormatLinearPcm = 0x6C70636DU; // 'lpcm'
+    const uint FormatFlagsFloatPacked = 9U;   // kAudioFormatFlagIsFloat (1) | kAudioFormatFlagIsPacked (8)
+    const int AsbdSize = 40;
+
+
+    nint audioToolboxLib;
+    nint fnAqNewOutput;
+    nint fnAqAllocateBuffer;
+    nint fnAqEnqueueBuffer;
+    nint fnAqStart;
+    nint fnAqStop;
+    nint fnAqFreeBuffer;
+    nint fnAqDispose;
+    nint audioQueueHandle;
+    nint[] aqBufferPtrs;
+    int aqBufferBytes;
+
+    [UnmanagedCallersOnly]
+    static void AppleQueueCallback(nint userData, nint aq, nint bufPtr) {
+        if (bufPtr == (nint)0) {
+            return;
+        }
+        AudioDevice dev = AudioDevice.CallbackDevice(userData);
+        if (dev == null) {
+            return;
+        }
+        dev.FillAndEnqueueAppleBuffer(aq, bufPtr);
+    }
+
+    void FillAndEnqueueAppleBuffer(nint aq, nint bufPtr) {
+        if (Atomic.Load(ref this.runningFlag, MemoryOrder.Acquire) == 0) {
+            return;
+        }
+        nint audioDataPtr = Marshal.ReadIntPtr(bufPtr, 8);
+        if (audioDataPtr == (nint)0) {
+            return;
+        }
+        int frames = this.config.BufferFrames;
+        int ch = this.config.Channels;
+        int byteCount = frames * ch * 4;
+        this.RenderInto(this.scratchFloat, frames, ch);
+        NativeMemory.Copy(audioDataPtr, (nint)this.scratchFloat, byteCount);
+        Marshal.WriteInt32(bufPtr, 16, byteCount);
+        NativeMemory.InvokeWithCC<int>("c", this.fnAqEnqueueBuffer, aq, bufPtr, 0U, (nint)0);
+    }
+
+    bool OpenApple() {
+#if IOS
+        AudioDevice.ActivateIosAudioSession();
+#endif
+        nint lib = Interop.Load("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox");
+        if (lib == (nint)0) {
+            this.lastError = "CoreAudio: failed to load AudioToolbox framework.";
+            return false;
+        }
+        this.audioToolboxLib = lib;
+        this.fnAqNewOutput = Interop.Symbol(lib, "AudioQueueNewOutput");
+        this.fnAqAllocateBuffer = Interop.Symbol(lib, "AudioQueueAllocateBuffer");
+        this.fnAqEnqueueBuffer = Interop.Symbol(lib, "AudioQueueEnqueueBuffer");
+        this.fnAqStart = Interop.Symbol(lib, "AudioQueueStart");
+        this.fnAqStop = Interop.Symbol(lib, "AudioQueueStop");
+        this.fnAqFreeBuffer = Interop.Symbol(lib, "AudioQueueFreeBuffer");
+        this.fnAqDispose = Interop.Symbol(lib, "AudioQueueDispose");
+
+        if (this.fnAqNewOutput == (nint)0 || this.fnAqAllocateBuffer == (nint)0
+            || this.fnAqEnqueueBuffer == (nint)0 || this.fnAqStart == (nint)0
+            || this.fnAqStop == (nint)0 || this.fnAqDispose == (nint)0) {
+            this.lastError = "CoreAudio: required AudioQueue symbols not found.";
+            this.CloseApple();
+            return false;
+        }
+
+        int slotIdx = AudioDevice.RegisterCallbackDevice(this);
+        if (slotIdx < 0) {
+            this.lastError = "CoreAudio: maximum concurrent AudioDevice instances exceeded.";
+            this.CloseApple();
+            return false;
+        }
+        this.callbackSlotIndex = slotIdx;
+
+        int ch = this.config.Channels;
+        int bytesPerFrame = ch * 4;
+        nint asbd = NativeMemory.Alloc(AudioDevice.AsbdSize);
+        nint outAqBox = NativeMemory.Alloc(8);
+        if (asbd == (nint)0 || outAqBox == (nint)0) {
+            if (asbd != (nint)0) { NativeMemory.Free(asbd); }
+            if (outAqBox != (nint)0) { NativeMemory.Free(outAqBox); }
+            this.lastError = "CoreAudio: out of memory allocating AudioStreamBasicDescription.";
+            this.CloseApple();
+            return false;
+        }
+        NativeMemory.Fill(asbd, 0, AudioDevice.AsbdSize);
+        Marshal.WriteInt64(asbd, 0, NativeMemory.AsI64((double)this.config.SampleRate));
+        Marshal.WriteInt32(asbd, 8, (int)AudioDevice.FormatLinearPcm);
+        Marshal.WriteInt32(asbd, 12, (int)AudioDevice.FormatFlagsFloatPacked);
+        Marshal.WriteInt32(asbd, 16, bytesPerFrame);
+        Marshal.WriteInt32(asbd, 20, 1);
+        Marshal.WriteInt32(asbd, 24, bytesPerFrame);
+        Marshal.WriteInt32(asbd, 28, ch);
+        Marshal.WriteInt32(asbd, 32, 32);
+        Marshal.WriteInt32(asbd, 36, 0);
+        Marshal.WriteIntPtr(outAqBox, 0, (nint)0);
+
+        nint cbPtr = NativeMemory.FunctionPointer(AudioDevice.AppleQueueCallback);
+        int status = NativeMemory.InvokeWithCC<int>(
+            "c",
+            this.fnAqNewOutput,
+            asbd,
+            cbPtr,
+            (nint)(slotIdx + 1),
+            (nint)0,
+            (nint)0,
+            0U,
+            outAqBox);
+
+        nint aq = Marshal.ReadIntPtr(outAqBox, 0);
+        NativeMemory.Free(asbd);
+        NativeMemory.Free(outAqBox);
+
+        if (status != 0 || aq == (nint)0) {
+            this.lastError = "CoreAudio: AudioQueueNewOutput failed.";
+            this.CloseApple();
+            return false;
+        }
+
+        this.audioQueueHandle = aq;
+        int bufCount = this.config.BufferCount;
+        int bufBytes = this.config.BufferFrames * bytesPerFrame;
+        this.aqBufferBytes = bufBytes;
+        this.aqBufferPtrs = new nint[bufCount];
+
+        nint outBufBox = NativeMemory.Alloc(8);
+        if (outBufBox == (nint)0) {
+            this.lastError = "CoreAudio: out of memory allocating buffer slot.";
+            this.CloseApple();
+            return false;
+        }
+
+        for (int i = 0; i < bufCount; i++) {
+            Marshal.WriteIntPtr(outBufBox, 0, (nint)0);
+            int allocRes = NativeMemory.InvokeWithCC<int>("c", this.fnAqAllocateBuffer, aq, (uint)bufBytes, outBufBox);
+            nint buf = Marshal.ReadIntPtr(outBufBox, 0);
+            if (allocRes != 0 || buf == (nint)0) {
+                NativeMemory.Free(outBufBox);
+                this.lastError = "CoreAudio: AudioQueueAllocateBuffer failed.";
+                this.CloseApple();
+                return false;
+            }
+            this.aqBufferPtrs[i] = buf;
+        }
+        NativeMemory.Free(outBufBox);
+
+        this.isOpen = true;
+        return true;
+    }
+
+    bool StartApple() {
+        Atomic.Store(ref this.runningFlag, 1, MemoryOrder.Release);
+        for (int i = 0; i < this.aqBufferPtrs.Length; i++) {
+            this.FillAndEnqueueAppleBuffer(this.audioQueueHandle, this.aqBufferPtrs[i]);
+        }
+        int status = NativeMemory.InvokeWithCC<int>("c", this.fnAqStart, this.audioQueueHandle, (nint)0);
+        if (status != 0) {
+            Atomic.Store(ref this.runningFlag, 0, MemoryOrder.Release);
+            this.lastError = "CoreAudio: AudioQueueStart failed.";
+            return false;
+        }
+        return true;
+    }
+
+    void StopApple() {
+        Atomic.Store(ref this.runningFlag, 0, MemoryOrder.Release);
+        if (this.audioQueueHandle != (nint)0 && this.fnAqStop != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnAqStop, this.audioQueueHandle, 1);
+        }
+    }
+
+    void CloseApple() {
+        if (this.audioQueueHandle != (nint)0) {
+            if (this.aqBufferPtrs != null && this.fnAqFreeBuffer != (nint)0) {
+                for (int i = 0; i < this.aqBufferPtrs.Length; i++) {
+                    if (this.aqBufferPtrs[i] != (nint)0) {
+                        NativeMemory.InvokeWithCC<int>("c", this.fnAqFreeBuffer, this.audioQueueHandle, this.aqBufferPtrs[i]);
+                        this.aqBufferPtrs[i] = (nint)0;
+                    }
+                }
+            }
+            if (this.fnAqDispose != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", this.fnAqDispose, this.audioQueueHandle, 1);
+            }
+            this.audioQueueHandle = (nint)0;
+        }
+        this.aqBufferPtrs = null;
+        if (this.callbackSlotIndex >= 0) {
+            AudioDevice.UnregisterCallbackDevice(this.callbackSlotIndex);
+            this.callbackSlotIndex = -1;
+        }
+        if (this.audioToolboxLib != (nint)0) {
+            Interop.Unload(this.audioToolboxLib);
+            this.audioToolboxLib = (nint)0;
+        }
+    }
+
+#if IOS
+    static int iosSessionActivated = 0;
+
+    // iOS：AudioQueue 起播时系统会隐式激活默认会话（SoloAmbient，受静音键控制），
+    // 这里显式 [[AVAudioSession sharedInstance] setActive:YES error:nil] 一次，让
+    // 起播失败/被打断后的重开路径行为确定。尽力而为：任一步失败都静默跳过。
+    static void ActivateIosAudioSession() {
+        if (Atomic.Load(ref AudioDevice.iosSessionActivated, MemoryOrder.Acquire) != 0) {
+            return;
+        }
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        nint avf = Interop.Load("/System/Library/Frameworks/AVFAudio.framework/AVFAudio");
+        if (avf == (nint)0) {
+            avf = Interop.Load("/System/Library/Frameworks/AVFoundation.framework/AVFoundation");
+        }
+        if (objc == (nint)0 || avf == (nint)0) {
+            return;
+        }
+        nint fnGetClass = Interop.Symbol(objc, "objc_getClass");
+        nint fnSel = Interop.Symbol(objc, "sel_registerName");
+        nint fnMsgSend = Interop.Symbol(objc, "objc_msgSend");
+        if (fnGetClass == (nint)0 || fnSel == (nint)0 || fnMsgSend == (nint)0) {
+            return;
+        }
+        nint clsName = Marshal.StringToHGlobalUtf8("AVAudioSession");
+        nint selShared = Marshal.StringToHGlobalUtf8("sharedInstance");
+        nint selActive = Marshal.StringToHGlobalUtf8("setActive:error:");
+        if (clsName != (nint)0 && selShared != (nint)0 && selActive != (nint)0) {
+            nint cls = NativeMemory.InvokeWithCC<nint>("c", fnGetClass, clsName);
+            nint shared = NativeMemory.InvokeWithCC<nint>("c", fnSel, selShared);
+            nint setActive = NativeMemory.InvokeWithCC<nint>("c", fnSel, selActive);
+            if (cls != (nint)0 && shared != (nint)0 && setActive != (nint)0) {
+                nint session = NativeMemory.InvokeWithCC<nint>("c", fnMsgSend, cls, shared);
+                if (session != (nint)0) {
+                    NativeMemory.InvokeWithCC<byte>("c", fnMsgSend, session, setActive, (byte)1, (nint)0);
+                    Atomic.Store(ref AudioDevice.iosSessionActivated, 1, MemoryOrder.Release);
+                }
+            }
+        }
+        if (clsName != (nint)0) { Marshal.FreeHGlobal(clsName); }
+        if (selShared != (nint)0) { Marshal.FreeHGlobal(selShared); }
+        if (selActive != (nint)0) { Marshal.FreeHGlobal(selActive); }
+    }
+#endif
+}
+#endif

@@ -3,11 +3,20 @@ using System.Threading;
 
 namespace System.Media.AudioEngine;
 
-// Cross-platform hardware audio output device using thin native bindings:
-// - Windows: WinMM waveOut (zero COM vtable fragility, event-driven triple-buffered pump)
-// - Apple:   CoreAudio AudioQueue via AudioToolbox dynamic binding (float32 native callback)
-// - Linux:   ALSA snd_pcm via libasound dynamic binding (s16le worker pump with xrun recovery)
-public class AudioDevice : IDisposable {
+// Cross-platform hardware audio output device, pure Zan thin native bindings (no C driver).
+// Backends live in per-platform partial files next to this one:
+// - Windows:      WinMM waveOut                      (AudioDevice.Windows.zan)
+// - macOS / iOS:  CoreAudio AudioQueue               (AudioDevice.Apple.zan)
+// - Android:      AAudio, low-latency data callback  (AudioDevice.Android.zan)
+// - OpenHarmony:  OHAudio renderer, write callback   (AudioDevice.Ohos.zan)
+// - Linux:        ALSA snd_pcm worker pump           (AudioDevice.Linux.zan)
+// - Wasm / other: "null" (no hardware output). WebAudio needs JS imports, but [DllImport] on
+//   wasm32 currently lowers to a link library (-l<name>) with no import_module mapping, and
+//   there is no JS host shell in-tree yet; add the backend once both exist.
+// - Windows WASAPI shared mode is intentionally not added: COM vtable plumbing without a
+//   device to verify on; WinMM stays the only Windows path.
+// Note: ANDROID and OHOS targets also define LINUX, so they must be tested first.
+public partial class AudioDevice : IDisposable {
     AudioDeviceConfig config;
     IAudioSink sink;
     float[] scratchFloat;
@@ -15,87 +24,6 @@ public class AudioDevice : IDisposable {
     bool isOpen;
     int runningFlag;
     int workerExited;
-
-#if WINDOWS
-    const uint WaveMapper = 0xFFFFFFFFU;
-    const uint CallbackEvent = 0x00050000U;
-    const uint WaveFormatPcm = 1U;
-    const uint WhdrDone = 0x00000001U;
-    const uint WhdrPrepared = 0x00000002U;
-    const int WaveFormatExSize = 18;
-    const int WaveHdrSize = 48;
-
-    [DllImport("winmm", EntryPoint = "waveOutOpen")]
-    static extern uint WaveOutOpen(nint phwo, uint deviceId, nint pwfx, nint callback, nint instance, uint flags);
-
-    [DllImport("winmm", EntryPoint = "waveOutClose")]
-    static extern uint WaveOutClose(nint hwo);
-
-    [DllImport("winmm", EntryPoint = "waveOutPrepareHeader")]
-    static extern uint WaveOutPrepareHeader(nint hwo, nint pwh, uint cbwh);
-
-    [DllImport("winmm", EntryPoint = "waveOutUnprepareHeader")]
-    static extern uint WaveOutUnprepareHeader(nint hwo, nint pwh, uint cbwh);
-
-    [DllImport("winmm", EntryPoint = "waveOutWrite")]
-    static extern uint WaveOutWrite(nint hwo, nint pwh, uint cbwh);
-
-    [DllImport("winmm", EntryPoint = "waveOutReset")]
-    static extern uint WaveOutReset(nint hwo);
-
-    [DllImport("kernel32", EntryPoint = "CreateEventW")]
-    static extern nint WinCreateEvent(nint secAttrs, int manualReset, int initialState, nint name);
-
-    [DllImport("kernel32", EntryPoint = "SetEvent")]
-    static extern int WinSetEvent(nint handle);
-
-    [DllImport("kernel32", EntryPoint = "WaitForSingleObject")]
-    static extern uint WinWaitForSingleObject(nint handle, uint timeoutMs);
-
-    [DllImport("kernel32", EntryPoint = "CloseHandle")]
-    static extern int WinCloseHandle(nint handle);
-
-    nint waveOutHandle;
-    nint waitEventHandle;
-    nint[] headerPtrs;
-    nint[] pcmBufferPtrs;
-    int pcmBufferBytes;
-#elif APPLE
-    const int MaxAppleSlots = 16;
-    const uint FormatLinearPcm = 0x6C70636DU; // 'lpcm'
-    const uint FormatFlagsFloatPacked = 9U;   // kAudioFormatFlagIsFloat (1) | kAudioFormatFlagIsPacked (8)
-    const int AsbdSize = 40;
-
-    static AudioDevice[] appleSlots = new AudioDevice[AudioDevice.MaxAppleSlots];
-    static int appleSlotLock = 0;
-
-    nint audioToolboxLib;
-    nint fnAqNewOutput;
-    nint fnAqAllocateBuffer;
-    nint fnAqEnqueueBuffer;
-    nint fnAqStart;
-    nint fnAqStop;
-    nint fnAqFreeBuffer;
-    nint fnAqDispose;
-    nint audioQueueHandle;
-    nint[] aqBufferPtrs;
-    int appleSlotIndex;
-    int aqBufferBytes;
-#elif LINUX
-    const int AlsaStreamPlayback = 0;
-    const int AlsaFormatS16Le = 2;
-    const int AlsaAccessRwInterleaved = 3;
-
-    nint alsaLib;
-    nint fnSndPcmOpen;
-    nint fnSndPcmSetParams;
-    nint fnSndPcmWritei;
-    nint fnSndPcmRecover;
-    nint fnSndPcmDrop;
-    nint fnSndPcmClose;
-    nint alsaPcmHandle;
-    nint alsaPcmBufPtr;
-#endif
 
     public bool IsOpen {
         get { return this.isOpen; }
@@ -128,6 +56,10 @@ public class AudioDevice : IDisposable {
             return "winmm";
 #elif APPLE
             return "coreaudio";
+#elif ANDROID
+            return "aaudio";
+#elif OHOS
+            return "ohaudio";
 #elif LINUX
             return "alsa";
 #else
@@ -144,8 +76,8 @@ public class AudioDevice : IDisposable {
         this.isOpen = false;
         this.runningFlag = 0;
         this.workerExited = 1;
-#if APPLE
-        this.appleSlotIndex = -1;
+#if APPLE || ANDROID || OHOS
+        this.callbackSlotIndex = -1;
 #endif
     }
 
@@ -207,6 +139,35 @@ public class AudioDevice : IDisposable {
         }
     }
 
+    // Renders frameCount interleaved frames straight into a native device buffer, chunked by the
+    // preallocated scratch buffer: no heap allocation, safe on a foreign audio thread.
+    // asInt16 picks s16le output, otherwise float32.
+    void RenderToNative(nint dst, int frameCount, bool asInt16) {
+        if (dst == (nint)0 || frameCount <= 0) {
+            return;
+        }
+        int ch = this.config.Channels;
+        int chunkMax = this.scratchFloat.Length / ch;
+        int bytesPerSample = asInt16 ? 2 : 4;
+        int done = 0;
+        while (done < frameCount) {
+            int n = frameCount - done;
+            if (n > chunkMax) { n = chunkMax; }
+            nint chunkPtr = dst + (nint)((long)done * (long)ch * (long)bytesPerSample);
+            if (Atomic.Load(ref this.runningFlag, MemoryOrder.Acquire) == 0) {
+                NativeMemory.Fill(chunkPtr, 0, n * ch * bytesPerSample);
+            } else {
+                this.RenderInto(this.scratchFloat, n, ch);
+                if (asInt16) {
+                    AudioDevice.ConvertFloatToInt16(this.scratchFloat, 0, chunkPtr, n * ch);
+                } else {
+                    NativeMemory.Copy(chunkPtr, (nint)this.scratchFloat, n * ch * 4);
+                }
+            }
+            done = done + n;
+        }
+    }
+
     public bool Open() {
         if (this.isOpen) {
             return true;
@@ -216,6 +177,10 @@ public class AudioDevice : IDisposable {
         return this.OpenWindows();
 #elif APPLE
         return this.OpenApple();
+#elif ANDROID
+        return this.OpenAndroid();
+#elif OHOS
+        return this.OpenOhos();
 #elif LINUX
         return this.OpenLinux();
 #else
@@ -237,6 +202,10 @@ public class AudioDevice : IDisposable {
         return this.StartWindows();
 #elif APPLE
         return this.StartApple();
+#elif ANDROID
+        return this.StartAndroid();
+#elif OHOS
+        return this.StartOhos();
 #elif LINUX
         return this.StartLinux();
 #else
@@ -253,6 +222,10 @@ public class AudioDevice : IDisposable {
         this.StopWindows();
 #elif APPLE
         this.StopApple();
+#elif ANDROID
+        this.StopAndroid();
+#elif OHOS
+        this.StopOhos();
 #elif LINUX
         this.StopLinux();
 #else
@@ -269,6 +242,10 @@ public class AudioDevice : IDisposable {
         this.CloseWindows();
 #elif APPLE
         this.CloseApple();
+#elif ANDROID
+        this.CloseAndroid();
+#elif OHOS
+        this.CloseOhos();
 #elif LINUX
         this.CloseLinux();
 #endif
@@ -278,589 +255,4 @@ public class AudioDevice : IDisposable {
     public void Dispose() {
         this.Close();
     }
-
-#if WINDOWS
-    bool OpenWindows() {
-        nint ev = AudioDevice.WinCreateEvent((nint)0, 0, 0, (nint)0);
-        if (ev == (nint)0) {
-            this.lastError = "WinMM: CreateEventW failed.";
-            return false;
-        }
-
-        int channels = this.config.Channels;
-        int sampleRate = this.config.SampleRate;
-        int blockAlign = channels * 2;
-        int byteRate = sampleRate * blockAlign;
-
-        nint wfx = NativeMemory.Alloc(AudioDevice.WaveFormatExSize);
-        if (wfx == (nint)0) {
-            AudioDevice.WinCloseHandle(ev);
-            this.lastError = "WinMM: out of memory allocating WAVEFORMATEX.";
-            return false;
-        }
-        NativeMemory.Fill(wfx, 0, AudioDevice.WaveFormatExSize);
-        Marshal.WriteInt16(wfx, 0, (short)AudioDevice.WaveFormatPcm);
-        Marshal.WriteInt16(wfx, 2, (short)channels);
-        Marshal.WriteInt32(wfx, 4, sampleRate);
-        Marshal.WriteInt32(wfx, 8, byteRate);
-        Marshal.WriteInt16(wfx, 12, (short)blockAlign);
-        Marshal.WriteInt16(wfx, 14, 16);
-        Marshal.WriteInt16(wfx, 16, 0);
-
-        nint outHandleBox = NativeMemory.Alloc(8);
-        if (outHandleBox == (nint)0) {
-            NativeMemory.Free(wfx);
-            AudioDevice.WinCloseHandle(ev);
-            this.lastError = "WinMM: out of memory allocating handle storage.";
-            return false;
-        }
-        Marshal.WriteIntPtr(outHandleBox, 0, (nint)0);
-
-        uint openRes = AudioDevice.WaveOutOpen(
-            outHandleBox,
-            AudioDevice.WaveMapper,
-            wfx,
-            ev,
-            (nint)0,
-            AudioDevice.CallbackEvent);
-
-        nint hwo = Marshal.ReadIntPtr(outHandleBox, 0);
-        NativeMemory.Free(outHandleBox);
-        NativeMemory.Free(wfx);
-
-        if (openRes != 0U || hwo == (nint)0) {
-            AudioDevice.WinCloseHandle(ev);
-            this.lastError = "WinMM: waveOutOpen failed.";
-            return false;
-        }
-
-        int bufCount = this.config.BufferCount;
-        int bufBytes = this.config.BufferFrames * channels * 2;
-        this.headerPtrs = new nint[bufCount];
-        this.pcmBufferPtrs = new nint[bufCount];
-        this.pcmBufferBytes = bufBytes;
-        this.waveOutHandle = hwo;
-        this.waitEventHandle = ev;
-
-        for (int i = 0; i < bufCount; i++) {
-            nint hdr = NativeMemory.Alloc(AudioDevice.WaveHdrSize);
-            nint pcm = NativeMemory.Alloc(bufBytes);
-            if (hdr == (nint)0 || pcm == (nint)0) {
-                if (hdr != (nint)0) { NativeMemory.Free(hdr); }
-                if (pcm != (nint)0) { NativeMemory.Free(pcm); }
-                this.lastError = "WinMM: out of memory allocating audio buffers.";
-                this.CloseWindows();
-                return false;
-            }
-            NativeMemory.Fill(hdr, 0, AudioDevice.WaveHdrSize);
-            NativeMemory.Fill(pcm, 0, bufBytes);
-            Marshal.WriteIntPtr(hdr, 0, pcm);
-            Marshal.WriteInt32(hdr, 8, bufBytes);
-            uint prepRes = AudioDevice.WaveOutPrepareHeader(hwo, hdr, (uint)AudioDevice.WaveHdrSize);
-            if (prepRes != 0U) {
-                NativeMemory.Free(hdr);
-                NativeMemory.Free(pcm);
-                this.lastError = "WinMM: waveOutPrepareHeader failed.";
-                this.CloseWindows();
-                return false;
-            }
-            this.headerPtrs[i] = hdr;
-            this.pcmBufferPtrs[i] = pcm;
-        }
-
-        this.isOpen = true;
-        return true;
-    }
-
-    void SubmitWinBuffer(int index) {
-        nint hdr = this.headerPtrs[index];
-        nint pcm = this.pcmBufferPtrs[index];
-        if (hdr == (nint)0 || pcm == (nint)0) {
-            return;
-        }
-        int frames = this.config.BufferFrames;
-        int ch = this.config.Channels;
-        this.RenderInto(this.scratchFloat, frames, ch);
-        AudioDevice.ConvertFloatToInt16(this.scratchFloat, 0, pcm, frames * ch);
-
-        int flags = Marshal.ReadInt32(hdr, 24);
-        flags = flags & (~(int)AudioDevice.WhdrDone);
-        Marshal.WriteInt32(hdr, 24, flags);
-        AudioDevice.WaveOutWrite(this.waveOutHandle, hdr, (uint)AudioDevice.WaveHdrSize);
-    }
-
-    bool StartWindows() {
-        Atomic.Store(ref this.runningFlag, 1, MemoryOrder.Release);
-        Atomic.Store(ref this.workerExited, 0, MemoryOrder.Release);
-
-        for (int i = 0; i < this.headerPtrs.Length; i++) {
-            this.SubmitWinBuffer(i);
-        }
-
-        bool started = Thread.Start(() => { this.WinPumpLoop(); });
-        if (!started) {
-            Atomic.Store(ref this.runningFlag, 0, MemoryOrder.Release);
-            Atomic.Store(ref this.workerExited, 1, MemoryOrder.Release);
-            AudioDevice.WaveOutReset(this.waveOutHandle);
-            this.lastError = "WinMM: failed to start audio pump thread.";
-            return false;
-        }
-        return true;
-    }
-
-    void WinPumpLoop() {
-        while (Atomic.Load(ref this.runningFlag, MemoryOrder.Acquire) != 0) {
-            AudioDevice.WinWaitForSingleObject(this.waitEventHandle, 50U);
-            if (Atomic.Load(ref this.runningFlag, MemoryOrder.Acquire) == 0) {
-                break;
-            }
-            for (int i = 0; i < this.headerPtrs.Length; i++) {
-                nint hdr = this.headerPtrs[i];
-                if (hdr == (nint)0) { continue; }
-                uint flags = (uint)Marshal.ReadInt32(hdr, 24);
-                if ((flags & AudioDevice.WhdrDone) != 0U) {
-                    this.SubmitWinBuffer(i);
-                }
-            }
-        }
-        Atomic.Store(ref this.workerExited, 1, MemoryOrder.Release);
-    }
-
-    void StopWindows() {
-        Atomic.Store(ref this.runningFlag, 0, MemoryOrder.Release);
-        if (this.waitEventHandle != (nint)0) {
-            AudioDevice.WinSetEvent(this.waitEventHandle);
-        }
-        if (this.waveOutHandle != (nint)0) {
-            AudioDevice.WaveOutReset(this.waveOutHandle);
-        }
-        int spins = 0;
-        while (Atomic.Load(ref this.workerExited, MemoryOrder.Acquire) == 0 && spins < 200) {
-            Thread.Sleep(5);
-            spins = spins + 1;
-        }
-    }
-
-    void CloseWindows() {
-        if (this.headerPtrs != null) {
-            for (int i = 0; i < this.headerPtrs.Length; i++) {
-                nint hdr = this.headerPtrs[i];
-                if (hdr != (nint)0) {
-                    if (this.waveOutHandle != (nint)0) {
-                        uint flags = (uint)Marshal.ReadInt32(hdr, 24);
-                        if ((flags & AudioDevice.WhdrPrepared) != 0U) {
-                            AudioDevice.WaveOutUnprepareHeader(this.waveOutHandle, hdr, (uint)AudioDevice.WaveHdrSize);
-                        }
-                    }
-                    NativeMemory.Free(hdr);
-                    this.headerPtrs[i] = (nint)0;
-                }
-            }
-            this.headerPtrs = null;
-        }
-        if (this.pcmBufferPtrs != null) {
-            for (int i = 0; i < this.pcmBufferPtrs.Length; i++) {
-                nint pcm = this.pcmBufferPtrs[i];
-                if (pcm != (nint)0) {
-                    NativeMemory.Free(pcm);
-                    this.pcmBufferPtrs[i] = (nint)0;
-                }
-            }
-            this.pcmBufferPtrs = null;
-        }
-        if (this.waveOutHandle != (nint)0) {
-            AudioDevice.WaveOutClose(this.waveOutHandle);
-            this.waveOutHandle = (nint)0;
-        }
-        if (this.waitEventHandle != (nint)0) {
-            AudioDevice.WinCloseHandle(this.waitEventHandle);
-            this.waitEventHandle = (nint)0;
-        }
-    }
-#endif
-
-#if APPLE
-    static void AcquireAppleSlotLock() {
-        while (true) {
-            if (Atomic.Load(ref AudioDevice.appleSlotLock, MemoryOrder.Relaxed) == 0 &&
-                Atomic.CompareExchangeBool(ref AudioDevice.appleSlotLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
-                return;
-            }
-            Atomic.Pause();
-        }
-    }
-
-    static void ReleaseAppleSlotLock() {
-        Atomic.Store(ref AudioDevice.appleSlotLock, 0, MemoryOrder.Release);
-    }
-
-    static int RegisterAppleDevice(AudioDevice dev) {
-        AudioDevice.AcquireAppleSlotLock();
-        int idx = -1;
-        for (int i = 0; i < AudioDevice.MaxAppleSlots; i++) {
-            if (AudioDevice.appleSlots[i] == null) {
-                AudioDevice.appleSlots[i] = dev;
-                idx = i;
-                break;
-            }
-        }
-        AudioDevice.ReleaseAppleSlotLock();
-        return idx;
-    }
-
-    static void UnregisterAppleDevice(int idx) {
-        if (idx < 0 || idx >= AudioDevice.MaxAppleSlots) { return; }
-        AudioDevice.AcquireAppleSlotLock();
-        AudioDevice.appleSlots[idx] = null;
-        AudioDevice.ReleaseAppleSlotLock();
-    }
-
-    [UnmanagedCallersOnly]
-    static void AppleQueueCallback(nint userData, nint aq, nint bufPtr) {
-        int slotIdx = (int)userData - 1;
-        if (slotIdx < 0 || slotIdx >= AudioDevice.MaxAppleSlots || bufPtr == (nint)0) {
-            return;
-        }
-        AudioDevice dev = AudioDevice.appleSlots[slotIdx];
-        if (dev == null) {
-            return;
-        }
-        dev.FillAndEnqueueAppleBuffer(aq, bufPtr);
-    }
-
-    void FillAndEnqueueAppleBuffer(nint aq, nint bufPtr) {
-        if (Atomic.Load(ref this.runningFlag, MemoryOrder.Acquire) == 0) {
-            return;
-        }
-        nint audioDataPtr = Marshal.ReadIntPtr(bufPtr, 8);
-        if (audioDataPtr == (nint)0) {
-            return;
-        }
-        int frames = this.config.BufferFrames;
-        int ch = this.config.Channels;
-        int byteCount = frames * ch * 4;
-        this.RenderInto(this.scratchFloat, frames, ch);
-        NativeMemory.Copy(audioDataPtr, (nint)this.scratchFloat, byteCount);
-        Marshal.WriteInt32(bufPtr, 16, byteCount);
-        NativeMemory.InvokeWithCC<int>("c", this.fnAqEnqueueBuffer, aq, bufPtr, 0U, (nint)0);
-    }
-
-    bool OpenApple() {
-        nint lib = Interop.Load("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox");
-        if (lib == (nint)0) {
-            this.lastError = "CoreAudio: failed to load AudioToolbox framework.";
-            return false;
-        }
-        this.audioToolboxLib = lib;
-        this.fnAqNewOutput = Interop.Symbol(lib, "AudioQueueNewOutput");
-        this.fnAqAllocateBuffer = Interop.Symbol(lib, "AudioQueueAllocateBuffer");
-        this.fnAqEnqueueBuffer = Interop.Symbol(lib, "AudioQueueEnqueueBuffer");
-        this.fnAqStart = Interop.Symbol(lib, "AudioQueueStart");
-        this.fnAqStop = Interop.Symbol(lib, "AudioQueueStop");
-        this.fnAqFreeBuffer = Interop.Symbol(lib, "AudioQueueFreeBuffer");
-        this.fnAqDispose = Interop.Symbol(lib, "AudioQueueDispose");
-
-        if (this.fnAqNewOutput == (nint)0 || this.fnAqAllocateBuffer == (nint)0
-            || this.fnAqEnqueueBuffer == (nint)0 || this.fnAqStart == (nint)0
-            || this.fnAqStop == (nint)0 || this.fnAqDispose == (nint)0) {
-            this.lastError = "CoreAudio: required AudioQueue symbols not found.";
-            this.CloseApple();
-            return false;
-        }
-
-        int slotIdx = AudioDevice.RegisterAppleDevice(this);
-        if (slotIdx < 0) {
-            this.lastError = "CoreAudio: maximum concurrent AudioDevice instances exceeded.";
-            this.CloseApple();
-            return false;
-        }
-        this.appleSlotIndex = slotIdx;
-
-        int ch = this.config.Channels;
-        int bytesPerFrame = ch * 4;
-        nint asbd = NativeMemory.Alloc(AudioDevice.AsbdSize);
-        nint outAqBox = NativeMemory.Alloc(8);
-        if (asbd == (nint)0 || outAqBox == (nint)0) {
-            if (asbd != (nint)0) { NativeMemory.Free(asbd); }
-            if (outAqBox != (nint)0) { NativeMemory.Free(outAqBox); }
-            this.lastError = "CoreAudio: out of memory allocating AudioStreamBasicDescription.";
-            this.CloseApple();
-            return false;
-        }
-        NativeMemory.Fill(asbd, 0, AudioDevice.AsbdSize);
-        Marshal.WriteInt64(asbd, 0, NativeMemory.AsI64((double)this.config.SampleRate));
-        Marshal.WriteInt32(asbd, 8, (int)AudioDevice.FormatLinearPcm);
-        Marshal.WriteInt32(asbd, 12, (int)AudioDevice.FormatFlagsFloatPacked);
-        Marshal.WriteInt32(asbd, 16, bytesPerFrame);
-        Marshal.WriteInt32(asbd, 20, 1);
-        Marshal.WriteInt32(asbd, 24, bytesPerFrame);
-        Marshal.WriteInt32(asbd, 28, ch);
-        Marshal.WriteInt32(asbd, 32, 32);
-        Marshal.WriteInt32(asbd, 36, 0);
-        Marshal.WriteIntPtr(outAqBox, 0, (nint)0);
-
-        nint cbPtr = NativeMemory.FunctionPointer(AudioDevice.AppleQueueCallback);
-        int status = NativeMemory.InvokeWithCC<int>(
-            "c",
-            this.fnAqNewOutput,
-            asbd,
-            cbPtr,
-            (nint)(slotIdx + 1),
-            (nint)0,
-            (nint)0,
-            0U,
-            outAqBox);
-
-        nint aq = Marshal.ReadIntPtr(outAqBox, 0);
-        NativeMemory.Free(asbd);
-        NativeMemory.Free(outAqBox);
-
-        if (status != 0 || aq == (nint)0) {
-            this.lastError = "CoreAudio: AudioQueueNewOutput failed.";
-            this.CloseApple();
-            return false;
-        }
-
-        this.audioQueueHandle = aq;
-        int bufCount = this.config.BufferCount;
-        int bufBytes = this.config.BufferFrames * bytesPerFrame;
-        this.aqBufferBytes = bufBytes;
-        this.aqBufferPtrs = new nint[bufCount];
-
-        nint outBufBox = NativeMemory.Alloc(8);
-        if (outBufBox == (nint)0) {
-            this.lastError = "CoreAudio: out of memory allocating buffer slot.";
-            this.CloseApple();
-            return false;
-        }
-
-        for (int i = 0; i < bufCount; i++) {
-            Marshal.WriteIntPtr(outBufBox, 0, (nint)0);
-            int allocRes = NativeMemory.InvokeWithCC<int>("c", this.fnAqAllocateBuffer, aq, (uint)bufBytes, outBufBox);
-            nint buf = Marshal.ReadIntPtr(outBufBox, 0);
-            if (allocRes != 0 || buf == (nint)0) {
-                NativeMemory.Free(outBufBox);
-                this.lastError = "CoreAudio: AudioQueueAllocateBuffer failed.";
-                this.CloseApple();
-                return false;
-            }
-            this.aqBufferPtrs[i] = buf;
-        }
-        NativeMemory.Free(outBufBox);
-
-        this.isOpen = true;
-        return true;
-    }
-
-    bool StartApple() {
-        Atomic.Store(ref this.runningFlag, 1, MemoryOrder.Release);
-        for (int i = 0; i < this.aqBufferPtrs.Length; i++) {
-            this.FillAndEnqueueAppleBuffer(this.audioQueueHandle, this.aqBufferPtrs[i]);
-        }
-        int status = NativeMemory.InvokeWithCC<int>("c", this.fnAqStart, this.audioQueueHandle, (nint)0);
-        if (status != 0) {
-            Atomic.Store(ref this.runningFlag, 0, MemoryOrder.Release);
-            this.lastError = "CoreAudio: AudioQueueStart failed.";
-            return false;
-        }
-        return true;
-    }
-
-    void StopApple() {
-        Atomic.Store(ref this.runningFlag, 0, MemoryOrder.Release);
-        if (this.audioQueueHandle != (nint)0 && this.fnAqStop != (nint)0) {
-            NativeMemory.InvokeWithCC<int>("c", this.fnAqStop, this.audioQueueHandle, 1);
-        }
-    }
-
-    void CloseApple() {
-        if (this.audioQueueHandle != (nint)0) {
-            if (this.aqBufferPtrs != null && this.fnAqFreeBuffer != (nint)0) {
-                for (int i = 0; i < this.aqBufferPtrs.Length; i++) {
-                    if (this.aqBufferPtrs[i] != (nint)0) {
-                        NativeMemory.InvokeWithCC<int>("c", this.fnAqFreeBuffer, this.audioQueueHandle, this.aqBufferPtrs[i]);
-                        this.aqBufferPtrs[i] = (nint)0;
-                    }
-                }
-            }
-            if (this.fnAqDispose != (nint)0) {
-                NativeMemory.InvokeWithCC<int>("c", this.fnAqDispose, this.audioQueueHandle, 1);
-            }
-            this.audioQueueHandle = (nint)0;
-        }
-        this.aqBufferPtrs = null;
-        if (this.appleSlotIndex >= 0) {
-            AudioDevice.UnregisterAppleDevice(this.appleSlotIndex);
-            this.appleSlotIndex = -1;
-        }
-        if (this.audioToolboxLib != (nint)0) {
-            Interop.Unload(this.audioToolboxLib);
-            this.audioToolboxLib = (nint)0;
-        }
-    }
-#endif
-
-#if LINUX
-    bool OpenLinux() {
-        nint lib = Interop.Load("libasound.so.2");
-        if (lib == (nint)0) {
-            lib = Interop.Load("libasound.so");
-        }
-        if (lib == (nint)0) {
-            this.lastError = "ALSA: libasound.so.2 not found.";
-            return false;
-        }
-        this.alsaLib = lib;
-        this.fnSndPcmOpen = Interop.Symbol(lib, "snd_pcm_open");
-        this.fnSndPcmSetParams = Interop.Symbol(lib, "snd_pcm_set_params");
-        this.fnSndPcmWritei = Interop.Symbol(lib, "snd_pcm_writei");
-        this.fnSndPcmRecover = Interop.Symbol(lib, "snd_pcm_recover");
-        this.fnSndPcmDrop = Interop.Symbol(lib, "snd_pcm_drop");
-        this.fnSndPcmClose = Interop.Symbol(lib, "snd_pcm_close");
-
-        if (this.fnSndPcmOpen == (nint)0 || this.fnSndPcmSetParams == (nint)0
-            || this.fnSndPcmWritei == (nint)0 || this.fnSndPcmRecover == (nint)0
-            || this.fnSndPcmClose == (nint)0) {
-            this.lastError = "ALSA: missing required snd_pcm symbols in libasound.";
-            this.CloseLinux();
-            return false;
-        }
-
-        nint nameBuf = NativeMemory.Alloc(8);
-        nint outPcmBox = NativeMemory.Alloc(8);
-        if (nameBuf == (nint)0 || outPcmBox == (nint)0) {
-            if (nameBuf != (nint)0) { NativeMemory.Free(nameBuf); }
-            if (outPcmBox != (nint)0) { NativeMemory.Free(outPcmBox); }
-            this.lastError = "ALSA: out of memory allocating open parameters.";
-            this.CloseLinux();
-            return false;
-        }
-        NativeMemory.PutString(nameBuf, 0, "default", 7);
-        Marshal.WriteByte(nameBuf, 7, 0);
-        Marshal.WriteIntPtr(outPcmBox, 0, (nint)0);
-
-        int err = NativeMemory.InvokeWithCC<int>(
-            "c",
-            this.fnSndPcmOpen,
-            outPcmBox,
-            nameBuf,
-            AudioDevice.AlsaStreamPlayback,
-            0);
-
-        nint pcm = Marshal.ReadIntPtr(outPcmBox, 0);
-        NativeMemory.Free(nameBuf);
-        NativeMemory.Free(outPcmBox);
-
-        if (err < 0 || pcm == (nint)0) {
-            this.lastError = "ALSA: snd_pcm_open failed on default device.";
-            this.CloseLinux();
-            return false;
-        }
-        this.alsaPcmHandle = pcm;
-
-        uint latencyUs = (uint)(((long)this.config.BufferFrames * (long)this.config.BufferCount * 1000000L) / (long)this.config.SampleRate);
-        if (latencyUs < 20000U) { latencyUs = 20000U; }
-
-        err = NativeMemory.InvokeWithCC<int>(
-            "c",
-            this.fnSndPcmSetParams,
-            pcm,
-            AudioDevice.AlsaFormatS16Le,
-            AudioDevice.AlsaAccessRwInterleaved,
-            (uint)this.config.Channels,
-            (uint)this.config.SampleRate,
-            1,
-            latencyUs);
-
-        if (err < 0) {
-            int fallbackRate = this.config.SampleRate == 48000 ? 44100 : 48000;
-            err = NativeMemory.InvokeWithCC<int>(
-                "c",
-                this.fnSndPcmSetParams,
-                pcm,
-                AudioDevice.AlsaFormatS16Le,
-                AudioDevice.AlsaAccessRwInterleaved,
-                (uint)this.config.Channels,
-                (uint)fallbackRate,
-                1,
-                latencyUs);
-            if (err >= 0) {
-                this.config.SampleRate = fallbackRate;
-            }
-        }
-
-        if (err < 0) {
-            this.lastError = "ALSA: snd_pcm_set_params failed.";
-            this.CloseLinux();
-            return false;
-        }
-
-        int pcmBytes = this.config.BufferFrames * this.config.Channels * 2;
-        this.alsaPcmBufPtr = NativeMemory.Alloc(pcmBytes);
-        if (this.alsaPcmBufPtr == (nint)0) {
-            this.lastError = "ALSA: out of memory allocating PCM output buffer.";
-            this.CloseLinux();
-            return false;
-        }
-
-        this.isOpen = true;
-        return true;
-    }
-
-    bool StartLinux() {
-        Atomic.Store(ref this.runningFlag, 1, MemoryOrder.Release);
-        Atomic.Store(ref this.workerExited, 0, MemoryOrder.Release);
-        bool started = Thread.Start(() => { this.LinuxPumpLoop(); });
-        if (!started) {
-            Atomic.Store(ref this.runningFlag, 0, MemoryOrder.Release);
-            Atomic.Store(ref this.workerExited, 1, MemoryOrder.Release);
-            this.lastError = "ALSA: failed to start audio pump thread.";
-            return false;
-        }
-        return true;
-    }
-
-    void LinuxPumpLoop() {
-        int frames = this.config.BufferFrames;
-        int ch = this.config.Channels;
-        int totalSamples = frames * ch;
-
-        while (Atomic.Load(ref this.runningFlag, MemoryOrder.Acquire) != 0) {
-            this.RenderInto(this.scratchFloat, frames, ch);
-            AudioDevice.ConvertFloatToInt16(this.scratchFloat, 0, this.alsaPcmBufPtr, totalSamples);
-            long written = NativeMemory.InvokeWithCC<long>("c", this.fnSndPcmWritei, this.alsaPcmHandle, this.alsaPcmBufPtr, (ulong)frames);
-            if (written < 0L) {
-                NativeMemory.InvokeWithCC<int>("c", this.fnSndPcmRecover, this.alsaPcmHandle, (int)written, 1);
-            }
-        }
-        Atomic.Store(ref this.workerExited, 1, MemoryOrder.Release);
-    }
-
-    void StopLinux() {
-        Atomic.Store(ref this.runningFlag, 0, MemoryOrder.Release);
-        if (this.alsaPcmHandle != (nint)0 && this.fnSndPcmDrop != (nint)0) {
-            NativeMemory.InvokeWithCC<int>("c", this.fnSndPcmDrop, this.alsaPcmHandle);
-        }
-        int spins = 0;
-        while (Atomic.Load(ref this.workerExited, MemoryOrder.Acquire) == 0 && spins < 200) {
-            Thread.Sleep(5);
-            spins = spins + 1;
-        }
-    }
-
-    void CloseLinux() {
-        if (this.alsaPcmBufPtr != (nint)0) {
-            NativeMemory.Free(this.alsaPcmBufPtr);
-            this.alsaPcmBufPtr = (nint)0;
-        }
-        if (this.alsaPcmHandle != (nint)0 && this.fnSndPcmClose != (nint)0) {
-            NativeMemory.InvokeWithCC<int>("c", this.fnSndPcmClose, this.alsaPcmHandle);
-            this.alsaPcmHandle = (nint)0;
-        }
-        if (this.alsaLib != (nint)0) {
-            Interop.Unload(this.alsaLib);
-            this.alsaLib = (nint)0;
-        }
-    }
-#endif
 }
