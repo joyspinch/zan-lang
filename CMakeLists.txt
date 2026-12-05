@@ -3938,6 +3938,18 @@ add_test(NAME case_ios_host_entry
 set_tests_properties(case_ios_host_entry PROPERTIES TIMEOUT 120
   LABELS "full;standard")
 
+# Console/Environment surface of the console template on zanc2: Environment.ExeDir() links the
+# sync runtime (zan_exe_dir_into) and Console.ReadKey(bool) resolves.
+add_test(NAME case_zanc2_console_env
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/zanc2_console_env.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/zanc2_console_env.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/zanc2_console_env${_exe_ext}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_zanc2_console_env PROPERTIES TIMEOUT 300
+  LABELS "full;standard")
+
 # [Init]/[Fini] on ELF targets go straight into .init_array/.fini_array (lld never runs
 # .ctors and the cross/shared links carry no crtbegin); Apple keeps llvm.global_ctors.
 add_test(NAME case_elf_init_array
