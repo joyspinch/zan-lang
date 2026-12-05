@@ -1,5 +1,5 @@
 # Builds the native static driver archives used by Windows x64 single-file
-# publishes. GUI/image/audio/game reuse build_gui_driver.ps1; SQLite is built
+# publishes. GUI/image/audio/video/game are pure Zan; only SQLite is built
 # from the pinned amalgamation used by .github/workflows/drivers.yml.
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot

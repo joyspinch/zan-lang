@@ -110,7 +110,7 @@ PowerShell 侧统一走 [`scripts/toolchain_paths.ps1`](../scripts/toolchain_pat
 | `scripts/publish_ide.ps1` 打包 gdb | `ZAN_GDB_DIR`、`ZAN_GDB`、`MINGW_ROOT`、`MINGW_HOME` | PATH，再枚举 MinGW 根（同上） |
 | zan-dap 运行时找 gdb（`src/dap/debugger.c`） | `ZAN_GDB` / `ZAN_GDB_EXE`、`ZAN_GDB_DIR`、`MINGW_ROOT`、`MINGW_HOME` | zan-dap 同目录，再 PATH，再枚举标准 MinGW 根 |
 | FreeType 源码（wasm32 / OHOS 驱动） | `ZAN_FREETYPE_ROOT`、`FREETYPE_SRC`、`FREETYPE_INC` | `%USERPROFILE%\firefox\modules\freetype2` 等用户级 checkout |
-| HarmonyOS SDK（IDE 发布、`build_gui_ohos.sh`） | `ZAN_OHOS_SDK`、`DEVECO_SDK_HOME`、`ZAN_DEVECO_HOME`、`DEVECO_ROOT` | Windows `%LOCALAPPDATA%\Huawei\DevEcoStudio\sdk`、`%ProgramFiles%\Huawei\DevEco Studio\sdk`；macOS `/Applications/...`、`~/Library/Huawei/...` |
+| HarmonyOS SDK（IDE 发布） | `ZAN_OHOS_SDK`、`DEVECO_SDK_HOME`、`ZAN_DEVECO_HOME`、`DEVECO_ROOT` | Windows `%LOCALAPPDATA%\Huawei\DevEcoStudio\sdk`、`%ProgramFiles%\Huawei\DevEco Studio\sdk`；macOS `/Applications/...`、`~/Library/Huawei/...` |
 | release.yml 的 diaguids.lib | `ZAN_DIAGUIDS` | 解压后的 LLVM 目录递归查找，再经 `vswhere` 遍历所有 VS 安装 |
 
 release.yml 的 LLVM 版本不再写在 workflow 里，而是从 `deps/checksums.txt` 中
@@ -136,11 +136,9 @@ release.yml 的 LLVM 版本不再写在 workflow 里，而是从 `deps/checksums
   溢出和对象内已定义符号的 `undefined reference`。升级编译器时需连同链接器
   一起更新，只有新的 zanc.exe 而沿用旧工具链并不能修复这类链接失败。
 
-Windows x64 本地 SDK 构建可在共享构建闸内给 `build_gui_driver.ps1` 传入
-`-BuildLocal`，把新驱动写到 `build/local-drivers/`。准备、计划和封装各步都给
-`publish_ide.ps1` 传入 `-BuildLocalDrivers`。捕获构建输入时省略
-`-SdkNativeOutputs`，并用封装计划生成的产物清单封存本次驱动。SDK 的
-`packages/` 驱动束和 `toolchain/` 共享驱动都取自本次构建。
+GUI/图像/音频/视频/游戏驱动均为纯 Zan、随程序一起编译，不再有 C 驱动库要构建或
+打包（原 `build_gui_driver.ps1` 已移除）。`stage_dev_toolchain.ps1 -BuildLocalDrivers`
+与 `sdk_stage_manifest.py --build-local-drivers` 的本地驱动分支是遗留路径，待清理。
 
 ## Linux / macOS
 

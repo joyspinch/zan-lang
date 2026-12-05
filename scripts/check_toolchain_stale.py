@@ -27,7 +27,7 @@ the trigger paths already have to satisfy (TASKS.md A504).
     python3 scripts/check_toolchain_stale.py
 
 Exits non-zero when anything is stale. Rebuild on the target platform
-(scripts/build_macos_rt.sh, scripts/build_gui_driver.ps1, or the platform's
+(scripts/build_macos_rt.sh or the platform's
 CMake build) and commit the artifact to clear it.
 
 With --verify, every date-stale artifact that this machine can rebuild is

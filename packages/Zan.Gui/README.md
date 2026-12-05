@@ -231,13 +231,9 @@ valid geometry is supplied. This repository currently has no ETS/NAPI host
 calling the bridge, so a host integration is still required for candidate
 positioning.
 
-The focused regressions are `runtime_gui_x11_platform`,
-`runtime_gui_mac_window_drop`, `runtime_gui_ios_input`,
-`runtime_gui_ohos_native` and `conformance_gui_capi_platform`. The mobile host
-tests exercise production state machines with native-service boundaries
-substituted; they do not replace system keyboard, permissions or cross-app
-clipboard checks on devices. `scripts/build_gui_ohos.sh check-native all`
-checks the official API-13 headers and links both OHOS architectures. Cocoa
+The focused regressions are `conformance_gui_capi_platform` and the
+`case_gui_mac_*` cases. They do not replace system keyboard, permissions or
+cross-app clipboard checks on devices. Cocoa
 window/drop behavior requires a macOS SDK and a graphical macOS session;
 Retina, mixed-display scaling and real desktop drag sources need native
 acceptance checks.
