@@ -381,6 +381,31 @@ public sealed class SoftRaster3D {
                 a[o + 11 + p] = this.planes[po] * wx + this.planes[po + 1] * wy + this.planes[po + 2] * wz + this.planes[po + 3];
             }
         }
+        // 早拒：三个顶点都在 w>0 且近平面内侧时（不触发近裁剪，朝向与屏幕包围盒在裁剪前即可定），
+        // 整体落在视锥某一侧外的、或被背面 / 正面剔除的三角形不再算法线、裁剪、投影与着色。
+        float cw0 = a[3]; float cw1 = a[Stride + 3]; float cw2 = a[2 * Stride + 3];
+        if (cw0 > 0.0f && cw1 > 0.0f && cw2 > 0.0f
+            && this.PlaneDist(a, 0, -1) >= 0.0f && this.PlaneDist(a, Stride, -1) >= 0.0f
+            && this.PlaneDist(a, 2 * Stride, -1) >= 0.0f) {
+            float cx0 = a[0]; float cx1 = a[Stride]; float cx2 = a[2 * Stride];
+            float cy0 = a[1]; float cy1 = a[Stride + 1]; float cy2 = a[2 * Stride + 1];
+            if ((cx0 > cw0 && cx1 > cw1 && cx2 > cw2) || (cx0 < -cw0 && cx1 < -cw1 && cx2 < -cw2)
+                || (cy0 > cw0 && cy1 > cw1 && cy2 > cw2) || (cy0 < -cw0 && cy1 < -cw1 && cy2 < -cw2)) {
+                return false;
+            }
+            if (this.CullMode != CullNone) {
+                float nx0 = cx0 / cw0; float ny0 = cy0 / cw0;
+                float nx1 = cx1 / cw1; float ny1 = cy1 / cw1;
+                float nx2 = cx2 / cw2; float ny2 = cy2 / cw2;
+                // NDC（y 向上）有向面积 > 0 即 GL CCW 正面（与下方屏幕空间面积 < 0 同号判定）
+                float ndcArea = (nx1 - nx0) * (ny2 - ny0) - (nx2 - nx0) * (ny1 - ny0);
+                if (ndcArea > 1e-9f || ndcArea < -1e-9f) {
+                    bool frontEarly = ndcArea > 0.0f;
+                    if (this.CullMode == CullBack && !frontEarly) { return false; }
+                    if (this.CullMode == CullFront && frontEarly) { return false; }
+                }
+            }
+        }
         // 面法线（世界空间，CCW 为正面）
         float ex1 = wx1 - wx0; float ey1 = wy1 - wy0; float ez1 = wz1 - wz0;
         float ex2 = wx2 - wx0; float ey2 = wy2 - wy0; float ez2 = wz2 - wz0;
@@ -548,10 +573,20 @@ public sealed class SoftRaster3D {
         float br = p[b + 4]; float bg = p[b + 5]; float bb = p[b + 6]; float ba = p[b + 7];
         float cr = p[c + 4]; float cg = p[c + 5]; float cb = p[c + 6]; float ca = p[c + 7];
 
-        // 边函数 E_bc(p) 对应顶点 a 的权重，依此类推
-        float e0dx = -(cy - by); float e0dy = cx - bx;
-        float e1dx = -(ay - cy); float e1dy = ax - cx;
-        float e2dx = -(by - ay); float e2dy = bx - ax;
+        // 边函数 E_bc(p) 对应顶点 a 的权重，依此类推。每条边按端点字典序取规范方向求值再乘符号，
+        // 相邻三角形共享边上的同一像素得到严格相反的值（=0 时两边都覆盖），起点怎么取都不会出现裂缝。
+        // w_i(x) = c_i - k_i * (x + 0.5)，c_i 每行求一次。
+        float s0; float p0x; float p0y; float q0x; float q0y;
+        EdgeCanon(bx, by, cx, cy, out s0, out p0x, out p0y, out q0x, out q0y);
+        float s1; float p1x; float p1y; float q1x; float q1y;
+        EdgeCanon(cx, cy, ax, ay, out s1, out p1x, out p1y, out q1x, out q1y);
+        float s2; float p2x; float p2y; float q2x; float q2y;
+        EdgeCanon(ax, ay, bx, by, out s2, out p2x, out p2y, out q2x, out q2y);
+        float k0 = s0 * (q0y - p0y); float k1 = s1 * (q1y - p1y); float k2 = s2 * (q2y - p2y);
+        float h0 = s0 * (q0x - p0x); float h1 = s1 * (q1x - p1x); float h2 = s2 * (q2x - p2x);
+        float e0dx = -k0;
+        float e1dx = -k1;
+        float e2dx = -k2;
 
         int W = this.width;
         int n = W * this.height;
@@ -564,15 +599,42 @@ public sealed class SoftRaster3D {
         bool blend = this.Blend;
         int eid = this.EntityId;
         long written = 0L;
+        // 三顶点颜色相同（平面着色的盒面 / 单色件最常见）：颜色恒定，免逐像素透视除法与颜色插值
+        float car = ar / aw; float cag = ag / aw; float cab = ab / aw; float caa = aa / aw;
+        bool constColor = !writeIds && !blend
+            && SameColor(car, br / bw) && SameColor(cag, bg / bw) && SameColor(cab, bb / bw) && SameColor(caa, ba / bw)
+            && SameColor(car, cr / cw) && SameColor(cag, cg / cw) && SameColor(cab, cb / cw) && SameColor(caa, ca / cw);
+        uint constPacked = PackOpaque(car, cag, cab);
+        bool constVisible = caa > 0.0f;
+        // 行区间收紧只对常规尺寸三角形启用：近平面裁剪产生的超大三角形顶点可达 1e6 像素量级，
+        // 行首边函数值在浮点相消下只剩数量级正确，按它解区间会切掉内部；这类三角形照旧逐像素测。
+        float span = 8192.0f;
+        bool narrowRows = ax > -span && ax < span && bx > -span && bx < span && cx > -span && cx < span
+            && ay > -span && ay < span && by > -span && by < span && cy > -span && cy < span;
 
         for (int y = y0; y < y1; y = y + 1) {
             float py = (float)y + 0.5f;
             float px0 = (float)x0 + 0.5f;
-            float w0 = (cx - bx) * (py - by) - (cy - by) * (px0 - bx);
-            float w1 = (ax - cx) * (py - cy) - (ay - cy) * (px0 - cx);
-            float w2 = (bx - ax) * (py - ay) - (by - ay) * (px0 - ax);
+            float c0 = h0 * (py - p0y) + k0 * p0x;
+            float c1 = h1 * (py - p1y) + k1 * p1x;
+            float c2 = h2 * (py - p2y) + k2 * p2x;
+            float w0 = c0 - k0 * px0;
+            float w1 = c1 - k1 * px0;
+            float w2 = c2 - k2 * px0;
+            // 本行覆盖区间：逐条边由 w_i(x) = w_i + (x - x0) * dx_i >= 0 解出保守 [xs, xe)（各留 1 像素余量，
+            // 区间内仍逐像素做精确边测试），跳过包围盒里大片不覆盖的像素
+            int xs = x0;
+            int xe = x1;
+            if (narrowRows && (!RowSpan(w0, e0dx, x0, ref xs, ref xe) || !RowSpan(w1, e1dx, x0, ref xs, ref xe)
+                || !RowSpan(w2, e2dx, x0, ref xs, ref xe))) {
+                continue;
+            }
             int row = y * W;
-            for (int x = x0; x < x1; x = x + 1) {
+            for (int x = xs; x < xe; x = x + 1) {
+                float pxc = (float)x + 0.5f;
+                w0 = c0 - k0 * pxc;
+                w1 = c1 - k1 * pxc;
+                w2 = c2 - k2 * pxc;
                 if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
                     float l0 = w0 * invArea;
                     float l1 = w1 * invArea;
@@ -584,6 +646,12 @@ public sealed class SoftRaster3D {
                             ids[o] = eid;
                             depth[o] = z;
                             written = written + 1L;
+                        } else if (constColor) {
+                            if (constVisible) {
+                                color[o] = constPacked;
+                                if (depthWrite) { depth[o] = z; }
+                                written = written + 1L;
+                            }
                         } else {
                             float iw = l0 * aw + l1 * bw + l2 * cw;
                             float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
@@ -599,12 +667,50 @@ public sealed class SoftRaster3D {
                         }
                     }
                 }
-                w0 = w0 + e0dx;
-                w1 = w1 + e1dx;
-                w2 = w2 + e2dx;
             }
         }
         this.pixelsWritten = this.pixelsWritten + written;
+    }
+
+    // 边 (ux,uy)→(vx,vy) 的规范方向：端点按 (x, y) 字典序取小者为起点，反向时符号为 -1。
+    static void EdgeCanon(float ux, float uy, float vx, float vy,
+                          out float sign, out float px, out float py, out float qx, out float qy) {
+        if (ux < vx || (ux == vx && uy <= vy)) {
+            sign = 1.0f; px = ux; py = uy; qx = vx; qy = vy;
+        } else {
+            sign = -1.0f; px = vx; py = vy; qx = ux; qy = uy;
+        }
+    }
+
+    // 颜色分量是否相同（按 8 位量化后不可区分即视为相同）。
+    static bool SameColor(float x, float y) {
+        float d = x - y;
+        return d < 0.0005f && d > -0.0005f;
+    }
+
+    // 收紧行区间 [xs, xe) 到边函数 w(x) = w + (x - x0) * dx >= 0 的部分（保守，留 1 像素余量）。
+    // 整行不覆盖返回 false。
+    static bool RowSpan(float w, float dx, int x0, ref int xs, ref int xe) {
+        if (dx > 0.0f) {
+            // w + t*dx >= 0  ⇔  t >= -w/dx
+            if (w < 0.0f) {
+                float t = -w / dx;
+                if (t > 1.0e9f) { return false; }
+                int lo = x0 + (int)t - 1;
+                if (lo > xs) { xs = lo; }
+            }
+        } else if (dx < 0.0f) {
+            // t <= w/(-dx)
+            if (w < 0.0f) { return false; }
+            float t = w / -dx;
+            if (t < 1.0e9f) {
+                int hi = x0 + (int)t + 2;
+                if (hi < xe) { xe = hi; }
+            }
+        } else if (w < 0.0f) {
+            return false;
+        }
+        return xs < xe;
     }
 
     static uint PackOpaque(float r, float g, float b) {

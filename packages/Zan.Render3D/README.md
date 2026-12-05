@@ -45,3 +45,27 @@ All GL shaders already switch to `#version 300 es` via `GuiRuntime.GpuIsGles()` 
 | `GpuTextureStreamingBudget3D` / `StreamingTextureSlot3D` | The old class only simulated mip residency and nothing ever uploaded textures from it, so it is not restored. It is replaced by `RenderQualityBudget3D.MaxTextureDim` driving `GameGpuResources.AuxTexMaxDim` (downsampled decode through `ImageCodec.ViewMax`) |
 | `OcclusionQueryBudget3D` / `OcclusionActorRecord3D` | Not restored: the current GL function table has no query objects (GenQueries / BeginQuery), so the budget class would have no producer. Culling is already covered by the frustum, `OctreeIndex3D` and the LOD cull distance |
 | `RagdollBlendState3D` / `LocomotionBlend2D3D` | Not restored: these belong to animation, not rendering. There is no ragdoll physics solver to consume the weights, and 2D blending belongs in `Game.Animation` (`LayeredAnimator3D` / `AnimationStateMachine`). They are left for animation work |
+
+## Performance benchmark
+
+`tests/conformance/render3d_perf_bench.zan`: under ctest it runs a small-scale smoke test, and stdout prints only the PASS line. Set `ZAN_BENCH3D=1` to run the full set at 1280×720 with 20 frames after warm-up; the timing table goes to stderr:
+
+```
+build/zanc tests/conformance/render3d_perf_bench.zan --auto-stdlib -o _scratch/bench && ZAN_BENCH3D=1 _scratch/bench
+```
+
+Columns: build = `RenderPlan.Build` (traversal + culling + LOD + sorting); draw = `Renderer3D.Draw` (CPU submission + uniforms + instance upload); gpu = the wait on the following `ReadPixel` sync (equivalent to glFinish); allocB = bytes allocated per frame; draws/inst/prog/tex/state = actual GL draw calls / instances / program, texture and render-state switches (`Game.Graphics.Gpu.GameGpuFrameStats`); matAp/matUp/vfxUp = material applies and uniform-group re-uploads.
+
+Measured on an Apple M-series machine with GL 4.1 on Metal, as the median of 3 interleaved runs ("before" = HEAD with the four 3D commits starting at 2abe8892f reverted; total in ms):
+
+| Scene | Before | Now | Main reason |
+|---|---|---|---|
+| 20k items + shadows | 17.9 (80 draws, 1152 B/frame) | 7.3 (12 draws, 0 B) | 64-bit sort keys, identity-parent fast path, CPU shading skipped under GPU lighting, batches at least one instancing chunk |
+| 20k items, no shadows | 13.2 | 5.3 | Same |
+| 5k items + shadows | 8.5 | 2.9 | Same |
+| 50 skinned characters | 2.7 | 1.7 | Zero per-frame allocation |
+| CAD GPU 2000 solids, orbit | 3.6 | 3.0 | Within noise (path unchanged) |
+| CAD CPU 300 solids, orbit | 21.1 (first version) | 13.3 | Early rejection, row span narrowing, constant-color fast path |
+| SoftRenderer3D 1000 items | 20.5 (first version) | 16.0 | Same |
+
+Known remaining bottleneck: on the CPU backend, `GuiRuntime.BlitPixels` copies a native bitmap into a new `GuiBitmap` every time the serial changes (3.6 MB per frame at 1280×720). Fixing that requires a direct native-pixel path in the Gui Graphics layer.
