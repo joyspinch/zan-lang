@@ -4000,6 +4000,20 @@ add_test(NAME case_constfold_int_wrap
 set_tests_properties(case_constfold_int_wrap PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# uint 运算结果拓宽到 64 位（cast / 隐式 / 实参 / 复合赋值 / double）必须零扩展；冻结 Stage0 在此符号扩展，
+# 本例锁住 zanc2 的运行时与常量折叠两条路径。
+add_test(NAME case_uint_widen_zext
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/uint_widen_zext.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/uint_widen_zext.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/uint_widen_zext${_exe_ext}
+    "-DEXTRA_FLAGS=-O2"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_uint_widen_zext PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
 # Android thread-locals lower to emutls before emission (ELF TLS needs API 29+ and, on x86-64,
 # __tls_get_addr); other targets keep native TLS.
 add_test(NAME case_android_emutls
