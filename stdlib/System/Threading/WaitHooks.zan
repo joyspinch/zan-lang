@@ -1,0 +1,165 @@
+using System;
+using System.Platform;
+
+namespace System.Threading;
+
+// 等待期间要按周期跑的后台活计（单线程目标的“空闲/帧回调”注册表）。
+//
+// wasm32 只有一个线程：Thread.Start 同步执行，没有后台线程能替库干活（例如给 WebAudio 补 PCM）。
+// 库在这里登记一个周期回调；程序可能长时间停留的等待点负责按期调用它：
+//   * Thread.Sleep（wasm32 上把睡眠切成到下一个到期点为止的小段）；
+//   * 协程调度器空闲等待（Task.Delay / await / Task.Wait 排空，经运行时 zan_co_set_idle）；
+//   * GUI 平台的事件等待（Gui.Platform.Wasm.WasmPlatform 的 poll_oneoff 超时收紧到下一个到期点）。
+// 没有登记项时各等待点行为与以前完全一样（空闲程序零额外唤醒）。原生多线程目标上各库有自己的
+// 线程，不需要登记；注册表本身跨平台可用，只是只有 wasm32 的等待点会驱动它。
+// 回调只在调用 Register 的那个（唯一）线程上运行，不重入：回调里再睡眠不会嵌套触发。
+public static class WaitHooks {
+    const int MaxHooks = 16;
+
+    static WaitHookCallback[] callbacks = new WaitHookCallback[WaitHooks.MaxHooks];
+    static int[] periods = new int[WaitHooks.MaxHooks];
+    static long[] dueAt = new long[WaitHooks.MaxHooks];
+    static int[] ids = new int[WaitHooks.MaxHooks];
+    static int count = 0;
+    static int nextId = 1;
+    static bool running = false;
+
+#if WASM32
+    // Runtime entry points (the pure-Zan runtime that zanc2 compiles into every wasm32 module).
+    // The frozen Stage0 wasm32 bundle has no zan_co_set_idle, so only programs that actually
+    // Register a hook stop linking there; plain Thread.Sleep users are unaffected.
+    [DllImport("crt", EntryPoint = "zan_co_set_idle")]
+    static extern void CoSetIdle(nint fn);
+
+    [DllImport("crt", EntryPoint = "zan_timer_next_timeout")]
+    static extern long TimerNextTimeout();
+
+    [DllImport("crt", EntryPoint = "zan_timer_dispatch_due")]
+    static extern long TimerDispatchDue();
+
+    // 调度器空闲钩子：替代运行时自带的“睡到下个定时器”分支，把睡眠收紧到下一个回调到期点。
+    // 没有待到期的定时器时返回 0，与运行时原逻辑一致（没有任务能再前进）。
+    [UnmanagedCallersOnly]
+    static int SchedulerIdle() {
+        long wait = WaitHooks.TimerNextTimeout();
+        if (wait < 0L) {
+            return 0;
+        }
+        int due = WaitHooks.NextDueMs();
+        if (due >= 0 && (long)due < wait) {
+            wait = (long)due;
+        }
+        if (wait > 0L) {
+            Pal.Sleep(wait > 1000L ? 1000 : (int)wait);
+        }
+        WaitHooks.RunDue();
+        WaitHooks.TimerDispatchDue();
+        return 1;
+    }
+#endif
+
+    // 有登记项时为真。
+    public static bool Active {
+        get { return WaitHooks.count > 0; }
+    }
+
+    // 登记周期回调（periodMs 下限 1）；返回令牌，交给 Unregister 注销。表满返回 0。
+    public static int Register(WaitHookCallback callback, int periodMs) {
+        if (callback == null) { return 0; }
+        if (WaitHooks.count >= WaitHooks.MaxHooks) { return 0; }
+        int p = periodMs < 1 ? 1 : periodMs;
+        int i = WaitHooks.count;
+        int id = WaitHooks.nextId;
+        WaitHooks.nextId = WaitHooks.nextId + 1;
+        WaitHooks.callbacks[i] = callback;
+        WaitHooks.periods[i] = p;
+        WaitHooks.dueAt[i] = Environment.TickCount64 + (long)p;
+        WaitHooks.ids[i] = id;
+        WaitHooks.count = i + 1;
+#if WASM32
+        if (i == 0) {
+            WaitHooks.CoSetIdle(NativeMemory.FunctionPointer(WaitHooks.SchedulerIdle));
+        }
+#endif
+        return id;
+    }
+
+    // 注销；未知令牌忽略。
+    public static void Unregister(int id) {
+        for (int i = 0; i < WaitHooks.count; i++) {
+            if (WaitHooks.ids[i] != id) { continue; }
+            int last = WaitHooks.count - 1;
+            WaitHooks.callbacks[i] = WaitHooks.callbacks[last];
+            WaitHooks.periods[i] = WaitHooks.periods[last];
+            WaitHooks.dueAt[i] = WaitHooks.dueAt[last];
+            WaitHooks.ids[i] = WaitHooks.ids[last];
+            WaitHooks.callbacks[last] = null;
+            WaitHooks.count = last;
+#if WASM32
+            if (last == 0) {
+                WaitHooks.CoSetIdle((nint)0);
+            }
+#endif
+            return;
+        }
+    }
+
+    // 距最近一个回调到期还有多少毫秒（0 = 已到期）；没有登记项返回 -1。
+    public static int NextDueMs() {
+        if (WaitHooks.count == 0) { return -1; }
+        long now = Environment.TickCount64;
+        long best = WaitHooks.dueAt[0];
+        for (int i = 1; i < WaitHooks.count; i++) {
+            if (WaitHooks.dueAt[i] < best) { best = WaitHooks.dueAt[i]; }
+        }
+        long left = best - now;
+        if (left <= 0L) { return 0; }
+        return left > 2147483647L ? 2147483647 : (int)left;
+    }
+
+    // 运行所有已到期的回调并排好下一次到期时间。回调里再次进入等待不会嵌套运行。
+    public static void RunDue() {
+        if (WaitHooks.count == 0 || WaitHooks.running) { return; }
+        WaitHooks.running = true;
+        long now = Environment.TickCount64;
+        int i = 0;
+        while (i < WaitHooks.count) {
+            if (WaitHooks.dueAt[i] <= now) {
+                WaitHookCallback cb = WaitHooks.callbacks[i];
+                int id = WaitHooks.ids[i];
+                long next = WaitHooks.dueAt[i] + (long)WaitHooks.periods[i];
+                if (next <= now) { next = now + (long)WaitHooks.periods[i]; }
+                WaitHooks.dueAt[i] = next;
+                cb();
+                // 回调可能注销了自己（表被压缩），按令牌找回位置继续。
+                if (i < WaitHooks.count && WaitHooks.ids[i] != id) { continue; }
+            }
+            i = i + 1;
+        }
+        WaitHooks.running = false;
+    }
+
+    // 等待点用：睡 milliseconds 毫秒，期间按期运行回调（没有登记项时就是一次普通睡眠）。
+    public static void SleepWithHooks(int milliseconds) {
+        if (WaitHooks.count == 0 || WaitHooks.running) {
+            Pal.Sleep(milliseconds);
+            return;
+        }
+        long end = Environment.TickCount64 + (long)(milliseconds < 0 ? 0 : milliseconds);
+        while (true) {
+            WaitHooks.RunDue();
+            long left = end - Environment.TickCount64;
+            if (left <= 0L) { return; }
+            int due = WaitHooks.NextDueMs();
+            long step = left;
+            if (due >= 0 && (long)due < step) { step = (long)due; }
+            if (WaitHooks.count == 0) { step = left; }
+            Pal.Sleep(step < 1L ? 1 : (int)step);
+            if (WaitHooks.count == 0) {
+                long rest = end - Environment.TickCount64;
+                if (rest > 0L) { Pal.Sleep((int)rest); }
+                return;
+            }
+        }
+    }
+}
