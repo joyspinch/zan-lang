@@ -1,0 +1,73 @@
+using System;
+using Render3D.Abstractions;
+using Render3D.Software;
+
+namespace Render3D.Embedding;
+
+// GUI 侧统一 3D 视口：把任意 IViewportScene3D 嵌进某个表面的矩形区域，
+// GPU（IGpuViewport 可取得 GL 帧）优先，GL 不可用（iOS / WASM / 无头 / CPU 表面）自动退到 CPU 软光栅并贴图。
+public sealed class Viewport3DHost {
+    public const int ModeNone = 0;
+    public const int ModeGpu = 1;
+    public const int ModeSoftware = 2;
+
+    IGpuViewport gpu;
+    SoftRaster3D soft;
+    public int ClearArgb;
+    public bool Opaque;
+    // 软件回退时的渲染比例（0.25..1）：低于 1 时以较低分辨率光栅化后放大贴图。
+    public float SoftwareScale;
+    int lastMode;
+
+    public Viewport3DHost(IGpuViewport gpu) {
+        this.gpu = gpu;
+        this.soft = null;
+        this.ClearArgb = unchecked((int)0xFF101418);
+        this.Opaque = true;
+        this.SoftwareScale = 1.0f;
+        this.lastMode = ModeNone;
+    }
+
+    public int LastMode { get { return this.lastMode; } }
+    public SoftRaster3D SoftwareTarget { get { return this.soft; } }
+
+    // 渲染一帧到表面 (x,y,w,h)。返回 ModeGpu / ModeSoftware / ModeNone。
+    public int Render(int surfaceId, int x, int y, int w, int h, IViewportScene3D scene) {
+        this.lastMode = ModeNone;
+        if (this.gpu == null || scene == null || w <= 0 || h <= 0) { return ModeNone; }
+        GpuViewportFrame frame;
+        if (this.gpu.BeginViewportFrame(surfaceId, out frame)) {
+            frame.ViewportX = x;
+            frame.ViewportY = y;
+            frame.ViewportWidth = w;
+            frame.ViewportHeight = h;
+            bool ok = scene.RenderGpu(frame);
+            this.gpu.EndViewportFrame(surfaceId, ok && this.Opaque);
+            if (ok) {
+                this.lastMode = ModeGpu;
+                return ModeGpu;
+            }
+        }
+        float s = this.SoftwareScale;
+        if (s < 0.25f) { s = 0.25f; }
+        if (s > 1.0f) { s = 1.0f; }
+        int sw = (int)((float)w * s + 0.5f);
+        int sh = (int)((float)h * s + 0.5f);
+        if (sw < 1) { sw = 1; }
+        if (sh < 1) { sh = 1; }
+        if (this.soft == null) { this.soft = new SoftRaster3D(); }
+        if (!this.soft.Resize(sw, sh)) { return ModeNone; }
+        this.soft.Clear(this.ClearArgb);
+        scene.RenderSoftware(this.soft);
+        this.gpu.PresentSoftware(surfaceId, this.soft.NativeBitmapPtr(), x, y, w, h);
+        this.lastMode = ModeSoftware;
+        return ModeSoftware;
+    }
+
+    public void Dispose() {
+        if (this.soft != null) {
+            this.soft.Dispose();
+            this.soft = null;
+        }
+    }
+}

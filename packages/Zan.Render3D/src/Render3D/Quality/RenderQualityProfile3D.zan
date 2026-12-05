@@ -1,0 +1,153 @@
+using System;
+
+namespace Render3D.Quality;
+
+// 跨平台画质分级 + 动态分辨率（DRS）闭环 + 能力协商：
+// - DetectHostTier 按运行平台给默认档位（先判 OHOS/Android/iOS，再判桌面；无 GPU 时为 Software）；
+// - BuildPreset 给每档预算（阴影、光源、骨骼、MSAA、纹理上限、LOD 偏置、后处理）；
+// - SampleFrameMs 连续过载帧下调渲染比例、连续宽裕帧回升（滞回防抖）；
+// - Negotiate* 把请求的特性数裁到档位上限并累计降级次数。
+public sealed class RenderQualityProfile3D {
+    RenderQualityBudget3D budget;
+    int overBudget;
+    int headroom;
+    int downFrames;
+    int upFrames;
+    float scaleStep;
+    public int DegradedFeatureCount;
+
+    public RenderQualityProfile3D(RenderDeviceTier3D tier) {
+        this.budget = BuildPreset(tier);
+        this.overBudget = 0;
+        this.headroom = 0;
+        this.downFrames = 2;
+        this.upFrames = 3;
+        this.scaleStep = 0.10f;
+        this.DegradedFeatureCount = 0;
+    }
+
+    public RenderQualityBudget3D Budget { get { return this.budget; } }
+
+    public void SetHysteresis(int downFramesCount, int upFramesCount) {
+        this.downFrames = downFramesCount > 0 ? downFramesCount : 1;
+        this.upFrames = upFramesCount > 0 ? upFramesCount : 1;
+    }
+
+    // 运行平台的默认档位；hasGpu=false（GL 上下文不可用、iOS/WASM 软渲染）一律 Software。
+    public static RenderDeviceTier3D DetectHostTier(bool hasGpu) {
+        if (!hasGpu) { return RenderDeviceTier3D.Software; }
+        if (OperatingSystem.IsOhos()) { return RenderDeviceTier3D.HarmonyHandheld; }
+        if (OperatingSystem.IsAndroid() || OperatingSystem.IsIos()) { return RenderDeviceTier3D.MobileHigh; }
+        if (OperatingSystem.IsMacOS()) { return RenderDeviceTier3D.DesktopBalanced; }
+        if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) { return RenderDeviceTier3D.DesktopHigh; }
+        return RenderDeviceTier3D.Software;
+    }
+
+    public static RenderQualityBudget3D BuildPreset(RenderDeviceTier3D tier) {
+        RenderQualityBudget3D b = new RenderQualityBudget3D();
+        b.Tier = tier;
+        if (tier == RenderDeviceTier3D.DesktopHigh) {
+            Fill(b, GpuBackendKind3D.DesktopGl33, 1.0f, 0.70f, 1.0f, 2048, 4, 16, 64, 4, 4096, 1.0f, 16.6f, true);
+        } else if (tier == RenderDeviceTier3D.DesktopBalanced) {
+            Fill(b, GpuBackendKind3D.DesktopGl33, 1.0f, 0.65f, 1.0f, 1024, 2, 8, 64, 2, 2048, 1.0f, 16.6f, true);
+        } else if (tier == RenderDeviceTier3D.LaptopIntegrated) {
+            Fill(b, GpuBackendKind3D.DesktopGl33, 0.85f, 0.60f, 1.0f, 1024, 2, 4, 64, 0, 2048, 1.25f, 16.6f, true);
+        } else if (tier == RenderDeviceTier3D.MobileHigh) {
+            Fill(b, GpuBackendKind3D.Gles30, 0.80f, 0.50f, 1.0f, 1024, 2, 4, 48, 0, 2048, 1.25f, 16.6f, true);
+        } else if (tier == RenderDeviceTier3D.HarmonyHandheld) {
+            Fill(b, GpuBackendKind3D.Gles30, 0.75f, 0.50f, 0.95f, 1024, 1, 4, 48, 0, 1024, 1.4f, 16.6f, true);
+        } else if (tier == RenderDeviceTier3D.MobileLow) {
+            Fill(b, GpuBackendKind3D.Gles30, 0.60f, 0.45f, 0.85f, 512, 1, 2, 32, 0, 1024, 1.8f, 33.3f, false);
+        } else {
+            Fill(b, GpuBackendKind3D.Software, 0.50f, 0.25f, 1.0f, 0, 0, 1, 0, 0, 512, 2.5f, 33.3f, false);
+        }
+        return b;
+    }
+
+    static void Fill(RenderQualityBudget3D b, GpuBackendKind3D backend, float scale, float minScale, float maxScale,
+                     int shadow, int cascades, int lights, int bones, int msaa, int texDim, float lodBias,
+                     float targetMs, bool post) {
+        b.Backend = backend;
+        b.RenderScale = scale;
+        b.MinRenderScale = minScale;
+        b.MaxRenderScale = maxScale;
+        b.ShadowMapSize = shadow;
+        b.ShadowCascades = cascades;
+        b.MaxDynamicLights = lights;
+        b.MaxSkinBones = bones;
+        b.MsaaSamples = msaa;
+        b.MaxTextureDim = texDim;
+        b.LodBias = lodBias;
+        b.TargetFrameMs = targetMs;
+        b.PostProcessEnabled = post;
+    }
+
+    // 着色器方言头。
+    public static string GlslHeader(GpuBackendKind3D backend) {
+        if (backend == GpuBackendKind3D.Gles30 || backend == GpuBackendKind3D.WebGl2) {
+            return "#version 300 es";
+        }
+        if (backend == GpuBackendKind3D.Software) { return ""; }
+        return "#version 330 core";
+    }
+
+    // 采样一帧耗时（毫秒），返回更新后的渲染比例。
+    public float SampleFrameMs(float frameMs) {
+        float target = this.budget.TargetFrameMs;
+        if (frameMs > target * 1.05f) {
+            this.overBudget = this.overBudget + 1;
+            this.headroom = 0;
+            if (this.overBudget >= this.downFrames) {
+                float next = this.budget.RenderScale - this.scaleStep;
+                if (next < this.budget.MinRenderScale) { next = this.budget.MinRenderScale; }
+                this.budget.RenderScale = next;
+                this.overBudget = 0;
+            }
+        } else if (frameMs < target * 0.72f) {
+            this.headroom = this.headroom + 1;
+            this.overBudget = 0;
+            if (this.headroom >= this.upFrames) {
+                float next = this.budget.RenderScale + this.scaleStep;
+                if (next > this.budget.MaxRenderScale) { next = this.budget.MaxRenderScale; }
+                this.budget.RenderScale = next;
+                this.headroom = 0;
+            }
+        } else {
+            this.overBudget = 0;
+            this.headroom = 0;
+        }
+        return this.budget.RenderScale;
+    }
+
+    // 当前渲染比例下的离屏尺寸（8 像素对齐，不低于 64）。
+    public int ScaledDimension(int nativePixels) {
+        if (nativePixels <= 0) { return 64; }
+        int scaled = (int)((float)nativePixels * this.budget.RenderScale + 0.5f);
+        scaled = (scaled / 8) * 8;
+        if (scaled < 64) { scaled = 64; }
+        return scaled;
+    }
+
+    // 驱动实报顶点 uniform vec4 数后收紧骨骼上限（见 SkinningLimits3D）。
+    public void ApplyVertexUniformVectors(int maxVectors) {
+        int driverBones = SkinningLimits3D.BonesForVertexUniformVectors(maxVectors);
+        if (driverBones < this.budget.MaxSkinBones) {
+            this.budget.MaxSkinBones = driverBones;
+            this.DegradedFeatureCount = this.DegradedFeatureCount + 1;
+        }
+    }
+
+    public int NegotiateShadowCascades(int requested) { return this.Clip(requested, this.budget.ShadowCascades); }
+    public int NegotiateSkinBones(int requested) { return this.Clip(requested, this.budget.MaxSkinBones); }
+    public int NegotiateDynamicLights(int requested) { return this.Clip(requested, this.budget.MaxDynamicLights); }
+    public int NegotiateMsaa(int requested) { return this.Clip(requested, this.budget.MsaaSamples); }
+
+    int Clip(int requested, int cap) {
+        int r = requested < 0 ? 0 : requested;
+        if (r > cap) {
+            this.DegradedFeatureCount = this.DegradedFeatureCount + 1;
+            return cap;
+        }
+        return r;
+    }
+}
