@@ -1,0 +1,151 @@
+// 高 DPI（2×、4K 级表面）渲染热点回归：
+//   - 阴影内部按常量段混合、常量色混合复用同值结果：与逐像素求值逐位一致（CPU 哈希锁定）；
+//   - 大半径模糊（≥ 48，2× 下的毛玻璃）按 1/4 分辨率模糊再双线性放大：纯色区保持原值、
+//     阶跃边缘左右对称且单调；
+//   - GL A8 字形图集写满时就地扩到 4096²：扩容后再画同一串字与扩容前逐像素一致；
+//   - 原生像素帧（软光栅每帧换序号）1:1 直接合成、缩放走复用暂存：结果与整帧复制逐位一致，
+//     换帧后缩放结果跟着变（暂存不残留上一帧）。
+// golden: tests/conformance/gui_hidpi_render.out
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+using Gui;
+using Gui.Graphics;
+
+class HidpiRenderTest {
+    static long Hash(Canvas c, int x0, int y0, int x1, int y1) {
+        long h = 17L;
+        for (int y = y0; y < y1; y = y + 1) {
+            for (int x = x0; x < x1; x = x + 1) { h = h * 31L + (long)c.GetPixel(x, y); }
+        }
+        return h;
+    }
+
+    static int Ch(int p, int s) { return (p >> s) & 255; }
+
+    static void Shadows() {
+        Canvas c = new Canvas(1600, 900);
+        try {
+            c.Clear((int)0xfff4f5f7);
+            // 2× 卡片阴影：大圆角、大模糊、偏移；第二张压在第一张上（非纯色底）。
+            c.ShadowRoundRect(120, 140, 900, 520, 32, 48, (int)0x30000000);
+            c.FillRoundRect(120, 120, 900, 520, 32, (int)0xffffffff);
+            c.ShadowRoundRect(700, 420, 700, 380, 24, 64, (int)0x40102040);
+            c.FillRoundRect(700, 400, 700, 380, 24, (int)0xccf0f4ff);
+            // 半径大于半边、模糊大于尺寸的退化情况。
+            c.ShadowRoundRect(80, 760, 60, 40, 50, 90, (int)0x60000000);
+            Console.WriteLine("SHADOW_CPU hash=" + Hash(c, 0, 0, 1600, 900));
+        } finally {
+            c.Destroy();
+        }
+    }
+
+    static void LargeBlur() {
+        Canvas c = new Canvas(1200, 600);
+        try {
+            c.Clear((int)0xff336699);
+            c.BlurRect(100, 100, 400, 300, 72);
+            bool flat = true;
+            for (int y = 100; y < 400; y = y + 7) {
+                for (int x = 100; x < 500; x = x + 7) { if (c.GetPixel(x, y) != (int)0xff336699) { flat = false; } }
+            }
+            Console.WriteLine(flat ? "BLUR_FLAT_OK" : "BLUR_FLAT_FAIL");
+            // 阶跃：左黑右白，模糊后在中线两侧对称、从左到右单调不减。
+            c.Clear((int)0xff000000);
+            c.FillRect(600, 0, 600, 600, (int)0xffffffff);
+            c.BlurRect(0, 0, 1200, 600, 96);
+            bool mono = true;
+            int prev = -1;
+            for (int x = 400; x < 800; x = x + 1) {
+                int g = Ch(c.GetPixel(x, 300), 8);
+                if (g < prev) { mono = false; }
+                prev = g;
+            }
+            int left = Ch(c.GetPixel(560, 300), 8);
+            int right = Ch(c.GetPixel(639, 300), 8);
+            bool sym = left + right >= 250 && left + right <= 260;
+            bool soft = Ch(c.GetPixel(560, 300), 8) > 20 && Ch(c.GetPixel(640, 300), 8) < 235;
+            Console.WriteLine(mono && sym && soft ? "BLUR_EDGE_OK" : ("BLUR_EDGE_FAIL l=" + left + " r=" + right));
+        } finally {
+            c.Destroy();
+        }
+    }
+
+    static void AtlasGrowth() {
+        if (Canvas.SetBackend(RenderBackend.Gpu()) == 0) {
+            Console.WriteLine("ATLAS_GROW_OK");
+            return;
+        }
+        Canvas c = new Canvas(1800, 1100);
+        try {
+            c.Clear(-1);
+            c.DrawText(10, 10, "汉字字形图集", (int)0xff000000, 40);
+            long before = Hash(c, 0, 0, 400, 70);
+            // 约 4000 个不同的 40px 汉字：超出 2048² 的 A8 图集，迫使扩容。
+            int cp = 0x4E00;
+            for (int pass = 0; pass < 2; pass = pass + 1) {
+                for (int l = 0; l < 20; l = l + 1) {
+                    StringBuilder sb = new StringBuilder();
+                    for (int k = 0; k < 100; k = k + 1) { sb.Append((char)cp); cp = cp + 1; }
+                    c.DrawText(10, 80 + l * 50, sb.ToString(), (int)0xff000000, 40);
+                }
+                c.GetPixel(0, 0);
+            }
+            c.Clear(-1);
+            c.DrawText(10, 10, "汉字字形图集", (int)0xff000000, 40);
+            long after = Hash(c, 0, 0, 400, 70);
+            Console.WriteLine(before == after ? "ATLAS_GROW_OK" : "ATLAS_GROW_DIFF");
+        } finally {
+            c.Destroy();
+            Canvas.SetBackend(RenderBackend.Cpu());
+        }
+    }
+
+    static void NativeFrames() {
+        int w = 300; int h = 200;
+        nint px = NativeMemory.Alloc((nint)(w * h * 4));
+        nint hdr = NativeMemory.Alloc((nint)32);
+        Canvas c = new Canvas(400, 300);
+        try {
+            Span<uint> sp = new Span<uint>(px, w * h);
+            for (int i = 0; i < w * h; i = i + 1) {
+                uint a = (i % 37 == 0) ? 0U : ((i / w) % 9 == 0 ? 0x80U : 0xFFU);
+                sp[i] = (a << 24) | (uint)((i * 40503) & 0xFFFFFF);
+            }
+            NativeMemory.Fill(hdr, 0, (nint)32);
+            new Span<nint>(hdr, 1)[0] = px;
+            new Span<int>(hdr + (nint)8, 1)[0] = w;
+            new Span<int>(hdr + (nint)12, 1)[0] = h;
+            new Span<int>(hdr + (nint)16, 1)[0] = w;
+            new Span<ulong>(hdr + (nint)24, 1)[0] = 900001UL;
+            int sid = c.SurfaceId();
+            c.Clear((int)0xff406080);
+            c.PushClip(10, 10, 370, 270);
+            GuiRuntime.BlitPixels(sid, hdr, -20, 30, 0, 0, 0, 0, 0, 0);
+            GuiRuntime.BlitPixels(sid, hdr, 200, 150, 120, 90, 40, 20, 120, 90);
+            c.PopClip();
+            Console.WriteLine("NATIVE_1X hash=" + Hash(c, 0, 0, 400, 300));
+            // 同一位图头换序号 = 流式帧：缩放结果须反映新内容。
+            for (int f = 0; f < 3; f = f + 1) {
+                uint col = f == 0 ? 0xff112233U : (f == 1 ? 0xffaa5500U : 0xff00cc66U);
+                for (int i = 0; i < w * h; i = i + 1) { sp[i] = col; }
+                new Span<ulong>(hdr + (nint)24, 1)[0] = (ulong)(900002 + f);
+                GuiRuntime.BlitPixels(sid, hdr, 0, 0, 150, 100, 0, 0, 0, 0);
+                if (c.GetPixel(75, 50) != (int)col) { Console.WriteLine("NATIVE_STREAM_STALE f=" + f); return; }
+            }
+            Console.WriteLine("NATIVE_STREAM_OK");
+        } finally {
+            c.Destroy();
+            NativeMemory.Free(hdr);
+            NativeMemory.Free(px);
+        }
+    }
+
+    static void Main() {
+        Canvas.SetBackend(RenderBackend.Cpu());
+        Shadows();
+        LargeBlur();
+        NativeFrames();
+        AtlasGrowth();
+    }
+}

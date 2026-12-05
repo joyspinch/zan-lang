@@ -172,11 +172,19 @@ public class CpuGuiBackend : IGuiBackend {
         uint sr = (src >> 16) & 255U;
         uint sg = (src >> 8) & 255U;
         uint sb = src & 255U;
+        // 常量色叠在大片同色底上（阴影内部、半透明面板压背景）是常态：记住上一个
+        // 目标像素的结果，同值直接复用（逐位相同，只省重复运算）。
+        uint lastD = pixels[offset] ^ 1U;
+        uint lastOut = 0U;
         for (int i = 0; i < count; i = i + 1) {
             uint d = pixels[offset + i];
-            pixels[offset + i] = (d >> 24) == 255U
-                ? GuiColorOps.BlendOverOpaqueFast(d, sr, sg, sb, sa)
-                : GuiColorOps.BlendOver(d, src);
+            if (d != lastD) {
+                lastD = d;
+                lastOut = (d >> 24) == 255U
+                    ? GuiColorOps.BlendOverOpaqueFast(d, sr, sg, sb, sa)
+                    : GuiColorOps.BlendOver(d, src);
+            }
+            pixels[offset + i] = lastOut;
         }
     }
 
@@ -777,6 +785,12 @@ public class CpuGuiBackend : IGuiBackend {
         }
     }
 
+    private static uint ShadowMidColor(int px, double cx, double ex, double qy, double rd, double half, double inv,
+                                       uint color, uint sa, uint rgb) {
+        double qx = Math.Abs((double)px + 0.5 - cx) - ex;
+        return CpuGuiBackend.ShadowEvalColor((qx > qy ? qx : qy) - rd, half, inv, color, sa, rgb);
+    }
+
     public void ShadowRound(GuiSurface surface, int x, int y, int w, int h, int radius, int blur, uint color) {
         if (surface == null || !surface.IsValid() || w <= 0 || h <= 0) { return; }
         if (blur <= 0) { this.FillRound(surface, x, y, w, h, radius, GuiColorOps.CornersAll, color); return; }
@@ -823,12 +837,29 @@ public class CpuGuiBackend : IGuiBackend {
             this.ShadowFillLrBand(surface, lx0, lx1, my0, my1, cx, ex, rd, half, inv, color, sa, rgb);
             this.ShadowFillLrBand(surface, rx0, rx1, my0, my1, cx, ex, rd, half, inv, color, sa, rgb);
             if (mx1 > mx0) {
+                // 阴影内部（距边超过半个模糊宽度）颜色恒为 color：按整段常量混合，只有靠近左右
+                // 边的模糊带逐像素求值。高 DPI 下卡片面积按平方增长，这里是阴影的主要开销。
+                double lim = ex + rd - half;
                 for (int py = my0; py < my1; py = py + 1) {
                     double qy = Math.Abs((double)py + 0.5 - cy) - ey;
                     int row = py * surface.Stride;
-                    for (int px = mx0; px < mx1; px = px + 1) {
-                        double qx = Math.Abs((double)px + 0.5 - cx) - ex;
-                        uint sc = CpuGuiBackend.ShadowEvalColor((qx > qy ? qx : qy) - rd, half, inv, color, sa, rgb);
+                    int s0 = mx1;
+                    int s1 = mx0 - 1;
+                    if (lim >= 0.0 && CpuGuiBackend.ShadowEvalColor(qy - rd, half, inv, color, sa, rgb) == color) {
+                        s0 = GuiColorOps.ClampInt((int)Math.Ceiling(cx - lim - 0.5), mx0, mx1);
+                        s1 = GuiColorOps.ClampInt((int)Math.Floor(cx + lim - 0.5), mx0 - 1, mx1 - 1);
+                        // 端点按逐像素公式复核（颜色随 |dx| 单调），保证与逐像素求值逐位一致。
+                        while (s0 <= s1 && CpuGuiBackend.ShadowMidColor(s0, cx, ex, qy, rd, half, inv, color, sa, rgb) != color) { s0 = s0 + 1; }
+                        while (s1 >= s0 && CpuGuiBackend.ShadowMidColor(s1, cx, ex, qy, rd, half, inv, color, sa, rgb) != color) { s1 = s1 - 1; }
+                    }
+                    if (s0 > s1) { s0 = mx1; s1 = mx1 - 1; }
+                    for (int px = mx0; px < s0; px = px + 1) {
+                        uint sc = CpuGuiBackend.ShadowMidColor(px, cx, ex, qy, rd, half, inv, color, sa, rgb);
+                        if (sc != 0U) { surface.Pixels[row + px] = GuiColorOps.BlendOver(surface.Pixels[row + px], sc); }
+                    }
+                    if (s1 >= s0) { CpuGuiBackend.BlendRunConst(surface.Pixels, row + s0, s1 - s0 + 1, color); }
+                    for (int px = (s1 >= s0 ? s1 + 1 : mx1); px < mx1; px = px + 1) {
+                        uint sc = CpuGuiBackend.ShadowMidColor(px, cx, ex, qy, rd, half, inv, color, sa, rgb);
                         if (sc != 0U) { surface.Pixels[row + px] = GuiColorOps.BlendOver(surface.Pixels[row + px], sc); }
                     }
                 }
@@ -1519,6 +1550,113 @@ public class CpuGuiBackend : IGuiBackend {
     }
 
     public static int BlurPartialMisses;
+    private const int DownsampleBlurRadius = 48;
+    private uint[] blurSmallA = new uint[0];
+    private uint[] blurSmallB = new uint[0];
+    private int[] blurUpI0 = new int[0];
+    private int[] blurUpI1 = new int[0];
+    private int[] blurUpFx = new int[0];
+    private uint[] blurUpRow = new uint[0];
+
+    // buf（rw×rh）原地替换为模糊结果：f×f 块平均缩小 → 小图上三遍盒式模糊（半径 rs）→ 双线性放大。
+    private void BlurDownsampled(uint[] buf, int rw, int rh, int rs, int f) {
+        int sw = (rw + f - 1) / f;
+        int sh = (rh + f - 1) / f;
+        int n = sw * sh;
+        if (this.blurSmallA.Length < n) { this.blurSmallA = new uint[n]; this.blurSmallB = new uint[n]; }
+        uint[] sa = this.blurSmallA;
+        uint[] sb = this.blurSmallB;
+        // 缩小：两通道一字打包求和（AG、RB 各占 16 位车道，f² ≤ 64 时 255·64 不溢出）。
+        int shift = f == 8 ? 6 : (f == 4 ? 4 : 2);
+        uint fullCnt = (uint)(f * f);
+        uint roundFull = (fullCnt >> 1) * 0x00010001U;
+        for (int j = 0; j < sh; j = j + 1) {
+            int yy0 = j * f;
+            int yy1 = yy0 + f < rh ? yy0 + f : rh;
+            for (int i = 0; i < sw; i = i + 1) {
+                int xx0 = i * f;
+                int xx1 = xx0 + f < rw ? xx0 + f : rw;
+                uint sumAg = 0U; uint sumRb = 0U;
+                for (int yy = yy0; yy < yy1; yy = yy + 1) {
+                    int row = yy * rw;
+                    for (int xx = xx0; xx < xx1; xx = xx + 1) {
+                        uint px = buf[row + xx];
+                        sumAg = sumAg + ((px >> 8) & 0x00FF00FFU);
+                        sumRb = sumRb + (px & 0x00FF00FFU);
+                    }
+                }
+                uint cnt = (uint)((yy1 - yy0) * (xx1 - xx0));
+                if (cnt == fullCnt) {
+                    sa[j * sw + i] = ((((sumAg + roundFull) >> shift) & 0x00FF00FFU) << 8) | (((sumRb + roundFull) >> shift) & 0x00FF00FFU);
+                } else {
+                    uint hc = cnt >> 1;
+                    uint ta = ((sumAg >> 16) + hc) / cnt; uint tg = ((sumAg & 0xFFFFU) + hc) / cnt;
+                    uint tr = ((sumRb >> 16) + hc) / cnt; uint tb = ((sumRb & 0xFFFFU) + hc) / cnt;
+                    sa[j * sw + i] = (ta << 24) | (tr << 16) | (tg << 8) | tb;
+                }
+            }
+        }
+        if (this.blurColAScratch.Length < sw) {
+            this.blurColAScratch = new int[sw]; this.blurColRScratch = new int[sw];
+            this.blurColGScratch = new int[sw]; this.blurColBScratch = new int[sw];
+        }
+        for (int pass = 0; pass < 3; pass = pass + 1) {
+            CpuGuiBackend.BoxBlurHorizontal(sa, sb, sw, sh, rs);
+            CpuGuiBackend.BoxBlurVertical(sb, sa, sw, sh, rs, this.blurColAScratch, this.blurColRScratch,
+                                          this.blurColGScratch, this.blurColBScratch);
+        }
+        // 放大（可分离双线性，打包车道）：小图像素 i 的中心在原图 (i + 0.5)·f − 0.5，8 位权重。
+        // 每个输出行先在小图分辨率上竖直插值成一行（同一 (j0, fy) 复用），再逐像素两点水平插值。
+        if (this.blurUpI0.Length < rw) {
+            this.blurUpI0 = new int[rw]; this.blurUpI1 = new int[rw]; this.blurUpFx = new int[rw];
+        }
+        if (this.blurUpRow.Length < sw) { this.blurUpRow = new uint[sw]; }
+        int twoF = 2 * f;
+        for (int x = 0; x < rw; x = x + 1) {
+            int pxq = ((2 * x + 1 - f) * 256) / twoF;
+            if (pxq < 0) { pxq = 0; }
+            int i0 = pxq >> 8;
+            int fx = pxq & 255;
+            if (i0 >= sw - 1) { i0 = sw - 1; fx = 0; }
+            this.blurUpI0[x] = i0;
+            this.blurUpI1[x] = i0 + 1 < sw ? i0 + 1 : i0;
+            this.blurUpFx[x] = fx;
+        }
+        int[] ui0 = this.blurUpI0; int[] ui1 = this.blurUpI1; int[] ufx = this.blurUpFx;
+        uint[] vrow = this.blurUpRow;
+        int lastKey = -1;
+        for (int y = 0; y < rh; y = y + 1) {
+            int pyq = ((2 * y + 1 - f) * 256) / twoF;
+            if (pyq < 0) { pyq = 0; }
+            int j0 = pyq >> 8;
+            int fy = pyq & 255;
+            if (j0 >= sh - 1) { j0 = sh - 1; fy = 0; }
+            int key = j0 * 256 + fy;
+            if (key != lastKey) {
+                lastKey = key;
+                int j1 = j0 + 1 < sh ? j0 + 1 : j0;
+                int r0 = j0 * sw;
+                int r1 = j1 * sw;
+                uint wy1 = (uint)fy;
+                uint wy0 = 256U - wy1;
+                for (int i = 0; i < sw; i = i + 1) {
+                    uint c0 = sa[r0 + i]; uint c1 = sa[r1 + i];
+                    uint ag = ((((c0 >> 8) & 0x00FF00FFU) * wy0 + ((c1 >> 8) & 0x00FF00FFU) * wy1 + 0x00800080U) >> 8) & 0x00FF00FFU;
+                    uint rb = (((c0 & 0x00FF00FFU) * wy0 + (c1 & 0x00FF00FFU) * wy1 + 0x00800080U) >> 8) & 0x00FF00FFU;
+                    vrow[i] = (ag << 8) | rb;
+                }
+            }
+            int outRow = y * rw;
+            for (int x = 0; x < rw; x = x + 1) {
+                uint c0 = vrow[ui0[x]]; uint c1 = vrow[ui1[x]];
+                uint wx1 = (uint)ufx[x];
+                uint wx0 = 256U - wx1;
+                uint ag = ((((c0 >> 8) & 0x00FF00FFU) * wx0 + ((c1 >> 8) & 0x00FF00FFU) * wx1 + 0x00800080U) >> 8) & 0x00FF00FFU;
+                uint rb = (((c0 & 0x00FF00FFU) * wx0 + (c1 & 0x00FF00FFU) * wx1 + 0x00800080U) >> 8) & 0x00FF00FFU;
+                buf[outRow + x] = (ag << 8) | rb;
+            }
+        }
+    }
 
     public void Blur(
         GuiSurface surface, int x, int y, int w, int h, int radius, int slot, int dirty, int cornerRadius, int cornerMask
@@ -1530,7 +1668,12 @@ public class CpuGuiBackend : IGuiBackend {
         int y1 = GuiColorOps.ClampInt(y + h, 0, surface.Height);
         int rw = x1 - x0; int rh = y1 - y0;
         if (rw <= 0 || rh <= 0 || !surface.ClipHits(x0, y0, x1, y1)) { return; }
-        int r = radius > CpuGuiBackend.MaxBlurRadius ? CpuGuiBackend.MaxBlurRadius : radius;
+        // 大半径（高 DPI 下的背景/毛玻璃，半径随缩放翻倍）按 1/f 分辨率模糊再双线性放大：
+        // 工作量降到 1/f²，且不再被 MaxBlurRadius 截断（2× 下的 72px 毛玻璃原先被截成 64）。
+        // 1× 常用半径（< 48）走原整分辨率路径，结果逐位不变。
+        int factor = radius >= 160 ? 8 : (radius >= CpuGuiBackend.DownsampleBlurRadius ? 4 : 1);
+        int r = factor > 1 ? (radius + factor / 2) / factor : radius;
+        if (r > CpuGuiBackend.MaxBlurRadius) { r = CpuGuiBackend.MaxBlurRadius; }
         surface.MarkDirty(x0, y0, x1, y1);
 
         bool useCache = slot >= 0 && slot < CpuGuiBackend.MaxBlurSlots;
@@ -1543,7 +1686,7 @@ public class CpuGuiBackend : IGuiBackend {
             else { cacheEntry = new GuiBlurCacheSlot(); this.blurCache[slot] = cacheEntry; }
             bool geomOk = cacheEntry.Valid && cacheEntry.SurfaceId == surface.Id &&
                           cacheEntry.X0 == x0 && cacheEntry.Y0 == y0 && cacheEntry.Width == rw &&
-                          cacheEntry.Height == rh && cacheEntry.Radius == r &&
+                          cacheEntry.Height == rh && cacheEntry.Radius == r * 16 + factor &&
                           cacheEntry.CornerRadius == cornerRadius && cacheEntry.CornerMask == cornerMask &&
                           cacheEntry.Pixels.Length >= rw * rh;
             if (geomOk && dirty != 0) { srcHash = CpuGuiBackend.HashBlurSource(surface, x0, y0, rw, rh); }
@@ -1573,11 +1716,15 @@ public class CpuGuiBackend : IGuiBackend {
         uint[] bufB = this.blurBufBScratch;
         CpuGuiBackend.CopyRows(surface.Pixels, y0 * surface.Stride + x0, surface.Stride, bufA, 0, rw, rw, rh);
 
-        int[] colA = this.blurColAScratch; int[] colR = this.blurColRScratch;
-        int[] colG = this.blurColGScratch; int[] colB = this.blurColBScratch;
-        for (int pass = 0; pass < 3; pass = pass + 1) {
-            CpuGuiBackend.BoxBlurHorizontal(bufA, bufB, rw, rh, r);
-            CpuGuiBackend.BoxBlurVertical(bufB, bufA, rw, rh, r, colA, colR, colG, colB);
+        if (factor > 1) {
+            this.BlurDownsampled(bufA, rw, rh, r, factor);
+        } else {
+            int[] colA = this.blurColAScratch; int[] colR = this.blurColRScratch;
+            int[] colG = this.blurColGScratch; int[] colB = this.blurColBScratch;
+            for (int pass = 0; pass < 3; pass = pass + 1) {
+                CpuGuiBackend.BoxBlurHorizontal(bufA, bufB, rw, rh, r);
+                CpuGuiBackend.BoxBlurVertical(bufB, bufA, rw, rh, r, colA, colR, colG, colB);
+            }
         }
 
         CpuGuiBackend.WriteBlurredRegion(surface, bufA, x0, y0, rw, rh, cornerRadius, cornerMask);
@@ -1585,7 +1732,7 @@ public class CpuGuiBackend : IGuiBackend {
             if (covers) {
                 cacheEntry.Pixels = bufA; cacheEntry.SurfaceId = surface.Id;
                 cacheEntry.X0 = x0; cacheEntry.Y0 = y0; cacheEntry.Width = rw; cacheEntry.Height = rh;
-                cacheEntry.Radius = r; cacheEntry.CornerRadius = cornerRadius; cacheEntry.CornerMask = cornerMask;
+                cacheEntry.Radius = r * 16 + factor; cacheEntry.CornerRadius = cornerRadius; cacheEntry.CornerMask = cornerMask;
                 cacheEntry.SourceHash = srcHash; cacheEntry.Valid = true;
             } else {
                 cacheEntry.Valid = false;
@@ -1767,6 +1914,64 @@ public class CpuGuiBackend : IGuiBackend {
 
     public void BlitPixelsNearest(GuiSurface surface, GuiBitmap bitmap, int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh) {
         this.BlitPixelsFiltered(surface, bitmap, dx, dy, dw, dh, sx, sy, sw, sh, false, 0xFFFFFFFFU);
+    }
+
+    // 原生像素（{ptr, w, h, stride}，如软光栅帧）不缩放直接合成到表面：不复制整帧、不分配，
+    // 只读落在裁剪区内的源像素。与 BlitPixels 的 1:1 路径逐位一致；需要缩放时返回 false 由调用方走副本。
+    public bool BlitNativePixels(
+        GuiSurface s, nint pixelsPtr, int width, int height, int stridePx,
+        int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh
+    ) {
+        if (s == null || !s.IsValid() || pixelsPtr == (nint)0 || width <= 0 || height <= 0 || stridePx < width) { return false; }
+        int isx = sw <= 0 ? 0 : sx; int isy = sh <= 0 ? 0 : sy;
+        int isw = sw <= 0 ? width : sw; int ish = sh <= 0 ? height : sh;
+        int idw = dw <= 0 ? isw : dw; int idh = dh <= 0 ? ish : dh;
+        if (idw != isw || idh != ish) { return false; }
+        int x0 = dx > s.ClipX0 ? dx : s.ClipX0;
+        int y0 = dy > s.ClipY0 ? dy : s.ClipY0;
+        long ex = (long)dx + (long)idw; long ey = (long)dy + (long)idh;
+        int x1 = ex < (long)s.ClipX1 ? (int)ex : s.ClipX1;
+        int y1 = ey < (long)s.ClipY1 ? (int)ey : s.ClipY1;
+        if (idw <= 0 || idh <= 0 || x1 <= x0 || y1 <= y0) { return true; }
+        s.MarkDirty(x0, y0, x1, y1);
+        // 源列须落在 [0, width)：px ∈ [dx - isx, dx - isx + width)。
+        long cx0 = (long)dx - (long)isx; long cx1 = cx0 + (long)width;
+        int ax0 = (long)x0 > cx0 ? x0 : (int)cx0;
+        int ax1 = (long)x1 < cx1 ? x1 : (int)cx1;
+        if (ax1 <= ax0) { return true; }
+        long spanPx = (long)(height - 1) * (long)stridePx + (long)width;
+        Span<uint> src = new Span<uint>(pixelsPtr, (int)spanPx);
+        uint[] dpx = s.Pixels;
+        nint dBase = (nint)dpx;
+        for (int py = y0; py < y1; py = py + 1) {
+            int srcY = isy + (py - dy);
+            if (srcY < 0 || srcY >= height) { continue; }
+            int sBase = srcY * stridePx + isx - dx;
+            int dRow = py * s.Stride;
+            // 不透明连续段整段 memcpy（软光栅帧几乎全不透明），其余逐像素 over。
+            int run = -1;
+            for (int px = ax0; px < ax1; px = px + 1) {
+                uint sp = src[sBase + px];
+                uint sa = sp >> 24;
+                if (sa == 255U) {
+                    if (run < 0) { run = px; }
+                    continue;
+                }
+                if (run >= 0) {
+                    if (px - run >= 16) {
+                        NativeMemory.Copy(dBase + (nint)((long)(dRow + run) * 4L), pixelsPtr + (nint)((long)(sBase + run) * 4L), (px - run) * 4);
+                    } else {
+                        for (int k = run; k < px; k = k + 1) { dpx[dRow + k] = src[sBase + k]; }
+                    }
+                    run = -1;
+                }
+                if (sa != 0U) { dpx[dRow + px] = GuiColorOps.BlendOver(dpx[dRow + px], sp); }
+            }
+            if (run >= 0) {
+                NativeMemory.Copy(dBase + (nint)((long)(dRow + run) * 4L), pixelsPtr + (nint)((long)(sBase + run) * 4L), (ax1 - run) * 4);
+            }
+        }
+        return true;
     }
 
     private static void WriteBlitPixel(GuiSurface s, int idx, uint sp, uint tint) {

@@ -4378,6 +4378,18 @@ add_test(NAME conformance_gui_vector_draw
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 set_tests_properties(conformance_gui_vector_draw PROPERTIES
     TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+# 高 DPI 渲染热点回归：阴影内部常量段/常量色混合复用与逐像素求值逐位一致；大半径模糊降采样
+# 后纯色区保值、阶跃边缘对称单调；GL A8 字形图集写满就地扩到 4096² 后字形不变。
+add_test(NAME conformance_gui_hidpi_render
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=$<TARGET_FILE:zanc>
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/hidpi_render_test.zan
+    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_hidpi_render.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_hidpi_render${_exe_ext}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+set_tests_properties(conformance_gui_hidpi_render PROPERTIES
+    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
 # 标记 p/h1–h6（Typography）正文在 items：须经 AddDocumentText 接上，
 # 否则标题/段落整段空白；label/button 正文不得重复。

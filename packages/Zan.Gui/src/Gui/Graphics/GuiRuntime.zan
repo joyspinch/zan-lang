@@ -303,6 +303,47 @@ public static class GuiRuntime {
     private static Dictionary<ulong, GuiNativeBitmapEntry> nativeBitmapCache = null;
     private static long nativeBitmapCacheBytes = 0L;
 
+    // 流式位图（同一位图头每次换序号，如软光栅逐帧输出）只在本次调用里用一次：复用一块暂存副本，
+    // 不逐帧分配整帧、也不把每一帧塞进副本缓存（否则缓存被帧挤爆，真正的静态图被一起清掉）。
+    private static Dictionary<long, ulong> nativeHeaderSerials = null;
+    private static GuiBitmap streamBitmap = null;
+    private static uint streamSerial = 0x80000000U;
+
+    private static GuiBitmap TransientNativeBitmapLocked(nint bitmapPtr, nint pixelsPtr, int width, int height, int stridePx, ulong serial,
+                                                         int sx, int sy, int sw, int sh) {
+        if (GuiRuntime.nativeHeaderSerials == null) { GuiRuntime.nativeHeaderSerials = new Dictionary<long, ulong>(); }
+        long key = (long)bitmapPtr;
+        ulong prev = 0UL;
+        bool seen = GuiRuntime.nativeHeaderSerials.TryGetValue(key, out prev);
+        bool streaming = serial == 0UL || (seen && prev != serial)
+            || (long)width * (long)height * 4L > GuiRuntime.MaxNativeBitmapCacheBytes / 4L;
+        if (!seen && GuiRuntime.nativeHeaderSerials.Count >= 1024) { GuiRuntime.nativeHeaderSerials.Clear(); }
+        GuiRuntime.nativeHeaderSerials[key] = serial;
+        if (!streaming) { return GuiRuntime.CachedNativeBitmapLocked(bitmapPtr, pixelsPtr, width, height, stridePx, serial); }
+        GuiBitmap bmp = GuiRuntime.streamBitmap;
+        if (bmp == null || bmp.Width != width || bmp.Height != height) {
+            bmp = new GuiBitmap(width, height);
+            if (!bmp.IsValid()) { return null; }
+            GuiRuntime.streamBitmap = bmp;
+        }
+        // 只复制本次要采样的源矩形（缩放核心只在该矩形内取样/夹取），矩形外的旧内容不会被读到。
+        int rx0 = 0; int ry0 = 0; int rx1 = width; int ry1 = height;
+        if (sw > 0) { rx0 = sx < 0 ? 0 : sx; long e = (long)sx + (long)sw; rx1 = e < (long)width ? (int)e : width; }
+        if (sh > 0) { ry0 = sy < 0 ? 0 : sy; long e = (long)sy + (long)sh; ry1 = e < (long)height ? (int)e : height; }
+        nint dBase = (nint)bmp.Pixels;
+        if (rx1 > rx0) {
+            for (int y = ry0; y < ry1; y = y + 1) {
+                NativeMemory.Copy(dBase + (nint)(((long)y * (long)width + (long)rx0) * 4L),
+                                  pixelsPtr + (nint)(((long)y * (long)stridePx + (long)rx0) * 4L), (rx1 - rx0) * 4);
+            }
+        }
+        // 像素每次都变：序号逐次递增，GPU 纹理缓存按（指针, 序号）失效；不可缓存缩放结果。
+        GuiRuntime.streamSerial = GuiRuntime.streamSerial == 0xFFFFFFFFU ? 0x80000000U : GuiRuntime.streamSerial + 1U;
+        bmp.Serial = GuiRuntime.streamSerial;
+        bmp.ScaleCacheable = false;
+        return bmp;
+    }
+
     private static GuiBitmap CachedNativeBitmapLocked(nint bitmapPtr, nint pixelsPtr, int width, int height, int stridePx, ulong serial) {
         if (serial == 0UL) { return GuiRuntime.ReadNativeBitmap(bitmapPtr); }
         if (GuiRuntime.nativeBitmapCache == null) { GuiRuntime.nativeBitmapCache = new Dictionary<ulong, GuiNativeBitmapEntry>(); }
@@ -1164,7 +1205,7 @@ public static class GuiRuntime {
             if (hostInst.TryBlitNativePixels(surfaceId, pixelsPtr, width, height, stridePx, serial, dx, dy, dw, dh, sx, sy, sw, sh)) {
                 return;
             }
-            GuiBitmap bmp = GuiRuntime.CachedNativeBitmapLocked(bitmapPtr, pixelsPtr, width, height, stridePx, serial);
+            GuiBitmap bmp = GuiRuntime.TransientNativeBitmapLocked(bitmapPtr, pixelsPtr, width, height, stridePx, serial, sx, sy, sw, sh);
             if (bmp != null) {
                 hostInst.BlitPixels(surfaceId, bmp, dx, dy, dw, dh, sx, sy, sw, sh);
             }
@@ -1189,7 +1230,7 @@ public static class GuiRuntime {
             if (hostInst.TryBlitNativePixelsBatch(surfaceId, pixelsPtr, width, height, stridePx, serial, quadsPtr, count)) {
                 return;
             }
-            GuiBitmap bmp = GuiRuntime.CachedNativeBitmapLocked(bitmapPtr, pixelsPtr, width, height, stridePx, serial);
+            GuiBitmap bmp = GuiRuntime.TransientNativeBitmapLocked(bitmapPtr, pixelsPtr, width, height, stridePx, serial, 0, 0, 0, 0);
             if (bmp == null) { return; }
             int floatCount = count * 10;
             float[] quads = new float[floatCount];
