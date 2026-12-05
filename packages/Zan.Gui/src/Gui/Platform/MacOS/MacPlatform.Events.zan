@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using Gui;
 using Gui.Backend;
@@ -13,13 +14,33 @@ namespace Gui.Platform.MacOS;
 
 // macOS Cocoa 事件泵、键码映射、光标/剪贴板/系统深色主题与宿主能力实现。
 public partial class MacPlatform {
+    // 跨平台修饰键编码（与 Win32/X11 一致）：bit0=Ctrl、bit1=Shift、bit2=Alt。
+    // Command 并入 Ctrl 位，使 Cmd+C/V/X/Z/A/S 走与 Windows Ctrl 快捷键相同的逻辑。
     private static int MapMacMods(long flags) {
         int m = 0;
-        if ((flags & (1L << 17)) != 0L) { m = m | 1; } // Shift
-        if ((flags & (1L << 18)) != 0L) { m = m | 2; } // Control
+        if ((flags & ((1L << 18) | (1L << 20))) != 0L) { m = m | 1; } // Control / Command
+        if ((flags & (1L << 17)) != 0L) { m = m | 2; } // Shift
         if ((flags & (1L << 19)) != 0L) { m = m | 4; } // Option/Alt
-        if ((flags & (1L << 20)) != 0L) { m = m | 8; } // Command/Meta
         return m;
+    }
+
+    // 触控板精细增量按 12 倍、滚轮行增量按 120 倍折算为 WHEEL_DELTA 单位；慢速手势至少 ±3，避免取整为 0。
+    private static int ScrollDelta(double d, bool precise) {
+        if (d == 0.0) { return 0; }
+        double scaled = precise ? d * 12.0 : d * 120.0;
+        int delta = (int)(scaled >= 0.0 ? scaled + 0.5 : scaled - 0.5);
+        if (delta == 0) { delta = d > 0.0 ? 3 : -3; }
+        return delta;
+    }
+
+    // Ctrl/Cmd 组合键的控制码（Ctrl+A..Z => 1..26，Ctrl+/ => 31），与 Win32 WM_CHAR 一致。
+    private static int ControlCharCode(string ci) {
+        if (ci.Length != 1) { return 0; }
+        int u = (int)ci[0];
+        if (u >= 97 && u <= 122) { return u - 96; }
+        if (u >= 65 && u <= 90) { return u - 64; }
+        if (u == 47) { return 31; }
+        return 0;
     }
 
     private static int MapMacKeyCode(int kc) {
@@ -101,11 +122,11 @@ public partial class MacPlatform {
             bool zoomed = NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, rec.NsWindow, selIsZoomed) != 0;
             if (rec.Visible && !vis) {
                 rec.Visible = false;
-                MacPlatform.eventQueue.Add(new MacEventEntry(6, 0, 0, 0, 0, 0, 0, rec.NsWindow));
+                MacPlatform.eventQueue.Add(new MacEventEntry(8, 0, 0, 0, 0, 0, 0, rec.NsWindow));
             }
             if (key != rec.Focused) {
                 rec.Focused = key;
-                MacPlatform.eventQueue.Add(new MacEventEntry(key ? 12 : 13, 0, 0, 0, 0, 0, 0, rec.NsWindow));
+                if (!key) { MacPlatform.eventQueue.Add(new MacEventEntry(9, 0, 0, 0, 0, 0, 0, rec.NsWindow)); }
             }
             rec.Maximized = zoomed;
             if (rec.ContentView != (nint)0) {
@@ -119,7 +140,7 @@ public partial class MacPlatform {
                     if (nw > 0 && nh > 0 && (nw != rec.Width || nh != rec.Height)) {
                         rec.Width = nw;
                         rec.Height = nh;
-                        MacPlatform.eventQueue.Add(new MacEventEntry(5, nw, nh, 0, 0, 0, 0, rec.NsWindow));
+                        MacPlatform.eventQueue.Add(new MacEventEntry(7, nw, nh, 0, 0, 0, 0, rec.NsWindow));
                     }
                 }
             }
@@ -140,7 +161,10 @@ public partial class MacPlatform {
         nint selMods = MacPlatform.MacSel("modifierFlags");
         nint selKeyCode = MacPlatform.MacSel("keyCode");
         nint selChars = MacPlatform.MacSel("characters");
-        nint selCgEvent = MacPlatform.MacSel("CGEvent");
+        nint selCharsIgn = MacPlatform.MacSel("charactersIgnoringModifiers");
+        nint selScrollDy = MacPlatform.MacSel("scrollingDeltaY");
+        nint selScrollDx = MacPlatform.MacSel("scrollingDeltaX");
+        nint selPrecise = MacPlatform.MacSel("hasPreciseScrollingDeltas");
         nint selDistantPast = MacPlatform.MacSel("distantPast");
 
         while (true) {
@@ -165,7 +189,7 @@ public partial class MacPlatform {
             }
 
             if (evType == 1L || evType == 3L || evType == 25L) {
-                int btn = evType == 1L ? 1 : (evType == 3L ? 2 : 3);
+                int btn = evType == 1L ? 0 : (evType == 3L ? 1 : 2);
                 if (evType == 1L && rec != null && rec.ChromeHitTest != null) {
                     int hit = rec.ChromeHitTest(win, px, py);
                     if (hit == WindowHitRegion.Caption) {
@@ -176,7 +200,7 @@ public partial class MacPlatform {
                 }
                 MacPlatform.eventQueue.Add(new MacEventEntry(2, px, py, btn, 0, mods, 0, win));
             } else if (evType == 2L || evType == 4L || evType == 26L) {
-                int btn = evType == 2L ? 1 : (evType == 4L ? 2 : 3);
+                int btn = evType == 2L ? 0 : (evType == 4L ? 1 : 2);
                 MacPlatform.eventQueue.Add(new MacEventEntry(3, px, py, btn, 0, mods, 0, win));
             } else if (evType == 5L || evType == 6L || evType == 7L || evType == 27L) {
                 if (MacPlatform.pointerLockWin != (nint)0 && MacPlatform.fnCgGetLastMouseDelta != (nint)0 && MacPlatform.scratchRectBuf != (nint)0) {
@@ -186,31 +210,48 @@ public partial class MacPlatform {
                 }
                 MacPlatform.eventQueue.Add(new MacEventEntry(1, px, py, 0, 0, mods, 0, win));
             } else if (evType == 22L) {
-                int delta = 0;
-                nint cgEv = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, evObj, selCgEvent);
-                if (cgEv != (nint)0 && MacPlatform.fnCgEventGetIntegerValueField != (nint)0) {
-                    long dy = NativeMemory.InvokeWithCC<long>("c", MacPlatform.fnCgEventGetIntegerValueField, cgEv, 11);
-                    delta = (int)dy * 120;
+                // 共享 ABI：kind 13，增量放 keycode 字段；横向滚动带 Shift 位（与 Win32/X11 约定一致）。
+                bool precise = (NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, evObj, selPrecise) & 255) != 0;
+                int dy = MacPlatform.ScrollDelta(NativeMemory.InvokeWithCC<double>("c", MacPlatform.fnObjcMsgSend, evObj, selScrollDy), precise);
+                int dx = MacPlatform.ScrollDelta(NativeMemory.InvokeWithCC<double>("c", MacPlatform.fnObjcMsgSend, evObj, selScrollDx), precise);
+                if (dy != 0) {
+                    MacPlatform.eventQueue.Add(new MacEventEntry(13, px, py, 0, dy, mods, 0, win));
                 }
-                if (delta != 0) {
-                    MacPlatform.eventQueue.Add(new MacEventEntry(4, px, py, delta, 0, mods, 0, win));
+                if (dx != 0) {
+                    MacPlatform.eventQueue.Add(new MacEventEntry(13, px, py, 0, dx, mods | 2, 0, win));
                 }
             } else if (evType == 10L) {
                 int rawKc = NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, evObj, selKeyCode);
                 int vk = MacPlatform.MapMacKeyCode(rawKc);
-                MacPlatform.eventQueue.Add(new MacEventEntry(7, 0, 0, 0, vk, mods, 0, win));
-                nint charsObj = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, evObj, selChars);
-                string chars = MacPlatform.ReadNsString(charsObj);
-                if (chars.Length > 0 && (mods & 10) == 0) {
-                    int ch = (int)chars[0];
-                    if (ch >= 32 && ch != 127) {
-                        MacPlatform.eventQueue.Add(new MacEventEntry(9, 0, 0, 0, ch, mods, 0, win));
+                MacPlatform.eventQueue.Add(new MacEventEntry(4, 0, 0, 0, vk, mods, 0, win));
+                if ((mods & 1) != 0) {
+                    nint ciObj = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, evObj, selCharsIgn);
+                    int code = MacPlatform.ControlCharCode(MacPlatform.ReadNsString(ciObj));
+                    if (code != 0) { MacPlatform.eventQueue.Add(new MacEventEntry(6, 0, 0, 0, code, mods, 0, win)); }
+                } else if (vk == 8 || vk == 9 || vk == 13) {
+                    // Backspace/Tab/Enter 与 Win32 一样也以字符事件送达（Cocoa 的 Backspace 报 0x7F）。
+                    MacPlatform.eventQueue.Add(new MacEventEntry(6, 0, 0, 0, vk, mods, 0, win));
+                } else {
+                    nint charsObj = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, evObj, selChars);
+                    string chars = MacPlatform.ReadNsString(charsObj);
+                    // NSString 经 UTF8String 读出的是 UTF-8 字节串，逐码点解码后再以码点送达（与 Gui.Text.CharStr 约定一致）。
+                    int ci = 0;
+                    while (ci < chars.Length) {
+                        long dec = Encoding.DecodeCodePointFast(chars, ci);
+                        int used = (int)(dec >> 32);
+                        if (used <= 0) { break; }
+                        int ch = (int)(dec & 0xFFFFFFFFL);
+                        ci = ci + used;
+                        // 跳过控制字符与 Cocoa 功能键私用区（方向键/F 键等报 U+F700..U+F8FF）。
+                        if (ch >= 32 && ch != 127 && (ch < 0xF700 || ch > 0xF8FF)) {
+                            MacPlatform.eventQueue.Add(new MacEventEntry(6, 0, 0, 0, ch, mods, 0, win));
+                        }
                     }
                 }
             } else if (evType == 11L) {
                 int rawKc = NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, evObj, selKeyCode);
                 int vk = MacPlatform.MapMacKeyCode(rawKc);
-                MacPlatform.eventQueue.Add(new MacEventEntry(8, 0, 0, 0, vk, mods, 0, win));
+                MacPlatform.eventQueue.Add(new MacEventEntry(5, 0, 0, 0, vk, mods, 0, win));
             } else if (evType == 15L) {
                 // App-defined Wake() event; don't forward to sendEvent.
                 untilDate = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, nsDateCls, selDistantPast);

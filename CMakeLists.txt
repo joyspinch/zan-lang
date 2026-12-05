@@ -5558,6 +5558,18 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
         -DSTDLIB_STAMP=${_stdlib_stamp}
         -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
     set_tests_properties(conformance_gui_capi_platform PROPERTIES TIMEOUT 180)
+    # 纯 Zan macOS 平台层：真实 NSEvent → 跨平台事件 ABI（kind/按钮/修饰键/滚轮/字符码点）。
+    add_test(NAME case_gui_mac_event_abi
+      COMMAND ${CMAKE_COMMAND}
+        -DZANC=$<TARGET_FILE:zanc>
+        -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/mac_event_abi_test.zan
+        "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+        -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/mac_event_abi_test.out
+        -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_gui_mac_event_abi${_exe_ext}
+        -DSTDLIB_STAMP=${_stdlib_stamp}
+        -DWORKDIR=${CMAKE_SOURCE_DIR}
+        -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+    set_tests_properties(case_gui_mac_event_abi PROPERTIES TIMEOUT 120)
   endif()
 
   add_executable(zan_gui_runtime_test tests/runtime/gui_runtime_test.c)
