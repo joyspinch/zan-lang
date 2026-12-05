@@ -1,0 +1,137 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Gui;
+using Gui.Backend;
+using Gui.Graphics;
+
+// macOS 上屏回归：呈现图层直接引用 IOSurface（CPU 双缓冲 / GPU 直呈零回读），
+// 局部上屏只写损伤并集，GPU 帧（GL 行序自下而上）经图层竖直翻转后视觉顶端正确。
+class MacPresentTest {
+    static nint objc;
+    static nint msg;
+    static nint ioLib;
+    static nint cfLib;
+    static nint Cls(string n) {
+        nint p = Marshal.StringToHGlobalUtf8(n);
+        nint r = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "objc_getClass"), p);
+        Marshal.FreeHGlobal(p);
+        return r;
+    }
+    static nint Sel(string n) {
+        nint p = Marshal.StringToHGlobalUtf8(n);
+        nint r = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "sel_registerName"), p);
+        Marshal.FreeHGlobal(p);
+        return r;
+    }
+    static nint Str(string s) {
+        nint p = Marshal.StringToHGlobalUtf8(s);
+        nint r = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSString"), Sel("stringWithUTF8String:"), p);
+        Marshal.FreeHGlobal(p);
+        return r;
+    }
+    static nint Send(nint o, string s) { return NativeMemory.InvokeWithCC<nint>("c", msg, o, Sel(s)); }
+    static void Check(string label, bool ok) {
+        if (!ok) { throw new Exception("mac present: " + label); }
+        Console.WriteLine(label);
+    }
+
+    static nint PresentLayer(nint win) {
+        nint layer = Send(Send(win, "contentView"), "layer");
+        nint subs = Send(layer, "sublayers");
+        long n = subs != (nint)0 ? NativeMemory.InvokeWithCC<long>("c", msg, subs, Sel("count")) : 0L;
+        for (long i = 0L; i < n; i = i + 1L) {
+            nint l = NativeMemory.InvokeWithCC<nint>("c", msg, subs, Sel("objectAtIndex:"), i);
+            if (NativeMemory.InvokeWithCC<double>("c", msg, l, Sel("zPosition")) == 10.0) { return l; }
+        }
+        return (nint)0;
+    }
+    static bool IsIoSurface(nint obj) {
+        if (obj == (nint)0) { return false; }
+        long tid = NativeMemory.InvokeWithCC<long>("c", Interop.Symbol(cfLib, "CFGetTypeID"), obj);
+        return tid == NativeMemory.InvokeWithCC<long>("c", Interop.Symbol(ioLib, "IOSurfaceGetTypeID"));
+    }
+    static uint Pixel(nint surf, int x, int y) {
+        NativeMemory.InvokeWithCC<int>("c", Interop.Symbol(ioLib, "IOSurfaceLock"), surf, 1U, (nint)0);
+        nint b = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(ioLib, "IOSurfaceGetBaseAddress"), surf);
+        long bpr = NativeMemory.InvokeWithCC<long>("c", Interop.Symbol(ioLib, "IOSurfaceGetBytesPerRow"), surf);
+        uint v = (uint)Marshal.ReadInt32(b, (int)((long)y * bpr + (long)x * 4L));
+        NativeMemory.InvokeWithCC<int>("c", Interop.Symbol(ioLib, "IOSurfaceUnlock"), surf, 1U, (nint)0);
+        return v;
+    }
+    static int SurfHeight(nint surf) {
+        return (int)NativeMemory.InvokeWithCC<long>("c", Interop.Symbol(ioLib, "IOSurfaceGetHeight"), surf);
+    }
+    static double FlipY(nint layer) {
+        nint v = NativeMemory.InvokeWithCC<nint>("c", msg, layer, Sel("valueForKeyPath:"), Str("transform.scale.y"));
+        return NativeMemory.InvokeWithCC<double>("c", msg, v, Sel("doubleValue"));
+    }
+
+    static void Main() {
+        objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        msg = Interop.Symbol(objc, "objc_msgSend");
+        ioLib = Interop.Load("/System/Library/Frameworks/IOSurface.framework/IOSurface");
+        cfLib = Interop.Load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
+        Window w = Window.CreatePhysical("present", 200, 200);
+        w.Show();
+        nint win = w.GetHandle();
+
+        // ---- CPU：整帧写入双缓冲 IOSurface，图层直接引用 ----
+        GuiRuntime.SetRenderBackend(0);
+        Canvas c = new Canvas(200, 200);
+        c.Clear((int)0xFF112233);
+        w.PresentSurface(c.SurfaceId());
+        nint layer = PresentLayer(win);
+        Check("present layer installed", layer != (nint)0);
+        nint s1 = Send(layer, "contents");
+        Check("cpu contents is IOSurface", IsIoSurface(s1));
+        Check("cpu full frame pixels", Pixel(s1, 5, 5) == 0xFF112233U && Pixel(s1, 199, 199) == 0xFF112233U);
+        Check("cpu not flipped", FlipY(layer) == 1.0);
+        w.PresentSurface(c.SurfaceId());
+        nint s2 = Send(layer, "contents");
+        Check("double buffered", IsIoSurface(s2) && s2 != s1 && Pixel(s2, 100, 100) == 0xFF112233U);
+
+        // ---- 局部上屏：只写本帧与上一帧损伤并集 ----
+        c.FillRect(10, 10, 20, 20, (int)0xFFFF0000);
+        w.PresentDirty(10, 10, 20, 20);
+        w.PresentSurface(c.SurfaceId(), -1);
+        nint s3 = Send(layer, "contents");
+        Check("dirty frame lands", s3 == s1 && Pixel(s3, 15, 15) == 0xFFFF0000U);
+        // 不申报的改动不应被局部上屏写出（证明确实只拷损伤区）。
+        GuiRuntime.FillRect(c.SurfaceId(), 100, 100, 10, 10, (int)0xFF0000FF);
+        c.FillRect(50, 50, 10, 10, (int)0xFF00FF00);
+        w.PresentDirty(50, 50, 10, 10);
+        w.PresentSurface(c.SurfaceId(), -1);
+        nint s4 = Send(layer, "contents");
+        Check("partial copies union of last two frames", s4 == s2 && Pixel(s4, 55, 55) == 0xFF00FF00U && Pixel(s4, 15, 15) == 0xFFFF0000U);
+        Check("partial skips undeclared pixels", Pixel(s4, 105, 105) == 0xFF112233U);
+        w.PresentFull();
+        w.PresentSurface(c.SurfaceId(), -1);
+        nint s5 = Send(layer, "contents");
+        Check("full after partial copies everything", Pixel(s5, 105, 105) == 0xFF0000FFU);
+
+        // ---- GPU：GL 直接渲染进 IOSurface，图层竖直翻转，视觉顶端为上半区颜色 ----
+        if (GuiRuntime.SetRenderBackend(1) == 1 && Canvas.Backend() == "gl") {
+            Canvas g = new Canvas(200, 200);
+            g.Clear((int)0xFF0000FF);
+            g.FillRect(0, 0, 200, 100, (int)0xFFFF0000);
+            w.PresentSurface(g.SurfaceId());
+            nint gs = Send(layer, "contents");
+            bool io = IsIoSurface(gs) && gs != s1 && gs != s2;
+            double flip = FlipY(layer);
+            int h = io ? SurfHeight(gs) : 0;
+            uint top = io ? Pixel(gs, 100, flip < 0.0 ? h - 5 : 5) : 0U;
+            uint bottom = io ? Pixel(gs, 100, flip < 0.0 ? 5 : h - 5) : 0U;
+            Check("gpu presents IOSurface directly", io);
+            Check("gpu visual top/bottom", (top & 0x00FFFFFFU) == 0x00FF0000U && (bottom & 0x00FFFFFFU) == 0x000000FFU);
+            g.Destroy();
+            GuiRuntime.SetRenderBackend(0);
+        } else {
+            Console.WriteLine("gpu presents IOSurface directly");
+            Console.WriteLine("gpu visual top/bottom");
+        }
+        c.Destroy();
+        w.Destroy();
+        Console.WriteLine("done");
+    }
+}

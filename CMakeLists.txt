@@ -5617,6 +5617,42 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
         -DWORKDIR=${CMAKE_SOURCE_DIR}
         -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
     set_tests_properties(case_gui_mac_cjk_fallback PROPERTIES TIMEOUT 120)
+    # 纯 Zan macOS 平台层：IOSurface 直接上屏（CPU 双缓冲/局部上屏、GPU 零回读与行序翻转）。
+    add_test(NAME case_gui_mac_present
+      COMMAND ${CMAKE_COMMAND}
+        -DZANC=$<TARGET_FILE:zanc>
+        -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/mac_present_test.zan
+        "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+        -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/mac_present_test.out
+        -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_gui_mac_present${_exe_ext}
+        -DSTDLIB_STAMP=${_stdlib_stamp}
+        -DWORKDIR=${CMAKE_SOURCE_DIR}
+        -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+    set_tests_properties(case_gui_mac_present PROPERTIES TIMEOUT 120)
+    # 纯 Zan macOS 平台层：窗口/应用委托（关窗拦截、⌘Q、实时缩放、backing 变化）、显示链路 vsync、空闲阻塞等待、毛玻璃与圆角。
+    add_test(NAME case_gui_mac_window_delegate
+      COMMAND ${CMAKE_COMMAND}
+        -DZANC=$<TARGET_FILE:zanc>
+        -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/mac_window_delegate_test.zan
+        "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+        -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/mac_window_delegate_test.out
+        -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_gui_mac_window_delegate${_exe_ext}
+        -DSTDLIB_STAMP=${_stdlib_stamp}
+        -DWORKDIR=${CMAKE_SOURCE_DIR}
+        -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+    set_tests_properties(case_gui_mac_window_delegate PROPERTIES TIMEOUT 120)
+    # 纯 Zan macOS 平台层：鼠标离开、文件拖放、NSTextInputClient 组字/提交/候选窗定位。
+    add_test(NAME case_gui_mac_input
+      COMMAND ${CMAKE_COMMAND}
+        -DZANC=$<TARGET_FILE:zanc>
+        -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/mac_input_test.zan
+        "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+        -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/mac_input_test.out
+        -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_gui_mac_input${_exe_ext}
+        -DSTDLIB_STAMP=${_stdlib_stamp}
+        -DWORKDIR=${CMAKE_SOURCE_DIR}
+        -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+    set_tests_properties(case_gui_mac_input PROPERTIES TIMEOUT 120)
   endif()
 
   add_executable(zan_gui_runtime_test tests/runtime/gui_runtime_test.c)

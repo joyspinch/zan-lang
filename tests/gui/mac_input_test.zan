@@ -1,0 +1,192 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Gui;
+using Gui.Backend;
+using Gui.Backend.Platform.Abstractions;
+
+// macOS 输入回归：
+//   鼠标离开（跟踪区 mouseExited，真实 NSEvent 投递）→ 移到 (-10000,-10000)；
+//   文件拖放（经真实 performDragOperation:，拖放信息由运行时类提供、粘贴板为私有 NSPasteboard）→ kind 9 + TakeDroppedFiles；
+//   IME（NSTextInputClient）：组字期间不向控件发原始按键、ImeComposing 返回组字串、insertText: 提交为字符、
+//   候选窗锚在 ImeSetCaret 位置；ImeSetOpen(false) 时按键直接出字符。
+class FakeDrag {
+    public static nint pasteboard;
+    public static double lx;
+    public static double ly;
+    [UnmanagedCallersOnly]
+    public static nint Pb(nint self, nint cmd) { return pasteboard; }
+    [UnmanagedCallersOnly]
+    public static long Mask(nint self, nint cmd) { return 1L; }
+    [UnmanagedCallersOnly]
+    public static MacTestPoint Loc(nint self, nint cmd) {
+        MacTestPoint p;
+        p.X = lx;
+        p.Y = ly;
+        return p;
+    }
+}
+
+struct MacTestPoint { public double X; public double Y; }
+struct MacTestRect { public double X; public double Y; public double W; public double H; }
+
+class MacInputTest {
+    static nint objc;
+    static nint msg;
+    static nint Cls(string n) {
+        nint p = Marshal.StringToHGlobalUtf8(n);
+        nint r = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "objc_getClass"), p);
+        Marshal.FreeHGlobal(p);
+        return r;
+    }
+    static nint Sel(string n) {
+        nint p = Marshal.StringToHGlobalUtf8(n);
+        nint r = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "sel_registerName"), p);
+        Marshal.FreeHGlobal(p);
+        return r;
+    }
+    static nint Str(string s) {
+        nint p = Marshal.StringToHGlobalUtf8(s);
+        nint r = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSString"), Sel("stringWithUTF8String:"), p);
+        Marshal.FreeHGlobal(p);
+        return r;
+    }
+    static nint Send(nint o, string s) { return NativeMemory.InvokeWithCC<nint>("c", msg, o, Sel(s)); }
+    static void Post(nint ev) {
+        nint app = Send(Cls("NSApplication"), "sharedApplication");
+        NativeMemory.InvokeWithCC<int>("c", msg, app, Sel("postEvent:atStart:"), ev, 0);
+    }
+    static nint cgLib;
+    static void Key(long wn, string chars, int kc) {
+        nint cge = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(cgLib, "CGEventCreateKeyboardEvent"), (nint)0, kc, 1);
+        NativeMemory.InvokeWithCC<int>("c", Interop.Symbol(cgLib, "CGEventSetFlags"), cge, 0L);
+        nint ns = Str(chars);
+        long len = NativeMemory.InvokeWithCC<long>("c", msg, ns, Sel("length"));
+        nint buf = NativeMemory.Alloc(64);
+        NativeMemory.InvokeWithCC<int>("c", msg, ns, Sel("getCharacters:range:"), buf, 0L, len);
+        NativeMemory.InvokeWithCC<int>("c", Interop.Symbol(cgLib, "CGEventKeyboardSetUnicodeString"), cge, len, buf);
+        NativeMemory.Free(buf);
+        nint ev = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSEvent"), Sel("eventWithCGEvent:"), cge);
+        NativeMemory.InvokeWithCC<nint>("c", msg, ev, Sel("retain"));
+        Post(ev);
+    }
+    static List<string> Drain() {
+        IPlatformEventLoop loop = Platform.Loop();
+        List<string> got = new List<string>();
+        for (int i = 0; i < 100; i = i + 1) {
+            if (loop.PollEvent() == 1) {
+                int k = loop.EventKind();
+                if (k == 0) { continue; }
+                got.Add("k" + k + " x" + loop.EventX() + " y" + loop.EventY() + " c" + loop.EventKeyCode());
+            }
+        }
+        return got;
+    }
+    static bool Has(List<string> got, string prefix) {
+        for (int i = 0; i < got.Count; i = i + 1) { if (got[i].StartsWith(prefix)) { return true; } }
+        return false;
+    }
+    static bool HasKind(List<string> got, int k) { return Has(got, "k" + k + " "); }
+    static void Check(string label, bool ok) {
+        if (!ok) { throw new Exception("mac input: " + label); }
+        Console.WriteLine(label);
+    }
+
+    static void Main() {
+        objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        msg = Interop.Symbol(objc, "objc_msgSend");
+        cgLib = Interop.Load("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices");
+        Window w = Window.CreatePhysical("input", 200, 200);
+        w.Show();
+        nint win = w.GetHandle();
+        long wn = NativeMemory.InvokeWithCC<long>("c", msg, win, Sel("windowNumber"));
+        Drain();
+        nint view = Send(win, "contentView");
+        int scale = w.GetDpiScale();
+
+        // ---- 鼠标离开：跟踪区事件的 trackingNumber 即 NSTrackingArea 指针 ----
+        nint areas = Send(view, "trackingAreas");
+        nint area = NativeMemory.InvokeWithCC<long>("c", msg, areas, Sel("count")) > 0L
+            ? NativeMemory.InvokeWithCC<nint>("c", msg, areas, Sel("objectAtIndex:"), 0L) : (nint)0;
+        Check("content view tracks mouse exit", area != (nint)0 && Send(area, "owner") == view);
+        nint exitEv = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSEvent"),
+            Sel("enterExitEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:trackingNumber:userData:"),
+            9L, 250.0, 50.0, 0L, 0.0, wn, (nint)0, 0L, (long)area, (nint)0);
+        Post(exitEv);
+        List<string> got = Drain();
+        Check("mouse exit moves pointer off-window", Has(got, "k1 x-10000 y-10000"));
+        // 别的跟踪区（如标题栏按钮）离开不算离开窗口。
+        nint foreignEv = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSEvent"),
+            Sel("enterExitEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:trackingNumber:userData:"),
+            9L, 50.0, 50.0, 0L, 0.0, wn, (nint)0, 0L, 0L, (nint)0);
+        Post(foreignEv);
+        got = Drain();
+        Check("foreign tracking exit ignored", !Has(got, "k1 x-10000"));
+
+        // ---- 文件拖放 ----
+        nint fpName = Marshal.StringToHGlobalUtf8("ZanFakeDraggingInfo");
+        nint fc = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "objc_allocateClassPair"), Cls("NSObject"), fpName, 0L);
+        nint add = Interop.Symbol(objc, "class_addMethod");
+        NativeMemory.InvokeWithCC<int>("c", add, fc, Sel("draggingPasteboard"), NativeMemory.FunctionPointer(FakeDrag.Pb), Marshal.StringToHGlobalUtf8("@@:"));
+        NativeMemory.InvokeWithCC<int>("c", add, fc, Sel("draggingSourceOperationMask"), NativeMemory.FunctionPointer(FakeDrag.Mask), Marshal.StringToHGlobalUtf8("Q@:"));
+        NativeMemory.InvokeWithCC<int>("c", add, fc, Sel("draggingLocation"), NativeMemory.FunctionPointer(FakeDrag.Loc), Marshal.StringToHGlobalUtf8("{CGPoint=dd}@:"));
+        NativeMemory.InvokeWithCC<int>("c", Interop.Symbol(objc, "objc_registerClassPair"), fc);
+        nint info = Send(Send(fc, "alloc"), "init");
+        nint pb = Send(Cls("NSPasteboard"), "pasteboardWithUniqueName");
+        FakeDrag.pasteboard = pb;
+        FakeDrag.lx = 40.0;
+        FakeDrag.ly = 150.0;
+        Send(pb, "clearContents");
+        nint u1 = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSURL"), Sel("fileURLWithPath:"), Str("/tmp/zan drop a.txt"));
+        nint u2 = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSURL"), Sel("fileURLWithPath:"), Str("/tmp/b.png"));
+        nint arr = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSMutableArray"), Sel("array"));
+        NativeMemory.InvokeWithCC<int>("c", msg, arr, Sel("addObject:"), u1);
+        NativeMemory.InvokeWithCC<int>("c", msg, arr, Sel("addObject:"), u2);
+        NativeMemory.InvokeWithCC<int>("c", msg, pb, Sel("writeObjects:"), arr);
+        long op = NativeMemory.InvokeWithCC<long>("c", msg, view, Sel("draggingEntered:"), info);
+        Check("drag of file urls accepted as copy", op == 1L);
+        int ok = NativeMemory.InvokeWithCC<int>("c", msg, view, Sel("performDragOperation:"), info) & 255;
+        Check("drop performed", ok != 0 && w.DropPending());
+        got = Drain();
+        int ex = 40 * scale / 100;
+        int ey = 200 - 150 * scale / 100;
+        Check("drop event at client pixels", Has(got, "k9 x" + ex + " y" + ey));
+        List<string> files = w.TakeDroppedFiles();
+        Check("dropped paths", files.Count == 2 && files[0] == "/tmp/zan drop a.txt" && files[1] == "/tmp/b.png" && !w.DropPending());
+        Send(pb, "clearContents");
+        Check("non-file drag refused", NativeMemory.InvokeWithCC<long>("c", msg, view, Sel("draggingEntered:"), info) == 0L);
+        Send(pb, "releaseGlobally");
+
+        // ---- IME：模拟输入法调用 NSTextInputClient ----
+        IPlatformInputServices ime = Platform.Input();
+        Check("view is text input client", (NativeMemory.InvokeWithCC<int>("c", msg, view, Sel("conformsToProtocol:"),
+            NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "objc_getProtocol"), Marshal.StringToHGlobalUtf8("NSTextInputClient"))) & 255) != 0);
+        NativeMemory.InvokeWithCC<int>("c", msg, view, Sel("setMarkedText:selectedRange:replacementRange:"), Str("zhong"), 5L, 0L, 0x7FFFFFFFFFFFFFFFL, 0L);
+        Check("composing text exposed", ime.ImeComposing() == "zhong" && (NativeMemory.InvokeWithCC<int>("c", msg, view, Sel("hasMarkedText")) & 255) != 0);
+        got = Drain();
+        Check("composition change notifies as process key", Has(got, "k4 x0 y0 c229"));
+        Key(wn, "g", 5);
+        got = Drain();
+        Check("raw keys suppressed while composing", !HasKind(got, 4) && !HasKind(got, 6));
+        ime.ImeSetCaret(30, 60);
+        MacTestRect r = NativeMemory.InvokeWithCC<MacTestRect>("c", msg, view, Sel("firstRectForCharacterRange:actualRange:"), 0L, 0L, (nint)0);
+        MacTestRect fr = NativeMemory.InvokeWithCC<MacTestRect>("c", msg, win, Sel("convertRectToScreen:"), 0.0, 0.0, 0.0, 0.0);
+        double wantX = fr.X + 30.0 * 100.0 / (double)scale;
+        double wantY = fr.Y + (200.0 - 60.0) * 100.0 / (double)scale;
+        Check("candidate window anchored at caret", r.X - wantX < 0.5 && wantX - r.X < 0.5 && r.Y - wantY < 0.5 && wantY - r.Y < 0.5);
+        NativeMemory.InvokeWithCC<int>("c", msg, view, Sel("insertText:replacementRange:"), Str("中文"), 0x7FFFFFFFFFFFFFFFL, 0L);
+        got = Drain();
+        Check("commit delivers characters", Has(got, "k6 x0 y0 c20013") && Has(got, "k6 x0 y0 c25991") && ime.ImeComposing() == "");
+        // 组字结束后按键恢复正常：经输入上下文出字符；关闭 IME 后直接出字符。
+        Key(wn, "h", 4);
+        got = Drain();
+        Check("ime open plain key via input context", Has(got, "k4 x0 y0 c72") && Has(got, "k6 x0 y0 c104"));
+        ime.ImeSetOpen(false);
+        Key(wn, "q", 12);
+        got = Drain();
+        Check("ime closed passes keys through", Has(got, "k4 x0 y0 c81") && Has(got, "k6 x0 y0 c113"));
+        ime.ImeSetOpen(true);
+        w.Destroy();
+        Console.WriteLine("done");
+    }
+}

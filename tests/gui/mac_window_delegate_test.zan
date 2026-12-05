@@ -1,0 +1,170 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading;
+using Gui;
+using Gui.Backend;
+using Gui.Backend.Platform.Abstractions;
+
+// macOS 窗口委托与帧驱动回归：
+//   windowShouldClose 发 kind 8（拦截时窗口保留、否则放行关闭）、Cmd+Q(terminate:) 转 kind 8 且进程不退出、
+//   windowDidResize / windowDidChangeBackingProperties 同步发 kind 7（物理像素）、
+//   显示链路 vsync：RequestDisplayFrame 后等待被唤醒且 TakeDisplayFrame 为真、空闲 WaitEvent 真阻塞并可被 Wake 唤醒、
+//   毛玻璃 NSVisualEffectView 与无边框圆角。
+class MacWindowDelegateTest {
+    static nint objc;
+    static nint msg;
+    static nint Cls(string n) {
+        nint p = Marshal.StringToHGlobalUtf8(n);
+        nint r = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "objc_getClass"), p);
+        Marshal.FreeHGlobal(p);
+        return r;
+    }
+    static nint Sel(string n) {
+        nint p = Marshal.StringToHGlobalUtf8(n);
+        nint r = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "sel_registerName"), p);
+        Marshal.FreeHGlobal(p);
+        return r;
+    }
+    static nint Str(string s) {
+        nint p = Marshal.StringToHGlobalUtf8(s);
+        nint r = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSString"), Sel("stringWithUTF8String:"), p);
+        Marshal.FreeHGlobal(p);
+        return r;
+    }
+    static nint Send(nint o, string s) { return NativeMemory.InvokeWithCC<nint>("c", msg, o, Sel(s)); }
+    static bool SendBool(nint o, string s) { return (NativeMemory.InvokeWithCC<int>("c", msg, o, Sel(s)) & 255) != 0; }
+    static void Check(string label, bool ok) {
+        if (!ok) { throw new Exception("mac window delegate: " + label); }
+        Console.WriteLine(label);
+    }
+    // 收集 kind（忽略移动/空事件），最多轮询 n 次。
+    static List<int> Kinds(int n) {
+        IPlatformEventLoop loop = Platform.Loop();
+        List<int> ks = new List<int>();
+        for (int i = 0; i < n; i = i + 1) {
+            if (loop.PollEvent() == 1) {
+                int k = loop.EventKind();
+                if (k != 0 && k != 1) { ks.Add(k); }
+            }
+        }
+        return ks;
+    }
+    static int lastW;
+    static int lastH;
+    static bool HasResize(int n) {
+        IPlatformEventLoop loop = Platform.Loop();
+        bool found = false;
+        for (int i = 0; i < n; i = i + 1) {
+            if (loop.PollEvent() == 1 && loop.EventKind() == 7) {
+                found = true;
+                lastW = loop.EventX();
+                lastH = loop.EventY();
+            }
+        }
+        return found;
+    }
+
+    static void Main() {
+        objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        msg = Interop.Symbol(objc, "objc_msgSend");
+        Window w = Window.CreatePhysical("delegate", 200, 200);
+        w.Show();
+        nint win = w.GetHandle();
+        Kinds(50);
+        nint del = Send(win, "delegate");
+        Check("window delegate installed", del != (nint)0 && Send(Send(Cls("NSApplication"), "sharedApplication"), "delegate") == del);
+
+        // 关窗拦截：performClose: → windowShouldClose: 返回 NO，只发 kind 8。
+        w.SetCloseIntercept(true);
+        NativeMemory.InvokeWithCC<int>("c", msg, win, Sel("performClose:"), (nint)0);
+        List<int> ks = Kinds(50);
+        Check("intercepted close sends kind 8", ks.Contains(8));
+        Check("intercepted close keeps window", SendBool(win, "isVisible") && w.IsVisible());
+
+        // Cmd+Q：terminate: → applicationShouldTerminate: 取消终止并发 kind 8（进程继续运行到此后）。
+        nint app = Send(Cls("NSApplication"), "sharedApplication");
+        NativeMemory.InvokeWithCC<int>("c", msg, app, Sel("terminate:"), (nint)0);
+        ks = Kinds(50);
+        Check("terminate becomes close request", ks.Contains(8));
+
+        // ⌘Q 按键：最小主菜单「退出」项的快捷键 → terminate: → 同上（应用未激活时 AppKit 不派发快捷键，故直接交主菜单匹配）。
+        long wnum = NativeMemory.InvokeWithCC<long>("c", msg, win, Sel("windowNumber"));
+        nint qev = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSEvent"),
+            Sel("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"),
+            10L, 0.0, 0.0, 1L << 20, 0.0, wnum, (nint)0, Str("q"), Str("q"), 0, (short)12);
+        bool matched = (NativeMemory.InvokeWithCC<int>("c", msg, Send(app, "mainMenu"), Sel("performKeyEquivalent:"), qev) & 255) != 0;
+        ks = Kinds(50);
+        Check("cmd+q matches quit menu item", matched);
+        Check("cmd+q key requests close", ks.Contains(8) && w.IsVisible());
+
+        // 实时缩放：setContentSize: 同步触发 windowDidResize:，kind 7 携带物理像素尺寸。
+        double f = NativeMemory.InvokeWithCC<double>("c", msg, win, Sel("backingScaleFactor"));
+        int scale = (int)(f * 100.0 + 0.5);
+        NativeMemory.InvokeWithCC<int>("c", msg, win, Sel("setContentSize:"), 150.0, 120.0);
+        Check("resize delegate sends pixel size", HasResize(5) && lastW == 150 * scale / 100 && lastH == 120 * scale / 100);
+        Check("client size follows resize", w.ClientWidth() == lastW && w.ClientHeight() == lastH);
+        // backing 变化通知：几何已同步则不重复发；尺寸变化后再通知则发。
+        nint note = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSNotification"), Sel("notificationWithName:object:"), Str("NSWindowDidChangeBackingPropertiesNotification"), win);
+        NativeMemory.InvokeWithCC<int>("c", msg, del, Sel("windowDidChangeBackingProperties:"), note);
+        Check("backing change without geometry change is quiet", !HasResize(5));
+
+        // vsync：请求后显示链路回调唤醒等待，TakeDisplayFrame 为真且只消费一次。
+        IPlatformEventLoop loop = Platform.Loop();
+        bool armed = w.RequestDisplayFrame();
+        Check("display link armed", armed);
+        bool got = false;
+        long t0 = Stopwatch.GetMilliseconds();
+        for (int i = 0; i < 20 && !got; i = i + 1) {
+            loop.WaitEventTimeout(200);
+            got = w.TakeDisplayFrame();
+        }
+        long dt = Stopwatch.GetMilliseconds() - t0;
+        Check("display frame arrives", got && dt < 1000L);
+        Check("display frame consumed once", !w.TakeDisplayFrame());
+
+        // 空闲 WaitEvent 真阻塞，直到另一线程 Wake()。
+        Kinds(20);
+        long w0 = Stopwatch.GetMilliseconds();
+        Thread.Start(() => {
+            Thread.Sleep(300);
+            Platform.Loop().Wake();
+        });
+        loop.WaitEvent();
+        long waited = Stopwatch.GetMilliseconds() - w0;
+        Check("idle wait blocks until wake", waited >= 200L && waited < 3000L);
+
+        // 毛玻璃：内容视图底层插 NSVisualEffectView，窗口转非不透明；关闭后移除。
+        nint view = Send(win, "contentView");
+        w.EnableGlass((int)0x40202020);
+        nint subs = Send(view, "subviews");
+        nint first = NativeMemory.InvokeWithCC<long>("c", msg, subs, Sel("count")) > 0L
+            ? NativeMemory.InvokeWithCC<nint>("c", msg, subs, Sel("objectAtIndex:"), 0L) : (nint)0;
+        bool isFx = first != (nint)0 && (NativeMemory.InvokeWithCC<int>("c", msg, first, Sel("isKindOfClass:"), Cls("NSVisualEffectView")) & 255) != 0;
+        Check("glass inserts visual effect view", isFx && !SendBool(win, "isOpaque"));
+        w.DisableGlass();
+        Check("glass removed", NativeMemory.InvokeWithCC<long>("c", msg, Send(view, "subviews"), Sel("count")) == 0L && SendBool(win, "isOpaque"));
+
+        // 圆角：有标题栏由系统处理（不裁剪）；无边框时内容图层圆角裁剪。
+        nint layer = Send(view, "layer");
+        w.SetRoundCorners(true);
+        Check("titled window keeps system corners", NativeMemory.InvokeWithCC<double>("c", msg, layer, Sel("cornerRadius")) == 0.0);
+        w.SetChromeMode(WindowChromeMode.Borderless);
+        w.SetRoundCorners(true);
+        Check("borderless window rounds content", NativeMemory.InvokeWithCC<double>("c", msg, layer, Sel("cornerRadius")) > 0.0 && SendBool(layer, "masksToBounds"));
+        w.SetRoundCorners(false);
+        Check("round corners off", NativeMemory.InvokeWithCC<double>("c", msg, layer, Sel("cornerRadius")) == 0.0);
+
+        // 未拦截时放行关闭：窗口隐藏并发 kind 8。
+        w.SetChromeMode(WindowChromeMode.Native);
+        w.SetCloseIntercept(false);
+        NativeMemory.InvokeWithCC<int>("c", msg, win, Sel("performClose:"), (nint)0);
+        ks = Kinds(50);
+        int eights = 0;
+        for (int i = 0; i < ks.Count; i = i + 1) { if (ks[i] == 8) { eights = eights + 1; } }
+        Check("plain close hides window once", eights == 1 && !SendBool(win, "isVisible"));
+        w.Destroy();
+        Console.WriteLine("done");
+    }
+}
