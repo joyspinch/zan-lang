@@ -1,0 +1,819 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Compiler.Llvm;
+
+namespace Zan.Compiler.Codegen;
+
+// One per-type member ID list awaiting its physical table (Stage0 refl_pending_table_t).
+internal class ReflectCompactTable {
+    public bool Method;
+    public int[] Ids;
+    public nint Target;
+}
+
+// Physical reflection member encoding (Stage0 reflect_compact.c). Instance field and method
+// rows are interned into two shared pools of fixed-size records whose pointer payloads are
+// i32 IDs into one shared value pool; each TypeInfo keeps only a small ID table:
+//   0: ptr  record pool   (@__zan.refl.compact.fields / .methods)
+//   1: ptr  value pool    (@__zan.refl.compact.values; ID 0 is null)
+//   2: ptr  parent table  (null for flat tables)
+//   3: i32  split         (prefix: parent length; subseq: own length; flat: 0)
+//   4: i32  flags         (bits 0..1 mode [0 flat, 1 inheritance prefix, 2 skip-list
+//                          subsequence], bit 2 u16 elements, bits 8..15 skip count)
+//   5: [N x i16|i32]      (subseq stores the sorted skips, then the own IDs)
+// Decoding always follows the table's own pools, so a TypeInfo handed across an --emit-lib
+// boundary still decodes against the module that emitted it. Identical ID lists share one
+// table, and every thunk/parameter array is emitted once per callee, so inherited rows of
+// sibling classes are one physical record. No logical per-type arrays are ever emitted.
+public partial class ReflectCodegen {
+    private const int CtModePrefix = 1;
+    private const int CtModeSubseq = 2;
+    private const int CtFlagU16 = 4;
+    private const int CtNSkipShift = 8;
+    private const int CtMaxSkips = 64;
+    private const int CtMinParent = 4;
+    private const int CtMinSubseq = 16;
+
+    // Physical row slots. Field: [0..6] value IDs (name, typeName, typeRec, getter, setter,
+    // declAttrs, customAttrs), [7] i32 kind, [8] i32 flags, [9] i64 offset/enum value.
+    // Method: [0..5] value IDs (name, retName, paramNames, thunk, declAttrs, customAttrs),
+    // [6] i32 paramCount, [7] i32 flags.
+    private nint fieldRowTy;
+    private nint methodRowTy;
+    private nint tableHdrTy;
+
+    private Dictionary<long, int> compactValueIds;
+    private List<nint> compactValues;
+    private Dictionary<long, int> fieldRowIds;
+    private List<nint[]> fieldRows;
+    private List<int[]> fieldRowVids;
+    private Dictionary<long, int> methodRowIds;
+    private List<nint[]> methodRows;
+    private List<int[]> methodRowVids;
+    /// Set inside a parallel codegen unit: non-owned bodies are dropped while lowering, so
+    /// root reachability would differ per unit; every populated record then stays live.
+    public bool ShardedUnit;
+    private List<ReflectCompactTable> compactTables;
+    private Dictionary<int, nint[]> pendingTypeVals;
+    private List<int> pendingTypeOrder;
+    private Dictionary<int, int> typeFieldTable;
+    private Dictionary<int, int> typeMethodTable;
+    private Dictionary<string, nint> thunkCache;
+    private Dictionary<string, nint> paramArrCache;
+
+    private nint fnTableId;
+    private nint tyTableId;
+
+    private void EnsureCompactTypes() {
+        nint ptrTy = this.ctx.PtrType();
+        nint i32Ty = this.ctx.Int32Type();
+        nint[] fr = new nint[10];
+        for (int i = 0; i < 9; i = i + 1) { fr[i] = i32Ty; }
+        fr[9] = this.ctx.Int64Type();
+        this.fieldRowTy = this.ctx.StructType(fr, false);
+        nint[] mr = new nint[8];
+        for (int i = 0; i < 8; i = i + 1) { mr[i] = i32Ty; }
+        this.methodRowTy = this.ctx.StructType(mr, false);
+        this.tableHdrTy = this.CompactTableType(this.ctx.Int8Type(), 0);
+
+        this.compactValueIds = new Dictionary<long, int>();
+        this.compactValues = new List<nint>();
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+        this.compactValueIds[(long)nullPtr] = 0;
+        this.compactValues.Add(nullPtr);
+        this.fieldRowIds = new Dictionary<long, int>();
+        this.fieldRows = new List<nint[]>();
+        this.fieldRowVids = new List<int[]>();
+        this.methodRowIds = new Dictionary<long, int>();
+        this.methodRows = new List<nint[]>();
+        this.methodRowVids = new List<int[]>();
+        this.compactTables = new List<ReflectCompactTable>();
+        this.pendingTypeVals = new Dictionary<int, nint[]>();
+        this.pendingTypeOrder = new List<int>();
+        this.typeFieldTable = new Dictionary<int, int>();
+        this.typeMethodTable = new Dictionary<int, int>();
+        this.thunkCache = new Dictionary<string, nint>();
+        this.paramArrCache = new Dictionary<string, nint>();
+    }
+
+    private nint CompactTableType(nint elemTy, int n) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i32Ty = this.ctx.Int32Type();
+        nint[] t = new nint[6];
+        t[0] = ptrTy; t[1] = ptrTy; t[2] = ptrTy; t[3] = i32Ty; t[4] = i32Ty;
+        t[5] = this.ctx.ArrayType(elemTy, (ulong)n);
+        return this.ctx.StructType(t, false);
+    }
+
+    // ---- Encoding ----
+
+    private int CompactValueId(nint value) {
+        nint v = value != 0 ? value : this.ctx.ConstPointerNull(this.ctx.PtrType());
+        int id = 0;
+        if (this.compactValueIds.TryGetValue((long)v, out id)) { return id; }
+        id = this.compactValues.Count;
+        this.compactValues.Add(v);
+        this.compactValueIds[(long)v] = id;
+        return id;
+    }
+
+    private nint CompactI32(int v) {
+        return this.ctx.ConstInt(this.ctx.Int32Type(), (ulong)(uint)v, false);
+    }
+
+    // fv is the logical field row: ptr name, ptr typeName, ptr typeRec, i64 offset, i32 kind,
+    // i32 flags, ptr getter, ptr setter, ptr declAttrs, ptr customAttrs.
+    private int InternFieldRow(nint[] fv) {
+        int[] vids = new int[7];
+        vids[0] = this.CompactValueId(fv[0]);
+        vids[1] = this.CompactValueId(fv[1]);
+        vids[2] = this.CompactValueId(fv[2]);
+        vids[3] = this.CompactValueId(fv[6]);
+        vids[4] = this.CompactValueId(fv[7]);
+        vids[5] = this.CompactValueId(fv[8]);
+        vids[6] = this.CompactValueId(fv[9]);
+        nint[] pv = new nint[10];
+        for (int i = 0; i < 7; i = i + 1) { pv[i] = this.CompactI32(vids[i]); }
+        pv[7] = fv[4];
+        pv[8] = fv[5];
+        pv[9] = fv[3];
+        nint row = this.ctx.ConstNamedStruct(this.fieldRowTy, pv);
+        int id = 0;
+        if (this.fieldRowIds.TryGetValue((long)row, out id)) { return id; }
+        id = this.fieldRows.Count;
+        this.fieldRows.Add(pv);
+        this.fieldRowVids.Add(vids);
+        this.fieldRowIds[(long)row] = id;
+        return id;
+    }
+
+    // mv is the logical method row: ptr name, ptr retName, i32 paramCount, i32 flags,
+    // ptr paramNames, ptr thunk, ptr declAttrs, ptr customAttrs.
+    private int InternMethodRow(nint[] mv) {
+        int[] vids = new int[6];
+        vids[0] = this.CompactValueId(mv[0]);
+        vids[1] = this.CompactValueId(mv[1]);
+        vids[2] = this.CompactValueId(mv[4]);
+        vids[3] = this.CompactValueId(mv[5]);
+        vids[4] = this.CompactValueId(mv[6]);
+        vids[5] = this.CompactValueId(mv[7]);
+        nint[] pv = new nint[8];
+        for (int i = 0; i < 6; i = i + 1) { pv[i] = this.CompactI32(vids[i]); }
+        pv[6] = mv[2];
+        pv[7] = mv[3];
+        nint row = this.ctx.ConstNamedStruct(this.methodRowTy, pv);
+        int id = 0;
+        if (this.methodRowIds.TryGetValue((long)row, out id)) { return id; }
+        id = this.methodRows.Count;
+        this.methodRows.Add(pv);
+        this.methodRowVids.Add(vids);
+        this.methodRowIds[(long)row] = id;
+        return id;
+    }
+
+    // Registers a per-type ID list; returns its table index, or -1 for an empty table.
+    private int AddCompactTable(List<int> ids, bool method) {
+        if (ids.Count == 0) { return -1; }
+        ReflectCompactTable t = new ReflectCompactTable();
+        t.Method = method;
+        t.Ids = new int[ids.Count];
+        for (int i = 0; i < ids.Count; i = i + 1) { t.Ids[i] = ids[i]; }
+        t.Target = 0;
+        this.compactTables.Add(t);
+        return this.compactTables.Count - 1;
+    }
+
+    // A parameter-name array is a value payload: identical signatures share one global.
+    private nint InternParamNameArray(List<string> names, string prefix) {
+        nint ptrTy = this.ctx.PtrType();
+        StringBuilder key = new StringBuilder();
+        key.Append(prefix);
+        for (int p = 0; p < names.Count; p = p + 1) {
+            key.Append("\u0001");
+            key.Append(names[p]);
+        }
+        string k = key.ToString();
+        nint existing = 0;
+        if (this.paramArrCache.TryGetValue(k, out existing)) { return existing; }
+        nint[] pNames = new nint[names.Count];
+        for (int p = 0; p < names.Count; p = p + 1) {
+            pNames[p] = this.mapper.ConstStringLiteralPtr(names[p]);
+        }
+        nint paTy = this.ctx.ArrayType(ptrTy, (ulong)names.Count);
+        nint paGlob = this.mod.AddGlobal(paTy, prefix + Convert.ToString(this.nextAuxId));
+        this.nextAuxId = this.nextAuxId + 1;
+        this.mod.SetLinkage(paGlob, LlvmLinkage.Private);
+        this.mod.SetGlobalConstant(paGlob, true);
+        this.mod.SetUnnamedAddr(paGlob, LlvmUnnamedAddr.Global);
+        this.mod.SetInitializer(paGlob, this.ctx.ConstArray(ptrTy, pNames));
+        this.paramArrCache[k] = paGlob;
+        return paGlob;
+    }
+
+    private bool TryCachedThunk(string key, out nint fn) {
+        fn = 0;
+        return this.thunkCache.TryGetValue(key, out fn);
+    }
+
+    private nint RememberThunk(string key, nint fn) {
+        this.thunkCache[key] = fn;
+        return fn;
+    }
+
+    // Physical row pool holding only the rows `rowMap` keeps, with value IDs renumbered by
+    // `valueMap`; returns null when no row survives.
+    private nint CompactRowPoolGlobal(bool method, int[] rowMap, int[] valueMap) {
+        List<nint[]> rows = method ? this.methodRows : this.fieldRows;
+        List<int[]> rowVids = method ? this.methodRowVids : this.fieldRowVids;
+        nint rowTy = method ? this.methodRowTy : this.fieldRowTy;
+        List<nint> kept = new List<nint>();
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            if (rowMap[i] < 0) { continue; }
+            nint[] pv = new nint[rows[i].Length];
+            for (int k = 0; k < pv.Length; k = k + 1) { pv[k] = rows[i][k]; }
+            int[] vids = rowVids[i];
+            for (int k = 0; k < vids.Length; k = k + 1) { pv[k] = this.CompactI32(valueMap[vids[k]]); }
+            kept.Add(this.ctx.ConstNamedStruct(rowTy, pv));
+        }
+        if (kept.Count == 0) { return this.ctx.ConstPointerNull(this.ctx.PtrType()); }
+        nint[] arr = new nint[kept.Count];
+        for (int i = 0; i < arr.Length; i = i + 1) { arr[i] = kept[i]; }
+        return this.CompactPoolGlobal(this.ctx.ArrayType(rowTy, (ulong)arr.Length),
+            this.ctx.ConstArray(rowTy, arr),
+            method ? "__zan.refl.compact.methods" : "__zan.refl.compact.fields");
+    }
+
+    private nint CompactPoolGlobal(nint ty, nint init, string name) {
+        nint g = this.mod.AddGlobal(ty, name);
+        this.mod.SetLinkage(g, LlvmLinkage.Private);
+        this.mod.SetGlobalConstant(g, true);
+        this.mod.SetUnnamedAddr(g, LlvmUnnamedAddr.Global);
+        this.mod.SetInitializer(g, init);
+        return g;
+    }
+
+    private static string CompactIdKey(ReflectCompactTable t) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(t.Method ? "m" : "f");
+        for (int i = 0; i < t.Ids.Length; i = i + 1) {
+            sb.Append(",");
+            sb.Append(Convert.ToString(t.Ids[i]));
+        }
+        return sb.ToString();
+    }
+
+    /// Emits the shared pools and every per-type ID table, then completes the TypeInfo records
+    /// whose member-table slots were deferred until the tables existed. Runs once every other
+    /// module-level definition (entry wrapper, destructor table, embeds) exists, because record
+    /// liveness is traced from the module's roots.
+    public void EmitCompactTables() {
+        if (!this.finalized || this.pendingTypeOrder == null || this.pendingTypeOrder.Count == 0) { return; }
+        this.EmitCompactPoolsAndTables();
+    }
+
+    private void EmitCompactPoolsAndTables() {
+        nint ptrTy = this.ctx.PtrType();
+        nint i16Ty = this.ctx.Int16Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+        // Only records some emitted root reaches feed the pools: a shared pool must never
+        // make an otherwise dead descriptor (and the thunks/strings it names) live.
+        HashSet<int> liveTypes = this.ComputeLiveTypeRecords();
+        bool[] tableLive = new bool[this.compactTables.Count];
+        for (int i = 0; i < this.pendingTypeOrder.Count; i = i + 1) {
+            int typeId = this.pendingTypeOrder[i];
+            if (liveTypes != null && !liveTypes.Contains(typeId)) { continue; }
+            int ti = -1;
+            if (this.typeFieldTable.TryGetValue(typeId, out ti) && ti >= 0) { tableLive[ti] = true; }
+            if (this.typeMethodTable.TryGetValue(typeId, out ti) && ti >= 0) { tableLive[ti] = true; }
+        }
+        int[] fieldMap = this.MarkLiveRows(false, tableLive);
+        int[] methodMap = this.MarkLiveRows(true, tableLive);
+        int[] valueMap = new int[this.compactValues.Count];
+        for (int i = 0; i < valueMap.Length; i = i + 1) { valueMap[i] = -1; }
+        valueMap[0] = 0;
+        this.MarkLiveValues(this.fieldRowVids, fieldMap, valueMap);
+        this.MarkLiveValues(this.methodRowVids, methodMap, valueMap);
+        List<nint> keptValues = new List<nint>();
+        for (int i = 0; i < valueMap.Length; i = i + 1) {
+            if (valueMap[i] < 0) { continue; }
+            valueMap[i] = keptValues.Count;
+            keptValues.Add(this.compactValues[i]);
+        }
+        List<int> live = new List<int>();
+        for (int t = 0; t < this.compactTables.Count; t = t + 1) {
+            if (!tableLive[t]) { continue; }
+            ReflectCompactTable lt = this.compactTables[t];
+            int[] rowMap = lt.Method ? methodMap : fieldMap;
+            for (int k = 0; k < lt.Ids.Length; k = k + 1) { lt.Ids[k] = rowMap[lt.Ids[k]]; }
+            live.Add(t);
+        }
+        nint fieldPool = this.CompactRowPoolGlobal(false, fieldMap, valueMap);
+        nint methodPool = this.CompactRowPoolGlobal(true, methodMap, valueMap);
+        nint valuePool = nullPtr;
+        if (live.Count > 0) {
+            nint[] vals = new nint[keptValues.Count];
+            for (int i = 0; i < vals.Length; i = i + 1) { vals[i] = keptValues[i]; }
+            valuePool = this.CompactPoolGlobal(this.ctx.ArrayType(ptrTy, (ulong)vals.Length),
+                this.ctx.ConstArray(ptrTy, vals), "__zan.refl.compact.values");
+        }
+
+        // Ascending (length, index): parents are always emitted before children, so chains stay
+        // acyclic and every candidate parent already has its global.
+        int n = live.Count;
+        int[] order = new int[n];
+        for (int i = 0; i < n; i = i + 1) { order[i] = live[i]; }
+        for (int gap = n / 2; gap > 0; gap = gap / 2) {
+            for (int i = gap; i < n; i = i + 1) {
+                int tmp = order[i];
+                int j = i;
+                while (j >= gap) {
+                    int a = order[j - gap];
+                    int la = this.compactTables[a].Ids.Length;
+                    int lt = this.compactTables[tmp].Ids.Length;
+                    if (la < lt || (la == lt && a < tmp)) { break; }
+                    order[j] = a;
+                    j = j - gap;
+                }
+                order[j] = tmp;
+            }
+        }
+
+        Dictionary<string, nint> byIds = new Dictionary<string, nint>();
+        List<int> parents = new List<int>();
+        int[] skips = new int[CtMaxSkips + 1];
+        int[] bestSkips = new int[CtMaxSkips + 1];
+        for (int pos = 0; pos < n; pos = pos + 1) {
+            ReflectCompactTable cur = this.compactTables[order[pos]];
+            string key = ReflectCodegen.CompactIdKey(cur);
+            nint same = 0;
+            if (byIds.TryGetValue(key, out same)) {
+                cur.Target = same;
+                continue;
+            }
+            int len = cur.Ids.Length;
+            int flatMax = 0;
+            for (int k = 0; k < len; k = k + 1) {
+                if (cur.Ids[k] > flatMax) { flatMax = cur.Ids[k]; }
+            }
+            bool bestU16 = flatMax <= 65535;
+            int bestMode = 0;
+            int bestParent = -1;
+            int bestSplit = 0;
+            int bestNSkip = 0;
+            long bestBytes = (long)len * (bestU16 ? 2L : 4L);
+
+            for (int pi = 0; pi < parents.Count; pi = pi + 1) {
+                ReflectCompactTable par = this.compactTables[parents[pi]];
+                int plen = par.Ids.Length;
+                if (par.Method != cur.Method || plen < CtMinParent) { continue; }
+                // Mode 1: the parent is an exact prefix (base-first field inheritance).
+                if (plen < len) {
+                    bool prefix = true;
+                    for (int k = 0; k < plen; k = k + 1) {
+                        if (par.Ids[k] != cur.Ids[k]) { prefix = false; break; }
+                    }
+                    if (prefix) {
+                        int maxOwn = 0;
+                        for (int k = plen; k < len; k = k + 1) {
+                            if (cur.Ids[k] > maxOwn) { maxOwn = cur.Ids[k]; }
+                        }
+                        bool u16 = maxOwn <= 65535;
+                        long bytes = (long)(len - plen) * (u16 ? 2L : 4L);
+                        if (bytes < bestBytes) {
+                            bestBytes = bytes;
+                            bestMode = CtModePrefix;
+                            bestParent = pi;
+                            bestSplit = plen;
+                            bestU16 = u16;
+                            bestNSkip = 0;
+                        }
+                    }
+                }
+                // Mode 2: own rows first, then the parent minus sorted skips (derived-first
+                // method order, where overrides shadow the base rows they replace).
+                if (plen >= CtMinSubseq) {
+                    int bi = plen - 1;
+                    int ii = len - 1;
+                    int ns = 0;
+                    int matched = 0;
+                    while (bi >= 0 && ns <= CtMaxSkips) {
+                        if (ii >= 0 && par.Ids[bi] == cur.Ids[ii]) {
+                            matched = matched + 1;
+                            ii = ii - 1;
+                        } else {
+                            if (ns >= CtMaxSkips) { ns = CtMaxSkips + 1; break; }
+                            skips[ns] = bi;
+                            ns = ns + 1;
+                        }
+                        bi = bi - 1;
+                    }
+                    if (ns <= CtMaxSkips && matched >= CtMinSubseq) {
+                        int ownLen = ii + 1;
+                        int maxV = plen - 1;
+                        for (int k = 0; k < ownLen; k = k + 1) {
+                            if (cur.Ids[k] > maxV) { maxV = cur.Ids[k]; }
+                        }
+                        bool u16 = maxV <= 65535;
+                        long bytes = (long)(ns + ownLen) * (u16 ? 2L : 4L);
+                        if (bytes < bestBytes) {
+                            bestBytes = bytes;
+                            bestMode = CtModeSubseq;
+                            bestParent = pi;
+                            bestSplit = ownLen;
+                            bestU16 = u16;
+                            bestNSkip = ns;
+                            // Collected from the end: store ascending.
+                            for (int k = 0; k < ns; k = k + 1) { bestSkips[k] = skips[ns - 1 - k]; }
+                        }
+                    }
+                }
+            }
+
+            int payloadLen = len;
+            if (bestMode == CtModePrefix) { payloadLen = len - bestSplit; }
+            else if (bestMode == CtModeSubseq) { payloadLen = bestNSkip + bestSplit; }
+            nint elemTy = bestU16 ? i16Ty : i32Ty;
+            nint[] elems = new nint[payloadLen];
+            if (bestMode == CtModePrefix) {
+                for (int k = 0; k < payloadLen; k = k + 1) {
+                    elems[k] = this.ctx.ConstInt(elemTy, (ulong)cur.Ids[bestSplit + k], false);
+                }
+            } else if (bestMode == CtModeSubseq) {
+                for (int k = 0; k < bestNSkip; k = k + 1) {
+                    elems[k] = this.ctx.ConstInt(elemTy, (ulong)bestSkips[k], false);
+                }
+                for (int k = 0; k < bestSplit; k = k + 1) {
+                    elems[bestNSkip + k] = this.ctx.ConstInt(elemTy, (ulong)cur.Ids[k], false);
+                }
+            } else {
+                for (int k = 0; k < len; k = k + 1) {
+                    elems[k] = this.ctx.ConstInt(elemTy, (ulong)cur.Ids[k], false);
+                }
+            }
+            int flags = bestMode | (bestU16 ? CtFlagU16 : 0) | ((bestNSkip & 0xFF) << CtNSkipShift);
+            nint tableTy = this.CompactTableType(elemTy, payloadLen);
+            nint[] hv = new nint[6];
+            hv[0] = cur.Method ? methodPool : fieldPool;
+            hv[1] = valuePool;
+            hv[2] = bestParent >= 0 ? this.compactTables[parents[bestParent]].Target : nullPtr;
+            hv[3] = this.CompactI32(bestSplit);
+            hv[4] = this.CompactI32(flags);
+            hv[5] = this.ctx.ConstArray(elemTy, elems);
+            cur.Target = this.CompactPoolGlobal(tableTy, this.ctx.ConstNamedStruct(tableTy, hv),
+                "__zan.refl.compact.table");
+            byIds[key] = cur.Target;
+            parents.Add(order[pos]);
+        }
+
+        for (int i = 0; i < this.pendingTypeOrder.Count; i = i + 1) {
+            int typeId = this.pendingTypeOrder[i];
+            // Unrooted records keep their null initializer; GlobalDCE drops them.
+            if (liveTypes != null && !liveTypes.Contains(typeId)) { continue; }
+            nint[] vals = this.pendingTypeVals[typeId];
+            int ft = -1;
+            int mt = -1;
+            if (this.typeFieldTable.TryGetValue(typeId, out ft) && ft >= 0) {
+                vals[8] = this.compactTables[ft].Target;
+            }
+            if (this.typeMethodTable.TryGetValue(typeId, out mt) && mt >= 0) {
+                vals[10] = this.compactTables[mt].Target;
+            }
+            nint glob = this.typeRecGlobals[typeId];
+            this.mod.SetInitializer(glob, this.ctx.ConstNamedStruct(this.typeRecTy, vals));
+            this.mod.SetGlobalConstant(glob, true);
+        }
+        this.pendingTypeVals.Clear();
+        this.pendingTypeOrder.Clear();
+    }
+
+    private int[] MarkLiveRows(bool method, bool[] tableLive) {
+        int count = method ? this.methodRows.Count : this.fieldRows.Count;
+        int[] map = new int[count];
+        for (int i = 0; i < count; i = i + 1) { map[i] = -1; }
+        for (int t = 0; t < this.compactTables.Count; t = t + 1) {
+            ReflectCompactTable tbl = this.compactTables[t];
+            if (!tableLive[t] || tbl.Method != method) { continue; }
+            for (int k = 0; k < tbl.Ids.Length; k = k + 1) { map[tbl.Ids[k]] = 0; }
+        }
+        int next = 0;
+        for (int i = 0; i < count; i = i + 1) {
+            if (map[i] < 0) { continue; }
+            map[i] = next;
+            next = next + 1;
+        }
+        return map;
+    }
+
+    private void MarkLiveValues(List<int[]> rowVids, int[] rowMap, int[] valueMap) {
+        for (int i = 0; i < rowVids.Count; i = i + 1) {
+            if (rowMap[i] < 0) { continue; }
+            int[] vids = rowVids[i];
+            for (int k = 0; k < vids.Length; k = k + 1) { valueMap[vids[k]] = 0; }
+        }
+    }
+
+    // Forward reachability (Stage0 refl_compact_live_values): from every defined function and
+    // initialized global with non-local linkage (or dllexport), through instruction operands,
+    // initializers and constant operands. A TypeInfo record still has its null placeholder
+    // initializer here, so reaching one expands its deferred slots and the payload values of its
+    // member rows instead. Each value is visited once, so dead cycles never root themselves.
+    // Returns null (everything live) when the walk is unavailable or unsound for this module.
+    private HashSet<int> ComputeLiveTypeRecords() {
+        if (this.ShardedUnit || !LlvmLib.HasModuleWalkSymbols()) { return null; }
+        Dictionary<long, int> recType = new Dictionary<long, int>();
+        for (int i = 0; i < this.pendingTypeOrder.Count; i = i + 1) {
+            int typeId = this.pendingTypeOrder[i];
+            recType[(long)this.typeRecGlobals[typeId]] = typeId;
+        }
+        nint m = this.mod.Handle;
+        HashSet<long> seen = new HashSet<long>();
+        List<nint> work = new List<nint>();
+        nint f = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstFunction, m);
+        while (f != 0) {
+            if (NativeMemory.Invoke<int>(LlvmLib.FnIsDeclaration, f) == 0 && ReflectCodegen.IsLiveRoot(f)) {
+                ReflectCodegen.PushLive(f, seen, work);
+            }
+            f = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextFunction, f);
+        }
+        nint g = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstGlobal, m);
+        while (g != 0) {
+            if (NativeMemory.Invoke<nint>(LlvmLib.FnGetInitializer, g) != 0 && ReflectCodegen.IsLiveRoot(g)) {
+                ReflectCodegen.PushLive(g, seen, work);
+            }
+            g = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextGlobal, g);
+        }
+        nint a = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstGlobalAlias, m);
+        while (a != 0) {
+            if (ReflectCodegen.IsLiveRoot(a)) { ReflectCodegen.PushLive(a, seen, work); }
+            a = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextGlobalAlias, a);
+        }
+
+        HashSet<int> liveTypes = new HashSet<int>();
+        for (int cursor = 0; cursor < work.Count; cursor = cursor + 1) {
+            nint v = work[cursor];
+            int typeId = 0;
+            if (recType.TryGetValue((long)v, out typeId)) {
+                liveTypes.Add(typeId);
+                nint[] vals = this.pendingTypeVals[typeId];
+                for (int k = 0; k < vals.Length; k = k + 1) { ReflectCodegen.PushLive(vals[k], seen, work); }
+                int ti = -1;
+                if (this.typeFieldTable.TryGetValue(typeId, out ti) && ti >= 0) { this.PushTableValues(ti, seen, work); }
+                if (this.typeMethodTable.TryGetValue(typeId, out ti) && ti >= 0) { this.PushTableValues(ti, seen, work); }
+                continue;
+            }
+            if (NativeMemory.Invoke<nint>(LlvmLib.FnIsAFunction, v) != 0) {
+                if (NativeMemory.Invoke<int>(LlvmLib.FnIsDeclaration, v) != 0) { continue; }
+                nint bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstBasicBlock, v);
+                while (bb != 0) {
+                    nint inst = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstInstruction, bb);
+                    while (inst != 0) {
+                        ReflectCodegen.PushConstantOperands(inst, seen, work);
+                        inst = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextInstruction, inst);
+                    }
+                    bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextBasicBlock, bb);
+                }
+                ReflectCodegen.PushConstantOperands(v, seen, work);
+            } else if (NativeMemory.Invoke<nint>(LlvmLib.FnIsAGlobalVariable, v) != 0) {
+                ReflectCodegen.PushLive(NativeMemory.Invoke<nint>(LlvmLib.FnGetInitializer, v), seen, work);
+            } else {
+                ReflectCodegen.PushConstantOperands(v, seen, work);
+            }
+        }
+        return liveTypes;
+    }
+
+    private void PushTableValues(int tableIdx, HashSet<long> seen, List<nint> work) {
+        ReflectCompactTable t = this.compactTables[tableIdx];
+        List<int[]> rowVids = t.Method ? this.methodRowVids : this.fieldRowVids;
+        for (int k = 0; k < t.Ids.Length; k = k + 1) {
+            int[] vids = rowVids[t.Ids[k]];
+            for (int j = 0; j < vids.Length; j = j + 1) {
+                ReflectCodegen.PushLive(this.compactValues[vids[j]], seen, work);
+            }
+        }
+    }
+
+    private static bool IsLiveRoot(nint v) {
+        if (NativeMemory.Invoke<int>(LlvmLib.FnGetDLLStorageClass, v) == 2) { return true; } // DLLExport
+        int linkage = NativeMemory.Invoke<int>(LlvmLib.FnGetLinkage, v);
+        return linkage != LlvmLinkage.Private && linkage != LlvmLinkage.Internal &&
+            linkage != LlvmLinkage.AvailableExternally && linkage != LlvmLinkage.LinkOnceAny &&
+            linkage != LlvmLinkage.LinkOnceOdr && linkage != LlvmLinkage.WeakOdr;
+    }
+
+    private static void PushLive(nint v, HashSet<long> seen, List<nint> work) {
+        if (v == 0 || seen.Contains((long)v)) { return; }
+        seen.Add((long)v);
+        work.Add(v);
+    }
+
+    // Constant operands only: instructions, blocks and metadata are walked structurally.
+    private static void PushConstantOperands(nint user, HashSet<long> seen, List<nint> work) {
+        int n = NativeMemory.Invoke<int>(LlvmLib.FnGetNumOperands, user);
+        for (int i = 0; i < n; i = i + 1) {
+            nint op = NativeMemory.Invoke<nint>(LlvmLib.FnGetOperand, user, (uint)i);
+            if (op != 0 && NativeMemory.Invoke<int>(LlvmLib.FnIsConstant, op) != 0) {
+                ReflectCodegen.PushLive(op, seen, work);
+            }
+        }
+    }
+
+    // ---- Decoding ----
+
+    // i32 zan_refl_tid(ptr table, i64 idx): resolves a logical member index through the
+    // prefix/subsequence parent chain to the row ID stored in some table's payload.
+    private void EmitTableIdHelper(LlvmBuilder b) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i16Ty = this.ctx.Int16Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint[] p = new nint[2]; p[0] = ptrTy; p[1] = i64Ty;
+        this.tyTableId = this.ctx.FunctionType(i32Ty, p, false);
+        this.fnTableId = this.mod.AddFunction("zan_refl_tid", this.tyTableId);
+        this.mod.SetLinkage(this.fnTableId, LlvmLinkage.Internal);
+        nint fn = this.fnTableId;
+
+        nint entry = this.mod.AppendBasicBlock(fn, "entry");
+        nint loop = this.mod.AppendBasicBlock(fn, "loop");
+        nint flat = this.mod.AppendBasicBlock(fn, "flat");
+        nint pfx = this.mod.AppendBasicBlock(fn, "pfx");
+        nint pfxUp = this.mod.AppendBasicBlock(fn, "pfx.up");
+        nint pfxOwn = this.mod.AppendBasicBlock(fn, "pfx.own");
+        nint sub = this.mod.AppendBasicBlock(fn, "sub");
+        nint subOwn = this.mod.AppendBasicBlock(fn, "sub.own");
+        nint subInit = this.mod.AppendBasicBlock(fn, "sub.init");
+        nint skHead = this.mod.AppendBasicBlock(fn, "sk.head");
+        nint skBody = this.mod.AppendBasicBlock(fn, "sk.body");
+        nint skU16 = this.mod.AppendBasicBlock(fn, "sk.u16");
+        nint skU32 = this.mod.AppendBasicBlock(fn, "sk.u32");
+        nint skCmp = this.mod.AppendBasicBlock(fn, "sk.cmp");
+        nint skBump = this.mod.AppendBasicBlock(fn, "sk.bump");
+        nint subUp = this.mod.AppendBasicBlock(fn, "sub.up");
+        nint rd = this.mod.AppendBasicBlock(fn, "rd");
+        nint rdU16 = this.mod.AppendBasicBlock(fn, "rd.u16");
+        nint rdU32 = this.mod.AppendBasicBlock(fn, "rd.u32");
+        nint hdr = this.tableHdrTy;
+        nint pTbl = this.mod.GetParam(fn, 0U);
+        nint pIdx = this.mod.GetParam(fn, 1U);
+        nint one64 = this.ctx.ConstInt(i64Ty, 1UL, false);
+
+        b.PositionAtEnd(entry);
+        b.BuildBr(loop);
+
+        b.PositionAtEnd(loop);
+        nint tPhi = b.BuildPhi(ptrTy, "t");
+        nint idxPhi = b.BuildPhi(i64Ty, "idx");
+        nint split = b.BuildZExt(b.BuildLoad2(i32Ty, b.BuildStructGep2(hdr, tPhi, 3U, "split.p"), "split32"), i64Ty, "split");
+        nint flags = b.BuildLoad2(i32Ty, b.BuildStructGep2(hdr, tPhi, 4U, "flags.p"), "flags");
+        nint mode = b.BuildAnd(flags, this.ctx.ConstInt(i32Ty, 3UL, false), "mode");
+        nint isU16 = b.BuildICmp(LlvmIntPredicate.Ne,
+            b.BuildAnd(flags, this.ctx.ConstInt(i32Ty, (ulong)CtFlagU16, false), "u16b"),
+            this.ctx.ConstInt(i32Ty, 0UL, false), "is.u16");
+        nint data = b.BuildStructGep2(hdr, tPhi, 5U, "data");
+        nint sw = b.BuildSwitch(mode, flat, 2U);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)CtModePrefix, false), pfx);
+        b.AddCase(sw, this.ctx.ConstInt(i32Ty, (ulong)CtModeSubseq, false), sub);
+
+        b.PositionAtEnd(pfx);
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ult, idxPhi, split, "inp"), pfxUp, pfxOwn);
+
+        b.PositionAtEnd(pfxUp);
+        nint pfxParent = b.BuildLoad2(ptrTy, b.BuildStructGep2(hdr, tPhi, 2U, "pp"), "parent");
+        b.BuildBr(loop);
+
+        b.PositionAtEnd(pfxOwn);
+        nint oidx = b.BuildSub(idxPhi, split, "oidx");
+        b.BuildBr(rd);
+
+        b.PositionAtEnd(sub);
+        nint nskip = b.BuildZExt(b.BuildAnd(
+            b.BuildLShr(flags, this.ctx.ConstInt(i32Ty, (ulong)CtNSkipShift, false), "nsr"),
+            this.ctx.ConstInt(i32Ty, 255UL, false), "nskip32"), i64Ty, "nskip");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ult, idxPhi, split, "ino"), subOwn, subInit);
+
+        b.PositionAtEnd(subOwn);
+        nint soidx = b.BuildAdd(nskip, idxPhi, "soidx");
+        b.BuildBr(rd);
+
+        b.PositionAtEnd(subInit);
+        nint bidx0 = b.BuildSub(idxPhi, split, "bidx0");
+        b.BuildBr(skHead);
+
+        b.PositionAtEnd(skHead);
+        nint kPhi = b.BuildPhi(i64Ty, "k");
+        nint bidxPhi = b.BuildPhi(i64Ty, "bidx");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ult, kPhi, nskip, "skmore"), skBody, subUp);
+
+        b.PositionAtEnd(skBody);
+        b.BuildCondBr(isU16, skU16, skU32);
+
+        b.PositionAtEnd(skU16);
+        nint[] k16 = new nint[1]; k16[0] = kPhi;
+        nint sk16 = b.BuildZExt(b.BuildLoad2(i16Ty, b.BuildGep2(i16Ty, data, k16, "sk16p"), "sk16"), i64Ty, "sk16.64");
+        b.BuildBr(skCmp);
+
+        b.PositionAtEnd(skU32);
+        nint[] k32 = new nint[1]; k32[0] = kPhi;
+        nint sk32 = b.BuildZExt(b.BuildLoad2(i32Ty, b.BuildGep2(i32Ty, data, k32, "sk32p"), "sk32"), i64Ty, "sk32.64");
+        b.BuildBr(skCmp);
+
+        b.PositionAtEnd(skCmp);
+        nint skVal = b.BuildPhi(i64Ty, "sk");
+        nint[] skv = new nint[2]; skv[0] = sk16; skv[1] = sk32;
+        nint[] skb = new nint[2]; skb[0] = skU16; skb[1] = skU32;
+        b.AddIncoming(skVal, skv, skb);
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Uge, bidxPhi, skVal, "skge"), skBump, subUp);
+
+        b.PositionAtEnd(skBump);
+        nint bidx1 = b.BuildAdd(bidxPhi, one64, "bidx1");
+        nint k1 = b.BuildAdd(kPhi, one64, "k1");
+        b.BuildBr(skHead);
+
+        nint[] kv = new nint[2]; kv[0] = this.ctx.ConstInt(i64Ty, 0UL, false); kv[1] = k1;
+        nint[] kb = new nint[2]; kb[0] = subInit; kb[1] = skBump;
+        b.AddIncoming(kPhi, kv, kb);
+        nint[] bv = new nint[2]; bv[0] = bidx0; bv[1] = bidx1;
+        b.AddIncoming(bidxPhi, bv, kb);
+
+        b.PositionAtEnd(subUp);
+        nint bidxFin = b.BuildPhi(i64Ty, "bidx.fin");
+        nint[] fv = new nint[2]; fv[0] = bidxPhi; fv[1] = bidxPhi;
+        nint[] fb = new nint[2]; fb[0] = skHead; fb[1] = skCmp;
+        b.AddIncoming(bidxFin, fv, fb);
+        nint subParent = b.BuildLoad2(ptrTy, b.BuildStructGep2(hdr, tPhi, 2U, "spp"), "sparent");
+        b.BuildBr(loop);
+
+        nint[] tv = new nint[3]; tv[0] = pTbl; tv[1] = pfxParent; tv[2] = subParent;
+        nint[] tb = new nint[3]; tb[0] = entry; tb[1] = pfxUp; tb[2] = subUp;
+        b.AddIncoming(tPhi, tv, tb);
+        nint[] iv = new nint[3]; iv[0] = pIdx; iv[1] = idxPhi; iv[2] = bidxFin;
+        b.AddIncoming(idxPhi, iv, tb);
+
+        b.PositionAtEnd(flat);
+        b.BuildBr(rd);
+
+        b.PositionAtEnd(rd);
+        nint ridx = b.BuildPhi(i64Ty, "ridx");
+        nint[] rv = new nint[3]; rv[0] = idxPhi; rv[1] = oidx; rv[2] = soidx;
+        nint[] rb = new nint[3]; rb[0] = flat; rb[1] = pfxOwn; rb[2] = subOwn;
+        b.AddIncoming(ridx, rv, rb);
+        b.BuildCondBr(isU16, rdU16, rdU32);
+
+        b.PositionAtEnd(rdU16);
+        nint[] r16 = new nint[1]; r16[0] = ridx;
+        b.BuildRet(b.BuildZExt(b.BuildLoad2(i16Ty, b.BuildGep2(i16Ty, data, r16, "id16p"), "id16"), i32Ty, "id16.32"));
+
+        b.PositionAtEnd(rdU32);
+        nint[] r32 = new nint[1]; r32[0] = ridx;
+        b.BuildRet(b.BuildLoad2(i32Ty, b.BuildGep2(i32Ty, data, r32, "id32p"), "id32"));
+    }
+
+    // Row pointer for logical member `idx` (any integer width; sign-extended) of `table`.
+    // The caller has already checked the table is non-null and idx is in range.
+    public nint EmitCompactRow(LlvmBuilder b, nint table, nint idx, bool method) {
+        this.EnsureHelpers(b);
+        nint i64Ty = this.ctx.Int64Type();
+        nint idx64 = b.BuildSExtOrBitCast(idx, i64Ty, "refl.idx");
+        nint[] a = new nint[2]; a[0] = table; a[1] = idx64;
+        nint id = b.BuildCall2(this.tyTableId, this.fnTableId, a, "refl.id");
+        nint pool = b.BuildLoad2(this.ctx.PtrType(), b.BuildStructGep2(this.tableHdrTy, table, 0U, "refl.poolp"), "refl.pool");
+        nint[] gi = new nint[1]; gi[0] = b.BuildZExt(id, i64Ty, "refl.id64");
+        return b.BuildInBoundsGep2(method ? this.methodRowTy : this.fieldRowTy, pool, gi, "refl.row");
+    }
+
+    // Loads logical slot `logical` (the historical %zan.refl.field / %zan.refl.method index)
+    // from a physical row, resolving pointer payloads through the table's value pool.
+    public nint EmitCompactSlot(LlvmBuilder b, nint table, nint row, bool method, uint logical) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint rowTy = method ? this.methodRowTy : this.fieldRowTy;
+        int phys = method ? ReflectCodegen.MethodPhysSlot(logical) : ReflectCodegen.FieldPhysSlot(logical);
+        bool scalar = method ? (logical == 2U || logical == 3U) : (logical == 3U || logical == 4U || logical == 5U);
+        if (scalar) {
+            nint sty = (!method && logical == 3U) ? i64Ty : i32Ty;
+            return b.BuildLoad2(sty, b.BuildStructGep2(rowTy, row, (uint)phys, "refl.sp"), "refl.s");
+        }
+        nint vid = b.BuildLoad2(i32Ty, b.BuildStructGep2(rowTy, row, (uint)phys, "refl.vidp"), "refl.vid");
+        nint values = b.BuildLoad2(ptrTy, b.BuildStructGep2(this.tableHdrTy, table, 1U, "refl.vpp"), "refl.values");
+        nint[] gi = new nint[1]; gi[0] = b.BuildZExt(vid, i64Ty, "refl.vid64");
+        return b.BuildLoad2(ptrTy, b.BuildInBoundsGep2(ptrTy, values, gi, "refl.valuep"), "refl.value");
+    }
+
+    private static int FieldPhysSlot(uint logical) {
+        if (logical <= 2U) { return (int)logical; }
+        if (logical == 3U) { return 9; }
+        if (logical == 4U) { return 7; }
+        if (logical == 5U) { return 8; }
+        return (int)logical - 3; // 6..9 -> getter, setter, declAttrs, customAttrs
+    }
+
+    private static int MethodPhysSlot(uint logical) {
+        if (logical <= 1U) { return (int)logical; }
+        if (logical == 2U) { return 6; }
+        if (logical == 3U) { return 7; }
+        return (int)logical - 2; // 4..7 -> paramNames, thunk, declAttrs, customAttrs
+    }
+}

@@ -307,11 +307,28 @@ TypeInfo 仍是指向类型名的值，15 槽头部及各负偏移保持；公�
   将死表塞进共享池会反向保活其字符串、thunk 及其他类型描述。
 
 库与消费方必须以同一新版宿主编译器重建；旧预编译 Zan 库的成员表与新 helper
-不可互读。当前没有库级反射 ABI 版本协商或自动转换。自举编译器独立生成并消费
-旧成员表，不能与宿主紧凑表跨模块交换 TypeInfo 或依赖该表的对象动态反射。
+不可互读。当前没有库级反射 ABI 版本协商或自动转换。
 这里描述实现契约；验收入口是 `publish_reflect_compact_{members,ctor,sharing}`、
 `publish_reflect_compact_ir` 与同版 `emit_lib_windows_reflect_compact`，新增入口的
 通过状态须由本轮实际执行结果给出，不沿用上节既有测试的结论。
+
+**zanc2 的同构实现（`src/compiler/Codegen/ReflectCodegen.Compact.zan`，2026-12）**：
+TypeInfo 仍是 zanc2 自己的 17 槽 `%zan.refl.type`，只有实例字段 [8] 与方法 [10]
+换成紧凑表（构造器、静态字段仍是逐类型数组）。两编译器的表不互通，各自生成各自消费。
+- 表头 `{ptr rows, ptr values, ptr parent, i32 split, i32 flags, [N x i16|i32]}`，
+  flags 低 2 位为模式（0 平铺 / 1 基类前缀 / 2 派生置前 + 基类跳位子序列），bit2 = u16，
+  bits8..15 = 跳位数；`zan_refl_tid(table, i64 idx)` 沿父链解出行 ID。完全相同的 ID 序列
+  共用一张表（兄弟类直接共表，比前缀模式空自有段更省）。
+- 字段行 48 字节：7 个 i32 值 ID（name、typeName、typeRec、getter、setter、declAttrs、
+  customAttrs）+ i32 kind + i32 flags + i64 offset；方法行 32 字节：6 个值 ID（name、ret、
+  paramNames、thunk、declAttrs、customAttrs）+ i32 paramCount + i32 flags。消费方只经
+  `EmitCompactRow` / `EmitCompactSlot`（按旧逻辑槽号取值），不得再 GEP 旧记录类型。
+- 共享前提：thunk 按（callee、静态性、字段类型/偏移）缓存、参数名数组按内容驻留，
+  否则继承行地址不同、永远去不了重。
+- 活性必须在**全部模块级定义之后**判定：`EmitCompactTables` 排在入口包装、析构表、
+  embed 之后（`BuildModuleBodies`）；若放在 `FinalizeModule` 里，`main` 还不存在，
+  用户代码全被判死。并行 codegen 单元里非本单元函数体已被丢弃，根集合各单元不同，
+  所以 `ShardedUnit` 下不剪枝（全部已填充记录保活），保证各单元产物一致。
 
 ## 13. 进程捕获的 deadline 与启动确认
 

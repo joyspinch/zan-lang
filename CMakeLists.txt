@@ -8945,10 +8945,12 @@ if(Python3_Interpreter_FOUND)
       -DWORKDIR=${CMAKE_SOURCE_DIR}
       -P ${CMAKE_SOURCE_DIR}/tests/run_publish_virtual_slot_demand_ir.cmake)
   set_tests_properties(publish_virtual_slot_demand_ir PROPERTIES TIMEOUT 120)
+  # Physical compact reflection ABI is a zanc2 contract (ReflectCodegen.Compact.zan).
   add_test(NAME publish_reflect_compact_ir
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
       -DWORKDIR=${CMAKE_SOURCE_DIR}
+      -DOUT_DIR=${CMAKE_BINARY_DIR}/test-out
       -P ${CMAKE_SOURCE_DIR}/tests/run_publish_reflect_compact_ir.cmake)
   set_tests_properties(publish_reflect_compact_ir PROPERTIES TIMEOUT 120)
   add_test(NAME publish_static_init_demand_ir

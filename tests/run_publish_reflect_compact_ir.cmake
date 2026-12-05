@@ -1,90 +1,136 @@
-# Verify the physical ABI before optimization can fold individual metadata reads.
-# Runtime goldens separately check all public operations and ARC/EH behavior.
-if(NOT ZANC OR NOT WORKDIR)
-  message(FATAL_ERROR "run_publish_reflect_compact_ir: ZANC and WORKDIR are required")
+# Verify zanc2's physical compact reflection ABI (src/compiler/Codegen/ReflectCodegen.Compact.zan)
+# at -O0, before optimization can fold individual metadata reads. Runtime goldens separately
+# check all public operations and ARC/EH behavior.
+if(NOT ZANC OR NOT WORKDIR OR NOT OUT_DIR)
+  message(FATAL_ERROR "run_publish_reflect_compact_ir: ZANC, WORKDIR and OUT_DIR are required")
 endif()
-execute_process(
-  COMMAND "${ZANC}" "${WORKDIR}/tests/conformance/publish_reflect_compact_sharing.zan"
-    --auto-stdlib --publish -O0 --emit-ir
-  WORKING_DIRECTORY "${WORKDIR}"
-  OUTPUT_VARIABLE _ir ERROR_VARIABLE _err RESULT_VARIABLE _rc)
-if(NOT _rc EQUAL 0)
-  message(FATAL_ERROR "compact reflection: compiler failed (rc=${_rc})\n${_err}")
-endif()
-string(REPLACE "\r" "" _ir "${_ir}")
+file(MAKE_DIRECTORY "${OUT_DIR}")
+
+function(_compact_emit_ir _name _out_var)
+  set(_ll "${OUT_DIR}/publish_reflect_compact_ir_${_name}.ll")
+  file(REMOVE "${_ll}")
+  execute_process(
+    COMMAND "${ZANC}" "${WORKDIR}/tests/conformance/${_name}.zan"
+      --auto-stdlib --publish -O0 --emit ll -o "${_ll}"
+    WORKING_DIRECTORY "${WORKDIR}"
+    OUTPUT_VARIABLE _out ERROR_VARIABLE _err RESULT_VARIABLE _rc)
+  if(NOT _rc EQUAL 0 OR NOT EXISTS "${_ll}")
+    message(FATAL_ERROR "compact reflection: compiler failed on ${_name} (rc=${_rc})\n${_err}")
+  endif()
+  file(READ "${_ll}" _ir)
+  string(REPLACE "\r" "" _ir "${_ir}")
+  set(${_out_var} "${_ir}" PARENT_SCOPE)
+endfunction()
+
+set(_table_re "@__zan\\.refl\\.compact\\.table[.0-9]*")
+
+# ---- Sibling sharing: eight classes inheriting the same two methods and one field ----
+_compact_emit_ir(publish_reflect_compact_sharing _ir)
 foreach(_required "define" "compact sharing PASS" "CompactSharedValue" "OnShared" "OnSecond"
-    "@__zan.refl.compact.fields" "@__zan.refl.compact.methods" "@__zan.refl.compact.values")
+    "@__zan.refl.compact.fields" "@__zan.refl.compact.methods" "@__zan.refl.compact.values"
+    "define internal i32 @zan_refl_tid(")
   string(FIND "${_ir}" "${_required}" _pos)
   if(_pos EQUAL -1)
     message(FATAL_ERROR "compact reflection: missing positive control ${_required}")
   endif()
 endforeach()
-foreach(_forbidden "__zan.refl.compact.fields.pending" "__zan.refl.compact.methods.pending"
-    "__zan.refl.compact.values.pending" "COMPACT_DEAD_FIELD_MUST_BE_ABSENT"
-    "COMPACT_DEAD_HOOK_MUST_BE_ABSENT")
+# Unrooted descriptors (no emitted root reaches them) must not ride into a shared pool.
+foreach(_forbidden "COMPACT_DEAD_FIELD_MUST_BE_ABSENT" "COMPACT_DEAD_HOOK_MUST_BE_ABSENT")
   string(FIND "${_ir}" "${_forbidden}" _pos)
   if(NOT _pos EQUAL -1)
-    message(FATAL_ERROR "compact reflection: retained ${_forbidden}")
+    message(FATAL_ERROR "compact reflection: retained dead payload ${_forbidden}")
   endif()
 endforeach()
-# Compiler-only logical arrays must be gone even at -O0, rather than relying on
-# GlobalDCE to hide an incomplete physical representation migration.
-string(REGEX MATCH "@[A-Za-z0-9_.$]*(refl\\.fields\\.|refl\\.enum\\.|refl\\.mtab\\.|refl\\.ctors\\.|refl\\.ctor\\.)[^\n]*=" _legacy "${_ir}")
+# The per-type logical record arrays must never be emitted, even at -O0.
+string(REGEX MATCH "@zan_refl_(fields|methods)_[0-9]+ = [^\n]*" _legacy "${_ir}")
 if(_legacy)
-  message(FATAL_ERROR "compact reflection: old physical member table survives: ${_legacy}")
+  message(FATAL_ERROR "compact reflection: per-type logical member array survives: ${_legacy}")
 endif()
-string(REGEX MATCH "@__zan\\.refl\\.compact\\.fields = [^\n]*constant \\[([0-9]+) x \\{ i32, i32, i32, i32, i32, i32, i64, i32, i32 \\}\\]" _field_pool "${_ir}")
+string(REGEX MATCH "@__zan\\.refl\\.compact\\.fields = private unnamed_addr constant \\[([0-9]+) x \\{ i32, i32, i32, i32, i32, i32, i32, i32, i32, i64 \\}\\]" _field_pool "${_ir}")
 if(NOT _field_pool)
-  message(FATAL_ERROR "compact reflection: missing 40-byte field record pool")
+  message(FATAL_ERROR "compact reflection: missing 48-byte field record pool")
 endif()
 set(_field_rows "${CMAKE_MATCH_1}")
-string(REGEX MATCH "@__zan\\.refl\\.compact\\.methods = [^\n]*constant \\[([0-9]+) x \\{ i32, i32, i32, i32, i32, i32, i32, i32 \\}\\]" _method_pool "${_ir}")
+string(REGEX MATCH "@__zan\\.refl\\.compact\\.methods = private unnamed_addr constant \\[([0-9]+) x \\{ i32, i32, i32, i32, i32, i32, i32, i32 \\}\\]" _method_pool "${_ir}")
 if(NOT _method_pool)
   message(FATAL_ERROR "compact reflection: missing 32-byte method record pool")
 endif()
 set(_method_rows "${CMAKE_MATCH_1}")
-# Every inherited method must share its callable payload as well as signature.
-# Fresh owner-specific wrappers would prevent record interning.
+
+# Every inherited method shares one invoke wrapper: exactly one thunk forwards to the base
+# body, and that body is a live field calculation rather than a pruned stub.
 foreach(_method OnShared OnSecond)
-  string(REGEX MATCHALL "define internal (void|i64) @[^ (\n]*__zan\\.refl\\.thunk\\.[^ (\n]*CompactSharingBase_${_method}[^ (\n]*\\(" _thunks "${_ir}")
-  list(LENGTH _thunks _thunk_count)
-  if(NOT _thunk_count EQUAL 1)
-    message(FATAL_ERROR "compact reflection: ${_method} has ${_thunk_count} wrappers, expected one")
+  string(REGEX MATCHALL "call i32 @zan_fn_[0-9]+_CompactSharingBase_${_method}\\(" _calls "${_ir}")
+  list(LENGTH _calls _call_count)
+  if(NOT _call_count EQUAL 1)
+    message(FATAL_ERROR "compact reflection: ${_method} has ${_call_count} wrappers, expected one")
   endif()
-  # A valid pooled thunk can still point at a pruned `dead: unreachable` body.
-  # Require both the direct forwarding edge and an executable field calculation.
-  string(REGEX MATCH "define internal (void|i64) @[^ (\n]*__zan\\.refl\\.thunk\\.[^ (\n]*CompactSharingBase_${_method}[^ (\n]*\\([^}]*\n\\}" _thunk_body "${_ir}")
-  if(NOT _thunk_body MATCHES "call i32 @CompactSharingBase_${_method}\\(")
-    message(FATAL_ERROR "compact reflection: ${_method} thunk lost its actual callee")
+  string(REGEX MATCH "define internal ptr @zan_refl_meth_[0-9]+\\([^\n]*\\{[^}]*call i32 @zan_fn_[0-9]+_CompactSharingBase_${_method}\\(" _thunk "${_ir}")
+  if(NOT _thunk)
+    message(FATAL_ERROR "compact reflection: ${_method} wrapper is not a reflection thunk")
   endif()
-  string(REGEX MATCH "define [^\n]* @CompactSharingBase_${_method}\\([^\n]*\\{[^}]*\n\\}" _body "${_ir}")
-  if(NOT _body OR _body MATCHES "unreachable|@llvm\\.trap|dead_stub")
+  string(REGEX MATCH "define [^\n]* @zan_fn_[0-9]+_CompactSharingBase_${_method}\\([^\n]*\\{[^}]*\n\\}" _body "${_ir}")
+  if(NOT _body OR _body MATCHES "unreachable|@llvm\\.trap")
     message(FATAL_ERROR "compact reflection: ${_method} target is missing or a dead body")
   endif()
   if(NOT _body MATCHES "load i32" OR NOT _body MATCHES "ret i32")
     message(FATAL_ERROR "compact reflection: ${_method} target lost its field calculation")
   endif()
 endforeach()
-# Tables carry native record/payload bases and i32 IDs. Count references to the
-# same method ID pair, proving the eight sibling tables reuse physical rows.
-string(REGEX MATCHALL "constant \\{ ptr, ptr, \\[2 x i32\\] \\} \\{ ptr @__zan\\.refl\\.compact\\.methods, ptr @__zan\\.refl\\.compact\\.values, \\[2 x i32\\] \\[i32 [0-9]+, i32 [0-9]+\\] \\}" _sibling_tables "${_ir}")
-list(LENGTH _sibling_tables _table_count)
-if(_table_count LESS 8)
-  message(FATAL_ERROR "compact reflection: expected eight sibling method index tables, got ${_table_count}")
-endif()
-set(_most_shared 0)
-foreach(_candidate IN LISTS _sibling_tables)
-  set(_same 0)
-  foreach(_table IN LISTS _sibling_tables)
-    if(_table STREQUAL _candidate)
-      math(EXPR _same "${_same} + 1")
+
+# The sibling TypeInfo records reference one shared field table and one shared method table
+# (identical ID lists are one physical table), indexed by u16 row IDs.
+string(REGEX MATCHALL "\n@zan_refl_type_[0-9]+ = [^\n]*" _records "${_ir}")
+set(_refs "")
+foreach(_rec IN LISTS _records)
+  string(REGEX MATCHALL "${_table_re}" _rec_tables "${_rec}")
+  list(APPEND _refs ${_rec_tables})
+endforeach()
+set(_shared_methods 0)
+set(_shared_fields 0)
+set(_seen "")
+foreach(_t IN LISTS _refs)
+  list(FIND _seen "${_t}" _seen_at)
+  if(NOT _seen_at EQUAL -1)
+    continue()
+  endif()
+  list(APPEND _seen "${_t}")
+  set(_n 0)
+  foreach(_u IN LISTS _refs)
+    if(_u STREQUAL _t)
+      math(EXPR _n "${_n} + 1")
     endif()
   endforeach()
-  if(_same GREATER _most_shared)
-    set(_most_shared ${_same})
+  string(REPLACE "." "\\." _t_re "${_t}")
+  string(REGEX MATCH "\n${_t_re} = private unnamed_addr constant \\{ ptr, ptr, ptr, i32, i32, \\[[0-9]+ x i16\\] \\} \\{ ptr @__zan\\.refl\\.compact\\.(fields|methods), ptr @__zan\\.refl\\.compact\\.values," _def "${_ir}")
+  if(NOT _def)
+    continue()
+  endif()
+  if(CMAKE_MATCH_1 STREQUAL "methods" AND _n GREATER _shared_methods)
+    set(_shared_methods ${_n})
+  elseif(CMAKE_MATCH_1 STREQUAL "fields" AND _n GREATER _shared_fields)
+    set(_shared_fields ${_n})
   endif()
 endforeach()
-if(_most_shared LESS 8)
-  message(FATAL_ERROR "compact reflection: eight siblings do not share one method ID pair")
+if(_shared_methods LESS 8 OR _shared_fields LESS 8)
+  message(FATAL_ERROR "compact reflection: eight siblings do not share u16 member tables (methods ${_shared_methods}, fields ${_shared_fields})")
 endif()
-message(STATUS "publish_reflect_compact_ir: shared ${_field_rows} field/${_method_rows} method records; native table bases and i32 indices; no logical arrays")
+
+# ---- Inheritance chains: prefix-mode field tables and skip-list method tables ----
+_compact_emit_ir(publish_reflect_compact_chain _chain)
+string(REGEX MATCHALL "\n${_table_re} = private unnamed_addr constant \\{ ptr, ptr, ptr, i32, i32, \\[[0-9]+ x i(16|32)\\] \\} \\{ ptr @__zan\\.refl\\.compact\\.(fields|methods), ptr @__zan\\.refl\\.compact\\.values, ptr ${_table_re}, i32 [0-9]+, i32 [0-9]+," _chained "${_chain}")
+set(_prefix 0)
+set(_subseq 0)
+foreach(_c IN LISTS _chained)
+  string(REGEX MATCH "compact\\.(fields|methods), ptr @__zan\\.refl\\.compact\\.values, ptr [^,]+, i32 [0-9]+, i32 ([0-9]+),$" _m "${_c}")
+  math(EXPR _mode "${CMAKE_MATCH_2} & 3")
+  if(CMAKE_MATCH_1 STREQUAL "fields" AND _mode EQUAL 1)
+    math(EXPR _prefix "${_prefix} + 1")
+  elseif(CMAKE_MATCH_1 STREQUAL "methods" AND _mode EQUAL 2)
+    math(EXPR _subseq "${_subseq} + 1")
+  endif()
+endforeach()
+if(_prefix LESS 1 OR _subseq LESS 1)
+  message(FATAL_ERROR "compact reflection: chain lacks prefix field (${_prefix}) or skip-list method (${_subseq}) tables")
+endif()
+message(STATUS "publish_reflect_compact_ir: ${_field_rows} field/${_method_rows} method rows; siblings share tables (methods x${_shared_methods}, fields x${_shared_fields}); chain prefix x${_prefix}, skip-list x${_subseq}")
