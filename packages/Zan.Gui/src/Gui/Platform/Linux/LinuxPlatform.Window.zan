@@ -1,5 +1,6 @@
 #if LINUX && !ANDROID && !OHOS
 using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Gui;
 using Gui.Backend;
@@ -40,6 +41,11 @@ public partial class LinuxPlatform {
         }
         LinuxWinRecord rec = new LinuxWinRecord(xid, gc, w, h);
         LinuxPlatform.windows.Add(rec);
+        long imeFilter = LinuxPlatform.ImeCreateIc(rec);
+        if (imeFilter != 0L && LinuxPlatform.fnXSelectInput != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXSelectInput, LinuxPlatform.dpy, xid, LinuxPlatform.X11EventMask | imeFilter);
+        }
+        LinuxPlatform.DndMarkAware(xid);
         if (LinuxPlatform.primaryWin == (nint)0) {
             LinuxPlatform.primaryWin = xid;
             LinuxPlatform.lastWinW = w;
@@ -93,7 +99,44 @@ public partial class LinuxPlatform {
         this.SetPosition(hwnd, px, py);
     }
 
-    public double RefreshRate(nint hwnd) { return 60.0; }
+    // XRandR 当前模式的刷新率（整数 Hz），1 秒缓存；拿不到退回 60。
+    private static bool xrrLoaded = false;
+    private static nint fnXrrGetScreenInfo = (nint)0;
+    private static nint fnXrrConfigCurrentRate = (nint)0;
+    private static nint fnXrrFreeScreenConfigInfo = (nint)0;
+    private static double cachedRefreshHz = 60.0;
+    private static long cachedRefreshUs = 0L;
+
+    public double RefreshRate(nint hwnd) {
+        long nowUs = Stopwatch.GetMicroseconds();
+        if (LinuxPlatform.cachedRefreshUs > 0L && nowUs - LinuxPlatform.cachedRefreshUs < 1000000L) {
+            return LinuxPlatform.cachedRefreshHz;
+        }
+        if (!LinuxPlatform.xrrLoaded) {
+            LinuxPlatform.xrrLoaded = true;
+            nint lib = Interop.Load("libXrandr.so.2");
+            if (lib == (nint)0) { lib = Interop.Load("libXrandr.so"); }
+            if (lib != (nint)0) {
+                LinuxPlatform.fnXrrGetScreenInfo = Interop.Symbol(lib, "XRRGetScreenInfo");
+                LinuxPlatform.fnXrrConfigCurrentRate = Interop.Symbol(lib, "XRRConfigCurrentRate");
+                LinuxPlatform.fnXrrFreeScreenConfigInfo = Interop.Symbol(lib, "XRRFreeScreenConfigInfo");
+            }
+        }
+        double hz = 60.0;
+        nint target = hwnd != (nint)0 ? hwnd : (LinuxPlatform.primaryWin != (nint)0 ? LinuxPlatform.primaryWin : LinuxPlatform.rootWin);
+        if (LinuxPlatform.dpy != (nint)0 && target != (nint)0 && LinuxPlatform.fnXrrGetScreenInfo != (nint)0 &&
+            LinuxPlatform.fnXrrConfigCurrentRate != (nint)0 && LinuxPlatform.fnXrrFreeScreenConfigInfo != (nint)0) {
+            nint cfg = NativeMemory.InvokeWithCC<nint>("c", LinuxPlatform.fnXrrGetScreenInfo, LinuxPlatform.dpy, target);
+            if (cfg != (nint)0) {
+                short rate = NativeMemory.InvokeWithCC<short>("c", LinuxPlatform.fnXrrConfigCurrentRate, cfg);
+                NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXrrFreeScreenConfigInfo, cfg);
+                hz = X11Input.SanitizeRefreshRate((int)rate);
+            }
+        }
+        LinuxPlatform.cachedRefreshHz = hz;
+        LinuxPlatform.cachedRefreshUs = nowUs;
+        return hz;
+    }
     public bool RequestDisplayFrame(nint hwnd) { return false; }
     public bool TakeDisplayFrame(nint hwnd) { return false; }
 
@@ -215,6 +258,11 @@ public partial class LinuxPlatform {
                 LinuxWinRecord rec = LinuxPlatform.windows[i];
                 if (rec.Xid == hwnd) {
                     rec.ChromeHitTest = null;
+                    if (rec.DndPending) {
+                        LinuxPlatform.DndReply(hwnd, rec.DndSource, LinuxPlatform.atomXdndFinished, false, 0L);
+                    }
+                    LinuxPlatform.DndReset(rec);
+                    LinuxPlatform.ImeDestroyIc(rec);
                     if (rec.Gc != (nint)0 && LinuxPlatform.fnXFreeGC != (nint)0) {
                         NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXFreeGC, LinuxPlatform.dpy, rec.Gc);
                     }

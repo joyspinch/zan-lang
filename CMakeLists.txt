@@ -7188,6 +7188,19 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
       TIMEOUT 360 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} ENVIRONMENT "ZAN_RT_HARD=1")
   endforeach()
 
+  # 纯 Zan Linux/X11 平台层的解码/映射纯函数（滚轮 6/7、LeaveNotify、XIM 字符、Xft.dpi、XDND uri-list）；任意宿主可跑。
+  add_test(NAME case_gui_x11_input_decode
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC=$<TARGET_FILE:zanc>
+      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/x11_input_decode_test.zan
+      -DSTDLIB_STAMP=${_stdlib_stamp}
+      "-DZANC_ARGS=--auto-stdlib;--package-project;${CMAKE_SOURCE_DIR};--subsystem;console"
+      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/x11_input_decode_test.out
+      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_gui_x11_input_decode${_exe_ext}
+      -DWORKDIR=${CMAKE_SOURCE_DIR}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+  set_tests_properties(case_gui_x11_input_decode PROPERTIES TIMEOUT 180 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
   # Zan.Gui 常用控件（3f7ec50fd 拆包时误删后恢复）：控件单测，基准在 tests/conformance/gui_<name>.out。
   foreach(_widget_case carousel childwindow_budget colorpicker countdown dynamictags formgroup
       numberanimation rate steps timeline transfer watermark)

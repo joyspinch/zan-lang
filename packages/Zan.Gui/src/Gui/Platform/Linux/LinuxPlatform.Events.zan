@@ -13,35 +13,6 @@ namespace Gui.Platform.Linux;
 
 // Linux/X11 事件泵、键码映射、光标/DPI/剪贴板与宿主能力实现。
 public partial class LinuxPlatform {
-    private static int MapMods(int state) {
-        int m = 0;
-        if ((state & 4) != 0) { m = m | 1; }
-        if ((state & 1) != 0) { m = m | 2; }
-        if ((state & 8) != 0) { m = m | 4; }
-        return m;
-    }
-
-    private static int MapKeysymToVk(long ks) {
-        if (ks == 0xFF1BL) { return 27; }
-        if (ks == 0xFF0DL || ks == 0xFF8DL) { return 13; }
-        if (ks == 0xFF09L) { return 9; }
-        if (ks == 0xFF08L) { return 8; }
-        if (ks == 0xFFFFL) { return 46; }
-        if (ks == 0xFF51L) { return 37; }
-        if (ks == 0xFF52L) { return 38; }
-        if (ks == 0xFF53L) { return 39; }
-        if (ks == 0xFF54L) { return 40; }
-        if (ks == 0xFF50L) { return 36; }
-        if (ks == 0xFF57L) { return 35; }
-        if (ks == 0xFF55L) { return 33; }
-        if (ks == 0xFF56L) { return 34; }
-        if (ks == 0xFF63L) { return 45; }
-        if (ks >= 0xFFBEL && ks <= 0xFFC9L) { return 112 + (int)(ks - 0xFFBEL); }
-        if (ks >= 97L && ks <= 122L) { return (int)(ks - 32L); }
-        if (ks >= 32L && ks <= 126L) { return (int)ks; }
-        return (int)(ks & 0xFFL);
-    }
-
     private static void PushEvent(int kind, int x, int y, int button, int keycode, int mods, nint hwnd) {
         LinuxPlatform.EnsureState();
         LinuxPlatform.eventQueue.Add(new LinuxEventEntry(kind, x, y, button, keycode, mods, 0, hwnd));
@@ -53,6 +24,11 @@ public partial class LinuxPlatform {
         }
         while (NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXPending, LinuxPlatform.dpy) > 0) {
             NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXNextEvent, LinuxPlatform.dpy, LinuxPlatform.evBuf);
+            // XIM 预编辑期间输入法要先吃掉按键（以及它自己的协议事件）。
+            if (LinuxPlatform.fnXFilterEvent != (nint)0 &&
+                NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXFilterEvent, LinuxPlatform.evBuf, (nint)0) != 0) {
+                continue;
+            }
             LinuxPlatform.DecodeX11Event(LinuxPlatform.evBuf);
         }
     }
@@ -65,7 +41,7 @@ public partial class LinuxPlatform {
             int my = Marshal.ReadInt32(buf, 68);
             LinuxPlatform.lastRootX = Marshal.ReadInt32(buf, 72);
             LinuxPlatform.lastRootY = Marshal.ReadInt32(buf, 76);
-            int mods = LinuxPlatform.MapMods(Marshal.ReadInt32(buf, 80));
+            int mods = X11Input.MapMods(Marshal.ReadInt32(buf, 80));
             if (LinuxPlatform.pointerLockWin == win && win != (nint)0) {
                 int dx = mx - LinuxPlatform.warpCx;
                 int dy = my - LinuxPlatform.warpCy;
@@ -79,6 +55,13 @@ public partial class LinuxPlatform {
                 }
             }
             LinuxPlatform.PushEvent(1, mx, my, 0, 0, mods, win);
+        } else if (evType == 8) { // LeaveNotify（XCrossingEvent: mode@80 detail@84 state@96）
+            int mode = Marshal.ReadInt32(buf, 80);
+            int detail = Marshal.ReadInt32(buf, 84);
+            if (win != (nint)0 && win != LinuxPlatform.pointerLockWin && X11Input.LeaveClearsHover(mode, detail)) {
+                int mods = X11Input.MapMods(Marshal.ReadInt32(buf, 96));
+                LinuxPlatform.PushEvent(1, X11Input.PointerOutside, X11Input.PointerOutside, 0, 0, mods, win);
+            }
         } else if (evType == 4 || evType == 5) { // ButtonPress / ButtonRelease
             int mx = Marshal.ReadInt32(buf, 64);
             int my = Marshal.ReadInt32(buf, 68);
@@ -86,16 +69,16 @@ public partial class LinuxPlatform {
             int ry = Marshal.ReadInt32(buf, 76);
             LinuxPlatform.lastRootX = rx;
             LinuxPlatform.lastRootY = ry;
-            int mods = LinuxPlatform.MapMods(Marshal.ReadInt32(buf, 80));
+            int mods = X11Input.MapMods(Marshal.ReadInt32(buf, 80));
             int btn = Marshal.ReadInt32(buf, 84);
-            if (btn == 4 || btn == 5) {
+            if (X11Input.IsWheelButton(btn)) {
                 if (evType == 4) {
-                    LinuxPlatform.PushEvent(13, mx, my, 0, btn == 4 ? 120 : -120, mods, win);
+                    LinuxPlatform.PushEvent(13, mx, my, 0, X11Input.WheelDelta(btn), X11Input.WheelMods(btn, mods), win);
                 }
-            } else if (btn != 6 && btn != 7) {
+            } else {
                 if (evType == 4 && btn == 1) {
                     LinuxWinRecord rec = LinuxPlatform.FindWin(win);
-                    if (rec != null && rec.ChromeHitTest != null) {
+                    if (rec != null && rec.ChromeHitTest != null && win != LinuxPlatform.pointerLockWin) {
                         int hit = rec.ChromeHitTest(win, mx, my);
                         if (hit == WindowHitRegion.Caption) {
                             LinuxPlatform.BeginNetWmMove(win, rx, ry);
@@ -103,29 +86,16 @@ public partial class LinuxPlatform {
                         }
                     }
                 }
-                int abiBtn = btn == 3 ? 1 : (btn == 2 ? 2 : btn - 1);
-                LinuxPlatform.PushEvent(evType == 4 ? 2 : 3, mx, my, abiBtn, 0, mods, win);
+                LinuxPlatform.PushEvent(evType == 4 ? 2 : 3, mx, my, X11Input.AbiButton(btn), 0, mods, win);
             }
-        } else if (evType == 2 || evType == 3) { // KeyPress / KeyRelease
-            int mods = LinuxPlatform.MapMods(Marshal.ReadInt32(buf, 80));
+        } else if (evType == 2) { // KeyPress
+            LinuxPlatform.DecodeKeyPress(buf, win);
+        } else if (evType == 3) { // KeyRelease
+            int mods = X11Input.MapMods(Marshal.ReadInt32(buf, 80));
             long ks = LinuxPlatform.fnXLookupKeysym != (nint)0
                 ? NativeMemory.InvokeWithCC<long>("c", LinuxPlatform.fnXLookupKeysym, buf, 0)
-                : (long)Marshal.ReadInt32(buf, 84);
-            int vk = LinuxPlatform.MapKeysymToVk(ks);
-            LinuxPlatform.PushEvent(evType == 2 ? 4 : 5, 0, 0, 0, vk, mods, win);
-            if (evType == 2 && LinuxPlatform.fnXLookupString != (nint)0) {
-                nint cbuf = LinuxPlatform.keyStrBuf;
-                nint ksOut = LinuxPlatform.keySymBuf;
-                if (cbuf != (nint)0 && ksOut != (nint)0) {
-                    int n = NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXLookupString, buf, cbuf, 31, ksOut, (nint)0);
-                    for (int i = 0; i < n; i = i + 1) {
-                        int ch = Marshal.ReadByte(cbuf, i) & 255;
-                        if (ch >= 32 && ch != 127) {
-                            LinuxPlatform.PushEvent(6, 0, 0, 0, ch, mods, win);
-                        }
-                    }
-                }
-            }
+                : 0L;
+            LinuxPlatform.PushEvent(5, 0, 0, 0, X11Input.MapKeysymToVk(ks), mods, win);
         } else if (evType == 22) { // ConfigureNotify
             int nw = Marshal.ReadInt32(buf, 56);
             int nh = Marshal.ReadInt32(buf, 60);
@@ -144,18 +114,51 @@ public partial class LinuxPlatform {
                 LinuxPlatform.PushEvent(7, nw, nh, 0, 0, 0, win);
             }
         } else if (evType == 33) { // ClientMessage
+            if (LinuxPlatform.HandleDndClientMessage(buf, win)) { return; }
             long msgAtom = Marshal.ReadInt64(buf, 40);
             long data0 = Marshal.ReadInt64(buf, 56);
             if (msgAtom == LinuxPlatform.atomWmProtocols && data0 == LinuxPlatform.atomWmDelete) {
                 LinuxPlatform.PushEvent(8, 0, 0, 0, 0, 0, win);
             }
-        } else if (evType == 9) { // FocusIn
+        } else if (evType == 31) { // SelectionNotify（XDND 数据到达）
+            LinuxPlatform.HandleDndSelection(buf);
+        } else if (evType == 9) { // FocusIn（XFocusChangeEvent: mode@40 detail@44）
+            if (!X11Input.FocusChangeCounts(Marshal.ReadInt32(buf, 40), Marshal.ReadInt32(buf, 44))) { return; }
+            // 跨平台 ABI 没有“获得焦点”事件（Win32 WM_SETFOCUS 同样不发），只同步状态与输入法焦点。
             LinuxWinRecord w = LinuxPlatform.FindWin(win);
-            if (w != null) { w.Focused = true; }
+            if (w != null) {
+                w.Focused = true;
+                LinuxPlatform.ImeSyncFocus(w);
+            }
         } else if (evType == 10) { // FocusOut
+            if (!X11Input.FocusChangeCounts(Marshal.ReadInt32(buf, 40), Marshal.ReadInt32(buf, 44))) { return; }
             LinuxWinRecord w = LinuxPlatform.FindWin(win);
-            if (w != null) { w.Focused = false; }
+            if (w != null) {
+                w.Focused = false;
+                LinuxPlatform.ImeSyncFocus(w);
+            }
             LinuxPlatform.PushEvent(9, 0, 0, 0, 0, 0, win);
+        }
+    }
+
+    // KeyPress：keydown 用未加 Shift 的 keysym 求 vk；字符走 XIM（Xutf8LookupString）拿 UTF-8，
+    // 无 XIC 时退回 XLookupString（仅 Latin-1）。输入法提交文本是 keycode 0 的合成 KeyPress，不发 keydown。
+    private static void DecodeKeyPress(nint buf, nint win) {
+        int mods = X11Input.MapMods(Marshal.ReadInt32(buf, 80));
+        int keycode = Marshal.ReadInt32(buf, 84);
+        long ks = (keycode != 0 && LinuxPlatform.fnXLookupKeysym != (nint)0)
+            ? NativeMemory.InvokeWithCC<long>("c", LinuxPlatform.fnXLookupKeysym, buf, 0)
+            : 0L;
+        int vk = keycode != 0 ? X11Input.MapKeysymToVk(ks) : 0;
+        if (keycode != 0) {
+            LinuxPlatform.PushEvent(4, 0, 0, 0, vk, mods, win);
+        }
+        string text = LinuxPlatform.LookupKeyText(buf, win);
+        List<int> codes = LinuxPlatform.charScratch;
+        codes.Clear();
+        X11Input.AppendKeyChars(vk, mods, text, codes);
+        for (int i = 0; i < codes.Count; i = i + 1) {
+            LinuxPlatform.PushEvent(6, 0, 0, 0, codes[i], mods, win);
         }
     }
 
@@ -290,7 +293,15 @@ public partial class LinuxPlatform {
     public int DpiScale() {
         if (LinuxPlatform.cachedScale > 0) { return LinuxPlatform.cachedScale; }
         int scale = 100;
-        if (LinuxPlatform.dpy != (nint)0 && LinuxPlatform.fnXDisplayWidth != (nint)0 && LinuxPlatform.fnXDisplayWidthMM != (nint)0) {
+        // 桌面环境的 HiDPI 设定（GNOME/KDE/Xfce 的缩放都写进 Xft.dpi）优先；没有再按物理尺寸估算。
+        int xftDpi = 0;
+        if (LinuxPlatform.dpy != (nint)0 && LinuxPlatform.fnXResourceManagerString != (nint)0) {
+            nint res = NativeMemory.InvokeWithCC<nint>("c", LinuxPlatform.fnXResourceManagerString, LinuxPlatform.dpy);
+            if (res != (nint)0) { xftDpi = X11Input.ParseXftDpi(Marshal.PtrToStringUtf8(res)); }
+        }
+        if (xftDpi > 0) {
+            scale = X11Input.ScaleFromDpi(xftDpi);
+        } else if (LinuxPlatform.dpy != (nint)0 && LinuxPlatform.fnXDisplayWidth != (nint)0 && LinuxPlatform.fnXDisplayWidthMM != (nint)0) {
             int px = NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXDisplayWidth, LinuxPlatform.dpy, LinuxPlatform.screen);
             int mm = NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXDisplayWidthMM, LinuxPlatform.dpy, LinuxPlatform.screen);
             if (px > 0 && mm > 0) {
@@ -313,8 +324,9 @@ public partial class LinuxPlatform {
         string s = NativeClipboard.GetText();
         return s != null ? s : "";
     }
-    public void ImeSetCaret(int x, int y) { }
-    public void ImeSetOpen(bool on) { }
+    public void ImeSetCaret(int x, int y) { LinuxPlatform.ImeMoveSpot(x, y); }
+    public void ImeSetOpen(bool on) { LinuxPlatform.ImeOpen(on); }
+    // XIM over-the-spot / root 风格由输入法自己绘制预编辑串，应用拿不到组合中文本。
     public string ImeComposing() { return ""; }
     public int[] AppIconPixels() { return null; }
     public int AppIconSide() { return 0; }

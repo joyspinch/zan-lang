@@ -1,0 +1,261 @@
+#if LINUX && !ANDROID && !OHOS
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
+namespace Gui.Platform.Linux;
+
+// Linux/X11 文件拖放（XDND v3–5，只收 text/uri-list 的本地文件）。落下后路径进 droppedFiles，
+// 并像 Win32 WM_DROPFILES 一样发 kind 9（带落点坐标），App 在 kind 9 上检查 DropPending()。
+public partial class LinuxPlatform {
+    private const int DndVersion = 5;
+    private const int DndTimeoutMs = 1000;
+    private const int DndMaxBytes = 4 * 1024 * 1024;
+
+    private static nint fnXGetWindowProperty = (nint)0;
+    private static nint fnXConvertSelection = (nint)0;
+    private static nint fnXGetSelectionOwner = (nint)0;
+    private static nint fnXTranslateCoordinates = (nint)0;
+
+    private static long atomXdndAware = 0L;
+    private static long atomXdndEnter = 0L;
+    private static long atomXdndPosition = 0L;
+    private static long atomXdndStatus = 0L;
+    private static long atomXdndLeave = 0L;
+    private static long atomXdndDrop = 0L;
+    private static long atomXdndFinished = 0L;
+    private static long atomXdndSelection = 0L;
+    private static long atomXdndActionCopy = 0L;
+    private static long atomXdndTypeList = 0L;
+    private static long atomUriList = 0L;
+    private static long atomDndProperty = 0L;
+
+    private static void LoadDndSymbols(nint lib) {
+        LinuxPlatform.fnXGetWindowProperty = Interop.Symbol(lib, "XGetWindowProperty");
+        LinuxPlatform.fnXConvertSelection = Interop.Symbol(lib, "XConvertSelection");
+        LinuxPlatform.fnXGetSelectionOwner = Interop.Symbol(lib, "XGetSelectionOwner");
+        LinuxPlatform.fnXTranslateCoordinates = Interop.Symbol(lib, "XTranslateCoordinates");
+    }
+
+    private static void DndInternAtoms() {
+        LinuxPlatform.atomXdndAware = LinuxPlatform.InternAtom("XdndAware");
+        LinuxPlatform.atomXdndEnter = LinuxPlatform.InternAtom("XdndEnter");
+        LinuxPlatform.atomXdndPosition = LinuxPlatform.InternAtom("XdndPosition");
+        LinuxPlatform.atomXdndStatus = LinuxPlatform.InternAtom("XdndStatus");
+        LinuxPlatform.atomXdndLeave = LinuxPlatform.InternAtom("XdndLeave");
+        LinuxPlatform.atomXdndDrop = LinuxPlatform.InternAtom("XdndDrop");
+        LinuxPlatform.atomXdndFinished = LinuxPlatform.InternAtom("XdndFinished");
+        LinuxPlatform.atomXdndSelection = LinuxPlatform.InternAtom("XdndSelection");
+        LinuxPlatform.atomXdndActionCopy = LinuxPlatform.InternAtom("XdndActionCopy");
+        LinuxPlatform.atomXdndTypeList = LinuxPlatform.InternAtom("XdndTypeList");
+        LinuxPlatform.atomUriList = LinuxPlatform.InternAtom("text/uri-list");
+        LinuxPlatform.atomDndProperty = LinuxPlatform.InternAtom("ZAN_GUI_XDND");
+    }
+
+    // 新窗口声明 XdndAware（版本 5）。
+    private static void DndMarkAware(nint xid) {
+        if (LinuxPlatform.dpy == (nint)0 || xid == (nint)0 || LinuxPlatform.atomXdndAware == 0L || LinuxPlatform.fnXChangeProperty == (nint)0) {
+            return;
+        }
+        nint box = NativeMemory.Alloc(8);
+        if (box == (nint)0) { return; }
+        try {
+            Marshal.WriteInt64(box, 0, (long)LinuxPlatform.DndVersion);
+            NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXChangeProperty,
+                LinuxPlatform.dpy, xid, LinuxPlatform.atomXdndAware, 4L /* XA_ATOM */, 32, 0, box, 1);
+        } finally {
+            NativeMemory.Free(box);
+        }
+    }
+
+    private static void DndReset(LinuxWinRecord w) {
+        w.DndSource = 0L;
+        w.DndVersion = 0;
+        w.DndOffered = false;
+        w.DndAccepted = false;
+        w.DndPending = false;
+        w.DndPendingSinceMs = 0;
+    }
+
+    // XdndStatus：l[1] bit0 接受、bit1 持续要位置更新；l[4] 动作。XdndFinished：l[1] 成功、l[2] 动作。
+    private static void DndReply(nint target, long source, long msgType, bool accepted, long action) {
+        if (source == 0L || LinuxPlatform.dpy == (nint)0 || LinuxPlatform.fnXSendEvent == (nint)0) { return; }
+        nint ev = NativeMemory.Alloc(192);
+        if (ev == (nint)0) { return; }
+        try {
+            NativeMemory.Fill(ev, 0, 192);
+            Marshal.WriteInt32(ev, 0, 33); // ClientMessage
+            Marshal.WriteInt64(ev, 32, source);
+            Marshal.WriteInt64(ev, 40, msgType);
+            Marshal.WriteInt32(ev, 48, 32);
+            Marshal.WriteInt64(ev, 56, (long)target);
+            if (msgType == LinuxPlatform.atomXdndStatus) {
+                Marshal.WriteInt64(ev, 64, accepted ? 3L : 2L);
+                Marshal.WriteInt64(ev, 88, accepted ? action : 0L);
+            } else {
+                Marshal.WriteInt64(ev, 64, accepted ? 1L : 0L);
+                Marshal.WriteInt64(ev, 72, accepted ? action : 0L);
+            }
+            NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXSendEvent, LinuxPlatform.dpy, (nint)source, 0, 0L, ev);
+            LinuxPlatform.Flush();
+        } finally {
+            NativeMemory.Free(ev);
+        }
+    }
+
+    // XdndTypeList（源提供超过 3 种类型时）里是否有 text/uri-list。
+    private static bool DndTypeListOffersUri(long source) {
+        if (LinuxPlatform.fnXGetWindowProperty == (nint)0) { return false; }
+        nint outs = NativeMemory.Alloc(48);
+        if (outs == (nint)0) { return false; }
+        bool offered = false;
+        try {
+            NativeMemory.Fill(outs, 0, 48);
+            int rc = NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXGetWindowProperty,
+                LinuxPlatform.dpy, (nint)source, LinuxPlatform.atomXdndTypeList, 0L, 4096L, 0, 4L /* XA_ATOM */,
+                outs, outs + (nint)8, outs + (nint)16, outs + (nint)24, outs + (nint)32);
+            long type = Marshal.ReadInt64(outs, 0);
+            int format = Marshal.ReadInt32(outs, 8);
+            long count = Marshal.ReadInt64(outs, 16);
+            nint data = Marshal.ReadIntPtr(outs, 32);
+            if (rc == 0 && type == 4L && format == 32 && data != (nint)0) {
+                for (long i = 0L; i < count; i = i + 1L) {
+                    if (Marshal.ReadInt64(data, (int)(i * 8L)) == LinuxPlatform.atomUriList) { offered = true; }
+                }
+            }
+            LinuxPlatform.XFreeIf(data);
+        } finally {
+            NativeMemory.Free(outs);
+        }
+        return offered;
+    }
+
+    private static bool HandleDndClientMessage(nint buf, nint win) {
+        long msgType = Marshal.ReadInt64(buf, 40);
+        if (LinuxPlatform.atomXdndEnter == 0L ||
+            (msgType != LinuxPlatform.atomXdndEnter && msgType != LinuxPlatform.atomXdndPosition &&
+             msgType != LinuxPlatform.atomXdndLeave && msgType != LinuxPlatform.atomXdndDrop)) {
+            return false;
+        }
+        LinuxWinRecord w = LinuxPlatform.FindWin(win);
+        if (w == null || Marshal.ReadInt32(buf, 48) != 32) { return true; }
+        long source = Marshal.ReadInt64(buf, 56) & 0xFFFFFFFFL;
+        long l1 = Marshal.ReadInt64(buf, 64);
+        long l2 = Marshal.ReadInt64(buf, 72);
+        int now = (int)(Stopwatch.GetMicroseconds() / 1000L);
+        if (w.DndPending && now - w.DndPendingSinceMs > LinuxPlatform.DndTimeoutMs) {
+            // 上一次转换迟迟没有 SelectionNotify：放弃并告知旧源。
+            LinuxPlatform.DndReply(win, w.DndSource, LinuxPlatform.atomXdndFinished, false, 0L);
+            LinuxPlatform.DndReset(w);
+        }
+        if (msgType == LinuxPlatform.atomXdndEnter) {
+            if (w.DndPending) { return true; } // 转换进行中，不让第二次拖动抢走
+            LinuxPlatform.DndReset(w);
+            int version = (int)((l1 >> 24) & 255L);
+            if (source == 0L || version < 3) { return true; }
+            w.DndSource = source;
+            w.DndVersion = version;
+            if ((l1 & 1L) != 0L) {
+                w.DndOffered = LinuxPlatform.DndTypeListOffersUri(source);
+            } else {
+                w.DndOffered = l2 == LinuxPlatform.atomUriList ||
+                    Marshal.ReadInt64(buf, 80) == LinuxPlatform.atomUriList ||
+                    Marshal.ReadInt64(buf, 88) == LinuxPlatform.atomUriList;
+            }
+            return true;
+        }
+        if (source == 0L || source != w.DndSource) { return true; }
+        if (msgType == LinuxPlatform.atomXdndPosition) {
+            if (w.DndPending) { return true; }
+            int rootX = (int)((l2 >> 16) & 0xFFFFL);
+            int rootY = (int)(l2 & 0xFFFFL);
+            if (rootX >= 32768) { rootX = rootX - 65536; }
+            if (rootY >= 32768) { rootY = rootY - 65536; }
+            bool inside = false;
+            if (LinuxPlatform.fnXTranslateCoordinates != (nint)0) {
+                nint outs = NativeMemory.Alloc(16);
+                if (outs != (nint)0) {
+                    try {
+                        NativeMemory.Fill(outs, 0, 16);
+                        int ok = NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXTranslateCoordinates,
+                            LinuxPlatform.dpy, LinuxPlatform.rootWin, win, rootX, rootY, outs, outs + (nint)4, outs + (nint)8);
+                        w.DndX = Marshal.ReadInt32(outs, 0);
+                        w.DndY = Marshal.ReadInt32(outs, 4);
+                        inside = ok != 0 && w.DndX >= 0 && w.DndY >= 0 && w.DndX < w.Width && w.DndY < w.Height;
+                    } finally {
+                        NativeMemory.Free(outs);
+                    }
+                }
+            }
+            // v2+ 的 l[4] 是源请求的动作；只做复制，其它动作（移动/链接）也按复制接受。
+            w.DndAccepted = w.DndOffered && inside;
+            LinuxPlatform.DndReply(win, source, LinuxPlatform.atomXdndStatus, w.DndAccepted, LinuxPlatform.atomXdndActionCopy);
+            return true;
+        }
+        if (msgType == LinuxPlatform.atomXdndLeave) {
+            if (!w.DndPending) { LinuxPlatform.DndReset(w); }
+            return true;
+        }
+        // XdndDrop：l[2] 是时间戳。
+        if (w.DndPending) { return true; }
+        long owner = LinuxPlatform.fnXGetSelectionOwner != (nint)0
+            ? NativeMemory.InvokeWithCC<long>("c", LinuxPlatform.fnXGetSelectionOwner, LinuxPlatform.dpy, LinuxPlatform.atomXdndSelection)
+            : 0L;
+        if (!w.DndAccepted || owner != source || LinuxPlatform.fnXConvertSelection == (nint)0) {
+            LinuxPlatform.DndReply(win, source, LinuxPlatform.atomXdndFinished, false, 0L);
+            LinuxPlatform.DndReset(w);
+            return true;
+        }
+        w.DndPending = true;
+        w.DndPendingSinceMs = now;
+        NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXConvertSelection, LinuxPlatform.dpy,
+            LinuxPlatform.atomXdndSelection, LinuxPlatform.atomUriList, LinuxPlatform.atomDndProperty, win, l2);
+        LinuxPlatform.Flush();
+        return true;
+    }
+
+    // SelectionNotify：requestor@32 selection@40 target@48 property@56。
+    private static void HandleDndSelection(nint buf) {
+        long selection = Marshal.ReadInt64(buf, 40);
+        if (selection == 0L || selection != LinuxPlatform.atomXdndSelection) { return; }
+        nint requestor = Marshal.ReadIntPtr(buf, 32);
+        LinuxWinRecord w = LinuxPlatform.FindWin(requestor);
+        if (w == null || !w.DndPending) { return; }
+        long target = Marshal.ReadInt64(buf, 48);
+        long property = Marshal.ReadInt64(buf, 56);
+        List<string> paths = new List<string>();
+        bool ok = false;
+        if (property == LinuxPlatform.atomDndProperty && target == LinuxPlatform.atomUriList && LinuxPlatform.fnXGetWindowProperty != (nint)0) {
+            nint outs = NativeMemory.Alloc(48);
+            if (outs != (nint)0) {
+                try {
+                    NativeMemory.Fill(outs, 0, 48);
+                    // 不支持 INCR 分块传输：超过上限（bytes_after != 0）整批拒收。
+                    int rc = NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXGetWindowProperty,
+                        LinuxPlatform.dpy, requestor, property, 0L, (long)(LinuxPlatform.DndMaxBytes / 4), 1 /* delete */, 0L /* AnyPropertyType */,
+                        outs, outs + (nint)8, outs + (nint)16, outs + (nint)24, outs + (nint)32);
+                    long type = Marshal.ReadInt64(outs, 0);
+                    int format = Marshal.ReadInt32(outs, 8);
+                    long count = Marshal.ReadInt64(outs, 16);
+                    long after = Marshal.ReadInt64(outs, 24);
+                    nint data = Marshal.ReadIntPtr(outs, 32);
+                    if (rc == 0 && type == LinuxPlatform.atomUriList && format == 8 && after == 0L && data != (nint)0 && count > 0L) {
+                        ok = X11Input.ParseUriList(Marshal.PtrToStringUtf8(data, (int)count), paths);
+                    }
+                    LinuxPlatform.XFreeIf(data);
+                } finally {
+                    NativeMemory.Free(outs);
+                }
+            }
+        }
+        if (ok) {
+            LinuxPlatform.EnsureState();
+            for (int i = 0; i < paths.Count; i = i + 1) { LinuxPlatform.droppedFiles.Add(paths[i]); }
+            LinuxPlatform.PushEvent(9, w.DndX, w.DndY, 0, 0, 0, requestor);
+        }
+        LinuxPlatform.DndReply(requestor, w.DndSource, LinuxPlatform.atomXdndFinished, ok, LinuxPlatform.atomXdndActionCopy);
+        LinuxPlatform.DndReset(w);
+    }
+}
+#endif

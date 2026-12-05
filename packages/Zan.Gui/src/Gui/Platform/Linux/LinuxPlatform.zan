@@ -23,6 +23,16 @@ internal class LinuxWinRecord {
     public int TitlebarHeight;
     public int CaptionButtons;
     public ChromeHitTestBody ChromeHitTest;
+    public nint Xic;
+    public bool ImePosition;
+    public long DndSource;
+    public int DndVersion;
+    public bool DndOffered;
+    public bool DndAccepted;
+    public bool DndPending;
+    public int DndPendingSinceMs;
+    public int DndX;
+    public int DndY;
 
     public LinuxWinRecord(nint xid, nint gc, int w, int h) {
         this.Xid = xid;
@@ -36,6 +46,16 @@ internal class LinuxWinRecord {
         this.TitlebarHeight = 32;
         this.CaptionButtons = 5;
         this.ChromeHitTest = null;
+        this.Xic = (nint)0;
+        this.ImePosition = false;
+        this.DndSource = 0L;
+        this.DndVersion = 0;
+        this.DndOffered = false;
+        this.DndAccepted = false;
+        this.DndPending = false;
+        this.DndPendingSinceMs = 0;
+        this.DndX = 0;
+        this.DndY = 0;
     }
 }
 
@@ -80,8 +100,9 @@ internal static class LinuxX11Native {
 
 // Linux/X11 纯 Zan 平台窗口与事件壳（动态加载 libX11，零 C 驱动依赖）。
 public partial class LinuxPlatform : DesktopBase, IPlatformWindow, IPlatformShell {
+    // Key/Button Press+Release、LeaveWindow(5)、PointerMotion(6)、Exposure、StructureNotify、FocusChange。
     private const long X11EventMask =
-        (1L << 0) | (1L << 1) | (1L << 2) | (1L << 3) |
+        (1L << 0) | (1L << 1) | (1L << 2) | (1L << 3) | (1L << 5) |
         (1L << 6) | (1L << 15) | (1L << 17) | (1L << 21);
 
     private static bool x11Loaded = false;
@@ -136,6 +157,9 @@ public partial class LinuxPlatform : DesktopBase, IPlatformWindow, IPlatformShel
     private static nint fnXUngrabPointer = (nint)0;
     private static nint fnXWarpPointer = (nint)0;
     private static nint fnXRaiseWindow = (nint)0;
+    private static nint fnXResourceManagerString = (nint)0;
+    private static nint fnXSetErrorHandler = (nint)0;
+    private static int lastXErrorCode = 0;
 
     private static long atomWmProtocols = 0L;
     private static long atomWmDelete = 0L;
@@ -175,6 +199,7 @@ public partial class LinuxPlatform : DesktopBase, IPlatformWindow, IPlatformShel
     private static int dirtyY1 = 0;
     private static bool hasDirty = false;
     private static SizePaintBody sizePaintUnused;
+    private static List<int> charScratch = null;
 
     public LinuxPlatform() {
     }
@@ -183,7 +208,8 @@ public partial class LinuxPlatform : DesktopBase, IPlatformWindow, IPlatformShel
         if (LinuxPlatform.windows == null) { LinuxPlatform.windows = new List<LinuxWinRecord>(); }
         if (LinuxPlatform.eventQueue == null) { LinuxPlatform.eventQueue = new List<LinuxEventEntry>(); }
         if (LinuxPlatform.droppedFiles == null) { LinuxPlatform.droppedFiles = new List<string>(); }
-        if (LinuxPlatform.keyStrBuf == (nint)0) { LinuxPlatform.keyStrBuf = NativeMemory.Alloc(32); }
+        if (LinuxPlatform.charScratch == null) { LinuxPlatform.charScratch = new List<int>(); }
+        if (LinuxPlatform.keyStrBuf == (nint)0) { LinuxPlatform.keyStrBuf = NativeMemory.Alloc(256); }
         if (LinuxPlatform.keySymBuf == (nint)0) { LinuxPlatform.keySymBuf = NativeMemory.Alloc(8); }
         if (LinuxPlatform.wakeDrainBuf == (nint)0) { LinuxPlatform.wakeDrainBuf = NativeMemory.Alloc(64); }
         if (LinuxPlatform.pollFdsBuf == (nint)0) { LinuxPlatform.pollFdsBuf = NativeMemory.Alloc(16); }
@@ -268,8 +294,15 @@ public partial class LinuxPlatform : DesktopBase, IPlatformWindow, IPlatformShel
         LinuxPlatform.fnXUngrabPointer = Interop.Symbol(lib, "XUngrabPointer");
         LinuxPlatform.fnXWarpPointer = Interop.Symbol(lib, "XWarpPointer");
         LinuxPlatform.fnXRaiseWindow = Interop.Symbol(lib, "XRaiseWindow");
+        LinuxPlatform.fnXResourceManagerString = Interop.Symbol(lib, "XResourceManagerString");
+        LinuxPlatform.fnXSetErrorHandler = Interop.Symbol(lib, "XSetErrorHandler");
+        LinuxPlatform.LoadImeSymbols(lib);
+        LinuxPlatform.LoadDndSymbols(lib);
 
         if (LinuxPlatform.fnXOpenDisplay == (nint)0) { return false; }
+        LinuxPlatform.InstallXErrorHandler();
+        // XIM 需要 LC_CTYPE 与 Xlib 区域修饰（XMODIFIERS=@im=…）在 XOpenIM 之前就位；只动 LC_CTYPE，不影响数字格式。
+        LinuxPlatform.ImeSetupLocale();
         LinuxPlatform.dpy = NativeMemory.InvokeWithCC<nint>("c", LinuxPlatform.fnXOpenDisplay, (nint)0);
         if (LinuxPlatform.dpy == (nint)0) { return false; }
         LinuxPlatform.screen = NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXDefaultScreen, LinuxPlatform.dpy);
@@ -283,7 +316,22 @@ public partial class LinuxPlatform : DesktopBase, IPlatformWindow, IPlatformShel
         LinuxPlatform.atomNetWmStateAbove = LinuxPlatform.InternAtom("_NET_WM_STATE_ABOVE");
         LinuxPlatform.atomNetWmOpacity = LinuxPlatform.InternAtom("_NET_WM_WINDOW_OPACITY");
         LinuxPlatform.atomNetWmMoveResize = LinuxPlatform.InternAtom("_NET_WM_MOVERESIZE");
+        LinuxPlatform.ImeOpenIm();
+        LinuxPlatform.DndInternAtoms();
         return true;
+    }
+
+    // Xlib 默认错误处理器遇到任何协议错误（如 XDND 源窗口中途销毁导致的 BadWindow）
+    // 都会直接 exit。换成只记录错误码的处理器，与 GTK/SDL 的做法一致。
+    [UnmanagedCallersOnly]
+    private static int OnXError(nint display, nint errorEvent) {
+        if (errorEvent != (nint)0) { LinuxPlatform.lastXErrorCode = Marshal.ReadByte(errorEvent, 32) & 255; }
+        return 0;
+    }
+
+    private static void InstallXErrorHandler() {
+        if (LinuxPlatform.fnXSetErrorHandler == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<nint>("c", LinuxPlatform.fnXSetErrorHandler, NativeMemory.FunctionPointer(LinuxPlatform.OnXError));
     }
 
     private static LinuxWinRecord FindWin(nint hwnd) {
