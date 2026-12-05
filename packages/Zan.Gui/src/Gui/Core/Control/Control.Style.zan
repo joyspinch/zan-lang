@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Gui;
+using Gui.Core.Styling;
 namespace Gui;
 public partial class Control {
     Control Bg(int c) { styleBg = c; styleBgTo = 0; computedStyle = null; return this; }
@@ -244,11 +245,55 @@ public partial class Control {
         if (app.focus.IsFocused(id)) { st = st | Style.SFocus(); }
         return st;
     }
+    // 锁存态（:selected/:checked 经 selected、:disabled）切换时的缓动电平：
+    // 首次出现直接落在目标（首帧不播放），之后按目标样式的 transition 时长过渡。
+    private int LatchedLevelIn(App app, int id, int salt, bool on, StyleBox target,
+                               int x, int y, int w, int h) {
+        if (app == null) { return on ? 1000 : 0; }
+        int key = IdHash.HashInt(id, salt);
+        if (app.reducedMotion) {
+            app.StateSet(key, on ? 1000 : 0);
+            return on ? 1000 : 0;
+        }
+        int ms = target != null ? target.TransitionOr(0 - 1) : 0 - 1;
+        if (ms <= 0) { ms = 160; }
+        int pad = target != null ? target.LayerPadX(app) : 0;
+        int padY = target != null ? target.LayerPadY(app) : 0;
+        return app.AnimToIn(key, on ? 1000 : 0, ms, x - pad, y - padY, w + pad * 2, h + padY * 2);
+    }
     private StyleBox ResolveEasedBlendIn(App app, int id, string type, string part,
                                          string fallbackType, string cls,
                                          bool disabled, bool selected, bool isPart,
                                          bool readOnlyPart,
                                          int x, int y, int w, int h) {
+        StyleBox cur = this.ResolveEasedBlendCore(app, id, type, part, fallbackType, cls,
+                                                  disabled, selected, isPart, readOnlyPart, x, y, w, h);
+        app = this.ResolveApp(app);
+        if (app == null) { return cur; }
+        int sv = this.LatchedLevelIn(app, id, 311, selected, cur, x, y, w, h);
+        int dv = this.LatchedLevelIn(app, id, 312, disabled, cur, x, y, w, h);
+        bool selMid = sv > 0 && sv < 1000;
+        bool disMid = dv > 0 && dv < 1000;
+        if (!selMid && !disMid) { return cur; }
+        int easing = cur != null ? cur.easing : 0;
+        if (selMid) {
+            StyleBox other = this.ResolveEasedBlendCore(app, id, type, part, fallbackType, cls,
+                                                        disabled, !selected, isPart, readOnlyPart, x, y, w, h);
+            cur = StyleBox.Blend(other, cur, Style.Curve(easing, selected ? sv : 1000 - sv));
+        }
+        if (disMid) {
+            StyleBox otherD = this.ResolveEasedBlendCore(app, id, type, part, fallbackType, cls,
+                                                         !disabled, selected, isPart, readOnlyPart, x, y, w, h);
+            cur = StyleBox.Blend(otherD, cur, Style.Curve(easing, disabled ? dv : 1000 - dv));
+        }
+        if (!isPart && cur != null) { cur.fxId = id; }
+        return cur;
+    }
+    private StyleBox ResolveEasedBlendCore(App app, int id, string type, string part,
+                                           string fallbackType, string cls,
+                                           bool disabled, bool selected, bool isPart,
+                                           bool readOnlyPart,
+                                           int x, int y, int w, int h) {
         int latched = selected ? Style.SSelected() : 0;
         if (disabled) {
             int disState = Style.SDisabled() + latched;
@@ -309,6 +354,32 @@ public partial class Control {
     StyleBox ResolveEasedStyleAsIn(App app, int id, string type, string cls,
                                    bool disabled, bool selected,
                                    int x, int y, int w, int h) {
+        StyleBox cur = this.ResolveEasedStyleCore(app, id, type, cls, disabled, selected, x, y, w, h);
+        app = this.ResolveApp(app);
+        if (app == null) { return cur; }
+        int sv = this.LatchedLevelIn(app, id, 311, selected, cur, x, y, w, h);
+        int dv = this.LatchedLevelIn(app, id, 312, disabled, cur, x, y, w, h);
+        bool selMid = sv > 0 && sv < 1000;
+        bool disMid = dv > 0 && dv < 1000;
+        if (!selMid && !disMid) { return cur; }
+        int easing = cur != null ? cur.easing : 0;
+        StyleBox blended = cur;
+        if (selMid) {
+            StyleBox other = this.ResolveEasedStyleCore(app, id, type, cls, disabled, !selected, x, y, w, h);
+            blended = StyleBox.Blend(other, blended, Style.Curve(easing, selected ? sv : 1000 - sv));
+        }
+        if (disMid) {
+            StyleBox otherD = this.ResolveEasedStyleCore(app, id, type, cls, !disabled, selected, x, y, w, h);
+            blended = StyleBox.Blend(otherD, blended, Style.Curve(easing, disabled ? dv : 1000 - dv));
+        }
+        if (blended == cur) { return cur; }
+        blended.fxId = id;
+        // 过渡中的混合盒不进锁存缓存（state = -1），下一帧重算。
+        return this.RememberComputedStyle(app, blended, type, cls, 0 - 1, false);
+    }
+    private StyleBox ResolveEasedStyleCore(App app, int id, string type, string cls,
+                                           bool disabled, bool selected,
+                                           int x, int y, int w, int h) {
         app = this.ResolveApp(app);
         int latched = selected ? Style.SSelected() : 0;
         if (disabled) {
@@ -834,6 +905,18 @@ public partial class Control {
         if (wiresOwnEvents || styleSurfaceOwned || s == null) { return; }
         s.Paint(app, bx, by, bw, bh);
     }
+    // 按下水波纹（.ripple / -zan-ripple）：状态进入 :active 时登记按下点，
+    // 由 StyleBox.Paint 按同一几何键绘制扩散与淡出。
+    private int rippleLastState;
+    private void TrackRipple(App app, StyleBox box, int state) {
+        bool pressed = (state & Style.SActive()) != 0;
+        bool wasPressed = (rippleLastState & Style.SActive()) != 0;
+        rippleLastState = state;
+        if (!pressed || wasPressed || app == null || box == null || (box.specular & 4) == 0) { return; }
+        if (app.reducedMotion) { return; }
+        StyleFx.StartRipple(this.WidgetId(), app.mouseX - bx, app.mouseY - by, app.nowMs);
+        app.RequestAnimationFrameIn(bx, by, bw, bh);
+    }
     protected StyleBox ResolvePaintedSurface(App app) {
         return this.ResolvePaintedSurfaceWithState(app, this.SurfaceState(app));
     }
@@ -842,10 +925,15 @@ public partial class Control {
     }
     private StyleBox ResolvePaintedSurfaceWithState(App app, int state) {
         StyleBox box = computedStyle;
+        if (state != rippleLastState) { this.TrackRipple(app, box, state); }
+        // 共享样式盒不带控件 id：紧随其后的表面绘制按此键取本控件的水波纹。
+        StyleFx.SetPaintOwner(box != null && (box.specular & 4) != 0 ? this.WidgetId() : 0);
         int normalState = computedStyleState < 0 ? 0 : computedStyleState;
         int key = extra != null ? extra.surfaceTransitionKey : 0;
+        // 只有上次绘制也停在 normal 时才走直出；从 hover/active 等回到 normal
+        // 必须进 PaintSurface，才能从当前采样过渡回去。
         if (state == normalState && key == 0 && surfaceFrom == null
-            && (surfaceNormal == box || surfaceNormal == null)) {
+            && (surfaceNormal == null || (surfaceNormal == box && surfaceState == state))) {
             if (surfaceNormal == null) {
                 surfaceNormal = box;
                 surfaceTarget = box;
@@ -928,6 +1016,12 @@ public partial class Control {
     private int kfStartMs;
     private int kfPausedElapsed;
     private bool kfWasPaused;
+    // 从头重播本控件表面上的 CSS 动画（浮层/对话框/抽屉每次打开时的入场动效）。
+    public void ReplayStyleAnimation() {
+        kfAnimName = "";
+        kfWasPaused = false;
+        kfPausedElapsed = 0;
+    }
     protected void SetSurfaceTransitionKey(int key) {
         if (key == 0 && this.extra == null) { return; }
         this.EnsureExtra().surfaceTransitionKey = key;
@@ -964,9 +1058,7 @@ public partial class Control {
             surfaceDelay = target.motion != null ? target.motion.transitionDelayMs : 0;
             surfacePropMask = target.motion != null ? target.motion.transitionPropMask : 0;
             bool allowTrans = hadSurface && previous != null && surfaceDuration > 0 && surfacePropMask != MotionSpec.PropNone()
-                && !app.reducedMotion && (state & Style.SDisabled()) == 0
-                && (surfaceState & Style.SDisabled()) == 0
-                && !previous.SameSurface(target);
+                && !app.reducedMotion && !previous.SameSurface(target);
             surfaceFrom = allowTrans ? previous : null;
             surfaceStartMs = app.nowMs;
             surfaceBlend = null;

@@ -1,0 +1,270 @@
+using System;
+using System.IO;
+using Gui;
+using Gui.Backend;
+using Gui.Widget;
+
+// 交互过渡回归：离屏 App 冻结时钟逐帧采样，断言中间帧的插值像素。
+class VisualTransitionsTest {
+    static void Check(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            throw new Exception("VisualTransitionsTest: " + msg);
+        }
+        Console.WriteLine(msg);
+    }
+
+    static int Red(App app, int x, int y) { return (app.canvas.GetPixel(x, y) >> 16) & 255; }
+    static int Blue(App app, int x, int y) { return app.canvas.GetPixel(x, y) & 255; }
+
+    static void Frame(App app, Control c, int ms) {
+        app.FreezeAnimClock(ms);
+        app.BeginOffscreenFrame();
+        app.canvas.Clear(0xff000000);
+        c.RenderInside(app, new Rect(10, 10, 60, 40));
+        app.EndOffscreenFrame();
+    }
+
+    // 1. 保留表面路径：hover 结束回到 normal 也要过渡（旧直出路径直接跳回）。
+    static void HoverOutEases() {
+        App app = App.CreateOffscreen("vt-hover", 120, 80);
+        Button btn = new Button("");
+        btn.ClassName = "t";
+        app.sheet = Css.Parse(
+            "button.t { background: #000000; border: 0; border-radius: 0; transition: background 200ms linear; }\n"
+            + "button.t:hover { background: #ff0000; }\n");
+        app.SetRootControl(btn);
+        Frame(app, btn, 1000);
+        Check(Red(app, 30, 30) < 10, "hover: normal frame starts black");
+        app.ProcessOffscreenInput(1, 30, 30, 0, 0, 0, 0);
+        Frame(app, btn, 1000);
+        Frame(app, btn, 1100);
+        int midIn = Red(app, 30, 30);
+        Check(midIn > 60 && midIn < 200, "hover: entering transition samples an intermediate red");
+        Frame(app, btn, 1400);
+        Check(Red(app, 30, 30) > 240, "hover: entering transition settles on hover colour");
+        app.ProcessOffscreenInput(1, 110, 75, 0, 0, 0, 0);
+        Frame(app, btn, 1400);
+        Frame(app, btn, 1500);
+        int midOut = Red(app, 30, 30);
+        Check(midOut > 60 && midOut < 200, "hover: leaving transition eases back instead of snapping");
+        Frame(app, btn, 1800);
+        Check(Red(app, 30, 30) < 10, "hover: leaving transition settles on normal colour");
+    }
+
+    // 2. 进出 :disabled 同样走过渡。
+    static void DisabledEases() {
+        App app = App.CreateOffscreen("vt-disabled", 120, 80);
+        Button btn = new Button("");
+        btn.ClassName = "d";
+        app.sheet = Css.Parse(
+            "button.d { background: #000000; border: 0; border-radius: 0; transition: background 200ms linear; }\n"
+            + "button.d:disabled { background: #0000ff; }\n");
+        app.SetRootControl(btn);
+        Frame(app, btn, 2000);
+        Check(Blue(app, 30, 30) < 10, "disabled: enabled frame starts black");
+        btn.Disabled = true;
+        Frame(app, btn, 2000);
+        Frame(app, btn, 2100);
+        int mid = Blue(app, 30, 30);
+        Check(mid > 60 && mid < 200, "disabled: entering :disabled samples an intermediate colour");
+        Frame(app, btn, 2400);
+        Check(Blue(app, 30, 30) > 240, "disabled: settles on :disabled colour");
+    }
+
+    // 3. 交互槽位满 128 后回收的空闲槽：重新取用从 0 起步，而不是直接落在目标值。
+    static void SweptSlotsResumeFromZero() {
+        App app = App.CreateOffscreen("vt-sweep", 40, 40);
+        app.FreezeAnimClock(1000);
+        for (int i = 0; i < 140; i = i + 1) { app.AnimTo(5000 + i, 0, 100); }
+        app.FreezeAnimClock(4000);
+        for (int i = 0; i < 20; i = i + 1) { app.AnimTo(9000 + i, 0, 100); }
+        int start = app.AnimTo(5000, 1000, 200);
+        Check(start == 0, "sweep: revived hover slot starts from rest value 0");
+        app.FreezeAnimClock(4100);
+        int mid = app.AnimTo(5000, 1000, 200);
+        Check(mid > 0 && mid < 1000, "sweep: revived slot animates through intermediate values");
+        app.FreezeAnimClock(4300);
+        Check(app.AnimTo(5000, 1000, 200) == 1000, "sweep: revived slot settles on target");
+        Check(app.AnimTo(777777, 640, 200) == 640, "sweep: never-seen key still lands on its first target");
+    }
+
+
+    static int PerimeterRed(App app, int x, int y, int w, int h) {
+        int sum = 0;
+        for (int i = 0; i < w; i = i + 1) { sum = sum + Red(app, x + i, y) + Red(app, x + i, y + h - 1); }
+        for (int j = 0; j < h; j = j + 1) { sum = sum + Red(app, x, y + j) + Red(app, x + w - 1, y + j); }
+        return sum;
+    }
+    static int TopRowSignature(App app, int x, int y, int w) {
+        long sig = 0;
+        for (int i = 0; i < w; i = i + 1) { sig = sig + (long)Red(app, x + i, y) * (long)(i + 1); }
+        return (int)(sig % 1000000007L);
+    }
+
+    // 4. animation: 程序化效果名被解析为 paintAnim，同时保留 animName 供 @keyframes。
+    static void PaintAnimParsing() {
+        StyleSheet sh = Css.Parse(".a { animation: beam 1200ms infinite; }\n"
+            + ".b { animation-name: shimmer; }\n.c { animation: orbit 900ms; animation: none; }\n"
+            + ".d { animation: pulse 900ms infinite; }\n");
+        StyleBox a = new StyleBox(); sh.ApplyBox(a, ".a");
+        Check(a.paintAnim == Style.PaintAnimBeam() && a.motion != null && a.motion.animName == "beam" && a.animMs == 1200,
+            "fx parse: animation: beam selects the border-beam painter");
+        StyleBox b = new StyleBox(); sh.ApplyBox(b, ".b");
+        Check(b.paintAnim == Style.PaintAnimShimmer(), "fx parse: animation-name: shimmer selects the sheen painter");
+        StyleBox c = new StyleBox(); sh.ApplyBox(c, ".c");
+        Check(c.paintAnim == 0, "fx parse: animation: none clears the painter");
+        StyleBox d = new StyleBox(); sh.ApplyBox(d, ".d");
+        Check(d.paintAnim == 0 && d.motion.animName == "pulse", "fx parse: pulse stays a @keyframes animation");
+    }
+
+    // 5. 边缘流光沿周长移动；减弱动效时不绘制。
+    static void BorderBeamMoves() {
+        App app = App.CreateOffscreen("vt-beam", 120, 80);
+        Button btn = new Button("");
+        btn.ClassName = "fx";
+        app.sheet = Css.Parse("button.fx { background: #000000; border: 0; border-radius: 0; color: #ff0000;"
+            + " accent-color: #ff0000; animation: beam 1000ms linear infinite; }\n");
+        app.SetRootControl(btn);
+        Frame(app, btn, 1000);
+        int litA = PerimeterRed(app, 10, 10, 60, 40);
+        int sigA = TopRowSignature(app, 10, 10, 60) + TopRowSignature(app, 10, 49, 60);
+        Frame(app, btn, 1300);
+        int litB = PerimeterRed(app, 10, 10, 60, 40);
+        int sigB = TopRowSignature(app, 10, 10, 60) + TopRowSignature(app, 10, 49, 60);
+        Check(litA > 200 && litB > 200, "beam: border glow is painted along the perimeter");
+        Check(sigA != sigB, "beam: the comet head travels between frames");
+        app.reducedMotion = true;
+        Frame(app, btn, 1500);
+        Check(PerimeterRed(app, 10, 10, 60, 40) == 0, "beam: prefers-reduced-motion suppresses the loop");
+    }
+
+    // 6. 骨架屏：底色 + 扫光带随时间横移（base.css 的 skeleton 规则带 animation: skeleton）。
+    static int BrightestX(App app, int x, int y, int w) {
+        int best = 0 - 1;
+        int bestX = x;
+        for (int i = 0; i < w; i = i + 1) {
+            int v = Red(app, x + i, y);
+            if (v > best) { best = v; bestX = x + i; }
+        }
+        return bestX;
+    }
+    static void SkeletonShimmers() {
+        StyleSheet baseCss = Css.Parse(File.ReadAllText("packages/Zan.Gui/skins/base.css"));
+        StyleBox sk = new StyleBox();
+        baseCss.ApplyBox(sk, "skeleton");
+        Check(sk.paintAnim == Style.PaintAnimSkeleton(), "skeleton: base.css restores the skeleton shimmer rule");
+        App app = App.CreateOffscreen("vt-skeleton", 260, 60);
+        Skeleton s = new Skeleton(200, 16);
+        app.sheet = Css.Parse("skeleton { background: #404040; border-width: 0; border-radius: 0;"
+            + " animation: skeleton 1000ms linear infinite; }\n");
+        app.SetRootControl(s);
+        app.FreezeAnimClock(1000);
+        app.BeginOffscreenFrame();
+        app.canvas.Clear(0xff000000);
+        s.RenderInside(app, new Rect(10, 10, 200, 16));
+        app.EndOffscreenFrame();
+        Check(Red(app, 12, 18) >= 0x40, "skeleton: placeholder base colour is painted");
+        int xa = BrightestX(app, 10, 18, 200);
+        app.FreezeAnimClock(1400);
+        app.BeginOffscreenFrame();
+        app.canvas.Clear(0xff000000);
+        s.RenderInside(app, new Rect(10, 10, 200, 16));
+        app.EndOffscreenFrame();
+        int xb = BrightestX(app, 10, 18, 200);
+        Check(xb > xa + 20, "skeleton: shimmer highlight sweeps to the right over time");
+    }
+
+    // 7. 聚光：光标附近内光斑更亮；新拟态凸起在盒外投出亮/暗双影；按下水波纹扩散后淡出。
+    static void SpotlightEmbossRipple() {
+        App app = App.CreateOffscreen("vt-spot", 120, 80);
+        Button btn = new Button("");
+        btn.ClassName = "spot";
+        app.sheet = Css.Parse("button.spot { background: #000000; border: 0; border-radius: 0;"
+            + " accent-color: #ff0000; -zan-spotlight: 1000; }\n");
+        app.SetRootControl(btn);
+        Frame(app, btn, 1000);
+        app.ProcessOffscreenInput(1, 25, 25, 0, 0, 0, 0);
+        for (int f = 0; f < 12; f = f + 1) { Frame(app, btn, 1016 + f * 16); }
+        Check(Red(app, 25, 25) > Red(app, 66, 46) + 10, "spotlight: glow follows the pointer");
+
+        App app2 = App.CreateOffscreen("vt-emboss", 120, 80);
+        Button emb = new Button("");
+        emb.ClassName = "emb";
+        app2.sheet = Css.Parse("button.emb { background: #808080; border: 0; border-radius: 0; -zan-emboss: raised; }\n");
+        app2.SetRootControl(emb);
+        Frame(app2, emb, 1000);
+        Check(Red(app2, 8, 8) > 0x80 && Red(app2, 71, 51) > 0x10 && Red(app2, 71, 51) < 0x80,
+            "emboss: raised surface casts a light top-left and dark bottom-right shadow");
+
+        App app3 = App.CreateOffscreen("vt-ripple", 120, 80);
+        Button rp = new Button("");
+        rp.ClassName = "rp";
+        app3.sheet = Css.Parse("button.rp { background: #000000; border: 0; border-radius: 0; color: #ffffff;"
+            + " accent-color: #ffffff; -zan-ripple: on; }\n");
+        app3.SetRootControl(rp);
+        Frame(app3, rp, 1000);
+        app3.ProcessOffscreenInput(1, 30, 30, 0, 0, 0, 0);
+        app3.ProcessOffscreenInput(2, 30, 30, 0, 0, 0, 0);
+        Frame(app3, rp, 1000);
+        Frame(app3, rp, 1120);
+        Check(Red(app3, 30, 30) > 8, "ripple: press spawns a ripple at the pointer");
+        app3.ProcessOffscreenInput(3, 30, 30, 0, 0, 0, 0);
+        Frame(app3, rp, 1800);
+        Check(Red(app3, 30, 30) < 4, "ripple: ripple fades out after its duration");
+    }
+
+    // 8. 皮肤动态背景（--fx）：按节拍推进；减弱动效时静止。
+    static int RegionHash(App app, int w, int h) {
+        long acc = 7;
+        for (int y = 0; y < h; y = y + 3) {
+            for (int x = 0; x < w; x = x + 3) { acc = (acc * 31 + (long)(app.canvas.GetPixel(x, y) & 0xFFFFFF)) % 1000000007L; }
+        }
+        return (int)acc;
+    }
+    static void BackdropFxAnimates() {
+        App app = App.CreateOffscreen("vt-backdrop", 160, 120);
+        app.Backdrop.SetFxEnabled(true);
+        app.Backdrop.SetFxKind(1);
+        app.FreezeAnimClock(4000);
+        app.BeginOffscreenFrame();
+        app.RenderBackground(0, 0, 160, 120, 0);
+        app.EndOffscreenFrame();
+        int h0 = RegionHash(app, 160, 120);
+        app.FreezeAnimClock(6000);
+        app.BeginOffscreenFrame();
+        app.RenderBackground(0, 0, 160, 120, 0);
+        app.EndOffscreenFrame();
+        int h1 = RegionHash(app, 160, 120);
+        Check(h0 != h1, "backdrop fx: starfield advances between ticks");
+        app.Backdrop.SetFxEnabled(false);
+        app.BeginOffscreenFrame();
+        app.RenderBackground(0, 0, 160, 120, 0);
+        app.EndOffscreenFrame();
+        int off = RegionHash(app, 160, 120);
+        app.Backdrop.SetFxEnabled(true);
+        app.reducedMotion = true;
+        app.BeginOffscreenFrame();
+        app.RenderBackground(0, 0, 160, 120, 0);
+        app.EndOffscreenFrame();
+        int r0 = RegionHash(app, 160, 120);
+        app.FreezeAnimClock(9000);
+        app.BeginOffscreenFrame();
+        app.RenderBackground(0, 0, 160, 120, 0);
+        app.EndOffscreenFrame();
+        Check(r0 == RegionHash(app, 160, 120) && r0 != off, "backdrop fx: reduced motion paints a still frame");
+    }
+
+    static void Main() {
+        Dispatcher.Init();
+        HoverOutEases();
+        DisabledEases();
+        SweptSlotsResumeFromZero();
+        PaintAnimParsing();
+        BorderBeamMoves();
+        SkeletonShimmers();
+        SpotlightEmbossRipple();
+        BackdropFxAnimates();
+        Console.WriteLine("visual transitions ok");
+    }
+}

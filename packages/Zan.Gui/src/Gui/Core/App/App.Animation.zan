@@ -5,6 +5,9 @@ namespace Gui;
 public partial class App {
     List<AnimSlot> anims;
     Dictionary<int, int> animKeyMap;
+    // 被 SweepIdleAnimSlots 回收的键：回收时值必为 0，再次取用时从 0 起步过渡，
+    // 而不是当作"首次出现"直接落在目标值（大页面 hover 突变）。
+    Dictionary<int, bool> animSweptKeys;
     bool freezeAnimClock;
     int animNextMs;
     int animRequestCount;
@@ -23,6 +26,7 @@ public partial class App {
     void InitAnimation() {
         this.anims = new List<AnimSlot>();
         this.animKeyMap = new Dictionary<int, int>();
+        this.animSweptKeys = null;
         this.freezeAnimClock = false;
         this.animNextMs = -1;
         this.animRectValid = false;
@@ -130,6 +134,20 @@ public partial class App {
         anims.Add(new AnimSlot(key, val, target, val, nowMs, durMs));
         if (animKeyMap != null) { animKeyMap[key] = idx; }
     }
+    // 键曾被回收（回收时 cur == dst == 0）则消费该记录并返回 true。
+    private bool TakeSweptAnimKey(int key) {
+        if (animSweptKeys == null) { return false; }
+        bool seen = false;
+        if (!animSweptKeys.TryGetValue(key, out seen)) { return false; }
+        animSweptKeys.Remove(key);
+        return true;
+    }
+    private void RememberSweptAnimKey(int key) {
+        if (animSweptKeys == null) { animSweptKeys = new Dictionary<int, bool>(); }
+        // 只存键，上限防长运行无界增长；溢出时整体清空（最坏退化为旧行为：一次跳变）。
+        if (animSweptKeys.Count >= 4096) { animSweptKeys.Clear(); }
+        animSweptKeys[key] = true;
+    }
     // 回收已收敛归零且超过 2s 未被访问的瞬态交互槽位，避免长运行窗口无界增长。
     private void SweepIdleAnimSlots() {
         int i = anims.Count - 1;
@@ -138,6 +156,7 @@ public partial class App {
             if (s.cur == 0 && s.dst == 0 && (nowMs - s.lastTouchMs) > 2000) {
                 int last = anims.Count - 1;
                 if (animKeyMap != null) { animKeyMap.Remove(s.key); }
+                this.RememberSweptAnimKey(s.key);
                 if (i != last) {
                     AnimSlot moved = anims[last];
                     anims[i] = moved;
@@ -150,13 +169,16 @@ public partial class App {
     }
     int StateGet(int key, int dflt) {
         int idx = AnimIndex(key);
-        if (idx < 0) { return dflt; }
+        if (idx < 0) {
+            if (animSweptKeys != null && animSweptKeys.ContainsKey(key)) { return 0; }
+            return dflt;
+        }
         anims[idx].lastTouchMs = nowMs;
         return anims[idx].cur;
     }
     void StateSet(int key, int val) {
         int idx = AnimIndex(key);
-        if (idx < 0) { AnimAdd(key, val, val, 1); return; }
+        if (idx < 0) { this.TakeSweptAnimKey(key); AnimAdd(key, val, val, 1); return; }
         AnimSlot a = anims[idx];
         a.cur = val;
         a.dst = val;
@@ -170,6 +192,15 @@ public partial class App {
     private int AnimToCore(int key, int target, int durMs, out bool active) {
         int idx = AnimIndex(key);
         if (idx < 0) {
+            if (target != 0 && durMs > 0 && this.TakeSweptAnimKey(key)) {
+                // 回收前静止在 0：从 0 起步，恢复被回收前应有的过渡。
+                AnimAdd(key, 0, target, durMs);
+                AnimSlot revived = anims[anims.Count - 1];
+                revived.startMs = nowMs;
+                int v = this.EvalAnimationSlot(revived);
+                active = revived.cur != revived.dst;
+                return v;
+            }
             AnimAdd(key, target, target, durMs);
             active = false;
             return target;
