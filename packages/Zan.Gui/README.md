@@ -257,10 +257,20 @@ The origin is the surface's absolute position in physical screen pixels,
 including window and content offsets. Convert ArkUI `vp` coordinates first;
 parent-relative XComponent offsets alone are insufficient. An untransformed
 surface uses scale 1. A non-positive or non-finite scale invalidates the
-geometry and returns -1; valid geometry returns 0. The native input-method
-session (`TextEditorProxy`) has not been ported to the pure-Zan layer yet. Text
-entry therefore currently works only from a hardware keyboard (US layout).
-The geometry is stored for that session.
+geometry and returns -1; valid geometry returns 0. Until valid geometry
+arrives, the input method gets no cursor updates.
+
+Soft-keyboard and IME text input (Chinese pinyin and other composing input
+methods) uses the InputMethod Kit C API (API 12, `libohinputmethod.so`, loaded
+at run time). Focusing a text control attaches an `OH_TextEditorProxy` session
+and shows the keyboard; tapping again after the user hides it shows it again.
+Committed text arrives as character input. The IME's preview text (for
+example pinyin while composing) is exposed through `Ime.Composing()`. Delete,
+enter, cursor-move and select-all/cut/copy/paste requests map to the matching
+keys. The editor's text is not shared with the IME, so suggestions run without
+surrounding context. Set `ZAN_OHOS_IME_NO_PREVIEW=1` to let the IME show the
+composition in its own candidate bar. When the API is missing, only hardware
+keyboards work (US layout).
 
 The focused regressions are `conformance_gui_capi_platform` and the
 `case_gui_mac_*` cases. They do not replace system keyboard, permissions or

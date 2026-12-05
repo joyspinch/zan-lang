@@ -1,0 +1,438 @@
+#if OHOS
+using System;
+using System.Runtime.InteropServices;
+
+namespace Gui.Platform.Ohos;
+
+// 原生输入法会话（InputMethod Kit C API，API 12，libohinputmethod.so 运行时 dlopen）。
+//   * App 线程：Open(true) → OH_InputMethodController_Attach(TextEditorProxy) 并弹键盘；Open(false) → Detach。
+//     光标：App 报的是 surface 像素下的文本行底；经 zan_gui_ohos_set_geometry 的原点/缩放换算成屏幕绝对
+//     像素后 OH_InputMethodProxy_NotifyCursorUpdate（几何未上报前不发，避免候选框定位到错误位置）。
+//   * 输入法回调（线程由 IMF 决定）：只在 OhosHost 锁内写事件环与预编辑缓冲，再唤醒 Main：
+//       提交文本 → kind 6 字符（换行 → 13）；向后删 → 字符 8；向前删 → VK_DELETE 按下/抬起；
+//       回车键 → 字符 13；光标移动 → 方向键；全选/剪切/复制/粘贴 → Ctrl+A/X/C/V；
+//       预览文本（拼音等组字串）→ ImeComposing() + kind 14 重绘；结束预览 → 把预览串作为提交文本。
+//   * 编辑器内容不回传给输入法（GetLeft/RightTextOfCursor 返回空、光标索引 0）：联想按空上下文工作。
+//   * 符号缺失（API < 12 或裁剪系统）→ 只剩硬件键盘（OhosKeys）路径，记一次日志。
+//   * ZAN_OHOS_IME_NO_PREVIEW=1：声明不支持预览，组字串由输入法自己的候选条显示。
+internal static class OhosIme {
+    internal const int CompCap = 2048;   // 预编辑串 UTF-8 缓冲（含结尾 0）
+    private const int DeleteCap = 256;
+
+    private static bool tried;
+    private static bool available;
+    private static bool previewOn;
+    private static nint fnAttach;
+    private static nint fnDetach;
+    private static nint fnShow;
+    private static nint fnNotifyCursor;
+    private static nint fnCursorCreate;
+    private static nint fnCursorSetRect;
+    private static nint fnOptsCreate;
+    private static nint fnOptsDestroy;
+    private static nint fnSetInputType;
+    private static nint fnSetEnterKey;
+    private static nint fnSetPreview;
+    private static nint editorProxy;
+    private static nint imProxy;
+    private static nint outBox;
+    private static nint cursorInfo;
+
+    // App 线程状态。
+    private static bool wantOpen;
+    private static int caretX;
+    private static int caretY;
+    private static double sentLeft;
+    private static double sentTop;
+    private static double sentHeight;
+    private static bool sentValid;
+
+    // 跨线程（OhosHost 锁保护）。
+    private static nint compBuf;
+    private static int compLen;
+    private static int keyboardShown;   // 回调写、App 线程读（对齐 32 位，单次读写）
+
+    private static bool Ensure() {
+        if (OhosIme.tried) { return OhosIme.available; }
+        OhosIme.tried = true;
+        OhosIme.previewOn = !OhosNative.EnvIs("ZAN_OHOS_IME_NO_PREVIEW", "1");
+        nint lib = OhosNative.OpenLib("libohinputmethod.so");
+        if (lib == (nint)0) {
+            Console.ErrorWriteLine("OHOS IME: libohinputmethod.so unavailable; hardware keyboard only");
+            return false;
+        }
+        nint fnCreate = OhosNative.Sym(lib, "OH_TextEditorProxy_Create");
+        OhosIme.fnAttach = OhosNative.Sym(lib, "OH_InputMethodController_Attach");
+        OhosIme.fnDetach = OhosNative.Sym(lib, "OH_InputMethodController_Detach");
+        OhosIme.fnShow = OhosNative.Sym(lib, "OH_InputMethodProxy_ShowKeyboard");
+        OhosIme.fnNotifyCursor = OhosNative.Sym(lib, "OH_InputMethodProxy_NotifyCursorUpdate");
+        OhosIme.fnCursorCreate = OhosNative.Sym(lib, "OH_CursorInfo_Create");
+        OhosIme.fnCursorSetRect = OhosNative.Sym(lib, "OH_CursorInfo_SetRect");
+        OhosIme.fnOptsCreate = OhosNative.Sym(lib, "OH_AttachOptions_Create");
+        OhosIme.fnOptsDestroy = OhosNative.Sym(lib, "OH_AttachOptions_Destroy");
+        OhosIme.fnSetInputType = OhosNative.Sym(lib, "OH_TextConfig_SetInputType");
+        OhosIme.fnSetEnterKey = OhosNative.Sym(lib, "OH_TextConfig_SetEnterKeyType");
+        OhosIme.fnSetPreview = OhosNative.Sym(lib, "OH_TextConfig_SetPreviewTextSupport");
+        if (fnCreate == (nint)0 || OhosIme.fnAttach == (nint)0 || OhosIme.fnDetach == (nint)0
+            || OhosIme.fnShow == (nint)0 || OhosIme.fnOptsCreate == (nint)0) {
+            Console.ErrorWriteLine("OHOS IME: InputMethod C API (API 12) missing; hardware keyboard only");
+            return false;
+        }
+        OhosIme.compBuf = NativeMemory.Alloc(OhosIme.CompCap);
+        OhosIme.outBox = NativeMemory.Alloc(8);
+        if (OhosIme.compBuf == (nint)0 || OhosIme.outBox == (nint)0) { return false; }
+        Marshal.WriteByte(OhosIme.compBuf, 0, (byte)0);
+        nint proxy = NativeMemory.InvokeWithCC<nint>("c", fnCreate);
+        if (proxy == (nint)0) {
+            Console.ErrorWriteLine("OHOS IME: OH_TextEditorProxy_Create failed; hardware keyboard only");
+            return false;
+        }
+        // Attach 要求代理的全部回调非空。
+        bool ok = OhosIme.Bind(lib, proxy, "OH_TextEditorProxy_SetGetTextConfigFunc", NativeMemory.FunctionPointer(OhosIme.OhosImeGetTextConfig))
+            && OhosIme.Bind(lib, proxy, "OH_TextEditorProxy_SetInsertTextFunc", NativeMemory.FunctionPointer(OhosIme.OhosImeInsertText))
+            && OhosIme.Bind(lib, proxy, "OH_TextEditorProxy_SetDeleteForwardFunc", NativeMemory.FunctionPointer(OhosIme.OhosImeDeleteForward))
+            && OhosIme.Bind(lib, proxy, "OH_TextEditorProxy_SetDeleteBackwardFunc", NativeMemory.FunctionPointer(OhosIme.OhosImeDeleteBackward))
+            && OhosIme.Bind(lib, proxy, "OH_TextEditorProxy_SetSendKeyboardStatusFunc", NativeMemory.FunctionPointer(OhosIme.OhosImeKeyboardStatus))
+            && OhosIme.Bind(lib, proxy, "OH_TextEditorProxy_SetSendEnterKeyFunc", NativeMemory.FunctionPointer(OhosIme.OhosImeEnterKey))
+            && OhosIme.Bind(lib, proxy, "OH_TextEditorProxy_SetMoveCursorFunc", NativeMemory.FunctionPointer(OhosIme.OhosImeMoveCursor))
+            && OhosIme.Bind(lib, proxy, "OH_TextEditorProxy_SetHandleSetSelectionFunc", NativeMemory.FunctionPointer(OhosIme.OhosImeSetSelection))
+            && OhosIme.Bind(lib, proxy, "OH_TextEditorProxy_SetHandleExtendActionFunc", NativeMemory.FunctionPointer(OhosIme.OhosImeExtendAction))
+            && OhosIme.Bind(lib, proxy, "OH_TextEditorProxy_SetGetLeftTextOfCursorFunc", NativeMemory.FunctionPointer(OhosIme.OhosImeTextAroundCursor))
+            && OhosIme.Bind(lib, proxy, "OH_TextEditorProxy_SetGetRightTextOfCursorFunc", NativeMemory.FunctionPointer(OhosIme.OhosImeTextAroundCursor))
+            && OhosIme.Bind(lib, proxy, "OH_TextEditorProxy_SetGetTextIndexAtCursorFunc", NativeMemory.FunctionPointer(OhosIme.OhosImeTextIndex))
+            && OhosIme.Bind(lib, proxy, "OH_TextEditorProxy_SetReceivePrivateCommandFunc", NativeMemory.FunctionPointer(OhosIme.OhosImePrivateCommand))
+            && OhosIme.Bind(lib, proxy, "OH_TextEditorProxy_SetSetPreviewTextFunc", NativeMemory.FunctionPointer(OhosIme.OhosImeSetPreview))
+            && OhosIme.Bind(lib, proxy, "OH_TextEditorProxy_SetFinishTextPreviewFunc", NativeMemory.FunctionPointer(OhosIme.OhosImeFinishPreview));
+        if (!ok) {
+            Console.ErrorWriteLine("OHOS IME: TextEditorProxy setup failed; hardware keyboard only");
+            return false;
+        }
+        OhosIme.editorProxy = proxy;
+        OhosIme.available = true;
+        return true;
+    }
+
+    private static bool Bind(nint lib, nint proxy, string setter, nint fn) {
+        nint setFn = OhosNative.Sym(lib, setter);
+        return setFn != (nint)0 && NativeMemory.InvokeWithCC<int>("c", setFn, proxy, fn) == 0;
+    }
+
+    // ---- App 线程 ----
+    internal static void Open(bool on) {
+        OhosIme.wantOpen = on;
+        if (!on) {
+            OhosIme.Close();
+            return;
+        }
+        if (!OhosHost.Ready() || !OhosIme.Ensure()) { return; }
+        if (OhosIme.imProxy != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", OhosIme.fnShow, OhosIme.imProxy);
+            return;
+        }
+        nint opts = NativeMemory.InvokeWithCC<nint>("c", OhosIme.fnOptsCreate, 1);
+        if (opts == (nint)0) { return; }
+        Marshal.WriteIntPtr(OhosIme.outBox, 0, (nint)0);
+        int rc = NativeMemory.InvokeWithCC<int>("c", OhosIme.fnAttach, OhosIme.editorProxy, opts, OhosIme.outBox);
+        if (OhosIme.fnOptsDestroy != (nint)0) { NativeMemory.InvokeWithCC<int>("c", OhosIme.fnOptsDestroy, opts); }
+        nint session = Marshal.ReadIntPtr(OhosIme.outBox, 0);
+        if (rc != 0 || session == (nint)0) {
+            Console.ErrorWriteLine("OHOS IME: OH_InputMethodController_Attach failed (" + rc.ToString() + ")");
+            return;
+        }
+        OhosIme.imProxy = session;
+        OhosIme.keyboardShown = 1;
+        OhosIme.sentValid = false;
+        OhosIme.SendCursor();
+    }
+
+    private static void Close() {
+        if (OhosIme.imProxy == (nint)0) { return; }
+        nint session = OhosIme.imProxy;
+        OhosIme.imProxy = (nint)0;
+        OhosIme.keyboardShown = 0;
+        NativeMemory.InvokeWithCC<int>("c", OhosIme.fnDetach, session);
+        OhosIme.ClearComposing(true);
+    }
+
+    // 用户收起键盘后再点输入区：焦点没变，FocusManager 不会重开会话，这里补弹。
+    internal static void OnPointerDown() {
+        if (OhosIme.wantOpen && OhosIme.imProxy != (nint)0 && OhosIme.keyboardShown == 0) {
+            OhosIme.keyboardShown = 1;
+            NativeMemory.InvokeWithCC<int>("c", OhosIme.fnShow, OhosIme.imProxy);
+        }
+    }
+
+    internal static void Caret(int x, int y) {
+        OhosIme.caretX = x;
+        OhosIme.caretY = y;
+        OhosIme.SendCursor();
+    }
+
+    // 几何或 DPI 变化后重发（OhosPlatform.SyncHost 调用）。
+    internal static void Refresh() { OhosIme.SendCursor(); }
+
+    private static void SendCursor() {
+        if (OhosIme.imProxy == (nint)0 || OhosIme.fnNotifyCursor == (nint)0 || !OhosHost.Ready()) { return; }
+        OhosHost.Lock();
+        bool valid = OhosHost.GetI(OhosHost.OffGeomValid) != 0;
+        double left = OhosNative.ReadF64(OhosHost.St, OhosHost.OffGeomLeft);
+        double top = OhosNative.ReadF64(OhosHost.St, OhosHost.OffGeomTop);
+        double scale = OhosNative.ReadF64(OhosHost.St, OhosHost.OffGeomScale);
+        int dpi = OhosHost.GetI(OhosHost.OffDensityDpi);
+        OhosHost.Unlock();
+        if (!valid) { return; }
+        if (dpi <= 0) { dpi = 160; }
+        // App 报的是文本行底；行高按 20 vp 估算。
+        double h = 20.0 * (double)dpi / 160.0 * scale;
+        double sx = left + (double)OhosIme.caretX * scale;
+        double sy = top + (double)OhosIme.caretY * scale - h;
+        if (OhosIme.sentValid && sx == OhosIme.sentLeft && sy == OhosIme.sentTop && h == OhosIme.sentHeight) { return; }
+        if (OhosIme.cursorInfo == (nint)0) {
+            if (OhosIme.fnCursorCreate == (nint)0) { return; }
+            OhosIme.cursorInfo = NativeMemory.InvokeWithCC<nint>("c", OhosIme.fnCursorCreate, sx, sy, 2.0, h);
+            if (OhosIme.cursorInfo == (nint)0) { return; }
+        } else if (OhosIme.fnCursorSetRect != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", OhosIme.fnCursorSetRect, OhosIme.cursorInfo, sx, sy, 2.0, h);
+        }
+        if (NativeMemory.InvokeWithCC<int>("c", OhosIme.fnNotifyCursor, OhosIme.imProxy, OhosIme.cursorInfo) == 0) {
+            OhosIme.sentValid = true;
+            OhosIme.sentLeft = sx;
+            OhosIme.sentTop = sy;
+            OhosIme.sentHeight = h;
+        }
+    }
+
+    internal static string Composing() {
+        if (OhosIme.compBuf == (nint)0 || !OhosHost.Ready()) { return ""; }
+        OhosHost.Lock();
+        string s = OhosIme.compLen > 0 ? Marshal.PtrToStringUtf8(OhosIme.compBuf) : "";
+        OhosHost.Unlock();
+        return s != null ? s : "";
+    }
+
+    // ---- 回调侧（持 OhosHost 锁调用的 *Locked 辅助） ----
+    private static void ClearComposing(bool wake) {
+        if (OhosIme.compBuf == (nint)0 || !OhosHost.Ready()) { return; }
+        OhosHost.Lock();
+        bool had = OhosIme.ClearComposingLocked();
+        OhosHost.Unlock();
+        if (had && wake) { OhosHost.Wake(); }
+    }
+
+    private static bool ClearComposingLocked() {
+        if (OhosIme.compLen == 0) { return false; }
+        OhosIme.compLen = 0;
+        Marshal.WriteByte(OhosIme.compBuf, 0, (byte)0);
+        OhosHost.PushLocked(14, 0, 0, 0, 0, 0, 0);
+        return true;
+    }
+
+    // UTF-16 → 逐码点回调 kind 6（\n 与 \r\n 折成 13）。
+    private static void PushUtf16Locked(nint text, long length) {
+        long i = 0L;
+        bool lastCr = false;
+        while (i < length) {
+            int cp = (int)Marshal.ReadInt16(text, (int)(i * 2L)) & 0xFFFF;
+            i = i + 1L;
+            if (cp >= 0xD800 && cp <= 0xDBFF && i < length) {
+                int lo = (int)Marshal.ReadInt16(text, (int)(i * 2L)) & 0xFFFF;
+                if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    i = i + 1L;
+                }
+            }
+            if (cp == 10 && lastCr) { lastCr = false; continue; }
+            lastCr = cp == 13;
+            if (cp == 10) { cp = 13; }
+            OhosHost.PushLocked(6, 0, 0, 0, cp, 0, 0);
+        }
+    }
+
+    // 预编辑缓冲里的 UTF-8 串作为提交文本。
+    private static void CommitComposingLocked() {
+        int n = OhosIme.compLen;
+        int i = 0;
+        while (i < n) {
+            int b0 = (int)Marshal.ReadByte(OhosIme.compBuf, i) & 0xFF;
+            int cp = b0;
+            int extra = 0;
+            if (b0 >= 0xF0) { cp = b0 & 0x07; extra = 3; }
+            else if (b0 >= 0xE0) { cp = b0 & 0x0F; extra = 2; }
+            else if (b0 >= 0xC0) { cp = b0 & 0x1F; extra = 1; }
+            i = i + 1;
+            while (extra > 0 && i < n) {
+                cp = (cp << 6) | ((int)Marshal.ReadByte(OhosIme.compBuf, i) & 0x3F);
+                i = i + 1;
+                extra = extra - 1;
+            }
+            OhosHost.PushLocked(6, 0, 0, 0, cp == 10 ? 13 : cp, 0, 0);
+        }
+    }
+
+    // UTF-16 → 预编辑缓冲 UTF-8（超长截断在码点边界）。
+    private static void StoreComposingLocked(nint text, long length) {
+        int o = 0;
+        long i = 0L;
+        while (i < length) {
+            int cp = (int)Marshal.ReadInt16(text, (int)(i * 2L)) & 0xFFFF;
+            i = i + 1L;
+            if (cp >= 0xD800 && cp <= 0xDBFF && i < length) {
+                int lo = (int)Marshal.ReadInt16(text, (int)(i * 2L)) & 0xFFFF;
+                if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    i = i + 1L;
+                }
+            }
+            int need = cp < 0x80 ? 1 : (cp < 0x800 ? 2 : (cp < 0x10000 ? 3 : 4));
+            if (o + need >= OhosIme.CompCap) { break; }
+            nint p = OhosIme.compBuf;
+            if (need == 1) {
+                Marshal.WriteByte(p, o, (byte)cp);
+            } else if (need == 2) {
+                Marshal.WriteByte(p, o, (byte)(0xC0 | (cp >> 6)));
+                Marshal.WriteByte(p, o + 1, (byte)(0x80 | (cp & 0x3F)));
+            } else if (need == 3) {
+                Marshal.WriteByte(p, o, (byte)(0xE0 | (cp >> 12)));
+                Marshal.WriteByte(p, o + 1, (byte)(0x80 | ((cp >> 6) & 0x3F)));
+                Marshal.WriteByte(p, o + 2, (byte)(0x80 | (cp & 0x3F)));
+            } else {
+                Marshal.WriteByte(p, o, (byte)(0xF0 | (cp >> 18)));
+                Marshal.WriteByte(p, o + 1, (byte)(0x80 | ((cp >> 12) & 0x3F)));
+                Marshal.WriteByte(p, o + 2, (byte)(0x80 | ((cp >> 6) & 0x3F)));
+                Marshal.WriteByte(p, o + 3, (byte)(0x80 | (cp & 0x3F)));
+            }
+            o = o + need;
+        }
+        Marshal.WriteByte(OhosIme.compBuf, o, (byte)0);
+        OhosIme.compLen = o;
+    }
+
+    private static void PushKeyTapLocked(int vk, int mods) {
+        OhosHost.PushLocked(4, 0, 0, 0, vk, mods, 0);
+        OhosHost.PushLocked(5, 0, 0, 0, vk, mods, 0);
+    }
+
+    // ---- TextEditorProxy 回调（IMF 线程） ----
+    [UnmanagedCallersOnly]
+    private static void OhosImeGetTextConfig(nint proxy, nint config) {
+        if (config == (nint)0) { return; }
+        if (OhosIme.fnSetInputType != (nint)0) { NativeMemory.InvokeWithCC<int>("c", OhosIme.fnSetInputType, config, 0); }       // TEXT
+        if (OhosIme.fnSetEnterKey != (nint)0) { NativeMemory.InvokeWithCC<int>("c", OhosIme.fnSetEnterKey, config, 0); }         // UNSPECIFIED
+        if (OhosIme.fnSetPreview != (nint)0) { NativeMemory.InvokeWithCC<int>("c", OhosIme.fnSetPreview, config, OhosIme.previewOn ? 1 : 0); }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OhosImeInsertText(nint proxy, nint text, long length) {
+        if (!OhosHost.Ready() || OhosIme.compBuf == (nint)0) { return; }
+        OhosHost.Lock();
+        OhosIme.ClearComposingLocked();   // 提交文本替换预览串
+        if (text != (nint)0 && length > 0L) { OhosIme.PushUtf16Locked(text, length); }
+        OhosHost.Unlock();
+        OhosHost.Wake();
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OhosImeDeleteForward(nint proxy, int length) {
+        if (!OhosHost.Ready() || length <= 0) { return; }
+        int n = length > OhosIme.DeleteCap ? OhosIme.DeleteCap : length;
+        OhosHost.Lock();
+        for (int i = 0; i < n; i = i + 1) { OhosIme.PushKeyTapLocked(46, 0); }   // VK_DELETE
+        OhosHost.Unlock();
+        OhosHost.Wake();
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OhosImeDeleteBackward(nint proxy, int length) {
+        if (!OhosHost.Ready() || length <= 0) { return; }
+        int n = length > OhosIme.DeleteCap ? OhosIme.DeleteCap : length;
+        OhosHost.Lock();
+        for (int i = 0; i < n; i = i + 1) { OhosHost.PushLocked(6, 0, 0, 0, 8, 0, 0); }
+        OhosHost.Unlock();
+        OhosHost.Wake();
+    }
+
+    // InputMethod_KeyboardStatus：0 无、1 隐藏、2 显示。
+    [UnmanagedCallersOnly]
+    private static void OhosImeKeyboardStatus(nint proxy, int status) {
+        if (status == 1) { OhosIme.keyboardShown = 0; }
+        else if (status == 2) { OhosIme.keyboardShown = 1; }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OhosImeEnterKey(nint proxy, int enterKeyType) {
+        if (!OhosHost.Ready()) { return; }
+        OhosHost.Lock();
+        OhosHost.PushLocked(6, 0, 0, 0, 13, 0, 0);
+        OhosHost.Unlock();
+        OhosHost.Wake();
+    }
+
+    // InputMethod_Direction：1 上、2 下、3 左、4 右。
+    [UnmanagedCallersOnly]
+    private static void OhosImeMoveCursor(nint proxy, int direction) {
+        int vk = direction == 1 ? 38 : (direction == 2 ? 40 : (direction == 3 ? 37 : (direction == 4 ? 39 : 0)));
+        if (vk == 0 || !OhosHost.Ready()) { return; }
+        OhosHost.Lock();
+        OhosIme.PushKeyTapLocked(vk, 0);
+        OhosHost.Unlock();
+        OhosHost.Wake();
+    }
+
+    // 编辑器模型不对输入法开放，选区设置忽略。
+    [UnmanagedCallersOnly]
+    private static void OhosImeSetSelection(nint proxy, int start, int end) { }
+
+    // InputMethod_ExtendAction：0 全选、3 剪切、4 复制、5 粘贴 → Ctrl 组合键。
+    [UnmanagedCallersOnly]
+    private static void OhosImeExtendAction(nint proxy, int action) {
+        int vk = action == 0 ? 65 : (action == 3 ? 88 : (action == 4 ? 67 : (action == 5 ? 86 : 0)));
+        if (vk == 0 || !OhosHost.Ready()) { return; }
+        OhosHost.Lock();
+        OhosHost.PushLocked(4, 0, 0, 0, 17, 1, 0);
+        OhosIme.PushKeyTapLocked(vk, 1);
+        OhosHost.PushLocked(5, 0, 0, 0, 17, 0, 0);
+        OhosHost.Unlock();
+        OhosHost.Wake();
+    }
+
+    // GetLeft/RightTextOfCursor(proxy, number, char16_t text[], size_t* length)：不提供上下文。
+    [UnmanagedCallersOnly]
+    private static void OhosImeTextAroundCursor(nint proxy, int number, nint text, nint length) {
+        if (length != (nint)0) { Marshal.WriteInt64(length, 0, 0L); }
+    }
+
+    [UnmanagedCallersOnly]
+    private static int OhosImeTextIndex(nint proxy) { return 0; }
+
+    [UnmanagedCallersOnly]
+    private static int OhosImePrivateCommand(nint proxy, nint commands, long size) { return 0; }
+
+    [UnmanagedCallersOnly]
+    private static int OhosImeSetPreview(nint proxy, nint text, long length, int start, int end) {
+        if (!OhosHost.Ready() || OhosIme.compBuf == (nint)0) { return 0; }
+        OhosHost.Lock();
+        if (text == (nint)0 || length <= 0L) {
+            OhosIme.ClearComposingLocked();
+        } else {
+            OhosIme.StoreComposingLocked(text, length);
+            OhosHost.PushLocked(14, 0, 0, 0, 0, 0, 0);
+        }
+        OhosHost.Unlock();
+        OhosHost.Wake();
+        return 0;
+    }
+
+    // 结束预览：预览串留作正文。
+    [UnmanagedCallersOnly]
+    private static void OhosImeFinishPreview(nint proxy) {
+        if (!OhosHost.Ready() || OhosIme.compBuf == (nint)0) { return; }
+        OhosHost.Lock();
+        if (OhosIme.compLen > 0) {
+            OhosIme.CommitComposingLocked();
+            OhosIme.ClearComposingLocked();
+        }
+        OhosHost.Unlock();
+        OhosHost.Wake();
+    }
+}
+#endif
