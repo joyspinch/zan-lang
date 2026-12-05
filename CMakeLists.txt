@@ -4014,6 +4014,19 @@ add_test(NAME case_arc_borrowed_field_arg_pin
 set_tests_properties(case_arc_borrowed_field_arg_pin PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# yield iterators: zanc2's IteratorDesugarer must keep IEnumerable<T> methods lazy
+# (producer/consumer interleave, early break skips the rest) and List<T> ones eager.
+add_test(NAME case_iterator_lazy_order
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/iterator_lazy_order.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/iterator_lazy_order.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/iterator_lazy_order${_exe_ext}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_iterator_lazy_order PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
 # Parallel codegen units: forcing 4 units splits even this small program, so
 # cross-unit calls, vtables, statics, closures, EH and string constants must all
 # link up and behave exactly as the single-unit build.
