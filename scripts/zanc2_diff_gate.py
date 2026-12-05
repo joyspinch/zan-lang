@@ -176,11 +176,21 @@ class CaseResult:
     detail: str = ""
 
 
-def run_cmd(cmd: List[str], timeout_s: float) -> Tuple[int, str, str, float]:
+# Per-case runtime environment, mirroring set_tests_properties(... ENVIRONMENT)
+# in CMakeLists.txt. These cases are only deterministic on a single worker.
+CASE_ENV = {
+    "async_nested_yield.zan": {"ZAN_CO_WORKERS": "1"},
+    "async_preempt_hotloop.zan": {"ZAN_CO_WORKERS": "1"},
+    "async_sync_delay_timer.zan": {"ZAN_CO_WORKERS": "1"},
+}
+
+
+def run_cmd(cmd: List[str], timeout_s: float, env: Optional[dict] = None) -> Tuple[int, str, str, float]:
     t0 = time.perf_counter()
     try:
         proc = subprocess.run(
             cmd,
+            env={**os.environ, **env} if env else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=timeout_s,
@@ -256,8 +266,9 @@ def run_single_test(
         )
 
     # Execute both binaries
-    rc0_r, out0_r, err0_r, _ = run_cmd([str(exe0)], timeout_s=15.0)
-    rc2_r, out2_r, err2_r, _ = run_cmd([str(exe2)], timeout_s=15.0)
+    case_env = CASE_ENV.get(test_path.name)
+    rc0_r, out0_r, err0_r, _ = run_cmd([str(exe0)], timeout_s=15.0, env=case_env)
+    rc2_r, out2_r, err2_r, _ = run_cmd([str(exe2)], timeout_s=15.0, env=case_env)
 
     if rc0_r != rc2_r or out0_r != out2_r:
         detail = f"rc: z0={rc0_r} vs z2={rc2_r}"
@@ -288,8 +299,9 @@ def run_single_test(
 def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(description="Differential gate: build/zanc.exe vs build/zanc2.exe")
-    parser.add_argument("--zanc", "--zanc0", dest="zanc0", default=str(repo_root / "build" / "zanc.exe"))
-    parser.add_argument("--zanc2", default=str(repo_root / "build" / "zanc2.exe"))
+    exe = ".exe" if os.name == "nt" else ""
+    parser.add_argument("--zanc", "--zanc0", dest="zanc0", default=str(repo_root / "build" / f"zanc{exe}"))
+    parser.add_argument("--zanc2", default=str(repo_root / "build" / f"zanc2{exe}"))
     parser.add_argument("--runtime-obj", default="")
     parser.add_argument("--work-dir", default=str(repo_root / "_scratch" / "p0c2_diff_gate"))
     parser.add_argument("--opt", default="-O2")

@@ -6,7 +6,7 @@ file(MAKE_DIRECTORY "${case_dir}")
 set(object "${case_dir}/arc_deferred_stack_fixture.o")
 set(log_dir "${case_dir}/../test-out/exit-arc-defer")
 file(MAKE_DIRECTORY "${log_dir}")
-execute_process(COMMAND "${CC}" -std=c11 -I "${ROOT}/src/common"
+execute_process(COMMAND "${CC}" -std=c11 -I "${ROOT}/src/common_c"
   -c "${ROOT}/tests/runtime/arc_deferred_stack.c" -o "${object}"
   RESULT_VARIABLE native_rc OUTPUT_VARIABLE native_out ERROR_VARIABLE native_err TIMEOUT 30)
 if(NOT native_rc STREQUAL "0")
