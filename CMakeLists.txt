@@ -4182,6 +4182,20 @@ add_test(NAME case_init_ownership_overload_parity
 set_tests_properties(case_init_ownership_overload_parity PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# Extern string results borrowed (+0), typeof/explicit Dict<,> args, short reflection field
+# type names, checked casts to uninstantiated closed generic classes.
+add_test(NAME case_extern_borrow_typeof_cast_parity
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/extern_borrow_typeof_cast_parity.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/extern_borrow_typeof_cast_parity.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/extern_borrow_typeof_cast_parity${_exe_ext}
+    "-DEXTRA_FLAGS=-O1;--check-leaks;--arc-guard"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_extern_borrow_typeof_cast_parity PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
 # Foreign char* at a page start (previous page PROT_NONE): runtime must not read [p-16, p).
 add_test(NAME case_zanc2_extern_string_page_start
   COMMAND ${CMAKE_COMMAND}

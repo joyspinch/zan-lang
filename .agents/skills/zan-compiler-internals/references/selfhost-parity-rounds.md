@@ -647,3 +647,28 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
   读，崩在 `get_this[]`，`items` 读到实体的 `id`。修法：开放类型形参实参对具体参数类型记 50。
   症状线索：崩溃地址 = 小整数 − 16（把对象首字段当数组指针读计数）。
 - 以上由 `case_init_ownership_overload_parity`（含 leakcheck/arc-guard）守住。
+
+## 分诊第 4 轮：extern 串借用、typeof/Dict 别名、反射字段类型短名、闭合泛型强转（2026-12-04）
+
+- **`[DllImport]` extern string 返回是借用（+0）**：Stage0 不释放丢弃的返回值、存入变量时
+  retain。zanc2 当成 owned 释放，`posix_getcwd(byte[] buf)` 返回的正是调用方的 byte[]，
+  于是 "over-release / double-free on array"（7 个 cwd/路径用例）。修法：`EmitCallOrInvoke`
+  对 DllImport 的 string 结果紧跟一条 retain（外来 char\* 上是受守卫的空操作）。**例外**——
+  返回新建 owned 串的三类不能 retain，否则泄漏：`[Intrinsic]` 类（`NativeMemory.GetString`）、
+  `DllImport("zanrt_core")`（`ZanCoreRt.Str*`）、无 DllImport 的裸 `extern`（编译器内建，
+  如 `ZanCoreRt.BytesToStr`，`byte[].ToStr` 走它）。运行时其余 string 导出（getenv、
+  sqlite3_column_text、TLS/共享缓冲）都是借用，与契约一致。
+- **`Dict<K,V>` 别名只在 Binder 主查找里有**：`typeof(...)` 的操作数 TypeChecker 解析了却不
+  记录，降级时 `MirGenericBuilder.ResolveTypeAstNode` 重新解析且不认 `Dict` → `object`；
+  显式泛型实参 `Serialize<Dict<string,int>>` 同样落成 `Serialize(object)`，Json 字典
+  序列化成 `{}`。修法：TypeChecker 记录 typeof 操作数类型；`FindTypeSymByName` 末尾补
+  Dict → Dictionary 兜底。新的"按名字解析类型"入口都要带这条别名。
+- **反射字段类型名用短名**：`GetFieldType(i)` 返回全限定名
+  `System.Collections.Generic.List<Row>`，Json 按 `List<` 前缀判列表，List 字段反序列化成
+  null。改走与 `TypeInfo.Name` 相同的 `FormatShortTypeName`；该函数原先多类型实参时只留最后
+  一个（`Dictionary<string, Conf.Row>` → `Dictionary<Row>`），已改为按顶层逗号逐个缩短。
+- **闭合泛型类强转必须检查**：`(List<object>)listOfRow` 目标 spec 不存在时 `EmitIsInst`
+  退回"非空即真"。没有 spec 的闭合泛型**类**不可能有活对象，直接判 false；泛型接口仍走
+  宽松兜底。
+- `case_extern_borrow_typeof_cast_parity`（leakcheck/arc-guard，Stage0 同输出）守住。
+- 陷阱：别名到 byte[] 的 string 其 `.Length` 是数组容量（两个编译器一致），测试别比它。
