@@ -176,8 +176,8 @@ b.weakF` 每执行一次泄漏一个对象，stdlib `LinkedList.Remove` 的
    - 动作：标准库与驱动的按需拉入应基于符号消费触发，避免无条件的粗粒度导入引入沉重的多线程或特定平台运行时依赖。
    - 理由：减少单执行文件的发布体积，避免无用依赖拖慢启动性能。
 39. **iOS Mach-O 交叉编译平台标记与原生外壳驱动内嵌**：
-   - 动作：交叉编译生成 iOS ARM64 运行时对象时，必须指定 `-target aarch64-ios`（严禁使用 `aarch64-macos` 代替），避免 `ld64.lld` 因平台头标识不符（`has platform macOS, which is different from target platform iOS`）拒绝合流。针对 iOS 上的 `zan_gui` 与 `zan_image` 驱动，编译器禁止生成桩函数，而是直接静态内嵌 `zanrt_gui.o` 与 `zanrt_image.o`。
-   - 理由：iOS 设备禁止动态加载未签名的第三方 dylib，所有 GUI 视图生命周期、Retina 触控、2D 软件光栅与图像解码器（PNG/WebP/SVG）驱动均以静态目标文件合流进可执行 Mach-O，确保输出的标准 `.ipa` 即装即用。
+   - 动作：交叉编译生成 iOS ARM64 运行时对象时，必须指定 `-target aarch64-ios`（严禁使用 `aarch64-macos` 代替），避免 `ld64.lld` 因平台头标识不符（`has platform macOS, which is different from target platform iOS`）拒绝合流。iOS 上的 GUI/图像/音视频已是纯 Zan 实现（`packages/` 内 Platform/Ios 等），随程序一同编译进可执行文件；冻结 C 驱动对象 `zanrt_gui.o`/`zanrt_image.o` 等已从 `toolchain/` 删除，不得再恢复。
+   - 理由：iOS 设备禁止动态加载未签名的第三方 dylib，所有 GUI 视图生命周期、Retina 触控、2D 软件光栅与图像解码器都必须静态合流进可执行 Mach-O，确保输出的标准 `.ipa` 即装即用。
    - 边界：交叉目标引用 libc 符号必须按**目标**平台选名字，不许按宿主
      `#if defined(_WIN32)` 选——Windows 宿主编 macOS 时 IR 名 `_errno`
      会被 Mach-O 再加一个前导下划线变成 `__errno`，而 libSystem 导出的

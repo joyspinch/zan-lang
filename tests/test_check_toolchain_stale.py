@@ -98,9 +98,16 @@ class RuntimeFreshnessTests(unittest.TestCase):
         self.assertIn("trap 'rm -rf -- \"$stage\"' EXIT", linux)
         self.assertIn('"$out" "$ROOT/toolchain/$sub"', linux)
         self.assertIn('--zig-env "$stage/zig-env.json"', linux)
-        self.assertIn('for pair in arm64:aarch64 x64:x86_64', macos)
+        self.assertIn("macos_targets='arm64:aarch64 x64:x86_64'", macos)
         self.assertIn('out="$ROOT/toolchain/macos/$sub"', macos)
-        self.assertIn('"$ROOT/toolchain/ios/arm64/zanrt_gui.o"', macos)
+        self.assertIn('ios_out="$ROOT/toolchain/ios/arm64"', macos)
+        # GUI/image/audio are pure Zan: no recipe may compile the frozen C drivers.
+        for name in ("build_linux_rt.sh", "build_macos_rt.sh", "build_wasm_rt.sh",
+                     "build_cross_rt.cmd"):
+            with self.subTest(recipe=name):
+                text = (ROOT / "scripts" / name).read_text(encoding="utf-8")
+                self.assertNotIn("drivers_c", text)
+                self.assertNotRegex(text, r"zanrt_(gui|image|audio|video|game)\.o")
 
     def test_workflow_covers_dependencies_and_future_nested_splits(self):
         text = (ROOT / ".github" / "workflows" / "toolchain.yml").read_text(encoding="utf-8")

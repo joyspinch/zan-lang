@@ -2,13 +2,13 @@
 """Report checked-in binaries that are older than the sources they were built
 from.
 
-Cross-compilation ships prebuilt runtime objects (toolchain/<target>/*.o) and a
-prebuilt GUI driver (packages/Zan.Gui/src/Gui/drivers/<target>/), because neither can be
-produced on a machine that is not that target. Nothing rebuilds them, so a
-runtime edit silently leaves every cross target on the old code -- twice now
-that has cost days: a pre-A2-0b zan_gui.dll made one test take 331 seconds, and
-rt_sync.c changes do not reach any non-Windows build until someone reruns the
-per-platform build there.
+Cross-compilation ships prebuilt runtime objects (toolchain/<target>/*.o),
+because they cannot be produced on a machine that is not that target. Nothing
+rebuilds them, so a runtime edit silently leaves every cross target on the old
+code -- rt_sync.c changes do not reach any non-Windows build until someone
+reruns the per-platform build there. (The GUI/image/audio/video/game feature
+objects that used to be listed here were built from the frozen src/drivers_c
+and are gone: those features are pure Zan in packages/ now.)
 
 Staleness is decided by git history, not mtimes: an artifact is stale when a
 source it is built from has a newer last commit.
@@ -69,51 +69,17 @@ RT_CRASH = ["src/runtime_c/rt_crash.c", "src/runtime_c/rt_crash.h"] + \
 RT_CRYPTO = ["src/accel_c/zan_hw_accel.c", "src/accel_c/zan_hw_accel.h"] + \
     _implementation_sources("src/accel_c/hw")
 RT_WASM = ["src/runtime_c/rt_wasm.c", "src/runtime_c/rt_co.h"]
-RT_GUI_MAC = ["src/drivers_c/gui/gui_compat_mac.c"]
-RT_GUI_IOS = ["src/drivers_c/gui/" + name for name in (
-    "gui_runtime.c", "gui_runtime_ios.c", "gui_runtime_ios_input.c",
-    "gui_runtime_ios_font.c", "gui_runtime_raster.c", "gui_runtime_glass.c",
-    "gui_runtime_layered.c", "gui_runtime_present.c", "gui_runtime_draw.c",
-    "gui_runtime_initial_fill.c", "gui_runtime_glyph.c", "gui_runtime_text.c",
-    "gui_runtime_font.c", "gui_runtime_tray.c", "gui_runtime_shims.c",
-    "gui_runtime_android.c", "gui_gl_backend.c", "gui_gl_context.c",
-    "gui_gl_draw.c", "gui_gl_shaders.c", "gui_gl.h", "gui_backend.h",
-    "gui_metal_backend.h", "zan_gui_graphics.h")
-] + ["src/drivers_c/image/zan_bitmap.h", "src/common_c/host_oom.h",
-     "src/runtime_c/rt_crash.h"]
 RT_MEM = ["src/runtime_c/rt_mem.c"]
 EMBED = ["src/embed_c/zan_embed_api.c", "src/common_c/host_oom.h"]
 INFLATE = ["src/embed_c/zan_inflate.c", "src/common_c/miniz_tinfl.c",
            "src/common_c/miniz.h"]
-WASM_GUI = ["src/drivers_c/gui/gui_runtime.c", "src/drivers_c/gui/gui_gl_backend.c",
-            "src/drivers_c/gui/gui_gl_context.c", "src/drivers_c/gui/gui_runtime_wasm.c",
-            "src/drivers_c/gui/gui_runtime_glyph.c", "src/drivers_c/gui/gui_runtime_text.c",
-            "src/drivers_c/gui/gui_runtime_font.c", "src/drivers_c/gui/gui_runtime_tray.c",
-            "src/drivers_c/gui/gui_runtime_shims.c", "src/drivers_c/gui/gui_runtime_android.c",
-            "src/drivers_c/gui/gui_backend.h", "src/drivers_c/gui/gui_gl.h",
-            "src/drivers_c/gui/zan_gui_graphics.h", "src/drivers_c/image/zan_bitmap.h",
-            "src/common_c/host_oom.h", "toolchain/wasm32/freetype-shim"]
 ANDROID_NDK = []  # NDK-derived: no repo source drives it; never "stale" by src
 OHOS_NDK = []     # same for the OHOS SDK sysroot subset (libc.a, crt*, builtins)
 ZIG_BUNDLED = []  # zig/wasi/musl sysroot subsets + external prebuilts: no repo source
-GUI = [p for p in sorted(glob.glob("src/drivers_c/gui/*"))
-       if not p.endswith("gui_image_svg.c")] + [
-    "src/drivers_c/gui/zan_gui_graphics.h", "src/runtime_c/rt_crash.h",
-    "src/common_c/zan_fortify_compat.c"]
-IMAGE = ["src/drivers_c/image/zan_image.c", "src/drivers_c/image/zan_image.h",
-         "src/drivers_c/image/zan_bitmap.h", "src/drivers_c/gui/gui_image_svg.c",
-         "src/third_party_c/stb_image.h", "src/third_party_c/libwebp",
-         "src/common_c/host_oom.h"]
-AUDIO = ["src/drivers_c/audio/zan_audio.c", "src/third_party_c/stb_vorbis.c",
-         "src/common_c/host_oom.h"]
-GAME = ["src/drivers_c/game/zan_game.c", "src/drivers_c/game/zan_game.h",
-        "src/drivers_c/gui/zan_gui_graphics.h", "src/drivers_c/image/zan_image.h",
-        "src/drivers_c/image/zan_bitmap.h", "src/drivers_c/gui/gui_gl.h"]
-
 # (path, sources, group). The groups exist so CI can hold the part it can
 # rebuild -- `--group runtime`, which zig cc produces for every target from one
-# Linux runner -- to a hard failure, while the GUI drivers, whose archives
-# bundle the platform's X11/freetype and are still built by hand, only report.
+# Linux runner -- to a hard failure, while the "manual" artifacts (sysroot
+# subsets, objects without a CI leg) only report.
 ARTIFACTS = [
     ("toolchain/linux-musl/zanrt_io.o", RT_IO, "runtime"),
     ("toolchain/linux-musl/zanrt_io_mt.o", RT_IO, "runtime"),
@@ -183,7 +149,6 @@ ARTIFACTS = [
     ("toolchain/macos/arm64/zanrt_decimal.o", RT_DECIMAL, "runtime"),
     ("toolchain/macos/arm64/zanrt_mem.o", RT_MEM, "runtime"),
     ("toolchain/macos/arm64/libzancrypto.a", RT_CRYPTO, "runtime"),
-    ("toolchain/macos/arm64/zanrt_gui.o", RT_GUI_MAC, "runtime"),
     ("toolchain/macos/x64/zanrt_io.o", RT_IO, "runtime"),
     ("toolchain/macos/x64/zanrt_io_mt.o", RT_IO, "runtime"),
     ("toolchain/macos/x64/zanrt_sync.o", RT_SYNC, "runtime"),
@@ -193,7 +158,6 @@ ARTIFACTS = [
     ("toolchain/macos/x64/zanrt_decimal.o", RT_DECIMAL, "runtime"),
     ("toolchain/macos/x64/zanrt_mem.o", RT_MEM, "runtime"),
     ("toolchain/macos/x64/libzancrypto.a", RT_CRYPTO, "runtime"),
-    ("toolchain/macos/x64/zanrt_gui.o", RT_GUI_MAC, "runtime"),
     ("toolchain/macos/arm64/zan_embed_api.o", EMBED, "runtime"),
     ("toolchain/macos/arm64/zan_inflate.o", INFLATE, "runtime"),
     ("toolchain/macos/x64/zan_embed_api.o", EMBED, "runtime"),
@@ -202,8 +166,7 @@ ARTIFACTS = [
     # refreshes these objects automatically -- they stay "manual" (reported,
     # not gating) until a job of its own exists. Listing them as "runtime"
     # would keep the freshness gate red forever on a target nobody rebuilds.
-    ("toolchain/ios/arm64/zanrt_gui.o", RT_GUI_IOS, "manual"),
-    # The five companions rebuild locally via zig's ios target plus zig's
+    # The iOS runtime objects rebuild locally via zig's ios target plus zig's
     # bundled Darwin headers (-I lib/libc/include/any-macos-any -- the ios
     # os-tag does not wire them the way macos does; 2026-10-02 recipe).
     ("toolchain/ios/arm64/zanrt_io.o", RT_IO, "manual"),
@@ -219,10 +182,8 @@ ARTIFACTS = [
     ("toolchain/ios/libSystem.tbd", ZIG_BUNDLED, "manual"),
     # wasm32 console bundle: the wasm32-objects job (toolchain.yml) owns
     # these since 2026-10-26 -- scripts/build_wasm_rt.sh (bash port of the
-    # .cmd's wasm32 block) rebuilds them on one Linux runner. Feature
-    # objects below stay "manual" on purpose, same policy as the native
-    # feature drivers (the gui one wants an external freetype checkout;
-    # ehtag needs mozbuild clang's wasm EH backend).
+    # .cmd's wasm32 block) rebuilds them on one Linux runner. zanrt_ehtag.o
+    # stays "manual": it needs mozbuild clang's wasm EH backend.
     ("toolchain/wasm32/zanrt_wasm.o", RT_WASM, "runtime"),
     ("toolchain/wasm32/zanrt_file.o", RT_FILE, "runtime"),
     ("toolchain/wasm32/zanrt_decimal.o", RT_DECIMAL, "runtime"),
@@ -237,12 +198,6 @@ ARTIFACTS = [
     # below it keeps the artifact fresh by hand -- see build_cross_rt.cmd.
     ("toolchain/wasm32/zanrt_ehtag.o",
      ["toolchain/wasm32/zanrt_ehtag.c"], "manual"),
-    # Independent core/decoder/audio/game objects plus single-threaded sync,
-    # all built by build_cross_rt.cmd and selected by actual native references.
-    ("toolchain/wasm32/zanrt_gui.o", WASM_GUI, "manual"),
-    ("toolchain/wasm32/zanrt_image.o", IMAGE, "manual"),
-    ("toolchain/wasm32/zanrt_audio.o", AUDIO, "manual"),
-    ("toolchain/wasm32/zanrt_game.o", GAME, "manual"),
     # wasi-libc subset + external prebuilts (freetype archive): no repo source.
     ("toolchain/wasm32/crt1.o", ZIG_BUNDLED, "manual"),
     ("toolchain/wasm32/libc.a", ZIG_BUNDLED, "manual"),
@@ -385,7 +340,8 @@ ARTIFACTS = [
 ]
 
 # All self-developed native feature drivers (zan_gui, zan_image, zan_audio, zan_video, zan_game)
-# have been replaced by pure-Zan implementations across all platforms.
+# have been replaced by pure-Zan implementations across all platforms; no
+# prebuilt feature object is shipped or checked any more.
 
 
 _commit_cache = {}
@@ -466,40 +422,15 @@ def _find_ndk():
     return ndk
 
 
-def _find_freetype_inc():
-    """FreeType include dir from FREETYPE_INC / ZAN_FREETYPE_ROOT /
-    FREETYPE_SRC, then the usual user-level checkouts. None when absent."""
-    for var in ("FREETYPE_INC", "ZAN_FREETYPE_ROOT", "FREETYPE_SRC"):
-        val = os.environ.get(var)
-        if not val:
-            continue
-        cand = val
-        if os.path.isdir(os.path.join(cand, "include")):
-            cand = os.path.join(cand, "include")
-        if os.path.isfile(os.path.join(cand, "ft2build.h")):
-            return cand
-    for base in (
-        os.path.expanduser("~/firefox/modules/freetype2"),
-        os.path.expanduser("~/.mozbuild/firefox/modules/freetype2"),
-        os.path.expanduser("~/src/firefox/modules/freetype2"),
-    ):
-        cand = os.path.join(base, "include")
-        if os.path.isfile(os.path.join(cand, "ft2build.h")):
-            return cand
-    return None
-
-
 def rebuild_cmd(artifact, zig, ndk):
     """The exact compile that (re)produces `artifact` locally, or None when
-    this machine has no builder for it (GUI drivers have off-host builders;
-    win-* is CI-built with the matching MSYS2 arch clang of build_win_rt.sh;
-    the ohos stub .so pair is NDK-built by hand). Mirrors do_rebuild /
+    this machine has no builder for it (win-* is CI-built with the matching
+    MSYS2 arch clang of build_win_rt.sh; the ohos stub .so pair is NDK-built
+    by hand). Mirrors do_rebuild /
     build_cross_rt.cmd flag for flag."""
     rt = "src/runtime_c"
     accel = "src/accel_c"
     embed = "src/embed_c"
-    drv = "src/drivers_c"
-    tp = "src/third_party_c"
     d, name = os.path.split(artifact.replace("\\", "/"))
     if d.startswith("toolchain/"):
         d = d[len("toolchain/"):]
@@ -523,36 +454,6 @@ def rebuild_cmd(artifact, zig, ndk):
                     "-DMINIZ_NO_STDIO", "-DMINIZ_NO_TIME",
                     "-DMINIZ_NO_ARCHIVE_WRITERS", "-I", "src/common_c",
                     "-c", f"{embed}/zan_inflate.c"]
-        if name == "zanrt_gui.o":
-            # Core text/drawing only; retain the .cmd's FreeType detection and
-            # bitmap-font fallback, with the same static export contract.
-            cmd = [zig, "cc", "-target", "wasm32-wasi", "-g0", "-std=gnu11",
-                   "-I", rt, "-I", drv, "-I", tp]
-            ft_inc = _find_freetype_inc()
-            with_freetype = (bool(ft_inc)
-                             and os.path.isfile(os.path.join(ft_inc, "ft2build.h"))
-                             and os.path.isfile("toolchain/wasm32/libfreetype.a"))
-            if with_freetype:
-                cmd += ["-I", ft_inc, "-I", "toolchain/wasm32/freetype-shim"]
-            cmd += ["-O2", "-ffunction-sections", "-fdata-sections", "-c",
-                    f"{drv}/gui/gui_runtime.c", "-DZAN_GUI_WASM",
-                    "-DZAN_GUI_STATIC"]
-            if with_freetype:
-                cmd += ["-DZAN_GUI_FREETYPE"]
-            return cmd
-        feature_sources = {
-            "zanrt_image.o": (f"{drv}/image/zan_image.c", "ZAN_IMAGE_STATIC"),
-            "zanrt_audio.o": (f"{drv}/audio/zan_audio.c", "ZAN_AUDIO_STATIC"),
-            "zanrt_game.o": (f"{drv}/game/zan_game.c", "ZAN_GAME_STATIC"),
-        }
-        if name in feature_sources:
-            source, static_macro = feature_sources[name]
-            cmd = [zig, "cc", "-target", "wasm32-wasi", "-g0", "-std=gnu11",
-                   "-I", rt, "-I", drv, "-I", tp]
-            if name == "zanrt_image.o":
-                cmd += ["-I", f"{tp}/libwebp/src"]
-            return cmd + ["-O2", "-ffunction-sections", "-fdata-sections", "-c",
-                          source, f"-D{static_macro}"]
         if name == "zanrt_syncw.o":
             return [zig, "cc", "-target", "wasm32-wasi", "-g0", "-std=gnu11",
                     "-I", rt, "-O2", "-ffunction-sections", "-fdata-sections",
@@ -655,10 +556,6 @@ def rebuild_cmd(artifact, zig, ndk):
         if name == "zanrt_io_mt.o":
             return base + ["-DZAN_IO_STACKLESS_ONLY", "-DZAN_CO_DRIVER",
                            "-c", f"{rt}/rt_io.c"]
-        if name == "zanrt_gui.o":
-            # Same UIKit translation unit as both explicit cross-build scripts.
-            return base + c11 + ["-DZAN_GUI_IOS", "-DZAN_GUI_STATIC", "-I", drv,
-                                 "-c", f"{drv}/gui/gui_runtime.c"]
         if name == "zan_embed_api.o":
             return base + c11 + ["-I", embed, "-c", f"{embed}/zan_embed_api.c"]
         if name == "zan_inflate.o":
@@ -684,12 +581,6 @@ def rebuild_cmd(artifact, zig, ndk):
     # wrong -- inflate drops -I rt and adds -DMINIZ_NO_ARCHIVE_WRITERS.
     if not zig:
         return None
-    if d.startswith("macos/") and name == "zanrt_gui.o":
-        # macOS GUI shim object compiles gui_compat_mac.c, not rt_gui.c.
-        return [zig, "cc", "-target", target, "-g0", "-std=c11", "-fPIC",
-                "-I", rt, "-I", drv, "-O2",
-                "-ffunction-sections", "-fdata-sections",
-                "-c", f"{drv}/gui/gui_compat_mac.c"]
     if name == "zan_embed_api.o":
         return [zig, "cc", "-target", target, "-g0", "-std=c11", "-fPIC",
                 "-I", rt, "-I", embed, "-O2",
@@ -768,7 +659,6 @@ def do_rebuild():
     rt = "src/runtime_c"
     accel = "src/accel_c"
     embed = "src/embed_c"
-    drv = "src/drivers_c"
 
     if zig:
         for name, arch in [("linux-musl", "x86_64"), ("linux-arm64", "aarch64"), ("linux-riscv64", "riscv64")]:
@@ -795,7 +685,6 @@ def do_rebuild():
             subprocess.run([zig, "cc", "-target", f"{arch}-macos.11.0", "-g0", "-std=c11", "-fPIC", "-I", rt, "-O2", "-c", f"{rt}/rt_file.c", "-o", f"{outdir}/zanrt_file.o"], check=True)
             subprocess.run([zig, "cc", "-target", f"{arch}-macos.11.0", "-g0", "-std=c11", "-fPIC", "-I", rt, "-O2", "-c", f"{rt}/rt_timer.c", "-o", f"{outdir}/zanrt_timer.o"], check=True)
             subprocess.run([zig, "cc", "-target", f"{arch}-macos.11.0", "-g0", "-std=c11", "-fPIC", "-I", rt, "-O2", "-c", f"{rt}/rt_decimal.c", "-o", f"{outdir}/zanrt_decimal.o"], check=True)
-            subprocess.run([zig, "cc", "-target", f"{arch}-macos.11.0", "-g0", "-std=c11", "-fPIC", "-I", rt, "-I", drv, "-O2", "-c", f"{drv}/gui/gui_compat_mac.c", "-o", f"{outdir}/zanrt_gui.o"], check=True)
             subprocess.run([zig, "cc", "-target", f"{arch}-macos.11.0", "-g0", "-std=c11", "-fPIC", "-I", rt, "-I", embed, "-O2", "-c", f"{embed}/zan_embed_api.c", "-o", f"{outdir}/zan_embed_api.o"], check=True)
             subprocess.run([zig, "cc", "-target", f"{arch}-macos.11.0", "-g0", "-std=c11", "-fPIC", "-O2", "-DMINIZ_NO_ARCHIVE_APIS", "-DMINIZ_NO_ZIP_APIS", "-DMINIZ_NO_STDIO", "-DMINIZ_NO_TIME", "-DMINIZ_NO_ARCHIVE_WRITERS", "-I", "src/common_c", "-c", f"{embed}/zan_inflate.c", "-o", f"{outdir}/zan_inflate.o"], check=True)
 
@@ -803,8 +692,7 @@ def do_rebuild():
         os.makedirs(outdir, exist_ok=True)
         print("Building wasm32...")
         for name in ("zanrt_wasm.o", "zanrt_file.o", "zanrt_timer.o",
-                     "zan_inflate.o", "zanrt_gui.o", "zanrt_image.o", "zanrt_audio.o",
-                     "zanrt_game.o", "zanrt_syncw.o"):
+                     "zan_inflate.o", "zanrt_syncw.o"):
             artifact = f"{outdir}/{name}"
             cmd = rebuild_cmd(artifact, zig, ndk)
             subprocess.run(cmd + ["-o", artifact], check=True)
@@ -815,7 +703,7 @@ def do_rebuild():
         subprocess.run(["bash", "scripts/build_ohos_rt_zig.sh", zig.replace("\\", "/")], check=True)
 
         # ios: the ios os-tag wires no libc headers -- hand in zig's bundled
-        # Darwin set (any-macos-any). The GUI shim keeps its off-host flavor.
+        # Darwin set (any-macos-any).
         zroot = os.path.dirname(zig)
         zhdr = os.path.join(zroot, "lib", "libc", "include", "any-macos-any")
         os.makedirs("toolchain/ios/arm64", exist_ok=True)
@@ -1002,7 +890,7 @@ def main():
         elif arg == "--verify":
             pass
         else:
-            print(f"usage: {sys.argv[0]} [--group=runtime|gui|all] [--verify]")
+            print(f"usage: {sys.argv[0]} [--group=runtime|manual|all] [--verify]")
             return 2
 
     all_paths = set()

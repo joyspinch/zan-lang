@@ -7,12 +7,7 @@
 # 0.15 machine). Keep all three -- this script, the .cmd block and the
 # checker table -- in sync when touching flags.
 #
-# Deliberately NOT built here (same policy as the native feature drivers,
-# which stay report-only in the staleness table):
-#   - zanrt_gui.o / zanrt_image.o / zanrt_audio.o / zanrt_game.o: the .cmd
-#     builds them; the gui one additionally wants an external freetype
-#     header checkout plus the prebuilt libfreetype.a, so the pair stays
-#     manual (see build_cross_rt.cmd lines ~125-154).
+# Deliberately NOT built here (report-only in the staleness table):
 #   - zanrt_ehtag.o: needs mozbuild clang's wasm EH backend; zig's clang
 #     fails the same compile (recipe in build_cross_rt.cmd).
 #   - crt1.o / libc.a / libm.a / libzigc.a / libclang_rt.builtins: wasi

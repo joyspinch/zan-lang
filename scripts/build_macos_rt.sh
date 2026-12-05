@@ -22,7 +22,6 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 RT="$ROOT/src/runtime_c"
 ACCEL="$ROOT/src/accel_c"
 EMBED="$ROOT/src/embed_c"
-DRV="$ROOT/src/drivers_c"
 
 macos_targets='arm64:aarch64 x64:x86_64'
 ios_out="$ROOT/toolchain/ios/arm64"
@@ -90,9 +89,6 @@ for pair in $macos_targets; do
     rm -f "$out/libzancrypto.a"
     "$ZIG" ar rcs "$out/libzancrypto.a" "$@"
     rm -f "$@"
-    # GUI compatibility stubs (event seq/flag, font ascent, full surface presentation).
-    "$ZIG" cc -target "$arch-macos.11.0" -g0 -std=c11 -fPIC -I "$RT" -I "$DRV" -O2 -ffunction-sections -fdata-sections \
-        -c "$DRV/gui/gui_compat_mac.c" -o "$out/zanrt_gui.o"
     # Embedded-resource API + compressed-resource decoder: GUI programs pull
     # skins/icons through the auto-embed path, so irgen sets uses_embed_api /
     # uses_inflate and the cross link injects these two objects (same flags as
@@ -104,10 +100,11 @@ for pair in $macos_targets; do
         -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS \
         -I "$ROOT/src/common_c" \
         -c "$EMBED/zan_inflate.c" -o "$out/zan_inflate.o"
-    echo "built toolchain/macos/$sub: zanrt_io.o zanrt_io_mt.o zanrt_sync.o zanrt_file.o zanrt_timer.o zanrt_crash.o zanrt_decimal.o zanrt_mem.o libzancrypto.a zanrt_gui.o zan_embed_api.o zan_inflate.o"
+    echo "built toolchain/macos/$sub: zanrt_io.o zanrt_io_mt.o zanrt_sync.o zanrt_file.o zanrt_timer.o zanrt_crash.o zanrt_decimal.o zanrt_mem.o libzancrypto.a zan_embed_api.o zan_inflate.o"
 done
 
-# iOS uses the complete UIKit runtime, not the macOS compatibility shim.
+# iOS entry objects. The GUI is pure Zan (packages/Zan.Gui, Platform/Ios), so
+# no C GUI object is built here any more.
 # Zig's ios target needs its bundled Darwin libc headers explicitly.
 ZIG_BIN=$(command -v "$ZIG")
 IOSHDR="$(dirname -- "$ZIG_BIN")/lib/libc/include/any-macos-any"
@@ -119,10 +116,7 @@ mkdir -p "$ios_out"
 "$ZIG" cc -target aarch64-ios.14.0 -I "$IOSHDR" -g0 -std=c11 -fPIC \
     -I "$RT" -O2 -ffunction-sections -fdata-sections -c "$RT/rt_crash.c" -o "$ios_out/zanrt_crash.o"
 "$ZIG" cc -target aarch64-ios.14.0 -I "$IOSHDR" -g0 -std=c11 -fPIC \
-    -DZAN_GUI_IOS -DZAN_GUI_STATIC -I "$RT" -I "$DRV" -O2 -ffunction-sections -fdata-sections \
-    -c "$DRV/gui/gui_runtime.c" -o "$ios_out/zanrt_gui.o"
-"$ZIG" cc -target aarch64-ios.14.0 -I "$IOSHDR" -g0 -std=c11 -fPIC \
     -I "$RT" -O2 -ffunction-sections -fdata-sections \
     -c "$RT/rt_mem.c" -o "$ios_out/zanrt_mem.o"
-echo "built $ios_out: zanrt_gui.o zanrt_crash.o zanrt_mem.o"
+echo "built $ios_out: zanrt_crash.o zanrt_mem.o"
 
