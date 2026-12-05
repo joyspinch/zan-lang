@@ -1,13 +1,13 @@
 // GsubShaper.zan: OpenType GSUB 最小整形——emoji 序列连字与阿拉伯字母连写形。
 //
 // 覆盖：
-//   查找类型 1（单替换，格式 1/2）、4（连字）、7（扩展，包 1/4）；其余类型（2/3/5/6/8）跳过。
+//   查找类型 1（单替换）、2（多替换的 0/1 输出）、4（连字）、5/6（上下文/链式上下文，格式 1/2/3）、7（扩展）；
+//   查找标志按 GDEF 字形类跳过基字/连字/标记；特性按脚本默认语言系统挑选（缺省退 DFLT，再退全部）。
+//   3（候选）与 8（逆向链式）跳过。
 //   emoji：ZWJ 序列（👨‍👩‍👧）、肤色修饰（👍🏽）、旗帜区域指示符对（🇨🇳）、键帽（1️⃣）、子区域标签旗，
 //          特性 ccmp/liga/clig/rlig 里的连字整段折成一个字形；最长匹配，失败按 ZWJ 边界逐段缩短。
-//   阿拉伯：按 Unicode 连接类型（R/D/T/C）判定 isol/init/medi/fina，单替换取形；
-//          紧邻的下一个阿拉伯字母再试 rlig/liga 连字（lam-alef 等）。
-// 不做：脚本/语言系统挑选（同 GposKerning，取全部同名特性的并集）、上下文/链式上下文查找、
-// 印度系文字重排（半形/前置元音/reph）、双向重排；拉丁 liga 不在普通文本上启用以免改变既有排版。
+//   阿拉伯、天城文：整段交给 ScriptRunShaper（槽式整形，见该文件）。
+// 不做：reph/pref 等印度系音节重排（只挪前置元音 i）、GPOS 标记定位；拉丁 liga 不在普通文本上启用。
 // 只有 AAT morx 的字体（Apple Color Emoji、Geeza Pro）在无 GSUB 时转 MorxShaper。
 
 using System;
@@ -15,6 +15,16 @@ using System.Collections.Generic;
 using Gui.Engine.Font;
 
 namespace Gui.Graphics.Font;
+
+public class GsubPlan {
+    public int[] Lookups;
+    public int[] Masks;
+
+    public GsubPlan(int[] lookups, int[] masks) {
+        this.Lookups = lookups;
+        this.Masks = masks;
+    }
+}
 
 public class GsubTable {
     public const uint FeatCcmp = 0x63636D70U;
@@ -26,20 +36,33 @@ public class GsubTable {
     public const uint FeatMedi = 0x6D656469U;
     public const uint FeatFina = 0x66696E61U;
 
+    public const uint ScriptDflt = 0x44464C54U;
+    public const uint ScriptArab = 0x61726162U;
+    public const uint ScriptDeva = 0x64657661U;
+    public const uint ScriptDev2 = 0x64657632U;
+
     public const int FormIsol = 0;
     public const int FormInit = 1;
     public const int FormMedi = 2;
     public const int FormFina = 3;
 
+    public const int Deleted = 0xFFFF;
+    private const int MaxNesting = 6;
+    private const int MaxContext = 64;
+
     private byte[] data;
+    private int scriptList;
     private int lookupList;
     private int lookupCount;
     private uint[] featTags;
     private int[][] featLookups;
     private int[] ligatureLookups;
     private int[][] formLookups;
+    private int gdefClassDef = -1;
+    private Dictionary<string, GsubPlan> plans;
 
     private GsubTable() {
+        this.plans = new Dictionary<string, GsubPlan>();
     }
 
     public static GsubTable Parse(byte[] data, int off, int len) {
@@ -48,6 +71,7 @@ public class GsubTable {
         t.data = data;
         int major = GsubTable.U16(data, off);
         if (major != 1) { return null; }
+        t.scriptList = off + GsubTable.U16(data, off + 4);
         int featureList = off + GsubTable.U16(data, off + 6);
         t.lookupList = off + GsubTable.U16(data, off + 8);
         t.lookupCount = GsubTable.U16(data, t.lookupList);
@@ -76,6 +100,13 @@ public class GsubTable {
         return gsub != null ? GsubTable.Parse(gsub, 0, gsub.Length) : null;
     }
 
+    // GDEF 字形类（1 基字 2 连字 3 标记 4 组件）：查找标志 IgnoreBase/Ligatures/Marks 用。
+    public void SetGdef(byte[] fontData, int gdefOff, int gdefLen) {
+        if (fontData != this.data || gdefOff < 0 || gdefLen < 6) { return; }
+        int cd = GsubTable.U16(this.data, gdefOff + 4);
+        this.gdefClassDef = cd != 0 ? gdefOff + cd : -1;
+    }
+
     public int FeatureCount { get { return this.featTags.Length; } }
     public int LookupCount { get { return this.lookupCount; } }
     public int[] LigatureLookups { get { return this.ligatureLookups; } }
@@ -88,7 +119,7 @@ public class GsubTable {
         return form >= 0 && form < 4 ? this.formLookups[form] : new int[0];
     }
 
-    // 指定特性（最多 4 个，0 = 空位）引用的查找序号并集，升序去重。
+    // 指定特性（最多 4 个，0 = 空位）引用的查找序号并集，升序去重（不分脚本）。
     public int[] CollectLookups(uint a, uint b, uint c, uint d) {
         List<int> acc = new List<int>();
         for (int i = 0; i < this.featTags.Length; i = i + 1) {
@@ -103,63 +134,195 @@ public class GsubTable {
         return acc.ToArray();
     }
 
-    // 对单个字形依次套用查找里的单替换（类型 1/7→1）。
-    public int ApplySingle(int[] lookups, int glyph) {
-        int g = glyph;
-        for (int i = 0; i < lookups.Length; i = i + 1) {
-            int lt = this.lookupList + GsubTable.U16(this.data, this.lookupList + 2 + lookups[i] * 2);
-            int type = GsubTable.U16(this.data, lt);
-            int subCount = GsubTable.U16(this.data, lt + 4);
-            for (int s = 0; s < subCount; s = s + 1) {
-                int st = lt + GsubTable.U16(this.data, lt + 6 + s * 2);
-                int realType = type;
-                if (type == 7) {
-                    realType = GsubTable.U16(this.data, st + 2);
-                    st = st + (int)GsubTable.U32(this.data, st + 4);
-                }
-                if (realType != 1) { break; }
-                int r = this.Single(st, g);
-                if (r >= 0) { g = r; break; }
-            }
+    // 脚本的默认语言系统所含特性序号；脚本缺席时依次退到 DFLT，再缺席返回 null（= 全部特性）。
+    public int[] ScriptFeatures(uint script) {
+        int count = GsubTable.U16(this.data, this.scriptList);
+        int found = -1;
+        int dflt = -1;
+        for (int i = 0; i < count; i = i + 1) {
+            int rec = this.scriptList + 2 + i * 6;
+            uint tag = GsubTable.U32(this.data, rec);
+            int st = this.scriptList + GsubTable.U16(this.data, rec + 4);
+            if (tag == script) { found = st; }
+            if (tag == GsubTable.ScriptDflt) { dflt = st; }
         }
-        return g;
+        int s = found >= 0 ? found : dflt;
+        if (s < 0) { return null; }
+        int ls = GsubTable.U16(this.data, s);
+        if (ls == 0) {
+            if (GsubTable.U16(this.data, s + 2) == 0) { return null; }
+            ls = GsubTable.U16(this.data, s + 4 + 4);
+        }
+        int lsOff = s + ls;
+        int req = GsubTable.U16(this.data, lsOff + 2);
+        int n = GsubTable.U16(this.data, lsOff + 4);
+        List<int> fs = new List<int>();
+        if (req != 0xFFFF) { fs.Add(req); }
+        for (int k = 0; k < n; k = k + 1) { fs.Add(GsubTable.U16(this.data, lsOff + 6 + k * 2)); }
+        return fs.ToArray();
     }
 
-    // 按查找顺序对 glyphs[0..n) 套用单替换与连字（就地），返回新长度。
-    public int Apply(int[] lookups, int[] glyphs, int n) {
-        for (int i = 0; i < lookups.Length; i = i + 1) {
-            int lt = this.lookupList + GsubTable.U16(this.data, this.lookupList + 2 + lookups[i] * 2);
-            int type = GsubTable.U16(this.data, lt);
-            int subCount = GsubTable.U16(this.data, lt + 4);
-            int pos = 0;
-            while (pos < n) {
-                for (int s = 0; s < subCount; s = s + 1) {
-                    int st = lt + GsubTable.U16(this.data, lt + 6 + s * 2);
-                    int realType = type;
-                    if (type == 7) {
-                        realType = GsubTable.U16(this.data, st + 2);
-                        st = st + (int)GsubTable.U32(this.data, st + 4);
-                    }
-                    if (realType == 1) {
-                        int r = this.Single(st, glyphs[pos]);
-                        if (r >= 0) { glyphs[pos] = r; break; }
-                    } else if (realType == 4) {
-                        int lig = 0;
-                        int used = 0;
-                        if (this.Ligature(st, glyphs, pos, n, out lig, out used)) {
-                            glyphs[pos] = lig;
-                            for (int k = pos + 1; k + used - 1 < n; k = k + 1) { glyphs[k] = glyphs[k + used - 1]; }
-                            n = n - (used - 1);
-                            break;
-                        }
+    public bool HasScript(uint script) {
+        int count = GsubTable.U16(this.data, this.scriptList);
+        for (int i = 0; i < count; i = i + 1) {
+            if (GsubTable.U32(this.data, this.scriptList + 2 + i * 6) == script) { return true; }
+        }
+        return false;
+    }
+
+    // 按脚本挑特性组成执行计划：tags[k] 的查找带掩码 masks[k]（0 = 全部位置）；同一查找取最宽掩码。
+    public GsubPlan Plan(string key, uint script, uint[] tags, int[] masks) {
+        GsubPlan cached = null;
+        if (this.plans.TryGetValue(key, out cached)) { return cached; }
+        int[] allowed = this.ScriptFeatures(script);
+        Dictionary<int, int> lm = new Dictionary<int, int>();
+        for (int fi = 0; fi < this.featTags.Length; fi = fi + 1) {
+            if (allowed != null && Array.IndexOf(allowed, fi) < 0) { continue; }
+            for (int k = 0; k < tags.Length; k = k + 1) {
+                if (this.featTags[fi] != tags[k]) { continue; }
+                int[] ls = this.featLookups[fi];
+                for (int j = 0; j < ls.Length; j = j + 1) {
+                    if (ls[j] >= this.lookupCount) { continue; }
+                    int prev = 0;
+                    if (lm.TryGetValue(ls[j], out prev)) {
+                        lm[ls[j]] = (prev == 0 || masks[k] == 0) ? 0 : (prev | masks[k]);
                     } else {
-                        break;
+                        lm[ls[j]] = masks[k];
                     }
                 }
-                pos = pos + 1;
             }
         }
-        return n;
+        List<int> keys = new List<int>();
+        foreach (int lk in lm.Keys) { keys.Add(lk); }
+        keys.Sort();
+        int[] lookups = keys.ToArray();
+        int[] lmasks = new int[lookups.Length];
+        for (int i = 0; i < lookups.Length; i = i + 1) { lmasks[i] = lm[lookups[i]]; }
+        GsubPlan p = new GsubPlan(lookups, lmasks);
+        this.plans[key] = p;
+        return p;
+    }
+
+    // 对单个字形依次套用查找里的单替换（类型 1/7→1）。
+    public int ApplySingle(int[] lookups, int glyph) {
+        int[] g = new int[1];
+        g[0] = glyph;
+        int[] noMask = new int[1];
+        for (int i = 0; i < lookups.Length; i = i + 1) {
+            this.ApplyLookup(lookups[i], g, noMask, 0, 1, 0);
+        }
+        return g[0];
+    }
+
+    // 兼容入口：按查找顺序套用并压缩掉被连字吞掉的位置，返回新长度。
+    public int Apply(int[] lookups, int[] glyphs, int n) {
+        int[] noMask = new int[n];
+        for (int i = 0; i < lookups.Length; i = i + 1) {
+            this.ApplyLookup(lookups[i], glyphs, noMask, 0, n, 0);
+        }
+        int m = 0;
+        for (int i = 0; i < n; i = i + 1) {
+            if (glyphs[i] != GsubTable.Deleted) { glyphs[m] = glyphs[i]; m = m + 1; }
+        }
+        return m;
+    }
+
+    // 槽位式执行计划：长度不变，被吞位置写 Deleted；slotMask 与查找掩码按位与非零才作用。
+    public void ApplyPlan(GsubPlan plan, int[] g, int[] slotMask, int n) {
+        for (int i = 0; i < plan.Lookups.Length; i = i + 1) {
+            this.ApplyLookup(plan.Lookups[i], g, slotMask, plan.Masks[i], n, 0);
+        }
+    }
+
+    private int LookupTable(int li) {
+        return this.lookupList + GsubTable.U16(this.data, this.lookupList + 2 + li * 2);
+    }
+
+    private void ApplyLookup(int li, int[] g, int[] slotMask, int reqMask, int n, int depth) {
+        if (li < 0 || li >= this.lookupCount) { return; }
+        int lt = this.LookupTable(li);
+        int flag = GsubTable.U16(this.data, lt + 2);
+        int pos = 0;
+        while (pos < n) {
+            if (g[pos] != GsubTable.Deleted && !this.Ignored(flag, g[pos])
+                && (reqMask == 0 || (slotMask[pos] & reqMask) != 0)) {
+                this.ApplyAt(lt, g, n, pos, depth);
+            }
+            pos = pos + 1;
+        }
+    }
+
+    // 查找 lt 在 pos 处试各子表，首个命中即停。
+    private bool ApplyAt(int lt, int[] g, int n, int pos, int depth) {
+        int type = GsubTable.U16(this.data, lt);
+        int flag = GsubTable.U16(this.data, lt + 2);
+        int subCount = GsubTable.U16(this.data, lt + 4);
+        for (int s = 0; s < subCount; s = s + 1) {
+            int st = lt + GsubTable.U16(this.data, lt + 6 + s * 2);
+            int realType = type;
+            if (type == 7) {
+                realType = GsubTable.U16(this.data, st + 2);
+                st = st + (int)GsubTable.U32(this.data, st + 4);
+            }
+            if (this.ApplySubtable(realType, st, flag, g, n, pos, depth)) { return true; }
+        }
+        return false;
+    }
+
+    private bool ApplySubtable(int type, int st, int flag, int[] g, int n, int pos, int depth) {
+        if (type == 1) {
+            int r = this.Single(st, g[pos]);
+            if (r < 0) { return false; }
+            g[pos] = r;
+            return true;
+        }
+        if (type == 2) {
+            if (GsubTable.U16(this.data, st) != 1) { return false; }
+            int ci = this.Coverage(st + GsubTable.U16(this.data, st + 2), g[pos]);
+            if (ci < 0 || ci >= GsubTable.U16(this.data, st + 4)) { return false; }
+            int seq = st + GsubTable.U16(this.data, st + 6 + ci * 2);
+            int cnt = GsubTable.U16(this.data, seq);
+            if (cnt == 0) { g[pos] = GsubTable.Deleted; return true; }
+            if (cnt == 1) { g[pos] = GsubTable.U16(this.data, seq + 2); return true; }
+            return false;
+        }
+        if (type == 4) { return this.Ligature(st, flag, g, n, pos); }
+        if (type == 5 || type == 6) {
+            if (depth >= GsubTable.MaxNesting) { return false; }
+            return this.Context(type, st, flag, g, n, pos, depth);
+        }
+        return false;
+    }
+
+    private int GlyphClass(int glyph) {
+        return this.gdefClassDef >= 0 ? this.ClassDef(this.gdefClassDef, glyph) : 0;
+    }
+
+    private bool Ignored(int flag, int glyph) {
+        if ((flag & 0x000E) == 0 || this.gdefClassDef < 0) { return false; }
+        int c = this.GlyphClass(glyph);
+        if (c == 1 && (flag & 0x0002) != 0) { return true; }
+        if (c == 2 && (flag & 0x0004) != 0) { return true; }
+        if (c == 3 && (flag & 0x0008) != 0) { return true; }
+        return false;
+    }
+
+    private int NextIndex(int[] g, int n, int from, int flag) {
+        int i = from + 1;
+        while (i < n) {
+            if (g[i] != GsubTable.Deleted && !this.Ignored(flag, g[i])) { return i; }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    private int PrevIndex(int[] g, int from, int flag) {
+        int i = from - 1;
+        while (i >= 0) {
+            if (g[i] != GsubTable.Deleted && !this.Ignored(flag, g[i])) { return i; }
+            i = i - 1;
+        }
+        return -1;
     }
 
     private int Single(int st, int glyph) {
@@ -177,29 +340,197 @@ public class GsubTable {
         return -1;
     }
 
-    private bool Ligature(int st, int[] glyphs, int pos, int n, out int lig, out int used) {
-        lig = 0;
-        used = 0;
+    private bool Ligature(int st, int flag, int[] g, int n, int pos) {
         if (GsubTable.U16(this.data, st) != 1) { return false; }
-        int ci = this.Coverage(st + GsubTable.U16(this.data, st + 2), glyphs[pos]);
+        int ci = this.Coverage(st + GsubTable.U16(this.data, st + 2), g[pos]);
         if (ci < 0 || ci >= GsubTable.U16(this.data, st + 4)) { return false; }
         int ls = st + GsubTable.U16(this.data, st + 6 + ci * 2);
         int ligCount = GsubTable.U16(this.data, ls);
+        int[] at = new int[GsubTable.MaxContext];
         for (int i = 0; i < ligCount; i = i + 1) {
             int lo = ls + GsubTable.U16(this.data, ls + 2 + i * 2);
             int comp = GsubTable.U16(this.data, lo + 2);
-            if (comp < 1 || pos + comp > n) { continue; }
+            if (comp < 1 || comp > GsubTable.MaxContext) { continue; }
             bool ok = true;
+            int p = pos;
             for (int k = 1; k < comp; k = k + 1) {
-                if (glyphs[pos + k] != GsubTable.U16(this.data, lo + 4 + (k - 1) * 2)) { ok = false; break; }
+                p = this.NextIndex(g, n, p, flag);
+                if (p < 0 || g[p] != GsubTable.U16(this.data, lo + 4 + (k - 1) * 2)) { ok = false; break; }
+                at[k] = p;
             }
             if (ok) {
-                lig = GsubTable.U16(this.data, lo);
-                used = comp;
+                g[pos] = GsubTable.U16(this.data, lo);
+                for (int k = 1; k < comp; k = k + 1) { g[at[k]] = GsubTable.Deleted; }
                 return true;
             }
         }
         return false;
+    }
+
+    // 上下文（5）/ 链式上下文（6）替换，格式 1/2/3。
+    private bool Context(int type, int st, int flag, int[] g, int n, int pos, int depth) {
+        int format = GsubTable.U16(this.data, st);
+        int[] inPos = new int[GsubTable.MaxContext];
+        if (format == 3) {
+            int p = st + 2;
+            int bc = 0;
+            if (type == 6) {
+                bc = GsubTable.U16(this.data, p);
+                int q = pos;
+                for (int k = 0; k < bc; k = k + 1) {
+                    q = this.PrevIndex(g, q, flag);
+                    if (q < 0 || this.Coverage(st + GsubTable.U16(this.data, p + 2 + k * 2), g[q]) < 0) { return false; }
+                }
+                p = p + 2 + bc * 2;
+            }
+            int ic = GsubTable.U16(this.data, p);
+            int substCount = 0;
+            int covBase = p + 2;
+            if (type == 5) {
+                substCount = GsubTable.U16(this.data, p + 2);
+                covBase = p + 4;
+            }
+            if (ic < 1 || ic > GsubTable.MaxContext) { return false; }
+            int cur = pos;
+            for (int k = 0; k < ic; k = k + 1) {
+                if (k > 0) { cur = this.NextIndex(g, n, cur, flag); }
+                if (cur < 0 || this.Coverage(st + GsubTable.U16(this.data, covBase + k * 2), g[cur]) < 0) { return false; }
+                inPos[k] = cur;
+            }
+            int records = covBase + ic * 2;
+            if (type == 6) {
+                int la = records;
+                int lc = GsubTable.U16(this.data, la);
+                int q = cur;
+                for (int k = 0; k < lc; k = k + 1) {
+                    q = this.NextIndex(g, n, q, flag);
+                    if (q < 0 || this.Coverage(st + GsubTable.U16(this.data, la + 2 + k * 2), g[q]) < 0) { return false; }
+                }
+                substCount = GsubTable.U16(this.data, la + 2 + lc * 2);
+                records = la + 4 + lc * 2;
+            }
+            this.ApplyRecords(records, substCount, inPos, ic, g, n, depth);
+            return true;
+        }
+        int ci = this.Coverage(st + GsubTable.U16(this.data, st + 2), g[pos]);
+        if (ci < 0) { return false; }
+        if (format == 1) {
+            int setCountOff = type == 5 ? st + 4 : st + 4;
+            if (ci >= GsubTable.U16(this.data, setCountOff)) { return false; }
+            int rs = st + GsubTable.U16(this.data, setCountOff + 2 + ci * 2);
+            return this.MatchRuleSet(type, rs, 0, -1, -1, -1, flag, g, n, pos, depth, inPos);
+        }
+        if (format == 2) {
+            if (type == 5) {
+                int cd = st + GsubTable.U16(this.data, st + 4);
+                int cls = this.ClassDef(cd, g[pos]);
+                if (cls >= GsubTable.U16(this.data, st + 6)) { return false; }
+                int so = GsubTable.U16(this.data, st + 8 + cls * 2);
+                if (so == 0) { return false; }
+                return this.MatchRuleSet(type, st + so, 1, -1, cd, -1, flag, g, n, pos, depth, inPos);
+            }
+            int bcd = st + GsubTable.U16(this.data, st + 4);
+            int icd = st + GsubTable.U16(this.data, st + 6);
+            int lcd = st + GsubTable.U16(this.data, st + 8);
+            int cls2 = this.ClassDef(icd, g[pos]);
+            if (cls2 >= GsubTable.U16(this.data, st + 10)) { return false; }
+            int so2 = GsubTable.U16(this.data, st + 12 + cls2 * 2);
+            if (so2 == 0) { return false; }
+            return this.MatchRuleSet(type, st + so2, 1, bcd, icd, lcd, flag, g, n, pos, depth, inPos);
+        }
+        return false;
+    }
+
+    // 规则集：byClass=0 按字形比较，1 按类比较（bcd/icd/lcd 为三段 ClassDef）。
+    private bool MatchRuleSet(int type, int rs, int byClass, int bcd, int icd, int lcd, int flag,
+                              int[] g, int n, int pos, int depth, int[] inPos) {
+        int ruleCount = GsubTable.U16(this.data, rs);
+        for (int r = 0; r < ruleCount; r = r + 1) {
+            int rule = rs + GsubTable.U16(this.data, rs + 2 + r * 2);
+            int p = rule;
+            bool ok = true;
+            if (type == 6) {
+                int bc = GsubTable.U16(this.data, p);
+                int q = pos;
+                for (int k = 0; k < bc && ok; k = k + 1) {
+                    q = this.PrevIndex(g, q, flag);
+                    ok = q >= 0 && this.Matches(byClass, bcd, g[q], GsubTable.U16(this.data, p + 2 + k * 2));
+                }
+                p = p + 2 + bc * 2;
+            }
+            if (!ok) { continue; }
+            int ic = GsubTable.U16(this.data, p);
+            int substCount = 0;
+            int inBase = p + 2;
+            if (type == 5) {
+                substCount = GsubTable.U16(this.data, p + 2);
+                inBase = p + 4;
+            }
+            if (ic < 1 || ic > GsubTable.MaxContext) { continue; }
+            inPos[0] = pos;
+            int cur = pos;
+            for (int k = 1; k < ic && ok; k = k + 1) {
+                cur = this.NextIndex(g, n, cur, flag);
+                ok = cur >= 0 && this.Matches(byClass, icd, g[cur], GsubTable.U16(this.data, inBase + (k - 1) * 2));
+                inPos[k] = cur;
+            }
+            if (!ok) { continue; }
+            int records = inBase + (ic - 1) * 2;
+            if (type == 6) {
+                int lc = GsubTable.U16(this.data, records);
+                int q = cur;
+                for (int k = 0; k < lc && ok; k = k + 1) {
+                    q = this.NextIndex(g, n, q, flag);
+                    ok = q >= 0 && this.Matches(byClass, lcd, g[q], GsubTable.U16(this.data, records + 2 + k * 2));
+                }
+                if (!ok) { continue; }
+                substCount = GsubTable.U16(this.data, records + 2 + lc * 2);
+                records = records + 4 + lc * 2;
+            }
+            this.ApplyRecords(records, substCount, inPos, ic, g, n, depth);
+            return true;
+        }
+        return false;
+    }
+
+    private bool Matches(int byClass, int classDef, int glyph, int value) {
+        return byClass == 0 ? glyph == value : this.ClassDef(classDef, glyph) == value;
+    }
+
+    private void ApplyRecords(int records, int count, int[] inPos, int ic, int[] g, int n, int depth) {
+        for (int k = 0; k < count; k = k + 1) {
+            int seqIndex = GsubTable.U16(this.data, records + k * 4);
+            int li = GsubTable.U16(this.data, records + k * 4 + 2);
+            if (seqIndex >= ic || li >= this.lookupCount) { continue; }
+            int p = inPos[seqIndex];
+            if (p < 0 || p >= n || g[p] == GsubTable.Deleted) { continue; }
+            this.ApplyAt(this.LookupTable(li), g, n, p, depth + 1);
+        }
+    }
+
+    // ClassDef 表：字形 → 类（缺省 0）。
+    private int ClassDef(int cd, int glyph) {
+        int format = GsubTable.U16(this.data, cd);
+        if (format == 1) {
+            int start = GsubTable.U16(this.data, cd + 2);
+            int count = GsubTable.U16(this.data, cd + 4);
+            int k = glyph - start;
+            return k >= 0 && k < count ? GsubTable.U16(this.data, cd + 6 + k * 2) : 0;
+        }
+        if (format == 2) {
+            int lo = 0;
+            int hi = GsubTable.U16(this.data, cd + 2) - 1;
+            while (lo <= hi) {
+                int mid = (lo + hi) >> 1;
+                int rec = cd + 4 + mid * 6;
+                int s = GsubTable.U16(this.data, rec);
+                int e = GsubTable.U16(this.data, rec + 2);
+                if (glyph < s) { hi = mid - 1; }
+                else if (glyph > e) { lo = mid + 1; }
+                else { return GsubTable.U16(this.data, rec + 4); }
+            }
+        }
+        return 0;
     }
 
     // Coverage 表：字形 → 覆盖序号，不在表内返回 -1。
@@ -210,9 +541,9 @@ public class GsubTable {
             int hi = GsubTable.U16(this.data, cov + 2) - 1;
             while (lo <= hi) {
                 int mid = (lo + hi) >> 1;
-                int g = GsubTable.U16(this.data, cov + 4 + mid * 2);
-                if (g == glyph) { return mid; }
-                if (g < glyph) { lo = mid + 1; } else { hi = mid - 1; }
+                int gg = GsubTable.U16(this.data, cov + 4 + mid * 2);
+                if (gg == glyph) { return mid; }
+                if (gg < glyph) { lo = mid + 1; } else { hi = mid - 1; }
             }
             return -1;
         }
@@ -259,7 +590,8 @@ public static class GsubShaper {
         outGlyph = glyphId;
         outEnd = charEnd;
         if (glyphId <= 0 || cp < 0x600) { return false; }
-        bool arabic = cp <= 0x8FF;
+        int script = cp <= 0x097F ? ScriptRunShaper.ScriptOf(cp) : ScriptRunShaper.ScriptNone;
+        bool arabic = script != ScriptRunShaper.ScriptNone;
         if (!arabic && !GsubShaper.EmojiFollows(text, charEnd, cp)) { return false; }
         int slot = -1;
         int local = glyphId;
@@ -277,7 +609,7 @@ public static class GsubShaper {
             MorxTable mx = owner.Morx;
             if (mx == null) { return false; }
             if (arabic) {
-                hit = MorxShaper.ShapeArabic(owner, mx, text, charStart, charEnd, local, out shaped);
+                hit = ScriptRunShaper.Shape(owner, null, mx, script, text, charStart, charEnd, local, out shaped);
             } else {
                 hit = GsubShaper.ShapeEmoji(owner, null, mx, text, charStart, charEnd, cp, local, out shaped, out outEnd);
             }
@@ -286,12 +618,12 @@ public static class GsubShaper {
             return true;
         }
         if (arabic) {
-            hit = GsubShaper.ShapeArabic(owner, gs, text, charStart, charEnd, cp, local, out shaped, out outEnd);
+            hit = ScriptRunShaper.Shape(owner, gs, null, script, text, charStart, charEnd, local, out shaped);
         } else {
             hit = GsubShaper.ShapeEmoji(owner, gs, null, text, charStart, charEnd, cp, local, out shaped, out outEnd);
         }
         if (!hit) { outEnd = charEnd; return false; }
-        outGlyph = slot >= 0 ? FontFallbackChain.EncodeGlyph(slot, shaped) : shaped;
+        outGlyph = shaped == GsubTable.Deleted ? -1 : (slot >= 0 ? FontFallbackChain.EncodeGlyph(slot, shaped) : shaped);
         return true;
     }
 
@@ -434,38 +766,6 @@ public static class GsubShaper {
             }
         }
         return false;
-    }
-
-    private static bool ShapeArabic(TrueTypeFont owner, GsubTable gs, string text, int charStart, int charEnd, int cp,
-                                    int local, out int shaped, out int outEnd) {
-        shaped = local;
-        outEnd = charEnd;
-        int jt = GsubShaper.JoiningType(cp);
-        if (jt != GsubShaper.JoinRight && jt != GsubShaper.JoinDual) { return false; }
-        if (!gs.HasJoiningForms && !gs.HasLigatures) { return false; }
-        int form = GsubShaper.ArabicForm(text, charStart, charEnd, jt);
-        int g1 = gs.ApplySingle(gs.FormLookups(form), local);
-        if (gs.HasLigatures && charEnd < text.Length) {
-            int np = charEnd;
-            int c2 = TextLayouter.DecodeNextUtf8(text, charEnd, out np);
-            int jt2 = GsubShaper.JoiningType(c2);
-            if (np > charEnd && (jt2 == GsubShaper.JoinRight || jt2 == GsubShaper.JoinDual)) {
-                int l2 = owner.FindLocalGlyphIndex(c2);
-                if (l2 > 0) {
-                    int[] pair = new int[2];
-                    pair[0] = g1;
-                    pair[1] = gs.ApplySingle(gs.FormLookups(GsubShaper.ArabicForm(text, charEnd, np, jt2)), l2);
-                    if (gs.Apply(gs.LigatureLookups, pair, 2) == 1) {
-                        shaped = pair[0];
-                        outEnd = np;
-                        return true;
-                    }
-                }
-            }
-        }
-        if (g1 == local) { return false; }
-        shaped = g1;
-        return true;
     }
 
     // 由前后（跳过透明标记）字母的连接能力定形。
