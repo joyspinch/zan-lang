@@ -17,6 +17,7 @@ namespace Zan.Compiler.Codegen;
 public partial class MirCodegen {
     private Dictionary<int, nint> structArrRelFns;
     private Dictionary<int, nint> nestedArrRelFns;
+    private Dictionary<int, nint> mdArrRelFns;
     private Dictionary<int, nint> structDropFns;
     private nint dtorTableGlobal;
     private int dtorTableCount;
@@ -387,18 +388,23 @@ public partial class MirCodegen {
             return;
         }
 
-        nint elemRelFn = this.ctx.ConstPointerNull(this.ctx.PtrType());
-        if (arrTi.Rank <= 1) {
-            if (elemTid > 0 && this.IsDelegateType(elemTid)) {
-                elemRelFn = this.EnsureDelegateReleaseFn(this.mir != null && this.mir.EntryFuncId >= 0);
-            } else if (elemTid > 0 && this.IsRefArcFieldType(elemTid)) {
-                nint dummyTy = 0;
-                elemRelFn = this.mir.Types.GetType(elemTid).Kind == TypeKind.String
-                    ? this.rt.GetStrRelease(out dummyTy)
-                    : this.rt.GetArcRelease(out dummyTy);
-            } else if (elemTid > 0 && this.mir.Types.GetType(elemTid).Kind == TypeKind.Array) {
-                elemRelFn = this.GetOrCreateNestedArrayReleaseFn(elemTid);
-            }
+        nint elemRelFn = this.ArrayElemReleaseFn(elemTid);
+        if (arrTi.Rank > 1 && elemRelFn != 0) {
+            // `T[,]` keeps rank i64 dims ahead of the elements; zan_arr_release would walk the
+            // dims as elements, so a per-type helper releases the elements past them.
+            nint mdFn = this.GetOrCreateMultiDimArrayReleaseFn(arrayTypeId, arrTi.Rank, elemRelFn);
+            nint[] mdPTys = new nint[1];
+            mdPTys[0] = this.ctx.PtrType();
+            nint mdFnTy = this.ctx.FunctionType(this.ctx.VoidType(), mdPTys, false);
+            nint[] mdArgs = new nint[1];
+            mdArgs[0] = arrPtr;
+            this.builder.BuildCall2(mdFnTy, mdFn, mdArgs, "");
+            return;
+        }
+        if (arrTi.Rank > 1) {
+            elemRelFn = this.ctx.ConstPointerNull(this.ctx.PtrType());
+        } else if (elemRelFn == 0) {
+            elemRelFn = this.ctx.ConstPointerNull(this.ctx.PtrType());
         }
 
         nint relTy = 0;
@@ -407,6 +413,111 @@ public partial class MirCodegen {
         relArgs[0] = arrPtr;
         relArgs[1] = elemRelFn;
         this.builder.BuildCall2(relTy, relFn, relArgs, "");
+    }
+
+    // Element release function (void(ptr)) for an array element type, or 0 for non-ARC elements.
+    private nint ArrayElemReleaseFn(int elemTid) {
+        if (elemTid <= 0) { return 0; }
+        if (this.IsDelegateType(elemTid)) {
+            return this.EnsureDelegateReleaseFn(this.mir != null && this.mir.EntryFuncId >= 0);
+        }
+        if (this.IsRefArcFieldType(elemTid)) {
+            nint dummyTy = 0;
+            return this.mir.Types.GetType(elemTid).Kind == TypeKind.String
+                ? this.rt.GetStrRelease(out dummyTy)
+                : this.rt.GetArcRelease(out dummyTy);
+        }
+        if (this.mir.Types.GetType(elemTid).Kind == TypeKind.Array) {
+            return this.GetOrCreateNestedArrayReleaseFn(elemTid);
+        }
+        return 0;
+    }
+
+    // zan_arr_rel_md<tid>(arr): on the last reference (rc == 1; nobody else can retain it),
+    // release every element stored after the rank dims, then let zan_arr_release free the block.
+    private nint GetOrCreateMultiDimArrayReleaseFn(int arrayTypeId, int rank, nint elemRelFn) {
+        nint cached = 0;
+        if (this.mdArrRelFns == null) { this.mdArrRelFns = new Dictionary<int, nint>(); }
+        if (this.mdArrRelFns.TryGetValue(arrayTypeId, out cached)) { return cached; }
+
+        nint savedBb = this.builder.GetInsertBlock();
+        nint ptrTy = this.ctx.PtrType();
+        nint i64Ty = this.ctx.Int64Type();
+        nint i8Ty = this.ctx.Int8Type();
+        nint[] pTys = new nint[1];
+        pTys[0] = ptrTy;
+        nint fnTy = this.ctx.FunctionType(this.ctx.VoidType(), pTys, false);
+        nint fnVal = this.mod.AddFunction("zan_arr_rel_md" + Convert.ToString(arrayTypeId), fnTy);
+        this.mod.SetLinkage(fnVal, LlvmLinkage.Internal);
+        this.mdArrRelFns[arrayTypeId] = fnVal;
+
+        nint entryBb = this.mod.AppendBasicBlock(fnVal, "entry");
+        nint rcBb = this.mod.AppendBasicBlock(fnVal, "rc");
+        nint initBb = this.mod.AppendBasicBlock(fnVal, "elems");
+        nint hdrBb = this.mod.AppendBasicBlock(fnVal, "loop.hdr");
+        nint bodyBb = this.mod.AppendBasicBlock(fnVal, "loop.body");
+        nint relBb = this.mod.AppendBasicBlock(fnVal, "loop.rel");
+        nint nextBb = this.mod.AppendBasicBlock(fnVal, "loop.next");
+        nint freeBb = this.mod.AppendBasicBlock(fnVal, "free");
+        nint retBb = this.mod.AppendBasicBlock(fnVal, "ret");
+
+        this.builder.PositionAtEnd(entryBb);
+        nint arr = this.mod.GetParam(fnVal, 0U);
+        this.builder.BuildCondBr(this.builder.BuildICmp(LlvmIntPredicate.Eq, arr, this.ctx.ConstPointerNull(ptrTy), "null"), retBb, rcBb);
+
+        this.builder.PositionAtEnd(rcBb);
+        nint[] offRc = new nint[1];
+        offRc[0] = this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFE0UL, true);
+        nint rc = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, arr, offRc, "rc.ptr"), "rc");
+        this.builder.BuildCondBr(this.builder.BuildICmp(LlvmIntPredicate.Eq, rc, this.ctx.ConstInt(i64Ty, 1UL, false), "last"), initBb, freeBb);
+
+        this.builder.PositionAtEnd(initBb);
+        nint[] offCnt = new nint[1];
+        offCnt[0] = this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFF0UL, true);
+        nint count = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, arr, offCnt, "cnt.ptr"), "cnt");
+        nint[] offElems = new nint[1];
+        offElems[0] = this.ctx.ConstInt(i64Ty, (ulong)(rank * 8), false);
+        nint elems = this.builder.BuildInBoundsGep2(i8Ty, arr, offElems, "elems");
+        nint idxSlot = this.builder.BuildAlloca(i64Ty, "i");
+        this.builder.BuildStore(this.ctx.ConstInt(i64Ty, 0UL, false), idxSlot);
+        this.builder.BuildBr(hdrBb);
+
+        this.builder.PositionAtEnd(hdrBb);
+        nint i = this.builder.BuildLoad2(i64Ty, idxSlot, "i.v");
+        this.builder.BuildCondBr(this.builder.BuildICmp(LlvmIntPredicate.Slt, i, count, "more"), bodyBb, freeBb);
+
+        this.builder.PositionAtEnd(bodyBb);
+        nint[] gi = new nint[1];
+        gi[0] = i;
+        nint ePtr = this.builder.BuildInBoundsGep2(ptrTy, elems, gi, "e.ptr");
+        nint e = this.builder.BuildLoad2(ptrTy, ePtr, "e");
+        this.builder.BuildCondBr(this.builder.BuildICmp(LlvmIntPredicate.Ne, e, this.ctx.ConstPointerNull(ptrTy), "nn"), relBb, nextBb);
+
+        this.builder.PositionAtEnd(relBb);
+        this.builder.BuildStore(this.ctx.ConstPointerNull(ptrTy), ePtr);
+        nint[] rArgs = new nint[1];
+        rArgs[0] = e;
+        this.builder.BuildCall2(fnTy, elemRelFn, rArgs, "");
+        this.builder.BuildBr(nextBb);
+
+        this.builder.PositionAtEnd(nextBb);
+        this.builder.BuildStore(this.builder.BuildAdd(i, this.ctx.ConstInt(i64Ty, 1UL, false), "i.n"), idxSlot);
+        this.builder.BuildBr(hdrBb);
+
+        this.builder.PositionAtEnd(freeBb);
+        nint relTy = 0;
+        nint relFn = this.rt.GetArrRelease(out relTy);
+        nint[] aArgs = new nint[2];
+        aArgs[0] = arr;
+        aArgs[1] = this.ctx.ConstPointerNull(ptrTy);
+        this.builder.BuildCall2(relTy, relFn, aArgs, "");
+        this.builder.BuildBr(retBb);
+
+        this.builder.PositionAtEnd(retBb);
+        this.builder.BuildRetVoid();
+
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+        return fnVal;
     }
 
     private nint GetOrCreateNestedArrayReleaseFn(int innerArrTypeId) {
@@ -1351,6 +1462,17 @@ public partial class MirCodegen {
             "Specified cast is not valid."
         );
         this.EmitThrowOwnedToActive(excPtr);
+    }
+
+    // Statically impossible reference cast: null passes through, anything else throws InvalidCastException.
+    private void EmitInvalidCastUnlessNull(nint srcVal) {
+        nint isNull = this.builder.BuildICmp(LlvmIntPredicate.Eq, srcVal, this.ctx.ConstPointerNull(this.ctx.PtrType()), "cast.null");
+        nint badBb = this.mod.AppendBasicBlock(this.curLlvmFn, "cast.bad");
+        nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "cast.ok");
+        this.builder.BuildCondBr(isNull, okBb, badBb);
+        this.builder.PositionAtEnd(badBb);
+        this.EmitThrowInvalidCast();
+        this.builder.PositionAtEnd(okBb);
     }
 
     private nint EmitCheckedRefCast(nint srcVal, int targetTypeId) {

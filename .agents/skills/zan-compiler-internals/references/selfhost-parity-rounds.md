@@ -955,3 +955,39 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
 - **陈旧核心陷阱**：build/zanc2 优先找 `build/zanc2_rt/zanc2_zanrt_core.o`（stage2 目标产物，可能
   旧），ctest 传的是 `build/zanc2_zanrt_core.o`。探针务必 `export ZAN_RUNTIME_OBJ=$PWD/build/zanc2_zanrt_core.o`。
 - `case_selfhost_parity_orm_group`（leakcheck/arc-guard）守住以上各条（含百万次循环的向量/decimal 临时槽）。
+
+## 第 9 轮：checked 常量、Binding 闭包格、矩形数组元素、数组不变性、回跳 goto、条件模式绑定、分支临时的异常出口、finally 的再抛与词法上下文（2026-12-05）
+
+- **checked 常量不能折叠**：`ConstFoldAndDcePass` 对带 `Checked` 的一元负号与 `+ - *` 常量直接折出回绕值，
+  吞掉了 OverflowException。checked 整型运算一律留给运行时检查（selfhost_wave12_iface_null_checked_neg）。
+- **被捕获变量的初始化也走 Binding 合成**：`LowerCellVarDecl` 原来直接 `LowerExpr`，`Binding<T>` 闭包格
+  拿到裸值。改为与普通 var 一致的 `ShouldSynthesizeBinding ? LowerBindingValue : LowerExpr`（binding_lambda_capture）。
+- **矩形数组 `T[,]` 元素释放**：载荷先存 `rank*8` 字节维度再存元素，`zan_arr_release(arr, elemFn)` 从载荷头
+  迭代，所以 rank>1 一直传 null elemFn——元素从不释放。现在 codegen 为每个带 ARC 元素的多维数组类型生成
+  `zan_arr_rel_md<tid>`：rc==1 时从 `arr + rank*8` 起逐个置空并释放，再 `zan_arr_release(arr, null)`
+  （selfhost_array_class_owner / selfhost_array_delegate_owner）。
+- **数组不变**：`IsAssignable` 原来允许引用元素协变（`object[] o = new P[1]`），但运行时没有协变写检查，
+  `o[0] = "s"` 就能把 string 塞进 P[]。现在只有同秩同元素类型才隐式转换（Stage0 同口径 E2024/S0110）。
+  显式 `S[] → T[]`（元素或秩不同）非 null 必抛 InvalidCastException；`object → T[]` 走 `EmitCheckedRefCast`
+  （原来完全不查）。**已知缺口**：数组头没有元素类型标识，`object → T[]` 只查秩不查元素。
+  **Stage0 错**：Stage0 对真 `Payload[]` 做 `(Payload[])erased` 也抛，zanc2 正确（selfhost_erased_array_owner）。
+- **回跳 goto 释放标签后声明的局部**：标签记下所在作用域 `ArcLocals.Count`（`curLabelArcMarks`，按标签块），
+  同作用域回跳时释放其后登记的 owned 局部并置空——声明会再执行一次，旧值已死；置空保证之后的出口清理
+  不二次释放（selfhost_backward_goto_owner）。
+- **if/while/for 条件里的 `is T x` 绑定只活在该语句**：条件含模式绑定时开一层条件作用域
+  （`CleanupScope.NullAfterRelease`，释放后置空——同一语句再走一遍可能短路跳过绑定）。while/for 的
+  回边与假出口（新加的 falseBB）各释放一次，break/continue 的目标深度取条件作用域之外。局部入口统一
+  零初始化，所以未执行的绑定释放是空操作（arc_is_owned_operand）。
+- **分支内调用抛出时仍要释放外层语句临时**：`SaveStmtTemps` 把外层临时藏起来给分支用，但它们在分支里
+  仍然活着；`&&`/`?.`/三元/switch 臂内的调用抛出时 `ComputeCallEhCleanup` 看不到它们——
+  `Make() is N n && Fail()` 漏掉 `Make()` 的结果。现在保存列表入栈（按 MirFunc 归属过滤），
+  `PopSavedStmtTemps` 按身份截断（终止路径可能不还原内层列表；NullChain 的终止分支也改为弹栈）。
+- **finally 之后的再抛释放到外层帧深度**：原来只调 `EmitCatchExitCleanup`（只覆盖外层 catch 作用域），
+  try 之前声明的普通局部（`N prior = S.Cur; try {…} finally {…}`）在异常穿过 finally 时泄漏。
+  `EmitRethrowCleanup` 与 `throw` 语句同口径：`EmitCleanupToDepth(外层 unwind 帧深度或 0)`，catch 作用域是
+  这段的后缀，所以是超集不会双放（arc_static_member_shadow）。
+- **finally 体按 try 语句的词法上下文降级**：finally 会在每条出口路径各降级一份。`UnwindFrame` 记下 try 处的
+  `CatchExLocal` 与 `JumpDepth`：裸 `throw;` 指 try 外层的 catch（而不是 return 所在的内层 catch，也不是
+  try 自己的未匹配异常），finally 里的 break/continue 指向包住 try 的循环（而不是 return 所在的内层循环）
+  （finally_lexical_context）。
+- `case_selfhost_parity_r9`（`-O1 --check-leaks --arc-guard`）守住以上各条。
