@@ -8,7 +8,7 @@
 //          紧邻的下一个阿拉伯字母再试 rlig/liga 连字（lam-alef 等）。
 // 不做：脚本/语言系统挑选（同 GposKerning，取全部同名特性的并集）、上下文/链式上下文查找、
 // 印度系文字重排（半形/前置元音/reph）、双向重排；拉丁 liga 不在普通文本上启用以免改变既有排版。
-// 苹果系统 emoji/阿拉伯字体（Apple Color Emoji、Geeza Pro）只有 AAT morx，不在此覆盖。
+// 只有 AAT morx 的字体（Apple Color Emoji、Geeza Pro）在无 GSUB 时转 MorxShaper。
 
 using System;
 using System.Collections.Generic;
@@ -271,13 +271,24 @@ public static class GsubShaper {
         }
         if (owner == null) { return false; }
         GsubTable gs = owner.Gsub;
-        if (gs == null) { return false; }
         int shaped = local;
         bool hit = false;
+        if (gs == null) {
+            MorxTable mx = owner.Morx;
+            if (mx == null) { return false; }
+            if (arabic) {
+                hit = MorxShaper.ShapeArabic(owner, mx, text, charStart, charEnd, local, out shaped);
+            } else {
+                hit = GsubShaper.ShapeEmoji(owner, null, mx, text, charStart, charEnd, cp, local, out shaped, out outEnd);
+            }
+            if (!hit) { outEnd = charEnd; return false; }
+            outGlyph = shaped == MorxTable.Deleted ? -1 : (slot >= 0 ? FontFallbackChain.EncodeGlyph(slot, shaped) : shaped);
+            return true;
+        }
         if (arabic) {
             hit = GsubShaper.ShapeArabic(owner, gs, text, charStart, charEnd, cp, local, out shaped, out outEnd);
         } else {
-            hit = GsubShaper.ShapeEmoji(owner, gs, text, charEnd, cp, local, out shaped, out outEnd);
+            hit = GsubShaper.ShapeEmoji(owner, gs, null, text, charStart, charEnd, cp, local, out shaped, out outEnd);
         }
         if (!hit) { outEnd = charEnd; return false; }
         outGlyph = slot >= 0 ? FontFallbackChain.EncodeGlyph(slot, shaped) : shaped;
@@ -305,11 +316,63 @@ public static class GsubShaper {
         return GsubShaper.IsRegionalIndicator(cp) && GsubShaper.IsRegionalIndicator(c);
     }
 
-    private static bool ShapeEmoji(TrueTypeFont owner, GsubTable gs, string text, int charEnd, int cp, int local,
-                                   out int shaped, out int outEnd) {
+    // emoji 序列结果缓存（按所属字体 + 序列文本）：同一界面文字每帧重排时不再重复跑状态机/连字查找。
+    private const int MaxEmojiCache = 512;
+    private static TrueTypeFont emojiCacheOwner;
+    private static Dictionary<string, long> emojiCache;
+
+    private static bool ShapeEmoji(TrueTypeFont owner, GsubTable gs, MorxTable mx, string text, int charStart, int charEnd,
+                                   int cp, int local, out int shaped, out int outEnd) {
         shaped = local;
         outEnd = charEnd;
-        if (!gs.HasLigatures) { return false; }
+        int seqEnd = GsubShaper.EmojiSequenceEnd(text, charEnd, cp);
+        if (GsubShaper.emojiCache == null || GsubShaper.emojiCacheOwner != owner) {
+            GsubShaper.emojiCache = new Dictionary<string, long>();
+            GsubShaper.emojiCacheOwner = owner;
+        }
+        string key = text.Substring(charStart, seqEnd - charStart);
+        long hitV = 0L;
+        if (GsubShaper.emojiCache.TryGetValue(key, out hitV)) {
+            if (hitV < 0L) { return false; }
+            shaped = (int)(hitV & 0xFFFFL);
+            outEnd = charStart + (int)(hitV >> 16);
+            return true;
+        }
+        bool ok = GsubShaper.ShapeEmojiUncached(owner, gs, mx, text, charEnd, cp, local, out shaped, out outEnd);
+        if (GsubShaper.emojiCache.Count >= GsubShaper.MaxEmojiCache) { GsubShaper.emojiCache.Clear(); }
+        GsubShaper.emojiCache[key] = ok ? ((((long)(outEnd - charStart)) << 16) | (long)(shaped & 0xFFFF)) : -1L;
+        return ok;
+    }
+
+    // 与 ShapeEmojiUncached 相同的序列收集规则，只求序列末尾字节位置。
+    private static int EmojiSequenceEnd(string text, int charEnd, int cp) {
+        int n = 1;
+        int pos = charEnd;
+        bool ri = GsubShaper.IsRegionalIndicator(cp);
+        while (n < GsubShaper.MaxSequence - 1 && pos < text.Length) {
+            int np = pos;
+            int c = TextLayouter.DecodeNextUtf8(text, pos, out np);
+            if (np <= pos) { break; }
+            if (ri && n == 1 && GsubShaper.IsRegionalIndicator(c)) { pos = np; break; }
+            if (GsubShaper.IsEmojiExtender(c)) { n = n + 1; pos = np; continue; }
+            if (c == 0x200D) {
+                int np2 = np;
+                int c2 = TextLayouter.DecodeNextUtf8(text, np, out np2);
+                if (np2 <= np || c2 < 0x20 || c2 == 0x200D) { break; }
+                n = n + 2;
+                pos = np2;
+                continue;
+            }
+            break;
+        }
+        return pos;
+    }
+
+    private static bool ShapeEmojiUncached(TrueTypeFont owner, GsubTable gs, MorxTable mx, string text, int charEnd, int cp,
+                                           int local, out int shaped, out int outEnd) {
+        shaped = local;
+        outEnd = charEnd;
+        if (gs != null && !gs.HasLigatures) { return false; }
         int[] cps = new int[GsubShaper.MaxSequence];
         int[] ends = new int[GsubShaper.MaxSequence];
         int[] cuts = new int[GsubShaper.MaxSequence];
@@ -349,6 +412,13 @@ public static class GsubShaper {
         for (int ci = nc - 1; ci >= 0; ci = ci - 1) {
             int len = cuts[ci];
             if (len < 2) { continue; }
+            if (mx != null) {
+                if (MorxShaper.ShapeSequence(owner, mx, cps, len, local, out shaped)) {
+                    outEnd = ends[len - 1];
+                    return true;
+                }
+                continue;
+            }
             int m = 1;
             gl[0] = local;
             for (int k = 1; k < len; k = k + 1) {
