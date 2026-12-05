@@ -415,3 +415,26 @@ asyncchain（2M 次 await 一个不挂起的 `Step`）3.3 s 墙钟 / 5.3 s sys �
 
 **已知缺口**：catch 体抛出时，作用域清理（catch 局部变量的 release）落在已终结块被丢弃 →
 每个这类用例漏 1 个对象（Stage0 SJLJ 无此泄漏）。属 EH 所有权建模缺口，待立项。
+
+## wasm32（ILP32）指针宽度契约（zanc2，2026-12）
+
+zanc2 编 wasm32 时运行时总是从源码编入（`--runtime-from-source` 对 wasm 强制，WASI 子集见
+`RuntimeLocator.CollectWasmRuntimeSources`），链接走 `toolchain/wasm32` 的 crt1.o + wasi-libc。
+在 64 位上「碰巧对」的写法到 4 字节指针全会坏，且多数不报错、只在运行期 trap 或静默错值：
+
+- **VTable 记录**是 LLVM 自然对齐的结构体 `{i64, ptr, i64, ptr, ptr×4, [N×ptr]}`：[+32]/[+40]/
+  [+48]/[+56]/[+64+slot×8] 只在 64 位成立（wasm 是 +28/+32/+36/+40/+44+slot×4）。codegen 一律
+  `VTableBuilder.VtFieldPtr/VtSlotPtr`（StructGEP），运行时读名字用 `CoreAbi.VtNameOff`；itable
+  按 `ptr` 元素 GEP，不乘 8。
+- **CoreEhTls**（`nint, nint, int`）：PendingExc 在 `+ptr`、TryDepth 在 `+2×ptr`
+  （`EhCodegen.PendingExcOffset`）。读错 = try/catch 抓不到任何异常（含 InvalidCastException）。
+- **把 i64 值当 `TypeNInt` 交给 `CoerceValue`**（ptrtoint 到 i64 后标成 nint）在 wasm 不截断，
+  8 字节写进 4 字节槽，优化器整段删掉（症状：`AddressOf(ref byte)` 后 write 消失、换行丢失）。
+  i64 值的源类型必须写 `TypeI64`。
+- **libc 原型**：Zan 侧 `ulong`/`long` 声明的 size_t/ssize_t/long 参数、以及按定参声明的变参
+  函数（snprintf/open…）在 wasm 是签名不符，wasm-ld 链成 trap 桩（只打 warning）。zanc2 用
+  `LibcAbi` 按已知 C 原型声明并生成内联转换 thunk；新增 libc 入口若有 size_t/long/变参，补进
+  `LibcAbi.FillProtos`。链接日志出现 `function signature mismatch` 即是此类缺陷。
+- **协程帧头**是 codegen 的固定 8 字节槽布局（`AsyncLowerPass.Off*`），各目标同一套；运行时
+  不得再按 WASM32 另算 CO_DONE/CO_EXC/CANCEL 偏移。
+回归：`case_zanc2_wasm32_cast_rtti`、`case_zanc2_wasm32_gui_present_smoke`（node 运行）。
