@@ -1,0 +1,87 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+// Native (C++ ABI) exception interop for the error-return EH channel.
+//
+// Zan exceptions travel through CoreEhTls.PendingExc and Zan frames carry no unwind tables, so a
+// foreign C++ exception raised inside a [DllImport] call would unwind straight through Zan frames
+// (skipping finally) or terminate the process. Every call to a native callee is therefore emitted
+// as an `invoke` with a catch-all landing pad that ends the native exception and records the
+// immortal foreign sentinel as the pending Zan exception; from there it propagates like any Zan
+// exception: finally blocks run, typed catches (including `catch (Exception)`) do not match it, a
+// bare `catch {}` does, and an unhandled one reports "Unhandled exception" and exits 1.
+//
+// Plain C runtime imports (libc/libm/dl/pthread) cannot raise C++ exceptions and stay plain
+// calls, unless the entry point is itself a C++ ABI symbol (`__cxa_throw`, `_Z...`).
+//
+// The linker uses the same predicates to decide whether the C++ runtime (personality,
+// __cxa_begin_catch) must be linked; it runs before codegen and on object-cache hits, so the
+// decision has to come from MIR alone.
+public static class MirNativeEh {
+    // A call that may raise a native exception: a real [DllImport] import outside the C runtime
+    // (or a C++ ABI entry point inside it). Compiler builtins (bare `extern`), [Intrinsic]
+    // classes and the Zan core runtime bridge never do.
+    public static bool IsNativeCallee(MirModule mir, MirFunc callee) {
+        if (mir == null || callee == null || !callee.IsExtern || callee.SymId <= 0 || mir.Symbols == null) {
+            return false;
+        }
+        Symbol cs = mir.Symbols.GetSymbol(callee.SymId);
+        if ((cs.ExtraFlags & SymExtraFlags.DllImport()) == 0) { return false; }
+        if (cs.ParentSymId > 0 &&
+            (mir.Symbols.GetSymbol(cs.ParentSymId).ExtraFlags & SymExtraFlags.IsIntrinsic()) != 0) {
+            return false;
+        }
+        if (callee.ExternLibId <= 0 || mir.Interner == null) { return true; }
+        string lib = mir.Interner.Get(callee.ExternLibId).ToLower();
+        if (lib.StartsWith("zanrt_")) { return false; }
+        if (MirNativeEh.IsCRuntimeLib(lib)) {
+            return MirNativeEh.IsCxxAbiSymbol(callee.ExternSymbolId > 0 ? mir.Interner.Get(callee.ExternSymbolId) : null);
+        }
+        return true;
+    }
+
+    public static bool IsCxxAbiSymbol(string sym) {
+        return sym != null && (sym.StartsWith("_Z") || sym.StartsWith("__cxa_") || sym.StartsWith("__gxx_"));
+    }
+
+    private static bool IsCRuntimeLib(string low) {
+        return low == "crt" || low == "msvcrt" || low == "ucrtbase" || low == "c" || low == "libc" ||
+               low == "m" || low == "dl" || low == "pthread" || low == "rt" || low == "util" ||
+               low == "resolv" || low == "kernel32" || low == "ntdll";
+    }
+
+    // The function directly calls a native callee (its call sites get landing pads).
+    public static bool FuncUsesInterop(MirModule mir, MirFunc fn) {
+        if (fn == null || fn.IsExtern || fn.IsPruned || fn.Blocks == null) { return false; }
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            if (blk == null || blk.Insts == null) { continue; }
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.Op != MirOp.Call) { continue; }
+                MirFunc callee = MirNativeEh.ResolveCallee(mir, inst);
+                if (callee != null && MirNativeEh.IsNativeCallee(mir, callee)) { return true; }
+            }
+        }
+        return false;
+    }
+
+    public static bool ModuleUsesInterop(MirModule mir) {
+        if (mir == null || mir.Funcs == null) { return false; }
+        for (int i = 0; i < mir.Funcs.Count; i = i + 1) {
+            if (MirNativeEh.FuncUsesInterop(mir, mir.Funcs[i])) { return true; }
+        }
+        return false;
+    }
+
+    private static MirFunc ResolveCallee(MirModule mir, MirInst inst) {
+        int fid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0
+            ? inst.SymId
+            : (inst.SymId > 0 ? mir.LookupFuncBySym(inst.SymId) : -1);
+        if (fid < 0 || fid >= mir.Funcs.Count) { return null; }
+        return mir.Funcs[fid];
+    }
+}

@@ -672,3 +672,31 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
   宽松兜底。
 - `case_extern_borrow_typeof_cast_parity`（leakcheck/arc-guard，Stage0 同输出）守住。
 - 陷阱：别名到 byte[] 的 string 其 `.Length` 是数组容量（两个编译器一致），测试别比它。
+
+## 分诊第 5 轮：C++ ABI 链接、Homebrew 库目录、原生异常互操作（2026-12-04）
+
+- **C++ ABI 入口在 C++ 运行时里，不在 libc**：`[DllImport("crt", EntryPoint = "__cxa_throw")]`
+  / `_ZSt19uncaught_exceptionsv` 走 `IsBuiltinOrRuntimeLib` 分支时什么都不链接，zanc2 链接失败。
+  `NativeDriverLinker.CxxRuntimeLibFor`：入口是 `_Z`/`__cxa_`/`__gxx_` 时按需加 `c++`
+  （Apple）/ `stdc++`；Windows/wasm 不加。
+- **`-l` 兜底的第三方库在 macOS 上搜 Homebrew**：`-lodbc` 之类在 `$HOME/.homebrew/lib`、
+  `/opt/homebrew/lib`、`/usr/local/lib`（存在才加、只限宿主 macOS 且无 sysroot）。
+- **原生 C++ 异常必须在边界处转成 Zan 异常**：zanc2 的 EH 是错误返回通道
+  （`PendingExc`），Zan 帧没有展开表。外来异常一旦从 extern 调用里抛出，要么跳过 finally，
+  要么穿过无 try 的 Zan 帧时 `__cxa_throw` 找不到处理器 → terminate（崩在
+  `demangling_terminate_handler`）。只在 try 区里改 invoke **不够**：`Raise()` 包一层就崩。
+  正确做法（`MirNativeEh` + `MirCodegen.EmitNativeInvoke`）：**每个**原生 callee 调用都发
+  `invoke`，landing pad = catch-all（null clause）→ `__cxa_begin_catch`/`__cxa_end_catch`
+  （结束令牌，`uncaught_exceptions()` 归 0）→ `zan_eh_raise_foreign`（把不朽哨兵对象设为
+  PendingExc）→ 当前活动 unwind 块或 eh.prop；含原生调用的函数在 `ComputeFuncCanThrow` 里
+  记为可抛，调用者照常做 post-call 检查。语义与 Stage0 原生 landing pad 一致：finally 只跑
+  一次、`catch (Exception)` 不匹配（哨兵 site id 0，`is_class` 为假）、裸 `catch {}` 匹配、
+  未处理时 `EhPanicUnhandledVt` 认出哨兵打印 "Unhandled exception" 并 exit 1。
+- **"原生 callee" 的判据**：真 `[DllImport]`；排除 `[Intrinsic]` 类、`zanrt_*`、以及 C 运行时
+  库（crt/c/m/dl/pthread/rt/…）中非 C++ ABI 入口——否则 hello world 也要链 libc++、每个
+  `write` 都多一个 landing pad。链接器用同一谓词 `ModuleUsesInterop(mir)` 决定是否加 C++
+  运行时（链接计划在 codegen 之前、缓存命中时也跑，只能看 MIR）。
+- `case_zanc2_eh_native_foreign_frames`（非 Windows；Stage0 同名 conformance 同输出）守住。
+- 陷阱：新增编译器源文件后要 `cmake build` 重新配置（源清单来自
+  `scripts/compiler_sources.txt`，构建期不重读）；改 `src/runtime/Core` 后要另建
+  `zanc2_zanrt_core.o`，只建 `zanc2` 目标不会重建它（症状：`_zan_eh_raise_foreign` 未定义）。

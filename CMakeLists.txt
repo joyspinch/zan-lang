@@ -4209,6 +4209,23 @@ add_test(NAME case_zanc2_extern_string_page_start
 set_tests_properties(case_zanc2_extern_string_page_start PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# Native C++ exceptions crossing Zan frames (Itanium ABI targets): every [DllImport] call
+# outside the C runtime is an invoke whose landing pad turns the foreign exception into a
+# pending Zan exception — finally runs, typed catch skips it, bare catch takes it.
+if(NOT WIN32)
+add_test(NAME case_zanc2_eh_native_foreign_frames
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/eh_native_foreign_frames.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/eh_native_foreign_frames.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/zanc2_eh_native_foreign_frames${_exe_ext}
+    "-DEXTRA_FLAGS=-O1;--check-leaks"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_zanc2_eh_native_foreign_frames PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+endif()
+
 # String ==/!= null-as-empty parity with Stage0 (ops_binary.c emit_str_nonnull):
 # two string values compare null as ""; a `null` literal operand stays an identity test.
 add_test(NAME case_str_value_eq_null

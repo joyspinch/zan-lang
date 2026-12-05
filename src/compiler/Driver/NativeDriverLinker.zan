@@ -61,6 +61,12 @@ public class NativeDriverLinker {
         HashSet<string> seenDrivers = new HashSet<string>();
         HashSet<string> seenSysLibs = new HashSet<string>();
 
+        // Native-exception interop landing pads reference __gxx_personality_v0/__cxa_begin_catch.
+        if (!effTarget.IsWindows && MirNativeEh.ModuleUsesInterop(mir)) {
+            string cxxRt = effTarget.IsApple ? "c++" : "stdc++";
+            if (seenSysLibs.Add(cxxRt)) { plan.SystemLibs.Add(cxxRt); }
+        }
+
         for (int i = 0; i < mir.Funcs.Count; i = i + 1) {
             MirFunc fn = mir.Funcs[i];
             // Pruned externs are never emitted: linking their library would make
@@ -71,6 +77,12 @@ public class NativeDriverLinker {
             if (normName.Length == 0) { continue; }
 
             if (NativeDriverLinker.IsBuiltinOrRuntimeLib(normName)) {
+                // `[DllImport("crt", EntryPoint = "_ZSt19uncaught_exceptionsv")]`/`__cxa_throw`:
+                // the C++ ABI lives in the C++ runtime, not libc. Link it only when used.
+                string cxxLib = NativeDriverLinker.CxxRuntimeLibFor(mir, fn, effTarget);
+                if (cxxLib.Length > 0 && seenSysLibs.Add(cxxLib)) {
+                    plan.SystemLibs.Add(cxxLib);
+                }
                 continue;
             }
             if (NativeDriverLinker.IsSystemLib(normName, effTarget)) {
@@ -112,6 +124,7 @@ public class NativeDriverLinker {
                 }
                 // Fallback: pass -l<drv> so user -L or system paths can still satisfy it.
                 NativeDriverLinker.AddUnique(plan.LinkLibs, seenLibs, drv, effTarget.IsWindows);
+                NativeDriverLinker.AddHostPackageLibDirs(plan, seenDirs, effTarget, opts);
                 continue;
             }
 
@@ -635,6 +648,34 @@ public class NativeDriverLinker {
             s = s.Substring(3, s.Length - 3);
         }
         return s;
+    }
+
+    // C++ ABI entry points (Itanium mangling `_Z...`, `__cxa_*`, `__gxx_personality_*`) imported
+    // through the C runtime need the platform C++ runtime library.
+    private static string CxxRuntimeLibFor(MirModule mir, MirFunc fn, TargetSpec target) {
+        if (target.IsWindows || target.IsWasm || fn.ExternSymbolId <= 0) { return ""; }
+        string sym = mir.Interner.Get(fn.ExternSymbolId);
+        if (sym == null) { return ""; }
+        if (!MirNativeEh.IsCxxAbiSymbol(sym)) { return ""; }
+        return target.IsApple ? "c++" : "stdc++";
+    }
+
+    // Native macOS builds: libraries a [DllImport] names but no driver bundle provides are
+    // usually installed by a package manager (`brew install unixodbc` -> libodbc). The system
+    // linker does not search those prefixes, so add the ones that exist.
+    private static void AddHostPackageLibDirs(NativeDriverLinker plan, HashSet<string> seenDirs, TargetSpec target, CompileOptions opts) {
+        if (!target.IsApple || !OperatingSystem.IsMacOS()) { return; }
+        if (opts != null && opts.Sysroot != null && opts.Sysroot.Length > 0) { return; }
+        List<string> dirs = new List<string>();
+        string home = Environment.GetEnvironmentVariable("HOME");
+        if (home != null && home.Length > 0) { dirs.Add(home + "/.homebrew/lib"); }
+        dirs.Add("/opt/homebrew/lib");
+        dirs.Add("/usr/local/lib");
+        for (int i = 0; i < dirs.Count; i = i + 1) {
+            if (Directory.Exists(dirs[i]) && seenDirs.Add(dirs[i])) {
+                plan.LinkLibDirs.Add(dirs[i]);
+            }
+        }
     }
 
     private static bool IsBuiltinOrRuntimeLib(string name) {

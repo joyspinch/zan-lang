@@ -129,6 +129,9 @@ public partial class MirCodegen {
                     }
                 }
             }
+            if (!direct && this.NativeEhEnabled() && MirNativeEh.FuncUsesInterop(this.mir, fn)) {
+                direct = true;
+            }
             if (!direct && this.FuncHasNullGuardSite(f, fn)) {
                 direct = true;
             }
@@ -322,6 +325,62 @@ public partial class MirCodegen {
             }
         }
         return this.GetOrCreateEhPropBb();
+    }
+
+    // True when a direct call to function `fid` must be an `invoke` so a native (C++) exception
+    // unwinding out of it is converted into a pending Zan exception (see MirNativeEh).
+    private bool NeedsNativeInvoke(int fid) {
+        if (this.curLlvmFn == 0 || this.curEhTlsPtr == 0 || !this.NativeEhEnabled()) { return false; }
+        if (!this.FuncMayThrow(this.curFuncIdx)) { return false; }
+        if (fid < 0 || fid >= this.mir.Funcs.Count) { return false; }
+        return MirNativeEh.IsNativeCallee(this.mir, this.mir.Funcs[fid]);
+    }
+
+    // Itanium C++ ABI targets only (MSVC SEH / wasm have no __gxx_personality_v0 landing pads).
+    private bool NativeEhEnabled() {
+        return !this.isWindowsTarget && !(this.mir.Target != null && this.mir.Target.IsWasm);
+    }
+
+    // invoke fn(args) to cont unwind lp; lp: catch-all landing pad -> __cxa_begin_catch /
+    // __cxa_end_catch (ends the foreign object) -> zan_eh_raise_foreign -> active unwind block,
+    // so enclosing finally blocks run and catch dispatch sees the foreign sentinel.
+    private nint EmitNativeInvoke(nint fnTy, nint fnVal, nint[] args, bool isVoid) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i32Ty = this.ctx.Int32Type();
+        nint contBb = this.mod.AppendBasicBlock(this.curLlvmFn, "nat.cont");
+        nint lpBb = this.mod.AppendBasicBlock(this.curLlvmFn, "nat.lp");
+        nint res = this.builder.BuildInvoke2(fnTy, fnVal, args, contBb, lpBb, isVoid ? "" : "call");
+
+        nint persTy = 0;
+        nint persFn = this.rt.GetExternFn("__gxx_personality_v0", i32Ty, new nint[0], out persTy);
+        this.mod.SetPersonalityFn(this.curLlvmFn, persFn);
+
+        this.builder.PositionAtEnd(lpBb);
+        nint[] lpFields = new nint[2];
+        lpFields[0] = ptrTy;
+        lpFields[1] = i32Ty;
+        nint lpTy = this.ctx.StructType(lpFields, false);
+        nint lp = this.builder.BuildLandingPad(lpTy, persFn, 1U, "nat.lpad");
+        this.builder.AddClause(lp, this.ctx.ConstPointerNull(ptrTy));
+        nint exn = this.builder.BuildExtractValue(lp, 0U, "nat.exn");
+
+        nint[] bcParms = new nint[1];
+        bcParms[0] = ptrTy;
+        nint bcTy = 0;
+        nint bcFn = this.rt.GetExternFn("__cxa_begin_catch", ptrTy, bcParms, out bcTy);
+        nint[] bcArgs = new nint[1];
+        bcArgs[0] = exn;
+        this.builder.BuildCall2(bcTy, bcFn, bcArgs, "");
+        nint ecTy = 0;
+        nint ecFn = this.rt.GetExternFn("__cxa_end_catch", this.ctx.VoidType(), new nint[0], out ecTy);
+        this.builder.BuildCall2(ecTy, ecFn, new nint[0], "");
+        nint rfTy = 0;
+        nint rfFn = this.rt.GetExternFn("zan_eh_raise_foreign", this.ctx.VoidType(), new nint[0], out rfTy);
+        this.builder.BuildCall2(rfTy, rfFn, new nint[0], "");
+        this.builder.BuildBr(this.GetActiveUnwindLlvmBb());
+
+        this.builder.PositionAtEnd(contBb);
+        return res;
     }
 
     // Emits a cold post-call check on tls->PendingExc != null, jumping to the active unwind handler or eh.prop.
