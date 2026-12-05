@@ -1,130 +1,71 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
+using System.Media.Video.Engine;
 
 namespace Zan.Drivers.Video;
 
-// C ABI bridge exporting all 27 zan_video_* symbols from src/drivers_c/video/zan_video.h
-// with a thread-safe generational handle table.
+// C ABI bridge exporting all 27 zan_video_* symbols of src/drivers_c/video/zan_video.h.
+// The engine itself (FFmpeg dynamic loader, built-in Y4M decoder, generational
+// handle table) is the canonical pure-Zan one in packages/Zan.Media
+// (System.Media.Video.Engine.VideoEngine); this file only marshals C strings and
+// bool -> int so the same code can still be shipped as a native zan_video library.
 public static class VideoAbi {
-    private const int InitialCapacity = 32;
-    private const int IndexMask = 0xFFFFF; // up to 1,048,575 concurrent open handles
+    private const int TextBufCap = 1024;
 
-    private static int sTableLock = 0;
-    private static VideoPlayer[] sSlots = null;
-    private static int[] sGenerations = null;
+    private static int sLock = 0;
+    private static nint sVersionCStr = (nint)0;
+    private static nint sLastErrorCStr = (nint)0;
+    // Codec names form a small closed set, so each distinct name is pinned once.
+    private static Dictionary<string, nint> sNameCStrs = null;
 
-    private static void AcquireTableLock() {
+    private static void Acquire() {
         while (true) {
-            if (Atomic.Load(ref VideoAbi.sTableLock, MemoryOrder.Relaxed) == 0 &&
-                Atomic.CompareExchangeBool(ref VideoAbi.sTableLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            if (Atomic.Load(ref VideoAbi.sLock, MemoryOrder.Relaxed) == 0 &&
+                Atomic.CompareExchangeBool(ref VideoAbi.sLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
                 return;
             }
             Atomic.Pause();
         }
     }
 
-    private static void ReleaseTableLock() {
-        Atomic.Store(ref VideoAbi.sTableLock, 0, MemoryOrder.Release);
+    private static void Release() {
+        Atomic.Store(ref VideoAbi.sLock, 0, MemoryOrder.Release);
     }
 
-    private static nint RegisterHandle(VideoPlayer player) {
-        if (player == null) {
-            return (nint)0;
+    private static void WriteCString(ref nint buf, int cap, string text) {
+        if (buf == (nint)0) {
+            buf = NativeMemory.Alloc(cap);
+            if (buf == (nint)0) {
+                return;
+            }
         }
-        AcquireTableLock();
-        try {
-            if (sSlots == null) {
-                sSlots = new VideoPlayer[InitialCapacity];
-                sGenerations = new int[InitialCapacity];
-            }
-            int freeIdx = -1;
-            for (int i = 0; i < sSlots.Length; i = i + 1) {
-                if (sSlots[i] == null) {
-                    freeIdx = i;
-                    break;
-                }
-            }
-            if (freeIdx < 0) {
-                int oldCap = sSlots.Length;
-                if (oldCap >= IndexMask) {
-                    return (nint)0;
-                }
-                int newCap = oldCap * 2;
-                if (newCap > IndexMask) {
-                    newCap = IndexMask;
-                }
-                VideoPlayer[] newSlots = new VideoPlayer[newCap];
-                int[] newGens = new int[newCap];
-                for (int i = 0; i < oldCap; i = i + 1) {
-                    newSlots[i] = sSlots[i];
-                    newGens[i] = sGenerations[i];
-                }
-                sSlots = newSlots;
-                sGenerations = newGens;
-                freeIdx = oldCap;
-            }
-            int gen = (sGenerations[freeIdx] + 1) & 0x7FFF;
-            if (gen == 0) {
-                gen = 1;
-            }
-            sGenerations[freeIdx] = gen;
-            sSlots[freeIdx] = player;
-            long packed = (((long)gen) << 20) | (long)(freeIdx + 1);
-            return (nint)packed;
-        } finally {
-            ReleaseTableLock();
+        int n = text == null ? 0 : text.Length;
+        if (n >= cap) {
+            n = cap - 1;
         }
+        if (n > 0) {
+            NativeMemory.PutString(buf, 0, text, n);
+        }
+        Marshal.WriteByte(buf, n, (byte)0);
     }
 
-    private static VideoPlayer LookupHandle(nint handle) {
-        long raw = (long)handle;
-        if (raw <= 0L) {
-            return null;
-        }
-        int slotIdx = (int)(raw & (long)IndexMask) - 1;
-        int gen = (int)((raw >> 20) & 0x7FFFL);
-        if (slotIdx < 0 || gen <= 0) {
-            return null;
-        }
-        AcquireTableLock();
+    private static nint PinnedName(string name) {
+        string key = name == null ? "" : name;
+        VideoAbi.Acquire();
         try {
-            if (sSlots == null || slotIdx >= sSlots.Length) {
-                return null;
+            if (VideoAbi.sNameCStrs == null) {
+                VideoAbi.sNameCStrs = new Dictionary<string, nint>();
             }
-            if (sGenerations[slotIdx] != gen) {
-                return null;
+            if (VideoAbi.sNameCStrs.ContainsKey(key)) {
+                return VideoAbi.sNameCStrs[key];
             }
-            return sSlots[slotIdx];
-        } finally {
-            ReleaseTableLock();
-        }
-    }
-
-    private static VideoPlayer RemoveHandle(nint handle) {
-        long raw = (long)handle;
-        if (raw <= 0L) {
-            return null;
-        }
-        int slotIdx = (int)(raw & (long)IndexMask) - 1;
-        int gen = (int)((raw >> 20) & 0x7FFFL);
-        if (slotIdx < 0 || gen <= 0) {
-            return null;
-        }
-        AcquireTableLock();
-        try {
-            if (sSlots == null || slotIdx >= sSlots.Length) {
-                return null;
-            }
-            if (sGenerations[slotIdx] != gen) {
-                return null;
-            }
-            VideoPlayer p = sSlots[slotIdx];
-            sSlots[slotIdx] = null;
-            int nextGen = (gen + 1) & 0x7FFF;
-            sGenerations[slotIdx] = nextGen == 0 ? 1 : nextGen;
+            nint p = (nint)0;
+            VideoAbi.WriteCString(ref p, key.Length + 1, key);
+            VideoAbi.sNameCStrs[key] = p;
             return p;
         } finally {
-            ReleaseTableLock();
+            VideoAbi.Release();
         }
     }
 
@@ -139,200 +80,164 @@ public static class VideoAbi {
         if (dir == null) {
             return 0;
         }
-        return FfmpegLibrary.SetFfmpegDir(dir) ? 1 : 0;
+        return VideoEngine.SetFfmpegDir(dir) ? 1 : 0;
     }
 
     [Export("zan_video_is_available")]
     public static int IsAvailable() {
-        return FfmpegLibrary.IsAvailable() ? 1 : 0;
+        return VideoEngine.IsAvailable() ? 1 : 0;
     }
 
     [Export("zan_video_version")]
     public static nint Version() {
-        return FfmpegLibrary.GetVersionCStringPtr();
+        string v = VideoEngine.Version();
+        VideoAbi.Acquire();
+        try {
+            VideoAbi.WriteCString(ref VideoAbi.sVersionCStr, VideoAbi.TextBufCap, v);
+            return VideoAbi.sVersionCStr;
+        } finally {
+            VideoAbi.Release();
+        }
     }
 
     [Export("zan_video_last_error")]
     public static nint LastError() {
-        return FfmpegLibrary.GetLastErrorCStringPtr();
+        string e = VideoEngine.LastError();
+        VideoAbi.Acquire();
+        try {
+            VideoAbi.WriteCString(ref VideoAbi.sLastErrorCStr, VideoAbi.TextBufCap, e);
+            return VideoAbi.sLastErrorCStr;
+        } finally {
+            VideoAbi.Release();
+        }
     }
 
     // ---- Open / close ----
 
     [Export("zan_video_open")]
     public static nint Open(nint urlPtr) {
-        if (urlPtr == (nint)0) {
-            FfmpegLibrary.SetLastError("empty url");
-            return (nint)0;
-        }
-        string url = Marshal.PtrToStringUtf8(urlPtr);
-        if (url == null || url.Length == 0) {
-            FfmpegLibrary.SetLastError("empty url");
-            return (nint)0;
-        }
-        VideoPlayer player = VideoPlayer.Open(url);
-        if (player == null) {
-            return (nint)0;
-        }
-        nint handle = RegisterHandle(player);
-        if (handle == (nint)0) {
-            player.Close();
-            FfmpegLibrary.SetLastError("video handle table full");
-            return (nint)0;
-        }
-        return handle;
+        string url = urlPtr == (nint)0 ? "" : Marshal.PtrToStringUtf8(urlPtr);
+        return VideoEngine.Open(url == null ? "" : url);
     }
 
     [Export("zan_video_close")]
     public static void Close(nint handle) {
-        VideoPlayer player = RemoveHandle(handle);
-        if (player != null) {
-            player.Close();
-        }
+        VideoEngine.Close(handle);
     }
 
     // ---- Metadata queries ----
 
     [Export("zan_video_width")]
     public static int Width(nint handle) {
-        VideoPlayer p = LookupHandle(handle);
-        return p != null ? p.Metadata.Width : 0;
+        return VideoEngine.Width(handle);
     }
 
     [Export("zan_video_height")]
     public static int Height(nint handle) {
-        VideoPlayer p = LookupHandle(handle);
-        return p != null ? p.Metadata.Height : 0;
+        return VideoEngine.Height(handle);
     }
 
     [Export("zan_video_duration_ms")]
     public static long DurationMs(nint handle) {
-        VideoPlayer p = LookupHandle(handle);
-        return p != null ? p.Metadata.DurationMs : 0L;
+        return VideoEngine.DurationMs(handle);
     }
 
     [Export("zan_video_fps_num")]
     public static int FpsNum(nint handle) {
-        VideoPlayer p = LookupHandle(handle);
-        return p != null ? p.Metadata.FpsNum : 0;
+        return VideoEngine.FpsNum(handle);
     }
 
     [Export("zan_video_fps_den")]
     public static int FpsDen(nint handle) {
-        VideoPlayer p = LookupHandle(handle);
-        return p != null ? p.Metadata.FpsDen : 1;
+        return VideoEngine.FpsDen(handle);
     }
 
     [Export("zan_video_bitrate")]
     public static long Bitrate(nint handle) {
-        VideoPlayer p = LookupHandle(handle);
-        return p != null ? p.Metadata.Bitrate : 0L;
+        return VideoEngine.Bitrate(handle);
     }
 
     [Export("zan_video_frame_count")]
     public static long FrameCount(nint handle) {
-        VideoPlayer p = LookupHandle(handle);
-        return p != null ? p.Metadata.FrameCount : 0L;
+        return VideoEngine.FrameCount(handle);
     }
 
     [Export("zan_video_has_video")]
     public static int HasVideo(nint handle) {
-        VideoPlayer p = LookupHandle(handle);
-        return (p != null && p.Metadata.HasVideo) ? 1 : 0;
+        return VideoEngine.HasVideo(handle) ? 1 : 0;
     }
 
     [Export("zan_video_has_audio")]
     public static int HasAudio(nint handle) {
-        VideoPlayer p = LookupHandle(handle);
-        return (p != null && p.Metadata.HasAudio) ? 1 : 0;
+        return VideoEngine.HasAudio(handle) ? 1 : 0;
     }
 
     [Export("zan_video_audio_sample_rate")]
     public static int AudioSampleRate(nint handle) {
-        VideoPlayer p = LookupHandle(handle);
-        return p != null ? p.Metadata.AudioSampleRate : 0;
+        return VideoEngine.AudioSampleRate(handle);
     }
 
     [Export("zan_video_audio_channels")]
     public static int AudioChannels(nint handle) {
-        VideoPlayer p = LookupHandle(handle);
-        return (p != null && p.Metadata.HasAudio) ? p.Metadata.AudioChannels : 0;
+        return VideoEngine.AudioChannels(handle);
     }
 
     [Export("zan_video_video_codec")]
     public static nint VideoCodec(nint handle) {
-        VideoPlayer p = LookupHandle(handle);
-        return p != null ? p.VideoCodecCStrPtr() : FfmpegLibrary.EmptyCStringPtr();
+        return VideoAbi.PinnedName(VideoEngine.VideoCodec(handle));
     }
 
     [Export("zan_video_audio_codec")]
     public static nint AudioCodec(nint handle) {
-        VideoPlayer p = LookupHandle(handle);
-        return p != null ? p.AudioCodecCStrPtr() : FfmpegLibrary.EmptyCStringPtr();
+        return VideoAbi.PinnedName(VideoEngine.AudioCodec(handle));
     }
 
     // ---- Decode / frame copy / audio / seek / one-shot extract ----
 
     [Export("zan_video_step")]
     public static int Step(nint handle) {
-        VideoPlayer p = LookupHandle(handle);
-        if (p == null) {
-            return -1;
-        }
-        return (int)p.Step();
+        return VideoEngine.Step(handle);
     }
 
     [Export("zan_video_copy_video_argb")]
     public static int CopyVideoArgb(nint handle, nint dst, int dstW, int dstH, int dstStride) {
-        VideoPlayer p = LookupHandle(handle);
-        if (p == null) {
-            return 0;
-        }
-        return p.CopyVideoArgb(dst, dstW, dstH, dstStride) ? 1 : 0;
+        return VideoEngine.CopyVideoArgb(handle, dst, dstW, dstH, dstStride) ? 1 : 0;
     }
 
     [Export("zan_video_video_pts_ms")]
     public static long VideoPtsMs(nint handle) {
-        VideoPlayer p = LookupHandle(handle);
-        return p != null ? p.VideoPtsMs : 0L;
+        return VideoEngine.VideoPtsMs(handle);
     }
 
     [Export("zan_video_audio_pcm_ptr")]
     public static nint AudioPcmPtr(nint handle) {
-        VideoPlayer p = LookupHandle(handle);
-        return p != null ? p.AudioPcmPtr : (nint)0;
+        return VideoEngine.AudioPcmPtr(handle);
     }
 
     [Export("zan_video_audio_samples")]
     public static int AudioSamples(nint handle) {
-        VideoPlayer p = LookupHandle(handle);
-        return p != null ? p.AudioSamples : 0;
+        return VideoEngine.AudioSamples(handle);
     }
 
     [Export("zan_video_audio_pts_ms")]
     public static long AudioPtsMs(nint handle) {
-        VideoPlayer p = LookupHandle(handle);
-        return p != null ? p.AudioPtsMs : 0L;
+        return VideoEngine.AudioPtsMs(handle);
     }
 
     [Export("zan_video_seek_ms")]
     public static int SeekMs(nint handle, long targetMs) {
-        VideoPlayer p = LookupHandle(handle);
-        if (p == null) {
-            return 0;
-        }
-        return p.SeekMs(targetMs) ? 1 : 0;
+        return VideoEngine.SeekMs(handle, targetMs) ? 1 : 0;
     }
 
     [Export("zan_video_extract_frame_argb")]
     public static int ExtractFrameArgb(nint urlPtr, long timestampMs, nint dst, int dstW, int dstH) {
-        if (urlPtr == (nint)0 || dst == (nint)0 || dstW <= 0 || dstH <= 0) {
+        if (urlPtr == (nint)0) {
             return 0;
         }
         string url = Marshal.PtrToStringUtf8(urlPtr);
         if (url == null || url.Length == 0) {
             return 0;
         }
-        return VideoPlayer.ExtractFrameArgb(url, timestampMs, dst, dstW, dstH) ? 1 : 0;
+        return VideoEngine.ExtractFrameArgb(url, timestampMs, dst, dstW, dstH) ? 1 : 0;
     }
 }
