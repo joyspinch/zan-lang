@@ -5491,6 +5491,18 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
         -DWORKDIR=${CMAKE_SOURCE_DIR}
         -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
     set_tests_properties(case_gui_mac_present PROPERTIES TIMEOUT 120)
+    # 纯 Zan macOS 平台层：Form.Every 定时唤醒空闲事件循环；最小化不被误判为关窗。
+    add_test(NAME case_gui_mac_form_timer
+      COMMAND ${CMAKE_COMMAND}
+        -DZANC=$<TARGET_FILE:zanc>
+        -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/mac_form_timer_test.zan
+        "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+        -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/mac_form_timer_test.out
+        -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_gui_mac_form_timer${_exe_ext}
+        -DSTDLIB_STAMP=${_stdlib_stamp}
+        -DWORKDIR=${CMAKE_SOURCE_DIR}
+        -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+    set_tests_properties(case_gui_mac_form_timer PROPERTIES TIMEOUT 120)
     # 纯 Zan macOS 平台层：窗口/应用委托（关窗拦截、⌘Q、实时缩放、backing 变化）、显示链路 vsync、空闲阻塞等待、毛玻璃与圆角。
     add_test(NAME case_gui_mac_window_delegate
       COMMAND ${CMAKE_COMMAND}
