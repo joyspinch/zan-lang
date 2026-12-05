@@ -54,6 +54,7 @@ public partial class MirLowerer {
     private List<JumpTarget> jumpStack;
     private List<UnwindFrame> unwindStack;
     private List<int> stmtOwnedTemps;
+    private int ehCleanupSuppress;
     private List<PendingExceptionKeep> pendingExceptionKeeps;
     private Dictionary<int, int> curLabelBlocks;
     private Dictionary<int, int> curLabelScopeDepths;
@@ -481,7 +482,50 @@ public partial class MirLowerer {
 
     private void Emit(MirInst inst) {
         if (this.IsCurTerminated()) { return; }
+        if ((inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect) &&
+            this.ehCleanupSuppress == 0) {
+            inst.EhCleanup = this.ComputeCallEhCleanup(inst.DstLocal);
+        }
         this.curFunc.Blocks[this.curBlockId].AddInst(inst);
+    }
+
+    // What an exception leaving the call being emitted must release on its way to the
+    // innermost try frame (or out of the function): owned ARC/weak locals of the scopes
+    // opened inside that frame and the statement's owned temporaries. Mirrors what a
+    // `throw` at this point releases (LowerThrowStmt), minus defer/using/lock which have
+    // their own frames. Async bodies are re-laid out by AsyncLowerPass and keep none.
+    private int ComputeCallEhCleanup(int callDst) {
+        if (this.curFunc == null || this.curFunc.IsAsync) { return 0; }
+        int frameDepth = this.unwindStack.Count > 0 ? this.unwindStack[this.unwindStack.Count - 1].ScopeDepth : 0;
+        if (frameDepth < 0) { frameDepth = 0; }
+        List<int> items = new List<int>();
+        for (int i = this.stmtOwnedTemps.Count - 1; i >= 0; i = i - 1) {
+            int t = this.stmtOwnedTemps[i];
+            if (t != callDst && t >= 0 && this.curFunc.Locals[t].NeedsArc && !items.Contains(t)) { items.Add(t); }
+        }
+        for (int d = this.scopes.Count - 1; d >= frameDepth; d = d - 1) {
+            CleanupScope sc = this.scopes[d];
+            for (int i = sc.ArcLocals.Count - 1; i >= 0; i = i - 1) {
+                int lid = sc.ArcLocals[i];
+                if (lid != callDst && lid >= 0 && this.curFunc.Locals[lid].NeedsArc && !items.Contains(lid)) { items.Add(lid); }
+            }
+            for (int i = sc.WeakLocals.Count - 1; i >= 0; i = i - 1) {
+                int wl = sc.WeakLocals[i];
+                if (wl >= 0 && wl != callDst) { items.Add(-(wl + 1)); }
+            }
+        }
+        if (items.Count == 0) { return 0; }
+        List<int[]> lists = this.curFunc.EhCleanups;
+        if (lists.Count > 0) {
+            int[] last = lists[lists.Count - 1];
+            bool same = last.Length == items.Count;
+            for (int i = 0; same && i < last.Length; i = i + 1) { same = last[i] == items[i]; }
+            if (same) { return lists.Count; }
+        }
+        int[] arr = new int[items.Count];
+        for (int i = 0; i < items.Count; i = i + 1) { arr[i] = items[i]; }
+        lists.Add(arr);
+        return lists.Count;
     }
 
     private void Terminate(MirTerm term) {
@@ -512,6 +556,14 @@ public partial class MirLowerer {
 
     private void EmitScopeCleanup(CleanupScope sc, int lockHandleLocal, int skipLocal, SourceSpan span) {
         if (this.IsCurTerminated()) { return; }
+        // Calls made while running cleanup (Dispose, defer bodies, monitor exit) must not
+        // carry exceptional-exit lists: those would release what is being torn down here.
+        this.ehCleanupSuppress = this.ehCleanupSuppress + 1;
+        this.EmitScopeCleanupBody(sc, lockHandleLocal, skipLocal, span);
+        this.ehCleanupSuppress = this.ehCleanupSuppress - 1;
+    }
+
+    private void EmitScopeCleanupBody(CleanupScope sc, int lockHandleLocal, int skipLocal, SourceSpan span) {
 
         // 0. Release active `lock (obj)` monitor BEFORE releasing the lock object's ARC reference.
         if (lockHandleLocal >= 0) {
@@ -2256,6 +2308,27 @@ public partial class MirLowerer {
         return this.EmitDefaultValue(fallbackType, span);
     }
 
+    // True when the delegate read by `nodeId` comes from a slot no callee can reassign while
+    // the call runs (non-captured local/param), or is already an owned temporary (call
+    // result, new lambda). Borrowed reads of cells, fields, statics and elements are not.
+    private bool IsCallStableDelegateSlot(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Kind == AstKind.Ident) {
+            int symId = this.Sema.GetNodeSymbol(nodeId);
+            if (symId <= 0) { return false; }
+            if (this.curEnvLocal >= 0 && this.curCaptureOffsets.ContainsKey(symId)) {
+                bool capIsCell = false;
+                return !(this.curCaptureIsCell.TryGetValue(symId, out capIsCell) && capIsCell);
+            }
+            int mapped = -1;
+            if (this.symToLocal.TryGetValue(symId, out mapped)) {
+                return !this.curCellElemTypes.ContainsKey(symId) && !this.curFunc.Locals[mapped].IsRef;
+            }
+            return false;
+        }
+        return n.Kind != AstKind.MemberAccess && n.Kind != AstKind.IndexAccess;
+    }
+
     private int LowerIdent(int nodeId, int exprType) {
         AstNode n = this.Arena.GetNode(nodeId);
         int symId = this.Sema.GetNodeSymbol(nodeId);
@@ -2995,7 +3068,8 @@ public partial class MirLowerer {
             this.EmitWeakFieldStore(baseLoc, valLocal, valType, fieldSymId, fieldIdx, flags, span);
             return;
         }
-        if (this.NeedsArcType(valType)) {
+        // Binding<T>.target is a borrowed slot: neither acquire the new owner nor release the old.
+        if (this.NeedsArcType(valType) && !this.IsBindingTargetFieldSym(fieldSymId)) {
             int oldVal = this.AllocTemp(valType, span);
             this.Emit(MirInst.MakeGetField(oldVal, valType, baseLoc, fieldSymId, fieldIdx, flags, span));
             this.Emit(MirInst.MakeArcOp(MirOp.Retain, valLocal, valType, span));
@@ -3283,7 +3357,21 @@ public partial class MirLowerer {
                     isDelegateInvoke = true;
                 }
             }
-            indirectCalleeLocal = this.LowerExpr(isDelegateInvoke ? callee.A : n.A);
+            int calleeExprNode = isDelegateInvoke ? callee.A : n.A;
+            indirectCalleeLocal = this.LowerExpr(calleeExprNode);
+            // A delegate borrowed from a slot the call itself can overwrite (captured cell,
+            // field, static, element) must stay alive while it runs: `g = ...` inside g frees
+            // the running closure otherwise. Plain non-captured locals/params cannot change.
+            if (indirectCalleeLocal >= 0 && !this.IsCallStableDelegateSlot(calleeExprNode)) {
+                int calleeTy = this.curFunc.Locals[indirectCalleeLocal].TypeId;
+                if (this.NeedsArcType(calleeTy)) {
+                    this.Emit(MirInst.MakeArcOp(MirOp.Retain, indirectCalleeLocal, calleeTy, n.Span));
+                    int heldCallee = this.AllocTemp(calleeTy, n.Span);
+                    this.Emit(MirInst.MakeCopy(heldCallee, calleeTy, indirectCalleeLocal, n.Span));
+                    this.TrackOwnedTemp(heldCallee);
+                    indirectCalleeLocal = heldCallee;
+                }
+            }
         }
 
         for (int i = 0; i < n.ListLen; i = i + 1) {

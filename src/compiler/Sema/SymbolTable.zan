@@ -762,6 +762,8 @@ public class SymbolTable {
                 this.UnifyTypeParam(types.GetTypeArg(patternTid, i), types.GetTypeArg(actualTid, i), mtpSyms, inferred, types);
             }
             this.UnifyTypeParam(pti.ElemTypeId, ati.ElemTypeId, mtpSyms, inferred, types);
+        } else if (this.UnifyDelegateSignatures(patternTid, actualTid, pti, ati, mtpSyms, inferred, types)) {
+            return;
         } else {
             int pSpanElem = 0;
             bool pSpanRo = false;
@@ -775,6 +777,25 @@ public class SymbolTable {
                 }
             }
         }
+    }
+
+    // Structural delegate inference: `Select<T, R>(List<T>, Selector<T, R>)` called with a
+    // `Conv<int, int>` (or a Func type) unifies the two signatures, so R = int instead of
+    // staying unresolved and defaulting to a reference type.
+    private bool UnifyDelegateSignatures(int patternTid, int actualTid, SemaType pti, SemaType ati,
+                                         List<int> mtpSyms, List<int> inferred, TypeInterner types) {
+        bool pDel = pti.Kind == TypeKind.Delegate || pti.Kind == TypeKind.GenericInst;
+        bool aDel = ati.Kind == TypeKind.Delegate || ati.Kind == TypeKind.GenericInst || ati.Kind == TypeKind.Func;
+        if (!pDel || !aDel) { return false; }
+        int pSig = types.ExtractDelegateFuncSig(patternTid, this);
+        if (pSig <= 0) { return false; }
+        int aSig = ati.Kind == TypeKind.Func ? actualTid : types.ExtractDelegateFuncSig(actualTid, this);
+        if (aSig <= 0 || aSig == pSig) { return false; }
+        SemaType ps = types.GetType(pSig);
+        SemaType asg = types.GetType(aSig);
+        if (ps.Kind != TypeKind.Func || asg.Kind != TypeKind.Func) { return false; }
+        this.UnifyTypeParam(pSig, aSig, mtpSyms, inferred, types);
+        return true;
     }
 
     public void RegisterExtensionMethod(int nameId, int methodSymId) {
@@ -1064,6 +1085,8 @@ public class SymbolTable {
         }
         if (types.IsAssignable(unrefParam, unrefArg, this)) {
             if (types.GetType(unrefParam).Kind == TypeKind.Object) { return 40; }
+            int delScore = this.ScoreDelegateSignature(unrefParam, unrefArg, types);
+            if (delScore >= 0) { return delScore; }
             if (types.IsInteger(unrefParam) && types.IsInteger(unrefArg)) { return 30; }
             return 25;
         }
@@ -1097,6 +1120,30 @@ public class SymbolTable {
             }
         }
         return -1;
+    }
+
+    // Lambda/delegate argument against a delegate parameter: an exact signature beats one that
+    // only converts (`x => x` with int result prefers KeySelector<T> over NumKeySelector<T>).
+    // Returns -1 when the pair is not delegate-like.
+    private int ScoreDelegateSignature(int paramTid, int argTid, TypeInterner types) {
+        TypeKind pk = types.GetType(paramTid).Kind;
+        TypeKind ak = types.GetType(argTid).Kind;
+        bool pDel = pk == TypeKind.Delegate || pk == TypeKind.Func ||
+            (pk == TypeKind.GenericInst && this.GetSymbol(types.GetType(paramTid).SymId).Kind == SymbolKind.Delegate);
+        bool aDel = ak == TypeKind.Delegate || ak == TypeKind.Func ||
+            (ak == TypeKind.GenericInst && this.GetSymbol(types.GetType(argTid).SymId).Kind == SymbolKind.Delegate);
+        if (!pDel || !aDel) { return -1; }
+        int pSig = pk == TypeKind.Func ? paramTid : types.ExtractDelegateFuncSig(paramTid, this);
+        int aSig = ak == TypeKind.Func ? argTid : types.ExtractDelegateFuncSig(argTid, this);
+        if (pSig <= 0 || aSig <= 0) { return -1; }
+        if (pSig == aSig) { return 5; }
+        SemaType ps = types.GetType(pSig);
+        SemaType asg = types.GetType(aSig);
+        if (ps.Kind == TypeKind.Func && asg.Kind == TypeKind.Func && ps.ElemTypeId > 0 &&
+            types.UnwrapRef(ps.ElemTypeId) == types.UnwrapRef(asg.ElemTypeId)) {
+            return 8;
+        }
+        return 25;
     }
 
     private bool IsMethodTypeParam(int methodSymId, int tpSymId) {

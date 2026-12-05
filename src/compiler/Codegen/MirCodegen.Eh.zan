@@ -19,6 +19,9 @@ public partial class MirCodegen {
     private bool[] curBlockIsTryTarget;
     private List<int> curActiveUnwindSlots;
     private List<int> curActiveUnwindBbs;
+    // MirInst.EhCleanup of the call being emitted, and its lazily built cleanup block.
+    private int curInstEhCleanup;
+    private nint curInstEhCleanupBb;
 
     private void ResetEhCodegenState() {
         this.funcCanThrow = new bool[0];
@@ -377,18 +380,56 @@ public partial class MirCodegen {
         nint rfTy = 0;
         nint rfFn = this.rt.GetExternFn("zan_eh_raise_foreign", this.ctx.VoidType(), new nint[0], out rfTy);
         this.builder.BuildCall2(rfTy, rfFn, new nint[0], "");
-        this.builder.BuildBr(this.GetActiveUnwindLlvmBb());
+        this.builder.BuildBr(this.GetCallUnwindLlvmBb());
 
         this.builder.PositionAtEnd(contBb);
         return res;
     }
 
     // Emits a cold post-call check on tls->PendingExc != null, jumping to the active unwind handler or eh.prop.
+    // Exceptional successor of the call being emitted: its cleanup block (releases what the
+    // MIR lowering listed for this call, then continues to the active unwind block) or the
+    // active unwind block itself.
+    private nint GetCallUnwindLlvmBb() {
+        nint target = this.GetActiveUnwindLlvmBb();
+        if (this.curInstEhCleanup <= 0 || this.curFunc == null || this.curFunc.EhCleanups == null ||
+            this.curInstEhCleanup > this.curFunc.EhCleanups.Count) {
+            return target;
+        }
+        if (this.curInstEhCleanupBb != 0) { return this.curInstEhCleanupBb; }
+        int[] items = this.curFunc.EhCleanups[this.curInstEhCleanup - 1];
+        nint saved = this.builder.GetInsertBlock();
+        nint bb = this.mod.AppendBasicBlock(this.curLlvmFn, "eh.cleanup");
+        this.builder.PositionAtEnd(bb);
+        for (int i = 0; i < items.Length; i = i + 1) {
+            int it = items[i];
+            if (it >= 0) {
+                if (it < this.curFunc.Locals.Count) { this.EmitArcRelease(it); }
+            } else {
+                int wl = -(it + 1);
+                if (wl < this.curFunc.Locals.Count) {
+                    nint ptr = this.LoadLocal(wl);
+                    if (ptr != 0) {
+                        nint fnTy = 0;
+                        nint fnVal = this.rt.GetWeakRelease(out fnTy);
+                        nint[] args = new nint[1];
+                        args[0] = ptr;
+                        this.builder.BuildCall2(fnTy, fnVal, args, "");
+                    }
+                }
+            }
+        }
+        this.builder.BuildBr(target);
+        this.builder.PositionAtEnd(saved);
+        this.curInstEhCleanupBb = bb;
+        return bb;
+    }
+
     private void EmitPostCallEhCheck() {
         if (this.curEhTlsPtr == 0 || this.curLlvmFn == 0) {
             return;
         }
-        nint unwindBb = this.GetActiveUnwindLlvmBb();
+        nint unwindBb = this.GetCallUnwindLlvmBb();
         this.eh.EmitPendingCheck(this.builder, this.curEhTlsPtr, this.curLlvmFn, unwindBb);
     }
 

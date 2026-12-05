@@ -700,3 +700,37 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
 - 陷阱：新增编译器源文件后要 `cmake build` 重新配置（源清单来自
   `scripts/compiler_sources.txt`，构建期不重读）；改 `src/runtime/Core` 后要另建
   `zanc2_zanrt_core.o`，只建 `zanc2` 目标不会重建它（症状：`_zan_eh_raise_foreign` 未定义）。
+
+## 分诊第 6 轮：调用异常出口清理、委托钉住、结构化委托推断、Binding 所有权、隐式构造实参（2026-12-04）
+
+- **调用抛出时释放本作用域拥有的东西**：zanc2 原来只在 `throw` 语句（`LowerThrowStmt`）与
+  catch 体退出时做清理；异常从被调函数冒出来时，codegen 的 post-call 检查直接跳 try unwind
+  块/eh.prop，作用域 ARC 局部与语句临时全部泄漏（`try { F(new Foo()); }` 的 Foo、
+  无 try 函数的局部）。现做法：`MirLowerer.Emit` 给每个 Call/CallVirtual/CallIndirect 记
+  `MirInst.EhCleanup`（→ `MirFunc.EhCleanups`）：语句 owned 临时 + 最内层 try 帧之内各作用域
+  的 ArcLocals/WeakLocals（无帧则全部作用域），排除调用自身 dst；codegen
+  `GetCallUnwindLlvmBb` 为该调用建 `eh.cleanup` 块逐个 release 再跳原 unwind 目标（原生
+  invoke landing pad 同走此路）。约束：
+  - 局部在初始化完成后才 `RegisterArcLocal`，所以初始化器里的调用不会释放陈旧槽位。
+  - 运行清理本身时（Dispose/defer/monitor exit）`ehCleanupSuppress` 关掉列表，防二次释放。
+  - async 体不记（AsyncLowerPass 重排局部），async 变体仍是待办。
+  - **ArcOpt 屏障**：规则 2/2b 把 `copy y=x; retain y; …; release x` 折成 move 后只剩一个引用；
+    中间若有调用的清理表同时含 x 与 y，就会双释放——`CleanupHoldsBoth` 让折叠在此停下。
+- **借用槽位里的委托调用期间要钉住**：`g = (x) => { g = …; … }` 运行中替换自身，闭包被
+  释放后继续读 env → 崩。只有未捕获的普通局部/参数在调用期间不会变；cell 捕获、字段、
+  静态、元素读出的委托一律 retain + 语句临时（`IsCallStableDelegateSlot`）。
+- **结构化委托类型推断**：`Select<T,R>(List<T>, Selector<T,R>)` 传 `Conv<int,int>`，两套
+  推断（Sema `SymbolTable.UnifyTypeParam` 与 MIR `MirGenericBuilder.UnifyTypeParam`）都只认
+  同一委托符号，R 落成 object → 元素按指针存取崩溃。现按签名（`ExtractDelegateFuncSig`，
+  泛型委托定义签名缺失时回落到符号类型）统一。**两处推断要同步改**。
+- **委托实参重载排名**：lambda 对多个可赋值委托重载都记 25，按声明顺序选中
+  `NumKeySelector`（double）而非 `KeySelector`（int），降序结果反了。`ScoreDelegateSignature`：
+  签名完全一致 5、返回类型一致 8、仅可转换 25。
+- **`Binding<T>.target` 是非持有借用槽**（Stage0 `field_is_binding_target`）：存入不 retain、
+  覆盖不 release、析构/GC 追踪跳过（`IsBindingTargetField`/`IsBindingTargetFieldSym`）；
+  双向绑定到自身字段（`self = value`）因此无环。合成 setter 的 value 参数要标 needsArc，否则
+  ArcOpt 规则 1 把它的 retain 当"非 ARC 局部"删掉，string 字段被过度释放。
+- **隐式构造实参**：整型/bool/char/enum 实参传给类类型形参且有匹配的单参构造 →
+  `new T(arg)`（`FinalizeCallArgs` → `TryLowerImplicitCtorArg`，泛型类同）。Sema 早已接受，
+  降级缺失时把裸值当指针传。
+- `case_call_unwind_delegate_parity`（leakcheck/arc-guard，Stage0 同输出）守住。

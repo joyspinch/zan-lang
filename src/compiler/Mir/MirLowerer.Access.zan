@@ -1130,6 +1130,13 @@ public partial class MirLowerer {
         this.Emit(MirInst.MakeCopy(weakLocalId, valType, newHandle, span));
     }
 
+    private bool IsBindingTargetFieldSym(int fieldSymId) {
+        if (fieldSymId <= 0 || this.Sema.Types.BindingSymId <= 0) { return false; }
+        Symbol fs = this.Sema.Symbols.GetSymbol(fieldSymId);
+        return fs.Kind == SymbolKind.Field && fs.ParentSymId == this.Sema.Types.BindingSymId &&
+            this.Interner.Get(fs.NameId) == "target";
+    }
+
     private bool IsWeakFieldSym(int fieldSymId) {
         if (fieldSymId <= 0) { return false; }
         return (this.Sema.Symbols.GetSymbol(fieldSymId).Flags & AstFlags.Weak()) != 0;
@@ -1239,6 +1246,65 @@ public partial class MirLowerer {
         }
     }
 
+    // Implicit constructor argument: an integral/bool/char/enum value passed to a class-typed
+    // parameter becomes `new T(value)` when T has a matching one-argument constructor
+    // (`TakeBox(false)` with `Box(bool v)`). Returns argLocal unchanged otherwise.
+    private int TryLowerImplicitCtorArg(int argLocal, int paramType, SourceSpan span) {
+        if (argLocal < 0 || argLocal >= this.curFunc.Locals.Count || paramType <= 0) { return argLocal; }
+        int argType = this.curFunc.Locals[argLocal].TypeId;
+        if (argType <= 0) { return argLocal; }
+        TypeKind ak = this.Sema.Types.GetType(argType).Kind;
+        bool source = ak == TypeKind.Bool || ak == TypeKind.Char || ak == TypeKind.Enum ||
+            ak == TypeKind.I8 || ak == TypeKind.U8 || ak == TypeKind.I16 || ak == TypeKind.U16 ||
+            ak == TypeKind.I32 || ak == TypeKind.U32 || ak == TypeKind.I64 || ak == TypeKind.U64 ||
+            ak == TypeKind.NInt || ak == TypeKind.ConstInt;
+        if (!source) { return argLocal; }
+        SemaType pt = this.Sema.Types.GetType(paramType);
+        if (pt.SymId <= 0) { return argLocal; }
+        bool isGeneric = pt.Kind == TypeKind.GenericInst;
+        if (pt.Kind != TypeKind.Class &&
+            !(isGeneric && this.Sema.Symbols.GetSymbol(pt.SymId).Kind == SymbolKind.Class)) {
+            return argLocal;
+        }
+        List<int> tpSyms = isGeneric ? this.Sema.Symbols.GetTypeParamList(pt.SymId) : null;
+        List<int> tpArgs = isGeneric ? this.Sema.Types.GetTypeArgs(paramType) : null;
+        List<int> ctorArgTypes = new List<int>();
+        ctorArgTypes.Add(argType);
+        int ctorSymId = this.Sema.Symbols.ResolveCtorOverloadSubst(pt.SymId, ctorArgTypes, tpSyms, tpArgs, this.Sema.Types);
+        if (ctorSymId <= 0 || this.Sema.Symbols.GetParamCount(ctorSymId) != 1) { return argLocal; }
+
+        int objLocal = this.AllocTemp(paramType, span);
+        if (isGeneric) {
+            MirGenericSpec spec = MirGenericBuilder.EnsureGenericSpec(this.module, paramType);
+            if (spec != null) {
+                if (!spec.IsStruct) { this.EnsureGenericSpecInterfaceImpls(spec); }
+                this.EnsureGenericSpecVirtualImpls(spec);
+            }
+            this.Emit(MirInst.MakeNewGenericObj(objLocal, paramType, pt.SymId, spec != null ? spec.SpecId : 0, span));
+        } else {
+            MirGenericSpec bspec = MirGenericBuilder.EnsureClassSpecIfGenericBase(this.module, paramType);
+            if (bspec != null) {
+                if (!bspec.IsStruct) { this.EnsureGenericSpecInterfaceImpls(bspec); }
+                this.EnsureGenericSpecVirtualImpls(bspec);
+            }
+            this.Emit(MirInst.MakeNewObj(objLocal, paramType, pt.SymId, span));
+        }
+        this.TrackOwnedTemp(objLocal);
+        List<int> ctorArgs = new List<int>();
+        ctorArgs.Add(objLocal);
+        ctorArgs.Add(argLocal);
+        int owner = isGeneric ? paramType : 0;
+        this.FinalizeCallArgs(ctorSymId, owner, ctorArgs, ctorArgTypes, true, span);
+        if (isGeneric) {
+            int specCtorFid = this.EnsureGenericFuncSpec(ctorSymId, paramType, null);
+            int argStart = this.curFunc.AppendArgs(ctorArgs);
+            this.Emit(MirInst.MakeCallDirectFunc(-1, this.Sema.Types.TypeVoid, specCtorFid, argStart, ctorArgs.Count, span));
+        } else {
+            this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, ctorSymId, ctorArgs, false, false, -1, span);
+        }
+        return objLocal;
+    }
+
     private void FinalizeCallArgs(
         int callSymId,
         int ownerGenericTypeId,
@@ -1289,6 +1355,12 @@ public partial class MirLowerer {
                 fpType = this.Sema.Types.SubstituteType(fpType, fTpSyms, fTpArgs);
             }
             fpType = this.SubstType(fpType);
+            int ctorArg = this.TryLowerImplicitCtorArg(argLocals[offset + i], fpType, span);
+            if (ctorArg != argLocals[offset + i]) {
+                argLocals[offset + i] = ctorArg;
+                if (i < actualArgTypes.Count) { actualArgTypes[i] = fpType; }
+                continue;
+            }
             int boxedArg = this.BoxIfNeeded(argLocals[offset + i], fpType, span);
             if (boxedArg != argLocals[offset + i]) {
                 argLocals[offset + i] = boxedArg;
