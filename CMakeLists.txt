@@ -5467,6 +5467,18 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
         -DWORKDIR=${CMAKE_SOURCE_DIR}
         -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
     set_tests_properties(case_gui_mac_cjk_fallback PROPERTIES TIMEOUT 120)
+    # 纯 Zan 文字栈：CFF/CFF2 轮廓、多字体回退链（PingFang SC 优先）、sbix 彩色 emoji 瓦片、字族选择。
+    add_test(NAME case_gui_mac_font_stack
+      COMMAND ${CMAKE_COMMAND}
+        -DZANC=$<TARGET_FILE:zanc>
+        -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/mac_font_stack_test.zan
+        "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+        -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/mac_font_stack_test.out
+        -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_gui_mac_font_stack${_exe_ext}
+        -DSTDLIB_STAMP=${_stdlib_stamp}
+        -DWORKDIR=${CMAKE_SOURCE_DIR}
+        -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+    set_tests_properties(case_gui_mac_font_stack PROPERTIES TIMEOUT 120)
     # 纯 Zan macOS 平台层：IOSurface 直接上屏（CPU 双缓冲/局部上屏、GPU 零回读与行序翻转）。
     add_test(NAME case_gui_mac_present
       COMMAND ${CMAKE_COMMAND}

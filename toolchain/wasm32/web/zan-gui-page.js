@@ -340,7 +340,7 @@ export class ZanGuiHost {
     if (opts.width && opts.height) this.setDeviceSize(opts.width, opts.height);
     else this.measureCanvas();
     this.push(EV.LAYOUT);
-    const msg = { t: 'start', args: opts.args || ['app.wasm'], env: opts.env || {}, files: opts.files || {} };
+    const msg = { t: 'start', args: opts.args || ['app.wasm'], env: opts.env || {}, files: opts.files || {}, fonts: (opts.fonts || []).map((u) => String(new URL(u, typeof location !== 'undefined' ? location.href : undefined))) };
     if (wasm instanceof WebAssembly.Module) msg.module = wasm; else msg.wasm = wasm;
     if (this.shared) msg.ring = this.ringBuf;
     else {

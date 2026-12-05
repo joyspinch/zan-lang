@@ -1,0 +1,222 @@
+// FontFileReader.zan: Random-access font file reading — face table directories (.ttf/.otf/.ttc),
+// compact single-face sfnt synthesis (only the tables the text stack reads), and deferred
+// reads of huge bitmap tables (sbix / CBDT) straight from disk.
+//
+// 系统字体动辄几十上百 MB（Apple Color Emoji 190 MB、PingFang.ttc 76 MB 内含二十多个字面），
+// 整文件读进内存只为画几个字不划算：大文件只抽出本字面需要的表拼成一个紧凑 sfnt，
+// 彩色位图数据表留在磁盘上按字形读取。
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+
+using Gui.Engine.Font;
+
+namespace Gui.Graphics.Font;
+
+public sealed class FontTableRef {
+    public uint Tag;
+    public long FileOffset;
+    public int Length;
+
+    public FontTableRef(uint tag, long fileOffset, int length) {
+        this.Tag = tag;
+        this.FileOffset = fileOffset;
+        this.Length = length;
+    }
+}
+
+public static class FontFileReader {
+    // 超过该大小的字体文件走紧凑加载（只读本字面用到的表）。
+    public const long CompactThreshold = 4194304L;
+
+    public const uint TagTtcf = 0x74746366U;
+    public const uint TagSbix = 0x73626978U;
+    public const uint TagCbdt = 0x43424454U;
+    public const uint TagEbdt = 0x45424454U;
+    public const uint TagSvg = 0x53564720U;
+    public const uint TagHmtx = 0x686D7478U;
+
+    private static uint U32(byte[] b, int o) {
+        return ((uint)(b[o] & 255) << 24) | ((uint)(b[o + 1] & 255) << 16) | ((uint)(b[o + 2] & 255) << 8) | (uint)(b[o + 3] & 255);
+    }
+
+    private static int U16(byte[] b, int o) {
+        return ((b[o] & 255) << 8) | (b[o + 1] & 255);
+    }
+
+    private static void PutU32(byte[] b, int o, uint v) {
+        b[o] = (byte)((v >> 24) & 255U);
+        b[o + 1] = (byte)((v >> 16) & 255U);
+        b[o + 2] = (byte)((v >> 8) & 255U);
+        b[o + 3] = (byte)(v & 255U);
+    }
+
+    private static void PutU16(byte[] b, int o, int v) {
+        b[o] = (byte)((v >> 8) & 255);
+        b[o + 1] = (byte)(v & 255);
+    }
+
+    public static long FileLength(string path) {
+        if (path == null || path.Length == 0 || !File.Exists(path)) { return -1L; }
+        FileStream fs = null;
+        try {
+            fs = FileStream.OpenRead(path);
+            return fs.Length();
+        } catch (Exception e) {
+            return -1L;
+        } finally {
+            if (fs != null) { fs.Close(); }
+        }
+    }
+
+    private static byte[] ReadAt(FileStream fs, long offset, int length) {
+        if (offset < 0L || length < 0) { return null; }
+        byte[] buf = new byte[length];
+        if (length == 0) { return buf; }
+        if (fs.Seek(offset, 0) < 0L) { return null; }
+        int got = 0;
+        while (got < length) {
+            int n = fs.ReadBytes(buf, got, length - got);
+            if (n <= 0) { return null; }
+            got = got + n;
+        }
+        return buf;
+    }
+
+    // 读文件任意区间；失败返回 null。
+    public static byte[] ReadRange(string path, long offset, int length) {
+        if (path == null || path.Length == 0) { return null; }
+        FileStream fs = null;
+        try {
+            fs = FileStream.OpenRead(path);
+            if (offset + (long)length > fs.Length()) { return null; }
+            return FontFileReader.ReadAt(fs, offset, length);
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (fs != null) { fs.Close(); }
+        }
+    }
+
+    // 字体文件内的字面数（.ttc 集合返回成员数，单字体返回 1，不是字体返回 0）。
+    public static int FaceCount(string path) {
+        byte[] hdr = FontFileReader.ReadRange(path, 0L, 12);
+        if (hdr == null) { return 0; }
+        uint tag = FontFileReader.U32(hdr, 0);
+        if (tag == FontFileReader.TagTtcf) {
+            uint n = FontFileReader.U32(hdr, 8);
+            return n > 4096U ? 0 : (int)n;
+        }
+        if (tag == 0x00010000U || tag == 0x4F54544FU || tag == 0x74727565U) { return 1; }
+        return 0;
+    }
+
+    private static List<FontTableRef> ReadDirectory(FileStream fs, long fileLen, int faceIndex) {
+        byte[] hdr = FontFileReader.ReadAt(fs, 0L, 12);
+        if (hdr == null) { return null; }
+        long sfnt = 0L;
+        if (FontFileReader.U32(hdr, 0) == FontFileReader.TagTtcf) {
+            uint n = FontFileReader.U32(hdr, 8);
+            if (faceIndex < 0 || (uint)faceIndex >= n) { return null; }
+            byte[] ent = FontFileReader.ReadAt(fs, 12L + (long)faceIndex * 4L, 4);
+            if (ent == null) { return null; }
+            sfnt = (long)FontFileReader.U32(ent, 0);
+        } else if (faceIndex != 0) {
+            return null;
+        }
+        byte[] sh = FontFileReader.ReadAt(fs, sfnt, 12);
+        if (sh == null) { return null; }
+        int numTables = FontFileReader.U16(sh, 4);
+        if (numTables <= 0 || numTables > 512) { return null; }
+        byte[] dir = FontFileReader.ReadAt(fs, sfnt + 12L, numTables * 16);
+        if (dir == null) { return null; }
+        List<FontTableRef> tables = new List<FontTableRef>();
+        for (int i = 0; i < numTables; i = i + 1) {
+            int r = i * 16;
+            uint off = FontFileReader.U32(dir, r + 8);
+            uint len = FontFileReader.U32(dir, r + 12);
+            if (len > 0x7FFFFFFFU || (long)off + (long)len > fileLen) { continue; }
+            tables.Add(new FontTableRef(FontFileReader.U32(dir, r), (long)off, (int)len));
+        }
+        return tables;
+    }
+
+    // 位图数据大表：紧凑模式下不进内存，按字形从磁盘读。
+    private static bool IsBulkBitmapTable(uint tag) {
+        return tag == FontFileReader.TagSbix || tag == FontFileReader.TagCbdt
+            || tag == FontFileReader.TagEbdt || tag == FontFileReader.TagSvg;
+    }
+
+    private static bool Contains(uint[] tags, uint tag) {
+        for (int i = 0; i < tags.Length; i = i + 1) {
+            if (tags[i] == tag) { return true; }
+        }
+        return false;
+    }
+
+    // 拼出只含本字面所需表的单字面 sfnt（offset 重排、4 字节对齐）。
+    // only != null：只收这些表（探针模式，另补 4 字节占位 hmtx 让解析器接受）；
+    // only == null：收除位图大表之外的全部表，位图大表记入 deferred（文件绝对偏移）。
+    // allTags（可空）收集字面目录里的全部表标签。
+    public static byte[] BuildSfnt(string path, int faceIndex, uint[] only, List<FontTableRef> deferred, List<uint> allTags) {
+        if (path == null || path.Length == 0 || !File.Exists(path)) { return null; }
+        FileStream fs = null;
+        try {
+            fs = FileStream.OpenRead(path);
+            long fileLen = fs.Length();
+            List<FontTableRef> tables = FontFileReader.ReadDirectory(fs, fileLen, faceIndex);
+            if (tables == null) { return null; }
+            List<FontTableRef> keep = new List<FontTableRef>();
+            bool haveHmtx = false;
+            for (int i = 0; i < tables.Count; i = i + 1) {
+                FontTableRef t = tables[i];
+                if (allTags != null) { allTags.Add(t.Tag); }
+                if (only != null) {
+                    if (FontFileReader.Contains(only, t.Tag)) {
+                        keep.Add(t);
+                        if (t.Tag == FontFileReader.TagHmtx) { haveHmtx = true; }
+                    }
+                } else if (FontFileReader.IsBulkBitmapTable(t.Tag)) {
+                    if (deferred != null) { deferred.Add(t); }
+                } else {
+                    keep.Add(t);
+                }
+            }
+            int extra = only != null && !haveHmtx ? 1 : 0;
+            int count = keep.Count + extra;
+            long total = 12L + (long)count * 16L;
+            for (int i = 0; i < keep.Count; i = i + 1) {
+                total = total + (((long)keep[i].Length + 3L) & ~3L);
+            }
+            total = total + (long)extra * 4L;
+            if (total > 0x7FFFFFF0L) { return null; }
+            byte[] outb = new byte[(int)total];
+            FontFileReader.PutU32(outb, 0, 0x00010000U);
+            FontFileReader.PutU16(outb, 4, count);
+            int pos = 12 + count * 16;
+            for (int i = 0; i < keep.Count; i = i + 1) {
+                FontTableRef t = keep[i];
+                byte[] body = FontFileReader.ReadAt(fs, t.FileOffset, t.Length);
+                if (body == null) { return null; }
+                int rec = 12 + i * 16;
+                FontFileReader.PutU32(outb, rec, t.Tag);
+                FontFileReader.PutU32(outb, rec + 8, (uint)pos);
+                FontFileReader.PutU32(outb, rec + 12, (uint)t.Length);
+                Array.Copy(body, 0, outb, pos, t.Length);
+                pos = pos + ((t.Length + 3) & ~3);
+            }
+            if (extra > 0) {
+                int rec = 12 + keep.Count * 16;
+                FontFileReader.PutU32(outb, rec, FontFileReader.TagHmtx);
+                FontFileReader.PutU32(outb, rec + 8, (uint)pos);
+                FontFileReader.PutU32(outb, rec + 12, 4U);
+            }
+            return outb;
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (fs != null) { fs.Close(); }
+        }
+    }
+}

@@ -600,7 +600,20 @@ async function bootstrap() {
     return;
   }
   const start = await startPromise;
-  const runtime = new ZanGuiWorkerRuntime({ post, args: start.args, env: start.env, files: start.files, ring: start.ring, seed: start.seed });
+  // ---- font preload (Zan side: Gui.Engine.Font.SystemFontCatalog scans /fonts) ----
+  // start.fonts: font URLs fetched before _start and mounted as /fonts/<file name>. A file
+  // named ui.* becomes the primary UI font; every font in /fonts also joins the per-codepoint
+  // fallback chain (CJK / emoji / symbols), loaded lazily on the first missing glyph.
+  const files = Object.assign({}, start.files || {});
+  for (const url of start.fonts || []) {
+    try {
+      const res = await fetch(url);
+      if (res.ok) files['/fonts/' + String(url).split('?')[0].split('/').pop()] = new Uint8Array(await res.arrayBuffer());
+      else post({ t: 'stderr', text: 'font preload failed: ' + url + ' (' + res.status + ')\n' });
+    } catch (err) { post({ t: 'stderr', text: 'font preload failed: ' + url + '\n' }); }
+  }
+  // ---- end font preload ----
+  const runtime = new ZanGuiWorkerRuntime({ post, args: start.args, env: start.env, files, ring: start.ring, seed: start.seed });
   try {
     const module = start.module instanceof WebAssembly.Module ? start.module : await WebAssembly.compile(start.wasm);
     await runtime.run(module);

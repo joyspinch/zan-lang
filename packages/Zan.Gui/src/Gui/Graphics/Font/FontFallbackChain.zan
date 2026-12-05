@@ -1,0 +1,252 @@
+// FontFallbackChain.zan: Ordered per-codepoint font fallback chain shared by every primary font —
+// explicit per-platform candidates first, then lazily discovered system faces; cmap coverage is
+// probed from a table-subset "probe" font and the full font is loaded only when it actually covers
+// a missing codepoint.
+//
+// 字形 id 编码：回退字形 = (槽位 + 1) << 16 | 本地 id。槽位按字体被采纳的先后分配、只增不减，
+// 槽 0 即旧编码 FallbackGlyphBase(0x10000) + 本地 id；最多 MaxSlots 个槽，最大编码 0xFFFFFF，
+// 恰好填满 GlyphCache.MakeKey 的 24 位字形字段。
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+
+using Gui.Engine.Font;
+
+namespace Gui.Graphics.Font;
+
+public sealed class FallbackFace {
+    public const int StateUntried = 0;
+    public const int StateProbed = 1;
+    public const int StateLoaded = 2;
+    public const int StateFailed = -1;
+
+    public string Path;
+    public int FaceIndex;
+    public string Family;
+    public bool Discovered;
+    public int State;
+    public TrueTypeFont Probe;
+    public TrueTypeFont Font;
+    public int Slot;
+
+    public FallbackFace(string path, int faceIndex, string family, bool discovered) {
+        this.Path = path != null ? path : "";
+        this.FaceIndex = faceIndex;
+        this.Family = family != null ? family : "";
+        this.Discovered = discovered;
+        this.State = FallbackFace.StateUntried;
+        this.Probe = null;
+        this.Font = null;
+        this.Slot = -1;
+    }
+
+    // 候选规格："路径"、"路径#字面序号"、"路径|字族名"（集合里按字族挑常规体字面）。
+    public static FallbackFace FromSpec(string spec) {
+        if (spec == null || spec.Length == 0) { return null; }
+        string path = spec;
+        string family = "";
+        int index = 0;
+        int bar = spec.IndexOf("|");
+        if (bar > 0) {
+            path = spec.Substring(0, bar);
+            family = spec.Substring(bar + 1);
+            index = -1;
+        } else {
+            int hash = spec.LastIndexOf("#");
+            if (hash > 0 && hash + 1 < spec.Length) {
+                int n = 0;
+                bool digits = true;
+                for (int i = hash + 1; i < spec.Length; i = i + 1) {
+                    int c = spec[i] & 255;
+                    if (c < 48 || c > 57) { digits = false; break; }
+                    n = n * 10 + (c - 48);
+                }
+                if (digits) {
+                    path = spec.Substring(0, hash);
+                    index = n;
+                }
+            }
+        }
+        return new FallbackFace(path, index, family, false);
+    }
+
+    public bool IsRegularUpright {
+        get {
+            TrueTypeFont f = this.Font != null ? this.Font : this.Probe;
+            if (f == null) { return false; }
+            return !f.IsItalic && f.Weight >= 300 && f.Weight <= 500;
+        }
+    }
+}
+
+public static class FontFallbackChain {
+    public const int MaxSlots = 255;
+    private const int MaxResolvedEntries = 65536;
+
+    private static List<FallbackFace> faces = new List<FallbackFace>();
+    private static bool discoveryAppended = false;
+    private static int discoveredStart = -1;
+    private static TrueTypeFont[] slots = new TrueTypeFont[FontFallbackChain.MaxSlots];
+    private static int slotCount = 0;
+    private static Dictionary<int, int> resolved = new Dictionary<int, int>();
+    private static int generation = 0;
+    private static bool discoveryEnabled = true;
+
+    public static int Generation { get { return FontFallbackChain.generation; } }
+    public static int SlotCount { get { return FontFallbackChain.slotCount; } }
+    public static int CandidateCount { get { return FontFallbackChain.faces.Count; } }
+
+    // 以候选规格重建回退链（按优先级）；已采纳的槽位作废、全局代号递增（排版缓存随之失效）。
+    public static void Configure(string[] specs) {
+        FontFallbackChain.faces = new List<FallbackFace>();
+        if (specs != null) {
+            for (int i = 0; i < specs.Length; i = i + 1) {
+                FallbackFace f = FallbackFace.FromSpec(specs[i]);
+                if (f != null) { FontFallbackChain.faces.Add(f); }
+            }
+        }
+        FontFallbackChain.discoveryAppended = false;
+        FontFallbackChain.discoveredStart = -1;
+        FontFallbackChain.slots = new TrueTypeFont[FontFallbackChain.MaxSlots];
+        FontFallbackChain.slotCount = 0;
+        FontFallbackChain.resolved = new Dictionary<int, int>();
+        FontFallbackChain.generation = FontFallbackChain.generation + 1;
+    }
+
+    // 显式候选全部缺字时是否继续扫描系统字体目录（默认开）。
+    public static void SetSystemDiscovery(bool enabled) {
+        FontFallbackChain.discoveryEnabled = enabled;
+        FontFallbackChain.resolved = new Dictionary<int, int>();
+        FontFallbackChain.generation = FontFallbackChain.generation + 1;
+    }
+
+    public static int EncodeGlyph(int slot, int localGlyph) {
+        return ((slot + 1) << 16) | (localGlyph & 0xFFFF);
+    }
+
+    public static int SlotOfGlyph(int glyphId) {
+        return (glyphId >> 16) - 1;
+    }
+
+    public static int LocalGlyph(int glyphId) {
+        return glyphId & 0xFFFF;
+    }
+
+    public static TrueTypeFont FontForSlot(int slot) {
+        if (slot < 0 || slot >= FontFallbackChain.slotCount) { return null; }
+        return FontFallbackChain.slots[slot];
+    }
+
+    // 回退字形 id 所属字体（诊断/测试用）；非回退 id 返回 null。
+    public static TrueTypeFont FontForGlyph(int glyphId) {
+        if (glyphId < TrueTypeFont.FallbackGlyphBase) { return null; }
+        return FontFallbackChain.FontForSlot(FontFallbackChain.SlotOfGlyph(glyphId));
+    }
+
+    // 主字体缺字时按链顺序找第一个覆盖该码点的字体；返回编码后的字形 id，0 = 全链都没有。
+    public static int Resolve(int codepoint) {
+        int hit = 0;
+        if (FontFallbackChain.resolved.TryGetValue(codepoint, out hit)) { return hit; }
+        int g = FontFallbackChain.Search(codepoint);
+        if (FontFallbackChain.resolved.Count >= FontFallbackChain.MaxResolvedEntries) {
+            FontFallbackChain.resolved.Clear();
+        }
+        FontFallbackChain.resolved[codepoint] = g;
+        return g;
+    }
+
+    private static int Search(int codepoint) {
+        int explicitCount = FontFallbackChain.discoveredStart >= 0 ? FontFallbackChain.discoveredStart : FontFallbackChain.faces.Count;
+        for (int i = 0; i < explicitCount; i = i + 1) {
+            int g = FontFallbackChain.TryFace(FontFallbackChain.faces[i], codepoint, false);
+            if (g > 0) { return g; }
+        }
+        if (!FontFallbackChain.discoveryEnabled) { return 0; }
+        if (!FontFallbackChain.discoveryAppended) {
+            FontFallbackChain.discoveryAppended = true;
+            FontFallbackChain.discoveredStart = FontFallbackChain.faces.Count;
+            List<FallbackFace> found = SystemFontCatalog.DiscoveredFaces();
+            for (int i = 0; i < found.Count; i = i + 1) {
+                FallbackFace d = found[i];
+                if (!FontFallbackChain.Listed(d.Path, d.FaceIndex)) { FontFallbackChain.faces.Add(d); }
+            }
+        }
+        // 发现的字面先只取常规直立体（跳过 Bold/Italic/Thin 变体），都不覆盖再放宽。
+        for (int pass = 0; pass < 2; pass = pass + 1) {
+            for (int i = FontFallbackChain.discoveredStart; i < FontFallbackChain.faces.Count; i = i + 1) {
+                int g = FontFallbackChain.TryFace(FontFallbackChain.faces[i], codepoint, pass == 0);
+                if (g > 0) { return g; }
+            }
+        }
+        return 0;
+    }
+
+    private static bool Listed(string path, int faceIndex) {
+        for (int i = 0; i < FontFallbackChain.faces.Count; i = i + 1) {
+            FallbackFace f = FontFallbackChain.faces[i];
+            if (f.Path == path && (f.FaceIndex == faceIndex || f.FaceIndex < 0)) { return true; }
+        }
+        return false;
+    }
+
+    private static int TryFace(FallbackFace face, int codepoint, bool regularOnly) {
+        if (face.State == FallbackFace.StateFailed) { return 0; }
+        if (face.State == FallbackFace.StateUntried || (face.Font == null && face.Probe == null)) {
+            FontFallbackChain.ProbeFace(face);
+            if (face.State == FallbackFace.StateFailed) { return 0; }
+        }
+        TrueTypeFont source = face.Font != null ? face.Font : face.Probe;
+        if (face.Font == null && (!source.HasOutlines && !source.HasColorGlyphs || SystemFontCatalog.IsExcludedFamily(source.FamilyName))) {
+            face.State = FallbackFace.StateFailed;
+            return 0;
+        }
+        if (regularOnly && !face.IsRegularUpright) { return 0; }
+        if (source.FindLocalGlyphIndex(codepoint) <= 0) { return 0; }
+        if (face.State == FallbackFace.StateProbed) {
+            if (FontFallbackChain.slotCount >= FontFallbackChain.MaxSlots) { return 0; }
+            TrueTypeFont full = TrueTypeFont.LoadFromFile(face.Path, face.FaceIndex);
+            if (full == null || (!full.HasOutlines && !full.HasColorGlyphs)) {
+                face.State = FallbackFace.StateFailed;
+                face.Probe = null;
+                return 0;
+            }
+            full.MarkFallback();
+            face.Font = full;
+            face.Probe = null;
+            face.Slot = FontFallbackChain.slotCount;
+            FontFallbackChain.slots[face.Slot] = full;
+            FontFallbackChain.slotCount = FontFallbackChain.slotCount + 1;
+            face.State = FallbackFace.StateLoaded;
+        }
+        int local = face.Font.FindLocalGlyphIndex(codepoint);
+        if (local <= 0 || local > 0xFFFF) { return 0; }
+        return FontFallbackChain.EncodeGlyph(face.Slot, local);
+    }
+
+    private static void ProbeFace(FallbackFace face) {
+        string path = face.Path;
+        if (path.StartsWith("@asset:")) {
+            path = SystemFontCatalog.ResolveAssetFont(path.Substring(7));
+            face.Path = path;
+        }
+        if (path.Length == 0 || !File.Exists(path)) {
+            face.State = FallbackFace.StateFailed;
+            return;
+        }
+        if (face.FaceIndex < 0) {
+            face.FaceIndex = SystemFontCatalog.FaceIndexForFamily(path, face.Family, 400, false);
+            if (face.FaceIndex < 0) {
+                face.State = FallbackFace.StateFailed;
+                return;
+            }
+        }
+        TrueTypeFont probe = TrueTypeFont.LoadProbe(path, face.FaceIndex);
+        if (probe == null || (!probe.HasOutlines && !probe.HasColorGlyphs) || SystemFontCatalog.IsExcludedFamily(probe.FamilyName)) {
+            face.State = FallbackFace.StateFailed;
+            return;
+        }
+        face.Probe = probe;
+        face.State = FallbackFace.StateProbed;
+    }
+}

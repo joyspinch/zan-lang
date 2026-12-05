@@ -1,6 +1,8 @@
-// TrueTypeFont.zan: Pure-Zan TrueType / OpenType (.ttf / .ttc) binary font parser
+// TrueTypeFont.zan: Pure-Zan TrueType / OpenType (.ttf / .otf / .ttc) binary font parser
 // supporting table directory, TTC collections, cmap formats 4 & 12, hmtx, kern
-// format 0, name decoding, and simple + compound glyf outline extraction.
+// format 0, name / OS/2 decoding, simple + compound glyf outlines, CFF / CFF2 outlines
+// (CffOutlines), colour glyph tables (sbix / CBDT / COLR, see ColorGlyphRenderer) and a
+// multi-font per-codepoint fallback chain (FontFallbackChain).
 
 using System;
 using System.Collections.Generic;
@@ -10,7 +12,7 @@ using Gui.Graphics.Font;
 
 namespace Gui.Engine.Font;
 
-internal struct OutlineCommand {
+public struct OutlineCommand {
     public const int MoveTo = 1;
     public const int LineTo = 2;
     public const int QuadTo = 3;
@@ -30,7 +32,7 @@ internal struct OutlineCommand {
     }
 }
 
-internal class GlyphOutline {
+public class GlyphOutline {
     public List<OutlineCommand> Commands;
     public double MinX;
     public double MinY;
@@ -80,19 +82,54 @@ public class TrueTypeFont {
     private const uint TagKern = 0x6B65726EU;
     private const uint TagGpos = 0x47504F53U;
     private const uint TagName = 0x6E616D65U;
+    private const uint TagCff = 0x43464620U;
+    private const uint TagCff2 = 0x43464632U;
+    private const uint TagOs2 = 0x4F532F32U;
+    private const uint TagColr = 0x434F4C52U;
+    private const uint TagCpal = 0x4350414CU;
+    private const uint TagCblc = 0x43424C43U;
+    private const uint TagCbdt = 0x43424454U;
+    private const uint TagSbix = 0x73626978U;
 
     private const int MaxCompoundDepth = 16;
 
     private static int nextFontId = 1;
 
-    // 系统回退字体：主字体缺字时按码点改查回退字体。回退字形 id 编码为 FallbackGlyphBase + 本地 id，
-    // 度量与轮廓按两字体 unitsPerEm 之比换算到主字体的 em 空间，排版器、光栅器与字形缓存无需感知。
+    // 系统回退链：主字体缺字时按码点依次查回退链（FontFallbackChain）。回退字形 id 编码为
+    // (槽位 + 1) << 16 | 本地 id（槽 0 = FallbackGlyphBase + 本地 id），度量与轮廓按两字体
+    // unitsPerEm 之比换算到主字体的 em 空间，排版器、光栅器与字形缓存无需感知。
     // 回退字体在首次缺字时才加载（CJK 字体动辄数十 MB，纯 ASCII 界面不付这笔内存）。
     public const int FallbackGlyphBase = 0x10000;
-    private static string[] fallbackCandidates;
-    private static TrueTypeFont fallbackFont;
-    private static bool fallbackTried;
     private bool isFallback;
+
+    // 探针字体：只含 head/hhea/maxp/cmap/name/OS/2 的表子集，用来查覆盖与字族，不画字。
+    private bool probeOnly;
+    private bool probeOutlines;
+    private bool probeColor;
+    private string sourcePath = "";
+    private List<FontTableRef> deferredTables;
+
+    private int cffOffset = -1;
+    private int cffLength;
+    private bool cffIsV2;
+    private CffOutlines cff;
+    private bool cffTried;
+    private int os2Offset = -1;
+    private int os2Length;
+    private int weightClass = 400;
+    private bool italic;
+
+    public int ColrOffset = -1;
+    public int ColrLength;
+    public int CpalOffset = -1;
+    public int CpalLength;
+    public int CblcOffset = -1;
+    public int CblcLength;
+    public int CbdtOffset = -1;
+    public int CbdtLength;
+    public int SbixOffset = -1;
+    public int SbixLength;
+    public ColorGlyphTables ColorTables;
 
     private byte[] data;
     private int fontId;
@@ -176,17 +213,128 @@ public class TrueTypeFont {
     public string FamilyName { get { return this.familyName; } }
     public string SubfamilyName { get { return this.subfamilyName; } }
     public string FullName { get { return this.fullName; } }
-    public bool HasOutlines { get { return this.locaOffset >= 0 && this.glyfOffset >= 0; } }
+    public bool HasOutlines {
+        get {
+            if (this.probeOnly) { return this.probeOutlines; }
+            return (this.locaOffset >= 0 && this.glyfOffset >= 0) || this.cffOffset >= 0;
+        }
+    }
+    public bool HasCffOutlines { get { return this.cffOffset >= 0; } }
+    public bool IsCff2 { get { return this.cffOffset >= 0 && this.cffIsV2; } }
+    // sbix / CBDT 彩色位图或 COLR 分层彩色字形。
+    public bool HasColorGlyphs {
+        get {
+            if (this.probeOnly) { return this.probeColor; }
+            return this.SbixOffset >= 0 || this.CbdtOffset >= 0 || (this.ColrOffset >= 0 && this.CpalOffset >= 0)
+                || this.HasDeferred(TrueTypeFont.TagSbix) || this.HasDeferred(TrueTypeFont.TagCbdt);
+        }
+    }
+    // OS/2 usWeightClass（缺表时 400）与斜体（OS/2 fsSelection bit0 或 head.macStyle bit1）。
+    public int Weight { get { return this.weightClass; } }
+    public bool IsItalic { get { return this.italic; } }
+    public bool IsFallbackFont { get { return this.isFallback; } }
+    public string SourcePath { get { return this.sourcePath; } }
+
+    public void MarkFallback() {
+        this.isFallback = true;
+    }
+
+    private bool HasDeferred(uint tag) {
+        if (this.deferredTables == null) { return false; }
+        for (int i = 0; i < this.deferredTables.Count; i = i + 1) {
+            if (this.deferredTables[i].Tag == tag) { return true; }
+        }
+        return false;
+    }
+
+    // 读颜色位图大表（sbix / CBDT）的一段：表在内存里就直接拷，紧凑加载时从源文件读。
+    public byte[] ReadTableSlice(uint tag, int relOffset, int length) {
+        if (relOffset < 0 || length < 0) { return null; }
+        int memOff = tag == TrueTypeFont.TagSbix ? this.SbixOffset : (tag == TrueTypeFont.TagCbdt ? this.CbdtOffset : -1);
+        int memLen = tag == TrueTypeFont.TagSbix ? this.SbixLength : (tag == TrueTypeFont.TagCbdt ? this.CbdtLength : 0);
+        if (memOff >= 0) {
+            if ((long)relOffset + (long)length > (long)memLen) { return null; }
+            byte[] outb = new byte[length];
+            Array.Copy(this.data, memOff + relOffset, outb, 0, length);
+            return outb;
+        }
+        if (this.deferredTables == null) { return null; }
+        for (int i = 0; i < this.deferredTables.Count; i = i + 1) {
+            FontTableRef t = this.deferredTables[i];
+            if (t.Tag != tag) { continue; }
+            if ((long)relOffset + (long)length > (long)t.Length) { return null; }
+            return FontFileReader.ReadRange(this.sourcePath, t.FileOffset + (long)relOffset, length);
+        }
+        return null;
+    }
+
+    public int TableLength(uint tag) {
+        if (tag == TrueTypeFont.TagSbix && this.SbixOffset >= 0) { return this.SbixLength; }
+        if (tag == TrueTypeFont.TagCbdt && this.CbdtOffset >= 0) { return this.CbdtLength; }
+        if (this.deferredTables != null) {
+            for (int i = 0; i < this.deferredTables.Count; i = i + 1) {
+                if (this.deferredTables[i].Tag == tag) { return this.deferredTables[i].Length; }
+            }
+        }
+        return 0;
+    }
+
+    public byte[] Data { get { return this.data; } }
 
     public static TrueTypeFont LoadFromFile(string path, int fontIndex) {
         if (path == null || path.Length == 0) {
             return null;
         }
+        long size = FontFileReader.FileLength(path);
+        if (size > FontFileReader.CompactThreshold) {
+            // 大文件（CJK 集合、彩色 emoji）只抽本字面的表，位图大表留在磁盘按字形读。
+            List<FontTableRef> deferred = new List<FontTableRef>();
+            byte[] compact = FontFileReader.BuildSfnt(path, fontIndex, null, deferred, null);
+            TrueTypeFont big = compact != null ? TrueTypeFont.LoadFromBytes(compact, 0) : null;
+            if (big != null) {
+                big.fontIndex = fontIndex;
+                big.sourcePath = path;
+                big.deferredTables = deferred;
+            }
+            return big;
+        }
         byte[] bytes = File.ReadAllBytes(path);
         if (bytes == null || bytes.Length < 12) {
             return null;
         }
-        return TrueTypeFont.LoadFromBytes(bytes, fontIndex);
+        TrueTypeFont font = TrueTypeFont.LoadFromBytes(bytes, fontIndex);
+        if (font != null) { font.sourcePath = path; }
+        return font;
+    }
+
+    // 探针：只读 head/hhea/maxp/cmap/name/OS/2，供覆盖查询与字族匹配（FindLocalGlyphIndex / 名称 / 字重）。
+    public static TrueTypeFont LoadProbe(string path, int fontIndex) {
+        uint[] only = new uint[6];
+        only[0] = TrueTypeFont.TagHead;
+        only[1] = TrueTypeFont.TagHhea;
+        only[2] = TrueTypeFont.TagMaxp;
+        only[3] = TrueTypeFont.TagCmap;
+        only[4] = TrueTypeFont.TagName;
+        only[5] = TrueTypeFont.TagOs2;
+        List<uint> tags = new List<uint>();
+        byte[] sub = FontFileReader.BuildSfnt(path, fontIndex, only, null, tags);
+        if (sub == null) { return null; }
+        TrueTypeFont font = TrueTypeFont.LoadFromBytes(sub, 0);
+        if (font == null) { return null; }
+        font.probeOnly = true;
+        font.fontIndex = fontIndex;
+        font.sourcePath = path;
+        bool glyf = false;
+        bool loca = false;
+        for (int i = 0; i < tags.Count; i = i + 1) {
+            uint t = tags[i];
+            if (t == TrueTypeFont.TagGlyf) { glyf = true; }
+            else if (t == TrueTypeFont.TagLoca) { loca = true; }
+            else if (t == TrueTypeFont.TagCff || t == TrueTypeFont.TagCff2) { font.probeOutlines = true; }
+            else if (t == TrueTypeFont.TagSbix || t == TrueTypeFont.TagCbdt || t == TrueTypeFont.TagColr) { font.probeColor = true; }
+        }
+        if (glyf && loca) { font.probeOutlines = true; }
+        return font;
     }
 
     public static TrueTypeFont LoadFromBytes(byte[] data, int fontIndex) {
@@ -349,6 +497,28 @@ public class TrueTypeFont {
             } else if (tag == TrueTypeFont.TagName) {
                 this.nameOffset = off;
                 this.nameLength = len;
+            } else if (tag == TrueTypeFont.TagCff || tag == TrueTypeFont.TagCff2) {
+                this.cffOffset = off;
+                this.cffLength = len;
+                this.cffIsV2 = tag == TrueTypeFont.TagCff2;
+            } else if (tag == TrueTypeFont.TagOs2) {
+                this.os2Offset = off;
+                this.os2Length = len;
+            } else if (tag == TrueTypeFont.TagColr) {
+                this.ColrOffset = off;
+                this.ColrLength = len;
+            } else if (tag == TrueTypeFont.TagCpal) {
+                this.CpalOffset = off;
+                this.CpalLength = len;
+            } else if (tag == TrueTypeFont.TagCblc) {
+                this.CblcOffset = off;
+                this.CblcLength = len;
+            } else if (tag == TrueTypeFont.TagCbdt) {
+                this.CbdtOffset = off;
+                this.CbdtLength = len;
+            } else if (tag == TrueTypeFont.TagSbix) {
+                this.SbixOffset = off;
+                this.SbixLength = len;
             }
         }
         return this.headOffset >= 0
@@ -470,6 +640,15 @@ public class TrueTypeFont {
         this.familyName = typoFamily.Length > 0 ? typoFamily : baseFamily;
         this.subfamilyName = this.GetName(2);
         this.fullName = this.GetName(4);
+        if (this.os2Offset >= 0 && this.os2Length >= 64) {
+            int w = TrueTypeFont.ReadUInt16BE(this.data, this.os2Offset + 4);
+            if (w >= 1 && w <= 1000) { this.weightClass = w; }
+            this.italic = (TrueTypeFont.ReadUInt16BE(this.data, this.os2Offset + 62) & 1) != 0;
+        } else if (this.headOffset >= 0) {
+            int macStyle = TrueTypeFont.ReadUInt16BE(this.data, this.headOffset + 44);
+            if ((macStyle & 1) != 0) { this.weightClass = 700; }
+            this.italic = (macStyle & 2) != 0;
+        }
     }
 
     public string GetName(int nameId) {
@@ -599,36 +778,29 @@ public class TrueTypeFont {
         return new FontMetrics(asc, desc, gap, this.unitsPerEm, scale, lineHeight);
     }
 
-    // 设置回退字体候选路径（按优先级）；取第一个存在且含 TrueType 轮廓的字体。
+    // 设置回退链候选（按优先级，语法见 FallbackFace.FromSpec）；首次缺字时才逐个探针/加载。
     public static void SetFallbackCandidates(string[] paths) {
-        TrueTypeFont.fallbackCandidates = paths;
-        TrueTypeFont.fallbackFont = null;
-        TrueTypeFont.fallbackTried = false;
-        TrueTypeFont.fallbackGen = TrueTypeFont.fallbackGen + 1;
+        FontFallbackChain.Configure(paths);
     }
 
-    private static TrueTypeFont SystemFallback() {
-        if (TrueTypeFont.fallbackTried) { return TrueTypeFont.fallbackFont; }
-        TrueTypeFont.fallbackTried = true;
-        string[] paths = TrueTypeFont.fallbackCandidates;
-        if (paths == null) { return null; }
-        for (int i = 0; i < paths.Length; i = i + 1) {
-            if (paths[i] == null || !File.Exists(paths[i])) { continue; }
-            TrueTypeFont f = TrueTypeFont.LoadFromFile(paths[i], 0);
-            if (f != null && f.HasOutlines) {
-                f.isFallback = true;
-                TrueTypeFont.fallbackFont = f;
-                return f;
-            }
-        }
-        return null;
-    }
-
-    // 回退字形所属字体（非回退 id 或无回退字体时为 null）。
+    // 回退字形所属字体（非回退 id 或本身就是回退字体时为 null）。
     private TrueTypeFont FallbackFor(int glyphId) {
         if (glyphId < TrueTypeFont.FallbackGlyphBase || this.isFallback) { return null; }
-        TrueTypeFont fb = TrueTypeFont.fallbackFont;
+        TrueTypeFont fb = FontFallbackChain.FontForSlot(FontFallbackChain.SlotOfGlyph(glyphId));
         return fb != null && fb != this ? fb : null;
+    }
+
+    // 字形 id → (实际所属字体, 本地 id, 该字体字体单位到本字体 em 的比例)。
+    public TrueTypeFont ResolveGlyphOwner(int glyphId, out int localGlyph, out double emRatio) {
+        TrueTypeFont fb = this.FallbackFor(glyphId);
+        if (fb != null) {
+            localGlyph = FontFallbackChain.LocalGlyph(glyphId);
+            emRatio = this.FallbackEmRatio(fb);
+            return fb;
+        }
+        localGlyph = glyphId;
+        emRatio = 1.0;
+        return this;
     }
 
     private double FallbackEmRatio(TrueTypeFont fb) {
@@ -643,11 +815,10 @@ public class TrueTypeFont {
     // 按 256 码点分页惰性分配（纯 ASCII 界面只付 1 页 = 2KB）；值打包为
     // (glyph << 32) | (uint)advance，-1 = 未解析。缓存的是 FindGlyphIndex 的最终结果，
     // 含回退字体（0x10000+本地 id）；SetFallbackCandidates 递增代号使全部字体的缓存失效。
-    private static int fallbackGen = 0;
     private int glyphCacheGen = -1;
     private long[][] cpPages;
 
-    public static int FallbackGeneration { get { return TrueTypeFont.fallbackGen; } }
+    public static int FallbackGeneration { get { return FontFallbackChain.Generation; } }
 
     public bool HasKerning { get { return this.gpos != null || (this.kernFormat0Offset >= 0 && this.kernFormat0Pairs > 0); } }
 
@@ -658,9 +829,9 @@ public class TrueTypeFont {
             this.GetHorizontalMetrics(g0, out advanceRaw, out lsb0);
             return g0;
         }
-        if (this.cpPages == null || this.glyphCacheGen != TrueTypeFont.fallbackGen) {
+        if (this.cpPages == null || this.glyphCacheGen != FontFallbackChain.Generation) {
             this.cpPages = new long[256][];
-            this.glyphCacheGen = TrueTypeFont.fallbackGen;
+            this.glyphCacheGen = FontFallbackChain.Generation;
         }
         int pi = codepoint >> 8;
         long[] page = this.cpPages[pi];
@@ -685,14 +856,13 @@ public class TrueTypeFont {
 
     public int FindGlyphIndex(int codepoint) {
         int g = this.FindLocalGlyphIndex(codepoint);
-        if (g > 0 || this.isFallback || codepoint < 32) { return g; }
-        TrueTypeFont fb = TrueTypeFont.SystemFallback();
-        if (fb == null || fb == this) { return g; }
-        int fg = fb.FindLocalGlyphIndex(codepoint);
-        return fg > 0 ? TrueTypeFont.FallbackGlyphBase + fg : g;
+        if (g > 0 || this.isFallback || this.probeOnly || codepoint < 32) { return g; }
+        int fg = FontFallbackChain.Resolve(codepoint);
+        return fg > 0 ? fg : g;
     }
 
-    private int FindLocalGlyphIndex(int codepoint) {
+    // 仅查本字体 cmap（不走回退链）。
+    public int FindLocalGlyphIndex(int codepoint) {
         if (codepoint < 0 || codepoint > 0x10FFFF) {
             return 0;
         }
@@ -808,7 +978,7 @@ public class TrueTypeFont {
         if (fb != null) {
             int fa = 0;
             int fl = 0;
-            fb.GetHorizontalMetrics(glyphId - TrueTypeFont.FallbackGlyphBase, out fa, out fl);
+            fb.GetHorizontalMetrics(FontFallbackChain.LocalGlyph(glyphId), out fa, out fl);
             double r = this.FallbackEmRatio(fb);
             advanceWidth = TrueTypeFont.RoundUnits((double)fa * r);
             leftSideBearing = TrueTypeFont.RoundUnits((double)fl * r);
@@ -883,12 +1053,21 @@ public class TrueTypeFont {
             int b = 0;
             int c = 0;
             int d = 0;
-            if (!fb.GetGlyphBoundingBox(glyphId - TrueTypeFont.FallbackGlyphBase, out a, out b, out c, out d)) { return false; }
+            if (!fb.GetGlyphBoundingBox(FontFallbackChain.LocalGlyph(glyphId), out a, out b, out c, out d)) { return false; }
             double r = this.FallbackEmRatio(fb);
             xMin = TrueTypeFont.RoundUnits((double)a * r);
             yMin = TrueTypeFont.RoundUnits((double)b * r);
             xMax = TrueTypeFont.RoundUnits((double)c * r);
             yMax = TrueTypeFont.RoundUnits((double)d * r);
+            return true;
+        }
+        if (this.cffOffset >= 0 && this.glyfOffset < 0) {
+            GlyphOutline o = this.ExtractGlyphOutline(glyphId);
+            if (!o.HasBounds) { return false; }
+            xMin = (int)Math.Floor(o.MinX);
+            yMin = (int)Math.Floor(o.MinY);
+            xMax = (int)Math.Ceiling(o.MaxX);
+            yMax = (int)Math.Ceiling(o.MaxY);
             return true;
         }
         int off = 0;
@@ -936,12 +1115,20 @@ public class TrueTypeFont {
         return true;
     }
 
-    internal GlyphOutline ExtractGlyphOutline(int glyphId) {
+    private CffOutlines Cff() {
+        if (!this.cffTried) {
+            this.cffTried = true;
+            this.cff = CffOutlines.Parse(this.data, this.cffOffset, this.cffLength, this.cffIsV2);
+        }
+        return this.cff;
+    }
+
+    public GlyphOutline ExtractGlyphOutline(int glyphId) {
         GlyphOutline outline = new GlyphOutline();
         TrueTypeFont fb = this.FallbackFor(glyphId);
         if (fb != null) {
             double r = this.FallbackEmRatio(fb);
-            fb.AppendGlyphOutline(glyphId - TrueTypeFont.FallbackGlyphBase, r, 0.0, 0.0, r, 0.0, 0.0, 0, outline);
+            fb.AppendGlyphOutline(FontFallbackChain.LocalGlyph(glyphId), r, 0.0, 0.0, r, 0.0, 0.0, 0, outline);
             return outline;
         }
         this.AppendGlyphOutline(glyphId, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0, outline);
@@ -960,6 +1147,11 @@ public class TrueTypeFont {
         GlyphOutline outline
     ) {
         if (depth > TrueTypeFont.MaxCompoundDepth) {
+            return;
+        }
+        if (this.glyfOffset < 0 && this.cffOffset >= 0) {
+            CffOutlines c = this.Cff();
+            if (c != null) { c.AppendGlyph(glyphId, m00, m01, m10, m11, tx, ty, outline); }
             return;
         }
         int off = 0;

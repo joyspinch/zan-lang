@@ -1,0 +1,128 @@
+using System;
+using Gui;
+using Gui.Engine.Font;
+using Gui.Graphics.Font;
+using Gui.Graphics;
+
+// 纯 Zan 文字栈补齐 FreeType/DirectWrite 缺口（macOS 系统字体实测）：
+//   * CFF / CFF2 轮廓：Type 2 字符串解释器出与 glyf 相同的 MoveTo/LineTo/QuadTo 轮廓；
+//   * 多字体回退链：SFNS 缺中日韩字形时优先 PingFang SC（CFF），字形 id 编码 (槽+1)<<16 | 本地 id；
+//   * 彩色 emoji：Apple Color Emoji 的 sbix PNG 解码成 BGRA 彩色字形，经 RGBA 瓦片画到画布；
+//   * 字族选择：name 表字族匹配 + 字重/斜体挑字面，SetTextFamily 切换默认字体。
+class MacFontStackTest {
+    static void Check(string label, bool ok) {
+        if (!ok) { throw new Exception("mac font stack: " + label); }
+        Console.WriteLine(label);
+    }
+
+    static int Ink(GlyphBitmap bmp) {
+        int n = 0;
+        for (int y = 0; y < bmp.Height; y = y + 1) {
+            for (int x = 0; x < bmp.Width; x = x + 1) {
+                if ((bmp.GetCoverage(x, y) & 255) > 64) { n = n + 1; }
+            }
+        }
+        return n;
+    }
+
+    static int YellowPixels(int mode) {
+        if (Canvas.SetBackend(mode) == 0) { Canvas.SetBackend(RenderBackend.Cpu()); }
+        Canvas c = new Canvas(96, 48);
+        try {
+            c.Clear(0xffffffff);
+            c.DrawText(4, 4, "A😀", 0xff000000, 32);
+            int yellow = 0;
+            int black = 0;
+            for (int y = 0; y < 48; y = y + 1) {
+                for (int x = 0; x < 96; x = x + 1) {
+                    int p = c.GetPixel(x, y);
+                    int r = (p >> 16) & 255;
+                    int g = (p >> 8) & 255;
+                    int b = p & 255;
+                    if (r > 200 && g > 150 && b < 100) { yellow = yellow + 1; }
+                    if (r < 60 && g < 60 && b < 60) { black = black + 1; }
+                }
+            }
+            // 拉丁字母仍按文字颜色（黑）画：彩色瓦片不影响 A8 路径。
+            return black > 40 ? yellow : 0;
+        } finally {
+            c.Destroy();
+            Canvas.SetBackend(RenderBackend.Cpu());
+        }
+    }
+
+    static void Main() {
+        // ---- CFF / CFF2 ----
+        TrueTypeFont stix = TrueTypeFont.LoadFromFile("/System/Library/Fonts/Supplemental/STIXGeneral.otf", 0);
+        Check("otf font parses with CFF outlines", stix != null && stix.HasCffOutlines && stix.HasOutlines && !stix.IsCff2);
+        GlyphBitmap a = GlyphRasterizer.RasterizeCodepoint(stix, 65, 40.0f);
+        Check("CFF glyph rasterizes", a.Width >= 20 && a.Width <= 40 && a.Height >= 20 && a.Height <= 34 && Ink(a) > 120);
+        // 'A' 顶尖窄、底部宽：首行墨迹少于末行（轮廓方向与闭合正确）。
+        int top = 0;
+        int bottom = 0;
+        for (int x = 0; x < a.Width; x = x + 1) {
+            if ((a.GetCoverage(x, 1) & 255) > 64) { top = top + 1; }
+            if ((a.GetCoverage(x, a.Height - 2) & 255) > 64) { bottom = bottom + 1; }
+        }
+        Check("CFF outline shape is an A", top > 0 && bottom > top * 2);
+        TrueTypeFont india = TrueTypeFont.LoadFromFile("/System/Library/Fonts/SFIndia.ttc", 0);
+        Check("CFF2 collection face parses", india != null && india.IsCff2 && india.HasOutlines);
+        GlyphBitmap ka = GlyphRasterizer.RasterizeCodepoint(india, 0x0995, 40.0f);
+        Check("CFF2 glyph rasterizes", ka.Width > 10 && Ink(ka) > 100);
+
+        // ---- 回退链 ----
+        int latin = GuiRuntime.MeasureText("Hello", 20);
+        Check("default font measures latin", latin > 20 && latin < 80);
+        TrueTypeFont primary = TrueTypeFont.LoadFromFile("/System/Library/Fonts/SFNS.ttf", 0);
+        int zhong = primary.FindGlyphIndex(0x4E2D);
+        TrueTypeFont cjk = FontFallbackChain.FontForGlyph(zhong);
+        Check("cjk resolves through the chain", zhong >= TrueTypeFont.FallbackGlyphBase && cjk != null);
+        Check("cjk fallback prefers PingFang SC", cjk.FamilyName == "PingFang SC" && cjk.HasCffOutlines);
+        GlyphBitmap z = GlyphRasterizer.RasterizeCodepoint(primary, 0x4E2D, 32.0f);
+        Check("cjk fallback glyph rasterizes", z.Width > 16 && z.Height > 16 && Ink(z) > 150);
+        Check("cjk advance scaled to primary em", z.AdvanceX >= 28.0f && z.AdvanceX <= 36.0f);
+        int cjkWidth = GuiRuntime.MeasureText("中文界面", 20);
+        Check("cjk run measures one em per glyph", cjkWidth >= 72 && cjkWidth <= 88);
+        Check("glyph cache key keeps 24-bit fallback ids apart",
+            GlyphCache.MakeKey(7, 0xFF0041, 20) != GlyphCache.MakeKey(7, 0xFE0041, 20)
+            && GlyphCache.MakeKey(7, 0xFF0041, 20) != GlyphCache.MakeKey(7, 0x41, 20));
+
+        // ---- 彩色 emoji ----
+        int smile = primary.FindGlyphIndex(0x1F600);
+        TrueTypeFont emojiFont = FontFallbackChain.FontForGlyph(smile);
+        Check("emoji resolves to a colour font", emojiFont != null && emojiFont.HasColorGlyphs && emojiFont != cjk);
+        GlyphBitmap e = GlyphRasterizer.RasterizeCodepoint(primary, 0x1F600, 32.0f);
+        Check("emoji glyph is a colour bitmap", e.IsColor && e.IsValid() && e.Width >= 28 && e.Width <= 36 && e.Coverage.Length == e.Width * e.Height * 4);
+        int ci = ((e.Height / 2) * e.Width + e.Width / 2) * 4;
+        int cb = e.Coverage[ci] & 255;
+        int cg = e.Coverage[ci + 1] & 255;
+        int cr = e.Coverage[ci + 2] & 255;
+        int ca = e.Coverage[ci + 3] & 255;
+        Check("emoji centre pixel is opaque yellow (BGRA)", ca == 255 && cr > 200 && cg > 150 && cb < 120);
+
+        Check("canvas draws emoji as a colour tile (CPU)", YellowPixels(RenderBackend.Cpu()) > 200);
+        // GPU：彩色瓦片进 RGBA 图集（kind 9）；无 GL 上下文的机器等价走 CPU。
+        Check("canvas draws emoji as a colour tile (GPU)", YellowPixels(RenderBackend.Gpu()) > 200);
+        Canvas.SetBackend(RenderBackend.Cpu());
+
+        // ---- 字族选择 ----
+        Check("family match finds Menlo", GuiRuntime.FontFaceMatches("Menlo") == 1);
+        Check("family match is case-insensitive", GuiRuntime.FontFaceMatches("helvetica neue") == 1);
+        Check("unknown family does not match", GuiRuntime.FontFaceMatches("No Such Family Zan") == 0);
+        Check("set text family Menlo", GuiRuntime.SetTextFamily("Menlo") == 1);
+        int ii = GuiRuntime.MeasureText("iiii", 20);
+        int mm = GuiRuntime.MeasureText("MMMM", 20);
+        Check("monospace family measures equal widths", ii == mm && ii > 20);
+        string bp = "";
+        int bi = -1;
+        Check("bold face selected by weight", SystemFontCatalog.FindFace("Menlo", 700, false, out bp, out bi));
+        TrueTypeFont bold = TrueTypeFont.LoadFromFile(bp, bi);
+        Check("bold face has bold weight", bold != null && bold.Weight >= 600 && !bold.IsItalic);
+        Check("italic face selected", SystemFontCatalog.FindFace("Menlo", 400, true, out bp, out bi));
+        TrueTypeFont ital = TrueTypeFont.LoadFromFile(bp, bi);
+        Check("italic face is italic", ital != null && ital.IsItalic);
+        Check("unknown family keeps current font", GuiRuntime.SetTextFamily("No Such Family Zan") == 0);
+        Check("empty family restores default", GuiRuntime.SetTextFamily("") == 1);
+        Check("proportional default restored", GuiRuntime.MeasureText("iiii", 20) < GuiRuntime.MeasureText("MMMM", 20));
+    }
+}
