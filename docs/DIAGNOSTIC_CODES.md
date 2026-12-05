@@ -505,6 +505,7 @@ N 节点互引，报文为 "mutual strong-reference cycle detected"）；纯 Zan
 | S0124 | E | cannot cast from this type |
 | S0125 | E | 'as' operator requires a reference or nullable type |
 | S0127 | E | cannot infer type of lambda parameter |
+| S0130 | E | the out parameter '%s' must be assigned before control leaves the method |
 | S0201 | W | use of possibly unassigned local variable |
 | S0202 | W | dereference of a possibly null value |
 | S0203 | W | possible null reference assignment to non-nullable variable |
