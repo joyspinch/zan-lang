@@ -95,7 +95,7 @@ export class ZanGuiWorkerRuntime {
     this.fds.set(2, { kind: 'stdio', out: 'stderr', buf: '' });
     this.fds.set(3, { kind: 'dir', path: '/', preopen: '/' });
     this.fds.set(4, { kind: 'device', preopen: DEVICE_PATH });
-    this.nextFd = 5;
+    this.nextFd = ZanAudioDevice.install(this, 5); // zan-audio: claims fd 5 when SharedArrayBuffer exists
     this.pendingRects = [];
     this.decoder = new TextDecoder();
     this.encoder = new TextEncoder();
@@ -133,7 +133,7 @@ export class ZanGuiWorkerRuntime {
       proc_exit(code) { throw new ExitSignal(code); },
       fd_write(fd, iovs, iovsLen, outPtr) { return self.fdWrite(fd, iovs, iovsLen, outPtr); },
       fd_read(fd, iovs, iovsLen, outPtr) { return self.fdRead(fd, iovs, iovsLen, outPtr); },
-      fd_close(fd) { if (fd <= 4) return ERRNO.SUCCESS; return self.fds.delete(fd) ? ERRNO.SUCCESS : ERRNO.BADF; },
+      fd_close(fd) { if (fd <= 4 || ZanAudioDevice.owns(self, fd)) return ERRNO.SUCCESS; return self.fds.delete(fd) ? ERRNO.SUCCESS : ERRNO.BADF; },
       fd_seek(fd, offset, whence, outPtr) { return self.fdSeek(fd, offset, whence, outPtr); },
       fd_tell(fd, outPtr) { return self.fdSeek(fd, 0n, 1, outPtr); },
       fd_sync() { return ERRNO.SUCCESS; },
@@ -251,6 +251,8 @@ export class ZanGuiWorkerRuntime {
     const total = parts.reduce((n, p) => n + p.len, 0);
     if (f.kind === 'device') {
       this.deviceCommand(parts, total);
+    } else if (f.kind === 'audio') {
+      f.dev.command(parts, total);
     } else if (f.kind === 'stdio') {
       if (!f.out) return ERRNO.BADF;
       for (const p of parts) f.buf += this.decoder.decode(this.bytes(p.ptr, p.len).slice(), { stream: true });
@@ -278,6 +280,8 @@ export class ZanGuiWorkerRuntime {
     let n = 0;
     if (f.kind === 'device') {
       n = this.deviceRead(parts);
+    } else if (f.kind === 'audio') {
+      n = f.dev.status(parts);
     } else if (f.kind === 'file') {
       for (const p of parts) {
         const take = Math.max(0, Math.min(p.len, f.node.size - f.pos));
@@ -309,7 +313,7 @@ export class ZanGuiWorkerRuntime {
     const f = this.fds.get(fd);
     if (!f) return ERRNO.BADF;
     const dv = this.view();
-    const type = f.kind === 'file' ? FILETYPE.FILE : (f.kind === 'dir' || f.kind === 'device') ? FILETYPE.DIR : FILETYPE.CHAR;
+    const type = f.kind === 'file' ? FILETYPE.FILE : (f.kind === 'dir' || f.kind === 'device' || f.kind === 'audio') ? FILETYPE.DIR : FILETYPE.CHAR;
     dv.setUint8(outPtr, type);
     dv.setUint16(outPtr + 2, f.append ? 1 : 0, true);
     dv.setBigUint64(outPtr + 8, 0xffffffffffffffffn, true);
@@ -581,6 +585,130 @@ export class ZanGuiWorkerRuntime {
     this.post({ t: 'exit', code });
   }
 }
+
+// ==== zan-audio: WebAudio output device "/dev/zan-audio" =====================================
+// Owned by the audio backend (packages/Zan.Desktop/src/System/Media/AudioEngine/
+// AudioDevice.Wasm.zan — keep the protocol in sync). Commands use the same 32-byte header as
+// the GUI device: [op, a, b, c, d, e, f, payloadLen].
+//   1 OPEN a=rate b=channels c=format(1=f32) d=bufferFrames e=bufferCount
+//   2 WRITE a=frames, payload = interleaved float32
+//   3 START   4 STOP (pause + drop queued)   5 CLOSE
+// A read returns one 32-byte status record [100, queuedFrames, capacityFrames, sampleRate,
+// readCounter, 0, 0, 0]. PCM goes into a SharedArrayBuffer ring that zan-audio-worklet.js
+// drains on the audio thread; the page (zan-audio-page.js) only wires the AudioWorkletNode.
+// Without SharedArrayBuffer the device is not offered and the program falls back to no audio.
+
+const AUDIO_DEVICE_PATH = '/dev/zan-audio';
+const AUDIO_OP = { OPEN: 1, WRITE: 2, START: 3, STOP: 4, CLOSE: 5 };
+const AUDIO_STATUS = 100;
+const AUDIO_RING_HEADER = 64; // matches ZAN_AUDIO_RING_HEADER in zan-audio-worklet.js
+
+export class ZanAudioDevice {
+  static install(rt, fd) {
+    if (typeof SharedArrayBuffer === 'undefined') return fd;
+    rt.fds.set(fd, { kind: 'audio', preopen: AUDIO_DEVICE_PATH, dev: new ZanAudioDevice(rt) });
+    return fd + 1;
+  }
+
+  static owns(rt, fd) {
+    const f = rt.fds.get(fd);
+    return !!f && f.kind === 'audio';
+  }
+
+  constructor(rt) {
+    this.rt = rt;
+    this.sab = null;
+    this.ring = null;
+    this.data = null;
+    this.channels = 0;
+    this.sampleRate = 0;
+  }
+
+  // Header + payload, gathered from the program's iovecs.
+  command(parts, total) {
+    if (total < HEADER) return;
+    const all = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) { all.set(this.rt.bytes(p.ptr, p.len), off); off += p.len; }
+    const dv = new DataView(all.buffer);
+    const h = [];
+    for (let i = 0; i < 8; i++) h.push(dv.getInt32(i * 4, true));
+    const [op, a, b, c, d, e] = h;
+    const payload = all.subarray(HEADER, HEADER + Math.min(h[7], total - HEADER));
+    if (op === AUDIO_OP.OPEN) this.open(a, b, c, d, e);
+    else if (op === AUDIO_OP.WRITE) this.write(a, payload);
+    else if (op === AUDIO_OP.START) this.setRunning(true);
+    else if (op === AUDIO_OP.STOP) this.setRunning(false);
+    else if (op === AUDIO_OP.CLOSE) this.close();
+  }
+
+  open(rate, channels, format, bufferFrames, bufferCount) {
+    if (format !== 1 || channels < 1 || rate < 8000) return;
+    // Room for half a second or four device leads, whichever is larger, as a power of two.
+    let cap = 1024;
+    const want = Math.max(rate >> 1, bufferFrames * bufferCount * 4);
+    while (cap < want) cap <<= 1;
+    this.sab = new SharedArrayBuffer(AUDIO_RING_HEADER + cap * channels * 4);
+    this.ring = new Int32Array(this.sab, 0, 16);
+    this.data = new Float32Array(this.sab, AUDIO_RING_HEADER);
+    this.ring[2] = cap;
+    this.ring[3] = channels;
+    this.ring[7] = rate;
+    this.channels = channels;
+    this.sampleRate = rate;
+    this.rt.post({ t: 'audio', op: 'open', ring: this.sab, sampleRate: rate, channels });
+  }
+
+  readCounter() {
+    return Atomics.load(this.ring, 5) === 1 ? Atomics.load(this.ring, 8) : Atomics.load(this.ring, 1);
+  }
+
+  write(frames, payload) {
+    if (!this.ring || frames <= 0) return;
+    const ch = this.channels;
+    const cap = this.ring[2];
+    const mask = cap - 1;
+    const w = Atomics.load(this.ring, 0);
+    const free = cap - ((w - this.readCounter()) | 0);
+    const n = Math.max(0, Math.min(frames, free, Math.floor(payload.length / (ch * 4))));
+    const src = new Float32Array(payload.buffer, payload.byteOffset, n * ch);
+    for (let i = 0; i < n; i++) {
+      const dst = ((w + i) & mask) * ch;
+      for (let c = 0; c < ch; c++) this.data[dst + c] = src[i * ch + c];
+    }
+    Atomics.store(this.ring, 0, (w + n) | 0);
+  }
+
+  setRunning(on) {
+    if (!this.ring) return;
+    if (!on) {
+      // Drop what is queued: the worklet moves its read counter to this target.
+      Atomics.store(this.ring, 8, Atomics.load(this.ring, 0));
+      Atomics.store(this.ring, 5, 1);
+    }
+    Atomics.store(this.ring, 4, on ? 1 : 0);
+    this.rt.post({ t: 'audio', op: on ? 'start' : 'stop' });
+  }
+
+  close() {
+    if (!this.ring) return;
+    Atomics.store(this.ring, 4, 0);
+    this.rt.post({ t: 'audio', op: 'close' });
+    this.sab = null;
+    this.ring = null;
+    this.data = null;
+  }
+
+  status(parts) {
+    if (parts.length === 0 || parts[0].len < HEADER) return 0;
+    const dv = new DataView(this.rt.memory.buffer, parts[0].ptr, HEADER);
+    const queued = this.ring ? (Atomics.load(this.ring, 0) - this.readCounter()) | 0 : 0;
+    const vals = [AUDIO_STATUS, queued, this.ring ? this.ring[2] : 0, this.sampleRate, this.ring ? this.readCounter() : 0, 0, 0, 0];
+    vals.forEach((v, i) => dv.setInt32(i * 4, v | 0, true));
+    return HEADER;
+  }
+}
+// ==== end zan-audio ===========================================================================
 
 // ---- bootstrap: browser Worker or Node worker_thread ----
 

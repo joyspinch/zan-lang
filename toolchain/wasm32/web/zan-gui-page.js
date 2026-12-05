@@ -9,6 +9,8 @@
 // both). Without SharedArrayBuffer only the records queued before start reach the program.
 // Record layout and kinds: packages/Zan.Gui/src/Gui/Platform/Wasm/WasmHostProtocol.zan.
 
+import { ZanAudioOutput } from './zan-audio-page.js'; // zan-audio
+
 const HEADER = 32;
 const RING_DATA = 64;
 const REC = { FRAME: 1001, DPI: 1002, FOCUS: 1003, VISIBILITY: 1004, CLIPBOARD: 1005, COMPOSITION: 1006,
@@ -130,12 +132,22 @@ export class ZanGuiHost {
     return Math.round(100000 / sorted[sorted.length >> 1]);
   }
 
+  // ---- zan-audio: WebAudio output (zan-audio-page.js owns the AudioContext/worklet) ----
+
+  audioMessage(msg) {
+    if (!this.audio) this.audio = new ZanAudioOutput({ log: this.log });
+    this.audio.handle(msg);
+  }
+
+  // ---- end zan-audio ----
+
   // ---- messages from the worker ----
 
   handleMessage(msg) {
     if (msg.t === 'present') this.present(msg);
     else if (msg.t === 'op') this.handleOp(msg);
     else if (msg.t === 'stdout' || msg.t === 'stderr') this.log(msg.t, msg.text);
+    else if (msg.t === 'audio') this.audioMessage(msg); // zan-audio
     else if (msg.t === 'exit') {
       this.exited = true;
       if (msg.error) this.log('stderr', msg.error);

@@ -1,0 +1,195 @@
+#if WASM32
+using System;
+using System.Runtime.InteropServices;
+
+namespace System.Media.AudioEngine;
+
+// Wasm32 WebAudio 后端：只用 wasi_snapshot_preview1，经 JS 宿主预打开的 "/dev/zan-audio"
+// 设备句柄通信（与 /dev/zan-gui 同一套路，宿主见 toolchain/wasm32/web/zan-gui-worker.js 的
+// zan-audio 段与 zan-audio-worklet.js）。wasm32 单线程、Thread.Start 同步执行，没有泵线程，
+// 所以是“按需泵”：Pump() 读宿主缓冲余量，渲染到目标提前量（BufferFrames * BufferCount）
+// 为止，再以 float32 交错 PCM 写出。AudioEngine 在 Play/Stream* 等调用里顺带泵一次；帧循环
+// 每帧调 AudioEngine.Pump() 保证连续出声。无宿主（node WASI、wasmtime）时 Open 失败。
+//
+// 协议（32 字节头 = 8 个 int32 LE，负载紧随其后）：
+//   1 OPEN   a=采样率 b=声道 c=格式(1=f32) d=BufferFrames e=BufferCount
+//   2 WRITE  a=帧数，负载 = 帧数*声道*4 字节 float32 交错
+//   3 START  4 STOP（暂停并丢弃已排队）  5 CLOSE
+// 读：一条 32 字节状态 [0]=100 [1]=已排队帧 [2]=环容量帧 [3]=实际采样率 [4]=已播放帧低 32 位
+public partial class AudioDevice {
+    const string WasmAudioDevicePath = "/dev/zan-audio";
+    const int WasmHeaderBytes = 32;
+    const int WasmOpOpen = 1;
+    const int WasmOpWrite = 2;
+    const int WasmOpStart = 3;
+    const int WasmOpStop = 4;
+    const int WasmOpClose = 5;
+    const int WasmStatusOp = 100;
+    const int WasmFormatF32 = 1;
+
+    [DllImport("crt", EntryPoint = "__wasi_fd_prestat_get")]
+    static extern ushort WasmPrestatGet(uint fd, nint outPrestat);
+    [DllImport("crt", EntryPoint = "__wasi_fd_prestat_dir_name")]
+    static extern ushort WasmPrestatDirName(uint fd, nint path, uint pathLen);
+    [DllImport("crt", EntryPoint = "__wasi_fd_write")]
+    static extern ushort WasmFdWrite(uint fd, nint iovs, uint iovsLen, nint outWritten);
+    [DllImport("crt", EntryPoint = "__wasi_fd_read")]
+    static extern ushort WasmFdRead(uint fd, nint iovs, uint iovsLen, nint outRead);
+
+    int wasmFd;
+    nint wasmHeader;   // 32-byte command header / status record
+    nint wasmScratch;  // iovecs + result counters, 32 bytes
+    int wasmRingFrames;
+
+    static int FindWasmAudioFd() {
+        nint pre = NativeMemory.Alloc(8);
+        nint name = NativeMemory.Alloc(64);
+        int found = -1;
+        if (pre != (nint)0 && name != (nint)0) {
+            int want = AudioDevice.WasmAudioDevicePath.Length;
+            // Preopens are numbered from 3 upward; the first EBADF ends the list.
+            for (int fd = 3; fd < 64; fd = fd + 1) {
+                NativeMemory.Fill(pre, 0, 8);
+                if (AudioDevice.WasmPrestatGet((uint)fd, pre) != (ushort)0) { break; }
+                if (Marshal.ReadByte(pre, 0) != (byte)0) { continue; }
+                if (Marshal.ReadInt32(pre, 4) != want) { continue; }
+                if (AudioDevice.WasmPrestatDirName((uint)fd, name, (uint)want) != (ushort)0) { continue; }
+                if (Marshal.PtrToStringUtf8(name, want) == AudioDevice.WasmAudioDevicePath) {
+                    found = fd;
+                    break;
+                }
+            }
+        }
+        if (pre != (nint)0) { NativeMemory.Free(pre); }
+        if (name != (nint)0) { NativeMemory.Free(name); }
+        return found;
+    }
+
+    bool WasmSend(int op, int a, int b, int c, int d, int e, nint payload, int payloadLen) {
+        nint h = this.wasmHeader;
+        if (payload == (nint)0 || payloadLen < 0) { payloadLen = 0; }
+        Marshal.WriteInt32(h, 0, op);
+        Marshal.WriteInt32(h, 4, a);
+        Marshal.WriteInt32(h, 8, b);
+        Marshal.WriteInt32(h, 12, c);
+        Marshal.WriteInt32(h, 16, d);
+        Marshal.WriteInt32(h, 20, e);
+        Marshal.WriteInt32(h, 24, 0);
+        Marshal.WriteInt32(h, 28, payloadLen);
+        nint s = this.wasmScratch;
+        // ciovec[2] @0, bytes written @16
+        Marshal.WriteInt32(s, 0, (int)h);
+        Marshal.WriteInt32(s, 4, AudioDevice.WasmHeaderBytes);
+        Marshal.WriteInt32(s, 8, (int)payload);
+        Marshal.WriteInt32(s, 12, payloadLen);
+        uint iovCount = payloadLen > 0 ? 2U : 1U;
+        ushort rc = AudioDevice.WasmFdWrite((uint)this.wasmFd, s, iovCount, s + (nint)16);
+        return rc == (ushort)0 && Marshal.ReadInt32(s, 16) == AudioDevice.WasmHeaderBytes + payloadLen;
+    }
+
+    // Reads the host status record; returns the frames still queued on the host, -1 on failure.
+    int WasmQueuedFrames() {
+        nint h = this.wasmHeader;
+        nint s = this.wasmScratch;
+        NativeMemory.Fill(h, 0, AudioDevice.WasmHeaderBytes);
+        Marshal.WriteInt32(s, 0, (int)h);
+        Marshal.WriteInt32(s, 4, AudioDevice.WasmHeaderBytes);
+        Marshal.WriteInt32(s, 16, 0);
+        if (AudioDevice.WasmFdRead((uint)this.wasmFd, s, 1U, s + (nint)16) != (ushort)0) { return -1; }
+        if (Marshal.ReadInt32(s, 16) < AudioDevice.WasmHeaderBytes) { return -1; }
+        if (Marshal.ReadInt32(h, 0) != AudioDevice.WasmStatusOp) { return -1; }
+        this.wasmRingFrames = Marshal.ReadInt32(h, 8);
+        int rate = Marshal.ReadInt32(h, 12);
+        if (rate >= 8000 && rate <= 192000) { this.config.SampleRate = rate; }
+        return Marshal.ReadInt32(h, 4);
+    }
+
+    bool OpenWasm() {
+        int fd = AudioDevice.FindWasmAudioFd();
+        if (fd < 0) {
+            this.lastError = "WebAudio: host device /dev/zan-audio not present (needs the zan-gui web host with SharedArrayBuffer).";
+            return false;
+        }
+        this.wasmHeader = NativeMemory.Alloc(AudioDevice.WasmHeaderBytes);
+        this.wasmScratch = NativeMemory.Alloc(32);
+        if (this.wasmHeader == (nint)0 || this.wasmScratch == (nint)0) {
+            this.lastError = "WebAudio: out of memory allocating device buffers.";
+            this.CloseWasm();
+            return false;
+        }
+        this.wasmFd = fd;
+        if (!this.WasmSend(AudioDevice.WasmOpOpen, this.config.SampleRate, this.config.Channels,
+                AudioDevice.WasmFormatF32, this.config.BufferFrames, this.config.BufferCount, (nint)0, 0)) {
+            this.lastError = "WebAudio: OPEN rejected by host.";
+            this.CloseWasm();
+            return false;
+        }
+        if (this.WasmQueuedFrames() < 0) {
+            this.lastError = "WebAudio: host returned no status after OPEN.";
+            this.CloseWasm();
+            return false;
+        }
+        this.isOpen = true;
+        return true;
+    }
+
+    bool StartWasm() {
+        if (!this.WasmSend(AudioDevice.WasmOpStart, 0, 0, 0, 0, 0, (nint)0, 0)) {
+            this.lastError = "WebAudio: START rejected by host.";
+            return false;
+        }
+        Atomic.Store(ref this.runningFlag, 1, MemoryOrder.Release);
+        this.PumpWasm();
+        return true;
+    }
+
+    // Tops the host queue up to the target lead; returns the frames written this call.
+    int PumpWasm() {
+        if (this.wasmFd < 0 || Atomic.Load(ref this.runningFlag, MemoryOrder.Acquire) == 0) {
+            return 0;
+        }
+        int queued = this.WasmQueuedFrames();
+        if (queued < 0) {
+            return 0;
+        }
+        int frames = this.config.BufferFrames;
+        int ch = this.config.Channels;
+        int target = frames * this.config.BufferCount;
+        if (this.wasmRingFrames > 0 && target > this.wasmRingFrames - frames) {
+            target = this.wasmRingFrames - frames;
+        }
+        int written = 0;
+        while (queued + frames <= target) {
+            this.RenderInto(this.scratchFloat, frames, ch);
+            if (!this.WasmSend(AudioDevice.WasmOpWrite, frames, 0, 0, 0, 0, (nint)this.scratchFloat, frames * ch * 4)) {
+                break;
+            }
+            queued = queued + frames;
+            written = written + frames;
+        }
+        return written;
+    }
+
+    void StopWasm() {
+        Atomic.Store(ref this.runningFlag, 0, MemoryOrder.Release);
+        if (this.wasmFd >= 0) {
+            this.WasmSend(AudioDevice.WasmOpStop, 0, 0, 0, 0, 0, (nint)0, 0);
+        }
+    }
+
+    void CloseWasm() {
+        if (this.wasmFd >= 0 && this.wasmHeader != (nint)0 && this.wasmScratch != (nint)0) {
+            this.WasmSend(AudioDevice.WasmOpClose, 0, 0, 0, 0, 0, (nint)0, 0);
+        }
+        this.wasmFd = -1;
+        if (this.wasmHeader != (nint)0) {
+            NativeMemory.Free(this.wasmHeader);
+            this.wasmHeader = (nint)0;
+        }
+        if (this.wasmScratch != (nint)0) {
+            NativeMemory.Free(this.wasmScratch);
+            this.wasmScratch = (nint)0;
+        }
+    }
+}
+#endif

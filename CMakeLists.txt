@@ -5173,6 +5173,17 @@ if(ZAN_NODE_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/toolchain/wasm32/libc.a"
       -DOUT_WASM=${CMAKE_BINARY_DIR}/cases/case_zanc2_wasm32_gui_present_smoke.wasm
       -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_wasm_case.cmake)
   set_tests_properties(case_zanc2_wasm32_gui_present_smoke PROPERTIES TIMEOUT 600)
+  # WebAudio backend (AudioDevice.Wasm.zan) through the worker's /dev/zan-audio device and the
+  # real worklet pull loop: frame format, ramp continuity, start/stop/close.
+  add_test(NAME case_zanc2_wasm32_audio_webaudio_smoke
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+      -DNODE=${ZAN_NODE_EXECUTABLE}
+      -DSRC=${CMAKE_SOURCE_DIR}/tests/wasm32/audio_webaudio_smoke.zan
+      -DRUNNER=${CMAKE_SOURCE_DIR}/tests/wasm32/audio_webaudio_smoke.mjs
+      -DOUT_WASM=${CMAKE_BINARY_DIR}/cases/case_zanc2_wasm32_audio_webaudio_smoke.wasm
+      -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_wasm_case.cmake)
+  set_tests_properties(case_zanc2_wasm32_audio_webaudio_smoke PROPERTIES TIMEOUT 600)
 endif()
 
 # ---- Android: cross-compile + static bionic link ---------------------------
