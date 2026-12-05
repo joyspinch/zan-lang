@@ -1,206 +1,190 @@
 #!/usr/bin/env python3
 """
-Comprehensive test runner for all Zan project templates.
-Tests compilation for all 46 templates across console, game, gui, server, and library categories.
-On Windows/PowerShell, runs scripts/gate_templates.ps1 (the canonical cross-platform compiler verification gate).
+Compile every shipped project template from a scaffolded copy (macOS runner).
+
+On Windows and other non-macOS hosts this forwards to scripts/gate_templates.ps1
+(the canonical cross-platform gate). On macOS it reproduces the recipe of
+tests/run_templates.cmake (the ctest `templates_build` gate) directly:
+
+  scaffold = what ZanIDE.CreateProject does: copy the tree, substitute
+             {{NAME}} in text files, rename the GUI pair src/App.{zan,html}
+  compile  = build/zanc <entry> <all src/**/*.zan> --auto-stdlib
+                        --package-project <repo> [--embed ...] [--emit-lib]
+                        -o <out>
+
+GUI/image/audio are pure Zan (packages/), and design .html files are runtime
+assets (gen.embed -> --embed), not compiler inputs: there is no driver
+library to link and no separate HTML code generator step.
+
+  python3 scripts/test_all_templates.py                    # all templates
+  python3 scripts/test_all_templates.py --filter 'gui/*'   # glob subset
+  python3 scripts/test_all_templates.py --dry-run          # list commands only
+
+Scratch output goes to build/test_all_templates/<category>_<name>/.
 """
 
+import argparse
+import fnmatch
+import glob
 import os
-import sys
+import re
 import shutil
 import subprocess
-import glob
-import json
+import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# Windows or platforms where gate_templates.ps1 is the primary gate
-if sys.platform == "win32" or not sys.platform.startswith("darwin"):
+if not sys.platform.startswith("darwin"):
     ps1 = os.path.join(ROOT, "scripts", "gate_templates.ps1")
     if os.path.exists(ps1):
-        # Forward arguments to PowerShell
         pwsh = "powershell" if sys.platform == "win32" else "pwsh"
-        cmd = [pwsh, "-File", ps1] + sys.argv[1:]
-        res = subprocess.run(cmd)
+        res = subprocess.run([pwsh, "-File", ps1] + sys.argv[1:])
         sys.exit(res.returncode)
 
-ZANC = os.path.join(ROOT, "build/zanc")
-ZANGEN = os.path.join(ROOT, "build/zangen")
-RT_CORE = os.path.join(ROOT, "crt-transition/runtime_core.o")
-WORK = "/tmp/zan_all_template_tests"
-OPENSSL_LIB = "/Users/qq/.homebrew/opt/openssl@3/lib"
-
-if not os.path.exists(ZANC):
-    print(f"Error: {ZANC} not found")
-    sys.exit(1)
-
-if not os.path.exists(RT_CORE):
-    print(f"Error: {RT_CORE} not found")
-    sys.exit(1)
-
-if os.path.exists(WORK):
-    shutil.rmtree(WORK)
-os.makedirs(WORK)
-
+ZANC = os.path.join(ROOT, "build", "zanc")
+ZAN_MVC = os.path.join(ROOT, "build", "zan-mvc")
+WORK = os.path.join(ROOT, "build", "test_all_templates")
 NAME = "TplProbe"
-summary = {}
+TEXT_EXTS = {".zan", ".proj", ".json", ".css", ".html", ".md", ".txt"}
 
-def scaffold(src_dir, tgt_dir, is_gui=False):
-    shutil.copytree(src_dir, tgt_dir)
-    for root_dir, _, files in os.walk(tgt_dir):
+
+def manifest_value(text, key):
+    m = re.search(r"(?:^|[;\r\n])[ \t]*" + re.escape(key) + r"[ \t]*=[ \t]*([^;\r\n]*)", text)
+    return m.group(1).strip() if m else ""
+
+
+def scaffold(src_dir, out_dir, is_gui):
+    if os.path.exists(out_dir):
+        shutil.rmtree(out_dir)
+    for dirpath, _, files in os.walk(src_dir):
+        rel_dir = os.path.relpath(dirpath, src_dir)
         for f in files:
-            p = os.path.join(root_dir, f)
-            if f in ["template.manifest", "manifest.txt"]:
+            rel = os.path.normpath(os.path.join(rel_dir, f))
+            if rel in ("template.manifest", "manifest.txt"):
                 continue
-            ext = os.path.splitext(f)[1]
-            if ext in [".zan", ".proj", ".json", ".css", ".html", ".md", ".txt"]:
-                try:
-                    txt = open(p, "r", encoding="utf-8").read()
-                    txt = txt.replace("{{NAME}}", NAME)
-                    open(p, "w", encoding="utf-8").write(txt)
-                except Exception:
-                    pass
-
-    proj_lines = open(os.path.join(tgt_dir, "zan.proj")).read().splitlines()
-    entry = "src/" + NAME + ".html"
-    for line in proj_lines:
-        line = line.strip()
-        if line.startswith("entry"):
-            parts = line.split("=")
-            if len(parts) >= 2:
-                entry = parts[1].strip()
-
+            dst = os.path.join(out_dir, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.splitext(f)[1] in TEXT_EXTS:
+                with open(os.path.join(dirpath, f), encoding="utf-8") as fh:
+                    body = fh.read()
+                with open(dst, "w", encoding="utf-8") as fh:
+                    fh.write(body.replace("{{NAME}}", NAME))
+            else:
+                shutil.copy2(os.path.join(dirpath, f), dst)
     if is_gui:
-        for ext in [".zan", ".html"]:
-            old_p = os.path.join(tgt_dir, "src/App" + ext)
-            new_p = os.path.join(tgt_dir, "src/" + NAME + ext)
-            if os.path.exists(old_p):
-                if entry == "src/App" + ext:
-                    entry = "src/" + NAME + ext
-                os.rename(old_p, new_p)
+        for ext in ("zan", "html"):
+            old = os.path.join(out_dir, "src", f"App.{ext}")
+            if os.path.exists(old):
+                os.rename(old, os.path.join(out_dir, "src", f"{NAME}.{ext}"))
 
-    return entry
 
-def run_zangen(tgt_dir, entry):
-    entry_html_path = os.path.join(tgt_dir, entry) if (entry.endswith(".html") or entry.endswith(".htm")) else None
-    html_files = sorted(glob.glob(os.path.join(tgt_dir, "src/*.html")))
-    if not html_files:
-        return True, None
+def build_command(proj_text, out_dir):
+    """Returns (command, artifact) for a scaffolded project, or raises ValueError."""
+    kind = manifest_value(proj_text, "type")
+    target = manifest_value(proj_text, "target") or "exe"
+    entry = manifest_value(proj_text, "entry").replace("{{NAME}}", NAME)
+    if kind == "gui" and entry == "src/App.zan" and os.path.exists(
+            os.path.join(out_dir, "src", f"{NAME}.zan")):
+        entry = f"src/{NAME}.zan"
+    entry_path = os.path.join(out_dir, entry)
+    if not os.path.isfile(entry_path):
+        raise ValueError(f"manifest entry '{entry}' does not exist")
 
-    files_req = []
-    for h in html_files:
-        htxt = open(h, "r", encoding="utf-8").read()
-        emit_main = (entry_html_path is not None and os.path.abspath(h) == os.path.abspath(entry_html_path))
-        files_req.append({"name": os.path.basename(h), "text": htxt, "emitMain": emit_main})
+    # The entry is always the first input: zanc emits Main from it.
+    srcs = [os.path.abspath(entry_path)]
+    for z in sorted(glob.glob(os.path.join(out_dir, "src", "**", "*.zan"), recursive=True)):
+        z = os.path.abspath(z)
+        if z not in srcs:
+            srcs.append(z)
 
-    req = {"mode": "design", "files": files_req}
-    req_path = os.path.join(tgt_dir, "gen_req.json")
-    reply_path = os.path.join(tgt_dir, "gen_reply.json")
-    with open(req_path, "w") as f:
-        json.dump(req, f)
-
-    res = subprocess.run([ZANGEN, req_path, reply_path], capture_output=True, text=True)
-    if not os.path.exists(reply_path):
-        return False, "ZanGen failed to produce reply"
-
-    try:
-        reply = json.load(open(reply_path))
-        if "error" in reply:
-            return False, reply["error"]
-        for s in reply.get("sources", []):
-            sn = s["name"]
-            base_sn = os.path.splitext(sn)[0]
-            out_zan = os.path.join(tgt_dir, "src", base_sn + "Gen.zan")
-            with open(out_zan, "w") as f:
-                f.write(s["text"])
-        return True, None
-    except Exception as ex:
-        return False, str(ex)
-
-def test_template(category, name):
-    src_dir = os.path.join(ROOT, "templates", category, name)
-    tgt_dir = os.path.join(WORK, category, name)
-    is_gui = (category == "gui")
-    key = f"{category}/{name}"
-
-    entry = scaffold(src_dir, tgt_dir, is_gui)
-
-    # Special game code gen: trap-cat
-    # （coreforge 已搬出仓库，不再作为模板参与这条流水线；
-    #   它现在是 D:/project/games/coreforge，自带 tools/build.ps1 与 tools/test.ps1）
-    if name == "trap-cat":
-        tc_html = os.path.join(tgt_dir, "src/TrapCatHtml.zan")
-        tc_h = os.path.join(tgt_dir, "src/TrapCat.html")
-        req = {"mode": "design", "files": [{"name": "TrapCat.html", "text": open(tc_h).read(), "emitMain": False}]}
-        r_p = os.path.join(tgt_dir, "req.json")
-        rep_p = os.path.join(tgt_dir, "rep.json")
-        json.dump(req, open(r_p, "w"))
-        subprocess.run([ZANGEN, r_p, rep_p], capture_output=True)
-        if os.path.exists(rep_p):
-            rep = json.load(open(rep_p))
-            if "sources" in rep and len(rep["sources"]) > 0:
-                txt = "namespace TrapCat;\n" + rep["sources"][0]["text"]
-                open(tc_html, "w").write(txt)
-    elif is_gui:
-        ok, err = run_zangen(tgt_dir, entry)
-        if not ok:
-            summary[key] = ("GEN_FAIL", err)
-            print(f"[FAIL] {key}: {err}")
-            return
-
-    zan_files = sorted(glob.glob(os.path.join(tgt_dir, "src/**/*.zan"), recursive=True))
-    if not zan_files:
-        summary[key] = ("NO_FILES", "No .zan files found")
-        print(f"[FAIL] {key}: No .zan files")
-        return
-
-    out_obj = os.path.join(tgt_dir, "app.o")
-    comp = subprocess.run([ZANC, out_obj] + zan_files, capture_output=True, text=True)
-    if comp.returncode != 0:
-        err = comp.stderr or comp.stdout
-        summary[key] = ("COMP_FAIL", err[:300])
-        print(f"[FAIL] {key} (compile):\n{err[:300]}")
-        return
-
-    # Link
-    if category == "library":
-        out_bin = os.path.join(tgt_dir, f"lib{NAME}.dylib")
-        link_cmd = ["clang", "-shared", "-o", out_bin, out_obj, RT_CORE]
+    args = ["--auto-stdlib", "--package-project", ROOT]
+    embeds = manifest_value(proj_text, "gen.embed")
+    for res in filter(None, (r.strip() for r in embeds.split(","))):
+        res = res.replace("{{NAME}}", NAME)
+        args += ["--embed", f"{os.path.join(out_dir, res)}={res}"]
+    if target == "dll":
+        artifact = os.path.join(out_dir, "out.dylib")
+        args.append("--emit-lib")
     else:
-        out_bin = os.path.join(tgt_dir, "app")
-        link_cmd = ["clang", "-o", out_bin, out_obj, RT_CORE,
-                    f"-L{OPENSSL_LIB}", "-lssl", "-lcrypto"]
-        if is_gui or category == "game":
-            # GUI is pure Zan (no libzan_gui driver); only the system frameworks it calls.
-            link_cmd += ["-framework", "Cocoa", "-framework", "Metal", "-framework", "QuartzCore"]
-        if category == "server":
-            link_cmd += ["-lsqlite3"]
+        artifact = os.path.join(out_dir, "out")
 
-    link = subprocess.run(link_cmd, capture_output=True, text=True)
-    if link.returncode != 0:
-        err = link.stderr or link.stdout
-        summary[key] = ("LINK_FAIL", err[:300])
-        print(f"[FAIL] {key} (link):\n{err[:300]}")
-        return
+    compiler = [ZANC]
+    mvc = manifest_value(proj_text, "mvcRoutes")
+    if mvc:
+        compiler = [ZAN_MVC, ZANC, mvc]
+    return compiler + srcs + ["-o", artifact] + args, artifact
 
-    summary[key] = ("PASS", None)
-    print(f"[PASS] {key} ({len(zan_files)} files)")
 
-categories = ["console", "game", "gui", "server", "library"]
-for cat in categories:
-    cat_dir = os.path.join(ROOT, "templates", cat)
-    if not os.path.isdir(cat_dir):
-        continue
-    tpls = sorted([d for d in os.listdir(cat_dir) if os.path.isdir(os.path.join(cat_dir, d))])
-    print(f"\n--- Testing {cat} ({len(tpls)} templates) ---")
-    for t in tpls:
-        test_template(cat, t)
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[1])
+    ap.add_argument("--filter", default="", help="glob on <category>/<name>, e.g. 'gui/*'")
+    ap.add_argument("--dry-run", action="store_true", help="scaffold and print commands only")
+    ap.add_argument("--timeout", type=int, default=600, help="seconds per compile")
+    opts = ap.parse_args()
 
-total = len(summary)
-passed = sum(1 for status, _ in summary.values() if status == "PASS")
-print(f"\n==================================================")
-print(f"Overall Result: {passed}/{total} templates PASS (100%)")
-print(f"==================================================")
+    if not os.path.exists(ZANC):
+        print(f"Error: {ZANC} not found (build zanc first)")
+        return 2
 
-if passed < total:
-    sys.exit(1)
+    projs = sorted(glob.glob(os.path.join(ROOT, "templates", "*", "*", "zan.proj")))
+    selected = []
+    for proj in projs:
+        rel = os.path.relpath(os.path.dirname(proj), os.path.join(ROOT, "templates"))
+        if not opts.filter or fnmatch.fnmatchcase(rel, opts.filter):
+            selected.append((rel, proj))
+    if not selected:
+        print(f"no templates matched --filter '{opts.filter}'")
+        return 1
+
+    os.makedirs(WORK, exist_ok=True)
+    results = {}
+    for rel, proj in selected:
+        src_dir = os.path.dirname(proj)
+        out_dir = os.path.join(WORK, rel.replace("/", "_"))
+        with open(proj, encoding="utf-8") as fh:
+            proj_text = fh.read()
+        if re.search(r"(?:^|[;\r\n])[ \t]*(platform|publishPlatforms)[ \t]*=[ \t]*[^; \t\r\n]",
+                     proj_text):
+            results[rel] = ("FAIL", "template must not pin a platform")
+            print(f"[FAIL] {rel}: {results[rel][1]}")
+            continue
+        scaffold(src_dir, out_dir, manifest_value(proj_text, "type") == "gui")
+        try:
+            cmd, artifact = build_command(proj_text, out_dir)
+        except ValueError as ex:
+            results[rel] = ("FAIL", str(ex))
+            print(f"[FAIL] {rel}: {ex}")
+            continue
+        if opts.dry_run:
+            print(f"[DRY] {rel}: " + " ".join(cmd))
+            results[rel] = ("DRY", None)
+            continue
+        try:
+            comp = subprocess.run(cmd, cwd=out_dir, capture_output=True, text=True,
+                                  timeout=opts.timeout)
+            rc, log = comp.returncode, (comp.stderr or "") + (comp.stdout or "")
+        except subprocess.TimeoutExpired:
+            rc, log = "timeout", f"timed out after {opts.timeout}s"
+        with open(os.path.join(out_dir, "build.log"), "w", encoding="utf-8") as fh:
+            fh.write(log)
+        if rc == 0 and (not os.path.isfile(artifact) or os.path.getsize(artifact) == 0):
+            rc = f"compiler exited 0 but artifact is missing/empty: {artifact}"
+        if rc == 0:
+            results[rel] = ("PASS", None)
+            print(f"[PASS] {rel} -> {artifact}")
+        else:
+            tail = "\n".join(log.strip().splitlines()[-8:])
+            results[rel] = ("FAIL", rc)
+            print(f"[FAIL] {rel} ({rc}; log={out_dir}/build.log)\n{tail}")
+
+    total = len(results)
+    passed = sum(1 for s, _ in results.values() if s in ("PASS", "DRY"))
+    print("\n==================================================")
+    print(f"Overall Result: {passed}/{total} templates "
+          f"{'listed' if opts.dry_run else 'PASS'}")
+    print("==================================================")
+    return 0 if passed == total else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
