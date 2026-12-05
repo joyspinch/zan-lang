@@ -1,0 +1,284 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Sema;
+
+/// <summary>
+/// Transitive [NoAlloc] contract (E3100), rule-for-rule the Stage0 checker's:
+/// a [NoAlloc] method body may not allocate (`new` class/array, string concatenation
+/// or interpolation, escaping lambda, Console.*), may not call a non-[NoAlloc]
+/// user method, and may call a library (stdlib/package) method only when that
+/// method neither returns a heap value nor belongs to an allocating container.
+/// Overrides / implementations of [NoAlloc] methods must carry [NoAlloc] too.
+/// Runs after type checking over the recorded node symbols and types.
+/// </summary>
+public class NoAllocChecker {
+    private AstArena arena;
+    private SemaResult sema;
+    private StringInterner interner;
+    private DiagEngine diag;
+    private SourceMap sourceMap;
+    private HashSet<string> entryPaths;
+    private Dictionary<int, bool> libFileCache;
+    private HashSet<int> noEscapeLambdas;
+    private int consoleNameId;
+    private int curMethodSym;
+
+    private NoAllocChecker(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag,
+                           SourceMap sourceMap, List<string> entryFiles) {
+        this.arena = arena;
+        this.sema = sema;
+        this.interner = interner;
+        this.diag = diag;
+        this.sourceMap = sourceMap;
+        this.entryPaths = new HashSet<string>();
+        if (entryFiles != null) {
+            for (int i = 0; i < entryFiles.Count; i = i + 1) {
+                this.entryPaths.Add(NoAllocChecker.NormPath(entryFiles[i]));
+            }
+        }
+        this.libFileCache = new Dictionary<int, bool>();
+        this.noEscapeLambdas = new HashSet<int>();
+        this.consoleNameId = interner.Intern("Console");
+        this.curMethodSym = 0;
+    }
+
+    public static void Check(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag,
+                             SourceMap sourceMap, List<string> entryFiles) {
+        if (arena == null || sema == null || sema.Symbols == null || sema.Types == null || diag == null) {
+            return;
+        }
+        NoAllocChecker c = new NoAllocChecker(arena, sema, interner, diag, sourceMap, entryFiles);
+        c.Run();
+    }
+
+    private void Run() {
+        int count = this.sema.Symbols.SymbolCount();
+        for (int sid = 1; sid < count; sid = sid + 1) {
+            Symbol s = this.sema.Symbols.GetSymbol(sid);
+            if (s.Kind != SymbolKind.Method && s.Kind != SymbolKind.Ctor && s.Kind != SymbolKind.Dtor) { continue; }
+            if (s.AstNodeId < 0 || s.AstNodeId >= this.arena.NodeCount()) { continue; }
+            AstNode decl = this.arena.GetNode(s.AstNodeId);
+            bool isNoAlloc = (s.ExtraFlags & SymExtraFlags.NoAlloc()) != 0;
+            if (isNoAlloc) {
+                if (decl.B >= 0) {
+                    this.curMethodSym = sid;
+                    this.Visit(decl.B);
+                }
+            } else if (s.Kind == SymbolKind.Method && decl.Kind == AstKind.MethodDecl &&
+                       (s.ExtraFlags & SymExtraFlags.NoRuntime()) == 0) {
+                this.CheckOverrideContract(sid, s, decl);
+            }
+        }
+    }
+
+    // --- override / implementation contract ---------------------------------
+
+    private void CheckOverrideContract(int sid, Symbol s, AstNode decl) {
+        if (s.ParentSymId <= 0) { return; }
+        Symbol owner = this.sema.Symbols.GetSymbol(s.ParentSymId);
+        if (owner.Kind != SymbolKind.Class && owner.Kind != SymbolKind.Struct) { return; }
+        string name = this.interner.Get(s.NameId);
+        int baseSym = owner.BaseSymId;
+        int guard = 0;
+        while (baseSym > 0 && guard < 64) {
+            if (this.FindNoAllocMember(baseSym, s, true) > 0) {
+                this.diag.Error("E3100", "override '" + name + "' of [NoAlloc] method must also be marked [NoAlloc]", decl.Span);
+                break;
+            }
+            baseSym = this.sema.Symbols.GetSymbol(baseSym).BaseSymId;
+            guard = guard + 1;
+        }
+        int ifaceCount = this.sema.Symbols.GetInterfaceCount(s.ParentSymId);
+        for (int i = 0; i < ifaceCount; i = i + 1) {
+            int itype = this.sema.Symbols.GetInterface(s.ParentSymId, i);
+            int isym = itype > 0 ? this.sema.Types.GetType(itype).SymId : 0;
+            if (isym <= 0) { continue; }
+            if (this.FindNoAllocMember(isym, s, false) > 0) {
+                this.diag.Error("E3100", "implementation '" + name + "' of [NoAlloc] interface method must also be marked [NoAlloc]", decl.Span);
+                return;
+            }
+        }
+    }
+
+    private int FindNoAllocMember(int ownerSym, Symbol self, bool exactSignature) {
+        int n = this.sema.Symbols.GetMemberCount(ownerSym);
+        for (int i = 0; i < n; i = i + 1) {
+            int mid = this.sema.Symbols.GetMember(ownerSym, i);
+            Symbol m = this.sema.Symbols.GetSymbol(mid);
+            if (m.Kind != SymbolKind.Method || m.NameId != self.NameId) { continue; }
+            if ((m.ExtraFlags & SymExtraFlags.NoAlloc()) == 0) { continue; }
+            if (exactSignature) {
+                if (m.TypeId != self.TypeId) { continue; }
+            } else if (this.sema.Symbols.GetParamCount(mid) != this.sema.Symbols.GetParamCount(self.Id)) {
+                continue;
+            }
+            return mid;
+        }
+        return 0;
+    }
+
+    // --- body walk --------------------------------------------------------
+
+    private void Reject(string what, SourceSpan span) {
+        this.diag.Error("E3100", what + " is not allowed in a [NoAlloc] method", span);
+    }
+
+    private void Visit(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+        switch (n.Kind) {
+            case AstKind.MethodDecl:
+            case AstKind.ClassDecl:
+            case AstKind.StructDecl:
+                // Local functions are their own callables: calling one is checked at the call.
+                return;
+            case AstKind.Call:
+                this.CheckCallNode(nodeId, n);
+                break;
+            case AstKind.NewObj:
+                this.CheckNewObj(nodeId, n);
+                break;
+            case AstKind.NewArray:
+                this.Reject("heap array allocation (`new T[]`)", n.Span);
+                break;
+            case AstKind.InterpString:
+                this.Reject("string interpolation", n.Span);
+                break;
+            case AstKind.Binary:
+                if (n.Op == TokenKind.Plus && (this.IsStringNode(n.A) || this.IsStringNode(n.B))) {
+                    this.Reject("string concatenation", n.Span);
+                }
+                break;
+            case AstKind.LambdaExpr:
+                if (!this.noEscapeLambdas.Contains(nodeId)) {
+                    this.Reject("an escaping lambda closure", n.Span);
+                }
+                break;
+            default:
+                break;
+        }
+        this.Visit(n.A);
+        this.Visit(n.B);
+        this.Visit(n.C);
+        this.Visit(n.D);
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.Visit(this.arena.GetChild(nodeId, i));
+        }
+    }
+
+    private bool IsStringNode(int nodeId) {
+        if (nodeId < 0) { return false; }
+        int t = this.sema.GetNodeType(nodeId);
+        return t > 0 && this.sema.Types.GetType(t).Kind == TypeKind.String;
+    }
+
+    private void CheckNewObj(int nodeId, AstNode n) {
+        int t = this.sema.GetNodeType(nodeId);
+        if (t <= 0) { return; }
+        SemaType st = this.sema.Types.GetType(t);
+        if (st.Kind == TypeKind.Array) {
+            this.Reject("heap array allocation (`new T[]`)", n.Span);
+        } else if (st.Kind == TypeKind.Class || st.Kind == TypeKind.Object || st.Kind == TypeKind.String ||
+                   (st.Kind == TypeKind.GenericInst && this.SymIsClass(st.SymId))) {
+            this.Reject("heap object allocation (`new`)", n.Span);
+        }
+    }
+
+    private bool SymIsClass(int symId) {
+        return symId > 0 && this.sema.Symbols.GetSymbol(symId).Kind == SymbolKind.Class;
+    }
+
+    private void CheckCallNode(int nodeId, AstNode n) {
+        AstNode callee = n.A >= 0 ? this.arena.GetNode(n.A) : new AstNode(AstKind.ErrorNode, n.Span);
+        // Console.X(...) -- unless `Console` names a local/parameter.
+        if (callee.Kind == AstKind.MemberAccess && callee.A >= 0) {
+            AstNode obj = this.arena.GetNode(callee.A);
+            if (obj.Kind == AstKind.Ident && obj.NameId == this.consoleNameId && !this.IsLocalRef(callee.A)) {
+                this.diag.Error("E3100", "[NoAlloc] method cannot call Console." + this.interner.Get(callee.NameId), n.Span);
+            }
+        }
+        int called = this.ResolveCalledMethod(nodeId, n);
+        if (called <= 0) { return; }
+        Symbol cs = this.sema.Symbols.GetSymbol(called);
+        // Lambdas passed straight into a `noescape` parameter do not escape.
+        int pc = this.sema.Symbols.GetParamCount(called);
+        for (int i = 0; i < n.ListLen && i < pc; i = i + 1) {
+            int argId = this.arena.GetChild(nodeId, i);
+            AstNode arg = this.arena.GetNode(argId);
+            if (arg.Kind == AstKind.NamedArg && arg.A >= 0) { argId = arg.A; arg = this.arena.GetNode(argId); }
+            if (arg.Kind != AstKind.LambdaExpr) { continue; }
+            Symbol ps = this.sema.Symbols.GetSymbol(this.sema.Symbols.GetParam(called, i));
+            if ((ps.Flags & AstFlags.NoEscape()) != 0) { this.noEscapeLambdas.Add(argId); }
+        }
+        if (cs.AstNodeId < 0 || this.arena.GetNode(cs.AstNodeId).Kind != AstKind.MethodDecl) { return; }
+        if ((cs.ExtraFlags & (SymExtraFlags.NoAlloc() | SymExtraFlags.NoRuntime() | SymExtraFlags.IsIntrinsic() | SymExtraFlags.DllImport())) != 0) { return; }
+        if (cs.IntrinsicId > 0 || (cs.Flags & AstFlags.Extern()) != 0) { return; }
+        string name = this.interner.Get(cs.NameId);
+        if (!this.IsLibSymbol(cs)) {
+            this.diag.Error("E3100", "[NoAlloc] method cannot call non-[NoAlloc] method '" + name + "'", n.Span);
+            return;
+        }
+        bool allocRet = false;
+        SemaType ft = this.sema.Types.GetType(cs.TypeId);
+        if (ft.Kind == TypeKind.Func && ft.ElemTypeId > 0) {
+            SemaType rt = this.sema.Types.GetType(ft.ElemTypeId);
+            allocRet = rt.Kind == TypeKind.String || rt.Kind == TypeKind.Class || rt.Kind == TypeKind.Array ||
+                       rt.Kind == TypeKind.Object || rt.Kind == TypeKind.Task ||
+                       (rt.Kind == TypeKind.GenericInst && this.SymIsClass(rt.SymId));
+        }
+        bool allocOwner = false;
+        if (cs.ParentSymId > 0) {
+            string pn = this.interner.Get(this.sema.Symbols.GetSymbol(cs.ParentSymId).NameId);
+            allocOwner = pn == "List" || pn == "Dictionary" || pn == "HashSet" || pn == "StringBuilder" || pn == "Console";
+        }
+        if (allocRet || allocOwner) {
+            this.diag.Error("E3100", "[NoAlloc] method cannot call allocating stdlib method '" + name + "'", n.Span);
+        }
+    }
+
+    private int ResolveCalledMethod(int nodeId, AstNode n) {
+        int sym = this.sema.GetNodeSymbol(nodeId);
+        if (sym <= 0 && n.A >= 0) { sym = this.sema.GetNodeSymbol(n.A); }
+        if (sym <= 0) { return 0; }
+        Symbol s = this.sema.Symbols.GetSymbol(sym);
+        return s.Kind == SymbolKind.Method ? sym : 0;
+    }
+
+    private bool IsLocalRef(int identNodeId) {
+        int sym = this.sema.GetNodeSymbol(identNodeId);
+        if (sym <= 0) { return false; }
+        SymbolKind k = this.sema.Symbols.GetSymbol(sym).Kind;
+        return k == SymbolKind.Local || k == SymbolKind.Param;
+    }
+
+    // A library callable lives in a stdlib or package file that was not handed to the
+    // compiler as an input (Stage0: from_stdlib / from_package).
+    private bool IsLibSymbol(Symbol s) {
+        if (s.AstNodeId < 0) { return true; }
+        int fileId = this.arena.GetNode(s.AstNodeId).Span.FileId;
+        bool cached = false;
+        if (this.libFileCache.TryGetValue(fileId, out cached)) { return cached; }
+        bool isLib = false;
+        SourceFile sf = this.sourceMap != null ? this.sourceMap.GetFile(fileId) : null;
+        if (sf == null || sf.Path.StartsWith("<builtin") || sf.Path.StartsWith("<control-catalog") ||
+            sf.Path.EndsWith(".generated.zan")) {
+            isLib = true; // the built-in prelude (Stage0's stdlib) and package-generated units
+        } else {
+            string p = NoAllocChecker.NormPath(sf.Path);
+            if (!this.entryPaths.Contains(p)) {
+                isLib = p.Contains("/stdlib/") || p.Contains("/packages/");
+            }
+        }
+        this.libFileCache[fileId] = isLib;
+        return isLib;
+    }
+
+    private static string NormPath(string p) {
+        if (p == null) { return ""; }
+        return Path.GetFullPath(p).Replace("\\", "/");
+    }
+}

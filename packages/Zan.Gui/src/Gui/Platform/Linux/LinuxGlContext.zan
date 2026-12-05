@@ -1,6 +1,5 @@
 #if LINUX && !ANDROID && !OHOS
 using System;
-using Gui.Platform.X11;
 using System.Collections.Generic;
 using Gui.Platform.Abstractions;
 using Gui.Platform.Common;
@@ -15,7 +14,6 @@ internal class LinuxGlPresentSlot {
     public int Width;
     public int Height;
     public bool VsyncApplied;
-    public nint FbConfig;
 }
 
 internal class LinuxGlContext : IGlContextPlatform {
@@ -35,8 +33,6 @@ internal class LinuxGlContext : IGlContextPlatform {
     private const int GlxContextMinorVersionArb = 0x2092;
     private const int GlxContextProfileMaskArb = 0x9126;
     private const int GlxContextCoreProfileBitArb = 0x0001;
-    private const int GlxDepthSize = 12;
-    private const int GlxStencilSize = 13;
     private const long X11CwBorderPixel = 0x0008L;
     private const long X11CwEventMask = 0x0800L;
     private const long X11CwColormap = 0x2000L;
@@ -49,9 +45,6 @@ internal class LinuxGlContext : IGlContextPlatform {
     private nint glxFbConfig;
     private nint glxPbuffer;
     private bool canPresent;
-    private nint glxArgbFbConfig;
-    private bool argbProbed;
-    private int presentScreen;
 
     private nint fnGlxChooseFbConfig;
     private nint fnGlxCreatePbuffer;
@@ -80,8 +73,6 @@ internal class LinuxGlContext : IGlContextPlatform {
     private nint fnXMapWindow;
     private nint fnXResizeWindow;
     private nint fnXFlush;
-    private nint fnXGetWindowAttributes;
-    private nint fnGlxGetFbConfigAttrib;
 
     private List<LinuxGlPresentSlot> presentSlots = new List<LinuxGlPresentSlot>();
 
@@ -111,8 +102,6 @@ internal class LinuxGlContext : IGlContextPlatform {
         this.fnXMapWindow = Interop.Symbol(this.x11Lib, "XMapWindow");
         this.fnXResizeWindow = Interop.Symbol(this.x11Lib, "XResizeWindow");
         this.fnXFlush = Interop.Symbol(this.x11Lib, "XFlush");
-        this.fnXGetWindowAttributes = Interop.Symbol(this.x11Lib, "XGetWindowAttributes");
-        this.fnGlxGetFbConfigAttrib = GlLoader.GetProcAddress("glXGetFBConfigAttrib");
 
         this.fnGlxChooseFbConfig = GlLoader.GetProcAddress("glXChooseFBConfig");
         this.fnGlxCreatePbuffer = GlLoader.GetProcAddress("glXCreatePbuffer");
@@ -142,9 +131,6 @@ internal class LinuxGlContext : IGlContextPlatform {
         int screen = this.fnXDefaultScreen != (nint)0
             ? NativeMemory.Invoke<int>(this.fnXDefaultScreen, this.x11Display)
             : 0;
-        this.presentScreen = screen;
-        this.argbProbed = false;
-        this.glxArgbFbConfig = (nint)0;
         // glXGetProcAddress 对未实现的 GLX 扩展也会返回桩函数；以扩展串为准，避免调用不支持的入口触发 X 错误。
         this.hasSwapControlExt = false;
         this.hasSwapControlMesa = false;
@@ -260,66 +246,9 @@ internal class LinuxGlContext : IGlContextPlatform {
         this.x11Display = (nint)0;
         this.glxPbuffer = (nint)0;
         this.glxFbConfig = (nint)0;
-        this.glxArgbFbConfig = (nint)0;
-        this.argbProbed = false;
         this.platformRc = (nint)0;
         this.platformCurDc = (nint)0;
         this.canPresent = false;
-    }
-
-    // XGetWindowAttributes.depth 在偏移 20（x,y,width,height,border_width 之后）；查不到当 0。
-    private int HostDepth(nint xwin) {
-        if (xwin == (nint)0 || this.fnXGetWindowAttributes == (nint)0) { return 0; }
-        nint attrs = NativeMemory.Alloc(160);
-        if (attrs == (nint)0) { return 0; }
-        try {
-            NativeMemory.Fill(attrs, 0, 160);
-            if (NativeMemory.Invoke<int>(this.fnXGetWindowAttributes, this.x11Display, xwin, attrs) == 0) { return 0; }
-            return Marshal.ReadInt32(attrs, 20);
-        } finally {
-            NativeMemory.Free(attrs);
-        }
-    }
-
-    private int FbConfigAttrib(nint cfg, int attr) {
-        if (this.fnGlxGetFbConfigAttrib == (nint)0) { return -1; }
-        int value = -1;
-        if (NativeMemory.Invoke<int>(this.fnGlxGetFbConfigAttrib, this.x11Display, cfg, attr, ref value) != 0) { return -1; }
-        return value;
-    }
-
-    // 32 位 visual 的窗口 FBConfig；深度/模板缓冲与上下文主配置一致，保证 GLX 意义上的兼容
-    // （同一上下文可绑定到它的 drawable）。挑不到返回 0，宿主退回默认配置（不透明呈现）。
-    private nint ArgbFbConfig() {
-        if (this.argbProbed) { return this.glxArgbFbConfig; }
-        this.argbProbed = true;
-        int[] attribs = new int[] {
-            GlxRenderType, GlxRgbaBit,
-            GlxDrawableType, GlxWindowBit,
-            GlxRedSize, 8, GlxGreenSize, 8, GlxBlueSize, 8, GlxAlphaSize, 8,
-            GlxDoubleBuffer, 1,
-            0
-        };
-        int count = 0;
-        nint cfgs = NativeMemory.Invoke<nint>(this.fnGlxChooseFbConfig, this.x11Display, this.presentScreen, (nint)attribs, ref count);
-        if (cfgs == (nint)0 || count <= 0) { return (nint)0; }
-        int wantDepth = this.FbConfigAttrib(this.glxFbConfig, GlxDepthSize);
-        int wantStencil = this.FbConfigAttrib(this.glxFbConfig, GlxStencilSize);
-        int[] depths = new int[count];
-        int ptrSz = Marshal.SizeOf<nint>();
-        for (int i = 0; i < count; i = i + 1) {
-            nint cfg = Marshal.ReadIntPtr(cfgs, i * ptrSz);
-            depths[i] = -1;
-            if (this.FbConfigAttrib(cfg, GlxDepthSize) != wantDepth || this.FbConfigAttrib(cfg, GlxStencilSize) != wantStencil) { continue; }
-            nint vi = NativeMemory.Invoke<nint>(this.fnGlxGetVisualFromFbConfig, this.x11Display, cfg);
-            if (vi == (nint)0) { continue; }
-            depths[i] = Marshal.ReadInt32(vi, ptrSz == 8 ? 20 : 12);
-            if (this.fnXFree != (nint)0) { NativeMemory.Invoke<int>(this.fnXFree, vi); }
-        }
-        int pick = X11Visual.PickArgbConfig(depths, count);
-        if (pick >= 0) { this.glxArgbFbConfig = Marshal.ReadIntPtr(cfgs, pick * ptrSz); }
-        if (this.fnXFree != (nint)0) { NativeMemory.Invoke<int>(this.fnXFree, cfgs); }
-        return this.glxArgbFbConfig;
     }
 
     private LinuxGlPresentSlot FindPresentSlot(nint hostWindow) {
@@ -338,16 +267,8 @@ internal class LinuxGlContext : IGlContextPlatform {
         }
         LinuxGlPresentSlot slot = this.FindPresentSlot(hostWindow);
         if (slot == null) {
-            // 宿主句柄可能已被 ARGB 重建（LinuxPlatform.Alpha）：子窗口挂到当前 X 窗口下，
-            // 32 位宿主配 32 位 visual 的 FBConfig，透明像素才能穿过子窗口交给合成器。
-            nint hostX = LinuxPlatform.XWindowOf(hostWindow);
-            nint fbConfig = this.glxFbConfig;
-            if (this.HostDepth(hostX) == X11Visual.ArgbDepth) {
-                nint argbCfg = this.ArgbFbConfig();
-                if (argbCfg != (nint)0) { fbConfig = argbCfg; }
-            }
             nint vi = NativeMemory.Invoke<nint>(
-                this.fnGlxGetVisualFromFbConfig, this.x11Display, fbConfig
+                this.fnGlxGetVisualFromFbConfig, this.x11Display, this.glxFbConfig
             );
             if (vi == (nint)0) { return false; }
             nint visual = Marshal.ReadIntPtr(vi, 0);
@@ -358,7 +279,7 @@ internal class LinuxGlContext : IGlContextPlatform {
             if (visual == (nint)0) { return false; }
 
             nint cmap = NativeMemory.Invoke<nint>(
-                this.fnXCreateColormap, this.x11Display, hostX, visual, 0
+                this.fnXCreateColormap, this.x11Display, hostWindow, visual, 0
             );
             nint swa = NativeMemory.Alloc(112);
             if (swa == (nint)0) {
@@ -375,7 +296,7 @@ internal class LinuxGlContext : IGlContextPlatform {
                 long valueMask = X11CwColormap | X11CwBorderPixel | X11CwEventMask;
                 child = NativeMemory.Invoke<nint>(
                     this.fnXCreateWindow,
-                    this.x11Display, hostX, 0, 0, (uint)width, (uint)height, 0U, depth,
+                    this.x11Display, hostWindow, 0, 0, (uint)width, (uint)height, 0U, depth,
                     1U, visual, valueMask, swa
                 );
             } finally {
@@ -388,7 +309,7 @@ internal class LinuxGlContext : IGlContextPlatform {
                 return false;
             }
             nint glxWin = NativeMemory.Invoke<nint>(
-                this.fnGlxCreateWindow, this.x11Display, fbConfig, child, (nint)0
+                this.fnGlxCreateWindow, this.x11Display, this.glxFbConfig, child, (nint)0
             );
             if (glxWin == (nint)0) {
                 if (this.fnXDestroyWindow != (nint)0) {
@@ -410,7 +331,6 @@ internal class LinuxGlContext : IGlContextPlatform {
             slot.ChildWindow = child;
             slot.Colormap = cmap;
             slot.GlxWindow = glxWin;
-            slot.FbConfig = fbConfig;
             slot.Width = width;
             slot.Height = height;
             this.presentSlots.Add(slot);

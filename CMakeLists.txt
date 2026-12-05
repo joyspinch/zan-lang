@@ -3894,6 +3894,39 @@ add_test(NAME case_zanc2_dllimport_main_entry
     -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
 set_tests_properties(case_zanc2_dllimport_main_entry PROPERTIES TIMEOUT 300)
 
+# [NoAlloc] (E3100): zanc2 enforces the same transitive contract as Stage0 -- identical
+# messages on identical lines (negative), and the [NoAlloc] conformance programs still
+# build and run under zanc2 (positive).
+add_test(NAME case_zanc2_noalloc_diag_parity
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/noalloc_violations.zan
+    -DOUT_DIR=${CMAKE_BINARY_DIR}/cases
+    -DEXPECT_COUNT=9
+    -P ${CMAKE_SOURCE_DIR}/tests/run_noalloc_diag_parity.cmake)
+set_tests_properties(case_zanc2_noalloc_diag_parity PROPERTIES TIMEOUT 300)
+add_test(NAME case_zanc2_noalloc_library_calls
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC_ARGS=--auto-stdlib
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/noalloc_library_calls.zan
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/noalloc_library_calls${_exe_ext}
+    "-DEXPECT_REGEX=allocating stdlib method 'Add'(.|\n)*allocating stdlib method 'ToString'"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
+set_tests_properties(case_zanc2_noalloc_library_calls PROPERTIES TIMEOUT 300)
+foreach(_na noalloc_transitive noalloc_guard)
+  add_test(NAME case_zanc2_${_na}
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+      -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+      -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/${_na}.zan
+      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/${_na}.out
+      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/zanc2_${_na}${_exe_ext}
+      -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+  set_tests_properties(case_zanc2_${_na} PROPERTIES TIMEOUT 300)
+endforeach()
+
 # iOS UIKit host handoff: with zan_ios_host_main exported (Gui.Platform.Ios), the iOS main
 # calls the host with the user-main thunk; other targets keep the direct Main call.
 add_test(NAME case_ios_host_entry
