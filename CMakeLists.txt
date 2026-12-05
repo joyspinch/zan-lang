@@ -7053,6 +7053,22 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
   set_tests_properties(case_gui_x11_input_decode PROPERTIES TIMEOUT 180 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
+  # macOS 原生剪贴板（NSPasteboard 经 ObjC 运行时）文本往返；会读写真实系统剪贴板（用例自行保存/恢复），仅 macOS 主机。
+  if(APPLE)
+    add_test(NAME case_gui_mac_clipboard_roundtrip
+      COMMAND ${CMAKE_COMMAND}
+        -DZANC=$<TARGET_FILE:zanc>
+        -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/mac_clipboard_roundtrip_test.zan
+        -DSTDLIB_STAMP=${_stdlib_stamp}
+        "-DZANC_ARGS=--auto-stdlib;--package-project;${CMAKE_SOURCE_DIR};--subsystem;console"
+        -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/mac_clipboard_roundtrip_test.out
+        -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_gui_mac_clipboard_roundtrip${_exe_ext}
+        -DWORKDIR=${CMAKE_SOURCE_DIR}
+      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+    set_tests_properties(case_gui_mac_clipboard_roundtrip PROPERTIES TIMEOUT 180 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+      RUN_SERIAL TRUE)
+  endif()
+
   # Zan.Gui 常用控件（3f7ec50fd 拆包时误删后恢复）：控件单测，基准在 tests/conformance/gui_<name>.out。
   foreach(_widget_case carousel childwindow_budget colorpicker countdown dynamictags formgroup
       numberanimation rate steps timeline transfer watermark)
