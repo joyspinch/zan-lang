@@ -61,12 +61,13 @@ RT_SYNC = ["src/runtime_c/rt_sync.c", "src/runtime_c/rt_sync.h",
 RT_FILE = ["src/runtime_c/rt_file.c"] + _implementation_sources("src/runtime_c/file")
 RT_DECIMAL = ["src/runtime_c/rt_decimal.c", "src/runtime_c/rt_decimal.h"]
 RT_TIMER = ["src/runtime_c/rt_timer.c", "src/runtime_c/rt_timer.h",
-            "src/runtime_c/rt_crash.h", "src/runtime_c/rt_oom.h",
+            "src/runtime_c/rt_co.h", "src/runtime_c/rt_crash.h", "src/runtime_c/rt_oom.h",
             "src/runtime_c/rt_siphash.h", "src/common_c/host_oom.h",
             "src/common_c/zan_abi.h"] + _implementation_sources("src/runtime_c/timer")
 RT_CRASH = ["src/runtime_c/rt_crash.c", "src/runtime_c/rt_crash.h"] + \
     _implementation_sources("src/runtime_c/crash")
-RT_CRYPTO = ["src/accel_c/zan_hw_accel.c", "src/accel_c/zan_hw_accel.h"] + \
+RT_CRYPTO = ["src/accel_c/zan_hw_accel.c", "src/accel_c/zan_hw_accel.h",
+             "src/common_c/zan_abi.h"] + \
     _implementation_sources("src/accel_c/hw")
 RT_WASM = ["src/runtime_c/rt_wasm.c", "src/runtime_c/rt_co.h"]
 RT_MEM = ["src/runtime_c/rt_mem.c"]
