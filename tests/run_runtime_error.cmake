@@ -27,7 +27,9 @@ endif()
 # Runtime-error cases pin the historical fail-fast contract. Production keeps
 # the fail-soft default, so opt this harness into hard mode explicitly —
 # except STRICT mode, which must fail fast with no env var at all.
-if(NOT STRICT)
+if(STRICT)
+  unset(ENV{ZAN_RT_HARD})
+else()
   set(ENV{ZAN_RT_HARD} "1")
 endif()
 if(NOT EXPECT_EXIT)
