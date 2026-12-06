@@ -17,6 +17,7 @@ const DEVICE_PATH = '/dev/zan-gui';
 const HEADER = 32;
 const OP = { HELLO: 1, PRESENT_RECT: 2, PRESENT_COMMIT: 3, REQUEST_FRAME: 4, SET_TITLE: 5, CLIPBOARD_SET: 6,
   SET_CURSOR: 7, CURSOR_VISIBLE: 8, POINTER_LOCK: 9, IME_OPEN: 10, IME_CARET: 11, WINDOW_SIZE: 12, CLOSE: 13 };
+OP.FILE_DIALOG = 20; OP.FILE_IMPORT = 21; // Gui.Dialogs (WasmFileDialog)
 const OP_NAMES = Object.fromEntries(Object.entries(OP).map(([k, v]) => [v, k.toLowerCase()]));
 // Shared ring layout (Int32 slots): [0] wake sequence, [1] tail (write), [2] head (read), [3] capacity.
 const RING_DATA = 64;
@@ -35,7 +36,7 @@ class MemFs {
     this.root = makeDir();
     this.ino = new WeakMap();
     this.nextIno = 1;
-    for (const d of ['/home', '/tmp', '/fonts', '/assets']) this.mkdirp(d);
+    for (const d of ['/home', '/tmp', '/fonts', '/assets', '/downloads', '/picked']) this.mkdirp(d);
     for (const [p, data] of Object.entries(files || {})) {
       const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
       const { parent, name } = this.parentOf(p, true);
@@ -148,7 +149,12 @@ export class ZanGuiWorkerRuntime {
       proc_exit(code) { throw new ExitSignal(code); },
       fd_write(fd, iovs, iovsLen, outPtr) { return self.fdWrite(fd, iovs, iovsLen, outPtr); },
       fd_read(fd, iovs, iovsLen, outPtr) { return self.fdRead(fd, iovs, iovsLen, outPtr); },
-      fd_close(fd) { if (fd <= 4 || ZanAudioDevice.owns(self, fd)) return ERRNO.SUCCESS; return self.fds.delete(fd) ? ERRNO.SUCCESS : ERRNO.BADF; },
+      fd_close(fd) {
+        if (fd <= 4 || ZanAudioDevice.owns(self, fd)) return ERRNO.SUCCESS;
+        const f = self.fds.get(fd);
+        if (f && f.kind === 'file' && f.path && f.path.startsWith('/downloads/')) self.offerDownload(f);
+        return self.fds.delete(fd) ? ERRNO.SUCCESS : ERRNO.BADF;
+      },
       fd_seek(fd, offset, whence, outPtr) { return self.fdSeek(fd, offset, whence, outPtr); },
       fd_tell(fd, outPtr) { return self.fdSeek(fd, 0n, 1, outPtr); },
       fd_sync() { return ERRNO.SUCCESS; },
@@ -281,6 +287,7 @@ export class ZanGuiWorkerRuntime {
       this.resizeFile(f.node, Math.max(f.node.size, f.pos + total));
       for (const p of parts) { f.node.data.set(this.bytes(p.ptr, p.len), f.pos); f.pos += p.len; }
       f.node.mtime = Date.now();
+      f.dirty = true;
     } else {
       return ERRNO.ISDIR;
     }
@@ -386,7 +393,7 @@ export class ZanGuiWorkerRuntime {
       this.fds.set(fd, { kind: 'dir', path: p });
     } else {
       if (oflags & 8) this.resizeFile(node, 0);
-      this.fds.set(fd, { kind: 'file', node, pos: 0, append: (fdflags & 1) !== 0 });
+      this.fds.set(fd, { kind: 'file', node, pos: 0, append: (fdflags & 1) !== 0, path: p, wrote: (oflags & 9) !== 0 });
     }
     this.view().setUint32(outFdPtr, fd, true);
     return ERRNO.SUCCESS;
@@ -465,8 +472,37 @@ export class ZanGuiWorkerRuntime {
       this.post({ t: 'present', width: a, height: b, rects }, rects.map((r) => r.pixels.buffer));
       return;
     }
+    if (op === OP.FILE_IMPORT) { this.importPicked(payload, a >>> 0); return; }
     const text = payload && payload.length ? this.decoder.decode(payload.slice()) : '';
     this.post({ t: 'op', op: OP_NAMES[op] || String(op), a, b, c, d, e, f, text });
+  }
+
+  // Gui.Dialogs: the page picked files and handed blob: URLs; copy one into MemFs synchronously
+  // (sync XHR is allowed in dedicated workers). Payload = url \n path; result cell = 1 ok / 0 failed.
+  importPicked(payload, cell) {
+    let ok = 0;
+    try {
+      const [url, path] = this.decoder.decode(payload.slice()).split('\n');
+      if (typeof XMLHttpRequest !== 'undefined' && url && path) {
+        const x = new XMLHttpRequest();
+        x.open('GET', url, false);
+        x.responseType = 'arraybuffer';
+        x.send();
+        if ((x.status === 200 || x.status === 0) && x.response) {
+          const { parent, name } = this.fs.parentOf(path, true);
+          parent.children.set(name, makeFile(new Uint8Array(x.response)));
+          ok = 1;
+        }
+      }
+    } catch (e) { ok = 0; }
+    if (cell) this.view().setInt32(cell, ok, true);
+  }
+
+  // Gui.Dialogs: files written under /downloads/ (FileDialog.SaveFile on the web) become browser downloads on close.
+  offerDownload(f) {
+    if (!f.wrote && !f.dirty) return;
+    const bytes = f.node.data.slice(0, f.node.size);
+    this.post({ t: 'download', name: f.path.split('/').pop(), bytes }, [bytes.buffer]);
   }
 
   // ---- GUI device: records (host -> program) ----

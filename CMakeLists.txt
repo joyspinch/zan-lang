@@ -7646,6 +7646,19 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
   set_tests_properties(case_gui_x11_frame_clock PROPERTIES TIMEOUT 180 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
+  # 原生文件对话框（Gui.Dialogs）的纯文本部分：筛选器 / zenity·kdialog 参数 / file:// URI / 门户请求路径与 glob；任意宿主可跑。
+  add_test(NAME case_gui_file_dialog_text
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC=$<TARGET_FILE:zanc>
+      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/file_dialog_text_test.zan
+      -DSTDLIB_STAMP=${_stdlib_stamp}
+      "-DZANC_ARGS=--auto-stdlib;--package-project;${CMAKE_SOURCE_DIR};--subsystem;console"
+      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/file_dialog_text_test.out
+      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_gui_file_dialog_text${_exe_ext}
+      -DWORKDIR=${CMAKE_SOURCE_DIR}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+  set_tests_properties(case_gui_file_dialog_text PROPERTIES TIMEOUT 180 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
   # Windows DwmFlush vsync 健康状态机（故障退避重试，不再永久关 vsync）；纯逻辑，任意宿主可跑。
   add_test(NAME case_gui_win32_vsync_health
     COMMAND ${CMAKE_COMMAND}

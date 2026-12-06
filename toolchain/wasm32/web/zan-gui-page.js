@@ -28,7 +28,7 @@ export function capRecordPayload(payload) {
   return payload.subarray(0, cut);
 }
 const REC = { FRAME: 1001, DPI: 1002, FOCUS: 1003, VISIBILITY: 1004, CLIPBOARD: 1005, COMPOSITION: 1006,
-  MOUSE_DELTA: 1007, POINTER_LOCK: 1008, SAFE_AREA: 1009, THEME: 1010, TEXT: 1011 };
+  MOUSE_DELTA: 1007, POINTER_LOCK: 1008, SAFE_AREA: 1009, THEME: 1010, TEXT: 1011, FILE_DIALOG: 1020 };
 const EV = { MOVE: 1, DOWN: 2, UP: 3, KEY_DOWN: 4, KEY_UP: 5, CHAR: 6, RESIZE: 7, CLOSE: 8, BLUR: 9, WHEEL: 13, LAYOUT: 14 };
 const POINTER_OUTSIDE = -10000;
 const CURSORS = ['default', 'pointer', 'text', 'ew-resize', 'ns-resize', 'crosshair', 'grabbing', 'grab', 'not-allowed'];
@@ -207,6 +207,7 @@ export class ZanGuiHost {
     else if (msg.t === 'op') this.handleOp(msg);
     else if (msg.t === 'stdout' || msg.t === 'stderr') this.log(msg.t, msg.text);
     else if (msg.t === 'audio') this.audioMessage(msg); // zan-audio
+    else if (msg.t === 'download') this.download(msg); // Gui.Dialogs
     else if (msg.t === 'exit') {
       this.exited = true;
       if (msg.error) this.log('stderr', msg.error);
@@ -226,6 +227,53 @@ export class ZanGuiHost {
     if (this.onPresent) this.onPresent(msg);
   }
 
+  // Gui.Dialogs (WasmFileDialog): a=0 open / 2 folder, b=1 multiple, text=accept list. Reply REC.FILE_DIALOG,
+  // code 0 ok / 1 cancel / 2 error, payload lines "relative name\tblob URL" the worker then imports.
+  // input.click() needs the user activation of the click that opened the dialog (still live: the op
+  // arrives a few ms later); browsers that drop it report cancel.
+  fileDialog(m) {
+    if (typeof document === 'undefined') { this.push(REC.FILE_DIALOG, 0, 0, 0, 2, 0, 0, 'no document'); return; }
+    for (const u of this.pickedUrls || []) URL.revokeObjectURL(u);
+    this.pickedUrls = [];
+    const input = document.createElement('input');
+    input.type = 'file';
+    if (m.a === 2) input.webkitdirectory = true;
+    else { input.multiple = m.b === 1; if (m.text) input.accept = m.text; }
+    input.style.display = 'none';
+    let done = false;
+    const finish = (code, text) => {
+      if (done) return;
+      done = true;
+      input.remove();
+      this.push(REC.FILE_DIALOG, 0, 0, 0, code, 0, 0, text);
+    };
+    input.addEventListener('change', () => {
+      const lines = [];
+      for (const f of Array.from(input.files || [])) {
+        const u = URL.createObjectURL(f);
+        this.pickedUrls.push(u);
+        lines.push((f.webkitRelativePath || f.name).replace(/[\t\n]/g, '_') + '\t' + u);
+      }
+      finish(lines.length ? 0 : 1, lines.join('\n'));
+    });
+    input.addEventListener('cancel', () => finish(1, ''));
+    document.body.appendChild(input);
+    try { input.click(); } catch (e) { finish(2, String(e)); }
+  }
+
+  // Gui.Dialogs: SaveFile on the web writes under /downloads/; the closed file becomes a download.
+  download(msg) {
+    if (typeof document === 'undefined' || typeof Blob === 'undefined') return;
+    const url = URL.createObjectURL(new Blob([msg.bytes]));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = msg.name || 'download';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  }
+
   handleOp(m) {
     switch (m.op) {
       case 'request_frame': this.requestFrame(); break;
@@ -241,6 +289,7 @@ export class ZanGuiHost {
         else if (!m.a && typeof document !== 'undefined' && document.exitPointerLock) document.exitPointerLock();
         break;
       case 'ime_open': if (this.ime) { if (m.a) this.ime.focus({ preventScroll: true }); else this.ime.blur(); } break;
+      case 'file_dialog': this.fileDialog(m); break;
       case 'ime_caret':
         if (this.ime) { this.ime.style.left = (m.a / this.dpr) + 'px'; this.ime.style.top = (m.b / this.dpr) + 'px'; }
         break;
