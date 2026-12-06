@@ -5535,6 +5535,20 @@ if(ZAN_NODE_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/toolchain/wasm32/libc.a"
       -DOUT_WASM=${CMAKE_BINARY_DIR}/cases/case_zanc2_wasm32_gui_present_smoke.wasm
       -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_wasm_case.cmake)
   set_tests_properties(case_zanc2_wasm32_gui_present_smoke PROPERTIES TIMEOUT 600)
+  # WebGL2 backend (Gui.Platform.Wasm.WebGl*: GL command stream over /dev/zan-gui -> the worker's
+  # ZanWebGl on an OffscreenCanvas) against a WebGL2 mock: GPU present path, batch boundaries per
+  # frame, CPU fallback without webgl2 and with ?webgl=0. Real pixels need a browser.
+  add_test(NAME case_zanc2_wasm32_gui_webgl_smoke
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+      -DNODE=${ZAN_NODE_EXECUTABLE}
+      -DSRC=${CMAKE_SOURCE_DIR}/tests/wasm32/gui_present_smoke.zan
+      -DSRC2=${CMAKE_SOURCE_DIR}/tests/wasm32/gui_webgl_scene.zan
+      -DRUNNER=${CMAKE_SOURCE_DIR}/tests/wasm32/gui_webgl_smoke.mjs
+      -DOUT_WASM=${CMAKE_BINARY_DIR}/cases/case_zanc2_wasm32_gui_webgl_smoke.wasm
+      -DOUT_WASM2=${CMAKE_BINARY_DIR}/cases/case_zanc2_wasm32_gui_webgl_smoke_scene.wasm
+      -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_wasm_case.cmake)
+  set_tests_properties(case_zanc2_wasm32_gui_webgl_smoke PROPERTIES TIMEOUT 900)
   # wasm32 delegate ABI: function pointers are table indices (odd or even), closures are tagged
   # with bit31 -- static method groups, NativeMemory.FunctionPointer casts, closures, equality.
   add_test(NAME case_zanc2_wasm32_delegate_fnptr

@@ -204,6 +204,7 @@ export class ZanGuiHost {
 
   handleMessage(msg) {
     if (msg.t === 'present') this.present(msg);
+    else if (msg.t === 'present_bitmap') this.presentBitmap(msg); // zan-webgl
     else if (msg.t === 'op') this.handleOp(msg);
     else if (msg.t === 'stdout' || msg.t === 'stderr') this.log(msg.t, msg.text);
     else if (msg.t === 'audio') this.audioMessage(msg); // zan-audio
@@ -225,6 +226,18 @@ export class ZanGuiHost {
       this.ctx.putImageData(img, r.x, r.y);
     }
     if (this.onPresent) this.onPresent(msg);
+  }
+
+  // zan-webgl: the worker rendered with WebGL2 and transferred the frame; one GPU drawImage.
+  presentBitmap(msg) {
+    if (this.canvas.width !== msg.width || this.canvas.height !== msg.height) {
+      this.canvas.width = msg.width;
+      this.canvas.height = msg.height;
+    }
+    this.gpu = true;
+    this.ctx.drawImage(msg.bitmap, 0, 0);
+    if (typeof msg.bitmap.close === 'function') msg.bitmap.close();
+    if (this.onPresent) this.onPresent(Object.assign({ rects: [], gpu: true }, msg));
   }
 
   // Gui.Dialogs (WasmFileDialog): a=0 open / 2 folder, b=1 multiple, text=accept list. Reply REC.FILE_DIALOG,
@@ -470,6 +483,7 @@ export class ZanGuiHost {
     this.push(EV.LAYOUT);
     this.refresh.start(); // startup sampling window (no-op restart if the size seed already began one)
     const msg = { t: 'start', args: opts.args || ['app.wasm'], env: opts.env || {}, files: opts.files || {}, fonts: (opts.fonts || []).map((u) => String(new URL(u, typeof location !== 'undefined' ? location.href : undefined))) };
+    msg.webgl = opts.webgl !== false; // zan-webgl: false forces the CPU backend (putImageData)
     if (wasm instanceof WebAssembly.Module) msg.module = wasm; else msg.wasm = wasm;
     if (this.shared) msg.ring = this.ringBuf;
     else {

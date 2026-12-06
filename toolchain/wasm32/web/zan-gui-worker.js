@@ -16,7 +16,8 @@ const FILETYPE = { UNKNOWN: 0, CHAR: 2, DIR: 3, FILE: 4 };
 const DEVICE_PATH = '/dev/zan-gui';
 const HEADER = 32;
 const OP = { HELLO: 1, PRESENT_RECT: 2, PRESENT_COMMIT: 3, REQUEST_FRAME: 4, SET_TITLE: 5, CLIPBOARD_SET: 6,
-  SET_CURSOR: 7, CURSOR_VISIBLE: 8, POINTER_LOCK: 9, IME_OPEN: 10, IME_CARET: 11, WINDOW_SIZE: 12, CLOSE: 13 };
+  SET_CURSOR: 7, CURSOR_VISIBLE: 8, POINTER_LOCK: 9, IME_OPEN: 10, IME_CARET: 11, WINDOW_SIZE: 12, CLOSE: 13,
+  GL_INIT: 14, GL_BATCH: 15, GL_DESTROY: 16 };
 OP.FILE_DIALOG = 20; OP.FILE_IMPORT = 21; // Gui.Dialogs (WasmFileDialog)
 const OP_NAMES = Object.fromEntries(Object.entries(OP).map(([k, v]) => [v, k.toLowerCase()]));
 // Shared ring layout (Int32 slots): [0] wake sequence, [1] tail (write), [2] head (read), [3] capacity.
@@ -113,6 +114,9 @@ export class ZanGuiWorkerRuntime {
     this.fds.set(4, { kind: 'device', preopen: DEVICE_PATH });
     this.nextFd = ZanAudioDevice.install(this, 5); // zan-audio: claims fd 5 when SharedArrayBuffer exists
     this.pendingRects = [];
+    this.webglAllowed = opts.webgl !== false;     // zan-webgl: page may force the CPU backend
+    this.webglCanvas = opts.webglCanvas || null;  // zan-webgl: test hook (w, h) => OffscreenCanvas-like
+    this.webgl = null;
     this.decoder = new TextDecoder();
     this.encoder = new TextEncoder();
   }
@@ -460,6 +464,21 @@ export class ZanGuiWorkerRuntime {
     for (let i = 0; i < 8; i++) h.push(head.getInt32(i * 4, true));
     const [op, a, b, c, d, e, f, payloadLen] = h;
     if (payload && payload.length > payloadLen) payload = payload.subarray(0, payloadLen);
+    if (op === OP.GL_BATCH) {                     // zan-webgl
+      if (this.webgl && payload) this.webgl.execute(payload, a >>> 0);
+      return;
+    }
+    if (op === OP.GL_INIT) {
+      if (!this.webgl && this.webglAllowed && b === 1) this.webgl = ZanWebGl.create(this, this.webglCanvas);
+      const dv = this.view();
+      dv.setInt32(a >>> 0, this.webgl ? 1 : 0, true);
+      dv.setInt32((a >>> 0) + 4, this.webgl ? this.webgl.maxTexture : 0, true);
+      return;
+    }
+    if (op === OP.GL_DESTROY) {
+      if (this.webgl) { this.webgl.destroy(); this.webgl = null; }
+      return;
+    }
     if (op === OP.PRESENT_RECT) {
       const pixels = new Uint8ClampedArray(payload.length);
       pixels.set(payload);
@@ -763,6 +782,576 @@ export class ZanAudioDevice {
 }
 // ==== end zan-audio ===========================================================================
 
+// ==== zan-webgl: WebGL2 command stream (GPU backend for 2D GUI + 3D) ===========================
+// The other half of packages/Zan.Gui/src/Gui/Platform/Wasm/WebGlBridge.zan / WebGlProcs.zan —
+// keep GL_OP and the argument layouts in sync. The program's GL entry points encode each call as
+// int32 words [op | argc << 8, args...] into a command buffer in linear memory and hand it over
+// with fd_write on /dev/zan-gui (OP.GL_BATCH, a = result cell). Commands that read or write the
+// program's memory (uploads, read-backs, queries) are flushed at once and run synchronously here;
+// object names are allocated by the program and passed inline. The context lives on this
+// worker's own OffscreenCanvas; a present blits to its default framebuffer and the frame goes to
+// the page as a transferred ImageBitmap (no CPU read-back, no putImageData copy).
+// WebGL2 lacks texture swizzles and BGRA uploads; both are emulated (R/B swapped on upload), and
+// a texture bound to an active sampler unit while attached to the draw framebuffer is unbound
+// for that draw (WebGL rejects such feedback loops outright; desktop/ES drivers tolerate them).
+
+const GL_OP = {
+  ENABLE: 1, DISABLE: 2, BLEND_FUNC: 3, BLEND_FUNC_SEPARATE: 4, BLEND_EQUATION: 5, VIEWPORT: 6, SCISSOR: 7,
+  CLEAR_COLOR: 8, CLEAR: 9, PIXEL_STOREI: 10, FLUSH: 11, FINISH: 12, GET_ERROR: 13, GET_STRING: 14,
+  GET_INTEGERV: 15, DRAW_ARRAYS: 16, DRAW_ARRAYS_INSTANCED: 17, DRAW_ELEMENTS: 18, DRAW_ELEMENTS_INSTANCED: 19,
+  DEPTH_FUNC: 20, DEPTH_MASK: 21, COLOR_MASK: 22, CULL_FACE: 23, FRONT_FACE: 24, POLYGON_OFFSET: 25,
+  STENCIL_FUNC: 26, STENCIL_OP: 27, STENCIL_MASK: 28, CLEAR_STENCIL: 29, READ_PIXELS: 30,
+  CREATE_SHADER: 31, SHADER_SOURCE: 32, COMPILE_SHADER: 33, GET_SHADERIV: 34, GET_SHADER_INFO_LOG: 35,
+  DELETE_SHADER: 36, CREATE_PROGRAM: 37, ATTACH_SHADER: 38, LINK_PROGRAM: 39, GET_PROGRAMIV: 40,
+  GET_PROGRAM_INFO_LOG: 41, USE_PROGRAM: 42, DELETE_PROGRAM: 43, GET_UNIFORM_LOCATION: 44,
+  GET_ATTRIB_LOCATION: 45, UNIFORM1I: 46, UNIFORM1F: 47, UNIFORM2F: 48, UNIFORM3FV: 49, UNIFORM4F: 50,
+  UNIFORM4FV: 51, UNIFORM_MATRIX4FV: 52, GEN_BUFFERS: 53, DELETE_BUFFERS: 54, BIND_BUFFER: 55,
+  BUFFER_DATA: 56, BUFFER_SUB_DATA: 57, GEN_VERTEX_ARRAYS: 58, DELETE_VERTEX_ARRAYS: 59,
+  BIND_VERTEX_ARRAY: 60, ENABLE_VERTEX_ATTRIB_ARRAY: 61, VERTEX_ATTRIB_POINTER: 62,
+  VERTEX_ATTRIB_DIVISOR: 63, GEN_TEXTURES: 64, DELETE_TEXTURES: 65, BIND_TEXTURE: 66, ACTIVE_TEXTURE: 67,
+  TEX_PARAMETERI: 68, TEX_IMAGE_2D: 69, TEX_SUB_IMAGE_2D: 70, GEN_FRAMEBUFFERS: 71,
+  DELETE_FRAMEBUFFERS: 72, BIND_FRAMEBUFFER: 73, FRAMEBUFFER_TEXTURE_2D: 74, GEN_RENDERBUFFERS: 75,
+  DELETE_RENDERBUFFERS: 76, BIND_RENDERBUFFER: 77, RENDERBUFFER_STORAGE: 78,
+  RENDERBUFFER_STORAGE_MULTISAMPLE: 79, FRAMEBUFFER_RENDERBUFFER: 80, CHECK_FRAMEBUFFER_STATUS: 81,
+  BLIT_FRAMEBUFFER: 82, INVALIDATE_FRAMEBUFFER: 83, GENERATE_MIPMAP: 84, CANVAS_SIZE: 100, PRESENT: 101,
+};
+const GLE = {
+  TEXTURE_2D: 0x0DE1, TEXTURE0: 0x84C0, RGBA: 0x1908, BGRA: 0x80E1, RED: 0x1903, BLUE: 0x1905, RGBA8: 0x8058,
+  R8: 0x8229, UNSIGNED_BYTE: 0x1401, DEPTH_COMPONENT: 0x1902, DEPTH_STENCIL: 0x84F9, DEPTH_COMPONENT16: 0x81A5,
+  DEPTH_COMPONENT24: 0x81A6, DEPTH_COMPONENT32F: 0x8CAC, DEPTH24_STENCIL8: 0x88F0, UNSIGNED_SHORT: 0x1403,
+  UNSIGNED_INT: 0x1405, FLOAT: 0x1406, FRAMEBUFFER: 0x8D40, READ_FRAMEBUFFER: 0x8CA8, DRAW_FRAMEBUFFER: 0x8CA9,
+  SWIZZLE_R: 0x8E42, SWIZZLE_G: 0x8E43, SWIZZLE_B: 0x8E44, SWIZZLE_A: 0x8E45, MAX_ANISOTROPY: 0x84FE,
+  UNPACK_ROW_LENGTH: 0x0CF2, UNPACK_SKIP_ROWS: 0x0CF3, UNPACK_SKIP_PIXELS: 0x0CF4, UNPACK_ALIGNMENT: 0x0CF5,
+  PACK_ALIGNMENT: 0x0D05, COMPILE_STATUS: 0x8B81, LINK_STATUS: 0x8B82, INFO_LOG_LENGTH: 0x8B84,
+  INVALID_ENUM: 0x0500,
+};
+// glEnable/glDisable capabilities WebGL2 accepts (desktop-only caps are dropped, not errored)
+const GL_CAPS = new Set([0x0BE2, 0x0B44, 0x0B71, 0x0BD0, 0x8037, 0x809E, 0x80A0, 0x0C11, 0x0B90, 0x8C89]);
+const GL_TYPED = { 0x1400: Int8Array, 0x1401: Uint8Array, 0x1402: Int16Array, 0x1403: Uint16Array, 0x1404: Int32Array,
+  0x1405: Uint32Array, 0x1406: Float32Array, 0x140B: Uint16Array, 0x84FA: Uint32Array, 0x8363: Uint16Array,
+  0x8033: Uint16Array, 0x8034: Uint16Array, 0x8368: Uint32Array, 0x8C3B: Uint32Array, 0x8C3E: Uint32Array };
+
+export class ZanWebGl {
+  // canvasFactory(w, h) → OffscreenCanvas-like (tests inject one); default: OffscreenCanvas.
+  static create(rt, canvasFactory) {
+    try {
+      const make = canvasFactory || ((w, h) => (typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(w, h) : null));
+      const canvas = make(1, 1);
+      if (!canvas || typeof canvas.transferToImageBitmap !== 'function') return null;
+      const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false,
+        premultipliedAlpha: false, preserveDrawingBuffer: false, powerPreference: 'high-performance' });
+      if (!gl) return null;
+      return new ZanWebGl(rt, canvas, gl);
+    } catch (err) {
+      return null;
+    }
+  }
+
+  constructor(rt, canvas, gl) {
+    this.rt = rt;
+    this.canvas = canvas;
+    this.gl = gl;
+    this.objs = new Map();             // program-side name -> WebGL object
+    this.names = new WeakMap();        // WebGL object -> name (glGet* of bindings)
+    this.locs = [];                    // uniform location id -> WebGLUniformLocation
+    this.locCache = new Map();         // "program/name" -> location id
+    this.unpack = { rowLength: 0, skipRows: 0, skipPixels: 0 };
+    this.packAlignment = 4;
+    this.swizzled = new Set();         // textures sampled with R/B swapped (TEXTURE_SWIZZLE emulation)
+    this.activeUnit = 0;
+    this.units = new Array(32).fill(0); // TEXTURE_2D binding per unit (names)
+    this.drawFbo = 0;
+    this.readFbo = 0;
+    this.attach = new Map();           // fbo name -> Map(attachment -> texture name)
+    this.pendingError = 0;
+    this.aniso = gl.getExtension('EXT_texture_filter_anisotropic');
+    gl.getExtension('EXT_color_buffer_float');
+    gl.getExtension('EXT_color_buffer_half_float');
+    gl.getExtension('OES_texture_float_linear');
+    this.maxSamples = gl.getParameter(0x8D57) | 0;
+    this.maxTexture = gl.getParameter(0x0D33) | 0;
+    this.stats = { batches: 0, commands: 0, draws: 0, syncs: 0, presents: 0, errors: 0 };
+    this.warned = false;
+    this.encoder = new TextEncoder();
+    this.decoder = new TextDecoder();
+  }
+
+  destroy() {
+    const ext = this.gl.getExtension('WEBGL_lose_context');
+    if (ext) ext.loseContext();
+    this.objs.clear();
+  }
+
+  mem() { return this.rt.memory.buffer; }
+  u8(ptr, len) { return new Uint8Array(this.mem(), ptr, len); }
+  obj(name) { return name ? (this.objs.get(name >>> 0) || null) : null; }
+  put(name, o) { if (o) { this.objs.set(name >>> 0, o); this.names.set(o, name >>> 0); } }
+  cstr(ptr) {
+    const all = new Uint8Array(this.mem());
+    let end = ptr;
+    while (end < all.length && all[end] !== 0) end++;
+    return this.decoder.decode(all.slice(ptr, end));
+  }
+  // UTF-8 into [ptr, ptr+cap) with a NUL; returns bytes written (without NUL).
+  writeStr(ptr, cap, text) {
+    if (!ptr || cap <= 0) return 0;
+    const b = this.encoder.encode(text || '');
+    const n = Math.min(b.length, cap - 1);
+    const dst = this.u8(ptr, n + 1);
+    dst.set(b.subarray(0, n));
+    dst[n] = 0;
+    return n;
+  }
+  typedView(type, ptr) {
+    const T = GL_TYPED[type] || Uint8Array;
+    const buf = this.mem();
+    if (ptr % T.BYTES_PER_ELEMENT !== 0) return new T(buf.slice(ptr)); // unaligned: copy (rare)
+    return new T(buf, ptr, Math.floor((buf.byteLength - ptr) / T.BYTES_PER_ELEMENT));
+  }
+  floats(base, idx, ptr, inline, count) {
+    if (inline) return new Float32Array(base.buffer, base.byteOffset + idx * 4, count);
+    if (ptr % 4 !== 0) return new Float32Array(this.mem().slice(ptr, ptr + count * 4));
+    return new Float32Array(this.mem(), ptr, count);
+  }
+
+  // Run one batch. payload: Uint8Array over the command words (normally a view into linear memory).
+  execute(payload, resultPtr) {
+    const n = payload.length >> 2;
+    const i32 = new Int32Array(payload.buffer, payload.byteOffset, n);
+    const f32 = new Float32Array(payload.buffer, payload.byteOffset, n);
+    let result = 0;
+    let i = 0;
+    this.stats.batches++;
+    try {
+      while (i < n) {
+        const hdr = i32[i];
+        const op = hdr & 0xff;
+        const argc = hdr >>> 8;
+        const r = this.exec(op, i + 1, i32, f32, payload);
+        if (r !== undefined) result = r | 0;
+        i += 1 + argc;
+        this.stats.commands++;
+      }
+    } catch (err) {
+      this.stats.errors++;
+      if (!this.warned) { this.warned = true; this.rt.post({ t: 'stderr', text: 'zan-webgl: ' + String(err && err.stack || err) }); }
+    }
+    if (resultPtr) new DataView(this.mem()).setInt32(resultPtr, result, true);
+  }
+
+  exec(op, a, I, F, payload) {
+    const gl = this.gl;
+    switch (op) {
+      case GL_OP.ENABLE: if (GL_CAPS.has(I[a])) gl.enable(I[a]); return;
+      case GL_OP.DISABLE: if (GL_CAPS.has(I[a])) gl.disable(I[a]); return;
+      case GL_OP.BLEND_FUNC: gl.blendFunc(I[a], I[a + 1]); return;
+      case GL_OP.BLEND_FUNC_SEPARATE: gl.blendFuncSeparate(I[a], I[a + 1], I[a + 2], I[a + 3]); return;
+      case GL_OP.BLEND_EQUATION: gl.blendEquation(I[a]); return;
+      case GL_OP.VIEWPORT: gl.viewport(I[a], I[a + 1], I[a + 2], I[a + 3]); return;
+      case GL_OP.SCISSOR: gl.scissor(I[a], I[a + 1], I[a + 2], I[a + 3]); return;
+      case GL_OP.CLEAR_COLOR: gl.clearColor(F[a], F[a + 1], F[a + 2], F[a + 3]); return;
+      case GL_OP.CLEAR: gl.clear(I[a]); return;
+      case GL_OP.PIXEL_STOREI: return this.pixelStore(I[a], I[a + 1]);
+      case GL_OP.FLUSH: gl.flush(); return;
+      case GL_OP.FINISH: gl.finish(); this.stats.syncs++; return;
+      case GL_OP.GET_ERROR: { this.stats.syncs++; const e = this.pendingError || gl.getError(); this.pendingError = 0; return e; }
+      case GL_OP.GET_STRING: this.stats.syncs++; return this.writeStr(I[a + 1] >>> 0, I[a + 2], this.glString(I[a]));
+      case GL_OP.GET_INTEGERV: this.stats.syncs++; this.getIntegerv(I[a], I[a + 1] >>> 0); return;
+      case GL_OP.DRAW_ARRAYS: return this.draw(() => gl.drawArrays(I[a], I[a + 1], I[a + 2]));
+      case GL_OP.DRAW_ARRAYS_INSTANCED: return this.draw(() => gl.drawArraysInstanced(I[a], I[a + 1], I[a + 2], I[a + 3]));
+      case GL_OP.DRAW_ELEMENTS: return this.draw(() => gl.drawElements(I[a], I[a + 1], I[a + 2], I[a + 3]));
+      case GL_OP.DRAW_ELEMENTS_INSTANCED: return this.draw(() => gl.drawElementsInstanced(I[a], I[a + 1], I[a + 2], I[a + 3], I[a + 4]));
+      case GL_OP.DEPTH_FUNC: gl.depthFunc(I[a]); return;
+      case GL_OP.DEPTH_MASK: gl.depthMask(I[a] !== 0); return;
+      case GL_OP.COLOR_MASK: gl.colorMask(I[a] !== 0, I[a + 1] !== 0, I[a + 2] !== 0, I[a + 3] !== 0); return;
+      case GL_OP.CULL_FACE: gl.cullFace(I[a]); return;
+      case GL_OP.FRONT_FACE: gl.frontFace(I[a]); return;
+      case GL_OP.POLYGON_OFFSET: gl.polygonOffset(F[a], F[a + 1]); return;
+      case GL_OP.STENCIL_FUNC: gl.stencilFunc(I[a], I[a + 1], I[a + 2] >>> 0); return;
+      case GL_OP.STENCIL_OP: gl.stencilOp(I[a], I[a + 1], I[a + 2]); return;
+      case GL_OP.STENCIL_MASK: gl.stencilMask(I[a] >>> 0); return;
+      case GL_OP.CLEAR_STENCIL: gl.clearStencil(I[a]); return;
+      case GL_OP.READ_PIXELS: this.stats.syncs++; this.readPixels(I[a], I[a + 1], I[a + 2], I[a + 3], I[a + 4], I[a + 5], I[a + 6] >>> 0); return;
+      case GL_OP.CREATE_SHADER: this.put(I[a + 1], gl.createShader(I[a])); return;
+      case GL_OP.SHADER_SOURCE: this.stats.syncs++; this.shaderSource(I[a], I[a + 1], I[a + 2] >>> 0, I[a + 3] >>> 0); return;
+      case GL_OP.COMPILE_SHADER: { const s = this.obj(I[a]); if (s) gl.compileShader(s); return; }
+      case GL_OP.GET_SHADERIV: this.stats.syncs++; this.getObjectiv(true, I[a], I[a + 1], I[a + 2] >>> 0); return;
+      case GL_OP.GET_SHADER_INFO_LOG: this.stats.syncs++; this.infoLog(true, I[a], I[a + 1], I[a + 2] >>> 0, I[a + 3] >>> 0); return;
+      case GL_OP.DELETE_SHADER: { const s = this.obj(I[a]); if (s) { gl.deleteShader(s); this.objs.delete(I[a] >>> 0); } return; }
+      case GL_OP.CREATE_PROGRAM: this.put(I[a], gl.createProgram()); return;
+      case GL_OP.ATTACH_SHADER: { const p = this.obj(I[a]); const s = this.obj(I[a + 1]); if (p && s) gl.attachShader(p, s); return; }
+      case GL_OP.LINK_PROGRAM: { const p = this.obj(I[a]); if (p) gl.linkProgram(p); return; }
+      case GL_OP.GET_PROGRAMIV: this.stats.syncs++; this.getObjectiv(false, I[a], I[a + 1], I[a + 2] >>> 0); return;
+      case GL_OP.GET_PROGRAM_INFO_LOG: this.stats.syncs++; this.infoLog(false, I[a], I[a + 1], I[a + 2] >>> 0, I[a + 3] >>> 0); return;
+      case GL_OP.USE_PROGRAM: gl.useProgram(this.obj(I[a])); return;
+      case GL_OP.DELETE_PROGRAM: { const p = this.obj(I[a]); if (p) { gl.deleteProgram(p); this.objs.delete(I[a] >>> 0); } return; }
+      case GL_OP.GET_UNIFORM_LOCATION: this.stats.syncs++; return this.uniformLocation(I[a], I[a + 1] >>> 0);
+      case GL_OP.GET_ATTRIB_LOCATION: { this.stats.syncs++; const p = this.obj(I[a]); return p ? gl.getAttribLocation(p, this.cstr(I[a + 1] >>> 0)) : -1; }
+      case GL_OP.UNIFORM1I: if (I[a] >= 0) gl.uniform1i(this.locs[I[a]], I[a + 1]); return;
+      case GL_OP.UNIFORM1F: if (I[a] >= 0) gl.uniform1f(this.locs[I[a]], F[a + 1]); return;
+      case GL_OP.UNIFORM2F: if (I[a] >= 0) gl.uniform2f(this.locs[I[a]], F[a + 1], F[a + 2]); return;
+      case GL_OP.UNIFORM4F: if (I[a] >= 0) gl.uniform4f(this.locs[I[a]], F[a + 1], F[a + 2], F[a + 3], F[a + 4]); return;
+      case GL_OP.UNIFORM3FV:
+      case GL_OP.UNIFORM4FV: {
+        const comps = op === GL_OP.UNIFORM3FV ? 3 : 4;
+        const inline = I[a + 2] === 0;
+        if (!inline) this.stats.syncs++;
+        if (I[a] < 0) return;
+        const v = this.floats(payload, a + 3, I[a + 3] >>> 0, inline, I[a + 1] * comps);
+        if (comps === 3) gl.uniform3fv(this.locs[I[a]], v); else gl.uniform4fv(this.locs[I[a]], v);
+        return;
+      }
+      case GL_OP.UNIFORM_MATRIX4FV: {
+        const inline = I[a + 3] === 0;
+        if (!inline) this.stats.syncs++;
+        if (I[a] < 0) return;
+        gl.uniformMatrix4fv(this.locs[I[a]], I[a + 2] !== 0, this.floats(payload, a + 4, I[a + 4] >>> 0, inline, I[a + 1] * 16));
+        return;
+      }
+      case GL_OP.GEN_BUFFERS: return this.gen(a, I, () => gl.createBuffer());
+      case GL_OP.GEN_VERTEX_ARRAYS: return this.gen(a, I, () => gl.createVertexArray());
+      case GL_OP.GEN_TEXTURES: return this.gen(a, I, () => gl.createTexture());
+      case GL_OP.GEN_FRAMEBUFFERS: return this.gen(a, I, () => gl.createFramebuffer());
+      case GL_OP.GEN_RENDERBUFFERS: return this.gen(a, I, () => gl.createRenderbuffer());
+      case GL_OP.DELETE_BUFFERS: return this.del(a, I, (o) => gl.deleteBuffer(o));
+      case GL_OP.DELETE_VERTEX_ARRAYS: return this.del(a, I, (o) => gl.deleteVertexArray(o));
+      case GL_OP.DELETE_TEXTURES: return this.del(a, I, (o, name) => {
+        gl.deleteTexture(o);
+        this.swizzled.delete(name);
+        for (let u = 0; u < this.units.length; u++) if (this.units[u] === name) this.units[u] = 0;
+      });
+      case GL_OP.DELETE_FRAMEBUFFERS: return this.del(a, I, (o, name) => {
+        gl.deleteFramebuffer(o);
+        this.attach.delete(name);
+        if (this.drawFbo === name) this.drawFbo = 0;
+        if (this.readFbo === name) this.readFbo = 0;
+      });
+      case GL_OP.DELETE_RENDERBUFFERS: return this.del(a, I, (o) => gl.deleteRenderbuffer(o));
+      case GL_OP.BIND_BUFFER: gl.bindBuffer(I[a], this.obj(I[a + 1])); return;
+      case GL_OP.BUFFER_DATA:
+      case GL_OP.BUFFER_SUB_DATA: return this.bufferUpload(op, a, I, payload);
+      case GL_OP.BIND_VERTEX_ARRAY: gl.bindVertexArray(this.obj(I[a])); return;
+      case GL_OP.ENABLE_VERTEX_ATTRIB_ARRAY: gl.enableVertexAttribArray(I[a]); return;
+      case GL_OP.VERTEX_ATTRIB_POINTER: gl.vertexAttribPointer(I[a], I[a + 1], I[a + 2], I[a + 3] !== 0, I[a + 4], I[a + 5]); return;
+      case GL_OP.VERTEX_ATTRIB_DIVISOR: gl.vertexAttribDivisor(I[a], I[a + 1]); return;
+      case GL_OP.BIND_TEXTURE:
+        gl.bindTexture(I[a], this.obj(I[a + 1]));
+        if (I[a] === GLE.TEXTURE_2D) this.units[this.activeUnit] = I[a + 1] >>> 0;
+        return;
+      case GL_OP.ACTIVE_TEXTURE: gl.activeTexture(I[a]); this.activeUnit = (I[a] - GLE.TEXTURE0) & 31; return;
+      case GL_OP.TEX_PARAMETERI: return this.texParameter(I[a], I[a + 1], I[a + 2]);
+      case GL_OP.TEX_IMAGE_2D:
+      case GL_OP.TEX_SUB_IMAGE_2D: return this.texUpload(op === GL_OP.TEX_SUB_IMAGE_2D, a, I);
+      case GL_OP.GENERATE_MIPMAP: gl.generateMipmap(I[a]); return;
+      case GL_OP.BIND_FRAMEBUFFER: {
+        const t = I[a];
+        const name = I[a + 1] >>> 0;
+        gl.bindFramebuffer(t, this.obj(name));
+        if (t === GLE.FRAMEBUFFER || t === GLE.DRAW_FRAMEBUFFER) this.drawFbo = name;
+        if (t === GLE.FRAMEBUFFER || t === GLE.READ_FRAMEBUFFER) this.readFbo = name;
+        return;
+      }
+      case GL_OP.FRAMEBUFFER_TEXTURE_2D: {
+        gl.framebufferTexture2D(I[a], I[a + 1], I[a + 2], this.obj(I[a + 3]), I[a + 4]);
+        this.noteAttachment(I[a], I[a + 1], I[a + 3] >>> 0);
+        return;
+      }
+      case GL_OP.BIND_RENDERBUFFER: gl.bindRenderbuffer(I[a], this.obj(I[a + 1])); return;
+      case GL_OP.RENDERBUFFER_STORAGE: gl.renderbufferStorage(I[a], this.sizedRenderbuffer(I[a + 1]), I[a + 2], I[a + 3]); return;
+      case GL_OP.RENDERBUFFER_STORAGE_MULTISAMPLE: {
+        const samples = Math.max(0, Math.min(I[a + 1], this.maxSamples));
+        const fmt = this.sizedRenderbuffer(I[a + 2]);
+        if (samples > 0) gl.renderbufferStorageMultisample(I[a], samples, fmt, I[a + 3], I[a + 4]);
+        else gl.renderbufferStorage(I[a], fmt, I[a + 3], I[a + 4]);
+        return;
+      }
+      case GL_OP.FRAMEBUFFER_RENDERBUFFER:
+        gl.framebufferRenderbuffer(I[a], I[a + 1], I[a + 2], this.obj(I[a + 3]));
+        this.noteAttachment(I[a], I[a + 1], 0);
+        return;
+      case GL_OP.CHECK_FRAMEBUFFER_STATUS: this.stats.syncs++; return gl.checkFramebufferStatus(I[a]);
+      case GL_OP.BLIT_FRAMEBUFFER:
+        gl.blitFramebuffer(I[a], I[a + 1], I[a + 2], I[a + 3], I[a + 4], I[a + 5], I[a + 6], I[a + 7], I[a + 8], I[a + 9]);
+        return;
+      case GL_OP.INVALIDATE_FRAMEBUFFER: {
+        const list = [];
+        for (let k = 0; k < I[a + 1]; k++) list.push(I[a + 2 + k]);
+        gl.invalidateFramebuffer(I[a], list);
+        return;
+      }
+      case GL_OP.CANVAS_SIZE:
+        if (this.canvas.width !== I[a]) this.canvas.width = I[a];
+        if (this.canvas.height !== I[a + 1]) this.canvas.height = I[a + 1];
+        return;
+      case GL_OP.PRESENT: return this.present(I[a], I[a + 1]);
+      default:
+        throw new Error('unknown GL op ' + op);
+    }
+  }
+
+  draw(fn) {
+    this.stats.draws++;
+    const att = this.drawFbo ? this.attach.get(this.drawFbo) : null;
+    if (!att || att.size === 0) { fn(); return; }
+    // WebGL refuses draws whose program samples a texture attached to the draw framebuffer.
+    const gl = this.gl;
+    const unbound = [];
+    for (const tex of att.values()) {
+      if (!tex) continue;
+      for (let u = 0; u < this.units.length; u++) {
+        if (this.units[u] === tex) { gl.activeTexture(GLE.TEXTURE0 + u); gl.bindTexture(GLE.TEXTURE_2D, null); unbound.push(u); }
+      }
+    }
+    if (unbound.length) gl.activeTexture(GLE.TEXTURE0 + this.activeUnit);
+    fn();
+    if (unbound.length) {
+      for (const u of unbound) { gl.activeTexture(GLE.TEXTURE0 + u); gl.bindTexture(GLE.TEXTURE_2D, this.obj(this.units[u])); }
+      gl.activeTexture(GLE.TEXTURE0 + this.activeUnit);
+    }
+  }
+
+  noteAttachment(target, attachment, tex) {
+    const fbo = target === GLE.READ_FRAMEBUFFER ? this.readFbo : this.drawFbo;
+    if (!fbo) return;
+    let m = this.attach.get(fbo);
+    if (!m) { m = new Map(); this.attach.set(fbo, m); }
+    if (tex) m.set(attachment, tex); else m.delete(attachment);
+  }
+
+  gen(a, I, make) {
+    const n = I[a];
+    for (let k = 0; k < n; k++) this.put(I[a + 1 + k], make());
+  }
+
+  del(a, I, kill) {
+    const n = I[a];
+    for (let k = 0; k < n; k++) {
+      const name = I[a + 1 + k] >>> 0;
+      const o = this.objs.get(name);
+      if (o) { kill(o, name); this.objs.delete(name); }
+    }
+  }
+
+  pixelStore(pname, v) {
+    if (pname === GLE.UNPACK_ROW_LENGTH) this.unpack.rowLength = v;
+    else if (pname === GLE.UNPACK_SKIP_ROWS) this.unpack.skipRows = v;
+    else if (pname === GLE.UNPACK_SKIP_PIXELS) this.unpack.skipPixels = v;
+    else if (pname === GLE.PACK_ALIGNMENT) this.packAlignment = v;
+    this.gl.pixelStorei(pname, v);
+  }
+
+  glString(name) {
+    const gl = this.gl;
+    switch (name) {
+      case 0x1F00: return 'WebGL';
+      case 0x1F01: return String(gl.getParameter(0x1F01) || 'WebGL2');
+      case 0x1F02: return 'OpenGL ES 3.0 (' + String(gl.getParameter(0x1F02) || 'WebGL 2.0') + ')';
+      case 0x8B8C: return 'OpenGL ES GLSL ES 3.00';
+      case 0x1F03: return (gl.getSupportedExtensions() || []).map((e) => 'GL_' + e).join(' ');
+      default: this.pendingError = GLE.INVALID_ENUM; return '';
+    }
+  }
+
+  getIntegerv(pname, ptr) {
+    const dv = new DataView(this.mem());
+    let v = this.gl.getParameter(pname);
+    if (v === null || v === undefined) { dv.setInt32(ptr, 0, true); return; }
+    if (typeof v === 'boolean') v = v ? 1 : 0;
+    if (typeof v === 'number') { dv.setInt32(ptr, v | 0, true); return; }
+    if (ArrayBuffer.isView(v) || Array.isArray(v)) {
+      for (let k = 0; k < v.length; k++) dv.setInt32(ptr + k * 4, Number(v[k]) | 0, true);
+      return;
+    }
+    dv.setInt32(ptr, this.names.get(v) || 0, true);
+  }
+
+  readPixels(x, y, w, h, format, type, ptr) {
+    const swap = format === GLE.BGRA;
+    const fmt = swap ? GLE.RGBA : format;
+    if (type === GLE.UNSIGNED_BYTE) {
+      const bpp = fmt === GLE.RGBA ? 4 : fmt === GLE.RED ? 1 : 4;
+      const align = this.packAlignment || 4;
+      const stride = Math.ceil((w * bpp) / align) * align;
+      const total = h > 0 ? stride * (h - 1) + w * bpp : 0;
+      const dst = this.u8(ptr, total);
+      this.gl.readPixels(x, y, w, h, fmt, type, dst);
+      if (swap) {
+        for (let row = 0; row < h; row++) {
+          for (let p = row * stride, e = p + w * 4; p < e; p += 4) { const t = dst[p]; dst[p] = dst[p + 2]; dst[p + 2] = t; }
+        }
+      }
+      return;
+    }
+    this.gl.readPixels(x, y, w, h, fmt, type, this.typedView(type, ptr));
+  }
+
+  shaderSource(shader, count, strs, lens) {
+    const s = this.obj(shader);
+    if (!s) return;
+    const dv = new DataView(this.mem());
+    let src = '';
+    for (let k = 0; k < count; k++) {
+      const p = dv.getUint32(strs + k * 4, true);
+      const len = lens ? dv.getInt32(lens + k * 4, true) : -1;
+      src += len < 0 ? this.cstr(p) : this.decoder.decode(this.u8(p, len).slice());
+    }
+    this.gl.shaderSource(s, src);
+  }
+
+  getObjectiv(isShader, name, pname, ptr) {
+    const gl = this.gl;
+    const o = this.obj(name);
+    const dv = new DataView(this.mem());
+    if (!o) { this.pendingError = 0x0501; return; }
+    let v;
+    if (pname === GLE.INFO_LOG_LENGTH) {
+      const log = isShader ? gl.getShaderInfoLog(o) : gl.getProgramInfoLog(o);
+      v = log ? this.encoder.encode(log).length + 1 : 0;
+    } else {
+      v = isShader ? gl.getShaderParameter(o, pname) : gl.getProgramParameter(o, pname);
+    }
+    dv.setInt32(ptr, typeof v === 'boolean' ? (v ? 1 : 0) : (Number(v) | 0), true);
+  }
+
+  infoLog(isShader, name, maxLen, lenPtr, buf) {
+    const o = this.obj(name);
+    const log = o ? ((isShader ? this.gl.getShaderInfoLog(o) : this.gl.getProgramInfoLog(o)) || '') : '';
+    const n = this.writeStr(buf, maxLen, log);
+    if (lenPtr) new DataView(this.mem()).setInt32(lenPtr, n, true);
+  }
+
+  uniformLocation(program, namePtr) {
+    const p = this.obj(program);
+    if (!p) return -1;
+    const name = this.cstr(namePtr);
+    const key = program + '/' + name;
+    const hit = this.locCache.get(key);
+    if (hit !== undefined) return hit;
+    const loc = this.gl.getUniformLocation(p, name);
+    let id = -1;
+    if (loc) { id = this.locs.length; this.locs.push(loc); }
+    this.locCache.set(key, id);
+    return id;
+  }
+
+  bufferUpload(op, a, I, payload) {
+    const gl = this.gl;
+    const target = I[a];
+    const size = I[a + 2];
+    const inline = I[a + 4] === 0;
+    let data = null;
+    if (inline) data = new Uint8Array(payload.buffer, payload.byteOffset + (a + 5) * 4, size);
+    else if (I[a + 5]) { data = this.u8(I[a + 5] >>> 0, size); this.stats.syncs++; }
+    if (op === GL_OP.BUFFER_DATA) {
+      if (data) gl.bufferData(target, data, I[a + 3]); else gl.bufferData(target, size, I[a + 3]);
+    } else if (data) {
+      gl.bufferSubData(target, I[a + 1], data);
+    }
+  }
+
+  texParameter(target, pname, param) {
+    if (pname === GLE.SWIZZLE_R) {
+      const tex = this.units[this.activeUnit];
+      if (tex) { if (param === GLE.BLUE) this.swizzled.add(tex); else this.swizzled.delete(tex); }
+      return;
+    }
+    if (pname === GLE.SWIZZLE_G || pname === GLE.SWIZZLE_B || pname === GLE.SWIZZLE_A) return;
+    if (pname === GLE.MAX_ANISOTROPY) {
+      if (this.aniso) this.gl.texParameterf(target, pname, param); else this.pendingError = GLE.INVALID_ENUM;
+      return;
+    }
+    this.gl.texParameteri(target, pname, param);
+  }
+
+  sizedTexture(internal, format, type) {
+    if (internal === GLE.BGRA) return GLE.RGBA8;
+    if (internal === GLE.RED && type === GLE.UNSIGNED_BYTE) return GLE.R8;
+    if (internal === GLE.DEPTH_COMPONENT) {
+      return type === GLE.FLOAT ? GLE.DEPTH_COMPONENT32F : type === GLE.UNSIGNED_SHORT ? GLE.DEPTH_COMPONENT16 : GLE.DEPTH_COMPONENT24;
+    }
+    if (internal === GLE.DEPTH_STENCIL) return GLE.DEPTH24_STENCIL8;
+    return internal;
+  }
+
+  sizedRenderbuffer(fmt) {
+    if (fmt === GLE.DEPTH_COMPONENT) return GLE.DEPTH_COMPONENT24;
+    if (fmt === GLE.DEPTH_STENCIL) return GLE.DEPTH24_STENCIL8;
+    if (fmt === GLE.RGBA || fmt === GLE.BGRA) return GLE.RGBA8;
+    return fmt;
+  }
+
+  // Tight RGBA copy of a w×h upload with R and B swapped (honours the unpack row length / skips).
+  swappedRgba(ptr, w, h) {
+    const src = new Uint8Array(this.mem());
+    const rowLen = this.unpack.rowLength > 0 ? this.unpack.rowLength : w;
+    const base = ptr + (this.unpack.skipRows * rowLen + this.unpack.skipPixels) * 4;
+    const out = new Uint8Array(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      let s = base + y * rowLen * 4;
+      let d = y * w * 4;
+      for (let x = 0; x < w; x++, s += 4, d += 4) {
+        out[d] = src[s + 2]; out[d + 1] = src[s + 1]; out[d + 2] = src[s]; out[d + 3] = src[s + 3];
+      }
+    }
+    return out;
+  }
+
+  texUpload(sub, a, I) {
+    const gl = this.gl;
+    const target = I[a];
+    const level = I[a + 1];
+    let format = I[a + 6];
+    const type = I[a + 7];
+    const ptr = I[a + 8] >>> 0;
+    const tex = target === GLE.TEXTURE_2D ? this.units[this.activeUnit] : 0;
+    let swap = false;
+    if (type === GLE.UNSIGNED_BYTE) {
+      const bgra = format === GLE.BGRA;
+      swap = bgra !== (tex !== 0 && this.swizzled.has(tex) && (format === GLE.RGBA || bgra));
+      if (bgra) format = GLE.RGBA;
+    }
+    if (ptr) this.stats.syncs++;
+    if (sub) {
+      const [x, y, w, h] = [I[a + 2], I[a + 3], I[a + 4], I[a + 5]];
+      if (swap) {
+        const data = this.swappedRgba(ptr, w, h);
+        this.withTightUnpack(() => gl.texSubImage2D(target, level, x, y, w, h, format, type, data));
+      } else {
+        gl.texSubImage2D(target, level, x, y, w, h, format, type, this.typedView(type, ptr));
+      }
+      return;
+    }
+    const internal = this.sizedTexture(I[a + 2], format, type);
+    const [w, h] = [I[a + 3], I[a + 4]];
+    if (!ptr) { gl.texImage2D(target, level, internal, w, h, 0, format, type, null); return; }
+    if (swap) {
+      const data = this.swappedRgba(ptr, w, h);
+      this.withTightUnpack(() => gl.texImage2D(target, level, internal, w, h, 0, format, type, data));
+    } else {
+      gl.texImage2D(target, level, internal, w, h, 0, format, type, this.typedView(type, ptr));
+    }
+  }
+
+  withTightUnpack(fn) {
+    const gl = this.gl;
+    const u = this.unpack;
+    const dirty = u.rowLength || u.skipRows || u.skipPixels;
+    if (dirty) { gl.pixelStorei(GLE.UNPACK_ROW_LENGTH, 0); gl.pixelStorei(GLE.UNPACK_SKIP_ROWS, 0); gl.pixelStorei(GLE.UNPACK_SKIP_PIXELS, 0); }
+    fn();
+    if (dirty) { gl.pixelStorei(GLE.UNPACK_ROW_LENGTH, u.rowLength); gl.pixelStorei(GLE.UNPACK_SKIP_ROWS, u.skipRows); gl.pixelStorei(GLE.UNPACK_SKIP_PIXELS, u.skipPixels); }
+  }
+
+  present(w, h) {
+    if (this.gl.isContextLost && this.gl.isContextLost()) return;
+    const bitmap = this.canvas.transferToImageBitmap();
+    this.stats.presents++;
+    const stats = Object.assign({}, this.stats);
+    const transfer = typeof ImageBitmap !== 'undefined' && bitmap instanceof ImageBitmap ? [bitmap] : [];
+    this.rt.post({ t: 'present_bitmap', width: w, height: h, bitmap, stats }, transfer);
+  }
+}
+// ==== end zan-webgl ==========================================================================
+
 // ---- bootstrap: browser Worker or Node worker_thread ----
 
 async function bootstrap() {
@@ -794,7 +1383,8 @@ async function bootstrap() {
     } catch (err) { post({ t: 'stderr', text: 'font preload failed: ' + url + '\n' }); }
   }
   // ---- end font preload ----
-  const runtime = new ZanGuiWorkerRuntime({ post, args: start.args, env: start.env, files, ring: start.ring, seed: start.seed });
+  const runtime = new ZanGuiWorkerRuntime({ post, args: start.args, env: start.env, files, ring: start.ring, seed: start.seed,
+    webgl: start.webgl, webglCanvas: globalThis.zanWebGlCanvasFactory || null });
   try {
     const module = start.module instanceof WebAssembly.Module ? start.module : await WebAssembly.compile(start.wasm);
     await runtime.run(module);

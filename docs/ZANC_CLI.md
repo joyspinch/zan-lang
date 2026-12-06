@@ -556,7 +556,7 @@ GUI 窗口 HTML 与片段在发布时逐项声明。直接调用 zanc 时传入
 | linux-riscv64（别名 riscv64） | musl 静态 | RISC-V 64 |
 | riscv32（别名 esp32c3） | bare-metal | ESP32-C3/C6；仅 .o 输出 |
 | macos-x64 / macos-arm64 | Apple | macOS |
-| wasm32 | WASI | 浏览器/Node；EH 已支持；socket 不支持（清晰报错）；zanc2：`zanc2 app.zan --auto-stdlib --target wasm32 -o app.wasm`（别名即 `wasm32-wasi`，运行时自动从源码编入；GUI/音频程序须用 `build/zanc2`，Stage0 `build/zanc` 的 wasm32 下转检查有缺陷）。浏览器 GUI：`node toolchain/wasm32/web/serve.mjs <含 app.wasm 的目录>` 后打开 `http://localhost:8080/index.html?wasm=app.wasm`（可加 `&fonts=ui.ttf,cjk.otf`）；页面必须跨源隔离（`Cross-Origin-Opener-Policy: same-origin` + `Cross-Origin-Embedder-Policy: require-corp`，serve.mjs 已带），否则启动后的输入无法经 SharedArrayBuffer 送达程序 |
+| wasm32 | WASI | 浏览器/Node；EH 已支持；socket 不支持（清晰报错）；zanc2：`zanc2 app.zan --auto-stdlib --target wasm32 -o app.wasm`（别名即 `wasm32-wasi`，运行时自动从源码编入；GUI/音频程序须用 `build/zanc2`，Stage0 `build/zanc` 的 wasm32 下转检查有缺陷）。浏览器 GUI：`node toolchain/wasm32/web/serve.mjs <含 app.wasm 的目录>` 后打开 `http://localhost:8080/index.html?wasm=app.wasm`（可加 `&fonts=ui.ttf,cjk.otf`）；Worker 支持 OffscreenCanvas + WebGL2 时 2D GUI 与 3D（Render3D / Game / CAD）走 WebGL2（GL 调用编成命令流经 `/dev/zan-gui` 成批交给 Worker，上屏 `transferToImageBitmap`），否则或加 `&webgl=0` 走 CPU；页面必须跨源隔离（`Cross-Origin-Opener-Policy: same-origin` + `Cross-Origin-Embedder-Policy: require-corp`，serve.mjs 已带），否则启动后的输入无法经 SharedArrayBuffer 送达程序 |
 | android-x64 / android-arm64 | bionic API 28+ | 配 --emit-apk 出 APK |
 | ios-arm64 | Apple iOS | iPhone/iPad；配 --emit-ipa 或 -o <app.ipa> 出免证书 Ad-hoc 签名 IPA |
 | ohos-x64 / ohos-arm64 | musl 静态 | OpenHarmony；zanc2 配 --emit-hap 或 -o <app.hap> 出 HAP（libentry.so 为 NAPI 共享库） |

@@ -7,6 +7,8 @@
 #   [-DRUNNER=<script.mjs>]   run `node <RUNNER> <OUT_WASM>` instead and require exit 0
 #                             (a host harness with its own checks, e.g. the GUI smoke)
 #   [-DEXTRA_FLAGS=<;-list of extra zanc2 flags>]
+#   [-DSRC2=<second.zan> -DOUT_WASM2=<second.wasm>]   compile a second program too and pass
+#                             it to the RUNNER after OUT_WASM (`node <RUNNER> <OUT_WASM> <OUT_WASM2>`)
 if(NOT DEFINED ZANC2 OR NOT DEFINED NODE OR NOT DEFINED SRC OR NOT DEFINED OUT_WASM)
   message(FATAL_ERROR "ZANC2, NODE, SRC and OUT_WASM are required")
 endif()
@@ -28,16 +30,33 @@ if(errp MATCHES "signature mismatch")
   message(FATAL_ERROR "wasm-ld reported a signature mismatch for ${SRC}:\n${errp}")
 endif()
 
+set(_run_args "${OUT_WASM}")
+if(DEFINED SRC2 AND DEFINED OUT_WASM2)
+  set(_cmd2 "${ZANC2}" "${SRC2}" --auto-stdlib --target wasm32 -o "${OUT_WASM2}")
+  if(DEFINED EXTRA_FLAGS)
+    list(APPEND _cmd2 ${EXTRA_FLAGS})
+  endif()
+  execute_process(COMMAND ${_cmd2}
+    RESULT_VARIABLE rc OUTPUT_VARIABLE outp ERROR_VARIABLE errp TIMEOUT 300)
+  if(NOT rc EQUAL 0)
+    message(FATAL_ERROR "zanc2 failed to compile ${SRC2} for wasm32 (rc=${rc}):\n${outp}\n${errp}")
+  endif()
+  if(errp MATCHES "signature mismatch")
+    message(FATAL_ERROR "wasm-ld reported a signature mismatch for ${SRC2}:\n${errp}")
+  endif()
+  list(APPEND _run_args "${OUT_WASM2}")
+endif()
+
 if(DEFINED RUNNER)
   set(_runner "${RUNNER}")
 else()
   get_filename_component(_here "${CMAKE_CURRENT_LIST_DIR}" ABSOLUTE)
   set(_runner "${_here}/wasm32/wasi_run.mjs")
 endif()
-execute_process(COMMAND "${NODE}" "${_runner}" "${OUT_WASM}"
+execute_process(COMMAND "${NODE}" "${_runner}" ${_run_args}
   RESULT_VARIABLE rc OUTPUT_VARIABLE actual ERROR_VARIABLE errp TIMEOUT 120)
 if(NOT rc EQUAL 0)
-  message(FATAL_ERROR "node ${_runner} ${OUT_WASM} exited with ${rc}:\n${actual}\n${errp}")
+  message(FATAL_ERROR "node ${_runner} ${_run_args} exited with ${rc}:\n${actual}\n${errp}")
 endif()
 
 if(DEFINED EXPECTED)
