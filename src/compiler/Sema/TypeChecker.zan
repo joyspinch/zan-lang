@@ -29,6 +29,10 @@ public partial class TypeChecker {
     private int nextLocalSlot;
     private Scope curScope;
     private int entryMethodSymId;
+    private Scope lambdaScope;
+    private Dictionary<int, bool> receiverWrites;
+    private Dictionary<int, List<int>> receiverCalls;
+    private List<int> readonlyReceiverCalls;
 
     // Basic definite-assignment & nullability flow state for the active callable body.
     private List<int> trackedLocals;
@@ -167,6 +171,11 @@ public partial class TypeChecker {
         this.NodeSymbols = new int[nodeCount];
         this.entryMethodSymId = 0;
 
+        this.lambdaScope = null;
+        this.receiverWrites = new Dictionary<int, bool>();
+        this.receiverCalls = new Dictionary<int, List<int>>();
+        this.readonlyReceiverCalls = new List<int>();
+
         // Seed declaration nodes in the side-table from Binder.
         int symCount = this.Symbols.SymbolCount();
         for (int sid = 1; sid < symCount; sid = sid + 1) {
@@ -182,6 +191,8 @@ public partial class TypeChecker {
                 this.CheckUnit(unitRoots[i]);
             }
         }
+
+        this.CheckReadonlyReceiverCalls();
 
         SemaResult sr = new SemaResult(
             this.Types,
@@ -481,6 +492,7 @@ public partial class TypeChecker {
         this.ConsiderEntryPoint(symId, ms);
 
         AstNode mn = this.Arena.GetNode(methodNodeId);
+        this.CheckReadonlyMethodDecl(symId, mn.Span);
         if (mn.B < 0) { return; } // abstract / extern / interface declaration
 
         SemaType funcTi = this.Types.GetType(ms.TypeId);
@@ -506,6 +518,9 @@ public partial class TypeChecker {
         this.RecordNode(ctorNodeId, cs.TypeId, symId);
 
         AstNode cn = this.Arena.GetNode(ctorNodeId);
+        if ((cs.Flags & AstFlags.Readonly()) != 0) {
+            this.Diag.Error("S0110", "'readonly' modifier is not valid on constructors", cn.Span);
+        }
         if (cn.B < 0 && cn.A < 0) { return; }
         this.CheckCallableBody(symId, cn.B, this.Types.TypeVoid, false, cs.IsStatic(), cn.A);
     }
@@ -558,6 +573,9 @@ public partial class TypeChecker {
             }
             this.nextLocalSlot = this.nextLocalSlot + 1;
 
+            if (isAsync && (ps.Flags & AstFlags.In()) != 0) {
+                this.Diag.Error("S0110", "'async' method cannot have 'in' parameter '" + this.Interner.Get(ps.NameId) + "'", this.Arena.GetNode(ps.AstNodeId).Span);
+            }
             // Check optional default parameter expression.
             AstNode pNode = this.Arena.GetNode(ps.AstNodeId);
             if (pNode.B >= 0) {
@@ -584,6 +602,7 @@ public partial class TypeChecker {
                 }
             } else {
                 int exprType = this.CheckExpr(bodyNodeId, retTypeId);
+                if (retTypeId != this.Types.TypeVoid) { this.CheckBorrowReturn(bodyNodeId); }
                 this.CheckOutParamsAssigned(body.Span);
                 if (retTypeId != this.Types.TypeVoid && !this.IsAssignableExpr(retTypeId, bodyNodeId, exprType)) {
                     this.Diag.Error(
@@ -1030,6 +1049,13 @@ public partial class TypeChecker {
             }
         }
 
+        if (n.B >= 0) {
+            if ((n.Flags & AstFlags.Ref()) == 0) {
+                this.CheckValueMove(n.B);
+            } else if ((n.Flags & AstFlags.Readonly()) == 0) {
+                this.CheckWritablePlace(n.B, "bind mutable 'ref' to");
+            }
+        }
         Symbol localSym = new Symbol(SymbolKind.Local, n.NameId, n.NameId, this.curMethodSymId, nodeId);
         localSym.TypeId = varType;
         localSym.Flags = n.Flags;
@@ -1339,6 +1365,7 @@ public partial class TypeChecker {
             return;
         }
         int valType = this.CheckExpr(n.A, this.curReturnTypeId);
+        this.CheckBorrowReturn(n.A);
         if (this.Types.IsError(this.curReturnTypeId)) {
             if (!this.Types.IsError(valType)) { this.curReturnTypeId = valType; }
             return;
@@ -1485,12 +1512,14 @@ public partial class TypeChecker {
                 break;
             case AstKind.Call:
                 result = this.CheckCall(nodeId);
+                this.CheckCallBorrows(nodeId);
                 break;
             case AstKind.IndexAccess:
                 result = this.CheckIndexAccess(nodeId);
                 break;
             case AstKind.NewObj:
                 result = this.CheckNewObj(nodeId, expectedTypeId);
+                this.CheckCallBorrows(nodeId);
                 break;
             case AstKind.NewArray:
                 result = this.CheckNewArray(nodeId);
@@ -1675,8 +1704,13 @@ public partial class TypeChecker {
             if (localSymId > 0) {
                 Symbol ls = this.Symbols.GetSymbol(localSymId);
                 if (ls.Kind == SymbolKind.Local && !this.IsDefinitelyAssigned(localSymId)) {
-                    this.Diag.Warning("S0201", "use of possibly unassigned local variable '" + this.Interner.Get(n.NameId) + "'", n.Span);
+                    if (this.IsMoveOnlyType(ls.TypeId)) {
+                        this.Diag.Error("S0110", "use of moved or unassigned non-copyable (~Copyable) value '" + this.Interner.Get(n.NameId) + "'", n.Span);
+                    } else {
+                        this.Diag.Warning("S0201", "use of possibly unassigned local variable '" + this.Interner.Get(n.NameId) + "'", n.Span);
+                    }
                 }
+                this.CheckBorrowCapture(localSymId, ls, n.Span);
                 int identType = ls.TypeId;
                 bool isNn = false;
                 if (this.Types.GetType(identType).Kind == TypeKind.Nullable &&
@@ -2480,7 +2514,7 @@ public partial class TypeChecker {
         }
         outArgTypes = argTypes;
 
-        int resolved = this.Symbols.ResolveOverloadSubst(ownerSymId, methodNameId, argTypes, ownerTpSyms, ownerTpArgs, methodTypeArgs, this.Types);
+        int resolved = this.Symbols.ResolveOverloadSubst(ownerSymId, methodNameId, argTypes, ownerTpSyms, ownerTpArgs, methodTypeArgs, this.Types, this.CallArgumentModes(callNodeId));
         if (resolved <= 0) {
             return false;
         }
@@ -2554,6 +2588,9 @@ public partial class TypeChecker {
         int opType = this.Types.UnwrapRef(this.CheckExpr(n.A, this.Types.TypeError));
         if (this.Types.IsError(opType)) { return this.Types.TypeError; }
 
+        if (n.Op == TokenKind.PlusPlus || n.Op == TokenKind.MinusMinus || n.Op == TokenKind.Amp) {
+            this.CheckWritablePlace(n.A, "modify or take a mutable address of");
+        }
         if (n.Op != TokenKind.Amp && n.Op != TokenKind.Star) {
             int unaryOpRet = this.Types.TypeError;
             if (this.TryResolveUnaryOperator(nodeId, n.Op, opType, out unaryOpRet)) { return unaryOpRet; }
@@ -2753,12 +2790,16 @@ public partial class TypeChecker {
             this.RecordNode(n.A, discRhs, 0);
             return discRhs;
         }
-        // Mark local assigned on simple `x = ...` BEFORE reading lhs to avoid false unassigned warning,
-        // and invalidate prior non-null narrowing so reassigning `x = null` uses the declared nullable type.
+        // Suppress read diagnostics while resolving the assignment target.
+        // Its old assignment state still applies while evaluating the RHS.
+        int assignedTarget = 0;
+        bool targetWasAssigned = false;
         if (n.Op == TokenKind.Eq && n.A >= 0 && this.Arena.GetNode(n.A).Kind == AstKind.Ident && this.curScope != null) {
             int preSym = this.curScope.LookupChain(this.Arena.GetNode(n.A).NameId);
             if (preSym > 0) {
                 if (this.IsFlowTrackedKind(preSym)) {
+                    assignedTarget = preSym;
+                    targetWasAssigned = this.IsDefinitelyAssigned(preSym);
                     this.MarkAssigned(preSym, true);
                 }
                 this.nonNullLocals[preSym] = false;
@@ -2770,11 +2811,15 @@ public partial class TypeChecker {
             this.MarkTupleTargetsAssigned(n.A);
         }
         int lhsType = this.Types.UnwrapRef(this.CheckExpr(n.A, this.Types.TypeError));
+        if (assignedTarget > 0) { this.MarkAssigned(assignedTarget, targetWasAssigned); }
+        this.CheckWritablePlace(n.A, "assign to");
         this.CheckSpanIndexWriteGuard(n.A, n.Span);
         int rhsExpected = n.Op == TokenKind.Eq ? lhsType : this.InferCompoundAssignRhsExpectedType(n.Op, lhsType);
         int rhsType = this.Types.UnwrapRef(this.CheckExpr(n.B, rhsExpected));
 
         if (n.Op == TokenKind.Eq) {
+            this.CheckValueMove(n.B);
+            if (assignedTarget > 0) { this.MarkAssigned(assignedTarget, true); }
             bool isOpIndexSet = this.TryCheckOpIndexSet(nodeId, n.A, rhsType);
             if (!isOpIndexSet && !this.IsAssignableExpr(lhsType, n.B, rhsType)) {
                 this.Diag.Error(
@@ -2909,16 +2954,14 @@ public partial class TypeChecker {
         return this.Types.TypeError;
     }
 
-    // `this[int]` and `this[string]` on one class: choose by index argument types (exact match
-    // beats an implicit conversion); the first declared indexer stays the fallback.
+    // Prefer exact index argument types over implicit conversions.
     private int ResolveIndexerOverload(int ownerSym, int targetType, List<int> idxTypes) {
-        int first = this.Symbols.LookupMember(ownerSym, this.symIndexer);
         List<int> cands = this.Symbols.LookupMembers(ownerSym, this.symIndexer);
-        if (cands == null || cands.Count < 2 || idxTypes == null) { return first; }
+        if (cands.Count == 0) { return 0; }
         SemaType ti = this.Types.GetType(targetType);
         List<int> tpSyms = ti.Kind == TypeKind.GenericInst ? this.Symbols.GetTypeParamList(ownerSym) : null;
         List<int> tpArgs = ti.Kind == TypeKind.GenericInst ? this.Types.GetTypeArgs(targetType) : null;
-        int best = first;
+        int best = 0;
         int bestScore = 1 << 30;
         for (int c = 0; c < cands.Count; c = c + 1) {
             int cand = cands[c];
@@ -3107,10 +3150,12 @@ public partial class TypeChecker {
         bool savedAsync = this.curIsAsync;
         int savedLoop = this.loopDepth;
         int savedSwitch = this.switchDepth;
+        Scope savedLambdaScope = this.lambdaScope;
         List<int> savedLambdaOuts = this.curOutParams;
         this.curOutParams = null;
 
         this.curScope = new Scope(savedScope, this.curMethodSymId);
+        this.lambdaScope = this.curScope;
         this.curIsAsync = (n.Flags & AstFlags.Async()) != 0;
         this.loopDepth = 0;
         this.switchDepth = 0;
@@ -3152,6 +3197,7 @@ public partial class TypeChecker {
                 this.loopDepth = savedLoop;
                 this.switchDepth = savedSwitch;
                 this.curOutParams = savedLambdaOuts;
+                this.lambdaScope = savedLambdaScope;
                 return paramTypes[0];
             }
         }
@@ -3180,6 +3226,7 @@ public partial class TypeChecker {
         this.loopDepth = savedLoop;
         this.switchDepth = savedSwitch;
         this.curOutParams = savedLambdaOuts;
+        this.lambdaScope = savedLambdaScope;
 
         if (isAsyncLambda && this.Types.GetType(inferredRet).Kind != TypeKind.Task) {
             inferredRet = this.Types.MakeTask(inferredRet);

@@ -27,6 +27,15 @@ if(NOT compile_log MATCHES "${EXPECT_REGEX}")
   message(FATAL_ERROR
     "compiler failed without the expected diagnostic '${EXPECT_REGEX}':\n${compile_log}")
 endif()
+# Optional Stage2 error locations for fixtures covering several independent failures.
+if(DEFINED EXPECT_ERROR_LINES)
+  get_filename_component(_src_stem "${SRC}" NAME_WE)
+  foreach(_line IN LISTS EXPECT_ERROR_LINES)
+    if(NOT compile_log MATCHES "${_src_stem}\\.zan:${_line}:[0-9]+: ${EXPECT_REGEX}")
+      message(FATAL_ERROR "expected a diagnostic at ${_src_stem}.zan:${_line}:\n${compile_log}")
+    endif()
+  endforeach()
+endif()
 # 可选：断言某条诊断不出现（A382③ 抑制类用例：被 #pragma/--suppress 静默
 # 的告警不得出现在日志里）。留空则不检查。
 if(DEFINED EXPECT_REGEX_NOT)

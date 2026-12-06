@@ -292,6 +292,7 @@ public partial class TypeChecker {
 
     private int ResolveBestExtensionOverload(
         int methodNameId,
+        List<int> argModes,
         int recvType,
         List<int> argTypes,
         List<int> methodTypeArgs,
@@ -337,7 +338,7 @@ public partial class TypeChecker {
             }
 
             int nsDepth = this.ComputeLocalExtensionScopeDepth(mid);
-            int score = this.Symbols.ScoreCallable(mid, fullArgs, effTpSyms, effTpArgs, this.Types, nsDepth);
+            int score = this.Symbols.ScoreCallable(mid, fullArgs, effTpSyms, effTpArgs, this.Types, nsDepth, argModes);
             if (score < 0) { continue; }
 
             // Tie-break: non-generic beats generic (`Has(List<string>, string)` vs `Has<T>(List<T>, T)`).
@@ -398,6 +399,7 @@ public partial class TypeChecker {
         List<int> inferredArgs = null;
         int resolved = this.ResolveBestExtensionOverload(
             methodNameId,
+            this.CallArgumentModes(callNodeId, 1),
             recvType,
             argTypes,
             methodTypeArgs,
@@ -1124,6 +1126,314 @@ public partial class TypeChecker {
                     this.RecordNode(tId, inferredElemType, symId);
                     List<int> sub = this.TupleShapeElemTypes(srcShapeNode);
                     if (sub != null) { this.symTupleElemTypes[symId] = sub; }
+                }
+            }
+        }
+    }
+
+    private int PlaceSymbol(int nodeId) {
+        return nodeId >= 0 && nodeId < this.NodeSymbols.Length ? this.NodeSymbols[nodeId] : 0;
+    }
+
+    private bool IsStructType(int typeId) {
+        int sid = this.Types.GetType(this.Types.UnwrapRef(typeId)).SymId;
+        return sid > 0 && this.Symbols.GetSymbol(sid).Kind == SymbolKind.Struct;
+    }
+
+    private bool IsMoveOnlyType(int typeId) {
+        int sid = this.Types.GetType(this.Types.UnwrapRef(typeId)).SymId;
+        return sid > 0 && (this.Symbols.GetSymbol(sid).ExtraFlags & SymExtraFlags.NonCopyable()) != 0;
+    }
+
+    private bool IsReadonlyStructMethod(int methodId) {
+        if (methodId <= 0) { return false; }
+        Symbol method = this.Symbols.GetSymbol(methodId);
+        return method.Kind == SymbolKind.Method && !method.IsStatic() && method.ParentSymId > 0 &&
+            (method.Flags & AstFlags.Readonly()) != 0 && this.Symbols.GetSymbol(method.ParentSymId).Kind == SymbolKind.Struct;
+    }
+
+    // A value-type member shares the storage of its receiver. A class reference
+    // introduces a separate object, even when the reference slot is readonly.
+    private int EnclosingPlace(int nodeId) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Kind == AstKind.RefExpr || n.Kind == AstKind.NamedArg) { return n.A; }
+        if ((n.Kind == AstKind.MemberAccess || n.Kind == AstKind.IndexAccess) && n.A >= 0 &&
+            (this.IsStructType(this.NodeTypes[n.A]) || this.Arena.GetNode(n.A).Kind == AstKind.ThisExpr)) { return n.A; }
+        return -1;
+    }
+
+    private bool IsReceiverPlace(int nodeId) {
+        for (int cur = nodeId; cur >= 0; cur = this.EnclosingPlace(cur)) {
+            AstNode n = this.Arena.GetNode(cur);
+            if (n.Kind == AstKind.ThisExpr) { return true; }
+            int sid = this.PlaceSymbol(cur);
+            if (n.Kind == AstKind.Ident && sid > 0) {
+                Symbol s = this.Symbols.GetSymbol(sid);
+                return !s.IsStatic() && (s.Kind == SymbolKind.Field || s.Kind == SymbolKind.Property);
+            }
+        }
+        return false;
+    }
+
+    private string ReadonlyPlace(int nodeId) {
+        if (this.IsReadonlyStructMethod(this.curMethodSymId) && this.IsReceiverPlace(nodeId)) {
+            return "'this' or its instance members in a 'readonly' struct method";
+        }
+        for (int cur = nodeId; cur >= 0; cur = this.EnclosingPlace(cur)) {
+            int sid = this.PlaceSymbol(cur);
+            if (sid <= 0) { continue; }
+            Symbol s = this.Symbols.GetSymbol(sid);
+            if (s.Kind == SymbolKind.Param && (s.Flags & AstFlags.In()) != 0) {
+                return "readonly 'in' parameter '" + this.Interner.Get(s.NameId) + "' or its members";
+            }
+            if (s.Kind == SymbolKind.Local && (s.Flags & (AstFlags.Ref() | AstFlags.Readonly())) == (AstFlags.Ref() | AstFlags.Readonly())) {
+                return "'ref readonly' local '" + this.Interner.Get(s.NameId) + "' or its members";
+            }
+            if (s.Kind == SymbolKind.Method && this.Arena.GetNode(cur).Kind == AstKind.Call && (s.Flags & AstFlags.RefReadonly()) != 0) {
+                return "'ref readonly' return value of '" + this.Interner.Get(s.NameId) + "'";
+            }
+            if (s.Kind == SymbolKind.Field && (s.Flags & AstFlags.Readonly()) != 0) {
+                if (this.curMethodSymId > 0) {
+                    Symbol method = this.Symbols.GetSymbol(this.curMethodSymId);
+                    if (method.Kind == SymbolKind.Ctor && method.ParentSymId == s.ParentSymId &&
+                        (s.IsStatic() || this.IsReceiverPlace(cur))) { continue; }
+                }
+                return "readonly field '" + this.Interner.Get(s.NameId) + "'";
+            }
+        }
+        return "";
+    }
+
+    private void CheckWritablePlace(int nodeId, string action) {
+        if (nodeId < 0) { return; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Kind == AstKind.TupleExpr) {
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                this.CheckWritablePlace(this.Arena.GetChild(nodeId, i), action);
+            }
+            return;
+        }
+        string place = this.ReadonlyPlace(nodeId);
+        if (place.Length > 0) {
+            this.Diag.Error("S0110", "cannot " + action + " " + place, this.Arena.GetNode(nodeId).Span);
+        }
+        if (this.curMethodSymId > 0 && this.IsReceiverPlace(nodeId)) {
+            this.receiverWrites[this.curMethodSymId] = true;
+        }
+    }
+
+    private void CheckValueMove(int nodeId) {
+        // Ref expressions form aliases and do not consume the underlying value.
+        if (nodeId >= 0 && this.Arena.GetNode(nodeId).Kind == AstKind.RefExpr) { return; }
+        if (nodeId < 0 || !this.IsMoveOnlyType(this.NodeTypes[nodeId])) { return; }
+        string place = this.ReadonlyPlace(nodeId);
+        if (place.Length > 0) {
+            this.Diag.Error("S0110", "cannot move non-copyable (~Copyable) value out of " + place, this.Arena.GetNode(nodeId).Span);
+            return;
+        }
+        if (this.Arena.GetNode(nodeId).Kind != AstKind.Ident) { return; }
+        int sid = this.PlaceSymbol(nodeId);
+        if (sid > 0 && this.IsFlowTrackedKind(sid)) { this.MarkAssigned(sid, false); }
+    }
+
+    private int FindInBorrowSource(int nodeId) {
+        for (int cur = nodeId; cur >= 0;) {
+            int sid = this.PlaceSymbol(cur);
+            if (sid > 0) {
+                Symbol s = this.Symbols.GetSymbol(sid);
+                if (s.Kind == SymbolKind.Param && (s.Flags & AstFlags.In()) != 0) { return sid; }
+                if (s.Kind == SymbolKind.Local && (s.Flags & AstFlags.Ref()) != 0) {
+                    cur = this.Arena.GetNode(s.AstNodeId).B;
+                    continue;
+                }
+            }
+            cur = this.EnclosingPlace(cur);
+        }
+        return 0;
+    }
+
+    private void CheckBorrowReturn(int nodeId) {
+        if (this.Types.GetType(this.curReturnTypeId).Kind != TypeKind.Ref) {
+            this.CheckValueMove(nodeId);
+            return;
+        }
+        int inSource = this.FindInBorrowSource(nodeId);
+        if (inSource > 0) {
+            this.Diag.Error("S0110", "cannot return readonly 'in' parameter '" +
+                this.Interner.Get(this.Symbols.GetSymbol(inSource).NameId) + "' by 'ref'", this.Arena.GetNode(nodeId).Span);
+        } else if (this.curMethodSymId > 0 && (this.Symbols.GetSymbol(this.curMethodSymId).Flags & AstFlags.RefReadonly()) == 0) {
+            this.CheckWritablePlace(nodeId, "return mutable 'ref' to");
+        }
+    }
+
+    private void CheckBorrowCapture(int symId, Symbol s, SourceSpan span) {
+        if (this.lambdaScope == null || (s.Flags & (AstFlags.In() | AstFlags.Ref() | AstFlags.Out())) == 0) { return; }
+        Scope scope = this.curScope;
+        while (scope != null) {
+            if (scope.LookupLocal(s.NameId) == symId) { return; }
+            if (scope == this.lambdaScope) { break; }
+            scope = scope.Parent;
+        }
+        this.Diag.Error("S0110", "cannot capture by-ref variable '" + this.Interner.Get(s.NameId) + "' in a lambda", span);
+    }
+
+    private void CheckReadonlyMethodDecl(int symId, SourceSpan span) {
+        Symbol method = this.Symbols.GetSymbol(symId);
+        if ((method.Flags & AstFlags.Readonly()) != 0 && !this.IsReadonlyStructMethod(symId)) {
+            this.Diag.Error("S0110", "'readonly' modifier is only valid on struct instance methods", span);
+        }
+        int count = this.Symbols.GetParamCount(symId);
+        if (count == 0) { return; }
+        List<int> overloads = this.Symbols.LookupMembers(method.ParentSymId, method.NameId);
+        for (int i = 0; i < overloads.Count; i = i + 1) {
+            int otherId = overloads[i];
+            Symbol other = this.Symbols.GetSymbol(otherId);
+            if (other.Kind != SymbolKind.Method || other.ParentSymId != method.ParentSymId ||
+                other.AstNodeId >= method.AstNodeId || this.Symbols.GetParamCount(otherId) != count ||
+                this.Symbols.GetTypeParamCount(otherId) != this.Symbols.GetTypeParamCount(symId)) { continue; }
+            bool changesIn = false;
+            bool same = true;
+            for (int j = 0; j < count && same; j = j + 1) {
+                Symbol a = this.Symbols.GetSymbol(this.Symbols.GetParam(symId, j));
+                Symbol b = this.Symbols.GetSymbol(this.Symbols.GetParam(otherId, j));
+                int modes = (a.Flags ^ b.Flags) & (AstFlags.In() | AstFlags.Ref() | AstFlags.Out());
+                changesIn = changesIn || (modes & AstFlags.In()) != 0;
+                same = this.Types.UnwrapRef(a.TypeId) == this.Types.UnwrapRef(b.TypeId) &&
+                    (modes == 0 || (modes & AstFlags.In()) != 0);
+            }
+            if (same && changesIn) {
+                this.Diag.Error("S0114", "duplicate method '" + this.Interner.Get(method.NameId) + "' with the same parameter types", span);
+                return;
+            }
+        }
+    }
+
+    private int ArgumentBorrowMode(int nodeId) {
+        if (nodeId < 0) { return 0; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Kind == AstKind.NamedArg) { n = this.Arena.GetNode(n.A); }
+        if (n.Kind != AstKind.RefExpr) { return 0; }
+        if (n.Op == TokenKind.KwIn) { return AstFlags.In(); }
+        return n.Op == TokenKind.KwOut ? AstFlags.Out() : AstFlags.Ref();
+    }
+
+    private List<int> CallArgumentModes(int nodeId, int implicitArgs = 0) {
+        AstNode call = this.Arena.GetNode(nodeId);
+        List<int> modes = null;
+        for (int i = 0; i < call.ListLen; i = i + 1) {
+            int mode = this.ArgumentBorrowMode(this.Arena.GetChild(nodeId, i));
+            if (mode == 0 && modes == null) { continue; }
+            if (modes == null) {
+                modes = new List<int>();
+                for (int j = 0; j < i + implicitArgs; j = j + 1) { modes.Add(0); }
+            }
+            modes.Add(mode);
+        }
+        return modes;
+    }
+
+    private void CheckCallBorrows(int nodeId) {
+        int methodId = this.PlaceSymbol(nodeId);
+        if (methodId <= 0) { return; }
+        Symbol method = this.Symbols.GetSymbol(methodId);
+        if (method.Kind != SymbolKind.Method && method.Kind != SymbolKind.Ctor) { return; }
+        AstNode call = this.Arena.GetNode(nodeId);
+        AstNode callee = call.A >= 0 ? this.Arena.GetNode(call.A) : call;
+        int paramCount = this.Symbols.GetParamCount(methodId);
+        int first = 0;
+        if (call.Kind == AstKind.Call && callee.Kind == AstKind.MemberAccess && method.IsStatic() && paramCount > 0) {
+            Symbol receiver = this.Symbols.GetSymbol(this.Symbols.GetParam(methodId, 0));
+            int recvSym = this.PlaceSymbol(callee.A);
+            if ((receiver.Flags & AstFlags.ThisParam()) != 0 &&
+                (recvSym <= 0 || !this.Symbols.GetSymbol(recvSym).IsTypeSymbol())) {
+                if ((receiver.Flags & AstFlags.Ref()) != 0) {
+                    this.CheckWritablePlace(callee.A, "pass as mutable extension receiver");
+                }
+                first = 1;
+            }
+        }
+        for (int i = 0; i < call.ListLen; i = i + 1) {
+            int arg = this.Arena.GetChild(nodeId, i);
+            if (this.Arena.GetNode(arg).Kind == AstKind.NamedArg) { arg = this.Arena.GetNode(arg).A; }
+            int mode = this.ArgumentBorrowMode(arg);
+            int flags = i + first < paramCount ? this.Symbols.GetSymbol(this.Symbols.GetParam(methodId, i + first)).Flags : 0;
+            if (!this.Symbols.AcceptsBorrowMode(flags, mode)) {
+                string message = "cannot pass 'ref' or 'out' to an 'in' parameter";
+                if (mode == AstFlags.In()) {
+                    message = (flags & (AstFlags.Ref() | AstFlags.Out())) != 0 ?
+                        "argument for a 'ref' or 'out' parameter cannot be passed with 'in'" :
+                        "cannot pass argument with 'in' to a parameter that is not declared 'in'";
+                }
+                this.Diag.Error("S0114", message, this.Arena.GetNode(arg).Span);
+            } else if ((flags & AstFlags.In()) != 0) {
+                this.CheckInArgument(arg);
+            } else if (((mode | flags) & (AstFlags.Ref() | AstFlags.Out())) != 0) {
+                this.CheckWritablePlace(arg, "pass as 'ref' or 'out'");
+            } else {
+                this.CheckValueMove(arg);
+            }
+        }
+        if (call.Kind == AstKind.Call && method.Kind == SymbolKind.Method && !method.IsStatic()) {
+            this.RecordReceiverCall(nodeId, callee, methodId, method);
+        }
+    }
+
+    private void CheckInArgument(int argId) {
+        for (int cur = argId; cur >= 0; cur = this.EnclosingPlace(cur)) {
+            int sid = this.PlaceSymbol(cur);
+            if (sid <= 0 || !this.IsFlowTrackedKind(sid) || this.IsDefinitelyAssigned(sid)) { continue; }
+            Symbol s = this.Symbols.GetSymbol(sid);
+            if (!this.IsMoveOnlyType(s.TypeId)) {
+                this.Diag.Error("S0114", "use of unassigned variable '" + this.Interner.Get(s.NameId) + "' as an 'in' argument", this.Arena.GetNode(cur).Span);
+            }
+            return;
+        }
+    }
+
+    private void RecordReceiverCall(int nodeId, AstNode callee, int methodId, Symbol method) {
+        if ((method.Flags & AstFlags.Readonly()) != 0) { return; }
+        bool implicitThis = callee.Kind == AstKind.Ident && method.ParentSymId == this.curTypeSymId;
+        int recv = callee.Kind == AstKind.MemberAccess ? callee.A : -1;
+        if (!implicitThis && (recv < 0 || !this.IsStructType(this.NodeTypes[recv]))) { return; }
+        bool onThis = implicitThis || this.IsReceiverPlace(recv);
+        if (onThis && this.IsReadonlyStructMethod(this.curMethodSymId)) {
+            this.Diag.Error("S0110", "cannot call non-readonly method '" + this.Interner.Get(method.NameId) +
+                "' from a 'readonly' struct method", this.Arena.GetNode(nodeId).Span);
+        } else if (recv >= 0 && this.ReadonlyPlace(recv).Length > 0) {
+            this.readonlyReceiverCalls.Add(nodeId);
+        } else if (onThis && this.curMethodSymId > 0 && method.ParentSymId > 0 &&
+            this.Symbols.GetSymbol(method.ParentSymId).Kind == SymbolKind.Struct) {
+            List<int> calls = null;
+            if (!this.receiverCalls.TryGetValue(this.curMethodSymId, out calls)) {
+                calls = new List<int>();
+                this.receiverCalls[this.curMethodSymId] = calls;
+            }
+            calls.Add(methodId);
+        }
+    }
+
+    // Use the bound call graph after all bodies have been checked. A receiver
+    // may call a helper in a later source file or through a recursive cycle.
+    private void CheckReadonlyReceiverCalls() {
+        for (int i = 0; i < this.readonlyReceiverCalls.Count; i = i + 1) {
+            int nodeId = this.readonlyReceiverCalls[i];
+            int methodId = this.PlaceSymbol(nodeId);
+            List<int> pending = new List<int>();
+            Dictionary<int, bool> visited = new Dictionary<int, bool>();
+            pending.Add(methodId);
+            for (int j = 0; j < pending.Count; j = j + 1) {
+                int current = pending[j];
+                if (visited.ContainsKey(current)) { continue; }
+                visited[current] = true;
+                if (this.receiverWrites.ContainsKey(current)) {
+                    this.Diag.Error("S0110", "cannot call mutating method '" +
+                        this.Interner.Get(this.Symbols.GetSymbol(methodId).NameId) + "' on readonly target",
+                        this.Arena.GetNode(nodeId).Span);
+                    break;
+                }
+                List<int> calls = null;
+                if (this.receiverCalls.TryGetValue(current, out calls)) {
+                    for (int k = 0; k < calls.Count; k = k + 1) { pending.Add(calls[k]); }
                 }
             }
         }

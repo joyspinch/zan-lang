@@ -8526,6 +8526,27 @@ add_test(NAME diag_borrow_readonly_method_ref
 set_tests_properties(diag_borrow_readonly_method_ref PROPERTIES
   WILL_FAIL TRUE TIMEOUT 60)
 
+# Exercise the pure Zan frontend and require an error for each operation in the fixtures.
+set(_borrow_in_readonly_mut_lines 16 17 18 19 20 21 22 23 26 27)
+set(_borrow_in_ownership_lines 14 15 17 23 30 33)
+set(_borrow_in_call_lines 7 11 12 13 16 18)
+set(_borrow_readonly_method_ref_diag_lines
+  8 11 14 17 20 22 36 37 64 69 74 78 90 91 92 93 94 95
+  99 100 101 102 103 104 107 108 112 113 114 117)
+foreach(_borrow_case IN ITEMS borrow_in_readonly_mut borrow_in_ownership
+    borrow_in_call borrow_readonly_method_ref_diag)
+  add_test(NAME diag_zanc2_${_borrow_case}
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC=${_zanc2_stage2_exe}
+      -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/${_borrow_case}.zan
+      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_zanc2_${_borrow_case}${_exe_ext}
+      "-DZANC_ARGS=--auto-stdlib;--check-only"
+      "-DEXPECT_REGEX=error\\[S011[04]\\]"
+      "-DEXPECT_ERROR_LINES=${_${_borrow_case}_lines}"
+      -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
+  set_tests_properties(diag_zanc2_${_borrow_case} PROPERTIES TIMEOUT 60 LABELS stage2)
+endforeach()
+
 # Constructor arguments must reject `null` for value types (primitive/struct/enum).
 add_test(NAME diag_ctor_null_value_arg
   COMMAND ${CMAKE_COMMAND}
@@ -8884,6 +8905,18 @@ add_test(NAME diag_index_write_wrong_type
     "-DEXPECT_REGEX=no .Bag. indexer accepts this assignment"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_index_write_wrong_type PROPERTIES TIMEOUT 60)
+
+foreach(_case index_wrong_type index_write_wrong_type)
+  add_test(NAME diag_zanc2_${_case}
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC=${_zanc2_stage2_exe}
+      -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/${_case}.zan
+      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_zanc2_${_case}${_exe_ext}
+      -DZANC_ARGS=--check-only
+      "-DEXPECT_REGEX=S0118.*cannot apply indexing to type '([^']*\\.)?Bag'"
+      -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
+  set_tests_properties(diag_zanc2_${_case} PROPERTIES TIMEOUT 60 LABELS stage2)
+endforeach()
 
 # 值类型 ↔ object：Zan 没有装箱设施。
 # 显式装箱 `(object)42` 此前被 checker 无条件放行，irgen 把整数值 IntToPtr
