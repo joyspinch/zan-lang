@@ -718,78 +718,95 @@ public class CpuGuiBackend : IGuiBackend {
         }
     }
 
-    // ---- Drop Shadow ----
+    // ---- Drop / inset shadow (CSS Gaussian) ----
+    // 模糊半径 B 按 CSS 取 σ = B/2，影响范围 3σ = 1.5B。圆角矩形的高斯卷积按 Evan Wallace 的
+    // 闭式解：x 方向对每条水平切线做 erf 解析积分，y 方向对 [-3σ, 3σ]（夹到矩形）做 8 点中点积分
+    // （4 点在小 σ 大圆角处误差到 12 级，8 点各形状相对精确高斯 ≤4 级）。
+    // GL 着色器（GuiGlShaders zshadow）用同一公式与同一 erf 近似，两端只差 float/double 取整。
 
-    private static uint ShadowEvalColor(double d, double half, double inv, uint color, uint sa, uint rgb) {
-        double t = (d + half) * inv;
-        if (t <= 0.0) { return color; }
-        if (t >= 1.0) { return 0U; }
-        int covI = (int)((1.0 - t * t * (3.0 - 2.0 * t)) * 255.0);
+    internal static int ShadowReachPx(int blur) { return blur <= 0 ? 0 : (blur * 3 + 1) / 2 + 1; }
+
+    // Abramowitz–Stegun 7.1.27 的有理近似（与着色器 zerf 相同），|误差| < 5e-4。
+    internal static double ShadowErf(double x) {
+        double sgn = x < 0.0 ? -1.0 : 1.0;
+        double a = x < 0.0 ? -x : x;
+        double t = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a;
+        t = t * t;
+        return sgn - sgn / (t * t);
+    }
+
+    // 一行的 8 个积分样本：权重 w[k] 与切线半宽 c[k]；返回 false 表示整行无贡献。
+    // py：像素中心相对矩形中心的 y；hx/hy：半宽高；r：圆角；sigma：标准差。
+    internal static bool ShadowRowSamples(double py, double hx, double hy, double r, double sigma,
+                                          double[] w, double[] c) {
+        double low = py - hy;
+        double high = py + hy;
+        double lim = 3.0 * sigma;
+        double st = -lim < low ? low : (-lim > high ? high : -lim);
+        double en = lim < low ? low : (lim > high ? high : lim);
+        double step = (en - st) * 0.125;
+        if (step <= 0.0) { return false; }
+        double inv2s2 = 1.0 / (2.0 * sigma * sigma);
+        double norm = step / (2.5066282746310002 * sigma);
+        for (int k = 0; k < 8; k = k + 1) {
+            double yk = st + step * ((double)k + 0.5);
+            w[k] = Math.Exp(-(yk * yk) * inv2s2) * norm;
+            double yy = py - yk;
+            double ay = yy < 0.0 ? -yy : yy;
+            double delta = hy - r - ay;
+            if (delta > 0.0) { delta = 0.0; }
+            double q = r * r - delta * delta;
+            c[k] = hx - r + (q > 0.0 ? Math.Sqrt(q) : 0.0);
+        }
+        return true;
+    }
+
+    // ShadowErf 的查表版：[-4, 4] 按 1/256 线性插值（插值误差 < 2e-6，远低于 8 位量化），
+    // 每像素 16 次求值省掉除法与多项式。|x| ≥ 4 时近似值与 ±1 只差 2e-6。
+    private static double[] erfLut;
+    private static double[] ErfLut() {
+        double[] lut = CpuGuiBackend.erfLut;
+        if (lut != null) { return lut; }
+        lut = new double[2050];
+        for (int i = 0; i < 2050; i = i + 1) { lut[i] = CpuGuiBackend.ShadowErf(((double)i - 1024.0) / 256.0); }
+        CpuGuiBackend.erfLut = lut;
+        return lut;
+    }
+
+    internal static double ShadowRowValue(double px, double kk, double[] w, double[] c) {
+        double[] lut = CpuGuiBackend.ErfLut();
+        double v = 0.0;
+        for (int k = 0; k < 8; k = k + 1) {
+            double ta = (px + c[k]) * kk * 256.0 + 1024.0;
+            double tb = (px - c[k]) * kk * 256.0 + 1024.0;
+            double ea;
+            double eb;
+            if (ta <= 0.0) { ea = -1.0; } else if (ta >= 2048.0) { ea = 1.0; }
+            else { int ia = (int)ta; double fa = ta - (double)ia; ea = lut[ia] + (lut[ia + 1] - lut[ia]) * fa; }
+            if (tb <= 0.0) { eb = -1.0; } else if (tb >= 2048.0) { eb = 1.0; }
+            else { int ib = (int)tb; double fb = tb - (double)ib; eb = lut[ib] + (lut[ib + 1] - lut[ib]) * fb; }
+            v = v + w[k] * 0.5 * (ea - eb);
+        }
+        return v;
+    }
+
+    private static uint ShadowColorOf(double v, uint sa, uint rgb) {
+        int covI = (int)(v * 255.0 + 0.5);
         if (covI <= 0) { return 0U; }
-        if (covI >= 255) { return color; }
+        if (covI > 255) { covI = 255; }
         uint a = GuiColorOps.Div255(sa * (uint)covI);
         return a == 0U ? 0U : ((a << 24) | rgb);
     }
 
-    private static void ShadowFillSpan(uint[] pixels, int offset, int count, uint sc) {
-        uint sa = (sc >> 24) & 255U;
-        if (count <= 0 || sa == 0U) { return; }
-        if (sa == 255U) { CpuGuiBackend.FillRunConst(pixels, offset, count, sc); }
-        else { CpuGuiBackend.BlendRunConst(pixels, offset, count, sc); }
-    }
+    private double[] shadowW = new double[8];
+    private double[] shadowC = new double[8];
+    private double[] shadowPrevW = new double[8];
+    private double[] shadowPrevC = new double[8];
+    private uint[] shadowRow;
 
-    private void ShadowFillLrBand(
-        GuiSurface s, int bx0, int bx1, int by0, int by1, double cx, double ex,
-        double rd, double half, double inv, uint color, uint sa, uint rgb
-    ) {
-        int bw = bx1 - bx0;
-        if (bw <= 0 || by1 <= by0) { return; }
-        uint[] ramp = this.EnsureGradLutScratch(bw);
-        bool any = false;
-        for (int k = 0; k < bw; k = k + 1) {
-            double qx = Math.Abs((double)(bx0 + k) + 0.5 - cx) - ex;
-            uint sc = CpuGuiBackend.ShadowEvalColor(qx - rd, half, inv, color, sa, rgb);
-            ramp[k] = sc;
-            if (sc != 0U) { any = true; }
-        }
-        if (!any) { return; }
-        for (int py = by0; py < by1; py = py + 1) {
-            int row = py * s.Stride + bx0;
-            for (int k = 0; k < bw; k = k + 1) {
-                if (ramp[k] != 0U) { s.Pixels[row + k] = GuiColorOps.BlendOver(s.Pixels[row + k], ramp[k]); }
-            }
-        }
-    }
-
-    private static void ShadowFillCorner(
-        GuiSurface s, int bx0, int bx1, int by0, int by1, double cx, double cy,
-        double ex, double ey, double rd, double half, double inv, uint color, uint sa, uint rgb
-    ) {
-        if (bx1 <= bx0 || by1 <= by0) { return; }
-        double maxD = rd + half;
-        double maxD2 = maxD * maxD;
-        double minD = rd - half;
-        double minD2 = minD > 0.0 ? minD * minD : -1.0;
-        for (int py = by0; py < by1; py = py + 1) {
-            double qy = Math.Abs((double)py + 0.5 - cy) - ey;
-            double qy2 = qy * qy;
-            if (qy2 >= maxD2) { continue; }
-            int row = py * s.Stride;
-            for (int px = bx0; px < bx1; px = px + 1) {
-                double qx = Math.Abs((double)px + 0.5 - cx) - ex;
-                double d2 = qx * qx + qy2;
-                if (d2 >= maxD2) { continue; }
-                if (d2 <= minD2) { s.Pixels[row + px] = GuiColorOps.BlendOver(s.Pixels[row + px], color); continue; }
-                uint sc = CpuGuiBackend.ShadowEvalColor(Math.Sqrt(d2) - rd, half, inv, color, sa, rgb);
-                if (sc != 0U) { s.Pixels[row + px] = GuiColorOps.BlendOver(s.Pixels[row + px], sc); }
-            }
-        }
-    }
-
-    private static uint ShadowMidColor(int px, double cx, double ex, double qy, double rd, double half, double inv,
-                                       uint color, uint sa, uint rgb) {
-        double qx = Math.Abs((double)px + 0.5 - cx) - ex;
-        return CpuGuiBackend.ShadowEvalColor((qx > qy ? qx : qy) - rd, half, inv, color, sa, rgb);
+    private uint[] EnsureShadowRow(int n) {
+        if (this.shadowRow == null || this.shadowRow.Length < n) { this.shadowRow = new uint[n + 64]; }
+        return this.shadowRow;
     }
 
     public void ShadowRound(GuiSurface surface, int x, int y, int w, int h, int radius, int blur, uint color) {
@@ -799,78 +816,166 @@ public class CpuGuiBackend : IGuiBackend {
         if (sa == 0U) { return; }
         uint rgb = color & 0x00FFFFFFU;
         int r = GuiColorOps.ClampInt(radius, 0, (w < h ? w : h) / 2);
+        int reach = CpuGuiBackend.ShadowReachPx(blur);
 
-        int x0 = GuiColorOps.ClampInt(x - blur, surface.ClipX0, surface.ClipX1);
-        int y0 = GuiColorOps.ClampInt(y - blur, surface.ClipY0, surface.ClipY1);
-        int x1 = GuiColorOps.ClampInt(x + w + blur, surface.ClipX0, surface.ClipX1);
-        int y1 = GuiColorOps.ClampInt(y + h + blur, surface.ClipY0, surface.ClipY1);
+        int x0 = GuiColorOps.ClampInt(x - reach, surface.ClipX0, surface.ClipX1);
+        int y0 = GuiColorOps.ClampInt(y - reach, surface.ClipY0, surface.ClipY1);
+        int x1 = GuiColorOps.ClampInt(x + w + reach, surface.ClipX0, surface.ClipX1);
+        int y1 = GuiColorOps.ClampInt(y + h + reach, surface.ClipY0, surface.ClipY1);
         if (x0 >= x1 || y0 >= y1) { return; }
         surface.MarkDirty(x0, y0, x1, y1);
 
-        double cx = (double)x + (double)w * 0.5;
-        double cy = (double)y + (double)h * 0.5;
-        double ex = (double)w * 0.5 - (double)r;
-        double ey = (double)h * 0.5 - (double)r;
-        double half = (double)blur * 0.5;
-        double inv = 1.0 / (double)blur;
+        double sigma = (double)blur * 0.5;
+        double kk = 0.7071067811865476 / sigma;
+        double hx = (double)w * 0.5;
+        double hy = (double)h * 0.5;
         double rd = (double)r;
-
-        int lx0 = x0; int lx1 = GuiColorOps.ClampInt(x + r, x0, x1);
-        int mx0 = lx1; int mx1 = GuiColorOps.ClampInt(x + w - r, lx1, x1);
-        int rx0 = mx1; int rx1 = x1;
-        int ty0 = y0; int ty1 = GuiColorOps.ClampInt(y + r, y0, y1);
-        int my0 = ty1; int my1 = GuiColorOps.ClampInt(y + h - r, ty1, y1);
-        int by0 = my1; int by1 = y1;
-
-        if (mx1 > mx0) {
-            int mw = mx1 - mx0;
-            for (int py = ty0; py < ty1; py = py + 1) {
-                uint sc = CpuGuiBackend.ShadowEvalColor(Math.Abs((double)py + 0.5 - cy) - ey - rd, half, inv, color, sa, rgb);
-                if (sc != 0U) { CpuGuiBackend.ShadowFillSpan(surface.Pixels, py * surface.Stride + mx0, mw, sc); }
-            }
-            for (int py = by0; py < by1; py = py + 1) {
-                uint sc = CpuGuiBackend.ShadowEvalColor(Math.Abs((double)py + 0.5 - cy) - ey - rd, half, inv, color, sa, rgb);
-                if (sc != 0U) { CpuGuiBackend.ShadowFillSpan(surface.Pixels, py * surface.Stride + mx0, mw, sc); }
-            }
-        }
-
-        if (my1 > my0) {
-            this.ShadowFillLrBand(surface, lx0, lx1, my0, my1, cx, ex, rd, half, inv, color, sa, rgb);
-            this.ShadowFillLrBand(surface, rx0, rx1, my0, my1, cx, ex, rd, half, inv, color, sa, rgb);
-            if (mx1 > mx0) {
-                // 阴影内部（距边超过半个模糊宽度）颜色恒为 color：按整段常量混合，只有靠近左右
-                // 边的模糊带逐像素求值。高 DPI 下卡片面积按平方增长，这里是阴影的主要开销。
-                double lim = ex + rd - half;
-                for (int py = my0; py < my1; py = py + 1) {
-                    double qy = Math.Abs((double)py + 0.5 - cy) - ey;
-                    int row = py * surface.Stride;
-                    int s0 = mx1;
-                    int s1 = mx0 - 1;
-                    if (lim >= 0.0 && CpuGuiBackend.ShadowEvalColor(qy - rd, half, inv, color, sa, rgb) == color) {
-                        s0 = GuiColorOps.ClampInt((int)Math.Ceiling(cx - lim - 0.5), mx0, mx1);
-                        s1 = GuiColorOps.ClampInt((int)Math.Floor(cx + lim - 0.5), mx0 - 1, mx1 - 1);
-                        // 端点按逐像素公式复核（颜色随 |dx| 单调），保证与逐像素求值逐位一致。
-                        while (s0 <= s1 && CpuGuiBackend.ShadowMidColor(s0, cx, ex, qy, rd, half, inv, color, sa, rgb) != color) { s0 = s0 + 1; }
-                        while (s1 >= s0 && CpuGuiBackend.ShadowMidColor(s1, cx, ex, qy, rd, half, inv, color, sa, rgb) != color) { s1 = s1 - 1; }
-                    }
-                    if (s0 > s1) { s0 = mx1; s1 = mx1 - 1; }
-                    for (int px = mx0; px < s0; px = px + 1) {
-                        uint sc = CpuGuiBackend.ShadowMidColor(px, cx, ex, qy, rd, half, inv, color, sa, rgb);
-                        if (sc != 0U) { surface.Pixels[row + px] = GuiColorOps.BlendOver(surface.Pixels[row + px], sc); }
-                    }
-                    if (s1 >= s0) { CpuGuiBackend.BlendRunConst(surface.Pixels, row + s0, s1 - s0 + 1, color); }
-                    for (int px = (s1 >= s0 ? s1 + 1 : mx1); px < mx1; px = px + 1) {
-                        uint sc = CpuGuiBackend.ShadowMidColor(px, cx, ex, qy, rd, half, inv, color, sa, rgb);
-                        if (sc != 0U) { surface.Pixels[row + px] = GuiColorOps.BlendOver(surface.Pixels[row + px], sc); }
-                    }
+        // 像素中心相对矩形中心：px + 0.5 - (x + w/2)；2·中心为整数，故关于中心镜像的像素列精确对称。
+        int sum2 = 2 * x + w;
+        double[] ws = this.shadowW;
+        double[] cs = this.shadowC;
+        double[] pw = this.shadowPrevW;
+        double[] pc = this.shadowPrevC;
+        int span = x1 - x0;
+        uint[] row = this.EnsureShadowRow(span);
+        bool havePrev = false;
+        // 行内常量段 [k0, k1)（相对 x0）：|dx| 足够小、颜色等于中心值的像素。
+        int k0 = 0;
+        int k1 = 0;
+        uint mid = 0U;
+        // 剖面关于中心行对称（2·中心为整数）：只算上半（含中心）的“规范行”，同一份颜色叠到它和它的镜像行。
+        int sum2y = 2 * y + h;
+        int ciEnd = (sum2y - 1) / 2;
+        int ciStart = sum2y - y1;
+        if (y0 < ciStart) { ciStart = y0; }
+        for (int ci = ciStart; ci <= ciEnd; ci = ci + 1) {
+            int mi = sum2y - 1 - ci;
+            bool useA = ci >= y0 && ci < y1;
+            bool useB = mi != ci && mi >= y0 && mi < y1;
+            if (!useA && !useB) { continue; }
+            double dy = (double)ci + 0.5 - ((double)y + hy);
+            if (!CpuGuiBackend.ShadowRowSamples(dy, hx, hy, rd, sigma, ws, cs)) { havePrev = false; continue; }
+            bool same = havePrev;
+            if (same) {
+                for (int k = 0; k < 8; k = k + 1) {
+                    if (ws[k] != pw[k] || cs[k] != pc[k]) { same = false; break; }
                 }
             }
+            if (!same) {
+                for (int k = 0; k < 8; k = k + 1) { pw[k] = ws[k]; pc[k] = cs[k]; }
+                havePrev = true;
+                double cdx = (double)sum2 * 0.5;
+                // 中心列（或最靠近中心的列）的颜色：剖面随 |dx| 单调不增。
+                int cpx = sum2 / 2;
+                mid = CpuGuiBackend.ShadowColorOf(
+                    CpuGuiBackend.ShadowRowValue((double)cpx + 0.5 - cdx, kk, ws, cs), sa, rgb);
+                k0 = span;
+                k1 = span;
+                bool hitMid = false;
+                for (int px = x0; px < x1; px = px + 1) {
+                    int mirror = sum2 - 1 - px;
+                    int i = px - x0;
+                    if (hitMid && px <= mirror) { row[i] = mid; continue; }
+                    if (px > mirror && mirror >= x0 && mirror < x1) { row[i] = row[mirror - x0]; continue; }
+                    uint sc = CpuGuiBackend.ShadowColorOf(
+                        CpuGuiBackend.ShadowRowValue((double)px + 0.5 - cdx, kk, ws, cs), sa, rgb);
+                    row[i] = sc;
+                    if (!hitMid && sc == mid && mid != 0U) {
+                        hitMid = true;
+                        k0 = i;
+                    }
+                }
+                if (hitMid) {
+                    int mEnd = sum2 - 1 - (x0 + k0);
+                    k1 = GuiColorOps.ClampInt(mEnd - x0 + 1, k0, span);
+                } else {
+                    k0 = span;
+                    k1 = span;
+                }
+            }
+            if (useA) { CpuGuiBackend.ShadowBlendRow(surface, ci, x0, span, row, k0, k1, mid); }
+            if (useB) { CpuGuiBackend.ShadowBlendRow(surface, mi, x0, span, row, k0, k1, mid); }
         }
+    }
 
-        CpuGuiBackend.ShadowFillCorner(surface, lx0, lx1, ty0, ty1, cx, cy, ex, ey, rd, half, inv, color, sa, rgb);
-        CpuGuiBackend.ShadowFillCorner(surface, rx0, rx1, ty0, ty1, cx, cy, ex, ey, rd, half, inv, color, sa, rgb);
-        CpuGuiBackend.ShadowFillCorner(surface, lx0, lx1, by0, by1, cx, cy, ex, ey, rd, half, inv, color, sa, rgb);
-        CpuGuiBackend.ShadowFillCorner(surface, rx0, rx1, by0, by1, cx, cy, ex, ey, rd, half, inv, color, sa, rgb);
+    private static void ShadowBlendRow(GuiSurface surface, int py, int x0, int span, uint[] row, int k0, int k1, uint mid) {
+        int rowOff = py * surface.Stride + x0;
+        for (int i = 0; i < k0; i = i + 1) {
+            uint sc = row[i];
+            if (sc != 0U) { surface.Pixels[rowOff + i] = GuiColorOps.BlendOver(surface.Pixels[rowOff + i], sc); }
+        }
+        if (k1 > k0) { CpuGuiBackend.ShadowFillSpan(surface.Pixels, rowOff + k0, k1 - k0, mid); }
+        for (int i = k1; i < span; i = i + 1) {
+            uint sc = row[i];
+            if (sc != 0U) { surface.Pixels[rowOff + i] = GuiColorOps.BlendOver(surface.Pixels[rowOff + i], sc); }
+        }
+    }
+
+    private static void ShadowFillSpan(uint[] pixels, int offset, int count, uint sc) {
+        uint sa = (sc >> 24) & 255U;
+        if (count <= 0 || sa == 0U) { return; }
+        if (sa == 255U) { CpuGuiBackend.FillRunConst(pixels, offset, count, sc); }
+        else { CpuGuiBackend.BlendRunConst(pixels, offset, count, sc); }
+    }
+
+    // 圆角矩形覆盖率（像素中心有符号距离，0.5 抗锯齿带），与着色器 sd_round 同式。
+    internal static double RoundRectCoverage(double px, double py, double hx, double hy, double r) {
+        double qx = (px < 0.0 ? -px : px) - hx + r;
+        double qy = (py < 0.0 ? -py : py) - hy + r;
+        double mx = qx > 0.0 ? qx : 0.0;
+        double my = qy > 0.0 ? qy : 0.0;
+        double inner = qx > qy ? qx : qy;
+        if (inner > 0.0) { inner = 0.0; }
+        double d = Math.Sqrt(mx * mx + my * my) + inner - r;
+        double cov = 0.5 - d;
+        return cov < 0.0 ? 0.0 : (cov > 1.0 ? 1.0 : cov);
+    }
+
+    // 内阴影：盒子（圆角 br）内部，颜色 × (1 − 洞的高斯覆盖) × 盒子覆盖。洞 = 盒子内缩 spread、平移 offset。
+    public void ShadowInset(GuiSurface surface, int bx, int by, int bw, int bh, int br,
+                            int hx0, int hy0, int hw, int hh, int hr, int blur, uint color) {
+        if (surface == null || !surface.IsValid() || bw <= 0 || bh <= 0) { return; }
+        uint sa = (color >> 24) & 255U;
+        if (sa == 0U) { return; }
+        uint rgb = color & 0x00FFFFFFU;
+        int x0 = GuiColorOps.ClampInt(bx, surface.ClipX0, surface.ClipX1);
+        int y0 = GuiColorOps.ClampInt(by, surface.ClipY0, surface.ClipY1);
+        int x1 = GuiColorOps.ClampInt(bx + bw, surface.ClipX0, surface.ClipX1);
+        int y1 = GuiColorOps.ClampInt(by + bh, surface.ClipY0, surface.ClipY1);
+        if (x0 >= x1 || y0 >= y1) { return; }
+        surface.MarkDirty(x0, y0, x1, y1);
+        double bhx = (double)bw * 0.5;
+        double bhy = (double)bh * 0.5;
+        double bcx = (double)bx + bhx;
+        double bcy = (double)by + bhy;
+        double brd = (double)GuiColorOps.ClampInt(br, 0, (bw < bh ? bw : bh) / 2);
+        bool holeEmpty = hw <= 0 || hh <= 0;
+        double hhx = holeEmpty ? 0.0 : (double)hw * 0.5;
+        double hhy = holeEmpty ? 0.0 : (double)hh * 0.5;
+        double hcx = (double)hx0 + hhx;
+        double hcy = (double)hy0 + hhy;
+        double hrd = holeEmpty ? 0.0 : (double)GuiColorOps.ClampInt(hr, 0, (hw < hh ? hw : hh) / 2);
+        double sigma = (double)blur * 0.5;
+        double kk = blur > 0 ? 0.7071067811865476 / sigma : 0.0;
+        double[] ws = this.shadowW;
+        double[] cs = this.shadowC;
+        for (int py = y0; py < y1; py = py + 1) {
+            double pyc = (double)py + 0.5;
+            bool rowOk = !holeEmpty && blur > 0
+                && CpuGuiBackend.ShadowRowSamples(pyc - hcy, hhx, hhy, hrd, sigma, ws, cs);
+            int rowOff = py * surface.Stride;
+            for (int px = x0; px < x1; px = px + 1) {
+                double pxc = (double)px + 0.5;
+                double boxCov = CpuGuiBackend.RoundRectCoverage(pxc - bcx, pyc - bcy, bhx, bhy, brd);
+                if (boxCov <= 0.0) { continue; }
+                double hole;
+                if (holeEmpty) { hole = 0.0; }
+                else if (blur <= 0) { hole = CpuGuiBackend.RoundRectCoverage(pxc - hcx, pyc - hcy, hhx, hhy, hrd); }
+                else { hole = rowOk ? CpuGuiBackend.ShadowRowValue(pxc - hcx, kk, ws, cs) : 0.0; }
+                uint sc = CpuGuiBackend.ShadowColorOf((1.0 - hole) * boxCov, sa, rgb);
+                if (sc != 0U) { surface.Pixels[rowOff + px] = GuiColorOps.BlendOver(surface.Pixels[rowOff + px], sc); }
+            }
+        }
     }
 
     // ---- Circles, Radials & Sectors ----

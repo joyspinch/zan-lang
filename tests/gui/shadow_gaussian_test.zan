@@ -1,0 +1,176 @@
+using System;
+using Gui;
+using Gui.Widget;
+
+// CSS 高斯阴影（σ = 模糊半径/2，影响到 1.5·blur）、spread 与真内阴影。
+// - 外阴影与独立的二维暴力高斯卷积（圆角矩形 2×2 超采样遮罩 × 离散高斯核）逐像素比：
+//   单点偏差 ≤ 6 级、均差 ≤ 1 级（后端 x 向 erf 解析 + y 向 8 点积分；GL 着色器同式，GL 与 CPU 实测 ≤ 2 级）；
+// - 剖面关于矩形中心左右、上下对称；
+// - 内阴影：偏移 (6, 6)、spread 4、零模糊 → 上/左各 10px 实色带、右/下无；
+// - CSS box-shadow 第 4 个长度（spread）端到端生效：0 0 0 6px 画出 6px 实色外环。
+class ShadowGaussianTest {
+    static int fails;
+
+    static void Check(bool ok, string label) {
+        if (!ok) { fails = fails + 1; Console.WriteLine("FAIL " + label); }
+    }
+
+    static int Alpha(int argbOnWhite) {
+        // 黑色阴影叠白底：alpha = 255 − 红通道。
+        return 255 - ((argbOnWhite >> 16) & 255);
+    }
+
+    static double Mask(double qx, double qy, int x, int y, int w, int h, int r) {
+        double cx = (double)x + (double)w * 0.5;
+        double cy = (double)y + (double)h * 0.5;
+        double dx = Math.Abs(qx - cx) - ((double)w * 0.5 - (double)r);
+        double dy = Math.Abs(qy - cy) - ((double)h * 0.5 - (double)r);
+        if (dx <= 0.0 && dy <= 0.0) { return 1.0; }
+        if (dx <= 0.0) { return dy <= (double)r ? 1.0 : 0.0; }
+        if (dy <= 0.0) { return dx <= (double)r ? 1.0 : 0.0; }
+        return dx * dx + dy * dy <= (double)(r * r) ? 1.0 : 0.0;
+    }
+
+    // 暴力参考：源遮罩按半像素网格采样，核 = 半像素步长的归一化离散高斯（可分离）。
+    static void CheckOuter(App app, int x, int y, int w, int h, int r, int blur) {
+        Canvas c = app.canvas;
+        c.Clear((int)0xffffffff);
+        c.ShadowRoundRect(x, y, w, h, r, blur, (int)0xff000000);
+        double sigma = (double)blur * 0.5;
+        int reach = (int)(3.0 * sigma) + 2;
+        int kh = (int)(6.0 * sigma) + 1;          // 半像素步长下 3σ 的样本数
+        double[] g = new double[2 * kh + 1];
+        double gs = 0.0;
+        for (int k = 0 - kh; k <= kh; k = k + 1) {
+            double t = (double)k * 0.5;
+            g[k + kh] = Math.Exp(0.0 - t * t / (2.0 * sigma * sigma));
+            gs = gs + g[k + kh];
+        }
+        for (int k = 0; k < g.Length; k = k + 1) { g[k] = g[k] / gs; }
+        int x0 = x - reach; int y0 = y - reach; int x1 = x + w + reach; int y1 = y + h + reach;
+        // 半像素网格：列 i ↔ qx = x0 - reach + (i + 0.5) * 0.5
+        int gw = (x1 - x0 + 2 * reach) * 2;
+        int gh = (y1 - y0 + 2 * reach) * 2;
+        double ox = (double)(x0 - reach);
+        double oy = (double)(y0 - reach);
+        double[] m = new double[gw * gh];
+        for (int j = 0; j < gh; j = j + 1) {
+            for (int i = 0; i < gw; i = i + 1) {
+                m[j * gw + i] = Mask(ox + ((double)i + 0.5) * 0.5, oy + ((double)j + 0.5) * 0.5, x, y, w, h, r);
+            }
+        }
+        double[] tmp = new double[gw * gh];
+        for (int j = 0; j < gh; j = j + 1) {
+            for (int i = 0; i < gw; i = i + 1) {
+                double s = 0.0;
+                for (int k = 0 - kh; k <= kh; k = k + 1) {
+                    int ii = i + k;
+                    if (ii >= 0 && ii < gw) { s = s + g[k + kh] * m[j * gw + ii]; }
+                }
+                tmp[j * gw + i] = s;
+            }
+        }
+        int maxd = 0; long sum = 0; long n = 0;
+        for (int py = y0; py < y1; py = py + 1) {
+            for (int px = x0; px < x1; px = px + 1) {
+                // 像素中心 (px + 0.5) 落在半像素网格两个样本之间：取这两个样本（列/行）的平均。
+                int ia = (px - (x0 - reach)) * 2;
+                int ja = (py - (y0 - reach)) * 2;
+                double v = 0.0;
+                for (int dj = 0; dj < 2; dj = dj + 1) {
+                    for (int di = 0; di < 2; di = di + 1) {
+                        double s = 0.0;
+                        int ii = ia + di;
+                        for (int k = 0 - kh; k <= kh; k = k + 1) {
+                            int jj = ja + dj + k;
+                            if (jj >= 0 && jj < gh) { s = s + g[k + kh] * tmp[jj * gw + ii]; }
+                        }
+                        v = v + s * 0.25;
+                    }
+                }
+                int want = (int)(v * 255.0 + 0.5);
+                int got = Alpha(c.GetPixel(px, py));
+                int d = got - want;
+                if (d < 0) { d = 0 - d; }
+                if (d > maxd) { maxd = d; }
+                sum = sum + (long)d;
+                n = n + 1L;
+            }
+        }
+        long meanX100 = sum * 100L / n;
+        bool ok = maxd <= 6 && meanX100 <= 100;
+        Console.WriteLine($"outer r{r} blur{blur} matches gaussian {ok}");
+        if (!ok) { Console.WriteLine($"  max {maxd} mean_x100 {meanX100}"); }
+        // 对称：左右、上下镜像像素相同。
+        bool sym = true;
+        for (int py = y0; py < y1; py = py + 3) {
+            for (int px = x0; px < x1; px = px + 3) {
+                int mx = 2 * x + w - 1 - px;
+                int my = 2 * y + h - 1 - py;
+                if (c.GetPixel(px, py) != c.GetPixel(mx, py) || c.GetPixel(px, py) != c.GetPixel(px, my)) { sym = false; }
+            }
+        }
+        Console.WriteLine($"outer r{r} blur{blur} symmetric {sym}");
+        // 1.5·blur 之外无墨。
+        int far = reach + 1;
+        Check(c.GetPixel(x - far, y + h / 2) == (int)0xffffffff, $"outer r{r} blur{blur} ink beyond 1.5*blur");
+    }
+
+    static void CheckInset(App app) {
+        Canvas c = app.canvas;
+        c.Clear((int)0xffffffff);
+        c.ShadowInsetRect(40, 40, 120, 80, 0, 6, 6, 0, 4, (int)0xff000000);
+        // 洞 = (44+6, 44+6, 112, 72)：上/左 10px 实色，洞内与右/下无。
+        Check(Alpha(c.GetPixel(45, 80)) == 255 && Alpha(c.GetPixel(49, 80)) == 255, "inset left band solid");
+        Check(Alpha(c.GetPixel(100, 45)) == 255 && Alpha(c.GetPixel(100, 49)) == 255, "inset top band solid");
+        Check(Alpha(c.GetPixel(51, 80)) == 0, "inset hole clear");
+        Check(Alpha(c.GetPixel(158, 80)) == 0 && Alpha(c.GetPixel(100, 118)) == 0, "inset right/bottom clear");
+        Check(Alpha(c.GetPixel(30, 80)) == 0, "inset nothing outside box");
+        // 模糊内阴影：从边缘向内单调变淡。
+        c.Clear((int)0xffffffff);
+        c.ShadowInsetRect(40, 40, 120, 80, 12, 0, 0, 16, 0, (int)0xff000000);
+        bool mono = true;
+        int prev = 256;
+        for (int i = 0; i < 40; i = i + 1) {
+            int a = Alpha(c.GetPixel(40 + i, 80));
+            if (a > prev) { mono = false; }
+            prev = a;
+        }
+        Check(mono && Alpha(c.GetPixel(40, 80)) > Alpha(c.GetPixel(70, 80)), "inset blurred fades inward");
+        Console.WriteLine("inset geometry ok " + (fails == 0));
+    }
+
+    static void CheckCssSpread() {
+        Html.Install();
+        Form form = Form.CreateOffscreen("spread", 240, 160);
+        App app = form.GetApp();
+        Control root = Html.Load(app,
+            "<style>body { background: #ffffff; } .b { position: absolute; left: 60px; top: 40px; width: 100px; height: 60px;"
+            + " background: #ffffff; box-shadow: 0 0 0 6px #000000; }</style><div class=\"b\" id=\"b\"></div>", null, "");
+        form.Add(root);
+        form.CaptureSnapshot();
+        Control b = root.Find("b");
+        int bx = b == null ? 60 : b.bx;
+        int by = b == null ? 40 : b.by;
+        int bh = b == null ? 60 : b.bh;
+        Canvas c = app.canvas;
+        bool ring = Alpha(c.GetPixel(bx - 3, by + bh / 2)) == 255 && Alpha(c.GetPixel(bx - 6, by + bh / 2)) == 255;
+        bool outside = Alpha(c.GetPixel(bx - 8, by + bh / 2)) == 0;
+        bool inside = Alpha(c.GetPixel(bx + 10, by + bh / 2)) == 0;
+        Console.WriteLine($"css spread ring {ring && outside && inside}");
+        app.canvas.Destroy();
+    }
+
+    static void Main() {
+        App app = App.CreateOffscreen("shadow", 400, 300);
+        app.BeginOffscreenFrame();
+        CheckOuter(app, 120, 100, 100, 60, 0, 12);
+        CheckOuter(app, 120, 100, 100, 60, 16, 24);
+        CheckOuter(app, 100, 80, 160, 120, 40, 6);
+        CheckInset(app);
+        app.EndOffscreenFrame();
+        app.canvas.Destroy();
+        CheckCssSpread();
+        if (fails > 0) { Console.WriteLine($"{fails} failure(s)"); }
+    }
+}
