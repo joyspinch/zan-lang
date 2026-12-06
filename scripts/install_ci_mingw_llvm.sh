@@ -11,13 +11,12 @@ prefix=mingw-w64-x86_64
 llvm_version=20.1.8
 gcc_package_version=15.1.0-8
 # LLVM 20 imports emulated TLS symbols removed by the current MinGW libstdc++.
-# CMake and GDB also need builds that use the same TLS ABI as the pinned GCC.
-# GDB 17.1-3 imports the Python 3.14 DLL. libLLVM 20 imports the DllMain
+# GDB needs the same TLS ABI as the pinned GCC and imports the Python 3.14 DLL.
+# libLLVM 20 imports the DllMain
 # export removed from later libxml2 builds with the same DLL name.
 packages=("$base/$prefix-gcc-$gcc_package_version-any.pkg.tar.zst"
           "$base/$prefix-gcc-libs-$gcc_package_version-any.pkg.tar.zst"
           "$base/$prefix-libxml2-2.14.6-2-any.pkg.tar.zst"
-          "$base/$prefix-cmake-4.1.0-1-any.pkg.tar.zst"
           "$base/$prefix-ninja-1.13.2-1-any.pkg.tar.zst"
           "$base/$prefix-python-3.14.10-4-any.pkg.tar.zst")
 for component in llvm llvm-libs llvm-tools clang clang-libs lld; do
@@ -41,7 +40,9 @@ if [[ $actual_version != "$llvm_version" ]]; then
   printf 'Expected LLVM %s, found %s.\n' "$llvm_version" "$actual_version" >&2
   exit 1
 fi
+set -x
 clang --version
 cmake --version
+ctest --version
 ninja --version
 python3 --version
