@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using Gui;
 using Gui.Math;
+using Gui.Platform.Windows;
 namespace Gui.Backend;
 public partial class Win32Shell {
     static List<nint> toolHwnd;
@@ -79,27 +80,6 @@ public partial class Win32Shell {
         Win32Shell.ApplyDwmRound(hwnd, true);
         Win32Shell.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0020 | 2 | 1 | 4 | 16);
         return hwnd;
-    }
-    static double MonitorRefreshRate(nint monitor) {
-        if (monitor == 0) { return 60.0; }
-        nint info = NativeMemory.Alloc(104);
-        nint mode = NativeMemory.Alloc(220);
-        double hz = 60.0;
-        try {
-            NativeMemory.Fill(info, 0, 104);
-            NativeMemory.Fill(mode, 0, 220);
-            new Span<int>(info, 1)[0] = 104;
-            new Span<short>(mode + 68, 1)[0] = 220;
-            if (Win32Shell.GetMonitorInfoW(monitor, info) != 0 &&
-                Win32Shell.EnumDisplaySettingsW(info + 40, 0 - 1, mode) != 0) {
-                int rate = Win32Shell.S32(mode, 184);
-                if (rate > 1 && rate <= 1000) { hz = (double)rate; }
-            }
-        } finally {
-            NativeMemory.Free(mode);
-            NativeMemory.Free(info);
-        }
-        return hz;
     }
     static bool WorkArea(nint hwnd, int flags) {
         nint monitor = Win32Shell.MonitorFromWindow(hwnd, flags);
@@ -474,6 +454,203 @@ public partial class Win32Shell {
     static void SetBackground(int color) {
         Win32Shell.Init();
         Win32Shell.bgColor = color;
+    }
+}
+
+// 分数刷新率（QueryDisplayConfig：DISPLAYCONFIG_PATH_INFO.targetInfo.refreshRate，按 GDI 设备名对应到 HMONITOR）
+// 与每显示器 vblank（D3DKMTWaitForVerticalBlankEvent）。混合刷新率多屏时 vsync 线程跟窗口所在显示器的时钟走。
+public partial class Win32Shell {
+    [DllImport("user32", EntryPoint = "GetDisplayConfigBufferSizes")]
+    static extern int GetDisplayConfigBufferSizes(int flags, nint numPaths, nint numModes);
+    [DllImport("user32", EntryPoint = "QueryDisplayConfig")]
+    static extern int QueryDisplayConfig(int flags, nint numPaths, nint paths, nint numModes, nint modes, nint topology);
+    [DllImport("user32", EntryPoint = "DisplayConfigGetDeviceInfo")]
+    static extern int DisplayConfigGetDeviceInfo(nint packet);
+    [DllImport("gdi32", EntryPoint = "CreateDCW")]
+    static extern nint CreateDCW(nint driver, nint device, nint port, nint mode);
+    [DllImport("gdi32", EntryPoint = "D3DKMTOpenAdapterFromHdc")]
+    static extern int D3DKMTOpenAdapterFromHdc(nint desc);
+    [DllImport("gdi32", EntryPoint = "D3DKMTWaitForVerticalBlankEvent")]
+    static extern int D3DKMTWaitForVerticalBlankEvent(nint desc);
+
+    // vsync 线程的每显示器目标：kmtSlots 是追加式原生表（每项 hAdapter:int @0，VidPnSourceId:int @4），
+    // 主线程先写表项再原子发布下标 vsyncKmtIndex（0 = 走 DwmFlush，i+1 = 第 i 项）。适配器句柄进程内不关闭
+    // （显示器数量级，WM_DISPLAYCHANGE 后按设备名重开）。
+    const int KmtSlotCap = 32;
+    static nint kmtSlots;
+    static int kmtSlotCount;
+    static List<string> kmtSlotNames;
+    static List<int> kmtSlotSerials;
+    static nint vsyncKmtIndex;
+    static nint clockMonitor;
+    static int clockSerial = 0 - 1;
+
+    static string ReadWide(nint p, int maxChars) {
+        string s = "";
+        for (int i = 0; i < maxChars; i = i + 1) {
+            int c = new Span<short>(p + i * 2, 1)[0] & 65535;
+            if (c == 0) { break; }
+            s = s + Encoding.CharFromCode(c);
+        }
+        return s;
+    }
+
+    // 显示器 GDI 设备名（MONITORINFOEXW.szDevice，如 \\.\DISPLAY1）与整数刷新率回退值。
+    static string MonitorDeviceName(nint monitor) {
+        if (monitor == 0) { return ""; }
+        nint info = NativeMemory.Alloc(104);
+        if (info == 0) { return ""; }
+        try {
+            NativeMemory.Fill(info, 0, 104);
+            new Span<int>(info, 1)[0] = 104;
+            if (Win32Shell.GetMonitorInfoW(monitor, info) == 0) { return ""; }
+            return Win32Shell.ReadWide(info + 40, 32);
+        } finally {
+            NativeMemory.Free(info);
+        }
+    }
+
+    // QueryDisplayConfig 里与 GDI 设备名对应的活动路径刷新率（分数），0 = 查不到。
+    // DISPLAYCONFIG_PATH_INFO 72 字节：sourceInfo.adapterId@0 .id@8；targetInfo.refreshRate 分子@48 分母@52。
+    // DISPLAYCONFIG_MODE_INFO 64 字节。DISPLAYCONFIG_SOURCE_DEVICE_NAME 84 字节：header{type@0 size@4 adapterId@8 id@16}，
+    // viewGdiDeviceName@20（WCHAR[32]）。
+    static double QdcRefreshHz(string device) {
+        if (device == null || device.Length == 0) { return 0.0; }
+        nint counts = NativeMemory.Alloc(8);
+        if (counts == 0) { return 0.0; }
+        nint paths = 0;
+        nint modes = 0;
+        nint req = 0;
+        double hz = 0.0;
+        try {
+            NativeMemory.Fill(counts, 0, 8);
+            if (Win32Shell.GetDisplayConfigBufferSizes(2 /* QDC_ONLY_ACTIVE_PATHS */, counts, counts + 4) != 0) { return 0.0; }
+            int np = Win32Shell.S32(counts, 0);
+            int nm = Win32Shell.S32(counts, 4);
+            if (np <= 0 || np > 256 || nm < 0 || nm > 512) { return 0.0; }
+            paths = NativeMemory.Alloc(np * 72);
+            modes = NativeMemory.Alloc((nm > 0 ? nm : 1) * 64);
+            req = NativeMemory.Alloc(84);
+            if (paths == 0 || modes == 0 || req == 0) { return 0.0; }
+            if (Win32Shell.QueryDisplayConfig(2, counts, paths, counts + 4, modes, 0) != 0) { return 0.0; }
+            np = Win32Shell.S32(counts, 0);
+            for (int i = 0; i < np; i = i + 1) {
+                nint path = paths + i * 72;
+                NativeMemory.Fill(req, 0, 84);
+                new Span<int>(req, 1)[0] = 1;   // DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME
+                new Span<int>(req + 4, 1)[0] = 84;
+                new Span<int>(req + 8, 1)[0] = Win32Shell.S32(path, 0);
+                new Span<int>(req + 12, 1)[0] = Win32Shell.S32(path, 4);
+                new Span<int>(req + 16, 1)[0] = Win32Shell.S32(path, 8);
+                if (Win32Shell.DisplayConfigGetDeviceInfo(req) != 0) { continue; }
+                if (Win32Shell.ReadWide(req + 20, 32) != device) { continue; }
+                hz = Win32DisplayRate.RationalHz((long)(uint)Win32Shell.S32(path, 48), (long)(uint)Win32Shell.S32(path, 52));
+                if (hz > 0.0) { break; }
+            }
+        } finally {
+            if (req != 0) { NativeMemory.Free(req); }
+            if (modes != 0) { NativeMemory.Free(modes); }
+            if (paths != 0) { NativeMemory.Free(paths); }
+            NativeMemory.Free(counts);
+        }
+        return hz;
+    }
+
+    // 显示器刷新率（Hz，分数）：QueryDisplayConfig 优先，EnumDisplaySettings 整数回退（NTSC 族还原 ×1000/1001），再不行 60。
+    static double MonitorRefreshRate(nint monitor) {
+        if (monitor == 0) { return 60.0; }
+        string device = Win32Shell.MonitorDeviceName(monitor);
+        double hz = Win32Shell.QdcRefreshHz(device);
+        if (hz > 0.0) { return hz; }
+        nint info = NativeMemory.Alloc(104);
+        nint mode = NativeMemory.Alloc(220);
+        hz = 60.0;
+        try {
+            NativeMemory.Fill(info, 0, 104);
+            NativeMemory.Fill(mode, 0, 220);
+            new Span<int>(info, 1)[0] = 104;
+            new Span<short>(mode + 68, 1)[0] = 220;
+            if (Win32Shell.GetMonitorInfoW(monitor, info) != 0 &&
+                Win32Shell.EnumDisplaySettingsW(info + 40, 0 - 1, mode) != 0) {
+                double v = Win32DisplayRate.IntegerHz(Win32Shell.S32(mode, 184));
+                if (v > 0.0) { hz = v; }
+            }
+        } finally {
+            NativeMemory.Free(mode);
+            NativeMemory.Free(info);
+        }
+        return hz;
+    }
+
+    // 主线程（RequestDisplayFrame）：窗口换了显示器或显示配置变了才重算。混合刷新率时打开该显示器的
+    // 适配器并发布 vsync 目标，否则发布 0（DwmFlush）。
+    static void UpdateVsyncClock(nint hwnd) {
+        if (Win32Shell.vsyncKmtIndex == 0) { return; }
+        nint monitor = Win32Shell.MonitorFromWindow(hwnd, 2);
+        int serial = Win32Shell.displayChangeSerial;
+        if (monitor == Win32Shell.clockMonitor && serial == Win32Shell.clockSerial) { return; }
+        Win32Shell.clockMonitor = monitor;
+        Win32Shell.clockSerial = serial;
+        nint primary = Win32Shell.MonitorFromWindow(0, 1 /* MONITOR_DEFAULTTOPRIMARY */);
+        double windowHz = Win32Shell.MonitorRefreshRate(monitor);
+        double primaryHz = primary == monitor ? windowHz : Win32Shell.MonitorRefreshRate(primary);
+        int slot = 0;
+        if (Win32DisplayRate.UseMonitorClock(windowHz, primaryHz)) {
+            slot = Win32Shell.KmtSlotFor(Win32Shell.MonitorDeviceName(monitor), serial);
+        }
+        AtomicInt.NativeStore(Win32Shell.vsyncKmtIndex, slot);
+    }
+
+    // 设备名 → 已打开的 kmt 表项（下标 + 1）；本显示配置内没开过就打开一个。失败 0。
+    static int KmtSlotFor(string device, int serial) {
+        if (device == null || device.Length == 0) { return 0; }
+        if (Win32Shell.kmtSlotNames == null) {
+            Win32Shell.kmtSlotNames = new List<string>();
+            Win32Shell.kmtSlotSerials = new List<int>();
+        }
+        for (int i = 0; i < Win32Shell.kmtSlotNames.Count; i = i + 1) {
+            if (Win32Shell.kmtSlotNames[i] == device && Win32Shell.kmtSlotSerials[i] == serial) { return i + 1; }
+        }
+        if (Win32Shell.kmtSlots == 0) { Win32Shell.kmtSlots = NativeMemory.Alloc(KmtSlotCap * 8); }
+        if (Win32Shell.kmtSlots == 0 || Win32Shell.kmtSlotCount >= KmtSlotCap) { return 0; }
+        nint name = NativeMemory.Alloc((device.Length + 1) * 2);
+        nint desc = NativeMemory.Alloc(24);
+        int result = 0;
+        try {
+            if (name == 0 || desc == 0) { return 0; }
+            for (int i = 0; i < device.Length; i = i + 1) { new Span<short>(name + i * 2, 1)[0] = (short)device[i]; }
+            new Span<short>(name + device.Length * 2, 1)[0] = 0;
+            nint dc = Win32Shell.CreateDCW(0, name, 0, 0);
+            if (dc == 0) { return 0; }
+            NativeMemory.Fill(desc, 0, 24);
+            new Span<long>(desc, 1)[0] = dc;   // D3DKMT_OPENADAPTERFROMHDC：hDc@0 hAdapter@8 AdapterLuid@12 VidPnSourceId@20
+            int st = Win32Shell.D3DKMTOpenAdapterFromHdc(desc);
+            Win32Shell.DeleteDC(dc);
+            if (st != 0) { return 0; }
+            int idx = Win32Shell.kmtSlotCount;
+            nint e = Win32Shell.kmtSlots + idx * 8;
+            new Span<int>(e, 1)[0] = Win32Shell.S32(desc, 8);
+            new Span<int>(e + 4, 1)[0] = Win32Shell.S32(desc, 20);
+            Win32Shell.kmtSlotCount = idx + 1;
+            Win32Shell.kmtSlotNames.Add(device);
+            Win32Shell.kmtSlotSerials.Add(serial);
+            result = idx + 1;
+        } finally {
+            if (desc != 0) { NativeMemory.Free(desc); }
+            if (name != 0) { NativeMemory.Free(name); }
+        }
+        return result;
+    }
+
+    // vsync 线程：发布了每显示器目标就等它的 vblank，否则 DwmFlush。返回 0 = 成功（HRESULT/NTSTATUS 约定）。
+    static int WaitDisplayVblank(nint waitDesc) {
+        int slot = Win32Shell.vsyncKmtIndex != 0 ? AtomicInt.NativeLoad(Win32Shell.vsyncKmtIndex) : 0;
+        if (slot <= 0 || Win32Shell.kmtSlots == 0) { return Win32Shell.DwmFlush(); }
+        nint e = Win32Shell.kmtSlots + (slot - 1) * 8;
+        new Span<int>(waitDesc, 1)[0] = Win32Shell.S32(e, 0);      // hAdapter
+        new Span<int>(waitDesc + 4, 1)[0] = 0;                      // hDevice
+        new Span<int>(waitDesc + 8, 1)[0] = Win32Shell.S32(e, 4);  // VidPnSourceId
+        return Win32Shell.D3DKMTWaitForVerticalBlankEvent(waitDesc);
     }
 }
 #endif
