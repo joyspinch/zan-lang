@@ -1,0 +1,118 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Llvm;
+
+namespace Zan.Compiler.Codegen;
+
+// Late inlining after the main pipeline: closure bodies whose calls became direct, and the
+// string header probes (zan_str_len_fast / zan_str_idx_limit) that stay readonly calls until
+// GVN/LICM have merged and hoisted them.
+//
+// A closure call loads the wrapper pointer from the env (`!invariant.load`), so once the
+// creating function and the callee taking the delegate are inlined together, GVN forwards the
+// creating store and the call turns direct. That happens inside the CGSCC walk after the inliner
+// has already visited the caller (and the devirtualization repeat only tracks call sites that
+// were indirect before the walk), so the tiny lambda body is never inlined. This pass finds those
+// direct calls to small `zan_closure_*` wrappers afterwards, marks each call site `alwaysinline`,
+// runs the always-inliner, and re-simplifies just the callers (LLVMRunPassesOnFunction, LLVM 20+;
+// without it the inlined code is left as the inliner produced it).
+public static class ClosureInliner {
+    private const int MaxWrapperInsts = 48;
+    private const uint FunctionIndex = 0xFFFFFFFFU;
+    private const string CallerCleanup =
+        "function(sroa,early-cse<memssa>,gvn,instcombine<no-verify-fixpoint>,simplifycfg,loop-mssa(licm),indvars,simple-loop-unswitch,loop-vectorize,instcombine<no-verify-fixpoint>,simplifycfg)";
+
+    public static int Run(LlvmModule mod, LlvmTargetMachine tm) {
+        if (mod == null || mod.Handle == 0 || tm == null || LlvmLib.FnIsACallInst == 0 ||
+            LlvmLib.FnGetFirstFunction == 0 || LlvmLib.FnGetFirstBasicBlock == 0 ||
+            LlvmLib.FnGetFirstInstruction == 0 || LlvmLib.FnGetNumOperands == 0 || LlvmLib.FnGetOperand == 0 ||
+            LlvmLib.FnGetValueName2 == 0 || LlvmLib.FnIsDeclaration == 0) {
+            return 0;
+        }
+        nint m = mod.Handle;
+        HashSet<long> small = new HashSet<long>();
+        int smallCount = 0;
+        nint f = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstFunction, m);
+        while (f != 0) {
+            if (NativeMemory.Invoke<int>(LlvmLib.FnIsDeclaration, f) == 0 &&
+                ClosureInliner.ValueName(f).StartsWith("zan_closure_") &&
+                ClosureInliner.CountInsts(f) <= MaxWrapperInsts) {
+                small.Add((long)f);
+                smallCount = smallCount + 1;
+            }
+            f = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextFunction, f);
+        }
+        nint lenProbe = ClosureInliner.FindFunction(m, "zan_str_len_fast");
+        nint idxProbe = ClosureInliner.FindFunction(m, "zan_str_idx_limit");
+        if (smallCount == 0 && lenProbe == 0 && idxProbe == 0) { return 0; }
+
+        List<nint> callers = new List<nint>();
+        int sites = 0;
+        f = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstFunction, m);
+        while (f != 0) {
+            bool hit = false;
+            if (NativeMemory.Invoke<int>(LlvmLib.FnIsDeclaration, f) == 0 && !small.Contains((long)f)) {
+                nint bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstBasicBlock, f);
+                while (bb != 0) {
+                    nint ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstInstruction, bb);
+                    while (ins != 0) {
+                        if (NativeMemory.Invoke<nint>(LlvmLib.FnIsACallInst, ins) != 0) {
+                            int n = NativeMemory.Invoke<int>(LlvmLib.FnGetNumOperands, ins);
+                            nint callee = n > 0 ? NativeMemory.Invoke<nint>(LlvmLib.FnGetOperand, ins, (uint)(n - 1)) : 0;
+                            if (callee != 0 && small.Contains((long)callee) &&
+                                mod.AddValueAttr(ins, FunctionIndex, "alwaysinline", 0UL, true)) {
+                                sites = sites + 1;
+                                hit = true;
+                            } else if (callee != 0 && (callee == lenProbe || callee == idxProbe) &&
+                                mod.AddValueAttr(ins, FunctionIndex, "alwaysinline", 0UL, true)) {
+                                sites = sites + 1;
+                            }
+                        }
+                        ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextInstruction, ins);
+                    }
+                    bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextBasicBlock, bb);
+                }
+            }
+            if (hit) { callers.Add(f); }
+            f = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextFunction, f);
+        }
+        if (sites == 0) { return 0; }
+        string err = "";
+        if (!tm.RunPasses(mod, "always-inline", out err)) { return 0; }
+        for (int i = 0; i < callers.Count; i = i + 1) {
+            tm.RunPassesOnFunction(callers[i], CallerCleanup, out err);
+        }
+        return sites;
+    }
+
+    private static nint FindFunction(nint m, string name) {
+        if (LlvmLib.FnGetNamedFunction == 0) { return 0; }
+        nint p = LlvmLib.AllocCString(name);
+        nint f = NativeMemory.Invoke<nint>(LlvmLib.FnGetNamedFunction, m, p);
+        LlvmLib.FreeCString(p);
+        if (f != 0 && NativeMemory.Invoke<int>(LlvmLib.FnIsDeclaration, f) != 0) { return 0; }
+        return f;
+    }
+
+    private static int CountInsts(nint fn) {
+        int n = 0;
+        nint bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstBasicBlock, fn);
+        while (bb != 0) {
+            nint ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstInstruction, bb);
+            while (ins != 0) {
+                n = n + 1;
+                if (n > MaxWrapperInsts) { return n; }
+                ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextInstruction, ins);
+            }
+            bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextBasicBlock, bb);
+        }
+        return n;
+    }
+
+    private static string ValueName(nint v) {
+        ulong len = 0UL;
+        nint p = NativeMemory.Invoke<nint>(LlvmLib.FnGetValueName2, v, ref len);
+        if (p == 0 || len == 0UL) { return ""; }
+        return LlvmLib.ReadCString(p);
+    }
+}

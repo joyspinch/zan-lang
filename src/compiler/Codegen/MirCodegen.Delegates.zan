@@ -457,6 +457,10 @@ public partial class MirCodegen {
         nint rawBits = this.builder.BuildAnd(bits, this.ctx.ConstInt(i64Ty, ~this.DelegateClosureTag(), true), "ic.rawbits");
         nint envPtr = this.builder.BuildIntToPtr(rawBits, ptrTy, "ic.env");
         nint clsFnPtr = this.builder.BuildLoad2(ptrTy, envPtr, "ic.fn");
+        // The wrapper slot is written once, when the env is created: invariant, so the creating
+        // store forwards into an inlined call site and the closure call becomes direct.
+        this.builder.SetMetadata(clsFnPtr, this.ctx.GetMDKindID("invariant.load"),
+            this.ctx.MetadataAsValue(this.ctx.MDNode(new nint[0])));
         clsArgVals[0] = envPtr;
         nint clsRes = this.builder.BuildCall2(clsFnTy, clsFnPtr, clsArgVals, isVoid ? "" : "ic.cres");
         if (!isVoid && inst.DstLocal >= 0) {
@@ -1006,33 +1010,9 @@ public partial class MirCodegen {
         nint i64Ty = this.ctx.Int64Type();
         nint i8Ty = this.ctx.Int8Type();
         nint idx64 = this.CoerceValue(this.LoadLocal(inst.SrcB), this.curFunc.Locals[inst.SrcB].TypeId, this.mir.Types.TypeI64);
-        nint nonNeg = this.builder.BuildICmp(LlvmIntPredicate.Sge, idx64, this.ctx.ConstInt(i64Ty, 0UL, false), "str.ge0");
-        nint zansProbeBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.zprobe");
-        nint zansTagBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.ztag");
-        nint zansLenBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.zlen");
-        this.builder.BuildCondBr(nonNeg, zansProbeBb, oobBb);
-
-        // Page-safe probe for ZANS header magic (0x5A414E53 at strPtr[-4]).
-        // Zan strings enforce `idx < len`; raw extern C byte buffers allow reading NUL / raw bytes.
-        this.builder.PositionAtEnd(zansProbeBb);
-        nint addr = this.builder.BuildPtrToInt(strPtr, i64Ty, "str.raddr");
-        nint pageOff = this.builder.BuildAnd(addr, this.ctx.ConstInt(i64Ty, 4095UL, false), "str.rpoff");
-        nint hdrSafe = this.builder.BuildICmp(LlvmIntPredicate.Uge, pageOff, this.ctx.ConstInt(i64Ty, 8UL, false), "str.rhdrsafe");
-        this.builder.BuildCondBr(hdrSafe, zansTagBb, okBb);
-
-        this.builder.PositionAtEnd(zansTagBb);
-        nint[] hIdx = new nint[1];
-        hIdx[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)(-8L)), true);
-        nint hdrPtr = this.builder.BuildGep2(i8Ty, strPtr, hIdx, "str.rhdrp");
-        nint hdrWord = this.builder.BuildLoad2(i64Ty, hdrPtr, "str.rhdr");
-        nint tag = this.builder.BuildLShr(hdrWord, this.ctx.ConstInt(i64Ty, 32UL, false), "str.rtag");
-        nint maskedTag = this.builder.BuildAnd(tag, this.ctx.ConstInt(i64Ty, 0x7FFFFFFFUL, false), "str.rmtag");
-        nint isZans = this.builder.BuildICmp(LlvmIntPredicate.Eq, maskedTag, this.ctx.ConstInt(i64Ty, 0x5A414E53UL, false), "str.rzans");
-        this.builder.BuildCondBr(isZans, zansLenBb, okBb);
-
-        this.builder.PositionAtEnd(zansLenBb);
-        nint strLen = this.EmitStrLenCall(strPtr, "str.len");
-        nint ok = this.builder.BuildICmp(LlvmIntPredicate.Ult, idx64, strLen, "str.ult");
+        // Negative indexes fail the unsigned compare: the limit never exceeds long.MaxValue.
+        nint lim = this.EmitStrIdxLimitCall(strPtr);
+        nint ok = this.builder.BuildICmp(LlvmIntPredicate.Ult, idx64, lim, "str.ult");
         this.builder.BuildCondBr(ok, okBb, oobBb);
 
         this.builder.PositionAtEnd(oobBb);
@@ -1418,17 +1398,8 @@ public partial class MirCodegen {
             this.builder.BuildCondBr(ok, runBb, doneBb);
             this.builder.PositionAtEnd(runBb);
             nint dstPtr = this.builder.BuildIntToPtr(this.builder.BuildAdd(baseInt, off, "nm.ps.a"), ptrTy, "nm.ps.p");
-            nint[] pTys = new nint[3];
-            pTys[0] = ptrTy;
-            pTys[1] = ptrTy;
-            pTys[2] = i64Ty;
-            nint fnTy = 0;
-            nint fnVal = this.GetOrDeclLibcFn("memcpy", ptrTy, pTys, out fnTy);
-            nint[] args = new nint[3];
-            args[0] = dstPtr;
-            args[1] = sPtr;
-            args[2] = len;
-            this.builder.BuildCall2(fnTy, fnVal, args, "nm.ps.cp");
+            // Short appends (StringBuilder.Append of a few bytes) copy inline, no libc call.
+            this.EmitShortCopy(this.curLlvmFn, dstPtr, sPtr, len);
             this.builder.BuildBr(doneBb);
             this.builder.PositionAtEnd(doneBb);
             return true;

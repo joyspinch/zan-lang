@@ -1,0 +1,109 @@
+using System;
+using System.Text;
+using System.Collections.Generic;
+
+// Fast paths for common library code (each must keep its semantics):
+//  - StringBuilder: fluent Append(int/long/...) chains return `this` borrowed through
+//    pass-through calls (ReturnBorrowPass drops the balanced retain/release), Ensure's capacity
+//    check inlines with an out-of-line Grow, short appends copy inline.
+//  - String search ops measure the C-string length with strlen (zan_str_clen).
+//  - Int64.TryParseStatus checks overflow with a precomputed cutoff (no per-digit division).
+//  - Closure calls load the wrapper pointer with !invariant.load; once direct, small lambda
+//    bodies are inlined late (ClosureInliner), including when the delegate changes.
+//  - Calls through an interface/virtual method on a class nothing derives from are direct.
+//  - String indexing uses one readonly bound helper (zan_str_idx_limit), late-inlined.
+// Checked under --check-leaks --arc-guard.
+interface IShape { int Area(); }
+class Square : IShape { public int S; public Square(int s) { S = s; } public int Area() { return S * S; } }
+class Base { public virtual int Kind() { return 1; } }
+class Derived : Base { public override int Kind() { return 2; } }
+class Leaf : Base { }
+class Program {
+    static long Apply(Func<long, long> f, long n) { long s = 0; for (long i = 0; i < n; i++) { s += f(i); } return s; }
+    static int Sum(IShape[] xs) { int s = 0; for (int i = 0; i < xs.Length; i++) { s += xs[i].Area(); } return s; }
+    static int Total(Square[] xs) { int s = 0; for (int i = 0; i < xs.Length; i++) { s += xs[i].Area(); } return s; }
+    static int Kinds(Base[] xs) { int s = 0; for (int i = 0; i < xs.Length; i++) { s += xs[i].Kind(); } return s; }
+    static int LeafKind(Leaf l) { return l.Kind(); }
+
+    static string Builder() {
+        StringBuilder sb = new StringBuilder(16);
+        for (int i = -3; i < 300; i++) { sb.Append("ab").Append(i).Append(','); }
+        sb.Append(long.MinValue).Append(' ').Append(ulong.MaxValue).Append(' ').Append((short)-7);
+        sb.Append(' ').Append("a fairly long string that exceeds sixteen bytes").Append('é');
+        string s = sb.ToString();
+        return s.Length + " " + s.Substring(0, 20) + " " + s.Substring(s.Length - 30);
+    }
+
+    static string Search() {
+        string line = "alpha,beta,gamma,delta,epsilon";
+        List<string> parts = line.Split(',');
+        int n = 0;
+        for (int i = 0; i < parts.Count; i++) {
+            string p = parts[i];
+            n += p.Length * 100 + p.IndexOf('a') * 10 + (p.StartsWith("e") ? 1 : 0) + (p.EndsWith("a") ? 3 : 0);
+        }
+        return n + " " + line.LastIndexOf('a') + " " + line.LastIndexOf("ta") + " " + line.IndexOf("gam") +
+            " " + "".IndexOf('x') + " " + line.Replace("a", "A");
+    }
+
+    static string Parse() {
+        string[] ok = { "0", "-0", "  42 ", "+17", "2147483647", "-2147483648", "9223372036854775807", "-9223372036854775808" };
+        string[] bad = { "", "-", "12a", "9223372036854775808", "-9223372036854775809", "99999999999999999999" };
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < ok.Length; i++) { long v = 0; sb.Append(long.TryParse(ok[i], out v)).Append(':').Append(v).Append(' '); }
+        for (int i = 0; i < bad.Length; i++) { long v = 0; sb.Append(long.TryParse(bad[i], out v)).Append(' '); }
+        int caught = 0;
+        try { int x = int.Parse("2147483648"); sb.Append(x); } catch (OverflowException e) { caught++; }
+        try { int y = int.Parse("x1"); sb.Append(y); } catch (FormatException e) { caught++; }
+        sb.Append(caught).Append(' ').Append(int.Parse("-2147483648"));
+        return sb.ToString();
+    }
+
+    static string Closures() {
+        long k = 3;
+        Func<long, long> f = (long x) => x * k + 1;
+        long a = Apply(f, 1000);
+        k = 5;
+        long b = Apply(f, 10);
+        string tag = "t";
+        Func<long, long> g = (long x) => x + tag.Length;
+        long c = Apply(g, 100);
+        Func<long, long> h = f;
+        if (a > 0) { h = g; }
+        return a + " " + b + " " + c + " " + Apply(h, 7);
+    }
+
+    static string Devirt() {
+        Square[] sq = new Square[50];
+        IShape[] sh = new IShape[50];
+        for (int i = 0; i < 50; i++) { sq[i] = new Square(i); sh[i] = sq[i]; }
+        Base[] bs = new Base[4];
+        bs[0] = new Base(); bs[1] = new Derived(); bs[2] = new Leaf(); bs[3] = new Derived();
+        int caught = 0;
+        Square nul = null;
+        try { int z = nul.Area(); caught += z; } catch (NullReferenceException e) { caught++; }
+        IShape inul = nul;
+        try { int z = inul.Area(); caught += z; } catch (NullReferenceException e) { caught++; }
+        return Sum(sh) + " " + Total(sq) + " " + Kinds(bs) + " " + LeafKind(new Leaf()) + " " + caught;
+    }
+
+    static string Index() {
+        string s = "hello world";
+        int n = 0;
+        for (int i = 0; i < s.Length; i++) { if (s[i] == 'o') { n += i; } }
+        int caught = 0;
+        try { char c = s[s.Length]; n += c; } catch (IndexOutOfRangeException e) { caught++; }
+        try { char c = s[-1]; n += c; } catch (IndexOutOfRangeException e) { caught++; }
+        string lit = "xyz";
+        return n + " " + caught + " " + lit[2] + s[0] + ("ab" + "cd")[3];
+    }
+
+    static void Main() {
+        Console.WriteLine("builder " + Builder());
+        Console.WriteLine("search " + Search());
+        Console.WriteLine("parse " + Parse());
+        Console.WriteLine("closures " + Closures());
+        Console.WriteLine("devirt " + Devirt());
+        Console.WriteLine("index " + Index());
+    }
+}

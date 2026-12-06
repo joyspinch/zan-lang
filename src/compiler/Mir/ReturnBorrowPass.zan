@@ -57,12 +57,36 @@ public class ReturnBorrowPass {
                 if (blk.Term.Kind != MirTermKind.Return) { continue; }
                 int r = blk.Term.RetLocal;
                 int defIdx = ReturnBorrowPass.FindDefInBlock(blk, r);
-                if (defIdx < 0 || blk.Insts[defIdx].Op != MirOp.Copy) { continue; }
+                if (defIdx < 0 || blk.Insts[defIdx].Op != MirOp.Copy || blk.Insts[defIdx].SrcA != 0) { continue; }
                 for (int k = defIdx + 1; k < blk.Insts.Count; k = k + 1) {
                     if (blk.Insts[k].Op == MirOp.Retain && blk.Insts[k].SrcA == r) {
                         blk.Insts[k] = MirInst.MakeNop(blk.Insts[k].Span);
                         stats.RetainsElided = stats.RetainsElided + 1;
                         break;
+                    }
+                }
+            }
+        }
+
+        // Pass-through returns: the balanced retain/release on the forwarded result is the
+        // caller's own arg0 (held by the caller for the whole call), so it can go entirely.
+        // Must run before the caller-side retains below change what PassThroughCallIndex sees.
+        for (int i = 0; i < n; i = i + 1) {
+            if (!cand[i]) { continue; }
+            MirFunc fn = mod.Funcs[i];
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                MirBlock blk = fn.Blocks[b];
+                int callIdx = ReturnBorrowPass.PassThroughCallIndex(mod, fn, blk, cand);
+                if (callIdx < 0) { continue; }
+                int t = blk.Insts[callIdx].DstLocal;
+                int r = blk.Term.RetLocal;
+                if (ReturnBorrowPass.CleanupMentions(fn, blk, callIdx + 1, t, r)) { continue; }
+                for (int k = callIdx + 1; k < blk.Insts.Count; k = k + 1) {
+                    MirInst inst = blk.Insts[k];
+                    if ((inst.Op == MirOp.Retain || inst.Op == MirOp.Release) && (inst.SrcA == t || inst.SrcA == r)) {
+                        if (inst.Op == MirOp.Retain) { stats.RetainsElided = stats.RetainsElided + 1; }
+                        else { stats.ReleasesElided = stats.ReleasesElided + 1; }
+                        blk.Insts[k] = MirInst.MakeNop(inst.Span);
                     }
                 }
             }
@@ -98,6 +122,19 @@ public class ReturnBorrowPass {
             }
         }
         return stats;
+    }
+
+    // Some instruction from `start` on would release t or r on its exceptional exit.
+    private static bool CleanupMentions(MirFunc fn, MirBlock blk, int start, int t, int r) {
+        for (int k = start; k < blk.Insts.Count; k = k + 1) {
+            int idx = blk.Insts[k].EhCleanup;
+            if (idx <= 0 || fn.EhCleanups == null || idx > fn.EhCleanups.Count) { continue; }
+            int[] items = fn.EhCleanups[idx - 1];
+            for (int e = 0; items != null && e < items.Length; e = e + 1) {
+                if (items[e] == t || items[e] == r) { return true; }
+            }
+        }
+        return false;
     }
 
     private static bool IsStructuralCandidate(MirModule mod, MirFunc fn) {

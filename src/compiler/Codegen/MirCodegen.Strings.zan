@@ -45,7 +45,9 @@ public partial class MirCodegen {
         nint fn = this.mod.AddFunction("zan_str_len_fast", ty);
         this.mod.SetLinkage(fn, LlvmLinkage.Internal);
         this.TagStrLenAttrs(fn);
-        this.mod.AddFunctionAttr(fn, "alwaysinline");
+        // Kept as a call through the main pipeline so GVN/LICM merge and hoist repeated reads of
+        // one string's length; ClosureInliner inlines what is left afterwards.
+        this.mod.AddFunctionAttr(fn, "noinline");
 
         nint savedBb = this.builder.GetInsertBlock();
         nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
@@ -95,6 +97,93 @@ public partial class MirCodegen {
         this.strLenFastTy = ty;
         fnTy = ty;
         return fn;
+    }
+
+    private nint strIdxLimitFn;
+    private nint strIdxLimitTy;
+
+    // Exclusive upper bound for `s[i]` on a non-null string: its length for a Zan string, and
+    // long.MaxValue for a raw C byte buffer (only a negative index is rejected there). Same
+    // late-inlined readonly call as zan_str_len_fast, so a loop's per-index header probes fold
+    // into one hoisted call.
+    private nint EmitStrIdxLimitCall(nint strPtr) {
+        if (this.strIdxLimitFn == 0) {
+            nint ptrTy = this.ctx.PtrType();
+            nint i64Ty = this.ctx.Int64Type();
+            nint i8Ty = this.ctx.Int8Type();
+            nint[] parms = new nint[1];
+            parms[0] = ptrTy;
+            nint ty = this.ctx.FunctionType(i64Ty, parms, false);
+            nint fn = this.mod.AddFunction("zan_str_idx_limit", ty);
+            this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+            this.TagStrLenAttrs(fn);
+            this.mod.AddFunctionAttr(fn, "noinline");
+            nint savedBb = this.builder.GetInsertBlock();
+            nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+            nint tagBb = this.mod.AppendBasicBlock(fn, "tag");
+            nint lenBb = this.mod.AppendBasicBlock(fn, "len");
+            nint rawBb = this.mod.AppendBasicBlock(fn, "raw");
+            this.builder.PositionAtEnd(entryBb);
+            nint s = this.mod.GetParam(fn, 0U);
+            // Page-safe probe for the ZANS header magic (heap or literal tag at s[-4]).
+            nint addr = this.builder.BuildPtrToInt(s, i64Ty, "addr");
+            nint pageOff = this.builder.BuildAnd(addr, this.ctx.ConstInt(i64Ty, 4095UL, false), "pgoff");
+            nint hdrSafe = this.builder.BuildICmp(LlvmIntPredicate.Uge, pageOff, this.ctx.ConstInt(i64Ty, 8UL, false), "hdrsafe");
+            this.builder.BuildCondBr(hdrSafe, tagBb, rawBb);
+            this.builder.PositionAtEnd(tagBb);
+            nint[] hIdx = new nint[1];
+            hIdx[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)(-8L)), true);
+            nint hdrPtr = this.builder.BuildGep2(i8Ty, s, hIdx, "hdrp");
+            nint hdrWord = this.builder.BuildLoad2(i64Ty, hdrPtr, "hdr");
+            nint tag = this.builder.BuildLShr(hdrWord, this.ctx.ConstInt(i64Ty, 32UL, false), "tag");
+            nint maskedTag = this.builder.BuildAnd(tag, this.ctx.ConstInt(i64Ty, 0x7FFFFFFFUL, false), "mtag");
+            nint isZans = this.builder.BuildICmp(LlvmIntPredicate.Eq, maskedTag, this.ctx.ConstInt(i64Ty, 0x5A414E53UL, false), "zans");
+            this.builder.BuildCondBr(isZans, lenBb, rawBb);
+            // Length inline (not via zan_str_len_fast: one always-inline round must suffice):
+            // heap length at [-12] (needs [-16, 0) on this page), literal length in the header's
+            // low half, the out-of-line zan_str_len when unmeasured or too close to the page start.
+            this.builder.PositionAtEnd(lenBb);
+            nint i32Ty = this.ctx.Int32Type();
+            nint fastBb = this.mod.AppendBasicBlock(fn, "fast");
+            nint slowBb = this.mod.AppendBasicBlock(fn, "slow");
+            nint isHeap = this.builder.BuildICmp(LlvmIntPredicate.Eq, tag, this.ctx.ConstInt(i64Ty, 0x5A414E53UL, false), "isheap");
+            nint farPg = this.builder.BuildICmp(LlvmIntPredicate.Uge, pageOff, this.ctx.ConstInt(i64Ty, 16UL, false), "farpg");
+            nint litLen = this.builder.BuildTrunc(hdrWord, i32Ty, "litlen");
+            nint litOk = this.builder.BuildAnd(this.builder.BuildNot(isHeap, "islit"),
+                this.builder.BuildICmp(LlvmIntPredicate.Ne, litLen, this.ctx.ConstInt(i32Ty, 0x54524D47UL, false), "litmeas"), "litok");
+            nint heapReady = this.builder.BuildAnd(isHeap, farPg, "heapready");
+            nint heapBb = this.mod.AppendBasicBlock(fn, "heap");
+            nint notLitBb = this.mod.AppendBasicBlock(fn, "notlit");
+            this.builder.BuildCondBr(litOk, fastBb, notLitBb);
+            this.builder.PositionAtEnd(notLitBb);
+            this.builder.BuildCondBr(heapReady, heapBb, slowBb);
+            this.builder.PositionAtEnd(heapBb);
+            nint[] lIdx = new nint[1];
+            lIdx[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)(-12L)), true);
+            nint heapLen = this.builder.BuildLoad2(i32Ty, this.builder.BuildInBoundsGep2(i8Ty, s, lIdx, "lenp"), "heaplen");
+            nint heapMeas = this.builder.BuildICmp(LlvmIntPredicate.Ne, heapLen, this.ctx.ConstInt(i32Ty, 0x54524D47UL, false), "heapmeas");
+            nint heapRetBb = this.mod.AppendBasicBlock(fn, "heapret");
+            this.builder.BuildCondBr(heapMeas, heapRetBb, slowBb);
+            this.builder.PositionAtEnd(heapRetBb);
+            this.builder.BuildRet(this.builder.BuildZExt(heapLen, i64Ty, "hlen"));
+            this.builder.PositionAtEnd(fastBb);
+            this.builder.BuildRet(this.builder.BuildZExt(litLen, i64Ty, "llen"));
+            this.builder.PositionAtEnd(slowBb);
+            nint slowTy = 0;
+            nint slowFn = this.rt.GetStrLen(out slowTy);
+            this.TagStrLenAttrs(slowFn);
+            nint[] sArgs = new nint[1];
+            sArgs[0] = s;
+            this.builder.BuildRet(this.builder.BuildCall2(slowTy, slowFn, sArgs, "slen"));
+            this.builder.PositionAtEnd(rawBb);
+            this.builder.BuildRet(this.ctx.ConstInt(i64Ty, 0x7FFFFFFFFFFFFFFFUL, false));
+            if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+            this.strIdxLimitFn = fn;
+            this.strIdxLimitTy = ty;
+        }
+        nint[] args = new nint[1];
+        args[0] = strPtr;
+        return this.builder.BuildCall2(this.strIdxLimitTy, this.strIdxLimitFn, args, "str.lim");
     }
 
     // `arr.Length`: null -> 0, else the element count at [-16] (docs/OBJECT_LAYOUT.md), inlined

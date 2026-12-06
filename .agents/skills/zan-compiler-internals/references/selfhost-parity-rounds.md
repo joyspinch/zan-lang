@@ -1141,3 +1141,14 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
 - **必须保留的对**：区间内覆盖槽位（`bs[i] = new`）、调用会清字段的函数、递归函数自己释放子节点（`n.r = null`）——都由原有屏障挡住，测试逐一核对 MIR 里的对仍在。
 - **效果**：nbody 2.08→1.15×Stage0；trees 2.48→2.17×（`Check` 不再有 ARC 操作）。trees 剩余差距不在配对：Stage0 retain/release 内联（无调用）、按布局释放、malloc 不清零、几乎不碰 EH TLS；zanc2 是出行 `zan_arc_retain/release` 调用 + 魔数头检查、calloc+memset、每次调用 `EhTlsGet`→`pthread_getspecific`，以及构造函数实参 retain 后调用方再 release（所有权未转移）。
 - `case_arc_neutral_recursion_parity`（`-O1 --check-leaks --arc-guard`）守住：改名+数学函数对被消除、递归中性、上述三种不可消除情形、递归深处空解引用抛出可捕获且计数平衡。
+
+## 第 24 轮：常用库路径——StringBuilder、字符串查找、闭包内联、叶类去虚、解析（2026-12-05）
+
+- **StringBuilder（8.2→2.4×）**：剖面 63% 是 retain/release，却不在用户代码里——`Append(int)` → `AppendI64Digits` → `AppendU64Digits` 层层 `return this.X(...)`。ReturnBorrowPass 已把它们改成借用返回，但两处问题：被调方那步对**任何** `r = copy …` 的返回都删掉 `retain r`（应只对 `copy %0`），把转发块变成先 release 后 retain 的形状，PassThroughCallIndex 认不出；转发块里平衡的 `retain t; r = copy t; release t` 原样留着，内联后每次 Append 两对原子操作。修法：被调方只处理 `copy %0`；转发块（无清理表提到 t/r 时）把对 t/r 的 retain/release 全删——值就是调用方自己持有的 arg0。另 `Ensure` 拆成内联的容量判断 + `[NoInline] Grow`；`NativeMemory.PutString` 改用已有的 `EmitShortCopy`（≤16 字节重叠读写，不调 libc memcpy）。
+- **字符串查找（3.6→2.5×）**：前奏 `CStrLen()` 每次 IndexOf/StartsWith/EndsWith/Contains/Replace 都对两边字符串逐字节（带越界检查）找 NUL。字符串内存以 NUL 结尾（运行时 StrIndexOf 本就用 strlen），改为运行时导出 `zan_str_clen` → libc strlen（向量化）。
+- **闭包调用（6.1→0.65×）**：`ic.fn` 每次迭代重读 env 槽 0（间接调用可能写它）。槽 0 只在创建时写，标 `!invariant.load` 后 GVN 把创建处的 store 转发过来，调用变直接。但变直接发生在 CGSCC 已经访问完调用方之后（`Apply` 内联进 `Main` 后才可见；devirt 重复只跟踪遍历前就是间接的调用点），小 lambda 永远不被内联。全模块再跑一轮 inline+清理会让编译器自举多 24% 编译时间，不可取。新增 `ClosureInliner`（主流水线后）：找出对小 `zan_closure_*`（≤48 条指令）的直接调用，调用点标 `alwaysinline`，跑 `always-inline`，只对受影响的调用方 `LLVMRunPassesOnFunction` 清理（LLVM 20+，缺失则跳过清理）。注意 Stage0 的 `HashSet.Count` 是方法、zanc2 是属性——自举代码里别用，计数自己维护。
+- **叶类去虚（generic 2.9→1.26×）**：`items[i].Score()` 对 `T=Item` 仍是接口调用。`VTableBuilder.ResolveLeafImplFunc`：接收者静态类型是非泛型模板的 class、闭世界里没有任何类（含泛型模板）以它为基类、沿派生→基找到签名完全一致且有函数体的实现，就直接调用（仍在空保护之后，空接收者照旧抛/软失败）。
+- **字符串下标探针**：`zan_str_len_fast` 原是 alwaysinline，内联先于 CSE，循环里每个 `s[i]` 一套页探针+标签检查。字符串**并非不可变**（有按下标写的路径，会把缓存长度置成未测量），所以不能在函数入口缓存长度；改为把长度探针与新的 `zan_str_idx_limit`（Zan 串→长度，原始 C 缓冲→long.MaxValue，负下标经无符号比较落到越界）保持为 `noinline` + `memory(argmem: read)` 调用，交给 LLVM 别名分析合并/外提，主流水线后由 ClosureInliner 一并晚内联。辅助函数内部不能再调另一个晚内联函数（一轮 always-inline 不处理新生成的调用点），长度探针在其中展开。
+- **解析**：`Int64.TryParseStatus` 每位一次 64 位除法 `(limit - d) / 10` 判溢出，改为预算 cutoff/cutlim；运行时 `BufAppendU64` 改为倒写进暂存区后一次拷贝。numfmt 仍 2.2×，`int.Parse` 单测 3.5×，下一轮。
+- **结果**：sbuild 0.176→0.055、strops 0.251→0.181、lambda 0.152→0.017、generic 0.128→0.055、nbody 0.747→0.406（第 23 轮）。全 26 个输出对拍一致。
+- `case_common_paths_parity`（`-O1 --check-leaks --arc-guard`）守住：链式 Append 各整数类型与边界值、短/长串与多字节字符；Split/IndexOf/StartsWith/EndsWith/LastIndexOf/Replace；long/int 解析边界与溢出/格式异常；闭包按引用捕获、委托换绑；接口/虚调用在叶类与有派生类时、空接收者异常；字符串下标正常与越界（含负下标）。
