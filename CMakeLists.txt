@@ -4468,6 +4468,17 @@ add_test(NAME case_list_growth_parity
     -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
 set_tests_properties(case_list_growth_parity PROPERTIES TIMEOUT 600
   LABELS "full;standard")
+add_test(NAME case_arc_neutral_recursion_parity
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/arc_neutral_recursion_parity.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/arc_neutral_recursion_parity.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/arc_neutral_recursion_parity${_exe_ext}
+    "-DEXTRA_FLAGS=-O1;--check-leaks;--arc-guard"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_arc_neutral_recursion_parity PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
 add_test(NAME case_selfhost_parity_r14
   COMMAND ${CMAKE_COMMAND}
     -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}

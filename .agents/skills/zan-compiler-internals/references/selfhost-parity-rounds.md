@@ -1131,3 +1131,13 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
 - **`zan_arc_alloc` 调用点标 `nonnull dereferenceable(payload)`**（`AddValueAttr(call, 0, ..., onCall: true)`）：运行时 OOM 时 panic 不返回空、交回 payload 字节，新对象的字段读可越过条件出口外提。`zan_eh_tls_get` 的返回属性改用同一个 `AddValueAttr`（删掉上一轮重复的 `AddReturnAttrValue`）。
 - **效果**：读阶段 本地 100→10ms、参数 163→9ms、字段 162→28ms（Stage0 9/10/70ms）；list 基准 0.178→0.097s（C++ 0.076s）。剩余是 Add 阶段（约 40ms 对 27ms）。其余基准无回退。
 - `case_list_growth_parity` 增补：string 列表经参数/字段读、越界经工厂函数抛出可捕获。
+
+## 第 23 轮：ArcNeutralCallPass 跟随 move 改名、数学外部函数、递归按最大不动点判定不释放（2026-12-05）
+
+- **剖面**：nbody 内层 `Body b = bs[j]` 每次迭代原子 retain/release 一对；trees 的 `Check(n.l)` 递归每层两对，采样约 40% 落在 `zan_arc_retain/release`。
+- **move 改名**：取元素降成 `%t = get_elem; retain %t; b = move %t; ... release b`，配对查找遇 `Move` 即放弃。新增 `RenameTarget`：`%t` 全函数只被定义、retain、这次 move 引用（`CountRefs` 计操作数槽与清理表，终结符使用 +1000，多算只会更保守）且 `b` 是自有非 ref 非参数局部时，配对改跟 `b`；清理表去除按区间内当时的局部逐条做。
+- **数学外部函数**：`Math.Sqrt` 是 extern，原先一律算“可能释放”。`IsScalarMathExtern`：`Symbol.FullNameId` 以 `System.Math.`/`System.MathF.` 开头且参数、返回全是标量即算不释放。注意 `FuncName` 返回的是短名（`Sqrt`），按前缀判断要用 `FullNameId`。
+- **递归最大不动点**：`Check` 体内有 release（自己那对），原来直接判为会释放，于是递归调用两侧的对永远消不掉。现在函数体里的 release 与清理表条目只要都是“假定当前集合不释放时成立的中性对”的闭合端即可（`ReleasesArePaired` 在指令副本上模拟 OptimizeFunc 的几轮消除，核对每个 release 被配上、每个清理条目被对应区间去掉）。不动点从乐观集合往下收缩，`FindNeutralRelease` 对集合单调，所以结论成立：每对都是借用期内的 +1/−1，不会降到 0。是否真被消除不影响该结论。
+- **必须保留的对**：区间内覆盖槽位（`bs[i] = new`）、调用会清字段的函数、递归函数自己释放子节点（`n.r = null`）——都由原有屏障挡住，测试逐一核对 MIR 里的对仍在。
+- **效果**：nbody 2.08→1.15×Stage0；trees 2.48→2.17×（`Check` 不再有 ARC 操作）。trees 剩余差距不在配对：Stage0 retain/release 内联（无调用）、按布局释放、malloc 不清零、几乎不碰 EH TLS；zanc2 是出行 `zan_arc_retain/release` 调用 + 魔数头检查、calloc+memset、每次调用 `EhTlsGet`→`pthread_getspecific`，以及构造函数实参 retain 后调用方再 release（所有权未转移）。
+- `case_arc_neutral_recursion_parity`（`-O1 --check-leaks --arc-guard`）守住：改名+数学函数对被消除、递归中性、上述三种不可消除情形、递归深处空解引用抛出可捕获且计数平衡。
