@@ -5123,13 +5123,17 @@ if(TARGET zanrt_timer)
 endif()
 
 set(ZAN_BOOTSTRAP_SEED "" CACHE FILEPATH "Host pure-Zan compiler from a previous SDK, used to build zanc2")
-# The seed build runs globbed positive conformance with Stage2. Existing
-# Stage0 diagnostic goldens keep their own compiler, and the stage2 label
-# identifies the diagnostic contracts independently exercised by Stage2.
+option(ZAN_CTEST_STAGE2_CONFORMANCE "Compile positive CTest conformance cases with Stage2" OFF)
 set(_conformance_compiler $<TARGET_FILE:zanc>)
-if(ZAN_BOOTSTRAP_SEED)
+set(_conformance_suffix "")
+set(_stage2_conformance OFF)
+if(ZAN_BOOTSTRAP_SEED OR ZAN_CTEST_STAGE2_CONFORMANCE)
+  set(_stage2_conformance ON)
   set(_conformance_compiler "${_zanc2_stage2_exe}")
+  # Keep cached executables and determinism results specific to the compiler.
+  set(_conformance_suffix "_stage2")
 endif()
+set(_stage2_smoke_cases case_async_cancel case_generic_constraints)
 foreach(_src ${_conf_srcs})
   get_filename_component(_name ${_src} NAME_WE)
   # arc_net_publish has a hand-written harness (run_arcnet.cmake: --publish
@@ -5153,7 +5157,7 @@ foreach(_src ${_conf_srcs})
   set(_plain_args_set FALSE)
   # 泄漏报告打在 stdout 上：这几条用例的 golden 只能取未插桩的普通版。
   if(_name IN_LIST _plain_golden)
-    set(_plain_out_exe ${CMAKE_BINARY_DIR}/cases/case_plain_${_name}${_exe_ext})
+    set(_plain_out_exe ${CMAKE_BINARY_DIR}/cases/case_plain_${_name}${_conformance_suffix}${_exe_ext})
   endif()
   # 已知会漏的用例：泄漏结论反过来判（必须有报告）。
   if(_name IN_LIST _known_leaky)
@@ -5392,7 +5396,7 @@ foreach(_src ${_conf_srcs})
       -DZANC=${_conformance_compiler}
       -DSRC=${_src}
       -DEXPECTED=${_expected}
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_${_name}${_exe_ext}
+      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_${_name}${_conformance_suffix}${_exe_ext}
       ${_mvc_args}
       -DSTDLIB_STAMP=${_stdlib_stamp}
       "-DZANC_ARGS=${_extra_args}${_case_strict_args}"
@@ -5455,7 +5459,7 @@ foreach(_src ${_conf_srcs})
       -DZANC=${_conformance_compiler}
       -DSRC=${_src}
       -DSTDLIB_STAMP=${_stdlib_stamp}
-      -DDET_STAMP=${CMAKE_BINARY_DIR}/cases/det/${_name}.stamp
+      -DDET_STAMP=${CMAKE_BINARY_DIR}/cases/det/${_name}${_conformance_suffix}.stamp
       ${_mvc_args}
       "-DZANC_ARGS=${_extra_args}"
       -P ${CMAKE_SOURCE_DIR}/tests/run_case_modes.cmake)
@@ -5474,12 +5478,13 @@ add_test(NAME case_crypto_sm4_scalar_kat
     -DZANC=${_conformance_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/crypto_sm4_kat.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/crypto_sm4_kat.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/crypto_sm4_scalar_kat${_exe_ext}
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/crypto_sm4_scalar_kat${_conformance_suffix}${_exe_ext}
     -DSTDLIB_STAMP=${_stdlib_stamp}
     "-DZANC_ARGS=${_sec_crypto_srcs};--auto-stdlib"
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 set_tests_properties(case_crypto_sm4_scalar_kat PROPERTIES
   ENVIRONMENT "ZAN_NO_HWACCEL=1" TIMEOUT 300)
+list(APPEND _stage2_conformance_tests case_crypto_sm4_scalar_kat)
 
 # B-ID98 OOM 注入直钉：三路运行时 fail-fast/恢复口径的确定性验证。
 foreach(_oom_case monitor_fatal timer_delay co_queue_grow)
@@ -8856,9 +8861,13 @@ endforeach()
 # Assigning through a name nothing declares (`app.field = v` left behind when a
 # static factory became a constructor) dropped the store without a diagnostic,
 # while the same name read in a value position was already an error.
+set(_undeclared_member_compiler $<TARGET_FILE:zanc>)
+if(ZAN_BOOTSTRAP_SEED)
+  set(_undeclared_member_compiler "${_zanc2_stage2_exe}")
+endif()
 add_test(NAME diag_undeclared_member_target
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
+    -DZANC=${_undeclared_member_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/undeclared_member_target.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_undeclared_member_target${_exe_ext}
     "-DEXPECT_REGEX=undeclared identifier"
@@ -9835,8 +9844,11 @@ foreach(_t ${_all_tests})
   elseif(_t MATCHES "^(conformance_|emit_lib_|dap_|case_)")
     list(APPEND _labels "standard")
   endif()
-  if(ZAN_BOOTSTRAP_SEED AND _t IN_LIST _stage2_conformance_tests)
+  if(_stage2_conformance AND _t IN_LIST _stage2_conformance_tests)
     list(APPEND _labels stage2)
+    if(ZAN_CTEST_STAGE2_CONFORMANCE AND _t IN_LIST _stage2_smoke_cases)
+      list(APPEND _labels smoke)
+    endif()
   endif()
   set_property(TEST ${_t} APPEND PROPERTY LABELS ${_labels})
   # A Gui conformance case opens a real window, and on a contended desktop a
