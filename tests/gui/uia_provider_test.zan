@@ -1,0 +1,319 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Gui;
+using Gui.Widget;
+using Gui.Accessibility;
+using Gui.Platform.Abstractions;
+using Gui.Platform.Windows.Uia;
+
+// Windows UI Automation 提供者逻辑的单元测试（任意平台运行）：用替身 IUiaNative 代替 oleaut32/UIAutomationCore，
+// 像 UIA 客户端那样经手工 vtable 调用：WM_GETOBJECT 应答、QueryInterface、Navigate 遍历、属性（VARIANT）、
+// 运行时 id / 边界矩形、Invoke / Toggle / Value / SelectionItem / Selection / RangeValue 模式、命中测试与焦点、
+// 引用计数与结构变化后元素作废、事件推送。
+class FakeUiaNative : IUiaNative {
+    public List<string> Events;
+    public int Disconnects;
+    public FakeUiaNative() { this.Events = new List<string>(); this.Disconnects = 0; }
+    // 替身 BSTR / LPCWSTR 用平台宽字符；SAFEARRAY 替身 = [个数][元素…]（各 8 字节）。
+    public nint AllocBstr(string s) { return Wide.Of(s != null ? s : ""); }
+    public string ReadWide(nint p) { return p == (nint)0 ? "" : Wide.Read(p); }
+    public nint IntArray(int[] values) {
+        nint a = NativeMemory.Alloc(8 + values.Length * 8);
+        Marshal.WriteInt64(a, 0, (long)values.Length);
+        for (int i = 0; i < values.Length; i = i + 1) { Marshal.WriteInt64(a, 8 + i * 8, (long)values[i]); }
+        return a;
+    }
+    public nint UnknownArray(nint[] items) {
+        nint a = NativeMemory.Alloc(8 + items.Length * 8);
+        Marshal.WriteInt64(a, 0, (long)items.Length);
+        for (int i = 0; i < items.Length; i = i + 1) { Marshal.WriteInt64(a, 8 + i * 8, (long)items[i]); }
+        return a;
+    }
+    public int[] ClientToScreen(nint hwnd, int x, int y) { return new int[] { x + 1000, y + 2000 }; }
+    public int[] ScreenToClient(nint hwnd, int x, int y) { return new int[] { x - 1000, y - 2000 }; }
+    public nint HostProvider(nint hwnd) { return (nint)0; }
+    public nint ReturnProvider(nint hwnd, nint wParam, nint lParam, nint provider) { return provider; }
+    public void Disconnect(nint hwnd, nint rootProvider) { this.Disconnects = this.Disconnects + 1; }
+    public bool ClientsListening() { return true; }
+    public void RaiseEvent(nint provider, int eventId) { this.Events.Add("event " + eventId); }
+    public void RaiseStructureChanged(nint provider, int changeType, int[] runtimeId) { this.Events.Add("structure " + changeType); }
+    public void RaisePropertyChanged(nint provider, int propertyId, string newValue) { this.Events.Add("property " + propertyId + "=" + newValue); }
+    public void AddRef(nint unknown) { }
+    public void Release(nint unknown) { }
+}
+
+class UiaProviderTest {
+    static App app;
+    static Column root;
+    static int clicks;
+    static int fails;
+    static nint scratch;
+    static void OnSave() { clicks = clicks + 1; }
+    static string Cell(string s) { return s; }
+    static void Paint() {
+        app.BeginOffscreenFrame();
+        root.RenderInside(app, new Rect(0, 0, 400, 700));
+        app.EndOffscreenFrame();
+    }
+    static void Check(string label, bool ok) {
+        if (!ok) { fails = fails + 1; Console.WriteLine("FAIL " + label); }
+    }
+    static nint Fn(nint iface, int slot) { return (nint)Marshal.ReadInt64((nint)Marshal.ReadInt64(iface, 0), slot * 8); }
+    static int Call0(nint i, int slot) { return NativeMemory.InvokeWithCC<int>("c", Fn(i, slot), i); }
+    static int Call1(nint i, int slot, nint a) { return NativeMemory.InvokeWithCC<int>("c", Fn(i, slot), i, a); }
+    static int CallI(nint i, int slot, int a, nint b) { return NativeMemory.InvokeWithCC<int>("c", Fn(i, slot), i, a, b); }
+    static nint Out() { Marshal.WriteInt64(scratch, 0, 0L); return scratch; }
+    static nint OutPtr() { return (nint)Marshal.ReadInt64(scratch, 0); }
+    static nint QI(nint i, string iid) {
+        byte[] g = UiaIds.GuidBytes(iid);
+        nint riid = NativeMemory.Alloc(16);
+        for (int k = 0; k < 16; k = k + 1) { Marshal.WriteByte(riid, k, g[k]); }
+        int hr = Call1(i, 0, riid);
+        NativeMemory.Free(riid);
+        return hr == 0 ? (nint)Marshal.ReadInt64(scratch, 0) : (nint)0;
+    }
+    static int QIhr(nint i, string iid) {
+        byte[] g = UiaIds.GuidBytes(iid);
+        nint riid = NativeMemory.Alloc(16);
+        for (int k = 0; k < 16; k = k + 1) { Marshal.WriteByte(riid, k, g[k]); }
+        Marshal.WriteInt64(scratch, 0, 0L);
+        int hr = NativeMemory.InvokeWithCC<int>("c", Fn(i, 0), i, riid, scratch);
+        NativeMemory.Free(riid);
+        return hr;
+    }
+    static nint QIp(nint i, string iid) { return QIhr(i, iid) == 0 ? OutPtr() : (nint)0; }
+    static void Release(nint i) { if (i != (nint)0) { Call0(i, 2); } }
+    // Simple 接口上的属性
+    static nint Var() { NativeMemory.Fill(scratch, 0, 24); return scratch; }
+    static int PropInt(nint simple, int prop) { CallI(simple, 5, prop, Var()); return Marshal.ReadInt32(scratch, 8); }
+    static string PropStr(nint simple, int prop) {
+        CallI(simple, 5, prop, Var());
+        if (Marshal.ReadInt16(scratch, 0) != 8) { return ""; }
+        return Wide.Read((nint)Marshal.ReadInt64(scratch, 8));
+    }
+    static bool PropBool(nint simple, int prop) { CallI(simple, 5, prop, Var()); return Marshal.ReadInt16(scratch, 8) != 0; }
+    static string TypeName(int t) {
+        if (t == 50000) { return "Button"; }
+        if (t == 50002) { return "CheckBox"; }
+        if (t == 50003) { return "ComboBox"; }
+        if (t == 50004) { return "Edit"; }
+        if (t == 50007) { return "ListItem"; }
+        if (t == 50008) { return "List"; }
+        if (t == 50013) { return "RadioButton"; }
+        if (t == 50015) { return "Slider"; }
+        if (t == 50018) { return "Tab"; }
+        if (t == 50019) { return "TabItem"; }
+        if (t == 50020) { return "Text"; }
+        if (t == 50026) { return "Group"; }
+        return t == 0 ? "(host window)" : "?" + t;
+    }
+    // Fragment 指针 → 导航（返回 Fragment，带引用）
+    static nint Nav(nint frag, int dir) { CallI(frag, 3, dir, Out()); return OutPtr(); }
+    static void Dump(nint frag, string indent) {
+        nint s = QIp(frag, UiaIds.IidSimple);
+        string name = PropStr(s, 30005);
+        Console.WriteLine(indent + TypeName(PropInt(s, 30003)) + (name.Length > 0 ? " \"" + name + "\"" : ""));
+        Release(s);
+        nint c = Nav(frag, 3);
+        while (c != (nint)0) {
+            Dump(c, indent + "  ");
+            nint next = Nav(c, 1);
+            Release(c);
+            c = next;
+        }
+    }
+    // 按类型 + 名称在子树里找 Fragment（带引用）
+    static nint FindFrag(nint frag, int type, string name) {
+        nint c = Nav(frag, 3);
+        while (c != (nint)0) {
+            nint s = QIp(c, UiaIds.IidSimple);
+            bool hit = PropInt(s, 30003) == type && (name == null || PropStr(s, 30005) == name);
+            Release(s);
+            if (hit) { return c; }
+            nint deep = FindFrag(c, type, name);
+            if (deep != (nint)0) { Release(c); return deep; }
+            nint next = Nav(c, 1);
+            Release(c);
+            c = next;
+        }
+        return (nint)0;
+    }
+    static double ReadD(int off) { return BitConverter.Int64BitsToDouble(Marshal.ReadInt64(scratch, off)); }
+
+    static void Main() {
+        fails = 0;
+        scratch = NativeMemory.Alloc(64);
+        app = App.CreateOffscreen("uia", 400, 700);
+        root = new Column();
+        root.Add(new Label("Name"));
+        Input name = new Input();
+        root.Add(name);
+        Button save = new Button("Save");
+        save.OnClick(UiaProviderTest.OnSave);
+        root.Add(save);
+        Checkbox remember = new Checkbox("Remember me");
+        root.Add(remember);
+        root.Add(new Label("Plan"));
+        RadioGroup plan = new RadioGroup();
+        plan.AddOption("A", 0);
+        plan.AddOption("B", 1);
+        root.Add(plan);
+        root.Add(new Label("Volume"));
+        Slider volume = new Slider(0, 100);
+        volume.SetValue(40);
+        root.Add(volume);
+        List<string> data = new List<string>();
+        data.Add("alpha"); data.Add("beta");
+        ListView<string> list = new ListView<string>();
+        list.Column("Item", UiaProviderTest.Cell);
+        list.ItemsSource = data;
+        list.Height(80);
+        root.Add(list);
+        app.SetRootControl(root);
+        for (int i = 0; i < 3; i = i + 1) { UiaProviderTest.Paint(); }
+
+        FakeUiaNative native = new FakeUiaNative();
+        UiaHost host = UiaHost.Install(native);
+        AccessibilityTree tree = Accessibility.Attach(app, "uia").Tree;
+        nint hwnd = (nint)0x1234;
+        Check("attach", host.Attach(hwnd, tree));
+        nint ignored = 0;
+        Check("other object ids ignored", !host.OnGetObject(hwnd, (nint)0, (nint)(0 - 4), out ignored));
+        nint rootSimple = 0;
+        Check("WM_GETOBJECT answered", host.OnGetObject(hwnd, (nint)0, (nint)(0 - 25), out rootSimple) && rootSimple != (nint)0);
+
+        // QueryInterface
+        Check("QI IUnknown", QIp(rootSimple, UiaIds.IidUnknown) == rootSimple);
+        nint rootFrag = QIp(rootSimple, UiaIds.IidFragment);
+        nint rootRoot = QIp(rootSimple, UiaIds.IidRoot);
+        Check("root is fragment root", rootFrag != (nint)0 && rootRoot != (nint)0);
+        Check("root has no invoke", QIhr(rootSimple, UiaIds.IidInvoke) == UiaIds.ENoInterface && OutPtr() == (nint)0);
+        Check("bogus IID", QIhr(rootSimple, "11111111-2222-3333-4444-555555555555") == UiaIds.ENoInterface);
+        Call1(rootSimple, 3, scratch);
+        Check("server-side provider", Marshal.ReadInt32(scratch, 0) == 1);
+        Check("framework id", PropStr(rootSimple, 30024) == "Zan");
+
+        Console.WriteLine("tree:");
+        Dump(rootFrag, "  ");
+
+        // 按钮：属性、运行时 id、边界、父子、Invoke
+        nint btn = FindFrag(rootFrag, 50000, "Save");
+        nint btnS = QIp(btn, UiaIds.IidSimple);
+        Check("button enabled/focusable", PropBool(btnS, 30010) && PropBool(btnS, 30009) && PropBool(btnS, 30016));
+        Check("automation id", PropStr(btnS, 30011).StartsWith("zan"));
+        Call1(btn, 4, Out());
+        nint rid = OutPtr();
+        Check("runtime id", rid != (nint)0 && Marshal.ReadInt64(rid, 0) == 2L && Marshal.ReadInt64(rid, 8) == 3L);
+        Call1(btn, 5, scratch);
+        Check("bounding rect in screen space", ReadD(0) >= 1000.0 && ReadD(8) >= 2000.0 && ReadD(16) > 10.0 && ReadD(24) > 5.0);
+        nint par = Nav(btn, 0);
+        nint parS = QIp(par, UiaIds.IidSimple);
+        Check("parent is root", parS == rootSimple);
+        Release(parS); Release(par);
+        Call1(btn, 8, Out());
+        nint fr = OutPtr();
+        Check("fragment root", fr == rootRoot);
+        Release(fr);
+        CallI(btnS, 4, UiaIds.PatternToggle, Out());
+        Check("button has no toggle pattern", OutPtr() == (nint)0);
+        CallI(btnS, 4, UiaIds.PatternInvoke, Out());
+        nint inv = OutPtr();
+        Check("invoke", inv != (nint)0 && Call0(inv, 3) == 0);
+        app.ProcessOffscreenInput(1, 1, 1, 0, 0, 0, 0);
+        Check("click handler ran", clicks == 1);
+
+        // 复选框：Toggle
+        nint cb = FindFrag(rootFrag, 50002, "Remember me");
+        nint tog = QIp(cb, UiaIds.IidToggle);
+        Call1(tog, 4, scratch);
+        int before = Marshal.ReadInt32(scratch, 0);
+        Check("toggle", tog != (nint)0 && Call0(tog, 3) == 0);
+        Call1(tog, 4, scratch);
+        Check("toggle state off → on", before == 0 && Marshal.ReadInt32(scratch, 0) == 1 && remember.IsChecked());
+
+        // 文本框：Value（名称取前面的标签）
+        nint edit = FindFrag(rootFrag, 50004, "Name");
+        nint val = QIp(edit, UiaIds.IidValue);
+        nint text = Wide.Of("Grace");
+        Check("value set", val != (nint)0 && Call1(val, 3, text) == 0 && name.GetText() == "Grace");
+        Wide.Free(text);
+        Call1(val, 4, Out());
+        Check("value get", Wide.Read(OutPtr()) == "Grace");
+        Call1(val, 5, scratch);
+        Check("value writable", Marshal.ReadInt32(scratch, 0) == 0);
+
+        // 单选：SelectionItem + 容器的 Selection
+        nint group = FindFrag(rootFrag, 50026, "Plan");
+        nint radioB = FindFrag(group, 50013, "B");
+        nint item = QIp(radioB, UiaIds.IidSelectionItem);
+        Call1(item, 6, scratch);
+        Check("radio B initially unselected", Marshal.ReadInt32(scratch, 0) == 0);
+        Check("select radio B", Call0(item, 3) == 0 && plan.SelectedValue() == 1);
+        Call1(item, 6, scratch);
+        Check("radio B selected", Marshal.ReadInt32(scratch, 0) == 1);
+        Call1(item, 7, Out());
+        nint cont = OutPtr();
+        nint groupS = QIp(group, UiaIds.IidSimple);
+        Check("selection container", cont == groupS);
+        nint sel = QIp(group, UiaIds.IidSelection);
+        Call1(sel, 3, Out());
+        nint arr = OutPtr();
+        nint radioBS = QIp(radioB, UiaIds.IidSimple);
+        Check("group selection = [B]", arr != (nint)0 && Marshal.ReadInt64(arr, 0) == 1L && (nint)Marshal.ReadInt64(arr, 8) == radioBS);
+
+        // 滑块：RangeValue
+        nint slider = FindFrag(rootFrag, 50015, "Volume");
+        nint range = QIp(slider, UiaIds.IidRangeValue);
+        Call1(range, 4, scratch);
+        double v0 = ReadD(0);
+        Call1(range, 6, scratch);
+        double mx = ReadD(0);
+        Call1(range, 7, scratch);
+        double mn = ReadD(0);
+        Check("range 0..100 at 40", v0 == 40.0 && mx == 100.0 && mn == 0.0);
+        Check("range set", NativeMemory.InvokeWithCC<int>("c", Fn(range, 3), range, 75.0) == 0 && volume.Low() == 75);
+        Check("range out of bounds", NativeMemory.InvokeWithCC<int>("c", Fn(range, 3), range, 500.0) == UiaIds.EInvalidArg);
+
+        // 列表：行是 ListItem，SelectionItem.Select 选中
+        nint lst = FindFrag(rootFrag, 50008, null);
+        nint beta = FindFrag(lst, 50007, "beta");
+        nint rowSel = QIp(beta, UiaIds.IidSelectionItem);
+        Check("select list row", rowSel != (nint)0 && Call0(rowSel, 3) == 0 && list.sel == 1);
+
+        // 焦点：SetFocus + 根的 GetFocus；命中测试
+        Check("set focus", Call0(edit, 7) == 0 && name.IsFocused(app));
+        Call1(rootRoot, 4, Out());
+        nint focused = OutPtr();
+        nint focusedS = QIp(focused, UiaIds.IidSimple);
+        nint editS = QIp(edit, UiaIds.IidSimple);
+        Check("root GetFocus = edit", focusedS == editS && PropBool(editS, 30008));
+        Call1(btn, 5, scratch);
+        double cx = ReadD(0) + ReadD(16) / 2.0;
+        double cy = ReadD(8) + ReadD(24) / 2.0;
+        NativeMemory.InvokeWithCC<int>("c", Fn(rootRoot, 3), rootRoot, cx, cy, Out());
+        nint hit = OutPtr();
+        Check("hit test finds button", hit == btn);
+
+        // 事件
+        Accessibility ax = Accessibility.For(app);
+        host.Notify(hwnd, 1, tree.FocusId());
+        host.Notify(hwnd, 2, tree.FocusId());
+        host.Notify(hwnd, 3, tree.AxRoot());
+        Console.WriteLine("events: " + string.Join(", ", native.Events));
+
+        // 结构变化：被删控件的元素作废（仍被持有的返回 ELEMENTNOTAVAILABLE），引用释放后回收
+        root.Remove(save);
+        for (int i = 0; i < 2; i = i + 1) { UiaProviderTest.Paint(); }
+        tree.Invalidate();
+        host.Notify(hwnd, 3, tree.AxRoot());
+        Check("retired element unavailable", CallI(btnS, 5, 30005, Var()) == UiaIds.ElementNotAvailable);
+        Check("retired invoke unavailable", Call0(inv, 3) == UiaIds.ElementNotAvailable);
+
+        host.Detach(hwnd);
+        Check("detach disconnects", native.Disconnects == 1);
+        Check("detached root unavailable", CallI(rootSimple, 5, 30005, Var()) == UiaIds.ElementNotAvailable);
+        Check("cache emptied", host.CachedCount() == 0);
+        Console.WriteLine(fails == 0 ? "UIA_PROVIDER_TEST_OK" : "UIA_PROVIDER_TEST_FAILED " + fails);
+    }
+}

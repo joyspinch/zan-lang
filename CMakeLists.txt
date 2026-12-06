@@ -4776,6 +4776,18 @@ add_test(NAME conformance_gui_accessibility_tree
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 set_tests_properties(conformance_gui_accessibility_tree PROPERTIES
     TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+# Windows UI Automation 提供者逻辑（替身 IUiaNative，任意平台）：WM_GETOBJECT、QueryInterface、导航、属性、
+# Invoke/Toggle/Value/SelectionItem/Selection/RangeValue 模式、命中测试与焦点、作废与引用计数、事件。
+add_test(NAME conformance_gui_uia_provider
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=$<TARGET_FILE:zanc>
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/uia_provider_test.zan
+    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_uia_provider.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_uia_provider${_exe_ext}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+set_tests_properties(conformance_gui_uia_provider PROPERTIES
+    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
 # 标记 p/h1–h6（Typography）正文在 items：须经 AddDocumentText 接上，
 # 否则标题/段落整段空白；label/button 正文不得重复。

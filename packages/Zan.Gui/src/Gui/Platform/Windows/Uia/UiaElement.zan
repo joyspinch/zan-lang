@@ -1,0 +1,572 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Gui.Platform.Abstractions;
+
+namespace Gui.Platform.Windows.Uia;
+
+// 一个无障碍节点的 COM 对象（手工搭 vtable）。块布局：IfCount 个接口槽，每槽 16 字节 [vtable, 块地址]，
+// 接口指针 = 槽地址；处理函数从 self+8 读回块，因而 IUnknown 三件套全部接口共用。槽后依次是
+// 键（窗口挂接序号<<32 | 节点 id；0 = 已作废）、引用计数、作废标记。属性一律按节点 id 现查数据源。
+public class UiaElement {
+    const int SlotBytes = 16;
+    static nint[] vtbls;
+
+    static int Tail() { return UiaIds.IfCount * UiaElement.SlotBytes; }
+    public static nint Iface(nint blk, int iface) { return blk + (nint)(iface * UiaElement.SlotBytes); }
+    public static long KeyOf(nint blk) { return blk == (nint)0 ? 0L : Marshal.ReadInt64(blk, UiaElement.Tail()); }
+    public static int RefCount(nint blk) { return (int)Marshal.ReadInt64(blk, UiaElement.Tail() + 8); }
+    static nint BlkOf(nint self) { return self == (nint)0 ? (nint)0 : (nint)Marshal.ReadInt64(self, 8); }
+
+    public static nint Create(long key) {
+        UiaElement.EnsureVtables();
+        int size = UiaElement.Tail() + 24;
+        nint blk = NativeMemory.Alloc(size);
+        if (blk == (nint)0) { return (nint)0; }
+        NativeMemory.Fill(blk, 0, size);
+        for (int i = 0; i < UiaIds.IfCount; i = i + 1) {
+            Marshal.WriteInt64(blk, i * UiaElement.SlotBytes, (long)UiaElement.vtbls[i]);
+            Marshal.WriteInt64(blk, i * UiaElement.SlotBytes + 8, (long)blk);
+        }
+        Marshal.WriteInt64(blk, UiaElement.Tail(), key);
+        return blk;
+    }
+    // 节点消失或窗口解除：作废；没有外部引用立即释放，否则等最后一次 Release。
+    public static void Retire(nint blk) {
+        if (blk == (nint)0) { return; }
+        Marshal.WriteInt64(blk, UiaElement.Tail(), 0L);
+        Marshal.WriteInt64(blk, UiaElement.Tail() + 16, 1L);
+        if (UiaElement.RefCount(blk) <= 0) { NativeMemory.Free(blk); }
+    }
+    static void AddRefBlk(nint blk) {
+        Marshal.WriteInt64(blk, UiaElement.Tail() + 8, (long)(UiaElement.RefCount(blk) + 1));
+    }
+    // 交出接口指针（带一份引用）；块为 0 时写 0。
+    static int Give(nint pp, nint blk, int iface) {
+        if (pp == (nint)0) { return UiaIds.EInvalidArg; }
+        if (blk == (nint)0) { Marshal.WriteInt64(pp, 0L); return UiaIds.SOk; }
+        UiaElement.AddRefBlk(blk);
+        Marshal.WriteInt64(pp, (long)UiaElement.Iface(blk, iface));
+        return UiaIds.SOk;
+    }
+
+    // ---- 上下文 ------------------------------------------------------------
+    static UiaWindow Ctx(nint self, out int id) {
+        id = 0 - 1;
+        UiaHost h = UiaHost.Current();
+        if (h == null) { return null; }
+        UiaWindow w = h.Resolve(UiaElement.BlkOf(self), out id);
+        if (w != null) { h.Touch(w); }
+        return w;
+    }
+    static nint ElementOf(UiaWindow w, int id) {
+        UiaHost h = UiaHost.Current();
+        return h != null ? h.Element(w, id) : (nint)0;
+    }
+    static bool Has(UiaWindow w, int id, int state) { return (w.Source.AxStates(id) & state) != 0; }
+    static bool Supports(UiaWindow w, int id, int iface) {
+        if (iface == UiaIds.IfSimple || iface == UiaIds.IfFragment) { return true; }
+        if (iface == UiaIds.IfRoot) { return id == w.Source.AxRoot(); }
+        return UiaElement.PatternIface(w.Source.AxRole(id)) == iface;
+    }
+    // 角色 → 唯一的控件模式接口（-1 = 无）。
+    public static int PatternIface(string role) {
+        if (role == "button") { return UiaIds.IfInvoke; }
+        if (role == "checkbox" || role == "switch") { return UiaIds.IfToggle; }
+        if (role == "textfield" || role == "textarea" || role == "combobox") { return UiaIds.IfValue; }
+        if (role == "radio" || role == "tab" || role == "listitem") { return UiaIds.IfSelectionItem; }
+        if (role == "list" || role == "tabgroup" || role == "radiogroup") { return UiaIds.IfSelection; }
+        if (role == "slider") { return UiaIds.IfRangeValue; }
+        return 0 - 1;
+    }
+    static int PatternIfaceOfId(int patternId) {
+        if (patternId == UiaIds.PatternInvoke) { return UiaIds.IfInvoke; }
+        if (patternId == UiaIds.PatternToggle) { return UiaIds.IfToggle; }
+        if (patternId == UiaIds.PatternValue) { return UiaIds.IfValue; }
+        if (patternId == UiaIds.PatternSelectionItem) { return UiaIds.IfSelectionItem; }
+        if (patternId == UiaIds.PatternSelection) { return UiaIds.IfSelection; }
+        if (patternId == UiaIds.PatternRangeValue) { return UiaIds.IfRangeValue; }
+        return 0 - 1;
+    }
+    public static int ControlType(string role) {
+        if (role == "button") { return UiaIds.ControlButton; }
+        if (role == "checkbox" || role == "switch") { return UiaIds.ControlCheckBox; }
+        if (role == "combobox") { return UiaIds.ControlComboBox; }
+        if (role == "textfield" || role == "textarea") { return UiaIds.ControlEdit; }
+        if (role == "listitem") { return UiaIds.ControlListItem; }
+        if (role == "list") { return UiaIds.ControlList; }
+        if (role == "radio") { return UiaIds.ControlRadioButton; }
+        if (role == "slider") { return UiaIds.ControlSlider; }
+        if (role == "tabgroup") { return UiaIds.ControlTab; }
+        if (role == "tab") { return UiaIds.ControlTabItem; }
+        if (role == "text") { return UiaIds.ControlText; }
+        if (role == "window") { return UiaIds.ControlPane; }
+        return UiaIds.ControlGroup;
+    }
+    static void VarEmpty(nint v) { NativeMemory.Fill(v, 0, 24); }
+    static void VarInt(nint v, int x) { UiaElement.VarEmpty(v); Marshal.WriteInt16(v, 0, (short)UiaIds.VtI4); Marshal.WriteInt32(v, 8, x); }
+    static void VarBool(nint v, bool b) { UiaElement.VarEmpty(v); Marshal.WriteInt16(v, 0, (short)UiaIds.VtBool); Marshal.WriteInt16(v, 8, (short)(b ? 0 - 1 : 0)); }
+    static void VarStr(nint v, string s) {
+        UiaElement.VarEmpty(v);
+        UiaHost h = UiaHost.Current();
+        if (h == null || s == null) { return; }
+        Marshal.WriteInt16(v, 0, (short)UiaIds.VtBstr);
+        Marshal.WriteInt64(v, 8, (long)h.Native.AllocBstr(s));
+    }
+    static void PutBool(nint p, bool b) { if (p != (nint)0) { Marshal.WriteInt32(p, 0, b ? 1 : 0); } }
+    static void PutDouble(nint p, double d) { if (p != (nint)0) { Marshal.WriteInt64(p, 0, BitConverter.DoubleToInt64Bits(d)); } }
+    // 滑块范围由数据源的描述给出（"最小..最大"）。
+    static double RangePart(UiaWindow w, int id, bool max) {
+        string d = w.Source.AxDescription(id);
+        int at = d.IndexOf("..");
+        if (at < 0) { return max ? 100.0 : 0.0; }
+        string s = max ? d.Substring(at + 2) : d.Substring(0, at);
+        double v = 0.0;
+        return double.TryParse(s, out v) ? v : 0.0;
+    }
+
+    // ---- IUnknown（全部接口共用）---------------------------------------------
+    [UnmanagedCallersOnly]
+    static int UiaQueryInterface(nint self, nint riid, nint ppv) {
+        if (ppv == (nint)0) { return UiaIds.EInvalidArg; }
+        Marshal.WriteInt64(ppv, 0L);
+        nint blk = UiaElement.BlkOf(self);
+        if (UiaIds.GuidEquals(riid, UiaIds.IidUnknown)) { return UiaElement.Give(ppv, blk, UiaIds.IfSimple); }
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        for (int i = 0; i < UiaIds.IfCount; i = i + 1) {
+            if (!UiaIds.GuidEquals(riid, UiaIds.IidOf(i))) { continue; }
+            // 作废的元素仍应答基础接口（UIA 拿到后会收到 ELEMENTNOTAVAILABLE），模式接口按角色判。
+            if (w == null) { return i <= UiaIds.IfFragment ? UiaElement.Give(ppv, blk, i) : UiaIds.ENoInterface; }
+            if (!UiaElement.Supports(w, id, i)) { return UiaIds.ENoInterface; }
+            return UiaElement.Give(ppv, blk, i);
+        }
+        return UiaIds.ENoInterface;
+    }
+    [UnmanagedCallersOnly]
+    static int UiaAddRef(nint self) {
+        nint blk = UiaElement.BlkOf(self);
+        UiaElement.AddRefBlk(blk);
+        return UiaElement.RefCount(blk);
+    }
+    [UnmanagedCallersOnly]
+    static int UiaRelease(nint self) {
+        nint blk = UiaElement.BlkOf(self);
+        int n = UiaElement.RefCount(blk) - 1;
+        if (n < 0) { n = 0; }
+        Marshal.WriteInt64(blk, UiaElement.Tail() + 8, (long)n);
+        if (n == 0 && Marshal.ReadInt64(blk, UiaElement.Tail() + 16) != 0L) { NativeMemory.Free(blk); }
+        return n;
+    }
+
+    // ---- IRawElementProviderSimple -------------------------------------------
+    [UnmanagedCallersOnly]
+    static int UiaGetProviderOptions(nint self, nint pRet) {
+        if (pRet == (nint)0) { return UiaIds.EInvalidArg; }
+        Marshal.WriteInt32(pRet, 0, UiaIds.ProviderServerSide);
+        return UiaIds.SOk;
+    }
+    [UnmanagedCallersOnly]
+    static int UiaGetPatternProvider(nint self, int patternId, nint ppRet) {
+        if (ppRet == (nint)0) { return UiaIds.EInvalidArg; }
+        Marshal.WriteInt64(ppRet, 0L);
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        int iface = UiaElement.PatternIfaceOfId(patternId);
+        if (iface < 0 || !UiaElement.Supports(w, id, iface)) { return UiaIds.SOk; }
+        return UiaElement.Give(ppRet, UiaElement.BlkOf(self), iface);
+    }
+    [UnmanagedCallersOnly]
+    static int UiaGetPropertyValue(nint self, int propertyId, nint pRet) {
+        if (pRet == (nint)0) { return UiaIds.EInvalidArg; }
+        UiaElement.VarEmpty(pRet);
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        IAccessibilitySource src = w.Source;
+        string role = src.AxRole(id);
+        bool root = id == src.AxRoot();
+        if (propertyId == UiaIds.PropFrameworkId) { UiaElement.VarStr(pRet, "Zan"); return UiaIds.SOk; }
+        if (root) { return UiaIds.SOk; } // 根的类型/名称/进程等由宿主 HWND 提供者给出
+        if (propertyId == UiaIds.PropControlType) { UiaElement.VarInt(pRet, UiaElement.ControlType(role)); }
+        else if (propertyId == UiaIds.PropName) {
+            string name = src.AxName(id);
+            if (name.Length > 0) { UiaElement.VarStr(pRet, name); }
+        }
+        else if (propertyId == UiaIds.PropLocalizedControlType) {
+            if (role == "switch") { UiaElement.VarStr(pRet, "toggle switch"); }
+        }
+        else if (propertyId == UiaIds.PropAutomationId) { UiaElement.VarStr(pRet, "zan" + id); }
+        else if (propertyId == UiaIds.PropClassName) { UiaElement.VarStr(pRet, "Zan." + role); }
+        else if (propertyId == UiaIds.PropHelpText) {
+            string d = src.AxDescription(id);
+            if (d.Length > 0 && role != "slider") { UiaElement.VarStr(pRet, d); }
+        }
+        else if (propertyId == UiaIds.PropIsKeyboardFocusable) { UiaElement.VarBool(pRet, UiaElement.Has(w, id, 1)); }
+        else if (propertyId == UiaIds.PropHasKeyboardFocus) { UiaElement.VarBool(pRet, UiaElement.Has(w, id, 2)); }
+        else if (propertyId == UiaIds.PropIsEnabled) { UiaElement.VarBool(pRet, !UiaElement.Has(w, id, 4)); }
+        else if (propertyId == UiaIds.PropIsPassword) { UiaElement.VarBool(pRet, UiaElement.Has(w, id, 256)); }
+        else if (propertyId == UiaIds.PropIsControlElement) { UiaElement.VarBool(pRet, true); }
+        else if (propertyId == UiaIds.PropIsContentElement) { UiaElement.VarBool(pRet, role != "group"); }
+        return UiaIds.SOk;
+    }
+    [UnmanagedCallersOnly]
+    static int UiaGetHostRawElementProvider(nint self, nint ppRet) {
+        if (ppRet == (nint)0) { return UiaIds.EInvalidArg; }
+        Marshal.WriteInt64(ppRet, 0L);
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        if (id == w.Source.AxRoot()) { Marshal.WriteInt64(ppRet, (long)UiaHost.Current().Native.HostProvider(w.Hwnd)); }
+        return UiaIds.SOk;
+    }
+
+    // ---- IRawElementProviderFragment -----------------------------------------
+    [UnmanagedCallersOnly]
+    static int UiaNavigate(nint self, int direction, nint ppRet) {
+        if (ppRet == (nint)0) { return UiaIds.EInvalidArg; }
+        Marshal.WriteInt64(ppRet, 0L);
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        IAccessibilitySource src = w.Source;
+        int target = 0 - 1;
+        if (direction == UiaIds.NavParent) {
+            if (id != src.AxRoot()) { target = src.AxParent(id); }
+        } else if (direction == UiaIds.NavFirstChild || direction == UiaIds.NavLastChild) {
+            int n = src.AxChildCount(id);
+            if (n > 0) { target = src.AxChildAt(id, direction == UiaIds.NavFirstChild ? 0 : n - 1); }
+        } else if (direction == UiaIds.NavNextSibling || direction == UiaIds.NavPreviousSibling) {
+            if (id != src.AxRoot()) {
+                int p = src.AxParent(id);
+                int n = src.AxChildCount(p);
+                for (int i = 0; i < n; i = i + 1) {
+                    if (src.AxChildAt(p, i) != id) { continue; }
+                    int j = direction == UiaIds.NavNextSibling ? i + 1 : i - 1;
+                    if (j >= 0 && j < n) { target = src.AxChildAt(p, j); }
+                    break;
+                }
+            }
+        }
+        if (target < 0) { return UiaIds.SOk; }
+        return UiaElement.Give(ppRet, UiaElement.ElementOf(w, target), UiaIds.IfFragment);
+    }
+    [UnmanagedCallersOnly]
+    static int UiaGetRuntimeId(nint self, nint ppRet) {
+        if (ppRet == (nint)0) { return UiaIds.EInvalidArg; }
+        Marshal.WriteInt64(ppRet, 0L);
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        if (id == w.Source.AxRoot()) { return UiaIds.SOk; } // 根：宿主 HWND 给运行时 id
+        int[] rid = new int[] { UiaIds.AppendRuntimeId, id };
+        Marshal.WriteInt64(ppRet, (long)UiaHost.Current().Native.IntArray(rid));
+        return UiaIds.SOk;
+    }
+    [UnmanagedCallersOnly]
+    static int UiaGetBoundingRectangle(nint self, nint pRect) {
+        if (pRect == (nint)0) { return UiaIds.EInvalidArg; }
+        NativeMemory.Fill(pRect, 0, 32);
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        if (id == w.Source.AxRoot()) { return UiaIds.SOk; } // 根：宿主 HWND 给窗口矩形
+        int[] b = w.Source.AxBounds(id);
+        if (b == null) { return UiaIds.SOk; }
+        int[] tl = UiaHost.Current().Native.ClientToScreen(w.Hwnd, b[0], b[1]);
+        UiaElement.PutDouble(pRect, (double)tl[0]);
+        UiaElement.PutDouble(pRect + 8, (double)tl[1]);
+        UiaElement.PutDouble(pRect + 16, (double)b[2]);
+        UiaElement.PutDouble(pRect + 24, (double)b[3]);
+        return UiaIds.SOk;
+    }
+    [UnmanagedCallersOnly]
+    static int UiaGetEmbeddedFragmentRoots(nint self, nint ppRet) {
+        if (ppRet != (nint)0) { Marshal.WriteInt64(ppRet, 0L); }
+        return UiaIds.SOk;
+    }
+    [UnmanagedCallersOnly]
+    static int UiaSetFocus(nint self) {
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        if (UiaElement.Has(w, id, 4)) { return UiaIds.ElementNotEnabled; }
+        return w.Source.AxPerform(id, "focus") ? UiaIds.SOk : UiaIds.InvalidOperation;
+    }
+    [UnmanagedCallersOnly]
+    static int UiaGetFragmentRoot(nint self, nint ppRet) {
+        if (ppRet == (nint)0) { return UiaIds.EInvalidArg; }
+        Marshal.WriteInt64(ppRet, 0L);
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        return UiaElement.Give(ppRet, UiaElement.ElementOf(w, w.Source.AxRoot()), UiaIds.IfRoot);
+    }
+
+    // ---- IRawElementProviderFragmentRoot -------------------------------------
+    [UnmanagedCallersOnly]
+    static int UiaElementProviderFromPoint(nint self, double x, double y, nint ppRet) {
+        if (ppRet == (nint)0) { return UiaIds.EInvalidArg; }
+        Marshal.WriteInt64(ppRet, 0L);
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        int[] c = UiaHost.Current().Native.ScreenToClient(w.Hwnd, (int)x, (int)y);
+        int hit = w.Source.AxHitTest(c[0], c[1]);
+        if (hit < 0) { return UiaIds.SOk; }
+        return UiaElement.Give(ppRet, UiaElement.ElementOf(w, hit), UiaIds.IfFragment);
+    }
+    [UnmanagedCallersOnly]
+    static int UiaGetFocus(nint self, nint ppRet) {
+        if (ppRet == (nint)0) { return UiaIds.EInvalidArg; }
+        Marshal.WriteInt64(ppRet, 0L);
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        int f = w.Source.AxFocus();
+        if (f < 0 || f == w.Source.AxRoot()) { return UiaIds.SOk; }
+        return UiaElement.Give(ppRet, UiaElement.ElementOf(w, f), UiaIds.IfFragment);
+    }
+
+    // ---- 控件模式 --------------------------------------------------------------
+    static int Act(nint self, string action) {
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        if (UiaElement.Has(w, id, 4)) { return UiaIds.ElementNotEnabled; }
+        return w.Source.AxPerform(id, action) ? UiaIds.SOk : UiaIds.InvalidOperation;
+    }
+    [UnmanagedCallersOnly]
+    static int UiaInvoke(nint self) { return UiaElement.Act(self, "press"); }
+    [UnmanagedCallersOnly]
+    static int UiaToggle(nint self) { return UiaElement.Act(self, "press"); }
+    [UnmanagedCallersOnly]
+    static int UiaGetToggleState(nint self, nint pRet) {
+        if (pRet == (nint)0) { return UiaIds.EInvalidArg; }
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        string v = w.Source.AxValue(id);
+        Marshal.WriteInt32(pRet, 0, v == "1" ? 1 : (v == "2" ? 2 : 0));
+        return UiaIds.SOk;
+    }
+    [UnmanagedCallersOnly]
+    static int UiaValueSetValue(nint self, nint text) {
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        if (UiaElement.Has(w, id, 4)) { return UiaIds.ElementNotEnabled; }
+        string s = text != (nint)0 ? UiaHost.Current().Native.ReadWide(text) : "";
+        return w.Source.AxSetValue(id, s) ? UiaIds.SOk : UiaIds.InvalidOperation;
+    }
+    [UnmanagedCallersOnly]
+    static int UiaValueGetValue(nint self, nint pRet) {
+        if (pRet == (nint)0) { return UiaIds.EInvalidArg; }
+        Marshal.WriteInt64(pRet, 0L);
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        string v = UiaElement.Has(w, id, 256) ? "" : w.Source.AxValue(id);
+        Marshal.WriteInt64(pRet, (long)UiaHost.Current().Native.AllocBstr(v));
+        return UiaIds.SOk;
+    }
+    [UnmanagedCallersOnly]
+    static int UiaValueIsReadOnly(nint self, nint pRet) {
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        bool ro = UiaElement.Has(w, id, 128) || UiaElement.Has(w, id, 4) || w.Source.AxRole(id) == "combobox";
+        UiaElement.PutBool(pRet, ro);
+        return UiaIds.SOk;
+    }
+    [UnmanagedCallersOnly]
+    static int UiaSelectionItemSelect(nint self) {
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        return UiaElement.Act(self, w.Source.AxRole(id) == "radio" ? "press" : "select");
+    }
+    [UnmanagedCallersOnly]
+    static int UiaSelectionItemAdd(nint self) {
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        if (UiaElement.Has(w, id, 32)) { return UiaIds.SOk; }
+        return UiaElement.Act(self, w.Source.AxRole(id) == "radio" ? "press" : "select");
+    }
+    [UnmanagedCallersOnly]
+    static int UiaSelectionItemRemove(nint self) {
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        return UiaElement.Has(w, id, 32) ? UiaIds.InvalidOperation : UiaIds.SOk;
+    }
+    [UnmanagedCallersOnly]
+    static int UiaSelectionItemIsSelected(nint self, nint pRet) {
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        UiaElement.PutBool(pRet, UiaElement.Has(w, id, 32));
+        return UiaIds.SOk;
+    }
+    [UnmanagedCallersOnly]
+    static int UiaSelectionItemContainer(nint self, nint ppRet) {
+        if (ppRet == (nint)0) { return UiaIds.EInvalidArg; }
+        Marshal.WriteInt64(ppRet, 0L);
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        return UiaElement.Give(ppRet, UiaElement.ElementOf(w, w.Source.AxParent(id)), UiaIds.IfSimple);
+    }
+    [UnmanagedCallersOnly]
+    static int UiaSelectionGetSelection(nint self, nint ppRet) {
+        if (ppRet == (nint)0) { return UiaIds.EInvalidArg; }
+        Marshal.WriteInt64(ppRet, 0L);
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        List<nint> picked = new List<nint>();
+        int n = w.Source.AxChildCount(id);
+        for (int i = 0; i < n; i = i + 1) {
+            int c = w.Source.AxChildAt(id, i);
+            if (!UiaElement.Has(w, c, 32)) { continue; }
+            nint blk = UiaElement.ElementOf(w, c);
+            if (blk != (nint)0) { picked.Add(UiaElement.Iface(blk, UiaIds.IfSimple)); }
+        }
+        nint[] items = new nint[picked.Count];
+        for (int i = 0; i < picked.Count; i = i + 1) { items[i] = picked[i]; }
+        Marshal.WriteInt64(ppRet, (long)UiaHost.Current().Native.UnknownArray(items));
+        return UiaIds.SOk;
+    }
+    [UnmanagedCallersOnly]
+    static int UiaSelectionCanSelectMultiple(nint self, nint pRet) {
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        UiaElement.PutBool(pRet, UiaElement.Has(w, id, 512));
+        return UiaIds.SOk;
+    }
+    [UnmanagedCallersOnly]
+    static int UiaSelectionIsRequired(nint self, nint pRet) {
+        UiaElement.PutBool(pRet, false);
+        return UiaIds.SOk;
+    }
+    [UnmanagedCallersOnly]
+    static int UiaRangeSetValue(nint self, double v) {
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        if (UiaElement.Has(w, id, 4)) { return UiaIds.ElementNotEnabled; }
+        if (v < UiaElement.RangePart(w, id, false) || v > UiaElement.RangePart(w, id, true)) { return UiaIds.EInvalidArg; }
+        return w.Source.AxSetValue(id, Convert.ToString((int)v)) ? UiaIds.SOk : UiaIds.InvalidOperation;
+    }
+    [UnmanagedCallersOnly]
+    static int UiaRangeGetValue(nint self, nint pRet) {
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        double v = 0.0;
+        double.TryParse(w.Source.AxValue(id), out v);
+        UiaElement.PutDouble(pRet, v);
+        return UiaIds.SOk;
+    }
+    [UnmanagedCallersOnly]
+    static int UiaRangeIsReadOnly(nint self, nint pRet) {
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        UiaElement.PutBool(pRet, UiaElement.Has(w, id, 4));
+        return UiaIds.SOk;
+    }
+    [UnmanagedCallersOnly]
+    static int UiaRangeMaximum(nint self, nint pRet) {
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        UiaElement.PutDouble(pRet, UiaElement.RangePart(w, id, true));
+        return UiaIds.SOk;
+    }
+    [UnmanagedCallersOnly]
+    static int UiaRangeMinimum(nint self, nint pRet) {
+        int id = 0;
+        UiaWindow w = UiaElement.Ctx(self, out id);
+        if (w == null) { return UiaIds.ElementNotAvailable; }
+        UiaElement.PutDouble(pRet, UiaElement.RangePart(w, id, false));
+        return UiaIds.SOk;
+    }
+    [UnmanagedCallersOnly]
+    static int UiaRangeLargeChange(nint self, nint pRet) { UiaElement.PutDouble(pRet, 10.0); return UiaIds.SOk; }
+    [UnmanagedCallersOnly]
+    static int UiaRangeSmallChange(nint self, nint pRet) { UiaElement.PutDouble(pRet, 1.0); return UiaIds.SOk; }
+
+    // ---- vtable ----------------------------------------------------------------
+    static nint Table(List<nint> fns) {
+        nint t = NativeMemory.Alloc(fns.Count * 8);
+        for (int i = 0; i < fns.Count; i = i + 1) { Marshal.WriteInt64(t, i * 8, (long)fns[i]); }
+        return t;
+    }
+    static List<nint> Unknown() {
+        List<nint> f = new List<nint>();
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaQueryInterface));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaAddRef));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaRelease));
+        return f;
+    }
+    static void EnsureVtables() {
+        if (UiaElement.vtbls != null) { return; }
+        nint[] t = new nint[UiaIds.IfCount];
+        List<nint> f = UiaElement.Unknown();
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaGetProviderOptions));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaGetPatternProvider));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaGetPropertyValue));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaGetHostRawElementProvider));
+        t[UiaIds.IfSimple] = UiaElement.Table(f);
+        f = UiaElement.Unknown();
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaNavigate));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaGetRuntimeId));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaGetBoundingRectangle));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaGetEmbeddedFragmentRoots));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaSetFocus));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaGetFragmentRoot));
+        t[UiaIds.IfFragment] = UiaElement.Table(f);
+        f = UiaElement.Unknown();
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaElementProviderFromPoint));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaGetFocus));
+        t[UiaIds.IfRoot] = UiaElement.Table(f);
+        f = UiaElement.Unknown();
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaInvoke));
+        t[UiaIds.IfInvoke] = UiaElement.Table(f);
+        f = UiaElement.Unknown();
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaToggle));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaGetToggleState));
+        t[UiaIds.IfToggle] = UiaElement.Table(f);
+        f = UiaElement.Unknown();
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaValueSetValue));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaValueGetValue));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaValueIsReadOnly));
+        t[UiaIds.IfValue] = UiaElement.Table(f);
+        f = UiaElement.Unknown();
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaSelectionItemSelect));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaSelectionItemAdd));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaSelectionItemRemove));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaSelectionItemIsSelected));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaSelectionItemContainer));
+        t[UiaIds.IfSelectionItem] = UiaElement.Table(f);
+        f = UiaElement.Unknown();
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaSelectionGetSelection));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaSelectionCanSelectMultiple));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaSelectionIsRequired));
+        t[UiaIds.IfSelection] = UiaElement.Table(f);
+        f = UiaElement.Unknown();
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaRangeSetValue));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaRangeGetValue));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaRangeIsReadOnly));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaRangeMaximum));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaRangeMinimum));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaRangeLargeChange));
+        f.Add(NativeMemory.FunctionPointer(UiaElement.UiaRangeSmallChange));
+        t[UiaIds.IfRangeValue] = UiaElement.Table(f);
+        UiaElement.vtbls = t;
+    }
+}
