@@ -4248,6 +4248,22 @@ add_test(NAME case_extern_borrow_typeof_cast_parity
 set_tests_properties(case_extern_borrow_typeof_cast_parity PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# `$"{...}"` holes over `ref T` returns / ref locals: the hole is typed by its loaded local,
+# so a borrowed `ref string` load is not wrapped in an owned cast and over-released.
+# EXPECT_RC=0 folds stderr into the comparison so an arc-guard report fails the case.
+add_test(NAME case_interp_ref_return_hole
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/interp_ref_return_hole.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/interp_ref_return_hole.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/interp_ref_return_hole${_exe_ext}
+    "-DEXTRA_FLAGS=-O1;--check-leaks;--arc-guard"
+    -DEXPECT_RC=0
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_interp_ref_return_hole PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
 # Foreign char* at a page start (previous page PROT_NONE): runtime must not read [p-16, p).
 add_test(NAME case_zanc2_extern_string_page_start
   COMMAND ${CMAKE_COMMAND}

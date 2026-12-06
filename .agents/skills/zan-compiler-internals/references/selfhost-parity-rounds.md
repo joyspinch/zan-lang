@@ -1113,3 +1113,11 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
 - **抛出路径汇回循环**：被内联的被调方抛出时调用不透明的 `zan_eh_pending_set`，调用方随后读 `tls->PendingExc` 判断——LLVM 不知道这里必为非空，抛出分支经判断汇回循环，循环里的不透明调用阻止字段读外提。`EhCodegen.EmitSetPendingVisible` 在调用后再显式写一次同一个值，调用方的判断被前推折叠，抛出边直接去展开路径。TLS 指针必须在写入点现取（`zan_eh_tls_get` 是 memory(none)，会与函数入口那次 CSE）：越界/空接收者等越行帮手函数是在另一个函数的 `curEhTlsPtr` 仍然有效时生成的，用缓存指针会触发“Referring to an instruction in another function”（-O0 才报，-O2 照样编译失败——别拿失败后残留的旧可执行文件计时）。`zan_eh_tls_get` 返回值另标 `nonnull dereferenceable(3*ptr)`。
 - **剩余**：list 读循环仍是 Stage0 的 10 倍（100ms 对 9ms）：count 与数组长度的检查留在每次迭代里，因为 LLVM 不知道堆对象指针可解引用，无法把字段读越过条件出口外提；Stage0 能向量化。需要给对象指针补 dereferenceable 信息（`zan_arc_alloc` 调用点、类类型参数/字段读），另起一轮。
 - `case_list_growth_parity`（`-O1 --check-leaks --arc-guard`）守住：各类元素经 Add/Insert/Reserve/AddRange 扩容后单一所有者，try 内（含被内联进循环的取值）越界读写抛出，空接收者帮手函数抛出可被捕获。
+
+## 第 21 轮：插值洞按已降值的局部定型——`ref T` 返回不再被多释放一次（2026-12-05）
+
+- **现象**：`stackalloc_ref_returns` 输出正确，但 `--check-leaks --arc-guard` 下 stderr 报 `over-release / double-free on string`。二分到 `$"{sb.Slot(0)}"`（`Slot` 返回 `ref Items[i]`）：同样的值用 `+` 拼接、赋给局部、直接传参都没问题。
+- **根因**：`LowerInterpString` 用 AST 节点类型（`ref string`）给洞定型，而 `LowerExpr` 已经 `load` 成借用的 `string`。`EnsureStringLocal` 的“已是 string 原样返回”只比对 `TypeString`，`ref string` 漏过去，掉进兜底的 `cast … as string` 并 `TrackOwnedTemp`——语句末尾 release 一个从未 retain 的借用值。`LowerStringConcatChain` 早就按局部类型定型，所以 `+` 路径正常。
+- **修法**：插值洞与拼接链一致，`partVal >= 0` 时取 `curFunc.Locals[partVal].TypeId`。顺带 `{buf.At(1):D4}` 这类 `ref int` 带格式的洞也走数值格式化分支。
+- **教训**：降低后再定型时以降出的局部类型为准，不要用 AST 节点类型——`ref T` 返回、ref 局部的节点类型带 `ref`，值已经解引用；“兜底 cast + 记为自有临时”遇到借用值就是多一次 release。
+- `case_interp_ref_return_hole`（`-O1 --check-leaks --arc-guard`，`EXPECT_RC=0` 让 stderr 参与比对）守住。
