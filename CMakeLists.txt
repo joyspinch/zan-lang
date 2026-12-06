@@ -4621,6 +4621,19 @@ add_test(NAME conformance_gui_text_gpu_backend
 set_tests_properties(conformance_gui_text_gpu_backend PROPERTIES
     TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
+# GPU 嵌入换设备：macOS arm64 默认 Metal，嵌入方要裸 GL 函数表时宿主整体换到 GL 设备，
+# 换前所画随表面同步保住、换后继续绘制照常（此前 Metal 上 TryGpuBegin 直接失败）。
+add_test(NAME conformance_gui_gpu_embed_switch
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=$<TARGET_FILE:zanc>
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/gpu_embed_switch_test.zan
+    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_gpu_embed_switch.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_gpu_embed_switch${_exe_ext}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+set_tests_properties(conformance_gui_gpu_embed_switch PROPERTIES
+    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
 # GSUB 最小整形：emoji ZWJ/旗帜/肤色连字、扩展查找、阿拉伯连写形与 lam-alef 连字。
 add_test(NAME conformance_gui_gsub_shaping
   COMMAND ${CMAKE_COMMAND}
