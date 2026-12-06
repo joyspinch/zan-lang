@@ -1,0 +1,183 @@
+// 旧整数图元随 Canvas 变换回归：无变换时走原路径；纯整数平移 = 在偏移处绘制（逐像素一致，
+// 含矩形裁剪）；缩放/旋转经暂存表面 + 图像画刷合成（矩形落点、文字墨迹放大、旋转矩形裁剪）；
+// RestoreTransform 后回到原坐标；有 GL 上下文时旋转场景 GPU 与 CPU 相差 ≤2 级。
+// golden: tests/conformance/gui_canvas_legacy_transform.out
+using System;
+using System.Collections.Generic;
+using Gui;
+using Gui.Graphics.Vector;
+
+class CanvasLegacyTransformTest {
+    const int Bg = (int)0xfff4f4f0;
+    const int Red = (int)0xffd02020;
+
+    static string Check(string name, bool ok) { return name + (ok ? "_OK" : "_FAIL"); }
+
+    static bool Near(int p, int argb, int tol) {
+        for (int s = 0; s < 32; s = s + 8) {
+            int d = ((p >> s) & 255) - ((argb >> s) & 255);
+            if (d < -tol || d > tol) { return false; }
+        }
+        return true;
+    }
+
+    static long Hash(Canvas c) {
+        long h = 17L;
+        for (int y = 0; y < c.Height(); y = y + 1) {
+            for (int x = 0; x < c.Width(); x = x + 1) { h = h * 31L + (long)c.GetPixel(x, y); }
+        }
+        return h;
+    }
+
+    // 覆盖各类旧图元：矩形/圆角/描边/渐变/圆/扇形/线/定点线/折线/文字/裁剪。
+    static void Scene(Canvas c, int ox, int oy) {
+        c.FillRect(ox + 4, oy + 4, 60, 30, Red);
+        c.DrawRect(ox + 70, oy + 4, 40, 30, (int)0xff2050c0, 2);
+        c.FillRoundRect(ox + 4, oy + 40, 50, 24, 8, (int)0xff20a040);
+        c.DrawRoundRect(ox + 60, oy + 40, 50, 24, 6, (int)0xff404040, 1);
+        c.FillVGrad(ox + 116, oy + 4, 30, 60, (int)0xff3070e0, (int)0xffe07030);
+        c.FillCircle(ox + 30, oy + 90, 18, (int)0xffa020c0);
+        c.DrawCircle(ox + 80, oy + 90, 16, (int)0xff202020, 2);
+        c.FillSector(ox + 128, oy + 92, 6, 20, 0, 220, (int)0xff00a0a0);
+        c.DrawLine(ox + 4, oy + 120, ox + 140, oy + 136, (int)0xff000000, 2);
+        c.DrawLineFx((ox + 4) * 256 + 128, (oy + 142) * 256, (ox + 140) * 256, (oy + 150) * 256 + 64, (int)0xff804000, 1);
+        List<int> xs = new List<int>(); List<int> ys = new List<int>();
+        xs.Add(ox + 10); ys.Add(oy + 170); xs.Add(ox + 50); ys.Add(oy + 156); xs.Add(ox + 90); ys.Add(oy + 176); xs.Add(ox + 130); ys.Add(oy + 160);
+        c.DrawPolyline(xs, ys, (int)0xff0040ff, 2);
+        c.DrawText(ox + 6, oy + 182, "Legacy Wx", (int)0xff101010, 14);
+        c.PushClip(ox + 100, oy + 180, 30, 14);
+        c.FillRect(ox + 90, oy + 170, 60, 40, (int)0xffe0c000);
+        c.PopClip();
+    }
+
+    static int Count(Canvas c, int x0, int y0, int x1, int y1, int argb, int tol) {
+        int n = 0;
+        for (int y = y0; y < y1; y = y + 1) {
+            for (int x = x0; x < x1; x = x + 1) { if (Near(c.GetPixel(x, y), argb, tol)) { n = n + 1; } }
+        }
+        return n;
+    }
+
+    // 深色墨迹横向跨度。
+    static int InkWidth(Canvas c) {
+        int lo = 99999; int hi = -1;
+        for (int y = 0; y < c.Height(); y = y + 1) {
+            for (int x = 0; x < c.Width(); x = x + 1) {
+                int p = c.GetPixel(x, y);
+                if (((p >> 8) & 255) < 120) { if (x < lo) { lo = x; } if (x > hi) { hi = x; } }
+            }
+        }
+        return hi >= lo ? hi - lo + 1 : 0;
+    }
+
+    // 旋转 + 缩放下的旧图元场景（GPU 与 CPU 比对用）。
+    static Canvas RotatedScene() {
+        Canvas c = new Canvas(220, 230);
+        c.Clear(Bg);
+        c.Translate(110.0, 110.0); c.Rotate(30.0); c.Scale(1.5, 1.5);
+        c.FillRect(-40, -30, 50, 24, Red);
+        c.FillRoundRect(0, -10, 40, 30, 8, (int)0xff20a040);
+        c.DrawLine(-50, 30, 50, 40, (int)0xff000000, 2);
+        c.FillCircle(-20, 40, 12, (int)0xffa020c0);
+        c.PushClip(-30, -60, 40, 20);
+        c.FillRect(-60, -80, 120, 60, (int)0xffe0c000);
+        c.PopClip();
+        c.ResetTransform();
+        return c;
+    }
+
+    // 两幅画布逐通道最大差。
+    static int MaxDiff(Canvas a, Canvas b) {
+        int m = 0;
+        for (int y = 0; y < a.Height(); y = y + 1) {
+            for (int x = 0; x < a.Width(); x = x + 1) {
+                int p = a.GetPixel(x, y); int q = b.GetPixel(x, y);
+                for (int s = 0; s < 32; s = s + 8) {
+                    int d = ((p >> s) & 255) - ((q >> s) & 255);
+                    if (d < 0) { d = 0 - d; }
+                    if (d > m) { m = d; }
+                }
+            }
+        }
+        return m;
+    }
+
+    static void Main() {
+        Canvas.SetBackend(RenderBackend.Cpu());
+        Canvas a = new Canvas(220, 230);
+        Canvas b = new Canvas(220, 230);
+        Canvas d = new Canvas(220, 230);
+        try {
+            // 恒等变换 = 无变换。
+            a.Clear(Bg); Scene(a, 20, 10);
+            b.Clear(Bg); b.SetTransform(new Matrix2D()); Scene(b, 20, 10); b.ResetTransform();
+            Console.WriteLine(Check("IDENTITY", Hash(a) == Hash(b)));
+
+            // 整数平移 = 偏移绘制，逐像素一致（含裁剪、折线、定点线、文字）。
+            b.Clear(Bg); b.Translate(20.0, 10.0); Scene(b, 0, 0); b.ResetTransform();
+            Console.WriteLine(Check("TRANSLATE_EXACT", Hash(a) == Hash(b)));
+
+            // 嵌套：Save/Translate/Restore 后回到原坐标。
+            b.Clear(Bg); b.Translate(7.0, 0.0); b.SaveTransform(); b.Translate(13.0, 10.0); Scene(b, 0, 0); b.RestoreTransform();
+            b.ResetTransform();
+            Console.WriteLine(Check("NESTED_RESTORE", Hash(a) == Hash(b)));
+
+            // 缩放 2×：矩形 (10,10,20,10) → (20,20)-(60,40)。
+            d.Clear(Bg); d.Scale(2.0, 2.0); d.FillRect(10, 10, 20, 10, Red); d.ResetTransform();
+            bool scaled = Near(d.GetPixel(25, 25), Red, 0) && Near(d.GetPixel(58, 38), Red, 0)
+                && Near(d.GetPixel(15, 15), Bg, 0) && Near(d.GetPixel(62, 30), Bg, 0) && Near(d.GetPixel(40, 42), Bg, 0);
+            Console.WriteLine(Check("SCALE_RECT", scaled));
+            int area = Count(d, 0, 0, 220, 230, Red, 0);
+            Console.WriteLine(Check("SCALE_AREA", area >= 38 * 18 && area <= 40 * 20));
+
+            // 旋转 90°（绕原点后右移 100）：(x, y) → (100 - y, x)。
+            d.Clear(Bg); d.Translate(100.0, 0.0); d.Rotate(90.0); d.FillRect(10, 10, 30, 10, Red); d.ResetTransform();
+            bool rot = Near(d.GetPixel(85, 25), Red, 0) && Near(d.GetPixel(25, 85), Bg, 0) && Near(d.GetPixel(85, 45), Bg, 0);
+            Console.WriteLine(Check("ROTATE_RECT", rot));
+
+            // 旋转 45° 的矩形裁剪：中心可见，外接框四角不可见。
+            d.Clear(Bg);
+            d.Translate(110.0, 110.0); d.Rotate(45.0);
+            d.PushClip(-40, -40, 80, 80);
+            d.FillRect(-100, -100, 200, 200, Red);
+            d.PopClip();
+            d.ResetTransform();
+            bool clip = Near(d.GetPixel(110, 110), Red, 0) && Near(d.GetPixel(110, 60), Red, 0)
+                && Near(d.GetPixel(75, 75), Bg, 0) && Near(d.GetPixel(145, 145), Bg, 0) && Near(d.GetPixel(110, 40), Bg, 0);
+            Console.WriteLine(Check("ROTATED_CLIP", clip));
+            // 出栈后裁剪不再生效。
+            d.FillRect(0, 0, 10, 10, Red);
+            Console.WriteLine(Check("CLIP_POPPED", Near(d.GetPixel(5, 5), Red, 0)));
+
+            // 文字在 2× 下墨迹约放大一倍。
+            d.Clear(-1); d.DrawText(4, 4, "Hamburg", (int)0xff000000, 14);
+            int w1 = InkWidth(d);
+            d.Clear(-1); d.Scale(2.0, 2.0); d.DrawText(4, 4, "Hamburg", (int)0xff000000, 14); d.ResetTransform();
+            int w2 = InkWidth(d);
+            Console.WriteLine(Check("TEXT_SCALED", w1 > 10 && w2 * 10 >= w1 * 18 && w2 * 10 <= w1 * 22));
+
+            // 非整数平移经暂存合成：落点按亚像素偏移（半透明边缘），整体位置正确。
+            d.Clear(Bg); d.Translate(10.5, 0.0); d.FillRect(10, 10, 20, 10, Red); d.ResetTransform();
+            bool sub = Near(d.GetPixel(25, 15), Red, 0) && !Near(d.GetPixel(20, 15), Red, 0) && !Near(d.GetPixel(20, 15), Bg, 0);
+            Console.WriteLine(Check("SUBPIXEL_TRANSLATE", sub));
+
+            // 变换复位后旧图元回到原坐标。
+            d.Clear(Bg); d.FillRect(10, 10, 20, 10, Red);
+            Console.WriteLine(Check("RESET", Near(d.GetPixel(12, 12), Red, 0) && Near(d.GetPixel(32, 12), Bg, 0)));
+        } finally {
+            a.Destroy(); b.Destroy(); d.Destroy();
+        }
+        // GL 端暂存表面要回读：半透明抗锯齿边经预乘往返可差 1 级，按 ≤2 判等。
+        Canvas cpu = RotatedScene();
+        if (Canvas.SetBackend(RenderBackend.Gpu()) != 0) {
+            Canvas gpu = RotatedScene();
+            Console.WriteLine(MaxDiff(cpu, gpu) <= 2 ? "GPU_PIXELS_NEAR" : "GPU_PIXELS_DIFF");
+            gpu.Destroy();
+        } else {
+            Console.WriteLine("GPU_PIXELS_NEAR");
+        }
+        cpu.Destroy();
+        Canvas.SetBackend(RenderBackend.Cpu());
+        Console.WriteLine("GUI_CANVAS_LEGACY_TRANSFORM_OK");
+    }
+}

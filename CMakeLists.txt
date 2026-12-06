@@ -4741,6 +4741,18 @@ add_test(NAME conformance_gui_vector_draw
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 set_tests_properties(conformance_gui_vector_draw PROPERTIES
     TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+# 旧整数图元随 Canvas 变换：无变换逐像素不变；整数平移 = 偏移绘制；缩放/旋转经暂存表面按图像画刷合成，
+# 旋转下的矩形裁剪走路径裁剪。
+add_test(NAME conformance_gui_canvas_legacy_transform
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=$<TARGET_FILE:zanc>
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/canvas_legacy_transform_test.zan
+    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_canvas_legacy_transform.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_canvas_legacy_transform${_exe_ext}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+set_tests_properties(conformance_gui_canvas_legacy_transform PROPERTIES
+    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 # 高 DPI 渲染热点回归：阴影内部常量段/常量色混合复用与逐像素求值逐位一致；大半径模糊降采样
 # 后纯色区保值、阶跃边缘对称单调；GL A8 字形图集写满就地扩到 4096² 后字形不变。
 add_test(NAME conformance_gui_hidpi_render
