@@ -93,6 +93,46 @@ public static class CoreArr {
         CoreMem.FreeRaw(arr - (nint)CoreAbi.ArrHdrSize);
     }
 
+    // Grows the array stored in `slot` to newCount elements, moving (not copying) its elements:
+    // only when the slot holds the sole reference (rc == 1), so nobody can observe the old block.
+    // The new tail is zeroed. Returns 0 without touching anything when the array is shared,
+    // immortal, null or would shrink — the caller then falls back to an element-wise copy.
+    // Normally the block is realloc'd in place (no copy for large blocks, no second live copy);
+    // under --arc-guard the old block is quarantined instead so stale uses are still caught.
+    [Export("zan_arr_grow_unique")]
+    [NoAlloc]
+    public static int ArrGrowUnique(nint slot, long newCount, long elemSize) {
+        if (slot == (nint)0 || elemSize <= 0L) return 0;
+        nint arr = NativeMemory.Read<nint>(slot);
+        if (arr == (nint)0) return 0;
+        long rc = Atomic.LoadAt<long>(arr + (nint)CoreAbi.ArrRcOff, MemoryOrder.Acquire);
+        if (rc != 1L) return 0;
+        long count = NativeMemory.Read<long>(arr + (nint)CoreAbi.ArrCountOff);
+        if (newCount <= count) return 0;
+        ulong hdrBytes = (ulong)CoreAbi.ArrHdrSize;
+        if ((ulong)newCount > (CoreAbi.SizeMaxU64 - hdrBytes) / (ulong)elemSize) CoreMem.PanicOom();
+        ulong oldPayload = (ulong)count * (ulong)elemSize;
+        ulong newPayload = (ulong)newCount * (ulong)elemSize;
+        nint next = (nint)0;
+        if (CoreArc.IsArcGuardEnabled()) {
+            ulong meta = NativeMemory.Read<ulong>(arr + (nint)CoreAbi.ArrMetaOff);
+            next = ArrNew(newCount, elemSize, (meta == CoreAbi.ArrayMagic) ? 0L : (long)meta);
+            if (oldPayload > 0UL) CoreCrt.CMemcpy(next, arr, oldPayload);
+            if (CoreArc.IsLeakCheckEnabled()) CoreArc.TrackFree(arr);
+            Atomic.StoreAt<long>(arr + (nint)CoreAbi.ArrRcOff, 0L, MemoryOrder.Release);
+        } else {
+            if (CoreArc.IsLeakCheckEnabled()) CoreArc.TrackFree(arr);
+            nint raw = CoreMem.ReallocRaw(arr - (nint)CoreAbi.ArrHdrSize, hdrBytes + newPayload);
+            next = raw + (nint)CoreAbi.ArrHdrSize;
+            CoreCrt.CMemset(next + (nint)oldPayload, 0, newPayload - oldPayload);
+            NativeMemory.Write<long>(next + (nint)CoreAbi.ArrCountOff, newCount);
+            CoreArc.NotifyAllocBytes(newPayload - oldPayload);
+            if (CoreArc.IsLeakCheckEnabled()) CoreArc.TrackAlloc(next, hdrBytes + newPayload, 0U, 1U);
+        }
+        NativeMemory.Write<nint>(slot, next);
+        return 1;
+    }
+
     [Export("zan_arr_len")]
     [NoAlloc]
     public static long ArrLen(nint arr) {

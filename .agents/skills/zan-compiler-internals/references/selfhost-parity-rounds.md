@@ -1104,3 +1104,12 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
 - **效果**：foreach 0.97→0.06s（Stage0 0.26s、C++ 0.05s）。
 - **注意**：Stage0 在 try 内的变更只打诊断不抛异常，与 zanc2 前奏的既有语义不同；本轮保持 zanc2 自己的语义。
 - `case_foreach_list_lowering`（`-O1 --check-leaks --arc-guard`）守住以上各条。
+
+## 第 20 轮：List 扩容就地 realloc、索引器单分支检查、抛出点可见的 PendingExc 写（2026-12-05）
+
+- **全面基准先行**：只测几个微基准会误判“已追平”。`_scratch` 三方对比（C/C++/Go 参考、Stage0、zanc2，26 个程序，测运行时间/峰值内存/编译时间/产物大小，输出逐个对拍）显示 16 个仍慢 1.4–8 倍。性能结论必须基于整套对比。
+- **List.Grow 逐元素拷贝**：前奏 `Grow` 是 `new T[2n]` 加带边界/空检查与异常出口的逐元素循环，旧数组拷完才释放，峰值内存翻倍（list 449MB 对 Stage0 195MB）。新增运行时 `zan_arr_grow_unique(slot, newCount, elemSize)` 与内建 `ZanCoreRt.ArrGrowUnique<T>(ref T[] slot, int newLen)`（`IntrinsicKind.CoreRtArrGrowUnique`，codegen 按 slot 类型取元素大小）：数组 rc==1 时搬移不拷贝——平时整块 `realloc`（含 32B 头）并清零新尾部；`--arc-guard` 下改为新建+memcpy、旧块按释放口径隔离（rc 置 0、不 free、不放元素），陈旧借用仍会被抓到；共享/不朽/空数组返回 0，由前奏回退到原循环。效果：峰值 list 449→259MB、foreach 104→67MB、strs 568→441MB。
+- **索引器两次检查**：`(uint)i >= count` 后 `items[i]` 还有一套空检查+长度检查+各自的抛出块。改为 `(uint)i >= (uint)count || (uint)i >= (uint)this.items.Length` 一次判断后读，LLVM 把数组自带的两套检查折掉。**不要**写成 `T[] a = this.items;`：数组局部会在每次调用上原子 retain/release，读循环从 100ms 退到 760ms；直接读字段是借用。
+- **抛出路径汇回循环**：被内联的被调方抛出时调用不透明的 `zan_eh_pending_set`，调用方随后读 `tls->PendingExc` 判断——LLVM 不知道这里必为非空，抛出分支经判断汇回循环，循环里的不透明调用阻止字段读外提。`EhCodegen.EmitSetPendingVisible` 在调用后再显式写一次同一个值，调用方的判断被前推折叠，抛出边直接去展开路径。TLS 指针必须在写入点现取（`zan_eh_tls_get` 是 memory(none)，会与函数入口那次 CSE）：越界/空接收者等越行帮手函数是在另一个函数的 `curEhTlsPtr` 仍然有效时生成的，用缓存指针会触发“Referring to an instruction in another function”（-O0 才报，-O2 照样编译失败——别拿失败后残留的旧可执行文件计时）。`zan_eh_tls_get` 返回值另标 `nonnull dereferenceable(3*ptr)`。
+- **剩余**：list 读循环仍是 Stage0 的 10 倍（100ms 对 9ms）：count 与数组长度的检查留在每次迭代里，因为 LLVM 不知道堆对象指针可解引用，无法把字段读越过条件出口外提；Stage0 能向量化。需要给对象指针补 dereferenceable 信息（`zan_arc_alloc` 调用点、类类型参数/字段读），另起一轮。
+- `case_list_growth_parity`（`-O1 --check-leaks --arc-guard`）守住：各类元素经 Add/Insert/Reserve/AddRange 扩容后单一所有者，try 内（含被内联进循环的取值）越界读写抛出，空接收者帮手函数抛出可被捕获。
