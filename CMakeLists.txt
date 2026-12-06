@@ -2200,7 +2200,7 @@ add_test(NAME diag_docapp_no_entry
     -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/docapp_no_entry.zan
     "-DZANC_ARGS=--auto-stdlib"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_docapp_no_entry${_exe_ext}
-    "-DEXPECT_REGEX=undefined (reference to .WinMain.|symbol: WinMain)"
+    [=[-DEXPECT_REGEX=undefined (reference to [`'](WinMain|main)'|symbol: (WinMain|main)([^a-zA-Z0-9_]|$))|"_main", referenced from:]=]
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_docapp_no_entry PROPERTIES TIMEOUT 120)
 
@@ -2522,7 +2522,7 @@ add_test(NAME diag_sizeof_reference_type
     -DZANC=$<TARGET_FILE:zanc>
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/sizeof_reference_type.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_sizeof_reference_type${_exe_ext}
-    "-DEXPECT_REGEX=E4002. sizeof: type 'string' has no fixed unmanaged size"
+    "-DEXPECT_REGEX=E4002. sizeof: type 'string' has no fixed unmanaged layout"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_sizeof_reference_type PROPERTIES TIMEOUT 60)
 
@@ -2994,7 +2994,7 @@ add_test(NAME diag_extern_many_params
     -DZANC=$<TARGET_FILE:zanc>
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/extern_many_params.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_extern_many_params${_exe_ext}
-    "-DEXPECT_REGEX=undefined (reference to|symbol:).*big17"
+    [=[-DEXPECT_REGEX=undefined (reference to [`']big17'|symbol: big17([^a-zA-Z0-9_]|$))|"_big17", referenced from:]=]
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_extern_many_params PROPERTIES TIMEOUT 60)
 
