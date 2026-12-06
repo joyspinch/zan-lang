@@ -261,10 +261,18 @@ public partial class ChartView {
                     }
                     gaps.Add(oi < s.data.Count && s.data[oi].gap);
                 }
+                // series.sampling / progressive 大数据：点比绘图区像素列还多时按像素列抽稀
+                // （每列保留首/最低/最高/末点，'min'/'max' 只留该列极值），折线、符号、标签都只处理抽稀后的点。
+                List<int> pidx = null;
+                if (geoMode == 0 && f.plotW > 8 && pxs.Count > f.plotW && ChartView.SamplingOn(s, pxs.Count)) {
+                    if (s.sampleIdx == null) { s.sampleIdx = new List<int>(); }
+                    pidx = s.sampleIdx;
+                    ChartView.DecimateColumns(s.sampling, pxs, pys, gaps, pidx);
+                }
                 ChartView.DrawLineSeriesSegments(app, c, f, o, s, si, i0, geoMode,
-                    drawColor, drawWidth, pxs, pys, gaps);
+                    drawColor, drawWidth, pxs, pys, gaps, pidx);
                 ChartView.CollectLineSeriesSymbolsAndLabels(app, c, f, o, s, i0, n, geoMode,
-                    drawColor, rad, symTicks, pxs, pys, gaps,
+                    drawColor, rad, symTicks, pxs, pys, gaps, pidx,
                     symX, symY, symR, symShape, symCol, symBorderCol, symBorderW, endLabels);
             }
         }
@@ -329,9 +337,77 @@ public partial class ChartView {
         }
     }
 
+    // 抽稀后第 k 个点在窗口里的原下标（未抽稀时即 k）。
+    static int SourceIndex(List<int> pidx, int k) {
+        if (pidx == null || k < 0 || k >= pidx.Count) { return k; }
+        return pidx[k];
+    }
+
+    // sampling 写了任何算法名（'none' 除外），或开了 progressive 且点数超过
+    // progressiveThreshold（缺省 3000，ECharts 同值）时启用像素列抽稀。
+    static bool SamplingOn(ChartSeries s, int count) {
+        if (s.sampling != null && s.sampling.Length > 0 && s.sampling != "none") { return true; }
+        if (s.progressive > 0) {
+            int threshold = s.progressiveThreshold > 0 ? s.progressiveThreshold : 3000;
+            return count > threshold;
+        }
+        return false;
+    }
+
+    // 按像素列原地压缩 pxs/pys/gaps：同一列的点合成首/最低/最高/末（保持原顺序、去重；
+    // 'min'/'max' 只留该列最低/最高值点——像素 y 越大值越小），断点单独保留。
+    // `pidx` 收每个保留点的原下标。像素列折线包络与逐点画完全一致。
+    static void DecimateColumns(string mode, List<int> pxs, List<int> pys, List<bool> gaps, List<int> pidx) {
+        pidx.Clear();
+        int count = pxs.Count;
+        int write = 0;
+        int k = 0;
+        bool onlyMin = mode == "min";
+        bool onlyMax = mode == "max";
+        while (k < count) {
+            if (gaps[k]) {
+                pxs[write] = pxs[k]; pys[write] = pys[k]; gaps[write] = true; pidx.Add(k);
+                write = write + 1;
+                k = k + 1;
+                continue;
+            }
+            int col = pxs[k];
+            int first = k;
+            int lowV = k;
+            int highV = k;
+            int last = k;
+            int e = k + 1;
+            while (e < count && !gaps[e] && pxs[e] == col) {
+                if (pys[e] > pys[lowV]) { lowV = e; }
+                if (pys[e] < pys[highV]) { highV = e; }
+                last = e;
+                e = e + 1;
+            }
+            int a = first; int b = lowV; int c = highV; int d = last;
+            if (onlyMin) { a = lowV; b = lowV; c = lowV; d = lowV; }
+            else if (onlyMax) { a = highV; b = highV; c = highV; d = highV; }
+            // 四个下标升序去重后依次写回（都 >= first >= write，原地安全）。
+            int m1 = b < c ? b : c;
+            int m2 = b < c ? c : b;
+            int prev = -1;
+            int[] order = new int[] { a, m1, m2, d };
+            for (int q = 0; q < 4; q = q + 1) {
+                int src = order[q];
+                if (src == prev) { continue; }
+                pxs[write] = pxs[src]; pys[write] = pys[src]; gaps[write] = false; pidx.Add(src);
+                write = write + 1;
+                prev = src;
+            }
+            k = e;
+        }
+        while (pxs.Count > write) { pxs.RemoveAt(pxs.Count - 1); }
+        while (pys.Count > write) { pys.RemoveAt(pys.Count - 1); }
+        while (gaps.Count > write) { gaps.RemoveAt(gaps.Count - 1); }
+    }
+
     private static void DrawLineSeriesSegments(App app, Canvas c, ChartFrame f, ChartOption o,
     ChartSeries s, int si, int i0, int geoMode, int drawColor, int drawWidth,
-    List<int> pxs, List<int> pys, List<bool> gaps) {
+    List<int> pxs, List<int> pys, List<bool> gaps, List<int> pidx) {
         int ax = s.axisIndex;
         bool smooth = s.smooth == 1 ? true : (s.smooth == 0 ? false : o.smooth);
         bool area = s.areaStyle;
@@ -421,8 +497,8 @@ public partial class ChartView {
                 }
                 int dpi = 0;
                 for (int vk = r0; vk < r1; vk = vk + 1) {
-                    int absK = i0 + vk;
-                    int colK = ChartOption.VisualSegmentColorAt(o, si, absK, absK + 1);
+                    int absK = i0 + ChartView.SourceIndex(pidx, vk);
+                    int colK = ChartOption.VisualSegmentColorAt(o, si, absK, i0 + ChartView.SourceIndex(pidx, vk + 1));
                     int xLo = pxs[vk];
                     int xHi2 = pxs[vk + 1];
                     while (dpi < pathX.Count && pathX[dpi] < xLo) { dpi = dpi + 1; }
@@ -466,8 +542,8 @@ public partial class ChartView {
                 List<int> sgx = ChartView.scratchGx;
                 List<int> sgy = ChartView.scratchGy;
                 for (int vk4 = r0; vk4 < r1; vk4 = vk4 + 1) {
-                    int absA = i0 + vk4;
-                    int absB = absA + 1;
+                    int absA = i0 + ChartView.SourceIndex(pidx, vk4);
+                    int absB = i0 + ChartView.SourceIndex(pidx, vk4 + 1);
                     int valA = (geoMode == 1 && absA >= 0 && absA < s.points.Count)
                         ? s.points[absA].y : s.Value(absA);
                     int valB = (geoMode == 1 && absB >= 0 && absB < s.points.Count)
@@ -507,7 +583,7 @@ public partial class ChartView {
 
     private static void CollectLineSeriesSymbolsAndLabels(App app, Canvas c, ChartFrame f, ChartOption o,
     ChartSeries s, int i0, int n, int geoMode, int drawColor, int rad, List<int> symTicks,
-    List<int> pxs, List<int> pys, List<bool> gaps,
+    List<int> pxs, List<int> pys, List<bool> gaps, List<int> pidx,
     List<int> symX, List<int> symY, List<int> symR, List<string> symShape,
     List<int> symCol, List<int> symBorderCol, List<int> symBorderW, List<LineEndLabelItem> endLabels) {
         bool showSeriesValues = o.showValues || s.labelShow;
@@ -520,7 +596,8 @@ public partial class ChartView {
         int tickCur2 = 0;
         for (int m2 = 0; m2 < pxs.Count; m2 = m2 + 1) {
             if (gaps[m2]) { continue; }
-            int oiN = i0 + m2;
+            int jN = ChartView.SourceIndex(pidx, m2);
+            int oiN = i0 + jN;
             int ncol = drawColor;
             string sym2 = s.symbol.Length > 0 ? s.symbol : "emptyCircle";
             int pr = nr;
@@ -533,8 +610,8 @@ public partial class ChartView {
             bool showSym = sym2 != "none" && sym2 != "pass"
                 && (s.symbol.Length > 0 || s.showSymbol != 0 || dataSym);
             if (showSym && thinSym2 && s.symbol.Length == 0 && s.showSymbol < 0 && !dataSym) {
-                while (tickCur2 < symTicks.Count && symTicks[tickCur2] < m2) { tickCur2 = tickCur2 + 1; }
-                showSym = tickCur2 < symTicks.Count && symTicks[tickCur2] == m2;
+                while (tickCur2 < symTicks.Count && symTicks[tickCur2] < jN) { tickCur2 = tickCur2 + 1; }
+                showSym = tickCur2 < symTicks.Count && symTicks[tickCur2] == jN;
             }
             if (showSym) {
                 int curX = pxs[m2];
@@ -547,16 +624,36 @@ public partial class ChartView {
                 }
             }
             if (showSeriesValues) {
-                string lbl;
+                // 标签文本与宽度按点缓存（键 = 该点取值，字号/精度变了整份作废），
+                // 稳定帧不再逐点拼字符串、量宽。
+                ChartLabelCache lc = s.labelCache;
+                if (lc == null) { lc = new ChartLabelCache(); s.labelCache = lc; }
+                lc.Begin(labelFs, s.pointG);
+                long lkey = 0L;
                 if (geoMode == 1) {
-                    int pyVal = s.points[i0 + m2].y;
-                    lbl = s.pointG > 1
-                        ? Chart.FracText((int)((long)pyVal * 1000L / s.pointG))
-                        : Chart.Commas(pyVal);
+                    lkey = ((long)s.points[oiN].y << 2) | 3L;
+                } else if (s.SeriesFrac(oiN)) {
+                    double dk = s.Number(oiN);
+                    lkey = ((long)(dk * 1000 + (dk >= 0 ? 0.5 : 0 - 0.5)) << 2) | 1L;
                 } else {
-                    lbl = Chart.SeriesNumText(s, i0 + m2);
+                    lkey = ((long)s.Value(oiN) << 2) | 2L;
                 }
-                int lw = Canvas.MeasureText(lbl, labelFs);
+                string lbl = lc.Text(oiN, lkey);
+                int lw = 0;
+                if (lbl != null) {
+                    lw = lc.Width(oiN);
+                } else {
+                    if (geoMode == 1) {
+                        int pyVal = s.points[oiN].y;
+                        lbl = s.pointG > 1
+                            ? Chart.FracText((int)((long)pyVal * 1000L / s.pointG))
+                            : Chart.Commas(pyVal);
+                    } else {
+                        lbl = Chart.SeriesNumText(s, oiN);
+                    }
+                    lw = Canvas.MeasureText(lbl, labelFs);
+                    lc.Store(oiN, lkey, lbl, lw);
+                }
                 int lx = pxs[m2] - lw / 2 + app.Scale(s.llDx);
                 if (lx < f.plotX) { lx = f.plotX; }
                 if (lx + lw > f.plotX + f.plotW) { lx = f.plotX + f.plotW - lw; }

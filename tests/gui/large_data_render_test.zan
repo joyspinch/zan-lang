@@ -1,0 +1,154 @@
+// 大数据 2D 组件的逐帧开销回归（离屏 Form.KeepOffscreenHost，计时只在同一次运行里两两对比，
+// 不设绝对毫秒门槛；实测数字写到 stderr）：
+// - DataTable：兼容源（无稳定行键）10 万行与 1 千行同视口，稳定帧耗时同量级——表头全选框
+//   不再每帧逐行扫描、逐行 new legacy RowKey；选择改动后表头状态立即正确（缓存随选择版本失效）。
+// - 折线 10 万点：sampling 走像素列首/最低/最高/末抽稀，像素与不抽稀逐位一致；
+//   带逐点数值标签时抽稀只为保留点量字/画字，明显快于不抽稀；逐点标签缓存下稳定帧像素不变。
+// golden: tests/conformance/gui_large_data_render.out
+using System;
+using System.Text;
+using System.Diagnostics;
+using Gui;
+using Gui.Widget;
+using Gui.Component.DataTable;
+using Gui.Component.Chart;
+
+class LegacyRows : DataSource {
+    public int rows;
+    public LegacyRows(int rows) { this.rows = rows; }
+    public override int RowCount() { return rows; }
+    public override string CellText(int row, int col) {
+        if (col == 0) { return "Customer " + row; }
+        if (col == 1) { return Convert.ToString(row * 37 % 100000); }
+        if (col == 2) { return "A long description that needs an ellipsis in a narrow column " + row; }
+        return "City " + (row % 500);
+    }
+}
+
+class LargeDataRenderTest {
+    static int fails;
+    static void Check(bool ok, string message) {
+        if (!ok) { fails = fails + 1; Console.WriteLine("FAIL " + message); }
+    }
+    static long Hash(Canvas c) {
+        long h = 17L;
+        for (int y = 0; y < c.Height(); y = y + 1) { for (int x = 0; x < c.Width(); x = x + 1) { h = h * 31L + (long)c.GetPixel(x, y); } }
+        return h;
+    }
+    // 最好的一轮平均帧耗时（微秒）：三轮取最小，抵消机器负载抖动。
+    static long BestFrameUs(Form f, int frames) {
+        long best = 0L;
+        for (int round = 0; round < 3; round = round + 1) {
+            long t0 = Stopwatch.GetMicroseconds();
+            for (int i = 0; i < frames; i = i + 1) { f.GetApp().RequestRedraw(); f.CaptureSnapshot(); }
+            long us = (Stopwatch.GetMicroseconds() - t0) / (long)frames;
+            if (round == 0 || us < best) { best = us; }
+        }
+        return best;
+    }
+
+    static DataTableControl table;
+    static LegacyRows tableSrc;
+    static Form MakeTable(int rows) {
+        Form f = Form.CreateOffscreen("dt", 900, 600);
+        f.KeepOffscreenHost(true);
+        List<DataColumn> cols = new List<DataColumn>();
+        cols.Add(DataColumn.Text("Name", 160));
+        DataColumn amt = DataColumn.Numeric("Amount", 110);
+        amt.grouped = true;
+        amt.fmt = 1;
+        amt.prefix = "$";
+        cols.Add(amt);
+        cols.Add(DataColumn.Text("Description", 200));
+        cols.Add(DataColumn.Text("City", 120));
+        tableSrc = new LegacyRows(rows);
+        DataTableState st = new DataTableState();
+        table = new DataTableControl(cols, tableSrc, st);
+        table.Prefer(880, 580);
+        f.Add(table);
+        f.CaptureSnapshot();
+        f.CaptureSnapshot();
+        return f;
+    }
+
+    static void TableSection() {
+        Form small = MakeTable(1000);
+        long smallUs = BestFrameUs(small, 15);
+        small.KeepOffscreenHost(false);
+        Form big = MakeTable(100000);
+        long bigUs = BestFrameUs(big, 15);
+        Console.ErrorWriteLine("datatable frame us: 1k=" + smallUs + " 100k=" + bigUs);
+        long floor = smallUs < 500L ? 500L : smallUs;
+        Check(bigUs < floor * 3L, "100k-row table frame stays near the 1k-row cost (" + bigUs + "us vs " + smallUs + "us)");
+        // 选择改动立刻反映到表头全选状态（兼容源缓存按选择版本失效）
+        DataTableState st = table.state;
+        bool all = false;
+        bool any = false;
+        DataTable.ResolveHeaderSelectState(st, tableSrc, out all, out any);
+        Check(!all && !any, "nothing selected initially");
+        DataTable.SetSelected(st, tableSrc, 5, true);
+        DataTable.ResolveHeaderSelectState(st, tableSrc, out all, out any);
+        Check(!all && any, "one selected row shows the mixed header state");
+        DataTable.SelectAllRows(st, tableSrc, true);
+        DataTable.ResolveHeaderSelectState(st, tableSrc, out all, out any);
+        Check(all && any, "select-all shows the checked header state");
+        DataTable.SetSelected(st, tableSrc, 99999, false);
+        DataTable.ResolveHeaderSelectState(st, tableSrc, out all, out any);
+        Check(!all && any, "deselecting the last row clears the all state");
+        long h1 = Hash(big.CaptureSnapshot());
+        long h2 = Hash(big.CaptureSnapshot());
+        Check(h1 == h2, "stable table frames repeat pixels");
+        big.KeepOffscreenHost(false);
+    }
+
+    static ChartOption Line(int n, string extra) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("{\"animation\":false,\"xAxis\":{\"type\":\"category\"},\"yAxis\":{\"type\":\"value\"},"
+            + "\"series\":[{\"type\":\"line\",\"showSymbol\":false" + extra + ",\"data\":[");
+        for (int i = 0; i < n; i = i + 1) {
+            if (i > 0) { sb.Append(","); }
+            sb.Append(Convert.ToString((i * 7919) % 1000 + (i / 100)));
+        }
+        sb.Append("]}]}");
+        return ChartOption.FromJson(sb.ToString());
+    }
+    static Form MakeChart(string extra) {
+        Form f = Form.CreateOffscreen("chart", 900, 500);
+        f.KeepOffscreenHost(true);
+        ChartHost host = new ChartHost(Line(100000, extra));
+        host.Prefer(880, 480);
+        f.Add(host);
+        f.CaptureSnapshot();
+        return f;
+    }
+
+    static void ChartSection() {
+        Form plain = MakeChart("");
+        long plainHash = Hash(plain.CaptureSnapshot());
+        plain.KeepOffscreenHost(false);
+        Form sampled = MakeChart(",\"sampling\":\"lttb\"");
+        Check(Hash(sampled.CaptureSnapshot()) == plainHash, "column min/max sampling draws the exact same line");
+        sampled.KeepOffscreenHost(false);
+        Form progressive = MakeChart(",\"progressive\":400");
+        Check(Hash(progressive.CaptureSnapshot()) == plainHash, "progressive large series samples to the same line");
+        progressive.KeepOffscreenHost(false);
+
+        Form labels = MakeChart(",\"label\":{\"show\":true}");
+        long labelsUs = BestFrameUs(labels, 3);
+        long l1 = Hash(labels.CaptureSnapshot());
+        long l2 = Hash(labels.CaptureSnapshot());
+        Check(l1 == l2, "cached point labels repeat pixels");
+        labels.KeepOffscreenHost(false);
+        Form sampledLabels = MakeChart(",\"sampling\":\"lttb\",\"label\":{\"show\":true}");
+        long sampledUs = BestFrameUs(sampledLabels, 3);
+        sampledLabels.KeepOffscreenHost(false);
+        Console.ErrorWriteLine("chart 100k frame us: labels=" + labelsUs + " sampled+labels=" + sampledUs);
+        Check(sampledUs * 2L < labelsUs, "sampling labels only the kept points (" + sampledUs + "us vs " + labelsUs + "us)");
+    }
+
+    static void Main() {
+        TableSection();
+        ChartSection();
+        Console.WriteLine(fails == 0 ? "GUI_LARGE_DATA_RENDER_OK" : "GUI_LARGE_DATA_RENDER_FAIL " + fails);
+    }
+}

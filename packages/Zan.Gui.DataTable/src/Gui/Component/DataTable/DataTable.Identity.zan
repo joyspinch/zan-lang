@@ -48,6 +48,8 @@ public partial class DataTable {
         if (st.rowKeyIndex == null) { st.rowKeyIndex = new Dict<string, int>(); }
         st.rowKeyIndex.Clear();
         int n = src.RowCount();
+        // keyProvider 返回 null 时 CurrentRowKey 会回退到源键：保守地当作可能有稳定键。
+        bool anyStable = st.keyProvider != null;
         for (int row = 0; row < n; row = row + 1) {
             RowKey key = null;
             if (st.keyProvider != null) { key = st.keyProvider.Key(src, row); }
@@ -59,9 +61,11 @@ public partial class DataTable {
             } else {
                 st.rowKeyIndex[canonical] = row;
             }
+            if (!anyStable && !key.IsTemporary() && canonical.Length > 0) { anyStable = true; }
             st.rowKeys.Add(key);
         }
         st.rowKeysRevision = st.dataRevision;
+        st.rowKeysAnyStable = anyStable;
     }
 
     // 读取当前源行的稳定键。返回的 locator 仍是瞬时索引，
@@ -165,7 +169,7 @@ public partial class DataTable {
             if (DataTable.HasStableKey(st, src, row)) { anyStable = true; row = src.RowCount(); }
         }
         if (!anyStable) { return; }
-        while (st.selected.Count < src.RowCount()) { st.selected.Add(false); }
+        while (st.selected.Count < src.RowCount()) { st.selected.Add(false); st.selectedRev = st.selectedRev + 1; }
         if (!st.selectionModelAuthoritative) {
             st.selectionModel.Clear();
             for (int row = 0; row < src.RowCount(); row = row + 1) {
@@ -183,7 +187,7 @@ public partial class DataTable {
             if (key != null && !key.IsTemporary()) {
                 selected = st.selectionModel.ContainsKey(key.Canonical());
             }
-            st.selected[row] = selected;
+            st.selected[row] = selected; st.selectedRev = st.selectedRev + 1;
         }
     }
 
@@ -203,17 +207,17 @@ public partial class DataTable {
     // 标记为权威；兼容源只写旧 bool 数组。
     public static void SetSelected(DataTableState st, DataSource src, int row, bool value) {
         if (st == null || src == null || row < 0 || row >= src.RowCount()) { return; }
-        while (st.selected.Count < src.RowCount()) { st.selected.Add(false); }
+        while (st.selected.Count < src.RowCount()) { st.selected.Add(false); st.selectedRev = st.selectedRev + 1; }
         RowKey key = DataTable.CurrentRowKey(st, src, row);
         if (key != null && !key.IsTemporary() && key.Canonical().Length > 0
             && st.selectionModel != null) {
             if (value) { st.selectionModel.SelectKey(key.Canonical()); }
             else { st.selectionModel.DeselectKey(key.Canonical()); }
             st.selectionModelAuthoritative = true;
-            st.selected[row] = value;
+            st.selected[row] = value; st.selectedRev = st.selectedRev + 1;
             return;
         }
-        st.selected[row] = value;
+        st.selected[row] = value; st.selectedRev = st.selectedRev + 1;
     }
 
     // 计算表头全选复选框状态（全选 / 部分选中 / 未选）：
@@ -260,6 +264,33 @@ public partial class DataTable {
         }
         bool allLegacy = true;
         bool anyLegacy = false;
+        // 行键快照里一个稳定键都没有（兼容源）：IsSelected 恒落到旧 bool 数组，直接扫数组，
+        // 不再每帧逐行 new legacy RowKey（10 万行时这一项占满整帧）。
+        if (st.rowKeysRevision == st.dataRevision && st.rowKeys.Count == src.RowCount() && !st.rowKeysAnyStable) {
+            int rows = src.RowCount();
+            if (st.hdrLegacyRev == st.selectedRev && st.hdrLegacyQueryRev == st.queryRevision
+                && st.hdrLegacyOrderCount == st.order.Count && st.hdrLegacyRows == rows) {
+                allChecked = st.hdrLegacyAll;
+                anyChecked = st.hdrLegacyAny;
+                return;
+            }
+            int marks = st.selected.Count;
+            for (int oi = 0; oi < st.order.Count; oi = oi + 1) {
+                int row = st.order[oi];
+                if (row >= 0 && row < rows && row < marks && st.selected[row]) { anyLegacy = true; }
+                else { allLegacy = false; }
+                if (anyLegacy && !allLegacy) { break; }
+            }
+            st.hdrLegacyRev = st.selectedRev;
+            st.hdrLegacyQueryRev = st.queryRevision;
+            st.hdrLegacyOrderCount = st.order.Count;
+            st.hdrLegacyRows = rows;
+            st.hdrLegacyAll = allLegacy;
+            st.hdrLegacyAny = anyLegacy;
+            allChecked = allLegacy;
+            anyChecked = anyLegacy;
+            return;
+        }
         for (int oi = 0; oi < st.order.Count; oi = oi + 1) {
             if (DataTable.IsSelected(st, src, st.order[oi])) { anyLegacy = true; }
             else { allLegacy = false; }

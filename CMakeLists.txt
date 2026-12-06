@@ -4775,6 +4775,18 @@ add_test(NAME conformance_gui_scroll_layout_reuse
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 set_tests_properties(conformance_gui_scroll_layout_reuse PROPERTIES
     TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+# 大数据 2D 组件逐帧开销：10 万行 DataTable（兼容源）帧耗时与 1 千行同量级、表头全选状态随选择即时正确；
+# 10 万点折线 sampling/progressive 像素列抽稀与逐点画像素一致、带标签时只处理保留点（计时同进程两两对比）。
+add_test(NAME conformance_gui_large_data_render
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=$<TARGET_FILE:zanc>
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/large_data_render_test.zan
+    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_large_data_render.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_large_data_render${_exe_ext}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+set_tests_properties(conformance_gui_large_data_render PROPERTIES
+    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 # Gui.Keymap：按键串解析、上下文谓词、优先级（深度/后加/解绑）、Zed 格式 JSON、焦点链捕获/冒泡、和弦超时、
 # 文本控件标准编辑快捷键经键位表派发（离屏 App）。
 add_test(NAME conformance_gui_keymap
