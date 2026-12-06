@@ -1,0 +1,350 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+namespace Zan.Compiler.Packaging;
+
+/// <summary>Inputs of one HarmonyOS/OpenHarmony HAP build (stage model, single "entry" module).</summary>
+public class HapBuildOptions {
+    /// <summary>Linked NAPI module, stored as libs/&lt;abi&gt;/libentry.so.</summary>
+    public string LibEntryPath;
+    /// <summary>"arm64-v8a" or "x86_64".</summary>
+    public string Abi;
+    public string BundleName;
+    public string Label;
+    public int VersionCode;
+    public string VersionName;
+    /// <summary>minAPIVersion / targetAPIVersion (API 12 = HarmonyOS NEXT / OpenHarmony 5.0).</summary>
+    public int MinApi;
+    public int TargetApi;
+    /// <summary>ohos.permission.* names for module.requestPermissions.</summary>
+    public List<string> Permissions;
+    /// <summary>App/ability icon (PNG, or the largest PNG of an ICO); "" uses DefaultIconPath.</summary>
+    public string IconPath;
+    public string DefaultIconPath;
+    /// <summary>
+    /// HAP shell directory: ets/modules.abc (the compiled ArkTS EntryAbility + pages/Index that
+    /// hosts the XComponent with libraryname "entry"), optionally resources/base/media/icon.png.
+    /// "" or a shell without modules.abc yields a HAP without ArkTS bytecode (MissingAbc set).
+    /// </summary>
+    public string ShellDir;
+    /// <summary>Driver shared libraries stored next to libentry.so.</summary>
+    public List<string> ExtraLibs;
+    /// <summary>Directory copied under resources/rawfile/; "" for none.</summary>
+    public string AssetsDir;
+    /// <summary>Alignment of the stored libs/*.so payloads (compressNativeLibs=false loads them in place).</summary>
+    public int LibAlign;
+    /// <summary>Output: true when no ets/modules.abc was found in ShellDir.</summary>
+    public bool MissingAbc;
+
+    public HapBuildOptions() {
+        this.LibEntryPath = "";
+        this.Abi = "arm64-v8a";
+        this.BundleName = "";
+        this.Label = "";
+        this.VersionCode = 1000000;
+        this.VersionName = "1.0.0";
+        this.MinApi = 12;
+        this.TargetApi = 12;
+        this.Permissions = new List<string>();
+        this.IconPath = "";
+        this.DefaultIconPath = "";
+        this.ShellDir = "";
+        this.ExtraLibs = new List<string>();
+        this.AssetsDir = "";
+        this.LibAlign = 16384;
+        this.MissingAbc = false;
+    }
+}
+
+/// <summary>One resources.index record (restool ResourceItem): id, ResType, name, UTF-8 value.</summary>
+public class HapResource {
+    public int Id;
+    public int Type;
+    public string Name;
+    public string Value;
+
+    public HapResource(int id, int type, string name, string value) {
+        this.Id = id;
+        this.Type = type;
+        this.Name = name;
+        this.Value = value;
+    }
+}
+
+/// <summary>
+/// Assembles an unsigned stage-model HAP the way DevEco's packing tool lays it out:
+/// ets/modules.abc, libs/&lt;abi&gt;/libentry.so (+ driver libraries; stored, page-aligned,
+/// compressNativeLibs=false), resources/base/media/*.png, resources/base/profile/main_pages.json,
+/// resources/rawfile/*, resources.index (restool binary format), module.json (compiled form:
+/// app + module with resolved resource ids) and pack.info.
+/// </summary>
+public class HapBuilder {
+    public const string ModuleName = "entry";
+    public const string AbilityName = "EntryAbility";
+    /// <summary>restool ResType values (global_resource_tool / resource_management res_common.h).</summary>
+    public const int ResString = 9;
+    public const int ResColor = 14;
+    public const int ResMedia = 19;
+    public const int ResProfile = 20;
+    public const int FirstResId = 0x01000000;
+
+    /// <summary>The fixed resource table; ids follow restool's order (by type, then name).</summary>
+    public static List<HapResource> Resources(HapBuildOptions o) {
+        List<HapResource> r = new List<HapResource>();
+        int id = HapBuilder.FirstResId;
+        string m = HapBuilder.ModuleName + "/resources/base/";
+        r.Add(new HapResource(id, ResString, "EntryAbility_desc", o.Label));
+        r.Add(new HapResource(id + 1, ResString, "EntryAbility_label", o.Label));
+        r.Add(new HapResource(id + 2, ResString, "app_name", o.Label));
+        r.Add(new HapResource(id + 3, ResString, "module_desc", o.Label));
+        r.Add(new HapResource(id + 4, ResColor, "start_window_background", "#FF000000"));
+        r.Add(new HapResource(id + 5, ResMedia, "app_icon", m + "media/app_icon.png"));
+        r.Add(new HapResource(id + 6, ResMedia, "icon", m + "media/icon.png"));
+        r.Add(new HapResource(id + 7, ResMedia, "startIcon", m + "media/startIcon.png"));
+        r.Add(new HapResource(id + 8, ResProfile, "main_pages", m + "profile/main_pages.json"));
+        return r;
+    }
+
+    private static int IdOf(List<HapResource> res, string name) {
+        for (int i = 0; i < res.Count; i = i + 1) {
+            if (res[i].Name == name) { return res[i].Id; }
+        }
+        return 0;
+    }
+
+    public static string JsonString(string s) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("\"");
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = (int)s[i] & 255;
+            if (c == 34) { sb.Append("\\\""); }
+            else if (c == 92) { sb.Append("\\\\"); }
+            else if (c == 10) { sb.Append("\\n"); }
+            else if (c == 13) { sb.Append("\\r"); }
+            else if (c == 9) { sb.Append("\\t"); }
+            else if (c < 32) { sb.Append("\\u00" + HapBuilder.HexDigit(c >> 4) + HapBuilder.HexDigit(c & 15)); }
+            else { sb.Append(s[i]); }
+        }
+        sb.Append("\"");
+        return sb.ToString();
+    }
+
+    private static string HexDigit(int v) {
+        return "0123456789abcdef".Substring(v, 1);
+    }
+
+    private static string Num(int v) { return Convert.ToString(v); }
+
+    private static string DeviceTypes() { return "[\"default\", \"tablet\"]"; }
+
+    /// <summary>Compiled module.json (what the packing tool stores after resolving $string:/$media: ids).</summary>
+    public static string ModuleJson(HapBuildOptions o) {
+        List<HapResource> res = HapBuilder.Resources(o);
+        StringBuilder sb = new StringBuilder();
+        sb.Append("{\n  \"app\": {\n");
+        sb.Append("    \"bundleName\": " + HapBuilder.JsonString(o.BundleName) + ",\n");
+        sb.Append("    \"bundleType\": \"app\",\n");
+        sb.Append("    \"vendor\": \"zan\",\n");
+        sb.Append("    \"versionCode\": " + HapBuilder.Num(o.VersionCode) + ",\n");
+        sb.Append("    \"versionName\": " + HapBuilder.JsonString(o.VersionName) + ",\n");
+        sb.Append("    \"icon\": \"$media:app_icon\",\n");
+        sb.Append("    \"label\": \"$string:app_name\",\n");
+        sb.Append("    \"iconId\": " + HapBuilder.Num(HapBuilder.IdOf(res, "app_icon")) + ",\n");
+        sb.Append("    \"labelId\": " + HapBuilder.Num(HapBuilder.IdOf(res, "app_name")) + ",\n");
+        sb.Append("    \"minAPIVersion\": " + HapBuilder.Num(o.MinApi) + ",\n");
+        sb.Append("    \"targetAPIVersion\": " + HapBuilder.Num(o.TargetApi) + ",\n");
+        sb.Append("    \"apiReleaseType\": \"Release\",\n");
+        sb.Append("    \"compileSdkType\": \"OpenHarmony\",\n");
+        sb.Append("    \"debug\": false\n");
+        sb.Append("  },\n  \"module\": {\n");
+        sb.Append("    \"name\": \"" + HapBuilder.ModuleName + "\",\n");
+        sb.Append("    \"type\": \"entry\",\n");
+        sb.Append("    \"description\": \"$string:module_desc\",\n");
+        sb.Append("    \"descriptionId\": " + HapBuilder.Num(HapBuilder.IdOf(res, "module_desc")) + ",\n");
+        sb.Append("    \"mainElement\": \"" + HapBuilder.AbilityName + "\",\n");
+        sb.Append("    \"deviceTypes\": " + HapBuilder.DeviceTypes() + ",\n");
+        sb.Append("    \"deliveryWithInstall\": true,\n");
+        sb.Append("    \"installationFree\": false,\n");
+        sb.Append("    \"compressNativeLibs\": false,\n");
+        sb.Append("    \"pages\": \"$profile:main_pages\",\n");
+        sb.Append("    \"packageName\": \"" + HapBuilder.ModuleName + "\",\n");
+        sb.Append("    \"compileMode\": \"esmodule\",\n");
+        sb.Append("    \"dependencies\": [],\n");
+        sb.Append("    \"abilities\": [\n      {\n");
+        sb.Append("        \"name\": \"" + HapBuilder.AbilityName + "\",\n");
+        sb.Append("        \"srcEntry\": \"./ets/entryability/EntryAbility.ets\",\n");
+        sb.Append("        \"description\": \"$string:EntryAbility_desc\",\n");
+        sb.Append("        \"descriptionId\": " + HapBuilder.Num(HapBuilder.IdOf(res, "EntryAbility_desc")) + ",\n");
+        sb.Append("        \"icon\": \"$media:icon\",\n");
+        sb.Append("        \"iconId\": " + HapBuilder.Num(HapBuilder.IdOf(res, "icon")) + ",\n");
+        sb.Append("        \"label\": \"$string:EntryAbility_label\",\n");
+        sb.Append("        \"labelId\": " + HapBuilder.Num(HapBuilder.IdOf(res, "EntryAbility_label")) + ",\n");
+        sb.Append("        \"startWindowIcon\": \"$media:startIcon\",\n");
+        sb.Append("        \"startWindowIconId\": " + HapBuilder.Num(HapBuilder.IdOf(res, "startIcon")) + ",\n");
+        sb.Append("        \"startWindowBackground\": \"$color:start_window_background\",\n");
+        sb.Append("        \"startWindowBackgroundId\": " + HapBuilder.Num(HapBuilder.IdOf(res, "start_window_background")) + ",\n");
+        sb.Append("        \"exported\": true,\n");
+        sb.Append("        \"skills\": [\n          {\n");
+        sb.Append("            \"entities\": [\"entity.system.home\"],\n");
+        sb.Append("            \"actions\": [\"action.system.home\"]\n");
+        sb.Append("          }\n        ]\n      }\n    ]");
+        if (o.Permissions.Count > 0) {
+            sb.Append(",\n    \"requestPermissions\": [\n");
+            for (int i = 0; i < o.Permissions.Count; i = i + 1) {
+                sb.Append("      { \"name\": " + HapBuilder.JsonString(o.Permissions[i]) + " }");
+                sb.Append(i + 1 < o.Permissions.Count ? ",\n" : "\n");
+            }
+            sb.Append("    ]");
+        }
+        sb.Append("\n  }\n}\n");
+        return sb.ToString();
+    }
+
+    /// <summary>pack.info (packing-tool summary the installer and app market read).</summary>
+    public static string PackInfo(HapBuildOptions o) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("{\n  \"summary\": {\n    \"app\": {\n");
+        sb.Append("      \"bundleName\": " + HapBuilder.JsonString(o.BundleName) + ",\n");
+        sb.Append("      \"bundleType\": \"app\",\n");
+        sb.Append("      \"version\": { \"code\": " + HapBuilder.Num(o.VersionCode) + ", \"name\": " + HapBuilder.JsonString(o.VersionName) + " }\n");
+        sb.Append("    },\n    \"modules\": [\n      {\n");
+        sb.Append("        \"mainAbility\": \"" + HapBuilder.AbilityName + "\",\n");
+        sb.Append("        \"deviceType\": " + HapBuilder.DeviceTypes() + ",\n");
+        sb.Append("        \"abilities\": [ { \"name\": \"" + HapBuilder.AbilityName + "\", \"label\": \"$string:EntryAbility_label\" } ],\n");
+        sb.Append("        \"distro\": { \"moduleType\": \"entry\", \"installationFree\": false, \"deliveryWithInstall\": true, \"moduleName\": \"" + HapBuilder.ModuleName + "\" },\n");
+        sb.Append("        \"apiVersion\": { \"compatible\": " + HapBuilder.Num(o.MinApi) + ", \"releaseType\": \"Release\", \"target\": " + HapBuilder.Num(o.TargetApi) + " },\n");
+        sb.Append("        \"extensionAbilities\": []\n");
+        sb.Append("      }\n    ]\n  },\n");
+        sb.Append("  \"packages\": [\n    { \"deviceType\": " + HapBuilder.DeviceTypes() + ", \"moduleType\": \"entry\", \"deliveryWithInstall\": true, \"name\": \"" + HapBuilder.ModuleName + "-default\" }\n  ]\n}\n");
+        return sb.ToString();
+    }
+
+    public static string MainPagesJson() {
+        return "{\n  \"src\": [\n    \"pages/Index\"\n  ]\n}\n";
+    }
+
+    /// <summary>
+    /// restool resources.index, single base configuration:
+    ///   IndexHeader   char version[128]; u32 fileSize; u32 limitKeyConfigCount
+    ///   LimitKeyConfig "KEYS"; u32 idSetOffset; u32 keyCount (0 = base); keyCount x (i32 type, i32 value)
+    ///   IdSet         "IDSS"; u32 idCount; idCount x (u32 id, u32 recordOffset)
+    ///   RecordItem    u32 size; i32 resType; i32 id; u16 valueLen; value\0; u16 nameLen; name\0
+    /// (size counts the bytes after itself; string lengths include the terminating NUL).
+    /// </summary>
+    public static byte[] ResourcesIndex(List<HapResource> res) {
+        int headerLen = 128 + 4 + 4;
+        int keysLen = 4 + 4 + 4;
+        int idssLen = 4 + 4 + res.Count * 8;
+        int recordsStart = headerLen + keysLen + idssLen;
+        ByteBuf records = new ByteBuf(1024);
+        List<int> offsets = new List<int>();
+        for (int i = 0; i < res.Count; i = i + 1) {
+            offsets.Add(recordsStart + records.Length);
+            byte[] v = ByteBuf.FromString(res[i].Value);
+            byte[] n = ByteBuf.FromString(res[i].Name);
+            int size = 4 + 4 + 2 + v.Length + 1 + 2 + n.Length + 1;
+            records.AddU32((uint)size);
+            records.AddI32(res[i].Type);
+            records.AddI32(res[i].Id);
+            records.AddU16(v.Length + 1);
+            records.AddBytes(v);
+            records.AddByte(0);
+            records.AddU16(n.Length + 1);
+            records.AddBytes(n);
+            records.AddByte(0);
+        }
+        int total = recordsStart + records.Length;
+        ByteBuf b = new ByteBuf(total);
+        string version = "Restool 5.0.0.001";
+        b.AddString(version);
+        b.AddZeros(128 - version.Length);
+        b.AddU32((uint)total);
+        b.AddU32(1u);
+        b.AddString("KEYS");
+        b.AddU32((uint)(headerLen + keysLen));
+        b.AddU32(0u);
+        b.AddString("IDSS");
+        b.AddU32((uint)res.Count);
+        for (int i = 0; i < res.Count; i = i + 1) {
+            b.AddU32((uint)res[i].Id);
+            b.AddU32((uint)offsets[i]);
+        }
+        b.AddBytes(records.ToArray());
+        return b.ToArray();
+    }
+
+    public static byte[] Build(HapBuildOptions o, out string error) {
+        error = "";
+        byte[] lib = ApkBuilder.ReadRequired(o.LibEntryPath);
+        if (lib == null) {
+            error = "cannot read the linked NAPI module '" + o.LibEntryPath + "'";
+            return null;
+        }
+        byte[] icon = null;
+        if (o.IconPath.Length > 0) {
+            if (!File.Exists(o.IconPath)) {
+                error = "--icon file not found: '" + o.IconPath + "'";
+                return null;
+            }
+            icon = IpaBuilder.ExtractPng(File.ReadAllBytes(o.IconPath));
+            if (icon == null) {
+                error = "--icon must be a PNG or an ICO with an embedded PNG: '" + o.IconPath + "'";
+                return null;
+            }
+        }
+        string shellIcon = o.ShellDir.Length > 0 ? (o.ShellDir + "/resources/base/media/icon.png") : "";
+        if (icon == null && shellIcon.Length > 0 && File.Exists(shellIcon)) {
+            icon = IpaBuilder.ExtractPng(File.ReadAllBytes(shellIcon));
+        }
+        if (icon == null && o.DefaultIconPath.Length > 0 && File.Exists(o.DefaultIconPath)) {
+            icon = IpaBuilder.ExtractPng(File.ReadAllBytes(o.DefaultIconPath));
+        }
+        if (icon == null) {
+            error = "no HAP icon: pass --icon <png> (the bundled assets/zan_ios_icon.png was not found)";
+            return null;
+        }
+        string abcPath = o.ShellDir.Length > 0 ? (o.ShellDir + "/ets/modules.abc") : "";
+        byte[] abc = abcPath.Length > 0 ? ApkBuilder.ReadRequired(abcPath) : null;
+        o.MissingAbc = abc == null;
+
+        List<HapResource> res = HapBuilder.Resources(o);
+        ZipWriter z = new ZipWriter(20);
+        bool ok = true;
+        if (abc != null) { ok = z.Add("ets/modules.abc", abc, ZipMethod.Auto, 0); }
+        if (ok) { ok = z.Add("libs/" + o.Abi + "/libentry.so", lib, ZipMethod.Store, o.LibAlign); }
+        for (int i = 0; i < o.ExtraLibs.Count && ok; i = i + 1) {
+            byte[] extra = ApkBuilder.ReadRequired(o.ExtraLibs[i]);
+            if (extra == null) {
+                error = "cannot read bundled library '" + o.ExtraLibs[i] + "'";
+                return null;
+            }
+            ok = z.Add("libs/" + o.Abi + "/" + PkgFile.BaseName(o.ExtraLibs[i]), extra, ZipMethod.Store, o.LibAlign);
+        }
+        if (ok) {
+            ok = z.Add("resources/base/media/app_icon.png", icon, ZipMethod.Auto, 0) &&
+                z.Add("resources/base/media/icon.png", icon, ZipMethod.Auto, 0) &&
+                z.Add("resources/base/media/startIcon.png", icon, ZipMethod.Auto, 0) &&
+                z.Add("resources/base/profile/main_pages.json", ByteBuf.FromString(HapBuilder.MainPagesJson()), ZipMethod.Auto, 0);
+        }
+        if (ok && o.AssetsDir.Length > 0 && Directory.Exists(o.AssetsDir)) {
+            List<string> rels = PkgFile.ListTree(o.AssetsDir);
+            for (int i = 0; i < rels.Count && ok; i = i + 1) {
+                byte[] d = ApkBuilder.ReadRequired(o.AssetsDir + "/" + rels[i]);
+                if (d == null) { continue; }
+                ok = z.Add("resources/rawfile/" + rels[i], d, ZipMethod.Auto, 0);
+            }
+        }
+        if (ok) {
+            ok = z.Add("resources.index", HapBuilder.ResourcesIndex(res), ZipMethod.Auto, 0) &&
+                z.Add("module.json", ByteBuf.FromString(HapBuilder.ModuleJson(o)), ZipMethod.Auto, 0) &&
+                z.Add("pack.info", ByteBuf.FromString(HapBuilder.PackInfo(o)), ZipMethod.Auto, 0);
+        }
+        if (!ok) {
+            error = z.Error;
+            return null;
+        }
+        return z.Finish();
+    }
+}

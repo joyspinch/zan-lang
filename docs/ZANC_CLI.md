@@ -77,7 +77,7 @@ build/zanc src/main.zan --auto-stdlib --target ios-arm64 --emit-ipa app.ipa \
 （`--apk-package`/`--apk-label` 定应用 ID 与名称）。Stage0 `zanc` 签名需要
 JAVA_HOME 指向 JDK；`zanc2` 原生完成 APK Signature Scheme v2（ECDSA P-256，
 调试密钥见 §8.2 移动端打包表），只有设置 `ZAN_ANDROID_KEYSTORE` 时才走 Java
-apksigner。zanc2 同样支持 `--emit-ipa` / `-o x.ipa`（见 §8.2）。
+apksigner。zanc2 同样支持 `--emit-ipa` / `-o x.ipa`，以及鸿蒙 `--emit-hap` / `-o x.hap`（`--target ohos-arm64`，见 §8.2）。
 
 **工程键（zan.proj）在所有构建路径一致生效**：`androidPackage`/
 `androidLabel`/`androidPermissions`（逗号分隔，裸名自动补
@@ -524,6 +524,8 @@ C 宿主的 `-ferror-limit` 与单行限额仍生效。
 | `--emit-ipa <f>` | — | iOS IPA 全链路打包；**要求** `--target ios-arm64`；`-o <name>.ipa` 也会自动开启；图标取 `--icon` 或 `assets/icon.png` 等探测 |
 | `--ipa-bundle-id <id>` | `dev.zan.<app 名>` | IPA bundle identifier |
 | `--ipa-name <name>` | 由 `.ipa` 路径推导 | IPA 内 App 名 |
+| `--emit-hap <f>` | — | 仅 zanc2：HarmonyOS/OpenHarmony HAP 打包；**要求** `--target ohos-arm64` 或 `ohos-x64`；`-o <name>.hap` 也会自动开启；详见 §8.2 |
+| `--hap-bundle-name <id>` / `--hap-label <name>` / `--ohos-permission <p>` | 见 §8.2 | HAP bundleName / 显示名 / 权限 |
 
 ### 2.5 内部（未稳定）
 | 参数 | 取值 / 默认 | 说明 |
@@ -557,7 +559,7 @@ GUI 窗口 HTML 与片段在发布时逐项声明。直接调用 zanc 时传入
 | wasm32 | WASI | 浏览器/Node；EH 已支持；socket 不支持（清晰报错）；zanc2：`zanc2 app.zan --auto-stdlib --target wasm32 -o app.wasm`（别名即 `wasm32-wasi`，运行时自动从源码编入；GUI/音频程序须用 `build/zanc2`，Stage0 `build/zanc` 的 wasm32 下转检查有缺陷）。浏览器 GUI：`node toolchain/wasm32/web/serve.mjs <含 app.wasm 的目录>` 后打开 `http://localhost:8080/index.html?wasm=app.wasm`（可加 `&fonts=ui.ttf,cjk.otf`）；页面必须跨源隔离（`Cross-Origin-Opener-Policy: same-origin` + `Cross-Origin-Embedder-Policy: require-corp`，serve.mjs 已带），否则启动后的输入无法经 SharedArrayBuffer 送达程序 |
 | android-x64 / android-arm64 | bionic API 28+ | 配 --emit-apk 出 APK |
 | ios-arm64 | Apple iOS | iPhone/iPad；配 --emit-ipa 或 -o <app.ipa> 出免证书 Ad-hoc 签名 IPA |
-| ohos-x64 / ohos-arm64 | musl 静态 | OpenHarmony |
+| ohos-x64 / ohos-arm64 | musl 静态 | OpenHarmony；zanc2 配 --emit-hap 或 -o <app.hap> 出 HAP（libentry.so 为 NAPI 共享库） |
 
 ## 4. 环境变量
 
@@ -606,6 +608,8 @@ GUI 窗口 HTML 与片段在发布时逐项声明。直接调用 zanc 时传入
 | `ZAN_ANDROID_SIGNING_KEY` | zanc2 `--emit-apk` 原生 v2 签名的 P-256 调试私钥路径（PEM `EC PRIVATE KEY`，不存在则生成；缺省 `~/.zan/zanc2-debug-p256.pem`） |
 | `ZAN_ANDROID_KEYSTORE` / `ZAN_ANDROID_KEYSTORE_PASS` / `ZAN_ANDROID_KEY_ALIAS` | zanc2 `--emit-apk` 改用 Java apksigner 按此 keystore 签名（需 `JAVA_HOME` 或 PATH 上的 java，`apksigner.jar` 取自 apk-shell 目录） |
 | `ZAN_APK_SHELL` | 覆盖 zanc2 `--emit-apk` 的 NativeActivity 壳目录（缺省依次探测编译器旁 `apk-shell/`、`../toolchain/apk-shell`、`../../toolchain/apk-shell`、`build/apk-shell`、`toolchain/apk-shell`） |
+| `ZAN_HAP_SHELL` | 覆盖 zanc2 `--emit-hap` 的 hap 壳目录（含 `ets/modules.abc`；缺省依次探测编译器旁 `hap-shell/`、`../toolchain/hap-shell`、`../../toolchain/hap-shell`、`build/hap-shell`、`toolchain/hap-shell`） |
+| `ZAN_OHOS_HAP_SIGN_TOOL` | zanc2 `--emit-hap` 签名用的 `hap-sign-tool.jar`；设置后经 `java -jar … sign-app -mode localSign` 签名（需 `JAVA_HOME` 或 PATH 上的 java），并要求 `ZAN_OHOS_KEYSTORE`（.p12）、`ZAN_OHOS_KEYSTORE_PASS`、`ZAN_OHOS_KEY_ALIAS`、`ZAN_OHOS_APP_CERT`（.cer 证书链）、`ZAN_OHOS_PROFILE`（签名后的 .p7b profile）；可选 `ZAN_OHOS_KEY_PASS`（缺省同 keystore 口令）、`ZAN_OHOS_SIGN_ALG`（缺省 `SHA256withECDSA`）。未设置则输出未签名 HAP 并报 `K0003` |
 | `ZAN_GENMETA_DUMP` / `ZAN_GEN_REPLY` | genrun 代码生成器调试 |
 
 ### 运行期（编译产物读；exe 已定型，env 是唯一现成通道）
@@ -783,7 +787,7 @@ python3 scripts/zanc2_diff_gate.py --zanc build/zanc.exe --zanc2 build/zanc2.exe
 | `--clang <path>` | 自动探测 | 显式指定 clang / 链接器驱动路径 |
 | `--no-prelude` | 关 | 禁用自动注入最小内置 Core Prelude |
 
-#### 移动端打包（APK / IPA，纯 Zan 实现于 `src/compiler/Packaging`）
+#### 移动端打包（APK / IPA / HAP，纯 Zan 实现于 `src/compiler/Packaging`）
 | 参数 | 取值 / 默认 | 说明 |
 |---|---|---|
 | `--emit-apk <f>` | — | 要求 `--target android-x64`/`android-arm64`；按共享库链接（ld.lld：`crtbegin_so` + 程序 + `android_native_app_glue.o` + bionic/NDK 系统库，`main` 保持动态导出），运行时从源码编入；写 `lib/<abi>/libmain.so`（STORE，16 KiB 对齐）、二进制 AXML 补丁后的 `AndroidManifest.xml`、`resources.arsc`（STORE，4 字节对齐）、`classes.dex`、图标、`assets/`；原生 APK Signature Scheme v2（ECDSA P-256 + SHA-256，自签 `CN=Zan Debug` 证书）；签名失败保留 `<f>.unsigned` 并报 `K0002` |
@@ -796,7 +800,12 @@ python3 scripts/zanc2_diff_gate.py --zanc build/zanc.exe --zanc2 build/zanc2.exe
 | `--emit-ipa <f>` / `-o <f>.ipa` | — | 要求 `--target ios-arm64`、可执行文件；写 `Payload/<名>.app/`：二进制（0755）、`Info.plist`（含 `CADisableMinimumFrameDurationOnPhone`）、`PkgInfo`、12 个图标名 + `iTunesArtwork`、`assets/`；不签名（与 Stage0 一致，需自行 codesign / 重签） |
 | `--ipa-bundle-id <id>` | `dev.zan.<名>` | CFBundleIdentifier |
 | `--ipa-name <name>` | 输出文件名 | `.app` 名与显示名 |
-| `--icon <png\|ico>` | `assets/icon.png`、`assets/icon.ico`、`icon.png`、`icon.ico`，再内建图标 | IPA 图标（ICO 取最宽的 PNG 帧） |
+| `--icon <png\|ico>` | `assets/icon.png`、`assets/icon.ico`、`icon.png`、`icon.ico`，再内建图标 | IPA 图标（ICO 取最宽的 PNG 帧）；`--emit-hap` 也用它（缺省取 hap 壳的 `resources/base/media/icon.png`，再内建 `zan_ios_icon.png`） |
+| `--emit-hap <f>` / `-o <f>.hap` | — | 要求 `--target ohos-arm64`/`ohos-x64`；按共享库链接（ld.lld 对 `toolchain/ohos-*`：`-shared`、`-soname libentry.so`、静态 `libc++abi.a`/`libunwind.a`/compiler-rt 并 `--exclude-libs ALL`，libc 符号留给设备 musl，另生成只含 `DT_SONAME libc.so` 的空壳 DSO 记下 `NEEDED libc.so`），运行时从源码编入；`Gui.Platform.Ohos.OhosHost.Boot` 经 `.init_array` 在 dlopen 期调 `napi_module_register` 自注册 NAPI 模块 `entry`。HAP 内容：`ets/modules.abc`（取自 hap 壳，见 `toolchain/hap-shell/README.md`）、`libs/<abi>/libentry.so` 与驱动库（STORE，16 KiB 对齐，`compressNativeLibs: false`）、`resources/base/media/{app_icon,icon,startIcon}.png`、`resources/base/profile/main_pages.json`（`pages/Index`）、`resources/rawfile/`（入口目录或其上级的 `assets/`）、restool 格式 `resources.index`、编译后 `module.json`（`app` + `module`，`$string:`/`$media:` 已解析出 `*Id`，EntryAbility + `entity.system.home` skill，API 12）、`pack.info`。找不到 `ets/modules.abc` 时照样输出并报 `K0003`；签名不是原生的：只在设置 `ZAN_OHOS_HAP_SIGN_TOOL`（见 §4）时调 hap-sign-tool，否则输出未签名 HAP 并报 `K0003`。`--emit-lib -o x.so --target ohos-*` 走同一条共享库链接，可执行文件按 Stage0 全静态链接（`crt1.o` + `libc.a`） |
+| `--hap-bundle-name <id>` | `zan.proj` `ohosBundleName`，否则 `dev.zan.<名>`（小写） | bundleName（7..128 字符、反向域名） |
+| `--hap-label <name>` | `zan.proj` `ohosLabel`，否则入口名 | 应用 / EntryAbility 显示名 |
+| `--ohos-permission <p>` | 可重复；并入 `zan.proj` `ohosPermissions` | `module.requestPermissions`（裸名自动补 `ohos.permission.`） |
+| `zan.proj` `ohosVersionCode` / `ohosVersionName` | `1000000` / `1.0.0` | `app.versionCode` / `versionName` |
 
 #### AI 原生开发体验与诊断工具
 | 参数 | 取值 / 默认 | 说明 |

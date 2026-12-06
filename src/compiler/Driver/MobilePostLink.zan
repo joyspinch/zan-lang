@@ -7,22 +7,36 @@ using Zan.Compiler.Packaging;
 namespace Zan.Compiler.Driver;
 
 /// <summary>
-/// --emit-apk / --emit-ipa post-link step (Stage0 src/packaging/mobile_postlink.c parity):
-/// resolves package/label/bundle defaults, zan.proj android* keys, driver libraries, icon and
-/// assets, then builds the package with the pure-Zan writers in Zan.Compiler.Packaging and
-/// signs APKs natively (APK Signature Scheme v2, ECDSA P-256 debug key). Only an explicit
-/// ZAN_ANDROID_KEYSTORE (a JKS/PKCS#12 keystore) still goes through Java apksigner.
+/// --emit-apk / --emit-ipa / --emit-hap post-link step (Stage0 src/packaging/mobile_postlink.c
+/// parity for APK/IPA): resolves package/label/bundle defaults, zan.proj android* / ohos* keys,
+/// driver libraries, icon and assets, then builds the package with the pure-Zan writers in
+/// Zan.Compiler.Packaging and signs APKs natively (APK Signature Scheme v2, ECDSA P-256 debug
+/// key). Only an explicit ZAN_ANDROID_KEYSTORE (a JKS/PKCS#12 keystore) still goes through Java
+/// apksigner. HAPs are signed only through a configured hap-sign-tool (ZAN_OHOS_HAP_SIGN_TOOL):
+/// an installable HAP needs a certificate chained to the OpenHarmony/AppGallery CA plus a
+/// provisioning profile signed by it, neither of which a compiler can mint.
 /// </summary>
 public class MobilePostLink {
     public static bool Wanted(CompileOptions opts) {
-        return opts.EmitApkPath.Length > 0 || opts.EmitIpaPath.Length > 0;
+        return opts.EmitApkPath.Length > 0 || opts.EmitIpaPath.Length > 0 || opts.EmitHapPath.Length > 0;
+    }
+
+    /// <summary>The requested package path (APK, IPA or HAP).</summary>
+    public static string PackagePath(CompileOptions opts) {
+        if (opts.EmitApkPath.Length > 0) { return opts.EmitApkPath; }
+        return opts.EmitIpaPath.Length > 0 ? opts.EmitIpaPath : opts.EmitHapPath;
     }
 
     /// <summary>Target checks done before compiling; false with <paramref name="error"/> set on mismatch.</summary>
     public static bool Validate(CompileOptions opts, TargetSpec target, out string error) {
         error = "";
-        if (opts.EmitApkPath.Length > 0 && opts.EmitIpaPath.Length > 0) {
-            error = "--emit-apk and --emit-ipa cannot be combined";
+        int kinds = (opts.EmitApkPath.Length > 0 ? 1 : 0) + (opts.EmitIpaPath.Length > 0 ? 1 : 0) + (opts.EmitHapPath.Length > 0 ? 1 : 0);
+        if (kinds > 1) {
+            error = "--emit-apk, --emit-ipa and --emit-hap cannot be combined";
+            return false;
+        }
+        if (opts.EmitHapPath.Length > 0 && target.Os != TargetOs.Ohos) {
+            error = "--emit-hap requires --target ohos-arm64 or ohos-x64";
             return false;
         }
         if (opts.EmitApkPath.Length > 0 && target.Os != TargetOs.Android) {
@@ -42,13 +56,15 @@ public class MobilePostLink {
 
     /// <summary>Where the linker writes the native binary before packaging (removed afterwards).</summary>
     public static string LinkedPath(CompileOptions opts) {
+        if (opts.EmitHapPath.Length > 0) { return opts.EmitHapPath + ".libentry.so"; }
         string pkg = opts.EmitApkPath.Length > 0 ? opts.EmitApkPath : opts.EmitIpaPath;
         return pkg + (opts.EmitApkPath.Length > 0 ? ".libmain.so" : ".bin");
     }
 
     /// <summary>
-    /// Packages <paramref name="linkedPath"/> into the requested APK/IPA, then deletes it.
+    /// Packages <paramref name="linkedPath"/> into the requested APK/IPA/HAP, then deletes it.
     /// <paramref name="entryFile"/> is the first user input (defaults for names and assets).
+    /// Non-fatal packaging notes (an unsigned HAP) are appended to <paramref name="warnings"/>.
     /// </summary>
     public static bool Run(
         CompileOptions opts,
@@ -57,12 +73,18 @@ public class MobilePostLink {
         string entryFile,
         NativeDriverLinker driverPlan,
         bool quiet,
+        List<string> warnings,
         out string error
     ) {
         error = "";
-        bool ok = opts.EmitApkPath.Length > 0
-            ? MobilePostLink.BuildApk(opts, target, linkedPath, entryFile, driverPlan, quiet, out error)
-            : MobilePostLink.BuildIpa(opts, linkedPath, entryFile, quiet, out error);
+        bool ok = false;
+        if (opts.EmitApkPath.Length > 0) {
+            ok = MobilePostLink.BuildApk(opts, target, linkedPath, entryFile, driverPlan, quiet, out error);
+        } else if (opts.EmitHapPath.Length > 0) {
+            ok = MobilePostLink.BuildHap(opts, target, linkedPath, entryFile, driverPlan, quiet, warnings, out error);
+        } else {
+            ok = MobilePostLink.BuildIpa(opts, linkedPath, entryFile, quiet, out error);
+        }
         if (File.Exists(linkedPath)) { File.Delete(linkedPath); }
         return ok;
     }
@@ -390,6 +412,195 @@ public class MobilePostLink {
             error = "failed to write complete IPA file to '" + opts.EmitIpaPath + "'";
             return false;
         }
+        return true;
+    }
+    // ---- HarmonyOS / OpenHarmony HAP ----
+
+    /// <summary>"dev.zan." + entry base name, lowercased (bundle names are reverse-domain, [a-z0-9_.]).</summary>
+    public static string DefaultBundleName(string entryFile) {
+        return MobilePostLink.DefaultPackage(entryFile).ToLower();
+    }
+
+    public static string NormalizeOhosPermission(string p) {
+        string t = p.Trim();
+        return t.StartsWith("ohos.permission.") ? t : ("ohos.permission." + t);
+    }
+
+    /// <summary>First existing HAP shell (a directory holding ets/modules.abc), "" when none.</summary>
+    public static string FindHapShell() {
+        List<string> cands = new List<string>();
+        string env = Environment.GetEnvironmentVariable("ZAN_HAP_SHELL");
+        if (env != null && env.Length > 0) { cands.Add(env); }
+        string exe = Environment.ProcessPath;
+        string exeDir = exe != null && exe.Length > 0 ? PkgFile.DirName(exe.Replace("\\", "/")) : "";
+        if (exeDir.Length > 0) {
+            cands.Add(exeDir + "/hap-shell");
+            cands.Add(exeDir + "/../toolchain/hap-shell");
+            cands.Add(exeDir + "/../../toolchain/hap-shell");
+        }
+        cands.Add("build/hap-shell");
+        cands.Add("toolchain/hap-shell");
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            if (File.Exists(cands[i] + "/ets/modules.abc")) { return cands[i]; }
+        }
+        return "";
+    }
+
+    private static bool BuildHap(
+        CompileOptions opts,
+        TargetSpec target,
+        string linkedPath,
+        string entryFile,
+        NativeDriverLinker driverPlan,
+        bool quiet,
+        List<string> warnings,
+        out string error
+    ) {
+        error = "";
+        Dictionary<string, string> proj = MobilePostLink.ProjectKeys(opts, entryFile);
+        HapBuildOptions o = new HapBuildOptions();
+        o.LibEntryPath = linkedPath;
+        o.Abi = target.Arch == TargetArch.Arm64 ? "arm64-v8a" : "x86_64";
+        o.ShellDir = MobilePostLink.FindHapShell();
+        string bundle = opts.HapBundleName.Length > 0 ? opts.HapBundleName : MobilePostLink.Key(proj, "ohosBundleName");
+        string label = opts.HapLabel.Length > 0 ? opts.HapLabel : MobilePostLink.Key(proj, "ohosLabel");
+        if (bundle.Length == 0) { bundle = MobilePostLink.DefaultBundleName(entryFile); }
+        if (label.Length == 0) { label = MobilePostLink.StripZan(PkgFile.BaseName(entryFile)); }
+        if (bundle.Length < 7 || bundle.Length > 128 || bundle.IndexOf(".") < 0) {
+            error = "HAP bundle name '" + bundle + "' must be 7..128 characters in reverse-domain form (--hap-bundle-name / zan.proj ohosBundleName)";
+            return false;
+        }
+        o.BundleName = bundle;
+        o.Label = label;
+        string vc = MobilePostLink.Key(proj, "ohosVersionCode");
+        string vn = MobilePostLink.Key(proj, "ohosVersionName");
+        if (vc.Length > 0) {
+            int v = 0;
+            if (!MobilePostLink.ParseNonNegative(vc, out v) || v < 1) {
+                error = "zan.proj ohosVersionCode must be a positive integer, got '" + vc + "'";
+                return false;
+            }
+            o.VersionCode = v;
+        }
+        if (vn.Length > 0) { o.VersionName = vn; }
+        for (int i = 0; i < opts.OhosPermissions.Count; i = i + 1) {
+            o.Permissions.Add(MobilePostLink.NormalizeOhosPermission(opts.OhosPermissions[i]));
+        }
+        string projPerms = MobilePostLink.Key(proj, "ohosPermissions");
+        if (projPerms.Length > 0) {
+            List<string> parts = projPerms.Split(",");
+            for (int i = 0; i < parts.Count; i = i + 1) {
+                if (parts[i].Trim().Length > 0) { o.Permissions.Add(MobilePostLink.NormalizeOhosPermission(parts[i])); }
+            }
+        }
+        o.ExtraLibs = MobilePostLink.DriverLibraries(driverPlan);
+        o.IconPath = opts.IconPath;
+        o.DefaultIconPath = MobilePostLink.FindDefaultIosIcon();
+        o.AssetsDir = MobilePostLink.FindHapAssets(entryFile);
+
+        if (!quiet) { Console.WriteLine("  packaging HAP -> " + opts.EmitHapPath); }
+        byte[] hap = HapBuilder.Build(o, out error);
+        if (hap == null) { return false; }
+        if (o.MissingAbc) {
+            warnings.Add("HAP has no ArkTS entry ability bytecode: ets/modules.abc not found in a hap shell (ZAN_HAP_SHELL, hap-shell/ next to the compiler, toolchain/hap-shell); build it once from toolchain/hap-shell/src with DevEco/hvigor (see toolchain/hap-shell/README.md) -- the device cannot start EntryAbility without it");
+        }
+        return MobilePostLink.SignHap(hap, opts.EmitHapPath, quiet, warnings, out error);
+    }
+
+    /// <summary>The entry's assets/ directory or its parent's (no working-directory fallback).</summary>
+    private static string FindHapAssets(string entryFile) {
+        string dir = entryFile.Replace("\\", "/");
+        for (int level = 0; level < 2; level = level + 1) {
+            dir = PkgFile.DirName(dir);
+            if (dir.Length == 0) { break; }
+            if (Directory.Exists(dir + "/assets")) { return dir + "/assets"; }
+        }
+        return "";
+    }
+
+    private static string Env(string name) {
+        string v = Environment.GetEnvironmentVariable(name);
+        return v != null ? v : "";
+    }
+
+    /// <summary>
+    /// Writes the HAP; when ZAN_OHOS_HAP_SIGN_TOOL names hap-sign-tool.jar, signs it with
+    /// `java -jar hap-sign-tool.jar sign-app -mode localSign` using ZAN_OHOS_KEYSTORE (.p12),
+    /// ZAN_OHOS_KEYSTORE_PASS, ZAN_OHOS_KEY_ALIAS, ZAN_OHOS_KEY_PASS (defaults to the keystore
+    /// password), ZAN_OHOS_APP_CERT (.cer chain) and ZAN_OHOS_PROFILE (signed .p7b profile).
+    /// Without it the unsigned HAP is the output and a K0003 warning says so.
+    /// </summary>
+    private static bool SignHap(byte[] hap, string hapPath, bool quiet, List<string> warnings, out string error) {
+        error = "";
+        string tmp = hapPath + ".tmp";
+        string tool = MobilePostLink.Env("ZAN_OHOS_HAP_SIGN_TOOL");
+        if (tool.Length == 0) {
+            if (!PkgFile.WriteAllBytes(tmp, hap) || !PkgFile.Rename(tmp, hapPath)) {
+                File.Delete(tmp);
+                error = "cannot write '" + hapPath + "'";
+                return false;
+            }
+            warnings.Add("HAP '" + hapPath + "' is unsigned: devices only install HAPs signed with a certificate chained to the OpenHarmony/AppGallery CA plus a matching signed profile; set ZAN_OHOS_HAP_SIGN_TOOL (hap-sign-tool.jar) with ZAN_OHOS_KEYSTORE / ZAN_OHOS_KEYSTORE_PASS / ZAN_OHOS_KEY_ALIAS / ZAN_OHOS_APP_CERT / ZAN_OHOS_PROFILE, or sign it in DevEco Studio");
+            return true;
+        }
+        string[] required = new string[] { "ZAN_OHOS_KEYSTORE", "ZAN_OHOS_KEYSTORE_PASS", "ZAN_OHOS_KEY_ALIAS", "ZAN_OHOS_APP_CERT", "ZAN_OHOS_PROFILE" };
+        for (int i = 0; i < required.Length; i = i + 1) {
+            if (MobilePostLink.Env(required[i]).Length == 0) {
+                PkgFile.WriteAllBytes(hapPath + ".unsigned", hap);
+                error = "ZAN_OHOS_HAP_SIGN_TOOL is set but " + required[i] + " is not (unsigned package kept at " + hapPath + ".unsigned)";
+                return false;
+            }
+        }
+        if (!File.Exists(tool)) {
+            PkgFile.WriteAllBytes(hapPath + ".unsigned", hap);
+            error = "ZAN_OHOS_HAP_SIGN_TOOL '" + tool + "' not found (unsigned package kept at " + hapPath + ".unsigned)";
+            return false;
+        }
+        string unsigned = hapPath + ".unsigned";
+        if (!PkgFile.WriteAllBytes(unsigned, hap)) {
+            error = "cannot write '" + unsigned + "'";
+            return false;
+        }
+        string java = "";
+        string home = MobilePostLink.Env("JAVA_HOME");
+        string exeSuffix = OperatingSystem.IsWindows() ? ".exe" : "";
+        java = home.Length > 0 && File.Exists(home + "/bin/java" + exeSuffix) ? (home + "/bin/java" + exeSuffix) : ("java" + exeSuffix);
+        string storePass = MobilePostLink.Env("ZAN_OHOS_KEYSTORE_PASS");
+        string keyPass = MobilePostLink.Env("ZAN_OHOS_KEY_PASS");
+        if (keyPass.Length == 0) { keyPass = storePass; }
+        string alg = MobilePostLink.Env("ZAN_OHOS_SIGN_ALG");
+        if (alg.Length == 0) { alg = "SHA256withECDSA"; }
+        List<string> args = new List<string>();
+        args.Add("-jar");
+        args.Add(tool);
+        args.Add("sign-app");
+        args.Add("-mode");
+        args.Add("localSign");
+        args.Add("-keyAlias");
+        args.Add(MobilePostLink.Env("ZAN_OHOS_KEY_ALIAS"));
+        args.Add("-keyPwd");
+        args.Add(keyPass);
+        args.Add("-appCertFile");
+        args.Add(MobilePostLink.Env("ZAN_OHOS_APP_CERT"));
+        args.Add("-profileFile");
+        args.Add(MobilePostLink.Env("ZAN_OHOS_PROFILE"));
+        args.Add("-inFile");
+        args.Add(unsigned);
+        args.Add("-signAlg");
+        args.Add(alg);
+        args.Add("-keystoreFile");
+        args.Add(MobilePostLink.Env("ZAN_OHOS_KEYSTORE"));
+        args.Add("-keystorePwd");
+        args.Add(storePass);
+        args.Add("-outFile");
+        args.Add(hapPath);
+        if (!quiet) { Console.WriteLine("  signing HAP with " + tool); }
+        int rc = Process.RunWithStandardStreams(java, args);
+        if (rc != 0 || !File.Exists(hapPath)) {
+            error = "HAP signing failed (" + java + " -jar " + tool + " sign-app; exit " + Convert.ToString(rc) + "); unsigned package kept at " + unsigned;
+            return false;
+        }
+        File.Delete(unsigned);
         return true;
     }
 }

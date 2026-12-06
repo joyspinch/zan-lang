@@ -4052,6 +4052,25 @@ add_test(NAME case_elf_init_array
 set_tests_properties(case_elf_init_array PROPERTIES TIMEOUT 120
   LABELS "full;standard")
 
+# --emit-hap: OHOS shared link (ld.lld + toolchain/ohos-*, NEEDED-only libc.so stub), HAP shell
+# (module.json / pack.info / resources.index / icons / main_pages), libentry.so NAPI
+# self-registration through .init_array -> OhosHost.Boot, K0003 for unsigned / no modules.abc.
+find_program(ZAN_LLVM_NM_EXECUTABLE NAMES llvm-nm
+  HINTS "${LLVM_TOOLS_BINARY_DIR}" "$ENV{ZAN_LLVM_ROOT}/bin")
+if(ZAN_LLVM_READELF_EXECUTABLE AND ZAN_LLVM_NM_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/toolchain/ohos-arm64/libc.a")
+  add_test(NAME case_zanc2_emit_hap
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+      -DREADELF=${ZAN_LLVM_READELF_EXECUTABLE}
+      -DNM=${ZAN_LLVM_NM_EXECUTABLE}
+      -DSRC_DIR=${CMAKE_SOURCE_DIR}/tests/ohos
+      -DOUT_DIR=${CMAKE_BINARY_DIR}/test-out
+      -P ${CMAKE_SOURCE_DIR}/tests/run_emit_hap.cmake)
+  set_tests_properties(case_zanc2_emit_hap PROPERTIES TIMEOUT 600
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    LABELS "full;standard")
+endif()
+
 # Borrowed (+0) ARC arguments read from a field must be pinned by the caller:
 # the callee may overwrite that field and free the object mid-call.  Stage0
 # also gets the static-field form wrong, so this is a zanc2-only case.

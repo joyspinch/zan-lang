@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using Zan.Compiler.Base;
 using Zan.Compiler.Mir;
+using Zan.Compiler.Packaging;
 
 namespace Zan.Compiler.Driver;
 
@@ -172,6 +173,12 @@ public class NativeLinker {
             return NativeLinker.LinkAndroid(inputObjs, opts, outputPath, effTarget, emitKind, mir, driverPlan, extraSysLibs, out error);
         }
 
+        // OHOS: bundled musl subset (toolchain/ohos-*) through ld.lld -- a shared library for the
+        // HAP (libentry.so, NAPI self-registration in .init_array) or a fully static executable.
+        if (effTarget.Os == TargetOs.Ohos && (emitKind == "dll" || emitKind == "exe") && !RuntimeLocator.IsHostTarget(effTarget) && opts.Linker != "clang") {
+            return NativeLinker.LinkOhos(inputObjs, opts, outputPath, effTarget, emitKind, driverPlan, extraSysLibs, out error);
+        }
+
         bool directLld = opts.Linker == "lld" ||
             (opts.Linker == "auto" && effTarget.IsWasm && (opts.Sysroot == null || opts.Sysroot.Length == 0));
         if (directLld) {
@@ -280,6 +287,111 @@ public class NativeLinker {
         }
         string crtEnd = shared ? "crtend_so.o" : "crtend_android.o";
         if (File.Exists(sys + "/" + crtEnd)) { args.Add(sys + "/" + crtEnd); }
+        return NativeLinker.InvokeDriver(driver, args, opts.Verbose && !opts.IsStructuredDiag(), out error);
+    }
+
+    /// <summary>
+    /// OHOS links (Stage0 linker_host.c / linker_cross.c parity, plus the C++ ABI pieces the
+    /// zanc2 runtime needs). Shared library: -shared, libc symbols left for the process's musl
+    /// (a NEEDED-only libc.so stub records the dependency), static libc++abi/libunwind/compiler-rt
+    /// kept out of the dynamic symbol table. Executable: -static with crt1/crti/crtbegin and
+    /// the musl libc.a.
+    /// </summary>
+    private static bool LinkOhos(
+        List<string> objs,
+        CompileOptions opts,
+        string outputPath,
+        TargetSpec target,
+        string emitKind,
+        NativeDriverLinker driverPlan,
+        List<string> extraSysLibs,
+        out string error
+    ) {
+        error = "";
+        bool shared = emitKind == "dll";
+        string sys = RuntimeLocator.FindOhosSysroot(target);
+        string sub = target.Arch == TargetArch.Arm64 ? "ohos-arm64" : "ohos-x64";
+        if (sys.Length == 0) {
+            error = "bundled " + sub + " sysroot subset not found (libc.a + libunwind.a + libclang_rt.builtins.a); reinstall zan or rebuild with toolchain/" + sub + " present";
+            return false;
+        }
+        HashSet<string> addedLibs = new HashSet<string>();
+        addedLibs.Add("pthread");
+        addedLibs.Add("m");
+        addedLibs.Add("dl");
+        addedLibs.Add("c");
+        addedLibs.Add("rt");
+        addedLibs.Add("stdc++");
+        addedLibs.Add("c++");
+        List<string> libArgs = new List<string>();
+        NativeLinker.AppendDriverAndUserPosixLibs(libArgs, addedLibs, driverPlan, extraSysLibs, opts);
+        if (!shared && libArgs.Count > 0) {
+            error = "an OHOS executable links fully static and cannot import native libraries (" + libArgs[0] +
+                "); build the HAP shape instead (--emit-hap, or --emit-lib)";
+            return false;
+        }
+
+        string driver = NativeLinker.FindTool("ld.lld", opts.ClangPath);
+        List<string> args = new List<string>();
+        args.Add(shared ? "-shared" : "-static");
+        args.Add("-z");
+        args.Add("relro");
+        args.Add("-z");
+        args.Add("now");
+        args.Add("-z");
+        args.Add("noexecstack");
+        args.Add("--eh-frame-hdr");
+        args.Add("--gc-sections");
+        if (shared) {
+            args.Add("--exclude-libs");
+            args.Add("ALL");
+            args.Add("-soname");
+            // The HAP stages the library under a temporary name; the installed file is libentry.so.
+            args.Add(opts.EmitHapPath.Length > 0 ? "libentry.so" : PkgFile.BaseName(outputPath.Replace("\\", "/")));
+        }
+        if (opts.Publish || opts.Strip) {
+            args.Add("-s");
+            args.Add("--icf=all");
+            args.Add("-O2");
+        }
+        if (driverPlan != null && driverPlan.HasStaticDriverArchives) { args.Add("--allow-multiple-definition"); }
+        args.Add("-o");
+        args.Add(outputPath);
+        if (!shared) {
+            args.Add(sys + "/crt1.o");
+            args.Add(sys + "/crti.o");
+            args.Add(sys + "/clang_rt.crtbegin.o");
+        }
+        for (int i = 0; i < objs.Count; i = i + 1) { args.Add(objs[i]); }
+        HashSet<string> seenDirs = new HashSet<string>();
+        for (int i = 0; i < opts.LibSearchDirs.Count; i = i + 1) { NativeLinker.AppendLibDir(args, seenDirs, opts.LibSearchDirs[i], "-L"); }
+        if (driverPlan != null) {
+            for (int i = 0; i < driverPlan.LinkLibDirs.Count; i = i + 1) { NativeLinker.AppendLibDir(args, seenDirs, driverPlan.LinkLibDirs[i], "-L"); }
+        }
+        NativeLinker.AppendLibDir(args, seenDirs, sys, "-L");
+        if (shared) {
+            for (int i = 0; i < libArgs.Count; i = i + 1) { args.Add(libArgs[i]); }
+            string stub = outputPath + ".libc-stub.so";
+            if (!PkgFile.WriteAllBytes(stub, ElfDsoStub.Build("libc.so", target.Arch == TargetArch.Arm64 ? 183 : 62))) {
+                error = "cannot write the libc.so NEEDED stub '" + stub + "'";
+                return false;
+            }
+            args.Add(stub);
+            args.Add(sys + "/libc++abi.a");
+            args.Add(sys + "/libunwind.a");
+            args.Add(sys + "/libclang_rt.builtins.a");
+            bool ok = NativeLinker.InvokeDriver(driver, args, opts.Verbose && !opts.IsStructuredDiag(), out error);
+            if (File.Exists(stub)) { File.Delete(stub); }
+            return ok;
+        }
+        args.Add("--start-group");
+        args.Add(sys + "/libc.a");
+        args.Add(sys + "/libc++abi.a");
+        args.Add(sys + "/libunwind.a");
+        args.Add("--end-group");
+        args.Add(sys + "/libclang_rt.builtins.a");
+        args.Add(sys + "/clang_rt.crtend.o");
+        args.Add(sys + "/crtn.o");
         return NativeLinker.InvokeDriver(driver, args, opts.Verbose && !opts.IsStructuredDiag(), out error);
     }
 
