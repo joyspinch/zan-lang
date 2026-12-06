@@ -103,6 +103,9 @@ public partial class App {
     private weak Control lastLayoutOwner;
     private long lastLayoutFingerprint;
     private bool lastLayoutFingerprintValid;
+    // 排版外就地平移过滚动子树（滚轮/平滑/惯性滚动）：上次的指纹不再是本次排版前的状态，
+    // 排版前按平移后的树重算，平移与重排一致时这次排版仍判为不动点、可提交沿用。
+    internal bool layoutFingerprintShifted;
     private weak Control committedLayoutOwner;
     private int committedEpoch;
     private long committedEventSeq;
@@ -120,13 +123,39 @@ public partial class App {
     private int committedCanvasH;
     private int committedRuleSig;
     private int committedTextRev;
+    // 增量布局（Control.LayoutCache）：可信帧里节点缓存可取回；每次宿主布局都记录缓存。
+    // 不可信时 layoutCacheSerial 递增，之前记下的全部缓存一并作废。
+    internal bool layoutCacheActive;
+    internal bool layoutCacheRecording;
+    internal int layoutCacheSerial = 1;
+    internal int layoutPassSerial;
+    internal int layoutCacheMeasureHits;
+    internal int layoutCacheArrangeHits;
+    private bool layoutCacheBaseValid;
+    private weak Control layoutCacheBaseOwner;
+    private int layoutCacheBaseEpoch;
+    private int layoutCacheBaseAttributed;
+    private int layoutCacheBaseWrites;
+    private long layoutCacheBaseEnv;
+    private int layoutCacheTrustedPasses;
+    // 诊断/测试：节点缓存累计命中（测量取回、排版平移）与可信宿主布局次数。
+    public int LayoutCacheMeasureHits() { return layoutCacheMeasureHits; }
+    public int LayoutCacheArrangeHits() { return layoutCacheArrangeHits; }
+    public int LayoutCacheTrustedPasses() { return layoutCacheTrustedPasses; }
     public void SetOffscreenLayoutReuse(bool on) { offscreenLayoutReuse = on; }
     public void SetInputLayoutReuse(bool on) { scrollLayoutReuse = on; }
     // 可能改了布局输入：作废已提交布局（也作废纯绘制帧复用记录）。
     internal void InvalidateHostLayoutRecord() {
         cleanHostLayoutValid = false;
+        // 框架派发输入期间（不在用户处理器里）的重绘请求来自事件目标自身的状态变化：归属到目标并标脏。
+        if (inputAttributionDepth > 0 && !GuiHostState.InUserHandler()) {
+            GuiHostState.NoteAttributedLayoutMutation();
+            this.MarkInputTargetsDirty();
+            return;
+        }
         GuiHostState.NoteLayoutMutation();
     }
+    internal int inputAttributionDepth;
     private bool InputLayoutReuseAllowed() {
         if (!scrollLayoutReuse || window == null) { return false; }
         return window.GetHandle() != 0 || offscreenLayoutReuse;
@@ -168,6 +197,67 @@ public partial class App {
         committedCanvasH = canvas.Height();
         committedRuleSig = this.CurrentStyleRuleSig();
         committedTextRev = Canvas.TextMetricsRev();
+    }
+    private long HostLayoutEnvHash() {
+        long h = 1469598103934665603L;
+        h = (h ^ (long)bgThemeGen) * 1099511628211L;
+        h = (h ^ (long)metricsScale) * 1099511628211L;
+        h = (h ^ (long)dpiScale) * 1099511628211L;
+        h = (h ^ (long)this.ContentTop()) * 1099511628211L;
+        h = (h ^ (long)this.ShapeOffX()) * 1099511628211L;
+        h = (h ^ (long)this.ShapeOffY()) * 1099511628211L;
+        h = (h ^ (long)this.ClientWidth()) * 1099511628211L;
+        h = (h ^ (long)this.ClientHeight()) * 1099511628211L;
+        h = (h ^ (long)(canvas != null ? canvas.Width() : 0 - 1)) * 1099511628211L;
+        h = (h ^ (long)(canvas != null ? canvas.Height() : 0 - 1)) * 1099511628211L;
+        h = (h ^ (long)this.CurrentStyleRuleSig()) * 1099511628211L;
+        h = (h ^ (long)Canvas.TextMetricsRev()) * 1099511628211L;
+        h = (h ^ (long)(isolateAppSheet ? 1 : 0)) * 1099511628211L;
+        return h;
+    }
+    // 位置/兄弟/:has/属性选择器让一个节点的样式依赖兄弟或后代：局部改动波及范围算不清，不走增量。
+    private bool LayoutStyleStructureSensitive() {
+        StyleSheet basef = Style.BaseSheet(this);
+        if (basef != null && basef.LayoutStructureSensitive()) { return true; }
+        if (chartSheet != null && chartSheet.LayoutStructureSensitive()) { return true; }
+        return !isolateAppSheet && sheet != null && sheet.LayoutStructureSensitive();
+    }
+    // 两次宿主布局之间：纪元增量全部归属到已标脏的控件、没有绑定写入、布局环境没变、宿主没换。
+    private bool LayoutCacheTrusted(Control owner) {
+        if (!layoutCacheBaseValid || owner == null || owner != layoutCacheBaseOwner) { return false; }
+        if (!this.InputLayoutReuseAllowed()) { return false; }
+        if (GuiHostState.LayoutEpoch() - layoutCacheBaseEpoch
+            != GuiHostState.AttributedLayoutEpoch() - layoutCacheBaseAttributed) { return false; }
+        if (BindingLiveReads.Writes() != layoutCacheBaseWrites) { return false; }
+        if (this.HostLayoutEnvHash() != layoutCacheBaseEnv) { return false; }
+        return !this.LayoutStyleStructureSensitive();
+    }
+    private void FinishLayoutCachePass(Control owner, bool complete) {
+        if (!complete || owner == null) {
+            layoutCacheBaseValid = false;
+            return;
+        }
+        int pass = layoutPassSerial;
+        owner.ClearLayoutDirty(pass);
+        Control up = owner.parent;
+        while (up != null && (up.layoutSubtreeDirty || up.layoutDirty)) {
+            up.layoutSubtreeDirty = false;
+            up.layoutDirty = false;
+            up.layoutForceSubtree = false;
+            up = up.parent;
+        }
+        layoutCacheBaseValid = true;
+        if (layoutCacheBaseOwner != owner) { layoutCacheBaseOwner = owner; }
+        layoutCacheBaseEpoch = GuiHostState.LayoutEpoch();
+        layoutCacheBaseAttributed = GuiHostState.AttributedLayoutEpoch();
+        layoutCacheBaseWrites = BindingLiveReads.Writes();
+        layoutCacheBaseEnv = this.HostLayoutEnvHash();
+    }
+    // 非布局中性输入：事件目标（按下/悬停/焦点控件）的内部状态可能经未跟踪字段改变，按控件整棵标脏。
+    internal void MarkInputTargetsDirty() {
+        Control.MarkEventTargetDirty(capturedPointerControl != null ? capturedPointerControl : pointerDownTarget);
+        Control.MarkEventTargetDirty(lastHoveredControl);
+        if (focus != null) { Control.MarkEventTargetDirty(focus.ResolveFocusedControl()); }
     }
     private bool HostLayoutCommittedAt(AppLoopRegistration ticket, long eventSequence) {
         if (!committedLayoutValid || !this.InputLayoutReuseAllowed() || canvas == null) { return false; }
@@ -292,17 +382,37 @@ public partial class App {
         int revision = hostLayoutRevision;
         AppPreparationProof proof = new AppPreparationProof(ticket);
         AppLoopParticipant participant = ticket.participant;
+        Control cacheOwner = this.HostLayoutOwner(ticket);
+        bool trusted = this.LayoutCacheTrusted(cacheOwner);
+        if (trusted) { cacheOwner.SweepLayoutInputs(this); }
+        if (layoutFingerprintShifted) {
+            layoutFingerprintShifted = false;
+            if (lastLayoutFingerprintValid && cacheOwner != null && lastLayoutOwner == cacheOwner) {
+                lastLayoutFingerprint = cacheOwner.LayoutFingerprint();
+            }
+        }
         int epoch = GuiHostState.LayoutEpoch();
         int liveReads = BindingLiveReads.Count();
         committedLayoutValid = false;
         layoutCommitSeq = layoutCommitSeq + 1;
         if (layoutCommitSeq == 0) { layoutCommitSeq = 1; }
-        bool complete;
+        bool complete = false;
         bool wasRunning = hostLayoutRunning;
+        if (trusted) { layoutCacheTrustedPasses = layoutCacheTrustedPasses + 1; }
+        else { layoutCacheSerial = layoutCacheSerial + 1; }
+        layoutPassSerial = layoutPassSerial + 1;
         hostLayoutRunning = true;
+        layoutCacheActive = trusted;
+        layoutCacheRecording = cacheOwner != null && this.InputLayoutReuseAllowed();
         try {
             complete = ((AppHostLayout)participant).SyncLayout(this, forInput);
-        } finally { hostLayoutRunning = wasRunning; }
+        } finally {
+            hostLayoutRunning = wasRunning;
+            layoutCacheActive = false;
+            bool recorded = layoutCacheRecording;
+            layoutCacheRecording = false;
+            this.FinishLayoutCachePass(cacheOwner, complete && recorded);
+        }
         bool current = complete && this.HostPhaseCurrent(ticket, proof, revision);
         if (current) { this.CommitHostLayout(ticket, epoch, liveReads, forInput); }
         return current;

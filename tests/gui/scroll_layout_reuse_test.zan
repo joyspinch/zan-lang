@@ -4,7 +4,10 @@
 // - 滚动容器只画视口内的行（一帧文本绘制数与可见行同量级）；
 // - 经公开接口的混合改动（改文本、增删行、内联样式/可见性、程序滚动、视口缩放）不需 RequestRedraw
 //   当帧可见，改完稳定下来又恢复沿用；绑定了用户事件处理器、请求重绘之后不沿用；
-// - 排版读过实时 Binding 的布局永不沿用（模型改了不发通知也当帧可见）。
+// - 平滑滚动动画帧同滚轮步一样沿用已提交布局；
+// - 排版读过实时 Binding 的布局永不沿用（模型改了不发通知也当帧可见）；
+// - 增量布局：经公开接口的改动、用户处理器/投递回调里的改动只重排脏路径（节点缓存命中、可信帧计数），
+//   给 Binding 字段整体赋值由控件轮询兜底，像素与整树重排逐位一致。
 // golden: tests/conformance/gui_scroll_layout_reuse.out
 using System;
 using System.Text;
@@ -157,6 +160,76 @@ class ScrollLayoutReuseTest {
         slow.GetApp().SetOffscreenViewport(400, 360, 100);
         Check(Hash(fast.CaptureSnapshot()) == Hash(slow.CaptureSnapshot()), "resize visible");
         Settle(fast, slow, "resize");
+
+        // 平滑滚动动画帧：偏移就地平移子树，与滚轮步一样沿用已提交布局，逐帧像素一致
+        int smoothTarget = lf.ScrollTop() + 600;
+        lf.SmoothScrollTo(0, smoothTarget);
+        ls.SmoothScrollTo(0, smoothTarget);
+        int motionFrames = 0;
+        int motionReused = 0;
+        bool motionPixels = true;
+        for (int i = 0; i < 200 && (lf.ScrollTop() != smoothTarget || ls.ScrollTop() != smoothTarget); i = i + 1) {
+            System.Threading.Thread.Sleep(16);
+            int reuseBefore = fa.ReusedHostLayouts();
+            fast.ProcessOffscreenInput(1, 5, 5, 0, 0, 0, 0);
+            long hf = Hash(fast.CaptureSnapshot());
+            slow.ProcessOffscreenInput(1, 5, 5, 0, 0, 0, 0);
+            long hs = Hash(slow.CaptureSnapshot());
+            motionFrames = motionFrames + 1;
+            if (fa.ReusedHostLayouts() > reuseBefore) { motionReused = motionReused + 1; }
+            if (lf.ScrollTop() == ls.ScrollTop() && hf != hs) { motionPixels = false; }
+        }
+        // 弹簧可能恰好越过目标值：停掉余振，后面的滚轮步不被拉回
+        lf.StopScrollAnimation();
+        ls.StopScrollAnimation();
+        Check(lf.ScrollTop() == smoothTarget && motionFrames >= 3, "smooth scroll reaches its target");
+        Check(motionPixels, "smooth scroll frames match full relayout");
+        Check(motionReused >= motionFrames - 2, "smooth scroll frames reuse layout, " + motionReused + "/" + motionFrames);
+        Settle(fast, slow, "smooth scroll");
+
+        // 增量布局：改动只重排脏路径（节点缓存命中），像素仍与整树重排逐位一致
+        int trustedBefore = fa.LayoutCacheTrustedPasses();
+        int hitsBefore = fa.LayoutCacheMeasureHits();
+        fast.Find("t40")?.SetProp("text", "incremental text change");
+        slow.Find("t40")?.SetProp("text", "incremental text change");
+        Check(Hash(fast.CaptureSnapshot()) == Hash(slow.CaptureSnapshot()), "incremental text change visible");
+        Check(fa.LayoutCacheTrustedPasses() > trustedBefore, "tracked mutation takes the incremental path");
+        Check(fa.LayoutCacheMeasureHits() > hitsBefore + 100, "clean rows reuse their measure cache");
+        Control nf = new Control();
+        nf.InlineCss = "display:flex;flex-direction:row;padding:6px";
+        nf.Add(new Label("programmatic row"));
+        Control ns = new Control();
+        ns.InlineCss = "display:flex;flex-direction:row;padding:6px";
+        ns.Add(new Label("programmatic row"));
+        lf.InsertAt(3, nf);
+        ls.InsertAt(3, ns);
+        Check(Hash(fast.CaptureSnapshot()) == Hash(slow.CaptureSnapshot()), "incremental insert visible");
+        lf.Remove(nf);
+        ls.Remove(ns);
+        Check(Hash(fast.CaptureSnapshot()) == Hash(slow.CaptureSnapshot()), "incremental remove visible");
+        lf.ChildAt(6).AddClass("strong");
+        ls.ChildAt(6).AddClass("strong");
+        Check(Hash(fast.CaptureSnapshot()) == Hash(slow.CaptureSnapshot()), "incremental class toggle visible");
+        // 用户处理器经公开接口改别的控件、给 Binding 字段整体赋值（轮询兜底）、投递回调改文本
+        Label hlf = new Label("handler target");
+        Label hls = new Label("handler target");
+        fast.Find("head")?.Add(hlf);
+        slow.Find("head")?.Add(hls);
+        Check(Hash(fast.CaptureSnapshot()) == Hash(slow.CaptureSnapshot()), "handler label added visible");
+        Settle(fast, slow, "handler label added");
+        probe.fastText = hlf;
+        probe.slowText = hls;
+        lf.OnWheel(() => { Label l = (Label)probe.fastText; l.Text = "handler assigned a longer binding value"; });
+        ls.OnWheel(() => { Label l = (Label)probe.slowText; l.Text = "handler assigned a longer binding value"; });
+        fast.ProcessOffscreenInput(13, 200, 150, 0, -120, 0, 0);
+        slow.ProcessOffscreenInput(13, 200, 150, 0, -120, 0, 0);
+        Check(Hash(fast.CaptureSnapshot()) == Hash(slow.CaptureSnapshot()), "binding field assigned in handler visible");
+        fast.GetApp().Post(() => { probe.fastText.SetProp("text", "posted text"); });
+        slow.GetApp().Post(() => { probe.slowText.SetProp("text", "posted text"); });
+        fast.ProcessOffscreenInput(1, 7, 7, 0, 0, 0, 0);
+        slow.ProcessOffscreenInput(1, 7, 7, 0, 0, 0, 0);
+        Check(Hash(fast.CaptureSnapshot()) == Hash(slow.CaptureSnapshot()), "posted mutation visible");
+        Settle(fast, slow, "incremental");
 
         // 实时绑定：模型改了不发通知，排版读过实时值的布局不沿用
         LiveModel model = new LiveModel();

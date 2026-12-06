@@ -117,6 +117,14 @@ public partial class Control {
         if ((measuringPass == passId && measuringApp == app)
             || (measuringTree && (measuringApp == app
                 || (measuringAncestors != null && measuringAncestors.Contains(app))))) { return; }
+        if (app.layoutCacheActive && this.TryMeasureMemo(app, available, clamp, intrinsic)) { return; }
+        bool recordMemo = app.layoutCacheRecording;
+        int memoWidthIn = measureWidth;
+        ControlExtra memoEx = this.extra;
+        int memoHintIn = memoEx != null ? memoEx.hintWrapW : 0;
+        int memoWrapIn = memoEx != null ? memoEx.flexWrapMain : 0;
+        int memoReads = BindingLiveReads.Count();
+        Control memoParent = parent;
         bool nestedCrossApp = measuringTree || (measuringPass != 0 && measuringApp != app);
         App previousApp = measuringApp;
         bool previousTree = measuringTree;
@@ -150,6 +158,10 @@ public partial class Control {
                 measuringApp = null;
             }
             app.styleCtx = prevCtx;
+        }
+        if (recordMemo && parent == memoParent && app.measurePassId == passId) {
+            this.RecordMeasureMemo(app, available, clamp, intrinsic, memoWidthIn, memoHintIn, memoWrapIn,
+                BindingLiveReads.Count() != memoReads);
         }
     }
     public void MeasureTree(App app, int width) {
@@ -566,6 +578,8 @@ public partial class Control {
     }
     // 本次排版经 ArrangeScrollTail 按滚动位置平移了子树：滚轮记账可按同一规则就地平移。
     bool scrollTailArranged;
+    // 最近一次真排版（ArrangeBounds）时宿主的布局提交序号：增量布局跳过的子树保持旧值。
+    internal int arrangeCommitSeq;
     // 排版跨帧携带的全部结果（盒位置/尺寸、首选尺寸、换行提示、弹性测量、滚动范围）的指纹。排版会读
     // 上一次的结果（换行提示、首选尺寸……），连续两次整树排版指纹相同才说明到了不动点——此后没有输入
     // 变化就再排也是同一结果，才可以跨帧沿用（App.CommitHostLayout）。
@@ -610,8 +624,9 @@ public partial class Control {
         by = py;
         bw = pw;
         bh = ph;
+        App host = this.app;
+        arrangeCommitSeq = host != null ? host.layoutCommitSeq : 0;
         if (!everLaidOut || bw != lastBw || bh != lastBh) {
-            App host = this.app;
             if (host != null) { host.layoutEventsDirty = true; }
         }
     }
@@ -686,7 +701,7 @@ public partial class Control {
                 : (posR != 0 - 1 ? 0 - posR : 0);
                 int dy = posT != 0 - 1 ? posT
                 : (posB != 0 - 1 ? 0 - posB : 0);
-                if (dx != 0 || dy != 0) { c.Arrange(c.bx + dx, c.by + dy, c.bw, c.bh); }
+                if (dx != 0 || dy != 0) { c.ArrangeChild(c.bx + dx, c.by + dy, c.bw, c.bh); }
                 continue;
             }
             int cbx = cx;
@@ -715,7 +730,229 @@ public partial class Control {
             else if (posR != 0 - 1) { x = cbx + cbw - posR - w; }
             if (posT != 0 - 1) { y = cby + posT; }
             else if (posB != 0 - 1) { y = cby + cbh - posB - h; }
-            c.Arrange(x, y, w, h);
+            c.ArrangeChild(x, y, w, h);
         }
+    }
+}
+
+// 增量布局的逐节点缓存（同 Taffy 的节点缓存思路）：每个节点记下上次真测量的输入（可用宽、钳制、
+// 固有尺寸模式、进入时的 measureWidth、换行提示、弹性换行主轴）与结果（首选尺寸、内容尺寸标记、
+// 宽度依赖），以及上次排版的入参与排后位置。
+// 可信帧（App.LayoutCacheTrusted：两次宿主布局之间布局纪元的增量全部归属到具体控件、没有绑定写入、
+// 环境不变）里，子树干净且输入相同的节点直接取回结果、整棵子树不进 Measure；排版入参尺寸相同、
+// 子树本帧没真测量过的节点只按位置差平移（ShiftTree）。脏标记沿父链上传，真测量只走脏路径。
+internal class LayoutCacheState {
+    public int serial;
+    public bool measureValid;
+    public int avail;
+    public bool clamp;
+    public bool intrinsic;
+    public int widthIn;
+    public int hintIn;
+    public int wrapIn;
+    public int prefW;
+    public int prefH;
+    public bool fillW;
+    public bool fillH;
+    public bool dep;
+    public int measMain;
+    public bool volatileReads;
+    public int touchPass;
+    public bool arrangeValid;
+    public int arrX;
+    public int arrY;
+    public int arrW;
+    public int arrH;
+    public int arrBx;
+    public int arrBy;
+    public int arrPrefW;
+    public int arrPrefH;
+}
+public partial class Control {
+    // 自身布局输入变了（真测量自己，子节点按各自缓存判断）。
+    internal bool layoutDirty;
+    // 整棵子树都要真测量：样式/类名改动会经继承与后代选择器影响子孙，事件目标控件内部状态未经跟踪。
+    internal bool layoutForceSubtree;
+    // 自己或某个后代脏：祖先据此不能取回缓存结果。
+    internal bool layoutSubtreeDirty;
+    internal LayoutCacheState layoutCache;
+    // 只有 Control/Element 本身：全部布局输入都经公开改动接口跟踪，没有自定义测量/同步逻辑。
+    internal virtual bool PlainLayoutNode() { return this.Kind() == "Control"; }
+    // 标脏并沿父链上传。subtree：整棵子树都不可取回缓存。
+    internal void MarkLayoutDirty(bool subtree) {
+        layoutDirty = true;
+        if (subtree) { layoutForceSubtree = true; }
+        layoutSubtreeDirty = true;
+        Control node = parent;
+        while (node != null && !node.layoutSubtreeDirty) {
+            node.layoutSubtreeDirty = true;
+            node = node.parent;
+        }
+    }
+    // 事件目标的未跟踪内部状态：向上找到最外层连续的非纯节点（Tabs 页头 → Tabs），整棵子树标脏。
+    internal static void MarkEventTargetDirty(Control target) {
+        if (target == null) { return; }
+        Control top = target;
+        if (!target.PlainLayoutNode()) {
+            Control node = target.parent;
+            while (node != null && node.parent != null && !node.PlainLayoutNode()) {
+                top = node;
+                node = node.parent;
+            }
+        }
+        top.MarkLayoutDirty(true);
+    }
+    // 未跟踪输入的轮询兜底（Binding 字段整体赋值不经任何回调）：控件覆写它，比较测量用到的绑定值
+    // 与上次轮询时是否不同；纯节点的输入全部经公开接口跟踪，不需要。
+    internal virtual bool LayoutInputsChanged() { return false; }
+    // 可信帧排版前的轮询：可见子树里的控件先跑 SyncBinding（把绑定/字段的变化经公开接口落到类名、
+    // 子控件文本——自动标脏），再问 LayoutInputsChanged。隐藏子树不进：重新显示时整棵重测。
+    internal void SweepLayoutInputs(App app) {
+        if (!visible) { return; }
+        StyleBox cs = computedStyle;
+        if (cs != null && (cs.display == 2 || cs.visible == 0)) { return; }
+        if (!this.PlainLayoutNode()) {
+            if ((this.extra != null || !this.UsesBaseSyncBinding()) && !syncingBinding) {
+                Control previous = app.styleCtx;
+                app.styleCtx = this;
+                syncingBinding = true;
+                try { this.SyncBinding(); }
+                finally { syncingBinding = false; app.styleCtx = previous; }
+            }
+            if (this.LayoutInputsChanged()) { this.MarkLayoutDirty(true); }
+        }
+        int count = childNodes.Count;
+        for (int i = 0; i < count; i = i + 1) {
+            Control c = childNodes[i];
+            if (c.parent == this) { c.SweepLayoutInputs(app); }
+        }
+    }
+    // 一次宿主布局跑完：清掉脏路径上的标记；本次没真测量过的脏节点作废缓存（下次真测量）。
+    internal void ClearLayoutDirty(int pass) {
+        if (!layoutSubtreeDirty && !layoutDirty) { return; }
+        bool force = layoutForceSubtree;
+        layoutDirty = false;
+        layoutForceSubtree = false;
+        layoutSubtreeDirty = false;
+        LayoutCacheState lc = layoutCache;
+        if (lc != null && lc.touchPass != pass) {
+            lc.measureValid = false;
+            lc.arrangeValid = false;
+        }
+        int count = childNodes.Count;
+        for (int i = 0; i < count; i = i + 1) {
+            Control c = childNodes[i];
+            if (force) { c.InvalidateLayoutCacheTree(pass); }
+            else { c.ClearLayoutDirty(pass); }
+        }
+    }
+    private void InvalidateLayoutCacheTree(int pass) {
+        layoutDirty = false;
+        layoutForceSubtree = false;
+        layoutSubtreeDirty = false;
+        LayoutCacheState lc = layoutCache;
+        if (lc != null && lc.touchPass != pass) {
+            lc.measureValid = false;
+            lc.arrangeValid = false;
+        }
+        int count = childNodes.Count;
+        for (int i = 0; i < count; i = i + 1) { childNodes[i].InvalidateLayoutCacheTree(pass); }
+    }
+    private bool InForcedSubtree() {
+        Control node = this;
+        while (node != null) {
+            if (node.layoutForceSubtree) { return true; }
+            if (!node.layoutSubtreeDirty) { return false; }
+            node = node.parent;
+        }
+        return false;
+    }
+    private bool TryMeasureMemo(App app, int available, bool clamp, bool intrinsic) {
+        LayoutCacheState lc = layoutCache;
+        if (lc == null || !lc.measureValid || lc.volatileReads || lc.serial != app.layoutCacheSerial) { return false; }
+        if (layoutSubtreeDirty || layoutDirty) { return false; }
+        if (lc.avail != available || lc.clamp != clamp || lc.intrinsic != intrinsic || lc.widthIn != measureWidth) { return false; }
+        ControlExtra ex = this.extra;
+        int hint = ex != null ? ex.hintWrapW : 0;
+        int wrap = ex != null ? ex.flexWrapMain : 0;
+        if (lc.hintIn != hint || lc.wrapIn != wrap) { return false; }
+        if (ex != null && ex.hostFloats != null) { return false; }
+        if (parent != null && parent.InForcedSubtree()) { return false; }
+        prefW = lc.prefW;
+        prefH = lc.prefH;
+        fillW = lc.fillW;
+        fillH = lc.fillH;
+        measureDependsOnWidth = lc.dep;
+        if (ex != null) { ex.flexMeasMain = lc.measMain; }
+        app.layoutCacheMeasureHits = app.layoutCacheMeasureHits + 1;
+        return true;
+    }
+    private void RecordMeasureMemo(App app, int available, bool clamp, bool intrinsic, int widthIn,
+                                   int hintIn, int wrapIn, bool volatileReads) {
+        LayoutCacheState lc = layoutCache;
+        if (lc == null) { lc = new LayoutCacheState(); layoutCache = lc; }
+        int pass = app.layoutPassSerial;
+        lc.serial = app.layoutCacheSerial;
+        lc.measureValid = true;
+        lc.avail = available;
+        lc.clamp = clamp;
+        lc.intrinsic = intrinsic;
+        lc.widthIn = widthIn;
+        lc.hintIn = hintIn;
+        lc.wrapIn = wrapIn;
+        lc.prefW = prefW;
+        lc.prefH = prefH;
+        lc.fillW = fillW;
+        lc.fillH = fillH;
+        lc.dep = measureDependsOnWidth;
+        ControlExtra ex = this.extra;
+        lc.measMain = ex != null ? ex.flexMeasMain : 0;
+        lc.volatileReads = volatileReads;
+        Control node = this;
+        while (node != null) {
+            LayoutCacheState nc = node.layoutCache;
+            if (nc != null) {
+                if (nc.touchPass == pass && node != this) { break; }
+                nc.touchPass = pass;
+            }
+            node = node.parent;
+        }
+    }
+    // 布局容器排子节点统一走这里：子树本帧没真测量、排版入参尺寸与首选尺寸都没变时只平移。
+    internal void ArrangeChild(int x, int y, int w, int h) {
+        App host = this.app;
+        if (host != null && host.layoutCacheActive && this.TryArrangeMemo(host, x, y, w, h)) { return; }
+        this.Arrange(x, y, w, h);
+        if (host != null && host.layoutCacheRecording) { this.RecordArrangeMemo(host, x, y, w, h); }
+    }
+    private bool TryArrangeMemo(App app, int x, int y, int w, int h) {
+        LayoutCacheState lc = layoutCache;
+        if (lc == null || !lc.arrangeValid || lc.serial != app.layoutCacheSerial) { return false; }
+        if (lc.touchPass == app.layoutPassSerial || layoutSubtreeDirty || layoutDirty) { return false; }
+        if (lc.arrW != w || lc.arrH != h || lc.arrPrefW != prefW || lc.arrPrefH != prefH) { return false; }
+        ControlExtra ex = this.extra;
+        if (ex != null && ex.hostFloats != null) { return false; }
+        int dx = lc.arrBx + (x - lc.arrX) - bx;
+        int dy = lc.arrBy + (y - lc.arrY) - by;
+        if (dx != 0 || dy != 0) { this.ShiftTree(dx, dy); }
+        lc.arrX = x;
+        lc.arrY = y;
+        lc.arrBx = bx;
+        lc.arrBy = by;
+        app.layoutCacheArrangeHits = app.layoutCacheArrangeHits + 1;
+        return true;
+    }
+    private void RecordArrangeMemo(App app, int x, int y, int w, int h) {
+        LayoutCacheState lc = layoutCache;
+        if (lc == null || lc.serial != app.layoutCacheSerial) { return; }
+        lc.arrangeValid = true;
+        lc.arrX = x;
+        lc.arrY = y;
+        lc.arrW = w;
+        lc.arrH = h;
+        lc.arrBx = bx;
+        lc.arrBy = by;
+        lc.arrPrefW = prefW;
+        lc.arrPrefH = prefH;
     }
 }
