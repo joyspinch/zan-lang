@@ -119,4 +119,231 @@ public partial class MirCodegen {
         if (retain) { this.arcRetainFastFn = fn; } else { this.arcReleaseFastFn = fn; }
         return fn;
     }
+
+    // ---- Heap strings ("ZANS" header, CoreStr.StrRetain/StrRelease) ----
+    // A string pointer may also be a foreign char* (extern string return): only an 8-aligned
+    // pointer whose 16 header bytes lie on the same page is probed, as the runtime's HdrOk does;
+    // anything else goes to the runtime. Compact literals (header bit 63) are left alone, heap
+    // strings with RC in [1, sat) / [2, sat) take one atomic RMW, the rest (immortal, freed,
+    // arrays reached as strings, final releases) the runtime. A decrement that races to 0
+    // finishes in zan_str_release_last.
+    private const ulong StrTagU32 = 0x5A414E53UL;
+    private nint strRetainFastFn;
+    private nint strReleaseFastFn;
+
+    private void EmitStrRetainFast(nint ptr) {
+        nint[] args = new nint[1];
+        args[0] = ptr;
+        nint fn = this.GetStrFastFn(true);
+        this.builder.BuildCall2(this.arcFastTy, fn, args, "");
+    }
+
+    private void EmitStrReleaseFast(nint ptr) {
+        nint[] args = new nint[1];
+        args[0] = ptr;
+        nint fn = this.GetStrFastFn(false);
+        this.builder.BuildCall2(this.arcFastTy, fn, args, "");
+    }
+
+    private nint GetStrFastFn(bool retain) {
+        nint have = retain ? this.strRetainFastFn : this.strReleaseFastFn;
+        if (have != 0) { return have; }
+        nint ptrTy = this.ctx.PtrType();
+        nint i8Ty = this.ctx.Int8Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint slowTy = 0;
+        nint slowFn = retain ? this.rt.GetStrRetain(out slowTy) : this.rt.GetStrRelease(out slowTy);
+
+        nint[] parms = new nint[1];
+        parms[0] = ptrTy;
+        this.arcFastTy = this.ctx.FunctionType(this.ctx.VoidType(), parms, false);
+        nint fn = this.mod.AddFunction(retain ? "zan_str_retain_fast" : "zan_str_release_fast", this.arcFastTy);
+        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.mod.AddFunctionAttr(fn, "nounwind");
+        this.mod.AddFunctionAttr(fn, "noinline");
+
+        nint savedBb = this.builder.GetInsertBlock();
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint chkBb = this.mod.AppendBasicBlock(fn, "chk");
+        nint litBb = this.mod.AppendBasicBlock(fn, "lit");
+        nint fastBb = this.mod.AppendBasicBlock(fn, "fast");
+        nint slowBb = this.mod.AppendBasicBlock(fn, "slow");
+        nint doneBb = this.mod.AppendBasicBlock(fn, "done");
+
+        this.builder.PositionAtEnd(entryBb);
+        nint p = this.mod.GetParam(fn, 0U);
+        nint addr = this.builder.BuildPtrToInt(p, i64Ty, "addr");
+        // null: addr & 4095 == 0 < 16, so it fails the probe test; route it to done explicitly.
+        nint nn = this.builder.BuildICmp(LlvmIntPredicate.Ne, addr, this.ctx.ConstInt(i64Ty, 0UL, false), "nn");
+        nint al = this.builder.BuildAnd(addr, this.ctx.ConstInt(i64Ty, 7UL, false), "al");
+        nint aligned = this.builder.BuildICmp(LlvmIntPredicate.Eq, al, this.ctx.ConstInt(i64Ty, 0UL, false), "aligned");
+        nint pg = this.builder.BuildAnd(addr, this.ctx.ConstInt(i64Ty, 4095UL, false), "pg");
+        nint samePg = this.builder.BuildICmp(LlvmIntPredicate.Uge, pg, this.ctx.ConstInt(i64Ty, 16UL, false), "samepg");
+        nint probe = this.builder.BuildAnd(aligned, samePg, "probe");
+        nint probeBb = this.mod.AppendBasicBlock(fn, "probe");
+        this.builder.BuildCondBr(nn, probeBb, doneBb);
+        this.builder.PositionAtEnd(probeBb);
+        this.builder.BuildCondBr(probe, chkBb, slowBb);
+
+        this.builder.PositionAtEnd(chkBb);
+        nint[] hIdx = new nint[1];
+        hIdx[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)(-8L)), true);
+        nint hdrP = this.builder.BuildInBoundsGep2(i8Ty, p, hIdx, "hdrp");
+        nint hdr = this.builder.BuildLoad2(i64Ty, hdrP, "hdr");
+        this.builder.SetOrdering(hdr, LlvmAtomicOrdering.Monotonic);
+        this.builder.SetAlignment(hdr, 8U);
+        nint tag = this.builder.BuildLShr(hdr, this.ctx.ConstInt(i64Ty, 32UL, false), "tag");
+        nint isStr = this.builder.BuildICmp(LlvmIntPredicate.Eq, tag, this.ctx.ConstInt(i64Ty, StrTagU32, false), "isstr");
+        nint rc = this.builder.BuildTrunc(hdr, i32Ty, "rc");
+        ulong lo = retain ? 1UL : 2UL;
+        nint rcOff = this.builder.BuildSub(rc, this.ctx.ConstInt(i32Ty, lo, false), "rcoff");
+        nint rcOk = this.builder.BuildICmp(LlvmIntPredicate.Ult, rcOff, this.ctx.ConstInt(i32Ty, ArcRcSaturate - lo, false), "rcok");
+        nint ok = this.builder.BuildAnd(isStr, rcOk, "ok");
+        this.builder.BuildCondBr(ok, fastBb, litBb);
+
+        this.builder.PositionAtEnd(litBb);
+        nint isLit = this.builder.BuildICmp(LlvmIntPredicate.Slt, hdr, this.ctx.ConstInt(i64Ty, 0UL, false), "islit");
+        this.builder.BuildCondBr(isLit, doneBb, slowBb);
+
+        this.builder.PositionAtEnd(fastBb);
+        nint one = this.ctx.ConstInt(i32Ty, 1UL, false);
+        if (retain) {
+            this.builder.BuildAtomicRmw(LlvmAtomicRmwBinOp.Add, hdrP, one, LlvmAtomicOrdering.Monotonic, false);
+            this.builder.BuildBr(doneBb);
+        } else {
+            nint old = this.builder.BuildAtomicRmw(LlvmAtomicRmwBinOp.Sub, hdrP, one, LlvmAtomicOrdering.Release, false);
+            nint last = this.builder.BuildICmp(LlvmIntPredicate.Eq, old, one, "last");
+            nint lastBb = this.mod.AppendBasicBlock(fn, "last");
+            this.builder.BuildCondBr(last, lastBb, doneBb);
+            this.builder.PositionAtEnd(lastBb);
+            nint lastTy = 0;
+            nint lastFn = this.rt.GetStrReleaseLast(out lastTy);
+            nint[] la = new nint[1];
+            la[0] = p;
+            this.builder.BuildCall2(lastTy, lastFn, la, "");
+            this.builder.BuildBr(doneBb);
+        }
+
+        this.builder.PositionAtEnd(slowBb);
+        nint[] sa = new nint[1];
+        sa[0] = p;
+        this.builder.BuildCall2(slowTy, slowFn, sa, "");
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(doneBb);
+        this.builder.BuildRetVoid();
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+
+        if (retain) { this.strRetainFastFn = fn; } else { this.strReleaseFastFn = fn; }
+        return fn;
+    }
+
+    // Arrays: a plain i64 RC at [arr-32] (< 0 immortal/static, 0 freed). RC >= 1 retains and
+    // RC >= 2 releases take one atomic RMW; immortal arrays return at once; everything else
+    // (null-adjacent freed blocks under --arc-guard, final releases) goes to the runtime, so
+    // leak tracking and the guard still see every last release. A decrement that races to 0
+    // finishes in zan_arr_release_last with the same element release function.
+    private nint arrRetainFastFn;
+    private nint arrReleaseFastFn;
+    private nint arrRetainFastTy;
+    private nint arrReleaseFastTy;
+
+    private void EmitArrRetainFast(nint ptr) {
+        nint[] args = new nint[1];
+        args[0] = ptr;
+        nint fn = this.GetArrFastFn(true); // sets arrRetainFastTy on first use
+        this.builder.BuildCall2(this.arrRetainFastTy, fn, args, "");
+    }
+
+    private void EmitArrReleaseFast(nint ptr, nint elemRelFn) {
+        nint[] args = new nint[2];
+        args[0] = ptr;
+        args[1] = elemRelFn != 0 ? elemRelFn : this.ctx.ConstPointerNull(this.ctx.PtrType());
+        nint fn = this.GetArrFastFn(false); // sets arrReleaseFastTy on first use
+        this.builder.BuildCall2(this.arrReleaseFastTy, fn, args, "");
+    }
+
+    private nint GetArrFastFn(bool retain) {
+        nint have = retain ? this.arrRetainFastFn : this.arrReleaseFastFn;
+        if (have != 0) { return have; }
+        nint ptrTy = this.ctx.PtrType();
+        nint i8Ty = this.ctx.Int8Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint slowTy = 0;
+        nint slowFn = retain ? this.rt.GetArrRetain(out slowTy) : this.rt.GetArrRelease(out slowTy);
+
+        nint[] parms = new nint[retain ? 1 : 2];
+        parms[0] = ptrTy;
+        if (!retain) { parms[1] = ptrTy; }
+        nint fnTy = this.ctx.FunctionType(this.ctx.VoidType(), parms, false);
+        if (retain) { this.arrRetainFastTy = fnTy; } else { this.arrReleaseFastTy = fnTy; }
+        nint fn = this.mod.AddFunction(retain ? "zan_arr_retain_fast" : "zan_arr_release_fast", fnTy);
+        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.mod.AddFunctionAttr(fn, "nounwind");
+        this.mod.AddFunctionAttr(fn, "noinline");
+
+        nint savedBb = this.builder.GetInsertBlock();
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint chkBb = this.mod.AppendBasicBlock(fn, "chk");
+        nint notFastBb = this.mod.AppendBasicBlock(fn, "notfast");
+        nint fastBb = this.mod.AppendBasicBlock(fn, "fast");
+        nint slowBb = this.mod.AppendBasicBlock(fn, "slow");
+        nint doneBb = this.mod.AppendBasicBlock(fn, "done");
+
+        this.builder.PositionAtEnd(entryBb);
+        nint p = this.mod.GetParam(fn, 0U);
+        nint elemFn = retain ? 0 : this.mod.GetParam(fn, 1U);
+        nint nn = this.builder.BuildICmp(LlvmIntPredicate.Ne, p, this.ctx.ConstPointerNull(ptrTy), "nn");
+        this.builder.BuildCondBr(nn, chkBb, doneBb);
+
+        this.builder.PositionAtEnd(chkBb);
+        nint[] rIdx = new nint[1];
+        rIdx[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)(-32L)), true);
+        nint rcP = this.builder.BuildInBoundsGep2(i8Ty, p, rIdx, "rcp");
+        nint rc = this.builder.BuildLoad2(i64Ty, rcP, "rc");
+        this.builder.SetOrdering(rc, LlvmAtomicOrdering.Monotonic);
+        this.builder.SetAlignment(rc, 8U);
+        ulong lo = retain ? 0UL : 1UL;
+        nint ok = this.builder.BuildICmp(LlvmIntPredicate.Sgt, rc, this.ctx.ConstInt(i64Ty, lo, false), "ok");
+        this.builder.BuildCondBr(ok, fastBb, notFastBb);
+
+        this.builder.PositionAtEnd(notFastBb);
+        nint imm = this.builder.BuildICmp(LlvmIntPredicate.Slt, rc, this.ctx.ConstInt(i64Ty, 0UL, false), "imm");
+        this.builder.BuildCondBr(imm, doneBb, slowBb);
+
+        this.builder.PositionAtEnd(fastBb);
+        nint one = this.ctx.ConstInt(i64Ty, 1UL, false);
+        if (retain) {
+            this.builder.BuildAtomicRmw(LlvmAtomicRmwBinOp.Add, rcP, one, LlvmAtomicOrdering.Monotonic, false);
+            this.builder.BuildBr(doneBb);
+        } else {
+            nint old = this.builder.BuildAtomicRmw(LlvmAtomicRmwBinOp.Sub, rcP, one, LlvmAtomicOrdering.Release, false);
+            nint last = this.builder.BuildICmp(LlvmIntPredicate.Eq, old, one, "last");
+            nint lastBb = this.mod.AppendBasicBlock(fn, "last");
+            this.builder.BuildCondBr(last, lastBb, doneBb);
+            this.builder.PositionAtEnd(lastBb);
+            nint lastTy = 0;
+            nint lastFn = this.rt.GetArrReleaseLast(out lastTy);
+            nint[] la = new nint[2];
+            la[0] = p;
+            la[1] = elemFn;
+            this.builder.BuildCall2(lastTy, lastFn, la, "");
+            this.builder.BuildBr(doneBb);
+        }
+
+        this.builder.PositionAtEnd(slowBb);
+        nint[] sa = new nint[retain ? 1 : 2];
+        sa[0] = p;
+        if (!retain) { sa[1] = elemFn; }
+        this.builder.BuildCall2(slowTy, slowFn, sa, "");
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(doneBb);
+        this.builder.BuildRetVoid();
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+
+        if (retain) { this.arrRetainFastFn = fn; } else { this.arrReleaseFastFn = fn; }
+        return fn;
+    }
 }

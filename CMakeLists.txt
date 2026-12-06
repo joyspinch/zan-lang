@@ -4532,6 +4532,17 @@ add_test(NAME case_atomic_release_free
     -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
 set_tests_properties(case_atomic_release_free PROPERTIES TIMEOUT 600
   LABELS "full;standard")
+add_test(NAME case_string_array_rc_fast
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/string_array_rc_fast.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/string_array_rc_fast.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/string_array_rc_fast${_exe_ext}
+    "-DEXTRA_FLAGS=-O1;--check-leaks;--arc-guard"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_string_array_rc_fast PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
 add_test(NAME case_selfhost_parity_r14
   COMMAND ${CMAKE_COMMAND}
     -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}

@@ -7,18 +7,26 @@ namespace System.Threading;
 // 为每个线程独立保存一份类型为 T 的值副本，
 // 支持通过工厂委托（valueFactory）实现懒加载初始化，
 // 提供零全局争用的线程级安全缓存与状态隔离。
+//
+// 快路径：每个线程首次使用时从全局计数领一个小编号（[ThreadStatic] int），每个实例按编号
+// 持有一张定长槽表；某线程的槽只被该线程自己读写，所以命中时无锁、无字典查找。字典仍是
+// 唯一事实来源（Values / IsValueCreated / Dispose），超出槽表的线程走原来的加锁路径。
 public class ThreadLocal<T> : IDisposable {
     private Func<T> valueFactory;
     private Dict<long, T> values;
     private T defaultVal;
     private bool initialized;
     private bool disposed;
+    private T[] slots;
+    private bool[] filled;
 
     public ThreadLocal() {
         this.valueFactory = null;
         this.values = new Dict<long, T>();
         this.initialized = true;
         this.disposed = false;
+        this.slots = new T[ThreadLocalSlot.Capacity];
+        this.filled = new bool[ThreadLocalSlot.Capacity];
     }
 
     public ThreadLocal(Func<T> valueFactory) {
@@ -26,6 +34,8 @@ public class ThreadLocal<T> : IDisposable {
         this.values = new Dict<long, T>();
         this.initialized = true;
         this.disposed = false;
+        this.slots = new T[ThreadLocalSlot.Capacity];
+        this.filled = new bool[ThreadLocalSlot.Capacity];
     }
 
     public static long CurrentThreadId() {
@@ -36,34 +46,52 @@ public class ThreadLocal<T> : IDisposable {
         return tid;
     }
 
-    // 获取或设置当前线程的值。锁内读写：valueFactory 回调也在锁内发生。
+    // 获取或设置当前线程的值。慢路径在锁内读写：valueFactory 回调也在锁内发生。
     public T Value {
         get {
-            long tid = CurrentThreadId();
-            lock (this) {
-                if (this.disposed || this.values == null) {
-                    throw new ObjectDisposedException("ThreadLocal");
-                }
-                T val;
-                if (this.values.TryGetValue(tid, out val)) {
-                    return val;
-                }
-                if (this.valueFactory != null) {
-                    val = this.valueFactory();
-                    this.values[tid] = val;
-                    return val;
-                }
-                return this.defaultVal;
+            int slot = ThreadLocalSlot.Current();
+            if (slot > 0 && !this.disposed && this.filled[slot]) {
+                return this.slots[slot];
             }
+            return this.GetSlow(slot);
         }
         set {
             long tid = CurrentThreadId();
+            int slot = ThreadLocalSlot.Current();
             lock (this) {
                 if (this.disposed || this.values == null) {
                     throw new ObjectDisposedException("ThreadLocal");
                 }
                 this.values[tid] = value;
+                if (slot > 0) {
+                    this.slots[slot] = value;
+                    this.filled[slot] = true;
+                }
             }
+        }
+    }
+
+    // 锁与异常清理留在快路径之外：内联进调用方会让每次命中都背上保存寄存器与 EH 缓存的开销。
+    [NoInline]
+    private T GetSlow(int slot) {
+        long tid = CurrentThreadId();
+        lock (this) {
+            if (this.disposed || this.values == null) {
+                throw new ObjectDisposedException("ThreadLocal");
+            }
+            T val;
+            if (!this.values.TryGetValue(tid, out val)) {
+                if (this.valueFactory == null) {
+                    return this.defaultVal;
+                }
+                val = this.valueFactory();
+                this.values[tid] = val;
+            }
+            if (slot > 0) {
+                this.slots[slot] = val;
+                this.filled[slot] = true;
+            }
+            return val;
         }
     }
 
@@ -97,8 +125,29 @@ public class ThreadLocal<T> : IDisposable {
                 this.values.Clear();
                 this.values = null;
             }
+            // 槽表不在这里清：其他线程可能正读自己的槽（读后再 retain），清空会与之竞争。
+            // 快路径先查 disposed；槽里的值随实例释放一起释放。
             this.valueFactory = null;
             this.initialized = false;
         }
+    }
+}
+
+// 线程槽编号：每个线程第一次用到 ThreadLocal 时领取 1..Capacity-1，用尽后的线程得 -1
+// （只走字典路径）。编号随线程终身不变、不回收。
+internal static class ThreadLocalSlot {
+    public const int Capacity = 128;
+    private static int s_next = 0;
+
+    [ThreadStatic]
+    private static int t_slot;
+
+    public static int Current() {
+        int s = ThreadLocalSlot.t_slot;
+        if (s != 0) { return s; }
+        int n = Atomic.FetchAdd(ref ThreadLocalSlot.s_next, 1, MemoryOrder.Relaxed) + 1;
+        s = n < ThreadLocalSlot.Capacity ? n : -1;
+        ThreadLocalSlot.t_slot = s;
+        return s;
     }
 }

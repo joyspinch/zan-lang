@@ -140,6 +140,22 @@ public static class CoreStr {
         }
     }
 
+    // zanc2's inline release fast path (MirCodegen.ArcFast) decremented a heap string from a
+    // header it read as RC >= 2, but a concurrent release won the race: this was the last one.
+    [Export("zan_str_release_last")]
+    [NoAlloc]
+    public static void StrReleaseLast(nint s) {
+        Atomic.Fence(MemoryOrder.Acquire);
+        if (CoreArc.IsLeakCheckEnabled()) {
+            CoreArc.TrackFree(s);
+        }
+        if (CoreArc.IsArcGuardEnabled()) {
+            Atomic.StoreAt<uint>(s + (nint)CoreAbi.RcOff, 0U, MemoryOrder.Release);
+            return;
+        }
+        CoreMem.FreeRaw(s - (nint)CoreAbi.StrVbase);
+    }
+
     // ---- Length, Concat, Comparison, Slice, Search ----
 
     [Export("zan_str_len")]
@@ -247,6 +263,74 @@ public static class CoreStr {
             }
         }
         return -1L;
+    }
+
+    // First index of byte c at or after start, before the first NUL; -1 if absent. One pass
+    // (the prelude's IndexOf(char) used to strlen first, then loop with bounds checks).
+    [Export("zan_str_index_char")]
+    [NoAlloc]
+    public static long StrIndexChar(nint s, long c, long start) {
+        if (s == (nint)0 || c <= 0L || c > 255L) return -1L;
+        if (start < 0L) start = 0L;
+        // never step past the terminator: start may exceed the C length
+        for (long i = 0L; i < start; i++) {
+            if (NativeMemory.At<byte>(s, i) == (byte)0) return -1L;
+        }
+        byte b = (byte)c;
+        for (long i = start; ; i++) {
+            byte x = NativeMemory.At<byte>(s, i);
+            if (x == b) return i;
+            if (x == (byte)0) return -1L;
+        }
+    }
+
+    // C-string prefix test without measuring either side first; null prefix is false.
+    [Export("zan_str_starts_with")]
+    [NoAlloc]
+    public static long StrStartsWith(nint s, nint prefix) {
+        if (prefix == (nint)0) return 0L;
+        if (s == (nint)0) return NativeMemory.At<byte>(prefix, 0L) == (byte)0 ? 1L : 0L;
+        for (long i = 0L; ; i++) {
+            byte p = NativeMemory.At<byte>(prefix, i);
+            if (p == (byte)0) return 1L;
+            if (NativeMemory.At<byte>(s, i) != p) return 0L;
+        }
+    }
+
+    // Replaces every non-overlapping occurrence of needle (non-empty) in the C-string view of s
+    // with rep, in one allocation; returns 0 when needle does not occur (caller keeps its own
+    // no-match result).
+    [Export("zan_str_replace")]
+    [NoAlloc]
+    public static nint StrReplace(nint s, nint needle, nint rep) {
+        if (s == (nint)0 || needle == (nint)0) return (nint)0;
+        long hlen = (long)CoreCrt.CStrlen(s);
+        long nlen = (long)CoreCrt.CStrlen(needle);
+        long rlen = rep == (nint)0 ? 0L : (long)CoreCrt.CStrlen(rep);
+        if (nlen == 0L) return (nint)0;
+        long count = 0L;
+        long pos = StrIndexOf(s, needle, 0L);
+        if (pos < 0L) return (nint)0;
+        while (pos >= 0L) {
+            count++;
+            pos = StrIndexOf(s, needle, pos + nlen);
+        }
+        long outLen = hlen + count * (rlen - nlen);
+        nint r = AllocHeapString(outLen);
+        long src = 0L;
+        long dst = 0L;
+        pos = StrIndexOf(s, needle, 0L);
+        while (pos >= 0L) {
+            long keep = pos - src;
+            if (keep > 0L) CoreCrt.CMemcpy(r + (nint)dst, s + (nint)src, (ulong)keep);
+            dst += keep;
+            if (rlen > 0L) CoreCrt.CMemcpy(r + (nint)dst, rep, (ulong)rlen);
+            dst += rlen;
+            src = pos + nlen;
+            pos = StrIndexOf(s, needle, src);
+        }
+        if (hlen > src) CoreCrt.CMemcpy(r + (nint)dst, s + (nint)src, (ulong)(hlen - src));
+        return r;
     }
 
     // ---- Primitive-to-String Conversions ----

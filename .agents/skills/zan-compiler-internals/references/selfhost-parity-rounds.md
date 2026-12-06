@@ -1174,3 +1174,14 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
 - **顺带发现（未修，另立任务）**：zanc2 接受 `Atomic.Exchange(ref 引用字段, n)` 并漏掉新值的 retain（`--arc-guard` 报重复释放），Stage0 在类型检查报 E2040 只允许整数类目标。测试里没有用引用原子。
 - **效果**：threads 0.36→0.034s（C 0.033、Rust 0.037、Go 0.045），其余无回退。
 - `case_atomic_release_free`（`-O1 --check-leaks --arc-guard`）守住：AtomicInt 各操作返回值；4 线程经静态字段 Add 与字段 FetchAdd 计数精确；线程内持有的对象析构计数平衡。
+
+## 第 27 轮：字符串与 JSON——串/数组 RC 内联快路、串运行时操作、ThreadLocal 槽表（2026-12-06）
+
+- **串 retain/release 快路（strops 1.64→1.09s，放大版）**：第 25 轮的对象快路对 "ZANS" 头一律落运行时。新增 `zan_str_retain_fast/zan_str_release_fast`（同样主流水线不内联、ClosureInliner 晚内联）：判空 + 8 对齐且 16 字节头同页（与运行时 HdrOk 一致，原始 C 缓冲照旧落运行时）+ relaxed 读头，标签 == "ZANS" 且 rc ∈ [1,饱和)（release 为 [2,饱和)）走一次 RMW；字面量（头 bit63）直接跳过；竞争到 0 交新导出 `zan_str_release_last`。
+- **数组快路**：数组 RC 是 [arr-32] 的独立 i64（<0 永生/静态，0 已释放），`zan_arr_retain_fast/zan_arr_release_fast(arr, elemRelFn)`：rc ≥1 / ≥2 一次 RMW，<0 直接返回，其余（0 给 `--arc-guard`、最终释放给泄漏跟踪与元素释放）落运行时；竞争到 0 交 `zan_arr_release_last(arr, fn)`（`ArrRelease` 尾部拆出来的同一函数）。类析构/字段槽的串、对象、数组 retain/release 也改走快路（析构函数里原先全是出行调用）。
+- **串运行时操作**：前奏 `IndexOf(char,int)`/`StartsWith`/`Replace` 原先先 strlen 再逐字节带越界检查；改为运行时导出 `zan_str_index_char`（一遍扫、起点超过 NUL 不越界）、`zan_str_starts_with`、`zan_str_replace`（先数匹配次数，一次分配一次拷贝，无匹配返回 0 由前奏保留原结果）。
+- **ThreadLocal（JSON 最大热点）**：`JsonDoc.GetScratch` → `ThreadLocal.Value` 每次 `lock` + `Dict<long,T>` 查找，放大版 json 采样 13%。**`[ThreadStatic]` 只允许非托管值类型**（Stage0 E3099；zanc2 缺这条检查，照收引用字段，线程退出不释放、`--check-leaks` 报泄漏）——别用引用型 ThreadStatic 当缓存。改为 .NET 式：`ThreadLocalSlot.Current()` 用 `[ThreadStatic] int` 给每个线程发 1..127 的编号（用尽得 -1 走字典），每个实例构造时分配定长 `T[] slots`/`bool[] filled`；某槽只被本线程读写，命中无锁；字典仍是 Values/IsValueCreated 的事实来源。Dispose 不清槽表（别的线程可能正在读自己的槽再 retain，清空会竞争），快路先查 disposed。慢路 `[NoInline]`，否则锁与 EH 清理内联进调用方。
+- **按文档取一次，不按键取**：即便 ThreadLocal 快路只要 ~3.7ns（紧循环），真实解析里每键一次 `GetScratch` 仍比 TLS 方案慢 ~17ns/键——两次 `_tlv_get_addr` 桩在分配密集循环里代价远高于微基准。`FromDoc` 改为入口取一次 `keyPool` 沿递归传下（公开 `FromDoc(doc,at)`/`InternKey(doc,s,l)` 签名不变），解析 573→409ms；键比较改为一次 `NativeMemory.Compare`（memcmp，`string.Length` 是字节长度）。`WriteToAt` 合并相邻字面量 Append、单字符用 `Append(char)`。
+- **剖面工具的坑**：`sample` 的"top of stack"在尾调用/无帧叶函数处会把时间记到别的符号（InternKey 一度显示 20%，直接计时只占 ~50ms）。判断要靠同一编译器下 A/B 两个构建（只改一处）+ 分阶段 Stopwatch 计时，而不是单看采样。原子 RC 本身不贵：本机无争用 retain+release 一对 1.5ns（普通加减 0.5ns）。
+- **结果**（对最快原生，out5→out6）：strops 3.49→2.29、json 2.82→2.07（放大版 1.88→1.37s），其余持平。JSON 剩余差距是结构性的：每个对象约 10 次堆分配（值、两个 List 及其底层数组、子值、串），Rust 版约 5 次。
+- `case_string_array_rc_fast`（`-O1 --check-leaks --arc-guard`）守住：IndexOf(char,start) 起点越界/多字节、StartsWith 空/超长前缀、Replace 无匹配/删除/重叠/多字节；静态永生数组进字段、共享数组最后一次释放、字符串数组元素释放、4 线程共享数组与串。`json_key_intern_scratch`（conformance）守住：同哈希槽不同键、转义键、非 ASCII 键、4 线程各自 scratch 解析、ParseScoped 内嵌 Parse。

@@ -100,9 +100,9 @@ public partial class JsonValue {
             return;
         }
         if (kind == 3) {
-            sb.Append("\"");
+            sb.Append('"');
             if (strVal != null) { Encoding.JsonEscapeTo(sb, strVal); }
-            sb.Append("\"");
+            sb.Append('"');
             return;
         }
         if (kind == 4) {
@@ -130,12 +130,11 @@ public partial class JsonValue {
             return;
         }
         if (kind == 5) {
-            sb.Append("{");
+            sb.Append('{');
             if (keys != null && vals != null) {
                 int cnt = keys.Count < vals.Count ? keys.Count : vals.Count;
                 for (int i = 0; i < cnt; i = i + 1) {
-                    if (i > 0) { sb.Append(","); }
-                    sb.Append("\"");
+                    sb.Append(i > 0 ? ",\"" : "\"");
                     string k = keys[i] != null ? keys[i] : "";
                     if (JsonValue.IsSafeAsciiKey(k)) {
                         sb.Append(k);
@@ -148,7 +147,7 @@ public partial class JsonValue {
                     else { val.WriteToAt(sb, depth + 1); }
                 }
             }
-            sb.Append("}");
+            sb.Append('}');
             return;
         }
     }
@@ -584,6 +583,12 @@ public partial class JsonValue {
 
     // 从线程局部复用池中快速按原位字节去重键名，避免重复 Substring 产生的堆分配与 ARC 追踪。
     public static string InternKey(JsonDoc doc, int keyStart, int keyLen) {
+        return JsonValue.InternKey(doc, keyStart, keyLen, doc != null && keyStart >= 0 ? JsonDoc.GetScratch().keyPool : null);
+    }
+
+    // Same as InternKey with the thread's key pool already in hand (FromDoc fetches it once per
+    // document instead of once per key).
+    private static string InternKey(JsonDoc doc, int keyStart, int keyLen, string[] pool) {
         if (doc == null) { return ""; }
         if (keyStart < 0) {
             if (doc.escPool == null || keyLen < 0 || keyLen >= doc.escPool.Count) { return ""; }
@@ -592,24 +597,17 @@ public partial class JsonValue {
         if (keyLen <= 0 || doc.src == null || keyStart > doc.src.Length || keyLen > doc.src.Length - keyStart) {
             return "";
         }
-        JsonScratch sc = JsonDoc.GetScratch();
-        string[] pool = sc.keyPool;
-        if (pool != null && doc.buf != null && keyStart <= doc.buf.Length && keyLen <= doc.buf.Length - keyStart) {
-            int first = doc.buf[keyStart] & 255;
-            int last = doc.buf[keyStart + keyLen - 1] & 255;
+        byte[] buf = doc.buf;
+        if (pool != null && buf != null && keyStart <= buf.Length && keyLen <= buf.Length - keyStart) {
+            int first = buf[keyStart] & 255;
+            int last = buf[keyStart + keyLen - 1] & 255;
             int h = (keyLen * 33 + first * 17 + last) & 255;
             string cached = pool[h];
-            if (cached != null && cached.Length == keyLen) {
-                bool match = true;
-                for (int i = 0; i < keyLen; i = i + 1) {
-                    if ((doc.buf[keyStart + i] & 255) != (cached[i] & 255)) {
-                        match = false;
-                        break;
-                    }
-                }
-                if (match) {
-                    return cached;
-                }
+            // Byte-exact compare in one memcmp (keys are short; a per-char loop re-probed both
+            // headers on every byte).
+            if (cached != null && cached.Length == keyLen &&
+                NativeMemory.Compare((nint)cached, (nint)buf + (nint)keyStart, keyLen) == 0) {
+                return cached;
             }
             string s = doc.src.Substring(keyStart, keyLen);
             pool[h] = s;
@@ -642,6 +640,11 @@ public partial class JsonValue {
     // 从 JsonDoc 指定槽位快速物化为 JsonValue DOM 节点（预知容量、零重复语法校验）。
     public static JsonValue FromDoc(JsonDoc doc, int at) {
         if (doc == null || at < 0 || at >= doc.slotCount) { return JsonValue.NewNull(); }
+        return JsonValue.FromDoc(doc, at, JsonDoc.GetScratch().keyPool);
+    }
+
+    private static JsonValue FromDoc(JsonDoc doc, int at, string[] keyPool) {
+        if (at < 0 || at >= doc.slotCount) { return JsonValue.NewNull(); }
         int k = (int)(doc.slots[at].a & 255L);
         if (k == 0) { return JsonValue.NewNull(); }
         if (k == 1 || k == 6) { return JsonValue.NewBool(k == 1); }
@@ -681,7 +684,7 @@ public partial class JsonValue {
             JsonValue arr = JsonValue.NewArray();
             arr.items.Reserve(n);
             for (int i = 0; i < n; i = i + 1) {
-                arr.items.Add(JsonValue.FromDoc(doc, c));
+                arr.items.Add(JsonValue.FromDoc(doc, c, keyPool));
                 c = doc.NextSibling(c);
             }
             return arr;
@@ -696,9 +699,9 @@ public partial class JsonValue {
             int seen = 0;
             while (p >= 0 && seen < n) {
                 JsonPair pair = doc.pairs[p];
-                string key = JsonValue.InternKey(doc, pair.keyStart, pair.keyLen);
+                string key = JsonValue.InternKey(doc, pair.keyStart, pair.keyLen, keyPool);
                 obj.keys.Add(key);
-                obj.vals.Add(JsonValue.FromDoc(doc, pair.valueSlot));
+                obj.vals.Add(JsonValue.FromDoc(doc, pair.valueSlot, keyPool));
                 p = pair.nextPair;
                 seen = seen + 1;
             }
