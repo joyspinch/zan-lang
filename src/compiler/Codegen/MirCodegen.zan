@@ -635,11 +635,11 @@ public partial class MirCodegen {
                 if (fnVal != 0 && isDefinition && this.mod.IsDeclaration(fnVal)) {
                     // A runtime definition following an extern declaration of the same symbol
                     // (closed-world runtime): the definition decides the linkage.
-                    this.mod.SetLinkage(fnVal, this.DefinitionLinkage(fn, isStubbedExtern, rtFlags));
+                    this.mod.SetLinkage(fnVal, this.DefinitionLinkage(fn, isStubbedExtern, rtFlags, mangled));
                 }
                 if (fnVal == 0) {
                     fnVal = this.mod.AddFunction(mangled, fnTy);
-                    this.mod.SetLinkage(fnVal, this.DefinitionLinkage(fn, isStubbedExtern, rtFlags));
+                    this.mod.SetLinkage(fnVal, this.DefinitionLinkage(fn, isStubbedExtern, rtFlags, mangled));
                     if (this.isWindowsTarget && this.opts.EmitLib && this.IsLibExport(fn)) { this.mod.SetDllExport(fnVal); }
                     if (isStubbedExtern) {
                         nint stubBb = this.mod.AppendBasicBlock(fnVal, "stub.entry");
@@ -763,7 +763,7 @@ public partial class MirCodegen {
         return fn != null && this.LibExportNames().ContainsKey(fn.FuncId);
     }
 
-    private int DefinitionLinkage(MirFunc fn, bool isStubbedExtern, int rtFlags) {
+    private int DefinitionLinkage(MirFunc fn, bool isStubbedExtern, int rtFlags, string nativeName) {
         if (this.IsLibExport(fn)) { return LlvmLinkage.External; }
         bool isExportAttr = false;
         bool isWeakExport = false;
@@ -774,8 +774,13 @@ public partial class MirCodegen {
         }
         bool isExported = !isStubbedExtern && (fn.IsExtern || fn.ExternSymbolId > 0 || fn.IsEntry || isExportAttr);
         if (isExported && !fn.IsExtern && !fn.IsEntry && rtFlags != 0) {
-            // Closed world: runtime exports are only reached from this module, so LLVM may
-            // inline them across the runtime/program boundary and drop the unused ones.
+            // The native linker's --wrap redirects calls from the CRT and other objects
+            // to these allocator definitions, even when LLVM sees no calls in this module.
+            if (nativeName == "__wrap_malloc" || nativeName == "__wrap_free" ||
+                nativeName == "__wrap_calloc" || nativeName == "__wrap_realloc") {
+                return LlvmLinkage.External;
+            }
+            // LLVM may inline and discard the other closed-world runtime exports.
             return LlvmLinkage.Internal;
         }
         int linkage = isExported ? LlvmLinkage.External : LlvmLinkage.Internal;
@@ -2105,34 +2110,50 @@ public partial class MirCodegen {
             return;
         }
 
-        // Heap class allocation via CoreArc.zan: zan_arc_alloc(bodySize, siteId, flags).
+        bool trackLeakSite = this.opts != null && this.opts.CheckLeaks && this.opts.EmitDebugInfo;
+        nint leakLabel = 0;
+        nint heapLabel = 0;
+        if ((trackLeakSite || this.needsHeapDiag) && this.opts != null &&
+            this.opts.SourceMap != null && inst.Span.IsValid()) {
+            SourceFile sf = this.opts.SourceMap.GetFile(inst.Span.FileId);
+            SourceLineCol lc = this.opts.SourceMap.ResolveSpan(inst.Span);
+            if (sf != null && sf.Path != null && sf.Path.Length > 0 && lc.Line > 0) {
+                string srcLabel = sf.Path + ":" + Convert.ToString(lc.Line);
+                if (trackLeakSite) {
+                    leakLabel = this.mapper.ConstStringLiteralPtr(srcLabel + ":" + Convert.ToString(lc.Column));
+                }
+                if (this.needsHeapDiag) { heapLabel = this.mapper.ConstStringLiteralPtr(srcLabel); }
+            }
+        }
+
+        // The ARC site ID selects the destructor. Leak labels belong to individual allocations.
         nint fnTy = 0;
-        nint fnVal = this.rt.GetArcAlloc(out fnTy);
-        nint[] args = new nint[3];
+        nint fnVal = 0;
+        nint[] args = new nint[leakLabel != 0 ? 4 : 3];
         args[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)payloadSize, false);
         args[1] = this.ctx.ConstInt(this.ctx.Int32Type(), (ulong)siteId, false);
         args[2] = this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false);
+        if (leakLabel != 0) {
+            fnVal = this.rt.GetArcAllocNamed(out fnTy);
+            args[3] = leakLabel;
+        } else {
+            fnVal = this.rt.GetArcAlloc(out fnTy);
+        }
         nint ptr = this.builder.BuildCall2(fnTy, fnVal, args, "newobj");
-        // zan_arc_alloc panics instead of returning null and hands back payloadSize zeroed bytes;
-        // telling LLVM lets it hoist this object's field reads out of loops with early exits.
+        // The allocator panics instead of returning null and hands back payloadSize zeroed bytes.
         this.mod.AddValueAttr(ptr, 0U, "nonnull", 0UL, true);
         if (payloadSize > 0) { this.mod.AddValueAttr(ptr, 0U, "dereferenceable", (ulong)payloadSize, true); }
         if (vtableGlob != 0) {
             this.builder.BuildStore(vtableGlob, ptr);
         }
-        if (this.needsHeapDiag && this.opts != null && this.opts.SourceMap != null && inst.Span.IsValid()) {
-            SourceLineCol lc = this.opts.SourceMap.ResolveSpan(inst.Span);
-            SourceFile sf = inst.Span.FileId >= 0 ? this.opts.SourceMap.GetFile(inst.Span.FileId) : null;
-            if (sf != null && sf.Path != null && sf.Path.Length > 0 && lc.Line > 0) {
-                string srcLabel = sf.Path + ":" + Convert.ToString(lc.Line);
-                nint regTy = 0;
-                nint regFn = this.rt.GetRtLiveRegisterNamed(out regTy);
-                nint[] rArgs = new nint[3];
-                rArgs[0] = ptr;
-                rArgs[1] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)(payloadSize + 8), false);
-                rArgs[2] = this.mapper.ConstStringLiteralPtr(srcLabel);
-                this.builder.BuildCall2(regTy, regFn, rArgs, "");
-            }
+        if (heapLabel != 0) {
+            nint regTy = 0;
+            nint regFn = this.rt.GetRtLiveRegisterNamed(out regTy);
+            nint[] rArgs = new nint[3];
+            rArgs[0] = ptr;
+            rArgs[1] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)(payloadSize + 8), false);
+            rArgs[2] = heapLabel;
+            this.builder.BuildCall2(regTy, regFn, rArgs, "");
         }
         this.StoreLocalRaw(inst.DstLocal, ptr, inst.TypeId);
     }

@@ -439,9 +439,9 @@ GUI 或常驻进程用 `--no-run` 只做编译诊断，或用 `--timeout` 给出
 | `--link-lib <name>` | — | 额外 `-l<name>`；名字只允许 `[A-Za-z0-9._+-]`，路径请用 `-L`/`--libpath` |
 | `--link-input <f>` | — | 额外链接对象/资源/库文件（可重复） |
 | `--embed <p[=n]>` | — | 把文件/目录烤进可执行资源（可重复）；运行期读取**内嵌优先**——烤进的副本是权威，`File.ReadAllText/ReadAllBytes/ReadBytes/GetSize/Exists` 命中内嵌直接返回，盘上同名文件不再覆盖它（发布后界面/资源不落盘、不被旁路文件替换）；资源在 exe 内**加密存放**（压缩后按内容派生密钥流整体 XOR，`strings` 扒不到明文，读取时内存解密、不落临时文件；防静态提取，不对抗逆向专家）；GUI 程序自带 `skins/` 暂存时，仅当目录内含 base.css（完整替身）才跳过 stdlib 皮肤基线自动内嵌，pack-only 暂存照常内嵌基线且暂存包赢重名 |
-| `--icon <f>` | 内建图标 | Windows 可执行图标；`--emit-ipa` 也把它当 IPA 图标（缺省按 `assets/icon.png`、`assets/icon.ico`、`icon.png`、`icon.ico` 探测）；嵌入失败告警并回退内建（`--publish` 未给 `--default-icon` 时则无图标） |
-| `--no-icon` | — | 不嵌入任何图标（跳过 `--icon` 与内建默认）；仅 Windows PE |
-| `--default-icon` | — | 显式嵌入内建图标；只有 `--publish` 需要它（非发布档本来就嵌内建图标） |
+| `--icon <f>` | 默认图标 | Windows 可执行图标（ICO），有效的自定义图标优先。嵌入失败时告警，启用默认图标时回退到 `zan.ico`。`--emit-ipa` 也把它当 IPA 图标（缺省按 `assets/icon.png`、`assets/icon.ico`、`icon.png`、`icon.ico` 探测） |
+| `--no-icon` | — | 关闭编译器为 Windows 可执行文件嵌入的图标，优先于 `--icon` 和 `--default-icon` |
+| `--default-icon` | — | 在 `--publish` 中启用默认图标。普通构建默认启用。纯 Zan 编译器从 SDK 或源码树的 `zan.ico` 读取默认图标 |
 | `--quiet, -q` | — | 静默 stdout 进度行（驱动装运、APK 打包、`Compiled N files` 汇总） |
 | `--time` | — | 打印各阶段耗时与规模统计（含一行 `build cache:` 命中/未命中与耗时；分区后端另有一行 `partition:`：单元数、命中/编译数、搬出与留在剩余模块的指令数） |
 | `--no-build-cache` | 缓存**开** | 关闭 LLVM 后端构建缓存（[`BUILD_CACHE.md`](BUILD_CACHE.md)）：优化前模块与最终模块按内容哈希记忆化优化结果和目标文件，重复构建跳过优化与后端，产物与关缓存逐字节相同。键含 zanc 二进制（路径/大小/mtime）、除 `-o`/`--emit-deps`/`--time` 外的全部参数与全部 `ZAN_*` 环境变量；`ZAN_BUILD_CACHE=0` 等效；`--emit-ir` 不走优化表 |

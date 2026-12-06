@@ -34,12 +34,12 @@ internal struct WeakShard {
     public ulong Pad4;
 }
 
-// Live allocation slot (24 bytes) for --check-leaks open-addressing table.
+// Live allocation slot for the --check-leaks open-addressing table.
 // Ptr == 0: empty; Ptr == 1: tombstone; otherwise live heap pointer.
 internal struct LeakSlot {
     public nint Ptr;
     public ulong Size;
-    public uint SiteId;
+    public nint SiteLabel; // Optional pointer to a static, NUL-terminated source label.
     public uint Kind; // 0 = object, 1 = array, 2 = string
 }
 
@@ -131,7 +131,7 @@ public static class CoreArc {
                         if (dstS.Ptr == (nint)0) {
                             dstS.Ptr = oldS.Ptr;
                             dstS.Size = oldS.Size;
-                            dstS.SiteId = oldS.SiteId;
+                            dstS.SiteLabel = oldS.SiteLabel;
                             dstS.Kind = oldS.Kind;
                             break;
                         }
@@ -147,7 +147,7 @@ public static class CoreArc {
     }
 
     [NoAlloc]
-    internal static void TrackAlloc(nint ptr, ulong size, uint siteId, uint kind) {
+    internal static void TrackAlloc(nint ptr, ulong size, nint siteLabel, uint kind) {
         if (ptr == (nint)0 || !IsLeakCheckEnabled()) return;
         CoreCrt.SpinLockWord(NativeMemory.AddressOf(ref s_leakLock));
         if (s_leakCap == 0UL || (s_leakUsed + 1UL) * 2UL >= s_leakCap) {
@@ -165,7 +165,7 @@ public static class CoreArc {
             ref LeakSlot sl = ref NativeMemory.AsRef<LeakSlot>(sp);
             if (sl.Ptr == ptr) {
                 sl.Size = size;
-                sl.SiteId = siteId;
+                sl.SiteLabel = siteLabel;
                 sl.Kind = kind;
                 CoreCrt.SpinUnlockWord(NativeMemory.AddressOf(ref s_leakLock));
                 return;
@@ -179,7 +179,7 @@ public static class CoreArc {
                 if (firstTomb < 0L) s_leakUsed++;
                 dst.Ptr = ptr;
                 dst.Size = size;
-                dst.SiteId = siteId;
+                dst.SiteLabel = siteLabel;
                 dst.Kind = kind;
                 s_leakCount++;
                 CoreCrt.SpinUnlockWord(NativeMemory.AddressOf(ref s_leakLock));
@@ -213,7 +213,7 @@ public static class CoreArc {
     }
 
     [NoAlloc]
-    static void EmitLeakLine(nint logFh, nint buf, ulong len) {
+    static void EmitLeakBytes(nint logFh, nint buf, ulong len) {
         if (len == 0UL) return;
         CoreCrt.WriteStdoutBytes(buf, len);
         if (logFh != (nint)0) {
@@ -231,6 +231,9 @@ public static class CoreArc {
         ulong objCount = 0UL;
         ulong arrCount = 0UL;
         ulong strCount = 0UL;
+        // Snapshot static labels with the totals so reporting does not hold the tracking lock.
+        nint labels = (nint)0;
+        long labelCount = 0L;
         if (liveCount > 0UL && s_leakSlots != (nint)0 && s_leakCap > 0UL) {
             for (ulong i = 0UL; i < s_leakCap; i++) {
                 nint sp = s_leakSlots + (nint)(i * (ulong)sizeof(LeakSlot));
@@ -240,6 +243,11 @@ public static class CoreArc {
                     if (sl.Kind == 0U) objCount++;
                     else if (sl.Kind == 1U) arrCount++;
                     else strCount++;
+                    if (sl.SiteLabel != (nint)0) {
+                        if (labels == (nint)0) { labels = CoreMem.AllocZero(liveCount, (ulong)sizeof(nint)); }
+                        NativeMemory.At<nint>(labels, labelCount) = sl.SiteLabel;
+                        labelCount++;
+                    }
                 }
             }
         }
@@ -274,7 +282,15 @@ public static class CoreArc {
             pos = CoreMem.BufAppendChar(bp, 256UL, pos, (byte)41);
         }
         pos = CoreMem.BufAppendChar(bp, 256UL, pos, (byte)10);
-        EmitLeakLine(logFh, bp, pos);
+        EmitLeakBytes(logFh, bp, pos);
+        for (long i = 0L; i < labelCount; i++) {
+            nint label = NativeMemory.At<nint>(labels, i);
+            nint prefix = (nint)"  allocated at ";
+            EmitLeakBytes(logFh, prefix, CoreCrt.CStrlen(prefix));
+            EmitLeakBytes(logFh, label, CoreCrt.CStrlen(label));
+            EmitLeakBytes(logFh, (nint)"\n", 1UL);
+        }
+        CoreMem.FreeRaw(labels);
         CoreCrt.FlushStdout();
         if (logFh != (nint)0) {
             CoreCrt.CFclose(logFh);
@@ -479,6 +495,12 @@ public static class CoreArc {
     [Export("zan_arc_alloc")]
     [NoAlloc]
     public static nint ArcAlloc(long bodySize, uint siteId, uint flags) {
+        return ArcAllocNamed(bodySize, siteId, flags, (nint)0);
+    }
+
+    [Export("zan_arc_alloc_named")]
+    [NoAlloc]
+    public static nint ArcAllocNamed(long bodySize, uint siteId, uint flags, nint siteLabel) {
         if (bodySize < 0L) CoreMem.PanicOom();
         bool pad16 = (flags & CoreAbi.ObjTwPad16) != 0U;
         ulong hdrBytes = pad16 ? (ulong)CoreAbi.ObjHdrPad16Size : (ulong)CoreAbi.ObjHdrSize;
@@ -495,7 +517,7 @@ public static class CoreArc {
         if (initRc != CoreAbi.RcImmortal) {
             NotifyLiveObjAlloc(obj, total);
             if (IsLeakCheckEnabled()) {
-                TrackAlloc(obj, total, siteId & CoreAbi.ObjTwSiteMask, 0U);
+                TrackAlloc(obj, total, siteLabel, 0U);
             }
         }
         return obj;
