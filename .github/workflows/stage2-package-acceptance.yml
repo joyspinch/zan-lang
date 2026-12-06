@@ -1,10 +1,15 @@
-name: Stage2 native package acceptance (macOS)
+name: Stage2 native package acceptance
 
 on:
   workflow_dispatch:
     inputs:
+      platform:
+        description: Native Release runner
+        type: choice
+        options: [macos, windows]
+        default: macos
       arch:
-        description: macOS runner architecture
+        description: macOS runner architecture (Windows uses x64)
         type: choice
         options: [arm64, x64]
         default: arm64
@@ -14,12 +19,16 @@ permissions:
 
 jobs:
   packages:
-    runs-on: ${{ inputs.arch == 'x64' && 'macos-15-intel' || 'macos-15' }}
+    runs-on: ${{ inputs.platform == 'windows' && 'windows-latest' || (inputs.arch == 'x64' && 'macos-15-intel' || 'macos-15') }}
     timeout-minutes: 120
+    defaults:
+      run:
+        shell: ${{ github.event.inputs.platform == 'windows' && 'msys2 {0}' || 'bash' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install LLVM and native libraries
+      - name: Install LLVM and native libraries (macOS)
+        if: runner.os == 'macOS'
         run: |
           brew install llvm@20 unixodbc
           llvm_prefix=$(brew --prefix llvm@20)
@@ -28,34 +37,71 @@ jobs:
           echo "ZAN_CLANG=$llvm_prefix/bin/clang" >> "$GITHUB_ENV"
           echo "LIBRARY_PATH=$(brew --prefix unixodbc)/lib" >> "$GITHUB_ENV"
 
+      - uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2
+        if: runner.os == 'Windows'
+        with:
+          msystem: MINGW64
+          path-type: inherit
+          update: true
+
+      - name: Install LLVM 20 and GCC 15 (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          bash scripts/install_ci_mingw_llvm.sh
+          for llvm_lib in /mingw64/bin/{LLVM-C,libLLVM,libLLVM-*}.dll; do
+            if [[ -f "$llvm_lib" ]]; then break; fi
+          done
+          test -f "$llvm_lib"
+          echo "LLVM_DIR=$(cygpath -m /mingw64/lib/cmake/llvm)" >> "$GITHUB_ENV"
+          echo "ZAN_LLVM_LIB=$(cygpath -m "$llvm_lib")" >> "$GITHUB_ENV"
+          echo "ZAN_CLANG=$(cygpath -m /mingw64/bin/clang.exe)" >> "$GITHUB_ENV"
+          echo "ZAN_LIB_PATH=$(cygpath -m /mingw64/lib);$(cygpath -m /mingw64/x86_64-w64-mingw32/lib);$(cygpath -m "$(dirname "$(gcc -print-libgcc-file-name)")")" >> "$GITHUB_ENV"
+
       - name: Build the native Stage2 compiler and runtime
         run: |
-          set -x
+          set -euxo pipefail
           test -f "$ZAN_LLVM_LIB"
+          configure_flags=(-DZAN_BUILD_GUI_TESTS=OFF)
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            configure_flags+=(-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++)
+            target=zanc2_stage2
+            exe_suffix=.exe
+            obj_suffix=.obj
+            jobs=$(nproc)
+          else
+            target=zanc2_stage2_bin
+            exe_suffix=
+            obj_suffix=.o
+            jobs=$(getconf _NPROCESSORS_ONLN)
+          fi
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLVM_DIR="$LLVM_DIR" \
-            -DZAN_BUILD_GUI_TESTS=OFF
-          cmake --build build --target zanc2_stage2_bin zanc2_runtime --parallel "$(getconf _NPROCESSORS_ONLN)"
-          test -s build/zanc2_rt/zanc2_zanrt_core.o
-          shasum -a 256 build/zanc2_stage2 build/zanc2_rt/zanc2_zanrt_core.o
-          echo "ZAN_RUNTIME_OBJ=$PWD/build/zanc2_rt/zanc2_zanrt_core.o" >> "$GITHUB_ENV"
+            "${configure_flags[@]}"
+          cmake --build build --target "$target" zanc2_runtime --parallel "$jobs"
+          core="$PWD/build/zanc2_rt/zanc2_zanrt_core$obj_suffix"
+          test -s "$core"
+          cmake -E sha256sum "build/zanc2_stage2$exe_suffix" "$core"
+          if [[ "$RUNNER_OS" == Windows ]]; then core=$(cygpath -m "$core"); fi
+          echo "ZAN_RUNTIME_OBJ=$core" >> "$GITHUB_ENV"
+          echo "ZAN_ACCEPTANCE_EXE_SUFFIX=$exe_suffix" >> "$GITHUB_ENV"
 
       - name: Build the MVC package generator with Stage2
         run: |
-          set -x
-          build/zanc2_stage2 packages/Zan.Mvc/tools --stdlib-path "$PWD/stdlib" \
-            --no-pkg-gen -O0 -o build/zan-mvc
-          test -x build/zan-mvc
+          set -euxo pipefail
+          build/zanc2_stage2${ZAN_ACCEPTANCE_EXE_SUFFIX:-} packages/Zan.Mvc/tools \
+            --stdlib-path "$PWD/stdlib" --no-pkg-gen -O0 -o "build/zan-mvc${ZAN_ACCEPTANCE_EXE_SUFFIX:-}"
+          test -x "build/zan-mvc${ZAN_ACCEPTANCE_EXE_SUFFIX:-}"
 
       - name: Link and run every production package
         run: |
-          python3 -I -B scripts/pkg_sweep.py --zanc build/zanc2_stage2 \
+          python3 -I -B scripts/pkg_sweep.py --zanc "build/zanc2_stage2${ZAN_ACCEPTANCE_EXE_SUFFIX:-}" \
             --runtime-dir build/zanc2_rt --jobs 2
 
       - name: Upload package acceptance evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: stage2-package-acceptance-macos-${{ inputs.arch }}
+          name: stage2-package-acceptance-${{ runner.os == 'Windows' && 'windows-x64' || format('macos-{0}', inputs.arch) }}
           path: build/test-out/pkg-sweep/
           if-no-files-found: warn
           retention-days: 14
