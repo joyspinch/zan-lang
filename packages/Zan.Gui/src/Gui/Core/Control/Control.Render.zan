@@ -27,6 +27,38 @@ public partial class Control {
         if (!needClippedChildren) { return true; }
         return childNodes.Count == 0 || this.IsScrollContainer() || style.overflow != 0;
     }
+    // 裁剪容器（滚动 / overflow 非 visible）的子树整段落在当前画布裁剪外时整棵跳过绘制。
+    // 子树墨迹范围 = 各节点盒 + 阴影外扩 + 固定余量（压住焦点环、溢出文字等盒外少量绘制）；
+    // 带位移/缩放/旋转、绘制事件、提示、表面过渡或原生层的子树一律照画（保守）。
+    private static bool StyleShifts(StyleBox s) {
+        return s != null && (s.tx != 0 || s.ty != 0 || (s.scale > 0 && s.scale != 1000) || (s.rotate % 360) != 0);
+    }
+    private bool PaintCulled(App app) {
+        if (app.paintOffsetX != 0 || app.paintOffsetY != 0 || app.nativeLayers.Count > 0
+            || NativeLayer.HasTrackedFor(app)) { return false; }
+        return this.SubtreeOutsideClip(app, app.canvas, app.Scale(64));
+    }
+    private bool SubtreeOutsideClip(App app, Canvas c, int margin) {
+        if (Tip != null && Tip.Length > 0) { return false; }
+        if (extra != null && ((extra.Paint != null && extra.Paint.Count() > 0) || extra.surfaceTransitionKey != 0)) { return false; }
+        if (surfaceFrom != null || StyleShifts(computedStyle) || StyleShifts(surfaceNormal) || StyleShifts(surfaceTarget)) { return false; }
+        int padX = margin;
+        int padY = margin;
+        if (surfaceNormal != null || surfaceTarget != null || (computedStyle != null
+            && (computedStyle.shadow != 0 || computedStyle.shadow2 != 0 || computedStyle.blur != 0 || computedStyle.emboss != 0))) {
+            padX = padX + this.ShadowDamagePadX(app);
+            padY = padY + this.ShadowDamagePadY(app);
+        }
+        int w = bw > 0 ? bw : 0;
+        int h = bh > 0 ? bh : 0;
+        if (c.IsRectInClip(bx - padX, by - padY, w + padX * 2, h + padY * 2)) { return false; }
+        StyleBox cs = computedStyle;
+        if (cs != null && (cs.overflowX != 0 || cs.overflowY != 0 || cs.overflow != 0)) { return true; }
+        for (int i = 0; i < childNodes.Count; i = i + 1) {
+            if (!childNodes[i].SubtreeOutsideClip(app, c, margin)) { return false; }
+        }
+        return true;
+    }
     private bool SkipBoundedPaint(App host) {
         if (!this.CanBoundsCull(host, true)) { return false; }
         host.culledControlPaints = host.culledControlPaints + 1;
@@ -210,7 +242,7 @@ public partial class Control {
                 try {
                     this.RenderSimpleChildren(app, count, selfDisabled, ownerParent, revision, structRev,
                         root, generation, sequence, phase, frame,
-                        passRuleSig, passAnyMedia, passMediaHash, passChainSeq);
+                        passRuleSig, passAnyMedia, passMediaHash, passChainSeq, true);
                 } finally {
                     app.PopNativeClip();
                     app.canvas.PopClip();
@@ -218,7 +250,7 @@ public partial class Control {
             } else {
                 this.RenderSimpleChildren(app, count, selfDisabled, ownerParent, revision, structRev,
                     root, generation, sequence, phase, frame,
-                    passRuleSig, passAnyMedia, passMediaHash, passChainSeq);
+                    passRuleSig, passAnyMedia, passMediaHash, passChainSeq, false);
             }
         }
         if (scrollC) { this.PaintScrollBars(app); }
@@ -237,7 +269,8 @@ public partial class Control {
     private void RenderSimpleChildren(App app, int count, bool selfDisabled, Control ownerParent,
                                       int revision, int structRev, Control root, int generation,
                                       long sequence, int phase, int frame,
-                                      int passRuleSig, bool passAnyMedia, long passMediaHash, int passChainSeq) {
+                                      int passRuleSig, bool passAnyMedia, long passMediaHash, int passChainSeq,
+                                      bool cullClipped) {
         if (count == 1) {
             Control child = childNodes[0];
             if (this.OwnsLayoutChild(child) && this.ChildInViewport(child)) {
@@ -253,7 +286,8 @@ public partial class Control {
         while (i < count) {
             if (liveList && i >= ordered.Count) { break; }
             Control child = ordered[i];
-            if (!this.OwnsLayoutChild(child) || !this.ChildInViewport(child)) { i = i + 1; continue; }
+            if (!this.OwnsLayoutChild(child) || !this.ChildInViewport(child)
+                || (cullClipped && child.PaintCulled(app))) { i = i + 1; continue; }
             child.RenderTreeNode(app, selfDisabled, false,
                 root, generation, sequence, phase, frame, structRev,
                 passRuleSig, passAnyMedia, passMediaHash, passChainSeq);
@@ -382,7 +416,7 @@ public partial class Control {
                         } else {
                             inView = this.ChildInViewport(child);
                         }
-                        if (!inView) { i = i + 1; continue; }
+                        if (!inView || (clipKids && !restoreBounds && child.PaintCulled(app))) { i = i + 1; continue; }
                         child.RenderTreeNode(app, selfDisabled, partialFrame,
                             root, generation, sequence, phase, frame, structRev,
                             passRuleSig, passAnyMedia, passMediaHash, passChainSeq);

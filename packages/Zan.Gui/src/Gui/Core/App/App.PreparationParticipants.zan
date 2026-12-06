@@ -77,6 +77,52 @@ public partial class App {
         cleanHostShapeY = this.ShapeOffY();
         cleanHostClientW = this.ClientWidth();
         cleanHostClientH = this.ClientHeight();
+        cleanHostEventSeq = window != null ? window.EventSeq() : 0;
+        cleanHostHandlerRev = GuiHostState.UserHandlerRevision();
+    }
+    // 纯滚动/悬停输入的布局复用：上一帧布局提交后只来了滚轮（且被框架滚动容器吃掉、子树已就地平移）
+    // 或无按键的指针移动，期间没有用户事件处理器运行、没有重绘/投递/定时器作废布局——布局只依赖常态
+    // 样式（Measure 恒按状态 0 解析），悬停/滚动位置不改变它，输入命中与下一帧都沿用上一帧布局。
+    // 窗口应用默认开（随 Form.SetReusePaintLayout）；离屏应用两次调用之间可能跑任意代码改模型而不
+    // 请求重绘，默认关，需 SetOffscreenLayoutReuse(true) 显式打开。
+    // 宿主整树布局每真跑一次递增（沿用上一帧布局时不变）；Element 行盒据此判断是否属于当前布局。
+    internal int layoutCommitSeq;
+    private int layoutEventsCommitSeq;
+    private long cleanHostEventSeq;
+    private int cleanHostHandlerRev;
+    internal bool scrollLayoutReuse = true;
+    internal bool offscreenLayoutReuse;
+    internal bool wheelAccounting;
+    internal bool wheelScrolled;
+    private int wheelAccountKind;
+    private bool scrollReusePending;
+    public void SetOffscreenLayoutReuse(bool on) { offscreenLayoutReuse = on; }
+    public void SetInputLayoutReuse(bool on) { scrollLayoutReuse = on; }
+    private bool InputLayoutReuseAllowed() {
+        if (!scrollLayoutReuse || window == null) { return false; }
+        return window.GetHandle() != 0 || offscreenLayoutReuse;
+    }
+    private bool CleanSinceLastLayout(AppLoopRegistration ticket) {
+        return cleanHostLayoutValid && ticket != null && this.CleanHostLayoutCurrent(ticket)
+            && GuiHostState.UserHandlerRevision() == cleanHostHandlerRev;
+    }
+    internal void BeginInputAccounting(int kind) {
+        wheelAccounting = false;
+        wheelScrolled = false;
+        if (kind != 13 && !(kind == 1 && !pointerDown)) { return; }
+        if (!this.InputLayoutReuseAllowed() || preparationFrameAborted) { return; }
+        AppLoopRegistration ticket = this.CurrentHostLayout();
+        if (!this.CleanSinceLastLayout(ticket) || window.EventSeq() != cleanHostEventSeq + 1) { return; }
+        wheelAccounting = true;
+        wheelAccountKind = kind;
+    }
+    internal void EndInputAccounting() {
+        if (!wheelAccounting) { return; }
+        wheelAccounting = false;
+        if (wheelAccountKind == 13 && !wheelScrolled) { return; }
+        if (pointerDown || !this.CleanSinceLastLayout(this.CurrentHostLayout())) { return; }
+        cleanHostEventSeq = window.EventSeq();
+        scrollReusePending = true;
     }
     // 纯绘制动画帧的布局复用（Form.SetReusePaintLayout，默认开）：帧由 paintOnly 动画唤起
     // （TakeDueFrame 判定）、其后没有新事件、上一帧提交的布局各项依据都没变，就跳过整树 Measure/Arrange。
@@ -145,9 +191,25 @@ public partial class App {
             reusedHostLayouts = reusedHostLayouts + 1;
             return this.SyncModelHosts();
         }
+        if (forInput && wheelAccounting) {
+            reusedHostLayouts = reusedHostLayouts + 1;
+            return this.SyncModelHosts();
+        }
+        if (!forInput) {
+            bool pending = scrollReusePending;
+            scrollReusePending = false;
+            if (pending && this.InputLayoutReuseAllowed()
+                && (window.GetHandle() == 0 || layoutReuseTicket == ticket)
+                && this.CleanSinceLastLayout(ticket) && window.EventSeq() == cleanHostEventSeq) {
+                reusedHostLayouts = reusedHostLayouts + 1;
+                return this.SyncModelHosts();
+            }
+        }
         int revision = hostLayoutRevision;
         AppPreparationProof proof = new AppPreparationProof(ticket);
         AppLoopParticipant participant = ticket.participant;
+        layoutCommitSeq = layoutCommitSeq + 1;
+        if (layoutCommitSeq == 0) { layoutCommitSeq = 1; }
         bool complete = ((AppHostLayout)participant).SyncLayout(this, forInput);
         return complete && this.HostPhaseCurrent(ticket, proof, revision);
     }
@@ -160,9 +222,13 @@ public partial class App {
         if (root != null) {
             int structRev = Control.BindingStructureRevision();
             int rootRev = root.CurrentLayoutRevision();
-            bool skipEvents = !layoutEventsDirty && snapshotInputSilenceDepth == 0
+            // 上次整树布局事件遍历之后宿主布局没再真跑过（沿用布局/平移不改尺寸与可见性）：同样可跳过。
+            bool sameLayout = layoutEventsCommitSeq != 0 && layoutEventsCommitSeq == layoutCommitSeq
+                && this.CurrentHostLayout() != null && snapshotInputSilenceDepth == 0;
+            bool skipEvents = (sameLayout || (!layoutEventsDirty && rootRev == lastLayoutEvRootRev))
+                && snapshotInputSilenceDepth == 0
                 && root == lastLayoutEvRoot && generation == lastLayoutEvRootGen
-                && rootRev == lastLayoutEvRootRev && structRev == lastLayoutEvStructRev
+                && structRev == lastLayoutEvStructRev
                 && !this.HasOverlays() && retainedLayerWindows == null && retainedLayerQueue == null;
             if (!skipEvents) {
                 layoutEventsDirty = false;
@@ -171,6 +237,7 @@ public partial class App {
                     return false;
                 }
                 if (snapshotInputSilenceDepth == 0) {
+                    layoutEventsCommitSeq = layoutCommitSeq;
                     lastLayoutEvRoot = root;
                     lastLayoutEvRootGen = generation;
                     lastLayoutEvRootRev = root.CurrentLayoutRevision();

@@ -4676,6 +4676,17 @@ add_test(NAME conformance_gui_listview_clip_cull
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 set_tests_properties(conformance_gui_listview_clip_cull PROPERTIES
     TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+# 纯滚动/悬停输入沿用上一帧布局（离屏连续会话 Form.KeepOffscreenHost）与滚动容器绘制裁剪：逐步像素与整树重排对照一致。
+add_test(NAME conformance_gui_scroll_layout_reuse
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=$<TARGET_FILE:zanc>
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/scroll_layout_reuse_test.zan
+    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_scroll_layout_reuse.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_scroll_layout_reuse${_exe_ext}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+set_tests_properties(conformance_gui_scroll_layout_reuse PROPERTIES
+    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
 # 标记 p/h1–h6（Typography）正文在 items：须经 AddDocumentText 接上，
 # 否则标题/段落整段空白；label/button 正文不得重复。

@@ -1,0 +1,111 @@
+// 纯滚动/悬停输入的布局复用与滚动容器绘制裁剪：
+// - 离屏连续会话（Form.KeepOffscreenHost）里滚轮/无按键指针移动沿用上一帧布局（ReusedHostLayouts 递增），
+//   逐步整幅像素与每次整树重排的对照表单逐位一致；
+// - 滚动容器只画视口内的行（一帧文本绘制数与可见行同量级）；
+// - 绑定了用户事件处理器或请求重绘之后不再沿用（改动立即可见）。
+// golden: tests/conformance/gui_scroll_layout_reuse.out
+using System;
+using System.Text;
+using Gui;
+using Gui.Widget;
+
+// 处理器只经弱引用够到控件：闭包不进 控件→处理器→控件 的强环
+class WheelProbe {
+    public weak Control fastText;
+    public weak Control slowText;
+    public int wheels;
+}
+
+class ScrollLayoutReuseTest {
+    static void Check(bool ok, string message) {
+        if (!ok) { Console.WriteLine("FAIL " + message); }
+    }
+    static string ListHtml(int n) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("<div style=\"display:flex;flex-direction:column;height:100%\"><div id=\"list\" style=\"overflow:auto;flex-grow:1;padding:8px\">");
+        for (int i = 0; i < n; i = i + 1) {
+            sb.Append("<div class=\"row\" style=\"display:flex;flex-direction:row;gap:8px;padding:4px;border-bottom:1px solid #ddd\">");
+            sb.Append("<span id=\"t" + i + "\">#" + i + "</span><span style=\"flex-grow:1\">Item " + i + " lorem ipsum</span>");
+            sb.Append("<checkbox></checkbox><button>Open</button></div>");
+        }
+        sb.Append("</div></div>");
+        return sb.ToString();
+    }
+    static long Hash(Canvas c) {
+        long h = 17L;
+        for (int y = 0; y < c.Height(); y = y + 1) {
+            for (int x = 0; x < c.Width(); x = x + 1) { h = h * 31L + (long)c.GetPixel(x, y); }
+        }
+        return h;
+    }
+    static Form Make(bool keep) {
+        Form form = Form.CreateOffscreen("reuse", 480, 320);
+        if (keep) { form.KeepOffscreenHost(true); }
+        form.Add(Html.Load(form.GetApp(), ListHtml(300), null, ""));
+        form.CaptureSnapshot();
+        form.CaptureSnapshot();
+        return form;
+    }
+    static void Main() {
+        Html.Install();
+        Form fast = Make(true);
+        Form slow = Make(false);
+        App fa = fast.GetApp();
+        Check(Hash(fast.CaptureSnapshot()) == Hash(slow.CaptureSnapshot()), "initial frames match");
+        int before = fa.ReusedHostLayouts();
+        for (int i = 0; i < 6; i = i + 1) {
+            fast.ProcessOffscreenInput(13, 200, 150, 0, -120, 0, 0);
+            slow.ProcessOffscreenInput(13, 200, 150, 0, -120, 0, 0);
+            long hf = Hash(fast.CaptureSnapshot());
+            long hs = Hash(slow.CaptureSnapshot());
+            Check(hf == hs, "wheel step " + i + " pixels match");
+        }
+        for (int i = 0; i < 4; i = i + 1) {
+            fast.ProcessOffscreenInput(1, 120 + i * 9, 90 + i * 13, 0, 0, 0, 0);
+            slow.ProcessOffscreenInput(1, 120 + i * 9, 90 + i * 13, 0, 0, 0, 0);
+            Check(Hash(fast.CaptureSnapshot()) == Hash(slow.CaptureSnapshot()), "hover step " + i + " pixels match");
+        }
+        int reused = fa.ReusedHostLayouts() - before;
+        Check(reused >= 12, "pure scroll/hover input reuses layout, got " + reused);
+        Check(slow.GetApp().ReusedHostLayouts() == 0, "plain offscreen forms never reuse");
+        Control list = fast.Find("list");
+        Check(list != null && list.ScrollTop() > 0, "list scrolled");
+
+        // 只画视口内的行
+        fast.ProcessOffscreenInput(13, 200, 150, 0, -120, 0, 0);
+        Canvas.TextStatEnable(true);
+        fast.CaptureSnapshot();
+        int drawn = Canvas.TextStat(0);
+        Canvas.TextStatEnable(false);
+        Check(drawn > 0 && drawn < 150, "scroll container paints visible rows only, got " + drawn);
+
+        // 请求重绘后的改动立即可见：不再沿用
+        slow.ProcessOffscreenInput(13, 200, 150, 0, -120, 0, 0);
+        slow.CaptureSnapshot();
+        Control tf = fast.Find("t20");
+        Control ts = slow.Find("t20");
+        tf.SetProp("text", "CHANGED");
+        ts.SetProp("text", "CHANGED");
+        fast.RequestRedraw();
+        fast.ProcessOffscreenInput(13, 200, 150, 0, 120, 0, 0);
+        slow.ProcessOffscreenInput(13, 200, 150, 0, 120, 0, 0);
+        Check(Hash(fast.CaptureSnapshot()) == Hash(slow.CaptureSnapshot()), "redraw request invalidates reuse");
+
+        // 滚轮路径上的用户处理器改了内容却没请求重绘：这一帧不沿用布局，改动立即可见
+        WheelProbe probe = new WheelProbe();
+        probe.fastText = tf;
+        probe.slowText = ts;
+        Control sl = slow.Find("list");
+        list.OnWheel(() => { probe.wheels = probe.wheels + 1; probe.fastText.SetProp("text", "WHEELED " + probe.wheels); });
+        sl.OnWheel(() => { probe.slowText.SetProp("text", "WHEELED " + probe.wheels); });
+        fast.CaptureSnapshot();
+        slow.CaptureSnapshot();
+        fast.ProcessOffscreenInput(13, 200, 150, 0, -120, 0, 0);
+        slow.ProcessOffscreenInput(13, 200, 150, 0, -120, 0, 0);
+        Check(probe.wheels == 1, "user wheel handler ran");
+        Check(Hash(fast.CaptureSnapshot()) == Hash(slow.CaptureSnapshot()), "user handler disables reuse");
+        fast.KeepOffscreenHost(false);
+        fast.CaptureSnapshot();
+        Console.WriteLine("GUI_SCROLL_LAYOUT_REUSE_OK");
+    }
+}
