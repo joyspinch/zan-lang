@@ -666,13 +666,15 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
             this.cpuFallback.Blur(surface, x, y, w, h, radius, slot, dirty, cornerRadius, cornerMask);
             return;
         }
-        this.batcher.Flush();
+        // 缓存命中只需贴回（批内一个实例），不打断批次；要重算模糊或先同步 CPU 像素时才提交在途批次，
+        // 让模糊读到它之前画的全部内容。
         GuiGlSurfaceTarget t = this.context.EnsureTarget(surface);
         if (t == null) {
+            this.batcher.Flush();
             this.cpuFallback.Blur(surface, x, y, w, h, radius, slot, dirty, cornerRadius, cornerMask);
             return;
         }
-        if (t.CpuAhead) { this.context.SyncFromCpu(surface); }
+        if (t.CpuAhead) { this.batcher.Flush(); this.context.SyncFromCpu(surface); }
         if (!surface.ClipHits(x, y, x + w, y + h)) { return; }
 
         int pad = radius * 2;
@@ -699,6 +701,7 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
             this.CompositeBlurred(surface, t, cs.Tex, x, y, w, h, hu0, hv0, hu1, hv1, cornerRadius, cornerMask);
             return;
         }
+        this.batcher.Flush();
         if (!covers) {
             // 只算裁剪内实际要合成的那部分：源区 = (区域 ∩ 裁剪) 外扩 pad，再夹回整块源区。
             int cx0 = surface.ClipX0 > x ? surface.ClipX0 : x;
@@ -755,10 +758,19 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
         float stepX = 1.0f / (float)this.blurCapW;
         float stepY = 1.0f / (float)this.blurCapH;
         int cur = 0;
+        // 要进缓存时最后一遍直接画进槽位纹理（同视口同源，逐纹素等于原先 ping-pong + Blit 的结果），省一次位块传送。
+        GuiGlBlurSlot dst = (useCache && covers) ? this.EnsureBlurSlotTexture(slot, bw, bh) : null;
+        bool lastIntoSlot = false;
         for (int p = 0; p < passes; p = p + 1) {
             int nxt = 1 - cur;
             float offsetScale = (float)(p + 1);
-            GuiGlBindings.BindFramebuffer(GuiGlBindings.GlFramebuffer, this.blurFbo[nxt]);
+            bool last = p == passes - 1;
+            if (last && dst != null) {
+                GuiGlBindings.BindFramebuffer(GuiGlBindings.GlFramebuffer, dst.Fbo);
+                lastIntoSlot = true;
+            } else {
+                GuiGlBindings.BindFramebuffer(GuiGlBindings.GlFramebuffer, this.blurFbo[nxt]);
+            }
             GuiGlBindings.Viewport(0, 0, bw, bh);
             GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, this.blurTex[cur]);
             GuiGlBindings.Uniform4f(this.uBlurUvRect, 0.0f, 0.0f, maxU, maxV);
@@ -768,30 +780,31 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
             GuiGlBindings.DrawArrays(GuiGlBindings.GlTriangles, 0, 6);
             cur = nxt;
         }
+        // 模糊各遍直接改了程序/VAO/FBO/混合状态，批次的状态缓存作废，下一次提交全量重设。
+        this.batcher.InvalidateState();
 
         float cu0 = ((float)(x - sx0) / (float)sw) * maxU;
         float cu1 = ((float)(x + w - sx0) / (float)sw) * maxU;
         float cv0 = ((float)(sy1 - (y + h)) / (float)sh) * maxV;
         float cv1 = ((float)(sy1 - y) / (float)sh) * maxV;
         uint compTex = this.blurTex[cur];
-        if (useCache && covers) {
-            GuiGlBlurSlot dst = this.EnsureBlurSlotTexture(slot, bw, bh);
-            if (dst != null) {
+        if (dst != null) {
+            if (!lastIntoSlot) {
                 GuiGlBindings.BindFramebuffer(GuiGlBindings.GlReadFramebuffer, this.blurFbo[cur]);
                 GuiGlBindings.BindFramebuffer(GuiGlBindings.GlDrawFramebuffer, dst.Fbo);
                 GuiGlBindings.BlitFramebuffer(0, 0, bw, bh, 0, 0, bw, bh,
                     GuiGlBindings.GlColorBufferBit, (uint)GuiGlBindings.GlNearest);
-                dst.Valid = true;
-                dst.SurfaceId = surface.Id;
-                dst.TargetGen = t.ColorTex;
-                dst.X = x; dst.Y = y; dst.W = w; dst.H = h; dst.Radius = radius;
-                dst.Sx0 = sx0; dst.Sy0 = sy0; dst.Sx1 = sx1; dst.Sy1 = sy1;
-                compTex = dst.Tex;
-                cu0 = (float)(x - sx0) / (float)sw;
-                cu1 = (float)(x + w - sx0) / (float)sw;
-                cv0 = (float)(sy1 - (y + h)) / (float)sh;
-                cv1 = (float)(sy1 - y) / (float)sh;
             }
+            dst.Valid = true;
+            dst.SurfaceId = surface.Id;
+            dst.TargetGen = t.ColorTex;
+            dst.X = x; dst.Y = y; dst.W = w; dst.H = h; dst.Radius = radius;
+            dst.Sx0 = sx0; dst.Sy0 = sy0; dst.Sx1 = sx1; dst.Sy1 = sy1;
+            compTex = dst.Tex;
+            cu0 = (float)(x - sx0) / (float)sw;
+            cu1 = (float)(x + w - sx0) / (float)sw;
+            cv0 = (float)(sy1 - (y + h)) / (float)sh;
+            cv1 = (float)(sy1 - y) / (float)sh;
         }
         this.CompositeBlurred(surface, t, compTex, x, y, w, h, cu0, cv0, cu1, cv1, cornerRadius, cornerMask);
     }
@@ -799,6 +812,15 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
     // Composite blurred region back onto target FBO with SDF rounded corners & clip
     private void CompositeBlurred(GuiSurface surface, GuiGlSurfaceTarget t, uint tex, int x, int y, int w, int h,
                                   float cu0, float cv0, float cu1, float cv1, int cornerRadius, int cornerMask) {
+        // 批内实例（kind 16）：纹理 v 轴向上，四边形左上角取 cv1、右下角取 cv0。
+        if (BeginGpuBatch(surface, GuiGlBatcher.ModeBlend)) {
+            this.batcher.SetBoundTexture(tex);
+            if (this.batcher.PushBlurCompositeQuad(surface, x, y, w, h, cu0, cv1, cu1, cv0, cornerRadius, cornerMask)) {
+                t.MarkDirty(x, y, x + w, y + h);
+            }
+            return;
+        }
+        this.batcher.Flush();
         GuiGlBindings.Disable(GuiGlBindings.GlScissorTest);
         GuiGlBindings.BindVertexArray(this.blurVao);
         GuiGlBindings.ActiveTexture(GuiGlBindings.GlTexture0);
