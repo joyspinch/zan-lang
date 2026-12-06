@@ -12,9 +12,10 @@
 # compiled program is run with that working directory (so it can resolve
 # relative paths, e.g. a self-hosting compiler reading a source file).
 
-# Script mode carries no project policy version; without this, while(TRUE)
-# treats TRUE as an (unset) variable and the run loop never executes.
+# Script mode carries no project policy version. Enable boolean literals for
+# while(TRUE) and IN_LIST for the leak-check argument check.
 cmake_policy(SET CMP0012 NEW)
+cmake_policy(SET CMP0057 NEW)
 
 if(NOT ZANC OR NOT SRC OR NOT EXPECTED OR NOT OUT_EXE)
   message(FATAL_ERROR "run_case.cmake: ZANC, SRC, EXPECTED and OUT_EXE are required")
