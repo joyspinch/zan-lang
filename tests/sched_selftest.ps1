@@ -161,7 +161,8 @@ if ($staleLease -and (Test-Path $stalePath)) {
 $wtPath = Join-Path $scratch 'wt-copy'
 $mainCommit = & git -C $root rev-parse --verify --quiet refs/heads/main
 $wtRef = if ($mainCommit) { $mainCommit } else { 'HEAD' }
-$mk = & git -C $root worktree add --detach $wtPath $wtRef 2>&1
+# The fixture path is deeper than the primary checkout on Windows CI.
+$mk = & git -c core.longpaths=true -C $root worktree add --detach $wtPath $wtRef 2>&1
 if ($LASTEXITCODE -eq 0) {
     $r = Invoke-Sched @{ Command = 'reap'; Apply = $true }
     if ($mainCommit) {
