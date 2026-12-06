@@ -1096,3 +1096,11 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
 - **效果**：vcall 0.74→0.10s、generic 0.63→0.12s、foreach 3.75→0.97s。foreach 剩余差距来自枚举器（堆上状态、每步版本检查与双重边界检查），不是 ARC。
 - **闭世界前提**：虚调用按模块内实现判定；运行时动态载入、覆写同名方法的外部 Zan 代码不在模型内。
 - `case_arc_neutral_call_parity`（`-O1 --check-leaks --arc-guard`）守住：可消的（接口/泛型约束/字段接收者、List 元素）与不可消的（被调方覆盖接收者所在槽、try 内抛出）。
+
+## 第 19 轮：`foreach` 遍历内建 List<T> 内联成索引循环（2026-12-05）
+
+- **剖面**：去掉循环 ARC 后 foreach 仍是 Stage0 的 4 倍。热循环里：ListEnumerator 是堆对象，idx/cur/list 每步写回内存；每步重查 list 非空、经 GetVersion 读版本、Count 与数组长度双重边界检查、索引器调用后读一次待决异常。LLVM 无法把堆对象字段留在寄存器。
+- **修法**（`MirLowerer.Foreach.zan`，在通用枚举器路径之前）：类型带前奏 List 的私有字段 `items/count/version` 与 `EnumerationModified()` 时，直接降成 `if (list == null) 跳过; ver0 = list.version; i = 0; 每步先比版本（变了就调 EnumerationModified 后退出），再比 count，x = list.items[i]`。可观察行为与 ListEnumerator 一致：空表零次、try 内变更抛 InvalidOperationException、否则 stderr 诊断并结束本次枚举；元素在循环体前拷出并 retain，循环体扩容/清空列表不影响当前元素。
+- **效果**：foreach 0.97→0.06s（Stage0 0.26s、C++ 0.05s）。
+- **注意**：Stage0 在 try 内的变更只打诊断不抛异常，与 zanc2 前奏的既有语义不同；本轮保持 zanc2 自己的语义。
+- `case_foreach_list_lowering`（`-O1 --check-leaks --arc-guard`）守住以上各条。

@@ -1,0 +1,141 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+// Partial MirLowerer: `foreach` over the built-in `List<T>` as an index loop over its fields.
+//
+// The generic path allocates a ListEnumerator object and keeps idx/cur in its fields, which
+// LLVM cannot keep in registers. The same observable behaviour, lowered inline:
+//   if (list == null) skip;  ver0 = list.version;  i = 0;
+//   cond: if (list.version != ver0) { list.EnumerationModified(); exit }   // throws in try,
+//         if (i >= list.count) exit;                                       // else stderr + stop
+//         x = list.items[i];  body;  i = i + 1;  goto cond
+// Recognised only when the type carries the prelude's private `items` / `count` / `version`
+// fields and the `EnumerationModified()` helper.
+public partial class MirLowerer {
+    private bool TryLowerForeachPreludeList(int nodeId, int iterLocal, int iterType) {
+        if (this.Interner == null) { return false; }
+        int unwrapped = this.Sema.Types.UnwrapRef(iterType);
+        SemaType ti = this.Sema.Types.GetType(unwrapped);
+        if (ti.Kind != TypeKind.GenericInst || ti.SymId <= 0) { return false; }
+        int ownerSym = ti.SymId;
+        Symbol os = this.Sema.Symbols.GetSymbol(ownerSym);
+        if (os.Kind != SymbolKind.Class || this.Interner.Get(os.NameId) != "List") { return false; }
+        int itemsSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("items"));
+        int countSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("count"));
+        int versionSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("version"));
+        int modSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("EnumerationModified"));
+        if (itemsSym <= 0 || countSym <= 0 || versionSym <= 0 || modSym <= 0) { return false; }
+        if (this.Sema.Symbols.GetSymbol(itemsSym).Kind != SymbolKind.Field ||
+            this.Sema.Symbols.GetSymbol(countSym).Kind != SymbolKind.Field ||
+            this.Sema.Symbols.GetSymbol(versionSym).Kind != SymbolKind.Field ||
+            this.Sema.Symbols.GetSymbol(modSym).Kind != SymbolKind.Method) {
+            return false;
+        }
+        List<int> tpS = this.Sema.Symbols.GetTypeParamList(ownerSym);
+        List<int> tpA = this.Sema.Types.GetTypeArgs(unwrapped);
+        int itemsType = this.SubstType(this.Sema.Types.SubstituteType(this.Sema.Symbols.GetSymbol(itemsSym).TypeId, tpS, tpA));
+        SemaType itemsTi = this.Sema.Types.GetType(itemsType);
+        if (itemsTi.Kind != TypeKind.Array || itemsTi.ElemTypeId <= 0) { return false; }
+        int elemType = itemsTi.ElemTypeId;
+
+        AstNode n = this.Arena.GetNode(nodeId);
+        SourceSpan sp = n.Span;
+        int i32 = this.Sema.Types.TypeI32;
+        int boolT = this.Sema.Types.TypeBool;
+
+        int condBB = this.curFunc.AddBlock();
+        int bodyBB = this.curFunc.AddBlock();
+        int stepBB = this.curFunc.AddBlock();
+        int modBB = this.curFunc.AddBlock();
+        int countBB = this.curFunc.AddBlock();
+        int startBB = this.curFunc.AddBlock();
+        int exitBB = this.curFunc.AddBlock();
+
+        int nonNull = this.EmitIsNonNullCheck(iterLocal, unwrapped, sp);
+        this.Terminate(MirTerm.MakeBranch(nonNull, startBB, exitBB, sp));
+
+        this.SwitchToBlock(startBB);
+        int ver0 = this.EmitListField(iterLocal, unwrapped, versionSym, i32, sp);
+        int idxLocal = this.AllocTemp(i32, sp);
+        this.Emit(MirInst.MakeConstInt(idxLocal, i32, 0L, sp));
+        this.Terminate(MirTerm.MakeGoto(condBB, sp));
+
+        this.SwitchToBlock(condBB);
+        int ver = this.EmitListField(iterLocal, unwrapped, versionSym, i32, sp);
+        int same = this.AllocTemp(boolT, sp);
+        this.Emit(MirInst.MakeCmp(same, boolT, TokenKind.EqEq, ver, ver0, MirInstFlags.None(), sp));
+        this.Terminate(MirTerm.MakeBranch(same, countBB, modBB, sp));
+
+        this.SwitchToBlock(countBB);
+        int cnt = this.EmitListField(iterLocal, unwrapped, countSym, i32, sp);
+        int more = this.AllocTemp(boolT, sp);
+        this.Emit(MirInst.MakeCmp(more, boolT, TokenKind.Less, idxLocal, cnt, MirInstFlags.None(), sp));
+        this.Terminate(MirTerm.MakeBranch(more, bodyBB, exitBB, sp));
+
+        this.SwitchToBlock(bodyBB);
+        int loopScopeDepth = this.scopes.Count;
+        this.jumpStack.Add(new JumpTarget(exitBB, stepBB, loopScopeDepth, true));
+        this.PushScope();
+
+        int varSymId = this.Sema.GetNodeSymbol(nodeId);
+        int varType = this.SubstType(this.Sema.GetNodeType(nodeId));
+        if (varType <= 0) { varType = elemType; }
+        // Items is read through the list (borrowed); the element is copied out before the body
+        // runs, so a body that grows the list (replacing the array) cannot invalidate it.
+        int arr = this.EmitListField(iterLocal, unwrapped, itemsSym, itemsType, sp);
+        int raw = this.AllocTemp(elemType, sp);
+        this.Emit(MirInst.MakeGetElem(raw, elemType, arr, idxLocal, sp));
+        bool varArc = this.NeedsArcType(varType);
+        int elemLocal = this.curFunc.AddLocal(n.NameId, varType, false, false, false, false, varArc, sp);
+        if (varSymId > 0) {
+            this.symToLocal[varSymId] = elemLocal;
+        }
+        this.Emit(MirInst.MakeCopy(elemLocal, varType, raw, sp));
+        if (varArc) {
+            this.Emit(MirInst.MakeArcOp(MirOp.Retain, elemLocal, varType, sp));
+            this.RegisterArcLocal(elemLocal);
+        }
+        this.FlushStmtTemps(sp);
+
+        this.LowerStmt(n.C);
+        this.PopScopeWithCleanup(sp);
+        this.jumpStack.RemoveAt(this.jumpStack.Count - 1);
+        if (!this.IsCurTerminated()) {
+            this.Terminate(MirTerm.MakeGoto(stepBB, sp));
+        }
+
+        this.SwitchToBlock(stepBB);
+        int one = this.AllocTemp(i32, sp);
+        this.Emit(MirInst.MakeConstInt(one, i32, 1L, sp));
+        int next = this.AllocTemp(i32, sp);
+        this.Emit(MirInst.MakeBinary(next, i32, TokenKind.Plus, idxLocal, one, MirInstFlags.None(), sp));
+        this.Emit(MirInst.MakeCopy(idxLocal, i32, next, sp));
+        this.Terminate(MirTerm.MakeGoto(condBB, sp));
+
+        this.SwitchToBlock(modBB);
+        List<int> mArgs = new List<int>();
+        mArgs.Add(iterLocal);
+        this.EmitDirectOrVirtualCall(-1, this.Sema.Types.TypeVoid, modSym, unwrapped, mArgs, sp);
+        if (!this.IsCurTerminated()) {
+            this.Terminate(MirTerm.MakeGoto(exitBB, sp));
+        }
+
+        this.SwitchToBlock(exitBB);
+        this.PopScopeWithCleanup(sp);
+        return true;
+    }
+
+    private int EmitListField(int listLocal, int listType, int fieldSym, int fieldType, SourceSpan sp) {
+        int fIdx = this.Sema.Symbols.GetSymbol(fieldSym).SlotIndex;
+        int fFlags = MirInstFlags.None();
+        this.ResolveFieldAccessLayout(listType, fieldSym, ref fIdx, ref fFlags);
+        int dst = this.AllocTemp(fieldType, sp);
+        this.Emit(MirInst.MakeGetField(dst, fieldType, listLocal, fieldSym, fIdx, fFlags, sp));
+        return dst;
+    }
+}
