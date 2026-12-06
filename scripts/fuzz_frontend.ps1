@@ -100,7 +100,8 @@ $frontendSources = @(
     'src/compiler_c/arena.c', 'src/compiler_c/diag.c', 'src/compiler_c/lexer.c',
     'src/compiler_c/ast.c', 'src/compiler_c/parser.c', 'src/compiler_c/nsresolve.c',
     'src/compiler_c/binder.c', 'src/compiler_c/checker.c', 'src/compiler_c/definite.c',
-    'src/compiler_c/builtin_api.c', 'tests/fuzz/fuzz_frontend.c'
+    'src/compiler_c/builtin_api.c', 'src/compiler_c/suggest.c',
+    'tests/fuzz/fuzz_frontend.c'
 )
 $clangArgs = @(
     '-O1', '-g', '-fsanitize=fuzzer,address', '-D_CRT_SECURE_NO_WARNINGS',
