@@ -5077,6 +5077,19 @@ set(_conf_skip_cases arc_net_publish embed_compress publish_design_embed shard_d
   # The dedicated wrapper preserves a 45-second watchdog around compile/run.
   process_capture_timeout)
 
+# The witness uses class destructors, which are supported by the pure Zan compiler.
+list(APPEND _conf_skip_cases generic_base_storage_arc)
+add_test(NAME case_generic_base_storage_arc
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_zanc2_stage2_exe}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/generic_base_storage_arc.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/generic_base_storage_arc.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/generic_base_storage_arc${_exe_ext}
+    -DSTDLIB_STAMP=${_stdlib_stamp}
+    -DZANC_ARGS=--auto-stdlib
+    -P ${CMAKE_SOURCE_DIR}/tests/run_case_modes.cmake)
+set_tests_properties(case_generic_base_storage_arc PROPERTIES TIMEOUT 180 LABELS stage2)
+
 add_test(NAME case_process_capture_timeout
   COMMAND ${CMAKE_COMMAND}
     -DZANC=$<TARGET_FILE:zanc>
