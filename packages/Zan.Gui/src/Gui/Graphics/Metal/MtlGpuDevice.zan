@@ -9,12 +9,11 @@
 // - 实例与上传暂存走三槽共享 MTLBuffer 环：槽位复用前等它上次的命令缓冲区完成，CPU 不与 GPU 抢写。
 // - 上屏：目标整幅 Blit 进窗口的双缓冲 IOSurface 纹理，提交并等到已调度后交给平台图层
 //   （与 GL 路径共用 MacPlatform.ShowGpuSurface，显示链路节奏不变）。
-#if MACOS && ARM64
+#if (MACOS || IOS) && ARM64
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using Gui.Graphics.Gpu;
-using Gui.Platform.MacOS;
 
 namespace Gui.Graphics.Metal;
 
@@ -167,7 +166,8 @@ public class MtlGpuDevice : IGpuDevice {
     public bool SupportsBlur() { return this.vfn[ProgBlur] != (nint)0 && this.vfn[ProgBcomp] != (nint)0; }
     public bool SwapsRedBlue(int format) { return false; }
     public int MaxTextureSize() { return 16384; }
-    public bool MakeCurrent() { return this.ready; }
+    // iOS：过后台 GPU 闸门（进后台后不得再提交命令）；macOS 恒为 ready。
+    public bool MakeCurrent() { return this.ready && MtlPresentHost.Enter(); }
 
     // ---- 初始化 ----
 
@@ -258,6 +258,8 @@ public class MtlGpuDevice : IGpuDevice {
             return false;
         }
         this.ready = true;
+        // iOS 后台闸门要求“前台交完已排队命令”时由宿主线程回调（macOS 为空操作）。
+        MtlPresentHost.InstallFinishHook(() => { this.Finish(); });
         MtlGpuDevice.Current = this;
         return true;
     }
@@ -1014,8 +1016,8 @@ public class MtlGpuDevice : IGpuDevice {
     private void ReleaseSlot(MtlPresentSlot s) {
         MtlObjc.Release(s.Tex0);
         MtlObjc.Release(s.Tex1);
-        MacGpuPresent.ReleaseSurface(s.Surf0);
-        MacGpuPresent.ReleaseSurface(s.Surf1);
+        MtlPresentHost.ReleaseSurface(s.Surf0);
+        MtlPresentHost.ReleaseSurface(s.Surf1);
         s.Tex0 = (nint)0;
         s.Tex1 = (nint)0;
         s.Surf0 = (nint)0;
@@ -1026,7 +1028,7 @@ public class MtlGpuDevice : IGpuDevice {
 
     public bool Present(uint target, nint hostWindow, int width, int height) {
         if (!this.ready || hostWindow == (nint)0 || width <= 0 || height <= 0) { return false; }
-        if (!MacGpuPresent.CanPresent(hostWindow)) { return false; }
+        if (!MtlPresentHost.CanPresent(hostWindow)) { return false; }
         uint th = 0U;
         MtlTex src = this.TargetTex(target, out th);
         if (src == null) { return false; }
@@ -1036,8 +1038,8 @@ public class MtlGpuDevice : IGpuDevice {
             // 旧表面可能还被在途命令写着：先把它们排空。
             this.Finish();
             this.ReleaseSlot(slot);
-            slot.Surf0 = MacGpuPresent.CreateSurface(width, height);
-            slot.Surf1 = MacGpuPresent.CreateSurface(width, height);
+            slot.Surf0 = MtlPresentHost.CreateSurface(width, height);
+            slot.Surf1 = MtlPresentHost.CreateSurface(width, height);
             if (slot.Surf0 != (nint)0) { slot.Tex0 = this.SurfaceTexture(slot.Surf0, width, height); }
             if (slot.Surf1 != (nint)0) { slot.Tex1 = this.SurfaceTexture(slot.Surf1, width, height); }
             if (slot.Tex0 == (nint)0 || slot.Tex1 == (nint)0) {
@@ -1057,7 +1059,7 @@ public class MtlGpuDevice : IGpuDevice {
             MtlObjc.Msg(fence, "waitUntilScheduled");
             MtlObjc.Release(fence);
         }
-        MacGpuPresent.Show(hostWindow, slot.Idx == 0 ? slot.Surf0 : slot.Surf1);
+        MtlPresentHost.Show(hostWindow, slot.Idx == 0 ? slot.Surf0 : slot.Surf1);
         return true;
     }
 
@@ -1112,6 +1114,7 @@ public class MtlGpuDevice : IGpuDevice {
         if (this.ready) { this.Finish(); }
         this.ReleaseAll();
         this.ready = false;
+        MtlPresentHost.InstallFinishHook(null);
     }
 }
 
