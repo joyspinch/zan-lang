@@ -4632,6 +4632,28 @@ add_test(NAME conformance_gui_hidpi_render
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 set_tests_properties(conformance_gui_hidpi_render PROPERTIES
     TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+# 帧剖析器：GuiFrameProfiler 经 App 开帧/上屏/收帧时间戳记录每帧渲染与上屏微秒耗时、刷新率预算、日志汇总。
+add_test(NAME conformance_gui_frame_profiler
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=$<TARGET_FILE:zanc>
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/frame_profiler_test.zan
+    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_frame_profiler.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_frame_profiler${_exe_ext}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+set_tests_properties(conformance_gui_frame_profiler PROPERTIES
+    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+# ListView 未定高时按画布裁剪只画可见行；Canvas.IsRectInClip 同时按画布边界判可见。
+add_test(NAME conformance_gui_listview_clip_cull
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=$<TARGET_FILE:zanc>
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/listview_clip_cull_test.zan
+    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_listview_clip_cull.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_listview_clip_cull${_exe_ext}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+set_tests_properties(conformance_gui_listview_clip_cull PROPERTIES
+    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
 # 标记 p/h1–h6（Typography）正文在 items：须经 AddDocumentText 接上，
 # 否则标题/段落整段空白；label/button 正文不得重复。
