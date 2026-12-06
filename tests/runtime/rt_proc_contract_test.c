@@ -185,7 +185,8 @@ static void closed_streams(const char *self) {
     close(0);
     close(1);
     close(2);
-    int ok = zan_proc_start_program_safe("/bin/true", "") == 0 &&
+    /* /bin/sh is available on both hosts and exits on /dev/null stdin. */
+    int ok = zan_proc_start_program_safe("/bin/sh", "") == 0 &&
              zan_proc_start_program_safe("/zan-no-such-program-7f4a", "") == -1;
     char *buf = NULL;
     int32_t len = 0, code = 0;
