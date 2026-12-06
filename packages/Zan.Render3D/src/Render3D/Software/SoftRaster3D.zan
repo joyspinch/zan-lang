@@ -27,18 +27,25 @@ public sealed class SoftRaster3D {
     public const int CullFront = 2;
     public const int MaxClipPlanes = 6;
 
-    const int Stride = 17;
-    const int MaxPolyVerts = 16;
+    internal const int Stride = 17;
+    internal const int MaxPolyVerts = 16;
     // 命令记录：36 个 4 字节槽。[0] 种类 [1] 标志 [2] 实体 ID [3..6] x0,y0,x1,y1（已按剪裁窗口钳位）
-    const int CmdSlots = 36;
-    const int CmdTri = 1;
-    const int CmdLine = 2;
-    const int FlagDepthTest = 1;
-    const int FlagDepthWrite = 2;
-    const int FlagBlend = 4;
-    const int FlagWriteIds = 8;
+    internal const int CmdSlots = 36;
+    internal const int CmdBytes = 144;
+    internal const int CmdTri = 1;
+    internal const int CmdLine = 2;
+    internal const int FlagDepthTest = 1;
+    internal const int FlagDepthWrite = 2;
+    internal const int FlagBlend = 4;
+    internal const int FlagWriteIds = 8;
     // 命令缓冲上限（条）；满了先 Flush，次序不变
     const int CmdFlushAt = 16384;
+    // 延迟几何：每个作业最多处理的图元数（大网格拆成多个作业以均衡多核）
+    const int JobPrims = 512;
+    // 作业表：8 个 4 字节槽。[0] 绘制序号 [1] p0 [2] p1 [3] 输出起点（条）[4] 容量 [5] 实际条数 [6] 通过图元数 [7] 1=在溢出区
+    const int JobSlots = 8;
+    // 裁剪最坏情况：一个三角形扇出的三角形数（MaxPolyVerts - 2）
+    const int MaxFan = 14;
 
     int width;
     int height;
@@ -57,10 +64,6 @@ public sealed class SoftRaster3D {
     float[] lightIntensity;
     float[] lightWrap;
     int lightCount;
-
-    float[] polyA;
-    float[] polyB;
-    float[] tri;
 
     int scX0;
     int scY0;
@@ -90,9 +93,21 @@ public sealed class SoftRaster3D {
     int linesDrawn;
     long pixelsWritten;
 
-    nint cmdPtr;
-    int cmdCount;
+    // 几何前端（立即模式）与状态快照
+    SoftGeometry3D main;
+    nint snap;
     nint writtenCell;
+    // 延迟几何：绘制记录（快照 + 网格参数）、作业表、命令区、溢出区
+    nint drawRecs;
+    int drawCount;
+    int drawCap;
+    nint jobs;
+    int jobCap;
+    nint arena;
+    long arenaCap;
+    nint spill;
+    long spillCap;
+    int drawsWithOutput;
     // 放大上屏用的输出缓冲（PresentScaled）
     nint outPtr;
     int outCapacity;
@@ -101,6 +116,10 @@ public sealed class SoftRaster3D {
 
     // 并行光栅化（默认开；单核 / WASM 自动串行）。关掉后 Flush 在调用线程上串行执行，结果逐位相同。
     public bool ParallelRaster;
+    // 延迟几何（默认关）：DrawTriangles / DrawLines 只录状态快照与网格指针，Flush 时多核并行做变换 / 裁剪 / 着色，
+    // 再按行带光栅化；输出与立即模式逐位一致。调用方须保证网格内存在 Flush 前不变不释放；
+    // 此模式下 Draw* 返回提交的图元数，实际通过数见 Flush 后的 TrianglesDrawn / LinesDrawn / DrawsWithOutput。
+    public bool DeferGeometry;
 
     public SoftRaster3D() {
         this.mvp = new float[16];
@@ -109,9 +128,8 @@ public sealed class SoftRaster3D {
         this.lightDir = new float[9];
         this.lightIntensity = new float[3];
         this.lightWrap = new float[3];
-        this.polyA = new float[MaxPolyVerts * Stride];
-        this.polyB = new float[MaxPolyVerts * Stride];
-        this.tri = new float[3 * 9];
+        this.main = new SoftGeometry3D();
+        this.main.Owner = this;
         this.serial = 1UL;
         this.outSerial = 1UL;
         this.ParallelRaster = true;
@@ -146,8 +164,10 @@ public sealed class SoftRaster3D {
 
     public int Width { get { return this.width; } }
     public int Height { get { return this.height; } }
-    public int TrianglesDrawn { get { return this.trianglesDrawn; } }
-    public int LinesDrawn { get { return this.linesDrawn; } }
+    public int TrianglesDrawn { get { this.FlushDeferred(); return this.trianglesDrawn; } }
+    public int LinesDrawn { get { this.FlushDeferred(); return this.linesDrawn; } }
+    // 至少通过一个图元的绘制调用累计数（延迟几何下由调用方取差值统计"画出的物体数"）。
+    public int DrawsWithOutput { get { this.FlushDeferred(); return this.drawsWithOutput; } }
     public long PixelsWritten { get { this.Flush(); return this.pixelsWritten; } }
     public nint ColorPtr { get { this.Flush(); return this.colorPtr; } }
 
@@ -182,10 +202,16 @@ public sealed class SoftRaster3D {
     }
 
     public void Dispose() {
-        this.cmdCount = 0;
+        this.main.Count = 0;
+        this.drawCount = 0;
         this.FreeBuffers();
         if (this.bitmapPtr != 0) { NativeMemory.Free(this.bitmapPtr); this.bitmapPtr = 0; }
-        if (this.cmdPtr != 0) { NativeMemory.Free(this.cmdPtr); this.cmdPtr = 0; }
+        if (this.main.Out != 0) { NativeMemory.Free(this.main.Out); this.main.Out = 0; this.main.Cap = 0; }
+        if (this.snap != 0) { NativeMemory.Free(this.snap); this.snap = 0; }
+        if (this.drawRecs != 0) { NativeMemory.Free(this.drawRecs); this.drawRecs = 0; this.drawCap = 0; }
+        if (this.jobs != 0) { NativeMemory.Free(this.jobs); this.jobs = 0; this.jobCap = 0; }
+        if (this.arena != 0) { NativeMemory.Free(this.arena); this.arena = 0; this.arenaCap = 0L; }
+        if (this.spill != 0) { NativeMemory.Free(this.spill); this.spill = 0; this.spillCap = 0L; }
         if (this.writtenCell != 0) { NativeMemory.Free(this.writtenCell); this.writtenCell = 0; }
         if (this.outPtr != 0) { NativeMemory.Free(this.outPtr); this.outPtr = 0; }
         if (this.outBitmapPtr != 0) { NativeMemory.Free(this.outBitmapPtr); this.outBitmapPtr = 0; }
@@ -238,6 +264,7 @@ public sealed class SoftRaster3D {
         }
         this.trianglesDrawn = 0;
         this.linesDrawn = 0;
+        this.drawsWithOutput = 0;
         this.pixelsWritten = 0L;
     }
 
@@ -259,37 +286,42 @@ public sealed class SoftRaster3D {
 
     // ---- 命令缓冲 ----
 
-    // 取下一条命令记录的地址（满了先执行已录命令）。
-    nint NextCmd() {
-        if (this.cmdPtr == 0) {
-            this.cmdPtr = NativeMemory.Alloc((nint)(CmdFlushAt * CmdSlots * 4));
-            if (this.cmdPtr == 0) { return 0; }
+    // 立即模式的命令区与快照（惰性分配）。
+    bool EnsureImmediate() {
+        if (this.main.Out == 0) {
+            this.main.Out = NativeMemory.Alloc((nint)(CmdFlushAt * CmdBytes));
+            if (this.main.Out == 0) { return false; }
+            this.main.Cap = CmdFlushAt;
+            this.main.Count = 0;
         }
-        if (this.cmdCount >= CmdFlushAt) { this.Flush(); }
-        nint rec = this.cmdPtr + (nint)(this.cmdCount * CmdSlots * 4);
-        this.cmdCount = this.cmdCount + 1;
-        return rec;
+        if (this.snap == 0) {
+            this.snap = NativeMemory.Alloc((nint)(SoftGeometry3D.SnapSlots * 4));
+            if (this.snap == 0) { return false; }
+        }
+        return true;
     }
 
-    // 执行所有已录命令（多核时按行带并行）。读像素 / 清屏 / 取位图 / 调尺寸前自动调用。
+    // 执行所有已录命令 / 延迟绘制（多核时并行）。读像素 / 清屏 / 取位图 / 调尺寸前自动调用。
     public void Flush() {
-        int count = this.cmdCount;
+        this.FlushDeferred();
+        this.FlushImmediate();
+    }
+
+    // 执行立即模式已录命令（命令区满时由几何前端回调）。
+    internal void FlushImmediate() {
+        int count = this.main.Count;
         if (count == 0) { return; }
-        this.cmdCount = 0;
+        this.main.Count = 0;
         if (this.colorPtr == 0) { return; }
-        nint cmds = this.cmdPtr;
+        nint cmds = this.main.Out;
         nint cp = this.colorPtr;
         nint dp = this.depthPtr;
         nint ip = this.idPtr;
         int W = this.width;
         int n = W * this.height;
         if (this.UseParallel(this.height)) {
-            if (this.writtenCell == 0) {
-                this.writtenCell = NativeMemory.Alloc((nint)8);
-                if (this.writtenCell == 0) { return; }
-            }
-            nint cell = this.writtenCell;
-            new Span<long>(cell, 1)[0] = 0L;
+            nint cell = this.WrittenCell();
+            if (cell == 0) { return; }
             Parallel.ForRange(0, this.height, (int ys, int ye) => {
                 long wr = ExecRange(cmds, count, cp, dp, ip, W, n, ys, ye);
                 if (wr != 0L) { AtomicInt.NativeAdd(cell, wr); }
@@ -300,10 +332,284 @@ public sealed class SoftRaster3D {
         }
     }
 
+    nint WrittenCell() {
+        if (this.writtenCell == 0) {
+            this.writtenCell = NativeMemory.Alloc((nint)8);
+            if (this.writtenCell == 0) { return 0; }
+        }
+        new Span<long>(this.writtenCell, 1)[0] = 0L;
+        return this.writtenCell;
+    }
+
+    // 当前状态写成快照（布局见 SoftGeometry3D.S*），附带本次绘制的网格参数。
+    void WriteSnapshot(nint dst, int kind, nint verts, int vcount, int strideFloats, int posOff, int normOff, int colOff,
+                       nint idx, int icount) {
+        Span<float> f = new Span<float>(dst, SoftGeometry3D.SnapSlots);
+        Span<int> n = new Span<int>(dst, SoftGeometry3D.SnapSlots);
+        for (int i = 0; i < 16; i = i + 1) {
+            f[SoftGeometry3D.SMvp + i] = this.mvp[i];
+            f[SoftGeometry3D.SModel + i] = this.model[i];
+        }
+        n[SoftGeometry3D.SPlaneCount] = this.planeCount;
+        for (int i = 0; i < this.planeCount * 4; i = i + 1) { f[SoftGeometry3D.SPlanes + i] = this.planes[i]; }
+        n[SoftGeometry3D.SLightCount] = this.lightCount;
+        for (int i = 0; i < 9; i = i + 1) { f[SoftGeometry3D.SLightDir + i] = this.lightDir[i]; }
+        for (int i = 0; i < 3; i = i + 1) {
+            f[SoftGeometry3D.SLightInt + i] = this.lightIntensity[i];
+            f[SoftGeometry3D.SLightWrap + i] = this.lightWrap[i];
+        }
+        f[SoftGeometry3D.SAmbient] = this.Ambient;
+        f[SoftGeometry3D.SShadeMin] = this.ShadeMin;
+        f[SoftGeometry3D.SShadeMax] = this.ShadeMax;
+        n[SoftGeometry3D.SShadeMode] = this.ShadeMode;
+        n[SoftGeometry3D.SDoubleSided] = this.DoubleSidedLighting ? 1 : 0;
+        n[SoftGeometry3D.SZeroToOne] = this.ZeroToOneDepth ? 1 : 0;
+        n[SoftGeometry3D.SCull] = this.CullMode;
+        n[SoftGeometry3D.STint] = this.TintArgb;
+        n[SoftGeometry3D.SHighlight] = this.HighlightArgb;
+        f[SoftGeometry3D.SHighlightAmount] = this.HighlightAmount;
+        f[SoftGeometry3D.SAlphaScale] = this.AlphaScale;
+        f[SoftGeometry3D.SLineBias] = this.LineDepthBias;
+        n[SoftGeometry3D.SLineWidth] = this.LineWidth;
+        n[SoftGeometry3D.SFlags] = (this.DepthTest ? FlagDepthTest : 0) | (this.DepthWrite ? FlagDepthWrite : 0)
+            | (this.Blend ? FlagBlend : 0) | (this.WriteIds ? FlagWriteIds : 0);
+        n[SoftGeometry3D.SEntity] = this.EntityId;
+        n[SoftGeometry3D.SScissor] = this.scX0;
+        n[SoftGeometry3D.SScissor + 1] = this.scY0;
+        n[SoftGeometry3D.SScissor + 2] = this.scX1;
+        n[SoftGeometry3D.SScissor + 3] = this.scY1;
+        n[SoftGeometry3D.SWidth] = this.width;
+        n[SoftGeometry3D.SHeight] = this.height;
+        n[SoftGeometry3D.SKind] = kind;
+        n[SoftGeometry3D.SVcount] = vcount;
+        n[SoftGeometry3D.SStride] = strideFloats;
+        n[SoftGeometry3D.SPosOff] = posOff;
+        n[SoftGeometry3D.SNormOff] = normOff;
+        n[SoftGeometry3D.SColOff] = colOff;
+        n[SoftGeometry3D.SIcount] = icount;
+        new Span<nint>(dst + (nint)(SoftGeometry3D.SVerts * 4), 1)[0] = verts;
+        new Span<nint>(dst + (nint)(SoftGeometry3D.SIdx * 4), 1)[0] = idx;
+    }
+
+    // 提交一次绘制：立即模式当场跑几何前端；延迟模式只录快照。返回通过（延迟：提交）的图元数。
+    int Submit(int kind, nint verts, int vcount, int strideFloats, int posOff, int normOff, int colOff,
+               nint idx, int icount) {
+        int prims = SoftGeometry3D.PrimCount(kind, vcount, idx, icount);
+        if (prims <= 0) { return 0; }
+        if (this.DeferGeometry) {
+            this.FlushImmediate();
+            if (this.drawCount >= this.drawCap) {
+                int cap = this.drawCap < 256 ? 256 : this.drawCap * 2;
+                nint nr = NativeMemory.Alloc((nint)((long)cap * (long)(SoftGeometry3D.SnapSlots * 4)));
+                if (nr == 0) { return 0; }
+                if (this.drawRecs != 0) {
+                    NativeMemory.Copy(nr, this.drawRecs, (nint)((long)this.drawCount * (long)(SoftGeometry3D.SnapSlots * 4)));
+                    NativeMemory.Free(this.drawRecs);
+                }
+                this.drawRecs = nr;
+                this.drawCap = cap;
+            }
+            nint rec = this.drawRecs + (nint)((long)this.drawCount * (long)(SoftGeometry3D.SnapSlots * 4));
+            this.WriteSnapshot(rec, kind, verts, vcount, strideFloats, posOff, normOff, colOff, idx, icount);
+            this.drawCount = this.drawCount + 1;
+            return prims;
+        }
+        this.FlushDeferred();
+        if (!this.EnsureImmediate()) { return 0; }
+        this.WriteSnapshot(this.snap, kind, verts, vcount, strideFloats, posOff, normOff, colOff, idx, icount);
+        this.main.Load(this.snap);
+        int drawn = this.main.ProcessDraw(this.snap, 0, prims);
+        if (kind == SoftGeometry3D.KindLines) {
+            this.linesDrawn = this.linesDrawn + drawn;
+        } else {
+            this.trianglesDrawn = this.trianglesDrawn + drawn;
+        }
+        if (drawn > 0) { this.drawsWithOutput = this.drawsWithOutput + 1; }
+        return drawn;
+    }
+
+    // 延迟几何的两阶段执行：
+    // 1) 绘制按 JobPrims 拆成作业，按估计条数前缀和划出各自的命令区，多核并行跑几何前端（每个工作块一份前端）；
+    //    估计不足的作业在调用线程上按最坏容量重做进溢出区；
+    // 2) 按行带并行光栅化，每条带按作业（= 提交）顺序执行全部命令，与立即模式逐位一致。
+    void FlushDeferred() {
+        int dc = this.drawCount;
+        if (dc == 0) { return; }
+        this.drawCount = 0;
+        if (this.colorPtr == 0) { return; }
+        int rs = SoftGeometry3D.SnapSlots * 4;
+        // 作业数
+        long jc = 0L;
+        for (int d = 0; d < dc; d = d + 1) {
+            Span<int> r = new Span<int>(this.drawRecs + (nint)((long)d * (long)rs), SoftGeometry3D.SnapSlots);
+            nint idx = new Span<nint>(this.drawRecs + (nint)((long)d * (long)rs + (long)(SoftGeometry3D.SIdx * 4)), 1)[0];
+            int prims = SoftGeometry3D.PrimCount(r[SoftGeometry3D.SKind], r[SoftGeometry3D.SVcount], idx, r[SoftGeometry3D.SIcount]);
+            jc = jc + (long)((prims + JobPrims - 1) / JobPrims);
+        }
+        if (jc <= 0L || jc > 100000000L) { return; }
+        int jobCount = (int)jc;
+        if (jobCount > this.jobCap) {
+            if (this.jobs != 0) { NativeMemory.Free(this.jobs); }
+            int cap = jobCount < 1024 ? 1024 : jobCount + jobCount / 2;
+            this.jobs = NativeMemory.Alloc((nint)((long)cap * (long)(JobSlots * 4)));
+            this.jobCap = this.jobs != 0 ? cap : 0;
+            if (this.jobs == 0) { return; }
+        }
+        Span<int> jt = new Span<int>(this.jobs, jobCount * JobSlots);
+        long total = 0L;
+        int j = 0;
+        for (int d = 0; d < dc; d = d + 1) {
+            Span<int> r = new Span<int>(this.drawRecs + (nint)((long)d * (long)rs), SoftGeometry3D.SnapSlots);
+            nint idx = new Span<nint>(this.drawRecs + (nint)((long)d * (long)rs + (long)(SoftGeometry3D.SIdx * 4)), 1)[0];
+            int kind = r[SoftGeometry3D.SKind];
+            int prims = SoftGeometry3D.PrimCount(kind, r[SoftGeometry3D.SVcount], idx, r[SoftGeometry3D.SIcount]);
+            for (int p0 = 0; p0 < prims; p0 = p0 + JobPrims) {
+                int p1 = p0 + JobPrims < prims ? p0 + JobPrims : prims;
+                int np = p1 - p0;
+                // 三角形：多数一进一出，留 1/8 余量给裁剪扇出；线段一进一出
+                int est = kind == SoftGeometry3D.KindLines ? np + 4 : np + np / 8 + 16;
+                int o = j * JobSlots;
+                jt[o] = d; jt[o + 1] = p0; jt[o + 2] = p1;
+                jt[o + 3] = (int)total; jt[o + 4] = est; jt[o + 5] = 0; jt[o + 6] = 0; jt[o + 7] = 0;
+                total = total + (long)est;
+                j = j + 1;
+            }
+        }
+        if (total > 2000000000L / (long)CmdBytes) { total = 2000000000L / (long)CmdBytes; }
+        if (total > this.arenaCap) {
+            if (this.arena != 0) { NativeMemory.Free(this.arena); }
+            long cap = total + total / 4;
+            this.arena = NativeMemory.Alloc((nint)(cap * (long)CmdBytes));
+            this.arenaCap = this.arena != 0 ? cap : 0L;
+            if (this.arena == 0) { return; }
+        }
+        nint recs = this.drawRecs;
+        nint jobsP = this.jobs;
+        nint ar = this.arena;
+        if (this.ParallelRaster && jobCount > 1 && Parallel.ProcessorCount > 1) {
+            // 每个作业映射到 [j*64, j*64+64)，保证作业数不足 64 时也能分到多核；作业起点落在块内的归该块处理
+            Parallel.ForRange(0, jobCount * 64, (int s, int e) => {
+                int j0 = (s + 63) / 64;
+                int j1 = (e + 63) / 64;
+                if (j0 < j1) { GeometryJobs(recs, jobsP, ar, j0, j1); }
+            });
+        } else {
+            GeometryJobs(recs, jobsP, ar, 0, jobCount);
+        }
+        // 估计不足的作业：按最坏容量串行重做进溢出区
+        long spillUsed = 0L;
+        SoftGeometry3D redo = null;
+        for (int k = 0; k < jobCount; k = k + 1) {
+            int o = k * JobSlots;
+            if (jt[o + 5] >= 0) { continue; }
+            long need = (long)(jt[o + 2] - jt[o + 1]) * (long)MaxFan + 16L;
+            if (spillUsed + need > this.spillCap) {
+                long cap = (spillUsed + need) * 2L;
+                nint ns = NativeMemory.Alloc((nint)(cap * (long)CmdBytes));
+                if (ns == 0) { jt[o + 5] = 0; continue; }
+                if (this.spill != 0) {
+                    if (spillUsed > 0L) { NativeMemory.Copy(ns, this.spill, (nint)(spillUsed * (long)CmdBytes)); }
+                    NativeMemory.Free(this.spill);
+                }
+                this.spill = ns;
+                this.spillCap = cap;
+            }
+            if (redo == null) { redo = new SoftGeometry3D(); }
+            nint rec = recs + (nint)((long)jt[o] * (long)rs);
+            redo.Load(rec);
+            redo.Out = this.spill + (nint)(spillUsed * (long)CmdBytes);
+            redo.Count = 0;
+            redo.Cap = (int)need;
+            redo.Overflow = false;
+            int drawn = redo.ProcessDraw(rec, jt[o + 1], jt[o + 2]);
+            jt[o + 3] = (int)spillUsed;
+            jt[o + 5] = redo.Overflow ? 0 : redo.Count;
+            jt[o + 6] = drawn;
+            jt[o + 7] = 1;
+            spillUsed = spillUsed + need;
+        }
+        // 统计（每个绘制：通过图元数之和 > 0 记一次）
+        int lastDraw = -1;
+        int drawDrawn = 0;
+        for (int k = 0; k < jobCount; k = k + 1) {
+            int o = k * JobSlots;
+            int d = jt[o];
+            if (d != lastDraw) {
+                if (drawDrawn > 0) { this.drawsWithOutput = this.drawsWithOutput + 1; }
+                lastDraw = d;
+                drawDrawn = 0;
+            }
+            drawDrawn = drawDrawn + jt[o + 6];
+            int kind = new Span<int>(recs + (nint)((long)d * (long)rs), SoftGeometry3D.SnapSlots)[SoftGeometry3D.SKind];
+            if (kind == SoftGeometry3D.KindLines) {
+                this.linesDrawn = this.linesDrawn + jt[o + 6];
+            } else {
+                this.trianglesDrawn = this.trianglesDrawn + jt[o + 6];
+            }
+        }
+        if (drawDrawn > 0) { this.drawsWithOutput = this.drawsWithOutput + 1; }
+        // 2) 按行带光栅化
+        nint sp = this.spill;
+        nint cp = this.colorPtr;
+        nint dp = this.depthPtr;
+        nint ip = this.idPtr;
+        int W = this.width;
+        int n = W * this.height;
+        if (this.UseParallel(this.height)) {
+            nint cell = this.WrittenCell();
+            if (cell == 0) { return; }
+            Parallel.ForRange(0, this.height, (int ys, int ye) => {
+                long wr = ExecJobs(jobsP, jobCount, ar, sp, cp, dp, ip, W, n, ys, ye);
+                if (wr != 0L) { AtomicInt.NativeAdd(cell, wr); }
+            });
+            this.pixelsWritten = this.pixelsWritten + AtomicInt.NativeLoad(cell);
+        } else {
+            this.pixelsWritten = this.pixelsWritten + ExecJobs(jobsP, jobCount, ar, sp, cp, dp, ip, W, n, 0, this.height);
+        }
+    }
+
+    // 跑作业 [j0, j1) 的几何前端（一个工作块一份前端；快照相同的相邻作业不重复 Load）。
+    static void GeometryJobs(nint recs, nint jobsP, nint ar, int j0, int j1) {
+        SoftGeometry3D g = new SoftGeometry3D();
+        int rs = SoftGeometry3D.SnapSlots * 4;
+        Span<int> jt = new Span<int>(jobsP + (nint)((long)j0 * (long)(JobSlots * 4)), (j1 - j0) * JobSlots);
+        int loaded = -1;
+        for (int k = 0; k < j1 - j0; k = k + 1) {
+            int o = k * JobSlots;
+            int d = jt[o];
+            nint rec = recs + (nint)((long)d * (long)rs);
+            if (d != loaded) {
+                g.Load(rec);
+                loaded = d;
+            }
+            g.Out = ar + (nint)((long)jt[o + 3] * (long)CmdBytes);
+            g.Count = 0;
+            g.Cap = jt[o + 4];
+            g.Overflow = false;
+            int drawn = g.ProcessDraw(rec, jt[o + 1], jt[o + 2]);
+            jt[o + 5] = g.Overflow ? -1 : g.Count;
+            jt[o + 6] = drawn;
+        }
+    }
+
+    static long ExecJobs(nint jobsP, int jobCount, nint ar, nint sp, nint cp, nint dp, nint ip, int W, int n,
+                         int ys, int ye) {
+        Span<int> jt = new Span<int>(jobsP, jobCount * JobSlots);
+        long written = 0L;
+        for (int k = 0; k < jobCount; k = k + 1) {
+            int o = k * JobSlots;
+            int cnt = jt[o + 5];
+            if (cnt <= 0) { continue; }
+            nint basePtr = jt[o + 7] != 0 ? sp : ar;
+            written = written + ExecRange(basePtr + (nint)((long)jt[o + 3] * (long)CmdBytes), cnt, cp, dp, ip, W, n, ys, ye);
+        }
+        return written;
+    }
+
     static long ExecRange(nint cmds, int count, nint cp, nint dp, nint ip, int W, int n, int ys, int ye) {
         long written = 0L;
         for (int i = 0; i < count; i = i + 1) {
-            nint rec = cmds + (nint)(i * CmdSlots * 4);
+            nint rec = cmds + (nint)(i * CmdBytes);
             Span<int> hd = new Span<int>(rec, 7);
             int y0 = hd[4];
             int y1 = hd[6];
@@ -415,19 +721,7 @@ public sealed class SoftRaster3D {
     public int DrawTriangles(nint verts, int vcount, int strideFloats, int posOff, int normOff, int colOff,
                              nint idx, int icount) {
         if (this.colorPtr == 0 || verts == 0 || vcount <= 0 || strideFloats <= 0) { return 0; }
-        Span<float> v = new Span<float>(verts, vcount * strideFloats);
-        int n = idx != 0 ? icount : vcount;
-        Span<int> ix = new Span<int>(idx != 0 ? idx : verts, idx != 0 ? icount : 0);
-        int drawn = 0;
-        for (int t = 0; t + 2 < n; t = t + 3) {
-            int i0 = idx != 0 ? ix[t] : t;
-            int i1 = idx != 0 ? ix[t + 1] : t + 1;
-            int i2 = idx != 0 ? ix[t + 2] : t + 2;
-            if (i0 < 0 || i1 < 0 || i2 < 0 || i0 >= vcount || i1 >= vcount || i2 >= vcount) { continue; }
-            if (this.Triangle(v, strideFloats, posOff, normOff, colOff, i0, i1, i2)) { drawn = drawn + 1; }
-        }
-        this.trianglesDrawn = this.trianglesDrawn + drawn;
-        return drawn;
+        return this.Submit(SoftGeometry3D.KindTriangles, verts, vcount, strideFloats, posOff, normOff, colOff, idx, icount);
     }
 
     // 托管数组版本（同布局）。
@@ -445,255 +739,17 @@ public sealed class SoftRaster3D {
             for (int i = 0; i < ic; i = i + 1) { is2[i] = idx[i]; }
         }
         int r = this.DrawTriangles(vp, verts.Length / strideFloats, strideFloats, posOff, normOff, colOff, ip, ic);
+        // 延迟几何下记录引用的是临时缓冲：释放前先执行
+        this.FlushDeferred();
         NativeMemory.Free(vp);
         if (ip != 0) { NativeMemory.Free(ip); }
         return r;
     }
 
-    bool Triangle(Span<float> v, int stride, int posOff, int normOff, int colOff, int i0, int i1, int i2) {
-        float[] a = this.polyA;
-        float[] m = this.mvp;
-        float[] w = this.model;
-        // 世界空间面法线（Flat 着色用）
-        float wx0 = 0.0f; float wy0 = 0.0f; float wz0 = 0.0f;
-        float wx1 = 0.0f; float wy1 = 0.0f; float wz1 = 0.0f;
-        float wx2 = 0.0f; float wy2 = 0.0f; float wz2 = 0.0f;
-        for (int k = 0; k < 3; k = k + 1) {
-            int vi = k == 0 ? i0 : (k == 1 ? i1 : i2);
-            int b = vi * stride;
-            float px = v[b + posOff];
-            float py = v[b + posOff + 1];
-            float pz = v[b + posOff + 2];
-            int o = k * Stride;
-            a[o] = m[0] * px + m[1] * py + m[2] * pz + m[3];
-            a[o + 1] = m[4] * px + m[5] * py + m[6] * pz + m[7];
-            a[o + 2] = m[8] * px + m[9] * py + m[10] * pz + m[11];
-            a[o + 3] = m[12] * px + m[13] * py + m[14] * pz + m[15];
-            if (colOff >= 0) {
-                a[o + 4] = v[b + colOff]; a[o + 5] = v[b + colOff + 1];
-                a[o + 6] = v[b + colOff + 2]; a[o + 7] = v[b + colOff + 3];
-            } else {
-                a[o + 4] = 1.0f; a[o + 5] = 1.0f; a[o + 6] = 1.0f; a[o + 7] = 1.0f;
-            }
-            float wx = w[0] * px + w[1] * py + w[2] * pz + w[3];
-            float wy = w[4] * px + w[5] * py + w[6] * pz + w[7];
-            float wz = w[8] * px + w[9] * py + w[10] * pz + w[11];
-            if (k == 0) { wx0 = wx; wy0 = wy; wz0 = wz; }
-            else if (k == 1) { wx1 = wx; wy1 = wy; wz1 = wz; }
-            else { wx2 = wx; wy2 = wy; wz2 = wz; }
-            if (normOff >= 0) {
-                float nx = v[b + normOff];
-                float ny = v[b + normOff + 1];
-                float nz = v[b + normOff + 2];
-                a[o + 8] = w[0] * nx + w[1] * ny + w[2] * nz;
-                a[o + 9] = w[4] * nx + w[5] * ny + w[6] * nz;
-                a[o + 10] = w[8] * nx + w[9] * ny + w[10] * nz;
-            } else {
-                a[o + 8] = 0.0f; a[o + 9] = 0.0f; a[o + 10] = 0.0f;
-            }
-            for (int p = 0; p < this.planeCount; p = p + 1) {
-                int po = p * 4;
-                a[o + 11 + p] = this.planes[po] * wx + this.planes[po + 1] * wy + this.planes[po + 2] * wz + this.planes[po + 3];
-            }
-        }
-        // 早拒：三个顶点都在 w>0 且近平面内侧时（不触发近裁剪，朝向与屏幕包围盒在裁剪前即可定），
-        // 整体落在视锥某一侧外的、或被背面 / 正面剔除的三角形不再算法线、裁剪、投影与着色。
-        float cw0 = a[3]; float cw1 = a[Stride + 3]; float cw2 = a[2 * Stride + 3];
-        if (cw0 > 0.0f && cw1 > 0.0f && cw2 > 0.0f
-            && this.PlaneDist(a, 0, -1) >= 0.0f && this.PlaneDist(a, Stride, -1) >= 0.0f
-            && this.PlaneDist(a, 2 * Stride, -1) >= 0.0f) {
-            float cx0 = a[0]; float cx1 = a[Stride]; float cx2 = a[2 * Stride];
-            float cy0 = a[1]; float cy1 = a[Stride + 1]; float cy2 = a[2 * Stride + 1];
-            if ((cx0 > cw0 && cx1 > cw1 && cx2 > cw2) || (cx0 < -cw0 && cx1 < -cw1 && cx2 < -cw2)
-                || (cy0 > cw0 && cy1 > cw1 && cy2 > cw2) || (cy0 < -cw0 && cy1 < -cw1 && cy2 < -cw2)) {
-                return false;
-            }
-            if (this.CullMode != CullNone) {
-                float nx0 = cx0 / cw0; float ny0 = cy0 / cw0;
-                float nx1 = cx1 / cw1; float ny1 = cy1 / cw1;
-                float nx2 = cx2 / cw2; float ny2 = cy2 / cw2;
-                // NDC（y 向上）有向面积 > 0 即 GL CCW 正面（与下方屏幕空间面积 < 0 同号判定）
-                float ndcArea = (nx1 - nx0) * (ny2 - ny0) - (nx2 - nx0) * (ny1 - ny0);
-                if (ndcArea > 1e-9f || ndcArea < -1e-9f) {
-                    bool frontEarly = ndcArea > 0.0f;
-                    if (this.CullMode == CullBack && !frontEarly) { return false; }
-                    if (this.CullMode == CullFront && frontEarly) { return false; }
-                }
-            }
-        }
-        // 面法线（世界空间，CCW 为正面）
-        float ex1 = wx1 - wx0; float ey1 = wy1 - wy0; float ez1 = wz1 - wz0;
-        float ex2 = wx2 - wx0; float ey2 = wy2 - wy0; float ez2 = wz2 - wz0;
-        float fnx = ey1 * ez2 - ez1 * ey2;
-        float fny = ez1 * ex2 - ex1 * ez2;
-        float fnz = ex1 * ey2 - ey1 * ex2;
-        float fl = (float)Math.Sqrt((double)(fnx * fnx + fny * fny + fnz * fnz));
-        if (fl > 1e-20f) { fnx = fnx / fl; fny = fny / fl; fnz = fnz / fl; }
-
-        int count = this.ClipPolygon(3);
-        if (count < 3) { return false; }
-        float[] poly = this.polyA;
-
-        // 投影到屏幕（左上原点）
-        float W = (float)this.width;
-        float H = (float)this.height;
-        for (int k = 0; k < count; k = k + 1) {
-            int o = k * Stride;
-            float iw = 1.0f / poly[o + 3];
-            poly[o] = (poly[o] * iw * 0.5f + 0.5f) * W;
-            poly[o + 1] = (0.5f - poly[o + 1] * iw * 0.5f) * H;
-            poly[o + 2] = poly[o + 2] * iw;
-            poly[o + 3] = iw;
-        }
-        // 屏幕空间有向面积（y 向下：GL 的 CCW 正面在此为负）
-        float area = 0.0f;
-        for (int k = 0; k < count; k = k + 1) {
-            int o = k * Stride;
-            int o2 = ((k + 1) % count) * Stride;
-            area = area + (poly[o] * poly[o2 + 1] - poly[o2] * poly[o + 1]);
-        }
-        if (area > -1e-12f && area < 1e-12f) { return false; }
-        bool front = area < 0.0f;
-        if (this.CullMode == CullBack && !front) { return false; }
-        if (this.CullMode == CullFront && front) { return false; }
-
-        // 每顶点最终颜色（预乘 1/w 供透视校正）
-        float tr = ((this.TintArgb >> 16) & 255) / 255.0f;
-        float tg = ((this.TintArgb >> 8) & 255) / 255.0f;
-        float tb = (this.TintArgb & 255) / 255.0f;
-        float ta = ((this.TintArgb >> 24) & 255) / 255.0f;
-        float hr = ((this.HighlightArgb >> 16) & 255) / 255.0f;
-        float hg = ((this.HighlightArgb >> 8) & 255) / 255.0f;
-        float hb = (this.HighlightArgb & 255) / 255.0f;
-        float flip = (!front && this.DoubleSidedLighting) ? -1.0f : 1.0f;
-        float flatShade = this.ShadeNormal(fnx * flip, fny * flip, fnz * flip);
-        for (int k = 0; k < count; k = k + 1) {
-            int o = k * Stride;
-            float shade = 1.0f;
-            if (this.ShadeMode == ShadeFlat) {
-                shade = flatShade;
-            } else if (this.ShadeMode == ShadeLambert) {
-                float nx = poly[o + 8] * flip;
-                float ny = poly[o + 9] * flip;
-                float nz = poly[o + 10] * flip;
-                float nl = (float)Math.Sqrt((double)(nx * nx + ny * ny + nz * nz));
-                shade = nl > 1e-20f ? this.ShadeNormal(nx / nl, ny / nl, nz / nl) : flatShade;
-            }
-            float r = poly[o + 4] * tr * shade;
-            float g = poly[o + 5] * tg * shade;
-            float bl = poly[o + 6] * tb * shade;
-            if (this.HighlightAmount > 0.0f) {
-                float h = this.HighlightAmount;
-                r = r + (hr - r) * h; g = g + (hg - g) * h; bl = bl + (hb - bl) * h;
-            }
-            float al = poly[o + 7] * ta * this.AlphaScale;
-            float iw = poly[o + 3];
-            poly[o + 4] = Clamp01(r) * iw;
-            poly[o + 5] = Clamp01(g) * iw;
-            poly[o + 6] = Clamp01(bl) * iw;
-            poly[o + 7] = Clamp01(al) * iw;
-        }
-        for (int k = 1; k + 1 < count; k = k + 1) {
-            this.RasterTri(poly, 0, k * Stride, (k + 1) * Stride);
-        }
-        return true;
-    }
-
-    static float Clamp01(float x) {
+    internal static float Clamp01(float x) {
         if (x < 0.0f) { return 0.0f; }
         if (x > 1.0f) { return 1.0f; }
         return x;
-    }
-
-    // 在 polyA 上就地裁剪 n 顶点多边形，返回新顶点数（结果仍在 polyA）。
-    int ClipPolygon(int n) {
-        int count = n;
-        count = this.ClipAgainst(count, -1);
-        for (int p = 0; p < this.planeCount && count >= 3; p = p + 1) {
-            count = this.ClipAgainst(count, p);
-        }
-        return count;
-    }
-
-    float PlaneDist(float[] poly, int o, int plane) {
-        if (plane < 0) {
-            return this.ZeroToOneDepth ? poly[o + 2] : (poly[o + 2] + poly[o + 3]);
-        }
-        return poly[o + 11 + plane];
-    }
-
-    int ClipAgainst(int count, int plane) {
-        float[] src = this.polyA;
-        float[] dst = this.polyB;
-        bool allIn = true;
-        for (int k = 0; k < count; k = k + 1) {
-            if (this.PlaneDist(src, k * Stride, plane) < 0.0f) { allIn = false; break; }
-        }
-        if (allIn) { return count; }
-        int outN = 0;
-        for (int k = 0; k < count; k = k + 1) {
-            int ca = k * Stride;
-            int cb = ((k + 1) % count) * Stride;
-            float da = this.PlaneDist(src, ca, plane);
-            float db = this.PlaneDist(src, cb, plane);
-            if (da >= 0.0f) {
-                if (outN >= MaxPolyVerts) { break; }
-                for (int j = 0; j < Stride; j = j + 1) { dst[outN * Stride + j] = src[ca + j]; }
-                outN = outN + 1;
-            }
-            if ((da >= 0.0f) != (db >= 0.0f)) {
-                if (outN >= MaxPolyVerts) { break; }
-                float t = da / (da - db);
-                for (int j = 0; j < Stride; j = j + 1) {
-                    dst[outN * Stride + j] = src[ca + j] + (src[cb + j] - src[ca + j]) * t;
-                }
-                outN = outN + 1;
-            }
-        }
-        this.polyA = dst;
-        this.polyB = src;
-        return outN;
-    }
-
-    void RasterTri(float[] p, int a, int b, int c) {
-        float ax = p[a]; float ay = p[a + 1];
-        float bx = p[b]; float by = p[b + 1];
-        float cx = p[c]; float cy = p[c + 1];
-        float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-        if (area > -1e-12f && area < 1e-12f) { return; }
-        if (area < 0.0f) {
-            int t = b; b = c; c = t;
-            bx = p[b]; by = p[b + 1];
-            cx = p[c]; cy = p[c + 1];
-            area = -area;
-        }
-        float minX = ax < bx ? ax : bx; if (cx < minX) { minX = cx; }
-        float maxX = ax > bx ? ax : bx; if (cx > maxX) { maxX = cx; }
-        float minY = ay < by ? ay : by; if (cy < minY) { minY = cy; }
-        float maxY = ay > by ? ay : by; if (cy > maxY) { maxY = cy; }
-        int x0 = (int)Math.Floor((double)minX);
-        int y0 = (int)Math.Floor((double)minY);
-        int x1 = (int)Math.Ceiling((double)maxX);
-        int y1 = (int)Math.Ceiling((double)maxY);
-        if (x0 < this.scX0) { x0 = this.scX0; }
-        if (y0 < this.scY0) { y0 = this.scY0; }
-        if (x1 > this.scX1) { x1 = this.scX1; }
-        if (y1 > this.scY1) { y1 = this.scY1; }
-        if (x0 >= x1 || y0 >= y1) { return; }
-
-        nint rec = this.NextCmd();
-        if (rec == 0) { return; }
-        Span<int> hd = new Span<int>(rec, 7);
-        int flags = (this.DepthTest ? FlagDepthTest : 0) | (this.DepthWrite ? FlagDepthWrite : 0)
-            | (this.Blend ? FlagBlend : 0) | (this.WriteIds ? FlagWriteIds : 0);
-        hd[0] = CmdTri; hd[1] = flags; hd[2] = this.EntityId;
-        hd[3] = x0; hd[4] = y0; hd[5] = x1; hd[6] = y1;
-        Span<float> f = new Span<float>(rec + (nint)28, 24);
-        for (int j = 0; j < 8; j = j + 1) {
-            f[j] = p[a + j];
-            f[8 + j] = p[b + j];
-            f[16 + j] = p[c + j];
-        }
     }
 
     // 按行区间 [ys, ye) 光栅化一条三角形命令，返回写入像素数。
@@ -881,111 +937,7 @@ public sealed class SoftRaster3D {
     // 线段对（每两个顶点一条）；idx 为 0 时按顶点顺序成对。颜色为 RGBA 浮点（colOff=-1 用白色），乘 TintArgb。
     public int DrawLines(nint verts, int vcount, int strideFloats, int posOff, int colOff, nint idx, int icount) {
         if (this.colorPtr == 0 || verts == 0 || vcount <= 0 || strideFloats <= 0) { return 0; }
-        Span<float> v = new Span<float>(verts, vcount * strideFloats);
-        int n = idx != 0 ? icount : vcount;
-        Span<int> ix = new Span<int>(idx != 0 ? idx : verts, idx != 0 ? icount : 0);
-        int drawn = 0;
-        for (int s = 0; s + 1 < n; s = s + 2) {
-            int i0 = idx != 0 ? ix[s] : s;
-            int i1 = idx != 0 ? ix[s + 1] : s + 1;
-            if (i0 < 0 || i1 < 0 || i0 >= vcount || i1 >= vcount) { continue; }
-            if (this.Segment(v, strideFloats, posOff, colOff, i0, i1)) { drawn = drawn + 1; }
-        }
-        this.linesDrawn = this.linesDrawn + drawn;
-        return drawn;
-    }
-
-    bool Segment(Span<float> v, int stride, int posOff, int colOff, int i0, int i1) {
-        float[] a = this.polyA;
-        float[] m = this.mvp;
-        float[] w = this.model;
-        for (int k = 0; k < 2; k = k + 1) {
-            int b = (k == 0 ? i0 : i1) * stride;
-            float px = v[b + posOff];
-            float py = v[b + posOff + 1];
-            float pz = v[b + posOff + 2];
-            int o = k * Stride;
-            a[o] = m[0] * px + m[1] * py + m[2] * pz + m[3];
-            a[o + 1] = m[4] * px + m[5] * py + m[6] * pz + m[7];
-            a[o + 2] = m[8] * px + m[9] * py + m[10] * pz + m[11];
-            a[o + 3] = m[12] * px + m[13] * py + m[14] * pz + m[15];
-            if (colOff >= 0) {
-                a[o + 4] = v[b + colOff]; a[o + 5] = v[b + colOff + 1];
-                a[o + 6] = v[b + colOff + 2]; a[o + 7] = v[b + colOff + 3];
-            } else {
-                a[o + 4] = 1.0f; a[o + 5] = 1.0f; a[o + 6] = 1.0f; a[o + 7] = 1.0f;
-            }
-            float wx = w[0] * px + w[1] * py + w[2] * pz + w[3];
-            float wy = w[4] * px + w[5] * py + w[6] * pz + w[7];
-            float wz = w[8] * px + w[9] * py + w[10] * pz + w[11];
-            for (int p = 0; p < this.planeCount; p = p + 1) {
-                int po = p * 4;
-                a[o + 11 + p] = this.planes[po] * wx + this.planes[po + 1] * wy + this.planes[po + 2] * wz + this.planes[po + 3];
-            }
-        }
-        float t0 = 0.0f;
-        float t1 = 1.0f;
-        for (int p = -1; p < this.planeCount; p = p + 1) {
-            float d0 = this.PlaneDist(a, 0, p);
-            float d1 = this.PlaneDist(a, Stride, p);
-            if (d0 < 0.0f && d1 < 0.0f) { return false; }
-            if (d0 < 0.0f) {
-                float t = d0 / (d0 - d1);
-                if (t > t0) { t0 = t; }
-            } else if (d1 < 0.0f) {
-                float t = d0 / (d0 - d1);
-                if (t < t1) { t1 = t; }
-            }
-        }
-        if (t0 >= t1) { return false; }
-        float[] e = this.tri;
-        for (int k = 0; k < 2; k = k + 1) {
-            float t = k == 0 ? t0 : t1;
-            float cx = a[0] + (a[Stride] - a[0]) * t;
-            float cy = a[1] + (a[Stride + 1] - a[1]) * t;
-            float cz = a[2] + (a[Stride + 2] - a[2]) * t;
-            float cw = a[3] + (a[Stride + 3] - a[3]) * t;
-            if (cw < 1e-12f && cw > -1e-12f) { return false; }
-            float iw = 1.0f / cw;
-            int o = k * 9;
-            e[o] = (cx * iw * 0.5f + 0.5f) * (float)this.width;
-            e[o + 1] = (0.5f - cy * iw * 0.5f) * (float)this.height;
-            e[o + 2] = cz * iw;
-            for (int j = 0; j < 4; j = j + 1) { e[o + 3 + j] = a[4 + j] + (a[Stride + 4 + j] - a[4 + j]) * t; }
-        }
-        int lw = this.LineWidth < 1 ? 1 : (this.LineWidth > 8 ? 8 : this.LineWidth);
-        int half = (lw - 1) / 2;
-        float ylo = e[1] < e[10] ? e[1] : e[10];
-        float yhi = e[1] > e[10] ? e[1] : e[10];
-        int ry0 = (int)Math.Floor((double)ylo) - half - 1;
-        int ry1 = (int)Math.Floor((double)yhi) - half + lw + 1;
-        if (ry0 < this.scY0) { ry0 = this.scY0; }
-        if (ry1 > this.scY1) { ry1 = this.scY1; }
-        if (ry0 >= ry1 || this.scX0 >= this.scX1) { return true; }
-        nint rec = this.NextCmd();
-        if (rec == 0) { return true; }
-        Span<int> hd = new Span<int>(rec, 10);
-        int flags = (this.DepthTest ? FlagDepthTest : 0) | (this.DepthWrite ? FlagDepthWrite : 0)
-            | (this.Blend ? FlagBlend : 0) | (this.WriteIds ? FlagWriteIds : 0);
-        hd[0] = CmdLine; hd[1] = flags; hd[2] = this.EntityId;
-        hd[3] = this.scX0; hd[4] = ry0; hd[5] = this.scX1; hd[6] = ry1;
-        hd[7] = lw;
-        Span<float> f = new Span<float>(rec + (nint)32, 28);
-        for (int j = 0; j < 7; j = j + 1) {
-            f[j] = e[j];
-            f[7 + j] = e[9 + j];
-        }
-        f[14] = ((this.TintArgb >> 16) & 255) / 255.0f;
-        f[15] = ((this.TintArgb >> 8) & 255) / 255.0f;
-        f[16] = (this.TintArgb & 255) / 255.0f;
-        f[17] = ((this.TintArgb >> 24) & 255) / 255.0f;
-        f[18] = ((this.HighlightArgb >> 16) & 255) / 255.0f;
-        f[19] = ((this.HighlightArgb >> 8) & 255) / 255.0f;
-        f[20] = (this.HighlightArgb & 255) / 255.0f;
-        f[21] = this.HighlightAmount;
-        f[22] = this.AlphaScale;
-        f[23] = this.LineDepthBias;
-        return true;
+        return this.Submit(SoftGeometry3D.KindLines, verts, vcount, strideFloats, posOff, -1, colOff, idx, icount);
     }
 
     // 按行区间 [ys, ye) 执行一条线段命令（DDA 逐步、线宽方块），返回写入像素数。
