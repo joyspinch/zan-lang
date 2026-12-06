@@ -1,0 +1,114 @@
+using System;
+using System.Threading;
+
+// zanc2 round-15 parity, checked under --check-leaks --arc-guard:
+// - arr.AsSpan(...) builds an owned temp that is released at the end of the statement.
+// - Switch-expression guards release their temps per arm; the scrutinee lives until the
+//   arm that matched, on every path (match, guard fail, no match).
+// - A switch-statement binding stays owned while its guard runs, so a throwing guard
+//   releases it.
+// - An async method returning a delegate releases the result with its frame.
+// - async Main drains spawned tasks that are still pending when its body returns.
+// - Under --arc-guard a quarantined task frame still retires from the task tree, so the
+//   children registered under a finished parent are cancelled (no orphan tasks).
+class Box {
+    public static int Alive;
+    public int Val;
+    public Box(int v) { Val = v; Alive++; }
+    ~Box() { Alive--; }
+}
+
+class Leafs {
+    public int started;
+    public int cancelled;
+    public int finished;
+}
+
+class Program {
+    static Box MakeBox(int v) { return new Box(v); }
+
+    static bool Boom(Box b) {
+        if (b.Val > 0) { throw new InvalidOperationException("boom" + b.Val); }
+        return false;
+    }
+
+    static long Sum(Span<int> s) {
+        long t = 0;
+        for (int i = 0; i < s.Length; i++) { t += s[i]; }
+        return t;
+    }
+
+    static int Pick(int v) {
+        Box r = MakeBox(v) switch {
+            Box b when MakeBox(b.Val).Val == 1 => MakeBox(10),
+            Box b when MakeBox(b.Val * 2).Val == 4 => MakeBox(20),
+            Box b when b.Val > 5 => MakeBox(b.Val),
+            _ => MakeBox(-1)
+        };
+        return r.Val;
+    }
+
+    static int GuardThrows(int v) {
+        try {
+            switch (MakeBox(v)) {
+                case Box b when Boom(b): return 1;
+                default: return 2;
+            }
+        } catch (InvalidOperationException e) {
+            return e.Message.Length;
+        }
+    }
+
+    static async Func<int, int> MakeAdder(int k) {
+        await Task.Yield();
+        Box held = MakeBox(k);
+        return x => x + held.Val;
+    }
+
+    static async int Leaf(Leafs s, int delayMs) {
+        s.started = s.started + 1;
+        await Task.Delay(delayMs);
+        if (Task.IsCancellationRequested() != 0) {
+            s.cancelled = s.cancelled + 1;
+            return -1;
+        }
+        s.finished = s.finished + 1;
+        return 0;
+    }
+
+    static async int Parent(int delayMs) {
+        await Task.Delay(delayMs);
+        return 0;
+    }
+
+    static async void Late(int v) {
+        await Task.Delay(30);
+        Box b = MakeBox(v);
+        Console.WriteLine("late " + b.Val);
+    }
+
+    static async void Main() {
+        int[] arr = new int[] { 1, 2, 3, 4, 5 };
+        Console.WriteLine("span " + Sum(arr.AsSpan(1, 3)) + " " + Sum(arr.AsSpan()));
+
+        Console.WriteLine("pick " + Pick(1) + " " + Pick(2) + " " + Pick(7) + " " + Pick(3));
+        Console.WriteLine("guard " + GuardThrows(4) + " " + GuardThrows(0));
+
+        Func<int, int> add = await MakeAdder(5);
+        long unread = Task.Spawn(MakeAdder(6));
+        await Task.Delay(10);
+        Console.WriteLine("adder " + add(1));
+
+        Leafs s = new Leafs();
+        long parent = Task.Spawn(Parent(20));
+        long l1 = Task.Spawn(Leaf(s, 400));
+        long l2 = Task.Spawn(Leaf(s, 400));
+        TaskTree.RegisterChild(parent, l1);
+        TaskTree.RegisterChild(parent, l2);
+        await Task.Delay(800);
+        Console.WriteLine("tree started=" + s.started + " finished=" + s.finished);
+
+        Task.Spawn(Late(9));
+        Console.WriteLine("main end alive=" + Box.Alive);
+    }
+}

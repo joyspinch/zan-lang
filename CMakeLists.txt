@@ -4364,20 +4364,6 @@ add_test(NAME case_selfhost_parity_r8
     -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
 set_tests_properties(case_selfhost_parity_r8 PROPERTIES TIMEOUT 600
   LABELS "full;standard")
-
-# Async exception paths: owned locals/temps/cells released when a call or a faulted await
-# throws in an async body, pending return values discarded by finally transfers, receiver
-# evaluated before arguments, async iterators + await foreach, Result `?` propagation.
-add_test(NAME case_async_eh_cleanup_parity
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
-    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/async_eh_cleanup_parity.zan
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/async_eh_cleanup_parity.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/async_eh_cleanup_parity${_exe_ext}
-    "-DEXTRA_FLAGS=-O1;--check-leaks;--arc-guard"
-    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
-set_tests_properties(case_async_eh_cleanup_parity PROPERTIES TIMEOUT 600
 add_test(NAME case_selfhost_parity_r9
   COMMAND ${CMAKE_COMMAND}
     -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
@@ -4433,6 +4419,45 @@ add_test(NAME case_selfhost_parity_r13
     -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
 set_tests_properties(case_selfhost_parity_r13 PROPERTIES TIMEOUT 600
   LABELS "full;standard")
+add_test(NAME case_selfhost_parity_r14
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/selfhost_parity_r14.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/selfhost_parity_r14.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/selfhost_parity_r14${_exe_ext}
+    "-DEXTRA_FLAGS=-O1;--check-leaks;--arc-guard"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_selfhost_parity_r14 PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
+# zanc2 round-15 parity: AsSpan temps, switch-guard temps/scrutinee/bindings, async delegate
+# results, async Main draining spawned tasks, task-tree retire under the arc-guard quarantine.
+add_test(NAME case_selfhost_parity_r15
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/selfhost_parity_r15.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/selfhost_parity_r15.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/selfhost_parity_r15${_exe_ext}
+    "-DEXTRA_FLAGS=-O1;--check-leaks;--arc-guard"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_selfhost_parity_r15 PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
+# Async exception paths: owned locals/temps/cells released when a call or a faulted await
+# throws in an async body, pending return values discarded by finally transfers, receiver
+# evaluated before arguments, async iterators + await foreach, Result `?` propagation.
+add_test(NAME case_async_eh_cleanup_parity
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/async_eh_cleanup_parity.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/async_eh_cleanup_parity.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/async_eh_cleanup_parity${_exe_ext}
+    "-DEXTRA_FLAGS=-O1;--check-leaks;--arc-guard"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_async_eh_cleanup_parity PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
 # Native C++ exceptions crossing Zan frames (Itanium ABI targets): every [DllImport] call

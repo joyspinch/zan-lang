@@ -490,7 +490,7 @@ public partial class MirCodegen {
         return false;
     }
 
-    // `void(ptr frame)`: releases the ARC fields of the struct result stored at frame+resOff
+    // `void(ptr frame)`: releases the delegate, or the ARC fields of the struct, result stored at frame+resOff
     // and zeroes it. Invoked once by CoreArc.ArcFinalize through the frame's OffCleanup slot.
     private nint GetOrCreateAsyncResultReleaseFn(int typeId, int resOff) {
         if (this.asyncResultReleaseFns == null) { this.asyncResultReleaseFns = new Dictionary<string, nint>(); }
@@ -514,7 +514,13 @@ public partial class MirCodegen {
         nint[] idx = new nint[1];
         idx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)resOff, false);
         nint resPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), this.mod.GetParam(fnVal, 0U), idx, "res.p");
-        this.EmitStructPtrRelease(resPtr, typeId, 0);
+        if (this.IsDelegateType(this.mir.Types.UnwrapRef(typeId))) {
+            // Delegates may be bare function pointers or tagged closures: the generic
+            // ArcRelease the runtime uses for pointer results cannot release them.
+            this.EmitDelegateReleaseValue(this.builder.BuildLoad2(this.ctx.PtrType(), resPtr, "res.del"));
+        } else {
+            this.EmitStructPtrRelease(resPtr, typeId, 0);
+        }
         nint llTy = this.mapper.MapType(typeId);
         this.builder.BuildStore(this.ctx.ConstNull(llTy), resPtr);
         this.builder.BuildRetVoid();
@@ -622,7 +628,7 @@ public partial class MirCodegen {
                     this.builder.BuildStore(resVal, resPtr);
                     // A struct result with ARC fields is owned by the frame (readers retain
                     // their copy): the runtime's frame finalizer calls this release thunk.
-                    if (this.StructHasRefFields(inst.TypeId, 0)) {
+                    if (this.StructHasRefFields(inst.TypeId, 0) || this.IsDelegateType(this.mir.Types.UnwrapRef(inst.TypeId))) {
                         nint relFn = this.GetOrCreateAsyncResultReleaseFn(inst.TypeId, resOff);
                         this.debugInfo.SetLocation(inst.Span, this.builder);
                         if (relFn != 0) {
@@ -746,6 +752,10 @@ public partial class MirCodegen {
 
     private void EmitAsyncEntryFinish(nint mainFn, nint taskPtr, int elemRetTypeId) {
         this.asyncCg.EmitWait(this.builder, taskPtr);
+        // Like Stage0, an async Main returns only once the scheduler is idle: tasks it spawned
+        // (fire-and-forget, cancelled or timed-out children still in a delay) run to completion
+        // before statics are released and leaks are reported.
+        this.asyncCg.EmitSchedDrain(this.builder);
 
         nint i32Ty = this.ctx.Int32Type();
         nint ptrTy = this.ctx.PtrType();

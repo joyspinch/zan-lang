@@ -1075,3 +1075,15 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
 - **看到泄漏数下降别只看总数**：本轮各项只加释放，不会制造新泄漏；判断回归看 arc-guard 的重复释放报告。负载高时 `async_nested_yield`、`mysql_async_nonblocking` 会按时序抖动，重跑判定。
 - **剩余已知**（与本轮无关，另立题）：`async_aggregate_frame`(5)、`async_structured_concurrency`(3)、`atomics_volatile_fence`(1 array)、`selfhost_lifted_switch_lock_ownership`(3)、`selfhost_lambda_fieldinit_pattern_ownership`(2) 仍报泄漏；`atomicint_arc_cell` bounded=false；`task_tree_structured_cancel` retire_finished=2（期望 0）；ADT 装箱成 `object` 后 `is` 不区分类型实参且退出时重复释放（Stage0 直接拒绝该写法）。
 - `case_selfhost_parity_r14`（`-O1 --check-leaks --arc-guard`）守住以上各条。
+
+## 第 17 轮：语句临时、switch 守卫、async 委托结果、async Main 收尾、arc-guard 下的任务树退役（2026-12-05）
+
+- **`arr.AsSpan(...)` 的 Span 对象没人放**：`LowerConstructSpanFromArray` 用 `MakeNewGenericObj` 造了 +1 的 Span 却没 `TrackOwnedTemp`，每次调用漏一个对象（`atomics_volatile_fence`）。凡是 lowering 自己 `new` 出来交给表达式的值，都要登记成语句临时。
+- **switch 表达式守卫**：守卫表达式的临时原先挂在 arm 外层，守卫失败分支又 `RestoreStmtTemps`——匹配路径上 scrutinee 被提前放掉、其他路径漏放。改为守卫值算完立刻 `FlushStmtTemps(arm.Span)`，失败分支不再恢复外层列表；scrutinee 由外层语句收尾一次。
+- **switch 语句带绑定的守卫会抛**：绑定局部 `case Box b when Boom(b)` 在守卫期间不在任何作用域的 ArcLocals 里，守卫抛异常时 EH 清单看不到它。守卫前 `PushScope()` 并把绑定局部登记进去，`FlushStmtTemps` 之后摘掉该作用域（连同 `scopeLockHandles` 槽位）。
+- **async 委托结果**：结果是委托（16B 胖指针）时同第 16 轮的结构体结果，完成时把释放 thunk 写进 `OffCleanup`，thunk 用 `EmitDelegateReleaseValue`。
+- **async Main 不等孤儿任务**：Stage0 的 async 入口在 `EmitWait` 后跑 `zan_co_sched_run` 直到调度器空闲；zanc2 直接返回，`Task.Spawn` 未 await 的任务帧与其局部全部报泄漏。`AsyncCodegen.EmitSchedDrain` 在 `EmitAsyncEntryFinish` 的 `EmitWait` 之后调用它，静态清理与泄漏报告都在其后。
+- **arc-guard 隔离区跳过了任务树退役**：`ArcFinalize` 在 `--arc-guard` 下把 ZCOF 帧毒化后直接 return，`__zan_co_frame_free_fast` → `zan_task_retire` 从不执行，于是父任务结束不取消 `TaskTree.RegisterChild` 挂上的子任务（`task_tree_structured_cancel` 只在 arc-guard 下 retire_finished=2）。新增 `zan_arc_set_co_retire` 钩子，async 初始化时注册 `__zan_co_frame_retire_keep`（rt_io_sched / rt_co 各一份：仅对 TRACKED 帧 `TaskRetire(frame, 空释放)`），隔离分支毒化帧头后调用。教训：调试开关的“不释放”分支只能跳过归还内存，不能跳过释放的语义副作用（退役、注销、取消传播）。
+- **CMakeLists 分片提交出过错**：第 16 轮从 HEAD 拼 blob 时 r14 块插进了 r13 的 `set_tests_properties` 中间（多出一行 `LABELS`），随后他人提交把 r14 块删掉、`case_async_eh_cleanup_parity` 丢了 `LABELS` 行。本轮按工作区正确布局恢复该区段。拼 CMake blob 后务必 `git show :CMakeLists.txt | sed -n` 看一眼插入点前后。
+- **剩余已知**：`atomicint_arc_cell` bounded=false 是数 slab 的用例碰上 arc-guard 隔离（内存不归还），不是泄漏——这类用例只按无 guard 口径比对；Windows 专属 `gate_templates_dispatch`、`win_taskscheduler_smoke`；`task_action_selected_public` 本来就不编译；ADT 装箱成 `object` 的 `is`/重复释放问题同第 16 轮。
+- `case_selfhost_parity_r15`（`-O1 --check-leaks --arc-guard`）守住以上各条。
