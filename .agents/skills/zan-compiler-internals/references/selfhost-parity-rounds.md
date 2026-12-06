@@ -1087,3 +1087,12 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
 - **CMakeLists 分片提交出过错**：第 16 轮从 HEAD 拼 blob 时 r14 块插进了 r13 的 `set_tests_properties` 中间（多出一行 `LABELS`），随后他人提交把 r14 块删掉、`case_async_eh_cleanup_parity` 丢了 `LABELS` 行。本轮按工作区正确布局恢复该区段。拼 CMake blob 后务必 `git show :CMakeLists.txt | sed -n` 看一眼插入点前后。
 - **剩余已知**：`atomicint_arc_cell` bounded=false 是数 slab 的用例碰上 arc-guard 隔离（内存不归还），不是泄漏——这类用例只按无 guard 口径比对；Windows 专属 `gate_templates_dispatch`、`win_taskscheduler_smoke`；`task_action_selected_public` 本来就不编译；ADT 装箱成 `object` 的 `is`/重复释放问题同第 16 轮。
 - `case_selfhost_parity_r15`（`-O1 --check-leaks --arc-guard`）守住以上各条。
+
+## 第 18 轮：ARC 中性调用——数组元素/字段接收者的循环内 retain/release（2026-12-05）
+
+- **剖面**：vcall（`sh[i].Area()`）与 foreach 的 70–80% 采样落在 `zan_arc_retain/release`：每次迭代对取出的元素 retain 两次（元素临时 + 接收者副本）、调用后 release 两次。ArcOptPass 把任何调用都当屏障，于是一对都消不掉。Stage0 靠闭世界去虚化+内联把它们吃掉。
+- **`ArcNeutralCallPass`（紧跟 ArcOptPass）**：先求全模块“不会释放”的函数摘要——函数体只做读、算、分配、retain（指令白名单），不 release/drop、不把引用写进字段/元素/指针/静态（标量写可以）、无 throw/try/非空异常出口清单，且所调用的函数都满足；`call_virtual` 要求同名的所有实现都满足（按简单方法名归组，去掉限定与泛型后缀；无函数体的非 extern 函数是抽象/接口声明，不计入）。乐观不动点，递归保持成立。然后同块 `retain x … release x` 之间只有这类调用与纯计算时删掉这一对：x 来自的槽（数组元素、字段、参数）全程没人能放掉对象。
+- **两个细节**：① 区间内会抛的指令必须在自己的异常出口清单里列着 x（说明没有落地块替它 release），并改挂一份去掉 x 的新清单；函数有 try 而某调用无清单则放弃。② 接收者副本 `%8 = copy %7` 要先消自己那对，`%8` 才成为“纯别名”（从不 retain/release/存储/返回/进清单），外层 `%7` 那对才能消——按轮重复直到不动；判纯别名只看仍被指令引用的清单（消对后旧清单还留在 `fn.EhCleanups` 里）。
+- **效果**：vcall 0.74→0.10s、generic 0.63→0.12s、foreach 3.75→0.97s。foreach 剩余差距来自枚举器（堆上状态、每步版本检查与双重边界检查），不是 ARC。
+- **闭世界前提**：虚调用按模块内实现判定；运行时动态载入、覆写同名方法的外部 Zan 代码不在模型内。
+- `case_arc_neutral_call_parity`（`-O1 --check-leaks --arc-guard`）守住：可消的（接口/泛型约束/字段接收者、List 元素）与不可消的（被调方覆盖接收者所在槽、try 内抛出）。
