@@ -47,12 +47,14 @@ def mvc_sources():
     return sorted(out)
 
 
-def compile_all(zanc, outdir):
+def compile_all(zanc, outdir, mvc_tool=None):
+    mvc_tool = mvc_tool or os.path.join(os.path.dirname(zanc), "zan-mvc" + EXE)
     os.makedirs(outdir, exist_ok=True)
     server = os.path.join(outdir, "bench_web_mvc_server" + EXE)
     load = os.path.join(outdir, "bench_web_mvc_load" + EXE)
     jobs = [
-        ([zanc, os.path.join(HERE, "server.zan")] + mvc_sources() + ["--auto-stdlib", "-o", server], "server"),
+        ([mvc_tool, zanc, "app", os.path.join(HERE, "server.zan")] + mvc_sources()
+         + ["--auto-stdlib", "-o", server], "server"),
         ([zanc, os.path.join(HERE, "load.zan"), "--auto-stdlib", "-o", load], "load"),
     ]
     for cmd, name in jobs:
@@ -148,6 +150,7 @@ def compare(base, cur, rps_drop, p99_rise):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--zanc", default="")
+    ap.add_argument("--mvc-tool", help="zan-mvc 路径，默认使用编译器同目录的工具")
     ap.add_argument("--port", type=int, default=18480)
     ap.add_argument("--pool", type=int, default=8)
     ap.add_argument("--seconds", type=int, default=10)
@@ -164,7 +167,7 @@ def main():
         if load_avg > (os.cpu_count() or 1) * 0.25:
             print("WARNING: machine busy (1-min load %.1f on %d cpus); numbers will be noisy"
                   % (load_avg, os.cpu_count() or 1))
-    server, load = compile_all(zanc_path(a.zanc), os.path.join(ROOT, "build", "perf"))
+    server, load = compile_all(zanc_path(a.zanc), os.path.join(ROOT, "build", "perf"), a.mvc_tool)
     log_path = os.path.join(ROOT, "_scratch", "bench_web_mvc_server.log")
     proc, log = start_server(server, a.port, a.pool, log_path)
     results = []
