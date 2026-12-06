@@ -1435,6 +1435,11 @@ function(zan_attach_pure_zan_rt target)
             if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|aarch64|arm64)$")
                 target_link_options(${target} PRIVATE -Wl,/alternatename:___chkstk_ms=__chkstk)
             endif()
+        elseif(ZAN_CTEST_STAGE2_RUNTIME AND _zanc_triple MATCHES "^x86_64-.*-gnu$")
+            # Match the Stage2 native linker's COFF compatibility aliases.
+            target_link_options(${target} PRIVATE -fuse-ld=lld
+                -Wl,--Xlink=/alternatename:__chkstk=___chkstk_ms
+                -Wl,--Xlink=/alternatename:_fltused=mainCRTStartup)
         endif()
         if(ARG_WIN_LIBS)
             target_link_libraries(${target} PRIVATE ${ARG_WIN_LIBS})
