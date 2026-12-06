@@ -3,14 +3,14 @@ using System;
 namespace System.Threading;
 
 // 用于 worker 线程间共享的顺序一致 64 位整数。
-// 计数单元是 ARC 管理的 long[1]，原生原子操作直接作用在它的数据区上：
-// 任何线程持有 AtomicInt 期间单元都活着，最后一个引用消失时随对象释放——
-// 无需手动释放，也不存在“一个线程 Dispose、另一个线程还在读”的释放后使用。
-// （曾经每个实例 malloc 一块原生单元且从不释放，每个实例泄漏一块。）
+// 计数就是对象自己的 long 字段，读写都是编译器原子内建（直接生成硬件原子指令，无调用）：
+// 任何线程持有 AtomicInt 期间字段随对象活着，最后一个引用消失时随对象释放。
+// 方法体不调用任何可能释放引用的函数，ARC 配对消除可去掉调用方对接收者的 retain/release
+// ——多线程争用同一计数时，这避免了在对象头上再争三次缓存行。
 public class AtomicInt : IDisposable {
     // 兼容字段：创建成功后非 0。计数不再依赖原生句柄。
     public nint handle;
-    long[] cell;
+    long value;
 
     // 兼容入口：旧的原生句柄 API，AtomicInt 自身不再使用。
     [DllImport("crt", EntryPoint = "zan_atomic_int_create")]
@@ -34,27 +34,9 @@ public class AtomicInt : IDisposable {
     [DllImport("crt", EntryPoint = "zan_atomic_int_add")]
     public static extern long NativeAdd(nint handle, long delta);
 
-    // 原生入口的第一个参数是指向 int64 的指针；long[] 实参传的正是数据区地址
-    // （数组数据区 16 字节对齐，满足 64 位原子操作的对齐要求）。
-    [DllImport("crt", EntryPoint = "zan_atomic_int_load")]
-    static extern long CellLoad(long[] cell);
-
-    [DllImport("crt", EntryPoint = "zan_atomic_int_store")]
-    static extern void CellStore(long[] cell, long newValue);
-
-    [DllImport("crt", EntryPoint = "zan_atomic_int_exchange")]
-    static extern long CellExchange(long[] cell, long newValue);
-
-    [DllImport("crt", EntryPoint = "zan_atomic_int_compare_exchange")]
-    static extern long CellCompareExchange(long[] cell, long expected, long desired);
-
-    [DllImport("crt", EntryPoint = "zan_atomic_int_add")]
-    static extern long CellAdd(long[] cell, long delta);
-
     // 创建初始值为 initialValue 的原子整数。
     public AtomicInt(long initialValue) {
-        this.cell = new long[1];
-        AtomicInt.CellStore(this.cell, initialValue);
+        Atomic.Store(ref this.value, initialValue, MemoryOrder.SeqCst);
         this.handle = 1;
     }
 
@@ -65,38 +47,38 @@ public class AtomicInt : IDisposable {
 
     // 顺序一致读取当前值。
     public long Load() {
-        return AtomicInt.CellLoad(this.cell);
+        return Atomic.Load(ref this.value, MemoryOrder.SeqCst);
     }
 
     // 顺序一致写入新值。
     public void Store(long newValue) {
-        AtomicInt.CellStore(this.cell, newValue);
+        Atomic.Store(ref this.value, newValue, MemoryOrder.SeqCst);
     }
 
     // 原子换入新值，返回旧值。
     public long Exchange(long newValue) {
-        return AtomicInt.CellExchange(this.cell, newValue);
+        return Atomic.Exchange(ref this.value, newValue, MemoryOrder.SeqCst);
     }
 
     // 当前值 == expected 时换入 desired；返回旧值（== expected
     // 表示成功）。
     public long CompareExchange(long expected, long desired) {
-        return AtomicInt.CellCompareExchange(this.cell, expected, desired);
+        return Atomic.CompareExchange(ref this.value, expected, desired, MemoryOrder.SeqCst, MemoryOrder.SeqCst);
     }
 
     // 原子加 delta，返回加后的新值。
     public long Add(long delta) {
-        return AtomicInt.CellAdd(this.cell, delta);
+        return Atomic.FetchAdd(ref this.value, delta, MemoryOrder.SeqCst) + delta;
     }
 
     // 原子 +1，返回新值。
     public long Increment() {
-        return AtomicInt.CellAdd(this.cell, 1);
+        return Atomic.FetchAdd(ref this.value, 1L, MemoryOrder.SeqCst) + 1L;
     }
 
     // 原子 -1，返回新值。
     public long Decrement() {
-        return AtomicInt.CellAdd(this.cell, -1);
+        return Atomic.FetchAdd(ref this.value, -1L, MemoryOrder.SeqCst) - 1L;
     }
 
     // 兼容 IDisposable / using：单元由 ARC 管理，这里无需释放任何东西；

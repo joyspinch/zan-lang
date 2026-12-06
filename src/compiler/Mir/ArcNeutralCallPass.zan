@@ -314,7 +314,7 @@ public class ArcNeutralCallPass {
             for (int i = 0; i < blk.Insts.Count; i = i + 1) {
                 MirInst inst = blk.Insts[i];
                 if ((inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual) &&
-                    !ArcNeutralCallPass.CallIsReleaseFree(mod, inst, ok, byName)) {
+                    !ArcNeutralCallPass.CallIsReleaseFree(mod, fn, inst, ok, byName)) {
                     return false;
                 }
             }
@@ -322,7 +322,7 @@ public class ArcNeutralCallPass {
         return true;
     }
 
-    private static bool CallIsReleaseFree(MirModule mod, MirInst inst, bool[] ok, Dictionary<string, List<int>> byName) {
+    private static bool CallIsReleaseFree(MirModule mod, MirFunc fn, MirInst inst, bool[] ok, Dictionary<string, List<int>> byName) {
         if (inst.Op == MirOp.Call) {
             int fid = -1;
             int sym = 0;
@@ -338,6 +338,12 @@ public class ArcNeutralCallPass {
                 IntrinsicCatalog.ResolveSymbol(mod.Symbols, mod.Interner, sym) == IntrinsicKind.CoreRtArrAt) {
                 return true;
             }
+            // Atomic/volatile intrinsics on scalars are single hardware operations. On ARC values
+            // (Atomic.Exchange<object>) they hand references over and stay unmodelled.
+            if (sym > 0 && mod.Symbols != null && mod.Interner != null &&
+                IntrinsicCatalog.IsAtomicOrVolatile(IntrinsicCatalog.ResolveSymbol(mod.Symbols, mod.Interner, sym))) {
+                return ArcNeutralCallPass.ScalarOnlyCall(mod, fn, inst);
+            }
             return fid >= 0 && fid < ok.Length && ok[fid];
         }
         if (inst.Op != MirOp.CallVirtual || inst.SymId <= 0 || mod.Symbols == null || mod.Interner == null) { return false; }
@@ -348,6 +354,20 @@ public class ArcNeutralCallPass {
         if (name.Length == 0 || !byName.TryGetValue(name, out impls) || impls.Count == 0) { return false; }
         for (int k = 0; k < impls.Count; k = k + 1) {
             if (!ok[impls[k]]) { return false; }
+        }
+        return true;
+    }
+
+    // No ARC value in the result or any argument (a `ref T` argument counts by its T).
+    private static bool ScalarOnlyCall(MirModule mod, MirFunc fn, MirInst inst) {
+        if (inst.TypeId > 0 && inst.TypeId != mod.Types.TypeVoid && mod.Types.NeedsArc(inst.TypeId)) { return false; }
+        for (int a = 0; a < inst.ArgLen; a = a + 1) {
+            int loc = fn.ArgPool[inst.ArgStart + a];
+            if (loc < 0 || loc >= fn.Locals.Count) { return false; }
+            int tid = fn.Locals[loc].TypeId;
+            if (tid <= 0 || mod.Types.NeedsArc(tid)) { return false; }
+            SemaType ti = mod.Types.GetType(tid);
+            if (ti.Kind == TypeKind.Ref && (ti.ElemTypeId <= 0 || mod.Types.NeedsArc(ti.ElemTypeId))) { return false; }
         }
         return true;
     }
@@ -479,7 +499,7 @@ public class ArcNeutralCallPass {
                     break;
                 case MirOp.Call:
                 case MirOp.CallVirtual: {
-                    if (!ArcNeutralCallPass.CallTargetReleaseFree(mod, inst, releaseFree)) { return -1; }
+                    if (!ArcNeutralCallPass.CallTargetReleaseFree(mod, fn, inst, releaseFree)) { return -1; }
                     break;
                 }
                 default:
@@ -499,7 +519,7 @@ public class ArcNeutralCallPass {
     private static Dictionary<string, List<int>> s_byName;
     private static MirModule s_byNameMod;
 
-    private static bool CallTargetReleaseFree(MirModule mod, MirInst inst, bool[] releaseFree) {
+    private static bool CallTargetReleaseFree(MirModule mod, MirFunc fn, MirInst inst, bool[] releaseFree) {
         if (s_byNameMod != mod || s_byName == null) {
             s_byName = new Dictionary<string, List<int>>();
             s_byNameMod = mod;
@@ -516,7 +536,7 @@ public class ArcNeutralCallPass {
                 lst.Add(f);
             }
         }
-        return ArcNeutralCallPass.CallIsReleaseFree(mod, inst, releaseFree, s_byName);
+        return ArcNeutralCallPass.CallIsReleaseFree(mod, fn, inst, releaseFree, s_byName);
     }
 
     // Locals that are only ever read: never retained, released, dropped, moved from, stored as a

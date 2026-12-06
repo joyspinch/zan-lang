@@ -1165,3 +1165,12 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
 - **结果**（trees 1.63→1.12s，同机 Rust 1.07、C 0.92、Go 0.78）：对最快原生 dict 0.68、sbuild 0.50、spectral 0.99、strs 1.03、hello 1.04、foreach 1.11、sdict 1.13、fib 1.16、mandel 1.23、vcall 1.32、fannkuch 1.34、trees 1.43、nbody 1.81、structs 1.87、generic 1.92、fileio 2.08、numfmt 2.14、sort 2.23、list 2.55、json 2.83、strops 3.52、threads 7.8（Rust/C 的 asyncchain、exc、lambda 被折叠，不计）。
 - **踩坑**：`this.builder.BuildCall2(this.arcFastTy, this.GetArcFastFn(...), ...)`——实参从左到右求值，`arcFastTy` 在首次调用时还是 0，LLVM 段错误；先取函数再读类型。新增源文件要重跑 `cmake -B build`，否则 zanc2 的源文件清单不含它。
 - `case_arc_eh_fast_paths`（`-O1 --check-leaks --arc-guard`）守住：object 数组里字面量/堆串/数组/盒子/类对象/List 反复拷贝；4 线程共享对象 retain/release 竞争、最后引用在任意线程释放，析构计数归零；300 个短命线程抛出并捕获后主线程照常抛/捕；30 万节点链表释放走深释放守卫。
+
+## 第 26 轮：线程计数——AtomicInt 用字段原子内建、标量原子内建算不释放（2026-12-06）
+
+- **剖面**：threads 7.8×最快原生。4 线程各 100 万次 `P.total.Add(1)`，每次 5 个争用同一批缓存行的原子操作（C 只有 1 个）：静态字段接收者 retain/release、`AtomicInt` 内部 `long[]` 单元 retain/release、出行调用 `zan_atomic_int_add`。配对消不掉是因为 `Add` 调的是 DllImport 外部函数，ArcNeutralCallPass 只能当它可能释放。
+- **AtomicInt**：计数改为对象自己的 `long value` 字段，全部操作走 `Atomic.Load/Store/Exchange/CompareExchange/FetchAdd(ref this.value, ..., SeqCst)`（Stage0 与 zanc2 都支持对类字段取 ref 做原子操作），直接生成 ldaddal 等硬件指令。旧的 `Native*` 句柄 API 保留兼容。
+- **ArcNeutralCallPass**：`CallIsReleaseFree` 把原子/易失内建（`IntrinsicCatalog.IsAtomicOrVolatile`）在结果与所有实参（`ref T` 按 T 计）都不是 ARC 值时认作不释放（`ScalarOnlyCall`）。于是 `AtomicInt.Add` 进入不释放集合，调用方对静态字段接收者的配对被消掉。静态字段借用不加 retain 不会比原先更不安全：读字段与 retain 本来就不是原子的，别的线程并发覆盖并放掉最后引用时，retain 本身也会落在已释放对象上。
+- **顺带发现（未修，另立任务）**：zanc2 接受 `Atomic.Exchange(ref 引用字段, n)` 并漏掉新值的 retain（`--arc-guard` 报重复释放），Stage0 在类型检查报 E2040 只允许整数类目标。测试里没有用引用原子。
+- **效果**：threads 0.36→0.034s（C 0.033、Rust 0.037、Go 0.045），其余无回退。
+- `case_atomic_release_free`（`-O1 --check-leaks --arc-guard`）守住：AtomicInt 各操作返回值；4 线程经静态字段 Add 与字段 FetchAdd 计数精确；线程内持有的对象析构计数平衡。
