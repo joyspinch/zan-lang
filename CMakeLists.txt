@@ -9119,6 +9119,7 @@ foreach(_case ${_new_diag_cases})
   set_tests_properties(diag_${_case} PROPERTIES TIMEOUT 60)
 endforeach()
 
+set(_stage2_runtime_error_cases cast_invalid_downcast)
 foreach(_runtime_case IN ITEMS
     array_oob
     checked_overflow
@@ -9160,15 +9161,25 @@ foreach(_runtime_case IN ITEMS
   else()
     set(_runtime_regex "array index out of bounds")
   endif()
+  set(_runtime_error_args
+    "-DSRC=${CMAKE_SOURCE_DIR}/tests/runtime/${_runtime_case}.zan"
+    "-DEXPECT_REGEX=${_runtime_regex}"
+    "-DEXPECT_EXIT=${_runtime_exit}"
+    -P "${CMAKE_SOURCE_DIR}/tests/run_runtime_error.cmake")
   add_test(NAME runtime_${_runtime_case}
     COMMAND ${CMAKE_COMMAND}
       -DZANC=$<TARGET_FILE:zanc>
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/runtime/${_runtime_case}.zan
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/runtime_${_runtime_case}${_exe_ext}
-      "-DEXPECT_REGEX=${_runtime_regex}"
-      "-DEXPECT_EXIT=${_runtime_exit}"
-      -P ${CMAKE_SOURCE_DIR}/tests/run_runtime_error.cmake)
+      ${_runtime_error_args})
   set_tests_properties(runtime_${_runtime_case} PROPERTIES TIMEOUT 60)
+  if(_stage2_conformance AND _runtime_case IN_LIST _stage2_runtime_error_cases)
+    add_test(NAME runtime_${_runtime_case}_stage2
+      COMMAND ${CMAKE_COMMAND}
+        "-DZANC=${_zanc2_stage2_exe}"
+        "-DOUT_EXE=${CMAKE_BINARY_DIR}/cases/runtime_${_runtime_case}_stage2${_exe_ext}"
+        ${_runtime_error_args})
+    set_tests_properties(runtime_${_runtime_case}_stage2 PROPERTIES TIMEOUT 60 LABELS stage2)
+  endif()
 endforeach()
 
 # --strict-runtime (audit D7-family): the flag must bake fail-fast into the
