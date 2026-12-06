@@ -9,18 +9,18 @@
 # Output: per-package line in _scratch\pkg_sweep_report.txt (green/RED + first
 #         errors); "SWEEP_DONE" marks completion.
 #
-# Windows PowerShell 5.1 caveats baked in: native-command stderr must not hit
-# a Stop preference (it becomes a terminating NativeCommandError), and "`e"
-# is not an escape there -- strip ANSI with [char]27 or the colored ": error"
-# never matches and broken packages report green.
+# Return a nonzero status if any compilation fails or produces no executable.
+# Preserve compiler diagnostics in the report, including native linker errors.
 
 param([string]$Zanc = "build\zanc.exe")
 
-$ErrorActionPreference = "Continue"
+$ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
 $zancPath = (Resolve-Path $Zanc).Path
 $entry = "_scratch\sweep_entry.zan"
 $report = "_scratch\pkg_sweep_report.txt"
+$output = "_scratch\sweep_pkg.exe"
+$failed = 0
 $esc = [char]27
 New-Item -ItemType Directory -Force -Path "_scratch" | Out-Null
 Set-Content -Path $entry -Value "class SweepEntry {`n    static void Main() { }`n}"
@@ -36,19 +36,27 @@ foreach ($pkg in Get-ChildItem -Directory packages) {
     # started -- silently, because the failure text carries no compiler
     # diagnostic, so the package used to be reported GREEN while it had never
     # been compiled at all. A failed spawn is now RED, not green.
-    $log = (& $zancPath $pkg.FullName $entry --auto-stdlib `
-        -o "_scratch\sweep_pkg.exe" 2>&1 | Out-String) -replace "$esc\[[0-9;]*m", ""
-    if ($log -match "failed to run" -or $log -match "文件名或扩展名太长") {
-        Add-Content $report "$($pkg.Name): RED (spawn failed, $($files.Count) files)"
-        ($log -split "`n" | Where-Object { $_ -match "failed to run|文件名或扩展名太长" } |
-            Select-Object -First 3) | Add-Content $report
-    } elseif ($log -match ": error") {
-        Add-Content $report "$($pkg.Name): RED ($($files.Count) files)"
-        ($log -split "`n" | Where-Object { $_ -match ": error" } |
-            Select-Object -First 5) | Add-Content $report
-    } else {
+    if (Test-Path -LiteralPath $output) { Remove-Item -LiteralPath $output }
+    $rc = $null
+    try {
+        # Windows PowerShell 5.1 wraps redirected native stderr as error records.
+        $ErrorActionPreference = "Continue"
+        $log = (& $zancPath $pkg.FullName $entry --auto-stdlib -o $output 2>&1 | Out-String) -replace "$esc\[[0-9;]*m", ""
+        $rc = $LASTEXITCODE
+    } catch {
+        $log = $_.Exception.Message
+    } finally {
+        $ErrorActionPreference = "Stop"
+    }
+    if ($rc -eq 0 -and (Test-Path -LiteralPath $output -PathType Leaf) -and (Get-Item $output).Length -gt 0) {
         Add-Content $report "$($pkg.Name): green ($($files.Count) files)"
+    } else {
+        $failed++
+        Add-Content $report "$($pkg.Name): RED (exit=$rc, $($files.Count) files)"
+        ($log -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 8) | Add-Content $report
     }
 }
 Add-Content $report "SWEEP_DONE"
 Get-Content $report
+if ($failed -gt 0) { exit 1 }
+exit 0
