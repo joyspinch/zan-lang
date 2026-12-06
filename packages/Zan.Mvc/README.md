@@ -528,8 +528,7 @@ composition root (the Zan equivalent of the PHP `@title/@auth/@rank` docblocks).
 `zan-mvc` reads declarations and method-body expressions from `zanc` metadata,
 then generates the typed dispatch, request parameter descriptions and
 `MvcRoutes.Register(app)` for the application. Build with
-`zan-mvc zanc app src --auto-stdlib -o build/app.exe`. In ZanIDE, set
-`mvcRoutes = app` in `zan.proj` to use the same command for Run, Debug and Publish.
+`zan-mvc zanc app src --auto-stdlib -o build/app.exe`.
 Use `framework` mode and call `MvcRoutes.RegisterFramework(app)` before
 `MvcRoutes.Register(app)` to include the built-in framework routes.
 
@@ -697,7 +696,7 @@ Set `worker.count` in `config/app.json`:
 - **`count: 1` (default)** — one process running the coroutine event loop. Each
   connection is handled in its own coroutine, so a single worker already serves
   thousands of concurrent connections. Best for development: logs stream into
-  the IDE terminal.
+  the terminal.
 - **`count: N` (Linux/macOS)** — the process binds with `SO_REUSEPORT` and
   re-launches itself as `N-1` extra worker processes bound to the **same** port;
   the kernel load-balances accepted connections across all workers, using every
@@ -916,7 +915,6 @@ git-ignored, but it does land in the working directory:
 | Path | What | Keep? |
 |---|---|---|
 | `build/` | compiler output: `app.exe` + driver DLLs | no — delete freely |
-| `publish/<platform>/` | the IDE's Publish output | no |
 | `data/` | SQLite database + metrics history (`database.sqlitePath`, `metrics.path`) | it *is* your data in dev |
 | `uploads/` | streamed upload target | runtime state |
 | `*.log`, `*.err` | whatever you redirected stdout/stderr to | no |

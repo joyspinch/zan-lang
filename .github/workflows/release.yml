@@ -1,21 +1,7 @@
 name: release
 
-# Build the self-contained Zan IDE / toolchain bundle for each platform and,
-# on a version tag, attach the archives + SHA256SUMS to a GitHub Release.
-#
-# Triggers:
-#   - workflow_dispatch : build + package on demand (artifacts only)
-#   - push tags v*      : build + package + publish a GitHub Release
-#   - pull_request (this file): validate build + package without releasing
-#
-# Layout produced per platform:
-#   <bundle>/ ZanIDE[.exe] (Windows only, for now) + <gui runtime>
-#             toolchain/{zanc, zan-lsp, zan-dap, zanfmt, zandoc, ...}
-#             stdlib/ templates/ examples/ README.txt VERSION
-#
-# NOTE: the IDE binary itself is currently Windows-only (clang-cl). The
-# Linux/macOS bundles ship the compiler + CLIs + stdlib as an SDK until a
-# cross-platform IDE build recipe lands.
+# Build the Zan SDK on each platform. Version tags attach the SDK archives
+# and SHA256SUMS.txt to a GitHub Release.
 
 on:
   workflow_dispatch:
@@ -26,6 +12,7 @@ on:
       - '.github/workflows/release.yml'
       - 'scripts/**'
       - 'tests/test_sdk_stage.py'
+      - 'tests/test_release_workflow_identity.py'
       - 'tests/run_template_acceptance.py'
       - 'tests/run_templates.cmake'
       - 'tests/emit_lib/lib.zan'
@@ -118,7 +105,7 @@ jobs:
           python3 -I -B scripts/release_source_manifest.py capture --repo "$PWD" --build build "${release_native[@]}"
           cmake --build build -j
           python3 -I -B scripts/release_source_manifest.py seal --repo "$PWD" --build build \
-            --artifact build/zan-mvc --artifact build/zan-lsp --artifact build/zan-dap --artifact build/zanfmt --artifact build/zandoc
+            --artifact build/zan-mvc --artifact build/zan-lsp --artifact build/zan-dap --artifact build/zanfmt --artifact build/zandoc --artifact build/zan-check
 
       - name: Validate release build
         run: cmake -DBUILD_DIR=build -P scripts/release_quality_gate.cmake
@@ -128,7 +115,7 @@ jobs:
         run: |
           bash scripts/package_bundle.sh linux "${{ matrix.arch }}"
           version="$(tr -d '[:space:]' < VERSION)"
-          echo "archive=out/zan-ide-$version-linux-${{ matrix.arch }}.tar.gz" >> "$GITHUB_OUTPUT"
+          echo "archive=out/zan-sdk-$version-linux-${{ matrix.arch }}.tar.gz" >> "$GITHUB_OUTPUT"
 
       - name: Consume final SDK archive
         env:
@@ -147,7 +134,7 @@ jobs:
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: zan-ide-linux-${{ matrix.arch }}
+          name: zan-sdk-linux-${{ matrix.arch }}
           path: |
             ${{ steps.bundle.outputs.archive }}
             ${{ steps.bundle.outputs.archive }}.sha256
@@ -198,7 +185,7 @@ jobs:
           python3 -I -B scripts/release_source_manifest.py capture --repo "$PWD" --build build "${release_native[@]}"
           cmake --build build -j
           python3 -I -B scripts/release_source_manifest.py seal --repo "$PWD" --build build \
-            --artifact build/zan-mvc --artifact build/zan-lsp --artifact build/zan-dap --artifact build/zanfmt --artifact build/zandoc
+            --artifact build/zan-mvc --artifact build/zan-lsp --artifact build/zan-dap --artifact build/zanfmt --artifact build/zandoc --artifact build/zan-check
 
       - name: Validate release build
         run: cmake -DBUILD_DIR=build -P scripts/release_quality_gate.cmake
@@ -208,7 +195,7 @@ jobs:
         run: |
           bash scripts/package_bundle.sh macos "${{ matrix.arch }}"
           version="$(tr -d '[:space:]' < VERSION)"
-          echo "archive=out/zan-ide-$version-macos-${{ matrix.arch }}.tar.gz" >> "$GITHUB_OUTPUT"
+          echo "archive=out/zan-sdk-$version-macos-${{ matrix.arch }}.tar.gz" >> "$GITHUB_OUTPUT"
 
       - name: Consume final SDK archive
         env:
@@ -227,15 +214,13 @@ jobs:
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: zan-ide-macos-${{ matrix.arch }}
+          name: zan-sdk-macos-${{ matrix.arch }}
           path: |
             ${{ steps.bundle.outputs.archive }}
             ${{ steps.bundle.outputs.archive }}.sha256
           if-no-files-found: error
 
   # ------------------------------------------------------------- Windows ----
-  # Full IDE bundle: reproduces the local build (clang-cl + LLVM + staged GUI +
-  # bundled MinGW linker), then build_ide.ps1 + publish_ide.ps1.
   windows:
     runs-on: windows-latest
     steps:
@@ -245,8 +230,7 @@ jobs:
       # and LLVMConfig.cmake). The chocolatey `llvm` package and the
       # LLVM-*-win64.exe installer ship only the clang toolchain (no libs/cmake),
       # so use the official clang+llvm MSVC archive, which is the full dev
-      # distribution and also provides clang-cl/lld-link/llvm-rc. Pinned to the
-      # LLVM version used for local IDE builds.
+      # distribution and also provides clang-cl/lld-link/llvm-rc.
       - name: Install LLVM (dev libs + clang-cl, MSVC ABI)
         shell: pwsh
         run: |
@@ -349,7 +333,6 @@ jobs:
           foreach ($tool in @('ld.lld', 'ld64.lld', 'llvm-ar', 'llvm-objdump', 'llvm-dlltool', 'clang', 'clang++')) {
             $releaseNative += (Get-Command $tool -ErrorAction Stop).Source
           }
-          $driverClang = (Get-Command clang -ErrorAction Stop).Source
           foreach ($key in @('NM', 'OPT', 'LLC')) {
             $entry = Select-String -LiteralPath build/CMakeCache.txt `
               -Pattern "^ZAN_LLVM_${key}_EXECUTABLE:[^=]+=(.+)$" | Select-Object -First 1
@@ -385,13 +368,11 @@ jobs:
           python -I -B scripts/sdk_stage_manifest.py @sdkNativeArgs
           if ($LASTEXITCODE -ne 0) { throw 'SDK native input discovery failed' }
           $releaseNative += (Get-Content build/test-out/sdk-native-inputs.json -Raw | ConvertFrom-Json).native_inputs
-          python -I -B scripts/gen_design_halves.py
-          if ($LASTEXITCODE -ne 0) { throw 'IDE design generation failed before capture' }
           & ./scripts/release_build_identity.ps1 -Action Capture -Build build -NativeInput $releaseNative
           cmake --build build -j
           if ($LASTEXITCODE -ne 0) { throw 'Release build failed; identity remains unsealed' }
-          & ./scripts/publish_ide.ps1 -PrepareOnly -NoBump -SkipDesignGeneration
-          & ./scripts/publish_ide.ps1 -SkipBuild -NoBump -PlanOnly
+          & ./scripts/package_windows_sdk.ps1 -Action Prepare
+          & ./scripts/package_windows_sdk.ps1 -Action Plan
           python -I -B scripts/sdk_stage_manifest.py inputs --repo "$PWD" --build build `
             --plan build/test-out/sdk-stage-plan.json --output build/test-out/sdk-build-inputs.json
           if ($LASTEXITCODE -ne 0) { throw 'SDK artifact discovery failed' }
@@ -411,19 +392,19 @@ jobs:
           path: build/test-out/release-*
           if-no-files-found: error
 
-      - name: Publish self-contained bundle
+      - name: Stage Windows SDK
         shell: pwsh
         run: |
           # ZAN_GDB_DIR is pinned before validation to the tested debugger.
           if (-not (Test-Path -PathType Leaf $env:ZAN_GDB)) { throw "Validated debugger missing: $env:ZAN_GDB" }
-          & ./scripts/publish_ide.ps1 -SkipBuild -NoBump
+          & ./scripts/package_windows_sdk.ps1 -Action Stage
 
       - name: Package archive
         id: bundle
         shell: pwsh
         run: |
           $v = (Get-Content VERSION).Trim()
-          $archive = "out/zan-ide-$v-win-x64.zip"
+          $archive = "out/zan-sdk-$v-win-x64.zip"
           python -I -B scripts/sdk_windows_archive.py write --sdk dist/win-x64 --archive $archive
           if ($LASTEXITCODE -ne 0) { throw 'Windows SDK packaging failed' }
           "archive=$archive" >> $env:GITHUB_OUTPUT
@@ -447,7 +428,7 @@ jobs:
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: zan-ide-win-x64
+          name: zan-sdk-win-x64
           path: |
             ${{ steps.bundle.outputs.archive }}
             ${{ steps.bundle.outputs.archive }}.sha256
@@ -463,17 +444,19 @@ jobs:
       contents: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with: { path: out }
+        with:
+          path: out
+          pattern: zan-sdk-*
       - name: Collect + aggregate checksums
         run: |
           cd out
-          find . -type f \( -name '*.zip' -o -name '*.tar.gz' \) -exec mv {} . \;
+          find . -type f \( -name 'zan-sdk-*.zip' -o -name 'zan-sdk-*.tar.gz' \) -exec mv {} . \;
           sha256sum *.zip *.tar.gz > SHA256SUMS.txt 2>/dev/null || \
             shasum -a 256 *.zip *.tar.gz > SHA256SUMS.txt
           ls -la
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
-            out/*.zip
-            out/*.tar.gz
+            out/zan-sdk-*.zip
+            out/zan-sdk-*.tar.gz
             out/SHA256SUMS.txt

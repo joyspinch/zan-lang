@@ -15,7 +15,7 @@
 ```text
 gui-webapp/
 ├── zan.proj              # 工程配置文件
-├── template.manifest     # IDE 模板清单（在新建项目面板中可见）
+├── template.manifest     # 模板清单
 ├── src/
 │   ├── App.html          # 无边框窗口设计器声明
 │   ├── App.zan           # 主业务逻辑与 Native RPC 处理器注册
@@ -47,7 +47,7 @@ gui-webapp/
 ### 2. 开发调试阶段
 在 `App.zan` 中将 `isDevMode` 设为 `true`：
 - 启动时自动开启 DevTools（按 F12 调试控制台与 DOM）；
-- 可在 Zan IDE 中直接按 F5 运行和调试。
+- 可使用 `zanc -g` 编译调试版本。
 
 **前端热开发（免打包免编译）**：开发模式下内嵌 WebServer 优先从磁盘
 直读前端资产，并由 `WebDevWatch` 递归监视变化自动刷新页面——改

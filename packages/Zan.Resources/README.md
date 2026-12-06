@@ -11,5 +11,5 @@
 
 ## 消费者
 
-- `src/ide_zan`（AssetManager 的资源包管理）、`Zan.Game`（Packed 资产）
+- `Zan.Game`（Packed 资产）
 - conformance `respack_roundtrip.zan`（从仓库根编译即可，包发现自动拉入）

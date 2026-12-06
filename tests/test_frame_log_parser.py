@@ -71,7 +71,7 @@ def main():
     # Read the immutable real failed receipt log in place: do not patch/add fields.
     rows.append(run_case('actual-missing-surface', REAL, False, '', output))
     report = {'pass': all(row['pass'] for row in rows),
-              'scope': 'Offline parser fixture checks only, synthetic positive text is not IDE or budget acceptance',
+              'scope': 'Offline parser fixture checks only. Synthetic positive cases validate the parser; performance acceptance requires runtime evidence.',
               'slowSemantics': 'count(wholeMs > 16), wholeMs=endMs-perfBeginMs; frozen tick validity is separate',
               'surfaceSemantics': 'complete canvas in device pixels including chrome, not content-only PNG dimensions',
               'firstBlendSemantics': 'kind-2 cumulative peek before first frame end; no delta conversion',

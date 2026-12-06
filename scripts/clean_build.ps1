@@ -27,8 +27,8 @@
 #   3. ctest leftovers   one LastTest.log.tmpXXXXXX per run, never cleaned by
 #                         ctest itself.
 #   4. build\test-out\   one timestamped directory per acceptance / publish
-#                         verification run, each holding a full publish tree
-#                         (ZanIDE.exe alone is ~90MB). Nothing rotated them:
+#                         verification run, each holding a staged SDK or test evidence.
+#                         Before rotation the directory reached
 #                         748 directories / 14GB by 2026-11. Swept by run age
 #                         (TestOutKeepDays), whole directory at a time.
 #   5. experiment dirs   selfhost_illir* / selfhost_sweep* (selfhost emitter IR
@@ -69,9 +69,9 @@ if (-not (Test-Path -LiteralPath $buildFull)) {
 
 # build\ 根里必须留下的东西。分类写清楚，改的人能一眼看出为什么。
 $keepExe = @(
-    # 真产物（编译器 / 语言服务 / 调试适配器 / IDE）
-    'zanc.exe', 'zanc2.exe', 'zanc2_stage2.exe', 'zan-mvc.exe', 'zan-lsp.exe', 'zan-dap.exe', 'zan-pm.exe', 'ZanIDE.exe',
-    # 工具链：publish_ide.ps1 / stage_dev_toolchain.ps1 要往 dist 里拷
+    # 真产物（编译器 / 语言服务 / 调试适配器）
+    'zanc.exe', 'zanc2.exe', 'zanc2_stage2.exe', 'zan-mvc.exe', 'zan-lsp.exe', 'zan-dap.exe', 'zan-pm.exe', 'zan-check.exe',
+    # 工具链：stage_dev_toolchain.ps1 要随 SDK 打包
     'ld.lld.exe', 'ld.exe', 'llvm-nm.exe', 'opt.exe', 'llc.exe', 'llvm-ar.exe',
     # 脚本产出的工具（build_repomap / gen_knowledge / build_mge / ...）
     'repomap.exe', 'zan-lsp-client.exe', 'zan-mcp.exe', 'zandoc.exe',
@@ -158,9 +158,7 @@ $diffExe = @($diffDirs | ForEach-Object {
 if ($diffExe.Count) { $plan['自举对拍的一次性可执行文件'] = $diffExe }
 
 # ---- 5. build\test-out\：每次验收/发布验证一个带时间戳的目录 ---------------
-# 目录里是完整 publish 产物（ZanIDE.exe 单个 ~90MB），2026-11 已累积到 748 个
-# 目录 / 14GB。按运行时间轮转整目录，保留最近 TestOutKeepDays 天（当前会话的
-# 证据一定在内），更早的运行产物都是历史记录，要复查就跑一遍。
+# SDK 暂存和测试证据按运行时间轮转整目录，保留最近 TestOutKeepDays 天。
 $testOutDir = Join-Path $buildFull 'test-out'
 if (Test-Path -LiteralPath $testOutDir) {
     $testOutCutoff = (Get-Date).AddDays(-$TestOutKeepDays)

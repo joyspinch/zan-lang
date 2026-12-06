@@ -47,11 +47,13 @@ endif()
 file(MAKE_DIRECTORY "${BUILD_DIR}/test-out")
 set(_ctest_list_json "${BUILD_DIR}/test-out/release-ctest-list.json")
 file(WRITE "${_ctest_list_json}" "${test_json}")
-set(bootstrap_pattern "^selfhost_(fixed_point|diff|production_diff|gen1|ir_golden|exception_ownership)$")
+set(bootstrap_tests selfhost_fixed_point selfhost_diff_gate)
+list(JOIN bootstrap_tests "|" bootstrap_alternatives)
+set(bootstrap_pattern "^(${bootstrap_alternatives})$")
 execute_process(
   COMMAND "${PYTHON_COMMAND}" -I -c
-    "import json, sys; data = json.load(open(sys.argv[1], encoding='utf-8')); tests = data.get('tests', []); names = {t.get('name') for t in tests}; req = ['selfhost_fixed_point', 'selfhost_diff', 'selfhost_production_diff', 'selfhost_gen1', 'selfhost_ir_golden', 'selfhost_exception_ownership']; missing = [r for r in req if r not in names]; full = sum(1 for t in tests if any(p.get('name') == 'LABELS' and 'full' in (p.get('value') or []) for p in t.get('properties', []))); print('MISSING=' + ';'.join(missing)); print(f'FULL_COUNT={full}')"
-    "${_ctest_list_json}"
+    "import json, sys; data = json.load(open(sys.argv[1], encoding='utf-8')); tests = data.get('tests', []); names = {t.get('name') for t in tests}; req = sys.argv[2:]; missing = [r for r in req if r not in names]; full = sum(1 for t in tests if any(p.get('name') == 'LABELS' and 'full' in (p.get('value') or []) for p in t.get('properties', []))); print('MISSING=' + ';'.join(missing)); print(f'FULL_COUNT={full}')"
+    "${_ctest_list_json}" ${bootstrap_tests}
   RESULT_VARIABLE _parse_rc
   OUTPUT_VARIABLE _parse_out
   ERROR_VARIABLE _parse_err)

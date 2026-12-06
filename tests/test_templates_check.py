@@ -4,8 +4,8 @@
 --family game：全部 templates/game 的 replays/*.replay 重放一致、机器人模糊不违反
 [Invariant]（replay 步，S26/S27）——每个游戏模板都必须带回放（没有即失败）。
 
-每个模板按 IDE 新建工程的方式脚手架（ZanIDE.Scaffold：{{NAME}} 替换成工程名，
-src/App.zan / App.html 改名为 <工程名>.zan / .html），再跑
+从模板生成工程时，将 {{NAME}} 替换成工程名，并将 src/App.zan 和 src/App.html
+分别改名为 <工程名>.zan 和 <工程名>.html，再跑
 `zan-check src --no-run`：ui 步须 pass（100/150/200% DPI 下无截断、过小目标、重叠、
 出界、塌缩）；没有声明式窗体的模板（自己装载标记、或没有 Form）记为 skipped。
 整档 full 标签：每个模板要编两次（程序 + 检查程序），全量约一小时。"""

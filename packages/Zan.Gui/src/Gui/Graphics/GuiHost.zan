@@ -298,22 +298,22 @@ public class GuiHost : IDisposable {
 
     // tile 缓存在前：命中时不再碰 GlyphCache（省一次字典查找 + LRU 链表维护）。
     // subX：笔位小数的水平亚像素档（0..3），每档单独一个 tile；彩色字形只用 0 档。
-    private GuiGlyphTile GetOrCreateGlyphTile(TrueTypeFont font, int glyphId, int codepoint, float sizePx, bool bold, int subX, out int left, out int top) {
+    private GuiGlyphTile GetOrCreateGlyphTile(TrueTypeFont font, int glyphId, int codepoint, float sizePx, bool bold, bool oblique, int subX, out int left, out int top) {
         int qSize = GlyphCache.QuantizeSizePx(sizePx);
         long key = GlyphCache.MakeKey(font.FontId, glyphId, qSize) | GlyphCache.UiKeyBits(qSize, subX);
-        if (bold) { key = key | GlyphCache.BoldKeyBit; }
+        key = key | GlyphCache.StyleKeyBits(bold, oblique);
         GuiGlyphTile existing = this.glyphTileCache.TryGet(key, out left, out top);
         if (existing != null) {
             return existing;
         }
-        GlyphBitmap bmp = this.glyphCache.GetOrRasterize(font, glyphId, codepoint, sizePx, bold, subX);
+        GlyphBitmap bmp = this.glyphCache.GetOrRasterizeStyled(font, glyphId, codepoint, sizePx, bold, oblique, subX, true);
         if (bmp == null || !bmp.IsValid()) {
             left = 0;
             top = 0;
             return null;
         }
         if (bmp.IsColor && subX != 0) {
-            return this.GetOrCreateGlyphTile(font, glyphId, codepoint, sizePx, bold, 0, out left, out top);
+            return this.GetOrCreateGlyphTile(font, glyphId, codepoint, sizePx, bold, oblique, 0, out left, out top);
         }
         uint tileId = this.nextGlyphTileId;
         this.nextGlyphTileId = this.nextGlyphTileId + 1U;
@@ -334,7 +334,7 @@ public class GuiHost : IDisposable {
     }
 
     // 排版 + 取 tile，产出相对笔位 (x, y) 的 (tile, dx, dy) 序列。
-    private GuiTextRun BuildTextRun(TrueTypeFont font, string text, float sizePx, bool bold) {
+    private GuiTextRun BuildTextRun(TrueTypeFont font, string text, float sizePx, bool bold, bool oblique) {
         if (this.layoutScratch == null) {
             this.layoutScratch = new List<PositionedGlyph>();
         } else {
@@ -354,7 +354,7 @@ public class GuiHost : IDisposable {
             // 笔位保持小数：量化到 1/4 像素，整数部分做落点、小数部分选亚像素档（大字号只用整像素）。
             int q = useSub ? (int)Math.Floor((double)pg.X * 4.0 + 0.5) : 4 * (int)Math.Round((double)pg.X);
             int sub = q & 3;
-            GuiGlyphTile tile = this.GetOrCreateGlyphTile(font, pg.GlyphId, pg.Codepoint, sizePx, bold, sub, out left, out top);
+            GuiGlyphTile tile = this.GetOrCreateGlyphTile(font, pg.GlyphId, pg.Codepoint, sizePx, bold, oblique, sub, out left, out top);
             if (tile == null) {
                 continue;
             }
@@ -372,8 +372,22 @@ public class GuiHost : IDisposable {
         return this.DrawText(surfaceId, fontId, x, y, text, color, sizePx, false);
     }
 
-    // bold：真粗体字形（GlyphRasterizer 轮廓外扩），排版步进与常规体相同。
+    // 粗体扩展轮廓，斜体倾斜轮廓，两者都保持排版步进。
     public bool DrawText(int surfaceId, int fontId, int x, int y, string text, uint color, float sizePx, bool bold) {
+        return this.DrawTextStyled(surfaceId, fontId, x, y, text, color, sizePx, bold, false, 0);
+    }
+
+    public bool DrawTextStyled(int surfaceId, int fontId, int x, int y, string text, uint color, float sizePx, bool oblique, int angleDeg) {
+        return this.DrawTextStyled(surfaceId, fontId, x, y, text, color, sizePx, false, oblique, angleDeg);
+    }
+
+    internal bool DrawTextStyled(int surfaceId, int fontId, int x, int y, string text, uint color, float sizePx,
+                                 bool bold, bool oblique, int angleDeg) {
+        int angle = angleDeg % 360;
+        if (angle < 0) { angle = angle + 360; }
+        if (angle != 0) {
+            return this.DrawTextRotatedStyled(surfaceId, fontId, x, y, text, color, sizePx, bold, oblique, angle);
+        }
         GuiSurface surface = this.GetSurface(surfaceId);
         TrueTypeFont font = this.GetFont(fontId);
         if (surface == null || !surface.IsValid() || font == null || sizePx <= 0.0f) {
@@ -383,10 +397,10 @@ public class GuiHost : IDisposable {
             return true;
         }
         this.textRunCache.SyncGeneration(TrueTypeFont.FallbackGeneration);
-        long runKey = GuiTextRunCache.MakeKey(fontId, sizePx, bold ? 2 : 0);
+        long runKey = GuiTextRunCache.MakeKey(fontId, sizePx, (bold ? 2 : 0) | (oblique ? 4 : 0));
         GuiTextRun run = this.textRunCache.TryGet(runKey, text);
         if (run == null) {
-            run = this.BuildTextRun(font, text, sizePx, bold);
+            run = this.BuildTextRun(font, text, sizePx, bold, oblique);
             this.textRunCache.Put(runKey, run);
         }
         int n = run.Count;
@@ -420,25 +434,46 @@ public class GuiHost : IDisposable {
         return true;
     }
 
+#if MACOS
+    internal bool DrawNativeText(int surfaceId, int x, int y, string text, uint color, int size, bool bold) {
+        GuiSurface surface = this.GetSurface(surfaceId);
+        if (surface == null || !surface.IsValid()) { return false; }
+        GuiGlyphTile mask = MacCoreText.Rasterize(text, size, bold);
+        if (mask == null || !mask.IsValid()) { return false; }
+        if (mask.Width > GuiGlGlyphAtlas.Dim - 2 || mask.Height > GuiGlGlyphAtlas.Dim - 2) { return false; }
+        int dx = mask.Left;
+        int dy = mask.Top;
+        // Both backends consume a zero-bearing tile at the absolute pixel position.
+        GuiGlyphTile tile = new GuiGlyphTile(0U, mask.Rev, mask.Width, mask.Height, 0, 0,
+                                             mask.Advance, mask.Bpp, mask.Flags, mask.Coverage);
+        GuiGlyphItem[] items = new GuiGlyphItem[1];
+        items[0] = new GuiGlyphItem(tile, x + dx, y + dy);
+        this.ActiveBackend.GlyphRun(surface, new GuiGlyphRun(color, items, 1));
+        return true;
+    }
+#endif
+
     // Rotated text (watermarks, vertical labels): rasterize the laid-out run into one
     // coverage buffer, rotate it about the pen origin (x, y) by angleDeg (clockwise on
     // screen, CSS rotate) with bilinear sampling, and submit it as a single synthetic
     // glyph tile so every backend draws it through the ordinary GlyphRun path.
     // Tiles are cached per (font, size, angle, text) so redraws reuse one atlas slot.
     public bool DrawTextRotated(int surfaceId, int fontId, int x, int y, string text, uint color, float sizePx, int angleDeg) {
-        int a = angleDeg % 360;
-        if (a < 0) { a = a + 360; }
-        if (a == 0) { return this.DrawText(surfaceId, fontId, x, y, text, color, sizePx); }
+        return this.DrawTextStyled(surfaceId, fontId, x, y, text, color, sizePx, false, false, angleDeg);
+    }
+
+    private bool DrawTextRotatedStyled(int surfaceId, int fontId, int x, int y, string text, uint color, float sizePx, bool bold, bool oblique, int angleDeg) {
         GuiSurface surface = this.GetSurface(surfaceId);
         TrueTypeFont font = this.GetFont(fontId);
         if (surface == null || !surface.IsValid() || font == null || sizePx <= 0.0f) { return false; }
         if (text == null || text.Length == 0) { return true; }
-        string key = Convert.ToString(fontId) + "|" + Convert.ToString(GlyphCache.QuantizeSizePx(sizePx)) + "|"
-            + Convert.ToString(a) + "|" + text;
+        string key = Convert.ToString(fontId) + "|" + Convert.ToString(GlyphCache.QuantizeSizePx(sizePx))
+            + (oblique ? "|I" : "|R") + (bold ? "B|" : "|") + Convert.ToString(angleDeg)
+            + "|" + Convert.ToString(TrueTypeFont.FallbackGeneration) + "|" + text;
         RotatedTextTile entry = null;
         if (this.rotTextCache == null) { this.rotTextCache = new Dictionary<string, RotatedTextTile>(); }
         if (!this.rotTextCache.TryGetValue(key, out entry) || entry == null) {
-            entry = this.BuildRotatedTextTile(font, text, sizePx, a);
+            entry = this.BuildRotatedTextTile(font, text, sizePx, bold, oblique, angleDeg);
             if (entry == null) { return true; }
             if (this.rotTextCache.Count >= 64) { this.rotTextCache.Clear(); }
             this.rotTextCache[key] = entry;
@@ -450,7 +485,7 @@ public class GuiHost : IDisposable {
         return true;
     }
 
-    private RotatedTextTile BuildRotatedTextTile(TrueTypeFont font, string text, float sizePx, int angleDeg) {
+    private RotatedTextTile BuildRotatedTextTile(TrueTypeFont font, string text, float sizePx, bool bold, bool oblique, int angleDeg) {
         List<PositionedGlyph> layout = new List<PositionedGlyph>();
         float lw = 0.0f;
         float lh = 0.0f;
@@ -460,7 +495,7 @@ public class GuiHost : IDisposable {
         bool any = false;
         for (int i = 0; i < layout.Count; i = i + 1) {
             PositionedGlyph pg = layout[i];
-            GlyphBitmap bmp = this.glyphCache.GetOrRasterize(font, pg.GlyphId, pg.Codepoint, sizePx);
+            GlyphBitmap bmp = this.glyphCache.GetOrRasterizeStyled(font, pg.GlyphId, pg.Codepoint, sizePx, bold, oblique, 0, false);
             bmps.Add(bmp);
             if (bmp == null || !bmp.IsValid()) { continue; }
             int gx = (int)Math.Round((double)pg.X) + bmp.Left;

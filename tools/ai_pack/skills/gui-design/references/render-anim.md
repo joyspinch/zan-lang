@@ -57,7 +57,7 @@
   及整帧像素对照验证；不能关闭 paint hash 来掩盖损伤错误。
 - **嵌套绘制 hash 按 owner 分段，恢复放 finally**：用值 token 保存父累加器与 armed 状态，成功后才提交本段 fingerprint；non-tree 子绘制显式建立稳定 owner scope，祖先自身变化仍须检测。
   原因：单个保存槽会让嵌套子段覆盖父 prefix，子命令也可能被错误归到全窗祖先。空/负尺寸 damage 在调度与并集前忽略；当前覆盖只查冻结 present clip，pending 并集不是已画证明。
-  判定器 `conformance_gui_paint_hash_scope` 已正式通过三层嵌套、异常恢复、真实祖先变化、零高祖先、多 pending 与 full/partial 逐像素比较；没有修前红证据，不据 profile 总数逐帧归因 owner，也不由此宣称 IDE 性能通过。
+  判定器 `conformance_gui_paint_hash_scope` 已正式通过三层嵌套、异常恢复、真实祖先变化、零高祖先、多 pending 与 full/partial 逐像素比较；没有修前红证据，不据 profile 总数逐帧归因 owner，也不由此宣称 整窗性能通过。
 - **有界滚动损伤须覆盖全部变化**：仅在损伤边界覆盖全部变化时使用 bounded damage；它已安排重绘，不预先无范围 RequestRedraw，保留 unknown/full 优先级。
   提示含阴影溢出时须保障旧完整区域在下一自然帧清除；body 后才扩大损伤不能证明当前帧已修，仍须整幅像素对照验证。
 - **首次出现在 partial 帧的悬浮提示不能只靠 RequireFullFrame 保完整**：该调用只武装下一自然帧，
@@ -80,7 +80,7 @@
   partial/GPU/外扩或动态效果不支持时保守回退，不把旧前景收进来源或漏掉阴影。
 - 缓存复用现有有界 slot/销毁生命周期，并报告来源+结果缓冲成本、容量上限及 first-cold
   捕获成本；命中 copy 计实际 restore 面积，输入/结果 copy 计 snapshot。为什么：缓存可
-  降低混合却增加复制，不能用漏计工作量或像素回归通过代替真实 IDE 帧预算验收。
+  降低混合却增加复制，不能用漏计工作量或像素回归通过代替实际应用的帧预算验收。
   判定器：`static_glass_cache_test` 的冷暖全像素/计数、背景单像素变化、clip、多 surface
   与销毁复用；2026-11-15 正式单项通过131.07s，性能结论仍须独立正式测量。
 - **旧 blur-hit 的访问优化（2026-11-16 实证）**：验证 surface/几何/radius/圆角等缓存键后，
@@ -88,7 +88,7 @@
   straight ARGB，不扫描整 panel 逐像素再裁剪。为什么：31×1 clip 曾触发32768次访问，
   保护页 red 证实读取 clip 外缓存；green 保持全部目标像素与 guard 不变。保留 dirty=true、
   miss/deferred 和组合缓存完整 clip 门，**blurhit 仍按原完整面板面积计账**，不降低统计口径
-  冒充收益。扩展 static_glass_cache_test 正式通过95.22s；cold 与 IDE 预算须独立验收。
+  冒充收益。扩展 static_glass_cache_test 正式通过95.22s；冷启动与整窗帧预算须独立验收。
 
 <!-- experience:initial-shape-fill-2026-11-16 -->
 - **透明首层只能省掉真实混合，不能只改账**：完整帧、无 shape shadow、单实体非椭圆背景可走

@@ -12,9 +12,6 @@ originals here and installs copies where they work.
 tools\zan-mcp.exe --init-agent D:\path\to\your-project   [--force]
 ```
 
-In the IDE: assistant panel → “为当前项目启用 AI 接入” (same implementation, one
-click on the project you have open).
-
 It writes, skipping files that already exist unless `--force` is given:
 
 | from here            | into the project        |

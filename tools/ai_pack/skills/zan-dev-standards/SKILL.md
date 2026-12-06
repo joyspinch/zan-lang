@@ -192,13 +192,13 @@ server-dev-standards；数据建模见 data-modeling；SQL 细则见 server-db-d
   `string[] lines = s.Split("\n")` 编译不过）。`List<string>` 有
   `.Count`（不是 `.Length`）。
 
-- **包/平台专属定式与语言事实系列**（Web/ORM/AI/游戏/IDE/原生互操作定式、
+- **包/平台专属定式与语言事实系列**（Web/ORM/AI/游戏/编辑器/原生互操作定式、
   语言事实三则～十一则、BOM/catch taxonomy/树形父指针等逐坑）：
   见 [references/coding-details.md](references/coding-details.md)。
 
 ## 四、验证纪律（实机/无头通用）
 
-逐坑细节（验证面收窄、探针测量、流式握手、几何/协议/格式对拍、IDE 无头探针、
+逐坑细节（验证面收窄、探针测量、流式握手、几何/协议/格式对拍、编辑器无头探针、
 并发会话纪律、交叉工具链、GUI 事件门控、服务端端点等 40+ 小节）已拆入
 [references/verification.md](references/verification.md)——做实机验证、排查、
 或涉及并发/构建纪律的动作前，先读对应小节；本文件不随加载。

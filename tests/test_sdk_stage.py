@@ -50,9 +50,12 @@ class SdkStageTests(unittest.TestCase):
     def stage_fixture(self):
         build = self.base / "build"
         names = ["zanc.exe", "zanc2.exe", "zan-mvc.exe", "zan-lsp.exe", "zan-dap.exe", "zanfmt.exe", "zandoc.exe",
-                 "ld.exe", "ld.lld.exe", "llvm-ar.exe", "llvm-nm.exe", "opt.exe", "llc.exe",
+                 "zan-check.exe", "ld.exe", "ld.lld.exe", "llvm-ar.exe", "llvm-nm.exe", "opt.exe", "llc.exe",
                  "zanrt_timer.obj", "zanrt_io.obj", "zanrt_io_mt.obj", "zanrt_sync.obj", "zanrt_file.obj", "zanrt_decimal.obj",
                  "zan_embed_api.obj", "zan_inflate.obj", "zanrt_crash.obj", "libzancrypto.a"]
+        names += ["zanc2_rt/" + n for n in ("zanc2_zanrt_core.obj", "libzantimer.a", "libzancrash.a", "zanrt_io.obj",
+                  "zanrt_io_mt.obj", "zanrt_mem.obj", "zanrt_sync.obj", "zanrt_file.obj", "zanrt_decimal.obj",
+                  "zan_embed_api.obj", "zan_inflate.obj", "zanrt_co.obj")]
         names += ["mingw/lib/" + n for n in ("crt2.o", "libmingw32.a", "libkernel32.a")]
         names += ["linux-musl/" + n for n in ("libc.a", "crt1.o", "crti.o", "crtn.o", "zanrt_timer.o", "zanrt_io.o",
                   "zanrt_io_mt.o", "zanrt_sync.o", "zanrt_file.o", "zanrt_decimal.o", "zan_embed_api.o", "zan_inflate.o", "libzancrypto.a")]
@@ -69,7 +72,8 @@ class SdkStageTests(unittest.TestCase):
         # chain) but is staged under the SDK layout name zanc-selfhost.exe, so the
         # missing-input report names the staged name.
         for source, reported in (("zan-lsp.exe", "zan-lsp.exe"), ("zanc2.exe", "zanc-selfhost.exe"),
-                                 ("llvm-nm.exe", "llvm-nm.exe"), ("opt.exe", "opt.exe"), ("llc.exe", "llc.exe")):
+                                 ("llvm-nm.exe", "llvm-nm.exe"), ("opt.exe", "opt.exe"), ("llc.exe", "llc.exe"),
+                                 ("zanc2_rt/zanc2_zanrt_core.obj", str(Path("zanc2_rt/zanc2_zanrt_core.obj")))):
             with self.subTest(name=source):
                 (build / source).unlink()
                 result = self.call(POWERSHELL, "-NoProfile", "-File", ROOT / "scripts/stage_dev_toolchain.ps1",
@@ -97,6 +101,8 @@ class SdkStageTests(unittest.TestCase):
         self.call(POWERSHELL, "-NoProfile", "-File", ROOT / "scripts/stage_dev_toolchain.ps1", "-Build", build,
                   "-Dest", dest, "-IncludeSelfhost", "-InputList", inputs, env=env)
         self.assertEqual(old.read_bytes(), (build / "zan-lsp.exe").read_bytes())
+        runtime = "zanc2_rt/zanc2_zanrt_core.obj"
+        self.assertEqual((dest / runtime).read_bytes(), (build / runtime).read_bytes())
         mappings = {row["destination"]: Path(row["source"]) for row in SDK.load(inputs)}
         for name, source in (("zanc-selfhost.exe", "zanc2.exe"), ("llvm-nm.exe", "llvm-nm.exe"),
                              ("opt.exe", "opt.exe"), ("llc.exe", "llc.exe")):
@@ -117,7 +123,7 @@ class SdkStageTests(unittest.TestCase):
         self.call(*command, "-PreflightOnly", "-InputList", inputs)
         self.assertFalse(dest.exists())
         mappings = {row["destination"]: Path(row["source"]).resolve() for row in SDK.load(inputs)
-                    if row["destination"].startswith("zanc")}
+                    if row["destination"] in expected}
         self.assertEqual(mappings, expected)
 
         self.call(*command)
@@ -128,8 +134,8 @@ class SdkStageTests(unittest.TestCase):
     def test_publish_rejects_shared_output_before_cleaning(self):
         for dest in (ROOT, ROOT / "dist", ROOT / "build", ROOT / "stdlib", ROOT / "_scratch"):
             with self.subTest(dest=dest):
-                result = self.call(POWERSHELL, "-NoProfile", "-File", ROOT / "scripts/publish_ide.ps1",
-                                   "-SkipBuild", "-NoBump", "-PreflightOnly", "-OutDir", dest, success=False)
+                result = self.call(POWERSHELL, "-NoProfile", "-File", ROOT / "scripts/package_windows_sdk.ps1",
+                                   "-Action", "Stage", "-OutDir", dest, success=False)
                 self.assertIn("dedicated child", result.stdout + result.stderr)
 
     @unittest.skipUnless(POWERSHELL and os.name == "nt", "Windows junction path contract")
@@ -145,6 +151,41 @@ class SdkStageTests(unittest.TestCase):
                   "-Build", build, "-Dest", junction, success=False)
         self.assertEqual(marker.read_text(), "preserve")
         self.assertTrue(junction.exists())
+
+    @unittest.skipUnless(POWERSHELL and os.name == "nt", "Windows toolchain staging contract")
+    def test_stale_gui_binaries_are_not_staged_as_toolchain_inputs(self):
+        build = self.stage_fixture()
+        self.write(build / "zan_gui.bundle", "zan_gui.dll")
+        self.write(build / "zan_gui.dll", "stale driver")
+        dest = self.base / "stage"
+        self.call(POWERSHELL, "-NoProfile", "-File", ROOT / "scripts/stage_dev_toolchain.ps1",
+                  "-Build", build, "-Dest", dest)
+        self.assertTrue((dest / "zanc.exe").is_file())
+        self.assertEqual(list(dest.glob("zan_gui.*")), [])
+
+    @unittest.skipUnless(POWERSHELL and os.name == "nt", "Windows SDK stage contract")
+    def test_sdk_stage_requires_plan_and_build_identity_before_cleaning(self):
+        build = self.stage_fixture()
+        dest = self.base / "stage"
+        marker = self.write(dest / "marker", "preserve")
+        self.call(POWERSHELL, "-NoProfile", "-File", ROOT / "scripts/package_windows_sdk.ps1",
+                  "-Action", "Stage", "-Build", build, "-OutDir", dest, success=False)
+        self.assertEqual(marker.read_text(), "preserve")
+        self.assertEqual(list(dest.iterdir()), [marker])
+
+    def test_tracked_package_native_files_remain_release_inputs(self):
+        repo, build, plan = self.observed_fixture()
+        driver = self.write(repo / "packages/test/drivers/win-x64/sample.dll", "package native input")
+        self.call("git", "-C", repo, "add", "packages")
+        plan["copies"].append({"source": str(driver), "destination": driver.relative_to(repo).as_posix()})
+        common = [sys.executable, "-I", "-B", ROOT / "scripts/release_source_manifest.py"]
+        tail = ["--repo", repo, "--build", build]
+        self.call(*common, "capture", *tail)
+        self.call(*common, "seal", *tail)
+        SDK.preflight(repo, build, plan, True)
+        driver.write_text("changed package native input")
+        result = self.call(*common, "verify", *tail, success=False)
+        self.assertIn("input drift", result.stderr)
 
     def gallery_fixture(self):
         source = self.base / "gallery-repo"
@@ -301,7 +342,7 @@ class SdkStageTests(unittest.TestCase):
         manifest["manifest_sha256"] = SDK.identity.digest(manifest)
         SDK.identity.atomic_json(sdk / "sdk-manifest.json", manifest)
         self.write(sdk / "sdk-consumption.json", "previous acceptance")
-        return sdk, self.base / "out/zan-ide-1.2.3-win-x64.zip"
+        return sdk, self.base / "out/zan-sdk-1.2.3-win-x64.zip"
 
     def test_windows_zip_round_trip_keeps_exact_payload(self):
         sdk, archive = self.windows_zip_fixture()
@@ -418,8 +459,8 @@ class SdkStageTests(unittest.TestCase):
         compiler = self.write(toolchain / compiler_name, "selfhost compiler")
         seed = self.write(toolchain / seed_name, "C bootstrap seed")
         disabled_seed = toolchain / "zanc.disabled"
-        self.write(sdk / "bootstrap/selfhost_sources.txt", "selfhost/main\n")
-        bootstrap_source = self.write(sdk / "bootstrap/selfhost/main.zan")
+        self.write(sdk / "bootstrap/compiler_sources.txt", "# Canonical compiler sources\n\ncompiler/Driver/Program\n")
+        bootstrap_source = self.write(sdk / "bootstrap/compiler/Driver/Program.zan")
         template = self.write(sdk / "templates" / SDK.CONSOLE_TEMPLATE / "src/main.zan")
         stdlib_args = ["--stdlib-path", str(sdk / "stdlib")]
         gen2 = compiler.with_name("bootstrap-gen2.exe")
@@ -553,7 +594,7 @@ class SdkStageTests(unittest.TestCase):
         (sdk / "templates/empty").mkdir()
 
     def test_posix_archive_is_reproducible_and_keeps_sdk_layout(self):
-        name = "zan-ide-1.2.3-linux-x64"
+        name = "zan-sdk-1.2.3-linux-x64"
         archives = []
         for index in (0, 1):
             sdk = self.base / str(index) / name
@@ -579,7 +620,7 @@ class SdkStageTests(unittest.TestCase):
         self.assertEqual(record["sha256"], SDK.identity.file_identity(first)["sha256"])
 
     def test_posix_archive_rejects_bad_checksum_incomplete_payload_and_unsafe_member(self):
-        name = "zan-ide-1.2.3-macos-arm64"
+        name = "zan-sdk-1.2.3-macos-arm64"
         sdk = self.base / name
         archive = self.base / (name + ".tar.gz")
         self.posix_payload(sdk)
@@ -608,7 +649,7 @@ class SdkStageTests(unittest.TestCase):
         self.assertFalse((self.base / "bad-path/escaped").exists())
 
     def test_posix_archive_rejects_case_and_unicode_path_aliases(self):
-        name = "zan-ide-1.2.3-macos-arm64"
+        name = "zan-sdk-1.2.3-macos-arm64"
         archive = self.base / (name + ".tar.gz")
         output = self.base / "unpacked"
         for first, second in (("toolchain/zanc", "toolchain/ZANC"),
@@ -628,7 +669,7 @@ class SdkStageTests(unittest.TestCase):
                 self.assertFalse(output.exists())
 
     def test_macos_archive_audits_every_command_before_running_probes(self):
-        sdk = self.base / "zan-ide-1.2.3-macos-arm64"
+        sdk = self.base / "zan-sdk-1.2.3-macos-arm64"
         self.posix_payload(sdk)
         archive = sdk.with_name(sdk.name + ".tar.gz")
         SDK.write_posix_archive(sdk, archive)
@@ -789,7 +830,7 @@ fi
         build.rename(dedicated_build)
         build = dedicated_build
         pack += (build,)
-        archive = repo / "out/zan-ide-1.2.3-linux-x64.tar.gz"
+        archive = repo / "out/zan-sdk-1.2.3-linux-x64.tar.gz"
         initial = archive.read_bytes()
         root = archive.name.removesuffix(".tar.gz")
         with tarfile.open(archive) as tar:
@@ -835,7 +876,7 @@ fi
                 job = text[text.index(f"  {platform}:\n"):text.index(f"  {next_job}:\n")]
                 pack = job.index(f"bash scripts/package_bundle.sh {platform}")
                 consume = job.index("sdk_stage_manifest.py consume-archive")
-                upload = job.index(f"name: zan-ide-{platform}-")
+                upload = job.index(f"name: zan-sdk-{platform}-")
                 self.assertLess(job.index("-P scripts/release_quality_gate.cmake"), pack)
                 self.assertLess(pack, consume)
                 self.assertLess(consume, upload)
@@ -852,17 +893,21 @@ fi
         self.assertIn("ZAN_LLVM_${key}_EXECUTABLE", windows)
         capture = windows.index("-Action Capture")
         build = windows.index("cmake --build build -j")
-        prepare = windows.index("-PrepareOnly -NoBump")
+        prepare = windows.index("package_windows_sdk.ps1 -Action Prepare")
+        plan = windows.index("package_windows_sdk.ps1 -Action Plan")
         seal = windows.index("-Action Seal")
         self.assertLess(windows.index("$releaseNative += $llvmTool"), capture)
         self.assertLess(capture, build)
         self.assertLess(build, prepare)
-        self.assertLess(prepare, seal)
-        self.assertLess(windows.index("-Action Seal"), windows.index("-P scripts/release_quality_gate.cmake"))
-        publish = windows.index("publish_ide.ps1 -SkipBuild -NoBump")
+        self.assertLess(prepare, plan)
+        self.assertLess(plan, seal)
+        gate = windows.index("-P scripts/release_quality_gate.cmake")
+        publish = windows.index("package_windows_sdk.ps1 -Action Stage")
+        self.assertLess(seal, gate)
+        self.assertLess(gate, publish)
         package = windows.index("sdk_windows_archive.py write --sdk dist/win-x64")
         consume = windows.index("sdk_windows_archive.py consume --sdk dist/win-x64")
-        upload = windows.index("name: zan-ide-win-x64")
+        upload = windows.index("name: zan-sdk-win-x64")
         self.assertLess(publish, package)
         self.assertLess(package, consume)
         self.assertLess(consume, upload)
@@ -870,15 +915,6 @@ fi
         self.assertIn("--archive $env:SDK_ARCHIVE", windows)
         self.assertIn("${{ steps.bundle.outputs.archive }}.sha256", windows[upload:])
         self.assertNotIn("if: always()", windows[windows.rindex("      - uses:", 0, upload):upload])
-
-    def test_skip_build_has_no_compilation_calls_after_preparation(self):
-        # scripts/publish_ide.ps1 was removed together with the pure IDE tree
-        # (commit 4aecc9994); the IDE publish pipeline no longer exists, so there is
-        # no preparation/build split left to police here.
-        self.assertFalse((ROOT / "scripts/publish_ide.ps1").exists())
-        stage = (ROOT / "scripts/stage_dev_toolchain.ps1").read_text(encoding="utf-8-sig")
-        self.assertNotIn("PUBLISH_WARN", stage)
-        self.assertNotIn("STAGE_WARN", stage)
 
 
 if __name__ == "__main__":

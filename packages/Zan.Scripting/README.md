@@ -16,6 +16,5 @@ zanc 发布时发现并复制 `lua.bundle`（与 Zan.Data 的 Postgres 驱动同
 
 ## 消费者
 
-- `src/ide_zan`（ZanIDE.Workspace 的脚本执行）
 - `examples/lua/lua_embed.zan`、conformance `lua_embed_smoke.zan`
   （从仓库根编译即可，包发现自动拉入）

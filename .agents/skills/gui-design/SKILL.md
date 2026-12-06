@@ -95,6 +95,6 @@ description: Zan GUI（Zan.Gui 包）审美与排版规范——统一尺寸阶�
 
 ## 五、在 zan-lang 仓库内工作（仅仓内有效）
 
-- **样式审计守门**：改 `packages/Zan.Gui/skins/base.css` 或 `src/ide_zan/assets/ide.css` 后必跑 `python scripts/style_audit.py`（留白/圆角/字号/动效裸值硬拦截；皮肤包可加 `--all` 巡检）。
-- **守门测试与构建**：`policy_no_widget_drawing`、颜色/字号预算棘轮、`scripts\build_gallery.ps1`、`scripts\build_ide.ps1` 须过；像素级改动参考 `tests/gui/chart_symbol_test.zan` 加离屏回归。
+- **样式审计守门**：改 `packages/Zan.Gui/skins/base.css` 后必跑 `python scripts/style_audit.py`（留白/圆角/字号/动效裸值硬拦截；皮肤包可加 `--all` 巡检）。
+- **守门测试与构建**：`policy_no_widget_drawing`、颜色/字号预算棘轮、`scripts\build_charts.ps1` 须过；像素级改动参考 `tests/gui/chart_symbol_test.zan` 加离屏回归。
 - **新增内置皮肤四处同步**：`packages/Zan.Gui/skins/<name>/skin.css` → `Skin.zan`（`BuiltInNames`）→ `packages/Zan.Gui/zan.pkg`（`baseline=`）→ `tests/conformance/gui_skin_theme_vars.zan` & `tests/gui/theme_drawer_retained_input_test.zan`。

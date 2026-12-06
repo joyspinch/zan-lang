@@ -1,4 +1,4 @@
-﻿# Stage the same toolchain for a development IDE and a published SDK.
+﻿# Stage the Windows toolchain for local use or SDK packaging.
 # Plan and validate every required input before touching the destination.
 param(
     [string]$Build = '',
@@ -55,6 +55,13 @@ if ($IncludeSelfhost) {
         Add-StageInput (Join-Path $Build $exe) $exe -Required
     }
     Assert-SdkFile (Join-Path $Build 'zanrt_crash.obj')
+    # Keep the self-host runtime separate from the seed compiler's runtime.
+    foreach ($name in @('zanc2_zanrt_core.obj', 'libzantimer.a', 'libzancrash.a',
+                        'zanrt_io.obj', 'zanrt_io_mt.obj', 'zanrt_mem.obj', 'zanrt_sync.obj',
+                        'zanrt_file.obj', 'zanrt_decimal.obj', 'zan_embed_api.obj', 'zan_inflate.obj', 'zanrt_co.obj')) {
+        $runtime = Join-Path 'zanc2_rt' $name
+        Add-StageInput (Join-Path $Build $runtime) $runtime -Required
+    }
 }
 Add-StageInput (Join-Path $Build 'mingw') 'mingw' -Directory -Required
 Add-StageInput (Find-HostLlvmAr $Build) 'llvm-ar.exe' -Required

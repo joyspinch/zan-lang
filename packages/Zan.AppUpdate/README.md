@@ -41,11 +41,6 @@ accept at most five distinct public keys, and clear trust on any invalid entry. 
 keys during overlap; remove the previous key to revoke it. Signing retains only the
 active private key. Manifest bytes and hexadecimal signatures are unchanged.
 
-The IDE reads `ZAN_UPDATE_PUBLIC_KEYSET_FILE` (a local public PEM bundle), falling back to
-`ZAN_UPDATE_PUBLIC_KEY_FILE` only when the keyset variable is absent. An invalid configured
-keyset fails closed. These files must be provisioned independently of pending updates;
-the bootstrap resolves their paths before changing its working directory.
-
 For direct installation use the authenticated overload:
 
 ```zan

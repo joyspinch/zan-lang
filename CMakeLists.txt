@@ -76,10 +76,8 @@ message(STATUS "Zan version: ${ZAN_VERSION}")
 
 # ---- Default Windows executable icon ----
 # assets/zan.ico is compiled into zanc as a byte array, so every Windows
-# executable it produces carries an icon even when no --icon is passed (the
-# IDE's Run/Build/Publish flows and hand-written zanc invocations alike). The
-# icon travels inside the compiler, so no loose assets folder has to ship with
-# a redistributable toolchain.
+# executable it produces carries an icon even when no --icon is passed.
+# Embedding the icon keeps the toolchain redistributable without loose assets.
 set(ZAN_DEFAULT_ICON "${CMAKE_SOURCE_DIR}/assets/zan.ico")
 set(ZAN_DEFAULT_IOS_ICON "${CMAKE_SOURCE_DIR}/assets/zan_ios_icon.png")
 set(ZAN_DEFAULT_ICON_H "${CMAKE_BINARY_DIR}/generated/zan_default_icon.h")
@@ -1343,12 +1341,6 @@ endif()
 # CEF (Zan.Gui.Cef) uses a pure-Zan C-API engine built directly into the package
 # (packages/Zan.Gui.Cef/src/Gui/Component/CefBrowser/CefEngine.zan) and needs no
 # C driver build target.
-
-# ---- IDE ----
-# The IDE is a normal zan.proj project (src/ide_zan/zan.proj, entry
-# src/IdeForm.html); it is built separately by scripts/build_ide.ps1, which
-# drives zanc over the project's sources and links the static native GUI
-# runtime. The old C-based zan-ide target has been removed in favour of it.
 
 # ---- Tests ----
 enable_testing()
@@ -5067,6 +5059,12 @@ if(TARGET zanrt_timer)
   set_tests_properties(case_arc_deferred_stack PROPERTIES TIMEOUT 90 LABELS "standard;arc")
 endif()
 
+set(ZAN_BOOTSTRAP_SEED "" CACHE FILEPATH "Host pure-Zan compiler from a previous SDK, used to build zanc2")
+set(_zanc2_stage2_exe "${CMAKE_BINARY_DIR}/zanc2_stage2${CMAKE_EXECUTABLE_SUFFIX}")
+set(_conformance_compiler $<TARGET_FILE:zanc>)
+if(ZAN_BOOTSTRAP_SEED)
+  set(_conformance_compiler "${_zanc2_stage2_exe}")
+endif()
 foreach(_src ${_conf_srcs})
   get_filename_component(_name ${_src} NAME_WE)
   # arc_net_publish has a hand-written harness (run_arcnet.cmake: --publish
@@ -5325,7 +5323,7 @@ foreach(_src ${_conf_srcs})
   endif()
   add_test(NAME case_${_name}
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_conformance_compiler}
       -DSRC=${_src}
       -DEXPECTED=${_expected}
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_${_name}${_exe_ext}
@@ -5387,7 +5385,7 @@ foreach(_src ${_conf_srcs})
   # because verifying it costs two compiles.
   add_test(NAME case_det_${_name}
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_conformance_compiler}
       -DSRC=${_src}
       -DSTDLIB_STAMP=${_stdlib_stamp}
       -DDET_STAMP=${CMAKE_BINARY_DIR}/cases/det/${_name}.stamp
@@ -6033,9 +6031,6 @@ add_test(NAME compiler_driver_liveness
 set_tests_properties(compiler_driver_liveness PROPERTIES TIMEOUT 180)
 
 option(ZAN_BUILD_GUI_TESTS "Run the Gui conformance tests" ON)
-# ide_zan is temporarily out of the verification surface: its cases compile
-# src/ide_zan/** directly, so every Gui/stdlib refactor had to keep the IDE
-# compiling too. The sources stay in the tree; -DZAN_IDE_TESTS=ON restores.
 if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
   if(APPLE)
     add_test(NAME conformance_gui_capi_platform
@@ -6360,10 +6355,8 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
     TIMEOUT 360 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} ENVIRONMENT "ZAN_RT_HARD=1")
 
   # Ribbon 溢出菜单回归：条带放不下时右端出现「»」，放不下的命令收进
-  # 菜单（以前直接被裁掉——命令还在，却点不着；设计器排版组 17 个图标
-  # 塞进 324px 工具条时右半就是这下场）。断言"画出来的 + 进菜单的 =
-  # 命令总数"（没有命令凭空消失）、画出来的都整落在可用宽度内（不画
-  # 半个按钮）、宽条带没有溢出、按语义名点「»」渲染返回 OverflowRequest。
+  # 菜单。断言“画出来的 + 进菜单的 = 命令总数”，可见命令完整落在
+  # 可用宽度内，宽条带没有溢出，点「»」返回 OverflowRequest。
   add_test(NAME conformance_gui_ribbon_overflow
     COMMAND ${CMAKE_COMMAND}
       -DZANC=$<TARGET_FILE:zanc>
@@ -6417,13 +6410,7 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
   set_tests_properties(conformance_gui_virtuallist PROPERTIES
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} ENVIRONMENT "ZAN_RT_HARD=1")
 
-  # The New Project wizard rescales a template's .html designs to the chosen
-  # device. Retargeting must touch geometry only: an earlier round-trip through
-  # a geometry-only model dropped every control's "kind", so a scaffolded
-  # project came out with all-Input controls and would not compile.
-  # Every template the New Project wizard offers must produce a project that
-  # compiles; nothing else in the suite compiles templates/, so a stdlib API
-  # change rots them silently until a user hits the error in the IDE.
+  # Compile freshly scaffolded templates to catch API and packaging regressions.
   add_test(NAME templates_build
     COMMAND ${CMAKE_COMMAND}
       -DZANC=$<TARGET_FILE:zanc>
@@ -7056,10 +7043,7 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_datatable_exportui${_exe_ext}
       -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 
-  # WEB_GUI_ROADMAP: the designer's HTML storage format is exercised by
-  # tests/conformance/designer_html.zan (codec roundtrip + designer bridge),
-  # auto-registered by the conformance glob above; the runtime projection
-  # (DesignerHtml.ToJsonDoc + FormBuilder.Build over the --embed fixture) by the case below, reusing the same golden byte for byte.
+  # Exercise declarative controls from an embedded HTML fixture.
   add_test(NAME conformance_gui_form_control
     COMMAND ${CMAKE_COMMAND}
       -DZANC=$<TARGET_FILE:zanc>
@@ -7071,14 +7055,8 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
   set_tests_properties(conformance_gui_form_control PROPERTIES
     TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
-  # Designer preview and the runtime HTML load share pixels and control rects
-  # across 100%-300% target DPI, independently of the editor display and view zoom.
-
-
-  # The design document projects through the runtime channel (DesignerHtml
-  # ToJsonDoc + FormBuilder.Build): mixed text, slots, anchor metadata,
-  # bindings and z-model directives survive; handlers wire to a host
-  # window by name at runtime (fixture baked in with --embed).
+  # Parse embedded HTML and verify mixed text, slots, anchor metadata,
+  # bindings, and event handlers wired to the host by name.
   add_test(NAME conformance_gui_genform_contract
     COMMAND ${CMAKE_COMMAND}
       -DZANC=$<TARGET_FILE:zanc>
@@ -7137,21 +7115,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
       -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
   set_tests_properties(conformance_gui_uitest_login PROPERTIES
     TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
-
-  # Designer's "restore default" (VS property-grid semantics): a property
-  # whose value differs from the type default offers a reset entry, and the
-  # reset writes the type default back into the model through the
-  # before-change hook (undo stack).
-
-  # Designer field-height contract (framework level): a declared height wins
-  # over the stylesheet height, an undeclared field uses its type's standard
-  # row height, and flow rows never overlap.
-
-  # Float placement band (framework level): a float's origin clears the
-  # container's topmost docked band (title bar / tool strip), so fy=0 no
-  # longer lands on the title bar; containers without a band are unchanged,
-  # and the designer preview and the runtime HTML load agree.
 
   add_test(NAME conformance_gui_window_shape_mask
     COMMAND ${CMAKE_COMMAND}
@@ -7293,8 +7256,7 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
   # project to Gui.Widget.AlertBox — legacy designs carry "Alert", and
   # before AlertBox existed that field generated a nonexistent class.
   # The host also drives the type prop channel (word ↔ enum index).
-  # Fixture is baked in with --embed and projected at runtime via
-  # DesignerHtml.ToJsonDoc + FormBuilder.Build.
+  # The fixture is parsed at runtime with Html.Parse.
   add_test(NAME conformance_gui_design_alert
     COMMAND ${CMAKE_COMMAND}
       -DZANC=$<TARGET_FILE:zanc>
@@ -7477,21 +7439,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
       -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
   set_tests_properties(conformance_gui_httpsource PROPERTIES TIMEOUT 120)
 
-
-  # Headless designer acceptance for user-component references: drop places
-  # one ref node sized from the component doc, Save/Load round-trips the
-  # {"kind":X,"ref":X} key, shared Form preview builds and routes the real
-  # widget tree, unpack splices an independent inline copy.
-
-  # Designer "widget props" passthrough contract: every (kind, key) row in
-  # BuiltinPropRows must be consumed by the real widget (answered by its
-  # Props() specs, or a SetProp/GetProp round-trip for override-intercepted
-  # keys). Catches dead keys after widget key renames.
-
-  # Designer semantic-event contract: every event the designer's Events tab
-  # promises for a field type must be declared by the widget that kind
-  # maps to (wired at runtime via the host's Handle slots).
-
   # Event sender parallel channel (S = Sender): dual-channel raising order,
   # sender identity, Any()/gate counting, and old-channel compatibility.
   add_test(NAME conformance_gui_sender_channel
@@ -7668,20 +7615,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
   # 以及弹层帧推演：blocker 登记、透明度条 id 在色相条与输入行之间
   # 命中可见（rowY 双扣曾让输入行压住透明度条）、弹层外点击关闭、
   # 触发条重开、Change 事件与双向绑定。
-  # 设计器颜色属性行接真取色器：kind 4 颜色属性认十进制打包色与 CSS
-  # 颜色文本两种形态（只按整数解析的话 "#ff0000" 静默落成 0=没设颜
-  # 色，用户挑了色却什么都没发生），取色器即时模式锚点（弹层落在色
-  # 块下方而不是窗口原点），以及取色器改色 / 手改文本两条写回路径。
-
-  # 设计器颜色属性行契约：每个颜色键都要有行（面板上点得到）、被
-  # IsColorProp 认（渲染真取色器）、并被控件真消费（SetProp 写进去
-  # 读回来还是同一个颜色）。没被消费的键会退化成样式类——属性行能
-  # 改、画布不变。
-
-  # 场景设计器颜色行接真取色器：色块点开是 SV/色相面板，选中即写回
-  # 文本框与元素染色；打包色拆分量走 RgbOf 掩码（裸除会算出负分量）。
-
-  # 持久场景检查器：路由交互、撤销、锚定几何与短面板滚动共用一棵标准控件树。
 
   add_test(NAME conformance_gui_input_offscreen_sequence
     COMMAND ${CMAKE_COMMAND}
@@ -8014,13 +7947,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
     TIMEOUT 360 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
   # 编译实际调用方源码：皮肤面板必须登记到共同输入树。
-
-  # 设计器宿主模式的窄区回归：宿主（IDE）把组件面板与属性面板挂进自己
-  # 的 dock，设计器本体两栏宽度都归零；编辑区窄到放不下最小画布时，
-  # 三栏按比例压缩那句 `side * palW / sum` 的分母是 0 —— 除零。运行期
-  # 守卫只写 stderr、程序照样退出 0，所以这个用例走独立门禁脚本，把
-  # stderr 合进输出一并判。
-
 
   # SelectBox 级联增强：父子指针链（单选路径/重开自动展开/联动关闭
   # 选分支）、多选勾选模型（联动带动、祖链回推、半勾）、勾选策略
@@ -8803,10 +8729,8 @@ add_test(NAME diag_host_generic_invariant_return
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_host_generic_invariant_return PROPERTIES TIMEOUT 60)
 
-# A member access on a builtin scalar type (string/int/...) must be a compile
-# error: irgen used to silently lower it to the constant 0, which crashed at
-# runtime when the zero was used as a pointer (`tabs[i].path.path`, the IDE's
-# help-page close crash).
+# Member access on a builtin scalar type must fail at compile time.
+# Lowering the invalid access to zero can cause a runtime null dereference.
 add_test(NAME diag_scalar_member_access
   COMMAND ${CMAKE_COMMAND}
     -DZANC=$<TARGET_FILE:zanc>
@@ -9595,8 +9519,8 @@ if(Python3_Interpreter_FOUND)
       --zanc $<TARGET_FILE:zanc> --root ${CMAKE_SOURCE_DIR}
       --work ${CMAKE_BINARY_DIR}/test-out/markup-check)
   set_tests_properties(markup_check_compile PROPERTIES TIMEOUT 600)
-  # P2 验收（ZAN_STANDARD §8）：全部 templates/gui 按 IDE 方式脚手架后通过 zan-check
-  # 的 ui 步（S22，三档 DPI）。每个模板编两次，约一小时——只进 full 档。
+  # P2 验收（ZAN_STANDARD §8）：从 GUI 模板生成工程后通过 zan-check
+  # 的 ui 步（S22，三档 DPI）。每个模板编两次，约一小时，只进 full 档。
   add_test(NAME template_ui_check
     COMMAND ${Python3_EXECUTABLE} -I -B -X utf8 ${CMAKE_SOURCE_DIR}/tests/test_templates_check.py
       --family gui
@@ -9838,6 +9762,8 @@ endforeach()
 # suffix-stripped sort puts "X" first, the suffixed sort puts "X.Y" first).
 # A different source order shifts symbol IDs and literal indices, so the
 # comparison would have compared different inputs instead of the compiler.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${CMAKE_SOURCE_DIR}/scripts/compiler_sources.txt")
 file(STRINGS "${CMAKE_SOURCE_DIR}/scripts/compiler_sources.txt" _zanc2_src_lines)
 set(_zanc2_srcs)
 foreach(_zanc2_line IN LISTS _zanc2_src_lines)
@@ -9864,20 +9790,41 @@ else()
   set(_zanc2_tgt zanc2)
   set(_zanc2_s2_tgt zanc2_stage2)
 endif()
-add_custom_command(OUTPUT "${_zanc2_exe}"
-  COMMAND $<TARGET_FILE:zanc>
-          ${_zanc2_srcs}
-          --auto-stdlib -O2 -o "${_zanc2_exe}"
-  DEPENDS zanc ${_zanc2_srcs}
-  COMMENT "Building pure-Zan Stage-2 compiler (zanc2)")
-add_custom_target(${_zanc2_tgt} ALL DEPENDS "${_zanc2_exe}")
-# Link-time consumption of the runtime objects: see the zan_runtime_objs gate.
-add_dependencies(${_zanc2_tgt} zan_runtime_objs)
-
 file(GLOB _zanc2_rt_core_srcs CONFIGURE_DEPENDS
   "${CMAKE_SOURCE_DIR}/src/runtime/Core/*.zan"
 )
 list(SORT _zanc2_rt_core_srcs)
+
+if(ZAN_BOOTSTRAP_SEED)
+  if(NOT EXISTS "${ZAN_BOOTSTRAP_SEED}" OR IS_DIRECTORY "${ZAN_BOOTSTRAP_SEED}")
+    message(FATAL_ERROR "ZAN_BOOTSTRAP_SEED must name an existing host compiler: ${ZAN_BOOTSTRAP_SEED}")
+  endif()
+  file(REAL_PATH "${ZAN_BOOTSTRAP_SEED}" _zanc2_seed)
+  foreach(_name IN ITEMS zanc zanc2 zanc2_stage2)
+    file(REAL_PATH "${CMAKE_BINARY_DIR}/${_name}${CMAKE_EXECUTABLE_SUFFIX}" _output)
+    if(_zanc2_seed STREQUAL _output)
+      message(FATAL_ERROR "Use a bootstrap seed outside the current build's compiler outputs")
+    endif()
+  endforeach()
+  set(_seed_core "${CMAKE_BINARY_DIR}/zanc2_seed_core${CMAKE_C_OUTPUT_EXTENSION}")
+  add_custom_command(OUTPUT "${_seed_core}"
+    COMMAND "${_zanc2_seed}" ${_zanc2_rt_core_srcs} -c -O2 -o "${_seed_core}"
+    DEPENDS "${_zanc2_seed}" ${_zanc2_rt_core_srcs}
+    VERBATIM)
+  set(_bootstrap_compiler "${_zanc2_seed}")
+  set(_bootstrap_flags --runtime-obj "${_seed_core}")
+  set(_bootstrap_deps "${_zanc2_seed}" "${_seed_core}")
+else()
+  set(_bootstrap_compiler $<TARGET_FILE:zanc>)
+  set(_bootstrap_deps zanc zan_runtime_objs)
+endif()
+set(_zanc2_stdlib --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib")
+add_custom_command(OUTPUT "${_zanc2_exe}"
+  COMMAND "${_bootstrap_compiler}" ${_zanc2_srcs} ${_zanc2_stdlib} ${_bootstrap_flags} -O2 -o "${_zanc2_exe}"
+  DEPENDS ${_bootstrap_deps} ${_zanc2_srcs} ${_stdlib_srcs}
+  COMMENT "Building pure-Zan compiler (zanc2)"
+  VERBATIM)
+add_custom_target(${_zanc2_tgt} ALL DEPENDS "${_zanc2_exe}")
 set(_zanc2_rt_core_obj "${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}")
 add_custom_command(OUTPUT "${_zanc2_rt_core_obj}"
   COMMAND "${_zanc2_exe}"
@@ -9886,16 +9833,15 @@ add_custom_command(OUTPUT "${_zanc2_rt_core_obj}"
   DEPENDS ${_zanc2_tgt} "${_zanc2_exe}" ${_zanc2_rt_core_srcs}
   COMMENT "Building pure-Zan Core micro-runtime (zanc2_zanrt_core) via zanc2")
 
-set(_zanc2_stage2_exe "${CMAKE_BINARY_DIR}/zanc2_stage2${CMAKE_EXECUTABLE_SUFFIX}")
 add_custom_command(OUTPUT "${_zanc2_stage2_exe}"
   COMMAND "${_zanc2_exe}"
           ${_zanc2_srcs}
-          --runtime-obj "${_zanc2_rt_core_obj}"
+          ${_zanc2_stdlib} --runtime-obj "${_zanc2_rt_core_obj}"
           -O2 -o "${_zanc2_stage2_exe}"
   COMMAND "${_zanc2_stage2_exe}"
-          --check-only
+          --check-only ${_zanc2_stdlib}
           ${_zanc2_srcs}
-  DEPENDS ${_zanc2_tgt} "${_zanc2_exe}" "${_zanc2_rt_core_obj}" ${_zanc2_srcs}
+  DEPENDS ${_zanc2_tgt} "${_zanc2_exe}" "${_zanc2_rt_core_obj}" ${_zanc2_srcs} ${_stdlib_srcs}
   COMMENT "Self-hosting zanc2 -> zanc2_stage2 and running Stage-2 --check-only gate")
 add_custom_target(${_zanc2_s2_tgt} ALL DEPENDS "${_zanc2_stage2_exe}")
 
@@ -9911,7 +9857,7 @@ if(ZAN_PYTHON_EXE)
   add_test(NAME selfhost_diff_gate
     COMMAND ${ZAN_PYTHON_EXE} ${CMAKE_SOURCE_DIR}/scripts/zanc2_diff_gate.py
             --zanc $<TARGET_FILE:zanc>
-            --zanc2 "${_zanc2_exe}"
+            --zanc2 "${_zanc2_stage2_exe}"
             --runtime-obj "${_zanc2_rt_core_obj}"
             --work-dir ${CMAKE_BINARY_DIR}/test-out/zanc2_diff_gate/work
             --report ${CMAKE_BINARY_DIR}/test-out/zanc2_diff_gate/report.txt)
@@ -9929,6 +9875,13 @@ if(ZAN_PYTHON_EXE)
             --json ${CMAKE_BINARY_DIR}/test-out/zanc2_fixedpoint/report.json)
   set_tests_properties(selfhost_fixed_point PROPERTIES TIMEOUT 1800)
 endif()
+
+add_test(NAME case_accel_return_contract
+  COMMAND ${CMAKE_COMMAND}
+    "-DZANC2=${_zanc2_stage2_exe}"
+    "-DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_accel_return_contract${CMAKE_EXECUTABLE_SUFFIX}"
+    -P "${CMAKE_SOURCE_DIR}/tests/run_accel_return_contract.cmake")
+set_tests_properties(case_accel_return_contract PROPERTIES TIMEOUT 120)
 
 # ---- Pure-Zan Self-Hosted Runtime Bundle (built by zanc2_stage2 into build/zanc2_rt/) ----
 # Isolated from Stage-0 zanc's runtime objects so Stage-0 -> zanc2 -> zanc2_stage2 -> zanc2_runtime

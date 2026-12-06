@@ -112,9 +112,8 @@ public class PackageDiscovery {
     /// Collects ordered search roots for Rule 18 ModuleLoader indexing:
     /// 1. Explicit --search-root / -I / -L directories
     /// 2. Explicit --pkg-dir roots (expanded for */src or src/)
-    /// 3. Project-local .zan-packages/*/src/ (highest precedence override, when --auto-stdlib)
-    /// 4. Project-local &amp; SDK packages/*/src/ (when --auto-stdlib)
-    /// 5. stdlib/ (when --auto-stdlib is active and --no-stdlib is not set)
+    /// 3. Explicit --package-project stores, or inferred package stores with --auto-stdlib
+    /// 4. stdlib/ (when requested by --auto-stdlib or --package-project, unless --no-stdlib is set)
     /// </summary>
     public static List<string> DiscoverSearchRoots(
         List<string> entryFiles,
@@ -143,35 +142,69 @@ public class PackageDiscovery {
             }
         }
 
-        // 2b. Explicit --package-project: its .zan-packages/ then packages/ containers.
-        if (opts != null && opts.PackageProject != null && opts.PackageProject.Length > 0) {
-            PackageDiscovery.ExpandPackageContainerOrDir(opts.PackageProject + "/.zan-packages", seen, seenPkgNames, roots);
-            PackageDiscovery.ExpandPackageContainerOrDir(opts.PackageProject + "/packages", seen, seenPkgNames, roots);
-        }
-
         bool noStdlib = opts != null && opts.NoStdlib;
-        bool wantAutoStdlib = opts != null && opts.AutoStdlib && !noStdlib;
+        bool hasExplicitProject = opts != null && opts.PackageProject != null && opts.PackageProject.Length > 0;
+        bool wantAutoStdlib = opts != null && !noStdlib && (opts.AutoStdlib || hasExplicitProject);
 
-        // 3 & 4. Auto-discover .zan-packages/*/src/ (local override) then packages/*/src/
-        if (wantAutoStdlib) {
+        // An explicit project replaces the entry/CWD project inference.
+        if (hasExplicitProject) {
+            List<string> stores = PackageDiscovery.FindExplicitPackageStores(opts.PackageProject, !noStdlib);
+            for (int i = 0; i < stores.Count; i = i + 1) {
+                PackageDiscovery.ExpandPackageStore(stores[i], seen, seenPkgNames, roots);
+            }
+        } else if (wantAutoStdlib) {
             List<string> pkgContainers = PackageDiscovery.FindPackageContainers(entryFiles);
             for (int i = 0; i < pkgContainers.Count; i = i + 1) {
                 PackageDiscovery.ExpandPackageContainerOrDir(pkgContainers[i], seen, seenPkgNames, roots);
             }
         }
 
-        // 5. Auto-discover stdlib/ when --auto-stdlib is active.
+        // 4. The Stage0 test driver selects a project without needing --auto-stdlib.
         if (wantAutoStdlib) {
             string stdlibDir = PackageDiscovery.FindStdlibDir();
             if (stdlibDir.Length > 0) {
                 PackageDiscovery.AddRootIfExists(stdlibDir, seen, roots);
                 stdlibLoaded = true;
             } else {
-                missingStdlibWarning = "--auto-stdlib enabled but stdlib directory could not be located";
+                missingStdlibWarning = "automatic stdlib discovery enabled but stdlib directory could not be located";
             }
         }
 
         return roots;
+    }
+
+    private static List<string> FindExplicitPackageStores(string projectDir, bool includeFallbacks) {
+        List<string> stores = new List<string>();
+        HashSet<string> seen = new HashSet<string>();
+        string project = PackageDiscovery.NormalizeCleanDir(projectDir);
+
+        // Stage0 searches project stores first and shadows later copies of the same package.
+        PackageDiscovery.AddRootIfExists(Path.Combine(project, "packages"), seen, stores);
+        PackageDiscovery.AddRootIfExists(Path.Combine(project, ".zan-packages"), seen, stores);
+        if (!includeFallbacks) { return stores; }
+
+        string procPath = Environment.ProcessPath;
+        if (procPath != null && procPath.Length > 0) {
+            string exeDir = Path.GetDirectoryName(procPath);
+            PackageDiscovery.AddRootIfExists(Path.Combine(exeDir, "../packages"), seen, stores);
+            if (OperatingSystem.IsWindows()) {
+                PackageDiscovery.AddRootIfExists(Path.Combine(exeDir, "packages"), seen, stores);
+            }
+        }
+
+        PackageDiscovery.AddRootIfExists(PackageDiscovery.FindGlobalPackageStore(), seen, stores);
+        return stores;
+    }
+
+    private static string FindGlobalPackageStore() {
+        if (OperatingSystem.IsWindows()) {
+            string local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+            return local != null && local.Length > 0 ? Path.Combine(local, "Zan/packages") : "";
+        }
+        string xdg = Environment.GetEnvironmentVariable("XDG_DATA_HOME");
+        if (xdg != null && xdg.Length > 0) { return Path.Combine(xdg, "zan/packages"); }
+        string home = Environment.GetEnvironmentVariable("HOME");
+        return home != null && home.Length > 0 ? Path.Combine(home, ".local/share/zan/packages") : "";
     }
 
     /// <summary>
@@ -538,6 +571,23 @@ public class PackageDiscovery {
         // Case C: Raw source root directory passed via --pkg-dir
         if (!addedAnySubPkg) {
             PackageDiscovery.AddRootIfExists(clean, seen, roots);
+        }
+    }
+
+    private static void ExpandPackageStore(string store, HashSet<string> seen, HashSet<string> seenPkgNames, List<string> roots) {
+        List<string> packages = Directory.GetDirectoryPaths(store);
+        for (int i = 0; i < packages.Count; i = i + 1) {
+            string packageDir = packages[i];
+            string name = Path.GetFileName(packageDir);
+            if (name.Length == 0 || name.StartsWith(".") || File.IsReparsePoint(packageDir)) { continue; }
+            if (!seenPkgNames.Add(PackageDiscovery.NormalizePkgNameKey(name))) { continue; }
+
+            string source = Path.Combine(packageDir, "src");
+            if (!Directory.Exists(source)) {
+                source = Path.Combine(packageDir, "stdlib");
+                if (!Directory.Exists(source)) { source = packageDir; }
+            }
+            PackageDiscovery.AddRootIfExists(source, seen, roots);
         }
     }
 

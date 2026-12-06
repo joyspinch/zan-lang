@@ -7,8 +7,8 @@
    - 理由：类型检查只认成员表，代码生成只认发射代码，两边脱节时**类型检查先拒绝合法用法**，而运行期其实是对的——症状是"明明实现了却编不过"，极难定位。实例：`Dict.Remove` 表里写 `void Remove(K key)`，实现却返回 0/1 标志（`irgen_call.c` 命中置 1、落空置 0），于是 C# 惯用法 `bool rm = d.Remove(k)` 被判 `cannot convert 'void' to 'bool'`，`case_arc_lookup_owned_arg` 连带它的泄漏断言（同一次运行）一起红。
    - 边界：内建集合方法（`Dict` / `List`）的"命中/落空"一律用 0/1 标志返回，对齐 C# `Dictionary.Remove` 的 bool 语义；不要把槽位下标当返回值暴露出去。
 44. **内建表就是公开面，改它等于改 API**：
-   - 动作：内建成员表同时是 IDE 补全与 LSP 的数据源（`zanc --emit-symbols` 写出的类型/成员索引），改签名后必须同步 `docs/STDLIB.md` 对应节，并留一条 conformance 用例钉住语义。
-   - 理由：表里的签名直接进 IDE 补全与类型检查；声明与实现不一致时，IDE 补出来的用法与编译器的判定会互相打架，用户看到的是"补全说能写、编译器说不能写"。
+   - 动作：内建成员表是 LSP 补全的数据源（`zanc --emit-symbols` 写出的类型/成员索引），改签名后必须同步 `docs/STDLIB.md` 对应节，并留一条 conformance 用例钉住语义。
+   - 理由：表里的签名直接进 LSP 补全与类型检查；声明与实现不一致时，LSP 补出来的用法与编译器的判定会互相打架，用户看到的是"补全说能写、编译器说不能写"。
 45. **批量改可见性（`private` / `public`）属于跨边界公共面改动**：
    - 动作：把成员改成 `private` 或补 `public` 之前，先查它的跨包调用方（`tools/agent/impact.ps1` / `map.ps1 -Callers`），并定向跑受影响的用例。
    - 理由：可见性一改，**外部调用点立刻编译不过**，而这类破坏不会自己暴露——实例：`Socket.ResolveIpv4` 被规范成 `private` 后，`case_async_dns` / `case_async_mt` 两个用例从那天起一直红，直到有人手工重跑才发现（档位日志停在改动前一天）。
@@ -275,7 +275,7 @@
    - 理由：只比 hash、名字或 C 串，hash 碰撞时会把不同内容别到同一地址，反射回读串错；
      initializer 完整相等是唯一与内容绑定的判据。
    - 边界：已证范围仅限本池命中路径；跨片去重是否完整、反射内容是否泄漏源码字面
-     均未验证，不得声称完成；完整 IDE 重发布前不作为整产品验收依据。
+     均未验证，不得声称完成。
 
 63. **async throw 在 catch 前的 finally 清理下界必须取 landing pad 的词法深度**：
     - 动作：`emit_finallys_left_by_throw` 找到带 `catch_bb` 的目标 try 时，

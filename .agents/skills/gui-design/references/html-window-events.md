@@ -56,7 +56,7 @@
 6. **窗体设计器事件交互与代码后置快速定位规范（新建/编辑/双击/快捷跳转）**：
    - **三合一快捷操作区**：属性面板「事件」选项卡的每个事件条目均配齐「定位」、「新建」、「编辑」按钮，并在底部事件输入框右侧提供一键「定位代码」，同时支持直接双击事件条目快速定位。
    - **语义化事件建议与自动绑定**：点击「新建」或在未绑定状态下点击「定位」/双击时，设计器自动按组件名与事件名推导标准方法名（如 `OnSubmitBtnClick`、`OnWindowLoad`）并写入事件绑定。
-   - **智能代码后置（Code-Behind）定位与桩补齐**：通过 `handler:<方法名>` 请求宿主 IDE 切换至配对的 `.zan` 业务文件。若源码中已存在该方法，精准定位至声明行号；若尚未声明，自动在 `partial class` 类体末尾（最后一个闭合花括号前）插入干净的标准方法桩（`static void <方法名> { }`）并定位光标，实现所见即所得的极速事件开发闭环。
+   - **智能代码后置（Code-Behind）定位与桩补齐**：通过 `handler:<方法名>` 请求宿主编辑器切换至配对的 `.zan` 业务文件。若源码中已存在该方法，精准定位至声明行号；若尚未声明，自动在 `partial class` 类体末尾（最后一个闭合花括号前）插入干净的标准方法桩（`static void <方法名> { }`）并定位光标，实现所见即所得的极速事件开发闭环。
 
 7. **窗体设计器属性强类型交互与多选排版对齐规范（下拉枚举/图标拾取/主选基准对齐/等间距分布）**：
    - **属性强类型化与下拉枚举（SelectBox）渲染**：属性提示中带有枚举候选项（如 `"Type (primary/info/success/warning/error)"`）时，自动解析出合法枚举列表并在属性检查器中渲染为 `small` 尺寸的 `SelectBox` 下拉选择框，替代繁琐易错的手动输入；标签展示时自动清洗掉 `(primary/...)` 后缀，保持排版精简整洁，同时保留 `(px)` 等合法度量单位。
@@ -67,13 +67,13 @@
 
 8. **窗体与场景设计器键盘交互与细节完善规范（退格删除/代码后置直通/颜色色块与预设轮换/场景Tint/透明度/锁定）**：
    - **键盘删除双键适配（Delete & Backspace）**：在无输入焦点（`focus.focusedId < 0` 且无弹窗/大编辑器打开）时，删除操作除响应 `kc == 46`（Delete 键）外，必须同时响应 `kc == 8`（Backspace 键），以完全对齐苹果键盘与无独立 Delete 键的笔记本电脑用户习惯。游戏场景设计器同理，在 `HandleKeys` 中必须同步适配，并在 `AnyInputFocused` 中防卫好包含类名（`inpIdClass`）与颜色（`inpIdColor`）在内的全部检查器输入控件。
-   - **游戏场景元素事件直通 Code-Behind**：游戏场景设计器属性检查器的点击事件（`clickIn`）旁标配 `[代码]` 按钮。未绑定时自动推导生成 `On<ElementName>Click` 并存入元素动作；点击后置位 `openCodeBehindElement = "handler:" + h`，直通宿主 IDE 在场景 `.zan` 代码后置文件中精确定位或在末尾自动生成事件响应方法桩。
+   - **游戏场景元素事件直通 Code-Behind**：游戏场景设计器属性检查器的点击事件（`clickIn`）旁标配 `[代码]` 按钮。未绑定时自动推导生成 `On<ElementName>Click` 并存入元素动作；点击后置位 `openCodeBehindElement = "handler:" + h`，由宿主编辑器在场景 `.zan` 代码后置文件中精确定位或在末尾自动生成事件响应方法桩。
    - **颜色属性实时色块与预设主题色轮换**：对 `color`、`bgColor`、`textColor`、`borderColor`、`fill`、`stroke` 及 `*Color` 属性，在属性行右侧渲染 28px 交互色块；支持十六进制（`#RRGGBB` / `#RRGGBBAA`）与 CSS 函数（`rgb/rgba/hsl`）实时解析渲染；点击色块可在主流高频品牌/功能色预设之间快速循环轮换（蓝/绿/橙/红/紫/青/黑/白/灰），大幅提升配色效率。
    - **游戏场景元素染色（Tint RGBA）与透明度交互**：场景设计器对元素的 `cr, cg, cb, ca` 提供第一优先级支持。输入框提供十六进制颜色（`#RRGGBB`）并附带 28px 实体预览色块与点击轮换预设，下方配备透明度（0..255）步进调节，实现游戏界面按钮、面板底色、圆圈及文字颜色的即时可视化微调。
    - **场景设计器底部按钮规整排列与锁定/解锁切换**：底部操作按钮废除粗暴的单项拉伸排布，统一采用 2 列紧凑网格（显示/隐藏、复制、锁定/解锁、上移一层、下移一层、删除），使元素的锁定状态一目了然并防范误触移动。
    - **视图缩放快速重置（Ctrl+0）与多选状态顶部计数提示**：支持 `Ctrl+0` 快捷键瞬间重置画布缩放到 100% 并平移归零；多选组件时，属性检查器顶部目标提示自动显示 `(+N 个已选)`，让开发者对当前多选对齐与排版范围获得清晰确切的感知。
    - **层级升降与锁定快捷键体系（PageUp/PageDown/Ctrl+Home/Ctrl+End/Ctrl+L）**：窗体设计器与场景设计器全面对齐图层控制热键——`PageUp` (`kc == 33`) 上移一层、`PageDown` (`kc == 34`) 下移一层、`Ctrl+Home` (`kc == 36` + Ctrl) 置顶、`Ctrl+End` (`kc == 35` + Ctrl) 置底、`Ctrl+L` (`cc == 12`) 切换当前选中项的锁定状态，无需鼠标往返点击工具栏即可完成排版层级微调。
-   - **画布双击直通事件与自动桩生成（Double Click to Code-Behind Handler）**：在场景画布上双击任意元素，设计器自动解析或推导默认事件处理函数（`On<Name>Click`）并回写属性面板与元素动作；随后通过 `openCodeBehindElement = "handler:" + h` 直通 IDE 打开代码后置 `.zan` 业务文件定位或自动补齐方法桩，并在双击帧屏蔽位移拖拽，对齐现代桌面 IDE 的无缝开发体验。
+   - **画布双击直通事件与自动桩生成（Double Click to Code-Behind Handler）**：在场景画布上双击任意元素，设计器自动解析或推导默认事件处理函数（`On<Name>Click`）并回写属性面板与元素动作；随后通过 `openCodeBehindElement = "handler:" + h` 交给宿主编辑器打开代码后置 `.zan` 业务文件定位或自动补齐方法桩，并在双击帧屏蔽位移拖拽，对齐编辑器的连续操作流程。
 
 9. **声明式动态属性与动态样式类绑定规范（`:class` / `:disabled` 与通用 `:attr` 机制）**：
    - **动态样式类（`:class` / `data-bind-class` / `z-class`）**：支持三元表达式（`cond ? 'active' : ''`）与模型/作用域路径。求值时与初始静态 `class`（保存在 `baseClass`）做非破坏性合并；类名变更时自动清空 `computedStyle` 缓存，下一帧重新解析样式表规则，彻底避免覆盖静态类或样式滞后。
@@ -180,7 +180,7 @@
      - *根因*：Win32 事件循环 `TakeDueFrame` 依赖 `RequestWakeIn` 结合系统定时器，Win32 定时器存在微小提前触发抖动，未到达 due 且 `animNextMs < 0` 时未置 `needsRedraw = true`，导致窗口进入深休眠。
      - *规范*：在动画回调（`OnTimerAnimation` / `OnFrameAnimation`）中必须主动调用 `app.RequestAnimationFrame(intervalMs)`（例如 40ms 对应 25 FPS），持续为 `animNextMs` 赋正值，由帧循环自主驱动下一次重绘，彻底解耦鼠标运动。
    - **纯数据驱动动态矢量 SVG（Data-driven Dynamic SVG Data URI）**：
-     - *踩坑*：雷达旋转扫描、同心光晕呼吸、跑马灯流动虚线等复杂动效，若通过频繁操作 DOM 树会引发重排抖动；若手写自绘控件则违反 ZanIDE/HTML 窗口的“禁止自绘”纪律。
+     - *踩坑*：雷达旋转扫描、同心光晕呼吸、跑马灯流动虚线等复杂动效，若通过频繁操作 DOM 树会引发重排抖动；若手写自绘控件则违反 GUI 窗口的“禁止自绘”纪律。
      - *规范*：在 HTML 中放置 `<img id="..." class="..." />`，后端通过纯函数 `BuildDynamicSvg(tick, ...)` 生成 `data:image/svg+xml;utf8,<svg ...>...</svg>`，通过 `img.Src.Set(...)` 极速更新。计算纯在数学层面（`stroke-dashoffset`、坐标矩阵、透明度），零布局重排、零自绘违反，画质矢量保真且帧率极高。
    - **桌面端拖拽三态反馈模型（Three-State Dropzone & Avatar Drag Feedback）**：
      - *踩坑*：卡片拖拽若仅靠静态提示或等待 drop 事件，用户无法感知卡片是否已被抓取、当前悬停在何处、落区是否就绪。
@@ -267,13 +267,12 @@
 
 - **在真正停循环时退休关闭回调**：`App.StopLoop()` 清空 `closeRequest` 与 `closeGuard`，打断 owner → App → 回调 → owner 环；不要在首次关闭请求时提前清空，否决关闭与异步清理期间仍需保留关闭语义，pending 请求只通知一次，排空完成后才停循环。
 - **执行中的委托由局部强引用保活**：调用前分别取 `Func<bool> guard = closeGuard`、`Action handler = closeRequest`，再调用局部；guard/handler 内重入 `StopLoop()` 会清掉字段，局部必须保护当前执行及其捕获对象，直到调用返回。
-- **LSP 在服务线程汇合后释放宿主回调**：`Shutdown()` 先标记 stopping、取消并解绑编辑器；`ShutdownAsync()` 等 `serviceStopped.Task` 完成后，仅在 `stopping` 时清空 `onDiagnostics` 与 `uiDispatcher`，打断退休 session → 诊断回调 → IDE 环。单纯观察完成不应清掉未 stopping 会话的回调。
+- **LSP 在服务线程汇合后释放宿主回调**：`Shutdown()` 先标记 stopping、取消并解绑编辑器；`ShutdownAsync()` 等 `serviceStopped.Task` 完成后，仅在 `stopping` 时清空 `onDiagnostics` 与 `uiDispatcher`，打断退休 session → 诊断回调 → 编辑器宿主的引用环。单纯观察完成不应清掉未 stopping 会话的回调。
 
 源码已确认上述 owner 环；弱引用探针验证停循环释放、否决保留、pending 一次通知、委托重入保活及 LSP 汇合后的释放边界。
 strict 探针收据：`build/test-out/gui-close-probe-20261113T130446.414248Z/close-probe-report.json`（两探针通过）。
 正式 App 用例 `conformance_gui_app_post_lifecycle` 及同 exe strict 通过：`build/test-out/gui-refactor-old-targeted-20261113-210647-706765/result.json`；
 正式 `lsp_session_editor` 通过（119.05 秒）：`build/test-out/gui-close-lsp-formal-20261113T1307.log`。
-旧 native IDE 正常关闭报告仍为 52,268 个对象；新 exe 的原生关闭验证尚待完成。这些源码与 fixture 证据不证明该总量已消除，不得写成 native 泄漏已修复。
 
 ## 关闭排空的 Task 契约（2026-11-13 定向验证）
 
@@ -284,5 +283,4 @@ strict 探针收据：`build/test-out/gui-close-probe-20261113T130446.414248Z/cl
 - drain 回归勿在 `Task.Run(Action)` worker 内嵌套 `Task.Run(WaitGate(...)) + Wait()`，以免同步泵制造 drain 依赖环；取得 drain 后由测试独立推进 Complete。
 - DONE 可早于帧尾声释放；弱 owner 检查用有截止时间的 eventual 断言，轮询时避免强引用保活目标，不要求即时清空或无限等待。
 - 导航 strict probe：`build/test-out/navigation-work-20261113T141215.704486Z/report.json`，编译/运行 exit 0、精确 marker、runtime stderr 空、changed_inputs=[]；编译警告 W2072 不属于 runtime stderr。
-- fresh native：`build/test-out/gui-ide-native-20261113T141513.882231Z/result.json`，result=capture-complete、exit 0、stdout/stderr 均 0 bytes、diagnostics=[]，raw_close=true 且 visible；结论限于本次捕获的正常关闭路径。
 

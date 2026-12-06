@@ -35,14 +35,16 @@ function Get-SkillSummary([string]$skillMd) {
 $lines = New-Object System.Collections.Generic.List[string]
 $lines.Add("# Zan SDK $Version")
 $lines.Add("")
-$lines.Add("> Self-contained Zan IDE + compiler SDK. Projects live ANYWHERE ELSE;")
+$lines.Add("> Zan SDK with the compiler and developer tools. Keep projects outside this folder;")
 $lines.Add("> point an AI client at a project, or read this file plus the paths")
 $lines.Add("> below. Paths are relative to this folder (the SDK root).")
 $lines.Add("")
 
 # ---- start here -------------------------------------------------------------
 $lines.Add("## Start")
-$lines.Add("- [README.txt](README.txt): what this folder is, how to run the IDE")
+if (Test-Staged 'README.txt') {
+    $lines.Add("- [README.txt](README.txt): SDK layout and toolchain quickstart")
+}
 if (Test-Staged 'README.CN.txt') {
     $lines.Add("- [README.CN.txt](README.CN.txt): Chinese version of README.txt")
 }
@@ -127,7 +129,7 @@ $tmpl = 0
 if (Test-Staged 'templates') { $tmpl = (Get-ChildItem (Join-Path $Dist 'templates') -Directory | Measure-Object).Count }
 if ($tmpl -gt 0) {
     $lines.Add("## Projects")
-    $lines.Add("- templates/: $tmpl built-in New Project templates (template.manifest per folder)")
+    $lines.Add("- templates/: $tmpl project templates (template.manifest per folder)")
     if (Test-Staged 'examples') { $lines.Add("- examples/: build-verified sample programs (the zan_example tool serves these)") }
     $lines.Add("")
 }

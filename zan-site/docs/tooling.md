@@ -8,7 +8,6 @@
 
 | 工具 | 职责 | SDK 常见位置 |
 | --- | --- | --- |
-| ZanIDE | 项目编辑、构建、运行与调试界面 | `ZanIDE.exe` |
 | zanc | 解析、检查、原生代码生成与链接，也能查询 API 索引 | `toolchain/zanc.exe` |
 | zan-lsp | 向编辑器提供补全、定义、诊断等 LSP 能力 | `toolchain/zan-lsp.exe` |
 | zan-dap | 向编辑器提供断点、步进、变量等 DAP 能力 | `toolchain/zan-dap.exe` |

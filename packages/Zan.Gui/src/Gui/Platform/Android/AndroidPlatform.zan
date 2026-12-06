@@ -24,6 +24,9 @@ public partial class AndroidPlatform : MobileBase {
     private bool closed = false;
     private bool backAsEscape = false;
     private AndroidInput input;
+    private bool projectedTouchDown;
+    private int projectedX;
+    private int projectedY;
     private int uiPending = 0; // 待 UI 线程执行的工作位：1 = 系统栏
 
     // ANativeActivity*（Gui.Dialogs 等经 JNI 调壳类时用）。
@@ -83,6 +86,8 @@ public partial class AndroidPlatform : MobileBase {
 
     internal bool BackAsEscape() { return this.backAsEscape; }
 
+    public override bool SupportsDynamicDpiSync() { return true; }
+
     // 密度（160 = 1 倍）→ 百分比缩放；夜间模式随配置。
     private void ReadConfiguration() {
         nint config = this.app != (nint)0 ? Marshal.ReadIntPtr(this.app, AndroidNative.AppConfig) : (nint)0;
@@ -102,7 +107,8 @@ public partial class AndroidPlatform : MobileBase {
     internal void PushInput(int kind, int x, int y, int button, int code, int mods, int flag) {
         lock (this.queueLock) {
             int n = this.eventQueue.Count;
-            if (n > 0 && (kind == 1 || kind == 13 || kind == 16) && !(kind == 1 && flag == 2)) {
+            bool sample = kind == 1 || kind == 7 || kind == 16;
+            if (n > 0 && (sample || kind == 13) && !(kind == 1 && flag == 2)) {
                 MobileEventEntry last = this.eventQueue[n - 1];
                 if (last.Kind == kind && last.Button == button && last.Mods == mods && last.Flag == flag) {
                     last.X = x;
@@ -112,9 +118,8 @@ public partial class AndroidPlatform : MobileBase {
                     return;
                 }
             }
-            if (n < 512) {
-                this.eventQueue.Add(new MobileEventEntry(kind, x, y, button, code, mods, flag, this.primaryWin));
-            }
+            if (sample && kind != 7 && n >= 512) { return; }
+            this.eventQueue.Add(new MobileEventEntry(kind, x, y, button, code, mods, flag, this.primaryWin));
         }
     }
 
@@ -142,6 +147,7 @@ public partial class AndroidPlatform : MobileBase {
     }
 
     public override void SetTouchInputMode(int mode) {
+        if (this.input.mode == 0 && mode > 0 && this.projectedTouchDown) { this.CancelInput(); }
         this.input.SetMode(mode);
         this.touchInputMode = this.input.mode;
     }
@@ -214,7 +220,7 @@ public partial class AndroidPlatform : MobileBase {
         if (cmd == 1) { // INIT_WINDOW
             this.AttachNativeWindow(Marshal.ReadIntPtr(this.app, AndroidNative.AppWindow), 0, 0);
         } else if (cmd == 2) { // TERM_WINDOW：返回前必须放掉 EGL 表面
-            this.input.Cancel();
+            this.CancelInput();
             this.DetachNativeWindow();
         } else if (cmd == 3) { // WINDOW_RESIZED
             this.WindowResized();
@@ -232,7 +238,7 @@ public partial class AndroidPlatform : MobileBase {
             this.PushInput(14, 0, 0, 0, 0, 0, 0);
         } else if (cmd == 7) { // LOST_FOCUS
             this.focused = false;
-            this.input.Cancel();
+            this.CancelInput();
             this.PushInput(9, 0, 0, 0, 0, 0, 0);
         } else if (cmd == 8) { // CONFIG_CHANGED
             this.ReadConfiguration();
@@ -244,12 +250,65 @@ public partial class AndroidPlatform : MobileBase {
             this.PushInput(14, 0, 0, 0, 0, 0, 0); // 回前台整帧重画，不留后台期间的陈旧内容
         } else if (cmd == 13) { // PAUSE
             this.paused = true;
-            this.input.Cancel();
+            this.CancelInput();
         }
     }
 
+    private void CancelInput() {
+        if (this.projectedTouchDown) {
+            this.PushInput(18, this.projectedX, this.projectedY, 0, 0, 0, 1);
+            this.projectedTouchDown = false;
+        }
+        this.input.Cancel();
+    }
+
     internal int HandleInputEvent(nint ev) {
+        if (ev == (nint)0) { return 0; }
+        int type = AndroidNative.InputEventType(ev);
+        if (type == 1) { return this.HandleHardwareKey(ev); }
+        if (type == 2 && this.input.mode == 1 && AndroidNative.MotionPointerCount(ev) > 32L) {
+            this.CancelInput();
+            return 1;
+        }
+        if (type == 2 && this.input.mode == 0) {
+            int action = AndroidNative.MotionAction(ev) & 0xFF;
+            if (action == 3 || AndroidNative.MotionPointerCount(ev) == 0L) {
+                this.CancelInput();
+                return 1;
+            }
+            if (action == 0 && this.projectedTouchDown) { this.CancelInput(); }
+            if (action == 0 || action == 2 || action == 1) {
+                this.projectedX = (int)AndroidNative.MotionX(ev, 0L);
+                this.projectedY = (int)AndroidNative.MotionY(ev, 0L);
+                if (action != 2) { this.projectedTouchDown = action == 0; }
+            }
+        }
         return this.input.Handle(ev);
+    }
+
+    private int HandleHardwareKey(nint ev) {
+        int action = AndroidNative.KeyAction(ev);
+        if (action != 0 && action != 1) { return 0; }
+        int key = AndroidNative.KeyCode(ev);
+        if (key == 4) { return this.input.Handle(ev); } // BACK policy belongs to AndroidInput.
+        int vk = AndroidInput.MapKeyCode(key);
+        if (vk == 0) { return 0; } // Let Android consume unmapped system keys.
+        int meta = AndroidNative.KeyMetaState(ev);
+        int mods = 0;
+        if ((meta & 0x11000) != 0) { mods = mods | 1; }
+        if ((meta & 0x1) != 0) { mods = mods | 2; }
+        if ((meta & 0x2) != 0) { mods = mods | 4; }
+        this.PushInput(action == 0 ? 4 : 5, 0, 0, 0, vk, mods, 0);
+        if (action != 0 || (mods & 5) != 0) { return 1; }
+        int code = 0;
+        if (vk == 8 || vk == 9 || vk == 32 || (vk == 13 && key != 23) || (vk >= 48 && vk <= 57)) {
+            code = vk;
+        } else if (vk >= 65 && vk <= 90) {
+            bool caps = (meta & 0x100000) != 0;
+            code = ((mods & 2) != 0) != caps ? vk : vk + 32;
+        }
+        if (code != 0) { this.PushInput(6, 0, 0, 0, code, mods, 0); }
+        return 1;
     }
 
     public void AttachNativeWindow(nint anw, int w, int h) {
@@ -332,7 +391,10 @@ public partial class AndroidPlatform : MobileBase {
     public override nint CreateWindowPhysical(string title, int width, int height) {
         if (this.app == (nint)0) { return base.CreateWindowPhysical(title, width, height); }
         // 尺寸由 Surface 决定，忽略设计尺寸。
-        return this.primaryWin;
+        while (this.nativeWindow == (nint)0 && !this.closed) {
+            if (this.PollLooper(-1) == -4) { return (nint)0; }
+        }
+        return this.closed ? (nint)0 : this.primaryWin;
     }
 
     public override void ResizeClientExact(nint hwnd, int wDev, int hDev) {
@@ -363,7 +425,8 @@ public partial class AndroidPlatform : MobileBase {
         }
         if (!this.closed && Marshal.ReadInt32(this.app, AndroidNative.AppDestroyRequested) != 0) {
             this.closed = true;
-            this.InvalidateDisplayFrame();
+            this.CancelInput();
+            this.DetachNativeWindow();
             this.PushInput(8, 0, 0, 0, 0, 0, 0);
         }
         return ident;
@@ -388,23 +451,26 @@ public partial class AndroidPlatform : MobileBase {
         return this.WaitEventTimeout(0);
     }
 
-    // 返回 1 = 取到事件，0 = 超时/唤醒/帧就绪，-1 = Activity 已销毁且队列已空。
+    // 0 = 事件/唤醒/帧就绪，1 = 超时或无事件，-1 = Activity 已销毁且队列已空。
     public override int WaitEventTimeout(int ms) {
         if (this.app == (nint)0) { return base.WaitEventTimeout(ms); }
-        if (this.PopNextEvent()) { return 1; }
+        this.ClearCurrentEvent();
+        if (this.PopNextEvent()) { return 0; }
         this.PumpLooper();
         this.input.TickFling();
-        if (this.PopNextEvent()) { return 1; }
+        if (this.PopNextEvent()) { return 0; }
         if (this.closed) { return -1; }
-        if (ms == 0 || this.frameReady) { return 0; }
+        if (this.frameReady) { return 0; }
+        if (ms == 0) { return 1; }
         int wait = ms;
         if (this.input.FlingActive() && (wait < 0 || wait > 16)) { wait = 16; }
         wait = this.IdleFrameRate(wait);
-        this.PollLooper(wait);
-        this.PumpLooper();
+        int ident = this.PollLooper(wait);
+        if (ident != -4) { this.PumpLooper(); }
         this.input.TickFling();
-        if (this.PopNextEvent()) { return 1; }
-        return this.closed ? -1 : 0;
+        if (this.PopNextEvent()) { return 0; }
+        if (this.closed || ident == -4) { return -1; }
+        return ident == -3 && !this.frameReady ? 1 : 0;
     }
 
     public override void Wake() {
@@ -414,5 +480,6 @@ public partial class AndroidPlatform : MobileBase {
         }
         base.Wake();
     }
+
 }
 #endif

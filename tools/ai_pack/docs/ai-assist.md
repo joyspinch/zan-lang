@@ -2,15 +2,13 @@
 
 > 总体设计原则、分层契约与路线图见
 > [AI_DEV_INFRASTRUCTURE.md](AI_DEV_INFRASTRUCTURE.md)（方案层，与现状解耦）；
-> 本文件描述此刻三个机制的现状实现。
+> 本文件描述 RepoMap 和 MCP 的实现。
 
-This document describes the three pieces that make Zan projects easy for an AI
+This document describes the two pieces that make Zan projects easy for an AI
 (or an AI-driven MCP client) to understand and modify:
 
 1. **RepoMap** — a repository structure index (`tools/repomap`).
 2. **The MCP bridge contract** — how an MCP server exposes files + indices.
-3. **AI settings in Zan IDE** — endpoint / model / token configuration and the
-   in-editor AI assistant.
 
 ---
 
@@ -91,28 +89,3 @@ A typical AI edit loop:
 Run `repomap.exe` after structural edits to refresh the outline and symbols.
 To refresh routes and entities, call `zan_refresh_index` or run `zanindex` on
 fresh `zanc --gen-meta` output.
-
----
-
-## 3. AI settings in Zan IDE
-
-The IDE ships an AI assistant panel (right-side "AI" tab). It talks to any
-OpenAI-compatible `/chat/completions` endpoint.
-
-Configure it in **Editor Settings → AI Assistant**:
-
-- **Endpoint** — OpenAI-compatible base URL ending in `/v1`.
-- **Model** — e.g. `gpt-4o-mini`, or any model your endpoint serves.
-- **API Key / Token** — bearer token for the endpoint.
-
-Values are stored in `ai.cfg` in the IDE user-config directory as
-`key = value` lines. Environment variables `OPENAI_API_KEY`, `OPENAI_BASE_URL`
-and `OPENAI_MODEL` are used as a fallback when a field is blank.
-
-When the AI panel sends a message it attaches, as system context:
-
-- the file currently open in the editor, and
-- the **RepoMap outline** (`.zanmap/repo.map.txt`) of the project, when present,
-
-so the assistant can reason across the whole codebase — run `repomap.exe` in the
-project root once to enable this.

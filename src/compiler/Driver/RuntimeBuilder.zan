@@ -1,0 +1,544 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using Zan.Compiler.Base;
+
+namespace Zan.Compiler.Driver;
+
+/// <summary>
+/// On-demand pure-Zan runtime builder and content-addressed cache.
+/// Invokes the active zanc2 compiler executable with -c --target to compile only the
+/// required pure-Zan runtime units (Core, IO, Timer 5-way archive, Crash archive,
+/// Sync/WASM-Sync, File, Decimal, Embed, Inflate, Co, Mem) for any supported host
+/// or cross-compilation target (Windows, Linux, macOS, iOS, Android, OHOS, WASM).
+/// </summary>
+public class RuntimeBuilder {
+    private const string SchemaVersion = "zan-rt-builder-v1";
+    private const ulong FnvOffsetA = 14695981039346656037UL;
+    private const ulong FnvOffsetB = 1099511628211UL ^ 0x9E3779B97F4A7C15UL;
+    private const ulong FnvPrime = 1099511628211UL;
+
+    /// <summary>Returns the explicitly selected pure-Zan runtime source root, if valid.</summary>
+    public static string FindExplicitRuntimeSourceRoot() {
+        string envSrc = Environment.GetEnvironmentVariable("ZAN_RUNTIME_SRC");
+        if (RuntimeBuilder.IsValidRuntimeSourceRoot(envSrc)) {
+            return RuntimeBuilder.NormalizeDir(Path.GetFullPath(envSrc));
+        }
+        return "";
+    }
+
+    /// <summary>Locates the pure-Zan runtime source root (containing Core/CoreAbi.zan).</summary>
+    public static string FindRuntimeSourceRoot() {
+        string explicitRoot = RuntimeBuilder.FindExplicitRuntimeSourceRoot();
+        if (explicitRoot.Length > 0) { return explicitRoot; }
+
+        List<string> candidates = new List<string>();
+        string procPath = Environment.ProcessPath;
+        if (procPath != null && procPath.Length > 0) {
+            string exeDir = Path.GetDirectoryName(procPath);
+            if (exeDir != null && exeDir.Length > 0) {
+                string ed = RuntimeBuilder.NormalizeDir(exeDir);
+                candidates.Add(ed + "/src/runtime");
+                candidates.Add(ed + "/runtime");
+                candidates.Add(ed + "/../src/runtime");
+                candidates.Add(ed + "/../runtime");
+                candidates.Add(ed + "/../../src/runtime");
+                candidates.Add(ed + "/../../../src/runtime");
+            }
+        }
+        candidates.Add("src/runtime");
+        candidates.Add("../src/runtime");
+        candidates.Add("../../src/runtime");
+        candidates.Add("../../../src/runtime");
+
+        for (int i = 0; i < candidates.Count; i = i + 1) {
+            if (RuntimeBuilder.IsValidRuntimeSourceRoot(candidates[i])) {
+                return RuntimeBuilder.NormalizeDir(Path.GetFullPath(candidates[i]));
+            }
+        }
+        return "";
+    }
+
+    /// <summary>Resolves the per-target pure-Zan runtime cache directory.</summary>
+    public static string ResolveCacheDir(TargetSpec target) {
+        return RuntimeBuilder.ResolveCacheDir(target, false);
+    }
+
+    private static string ResolveCacheDir(TargetSpec target, bool building) {
+        TargetSpec eff = target != null ? target : TargetSpec.Host();
+        bool isHost = RuntimeLocator.IsHostTarget(eff);
+        string tag = RuntimeBuilder.TargetCacheTag(eff);
+
+        string envCache = Environment.GetEnvironmentVariable("ZAN_RUNTIME_CACHE_DIR");
+        if (envCache != null && envCache.Length > 0) {
+            string baseDir = RuntimeBuilder.NormalizeDir(envCache);
+            return isHost ? baseDir : (baseDir + "/" + tag);
+        }
+
+        // Keep explicit source builds out of the SDK's prebuilt runtime directory.
+        string cacheSubdir = building && RuntimeBuilder.FindExplicitRuntimeSourceRoot().Length > 0
+            ? "zanc2_rt/source" : "zanc2_rt";
+        string procPath = Environment.ProcessPath;
+        if (procPath != null && procPath.Length > 0) {
+            string exeDir = Path.GetDirectoryName(procPath);
+            if (exeDir != null && exeDir.Length > 0) {
+                string cacheDir = RuntimeBuilder.NormalizeDir(exeDir) + "/" + cacheSubdir;
+                return isHost ? cacheDir : (cacheDir + "/" + tag);
+            }
+        }
+
+        return isHost ? ("build/" + cacheSubdir) : ("build/" + cacheSubdir + "/" + tag);
+    }
+
+    /// <summary>Builds or reuses the cached pure-Zan Core runtime object for target.</summary>
+    public static string EnsureCoreObj(TargetSpec target, CompileOptions opts) {
+        TargetSpec eff = target != null ? target : TargetSpec.Host();
+        string rtRoot = RuntimeBuilder.FindRuntimeSourceRoot();
+        if (rtRoot.Length == 0) { return ""; }
+
+        List<string> srcs = RuntimeBuilder.CollectSortedZanFiles(rtRoot + "/Core");
+        if (srcs.Count == 0) { return ""; }
+
+        string outDir = RuntimeBuilder.ResolveCacheDir(eff, true);
+        string outPath = outDir + "/zanc2_zanrt_core" + eff.ObjectExt;
+        List<string> defines = new List<string>();
+        return RuntimeBuilder.BuildObjectUnit("core", eff, opts, srcs, "-O2", false, defines, outPath);
+    }
+
+    /// <summary>Builds or reuses a cached single-object pure-Zan runtime unit.</summary>
+    public static string EnsureUnitObj(string unitName, TargetSpec target, CompileOptions opts) {
+        TargetSpec eff = target != null ? target : TargetSpec.Host();
+        string rtRoot = RuntimeBuilder.FindRuntimeSourceRoot();
+        if (rtRoot.Length == 0) { return ""; }
+
+        string outDir = RuntimeBuilder.ResolveCacheDir(eff, true);
+        string ext = eff.ObjectExt;
+        List<string> srcs = new List<string>();
+        List<string> defines = new List<string>();
+        string optFlag = "-Os";
+        string fileName = "";
+
+        if (unitName == "io_mt") {
+            fileName = "zanrt_io_mt" + ext;
+            optFlag = "-O2";
+            defines.Add("ZAN_CO_DRIVER");
+            RuntimeBuilder.AddIoSources(rtRoot, srcs);
+        } else if (unitName == "io") {
+            fileName = "zanrt_io" + ext;
+            optFlag = "-O2";
+            RuntimeBuilder.AddIoSources(rtRoot, srcs);
+        } else if (unitName == "sync") {
+            fileName = "zanrt_sync" + ext;
+            optFlag = "-Os";
+            RuntimeBuilder.AddSyncSources(rtRoot, srcs);
+        } else if (unitName == "wasm_sync") {
+            fileName = "zanrt_wasm" + ext;
+            optFlag = "-Os";
+            srcs.Add(rtRoot + "/sync/rt_sync_wasm.zan");
+        } else if (unitName == "file") {
+            fileName = "zanrt_file" + ext;
+            optFlag = "-Os";
+            srcs.Add(rtRoot + "/file/rt_file_plat.zan");
+            srcs.Add(rtRoot + "/file/rt_file_api.zan");
+        } else if (unitName == "decimal") {
+            fileName = "zanrt_decimal" + ext;
+            optFlag = "-Os";
+            srcs.Add(rtRoot + "/rt_decimal.zan");
+        } else if (unitName == "embed") {
+            fileName = "zan_embed_api" + ext;
+            optFlag = "-O2";
+            srcs.Add(rtRoot + "/zan_embed_api.zan");
+        } else if (unitName == "inflate") {
+            fileName = "zan_inflate" + ext;
+            optFlag = "-O2";
+            srcs.Add(rtRoot + "/zan_inflate.zan");
+        } else if (unitName == "co") {
+            fileName = "zanrt_co" + ext;
+            optFlag = "-O2";
+            srcs.Add(rtRoot + "/rt_co.zan");
+        } else if (unitName == "mem") {
+            fileName = "zanrt_mem" + ext;
+            optFlag = "-O2";
+            srcs.Add(rtRoot + "/mem/rt_mem_slab.zan");
+            srcs.Add(rtRoot + "/mem/rt_mem_alloc.zan");
+        } else if (unitName == "crash_obj") {
+            fileName = "zanrt_crash" + ext;
+            optFlag = "-Os";
+            RuntimeBuilder.AddCrashSources(rtRoot, srcs);
+        } else {
+            return "";
+        }
+
+        if (srcs.Count == 0) { return ""; }
+        string outPath = outDir + "/" + fileName;
+        return RuntimeBuilder.BuildObjectUnit(unitName, eff, opts, srcs, optFlag, true, defines, outPath);
+    }
+
+    /// <summary>Builds or reuses the 5-way split pure-Zan timer static archive (libzantimer.a).</summary>
+    public static string EnsureTimerArchive(TargetSpec target, CompileOptions opts) {
+        TargetSpec eff = target != null ? target : TargetSpec.Host();
+        string rtRoot = RuntimeBuilder.FindRuntimeSourceRoot();
+        if (rtRoot.Length == 0) { return ""; }
+
+        string outDir = RuntimeBuilder.ResolveCacheDir(eff, true);
+        string ext = eff.ObjectExt;
+        List<string> emptyDefs = new List<string>();
+
+        List<string> baseSrcs = new List<string>();
+        baseSrcs.Add(rtRoot + "/timer/rt_timer_abi.zan");
+        baseSrcs.Add(rtRoot + "/timer/rt_timer_plat.zan");
+        baseSrcs.Add(rtRoot + "/timer/rt_timer_defer.zan");
+        baseSrcs.Add(rtRoot + "/timer/rt_timer_misc.zan");
+        string baseObj = RuntimeBuilder.BuildObjectUnit("timer_base", eff, opts, baseSrcs, "-Os", true, emptyDefs, outDir + "/zanrt_timer_base" + ext);
+        if (baseObj.Length == 0) { return ""; }
+
+        List<string> diagSrcs = new List<string>();
+        diagSrcs.Add(rtRoot + "/timer/rt_timer_abi.zan");
+        diagSrcs.Add(rtRoot + "/timer/rt_timer_plat_bridge.zan");
+        diagSrcs.Add(rtRoot + "/timer/rt_timer_diag.zan");
+        string diagObj = RuntimeBuilder.BuildObjectUnit("timer_diag", eff, opts, diagSrcs, "-Os", true, emptyDefs, outDir + "/zanrt_timer_diag" + ext);
+        if (diagObj.Length == 0) { return ""; }
+
+        List<string> schedSrcs = new List<string>();
+        schedSrcs.Add(rtRoot + "/timer/rt_timer_abi.zan");
+        schedSrcs.Add(rtRoot + "/timer/rt_timer_plat_bridge.zan");
+        schedSrcs.Add(rtRoot + "/timer/rt_timer_diag_bridge.zan");
+        schedSrcs.Add(rtRoot + "/timer/rt_timer_core.zan");
+        schedSrcs.Add(rtRoot + "/timer/rt_timer_co.zan");
+        schedSrcs.Add(rtRoot + "/timer/rt_timer_task.zan");
+        string schedObj = RuntimeBuilder.BuildObjectUnit("timer_sched", eff, opts, schedSrcs, "-Os", true, emptyDefs, outDir + "/zanrt_timer_sched" + ext);
+        if (schedObj.Length == 0) { return ""; }
+
+        List<string> gcSrcs = new List<string>();
+        gcSrcs.Add(rtRoot + "/timer/rt_timer_abi.zan");
+        gcSrcs.Add(rtRoot + "/timer/rt_timer_plat_bridge.zan");
+        gcSrcs.Add(rtRoot + "/timer/rt_timer_diag_bridge.zan");
+        gcSrcs.Add(rtRoot + "/timer/rt_timer_gc.zan");
+        gcSrcs.Add(rtRoot + "/timer/rt_timer_gc_collect.zan");
+        gcSrcs.Add(rtRoot + "/timer/rt_timer_leak.zan");
+        string gcObj = RuntimeBuilder.BuildObjectUnit("timer_gc", eff, opts, gcSrcs, "-Os", true, emptyDefs, outDir + "/zanrt_timer_gc" + ext);
+        if (gcObj.Length == 0) { return ""; }
+
+        List<string> dblSrcs = new List<string>();
+        dblSrcs.Add(rtRoot + "/timer/rt_timer_dbl.zan");
+        string dblObj = RuntimeBuilder.BuildObjectUnit("timer_dbl", eff, opts, dblSrcs, "-Os", true, emptyDefs, outDir + "/zanrt_timer_dbl" + ext);
+        if (dblObj.Length == 0) { return ""; }
+
+        List<string> members = new List<string>();
+        members.Add(gcObj);
+        members.Add(schedObj);
+        members.Add(diagObj);
+        members.Add(baseObj);
+        members.Add(dblObj);
+        return RuntimeBuilder.BuildArchiveUnit("libzantimer", eff, opts, members, outDir + "/libzantimer.a");
+    }
+
+    /// <summary>Builds or reuses the pure-Zan crash runtime static archive (libzancrash.a).</summary>
+    public static string EnsureCrashArchive(TargetSpec target, CompileOptions opts) {
+        TargetSpec eff = target != null ? target : TargetSpec.Host();
+        string crashObj = RuntimeBuilder.EnsureUnitObj("crash_obj", eff, opts);
+        if (crashObj.Length == 0) { return ""; }
+
+        string outDir = RuntimeBuilder.ResolveCacheDir(eff, true);
+        List<string> members = new List<string>();
+        members.Add(crashObj);
+        return RuntimeBuilder.BuildArchiveUnit("libzancrash", eff, opts, members, outDir + "/libzancrash.a");
+    }
+
+    private static string BuildObjectUnit(
+        string unitName,
+        TargetSpec target,
+        CompileOptions opts,
+        List<string> srcs,
+        string optFlag,
+        bool noRuntimeChecks,
+        List<string> defines,
+        string outPath
+    ) {
+        for (int i = 0; i < srcs.Count; i = i + 1) {
+            if (!File.Exists(srcs[i])) { return ""; }
+        }
+
+        string compilerExe = Environment.ProcessPath;
+        if (compilerExe == null || compilerExe.Length == 0 || !File.Exists(compilerExe)) {
+            return "";
+        }
+
+        string digest = RuntimeBuilder.ComputeUnitDigest(compilerExe, unitName, target, optFlag, noRuntimeChecks, defines, srcs);
+        string stampPath = outPath + ".stamp";
+        if (RuntimeBuilder.IsCacheFresh(outPath, stampPath, digest)) {
+            return outPath;
+        }
+
+        string outDir = Path.GetDirectoryName(outPath);
+        if (outDir != null && outDir.Length > 0 && !Directory.Exists(outDir)) {
+            Directory.CreateDirectory(outDir);
+        }
+
+        bool logVerbose = opts != null && opts.Verbose && !opts.Quiet && !opts.IsStructuredDiag();
+        if (logVerbose) {
+            Console.WriteLine("[runtime] compiling pure-Zan " + unitName + " (" + target.Alias + ") -> " + outPath);
+        }
+
+        List<string> args = new List<string>();
+        args.Add("--target");
+        args.Add(target.Triple);
+        if (target.Cpu != null && target.Cpu.Length > 0) {
+            args.Add("--cpu");
+            args.Add(target.Cpu);
+        }
+        args.Add("-c");
+        args.Add(optFlag);
+        args.Add("--no-stdlib");
+        if (noRuntimeChecks) {
+            args.Add("--no-runtime-checks");
+        }
+        if (defines != null) {
+            for (int d = 0; d < defines.Count; d = d + 1) {
+                args.Add("-D");
+                args.Add(defines[d]);
+            }
+        }
+        for (int i = 0; i < srcs.Count; i = i + 1) {
+            args.Add(srcs[i]);
+        }
+        args.Add("-o");
+        args.Add(outPath);
+
+        int rc = Process.RunWithStandardStreams(compilerExe, args);
+        if (rc != 0 || !File.Exists(outPath) || FileInfo.GetLength(outPath) <= 0L) {
+            return "";
+        }
+
+        File.WriteAllText(stampPath, digest);
+        return outPath;
+    }
+
+    private static string BuildArchiveUnit(
+        string archiveName,
+        TargetSpec target,
+        CompileOptions opts,
+        List<string> memberObjs,
+        string archivePath
+    ) {
+        string digest = RuntimeBuilder.ComputeArchiveDigest(archiveName, target, memberObjs);
+        string stampPath = archivePath + ".stamp";
+        if (RuntimeBuilder.IsCacheFresh(archivePath, stampPath, digest)) {
+            return archivePath;
+        }
+
+        string outDir = Path.GetDirectoryName(archivePath);
+        if (outDir != null && outDir.Length > 0 && !Directory.Exists(outDir)) {
+            Directory.CreateDirectory(outDir);
+        }
+        if (File.Exists(archivePath)) {
+            File.Delete(archivePath);
+        }
+
+        string clangHint = opts != null ? opts.ClangPath : "";
+        string arTool = NativeLinker.FindTool("llvm-ar", clangHint);
+        List<string> args = new List<string>();
+        args.Add("rcs");
+        args.Add(archivePath);
+        for (int i = 0; i < memberObjs.Count; i = i + 1) {
+            args.Add(memberObjs[i]);
+        }
+
+        bool logVerbose = opts != null && opts.Verbose && !opts.Quiet && !opts.IsStructuredDiag();
+        if (logVerbose) {
+            Console.WriteLine("[runtime] archiving " + archiveName + " (" + target.Alias + ") -> " + archivePath);
+        }
+
+        int rc = Process.RunWithStandardStreams(arTool, args);
+        if (rc != 0 || !File.Exists(archivePath) || FileInfo.GetLength(archivePath) <= 0L) {
+            return "";
+        }
+
+        File.WriteAllText(stampPath, digest);
+        return archivePath;
+    }
+
+    private static void AddIoSources(string rtRoot, List<string> srcs) {
+        srcs.Add(rtRoot + "/io/rt_io_plat.zan");
+        srcs.Add(rtRoot + "/io/rt_io_addr.zan");
+        srcs.Add(rtRoot + "/io/rt_io_gate.zan");
+        srcs.Add(rtRoot + "/io/rt_io_dns.zan");
+        srcs.Add(rtRoot + "/io/rt_io_reactor.zan");
+        srcs.Add(rtRoot + "/io/rt_io_reactor_posix.zan");
+        srcs.Add(rtRoot + "/io/rt_io_sched.zan");
+        srcs.Add(rtRoot + "/io/rt_io_sched_worker.zan");
+    }
+
+    private static void AddSyncSources(string rtRoot, List<string> srcs) {
+        srcs.Add(rtRoot + "/sync/rt_sync_plat.zan");
+        srcs.Add(rtRoot + "/sync/rt_sync_time.zan");
+        srcs.Add(rtRoot + "/sync/rt_sync_shm.zan");
+        srcs.Add(rtRoot + "/sync/rt_sync_thread.zan");
+        srcs.Add(rtRoot + "/sync/rt_sync_table.zan");
+        srcs.Add(rtRoot + "/sync/rt_sync_table_life.zan");
+        srcs.Add(rtRoot + "/sync/rt_sync_table_ops.zan");
+        srcs.Add(rtRoot + "/sync/rt_sync_net_sandbox.zan");
+        srcs.Add(rtRoot + "/sync/rt_sync_proc.zan");
+    }
+
+    private static void AddCrashSources(string rtRoot, List<string> srcs) {
+        srcs.Add(rtRoot + "/crash/rt_crash_win_io.zan");
+        srcs.Add(rtRoot + "/crash/rt_crash_win_guard.zan");
+        srcs.Add(rtRoot + "/crash/rt_crash_posix.zan");
+    }
+
+    private static List<string> CollectSortedZanFiles(string dir) {
+        List<string> files = new List<string>();
+        if (dir == null || dir.Length == 0 || !Directory.Exists(dir)) { return files; }
+        List<string> raw = Directory.GetFiles(dir, "*.zan", false);
+        for (int i = 0; i < raw.Count; i = i + 1) {
+            files.Add(raw[i].Replace("\\", "/"));
+        }
+        for (int i = 1; i < files.Count; i = i + 1) {
+            string key = files[i];
+            int j = i - 1;
+            while (j >= 0 && String.CompareOrdinal(files[j], key) > 0) {
+                files[j + 1] = files[j];
+                j = j - 1;
+            }
+            files[j + 1] = key;
+        }
+        return files;
+    }
+
+    private static bool IsValidRuntimeSourceRoot(string dir) {
+        if (dir == null || dir.Length == 0) { return false; }
+        string clean = RuntimeBuilder.NormalizeDir(dir);
+        return File.Exists(clean + "/Core/CoreAbi.zan") && File.Exists(clean + "/timer/rt_timer_abi.zan");
+    }
+
+    private static string TargetCacheTag(TargetSpec target) {
+        if (target == null) { return "host"; }
+        if (target.Alias != null && target.Alias.Length > 0) {
+            return target.Alias.Replace("/", "_").Replace("\\", "_");
+        }
+        return RuntimeLocator.TargetRid(target);
+    }
+
+    private static bool IsCacheFresh(string artifactPath, string stampPath, string expectedDigest) {
+        if (!File.Exists(artifactPath) || FileInfo.GetLength(artifactPath) <= 0L) {
+            return false;
+        }
+        if (!File.Exists(stampPath)) { return false; }
+        string actual = File.ReadAllText(stampPath);
+        if (actual == null) { return false; }
+        return actual.Trim() == expectedDigest;
+    }
+
+    private static string ComputeUnitDigest(
+        string compilerExe,
+        string unitName,
+        TargetSpec target,
+        string optFlag,
+        bool noRuntimeChecks,
+        List<string> defines,
+        List<string> srcs
+    ) {
+        ulong hA = FnvOffsetA;
+        ulong hB = FnvOffsetB;
+        RuntimeBuilder.MixString(ref hA, ref hB, SchemaVersion);
+        RuntimeBuilder.MixString(ref hA, ref hB, unitName);
+        RuntimeBuilder.MixString(ref hA, ref hB, compilerExe);
+        RuntimeBuilder.MixLong(ref hA, ref hB, FileInfo.GetLength(compilerExe));
+        RuntimeBuilder.MixString(ref hA, ref hB, target.Triple);
+        RuntimeBuilder.MixString(ref hA, ref hB, target.Cpu);
+        RuntimeBuilder.MixString(ref hA, ref hB, target.Features);
+        RuntimeBuilder.MixString(ref hA, ref hB, optFlag);
+        RuntimeBuilder.MixInt(ref hA, ref hB, noRuntimeChecks ? 1 : 0);
+        if (defines != null) {
+            RuntimeBuilder.MixInt(ref hA, ref hB, defines.Count);
+            for (int d = 0; d < defines.Count; d = d + 1) {
+                RuntimeBuilder.MixString(ref hA, ref hB, defines[d]);
+            }
+        }
+        RuntimeBuilder.MixInt(ref hA, ref hB, srcs.Count);
+        for (int i = 0; i < srcs.Count; i = i + 1) {
+            string text = File.ReadAllText(srcs[i]);
+            RuntimeBuilder.MixString(ref hA, ref hB, Path.GetFileName(srcs[i]));
+            RuntimeBuilder.MixInt(ref hA, ref hB, text != null ? text.Length : 0);
+            RuntimeBuilder.MixString(ref hA, ref hB, text != null ? text : "");
+        }
+        return RuntimeBuilder.ToHex64(hA) + RuntimeBuilder.ToHex64(hB);
+    }
+
+    private static string ComputeArchiveDigest(string archiveName, TargetSpec target, List<string> memberObjs) {
+        ulong hA = FnvOffsetA;
+        ulong hB = FnvOffsetB;
+        RuntimeBuilder.MixString(ref hA, ref hB, SchemaVersion);
+        RuntimeBuilder.MixString(ref hA, ref hB, archiveName);
+        RuntimeBuilder.MixString(ref hA, ref hB, target.Triple);
+        RuntimeBuilder.MixInt(ref hA, ref hB, memberObjs.Count);
+        for (int i = 0; i < memberObjs.Count; i = i + 1) {
+            string m = memberObjs[i];
+            RuntimeBuilder.MixString(ref hA, ref hB, Path.GetFileName(m));
+            RuntimeBuilder.MixLong(ref hA, ref hB, FileInfo.GetLength(m));
+            string sPath = m + ".stamp";
+            string sText = File.Exists(sPath) ? File.ReadAllText(sPath) : "";
+            RuntimeBuilder.MixString(ref hA, ref hB, sText != null ? sText.Trim() : "");
+        }
+        return RuntimeBuilder.ToHex64(hA) + RuntimeBuilder.ToHex64(hB);
+    }
+
+    private static void MixByte(ref ulong hA, ref ulong hB, ulong b) {
+        hA = (hA ^ b) * FnvPrime;
+        hB = (hB ^ (b ^ 0x5AUL)) * FnvPrime;
+        hB = (hB << 7) | (hB >> 57);
+    }
+
+    private static void MixInt(ref ulong hA, ref ulong hB, int v) {
+        ulong u = (ulong)(uint)v;
+        RuntimeBuilder.MixByte(ref hA, ref hB, u & 0xFFUL);
+        RuntimeBuilder.MixByte(ref hA, ref hB, (u >> 8) & 0xFFUL);
+        RuntimeBuilder.MixByte(ref hA, ref hB, (u >> 16) & 0xFFUL);
+        RuntimeBuilder.MixByte(ref hA, ref hB, (u >> 24) & 0xFFUL);
+    }
+
+    private static void MixLong(ref ulong hA, ref ulong hB, long v) {
+        ulong u = (ulong)v;
+        RuntimeBuilder.MixByte(ref hA, ref hB, u & 0xFFUL);
+        RuntimeBuilder.MixByte(ref hA, ref hB, (u >> 8) & 0xFFUL);
+        RuntimeBuilder.MixByte(ref hA, ref hB, (u >> 16) & 0xFFUL);
+        RuntimeBuilder.MixByte(ref hA, ref hB, (u >> 24) & 0xFFUL);
+        RuntimeBuilder.MixByte(ref hA, ref hB, (u >> 32) & 0xFFUL);
+        RuntimeBuilder.MixByte(ref hA, ref hB, (u >> 40) & 0xFFUL);
+        RuntimeBuilder.MixByte(ref hA, ref hB, (u >> 48) & 0xFFUL);
+        RuntimeBuilder.MixByte(ref hA, ref hB, (u >> 56) & 0xFFUL);
+    }
+
+    private static void MixString(ref ulong hA, ref ulong hB, string s) {
+        if (s != null) {
+            int n = s.Length;
+            for (int i = 0; i < n; i = i + 1) {
+                RuntimeBuilder.MixByte(ref hA, ref hB, (ulong)(s[i] & 255));
+            }
+        }
+        RuntimeBuilder.MixByte(ref hA, ref hB, 0xFFUL);
+    }
+
+    private static string ToHex64(ulong val) {
+        string digits = "0123456789abcdef";
+        StringBuilder sb = new StringBuilder(16);
+        for (int shift = 60; shift >= 0; shift = shift - 4) {
+            int nib = (int)((val >> shift) & 15UL);
+            sb.Append(digits.Substring(nib, 1));
+        }
+        return sb.ToString();
+    }
+
+    private static string NormalizeDir(string path) {
+        if (path == null || path.Length == 0) { return ""; }
+        string clean = path.Replace("\\", "/");
+        int end = clean.Length;
+        while (end > 1 && (clean[end - 1] & 255) == 47) {
+            if (end == 3 && (clean[1] & 255) == 58) { break; }
+            end = end - 1;
+        }
+        return end == clean.Length ? clean : clean.Substring(0, end);
+    }
+}

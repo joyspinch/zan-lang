@@ -5,7 +5,7 @@
 #   2. tools\ai_pack\skills\           —— 发布变体（人工维护的措辞适配：去仓库专属节、
 #                                         description 尾加"仓库内同名项目级版本优先"提示）
 #   3. C:\Users\QQ\.agents\skills\     —— 发布包的字节副本，zcode 在仓库外使用
-# publish_ide.ps1 再把 2 复制进 dist\ai\skills\ 随 SDK 发布。
+# SDK 发布包的 ai\skills\ 使用第 2 份发布变体。
 #
 # 用法：
 #   scripts\sync_skills.ps1             # 漂移报告（1 vs 2，忽略 CRLF 差异）

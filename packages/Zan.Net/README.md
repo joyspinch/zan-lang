@@ -27,8 +27,7 @@ package source roots automatically.
 ## Consumers
 
 Zan.Mvc (HTTP server), Zan.Data drivers (socket transport for MySQL/Postgres/
-SqlServer/TDengine/Firebird), Zan.AppUpdate, Zan.Commercial, the IDE
-(AI/HTTP clients), and any program spelling `using System.Net.*`.
+SqlServer/TDengine/Firebird), Zan.AppUpdate, Zan.Commercial, and any program spelling `using System.Net.*`.
 
 ## WebSocket close lifecycle
 

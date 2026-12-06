@@ -1,16 +1,14 @@
 # templates/game — 游戏模板目录
 
-这里是**真游戏**的模板库：每个目录一个可直接新建项目的完整游戏。
+这里是**真游戏**的模板库：每个模板目录包含一个完整游戏。
 非游戏的演示（能力样板、架构范式）请放 `templates/gui/` 或 `templates/server/`。
 
 模板目录约定：**固定两层** `templates/<族>/<模板>/template.manifest`。
-IDE 的"新建项目"与模板门禁都按两层扫描（`LoadDiskTemplates` / `run_templates.cmake`），
-再往里塞一层就会既不被 IDE 收录、也不进门禁。
+模板门禁按两层扫描（`run_templates.cmake`），再往里塞一层就不进门禁。
 
 ## 品类一览
 
-分类标签写在各模板的 `template.manifest` 里（`category` / `category.zh`），
-IDE 的"新建项目"按这个标签分组。
+分类标签写在各模板的 `template.manifest` 里（`category` / `category.zh`）。
 
 | 品类 | 模板 | 引擎模块 | 说明 |
 |------|------|----------|------|
@@ -39,8 +37,7 @@ snake 的 `SnGame.CreateHeadless` 就是为此从界面里拆出来的）。
 ## 仓库外的大型游戏项目
 
 产品级的游戏（几十 MB 素材、上千文件、自带工具链与服务端）**不进模板位**——
-它们有自己的版本历史与发布节奏，放进仓库只会拖慢语言仓库、也会被 IDE 当成
-"可新建的模板"误导用户。当前已搬出的项目：
+它们有自己的版本历史与发布节奏，放进仓库会拖慢语言仓库。当前已搬出的项目：
 
 | 项目 | 类型 | 说明 |
 |---|---|---|
@@ -120,7 +117,7 @@ snake 的 `SnGame.CreateHeadless` 就是为此从界面里拆出来的）。
 ## 加一个游戏模板
 
 1. 目录 `templates/game/<名字>/`，放 `template.manifest` + `zan.proj` + `src/`
-   （`zan.proj` 的 `entry` 要指向真实入口；`{{NAME}}` 会被 IDE 替换成项目名）
+   （`zan.proj` 的 `entry` 要指向真实入口；使用模板时将 `{{NAME}}` 替换成实际项目名）
 2. `template.manifest` 必填 `name` / `category` / `category.zh` / `type` / `entry` /
    `order`；`category` 用已有品类标签，别自造近义分类
 3. `README.md` 写清玩法、编译命令、源码分工与扩展点

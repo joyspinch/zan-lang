@@ -205,14 +205,14 @@ def run_cmd(cmd: List[str], timeout_s: float, env: Optional[dict] = None) -> Tup
         return -999, "", f"timeout after {timeout_s:.1f}s", elapsed_ms
 
 
-def ensure_runtime_obj(repo_root: Path, zanc0: Path, rt_obj: Path) -> None:
+def ensure_runtime_obj(repo_root: Path, candidate: Path, rt_obj: Path) -> None:
     if rt_obj.is_file() and rt_obj.stat().st_size > 0:
         return
     rt_obj.parent.mkdir(parents=True, exist_ok=True)
     core_files = sorted(str(p) for p in (repo_root / "src" / "runtime" / "Core").glob("*.zan"))
     if not core_files:
         raise RuntimeError("No src/runtime/Core/*.zan files found")
-    cmd = [str(zanc0), *core_files, "-c", "-O2", "-o", str(rt_obj)]
+    cmd = [str(candidate), *core_files, "-c", "-O2", "-o", str(rt_obj)]
     rc, out, err, ms = run_cmd(cmd, 60.0)
     if rc != 0 or not rt_obj.is_file():
         raise RuntimeError(f"Failed to build runtime obj ({rc}): {out}\n{err}")
@@ -230,10 +230,11 @@ def run_single_test(
     stem = test_path.stem
     exe0 = work_dir / f"{stem}_z0.exe"
     exe2 = work_dir / f"{stem}_z2.exe"
+    stdlib_args = ["--auto-stdlib", "--stdlib-path", str(Path(__file__).resolve().parent.parent / "stdlib")]
 
     # Compile with Stage-0 zanc
     rc0_c, out0_c, err0_c, t0_ms = run_cmd(
-        [str(zanc0), str(test_path), "--auto-stdlib", opt_flag, "-o", str(exe0)],
+        [str(zanc0), str(test_path), *stdlib_args, opt_flag, "-o", str(exe0)],
         timeout_s=60.0,
     )
     if rc0_c != 0 or not exe0.is_file():
@@ -250,7 +251,7 @@ def run_single_test(
 
     # Compile with pure-Zan Stage-2 zanc2
     rc2_c, out2_c, err2_c, t2_ms = run_cmd(
-        [str(zanc2), str(test_path), "--runtime-obj", str(rt_obj), opt_flag, "-o", str(exe2)],
+        [str(zanc2), str(test_path), *stdlib_args, "--runtime-obj", str(rt_obj), opt_flag, "-o", str(exe2)],
         timeout_s=60.0,
     )
     if rc2_c != 0 or not exe2.is_file():
@@ -270,7 +271,7 @@ def run_single_test(
     rc0_r, out0_r, err0_r, _ = run_cmd([str(exe0)], timeout_s=15.0, env=case_env)
     rc2_r, out2_r, err2_r, _ = run_cmd([str(exe2)], timeout_s=15.0, env=case_env)
 
-    if rc0_r != rc2_r or out0_r != out2_r:
+    if rc0_r == -999 or rc2_r == -999 or rc0_r != rc2_r or out0_r != out2_r:
         detail = f"rc: z0={rc0_r} vs z2={rc2_r}"
         if out0_r != out2_r:
             detail += f" | stdout z0={out0_r[:120]!r} vs z2={out2_r[:120]!r}"
@@ -298,10 +299,10 @@ def run_single_test(
 
 def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
-    parser = argparse.ArgumentParser(description="Differential gate: build/zanc.exe vs build/zanc2.exe")
-    exe = ".exe" if os.name == "nt" else ""
-    parser.add_argument("--zanc", "--zanc0", dest="zanc0", default=str(repo_root / "build" / f"zanc{exe}"))
-    parser.add_argument("--zanc2", default=str(repo_root / "build" / f"zanc2{exe}"))
+    suffix = ".exe" if sys.platform == "win32" else ""
+    parser = argparse.ArgumentParser(description="Compare Stage0 and the self-hosted Stage2 candidate")
+    parser.add_argument("--zanc", "--zanc0", dest="zanc0", default=repo_root / "build" / f"zanc{suffix}")
+    parser.add_argument("--zanc2", default=repo_root / "build" / f"zanc2_stage2{suffix}")
     parser.add_argument("--runtime-obj", default="")
     parser.add_argument("--work-dir", default=str(repo_root / "_scratch" / "p0c2_diff_gate"))
     parser.add_argument("--opt", default="-O2")
@@ -326,7 +327,7 @@ def main() -> int:
     if work_dir.exists():
         shutil.rmtree(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
-    ensure_runtime_obj(repo_root, zanc0, rt_obj)
+    ensure_runtime_obj(repo_root, zanc2, rt_obj)
 
     if args.tests.strip():
         test_names = [t.strip() for t in args.tests.split(",") if t.strip()]
@@ -339,8 +340,8 @@ def main() -> int:
         if not p.is_absolute():
             p = conf_dir / name
         if not p.is_file():
-            print(f"WARNING: conformance test not found, skipping: {p}", file=sys.stderr)
-            continue
+            print(f"ERROR: conformance test not found: {p}", file=sys.stderr)
+            return 2
         test_paths.append(p)
 
     results: List[CaseResult] = []
@@ -405,7 +406,7 @@ def main() -> int:
         report_path.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
         print(f"report: {report_path}")
 
-    return 0 if not failed and len(passed) > 0 else 1
+    return 0 if passed and len(passed) == len(test_names) else 1
 
 
 if __name__ == "__main__":

@@ -86,7 +86,7 @@ description: Zan 游戏开发规范——Gui 美术风格一致性、帧循环�
   状态，回调可替换第三棵树；generation/原链接检查防外层覆盖重入结果。
   `scene_router_input_test` 已验证根替换保留与释放、Cancel/失焦重入、真实 HTML
   输入、OnEnter/OnExit/Stop 重入、无树场景与关闭 weak 寿命，并通过 strict golden/leak/guard。
-  这些定向回归不代表游戏实窗、模板全量或 IDE 验收完成。
+  这些定向回归不代表游戏实窗或模板全量验收完成。
 - 逐段计时用**环境变量开关的 prof 走廊**（如 `XXX_PROF=1`）：启动后定时
   自动触发一次玩家操作（自动发射/自动点击），从那一帧起连打 N 帧分段
   账单到 stdout。复现"首次操作卡"这类问题全靠它，人手点永远复现不齐。

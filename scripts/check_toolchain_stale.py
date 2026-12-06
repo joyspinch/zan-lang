@@ -75,6 +75,10 @@ EMBED = ["src/embed_c/zan_embed_api.c", "src/common_c/host_oom.h"]
 INFLATE = ["src/embed_c/zan_inflate.c", "src/common_c/miniz_tinfl.c",
            "src/common_c/miniz.h"]
 ANDROID_NDK = []  # NDK-derived: no repo source drives it; never "stale" by src
+ANDROID_ACTIVITY_BUILD = ["scripts/build_android_activity.sh"]
+ANDROID_ACTIVITY_ENTRY = ANDROID_ACTIVITY_BUILD + [
+    "toolchain/android/zan_activity_entry.c", "toolchain/android/zan_activity_host.h",
+]
 OHOS_NDK = []     # same for the OHOS SDK sysroot subset (libc.a, crt*, builtins)
 ZIG_BUNDLED = []  # zig/wasi/musl sysroot subsets + external prebuilts: no repo source
 # (path, sources, group). The groups exist so CI can hold the part it can
@@ -230,8 +234,14 @@ ARTIFACTS = [
     ("toolchain/android-x64/zan_inflate.o", INFLATE, "runtime"),
     ("toolchain/android-arm64/zan_embed_api.o", EMBED, "runtime"),
     ("toolchain/android-arm64/zan_inflate.o", INFLATE, "runtime"),
-    # app-glue object + dynamic crt + the NDK stub/link .so set: NDK-derived.
-    ("toolchain/android-x64/android_native_app_glue.o", ANDROID_NDK, "manual"),
+    # NativeActivity glue, its weak entry archive, and the NDK dynamic link subset.
+    ("toolchain/android-x64/android_native_app_glue.o", ANDROID_ACTIVITY_BUILD + [
+        "toolchain/android-x64/android_native_app_glue.c",
+        "toolchain/android-x64/android_native_app_glue.h",
+    ], "manual"),
+    ("toolchain/android-x64/libzan_android_activity_entry.a", ANDROID_ACTIVITY_ENTRY + [
+        "toolchain/android-x64/android_native_app_glue.h",
+    ], "manual"),
     ("toolchain/android-x64/crtbegin_dynamic.o", ANDROID_NDK, "manual"),
     ("toolchain/android-x64/libc.so", ANDROID_NDK, "manual"),
     ("toolchain/android-x64/libdl.so", ANDROID_NDK, "manual"),
@@ -240,7 +250,13 @@ ARTIFACTS = [
     ("toolchain/android-x64/libEGL.so", ANDROID_NDK, "manual"),
     ("toolchain/android-x64/libGLESv2.so", ANDROID_NDK, "manual"),
     ("toolchain/android-x64/libaaudio.so", ANDROID_NDK, "manual"),
-    ("toolchain/android-arm64/android_native_app_glue.o", ANDROID_NDK, "manual"),
+    ("toolchain/android-arm64/android_native_app_glue.o", ANDROID_ACTIVITY_BUILD + [
+        "toolchain/android-arm64/android_native_app_glue.c",
+        "toolchain/android-arm64/android_native_app_glue.h",
+    ], "manual"),
+    ("toolchain/android-arm64/libzan_android_activity_entry.a", ANDROID_ACTIVITY_ENTRY + [
+        "toolchain/android-arm64/android_native_app_glue.h",
+    ], "manual"),
     ("toolchain/android-arm64/crtbegin_dynamic.o", ANDROID_NDK, "manual"),
     ("toolchain/android-arm64/libc.so", ANDROID_NDK, "manual"),
     ("toolchain/android-arm64/libdl.so", ANDROID_NDK, "manual"),

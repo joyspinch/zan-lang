@@ -19,8 +19,7 @@
 
 | 方式 | 操作 | 适合 |
 | --- | --- | --- |
-| IDE 一键 | ZanIDE 助手面板 →「为当前项目启用 AI 接入」 | 已打开项目 |
-| 命令行 | `tools\zan-mcp.exe --init-agent D:\path\to\project`（加 `--force` 覆盖已有） | 脚本/无 IDE |
+| 命令行 | `tools\zan-mcp.exe --init-agent D:\path\to\project`（加 `--force` 覆盖已有） | 命令行或脚本 |
 | AI 自举 | 上面都不在？AGENTS.md 里写了：让 AI 自己跑 `<zan-mcp> --init-agent .`，重开项目即自动连上 | 没人配置、只有 AI 在场 |
 | 不用 MCP | 让 AI 直接读根目录 `llms.txt`（一页索引）和 `AI_ONBOARDING.md`，用 `toolchain\zanc.exe` 编译验证 | 任何客户端，随时可用 |
 
@@ -81,11 +80,11 @@ AGENTS.md            AI 在 Zan 项目里必须守的规矩（短，先读它）
 
 | 文件 | 内容 | 谁在用 |
 | --- | --- | --- |
-| `symbols.json` | 标准库全量符号索引（名字/签名/文件：行/摘要） | `zan_api_search`、IDE 助手面板、`zanc --api` |
+| `symbols.json` | 标准库全量符号索引（名字/签名/文件：行/摘要） | `zan_api_search`、`zanc --api` |
 | `gallery.json` | 金标示例目录 | `zan_example` |
-| `packages-catalog.json` | 官方扩展包元数据索引（命名空间反查与生态清单） | `pkg_search`、`pkg_install`、IDE 助手 |
-| `examples-catalog.json` | 示例与模板特征索引（代码模式参考） | 示例发现工具、IDE 助手 |
-| `controls.json` | 控件 PropSpec 目录与设计器规格 | `zan_control_schema`、IDE 设计器 |
+| `packages-catalog.json` | 官方扩展包元数据索引（命名空间反查与生态清单） | `pkg_search`、`pkg_install` |
+| `examples-catalog.json` | 示例与模板特征索引（代码模式参考） | 示例发现工具 |
+| `controls.json` | 控件 PropSpec 目录与设计器规格 | `zan_control_schema`、GUI designer |
 
 ## 6. 常见问题
 
@@ -105,4 +104,4 @@ AGENTS.md            AI 在 Zan 项目里必须守的规矩（短，先读它）
 - **多人/CI 共用一个服务器？** 见 `MCP_HOSTING.md`：一个 HTTP 实例服务
   多项目，`--frozen-tools` 保持工具目录稳定，令牌走 `ZAN_MCP_TOKEN`。
 - **这个 SDK 目录本身能当工作区吗？** 不能。项目建在别处，SDK 只提供
-  IDE、编译器和知识库。
+  编译器、开发工具和知识库。

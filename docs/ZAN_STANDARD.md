@@ -114,7 +114,7 @@ AI 生成代码中最常见的注入类漏洞在语言层消失。
 
 - 运行时退出时报告仍可达对象，精确到分配点与类型（如 `Widget/Button.zan:134:29
   [List<PropSpec>]`）。
-- `weak` 字段打破循环；`tests/leakprobe/` 有一次性泄漏探针。
+- `weak` 字段打破循环；`tests/leak/` 有泄漏回归测试。
 - 退出泄漏数未作为测试门禁。
 
 ### 3.2 目标设计
@@ -167,13 +167,13 @@ S11 + S12 预计覆盖 GUI 场景绝大部分泄漏来源（父子节点、事�
 
 ### 5.1 当前实现
 
-- 窗体以 HTML 标记编写（如 `src/ide_zan/src/IdeForm.html`），运行时解析。
+- 窗体可从 HTML 标记在运行时构建，例如 [GUI 工作台模板的窗体](../templates/gui/gui-workbench/src/App.html)。
 - 控件属性经 `PropSpec` 描述，按字符串键读写
   （`packages/Zan.Gui/src/Gui/Core/PropSpec.zan`）。
 - UI 自动化经 `UiDriver` 读取 `ZAN_UI_SCRIPT` 指定的文本命令脚本
   （`packages/Zan.Gui.Testing/src/Gui/Testing/UiDriver.zan`）。
-- 已有主题配色/字体/帧预算等预算类测试（`tests/run_theme_color_budget.cmake`、
-  `tests/run_frame_budget.cmake` 等）。
+- 已有主题配色/字体等预算类测试（`tests/run_theme_color_budget.cmake`、
+  `tests/run_theme_font_budget.cmake` 等）。
 - `docs/GUI_REFACTOR.md` 已在推进类型化与唯一事实来源，本节与之方向一致，作为其后续。
 
 问题：名字写错、绑定写错、布局溢出，都只能在运行时甚至肉眼发现。
@@ -189,7 +189,7 @@ S11 + S12 预计覆盖 GUI 场景绝大部分泄漏来源（父子节点、事�
 - 元素 id → 类型化字段；未知控件名/属性名 → 编译错误。
 - `{Binding Name}` 在编译期对照模型类型检查。
 - 用户写的 HTML 与现在一致；**AI 得到的是编译错误，而不是一个空白窗口**。
-- 与 GUI_REFACTOR 保留的「元数据驱动按名路径」兼容：设计器仍可按名操作，但编译期
+- 与 GUI_REFACTOR 保留的「元数据驱动按名路径」兼容：HTML 标记仍可按名操作，但编译期
   已验证名字存在。
 
 **S21 语义树为唯一事实来源。**（已落地：启用了 UiDriver 的程序——模板默认启用——在
@@ -203,7 +203,7 @@ zan run app.zan --ui-dump json   # 输出当前窗口语义树快照
 无障碍、UI 测试、AI agent 共用同一棵树。**AI 读文本即可理解界面，无需截图。**
 
 **S22 `zan ui check` 布局不变量。**（已落地：`Gui.Testing.UiCheck` + `zan-check` 的 ui 步，
-见 docs/ZANC_CLI.md §1.8；对比度暂未检查；`templates/gui` 按 IDE 方式脚手架后全部过检，钉 full 档 `template_ui_check`） 无头运行，自动遍历项目所有窗体：
+见 [CLI 检查报告](ZANC_CLI.md#18-一条命令的检查报告zan-checks5)；对比度暂未检查；full 档 `template_ui_check` 从 `templates/gui` 生成示例工程并运行布局检查）无头运行，自动遍历项目所有窗体：
 
 - 文字截断、可交互控件重叠、超出窗口、点击区域过小、对比度不足；
 - 100% / 150% / 200% DPI 各跑一遍；
@@ -309,4 +309,4 @@ AI 协作是第一受益者。
 用数据回答「为什么不直接用 C# NativeAOT」：同一程序（JSON 服务 + GUI 小应用 +
 一个模板游戏）对比启动时间、常驻内存、P99 延迟、产物体积、帧时间抖动。
 预期优势在**产物体积**与**尾延迟**（ARC 无 GC 暂停），基于现有
-`tests/run_size_budget.cmake`、`tests/run_frame_budget.cmake` 扩展为对比基准。
+`tests/run_size_budget.cmake` 及性能基准套件扩展为对比基准。

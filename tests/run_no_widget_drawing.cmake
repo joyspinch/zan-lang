@@ -45,7 +45,7 @@ foreach(_f ${_sources})
 endforeach()
 
 if(_offences)
-  message("A GUI example, template, or ZanIDE draws widget internals itself.")
+  message("A GUI example or template draws widget internals itself.")
   message("Move the drawing into the component (packages/Zan.Gui/src/Gui/...) and let the")
   message("consumer only instantiate it, configure it and feed it data:")
   foreach(_o ${_offences})

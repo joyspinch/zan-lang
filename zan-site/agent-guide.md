@@ -29,17 +29,17 @@ These files provide retrievable context; publishing them does not automatically 
 | GUI | HTML/CSS is a supported GUI markup subset projected into Zan controls. It is not a complete browser DOM/CSS engine. |
 | License | The root toolchain uses ZCSL with a runtime/output exception. Package metadata declares individual licenses; do not describe the whole language as MIT. |
 
-## Get the IDE and packages
+## Get the SDK and packages
 
-The official distribution repository is https://github.com/joyspinch/zanlang. It contains the packaged Windows SDK, including `ZanIDE.exe`, compiler, DLLs and standard library. Its documented download path is GitHub's **Code → Download ZIP**; extract the whole archive and open `ZanIDE.exe`. Keep `toolchain/`, `stdlib/` and the bundled DLLs together. Ordinary use does not require installing LLVM / clang separately or building the compiler.
+The official distribution repository is https://github.com/joyspinch/zanlang. It contains the packaged Windows SDK, including the compiler, DLLs and standard library. Its documented download path is GitHub's **Code → Download ZIP**; extract the whole archive and run `toolchain/zanc.exe --version` from a terminal. Keep `toolchain/`, `stdlib/` and the bundled DLLs together. Ordinary use does not require installing LLVM / clang separately or building the compiler.
 
-Read https://github.com/joyspinch/zanlang/blob/main/AI_README.md and the repository's current README before setup. Check its current files and download instructions; do not assume a Releases asset exists or invent filenames. Runtime/sysroot directories for other targets do not establish the availability of native IDE downloads for those systems. Additional packages and platform downloads depend on what the distribution repository actually provides.
+Read https://github.com/joyspinch/zanlang/blob/main/AI_README.md and the repository's current README before setup. Check its current files and download instructions; do not assume a Releases asset exists or invent filenames. Runtime/sysroot directories for other targets do not establish the availability of native SDK downloads for those systems. Additional packages and platform downloads depend on what the distribution repository actually provides.
 
 For a beginner, inspect their operating system and existing tools, then guide one setup step at a time in plain language. Prefer the packaged SDK and its documentation; the user does not need to browse the language's source repository or build the compiler. If the available SDK does not match the user's system, explain what is missing before proceeding.
 
 ## Find the actual environment
 
-Ask the project environment for the SDK and project paths. Do not assume the example paths below exist. A Windows SDK root contains `ZanIDE.exe`, `toolchain/zanc.exe`, `tools/zan-mcp.exe`, `stdlib/`, `knowledge/`, and onboarding documentation. Create applications outside the SDK directory.
+Ask the project environment for the SDK and project paths. Do not assume the example paths below exist. A Windows SDK root contains `toolchain/zanc.exe`, `tools/zan-mcp.exe`, `stdlib/`, `knowledge/`, and onboarding documentation. Create applications outside the SDK directory.
 
 Read the project's `AGENTS.md` and applicable `.agents/skills/`. SDK guidance is in `AI_README.md`, `llms.txt`, and `docs/AI_ONBOARDING.md`.
 
@@ -65,7 +65,7 @@ This command does not create application source, compile the project, or install
 5. Run the affected program and verify the requested behavior. Compiler success is not a runtime test. For a GUI, inspect the actual window and interaction.
 6. Report changed files, commands executed, observed results, and remaining limitations. Never report an unexecuted check as passing.
 
-MCP entry detection only covers common paths such as `src/main.zan` and `src/App.zan`; IDE-created GUI entries can be renamed. Check the project's actual files. Reference/impact queries can return text candidates and do not substitute for compiler semantic analysis.
+MCP entry detection only covers common paths such as `src/main.zan` and `src/App.zan`; GUI entry filenames can differ. Check the project's actual files. Reference/impact queries can return text candidates and do not substitute for compiler semantic analysis.
 
 ## If MCP is unavailable
 
@@ -88,7 +88,7 @@ Add `--publish` for a release build. Native dependencies must match the target. 
 
 ## Official entry points
 
-- IDE / SDK and package distribution: https://github.com/joyspinch/zanlang
+- SDK and package distribution: https://github.com/joyspinch/zanlang
 - Online AI onboarding: https://github.com/joyspinch/zanlang/blob/main/AI_README.md
 - Feedback: https://github.com/joyspinch/zanlang/issues
 - AI onboarding: the installed SDK's `AI_README.md`, `llms.txt`, and `docs/AI_ONBOARDING.md`.

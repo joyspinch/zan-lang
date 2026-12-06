@@ -1,0 +1,128 @@
+# Prepare SDK tools, inventory the payload, or stage it after the release gate.
+param(
+    [Parameter(Mandatory = $true)]
+    [ValidateSet('Prepare', 'Plan', 'Stage')][string]$Action,
+    [string]$Build,
+    [string]$OutDir
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'sdk_stage.ps1')
+if (-not $Build) { $Build = Join-Path $root 'build' }
+if (-not $OutDir) { $OutDir = Join-Path $root 'dist/win-x64' }
+$dist = Assert-SdkStagePath $OutDir $root @((Join-Path $root 'dist'), (Join-Path $root '_scratch'))
+$buildDir = (Resolve-Path -LiteralPath $Build).Path
+if ($buildDir -eq $dist -or $buildDir.StartsWith($dist + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'SDK output must not contain the build directory'
+}
+
+$work = Join-Path $buildDir 'test-out'
+$knowledge = Join-Path $buildDir 'knowledge'
+$knowledgeFiles = @('symbols.json', 'gallery.json', 'packages-catalog.json', 'examples-catalog.json')
+$mcp = Join-Path $buildDir 'zan-mcp.exe'
+if ($Action -eq 'Prepare') {
+    $compiler = Join-Path $buildDir 'zanc.exe'
+    Assert-SdkFile $compiler
+    foreach ($name in $knowledgeFiles) {
+        $out = Join-Path $knowledge $name
+        if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Force }
+    }
+    & (Join-Path $PSScriptRoot 'gen_knowledge.ps1') -Zanc $compiler `
+        -Stdlib (Join-Path $root 'stdlib') -OutDir $knowledge
+    foreach ($name in $knowledgeFiles) { Assert-SdkFile (Join-Path $knowledge $name) }
+
+    $sources = @(Get-ChildItem -LiteralPath (Join-Path $root 'tools/mcp_server') -Filter '*.zan' -File |
+        Sort-Object Name | Select-Object -ExpandProperty FullName)
+    $sources += @('gallery/GalleryIndex.zan', 'gallery/GalleryResult.zan',
+                 'semantic_index/SemanticIndex.zan', 'semantic_index/IndexedField.zan') | ForEach-Object {
+        Join-Path $root "tools/shared/$_"
+    }
+    $arguments = $sources + @('--auto-stdlib', '--stdlib-path', (Join-Path $root 'stdlib'), '--publish', '-o', $mcp)
+    New-Item -ItemType Directory -Path $work -Force | Out-Null
+    $log = Join-Path $work 'prepare-zan-mcp.log'
+    if (Test-Path -LiteralPath $mcp) { Remove-Item -LiteralPath $mcp -Force }
+    $process = Start-Process -FilePath $compiler -WorkingDirectory $root -Wait -PassThru -NoNewWindow `
+        -ArgumentList @($arguments | ForEach-Object { '"' + $_ + '"' }) `
+        -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+    if ($process.ExitCode -ne 0) { throw "SDK MCP build failed ($($process.ExitCode)). See $log.err" }
+    Assert-SdkFile $mcp
+    return
+}
+
+$manifest = Join-Path $PSScriptRoot 'sdk_stage_manifest.py'
+$toolchain = Join-Path $dist 'toolchain'
+$plan = Join-Path $work 'sdk-stage-plan.json'
+$stageToolchain = Join-Path $PSScriptRoot 'stage_dev_toolchain.ps1'
+if ($Action -eq 'Plan') {
+    $toolInputs = Join-Path $work 'sdk-toolchain-inputs.json'
+    & $stageToolchain -Build $buildDir -Dest $toolchain -IncludeDebugger -IncludeSelfhost `
+        -PreflightOnly -InputList $toolInputs
+    $copies = [Collections.Generic.List[object]]::new()
+    function Add-SdkCopy([string]$Source, [string]$Destination, [switch]$Tree, [switch]$SourceOnly) {
+        $kind = if ($Tree) { 'Container' } else { 'Leaf' }
+        if (-not (Test-Path -LiteralPath $Source -PathType $kind)) { throw "Required SDK input missing: $Source" }
+        $copies.Add(@{ source = $Source; destination = $Destination; tree = [bool]$Tree; source_only = [bool]$SourceOnly })
+    }
+    foreach ($tree in @('stdlib', 'packages')) { Add-SdkCopy (Join-Path $root $tree) $tree -Tree }
+    foreach ($tree in @('examples', 'templates', 'tools')) { Add-SdkCopy (Join-Path $root $tree) $tree -Tree -SourceOnly }
+    Add-SdkCopy (Join-Path $root 'VERSION') 'VERSION'
+    $compilerList = Join-Path $PSScriptRoot 'compiler_sources.txt'
+    Add-SdkCopy $compilerList 'bootstrap/compiler_sources.txt'
+    foreach ($line in Get-Content -LiteralPath $compilerList) {
+        $entry = $line.Trim()
+        if ($entry -and -not $entry.StartsWith('#')) {
+            Add-SdkCopy (Join-Path $root "src/$entry.zan") "bootstrap/$entry.zan"
+        }
+    }
+    Add-SdkCopy $mcp 'tools/zan-mcp.exe'
+    foreach ($name in $knowledgeFiles) { Add-SdkCopy (Join-Path $knowledge $name) "knowledge/$name" }
+    Add-SdkCopy (Join-Path $root 'tools/mcp_server/gallery.json') 'knowledge/gallery.seed.json'
+    Add-SdkCopy (Join-Path $root 'assets/zan.ico') 'assets/zan.ico'
+    $aiPack = Join-Path $root 'tools/ai_pack'
+    foreach ($name in @('AGENTS.md', 'mcp.json', 'cursor.mcp.json', 'vscode.mcp.json', 'README.md')) {
+        Add-SdkCopy (Join-Path $aiPack $name) "ai/$name"
+    }
+    Add-SdkCopy (Join-Path $aiPack 'skills') 'ai/skills' -Tree -SourceOnly
+    Add-SdkCopy (Join-Path $aiPack 'docs/AI_README.md') 'AI_README.md'
+    foreach ($name in @('AI_ONBOARDING.md', 'ai-assist.md', 'MCP_HOSTING.md', 'AI_DEV_INFRASTRUCTURE.md')) {
+        Add-SdkCopy (Join-Path $aiPack "docs/$name") "docs/$name"
+    }
+    $toolPlan = @(Get-Content -LiteralPath $toolInputs -Raw | ConvertFrom-Json)
+    ConvertTo-Json -InputObject @{ repo = $root; toolchain = $toolPlan; copies = $copies.ToArray() } -Depth 8 |
+        Set-Content -LiteralPath $plan -Encoding UTF8
+    & python -I -B $manifest gallery-plan --plan $plan
+    if ($LASTEXITCODE -ne 0) { throw 'SDK gallery payload validation failed' }
+    return
+}
+
+$identityArgs = @('--repo', $root, '--build', $buildDir, '--plan', $plan, '--ticket', (Join-Path $work 'sdk-stage-preflight.json'))
+& python -I -B $manifest preflight @identityArgs
+if ($LASTEXITCODE -ne 0) { throw 'SDK preflight failed' }
+if (Test-Path -LiteralPath $dist) { Remove-Item -LiteralPath $dist -Recurse -Force }
+& python -I -B $manifest copy-sources --plan $plan --sdk $dist
+if ($LASTEXITCODE -ne 0) { throw 'SDK source copy failed' }
+& $stageToolchain -Build $buildDir -Dest $toolchain -IncludeDebugger -IncludeSelfhost
+
+@'
+Zan SDK for Windows x64
+=======================
+
+  toolchain\zanc.exe          Zan compiler with its linker and runtime files
+  toolchain\zan-lsp.exe       Language server for editors
+  toolchain\zan-dap.exe       Debug adapter with bundled GDB
+  toolchain\zanfmt.exe        Formatter
+  stdlib, packages            Standard library and official packages
+  templates, examples         Project templates and sample code
+  bootstrap                  Self-hosted compiler sources
+  tools\zan-mcp.exe           MCP server for external AI clients
+
+Build a program with toolchain\zanc.exe hello.zan --auto-stdlib -o hello.exe.
+Set up MCP in a project with tools\zan-mcp.exe --init-agent <project-path>.
+'@ | Set-Content -LiteralPath (Join-Path $dist 'README.txt') -Encoding UTF8
+& (Join-Path $PSScriptRoot 'gen_ai_index.ps1') -Dist $dist
+Assert-SdkFile (Join-Path $dist 'llms.txt')
+& python -I -B $manifest seal @identityArgs --sdk $dist
+if ($LASTEXITCODE -ne 0) { throw 'SDK manifest seal failed' }
+& python -I -B $manifest verify --sdk $dist
+if ($LASTEXITCODE -ne 0) { throw 'SDK inventory verification failed' }

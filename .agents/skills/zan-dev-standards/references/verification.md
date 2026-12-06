@@ -345,8 +345,7 @@
 - **Windows 全局独占资源（剪贴板）必须退避重试，不能一次失败就返回**。争用是
   瞬时的（复制/粘贴、剪贴板管理器、输入法取词），一次"写-读"往返要开关剪贴板
   十几次，撞上一次整条就红——用户看到的是"复制偶尔没反应"，测试看到的是"用例
-  偶发红"。另外它的独占是**按窗口句柄**判的：持有者挂真实窗口（资源管理器/
-  IDE 都是）时别人的 `OpenClipboard(NULL)` 会被拒，两边都传 NULL 则互不排斥
+  偶发红"。另外它的独占是**按窗口句柄**判的：持有者挂真实窗口（例如资源管理器）时别人的 `OpenClipboard(NULL)` 会被拒，两边都传 NULL 则互不排斥
   ——所以"造争用"来验证重试时，持有方必须挂真实窗口句柄，否则根本撞不上。
 - **红灯先定归属：僵尸基准（源码改了、基准没同步）不是这次改动造成的**。判定
   办法是比对**用例源码**与**基准 .out** 的最后改动时间——基准比源码旧，就是
@@ -492,5 +491,5 @@
 - 工具链/链接/口径/阈值:[verify-toolchain.md](verify-toolchain.md)
 - GUI/游戏验证:[verify-gui.md](verify-gui.md)
 - 流式/算法/协议/格式:[verify-streaming-algo.md](verify-streaming-algo.md)
-- 编辑器/IDE 验证:[verify-editor.md](verify-editor.md)
+- 编辑器与 LSP 验证:[verify-editor.md](verify-editor.md)
 

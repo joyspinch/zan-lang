@@ -23,7 +23,7 @@ if [[ ! "$ver" =~ ^[0-9A-Za-z][0-9A-Za-z.+-]*$ ||
     echo "package_bundle: invalid version or platform: $ver $os $arch" >&2
     exit 1
 fi
-name="zan-ide-${ver}-${os}-${arch}"
+name="zan-sdk-${ver}-${os}-${arch}"
 umask 022
 mkdir -p out
 staging="$(mktemp -d out/.bundle.XXXXXXXX)"
@@ -113,8 +113,6 @@ This bundle ships the Zan compiler and CLIs as an SDK:
 Build and run a program with the host C toolchain (cc on PATH):
   /path/to/${name}/toolchain/zanc hello.zan -o hello --auto-stdlib
   ./hello
-
-The graphical IDE (ZanIDE) ships on Windows.
 EOF
 
 archive="${name}.tar.gz"

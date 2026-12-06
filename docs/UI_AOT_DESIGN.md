@@ -10,9 +10,7 @@
 获得编译期诊断。
 
 **非目标**：
-- 不删运行期 HTML 解析器。设计器往返（`DesignerHtml` 编解码共享 `WDoc`）、
-  `Html.Load(string)` 动态装载、`data-for` 模板行克隆（`Html.Clone`）都依赖
-  运行期通道（管线地图 §1/§2/§7）。
+- 保留运行期 HTML 解析器，供 `Html.Load` 动态装载和 `data-for` 模板行克隆（`Html.Clone`）使用。
 - 不删运行期 CSS 级联匹配器。`:hover/:active` 缓动混合、`@media` 运行期求值、
   live/组合器选择器（dependency==2 禁缓存）要求样式表运行期仍可匹配（§3）。
 - 不新增包 C 钩子（B-ID222/223 裁定）。生成器挂载走 B-ID223 契约。
@@ -30,8 +28,8 @@ Zan.Gui 本就双范式：HTML 建树与代码建树共享同一 Control 树与�
 
 | 通道 | 输入 | 何时解析 | 消费方 |
 |---|---|---|---|
-| AOT（新，默认） | `src/X.html` + CSS | 编译期（生成物烘进 exe） | `X : Form`/`ChildWindow` 的文档装配 |
-| 运行期（保留） | 任意字符串/散盘 | 运行期 | `Html.Load`、设计器、动态页、金标参考 |
+| AOT（新，默认） | 同名 HTML 文档与 CSS | 编译期（生成物烘进 exe） | `X : Form`/`ChildWindow` 的文档装配 |
+| 运行期（保留） | 任意字符串/散盘 | 运行期 | `Html.Load`、动态页、金标参考 |
 
 `Form.Show` 的 `assembleDoc` 装配序不变；唯一变化是文档来源从
 `FindDoc+Html.Parse` 换成"若存在 AOT 生成物则直接调用，否则回落运行期解析"
@@ -111,9 +109,8 @@ StyleBox 缓存命中免 Clone）。AOT 管的是"每次装载/换页"的一次�
 
 | 风险 | 对应 |
 |---|---|
-| 生成器漏 Build 循环长尾语义（slot/设计半件/data-x/stop.enter 修饰符） | P2 金标 = 双通道布局树逐字节一致 + Build 属性形态清单驱动生成器验收（管线地图 §2 表逐行过） |
+| 生成器漏 Build 循环长尾语义（slot/data-x/stop.enter 修饰符） | P2 金标 = 双通道布局树逐字节一致 + Build 属性形态清单驱动生成器验收（管线地图 §2 表逐行过） |
 | 接线诊断从运行期前移编译期，测试基线变动 | 行为变更有意为之；docapp 离屏测试改走编译期诊断 + AOT 产物，旧 fail-fast 用例改写 |
 | `Html.Load(string)` 语义争议 | 定死：字符串装载保留完整解析（动态页合法语义），只有 Form/ChildWindow 同名文档走 AOT |
-| 设计器往返漂移 | 设计器继续消费运行期 `WDoc` 通道（非目标里已锁），生成器不做设计器格式 |
 | 开发回路退化（改 HTML 要重编译） | 回落阀：开发态可在 zan.proj 关 AOT（`aot=off`）走运行期解析，热迭代不劣化；发布态强制 AOT |
 | 生成物体积失控 | §2 形态写死 + P2 ④ 尺寸门禁 |

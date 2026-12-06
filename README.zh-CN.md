@@ -15,7 +15,7 @@ Zan 是一门面向现代系统级、桌面客户端与实时应用开发的强�
 - **ARC 确定性内存管理**：自动引用计数，对象生命周期结束即刻析构，彻底告别 GC 停顿（Zero GC Pauses），保证低延迟与稳定帧率。
 - **高性能值语义**：结构体分配在栈上，配合写时复制（Copy-on-Write）集合，兼顾安全与吞吐性能。
 - **极简原生 FFI**：支持直接通过 `DllImport` 调用系统底层 API 与 C 语言原生动态库。
-- **自宿主轻量级 IDE (ZanIDE)**：完全使用 Zan 语言编写的轻量 IDE，深度集成可视化界面设计器、LSP（代码补全/诊断）与 DAP（交互式调试）。
+- **语言开发工具**：提供语言服务器 `zan-lsp`（代码补全/诊断）与调试适配器 `zan-dap`，可接入支持相应协议的编辑器。
 - **源码级标准库 (Stdlib)**：标准库以纯 `.zan` 源码形式组织，按需即时拉入编译，零冗余分发。
 
 ---
@@ -110,11 +110,10 @@ src/
 ├── runtime/           # 运行时系统 (C11: ARC 引用计数、异步反应堆、调度器、GUI 渲染驱动)
 ├── lsp/               # Language Server (zan-lsp) 及 IntelliSense 引擎
 ├── dap/               # Debug Adapter (zan-dap) 及调试器引擎
-├── ide_zan/           # ZanIDE 自宿主集成开发环境 (纯 Zan 语言自研实现)
 ├── common/            # 公共 C 工具库 (JSON、RPC 协议通信等)
 └── selfhost/          # 自宿主编译器源码 (.zan)
 stdlib/                # 标准库 (.zan 源码及多平台原生驱动束)
-templates/             # 预置工程向导模板 (控制台、GUI、游戏、服务端、类库等)
+templates/             # 预置工程模板 (控制台、GUI、游戏、服务端、类库等)
 examples/              # 官方精选可运行示例程序
 tests/                 # 完备的自动化测试套件 (语言一致性、ABI、运行时、GUI、LSP、DAP)
 docs/                  # 语言规范、架构设计与操作文档

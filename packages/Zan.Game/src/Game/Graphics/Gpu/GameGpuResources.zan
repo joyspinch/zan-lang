@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Gui.Graphics.Gl;
 
 namespace Game.Graphics.Gpu;
 
@@ -45,6 +46,8 @@ internal static class GameGpuResources {
     public static uint PostVao;
     public static int PostW;
     public static int PostH;
+    public const uint BoneTextureUnit = 6u;
+    private static uint bonePaletteTexture;
     public static uint InstanceVbo;
 
     private static List<GpuMesh> meshes;
@@ -242,6 +245,7 @@ internal static class GameGpuResources {
             if (shadowProg != null && shadowProg.Program != 0u) { gl.DeleteProgram(shadowProg.Program); }
             if (shadowInstProg != null && shadowInstProg.Program != 0u) { gl.DeleteProgram(shadowInstProg.Program); }
             if (shadowSkinProg != null && shadowSkinProg.Program != 0u) { gl.DeleteProgram(shadowSkinProg.Program); }
+            if (bonePaletteTexture != 0u) { GlBridge.DeleteOne(gl.DeleteTextures, bonePaletteTexture); }
             if (InstanceVbo != 0u) { GlBridge.DeleteOne(gl.DeleteBuffers, InstanceVbo); }
         }
         DropShadow(deleteGl);
@@ -269,6 +273,8 @@ internal static class GameGpuResources {
         GameGpuState.TexCacheGen = GameGpuState.TexCacheGen + 1u;
         GameGpuState.TexCacheNext = 0;
         GameGpuState.WhiteTex = 0u;
+        bonePaletteTexture = 0u;
+        GameGpuState.BonePaletteDirty = true;
         InstanceVbo = 0u;
         InstanceRingCursor = 0;
         GameGpuState.BatchSurface = -1;
@@ -496,25 +502,58 @@ internal static class GameGpuResources {
         return p;
     }
 
+    // GLES 和顶点 uniform 预算不足的桌面 GL 用纹理保留完整骨骼数。
+    public static bool UsesBonePalette(GlApi gl) {
+        return GlBridge.IsGlesVersion(gl) || GameGpuState.ResolveSkinBoneLimit(gl) < GameGpuState.MaxBones;
+    }
+
+    public static bool BindBonePalette(GlApi gl) {
+        gl.ActiveTexture(GlBridge.TEXTURE0 + BoneTextureUnit);
+        bool create = bonePaletteTexture == 0u;
+        if (create) {
+            bonePaletteTexture = GlBridge.GenOne(gl.GenTextures);
+            if (bonePaletteTexture == 0u) { return false; }
+        }
+        gl.BindTexture(GlBridge.TEXTURE_2D, bonePaletteTexture);
+        if (create) {
+            gl.TexParameteri(GlBridge.TEXTURE_2D, GlBridge.TEXTURE_MIN_FILTER, (int)GlBridge.NEAREST);
+            gl.TexParameteri(GlBridge.TEXTURE_2D, GlBridge.TEXTURE_MAG_FILTER, (int)GlBridge.NEAREST);
+            gl.TexImage2D(GlBridge.TEXTURE_2D, 0, (int)GlBridge.RGBA32F, 4, GameGpuState.MaxBones,
+                0, GlBridge.RGBA, GlBridge.FLOAT, GameGpuState.FloatBuf + GameGpuState.OffBones);
+            if (gl.GetError() != 0u) {
+                GlBridge.DeleteOne(gl.DeleteTextures, bonePaletteTexture);
+                bonePaletteTexture = 0u;
+                return false;
+            }
+        } else if (GameGpuState.BonePaletteDirty) {
+            GuiGlBindings.TexSubImage2D(GlBridge.TEXTURE_2D, 0, 0, 0, 4, GameGpuState.MaxBones,
+                GlBridge.RGBA, GlBridge.FLOAT, GameGpuState.FloatBuf + GameGpuState.OffBones);
+            if (gl.GetError() != 0u) { return false; }
+        }
+        GameGpuState.BonePaletteDirty = false;
+        return true;
+    }
+
     public static GpuProgram GetSkinProgram() {
         EnsureResInit();
         if (skinProg != null && skinProg.Program != 0u) { return skinProg; }
         GlApi gl = GameGpuState.Gl;
         string head = GameGpuShaders.GlslHeader(gl);
         string fsHead = GameGpuShaders.GlslFsHeader(gl);
-        uint program = GlBridge.GpuProgram(head + GameGpuShaders.VsSkinned(GameGpuState.ResolveSkinBoneLimit(gl)), fsHead + GameGpuShaders.FsPlain());
+        bool palette = UsesBonePalette(gl);
+        uint program = GlBridge.GpuProgram(head + GameGpuShaders.VsSkinned(palette), fsHead + GameGpuShaders.FsPlain());
         if (program == 0u) { return null; }
         GpuProgram p = new GpuProgram();
         p.Program = program;
         int pos = GlBridge.AttribLoc(gl, program, "a_pos");
         int normal = GlBridge.AttribLoc(gl, program, "a_normal");
         int uv = GlBridge.AttribLoc(gl, program, "a_uv");
+        p.UBones = GlBridge.UniformLoc(gl, program, "uBones");
+        if (p.UBones < 0 && !palette) { p.UBones = GlBridge.UniformLoc(gl, program, "uBones[0]"); }
         int joints = GlBridge.AttribLoc(gl, program, "a_joints");
         int weights = GlBridge.AttribLoc(gl, program, "a_weights");
         p.UMvp = GlBridge.UniformLoc(gl, program, "uMVP");
         p.UModel = GlBridge.UniformLoc(gl, program, "uModel");
-        p.UBones = GlBridge.UniformLoc(gl, program, "uBones[0]");
-        if (p.UBones < 0) { p.UBones = GlBridge.UniformLoc(gl, program, "uBones"); }
         p.UTex = GlBridge.UniformLoc(gl, program, "uTex");
         p.UColor = GlBridge.UniformLoc(gl, program, "uColor");
         p.ULightDir = GlBridge.UniformLoc(gl, program, "uLightDir[0]");
@@ -523,8 +562,8 @@ internal static class GameGpuResources {
         p.UAmbient = GlBridge.UniformLoc(gl, program, "uAmbient");
         QueryFullLitUniforms(gl, p, program);
         bool ok = pos == LocPos && normal == LocNormal && uv == LocUv
-            && joints == LocJoints && weights == LocWeights
-            && p.UMvp >= 0 && p.UBones >= 0 && p.UTex >= 0 && p.UColor >= 0
+            && joints == LocJoints && weights == LocWeights && p.UBones >= 0
+            && p.UMvp >= 0 && p.UTex >= 0 && p.UColor >= 0
             && p.ULightDir >= 0 && p.ULightColor >= 0 && p.ULightCount >= 0 && p.UAmbient >= 0
             && gl.GetError() == 0u;
         if (!ok) {
@@ -582,19 +621,20 @@ internal static class GameGpuResources {
         if (shadowSkinProg != null && shadowSkinProg.Program != 0u) { return shadowSkinProg; }
         GlApi gl = GameGpuState.Gl;
         string head = GameGpuShaders.GlslHeader(gl);
-        uint program = GlBridge.GpuProgram(head + GameGpuShaders.VsShadowSkinned(GameGpuState.ResolveSkinBoneLimit(gl)), head + GameGpuShaders.FsShadow());
+        bool palette = UsesBonePalette(gl);
+        uint program = GlBridge.GpuProgram(head + GameGpuShaders.VsShadowSkinned(palette), head + GameGpuShaders.FsShadow());
         if (program == 0u) { return null; }
         GpuShadowProgram p = new GpuShadowProgram();
         p.Program = program;
         int pos = GlBridge.AttribLoc(gl, program, "a_pos");
+        p.UBones = GlBridge.UniformLoc(gl, program, "uBones");
+        if (p.UBones < 0 && !palette) { p.UBones = GlBridge.UniformLoc(gl, program, "uBones[0]"); }
         int joints = GlBridge.AttribLoc(gl, program, "a_joints");
         int weights = GlBridge.AttribLoc(gl, program, "a_weights");
         p.ULightVp = GlBridge.UniformLoc(gl, program, "uLightVP");
         p.UModel = GlBridge.UniformLoc(gl, program, "uModel");
-        p.UBones = GlBridge.UniformLoc(gl, program, "uBones[0]");
-        if (p.UBones < 0) { p.UBones = GlBridge.UniformLoc(gl, program, "uBones"); }
-        if (pos != LocPos || joints != LocJoints || weights != LocWeights
-            || p.ULightVp < 0 || p.UModel < 0 || p.UBones < 0 || gl.GetError() != 0u) {
+        if (pos != LocPos || joints != LocJoints || weights != LocWeights || p.UBones < 0
+            || p.ULightVp < 0 || p.UModel < 0 || gl.GetError() != 0u) {
             gl.DeleteProgram(program);
             return null;
         }
@@ -1006,6 +1046,8 @@ internal static class GameGpuResources {
         gl.TexParameteri(GlBridge.TEXTURE_2D, GlBridge.TEXTURE_WRAP_S, Texture3DQuality > 0 ? (int)REPEAT : (int)CLAMP_EDGE);
         gl.TexParameteri(GlBridge.TEXTURE_2D, GlBridge.TEXTURE_WRAP_T, Texture3DQuality > 0 ? (int)REPEAT : (int)CLAMP_EDGE);
         Prepare3DTexture(tex, view);
+        // Rebind the completed mip chain for sampling on GLES.
+        if (gles) { BindTexUnit(gl, 0, 0u); }
         DiagTexCount = DiagTexCount + 1L;
         DiagTexBytes = DiagTexBytes + (long)w * (long)h * 4L * 4L / 3L;
         return tex;
@@ -1095,6 +1137,7 @@ internal static class GameGpuResources {
             GameGpuState.CurProg = prog.Program;
         }
         if (!prog.TexUnitsBound) {
+            if (prog.UBones >= 0 && UsesBonePalette(gl)) { gl.Uniform1i(prog.UBones, (int)BoneTextureUnit); }
             if (prog.UTex >= 0) { gl.Uniform1i(prog.UTex, 0); }
             if (prog.UShadowMap >= 0) { gl.Uniform1i(prog.UShadowMap, 1); }
             if (prog.UNormalMap >= 0) { gl.Uniform1i(prog.UNormalMap, 2); }

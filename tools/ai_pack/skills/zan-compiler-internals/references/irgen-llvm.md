@@ -146,7 +146,7 @@
   或把 `Convert.ToString` 声明进 stdlib（见 TASKS.md A443 / A444）。
 - **配套事实**：这类内建特判是**编译器自造的接口**——`stdlib/System/Convert.zan`
   里没有声明 `ToString`，`src/compiler/builtin_api.c` 的 `members_convert` 里
-  也没有（IDE 符号索引 `zanc --emit-symbols` 因此补全不出 `Convert.ToString`）。
+  也没有（补全符号索引 `zanc --emit-symbols` 因此补全不出 `Convert.ToString`）。
   公开面该住在 stdlib，别住在编译器里。
 ## 9. 内建数值 / 文本特判同样必须先判静态类型——`sitofp` 与 `atoi` 一样会咬人
 
@@ -275,7 +275,7 @@
   bare getter owned/receiver AST 与上述三个方法的 own/drop 已经 probe 验证；
   `arc_implicit_property_receiver` 严格 golden 比较及 `--check-leaks --arc-guard`
   均通过，原 16 个残留已消失。InputNumber lifecycle 的 11 项严格 golden
-  及同组合检查亦通过；这些是 probe 结果，正式 CTest 与 IDE 验证结果仍待。
+  及同组合检查亦通过；正式 CTest 验证仍待。
   无 `-g` 时两个分配点可能共用 site 编号，不能仅凭 site/行号归因；须用
   allocation/release trace 或 `-g` 确认实际来源。本次 trace 确认 Bundle 正常，
   旧 line 75 归因来自共用 site，泄漏实际为临时集合 receiver 漏释放。
@@ -301,7 +301,7 @@
   `case_reflect_members`、`case_reflect_object_getter_ownership` 均 exit 0；冻结收据
   `build/test-out/gui-publish-reflect-formal-20261113T203716Z/result.json`，
   compiler SHA-256 `b781046c6e21abf2be53207c4c2e2b2b56a6be27656bbb7c65f4c0aa3d0c75e7`，
-  `success=true`、`changedInputs=[]`。原生 IDE 验收仍需另记，不能由这些用例外推。
+  `success=true`、`changedInputs=[]`。
 - **反射元数据与构造调用能力分开记账**：字段/JSON 动态读取所需的 `refl_used`
   不能因裁剪构造器删除；构造调用需求从实际发射的活 `CreateInstance` 记录，死方法
   不开启需求，未知 TypeInfo 流保守保留。构造器 body root、类/List thunk 和合成站点
@@ -327,11 +327,10 @@
   及 `_reflect` 同时验证活依赖与 metadata-only/死循环负例；普通 IR 可保留诊断体的
   字符串和零初始化存储，但不得出现对应的 `__zan_sinit_`。publish 的全 IR 负项不能放宽。
 - **闭包查询复用图，不逐个 use 重新扫描 LLVM users（2026-11-18 采样实证）**：
-  旧 IDE 编译 CPU 超过 1000 秒，三次取样两次命中旧 `sinit_reaches_root`、一次命中
+  大型 GUI 应用编译 CPU 超过 1000 秒，三次取样两次命中旧 `sinit_reaches_root`、一次命中
   `LLVMGetBasicBlockParent`，确认重复反向扫描瓶颈。每轮只建一次函数索引和邻接表，
   公共根闭包算一次后按函数索引查询；最终排序每个初始化器只做一次 BFS，复用映射。
-  IR 新增后下一轮重建，不能跨轮沿用过期闭包。修后定向 probe 不再卡在该扫描；
-  这不证明完整 IDE 编译或端到端性能已验收。
+  IR 新增后下一轮重建，不能跨轮沿用过期闭包。修后定向 probe 不再卡在该扫描。
 - **反射名字解码必须保留 managed string 的常量 GEP 偏移（2026-11-18 IR 实证）**：
   真实 Invoke 名字为 `getelementptr ([25 x i8], ptr @literal, i64 0, i64 16)`，
   前 16 字节是托管头。只递归 operand0 会把头和负载整体与八字节方法名比较，误判
@@ -355,7 +354,7 @@
   `reflect_fields.c` 不能按原始 `MOD_PUBLIC` 位删除字段记录；Zan 省略修饰符默认
   public，而且既有 `reflect_members` 也要求显式 private 字段可由反射读取。
   保留静态成员/遮蔽排除，删除发布专用可见性过滤；不能给业务 DTO 补 public
-  掩盖编译器差异。IDE 编辑器探针实际执行却输出 `{}`，是 FieldCount 为零，
+  掩盖编译器差异。编辑器探针实际执行却输出 `{}`，是 FieldCount 为零，
   不是 UiDriver 未注册；保留分配 site meta 也不能代替保留字段记录。
   `publish_reflect_object_metadata` 已覆盖两类公开字段、private 字段与嵌套 JSON；
   调试/发布对照 `gui-reflect-visibility-20261113T214511Z` 均精确输出、空 stderr。
@@ -376,8 +375,7 @@
   正式 `case_null_receiver_literal_identity` exit 0；冻结收据
   `build/test-out/gui-publish-reflect-formal-20261113T204138Z/result.json`，
   compiler SHA-256 `56a16f3380c1eb4ee7f18daa29f58588fadae77c7866026baea4ee1cb9afc931`，
-  `success=true`、`changedInputs=[]`。此结论只覆盖最小诊断身份回归及该正式用例，
-  不代表原生 IDE 整体验收通过。
+  `success=true`、`changedInputs=[]`。此结论只覆盖最小诊断身份回归及该正式用例。
 - **反射 getter 转移已有 +1，字段读取才补 retain**（2026-11-13 正式验证）：
   `GetFieldObject` / `GetFieldString` 的 getter thunk 已转移 getter 返回的 owned
   引用，反射属性分支不得再 retain；直接字段加载是 borrowed，仍须 retain 后返回。
@@ -664,14 +662,14 @@ failed await 与消费式 Task<T>.Result 共用 EmitAwaitCheckExc：先检查 fr
 - delegate invoke 的实参也走 emit_arg_typed；callee throw 与 later-argument throw 必须在求值后立即登记同一 owner。
 - 编译器 1ce04ee... 构建通过；三模式 fixed 全过：build/test-out/conditional-owner-20261113T133228.258195Z。
 - 正式四项 official+strict 均通过：conditional_delegate_argument_owner、delegate_argument_exception_owner、async_delegate_argument_owner、delegate_callee_exception_owner。
-- 正式收据：build/test-out/gui-refactor-old-targeted-20261113-213312-101310/result.json；native IDE/App 完整关闭复验尚待，不外推为整机零泄漏。
+- 正式收据：build/test-out/gui-refactor-old-targeted-20261113-213312-101310/result.json。
 
 ### 分片全局定义复用模块文本，避免逐值 LLVM 打印（2026-11-13 实证）
 
 - 分片组装慢先用 `ZAN_SHARD_TRACE=1` 区分 bodies/globals/declares/types，不能把全局打印耗时归到闭包递归。大模块上逐全局调用 `LLVMPrintValueToString` 的重复打印器初始化代价可远大于实际输出。
 - 在链接属性调整后的模块文本单次索引中，另建全局记录切片表，按需读取完整记录，复用现有函数切片机制；支持跨块长行和 LLVM `\XX` 转义名，缺失/读取失败显式报错，保留 comdat/alias 拒绝和部分索引清理。不要改成跨分片跳过依赖收集。
 - 同为 14 分片：`build/test-out/gui-shard-timing-20261113T221956Z` 首片 bodies=4s、globals=67s；`gui-shard-timing-20261113T222443Z` 全部 14 片的组装阶段均在 4s 时间戳内完成。该对照只证明记录的分片组装阶段提速。
-- 正式 `conformance_shard_deep_refl` 收据 `build/test-out/gui-shard-formal-20261113T222542Z/result.json`：pass=true、changedInputs=[]，compiler SHA-256 `b60f8582d6e7a2de62067a4879c1b248447223a53ad0b7d75302b7b6750f8357`。不据此宣称完整 IDE 构建提速、运行时性能或新 IDE 原生验收通过。
+- 正式 `conformance_shard_deep_refl` 收据 `build/test-out/gui-shard-formal-20261113T222542Z/result.json`：pass=true、changedInputs=[]，compiler SHA-256 `b60f8582d6e7a2de62067a4879c1b248447223a53ad0b7d75302b7b6750f8357`。
 
 ### 函数异常清理按活跃拥有者分组，不能累积所有局部（2026-11-15 实证）
 
@@ -680,7 +678,7 @@ failed await 与消费式 Task<T>.Result 共用 EmitAwaitCheckExc：先检查 fr
 - 活跃局部必须来自实际发码上下文，并连同函数身份保存/恢复。forward goto 在 label 补发 finally 时使用 source_locals 副本，固定函数入口表会漏清；lambda 切换也不能借用旧 current_locals。反例必须由 callee 真抛出，显式 throw 的主动清理会掩盖问题。
 - async 词法 alias 通过 frame_owner 清真实帧 owner，清槽后再 release；try 异常边和正常离域分别验证。boxed cell 退场后，循环重入须建立新 cell，并从当前 owner 重取 payload/cell；逃逸闭包保留旧 cell，不能只清 payload。统一 finalize 下沉须处理两根 uses、PHI 前驱、函数身份、初始化发布顺序与剩余 use 诊断。
 - switch 表达式推断结果时须临时带入 pattern 变量类型并恢复 locals，含 NULL scope；否则类型缺失回退 int 会截断指针。表达式标为 owned 时，隐藏结果槽也须登记所有权，arm 借值 retain、拥有值转交，正常 load 后清槽，异常走既有 ledger，不能只修类型而留下双释放。
-- `eh-active-cleanup-20261115/tests-final.log` 精确十项全部通过（4.66s），含 `exception_active_cleanup_variants` 与 `selfhost_local_exception_owner`；47项 raw 输入前后稳定，compiler `172d034a…`。最新版最大探针 Work PHI incoming 从12417降至194，普通/泛型三对象严格逆序释放。覆盖 goto、初始化抛出、循环、借用参数、闭包逃逸及再次挂起；这些证据不代替完整 Gallery/IDE 发布、实窗或帧预算验收。
+- `eh-active-cleanup-20261115/tests-final.log` 精确十项全部通过（4.66s），含 `exception_active_cleanup_variants` 与 `selfhost_local_exception_owner`；47项 raw 输入前后稳定，compiler `172d034a…`。最新版最大探针 Work PHI incoming 从12417降至194，普通/泛型三对象严格逆序释放。覆盖 goto、初始化抛出、循环、借用参数、闭包逃逸及再次挂起；这些证据不代替应用发布、实窗或帧预算验收。
 
 ### 方法组目标传播与递归委托值表示（2026-11-15 定向验证）
 

@@ -52,7 +52,7 @@ export const aiSteps = {
 
 export const guides = Object.fromEntries(documents.map(item => [item.id, { ...item, nav: item.title, href: documentHref(item.id) }]));
 export const searchItems = [
-  { title: '真实项目示例与模板', description: '控件画廊、图表、数据库示例与 ZanIDE 项目模板。', keywords: '示例 模板 gallery example', kind: 'SECTION', section: 'examples', icon: 'code' },
+  { title: '真实项目示例与模板', description: '控件画廊、图表、数据库示例与 Zan 项目模板。', keywords: '示例 模板 gallery example', kind: 'SECTION', section: 'examples', icon: 'code' },
   { title: '采用前常见问题', description: 'C# 与 .NET 兼容边界、商用许可、原生依赖、平台支持和问题反馈。', keywords: 'FAQ 商用 授权 分发 依赖 反馈', kind: 'SECTION', section: 'faq', icon: 'book' },
   ...documents.map(item => ({ title: item.title, description: item.description, keywords: item.keywords, kind: 'GUIDE', guide: item.id, icon: item.icon })),
   ...packages.map(item => ({ title: item.name, description: item.description, keywords: `${item.title} ${item.namespaces.join(' ')}`, kind: 'PACKAGE', package: item.name, icon: item.icon })),

@@ -73,7 +73,6 @@ hub.Shutdown();                            // 退出前收尾
 - stdlib 内 `System.Web`（WebApp/HttpContext 监控与错误落盘）、
   `System.Scripting` 已随 `Zan.Scripting` 包迁出（Lua 宿主用 Log）
 - `examples/input/service_task_demo.zan`、conformance `win_serviceprocess_smoke.zan`
-- ZanIDE（编辑器内派生工具进程）
 
 ## 不在包内
 

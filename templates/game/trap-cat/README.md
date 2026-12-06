@@ -61,9 +61,9 @@
 `~/.local/share`）；设 `ZAN_GAME_DATA_DIR` 可改根目录。不写工作目录。UI 自动化脚本
 （`ZAN_UI_SCRIPT`）在未指定 `ZAN_GAME_DATA_DIR` 时使用内存档案，回归不会改写玩家纪录。
 
-在 ZanIDE 的“新建项目 → 游戏 → 围住神经猫”中创建项目后运行。项目配置不固定操作系统目标。
+使用本模板的源码与资源进行构建，项目配置不固定操作系统目标。
 
-生成项目中的命令行构建：
+项目根目录中的命令行构建：
 
 ```powershell
 New-Item -ItemType Directory -Force build | Out-Null

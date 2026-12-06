@@ -40,7 +40,7 @@
 
 ## 0001–0999 语法/词法段（本段全部位于 C 前端）
 
-### 词法（src/compiler/lexer.c）
+### 词法（src/compiler_c/lexer.c）
 
 | 号  | 级 | 消息 |
 |-----|----|------|
@@ -76,7 +76,7 @@
 | W0030 | W | unterminated #if/#ifdef (missing #endif) |
 | E0031 | E | unexpected character '%c' (0x%02x) |
 
-### 语法（src/compiler/parser.c）
+### 语法（src/compiler_c/parser.c）
 
 | 号  | 级 | 消息 |
 |-----|----|------|
@@ -113,7 +113,7 @@
 
 表中 `%s`/`%d` 等为文案里的格式占位符，非文档转义。
 
-### 名字/绑定（src/compiler/binder.c + nsresolve.c，段 1000–1999）
+### 名字/绑定（src/compiler_c/binder.c + nsresolve.c，段 1000–1999）
 
 | 号  | 级 | 消息 |
 |-----|----|------|
@@ -138,7 +138,7 @@
 | E1018 | E | enum member '%.*s' initializer must be an integer constant expression |
 | E1019 | E | ambiguous type '%.*s'; qualify it with its namespace |
 
-### 类型/约束（src/compiler/checker.c + definite.c + irgen_builtins.c + irgen_expr_core.c，段 2000–2999）
+### 类型/约束（src/compiler_c/checker.c + definite.c + irgen_builtins.c + irgen_expr_core.c，段 2000–2999）
 
 | 号  | 级 | 消息 |
 |-----|----|------|
@@ -370,12 +370,12 @@
 | E3100 | E | generic instantiation did not reach a fixed point within %d iterations; the type graph may be recursively dependent or too large. Also the [NoAlloc] contract (Stage0 and zanc2 `NoAllocChecker`): "%s is not allowed in a [NoAlloc] method" (`new` class/array, string concatenation/interpolation, escaping lambda), "[NoAlloc] method cannot call Console.%s" / "non-[NoAlloc] method '%s'" / "allocating stdlib method '%s'", and overrides/implementations of [NoAlloc] methods that drop [NoAlloc] |
 | E3101 | E | out of memory recording obfuscated string literals (%d recorded) |
 | E3102 | E | entry point 'Main' cannot be declared in a generic class -- move it to a non-generic type (C# parity) |
-| E3103 | E | expression tree lambda: …（树 lambda 不可译形状 fail-closed——decimal 字面、不支持的运算符/方法、lambda 参数自身引用、外层变量捕获、非 `x.F` 直接成员访问、LIKE 实参非常量等；见 src/compiler/irgen_expr_lambda.c。树 lambda = 显式 `(ExprNode x) => …` / `(Expr&lt;T&gt; x) => …` 单参表达式体，在 irgen emit_lambda_typed 降级为 ExprNode 构造树，静默降级会把 ORM 谓词变成全表扫） |
+| E3103 | E | expression tree lambda: …（树 lambda 不可译形状 fail-closed——decimal 字面、不支持的运算符/方法、lambda 参数自身引用、外层变量捕获、非 `x.F` 直接成员访问、LIKE 实参非常量等；见 src/compiler_c/irgen_expr_lambda.c。树 lambda = 显式 `(ExprNode x) => …` / `(Expr&lt;T&gt; x) => …` 单参表达式体，在 irgen emit_lambda_typed 降级为 ExprNode 构造树，静默降级会把 ORM 谓词变成全表扫） |
 | E3104 | E | cannot convert a lambda to async delegate '%.*s': a lambda is not a coroutine; assign an async method group instead（B-ID163①：lambda 非协程（体内 await 即 E3032），旧实现静默通过、调用侧按协程帧步进发射、结果槽永远留默认值——string 形即静默空串。收口点 emit_lambda_typed，lambda→delegate 全部转换面汇聚于此；方法组路径的孪生检查是 E3047。selfhost 孪生见 TASKS B-ID168） |
 | E3105 | E | Binding.target is non-owning and cannot reference an owned temporary; keep the target in an owning local or field（显式 target 与自动 Binding 共用借用 ABI；赋值不 retain，也不释放旧借用，owner 必须活过 Get/Set；该 object 槽不提供 tracked weak 自动置 null） |
 | E3106 | E | argument %d of '%.*s' must be passed with 'ref'/'out' (or mismatched 'in' modifier) |
 
-### 互操作/运行时契约（src/compiler/irgen_abi.c + irgen_expr_core.c + checker.c，段 4000–4999）
+### 互操作/运行时契约（src/compiler_c/irgen_abi.c + irgen_expr_core.c + checker.c，段 4000–4999）
 
 | 号  | 级 | 消息 |
 |-----|----|------|

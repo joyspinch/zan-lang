@@ -15,7 +15,24 @@ namespace Gui.Platform.Linux;
 public partial class LinuxPlatform {
     private static void PushEvent(int kind, int x, int y, int button, int keycode, int mods, nint hwnd) {
         LinuxPlatform.EnsureState();
-        LinuxPlatform.eventQueue.Add(new LinuxEventEntry(kind, x, y, button, keycode, mods, 0, LinuxPlatform.HandleOf(hwnd)));
+        nint handle = LinuxPlatform.HandleOf(hwnd);
+        int n = LinuxPlatform.eventQueue.Count;
+        if (kind == 1 && n > 0) {
+            LinuxEventEntry last = LinuxPlatform.eventQueue[n - 1];
+            if (last.Kind == 1 && last.Hwnd == handle) {
+                LinuxPlatform.eventQueue[n - 1] = new LinuxEventEntry(kind, x, y, button, keycode, mods, 0, handle);
+                return;
+            }
+        }
+        if (kind == 13 && n > 0) {
+            LinuxEventEntry last = LinuxPlatform.eventQueue[n - 1];
+            if (last.Kind == 13 && last.Hwnd == handle && last.Mods == mods) {
+                LinuxPlatform.eventQueue[n - 1] = new LinuxEventEntry(kind, x, y, button, last.KeyCode + keycode, mods, 0, handle);
+                return;
+            }
+        }
+        if (kind == 1 && n >= 512) { return; }
+        LinuxPlatform.eventQueue.Add(new LinuxEventEntry(kind, x, y, button, keycode, mods, 0, handle));
     }
 
     private static void PumpX11() {
@@ -176,28 +193,37 @@ public partial class LinuxPlatform {
         }
     }
 
-    private static int PopEvent() {
+    private static void ClearCurrentEvent() {
+        LinuxPlatform.currentEvent = new LinuxEventEntry(0, 0, 0, 0, 0, 0, 0, (nint)0);
+    }
+
+    private static bool PopEvent() {
         LinuxPlatform.EnsureState();
-        if (LinuxPlatform.eventQueue.Count == 0) { return 0; }
+        if (LinuxPlatform.eventQueue.Count == 0) { return false; }
         LinuxPlatform.currentEvent = LinuxPlatform.eventQueue[0];
         LinuxPlatform.eventQueue.RemoveAt(0);
         LinuxPlatform.eventSeq = LinuxPlatform.eventSeq + 1L;
-        return 1;
+        return true;
     }
 
-    private static void DrainWakePipe() {
-        if (LinuxPlatform.wakeReadFd < 0) { return; }
+    private static bool DrainWakePipe() {
+        if (LinuxPlatform.wakeReadFd < 0) { return false; }
         nint b = LinuxPlatform.wakeDrainBuf;
-        if (b == (nint)0) { return; }
-        while (LinuxX11Native.PosixRead(LinuxPlatform.wakeReadFd, b, 64L) > 0L) { }
+        if (b == (nint)0) { return false; }
+        bool woke = false;
+        while (LinuxX11Native.PosixRead(LinuxPlatform.wakeReadFd, b, 64L) > 0L) { woke = true; }
+        return woke;
     }
 
     public int WaitEvent() { return this.WaitEventTimeout(-1); }
 
+    // 跨平台事件泵契约：0 = 拿到事件或被 Wake 唤醒，1 = 无事件/超时，-1 = 退出。
     public int WaitEventTimeout(int ms) {
         LinuxPlatform.EnsureState();
+        LinuxPlatform.ClearCurrentEvent();
         LinuxPlatform.PumpX11();
-        if (LinuxPlatform.PopEvent() != 0) { return 1; }
+        if (LinuxPlatform.PopEvent()) { return 0; }
+        if (LinuxPlatform.DrainWakePipe()) { return 0; }
         // 已武装的帧时钟截止比调用方给的超时更早：按它醒来（TakeDisplayFrame 到点放行）。
         int frameMs = LinuxPlatform.FrameWaitMs();
         if (frameMs >= 0 && (ms < 0 || frameMs < ms)) { ms = frameMs; }
@@ -225,15 +251,18 @@ public partial class LinuxPlatform {
                 Thread.Sleep(ms);
             }
         }
-        LinuxPlatform.DrainWakePipe();
+        bool woke = LinuxPlatform.DrainWakePipe();
         LinuxPlatform.PumpX11();
-        return LinuxPlatform.PopEvent();
+        if (LinuxPlatform.PopEvent()) { return 0; }
+        return woke ? 0 : 1;
     }
 
     public int PollEvent() {
         LinuxPlatform.EnsureState();
+        LinuxPlatform.ClearCurrentEvent();
         LinuxPlatform.PumpX11();
-        return LinuxPlatform.PopEvent();
+        if (LinuxPlatform.PopEvent()) { return 0; }
+        return LinuxPlatform.DrainWakePipe() ? 0 : 1;
     }
 
     public void Wake() {

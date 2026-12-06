@@ -59,7 +59,7 @@
 - `src/PinView.zan`、`src/PinHud.zan`：素材绘制、标准组件 HUD、动效、舞台坐标与点击几何；HUD 在共享测量前配置当前区域。
 - `src/main.zan`、`src/Scenes/`：程序入口、菜单、选关、游戏和结算场景，以及鼠标与键盘输入。
 - `assets/`：背景、机关、三种针球和标题图片。
-- `template.manifest`、`zan.proj`：IDE 模板发现与工程入口，无固定平台。
+- `template.manifest`、`zan.proj`：模板清单与工程入口，无固定平台。
 
 ## 编译运行
 
@@ -76,7 +76,7 @@ build/pin-circle/PinCircle.exe
 
 入口 `main.zan` 排在首位，随后 `src` 目录递归纳入 `PinWorld`、`PinView`、Entities、Scenes 和 HUD 的全部源码，已列入口不会重复纳入。`--package-project .` 使用当前主仓的 `packages/`。`--embed 磁盘路径=内嵌前缀` 把模板素材放到程序内的 `assets/`，运行时不需要另找模板目录。生成的原生驱动文件应与程序保持在同一目录。
 
-IDE 新建项目会复制 `assets/`，普通运行从项目资源目录读取；IDE 发布会按工程的单文件设置内嵌或复制资源。新建项目后也可在项目根目录直接编译；以下仍使用当前主仓编译器和包（新建项目是产品功能，不用于复制模板做验证）：
+使用模板时保留 `assets/` 目录，普通运行从项目资源目录读取；发布可显式使用 `--embed` 内嵌资源。以下从项目根目录编译，使用当前主仓编译器和包：
 
 ```powershell
 & D:/project/zan-lang/scripts/build_gate.ps1 -Name build -Script {
@@ -86,7 +86,7 @@ IDE 新建项目会复制 `assets/`，普通运行从项目资源目录读取；
 build/game.exe
 ```
 
-上述 `--subsystem windows` 适用于 Windows。其他平台由新建项目向导或 `--target` 选择。
+上述 `--subsystem windows` 适用于 Windows。其他平台通过 `--target` 选择。
 
 ### Android ARM64
 

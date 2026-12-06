@@ -1,14 +1,10 @@
-# gen_knowledge.ps1 -- generate the built-in assistant's offline knowledge base:
+# gen_knowledge.ps1 -- generate the Zan SDK offline knowledge base:
 #   <OutDir>\symbols.json   RepoMap API index built from the given stdlib
 #   <OutDir>\gallery.json   golden-example catalog (merged from templates/examples)
 #
-# The IDE's assistant (src\ide_zan\AiAgent.zan) reads these next to the IDE
-# (<ExeDir>\knowledge, i.e. BaseDir()+"/knowledge") through its api_search /
-# example tools, so it answers from a generated index instead of grepping the
-# raw stdlib. This is the SAME data the server-side MCP serves, so the built-in
-# assistant and external agents share one source of truth.
+# The SDK knowledge directory backs the MCP zan_api_search and zan_example tools.
 #
-# Usage (called by scripts\build_ide.ps1 and scripts\publish_ide.ps1):
+# Usage:
 #   scripts\gen_knowledge.ps1 -Zanc <zanc.exe> -Stdlib <stdlib> -OutDir <knowledge>
 param(
   [Parameter(Mandatory=$true)][string]$Zanc,
@@ -48,7 +44,7 @@ if (Test-Path $RepomapSrc) {
   & $Zanc $repomapSources --auto-stdlib -o $repomapExe
   if ($LASTEXITCODE -eq 0 -and (Test-Path $repomapExe)) {
     # RepoMap writes <cwd>\.zanmap\symbols.json; scan stdlib and every package's
-    # src/ directory with canonical repo-relative prefixes so MCP/IDE lookup works
+    # src/ directory with canonical repo-relative prefixes so MCP lookup works
     # uniformly across core stdlib and all official Zan.* packages.
     if (Test-Path $WorkDir) { Remove-Item $WorkDir -Recurse -Force -ErrorAction SilentlyContinue }
     New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null

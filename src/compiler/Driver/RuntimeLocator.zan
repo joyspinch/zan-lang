@@ -9,9 +9,9 @@ using Zan.Compiler.Sema;
 namespace Zan.Compiler.Driver;
 
 /// <summary>
-/// Auto-discovers Zan micro-runtime objects/archives (zanc2_zanrt_core, libzantimer,
-/// libzancrash, libzancrypto, and on-demand subsystem objects) plus bundled Windows
-/// ld.lld + MinGW CRT directories across build/, exe-relative, and cross-target layouts.
+/// Auto-discovers or builds on-demand Zan pure-Zan micro-runtime objects/archives
+/// (zanc2_zanrt_core, libzantimer, libzancrash, and subsystem objects) plus minimal
+/// cross-target OS CRT/sysroot stub directories under toolchain/.
 /// </summary>
 public class RuntimeLocator {
     /// <summary>Returns canonical driver RID directory name (e.g. win-x64, linux-x64, macos-arm64).</summary>
@@ -27,7 +27,7 @@ public class RuntimeLocator {
         return "linux-" + arch;
     }
 
-    /// <summary>Returns toolchain/&lt;subdir&gt; layout matching Stage-0 cross-runtime staging.</summary>
+    /// <summary>Returns toolchain/&lt;subdir&gt; layout for cross-target runtime fallback.</summary>
     public static string ToolchainSubdir(TargetSpec target) {
         TargetSpec t = target != null ? target : TargetSpec.Host();
         if (t.IsWasm) { return "wasm32"; }
@@ -36,7 +36,7 @@ public class RuntimeLocator {
         }
         if (t.Os == TargetOs.Linux) {
             if (t.Arch == TargetArch.Arm64) { return "linux-arm64"; }
-            return t.IsMusl ? "linux-musl" : "linux-x64";
+            return "linux-musl";
         }
         if (t.Os == TargetOs.MacOS) {
             return t.Arch == TargetArch.Arm64 ? "macos/arm64" : "macos/x64";
@@ -48,7 +48,28 @@ public class RuntimeLocator {
         if (t.Os == TargetOs.Ohos) {
             return t.Arch == TargetArch.Arm64 ? "ohos-arm64" : "ohos-x64";
         }
-        return "linux-x64";
+        return "linux-musl";
+    }
+
+    /// <summary>Returns the minimal OS sysroot/CRT directory name under toolchain/.</summary>
+    public static string CrossSysrootSubdir(TargetSpec target) {
+        TargetSpec t = target != null ? target : TargetSpec.Host();
+        if (t.IsWasm) { return "wasm32"; }
+        if (t.Os == TargetOs.Windows) {
+            return t.Arch == TargetArch.Arm64 ? "win-arm64/mingw/lib" : "win-x64/mingw/lib";
+        }
+        if (t.Os == TargetOs.Linux) {
+            return t.Arch == TargetArch.Arm64 ? "linux-arm64" : "linux-musl";
+        }
+        if (t.Os == TargetOs.MacOS) { return "macos"; }
+        if (t.Os == TargetOs.IOS) { return "ios"; }
+        if (t.Os == TargetOs.Android) {
+            return t.Arch == TargetArch.Arm64 ? "android-arm64" : "android-x64";
+        }
+        if (t.Os == TargetOs.Ohos) {
+            return t.Arch == TargetArch.Arm64 ? "ohos-arm64" : "ohos-x64";
+        }
+        return "linux-musl";
     }
 
     /// <summary>Returns true when target matches the host OS and CPU architecture.</summary>
@@ -58,36 +79,48 @@ public class RuntimeLocator {
         return target.Os == host.Os && target.Arch == host.Arch;
     }
 
-    /// <summary>
-    /// Locates the core pure-Zan micro-runtime object (zanc2_zanrt_core.obj / zanrt_core.obj).
-    /// Explicit --runtime-obj always wins for 100% backward compatibility.
-    /// </summary>
+    /// <summary>Looks for an existing core runtime without building a cached object.</summary>
     public static string FindCoreRuntimeObj(string explicitPath, TargetSpec target) {
-        if (explicitPath != null && explicitPath.Length > 0) {
-            return explicitPath;
-        }
-
-        string envRt = Environment.GetEnvironmentVariable("ZAN_RUNTIME_OBJ");
-        if (envRt != null && envRt.Length > 0 && File.Exists(envRt)) {
-            return envRt;
-        }
-
+        string overridePath = RuntimeLocator.FindRuntimeObjOverride(explicitPath);
+        if (overridePath.Length > 0) { return overridePath; }
         TargetSpec effTarget = target != null ? target : TargetSpec.Host();
-        if (effTarget.IsWasm) {
+        if (effTarget.IsWasm || !RuntimeLocator.IsHostTarget(effTarget)) {
+            return RuntimeLocator.FindCrossCoreObj(effTarget, false);
+        }
+        return RuntimeLocator.FindHostCoreObj(effTarget);
+    }
+
+    /// <summary>Locates or builds the core pure-Zan micro-runtime object for linking.</summary>
+    public static string FindCoreRuntimeObj(string explicitPath, TargetSpec target, CompileOptions opts) {
+        string overridePath = RuntimeLocator.FindRuntimeObjOverride(explicitPath);
+        if (overridePath.Length > 0) { return overridePath; }
+        TargetSpec effTarget = target != null ? target : TargetSpec.Host();
+        if (RuntimeBuilder.FindExplicitRuntimeSourceRoot().Length > 0) {
+            return RuntimeBuilder.EnsureCoreObj(effTarget, opts);
+        }
+        if (effTarget.IsWasm || !RuntimeLocator.IsHostTarget(effTarget)) {
+            string builtCross = RuntimeBuilder.EnsureCoreObj(effTarget, opts);
+            if (builtCross.Length > 0) { return builtCross; }
             return RuntimeLocator.FindCrossCoreObj(effTarget);
         }
+        string installed = RuntimeLocator.FindHostCoreObj(effTarget);
+        return installed.Length > 0 ? installed : RuntimeBuilder.EnsureCoreObj(effTarget, opts);
+    }
 
-        if (!RuntimeLocator.IsHostTarget(effTarget)) {
-            return RuntimeLocator.FindCrossCoreObj(effTarget);
-        }
+    private static string FindRuntimeObjOverride(string explicitPath) {
+        if (explicitPath != null && explicitPath.Length > 0) { return explicitPath; }
+        string envRt = Environment.GetEnvironmentVariable("ZAN_RUNTIME_OBJ");
+        return envRt != null && envRt.Length > 0 && File.Exists(envRt) ? envRt : "";
+    }
 
-        string ext = effTarget.ObjectExt;
+    private static string FindHostCoreObj(TargetSpec target) {
+        string ext = target.ObjectExt;
         List<string> dirs = RuntimeLocator.CollectHostSearchDirs("");
         string[] names = new string[4];
         names[0] = "zanc2_zanrt_core" + ext;
         names[1] = "zanrt_core" + ext;
-        names[2] = effTarget.IsWindows ? "zanc2_zanrt_core.obj" : "zanc2_zanrt_core.o";
-        names[3] = effTarget.IsWindows ? "zanrt_core.obj" : "zanrt_core.o";
+        names[2] = target.IsWindows ? "zanc2_zanrt_core.obj" : "zanc2_zanrt_core.o";
+        names[3] = target.IsWindows ? "zanrt_core.obj" : "zanrt_core.o";
 
         for (int d = 0; d < dirs.Count; d = d + 1) {
             string dir = dirs[d];
@@ -103,10 +136,8 @@ public class RuntimeLocator {
     }
 
     /// <summary>
-    /// Discovers non-conflicting runtime archives (libzantimer.a, libzancrash.a, libzancrypto.a)
-    /// and on-demand subsystem objects (zanrt_io_mt/zanrt_io, zanrt_sync, zanrt_file, zanrt_decimal,
-    /// zan_inflate, zanrt_co). Opt-in --fast-alloc places zanrt_mem ahead of libzantimer.a so its
-    /// strong zan_mem_slabs/zan_mem_trim definitions cleanly supersede rt_timer_misc's [Weak] fallbacks.
+    /// Discovers or builds on-demand companion pure-Zan runtime objects and archives
+    /// strictly based on MIR extern/async requirements for host and all cross targets.
     /// </summary>
     public static List<string> DiscoverCompanionArtifacts(
         string coreObjPath,
@@ -135,20 +166,20 @@ public class RuntimeLocator {
         }
 
         TargetSpec effTarget = target != null ? target : TargetSpec.Host();
-        if (effTarget.IsWasm) {
-            return found;
-        }
-
         bool isHost = RuntimeLocator.IsHostTarget(effTarget);
-        List<string> searchDirs = isHost
+        bool sourceOnly = RuntimeBuilder.FindExplicitRuntimeSourceRoot().Length > 0;
+        bool preferOnDemand = sourceOnly || !isHost || effTarget.IsWasm;
+        List<string> nativeSearchDirs = isHost
             ? RuntimeLocator.CollectHostSearchDirs(coreObjPath)
             : RuntimeLocator.CollectCrossSearchDirs(effTarget, coreObjPath);
+        List<string> searchDirs = sourceOnly ? new List<string>() : nativeSearchDirs;
 
-        // 1. Scan MIR extern references and async MIR ops to pull only required subsystem objects.
+        // 1. Scan MIR extern references and async MIR ops.
         bool needsIo = false;
         bool needsSync = false;
         bool needsFile = false;
         bool needsDecimal = false;
+        bool needsEmbed = false;
         bool needsInflate = false;
         bool needsCo = false;
         bool needsAsync = false;
@@ -158,10 +189,14 @@ public class RuntimeLocator {
             out needsSync,
             out needsFile,
             out needsDecimal,
+            out needsEmbed,
             out needsInflate,
             out needsCo,
             out needsAsync
         );
+        // EmbedPacker emits zan_embed_has/read/bytes/list_alloc/count directly into the
+        // compiled object whenever --embed or File.ReadEmbedded is used; zan_embed_api
+        // is only needed for explicit zan_embed_register callers.
 
         if (opts != null && opts.RuntimeFromSourceActive) {
             // The pure-Zan runtime was compiled into the program object (--runtime-from-source):
@@ -170,19 +205,39 @@ public class RuntimeLocator {
                 if (needsIo || needsAsync) { extraSysLibs.Add("ws2_32"); extraSysLibs.Add("bcrypt"); }
                 if (needsSync) { extraSysLibs.Add("advapi32"); }
             }
-            RuntimeLocator.TryAddFirstExisting(searchDirs, "libzancrypto.a", seen, found);
+            RuntimeLocator.TryAddFirstExisting(nativeSearchDirs, "libzancrypto.a", seen, found);
             return found;
         }
 
         string ext = effTarget.ObjectExt;
+
+        // WASM/WASI uses single-threaded rt_sync_wasm instead of POSIX/Win32 IO/Sync/Mem.
+        if (effTarget.IsWasm) {
+            if (needsFile) {
+                RuntimeLocator.AddUnitArtifact("file", "zanrt_file" + ext, true, effTarget, opts, searchDirs, seen, found);
+            }
+            if (needsEmbed) {
+                RuntimeLocator.AddUnitArtifact("embed", "zan_embed_api" + ext, true, effTarget, opts, searchDirs, seen, found);
+            }
+            if (needsInflate) {
+                RuntimeLocator.AddUnitArtifact("inflate", "zan_inflate" + ext, true, effTarget, opts, searchDirs, seen, found);
+            }
+            if (needsDecimal) {
+                RuntimeLocator.AddUnitArtifact("decimal", "zanrt_decimal" + ext, true, effTarget, opts, searchDirs, seen, found);
+            }
+            if (needsSync || needsIo || needsAsync || needsCo) {
+                RuntimeLocator.AddUnitArtifact("wasm_sync", "zanrt_wasm" + ext, true, effTarget, opts, searchDirs, seen, found);
+            }
+            RuntimeLocator.AddTimerArchiveArtifact(true, effTarget, opts, searchDirs, seen, found);
+            RuntimeLocator.AddCrashArchiveArtifact(true, effTarget, opts, searchDirs, seen, found);
+            RuntimeLocator.TryAddFirstExisting(nativeSearchDirs, "libzancrypto.a", seen, found);
+            return found;
+        }
+
         if (needsIo || needsAsync) {
-            // Prefer the multi-worker M:N scheduler + IO reactor object (zanrt_io_mt,
-            // compiled with -DZAN_CO_DRIVER) which provides both zan_co_* / __zan_co_frame_*
-            // and zan_sock_* / zan_gate_* without needing separate zanrt_co.
-            int beforeCount = found.Count;
-            RuntimeLocator.TryAddFirstExisting(searchDirs, "zanrt_io_mt" + ext, seen, found);
-            if (found.Count == beforeCount) {
-                RuntimeLocator.TryAddFirstExisting(searchDirs, "zanrt_io" + ext, seen, found);
+            bool hasIoMt = RuntimeLocator.AddUnitArtifact("io_mt", "zanrt_io_mt" + ext, preferOnDemand, effTarget, opts, searchDirs, seen, found);
+            if (!hasIoMt) {
+                RuntimeLocator.AddUnitArtifact("io", "zanrt_io" + ext, preferOnDemand, effTarget, opts, searchDirs, seen, found);
                 needsCo = true;
             } else {
                 needsCo = false;
@@ -193,80 +248,51 @@ public class RuntimeLocator {
             }
         }
         if (needsSync) {
-            RuntimeLocator.TryAddFirstExisting(searchDirs, "zanrt_sync" + ext, seen, found);
+            RuntimeLocator.AddUnitArtifact("sync", "zanrt_sync" + ext, preferOnDemand, effTarget, opts, searchDirs, seen, found);
             if (effTarget.IsWindows) {
                 extraSysLibs.Add("advapi32");
             }
         }
         if (needsFile) {
-            RuntimeLocator.TryAddFirstExisting(searchDirs, "zanrt_file" + ext, seen, found);
+            RuntimeLocator.AddUnitArtifact("file", "zanrt_file" + ext, preferOnDemand, effTarget, opts, searchDirs, seen, found);
         }
         if (needsDecimal) {
-            RuntimeLocator.TryAddFirstExisting(searchDirs, "zanrt_decimal" + ext, seen, found);
+            RuntimeLocator.AddUnitArtifact("decimal", "zanrt_decimal" + ext, preferOnDemand, effTarget, opts, searchDirs, seen, found);
+        }
+        if (needsEmbed) {
+            RuntimeLocator.AddUnitArtifact("embed", "zan_embed_api" + ext, preferOnDemand, effTarget, opts, searchDirs, seen, found);
         }
         if (needsInflate) {
-            RuntimeLocator.TryAddFirstExisting(searchDirs, "zan_inflate" + ext, seen, found);
+            RuntimeLocator.AddUnitArtifact("inflate", "zan_inflate" + ext, preferOnDemand, effTarget, opts, searchDirs, seen, found);
         }
         if (needsCo) {
-            RuntimeLocator.TryAddFirstExisting(searchDirs, "zanrt_co" + ext, seen, found);
-        }
-        if (opts != null && opts.FastAlloc && (!effTarget.IsApple || opts.EmitKind == "exe")) {
-            // Link zanrt_mem ahead of libzantimer.a so strong zan_mem_slabs/zan_mem_trim
-            // cleanly override rt_timer_misc.zan's [Weak] fallback definitions.
-            // Apple ld64 has no --wrap: there the core calls zan_mem_malloc/free/calloc/
-            // realloc directly (CoreCrt.zan) and the same weak/strong pair routes them
-            // (Stage0 route_fast_alloc; executables only, like Stage0).
-            RuntimeLocator.TryAddFirstExisting(searchDirs, "zanrt_mem" + ext, seen, found);
+            RuntimeLocator.AddUnitArtifact("co", "zanrt_co" + ext, preferOnDemand, effTarget, opts, searchDirs, seen, found);
         }
 
-        // 2. Demand-loaded static archives (0 symbol overlaps with zanc2_zanrt_core.obj,
-        //    linker pulls members strictly on demand so unused code adds 0 bytes).
-        if (isHost) {
-            RuntimeLocator.TryAddFirstExisting(searchDirs, "libzantimer.a", seen, found);
-            RuntimeLocator.TryAddFirstExisting(searchDirs, "libzancrash.a", seen, found);
-            RuntimeLocator.TryAddFirstExisting(searchDirs, "libzancrypto.a", seen, found);
-        } else {
-            RuntimeLocator.TryAddFirstExisting(searchDirs, "libzantimer.a", seen, found);
-            if (!RuntimeLocator.ContainsFileNamed(found, "libzantimer.a")) {
-                RuntimeLocator.TryAddFirstExisting(searchDirs, "zanrt_timer" + ext, seen, found);
-            }
-            RuntimeLocator.TryAddFirstExisting(searchDirs, "libzancrash.a", seen, found);
-            if (!RuntimeLocator.ContainsFileNamed(found, "libzancrash.a")) {
-                RuntimeLocator.TryAddFirstExisting(searchDirs, "zanrt_crash" + ext, seen, found);
-            }
-            RuntimeLocator.TryAddFirstExisting(searchDirs, "libzancrypto.a", seen, found);
+        // Fast slab allocator: enabled on host, Linux, and macOS executables; skipped on
+        // Android/OHOS/iOS/cross-Windows where CRT malloc wrapping is not used.
+        if (RuntimeLocator.SupportsFastAllocator(effTarget, opts)) {
+            RuntimeLocator.AddUnitArtifact("mem", "zanrt_mem" + ext, preferOnDemand, effTarget, opts, searchDirs, seen, found);
         }
+
+        // 2. Demand-loaded static archives.
+        RuntimeLocator.AddTimerArchiveArtifact(preferOnDemand, effTarget, opts, searchDirs, seen, found);
+        RuntimeLocator.AddCrashArchiveArtifact(preferOnDemand, effTarget, opts, searchDirs, seen, found);
+        RuntimeLocator.TryAddFirstExisting(nativeSearchDirs, "libzancrypto.a", seen, found);
 
         return found;
     }
 
-    /// <summary>
-    /// Locates the pure-Zan runtime source tree (the directory holding Core/CoreArc.zan) for
-    /// --runtime-from-source: $ZAN_RUNTIME_SRC, then next to the compiler (exeDir/runtime,
-    /// exeDir/../src/runtime, exeDir/../../src/runtime), then ./src/runtime. "" when absent.
-    /// </summary>
+    /// <summary>Reports whether the target supports linking the requested slab allocator.</summary>
+    public static bool SupportsFastAllocator(TargetSpec target, CompileOptions opts) {
+        return opts != null && opts.FastAlloc &&
+            (target.Os == TargetOs.Linux || (target.Os == TargetOs.MacOS && opts.EmitKind == "exe") ||
+                (target.IsWindows && RuntimeLocator.IsHostTarget(target)));
+    }
+
+    /// <summary>Locates the pure-Zan runtime source tree used by --runtime-from-source.</summary>
     public static string FindRuntimeSourceDir() {
-        List<string> cands = new List<string>();
-        string env = Environment.GetEnvironmentVariable("ZAN_RUNTIME_SRC");
-        if (env != null && env.Length > 0) { cands.Add(env); }
-        string procPath = Environment.ProcessPath;
-        if (procPath != null && procPath.Length > 0) {
-            string exeDir = Path.GetDirectoryName(procPath);
-            if (exeDir != null && exeDir.Length > 0) {
-                string ed = exeDir.Replace("\\", "/");
-                cands.Add(ed + "/runtime");
-                cands.Add(ed + "/../src/runtime");
-                cands.Add(ed + "/../../src/runtime");
-            }
-        }
-        cands.Add("src/runtime");
-        for (int i = 0; i < cands.Count; i = i + 1) {
-            string d = RuntimeLocator.TrimTrailingSlash(cands[i].Replace("\\", "/"));
-            if (File.Exists(d + "/Core/CoreArc.zan")) {
-                return Path.GetFullPath(d).Replace("\\", "/");
-            }
-        }
-        return "";
+        return RuntimeBuilder.FindRuntimeSourceRoot();
     }
 
     /// <summary>
@@ -414,7 +440,7 @@ public class RuntimeLocator {
         RuntimeLocator.AddRtSource(rtDir + "/crash/rt_crash_win_guard.zan", sizeNoChecks, "", paths, flags, fileDefines);
         RuntimeLocator.AddRtSource(rtDir + "/crash/rt_crash_posix.zan", sizeNoChecks, "", paths, flags, fileDefines);
 
-        if (opts != null && opts.FastAlloc && (!t.IsApple || opts.EmitKind == "exe" || opts.EmitKind.Length == 0)) {
+        if (RuntimeLocator.SupportsFastAllocator(t, opts)) {
             RuntimeLocator.AddRtSource(rtDir + "/mem/rt_mem_slab.zan", speedNoChecks, "", paths, flags, fileDefines);
             RuntimeLocator.AddRtSource(rtDir + "/mem/rt_mem_alloc.zan", speedNoChecks, "", paths, flags, fileDefines);
         }
@@ -480,6 +506,135 @@ public class RuntimeLocator {
         paths.Add(path);
         flags.Add(flag);
         fileDefines.Add(define);
+    }
+
+    /// <summary>
+    /// Locates the bundled minimal OS CRT / sysroot stub directory for cross-linking
+    /// (toolchain/linux-musl, linux-arm64, macos, ios, android-arm64/x64, ohos-arm64/x64,
+    /// win-x64/arm64/mingw/lib, wasm32).
+    /// </summary>
+    public static string FindCrossToolchainDir(TargetSpec target, string coreObjPath) {
+        TargetSpec eff = target != null ? target : TargetSpec.Host();
+        string sub = RuntimeLocator.CrossSysrootSubdir(eff);
+        List<string> candidates = new List<string>();
+
+        string envTc = Environment.GetEnvironmentVariable("ZAN_TOOLCHAIN_DIR");
+        if (envTc != null && envTc.Length > 0) {
+            string cleanTc = RuntimeLocator.TrimTrailingSlash(envTc.Replace("\\", "/"));
+            candidates.Add(cleanTc + "/" + sub);
+        }
+
+        string procPath = Environment.ProcessPath;
+        if (procPath != null && procPath.Length > 0) {
+            string exeDir = Path.GetDirectoryName(procPath);
+            if (exeDir != null && exeDir.Length > 0) {
+                string ed = RuntimeLocator.TrimTrailingSlash(exeDir.Replace("\\", "/"));
+                candidates.Add(ed + "/" + sub);
+                candidates.Add(ed + "/toolchain/" + sub);
+                candidates.Add(ed + "/../toolchain/" + sub);
+                candidates.Add(ed + "/../../toolchain/" + sub);
+            }
+        }
+
+        if (coreObjPath != null && coreObjPath.Length > 0) {
+            string cd = Path.GetDirectoryName(coreObjPath);
+            if (cd != null && cd.Length > 0) {
+                string cleanCd = RuntimeLocator.TrimTrailingSlash(cd.Replace("\\", "/"));
+                candidates.Add(cleanCd);
+                candidates.Add(cleanCd + "/../toolchain/" + sub);
+            }
+        }
+
+        candidates.Add("toolchain/" + sub);
+        candidates.Add("../toolchain/" + sub);
+        candidates.Add("../../toolchain/" + sub);
+
+        for (int i = 0; i < candidates.Count; i = i + 1) {
+            string dir = candidates[i];
+            if (RuntimeLocator.IsValidCrossToolchainDir(dir, eff)) {
+                return RuntimeLocator.TrimTrailingSlash(Path.GetFullPath(dir).Replace("\\", "/"));
+            }
+        }
+        return "";
+    }
+
+    private static bool IsValidCrossToolchainDir(string dir, TargetSpec target) {
+        if (dir == null || dir.Length == 0 || !Directory.Exists(dir)) { return false; }
+        if (target.IsWasm) {
+            return File.Exists(dir + "/libc.a") && File.Exists(dir + "/crt1.o");
+        }
+        if (target.IsWindows) {
+            return File.Exists(dir + "/crt2.o") && File.Exists(dir + "/libmingw32.a");
+        }
+        if (target.IsApple) {
+            return File.Exists(dir + "/libSystem.tbd") && File.Exists(dir + "/libc++abi.tbd");
+        }
+        if (target.Os == TargetOs.Android) {
+            return File.Exists(dir + "/libc.a") && File.Exists(dir + "/crtbegin_static.o");
+        }
+        if (target.Os == TargetOs.Ohos) {
+            return File.Exists(dir + "/libc.a") && File.Exists(dir + "/crt1.o") && File.Exists(dir + "/clang_rt.crtbegin.o");
+        }
+        return File.Exists(dir + "/libc.a") && File.Exists(dir + "/crt1.o");
+    }
+
+    private static bool AddUnitArtifact(
+        string unitName,
+        string fileName,
+        bool preferOnDemand,
+        TargetSpec target,
+        CompileOptions opts,
+        List<string> searchDirs,
+        HashSet<string> seen,
+        List<string> outPaths
+    ) {
+        if (preferOnDemand && RuntimeLocator.TryAddArtifact(RuntimeBuilder.EnsureUnitObj(unitName, target, opts), seen, outPaths)) {
+            return true;
+        }
+        if (RuntimeLocator.TryAddFirstExisting(searchDirs, fileName, seen, outPaths)) {
+            return true;
+        }
+        return !preferOnDemand && RuntimeLocator.TryAddArtifact(RuntimeBuilder.EnsureUnitObj(unitName, target, opts), seen, outPaths);
+    }
+
+    private static void AddTimerArchiveArtifact(
+        bool preferOnDemand,
+        TargetSpec target,
+        CompileOptions opts,
+        List<string> searchDirs,
+        HashSet<string> seen,
+        List<string> outPaths
+    ) {
+        if (preferOnDemand && RuntimeLocator.TryAddArtifact(RuntimeBuilder.EnsureTimerArchive(target, opts), seen, outPaths)) {
+            return;
+        }
+        if (RuntimeLocator.TryAddFirstExisting(searchDirs, "libzantimer.a", seen, outPaths)) {
+            return;
+        }
+        if (!preferOnDemand && RuntimeLocator.TryAddArtifact(RuntimeBuilder.EnsureTimerArchive(target, opts), seen, outPaths)) {
+            return;
+        }
+        RuntimeLocator.TryAddFirstExisting(searchDirs, "zanrt_timer" + target.ObjectExt, seen, outPaths);
+    }
+
+    private static void AddCrashArchiveArtifact(
+        bool preferOnDemand,
+        TargetSpec target,
+        CompileOptions opts,
+        List<string> searchDirs,
+        HashSet<string> seen,
+        List<string> outPaths
+    ) {
+        if (preferOnDemand && RuntimeLocator.TryAddArtifact(RuntimeBuilder.EnsureCrashArchive(target, opts), seen, outPaths)) {
+            return;
+        }
+        if (RuntimeLocator.TryAddFirstExisting(searchDirs, "libzancrash.a", seen, outPaths)) {
+            return;
+        }
+        if (!preferOnDemand && RuntimeLocator.TryAddArtifact(RuntimeBuilder.EnsureCrashArchive(target, opts), seen, outPaths)) {
+            return;
+        }
+        RuntimeLocator.TryAddFirstExisting(searchDirs, "zanrt_crash" + target.ObjectExt, seen, outPaths);
     }
 
     /// <summary>
@@ -552,8 +707,8 @@ public class RuntimeLocator {
         return "";
     }
 
-    private static string FindCrossCoreObj(TargetSpec target) {
-        List<string> dirs = RuntimeLocator.CollectCrossSearchDirs(target, "");
+    private static string FindCrossCoreObj(TargetSpec target, bool includeCache = true) {
+        List<string> dirs = RuntimeLocator.CollectCrossSearchDirs(target, "", includeCache);
         string ext = target.ObjectExt;
         string[] names = new string[3];
         names[0] = "zanc2_zanrt_core" + ext;
@@ -606,11 +761,18 @@ public class RuntimeLocator {
         return dirs;
     }
 
-    private static List<string> CollectCrossSearchDirs(TargetSpec target, string coreObjPath) {
+    private static List<string> CollectCrossSearchDirs(TargetSpec target, string coreObjPath, bool includeCache = true) {
         List<string> dirs = new List<string>();
         HashSet<string> seen = new HashSet<string>();
         string sub = RuntimeLocator.ToolchainSubdir(target);
         string rid = RuntimeLocator.TargetRid(target);
+        string envTc = Environment.GetEnvironmentVariable("ZAN_TOOLCHAIN_DIR");
+        if (envTc != null && envTc.Length > 0) {
+            RuntimeLocator.AddDirIfExists(RuntimeLocator.TrimTrailingSlash(envTc.Replace("\\", "/")) + "/" + sub, seen, dirs);
+        }
+        if (includeCache) {
+            RuntimeLocator.AddDirIfExists(RuntimeBuilder.ResolveCacheDir(target), seen, dirs);
+        }
 
         if (coreObjPath != null && coreObjPath.Length > 0) {
             RuntimeLocator.AddDirIfExists(Path.GetDirectoryName(coreObjPath), seen, dirs);
@@ -647,6 +809,7 @@ public class RuntimeLocator {
         bool needsSync = false;
         bool needsFile = false;
         bool needsDecimal = false;
+        bool needsEmbed = false;
         bool needsInflate = false;
         bool needsCo = false;
         bool needsAsync = false;
@@ -656,6 +819,7 @@ public class RuntimeLocator {
             out needsSync,
             out needsFile,
             out needsDecimal,
+            out needsEmbed,
             out needsInflate,
             out needsCo,
             out needsAsync
@@ -669,6 +833,7 @@ public class RuntimeLocator {
         out bool needsSync,
         out bool needsFile,
         out bool needsDecimal,
+        out bool needsEmbed,
         out bool needsInflate,
         out bool needsCo,
         out bool needsAsync
@@ -677,6 +842,7 @@ public class RuntimeLocator {
         needsSync = false;
         needsFile = false;
         needsDecimal = false;
+        needsEmbed = false;
         needsInflate = false;
         needsCo = false;
         needsAsync = false;
@@ -769,6 +935,9 @@ public class RuntimeLocator {
             if (sym.StartsWith("zan_decimal_") || sym.Contains("zan_decimal_")) {
                 needsDecimal = true;
             }
+            if (sym == "zan_embed_register") {
+                needsEmbed = true;
+            }
             if (sym.StartsWith("zan_inflate") || sym == "zan_embed_decode" ||
                 sym == "zan_embed_rawlen" || sym == "zan_embed_uncrypt") {
                 needsInflate = true;
@@ -788,7 +957,15 @@ public class RuntimeLocator {
         }
     }
 
-    private static void TryAddFirstExisting(
+    private static bool TryAddArtifact(string path, HashSet<string> seen, List<string> outPaths) {
+        if (path.Length == 0) { return false; }
+        if (seen.Add(RuntimeLocator.CanonicalKey(path))) {
+            outPaths.Add(path);
+        }
+        return true;
+    }
+
+    private static bool TryAddFirstExisting(
         List<string> searchDirs,
         string fileName,
         HashSet<string> seen,
@@ -798,20 +975,8 @@ public class RuntimeLocator {
             string dir = searchDirs[d];
             string cand = dir == "." ? fileName : (dir + "/" + fileName);
             if (File.Exists(cand)) {
-                if (seen.Add(RuntimeLocator.CanonicalKey(cand))) {
-                    outPaths.Add(cand);
-                }
-                return;
+                return RuntimeLocator.TryAddArtifact(cand, seen, outPaths);
             }
-        }
-    }
-
-    private static bool ContainsFileNamed(List<string> paths, string fileName) {
-        string target = OperatingSystem.IsWindows() ? fileName.ToLower() : fileName;
-        for (int i = 0; i < paths.Count; i = i + 1) {
-            string name = Path.GetFileName(paths[i]);
-            if (OperatingSystem.IsWindows()) { name = name.ToLower(); }
-            if (name == target) { return true; }
         }
         return false;
     }

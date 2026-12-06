@@ -81,7 +81,7 @@ New-Item -ItemType Directory -Force "D:\work\hello-zan" | Out-Null
 
 工具目录、`available` 字段与实际调用结果需要一起看。部分工具按索引或编译器是否存在注册；部分工具即使已注册，仍可能返回依赖缺失。工具不存在不等于语言 API 不存在，空搜索结果也不能直接证明能力不存在。
 
-当前 `zan_build_project` 默认尝试 `src/App.zan` 或 `src/main.zan`，但源码实现只传入所选入口，不能假定会枚举整个工程。入口可能被 IDE 重命名；多文件项目应使用项目构建脚本或显式列出全部源码，方法见[工具链](tooling.md)。
+当前 `zan_build_project` 默认尝试 `src/App.zan` 或 `src/main.zan`，但源码实现只传入所选入口，不能假定会枚举整个工程。入口文件名可能不同；多文件项目应使用项目构建脚本或显式列出全部源码，方法见[工具链](tooling.md)。
 
 引用检索中的文本候选不等于重载解析结果。`zan_refresh_knowledge` 负责示例知识生成，不应把它描述成重建所有符号索引的万能修复；先核对具体缺少哪一份索引。
 

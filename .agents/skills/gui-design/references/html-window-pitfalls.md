@@ -151,7 +151,7 @@ Zan.Game 的世界渲染属于游戏引擎，按其世界/视口渲染契约执�
   当前默认 TreeView.StyleType 是 tree，仍须覆盖重复 Measure、hover 与派生 selector；
   live-only 用例先 Measure 建立缓存，再改变 sibling，验证不陈旧且本体缓存未被覆盖。
   回归 `conformance_gui_treeview_rowheight_style` 已正式 PASS；离屏像素保持与该用例通过
-  不外推正式 IDE 帧预算，单项 PASS 与整批结果分别记录（具体证据见提交说明与该用例的 conformance 记录）。
+  不外推实际应用帧预算，单项 PASS 与整批结果分别记录（具体证据见提交说明与该用例的 conformance 记录）。
 - **样式缓存按依赖判断**：无节点依赖不构造祖先路径，祖先路径依赖纳入 id/状态/位置；
   属性/兄弟/结构/后代等 live-only 依赖保守绕过 Control/App 缓存，media 环境进入键。
   offscreen before `gui-style-benchmark-20261114T104202Z` 与 after `gui-style-benchmark-20261114T105803Z`

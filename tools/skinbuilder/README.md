@@ -14,7 +14,7 @@ Chart），无任何自绘。
 
 ## 构建与运行
 
-在 ZanIDE 里打开 `SkinBuilder.zan` 一键运行即可；命令行等价形式：
+在仓库根目录编译：
 
 ```bash
 build/zanc tools/skinbuilder/SkinBuilder.zan --auto-stdlib -o build/skinbuilder.exe

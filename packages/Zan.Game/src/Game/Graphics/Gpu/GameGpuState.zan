@@ -9,8 +9,7 @@ internal static class GameGpuState {
     public const int MaxLights = 4;
     public const int MaxPointLights = 16;   // 点光单独扩到 16（室内灯带）
     public const int MaxBones = 64;
-    // 当前上下文实际可用的骨骼数（≤ MaxBones）：按 GL_MAX_VERTEX_UNIFORM_VECTORS 收缩，
-    // 保证蒙皮着色器在 GL 3.3 / GLES 3.0 / WebGL2 的 256 vec4 规范下限上也能链接（Apple GL 4.1 实报 1024 vec4，保持 64）。
+    // 按驱动上报的顶点 uniform 容量计算矩阵上传上限。预算不足时用骨骼纹理。
     public static int SkinBoneLimit = MaxBones;
     static ulong skinLimitEpoch;
     public const int SurfaceCap = 64;
@@ -83,7 +82,7 @@ internal static class GameGpuState {
     public static int CullMode = 0;
     public static int PreserveDepth = 0;
     public static int BoneCount = 0;
-    public static int MaxUsedBoneCount = 0;
+    public static bool BonePaletteDirty = true;
 
     // 3D VFX 状态
     public static float RimR; public static float RimG; public static float RimB; public static float RimPow = 3.0f;
@@ -190,7 +189,7 @@ internal static class GameGpuState {
     public static uint BatchProg;
     public static uint BatchTex;
     public static uint CurProg;
-    public static uint[] CurTex;
+    public static long[] CurTex;
     public static int CurBlend = -1;
     public static int CurDepthWrite = -1;
     public static int CurCull = -1;
@@ -251,7 +250,8 @@ internal static class GameGpuState {
         for (int i = 0; i < MaxBones; i = i + 1) {
             WriteIdentity(f, OffBones / 4 + i * 16);
         }
-        CurTex = new uint[6];
+        CurTex = new long[6];
+        InvalidateGlCache();
         TexCache = new TexCacheEntry[TexCacheCap];
         for (int i = 0; i < TexCacheCap; i = i + 1) {
             TexCache[i] = new TexCacheEntry();
@@ -271,7 +271,8 @@ internal static class GameGpuState {
     public static void InvalidateGlCache() {
         CurProg = 0u;
         if (CurTex != null) {
-            for (int i = 0; i < 6; i = i + 1) { CurTex[i] = 0u; }
+            // Zero is an explicit unbind; after a GUI handoff the binding is unknown.
+            for (int i = 0; i < CurTex.Length; i = i + 1) { CurTex[i] = -1L; }
         }
         CurBlend = -1;
         CurDepthWrite = -1;
@@ -467,8 +468,8 @@ internal static class GameGpuState {
 
     // 查询驱动顶点 uniform 预算并换算骨骼上限（每个 GL 上下文纪元查一次）。
     public static int ResolveSkinBoneLimit(GlApi gl) {
-        if (gl == null || !gl.HasGetIntegerv) { return SkinBoneLimit; }
-        ulong epoch = FrameGpu.Epoch;
+        if (gl == null || !gl.HasGetIntegerv) { return SkinningLimits3D.MinBones; }
+        ulong epoch = Epoch;
         if (skinLimitEpoch != 0UL && skinLimitEpoch == epoch) { return SkinBoneLimit; }
         nint buf = NativeMemory.Alloc(16);
         Span<int> v = new Span<int>(buf, 1);
@@ -482,16 +483,9 @@ internal static class GameGpuState {
         }
         NativeMemory.Free(buf);
         gl.GetError();
-        SkinBoneLimit = SkinningLimits3D.BonesForVertexUniformVectors(vectors);
+        SkinBoneLimit = vectors > 0 ? SkinningLimits3D.BonesForVertexUniformVectors(vectors) : SkinningLimits3D.MinBones;
         skinLimitEpoch = epoch;
         return SkinBoneLimit;
-    }
-
-    // 本次蒙皮绘制应上传的骨骼矩阵数（≥1，≤ 着色器数组长度）。
-    public static int BoneUploadCount() {
-        int n = BoneCount > 0 ? BoneCount : 1;
-        if (n > SkinBoneLimit) { n = SkinBoneLimit; }
-        return n;
     }
 
     public static int SetBones3D(int count, nint matrices16) {
@@ -501,12 +495,12 @@ internal static class GameGpuState {
         if (count > 0) {
             NativeMemory.Copy(FloatBuf + OffBones, matrices16, count * 64);
         }
-        if (count < MaxUsedBoneCount) {
-            for (int i = count; i < MaxUsedBoneCount; i = i + 1) {
+        if (count < BoneCount) {
+            for (int i = count; i < BoneCount; i = i + 1) {
                 NativeMemory.Copy(FloatBuf + OffBones + i * 64, FloatBuf + OffIdentityMat4, 64);
             }
         }
-        if (count > MaxUsedBoneCount) { MaxUsedBoneCount = count; }
+        BonePaletteDirty = true;
         BoneCount = count;
         return 1;
     }

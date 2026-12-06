@@ -1,39 +1,26 @@
-# 验证——编辑器/IDE
+# 验证——编辑器与 LSP
 
 > 从 verification.md 拆出：无头探针、智能感知、右键菜单。
 
-### IDE 内部逻辑的无头探针验证配方（模板 platforms= 打磨沉淀）
+### 编辑器的无头探针
 
-- **探针作 paths[0]，全量 IDE 源一起编**：zanc 只给首个输入发 Main（genrun.c
-  的 emitMain 仅 paths[0]），探针文件带 `static void Main` 放首位，后接
-  `src/ide_zan/src/IdeForm.html @build/ide_files.rsp`，即可在命令行无头驱动
-  IDE 内部任何静态方法（CreateProjectT / WizTemplates 这类），不必起窗口；
-  ide_files.rsp 已含 packages/Zan.Gui 源码，改 Gui 包组件同样被这把编译覆盖。
-- **链接集**：`src/ide_zan` 与 `scripts/build_ide.ps1` 已于 4aecc9994 删除，
-  GUI 是纯 Zan 包，不再有 `zan_gui*` 链接库要 `--link-lib`；同类宿主应用的
-  探针只需 `--auto-stdlib`（必要时 `--no-arc-guard --no-check-leaks`）。
-  探针不要 `--subsystem windows`——console 子系统才吃得到 println 断言输出。
-- **夹具走真文件，断言读回盘上字节**：给 CreateProjectT 这类有文件副作用的
-  函数喂 _scratch 下的真模板目录（template.manifest + src/），事后把脚手架
-  产物按字节读回断言（zan.proj 平台行、.gitignore、README 命令行），别在
-  内存里 mock 文件系统。
-- **App 级全窗控件用独立宿主探针驱动**（向导芯片实机验证）：
-  WizardHost 这类宿主是独立顶层窗口、自带事件泵，主窗的 ZAN_UI_SCRIPT
-  dump/clickid 够不到内部——别硬掰驱动，直接给控件搭一个
-  `App.CreateDarkStage(标题, 宽, 高)` 探针宿主，帧循环里 `控件.Show(app)`，
-  ZAN_UI_SCRIPT 就能在该窗口内 dump/clickid/截图。夹具坑：向导
-  catSel/tplSel 必须同指一个模板——tplSel 会被钳回当前分类的可见集合，
-  分类停错时右栏静默换模板、置灰判定全部落空。
-- **外部截图进程先声明 DPI 感知**（同上）：PowerShell 默认不感知 DPI，
-  GetWindowRect 被 OS 虚拟化，量出的矩形比真实窗口小，PrintWindow 的
-  DC 跟着小——截图被裁角还以为窗口没建对。截图脚本开头调一次
-  `SetProcessDpiAwarenessContext(-4)` 再量再抓。
+- **探针入口放在第一项**：有 `static void Main` 的探针放在输入列表首位，再带上
+  待测源码，沿用被测程序的实际构建配方。纯 Zan GUI 宿主的链接依赖由
+  `--auto-stdlib` 解析。要读取 `println` 断言时使用 console 子系统。
+- **文件副作用用真实夹具验证**：将模板清单和源码放在临时目录，生成项目后读回
+  `zan.proj` 的平台行、`.gitignore` 和 README 命令行，按磁盘内容断言。
+- **单独验证顶层窗口**：为自带事件泵的控件构造独立宿主，例如用
+  `App.CreateDarkStage(标题, 宽, 高)` 创建宿主，在帧循环调用控件的 `Show(app)`，
+  向进程传入 `ZAN_UI_SCRIPT`、`ZAN_UI_OUT`，再用 dump/clickid 和截图验收。
+  向导夹具的当前分类必须包含选中模板，否则模板会被切换，置灰断言也会失效。
+- **外部截图进程先声明 DPI 感知**：Windows 下可先调用
+  `SetProcessDpiAwarenessContext(-4)`，再用 `GetWindowRect` 测量窗口并截图。
+  DPI 虚拟化的矩形用于 `PrintWindow` 时可能截掉窗口边缘。
 
 ### 编辑器智能感知：补全分层与片段展开（编辑器体感沉淀）
 
 - **"客户端没声明能力"不等于功能不能用——先问这份能力由谁消费**：语言服务
-  的片段候选（`insertTextFormat=2`）此前在 IDE 侧被整条丢弃，理由是"客户端未
-  声明 snippetSupport，不能把占位符当普通文本插入"。真实分工是：占位符根本
+  的片段候选（`insertTextFormat=2`）不能仅因客户端未声明 `snippetSupport` 就整条丢弃。占位符
   不该由客户端解析，而是由编辑器自己的片段引擎展开，协议里的 insertTextFormat
   只是"这段文本是模板"的标记。丢掉它 = 语言服务的片段模板从来没进过编辑器。
   这类"按能力丢弃"的分支不报错、只静默失效，必须逐条问"这份能力谁在消费"。
@@ -53,9 +40,9 @@
   截图看一眼：分层是否真落到屏幕上，而不是只改了打分函数。
 - **发布构建的 DCE 会掩盖成员缺失，开发模式全量编译也要过一遍**：`--publish`
   会删掉没人调用的死代码，某段死代码里调用了并不存在的方法，发布构建照样绿，
-  只有开发模式（非发布）全量编译才红。症状往往被误读成"IDE 只能按发布模式编"。
+  只有开发模式（非发布）全量编译才红。
   修法优先补作者预期的 API，而不是改他的调用点——调用点属于别人的功能。
-- **错误列表要同时收"上次构建"与"IDE 实时分析"两类来源**：只有构建日志时，
+- **错误列表要同时收"上次构建"与"LSP 实时诊断"两类来源**：只有构建日志时，
   构建成功一次错误就全没了，打字冒出来的语法错根本进不来；VS 的 Error List
   收的是"当前工程所有已知问题"。合并时按 (文件, 行, 消息) 去重——同一处错误
   常被两个来源各报一条。
@@ -74,10 +61,8 @@
   实参下标"的重载（LSP 的 activeSignature 同口径）。各挑各的会让签名文字与
   第二区的参数文档对不上（看着像另一个函数的说明）。
 - **闭包里不能沿用外层的空值收窄**：`if (guard == null) { return; }` 的收窄
-  不跨闭包边界，闭包里再取 `guard.snapshot` 会被空安全检查判红，整个 IDE
-  构建不过。只读值（snapshot / 路径）提到闭包外捕获成局部量；要写回守卫
+  不跨闭包边界，闭包里再取 `guard.snapshot` 会被空安全检查判红。只读值（snapshot / 路径）提到闭包外捕获成局部量；要写回守卫
   对象的（`guard.semantic = result`）在闭包内自己再判一次空。
-  坑出处：IDE 在 HEAD 上因此编译不过，9 处报错全在闭包里。
 
 ### 右键菜单与片段选择器（编辑器体感沉淀）
 
@@ -86,7 +71,7 @@
   重命名符号 / 快速操作和重构）永远点不到。降级顺序按"VS 右键里本来就没有"排：
   先去掉「跳转到行…」「查找…」（它们在 VS 里属于编辑/转到菜单），再去掉次要编辑
   命令（复制行/删除行/多光标），最后合并连续分隔行。
-  坑出处：补上"插入代码片段…/切换断点/折叠展开"后菜单高 673px，1080×720 的 IDE
+  坑出处：补上"插入代码片段…/切换断点/折叠展开"后菜单高 673px，1080×720 的编辑器
   窗口放不下，底部的宿主项整段点不到。
 - **Ctrl+M 与 Enter 同码（Windows 都发 CR）**：折叠/展开快捷键必须靠修饰键区分，
   否则 Ctrl+M 会插入一个换行。编辑器里 `code == 13` 分支要先看 HasCtrl 再决定是

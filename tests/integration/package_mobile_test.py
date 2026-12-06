@@ -11,12 +11,18 @@ Validates scripts/package_mobile.ps1 across:
   7. End-to-end multi-platform dispatch (-Platform all)
   8. Static security & environment variable audit on src/packaging/apk.c
   9. App Store privacy audit on src/packaging/ipa.c
+
+The test runner also discovers a real default Android APK check for staged toolchains.
 """
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
+import unittest
+import zipfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -139,6 +145,100 @@ def test_ipa_source_audit():
     assert "NSCameraUsageDescription" in text
     assert "NSMicrophoneUsageDescription" in text
     print("  PASS: ipa.c declares all mandatory App Store privacy usage descriptions.")
+
+
+class TestDefaultAndroidApk(unittest.TestCase):
+    def test_emit_apk_with_ordinary_main(self):
+        suffix = ".exe" if os.name == "nt" else ""
+        build = REPO_ROOT / "build"
+        zanc = build / f"zanc{suffix}"
+        sysroot = build / "android-x64"
+        shell = build / "apk-shell"
+        signer = build / "apksigner.jar"
+        if not signer.is_file():
+            signer = shell / "apksigner.jar"
+
+        if not zanc.is_file() or not sysroot.is_dir():
+            self.skipTest(f"Android APK toolchain needs {zanc} and {sysroot}")
+        # Once staged, missing glue, entry archive or shell files are test failures.
+        if not shutil.which("ld.lld"):
+            self.skipTest("ld.lld is unavailable on PATH")
+
+        java_home = os.environ.get("JAVA_HOME")
+        java = Path(java_home) / "bin" / f"java{suffix}" if java_home else None
+        if java is None or not java.is_file():
+            jre = "jre-win" if os.name == "nt" else "jre"
+            local_java = Path.home() / ".zan" / jre / "bin" / f"java{suffix}"
+            java = shutil.which("java") or (local_java if local_java.is_file() else None)
+        if java is None:
+            self.skipTest("Java is unavailable via JAVA_HOME, PATH or the Zan JRE")
+
+        sdk_root = os.environ.get("ANDROID_SDK_ROOT") or os.environ.get("ANDROID_HOME")
+        default_sdk = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Android/Sdk"
+        sdk = Path(sdk_root) if sdk_root else default_sdk
+        build_tools = sorted((sdk / "build-tools").glob(f"*/aapt2{suffix}"), reverse=True)
+        aapt2 = shutil.which("aapt2") or next((tool for tool in build_tools if tool.is_file()), None)
+        ndk_root = os.environ.get("ANDROID_NDK_ROOT") or os.environ.get("ANDROID_NDK")
+        ndks = [Path(ndk_root)] if ndk_root else sorted((sdk / "ndk").glob("*"), reverse=True)
+        readelf = shutil.which("llvm-readelf") or next(
+            (tool for ndk in ndks for tool in ndk.glob(f"toolchains/llvm/prebuilt/*/bin/llvm-readelf{suffix}")
+             if tool.is_file()), None
+        )
+        if not aapt2 or not readelf:
+            missing = [name for name, tool in (("aapt2", aapt2), ("llvm-readelf", readelf)) if not tool]
+            self.skipTest("APK inspection tools unavailable: " + ", ".join(missing))
+
+        def run(*args, cwd, timeout=60):
+            result = subprocess.run(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    encoding="utf-8", errors="replace", timeout=timeout)
+            self.assertEqual(result.returncode, 0, f"{args!r}\n{result.stdout}")
+            return result.stdout
+
+        scratch = REPO_ROOT / "_scratch"
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="default-android-apk-", dir=scratch) as directory:
+            work = Path(directory)
+            source = work / "defaultapk.zan"
+            source.write_text("class Program { static int Main() { return 0; } }\n", encoding="utf-8")
+            apk = work / "defaultapk.apk"
+            run(zanc, source, "--auto-stdlib", "--target", "android-x64", "--emit-apk", apk,
+                "-o", work / "libmain.so", cwd=work, timeout=300)
+            self.assertTrue(apk.is_file(), "zanc returned success without creating the APK")
+            run(java, "-jar", signer, "verify", apk, cwd=work)
+            badging = run(aapt2, "dump", "badging", apk, cwd=work)
+            self.assertRegex(badging, r"(?m)^package: name='dev\.zan\.defaultapk'(?: |$)")
+            self.assertRegex(badging, r"(?m)^launchable-activity: name='android\.app\.NativeActivity'(?: |$)")
+            manifest = run(aapt2, "dump", "xmltree", apk, "--file", "AndroidManifest.xml", cwd=work)
+            self.assertRegex(manifest, r'="android\.app\.lib_name"[^\n]*\n[^\n]*="main"(?: |$)')
+
+            elf = work / "apk-libmain.so"
+            with zipfile.ZipFile(apk) as archive:
+                elf.write_bytes(archive.read("lib/x86_64/libmain.so"))
+            header = run(readelf, "--file-header", elf, cwd=work)
+            self.assertRegex(header, r"(?m)^\s*Machine:\s+Advanced Micro Devices X86-64\s*$")
+            symbols = run(readelf, "--dyn-syms", "--wide", elf, cwd=work)
+            exports = {}
+            undefined = set()
+            for line in symbols.splitlines():
+                fields = line.split()
+                if len(fields) < 8 or not fields[0].rstrip(":").isdigit():
+                    continue
+                _, _, _, kind, binding, visibility, section, name = fields[:8]
+                if section == "UND":
+                    undefined.add(name)
+                elif kind == "FUNC" and visibility == "DEFAULT" and section.isdigit():
+                    exports[name] = binding
+            expected = {
+                "ANativeActivity_onCreate": "GLOBAL",
+                "android_main": "WEAK",
+                "zan_android_current_app": "GLOBAL",
+                "zan_android_bind": "GLOBAL",
+                "zan_android_poll": "GLOBAL",
+                "zan_android_files": "GLOBAL",
+                "zan_android_density": "GLOBAL",
+            }
+            self.assertEqual({name: exports.get(name) for name in expected}, expected)
+            self.assertTrue(expected.keys().isdisjoint(undefined), "APK imports an expected entry point")
 
 
 def main():

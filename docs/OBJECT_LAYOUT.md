@@ -52,7 +52,7 @@
 
 核心收益：
 1. **单分支零开销免 RC**：`STRLIT_TAG` 的 bit 31 = 1（即 `hdr_word` bit 63 = 1），在通用 `retain`/`release` 入口与栈对象共享同一条 `signed(hdr_word) < 0` 跳过分支，永不写 `.rdata`。
-2. **`.rdata` 头开销砍半**：从历史 16B（`W0 + W1`）降至 8B，大型 GUI / IDE 程序 `.rdata` 直降 100~200 KB。
+2. **`.rdata` 头开销砍半**：每个静态字符串字面量的头部从 16B（`W0 + W1`）降至 8B。
 3. **`O(1)` 读长度零二次访存**：`DictStrLenFast` 单次读 `[-8]` 即可直接取 `(uint)hdr_word` 作为长度。
 
 ---

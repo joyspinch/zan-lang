@@ -254,7 +254,7 @@ Set `worker.count` in `config/app.json`:
 - **`count: 1` (default)** — one process running the coroutine event loop. Each
   connection is handled in its own coroutine, so a single worker already serves
   thousands of concurrent connections. Best for development: logs stream into
-  the IDE terminal.
+  the terminal.
 - **`count: N` (Linux/macOS)** — the process binds with `SO_REUSEPORT` and
   re-launches itself as `N-1` extra worker processes bound to the **same** port;
   the kernel load-balances accepted connections across all workers, using every
@@ -326,8 +326,7 @@ The request lifecycle and database queries are instrumented into the shared
 
 ## Run
 
-Build & run from the IDE (output streams into the terminal panel), or from a
-shell — **build into `build/`, run from the project root**:
+Build & run from a shell — **build into `build/`, run from the project root**:
 
 ```
 zan-mvc zanc app src --auto-stdlib -o build/app.exe
@@ -343,9 +342,6 @@ build/app.exe          # cwd = project root, so ./config/app.json and ./wwwroot 
 
 上例的 `packages/Zan.Mvc/...` 指包库根：本仓库内是仓库根的 `packages/`；
 独立项目里是随包安装到项目 `packages/`（或 `.zan-packages/`）的那份。
-
-> IDE 构建目前每个 `using` 命名空间只纳入一个文件，MVC 应用的管理台路由会
-> 不全（见 TASKS.md A541）；命令行按上面的配方构建才是准的。
 
 全量编译约 620 个文件（163 业务源 + MVC 包 168 源 + stdlib 缓存）；编译器
 从控制器属性与 `In*`/`Need*` 调用派生路由表与 API 文档数据，无生成文件需要
@@ -403,7 +399,6 @@ git-ignored, but it does land in the working directory:
 | Path | What | Keep? |
 |---|---|---|
 | `build/` | compiler output: `app.exe` + driver DLLs | no — delete freely |
-| `publish/<platform>/` | the IDE's Publish output | no |
 | `data/` | SQLite database + metrics history (`database.sqlitePath`, `metrics.path`) | it *is* your data in dev |
 | `uploads/` | streamed upload target | runtime state |
 | `*.log`, `*.err` | whatever you redirected stdout/stderr to | no |

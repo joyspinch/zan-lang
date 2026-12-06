@@ -24,7 +24,7 @@ WINDOWS_DEVICES = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0
 
 def archive_name(archive, manifest):
     name = archive.stem
-    match = re.fullmatch(r"zan-ide-([0-9A-Za-z][0-9A-Za-z.+-]*)-win-x64[.]zip", archive.name)
+    match = re.fullmatch(r"zan-sdk-([0-9A-Za-z][0-9A-Za-z.+-]*)-win-x64[.]zip", archive.name)
     if not match or match[1] != manifest.get("version"):
         raise ValueError("Windows SDK archive name must match the manifest version: " + archive.name)
     return name

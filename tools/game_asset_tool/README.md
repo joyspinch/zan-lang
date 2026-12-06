@@ -1,6 +1,6 @@
 # GameAssetTool · 游戏素材管理工作台
 
-`GameAssetTool` 是专为 2D、2.5D ARPG、等轴测（Isometric）与网格切片类游戏设计的可视化素材管理与管线配置工作台。作为 Zan 原生标准库 GUI 应用开发，可直接在 **ZanIDE Tools 面板** 中一键双击运行。
+`GameAssetTool` 是专为 2D、2.5D ARPG、等轴测（Isometric）与网格切片类游戏设计的可视化素材管理与管线配置工作台。它是 Zan 原生 GUI 应用，可从命令行编译运行。
 
 ---
 
@@ -42,12 +42,7 @@
 
 ## 运行与编译指南
 
-### 1. 从 ZanIDE 直接运行（推荐）
-在 ZanIDE 中打开本项目，展开左侧导航的 **Tools** 面板：
-- 工具树中会自动扫描并显示 `game_asset_tool/GameAssetTool.zan`；
-- 双击该节点，IDE 即可自动完成编译并调起原生窗口。
-
-### 2. 命令行直接编译运行
+### 命令行直接编译运行
 在当前主仓根目录运行以下 PowerShell 命令，直接编译主树源码：
 
 ```powershell

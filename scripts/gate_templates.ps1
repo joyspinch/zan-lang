@@ -4,7 +4,7 @@
 # 配方来自模板自带的声明，不手搓：
 #   template.manifest  name/type/target/entry/kind
 #   zan.proj           name = {{NAME}} / entry = src/{{NAME}}.html
-# 步骤 = IDE 建项目的等价动作：复制 -> App.* 改名 -> {{NAME}} 替换 -> 全源 + 入口一起编。
+# 模板展开步骤：复制 -> App.* 改名 -> {{NAME}} 替换 -> 全源 + 入口一起编。
 #
 # 用 --emit-lib：跳过链接阶段（GUI 模板的 WinMain 宿主由真实建项目路径提供，
 # 不属于"我把 API 改坏了"这一类）。它验证的是 类型/符号/codegen 这一层。

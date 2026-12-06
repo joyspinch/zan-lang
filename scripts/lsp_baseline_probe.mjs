@@ -12,9 +12,9 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 
 // MODE=repo (whole zan-lang monorepo, worst case)
-// MODE=gallery (examples/gui_gallery, mid-size root)
+// MODE=gallery (examples/gui_charts, mid-size root)
 // default 'gallery': fast and representative. 'repo' exercises the
-// full monorepo workspace (17s first-open converge, see TASKS.md).
+// full monorepo workspace.
 //
 // Roots are derived from this script's location, never from a checked-in
 // absolute path: ZAN_REPO overrides the checkout, LSP_PROBE_ROOT points the
@@ -23,7 +23,7 @@ const REPO_ROOT = process.env.ZAN_REPO
   || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MODE = process.env.LSP_PROBE_MODE || 'gallery';
 const ROOT = process.env.LSP_PROBE_ROOT
-  || (MODE === 'gallery' ? path.join(REPO_ROOT, 'examples', 'gui_gallery') : REPO_ROOT);
+  || (MODE === 'gallery' ? path.join(REPO_ROOT, 'examples', 'gui_charts') : REPO_ROOT);
 const LSP = process.env.ZAN_LSP || path.join(REPO_ROOT, 'build', 'zan-lsp.exe');
 const perf = () => Number(process.hrtime.bigint() / 1000n) / 1000; // ms float
 
@@ -103,11 +103,13 @@ function waitForMsg(method, uri, timeoutMs) {
 const fileUri = (p) => 'file:///' + p.replace(/\\/g, '/');
 
 // ---------- workload ----------
+const CHARTS = 'Charts.zan';
+const REPO_CHARTS = 'examples/gui_charts/' + CHARTS;
+const REPO_MAP = 'tools/repomap/RepoMap.zan';
 const DOC_FILES = {
   repo: [
-    'tests/gui/compref_designer_test.zan',
-    'examples/gui_gallery/gui_gallery.zan',
-    'src/ide_zan/src/shell/ZanIDE.zan',
+    REPO_CHARTS,
+    REPO_MAP,
   ],
   ra2: [
     'src/Assets/AssetDb.zan',
@@ -115,7 +117,7 @@ const DOC_FILES = {
     'src/main.zan',
   ],
   gallery: [
-    'gui_gallery.zan',
+    CHARTS,
   ],
 }[MODE];
 const docs = new Map();
@@ -126,38 +128,34 @@ for (const rel of DOC_FILES) {
 
 // completion query sites: [fileRel, regex to find the query line, cursor
 // placed right after the regex match, expected substring in results]
+const chartQueries = (rel) => [
+  [rel, /Charts\.BuildCatalog\(\);/, 7, 'BuildCatalog'],
+  [rel, /Charts\.RegisterMaps\(\);/, 7, 'RegisterMaps'],
+];
 const QUERIES = {
   repo: [
-    ['tests/gui/compref_designer_test.zan', /d\.SetUserComponents\(comps\);/, 2, 'SetUserComponents'],
-    ['tests/gui/compref_designer_test.zan', /string saved = d\.SaveJson\(\);/, 17, 'SaveJson'],
-    ['tests/gui/compref_designer_test.zan', /d\.LoadJson\(saved\);/, 2, 'LoadJson'],
-    ['tests/gui/compref_designer_test.zan', /comps\.Add\(new UserComponent\(/, 6, 'Add'],
-    ['examples/gui_gallery/gui_gallery.zan', /app\.RequestRedraw\(\);/, 4, 'RequestRedraw'],
-    ['examples/gui_gallery/gui_gallery.zan', /app\.Post\(/, 4, 'Post'],
-    ['src/ide_zan/src/shell/ZanIDE.zan', /File\.WriteAllText\(/, 5, 'WriteAllText'],
-    ['src/ide_zan/src/shell/ZanIDE.zan', /Directory\.CreateDirectoryRecursive\(/, 10, 'CreateDirectoryRecursive'],
-    ['src/ide_zan/src/shell/ZanIDE.zan', /log\.Add\(/, 4, 'Add'],
+    ...chartQueries(REPO_CHARTS),
+    [REPO_MAP, /File\.WriteAllText\(/, 5, 'WriteAllText'],
+    [REPO_MAP, /Directory\.CreateDirectoryRecursive\(/, 10, 'CreateDirectoryRecursive'],
+    [REPO_MAP, /RepoMap\.ScanDir\(/, 8, 'ScanDir'],
   ],
   ra2: [
     ['src/Assets/AssetDb.zan', /l\.Add\("expandmd03\.mix"\);/, 2, 'Add'],
     ['src/Assets/AssetDb.zan', /l\.Add\("ra2\.mix"\);/, 2, 'Add'],
     ['src/main.zan', /using System\.Collections\.Generic;/, 0, 'System'],
   ],
-  gallery: [
-    ['gui_gallery.zan', /app\.RequestRedraw\(\);/, 4, 'RequestRedraw'],
-    ['gui_gallery.zan', /app\.Post\(/, 4, 'Post'],
-  ],
+  gallery: chartQueries(CHARTS),
 }[MODE];
 const DEFS = {
   repo: [
-    ['tests/gui/compref_designer_test.zan', /d\.SetUserComponents\(comps\);/, 17, 'SetUserComponents'],
-    ['src/ide_zan/src/shell/ZanIDE.zan', /File\.WriteAllText\(/, 10, 'WriteAllText'],
+    [REPO_CHARTS, /Charts\.BuildCatalog\(\);/, 10, 'BuildCatalog'],
+    [REPO_MAP, /File\.WriteAllText\(/, 10, 'WriteAllText'],
   ],
   ra2: [
     ['src/Assets/AssetDb.zan', /l\.Add\("expandmd03\.mix"\);/, 4, 'Add'],
   ],
   gallery: [
-    ['gui_gallery.zan', /app\.RequestRedraw\(\);/, 8, 'RequestRedraw'],
+    [CHARTS, /Charts\.BuildCatalog\(\);/, 10, 'BuildCatalog'],
   ],
 }[MODE];
 
@@ -230,7 +228,7 @@ for (const [rel, re, off, expect] of DEFS) {
   defOk.push(res.length > 0 ? 'ok' : 'empty');
 }
 
-const symRel = { ra2: 'src/game/GameController.zan', gallery: 'gui_gallery.zan' }[MODE] || 'src/ide_zan/src/shell/ZanIDE.zan';
+const symRel = { repo: REPO_MAP, ra2: 'src/game/GameController.zan', gallery: CHARTS }[MODE];
 const symUri = fileUri(path.join(ROOT, symRel));
 const sym = await request('textDocument/documentSymbol', { textDocument: { uri: symUri } });
 const symCount = Array.isArray(sym.result) ? sym.result.length : -1;
@@ -242,7 +240,7 @@ console.log(`documentSymbol (${symRel}): ${sym.ms.toFixed(0)} ms, ${symCount} to
 // Rounds 0-2 send full-text edits (legacy client shape), 3-5 send range
 // edits (incremental sync). The garbage rounds assert the front-end
 // actually saw the spliced text; the clean rounds assert it was removed.
-const smallRel = { ra2: 'src/main.zan', gallery: 'gui_gallery.zan' }[MODE] || 'tests/gui/compref_test.zan';
+const smallRel = { repo: REPO_MAP, ra2: 'src/main.zan', gallery: CHARTS }[MODE];
 const smallUri = fileUri(path.join(ROOT, smallRel));
 const smallText = fs.readFileSync(path.join(ROOT, smallRel), 'utf8');
 if (!docs.has(smallUri)) {

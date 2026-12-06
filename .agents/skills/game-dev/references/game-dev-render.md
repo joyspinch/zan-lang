@@ -59,7 +59,7 @@ RTS/动作游戏也遵守这条规则，高刷新率不是外部直绘 HUD 的�
   后须显式 commit（如 `CommitInspectorText`），因为 SetText 不触发 Change；
   RGB 提交保留独立 alpha。2026-11-11 `scene_designer_inspector` 严格 golden
   probe 覆盖真实离屏输入、undo、anchor、RGB/alpha、资源、滚动和根/行稳定，
-  `scene_designer_color` 亦通过；这些结果不代表 IDE 或正式 CTest 已通过。
+  `scene_designer_color` 亦通过；这些结果不代表 正式 CTest 已通过。
 - **区域 HUD 先绑定与准备，再绘制**：输入前用 `HudLayer.SetBounds(x,y,width,height)`
   （App 坐标）与 `Bind(app)`，共享 prepare 对同一树 Measure/Arrange；
   `Paint(app)` 只消费该区域的准备结果，不 Bind、不 Measure/Arrange、不重置区域。
@@ -75,20 +75,20 @@ RTS/动作游戏也遵守这条规则，高刷新率不是外部直绘 HUD 的�
   SceneDesigner 当前用 `InitializeInput(app)`、`SetBounds(app,x,y,w,h)` 与
   `SetHostPanelBounds(app,tools,properties)` 更新自身区域；SceneDesigner、Cards、Inspector
   与 ScrollColumn 新旧布局/输入生命周期均有对应 frozen strict 收据，SceneView 与 casual HUD
-  仅按各自 direct probe 计。不要外推为完整 IDE、Gallery/tools 或实窗验收。
+  仅按各自 direct probe 计。不要外推为完整工具或实窗验收。
   不另算命中坐标、不重新收养节点，单独 RenderTree 不接输入。关闭 dock/离页用
   `SetInspectorVisible(false)` 或该层 `SetVisible(false)`，只退休本层输入。
 - **验收状态入口（2026-11-14）**：具体收据、版本与未验项按本节列出的
   单项结论与待验项为准。
   ControlInputHost reentry、DynamicTags options 已有各自正式单项通过，不外推为完整产品验收。
   Tag 当前缺陷及后续测试、素材工具新布局、AI 修订仍待验；Gallery 当前官方构建仍在运行，
-  完整 IDE 性能/帧预算仍待验。capture、首输入与重入按对应版本收据确认，历史局部通过不替代当前实窗证据。
+  整窗性能/帧预算仍待验。capture、首输入与重入按对应版本收据确认，历史局部通过不替代当前实窗证据。
 - **ScrollColumn/Cards 的 viewport cull 不改作者可见性**：新旧 ScrollColumn 与 Cards
   收据验证 viewport cull 不覆写作者设置的 `visible`；绘制、命中与焦点统一使用
   `ChildInViewport` eligibility，且该 eligibility 不参与 measure，避免上一轮视口结果改变内容
   extent。保留 snapshot 与 generation/reentry 守卫，断言按当前真实 clip 更新，不用应用侧扩大
   viewport 绕过生产裁剪或测量缺陷。
-- **聚合输入根须覆盖焦点与成员查询**：HudInputRoot 不收养 HUD 节点，必须通过 `Control.ContainsInputControl` / `FindInputFocus` 覆盖它聚合的子树。重排根仅取消已经离开新输入树的捕获；隐藏、Remove、Clear 调用 `App.ReleaseInputSubtree`，只释放本层状态。2026-11-12 GuiHost 原用例新增多层字符输入、重排/移出区域后捕获与隐藏隔离断言，以相同 golden/leak/guard 通过；测试循环持有 Button 时，Stop 必须解除反向强捕获的测试回调，否则测试自身成环。此结果不等于全部 HUD/IDE 已迁移。
+- **聚合输入根须覆盖焦点与成员查询**：HudInputRoot 不收养 HUD 节点，必须通过 `Control.ContainsInputControl` / `FindInputFocus` 覆盖它聚合的子树。重排根仅取消已经离开新输入树的捕获；隐藏、Remove、Clear 调用 `App.ReleaseInputSubtree`，只释放本层状态。2026-11-12 GuiHost 原用例新增多层字符输入、重排/移出区域后捕获与隐藏隔离断言，以相同 golden/leak/guard 通过；测试循环持有 Button 时，Stop 必须解除反向强捕获的测试回调，否则测试自身成环。此结果不等于全部 HUD 已迁移。
 - **性能优化留在组件层**：静态缓存、变值更新、真实动画损伤、限速
   重绘与素材合批。帧预算包括世界、HUD 与最终提交，不能凭历史均值
   宣称当前组合有固定余量。样式 offscreen before `gui-style-benchmark-20261114T104202Z`

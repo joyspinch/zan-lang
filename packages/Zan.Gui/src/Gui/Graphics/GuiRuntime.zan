@@ -87,6 +87,18 @@ internal class GuiTextAtlasEntry {
     }
 }
 
+internal class GuiResolvedFont {
+    public int FontId;
+    public bool NeedFauxBold;
+    public bool NeedOblique;
+
+    public GuiResolvedFont(int fontId, bool needFauxBold, bool needOblique) {
+        this.FontId = fontId;
+        this.NeedFauxBold = needFauxBold;
+        this.NeedOblique = needOblique;
+    }
+}
+
 internal class GuiRuntimeSurfaceBridge : ISurfaceHostBridge {
     public bool TryPresentGpu(int surfaceId, nint hwnd) {
         return GuiRuntime.PresentWindow(surfaceId, hwnd) != 0;
@@ -133,10 +145,14 @@ public static class GuiRuntime {
     private static List<Action<int>> managedCleanupCallbacks = null;
     private static bool gpuCleanupHookBound = false;
     private static ulong serialCounter = 0UL;
-    private static bool bridgeRegistered = false;
 
     private static int defaultFontId = 0;
+#if MACOS
+    private static bool useNativeDefaultFont = true;
+#endif
     private static bool defaultFontTried = false;
+    private static Dictionary<string, GuiResolvedFont> styledFonts = null;
+    private static Dictionary<string, int> pathFontIds = null;
     private static int textStatEnabled = 0;
     private static long[] textStats = null;
     private static Dictionary<string, GuiTextAtlasEntry> textAtlas = null;
@@ -187,6 +203,11 @@ public static class GuiRuntime {
         if (GuiRuntime.host == null || GuiRuntime.host.IsDisposed) {
             GuiRuntime.host = new GuiHost(false);
             GuiRuntime.gpuCleanupHookBound = false;
+            GuiRuntime.defaultFontId = 0;
+            GuiRuntime.defaultFontTried = false;
+#if MACOS
+            GuiRuntime.useNativeDefaultFont = true;
+#endif
         }
         if (GuiRuntime.bitmapSlots == null) {
             GuiRuntime.bitmapSlots = new Dictionary<int, GuiSurfaceBitmapSlot>();
@@ -197,9 +218,8 @@ public static class GuiRuntime {
         if (GuiRuntime.managedCleanupCallbacks == null) {
             GuiRuntime.managedCleanupCallbacks = new List<Action<int>>();
         }
-        if (!GuiRuntime.bridgeRegistered) {
+        if (SurfaceBridgeRegistry.Current == null) {
             SurfaceBridgeRegistry.Register(new GuiRuntimeSurfaceBridge());
-            GuiRuntime.bridgeRegistered = true;
         }
         return GuiRuntime.host;
     }
@@ -1576,27 +1596,39 @@ public static class GuiRuntime {
             if (family == null || family.Length == 0) {
                 GuiRuntime.defaultFontId = 0;
                 GuiRuntime.defaultFontTried = false;
+#if MACOS
+                GuiRuntime.useNativeDefaultFont = true;
+#endif
                 return GuiRuntime.EnsureDefaultFontLocked(hostInst) > 0 ? 1 : 0;
             }
-            if (FontFallbackChain.CandidateCount == 0) { SystemFontCatalog.InstallDefaultFallbacks(); }
-            string path = "";
-            int faceIndex = -1;
-            if (!SystemFontCatalog.FindFace(family, weight, italic, out path, out faceIndex)) { return 0; }
-            string faceKey = path + "#" + Convert.ToString(faceIndex);
-            if (GuiRuntime.familyFontIds == null) { GuiRuntime.familyFontIds = new Dictionary<string, int>(); }
-            int id = 0;
-            if (!GuiRuntime.familyFontIds.TryGetValue(faceKey, out id) || hostInst.GetFont(id) == null) {
-                id = hostInst.LoadFont(path, faceIndex);
-                GuiRuntime.familyFontIds[faceKey] = id;
-            }
-            TrueTypeFont loaded = id > 0 ? hostInst.GetFont(id) : null;
-            if (loaded == null || !loaded.HasOutlines) { return 0; }
+            int id = GuiRuntime.LoadFamilyFontLocked(hostInst, family, weight, italic);
+            if (id <= 0) { return 0; }
             GuiRuntime.defaultFontId = id;
             GuiRuntime.defaultFontTried = true;
+#if MACOS
+            GuiRuntime.useNativeDefaultFont = false;
+#endif
             return 1;
         } finally {
             GuiRuntime.ReleaseLock();
         }
+    }
+
+    private static int LoadFamilyFontLocked(GuiHost hostInst, string family, int weight, bool italic) {
+        if (FontFallbackChain.CandidateCount == 0) { SystemFontCatalog.InstallDefaultFallbacks(); }
+        string path = "";
+        int faceIndex = -1;
+        if (!SystemFontCatalog.FindFace(family, weight, italic, out path, out faceIndex)) { return 0; }
+        string faceKey = path + "#" + Convert.ToString(faceIndex);
+        if (GuiRuntime.familyFontIds == null) { GuiRuntime.familyFontIds = new Dictionary<string, int>(); }
+        int id = 0;
+        if (!GuiRuntime.familyFontIds.TryGetValue(faceKey, out id) || hostInst.GetFont(id) == null) {
+            id = hostInst.LoadFont(path, faceIndex);
+            GuiRuntime.familyFontIds[faceKey] = id;
+        }
+        TrueTypeFont loaded = id > 0 ? hostInst.GetFont(id) : null;
+        if (loaded == null || !loaded.HasOutlines) { return 0; }
+        return id;
     }
 
     // 系统里是否有该字族（name 表字族/全名精确匹配，大小写不敏感）。
@@ -1651,13 +1683,16 @@ public static class GuiRuntime {
         GuiRuntime.AcquireLock();
         try {
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
-            int fontId = GuiRuntime.EnsureDefaultFontLocked(hostInst);
-            if (fontId <= 0) { return; }
-            float sizePx = (float)fontSize;
-            if (angleDeg % 360 != 0) {
-                hostInst.DrawTextRotated(surfaceId, fontId, x, y, text, (uint)color, sizePx, angleDeg);
-            } else {
-                hostInst.DrawText(surfaceId, fontId, x, y, text, (uint)color, sizePx, bold);
+            bool drawn = false;
+#if MACOS
+            if (GuiRuntime.useNativeDefaultFont && angleDeg % 360 == 0) {
+                drawn = hostInst.DrawNativeText(surfaceId, x, y, text, (uint)color, fontSize, bold);
+            }
+#endif
+            if (!drawn) {
+                int fontId = GuiRuntime.EnsureDefaultFontLocked(hostInst);
+                if (fontId <= 0) { return; }
+                hostInst.DrawTextStyled(surfaceId, fontId, x, y, text, (uint)color, (float)fontSize, bold, false, angleDeg);
             }
             if (GuiRuntime.textStatEnabled != 0) {
                 // 图集键表只为统计（TextStat 76-78）而存在：拼键+查表每次 DrawText
@@ -1667,6 +1702,306 @@ public static class GuiRuntime {
                 GuiRuntime.textStats[0] = GuiRuntime.textStats[0] + 1L;
                 GuiRuntime.textStats[1] = GuiRuntime.textStats[1] + (long)text.Length;
             }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    private static string NormalizeFontFamily(string raw) {
+        if (raw == null) { return ""; }
+        string s = raw.Trim();
+        if (s == "") { return ""; }
+        if (s == "微软雅黑" || s == "微软雅黑 Light") { return "msyh"; }
+        if (s == "宋体" || s == "新宋体") { return "simsun"; }
+        if (s == "黑体") { return "simhei"; }
+        if (s == "楷体" || s == "楷体_GB2312") { return "simkai"; }
+        if (s == "仿宋" || s == "仿宋_GB2312") { return "simfang"; }
+        if (s == "等线" || s == "等线 Light") { return "dengxian"; }
+        if (s == "华文宋体") { return "stsong"; }
+        if (s == "华文楷体") { return "stkaiti"; }
+        if (s == "华文仿宋") { return "stfangsong"; }
+        if (s == "华文中宋") { return "stzhongsong"; }
+        if (s == "隶书") { return "simli"; }
+        if (s == "幼圆") { return "simyou"; }
+        string low = s.ToLower();
+        if (low == "microsoft yahei" || low == "microsoft yahei ui" || low == "msyh"
+            || low == "pingfang sc" || low == "noto sans sc" || low == "noto sans cjk sc") { return "msyh"; }
+        if (low == "simsun" || low == "nsimsun" || low == "songti sc" || low == "songti tc"
+            || low == "noto serif sc" || low == "noto serif cjk sc") { return "simsun"; }
+        if (low == "simhei" || low == "heiti sc" || low == "heiti tc") { return "simhei"; }
+        if (low == "simkai" || low == "kaiti" || low == "kaiti sc") { return "simkai"; }
+        if (low == "simfang" || low == "fangsong") { return "simfang"; }
+        if (low == "dengxian" || low == "dengxian light") { return "dengxian"; }
+        if (low == "stsong") { return "stsong"; }
+        if (low == "stkaiti") { return "stkaiti"; }
+        if (low == "stfangsong") { return "stfangsong"; }
+        if (low == "stzhongsong") { return "stzhongsong"; }
+        if (low == "simli" || low == "lisu") { return "simli"; }
+        if (low == "simyou" || low == "youyuan") { return "simyou"; }
+        if (low == "times new roman" || low == "times" || low == "liberation serif") { return "times"; }
+        if (low == "calibri" || low == "calibri light") { return "calibri"; }
+        if (low == "cambria" || low == "cambria math") { return "cambria"; }
+        if (low == "consolas") { return "consolas"; }
+        if (low == "cascadia code" || low == "cascadia mono") { return "cascadia"; }
+        if (low == "courier new" || low == "courier" || low == "liberation mono" || low == "dejavu sans mono") { return "courier"; }
+        if (low == "georgia") { return "georgia"; }
+        if (low == "segoe ui" || low == "segoe ui light" || low == "segoe ui semibold") { return "segoeui"; }
+        if (low == "arial" || low == "helvetica" || low == "liberation sans" || low == "dejavu sans") { return "arial"; }
+        if (low == "tahoma") { return "tahoma"; }
+        if (low == "verdana") { return "verdana"; }
+        return "";
+    }
+
+    private static int LoadFontByPathLocked(GuiHost hostInst, string path) {
+        if (hostInst == null || path == null || path == "") { return 0; }
+        if (GuiRuntime.pathFontIds == null) {
+            GuiRuntime.pathFontIds = new Dictionary<string, int>();
+        }
+        int existingId = 0;
+        if (GuiRuntime.pathFontIds.TryGetValue(path, out existingId) && existingId > 0) {
+            if (hostInst.GetFont(existingId) != null) { return existingId; }
+        }
+        if (!File.Exists(path)) {
+            GuiRuntime.pathFontIds[path] = 0;
+            return 0;
+        }
+        int id = hostInst.LoadFont(path, 0);
+        TrueTypeFont loaded = id > 0 ? hostInst.GetFont(id) : null;
+        if (loaded != null && loaded.HasOutlines) {
+            GuiRuntime.pathFontIds[path] = id;
+            return id;
+        }
+        GuiRuntime.pathFontIds[path] = 0;
+        return 0;
+    }
+
+    private static string ResolveStyledFontPath(string normFam, bool bold, bool italic,
+        out bool gotBold, out bool gotItalic) {
+        gotBold = false;
+        gotItalic = false;
+#if WINDOWS
+        if (normFam == "msyh") {
+            if (bold) { gotBold = true; return "C:\\Windows\\Fonts\\msyhbd.ttc"; }
+            return "C:\\Windows\\Fonts\\msyh.ttc";
+        }
+        if (normFam == "simsun") { return "C:\\Windows\\Fonts\\simsun.ttc"; }
+        if (normFam == "simhei") { return "C:\\Windows\\Fonts\\simhei.ttf"; }
+        if (normFam == "simkai") { return "C:\\Windows\\Fonts\\simkai.ttf"; }
+        if (normFam == "simfang") { return "C:\\Windows\\Fonts\\simfang.ttf"; }
+        if (normFam == "dengxian") {
+            if (bold) { gotBold = true; return "C:\\Windows\\Fonts\\Dengb.ttf"; }
+            return "C:\\Windows\\Fonts\\Deng.ttf";
+        }
+        if (normFam == "stsong") { return "C:\\Windows\\Fonts\\STSONG.TTF"; }
+        if (normFam == "stkaiti") { return "C:\\Windows\\Fonts\\STKAITI.TTF"; }
+        if (normFam == "stfangsong") { return "C:\\Windows\\Fonts\\STFANGSO.TTF"; }
+        if (normFam == "stzhongsong") { return "C:\\Windows\\Fonts\\STZHONGS.TTF"; }
+        if (normFam == "simli") { return "C:\\Windows\\Fonts\\SIMLI.TTF"; }
+        if (normFam == "simyou") { return "C:\\Windows\\Fonts\\SIMYOU.TTF"; }
+        if (normFam == "times") {
+            if (bold && italic) { gotBold = true; gotItalic = true; return "C:\\Windows\\Fonts\\timesbi.ttf"; }
+            if (bold) { gotBold = true; return "C:\\Windows\\Fonts\\timesbd.ttf"; }
+            if (italic) { gotItalic = true; return "C:\\Windows\\Fonts\\timesi.ttf"; }
+            return "C:\\Windows\\Fonts\\times.ttf";
+        }
+        if (normFam == "calibri") {
+            if (bold && italic) { gotBold = true; gotItalic = true; return "C:\\Windows\\Fonts\\calibriz.ttf"; }
+            if (bold) { gotBold = true; return "C:\\Windows\\Fonts\\calibrib.ttf"; }
+            if (italic) { gotItalic = true; return "C:\\Windows\\Fonts\\calibrii.ttf"; }
+            return "C:\\Windows\\Fonts\\calibri.ttf";
+        }
+        if (normFam == "cambria") {
+            if (bold && italic) { gotBold = true; gotItalic = true; return "C:\\Windows\\Fonts\\cambriaz.ttf"; }
+            if (bold) { gotBold = true; return "C:\\Windows\\Fonts\\cambriab.ttf"; }
+            if (italic) { gotItalic = true; return "C:\\Windows\\Fonts\\cambriai.ttf"; }
+            return "C:\\Windows\\Fonts\\cambria.ttc";
+        }
+        if (normFam == "consolas") {
+            if (bold && italic) { gotBold = true; gotItalic = true; return "C:\\Windows\\Fonts\\consolaz.ttf"; }
+            if (bold) { gotBold = true; return "C:\\Windows\\Fonts\\consolab.ttf"; }
+            if (italic) { gotItalic = true; return "C:\\Windows\\Fonts\\consolai.ttf"; }
+            return "C:\\Windows\\Fonts\\consola.ttf";
+        }
+        if (normFam == "cascadia") {
+            return "C:\\Windows\\Fonts\\CascadiaMono.ttf";
+        }
+        if (normFam == "courier") {
+            if (bold && italic) { gotBold = true; gotItalic = true; return "C:\\Windows\\Fonts\\courbi.ttf"; }
+            if (bold) { gotBold = true; return "C:\\Windows\\Fonts\\courbd.ttf"; }
+            if (italic) { gotItalic = true; return "C:\\Windows\\Fonts\\couri.ttf"; }
+            return "C:\\Windows\\Fonts\\cour.ttf";
+        }
+        if (normFam == "georgia") {
+            if (bold && italic) { gotBold = true; gotItalic = true; return "C:\\Windows\\Fonts\\georgiaz.ttf"; }
+            if (bold) { gotBold = true; return "C:\\Windows\\Fonts\\georgiab.ttf"; }
+            if (italic) { gotItalic = true; return "C:\\Windows\\Fonts\\georgiai.ttf"; }
+            return "C:\\Windows\\Fonts\\georgia.ttf";
+        }
+        if (normFam == "segoeui") {
+            if (bold && italic) { gotBold = true; gotItalic = true; return "C:\\Windows\\Fonts\\segoeuiz.ttf"; }
+            if (bold) { gotBold = true; return "C:\\Windows\\Fonts\\segoeuib.ttf"; }
+            if (italic) { gotItalic = true; return "C:\\Windows\\Fonts\\segoeuii.ttf"; }
+            return "C:\\Windows\\Fonts\\segoeui.ttf";
+        }
+        if (normFam == "arial") {
+            if (bold && italic) { gotBold = true; gotItalic = true; return "C:\\Windows\\Fonts\\arialbi.ttf"; }
+            if (bold) { gotBold = true; return "C:\\Windows\\Fonts\\arialbd.ttf"; }
+            if (italic) { gotItalic = true; return "C:\\Windows\\Fonts\\ariali.ttf"; }
+            return "C:\\Windows\\Fonts\\arial.ttf";
+        }
+        if (normFam == "tahoma") {
+            if (bold) { gotBold = true; return "C:\\Windows\\Fonts\\tahomabd.ttf"; }
+            return "C:\\Windows\\Fonts\\tahoma.ttf";
+        }
+        if (normFam == "verdana") {
+            if (bold && italic) { gotBold = true; gotItalic = true; return "C:\\Windows\\Fonts\\verdanaz.ttf"; }
+            if (bold) { gotBold = true; return "C:\\Windows\\Fonts\\verdanab.ttf"; }
+            if (italic) { gotItalic = true; return "C:\\Windows\\Fonts\\verdanai.ttf"; }
+            return "C:\\Windows\\Fonts\\verdana.ttf";
+        }
+#elif MACOS
+        if (normFam == "simsun" || normFam == "stsong") { return "/System/Library/Fonts/Supplemental/Songti.ttc"; }
+        if (normFam == "simkai" || normFam == "stkaiti") { return "/System/Library/Fonts/Supplemental/Kaiti.ttc"; }
+        if (normFam == "times") {
+            if (bold && italic) { gotBold = true; gotItalic = true; return "/System/Library/Fonts/Supplemental/Times New Roman Bold Italic.ttf"; }
+            if (bold) { gotBold = true; return "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf"; }
+            if (italic) { gotItalic = true; return "/System/Library/Fonts/Supplemental/Times New Roman Italic.ttf"; }
+            return "/System/Library/Fonts/Supplemental/Times New Roman.ttf";
+        }
+        if (normFam == "georgia") { return "/System/Library/Fonts/Supplemental/Georgia.ttf"; }
+        if (normFam == "courier" || normFam == "consolas") { return "/System/Library/Fonts/Supplemental/Courier New.ttf"; }
+        if (normFam == "arial") { return "/System/Library/Fonts/Supplemental/Arial.ttf"; }
+#elif LINUX
+        if (normFam == "times" || normFam == "georgia") { return "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf"; }
+        if (normFam == "consolas" || normFam == "courier") { return "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf"; }
+        if (normFam == "arial") { return "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"; }
+#endif
+        return "";
+    }
+
+    private static GuiResolvedFont ResolveFontLocked(GuiHost hostInst, string fontFamily, bool bold, bool italic) {
+        string norm = GuiRuntime.NormalizeFontFamily(fontFamily);
+        string key = norm + (bold ? ":B" : ":R") + (italic ? "I" : "");
+        if (GuiRuntime.styledFonts == null) {
+            GuiRuntime.styledFonts = new Dictionary<string, GuiResolvedFont>();
+        }
+        GuiResolvedFont cached = null;
+        if (GuiRuntime.styledFonts.TryGetValue(key, out cached) && cached != null) {
+            if (cached.FontId > 0 && hostInst.GetFont(cached.FontId) != null) {
+                return cached;
+            }
+        }
+        string effNorm = norm;
+#if WINDOWS
+        if (effNorm == "") { effNorm = "msyh"; }
+#endif
+        int resolvedId = 0;
+        bool needFauxBold = bold;
+        bool needOblique = italic;
+        if (norm != "") {
+            resolvedId = GuiRuntime.LoadFamilyFontLocked(hostInst, fontFamily.Trim(), bold ? 700 : 400, italic);
+            TrueTypeFont face = resolvedId > 0 ? hostInst.GetFont(resolvedId) : null;
+            if (face != null) {
+                needFauxBold = bold && face.Weight < 600;
+                needOblique = italic && !face.IsItalic;
+            }
+        }
+        if (resolvedId <= 0 && effNorm != "") {
+            bool gotB = false;
+            bool gotI = false;
+            string p1 = GuiRuntime.ResolveStyledFontPath(effNorm, bold, italic, out gotB, out gotI);
+            resolvedId = GuiRuntime.LoadFontByPathLocked(hostInst, p1);
+            if (resolvedId <= 0 && (bold || italic)) {
+                string p2 = GuiRuntime.ResolveStyledFontPath(effNorm, false, false, out gotB, out gotI);
+                resolvedId = GuiRuntime.LoadFontByPathLocked(hostInst, p2);
+                gotB = false;
+                gotI = false;
+            }
+            if (resolvedId > 0) {
+                needFauxBold = bold && !gotB;
+                needOblique = italic && !gotI;
+            }
+        }
+        if (resolvedId <= 0) {
+            resolvedId = GuiRuntime.EnsureDefaultFontLocked(hostInst);
+            needFauxBold = bold;
+            needOblique = italic;
+        }
+        GuiResolvedFont res = new GuiResolvedFont(resolvedId, needFauxBold, needOblique);
+        if (resolvedId > 0) {
+            GuiRuntime.styledFonts[key] = res;
+        }
+        return res;
+    }
+
+    public static void DrawTextEx(int surfaceId, int x, int y, string text, int color,
+        int fontSize, string fontFamily, bool bold, bool italic, int angleDeg) {
+        if (text == null || text.Length == 0 || fontSize <= 0) { return; }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiResolvedFont rf = GuiRuntime.ResolveFontLocked(hostInst, fontFamily, bold, italic);
+            if (rf == null || rf.FontId <= 0) { return; }
+            float sizePx = (float)fontSize;
+            hostInst.DrawTextStyled(surfaceId, rf.FontId, x, y, text, (uint)color, sizePx, rf.NeedFauxBold, rf.NeedOblique, angleDeg);
+            if (GuiRuntime.textStatEnabled != 0) {
+                GuiRuntime.RecordTextAtlasLocked(text, fontSize, bold);
+                if (GuiRuntime.textStats == null) { GuiRuntime.textStats = new long[16]; }
+                GuiRuntime.textStats[0] = GuiRuntime.textStats[0] + 1L;
+                GuiRuntime.textStats[1] = GuiRuntime.textStats[1] + (long)text.Length;
+            }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static int MeasureTextEx(string text, int fontSize, string fontFamily, bool bold, bool italic) {
+        if (text == null || text.Length == 0 || fontSize <= 0) { return 0; }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiResolvedFont rf = GuiRuntime.ResolveFontLocked(hostInst, fontFamily, bold, italic);
+            if (rf != null && rf.FontId > 0) {
+                float w = 0.0f;
+                float h = 0.0f;
+                hostInst.MeasureText(rf.FontId, text, (float)fontSize, out w, out h);
+                if (w > 0.0f) { return (int)(w + 0.5f); }
+            }
+            return (text.Length * fontSize * 6 + 5) / 10;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static int FontHeightEx(int fontSize, string fontFamily, bool bold, bool italic) {
+        if (fontSize <= 0) { return 0; }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiResolvedFont rf = GuiRuntime.ResolveFontLocked(hostInst, fontFamily, bold, italic);
+            TrueTypeFont font = (rf != null && rf.FontId > 0) ? hostInst.GetFont(rf.FontId) : null;
+            if (font != null) {
+                FontMetrics m = font.GetMetrics((float)fontSize);
+                if (m.IsValid && m.LineHeight > 0.0f) { return (int)(m.LineHeight + 0.5f); }
+            }
+            return (fontSize * 12 + 5) / 10;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static int FontAscentEx(int fontSize, string fontFamily, bool bold, bool italic) {
+        if (fontSize <= 0) { return 0; }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiResolvedFont rf = GuiRuntime.ResolveFontLocked(hostInst, fontFamily, bold, italic);
+            TrueTypeFont font = (rf != null && rf.FontId > 0) ? hostInst.GetFont(rf.FontId) : null;
+            if (font != null) {
+                FontMetrics m = font.GetMetrics((float)fontSize);
+                if (m.IsValid && m.Ascent > 0.0f) { return (int)(m.Ascent + 0.5f); }
+            }
+            return (fontSize * 8 + 5) / 10;
         } finally {
             GuiRuntime.ReleaseLock();
         }
@@ -1688,6 +2023,12 @@ public static class GuiRuntime {
         if (text == null || text.Length == 0 || fontSize <= 0) { return 0; }
         GuiRuntime.AcquireLock();
         try {
+#if MACOS
+            if (GuiRuntime.useNativeDefaultFont) {
+                int nativeMetric = MacCoreText.Measure(text, fontSize);
+                if (nativeMetric > 0) { return nativeMetric; }
+            }
+#endif
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
             int fontId = GuiRuntime.EnsureDefaultFontLocked(hostInst);
             if (fontId > 0) {
@@ -1706,6 +2047,12 @@ public static class GuiRuntime {
         if (fontSize <= 0) { return 0; }
         GuiRuntime.AcquireLock();
         try {
+#if MACOS
+            if (GuiRuntime.useNativeDefaultFont) {
+                int nativeMetric = MacCoreText.FontMetric(fontSize, true);
+                if (nativeMetric > 0) { return nativeMetric; }
+            }
+#endif
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
             int fontId = GuiRuntime.EnsureDefaultFontLocked(hostInst);
             TrueTypeFont font = fontId > 0 ? hostInst.GetFont(fontId) : null;
@@ -1723,6 +2070,12 @@ public static class GuiRuntime {
         if (fontSize <= 0) { return 0; }
         GuiRuntime.AcquireLock();
         try {
+#if MACOS
+            if (GuiRuntime.useNativeDefaultFont) {
+                int nativeMetric = MacCoreText.FontMetric(fontSize, false);
+                if (nativeMetric > 0) { return nativeMetric; }
+            }
+#endif
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
             int fontId = GuiRuntime.EnsureDefaultFontLocked(hostInst);
             TrueTypeFont font = fontId > 0 ? hostInst.GetFont(fontId) : null;

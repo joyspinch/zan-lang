@@ -40,7 +40,7 @@ OnExit()  →  旧 HTML 卸载
 
 ## 运行
 
-IDE 新建项目选本模板，或命令行：
+命令行构建：
 
 ```
 zanc src/main.zan --auto-stdlib -o build/game

@@ -239,7 +239,7 @@ def check_posix_path_alias(relative, canonical_paths):
 
 
 def posix_archive_metadata(archive):
-    match = re.fullmatch(r"zan-ide-([0-9A-Za-z][0-9A-Za-z.+-]*)-(linux|macos)-(x64|arm64)[.]tar[.]gz",
+    match = re.fullmatch(r"zan-sdk-([0-9A-Za-z][0-9A-Za-z.+-]*)-(linux|macos)-(x64|arm64)[.]tar[.]gz",
                          archive.name)
     if not match:
         raise ValueError("Invalid POSIX SDK archive name: " + archive.name)
@@ -382,8 +382,8 @@ def consume_selfhost(sdk, output):
     list_name = "compiler_sources.txt"
     if not (bootstrap / list_name).is_file():
         list_name = "selfhost_sources.txt"
-    entries = (bootstrap / list_name).read_text(encoding="utf-8").splitlines()
-    sources = [bootstrap / safe_relative(entry.strip() + ".zan") for entry in entries if entry.strip()]
+    entries = (line.strip() for line in (bootstrap / list_name).read_text(encoding="utf-8").splitlines())
+    sources = [bootstrap / safe_relative(entry + ".zan") for entry in entries if entry and not entry.startswith("#")]
     if not sources or len(set(sources)) != len(sources) or any(not path.is_file() for path in sources):
         raise ValueError("Incomplete SDK bootstrap sources")
     generations = [toolchain / "bootstrap-gen2.exe", toolchain / "bootstrap-gen3.exe"]

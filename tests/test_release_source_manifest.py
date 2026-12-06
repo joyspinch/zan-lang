@@ -8,8 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-REQUIRED = ["selfhost_fixed_point", "selfhost_diff", "selfhost_production_diff",
-            "selfhost_gen1", "selfhost_ir_golden", "selfhost_exception_ownership"]
+REQUIRED = ["selfhost_fixed_point", "selfhost_diff_gate"]
 
 
 def fake_ctest(arguments):
@@ -146,7 +145,7 @@ def main():
         run(gate_command, contains="Release quality gate passed")
         after_receipt = build / "test-out/release-source-after.json"
         assert after_receipt.exists()
-        for required in ("selfhost_diff", "selfhost_production_diff", "selfhost_exception_ownership"):
+        for required in REQUIRED:
             state.write_text(json.dumps({"missing": required}))
             run(gate_command, False, "Required release tests are missing")
             assert not after_receipt.exists()

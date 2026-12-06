@@ -21,7 +21,7 @@ Following aardio's model:
 There is no `native/{win,linux,macos}/` tree. Native driver binaries live in a
 `drivers/` subdirectory of the module that owns them, one subdirectory per
 target (named after the cross-compile toolchain, see `zan_driver_subdir` in
-`src/compiler/main.c`):
+`src/compiler_c/main.c`):
 
 ```
 packages/Zan.Gui/src/Gui/drivers/           # GUI native driver (zan_gui)
@@ -35,7 +35,7 @@ packages/Zan.Gui/src/Gui/drivers/           # GUI native driver (zan_gui)
 ```
 
 `zanc` discovers every `drivers/driver.manifest` under the stdlib root at
-compile time (`zan_discover_drivers`, `src/compiler/main.c`); on `--publish`
+compile time (`zan_discover_drivers`, `src/compiler_c/main.c`); on `--publish`
 the listed libraries are copied next to the executable (default
 `--link-mode shared`; `--link-mode static` folds a driver into the exe where
 a static archive exists).
@@ -76,7 +76,7 @@ extension methods — live in same-namespace subdirectories (`Exceptions/`,
 `Interop/`, `Extensions/`, like the pre-existing `Models/`): their files
 still declare `namespace System`, and the compiler pulls them in exactly
 like root files (first-file namespace probe in `glob_stdlib_dir`,
-`src/compiler/main.c` — one level deep, every file in such a subdirectory
+`src/compiler_c/main.c` — one level deep, every file in such a subdirectory
 must declare the parent namespace). Keep new non-primitive files out of
 the root: everything loose there gets compiled into every `using System;`
 program.
@@ -176,8 +176,6 @@ packages/                            # 独立拆解的高性能可复用包生�
 ├── Zan.Gui/                         # 纯 Zan 自举的 GUI 原生渲染框架
 │   ├── Zan.Gui.Charts/              # 工业级图表组件
 │   ├── Zan.Gui.DataTable/           # 高性能虚拟化表格
-│   ├── Zan.Gui.CodeEditor/          # 代码编辑器与语法高亮
-│   ├── Zan.Gui.Designer/            # 可视化低代码设计器
 │   ├── Zan.Gui.Browser/             # WebView 与 CEF 双驱动内嵌浏览器
 │   └── Zan.Gui.Cad/, Zan.Gui.Media/, Zan.Gui.Workplace/
 └── Zan.Game/ (+ Zan.Game.Arpg/Board/Cards/Factory/Idle/Tactics) # 游戏引擎架构、物理、寻路、粒子、程序化生成（WFC）与玩法基座
@@ -185,7 +183,7 @@ packages/                            # 独立拆解的高性能可复用包生�
 
 **Compiler builtins vs. stdlib files.** `Console`, `Math`, `String`, `List<T>`,
 `Dict<K,V>`, `StringBuilder` and the array/string types are implemented inside
-the compiler (`src/compiler/builtin_api.c`), so there are no `System/Console.zan`,
+the compiler (`src/compiler_c/builtin_api.c`), so there are no `System/Console.zan`,
 `System/Math.zan`, `System/String.zan`, `Collections/List.zan` or
 `Text/StringBuilder.zan` files. `Convert` and `Environment` have compiler
 builtins complemented by source extensions in `stdlib/System/Convert.zan` and
@@ -198,7 +196,7 @@ a namespace is simply a directory (see §4).
 
 ### 3.1 System.Console
 
-`Console` is a **compiler builtin** (`src/compiler/builtin_api.c`) — there is
+`Console` is a **compiler builtin** (`src/compiler_c/builtin_api.c`) — there is
 no `System/Console.zan` file. Its members are:
 
 ```csharp
@@ -299,7 +297,7 @@ and game-side math in this repository is `double`-dominant).
 ### 3.3 System.Collections.List<T>
 
 `List<T>` is a **compiler builtin** (dynamic array with copy-on-write
-semantics; `src/compiler/builtin_api.c`). Its built-in members are:
+semantics; `src/compiler_c/builtin_api.c`). Its built-in members are:
 
 ```csharp
 // Properties
@@ -651,9 +649,9 @@ Differences from C# (by design or pending compiler work):
 
 ### 3.7 System.Threading — tasks, channels & cancellation (implemented surface)
 
-`Task` is a compiler-builtin type (`src/compiler/builtin_api.c`, `members_task`),
+`Task` is a compiler-builtin type (`src/compiler_c/builtin_api.c`, `members_task`),
 not a library class. A task handle is a `long`; an `async` method is lowered to
-a coroutine state machine (CPS lowering in `src/compiler/irgen/`).
+a coroutine state machine (CPS lowering in `src/compiler_c/irgen/`).
 
 | Form | Meaning |
 |------|---------|
@@ -732,7 +730,7 @@ length) rather than library types — they are the only zero-copy view over
 native memory; there is no managed `ArraySegment<T>`.
 
 The async I/O stack is implemented end to end and verified on Linux, macOS and
-Windows: one readiness/completion reactor (`src/runtime/rt_io.c`) with `epoll`
+Windows: one readiness/completion reactor (`src/runtime_c/rt_io.c`) with `epoll`
 (Linux), `kqueue` (macOS/BSD), `IOCP` (Windows) and `select` (fallback)
 backends; `Socket.*Async` / `AsyncSocket` / `TcpClient` / `TcpListener` /
 `UdpClient` suspend on it.
@@ -960,36 +958,11 @@ bounds. Empty messages, reset and switching to log mode retire the avatar childr
 The former `Control.RenderAt` overloads, which measured and arranged while drawing,
 are removed; hosts prepare layout separately and draw with `RenderTree`.
 
-The IDE's Start and Diff pages are retained children of its shell. Shell
-preparation selects, measures and arranges the visible document page before
-input; painting only renders that prepared tree. Page actions use weak instance
-owners instead of static current-page mailboxes. Diff refreshes observe both
-same-path staged-content changes and acceptance state, and retire queued actions
-when the prepared content changes. Start data reads and recent-project mutations
-share the existing persistence queue; Diff writes run in the background. Completion
-updates the original staging snapshot and only adopts editor results when the
-workspace, tab instance and intervening edits still permit it.
-
-The caption's theme action opens a standard retained `Drawer` through
-`OverlayHost`. Its appearance and motion pages share normal controls, preparation
-and routed input; painting neither rebuilds settings nor registers hit blockers.
-Settings include skin previews, accent, density, opacity, wallpaper, animation
-and background effects. An accent override reaches both skin rules and application
-CSS variables, persists across skin changes and yields to the skin when reset.
-Closing the drawer retires its input before the next
-paint, and an outside press cannot click through to the underlying page.
-The built-in skins are `porcelain` (浅色), `graphite` (石墨) and `navy` (深蓝).
-They share typography, spacing and density; switching skins changes their palette.
-Custom skin packages remain discoverable through `Skin.Names()`. The IDE restores
-saved skin names and falls back to `porcelain` when a saved name is unavailable.
-
-The IDE shell lays out content inside the shaped window's client bounds, excluding
-the outer shadow band. `DockHost.SetCenterReserve(widthPercent, heightPercent)`
-optionally preserves a share of the workspace for its central document area; zero
-retains the default absolute minimum. Preview, preparation and splitter dragging
-use the same geometry resolver. When both side panels exceed the available width,
-they shrink in proportion to their requested extents. Temporary clamping does not
-rewrite saved extents; dragging starts at the currently visible splitter.
+`App.SetThemeSettingsAction(action)` registers the application callback for the
+window caption's theme button. `App.SetAccent(argb)` applies an accent override
+that persists across skin changes. Passing `0` restores the skin accent.
+`Skin.BuiltInNames()` lists the built-in skins and `Skin.DefaultName()` returns
+`porcelain`. `Skin.Names()` also discovers custom skin packages.
 
 `App.AutomationRoot()` observes the current live layout host, falling back to the
 input root when no control owns that layout scope. UiDriver tree snapshots use
@@ -1035,7 +1008,7 @@ Sources: [Control lifecycle](../packages/Zan.Gui/src/Gui/Core/Control/Control.Li
 When the compiler encounters `using System.IO`, it **auto-includes every
 `*.zan` file in the `System/IO/` directory** of the stdlib root
 (`scan_using_tokens` → `auto_include_namespace` → `glob_stdlib_dir` in
-`src/compiler/main.c`):
+`src/compiler_c/main.c`):
 
 1. All `*.zan` files directly under `<stdlib_path>/System/IO/` (one level —
    subdirectories are separate namespaces that need their own `using`).
@@ -1063,12 +1036,12 @@ subdirectory:
    On macOS, a versioned driver may provide `<lib>.bundle`; when
    `lib<lib>.dylib` is absent, the compiler links the first safe filename in
    that manifest.
-2. `zan_discover_drivers` (`src/compiler/main.c`) scans the stdlib root for
+2. `zan_discover_drivers` (`src/compiler_c/main.c`) scans the stdlib root for
    every manifest and indexes the per-target driver directories
    (`win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`, `linux-riscv64`,
    `macos-x64`, `macos-arm64` — matching the cross-compile toolchain names).
 3. Native code is called from Zan through `[DllImport]`/`extern` declarations
-   (e.g. `packages/Zan.Gui/src/Gui/Backend/Win32/Win32Shell.zan`); the driver DLL/SO is loaded at
+   (e.g. `packages/Zan.Gui/src/Gui/Platform/Windows/Win32Shell.Window.zan`); the driver DLL/SO is loaded at
    runtime.
 4. On `--publish`, the manifest's libraries are copied next to the output
    executable (`--link-mode shared`, the default) or folded in where a static
@@ -1078,7 +1051,7 @@ subdirectory:
 
 Platform-specific code uses `#if` directives with the predefined symbols
 `WINDOWS`, `WIN32`, `LINUX`, `MACOS`, `APPLE`, `ARM64`, `X86_64`, `RISCV64`,
-`WASM32`, `WASI`, `MUSL` and `ZAN` (defined in `src/compiler/main.c`; the
+`WASM32`, `WASI`, `MUSL` and `ZAN` (defined in `src/compiler_c/main.c`; the
 stdlib itself is written against these, e.g. `#if WINDOWS`):
 
 ```csharp

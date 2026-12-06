@@ -39,7 +39,7 @@
   App 在模态层之前绘制已准备的普通窗口与队列；消费者不再调用 RenderStack 或
   取得 QueueHost 手动布局绘制，避免双绘与第二套所有权。借用 LayoutChildren 不等于
   真实绘制子树；页脚替换必须同步实际采用的 child 身份，最小化命中按当前任务条几何。
-  IDE 已重编并通过 retained-input；这不替代 IDE 完整布局或实机验收。
+  retained-input 回归覆盖组件输入，整窗布局与实机交互需单独验证。
 - **聚合命中保留完整排除列表，测量重入按 App 分域**：HUD 与 fallback 的每级
   HitTest 都透传同一 `excludedSubtrees` 列表，不能只保留首项。测量回调转移同一控件
   到另一 App 时允许新宿主重测，拒绝回到仍在活动测量栈中的 App；finally 释放临时
@@ -137,7 +137,7 @@
   额外模拟一次 Change。RGB 编辑保留独立 alpha，不能用取色器回填覆盖透明度。
   2026-11-11 `scene_designer_inspector` 严格 golden probe 已覆盖真实离屏输入、
   单次/无变化提交、Undo、anchor、RGB/alpha、资源字段、滚动与根/行身份稳定；
-  `scene_designer_color` 颜色 probe 亦通过，不外推为 IDE 实机或正式 CTest 通过。
+  `scene_designer_color` 颜色 probe 亦通过，仅覆盖该探针的断言。
 - **嵌入区域的布局、绘制与输入共用同一几何**：HUD 在输入前调用
   `SetBounds(x,y,width,height)`（App 坐标）与 `Bind(app)`，共享 prepare 对同一树
   Measure/Arrange；绘制只调用 `Paint(app)` 消费准备结果，不再绑定、布局或重置区域。
@@ -153,7 +153,7 @@
   RenderTree 本身不接输入，不另算命中坐标、不重新收养控件。关闭 dock/离页显式
   隐藏，HudLayer.SetVisible(false) 只退休本层输入。2026-11-11 检查器 probe 的滚动、
   hidden 焦点与根稳定属于历史局部结果；后续各消费方的 capture 释放、连续输入和重入
-  直接对照当前源码与对应回归证据确认，不能外推为完整 IDE、Gallery/tools 或实窗完成。
+  直接对照当前源码与对应回归证据确认，不能外推为完整工具或实窗完成。
 
 - **铁律:控件自己负责绘制,使用处只配置**(实例化→配属性→喂数据→摆位置)。
   禁止在使用处用 Canvas 原语重画已有控件——组件修好后示例还在按旧画法显示,

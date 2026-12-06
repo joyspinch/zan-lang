@@ -6,7 +6,7 @@
 
 ## 现状与问题
 
-- 按名构造控件（HTML 标签、设计器文档、`Html.Clone`、FormBuilder）走
+- 按名构造控件（HTML 标签、`Html.Clone`）走
   `ControlFactory.Create(kind)`，查的是运行期手工注册表。
 - 注册表靠各包的 `XxxBootstrap.Install()` 手写 kind→构造器名单（Zan.Gui 一份 74 条，
   DataTable/Cef 各一份），仓内 87 处调用方要记得调用；漏调则按名构造静默返回 null。
@@ -18,7 +18,7 @@
 
 ## 落地实现
 
-- **合成**（`src/compiler/driver/main_synth.c` `zan_synth_control_catalog`）：编译单元含
+- **合成**（`src/compiler_c/driver/main_synth.c` `zan_synth_control_catalog`）：编译单元含
   `Gui.ControlFactory` 时，扫描全部类声明，凡 public（非 internal/private）、非抽象、
   非静态、继承链上有 `Gui.Control`、有可访问无参构造器（或未声明构造器）的类按
   类名入目录；生成 `__ZanControlCatalog.Create(kind)`（逐 kind 字符串比较）与 `Kinds()`。
@@ -29,7 +29,7 @@
   `case_zanc2_gui_control_catalog` / `case_zanc2_gui_html_props_equivalence`。
 - **`[ControlKind]`**：`Name`（额外 kind，默认类名）、`Factory`（静态工厂方法名）、
   `Of`（泛型闭合实参）。泛型控件只有声明了 `Of` 才入目录。
-- **拉入**（`src/compiler/driver/prune_reach.c` `pi_catalog_*`）：`zan.pkg` 顶层
+- **拉入**（`src/compiler_c/driver/prune_reach.c` `pi_catalog_*`）：`zan.pkg` 顶层
   `catalog = "Ns1 Ns2"` 声明目录命名空间。程序引用了 `ControlFactory`、且某个已编译文件
   `using` 了该命名空间时，**声明包自己的**、声明命名空间恰为该命名空间的文件整体拉入。
   兄弟包写进同一命名空间的文件（如 Zan.Gui.Workplace 的 `Gui.Widget`）不随之拉入；
@@ -60,7 +60,7 @@ checker 在编译单元里收集**控件类**：非抽象、继承链上有 `Gui
 有可访问的无参构造器（或带 `[ControlKind]` 工厂，见 3）。在唯一的调用点
 `ControlCatalog.Synthesized()` 原地合成一个工厂委托实参（合成静态类
 `__ZanControlCatalog`，`Create(string kind)` 是按 kind 的字符串分派、`Kinds()`
-返回名单），与 `__ZanActionDispatch` 同一合成路径（`src/compiler/driver/main_synth.c`）。
+返回名单），与 `__ZanActionDispatch` 同一合成路径（`src/compiler_c/driver/main_synth.c`）。
 
 - kind = 类名（与 `Control.Kind()` 默认值一致，见阶段 2b）；大小写不敏感匹配保留。
 - 泛型控件不参与默认发现；需要时用 `[ControlKind]` 指定闭合类型（见 3）。
@@ -70,8 +70,8 @@ checker 在编译单元里收集**控件类**：非抽象、继承链上有 `Gui
 
 | 选项 | 行为 | 代价 |
 |---|---|---|
-| **A（推荐）声明式目录命名空间** | 包清单声明哪些目录是「控件目录」（如 Zan.Gui 的 `src/Gui/Widget`、DataTable 的组件目录）；程序一旦用到按名构造（引用了 `ControlFactory`/`Html` 装载/设计器），这些目录整体拉入编译图 | 与今天 `Form.Show → Install` 的实际效果等价，零行为变化；二进制体积不变 |
-| B 严格编译图 | 只有程序代码里实际引用过的控件类型才可按名构造；按名构造未编译的 kind 抛异常 | 体积最小；但运行期装载 HTML/设计文档的应用要自己引用用到的控件类型，否则运行期报错 |
+| **A（推荐）声明式目录命名空间** | 包清单声明哪些目录是「控件目录」（如 `packages/Zan.Gui/src/Gui/Widgets`、DataTable 的组件目录）；程序一旦用到按名构造（引用了 `ControlFactory` 或 `Html` 装载入口），这些目录整体拉入编译图 | 与今天 `Form.Show → Install` 的实际效果等价，零行为变化；二进制体积不变 |
+| B 严格编译图 | 只有程序代码里实际引用过的控件类型才可按名构造；按名构造未编译的 kind 抛异常 | 体积最小；但运行期装载 HTML 的应用要自己引用用到的控件类型，否则运行期报错 |
 
 按名构造未命中：`Create` 保持返回 null（HTML 未知标签回落 `Element` 依赖它），
 必须命中的调用方用新增的 `ControlFactory.Require`（抛异常，消息指明 kind 不在目录中）。
@@ -100,5 +100,5 @@ public class ListView<T> : Control { … }
 
 - conformance：用户自定义控件自动入目录；`[ControlKind]` 别名与泛型闭合；未命中抛异常；
   不同编译单元/包的控件均可发现。
-- 等价：`control_factory_equivalence`（名单与构造结果逐 kind 对齐）、HTML/设计器相关用例。
+- 等价：`control_factory_equivalence`（名单与构造结果逐 kind 对齐）、HTML 装载相关用例。
 - 选项 A 下二进制体积对照不变。

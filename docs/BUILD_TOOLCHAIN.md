@@ -2,7 +2,7 @@
 
 配错工具链的代价不是"编译失败"这么轻：CMake 缓存一旦被写成错误的编译器，
 `cmake --build build --target zanc` 会在链接阶段失败，而 ninja 会先删除输出，
-于是 `build\zanc.exe` 直接消失，所有测试与 IDE 构建一起挂掉。所以每个平台的
+于是 `build\zanc.exe` 直接消失，依赖编译器的测试与构建也会失败。所以每个平台的
 配置命令固定写在这里，照抄即可，不要临时"找一个能用的编译器"。
 
 ## Windows x64（唯一受支持的配置）
@@ -34,28 +34,6 @@ cmake --build build
 Remove-Item build\CMakeCache.txt -Force
 Remove-Item build\CMakeFiles -Recurse -Force
 ```
-
-### Windows IDE 构建
-
-`scripts/build_ide.ps1` 默认以 `--publish` 构建到 `build\ZanIDE.exe`。
-`-OutputPath` 可指定仓库 `build/` 下的绝对或相对 `.exe` 路径；脚本创建父目录，
-旧产物的 `.prev.exe`、依赖清单和生成的版本源码都跟随该输出，隔离输出不会轮换
-共享的 `build\ZanIDE.exe`。输出路径及其父目录不得经过 junction 或符号链接。
-
-`-Version` 接受三段或四段数字，每段为 `0..65535`；省略时读取根目录 `VERSION`。
-版本输入生成在输出目录中，不改写受控 `VERSION` 或 `IdeVersion.zan`。
-驱动、资源对象和响应文件仍使用共享构建目录，所以自定义输出也必须拿同一把 build gate：
-
-```powershell
-& scripts/build_gate.ps1 -Name build -Script {
-    & scripts/build_ide.ps1 -Version 0.2.22.1001 `
-        -OutputPath build/test-out/ide-update-complete/baseline/ZanIDE.exe `
-        -SkipDesignGeneration
-}
-```
-
-`-SkipDesignGeneration` 仅用于已有设计半件和注册表均与设计稿同步的构建，避免重写这些
-已有输入；默认仍重新生成。该开关不检查输入是否同步，设计稿或组件注册有变动时应省略。
 
 ## Linux 静态交叉运行时
 
@@ -102,11 +80,12 @@ PowerShell 侧统一走 [`scripts/toolchain_paths.ps1`](../scripts/toolchain_pat
 | 用途 | 环境变量 / cache 覆盖 | 自动探测 |
 |---|---|---|
 | 组装 `mingw/` 链接包（`bundle_toolchain.cmake`、`CMakeLists.txt`） | `ZAN_MINGW_ROOT`（CMake cache 或环境；空 = 自动）、`MINGW_ROOT`、`MINGW_HOME` | PATH 上的 `x86_64-w64-mingw32-gcc` / `gcc`，再枚举 MSYS2 `mingw64/ucrt64/clang64`、TDM-GCC、`mingw64`、scoop、用户目录 |
-| `scripts/build_ide.ps1` 的 clang | `ZAN_CLANG`、`ZAN_LLVM_ROOT`、`LLVM_ROOT`、`LLVM_HOME` | PATH，再枚举 `LLVM_DIR` 推导根、`~/.mozbuild/clang`、vswhere 报告的每个 VS 的 `VC\Tools\Llvm\x64`、`Program Files\LLVM` |
-| `scripts/publish_ide.ps1` 打包 gdb | `ZAN_GDB_DIR`、`ZAN_GDB`、`MINGW_ROOT`、`MINGW_HOME` | PATH，再枚举 MinGW 根（同上） |
-| zan-dap 运行时找 gdb（`src/dap/debugger.c`） | `ZAN_GDB` / `ZAN_GDB_EXE`、`ZAN_GDB_DIR`、`MINGW_ROOT`、`MINGW_HOME` | zan-dap 同目录，再 PATH，再枚举标准 MinGW 根 |
+| 原生驱动编译用的 clang | `ZAN_CLANG`、`ZAN_LLVM_ROOT`、`LLVM_ROOT`、`LLVM_HOME` | PATH，再枚举 `LLVM_DIR` 推导根、`~/.mozbuild/clang`、vswhere 报告的每个 VS 的 `VC\Tools\Llvm\x64`、`Program Files\LLVM` |
+| 打包 gdb | `ZAN_GDB_DIR`、`ZAN_GDB`、`MINGW_ROOT`、`MINGW_HOME` | PATH，再枚举 MinGW 根（同上） |
+| zan-dap 运行时找 gdb（`src/dap_c/debugger.c`） | `ZAN_GDB` / `ZAN_GDB_EXE`、`ZAN_GDB_DIR`、`MINGW_ROOT`、`MINGW_HOME` | zan-dap 同目录，再 PATH，再枚举标准 MinGW 根 |
 | FreeType 源码（wasm32 / OHOS 驱动） | `ZAN_FREETYPE_ROOT`、`FREETYPE_SRC`、`FREETYPE_INC` | `%USERPROFILE%\firefox\modules\freetype2` 等用户级 checkout |
-| HarmonyOS SDK（IDE 发布） | `ZAN_OHOS_SDK`、`DEVECO_SDK_HOME`、`ZAN_DEVECO_HOME`、`DEVECO_ROOT` | Windows `%LOCALAPPDATA%\Huawei\DevEcoStudio\sdk`、`%ProgramFiles%\Huawei\DevEco Studio\sdk`；macOS `/Applications/...`、`~/Library/Huawei/...` |
+| OpenHarmony NDK（`build_cross_rt.cmd`） | `OHOS_NDK`、`ZAN_OHOS_SDK` | 检查 SDK 根目录下的 `native\llvmin\clang.exe`，缺失时使用 Zig |
+| HarmonyOS DevEco Studio（`package_mobile.ps1`） | `ZAN_DEVECO_HOME`、`DEVECO_ROOT`、`DEVECO_SDK_HOME` | Windows Huawei 安装目录、用户目录和 macOS `/Applications/DevEco-Studio.app/Contents` 等，要求 `sdk/default/openharmony/native` |
 | release.yml 的 diaguids.lib | `ZAN_DIAGUIDS` | 解压后的 LLVM 目录递归查找，再经 `vswhere` 遍历所有 VS 安装 |
 
 release.yml 的 LLVM 版本不再写在 workflow 里，而是从 `deps/checksums.txt` 中
@@ -114,14 +93,16 @@ release.yml 的 LLVM 版本不再写在 workflow 里，而是从 `deps/checksums
 
 ## 自举与交叉链接
 
-- 自举闭环由 CMake 目标 `zanc2_stage2` 驱动（`zanc` 编出 gen1=`zanc2`，gen1 再编出
-  gen2=`zanc2_stage2` 并跑 `--check-only` 门）。**字节级固定点（gen1/gen2 产出逐字节一致）
-  尚未成立**：当前实测两者 IR 差 17,462 行 / 91,895 字节、17/161 类的符号 ID 漂移，
-  归零工作见 TASKS.md `B-ID249`。旧链的 `scripts\bootstrap.*`（以 clang 链接 IR 做
-  gen0→gen3 字节比对）随 `src/selfhost/` 退役一并删除。
+- 自举闭环由 CMake 默认目标 `zanc2` / `zanc2_stage2` 与 ctest `selfhost_fixed_point` 驱动。
+  **纯 Zan 链归一化后字节级固定点已成立**（`zanc2_stage2 == gen3 == gen4` 逐字节一致，仅原始 PE 构建戳不同）；
+  `gen1`（Stage0 C 宿主产出）与 `gen2`（纯 Zan 宿主产出）因运行时与符号发射形态不同而不等，随 `B-ID238` Stage0 退役收口（详参 `TASKS.md` `B-ID249`）。
+  旧链 `scripts\bootstrap.*` 已随旧自举参考链退役一并删除。
+- 从已有纯 Zan SDK 自举时，在 CMake 配置命令中加入 `-DZAN_BOOTSTRAP_SEED=<宿主编译器绝对路径>`。
+  种子先从当前源码生成 Core，再编译 `zanc2`。Windows 构建 `zanc2_stage2`，Linux/macOS 构建 `zanc2_stage2_bin`。
+  种子应位于本次构建的编译器输出之外，并配有该宿主所需的 LLVM 和链接工具。此配置下，由 conformance 源清单注册的 `case_*` 和 `case_det_*` 使用自编的第二代。整个 SDK 的默认 `zanc` 仍由 Stage0 构建。
+- 验证源码运行时时，将 `ZAN_RUNTIME_SRC` 指向 SDK 提供的有效运行时源码目录，将 `ZAN_RUNTIME_CACHE_DIR` 指向独立空目录，再从该环境启动候选编译器。Core 和有源码的配套单元从指定源树编译，后续构建复用缓存。显式 `--runtime-obj` 可为固定点各代指定同一个 Core。平台工具链和原生库仍按目标提供。
 - zanc 自己的链接 ABI 是 `x86_64-w64-windows-gnu`（自带 mingw 工具链包），
-  所以给 IDE 编译的原生运行时也用
-  `clang --target=x86_64-w64-windows-gnu`（见 `scripts\build_ide.ps1`），
+  所以给原生运行时交叉编译时也用 `clang --target=x86_64-w64-windows-gnu`，
   这跟上面构建 zanc 用的 MSVC ABI 是两条独立的链，不要混用。
 - Windows 开发/发布工具链同时分发 `ld.lld.exe`、`ld.exe` 和 `mingw/`。
   Windows 原生 EXE 必须使用随编译器分发的 LLVM MinGW/PE 链接器 `ld.lld.exe`，

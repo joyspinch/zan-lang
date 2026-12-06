@@ -88,6 +88,6 @@ POSIX 按 `/` 处理路径并保留文件名中的反斜杠。`Path.Combine` 支
 
 ## 消费者
 
-- ZanIDE（MarketplaceInstall/Package 的 Tar、编辑器 IO）、`Zan.Data`（Xlsx 的 Zip）、
+- `Zan.Data`（Xlsx 的 Zip）、
   `Zan.Gui`（QrCode）、`Zan.Game`
 - conformance：io/compress 域用例从仓库根编译即可（包发现自动拉入）

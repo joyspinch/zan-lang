@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """样式审计：产品壳的 CSS 里不允许再出现裸像素的间距/尺寸与裸时长。
 
-背景：这套界面曾经有**五套尺子**同时在跑——Space/Radius/WidgetSize 三份
+背景：这套界面曾经有**多套度量**同时在跑——Space/Radius/WidgetSize 三份
 "规范"常量（几乎没人用）、Theme 的默认度量（真正生效的那一套）、
-base.css 里手写的裸像素、ide.css 里手写的裸像素、以及 14 套皮肤包各自的
-裸像素。相邻表面的内边距因此对不齐（同一个"卡片内衬"可能是 8 也可能是
+base.css 和各皮肤包里手写的裸像素。相邻表面的内边距因此对不齐（同一个"卡片内衬"可能是 8 也可能是
 18），这是"看着不精致"最主要的来源。现在统一到一处：
 
   * 规范：packages/Zan.Gui/src/Gui/Styling/{Space,Radius,WidgetSize,Motion}.zan
@@ -50,9 +49,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # 受管文件：产品壳的样式表。皮肤包（packages/Zan.Gui.Themes/skins/*）是
 # 各皮肤自己的观感，允许更有个性，按需用 --all 一并报出。
 MANAGED = [
-    'packages/Zan.Gui/src/Gui/skins/base.css',
+    'packages/Zan.Gui/skins/base.css',
 ]
-SKINS = ['packages/Zan.Gui.Themes/skins/*/skin.css']
+SKINS = ['packages/Zan.Gui/skins/*/skin.css']
 
 # 间距阶梯：Space 的 8pt 网格（0/2/4/8/12/16/24/32/48）。
 LADDER = {0, 1, 2, 4, 8, 12, 16, 24, 32, 48}
@@ -84,6 +83,7 @@ def audit_motion(lineno, prop, value):
             return (lineno, prop, value,
                     '动效时长只认 --anim-* 令牌（这里是 %s）' % name)
     rest = VAR_REF.sub('', value)
+    rest = re.sub(r'(?:steps|cubic-bezier)\([^)]*\)', '', rest)
     if re.search(r'\d', rest):
         return (lineno, prop, value,
                 '动效时长必须用 var(--anim-fast/medium/slow)')

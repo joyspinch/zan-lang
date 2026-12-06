@@ -6,18 +6,18 @@ Zan 是使用 C# 风格语法、经 LLVM 提前编译为原生程序的独立语
 
 ## 1. 获取完整的 SDK
 
-官方发行入口是 [joyspinch/zanlang](https://github.com/joyspinch/zanlang)。它是 IDE 与 SDK 的二进制发行仓库；本文列出的编译器源码路径属于维护仓库，并不表示这些文件可以在发行仓库按同一路径浏览。
+官方发行入口是 [joyspinch/zanlang](https://github.com/joyspinch/zanlang)。它是 SDK 的二进制发行仓库；本文列出的编译器源码路径属于维护仓库，并不表示这些文件可以在发行仓库按同一路径浏览。
 
 1. 先读发行仓库当前 README 和 [AI_README.md](https://github.com/joyspinch/zanlang/blob/main/AI_README.md)。
 2. 按发行说明使用 GitHub 的 Code → Download ZIP，完整解压归档。
-3. 保留 `ZanIDE.exe`、`toolchain/`、`stdlib/`、随包 DLL 与其他配套目录的相对位置。
-4. 启动 `ZanIDE.exe`，或从终端调用 `toolchain/zanc.exe`。
+3. 保留 `toolchain/`、`stdlib/`、随包 DLL 与其他配套目录的相对位置。
+4. 从终端调用 `toolchain/zanc.exe`。
 
 常规使用已打包 SDK 不需要自行构建编译器，也不需要另外安装 LLVM/clang。不要只复制一个 `zanc.exe`，它还需要配套运行时、链接工具和库。
 
 本文用 `D:\Zan` 代表 SDK 安装目录，用 `D:\work\hello-zan` 代表项目目录。请替换为本机真实路径；项目建在 SDK 目录之外。
 
-其他系统的原生 IDE 下载、交叉编译目标和 GUI 支持是不同事项。先核对发行包实际内容，再读[平台与发布](platforms.md)，不要把 sysroot 目录当作对应平台 IDE 安装包。
+其他系统的原生 SDK 下载、交叉编译目标和 GUI 支持是不同事项。先核对发行包实际内容，再读[平台与发布](platforms.md)，不要把 sysroot 目录当作对应平台 SDK 安装包。
 
 ## 2. 确认编译器并建立项目
 
@@ -40,7 +40,7 @@ hello-zan/
   build/
 ```
 
-IDE 创建的项目可以有 `zan.proj`、资源与模板配置；命令行入门不必先理解全部工程配置。
+项目可以有 `zan.proj`、资源与模板配置；命令行入门不必先理解全部工程配置。
 
 ## 3. 保存完整的 Hello 程序
 

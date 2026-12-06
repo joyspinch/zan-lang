@@ -55,7 +55,7 @@
   压缩资源解密临时块在解压后释放，最终 raw 缓存与文本视图按资源生命周期保留；
   重复读取须复用缓存，不能把不可达的中间块当长期缓存。生成侧用 IR/libc 实现，
   避免新增符号使既有交叉运行时对象断链。回归：`case_file_embed_bytes`、
-  `conformance_embed_compress`、`runtime_embed_string_abi`；IDE 首绘曾因 raw 串缺头，
+  `conformance_embed_compress`、`runtime_embed_string_abi`；GUI 应用首绘曾因 raw 串缺头，
   retain 向前探测跨 guard 页 AV，最小真实 embed+collection 探针先以缺头断言证红。
   **文本缓存锁不保护解码状态**：read/bytes 必须共用同一 gate，在读 entry flags 与
   data 之前取得，覆盖完整解密/解压及指针、长度发布；成功/失败/raw 出口都释放后

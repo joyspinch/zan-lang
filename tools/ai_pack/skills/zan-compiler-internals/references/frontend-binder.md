@@ -34,7 +34,7 @@
   判定器：`generic_delegate_ctor_methodgroup`（RowOf/CellOf、重载、named/reordered），
   `cs_b04_named_args`、`params_optional_combination`、`diag_method_group_selected_signature`
   与 `diag_method_group_selected_receiver`；另用错误 T 的 ctor 探针确认 E2037 仍拒绝。
-  直接委托赋值绿不代表泛型 ctor 绿，最小探针通过后仍须重建实际 IDE 消费者。
+  直接委托赋值绿不代表泛型 ctor 绿，最小探针通过后仍须重建实际消费该泛型构造器的程序。
 
 - **cctor 与实例构造器分属不同判重集合（2026-11-18 host 实证）**：
   `static C()` 与 `public C()` 的空参数表相同，但可同时声明，且不能依赖声明先后。

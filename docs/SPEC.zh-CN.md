@@ -129,6 +129,10 @@ using System;
 using System.Collections.Generic;
 ```
 
+类型可以与命名空间具有相同的完整名称，包括从子命名空间推导出的父命名空间。
+例如，`Gui.Backend.Platform` 可用来访问类型的静态成员，`Gui.Backend.Platform.Abstractions`
+可用来引用子命名空间。声明顺序不影响解析结果。
+
 ### 4.2 结构体 (struct)
 - 默认零值初始化，栈上分配，赋值进行值拷贝。
 - 支持 `[StructLayout]` 属性声明 C 兼容内存布局。

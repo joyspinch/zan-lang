@@ -55,17 +55,17 @@ function initDifferences() {
     'BINDING IN THE COMPILER': ['让数据与界面连起来', '用简洁赋值表达双向绑定，由编译器检查支持的形式。'],
     'SOURCE-AWARE COMPILATION': ['源码可查，依赖按需加载', '开发者和 AI 都能查实现，编译器按引用加载源码。'],
     'PUBLISH WHAT YOU USE': ['用到的驱动，一起交付', '发布时收集应用需要的原生驱动与依赖。'],
-    'THE IDE IS A ZAN APP': ['用 Zan，造 Zan 的工具', 'ZanIDE 使用自己的 GUI 组件，设计器预览真实控件树。'],
+    'LANGUAGE AND DEBUG SERVICES': ['在编辑器中使用语言工具', '通过 LSP 和 DAP 接入代码补全、诊断及调试。'],
     'CONTEXT THAT CAN BE QUERIED': ['让 AI 有据可查', '通过工具查询真实签名、源码索引与编译诊断。'],
   };
   $('#difference-cards').innerHTML = differences.map((item, index) => {
     const [title, description] = previews[item.label] || [item.title, item.description];
-    return `<article class="difference-card"><p class="eyebrow">0${index + 1} / ${item.label}</p><h3>${escape(title)}</h3><p>${escape(description)}</p><details class="detail-disclosure"><summary>了解能力与使用边界</summary><p>${escape(item.description)}</p><div class="difference-detail">${escape(item.detail)}</div>${downloadLink('获取 IDE 与相关包')}</details></article>`;
+    return `<article class="difference-card"><p class="eyebrow">0${index + 1} / ${item.label}</p><h3>${escape(title)}</h3><p>${escape(description)}</p><details class="detail-disclosure"><summary>了解能力与使用边界</summary><p>${escape(item.description)}</p><div class="difference-detail">${escape(item.detail)}</div>${downloadLink('获取 SDK 与相关包')}</details></article>`;
   }).join('');
 }
 
 function initSetup() {
-  $('#ai-setup').innerHTML = `<article class="setup-card"><span class="setup-number">01</span><h3>下载并打开 ZanIDE</h3><p>当前提供 Windows SDK。在发布仓库选择 Code → Download ZIP，完整解压后打开 ZanIDE.exe。</p>${downloadLink('获取 ZanIDE 与 SDK')}<small>这是已打包的开发工具，日常使用无需自行编译工具链。</small><details class="detail-disclosure"><summary>检查目录与获取方式</summary><p>以 <code>D:\\Zan</code> 为例，确认 SDK 包含 <code>tools/zan-mcp.exe</code> 与 <code>toolchain/zanc.exe</code>。ZanIDE 也可从“新建项目”选择模板。</p><p>保留完整目录与随附的 DLL、toolchain、stdlib；项目放在 SDK 目录之外。其他系统与额外包的可用情况以发布仓库说明为准。</p></details></article><article class="setup-card"><span class="setup-number">02</span><h3>初始化 AI 接入</h3><p>替换示例路径，在 PowerShell 中运行。</p><div class="setup-command"><pre id="init-command">${escape(setupCommand)}</pre><button class="copy-action" data-copy-target="init-command">复制 PowerShell 命令 ↗</button></div><details class="detail-disclosure"><summary>会安装什么？已有配置如何处理？</summary><p>安装项目规则、技能，以及 Claude Code、Cursor、VS Code 的配置。已有文件默认跳过，不会自动合并配置；它还不会创建应用代码。</p></details></article><article class="setup-card"><span class="setup-number">03</span><h3>连接并确认</h3><p>用 AI 编辑器打开项目，启用 MCP，让 AI 调用 <code>zan_start_here</code>。</p><button class="text-link" data-guide="ai">查看三个编辑器的具体配置 ↗</button><details class="detail-disclosure"><summary>确认项目与排查连接</summary><p>打开 <code>D:\\work\\hello-zan</code>（替换为实际项目路径），按客户端提示启用项目 MCP，确认工具看到的是这个项目。</p><p>若工具没有出现：检查配置中的 SDK 路径、项目目录及客户端启用状态。已有 MCP 配置时，请手动合并 zan 节点。</p></details></article>`;
+  $('#ai-setup').innerHTML = `<article class="setup-card"><span class="setup-number">01</span><h3>下载并解压 Zan SDK</h3><p>按发布仓库的当前说明获取 Windows SDK，完整解压后从终端调用编译器。</p>${downloadLink('获取 Zan SDK')}<small>这是已打包的开发工具，日常使用无需自行编译工具链。</small><details class="detail-disclosure"><summary>检查目录与获取方式</summary><p>以 <code>D:\\Zan</code> 为例，确认 SDK 包含 <code>tools/zan-mcp.exe</code> 与 <code>toolchain/zanc.exe</code>。</p><p>保留完整目录与随附的 DLL、toolchain、stdlib；项目放在 SDK 目录之外。其他系统与额外包的可用情况以发布仓库说明为准。</p></details></article><article class="setup-card"><span class="setup-number">02</span><h3>初始化 AI 接入</h3><p>替换示例路径，在 PowerShell 中运行。</p><div class="setup-command"><pre id="init-command">${escape(setupCommand)}</pre><button class="copy-action" data-copy-target="init-command">复制 PowerShell 命令 ↗</button></div><details class="detail-disclosure"><summary>会安装什么？已有配置如何处理？</summary><p>安装项目规则、技能，以及 Claude Code、Cursor、VS Code 的配置。已有文件默认跳过，不会自动合并配置；它还不会创建应用代码。</p></details></article><article class="setup-card"><span class="setup-number">03</span><h3>连接并确认</h3><p>用 AI 编辑器打开项目，启用 MCP，让 AI 调用 <code>zan_start_here</code>。</p><button class="text-link" data-guide="ai">查看三个编辑器的具体配置 ↗</button><details class="detail-disclosure"><summary>确认项目与排查连接</summary><p>打开 <code>D:\\work\\hello-zan</code>（替换为实际项目路径），按客户端提示启用项目 MCP，确认工具看到的是这个项目。</p><p>若工具没有出现：检查配置中的 SDK 路径、项目目录及客户端启用状态。已有 MCP 配置时，请手动合并 zan 节点。</p></details></article>`;
   const idea = $('#project-idea');
   const custom = $('#project-custom');
   const updatePrompt = () => { $('#project-prompt').textContent = projectPrompt(idea.value, custom.value); };
@@ -150,8 +150,8 @@ function initEcosystem() {
 function enhanceGuides() {
   searchItems.push(...[
     ['为什么选择 Zan', '开发者、新手、AI 智能体的三条入门路径', 'why-zan', 'spark'],
-    ['用 AI 开始', '复制一句话，让 AI 引导下载 IDE、准备环境并做出作品', 'ai-start', 'spark'],
-    ['下载 IDE 与相关包', '官方发布、版本说明与可用的 IDE / SDK', 'start', 'box'],
+    ['用 AI 开始', '复制一句话，让 AI 引导下载 SDK、准备环境并做出作品', 'ai-start', 'spark'],
+    ['下载 SDK 与相关包', '官方发布、版本说明与可用的 SDK', 'start', 'box'],
     ['原生平台支持', 'Windows Linux macOS Android iOS OpenHarmony WASI', 'platforms', 'chip'],
     ['Zan 的差异化', '按需编译、源码驱动、界面与应用交付', 'difference', 'code'],
   ].map(([title, description, section, iconName]) => ({ title, description, section, kind: 'SECTION', icon: iconName })));

@@ -56,6 +56,18 @@ public class NativeLinker {
     public static string FindTool(string toolName, string explicitClang) {
         bool isWin = OperatingSystem.IsWindows();
         string exeName = (isWin && !toolName.EndsWith(".exe")) ? (toolName + ".exe") : toolName;
+
+        string procPath = Environment.ProcessPath;
+        if (procPath != null && procPath.Length > 0) {
+            string exeDir = Path.GetDirectoryName(procPath);
+            if (exeDir != null && exeDir.Length > 0) {
+                string bundled = exeDir.Replace("\\", "/") + "/" + exeName;
+                if (File.Exists(bundled)) {
+                    return bundled;
+                }
+            }
+        }
+
         string clangPath = NativeLinker.FindClang(explicitClang);
         string clangDir = Path.GetDirectoryName(clangPath);
         if (clangDir != null && clangDir.Length > 0) {
@@ -68,7 +80,7 @@ public class NativeLinker {
     }
 
     public static string FindRuntimeObj(string explicitPath, TargetSpec target) {
-        return RuntimeLocator.FindCoreRuntimeObj(explicitPath, target);
+        return RuntimeLocator.FindCoreRuntimeObj(explicitPath, target, null);
     }
 
     public static List<string> DiscoverExtraRuntimeObjs(string coreObjPath, bool autoStdlib, TargetSpec target) {
@@ -138,7 +150,7 @@ public class NativeLinker {
             }
         }
 
-        string rtObj = opts.RuntimeFromSourceActive ? "" : RuntimeLocator.FindCoreRuntimeObj(opts.RuntimeObjPath, effTarget);
+        string rtObj = opts.RuntimeFromSourceActive ? "" : RuntimeLocator.FindCoreRuntimeObj(opts.RuntimeObjPath, effTarget, opts);
         List<string> extraSysLibs = null;
         List<string> companionRt = RuntimeLocator.DiscoverCompanionArtifacts(rtObj, opts, effTarget, mir, out extraSysLibs);
         List<string> inputObjs = NativeLinker.CollectLinkObjects(objPath, rtObj, companionRt, opts, driverPlan);
@@ -169,14 +181,37 @@ public class NativeLinker {
 
         // Android shared libraries (APK libmain.so) and executables: bundled bionic subset
         // (toolchain/android-*) driven through ld.lld, like Stage0.
-        if (effTarget.Os == TargetOs.Android && (emitKind == "dll" || emitKind == "exe") && !RuntimeLocator.IsHostTarget(effTarget) && opts.Linker != "clang") {
-            return NativeLinker.LinkAndroid(inputObjs, opts, outputPath, effTarget, emitKind, mir, driverPlan, extraSysLibs, out error);
-        }
+        // Cross-target or WASM linking via bundled LLD + minimal OS CRT/stub sysroot (toolchain/).
+        if ((!RuntimeLocator.IsHostTarget(effTarget) || effTarget.IsWasm) &&
+            opts.Linker != "clang" && (opts.Sysroot == null || opts.Sysroot.Length == 0)) {
+            string tcDir = RuntimeLocator.FindCrossToolchainDir(effTarget, rtObj);
+            if (effTarget.Os == TargetOs.Android && (emitKind == "dll" || emitKind == "exe")) {
+                string sys = RuntimeLocator.FindAndroidSysroot(effTarget);
+                bool needsGlue = emitKind == "dll" && (opts.EmitApkPath.Length > 0 || NativeLinker.DefinesExport(mir, "android_main"));
+                if (sys.Length > 0 || tcDir.Length == 0 || needsGlue) {
+                    return NativeLinker.LinkAndroid(sys, inputObjs, opts, outputPath, effTarget, emitKind, needsGlue, driverPlan, extraSysLibs, out error);
+                }
+            }
+            if (effTarget.Os == TargetOs.Ohos && (emitKind == "dll" || emitKind == "exe")) {
+                string sys = RuntimeLocator.FindOhosSysroot(effTarget);
+                if (sys.Length > 0 || tcDir.Length == 0 || opts.EmitHapPath.Length > 0) {
+                    return NativeLinker.LinkOhos(sys, inputObjs, opts, outputPath, effTarget, emitKind, driverPlan, extraSysLibs, out error);
+                }
+            }
 
-        // OHOS: bundled musl subset (toolchain/ohos-*) through ld.lld -- a shared library for the
-        // HAP (libentry.so, NAPI self-registration in .init_array) or a fully static executable.
-        if (effTarget.Os == TargetOs.Ohos && (emitKind == "dll" || emitKind == "exe") && !RuntimeLocator.IsHostTarget(effTarget) && opts.Linker != "clang") {
-            return NativeLinker.LinkOhos(inputObjs, opts, outputPath, effTarget, emitKind, driverPlan, extraSysLibs, out error);
+            if (tcDir.Length > 0) {
+                return NativeLinker.LinkBundledCrossTarget(
+                    tcDir,
+                    inputObjs,
+                    opts,
+                    outputPath,
+                    effTarget,
+                    emitKind,
+                    driverPlan,
+                    extraSysLibs,
+                    out error
+                );
+            }
         }
 
         bool directLld = opts.Linker == "lld" ||
@@ -197,21 +232,20 @@ public class NativeLinker {
     /// libc.a/libm.a/libdl.a).
     /// </summary>
     private static bool LinkAndroid(
+        string sys,
         List<string> objs,
         CompileOptions opts,
         string outputPath,
         TargetSpec target,
         string emitKind,
-        MirModule mir,
+        bool needsGlue,
         NativeDriverLinker driverPlan,
         List<string> extraSysLibs,
         out string error
     ) {
         error = "";
         bool shared = emitKind == "dll";
-        string sys = RuntimeLocator.FindAndroidSysroot(target);
         string sub = target.Arch == TargetArch.Arm64 ? "android-arm64" : "android-x64";
-        bool needsGlue = shared && (opts.EmitApkPath.Length > 0 || NativeLinker.DefinesExport(mir, "android_main"));
         string glue = sys + "/android_native_app_glue.o";
         if (sys.Length == 0 || (needsGlue && !File.Exists(glue))) {
             error = "bundled " + sub + " sysroot subset not found (libc.so" + (needsGlue ? " + android_native_app_glue.o" : "") +
@@ -298,6 +332,7 @@ public class NativeLinker {
     /// the musl libc.a.
     /// </summary>
     private static bool LinkOhos(
+        string sys,
         List<string> objs,
         CompileOptions opts,
         string outputPath,
@@ -309,7 +344,6 @@ public class NativeLinker {
     ) {
         error = "";
         bool shared = emitKind == "dll";
-        string sys = RuntimeLocator.FindOhosSysroot(target);
         string sub = target.Arch == TargetArch.Arm64 ? "ohos-arm64" : "ohos-x64";
         if (sys.Length == 0) {
             error = "bundled " + sub + " sysroot subset not found (libc.a + libunwind.a + libclang_rt.builtins.a); reinstall zan or rebuild with toolchain/" + sub + " present";
@@ -490,7 +524,7 @@ public class NativeLinker {
         if (driverPlan != null && driverPlan.HasStaticDriverArchives) {
             args.Add("--allow-multiple-definition");
         }
-        if (opts.FastAlloc && NativeLinker.HasFastAllocObj(companionRt)) {
+        if (NativeLinker.UseAllocatorWrapping(opts, target, companionRt)) {
             args.Add("--wrap=malloc");
             args.Add("--wrap=free");
             args.Add("--wrap=calloc");
@@ -572,6 +606,487 @@ public class NativeLinker {
 
         args.Add(mingwLibDir + "/crtend.o");
         return NativeLinker.InvokeDriver(lldPath, args, opts.Verbose && !opts.IsStructuredDiag(), out error);
+    }
+
+    private static bool LinkBundledCrossTarget(
+        string tcDir,
+        List<string> objs,
+        CompileOptions opts,
+        string outputPath,
+        TargetSpec target,
+        string emitKind,
+        NativeDriverLinker driverPlan,
+        List<string> extraSysLibs,
+        out string error
+    ) {
+        if (target.IsWasm) {
+            return NativeLinker.LinkCrossWasmLld(tcDir, objs, opts, outputPath, target, emitKind, opts.Verbose && !opts.IsStructuredDiag(), out error);
+        }
+        if (target.IsApple) {
+            return NativeLinker.LinkCrossAppleLld(tcDir, objs, opts, outputPath, target, emitKind, driverPlan, extraSysLibs, out error);
+        }
+        if (target.Os == TargetOs.Android) {
+            return NativeLinker.LinkCrossAndroidLld(tcDir, objs, opts, outputPath, target, emitKind, driverPlan, extraSysLibs, out error);
+        }
+        if (target.Os == TargetOs.Ohos) {
+            return NativeLinker.LinkCrossOhosLld(tcDir, objs, opts, outputPath, target, emitKind, driverPlan, extraSysLibs, out error);
+        }
+        if (target.IsWindows) {
+            return NativeLinker.LinkCrossWindowsLld(tcDir, objs, opts, outputPath, target, emitKind, driverPlan, extraSysLibs, out error);
+        }
+        return NativeLinker.LinkCrossLinuxLld(tcDir, objs, opts, outputPath, target, emitKind, driverPlan, extraSysLibs, out error);
+    }
+
+    private static bool LinkCrossLinuxLld(
+        string tcDir,
+        List<string> objs,
+        CompileOptions opts,
+        string outputPath,
+        TargetSpec target,
+        string emitKind,
+        NativeDriverLinker driverPlan,
+        List<string> extraSysLibs,
+        out string error
+    ) {
+        string driver = NativeLinker.FindTool("ld.lld", opts.ClangPath);
+        List<string> args = new List<string>();
+        bool isShared = emitKind == "dll";
+        args.Add(isShared ? "-shared" : "-static");
+        args.Add("-z"); args.Add("relro");
+        args.Add("-z"); args.Add("now");
+        args.Add("-z"); args.Add("noexecstack");
+        args.Add("--eh-frame-hdr");
+        args.Add("--gc-sections");
+        if (opts.Publish || opts.Strip) {
+            args.Add("-s");
+            args.Add("--icf=all");
+            args.Add("-O2");
+        }
+        if (driverPlan != null && driverPlan.HasStaticDriverArchives) {
+            args.Add("--allow-multiple-definition");
+        }
+        if (NativeLinker.UseAllocatorWrapping(opts, target, objs)) {
+            args.Add("--wrap=malloc");
+            args.Add("--wrap=free");
+            args.Add("--wrap=calloc");
+            args.Add("--wrap=realloc");
+            args.Add("--wrap=__malloc_allzerop");
+        }
+        args.Add("-o");
+        args.Add(outputPath);
+
+        if (!isShared && File.Exists(tcDir + "/crt1.o")) { args.Add(tcDir + "/crt1.o"); }
+        if (File.Exists(tcDir + "/crti.o")) { args.Add(tcDir + "/crti.o"); }
+
+        HashSet<string> seenDirs = new HashSet<string>();
+        NativeLinker.AppendLibDir(args, seenDirs, tcDir, "-L");
+        for (int i = 0; i < opts.LibSearchDirs.Count; i = i + 1) {
+            NativeLinker.AppendLibDir(args, seenDirs, opts.LibSearchDirs[i], "-L");
+        }
+        if (driverPlan != null) {
+            for (int i = 0; i < driverPlan.LinkLibDirs.Count; i = i + 1) {
+                NativeLinker.AppendLibDir(args, seenDirs, driverPlan.LinkLibDirs[i], "-L");
+            }
+        }
+
+        for (int i = 0; i < objs.Count; i = i + 1) { args.Add(objs[i]); }
+
+        args.Add("--start-group");
+        if (File.Exists(tcDir + "/libc.a")) { args.Add(tcDir + "/libc.a"); }
+        string[] ehLibs = new string[5];
+        ehLibs[0] = "libc++.a";
+        ehLibs[1] = "libc++abi.a";
+        ehLibs[2] = "libunwind.a";
+        ehLibs[3] = "libcompiler_rt.a";
+        ehLibs[4] = "libgcc.a";
+        for (int i = 0; i < ehLibs.Length; i = i + 1) {
+            string p = tcDir + "/" + ehLibs[i];
+            if (File.Exists(p)) { args.Add(p); }
+        }
+        HashSet<string> addedLibs = new HashSet<string>();
+        NativeLinker.AppendDriverAndUserPosixLibs(args, addedLibs, driverPlan, extraSysLibs, opts);
+        args.Add("--end-group");
+
+        if (File.Exists(tcDir + "/crtn.o")) { args.Add(tcDir + "/crtn.o"); }
+        return NativeLinker.InvokeDriver(driver, args, opts.Verbose && !opts.IsStructuredDiag(), out error);
+    }
+
+    private static bool LinkCrossAppleLld(
+        string tcDir,
+        List<string> objs,
+        CompileOptions opts,
+        string outputPath,
+        TargetSpec target,
+        string emitKind,
+        NativeDriverLinker driverPlan,
+        List<string> extraSysLibs,
+        out string error
+    ) {
+        string driver = NativeLinker.FindTool("ld64.lld", opts.ClangPath);
+        List<string> args = new List<string>();
+        args.Add("-arch");
+        args.Add(target.Arch == TargetArch.Arm64 ? "arm64" : "x86_64");
+        args.Add("-platform_version");
+        if (target.Os == TargetOs.IOS) {
+            args.Add("ios");
+            args.Add("15.0");
+            args.Add("15.0");
+        } else {
+            args.Add("macos");
+            args.Add("11.0");
+            args.Add("11.0");
+        }
+        args.Add("-adhoc_codesign");
+        args.Add("-dead_strip");
+        if (emitKind == "dll") { args.Add("-dylib"); }
+        if (opts.Publish || opts.Strip) { args.Add("-S"); }
+        args.Add("-o");
+        args.Add(outputPath);
+
+        HashSet<string> seenDirs = new HashSet<string>();
+        for (int i = 0; i < opts.LibSearchDirs.Count; i = i + 1) {
+            NativeLinker.AppendLibDir(args, seenDirs, opts.LibSearchDirs[i], "-L");
+        }
+        if (driverPlan != null) {
+            for (int i = 0; i < driverPlan.LinkLibDirs.Count; i = i + 1) {
+                NativeLinker.AppendLibDir(args, seenDirs, driverPlan.LinkLibDirs[i], "-L");
+            }
+        }
+
+        for (int i = 0; i < objs.Count; i = i + 1) { args.Add(objs[i]); }
+
+        HashSet<string> addedLibs = new HashSet<string>();
+        NativeLinker.AppendDriverAndUserPosixLibs(args, addedLibs, driverPlan, extraSysLibs, opts);
+        if (driverPlan != null) {
+            for (int i = 0; i < driverPlan.FrameworkArgs.Count; i = i + 1) {
+                args.Add(driverPlan.FrameworkArgs[i]);
+            }
+        }
+
+        args.Add(tcDir + "/libSystem.tbd");
+        args.Add(tcDir + "/libc++abi.tbd");
+        if (target.Os == TargetOs.IOS) {
+            string[] iosTbds = new string[5];
+            iosTbds[0] = "UIKit.tbd";
+            iosTbds[1] = "Foundation.tbd";
+            iosTbds[2] = "CoreGraphics.tbd";
+            iosTbds[3] = "QuartzCore.tbd";
+            iosTbds[4] = "CoreText.tbd";
+            for (int i = 0; i < iosTbds.Length; i = i + 1) {
+                string tbd = tcDir + "/" + iosTbds[i];
+                if (File.Exists(tbd)) { args.Add(tbd); }
+            }
+        }
+        return NativeLinker.InvokeDriver(driver, args, opts.Verbose && !opts.IsStructuredDiag(), out error);
+    }
+
+    private static bool LinkCrossAndroidLld(
+        string tcDir,
+        List<string> objs,
+        CompileOptions opts,
+        string outputPath,
+        TargetSpec target,
+        string emitKind,
+        NativeDriverLinker driverPlan,
+        List<string> extraSysLibs,
+        out string error
+    ) {
+        string driver = NativeLinker.FindTool("ld.lld", opts.ClangPath);
+        List<string> args = new List<string>();
+        bool isShared = emitKind == "dll";
+        bool hasExternalLibs = opts.LinkLibs.Count > 0 ||
+            (driverPlan != null && (driverPlan.LinkLibs.Count > 0 || driverPlan.SystemLibs.Count > 0));
+        bool dynamicLink = isShared || hasExternalLibs;
+
+        if (isShared) {
+            args.Add("-shared");
+        } else if (dynamicLink) {
+            args.Add("-pie");
+            args.Add("--dynamic-linker=/system/bin/linker64");
+        } else {
+            args.Add("-static");
+        }
+        args.Add("-z"); args.Add("relro");
+        args.Add("-z"); args.Add("now");
+        args.Add("-z"); args.Add("noexecstack");
+        args.Add("--eh-frame-hdr");
+        args.Add("--gc-sections");
+        if (opts.Publish || opts.Strip) {
+            args.Add("-s");
+            args.Add("--icf=all");
+            args.Add("-O2");
+        }
+        if (driverPlan != null && driverPlan.HasStaticDriverArchives) {
+            args.Add("--allow-multiple-definition");
+        }
+        args.Add("-o");
+        args.Add(outputPath);
+
+        if (isShared && File.Exists(tcDir + "/crtbegin_so.o")) {
+            args.Add(tcDir + "/crtbegin_so.o");
+        } else if (dynamicLink && File.Exists(tcDir + "/crtbegin_dynamic.o")) {
+            args.Add(tcDir + "/crtbegin_dynamic.o");
+        } else if (File.Exists(tcDir + "/crtbegin_static.o")) {
+            args.Add(tcDir + "/crtbegin_static.o");
+        }
+
+        HashSet<string> seenDirs = new HashSet<string>();
+        NativeLinker.AppendLibDir(args, seenDirs, tcDir, "-L");
+        for (int i = 0; i < opts.LibSearchDirs.Count; i = i + 1) {
+            NativeLinker.AppendLibDir(args, seenDirs, opts.LibSearchDirs[i], "-L");
+        }
+        if (driverPlan != null) {
+            for (int i = 0; i < driverPlan.LinkLibDirs.Count; i = i + 1) {
+                NativeLinker.AppendLibDir(args, seenDirs, driverPlan.LinkLibDirs[i], "-L");
+            }
+        }
+
+        for (int i = 0; i < objs.Count; i = i + 1) { args.Add(objs[i]); }
+
+        args.Add("--start-group");
+        if (!dynamicLink) {
+            if (File.Exists(tcDir + "/libc.a")) { args.Add(tcDir + "/libc.a"); }
+            if (File.Exists(tcDir + "/libm.a")) { args.Add(tcDir + "/libm.a"); }
+        }
+        HashSet<string> addedLibs = new HashSet<string>();
+        NativeLinker.AppendDriverAndUserPosixLibs(args, addedLibs, driverPlan, extraSysLibs, opts);
+        if (File.Exists(tcDir + "/libc++abi.a")) { args.Add(tcDir + "/libc++abi.a"); }
+        if (File.Exists(tcDir + "/libunwind.a")) { args.Add(tcDir + "/libunwind.a"); }
+        args.Add("--end-group");
+
+        if (dynamicLink) {
+            string[] soLibs = new string[8];
+            soLibs[0] = "libc.so";
+            soLibs[1] = "libm.so";
+            soLibs[2] = "liblog.so";
+            soLibs[3] = "libdl.so";
+            soLibs[4] = "libandroid.so";
+            soLibs[5] = "libEGL.so";
+            soLibs[6] = "libGLESv2.so";
+            soLibs[7] = "libaaudio.so";
+            for (int i = 0; i < soLibs.Length; i = i + 1) {
+                string p = tcDir + "/" + soLibs[i];
+                if (File.Exists(p)) { args.Add(p); }
+            }
+        } else {
+            if (File.Exists(tcDir + "/libdl.a")) { args.Add(tcDir + "/libdl.a"); }
+        }
+
+        if (isShared && File.Exists(tcDir + "/crtend_so.o")) {
+            args.Add(tcDir + "/crtend_so.o");
+        } else if (File.Exists(tcDir + "/crtend_android.o")) {
+            args.Add(tcDir + "/crtend_android.o");
+        }
+        if (File.Exists(tcDir + "/libclang_rt.builtins.a")) {
+            args.Add(tcDir + "/libclang_rt.builtins.a");
+        }
+        return NativeLinker.InvokeDriver(driver, args, opts.Verbose && !opts.IsStructuredDiag(), out error);
+    }
+
+    private static bool LinkCrossOhosLld(
+        string tcDir,
+        List<string> objs,
+        CompileOptions opts,
+        string outputPath,
+        TargetSpec target,
+        string emitKind,
+        NativeDriverLinker driverPlan,
+        List<string> extraSysLibs,
+        out string error
+    ) {
+        string driver = NativeLinker.FindTool("ld.lld", opts.ClangPath);
+        List<string> args = new List<string>();
+        bool isShared = emitKind == "dll";
+        args.Add(isShared ? "-shared" : "-static");
+        args.Add("-z"); args.Add("relro");
+        args.Add("-z"); args.Add("now");
+        args.Add("-z"); args.Add("noexecstack");
+        args.Add("--eh-frame-hdr");
+        args.Add("--gc-sections");
+        if (opts.Publish || opts.Strip) {
+            args.Add("-s");
+            args.Add("--icf=all");
+            args.Add("-O2");
+        }
+        if (driverPlan != null && driverPlan.HasStaticDriverArchives) {
+            args.Add("--allow-multiple-definition");
+        }
+        args.Add("-o");
+        args.Add(outputPath);
+
+        if (!isShared && File.Exists(tcDir + "/crt1.o")) { args.Add(tcDir + "/crt1.o"); }
+        if (File.Exists(tcDir + "/crti.o")) { args.Add(tcDir + "/crti.o"); }
+        if (File.Exists(tcDir + "/clang_rt.crtbegin.o")) { args.Add(tcDir + "/clang_rt.crtbegin.o"); }
+
+        HashSet<string> seenDirs = new HashSet<string>();
+        NativeLinker.AppendLibDir(args, seenDirs, tcDir, "-L");
+        for (int i = 0; i < opts.LibSearchDirs.Count; i = i + 1) {
+            NativeLinker.AppendLibDir(args, seenDirs, opts.LibSearchDirs[i], "-L");
+        }
+        if (driverPlan != null) {
+            for (int i = 0; i < driverPlan.LinkLibDirs.Count; i = i + 1) {
+                NativeLinker.AppendLibDir(args, seenDirs, driverPlan.LinkLibDirs[i], "-L");
+            }
+        }
+
+        for (int i = 0; i < objs.Count; i = i + 1) { args.Add(objs[i]); }
+
+        args.Add("--start-group");
+        if (!isShared && File.Exists(tcDir + "/libc.a")) { args.Add(tcDir + "/libc.a"); }
+        if (File.Exists(tcDir + "/libc++abi.a")) { args.Add(tcDir + "/libc++abi.a"); }
+        if (File.Exists(tcDir + "/libunwind.a")) { args.Add(tcDir + "/libunwind.a"); }
+        if (File.Exists(tcDir + "/libclang_rt.builtins.a")) { args.Add(tcDir + "/libclang_rt.builtins.a"); }
+        HashSet<string> addedLibs = new HashSet<string>();
+        NativeLinker.AppendDriverAndUserPosixLibs(args, addedLibs, driverPlan, extraSysLibs, opts);
+        args.Add("--end-group");
+
+        if (File.Exists(tcDir + "/clang_rt.crtend.o")) { args.Add(tcDir + "/clang_rt.crtend.o"); }
+        if (File.Exists(tcDir + "/crtn.o")) { args.Add(tcDir + "/crtn.o"); }
+        return NativeLinker.InvokeDriver(driver, args, opts.Verbose && !opts.IsStructuredDiag(), out error);
+    }
+
+    private static bool LinkCrossWindowsLld(
+        string mingwLibDir,
+        List<string> objs,
+        CompileOptions opts,
+        string outputPath,
+        TargetSpec target,
+        string emitKind,
+        NativeDriverLinker driverPlan,
+        List<string> extraSysLibs,
+        out string error
+    ) {
+        string driver = NativeLinker.FindTool("ld.lld", opts.ClangPath);
+        List<string> args = new List<string>();
+        bool isArm64 = target.Arch == TargetArch.Arm64;
+        bool isDll = emitKind == "dll";
+        bool haveGcc = File.Exists(mingwLibDir + "/libgcc.a");
+
+        args.Add("-m");
+        args.Add(isArm64 ? "arm64pe" : "i386pep");
+        args.Add("-Bdynamic");
+        if (isDll) {
+            args.Add("--shared");
+            args.Add("-e");
+            args.Add("DllMainCRTStartup");
+        } else {
+            args.Add("--stack");
+            args.Add("268435456");
+            args.Add("--dynamicbase");
+            args.Add("--nxcompat");
+            args.Add("--high-entropy-va");
+            if (opts.Subsystem == "windows") {
+                args.Add("--subsystem");
+                args.Add("windows");
+            }
+        }
+        args.Add("--gc-sections");
+        if (opts.Publish || opts.Strip) {
+            args.Add("-s");
+            args.Add("--icf=all");
+            args.Add("-O2");
+        }
+        if (driverPlan != null && driverPlan.HasStaticDriverArchives) {
+            args.Add("--allow-multiple-definition");
+        }
+        args.Add("-o");
+        args.Add(outputPath);
+
+        args.Add(mingwLibDir + "/" + (isDll ? "dllcrt2.o" : "crt2.o"));
+        args.Add(mingwLibDir + "/crtbegin.o");
+
+        HashSet<string> seenDirs = new HashSet<string>();
+        NativeLinker.AppendLibDir(args, seenDirs, mingwLibDir, "-L");
+        for (int i = 0; i < opts.LibSearchDirs.Count; i = i + 1) {
+            NativeLinker.AppendLibDir(args, seenDirs, opts.LibSearchDirs[i], "-L");
+        }
+        if (driverPlan != null) {
+            for (int i = 0; i < driverPlan.LinkLibDirs.Count; i = i + 1) {
+                NativeLinker.AppendLibDir(args, seenDirs, driverPlan.LinkLibDirs[i], "-L");
+            }
+        }
+
+        for (int i = 0; i < objs.Count; i = i + 1) { args.Add(objs[i]); }
+
+        args.Add("--start-group");
+        HashSet<string> addedLibs = new HashSet<string>();
+        NativeLinker.AppendDriverAndUserPosixLibs(args, addedLibs, driverPlan, extraSysLibs, opts);
+        NativeLinker.AppendLib(args, addedLibs, "mingw32");
+        NativeLinker.AppendLib(args, addedLibs, "moldname");
+        NativeLinker.AppendLib(args, addedLibs, "mingwex");
+        NativeLinker.AppendLib(args, addedLibs, "msvcrt");
+        NativeLinker.AppendLib(args, addedLibs, "kernel32");
+        NativeLinker.AppendLib(args, addedLibs, "advapi32");
+        NativeLinker.AppendLib(args, addedLibs, "shell32");
+        NativeLinker.AppendLib(args, addedLibs, "user32");
+        if (File.Exists(mingwLibDir + "/libversion.a")) { NativeLinker.AppendLib(args, addedLibs, "version"); }
+        if (File.Exists(mingwLibDir + "/libws2_32.a")) { NativeLinker.AppendLib(args, addedLibs, "ws2_32"); }
+        if (File.Exists(mingwLibDir + "/libbcrypt.a")) { NativeLinker.AppendLib(args, addedLibs, "bcrypt"); }
+
+        if (isArm64 && !haveGcc) {
+            if (File.Exists(mingwLibDir + "/libc++.a")) { args.Add(mingwLibDir + "/libc++.a"); }
+            NativeLinker.AppendLib(args, addedLibs, "clang_rt.builtins-aarch64");
+            NativeLinker.AppendLib(args, addedLibs, "ucrt");
+        } else if (haveGcc) {
+            NativeLinker.AppendLib(args, addedLibs, "gcc");
+            if (File.Exists(mingwLibDir + "/libgcc_eh.a")) { NativeLinker.AppendLib(args, addedLibs, "gcc_eh"); }
+            if (File.Exists(mingwLibDir + "/libsupc++.a")) { NativeLinker.AppendLib(args, addedLibs, "supc++"); }
+            if (File.Exists(mingwLibDir + "/libwinpthread.a")) { args.Add("-l:libwinpthread.a"); }
+        } else {
+            NativeLinker.AppendLib(args, addedLibs, "clang_rt.builtins-aarch64");
+            NativeLinker.AppendLib(args, addedLibs, "unwind");
+            NativeLinker.AppendLib(args, addedLibs, "ucrt");
+        }
+        args.Add("--end-group");
+
+        args.Add(mingwLibDir + "/crtend.o");
+        return NativeLinker.InvokeDriver(driver, args, opts.Verbose && !opts.IsStructuredDiag(), out error);
+    }
+
+    private static bool LinkCrossWasmLld(
+        string tcDir,
+        List<string> objs,
+        CompileOptions opts,
+        string outputPath,
+        TargetSpec target,
+        string emitKind,
+        bool verbose,
+        out string error
+    ) {
+        string driver = NativeLinker.FindTool("wasm-ld", opts.ClangPath);
+        List<string> args = new List<string>();
+        bool bareWasm = !target.IsWasi || emitKind == "dll";
+        if (bareWasm) {
+            args.Add("--no-entry");
+            args.Add("--export-all");
+        }
+        args.Add("--gc-sections");
+        args.Add("-z");
+        args.Add("stack-size=4194304");
+        args.Add("--max-memory=536870912");
+        args.Add("--table-base=2");
+        if (opts.Publish || opts.Strip) { args.Add("-s"); }
+        args.Add("-o");
+        args.Add(outputPath);
+
+        if (!bareWasm && File.Exists(tcDir + "/crt1.o")) {
+            args.Add(tcDir + "/crt1.o");
+        }
+        HashSet<string> seenDirs = new HashSet<string>();
+        for (int i = 0; i < opts.LibSearchDirs.Count; i = i + 1) {
+            NativeLinker.AppendLibDir(args, seenDirs, opts.LibSearchDirs[i], "-L");
+        }
+        for (int i = 0; i < objs.Count; i = i + 1) { args.Add(objs[i]); }
+        if (File.Exists(tcDir + "/libc.a")) { args.Add(tcDir + "/libc.a"); }
+        if (File.Exists(tcDir + "/libm.a")) { args.Add(tcDir + "/libm.a"); }
+        if (File.Exists(tcDir + "/libclang_rt.builtins-wasm32.a")) { args.Add(tcDir + "/libclang_rt.builtins-wasm32.a"); }
+        if (File.Exists(tcDir + "/libzigc.a")) { args.Add(tcDir + "/libzigc.a"); }
+
+        HashSet<string> addedLibs = new HashSet<string>();
+        for (int i = 0; i < opts.LinkLibs.Count; i = i + 1) {
+            NativeLinker.AppendLib(args, addedLibs, opts.LinkLibs[i]);
+        }
+        return NativeLinker.InvokeDriver(driver, args, verbose, out error);
     }
 
     private static bool LinkDirectLld(
@@ -675,7 +1190,7 @@ public class NativeLinker {
             if (opts.Publish) { args.Add("--gc-sections"); }
             if (opts.Strip) { args.Add("--strip-all"); }
             if (driverPlan != null && driverPlan.HasStaticDriverArchives) { args.Add("--allow-multiple-definition"); }
-            if (opts.FastAlloc && NativeLinker.HasFastAllocObj(objs)) {
+            if (NativeLinker.UseAllocatorWrapping(opts, target, objs)) {
                 args.Add("--wrap=malloc");
                 args.Add("--wrap=free");
                 args.Add("--wrap=calloc");
@@ -772,7 +1287,7 @@ public class NativeLinker {
             if (opts.Publish) { args.Add("-Wl,--gc-sections"); }
             if (opts.Strip) { args.Add("-Wl,--strip-all"); }
             if (driverPlan != null && driverPlan.HasStaticDriverArchives) { args.Add("-Wl,--allow-multiple-definition"); }
-            if (opts.FastAlloc && NativeLinker.HasFastAllocObj(objs)) {
+            if (NativeLinker.UseAllocatorWrapping(opts, target, objs)) {
                 args.Add("-Wl,--wrap=malloc");
                 args.Add("-Wl,--wrap=free");
                 args.Add("-Wl,--wrap=calloc");
@@ -792,6 +1307,11 @@ public class NativeLinker {
         args.Add(outputPath);
 
         return NativeLinker.InvokeDriver(driver, args, opts.Verbose && !opts.IsStructuredDiag(), out error);
+    }
+
+    private static bool UseAllocatorWrapping(CompileOptions opts, TargetSpec target, List<string> inputs) {
+        return opts.FastAlloc && (NativeLinker.HasFastAllocObj(inputs) ||
+            (opts.RuntimeFromSourceActive && RuntimeLocator.SupportsFastAllocator(target, opts)));
     }
 
     private static bool HasFastAllocObj(List<string> inputs) {

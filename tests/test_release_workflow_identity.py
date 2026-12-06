@@ -33,8 +33,15 @@ def validate(text):
                 raise ValueError(name + ": missing capture/seal or build mismatch")
             if "if ($LASTEXITCODE -ne 0) { throw 'Release build failed; identity remains unsealed' }" not in body[build.end():seal.start()]:
                 raise ValueError(name + ": unsuccessful build can reach seal")
-            if "Get-Command $tool -ErrorAction Stop" not in body or "-Artifact @(" not in body:
+            if "Get-Command $tool -ErrorAction Stop" not in body or "-Artifact @($sdkInputs.artifacts)" not in body:
                 raise ValueError(name + ": named tools/artifacts missing")
+            preparation = ("package_windows_sdk.ps1 -Action Prepare", "package_windows_sdk.ps1 -Action Plan",
+                           "sdk_stage_manifest.py inputs")
+            steps = [body.find(command, build.end(), seal.start()) for command in preparation]
+            if -1 in steps or steps != sorted(steps):
+                raise ValueError(name + ": expected SDK preparation, plan and artifact inventory before seal")
+            if body.find("package_windows_sdk.ps1 -Action Stage", gate.end()) == -1:
+                raise ValueError(name + ": SDK staging must follow release validation")
         else:
             capture = re.search(r"release_source_manifest.py capture --repo \"\$PWD\" --build ([\w./-]+) \"\$\{release_native\[@\]\}\"", body)
             seal = re.search(r"release_source_manifest.py seal --repo \"\$PWD\" --build ([\w./-]+)", body)
@@ -68,6 +75,9 @@ class ReleaseWorkflowIdentityTests(unittest.TestCase):
             original.replace("release_source_manifest.py seal", "release_source_manifest.py omitted", 1),
             original.replace("-Action Capture -Build build", "-Action Capture -Build other", 1),
             original.replace("-Action Seal -Build build", "-Action Seal -Build other", 1),
+            original.replace("package_windows_sdk.ps1 -Action Prepare", "package_windows_sdk.ps1 -Action Stage", 1),
+            original.replace("sdk_stage_manifest.py inputs", "sdk_stage_manifest.py omitted", 1),
+            original.replace("-Artifact @($sdkInputs.artifacts)", "-Artifact @(build/zanc.exe)", 1),
             original.replace("-DBUILD_DIR=build -P scripts/release_quality_gate.cmake", "-DBUILD_DIR=other -P scripts/release_quality_gate.cmake", 1),
             original.replace("if ($LASTEXITCODE -ne 0) { throw 'Release build failed; identity remains unsealed' }", "# no failure guard"),
             original.replace("set -euo pipefail", "# no failure guard", 1),

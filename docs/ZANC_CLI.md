@@ -3,8 +3,8 @@
 一份把 zanc 的命令面说全的文档：全部参数、全部交叉目标、全部环境变量、
 各场景的标准配方（可直接复制）、以及反复踩过的坑。会话里"命令搞不清"
 时先查这里；本文与 `zanc --help` / `--list-targets` 同步维护，改了参数
-解析（`src/compiler/main_options_parse.c`）或帮助文本
-（`src/compiler/main_options_parse.c`）必须同提交更新本文。
+解析（`src/compiler_c/main_options_parse.c`）或帮助文本
+（`src/compiler_c/main_options_parse.c`）必须同提交更新本文。
 
 --------------------------------------------------------------------------------
 
@@ -27,7 +27,7 @@ build/zanc <入口和源文件...> [options] [-o <输出>]
 ### 1.1 日常开发循环
 
 ```bash
-# Windows 单文件默认生成 src/main.exe，自动按需拉入标准库
+# Windows 单文件默认在源文件旁生成 main.exe，自动按需拉入标准库
 build/zanc src/main.zan
 
 # 指定输出路径
@@ -43,7 +43,7 @@ build/zanc $(find src -name '*.zan' | sort | tr '\n' ' ') -o _scratch/app.exe
 build/zanc src/main.zan --publish -o app.exe
 ```
 
-Windows x64 SDK 自带 `toolchain/zanc-selfhost.exe`。运行 `toolchain/zanc-selfhost.exe src/main.zan` 默认生成 `src/main.exe` 并使用 `-O2`。自举编译器通过同目录的 `zanc.exe` 生成 COFF 对象，由随包的 LLD、MinGW CRT 和 Zan 运行时链接，用户无需安装 Clang。开发环境可通过 `ZAN_CLANG` 显式选择已有的 Clang。生成可执行文件时，若可达的 `[DllImport]` 声明同目录下有 `drivers/driver.manifest`，自举驱动可按宿主平台选用导入库，并将 `.bundle` 中直接列出的 DLL 放到输出目录。使用 `--link-input <文件>` 时由调用方提供原生链接输入。`-o <文件.ll>` 可显式输出 LLVM IR。
+Windows x64 SDK 自带 `toolchain/zanc-selfhost.exe`。运行 `toolchain/zanc-selfhost.exe src/main.zan` 默认在源文件旁生成 `main.exe` 并使用 `-O2`。自举编译器通过同目录的 `zanc.exe` 生成 COFF 对象，由随包的 LLD、MinGW CRT 和 Zan 运行时链接，用户无需安装 Clang。开发环境可通过 `ZAN_CLANG` 显式选择已有的 Clang。生成可执行文件时，若可达的 `[DllImport]` 声明同目录下有 `drivers/driver.manifest`，自举驱动可按宿主平台选用导入库，并将 `.bundle` 中直接列出的 DLL 放到输出目录。使用 `--link-input <文件>` 时由调用方提供原生链接输入。`-o <文件.ll>` 可显式输出 LLVM IR。
 
 ### 1.2 GUI 程序
 
@@ -82,9 +82,9 @@ apksigner。zanc2 同样支持 `--emit-ipa` / `-o x.ipa`，以及鸿蒙 `--emit-
 **工程键（zan.proj）在所有构建路径一致生效**：`androidPackage`/
 `androidLabel`/`androidPermissions`（逗号分隔，裸名自动补
 `android.permission.` 前缀）只在缺省时被 CLI 覆盖项顶掉；`skins`/`skinlist`
-决定 GUI 皮肤基线烤入——`skins = 1` 时烤 `skinlist` 列出的 pack（逗号
-分隔，`-` 表示清空），否则只烤基线 porcelain+graphite+navy（浅色/石墨/深蓝，base.css 恒烤）。裸 CLI
-与 `--emit-apk` 均按此收敛，与 IDE 暂存发布的 CopyThemeSkins 同规则。
+控制 GUI 皮肤资源内嵌。`skins = 1` 时按 `skinlist` 选择皮肤包（逗号分隔，`-` 表示不选皮肤包）。
+默认基线由 [`Zan.Gui` 包清单](../packages/Zan.Gui/zan.pkg) 声明，`base.css` 随皮肤资源内嵌。
+直接构建和 `--emit-apk` 都使用这套包资源规则。
 
 ### 1.4 库与工具通道
 
@@ -150,9 +150,8 @@ llc -mcpu=x86-64 -mattr=+sse3,+ssse3,+sse4.1,+sse4.2,+crc32,+aes,+avx,+avx2,+fma
 调试构建（`-g`）会强制 `-O0`，并在**未同时给 `--publish`** 时自动开启
 泄漏检测与 ARC 检疫（等于 `--check-leaks --arc-guard`），程序退出时报告
 未释放对象并隔离悬垂指针。`-g` **不会**自动开启 `--strict-runtime`。
-IDE 的 F5 调试是显式传 `-g --arc-guard --check-leaks --strict-runtime`；
-项目的 `strictMemory = 1` 让普通构建/运行也使用这组诊断。发布独立选择模式：
-Release 使用 `--publish`，Debug 使用 `-g --no-arc-guard --no-check-leaks`。
+需要运行时守卫在发现错误时终止进程，可用 `-g --strict-runtime`。
+只需调试信息时，可用 `-g --no-arc-guard --no-check-leaks` 关闭这两项内存诊断。
 `--publish` 下这两个诊断默认关闭，但 over-release 网默认开启（除非显式
 给了 `--arc-guard` 或 `--no-arc-guard`）；`-g --publish` 仍会按发布链路
 strip，通常拿不到可用调试信息，不建议组合。
@@ -410,8 +409,8 @@ GUI 或常驻进程用 `--no-run` 只做编译诊断，或用 `--timeout` 给出
 ## 2. 全参数表（与 `zanc --help` 同源）
 
 > 分组与 `zanc --help` 一致：**常用 / 发布 / 调试 / 打包 / 内部（未稳定）**。
-> 默认值与联动关系以 `src/compiler/main_options_parse.c` 的解析和
-> `src/compiler/main.c` 的落值为准；标「(内部/未稳定)」的不是公共契约。
+> 默认值与联动关系以 `src/compiler_c/main_options_parse.c` 的解析和
+> `src/compiler_c/main.c` 的落值为准；标「(内部/未稳定)」的不是公共契约。
 
 ### 2.1 常用（Common）
 | 参数 | 取值 / 默认 | 说明 |
@@ -467,7 +466,7 @@ GUI 或常驻进程用 `--no-run` 只做编译诊断，或用 `--timeout` 给出
 ### 2.3 调试（Debug）
 | 参数 | 取值 / 默认 | 说明 |
 |---|---|---|
-| `-g, --debug` | 关 | DWARF 调试信息；强制 `-O0`；**未同时给 `--publish`** 时自动开 `--check-leaks`+`--arc-guard`。**不会**自动开 `--strict-runtime`（IDE F5 是显式传的）。与 `--publish` 同用会按发布链路 strip，通常拿不到可用调试信息，不建议组合 |
+| `-g, --debug` | 关 | DWARF 调试信息；强制 `-O0`；**未同时给 `--publish`** 时自动开 `--check-leaks`+`--arc-guard`。`--strict-runtime` 需显式开启。与 `--publish` 同用会按发布链路 strip，通常拿不到可用调试信息，不建议组合 |
 | `--check-leaks` | `-g` 且非 publish | 程序退出时报告未释放对象 |
 | `--no-check-leaks` | — | 关闭泄漏报告 |
 | `--arc-guard` | `-g` 且非 publish | 释放检疫：保留已释放块并捕获悬垂 retain/release（内存随分配量增长，只用于诊断）；显式传入时在 `--publish` 下也生效 |
@@ -536,15 +535,14 @@ C 宿主的 `-ferror-limit` 与单行限额仍生效。
 | `--package-install <dir>` | — | 本地包安装；必须配 `--package-name`（内部/未稳定） |
 | `--package-name <name>` | — | 安装包名（内部/未稳定） |
 | `--package-scope <project\|global>` | `project` | 安装作用域（内部/未稳定） |
-| `--package-project <dir>` | `.` | 包发现/项目级安装的工程根（内部/未稳定）；不改变默认业务资源的归属。zanc2 把 `<dir>/.zan-packages`、`<dir>/packages` 作为包容器（同 `--pkg-dir`），各包 `zan.pkg` 的 `catalog` 拉入据此生效 |
+| `--package-project <dir>` | 自动推断 | 指定包发现或项目级安装的工程根（内部/未稳定）。默认业务资源仍归首个用户输入所在工程。纯 Zan 编译器见 §8.2 |
 | `--no-pkg-gen` | 关 | 跳过 `zan.pkg` 的 `generator` 自动生成钩子（供外层包装器调用时防重入）（内部/未稳定） |
 
 默认 `assets/` 归第一个用户输入所属工程：从入口目录向上找到最近的 `zan.proj`，遇到 SDK 的 `packages/` 边界即停止；没有工程清单时只取入口同目录的 `assets/`。自动引入的包源码目录和包搜索根不作为业务资源候选，因此包内 `Game/Assets/*.zan` 或 SDK 根目录的图片不会自动混入应用。需要其他目录时显式使用 `--embed <目录>=assets`；显式 `assets` 别名优先，包清单声明的资源和 Gui 皮肤仍按各自契约内嵌。
 
-GUI 窗口 HTML 与片段在发布时逐项声明。直接调用 zanc 时传入
-`--embed src/Editor.html=src/Editor.html`，项目发布入口可把 `zan.proj` 的
-`gen.embed` 转换为同样的参数。用 `Form.ShowWith` 或 `ChildWindow.OpenHostWith`
-的显式资源重载加载对应逻辑名，并通过 `ModelBinder` 注册文档处理器。
+GUI 窗口 HTML 与片段在发布时逐项声明，每项传入 `--embed <文件路径>=<逻辑名>`。
+用 `Form.ShowWith` 或 `ChildWindow.OpenHostWith` 的显式资源重载加载对应逻辑名，
+并通过 `ModelBinder` 注册文档处理器。
 
 ## 3. 交叉编译目标（--list-targets）
 
@@ -688,8 +686,8 @@ stamp，并发构建会让无关用例成批假红）。
 ## 6. 已知坑（每条都真踩过）
 
 1. **拉入面决定解析结果**。`--auto-stdlib` 按需拉入：单文件/conformance
-   拉入面小；IDE 构建/模板门拉入面大。跨命名空间同名声明的冲突只在
-   大拉入面暴露——"单文件全绿、全量构建炸"先查拉入面差异，别急着改代码。
+   用例的依赖闭包可能比模板或完整项目小。跨命名空间同名声明的冲突可能只在
+   两个声明都被拉入时暴露。单文件通过而完整项目失败时，先查拉入面差异。
 2. **多文件项目必须显式列全源文件**。只传 main.zan 会报"DbContext
    undefined"这类缺类型错——zanc 不扫目录。
 3. **编译期 HTML 入口已移除**：`.html`/`.htm` 位置参数会被直接拒绝，
@@ -704,8 +702,8 @@ stamp，并发构建会让无关用例成批假红）。
 6. **测试与构建互斥**（§5 纪律）。
 7. **新用例要重新 configure** 才进 ctest（§5）。
 8. **金样 CRLF**（§5）。
-9. **超长命令行用 @file 或目录输入**（§2）：Windows 命令行长度上限下，IDE 发布通道
-   就是这么做的；含空格路径加引号。**大项目更推荐目录输入**
+9. **超长命令行用 @file 或目录输入**（§2）。Windows 上用响应文件传参数时，
+   给含空格的路径加引号。**大项目更推荐目录输入**
    （`zanc src -o app.exe`）：编译器自己展开，命令行恒长，枚举规则也只有一份。
    注意"起不来"是静默的——命令行超限时进程根本不启动，报错文本里没有任何
    编译诊断，调用方只看"输出里没有 error"就会误判成编译成功。
@@ -720,14 +718,14 @@ stamp，并发构建会让无关用例成批假红）。
 ## 7. 维护
 
 改参数解析（`src/compiler_c/main_options_parse.h` 或纯 Zan 驱动
-`src/compiler/Driver/Driver.zan`）或加新参数 → 同提交更新本文对应章节与
+`src/compiler/Driver/Program.zan`）或加新参数 → 同提交更新本文对应章节与
 `zanc --help` / `zanc2 --help` 文案。本文与 help 冲突时以代码解析与
 `--help` 为准并修本文。
 
 ## 8. 纯 Zan 编译器（zanc2）CLI 与自举构建
 
-纯 Zan 正式主干编译器位于 `src/compiler/`（CMake opt-in 目标 `zanc2` 与
-`zanc2_stage2`，默认 `ALL` 不受影响）。
+纯 Zan 正式主干编译器位于 `src/compiler/`（CMake 默认 `ALL` 目标 `zanc2` 与
+`zanc2_stage2`）。
 
 ### 8.1 构建与自举命令
 
@@ -776,6 +774,7 @@ python3 scripts/zanc2_diff_gate.py --zanc build/zanc.exe --zanc2 build/zanc2.exe
 | `--no-stdlib`, `--no-auto-stdlib` | 关 | 关闭自动 stdlib 与包发现 |
 | `--stdlib-path <dir>` | 自动探测 | 显式指定 stdlib 根目录并启用按需加载 |
 | `--pkg-dir <dir>` | 可重复 | 添加包目录或包容器目录（按规则 18 精确加载） |
+| `--package-project <dir>` | 自动推断 | 指定包工程根，取代从入口或当前目录推断工程根。依次查找 `<dir>/packages`、`<dir>/.zan-packages`，同名包取首个命中。启用标准库自动发现，SDK 和全局包目录作为后备。`--no-stdlib` 时只查找显式工程根中的包和显式搜索路径。有 `zan.lock` 的指定工程会报错退出 |
 | `--driver-dir <dir>` | 可重复 | 添加原生驱动覆盖搜索目录（优先于自动探测的 `drivers/<rid>/`） |
 | `--search-root <dir>` / `-I <dir>` | 可重复 | 添加精确命名空间搜索根目录 |
 | `-L <dir>`, `--libpath <dir>` | 可重复 | 同时添加命名空间搜索根目录与原生库搜索目录 |
@@ -813,6 +812,7 @@ python3 scripts/zanc2_diff_gate.py --zanc build/zanc.exe --zanc2 build/zanc2.exe
 | `--diag-format <fmt>` | `text` | 诊断输出格式：`text` \| `json` \| `sarif` |
 | `--check-only` | 关 | 仅运行词法 + 语法 + 语义 + MIR 校验（跳过 LLVM 出码与链接） |
 | `--emit-api-json <path>` | — | 输出确定性 JSON API 与依赖图（`-` 输出到 stdout） |
+| `--emit-deps <path>` | — | 语义检查通过后写出拉入过滤后实际加载的源文件，每行一个绝对路径，跳过合成源。支持 `--check-only`，常规编译继续生成产物。无法写入时向 stderr 报错，编译继续 |
 | `--strict-ai` | 关 | 开启编译期 AI 代码质量与架构门禁（`A9001`–`A9006`） |
 | `--strict-bounds` | 关 | 把**编译期可证明**的数组越界从告警升级为错误：默认发 `S0204`（告警，编译照常产出，运行期边界检查仍在），加此旗标改发 `S0205`（错误，编译直接失败）。只报"可证明"的：常量下标落在编译期已知长度的数组之外（含负下标）；窄化转型后的下标（`(byte)300` 运行期是 44）、非常量下标、传给调用的数组、多维数组一律不报——宁可漏报不可误报 |
 | `--cache-dir <dir>` | — | 在 `<dir>` 启用基于内容哈希的增量目标文件缓存 |

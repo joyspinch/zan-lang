@@ -1,5 +1,6 @@
 #if OHOS
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using Gui;
 using Gui.Backend;
@@ -9,17 +10,29 @@ using Gui.Platform.Common;
 
 namespace Gui.Platform.Ohos;
 
+internal class OhosContact {
+    public int Id;
+    public int X;
+    public int Y;
+}
+
 // OpenHarmony 纯 Zan 平台窗口与呈现壳（零 C 驱动依赖）。
 // 宿主侧（XComponent 回调 / zan_gui_ohos_* 导出）在 ArkTS UI 线程写 OhosHost 原生状态与事件环；
 // 本类跑在应用 Main 线程上，等待唤醒管道、取事件、同步 DPI/安全区/焦点/可见性并呈现。
 // 窗口句柄恒为 MobileBase 的 primaryWin(1)：surface 重建换 NativeWindow 不改变 App 看到的句柄，
 // 真实 OHNativeWindow* 只在呈现时从 OhosHost 取。
 public class OhosPlatform : MobileBase {
+    public static readonly OhosPlatform Current = new OhosPlatform();
     private static string appFilesDir = "";
 
     private int[] evBuf;
     private nint mainScratch = (nint)0;   // Main 线程独占：pollfd(8) | 读缓冲(64) | timespec(16)
     private int lastHostRev = -1;
+    // These contacts belong to the external narrow touch ABI. XComponent's native callback uses OhosTouch.
+    private List<OhosContact> contacts = new List<OhosContact>();
+    private int primaryContact = -1;
+    private int contactGeneration = -1;
+    private int contactMode;
 
     public OhosPlatform() : base() {
         this.evBuf = new int[8];
@@ -62,6 +75,79 @@ public class OhosPlatform : MobileBase {
         return OhosPlatform.FilesDir();
     }
 
+    [Export("zan_gui_ohos_xcomponent_touch")]
+    public static int DispatchNativeTouch(nint window, int action, int pointerId, int x, int y) {
+        if (window == (nint)0 || action < 0 || action > 3 || !OhosHost.Ready()) { return 0; }
+        OhosPlatform owner = OhosPlatform.Current;
+        OhosHost.Lock();
+        int result;
+        try {
+            owner.SyncContactsLocked();
+            if (OhosHost.GetP(OhosHost.OffWindow) != window) { return 0; }
+            result = owner.ApplyContactLocked(action, pointerId, x, y);
+        } finally {
+            OhosHost.Unlock();
+        }
+        if (result != 0) { OhosHost.Wake(); }
+        return result;
+    }
+
+    private void SyncContactsLocked() {
+        int generation = OhosHost.GetI(OhosHost.OffSurfaceGen);
+        int mode = OhosHost.GetI(OhosHost.OffTouchMode);
+        if (mode < 0) {
+            mode = Environment.GetEnvironmentVariable("ZAN_GUI_RAW_TOUCH") == "1" ? 2 : 0;
+        }
+        if (generation != this.contactGeneration || mode != this.contactMode
+            || OhosHost.GetP(OhosHost.OffWindow) == (nint)0) {
+            this.CancelContactsLocked();
+            this.contactGeneration = generation;
+            this.contactMode = mode;
+        }
+    }
+
+    private int ApplyContactLocked(int action, int pointerId, int x, int y) {
+        if (action == 3 && pointerId == -1) { this.CancelContactsLocked(); return 1; }
+        if (pointerId < 0) { return 0; }
+        int i = 0;
+        while (i < this.contacts.Count && this.contacts[i].Id != pointerId) { i++; }
+        OhosContact contact;
+        if (action == 0) {
+            if (i != this.contacts.Count) { return 0; }
+            contact = new OhosContact();
+            contact.Id = pointerId;
+            if (i == 0) { this.primaryContact = pointerId; }
+            this.contacts.Add(contact);
+        } else {
+            if (i == this.contacts.Count) { return 0; }
+            contact = this.contacts[i];
+        }
+        contact.X = x;
+        contact.Y = y;
+        this.QueueContactLocked(action, contact);
+        if (action == 1 || action == 3) {
+            this.contacts.RemoveAt(i);
+            if (pointerId == this.primaryContact) { this.primaryContact = -1; }
+        }
+        return 1;
+    }
+
+    private void QueueContactLocked(int action, OhosContact contact) {
+        if (this.contactMode == 2) {
+            int rawKind = action == 0 ? 15 : (action == 1 ? 17 : (action == 2 ? 16 : 18));
+            OhosHost.PushLocked(rawKind, contact.X, contact.Y, contact.Id, 0, 0, 0);
+        } else if (contact.Id == this.primaryContact) {
+            int kind = action == 0 ? 2 : (action == 1 ? 3 : (action == 2 ? 1 : 18));
+            OhosHost.PushLocked(kind, contact.X, contact.Y, 0, 0, 0, action == 1 ? 0 : 1);
+        }
+    }
+
+    private void CancelContactsLocked() {
+        for (int i = 0; i < this.contacts.Count; i++) { this.QueueContactLocked(3, this.contacts[i]); }
+        this.contacts.Clear();
+        this.primaryContact = -1;
+    }
+
     // 进程内宿主直接递交 NativeWindow（等价于 zan_gui_ohos_attach）。
     public void AttachNativeWindow(nint nw, int w, int h) { OhosHost.Attach(nw, w, h); }
 
@@ -71,6 +157,7 @@ public class OhosPlatform : MobileBase {
     private void SyncHost() {
         if (!OhosHost.Ready()) { return; }
         OhosHost.Lock();
+        this.SyncContactsLocked();
         int rev = OhosHost.GetI(OhosHost.OffHostRev);
         bool changed = rev != this.lastHostRev;
         if (changed) {
@@ -141,9 +228,10 @@ public class OhosPlatform : MobileBase {
     public override int WaitEvent() { return this.WaitEventTimeout(-1); }
 
     public override int WaitEventTimeout(int ms) {
+        this.ClearCurrentEvent();
         bool fling = this.Service();
-        if (this.PopAny()) { return 1; }
-        if (ms == 0) { return 0; }
+        if (this.PopAny()) { return 0; }
+        if (ms == 0) { return this.DrainWake() ? 0 : 1; }
         int fd = OhosHost.Ready() ? OhosHost.GetI(OhosHost.OffWakeRead) : -1;
         if (fd < 0 || this.mainScratch == (nint)0) {
             // 唤醒管道不可用：退回基类的信号量定时等待。
@@ -164,17 +252,13 @@ public class OhosPlatform : MobileBase {
             OhosNative.Poll(pfd, 1L, wait);
             bool woke = this.DrainWake();
             fling = this.Service();
-            if (this.PopAny()) { return 1; }
+            if (this.PopAny()) { return 0; }
             if (woke) { return 0; }
-            if (deadline >= 0L && (long)this.RawTickMs() >= deadline) { return 0; }
+            if (deadline >= 0L && (long)this.RawTickMs() >= deadline) { return 1; }
         }
     }
 
-    public override int PollEvent() {
-        this.DrainWake();
-        this.Service();
-        return this.PopAny() ? 1 : 0;
-    }
+    public override int PollEvent() { return this.WaitEventTimeout(0); }
 
     public override void Wake() { OhosHost.Wake(); }
 
@@ -210,6 +294,12 @@ public class OhosPlatform : MobileBase {
     public override void SetTouchInputMode(int mode) {
         base.SetTouchInputMode(mode);
         OhosTouch.SetMode(mode);
+        if (OhosHost.Ready()) {
+            OhosHost.Lock();
+            this.SyncContactsLocked();
+            OhosHost.Unlock();
+            OhosHost.Wake();
+        }
     }
 
     public override bool ClipboardSet(string text) { return OhosClipboard.SetText(text != null ? text : ""); }

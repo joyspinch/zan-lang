@@ -3,7 +3,7 @@
 #
 # One keypair per plugin (the developer keeps the private key; the public key
 # is shipped INSIDE the package as plugin.pub and its SHA-256 fingerprint is
-# pinned in the marketplace listing). zanc and the IDE never trust a package
+# pinned in the marketplace listing). zanc rejects a package
 # whose payload signature does not verify against plugin.pub.
 #
 #   keygen : scripts/pluginkey.ps1 keygen -Dir <dir> [-Bits 2048]

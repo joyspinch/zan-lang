@@ -56,7 +56,10 @@ public partial class MacPlatform {
     public void ShowWindow(nint hwnd) {
         if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
         MacWinRecord rec = MacPlatform.FindWin(hwnd);
-        if (rec != null) { rec.Visible = true; }
+        if (rec != null) {
+            MacPlatform.SyncStandardButtons(rec);
+            rec.Visible = true;
+        }
         NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("makeKeyAndOrderFront:"), (nint)0);
         NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, MacPlatform.nsApp, MacPlatform.MacSel("activateIgnoringOtherApps:"), 1);
     }
@@ -174,14 +177,18 @@ public partial class MacPlatform {
 
     public void Close(nint hwnd) {
         if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
-        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("close"));
         MacWinRecord rec = MacPlatform.FindWin(hwnd);
-        if (rec != null) { rec.Visible = false; }
+        if (rec == null) { return; }
+        if (!rec.CloseIntercept) {
+            this.Destroy(hwnd);
+        }
         MacPlatform.eventQueue.Add(new MacEventEntry(8, 0, 0, 0, 0, 0, 0, hwnd));
+        this.Wake();
     }
 
     public void Destroy(nint hwnd) {
         if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
+        if (MacPlatform.FindWin(hwnd) == null) { return; }
         MacPlatform.AxDetach(hwnd);
         ISurfaceHostBridge bridge = SurfaceBridgeRegistry.Current;
         if (bridge != null) { bridge.DropWindow(hwnd); }
@@ -251,12 +258,18 @@ public partial class MacPlatform {
         if (rec != null) { rec.Resizable = on; }
         long cur = NativeMemory.InvokeWithCC<long>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("styleMask"));
         long next = on ? (cur | 8L) : (cur & (~8L));
-        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setStyleMask:"), next);
+        if (next != cur) {
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setStyleMask:"), next);
+        }
+        if (rec != null) { MacPlatform.SyncStandardButtons(rec); }
     }
 
     public void SetMaximizable(nint hwnd, bool on) {
         MacWinRecord rec = MacPlatform.FindWin(hwnd);
-        if (rec != null) { rec.Maximizable = on; }
+        if (rec != null) {
+            rec.Maximizable = on;
+            MacPlatform.SyncStandardButtons(rec);
+        }
     }
 
     public void SetToolWindow(nint hwnd, bool on) {
@@ -293,13 +306,15 @@ public partial class MacPlatform {
     }
 
     public void SetChromeMode(nint hwnd, int mode) {
-        if (!MacPlatform.EnsureInit() || hwnd == (nint)0) { return; }
-        long baseMask = 1L | 2L | 4L | 8L; // Titled | Closable | Miniaturizable | Resizable
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec == null) { return; }
+        rec.ChromeMode = mode;
+        rec.SelfDrawnCaption = mode == WindowChromeMode.Custom;
+        long baseMask = 1L | 2L | 4L | (rec.Resizable ? 8L : 0L);
         if (mode == WindowChromeMode.Native) {
             NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setStyleMask:"), baseMask);
             NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setTitlebarAppearsTransparent:"), 0);
             NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setTitleVisibility:"), 0);
-            MacPlatform.SetStandardButtonsHidden(hwnd, false);
         } else if (mode == WindowChromeMode.Borderless) {
             NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setStyleMask:"), 0L);
             NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setTitlebarAppearsTransparent:"), 1);
@@ -310,18 +325,22 @@ public partial class MacPlatform {
             NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setTitlebarAppearsTransparent:"), 1);
             NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("setTitleVisibility:"), 1);
             // 红绿灯由框架按皮肤自绘在标题栏左侧（App.ChromeTree），系统按钮隐藏；窗口框架/阴影/圆角/缩放/全屏仍归系统。
-            MacPlatform.SetStandardButtonsHidden(hwnd, true);
         }
+        MacPlatform.SyncStandardButtons(rec);
     }
 
-    // NSWindowButton：0 = Close、1 = Miniaturize、2 = Zoom。
-    static void SetStandardButtonsHidden(nint hwnd, bool hidden) {
-        MacWinRecord rec = MacPlatform.FindWin(hwnd);
-        if (rec != null) { rec.SelfDrawnCaption = hidden; }
-        for (int kind = 0; kind < 3; kind++) {
-            nint button = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, hwnd, MacPlatform.MacSel("standardWindowButton:"), (long)kind);
-            if (button != (nint)0) {
-                NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, button, MacPlatform.MacSel("setHidden:"), hidden ? 1 : 0);
+    private static void SyncStandardButtons(MacWinRecord rec) {
+        // NSWindow can recreate the buttons when its style mask changes.
+        bool native = rec.ChromeMode == WindowChromeMode.Native;
+        for (int index = 0; index < 3; index = index + 1) {
+            nint button = NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, rec.NsWindow,
+                MacPlatform.MacSel("standardWindowButton:"), (long)index);
+            if (button == 0) { continue; }
+            NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, button,
+                MacPlatform.MacSel("setHidden:"), native ? 0 : 1);
+            if (native && index == 2) {
+                NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, button,
+                    MacPlatform.MacSel("setEnabled:"), rec.Resizable && rec.Maximizable ? 1 : 0);
             }
         }
     }

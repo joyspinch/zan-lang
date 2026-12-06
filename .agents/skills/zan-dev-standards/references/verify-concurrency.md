@@ -9,7 +9,7 @@
   （要修包）还是"编译器改动还没收尾"（等）。别把时间花在替别人收尾上。
 - **按依赖链找"还能验证的那块"**：包的编译只拉它真正引用的文件——编辑器包
   （`Zan.Gui.CodeEditor`）不引设计器与 `UploadJob`，就能在整仓红的当口照常
-  编译与跑测试；设计器/IDE 侧则必须等包恢复。
+  编译与跑测试；设计器侧则必须等包恢复。
 - **被阻塞的线要登记而不是硬上**：写进 `TASKS.md`（现象 / 现状 / 已想清的方向 /
   阻塞原因），恢复后按登记直接开工，不要在红着的树上堆改不动的代码。
 - **Zan 坑：三元表达式直接当函数实参会报"无法解析为可调用"**：
@@ -186,7 +186,7 @@
   只留最近 5 份；别每个用例一个输出文件散在 `build\` 里。
 - **`test-out\` 与一次性实验目录要按轮转清**：每次验收/发布验证都会在
   `build\test-out\` 新建一个带时间戳的目录，里面是整份 publish 产物
-  （`ZanIDE.exe` 单个 ~90MB）；`selfhost_illir*` / `selfhost_sweep*` /
+  ；`selfhost_illir*` / `selfhost_sweep*` /
   `selfhost_repo` / `ab` 每轮批量实验各 1–2GB。
   坑出处：2026-11 实测 `build\` 47GB —— test-out **748 个目录 / 14.2GB**、
   selfhost_* **28 个目录 / 24GB**、`ab` 1.3GB，而当时的 `clean_build.ps1`
@@ -219,8 +219,6 @@
   - `scripts\ab_compiler.ps1 -Ref <git ref>`：从任意 ref 编一份独立的
     zanc 做 A/B 对照（`build\ab\<ref>\build\zanc.exe`），同 ref 再跑是
     增量空跑（秒级）。
-  - `scripts\build_ide_debug.ps1`：调试版 IDE 编到 `build\ZanIDE.debug.exe`，
-    发布版原样留在 `build\ZanIDE.exe`。
 - **量具自己也会坏——比没有量具更坏**：它给出一个**看着有数字、其实没量到
   任何东西**的结果。头一次用就撞上：A/B 编译器的 cmake 配置漏了 `-S`，
   源码目录取的是当前目录，于是"改动之前"编出来的其实是**当前工作树**——
@@ -234,12 +232,7 @@
   `clean_scratch.ps1`（7 天以上）与 `sched.ps1 reap` 当一次性产物回收，仓库外
   的 worktree 副本也会被 reap 清掉——放在那里的量具下一轮就没了，又得重造。
   判据：**量具放"构建区"，不放"暂存区"**。
-- **调试构建不能占着常规产物的位置**：抓崩溃要 `-g`（DWARF 行表，崩溃日志能
-  落到 file:line），但 `-g` + 不 `--publish` 的 exe 是 41.6 MB（`.text` 30.8 MB
-  + `.debug_*` 6.4 MB），发布版只有 18 MB。手改环境变量
-  （`IDE_NO_PUBLISH=1`）重编一次，就把 `build\ZanIDE.exe` 换成了调试版——
-  之后没人记得切回来，**IDE 体积凭空翻倍还查不出是谁干的**。用
-  `scripts\build_ide_debug.ps1`：调试版另存，发布版还原。
+- **诊断构建使用独立输出路径**：抓崩溃时用 `-g` 保留行表，并输出到 `<name>.debug.exe`。
   判据：**任何"为了排查而临时改的构建形态"，都不能落在别人默认会用的那个产物上**。
 - **量具参数要从主 build 的 CMakeCache 抄，不要硬编码**：工具链路径（LLVM_DIR、
   编译器、链接器）各家机器不同，硬编码在新机器上必然失败。唯一真相源是主

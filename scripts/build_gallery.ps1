@@ -49,7 +49,6 @@ try {
     # 源文件列表走 zanc @file 响应文件：Gui 整树 + 四个扩展包有 700 多个
     # .zan，内联传参会撞上 Windows 32K 命令行上限（CreateProcess 直接失败，
     # PowerShell 会报成一句莫名其妙的 "StandardOutputEncoding ..."）。
-    # IDE 构建用的是同一套办法（build\ide_files.rsp）。
     $rsp = Join-Path (Get-Location) "build\gallery_files.rsp"
     $files | ForEach-Object { '"' + $_ + '"' } | Set-Content -Path $rsp -Encoding UTF8
 
@@ -73,7 +72,7 @@ try {
     $zanArgs += @("--icon", (Join-Path (Get-Location) "assets\zan.ico"))
     # 编译器往 stderr 写的普通诊断行在 $ErrorActionPreference="Stop" 下会被
     # 提升成终止错误（NativeCommandError），一次无害的 warning 就能把构建
-    # 打断——只有退出码算数（与 build_ide.ps1 同一处理）。
+    # 打断——以编译器退出码判定构建结果。
     $prevEap = $ErrorActionPreference
     try {
         $ErrorActionPreference = "Continue"

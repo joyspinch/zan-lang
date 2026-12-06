@@ -5,7 +5,7 @@
 
 ## 构建
 
-IDE 里直接"生成"，或命令行：
+命令行构建：
 
 ```bash
 zanc src/lib.zan --auto-stdlib --emit-lib -o lib{{NAME}}.so      # Linux

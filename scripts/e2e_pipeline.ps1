@@ -1,6 +1,5 @@
 # End-to-end pipeline test: for every disk template under templates\,
-# create a project (mirroring the IDE's CreateProjectT/CopyTreeT and the
-# templates_build gate), build it with zanc, smoke-run console targets, and
+# scaffold a project using the template gate rules, build it with zanc, smoke-run console targets, and
 # publish (--publish), reporting a PASS/FAIL summary. Run from the repository
 # root:
 #   powershell -ExecutionPolicy Bypass -File scripts\e2e_pipeline.ps1
@@ -57,8 +56,8 @@ foreach ($mf in $manifests) {
     Write-Output "=== [$tplId] $($m['name']) -> $proj"
 
     # 1) create: copy tree with {{NAME}} substituted, rename the GUI pair
-    #    src/App.zan + src/App.html to the project name (same as the gate and
-    #    the IDE), then resolve the entry the way the gate does.
+    #    src/App.zan + src/App.html to the project name, then resolve the entry
+    #    the way the template gate does.
     Copy-TemplateTree $tplDir $proj $name
     $projectManifest = Join-Path $proj "zan.proj"
     if (!(Test-Path $projectManifest)) {

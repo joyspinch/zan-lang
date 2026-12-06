@@ -172,5 +172,5 @@
 - src/Views/RtsRoot.zan           窗口根容器（全局快捷键冒泡入口）
 - assets/                         美术素材
 - replays/bot.replay              机器人回放（zan-check 重放比对）
-- zan.proj                        IDE 项目文件
-- template.manifest               模板清单（IDE 新建项目对话框展示）
+- zan.proj                        项目配置文件
+- template.manifest               模板清单

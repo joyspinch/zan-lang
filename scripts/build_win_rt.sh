@@ -5,7 +5,7 @@
 # The objects zanc builds for itself are host-arch, so a cross-link needs the
 # target's own copies; they sit next to the bundled mingw runtime, at
 # toolchain/win-<arch>/zanrt_{io,io_mt,sync,file,decimal,timer}.o, and are staged
-# beside zanc by CMake (build/win-<arch>/) and by scripts/publish_ide.ps1.
+# beside zanc by CMake (build/win-<arch>/) and by the Windows SDK toolchain staging script.
 #
 #   scripts/build_win_rt.sh <win-arm64|win-x64> [cc]
 #

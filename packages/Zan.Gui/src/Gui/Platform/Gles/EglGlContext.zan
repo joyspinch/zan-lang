@@ -3,18 +3,24 @@ using System;
 using System.Collections.Generic;
 using Gui.Platform.Abstractions;
 using Gui.Platform.Common;
+#if OHOS
+using Gui.Platform.Ohos;
+using System.Runtime.InteropServices;
+#endif
 
 namespace Gui.Platform.Gles;
 
 internal class EglPresentSlot {
     public nint HostWindow;
     public nint Surface;
-    public int Width;
-    public int Height;
 }
 
 // Android / OpenHarmony 原生 EGL + OpenGL ES 3.0/2.0 上下文与窗口直显实现。
 internal class EglGlContext : IGlContextPlatform {
+#if OHOS
+    [DllImport("crt", EntryPoint = "pthread_mutex_trylock")]
+    private static extern int TryLockPresent(nint mutex);
+#endif
     // 非 0 = 桌面 Linux 的 Wayland 后端：EGL 显示取自这个 wl_display（窗口句柄是 wl_egl_window*），
     // 交换间隔 0——节拍由 wl_surface.frame 帧回调驱动，eglSwapBuffers 不再阻塞等合成器。
     internal static nint NativeDisplay;
@@ -47,6 +53,7 @@ internal class EglGlContext : IGlContextPlatform {
     private nint fnEglGetCurrentDisplay;
     private nint fnEglGetCurrentContext;
     private nint fnEglGetCurrentSurface;
+    private nint fnEglGetError;
     private nint fnEglGetDisplay;
     private nint fnEglInitialize;
     private nint fnEglChooseConfig;
@@ -83,6 +90,7 @@ internal class EglGlContext : IGlContextPlatform {
         this.fnEglGetCurrentDisplay = Interop.Symbol(this.eglLib, "eglGetCurrentDisplay");
         this.fnEglGetCurrentContext = Interop.Symbol(this.eglLib, "eglGetCurrentContext");
         this.fnEglGetCurrentSurface = Interop.Symbol(this.eglLib, "eglGetCurrentSurface");
+        this.fnEglGetError = Interop.Symbol(this.eglLib, "eglGetError");
         this.fnEglGetDisplay = Interop.Symbol(this.eglLib, "eglGetDisplay");
         this.fnEglInitialize = Interop.Symbol(this.eglLib, "eglInitialize");
         this.fnEglChooseConfig = Interop.Symbol(this.eglLib, "eglChooseConfig");
@@ -133,10 +141,13 @@ internal class EglGlContext : IGlContextPlatform {
         } else {
             this.display = NativeMemory.Invoke<nint>(this.fnEglGetDisplay, (nint)0);
         }
-        if (this.display == (nint)0 ||
-            NativeMemory.Invoke<int>(this.fnEglInitialize, this.display, (nint)0, (nint)0) == 0) {
-            this.DestroyContext();
-            error = "eglGetDisplay / eglInitialize failed.";
+        if (this.display == (nint)0) {
+            error = this.EglFailure("eglGetDisplay / eglGetPlatformDisplay");
+            return false;
+        }
+        if (NativeMemory.Invoke<int>(this.fnEglInitialize, this.display, (nint)0, (nint)0) == 0) {
+            error = this.EglFailure("eglInitialize");
+            this.display = (nint)0;
             return false;
         }
 
@@ -198,8 +209,8 @@ internal class EglGlContext : IGlContextPlatform {
             this.fnEglCreatePbufferSurface, this.display, this.config, (nint)pbufAttrs
         );
         if (this.pbufferSurface == (nint)0 && EglGlContext.NativeDisplay == (nint)0) {
+            error = this.EglFailure("eglCreatePbufferSurface");
             this.DestroyContext();
-            error = "eglCreatePbufferSurface failed.";
             return false;
         }
 
@@ -214,18 +225,24 @@ internal class EglGlContext : IGlContextPlatform {
             );
         }
         if (this.context == (nint)0) {
+            error = this.EglFailure("eglCreateContext (GLES 3/2)");
             this.DestroyContext();
-            error = "eglCreateContext failed for GLES 3/2.";
             return false;
         }
 
         this.currentSurface = this.pbufferSurface;
         if (!this.MakeCurrent()) {
+            error = this.EglFailure("eglMakeCurrent");
             this.DestroyContext();
-            error = "eglMakeCurrent failed.";
             return false;
         }
         return true;
+    }
+
+    private string EglFailure(string operation) {
+        if (this.fnEglGetError == (nint)0) { return operation + " failed."; }
+        int code = NativeMemory.Invoke<int>(this.fnEglGetError);
+        return operation + " failed (eglGetError=" + Convert.ToString(code) + ").";
     }
 
     private bool TryChooseConfig(int[] attrs, nint cfgBox, out int numCfg) {
@@ -241,6 +258,22 @@ internal class EglGlContext : IGlContextPlatform {
         if (this.display == (nint)0 || this.context == (nint)0 || this.fnEglMakeCurrent == (nint)0) {
             return false;
         }
+        #if OHOS
+        // An OHOS present can already hold this mutex when it enters MakeCurrent.
+        if (!this.externalContext && this.currentSurface == this.pbufferSurface && OhosHost.Ready()
+            && EglGlContext.TryLockPresent(OhosHost.St + (nint)OhosHost.OffPresentLock) == 0) {
+            // Bind the XComponent drawable before the first draw and register it for teardown.
+            try {
+                nint window = OhosHost.GetP(OhosHost.OffWindow);
+                if (window != (nint)0 && this.BindWindowSurface(window)) {
+                    OhosHost.SetI(OhosHost.OffGpuUsed, 1);
+                    return true;
+                }
+            } finally {
+                OhosHost.UnlockPresent();
+            }
+        }
+        #endif
         nint target = this.currentSurface != (nint)0 ? this.currentSurface : this.pbufferSurface;
         if (target == (nint)0) {
             // Wayland 无 pbuffer：EGL_KHR_surfaceless_context（Mesa 恒有）。
@@ -313,6 +346,10 @@ internal class EglGlContext : IGlContextPlatform {
         if (this.externalContext) {
             return this.MakeCurrent();
         }
+        return this.BindWindowSurface(hostWindow);
+    }
+
+    private bool BindWindowSurface(nint hostWindow) {
         if (this.fnEglCreateWindowSurface == (nint)0 || this.fnEglMakeCurrent == (nint)0 ||
             this.config == (nint)0) {
             return false;
@@ -327,12 +364,7 @@ internal class EglGlContext : IGlContextPlatform {
             slot = new EglPresentSlot();
             slot.HostWindow = hostWindow;
             slot.Surface = ws;
-            slot.Width = width;
-            slot.Height = height;
             this.presentSlots.Add(slot);
-        } else {
-            slot.Width = width;
-            slot.Height = height;
         }
 
         bool needBind = this.currentSurface != slot.Surface;

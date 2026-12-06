@@ -11,8 +11,7 @@ compiler diagnostics.
 > installs.
 
 Two directories, and the difference matters: the **SDK installation**
-(`dist\win-x64`, referred to as `<ZAN_SDK>`) is where the IDE and the toolchain
-live, and your **project** is wherever you write code. AI configuration belongs
+(`dist\win-x64`, referred to as `<ZAN_SDK>`) contains the toolchain, and your **project** is wherever you write code. AI configuration belongs
 in the project — nobody develops inside the SDK folder — so the SDK only keeps
 the templates:
 
@@ -33,9 +32,6 @@ One command, run once per project:
 ```
 <ZAN_SDK>\tools\zan-mcp.exe --init-agent D:\path\to\your-project   [--force]
 ```
-
-In the Zan IDE the assistant panel's **“为当前项目启用 AI 接入”** button does
-exactly this for the project you have open.
 
 It installs, filling in this installation's paths and keeping any file that is
 already there (`--force` overwrites):

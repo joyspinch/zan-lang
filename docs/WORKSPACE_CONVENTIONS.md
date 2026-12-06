@@ -46,7 +46,7 @@ hooks 管不住的部分（untracked 堆积、stash 纪律、路径限定 add）
 使用 CMake 的 out-of-source 构建：`cmake -B build && cmake --build build`。产物留在 `build/`（已忽略），绝不手动拷到根目录或提交。并发时构建走 `scripts/build.ps1`（§8a）。没有 pwsh 的平台（macOS/Linux）允许直接 `cmake --build build --target <目标>` 与锚定的 `ctest -R "^case_<name>$"`，自觉保证同一时间只有一个构建/测试在跑。
 
 ## 4. 测试放对位置
-真实测试进 `tests/` 并纳入版本控制；一次性内存/泄漏探针进 `_scratch/` 或 `tests/leakprobe/`（后者已被忽略），不要混在正式测试里。
+真实测试进 `tests/`（泄漏回归进 `tests/leak/`）并纳入版本控制；一次性内存/泄漏探针进 `_scratch/`，不要混在正式测试里。
 
 ## 5. PR 使用规范工具
 使用 `gh` CLI / PR 模板创建 PR，不要在仓库里生成 `mkpr*.py`、PR 正文 md、diff 文件。这些草稿如需保留，放 `_scratch/`。
@@ -94,7 +94,7 @@ full 2860 条，full ≈10.6 CPU·h；数字会漂移，现查 `ctest -N -L <tie
   新目录都是违规**——"另开一份"（§8a）也包括"拉个文件夹拷一堆文件进去跑"；公共
   机制就位、副本只制造漂移与重复构建。唯一例外是 §2 的二分短命 worktree。
 - **档位运行期间不得并行任何构建**：用例共享 `build\zanc.exe` 与 stdlib stamp，
-  并发的 build_gallery/build_ide 会让无关用例成片假红。
+  并发运行 `scripts/build_gallery.ps1` 会干扰正在执行的用例。
 
 ### 8a. 共享构建资源要串行拿，不要另开一份
 
@@ -143,7 +143,7 @@ cherry-pick / 重写提交 / 并行同修进了 main，只有血缘断了
 请人工裁决。
 
 ## 10. 编译器有缺陷就修编译器，不要绕过
-上层 Zan 代码（stdlib、examples、IDE、工具链）跑不通时，若根因在编译器或运行时，
+上层 Zan 代码（stdlib、examples、工具链）跑不通时，若根因在编译器或运行时，
 **默认做法是去修 `src/compiler/` / `src/runtime/`**，而不是把 Zan 代码改写成一种
 能躲开缺陷的形态。典型的"绕过"包括：`foreach` 坏了就手写 `while (i < n)` 下标循环、
 `byte[]` 坏了就用 `string` / `NativeMemory` 手搓字节缓冲、Zan 实现不可达就在 C 侧
@@ -243,8 +243,7 @@ checkout` / `git restore` / `git reset --hard` 抹掉报错、拿旧版本文件
   （发布变体：剥离"在 zan-lang 仓库内工作"节、仓库内路径改写成通用说法）→
   ③ `C:\Users\<user>\.agents\skills\`（②的字节副本，zcode 在仓库外使用）。
   `scripts\sync_skills.ps1` 报告 ①↔② 漂移（VARIANT 条目 = 人工维护的
-  变体，需人工比对），`-SyncGlobal` 把 ② 字节复制到 ③；② 再由
-  `publish_ide.ps1` 随 SDK 进 `dist\ai\skills\`。
+  变体，需人工比对），`-SyncGlobal` 把 ② 字节复制到 ③。
 - skill 写作规范（行数上限、description 长度、references/ 拆分、路径可落地）
   以 `SKILLS_GOVERNANCE.md` 为准。
 
@@ -400,8 +399,7 @@ checkout` / `git restore` / `git reset --hard` 抹掉报错、拿旧版本文件
 
 ### 6. 移动/删除必须同步引用
 
-根目录文档被源码注释、脚本、skills 按路径锚定（`publish_ide.ps1` 有固定发布
-清单，skills 有三份副本：`.agents/skills/` → `tools/ai_pack/skills/` →
+根目录文档被源码注释、脚本、skills 按路径锚定（skills 有三份副本：`.agents/skills/` → `tools/ai_pack/skills/` →
 `C:\Users\<user>\.agents\skills\`）。移动或删除文档时，同一次提交里：
 
 1. 全仓库 grep 旧路径，逐处改指新位置或删掉死链（含 skills 三副本）；

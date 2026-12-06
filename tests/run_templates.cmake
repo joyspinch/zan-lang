@@ -1,4 +1,4 @@
-# Compile-checks every project template the New Project wizard can scaffold.
+# Compile-checks scaffolded project templates.
 #
 #   cmake -DZANC=<zanc> -DTEMPLATES=<templates dir> -DWORK=<scratch dir>
 #         [-DSTDLIB=<stdlib dir>] [-DEXE_EXT=.exe] [-DMVC_TOOL=<zan-mvc>]
@@ -14,12 +14,9 @@
 # is the current invocation's index, checkpointed before and after each item.
 # These are diagnostics, not a cache: selected projects always compile again.
 #
-# A template is only useful if a freshly scaffolded project compiles, and the
-# templates are plain source on disk that nothing else in the suite touches:
-# a stdlib API rename silently rots them until a user hits the error in the
-# IDE. So scaffold each one exactly the way ZanIDE.CreateProject does --
-# substitute {{NAME}} in file *contents*, then rename the GUI pair
-# src/App.zan + src/App.html to the project name -- and build it.
+# Scaffold each template before compiling it. Substitute {{NAME}} in file
+# contents, then rename the GUI pair src/App.zan and src/App.html to match
+# the project name.
 
 cmake_policy(SET CMP0012 NEW)
 cmake_policy(SET CMP0057 NEW)
@@ -79,14 +76,8 @@ macro(template_result status result)
   file(WRITE "${WORK}/results.json" "${_results}\n")
 endmacro()
 
-# Discover every project manifest.  The glob must match the IDE's project
-# picker exactly -- LoadDiskTemplates (src/ide_zan/src/shell) scans
-# <category>/<template>/template.manifest, two levels, nothing deeper -- so a
-# two-level glob here keeps this gate as strong as the picker, and no
-# stronger: a nested directory that carries a zan.proj but no template
-# manifest cannot be scaffolded by the picker, so compiling it here would
-# only gate on something no user can reach.  A future template promoted into
-# a real two-level directory enters the gate automatically.
+# Discover project manifests at <category>/<template>/zan.proj. This depth
+# limits discovery to top-level templates.
 file(GLOB _projs ${TEMPLATES}/*/*/zan.proj)
 list(SORT _projs)
 if(EXTRA_PROJECTS)

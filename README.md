@@ -13,7 +13,7 @@ Modern systems programming language with **C# syntax**, **LLVM backend**, and **
 - **ARC memory** — automatic reference counting with deterministic destruction
 - **Value semantics** — structs on stack, copy-on-write collections
 - **Easy FFI** — direct DllImport for system APIs and native libraries
-- **Lightweight IDE** — self-hosted development environment written in Zan with integrated visual designer, LSP, and DAP
+- **Language tooling** — language server (`zan-lsp`) and debug adapter (`zan-dap`) for compatible editors
 - **Source-based stdlib** — standard library distributed as .zan source files
 
 ## Quick Example
@@ -55,11 +55,10 @@ src/
 ├── runtime/           # Runtime library (C11: ARC, async reactor, scheduler, gui backends)
 ├── lsp/               # Language server (zan-lsp) & IntelliSense engine
 ├── dap/               # Debug adapter (zan-dap) & debugger engine
-├── ide_zan/           # Integrated development environment (self-hosted, written in Zan)
 ├── common/            # Shared C utilities (json, rpc)
 └── selfhost/          # Self-hosted compiler sources (.zan)
 stdlib/                # Standard library (.zan source + native driver bundles)
-templates/             # Project wizard templates (console, gui, game, server, library)
+templates/             # Project templates (console, gui, game, server, library)
 examples/              # Curated, runnable example programs (each with its own README)
 tests/                 # Comprehensive test suite (conformance, abi, runtime, gui, lsp, dap)
 docs/                  # Language specifications & architectural documentation

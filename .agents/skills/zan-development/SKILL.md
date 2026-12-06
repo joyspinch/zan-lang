@@ -195,7 +195,7 @@ Full spec: the gui-design skill's `references/html-window.md` and `references/cs
 
 The visual window designer's storage format is HTML — a doc whose
 `<body>` carries the bare `data-zan-design` marker. Every shipped
-template and all IDE-internal forms ARE .html (the compile-time HTML
+GUI form template uses .html (the compile-time HTML
 channels were removed entirely: zanc rejects .html input with a targeted
 error; convert with `DesignerHtml.FromJsonDoc`, the canonical
 .html→.html converter); the JSON doc model is an internal
@@ -335,8 +335,8 @@ State the command you ran and what it printed. Separate "compiled", "ran" and
 * `TryGetValue(key, out v)` **未命中时不写 out 参数**——调用后 `v` 还是调用前的旧值（未初始化则是 null），拿它当"没找到"的信号必错。定式：调用前先赋哨兵值（`string v = "";`），命中与否用返回布尔判断，别用 out 值判空。
 * **lambda 不得捕获方法或构造器的 `ref/out` 形参**（E3043），同步与 async 都适用；不是可依赖的“捕获副本、不回传”语义。回调里累计到普通局部变量，回调完成后再写回 `out` 形参。普通局部在调用点用作 `out` 实参不改变其捕获资格，闭包内外仍共享同一单元。回归：`closure_ref_capture` / `closure_out_capture`、`async_closure_ref_capture` / `async_closure_out_capture`、`closure_constructor_ref_capture`。
 * `Dictionary.Keys` 返回的是**内部 List 本体**，不是副本——对它原地排序/增删会把键与值的配对打乱（排序后 `keys[i]` 对应的值还是旧槽位的）。需要排序先拷贝到新 List 再排。
-* `.html` 的设计名（或文件基名）**别叫 `App`**：与 stdlib `Gui.App` 同名时 nsresolve 会把 Chart 全家的 `App` 形参引用改坏（100 个 `undefined type 'App'`，100% 复现，TASKS A311）。模板 raw 编译要把 `{{NAME}}` 占位符换成真实项目名（IDE 建项目时自动替换+重命名）。要和并行会话彻底隔离：`git archive HEAD stdlib` 解到快照目录 + 复制 `zanc.exe` 和 `build/zanrt_*.obj` 进去（stdlib 按 exe 相对定位），再把 `LOCALAPPDATA` 指到私有目录隔离生成器缓存。
-* **析构器 `~X()` 不支持——声明即编译错误**（实证，2026-10-23）：它曾是死语法（binder/irgen 全程放行但从不发射、从不调用），1e4e7f7d7 起编译器当场拒绝并指路（ARC 释放链没有析构钩子）。确定性清理用显式 `Dispose`/`Close` 配 `using`；迁存量时直接删声明是零运行时差异（它们从未执行过），兜底逻辑保留在显式方法里。坑出处：编译器侧落地禁令时没迁调用点，仓内 29 处 `~X()` 把 IDE 重编挡了一整轮——用户等修复等到以为「修复被回退」，实机报回归先对时间线（进程 StartTime + exe mtime vs 修复提交时间）。
+* `.html` 的设计名（或文件基名）**别叫 `App`**：与 stdlib `Gui.App` 同名时 nsresolve 会把 Chart 全家的 `App` 形参引用改坏（100 个 `undefined type 'App'`，100% 复现，TASKS A311）。模板 raw 编译要把 `{{NAME}}` 占位符换成真实项目名。要和并行会话彻底隔离：`git archive HEAD stdlib` 解到快照目录 + 复制 `zanc.exe` 和 `build/zanrt_*.obj` 进去（stdlib 按 exe 相对定位），再把 `LOCALAPPDATA` 指到私有目录隔离生成器缓存。
+* **析构器 `~X()` 不支持——声明即编译错误**（实证，2026-10-23）：它曾是死语法（binder/irgen 全程放行但从不发射、从不调用），1e4e7f7d7 起编译器当场拒绝并指路（ARC 释放链没有析构钩子）。确定性清理用显式 `Dispose`/`Close` 配 `using`；迁存量时直接删声明是零运行时差异（它们从未执行过），兜底逻辑保留在显式方法里。坑出处：编译器侧落地禁令时没迁调用点，仓内 29 处 `~X()` 让消费这些类型的应用重新编译失败——用户等修复等到以为「修复被回退」，实机报回归先对时间线（进程 StartTime + exe mtime vs 修复提交时间）。
 * **原生回调 / ObjC 运行时类全用纯 Zan 写**（2026-12 macOS 平台层实证）：回调静态方法标 `[UnmanagedCallersOnly]`，用 `NativeMemory.FunctionPointer(Cls.M)` 取指针（裸 `(nint)Cls.M` 会被 E2040 拒），`class_addMethod` 注册即成 IMP；NSRect/NSPoint（HFA）返回、NSRange（两个 long）参数/返回都按 C ABI 正确，`InvokeWithCC<Struct>` 读结构返回同理。UCO 方法不能再被 Zan 代码直接调用——把逻辑拆进普通 internal 方法两边复用。Gui 平台层（`Platform/*`）**不得向上引用 `Gui.Graphics`**（pre-commit 分层棘轮拦截）：要 GL 入口就从 GL 库直接 `Interop.Symbol` 解析；Gl 侧要平台配合时在 `Platform/Abstractions` 加可选接口、Gl 侧 `as` 探测。
 * **大于 16 字节的非 HFA 结构按值传给原生函数：Stage0 `zanc` 错、zanc2 对**（2026-12 Metal 后端实证）：AAPCS64 要调用方拷一份副本、实参换成副本指针（SysV 走栈 byval），zanc2 的 `Codegen/MirCodegen.CAbi.zan` 已这样降级；冻结的 Stage0 把整块结构塞进寄存器，被调方把首字段当指针解引用即崩（MTLOrigin / MTLSize / MTLRegion / MTLViewport 这类 24/48 字节结构全中）。GUI ctest 仍用 Stage0 编，所以只在 arm64 编译的代码里显式传副本指针（`Graphics/Metal/MtlObjc.Triple`），有指针版 API 的优先用（`setViewports:count:`、`setScissorRects:count:`）；≤16 字节结构与 HFA（NSRect、MTLClearColor）两个编译器都对。
 * **GPU 后端（GuiGlBackend，GL 与 Metal 共用）两条边界教训**（2026-12 CSS filter 实证）：① 批处理器的剪刀必须绑表面——`GuiGlBatcher.SetClip(surfaceId, …)`，全局剪刀会让图层（`Canvas.PushLayer` 的裁剪）出栈后漏到父表面和之后新建的表面上，症状是 GPU 下第二张画布只剩图层区域的内容、CPU 正常；② 半分辨率模糊结果贴回或 Kawase 采样要把 uv 夹到结果区最后一个纹素中心，否则边缘一行混进乒乓纹理里的残留（Metal 的新纹理是未初始化内容，表现为整条暗线，GL 常是 0 而看不出）。直接调 `IGpuDevice` 画局部视口的新操作，画完要还原整幅视口并 `batcher.InvalidateState()`。
