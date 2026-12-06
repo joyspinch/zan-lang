@@ -109,7 +109,7 @@ public class ZanIme {
      * (an unbound native is a log, not a crash). */
     private static void send(String s) {
         try {
-            android.util.Log.i("ZanIme", "commit: [" + s + "]");
+            // 不记录提交内容：输入法提交可能是密码等敏感文本。
             zanCommit(s);
         } catch (UnsatisfiedLinkError e) {
             android.util.Log.w("ZanIme", "zanCommit not bound: " + e);
