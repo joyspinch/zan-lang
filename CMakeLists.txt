@@ -5535,6 +5535,17 @@ if(ZAN_NODE_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/toolchain/wasm32/libc.a"
       -DOUT_WASM=${CMAKE_BINARY_DIR}/cases/case_zanc2_wasm32_gui_present_smoke.wasm
       -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_wasm_case.cmake)
   set_tests_properties(case_zanc2_wasm32_gui_present_smoke PROPERTIES TIMEOUT 600)
+  # wasm32 delegate ABI: function pointers are table indices (odd or even), closures are tagged
+  # with bit31 -- static method groups, NativeMemory.FunctionPointer casts, closures, equality.
+  add_test(NAME case_zanc2_wasm32_delegate_fnptr
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+      -DNODE=${ZAN_NODE_EXECUTABLE}
+      -DSRC=${CMAKE_SOURCE_DIR}/tests/wasm32/delegate_fnptr.zan
+      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/wasm32/delegate_fnptr.out
+      -DOUT_WASM=${CMAKE_BINARY_DIR}/cases/case_zanc2_wasm32_delegate_fnptr.wasm
+      -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_wasm_case.cmake)
+  set_tests_properties(case_zanc2_wasm32_delegate_fnptr PROPERTIES TIMEOUT 300)
   # WebAudio backend (AudioDevice.Wasm.zan) through the worker's /dev/zan-audio device and the
   # real worklet pull loop: frame format, ramp continuity, start/stop/close.
   add_test(NAME case_zanc2_wasm32_audio_webaudio_smoke

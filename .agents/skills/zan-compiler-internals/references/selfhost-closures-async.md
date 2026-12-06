@@ -18,6 +18,13 @@
   调用侧要靠标签区分"堆闭包"与"裸函数指针"，后者按声明形参直接调、不带 env。
 - 连带：extern 形参是 delegate 时要的是**代码地址**，必须先脱标签再取
   `rec[0]`，否则会把 `rec|1` 当指针解引用。
+- wasm32 例外（2026-12-05 浏览器实测）：wasm 的函数指针是**函数表索引**，奇偶都有，
+  bit0 判别失效——奇数索引的静态方法组 / `(Delegate)NativeMemory.FunctionPointer(..)`
+  被当成闭包，表现为 arc-guard "retain on freed object" 后 `null function or function
+  signature mismatch`。wasm32 改用 **bit31** 标记闭包（链接 `--max-memory=512 MiB`，地址与
+  表索引都远小于 2^31）：编译器侧 `MirCodegen.DelegateClosureTag()`，运行时侧
+  `rt_sync_wasm.zan` 与 `rt_timer_abi.zan` 的 `CLOSURE_TAG` 必须同步；回归
+  `case_zanc2_wasm32_delegate_fnptr`。
 - 边界：C 宿主的记录布局是 `{fn, dtor, target, cap0..capN, [this]}`
   （`irgen_expr.c:12150`），自举现在是 `{fn, env}`——同一程序内自洽即可，
   但两边**不是二进制兼容**的；真要对齐见 §13。
