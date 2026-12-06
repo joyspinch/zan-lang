@@ -2034,7 +2034,7 @@ if(NOT WIN32)
     target_link_libraries(zan_package_tree_checksum_test PRIVATE m)
 endif()
 add_test(NAME unit_package_tree_checksum COMMAND zan_package_tree_checksum_test
-         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/cases")
 
 add_executable(zan_package_namespace_test
     tests/unit/package_namespace_test.c
