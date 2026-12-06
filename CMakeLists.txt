@@ -2051,7 +2051,13 @@ set_target_properties(zan_package_namespace_test PROPERTIES
     C_STANDARD 11
     C_STANDARD_REQUIRED YES
 )
-if(NOT WIN32)
+if(WIN32)
+    # These tests compile the same package.c as zanc with the Windows SDK headers.
+    foreach(_package_test IN ITEMS zan_package_lock_test zan_package_diamond_solver_test
+                                   zan_package_tree_checksum_test zan_package_namespace_test)
+        target_compile_definitions(${_package_test} PRIVATE WIN32_LEAN_AND_MEAN)
+    endforeach()
+else()
     target_link_libraries(zan_package_namespace_test PRIVATE m)
 endif()
 file(MAKE_DIRECTORY "${CMAKE_SOURCE_DIR}/_scratch")
