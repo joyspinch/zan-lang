@@ -1,0 +1,139 @@
+// CSS filter 回归：颜色矩阵类函数（grayscale / sepia / saturate / hue-rotate / invert / opacity /
+// brightness / contrast 及其组合）与 drop-shadow 走 Canvas 图层，CPU 是参考实现。
+// 0) 样式表：filter 写在元素上，经 Control 图层生效（颜色矩阵 + drop-shadow），backdrop-filter 仍是磨砂背板。
+// 1) CPU：不透明像素逐位等于 CanvasFilter.Apply；2) GPU（macOS arm64 默认 Metal，ZAN_GUI_BACKEND=gl 走 GL）
+// 与 CPU 整幅对比：纯矩阵单点 ≤2 且均差 ≤1，带 drop-shadow（两端模糊核不同）单点 ≤48 且均差 ≤3。无 GPU 的机器按通过处理。
+using System;
+using Gui;
+using Gui.Core.Styling;
+using Gui.Graphics;
+using Gui.Widget;
+
+class CssFilterTest {
+    static string[] Specs() {
+        return new string[] {
+            "grayscale(1)", "sepia(0.8)", "saturate(250%)", "hue-rotate(90deg)", "invert(1)",
+            "opacity(0.5)", "brightness(1.4)", "contrast(60%)",
+            "grayscale(0.5) hue-rotate(0.125turn) contrast(1.3)",
+            "drop-shadow(4px 6px 8px rgba(0,0,0,0.6))",
+            "invert(1) drop-shadow(3px 3px 0 red)"
+        };
+    }
+
+    static int[] Render(string spec) {
+        Canvas c = new Canvas(96, 72);
+        int[] px = new int[96 * 72];
+        try {
+            c.Clear(0xfff4f0e8);
+            c.FillRect(0, 60, 96, 12, 0xff203040);
+            c.PushLayer(12, 8, 56, 48, 1000, 1000, 0);
+            c.FillRect(8, 8, 20, 16, 0xffd03020);
+            c.FillRect(28, 8, 20, 16, 0xff30a050);
+            c.FillRect(8, 24, 20, 16, 0xff2050e0);
+            c.FillRect(28, 24, 20, 16, 0x80f0c020);
+            c.SetTopLayerFilter(CssFilter.Resolve(spec, null));
+            c.PopLayer();
+            for (int y = 0; y < 72; y = y + 1) {
+                for (int x = 0; x < 96; x = x + 1) { px[y * 96 + x] = c.GetPixel(x, y); }
+            }
+        } finally {
+            c.Destroy();
+        }
+        return px;
+    }
+
+    static int ChanDiff(int a, int b) {
+        int worst = 0;
+        for (int s = 0; s < 32; s = s + 8) {
+            int d = ((a >> s) & 255) - ((b >> s) & 255);
+            if (d < 0) { d = 0 - d; }
+            if (d > worst) { worst = d; }
+        }
+        return worst;
+    }
+
+    static void CssPath() {
+        App app = App.CreateOffscreen("css-filter", 160, 80);
+        app.SetChromeVisible(false);
+        app.UseAppCss("button { background: #d03020; color: #d03020; border: 0; border-radius: 0; "
+            + "filter: grayscale(1) drop-shadow(4px 4px 0 #0000ff); }");
+        try {
+            app.SetOffscreenViewport(160, 80, 100);
+            app.canvas.Clear(unchecked((int)0xffffffff));
+            Button btn = new Button("");
+            btn.UseApp(app);
+            btn.MeasureTree(app);
+            btn.Arrange(16, 16, 60, 30);
+            btn.RenderTree(app);
+            int body = app.canvas.GetPixel(20, 20) & 0xffffff;
+            CanvasFilter gray = CssFilter.Resolve("grayscale(1)", null);
+            int want = gray != null ? (int)(CanvasFilter.Apply(gray.Matrix, 0xffd03020U) & 0xffffffU) : -1;
+            int shadow = app.canvas.GetPixel(16 + 60 + 2, 16 + 30 + 2) & 0xffffff;
+            bool ok = body == want && shadow == 0x0000ff;
+            Console.WriteLine(ok ? "CSS_FILTER_OK" : "CSS_FILTER_BAD body=" + body.ToString("x6") + " want=" + want.ToString("x6")
+                + " shadow=" + shadow.ToString("x6"));
+        } finally {
+            app.canvas.Destroy();
+        }
+    }
+
+    static void Main() {
+        string[] specs = Specs();
+        Canvas.SetBackend(RenderBackend.Cpu());
+        CssPath();
+        int[][] cpu = new int[specs.Length][];
+        Canvas.SetBackend(RenderBackend.Cpu());
+        for (int i = 0; i < specs.Length; i = i + 1) {
+            cpu[i] = Render(specs[i]);
+            CanvasFilter f = CssFilter.Resolve(specs[i], null);
+            bool ok = f != null;
+            if (ok && f.Matrix != null) {
+                int got = cpu[i][(8 + 8 + 4) * 96 + 12 + 8 + 4];
+                uint want = CanvasFilter.Apply(f.Matrix, 0xffd03020U);
+                if (f.Matrix[18] >= 1.0f && got != unchecked((int)want)) {
+                    ok = false;
+                    Console.WriteLine("CPU_REF_BAD " + specs[i] + " " + got.ToString("x8") + " " + want.ToString("x8"));
+                }
+            }
+            if (ok && f.HasShadow) {
+                // 阴影落在内容右下外侧（56×48 图层自 (12,8)，内容右缘 60 / 下缘 48，偏移 ≥3）。
+                int sh = cpu[i][(48 + 2) * 96 + 60 + 1];
+                ok = sh != unchecked((int)0xfff4f0e8);
+                if (!ok) { Console.WriteLine("CPU_SHADOW_MISSING " + specs[i]); }
+            }
+            Console.WriteLine((ok ? "CPU_OK " : "CPU_BAD ") + specs[i]);
+        }
+        if (Canvas.SetBackend(RenderBackend.Gpu()) == 0) {
+            for (int i = 0; i < specs.Length; i = i + 1) { Console.WriteLine("GPU_OK " + specs[i]); }
+            return;
+        }
+        try {
+            for (int i = 0; i < specs.Length; i = i + 1) {
+                int[] gpu = Render(specs[i]);
+                CanvasFilter f = CssFilter.Resolve(specs[i], null);
+                int worst = 0;
+                long sum = 0L;
+                int at = 0;
+                for (int k = 0; k < gpu.Length; k = k + 1) {
+                    int d = ChanDiff(gpu[k], cpu[i][k]);
+                    sum = sum + (long)d;
+                    if (d > worst) { worst = d; at = k; }
+                }
+                // 阴影：GPU 双 Kawase 与 CPU 盒式核本就不同（同 blur_tolerance 的契约，单点 ≤40 级），
+                // 灰度经阴影色 alpha 缩放后再合成，放宽到单点 ≤48、逐像素最大通道差均值 ≤3。
+                int limit = f.HasShadow ? 48 : 2;
+                long meanCap = f.HasShadow ? 3L : 1L;
+                bool ok = worst <= limit && sum <= (long)gpu.Length * meanCap;
+                if (ok) {
+                    Console.WriteLine("GPU_OK " + specs[i]);
+                } else {
+                    Console.WriteLine("GPU_BAD " + specs[i] + " worst=" + worst.ToString() + " at=" + (at % 96).ToString() + ","
+                        + (at / 96).ToString() + " gpu=" + gpu[at].ToString("x8") + " cpu=" + cpu[i][at].ToString("x8")
+                        + " sum=" + sum.ToString());
+                }
+            }
+        } finally {
+            Canvas.SetBackend(RenderBackend.Cpu());
+        }
+    }
+}

@@ -1,0 +1,188 @@
+// CssFilter.zan: CSS `filter` 值 → CanvasFilter（颜色矩阵 + drop-shadow），按 (原文, 缩放) 缓存。
+// 矩阵系数取自 Filter Effects 1 §12（与 feColorMatrix 的 saturate / hueRotate 同表）。
+using System;
+using System.Collections.Generic;
+using Gui;
+using Gui.Graphics;
+
+namespace Gui.Core.Styling;
+
+public static class CssFilter {
+    private static Dictionary<string, CanvasFilter> cache = new Dictionary<string, CanvasFilter>();
+    private static CanvasFilter none = new CanvasFilter();
+
+    // 值里有没有要走元素图层的函数（单独的 blur() 仍是磨砂背板，不在此列）。
+    public static bool HasLayerFunctions(string spec) {
+        if (spec == null) { return false; }
+        return spec.Contains("grayscale(") || spec.Contains("sepia(") || spec.Contains("saturate(")
+            || spec.Contains("hue-rotate(") || spec.Contains("invert(") || spec.Contains("opacity(")
+            || spec.Contains("brightness(") || spec.Contains("contrast(") || spec.Contains("drop-shadow(");
+    }
+
+    // 解析并缓存（host 为 null 时按 1×）；恒等（如 grayscale(0)）返回 null，调用方据此不开图层。
+    public static CanvasFilter Resolve(string spec, RenderHost host) {
+        if (spec == null) { return null; }
+        int scale = host != null ? host.HostScale(1000) : 1000;
+        string key = spec + "@" + scale.ToString();
+        CanvasFilter f = null;
+        if (!CssFilter.cache.TryGetValue(key, out f)) {
+            f = CssFilter.Parse(spec, host);
+            if (f == null) { f = CssFilter.none; }
+            if (CssFilter.cache.Count > 512) { CssFilter.cache.Clear(); }
+            CssFilter.cache[key] = f;
+        }
+        return f == CssFilter.none ? null : f;
+    }
+
+    public static CanvasFilter Parse(string spec, RenderHost host) {
+        float[] m = null;
+        CanvasFilter f = new CanvasFilter();
+        int i = 0;
+        int n = spec.Length;
+        while (i < n) {
+            int open = spec.IndexOf('(', i);
+            if (open < 0) { break; }
+            int depth = 0;
+            int close = -1;
+            for (int k = open; k < n; k = k + 1) {
+                char ch = spec[k];
+                if (ch == '(') { depth = depth + 1; }
+                else if (ch == ')') {
+                    depth = depth - 1;
+                    if (depth == 0) { close = k; break; }
+                }
+            }
+            if (close < 0) { break; }
+            string name = spec.Substring(i, open - i).Trim();
+            string arg = spec.Substring(open + 1, close - open - 1).Trim();
+            i = close + 1;
+            if (name == "drop-shadow") {
+                CssFilter.ParseShadow(f, arg, host);
+                continue;
+            }
+            float[] step = CssFilter.FunctionMatrix(name, arg);
+            if (step != null) { m = m == null ? step : CanvasFilter.Then(m, step); }
+        }
+        f.Matrix = m;
+        if (f.Matrix == null && !f.HasShadow) { return null; }
+        return f;
+    }
+
+    private static float Amount(string arg, float dflt) {
+        if (arg == null || arg == "") { return dflt; }
+        if (arg.EndsWith("%")) { return (float)(StyleSheet.ParseDbl(arg.Substring(0, arg.Length - 1)) / 100.0); }
+        return (float)StyleSheet.ParseDbl(arg);
+    }
+
+    private static float Clamp01(float v) {
+        return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+    }
+
+    private static float AngleRad(string arg) {
+        if (arg == null || arg == "") { return 0.0f; }
+        double v = 0.0;
+        if (arg.EndsWith("deg")) { v = StyleSheet.ParseDbl(arg.Substring(0, arg.Length - 3)) * Math.PI / 180.0; }
+        else if (arg.EndsWith("grad")) { v = StyleSheet.ParseDbl(arg.Substring(0, arg.Length - 4)) * Math.PI / 200.0; }
+        else if (arg.EndsWith("rad")) { v = StyleSheet.ParseDbl(arg.Substring(0, arg.Length - 3)); }
+        else if (arg.EndsWith("turn")) { v = StyleSheet.ParseDbl(arg.Substring(0, arg.Length - 4)) * Math.PI * 2.0; }
+        else { v = StyleSheet.ParseDbl(arg) * Math.PI / 180.0; }
+        return (float)v;
+    }
+
+    private static float[] FunctionMatrix(string name, string arg) {
+        if (name == "grayscale") {
+            float s = 1.0f - CssFilter.Clamp01(CssFilter.Amount(arg, 1.0f));
+            return CanvasFilter.Rgb(0.2126f + 0.7874f * s, 0.7152f - 0.7152f * s, 0.0722f - 0.0722f * s,
+                                    0.2126f - 0.2126f * s, 0.7152f + 0.2848f * s, 0.0722f - 0.0722f * s,
+                                    0.2126f - 0.2126f * s, 0.7152f - 0.7152f * s, 0.0722f + 0.9278f * s, 0.0f);
+        }
+        if (name == "sepia") {
+            float s = 1.0f - CssFilter.Clamp01(CssFilter.Amount(arg, 1.0f));
+            return CanvasFilter.Rgb(0.393f + 0.607f * s, 0.769f - 0.769f * s, 0.189f - 0.189f * s,
+                                    0.349f - 0.349f * s, 0.686f + 0.314f * s, 0.168f - 0.168f * s,
+                                    0.272f - 0.272f * s, 0.534f - 0.534f * s, 0.131f + 0.869f * s, 0.0f);
+        }
+        if (name == "saturate") {
+            float s = CssFilter.Amount(arg, 1.0f);
+            if (s < 0.0f) { s = 0.0f; }
+            return CanvasFilter.Rgb(0.213f + 0.787f * s, 0.715f - 0.715f * s, 0.072f - 0.072f * s,
+                                    0.213f - 0.213f * s, 0.715f + 0.285f * s, 0.072f - 0.072f * s,
+                                    0.213f - 0.213f * s, 0.715f - 0.715f * s, 0.072f + 0.928f * s, 0.0f);
+        }
+        if (name == "hue-rotate") {
+            float a = CssFilter.AngleRad(arg);
+            float c = (float)Math.Cos((double)a);
+            float s = (float)Math.Sin((double)a);
+            return CanvasFilter.Rgb(0.213f + c * 0.787f - s * 0.213f, 0.715f - c * 0.715f - s * 0.715f, 0.072f - c * 0.072f + s * 0.928f,
+                                    0.213f - c * 0.213f + s * 0.143f, 0.715f + c * 0.285f + s * 0.140f, 0.072f - c * 0.072f - s * 0.283f,
+                                    0.213f - c * 0.213f - s * 0.787f, 0.715f - c * 0.715f + s * 0.715f, 0.072f + c * 0.928f + s * 0.072f, 0.0f);
+        }
+        if (name == "invert") {
+            float a = CssFilter.Clamp01(CssFilter.Amount(arg, 1.0f));
+            float d = 1.0f - 2.0f * a;
+            return CanvasFilter.Rgb(d, 0.0f, 0.0f, 0.0f, d, 0.0f, 0.0f, 0.0f, d, a);
+        }
+        if (name == "brightness") {
+            float a = CssFilter.Amount(arg, 1.0f);
+            if (a < 0.0f) { a = 0.0f; }
+            return CanvasFilter.Rgb(a, 0.0f, 0.0f, 0.0f, a, 0.0f, 0.0f, 0.0f, a, 0.0f);
+        }
+        if (name == "contrast") {
+            float a = CssFilter.Amount(arg, 1.0f);
+            if (a < 0.0f) { a = 0.0f; }
+            return CanvasFilter.Rgb(a, 0.0f, 0.0f, 0.0f, a, 0.0f, 0.0f, 0.0f, a, 0.5f - 0.5f * a);
+        }
+        if (name == "opacity") {
+            float[] m = CanvasFilter.Identity();
+            m[18] = CssFilter.Clamp01(CssFilter.Amount(arg, 1.0f));
+            return m;
+        }
+        return null;
+    }
+
+    // drop-shadow(<dx> <dy> [<blur>] [<color>])，颜色可在前；长度只认 px / 无单位 0。
+    private static void ParseShadow(CanvasFilter f, string arg, RenderHost host) {
+        List<string> toks = new List<string>();
+        int depth = 0;
+        int start = 0;
+        for (int k = 0; k <= arg.Length; k = k + 1) {
+            char ch = k < arg.Length ? arg[k] : ' ';
+            if (ch == '(') { depth = depth + 1; }
+            if (ch == ')') { depth = depth - 1; }
+            if ((ch == ' ' || ch == '\t') && depth == 0) {
+                if (k > start) { toks.Add(arg.Substring(start, k - start)); }
+                start = k + 1;
+            }
+        }
+        double[] lens = new double[3];
+        int nl = 0;
+        int color = 0;
+        bool colorSet = false;
+        for (int t = 0; t < toks.Count; t = t + 1) {
+            string tok = toks[t];
+            char c0 = tok[0];
+            bool numeric = (c0 >= '0' && c0 <= '9') || c0 == '-' || c0 == '.' || c0 == '+';
+            if (numeric && nl < 3) {
+                string num = tok.EndsWith("px") ? tok.Substring(0, tok.Length - 2) : tok;
+                lens[nl] = StyleSheet.ParseDbl(num);
+                nl = nl + 1;
+            } else if (!colorSet) {
+                color = StyleSheet.ParseColor(tok);
+                colorSet = true;
+            }
+        }
+        if (nl < 2) { return; }
+        f.HasShadow = true;
+        f.ShadowDx = CssFilter.Px(host, lens[0]);
+        f.ShadowDy = CssFilter.Px(host, lens[1]);
+        int bl = nl >= 3 ? CssFilter.Px(host, lens[2]) : 0;
+        f.ShadowBlur = bl < 0 ? 0 : bl;
+        f.ShadowColor = colorSet ? (uint)color : 0xFF000000U;
+    }
+
+    private static int Px(RenderHost host, double css) {
+        double s = host != null ? (double)host.HostScale(1000) / 1000.0 : 1.0;
+        double v = css * s;
+        return (int)(v < 0.0 ? v - 0.5 : v + 0.5);
+    }
+}

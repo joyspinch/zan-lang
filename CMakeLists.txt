@@ -4634,6 +4634,19 @@ add_test(NAME conformance_gui_gpu_embed_switch
 set_tests_properties(conformance_gui_gpu_embed_switch PROPERTIES
     TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
+# CSS filter：颜色矩阵类函数与 drop-shadow 经 Canvas 图层生效（CPU 为参考），GPU（Metal / GL）
+# 与 CPU 整幅对比在容差内；样式表 filter 经 Control 图层落到像素。
+add_test(NAME conformance_gui_css_filter
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=$<TARGET_FILE:zanc>
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/css_filter_test.zan
+    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_css_filter.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_css_filter${_exe_ext}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+set_tests_properties(conformance_gui_css_filter PROPERTIES
+    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
 # GSUB 最小整形：emoji ZWJ/旗帜/肤色连字、扩展查找、阿拉伯连写形与 lam-alef 连字。
 add_test(NAME conformance_gui_gsub_shaping
   COMMAND ${CMAKE_COMMAND}

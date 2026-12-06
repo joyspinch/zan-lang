@@ -637,7 +637,8 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
             float hu1 = (float)(x + w - sx0) / (float)(sx1 - sx0);
             float hv0 = (float)(sy1 - (y + h)) / (float)(sy1 - sy0);
             float hv1 = (float)(sy1 - y) / (float)(sy1 - sy0);
-            this.CompositeBlurred(surface, t, cs.Tex, x, y, w, h, hu0, hv0, hu1, hv1, cornerRadius, cornerMask);
+            this.CompositeBlurred(surface, t, cs.Tex, x, y, w, h, hu0, hv0, hu1, hv1, cornerRadius, cornerMask,
+                1.0f - 0.5f / (float)cs.TexW, 1.0f - 0.5f / (float)cs.TexH);
             return;
         }
         if (!covers) {
@@ -680,10 +681,11 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
         bp.V1 = (float)(t.Height - sy0) / (float)t.Height;
         bp.StepX = 1.0f / (float)t.Width;
         bp.StepY = 1.0f / (float)t.Height;
-        bp.ClampU0 = bp.U0;
-        bp.ClampV0 = bp.V0;
-        bp.ClampU1 = bp.U1;
-        bp.ClampV1 = bp.V1;
+        // 夹取框内缩半个纹素：落在边上的双线性采样不再混进源区外的像素（乒乓纹理里是上一次的残留）。
+        bp.ClampU0 = bp.U0 + 0.5f * bp.StepX;
+        bp.ClampV0 = bp.V0 + 0.5f * bp.StepY;
+        bp.ClampU1 = bp.U1 - 0.5f * bp.StepX;
+        bp.ClampV1 = bp.V1 - 0.5f * bp.StepY;
         dev.BindTarget(this.blurFbo[0], 0, 0, bw, bh);
         dev.BindTexture(0, t.ColorTex);
         dev.DrawBlurPass(bp);
@@ -716,10 +718,10 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
             bp.V1 = maxV;
             bp.StepX = stepX * offsetScale;
             bp.StepY = stepY * offsetScale;
-            bp.ClampU0 = 0.0f;
-            bp.ClampV0 = 0.0f;
-            bp.ClampU1 = maxU;
-            bp.ClampV1 = maxV;
+            bp.ClampU0 = 0.5f * stepX;
+            bp.ClampV0 = 0.5f * stepY;
+            bp.ClampU1 = maxU - 0.5f * stepX;
+            bp.ClampV1 = maxV - 0.5f * stepY;
             dev.DrawBlurPass(bp);
             cur = nxt;
         }
@@ -729,6 +731,8 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
         float cv0 = ((float)(sy1 - (y + h)) / (float)sh) * maxV;
         float cv1 = ((float)(sy1 - y) / (float)sh) * maxV;
         uint compTex = this.blurTex[cur];
+        float uvMaxU = maxU - 0.5f * stepX;
+        float uvMaxV = maxV - 0.5f * stepY;
         if (dst != null) {
             if (!lastIntoSlot) {
                 dev.Blit(this.blurFbo[cur], 0, 0, dst.Fbo, 0, 0, bw, bh);
@@ -739,17 +743,20 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
             dst.X = x; dst.Y = y; dst.W = w; dst.H = h; dst.Radius = radius;
             dst.Sx0 = sx0; dst.Sy0 = sy0; dst.Sx1 = sx1; dst.Sy1 = sy1;
             compTex = dst.Tex;
+            uvMaxU = 1.0f - 0.5f / (float)bw;
+            uvMaxV = 1.0f - 0.5f / (float)bh;
             cu0 = (float)(x - sx0) / (float)sw;
             cu1 = (float)(x + w - sx0) / (float)sw;
             cv0 = (float)(sy1 - (y + h)) / (float)sh;
             cv1 = (float)(sy1 - y) / (float)sh;
         }
-        this.CompositeBlurred(surface, t, compTex, x, y, w, h, cu0, cv0, cu1, cv1, cornerRadius, cornerMask);
+        this.CompositeBlurred(surface, t, compTex, x, y, w, h, cu0, cv0, cu1, cv1, cornerRadius, cornerMask, uvMaxU, uvMaxV);
     }
 
     // Composite blurred region back onto target FBO with SDF rounded corners & clip
     private void CompositeBlurred(GuiSurface surface, GuiGlSurfaceTarget t, uint tex, int x, int y, int w, int h,
-                                  float cu0, float cv0, float cu1, float cv1, int cornerRadius, int cornerMask) {
+                                  float cu0, float cv0, float cu1, float cv1, int cornerRadius, int cornerMask,
+                                  float uvMaxU, float uvMaxV) {
         // 贴回保持单独一次绘制（专用小程序 + 固定管线混合）：试过并进 uber 批次（kind 16），
         // draw 数从 133 降到 85，但 4K 下整卡面积改走 uber 着色器，GPU 每帧反而多 ~0.25 ms，
         // 而这个场景是 GPU 瓶颈。
@@ -770,6 +777,8 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
         bc.V1 = cv1;
         bc.CornerRadius = (float)cornerRadius;
         bc.CornerMask = (float)cornerMask;
+        bc.UvMaxU = uvMaxU;
+        bc.UvMaxV = uvMaxV;
         bc.ClipX0 = (float)surface.ClipX0;
         bc.ClipY0 = (float)surface.ClipY0;
         bc.ClipX1 = (float)surface.ClipX1;
@@ -780,6 +789,79 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
         t.NoteGpuWrite(x, y, x + w, y + h);
         t.GpuAhead = true;
         surface.Painted = true;
+    }
+
+    // ---- IGuiBackend: CSS filter 颜色矩阵 ----
+    // 区域先位块拷进模糊乒乓纹理 0，再以 1:1 视口用矩阵程序写回原处（不混合）。
+    public void ColorMatrix(GuiSurface surface, int x, int y, int w, int h, float[] m) {
+        if (surface == null || !surface.IsValid() || m == null || m.Length < 20) { return; }
+        if (!this.IsGpuActive || !this.Dev.SupportsBlur() || !this.Dev.SupportsBlit() || !this.context.MakeCurrent()) {
+            SyncToCpu(surface);
+            this.cpuFallback.ColorMatrix(surface, x, y, w, h, m);
+            return;
+        }
+        this.batcher.Flush();
+        GuiGlSurfaceTarget t = this.context.EnsureTarget(surface);
+        if (t == null) {
+            this.cpuFallback.ColorMatrix(surface, x, y, w, h, m);
+            return;
+        }
+        if (t.CpuAhead) { this.context.SyncFromCpu(surface); }
+        int x0 = x < 0 ? 0 : x;
+        int y0 = y < 0 ? 0 : y;
+        int x1 = x + w > t.Width ? t.Width : x + w;
+        int y1 = y + h > t.Height ? t.Height : y + h;
+        int cw = x1 - x0;
+        int ch = y1 - y0;
+        if (cw <= 0 || ch <= 0) { return; }
+        if (!EnsureBlurPingPong(cw, ch)) {
+            SyncToCpu(surface);
+            this.cpuFallback.ColorMatrix(surface, x, y, w, h, m);
+            return;
+        }
+        IGpuDevice dev = this.Dev;
+        int gy = t.Height - y1;
+        dev.Blit(t.Fbo, x0, gy, this.blurFbo[0], 0, 0, cw, ch);
+        float[] mm = m;
+        if (dev.SwapsRedBlue(GpuFormat.Target)) { mm = GuiGlBackend.SwapRedBlue(m); }
+        GpuBlurPass bp;
+        bp.Mode = 0;
+        bp.U0 = 0.0f;
+        bp.V0 = 0.0f;
+        bp.U1 = (float)cw / (float)this.blurCapW;
+        bp.V1 = (float)ch / (float)this.blurCapH;
+        bp.StepX = 0.0f;
+        bp.StepY = 0.0f;
+        bp.ClampU0 = 0.0f;
+        bp.ClampV0 = 0.0f;
+        bp.ClampU1 = bp.U1;
+        bp.ClampV1 = bp.V1;
+        dev.BindTarget(t.Fbo, x0, gy, cw, ch);
+        dev.SetBlend(GpuBlend.Off);
+        dev.BindTexture(0, this.blurTex[0]);
+        dev.DrawColorMatrix(bp, mm);
+        // 视口只盖了区域：还原整幅视口，批处理器按全幅假设继续画。
+        dev.BindTarget(t.Fbo, 0, 0, t.Width, t.Height);
+        this.batcher.InvalidateState();
+        t.MarkDirty(x0, y0, x1, y1);
+        t.NoteGpuWrite(x0, y0, x1, y1);
+        t.GpuAhead = true;
+        t.OpaqueDst = false;
+        surface.Painted = true;
+    }
+
+    // GLES 的目标纹理按 RGBA 存 ARGB 字：着色器看到的 r/b 对调，矩阵行列同步对调。
+    private static float[] SwapRedBlue(float[] m) {
+        float[] o = new float[20];
+        for (int r = 0; r < 4; r = r + 1) {
+            int sr = r == 0 ? 2 : (r == 2 ? 0 : r);
+            o[r * 5] = m[sr * 5 + 2];
+            o[r * 5 + 1] = m[sr * 5 + 1];
+            o[r * 5 + 2] = m[sr * 5];
+            o[r * 5 + 3] = m[sr * 5 + 3];
+            o[r * 5 + 4] = m[sr * 5 + 4];
+        }
+        return o;
     }
 
     // ---- IGuiBackend: Snapshots ----
@@ -1446,7 +1528,7 @@ public class GuiGlBackend : IGuiBackend, IDisposable {
     public void SetClip(GuiSurface surface, int x0, int y0, int x1, int y1) {
         if (surface == null) { return; }
         surface.SetClip(x0, y0, x1, y1);
-        this.batcher.SetClip(surface.ClipX0, surface.ClipY0, surface.ClipX1, surface.ClipY1);
+        this.batcher.SetClip(surface.Id, surface.ClipX0, surface.ClipY0, surface.ClipX1, surface.ClipY1);
     }
 
     public void Flush(GuiSurface surface) {

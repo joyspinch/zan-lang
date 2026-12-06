@@ -10,6 +10,10 @@ public partial class Canvas {
     private int[] layerPoolIds;
     private int[] layerPoolW;
     private int[] layerPoolH;
+    // drop-shadow 的离屏暂存（与图层池分开：池按深度复用，阴影要同时读图层）。
+    private int filterScratchId = -1;
+    private int filterScratchW;
+    private int filterScratchH;
 
     private int AcquirePooledSurface(int slot, int needW, int needH) {
         if (slot < 0 || slot >= 4 || needW <= 0 || needH <= 0 || needW > 16384 || needH > 16384) {
@@ -49,6 +53,10 @@ public partial class Canvas {
             }
             this.layerStack.Clear();
         }
+        if (this.filterScratchId >= 0) {
+            GuiRuntime.DestroySurface(this.filterScratchId);
+            this.filterScratchId = 0 - 1;
+        }
         if (this.layerPoolIds != null) {
             for (int i = 0; i < this.layerPoolIds.Length; i = i + 1) {
                 if (this.layerPoolIds[i] >= 0) {
@@ -84,6 +92,63 @@ public partial class Canvas {
         return true;
     }
 
+    // 给栈顶图层挂 CSS filter（颜色矩阵 + drop-shadow），PopLayer 合成前生效。
+    public void SetTopLayerFilter(CanvasFilter filter) {
+        if (this.layerStack == null || this.layerStack.Count == 0) { return; }
+        CanvasLayerFrame top = this.layerStack[this.layerStack.Count - 1];
+        if (top != null) { top.filter = filter; }
+    }
+
+    private int AcquireFilterScratch(int needW, int needH) {
+        if (needW <= 0 || needH <= 0 || needW > 16384 || needH > 16384) { return 0 - 1; }
+        if (this.filterScratchId >= 0 && this.filterScratchW >= needW && this.filterScratchH >= needH) {
+            return this.filterScratchId;
+        }
+        if (this.filterScratchId >= 0) {
+            GuiRuntime.DestroySurface(this.filterScratchId);
+            this.filterScratchId = 0 - 1;
+        }
+        int allocW = (int)((((long)needW + 63) / 64) * 64);
+        int allocH = (int)((((long)needH + 63) / 64) * 64);
+        int sid = GuiRuntime.CreateSurface(allocW, allocH);
+        if (sid < 0) { return 0 - 1; }
+        this.filterScratchId = sid;
+        this.filterScratchW = allocW;
+        this.filterScratchH = allocH;
+        return sid;
+    }
+
+    // drop-shadow：图层 alpha → 不透明灰度（模糊只在不透明内容上与两端一致）→ 高斯（σ = blur/2）
+    // → 灰度作为 alpha 染成阴影色，按图层同样的缩放/旋转/透明度先合成到父表面。
+    private void CompositeDropShadow(CanvasLayerFrame frame, CanvasFilter f, int parentSid, int deg, int effOp) {
+        int pad = (f.ShadowBlur * 3 + 1) / 2 + 2;
+        int sw = frame.w + pad * 2;
+        int sh = frame.h + pad * 2;
+        int sid = this.AcquireFilterScratch(sw, sh);
+        if (sid < 0) { return; }
+        GuiRuntime.ResetClip(sid);
+        GuiRuntime.ClearRect(sid, 0, 0, this.filterScratchW, this.filterScratchH, 0);
+        GuiRuntime.CompositeSurface(sid, frame.layerSurfaceId, pad, pad, frame.w, frame.h, 1000, 0, 1000);
+        float[] toGray = new float[20];
+        toGray[3] = 1.0f;
+        toGray[8] = 1.0f;
+        toGray[13] = 1.0f;
+        toGray[19] = 1.0f;
+        GuiRuntime.ColorMatrix(sid, 0, 0, sw, sh, toGray);
+        int radius = f.ShadowBlur / 2;
+        if (radius > 0) { GuiRuntime.BlurRect(sid, 0, 0, sw, sh, radius); }
+        uint c = f.ShadowColor;
+        float[] tint = new float[20];
+        tint[4] = (float)((c >> 16) & 255U) / 255.0f;
+        tint[9] = (float)((c >> 8) & 255U) / 255.0f;
+        tint[14] = (float)(c & 255U) / 255.0f;
+        tint[15] = (float)((c >> 24) & 255U) / 255.0f;
+        GuiRuntime.ColorMatrix(sid, 0, 0, sw, sh, tint);
+        GuiRuntime.CompositeSurface(parentSid, sid,
+            frame.x + f.ShadowDx - pad, frame.y + f.ShadowDy - pad, sw, sh,
+            frame.scalePm, deg * 10, effOp);
+    }
+
     // 结束当前离屏图层并通过原生 GPU/CPU 零回读管线将其合成回父表面。
     public void PopLayer() {
         if (this.layerStack == null || this.layerStack.Count == 0) { return; }
@@ -105,6 +170,12 @@ public partial class Canvas {
 
         int deg = frame.angleDeg % 360;
         if (deg < 0) { deg = deg + 360; }
+
+        CanvasFilter f = frame.filter;
+        if (f != null) {
+            if (f.Matrix != null) { GuiRuntime.ColorMatrix(layerSid, 0, 0, frame.w, frame.h, f.Matrix); }
+            if (f.HasShadow) { this.CompositeDropShadow(frame, f, parentSid, deg, effOp); }
+        }
 
         GuiRuntime.CompositeSurface(parentSid, layerSid,
             frame.x, frame.y, frame.w, frame.h,
