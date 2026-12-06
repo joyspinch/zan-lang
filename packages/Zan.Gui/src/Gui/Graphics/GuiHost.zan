@@ -293,20 +293,27 @@ public class GuiHost : IDisposable {
     public GuiTextRunCache TextRuns { get { return this.textRunCache; } }
     public GuiGlyphTileCache GlyphTiles { get { return this.glyphTileCache; } }
 
+    // 亚像素定位的最大字号：更大的字形每档 tile 面积大、收益小，退回整像素落点。
+    public const int SubpixelMaxSizePx = 32;
+
     // tile 缓存在前：命中时不再碰 GlyphCache（省一次字典查找 + LRU 链表维护）。
-    private GuiGlyphTile GetOrCreateGlyphTile(TrueTypeFont font, int glyphId, int codepoint, float sizePx, bool bold, out int left, out int top) {
+    // subX：笔位小数的水平亚像素档（0..3），每档单独一个 tile；彩色字形只用 0 档。
+    private GuiGlyphTile GetOrCreateGlyphTile(TrueTypeFont font, int glyphId, int codepoint, float sizePx, bool bold, int subX, out int left, out int top) {
         int qSize = GlyphCache.QuantizeSizePx(sizePx);
-        long key = GlyphCache.MakeKey(font.FontId, glyphId, qSize);
+        long key = GlyphCache.MakeKey(font.FontId, glyphId, qSize) | GlyphCache.UiKeyBits(qSize, subX);
         if (bold) { key = key | GlyphCache.BoldKeyBit; }
         GuiGlyphTile existing = this.glyphTileCache.TryGet(key, out left, out top);
         if (existing != null) {
             return existing;
         }
-        GlyphBitmap bmp = this.glyphCache.GetOrRasterize(font, glyphId, codepoint, sizePx, bold);
+        GlyphBitmap bmp = this.glyphCache.GetOrRasterize(font, glyphId, codepoint, sizePx, bold, subX);
         if (bmp == null || !bmp.IsValid()) {
             left = 0;
             top = 0;
             return null;
+        }
+        if (bmp.IsColor && subX != 0) {
+            return this.GetOrCreateGlyphTile(font, glyphId, codepoint, sizePx, bold, 0, out left, out top);
         }
         uint tileId = this.nextGlyphTileId;
         this.nextGlyphTileId = this.nextGlyphTileId + 1U;
@@ -338,17 +345,21 @@ public class GuiHost : IDisposable {
         TextLayouter.LayoutTextInto(font, text, sizePx, this.layoutScratch, out layoutW, out layoutH);
         List<PositionedGlyph> layout = this.layoutScratch;
         GuiTextRun run = new GuiTextRun(text, layout.Count);
+        bool useSub = GlyphCache.QuantizeSizePx(sizePx) <= GuiHost.SubpixelMaxSizePx;
         int count = 0;
         for (int i = 0; i < layout.Count; i = i + 1) {
             PositionedGlyph pg = layout[i];
             int left = 0;
             int top = 0;
-            GuiGlyphTile tile = this.GetOrCreateGlyphTile(font, pg.GlyphId, pg.Codepoint, sizePx, bold, out left, out top);
+            // 笔位保持小数：量化到 1/4 像素，整数部分做落点、小数部分选亚像素档（大字号只用整像素）。
+            int q = useSub ? (int)Math.Floor((double)pg.X * 4.0 + 0.5) : 4 * (int)Math.Round((double)pg.X);
+            int sub = q & 3;
+            GuiGlyphTile tile = this.GetOrCreateGlyphTile(font, pg.GlyphId, pg.Codepoint, sizePx, bold, sub, out left, out top);
             if (tile == null) {
                 continue;
             }
             run.Tiles[count] = tile;
-            run.Dx[count] = (int)Math.Round((double)pg.X) + left;
+            run.Dx[count] = (q >> 2) + left;
             run.Dy[count] = (int)Math.Round((double)pg.Y) - top;
             count = count + 1;
         }

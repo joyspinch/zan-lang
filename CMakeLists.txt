@@ -4618,6 +4618,19 @@ add_test(NAME conformance_gui_bidi
 set_tests_properties(conformance_gui_bidi PROPERTIES
     TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
+# 文字质量：4 档水平亚像素定位、覆盖率伽马/对比度查表、小字号 x 高度微调、CPU/GPU 文字像素 ±1。
+add_test(NAME conformance_gui_text_quality
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=$<TARGET_FILE:zanc>
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/text_quality_test.zan
+    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_text_quality.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_text_quality${_exe_ext}
+    -DSTDLIB_STAMP=${_stdlib_stamp}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+set_tests_properties(conformance_gui_text_quality PROPERTIES
+    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
 # 渲染性能缓存回归：局部重绘默认开、文字串/字形 LRU/缩放图/模糊缓存只省时不改像素，
 # CPU 内层整数优化逐位不变，GPU 局部回读与整幅回读一致、半透明目标与 CPU 一致。
 add_test(NAME conformance_gui_render_perf_caches

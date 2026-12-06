@@ -103,6 +103,44 @@ public static class GlyphRasterizer {
         return GlyphRasterizer.RasterizeOutline(font, glyphId, codepoint, pixelHeight, bold);
     }
 
+    // 界面文字路径：subX = 水平亚像素档（0..SubpixelSteps-1，笔位小数部分量化），hint = 小字号轻度纵向微调。
+    // 彩色字形不分亚像素档、不微调。
+    public const int SubpixelSteps = 4;
+
+    public static GlyphBitmap RasterizeGlyph(
+        TrueTypeFont font,
+        int glyphId,
+        int codepoint,
+        float pixelHeight,
+        bool bold,
+        int subX,
+        bool hint
+    ) {
+        if (font != null && pixelHeight > 0.0f) {
+            GlyphBitmap color = ColorGlyphRenderer.TryRender(font, glyphId, codepoint, pixelHeight);
+            if (color != null) {
+                return color;
+            }
+        }
+        double sy = hint ? GlyphRasterizer.HintScaleY(font, pixelHeight) : 1.0;
+        return GlyphRasterizer.RasterizeOutline(font, glyphId, codepoint, pixelHeight, bold,
+                                                (double)subX / (double)GlyphRasterizer.SubpixelSteps, sy);
+    }
+
+    // 轻度纵向微调（同 FreeType light 自动微调的效果）：9–16 px 时把 x 高度纵向缩放到整像素，
+    // 基线本就落在整像素，于是 x 高度线、小写字母顶边都对齐像素网格；水平方向与步进不动。
+    public static double HintScaleY(TrueTypeFont font, float pixelHeight) {
+        if (font == null || pixelHeight < 9.0f || pixelHeight > 16.0f) { return 1.0; }
+        int xh = font.XHeightUnits;
+        double scale = (double)font.ScaleForMappingEmToPixels(pixelHeight);
+        double xhPx = (double)xh * scale;
+        if (xh <= 0 || xhPx < 3.0) { return 1.0; }
+        double r = Math.Floor(xhPx + 0.5) / xhPx;
+        if (r < 0.9) { r = 0.9; }
+        if (r > 1.1) { r = 1.1; }
+        return r;
+    }
+
     // 只走轮廓（A8 覆盖率）：COLR 图层逐层用它光栅。
     public static GlyphBitmap RasterizeOutline(
         TrueTypeFont font,
@@ -110,6 +148,19 @@ public static class GlyphRasterizer {
         int codepoint,
         float pixelHeight,
         bool bold
+    ) {
+        return GlyphRasterizer.RasterizeOutline(font, glyphId, codepoint, pixelHeight, bold, 0.0, 1.0);
+    }
+
+    // subPx：轮廓整体右移的像素小数（0 ≤ subPx < 1）；scaleYMul：纵向额外缩放（微调用，基线不动）。
+    public static GlyphBitmap RasterizeOutline(
+        TrueTypeFont font,
+        int glyphId,
+        int codepoint,
+        float pixelHeight,
+        bool bold,
+        double subPx,
+        double scaleYMul
     ) {
         if (font == null || pixelHeight <= 0.0f) {
             return new GlyphBitmap(glyphId, codepoint, pixelHeight, 0, 0, 0, 0, 0.0f, new byte[0]);
@@ -133,10 +184,11 @@ public static class GlyphRasterizer {
             outline = GlyphRasterizer.Embolden(outline, (double)pixelHeight / 48.0 / scale);
         }
 
-        int ix0 = (int)Math.Floor(outline.MinX * scale);
-        int ix1 = (int)Math.Ceiling(outline.MaxX * scale);
-        int iyTop = (int)Math.Ceiling(outline.MaxY * scale);
-        int iyBottom = (int)Math.Floor(outline.MinY * scale);
+        double scaleY = scale * scaleYMul;
+        int ix0 = (int)Math.Floor(outline.MinX * scale + subPx);
+        int ix1 = (int)Math.Ceiling(outline.MaxX * scale + subPx);
+        int iyTop = (int)Math.Ceiling(outline.MaxY * scaleY);
+        int iyBottom = (int)Math.Floor(outline.MinY * scaleY);
         int width = ix1 - ix0;
         int height = iyTop - iyBottom;
 
@@ -153,7 +205,7 @@ public static class GlyphRasterizer {
         try {
             double[] area = ws.Area;
             double[] delta = ws.Delta;
-            double offsetX = (double)ix0;
+            double offsetX = (double)ix0 - subPx;
             double offsetY = (double)iyTop;
 
             double curX = 0.0;
@@ -162,7 +214,7 @@ public static class GlyphRasterizer {
             for (int i = 0; i < cmds.Count; i = i + 1) {
                 OutlineCommand cmd = cmds[i];
                 double tx = cmd.X * scale - offsetX;
-                double ty = offsetY - cmd.Y * scale;
+                double ty = offsetY - cmd.Y * scaleY;
                 if (cmd.Kind == OutlineCommand.MoveTo) {
                     curX = tx;
                     curY = ty;
@@ -172,7 +224,7 @@ public static class GlyphRasterizer {
                     curY = ty;
                 } else if (cmd.Kind == OutlineCommand.QuadTo) {
                     double cx = cmd.Cx * scale - offsetX;
-                    double cy = offsetY - cmd.Cy * scale;
+                    double cy = offsetY - cmd.Cy * scaleY;
                     GlyphRasterizer.FlattenQuadratic(
                         curX, curY, cx, cy, tx, ty, 0, width, height, area, delta
                     );
